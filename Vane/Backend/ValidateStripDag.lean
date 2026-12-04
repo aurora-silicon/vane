@@ -141,6 +141,11 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
   | .cConcat .. => .error "strip DAG validator: cConcat is not eligible for H-strip"
   | .peReduce .. => .error "strip DAG validator: peReduce is not eligible for H-strip"
   | .neChannelReduce .. => .error "strip DAG validator: neChannelReduce is not eligible for H-strip"
+  | .reshape .. => .error "strip DAG validator: reshape is not eligible for H-strip"
+  | .transpose .. => .error "strip DAG validator: transpose is not eligible for H-strip"
+  | .matmulTr .. => .error "strip DAG validator: matmulTr is not eligible for H-strip"
+  | .neMatmul .. => .error "strip DAG validator: neMatmul is not eligible for H-strip"
+  | .matmulJoin .. => .error "strip DAG validator: matmulJoin is not eligible for H-strip"
 
 /-- Check H-strip eligibility across all nodes in `desc.nodes` and collect their halo radii. -/
 def collectStripRadii (hFull wFull : Nat) (nodes : Array DagAneNode) : Except String (Array Nat) := do
@@ -274,63 +279,63 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
       checkChainReg ws regPeScale scale "peScale"
       validateDagOneSrc info out0 ws Machine.chainRegs false stripDims srcReg taskId
     | .neAct actOp =>
-      let clsOk : Bool := match actOp with
-        | .copy => classifyTask task == .neAct || classifyTask task == .neView
-        | _ => classifyTask task == .neAct
-      guardOk clsOk
-        s!"strip DAG validator (task {taskId}): expected standalone NE activation task"
-      let dwWord ← Machine.reg ws regDwGroups "dwGroups"
-      let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
-      guardOk (perGroupIn == 1)
-        s!"strip DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
-      let neComWord ← Machine.reg ws regNeCommon "neCommon"
-      let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
-      let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
-      guardOk (kind == 0 && wide3x3 == 0)
-        s!"strip DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
-      let neTileWord ← Machine.reg ws regNeTile "neTile"
-      let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
-      guardOk (ocg == 0)
-        s!"strip DAG validator (task {taskId}): expected neTile ocg = 0"
-      let neOpWord ← Machine.reg ws regNeOp "neOp"
-      let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
-      let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
-      let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
-      let neScaleWord ← Machine.reg ws regNeScale "neScale"
-      let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
-      match expectedLutConfig? actOp with
-      | none =>
-        let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
-        guardOk (noShift == 1 && lut == 0 && relu == expRelu)
-          s!"strip DAG validator (task {taskId}): expected neOp (noShift=1, lut=0, relu={expRelu})"
-        guardOk (scaleVal == fp16OneBits)
-          s!"strip DAG validator (task {taskId}): expected neScale = 1.0"
-        validateDagOneSrc info out0 ws Machine.neActRegs true stripDims srcReg taskId
-      | some (expTbl, expPreScale, expShift?) =>
-        guardOk (lut == 1 && relu == 0)
-          s!"strip DAG validator (task {taskId}): expected neOp (lut=1, relu=0)"
-        guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
-          s!"strip DAG validator (task {taskId}): expected neScale = {toHex expPreScale.toNat}"
-        let tbl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-        guardOk (tbl == expTbl)
-          s!"strip DAG validator (task {taskId}): decoded LUT mismatch"
-        match expShift? with
+      if actOp == .copy && classifyTask task == .neView then
+        validateDagNeViewCopy info out0 ws stripDims srcReg taskId
+      else
+        guardOk (classifyTask task == .neAct)
+          s!"strip DAG validator (task {taskId}): expected standalone NE activation task"
+        let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+        let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
+        guardOk (perGroupIn == 1)
+          s!"strip DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
+        let neComWord ← Machine.reg ws regNeCommon "neCommon"
+        let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+        let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+        guardOk (kind == 0 && wide3x3 == 0)
+          s!"strip DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
+        let neTileWord ← Machine.reg ws regNeTile "neTile"
+        let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+        guardOk (ocg == 0)
+          s!"strip DAG validator (task {taskId}): expected neTile ocg = 0"
+        let neOpWord ← Machine.reg ws regNeOp "neOp"
+        let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
+        let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
+        let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
+        let neScaleWord ← Machine.reg ws regNeScale "neScale"
+        let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
+        match expectedLutConfig? actOp with
         | none =>
-          guardOk (noShift == 1)
-            s!"strip DAG validator (task {taskId}): expected neOp noShift = 1"
-          validateDagOneSrc info out0 ws Machine.neActLutRegs true stripDims srcReg taskId
-        | some expShift =>
-          guardOk (noShift == 0)
-            s!"strip DAG validator (task {taskId}): expected neOp noShift = 0"
-          let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
-          let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
-          guardOk (shiftEn == 1)
-            s!"strip DAG validator (task {taskId}): expected neActShiftEn enable = 1"
-          let sbWord ← Machine.reg ws regScalarBias "scalarBias"
-          let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
-          guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
-            s!"strip DAG validator (task {taskId}): expected scalarBias = {toHex expShift.toNat}"
-          validateDagOneSrc info out0 ws Machine.neActLutShiftRegs true stripDims srcReg taskId
+          let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
+          guardOk (noShift == 1 && lut == 0 && relu == expRelu)
+            s!"strip DAG validator (task {taskId}): expected neOp (noShift=1, lut=0, relu={expRelu})"
+          guardOk (scaleVal == fp16OneBits)
+            s!"strip DAG validator (task {taskId}): expected neScale = 1.0"
+          validateDagOneSrc info out0 ws Machine.neActRegs true stripDims srcReg taskId
+        | some (expTbl, expPreScale, expShift?) =>
+          guardOk (lut == 1 && relu == 0)
+            s!"strip DAG validator (task {taskId}): expected neOp (lut=1, relu=0)"
+          guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
+            s!"strip DAG validator (task {taskId}): expected neScale = {toHex expPreScale.toNat}"
+          let tbl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+          guardOk (tbl == expTbl)
+            s!"strip DAG validator (task {taskId}): decoded LUT mismatch"
+          match expShift? with
+          | none =>
+            guardOk (noShift == 1)
+              s!"strip DAG validator (task {taskId}): expected neOp noShift = 1"
+            validateDagOneSrc info out0 ws Machine.neActLutRegs true stripDims srcReg taskId
+          | some expShift =>
+            guardOk (noShift == 0)
+              s!"strip DAG validator (task {taskId}): expected neOp noShift = 0"
+            let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
+            let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
+            guardOk (shiftEn == 1)
+              s!"strip DAG validator (task {taskId}): expected neActShiftEn enable = 1"
+            let sbWord ← Machine.reg ws regScalarBias "scalarBias"
+            let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
+            guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
+              s!"strip DAG validator (task {taskId}): expected scalarBias = {toHex expShift.toNat}"
+            validateDagOneSrc info out0 ws Machine.neActLutShiftRegs true stripDims srcReg taskId
   | .binary xId zId _ xDims zDims outDims binOp rev =>
     guardOk (xDims.h == hFull && xDims.w == wFull &&
              zDims.h == hFull && zDims.w == wFull &&
@@ -375,6 +380,11 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
   | .cConcat .. => .error s!"strip DAG validator (task {taskId}): cConcat is not eligible for H-strip"
   | .peReduce .. => .error s!"strip DAG validator (task {taskId}): peReduce is not eligible for H-strip"
   | .neChannelReduce .. => .error s!"strip DAG validator (task {taskId}): neChannelReduce is not eligible for H-strip"
+  | .reshape .. => .error s!"strip DAG validator (task {taskId}): reshape is not eligible for H-strip"
+  | .transpose .. => .error s!"strip DAG validator (task {taskId}): transpose is not eligible for H-strip"
+  | .matmulTr .. => .error s!"strip DAG validator (task {taskId}): matmulTr is not eligible for H-strip"
+  | .neMatmul .. => .error s!"strip DAG validator (task {taskId}): neMatmul is not eligible for H-strip"
+  | .matmulJoin .. => .error s!"strip DAG validator (task {taskId}): matmulJoin is not eligible for H-strip"
 
 /-- Validate one stripped `(nd, task)` step at global `taskId` and local node index `localIdx`,
     enforcing:

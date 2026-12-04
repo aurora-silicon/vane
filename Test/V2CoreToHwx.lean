@@ -363,7 +363,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     if (extractCoreDag? gConv9x9).isSome then throw "expected extractCoreDag? gConv9x9 = none"
     validateCoreToAne gConv9x9 aneConvGelu
 
-    -- MatMul passthrough
+    -- MatMul is now modelled when scaleBits is finite & non-zero; zero scaleBits is out-of-scope passthrough
     let gMatmul : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "a", mkTy 4 1 8), (1, "b", mkTy 8 1 6)]
@@ -372,9 +372,18 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gMatmul).isSome then throw "expected extractCoreDag? gMatmul = none"
+    if (extractCoreDag? gMatmul).isNone then throw "expected extractCoreDag? gMatmul = some"
     let aneMatmul ← lowerCoreToAne gMatmul
     let _ ← compileAneProgram aneMatmul .off true
+    let gMatmulZero : SSAGraph CoreOp := {
+      target := .h17
+      inputs := #[(0, "a", mkTy 4 1 8), (1, "b", mkTy 8 1 6)]
+      nodes := #[
+        { name := "mm", op := .matmul false false 0x0000, inputs := #[0, 1], outputs := #[(2, mkTy 4 1 6)] }
+      ]
+      outputs := #[2]
+    }
+    if (extractCoreDag? gMatmulZero).isSome then throw "expected extractCoreDag? gMatmulZero = none"
 
     -- Multi-output graph
     let gMulti : SSAGraph CoreOp := {

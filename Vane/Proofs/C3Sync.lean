@@ -2697,7 +2697,8 @@ private def syncDramPairStep
         else
           let st1 :=
             if st.1[i]!.src1DepKind != wantDepKind then
-              (st.1.set! i { st.1[i]! with src1DepKind := wantDepKind, src1DepDist := min 15 (i - k - 1) }, true)
+              let j := if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
+              (st.1.set! i { st.1[i]! with src1DepKind := wantDepKind, src1DepDist := min 15 (i - j - 1) }, true)
             else st
           let p1 := syncSetSrc1Wait st1.1[i]! fps[k]!.engine
           let st2 := if p1.2 then (st1.1.set! i p1.1, true) else st1
@@ -2853,8 +2854,9 @@ private theorem syncDramPairStep_monoStep
               simp only [hNoHb', Bool.false_eq_true, ↓reduceIte]
               exact hDep0
           · simp only [hRaw, Bool.false_eq_true, ↓reduceIte]
+            let j := if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
             exact monoStep_comp (R := SyncStepMono pre) (fun _ _ _ => SyncStepMono.trans)
-              (setNeDepDist_monoStep pre i hiLt hiNe _ (min 15 (i - k - 1)) hWantEq)
+              (setNeDepDist_monoStep pre i hiLt hiNe _ (min 15 (i - j - 1)) hWantEq)
               (src1WaitWithCascade_monoStep pre fps hbEq latestPeArr hLatPe k i hiLt fps[k]!.engine)
         · simp only [hNeS1, Bool.false_eq_true, ↓reduceIte]
           by_cases hPeS2 : (fps[i]!.engine == .pe && b.port == .src2Dma) = true
@@ -3054,7 +3056,7 @@ private theorem syncDramPairStep_progress
           have hDepD := setNeDepDist_monoStep pre i hiLt
             (by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hNeS1
                 simp only [Bool.and_eq_true] at hNeS1; exact (engine_beq_iff _ _).mp hNeS1.1)
-            wantDepKind (min 15 (i - k - 1))
+            wantDepKind (min 15 (i - (if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k) - 1))
             (by dsimp only [wantDepKind]
                 rw [syncDramWantDepKind_eq_preDramWantDepKind pre initSyncs i hiLt b]
                 simp only [Bool.and_eq_true] at hNeS1

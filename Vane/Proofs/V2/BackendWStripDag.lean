@@ -680,6 +680,11 @@ private theorem evalDagNode_wStrip_neNorm
   | cConcat _ _ _ _ => cases hElig
   | peReduce _ _ _ _ _ _ _ => cases hElig
   | neChannelReduce _ _ _ _ _ => cases hElig
+  | reshape _ _ _ _ _ => cases hElig
+  | transpose _ _ _ _ _ => cases hElig
+  | matmulTr _ _ _ _ _ => cases hElig
+  | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hElig
+  | matmulJoin _ _ _ _ _ _ => cases hElig
 
 private theorem evalDagNodes_wStrip_neNorm {env0 : List (ValueId × TensorDims)} {wFull : Nat} :
     ∀ {sEnv sEnvOut : List (ValueId × TensorDims)} {vEnv1 vEnv2 vEnv1F : DagEnv} {nodes : List DagAneNode},
@@ -793,6 +798,11 @@ private theorem dagNodeValid_stripNodeW {sEnv : List (ValueId × TensorDims)}
   | cConcat _ _ _ _ => cases hElig
   | peReduce _ _ _ _ _ _ _ => cases hElig
   | neChannelReduce _ _ _ _ _ => cases hElig
+  | reshape _ _ _ _ _ => cases hElig
+  | transpose _ _ _ _ _ => cases hElig
+  | matmulTr _ _ _ _ _ => cases hElig
+  | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hElig
+  | matmulJoin _ _ _ _ _ _ => cases hElig
 
 private theorem dagNodesValid_stripNodeW {wFull curW : Nat} (hCurW : 0 < curW) :
     ∀ {sEnv sEnvOut : List (ValueId × TensorDims)} {nodes : List DagAneNode},
@@ -1086,6 +1096,11 @@ private theorem evalDagNode_stripNodeW
   | cConcat _ _ _ _ => cases hElig
   | peReduce _ _ _ _ _ _ _ => cases hElig
   | neChannelReduce _ _ _ _ _ => cases hElig
+  | reshape _ _ _ _ _ => cases hElig
+  | transpose _ _ _ _ _ => cases hElig
+  | matmulTr _ _ _ _ _ => cases hElig
+  | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hElig
+  | matmulJoin _ _ _ _ _ _ => cases hElig
 
 private theorem evalDagNodes_stripNodeW
     {wFull w0 w1 : Nat} (hW01 : w0 < w1) (hW1 : w1 ≤ wFull) :
@@ -1358,37 +1373,44 @@ private theorem validateDagViewCopy_sound_neNorm
         RegionMatches st' liveReg liveD liveT) := by
   unfold validateDagViewCopy at hVal
   obtain ⟨_, hNodupB, hVal⟩ := ex_bind_ws hVal; have hNodupB := guardOk_ws hNodupB
-  obtain ⟨_, hClsRaw, hVal⟩ := ex_bind_ws hVal; have hClsRaw := guardOk_ws hClsRaw
-  obtain ⟨_, hDwReg, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hDwDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hPgi, hVal⟩ := ex_bind_ws hVal; have hPgi := beq_iff_eq.mp (guardOk_ws hPgi)
-  obtain ⟨_, hNcReg, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hKindDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hWideDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hNcOk, hVal⟩ := ex_bind_ws hVal
-  have hNcOk := guardOk_ws hNcOk; simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
-  obtain ⟨_, hNtReg, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hOcgDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hOcg, hVal⟩ := ex_bind_ws hVal; have hOcg := beq_iff_eq.mp (guardOk_ws hOcg)
-  obtain ⟨_, hOpReg, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hNoShDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hReluDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hLutDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hBits, hVal⟩ := ex_bind_ws hVal
-  have hBits := guardOk_ws hBits; simp only [Bool.and_eq_true, beq_iff_eq] at hBits
-  rcases hBits with ⟨⟨hNoSh, hLut0⟩, hRelu0⟩
-  obtain ⟨_, hScReg, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hScDec, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hSc, hOne⟩ := ex_bind_ws hVal; have hSc := beq_iff_eq.mp (guardOk_ws hSc)
-  obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-    validateDagOneSrc_sound hPos hOuts hSrcM hOne neNorm
-  have hClsNeOrView : classifyTask task = .neView ∨ classifyTask task = .neAct := by
-    simp only [Bool.or_eq_true] at hClsRaw
-    exact hClsRaw.imp taskKind_eq_of_beq taskKind_eq_of_beq
-  refine ⟨hDstV, st', ?_, hOuts', hDstM, hOutPres, hFrame⟩
-  unfold Machine.stepTask
-  rcases hClsNeOrView with hCls | hCls <;>
-  · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
+  by_cases hView : (classifyTask task == .neView) = true
+  · simp only [hView, ↓reduceIte] at hVal
+    have hCls : classifyTask task = .neView := taskKind_eq_of_beq hView
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+      validateDagNeViewCopy_sound hPos hOuts hSrcM hVal
+    refine ⟨hDstV, st', ?_, hOuts', hDstM, hOutPres, hFrame⟩
+    unfold Machine.stepTask
+    simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact hStep
+  · simp only [hView] at hVal
+    obtain ⟨_, hClsRaw, hVal⟩ := ex_bind_ws hVal
+    have hCls : classifyTask task = .neAct := taskKind_eq_of_beq (guardOk_ws hClsRaw)
+    obtain ⟨_, hDwReg, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hDwDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hPgi, hVal⟩ := ex_bind_ws hVal; have hPgi := beq_iff_eq.mp (guardOk_ws hPgi)
+    obtain ⟨_, hNcReg, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hKindDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hWideDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hNcOk, hVal⟩ := ex_bind_ws hVal
+    have hNcOk := guardOk_ws hNcOk; simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
+    obtain ⟨_, hNtReg, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hOcgDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hOcg, hVal⟩ := ex_bind_ws hVal; have hOcg := beq_iff_eq.mp (guardOk_ws hOcg)
+    obtain ⟨_, hOpReg, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hNoShDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hReluDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hLutDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hBits, hVal⟩ := ex_bind_ws hVal
+    have hBits := guardOk_ws hBits; simp only [Bool.and_eq_true, beq_iff_eq] at hBits
+    rcases hBits with ⟨⟨hNoSh, hLut0⟩, hRelu0⟩
+    obtain ⟨_, hScReg, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hScDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hSc, hOne⟩ := ex_bind_ws hVal; have hSc := beq_iff_eq.mp (guardOk_ws hSc)
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+      validateDagOneSrc_sound hPos hOuts hSrcM hOne neNorm
+    refine ⟨hDstV, st', ?_, hOuts', hDstM, hOutPres, hFrame⟩
+    unfold Machine.stepTask
+    simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
       hNcOk.1, hNcOk.2, hNtReg, hOcgDec, hOcg, hOpReg, hNoShDec, hNoSh, hReluDec,
       hLutDec, hLut0, hRelu0, hScReg, hScDec, hSc, bne_self_eq_false, beq_self_eq_true,
       Bool.not_true, Bool.or_self, Bool.and_self, Bool.false_eq_true,

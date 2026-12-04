@@ -132,13 +132,79 @@ def matchesCoreNeChannelReduce (rel : List (ValueId × ValueId)) (aIn : ValueId)
     cInDims == aInDims && cOutDims == aOutDims && cKind == aKind
   | _ => false
 
-/-- Propagate `rel` forward through CoreIR identity C-axis slices (`cStart = 0`, `outDims = inDims`)
-    which `LayoutSelect` elides as zero-copy no-ops. -/
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` reshape node under `rel`. -/
+def matchesCoreReshape (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aApplyNorm : Bool) : DagAneNode → Bool
+  | .reshape cIn' _ cInDims cOutDims cApplyNorm =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims && cApplyNorm == aApplyNorm
+  | _ => false
+
+/-- Decidable semantic equivalence of two valid 4D permutations (`perm[0] = 0`) on `inDims`:
+    every output axis gets the same dimension, and every non-trivial (`> 1`) axis maps identically. -/
+def permsEquivOnDims (inDims : TensorDims) (p1 p2 : Array Nat) : Bool :=
+  p1.size == 4 && p2.size == 4 && p1[0]! == 0 && p2[0]! == 0 &&
+  isValidPerm p1 && isValidPerm p2 &&
+  ([1, 2, 3] : List Nat).all fun i =>
+    let d1 := dimAt inDims (p1.getD i 0)
+    let d2 := dimAt inDims (p2.getD i 0)
+    d1 == d2 && (d1 <= 1 || p1.getD i 0 == p2.getD i 0)
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` transpose node under `rel`. -/
+def matchesCoreTranspose (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aPerm : Array Nat) : DagAneNode → Bool
+  | .transpose cIn' _ cInDims cOutDims cPerm =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    permsEquivOnDims aInDims aPerm cPerm
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` matmul transpose node under `rel`. -/
+def matchesCoreMatmulTr (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aHeads aRows aCols : Nat) : DagAneNode → Bool
+  | .matmulTr cIn' _ cHeads cRows cCols =>
+    isRelated rel aIn cIn' && cHeads == aHeads && cRows == aRows && cCols == aCols
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` NE matmul node under `rel`. -/
+def matchesCoreNeMatmul (rel : List (ValueId × ValueId)) (aA aB : ValueId)
+    (aHeads aM aK aN aM0 aTotalM : Nat) (aScaleBits : UInt16) : DagAneNode → Bool
+  | .neMatmul cA' cB' _ cHeads cM cK cN cM0 cTotalM cScaleBits =>
+    isRelated rel aA cA' && isRelated rel aB cB' &&
+    cHeads == aHeads && cM == aM && cK == aK && cN == aN &&
+    cM0 == aM0 && cTotalM == aTotalM && cScaleBits == aScaleBits
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` matmul slice-join node under `rel`. -/
+def matchesCoreMatmulJoin (rel : List (ValueId × ValueId)) (aInIds : List ValueId)
+    (aHeads aTotalM aN : Nat) (aSliceMs : List Nat) : DagAneNode → Bool
+  | .matmulJoin cInIds _ cHeads cTotalM cN cSliceMs =>
+    allRelated rel aInIds cInIds &&
+    cHeads == aHeads && cTotalM == aTotalM && cN == aN && cSliceMs == aSliceMs
+  | _ => false
+
+/-- Propagate `rel` forward through CoreIR identity C-axis slices (`cStart = 0`, `outDims = inDims`),
+    identity bit-preserving reshapes (`outDims = inDims`, `applyNorm = false`), and identity
+    transposes (`perm = #[0, 1, 2, 3]`) which `LayoutSelect` elides as zero-copy no-ops. -/
 def closeIdentitySlices : List DagAneNode → List (ValueId × ValueId) → List (ValueId × ValueId)
   | [], rel => rel
   | .cSlice cIn cOut cInD cOutD cStart :: rest, rel =>
     let rel' :=
       if cStart == 0 && cOutD == cInD then
+        let added := (rel.filter (fun p => p.2 == cIn)).map (fun p => (p.1, cOut))
+        added ++ rel
+      else rel
+    closeIdentitySlices rest rel'
+  | .reshape cIn cOut cInD cOutD false :: rest, rel =>
+    let rel' :=
+      if cOutD == cInD then
+        let added := (rel.filter (fun p => p.2 == cIn)).map (fun p => (p.1, cOut))
+        added ++ rel
+      else rel
+    closeIdentitySlices rest rel'
+  | .transpose cIn cOut cInD cOutD perm :: rest, rel =>
+    let rel' :=
+      if perm == #[0, 1, 2, 3] && cOutD == cInD then
         let added := (rel.filter (fun p => p.2 == cIn)).map (fun p => (p.1, cOut))
         added ++ rel
       else rel
@@ -216,6 +282,41 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
       (cnodes.filter (matchesCoreNeChannelReduce rel aIn aInDims aOutDims aKind)).map DagAneNode.outId
     if cOutIds.isEmpty then
       .error s!"validateCoreToAne: no matching CoreIR neChannelReduce node (kind={repr aKind}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .reshape aIn _ aInDims aOutDims aApplyNorm =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreReshape rel aIn aInDims aOutDims aApplyNorm)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR reshape node (applyNorm={aApplyNorm}) dims={repr aInDims}->{repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .transpose aIn _ aInDims aOutDims aPerm =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreTranspose rel aIn aInDims aOutDims aPerm)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR transpose node (perm={aPerm.toList}) dims={repr aInDims}->{repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .matmulTr aIn _ aHeads aRows aCols =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreMatmulTr rel aIn aHeads aRows aCols)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR matmulTr node ({aHeads}x{aRows}x{aCols}) aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .neMatmul aA aB _ aHeads aM aK aN aM0 aTotalM aScaleBits =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreNeMatmul rel aA aB aHeads aM aK aN aM0 aTotalM aScaleBits)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR neMatmul node (H={aHeads},M={aM}/{aTotalM}@+{aM0},K={aK},N={aN}) aneInputs=(%{aA}, %{aB})"
+    else
+      .ok cOutIds
+  | .matmulJoin aInIds _ aHeads aTotalM aN aSliceMs =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreMatmulJoin rel aInIds aHeads aTotalM aN aSliceMs)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR matmulJoin node (H={aHeads},M={aTotalM},N={aN}) aneInputs={aInIds}"
     else
       .ok cOutIds
 

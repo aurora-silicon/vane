@@ -1736,6 +1736,8 @@ private theorem finalizeAneCompile_cm_eq
       (do
         if strict then
           validateDonationsHwx aneIn c
+          Vane.Backend.ValidateDag.validateScratchDepDistFresh c.hwx c.info
+          Vane.Backend.ValidateDag.validateNeMatmulKeepLive c.hwx c.info
           if a.stripCount == 1 then
             Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info true
           else if a.stripAxis == 2 && a.stripCount > 1 then
@@ -1763,6 +1765,8 @@ private theorem finalizeAneCompile_cm_eq
     cases strict with
     | true =>
       simp only [↓reduceIte] at hOk
+      obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
+      obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
       obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
       split at hOk
       · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl

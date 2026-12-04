@@ -99,6 +99,7 @@ def S_e2e_strict_verified_concurrent : Prop :=
       (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
+      ScratchDepDistFresh fps ∧
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
@@ -144,6 +145,7 @@ def S_e2e_strict_verified_ane_concurrent : Prop :=
       (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
+      ScratchDepDistFresh fps ∧
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneIn.donations ∧
       ∀ (xs : MultiDagAneInputs aneIn hAne),
         (aneOut.stripAxis = 3 → MultiDagInputsNonNaN aneIn hAne xs) →
@@ -178,6 +180,7 @@ def S_e2e_strict_verified_core_direct_concurrent : Prop :=
       (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
+      ScratchDepDistFresh fps ∧
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →

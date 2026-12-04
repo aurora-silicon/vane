@@ -98,10 +98,10 @@ private theorem stepOneSrc_eq_decode_and_micro
       | none =>
         rw [hSrc]; dsimp only [bind, Except.bind]
         rw [hDst]; dsimp only [bind, Except.bind]
-        rw [hSD]; dsimp only [bind, Except.bind]
+        erw [hSD]; dsimp only [bind, Except.bind]
         rw [hSS]; dsimp only [bind, Except.bind]
         rw [hDS]; dsimp only [bind, Except.bind]
-        rw [hL2]; rfl
+        erw [hL2]; rfl
       | some s2 =>
         rw [hs2] at hS2Ok
         have hne : (s2.value != src2CfgValue) = false := by
@@ -111,10 +111,10 @@ private theorem stepOneSrc_eq_decode_and_micro
         simp only [hne, Bool.false_eq_true, ↓reduceIte]
         rw [hSrc]; dsimp only [bind, Except.bind]
         rw [hDst]; dsimp only [bind, Except.bind]
-        rw [hSD]; dsimp only [bind, Except.bind]
+        erw [hSD]; dsimp only [bind, Except.bind]
         rw [hSS]; dsimp only [bind, Except.bind]
         rw [hDS]; dsimp only [bind, Except.bind]
-        rw [hL2]; rfl
+        erw [hL2]; rfl
     have ⟨hc0, hh0, hw0⟩ := decodeDims_pos hDims
     have ⟨hsSrc, hSrcNoOut⟩ := decodeSrcMemPort_props hSrc
     have ⟨hsDst, hDstNoIn⟩ := decodeResMemPort_props hDst
@@ -903,10 +903,10 @@ private theorem stepPePool_eq_decode_and_micro
         rw [hKind]; dsimp only [bind, Except.bind]
         rw [hSrc]; dsimp only [bind, Except.bind]
         rw [hDst]; dsimp only [bind, Except.bind]
-        rw [hSD]; dsimp only [bind, Except.bind]
+        erw [hSD]; dsimp only [bind, Except.bind]
         rw [hSS]; dsimp only [bind, Except.bind]
         rw [hDS]; dsimp only [bind, Except.bind]
-        rw [hL2]; rfl
+        erw [hL2]; rfl
       cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
       | none => exact hRest
       | some s2 =>
@@ -1112,10 +1112,10 @@ private theorem stepNePool_eq_decode_and_micro
         rw [hKind]; dsimp only [bind, Except.bind]
         rw [hSrc]; dsimp only [bind, Except.bind]
         rw [hDst]; dsimp only [bind, Except.bind]
-        rw [hSD]; dsimp only [bind, Except.bind]
+        erw [hSD]; dsimp only [bind, Except.bind]
         rw [hSS]; dsimp only [bind, Except.bind]
         rw [hDS]; dsimp only [bind, Except.bind]
-        rw [hL2]; rfl
+        erw [hL2]; rfl
       cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
       | none => exact hRest
       | some s2 =>
@@ -1683,10 +1683,10 @@ private theorem stepNeChannelReduce_eq_decode_and_micro
         rw [hKind]; dsimp only [bind, Except.bind]
         rw [hSrc]; dsimp only [bind, Except.bind]
         rw [hDst]; dsimp only [bind, Except.bind]
-        rw [hSD]; dsimp only [bind, Except.bind]
+        erw [hSD]; dsimp only [bind, Except.bind]
         rw [hSS]; dsimp only [bind, Except.bind]
         rw [hDS]; dsimp only [bind, Except.bind]
-        rw [hL2]; rfl
+        erw [hL2]; rfl
       cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
       | none => exact hRest
       | some s2 =>
@@ -1780,6 +1780,440 @@ private theorem stepNeChannelReduce_eq_decode_and_micro
       refine ⟨_, rfl, ?_⟩
       have hl2Eq := writeBuf_nonL2_l2 hNeL2 hWr
       rw [← poisonRanges_append, ← hl2Eq]
+
+private theorem stepNeView_eq_decode_and_micro
+    {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
+    (hStep : stepNeView info ws st = .ok st') :
+    ∃ op, decodeNeViewOp info ws = .ok op ∧ DecodedTaskOpWf op ∧
+      ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
+        ops[t]? = some op → mst.prog = st →
+        ∃ mst', evalMicroTrace (machineMicroStep ops) [.s1 t, .s2 t, .c t, .r t] mst = .ok mst' ∧
+          mst'.prog = st' := by
+  unfold stepNeView at hStep
+  unfold decodeNeViewOp
+  cases hkn : ws.find? (fun w => !neViewRegs.contains w.byteAddr) with
+  | some w =>
+    simp only [hkn, unsupported] at hStep
+    obtain ⟨_, hErr, _⟩ := ex_bind_mf hStep; cases hErr
+  | none =>
+    simp only [hkn] at hStep ⊢
+    obtain ⟨⟨batchN, c, h, w⟩, hDims, hStep⟩ := ex_bind_mf hStep
+    rw [hDims]; dsimp only [bind, Except.bind]
+    obtain ⟨th, hTh, hStep⟩ := ex_bind_mf hStep
+    rw [hTh]; dsimp only [bind, Except.bind]
+    obtain ⟨ctrl, hCtrl, hStep⟩ := ex_bind_mf hStep
+    rw [hCtrl]; dsimp only [bind, Except.bind]
+    have hS2 : (match ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+        | some s2 => if (s2.value != src2CfgValue) = true then unsupported "enabled second source port" else pure ()
+        | none => pure ()) = .ok () ∧
+        (do
+          let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+          let src ← decodeNeViewSrcPort info ws batchN c h w
+          let dst ← decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+          checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+          let srcStage? ← decodeNeViewSrcStage ws src c w th ctrl
+          let dstStage? ← decodeNeViewDstStage info.target ws dst c w th ctrl
+          checkIntraTaskL2 (neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+          let srcBuf ← st.readBuf src.target
+          let readOpt (ni ch y x : Nat) : Option UInt16 := srcBuf.getD (src.offset ni ch y x / 2) none
+          if !(List.range batchN).all (fun ni => (List.range c).all fun ch =>
+               (List.range h).all fun y => (List.range w).all fun x => (readOpt ni ch y x).isSome) then
+            .error "input element read by the task holds no value"
+          let st' ← st.writeNeViewBuf dst batchN outC h outW fun ni oc y ox =>
+            let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+            (readOpt ni ic y ix).map neNorm
+          pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
+      cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+      | none => simp only [hs2] at hStep ⊢; exact ⟨rfl, hStep⟩
+      | some s2 =>
+        simp only [hs2] at hStep ⊢
+        have ⟨hne, hStep'⟩ := ex_ite_err hStep
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨rfl, hStep'⟩
+    obtain ⟨hS2Ok, hStep⟩ := hS2
+    obtain ⟨src, hSrc, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨dst, hDst, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨⟨⟩, hSD, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨srcStage?, hSS, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨dstStage?, hDS, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨⟨⟩, hL2, hStep⟩ := ex_bind_mf hStep
+    have hDecOk : (do
+          if let some s2 := ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) then
+            if s2.value != src2CfgValue then unsupported "enabled second source port"
+          let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+          let src ← decodeNeViewSrcPort info ws batchN c h w
+          let dst ← decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+          checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+          let srcStage? ← decodeNeViewSrcStage ws src c w th ctrl
+          let dstStage? ← decodeNeViewDstStage info.target ws dst c w th ctrl
+          checkIntraTaskL2 (neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+          pure (DecodedTaskOp.neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage?)) =
+        .ok (.neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage?) := by
+      have hRest : (do
+          let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+          let src ← decodeNeViewSrcPort info ws batchN c h w
+          let dst ← decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+          checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+          let srcStage? ← decodeNeViewSrcStage ws src c w th ctrl
+          let dstStage? ← decodeNeViewDstStage info.target ws dst c w th ctrl
+          checkIntraTaskL2 (neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+          pure (DecodedTaskOp.neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage?)) =
+        .ok (.neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage?) := by
+        rw [hSrc]; dsimp only [bind, Except.bind]
+        rw [hDst]; dsimp only [bind, Except.bind]
+        erw [hSD]; dsimp only [bind, Except.bind]
+        rw [hSS]; dsimp only [bind, Except.bind]
+        rw [hDS]; dsimp only [bind, Except.bind]
+        erw [hL2]; rfl
+      cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+      | none => exact hRest
+      | some s2 =>
+        rw [hs2] at hS2Ok
+        have hne : (s2.value != src2CfgValue) = false := by
+          cases hb : (s2.value != src2CfgValue) with
+          | false => rfl
+          | true => simp [hb, unsupported] at hS2Ok
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]; exact hRest
+    have ⟨hb0, hc0, hh0, hw0⟩ := decodeNeViewDims_pos hDims
+    have ⟨hsSrc, hSrcNoOut⟩ := decodeNeViewSrcPort_props hSrc
+    have ⟨hsDst, hDstNoIn⟩ := decodeNeViewDstPort_props hDst
+    have ⟨hSSl2, hSSlt⟩ := decodeNeViewSrcStage_props hSS
+    have ⟨hDSl2, hDSlt⟩ := decodeNeViewDstStage_props hDS
+    refine ⟨.neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage?, hDecOk,
+      ⟨hb0, hc0, hh0, hw0, hsSrc, hsDst, hSSl2, hDSl2, hSSlt, hDSlt, hSrcNoOut, hDstNoIn, hL2⟩, ?_⟩
+    intro ops t mst hOps hProg
+    subst hProg
+    obtain ⟨srcBuf, hRd, hStep⟩ := ex_bind_mf hStep
+    have ⟨hAll, hStep⟩ := ex_ite_err hStep
+    obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+    cases hPure
+    have hAllEq : allCoords (batchN * c) h w (fun nc y x =>
+        (if nc < batchN * c ∧ y < h ∧ x < w then srcBuf.getD (src.offset (nc / c) (nc % c) y x / 2) none else none).isSome) =
+        (List.range batchN).all (fun ni => (List.range c).all fun ch =>
+          (List.range h).all fun y => (List.range w).all fun x => (srcBuf.getD (src.offset ni ch y x / 2) none).isSome) := by
+      rw [allCoords_4d_eq batchN c h w]
+      apply allCoords_congr; intro nc hnc y hy x hx; simp [hnc, hy, hx]
+    have hAllFalse : (!allCoords (batchN * c) h w (fun nc y x =>
+        (if nc < batchN * c ∧ y < h ∧ x < w then srcBuf.getD (src.offset (nc / c) (nc % c) y x / 2) none else none).isSome)) = false := by
+      rw [hAllEq]; exact hAll
+    simp only [evalMicroTrace, bind, Except.bind, machineMicroStep, MicroOp.task, hOps, hRd,
+      hAllFalse, Bool.false_eq_true, ↓reduceIte, BEq.refl]
+    let outC := (if ctrl.transposeCW then (w, c) else (c, w)).1
+    let outW := (if ctrl.transposeCW then (w, c) else (c, w)).2
+    have houtC0 : 0 < outC := by dsimp only [outC]; cases ctrl.transposeCW <;> simpa
+    have hValRead : ∀ ni < batchN, ∀ oc < outC, ∀ y < h, ∀ ox < outW,
+        (if ni < batchN ∧ oc < outC ∧ y < h ∧ ox < outW then
+          let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+          (if ni * c + ic < batchN * c ∧ y < h ∧ ix < w then
+            srcBuf.getD (src.offset ((ni * c + ic) / c) ((ni * c + ic) % c) y ix / 2) none
+           else none).map neNorm
+        else none) =
+        (let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+         (srcBuf.getD (src.offset ni ic y ix / 2) none).map neNorm) := by
+      intro ni hni oc hoc y hy ox hox
+      simp only [hni, hoc, hy, hox, and_self, ↓reduceIte]
+      cases htcw : ctrl.transposeCW <;> simp only [outC, outW, htcw, Bool.false_eq_true, ↓reduceIte] at hoc hox ⊢
+      · have hnc : ni * c + oc < batchN * c := by
+          have : (ni + 1) * c ≤ batchN * c := Nat.mul_le_mul_right _ hni
+          rw [Nat.add_mul, Nat.one_mul] at this; omega
+        have hdiv : (ni * c + oc) / c = ni := by
+          rw [Nat.mul_comm ni c, Nat.mul_add_div hc0, Nat.div_eq_of_lt hoc, Nat.add_zero]
+        have hmod : (ni * c + oc) % c = oc := by
+          rw [Nat.mul_comm ni c, Nat.mul_add_mod, Nat.mod_eq_of_lt hoc]
+        simp [hnc, hox, hdiv, hmod]
+      · have hnc : ni * c + ox < batchN * c := by
+          have : (ni + 1) * c ≤ batchN * c := Nat.mul_le_mul_right _ hni
+          rw [Nat.add_mul, Nat.one_mul] at this; omega
+        have hdiv : (ni * c + ox) / c = ni := by
+          rw [Nat.mul_comm ni c, Nat.mul_add_div hc0, Nat.div_eq_of_lt hox, Nat.add_zero]
+        have hmod : (ni * c + ox) % c = ox := by
+          rw [Nat.mul_comm ni c, Nat.mul_add_mod, Nat.mod_eq_of_lt hox]
+        simp [hnc, hoc, hdiv, hmod]
+    cases hDt : dst.target with
+    | l2 =>
+      have hDSnone : dstStage? = none := hDSl2 hDt
+      simp only [ProgState.writeNeViewBuf, hDt, Except.ok.injEq] at hWr
+      subst hWr
+      refine ⟨_, rfl, ?_⟩
+      simp only [hDSnone, Option.toList_none, List.append_nil]
+      congr 1
+      have hCong : writeNeViewDstRegion (poisonRanges mst.prog.l2 srcStage?.toList) dst batchN outC h outW
+          (dst.extent batchN outC h outW) (fun ni oc y ox =>
+            if ni < batchN ∧ oc < outC ∧ y < h ∧ ox < outW then
+              let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+              (if ni * c + ic < batchN * c ∧ y < h ∧ ix < w then
+                srcBuf.getD (src.offset ((ni * c + ic) / c) ((ni * c + ic) % c) y ix / 2) none
+               else none).map neNorm
+            else none) =
+          writeNeViewDstRegion (poisonRanges mst.prog.l2 srcStage?.toList) dst batchN outC h outW
+          (dst.extent batchN outC h outW) (fun ni oc y ox =>
+            let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+            (srcBuf.getD (src.offset ni ic y ix / 2) none).map neNorm) :=
+        writeNeViewDstRegion_val_congr _ _ _ _ _ _ _ hValRead
+      have hComm : poisonRanges (writeNeViewDstRegion mst.prog.l2 dst batchN outC h outW
+          (dst.extent batchN outC h outW) (fun ni oc y ox =>
+            let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+            (srcBuf.getD (src.offset ni ic y ix / 2) none).map neNorm)) srcStage?.toList =
+          writeNeViewDstRegion (poisonRanges mst.prog.l2 srcStage?.toList) dst batchN outC h outW
+          (dst.extent batchN outC h outW) (fun ni oc y ox =>
+            let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+            (srcBuf.getD (src.offset ni ic y ix / 2) none).map neNorm) := by
+        apply writeNeViewDstRegion_poisonRanges_comm srcStage?.toList mst.prog.l2 hsDst
+        intro r hr
+        cases hsr : srcStage? with
+        | none => rw [hsr] at hr; cases hr
+        | some r0 =>
+          rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
+          have hd := checkIntraTaskL2_pairs hL2
+            (l1 := match src.target with
+              | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent batchN c h w }, isWrite := false }]
+              | _ => [])
+            (l2 := { range := { lo := dst.base, hi := dst.base + dst.extent batchN outC h outW }, isWrite := true } ::
+                   (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList)
+            (a := { range := r, isWrite := true })
+            (b := { range := { lo := dst.base, hi := dst.base + dst.extent batchN outC h outW }, isWrite := true })
+            (by simp [neViewL2Accesses, outC, outW, hsr, hDt, List.append_assoc]; rfl)
+            (List.mem_cons_self ..) (Or.inl rfl)
+          unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
+          exact hd
+      dsimp only [outC, outW] at hCong hComm
+      rw [hCong, ← hComm]; rfl
+    | inputSurf a sp | outputSurf a sp | scratch sp =>
+      have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
+      have hVal3 : ∀ ni < batchN, ∀ oc < outC, ∀ y < h, ∀ ox < outW,
+          (if (ni * outC + oc) / outC < batchN ∧ (ni * outC + oc) % outC < outC ∧ y < h ∧ ox < outW then
+            let (ic, ix) := if ctrl.transposeCW then (ox, (ni * outC + oc) % outC) else ((ni * outC + oc) % outC, ox)
+            (if (ni * outC + oc) / outC * c + ic < batchN * c ∧ y < h ∧ ix < w then
+              srcBuf.getD (src.offset (((ni * outC + oc) / outC * c + ic) / c) (((ni * outC + oc) / outC * c + ic) % c) y ix / 2) none
+             else none).map neNorm
+          else none) =
+          (let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+           (srcBuf.getD (src.offset ni ic y ix / 2) none).map neNorm) := by
+        intro ni hni oc hoc y hy ox hox
+        have hdiv : (ni * outC + oc) / outC = ni := by
+          rw [Nat.mul_comm ni outC, Nat.mul_add_div houtC0, Nat.div_eq_of_lt hoc, Nat.add_zero]
+        have hmod : (ni * outC + oc) % outC = oc := by
+          rw [Nat.mul_comm ni outC, Nat.mul_add_mod, Nat.mod_eq_of_lt hoc]
+        rw [hdiv, hmod]
+        exact hValRead ni hni oc hoc y hy ox hox
+      let vOut : Nat → Nat → Nat → Nat → Option UInt16 := fun ni oc y ox =>
+        if (ni * outC + oc) / outC < batchN ∧ (ni * outC + oc) % outC < outC ∧ y < h ∧ ox < outW then
+          let (ic, ix) := if ctrl.transposeCW then (ox, (ni * outC + oc) % outC) else ((ni * outC + oc) % outC, ox)
+          (if (ni * outC + oc) / outC * c + ic < batchN * c ∧ y < h ∧ ix < w then
+            srcBuf.getD (src.offset (((ni * outC + oc) / outC * c + ic) / c) (((ni * outC + oc) / outC * c + ic) % c) y ix / 2) none
+           else none).map neNorm
+        else none
+      have hValWr : mst.prog.writeNeViewBuf dst batchN outC h outW vOut = .ok st1 := by
+        rw [writeNeViewBuf_val_congr mst.prog dst batchN outC h outW hVal3]
+        exact hWr
+      have hW2 := writeNeViewBuf_with_l2 mst.prog
+        (poisonRanges (poisonRanges mst.prog.l2 srcStage?.toList) dstStage?.toList)
+        hNeL2 batchN outC h outW vOut
+      rw [hValWr] at hW2
+      simp only [Except.map] at hW2
+      have hl2Eq := writeNeViewBuf_nonL2_l2 hNeL2 hWr
+      simp only [outC, outW, vOut, BEq.refl, ↓reduceIte] at hW2 ⊢
+      rw [hW2]; refine ⟨_, rfl, ?_⟩; rw [← poisonRanges_append, ← hl2Eq]
+
+private theorem stepNeMatmul_eq_decode_and_micro
+    {info : HwxInfo} {totalTasks taskId : Nat}
+    {ws : Array DecodedWrite} {st st' : ProgState}
+    (hStep : stepNeMatmul info totalTasks taskId ws st = .ok st') :
+    ∃ op, decodeNeMatmulOp info totalTasks taskId ws = .ok op ∧ DecodedTaskOpWf op ∧
+      ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
+        ops[t]? = some op → mst.prog = st →
+        ∃ mst', evalMicroTrace (machineMicroStep ops) [.s1 t, .s2 t, .c t, .r t] mst = .ok mst' ∧
+          mst'.prog = st' := by
+  unfold stepNeMatmul at hStep
+  unfold decodeNeMatmulOp
+  cases hkn : ws.find? (fun w => !neMatmulRegs.contains w.byteAddr) with
+  | some w =>
+    simp only [hkn, unsupported] at hStep
+    obtain ⟨_, hErr, _⟩ := ex_bind_mf hStep; cases hErr
+  | none =>
+    simp only [hkn] at hStep ⊢
+    cases hrel : ws.find? (fun w => info.relocPatchOffsets.contains w.payloadOffset.toUInt32) with
+    | some w =>
+      simp only [hrel] at hStep
+      obtain ⟨_, hErr, _⟩ := ex_bind_mf hStep; cases hErr
+    | none =>
+      simp only [hrel] at hStep ⊢
+      obtain ⟨⟨b, m, k, n⟩, hDims, hStep⟩ := ex_bind_mf hStep
+      rw [hDims]; dsimp only [bind, Except.bind]
+      obtain ⟨ctrl, hCtrl, hStep⟩ := ex_bind_mf hStep
+      rw [hCtrl]; dsimp only [bind, Except.bind]
+      have hS2 : (match ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+          | some s2 => if (s2.value != src2CfgValue) = true then unsupported "enabled second source port" else pure ()
+          | none => pure ()) = .ok () ∧
+          (do
+            let kern ← decodeNeMatmulKernPort info ws taskId (taskId + 1 == totalTasks) b m k
+            let src ← decodeNeMatmulSrcPort info ws b k n
+            let dst ← decodeNeMatmulDstPort info ws b m n
+            checkNeMatmulDisjoint kern src dst b m k n
+            let srcStage? ← decodeNeMatmulSrcStage ws src k n ctrl.stripW
+            let dstStage? ← decodeNeMatmulDstStage info.target ws dst m n ctrl
+            checkIntraTaskL2 (neMatmulL2Accesses src dst b m k n srcStage? dstStage?)
+            let kernBuf ← st.readBuf kern.target
+            let readAOpt (bi mi ki : Nat) : Option UInt16 := kernBuf.getD (kern.offset bi mi ki / 2) none
+            if !allCoords b m k (fun bi mi ki => (readAOpt bi mi ki).isSome) then
+              .error "kernel element read by the task holds no value"
+            let srcBuf ← st.readBuf src.target
+            let readBOpt (bi ki ni : Nat) : Option UInt16 := srcBuf.getD (src.offset bi ki ni / 2) none
+            if !allCoords b k n (fun bi ki ni => (readBOpt bi ki ni).isSome) then
+              .error "input element read by the task holds no value"
+            let st' ← st.writeNeMatmulBuf dst b m n fun bi mi ni =>
+              some (evalNeMatmulCell k ctrl.scaleBits
+                (fun ki => (readAOpt bi mi ki).getD 0x0000)
+                (fun ki => (readBOpt bi ki ni).getD 0x0000))
+            pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
+        cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+        | none => simp only [hs2] at hStep ⊢; exact ⟨rfl, hStep⟩
+        | some s2 =>
+          simp only [hs2] at hStep ⊢
+          have ⟨hne, hStep'⟩ := ex_ite_err hStep
+          simp only [hne, Bool.false_eq_true, ↓reduceIte]
+          exact ⟨rfl, hStep'⟩
+      obtain ⟨hS2Ok, hStep⟩ := hS2
+      obtain ⟨kern, hKern, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨src, hSrc, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨dst, hDst, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨⟨⟩, hSD, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨srcStage?, hSS, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨dstStage?, hDS, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨⟨⟩, hL2, hStep⟩ := ex_bind_mf hStep
+      have hDecOk : (do
+            if let some s2 := ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) then
+              if s2.value != src2CfgValue then unsupported "enabled second source port"
+            let kern ← decodeNeMatmulKernPort info ws taskId (taskId + 1 == totalTasks) b m k
+            let src ← decodeNeMatmulSrcPort info ws b k n
+            let dst ← decodeNeMatmulDstPort info ws b m n
+            checkNeMatmulDisjoint kern src dst b m k n
+            let srcStage? ← decodeNeMatmulSrcStage ws src k n ctrl.stripW
+            let dstStage? ← decodeNeMatmulDstStage info.target ws dst m n ctrl
+            checkIntraTaskL2 (neMatmulL2Accesses src dst b m k n srcStage? dstStage?)
+            pure (DecodedTaskOp.neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage?)) =
+          .ok (.neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage?) := by
+        have hRest : (do
+            let kern ← decodeNeMatmulKernPort info ws taskId (taskId + 1 == totalTasks) b m k
+            let src ← decodeNeMatmulSrcPort info ws b k n
+            let dst ← decodeNeMatmulDstPort info ws b m n
+            checkNeMatmulDisjoint kern src dst b m k n
+            let srcStage? ← decodeNeMatmulSrcStage ws src k n ctrl.stripW
+            let dstStage? ← decodeNeMatmulDstStage info.target ws dst m n ctrl
+            checkIntraTaskL2 (neMatmulL2Accesses src dst b m k n srcStage? dstStage?)
+            pure (DecodedTaskOp.neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage?)) =
+          .ok (.neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage?) := by
+          rw [hKern]; dsimp only [bind, Except.bind]
+          rw [hSrc]; dsimp only [bind, Except.bind]
+          rw [hDst]; dsimp only [bind, Except.bind]
+          rw [hSD]; dsimp only [bind, Except.bind]
+          rw [hSS]; dsimp only [bind, Except.bind]
+          rw [hDS]; dsimp only [bind, Except.bind]
+          rw [hL2]; rfl
+        cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+        | none => exact hRest
+        | some s2 =>
+          rw [hs2] at hS2Ok
+          have hne : (s2.value != src2CfgValue) = false := by
+            cases hb : (s2.value != src2CfgValue) with
+            | false => rfl
+            | true => simp [hb, unsupported] at hS2Ok
+          simp only [hne, Bool.false_eq_true, ↓reduceIte]; exact hRest
+      have ⟨hb0, hm0, hk0, hn0⟩ := decodeNeMatmulDims_pos hDims
+      have ⟨hsKern, hKernNoOut⟩ := decodeNeMatmulKernPort_props hKern
+      have ⟨hsSrc, hSrcNoOut⟩ := decodeNeMatmulSrcPort_props hSrc
+      have ⟨hsDst, hDstNoIn⟩ := decodeNeMatmulDstPort_props hDst
+      have ⟨hSSl2, hSSlt⟩ := decodeNeMatmulSrcStage_props hSS
+      have ⟨hDSl2, hDSlt⟩ := decodeNeMatmulDstStage_props hDS
+      refine ⟨.neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage?, hDecOk,
+        ⟨hb0, hm0, hk0, hn0, hsKern, hsSrc, hsDst, hSSl2, hDSl2, hSSlt, hDSlt,
+          hKernNoOut, hSrcNoOut, hDstNoIn, hL2⟩, ?_⟩
+      intro ops t mst hOps hProg
+      subst hProg
+      obtain ⟨kernBuf, hRdK, hStep⟩ := ex_bind_mf hStep
+      have ⟨hAllA, hStep⟩ := ex_ite_err hStep
+      obtain ⟨srcBuf, hRdS, hStep⟩ := ex_bind_mf hStep
+      have ⟨hAllB, hStep⟩ := ex_ite_err hStep
+      obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+      cases hPure
+      have hAllAFalse : (!allCoords b m k (fun bi mi ki =>
+          (if bi < b ∧ mi < m ∧ ki < k then kernBuf.getD (kern.offset bi mi ki / 2) none else none).isSome)) = false := by
+        have hEq : allCoords b m k (fun bi mi ki =>
+            (if bi < b ∧ mi < m ∧ ki < k then kernBuf.getD (kern.offset bi mi ki / 2) none else none).isSome) =
+            allCoords b m k (fun bi mi ki => (kernBuf.getD (kern.offset bi mi ki / 2) none).isSome) := by
+          apply allCoords_congr; intro bi hbi mi hmi ki hki; simp [hbi, hmi, hki]
+        rw [hEq]; exact hAllA
+      have hAllBFalse : (!allCoords b k n (fun bi ki ni =>
+          (if bi < b ∧ ki < k ∧ ni < n then srcBuf.getD (src.offset bi ki ni / 2) none else none).isSome)) = false := by
+        have hEq : allCoords b k n (fun bi ki ni =>
+            (if bi < b ∧ ki < k ∧ ni < n then srcBuf.getD (src.offset bi ki ni / 2) none else none).isSome) =
+            allCoords b k n (fun bi ki ni => (srcBuf.getD (src.offset bi ki ni / 2) none).isSome) := by
+          apply allCoords_congr; intro bi hbi ki hki ni hni; simp [hbi, hki, hni]
+        rw [hEq]; exact hAllB
+      simp only [evalMicroTrace, bind, Except.bind, machineMicroStep, MicroOp.task, hOps, hRdK,
+        hAllAFalse, hRdS, hAllBFalse, Bool.false_eq_true, ↓reduceIte, BEq.refl]
+      have hOutValEq : ∀ bi < b, ∀ mi < m, ∀ ni < n,
+          (if bi < b ∧ mi < m ∧ ni < n then
+            some (evalNeMatmulCell k ctrl.scaleBits
+              (fun ki => (if bi < b ∧ mi < m ∧ ki < k then kernBuf.getD (kern.offset bi mi ki / 2) none else none).getD 0x0000)
+              (fun ki => (if bi < b ∧ ki < k ∧ ni < n then srcBuf.getD (src.offset bi ki ni / 2) none else none).getD 0x0000))
+          else none) =
+          some (evalNeMatmulCell k ctrl.scaleBits
+            (fun ki => (kernBuf.getD (kern.offset bi mi ki / 2) none).getD 0x0000)
+            (fun ki => (srcBuf.getD (src.offset bi ki ni / 2) none).getD 0x0000)) := by
+        intro bi hbi mi hmi ni hni
+        simp only [hbi, hmi, hni, and_self, ↓reduceIte]
+        congr 1
+        apply evalNeMatmulCell_read_congr
+        · intro ki hki; simp [hki]
+        · intro ki hki; simp [hki]
+      cases hDt : dst.target with
+      | l2 =>
+        have hDSnone : dstStage? = none := hDSl2 hDt
+        simp only [ProgState.writeNeMatmulBuf, hDt, Except.ok.injEq] at hWr
+        subst hWr
+        refine ⟨_, rfl, ?_⟩
+        simp only [hDSnone, Option.toList_none, List.append_nil]
+        congr 1
+        rw [writeNeMatmulDstRegion_val_congr _ _ _ _ _ _ hOutValEq,
+          ← writeNeMatmulDstRegion_poisonRanges_comm srcStage?.toList mst.prog.l2 hsDst]
+        intro r hr
+        cases hsr : srcStage? with
+        | none => rw [hsr] at hr; cases hr
+        | some r0 =>
+          rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
+          have hd := checkIntraTaskL2_pairs hL2
+            (l1 := match src.target with
+              | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent b k n }, isWrite := false }]
+              | _ => [])
+            (l2 := { range := { lo := dst.base, hi := dst.base + dst.extent b m n }, isWrite := true } ::
+                   (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList)
+            (a := { range := r, isWrite := true })
+            (b := { range := { lo := dst.base, hi := dst.base + dst.extent b m n }, isWrite := true })
+            (by simp [neMatmulL2Accesses, hsr, hDt, List.append_assoc]; rfl)
+            (List.mem_cons_self ..) (Or.inl rfl)
+          unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
+          exact hd
+      | inputSurf a sp | outputSurf a sp | scratch sp =>
+        have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
+        let vOut : Nat → Nat → Nat → Option UInt16 := fun bi mi ni =>
+          if bi < b ∧ mi < m ∧ ni < n then
+            some (evalNeMatmulCell k ctrl.scaleBits
+              (fun ki => (if bi < b ∧ mi < m ∧ ki < k then kernBuf.getD (kern.offset bi mi ki / 2) none else none).getD 0x0000)
+              (fun ki => (if bi < b ∧ ki < k ∧ ni < n then srcBuf.getD (src.offset bi ki ni / 2) none else none).getD 0x0000))
+          else none
+        have hValWr : mst.prog.writeNeMatmulBuf dst b m n vOut = .ok st1 := by
+          rw [writeNeMatmulBuf_val_congr mst.prog dst b m n hOutValEq, hWr]
+        have hW2 := writeNeMatmulBuf_with_l2 mst.prog
+          (poisonRanges (poisonRanges mst.prog.l2 srcStage?.toList) dstStage?.toList)
+          hNeL2 b m n vOut
+        rw [hValWr] at hW2
+        simp only [Except.map] at hW2
+        simp only [vOut, BEq.refl, ↓reduceIte] at hW2 ⊢
+        rw [hW2]
+        refine ⟨_, rfl, ?_⟩
+        have hl2Eq := writeNeMatmulBuf_nonL2_l2 hNeL2 hWr
+        rw [← poisonRanges_append, ← hl2Eq]
 
 private theorem stepTask_eq_decode_and_micro
     {hwx : ByteArray} {info : HwxInfo} {totalTasks taskId : Nat}
@@ -1948,8 +2382,8 @@ private theorem stepTask_eq_decode_and_micro
   cases hCl : classifyTask task <;> rw [hCl] at hStep <;> dsimp only at hStep ⊢
   · exact stepNeConv_eq_decode_and_micro hStep
   · exact hNeActHelper hStep
-  · exact hNeActHelper hStep
-  · cases hStep
+  · exact stepNeView_eq_decode_and_micro hStep
+  · exact stepNeMatmul_eq_decode_and_micro hStep
   · obtain ⟨wPc, hPc, hStep⟩ := ex_bind_mf hStep
     obtain ⟨mode, hMode, hStep⟩ := ex_bind_mf hStep
     rw [hPc]; dsimp only [bind, Except.bind]; rw [hMode]; dsimp only [bind, Except.bind]

@@ -1164,9 +1164,9 @@ instance : Fp16Codec UInt16 where
   read-read sharing such as `add(v, v)`), reject same-task source/result overlaps in any
   shared memory target (L2, BAR 3 scratch, or output surface), and poison every DMA staging
   range in `ProgState.l2` to `none`.
-- Standalone `neAct .copy` in multi-task streams emits the standard task header word 4 and
-  classifies as `.neView` (rather than `.neAct`); `stepTask` accepts both `.neAct` and
-  `.neView` while `neCommonLayout` rejects transpose bits (`kind != 0`).
+- Generalized 4D weightless NE view/copy/transpose tasks (`.neView`, `D = 1`, plain copy/reshape
+  and T-mode `C ↔ W` transpose) are executed by their own step `stepNeView`, validating
+  `neViewCommonLayout` (`transposeOut`, `transposeWideGroup`), strides, and staging footprints.
 - Native fp16 NE convolutions (`stepNeConv`, `wide3x3 = 0`) execute bit-exact signed Q15.16 MAC
   accumulation in hardware `(ci, convPhaseTapSlots)` order over decoded `__KERN_0` chunks (both
   uncompressed dense and zero-skipping sparse) with optional bias (`biasInKernel` or `scalarBias`)
@@ -3413,8 +3413,1234 @@ def stepNeChannelReduce (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgSta
     some (evalNeChannelReducePixel cin kind readIn oy ox)
   pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
-/-- Execute one decoded PE, standalone NE activation, fp16 NE convolution, PE/NE pooling,
-    PE reduction, or NE channel reduction task on `ProgState`. -/
+/-! ### Generalized 4D NE View / Transpose (`.neView`, `D = 1`) & Dynamic Runtime-Kernel NE MatMul (`.neMatmul`) -/
+
+/-- Spec-owned T-mode channel group code (`1, 2, 4, 8`) matching `Vane.Verify.vGroupCode`. -/
+def neViewGroupCode (c : Nat) : Nat :=
+  if c <= 16 then 1
+  else if c <= 32 then 2
+  else if c <= 64 then 4
+  else 8
+
+/-- Spec-owned log2 of T-mode channel group code (`0..3`) matching `Vane.Verify.vGroupCodeLog2`. -/
+def neViewGroupCodeLog2 (c : Nat) : Nat :=
+  if c <= 16 then 0
+  else if c <= 32 then 1
+  else if c <= 64 then 2
+  else 3
+
+/-- Spec-owned NE strip width `T = (128 << fat) >> shPref` matching `Vane.Verify.vStripW`. -/
+def neStripW (fat shPref : Nat) : Nat :=
+  (128 <<< fat) >>> shPref
+
+/-- Spec-owned first shift index `i ∈ 0..5` where `(base >>> i) ∣ wd`, matching `Vane.Verify.vFirstDiv`. -/
+def neFirstDiv (wd base : Nat) : Nat :=
+  if (base >>> 0) > 0 && wd % (base >>> 0) == 0 then 0
+  else if (base >>> 1) > 0 && wd % (base >>> 1) == 0 then 1
+  else if (base >>> 2) > 0 && wd % (base >>> 2) == 0 then 2
+  else if (base >>> 3) > 0 && wd % (base >>> 3) == 0 then 3
+  else if (base >>> 4) > 0 && wd % (base >>> 4) == 0 then 4
+  else if (base >>> 5) > 0 && wd % (base >>> 5) == 0 then 5
+  else 6
+
+/-- Spec-owned shift coverage helper matching `Vane.Verify.vCover`. -/
+def neCover (wAligned stripW base : Nat) : Nat :=
+  if stripW == 0 || wAligned == 0 then 6
+  else if wAligned <= stripW then min 4 (neFirstDiv wAligned base)
+  else
+    let fullDiv := neFirstDiv stripW base
+    let rem := wAligned % stripW
+    let mx := if rem == 0 then fullDiv else max fullDiv (neFirstDiv rem base)
+    min 4 mx
+
+/-- Spec-owned minimum `shMax` coverage helper matching `Vane.Verify.vCoverMin`. -/
+def neCoverMin (w stripW fat : Nat) : Nat :=
+  let wuBase : Nat := (128 : Nat) <<< fat
+  let c8 := neCover (alignUp w 8) stripW wuBase
+  let c16 := neCover (alignUp w 16) stripW wuBase
+  let c32 := neCover (alignUp w 32) stripW wuBase
+  let c64 := neCover (alignUp w 64) stripW wuBase
+  min (min c8 c16) (min c32 c64)
+
+/-- Spec-owned direct-mode predicate matching `Vane.Verify.vIsDirect`. -/
+def neIsDirect (target : Target) (fat shMax wout : Nat) : Bool :=
+  target.profile.directThreshold fat shMax >= min 32 wout
+
+/-- Spec-owned staged result channel stride matching `Vane.Verify.vDchs`. -/
+def neDchs (wout stripW : Nat) : Nat :=
+  2 * min (alignUp wout 8) (max stripW 32)
+
+/-- Every register a weightless NE view/copy/transpose task (`.neView`) may write. -/
+def neViewRegs : List Nat :=
+  neActRegs ++ [
+    regDin, regDout,
+    regSrc1DmaDStride, regSrc1DmaNStride,
+    regResDmaDStride, regResDmaNStride]
+
+/-- Decode NE view dimensions `(batchN, c, h, w)` restricted to `D = 1`. -/
+def decodeNeViewDims (ws : Array DecodedWrite) :
+    Except String (Nat × Nat × Nat × Nat) := do
+  let w := (← decodeFieldChecked (dim16Layout "Win") (← reg ws regWin "Win") "val").toNat
+  let h := (← decodeFieldChecked (dim16Layout "Hin") (← reg ws regHin "Hin") "val").toNat
+  let c := (← reg ws regCin "Cin").toNat
+  let wout := (← decodeFieldChecked (dim16Layout "Wout") (← reg ws regWout "Wout") "val").toNat
+  let hout := (← decodeFieldChecked (dim16Layout "Hout") (← reg ws regHout "Hout") "val").toNat
+  let cout := (← reg ws regCout "Cout").toNat
+  let dIn ← match ws.find? (·.byteAddr == regDin) with
+    | some wd => pure (← decodeFieldChecked (dim16Layout "Din") wd.value "val").toNat
+    | none => pure 1
+  let dOut ← match ws.find? (·.byteAddr == regDout) with
+    | some wd => pure (← decodeFieldChecked (dim16Layout "Dout") wd.value "val").toNat
+    | none => pure 1
+  let batchN ← match ws.find? (·.byteAddr == regBatchN) with
+    | some wn => pure (← decodeFieldChecked (dim16Layout "BatchN") wn.value "val").toNat
+    | none => pure 1
+  if dIn != 1 || dOut != 1 then
+    unsupported s!"NE view D > 1 (Din={dIn}, Dout={dOut})"
+  if w == 0 || h == 0 || c == 0 || batchN == 0 then
+    .error s!"NE view: invalid dims (N={batchN}, C={c}, H={h}, W={w})"
+  if wout != w || hout != h || cout != c then
+    .error s!"NE view: output dims ({cout}x{hout}x{wout}) != input dims ({c}x{h}x{w})"
+  pure (batchN, c, h, w)
+
+/-- Decoded NE view control parameters `(transposeCW, f, ocg, fat, shMin, shMax, stripW, tmin)`. -/
+structure NeViewCtrl where
+  transposeCW : Bool
+  f : Nat
+  ocg : Nat
+  fat : Nat
+  shMin : Nat
+  shMax : Nat
+  stripW : Nat
+  tmin : Nat
+  deriving Repr, BEq, DecidableEq
+
+/-- Decode and validate NE view control registers (`targetCfg`, `neViewCommon`, `dwGroups`,
+    `neTile`, `neOp`, `neScale`), mirroring `Vane.Verify.verifyNeViewTaskMulti` 1:1. -/
+def decodeNeViewCtrl (target : Target) (ws : Array DecodedWrite) (c w : Nat) :
+    Except String NeViewCtrl := do
+  if (← reg ws regTargetCfg "targetCfg") != targetCfgValue target then
+    .error s!"NE view: targetCfg != expected {toHex (targetCfgValue target).toNat}"
+  let neCom ← reg ws regNeCommon "neCommon"
+  let kind := (← decodeFieldChecked neViewCommonLayout neCom "kind").toNat
+  let shPref := (← decodeFieldChecked neViewCommonLayout neCom "shPref").toNat
+  let shMin := (← decodeFieldChecked neViewCommonLayout neCom "shMin").toNat
+  let shMax := (← decodeFieldChecked neViewCommonLayout neCom "shMax").toNat
+  let f := (← decodeFieldChecked neViewCommonLayout neCom "F").toNat
+  let tOutBit := (← decodeFieldChecked neViewCommonLayout neCom "transposeOut").toNat
+  let tWideBit := (← decodeFieldChecked neViewCommonLayout neCom "transposeWideGroup").toNat
+  if kind != 0 then
+    .error s!"NE view: neViewCommon kind={kind} != 0"
+  if shPref > shMin || shMin > shMax || shMax > 4 then
+    .error s!"NE view: invalid shifts shPref={shPref}, shMin={shMin}, shMax={shMax}"
+  let transposeCW := tOutBit == 1
+  let expCode := if transposeCW then neViewGroupCode c else 1
+  let expOcg := if transposeCW then neViewGroupCodeLog2 c else 0
+  let expWide : Nat := if transposeCW && expCode >= 2 then 1 else 0
+  let gotCode := (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn").toNat
+  if gotCode != expCode then
+    .error s!"NE view: dwGroups groupCode={gotCode} != expected {expCode}"
+  if tWideBit != expWide then
+    .error s!"NE view: transposeWideGroup={tWideBit} != expected {expWide}"
+  let neTile ← reg ws regNeTile "neTile"
+  let ocg := (← decodeFieldChecked neTileLayout neTile "ocg").toNat
+  let fat := (← decodeFieldChecked neTileLayout neTile "fat").toNat
+  let wu := (← decodeFieldChecked neTileLayout neTile "WU").toNat
+  if ocg != expOcg then
+    .error s!"NE view: neTile ocg={ocg} != expected {expOcg}"
+  if fat > 1 || wu > 3 then
+    .error s!"NE view: invalid neTile (WU={wu}, F={f}, fat={fat})"
+  let stripW := neStripW fat shPref
+  let tmin := neStripW fat shMin
+  if stripW < 8 || stripW > 256 || tmin < 8 || tmin > 256 then
+    .error s!"NE view: strip width T={stripW}, tmin={tmin} outside [8, 256]"
+  if transposeCW then
+    if f > 4 then
+      .error s!"NE view: T-mode F={f} exceeds 4"
+    let maxCov := (1 : Nat) <<< (f + ocg)
+    if c > maxCov then
+      .error s!"NE view: T-mode C={c} exceeds 2^(F+ocg)={maxCov}"
+    let minShMax := neCoverMin w stripW fat
+    if shMax < minShMax then
+      .error s!"NE view: T-mode shMax={shMax} < coverMin={minShMax}"
+  if (← reg ws regNeOp "neOp") != neOpViewCopy then
+    .error "NE view: neOp != neOpViewCopy"
+  if (← reg ws regNeScale "neScale") != neScaleOne then
+    .error "NE view: neScale != neScaleOne"
+  pure { transposeCW, f, ocg, fat, shMin, shMax, stripW, tmin }
+
+/-- Decode one 64B-aligned DMA view stride register, mirroring `verifyNeViewTaskMulti.checkViewStride`. -/
+def decodeNeViewDmaStride (ws : Array DecodedWrite) (dim addr : Nat) (nm dirLbl : String) :
+    Except String Nat :=
+  match ws.find? (·.byteAddr == addr) with
+  | some wr =>
+    let sv := wr.value.toNat
+    if sv % 64 != 0 then
+      .error s!"NE view {dirLbl}: {nm} ({sv}) is not 64-byte aligned"
+    else if dim > 1 && sv == 0 then
+      .error s!"NE view {dirLbl}: {nm} must be > 0 for dim={dim} > 1"
+    else pure sv
+  | none =>
+    if dim > 1 then
+      .error s!"NE view {dirLbl}: missing required stride {nm} ({toHex addr}) for dim={dim} > 1"
+    else pure 0
+
+/-- 4D strided source port for an NE view task (`N × C × H × W`, `D = 1`) in L2 or DMA. -/
+structure NeViewSrcPort where
+  target : MemTarget
+  base : Nat
+  nStride : Nat
+  cStride : Nat
+  hStride : Nat
+  isL2 : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `(ni, ch, y, x)` in an NE view source port. -/
+def NeViewSrcPort.offset (p : NeViewSrcPort) (ni ch y x : Nat) : Nat :=
+  p.base + ni * p.nStride + ch * p.cStride + y * p.hStride + 2 * x
+
+/-- 64-byte aligned byte extent of an NE view source port over `batchN × c × h × w`. -/
+def NeViewSrcPort.extent (p : NeViewSrcPort) (batchN c h w : Nat) : Nat :=
+  if p.isL2 then
+    alignUp (h * p.hStride) 64
+  else
+    alignUp (2 * w + (h - 1) * p.hStride + (c - 1) * p.cStride + (batchN - 1) * p.nStride) 64
+
+/-- View a `BatchN = 1` `NeViewSrcPort` as a 3D `MemRegion` (for plain copy interoperability). -/
+def NeViewSrcPort.toMemRegion3D (p : NeViewSrcPort) (c h w : Nat) : MemRegion :=
+  if p.isL2 then
+    { target := .l2
+      port := { layout := .hcw, base := p.base, chanStride := p.cStride, rowStride := p.hStride } }
+  else
+    let row := if h == 1 then alignUp (2 * w) 64 else p.hStride
+    let plane := if c == 1 then h * row else p.cStride
+    { target := p.target
+      port := { layout := .chw, base := p.base, chanStride := plane, rowStride := row } }
+
+/-- Decode and bounds-check an NE view source port (`src1`) in L2 or DMA mode. -/
+def decodeNeViewSrcPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (batchN c h w : Nat) : Except String NeViewSrcPort := do
+  let cfgLayout := portCfgMultiLayout "src1Cfg"
+  let cfgWord ← reg ws regSrc1Cfg "src1Cfg"
+  let mode ← decodeFieldChecked cfgLayout cfgWord "mode"
+  if (← decodeFieldChecked cfgLayout cfgWord "P") != 1 then
+    unsupported "NE view source port P != 1"
+  if mode == portModeL2 then
+    if batchN != 1 then
+      .error "NE view source port: L2-resident src1 requires BatchN = 1"
+    if (ws.find? (·.byteAddr == regSrc1RowBytesA)).isSome ||
+       (ws.find? (·.byteAddr == regSrc1RowBytesB)).isSome then
+      .error "NE view source port: L2-resident src1 must omit src1RowBytesA/B"
+    let base := (← reg ws regSrc1Base "src1Base").toNat
+    if base % 64 != 0 then
+      .error s!"NE view source port: L2 base {base} not 64-byte aligned"
+    let expChs := 2 * alignUp w 8
+    let expRow := c * expChs
+    let chs := (← reg ws regSrc1ChanStride "src1ChanStride").toNat
+    let row := (← reg ws regSrc1RowStride "src1RowStride").toNat
+    if chs != expChs then
+      .error s!"NE view source port: L2 src1ChanStride {chs} != expected {expChs}"
+    if row != expRow then
+      .error s!"NE view source port: L2 src1RowStride {row} != expected {expRow}"
+    let port : NeViewSrcPort := {
+      target := .l2, base := base, nStride := 0, cStride := chs, hStride := row, isL2 := true
+    }
+    let ext := port.extent batchN c h w
+    if base + ext > l2CapacityBytes then
+      .error s!"NE view source port: L2 range [{base}, {base + ext}) exceeds L2 capacity {l2CapacityBytes}"
+    pure port
+  else if mode == portModeDma then
+    if (← reg ws regSrc1Fmt "src1Fmt") != srcFmtWordP1 then
+      unsupported "NE view source port DMA format"
+    let some wLo := ws.find? (·.byteAddr == regSrc1BaseLo) | .error "NE view source port: missing base low register"
+    let some wHi := ws.find? (·.byteAddr == regSrc1BaseHi) | .error "NE view source port: missing base high register"
+    let some slot := wLo.barSlot | .error "NE view source port: base register carries no BAR slot"
+    if wHi.barSlot != some slot then
+      .error "NE view source port: base low/high BAR slot mismatch"
+    let base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    if base % 64 != 0 then
+      .error s!"NE view source port: DMA base {base} not 64-byte aligned"
+    let hStride ← decodeNeViewDmaStride ws h regSrc1DmaRowStride "src1DmaRowStride" "input DMA"
+    let cStride ← decodeNeViewDmaStride ws c regSrc1DmaPlaneStride "src1DmaPlaneStride" "input DMA"
+    let _ ← decodeNeViewDmaStride ws 1 regSrc1DmaDStride "src1DmaDStride" "input DMA"
+    let nStride ← decodeNeViewDmaStride ws batchN regSrc1DmaNStride "src1DmaNStride" "input DMA"
+    let rawInExt := 2 * w + (h - 1) * hStride + (c - 1) * cStride + (batchN - 1) * nStride
+    let alignedInEnd := alignUp (base + rawInExt) 64
+    match ← resolveBarTarget info slot with
+    | .surface s =>
+      if s.direction != .input then
+        unsupported "NE view source port bound to a non-input surface"
+      if alignedInEnd > min s.span.toNat s.sect.size.toNat then
+        .error s!"NE view source port: out of bounds [{base}, {alignedInEnd}) exceeds surface '{s.shortName}'"
+      pure { target := .inputSurf s.sect.addr s.span.toNat, base, nStride, cStride, hStride, isL2 := false }
+    | .scratch sc =>
+      if slot != barSlotScratch then
+        .error s!"NE view source port: scratch BAR slot {slot} != {barSlotScratch}"
+      if alignedInEnd > sc.size.toNat then
+        .error s!"NE view source port: out of bounds [{base}, {alignedInEnd}) exceeds scratch size {sc.size}"
+      pure { target := .scratch sc.size.toNat, base, nStride, cStride, hStride, isL2 := false }
+    | .kernel _ => unsupported "NE view source port bound to the kernel section"
+    | .configZero => .error s!"NE view source port: BAR slot {slot} has zero base"
+  else
+    unsupported s!"NE view source port mode {mode}"
+
+/-- Enumeration of the 6 axis orderings `(inner, mid, outer)` of `(N, outC, H)` for
+    injective non-overlapping 4D NE view writes. -/
+inductive NeViewAxisOrder where
+  | hcn  -- H inner, outC mid, N outer (standard NCHW)
+  | chn  -- outC inner, H mid, N outer (NHCW / L2 HCW)
+  | hnc  -- H inner, N mid, outC outer
+  | nhc  -- N inner, H mid, outC outer
+  | cnh  -- outC inner, N mid, H outer
+  | nch  -- N inner, outC mid, H outer
+  deriving Repr, BEq, DecidableEq
+
+/-- Decidable non-overlap check for an ordered triple of axes `(inner, mid, outer)` with
+    dimensions `(da, db, dc)` and strides `(sa, sb, sc)` above base row width `rowW`. -/
+def neViewAxisOrderOk (rowW da sa db sb dc sc : Nat) : Bool :=
+  let okA := da <= 1 || rowW <= sa
+  let span1 := if da > 1 then da * sa else rowW
+  let okB := db <= 1 || span1 <= sb
+  let span2 := if db > 1 then db * sb else span1
+  let okC := dc <= 1 || span2 <= sc
+  okA && okB && okC
+
+/-- Return the first valid non-overlapping axis ordering of `(N, outC, H)` for base row width `rowW`. -/
+def neViewFindAxisOrder (rowW n nSt outC cSt h hSt : Nat) : Option NeViewAxisOrder :=
+  if neViewAxisOrderOk rowW h hSt outC cSt n nSt then some .hcn
+  else if neViewAxisOrderOk rowW outC cSt h hSt n nSt then some .chn
+  else if neViewAxisOrderOk rowW h hSt n nSt outC cSt then some .hnc
+  else if neViewAxisOrderOk rowW n nSt h hSt outC cSt then some .nhc
+  else if neViewAxisOrderOk rowW outC cSt n nSt h hSt then some .cnh
+  else if neViewAxisOrderOk rowW n nSt outC cSt h hSt then some .nch
+  else none
+
+/-- Decidable check that 4D NE view destination strides `(nSt, cSt, hSt)` are non-overlapping
+    and injective across `(n, outC, h)` for base row width `rowW`. -/
+def neViewDstInjective (rowW n nSt outC cSt h hSt : Nat) : Bool :=
+  (neViewFindAxisOrder rowW n nSt outC cSt h hSt).isSome
+
+/-- Decode one axis coordinate and remainder from byte offset `rem`. -/
+def decodeAxis (d s rem : Nat) : Nat × Nat :=
+  if d > 1 then (rem / s, rem % s) else (0, rem)
+
+/-- Decode 3 ordered axes `(outer c, mid b, inner a)` plus intra-row byte offset `xb` from `j`. -/
+def decode3Axes (da sa db sb dc sc j : Nat) : Nat × Nat × Nat × Nat :=
+  let (vc, r1) := decodeAxis dc sc j
+  let (vb, r2) := decodeAxis db sb r1
+  let (va, xb) := decodeAxis da sa r2
+  (vc, vb, va, xb)
+
+/-- 4D strided result port for an NE view task (`N × outC × H × outW`, `D = 1`) in L2 or DMA. -/
+structure NeViewDstPort where
+  target : MemTarget
+  base : Nat
+  nStride : Nat
+  cStride : Nat
+  hStride : Nat
+  isL2 : Bool
+  axisOrder : NeViewAxisOrder
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `(ni, oc, y, ox)` in an NE view result port. -/
+def NeViewDstPort.offset (p : NeViewDstPort) (ni oc y ox : Nat) : Nat :=
+  p.base + ni * p.nStride + oc * p.cStride + y * p.hStride + 2 * ox
+
+/-- 64-byte aligned byte extent of an NE view result port over `batchN × outC × h × outW`. -/
+def NeViewDstPort.extent (p : NeViewDstPort) (batchN outC h outW : Nat) : Nat :=
+  if p.isL2 then
+    alignUp (h * p.hStride) 64
+  else
+    alignUp (2 * outW + (h - 1) * p.hStride + (outC - 1) * p.cStride + (batchN - 1) * p.nStride) 64
+
+/-- View a `BatchN = 1`, plain-mode `NeViewDstPort` (L2 or `.hcn` DMA) as a 3D `MemRegion`. -/
+def NeViewDstPort.toMemRegion3D (p : NeViewDstPort) (c h w : Nat) : MemRegion :=
+  if p.isL2 then
+    { target := .l2
+      port := { layout := .hcw, base := p.base, chanStride := p.cStride, rowStride := p.hStride } }
+  else
+    let row := if h == 1 then alignUp (2 * w) 64 else p.hStride
+    let plane := if c == 1 then h * row else p.cStride
+    { target := p.target
+      port := { layout := .chw, base := p.base, chanStride := plane, rowStride := row } }
+
+/-- Ordered `(da, sa, db, sb, dc, sc)` tuple for `p.axisOrder` given `(batchN, outC, h)`. -/
+def NeViewDstPort.orderedAxes (p : NeViewDstPort) (batchN outC h : Nat) :
+    Nat × Nat × Nat × Nat × Nat × Nat :=
+  match p.axisOrder with
+  | .hcn => (h, p.hStride, outC, p.cStride, batchN, p.nStride)
+  | .chn => (outC, p.cStride, h, p.hStride, batchN, p.nStride)
+  | .hnc => (h, p.hStride, batchN, p.nStride, outC, p.cStride)
+  | .nhc => (batchN, p.nStride, h, p.hStride, outC, p.cStride)
+  | .cnh => (outC, p.cStride, batchN, p.nStride, h, p.hStride)
+  | .nch => (batchN, p.nStride, outC, p.cStride, h, p.hStride)
+
+/-- Map decoded `(vc, vb, va)` back to `(ni, oc, y)` according to `axisOrder`. -/
+def NeViewAxisOrder.unpack : NeViewAxisOrder → Nat → Nat → Nat → Nat × Nat × Nat
+  | .hcn, vc, vb, va => (vc, vb, va)
+  | .chn, vc, vb, va => (vc, va, vb)
+  | .hnc, vc, vb, va => (vb, vc, va)
+  | .nhc, vc, vb, va => (va, vc, vb)
+  | .cnh, vc, vb, va => (vb, va, vc)
+  | .nch, vc, vb, va => (va, vb, vc)
+
+/-- Exact inverse of `NeViewDstPort.offset` inside `batchN × outC × h × outW` when strides
+    satisfy `neViewAxisOrderOk` for `p.axisOrder`. -/
+def NeViewDstPort.coordOf (p : NeViewDstPort) (batchN outC h outW byteOff : Nat) :
+    Option (Nat × Nat × Nat × Nat) :=
+  if byteOff < p.base then none
+  else
+    let j := byteOff - p.base
+    let (da, sa, db, sb, dc, sc) := p.orderedAxes batchN outC h
+    let (vc, vb, va, xb) := decode3Axes da sa db sb dc sc j
+    if vc < dc ∧ vb < db ∧ va < da ∧ xb % 2 = 0 ∧ xb / 2 < outW then
+      let (ni, oc, y) := p.axisOrder.unpack vc vb va
+      some (ni, oc, y, xb / 2)
+    else none
+
+/-- `true` iff byte `byteOff` lies within a written 64B-aligned DMA row (or L2 region) of
+    an NE view write. -/
+def NeViewDstPort.inWrittenRow (p : NeViewDstPort) (batchN outC h outW byteOff : Nat) : Bool :=
+  if byteOff < p.base then false
+  else if p.isL2 then
+    byteOff < p.base + p.extent batchN outC h outW
+  else
+    let j := byteOff - p.base
+    let (da, sa, db, sb, dc, sc) := p.orderedAxes batchN outC h
+    let (vc, vb, va, xb) := decode3Axes da sa db sb dc sc j
+    vc < dc && vb < db && va < da && xb < alignUp (2 * outW) 64
+
+/-- Decode and bounds-check an NE view result port (`res`) in L2 or DMA mode, enforcing
+    exact `ane_hx_dma_tile` kernel/actual bounds and injective non-overlapping strides. -/
+def decodeNeViewDstPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (batchN c h w : Nat) (transposeCW : Bool) : Except String NeViewDstPort := do
+  let cfgWord ← reg ws regResCfg "resCfg"
+  let mode ← decodeFieldChecked resCfgMultiLayout cfgWord "mode"
+  if (← decodeFieldChecked resCfgMultiLayout cfgWord "P") != 1 then
+    unsupported "NE view result port P != 1"
+  let (outW, outC) := if transposeCW then (c, w) else (w, c)
+  if mode == portModeL2 then
+    if transposeCW || batchN != 1 then
+      .error "NE view result port: L2-resident res requires !transposeCW and BatchN = 1"
+    if (ws.find? (·.byteAddr == regResRowBytesA)).isSome ||
+       (ws.find? (·.byteAddr == regResRowBytesB)).isSome then
+      .error "NE view result port: L2-resident res must omit resRowBytesA/B"
+    let base := (← reg ws regResBase "resBase").toNat
+    if base % 64 != 0 then
+      .error s!"NE view result port: L2 base {base} not 64-byte aligned"
+    let expChs := 2 * alignUp outW 8
+    let expRow := outC * expChs
+    let chs := (← reg ws regResChanStride "resChanStride").toNat
+    let row := (← reg ws regResRowStride "resRowStride").toNat
+    if chs != expChs then
+      .error s!"NE view result port: L2 resChanStride {chs} != expected {expChs}"
+    if row != expRow then
+      .error s!"NE view result port: L2 resRowStride {row} != expected {expRow}"
+    let port : NeViewDstPort := {
+      target := .l2, base := base, nStride := 0, cStride := chs, hStride := row,
+      isL2 := true, axisOrder := .chn
+    }
+    let ext := port.extent batchN outC h outW
+    if base + ext > l2CapacityBytes then
+      .error s!"NE view result port: L2 range [{base}, {base + ext}) exceeds L2 capacity {l2CapacityBytes}"
+    pure port
+  else if mode == portModeDma then
+    if (← reg ws regResFmt "resFmt") != resFmtWordP1 then
+      unsupported "NE view result port DMA format"
+    let some wLo := ws.find? (·.byteAddr == regResBaseLo) | .error "NE view result port: missing base low register"
+    let some wHi := ws.find? (·.byteAddr == regResBaseHi) | .error "NE view result port: missing base high register"
+    let some slot := wLo.barSlot | .error "NE view result port: base register carries no BAR slot"
+    if wHi.barSlot != some slot then
+      .error "NE view result port: base low/high BAR slot mismatch"
+    let base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    if base % 64 != 0 then
+      .error s!"NE view result port: DMA base {base} not 64-byte aligned"
+    let hStride ← decodeNeViewDmaStride ws h regResDmaRowStride "resDmaRowStride" "output DMA"
+    let cStride ← decodeNeViewDmaStride ws outC regResDmaPlaneStride "resDmaPlaneStride" "output DMA"
+    let _ ← decodeNeViewDmaStride ws 1 regResDmaDStride "resDmaDStride" "output DMA"
+    let nStride ← decodeNeViewDmaStride ws batchN regResDmaNStride "resDmaNStride" "output DMA"
+    let rowW := alignUp (2 * outW) 64
+    let some ord := neViewFindAxisOrder rowW batchN nStride outC cStride h hStride
+      | .error s!"NE view result port: overlapping non-injective output strides (N={batchN}:{nStride}, C={outC}:{cStride}, H={h}:{hStride}, rowW={rowW})"
+    let rawKernelOutExt := 2 * w + (h - 1) * hStride + (c - 1) * cStride + (batchN - 1) * nStride
+    let alignedKernelOutEnd := alignUp (base + rawKernelOutExt) 64
+    let rawActualOutExt := 2 * outW + (h - 1) * hStride + (outC - 1) * cStride + (batchN - 1) * nStride
+    let alignedActualOutEnd := alignUp (base + rawActualOutExt) 64
+    match ← resolveBarTarget info slot with
+    | .surface s =>
+      if s.direction != .output then
+        unsupported "NE view result port bound to a non-output surface"
+      let cap := min s.span.toNat s.sect.size.toNat
+      if alignedKernelOutEnd > cap then
+        .error s!"NE view result port: kernel DMA bound [{base}, {alignedKernelOutEnd}) exceeds surface '{s.shortName}'"
+      if alignedActualOutEnd > cap then
+        .error s!"NE view result port: actual write bound [{base}, {alignedActualOutEnd}) exceeds surface '{s.shortName}'"
+      pure { target := .outputSurf s.sect.addr s.span.toNat, base, nStride, cStride, hStride,
+             isL2 := false, axisOrder := ord }
+    | .scratch sc =>
+      if slot != barSlotScratch then
+        .error s!"NE view result port: scratch BAR slot {slot} != {barSlotScratch}"
+      let cap := sc.size.toNat
+      if alignedKernelOutEnd > cap then
+        .error s!"NE view result port: kernel DMA bound [{base}, {alignedKernelOutEnd}) exceeds scratch size {cap}"
+      if alignedActualOutEnd > cap then
+        .error s!"NE view result port: actual write bound [{base}, {alignedActualOutEnd}) exceeds scratch size {cap}"
+      pure { target := .scratch sc.size.toNat, base, nStride, cStride, hStride,
+             isL2 := false, axisOrder := ord }
+    | .kernel _ => unsupported "NE view result port bound to the kernel section"
+    | .configZero => .error s!"NE view result port: BAR slot {slot} has zero base"
+  else
+    unsupported s!"NE view result port mode {mode}"
+
+/-- Write a 4D `batchN × outC × h × outW` NE view result through `p` into `buf`. -/
+def writeNeViewDstRegion (buf : Surface UInt16) (p : NeViewDstPort) (batchN outC h outW ext : Nat)
+    (val : Nat → Nat → Nat → Nat → Option UInt16) : Surface UInt16 :=
+  Array.ofFn (n := max buf.size ((p.base + ext) / 2)) fun i =>
+    match p.coordOf batchN outC h outW (2 * i.val) with
+    | some (ni, oc, y, ox) => val ni oc y ox
+    | none =>
+      if p.inWrittenRow batchN outC h outW (2 * i.val) then none
+      else buf.getD i.val none
+
+/-- Write an NE view result region through `p` into its target buffer in `ProgState`. -/
+def ProgState.writeNeViewBuf (st : ProgState) (p : NeViewDstPort) (batchN outC h outW : Nat)
+    (val : Nat → Nat → Nat → Nat → Option UInt16) : Except String ProgState :=
+  let ext := p.extent batchN outC h outW
+  match p.target with
+  | .inputSurf _ _ => .error "cannot write to an input surface"
+  | .outputSurf addr _ =>
+    if st.outputs.any (fun q => q.1.sect.addr == addr) then
+      .ok { st with
+        outputs := st.outputs.map fun q =>
+          if q.1.sect.addr == addr then (q.1, writeNeViewDstRegion q.2 p batchN outC h outW ext val) else q }
+    else
+      .error s!"output surface at {toHex addr.toNat} not found in machine state"
+  | .l2 => .ok { st with l2 := writeNeViewDstRegion st.l2 p batchN outC h outW ext val }
+  | .scratch _ => .ok { st with scratch := writeNeViewDstRegion st.scratch p batchN outC h outW ext val }
+
+/-- Reject same-target overlap between NE view source and result byte ranges. -/
+def checkNeViewSrcDstDisjoint (src : NeViewSrcPort) (batchN c h w : Nat)
+    (dst : NeViewDstPort) (outC outW : Nat) : Except String Unit :=
+  if memTargetsAlias src.target dst.target then
+    let sLo := src.base
+    let sHi := sLo + src.extent batchN c h w
+    let dLo := dst.base
+    let dHi := dLo + dst.extent batchN outC h outW
+    if dHi <= sLo || sHi <= dLo then .ok ()
+    else .error s!"NE view task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
+  else .ok ()
+
+/-- Decode and verify the L2 staging range for a DMA NE view source port (`none` if L2-resident),
+    mirroring `Vane.Verify.verifyNeViewTaskMulti` 1:1. -/
+def decodeNeViewSrcStage (ws : Array DecodedWrite) (src : NeViewSrcPort)
+    (c w th : Nat) (ctrl : NeViewCtrl) : Except String (Option L2Range) :=
+  match src.target with
+  | .l2 => pure none
+  | _ => do
+    let lo := (← reg ws regSrc1Base "NE view source L2 staging base").toNat
+    let chs := (← reg ws regSrc1ChanStride "NE view src1ChanStride").toNat
+    let row := (← reg ws regSrc1RowStride "NE view src1RowStride").toNat
+    let rowA := (← reg ws regSrc1RowBytesA "NE view src1RowBytesA").toNat
+    let rowB := (← reg ws regSrc1RowBytesB "NE view src1RowBytesB").toNat
+    let effT := if ctrl.transposeCW then ctrl.tmin else ctrl.stripW
+    let expChs := 2 * min (alignUp w 8) (max effT 32)
+    if chs != expChs then
+      .error s!"NE view: src1ChanStride {chs} != expected {expChs}"
+    let expU := c * expChs
+    if row < expU || (row - expU) % 16 != 0 then
+      .error s!"NE view: src1RowStride {row} incompatible with C*chs={expU} + 16*srcSkew"
+    if rowA != expU || rowB != expU then
+      .error s!"NE view: src1RowBytesA/B ({rowA}, {rowB}) != {expU}"
+    some <$> checkStageRange lo (th * row) "NE view source port"
+
+/-- Decode and verify the L2 staging range for a DMA NE view result port (`none` if L2-resident),
+    mirroring `Vane.Verify.verifyNeViewTaskMulti` 1:1. -/
+def decodeNeViewDstStage (target : Target) (ws : Array DecodedWrite) (dst : NeViewDstPort)
+    (c w th : Nat) (ctrl : NeViewCtrl) : Except String (Option L2Range) :=
+  match dst.target with
+  | .l2 => pure none
+  | _ => do
+    let cfgWord ← reg ws regResCfg "resCfg"
+    let direct := (← decodeFieldChecked resCfgMultiLayout cfgWord "direct") == 1
+    let expDirect :=
+      if ctrl.transposeCW then
+        !(9 <= c && c <= 16 && ctrl.shMin == 0 && w < 32)
+      else
+        neIsDirect target ctrl.fat ctrl.shMax w
+    if direct != expDirect then
+      .error s!"NE view: resCfg direct={direct} != expected {expDirect}"
+    let lo := (← reg ws regResBase "NE view result L2 staging base").toNat
+    if direct then
+      let size := ((1 : Nat) <<< (ctrl.f + ctrl.ocg + ctrl.fat)) * 512
+      some <$> checkStageRange lo size "NE view result port"
+    else
+      let (rw, rch) := if ctrl.transposeCW then (c, w) else (w, c)
+      let expResChs := 2 * min (alignUp rw 8) (max ctrl.stripW 32)
+      let chs := (← reg ws regResChanStride "NE view resChanStride").toNat
+      let row := (← reg ws regResRowStride "NE view resRowStride").toNat
+      let rowA := (← reg ws regResRowBytesA "NE view resRowBytesA").toNat
+      let rowB := (← reg ws regResRowBytesB "NE view resRowBytesB").toNat
+      if chs != expResChs then
+        .error s!"NE view: staged resChanStride {chs} != expected {expResChs}"
+      let expResRowBytes := rch * expResChs
+      if row < expResRowBytes || (row - expResRowBytes) % 16 != 0 then
+        .error s!"NE view: staged resRowStride {row} incompatible with rch*resChs={expResRowBytes} + 16*resSkew"
+      if rowA != expResRowBytes || rowB != expResRowBytes then
+        .error s!"NE view: staged resRowBytesA/B ({rowA}, {rowB}) != {expResRowBytes}"
+      some <$> checkStageRange lo (th * row) "NE view result port"
+
+/-- Collect intra-task L2 accesses for an NE view task. -/
+def neViewL2Accesses (src : NeViewSrcPort) (dst : NeViewDstPort)
+    (batchN c h w outC outW : Nat) (srcStage? dstStage? : Option L2Range) : List L2Access :=
+  (match src.target with
+   | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent batchN c h w }, isWrite := false }]
+   | _ => []) ++
+  (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+  (match dst.target with
+   | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent batchN outC h outW }, isWrite := true }]
+   | _ => []) ++
+  (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+
+/-- Step a generalized 4D weightless NE view/copy/transpose task (`.neView`, `D = 1`) on `ProgState`. -/
+def stepNeView (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
+    Except String ProgState := do
+  if let some w := ws.find? (fun w => !neViewRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE view register set"
+  let (batchN, c, h, w) ← decodeNeViewDims ws
+  let th ← decodeTh ws h
+  let ctrl ← decodeNeViewCtrl info.target ws c w
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+  let src ← decodeNeViewSrcPort info ws batchN c h w
+  let dst ← decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+  checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+  let srcStage? ← decodeNeViewSrcStage ws src c w th ctrl
+  let dstStage? ← decodeNeViewDstStage info.target ws dst c w th ctrl
+  checkIntraTaskL2 (neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+  let srcBuf ← st.readBuf src.target
+  let readOpt (ni ch y x : Nat) : Option UInt16 := srcBuf.getD (src.offset ni ch y x / 2) none
+  if !(List.range batchN).all (fun ni => (List.range c).all fun ch =>
+       (List.range h).all fun y => (List.range w).all fun x => (readOpt ni ch y x).isSome) then
+    .error "input element read by the task holds no value"
+  let st' ← st.writeNeViewBuf dst batchN outC h outW fun ni oc y ox =>
+    let (ic, ix) := if ctrl.transposeCW then (ox, oc) else (oc, ox)
+    (readOpt ni ic y ix).map neNorm
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
+
+/-- Every register a dynamic runtime-kernel NE MatMul task (`.neMatmul`) may write. -/
+def neMatmulRegs : List Nat := [
+  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+  regConvCfg, regTH, regNeCommon, regNeTile, regTargetCfg,
+  regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB,
+  regResCfg, regResBase, regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB,
+  regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
+  regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1DmaNStride, regSrc1Fmt,
+  regResDep, regResBaseLo, regResBaseHi,
+  regResDmaRowStride, regResDmaPlaneStride, regResDmaNStride, regResFmt,
+  regNeCfg, regNeOp, regNeScale,
+  regKernelStage, regKernelBaseLo, regKernelBaseHi, regKernelBatchStride, regKernelRoundStride,
+  regOut0, regOut1, regOut2, regOut3, regOut4, regOut5] ++ neConvChunkRegs
+
+/-- Decode NE MatMul dimensions `(b, m, k, n)` requiring `Hin = Hout = TH = 1`, `1 ≤ M ≤ 16`,
+    `B, K, N ≥ 1`, and `Win = Wout = N`. -/
+def decodeNeMatmulDims (ws : Array DecodedWrite) :
+    Except String (Nat × Nat × Nat × Nat) := do
+  let n := (← decodeFieldChecked (dim16Layout "Win") (← reg ws regWin "Win") "val").toNat
+  let hin := (← decodeFieldChecked (dim16Layout "Hin") (← reg ws regHin "Hin") "val").toNat
+  let k := (← reg ws regCin "Cin").toNat
+  let wout := (← decodeFieldChecked (dim16Layout "Wout") (← reg ws regWout "Wout") "val").toNat
+  let hout := (← decodeFieldChecked (dim16Layout "Hout") (← reg ws regHout "Hout") "val").toNat
+  let m := (← reg ws regCout "Cout").toNat
+  let th := (← decodeFieldChecked (dim16Layout "TH") (← reg ws regTH "TH") "val").toNat
+  let b ← match ws.find? (·.byteAddr == regBatchN) with
+    | some wB => pure (← decodeFieldChecked (dim16Layout "BatchN") wB.value "val").toNat
+    | none => pure 1
+  if hin != 1 || hout != 1 then
+    .error s!"neMatmul: requires Hin=1 and Hout=1 (got {hin}, {hout})"
+  if n == 0 || wout != n then
+    .error s!"neMatmul: requires Win == Wout >= 1 (got {n}, {wout})"
+  if k == 0 || m == 0 || b == 0 then
+    .error s!"neMatmul: requires B, M, K >= 1 (got B={b}, M={m}, K={k})"
+  if m > 16 then
+    .error s!"neMatmul: M={m} exceeds 16 chunk slots"
+  if th != 1 then
+    .error s!"neMatmul: requires TH=1 (got {th})"
+  pure (b, m, k, n)
+
+/-- Decoded NE MatMul control parameters `(f, shMax, stripW, scaleBits)`. -/
+structure NeMatmulCtrl where
+  f : Nat
+  shMax : Nat
+  stripW : Nat
+  scaleBits : UInt16
+  deriving Repr, BEq, DecidableEq
+
+/-- Decode and validate NE MatMul control registers (`convCfg`, `targetCfg`, `neMatmulCommon`,
+    `neTile`, `neCfg`, `neOp`, `neScale`, `kernelStage`), mirroring `verifyNeMatmulTaskMulti` 1:1. -/
+def decodeNeMatmulCtrl (target : Target) (ws : Array DecodedWrite)
+    (taskId : Nat) (isLast : Bool) (b m n : Nat) : Except String NeMatmulCtrl := do
+  let wConvCfg ← reg ws regConvCfg "convCfg"
+  let kw := (← decodeFieldChecked convCfgLayout wConvCfg "kw").toNat
+  let kh := (← decodeFieldChecked convCfgLayout wConvCfg "kh").toNat
+  let sx := (← decodeFieldChecked convCfgLayout wConvCfg "sx").toNat
+  let sy := (← decodeFieldChecked convCfgLayout wConvCfg "sy").toNat
+  let pl := (← decodeFieldChecked convCfgLayout wConvCfg "pl").toNat
+  let pt := (← decodeFieldChecked convCfgLayout wConvCfg "pt").toNat
+  let hx := (← decodeFieldChecked convCfgLayout wConvCfg "hx").toNat
+  let vy := (← decodeFieldChecked convCfgLayout wConvCfg "vy").toNat
+  if kw != 1 || kh != 1 || sx != 1 || sy != 1 || pl != 0 || pt != 0 || hx != 1 || vy != 1 then
+    .error "neMatmul: convCfg must encode 1x1 stride-1 pad-0 dil-1"
+  if (← reg ws regTargetCfg "targetCfg") != targetCfgValue target then
+    .error s!"neMatmul: targetCfg != expected {toHex (targetCfgValue target).toNat}"
+  let isDyn : Bool := m * b > 1
+  let neCom ← reg ws regNeCommon "neCommon"
+  let lo2 := (← decodeFieldChecked neMatmulCommonLayout neCom "lo2").toNat
+  let shPref := (← decodeFieldChecked neMatmulCommonLayout neCom "shPref").toNat
+  let shMin := (← decodeFieldChecked neMatmulCommonLayout neCom "shMin").toNat
+  let shMax := (← decodeFieldChecked neMatmulCommonLayout neCom "shMax").toNat
+  let f := (← decodeFieldChecked neMatmulCommonLayout neCom "F").toNat
+  let dynBit := (← decodeFieldChecked neMatmulCommonLayout neCom "dynKern").toNat
+  let expLo2 := if alignUp n 8 <= 64 then 1 else 0
+  if lo2 != expLo2 then
+    .error s!"neMatmul: common lo2={lo2} != expected {expLo2}"
+  let expDyn := if isDyn then 1 else 0
+  if dynBit != expDyn then
+    .error s!"neMatmul: common dynKern={dynBit} != expected {expDyn}"
+  if shMin != shPref || shPref > shMax || shMax > 1 then
+    .error s!"neMatmul: invalid shifts (shPref={shPref}, shMin={shMin}, shMax={shMax})"
+  let neTile ← reg ws regNeTile "neTile"
+  let ocg := (← decodeFieldChecked neTileLayout neTile "ocg").toNat
+  let fat := (← decodeFieldChecked neTileLayout neTile "fat").toNat
+  let wu := (← decodeFieldChecked neTileLayout neTile "WU").toNat
+  if ocg != 0 || fat != 0 || wu != 0 then
+    .error s!"neMatmul: requires ocg=0, fat=0, WU=0 (got {ocg}, {fat}, {wu})"
+  if f > 4 || ((1 : Nat) <<< f) < m || (f > 0 && ((1 : Nat) <<< (f - 1)) >= m) then
+    .error s!"neMatmul: invalid F={f} for M={m}"
+  let stripW := neStripW 0 shPref
+  if stripW < 8 || stripW > 256 then
+    .error s!"neMatmul: stripW={stripW} outside [8, 256]"
+  if shMax < neCoverMin n stripW 0 then
+    .error s!"neMatmul: shMax={shMax} < coverMin"
+  let neCfgDyn ← decodeFieldChecked (neMatmulCfgLayout target) (← reg ws regNeCfg "neCfg") "dynKern"
+  if neCfgDyn != 1 then
+    .error "neMatmul: neCfg must set dynKern=1"
+  if (← reg ws regNeOp "neOp") != neOpMatmul then
+    .error "neMatmul: neOp != neOpMatmul"
+  let scaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
+  if (scaleVal &&& 0x7c00) == 0x7c00 then
+    .error s!"neMatmul: neScale {toHex scaleVal.toNat} must be finite fp16"
+  let ksWord ← reg ws regKernelStage "kernelStage"
+  let ksSparse ← decodeFieldChecked kernelStageDynLayout ksWord "sparse"
+  let ksEn ← decodeFieldChecked kernelStageDynLayout ksWord "kernEn"
+  let ksLast ← decodeFieldChecked kernelStageDynLayout ksWord "isLast"
+  let ksCfg ← decodeFieldChecked kernelStageDynLayout ksWord "kernCfg"
+  let ksH17Dyn ← decodeFieldChecked kernelStageDynLayout ksWord "h17Dyn"
+  let ksStage ← decodeFieldChecked kernelStageDynLayout ksWord "stage"
+  if ksSparse != 0 || ksEn != 1 || ksCfg != 1 then
+    .error "neMatmul: invalid kernelStage control bits"
+  if ksLast != (if isLast then 1 else 0) then
+    .error "neMatmul: kernelStage isLast mismatch"
+  if taskId + 1 > 255 || ksStage.toNat != taskId + 1 then
+    .error s!"neMatmul: kernelStage stage={ksStage} != expected {taskId + 1}"
+  let expH17Dyn : UInt32 := if target.profile.dynKernelStageBit && isDyn then 1 else 0
+  if ksH17Dyn != expH17Dyn then
+    .error s!"neMatmul: kernelStage h17Dyn={ksH17Dyn} != expected {expH17Dyn}"
+  pure { f, shMax, stripW, scaleBits := scaleVal.toUInt16 }
+
+/-- Runtime dynamic-kernel port `A` (`[B, M, K]`) for an NE MatMul task (input surface or scratch). -/
+structure NeMatmulKernPort where
+  target : MemTarget
+  base : Nat
+  batchStride : Nat
+  chunkSize : Nat
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `A[bi, mi, ki]` in a dynamic-kernel NE MatMul port. -/
+def NeMatmulKernPort.offset (p : NeMatmulKernPort) (bi mi ki : Nat) : Nat :=
+  p.base + bi * p.batchStride + mi * p.chunkSize + 2 * ki
+
+/-- Total byte span of `A[0..b-1, 0..m-1, 0..k-1]` in a dynamic-kernel NE MatMul port. -/
+def NeMatmulKernPort.extent (p : NeMatmulKernPort) (b m : Nat) : Nat :=
+  (b - 1) * p.batchStride + m * p.chunkSize
+
+/-- Validate chunk slot table `s .. 15` for dynamic runtime-kernel NE MatMul. -/
+def checkNeMatmulChunkSlots (ws : Array DecodedWrite) (taskId : Nat) (isLast : Bool)
+    (m chunkSize : Nat) (produced : Bool) (s : Nat) : Except String Unit :=
+  if s >= 16 then .ok ()
+  else do
+    let slotW? := ws.find? (·.byteAddr == regChunkSlot s)
+    let offW? := ws.find? (·.byteAddr == regChunkOffset s)
+    let sizeW? := ws.find? (·.byteAddr == regChunkSize s)
+    if s < m then
+      let some sw := slotW? | .error s!"neMatmul: missing active chunk slot {s}"
+      let some ow := offW? | .error s!"neMatmul: missing chunkOffset[{s}]"
+      let some szw := sizeW? | .error s!"neMatmul: missing chunkSize[{s}]"
+      let en ← decodeFieldChecked chunkSlotDynLayout sw.value "enable"
+      let on20 ← decodeFieldChecked chunkSlotDynLayout sw.value "on20"
+      let prodBit ← decodeFieldChecked chunkSlotDynLayout sw.value "produced"
+      let keepLiveBit ← decodeFieldChecked chunkSlotDynLayout sw.value "keepLive"
+      let slotTask ← decodeFieldChecked chunkSlotDynLayout sw.value "task"
+      if en != 1 || slotTask.toNat != taskId then
+        .error s!"neMatmul: invalid active chunk slot {s} enable/task"
+      if !produced then
+        if on20 != 1 || prodBit != 0 || keepLiveBit != 0 ||
+           sw.barSlot != some barSlotConfigZero || sw.recordLen != 1 then
+          .error s!"neMatmul: invalid external-input chunk slot {s}"
+      else
+        if on20 != 0 || prodBit != 1 || (keepLiveBit == 1 && isLast) || sw.barSlot.isSome then
+          .error s!"neMatmul: invalid scratch-produced chunk slot {s}"
+      if ow.value.toNat != s * chunkSize then
+        .error s!"neMatmul: chunkOffset[{s}]={ow.value} != expected {s * chunkSize}"
+      if szw.value.toNat != chunkSize then
+        .error s!"neMatmul: chunkSize[{s}]={szw.value} != expected {chunkSize}"
+    else
+      if offW?.isSome || sizeW?.isSome then
+        .error s!"neMatmul: inactive chunk slot {s} must omit offset/size"
+      match slotW? with
+      | none =>
+        if taskId != 0 then
+          .error s!"neMatmul: taskId > 0 must explicitly disable unused chunk slot {s}"
+      | some sw =>
+        if sw.barSlot.isSome then
+          .error s!"neMatmul: disabled chunk slot {s} must be plain write"
+        let en ← decodeFieldChecked chunkSlotDynLayout sw.value "enable"
+        let on20 ← decodeFieldChecked chunkSlotDynLayout sw.value "on20"
+        let prodBit ← decodeFieldChecked chunkSlotDynLayout sw.value "produced"
+        let keepLiveBit ← decodeFieldChecked chunkSlotDynLayout sw.value "keepLive"
+        let slotTask ← decodeFieldChecked chunkSlotDynLayout sw.value "task"
+        if en != 0 || on20 != 1 || prodBit != 0 || keepLiveBit != 0 || slotTask.toNat != taskId then
+          .error s!"neMatmul: disabled chunk slot {s} invalid encoding"
+    checkNeMatmulChunkSlots ws taskId isLast m chunkSize produced (s + 1)
+termination_by 16 - s
+
+/-- Decode and bounds-check the runtime dynamic-kernel port `A` (`[B, M, K]`) for `.neMatmul`. -/
+def decodeNeMatmulKernPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (taskId : Nat) (isLast : Bool) (b m k : Nat) : Except String NeMatmulKernPort := do
+  let some wLo := ws.find? (·.byteAddr == regKernelBaseLo) | .error "neMatmul: missing kernelBaseLo"
+  let some wHi := ws.find? (·.byteAddr == regKernelBaseHi) | .error "neMatmul: missing kernelBaseHi"
+  let some kSlot := wLo.barSlot | .error "neMatmul: kernelBaseLo carries no BAR slot"
+  if wHi.barSlot != some kSlot then
+    .error "neMatmul: kernelBaseLo/Hi BAR slot mismatch"
+  let kOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+  if kOff % 64 != 0 then
+    .error s!"neMatmul: kernelBaseLo offset {kOff} not 64-byte aligned"
+  let (produced, kTgt, kCap) ← match ← resolveBarTarget info kSlot with
+    | .surface s =>
+      if s.direction != .input then
+        unsupported "neMatmul kernelBase bound to a non-input surface"
+      pure (false, MemTarget.inputSurf s.sect.addr s.span.toNat, min s.span.toNat s.sect.size.toNat)
+    | .scratch sc =>
+      if kSlot != barSlotScratch then
+        .error s!"neMatmul: scratch kernelBase BAR slot {kSlot} != {barSlotScratch}"
+      pure (true, MemTarget.scratch sc.size.toNat, sc.size.toNat)
+    | .kernel _ => unsupported "neMatmul kernelBase cannot reference static __KERN_0"
+    | .configZero => .error s!"neMatmul: kernelBase BAR slot {kSlot} has zero base"
+  let chunkSize := alignUp (2 * k) 64
+  if chunkSize == 0 || chunkSize > 0x10000 then
+    .error s!"neMatmul: chunkSize={chunkSize} exceeds 64 KiB"
+  let kBatchSt ←
+    if b > 1 then
+      let bs := (← reg ws regKernelBatchStride "kernelBatchStride").toNat
+      if bs < m * chunkSize || bs % chunkSize != 0 then
+        .error s!"neMatmul: kernelBatchStride={bs} invalid for M={m}, chunkSize={chunkSize}"
+      pure bs
+    else
+      if (ws.find? (·.byteAddr == regKernelBatchStride)).isSome then
+        .error "neMatmul: B=1 must omit kernelBatchStride"
+      pure (m * chunkSize)
+  if m * b > 1 then
+    let rs := (← reg ws regKernelRoundStride "kernelRoundStride").toNat
+    let expRs := (if m > 1 then m else b) * chunkSize
+    if rs != expRs then
+      .error s!"neMatmul: kernelRoundStride={rs} != expected {expRs}"
+  else
+    if (ws.find? (·.byteAddr == regKernelRoundStride)).isSome then
+      .error "neMatmul: M*B=1 must omit kernelRoundStride"
+  checkNeMatmulChunkSlots ws taskId isLast m chunkSize produced 0
+  let kEnd := kOff + (b - 1) * kBatchSt + m * chunkSize
+  if kEnd > kCap then
+    .error s!"neMatmul: kernel range [{kOff}, {kEnd}) exceeds capacity {kCap}"
+  pure { target := kTgt, base := kOff, batchStride := kBatchSt, chunkSize := chunkSize }
+
+/-- Source 1 port `B` (`[B, K, N]`) for an NE MatMul task in L2 or DMA. -/
+structure NeMatmulSrcPort where
+  target : MemTarget
+  base : Nat
+  nStride : Nat
+  kStride : Nat
+  isL2 : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `B[bi, ki, ni]` in an NE MatMul source port. -/
+def NeMatmulSrcPort.offset (p : NeMatmulSrcPort) (bi ki ni : Nat) : Nat :=
+  p.base + bi * p.nStride + ki * p.kStride + 2 * ni
+
+/-- Byte extent of `B[0..b-1, 0..k-1, 0..n-1]` in an NE MatMul source port. -/
+def NeMatmulSrcPort.extent (p : NeMatmulSrcPort) (b k n : Nat) : Nat :=
+  if p.isL2 then
+    alignUp (b * (k * (2 * alignUp n 8))) 64
+  else
+    (b - 1) * p.nStride + (k - 1) * p.kStride + alignUp (2 * n) 64
+
+/-- Decode and bounds-check the activation source port `B` (`[B, K, N]`) for `.neMatmul`. -/
+def decodeNeMatmulSrcPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (b k n : Nat) : Except String NeMatmulSrcPort := do
+  let cfgLayout := portCfgMultiLayout "src1Cfg"
+  let cfgWord ← reg ws regSrc1Cfg "src1Cfg"
+  let mode ← decodeFieldChecked cfgLayout cfgWord "mode"
+  if (← decodeFieldChecked cfgLayout cfgWord "P") != 1 then
+    unsupported "neMatmul source port P != 1"
+  if mode == portModeL2 then
+    if b > 1 then
+      unsupported "L2-resident multi-batch (B > 1) neMatmul is not supported"
+    let base := (← reg ws regSrc1Base "src1Base").toNat
+    if base % 64 != 0 then
+      .error s!"neMatmul source port: L2 base {base} not 64-byte aligned"
+    let expChs := 2 * alignUp n 8
+    let expBatch := k * expChs
+    let l2Bytes := alignUp (b * expBatch) 64
+    match ws.find? (·.byteAddr == regSrc1ChanStride) with
+    | some wChs =>
+      if wChs.value.toNat != expChs then
+        .error s!"neMatmul source port: L2 src1ChanStride {wChs.value} != expected {expChs}"
+    | none =>
+      if k > 1 then
+        .error s!"neMatmul source port: L2 missing src1ChanStride for K={k} > 1"
+    if let some wRow := ws.find? (·.byteAddr == regSrc1RowStride) then
+      if wRow.value.toNat != expBatch then
+        .error s!"neMatmul source port: L2 src1RowStride {wRow.value} != expected {expBatch}"
+    if (ws.find? (·.byteAddr == regSrc1RowBytesA)).isSome then
+      .error "neMatmul source port: L2 src1 must omit src1RowBytesA"
+    if (ws.find? (·.byteAddr == regSrc1RowBytesB)).isSome then
+      .error "neMatmul source port: L2 src1 B=1 must omit src1RowBytesB"
+    if base + l2Bytes > l2CapacityBytes then
+      .error s!"neMatmul source port: L2 range [{base}, {base + l2Bytes}) exceeds L2 capacity {l2CapacityBytes}"
+    pure { target := .l2, base, nStride := expBatch, kStride := expChs, isL2 := true }
+  else if mode == portModeDma then
+    if (← reg ws regSrc1Fmt "src1Fmt") != srcFmtWordP1 then
+      unsupported "neMatmul source port DMA format"
+    let some wLo := ws.find? (·.byteAddr == regSrc1BaseLo) | .error "neMatmul source port: missing base low"
+    let some wHi := ws.find? (·.byteAddr == regSrc1BaseHi) | .error "neMatmul source port: missing base high"
+    let some slot := wLo.barSlot | .error "neMatmul source port: missing BAR slot"
+    if wHi.barSlot != some slot then
+      .error "neMatmul source port: base low/high BAR slot mismatch"
+    let base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    if base % 64 != 0 then
+      .error s!"neMatmul source port: DMA base {base} not 64-byte aligned"
+    let rowBN := alignUp (2 * n) 64
+    if let some wr := ws.find? (·.byteAddr == regSrc1DmaRowStride) then
+      if wr.value.toNat < 2 * n || wr.value.toNat % 64 != 0 then
+        .error s!"neMatmul source port: invalid src1DmaRowStride {wr.value}"
+    let inPlaneSt ← match ws.find? (·.byteAddr == regSrc1DmaPlaneStride) with
+      | some wp =>
+        let ps := wp.value.toNat
+        if ps < rowBN || ps % 64 != 0 then
+          .error s!"neMatmul source port: invalid src1DmaPlaneStride {ps}"
+        else pure ps
+      | none =>
+        if k > 1 then .error s!"neMatmul source port: missing src1DmaPlaneStride for K={k} > 1"
+        else pure rowBN
+    let inNSt ← match ws.find? (·.byteAddr == regSrc1DmaNStride) with
+      | some wn =>
+        let ns := wn.value.toNat
+        if ns < k * inPlaneSt || ns % 64 != 0 then
+          .error s!"neMatmul source port: invalid src1DmaNStride {ns}"
+        else pure ns
+      | none =>
+        if b > 1 then .error s!"neMatmul source port: missing src1DmaNStride for B={b} > 1"
+        else pure (k * inPlaneSt)
+    let inExt := (b - 1) * inNSt + (k - 1) * inPlaneSt + rowBN
+    match ← resolveBarTarget info slot with
+    | .surface s =>
+      if s.direction != .input then
+        unsupported "neMatmul source port bound to a non-input surface"
+      if s.height.toNat != 1 || s.width.toNat != n then
+        .error s!"neMatmul source port: surface '{s.shortName}' dims incompatible with (H=1, W={n})"
+      if base + inExt > min s.span.toNat s.sect.size.toNat then
+        .error s!"neMatmul source port: out of bounds [{base}, {base + inExt}) exceeds surface '{s.shortName}'"
+      pure { target := .inputSurf s.sect.addr s.span.toNat, base, nStride := inNSt, kStride := inPlaneSt, isL2 := false }
+    | .scratch sc =>
+      if slot != barSlotScratch then
+        .error s!"neMatmul source port: scratch BAR slot {slot} != {barSlotScratch}"
+      if base + inExt > sc.size.toNat then
+        .error s!"neMatmul source port: out of bounds [{base}, {base + inExt}) exceeds scratch size {sc.size}"
+      pure { target := .scratch sc.size.toNat, base, nStride := inNSt, kStride := inPlaneSt, isL2 := false }
+    | .kernel _ => unsupported "neMatmul source port bound to the kernel section"
+    | .configZero => .error s!"neMatmul source port: BAR slot {slot} has zero base"
+  else
+    unsupported s!"neMatmul source port mode {mode}"
+
+/-- Result port `Y` (`[B, M, N]`) for an NE MatMul task in L2 or DMA. -/
+structure NeMatmulDstPort where
+  target : MemTarget
+  base : Nat
+  nStride : Nat
+  mStride : Nat
+  isL2 : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `Y[bi, mi, ni]` in an NE MatMul result port. -/
+def NeMatmulDstPort.offset (p : NeMatmulDstPort) (bi mi ni : Nat) : Nat :=
+  p.base + bi * p.nStride + mi * p.mStride + 2 * ni
+
+/-- Total byte span of `Y[0..b-1, 0..m-1, 0..n-1]` in an NE MatMul result port. -/
+def NeMatmulDstPort.extent (p : NeMatmulDstPort) (b m n : Nat) : Nat :=
+  if p.isL2 then
+    alignUp (b * (m * (2 * alignUp n 8))) 64
+  else
+    (b - 1) * p.nStride + (m - 1) * p.mStride + alignUp (2 * n) 64
+
+/-- Exact inverse of `NeMatmulDstPort.offset` inside `b × m × n` (`bi` outer, `mi` middle, `ni` inner). -/
+def NeMatmulDstPort.coordOf (p : NeMatmulDstPort) (b m n byteOff : Nat) : Option (Nat × Nat × Nat) :=
+  if byteOff < p.base then none
+  else
+    let j := byteOff - p.base
+    let bi := j / p.nStride
+    let rem1 := j % p.nStride
+    let mi := rem1 / p.mStride
+    let xb := rem1 % p.mStride
+    if bi < b ∧ mi < m ∧ xb % 2 = 0 ∧ xb / 2 < n then some (bi, mi, xb / 2) else none
+
+/-- `true` iff byte `byteOff` lies within a written 64B-aligned DMA row (or L2 region) of
+    an NE MatMul result write. -/
+def NeMatmulDstPort.inWrittenRow (p : NeMatmulDstPort) (b m n byteOff : Nat) : Bool :=
+  if byteOff < p.base then false
+  else if p.isL2 then
+    byteOff < p.base + p.extent b m n
+  else
+    let j := byteOff - p.base
+    let bi := j / p.nStride
+    let rem1 := j % p.nStride
+    let mi := rem1 / p.mStride
+    let xb := rem1 % p.mStride
+    bi < b && mi < m && xb < alignUp (2 * n) 64
+
+/-- Decode and bounds-check the result port `Y` (`[B, M, N]`) for `.neMatmul`. -/
+def decodeNeMatmulDstPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (b m n : Nat) : Except String NeMatmulDstPort := do
+  let cfgWord ← reg ws regResCfg "resCfg"
+  let mode ← decodeFieldChecked resCfgMultiLayout cfgWord "mode"
+  if (← decodeFieldChecked resCfgMultiLayout cfgWord "P") != 1 then
+    unsupported "neMatmul result port P != 1"
+  if mode == portModeL2 then
+    if b > 1 then
+      unsupported "L2-resident multi-batch (B > 1) neMatmul is not supported"
+    let base := (← reg ws regResBase "resBase").toNat
+    if base % 64 != 0 then
+      .error s!"neMatmul result port: L2 base {base} not 64-byte aligned"
+    let expChs := 2 * alignUp n 8
+    let expBatch := m * expChs
+    let l2Bytes := alignUp (b * expBatch) 64
+    match ws.find? (·.byteAddr == regResChanStride) with
+    | some wChs =>
+      if wChs.value.toNat != expChs then
+        .error s!"neMatmul result port: L2 resChanStride {wChs.value} != expected {expChs}"
+    | none =>
+      if m > 1 then
+        .error s!"neMatmul result port: L2 missing resChanStride for M={m} > 1"
+    if let some wRow := ws.find? (·.byteAddr == regResRowStride) then
+      if wRow.value.toNat != expBatch then
+        .error s!"neMatmul result port: L2 resRowStride {wRow.value} != expected {expBatch}"
+    if (ws.find? (·.byteAddr == regResRowBytesA)).isSome then
+      .error "neMatmul result port: L2 res must omit resRowBytesA"
+    if (ws.find? (·.byteAddr == regResRowBytesB)).isSome then
+      .error "neMatmul result port: L2 res B=1 must omit resRowBytesB"
+    if base + l2Bytes > l2CapacityBytes then
+      .error s!"neMatmul result port: L2 range [{base}, {base + l2Bytes}) exceeds L2 capacity {l2CapacityBytes}"
+    pure { target := .l2, base, nStride := expBatch, mStride := expChs, isL2 := true }
+  else if mode == portModeDma then
+    if (← reg ws regResFmt "resFmt") != resFmtWordP1 then
+      unsupported "neMatmul result port DMA format"
+    let some wLo := ws.find? (·.byteAddr == regResBaseLo) | .error "neMatmul result port: missing base low"
+    let some wHi := ws.find? (·.byteAddr == regResBaseHi) | .error "neMatmul result port: missing base high"
+    let some slot := wLo.barSlot | .error "neMatmul result port: missing BAR slot"
+    if wHi.barSlot != some slot then
+      .error "neMatmul result port: base low/high BAR slot mismatch"
+    let base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    if base % 64 != 0 then
+      .error s!"neMatmul result port: DMA base {base} not 64-byte aligned"
+    let rowBN := alignUp (2 * n) 64
+    if let some wr := ws.find? (·.byteAddr == regResDmaRowStride) then
+      if wr.value.toNat < 2 * n || wr.value.toNat % 64 != 0 then
+        .error s!"neMatmul result port: invalid resDmaRowStride {wr.value}"
+    let outPlaneSt ← match ws.find? (·.byteAddr == regResDmaPlaneStride) with
+      | some wp =>
+        let ps := wp.value.toNat
+        if ps < rowBN || ps % 64 != 0 then
+          .error s!"neMatmul result port: invalid resDmaPlaneStride {ps}"
+        else pure ps
+      | none =>
+        if m > 1 then .error s!"neMatmul result port: missing resDmaPlaneStride for M={m} > 1"
+        else pure rowBN
+    let outNSt ← match ws.find? (·.byteAddr == regResDmaNStride) with
+      | some wn =>
+        let ns := wn.value.toNat
+        if ns < m * outPlaneSt || ns % rowBN != 0 then
+          .error s!"neMatmul result port: invalid resDmaNStride {ns}"
+        else pure ns
+      | none =>
+        if b > 1 then .error s!"neMatmul result port: missing resDmaNStride for B={b} > 1"
+        else pure (m * outPlaneSt)
+    let outExt := (b - 1) * outNSt + (m - 1) * outPlaneSt + rowBN
+    match ← resolveBarTarget info slot with
+    | .surface s =>
+      if s.direction != .output then
+        unsupported "neMatmul result port bound to a non-output surface"
+      if s.height.toNat != 1 || s.width.toNat != n then
+        .error s!"neMatmul result port: surface '{s.shortName}' dims incompatible with (H=1, W={n})"
+      if base + outExt > min s.span.toNat s.sect.size.toNat then
+        .error s!"neMatmul result port: out of bounds [{base}, {base + outExt}) exceeds surface '{s.shortName}'"
+      pure { target := .outputSurf s.sect.addr s.span.toNat, base, nStride := outNSt, mStride := outPlaneSt, isL2 := false }
+    | .scratch sc =>
+      if slot != barSlotScratch then
+        .error s!"neMatmul result port: scratch BAR slot {slot} != {barSlotScratch}"
+      if base + outExt > sc.size.toNat then
+        .error s!"neMatmul result port: out of bounds [{base}, {base + outExt}) exceeds scratch size {sc.size}"
+      pure { target := .scratch sc.size.toNat, base, nStride := outNSt, mStride := outPlaneSt, isL2 := false }
+    | .kernel _ => unsupported "neMatmul result port bound to the kernel section"
+    | .configZero => .error s!"neMatmul result port: BAR slot {slot} has zero base"
+  else
+    unsupported s!"neMatmul result port mode {mode}"
+
+/-- Write a `b × m × n` NE MatMul result through `p` into `buf`. -/
+def writeNeMatmulDstRegion (buf : Surface UInt16) (p : NeMatmulDstPort) (b m n ext : Nat)
+    (val : Nat → Nat → Nat → Option UInt16) : Surface UInt16 :=
+  Array.ofFn (n := max buf.size ((p.base + ext) / 2)) fun i =>
+    match p.coordOf b m n (2 * i.val) with
+    | some (bi, mi, ni) => val bi mi ni
+    | none =>
+      if p.inWrittenRow b m n (2 * i.val) then none
+      else buf.getD i.val none
+
+/-- Write an NE MatMul result region through `p` into its target buffer in `ProgState`. -/
+def ProgState.writeNeMatmulBuf (st : ProgState) (p : NeMatmulDstPort) (b m n : Nat)
+    (val : Nat → Nat → Nat → Option UInt16) : Except String ProgState :=
+  let ext := p.extent b m n
+  match p.target with
+  | .inputSurf _ _ => .error "cannot write to an input surface"
+  | .outputSurf addr _ =>
+    if st.outputs.any (fun q => q.1.sect.addr == addr) then
+      .ok { st with
+        outputs := st.outputs.map fun q =>
+          if q.1.sect.addr == addr then (q.1, writeNeMatmulDstRegion q.2 p b m n ext val) else q }
+    else
+      .error s!"output surface at {toHex addr.toNat} not found in machine state"
+  | .l2 => .ok { st with l2 := writeNeMatmulDstRegion st.l2 p b m n ext val }
+  | .scratch _ => .ok { st with scratch := writeNeMatmulDstRegion st.scratch p b m n ext val }
+
+/-- Reject same-target overlap between `(kern, dst)` and `(src, dst)` for `.neMatmul`
+    (while permitting `kern` and `src` to alias). -/
+def checkNeMatmulDisjoint (kern : NeMatmulKernPort) (src : NeMatmulSrcPort) (dst : NeMatmulDstPort)
+    (b m k n : Nat) : Except String Unit := do
+  let dLo := dst.base
+  let dHi := dLo + dst.extent b m n
+  if memTargetsAlias kern.target dst.target then
+    let kLo := kern.base
+    let kHi := kLo + kern.extent b m
+    if !(dHi <= kLo || kHi <= dLo) then
+      .error s!"neMatmul: overlapping same-task kernel [{kLo}, {kHi}) and result [{dLo}, {dHi})"
+  if memTargetsAlias src.target dst.target then
+    let sLo := src.base
+    let sHi := sLo + src.extent b k n
+    if !(dHi <= sLo || sHi <= dLo) then
+      .error s!"neMatmul: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
+
+/-- Decode and verify the L2 staging range for a DMA NE MatMul source port (`none` if L2-resident). -/
+def decodeNeMatmulSrcStage (ws : Array DecodedWrite) (src : NeMatmulSrcPort)
+    (k n stripW : Nat) : Except String (Option L2Range) :=
+  match src.target with
+  | .l2 => pure none
+  | _ => do
+    let lo := (← reg ws regSrc1Base "neMatmul src1 L2 staging base").toNat
+    let chs := (← reg ws regSrc1ChanStride "neMatmul src1ChanStride").toNat
+    let row := (← reg ws regSrc1RowStride "neMatmul src1RowStride").toNat
+    let rowA := (← reg ws regSrc1RowBytesA "neMatmul src1RowBytesA").toNat
+    let rowB := (← reg ws regSrc1RowBytesB "neMatmul src1RowBytesB").toNat
+    let expChs := 2 * min (alignUp n 8) (max stripW 32)
+    if chs != expChs then
+      .error s!"neMatmul: src1ChanStride {chs} != expected {expChs}"
+    let minSrcRow := k * expChs
+    if row < minSrcRow || (row - minSrcRow) % 16 != 0 then
+      .error s!"neMatmul: src1RowStride {row} incompatible with K*chs={minSrcRow} + 16*srcSkew"
+    if rowA != minSrcRow || rowB != minSrcRow then
+      .error s!"neMatmul: src1RowBytesA/B ({rowA}, {rowB}) != {minSrcRow}"
+    some <$> checkStageRange lo row "neMatmul source port"
+
+/-- Decode and verify the L2 staging range for a DMA NE MatMul result port (`none` if L2-resident). -/
+def decodeNeMatmulDstStage (target : Target) (ws : Array DecodedWrite) (dst : NeMatmulDstPort)
+    (_m n : Nat) (ctrl : NeMatmulCtrl) : Except String (Option L2Range) :=
+  match dst.target with
+  | .l2 => pure none
+  | _ => do
+    let cfgWord ← reg ws regResCfg "resCfg"
+    let direct := (← decodeFieldChecked resCfgMultiLayout cfgWord "direct") == 1
+    if !direct then
+      unsupported "staged neMatmul (direct = 0) is not supported"
+    let expDirect := neIsDirect target 0 ctrl.shMax n
+    if direct != expDirect then
+      .error s!"neMatmul: resCfg direct={direct} != expected {expDirect}"
+    let lo := (← reg ws regResBase "neMatmul res L2 staging base").toNat
+    let size := ((1 : Nat) <<< ctrl.f) * 512
+    some <$> checkStageRange lo size "neMatmul result port"
+
+/-- Collect intra-task L2 accesses for an NE MatMul task. -/
+def neMatmulL2Accesses (src : NeMatmulSrcPort) (dst : NeMatmulDstPort)
+    (b m k n : Nat) (srcStage? dstStage? : Option L2Range) : List L2Access :=
+  (match src.target with
+   | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent b k n }, isWrite := false }]
+   | _ => []) ++
+  (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+  (match dst.target with
+   | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent b m n }, isWrite := true }]
+   | _ => []) ++
+  (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+
+/-- Exact zero-`Float` fp16 cell evaluator for dynamic runtime-kernel NE MatMul:
+    signed Q15.16 MAC dot product over `ki ∈ 0..k-1`, rounded to fp16 and scaled by `scaleBits`. -/
+def evalNeMatmulCell (k : Nat) (scaleBits : UInt16)
+    (readA : Nat → UInt16) (readB : Nat → UInt16) : UInt16 :=
+  let acc := (List.range k).foldl (fun acc ki =>
+    macAdd acc (macProd (readA ki) (readB ki))
+  ) { val := 0, posInf := false, negInf := false }
+  nePoolScaleMul (q15ToFp16 acc) scaleBits
+
+/-- Step a dynamic runtime-kernel NE MatMul task (`.neMatmul`) on `ProgState`. -/
+def stepNeMatmul (info : HwxInfo) (totalTasks taskId : Nat)
+    (ws : Array DecodedWrite) (st : ProgState) : Except String ProgState := do
+  if let some w := ws.find? (fun w => !neMatmulRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE MatMul register set"
+  if let some w := ws.find? (fun w => info.relocPatchOffsets.contains w.payloadOffset.toUInt32) then
+    .error s!"neMatmul register {toHex w.byteAddr} must not carry a Mach-O __KERN_0 relocation"
+  let (b, m, k, n) ← decodeNeMatmulDims ws
+  let isLast := taskId + 1 == totalTasks
+  let ctrl ← decodeNeMatmulCtrl info.target ws taskId isLast b m n
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kern ← decodeNeMatmulKernPort info ws taskId isLast b m k
+  let src ← decodeNeMatmulSrcPort info ws b k n
+  let dst ← decodeNeMatmulDstPort info ws b m n
+  checkNeMatmulDisjoint kern src dst b m k n
+  let srcStage? ← decodeNeMatmulSrcStage ws src k n ctrl.stripW
+  let dstStage? ← decodeNeMatmulDstStage info.target ws dst m n ctrl
+  checkIntraTaskL2 (neMatmulL2Accesses src dst b m k n srcStage? dstStage?)
+  let kernBuf ← st.readBuf kern.target
+  let readAOpt (bi mi ki : Nat) : Option UInt16 := kernBuf.getD (kern.offset bi mi ki / 2) none
+  if !allCoords b m k (fun bi mi ki => (readAOpt bi mi ki).isSome) then
+    .error "kernel element read by the task holds no value"
+  let srcBuf ← st.readBuf src.target
+  let readBOpt (bi ki ni : Nat) : Option UInt16 := srcBuf.getD (src.offset bi ki ni / 2) none
+  if !allCoords b k n (fun bi ki ni => (readBOpt bi ki ni).isSome) then
+    .error "input element read by the task holds no value"
+  let st' ← st.writeNeMatmulBuf dst b m n fun bi mi ni =>
+    some (evalNeMatmulCell k ctrl.scaleBits
+      (fun ki => (readAOpt bi mi ki).getD 0x0000)
+      (fun ki => (readBOpt bi ki ni).getD 0x0000))
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
+
+/-- Execute one decoded PE, standalone NE activation, NE view, NE MatMul, fp16 NE convolution,
+    PE/NE pooling, PE reduction, or NE channel reduction task on `ProgState`. -/
 def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     (task : DecodedTask) (st : ProgState) : Except String ProgState := do
   let ws := task.writes
@@ -3436,7 +4662,7 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         if w.value == peOpAbsValue then stepOneSrc info ws knownRegs false (peF16Unary .abs) st
         else if w.value == peOpSquareValue then stepOneSrc info ws knownRegs false (peF16Unary .square) st
         else unsupported s!"peOp {toHex w.value.toNat}"
-  | .neAct | .neView =>
+  | .neAct =>
     if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
       unsupported "NE activation dwGroups perGroupIn != 1"
     let neCom ← reg ws regNeCommon "neCommon"
@@ -3477,6 +4703,10 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         stepOneSrc info ws neActLutShiftRegs true (fun u => tbl.eval preScale (some shiftBits) u false) st
     else
       unsupported "NE activation neOp mode"
+  | .neView =>
+    stepNeView info ws st
+  | .neMatmul =>
+    stepNeMatmul info totalTasks taskId ws st
   | .neConv =>
     stepNeConv hwx info totalTasks taskId ws st
   | .pePool =>
@@ -3487,7 +4717,8 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     stepPeReduce info ws st
   | .neChannelReduce =>
     stepNeChannelReduce info ws st
-  | _ => unsupported "task is not a PE elementwise, standalone NE activation, fp16 NE conv, PE/NE pool, or PE/NE reduce task"
+  | .unknown =>
+    unsupported "task is not a PE elementwise, standalone NE activation, NE view, NE matmul, fp16 NE conv, PE/NE pool, or PE/NE reduce task"
 
 /-- Execute a list of decoded tasks sequentially starting at `taskId`. -/
 def runTasksFrom (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :

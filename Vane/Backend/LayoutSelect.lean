@@ -714,7 +714,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           let vp ← planReshape aSh stA
           let (pA, u1) := sanitizeName s!"{baseName}_packA" usedNames; usedNames := u1
           let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId pA pA
-            (.dmaView (dmaViewSpecFromPlan aSh vp) "reshape") #[aAVid] stA
+            (.dmaView (dmaViewSpecFromPlan aSh vp) "matmul_pack") #[aAVid] stA
           aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; effA := v
 
         let mut effB := bAVid
@@ -723,7 +723,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           let vp ← planReshape bSh stB
           let (pB, u2) := sanitizeName s!"{baseName}_packB" usedNames; usedNames := u2
           let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId pB pB
-            (.dmaView (dmaViewSpecFromPlan bSh vp) "reshape") #[bAVid] stB
+            (.dmaView (dmaViewSpecFromPlan bSh vp) "matmul_pack") #[bAVid] stB
           aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; effB := v
 
         let stackedOut := matmulStackedShape heads m n

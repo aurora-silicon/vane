@@ -3,6 +3,7 @@ import Vane.Proofs.V2.MachineFootprint.Concurrency
 import Vane.Proofs.V2.MachineFootprint.VerifyPe
 import Vane.Proofs.V2.MachineFootprint.VerifyNeAct
 import Vane.Proofs.V2.MachineFootprint.VerifyNeView
+import Vane.Proofs.V2.MachineFootprint.VerifyNeMatmul
 import Vane.Proofs.V2.MachineFootprint.VerifyNeConv
 import Vane.Proofs.V2.MachineFootprint.VerifyPePool
 import Vane.Proofs.V2.MachineFootprint.VerifyNePool
@@ -55,6 +56,7 @@ private def TaskVerifiedBy (n : Nat) (info : HwxInfo) (kBytes? : Option ByteArra
     | .neConv => verifyConvTaskMulti n hpNe hpPe info task kBytes? = .ok fp
     | .neAct => verifyNeActTaskMulti n hpNe hpPe info task kBytes? = .ok fp
     | .neView => verifyNeViewTaskMulti n hpNe hpPe info task = .ok fp
+    | .neMatmul => verifyNeMatmulTaskMulti n hpNe hpPe info task = .ok fp
     | .peOp => verifyPeTaskMulti n hpNe hpPe info task = .ok fp
     | .pePool => verifyPePoolTaskMulti n hpNe hpPe info task = .ok fp
     | .nePool => verifyNePoolTaskMulti n hpNe hpPe info task = .ok fp
@@ -119,60 +121,7 @@ private theorem decodeTaskOp_footprint_sound
         · simp [unsupported] at hDec
   | neView =>
     rw [hc] at hDec hVer
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
-    obtain ⟨neCom, hNeCom, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨wNC, hfNC, rfl⟩ := reg_eq_find hNeCom
-    obtain ⟨kindU, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨wideU, hWideU, hDec⟩ := ex_bind_mf hDec
-    have ⟨hKW, hDec1⟩ := ex_ite_err hDec
-    have hWide0 : wideU = 0 := by
-      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hKW; exact hKW.2
-    subst hWide0
-    have hNeComProp : ∀ wNC', task.writes.find? (fun w => w.byteAddr == regNeCommon) = some wNC' →
-        ∃ fU, decodeFieldChecked neCommonLayout wNC'.value "F" = .ok fU ∧
-          decodeFieldChecked neCommonLayout wNC'.value "wide3x3" = .ok 0 := by
-      intro wNC' hf'
-      rw [hfNC] at hf'; cases hf'
-      have hValid : validateWordBits neCommonLayout wNC.value = .ok () := by
-        unfold decodeFieldChecked at hWideU
-        exact (ex_bind_mf hWideU).choose_spec.1
-      have hFF : findBitField? neCommonLayout.fields.toList "F" =
-          some { name := "F", lo := 19, width := 3 } := by decide
-      refine ⟨decodeField wNC.value { name := "F", lo := 19, width := 3 }, ?_, hWideU⟩
-      unfold decodeFieldChecked; rw [hValid]; simp [bind, Except.bind, hFF]
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    have ⟨_, hDec1⟩ := ex_ite_err hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    have ⟨_, hDec1⟩ := ex_ite_err hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    split at hDec1
-    · have ⟨_, hDec1⟩ := ex_ite_err hDec1
-      have ⟨_, hDec1⟩ := ex_ite_err hDec1
-      exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inl rfl) hNeComProp
-    · split at hDec1
-      · have ⟨_, hDec1⟩ := ex_ite_err hDec1
-        have ⟨_, hDec1⟩ := ex_ite_err hDec1
-        exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inl rfl) hNeComProp
-      · split at hDec1
-        · have ⟨_, hDec1⟩ := ex_ite_err hDec1
-          obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-          split at hDec1
-          · exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inr (Or.inl rfl)) hNeComProp
-          · obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-            obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-            have ⟨_, hDec1⟩ := ex_ite_err hDec1
-            obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-            obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-            have ⟨_, hDec1⟩ := ex_ite_err hDec1
-            exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inr (Or.inr rfl)) hNeComProp
-        · simp [unsupported] at hDec1
+    exact verifyNeViewTaskMulti_footprint hVer hDec
   | neConv =>
     rw [hc] at hDec hVer
     exact verifyConvTaskMulti_footprint hVer hDec
@@ -188,7 +137,10 @@ private theorem decodeTaskOp_footprint_sound
   | neChannelReduce =>
     rw [hc] at hDec hVer
     exact verifyNeChannelReduceTaskMulti_footprint hVer hDec
-  | neMatmul | unknown =>
+  | neMatmul =>
+    rw [hc] at hDec hVer
+    exact verifyNeMatmulTaskMulti_footprint hVer hDec
+  | unknown =>
     rw [hc] at hDec; simp [unsupported] at hDec
 
 private abbrev VerifyLoopState :=
@@ -279,8 +231,8 @@ private theorem verifyLoopStep_ok {n : Nat} {info : HwxInfo} {kBytes? : Option B
     rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
     exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
   | neMatmul =>
-    rw [hc] at h; obtain ⟨fp, _, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; trivial⟩
+    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
+    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
   | unknown =>
     rw [hc] at h; simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
 

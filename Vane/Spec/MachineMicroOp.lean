@@ -56,6 +56,11 @@ inductive DecodedTaskOp where
       (src : PeRedSrcPort) (dst : PeRedDstPort) (srcStage? dstStage? : Option L2Range)
   | neChannelReduce (cin h w : Nat) (kind : NeChannelReduceKind)
       (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
+  | neView (batchN c h w : Nat) (transposeCW : Bool)
+      (src : NeViewSrcPort) (dst : NeViewDstPort) (srcStage? dstStage? : Option L2Range)
+  | neMatmul (b m k n : Nat) (scaleBits : UInt16)
+      (kern : NeMatmulKernPort) (src : NeMatmulSrcPort) (dst : NeMatmulDstPort)
+      (srcStage? dstStage? : Option L2Range)
 
 /-- Statically decode a one-source task (PE unary/chain or standalone NE activation),
     performing the exact register/port/disjointness/staging checks of `Machine.stepOneSrc`. -/
@@ -286,9 +291,50 @@ def decodeNeChannelReduceOp (info : HwxInfo) (ws : Array DecodedWrite) : Except 
   checkIntraTaskL2 (poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
   pure (.neChannelReduce cin h w kind src dst srcStage? dstStage?)
 
-/-- Statically decode one PE, standalone NE activation, fp16 NE convolution, PE/NE pooling,
-    PE reduction, or NE channel reduction task, performing the exact dispatch and validation
-    of `Machine.stepTask`. -/
+/-- Statically decode a generalized 4D weightless NE view/copy/transpose task (`.neView`, `D = 1`),
+    performing the exact register/port/disjointness/staging checks of `Machine.stepNeView`. -/
+def decodeNeViewOp (info : HwxInfo) (ws : Array DecodedWrite) : Except String DecodedTaskOp := do
+  if let some w := ws.find? (fun w => !neViewRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE view register set"
+  let (batchN, c, h, w) ← decodeNeViewDims ws
+  let th ← decodeTh ws h
+  let ctrl ← decodeNeViewCtrl info.target ws c w
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+  let src ← decodeNeViewSrcPort info ws batchN c h w
+  let dst ← decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+  checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+  let srcStage? ← decodeNeViewSrcStage ws src c w th ctrl
+  let dstStage? ← decodeNeViewDstStage info.target ws dst c w th ctrl
+  checkIntraTaskL2 (neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+  pure (.neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage?)
+
+/-- Statically decode a dynamic runtime-kernel NE MatMul task (`.neMatmul`),
+    performing the exact register/port/disjointness/staging checks of `Machine.stepNeMatmul`. -/
+def decodeNeMatmulOp (info : HwxInfo) (totalTasks taskId : Nat)
+    (ws : Array DecodedWrite) : Except String DecodedTaskOp := do
+  if let some w := ws.find? (fun w => !neMatmulRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE MatMul register set"
+  if let some w := ws.find? (fun w => info.relocPatchOffsets.contains w.payloadOffset.toUInt32) then
+    .error s!"neMatmul register {toHex w.byteAddr} must not carry a Mach-O __KERN_0 relocation"
+  let (b, m, k, n) ← decodeNeMatmulDims ws
+  let isLast := taskId + 1 == totalTasks
+  let ctrl ← decodeNeMatmulCtrl info.target ws taskId isLast b m n
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kern ← decodeNeMatmulKernPort info ws taskId isLast b m k
+  let src ← decodeNeMatmulSrcPort info ws b k n
+  let dst ← decodeNeMatmulDstPort info ws b m n
+  checkNeMatmulDisjoint kern src dst b m k n
+  let srcStage? ← decodeNeMatmulSrcStage ws src k n ctrl.stripW
+  let dstStage? ← decodeNeMatmulDstStage info.target ws dst m n ctrl
+  checkIntraTaskL2 (neMatmulL2Accesses src dst b m k n srcStage? dstStage?)
+  pure (.neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage?)
+
+/-- Statically decode one PE, standalone NE activation, NE view, NE MatMul, fp16 NE convolution,
+    PE/NE pooling, PE reduction, or NE channel reduction task, performing the exact dispatch
+    and validation of `Machine.stepTask`. -/
 def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     (task : DecodedTask) : Except String DecodedTaskOp := do
   let ws := task.writes
@@ -310,7 +356,7 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         if w.value == peOpAbsValue then decodeOneSrcOp info ws knownRegs false (peF16Unary .abs)
         else if w.value == peOpSquareValue then decodeOneSrcOp info ws knownRegs false (peF16Unary .square)
         else unsupported s!"peOp {toHex w.value.toNat}"
-  | .neAct | .neView =>
+  | .neAct =>
     if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
       unsupported "NE activation dwGroups perGroupIn != 1"
     let neCom ← reg ws regNeCommon "neCommon"
@@ -351,6 +397,10 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         decodeOneSrcOp info ws neActLutShiftRegs true (fun u => tbl.eval preScale (some shiftBits) u false)
     else
       unsupported "NE activation neOp mode"
+  | .neView =>
+    decodeNeViewOp info ws
+  | .neMatmul =>
+    decodeNeMatmulOp info totalTasks taskId ws
   | .neConv =>
     decodeNeConvOp hwx info totalTasks taskId ws
   | .pePool =>
@@ -361,7 +411,8 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     decodePeReduceOp info ws
   | .neChannelReduce =>
     decodeNeChannelReduceOp info ws
-  | _ => unsupported "task is not a PE elementwise, standalone NE activation, fp16 NE conv, PE/NE pool, or PE/NE reduce task"
+  | .unknown =>
+    unsupported "task is not a PE elementwise, standalone NE activation, NE view, NE matmul, fp16 NE conv, PE/NE pool, or PE/NE reduce task"
 
 /-- Recursively decode a task list starting at `taskId`. -/
 def decodeProgramOpsFrom (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :
@@ -721,6 +772,109 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
         | none => .error microOpErr
         | some outVal =>
           match s.prog.writeBuf tgt dst.port 1 h w outVal with
+          | .error _ => .error microOpErr
+          | .ok prog' => .ok { s with prog := prog' }
+    | .s1 t, .neView batchN c h w _ src _ srcStage? _ =>
+      match s.prog.readBuf src.target with
+      | .error _ => .error microOpErr
+      | .ok srcBuf =>
+        let readOpt (nc y x : Nat) : Option UInt16 :=
+          if nc < batchN * c ∧ y < h ∧ x < w then
+            srcBuf.getD (src.offset (nc / c) (nc % c) y x / 2) none
+          else none
+        if !allCoords (batchN * c) h w (fun nc y x => (readOpt nc y x).isSome) then
+          .error microOpErr
+        else
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }
+            src1Buf := fun k => if k == t then some readOpt else s.src1Buf k }
+    | .s2 _, .neView _ _ _ _ _ _ _ _ _ =>
+      .ok s
+    | .c t, .neView batchN c h w transposeCW _ dst _ dstStage? =>
+      match s.src1Buf t with
+      | none => .error microOpErr
+      | some readOpt =>
+        let (outC, outW) := if transposeCW then (w, c) else (c, w)
+        let outVal (ni oc y ox : Nat) : Option UInt16 :=
+          if ni < batchN ∧ oc < outC ∧ y < h ∧ ox < outW then
+            let (ic, ix) := if transposeCW then (ox, oc) else (oc, ox)
+            (readOpt (ni * c + ic) y ix).map neNorm
+          else none
+        match dst.target with
+        | .l2 =>
+          .ok { s with
+            prog := { s.prog with
+              l2 := writeNeViewDstRegion s.prog.l2 dst batchN outC h outW (dst.extent batchN outC h outW) outVal } }
+        | _ =>
+          let outVal3 (nc y ox : Nat) : Option UInt16 := outVal (nc / outC) (nc % outC) y ox
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }
+            resBuf := fun k => if k == t then some outVal3 else s.resBuf k }
+    | .r t, .neView batchN c h w transposeCW _ dst _ _ =>
+      match dst.target with
+      | .l2 => .ok s
+      | _ =>
+        match s.resBuf t with
+        | none => .error microOpErr
+        | some outVal3 =>
+          let (outC, outW) := if transposeCW then (w, c) else (c, w)
+          match s.prog.writeNeViewBuf dst batchN outC h outW (fun ni oc y ox => outVal3 (ni * outC + oc) y ox) with
+          | .error _ => .error microOpErr
+          | .ok prog' => .ok { s with prog := prog' }
+    | .s1 t, .neMatmul b m k n _ kern src _ srcStage? _ =>
+      match s.prog.readBuf kern.target with
+      | .error _ => .error microOpErr
+      | .ok kernBuf =>
+        let readAOpt (bi mi ki : Nat) : Option UInt16 :=
+          if bi < b ∧ mi < m ∧ ki < k then
+            kernBuf.getD (kern.offset bi mi ki / 2) none
+          else none
+        if !allCoords b m k (fun bi mi ki => (readAOpt bi mi ki).isSome) then
+          .error microOpErr
+        else
+          match s.prog.readBuf src.target with
+          | .error _ => .error microOpErr
+          | .ok srcBuf =>
+            let readBOpt (bi ki ni : Nat) : Option UInt16 :=
+              if bi < b ∧ ki < k ∧ ni < n then
+                srcBuf.getD (src.offset bi ki ni / 2) none
+              else none
+            if !allCoords b k n (fun bi ki ni => (readBOpt bi ki ni).isSome) then
+              .error microOpErr
+            else
+              .ok { s with
+                prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }
+                src1Buf := fun idx => if idx == t then some readBOpt else s.src1Buf idx
+                src2Buf := fun idx => if idx == t then some readAOpt else s.src2Buf idx }
+    | .s2 _, .neMatmul _ _ _ _ _ _ _ _ _ _ =>
+      .ok s
+    | .c t, .neMatmul b m k n scaleBits _ _ dst _ dstStage? =>
+      match s.src1Buf t, s.src2Buf t with
+      | some readBOpt, some readAOpt =>
+        let outVal (bi mi ni : Nat) : Option UInt16 :=
+          if bi < b ∧ mi < m ∧ ni < n then
+            some (evalNeMatmulCell k scaleBits
+              (fun ki => (readAOpt bi mi ki).getD 0x0000)
+              (fun ki => (readBOpt bi ki ni).getD 0x0000))
+          else none
+        match dst.target with
+        | .l2 =>
+          .ok { s with
+            prog := { s.prog with
+              l2 := writeNeMatmulDstRegion s.prog.l2 dst b m n (dst.extent b m n) outVal } }
+        | _ =>
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }
+            resBuf := fun idx => if idx == t then some outVal else s.resBuf idx }
+      | _, _ => .error microOpErr
+    | .r t, .neMatmul b m _ n _ _ _ dst _ _ =>
+      match dst.target with
+      | .l2 => .ok s
+      | _ =>
+        match s.resBuf t with
+        | none => .error microOpErr
+        | some outVal =>
+          match s.prog.writeNeMatmulBuf dst b m n outVal with
           | .error _ => .error microOpErr
           | .ok prog' => .ok { s with prog := prog' }
 

@@ -276,6 +276,17 @@ def NoStaleScratchRead (fps : Array VerifiedTaskFootprint) : Prop :=
       (b.port = .src1Dma → fps[i]!.sync.src1DepKind = 1) ∧
       (b.port = .src2Dma → fps[i]!.sync.src2DepKind = 1))
 
+/-- Every BAR 3 scratch read via `src1Dma` or `src2Dma` on task `i` carries a fresh `depDist`
+    covering every earlier overlapping `resDma` scratch writer `p < i` (`p ≤ i - 1 - dist`). -/
+def ScratchDepDistFresh (fps : Array VerifiedTaskFootprint) : Prop :=
+  ∀ i < fps.size, ∀ b ∈ fps[i]!.dramAccesses.toList,
+    b.resource = .scratch → b.isWrite = false →
+    ∀ p < i, ∀ a ∈ fps[p]!.dramAccesses.toList,
+      a.resource = .scratch → a.port = .resDma → a.isWrite = true →
+      vIntervalsOverlap a.lo a.hi b.lo b.hi = true →
+      (b.port = .src1Dma → p ≤ i - 1 - fps[i]!.sync.src1DepDist) ∧
+      (b.port = .src2Dma → p ≤ i - 1 - fps[i]!.sync.src2DepDist)
+
 /-- Deadlock freedom at state `st`: either all `fps.size` tasks are complete, or at least
     one micro-op is enabled. -/
 def DeadlockFree (fps : Array VerifiedTaskFootprint) (st : ConcState) : Prop :=

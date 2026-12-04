@@ -24,10 +24,12 @@ Does not import `Vane.Backend.LayoutSelect` or `Vane.Backend.SyncAndEmit`.
 
 namespace Vane.Spec
 
+open Vane.Binary
 open Vane.Float16
 open Vane.Pe
 open Vane.Lut
 open Vane.Pool
+open Vane.Tiling
 open Vane.Conv
 open Vane.IR
 open Vane.Spec.Machine
@@ -414,6 +416,107 @@ def evalCoreReduceVal (op : ReduceOp) (axes : Array Nat) (keepDims : Bool) (eps 
       else none
     | _, _, _ => none
 
+/-- Parse a modelled 4D or head-stacked `CoreOp.matmul` mode, returning
+    `some (is4D, heads, m, k, n)` matching `Vane.Backend.LayoutSelect` bit-for-bit. -/
+def parseCoreMatmulMode? (trA trB : Bool) (scaleBits : UInt16)
+    (aD bD outD : TensorDims) : Option (Bool × Nat × Nat × Nat × Nat) :=
+  if !f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0 then none
+  else
+    let checkBounds (heads m k n : Nat) : Bool :=
+      heads > 0 && heads <= 65535 &&
+      m > 0 && m <= 2048 &&
+      k > 0 && k <= 65535 &&
+      n > 0 && n <= 65535 &&
+      alignUp (2 * k) 64 <= 0x10000 &&
+      (!trA || k <= 128) &&
+      (!trB || n <= 128)
+    let (m4, ka4) := if trA then (aD.w, aD.h) else (aD.h, aD.w)
+    let (kb4, n4) := if trB then (bD.w, bD.h) else (bD.h, bD.w)
+    let is4DMatchingOut : Bool :=
+      aD.c == bD.c && ka4 == kb4 &&
+      outD.c == aD.c && outD.h == m4 && outD.w == n4
+    if aD.h > 1 || bD.h > 1 || is4DMatchingOut then
+      if is4DMatchingOut && checkBounds aD.c m4 ka4 n4 then
+        some (true, aD.c, m4, ka4, n4)
+      else none
+    else
+      let dims? : Option (Nat × Nat × Nat × Nat) :=
+        if !trA && !trB then
+          if aD.w > 0 && bD.c % aD.w == 0 then
+            let h := bD.c / aD.w
+            if h > 0 && aD.c % h == 0 then some (h, aD.c / h, aD.w, bD.w) else none
+          else none
+        else if trA && !trB then
+          if aD.c == bD.c then some (1, aD.w, aD.c, bD.w) else none
+        else if !trA && trB then
+          if aD.w == bD.w then some (1, aD.c, aD.w, bD.c) else none
+        else
+          if aD.c == bD.w then some (1, aD.w, aD.c, bD.c) else none
+      match dims? with
+      | some (heads, m, k, n) =>
+        if outD.c == heads * m && outD.h == 1 && outD.w == n && checkBounds heads m k n then
+          some (false, heads, m, k, n)
+        else none
+      | none => none
+
+/-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.matmul` node
+    (supporting both 4D `[1, H, M/K, K/M]` and head-stacked `[1, H*M/K, 1, K/M]` inputs,
+    including exact NaN normalization semantics of `packA`/`packB` and `trA`/`trB`). -/
+def evalCoreMatmulVal (trA trB : Bool) (scaleBits : UInt16)
+    (a b : TensorVal UInt16) (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
+  if outTy.dtype != .fp16 then none
+  else match parseDims4DList? a.shape, parseDims4DList? b.shape, parseDims4D? outTy.shape with
+    | some aD, some bD, some outD =>
+      if ha : a.shape = [1, aD.c, aD.h, aD.w] then
+        if hb : b.shape = [1, bD.c, bD.h, bD.w] then
+          match parseCoreMatmulMode? trA trB scaleBits aD bD outD with
+          | some (is4D, _, m, k, _) =>
+            let ta := tensorValToTensor aD a ha
+            let tb := tensorValToTensor bD b hb
+            let normA : Bool := (is4D && aD.h != 1) || trA
+            let normB : Bool := (is4D && bD.h != 1) || trB
+            let rA := if trA then k else m
+            let rB := if trB then outD.w else k
+            let readA (bi mi ki : Nat) : UInt16 :=
+              let v :=
+                if is4D then
+                  let rr := if trA then ki else mi
+                  let cc := if trA then mi else ki
+                  if hc : bi < aD.c ∧ rr < aD.h ∧ cc < aD.w then
+                    ta ⟨bi, hc.1⟩ ⟨rr, hc.2.1⟩ ⟨cc, hc.2.2⟩
+                  else 0x0000
+                else
+                  let chA := bi * rA + (if trA then ki else mi)
+                  let cc := if trA then mi else ki
+                  if hc : chA < aD.c ∧ 0 < aD.h ∧ cc < aD.w then
+                    ta ⟨chA, hc.1⟩ ⟨0, hc.2.1⟩ ⟨cc, hc.2.2⟩
+                  else 0x0000
+              if normA then neNorm v else v
+            let readB (bi ni ki : Nat) : UInt16 :=
+              let v :=
+                if is4D then
+                  let rr := if trB then ni else ki
+                  let cc := if trB then ki else ni
+                  if hc : bi < bD.c ∧ rr < bD.h ∧ cc < bD.w then
+                    tb ⟨bi, hc.1⟩ ⟨rr, hc.2.1⟩ ⟨cc, hc.2.2⟩
+                  else 0x0000
+                else
+                  let chB := bi * rB + (if trB then ni else ki)
+                  let cc := if trB then ki else ni
+                  if hc : chB < bD.c ∧ 0 < bD.h ∧ cc < bD.w then
+                    tb ⟨chB, hc.1⟩ ⟨0, hc.2.1⟩ ⟨cc, hc.2.2⟩
+                  else 0x0000
+              if normB then neNorm v else v
+            let outT : Tensor UInt16 outD := fun ch r col =>
+              let bi := if is4D then ch.val else ch.val / m
+              let mi := if is4D then r.val else ch.val % m
+              evalNeMatmulCell k scaleBits (readA bi mi) (readB bi col.val)
+            some [tensorToTensorVal outD outT]
+          | none => none
+        else none
+      else none
+    | _, _, _ => none
+
 /-- Hardware-exact fp16 compute evaluator for modelled `CoreOp`s over `TensorVal UInt16`. -/
 def coreFp16EvalCompute :
     CoreOp → List (TensorVal UInt16) → List TensorType → Option (List (TensorVal UInt16))
@@ -475,6 +578,8 @@ def coreFp16EvalCompute :
     evalCorePoolVal kind kh kw sh sw pad excl x outTy
   | .reduce op axes keepDims eps, [x], [outTy] =>
     evalCoreReduceVal op axes keepDims eps x outTy
+  | .matmul trA trB scaleBits, [a, b], [outTy] =>
+    evalCoreMatmulVal trA trB scaleBits a b outTy
   | _, _, _ => none
 
 private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
@@ -524,6 +629,23 @@ private theorem evalCoreReduceVal_len (op : ReduceOp) (axes : Array Nat) (keepDi
       · cases h
     · cases h
 
+private theorem evalCoreMatmulVal_len (trA trB : Bool) (scaleBits : UInt16)
+    (a b : TensorVal UInt16) (outTy : TensorType) (outs : List (TensorVal UInt16))
+    (h : evalCoreMatmulVal trA trB scaleBits a b outTy = some outs) :
+    outs.length = 1 := by
+  unfold evalCoreMatmulVal at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · split at h
+        · split at h
+          · cases h; rfl
+          · cases h
+        · cases h
+      · cases h
+    · cases h
+
 theorem coreFp16EvalCompute_len :
     ∀ op ins outTys outs, coreFp16EvalCompute op ins outTys = some outs →
       outs.length = outTys.length := by
@@ -568,6 +690,7 @@ theorem coreFp16EvalCompute_len :
       · cases h
   · exact evalCorePoolVal_len _ _ _ _ _ _ _ _ _ _ h
   · exact evalCoreReduceVal_len _ _ _ _ _ _ _ h
+  · exact evalCoreMatmulVal_len _ _ _ _ _ _ _ h
   · cases h
 
 /-- Concrete hardware-exact fp16 `OpSemantics CoreOp UInt16` built via `mkCoreSemantics`. -/
@@ -614,11 +737,68 @@ def maxGraphValueId (g : SSAGraph CoreOp) : ValueId :=
   max (maxValIdList (g.inputs.toList.map Prod.fst))
     (max (maxGraphNodesValueId g.nodes.toList) (maxValIdList g.outputs.toList))
 
+/-- Recursively construct `rem` consecutive `.neMatmul` row-slice nodes starting at slice index `si`
+    with fresh synthetic output `ValueId`s starting at `nextId`. -/
+def buildMatmulSliceNodes (curA curB : ValueId) (heads totalM k n : Nat) (scaleBits : UInt16) :
+    Nat → Nat → ValueId → List DagAneNode × List ValueId × List Nat × ValueId
+  | _, 0, nextId => ([], [], [], nextId)
+  | si, rem + 1, nextId =>
+    let m0 := si * 16
+    let mi := min 16 (totalM - m0)
+    let vS := nextId
+    let (restNodes, restIds, restMs, nextId') :=
+      buildMatmulSliceNodes curA curB heads totalM k n scaleBits (si + 1) rem (nextId + 1)
+    (.neMatmul curA curB vS heads mi k n m0 totalM scaleBits :: restNodes,
+     vS :: restIds, mi :: restMs, nextId')
+
+/-- Pure functional lowering of a validated `CoreOp.matmul` node into the exact sequence of
+    `DagAneNode`s matching `Vane.Backend.LayoutSelect` (`packA`, `packB`, `trA`, `trB`,
+    single or multi-slice `neMatmul` + `matmulJoin`, and optional `unpack`). -/
+def buildCoreMatmulDagNodes (aId bId outId : ValueId) (aDims bDims outDims : TensorDims)
+    (is4D trA trB : Bool) (heads m k n : Nat) (scaleBits : UInt16) (nextSynthId : ValueId) :
+    List DagAneNode × ValueId :=
+  let rA := if trA then k else m
+  let cA := if trA then m else k
+  let rB := if trB then n else k
+  let cB := if trB then k else n
+  let (packANodes, curA1, nid1) :=
+    if is4D && rA != 1 then
+      ([.reshape aId nextSynthId aDims { c := heads * rA, h := 1, w := cA } true], nextSynthId, nextSynthId + 1)
+    else ([], aId, nextSynthId)
+  let (packBNodes, curB1, nid2) :=
+    if is4D && rB != 1 then
+      ([.reshape bId nid1 bDims { c := heads * rB, h := 1, w := cB } true], nid1, nid1 + 1)
+    else ([], bId, nid1)
+  let (trANodes, curA2, nid3) :=
+    if trA then
+      ([.matmulTr curA1 nid2 heads k m], nid2, nid2 + 1)
+    else ([], curA1, nid2)
+  let (trBNodes, curB2, nid4) :=
+    if trB then
+      ([.matmulTr curB1 nid3 heads n k], nid3, nid3 + 1)
+    else ([], curB1, nid3)
+  let needUnpack := is4D && m != 1
+  let (mmNodes, mmOutId, nid5) :=
+    if m <= 16 then
+      let mmId := if needUnpack then nid4 else outId
+      let nidNext := if needUnpack then nid4 + 1 else nid4
+      ([.neMatmul curA2 curB2 mmId heads m k n 0 m scaleBits], mmId, nidNext)
+    else
+      let numSlices := ceilDiv m 16
+      let (slNodes, slIds, slMs, nidS) :=
+        buildMatmulSliceNodes curA2 curB2 heads m k n scaleBits 0 numSlices nid4
+      let mmId := if needUnpack then nidS else outId
+      let nidNext := if needUnpack then nidS + 1 else nidS
+      (slNodes ++ [.matmulJoin slIds mmId heads m n slMs], mmId, nidNext)
+  let unpackNodes :=
+    if needUnpack then
+      [.reshape mmOutId outId { c := heads * m, h := 1, w := n } outDims false]
+    else []
+  (packANodes ++ packBNodes ++ trANodes ++ trBNodes ++ mmNodes ++ unpackNodes, nid5)
+
 /-- Extract one modelled fp16 `CoreOp` node (`const`, `conv`, `elemUnary`, `elemBinary`, `lut`,
-    `pool`, `reduce`, `slice`, `concat`) against `(env, cEnv, nextSynthId)`.
-    `const` nodes extend `cEnv` and emit `[]`; native ops emit `[node]`; composite C-axis
-    reductions (`W > 1`) allocate fresh synthetic `ValueId`s starting at `nextSynthId` and emit
-    the exact 2–4 stage `DagAneNode` sequence ending at `outId`. -/
+    `pool`, `reduce`, `slice`, `concat`, `reshape`, `transpose`, `matmul`) against
+    `(env, cEnv, nextSynthId)`. -/
 def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv)
     (nextSynthId : ValueId) (nd : IRNode CoreOp) :
     Option (List DagAneNode × List (ValueId × TensorDims) × CoreConstEnv × ValueId) :=
@@ -859,6 +1039,44 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                   else none
                 | none => none
               else none
+            | .reshape targetShape =>
+              match nd.inputs.toList with
+              | [inId] =>
+                match lookupShape env inId, parseDims4D? targetShape with
+                | some inDims, some targetD =>
+                  if targetD == outDims &&
+                     inDims.c * inDims.h * inDims.w == outDims.c * outDims.h * outDims.w then
+                    some ([.reshape inId outId inDims outDims false], (outId, outDims) :: env, cEnv, nextSynthId)
+                  else none
+                | _, _ => none
+              | _ => none
+            | .transpose perm =>
+              match nd.inputs.toList with
+              | [inId] =>
+                match lookupShape env inId with
+                | some inDims =>
+                  if perm.size == 4 && perm[0]! == 0 && isValidPerm perm &&
+                     outDims.c == dimAt inDims perm[1]! &&
+                     outDims.h == dimAt inDims perm[2]! &&
+                     outDims.w == dimAt inDims perm[3]! then
+                    some ([.transpose inId outId inDims outDims perm], (outId, outDims) :: env, cEnv, nextSynthId)
+                  else none
+                | none => none
+              | _ => none
+            | .matmul trA trB scaleBits =>
+              match nd.inputs.toList with
+              | [aId, bId] =>
+                match lookupShape env aId, lookupShape env bId with
+                | some aDims, some bDims =>
+                  match parseCoreMatmulMode? trA trB scaleBits aDims bDims outDims with
+                  | some (is4D, heads, m, k, n) =>
+                    let (mmNodes, nextId') :=
+                      buildCoreMatmulDagNodes aId bId outId aDims bDims outDims
+                        is4D trA trB heads m k n scaleBits nextSynthId
+                    some (mmNodes, (outId, outDims) :: env, cEnv, nextId')
+                  | none => none
+                | _, _ => none
+              | _ => none
             | _ => none
   | _ => none
 
@@ -891,7 +1109,7 @@ def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
         match extractCoreDagNodes env0 [] nextSynth0 g.nodes.toList with
         | none => none
         | some (cNodes, envFinal, _, _) =>
-          if cNodes.isEmpty || (lookupShape env0 outId).isSome then none
+          if cNodes.isEmpty || !dagNodesNormOk [] cNodes || (lookupShape env0 outId).isSome then none
           else match lookupShape envFinal outId with
             | none => none
             | some outDims =>
@@ -974,7 +1192,7 @@ def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
       match extractCoreDagNodes env0 [] nextSynth0 g.nodes.toList with
       | none => none
       | some (cNodes, envFinal, _, _) =>
-        if cNodes.isEmpty then none
+        if cNodes.isEmpty || !dagNodesNormOk [] cNodes then none
         else match extractDagOutputs env0 envFinal g.outputs.toList with
           | none => none
           | some outs =>

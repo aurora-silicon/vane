@@ -102,6 +102,11 @@ def checkWStripNodeEligible (wFull : Nat) (nd : DagAneNode) : Except String Unit
   | .cConcat .. => .error "W-strip DAG validator: cConcat is not eligible for W-strip"
   | .peReduce .. => .error "W-strip DAG validator: peReduce is not eligible for W-strip"
   | .neChannelReduce .. => .error "W-strip DAG validator: neChannelReduce is not eligible for W-strip"
+  | .reshape .. => .error "W-strip DAG validator: reshape is not eligible for W-strip"
+  | .transpose .. => .error "W-strip DAG validator: transpose is not eligible for W-strip"
+  | .matmulTr .. => .error "W-strip DAG validator: matmulTr is not eligible for W-strip"
+  | .neMatmul .. => .error "W-strip DAG validator: neMatmul is not eligible for W-strip"
+  | .matmulJoin .. => .error "W-strip DAG validator: matmulJoin is not eligible for W-strip"
 
 /-- Specialize a W-strip-eligible `DagAneNode` to strip width `curW`. -/
 def stripNodeW (curW : Nat) : DagAneNode → DagAneNode

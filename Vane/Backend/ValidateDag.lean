@@ -586,6 +586,307 @@ def validateDagNeChannelReduce (info : HwxInfo) (out0 : ValidatedSurface) (taskI
   Machine.checkIntraTaskL2 (Machine.poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
   pure (dst, srcStage?.toList ++ dstStage?.toList)
 
+/-- Validate a standalone `.neView` reshape task (`BatchN = 1`, `D = 1`, `transposeCW = false`)
+    reading flat row-major `inDims` from canonical CHW `expSrc` into `outDims` (applying `neNorm`). -/
+def validateDagReshape (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
+    (inDims outDims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neViewRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE view register set"
+  let (batchN, c, h, w) ← Machine.decodeNeViewDims ws
+  guardOk (batchN == 1 && c == outDims.c && h == outDims.h && w == outDims.w)
+    s!"DAG validator (task {taskId}): reshape dims ({batchN}x{c}x{h}x{w}) != expected (1x{outDims.c}x{outDims.h}x{outDims.w})"
+  let th ← Machine.decodeTh ws h
+  let ctrl ← Machine.decodeNeViewCtrl info.target ws c w
+  guardOk (!ctrl.transposeCW)
+    s!"DAG validator (task {taskId}): reshape requires transposeCW = false"
+  checkDisabledSrc2 ws
+  let src ← Machine.decodeNeViewSrcPort info ws 1 c h w
+  guardOk (!src.isL2 && expSrc.port.layout == .chw && (match expSrc.target with | .l2 => false | _ => true))
+    s!"DAG validator (task {taskId}): reshape requires DMA CHW source"
+  let canonIn : Machine.MemRegion := {
+    target := expSrc.target
+    port := { layout := .chw, base := expSrc.port.base, chanStride := surfPlane inDims, rowStride := surfRow inDims }
+  }
+  guardOk (memRegionEquiv inDims expSrc canonIn)
+    s!"DAG validator (task {taskId}): reshape source region is not packed CHW"
+  guardOk (src.target == expSrc.target && src.base == expSrc.port.base)
+    s!"DAG validator (task {taskId}): reshape source target/base mismatch"
+  guardOk (inDims.c * inDims.h * inDims.w == outDims.c * outDims.h * outDims.w)
+    s!"DAG validator (task {taskId}): reshape element count mismatch"
+  let rowPresOk : Bool :=
+    outDims.w == inDims.w &&
+    (outDims.h == 1 || src.hStride == surfRow inDims) &&
+    (outDims.c == 1 || src.cStride == outDims.h * surfRow inDims)
+  let flatDenseOk : Bool :=
+    (inDims.w % 32 == 0 || (inDims.c == 1 && inDims.h == 1)) &&
+    (outDims.h == 1 || src.hStride == 2 * outDims.w) &&
+    (outDims.c == 1 || src.cStride == 2 * outDims.h * outDims.w)
+  guardOk (rowPresOk || flatDenseOk)
+    s!"DAG validator (task {taskId}): reshape source strides do not match flat row-major layout"
+  let dst ← Machine.decodeNeViewDstPort info ws 1 c h w false
+  guardOk (dst.isL2 || dst.axisOrder == .hcn)
+    s!"DAG validator (task {taskId}): reshape result port must use L2 or NCHW (.hcn) axis order"
+  let dstReg := dst.toMemRegion3D c h w
+  guardOk (match dstReg.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): reshape result port targets unknown output surface"
+  Machine.checkNeViewSrcDstDisjoint src 1 c h w dst c w
+  let srcStage? ← Machine.decodeNeViewSrcStage ws src c w th ctrl
+  let dstStage? ← Machine.decodeNeViewDstStage info.target ws dst c w th ctrl
+  Machine.checkIntraTaskL2 (Machine.neViewL2Accesses src dst 1 c h w c w srcStage? dstStage?)
+  pure (dstReg, srcStage?.toList ++ dstStage?.toList)
+
+/-- Packed 4D DRAM stride lookup for axis `0..3` of a batch-1 `[1, d.c, d.h, d.w]` tensor. -/
+def dims4DStride (d : TensorDims) : Nat → Nat
+  | 0 => d.c * surfPlane d
+  | 1 => surfPlane d
+  | 2 => surfRow d
+  | _ => 2
+
+/-- Validate a standalone `.neView` 4D transpose task (plain mode OR T-mode, including
+    `planTransposeScratch`) reading canonical CHW `inDims` from `expSrc` and writing
+    canonical CHW `outDims` according to `perm`. -/
+def validateDagTranspose (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
+    (inDims outDims : TensorDims) (perm : Array Nat) (expSrc : Machine.MemRegion) (taskId : Nat) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neViewRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE view register set"
+  guardOk (perm.size == 4 && perm[0]! == 0 && isValidPerm perm)
+    s!"DAG validator (task {taskId}): transpose invalid 4D perm {perm.toList}"
+  let p1 := perm[1]!
+  let p2 := perm[2]!
+  let p3 := perm[3]!
+  guardOk (outDims.c == dimAt inDims p1 && outDims.h == dimAt inDims p2 && outDims.w == dimAt inDims p3)
+    s!"DAG validator (task {taskId}): transpose output dims do not match perm"
+  let (batchN, c, h, w) ← Machine.decodeNeViewDims ws
+  let th ← Machine.decodeTh ws h
+  let ctrl ← Machine.decodeNeViewCtrl info.target ws c w
+  checkDisabledSrc2 ws
+  let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+  let src ← Machine.decodeNeViewSrcPort info ws batchN c h w
+  let dst ← Machine.decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+  guardOk (!src.isL2 && !dst.isL2 && expSrc.port.layout == .chw &&
+      (match expSrc.target with | .l2 => false | _ => true))
+    s!"DAG validator (task {taskId}): transpose requires DMA CHW source and result"
+  let canonIn : Machine.MemRegion := {
+    target := expSrc.target
+    port := { layout := .chw, base := expSrc.port.base, chanStride := surfPlane inDims, rowStride := surfRow inDims }
+  }
+  guardOk (memRegionEquiv inDims expSrc canonIn)
+    s!"DAG validator (task {taskId}): transpose source region is not packed CHW"
+  guardOk (src.target == expSrc.target && src.base == expSrc.port.base)
+    s!"DAG validator (task {taskId}): transpose source target/base mismatch"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): transpose result port targets unknown output surface"
+  if !ctrl.transposeCW then
+    guardOk (p3 == 3 || (inDims.w == 1 && outDims.w == 1))
+      s!"DAG validator (task {taskId}): plain transpose requires W-preserving perm"
+    guardOk (batchN == 1 && c == outDims.c && h == outDims.h && w == outDims.w)
+      s!"DAG validator (task {taskId}): plain transpose dims mismatch"
+    guardOk ((c == 1 || src.cStride == dims4DStride inDims p1) &&
+             (h == 1 || src.hStride == dims4DStride inDims p2))
+      s!"DAG validator (task {taskId}): plain transpose source stride mismatch"
+    guardOk ((c == 1 || dst.cStride == surfPlane outDims) &&
+             (h == 1 || dst.hStride == surfRow outDims))
+      s!"DAG validator (task {taskId}): plain transpose destination stride mismatch"
+  else
+    guardOk (p3 != 3 && !(inDims.w == 1 && outDims.w == 1))
+      s!"DAG validator (task {taskId}): T-mode transpose unexpected for W-preserving perm"
+    let aC := p3
+    let aOther := 3 - aC
+    let posOf (ax : Nat) : Nat :=
+      if p1 == ax then 1 else if p2 == ax then 2 else if p3 == ax then 3 else 0
+    let (aN, aH) :=
+      if dimAt inDims aOther > 1 && posOf aOther < posOf 3 then (aOther, 0) else (0, aOther)
+    guardOk (batchN == dimAt inDims aN && c == dimAt inDims aC && h == dimAt inDims aH && w == inDims.w)
+      s!"DAG validator (task {taskId}): T-mode transpose dims mismatch"
+    guardOk ((batchN == 1 || src.nStride == dims4DStride inDims aN) &&
+             (c == 1 || src.cStride == dims4DStride inDims aC) &&
+             (h == 1 || src.hStride == dims4DStride inDims aH))
+      s!"DAG validator (task {taskId}): T-mode transpose source stride mismatch"
+    guardOk ((batchN == 1 || dst.nStride == dims4DStride outDims (posOf aN)) &&
+             (outC == 1 || dst.cStride == dims4DStride outDims (posOf 3)) &&
+             (h == 1 || dst.hStride == dims4DStride outDims (posOf aH)))
+      s!"DAG validator (task {taskId}): T-mode transpose destination stride mismatch"
+  Machine.checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+  let srcStage? ← Machine.decodeNeViewSrcStage ws src c w th ctrl
+  let dstStage? ← Machine.decodeNeViewDstStage info.target ws dst c w th ctrl
+  Machine.checkIntraTaskL2 (Machine.neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+  let dstReg : Machine.MemRegion := {
+    target := dst.target
+    port := { layout := .chw, base := dst.base, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+  }
+  pure (dstReg, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate a batched matmul scratch transpose `.neView` task (`[1, heads*rows, 1, cols] ->
+    [1, heads*cols, 1, rows]`, applying `neNorm`), matching `planMatmulScratchTranspose`. -/
+def validateDagMatmulTr (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
+    (heads rows cols : Nat) (expSrc : Machine.MemRegion) (taskId : Nat) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  let inDims : TensorDims := { c := heads * rows, h := 1, w := cols }
+  let outDims : TensorDims := { c := heads * cols, h := 1, w := rows }
+  requireNone (ws.find? (fun w => !Machine.neViewRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE view register set"
+  let (batchN, c, h, w) ← Machine.decodeNeViewDims ws
+  guardOk (batchN == heads && c == rows && h == 1 && w == cols)
+    s!"DAG validator (task {taskId}): matmulTr dims ({batchN}x{c}x{h}x{w}) != expected ({heads}x{rows}x1x{cols})"
+  let th ← Machine.decodeTh ws h
+  let ctrl ← Machine.decodeNeViewCtrl info.target ws c w
+  guardOk (ctrl.transposeCW || (rows == 1 && cols == 1))
+    s!"DAG validator (task {taskId}): matmulTr requires T-mode unless rows=cols=1"
+  checkDisabledSrc2 ws
+  let (outC, outW) := if ctrl.transposeCW then (w, c) else (c, w)
+  let src ← Machine.decodeNeViewSrcPort info ws batchN c h w
+  let dst ← Machine.decodeNeViewDstPort info ws batchN c h w ctrl.transposeCW
+  guardOk (!src.isL2 && !dst.isL2 && expSrc.port.layout == .chw &&
+      (match expSrc.target with | .l2 => false | _ => true))
+    s!"DAG validator (task {taskId}): matmulTr requires DMA CHW source and result"
+  let canonIn : Machine.MemRegion := {
+    target := expSrc.target
+    port := { layout := .chw, base := expSrc.port.base, chanStride := surfRow inDims, rowStride := surfRow inDims }
+  }
+  guardOk (memRegionEquiv inDims expSrc canonIn)
+    s!"DAG validator (task {taskId}): matmulTr source region is not packed CHW"
+  guardOk (src.target == expSrc.target && src.base == expSrc.port.base)
+    s!"DAG validator (task {taskId}): matmulTr source target/base mismatch"
+  guardOk ((rows == 1 || src.cStride == surfRow inDims) &&
+           (heads == 1 || src.nStride == rows * surfRow inDims))
+    s!"DAG validator (task {taskId}): matmulTr source stride mismatch"
+  guardOk ((cols == 1 || dst.cStride == surfRow outDims) &&
+           (heads == 1 || dst.nStride == cols * surfRow outDims))
+    s!"DAG validator (task {taskId}): matmulTr destination stride mismatch"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): matmulTr result port targets unknown output surface"
+  Machine.checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
+  let srcStage? ← Machine.decodeNeViewSrcStage ws src c w th ctrl
+  let dstStage? ← Machine.decodeNeViewDstStage info.target ws dst c w th ctrl
+  Machine.checkIntraTaskL2 (Machine.neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
+  let dstReg : Machine.MemRegion := {
+    target := dst.target
+    port := { layout := .chw, base := dst.base, chanStride := surfRow outDims, rowStride := surfRow outDims }
+  }
+  pure (dstReg, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate the registers, kernel (`A` at row offset `m0` within `totalM`), activation source (`B`),
+    disjointness, and L2 staging of one `.neMatmul` HWX task, returning the raw `NeMatmulDstPort`
+    and its DMA L2 staging ranges (shared between single-slice and multi-slice validation). -/
+def validateDagNeMatmulRaw (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks taskId : Nat) (ws : Array DecodedWrite)
+    (heads m k n m0 totalM : Nat) (scaleBits : UInt16)
+    (aReg bReg : Machine.MemRegion) :
+    Except String (Machine.NeMatmulDstPort × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neMatmulRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE matmul register set"
+  requireNone (ws.find? (fun w => info.relocPatchOffsets.contains w.payloadOffset.toUInt32)) fun w =>
+    s!"DAG validator (task {taskId}): neMatmul register {toHex w.byteAddr} carries __KERN_0 relocation"
+  let (db, dm, dk, dn) ← Machine.decodeNeMatmulDims ws
+  guardOk (db == heads && dm == m && dk == k && dn == n)
+    s!"DAG validator (task {taskId}): neMatmul dims ({db}x{dm}x{dk}x{dn}) != expected ({heads}x{m}x{k}x{n})"
+  let isLast := taskId + 1 == totalTasks
+  let ctrl ← Machine.decodeNeMatmulCtrl info.target ws taskId isLast db dm dn
+  guardOk (ctrl.scaleBits == scaleBits)
+    s!"DAG validator (task {taskId}): neMatmul scale {toHex ctrl.scaleBits.toNat} != expected {toHex scaleBits.toNat}"
+  checkDisabledSrc2 ws
+  let kern ← Machine.decodeNeMatmulKernPort info ws taskId isLast db dm dk
+  let src ← Machine.decodeNeMatmulSrcPort info ws db dk dn
+  let dst ← Machine.decodeNeMatmulDstPort info ws db dm dn
+  let aDims : TensorDims := { c := heads * totalM, h := 1, w := k }
+  let bDims : TensorDims := { c := heads * k, h := 1, w := n }
+  guardOk (aReg.port.layout == .chw && (match aReg.target with | .l2 => false | _ => true))
+    s!"DAG validator (task {taskId}): neMatmul kernel A must be DMA CHW"
+  let canonA : Machine.MemRegion := {
+    target := aReg.target
+    port := { layout := .chw, base := aReg.port.base, chanStride := surfRow aDims, rowStride := surfRow aDims }
+  }
+  guardOk (memRegionEquiv aDims aReg canonA)
+    s!"DAG validator (task {taskId}): neMatmul kernel A is not packed CHW"
+  let chunkSize := surfRow aDims
+  guardOk (kern.target == aReg.target &&
+           kern.base == aReg.port.base + m0 * chunkSize &&
+           kern.chunkSize == chunkSize &&
+           (heads == 1 || kern.batchStride == totalM * chunkSize))
+    s!"DAG validator (task {taskId}): neMatmul kernel A port mismatch"
+  if src.isL2 then
+    guardOk (bReg.target == .l2 && bReg.port.layout == .hcw &&
+             src.base == bReg.port.base &&
+             (bDims.c == 1 || bReg.port.chanStride == src.kStride))
+      s!"DAG validator (task {taskId}): neMatmul L2 source B port mismatch"
+  else
+    guardOk (bReg.port.layout == .chw && (match bReg.target with | .l2 => false | _ => true))
+      s!"DAG validator (task {taskId}): neMatmul DMA source B must be CHW"
+    let canonB : Machine.MemRegion := {
+      target := bReg.target
+      port := { layout := .chw, base := bReg.port.base, chanStride := surfRow bDims, rowStride := surfRow bDims }
+    }
+    guardOk (memRegionEquiv bDims bReg canonB)
+      s!"DAG validator (task {taskId}): neMatmul DMA source B is not packed CHW"
+    guardOk (src.target == bReg.target && src.base == bReg.port.base &&
+             (k == 1 || src.kStride == surfRow bDims) &&
+             (heads == 1 || src.nStride == k * surfRow bDims))
+      s!"DAG validator (task {taskId}): neMatmul DMA source B port/stride mismatch"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): neMatmul result port targets unknown output surface"
+  Machine.checkNeMatmulDisjoint kern src dst db dm dk dn
+  let srcStage? ← Machine.decodeNeMatmulSrcStage ws src dk dn ctrl.stripW
+  let dstStage? ← Machine.decodeNeMatmulDstStage info.target ws dst dm dn ctrl
+  Machine.checkIntraTaskL2 (Machine.neMatmulL2Accesses src dst db dm dk dn srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate a single-slice `.neMatmul` task (`m == totalM`, `m0 == 0`), synthesizing its canonical
+    3D `MemRegion` (`.hcw` in L2 or packed `.chw` in DMA). -/
+def validateDagNeMatmulSingle (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks taskId : Nat) (ws : Array DecodedWrite)
+    (heads m k n : Nat) (scaleBits : UInt16) (aReg bReg : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  let (dst, stages) ← validateDagNeMatmulRaw info out0 totalTasks taskId ws
+    heads m k n 0 m scaleBits aReg bReg
+  let outDims : TensorDims := { c := heads * m, h := 1, w := n }
+  if dst.isL2 then
+    let dstReg : Machine.MemRegion := {
+      target := .l2
+      port := { layout := .hcw, base := dst.base, chanStride := dst.mStride, rowStride := heads * m * dst.mStride }
+    }
+    pure (dstReg, stages)
+  else
+    let rowBN := surfRow outDims
+    guardOk ((m == 1 || dst.mStride == rowBN) && (heads == 1 || dst.nStride == m * rowBN))
+      s!"DAG validator (task {taskId}): single-slice neMatmul DMA destination stride mismatch"
+    let dstReg : Machine.MemRegion := {
+      target := dst.target
+      port := { layout := .chw, base := dst.base, chanStride := rowBN, rowStride := rowBN }
+    }
+    pure (dstReg, stages)
+
+/-- Validate a standalone `.neView` plain copy task (`BatchN = 1`, `D = 1`, `transposeCW = false`,
+    L2 or `.hcn` DMA) reading `expSrc` and applying `neNorm`. -/
+def validateDagNeViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
+    (dims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neViewRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE view register set"
+  let (batchN, c, h, w) ← Machine.decodeNeViewDims ws
+  guardOk (batchN == 1 && c == dims.c && h == dims.h && w == dims.w)
+    s!"DAG validator (task {taskId}): NE view dims ({batchN}x{c}x{h}x{w}) != expected (1x{dims.c}x{dims.h}x{dims.w})"
+  let th ← Machine.decodeTh ws h
+  let ctrl ← Machine.decodeNeViewCtrl info.target ws c w
+  guardOk (!ctrl.transposeCW)
+    s!"DAG validator (task {taskId}): expected plain NE view copy (transposeCW = false)"
+  checkDisabledSrc2 ws
+  let src ← Machine.decodeNeViewSrcPort info ws 1 c h w
+  guardOk (memRegionEquiv dims (src.toMemRegion3D c h w) expSrc)
+    s!"DAG validator (task {taskId}): NE view source port region mismatch"
+  let dst ← Machine.decodeNeViewDstPort info ws 1 c h w false
+  guardOk (dst.isL2 || dst.axisOrder == .hcn)
+    s!"DAG validator (task {taskId}): NE view result port must use L2 or NCHW (.hcn) axis order"
+  let dstReg := dst.toMemRegion3D c h w
+  guardOk (match dstReg.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): NE view result port targets unknown output surface"
+  Machine.checkNeViewSrcDstDisjoint src 1 c h w dst c w
+  let srcStage? ← Machine.decodeNeViewSrcStage ws src c w th ctrl
+  let dstStage? ← Machine.decodeNeViewDstStage info.target ws dst c w th ctrl
+  Machine.checkIntraTaskL2 (Machine.neViewL2Accesses src dst 1 c h w c w srcStage? dstStage?)
+  pure (dstReg, srcStage?.toList ++ dstStage?.toList)
+
 /-- Validate a standalone `.neView` / `.neAct` plain copy task (applying `neNorm`) reading `expSrc`. -/
 def validateDagViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (task : DecodedTask)
     (dims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
@@ -593,32 +894,35 @@ def validateDagViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (task : Decod
   let ws := task.writes
   guardOk (decide (ws.map (·.byteAddr)).toList.Nodup)
     s!"DAG validator (task {taskId}): duplicate register write"
-  guardOk (classifyTask task == .neView || classifyTask task == .neAct)
-    s!"DAG validator (task {taskId}): expected NE view/copy task"
-  let dwWord ← Machine.reg ws regDwGroups "dwGroups"
-  let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
-  guardOk (perGroupIn == 1)
-    s!"DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
-  let neComWord ← Machine.reg ws regNeCommon "neCommon"
-  let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
-  let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
-  guardOk (kind == 0 && wide3x3 == 0)
-    s!"DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
-  let neTileWord ← Machine.reg ws regNeTile "neTile"
-  let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
-  guardOk (ocg == 0)
-    s!"DAG validator (task {taskId}): expected neTile ocg = 0"
-  let neOpWord ← Machine.reg ws regNeOp "neOp"
-  let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
-  let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
-  let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
-  guardOk (noShift == 1 && lut == 0 && relu == 0)
-    s!"DAG validator (task {taskId}): expected plain NE view copy (noShift=1, lut=0, relu=0)"
-  let neScaleWord ← Machine.reg ws regNeScale "neScale"
-  let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
-  guardOk (scaleVal == fp16OneBits)
-    s!"DAG validator (task {taskId}): expected neScale = 1.0"
-  validateDagOneSrc info out0 ws Machine.neActRegs true dims expSrc taskId
+  if classifyTask task == .neView then
+    validateDagNeViewCopy info out0 ws dims expSrc taskId
+  else
+    guardOk (classifyTask task == .neAct)
+      s!"DAG validator (task {taskId}): expected NE view/copy task"
+    let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+    let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
+    guardOk (perGroupIn == 1)
+      s!"DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
+    let neComWord ← Machine.reg ws regNeCommon "neCommon"
+    let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+    let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+    guardOk (kind == 0 && wide3x3 == 0)
+      s!"DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
+    let neTileWord ← Machine.reg ws regNeTile "neTile"
+    let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+    guardOk (ocg == 0)
+      s!"DAG validator (task {taskId}): expected neTile ocg = 0"
+    let neOpWord ← Machine.reg ws regNeOp "neOp"
+    let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
+    let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
+    let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
+    guardOk (noShift == 1 && lut == 0 && relu == 0)
+      s!"DAG validator (task {taskId}): expected plain NE view copy (noShift=1, lut=0, relu=0)"
+    let neScaleWord ← Machine.reg ws regNeScale "neScale"
+    let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
+    guardOk (scaleVal == fp16OneBits)
+      s!"DAG validator (task {taskId}): expected neScale = 1.0"
+    validateDagOneSrc info out0 ws Machine.neActRegs true dims expSrc taskId
 
 /-- Validate the op, registers, ports, LUT/kernel (if any), and DMA L2 staging ranges of one
     single-task `(nd, task)` pair (`.unary`, `.binary`, `.neConv`, `.pePool`, `.nePool`),
@@ -674,63 +978,63 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       checkChainReg ws regPeScale scale "peScale"
       validateDagOneSrc info out0 ws Machine.chainRegs false dims srcReg taskId
     | .neAct actOp =>
-      let clsOk : Bool := match actOp with
-        | .copy => classifyTask task == .neAct || classifyTask task == .neView
-        | _ => classifyTask task == .neAct
-      guardOk clsOk
-        s!"DAG validator (task {taskId}): expected standalone NE activation task"
-      let dwWord ← Machine.reg ws regDwGroups "dwGroups"
-      let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
-      guardOk (perGroupIn == 1)
-        s!"DAG validator (task {taskId}): expected dwGroups perGroupIn = 1, got {perGroupIn}"
-      let neComWord ← Machine.reg ws regNeCommon "neCommon"
-      let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
-      let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
-      guardOk (kind == 0 && wide3x3 == 0)
-        s!"DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
-      let neTileWord ← Machine.reg ws regNeTile "neTile"
-      let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
-      guardOk (ocg == 0)
-        s!"DAG validator (task {taskId}): expected neTile ocg = 0, got {ocg}"
-      let neOpWord ← Machine.reg ws regNeOp "neOp"
-      let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
-      let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
-      let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
-      let neScaleWord ← Machine.reg ws regNeScale "neScale"
-      let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
-      match expectedLutConfig? actOp with
-      | none =>
-        let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
-        guardOk (noShift == 1 && lut == 0 && relu == expRelu)
-          s!"DAG validator (task {taskId}): expected neOp (noShift=1, lut=0, relu={expRelu}), got (noShift={noShift}, lut={lut}, relu={relu})"
-        guardOk (scaleVal == fp16OneBits)
-          s!"DAG validator (task {taskId}): expected neScale = 1.0, got {toHex scaleVal.toNat}"
-        validateDagOneSrc info out0 ws Machine.neActRegs true dims srcReg taskId
-      | some (expTbl, expPreScale, expShift?) =>
-        guardOk (lut == 1 && relu == 0)
-          s!"DAG validator (task {taskId}): expected neOp (lut=1, relu=0), got (lut={lut}, relu={relu})"
-        guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
-          s!"DAG validator (task {taskId}): expected neScale = {toHex expPreScale.toNat}, got {toHex scaleVal.toNat}"
-        let tbl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-        guardOk (tbl == expTbl)
-          s!"DAG validator (task {taskId}): decoded LUT {repr tbl} != expected {repr expTbl}"
-        match expShift? with
+      if actOp == .copy && classifyTask task == .neView then
+        validateDagNeViewCopy info out0 ws dims srcReg taskId
+      else
+        guardOk (classifyTask task == .neAct)
+          s!"DAG validator (task {taskId}): expected standalone NE activation task"
+        let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+        let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
+        guardOk (perGroupIn == 1)
+          s!"DAG validator (task {taskId}): expected dwGroups perGroupIn = 1, got {perGroupIn}"
+        let neComWord ← Machine.reg ws regNeCommon "neCommon"
+        let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+        let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+        guardOk (kind == 0 && wide3x3 == 0)
+          s!"DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
+        let neTileWord ← Machine.reg ws regNeTile "neTile"
+        let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+        guardOk (ocg == 0)
+          s!"DAG validator (task {taskId}): expected neTile ocg = 0, got {ocg}"
+        let neOpWord ← Machine.reg ws regNeOp "neOp"
+        let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
+        let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
+        let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
+        let neScaleWord ← Machine.reg ws regNeScale "neScale"
+        let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
+        match expectedLutConfig? actOp with
         | none =>
-          guardOk (noShift == 1)
-            s!"DAG validator (task {taskId}): expected neOp noShift = 1, got {noShift}"
-          validateDagOneSrc info out0 ws Machine.neActLutRegs true dims srcReg taskId
-        | some expShift =>
-          guardOk (noShift == 0)
-            s!"DAG validator (task {taskId}): expected neOp noShift = 0, got {noShift}"
-          let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
-          let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
-          guardOk (shiftEn == 1)
-            s!"DAG validator (task {taskId}): expected neActShiftEn enable = 1, got {shiftEn}"
-          let sbWord ← Machine.reg ws regScalarBias "scalarBias"
-          let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
-          guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
-            s!"DAG validator (task {taskId}): expected scalarBias = {toHex expShift.toNat}, got {toHex sbVal.toNat}"
-          validateDagOneSrc info out0 ws Machine.neActLutShiftRegs true dims srcReg taskId
+          let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
+          guardOk (noShift == 1 && lut == 0 && relu == expRelu)
+            s!"DAG validator (task {taskId}): expected neOp (noShift=1, lut=0, relu={expRelu}), got (noShift={noShift}, lut={lut}, relu={relu})"
+          guardOk (scaleVal == fp16OneBits)
+            s!"DAG validator (task {taskId}): expected neScale = 1.0, got {toHex scaleVal.toNat}"
+          validateDagOneSrc info out0 ws Machine.neActRegs true dims srcReg taskId
+        | some (expTbl, expPreScale, expShift?) =>
+          guardOk (lut == 1 && relu == 0)
+            s!"DAG validator (task {taskId}): expected neOp (lut=1, relu=0), got (lut={lut}, relu={relu})"
+          guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
+            s!"DAG validator (task {taskId}): expected neScale = {toHex expPreScale.toNat}, got {toHex scaleVal.toNat}"
+          let tbl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+          guardOk (tbl == expTbl)
+            s!"DAG validator (task {taskId}): decoded LUT {repr tbl} != expected {repr expTbl}"
+          match expShift? with
+          | none =>
+            guardOk (noShift == 1)
+              s!"DAG validator (task {taskId}): expected neOp noShift = 1, got {noShift}"
+            validateDagOneSrc info out0 ws Machine.neActLutRegs true dims srcReg taskId
+          | some expShift =>
+            guardOk (noShift == 0)
+              s!"DAG validator (task {taskId}): expected neOp noShift = 0, got {noShift}"
+            let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
+            let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
+            guardOk (shiftEn == 1)
+              s!"DAG validator (task {taskId}): expected neActShiftEn enable = 1, got {shiftEn}"
+            let sbWord ← Machine.reg ws regScalarBias "scalarBias"
+            let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
+            guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
+              s!"DAG validator (task {taskId}): expected scalarBias = {toHex expShift.toNat}, got {toHex sbVal.toNat}"
+            validateDagOneSrc info out0 ws Machine.neActLutShiftRegs true dims srcReg taskId
   | .binary xId zId _ xDims zDims outDims binOp rev =>
     let (xReg, xD, _) ← requireSome (lookupLoc loc xId)
       s!"DAG validator (task {taskId}): input value {xId} is not live"
@@ -786,8 +1090,49 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (classifyTask task == .neChannelReduce)
       s!"DAG validator (task {taskId}): expected NE channel reduce task"
     validateDagNeChannelReduce info out0 taskId ws inDims outDims kind srcReg
-  | .cSlice .. | .cConcat .. =>
-    .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat handled directly in validateDagSteps"
+  | .reshape inId _ inDims outDims applyNorm =>
+    let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): reshape input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): reshape input value {inId} dims mismatch"
+    if !applyNorm then
+      guardOk srcNorm
+        s!"DAG validator (task {taskId}): bit-preserving reshape requires neNorm-normalized input {inId}"
+    guardOk (classifyTask task == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for reshape"
+    validateDagReshape info out0 ws inDims outDims srcReg taskId
+  | .transpose inId _ inDims outDims perm =>
+    let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): transpose input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): transpose input value {inId} dims mismatch"
+    guardOk srcNorm
+      s!"DAG validator (task {taskId}): transpose requires neNorm-normalized input {inId}"
+    guardOk (classifyTask task == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for transpose"
+    validateDagTranspose info out0 ws inDims outDims perm srcReg taskId
+  | .matmulTr inId _ heads rows cols =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): matmulTr input value {inId} is not live"
+    guardOk (decide (srcD = { c := heads * rows, h := 1, w := cols }))
+      s!"DAG validator (task {taskId}): matmulTr input value {inId} dims mismatch"
+    guardOk (classifyTask task == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for matmulTr"
+    validateDagMatmulTr info out0 ws heads rows cols srcReg taskId
+  | .neMatmul aId bId _ heads m k n m0 totalM scaleBits =>
+    guardOk (m == totalM && m0 == 0)
+      s!"DAG validator (task {taskId}): internal error: multi-slice neMatmul handled directly in validateDagSteps"
+    let (aReg, aD, _) ← requireSome (lookupLoc loc aId)
+      s!"DAG validator (task {taskId}): neMatmul input A value {aId} is not live"
+    let (bReg, bD, _) ← requireSome (lookupLoc loc bId)
+      s!"DAG validator (task {taskId}): neMatmul input B value {bId} is not live"
+    guardOk (decide (aD = { c := heads * totalM, h := 1, w := k } ∧ bD = { c := heads * k, h := 1, w := n }))
+      s!"DAG validator (task {taskId}): neMatmul input dims mismatch"
+    guardOk (classifyTask task == .neMatmul)
+      s!"DAG validator (task {taskId}): expected NE matmul task"
+    validateDagNeMatmulSingle info out0 totalTasks taskId ws heads m k n scaleBits aReg bReg
+  | .cSlice .. | .cConcat .. | .matmulJoin .. =>
+    .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat/matmulJoin handled directly in validateDagSteps"
 
 /-- Validate one single-task `(nd, task)` step at `(nodeIdx, taskId)`, enforcing disjointness of
     both the result region and all DMA L2 staging ranges against all currently live values before
@@ -1125,9 +1470,120 @@ def validateSokMatCopies (info : HwxInfo) (out0 : ValidatedSurface)
   | _, _ =>
     .error s!"DAG validator (task {taskId}): SOK materialized copy requires slices and tasks"
 
+/-- Collect a contiguous run of `S ≥ 2` `.neMatmul` row-slice nodes sharing `(aId, bId, heads, k,
+    n, totalM, scaleBits)` partitioning `[0, totalM)` followed immediately by the matching
+    `.matmulJoin` node, returning `(sliceSpecs, joinOutId, remNds)` where each slice spec is
+    `(sliceOutId, m0, mi)`. -/
+def splitMatmulSliceGroup (aId bId : ValueId) (heads k n totalM : Nat) (scaleBits : UInt16) :
+    Nat → List (ValueId × Nat × Nat) → List DagAneNode →
+    Option (List (ValueId × Nat × Nat) × ValueId × List DagAneNode)
+  | expM0, acc, .neMatmul aId' bId' sOutId heads' mi k' n' m0' totalM' sc' :: rest =>
+    if aId' == aId && bId' == bId && heads' == heads && k' == k && n' == n &&
+       totalM' == totalM && sc' == scaleBits && m0' == expM0 &&
+       1 <= mi && mi <= 16 && expM0 + mi <= totalM then
+      splitMatmulSliceGroup aId bId heads k n totalM scaleBits
+        (expM0 + mi) ((sOutId, m0', mi) :: acc) rest
+    else none
+  | expM0, acc, .matmulJoin jInIds jOutId jHeads jTotalM jN jSliceMs :: rest =>
+    let slices := acc.reverse
+    if expM0 == totalM && slices.length >= 2 &&
+       jHeads == heads && jTotalM == totalM && jN == n &&
+       jInIds == slices.map (·.1) && jSliceMs == slices.map (·.2.2) then
+      some (slices, jOutId, rest)
+    else none
+  | _, _, _ => none
+
+private theorem splitMatmulSliceGroup_lt (aId bId : ValueId) (heads k n totalM : Nat)
+    (scaleBits : UInt16) :
+    ∀ {expM0 : Nat} {acc : List (ValueId × Nat × Nat)} {nds remNds : List DagAneNode}
+      {slices : List (ValueId × Nat × Nat)} {joinOutId : ValueId},
+      splitMatmulSliceGroup aId bId heads k n totalM scaleBits expM0 acc nds =
+        some (slices, joinOutId, remNds) →
+      remNds.length < nds.length
+  | _, _, [], _, _, _, h => by simp [splitMatmulSliceGroup] at h
+  | expM0, acc, nd :: rest, remNds, slices, joinOutId, h => by
+    cases nd with
+    | neMatmul aId' bId' sOutId heads' mi k' n' m0' totalM' sc' =>
+      unfold splitMatmulSliceGroup at h
+      split at h
+      · have hlt := splitMatmulSliceGroup_lt aId bId heads k n totalM scaleBits h
+        simp only [List.length_cons]; omega
+      · cases h
+    | matmulJoin jInIds jOutId jHeads jTotalM jN jSliceMs =>
+      unfold splitMatmulSliceGroup at h
+      dsimp only at h
+      split at h
+      · cases h; simp only [List.length_cons]; omega
+      · cases h
+    | _ => simp [splitMatmulSliceGroup] at h
+
+/-- Validate the remaining slices `1 .. S - 1` of a multi-slice `.neMatmul` group writing into
+    shared DMA CHW `parentTgt` at `parentBase + m0 * rowBN`. -/
+def validateMatmulSlicesRest (info : HwxInfo) (out0 : ValidatedSurface) (totalTasks : Nat)
+    (heads k n totalM : Nat) (scaleBits : UInt16) (aReg bReg : Machine.MemRegion)
+    (loc : LiveLocMap) (parentTgt : Machine.MemTarget) (parentBase rowBN : Nat) :
+    Nat → List (ValueId × Nat × Nat) → List DecodedTask →
+    Except String (Nat × List DecodedTask)
+  | taskId, [], tasks => .ok (taskId, tasks)
+  | taskId, (_, m0, mi) :: restSlices, task :: restTasks => do
+    guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
+      s!"DAG validator (task {taskId}): duplicate register write in multi-slice neMatmul"
+    guardOk (classifyTask task == .neMatmul)
+      s!"DAG validator (task {taskId}): expected NE matmul task in multi-slice group"
+    let (dst, stages) ← validateDagNeMatmulRaw info out0 totalTasks taskId task.writes
+      heads mi k n m0 totalM scaleBits aReg bReg
+    guardOk (!dst.isL2 && dst.target == parentTgt && dst.base == parentBase + m0 * rowBN &&
+             (mi == 1 || dst.mStride == rowBN) && (heads == 1 || dst.nStride == totalM * rowBN))
+      s!"DAG validator (task {taskId}): multi-slice neMatmul destination port/stride mismatch at m0={m0}"
+    checkStageDisjointAll stages taskId loc
+    validateMatmulSlicesRest info out0 totalTasks heads k n totalM scaleBits aReg bReg
+      loc parentTgt parentBase rowBN (taskId + 1) restSlices restTasks
+  | taskId, _ :: _, [] =>
+    .error s!"DAG validator (task {taskId}): ran out of tasks in multi-slice neMatmul group"
+
+/-- Validate all `S ≥ 2` consecutive `.neMatmul` tasks of a multi-slice group writing into one
+    shared DMA CHW parent buffer `parentReg` (`target ≠ .l2`), returning
+    `(parentReg, nextTaskId, remTasks)`. -/
+def validateMatmulSlices (info : HwxInfo) (out0 : ValidatedSurface) (totalTasks : Nat)
+    (heads k n totalM : Nat) (scaleBits : UInt16) (aReg bReg : Machine.MemRegion)
+    (loc : LiveLocMap) (taskId : Nat) (slices : List (ValueId × Nat × Nat))
+    (tasks : List DecodedTask) (forbidOutputSurf : Bool := false) :
+    Except String (Machine.MemRegion × Nat × List DecodedTask) :=
+  match slices, tasks with
+  | (_, m0, mi) :: restSlices, task0 :: restTasks => do
+    guardOk (m0 == 0)
+      s!"DAG validator (task {taskId}): multi-slice neMatmul first slice m0={m0} != 0"
+    guardOk (decide (task0.writes.map (·.byteAddr)).toList.Nodup)
+      s!"DAG validator (task {taskId}): duplicate register write in multi-slice neMatmul"
+    guardOk (classifyTask task0 == .neMatmul)
+      s!"DAG validator (task {taskId}): expected NE matmul task in multi-slice group"
+    let (dst0, stages0) ← validateDagNeMatmulRaw info out0 totalTasks taskId task0.writes
+      heads mi k n 0 totalM scaleBits aReg bReg
+    guardOk (!dst0.isL2 && (match dst0.target with | .l2 => false | _ => true))
+      s!"DAG validator (task {taskId}): multi-slice neMatmul destination cannot be L2-resident"
+    if forbidOutputSurf then
+      guardOk (match dst0.target with | .outputSurf _ _ => false | _ => true)
+        s!"DAG validator (task {taskId}): multi-slice neMatmul output surface destination forbidden in this context"
+    let outDims : TensorDims := { c := heads * totalM, h := 1, w := n }
+    let rowBN := surfRow outDims
+    guardOk ((mi == 1 || dst0.mStride == rowBN) && (heads == 1 || dst0.nStride == totalM * rowBN))
+      s!"DAG validator (task {taskId}): multi-slice neMatmul slice 0 destination stride mismatch"
+    let parentReg : Machine.MemRegion := {
+      target := dst0.target
+      port := { layout := .chw, base := dst0.base, chanStride := rowBN, rowStride := rowBN }
+    }
+    checkDisjointAll parentReg outDims taskId loc
+    checkStageDisjointAll stages0 taskId loc
+    let (nextTaskId, remTasks) ← validateMatmulSlicesRest info out0 totalTasks heads k n totalM
+      scaleBits aReg bReg loc dst0.target dst0.base rowBN (taskId + 1) restSlices restTasks
+    pure (parentReg, nextTaskId, remTasks)
+  | _, _ =>
+    .error s!"DAG validator (task {taskId}): multi-slice neMatmul requires >= 2 slices and matching tasks"
+
 /-- Validate a sequence of `DagAneNode`s against a decoded task stream (supporting variable task
-    counts for zero-copy/materialized `cSlice`/`cConcat` and Pattern 1A/1B SOK channel-split
-    dense `.neConv`), invoking `finish` on the remaining tasks and live map after the last node. -/
+    counts for zero-copy/materialized `cSlice`/`cConcat`, Pattern 1A/1B SOK channel-split
+    dense `.neConv`, and multi-slice `.neMatmul` + `.matmulJoin` groups), invoking `finish` on
+    the remaining tasks and live map after the last node. -/
 def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks : Nat) (lastUse : ValueId → Nat)
     (finish : Nat → List DecodedTask → LiveLocMap → Except String α)
@@ -1135,7 +1591,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
     (forbidOutputSurf : Bool := false) : Except String α :=
   match nds with
   | [] => finish taskId tasks loc
-  | nd :: nds =>
+  | nd :: restNds =>
     match nd with
     | .cSlice inId outId inDims outDims cStart =>
       let matRes : Except String α := do
@@ -1152,7 +1608,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
           checkStageDisjointAll stages taskId loc
           let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
           validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-            (nodeIdx + 1) (taskId + 1) nds restTasks ((outId, dst, outDims, true) :: pruned)
+            (nodeIdx + 1) (taskId + 1) restNds restTasks ((outId, dst, outDims, true) :: pruned)
             (forbidOutputSurf := forbidOutputSurf)
         | [] => .error s!"DAG validator (task {taskId}): missing task for materialized cSlice"
       match matRes with
@@ -1161,14 +1617,14 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
         let (subReg, srcNorm) ← validateDagCSliceSubview loc inId inDims outDims cStart taskId
         let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
         validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-          (nodeIdx + 1) taskId nds tasks ((outId, subReg, outDims, srcNorm) :: pruned)
+          (nodeIdx + 1) taskId restNds tasks ((outId, subReg, outDims, srcNorm) :: pruned)
           (forbidOutputSurf := forbidOutputSurf)
     | .cConcat inIds outId inDims outDims =>
       let zcRes : Except String α := do
         let (parentReg, allNorm) ← validateDagZeroCopyCConcat loc inIds inDims outDims taskId
         let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
         validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-          (nodeIdx + 1) taskId nds tasks ((outId, parentReg, outDims, allNorm) :: pruned)
+          (nodeIdx + 1) taskId restNds tasks ((outId, parentReg, outDims, allNorm) :: pruned)
           (forbidOutputSurf := forbidOutputSurf)
       match zcRes with
       | .ok r => .ok r
@@ -1180,7 +1636,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
             s!"DAG validator (task {taskId}): materialized cConcat output surface destination forbidden in this context"
         let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
         validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-          (nodeIdx + 1) nextTaskId nds restTasks ((outId, parentReg, outDims, true) :: pruned)
+          (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
           (forbidOutputSurf := forbidOutputSurf)
     | .neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act =>
       match tasks with
@@ -1193,7 +1649,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
           let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task0 loc
             (forbidOutputSurf := forbidOutputSurf)
           validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-            (nodeIdx + 1) (taskId + 1) nds rest0 loc'
+            (nodeIdx + 1) (taskId + 1) restNds rest0 loc'
             (forbidOutputSurf := forbidOutputSurf)
         else
           let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
@@ -1207,7 +1663,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
           let pat1ARes : Except String α := do
             let parentReg ← checkSokZeroCopy outDims taskId slices
             validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-              (nodeIdx + 1) afterConvId nds afterConvTasks ((outId, parentReg, outDims, true) :: pruned)
+              (nodeIdx + 1) afterConvId restNds afterConvTasks ((outId, parentReg, outDims, true) :: pruned)
               (forbidOutputSurf := forbidOutputSurf)
           match pat1ARes with
           | .ok r => .ok r
@@ -1216,17 +1672,54 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
               validateSokMatCopies info out0 pruned outDims slices afterConvId afterConvTasks
                 (forbidOutputSurf := forbidOutputSurf)
             validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-              (nodeIdx + 1) afterJoinId nds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned)
+              (nodeIdx + 1) afterJoinId restNds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned)
               (forbidOutputSurf := forbidOutputSurf)
+    | .neMatmul aId bId _ heads m k n m0 totalM scaleBits =>
+      if m == totalM && m0 == 0 then
+        match tasks with
+        | task :: restTasks => do
+          let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
+            (forbidOutputSurf := forbidOutputSurf)
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) (taskId + 1) restNds restTasks loc'
+            (forbidOutputSurf := forbidOutputSurf)
+        | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
+      else
+        match hSplit : splitMatmulSliceGroup aId bId heads k n totalM scaleBits 0 [] (nd :: restNds) with
+        | none =>
+          .error s!"DAG validator (task {taskId}): invalid multi-slice neMatmul/matmulJoin group at node {nodeIdx}"
+        | some (slices, joinOutId, remNds) => do
+          have _hlt : remNds.length < (nd :: restNds).length :=
+            splitMatmulSliceGroup_lt aId bId heads k n totalM scaleBits hSplit
+          let joinNodeIdx := nodeIdx + slices.length
+          guardOk (slices.all fun s => lastUse s.1 == joinNodeIdx)
+            s!"DAG validator (task {taskId}): multi-slice neMatmul intermediate slice escapes matmulJoin"
+          let (aReg, aD, _) ← requireSome (lookupLoc loc aId)
+            s!"DAG validator (task {taskId}): multi-slice neMatmul input A value {aId} is not live"
+          let (bReg, bD, _) ← requireSome (lookupLoc loc bId)
+            s!"DAG validator (task {taskId}): multi-slice neMatmul input B value {bId} is not live"
+          guardOk (decide (aD = { c := heads * totalM, h := 1, w := k } ∧ bD = { c := heads * k, h := 1, w := n }))
+            s!"DAG validator (task {taskId}): multi-slice neMatmul input dims mismatch"
+          let (parentReg, nextTaskId, remTasks) ←
+            validateMatmulSlices info out0 totalTasks heads k n totalM scaleBits aReg bReg
+              loc taskId slices tasks (forbidOutputSurf := forbidOutputSurf)
+          let outDims : TensorDims := { c := heads * totalM, h := 1, w := n }
+          let pruned := loc.filter fun e => lastUse e.1 > joinNodeIdx
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (joinNodeIdx + 1) nextTaskId remNds remTasks ((joinOutId, parentReg, outDims, true) :: pruned)
+            (forbidOutputSurf := forbidOutputSurf)
+    | .matmulJoin .. =>
+      .error s!"DAG validator (task {taskId}): unexpected standalone matmulJoin at node {nodeIdx}"
     | _ =>
       match tasks with
       | task :: restTasks => do
         let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
           (forbidOutputSurf := forbidOutputSurf)
         validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-          (nodeIdx + 1) (taskId + 1) nds restTasks loc'
+          (nodeIdx + 1) (taskId + 1) restNds restTasks loc'
           (forbidOutputSurf := forbidOutputSurf)
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
+termination_by nds.length
 
 /-- Validate a sequence of `DagAneNode`s against a decoded task stream (supporting variable task
     counts for zero-copy and materialized `cSlice`/`cConcat` and SOK channel-split dense `.neConv`),
@@ -1258,7 +1751,7 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     let tasks ← decodeTaskStream info.target text
     guardOk (tasks.size >= 1) "DAG validator: program has no tasks"
     let hasVarTaskNode := desc.nodes.any fun nd =>
-      match nd with | .cSlice .. | .cConcat .. | .neConv .. => true | _ => false
+      match nd with | .cSlice .. | .cConcat .. | .neConv .. | .matmulJoin .. => true | _ => false
     if !hasVarTaskNode then
       guardOk (tasks.size == desc.nodes.size)
         s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"
@@ -1450,5 +1943,120 @@ def validateDonationsHwxRaw (aneIn : AneProgram) (hwx : ByteArray) (info : HwxIn
           if writesOut then
             guardOk (k < i && reachB hbTbl k i)
               s!"donation validator: unsafe BO aliasing ({inIdx} -> {outIdx}): reader task {k} does not happen-before writer task {i}"
+
+-- ============================================================================
+-- BAR 3 Scratch `depDist` Freshness Validator (`validateScratchDepDistFresh`)
+-- ============================================================================
+
+/-- Boolean freshness check for a single BAR 3 scratch read `b` of task `i` against every earlier
+    overlapping `resDma` scratch writer `p < i`: requires `dist < i` and `p ≤ i - 1 - dist`
+    for `src1Dma` and `src2Dma`. -/
+def checkScratchReadDepDistFresh (fps : Array VerifiedTaskFootprint) (i : Nat)
+    (b : VerifiedDramAccess) : Bool :=
+  if b.resource != .scratch || b.isWrite then true
+  else
+    let ti := fps[i]!
+    (List.range i).all fun p =>
+      fps[p]!.dramAccesses.toList.all fun a =>
+        if a.resource == .scratch && a.port == .resDma && a.isWrite &&
+           vIntervalsOverlap a.lo a.hi b.lo b.hi then
+          (if b.port == .src1Dma then
+            ti.sync.src1DepDist < i && p <= i - 1 - ti.sync.src1DepDist
+           else true) &&
+          (if b.port == .src2Dma then
+            ti.sync.src2DepDist < i && p <= i - 1 - ti.sync.src2DepDist
+           else true)
+        else true
+
+/-- Boolean counterpart of `Vane.Spec.ConcurrentMachine.ScratchDepDistFresh`. -/
+def checkAllScratchDepDistFresh (fps : Array VerifiedTaskFootprint) : Bool :=
+  (List.range fps.size).all fun i =>
+    fps[i]!.dramAccesses.toList.all fun b =>
+      checkScratchReadDepDistFresh fps i b
+
+/-- Diagnostic helper identifying the first stale BAR 3 scratch `depDist` violation. -/
+def firstStaleScratchDepDistMsg (fps : Array VerifiedTaskFootprint) : String := Id.run do
+  for i in [:fps.size] do
+    let ti := fps[i]!
+    for b in ti.dramAccesses do
+      if b.resource == .scratch && !b.isWrite then
+        for p in [:i] do
+          for a in fps[p]!.dramAccesses do
+            if a.resource == .scratch && a.port == .resDma && a.isWrite &&
+               vIntervalsOverlap a.lo a.hi b.lo b.hi then
+              if b.port == .src1Dma && !(ti.sync.src1DepDist < i && p <= i - 1 - ti.sync.src1DepDist) then
+                return s!"scratch depDist validator: task {i} ({repr ti.kind}) src1Dma BAR 3 scratch [{b.lo}, {b.hi}) has stale src1DepDist={ti.sync.src1DepDist} vs overlapping writer task {p}"
+              if b.port == .src2Dma && !(ti.sync.src2DepDist < i && p <= i - 1 - ti.sync.src2DepDist) then
+                return s!"scratch depDist validator: task {i} ({repr ti.kind}) src2Dma BAR 3 scratch [{b.lo}, {b.hi}) has stale src2DepDist={ti.sync.src2DepDist} vs overlapping writer task {p}"
+  return "scratch depDist validator: stale BAR 3 scratch depDist"
+
+/-- Fail-closed validator verifying that every BAR 3 scratch read (`src1Dma` or `src2Dma`) across
+    the independently verified task footprints carries a fresh `depDist` covering every earlier
+    overlapping `resDma` scratch writer (`dist < i` and `p ≤ i - 1 - dist`). -/
+def validateScratchDepDistFresh (hwx : ByteArray) (info : HwxInfo) : Except String Unit := do
+  let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
+  if checkAllScratchDepDistFresh fps then
+    .ok ()
+  else
+    .error (firstStaleScratchDepDistMsg fps)
+
+-- ============================================================================
+-- BAR 3 Scratch-Kernel `neMatmul` `keepLive` Validator (`validateNeMatmulKeepLive`)
+-- ============================================================================
+
+/-- Fail-closed validator verifying that every `.neMatmul` task `i` whose kernel port reads BAR 3
+    scratch sets `keepLive = 1` (bit 7 of `chunkSlotDyn`, `0x5520 + 4*s`) on EVERY enabled chunk
+    slot whenever any later task `j > i` reads an overlapping BAR 3 scratch kernel range (or shares
+    the same `extProducerTask = some p` and reads BAR 3 scratch `.kernel`, covering multi-slice
+    matmuls over disjoint sub-ranges of the same scratch kernel buffer) before any intervening task
+    `w` (`i < w < j`) writes an overlapping BAR 3 scratch range. -/
+def validateNeMatmulKeepLive (hwx : ByteArray) (info : HwxInfo) : Except String Unit := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
+  guardOk (tasks.size == fps.size)
+    s!"neMatmul keepLive validator: decoded task count {tasks.size} != verified footprint count {fps.size}"
+  for i in [:fps.size] do
+    let ti := fps[i]!
+    if ti.kind == .neMatmul then
+      let iKern := ti.dramAccesses.filter fun a => a.resource == .scratch && a.port == .kernel
+      if !iKern.isEmpty then
+        let mut laterReader? : Option Nat := none
+        for j in [i + 1 : fps.size] do
+          if laterReader?.isNone then
+            let tj := fps[j]!
+            let jKern := tj.dramAccesses.filter fun b => b.resource == .scratch && b.port == .kernel
+            if !jKern.isEmpty then
+              let overlaps := iKern.any fun a =>
+                jKern.any fun b => vIntervalsOverlap a.lo a.hi b.lo b.hi
+              let sameProd := ti.extProducerTask.isSome && tj.extProducerTask == ti.extProducerTask
+              if overlaps || sameProd then
+                let mut clobbered := false
+                for w in [i + 1 : j] do
+                  if !clobbered then
+                    let tw := fps[w]!
+                    let writesOverlapI := tw.dramAccesses.any fun c =>
+                      c.resource == .scratch && c.isWrite &&
+                      iKern.any fun a => vIntervalsOverlap c.lo c.hi a.lo a.hi
+                    let writesOverlapJ := tw.dramAccesses.any fun c =>
+                      c.resource == .scratch && c.isWrite &&
+                      jKern.any fun b => vIntervalsOverlap c.lo c.hi b.lo b.hi
+                    if writesOverlapI || (sameProd && writesOverlapJ) then
+                      clobbered := true
+                if !clobbered then
+                  laterReader? := some j
+        if let some j := laterReader? then
+          let rawTask := tasks[i]!
+          let mut enabledSlots : Nat := 0
+          for s in [:16] do
+            if let some sw := rawTask.writes.find? (·.byteAddr == regChunkSlot s) then
+              let en ← decodeFieldChecked chunkSlotDynLayout sw.value "enable"
+              if en == 1 then
+                enabledSlots := enabledSlots + 1
+                let kl ← decodeFieldChecked chunkSlotDynLayout sw.value "keepLive"
+                guardOk (kl == 1)
+                  s!"neMatmul keepLive validator: task {i} chunkSlot[{s}] ({toHex sw.value.toNat}) clears keepLive despite later scratch-kernel reader task {j}"
+          guardOk (enabledSlots > 0)
+            s!"neMatmul keepLive validator: task {i} has no enabled chunkSlotDyn registers"
 
 end Vane.Backend.ValidateDag

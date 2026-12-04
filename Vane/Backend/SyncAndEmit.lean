@@ -923,7 +923,8 @@ def syncStep
                       if ch2 then syncs := s2; changed := true
                 else
                   if syncs[i]!.src1DepKind != wantDepKind then
-                    let dist := min 15 (i - k - 1)
+                    let j := if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
+                    let dist := min 15 (i - j - 1)
                     syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := dist }; changed := true
                   let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
                   if ch then syncs := syncs.set! i s'; changed := true
@@ -2095,6 +2096,8 @@ def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
     Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
   if strictVerified then
     validateDonationsHwx aneIn cm
+    Vane.Backend.ValidateDag.validateScratchDepDistFresh cm.hwx cm.info
+    Vane.Backend.ValidateDag.validateNeMatmulKeepLive cm.hwx cm.info
     if aneOut.stripCount == 1 then
       Vane.Backend.ValidateDag.validateMultiDagHwx aneIn cm.hwx cm.info true
     else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 then
