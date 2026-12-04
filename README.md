@@ -8,6 +8,10 @@ A Lean 4 compiler and safety verifier targeting Neural Engine (ANE) hardware on 
 - **Safety by construction:** Statically verify bitfield bounds, tiling legality, 2 MiB L2 SRAM footprints, PE anti-hang channel strides, `[DL]` PE direct-write rules, 128-byte LUT table invariants, kernel chunk-slot limits and carry-over clearing, alignment, DMA surface/scratch extents, and whole-program multi-task hazard freedom (S1–S5) before emitting binaries.
 - **Reproducible on-device testing:** Every supported operator ships with independent float64, Q15.16, RNA16, and 128-byte LUT reference models and a static Linux `arm64` device runner (`vane-runner`).
 
+## Examples
+
+- [Courtyard relighting](examples/courtyard/README.md) compares Vulkan and H17 producers for a shared lighting workload.
+
 ## Building & Testing
 
 ### Lean 4 Compiler & Verifier
