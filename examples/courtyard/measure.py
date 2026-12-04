@@ -123,7 +123,7 @@ def visit(args, sensor, name, arm, frames, rate, *, pixels=False, warmup=0):
     out = args.output / name
     out.mkdir()
     timing = out / "timing.csv"
-    arm_cmd = "emulated" if arm == "ane" and args.software else arm
+    arm_cmd = arm.replace("ane", "emulated", 1) if args.software and arm.startswith("ane") else arm
     command = [args.binary, args.fixture, arm_cmd, str(frames), str(rate), str(int(args.software)),
                str(int(pixels)), "0"]
     samples = []
@@ -195,6 +195,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--software", action="store_true")
     parser.add_argument("--fenced", action="store_true")
+    parser.add_argument("--emitters", action="store_true", help="compare grid and direct RGB projection")
     parser.add_argument("--expected-kernel")
     args = parser.parse_args()
     if args.fenced and args.software:
@@ -204,6 +205,9 @@ def main():
     args.output.mkdir()
     sensor = None if args.software else gpu_sensor()
     arms = ARMS + ("ane-fenced",) if args.fenced else ARMS
+    if args.emitters:
+        arms = tuple(arm for arm in arms if arm in ("compact-paired", "ane", "ane-fenced"))
+        arms += tuple(arm + "-emitters" for arm in arms)
     for arm in arms:
         visit(args, sensor, f"quality-{arm}", arm, 96, 0, pixels=True)
 

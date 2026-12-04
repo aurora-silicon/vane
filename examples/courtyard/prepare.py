@@ -59,14 +59,17 @@ def main():
         name = f"{bank}.bin"
         original = np.fromfile(dense / f"lights-{name}", dtype="<f2").reshape(ROWS, TERMS)
         light = (original.astype(np.float64) @ basis.T).astype("<f2")
-        modeled = h17_reference(light, weights)
+        procedural = np.fromfile(dense / f"emitters-{name}", dtype="<f2").reshape(ROWS, RANK)
         expected = np.fromfile(dense / f"reference-{name}", dtype="<f2").reshape(ROWS, PROBES)
-        worst = np.max(np.abs(modeled.astype(np.float64) - expected))
-        if worst > 0.0013:
-            raise ValueError(f"fixture bank {bank} exceeds coefficient tolerance ({worst})")
         light.tofile(compact / f"lights-{name}")
-        modeled.tofile(compact / f"modeled-{name}")
-        print(f"bank {bank}: {modeled.size} coefficients, max error {worst:.8f}")
+        for label, coefficients in (("grid", light), ("emitters", procedural)):
+            modeled = h17_reference(coefficients, weights)
+            worst = np.max(np.abs(modeled.astype(np.float64) - expected))
+            if worst > 0.0013:
+                raise ValueError(f"{label} bank {bank} exceeds coefficient tolerance ({worst})")
+            suffix = "" if label == "grid" else "-emitters"
+            modeled.tofile(compact / f"modeled{suffix}-{name}")
+            print(f"{label} bank {bank}: {modeled.size} coefficients, max error {worst:.8f}")
 
 
 if __name__ == "__main__":

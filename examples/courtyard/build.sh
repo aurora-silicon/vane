@@ -18,9 +18,10 @@ mkdir -- "$out/k512"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-"$fixture_cxx" -std=c++17 -O2 -Wall -Wextra -Werror "$here/fixture.cpp" -o "$scratch/fixture"
+"$fixture_cxx" -std=c++20 -O2 -Wall -Wextra -Werror "$here/fixture.cpp" -o "$scratch/fixture"
 "$scratch/fixture" "$out/k512"
 "$python" "$here/prepare.py" "$out"
+mv -- "$out/k512/"emitters-*.bin "$out/k96/"
 "$vane" compile-matmul --target h17 --b 1 --m 12 --k 96 --n 4096 --scale .03125 --out-dir "$out/k96/program"
 "$vane" validate --hwx "$out/k96/program/program.hwx" --sections "$out/k96/program" --check-tasks
 

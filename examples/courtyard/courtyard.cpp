@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vulkan.hpp"
-#include "projection.hpp"
+#include "emitters.hpp"
 #include "ane_accel.h"
 
 #include <algorithm>
@@ -244,7 +244,12 @@ int main(int argc, char** argv) try
     if (argc != 8)
         throw std::runtime_error("usage: courtyard KIT MODE FRAMES RATE SOFTWARE CHECK_PIXELS FORCE_LATE");
     const fs::path kit = argv[1], dense = kit / "k512", compact = kit / "k96";
-    const auto mode = parse_mode(argv[2]);
+    std::string_view solver(argv[2]);
+    constexpr std::string_view emitter_suffix = "-emitters";
+    const bool emitter_input = solver.ends_with(emitter_suffix);
+    if (emitter_input)
+        solver.remove_suffix(emitter_suffix.size());
+    const auto mode = parse_mode(solver);
     const bool direct = mode == Mode::ane_fenced;
     const unsigned frames = std::stoul(argv[3]);
     const unsigned rate = std::stoul(argv[4]);
@@ -252,7 +257,7 @@ int main(int argc, char** argv) try
     const bool check_pixels = std::string_view(argv[6]) == "1";
     const bool force_late = std::string_view(argv[7]) == "1";
     if (frames < 96 || frames > 30000 || rate > 240 || (software && (mode == Mode::ane || direct)) ||
-        (!software && mode == Mode::emulated))
+        (!software && mode == Mode::emulated) || (emitter_input && mode == Mode::dense_gpu))
         throw std::runtime_error("invalid run configuration");
 
     std::array<Light, fixture_banks> lights;
@@ -262,9 +267,9 @@ int main(int argc, char** argv) try
     for (unsigned i = 0; i < fixture_banks; ++i) {
         const auto name = std::to_string(i) + ".bin";
         lights[i] = load_array<Light>(dense / ("lights-" + name));
-        packed[i] = load_array<Compact>(compact / ("lights-" + name));
+        packed[i] = load_array<Compact>(compact / ((emitter_input ? "emitters-" : "lights-") + name));
         expected[i] = read_bytes(dense / ("reference-" + name));
-        modeled[i] = read_bytes(compact / ("modeled-" + name));
+        modeled[i] = read_bytes(compact / ((emitter_input ? "modeled-emitters-" : "modeled-") + name));
         if (expected[i].size() != page_bytes || modeled[i].size() != page_bytes)
             throw std::runtime_error("wrong reference size");
     }
@@ -317,7 +322,8 @@ int main(int argc, char** argv) try
             timing.signal = background->run(gpu.update_queue(), light.data(), output);
             timing.solve = micros(Clock::now() - start);
         } else {
-            const Compact coefficients = project(light);
+            const Compact coefficients = emitter_input
+                ? project(courtyard_emitters(fixture), courtyard_ambient) : project(light);
             const auto projected = Clock::now();
             timing.projection = micros(projected - start);
             if (compact_gpu) {
@@ -333,7 +339,7 @@ int main(int argc, char** argv) try
             } else {
                 for (size_t i = 0; i < coefficients.size(); ++i)
                     if (std::abs(float(coefficients[i]) - float(packed[fixture][i])) > 0.00001f)
-                        throw std::runtime_error("separable projection differs from reference");
+                        throw std::runtime_error("runtime projection differs from reference");
                 output.write(modeled[fixture]);
                 timing.publication = micros(Clock::now() - projected);
             }

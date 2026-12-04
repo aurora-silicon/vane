@@ -4,9 +4,11 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
+#include "emitters.hpp"
 #include "geometry.h"
 
 struct Blocker { float x, y, radius, height; };
@@ -28,11 +30,17 @@ static float transfer(float px, float py, float lx, float ly)
     return 1.f / (LIGHT_COUNT * distance * std::sqrt(distance));
 }
 
-static void write(const std::filesystem::path& path, const std::vector<_Float16>& values)
+static void write(const std::filesystem::path& path, std::span<const _Float16> values)
 {
     std::ofstream f(path, std::ios::binary);
     f.exceptions(std::ios::failbit | std::ios::badbit);
-    f.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(values.front()));
+    f.write(reinterpret_cast<const char*>(values.data()), values.size_bytes());
+}
+
+static float sample(const GaussianEmitter& emitter, unsigned channel, float x, float y)
+{
+    const float dx = x - emitter.x, dy = y - emitter.y;
+    return emitter.gain[channel] * std::exp(-emitter.falloff * (dx * dx + dy * dy));
 }
 
 int main(int argc, char** argv)
@@ -49,23 +57,17 @@ int main(int argc, char** argv)
         }
     }
     write(out / "transport.bin", matrix);
+    const Projection project;
     for (int epoch = 0; epoch < EPOCHS; ++epoch) {
+        const auto emitters = courtyard_emitters(epoch);
         std::vector<_Float16> lights(LIGHT_ROWS * LIGHT_COUNT), truth(LIGHT_ROWS * PROBE_COUNT);
         for (int row = 0; row < LIGHT_ROWS; ++row) {
-            float t = float(row / 3) / (KEY_COUNT - 1);
-            int c = row % 3;
+            const auto& [warm, cool] = emitters[row / channels];
+            const unsigned c = row % channels;
             for (int light = 0; light < LIGHT_COUNT; ++light) {
                 float x = (light % 32 + .5f) / 32, y = (light / 32 + .5f) / 16;
-                float pulse = .2f + .7f * t;
-                float dx = x - (epoch == 1 ? 1.f - pulse : pulse), dy = y - .34f;
-                float warm = std::exp(-12.f * (dx * dx + dy * dy));
-                float ex = x - .67f, ey = y - .73f;
-                float cool = std::exp(-16.f * (ex * ex + ey * ey));
-                constexpr std::array<float, 3> tungsten{1.f, .44f, .19f};
-                constexpr std::array<float, 3> moon{.16f, .38f, 1.f};
-                float gain = epoch == 1 ? .35f : .86f;
                 lights[row * LIGHT_COUNT + light] = static_cast<_Float16>(
-                    .075f + 1.9f * gain * tungsten[c] * warm + (1.1f - gain) * moon[c] * cool);
+                    courtyard_ambient + sample(warm, c, x, y) + sample(cool, c, x, y));
             }
             for (int probe = 0; probe < PROBE_COUNT; ++probe) {
                 float sum = 0;
@@ -76,5 +78,7 @@ int main(int argc, char** argv)
         }
         write(out / ("lights-" + std::to_string(epoch) + ".bin"), lights);
         write(out / ("reference-" + std::to_string(epoch) + ".bin"), truth);
+        const auto compact = project(emitters, courtyard_ambient);
+        write(out / ("emitters-" + std::to_string(epoch) + ".bin"), compact);
     }
 }
