@@ -6,7 +6,7 @@ public import Vane.Proofs.V2.BackendDag.Core
 import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.BackendNeAct
 
-@[expose] public section
+public section
 
 /-!
 # Verified W/Sequence-Strip (`stripAxis == 3`) Multi-Output DAG Soundness Proof

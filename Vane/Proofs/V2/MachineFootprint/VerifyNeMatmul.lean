@@ -2,7 +2,7 @@ module
 
 public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
 
-@[expose] public section
+public section
 
 /-!
 # NE MatMul Op-Family Footprint Containment (`verifyNeMatmulTaskMulti_footprint`)

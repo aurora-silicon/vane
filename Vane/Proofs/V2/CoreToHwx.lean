@@ -8,7 +8,7 @@ import Vane.Proofs.CoreIR
 import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.ViewSimplify
 
-@[expose] public section
+public section
 
 /-!
 # Target 4 Soundness Proof — End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX

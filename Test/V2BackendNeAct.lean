@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -179,7 +177,7 @@ private def all10Specs : Array (String × NeActSpec) := #[
   ("clampMin(3.0)", .lut (.clampMin 3.0))
 ]
 
-def runV2BackendNeActTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2BackendNeActTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: all 10 ops (18 parameter variants) × H16 & H17 × diverse shapes (edge palette incl. ±0/subnormals/±Inf/±NaN)

@@ -1,12 +1,10 @@
 module
 
 public import Vane.Pe
-import Vane.Pool -- shake: keep
 public import Vane.Matmul
-import Vane.Conv -- shake: keep
 import Vane.Proofs.WordLayout
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 
@@ -15,12 +13,9 @@ open Vane.TaskStream
 open Vane.Register
 open Vane.Tiling
 open Vane.Pe
-open Vane.Lut
-open Vane.Pool
 open Vane.Verify
 open Vane.View
 open Vane.Matmul
-open Vane.Conv
 
 -- ============================================================================
 -- 7. Milestone 4: Multi-task WordLayout round-trips & [DL] / header invariants

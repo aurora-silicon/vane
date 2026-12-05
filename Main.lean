@@ -5,8 +5,6 @@ import Vane.Conv1x1
 import Vane.Conv3x3
 import Vane.Frontend.Lower
 
-@[expose] public section
-
 open Lean (Json)
 open Vane.Binary
 open Vane.Float16
@@ -3596,7 +3594,7 @@ private def cmdSimHwx (args : List String) : IO UInt32 := do
   IO.println s!"sim-hwx: out={out.size}B"
   return 0
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   match args with
   | "validate" :: rest => cmdValidate rest
   | "sections" :: rest => cmdSections rest

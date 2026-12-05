@@ -5,7 +5,7 @@ public import Vane.Conv
 import Vane.Proofs.Alloc
 import Vane.Proofs.WordLayout
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

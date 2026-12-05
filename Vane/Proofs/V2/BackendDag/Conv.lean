@@ -3,7 +3,7 @@ module
 public import Vane.Proofs.V2.BackendDag.Core
 import Vane.Proofs.V2.BackendNeAct
 
-@[expose] public section
+public section
 
 /-!
 # Soundness of Verified NE Convolution Validator (`validateDagNeConv_sound`)

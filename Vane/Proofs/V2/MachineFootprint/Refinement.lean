@@ -14,7 +14,7 @@ import Vane.Proofs.V2.MachineFootprint.VerifyPe
 import Vane.Proofs.V2.MachineFootprint.VerifyPePool
 import Vane.Proofs.V2.MachineFootprint.VerifyPeReduce
 
-@[expose] public section
+public section
 
 /-!
 # Machine ↔ Verify Footprint Soundness & Concrete Concurrent Refinement

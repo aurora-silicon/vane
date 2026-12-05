@@ -9,7 +9,7 @@ public import Vane.Proofs.V2.BackendDag.Matmul
 public import Vane.Spec.FrozenBackendDag
 import Vane.Proofs.V2.BackendNeAct
 
-@[expose] public section
+public section
 
 /-!
 # Verified Translation Validation soundness for C2 multi-task PE + NE Act + NE View + NE MatMul DAG compilation

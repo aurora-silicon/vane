@@ -2,10 +2,9 @@ module
 
 public import Vane.Lut
 public import Vane.Pool
-import Vane.Conv3x3 -- shake: keep
 import Vane.Proofs.WordLayout
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 
@@ -17,8 +16,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Verify
-open Vane.Conv
-open Vane.Conv3x3
 
 -- ============================================================================
 -- 3. validateConvSafety soundness bounds

@@ -2,7 +2,7 @@ module
 
 public import Vane.Proofs.V2.MachineFootprint.Common
 
-@[expose] public section
+public section
 
 /-!
 # Sequential Machine-to-MicroOp Refinement

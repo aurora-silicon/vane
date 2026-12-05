@@ -5,7 +5,7 @@ import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.ConcurrentSync.Core
 import Vane.Proofs.V2.MachineFootprint.Refinement
 
-@[expose] public section
+public section
 
 /-!
 # Aliased-BO Buffer Donation Concurrent Soundness (`DonatedConcurrent`)

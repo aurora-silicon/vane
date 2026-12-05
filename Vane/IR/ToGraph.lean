@@ -1,7 +1,6 @@
 module
 
 public import Vane.Graph
-import Vane.Frontend.Onnx -- shake: keep
 public import Vane.IR.Passes.Quantize
 public import Vane.IR.Validate
 
@@ -21,7 +20,6 @@ open Vane.Conv
 open Vane.View
 open Vane.Matmul
 open Vane.Graph
-open Vane.Frontend.Onnx
 open Vane.IR
 
 -- ============================================================================

@@ -3,7 +3,7 @@ module
 public import Vane.Proofs.V2.MachineFootprint.Common
 import Vane.Proofs.Verify
 
-@[expose] public section
+public section
 
 /-!
 # Concrete `FootprintRespecting` Instance

@@ -1,12 +1,10 @@
 module
 
-import Vane.Backend.LayoutSelect -- shake: keep
-import Vane.Backend.SyncAndEmit -- shake: keep
 public import Vane.Proofs.V2.CoreToHwx.Common
 import Vane.Proofs.CoreIR
 import Vane.Proofs.V2.BackendDag.Conv
 
-@[expose] public section
+public section
 
 /-!
 # CoreIR Extraction Soundness (`extractCoreDagNode_step`, `evalCoreNodes_satisfies`)
@@ -22,9 +20,7 @@ open Vane.Pe
 open Vane.Lut
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
 open Vane.Backend.ValidateCoreToAne
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs

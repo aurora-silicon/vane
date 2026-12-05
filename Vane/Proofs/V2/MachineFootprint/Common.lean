@@ -2,7 +2,7 @@ module
 
 public import Vane.Spec.MachineMicroOp
 
-@[expose] public section
+public section
 
 /-!
 # MachineFootprint Common Infrastructure
@@ -84,7 +84,7 @@ theorem alignUp64_add_left {a b : Nat} (ha : a % 64 = 0) :
   split <;> omega
 
 /-- Validated alignment and non-overlap stride invariant for a `c × h × w` `MemPort`. -/
-def mfPortStridesOk (p : MemPort) (c h w : Nat) : Prop :=
+@[expose] def mfPortStridesOk (p : MemPort) (c h w : Nat) : Prop :=
   match p.layout with
   | .chw =>
     p.base % 64 = 0 ∧ p.rowStride % 64 = 0 ∧ p.chanStride % 64 = 0 ∧
@@ -719,7 +719,7 @@ theorem evalNeChannelReducePixel_read_congr
     rw [heq ch hch]
 
 /-- Validated alignment and stride invariant for a 5D `PeRedSrcPort`. -/
-def peRedSrcStridesOk (p : PeRedSrcPort) (sN sC sH sD w : Nat) : Prop :=
+@[expose] def peRedSrcStridesOk (p : PeRedSrcPort) (sN sC sH sD w : Nat) : Prop :=
   p.base % 64 = 0 ∧
   if p.isL2 then
     p.target = .l2 ∧
@@ -811,7 +811,7 @@ theorem peRedSrc_offset_in_extent {p : PeRedSrcPort} {sN sC sH sD w n c h d x : 
     omega
 
 /-- Validated alignment and stride invariant for a 2D `PeRedDstPort`. -/
-def peRedDstStridesOk (p : PeRedDstPort) (sN sC : Nat) : Prop :=
+@[expose] def peRedDstStridesOk (p : PeRedDstPort) (sN sC : Nat) : Prop :=
   p.base % 64 = 0 ∧
   if p.isL2 then
     p.target = .l2 ∧
@@ -1199,7 +1199,7 @@ theorem allCoords_4d_eq (batchN c h w : Nat) (f : Nat → Nat → Nat → Nat �
   exact list_all_range_mul batchN c (fun ni ch => (List.range h).all fun y => (List.range w).all fun x => f ni ch y x)
 
 /-- Validated alignment and stride invariant for a 4D `NeViewSrcPort`. -/
-def neViewSrcStridesOk (p : NeViewSrcPort) (batchN c _h w : Nat) : Prop :=
+@[expose] def neViewSrcStridesOk (p : NeViewSrcPort) (batchN c _h w : Nat) : Prop :=
   p.base % 64 = 0 ∧
   if p.isL2 then
     p.target = .l2 ∧ batchN = 1 ∧ p.nStride = 0 ∧
@@ -1252,7 +1252,7 @@ theorem neViewSrc_offset_in_extent {p : NeViewSrcPort} {batchN c h w ni ch y x :
     rw [hn0]; omega
 
 /-- Validated alignment and non-overlap stride invariant for a 4D `NeViewDstPort`. -/
-def neViewDstStridesOk (p : NeViewDstPort) (batchN outC h outW : Nat) : Prop :=
+@[expose] def neViewDstStridesOk (p : NeViewDstPort) (batchN outC h outW : Nat) : Prop :=
   p.base % 64 = 0 ∧
   if p.isL2 then
     p.target = .l2 ∧ batchN = 1 ∧ p.axisOrder = .chn ∧ p.nStride = 0 ∧
@@ -1540,7 +1540,7 @@ theorem evalNeMatmulCell_read_congr {k : Nat} {scaleBits : UInt16}
   rw [ha ki hki, hb ki hki]
 
 /-- Validated alignment and stride invariant for a dynamic-kernel `NeMatmulKernPort`. -/
-def neMatmulKernStridesOk (p : NeMatmulKernPort) (b m k : Nat) : Prop :=
+@[expose] def neMatmulKernStridesOk (p : NeMatmulKernPort) (b m k : Nat) : Prop :=
   p.base % 64 = 0 ∧ p.target ≠ .l2 ∧
   p.chunkSize = alignUp (2 * k) 64 ∧
   m * p.chunkSize ≤ p.batchStride ∧ p.batchStride % p.chunkSize = 0 ∧
@@ -1582,7 +1582,7 @@ theorem neMatmulKern_offset_in_extent {p : NeMatmulKernPort} {b m k bi mi ki : N
   omega
 
 /-- Validated alignment and stride invariant for an `NeMatmulSrcPort`. -/
-def neMatmulSrcStridesOk (p : NeMatmulSrcPort) (_b k n : Nat) : Prop :=
+@[expose] def neMatmulSrcStridesOk (p : NeMatmulSrcPort) (_b k n : Nat) : Prop :=
   p.base % 64 = 0 ∧
   if p.isL2 then
     p.target = .l2 ∧ p.kStride = 2 * alignUp n 8 ∧ p.nStride = k * p.kStride
@@ -1635,7 +1635,7 @@ theorem neMatmulSrc_offset_in_extent {p : NeMatmulSrcPort} {b k n bi ki ni : Nat
     omega
 
 /-- Validated alignment and stride invariant for an `NeMatmulDstPort`. -/
-def neMatmulDstStridesOk (p : NeMatmulDstPort) (_b m n : Nat) : Prop :=
+@[expose] def neMatmulDstStridesOk (p : NeMatmulDstPort) (_b m n : Nat) : Prop :=
   p.base % 64 = 0 ∧
   if p.isL2 then
     p.target = .l2 ∧ p.mStride = 2 * alignUp n 8 ∧ p.nStride = m * p.mStride
@@ -1646,7 +1646,7 @@ def neMatmulDstStridesOk (p : NeMatmulDstPort) (_b m n : Nat) : Prop :=
 
 /-- Cell-level write-footprint predicate for `NeMatmulDstPort`: exact cells modified by
     `writeNeMatmulDstRegion` (enabling per-batch DRAM footprint soundness when `outNSt > m * rowBN`). -/
-def neMatmulDstTouchesCell (p : NeMatmulDstPort) (b m n i : Nat) : Prop :=
+@[expose] def neMatmulDstTouchesCell (p : NeMatmulDstPort) (b m n i : Nat) : Prop :=
   if p.isL2 then
     p.base ≤ 2 * i ∧ 2 * i < p.base + p.extent b m n
   else
@@ -1929,7 +1929,7 @@ theorem writeBuf_nonL2_l2 {st st' : ProgState} {tgt : MemTarget}
 -- ============================================================================
 
 /-- Static well-formedness invariants guaranteed by `decodeTaskOp`. -/
-def DecodedTaskOpWf : DecodedTaskOp → Prop
+@[expose] def DecodedTaskOpWf : DecodedTaskOp → Prop
   | .oneSrc c h w src dst srcStage? dstStage? _ =>
     0 < c ∧ 0 < h ∧ 0 < w ∧
     mfPortStridesOk src.port c h w ∧ mfPortStridesOk dst.port c h w ∧
@@ -3504,7 +3504,7 @@ theorem writeBuf_val_congr (st : ProgState) (tgt : MemTarget) (p : MemPort) (c h
 -- ============================================================================
 
 /-- Maps a `MemTarget` to its `BarResource` under a surface-resolution function `surfRes`. -/
-def MemTargetRes (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
+@[expose] def MemTargetRes (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
     (tgt : MemTarget) (res : BarResource) : Prop :=
   match tgt with
   | .l2 => False
@@ -3516,13 +3516,13 @@ def MemTargetRes (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
 
 /-- Helper: an L2 range `[lo, hi)` is contained in a verified L2 access of `fp` matching
     `role` (with `isWrite` if `needWrite`), touched by micro-op `m`. -/
-def L2Covered (fp : VerifiedTaskFootprint) (m : MicroOp) (needWrite : Bool) (lo hi : Nat) : Prop :=
+@[expose] def L2Covered (fp : VerifiedTaskFootprint) (m : MicroOp) (needWrite : Bool) (lo hi : Nat) : Prop :=
   ∃ a ∈ fp.l2Accesses.toList,
     l2OpTouches m a ∧ (needWrite = false ∨ a.isWrite = true) ∧ a.lo ≤ lo ∧ hi ≤ a.hi
 
 /-- Helper: a DRAM range `[lo, hi)` on `tgt` is contained in a verified DRAM access of `fp`
     performed by micro-op `m`. -/
-def DramCovered (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
+@[expose] def DramCovered (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
     (fp : VerifiedTaskFootprint) (t : Nat) (m : MicroOp) (needWrite : Bool)
     (tgt : MemTarget) (lo hi : Nat) : Prop :=
   ∃ a ∈ fp.dramAccesses.toList,
@@ -3531,7 +3531,7 @@ def DramCovered (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
 
 /-- Per-task footprint containment: every L2 resident read/write, L2 staging poison range,
     and DRAM read/write of `op` is contained in a matching entry of `fp`. -/
-def TaskOpWithinFootprint (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
+@[expose] def TaskOpWithinFootprint (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
     (t : Nat) (op : DecodedTaskOp) (fp : VerifiedTaskFootprint) : Prop :=
   match op with
   | .oneSrc c h w src dst srcStage? dstStage? _ =>

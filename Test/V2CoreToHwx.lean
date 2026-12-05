@@ -1,10 +1,8 @@
 module
 
 public import Test.Harness
-public import Vane.IR.Pipeline
-public import Vane.Backend.LayoutSelect
-
-@[expose] public section
+import Vane.Backend.LayoutSelect
+import Vane.IR.Pipeline
 
 open Vane.Binary
 open Vane.Float16
@@ -119,7 +117,7 @@ private def checkE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
   else
     throw s!"{label}: post-pass graph g2 does not satisfy CoreDagGraph"
 
-def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Full L1b pipeline (dce + viewSimplify + fuseSiluCore + lowerCoreToAne + compileAneProgram)

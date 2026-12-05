@@ -3,7 +3,7 @@ module
 public import Vane.Spec.FrozenBackendNeAct
 import Vane.Proofs.V2.BackendPe
 
-@[expose] public section
+public section
 
 /-!
 # Verified Translation Validation soundness for C2 single-task standalone NE activation compilation

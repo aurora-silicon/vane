@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -51,7 +49,7 @@ private def mkConstBiasBytes (cout : Nat) (val : Float) : ByteArray := Id.run do
     bs := pushU16LE bs h
   return bs
 
-def runM8aTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM8aTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Unit tests: packBitsLSB / unpackBitsLSB round-trip across widths {1, 2, 4, 6, 8}

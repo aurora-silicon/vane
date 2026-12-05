@@ -1,9 +1,7 @@
 module
 
 public import Test.Harness
-public import Vane.IR.Pipeline
-
-@[expose] public section
+import Vane.IR.Pipeline
 
 open Vane.Binary
 open Vane.Float16
@@ -51,7 +49,7 @@ private def evalTensorToList (t : TensorVal Int) : List Int :=
   (List.range (shapeProd t.shape)).map fun i =>
     if h : i < shapeProd t.shape then t.data ⟨i, h⟩ else 0
 
-def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. SSA Graph Validation: positive multi-input/multi-output + negative rejection rules

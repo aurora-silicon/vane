@@ -2,7 +2,7 @@ module
 
 public import Vane.Frontend.Lower
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

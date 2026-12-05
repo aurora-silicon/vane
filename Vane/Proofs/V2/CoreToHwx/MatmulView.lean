@@ -2,7 +2,7 @@ module
 
 public import Vane.Backend.ValidateCoreToAne
 
-@[expose] public section
+public section
 
 /-!
 # CoreIR → `DagAneNode` Semantic Equivalence & Matcher Specs for `reshape`, `transpose`, `matmul`
@@ -304,7 +304,7 @@ theorem evalMatmulJoinPixel_of_allRelated
   | _, _, [], [], [], _ :: _, _, _, hLuA, _, _, _, _ => by cases hLuA
   | _, _, [], [], [], [], _ :: _, _, _, hCmi, _, _, _ => False.elim hCmi
 
-def ReshapeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
+@[expose] def ReshapeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
     (inDims outDims : TensorDims) (applyNorm : Bool) : Prop :=
   ∃ (hInPos : 0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w)
     (hCount : inDims.c * inDims.h * inDims.w = outDims.c * outDims.h * outDims.w)
@@ -333,7 +333,7 @@ def ReshapeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
         ⟨(flat % inHw) % inDims.w, Nat.mod_lt _ hInPos.2.2⟩
       tensorValToTensor outDims tyVal hy ch r col = if applyNorm then neNorm v else v
 
-def TransposeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
+@[expose] def TransposeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
     (inDims outDims : TensorDims) (perm : Array Nat) : Prop :=
   ∃ (txVal tyVal : TensorVal UInt16)
     (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
@@ -349,7 +349,7 @@ def TransposeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
           tensorValToTensor inDims txVal hx ⟨inC, hc.1⟩ ⟨inH, hc.2.1⟩ ⟨inW, hc.2.2⟩
         else 0x0000
 
-def MatmulTrSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId) (heads rows cols : Nat) : Prop :=
+@[expose] def MatmulTrSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId) (heads rows cols : Nat) : Prop :=
   ∃ (hPos : 0 < heads ∧ 0 < rows ∧ 0 < cols)
     (txVal tyVal : TensorVal UInt16)
     (hx : txVal.shape = [1, heads * rows, 1, cols])
@@ -371,7 +371,7 @@ def MatmulTrSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId) (heads rows cols 
         neNorm (tensorValToTensor { c := heads * rows, h := 1, w := cols } txVal hx
           ⟨bi * rows + ri, hInCh⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ci, hci⟩)
 
-def NeMatmulSatisfied (cEnv : Env UInt16) (cA cB cOut : ValueId)
+@[expose] def NeMatmulSatisfied (cEnv : Env UInt16) (cA cB cOut : ValueId)
     (heads m k n m0 totalM : Nat) (scaleBits : UInt16) : Prop :=
   ∃ (hPos : 0 < heads ∧ 0 < m ∧ m0 + m ≤ totalM)
     (taVal tbVal tyVal : TensorVal UInt16)
@@ -408,7 +408,7 @@ def NeMatmulSatisfied (cEnv : Env UInt16) (cA cB cOut : ValueId)
                 ⟨bi * k + ki, hBCh⟩ ⟨0, Nat.zero_lt_one⟩ ni
             else 0x0000)
 
-def MatmulJoinSatisfied (cEnv : Env UInt16) (cInIds : List ValueId) (cOut : ValueId)
+@[expose] def MatmulJoinSatisfied (cEnv : Env UInt16) (cInIds : List ValueId) (cOut : ValueId)
     (heads totalM n : Nat) (sliceMs : List Nat) : Prop :=
   ∃ (_hTotPos : 0 < totalM)
     (tyVal : TensorVal UInt16)
@@ -741,7 +741,7 @@ theorem parseCoreMatmulMode_props
         · cases h
 
 /-- Satisfaction predicate for the 4 node kinds emitted by `buildCoreMatmulDagNodes`. -/
-def MatmulSubNodeSatisfied (cEnv : Env UInt16) : DagAneNode → Prop
+@[expose] def MatmulSubNodeSatisfied (cEnv : Env UInt16) : DagAneNode → Prop
   | .reshape cIn cOut inD outD an => ReshapeSatisfied cEnv cIn cOut inD outD an
   | .matmulTr cIn cOut h r c => MatmulTrSatisfied cEnv cIn cOut h r c
   | .neMatmul cA cB cOut h m k n m0 tot sc => NeMatmulSatisfied cEnv cA cB cOut h m k n m0 tot sc

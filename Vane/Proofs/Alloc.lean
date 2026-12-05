@@ -3,7 +3,7 @@ module
 public import Vane.Alloc
 public import Vane.Reach
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

@@ -4,7 +4,7 @@ public import Vane.Conv1x1
 public import Vane.Conv3x3
 public import Vane.Frontend.Lower
 
-@[expose] public section
+public section
 
 open Vane.Binary
 open Vane.Float16

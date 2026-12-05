@@ -1,9 +1,8 @@
 module
 
-import Vane.Backend.SyncAndEmit -- shake: keep
 public import Vane.Proofs.V2.BackendDag.Core
 
-@[expose] public section
+public section
 
 /-!
 # Soundness of Verified Reduction Validators (`validateDagPeReduce_sound`, `validateDagNeChannelReduce_sound`)
@@ -29,7 +28,6 @@ open Vane.Ane
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 

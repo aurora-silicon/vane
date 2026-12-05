@@ -2,7 +2,7 @@ module
 
 public import Vane.IR.Passes.DecomposeConv
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs.C4Conv
 

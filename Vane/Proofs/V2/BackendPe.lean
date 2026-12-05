@@ -2,7 +2,7 @@ module
 
 public import Vane.Spec.FrozenBackendPe
 
-@[expose] public section
+public section
 
 /-!
 # Verified Translation Validation soundness for C2 single-task Planar Engine compilation

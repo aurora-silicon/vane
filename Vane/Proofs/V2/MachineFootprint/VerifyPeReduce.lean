@@ -2,7 +2,7 @@ module
 
 public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
 
-@[expose] public section
+public section
 
 /-!
 # PE Reduce Op-Family Footprint Containment (`verifyPeReduceTaskMulti_footprint`)

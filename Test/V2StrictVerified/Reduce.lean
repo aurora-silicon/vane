@@ -2,8 +2,7 @@ module
 
 public import Test.Harness
 import Test.V2StrictVerified.Common
-
-@[expose] public section
+import Vane.Spec.MachineMicroOp
 
 open Vane.Binary
 open Vane.Float16
@@ -588,7 +587,7 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   pure ()
 
 
-def reduceStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
+public def reduceStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
   let mut tasks : Array (Unit → TestResult) := #[]
   -- 10. Verified Reductions (Part B2): exactness of invF32Exact & invF16, all 10 ReduceOps, all 7 axes,
   --     neChannelReduce, composite C-axis reductions (W>1), GlobalAveragePool/GlobalMaxPool (7x7),

@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -29,7 +27,7 @@ open Vane.Frontend.Lower
 -- Milestone 5B Tests: Pooling, Reductions, L2 PE2 Broadcast, Verifier Tampers
 -- ===========================================================================
 
-def runM5bTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM5bTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: PE window pooling (H16 & H17) across max/avg, excl=true/false, valid/same/custom, multi-strip, H16 staged

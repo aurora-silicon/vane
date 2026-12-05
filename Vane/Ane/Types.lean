@@ -1,6 +1,5 @@
 module
 
-import Vane.Matmul -- shake: keep
 public import Vane.IR.Graph
 
 @[expose] public section
@@ -17,7 +16,6 @@ open Vane.Lut
 open Vane.Pool
 open Vane.Conv
 open Vane.View
-open Vane.Matmul
 open Vane.IR
 
 -- ============================================================================

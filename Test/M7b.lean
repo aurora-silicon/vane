@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -29,7 +27,7 @@ open Vane.Frontend.Lower
 -- Milestone 7B: Lean-Native SafeTensors, ONNX Proto3 & Transformer Frontend Tests
 -- ============================================================================
 
-def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. SafeTensors round-trip & dtype decoding (F16, BF16, F32, F64, I64, I32, BOOL)

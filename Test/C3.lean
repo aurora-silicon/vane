@@ -2,15 +2,13 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 -- ============================================================================
 -- Milestone C3: Compiler-to-Verifier Soundness Witnesses
 -- ============================================================================
 
 namespace C3Tests
 
-def runC3Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runC3Tests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. C3 soundness helpers & witnesses: SOK balancedSlices, Cascade strip/halo, packOutputSlots + computeHwxOutShape, cleanupRedundantHandoffs

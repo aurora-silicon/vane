@@ -4,7 +4,7 @@ public import Vane.IR.Rewrite
 public import Vane.IR.Passes.DCE
 import Vane.Proofs.WordLayout
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

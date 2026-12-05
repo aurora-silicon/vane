@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -175,7 +173,7 @@ private def mkTransformerBlockGraph (target : Target) : Vane.Graph.GraphSpec :=
     ]
   }
 
-def runM5dTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM5dTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: standalone compileMatmul across H16 & H17 covering all modes (including Mi <= 16 row-slicing for M > 16)

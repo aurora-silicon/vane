@@ -3,7 +3,7 @@ module
 public import Vane.Proofs.V2.ConcurrentSync.Core
 import Vane.Proofs.V2.CoreToHwx
 
-@[expose] public section
+public section
 
 /-!
 # Phase 4 Formalization: Concurrent ANE Multi-Task Synchronization & End-to-End Composition

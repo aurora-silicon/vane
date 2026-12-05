@@ -2,7 +2,7 @@ module
 
 public import Vane.Register
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

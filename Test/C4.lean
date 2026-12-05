@@ -3,8 +3,6 @@ module
 public import Test.Harness
 import Vane.IR.Passes.DecomposeConv
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -410,7 +408,7 @@ private def buildKvCacheLlmDecoderModel : Except String (OnnxModel × SafeTensor
   let m ← parseOnnx (pbWrapModel 23 gb)
   pure (m, sf)
 
-def runC4Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runC4Tests (parallel : Bool := true) : IO (Array TestResult) := do
   -- Spawn shared KV-cache LLM decoder model build concurrently so it does not block other C4 tests.
   let llmFixture : Task (Except String (OnnxModel × SafeTensorsFile)) :=
     if parallel then Task.spawn (prio := .default) (fun () => buildKvCacheLlmDecoderModel)

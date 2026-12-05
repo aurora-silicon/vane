@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -136,7 +134,7 @@ private def inRows3x3Brute (sh : Conv3x3Shape) (th : Nat) : Nat := Id.run do
     if r > best then best := r
   return best
 
-def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================

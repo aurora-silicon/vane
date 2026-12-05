@@ -3,7 +3,7 @@ module
 public import Vane.Proofs.V2.MachineFootprint.Common
 import Vane.Proofs.V2.BackendDag.Core
 
-@[expose] public section
+public section
 
 /-!
 # Verifier Extraction Helpers
@@ -35,14 +35,14 @@ open Vane.Proofs
 -- ============================================================================
 
 /-- Definitional mirror of `Vane.Verify`'s private `findSurfaceIndex`. -/
-def myFindSurfaceIndex (info : HwxInfo) (surf : ValidatedSurface) : Nat := Id.run do
+@[expose] def myFindSurfaceIndex (info : HwxInfo) (surf : ValidatedSurface) : Nat := Id.run do
   for i in [:info.surfaces.size] do
     if info.surfaces[i]!.sect.addr == surf.sect.addr then
       return i
   return 0
 
 /-- Surface-to-`BarResource` map definitionally matching `Vane.Verify`. -/
-def mySurfRes (info : HwxInfo) (s : ValidatedSurface) : BarResource :=
+@[expose] def mySurfRes (info : HwxInfo) (s : ValidatedSurface) : BarResource :=
   BarResource.surface (myFindSurfaceIndex info s) s.shortName
 
 theorem ex_throw_ite {α : Type} {c : Bool} {msg : String} {k : Unit → Except String α} {r : α}
@@ -129,13 +129,13 @@ theorem resolveBarTarget_surface_find {info : HwxInfo} {slot : UInt8} {s : Valid
           cases hsEq : (sSec.addr == vm) <;>
             simp_all [pure, Except.pure, throw, throwThe, MonadExceptOf.throw]
 
-def myRequireDecodedWrite (writes : Array DecodedWrite) (addr : Nat) (label : String) :
+@[expose] def myRequireDecodedWrite (writes : Array DecodedWrite) (addr : Nat) (label : String) :
     Except String DecodedWrite :=
   match writes.find? (fun w => w.byteAddr == addr) with
   | some w => pure w
   | none => throw s!"missing required register {label} ({toHex addr})"
 
-def myResolveBasePair (info : HwxInfo) (writes : Array DecodedWrite)
+@[expose] def myResolveBasePair (info : HwxInfo) (writes : Array DecodedWrite)
     (loAddr hiAddr : Nat) (loName hiName prefixMsg : String) :
     Except String (UInt8 × BarTarget × Nat × Nat) := do
   let wLo ← myRequireDecodedWrite writes loAddr loName
@@ -180,7 +180,7 @@ theorem myResolveBasePair_ok {info : HwxInfo} {ws : Array DecodedWrite}
       rcases hPure with ⟨rfl, rfl, rfl, _⟩
       exact ⟨wLo, wHi, hfLo, hfHi, hSLo, by rw [hSHi, ← hSEq], hRes, rfl⟩
 
-def myDecodeResPortCfg (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) :
+@[expose] def myDecodeResPortCfg (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) :
     Except String (Bool × Bool) := do
   let mode ← decodeFieldChecked resCfgMultiLayout word "mode"
   let direct ← decodeFieldChecked resCfgMultiLayout word "direct"
@@ -242,7 +242,7 @@ theorem myDecodeResPortCfg_ok {word : UInt32} {isFirst isLast : Bool} {prefixMsg
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
     exact ⟨mode, directU, hMode, hDir, h.1.symm, h.2.symm⟩
 
-def myVerifyDmaStridesAndBounds
+@[expose] def myVerifyDmaStridesAndBounds
     (writes : Array DecodedWrite) (c h w baseOff cap : Nat) (isSurface : Bool)
     (rowAddr planeAddr : Nat) (rowName planeName dirLabel targetLabel prefixMsg : String) :
     Except String (Nat × WriteCoverage) := do
@@ -283,7 +283,7 @@ theorem ex_throw_ite_prop {α : Type} {p : Prop} [Decidable p]
   · exact ⟨hp, by simpa [hp] using h⟩
 
 /-- Spec matching `decodeDmaMemPort`'s row/plane stride semantics (explicit register or `h = 1` / `c = 1` default). -/
-def DmaPortSpec (ws : Array DecodedWrite) (rowAddr planeAddr c h w : Nat) (p : MemPort) : Prop :=
+@[expose] def DmaPortSpec (ws : Array DecodedWrite) (rowAddr planeAddr c h w : Nat) (p : MemPort) : Prop :=
   p.layout = .chw ∧
   (match ws.find? (fun x => x.byteAddr == rowAddr) with
    | some wr => p.rowStride = wr.value.toNat
@@ -384,7 +384,7 @@ theorem myVerifyDmaStridesAndBounds_extent_ge
   rw [MemPort.extent, hLay, hExtEq]
   exact alignUp64_le_of_le_dvd hRawLe hDvd
 
-def myVerifyConvGeometry
+@[expose] def myVerifyConvGeometry
     (fullH fullW kh kw sy sx hout wout pt pl : Nat) : Except String (Nat × Nat) := do
   if hout == 0 || wout == 0 then
     throw s!"{kh}x{kw} spatial geometry mismatch: Hout={hout}, Wout={wout} must be >= 1"
@@ -490,7 +490,7 @@ theorem convInRows_mono {kh kw h1 h2 sy sx pt hout th : Nat} (hle : h1 ≤ h2) :
         (fun i => by split <;> omega)
         _ 0 0 (Nat.le_refl 0)
 
-def myVPoolInRows (usedH kh sh pt oh th : Nat) (isNe : Bool) : Nat := Id.run do
+@[expose] def myVPoolInRows (usedH kh sh pt oh th : Nat) (isNe : Bool) : Nat := Id.run do
   if th == 0 || oh == 0 then
     return 0
   let ke := if isNe then alignUp kh sh else max kh sh
@@ -572,7 +572,7 @@ theorem poolInRows_eq_myVPoolInRows (usedH kh sh pt oh th : Nat) (isNe : Bool) :
     rw [hStepEq]
     exact poolInRowsAux_eq_forIn_range' usedH kh sh pt oh th isNe (convCeilDiv oh th)
 
-def myVerifyPoolAxisGeom
+@[expose] def myVerifyPoolAxisGeom
     (fullExt k s padBefore usedExt outExt : Nat) (hasExactFull : Bool)
     (axisLabel prefixMsg : String) : Except String Unit := do
   if k == 0 then
@@ -3671,7 +3671,7 @@ theorem decodeNeMatmulOp_extract {info : HwxInfo} {totalTasks taskId : Nat}
 
 /-- Definitional mirror of `Vane.Verify`'s private `vDecodeSrcPortCfg`, polymorphic in the
     private `DecodedSrcPortCfg` record constructor. -/
-def myDecodeSrcPortCfgGen {α : Type}
+@[expose] def myDecodeSrcPortCfgGen {α : Type}
     (mkCfg : Bool → Bool → Bool → Bool → Bool → α)
     (regName : String) (word : UInt32)
     (isFirst hasPriorNe hasPriorPe : Bool)

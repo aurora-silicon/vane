@@ -1,30 +1,28 @@
 module
 
-public import Test.M4
-public import Test.M5a
-public import Test.M5b
-public import Test.M5c
-public import Test.M5d
-public import Test.M7b
-public import Test.M8a
-public import Test.C1
-public import Test.C2
-public import Test.C3
-public import Test.C4
-public import Test.C5a
-public import Test.V2CoreFuse
-public import Test.Matrix
-public import Test.V2BackendPe
-public import Test.V2BackendNeAct
-public import Test.V2BackendDag
-public import Test.V2BackendStripDag
-public import Test.V2CoreToHwx
-public import Test.V2StrictVerified
-public import Test.ConvNM
 import Test.Core
 import Test.M3
-
-@[expose] public section
+import Test.C1
+import Test.C2
+import Test.C3
+import Test.C4
+import Test.C5a
+import Test.ConvNM
+import Test.M4
+import Test.M5a
+import Test.M5b
+import Test.M5c
+import Test.M5d
+import Test.M7b
+import Test.M8a
+import Test.Matrix
+import Test.V2BackendDag
+import Test.V2BackendNeAct
+import Test.V2BackendPe
+import Test.V2BackendStripDag
+import Test.V2CoreFuse
+import Test.V2CoreToHwx
+import Test.V2StrictVerified
 
 private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
   runSuites parallel #[
@@ -32,7 +30,7 @@ private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
     fun () => runM3Tests parallel
   ]
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
   let mut timings := false
   for arg in args do

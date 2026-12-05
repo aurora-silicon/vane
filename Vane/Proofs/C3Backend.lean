@@ -6,7 +6,7 @@ public import Vane.IR.Passes.Decompose
 public import Vane.Backend.ChannelSplit
 public import Vane.Backend.Cascade
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs.C3Backend
 

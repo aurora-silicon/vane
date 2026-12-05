@@ -1,11 +1,9 @@
 module
 
-import Vane.Backend.LayoutSelect -- shake: keep
-import Vane.Backend.SyncAndEmit -- shake: keep
 public import Vane.Proofs.V2.CoreToHwx.MatmulView
 import Vane.Proofs.ViewSimplify
 
-@[expose] public section
+public section
 
 /-!
 # Shared CoreIR → `DagAneNode` Invariants & Helpers for `Vane.Proofs.V2.CoreToHwx`
@@ -22,9 +20,7 @@ open Vane.Pe
 open Vane.Lut
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
 open Vane.Backend.ValidateCoreToAne
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs
@@ -193,16 +189,16 @@ theorem dagInputShapeEnv_pos_c2a {inps : List DagAneInput}
 -- 3. CoreIR Evaluation Invariant vs `CoreDagDesc`
 -- ============================================================================
 
-def CoreEnvTyped (sEnv : List (ValueId × TensorDims)) (cEnv : Env UInt16) : Prop :=
+@[expose] def CoreEnvTyped (sEnv : List (ValueId × TensorDims)) (cEnv : Env UInt16) : Prop :=
   ∀ v d, lookupShape sEnv v = some d → ∃ t, cEnv v = some t ∧ t.shape = [1, d.c, d.h, d.w]
 
-def CoreConstEnvTyped (constEnv : CoreConstEnv) (cEnv : Env UInt16) : Prop :=
+@[expose] def CoreConstEnvTyped (constEnv : CoreConstEnv) (cEnv : Env UInt16) : Prop :=
   ∀ v sh ws, lookupCoreConst constEnv v = some (sh, ws) →
     ws.size = shapeProd sh ∧
     ∃ t, cEnv v = some t ∧ t.shape = sh ∧
       ∀ (idx : Fin (shapeProd t.shape)), t.data idx = ws.getD idx.val 0x0000
 
-def CoreConcatInputs (cEnv : Env UInt16) :
+@[expose] def CoreConcatInputs (cEnv : Env UInt16) :
     List ValueId → List TensorDims → List ((d : TensorDims) × Tensor UInt16 d) → Prop
   | [], [], [] => True
   | v :: vs, d :: ds, ⟨d', t⟩ :: ts =>
@@ -212,7 +208,7 @@ def CoreConcatInputs (cEnv : Env UInt16) :
     CoreConcatInputs cEnv vs ds ts
   | _, _, _ => False
 
-def CoreNodeSatisfied (cEnvFinal : Env UInt16) : DagAneNode → Prop
+@[expose] def CoreNodeSatisfied (cEnvFinal : Env UInt16) : DagAneNode → Prop
   | .unary cIn cOut dims dagOp =>
     ∃ (txVal tyVal : TensorVal UInt16)
       (hx : txVal.shape = [1, dims.c, dims.h, dims.w])

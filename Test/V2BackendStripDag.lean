@@ -1,10 +1,8 @@
 module
 
 public import Test.Harness
-public import Vane.Backend.LayoutSelect
 import Vane.IR.Passes.ViewSimplify
-
-@[expose] public section
+import Vane.Backend.LayoutSelect
 
 open Vane.Binary
 open Vane.Float16
@@ -206,7 +204,7 @@ private def expectStripRejectedWith (label wantSubstr : String)
     else
       pure ()
 
-def runV2BackendStripDagTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2BackendStripDagTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Multi-channel (C=4 & C=8) StripMode.fixed PE + NE Act (relu & LUT) chains

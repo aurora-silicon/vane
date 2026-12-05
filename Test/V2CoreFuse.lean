@@ -1,9 +1,7 @@
 module
 
 public import Test.Harness
-public import Vane.IR.Passes.CoreFuse
-
-@[expose] public section
+import Vane.IR.Passes.CoreFuse
 
 -- ============================================================================
 -- V2 CoreFuse Declarative Rewrite & Soundness Guard Tests
@@ -24,7 +22,7 @@ private def dummyQuantSpec (cout cin : Nat) : QuantWeightSpec :=
     codes := ByteArray.mk (Array.replicate (cout * cin) 0)
     scales := Array.replicate cout 1.0 }
 
-def runV2CoreFuseTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2CoreFuseTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
   let ty4d : TensorType := { shape := #[1, 16, 4, 4], dtype := .fp16 }
   let ty4dDiffShape : TensorType := { shape := #[1, 16, 2, 8], dtype := .fp16 }

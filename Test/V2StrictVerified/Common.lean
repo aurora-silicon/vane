@@ -1,9 +1,10 @@
 module
 
-import Vane.Frontend.Lower -- shake: keep
-public import Vane.Spec.MachineMicroOp
+public import Vane.Backend.SyncAndEmit
+public import Vane.IR.Semantics
+import Vane.Spec.MachineMicroOp
 
-@[expose] public section
+public section
 
 open Vane.Binary
 open Vane.Float16
@@ -24,9 +25,6 @@ open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
-open Vane.Graph
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine

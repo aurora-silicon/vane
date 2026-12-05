@@ -3,7 +3,7 @@ module
 public import Vane.Register
 import Vane.Proofs.WordLayout
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

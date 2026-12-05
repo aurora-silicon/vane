@@ -4,7 +4,7 @@ public import Vane.Spec.FrozenCoreFuse
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ViewSimplify
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs.V2
 

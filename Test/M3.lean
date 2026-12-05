@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -25,7 +23,7 @@ open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 
-def runM3Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM3Tests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
   let baseConvShape : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
   let baseConvT ← spawnFixture parallel "baseConv" fun () =>

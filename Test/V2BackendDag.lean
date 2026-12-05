@@ -2,8 +2,6 @@ module
 
 public import Test.Harness
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -191,7 +189,7 @@ private def countStorageDomains (cm : CompiledMachineProgram) :
     | _ => pure ()
   pure (l2ResBases, scratchResBases)
 
-def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: PE->PE, PE->NE Act (LUT at taskId > 0), NE Act->PE chains across H16 & H17

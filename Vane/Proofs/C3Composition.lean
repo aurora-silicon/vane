@@ -1,7 +1,5 @@
 module
 
-import Vane.Conv3x3 -- shake: keep
-import Vane.Frontend.Lower -- shake: keep
 public import Vane.Proofs.Verify
 public import Vane.Proofs.C3Backend
 public import Vane.Proofs.C3MemoryPlan
@@ -12,7 +10,7 @@ import Vane.Proofs.CoreIR
 import Vane.Proofs.Layouts
 import Vane.Proofs.Quant
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 
@@ -29,9 +27,6 @@ open Vane.Verify
 open Vane.View
 open Vane.Matmul
 open Vane.Conv
-open Vane.Conv3x3
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Lower
 open Vane.Quant
 open Vane.IR
 

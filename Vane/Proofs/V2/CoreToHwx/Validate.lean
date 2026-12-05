@@ -1,12 +1,11 @@
 module
 
-import Vane.Backend.LayoutSelect -- shake: keep
 public import Vane.Proofs.V2.CoreToHwx.Common
 import Vane.Proofs.V2.BackendDag.Conv
 import Vane.Proofs.V2.BackendDag.Pool
 import Vane.Proofs.V2.BackendNeAct
 
-@[expose] public section
+public section
 
 /-!
 # CoreIR ↔ `DagAneNode` Translation Validation Soundness (`validateDagNodes_sound`)
@@ -22,7 +21,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
 open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
@@ -45,7 +43,7 @@ theorem isRelated_iff {rel : List (ValueId × ValueId)} {a c : ValueId} :
   · intro hmem
     exact ⟨(a, c), hmem, by simp⟩
 
-def RelMatchesCore (rel : List (ValueId × ValueId)) (vEnv : DagEnv) (cEnvFinal : Env UInt16) :
+@[expose] def RelMatchesCore (rel : List (ValueId × ValueId)) (vEnv : DagEnv) (cEnvFinal : Env UInt16) :
     Prop :=
   ∀ aVid cVid, isRelated rel aVid cVid = true →
     ∀ d t, lookupDagVal vEnv aVid = some ⟨d, t⟩ →
@@ -54,7 +52,7 @@ def RelMatchesCore (rel : List (ValueId × ValueId)) (vEnv : DagEnv) (cEnvFinal 
         ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w),
           t ch r col = tensorValToTensor d cVal hsh ch r col
 
-def RelDomainIn (sEnv : List (ValueId × TensorDims)) (rel : List (ValueId × ValueId)) :
+@[expose] def RelDomainIn (sEnv : List (ValueId × TensorDims)) (rel : List (ValueId × ValueId)) :
     Prop :=
   ∀ p ∈ rel, (lookupShape sEnv p.1).isSome = true
 

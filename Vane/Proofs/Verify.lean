@@ -5,7 +5,7 @@ import Vane.Proofs.Alloc
 import Vane.Proofs.DmaView
 import Vane.Proofs.WordLayout
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 
@@ -105,19 +105,19 @@ theorem stepHB_imp_stepHBL (fps : Array VerifiedTaskFootprint) (j i : Nat)
   simp [h]
 
 /-- Formal whole-task happens-before relation on task indices: transitive closure of `stepHB`. -/
-def HappensBefore (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def HappensBefore (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   Relation.TransGen (fun a b => stepHB fps a b = true) k i
 
 /-- Formal L2-level happens-before relation on task indices: transitive closure of `stepHBL`. -/
-def HappensBeforeL2 (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def HappensBeforeL2 (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   Relation.TransGen (fun a b => stepHBL fps a b = true) k i
 
 /-- Reflexive-transitive whole-task happens-before (`k = i ∨ HappensBefore fps k i`). -/
-def HappensBeforeEq (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def HappensBeforeEq (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   k = i ∨ HappensBefore fps k i
 
 /-- Reflexive-transitive L2-level happens-before (`k = i ∨ HappensBeforeL2 fps k i`). -/
-def HappensBeforeL2Eq (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def HappensBeforeL2Eq (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   k = i ∨ HappensBeforeL2 fps k i
 
 /-- `HappensBefore` strictly respects program order (`k < i`). -/
@@ -482,7 +482,7 @@ theorem verifyProgramHazards_intraTask_scratch_disjoint
     exact no_shared_byte_of_not_vIntervalsOverlap _ _ _ _ hno x ⟨hx.2.2.1, hx.2.2.2, hx.1, hx.2.1⟩
 
 /-- Formal access-level `src1Dma` `depKind` RAW barrier predicate (in terms of `HappensBeforeEq`). -/
-def DramRawBarrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def DramRawBarrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   let ti := fps[i]!
   ti.sync.hasSrc1Dma = true ∧
   (ti.sync.src1DepKind = 1 ∨ ti.sync.src1DepKind = 2) ∧
@@ -491,7 +491,7 @@ def DramRawBarrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   HappensBeforeEq fps k (i - 1)
 
 /-- Formal access-level PE `src2Dma` `depKind` barrier predicate (in terms of `HappensBeforeEq`). -/
-def Src2KindBarrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def Src2KindBarrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   let ti := fps[i]!
   fps[i - 1]!.engine = .pe ∧
   ti.sync.hasSrc2Dma = true ∧
@@ -500,22 +500,22 @@ def Src2KindBarrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   HappensBeforeEq fps k (i - 1)
 
 /-- Formal `0x4104` (`src1`) PE wait-bit-22 barrier predicate (in terms of `HappensBeforeEq`). -/
-def Src1WaitPe22Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def Src1WaitPe22Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   fps[i]!.sync.src1WaitPe22 = true ∧
   ∃ j, vLatestEngBefore fps .pe i = some j ∧ HappensBeforeEq fps k j
 
 /-- Formal `0x4104` (`src1`) NE wait-bit-5 barrier predicate (in terms of `HappensBeforeEq`). -/
-def Src1WaitNe5Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def Src1WaitNe5Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   fps[i]!.sync.src1WaitNe5 = true ∧
   (fps[k]!.engine = .ne ∨ ∃ j < i, fps[j]!.engine = .ne ∧ HappensBeforeEq fps k j)
 
 /-- Formal `0x4108` (`src2`) PE wait-bit-22 barrier predicate (in terms of `HappensBeforeEq`). -/
-def Src2WaitPe22Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def Src2WaitPe22Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   fps[i]!.sync.src2WaitPe22 = true ∧
   ∃ j, vLatestEngBefore fps .pe i = some j ∧ HappensBeforeEq fps k j
 
 /-- Formal `0x4108` (`src2`) NE wait-bit-5 barrier predicate (in terms of `HappensBeforeEq`). -/
-def Src2WaitNe5Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
+@[expose] def Src2WaitNe5Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
   fps[i]!.sync.src2WaitNe5 = true ∧
   (fps[k]!.engine = .ne ∨ ∃ j < i, fps[j]!.engine = .ne ∧ HappensBeforeEq fps k j)
 
@@ -523,7 +523,7 @@ def Src2WaitNe5Barrier (fps : Array VerifiedTaskFootprint) (k i : Nat) : Prop :=
     `(a, b)` on tasks `(k, i)` (`k < i`). Every branch strictly orders `k` before `i` via
     whole-task `HappensBefore` or a hardware DMA/sync/extended-header barrier anchored in
     `HappensBeforeEq`. -/
-def DramOrdered (fps : Array VerifiedTaskFootprint) (k i : Nat)
+@[expose] def DramOrdered (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (a b : VerifiedDramAccess) : Prop :=
   let ti := fps[i]!
   if b.port = .kernel then
@@ -539,7 +539,7 @@ def DramOrdered (fps : Array VerifiedTaskFootprint) (k i : Nat)
 
 /-- Formal L2 ordering relation established by the S5 hazard verifier for conflicting L2 accesses
     `(a, b)` on tasks `(k, i)` (`k < i`). -/
-def L2Ordered (fps : Array VerifiedTaskFootprint) (k i : Nat)
+@[expose] def L2Ordered (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (a b : VerifiedL2Access) : Prop :=
   let ti := fps[i]!
   let handoff2 : Prop :=
@@ -968,7 +968,7 @@ theorem verifyProgramHazards_l2_ordered
   exact vL2PairOrdered_sound fps k i hi a b hord
 
 /-- Formal byte-level semantics of `WriteCoverage`: byte offset `x` is guaranteed written by `c`. -/
-def coversByte : WriteCoverage → Nat → Prop
+@[expose] def coversByte : WriteCoverage → Nat → Prop
   | .dense lo hi, x => lo ≤ x ∧ x < hi
   | .periodic start innerLen outerCount outerStride, x =>
     ∃ j < outerCount, start + j * outerStride ≤ x ∧ x < start + j * outerStride + innerLen

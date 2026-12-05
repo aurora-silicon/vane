@@ -1,10 +1,9 @@
 module
 
-public import Test.V2StrictVerified.Common
 public import Test.Harness
 import Vane.IR.Pipeline
-
-@[expose] public section
+import Test.V2StrictVerified.Common
+import Vane.Backend.LayoutSelect
 
 open Vane.Binary
 open Vane.Float16
@@ -30,8 +29,6 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
-open Vane.Spec.ConcurrentMachine
-open Vane.Spec.MachineMicroOp
 
 
 /-!
@@ -329,7 +326,7 @@ private def checkGeneralLutTableSanity : Except String Unit := do
   checkLutOp "log2" .log2 posGrid (fun x => Float.log x / Float.log 2.0) 0.02 0.02
 
 
-def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
+public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
   let mut tasks : Array (Unit → TestResult) := #[]
   -- 6. General NE LUT tests under strictVerified=true: all 25 standalone ops, fused neConv + LUT,
   --    DAG/H-strip/W-strip/multi-output with smooth LUTs, and 10 direct HWX tamper rejections

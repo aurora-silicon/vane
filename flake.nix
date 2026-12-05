@@ -278,8 +278,8 @@
               echo "lake-shake: unexpected [[lean_exe]] roots in lakefile.toml: '$exe_roots' (expected 'Main Test.Audit Test.Main')" >&2
               exit 1
             fi
-            if grep -rnE --exclude-dir=.lake --include='*.lean' 'shake:[[:space:]]*keep-(all|downstream)' . >&2; then
-              echo "lake-shake: forbidden broad shake bypass annotation (keep-all / keep-downstream)" >&2
+            if grep -rnE --exclude-dir=.lake --include='*.lean' 'shake:[[:space:]]*keep' . >&2; then
+              echo "lake-shake: forbidden shake bypass annotation (shake: keep)" >&2
               exit 1
             fi
             missing=0

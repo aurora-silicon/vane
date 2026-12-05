@@ -2,8 +2,7 @@ module
 
 public import Test.Harness
 import Test.V2StrictVerified.Common
-
-@[expose] public section
+import Vane.Spec.CoreFp16Sem
 
 open Vane.Binary
 open Vane.Float16
@@ -17,8 +16,6 @@ open Vane.Lut
 open Vane.Pool
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
-open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
@@ -29,8 +26,6 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
-open Vane.Spec.ConcurrentMachine
-open Vane.Spec.MachineMicroOp
 
 
 /-!
@@ -789,7 +784,7 @@ private def checkVerifiedMatmulViewNegativeAndTamper : Except String Unit := do
   pure ()
 
 
-def matmulViewStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
+public def matmulViewStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
   let mut tasks : Array (Unit → TestResult) := #[]
   -- 11. Verified Matmul + Reshape + Transpose (Pass 2b):
   --     reshape (id & non-id), all 5 transpose perms incl. planTransposeScratch (C>W),

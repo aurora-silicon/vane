@@ -6,7 +6,7 @@ import Vane.Proofs.Alloc
 import Vane.Proofs.DmaView
 import Vane.Proofs.Verify
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs.C3Sync
 
@@ -338,7 +338,7 @@ theorem stepHB_mono_waitBits (fps1 fps2 : Array VerifiedTaskFootprint)
     rw [hn1] at h; cases h
 
 /-- Apply `cleanupRedundantHandoffs` to every footprint in `fps`. -/
-def cleanupFootprints (fps : Array VerifiedTaskFootprint) : Array VerifiedTaskFootprint :=
+@[expose] def cleanupFootprints (fps : Array VerifiedTaskFootprint) : Array VerifiedTaskFootprint :=
   fps.map fun fp => { fp with sync := cleanupRedundantHandoffs fp.sync }
 
 /-- `cleanupRedundantHandoffs` preserves `stepHB` identically (since `stepHB` does not depend on handoff bits). -/

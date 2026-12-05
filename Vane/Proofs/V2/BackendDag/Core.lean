@@ -3,7 +3,7 @@ module
 public import Vane.Backend.ValidateDag
 import Vane.Proofs.V2.BackendNeAct
 
-@[expose] public section
+public section
 
 /-!
 # Verified Translation Validation soundness for C2 multi-task PE + NE Act DAG compilation
@@ -66,7 +66,7 @@ theorem alignUp64_le_of_le_dvd {a b : Nat} (hle : a ≤ b) (hdvd : b % 64 = 0) :
     omega
 
 /-- Validated alignment and non-overlap stride invariant for a `c × h × w` `MemPort`. -/
-def memPortStridesOk (p : MemPort) (c h w : Nat) : Prop :=
+@[expose] def memPortStridesOk (p : MemPort) (c h w : Nat) : Prop :=
   match p.layout with
   | .chw =>
     p.base % 64 = 0 ∧ p.rowStride % 64 = 0 ∧ p.chanStride % 64 = 0 ∧
@@ -526,17 +526,17 @@ theorem decodeResMemPort_props_dag {info : HwxInfo} {ws : Array DecodedWrite}
       · simp only [hmDma] at hOk; cases hOk
 
 /-- Validated positive dims and stride legality for a live `MemRegion`. -/
-def RegionValid (reg : MemRegion) (d : TensorDims) : Prop :=
+@[expose] def RegionValid (reg : MemRegion) (d : TensorDims) : Prop :=
   0 < d.c ∧ 0 < d.h ∧ 0 < d.w ∧ memPortStridesOk reg.port d.c d.h d.w
 
 /-- Machine state `st` stores every element of mathematical tensor `t` inside `reg`. -/
-def RegionMatches (st : ProgState) (reg : MemRegion) (d : TensorDims) (t : Tensor UInt16 d) : Prop :=
+@[expose] def RegionMatches (st : ProgState) (reg : MemRegion) (d : TensorDims) (t : Tensor UInt16 d) : Prop :=
   ∃ buf, st.readBuf reg.target = .ok buf ∧
     ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w),
       buf.getD (reg.port.offset ch.val r.val col.val / 2) none = some (t ch r col)
 
 /-- Every element of tensor `t` is already a fixed point of `neNorm` (no `-0.0` or non-canonical NaNs). -/
-def TensorNormed (d : TensorDims) (t : Tensor UInt16 d) : Prop :=
+@[expose] def TensorNormed (d : TensorDims) (t : Tensor UInt16 d) : Prop :=
   ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w), neNorm (t ch r col) = t ch r col
 
 -- ============================================================================
@@ -1291,7 +1291,7 @@ theorem memRegionEquiv_regionMatches {st : ProgState} {a b : MemRegion} {d : Ten
     rw [memRegionEquiv_offset hEq ch.isLt r.isLt]; exact hElem ch r col⟩
 
 /-- Core multi-task translation-validation invariant. -/
-def LiveStateMatch (out0 : ValidatedSurface) (vEnv : DagEnv) (loc : LiveLocMap)
+@[expose] def LiveStateMatch (out0 : ValidatedSurface) (vEnv : DagEnv) (loc : LiveLocMap)
     (st : ProgState) : Prop :=
   (∃ y, st.outputs = #[(out0, y)]) ∧
   ∀ v reg d normed, (v, reg, d, normed) ∈ loc →
@@ -1444,7 +1444,7 @@ theorem writeRegion_preserves_disjoint (buf : Surface UInt16)
   exact hMatch ch r col
 
 /-- Preservation of `inputs` and `outputs` outside the written region of a single task step. -/
-def OutputsPreservedOutside (out0 : ValidatedSurface) (dst : MemRegion) (d : TensorDims)
+@[expose] def OutputsPreservedOutside (out0 : ValidatedSurface) (dst : MemRegion) (d : TensorDims)
     (st st' : ProgState) : Prop :=
   st'.inputs = st.inputs ∧
   ((∀ a sp, dst.target ≠ .outputSurf a sp) → st'.outputs = st.outputs) ∧

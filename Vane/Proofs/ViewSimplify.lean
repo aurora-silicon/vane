@@ -3,7 +3,7 @@ module
 public import Vane.IR.Passes.ViewSimplify
 import Vane.Proofs.CoreIR
 
-@[expose] public section
+public section
 
 namespace Vane.Proofs
 

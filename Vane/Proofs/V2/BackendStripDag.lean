@@ -1,7 +1,6 @@
 module
 
 public import Vane.Spec.FrozenStripE2E
-public import Vane.Proofs.V2.BackendDag.Core
 import Vane.Proofs.CoreIR
 import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.BackendNeAct
@@ -12,7 +11,7 @@ import Vane.Proofs.V2.DonatedConcurrent
 import Vane.Proofs.V2.MachineFootprint.Refinement
 import Vane.Proofs.ViewSimplify
 
-@[expose] public section
+public section
 
 /-!
 # Verified End-to-End Spatial H-Strip Splitting Soundness Proof

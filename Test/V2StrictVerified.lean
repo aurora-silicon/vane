@@ -5,8 +5,6 @@ public import Test.V2StrictVerified.Lut
 public import Test.V2StrictVerified.Reduce
 public import Test.V2StrictVerified.MatmulView
 
-@[expose] public section
-
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -19,8 +17,6 @@ open Vane.Lut
 open Vane.Pool
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
-open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
@@ -31,8 +27,6 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
-open Vane.Spec.ConcurrentMachine
-open Vane.Spec.MachineMicroOp
 
 
 /-!
@@ -122,7 +116,7 @@ private def mkDnCNN20 (tgt : Target) (cMid h w : Nat) : SSAGraph CoreOp := Id.ru
   return { target := tgt, inputs := #[(0, "x", tyIn)], nodes := nodes, outputs := #[outId] }
 
 
-def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Pure Nat-based `invF16 n == floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all 1 ≤ n ≤ 120
