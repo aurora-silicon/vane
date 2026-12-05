@@ -185,6 +185,12 @@ def matchesCoreMatmulJoin (rel : List (ValueId × ValueId)) (aInIds : List Value
     cHeads == aHeads && cTotalM == aTotalM && cN == aN && cSliceMs == aSliceMs
   | _ => false
 
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` `constAnchor` node under `rel`. -/
+def matchesCoreConstAnchor (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims : TensorDims) : DagAneNode → Bool
+  | .constAnchor cIn' _ cInDims => isRelated rel aIn cIn' && cInDims == aInDims
+  | _ => false
+
 /-- Propagate `rel` forward through CoreIR identity C-axis slices (`cStart = 0`, `outDims = inDims`),
     identity bit-preserving reshapes (`outDims = inDims`, `applyNorm = false`), and identity
     transposes (`perm = #[0, 1, 2, 3]`) which `LayoutSelect` elides as zero-copy no-ops. -/
@@ -319,6 +325,13 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
       (cnodes.filter (matchesCoreMatmulJoin rel aInIds aHeads aTotalM aN aSliceMs)).map DagAneNode.outId
     if cOutIds.isEmpty then
       .error s!"validateCoreToAne: no matching CoreIR matmulJoin node (H={aHeads},M={aTotalM},N={aN}) aneInputs={aInIds}"
+    else
+      .ok cOutIds
+  | .constAnchor aIn _ aInDims =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreConstAnchor rel aIn aInDims)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR constAnchor node (inDims={repr aInDims}) aneInput=%{aIn}"
     else
       .ok cOutIds
 

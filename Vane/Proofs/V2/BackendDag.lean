@@ -649,6 +649,43 @@ private theorem validateDagStep_sound
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
+  | constAnchor inId outId inDims =>
+    rcases hNdV with ⟨hic0, hih0, hiw0, hFreshS, _⟩
+    have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
+    obtain ⟨⟨srcReg, srcD, srcNorm⟩, hLocIn, hBody1⟩ := except_bind_ok_dag hBody
+    have hLocIn := requireSome_ok_dag hLocIn; dsimp only at hBody1
+    obtain ⟨_, hDimsEq, hBody2⟩ := except_bind_ok_dag hBody1
+    have hDimsEq : srcD = inDims := of_decide_eq_true (guardOk_ok_dag hDimsEq)
+    rcases hDimsEq.symm with rfl
+    obtain ⟨_, hCls, hView⟩ := except_bind_ok_dag hBody2
+    have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
+    have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
+    have hSrcM1 : RegionMatches st srcReg { c := 1, h := 1, w := 1 }
+        (fun _ _ _ => t ⟨0, hic0⟩ ⟨0, hih0⟩ ⟨0, hiw0⟩) := by
+      rcases hSrcM with ⟨buf, hRd, hElems⟩
+      exact ⟨buf, hRd, fun ch r col => by
+        have hc0 : ch.val = 0 := Nat.lt_one_iff.mp ch.isLt
+        have hr0 : r.val = 0 := Nat.lt_one_iff.mp r.isLt
+        have hcol0 : col.val = 0 := Nat.lt_one_iff.mp col.isLt
+        rw [hc0, hr0, hcol0]
+        exact hElems ⟨0, hic0⟩ ⟨0, hih0⟩ ⟨0, hiw0⟩⟩
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+      validateDagNeViewCopy_sound ⟨Nat.zero_lt_one, Nat.zero_lt_one, Nat.zero_lt_one⟩
+        hInv.1 hSrcM1 hView
+    have hEval : evalDagNode vEnv (.constAnchor inId outId inDims) =
+        some ((outId, ⟨{ c := 1, h := 1, w := 1 },
+          fun _ _ _ => neNorm (t ⟨0, hic0⟩ ⟨0, hih0⟩ ⟨0, hiw0⟩)⟩) :: vEnv) := by
+      have hc : inDims = inDims ∧ 0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w :=
+        ⟨rfl, hic0, hih0, hiw0⟩
+      dsimp only [evalDagNode]; rw [htLookup]; dsimp only
+      rw [dite_eq_left_of_eq_true (eq_true hc)]
+    refine ⟨_, st', hEval, ?_, hDomExt outId { c := 1, h := 1, w := 1 } _,
+      liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
+        (fun _ _ _ _ => neNorm_neNorm _) hFrame hDisjAll hStageAll,
+      hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
+    unfold Machine.stepTask
+    simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact hStep
   | cSlice _ _ _ _ _ => cases hBody
   | cConcat _ _ _ _ => cases hBody
   | matmulJoin _ _ _ _ _ _ => cases hBody
@@ -2532,6 +2569,22 @@ theorem validateDagStepsWithCont_sound {α : Type}
           exact hRunRest
     | matmulJoin _ _ _ _ _ _ =>
       unfold validateDagStepsWithCont at hVal; cases hVal
+    | constAnchor _ _ _ =>
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+      cases tasks with
+      | nil => cases hVal
+      | cons task restTasks =>
+        obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
+        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+          validateDagStep_sound hndV hDom hInv hStepVal
+        obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+            hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+          validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+        exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+          by simp [hTasksR], by simp [hNextId]; omega,
+          by simp [evalDagNodes, hEv1, hEvRest],
+          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+          hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
 termination_by _ _ _ _ _ nodes _ _ _ _ _ _ _ _ => nodes.length
 
 private theorem validateDagSteps_sound

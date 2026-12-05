@@ -95,6 +95,7 @@ def checkWStripNodeEligible (wFull : Nat) (nd : DagAneNode) : Except String Unit
   | .matmulTr .. => .error "W-strip DAG validator: matmulTr is not eligible for W-strip"
   | .neMatmul .. => .error "W-strip DAG validator: neMatmul is not eligible for W-strip"
   | .matmulJoin .. => .error "W-strip DAG validator: matmulJoin is not eligible for W-strip"
+  | .constAnchor .. => .error "W-strip DAG validator: constAnchor is not eligible for W-strip"
 
 /-- Specialize a W-strip-eligible `DagAneNode` to strip width `curW`. -/
 def stripNodeW (curW : Nat) : DagAneNode → DagAneNode

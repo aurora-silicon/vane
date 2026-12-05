@@ -345,9 +345,12 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
     throw s!"C2 Conv+Add([1,C,1,1])+Gelu: expected 1 task (v1={coAgV1.compiled.taskCount}), got {coAgStrict.compiled.taskCount}"
   let _ ← verifyOnnxCompiledBitExact "C2-strict-conv-add4d-gelu"
     coAgStrict.lowered.coreGraph coAgStrict.compiled.hwx coAgStrict.compiled.info 932
-  -- `--strict-verified --no-fuse` disables Conv+Add([1,C,1,1]) fusion (unfused const-Add is rejected fail-closed)
-  expectErrorContains "C2-strict-nofuse-rejected" "outside the formally verified"
-    (compileOnnx mAddGelu { target := .h16, strictVerified := true, noFuse := true })
+  -- `--strict-verified --no-fuse` disables Conv+Add([1,C,1,1]) fusion and runs unfused const-Add bit-exact (Slice 3!)
+  let coAgNoFuseStrict ← tagErr "C2-strict-nofuse" (compileOnnx mAddGelu { target := .h16, strictVerified := true, noFuse := true })
+  if coAgNoFuseStrict.lowered.summary.fusedActCount != 0 || coAgNoFuseStrict.compiled.taskCount <= 1 then
+    throw s!"C2 Conv+Add([1,C,1,1])+Gelu --strict-verified --no-fuse: expected unfused >1 tasks, got fusedAct={coAgNoFuseStrict.lowered.summary.fusedActCount}, tasks={coAgNoFuseStrict.compiled.taskCount}"
+  let _ ← verifyOnnxCompiledBitExact "C2-strict-nofuse-conv-add4d-gelu"
+    coAgNoFuseStrict.lowered.coreGraph coAgNoFuseStrict.compiled.hwx coAgNoFuseStrict.compiled.info 932
   let coAgNoFuseV1 ← tagErr "C2-v1-nofuse" (compileOnnx mAddGelu { target := .h16, strictVerified := false, noFuse := true })
   if coAgNoFuseV1.lowered.summary.fusedActCount != 0 || coAgNoFuseV1.compiled.taskCount <= 1 then
     throw s!"C2 Conv+Add([1,C,1,1])+Gelu --no-fuse: expected unfused >1 tasks, got fusedAct={coAgNoFuseV1.lowered.summary.fusedActCount}, tasks={coAgNoFuseV1.compiled.taskCount}"
