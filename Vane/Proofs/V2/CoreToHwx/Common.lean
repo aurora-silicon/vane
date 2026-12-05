@@ -350,6 +350,34 @@ theorem dagInputShapeEnv_pos_c2a {inps : List DagAneInput}
       ∀ (ch : Fin 1) (r : Fin 1) (col : Fin 1),
         tensorValToTensor { c := 1, h := 1, w := 1 } tyVal hy ch r col =
           neNorm (tensorValToTensor inDims txVal hx ⟨0, hc⟩ ⟨0, hh⟩ ⟨0, hw⟩)
+  | .slice4D cIn cOut inDims outDims c0 h0 w0 cStep hStep =>
+    ∃ (hCB : c0 + (outDims.c - 1) * cStep < inDims.c)
+      (hHB : h0 + (outDims.h - 1) * hStep < inDims.h)
+      (hWB : w0 + outDims.w ≤ inDims.w)
+      (txVal tyVal : TensorVal UInt16)
+      (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
+      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w]),
+      cEnvFinal cIn = some txVal ∧
+      cEnvFinal cOut = some tyVal ∧
+      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+        have hch : c0 + ch.val * cStep < inDims.c := by
+          have hle : ch.val * cStep ≤ (outDims.c - 1) * cStep := Nat.mul_le_mul_right cStep (by omega)
+          omega
+        have hr : h0 + r.val * hStep < inDims.h := by
+          have hle : r.val * hStep ≤ (outDims.h - 1) * hStep := Nat.mul_le_mul_right hStep (by omega)
+          omega
+        tensorValToTensor outDims tyVal hy ch r col =
+          tensorValToTensor inDims txVal hx ⟨c0 + ch.val * cStep, hch⟩
+            ⟨h0 + r.val * hStep, hr⟩ ⟨w0 + col.val, by omega⟩
+  | .hwConcat cInIds cOut cInDims outDims axis =>
+    ∃ (tyVal : TensorVal UInt16)
+      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w])
+      (ts : List ((d : TensorDims) × Tensor UInt16 d)),
+      cEnvFinal cOut = some tyVal ∧
+      CoreConcatInputs cEnvFinal cInIds cInDims ts ∧
+      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+        tensorValToTensor outDims tyVal hy ch r col =
+          evalHwConcatPixel axis outDims ts ch r col (if axis == 2 then r.val else col.val)
 
 theorem flatIndex_4d (d : TensorDims) (ch r col : Nat) :
     flatIndex [1, d.c, d.h, d.w] [0, ch, r, col] = flatIdx4D d ch r col := by
@@ -458,6 +486,116 @@ theorem lookupShapeList_props {sEnv : List (ValueId × TensorDims)} {cEnv : Env 
               tensorValToTensor d0 tVal0 htSh0 ⟨ch, h.1⟩ ⟨r.val, h.2.1.symm ▸ r.isLt⟩ ⟨col.val, h.2.2.symm ▸ col.isLt⟩
               else evalConcatPixel hOut wOut tsRest (ch - d0.c) r col
             rw [dite_eq_right_of_eq_false (eq_false hc)]
+
+theorem lookupShapeList_props_hw {sEnv : List (ValueId × TensorDims)} {cEnv : Env UInt16}
+    (htyped : CoreEnvTyped sEnv cEnv) :
+    ∀ {vs : List ValueId} {ds : List TensorDims},
+      lookupShapeList sEnv vs = some ds →
+      (∀ v ∈ vs, (lookupShape sEnv v).isSome = true) ∧
+      ∃ (vals : List (TensorVal UInt16)) (ts : List ((d : TensorDims) × Tensor UInt16 d)),
+        lookupAll cEnv vs = some vals ∧
+        CoreConcatInputs cEnv vs ds ts ∧
+        (vals.length = ds.length ∧
+         ∀ (i : Nat) (hi1 : i < vals.length) (hi2 : i < ds.length),
+           vals[i].shape = [1, ds[i].c, ds[i].h, ds[i].w]) ∧
+        ∀ (axis : Nat) (outDims : TensorDims) (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w)
+          (coord : Nat),
+          (axis = 2 ∨ axis = 3) →
+          (∀ d ∈ ds, d.c = outDims.c ∧ (axis = 2 → d.w = outDims.w) ∧ (axis = 3 → d.h = outDims.h)) →
+          coord < hwConcatSumAxis axis ds →
+          ∃ (srcT : TensorVal UInt16) (localAx : Nat)
+            (hlt : flatIndex srcT.shape (if axis == 2 then [0, ch.val, localAx, col.val] else [0, ch.val, r.val, localAx]) < shapeProd srcT.shape),
+            concatLookup axis vals coord = some (srcT, localAx) ∧
+            srcT.data ⟨flatIndex srcT.shape (if axis == 2 then [0, ch.val, localAx, col.val] else [0, ch.val, r.val, localAx]), hlt⟩ =
+              evalHwConcatPixel axis outDims ts ch r col coord
+  | [], ds, hl => by
+    cases hl
+    refine ⟨(fun _ hm => by cases hm), [], [], rfl, trivial, ⟨rfl, fun _ h1 _ => by cases h1⟩, ?_⟩
+    intro _ _ _ _ _ _ _ _ hcoord; simp [hwConcatSumAxis] at hcoord
+  | v :: vs, ds, hl => by
+    unfold lookupShapeList at hl
+    cases hv : lookupShape sEnv v with
+    | none => simp [hv] at hl
+    | some d0 =>
+      cases hrest : lookupShapeList sEnv vs with
+      | none => simp [hv, hrest] at hl
+      | some dsRest =>
+        simp only [hv, hrest, Option.some.injEq] at hl
+        subst hl
+        obtain ⟨tVal0, htEnv0, htSh0⟩ := htyped v d0 hv
+        obtain ⟨hMemRest, valsRest, tsRest, hLuRest, hCciRest, ⟨hLenRest, hShRest⟩, hCatRest⟩ :=
+          lookupShapeList_props_hw htyped hrest
+        refine ⟨?_, tVal0 :: valsRest, ⟨d0, tensorValToTensor d0 tVal0 htSh0⟩ :: tsRest,
+          by simp [lookupAll, htEnv0, hLuRest],
+          ⟨rfl, ⟨tVal0, htSh0, htEnv0, fun _ _ _ => rfl⟩, hCciRest⟩,
+          ⟨by simp [hLenRest], fun i hi1 hi2 => by
+            cases i with
+            | zero => exact htSh0
+            | succ k => exact hShRest k (Nat.lt_of_succ_lt_succ hi1) (Nat.lt_of_succ_lt_succ hi2)⟩,
+          ?_⟩
+        · intro x hx
+          rcases List.mem_cons.mp hx with rfl | hx'
+          · simp [hv]
+          · exact hMemRest x hx'
+        · intro axis outDims ch r col coord hAxis hAllD hcoord
+          have ⟨hc0, hw2, hh3⟩ := hAllD d0 (List.mem_cons_self ..)
+          rcases hAxis with rfl | rfl
+          · have hw0 := hw2 rfl
+            unfold concatLookup
+            simp only [htSh0, List.getD, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.getD_some,
+              beq_self_eq_true, ↓reduceIte]
+            by_cases hlt0 : coord < d0.h
+            · simp only [hlt0, ↓reduceIte]
+              have hFlatEq : flatIndex [1, d0.c, d0.h, d0.w] [0, ch.val, coord, col.val] =
+                  flatIdx4D d0 ch.val coord col.val := flatIndex_4d d0 ch.val coord col.val
+              have hFlt : flatIndex tVal0.shape [0, ch.val, coord, col.val] < shapeProd tVal0.shape := by
+                rw [htSh0, hFlatEq]
+                exact flatIdx4D_lt d0 ⟨ch.val, hc0.symm ▸ ch.isLt⟩ ⟨coord, hlt0⟩ ⟨col.val, hw0.symm ▸ col.isLt⟩
+              refine ⟨tVal0, coord, hFlt, rfl, ?_⟩
+              unfold evalHwConcatPixel
+              have hc : coord < d0.h ∧ d0.c = outDims.c ∧ d0.w = outDims.w := ⟨hlt0, hc0, hw0⟩
+              simp only [hc, and_self, ↓reduceDIte]
+              dsimp only [tensorValToTensor]
+              congr 1; apply Fin.ext; dsimp only; rw [htSh0, hFlatEq]
+            · simp only [hlt0, ↓reduceIte]
+              have hcoord' : coord - d0.h < hwConcatSumAxis 2 dsRest := by
+                simp [hwConcatSumAxis] at hcoord; omega
+              obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
+                hCatRest 2 outDims ch r col (coord - d0.h) (Or.inl rfl)
+                  (fun d hd => hAllD d (List.mem_cons_of_mem _ hd)) hcoord'
+              simp only [beq_self_eq_true, ↓reduceIte] at hlt hEq
+              refine ⟨srcT, localAx, hlt, hCL, ?_⟩
+              rw [hEq]
+              conv => rhs; unfold evalHwConcatPixel
+              simp only [hlt0, false_and, ↓reduceDIte, ↓reduceIte]
+          · have hh0 := hh3 rfl
+            unfold concatLookup
+            simp only [htSh0, List.getD, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.getD_some,
+              show ((3 : Nat) == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+            by_cases hlt0 : coord < d0.w
+            · simp only [hlt0, ↓reduceIte]
+              have hFlatEq : flatIndex [1, d0.c, d0.h, d0.w] [0, ch.val, r.val, coord] =
+                  flatIdx4D d0 ch.val r.val coord := flatIndex_4d d0 ch.val r.val coord
+              have hFlt : flatIndex tVal0.shape [0, ch.val, r.val, coord] < shapeProd tVal0.shape := by
+                rw [htSh0, hFlatEq]
+                exact flatIdx4D_lt d0 ⟨ch.val, hc0.symm ▸ ch.isLt⟩ ⟨r.val, hh0.symm ▸ r.isLt⟩ ⟨coord, hlt0⟩
+              refine ⟨tVal0, coord, hFlt, rfl, ?_⟩
+              unfold evalHwConcatPixel
+              have hc : coord < d0.w ∧ d0.c = outDims.c ∧ d0.h = outDims.h := ⟨hlt0, hc0, hh0⟩
+              simp only [hc, and_self, ↓reduceDIte]
+              dsimp only [tensorValToTensor]
+              congr 1; apply Fin.ext; dsimp only; rw [htSh0, hFlatEq]
+            · simp only [hlt0, ↓reduceIte]
+              have hcoord' : coord - d0.w < hwConcatSumAxis 3 dsRest := by
+                simp [hwConcatSumAxis] at hcoord; omega
+              obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
+                hCatRest 3 outDims ch r col (coord - d0.w) (Or.inr rfl)
+                  (fun d hd => hAllD d (List.mem_cons_of_mem _ hd)) hcoord'
+              simp only [show ((3 : Nat) == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte] at hlt hEq
+              refine ⟨srcT, localAx, hlt, hCL, ?_⟩
+              rw [hEq]
+              conv => rhs; unfold evalHwConcatPixel
+              simp only [show ((3 : Nat) = 2) = False by decide, hlt0, false_and, ↓reduceDIte, ↓reduceIte]
 
 theorem coreConcatInputs_of_agree {cEnv1 cEnv2 : Env UInt16} :
     ∀ {vs : List ValueId} {ds : List TensorDims} {ts : List ((d : TensorDims) × Tensor UInt16 d)},
@@ -681,6 +819,16 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
     refine ⟨hc, hh, hw, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
     · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
     · rw [hOut]; exact h2
+  | slice4D cIn cOut inDims outDims c0 h0 w0 cStep hStep =>
+    rcases hsat with ⟨hcb, hhb, hwb, txVal, tyVal, hx, hy, h1, h2, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨hcb, hhb, hwb, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
+    · rw [hOut]; exact h2
+  | hwConcat cInIds cOut cInDims outDims axis =>
+    rcases hsat with ⟨tyVal, hy, ts, hOut1, hCci, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨tyVal, hy, ts, by rw [hOut]; exact hOut1, coreConcatInputs_of_agree hCci (fun v hv => hIn v hv), heq⟩
 
 
 end Vane.Proofs.V2

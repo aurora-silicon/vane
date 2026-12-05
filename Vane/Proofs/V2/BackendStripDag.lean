@@ -1018,6 +1018,8 @@ private theorem validateStripNodeTask_sound
   | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hBody
   | matmulJoin _ _ _ _ _ _ => cases hBody
   | constAnchor _ _ _ => cases hBody
+  | slice4D _ _ _ _ _ _ _ _ _ => cases hBody
+  | hwConcat _ _ _ _ _ => cases hBody
 
 private theorem validateStripStep_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}

@@ -191,6 +191,23 @@ def matchesCoreConstAnchor (rel : List (ValueId × ValueId)) (aIn : ValueId)
   | .constAnchor cIn' _ cInDims => isRelated rel aIn cIn' && cInDims == aInDims
   | _ => false
 
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` general 4D `slice4D` node under `rel`. -/
+def matchesCoreSlice4D (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aC0 aH0 aW0 aCStep aHStep : Nat) : DagAneNode → Bool
+  | .slice4D cIn' _ cInDims cOutDims cC0 cH0 cW0 cCStep cHStep =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cC0 == aC0 && cH0 == aH0 && cW0 == aW0 &&
+    cCStep == aCStep && cHStep == aHStep
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` H/W-axis `hwConcat` node under `rel`. -/
+def matchesCoreHwConcat (rel : List (ValueId × ValueId)) (aInIds : List ValueId)
+    (aInDims : List TensorDims) (aOutDims : TensorDims) (aAxis : Nat) : DagAneNode → Bool
+  | .hwConcat cInIds _ cInDims cOutDims cAxis =>
+    allRelated rel aInIds cInIds && cInDims == aInDims && cOutDims == aOutDims && cAxis == aAxis
+  | _ => false
+
 /-- Propagate `rel` forward through CoreIR identity C-axis slices (`cStart = 0`, `outDims = inDims`),
     identity bit-preserving reshapes (`outDims = inDims`, `applyNorm = false`), and identity
     transposes (`perm = #[0, 1, 2, 3]`) which `LayoutSelect` elides as zero-copy no-ops. -/
@@ -332,6 +349,20 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
       (cnodes.filter (matchesCoreConstAnchor rel aIn aInDims)).map DagAneNode.outId
     if cOutIds.isEmpty then
       .error s!"validateCoreToAne: no matching CoreIR constAnchor node (inDims={repr aInDims}) aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .slice4D aIn _ aInDims aOutDims aC0 aH0 aW0 aCStep aHStep =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreSlice4D rel aIn aInDims aOutDims aC0 aH0 aW0 aCStep aHStep)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR slice4D node (off=({aC0},{aH0},{aW0}), step=({aCStep},{aHStep})) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .hwConcat aInIds _ aInDims aOutDims aAxis =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreHwConcat rel aInIds aInDims aOutDims aAxis)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR hwConcat node (axis={aAxis}) dims={repr aOutDims} aneInputs={aInIds}"
     else
       .ok cOutIds
 

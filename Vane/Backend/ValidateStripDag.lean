@@ -137,6 +137,8 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
   | .neMatmul .. => .error "strip DAG validator: neMatmul is not eligible for H-strip"
   | .matmulJoin .. => .error "strip DAG validator: matmulJoin is not eligible for H-strip"
   | .constAnchor .. => .error "strip DAG validator: constAnchor is not eligible for H-strip"
+  | .slice4D .. => .error "strip DAG validator: slice4D is not eligible for H-strip"
+  | .hwConcat .. => .error "strip DAG validator: hwConcat is not eligible for H-strip"
 
 /-- Check H-strip eligibility across all nodes in `desc.nodes` and collect their halo radii. -/
 def collectStripRadii (hFull wFull : Nat) (nodes : Array DagAneNode) : Except String (Array Nat) := do
@@ -377,6 +379,8 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
   | .neMatmul .. => .error s!"strip DAG validator (task {taskId}): neMatmul is not eligible for H-strip"
   | .matmulJoin .. => .error s!"strip DAG validator (task {taskId}): matmulJoin is not eligible for H-strip"
   | .constAnchor .. => .error s!"strip DAG validator (task {taskId}): constAnchor is not eligible for H-strip"
+  | .slice4D .. => .error s!"strip DAG validator (task {taskId}): slice4D is not eligible for H-strip"
+  | .hwConcat .. => .error s!"strip DAG validator (task {taskId}): hwConcat is not eligible for H-strip"
 
 /-- Validate one stripped `(nd, task)` step at global `taskId` and local node index `localIdx`,
     enforcing:

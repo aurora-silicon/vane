@@ -966,9 +966,48 @@ def buildMaterializeConstDagNodes (ancVid : ValueId) (cDims : TensorDims)
       else ([], v2, v2 + 1)
     ([convNd] ++ rs1Nodes ++ [trNd] ++ rs2Nodes, finalV, nid2)
 
+/-- Extract the `cw`-wide column slice starting at `w0` from `[cDims.c, cDims.h, cDims.w]`
+    row-major constant words, matching `LayoutSelect.materializeConst4D`. -/
+def extractConstWChunk (cDims : TensorDims) (words : Array UInt16) (w0 cw : Nat) : Array UInt16 :=
+  Array.ofFn (n := cDims.c * cDims.h * cw) fun i =>
+    let chIdx := i.val / cw
+    let wi := i.val % cw
+    words.getD (chIdx * cDims.w + w0 + wi) 0x0000
+
+/-- Recursively lower `rem` consecutive 128-wide W-chunks starting at chunk index `ci`
+    with fresh synthetic output `ValueId`s starting at `nextId`. -/
+def buildWideConstChunks (ancVid : ValueId) (cDims : TensorDims) (words : Array UInt16) :
+    Nat → Nat → ValueId → List DagAneNode × List ValueId × List TensorDims × ValueId
+  | _, 0, nextId => ([], [], [], nextId)
+  | ci, rem + 1, nextId =>
+    let w0 := ci * 128
+    let cw := min 128 (cDims.w - w0)
+    let chunkD : TensorDims := { cDims with w := cw }
+    let subWords := extractConstWChunk cDims words w0 cw
+    let (chunkNodes, cv, nid1) := buildMaterializeConstDagNodes ancVid chunkD subWords nextId
+    let (restNodes, restIds, restDims, nid2) :=
+      buildWideConstChunks ancVid cDims words (ci + 1) rem nid1
+    (chunkNodes ++ restNodes, cv :: restIds, chunkD :: restDims, nid2)
+
+/-- Pure functional lowering of any-width (`W ≥ 1`) 4D constant tensor materialization into the
+    exact `DagAneNode` sequence emitted by `Vane.Backend.LayoutSelect.materializeConst4D`
+    (single chunk when `cDims.w ≤ 128`, or `ceilDiv cDims.w 128` chunks joined by W-axis
+    `.hwConcat` when `cDims.w > 128`). -/
+def buildMaterializeConst4DDagNodes (ancVid : ValueId) (cDims : TensorDims)
+    (words : Array UInt16) (nextSynthId : ValueId) :
+    List DagAneNode × ValueId × ValueId :=
+  if cDims.w <= 128 then
+    buildMaterializeConstDagNodes ancVid cDims words nextSynthId
+  else
+    let numChunks := ceilDiv cDims.w 128
+    let (chunkNodes, chunkIds, chunkDims, nid1) :=
+      buildWideConstChunks ancVid cDims words 0 numChunks nextSynthId
+    let mv := nid1
+    (chunkNodes ++ [.hwConcat chunkIds mv chunkDims cDims 3], mv, nid1 + 1)
+
 /-- Extract `DagAneNode`s for a constant-operand `CoreOp.elemBinary` (`x op c` or `c op x`),
     covering both scalar/uniform PE-chain lowering (`add`, `sub`, `mul`, `div`) and cached
-    4D constant materialization (`W ≤ 128`, exact Q15.16 bias roundtrip). -/
+    4D constant materialization (any positive width `W ≥ 1`, exact Q15.16 bias roundtrip). -/
 def extractCoreConstBinary?
     (bop : ElemBinaryOp) (outId : ValueId) (outDims : TensorDims)
     (xId : ValueId) (xDims : TensorDims)
@@ -1027,7 +1066,7 @@ def extractCoreConstBinary?
               else none
         | _ => none
       | none =>
-        if cDims.w > 128 || !q15BiasRoundtripOk cWords then none
+        if !q15BiasRoundtripOk cWords then none
         else
           let (matNodes, matVid, mat', nid1) : List DagAneNode × ValueId × CoreMatState × ValueId :=
             match lookupMatConst mat.matCache cId cDims with
@@ -1039,7 +1078,7 @@ def extractCoreConstBinary?
                 | none =>
                   let av := nextSynthId
                   ([DagAneNode.constAnchor mat.in0Id av mat.in0Dims], av, some av, nextSynthId + 1)
-              let (chunkNodes, mv, nidC) := buildMaterializeConstDagNodes ancVid cDims cWords nid0
+              let (chunkNodes, mv, nidC) := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
               (ancNodes ++ chunkNodes, mv,
                { mat with anchor? := ancOpt, matCache := (cId, cDims, mv) :: mat.matCache }, nidC)
           let (lhsId, rhsId) := if constOnLeft then (matVid, xId) else (xId, matVid)
@@ -1303,10 +1342,21 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                 match lookupShape env inId with
                 | some inDims =>
                   match beg.toList, en.toList, st.toList with
-                  | [0, c0, 0, 0], [1, c1, h1, w1], [1, 1, 1, 1] =>
-                    if h1 == inDims.h && w1 == inDims.w && c0 < c1 && c1 <= inDims.c &&
-                       outDims.c == c1 - c0 && outDims.h == inDims.h && outDims.w == inDims.w then
-                      some ([.cSlice inId outId inDims outDims c0], (outId, outDims) :: env, cEnv, mat, nextSynthId)
+                  | [0, c0, h0, w0], [1, c1, h1, w1], [1, sC, sH, 1] =>
+                    if sC >= 1 && sH >= 1 && w0 % 32 == 0 &&
+                       c0 < c1 && c1 <= inDims.c &&
+                       h0 < h1 && h1 <= inDims.h &&
+                       w0 < w1 && w1 <= inDims.w &&
+                       outDims.c == ceilDiv (c1 - c0) sC &&
+                       outDims.h == ceilDiv (h1 - h0) sH &&
+                       outDims.w == w1 - w0 then
+                      let cStep := if outDims.c == 1 then 1 else sC
+                      let hStep := if outDims.h == 1 then 1 else sH
+                      if h0 == 0 && w0 == 0 && outDims.h == inDims.h && outDims.w == inDims.w &&
+                         cStep == 1 && hStep == 1 then
+                        some ([.cSlice inId outId inDims outDims c0], (outId, outDims) :: env, cEnv, mat, nextSynthId)
+                      else
+                        some ([.slice4D inId outId inDims outDims c0 h0 w0 cStep hStep], (outId, outDims) :: env, cEnv, mat, nextSynthId)
                     else none
                   | _, _, _ => none
                 | none => none
@@ -1318,6 +1368,17 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                   if inDims.all (fun d => d.h == outDims.h && d.w == outDims.w) &&
                      cConcatSumC inDims == outDims.c then
                     some ([.cConcat nd.inputs.toList outId inDims outDims], (outId, outDims) :: env, cEnv, mat, nextSynthId)
+                  else none
+                | none => none
+              else if (axis == 2 || axis == 3) && nd.inputs.size >= 2 then
+                match lookupShapeList env nd.inputs.toList with
+                | some inDims =>
+                  let compatOk :=
+                    if axis == 2 then inDims.all (fun d => d.c == outDims.c && d.w == outDims.w)
+                    else inDims.all (fun d => d.c == outDims.c && d.h == outDims.h) && wConcatPrefixAligned 0 inDims
+                  let sumOk := hwConcatSumAxis axis inDims == (if axis == 2 then outDims.h else outDims.w)
+                  if compatOk && sumOk then
+                    some ([.hwConcat nd.inputs.toList outId inDims outDims axis], (outId, outDims) :: env, cEnv, mat, nextSynthId)
                   else none
                 | none => none
               else none

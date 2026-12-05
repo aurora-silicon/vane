@@ -1131,8 +1131,42 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (classifyTask task == .neView)
       s!"DAG validator (task {taskId}): expected NE view task for constAnchor"
     validateDagNeViewCopy info out0 ws { c := 1, h := 1, w := 1 } srcReg taskId
-  | .cSlice .. | .cConcat .. | .matmulJoin .. =>
-    .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat/matmulJoin handled directly in validateDagSteps"
+  | .slice4D inId _ inDims outDims c0 h0 w0 cStep hStep =>
+    let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): slice4D input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): slice4D input value {inId} dims mismatch"
+    guardOk srcNorm
+      s!"DAG validator (task {taskId}): slice4D requires neNorm-normalized input {inId}"
+    guardOk (srcReg.port.layout == .chw)
+      s!"DAG validator (task {taskId}): slice4D source must have CHW layout"
+    guardOk (match srcReg.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): slice4D source cannot be L2-resident"
+    let canonSrc : Machine.MemRegion := {
+      target := srcReg.target
+      port := {
+        layout := .chw
+        base := srcReg.port.base
+        chanStride := surfPlane inDims
+        rowStride := surfRow inDims
+      }
+    }
+    guardOk (memRegionEquiv inDims srcReg canonSrc)
+      s!"DAG validator (task {taskId}): slice4D source strides do not match packed CHW layout"
+    guardOk (classifyTask task == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for slice4D"
+    let sliceSrcReg : Machine.MemRegion := {
+      target := srcReg.target
+      port := {
+        layout := .chw
+        base := srcReg.port.base + c0 * surfPlane inDims + h0 * surfRow inDims + 2 * w0
+        chanStride := cStep * surfPlane inDims
+        rowStride := hStep * surfRow inDims
+      }
+    }
+    validateDagNeViewCopy info out0 ws outDims sliceSrcReg taskId
+  | .cSlice .. | .cConcat .. | .hwConcat .. | .matmulJoin .. =>
+    .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat/hwConcat/matmulJoin handled directly in validateDagSteps"
 
 /-- Validate one single-task `(nd, task)` step at `(nodeIdx, taskId)`, enforcing disjointness of
     both the result region and all DMA L2 staging ranges against all currently live values before
@@ -1309,6 +1343,89 @@ def validateDagMatCConcat (info : HwxInfo) (out0 : ValidatedSurface)
     pure (parentReg, nextTaskId, restTasks)
   | _, _, _ =>
     .error s!"DAG validator (task {taskId}): materialized cConcat requires >= 2 inputs and matching tasks"
+
+/-- Validate the remaining `.neView` copy tasks of a materialized H/W-axis `hwConcat`
+    starting at `(taskId, axOff)`. -/
+def validateDagMatHwConcatRest (info : HwxInfo) (out0 : ValidatedSurface)
+    (loc : LiveLocMap) (outDims : TensorDims) (axis : Nat)
+    (dstTgt : Machine.MemTarget) (dstBase : Nat) :
+    Nat → Nat → List ValueId → List TensorDims → List DecodedTask →
+    Except String (Nat × List DecodedTask)
+  | taskId, _, [], [], tasks => .ok (taskId, tasks)
+  | taskId, axOff, v :: vs, d :: ds, task :: tasks => do
+    let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc v)
+      s!"DAG validator (task {taskId}): hwConcat input value {v} is not live"
+    guardOk (decide (srcD = d))
+      s!"DAG validator (task {taskId}): hwConcat input value {v} dims mismatch"
+    guardOk srcNorm
+      s!"DAG validator (task {taskId}): hwConcat requires neNorm-normalized input {v}"
+    guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
+      s!"DAG validator (task {taskId}): duplicate register write"
+    guardOk (classifyTask task == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for hwConcat"
+    let (dst, stages) ← validateDagNeViewCopy info out0 task.writes d srcReg taskId
+    let expSubDst : Machine.MemRegion := {
+      target := dstTgt
+      port := {
+        layout := .chw
+        base := dstBase + (if axis == 2 then axOff * surfRow outDims else 2 * axOff)
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d dst expSubDst)
+      s!"DAG validator (task {taskId}): hwConcat slice destination mismatch"
+    checkDisjointAll dst d taskId loc
+    checkStageDisjointAll stages taskId loc
+    let step := if axis == 2 then d.h else d.w
+    validateDagMatHwConcatRest info out0 loc outDims axis dstTgt dstBase
+      (taskId + 1) (axOff + step) vs ds tasks
+  | taskId, _, _, _, _ =>
+    .error s!"DAG validator (task {taskId}): hwConcat task count mismatch"
+
+/-- Validate a materialized H/W-axis `hwConcat` (`inIds.length` consecutive `.neView` copy tasks),
+    returning `(dstParentReg, nextTaskId, remainingTasks)`. -/
+def validateDagMatHwConcat (info : HwxInfo) (out0 : ValidatedSurface)
+    (loc : LiveLocMap) (inIds : List ValueId) (inDims : List TensorDims) (outDims : TensorDims)
+    (axis taskId : Nat) (tasks : List DecodedTask) :
+    Except String (Machine.MemRegion × Nat × List DecodedTask) := do
+  match inIds, inDims, tasks with
+  | v0 :: vs, d0 :: ds, task0 :: tasks0 =>
+    let (srcReg0, srcD0, srcNorm0) ← requireSome (lookupLoc loc v0)
+      s!"DAG validator (task {taskId}): hwConcat input value {v0} is not live"
+    guardOk (decide (srcD0 = d0))
+      s!"DAG validator (task {taskId}): hwConcat first input dims mismatch"
+    guardOk srcNorm0
+      s!"DAG validator (task {taskId}): hwConcat requires neNorm-normalized input {v0}"
+    guardOk (decide (task0.writes.map (·.byteAddr)).toList.Nodup)
+      s!"DAG validator (task {taskId}): duplicate register write"
+    guardOk (classifyTask task0 == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for hwConcat"
+    let (dst0, stages0) ← validateDagNeViewCopy info out0 task0.writes d0 srcReg0 taskId
+    guardOk (dst0.port.layout == .chw)
+      s!"DAG validator (task {taskId}): hwConcat destination must have CHW layout"
+    guardOk (match dst0.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): hwConcat destination cannot be L2-resident"
+    let parentReg : Machine.MemRegion := {
+      target := dst0.target
+      port := {
+        layout := .chw
+        base := dst0.port.base
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d0 dst0 parentReg)
+      s!"DAG validator (task {taskId}): hwConcat first slice destination mismatch"
+    checkDisjointAll parentReg outDims taskId loc
+    checkDisjointAll dst0 d0 taskId loc
+    checkStageDisjointAll stages0 taskId loc
+    let step0 := if axis == 2 then d0.h else d0.w
+    let (nextTaskId, restTasks) ← validateDagMatHwConcatRest info out0 loc outDims axis
+      dst0.target dst0.port.base (taskId + 1) step0 vs ds tasks0
+    pure (parentReg, nextTaskId, restTasks)
+  | _, _, _ =>
+    .error s!"DAG validator (task {taskId}): hwConcat requires >= 2 inputs and matching tasks"
 
 /-- Collect `k ≥ 2` consecutive dense `.neConv` tasks contiguously partitioning `[0, outDims.c)`
     with exact weight and bias slices, checking each slice's destination and DMA L2 staging ranges
@@ -1638,6 +1755,16 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
         validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
           (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
           (forbidOutputSurf := forbidOutputSurf)
+    | .hwConcat inIds outId inDims outDims axis => do
+      let (parentReg, nextTaskId, restTasks) ←
+        validateDagMatHwConcat info out0 loc inIds inDims outDims axis taskId tasks
+      if forbidOutputSurf then
+        guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
+          s!"DAG validator (task {taskId}): hwConcat output surface destination forbidden in this context"
+      let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+      validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+        (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
+        (forbidOutputSurf := forbidOutputSurf)
     | .neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act =>
       match tasks with
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
@@ -1751,7 +1878,7 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     let tasks ← decodeTaskStream info.target text
     guardOk (tasks.size >= 1) "DAG validator: program has no tasks"
     let hasVarTaskNode := desc.nodes.any fun nd =>
-      match nd with | .cSlice .. | .cConcat .. | .neConv .. | .matmulJoin .. => true | _ => false
+      match nd with | .cSlice .. | .cConcat .. | .hwConcat .. | .neConv .. | .matmulJoin .. => true | _ => false
     if !hasVarTaskNode then
       guardOk (tasks.size == desc.nodes.size)
         s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"

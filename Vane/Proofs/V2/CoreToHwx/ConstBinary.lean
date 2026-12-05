@@ -26,6 +26,7 @@ namespace Vane.Proofs.V2
 open Vane.Float16
 open Vane.Pe
 open Vane.Lut
+open Vane.Tiling
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.ValidateCoreToAne
@@ -1198,6 +1199,239 @@ theorem buildMaterializeConstDagNodes_satisfies
             _ = tPost.data _ := by congr 1; exact Fin.ext hIdxP.symm
         · cases hRs2
 
+private theorem extractConstWChunk_size (cDims : TensorDims) (words : Array UInt16) (w0 cw : Nat) :
+    (extractConstWChunk cDims words w0 cw).size = cDims.c * (cDims.h * cw) := by
+  unfold extractConstWChunk
+  simp [Nat.mul_assoc]
+
+private theorem extractConstWChunk_getD {cDims : TensorDims} {words : Array UInt16}
+    {w0 cw : Nat} (ch : Fin cDims.c) (r : Fin cDims.h) (col : Fin cw) :
+    (extractConstWChunk cDims words w0 cw).getD
+        (flatIdx4D { cDims with w := cw } ch.val r.val col.val) 0x0000 =
+      words.getD (flatIdx4D cDims ch.val r.val (w0 + col.val)) 0x0000 := by
+  have hcwPos : 0 < cw := Nat.lt_of_le_of_lt (Nat.zero_le _) col.isLt
+  have hFlatEq : flatIdx4D { cDims with w := cw } ch.val r.val col.val =
+      (ch.val * cDims.h + r.val) * cw + col.val := by
+    unfold flatIdx4D; dsimp only; rw [Nat.add_mul, Nat.mul_assoc]
+  have hlt : flatIdx4D { cDims with w := cw } ch.val r.val col.val < cDims.c * cDims.h * cw := by
+    have h1 := flatIdx4D_lt { cDims with w := cw } ch r col
+    rw [shapeProd_dimsToShape4D] at h1
+    dsimp only at h1
+    rwa [Nat.mul_assoc]
+  have hDiv : flatIdx4D { cDims with w := cw } ch.val r.val col.val / cw = ch.val * cDims.h + r.val := by
+    rw [hFlatEq, Nat.add_comm, Nat.add_mul_div_right _ _ hcwPos, Nat.div_eq_of_lt col.isLt, Nat.zero_add]
+  have hMod : flatIdx4D { cDims with w := cw } ch.val r.val col.val % cw = col.val := by
+    rw [hFlatEq, Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt col.isLt]
+  have hIdxEq : (ch.val * cDims.h + r.val) * cDims.w + w0 + col.val =
+      flatIdx4D cDims ch.val r.val (w0 + col.val) := by
+    unfold flatIdx4D; rw [Nat.add_mul, Nat.mul_assoc]; omega
+  rw [Array.getD_eq_getD_getElem?]
+  unfold extractConstWChunk
+  rw [Array.getElem?_ofFn, dite_eq_left_of_eq_true (eq_true hlt), Option.getD_some, hDiv, hMod]
+  dsimp only
+  rw [hIdxEq]
+
+private theorem q15BiasRoundtripOk_extractConstWChunk {cDims : TensorDims} {words : Array UInt16}
+    {w0 cw : Nat} (hcwPos : 0 < cw) (hBound : w0 + cw ≤ cDims.w)
+    (hSz : words.size = cDims.c * (cDims.h * cDims.w))
+    (hQ15 : q15BiasRoundtripOk words = true) :
+    q15BiasRoundtripOk (extractConstWChunk cDims words w0 cw) = true := by
+  unfold q15BiasRoundtripOk
+  rw [Array.all_eq_true]
+  intro i hi
+  have hi' : i < cDims.c * cDims.h * cw := by simpa [extractConstWChunk] using hi
+  have hChLt : i / cw < cDims.c * cDims.h := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+  have hWiLt : i % cw < cw := Nat.mod_lt _ hcwPos
+  have hSrcLt : (i / cw) * cDims.w + w0 + i % cw < words.size := by
+    rw [hSz, ← Nat.mul_assoc]
+    have h1 : (i / cw + 1) * cDims.w ≤ (cDims.c * cDims.h) * cDims.w := Nat.mul_le_mul_right _ hChLt
+    rw [Nat.add_mul, Nat.one_mul] at h1
+    omega
+  simp only [extractConstWChunk, Array.getElem_ofFn, beq_iff_eq]
+  exact q15BiasRoundtripOk_getD hQ15 hSrcLt
+
+private theorem ceilDiv128_lt {w ci : Nat} (h : ci < ceilDiv w 128) : ci * 128 < w := by
+  unfold ceilDiv at h
+  simp only [show ((128 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte] at h
+  have h1 : (ci + 1) * 128 ≤ (w + 128 - 1) / 128 * 128 := Nat.mul_le_mul_right 128 h
+  have hdm := Nat.div_add_mod (w + 128 - 1) 128
+  rw [Nat.mul_comm 128] at hdm
+  rw [Nat.add_mul, Nat.one_mul] at h1
+  omega
+
+private theorem ceilDiv128_ge (w : Nat) : w ≤ ceilDiv w 128 * 128 := by
+  unfold ceilDiv
+  simp only [show ((128 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+  have hdm := Nat.div_add_mod (w + 128 - 1) 128
+  have hmod : (w + 128 - 1) % 128 < 128 := Nat.mod_lt _ (by omega)
+  rw [Nat.mul_comm 128] at hdm
+  omega
+
+private theorem buildWideConstChunks_satisfies
+    {synthBase : ValueId} {ancVid : ValueId}
+    {cDims : TensorDims} {words : Array UInt16}
+    (hAncLo : synthBase ≤ ancVid)
+    (hPos : 0 < cDims.c ∧ 0 < cDims.h ∧ 0 < cDims.w)
+    (hSz : words.size = cDims.c * (cDims.h * cDims.w))
+    (hQ15 : q15BiasRoundtripOk words = true) :
+    ∀ (rem ci : Nat) (nid0 : ValueId) (cEnvExt : Env UInt16),
+      synthBase ≤ nid0 →
+      ancVid < nid0 →
+      (∃ tAnc, cEnvExt ancVid = some tAnc ∧ tAnc.shape = [1, 1, 1, 1]) →
+      ci + rem = ceilDiv cDims.w 128 →
+      let (nodes, ids, dims, nid1) := buildWideConstChunks ancVid cDims words ci rem nid0
+      ∃ (cEnvExt' : Env UInt16) (ts : List ((d : TensorDims) × Tensor UInt16 d)),
+        nid0 ≤ nid1 ∧
+        (∀ v < nid0, cEnvExt' v = cEnvExt v) ∧
+        CoreConcatInputs cEnvExt' ids dims ts ∧
+        (∀ v ∈ ids, synthBase ≤ v ∧ v < nid1) ∧
+        (∀ (ch : Fin cDims.c) (r : Fin cDims.h) (col : Fin cDims.w),
+          ci * 128 ≤ col.val →
+          evalHwConcatPixel 3 cDims ts ch r col (col.val - ci * 128) =
+            words.getD (flatIdx4D cDims ch.val r.val col.val) 0x0000) ∧
+        (∀ cn ∈ nodes,
+          CoreNodeSatisfied cEnvExt' cn ∧
+          synthBase ≤ cn.outId ∧ cn.outId < nid1 ∧
+          ∀ v ∈ cn.inIds, synthBase ≤ v ∧ v < nid1)
+  | 0, ci, nid0, cEnvExt, _, _, _, hSum => by
+    have hGe : cDims.w ≤ ci * 128 := by
+      have : ci = ceilDiv cDims.w 128 := by omega
+      rw [this]; exact ceilDiv128_ge cDims.w
+    exact ⟨cEnvExt, [], Nat.le_refl _, fun _ _ => rfl, trivial, (fun _ hm => by cases hm),
+      (fun _ _ col hcol => by omega), (fun _ hm => by cases hm)⟩
+  | rem + 1, ci, nid0, cEnvExt, hBaseLe, hAncLt, hAncEnv, hSum => by
+    unfold buildWideConstChunks
+    dsimp only
+    let w0 := ci * 128
+    let cw := min 128 (cDims.w - w0)
+    let chunkD : TensorDims := { cDims with w := cw }
+    let subWords := extractConstWChunk cDims words w0 cw
+    have hw0Lt : w0 < cDims.w := ceilDiv128_lt (by omega)
+    have hcwPos : 0 < cw := by dsimp only [cw]; omega
+    have hBound : w0 + cw ≤ cDims.w := by dsimp only [cw]; omega
+    have hSubSz : subWords.size = chunkD.c * (chunkD.h * chunkD.w) := extractConstWChunk_size cDims words w0 cw
+    have hSubQ15 : q15BiasRoundtripOk subWords = true :=
+      q15BiasRoundtripOk_extractConstWChunk hcwPos hBound hSz hQ15
+    have hCh := buildMaterializeConstDagNodes_satisfies (synthBase := synthBase) (nid0 := nid0)
+      (ancVid := ancVid) (cDims := chunkD) (words := subWords) (cEnvExt := cEnvExt)
+      hBaseLe hAncLo hAncLt hAncEnv ⟨hPos.1, hPos.2.1, hcwPos⟩ hSubSz hSubQ15
+    rcases hCh with ⟨cEnv1, hNid1Ge, hCvLo, hCvLt, hAgree1, ⟨tCh, hChSh, hChEnv, hChData⟩, hChNodes⟩
+    let chRes := buildMaterializeConstDagNodes ancVid chunkD subWords nid0
+    let chunkNodes := chRes.1
+    let cv := chRes.2.1
+    let nid1 := chRes.2.2
+    have hAncEnv1 : ∃ tAnc, cEnv1 ancVid = some tAnc ∧ tAnc.shape = [1, 1, 1, 1] := by
+      rcases hAncEnv with ⟨tAnc, h1, h2⟩
+      exact ⟨tAnc, by rw [hAgree1 ancVid hAncLt]; exact h1, h2⟩
+    have hRest := buildWideConstChunks_satisfies hAncLo hPos hSz hQ15 rem (ci + 1) nid1 cEnv1
+      (Nat.le_trans hBaseLe hNid1Ge) (Nat.lt_of_lt_of_le hAncLt hNid1Ge) hAncEnv1 (by omega)
+    rcases hRest with ⟨cEnv2, tsRest, hNid2Ge, hAgree2, hCciRest, hIdsRest, hPixRest, hRestNodes⟩
+    have hAgree12 : ∀ v < nid0, cEnv2 v = cEnvExt v := fun v hv =>
+      (hAgree2 v (Nat.lt_of_lt_of_le hv hNid1Ge)).trans (hAgree1 v hv)
+    refine ⟨cEnv2, ⟨chunkD, tensorValToTensor chunkD tCh hChSh⟩ :: tsRest,
+      Nat.le_trans hNid1Ge hNid2Ge, hAgree12,
+      ⟨rfl, ⟨tCh, hChSh, (hAgree2 cv hCvLt).trans hChEnv, fun _ _ _ => rfl⟩, hCciRest⟩,
+      ?_, ?_, ?_⟩
+    · intro v hv
+      rcases List.mem_cons.mp hv with rfl | hv'
+      · exact ⟨hCvLo, Nat.lt_of_lt_of_le hCvLt hNid2Ge⟩
+      · exact hIdsRest v hv'
+    · intro ch r col hColGe
+      unfold evalHwConcatPixel
+      simp only [show ((3 : Nat) = 2) = False by decide, ↓reduceIte]
+      by_cases hlt : col.val - ci * 128 < cw
+      · have hc : col.val - ci * 128 < chunkD.w ∧ chunkD.c = cDims.c ∧ chunkD.h = cDims.h := ⟨hlt, rfl, rfl⟩
+        rw [dite_eq_left_of_eq_true (eq_true hc)]
+        rw [hChData ch r ⟨col.val - ci * 128, hlt⟩, extractConstWChunk_getD]
+        have hAddSub : w0 + (col.val - ci * 128) = col.val := by dsimp only [w0]; omega
+        rw [hAddSub]
+      · have hc : ¬(col.val - ci * 128 < chunkD.w ∧ chunkD.c = cDims.c ∧ chunkD.h = cDims.h) := fun h => hlt h.1
+        rw [dite_eq_right_of_eq_false (eq_false hc)]
+        have hCw128 : cw = 128 := by dsimp only [cw, w0] at hlt ⊢; omega
+        have hColNext : (ci + 1) * 128 ≤ col.val := by rw [Nat.add_mul, Nat.one_mul]; omega
+        have hSubEq : col.val - ci * 128 - chunkD.w = col.val - (ci + 1) * 128 := by
+          change col.val - ci * 128 - cw = _; rw [hCw128, Nat.add_mul, Nat.one_mul]; omega
+        rw [hSubEq]
+        exact hPixRest ch r col hColNext
+    · intro cn hcn
+      rcases List.mem_append.mp hcn with h1 | h2
+      · obtain ⟨hSat1, hOutLo1, hOutLt1, hIn1⟩ := hChNodes cn h1
+        exact ⟨coreNodeSatisfied_of_agree hSat1 (hAgree2 cn.outId hOutLt1)
+            (fun v hv => hAgree2 v (hIn1 v hv).2),
+          hOutLo1, Nat.lt_of_lt_of_le hOutLt1 hNid2Ge,
+          fun v hv => ⟨(hIn1 v hv).1, Nat.lt_of_lt_of_le (hIn1 v hv).2 hNid2Ge⟩⟩
+      · exact hRestNodes cn h2
+
+/-- Pure soundness of `buildMaterializeConst4DDagNodes` for ANY positive width `cDims.w ≥ 1`
+    (single chunk for `W ≤ 128`, or `ceilDiv W 128` chunks + W-axis `.hwConcat` for `W > 128`). -/
+theorem buildMaterializeConst4DDagNodes_satisfies
+    {synthBase nid0 : ValueId} {ancVid : ValueId}
+    {cDims : TensorDims} {words : Array UInt16} {cEnvExt : Env UInt16}
+    (hBaseLe : synthBase ≤ nid0)
+    (hAncLo : synthBase ≤ ancVid) (hAncLt : ancVid < nid0)
+    (hAncEnv : ∃ tAnc, cEnvExt ancVid = some tAnc ∧ tAnc.shape = [1, 1, 1, 1])
+    (hPos : 0 < cDims.c ∧ 0 < cDims.h ∧ 0 < cDims.w)
+    (hSz : words.size = cDims.c * (cDims.h * cDims.w))
+    (hQ15 : q15BiasRoundtripOk words = true) :
+    let (nodes, matVid, nid1) := buildMaterializeConst4DDagNodes ancVid cDims words nid0
+    ∃ cEnvExt' : Env UInt16,
+      nid0 ≤ nid1 ∧
+      synthBase ≤ matVid ∧ matVid < nid1 ∧
+      (∀ v < nid0, cEnvExt' v = cEnvExt v) ∧
+      (∃ (tMat : TensorVal UInt16) (hsh : tMat.shape = [1, cDims.c, cDims.h, cDims.w]),
+        cEnvExt' matVid = some tMat ∧
+        ∀ (ch : Fin cDims.c) (r : Fin cDims.h) (col : Fin cDims.w),
+          tensorValToTensor cDims tMat hsh ch r col =
+            words.getD (flatIdx4D cDims ch.val r.val col.val) 0x0000) ∧
+      (∀ cn ∈ nodes,
+        CoreNodeSatisfied cEnvExt' cn ∧
+        synthBase ≤ cn.outId ∧ cn.outId < nid1 ∧
+        ∀ v ∈ cn.inIds, synthBase ≤ v ∧ v < nid1) := by
+  unfold buildMaterializeConst4DDagNodes
+  by_cases hLe : cDims.w ≤ 128
+  · simp only [hLe, ↓reduceIte]
+    exact buildMaterializeConstDagNodes_satisfies hBaseLe hAncLo hAncLt hAncEnv hPos hSz hQ15
+  · simp only [hLe, ↓reduceIte]
+    have hChunks := buildWideConstChunks_satisfies hAncLo hPos hSz hQ15
+      (ceilDiv cDims.w 128) 0 nid0 cEnvExt hBaseLe hAncLt hAncEnv (by omega)
+    rcases hChunks with ⟨cEnv1, ts, hNid1Ge, hAgree1, hCci, hIds, hPix, hChNodes⟩
+    let res := buildWideConstChunks ancVid cDims words 0 (ceilDiv cDims.w 128) nid0
+    let chunkNodes := res.1
+    let chunkIds := res.2.1
+    let chunkDims := res.2.2.1
+    let nid1 := res.2.2.2
+    let tMat : TensorVal UInt16 := tensorToTensorVal cDims
+      (fun ch r col => words.getD (flatIdx4D cDims ch.val r.val col.val) 0x0000)
+    have hTMatSh : tMat.shape = [1, cDims.c, cDims.h, cDims.w] := rfl
+    let cEnv2 := Env.set cEnv1 nid1 tMat
+    have hAgree2 : ∀ v < nid1, cEnv2 v = cEnv1 v := fun v hv => by
+      unfold cEnv2 Env.set; simp [beq_false_of_ne (Nat.ne_of_lt hv)]
+    refine ⟨cEnv2, Nat.le_trans hNid1Ge (Nat.le_succ _), Nat.le_trans hBaseLe hNid1Ge, Nat.lt_succ_self _,
+      fun v hv => (hAgree2 v (Nat.lt_of_lt_of_le hv hNid1Ge)).trans (hAgree1 v hv),
+      ⟨tMat, hTMatSh, by simp [cEnv2, Env.set, nid1, res], fun ch r col => by
+        exact tensorToTensorVal_data_flatIdx4D cDims _ ch r col⟩,
+      ?_⟩
+    intro cn hcn
+    rcases List.mem_append.mp hcn with h1 | h2
+    · obtain ⟨hSat1, hOutLo1, hOutLt1, hIn1⟩ := hChNodes cn h1
+      exact ⟨coreNodeSatisfied_of_agree hSat1 (hAgree2 cn.outId hOutLt1)
+          (fun v hv => hAgree2 v (hIn1 v hv).2),
+        hOutLo1, Nat.lt_succ_of_lt hOutLt1,
+        fun v hv => ⟨(hIn1 v hv).1, Nat.lt_succ_of_lt (hIn1 v hv).2⟩⟩
+    · simp only [List.mem_singleton] at h2; subst h2
+      refine ⟨?_, Nat.le_trans hBaseLe hNid1Ge, Nat.lt_succ_self _,
+        fun v hv => ⟨(hIds v hv).1, Nat.lt_succ_of_lt (hIds v hv).2⟩⟩
+      refine ⟨tMat, hTMatSh, ts, by simp [cEnv2, Env.set, nid1, res],
+        coreConcatInputs_of_agree hCci (fun v hv => hAgree2 v (hIds v hv).2),
+        fun ch r col => ?_⟩
+      simp only [show ((3 : Nat) == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+      have hVal : tensorValToTensor cDims tMat hTMatSh ch r col =
+          words.getD (flatIdx4D cDims ch.val r.val col.val) 0x0000 :=
+        tensorToTensorVal_data_flatIdx4D cDims _ ch r col
+      rw [hVal]
+      have hP := hPix ch r col (by omega)
+      simpa using hP.symm
+
 -- ============================================================================
 -- 5. Step Soundness for Constant-Operand `CoreOp.elemBinary` (`extractCoreConstBinary_step`)
 -- ============================================================================
@@ -1620,15 +1854,14 @@ theorem extractCoreConstBinary_step
               · simp [hRtB] at hExt
         | max | min => cases hExt
       | none =>
-        -- Materialized 4D constant path (`cDims.w ≤ 128`, `q15BiasRoundtripOk cWords = true`)
+        -- Materialized 4D constant path (any positive width `cDims.w ≥ 1`, `q15BiasRoundtripOk cWords = true`)
         simp only [hUnif] at hExt
-        by_cases hMatBad : (cDims.w > 128 || !q15BiasRoundtripOk cWords) = true
+        by_cases hMatBad : (!q15BiasRoundtripOk cWords) = true
         · simp only [hMatBad, ↓reduceIte] at hExt; cases hExt
         · simp only [hMatBad, Bool.false_eq_true, ↓reduceIte] at hExt
-          simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', not_or] at hMatBad
           have hQ15 : q15BiasRoundtripOk cWords = true := by
             cases hq : q15BiasRoundtripOk cWords
-            · exact absurd hq hMatBad.2
+            · simp [hq] at hMatBad
             · rfl
           -- Materialize or look up cached constant tensor
           have hMatStep :
@@ -1642,7 +1875,7 @@ theorem extractCoreConstBinary_step
                     | none =>
                       let av := nextSynthId
                       ([DagAneNode.constAnchor mat.in0Id av mat.in0Dims], av, some av, nextSynthId + 1)
-                  let (chunkNodes, mv, nidC) := buildMaterializeConstDagNodes ancVid cDims cWords nid0
+                  let (chunkNodes, mv, nidC) := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
                   (ancNodes ++ chunkNodes, mv,
                    { mat with anchor? := ancOpt, matCache := (cId, cDims, mv) :: mat.matCache }, nidC)
               ∃ cEnvMat : Env UInt16,
@@ -1727,13 +1960,13 @@ theorem extractCoreConstBinary_step
               let ancVid := ancTuple.2.1
               let ancOpt := (ancTuple.2).2.1
               let nid0 := (ancTuple.2).2.2
-              have hChunk := buildMaterializeConstDagNodes_satisfies (synthBase := synthBase) (nid0 := nid0)
+              have hChunk := buildMaterializeConst4DDagNodes_satisfies (synthBase := synthBase) (nid0 := nid0)
                 (ancVid := ancVid) (cDims := cDims) (words := cWords) (cEnvExt := cEnvAnc)
                 (Nat.le_trans hBaseLe hNid0Ge) hAncLo hAncLt hAncEnv hCPos hCWordsSz hQ15
               rcases hChunk with ⟨cEnvMat, hNidCGe, hMvLo, hMvLt, hChunkAgree, hMvVal, hChunkNodes⟩
               have hMatAgree : ∀ v < nextSynthId, cEnvMat v = cEnvExt v := fun v hv =>
                 (hChunkAgree v (Nat.lt_of_lt_of_le hv hNid0Ge)).trans (hAncAgree v hv)
-              let chunkRes := buildMaterializeConstDagNodes ancVid cDims cWords nid0
+              let chunkRes := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
               have hMatValid1 : CoreMatStateValid synthBase (chunkRes.2).2
                   sEnv constEnv cEnvMat
                   { in0Id := mat.in0Id, in0Dims := mat.in0Dims, anchor? := ancOpt,
@@ -1778,7 +2011,7 @@ theorem extractCoreConstBinary_step
                 | none =>
                   let av := nextSynthId
                   ([DagAneNode.constAnchor mat.in0Id av mat.in0Dims], av, some av, nextSynthId + 1)
-              let (chunkNodes, mv, nidC) := buildMaterializeConstDagNodes ancVid cDims cWords nid0
+              let (chunkNodes, mv, nidC) := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
               (ancNodes ++ chunkNodes, mv,
                { mat with anchor? := ancOpt, matCache := (cId, cDims, mv) :: mat.matCache }, nidC)
           let matNodes := matTuple.1

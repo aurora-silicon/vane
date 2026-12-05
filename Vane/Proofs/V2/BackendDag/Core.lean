@@ -1456,7 +1456,18 @@ theorem writeRegion_preserves_disjoint (buf : Surface UInt16)
       dst.port.inWrittenRow d.c d.h d.w (dst.port.extent d.c d.h d.w) b = false →
       y'.getD (b / 2) none = y.getD (b / 2) none
 
-theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
+/-- Cell-level preservation of a non-L2 target buffer (`dst.target ≠ .l2`) outside the cells
+    written by `(dst, d)`. -/
+@[expose] def TargetBufPreservedOutside (dst : MemRegion) (d : TensorDims)
+    (st st' : ProgState) : Prop :=
+  ∀ buf buf', st.readBuf dst.target = .ok buf → st'.readBuf dst.target = .ok buf' →
+    dst.target ≠ .l2 →
+    ∀ b, b % 2 = 0 →
+      dst.port.coordOf d.c d.h d.w b = none →
+      dst.port.inWrittenRow d.c d.h d.w (dst.port.extent d.c d.h d.w) b = false →
+      buf'.getD (b / 2) none = buf.getD (b / 2) none
+
+theorem writeBuf_step_exact {st : ProgState} {out0 : ValidatedSurface}
     (hOuts : ∃ y, st.outputs = #[(out0, y)])
     {dst : MemRegion} {d : TensorDims}
     (hDstV : RegionValid dst d)
@@ -1468,6 +1479,7 @@ theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dst d t ∧
       OutputsPreservedOutside out0 dst d st st' ∧
+      TargetBufPreservedOutside dst d st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dst d liveReg liveD = true → RegionMatches st' liveReg liveD liveT) := by
   rcases hOuts with ⟨y0, hy0⟩
@@ -1485,7 +1497,14 @@ theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
         have hy1' : y0 = y1 := by simpa using hy1
         have hy2' : y' = y2 := by simpa [st'] using hy2
         rw [← hy1', ← hy2']
-        exact read_writeRegion_outside_cell y0 hbEv hCoord hRow val⟩, ?_⟩
+        exact read_writeRegion_outside_cell y0 hbEv hCoord hRow val⟩,
+      (fun buf buf' hRd hRd' _ b hbEv hCoord hRow => by
+        simp only [ProgState.readBuf, ht, hy0, beq_self_eq_true, Array.find?_singleton, ↓reduceIte,
+          Except.ok.injEq] at hRd
+        simp only [ProgState.readBuf, ht, st', beq_self_eq_true, Array.find?_singleton, ↓reduceIte,
+          Except.ok.injEq] at hRd'
+        subst hRd; subst hRd'
+        exact read_writeRegion_outside_cell y0 hbEv hCoord hRow val), ?_⟩
     intro liveReg liveD liveT hLiveV ⟨buf, hRead, hMatch⟩ hDisj
     cases hlt : liveReg.target with
     | inputSurf _ _ | l2 | scratch _ =>
@@ -1511,7 +1530,8 @@ theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
         have : y1 = y2 := by
           have hEq : #[(out0, y1)] = #[(out0, y2)] := hy1.symm.trans hy2
           simpa using hEq
-        subst this; rfl⟩, ?_⟩
+        subst this; rfl⟩,
+      (fun _ _ _ _ hNotL2 => absurd ht hNotL2), ?_⟩
     intro liveReg liveD liveT hLiveV ⟨buf, hRead, hMatch⟩ hDisj
     cases hlt : liveReg.target with
     | inputSurf _ _ | outputSurf _ _ | scratch _ =>
@@ -1533,7 +1553,12 @@ theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
         have : y1 = y2 := by
           have hEq : #[(out0, y1)] = #[(out0, y2)] := hy1.symm.trans hy2
           simpa using hEq
-        subst this; rfl⟩, ?_⟩
+        subst this; rfl⟩,
+      (fun buf buf' hRd hRd' _ b hbEv hCoord hRow => by
+        simp only [ProgState.readBuf, ht, Except.ok.injEq] at hRd
+        simp only [ProgState.readBuf, ht, st', Except.ok.injEq] at hRd'
+        subst hRd; subst hRd'
+        exact read_writeRegion_outside_cell st.scratch hbEv hCoord hRow val), ?_⟩
     intro liveReg liveD liveT hLiveV ⟨buf, hRead, hMatch⟩ hDisj
     cases hlt : liveReg.target with
     | inputSurf _ _ | outputSurf _ _ | l2 =>
@@ -1545,6 +1570,24 @@ theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
         Bool.or_eq_true, decide_eq_true_eq] at hDisj
       exact ⟨sc', by simp [ProgState.readBuf, hlt, st'],
         fun ch r col => writeRegion_preserves_disjoint st.scratch hDstV hLiveV hDisj hMatch val ch r col⟩
+
+theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
+    (hOuts : ∃ y, st.outputs = #[(out0, y)])
+    {dst : MemRegion} {d : TensorDims}
+    (hDstV : RegionValid dst d)
+    (hNotIn : ∀ a sp, dst.target ≠ .inputSurf a sp)
+    (hOutMatch : (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true) = true)
+    (t : Tensor UInt16 d) (val : Nat → Nat → Nat → Option UInt16)
+    (hVal : ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w), val ch.val r.val col.val = some (t ch r col)) :
+    ∃ st', st.writeBuf dst.target dst.port d.c d.h d.w val = .ok st' ∧
+      (∃ y', st'.outputs = #[(out0, y')]) ∧
+      RegionMatches st' dst d t ∧
+      OutputsPreservedOutside out0 dst d st st' ∧
+      (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
+        regionDisjointFromWrite dst d liveReg liveD = true → RegionMatches st' liveReg liveD liveT) := by
+  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, _, hFrame⟩ :=
+    writeBuf_step_exact hOuts hDstV hNotIn hOutMatch t val hVal
+  exact ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩
 
 -- ============================================================================
 -- 3. Single-Task & Multi-Task Step Soundness
@@ -2428,7 +2471,7 @@ theorem decodeNeViewDstStage_none_of_l2 {target : Target} {ws : Array DecodedWri
   rw [hL2] at hOk
   cases hOk; rfl
 
-theorem validateDagNeViewCopy_sound
+theorem validateDagNeViewCopy_sound_exact
     {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
     {dims : TensorDims} {srcReg dstReg : MemRegion} {stages : List L2Range} {taskId : Nat}
     {st : ProgState} {t : Tensor UInt16 dims}
@@ -2437,10 +2480,14 @@ theorem validateDagNeViewCopy_sound
     (hSrcM : RegionMatches st srcReg dims t)
     (hVal : validateDagNeViewCopy info out0 ws dims srcReg taskId = .ok (dstReg, stages)) :
     RegionValid dstReg dims ∧
+    (dstReg.target ≠ .l2 →
+      (dims.h = 1 → dstReg.port.rowStride = alignUp (2 * dims.w) 64) ∧
+      (dims.c = 1 → dstReg.port.chanStride = dims.h * dstReg.port.rowStride)) ∧
     ∃ st', Machine.stepNeView info ws st = .ok st' ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dstReg dims (fun ch r col => neNorm (t ch r col)) ∧
       OutputsPreservedOutside out0 dstReg dims st st' ∧
+      TargetBufPreservedOutside dstReg dims st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dstReg dims liveReg liveD = true →
         (liveReg.target = .l2 →
@@ -2478,6 +2525,22 @@ theorem validateDagNeViewCopy_sound
     decodeNeViewDstPort_toMemRegion3D_props hPos hDecDst hOrd
   have hDstV : RegionValid (dst.toMemRegion3D dims.c dims.h dims.w) dims :=
     ⟨hPos.1, hPos.2.1, hPos.2.2, hDstStr⟩
+  have hSingStr : (dst.toMemRegion3D dims.c dims.h dims.w).target ≠ .l2 →
+      (dims.h = 1 → (dst.toMemRegion3D dims.c dims.h dims.w).port.rowStride = alignUp (2 * dims.w) 64) ∧
+      (dims.c = 1 → (dst.toMemRegion3D dims.c dims.h dims.w).port.chanStride =
+        dims.h * (dst.toMemRegion3D dims.c dims.h dims.w).port.rowStride) := by
+    intro hNotL2
+    have hIsL2F : dst.isL2 = false := by
+      cases hl2 : dst.isL2 with
+      | false => rfl
+      | true =>
+        exfalso; apply hNotL2
+        simp [Machine.NeViewDstPort.toMemRegion3D, hl2]
+    constructor
+    · intro hh1
+      simp [Machine.NeViewDstPort.toMemRegion3D, hIsL2F, hh1]
+    · intro hc1
+      simp [Machine.NeViewDstPort.toMemRegion3D, hIsL2F, hc1]
   rcases memRegionEquiv_regionMatches hSrcEq hSrcM with ⟨srcBuf, hReadSrc3, hSrcElem3⟩
   have hReadSrc : st.readBuf src.target = .ok srcBuf := by rw [hSrcTgt]; exact hReadSrc3
   have hSrcElem : ∀ (ch : Fin dims.c) (r : Fin dims.h) (col : Fin dims.w),
@@ -2496,7 +2559,7 @@ theorem validateDagNeViewCopy_sound
     rw [hSrcElem ⟨ch, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩]; rfl
   have hNotIn3 : ∀ a sp, (dst.toMemRegion3D dims.c dims.h dims.w).target ≠ .inputSurf a sp := by
     rw [hDstTgt]; exact hNotIn
-  obtain ⟨st', hWb3, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn3 hOutMatch
+  obtain ⟨st', hWb3, hOuts', hDstM, hOutPres, hTgtPres, hFrame⟩ := writeBuf_step_exact hOuts hDstV hNotIn3 hOutMatch
     (fun ch r col => neNorm (t ch r col))
     (fun ch y x => (srcBuf.getD (src.offset 0 ch y x / 2) none).map neNorm)
     (fun ch r col => by rw [hSrcElem ch r col]; rfl)
@@ -2554,8 +2617,17 @@ theorem validateDagNeViewCopy_sound
       rw [hBase3, ← hDstExt]
       exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
         (List.mem_singleton_self _) (Or.inl rfl)
-  refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
-    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩
+  have hTgtPres' : TargetBufPreservedOutside (dst.toMemRegion3D dims.c dims.h dims.w) dims st
+      { st' with l2 := poisonRanges st'.l2 stages' } := by
+    intro buf buf' hRd hRd' hNotL2 b hbEv hCoord hRow
+    have hRd'' : st'.readBuf (dst.toMemRegion3D dims.c dims.h dims.w).target = .ok buf' := by
+      cases ht : (dst.toMemRegion3D dims.c dims.h dims.w).target with
+      | l2 => exact absurd ht hNotL2
+      | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+        simpa [ProgState.readBuf, ht] using hRd'
+    exact hTgtPres buf buf' hRd hRd'' hNotL2 b hbEv hCoord hRow
+  refine ⟨hDstV, hSingStr, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
+    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, hTgtPres', ?_⟩
   · unfold Machine.stepNeView
     cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
     | none =>
@@ -2569,6 +2641,29 @@ theorem validateDagNeViewCopy_sound
         Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb, stages']
   · intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
     exact regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj
+
+theorem validateDagNeViewCopy_sound
+    {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
+    {dims : TensorDims} {srcReg dstReg : MemRegion} {stages : List L2Range} {taskId : Nat}
+    {st : ProgState} {t : Tensor UInt16 dims}
+    (hPos : 0 < dims.c ∧ 0 < dims.h ∧ 0 < dims.w)
+    (hOuts : ∃ y, st.outputs = #[(out0, y)])
+    (hSrcM : RegionMatches st srcReg dims t)
+    (hVal : validateDagNeViewCopy info out0 ws dims srcReg taskId = .ok (dstReg, stages)) :
+    RegionValid dstReg dims ∧
+    ∃ st', Machine.stepNeView info ws st = .ok st' ∧
+      (∃ y', st'.outputs = #[(out0, y')]) ∧
+      RegionMatches st' dstReg dims (fun ch r col => neNorm (t ch r col)) ∧
+      OutputsPreservedOutside out0 dstReg dims st st' ∧
+      (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
+        regionDisjointFromWrite dstReg dims liveReg liveD = true →
+        (liveReg.target = .l2 →
+          ∀ r ∈ stages,
+            r.disjoint { lo := liveReg.port.base, hi := liveReg.port.base + liveReg.port.extent liveD.c liveD.h liveD.w } = true) →
+        RegionMatches st' liveReg liveD liveT) := by
+  obtain ⟨hDstV, _, st', hStep, hOuts', hDstM, hOutPres, _, hFrame⟩ :=
+    validateDagNeViewCopy_sound_exact hPos hOuts hSrcM hVal
+  exact ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩
 
 theorem validateDagViewCopy_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks taskId : Nat}

@@ -358,6 +358,38 @@ private theorem matchesCoreConstAnchor_spec {rel : List (ValueId × ValueId)} {a
     exact ⟨cIn', h.1, rfl⟩
   | _ => simp [matchesCoreConstAnchor] at h
 
+private theorem matchesCoreSlice4D_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
+    {aInDims aOutDims : TensorDims} {aC0 aH0 aW0 aCStep aHStep : Nat} {cn : DagAneNode}
+    (h : matchesCoreSlice4D rel aIn aInDims aOutDims aC0 aH0 aW0 aCStep aHStep cn = true) :
+    ∃ cIn, isRelated rel aIn cIn = true ∧
+      cn = .slice4D cIn cn.outId aInDims aOutDims aC0 aH0 aW0 aCStep aHStep := by
+  cases cn with
+  | slice4D cIn' cOut cInDims cOutDims cC0 cH0 cW0 cCStep cHStep =>
+    simp only [matchesCoreSlice4D, Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hc0⟩, hh0⟩, hw0⟩, hcs⟩, hhs⟩
+    have h1 := tensorDims_eq_of_beq hid; have h2 := tensorDims_eq_of_beq hod
+    have h3 := beq_iff_eq.mp hc0; have h4 := beq_iff_eq.mp hh0; have h5 := beq_iff_eq.mp hw0
+    have h6 := beq_iff_eq.mp hcs; have h7 := beq_iff_eq.mp hhs
+    subst h1 h2 h3 h4 h5 h6 h7
+    exact ⟨cIn', hInRel, rfl⟩
+  | _ => simp [matchesCoreSlice4D] at h
+
+private theorem matchesCoreHwConcat_spec {rel : List (ValueId × ValueId)} {aInIds : List ValueId}
+    {aInDims : List TensorDims} {aOutDims : TensorDims} {aAxis : Nat} {cn : DagAneNode}
+    (h : matchesCoreHwConcat rel aInIds aInDims aOutDims aAxis cn = true) :
+    ∃ cInIds, allRelated rel aInIds cInIds = true ∧
+      cn = .hwConcat cInIds cn.outId aInDims aOutDims aAxis := by
+  cases cn with
+  | hwConcat cInIds cOut cInDims cOutDims cAxis =>
+    simp only [matchesCoreHwConcat, Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨hRel, hds⟩, hod⟩, hax⟩
+    have h1 := list_tensorDims_eq_of_beq hds
+    have h2 := tensorDims_eq_of_beq hod
+    have h3 := beq_iff_eq.mp hax
+    subst h1 h2 h3
+    exact ⟨cInIds, hRel, rfl⟩
+  | _ => simp [matchesCoreHwConcat] at h
+
 theorem closeIdentitySlices_sound
     {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} {cEnvFinal : Env UInt16} :
     ∀ {cnodes : List DagAneNode} {rel : List (ValueId × ValueId)},
@@ -532,6 +564,8 @@ theorem closeIdentitySlices_sound
     | neMatmul _ _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
     | matmulJoin _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
     | constAnchor _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | slice4D _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | hwConcat _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
 
 private theorem evalConcatPixel_of_allRelated
     {rel : List (ValueId × ValueId)} {vEnv : DagEnv} {cEnvFinal : Env UInt16}
@@ -622,6 +656,8 @@ theorem validateDagNodes_sound :
         | neMatmul _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.2.2.2.2.1
         | matmulJoin _ _ _ _ _ _ => exact hndV.2.2.2.1
         | constAnchor _ _ _ => exact hndV.2.2.2.1
+        | slice4D _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
+        | hwConcat _ _ _ _ _ => exact hndV.2.2.2.1
       have hNotInRel : ∀ cVid, (an.outId, cVid) ∉ rel := by
         intro cVid hmem
         have hsome := hDom (an.outId, cVid) hmem
@@ -1358,6 +1394,178 @@ theorem validateDagNodes_sound :
                     subst hAOutEq; simp at heq
                   · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
               · cases hEv1
+        | slice4D aIn aOut aInDims aOutDims aC0 aH0 aW0 aCStep aHStep =>
+          unfold findMatchingCoreNodes at hFind
+          dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluV : lookupDagVal vEnv aIn with
+            | none => simp [hluV] at hEv1
+            | some val =>
+              rcases val with ⟨dIn, tIn⟩
+              simp only [hluV] at hEv1
+              split at hEv1
+              · rename_i hCond
+                rcases hCond with ⟨rfl, hCB, hHB, hWB⟩
+                cases hEv1
+                intro aVid cVid hIsRel d t hlv
+                rw [isRelated_iff] at hIsRel
+                unfold lookupDagVal at hlv
+                by_cases heq : aOut == aVid
+                · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
+                  subst hAVidEq
+                  simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+                  cases hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew
+                    rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                    injection hPair with _ hCOutEq
+                    subst hCOutEq
+                    rw [List.mem_map] at hcOutMem
+                    rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                    rw [List.mem_filter] at hcnFilt
+                    rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                    obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreSlice4D_spec hcnPred
+                    have hCnSat := hSat cn hcnMem
+                    rw [hCnEq] at hCnSat
+                    rcases hCnSat with ⟨_, _, _, txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
+                    obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                    have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
+                    subst hTxEq
+                    refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                    rw [hCoreEq ch r col, ← hInEq _ _ _]
+                  · exact absurd hOld (hNotInRel cVid)
+                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew
+                    rcases hNew with ⟨_, _, hPair⟩
+                    injection hPair with hAOutEq _
+                    dsimp only [DagAneNode.outId] at hAOutEq
+                    subst hAOutEq; simp at heq
+                  · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+              · cases hEv1
+        | hwConcat aInIds aOut aInDims aOutDims aAxis =>
+          unfold findMatchingCoreNodes at hFind
+          dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluC : lookupDagHwConcatInputs vEnv aAxis aOutDims aInIds aInDims with
+            | none => simp [hluC] at hEv1
+            | some tsA =>
+              simp only [hluC, Option.some.injEq] at hEv1
+              subst hEv1
+              have evalHw_allRel :
+                  ∀ {isA isC : List ValueId} {ds : List TensorDims}
+                    {ts1 ts2 : List ((d : TensorDims) × Tensor UInt16 d)},
+                    allRelated rel isA isC = true →
+                    lookupDagHwConcatInputs vEnv aAxis aOutDims isA ds = some ts1 →
+                    CoreConcatInputs cEnvFinal isC ds ts2 →
+                    ∀ (ch : Fin aOutDims.c) (r : Fin aOutDims.h) (col : Fin aOutDims.w) (coord : Nat),
+                      evalHwConcatPixel aAxis aOutDims ts1 ch r col coord =
+                        evalHwConcatPixel aAxis aOutDims ts2 ch r col coord := by
+                intro isA
+                induction isA with
+                | nil =>
+                  intro isC ds ts1 ts2 hAllR hLu1 hCci ch r col coord
+                  cases isC with
+                  | cons _ _ => cases hAllR
+                  | nil =>
+                    cases ds with
+                    | cons _ _ => cases hLu1
+                    | nil =>
+                      cases hLu1
+                      cases ts2 with
+                      | nil => rfl
+                      | cons _ _ => exact False.elim hCci
+                | cons a as ih =>
+                  intro isC ds ts1 ts2 hAllR hLu1 hCci ch r col coord
+                  cases isC with
+                  | nil => cases hAllR
+                  | cons c cs =>
+                    cases ds with
+                    | nil => cases hLu1
+                    | cons d0 ds' =>
+                      simp only [allRelated, Bool.and_eq_true] at hAllR
+                      unfold lookupDagHwConcatInputs at hLu1
+                      cases hLu0 : lookupDagVal vEnv a with
+                      | none => simp [hLu0] at hLu1
+                      | some val0 =>
+                        rcases val0 with ⟨dA0, tA0⟩
+                        cases hLuR : lookupDagHwConcatInputs vEnv aAxis aOutDims as ds' with
+                        | none => simp [hLu0, hLuR] at hLu1
+                        | some ts1R =>
+                          simp only [hLu0, hLuR] at hLu1
+                          have hD0 : dA0 = d0 := by
+                            split at hLu1
+                            · split at hLu1
+                              · rename_i hCond0; exact hCond0.1
+                              · cases hLu1
+                            · split at hLu1
+                              · rename_i hCond0; exact hCond0.1
+                              · cases hLu1
+                          subst hD0
+                          have hTs1 : ts1 = ⟨dA0, tA0⟩ :: ts1R := by
+                            split at hLu1
+                            · split at hLu1
+                              · cases hLu1; rfl
+                              · cases hLu1
+                            · split at hLu1
+                              · cases hLu1; rfl
+                              · cases hLu1
+                          subst hTs1
+                          cases ts2 with
+                          | nil => exact False.elim hCci
+                          | cons elem2 ts2R =>
+                            rcases elem2 with ⟨dC0, tC0⟩
+                            rcases hCci with ⟨rfl, ⟨cVal0, hsh0, hcEnv0, htC0Eq⟩, hCciR⟩
+                            obtain ⟨cVal0', _, hcEnv0', htA0Eq⟩ := hRel a c hAllR.1 dC0 tA0 hLu0
+                            have hValEq : cVal0' = cVal0 := Option.some.inj (hcEnv0'.symm.trans hcEnv0)
+                            subst hValEq
+                            unfold evalHwConcatPixel
+                            split
+                            · split
+                              · rw [htA0Eq _ _ _, htC0Eq _ _ _]
+                              · exact ih hAllR.2 hLuR hCciR ch r col (coord - dC0.h)
+                            · split
+                              · rw [htA0Eq _ _ _, htC0Eq _ _ _]
+                              · exact ih hAllR.2 hLuR hCciR ch r col (coord - dC0.w)
+              intro aVid cVid hIsRel d t hlv
+              rw [isRelated_iff] at hIsRel
+              unfold lookupDagVal at hlv
+              by_cases heq : aOut == aVid
+              · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
+                subst hAVidEq
+                simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+                cases hlv
+                rcases List.mem_append.mp hIsRel with hNew | hOld
+                · rw [List.mem_map] at hNew
+                  rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                  injection hPair with _ hCOutEq
+                  subst hCOutEq
+                  rw [List.mem_map] at hcOutMem
+                  rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                  rw [List.mem_filter] at hcnFilt
+                  rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                  obtain ⟨cInIds, hAllRel, hCnEq⟩ := matchesCoreHwConcat_spec hcnPred
+                  have hCnSat := hSat cn hcnMem
+                  rw [hCnEq] at hCnSat
+                  rcases hCnSat with ⟨tyVal, hySh, tsC, hTyEnv, hCci, hCoreEq⟩
+                  refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                  rw [hCoreEq ch r col]
+                  exact evalHw_allRel hAllRel hluC hCci ch r col _
+                · exact absurd hOld (hNotInRel cVid)
+              · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                rcases List.mem_append.mp hIsRel with hNew | hOld
+                · rw [List.mem_map] at hNew
+                  rcases hNew with ⟨_, _, hPair⟩
+                  injection hPair with hAOutEq _
+                  dsimp only [DagAneNode.outId] at hAOutEq
+                  subst hAOutEq; simp at heq
+                · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
       have ⟨hDom'', hRel''⟩ := closeIdentitySlices_sound hSat hDom' hRel'
       exact validateDagNodes_sound hSat hrestV hDom'' hRel'' hValRest hEv
 

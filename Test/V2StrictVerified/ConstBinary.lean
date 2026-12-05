@@ -441,22 +441,21 @@ private def checkConstBinaryNegative : Except String Unit := do
     "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
     (lowerCoreToAne gOobQ15 { strictVerified := true })
 
-  -- 6b. W > 128 materialized constant (`[1, 1, 1, 130]` non-uniform)
-  let bigWords : Array UInt16 := Array.ofFn (n := 130) fun i =>
-    if i.val % 2 == 0 then 0x3c00 else 0x3800
-  let gBigW : SSAGraph CoreOp := {
+  -- 6b. Non-uniform NaN materialized constant (`0x7e01` fails Q15.16 bias roundtrip)
+  let nanWords : Array UInt16 := #[0x7e01, 0x3c00]
+  let gNanMat : SSAGraph CoreOp := {
     target := .h16
-    inputs := #[(0, "x", mkTy 1 1 130)]
+    inputs := #[(0, "x", mkTy 2 2 4)]
     nodes := #[
-      { name := "c_bigw", op := .const (.fp16 (f16WordsToBytesTest bigWords)),
-        inputs := #[], outputs := #[(1, { shape := #[1, 1, 1, 130], dtype := .fp16 })] },
-      { name := "mul", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(2, mkTy 1 1 130)] }
+      { name := "c_nan", op := .const (.fp16 (f16WordsToBytesTest nanWords)),
+        inputs := #[], outputs := #[(1, { shape := #[1, 2, 1, 1], dtype := .fp16 })] },
+      { name := "mul", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(2, mkTy 2 2 4)] }
     ]
     outputs := #[2]
   }
-  expectErrorContains "strict-reject-mat-const-w-gt-128"
+  expectErrorContains "strict-reject-mat-const-nan"
     "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gBigW { strictVerified := true })
+    (lowerCoreToAne gNanMat { strictVerified := true })
 
   -- 6c. Scalar division by zero (`x / 0.0`)
   let gDivZero : SSAGraph CoreOp := {
@@ -583,7 +582,7 @@ public def constBinaryStrictTasks (parallel : Bool) : Array (Unit → TestResult
     (checkMaterializedConstBinary parallel),
   fun () => checkOk "v2-strict slice3: ONNX --strict-verified RMSNorm([W]), causal-masked SDPA, and RoPE bit-exact on H16 & H17"
     (checkOnnxSlice3Models parallel),
-  fun () => checkOk "v2-strict slice3 negative: pinned fail-closed rejections (Q15 overflow, W>128, div-by-0, tampered bias, and constAnchor ValidateDag/CoreToAne/H-strip/W-strip rules)"
+  fun () => checkOk "v2-strict slice3 negative: pinned fail-closed rejections (Q15 overflow, NaN mat-const, div-by-0, tampered bias, and constAnchor ValidateDag/CoreToAne/H-strip/W-strip rules)"
     checkConstBinaryNegative
 ]
 
