@@ -28,7 +28,12 @@
 - Static safety checker verifying L2 footprint bounds, memory-hazard freedom, and cross-engine ordering on every emitted program.
 - Hardware verification on multi-layer chains and residual blocks (including stress/repeatability runs).
 
-## Milestone 5 — End-to-end workloads and broader operator coverage
-- End-to-end camera-denoise graph compilation and on-device benchmarking (1080p / 720p / VGA) on the default kernel command line.
-- Matmul / linear layers, pooling, views/reshapes, normalization, and softmax.
-- Extended SoC coverage (H16, H17, and newer generations as Linux driver support lands).
+## Milestone 5 — End-to-end workloads, formal verification, and broader operator coverage
+- **Shipped (verified byte-identically on M4 Air H16 & M5 Air H17):**
+  - Multi-layer IR (`HighOp` → `CoreOp` → `AneProgram` → HWX) with Lean 4 ONNX/SafeTensors compilation and fail-closed `--strict-verified` translation validation against `Vane/Spec/Machine.lean`.
+  - Spatial H-strip and W-strip splitting (incl. `StripMode.auto` 2 MiB rolling L2 strips), SOK channel splitting (`Cout > 512`), and multi-output packed surfaces; buffer donation is formally verified (`runProgramConcurrentDonated`) and its donation-synchronized HWX binaries ran byte-identically on distinct Linux ABI v3 surfaces (Linux ABI v3 does not yet expose physical input/output BO aliasing).
+  - Bit-exact verified `kh×kw` dense & depthwise convolutions (incl. DnCNN-20, ResNet, MobileNet, U-Net blocks), all 25 standalone and fused NE activation ops (`copy`, `relu`, and 23 LUTs), PE/NE pooling, PE/NE reductions, softmax, LayerNorm, RMSNorm, 4D `reshape`/`transpose` and C-axis `slice`/`concat`, batched/head-stacked `matmul`, multi-head SDPA, and full Transformer blocks.
+- **Upcoming:**
+  - Camera-denoise end-to-end compilation and on-device benchmarking (1080p / 720p / VGA on the default kernel command line).
+  - Quantized-op (`int8`/`int4`/palette) formal verification and expanded ONNX operator coverage under `--strict-verified`.
+  - Extended SoC coverage (newer generations as Linux `accel/ane` driver support lands).

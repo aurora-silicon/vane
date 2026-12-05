@@ -3185,7 +3185,456 @@ private theorem syncDonationPairStep_progress
   simp only [Bool.not_false, ↓reduceIte]
   exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'
 
-set_option maxHeartbeats 400000 in
+private theorem syncStep_cascade_abstract
+    (pre : Array PreparedEmitTask) (hbTbl : Array (Array Bool))
+    (latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1))
+    (s0 : Array TaskSyncInfo) (ch0 : Bool) (k target : Nat) (eng : Engine)
+    (p : TaskSyncInfo × Bool) :
+    (if p.2 = true then
+      if (eng == .pe) = true then
+        if (casc (s0.set! target p.1) k target).2 = true then
+          ForInStep.yield ((casc (s0.set! target p.1) k target).1, true)
+        else ForInStep.yield (s0.set! target p.1, true)
+      else ForInStep.yield (s0.set! target p.1, true)
+    else
+      if (eng == .pe) = true then
+        if (casc s0 k target).2 = true then
+          ForInStep.yield ((casc s0 k target).1, true)
+        else ForInStep.yield (s0, ch0)
+      else ForInStep.yield (s0, ch0)) =
+    ForInStep.yield (
+      let hbEq := fun a b => a == b || reachB hbTbl a b
+      let st1 := if p.2 = true then (s0.set! target p.1, true) else (s0, ch0)
+      if (eng == .pe) = true then
+        let c := cascadePeChainLoop hbEq latestPeArr k st1.1 false latestPeArr[target]! (List.range' 0 pre.size 1)
+        if c.2.1 = true then (c.1, true) else st1
+      else st1) := by
+  cases p.2 <;> cases (eng == .pe) <;> simp only [Bool.false_eq_true, ↓reduceIte, hCasc]
+  · cases (cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)).2.1 <;> rfl
+  · cases (cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k (s0.set! target p.1) false latestPeArr[target]! (List.range' 0 pre.size 1)).2.1 <;> rfl
+
+private theorem syncStep_dramInner_eq
+    (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
+    (hbTbl : Array (Array Bool)) (latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1))
+    (i k : Nat) (a b : VerifiedDramAccess) (st3 : Array TaskSyncInfo × Bool) :
+    let hbEq := fun x y => x == y || reachB hbTbl x y
+    let runCas := fun (s0 : Array TaskSyncInfo) (ch0 : Bool) (k0 target : Nat) (eng : Engine) (p : TaskSyncInfo × Bool) =>
+      if p.2 = true then
+        if (eng == .pe) = true then
+          if (casc (s0.set! target p.1) k0 target).2 = true then
+            ForInStep.yield ((casc (s0.set! target p.1) k0 target).1, true)
+          else ForInStep.yield (s0.set! target p.1, true)
+        else ForInStep.yield (s0.set! target p.1, true)
+      else
+        if (eng == .pe) = true then
+          if (casc s0 k0 target).2 = true then
+            ForInStep.yield ((casc s0 k0 target).1, true)
+          else ForInStep.yield (s0, ch0)
+        else ForInStep.yield (s0, ch0)
+    (if (a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi) = true then
+      if (!syncDramPairSatisfied pre fps hbTbl latestPeArr[i]! k i a b) = true then
+        if (b.port == .kernel) = true then
+          if let some p := fps[i]!.extProducerTask then
+            if k < p then runCas st3.1 st3.2 k p fps[k]!.engine (syncSetSrc1Wait st3.1[p]! fps[k]!.engine)
+            else ForInStep.yield st3
+          else ForInStep.yield st3
+        else if (fps[i]!.engine == .ne && b.port == .src1Dma) = true then
+          let wantKind := syncDramWantDepKind pre fps[i]! i b
+          if vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! = true then
+            let cur := st3.1[i]!
+            if (cur.src1DepKind != wantKind || cur.src1DepDist != 0) = true then
+              let s1 := st3.1.set! i { cur with src1DepKind := wantKind, src1DepDist := 0 }
+              if (!hbEq k (i - 1)) = true then
+                runCas s1 true k (i - 1) fps[k]!.engine (syncSetSrc1Wait s1[i - 1]! fps[k]!.engine)
+              else ForInStep.yield (s1, true)
+            else
+              if (!hbEq k (i - 1)) = true then
+                runCas st3.1 st3.2 k (i - 1) fps[k]!.engine (syncSetSrc1Wait st3.1[i - 1]! fps[k]!.engine)
+              else ForInStep.yield st3
+          else
+            let cur := st3.1[i]!
+            if (cur.src1DepKind != wantKind) = true then
+              let j := if (b.resource == .scratch) = true then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
+              let dist := min 15 (i - j - 1)
+              let s1 := st3.1.set! i { cur with src1DepKind := wantKind, src1DepDist := dist }
+              runCas s1 true k i fps[k]!.engine (syncSetSrc1Wait s1[i]! fps[k]!.engine)
+            else
+              runCas st3.1 st3.2 k i fps[k]!.engine (syncSetSrc1Wait st3.1[i]! fps[k]!.engine)
+        else if (fps[i]!.engine == .pe && b.port == .src2Dma) = true then
+          runCas st3.1 st3.2 k i fps[k]!.engine (syncSetSrc2Wait st3.1[i]! fps[k]!.engine)
+        else
+          runCas st3.1 st3.2 k i fps[k]!.engine (syncSetSrc1Wait st3.1[i]! fps[k]!.engine)
+      else ForInStep.yield st3
+    else ForInStep.yield st3) =
+    ForInStep.yield (syncDramPairStep pre fps hbTbl latestPeArr i k a b st3) := by
+  intro hbEq runCas
+  have hCas := fun s0 ch0 k0 target eng p => syncStep_cascade_abstract pre hbTbl latestPeArr casc hCasc s0 ch0 k0 target eng p
+  dsimp only [syncDramPairStep]
+  cases (a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi)
+  · rfl
+  · simp only [↓reduceIte]
+    cases (!syncDramPairSatisfied pre fps hbTbl latestPeArr[i]! k i a b)
+    · rfl
+    · simp only [↓reduceIte]
+      cases (b.port == .kernel)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases (fps[i]!.engine == .ne && b.port == .src1Dma)
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases (fps[i]!.engine == .pe && b.port == .src2Dma)
+          · simp only [Bool.false_eq_true, ↓reduceIte]; exact hCas st3.1 st3.2 k i _ _
+          · simp only [↓reduceIte]; exact hCas st3.1 st3.2 k i _ _
+        · simp only [↓reduceIte]
+          cases vSrc1DramReadsFromWrite fps[i - 1]! fps[i]!
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre fps[i]! i b)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact hCas st3.1 st3.2 k i _ _
+            · simp only [↓reduceIte]; exact hCas _ true k i _ _
+          · simp only [↓reduceIte]
+            cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre fps[i]! i b || st3.1[i]!.src1DepDist != 0)
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              cases (!hbEq k (i - 1))
+              · rfl
+              · simp only [↓reduceIte]; exact hCas st3.1 st3.2 k (i - 1) _ _
+            · simp only [↓reduceIte]
+              cases (!hbEq k (i - 1))
+              · rfl
+              · simp only [↓reduceIte]; exact hCas _ true k (i - 1) _ _
+      · simp only [↓reduceIte]
+        cases fps[i]!.extProducerTask with
+        | none => rfl
+        | some p =>
+          by_cases hkp : k < p
+          · simp only [hkp, ↓reduceIte]; exact hCas st3.1 st3.2 k p _ _
+          · simp only [hkp, ↓reduceIte]
+
+private theorem syncStep_l2Inner_eq
+    (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
+    (hbTbl hblTbl : Array (Array Bool)) (latestNeArr latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1))
+    (i k : Nat) (a b : VerifiedL2Access) (st3 : Array TaskSyncInfo × Bool) :
+    let runCas := fun (s0 : Array TaskSyncInfo) (ch0 : Bool) (k0 target : Nat) (eng : Engine) (p : TaskSyncInfo × Bool) =>
+      if p.2 = true then
+        if (eng == .pe) = true then
+          if (casc (s0.set! target p.1) k0 target).2 = true then
+            ForInStep.yield ((casc (s0.set! target p.1) k0 target).1, true)
+          else ForInStep.yield (s0.set! target p.1, true)
+        else ForInStep.yield (s0.set! target p.1, true)
+      else
+        if (eng == .pe) = true then
+          if (casc s0 k0 target).2 = true then
+            ForInStep.yield ((casc s0 k0 target).1, true)
+          else ForInStep.yield (s0, ch0)
+        else ForInStep.yield (s0, ch0)
+    (if ((a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi) = true then
+      if (!syncL2PairSatisfied fps hbTbl hblTbl latestNeArr[i]! latestPeArr[i]! k i a b) = true then
+        if (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) = true then
+          runCas st3.1 st3.2 k i fps[k]!.engine (syncSetSrc2Wait st3.1[i]! fps[k]!.engine)
+        else
+          runCas st3.1 st3.2 k i fps[k]!.engine (syncSetSrc1Wait st3.1[i]! fps[k]!.engine)
+      else ForInStep.yield st3
+    else ForInStep.yield st3) =
+    ForInStep.yield (syncL2PairStep pre fps hbTbl hblTbl latestNeArr latestPeArr i k a b st3) := by
+  intro runCas
+  dsimp only [syncL2PairStep]
+  cases ((a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi)
+  · rfl
+  · simp only [↓reduceIte]
+    cases (!syncL2PairSatisfied fps hbTbl hblTbl latestNeArr[i]! latestPeArr[i]! k i a b)
+    · rfl
+    · simp only [↓reduceIte]
+      cases (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2))
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact syncStep_cascade_abstract pre hbTbl latestPeArr casc hCasc st3.1 st3.2 k i _ _
+      · simp only [↓reduceIte]; exact syncStep_cascade_abstract pre hbTbl latestPeArr casc hCasc st3.1 st3.2 k i _ _
+
+private theorem syncStep_donPairInner_eq
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
+    (fps : Array VerifiedTaskFootprint) (hbTbl : Array (Array Bool))
+    (latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1))
+    (i k : Nat) (st2 : Array TaskSyncInfo × Bool) :
+    (if syncDonationPairConflict donations fps[k]! fps[i]! = true then
+      if (!reachB hbTbl k i) = true then
+        let p := syncSetSrc1Wait st2.1[i]! fps[k]!.engine
+        if p.2 = true then
+          if (fps[k]!.engine == .pe) = true then
+            if (casc (st2.1.set! i p.1) k i).2 = true then ForInStep.yield ((casc (st2.1.set! i p.1) k i).1, true)
+            else ForInStep.yield (st2.1.set! i p.1, true)
+          else ForInStep.yield (st2.1.set! i p.1, true)
+        else
+          if (fps[k]!.engine == .pe) = true then
+            if (casc st2.1 k i).2 = true then ForInStep.yield ((casc st2.1 k i).1, true)
+            else ForInStep.yield (st2.1, st2.2)
+          else ForInStep.yield (st2.1, st2.2)
+      else ForInStep.yield st2
+    else ForInStep.yield st2) =
+    ForInStep.yield (syncDonationPairStep pre donations fps hbTbl latestPeArr i k st2) := by
+  dsimp only [syncDonationPairStep]
+  cases syncDonationPairConflict donations fps[k]! fps[i]!
+  · rfl
+  · simp only [↓reduceIte]
+    cases (!reachB hbTbl k i)
+    · rfl
+    · simp only [↓reduceIte]
+      exact syncStep_cascade_abstract pre hbTbl latestPeArr casc hCasc st2.1 st2.2 k i _ _
+
+private theorem syncStep_donInner_eq
+    (pre : Array PreparedEmitTask) (hbTbl : Array (Array Bool))
+    (latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1))
+    (i : Nat) (d : BufferDonation) (st1 : Array TaskSyncInfo × Bool) :
+    (if (d.firstWriteTask == i && decide (d.lastReadTask < i)) = true then
+      if (!syncDonationSatisfied hbTbl d) = true then
+        let eng := pre[d.lastReadTask]!.task.engine
+        let p := syncSetSrc1Wait st1.1[i]! eng
+        if p.2 = true then
+          if (eng == .pe) = true then
+            if (casc (st1.1.set! i p.1) d.lastReadTask i).2 = true then
+              ForInStep.yield ((casc (st1.1.set! i p.1) d.lastReadTask i).1, true)
+            else ForInStep.yield (st1.1.set! i p.1, true)
+          else ForInStep.yield (st1.1.set! i p.1, true)
+        else
+          if (eng == .pe) = true then
+            if (casc st1.1 d.lastReadTask i).2 = true then
+              ForInStep.yield ((casc st1.1 d.lastReadTask i).1, true)
+            else ForInStep.yield (st1.1, st1.2)
+          else ForInStep.yield (st1.1, st1.2)
+      else ForInStep.yield st1
+    else ForInStep.yield st1) =
+    ForInStep.yield (syncDonationStep pre hbTbl latestPeArr i d st1) := by
+  dsimp only [syncDonationStep]
+  cases (d.firstWriteTask == i && decide (d.lastReadTask < i))
+  · rfl
+  · simp only [↓reduceIte]
+    cases (!syncDonationSatisfied hbTbl d)
+    · rfl
+    · simp only [↓reduceIte]
+      exact syncStep_cascade_abstract pre hbTbl latestPeArr casc hCasc st1.1 st1.2 d.lastReadTask i _ _
+
+private theorem syncStep_body_eq
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
+    (initSyncs : Array TaskSyncInfo)
+    (fps : Array VerifiedTaskFootprint)
+    (hbTbl hblTbl : Array (Array Bool))
+    (latestNeArr latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1)) :
+    let gDramB := fun i k a st =>
+      forIn (m := Id) fps[i]!.dramAccesses.toList st (fun b st3 =>
+        pure (ForInStep.yield (syncDramPairStep pre fps hbTbl latestPeArr i k a b st3)))
+    let gDram := fun i k st =>
+      forIn (m := Id) fps[k]!.dramAccesses.toList st (fun a st2 =>
+        pure (ForInStep.yield (gDramB i k a st2)))
+    let gL2B := fun i k a st =>
+      forIn (m := Id) fps[i]!.l2Accesses.toList st (fun b st3 =>
+        pure (ForInStep.yield (syncL2PairStep pre fps hbTbl hblTbl latestNeArr latestPeArr i k a b st3)))
+    let gL2 := fun i k st =>
+      forIn (m := Id) fps[k]!.l2Accesses.toList st (fun a st2 =>
+        pure (ForInStep.yield (gL2B i k a st2)))
+    let gK := fun i st =>
+      forIn (m := Id) (List.range' 0 i 1) st (fun k st1 =>
+        pure (ForInStep.yield
+          (syncDonationPairStep pre donations fps hbTbl latestPeArr i k (gL2 i k (gDram i k st1)))))
+    let gDon := fun i st =>
+      forIn (m := Id) donations.toList st (fun d st1 =>
+        pure (ForInStep.yield (syncDonationStep pre hbTbl latestPeArr i d st1)))
+    let gOuter := fun i st => gDon i (gK i st)
+    (Id.run do
+      let n := pre.size
+      let mut syncs := initSyncs
+      let hbEq := fun a b => a == b || reachB hbTbl a b
+      let mut changed := false
+      for i in [1 : n] do
+        let ti := fps[i]!
+        let latestNe := latestNeArr[i]!
+        let latestPe := latestPeArr[i]!
+        for k in [:i] do
+          let tk := fps[k]!
+          for a in tk.dramAccesses do
+            for b in ti.dramAccesses do
+              if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
+                if !syncDramPairSatisfied pre fps hbTbl latestPe k i a b then
+                  if b.port == .kernel then
+                    if let some p := ti.extProducerTask then
+                      if k < p then
+                        let (s', ch) := syncSetSrc1Wait syncs[p]! tk.engine
+                        if ch then syncs := syncs.set! p s'; changed := true
+                        if tk.engine == .pe then
+                          let (s2, ch2) := casc syncs k p
+                          if ch2 then syncs := s2; changed := true
+                  else if ti.engine == .ne && b.port == .src1Dma then
+                    let wantDepKind := syncDramWantDepKind pre ti i b
+                    if vSrc1DramReadsFromWrite fps[i - 1]! ti then
+                      if syncs[i]!.src1DepKind != wantDepKind || syncs[i]!.src1DepDist != 0 then
+                        syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := 0 }; changed := true
+                      if !hbEq k (i - 1) then
+                        let prev := i - 1
+                        let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
+                        if ch then syncs := syncs.set! prev s'; changed := true
+                        if tk.engine == .pe then
+                          let (s2, ch2) := casc syncs k prev
+                          if ch2 then syncs := s2; changed := true
+                    else
+                      if syncs[i]!.src1DepKind != wantDepKind then
+                        let j := if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
+                        let dist := min 15 (i - j - 1)
+                        syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := dist }; changed := true
+                      let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+                      if ch then syncs := syncs.set! i s'; changed := true
+                      if tk.engine == .pe then
+                        let (s2, ch2) := casc syncs k i
+                        if ch2 then syncs := s2; changed := true
+                  else if ti.engine == .pe && b.port == .src2Dma then
+                    let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
+                    if ch then syncs := syncs.set! i s'; changed := true
+                    if tk.engine == .pe then
+                      let (s2, ch2) := casc syncs k i
+                      if ch2 then syncs := s2; changed := true
+                  else
+                    let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+                    if ch then syncs := syncs.set! i s'; changed := true
+                    if tk.engine == .pe then
+                      let (s2, ch2) := casc syncs k i
+                      if ch2 then syncs := s2; changed := true
+          for a in tk.l2Accesses do
+            for b in ti.l2Accesses do
+              if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
+                if !syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b then
+                  if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
+                    let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
+                    if ch then syncs := syncs.set! i s'; changed := true
+                    if tk.engine == .pe then
+                      let (s2, ch2) := casc syncs k i
+                      if ch2 then syncs := s2; changed := true
+                  else
+                    let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+                    if ch then syncs := syncs.set! i s'; changed := true
+                    if tk.engine == .pe then
+                      let (s2, ch2) := casc syncs k i
+                      if ch2 then syncs := s2; changed := true
+          if syncDonationPairConflict donations tk ti then
+            if !reachB hbTbl k i then
+              let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+              if ch then syncs := syncs.set! i s'; changed := true
+              if tk.engine == .pe then
+                let (s2, ch2) := casc syncs k i
+                if ch2 then syncs := s2; changed := true
+        for d in donations do
+          if d.firstWriteTask == i && d.lastReadTask < i then
+            if !syncDonationSatisfied hbTbl d then
+              let eng := pre[d.lastReadTask]!.task.engine
+              let (s', ch) := syncSetSrc1Wait syncs[i]! eng
+              if ch then syncs := syncs.set! i s'; changed := true
+              if eng == .pe then
+                let (s2, ch2) := casc syncs d.lastReadTask i
+                if ch2 then syncs := s2; changed := true
+      return (syncs, changed)) =
+    forIn (m := Id) (List.range' 1 (pre.size - 1) 1) (initSyncs, false)
+      (fun i st => pure (ForInStep.yield (gOuter i st))) := by
+  intro gDramB gDram gL2B gL2 gK gDon gOuter
+  dsimp only [Id.run, bind, pure]
+  rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [1 : pre.size]), range_1_toList, Prod.eta]
+  apply congrArg (forIn (m := Id) (List.range' 1 (pre.size - 1) 1) (initSyncs, false))
+  funext i st
+  dsimp only [gOuter, gK, gDon, gDram, gDramB, gL2, gL2B, bind, pure]
+  rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [:i]), range_0_toList]
+  simp only [← Array.forIn_toList, Prod.eta]
+  apply congrArg ForInStep.yield
+  refine (congrArg (fun f => forIn (m := Id) donations.toList _ f)
+    (funext fun d => funext fun st1 => syncStep_donInner_eq pre hbTbl latestPeArr casc hCasc i d st1)).trans ?_
+  apply congrArg (fun s => forIn (m := Id) donations.toList s _)
+  apply congrArg (forIn (m := Id) (List.range' 0 i 1) st)
+  funext k st1
+  refine (syncStep_donPairInner_eq pre donations fps hbTbl latestPeArr casc hCasc i k _).trans ?_
+  apply congrArg (fun x => ForInStep.yield (syncDonationPairStep pre donations fps hbTbl latestPeArr i k x))
+  refine (congrArg (fun f => forIn (m := Id) fps[k]!.l2Accesses.toList _ f)
+    (funext fun a => funext fun st2 =>
+      congrArg ForInStep.yield
+        (congrArg (forIn (m := Id) fps[i]!.l2Accesses.toList st2)
+          (funext fun b => funext fun st3 => syncStep_l2Inner_eq pre fps hbTbl hblTbl latestNeArr latestPeArr casc hCasc i k a b st3)))).trans ?_
+  apply congrArg (fun s => forIn (m := Id) fps[k]!.l2Accesses.toList s _)
+  apply congrArg (forIn (m := Id) fps[k]!.dramAccesses.toList st1)
+  funext a st2
+  apply congrArg ForInStep.yield
+  apply congrArg (forIn (m := Id) fps[i]!.dramAccesses.toList st2)
+  funext b st3
+  exact syncStep_dramInner_eq pre fps hbTbl latestPeArr casc hCasc i k a b st3
+
+private theorem syncStep_eq_loop
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
+    (initSyncs : Array TaskSyncInfo) :
+    let fps := buildSyncFootprints pre initSyncs
+    let tbls := buildHBReachTables fps
+    let lats := vLatestEngArrays fps
+    let hbTbl := tbls.1
+    let hblTbl := tbls.2
+    let latestNeArr := lats.1
+    let latestPeArr := lats.2
+    let gDramB := fun i k a st =>
+      forIn (m := Id) fps[i]!.dramAccesses.toList st (fun b st3 =>
+        pure (ForInStep.yield (syncDramPairStep pre fps hbTbl latestPeArr i k a b st3)))
+    let gDram := fun i k st =>
+      forIn (m := Id) fps[k]!.dramAccesses.toList st (fun a st2 =>
+        pure (ForInStep.yield (gDramB i k a st2)))
+    let gL2B := fun i k a st =>
+      forIn (m := Id) fps[i]!.l2Accesses.toList st (fun b st3 =>
+        pure (ForInStep.yield (syncL2PairStep pre fps hbTbl hblTbl latestNeArr latestPeArr i k a b st3)))
+    let gL2 := fun i k st =>
+      forIn (m := Id) fps[k]!.l2Accesses.toList st (fun a st2 =>
+        pure (ForInStep.yield (gL2B i k a st2)))
+    let gK := fun i st =>
+      forIn (m := Id) (List.range' 0 i 1) st (fun k st1 =>
+        pure (ForInStep.yield
+          (syncDonationPairStep pre donations fps hbTbl latestPeArr i k (gL2 i k (gDram i k st1)))))
+    let gDon := fun i st =>
+      forIn (m := Id) donations.toList st (fun d st1 =>
+        pure (ForInStep.yield (syncDonationStep pre hbTbl latestPeArr i d st1)))
+    let gOuter := fun i st => gDon i (gK i st)
+    syncStep pre donations initSyncs =
+      forIn (m := Id) (List.range' 1 (pre.size - 1) 1) (initSyncs, false)
+        (fun i st => pure (ForInStep.yield (gOuter i st))) := by
+  intro fps tbls lats hbTbl hblTbl latestNeArr latestPeArr gDramB gDram gL2B gL2 gK gDon gOuter
+  let casc0 : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool := fun s0 k target => Id.run do
+    let mut s := s0
+    let mut ch := false
+    let mut cur? := latestPeArr[target]!
+    for _ in [:pre.size] do
+      match cur? with
+      | some cur =>
+        if k < cur && !(k == cur || reachB hbTbl k cur) then
+          let (s', c) := syncSetSrc1Wait s[cur]! .pe
+          if c then s := s.set! cur s'; ch := true
+          cur? := latestPeArr[cur]!
+        else break
+      | none => break
+    return (s, ch)
+  have hCasc0 : ∀ s0 k target, casc0 s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1) := by
+    intro s0 k target
+    dsimp only [casc0, Id.run, bind, pure]
+    rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [:pre.size]), range_0_toList]
+    rfl
+  exact syncStep_body_eq pre donations initSyncs fps hbTbl hblTbl latestNeArr latestPeArr casc0 hCasc0
+
 /-- Core analysis of `syncStep`: simultaneously establishes monotonicity/invariant preservation AND
     extracts per-element witness equations when `changed = false`. -/
 private theorem syncStep_core
@@ -3218,7 +3667,6 @@ private theorem syncStep_core
   let hblTbl := tbls.2
   let latestNeArr := lats.1
   let latestPeArr := lats.2
-  let hbEq := fun a b => a == b || reachB hbTbl a b
   -- Define nested pure step functions matching `syncStep`'s 4 loops
   let gDramB := fun i k a st =>
     forIn (m := Id) fps[i]!.dramAccesses.toList st (fun b st3 =>
@@ -3240,196 +3688,10 @@ private theorem syncStep_core
     forIn (m := Id) donations.toList st (fun d st1 =>
       pure (ForInStep.yield (syncDonationStep pre hbTbl latestPeArr i d st1)))
   let gOuter := fun i st => gDon i (gK i st)
-  -- Helper matching Lean's `do`-block split of `if p.2 then ...; if eng == .pe then cascade ...`
-  have hCascadeDoEq : ∀ (s0 : Array TaskSyncInfo) (ch0 : Bool) (k target : Nat) (eng : Engine)
-      (p : TaskSyncInfo × Bool),
-      (if p.2 = true then
-        if (eng == .pe) = true then
-          let c := forIn (m := Id) [:pre.size] (s0.set! target p.1, false, latestPeArr[target]!) fun _ st =>
-            match st.2.2 with
-            | some cur =>
-              if (decide (k < cur) && !hbEq k cur) = true then
-                if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
-                  ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
-                else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
-              else ForInStep.done st
-            | none => ForInStep.done st
-          if c.2.1 = true then ForInStep.yield (c.1, true) else ForInStep.yield (s0.set! target p.1, true)
-        else ForInStep.yield (s0.set! target p.1, true)
-      else
-        if (eng == .pe) = true then
-          let c := forIn (m := Id) [:pre.size] (s0, false, latestPeArr[target]!) fun _ st =>
-            match st.2.2 with
-            | some cur =>
-              if (decide (k < cur) && !hbEq k cur) = true then
-                if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
-                  ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
-                else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
-              else ForInStep.done st
-            | none => ForInStep.done st
-          if c.2.1 = true then ForInStep.yield (c.1, true) else ForInStep.yield (s0, ch0)
-        else ForInStep.yield (s0, ch0)) =
-      ForInStep.yield (
-        let st1 := if p.2 = true then (s0.set! target p.1, true) else (s0, ch0)
-        if (eng == .pe) = true then
-          let c := cascadePeChainLoop hbEq latestPeArr k st1.1 false latestPeArr[target]! (List.range' 0 pre.size 1)
-          if c.2.1 = true then (c.1, true) else st1
-        else st1) := by
-    intro s0 ch0 k target eng p
-    have hEqC : ∀ s,
-        (forIn (m := Id) [:pre.size] (s, false, latestPeArr[target]!) fun _ st =>
-          match st.2.2 with
-          | some cur =>
-            if (decide (k < cur) && !hbEq k cur) = true then
-              if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
-                ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
-              else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
-            else ForInStep.done st
-          | none => ForInStep.done st) =
-        cascadePeChainLoop hbEq latestPeArr k s false latestPeArr[target]! (List.range' 0 pre.size 1) := by
-      intro s; rw [Std.Legacy.Range.forIn_eq_forIn_range', range_0_toList]; rfl
-    cases p.2 <;> cases (eng == .pe) <;> simp only [Bool.false_eq_true, ↓reduceIte]
-    · rw [hEqC s0]
-      cases (cascadePeChainLoop hbEq latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)).2.1 <;> simp
-    · rw [hEqC (s0.set! target p.1)]
-      cases (cascadePeChainLoop hbEq latestPeArr k (s0.set! target p.1) false latestPeArr[target]! (List.range' 0 pre.size 1)).2.1 <;> simp
-  -- Show `syncStep pre donations initSyncs` equals the nested pure loop
   have hEq : syncStep pre donations initSyncs =
       forIn (m := Id) (List.range' 1 (pre.size - 1) 1) (initSyncs, false)
-        (fun i st => pure (ForInStep.yield (gOuter i st))) := by
-    unfold syncStep
-    dsimp only [Id.run, bind, pure]
-    rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [1 : pre.size]), range_1_toList, Prod.eta]
-    congr 1; funext i st
-    dsimp only [gOuter, gK, gDon, gDram, gDramB, gL2, gL2B, bind, pure]
-    rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [:i]), range_0_toList]
-    simp only [← Array.forIn_toList, Prod.eta]
-    congr 1
-    congr 1
-    · congr 1; funext k st1
-      have hDonPairDoEq : ∀ (st2 : Array TaskSyncInfo × Bool),
-          (if syncDonationPairConflict donations (buildSyncFootprints pre initSyncs)[k]!
-              (buildSyncFootprints pre initSyncs)[i]! = true then
-            if (!reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k i) = true then
-              let p := syncSetSrc1Wait st2.1[i]! (buildSyncFootprints pre initSyncs)[k]!.engine
-              if p.2 = true then
-                if ((buildSyncFootprints pre initSyncs)[k]!.engine == .pe) = true then
-                  let c := forIn (m := Id) [:pre.size] (st2.1.set! i p.1, false, latestPeArr[i]!) fun _ st =>
-                    match st.2.2 with
-                    | some cur =>
-                      if (decide (k < cur) && !hbEq k cur) = true then
-                        if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
-                          ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
-                        else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
-                      else ForInStep.done st
-                    | none => ForInStep.done st
-                  if c.2.1 = true then ForInStep.yield (c.1, true) else ForInStep.yield (st2.1.set! i p.1, true)
-                else ForInStep.yield (st2.1.set! i p.1, true)
-              else
-                if ((buildSyncFootprints pre initSyncs)[k]!.engine == .pe) = true then
-                  let c := forIn (m := Id) [:pre.size] (st2.1, false, latestPeArr[i]!) fun _ st =>
-                    match st.2.2 with
-                    | some cur =>
-                      if (decide (k < cur) && !hbEq k cur) = true then
-                        if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
-                          ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
-                        else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
-                      else ForInStep.done st
-                    | none => ForInStep.done st
-                  if c.2.1 = true then ForInStep.yield (c.1, true) else ForInStep.yield (st2.1, st2.2)
-                else ForInStep.yield (st2.1, st2.2)
-            else ForInStep.yield st2
-          else ForInStep.yield st2) =
-          ForInStep.yield (syncDonationPairStep pre donations fps hbTbl latestPeArr i k st2) := by
-        intro st2
-        dsimp only [syncDonationPairStep]
-        cases syncDonationPairConflict donations (buildSyncFootprints pre initSyncs)[k]!
-            (buildSyncFootprints pre initSyncs)[i]!
-        · rfl
-        · simp only [↓reduceIte]
-          cases (!reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k i)
-          · rfl
-          · simp only [↓reduceIte]
-            exact hCascadeDoEq st2.1 st2.2 k i _ _
-      refine (hDonPairDoEq _).trans ?_
-      congr 1; congr 1
-      congr 1
-      · congr 1; funext a st2; congr 1; congr 1; funext b st3
-        dsimp only [syncDramPairStep]
-        cases (a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi)
-        · rfl
-        · simp only [↓reduceIte]
-          cases (!syncDramPairSatisfied pre (buildSyncFootprints pre initSyncs)
-            (buildHBReachTables (buildSyncFootprints pre initSyncs)).1
-            (vLatestEngArrays (buildSyncFootprints pre initSyncs)).2[i]! k i a b)
-          · rfl
-          · simp only [↓reduceIte]
-            cases (b.port == .kernel)
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              cases ((buildSyncFootprints pre initSyncs)[i]!.engine == .ne && b.port == .src1Dma)
-              · simp only [Bool.false_eq_true, ↓reduceIte]
-                cases ((buildSyncFootprints pre initSyncs)[i]!.engine == .pe && b.port == .src2Dma)
-                · simp only [Bool.false_eq_true, ↓reduceIte]
-                  exact hCascadeDoEq st3.1 st3.2 k i _ _
-                · simp only [↓reduceIte]
-                  exact hCascadeDoEq st3.1 st3.2 k i _ _
-              · simp only [↓reduceIte]
-                cases vSrc1DramReadsFromWrite (buildSyncFootprints pre initSyncs)[i - 1]!
-                  (buildSyncFootprints pre initSyncs)[i]!
-                · simp only [Bool.false_eq_true, ↓reduceIte]
-                  cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre (buildSyncFootprints pre initSyncs)[i]! i b)
-                  · simp only [Bool.false_eq_true, ↓reduceIte]
-                    exact hCascadeDoEq st3.1 st3.2 k i _ _
-                  · simp only [↓reduceIte]
-                    exact hCascadeDoEq _ true k i _ _
-                · simp only [↓reduceIte]
-                  cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre (buildSyncFootprints pre initSyncs)[i]! i b ||
-                    st3.1[i]!.src1DepDist != 0)
-                  · simp only [Bool.false_eq_true, ↓reduceIte]
-                    cases (!(k == i - 1 || reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k (i - 1)))
-                    · rfl
-                    · simp only [↓reduceIte]
-                      exact hCascadeDoEq st3.1 st3.2 k (i - 1) _ _
-                  · simp only [↓reduceIte]
-                    cases (!(k == i - 1 || reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k (i - 1)))
-                    · rfl
-                    · simp only [↓reduceIte]
-                      exact hCascadeDoEq _ true k (i - 1) _ _
-            · simp only [↓reduceIte]
-              cases (buildSyncFootprints pre initSyncs)[i]!.extProducerTask with
-              | none => rfl
-              | some p =>
-                by_cases hkp : k < p
-                · simp only [hkp, ↓reduceIte]
-                  exact hCascadeDoEq st3.1 st3.2 k p _ _
-                · simp only [hkp, ↓reduceIte]
-      · funext a st2; congr 1; congr 1; funext b st3
-        dsimp only [syncL2PairStep]
-        cases ((a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi)
-        · rfl
-        · simp only [↓reduceIte]
-          cases (!syncL2PairSatisfied (buildSyncFootprints pre initSyncs)
-            (buildHBReachTables (buildSyncFootprints pre initSyncs)).1
-            (buildHBReachTables (buildSyncFootprints pre initSyncs)).2
-            (vLatestEngArrays (buildSyncFootprints pre initSyncs)).1[i]!
-            (vLatestEngArrays (buildSyncFootprints pre initSyncs)).2[i]! k i a b)
-          · rfl
-          · simp only [↓reduceIte]
-            cases ((buildSyncFootprints pre initSyncs)[i]!.engine == .pe &&
-              (b.role == .src2Stage || b.role == .src2L2))
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              exact hCascadeDoEq st3.1 st3.2 k i _ _
-            · simp only [↓reduceIte]
-              exact hCascadeDoEq st3.1 st3.2 k i _ _
-    · funext d st1
-      dsimp only [syncDonationStep]
-      cases (d.firstWriteTask == i && decide (d.lastReadTask < i))
-      · rfl
-      · simp only [↓reduceIte]
-        cases (!syncDonationSatisfied (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 d)
-        · rfl
-        · simp only [↓reduceIte]
-          exact hCascadeDoEq st1.1 st1.2 d.lastReadTask i _ _
+        (fun i st => pure (ForInStep.yield (gOuter i st))) :=
+    syncStep_eq_loop pre donations initSyncs
   -- Prove MonoStep for gDram, gL2, gK, gDon, gOuter
   have hDramMono : ∀ i, 1 ≤ i → i < pre.size → ∀ k < i,
       MonoStep (SyncLoopInv pre) (SyncStepMono pre) (syncProgressMeasure pre) (gDram i k) ∧

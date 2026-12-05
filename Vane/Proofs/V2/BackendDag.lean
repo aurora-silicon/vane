@@ -1,4 +1,7 @@
 import Vane.Proofs.V2.BackendDag.Core
+import Vane.Proofs.V2.BackendDag.Conv
+import Vane.Proofs.V2.BackendDag.Pool
+import Vane.Proofs.V2.BackendDag.Reduce
 import Vane.Proofs.V2.BackendDag.View
 import Vane.Proofs.V2.BackendDag.Matmul
 

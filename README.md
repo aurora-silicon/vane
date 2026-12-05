@@ -1,26 +1,39 @@
 # vane
 
-A Lean 4 compiler and safety verifier targeting Neural Engine (ANE) hardware on Linux via the `accel/ane` kernel driver, paired with a zero-dependency Go device runner and reference harness.
+A Lean 4 compiler, static safety verifier, and formally verified translation-validation stack targeting Neural Engine (ANE) hardware on Linux via the `accel/ane` kernel driver, paired with a zero-dependency Go device runner and reference harness.
 
 ## Goals
 
 - **Hardware-verified compilation:** Emit ANE task descriptors and HWX program containers from an explicit, width-checked machine register model verified directly on Linux hardware (default kernel command line, no extra kernel parameters).
 - **Safety by construction:** Statically verify bitfield bounds, tiling legality, 2 MiB L2 SRAM footprints, PE anti-hang channel strides, `[DL]` PE direct-write rules, 128-byte LUT table invariants, kernel chunk-slot limits and carry-over clearing, alignment, DMA surface/scratch extents, and whole-program multi-task hazard freedom (S1–S5) before emitting binaries.
-- **Reproducible on-device testing:** Every supported operator ships with independent float64, Q15.16, RNA16, and 128-byte LUT reference models and a static Linux `arm64` device runner (`vane-runner`).
+- **Bit-exact formal verification:** Prove end-to-end equivalence from CoreIR graphs through lowering, multi-task synchronization, spatial H/W-strip splitting, and buffer donation to concurrent HWX execution against a bit-exact machine semantics (`Vane/Spec/Machine.lean`), audited with zero `sorry`/custom axioms.
+- **Reproducible on-device testing:** Every supported operator ships with independent float64, Q15.16, RNA16, and 128-byte LUT reference models, a Lean bit-exact simulator (`vane sim-hwx`), and a static Linux `arm64` device runner (`vane-runner`).
+
+## Formal Verification & Silicon Evidence
+
+`vane` uses a two-layer verification architecture:
+
+1. **Frozen Static Safety Verifier (TCB):** `Vane/Verify.lean` is an independent static safety verifier whose import closure is pinned by `lean-guard tcb` to five low-level modules (`Vane.Binary`, `Vane.TaskStream`, `Vane.Hwx`, `Vane.Register`, `Vane.Reach`). Every emitted HWX binary is verified before output for register/tiling legality, L2/DRAM bounds, and multi-task synchronization hazard freedom.
+2. **Bit-Exact Machine Semantics & Verified Translation Validation (`--strict-verified`):** `Vane/Spec/Machine.lean` defines a bit-exact machine model covering fp16 PE ops, Q15.16 `kh×kw` NE convolutions (dense & depthwise), general 128-byte NE LUTs (with pre-scaling and input shift), PE/NE pooling, PE/NE reductions, 4D NE views (reshape/transpose), and batched/head-stacked NE matmul. Every spec file under `Vane/Spec/`, `Vane/Lut.lean`, and `Vane/IR/{Graph,Semantics,Validate}.lean` is SHA-256 pinned in `spec-pins.sha256` (`lean-guard pins`), and `vane-audit` + `leanchecker` + `lean-guard` verify that all proofs in `Vane.Proofs` replay cleanly through the Lean kernel using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`) with 32 pinned transitive closure digests (`requiredClosureHashes`).
+3. **Hardware Evidence:** `Vane/Spec/EVIDENCE.md` (pinned to the SHA-256 of `Vane/Spec/Machine.lean` via `lean-guard evidence`) records byte-identical comparisons between `vane sim-hwx` and real Linux `accel/ane` hardware runs on Apple M4 Air (H16) and M5 Air (H17) across PE, NE activation/LUT, `kh×kw` convolution, pooling, reductions, views, matmul, SDPA, Transformer blocks, H/W-strips, SOK channel splits, and multi-output DAGs.
 
 ## Building & Testing
 
-### Lean 4 Compiler & Verifier
+### Lean 4 Compiler, Verifier & Proof Audit
 
 ```bash
 lake build
 lake exe vane-test
+LEAN_PATH=.lake/build/lib/lean lake exe vane-audit
+LEAN_PATH=.lake/build/lib/lean leanchecker Vane Vane.Proofs
+go run ./cmd/lean-guard selftest && go run ./cmd/lean-guard forbidden . && \
+  go run ./cmd/lean-guard tcb . && go run ./cmd/lean-guard pins . && go run ./cmd/lean-guard evidence .
 ```
 
 ### Go Device Runner & Reference Harness
 
 ```bash
-go test -v ./...
+go test -race -v ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 ```
 
@@ -30,15 +43,15 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 nix build .#vane
 nix build .#vane-runner
 nix build .#vane-runner-arm64
-nix flake check   # Lean tests, proof/axiom audit, verifier TCB gate, gofmt/vet, go test -race
+nix flake check   # Lean tests, proof/axiom audit, leanchecker, verifier TCB/pins/evidence gates, gofmt/vet, go test -race
 ```
 
 ## CLI Quick Reference
 
-### `vane` (Lean 4 Compiler & Static Verifier)
+### `vane` (Lean 4 Compiler, Static Verifier & Simulator)
 
 ```bash
-# Compile a single-task fp16 1x1 convolution with optional ReLU or fused 128-byte LUT activation
+# Compile a single-task fp16/quantized 1x1 convolution with optional ReLU or fused 128-byte LUT activation
 vane compile-conv1x1 \
   --target h17 \
   --h 16 --w 32 --cin 64 --cout 64 \
@@ -47,8 +60,7 @@ vane compile-conv1x1 \
   --act gelu \
   --out-dir out1x1/
 
-# Compile a single-task fp16 dense or depthwise 3x3 convolution (stride 1 or 2, same or valid)
-# with optional ReLU or fused 128-byte LUT activation
+# Compile a single-task fp16/quantized dense or depthwise 3x3 convolution (stride 1 or 2, same or valid)
 vane compile-conv3x3 \
   --target h17 \
   --mode dense \
@@ -58,6 +70,14 @@ vane compile-conv3x3 \
   --bias bias.bin \
   --act silu \
   --out-dir out3x3/
+
+# Compile a single-task linear projection (with optional fp16/int8/int4/pal weight formats)
+vane compile-linear \
+  --target h17 \
+  --m 16 --k 64 --n 64 \
+  --weights weights.bin \
+  --bias bias.bin \
+  --out-dir out_linear/
 
 # Compile a Planar Engine (PE) 1-source unary/scalar/chain or 2-source broadcasted binary op
 vane compile-pe \
@@ -74,19 +94,52 @@ vane compile-lut \
   --h 16 --w 32 --c 8 \
   --out-dir out_lut/
 
-# Compile a multi-task DAG (conv1x1, conv3x3, PE, LUT) with automatic L2-resident chaining and DRAM scratch reuse
+# Compile a pooling op (max or avg)
+vane compile-pool \
+  --target h17 \
+  --op max --h 16 --w 16 --c 8 \
+  --kh 2 --kw 2 --sh 2 --sw 2 --pad valid \
+  --out-dir out_pool/
+
+# Compile a reduction op (sum, mean, max, min, l1, sum_square, l2, inv_sum, rsqrt_sum_square, rsqrt_mean_square)
+vane compile-reduce \
+  --target h17 \
+  --op sum --h 8 --w 16 --c 4 --axes w \
+  --out-dir out_reduce/
+
+# Compile a view op (transpose, slice, concat, split, reshape)
+vane compile-view \
+  --target h17 \
+  --op transpose --h 8 --w 16 --c 4 --perm 0,1,3,2 \
+  --out-dir out_view/
+
+# Compile a batched fp16 matmul (with optional --transpose-a, --transpose-b, --scale)
+vane compile-matmul \
+  --target h17 \
+  --b 2 --m 16 --k 32 --n 16 \
+  --out-dir out_matmul/
+
+# Compile a multi-task graph DAG (add --strict-verified for fail-closed translation validation)
 vane compile-graph \
   --spec vec_graph/graph_resolved.json \
+  --strict-verified \
   --out-dir out_graph/
+
+# Compile an ONNX model directly in Lean 4 (with optional SafeTensors weights; --strict-verified covers fp16 graphs only and cannot be combined with --quantize)
+vane compile-onnx \
+  --target h17 \
+  --model model.onnx \
+  --strict-verified \
+  --out-dir out_onnx/
+
+# Simulate an HWX program bit-exactly against Vane/Spec/Machine.lean
+vane sim-hwx --hwx out_graph/program.hwx --input vec_graph/input0.bin --out sim_out.bin
 
 # Validate an HWX container, LOAD sections, and whole-program S1-S5 multi-task safety
 vane validate --hwx out_graph/program.hwx --sections out_graph/ --check-tasks
 
 # Derive the 4 host-built LOAD sections from an HWX container
 vane sections --hwx out3x3/program.hwx --out-dir sections/
-
-# Emit a minimal demo container
-vane emit-demo --target h17 --out-dir demo/ --with-kernel --with-scratch
 ```
 
 ### `vane-runner` (Go Device Runner & Reference Harness)
@@ -130,4 +183,4 @@ vane-runner compare-surface \
 
 ## Status
 
-Milestone 4 (Multi-task DAG compiler with L2-resident chaining, automatic L2-to-DRAM spilling, liveness-based DRAM scratch reuse via `__DATA,__bss`, shared `__KERN_0` kernel packing, whole-program S1–S5 static hazard verifier, formally verified interval allocator and forward-edge transitive closure in Lean 4, and Go multi-task DAG reference evaluator and alternating-input runner). See [ROADMAP.md](ROADMAP.md) for upcoming milestones.
+Active Milestone 5 (`wip/v2`): multi-layer IR (`HighOp` → `CoreOp` → `AneProgram` → HWX) with direct Lean 4 ONNX/SafeTensors compilation (`compile-onnx`, `inspect-safetensors`), fail-closed `--strict-verified` translation validation, spatial H-strip and W-strip splitting, SOK channel splitting, multi-output packed surfaces, and bit-exact verified lowering for `kh×kw` dense/depthwise convolutions, PE ops, all 25 standalone/fused NE activation ops (`copy`, `relu`, and 23 LUTs), PE/NE pooling, PE/NE reductions, softmax/LayerNorm/RMSNorm, 4D views (reshape/transpose), batched/head-stacked matmul, multi-head SDPA, and Transformer blocks — verified byte-identically against `Vane/Spec/Machine.lean` on M4 Air (H16) and M5 Air (H17). Buffer donation is formally verified (`runProgramConcurrentDonated`) and its donation-synchronized HWX binaries ran byte-identically on distinct Linux ABI v3 surfaces (Linux ABI v3 does not yet expose physical input/output BO aliasing). See [ROADMAP.md](ROADMAP.md) for upcoming work.
