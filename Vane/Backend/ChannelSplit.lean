@@ -2,7 +2,7 @@ module
 
 public import Vane.Ane.Types
 
-@[expose] public section
+public section
 
 namespace Vane.Backend.ChannelSplit
 

@@ -2,7 +2,11 @@ module
 
 public import Vane.Lut
 public import Vane.Pool
+import all Vane.Lut
+import all Vane.Pe
+import all Vane.Pool
 import Vane.Proofs.WordLayout
+public import Vane.Tiling
 
 public section
 

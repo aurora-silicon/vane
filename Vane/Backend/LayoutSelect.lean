@@ -1,10 +1,10 @@
 module
 
-public import Vane.IR.Validate
-public import Vane.IR.Passes.Quantize
 public import Vane.Backend.ValidateCoreToAne
+import Vane.IR.Passes.Quantize
+import Vane.IR.Validate
 
-@[expose] public section
+public section
 
 namespace Vane.Backend.LayoutSelect
 
@@ -1375,7 +1375,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
   }
 
 /-- Finalize `lowerCoreToAne` by running the Option A CoreIR → AneProgram translation validator. -/
-def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram)
+@[expose] def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram)
     (strict : Bool := false) :
     Except String AneProgram := do
   Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog strict
@@ -1383,7 +1383,7 @@ def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram)
 
 /-- Lower a validated rank-N `SSAGraph CoreOp` into a 4D `[1, C, H, W]` value-semantic
     `AneProgram` (`SSAGraph AneOp`), validated by `Vane.Backend.ValidateCoreToAne.validateCoreToAne`. -/
-def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
+@[expose] def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   let prog ← lowerCoreToAneRaw g opts
   finalizeLowerCoreToAne g prog opts.strictVerified

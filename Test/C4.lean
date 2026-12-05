@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.IR.Passes.DecomposeConv
+import Vane.IR.Semantics
 
 open Vane.Binary
 open Vane.Float16
@@ -41,7 +42,6 @@ open Vane.Quant
 open Vane.IR
 open Vane.Ane
 open Vane.Machine
-open Vane.Backend.MemoryPlan
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower

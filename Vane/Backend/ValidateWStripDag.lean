@@ -40,7 +40,6 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Backend.Cascade
 open Vane.Backend.ValidatePe
-open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 
 /-- Windowed `.chw` `MemRegion` reading columns `[w0, w0 + curW)` from an `H = 1` input surface. -/

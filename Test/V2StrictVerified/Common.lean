@@ -2,7 +2,11 @@ module
 
 public import Vane.Backend.SyncAndEmit
 public import Vane.IR.Semantics
+public import Vane.Spec.PeAneDesc
+import Vane.Backend.ChannelSplit
+import Vane.Backend.MemoryPlan
 import Vane.Spec.MachineMicroOp
+import Vane.Backend.Cascade
 
 public section
 
@@ -11,7 +15,6 @@ open Vane.Float16
 open Vane.TaskStream
 open Vane.Hwx
 open Vane.Register
-open Vane.Reach
 open Vane.Verify
 open Vane.Pe
 open Vane.Lut
@@ -20,10 +23,6 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.LayoutSelect
 open Vane.Backend.ValidateCoreToAne
-open Vane.Backend.ValidateNeAct
-open Vane.Backend.ValidateDag
-open Vane.Backend.ValidateStripDag
-open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine

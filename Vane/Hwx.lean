@@ -2,7 +2,7 @@ module
 
 public import Vane.TaskStream
 
-@[expose] public section
+public section
 
 namespace Vane.Hwx
 

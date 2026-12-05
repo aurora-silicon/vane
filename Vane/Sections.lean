@@ -2,7 +2,7 @@ module
 
 public import Vane.Hwx
 
-@[expose] public section
+public section
 
 namespace Vane.Sections
 

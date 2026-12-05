@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.V2.CoreToHwx.Common
+import all Vane.Pool
 import Vane.Proofs.CoreIR
 import Vane.Proofs.V2.BackendDag.Conv
 

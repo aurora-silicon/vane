@@ -1,6 +1,7 @@
 module
 
 public import Vane.Backend.SyncAndEmit
+public import Vane.Spec.PeAneDesc
 
 @[expose] public section
 

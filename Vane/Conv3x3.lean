@@ -11,11 +11,9 @@ open Vane.Hwx
 open Vane.Sections
 open Vane.Register
 open Vane.Tiling
-open Vane.Verify
 open Vane.Conv
 
 export Vane.Conv (ConvActivation stride2TapSlots isNonZeroFp16 maxSparseBodyBytes encodeSparseStream decodeSparseStream)
-export Vane.Verify (verifyConv3x3Task verifyConvTask verifyConvHwxTasks)
 
 /-- Complete compilation artifact for a single-task fp16 3x3 convolution (dense or depthwise). -/
 structure CompiledConv3x3 where

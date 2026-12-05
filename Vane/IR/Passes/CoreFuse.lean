@@ -1,8 +1,9 @@
 module
 
-public import Vane.IR.Passes.ViewSimplify
+public import Vane.IR.Rewrite
+import Vane.IR.Passes.ViewSimplify
 
-@[expose] public section
+public section
 
 namespace Vane.IR
 

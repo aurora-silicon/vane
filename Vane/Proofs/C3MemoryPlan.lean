@@ -1,6 +1,8 @@
 module
 
 public import Vane.Backend.MemoryPlan
+import all Vane.View
+import all Vane.Backend.MemoryPlan
 
 public section
 

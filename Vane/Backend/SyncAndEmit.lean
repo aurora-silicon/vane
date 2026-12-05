@@ -1,11 +1,12 @@
 module
 
-public import Vane.Backend.ChannelSplit
-public import Vane.Backend.MemoryPlan
-public import Vane.Backend.ValidateStripDag
-public import Vane.Backend.ValidateWStripDag
+public import Vane.Machine.Types
+import Vane.Backend.ChannelSplit
+import Vane.Backend.MemoryPlan
+import Vane.Backend.ValidateStripDag
+import Vane.Backend.ValidateWStripDag
 
-@[expose] public section
+public section
 
 namespace Vane.Backend.SyncAndEmit
 

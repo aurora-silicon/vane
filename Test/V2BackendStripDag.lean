@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Vane.IR.Passes.ViewSimplify
 import Vane.Backend.LayoutSelect
+import Vane.Backend.ValidateStripDag
 
 open Vane.Binary
 open Vane.Float16

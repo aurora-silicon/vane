@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Vane.Backend.ValidateNeAct
 
 open Vane.Binary
 open Vane.Float16

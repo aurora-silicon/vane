@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
+import all Vane.Verify
 
 public section
 

@@ -1,6 +1,8 @@
 module
 
 public import Vane.View
+import all Vane.View
+import all Vane.Verify
 import Vane.Proofs.WordLayout
 
 public section

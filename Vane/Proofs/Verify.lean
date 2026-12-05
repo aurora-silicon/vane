@@ -1,9 +1,11 @@
 module
 
 public import Vane.Verify
+import all Vane.Verify
 import Vane.Proofs.Alloc
 import Vane.Proofs.DmaView
 import Vane.Proofs.WordLayout
+public import Vane.Reach
 
 public section
 

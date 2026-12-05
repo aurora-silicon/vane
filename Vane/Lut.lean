@@ -1,11 +1,11 @@
 module
 
-public import Vane.Float16
-public import Vane.Tiling
 public import Vane.Program
-public import Vane.Verify
+import Vane.Float16
+import Vane.Tiling
+import Vane.Verify
 
-@[expose] public section
+public section
 
 namespace Vane.Lut
 

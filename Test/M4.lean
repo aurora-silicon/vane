@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Vane.Reach
 
 open Vane.Binary
 open Vane.Float16

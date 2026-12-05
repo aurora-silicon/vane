@@ -1,6 +1,9 @@
 module
 
 public import Vane.Spec.FrozenBackendPe
+import all Vane.Pe
+import all Vane.Backend.SyncAndEmit
+public import Vane.Backend.ValidatePe
 
 public section
 

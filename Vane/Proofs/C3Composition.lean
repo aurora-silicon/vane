@@ -4,6 +4,10 @@ public import Vane.Proofs.Verify
 public import Vane.Proofs.C3Backend
 public import Vane.Proofs.C3MemoryPlan
 public import Vane.Proofs.C3Sync
+import all Vane.Verify
+import all Vane.View
+import all Vane.Backend.MemoryPlan
+import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
 import Vane.Proofs.C3Emit
 import Vane.Proofs.CoreIR

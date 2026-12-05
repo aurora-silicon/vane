@@ -1,6 +1,8 @@
 module
 
 public import Vane.Spec.FrozenStripE2E
+import all Vane.Backend.SyncAndEmit
+import all Vane.Backend.ValidateDag
 import Vane.Proofs.CoreIR
 import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.BackendNeAct
@@ -10,6 +12,8 @@ import Vane.Proofs.V2.CoreToHwx
 import Vane.Proofs.V2.DonatedConcurrent
 import Vane.Proofs.V2.MachineFootprint.Refinement
 import Vane.Proofs.ViewSimplify
+public import Vane.Backend.ValidateStripDag
+public import Vane.Backend.ValidateWStripDag
 
 public section
 
@@ -1351,29 +1355,29 @@ private theorem validateStripDagHwx_sound_desc
       ∀ (ch : Fin desc.outDims.c) (r : Fin desc.outDims.h) (col : Fin desc.outDims.w),
         elem desc.outDims y ch r col = some (desc.eval hValid xs ch r col) := by
   unfold validateStripDagHwx at hVal; rw [hDesc] at hVal
-  obtain ⟨_, _, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨_, hSCountGt1, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨_, hOutGe1B, hVal⟩ := ex_bind_sd hVal
+  obtain ⟨_, _, hv1⟩ := ex_bind_sd hVal; clear hVal
+  obtain ⟨_, hSCountGt1, hv2⟩ := ex_bind_sd hv1; clear hv1
+  obtain ⟨_, hOutGe1B, hv3⟩ := ex_bind_sd hv2; clear hv2
   have hOutGe1 : 1 ≤ aneOut.stripHeight := by simpa using guardOk_sd hOutGe1B
-  obtain ⟨_, hFullDimsOk, hVal⟩ := ex_bind_sd hVal
+  obtain ⟨_, hFullDimsOk, hv4⟩ := ex_bind_sd hv3; clear hv3
   have hFullDimsOk := guardOk_sd hFullDimsOk
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hFullDimsOk
   have hFullGt1 : 1 < desc.outDims.h := hFullDimsOk.1
-  obtain ⟨_, hSCountEqB, hVal⟩ := ex_bind_sd hVal
+  obtain ⟨_, hSCountEqB, hv5⟩ := ex_bind_sd hv4; clear hv4
   have hSCountEq : aneOut.stripCount = ceilDiv desc.outDims.h aneOut.stripHeight :=
     beq_iff_eq.mp (guardOk_sd hSCountEqB)
-  obtain ⟨text, hSlice, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨tasks, hDecode, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨_, hTGe, hVal⟩ := ex_bind_sd hVal; have hTGe : 1 ≤ tasks.size := by simpa using guardOk_sd hTGe
-  obtain ⟨_, _, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨_, hInSz, hVal⟩ := ex_bind_sd hVal; have hInSz := beq_iff_eq.mp (guardOk_sd hInSz)
-  obtain ⟨_, hOutSz, hVal⟩ := ex_bind_sd hVal; have hOutSz := beq_iff_eq.mp (guardOk_sd hOutSz)
-  obtain ⟨_, hInNdB, hVal⟩ := ex_bind_sd hVal; have hInNdB := guardOk_sd hInNdB
-  obtain ⟨_, hOutNdB, hVal⟩ := ex_bind_sd hVal; have hOutNdB := guardOk_sd hOutNdB
-  obtain ⟨out0, hOut0, hVal⟩ := ex_bind_sd hVal; have hOut0 := requireSome_sd hOut0
-  obtain ⟨_, _, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨inMap, hInMap, hVal⟩ := ex_bind_sd hVal
-  obtain ⟨radii, _, hLoop⟩ := ex_bind_sd hVal
+  obtain ⟨text, hSlice, hv6⟩ := ex_bind_sd hv5; clear hv5
+  obtain ⟨tasks, hDecode, hv7⟩ := ex_bind_sd hv6; clear hv6
+  obtain ⟨_, hTGe, hv8⟩ := ex_bind_sd hv7; clear hv7; have hTGe : 1 ≤ tasks.size := by simpa using guardOk_sd hTGe
+  obtain ⟨_, _, hv9⟩ := ex_bind_sd hv8; clear hv8
+  obtain ⟨_, hInSz, hv10⟩ := ex_bind_sd hv9; clear hv9; have hInSz := beq_iff_eq.mp (guardOk_sd hInSz)
+  obtain ⟨_, hOutSz, hv11⟩ := ex_bind_sd hv10; clear hv10; have hOutSz := beq_iff_eq.mp (guardOk_sd hOutSz)
+  obtain ⟨_, hInNdB, hv12⟩ := ex_bind_sd hv11; clear hv11; have hInNdB := guardOk_sd hInNdB
+  obtain ⟨_, hOutNdB, hv13⟩ := ex_bind_sd hv12; clear hv12; have hOutNdB := guardOk_sd hOutNdB
+  obtain ⟨out0, hOut0, hv14⟩ := ex_bind_sd hv13; clear hv13; have hOut0 := requireSome_sd hOut0
+  obtain ⟨_, _, hv15⟩ := ex_bind_sd hv14; clear hv14
+  obtain ⟨inMap, hInMap, hv16⟩ := ex_bind_sd hv15; clear hv15
+  obtain ⟨radii, _, hLoop⟩ := ex_bind_sd hv16; clear hv16
   have hOutsEq : info.surfaces.filter (·.direction == .output) = #[out0] := by
     cases h : info.surfaces.filter (·.direction == .output) with
     | mk l => cases l with

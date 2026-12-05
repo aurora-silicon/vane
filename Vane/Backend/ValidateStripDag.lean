@@ -2,6 +2,7 @@ module
 
 public import Vane.Backend.Cascade
 public import Vane.Backend.ValidateDag
+public import Vane.Backend.ValidateNeAct
 
 @[expose] public section
 

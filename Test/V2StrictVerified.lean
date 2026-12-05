@@ -4,6 +4,8 @@ public import Test.V2StrictVerified.Common
 public import Test.V2StrictVerified.Lut
 public import Test.V2StrictVerified.Reduce
 public import Test.V2StrictVerified.MatmulView
+import Vane.Backend.ValidateStripDag
+import Vane.Backend.ValidateWStripDag
 
 open Vane.Binary
 open Vane.Float16

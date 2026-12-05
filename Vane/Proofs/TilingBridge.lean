@@ -2,6 +2,7 @@ module
 
 public import Vane.Matmul
 public import Vane.Conv
+import all Vane.Conv
 import Vane.Proofs.Alloc
 import Vane.Proofs.WordLayout
 

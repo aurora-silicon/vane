@@ -2,8 +2,11 @@ module
 
 public import Vane.Alloc
 public import Vane.Pe
+public import Vane.Verify
+import Vane.Float16
+import Vane.Tiling
 
-@[expose] public section
+public section
 
 namespace Vane.Pool
 

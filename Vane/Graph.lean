@@ -2,7 +2,7 @@ module
 
 public import Vane.Backend.SyncAndEmit
 
-@[expose] public section
+public section
 
 namespace Vane.Graph
 

@@ -1,9 +1,11 @@
 module
 
 public import Vane.Spec.DagAneDesc
-public import Vane.Backend.ValidateNeAct
+public import Vane.Backend.ValidatePe
+public import Vane.Reach
+import Vane.Backend.ValidateNeAct
 
-@[expose] public section
+public section
 
 /-!
 # Translation validator for multi-task PE + standalone NE activation DAG programs
@@ -45,7 +47,7 @@ open Vane.Backend.ValidateNeAct
 abbrev LiveLocMap := List (ValueId × Machine.MemRegion × TensorDims × Bool)
 
 /-- Look up the live `MemRegion`, dimensions, and `isNormed` flag bound to `v`. -/
-def lookupLoc (loc : LiveLocMap) (v : ValueId) : Option (Machine.MemRegion × TensorDims × Bool) :=
+@[expose] def lookupLoc (loc : LiveLocMap) (v : ValueId) : Option (Machine.MemRegion × TensorDims × Bool) :=
   match loc with
   | [] => none
   | (k, reg, d, normed) :: rest => if k == v then some (reg, d, normed) else lookupLoc rest v
@@ -878,7 +880,7 @@ def validateDagNeViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array
   pure (dstReg, srcStage?.toList ++ dstStage?.toList)
 
 /-- Validate a standalone `.neView` / `.neAct` plain copy task (applying `neNorm`) reading `expSrc`. -/
-def validateDagViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (task : DecodedTask)
+@[expose] def validateDagViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (task : DecodedTask)
     (dims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
     Except String (Machine.MemRegion × List Machine.L2Range) := do
   let ws := task.writes
@@ -1874,7 +1876,7 @@ def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
 
 /-- Find the index of `surf` inside `info.surfaces` by matching section VM address
     (matching `Vane.Verify.findSurfaceIndex`). -/
-def surfaceIndexOf (info : HwxInfo) (surf : ValidatedSurface) : Nat :=
+@[expose] def surfaceIndexOf (info : HwxInfo) (surf : ValidatedSurface) : Nat :=
   (info.surfaces.findIdx? fun s => s.sect.addr == surf.sect.addr).getD 0
 
 /-- Validate buffer donation safety directly against the independently verified HWX footprints:
@@ -1883,7 +1885,7 @@ def surfaceIndexOf (info : HwxInfo) (surf : ValidatedSurface) : Nat :=
       distinct in-bounds input/output indices, exact surface span & tensor dims match, and
       for EVERY `(inIdx, outIdx)` donation, EVERY reader `k` of `inSurf[inIdx]` and EVERY
       writer `i` of `outSurf[outIdx]` satisfies `k < i && reachB hbTbl k i`. -/
-def validateDonationsHwxRaw (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+@[expose] def validateDonationsHwxRaw (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     (machineDonations : Array (Nat × Nat)) : Except String Unit := do
   if aneIn.donations.isEmpty && machineDonations.isEmpty then
     return ()

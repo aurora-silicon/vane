@@ -4,6 +4,7 @@ public import Test.Harness
 import Vane.IR.Pipeline
 import Test.V2StrictVerified.Common
 import Vane.Backend.LayoutSelect
+import Vane.Backend.ValidateStripDag
 
 open Vane.Binary
 open Vane.Float16
@@ -22,7 +23,6 @@ open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
-open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx

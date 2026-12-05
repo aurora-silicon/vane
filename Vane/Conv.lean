@@ -2,9 +2,9 @@ module
 
 public import Vane.Quant
 public import Vane.Lut
-public import Vane.View
+import Vane.View
 
-@[expose] public section
+public section
 
 namespace Vane.Conv
 

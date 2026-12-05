@@ -2,7 +2,7 @@ module
 
 public import Vane.Ane.Types
 
-@[expose] public section
+public section
 
 namespace Vane.Backend.Cascade
 
@@ -59,22 +59,22 @@ structure CascadePlan where
 -- ============================================================================
 
 /-- Disjoint output row (or column) band `[lo, hi)` for strip `s` of extent `full` at strip size `step`. -/
-def stripOutBand (full step s : Nat) : Nat × Nat :=
+@[expose] def stripOutBand (full step s : Nat) : Nat × Nat :=
   let lo := s * step
   (lo, min full (lo + step))
 
 /-- Clamped input halo interval `[inLo, inHi)` required to produce output rows `[lo, hi)` with radius `rad`. -/
-def haloInBand (hFull rad lo hi : Nat) : Nat × Nat :=
+@[expose] def haloInBand (hFull rad lo hi : Nat) : Nat × Nat :=
   let inLo := if lo >= rad then lo - rad else 0
   let inHi := min hFull (hi + rad)
   (inLo, inHi)
 
 /-- Top boundary zero-padding (`1` at top edge `outLo = 0`, `0` for interior/bottom strips). -/
-def stripPadTop (outLo : Nat) : Nat :=
+@[expose] def stripPadTop (outLo : Nat) : Nat :=
   if outLo == 0 then 1 else 0
 
 /-- Bottom boundary zero-padding (`1` at bottom edge `outHi = hFull`, `0` for top/interior strips). -/
-def stripPadBot (outHi hFull : Nat) : Nat :=
+@[expose] def stripPadBot (outHi hFull : Nat) : Nat :=
   if outHi == hFull then 1 else 0
 
 /-- Compute cumulative wavefront lag per layer for rolling halo cascades:

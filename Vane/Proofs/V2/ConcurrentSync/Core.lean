@@ -1,6 +1,8 @@
 module
 
 public import Vane.Spec.ConcurrentMachine
+import all Vane.Verify
+import all Vane.Backend.SyncAndEmit
 public import Vane.Proofs.Verify
 
 public section

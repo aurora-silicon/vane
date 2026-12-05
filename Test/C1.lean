@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.IR.Pipeline
+import Vane.IR.ToGraph
 
 open Vane.Binary
 open Vane.Float16

@@ -2,7 +2,9 @@ module
 
 public import Test.Harness
 import Test.V2StrictVerified.Common
+import Vane.IR.Passes.Decompose
 import Vane.Spec.CoreFp16Sem
+import Vane.Backend.ValidateDag
 
 open Vane.Binary
 open Vane.Float16
@@ -16,10 +18,7 @@ open Vane.Lut
 open Vane.Pool
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
-open Vane.Backend.ValidateStripDag
-open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx

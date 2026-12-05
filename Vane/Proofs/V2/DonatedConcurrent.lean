@@ -4,6 +4,7 @@ public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
 import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.ConcurrentSync.Core
 import Vane.Proofs.V2.MachineFootprint.Refinement
+public import Vane.Backend.ValidateDag
 
 public section
 

@@ -8,7 +8,6 @@ namespace Vane.IR
 
 open Vane.Binary
 open Vane.Float16
-open Vane.View
 
 -- ============================================================================
 -- Pure ONNX / TensorIR Validation Helpers (Shared with Frontend & Formal Proofs)

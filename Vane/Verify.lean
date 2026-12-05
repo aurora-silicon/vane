@@ -2,9 +2,9 @@ module
 
 public import Vane.Hwx
 public import Vane.Register
-public import Vane.Reach
+import Vane.Reach
 
-@[expose] public section
+public section
 
 namespace Vane.Verify
 
@@ -423,6 +423,8 @@ private def vVerifyQuantChunkBytes
 -- Public task classification, BAR resolution, and multi-task footprint types
 -- ============================================================================
 
+@[expose] public section
+
 /-- High-level task kind recognized by the static safety verifier. -/
 inductive TaskKind where
   | neConv
@@ -505,6 +507,8 @@ inductive WriteCoverage where
   | periodic (start innerLen outerCount outerStride : Nat)
   | sparse
   deriving Repr, BEq, DecidableEq, Inhabited
+
+end
 
 /-- Classify the exact written byte set of a 4D/5D strided fp16 `resDma` write
     `(batchN, dOut, rch, h, rw)` at `outOff` with strides `(outNSt, outDSt, outPlaneSt, outRowSt)`. -/

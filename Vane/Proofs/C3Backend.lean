@@ -5,6 +5,9 @@ public import Vane.IR.Semantics
 public import Vane.IR.Passes.Decompose
 public import Vane.Backend.ChannelSplit
 public import Vane.Backend.Cascade
+import all Vane.View
+import all Vane.Backend.ChannelSplit
+import all Vane.Backend.Cascade
 
 public section
 

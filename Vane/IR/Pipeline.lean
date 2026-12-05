@@ -4,6 +4,7 @@ public import Vane.IR.Passes.ConstFold
 public import Vane.IR.Passes.Decompose
 public import Vane.IR.Passes.CoreFuse
 public import Vane.IR.Passes.DecomposeConv
+public import Vane.IR.Passes.ViewSimplify
 
 @[expose] public section
 

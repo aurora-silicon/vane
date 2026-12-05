@@ -1,10 +1,10 @@
 module
 
 public import Vane.Graph
-public import Vane.IR.Passes.Quantize
-public import Vane.IR.Validate
+import Vane.IR.Passes.Quantize
+import Vane.IR.Validate
 
-@[expose] public section
+public section
 
 namespace Vane.IR.ToGraph
 

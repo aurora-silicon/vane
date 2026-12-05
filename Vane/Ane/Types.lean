@@ -1,6 +1,7 @@
 module
 
 public import Vane.IR.Graph
+public import Vane.View
 
 @[expose] public section
 

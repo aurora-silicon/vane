@@ -282,6 +282,16 @@
               echo "lake-shake: forbidden shake bypass annotation (shake: keep)" >&2
               exit 1
             fi
+            # lake shake unconditionally preserves `import all` lines; restrict
+            # them strictly to private imports inside Vane/Proofs/.
+            if grep -rnE --exclude-dir=.lake --include='*.lean' '^[[:space:]]*(public|meta)[[:space:]].*\bimport[[:space:]]+all\b' . >&2; then
+              echo "lake-shake: forbidden public/meta import all (import all must be a private import inside Vane/Proofs/)" >&2
+              exit 1
+            fi
+            if grep -rnE --exclude-dir=.lake --include='*.lean' '^[[:space:]]*(private[[:space:]]+)?import[[:space:]]+all\b' . | grep -v '^\./Vane/Proofs/' >&2; then
+              echo "lake-shake: forbidden import all outside Vane/Proofs/" >&2
+              exit 1
+            fi
             missing=0
             while IFS= read -r f; do
               rel="''${f#./}"

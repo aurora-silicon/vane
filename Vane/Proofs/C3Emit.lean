@@ -1,6 +1,10 @@
 module
 
 public import Vane.Backend.SyncAndEmit
+import all Vane.Pe
+import all Vane.Pool
+import all Vane.View
+import all Vane.Backend.SyncAndEmit
 
 public section
 

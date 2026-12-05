@@ -1,6 +1,7 @@
 module
 
 public import Vane.Conv
+public import Vane.Verify
 
 @[expose] public section
 

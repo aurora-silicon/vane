@@ -2,9 +2,11 @@ module
 
 public import Vane.IR.Validate
 public import Vane.Backend.SyncAndEmit
+import all Vane.Verify
+import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
-import Vane.Proofs.DmaView
 import Vane.Proofs.Verify
+public import Vane.Reach
 
 public section
 
@@ -640,7 +642,7 @@ theorem syncL2PairSatisfied_eq_vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
     (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) :
     syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b =
-    vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b :=
+    vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b := by
   rfl
 
 /-- S1/S2 DRAM & BAR 3 race-freedom directly from `syncStateConverged` (the real fixpoint

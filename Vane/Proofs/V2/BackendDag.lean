@@ -7,6 +7,8 @@ public import Vane.Proofs.V2.BackendDag.Reduce
 public import Vane.Proofs.V2.BackendDag.View
 public import Vane.Proofs.V2.BackendDag.Matmul
 public import Vane.Spec.FrozenBackendDag
+import all Vane.Backend.SyncAndEmit
+import all Vane.Backend.ValidateDag
 import Vane.Proofs.V2.BackendNeAct
 
 public section
@@ -2706,10 +2708,11 @@ private theorem validateDagHwx_sound_desc
       ∀ (ch : Fin desc.outDims.c) (r : Fin desc.outDims.h) (col : Fin desc.outDims.w),
         elem desc.outDims y ch r col = some (desc.eval hValid xs ch r col) := by
   unfold validateDagHwx at hVal; rw [hDesc] at hVal
-  obtain ⟨text, hSlice, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨_, hTGe, hVal⟩ := except_bind_ok_dag hVal; have hTGe : 1 ≤ tasks.size := by simpa using guardOk_ok_dag hTGe
-  dsimp only at hVal
+  obtain ⟨text, hSlice, hv1⟩ := except_bind_ok_dag hVal; clear hVal
+  obtain ⟨tasks, hDecode, hv2⟩ := except_bind_ok_dag hv1; clear hv1
+  obtain ⟨_, hTGe, hv3⟩ := except_bind_ok_dag hv2; clear hv2
+  have hTGe : 1 ≤ tasks.size := by simpa using guardOk_ok_dag hTGe
+  dsimp only at hv3
   have hAfterVar :
       (do
         let ins := info.surfaces.filter (fun s : ValidatedSurface => s.direction == SurfaceDirection.input)
@@ -2735,22 +2738,23 @@ private theorem validateDagHwx_sound_desc
           "DAG validator: final output region does not match output surface 0"
         guardOk (out0.span.toNat == surfSpan desc.outDims)
           s!"DAG validator: output surface span {out0.span.toNat} != expected {surfSpan desc.outDims}") = .ok () := by
-    split at hVal
-    · obtain ⟨_, _, hVal⟩ := except_bind_ok_dag hVal; exact hVal
-    · exact hVal
-  obtain ⟨_, hInSz, hVal⟩ := except_bind_ok_dag hAfterVar; have hInSz := beq_iff_eq.mp (guardOk_ok_dag hInSz)
-  obtain ⟨_, hOutSz, hVal⟩ := except_bind_ok_dag hVal; have hOutSz := beq_iff_eq.mp (guardOk_ok_dag hOutSz)
-  obtain ⟨_, hInNdB, hVal⟩ := except_bind_ok_dag hVal; have hInNdB := guardOk_ok_dag hInNdB
-  obtain ⟨_, hOutNdB, hVal⟩ := except_bind_ok_dag hVal; have hOutNdB := guardOk_ok_dag hOutNdB
-  obtain ⟨out0, hOut0, hVal⟩ := except_bind_ok_dag hVal; have hOut0 := requireSome_ok_dag hOut0
-  obtain ⟨loc0, hLoc0, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨locFinal, hSteps, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨⟨outReg, outDims, outNorm⟩, hOutLoc, hVal1⟩ := except_bind_ok_dag hVal
+    split at hv3
+    · obtain ⟨_, _, hv4⟩ := except_bind_ok_dag hv3; exact hv4
+    · exact hv3
+  clear hv3
+  obtain ⟨_, hInSz, hv4⟩ := except_bind_ok_dag hAfterVar; clear hAfterVar; have hInSz := beq_iff_eq.mp (guardOk_ok_dag hInSz)
+  obtain ⟨_, hOutSz, hv5⟩ := except_bind_ok_dag hv4; clear hv4; have hOutSz := beq_iff_eq.mp (guardOk_ok_dag hOutSz)
+  obtain ⟨_, hInNdB, hv6⟩ := except_bind_ok_dag hv5; clear hv5; have hInNdB := guardOk_ok_dag hInNdB
+  obtain ⟨_, hOutNdB, hv7⟩ := except_bind_ok_dag hv6; clear hv6; have hOutNdB := guardOk_ok_dag hOutNdB
+  obtain ⟨out0, hOut0, hv8⟩ := except_bind_ok_dag hv7; clear hv7; have hOut0 := requireSome_ok_dag hOut0
+  obtain ⟨loc0, hLoc0, hv9⟩ := except_bind_ok_dag hv8; clear hv8
+  obtain ⟨locFinal, hSteps, hv10⟩ := except_bind_ok_dag hv9; clear hv9
+  obtain ⟨⟨outReg, outDims, outNorm⟩, hOutLoc, hVal1⟩ := except_bind_ok_dag hv10; clear hv10
   have hOutLoc := requireSome_ok_dag hOutLoc; dsimp only at hVal1
-  obtain ⟨_, hOutDimsEq, hVal2⟩ := except_bind_ok_dag hVal1
+  obtain ⟨_, hOutDimsEq, hVal2⟩ := except_bind_ok_dag hVal1; clear hVal1
   have hOutDimsEq : outDims = desc.outDims := of_decide_eq_true (guardOk_ok_dag hOutDimsEq)
   rcases hOutDimsEq with rfl
-  obtain ⟨_, hOutRegEq, _⟩ := except_bind_ok_dag hVal2
+  obtain ⟨_, hOutRegEq, _⟩ := except_bind_ok_dag hVal2; clear hVal2
   have hOutRegEq := guardOk_ok_dag hOutRegEq
   have hOutsEq : info.surfaces.filter (·.direction == .output) = #[out0] := by
     cases h : info.surfaces.filter (·.direction == .output) with
@@ -3077,15 +3081,20 @@ theorem validateMultiDagHwx_sound
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) y ch r col =
           some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
   have hValid := extractMultiDagAne_valid hDesc
+  have hSurfToList : (desc.inputSurfaces xs).toList =
+      List.ofFn (fun i : Fin desc.inputs.size => surfaceOf desc.inputs[i].dims (xs i)) := by
+    apply List.ext_getElem <;> simp [MultiDagAneDesc.inputSurfaces]
+  have hInpToList : desc.inputs.toList = List.ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) := by
+    apply List.ext_getElem <;> simp
   unfold validateMultiDagHwx at hVal; rw [hDesc] at hVal
-  obtain ⟨text, hSlice, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨_, hTGe, hVal⟩ := except_bind_ok_dag hVal; have hTGe : 1 ≤ tasks.size := by simpa using guardOk_ok_dag hTGe
-  obtain ⟨_, hInSz, hVal⟩ := except_bind_ok_dag hVal; have hInSz := beq_iff_eq.mp (guardOk_ok_dag hInSz)
-  obtain ⟨_, hOutSz, hVal⟩ := except_bind_ok_dag hVal; have hOutSz := beq_iff_eq.mp (guardOk_ok_dag hOutSz)
-  obtain ⟨_, hInNdB, hVal⟩ := except_bind_ok_dag hVal; have hInNdB := guardOk_ok_dag hInNdB
-  obtain ⟨_, hOutNdB, hVal⟩ := except_bind_ok_dag hVal; have hOutNdB := guardOk_ok_dag hOutNdB
-  obtain ⟨out0, hOut0, hVal⟩ := except_bind_ok_dag hVal; have hOut0 := requireSome_ok_dag hOut0
+  obtain ⟨text, hSlice, hv1⟩ := except_bind_ok_dag hVal; clear hVal
+  obtain ⟨tasks, hDecode, hv2⟩ := except_bind_ok_dag hv1; clear hv1
+  obtain ⟨_, hTGe, hv3⟩ := except_bind_ok_dag hv2; clear hv2; have hTGe : 1 ≤ tasks.size := by simpa using guardOk_ok_dag hTGe
+  obtain ⟨_, hInSz, hv4⟩ := except_bind_ok_dag hv3; clear hv3; have hInSz := beq_iff_eq.mp (guardOk_ok_dag hInSz)
+  obtain ⟨_, hOutSz, hv5⟩ := except_bind_ok_dag hv4; clear hv4; have hOutSz := beq_iff_eq.mp (guardOk_ok_dag hOutSz)
+  obtain ⟨_, hInNdB, hv6⟩ := except_bind_ok_dag hv5; clear hv5; have hInNdB := guardOk_ok_dag hInNdB
+  obtain ⟨_, hOutNdB, hv7⟩ := except_bind_ok_dag hv6; clear hv6; have hOutNdB := guardOk_ok_dag hOutNdB
+  obtain ⟨out0, hOut0, hv8⟩ := except_bind_ok_dag hv7; clear hv7; have hOut0 := requireSome_ok_dag hOut0
   have hAfterSpan :
       (do
         let loc0 ← initDagLoc (info.surfaces.filter (fun s : ValidatedSurface => s.direction == SurfaceDirection.input)).toList desc.inputs.toList
@@ -3094,11 +3103,12 @@ theorem validateMultiDagHwx_sound
           (fun tid remTasks locF =>
             validatePackedOutputs info out0 desc.outputs 0 desc.outputs.toList tid remTasks locF [])
           0 0 desc.nodes.toList tasks.toList loc0) = .ok () := by
-    dsimp only at hVal
-    split at hVal
-    · obtain ⟨_, _, hRest⟩ := except_bind_ok_dag hVal; exact hRest
-    · obtain ⟨_, _, hRest⟩ := except_bind_ok_dag hVal; exact hRest
-  obtain ⟨loc0, hLoc0, hSteps⟩ := except_bind_ok_dag hAfterSpan
+    dsimp only at hv8
+    split at hv8
+    · obtain ⟨_, _, hRest⟩ := except_bind_ok_dag hv8; exact hRest
+    · obtain ⟨_, _, hRest⟩ := except_bind_ok_dag hv8; exact hRest
+  clear hv8
+  obtain ⟨loc0, hLoc0, hSteps⟩ := except_bind_ok_dag hAfterSpan; clear hAfterSpan
   have hOutsEq : info.surfaces.filter (·.direction == .output) = #[out0] := by
     cases h : info.surfaces.filter (·.direction == .output) with
     | mk l => cases l with
@@ -3109,11 +3119,6 @@ theorem validateMultiDagHwx_sound
   have ⟨hSpans, hLoc0Mem⟩ := initDagLoc_props hLoc0
   have hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup := by
     simpa using of_decide_eq_true hInNdB
-  have hSurfToList : (desc.inputSurfaces xs).toList =
-      List.ofFn (fun i : Fin desc.inputs.size => surfaceOf desc.inputs[i].dims (xs i)) := by
-    apply List.ext_getElem <;> simp [MultiDagAneDesc.inputSurfaces]
-  have hInpToList : desc.inputs.toList = List.ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) := by
-    apply List.ext_getElem <;> simp
   have hAllSurfSize : ((info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)).all
       (fun p => p.2.size == p.1.span.toNat / 2) = true := by
     rw [Array.all_eq_true]; intro idx hidx
@@ -3185,7 +3190,8 @@ theorem validateMultiDagHwx_sound
     change (Machine.runTasksFrom hwx info tasks.size 0 tasks.toList st0 >>=
       fun stF => pure (stF.outputs.map Prod.snd)) = .ok #[y]
     rw [hRunAll]; simp [hyEq, bind, Except.bind, pure, Except.pure]
-  · obtain ⟨tOut, htOutLu, ⟨bufOut, hReadOut, hElemOut⟩⟩ := hOutAll oi
+  · clear hSteps hInv0 hInvMid hPackVal hRunCompute hRunPack hRunAll
+    obtain ⟨tOut, htOutLu, ⟨bufOut, hReadOut, hElemOut⟩⟩ := hOutAll oi
     simp only [outputSurfRegionAt, ProgState.readBuf, hyEq, beq_self_eq_true, Array.find?_singleton,
       ↓reduceIte, Except.ok.injEq] at hReadOut; subst hReadOut
     have hEvalEq : desc.evalTensor xs oi = some tOut := by
@@ -3197,11 +3203,9 @@ theorem validateMultiDagHwx_sound
     have hEvalGet : desc.eval (extractMultiDagAne_valid hDesc) xs oi = tOut := by
       unfold MultiDagAneDesc.eval; simp [hEvalEq]
     rw [hEvalGet]
-    have hOffEq : (outputSurfRegionAt out0 desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val)).port.offset
-        ch.val r.val col.val =
-        packedOutOffset desc.outputs oi.val + surfOffset desc.outputs[oi].dims ch.val r.val col.val := by
-      simp only [outputSurfRegionAt, MemPort.offset, surfOffset]; omega
-    unfold elemAt; rw [← hOffEq]; exact hElemOut ch r col
+    have hElemOut' := hElemOut ch r col
+    simp only [outputSurfRegionAt, MemPort.offset, Nat.add_assoc] at hElemOut'
+    simpa only [elemAt, surfOffset, Nat.add_assoc] using hElemOut'
 
 /-- When `validateMultiDagHwx` succeeds with `strict = true`, `prog` is guaranteed to be a
     `MultiDagAneProgram`. -/

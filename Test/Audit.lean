@@ -498,7 +498,7 @@ def requiredClosureHashes : List (Name × String) := [
   -- Vane.Proofs.V2.coreFuse_spike :
   --   Vane.Spec.CoreFuseLawsInhabited ∧ Vane.Spec.S_fuseSiluCore ∧ Vane.Spec.S_fuseConvActCore ∧
   --     Vane.Spec.WF_fuseSiluCore ∧ Vane.Spec.WF_fuseConvActCore
-  (`Vane.Proofs.V2.coreFuse_spike,             "d1a009bf4ba5e527245c62a98d63e62e0eda0ddfeed91cd74e537562f7e9b163"),
+  (`Vane.Proofs.V2.coreFuse_spike,             "83b37194a8908affcb4e8e405c045040587b6000334dc25d511a3ba029379e93"),
   -- Vane.Proofs.V2.s_fuseSiluCore_unfolded :
   --   ∀ {α : Type} (sem : Vane.IR.OpSemantics Vane.IR.CoreOp α),
   --     Vane.Spec.SiluFusionLaw sem →
@@ -510,7 +510,7 @@ def requiredClosureHashes : List (Name × String) := [
   --     Vane.Spec.ConvActFusionLaw sem →
   --     ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g →
   --       Vane.IR.SemRefines sem g (Vane.IR.fuseConvActCore g).1
-  (`Vane.Proofs.V2.s_fuseConvActCore_unfolded, "f76150729344344c551ea48abeda609834592549edbad664148f9828c47dab34"),
+  (`Vane.Proofs.V2.s_fuseConvActCore_unfolded, "eb82a16508c4cf881a630ebf1fbfd4f545bdf7faf6c66a68459dcbf068bd4645"),
   -- Vane.Proofs.V2.wellFormed_fuseSiluCore :
   --   ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g →
   --     Vane.IR.WellFormed (Vane.IR.fuseSiluCore g)
@@ -520,7 +520,7 @@ def requiredClosureHashes : List (Name × String) := [
   --     Vane.IR.WellFormed (Vane.IR.fuseConvActCore g).1
   (`Vane.Proofs.V2.wellFormed_fuseConvActCore, "e0661beea4f28f7adeeb3082d66d51b47bdff54b74d4ece4adca6d159f088c65"),
   -- Vane.Proofs.V2.backend_pe_sound : Vane.Spec.S_c2_pe
-  (`Vane.Proofs.V2.backend_pe_sound,           "26ed483eb3368869906b1533e848ef68a0abbbf4aae31c2df1d4b927c02cba81"),
+  (`Vane.Proofs.V2.backend_pe_sound,           "10128e9e8d056891b6c7cef952b986be39beeb97d0d77f7a92dcfa64a9ad2084"),
   -- Vane.Proofs.V2.s_c2_pe_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -534,9 +534,9 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.peAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.peAneOutDims aneIn h) y ch r col =
   --             Vane.Spec.peAneSem aneIn h xs ch r col
-  (`Vane.Proofs.V2.s_c2_pe_unfolded,           "203671d4534913762fc775cd4b7cd3fa636883cdf5aa693169b085d74d82d664"),
+  (`Vane.Proofs.V2.s_c2_pe_unfolded,           "502c199320c8a0920eaef2d4113c566c384431681239d589ff1dcf2fe140b18b"),
   -- Vane.Proofs.V2.backend_neact_sound : Vane.Spec.S_c2_neAct
-  (`Vane.Proofs.V2.backend_neact_sound,        "5a0afcf9140e8423ad2891ec5dd029e5e616580912f65a34063f8f059fa4a73d"),
+  (`Vane.Proofs.V2.backend_neact_sound,        "3963f4766e46750bebb311efab4c1e7edc3b26adff640d847118f1d41499decf"),
   -- Vane.Proofs.V2.s_c2_neact_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -550,9 +550,9 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.neActAneDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.neActAneDims aneIn h) y ch r col =
   --             some (Vane.Spec.neActAneSem aneIn h x ch r col)
-  (`Vane.Proofs.V2.s_c2_neact_unfolded,        "eb14cabaae95afc8e6b0d12e678493c4dcedbee80b6e7925b2fcd38b731a21ab"),
+  (`Vane.Proofs.V2.s_c2_neact_unfolded,        "2708d0646ac9cac6f7858651ab3bff43483866520b53dab0cb174dbd1e785ae5"),
   -- Vane.Proofs.V2.backend_dag_sound : Vane.Spec.S_c2_dag
-  (`Vane.Proofs.V2.backend_dag_sound,          "6337a43dab5f47e19a3a1bdcfe79be633153ba245a93a40ad2e4930effe0f8c1"),
+  (`Vane.Proofs.V2.backend_dag_sound,          "063ec6a8770a1b2253a0f61f9d8d9545199f572e2371079d8c5a335ce40583c0"),
   -- Vane.Proofs.V2.s_c2_dag_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -566,9 +566,9 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
   --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
-  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "cda65bb8d6884fe9d894fa336120e38bce7a6c94d90bce9d3ce859bb5d30fdff"),
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "420828061354fc909d939d10c3bceea1a59d0b11a986ae4f6df59d88679a3f72"),
   -- Vane.Proofs.V2.e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx
-  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "b2b71dff6e026aa959669db85901dc6e2c5d487786762cc5eda29c350c4c2c6e"),
+  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "28c4fc6b6e8a1fda951c54bdcff92c3090d0023fc5f979d60bdcadb7ab489ca0"),
   -- Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded :
   --   ∀ (g0 : Vane.IR.SSAGraph Vane.IR.CoreOp) (fuel : Nat) (opts : Vane.Backend.LayoutSelect.LayoutSelectOptions)
   --     (stripMode : Vane.Ane.StripMode) (allowW : Bool)
@@ -591,26 +591,26 @@ def requiredClosureHashes : List (Name × String) := [
   --             Vane.Spec.elem (Vane.Spec.coreDagOutDims g2 hCore) yHwx ch r col =
   --               some (yCore.data ⟨Vane.Spec.flatIdx4D (Vane.Spec.coreDagOutDims g2 hCore) ch.val r.val col.val,
   --                 hsh ▸ Vane.Spec.flatIdx4D_lt (Vane.Spec.coreDagOutDims g2 hCore) ch r col⟩)
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "3861e953996b24ae777dda4d6df8c80ad93b0331658e1ab4778e6b417753d756"),
-  (`Vane.Proofs.V2.concurrent_deadlock_free, "7950d9df55f507222b7b53dc157293d80d141a518ac978472f886172b1afbae7"),
-  (`Vane.Proofs.V2.concurrent_race_free, "6dcb0c223b8a08ae4a7b0f277d11a383b096c2c6cb64645ae7936955281c271b"),
-  (`Vane.Proofs.V2.concurrent_trace_serializable, "fff202401ba2ddf7dc9e46c80f45c24727dfb9626416d218245c7f8a56f9cd2f"),
-  (`Vane.Proofs.V2.e2e_core_to_hwx_concurrent_sound, "06c8a5f6b79c9c40a516c99032913ab01bb7e437f3e1cea8e16c28575e1a1d56"),
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_concurrent_unfolded, "1ea256853d8c62ff52593c5db8ebc3fe8ba9089d931a6104b164f8bc92a0503f"),
-  (`Vane.Proofs.C3Sync.computeSynchronization_complete, "cd2fdff83d7b6fb4a47d9cd8aafcc2dc1ccc639b9a0c3c9f7ba6d1a3a2bff380"),
-  (`Vane.Proofs.C3Sync.computeSynchronization_verifyPairwiseHazards, "ff5f7ca9ed1f0d3271c54908ecf52ce5c643b96f99e49a8a6d1e2626dc95cbf1"),
-  (`Vane.Proofs.V2.runProgramConcurrent_eq_runProgram, "0e32125525c4996111ff72481108bc9130b6abd3560a381ab127e2bc96e793b3"),
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_machine_concurrent_unfolded, "ab3f2fe3aee229174cfa988bc358831a0dcbdb871e3543878fefaa866564f9cd"),
-  (`Vane.Proofs.V2.backend_strip_dag_sound, "0c28c582d043c82d7d8a31a05f649023b7842ed477e2aedbf0d001603c99a797"),
-  (`Vane.Proofs.V2.s_c2_strip_dag_unfolded, "8867ef30cb72d92c7ceae74a6c9e51f2a3d393888759982fce8b04c442d94fe0"),
-  (`Vane.Proofs.V2.e2e_core_to_hwx_strip_concurrent_sound, "ba6faf714872d8deac06c7eeedd83abfa7eece18591d6c34bb73e466f6fe9a39"),
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_strip_concurrent_unfolded, "e334354034898e855dcfbda2191a8ae24b07b624038dcb391ea4c97534b9f051"),
-  (`Vane.Proofs.V2.e2e_strict_verified_concurrent_sound, "c63a955906673b9ea69db8064ae4bdf39465f663d618bd356726a0cfffc34e63"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "306e1d1a1a22693d76953430ce8214eef53429b34db7d3f2d7e8966f2630de82"),
-  (`Vane.Proofs.V2.e2e_strict_verified_ane_concurrent_sound, "c91bed781437bb7a17d7ce810fc8ec32300e2e3b2fb2a2cc80f15a226afa1564"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_ane_concurrent_unfolded, "5d4ce444924d65dd40e2870157ca6c1d3c23717b39e79b81aaa4e61aff8c18f1"),
-  (`Vane.Proofs.V2.e2e_strict_verified_core_direct_concurrent_sound, "cfaf9236876dc3c3c47dba4e6a56b0d2f07cff8c6e2b920aa0415f6e7c4f48c6"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "d5f598932df5f1f11c4401887c18b7d04847cb524fc468946cd9a34e63ddc0c9")
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "27e2c7cfb225a525d0168e7790c82edb35fae62e18b82dbf27af5c7ce9428cfd"),
+  (`Vane.Proofs.V2.concurrent_deadlock_free, "b94003554618a675ee58081d59b0c583ed75487f44e74b27d32e98572bd6e911"),
+  (`Vane.Proofs.V2.concurrent_race_free, "f7ecadeba6540c0d599fab78e88a99815595de603b470dff57cb74db5b194d64"),
+  (`Vane.Proofs.V2.concurrent_trace_serializable, "6b74146ecb7a4ea05ec046a7823cd3033bd55014d4a6bc4f48e65a971f3b2788"),
+  (`Vane.Proofs.V2.e2e_core_to_hwx_concurrent_sound, "bea74e8a68eeaf67df4c0308dd8f1649641eaf9fd813c9894c8143563de89c04"),
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_concurrent_unfolded, "2b92d377be3f62971f9d581dc7c0d616105bd4e0a6ce703b55b33fc5f51afc3a"),
+  (`Vane.Proofs.C3Sync.computeSynchronization_complete, "ed0d0c143e83716023d28fb6284e94cd264ea685e688bda4e1c44df71777b070"),
+  (`Vane.Proofs.C3Sync.computeSynchronization_verifyPairwiseHazards, "8933724c0e1aa67f9b78827fc62361d6a7ea44ce99e8e6bcb81c81d7681a073f"),
+  (`Vane.Proofs.V2.runProgramConcurrent_eq_runProgram, "2550eebc4882084766ead6776674e427078c611f9470bf9e079bc66732d7abef"),
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_machine_concurrent_unfolded, "f4dfffa58b3b8806507de2f1a7ebc37a810d240d09d6b1882968a66dcdfb0533"),
+  (`Vane.Proofs.V2.backend_strip_dag_sound, "c20939cd7ea8dc47715994bd455ba4a15cf71cee311c027cab2355062d66b4cd"),
+  (`Vane.Proofs.V2.s_c2_strip_dag_unfolded, "d2e389afd3ff86d9a1605b710e4800378cf87a440328951c8441bc0320735186"),
+  (`Vane.Proofs.V2.e2e_core_to_hwx_strip_concurrent_sound, "4bad624ebf31457317ee4c8fb4217a8de37f99947fb0dc772b963517b697362d"),
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_strip_concurrent_unfolded, "fde4120ecf57bdd2fc7c34a778df511537bed38dfda3dba8cd2db1aeebffc3a6"),
+  (`Vane.Proofs.V2.e2e_strict_verified_concurrent_sound, "f91044a3b49bc7a09c382f1b6812f02fd55487af041e09aaa0f16d89d85df6c8"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "2b6eb7a3a01f296de87aac7e4f5fa6ac0c355070e576d2c4b0bbeba60b43a10e"),
+  (`Vane.Proofs.V2.e2e_strict_verified_ane_concurrent_sound, "7588c6ba500cc2295a61746e7be986f40603fb8c9e4d4c2eb6d2ecd93ead72b1"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_ane_concurrent_unfolded, "7facaa83a1ad3b9fd8c7433cf11424496a3f440950e585d2f2d6826baae22e8c"),
+  (`Vane.Proofs.V2.e2e_strict_verified_core_direct_concurrent_sound, "7ba333a511ef98223431ae6a42ebd79a65d5e90c85dba80fd65c8b084d66a377"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "a6c036b4383d52449a3c4663ec21f04ed81260653c975a3540766914b9790a32")
 ]
 
 structure Report where
@@ -789,7 +789,7 @@ public def main : IO UInt32 := do
   for e in r.errors do
     IO.eprintln s!"[FAIL] proof-audit: {e}"
   if r.errors.isEmpty then
-    IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified kernel-clean"
+    IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified axiom-clean"
     IO.println s!"       {r.requiredResults} required result(s) present as monomorphic theorems: {Vane.Audit.requiredClosureHashes.map (·.1)}"
     IO.println s!"       {r.requiredClosures} required result closure(s) SHA-256 verified ({r.uniqueVaneClosureConsts} unique Vane.* constants incl. auxiliaries; stopped only at {Vane.Audit.closureStopList.length} subjects under proof)"
     IO.println s!"       {r.constants} Vane.* constants checked (no custom axioms, unsafe, implemented_by, or extern); allowed axioms: {Vane.Audit.standardAxioms}"

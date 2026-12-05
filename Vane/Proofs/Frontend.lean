@@ -1,6 +1,12 @@
 module
 
 public import Vane.Frontend.Lower
+import all Vane.View
+import all Vane.IR.ToGraph
+import all Vane.Frontend.SafeTensors
+import all Vane.Frontend.Lower
+public import Vane.IR.Passes.Decompose
+public import Vane.IR.ToGraph
 
 public section
 

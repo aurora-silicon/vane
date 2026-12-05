@@ -2,7 +2,7 @@ module
 
 public import Vane.Machine.Types
 
-@[expose] public section
+public section
 
 namespace Vane.Backend.MemoryPlan
 

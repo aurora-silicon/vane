@@ -2,6 +2,8 @@ module
 
 public import Test.Harness
 import Vane.Backend.LayoutSelect
+import Vane.Backend.Cascade
+import Vane.Backend.MemoryPlan
 
 open Vane.Binary
 open Vane.Float16
@@ -34,7 +36,6 @@ open Vane.IR
 open Vane.Ane
 open Vane.Machine
 open Vane.Backend.LayoutSelect
-open Vane.Backend.ChannelSplit
 open Vane.Backend.Cascade
 open Vane.Backend.MemoryPlan
 open Vane.Backend.SyncAndEmit

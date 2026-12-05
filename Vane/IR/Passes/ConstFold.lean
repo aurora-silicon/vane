@@ -2,8 +2,9 @@ module
 
 public import Vane.IR.Passes.Quantize
 import Vane.IR.Semantics
+public import Vane.IR.Passes.DCE
 
-@[expose] public section
+public section
 
 namespace Vane.IR
 

@@ -1,14 +1,14 @@
 module
 
 public import Vane.Frontend.Onnx
-public import Vane.IR.ToGraph
-public import Vane.IR.Passes.Decompose
-public import Vane.IR.Semantics
 import Lean.Data.Json.FromToJson.Basic
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
+public import Vane.Frontend.SafeTensors
+public import Vane.Graph
+import Vane.IR.ToGraph
 
-@[expose] public section
+public section
 
 namespace Vane.Frontend.Lower
 

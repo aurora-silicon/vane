@@ -2,6 +2,8 @@ module
 
 public import Vane.Pe
 public import Vane.Matmul
+import all Vane.Pe
+import all Vane.View
 import Vane.Proofs.WordLayout
 
 public section

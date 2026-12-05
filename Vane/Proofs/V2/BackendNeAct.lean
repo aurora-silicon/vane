@@ -1,7 +1,9 @@
 module
 
 public import Vane.Spec.FrozenBackendNeAct
+import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.V2.BackendPe
+public import Vane.Backend.ValidateNeAct
 
 public section
 

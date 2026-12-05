@@ -1,6 +1,7 @@
 module
 
 public import Vane.IR.Passes.DecomposeConv
+import all Vane.IR.Passes.DecomposeConv
 
 public section
 

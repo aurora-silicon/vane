@@ -5,7 +5,7 @@ public import Vane.Tiling
 public import Vane.Program
 public import Vane.Verify
 
-@[expose] public section
+public section
 
 namespace Vane.View
 

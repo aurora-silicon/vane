@@ -1,6 +1,8 @@
 module
 
 public import Vane.Backend.ValidateDag
+import all Vane.Pe
+import all Vane.Backend.ValidateDag
 import Vane.Proofs.V2.BackendNeAct
 
 public section

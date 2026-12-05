@@ -1,11 +1,9 @@
 module
 
-public import Vane.Float16
-public import Vane.Tiling
 public import Vane.Program
-public import Vane.Verify
-
-@[expose] public section
+import Vane.Float16
+import Vane.Tiling
+import Vane.Verify
 
 namespace Vane.Pe
 
@@ -19,12 +17,18 @@ open Vane.Tiling
 open Vane.Program
 open Vane.Verify
 
+@[expose] public section
+
 /-- Single-batch 3D tensor shape `(C, H, W)` for Planar Engine operations. -/
 structure TensorDims where
   c : Nat
   h : Nat
   w : Nat
   deriving Repr, BEq, DecidableEq, Inhabited
+
+end
+
+public section
 
 /-- Two-source runtime Planar Engine binary opcode. -/
 inductive PeBinOp where
@@ -654,5 +658,7 @@ def compilePe
     info := emitted.info
     sections := emitted.sections
   }
+
+end
 
 end Vane.Pe
