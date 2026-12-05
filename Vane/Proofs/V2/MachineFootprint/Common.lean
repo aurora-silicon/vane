@@ -1,7 +1,6 @@
 module
 
 public import Vane.Spec.MachineMicroOp
-public import Vane.Proofs.V2.ConcurrentSync.Core
 
 @[expose] public section
 

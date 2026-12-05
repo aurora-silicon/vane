@@ -1,8 +1,9 @@
 module
 
-public import Lean.Data.Json
 public import Vane.Binary
 public import Vane.Float16
+public import Lean.Data.Json.Parser
+public import Lean.Data.Json.Printer
 
 @[expose] public section
 

@@ -1,10 +1,6 @@
 module
 
-public import Vane.Binary
 public import Vane.Float16
-public import Vane.TaskStream
-public import Vane.Hwx
-public import Vane.Register
 public import Vane.Verify
 
 @[expose] public section

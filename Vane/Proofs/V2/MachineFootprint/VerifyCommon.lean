@@ -1,7 +1,7 @@
 module
 
 public import Vane.Proofs.V2.MachineFootprint.Common
-public import Vane.Proofs.V2.BackendDag.Core
+import Vane.Proofs.V2.BackendDag.Core
 
 @[expose] public section
 

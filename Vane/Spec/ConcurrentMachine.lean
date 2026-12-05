@@ -1,7 +1,8 @@
 module
 
-public import Vane.Verify
-public import Vane.Spec.FrozenCoreToHwx
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.SyncAndEmit
+public import Vane.IR.Passes.ViewSimplify
 
 @[expose] public section
 

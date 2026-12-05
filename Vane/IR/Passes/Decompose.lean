@@ -1,8 +1,6 @@
 module
 
-public import Vane.IR.Rewrite
 public import Vane.IR.Passes.HighFuse
-public import Vane.View
 
 @[expose] public section
 

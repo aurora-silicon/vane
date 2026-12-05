@@ -1,9 +1,10 @@
 module
 
+import Vane.Backend.LayoutSelect -- shake: keep
 public import Vane.Proofs.V2.CoreToHwx.Common
-public import Vane.Proofs.V2.CoreToHwx.MatmulView
-public import Vane.Proofs.V2.BackendDag.Conv
-public import Vane.Proofs.V2.BackendDag.Pool
+import Vane.Proofs.V2.BackendDag.Conv
+import Vane.Proofs.V2.BackendDag.Pool
+import Vane.Proofs.V2.BackendNeAct
 
 @[expose] public section
 

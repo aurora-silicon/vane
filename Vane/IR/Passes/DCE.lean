@@ -1,6 +1,6 @@
 module
 
-public import Vane.IR.Rewrite
+public import Vane.IR.Graph
 
 @[expose] public section
 

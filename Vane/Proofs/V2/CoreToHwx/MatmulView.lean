@@ -1,7 +1,5 @@
 module
 
-public import Vane.Spec.CoreFp16Sem
-public import Vane.Spec.DagAneDesc
 public import Vane.Backend.ValidateCoreToAne
 
 @[expose] public section

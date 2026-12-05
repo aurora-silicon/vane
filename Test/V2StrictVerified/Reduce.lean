@@ -1,6 +1,7 @@
 module
 
-public import Test.V2StrictVerified.Common
+public import Test.Harness
+import Test.V2StrictVerified.Common
 
 @[expose] public section
 

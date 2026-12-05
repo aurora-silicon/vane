@@ -1,7 +1,5 @@
 module
 
-public import Vane.Spec.DagAneDesc
-public import Vane.Spec.FrozenCoreToHwx
 public import Vane.Spec.MachineMicroOp
 
 @[expose] public section

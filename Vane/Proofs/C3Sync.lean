@@ -1,16 +1,10 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Register
-public import Vane.Reach
-public import Vane.Alloc
-public import Vane.Verify
-public import Vane.IR.Graph
 public import Vane.IR.Validate
-public import Vane.Machine.Types
 public import Vane.Backend.SyncAndEmit
-public import Vane.Proofs.Verify
+import Vane.Proofs.Alloc
+import Vane.Proofs.DmaView
+import Vane.Proofs.Verify
 
 @[expose] public section
 

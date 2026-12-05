@@ -2,7 +2,6 @@ module
 
 public import Test.Harness
 public import Vane.IR.Passes.CoreFuse
-public import Vane.IR.Validate
 
 @[expose] public section
 

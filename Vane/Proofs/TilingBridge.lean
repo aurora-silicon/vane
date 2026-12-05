@@ -1,15 +1,9 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Alloc
-public import Vane.Tiling
-public import Vane.Verify
-public import Vane.View
 public import Vane.Matmul
 public import Vane.Conv
-public import Vane.Proofs.WordLayout
-public import Vane.Proofs.Alloc
+import Vane.Proofs.Alloc
+import Vane.Proofs.WordLayout
 
 @[expose] public section
 

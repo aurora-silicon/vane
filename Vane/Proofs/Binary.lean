@@ -1,9 +1,7 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
 public import Vane.Register
-public import Vane.Proofs.WordLayout
+import Vane.Proofs.WordLayout
 
 @[expose] public section
 

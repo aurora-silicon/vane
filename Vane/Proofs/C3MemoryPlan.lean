@@ -1,15 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Hwx
-public import Vane.Register
-public import Vane.Program
-public import Vane.Alloc
-public import Vane.Tiling
-public import Vane.View
-public import Vane.Ane.Types
-public import Vane.Machine.Types
 public import Vane.Backend.MemoryPlan
 
 @[expose] public section

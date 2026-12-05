@@ -1,6 +1,8 @@
 module
 
-public import Lean
+public import Lean.Compiler.ExternAttr
+public import Lean.Compiler.ImplementedByAttr
+public import Lean.Util.CollectAxioms
 
 @[expose] public section
 
@@ -606,11 +608,11 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.V2.e2e_core_to_hwx_strip_concurrent_sound, "983c0b46fbfb89c55720d2e78aa654d4ada5702d6ad4602179638c1fc2e1e8f1"),
   (`Vane.Proofs.V2.s_e2e_core_to_hwx_strip_concurrent_unfolded, "79583a033ad546b0e1a287e55e12386f3ee85eb181200ee49952aee6ff527c74"),
   (`Vane.Proofs.V2.e2e_strict_verified_concurrent_sound, "b0ee9285da5883ef80e438bb8f393119cadaf669debdc930a9f89b0e40d9a941"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "4a60d0be189c55e7a37c69fda3d7af68586987bbcb565a3172c06630ef2181ec"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "89888231a99287f929161a091e1f4e86598f50e51a6512906726344c22753f0d"),
   (`Vane.Proofs.V2.e2e_strict_verified_ane_concurrent_sound, "afcd0514b5788fa21e587dfaf3233ff6029e49fb61fa13f7e4c045a6a2ce3ca5"),
   (`Vane.Proofs.V2.s_e2e_strict_verified_ane_concurrent_unfolded, "388d1c3bbda7cb3e915b97bcf6937401efa2afbf2441024b099a996bc99543e0"),
   (`Vane.Proofs.V2.e2e_strict_verified_core_direct_concurrent_sound, "914db8b1606a0931dafff60f07066c18600bff9c4cc3fc006efc35a8ea349437"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "179c10dd1941bec155ade974584dd8a5988f1e8f73af28f0dda9b8fe05b8cd40")
+  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "d2334a9c4f66d8b291f596306f34d522b33ea879502b49466fbfc593c5d947a2")
 ]
 
 structure Report where

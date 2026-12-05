@@ -1,13 +1,7 @@
 module
 
 public import Test.Harness
-public import Vane.Ane.Types
-public import Vane.Machine.Types
 public import Vane.Backend.LayoutSelect
-public import Vane.Backend.ChannelSplit
-public import Vane.Backend.Cascade
-public import Vane.Backend.MemoryPlan
-public import Vane.Backend.SyncAndEmit
 
 @[expose] public section
 

@@ -1,7 +1,5 @@
 module
 
-public import Vane.Ane.Types
-public import Vane.Spec.DagAneDesc
 public import Vane.Spec.CoreFp16Sem
 
 @[expose] public section

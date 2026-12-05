@@ -1,14 +1,9 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Register
-public import Vane.Reach
 public import Vane.Verify
-public import Vane.View
-public import Vane.Proofs.WordLayout
-public import Vane.Proofs.Alloc
-public import Vane.Proofs.DmaView
+import Vane.Proofs.Alloc
+import Vane.Proofs.DmaView
+import Vane.Proofs.WordLayout
 
 @[expose] public section
 

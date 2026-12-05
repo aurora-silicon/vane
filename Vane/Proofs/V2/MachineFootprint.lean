@@ -1,7 +1,7 @@
 module
 
 public import Vane.Proofs.V2.MachineFootprint.Refinement
-public import Vane.Proofs.V2.ConcurrentSync
+import Vane.Proofs.V2.ConcurrentSync
 
 @[expose] public section
 

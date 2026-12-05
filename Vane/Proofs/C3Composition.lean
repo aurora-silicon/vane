@@ -1,21 +1,16 @@
 module
 
-public import Vane.Proofs.WordLayout
-public import Vane.Proofs.Binary
-public import Vane.Proofs.Alloc
-public import Vane.Proofs.Conv
-public import Vane.Proofs.DmaView
-public import Vane.Proofs.Layouts
+import Vane.Conv3x3 -- shake: keep
+import Vane.Frontend.Lower -- shake: keep
 public import Vane.Proofs.Verify
-public import Vane.Proofs.TilingBridge
-public import Vane.Proofs.Frontend
-public import Vane.Proofs.Quant
-public import Vane.Proofs.CoreIR
-public import Vane.Proofs.ViewSimplify
 public import Vane.Proofs.C3Backend
 public import Vane.Proofs.C3MemoryPlan
 public import Vane.Proofs.C3Sync
-public import Vane.Proofs.C3Emit
+import Vane.Proofs.Alloc
+import Vane.Proofs.C3Emit
+import Vane.Proofs.CoreIR
+import Vane.Proofs.Layouts
+import Vane.Proofs.Quant
 
 @[expose] public section
 

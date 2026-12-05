@@ -1,6 +1,7 @@
 module
 
 public import Vane.IR.Semantics
+public import Vane.IR.Validate
 
 @[expose] public section
 

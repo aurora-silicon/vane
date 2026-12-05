@@ -1,7 +1,6 @@
 module
 
 public import Vane.Ane.Types
-public import Vane.Program
 public import Vane.Spec.Machine
 
 @[expose] public section

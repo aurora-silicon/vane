@@ -1,16 +1,16 @@
 module
 
 public import Vane.Spec.FrozenStripE2E
-public import Vane.Backend.ValidateStripDag
-public import Vane.Backend.SyncAndEmit
-public import Vane.Proofs.V2.BackendPe
-public import Vane.Proofs.V2.BackendNeAct
-public import Vane.Proofs.V2.BackendDag
-public import Vane.Proofs.V2.CoreToHwx
-public import Vane.Proofs.V2.ConcurrentSync
-public import Vane.Proofs.V2.MachineFootprint
-public import Vane.Proofs.V2.BackendWStripDag
-public import Vane.Proofs.V2.DonatedConcurrent
+public import Vane.Proofs.V2.BackendDag.Core
+import Vane.Proofs.CoreIR
+import Vane.Proofs.V2.BackendDag
+import Vane.Proofs.V2.BackendNeAct
+import Vane.Proofs.V2.BackendWStripDag
+import Vane.Proofs.V2.ConcurrentSync.Core
+import Vane.Proofs.V2.CoreToHwx
+import Vane.Proofs.V2.DonatedConcurrent
+import Vane.Proofs.V2.MachineFootprint.Refinement
+import Vane.Proofs.ViewSimplify
 
 @[expose] public section
 

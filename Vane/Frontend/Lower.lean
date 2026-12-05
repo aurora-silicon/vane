@@ -1,25 +1,12 @@
 module
 
-public import Lean.Data.Json
-public import Vane.Binary
-public import Vane.Float16
-public import Vane.TaskStream
-public import Vane.Tiling
-public import Vane.Quant
-public import Vane.Pe
-public import Vane.Lut
-public import Vane.Pool
-public import Vane.Conv
-public import Vane.View
-public import Vane.Matmul
-public import Vane.Graph
-public import Vane.Frontend.SafeTensors
 public import Vane.Frontend.Onnx
 public import Vane.IR.ToGraph
-public import Vane.Ane.Types
-public import Vane.Machine.Types
-public import Vane.Backend.LayoutSelect
-public import Vane.Backend.SyncAndEmit
+public import Vane.IR.Passes.Decompose
+public import Vane.IR.Semantics
+import Lean.Data.Json.FromToJson.Basic
+import Vane.Backend.LayoutSelect
+import Vane.IR.Pipeline
 
 @[expose] public section
 

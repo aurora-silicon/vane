@@ -1,7 +1,7 @@
 module
 
 public import Vane.Proofs.V2.ConcurrentSync.Core
-public import Vane.Proofs.V2.CoreToHwx
+import Vane.Proofs.V2.CoreToHwx
 
 @[expose] public section
 

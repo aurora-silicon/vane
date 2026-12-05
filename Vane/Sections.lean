@@ -1,7 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
 public import Vane.Hwx
 
 @[expose] public section

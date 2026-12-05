@@ -222,6 +222,91 @@
             touch $out
           '';
 
+          # Keep Lean imports minimal across all three root groups (reusing the
+          # prebuilt .olean closure from vanePkg without rebuilding) and ensure
+          # every .lean file in the repo is covered by the compiled .olean set.
+          lake-shake = pkgs.runCommand "vane-lake-shake" {
+            nativeBuildInputs = [ pkgs.lean4 ];
+          } ''
+            cp -r ${leanSrc} work
+            chmod -R u+w work
+            mkdir -p work/.lake/build/lib
+            ln -s ${vanePkg}/lib/lean work/.lake/build/lib/lean
+            cd work
+            export HOME="$TMPDIR"
+            libs="$(awk '
+              function flush() { if (sec == "lib") print (val != "" ? val : "<unnamed>"); val = "" }
+              /^[[:space:]]*\[/ {
+                flush()
+                sec = ($0 ~ /^[[:space:]]*\[\[lean_lib\]\]([[:space:]]*(#.*)?)?$/) ? "lib" : ""
+                next
+              }
+              sec == "lib" && /^[[:space:]]*name[[:space:]]*=/ {
+                val = $0
+                sub(/^[^=]*=[[:space:]]*["\047]/, "", val)
+                sub(/["\047][[:space:]]*(#.*)?$/, "", val)
+              }
+              END { flush() }
+            ' lakefile.toml | LC_ALL=C sort | paste -sd' ' -)"
+            if [ "$libs" != "Test Vane" ]; then
+              echo "lake-shake: unexpected [[lean_lib]] targets in lakefile.toml: '$libs' (expected 'Test Vane')" >&2
+              exit 1
+            fi
+            exe_roots="$(awk '
+              function flush() {
+                if (sec == "exe") print (root != "" ? root : (name != "" ? name : "<unnamed>"))
+                name = ""; root = ""
+              }
+              /^[[:space:]]*\[/ {
+                flush()
+                sec = ($0 ~ /^[[:space:]]*\[\[lean_exe\]\]([[:space:]]*(#.*)?)?$/) ? "exe" : ""
+                next
+              }
+              sec == "exe" && /^[[:space:]]*root[[:space:]]*=/ {
+                root = $0
+                sub(/^[^=]*=[[:space:]]*["\047]/, "", root)
+                sub(/["\047][[:space:]]*(#.*)?$/, "", root)
+              }
+              sec == "exe" && /^[[:space:]]*name[[:space:]]*=/ {
+                name = $0
+                sub(/^[^=]*=[[:space:]]*["\047]/, "", name)
+                sub(/["\047][[:space:]]*(#.*)?$/, "", name)
+              }
+              END { flush() }
+            ' lakefile.toml | LC_ALL=C sort | paste -sd' ' -)"
+            if [ "$exe_roots" != "Main Test.Audit Test.Main" ]; then
+              echo "lake-shake: unexpected [[lean_exe]] roots in lakefile.toml: '$exe_roots' (expected 'Main Test.Audit Test.Main')" >&2
+              exit 1
+            fi
+            if grep -rnE --exclude-dir=.lake --include='*.lean' 'shake:[[:space:]]*keep-(all|downstream)' . >&2; then
+              echo "lake-shake: forbidden broad shake bypass annotation (keep-all / keep-downstream)" >&2
+              exit 1
+            fi
+            missing=0
+            while IFS= read -r f; do
+              rel="''${f#./}"
+              olean=".lake/build/lib/lean/''${rel%.lean}.olean"
+              if [ ! -f "$olean" ]; then
+                echo "lake-shake: orphaned Lean file not covered by build targets: $rel" >&2
+                missing=1
+              fi
+            done < <(find . -path './.lake' -prune -o -name '*.lean' -print | sort)
+            if [ "$missing" -ne 0 ]; then
+              exit 1
+            fi
+            # --force is required because .lake/build/lib/lean is a read-only
+            # Nix store symlink, and safe ONLY because vanePkg and lake-shake
+            # are built from the identical leanSrc derivation input.
+            rc=0
+            lake shake --force Vane Vane.Proofs Main || rc=1
+            lake shake --force Test.Main || rc=1
+            lake shake --force Test.Audit || rc=1
+            if [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
+            touch $out
+          '';
+
           go-lint = goCheck "vane-go-lint" goSrc ''
             unformatted="$(gofmt -l .)"
             if [ -n "$unformatted" ]; then

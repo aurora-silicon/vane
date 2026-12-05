@@ -1,15 +1,6 @@
 module
 
-public import Vane.Binary
-public import Vane.Float16
-public import Vane.TaskStream
-public import Vane.Hwx
-public import Vane.Sections
-public import Vane.Register
-public import Vane.Tiling
 public import Vane.Quant
-public import Vane.Program
-public import Vane.Verify
 public import Vane.Lut
 public import Vane.View
 

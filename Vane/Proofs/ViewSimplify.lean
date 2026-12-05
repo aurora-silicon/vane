@@ -1,13 +1,7 @@
 module
 
-public import Vane.IR.Ops
-public import Vane.IR.Graph
-public import Vane.IR.Validate
-public import Vane.IR.Semantics
-public import Vane.IR.Rewrite
 public import Vane.IR.Passes.ViewSimplify
-public import Vane.IR.Pipeline
-public import Vane.Proofs.CoreIR
+import Vane.Proofs.CoreIR
 
 @[expose] public section
 

@@ -1,12 +1,12 @@
 module
 
 public import Vane.Spec.FrozenCoreToHwx
-public import Vane.Proofs.CoreIR
-public import Vane.Proofs.ViewSimplify
-public import Vane.Proofs.V2.BackendDag
 public import Vane.Proofs.V2.CoreToHwx.Common
 public import Vane.Proofs.V2.CoreToHwx.Extract
 public import Vane.Proofs.V2.CoreToHwx.Validate
+import Vane.Proofs.CoreIR
+import Vane.Proofs.V2.BackendDag
+import Vane.Proofs.ViewSimplify
 
 @[expose] public section
 

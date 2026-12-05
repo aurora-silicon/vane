@@ -1,12 +1,6 @@
 module
 
 public import Test.Harness
-public import Vane.Ane.Types
-public import Vane.Backend.ValidatePe
-public import Vane.Backend.SyncAndEmit
-public import Vane.Spec.Machine
-public import Vane.Spec.PeAneDesc
-public import Vane.Spec.FrozenBackendPe
 
 @[expose] public section
 

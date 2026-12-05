@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+public import Vane.IR.Pipeline
 
 @[expose] public section
 

@@ -1,7 +1,7 @@
 module
 
-public import Vane.IR.Rewrite
-public import Vane.IR.Passes.DCE
+public import Vane.IR.Graph
+import Vane.IR.Passes.DCE
 
 @[expose] public section
 

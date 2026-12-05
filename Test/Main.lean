@@ -1,8 +1,5 @@
 module
 
-public import Test.Harness
-public import Test.Core
-public import Test.M3
 public import Test.M4
 public import Test.M5a
 public import Test.M5b
@@ -24,6 +21,8 @@ public import Test.V2BackendStripDag
 public import Test.V2CoreToHwx
 public import Test.V2StrictVerified
 public import Test.ConvNM
+import Test.Core
+import Test.M3
 
 @[expose] public section
 

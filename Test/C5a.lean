@@ -1,7 +1,7 @@
 module
 
 public import Test.Harness
-public import Vane.Ane.Types
+public import Vane.IR.Passes.CoreFuse
 public import Vane.Backend.LayoutSelect
 
 @[expose] public section

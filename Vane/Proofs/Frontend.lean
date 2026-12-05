@@ -1,9 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.Tiling
-public import Vane.View
-public import Vane.Frontend.SafeTensors
 public import Vane.Frontend.Lower
 
 @[expose] public section

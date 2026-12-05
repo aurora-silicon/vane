@@ -1,6 +1,5 @@
 module
 
-public import Vane.IR.Semantics
 public import Vane.IR.Passes.CoreFuse
 
 @[expose] public section

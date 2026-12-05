@@ -6,6 +6,8 @@ public import Vane.Proofs.V2.BackendDag.Pool
 public import Vane.Proofs.V2.BackendDag.Reduce
 public import Vane.Proofs.V2.BackendDag.View
 public import Vane.Proofs.V2.BackendDag.Matmul
+public import Vane.Spec.FrozenBackendDag
+import Vane.Proofs.V2.BackendNeAct
 
 @[expose] public section
 

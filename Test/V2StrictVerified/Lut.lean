@@ -1,6 +1,8 @@
 module
 
 public import Test.V2StrictVerified.Common
+public import Test.Harness
+import Vane.IR.Pipeline
 
 @[expose] public section
 

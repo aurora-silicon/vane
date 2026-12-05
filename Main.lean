@@ -1,7 +1,9 @@
 module
 
-public import Lean.Data.Json
-public import Vane
+import Lean.Data.Json.FromToJson.Basic
+import Vane.Conv1x1
+import Vane.Conv3x3
+import Vane.Frontend.Lower
 
 @[expose] public section
 

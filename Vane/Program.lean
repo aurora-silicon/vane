@@ -1,8 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Hwx
 public import Vane.Sections
 public import Vane.Register
 

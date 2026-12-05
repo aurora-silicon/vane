@@ -1,10 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Alloc
-public import Vane.Tiling
-public import Vane.View
 public import Vane.Ane.Types
 
 @[expose] public section

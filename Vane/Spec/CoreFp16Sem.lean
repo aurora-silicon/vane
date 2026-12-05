@@ -1,9 +1,6 @@
 module
 
 public import Vane.IR.Semantics
-public import Vane.Spec.Machine
-public import Vane.Spec.PeAneDesc
-public import Vane.Spec.NeActAneDesc
 public import Vane.Spec.DagAneDesc
 
 @[expose] public section

@@ -1,10 +1,9 @@
 module
 
-public import Vane.IR.Pipeline
 public import Vane.Graph
-public import Vane.View
-public import Vane.Matmul
-public import Vane.Frontend.Onnx
+import Vane.Frontend.Onnx -- shake: keep
+public import Vane.IR.Passes.Quantize
+public import Vane.IR.Validate
 
 @[expose] public section
 

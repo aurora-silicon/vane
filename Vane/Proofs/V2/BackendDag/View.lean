@@ -1,5 +1,6 @@
 module
 
+import Vane.Backend.SyncAndEmit -- shake: keep
 public import Vane.Proofs.V2.BackendDag.Core
 
 @[expose] public section

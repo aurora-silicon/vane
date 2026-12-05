@@ -1,8 +1,5 @@
 module
 
-public import Vane.Ane.Types
-public import Vane.Lut
-public import Vane.Spec.Machine
 public import Vane.Spec.PeAneDesc
 
 @[expose] public section

@@ -1,15 +1,8 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Tiling
-public import Vane.View
-public import Vane.IR.Ops
-public import Vane.IR.Graph
 public import Vane.IR.Validate
 public import Vane.IR.Semantics
 public import Vane.IR.Passes.Decompose
-public import Vane.Ane.Types
 public import Vane.Backend.ChannelSplit
 public import Vane.Backend.Cascade
 

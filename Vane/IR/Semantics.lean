@@ -1,6 +1,6 @@
 module
 
-public import Vane.IR.Validate
+public import Vane.IR.Graph
 
 @[expose] public section
 

@@ -1,7 +1,7 @@
 module
 
-public import Vane.IR.Rewrite
 public import Vane.IR.Passes.Quantize
+import Vane.IR.Semantics
 
 @[expose] public section
 

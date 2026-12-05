@@ -1,9 +1,7 @@
 module
 
-public import Vane.IR.Rewrite
 public import Vane.IR.Passes.DCE
-public import Vane.IR.Passes.Quantize
-public import Vane.Tiling
+import Vane.IR.Passes.Quantize
 
 @[expose] public section
 

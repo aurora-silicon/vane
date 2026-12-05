@@ -1,9 +1,9 @@
 module
 
-public import Vane.Spec.FrozenCoreToHwx
-public import Vane.Proofs.CoreIR
-public import Vane.Proofs.ViewSimplify
+import Vane.Backend.LayoutSelect -- shake: keep
+import Vane.Backend.SyncAndEmit -- shake: keep
 public import Vane.Proofs.V2.CoreToHwx.MatmulView
+import Vane.Proofs.ViewSimplify
 
 @[expose] public section
 

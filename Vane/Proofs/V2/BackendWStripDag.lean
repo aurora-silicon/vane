@@ -2,7 +2,9 @@ module
 
 public import Vane.Backend.ValidateWStripDag
 public import Vane.Spec.CoreFp16Sem
-public import Vane.Proofs.V2.BackendDag
+public import Vane.Proofs.V2.BackendDag.Core
+import Vane.Proofs.V2.BackendDag
+import Vane.Proofs.V2.BackendNeAct
 
 @[expose] public section
 

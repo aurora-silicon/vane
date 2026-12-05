@@ -1,23 +1,8 @@
 module
 
 public import Test.Harness
-public import Vane.IR.Ops
-public import Vane.IR.Graph
-public import Vane.IR.Validate
-public import Vane.IR.Semantics
-public import Vane.IR.Passes.DCE
-public import Vane.IR.Passes.ViewSimplify
-public import Vane.IR.Passes.CoreFuse
-public import Vane.Ane.Types
-public import Vane.Verify
 public import Vane.Backend.LayoutSelect
-public import Vane.Backend.ValidateDag
-public import Vane.Backend.ValidateStripDag
-public import Vane.Backend.SyncAndEmit
-public import Vane.Spec.Machine
-public import Vane.Spec.DagAneDesc
-public import Vane.Spec.CoreFp16Sem
-public import Vane.Spec.FrozenStripE2E
+import Vane.IR.Passes.ViewSimplify
 
 @[expose] public section
 

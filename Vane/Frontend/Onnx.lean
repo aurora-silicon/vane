@@ -1,7 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.Float16
 public import Vane.Frontend.SafeTensors
 
 @[expose] public section

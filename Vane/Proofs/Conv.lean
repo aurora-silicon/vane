@@ -1,16 +1,9 @@
 module
 
-public import Vane.Binary
-public import Vane.TaskStream
-public import Vane.Register
-public import Vane.Tiling
-public import Vane.Pe
 public import Vane.Lut
 public import Vane.Pool
-public import Vane.Verify
-public import Vane.Conv
-public import Vane.Conv3x3
-public import Vane.Proofs.WordLayout
+import Vane.Conv3x3 -- shake: keep
+import Vane.Proofs.WordLayout
 
 @[expose] public section
 

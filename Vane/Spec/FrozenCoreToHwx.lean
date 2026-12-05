@@ -1,12 +1,8 @@
 module
 
-public import Vane.IR.Passes.DCE
 public import Vane.IR.Passes.ViewSimplify
-public import Vane.IR.Passes.CoreFuse
 public import Vane.Backend.LayoutSelect
 public import Vane.Backend.SyncAndEmit
-public import Vane.Spec.CoreFp16Sem
-public import Vane.Spec.DagAneDesc
 
 @[expose] public section
 

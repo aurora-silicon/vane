@@ -1,6 +1,5 @@
 module
 
-public import Vane.Spec.Machine
 public import Vane.Spec.ConcurrentMachine
 
 @[expose] public section

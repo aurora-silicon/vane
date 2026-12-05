@@ -1,16 +1,6 @@
 module
 
-public import Vane.Binary
-public import Vane.Float16
-public import Vane.TaskStream
-public import Vane.Tiling
-public import Vane.Quant
-public import Vane.Pe
-public import Vane.Lut
-public import Vane.Pool
-public import Vane.Conv
-public import Vane.View
-public import Vane.Matmul
+import Vane.Matmul -- shake: keep
 public import Vane.IR.Graph
 
 @[expose] public section

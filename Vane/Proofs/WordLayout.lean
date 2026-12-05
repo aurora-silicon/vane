@@ -1,6 +1,5 @@
 module
 
-public import Vane.Binary
 public import Vane.Register
 
 @[expose] public section

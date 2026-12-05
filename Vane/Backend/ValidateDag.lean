@@ -1,20 +1,6 @@
 module
 
-public import Vane.Binary
-public import Vane.Float16
-public import Vane.TaskStream
-public import Vane.Hwx
-public import Vane.Register
-public import Vane.Reach
-public import Vane.Verify
-public import Vane.Lut
-public import Vane.Pe
-public import Vane.Ane.Types
-public import Vane.Spec.Machine
-public import Vane.Spec.PeAneDesc
-public import Vane.Spec.NeActAneDesc
 public import Vane.Spec.DagAneDesc
-public import Vane.Backend.ValidatePe
 public import Vane.Backend.ValidateNeAct
 
 @[expose] public section

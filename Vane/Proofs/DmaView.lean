@@ -1,10 +1,7 @@
 module
 
-public import Vane.Binary
-public import Vane.Register
 public import Vane.View
-public import Vane.Verify
-public import Vane.Proofs.WordLayout
+import Vane.Proofs.WordLayout
 
 @[expose] public section
 

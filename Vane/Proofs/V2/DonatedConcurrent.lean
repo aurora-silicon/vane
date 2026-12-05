@@ -1,8 +1,9 @@
 module
 
-public import Vane.Backend.ValidateDag
-public import Vane.Proofs.V2.MachineFootprint.Refinement
-public import Vane.Proofs.V2.BackendDag
+public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
+import Vane.Proofs.V2.BackendDag
+import Vane.Proofs.V2.ConcurrentSync.Core
+import Vane.Proofs.V2.MachineFootprint.Refinement
 
 @[expose] public section
 

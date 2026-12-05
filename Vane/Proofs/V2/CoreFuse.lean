@@ -1,8 +1,8 @@
 module
 
 public import Vane.Spec.FrozenCoreFuse
-public import Vane.Proofs.CoreIR
-public import Vane.Proofs.ViewSimplify
+import Vane.Proofs.CoreIR
+import Vane.Proofs.ViewSimplify
 
 @[expose] public section
 

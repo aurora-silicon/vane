@@ -1,22 +1,5 @@
 module
 
-public import Vane.Binary
-public import Vane.Float16
-public import Vane.TaskStream
-public import Vane.Hwx
-public import Vane.Register
-public import Vane.Alloc
-public import Vane.Tiling
-public import Vane.Quant
-public import Vane.Program
-public import Vane.Verify
-public import Vane.Pe
-public import Vane.Lut
-public import Vane.Pool
-public import Vane.Conv
-public import Vane.View
-public import Vane.Matmul
-public import Vane.Ane.Types
 public import Vane.Machine.Types
 
 @[expose] public section
