@@ -34,7 +34,7 @@ It also checks:
    constant declared in ANY `Vane.*` module — including compiler-generated
    auxiliaries (recursive helpers, pattern-match auxiliaries), typeclass
    instances, verifier decoders, inductive types, constructors, and recursors —
-   stopping recursion ONLY at the explicit 4-entry `closureStopList` of
+   stopping recursion ONLY at the explicit 8-entry `closureStopList` of
    production functions under proof, and checks the canonical framed SHA-256
    digest against the pinned value.
 -/
@@ -68,6 +68,10 @@ decoupled from frozen specification closure hashes. -/
 def closureStopList : List Lean.Name := [
   `Vane.IR.fuseSiluCore,
   `Vane.IR.fuseConvActCore,
+  `Vane.IR.fuseConvAddBiasCore,
+  `Vane.IR.fuseMatmulCore,
+  `Vane.IR.coreFuse,
+  `Vane.IR.highFuse,
   `Vane.Backend.LayoutSelect.lowerCoreToAne,
   `Vane.Backend.SyncAndEmit.compileAneProgram
 ]
@@ -610,7 +614,25 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.V2.e2e_strict_verified_ane_concurrent_sound, "7588c6ba500cc2295a61746e7be986f40603fb8c9e4d4c2eb6d2ecd93ead72b1"),
   (`Vane.Proofs.V2.s_e2e_strict_verified_ane_concurrent_unfolded, "7facaa83a1ad3b9fd8c7433cf11424496a3f440950e585d2f2d6826baae22e8c"),
   (`Vane.Proofs.V2.e2e_strict_verified_core_direct_concurrent_sound, "7ba333a511ef98223431ae6a42ebd79a65d5e90c85dba80fd65c8b084d66a377"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "a6c036b4383d52449a3c4663ec21f04ed81260653c975a3540766914b9790a32")
+  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "a6c036b4383d52449a3c4663ec21f04ed81260653c975a3540766914b9790a32"),
+  (`Vane.Proofs.V2.coreFusionAllLawsInhabited, "4ae6496c250b21ab8d84253c47959fd5ba213a155d492ea3f7324fc252f5e39f"),
+  (`Vane.Proofs.V2.highFusionLawsInhabited, "55f8676e87116cf19e1e13154e669bfacd2cc2d64d8a34d366fc99adf2fef2a2"),
+  (`Vane.Proofs.V2.fuseConvAddBiasCore_wf, "ac09119a583e546e23be39831f212ed564ace7fe73f4eb9e713f782eeb14e1a4"),
+  (`Vane.Proofs.V2.fuseConvAddBiasCore_sound, "aec1bff8e7d513cb023aa0741ddfb5a934447d60569f17a9de3d80982ec4a28b"),
+  (`Vane.Proofs.V2.fuseMatmulTransposeLoop_sound, "59158c4afa6627cf654df410159a1abfd6e78036c754ff8f752456734a96845a"),
+  (`Vane.Proofs.V2.fuseMatmulCore_wf, "6ce904b5eae8c20ad7b71cf7a96bc4c7130409fe3a43edb80c45bf67942fece2"),
+  (`Vane.Proofs.V2.fuseMatmulCore_sound, "b046a1f5d4a8349c683f92549ba2a378961e864b579ace28280a1aaea425b2da"),
+  (`Vane.Proofs.V2.coreFuse_wf, "072306b7f73ffb069f120561ba43525f29b2c1fb07cb5bc2bc7e04b018cedb85"),
+  (`Vane.Proofs.V2.coreFuse_sound, "545fb0ff5ae9b43e3e5cf6decf6a1e46251da8de72529be23b757c91847d36f6"),
+  (`Vane.Proofs.V2.fuseConvGeluPass_sound, "759cc4b05105934933b3276a0a573a43213d7d21b959742781ac0962db14fe7f"),
+  (`Vane.Proofs.V2.highFuse_wf, "10549cd1818426b64278ce79db6d0c26f5781b586e2fb826ad981bb15e645f40"),
+  (`Vane.Proofs.V2.highFuse_sound, "9031b24e649ff080cf99f9af3160fce7cfde3bf67df8aabb0f8c3b12e29f742e"),
+  (`Vane.Proofs.V2.convAct_bitExact_coreFp16Sem, "4462ce7581646b60d381865d2eb40f1b48654e208831d2cfb7f4b93302f4e5e9"),
+  (`Vane.Proofs.V2.fuseConvActCore_bitExact_coreFp16Sem, "44a3c2a5da2d04115d9e34e1ea8ed64ce511306763afba5f92b7446f6a8255a4"),
+  (`Vane.Proofs.V2.matmulTranspose4D_bitExact_coreFp16Sem, "c6629634828cd9eeec4e08fb9e7b5d7898a3beed4b215a48fbf9e9bac47af99a"),
+  (`Vane.Proofs.V2.fuseMatmulTranspose4D_bitExact_coreFp16Sem, "caef4cc58d3ad979c7b901870ea0485c473243ea80c333ea0252630ff2f91aa6"),
+  (`Vane.Proofs.V2.e2e_strict_verified_fused_concurrent_sound, "61eade1e1b6498c361eae4fe1ba6db73f1406b8eec9a7ea278e33d85fe972d6f"),
+  (`Vane.Proofs.V2.fusion_concrete_firing_witnesses, "0fe02f902c0dcd1a86a58873da396ee72ddb8b219e405326e2657d1bb46b5015")
 ]
 
 structure Report where

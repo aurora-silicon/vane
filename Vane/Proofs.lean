@@ -28,3 +28,4 @@ public import Vane.Proofs.V2.MachineFootprint
 public import Vane.Proofs.V2.DonatedConcurrent
 public import Vane.Proofs.V2.BackendWStripDag
 public import Vane.Proofs.V2.BackendStripDag
+public import Vane.Proofs.V2.Fusion

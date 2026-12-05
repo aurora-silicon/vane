@@ -4,6 +4,7 @@ public import Test.V2StrictVerified.Common
 public import Test.V2StrictVerified.Lut
 public import Test.V2StrictVerified.Reduce
 public import Test.V2StrictVerified.MatmulView
+public import Test.V2StrictVerified.Fusion
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -1039,6 +1040,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
   tasks := tasks ++ lutStrictTasks parallel
   tasks := tasks ++ reduceStrictTasks parallel
   tasks := tasks ++ matmulViewStrictTasks parallel
+  tasks := tasks ++ fusionStrictTasks parallel
 
   runTasks parallel tasks
 

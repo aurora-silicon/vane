@@ -307,6 +307,16 @@ func cmdProbe(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func validatePackedRange(offset, size, bufLen int) (int, error) {
+	if offset < 0 || size <= 0 {
+		return 0, fmt.Errorf("invalid range offset=%d bytes=%d", offset, size)
+	}
+	if offset > bufLen || size > bufLen-offset {
+		return 0, fmt.Errorf("range offset=%d bytes=%d exceeds output size %d", offset, size, bufLen)
+	}
+	return offset + size, nil
+}
+
 func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -449,6 +459,7 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 			return 1
 		}
 		manifestOutputs = man.Outputs
+		manifestEnds := make([]int, len(manifestOutputs))
 		for oi, spec := range manifestOutputs {
 			if spec.Offset < 0 || spec.Offset%64 != 0 {
 				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) offset %d must be non-negative and 64-byte aligned\n", oi, spec.Name, spec.Offset)
@@ -458,14 +469,21 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) bytes %d must be positive\n", oi, spec.Name, spec.Bytes)
 				return 1
 			}
+			if spec.Offset > math.MaxInt-spec.Bytes {
+				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) range offset=%d bytes=%d overflows int\n", oi, spec.Name, spec.Offset, spec.Bytes)
+				return 1
+			}
+			manifestEnds[oi] = spec.Offset + spec.Bytes
 		}
 		for oi, spec := range manifestOutputs {
+			specEnd := manifestEnds[oi]
 			for oj := oi + 1; oj < len(manifestOutputs); oj++ {
 				other := manifestOutputs[oj]
-				if spec.Offset < other.Offset+other.Bytes && other.Offset < spec.Offset+spec.Bytes {
+				otherEnd := manifestEnds[oj]
+				if spec.Offset < otherEnd && other.Offset < specEnd {
 					fmt.Fprintf(stderr, "error: manifest outputs[%d] (%s) [%d,%d) and [%d] (%s) [%d,%d) overlap\n",
-						oi, spec.Name, spec.Offset, spec.Offset+spec.Bytes,
-						oj, other.Name, other.Offset, other.Offset+other.Bytes)
+						oi, spec.Name, spec.Offset, specEnd,
+						oj, other.Name, other.Offset, otherEnd)
 					return 1
 				}
 			}
@@ -518,21 +536,22 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		outSlices = make([][]byte, len(manifestOutputs))
 		outReports := make([]ane.OutputReport, len(manifestOutputs))
 		for oi, spec := range manifestOutputs {
-			if spec.Offset < 0 || spec.Bytes <= 0 || spec.Offset+spec.Bytes > len(outBytes) {
-				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) range [%d, %d) exceeds packed HWX output size %d\n",
-					oi, spec.Name, spec.Offset, spec.Offset+spec.Bytes, len(outBytes))
+			end, err := validatePackedRange(spec.Offset, spec.Bytes, len(outBytes))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) %v (packed HWX output)\n", oi, spec.Name, err)
 				return 1
 			}
-			slice := outBytes[spec.Offset : spec.Offset+spec.Bytes]
+			slice := outBytes[spec.Offset:end]
 			outSlices[oi] = slice
 			sum := sha256.Sum256(slice)
 			var altSHA string
 			if report.AltOutputBytes != nil {
-				if spec.Offset+spec.Bytes > len(report.AltOutputBytes) {
-					fmt.Fprintf(stderr, "error: manifest output[%d] (%s) exceeds alt output size %d\n", oi, spec.Name, len(report.AltOutputBytes))
+				altEnd, err := validatePackedRange(spec.Offset, spec.Bytes, len(report.AltOutputBytes))
+				if err != nil {
+					fmt.Fprintf(stderr, "error: manifest output[%d] (%s) %v (alt packed HWX output)\n", oi, spec.Name, err)
 					return 1
 				}
-				as := sha256.Sum256(report.AltOutputBytes[spec.Offset : spec.Offset+spec.Bytes])
+				as := sha256.Sum256(report.AltOutputBytes[spec.Offset:altEnd])
 				altSHA = hex.EncodeToString(as[:])
 			}
 			var compPtr *ref.ComparisonResult

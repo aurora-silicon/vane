@@ -38,7 +38,34 @@ open Vane.Spec.Machine
 namespace V2StrictVerifiedTests
 
 private def checkM1FusionRegression : Except String Unit := do
-  -- 7a. ONNX `x * Sigmoid(x)` stays unfused under `strictVerified := true` (vs fused to `silu` when false)
+  -- Helper: verify compiled ONNX program runs bit-exact vs its lowered `coreGraph` under `coreFp16Sem`
+  let verifyCompiledExact (label : String) (gCore : SSAGraph CoreOp) (hwx : ByteArray) (info : HwxInfo) (seed : Nat) : Except String Unit := do
+    if hCore : MultiCoreDagGraph gCore then
+      let env ← mkCoreEnv gCore seed
+      let some [yCore] := evalGraphOutputsMemo gCore env
+        | throw s!"{label}: evalGraphOutputsMemo failed"
+      let some inSurfs := multiCoreInputSurfaces gCore hCore env
+        | throw s!"{label}: multiCoreInputSurfaces failed"
+      let outSurfs ← Machine.runProgram hwx info inSurfs
+      let some outSpec := (multiCoreDagOuts gCore hCore)[0]?
+        | throw s!"{label}: missing output spec"
+      let d := outSpec.dims
+      if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+        for ch in [:d.c] do
+          for r in [:d.h] do
+            for col in [:d.w] do
+              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                let got := elem d outSurfs[0]! ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+                let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩⟩
+                if got != some want then
+                  throw s!"{label}: mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+      else
+        throw s!"{label}: shape mismatch"
+    else
+      throw s!"{label}: coreGraph failed MultiCoreDagGraph"
+
+  -- 7a. ONNX `x * Sigmoid(x)`: `--strict-verified` enables L1 fusion by default (matching post-fusion
+  --     `coreFp16Sem` 0-ULP), while `--no-fuse` keeps it unfused (matching unfused `coreFp16Sem` 0-ULP)
   let gOnnxSilu := pbGraph "onnx_xsigmoid"
     #[pbVI "x" #[1, 4, 4, 8]]
     #[pbVI "y" #[1, 4, 4, 8]]
@@ -46,41 +73,21 @@ private def checkM1FusionRegression : Except String Unit := do
     #[pbNode "Sigmoid" "sig" #["x"] #["s"],
       pbNode "Mul" "mul" #["x", "s"] #["y"]]
   let mSilu ← parseOnnx (pbWrapModel 17 gOnnxSilu)
-  let lrSiluFused ← lowerOnnx mSilu { target := .h16, strictVerified := false }
-  if lrSiluFused.coreGraph.nodes.size != 1 then
-    throw s!"7a non-strict expected 1 fused silu node, got {lrSiluFused.coreGraph.nodes.size}"
-  let lrSiluStrict ← lowerOnnx mSilu { target := .h16, strictVerified := true }
-  if lrSiluStrict.coreGraph.nodes.size != 2 || lrSiluStrict.summary.fusedActCount != 0 then
-    throw s!"7a strict lowerOnnx unexpectedly fused x*sigmoid(x): nodes={lrSiluStrict.coreGraph.nodes.size}, fusedAct={lrSiluStrict.summary.fusedActCount}"
+  let lrSiluV1 ← lowerOnnx mSilu { target := .h16, strictVerified := false }
+  if lrSiluV1.coreGraph.nodes.size != 1 then
+    throw s!"7a non-strict expected 1 fused silu node, got {lrSiluV1.coreGraph.nodes.size}"
   let coSiluStrict ← compileOnnx mSilu { target := .h16, strictVerified := true }
-  if coSiluStrict.lowered.coreGraph.nodes.size != 2 || coSiluStrict.compiled.taskCount != 2 then
-    throw s!"7a strict compileOnnx expected 2 unfused nodes & 2 tasks, got nodes={coSiluStrict.lowered.coreGraph.nodes.size}, tasks={coSiluStrict.compiled.taskCount}"
-  -- Bit-exact check vs unfused `coreFp16Sem`
-  if hCoreSilu : MultiCoreDagGraph coSiluStrict.lowered.coreGraph then
-    let envSilu ← mkCoreEnv coSiluStrict.lowered.coreGraph 911
-    let some [ySiluCore] := evalGraphOutputsMemo coSiluStrict.lowered.coreGraph envSilu
-      | throw "7a evalGraphOutputsMemo failed"
-    let some inSiluSurfs := multiCoreInputSurfaces coSiluStrict.lowered.coreGraph hCoreSilu envSilu
-      | throw "7a multiCoreInputSurfaces failed"
-    let outSiluSurfs ← Machine.runProgram coSiluStrict.compiled.hwx coSiluStrict.compiled.info inSiluSurfs
-    let some outSpecSilu := (multiCoreDagOuts coSiluStrict.lowered.coreGraph hCoreSilu)[0]?
-      | throw "7a missing output spec"
-    let dSilu := outSpecSilu.dims
-    if hsh : ySiluCore.shape = [1, dSilu.c, dSilu.h, dSilu.w] then
-      for ch in [:dSilu.c] do
-        for r in [:dSilu.h] do
-          for col in [:dSilu.w] do
-            if hc : ch < dSilu.c ∧ r < dSilu.h ∧ col < dSilu.w then
-              let got := elem dSilu outSiluSurfs[0]! ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
-              let want := ySiluCore.data ⟨flatIdx4D dSilu ch r col, hsh ▸ flatIdx4D_lt dSilu ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩⟩
-              if got != some want then
-                throw s!"7a strict x*sigmoid(x) mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-    else
-      throw "7a shape mismatch"
-  else
-    throw "7a strict coreGraph failed MultiCoreDagGraph"
+  if coSiluStrict.lowered.coreGraph.nodes.size != 1 || coSiluStrict.compiled.taskCount != 1 then
+    throw s!"7a strict compileOnnx expected 1 fused silu node & 1 task, got nodes={coSiluStrict.lowered.coreGraph.nodes.size}, tasks={coSiluStrict.compiled.taskCount}"
+  verifyCompiledExact "7a-strict-fused-silu" coSiluStrict.lowered.coreGraph coSiluStrict.compiled.hwx coSiluStrict.compiled.info 911
+  let coSiluNoFuse ← compileOnnx mSilu { target := .h16, strictVerified := true, noFuse := true }
+  if coSiluNoFuse.lowered.coreGraph.nodes.size != 2 || coSiluNoFuse.lowered.summary.fusedActCount != 0 || coSiluNoFuse.compiled.taskCount != 2 then
+    throw s!"7a strict+noFuse expected 2 unfused nodes & 2 tasks, got nodes={coSiluNoFuse.lowered.coreGraph.nodes.size}, fusedAct={coSiluNoFuse.lowered.summary.fusedActCount}, tasks={coSiluNoFuse.compiled.taskCount}"
+  verifyCompiledExact "7a-strict-nofuse-xsigmoid" coSiluNoFuse.lowered.coreGraph coSiluNoFuse.compiled.hwx coSiluNoFuse.compiled.info 911
 
-  -- 7b. ONNX `Conv(x, w, b) -> Pow(-0.5)` (`rsqrt(0)`) & `Conv(x, w, b) -> HardSigmoid(0.2, 0.0)` (shifted LUT)
+  -- 7b. ONNX `Conv(x, w, b) -> Pow(-0.5)` (`rsqrt(0)`) & `Conv(x, w, b) -> HardSigmoid(0.2, 0.0)`:
+  --     `--strict-verified` enables L1 fusion by default (matching post-fusion `coreFp16Sem` 0-ULP),
+  --     while `--no-fuse` keeps them unfused (matching unfused `coreFp16Sem` 0-ULP)
   let wConv := Array.replicate (4 * 4 * 1 * 1) 0.25
   let bConv := #[0.1, -0.2, 0.3, 0.05]
   let gOnnxConvRsqrt := pbGraph "onnx_conv_rsqrt"
@@ -92,12 +99,14 @@ private def checkM1FusionRegression : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Pow" "rsqrt0" #["c0", "exp"] #["y"]]
   let mConvRsqrt ← parseOnnx (pbWrapModel 17 gOnnxConvRsqrt)
-  let lrCrFused ← lowerOnnx mConvRsqrt { target := .h16, strictVerified := false }
-  if lrCrFused.summary.fusedActCount != 1 then
-    throw s!"7b non-strict conv+bias->rsqrt expected fusedActCount=1, got {lrCrFused.summary.fusedActCount}"
   let coCrStrict ← compileOnnx mConvRsqrt { target := .h16, strictVerified := true }
-  if coCrStrict.lowered.summary.fusedActCount != 0 || coCrStrict.compiled.taskCount != 2 then
-    throw s!"7b strict compileOnnx conv+bias->rsqrt unexpectedly fused: fusedAct={coCrStrict.lowered.summary.fusedActCount}, tasks={coCrStrict.compiled.taskCount}"
+  if coCrStrict.lowered.summary.fusedActCount != 1 || coCrStrict.compiled.taskCount != 1 then
+    throw s!"7b strict compileOnnx conv+bias->rsqrt expected fusedActCount=1 & 1 task, got fusedAct={coCrStrict.lowered.summary.fusedActCount}, tasks={coCrStrict.compiled.taskCount}"
+  verifyCompiledExact "7b-strict-fused-conv-rsqrt" coCrStrict.lowered.coreGraph coCrStrict.compiled.hwx coCrStrict.compiled.info 912
+  let coCrNoFuse ← compileOnnx mConvRsqrt { target := .h16, strictVerified := true, noFuse := true }
+  if coCrNoFuse.lowered.summary.fusedActCount != 0 || coCrNoFuse.compiled.taskCount != 2 then
+    throw s!"7b strict+noFuse conv+bias->rsqrt expected fusedActCount=0 & 2 tasks, got fusedAct={coCrNoFuse.lowered.summary.fusedActCount}, tasks={coCrNoFuse.compiled.taskCount}"
+  verifyCompiledExact "7b-strict-nofuse-conv-rsqrt" coCrNoFuse.lowered.coreGraph coCrNoFuse.compiled.hwx coCrNoFuse.compiled.info 912
 
   let gOnnxConvHs := pbGraph "onnx_conv_hardsigmoid"
     #[pbVI "x" #[1, 4, 4, 8]]
@@ -107,14 +116,18 @@ private def checkM1FusionRegression : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "HardSigmoid" "hs0" #["c0"] #["y"] #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.0]]
   let mConvHs ← parseOnnx (pbWrapModel 17 gOnnxConvHs)
-  let lrHsFused ← lowerOnnx mConvHs { target := .h16, strictVerified := false }
-  if lrHsFused.summary.fusedActCount != 1 then
-    throw s!"7b non-strict conv+bias->hardsigmoid expected fusedActCount=1, got {lrHsFused.summary.fusedActCount}"
   let coHsStrict ← compileOnnx mConvHs { target := .h16, strictVerified := true }
-  if coHsStrict.lowered.summary.fusedActCount != 0 || coHsStrict.compiled.taskCount != 2 then
-    throw s!"7b strict compileOnnx conv+bias->hardsigmoid unexpectedly fused: fusedAct={coHsStrict.lowered.summary.fusedActCount}, tasks={coHsStrict.compiled.taskCount}"
+  if coHsStrict.lowered.summary.fusedActCount != 1 || coHsStrict.compiled.taskCount != 1 then
+    throw s!"7b strict compileOnnx conv+bias->hardsigmoid expected fusedActCount=1 & 1 task, got fusedAct={coHsStrict.lowered.summary.fusedActCount}, tasks={coHsStrict.compiled.taskCount}"
+  verifyCompiledExact "7b-strict-fused-conv-hardsigmoid" coHsStrict.lowered.coreGraph coHsStrict.compiled.hwx coHsStrict.compiled.info 913
+  let coHsNoFuse ← compileOnnx mConvHs { target := .h16, strictVerified := true, noFuse := true }
+  if coHsNoFuse.lowered.summary.fusedActCount != 0 || coHsNoFuse.compiled.taskCount != 2 then
+    throw s!"7b strict+noFuse conv+bias->hardsigmoid expected fusedActCount=0 & 2 tasks, got fusedAct={coHsNoFuse.lowered.summary.fusedActCount}, tasks={coHsNoFuse.compiled.taskCount}"
+  verifyCompiledExact "7b-strict-nofuse-conv-hardsigmoid" coHsNoFuse.lowered.coreGraph coHsNoFuse.compiled.hwx coHsNoFuse.compiled.info 913
 
-  -- 7c. HighOp `Conv(x, w, b) -> rsqrt(1e-3)` via `runStandardPipeline` with `enableFusion := true` vs `false`
+  -- 7c. HighOp `Conv(x, w, b) -> rsqrt(1e-3)` via `runStandardPipeline` with `enableFusion := true`
+  --     (default under `--strict-verified`, matching post-fusion `coreFp16Sem` 0-ULP) vs
+  --     `enableFusion := false` (`--no-fuse`, keeping unfused `coreFp16Sem` 0-ULP)
   let gHiConvRsqrt1e3 : SSAGraph HighOp := {
     target := .h16
     inputs := #[(0, "x", mkTy 4 4 8)]
@@ -133,12 +146,15 @@ private def checkM1FusionRegression : Except String Unit := do
   let pipeFused ← runStandardPipeline gHiConvRsqrt1e3 { enableFusion := true }
   if pipeFused.stats.fusedActCount != 1 then
     throw s!"7c enableFusion=true expected fusedActCount=1, got {pipeFused.stats.fusedActCount}"
-  let pipeStrict ← runStandardPipeline gHiConvRsqrt1e3 { enableFusion := false }
-  if pipeStrict.stats.fusedActCount != 0 then
-    throw s!"7c enableFusion=false expected fusedActCount=0, got {pipeStrict.stats.fusedActCount}"
-  let (_, _, cmUnfused) ← checkStrictMultiE2E "7c-unfused-conv-rsqrt-1e-3" pipeStrict.coreGraph 914
+  let (_, _, cmFused) ← checkStrictMultiE2E "7c-fused-conv-rsqrt-1e-3" pipeFused.coreGraph 914
+  if cmFused.verifySummary.total != 1 then
+    throw s!"7c strict fused conv+bias->rsqrt(1e-3) expected 1 task, got {cmFused.verifySummary.total}"
+  let pipeUnfused ← runStandardPipeline gHiConvRsqrt1e3 { enableFusion := false }
+  if pipeUnfused.stats.fusedActCount != 0 then
+    throw s!"7c enableFusion=false expected fusedActCount=0, got {pipeUnfused.stats.fusedActCount}"
+  let (_, _, cmUnfused) ← checkStrictMultiE2E "7c-unfused-conv-rsqrt-1e-3" pipeUnfused.coreGraph 914
   if cmUnfused.verifySummary.total != 2 then
-    throw s!"7c strict conv+bias->rsqrt(1e-3) expected 2 unfused tasks, got {cmUnfused.verifySummary.total}"
+    throw s!"7c strict unfused conv+bias->rsqrt(1e-3) expected 2 tasks, got {cmUnfused.verifySummary.total}"
   pure ()
 
 private def checkRealSiliconFixes : Except String Unit := do
@@ -719,8 +735,8 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
       (validateMultiDagHwx aneSokSilu badSokSlice1Hwx badSokSlice1Info true)
   ))
 
-  -- 7. Regression: `lowerOnnx` / `compileOnnx` with `strictVerified := true` disables unverified fusion
-  tasks := tasks.push (fun () => checkOk "v2-strict M1 regression: lowerOnnx/compileOnnx strictVerified=true leaves x*sigmoid(x) and conv+bias -> rsqrt(1e-3)/shifted-LUT unfused"
+  -- 7. Regression: `lowerOnnx` / `compileOnnx` with `strictVerified := true` runs full verified L1 fusion (and `noFuse := true` disables it)
+  tasks := tasks.push (fun () => checkOk "v2-strict Slice 2 fusion regression: strictVerified=true fuses x*sigmoid(x) and conv+bias->rsqrt/hardsigmoid (and noFuse=true disables fusion)"
     checkM1FusionRegression)
 
   -- 8. Real-silicon edge-case regression: standalone vs fused conv `scaled_tanh(1.0, 1e-6)` on `0x7c00..0x7fff`,

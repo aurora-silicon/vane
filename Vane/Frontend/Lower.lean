@@ -1999,7 +1999,7 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     (requireCompatSpec : Bool := true) : Except String LowerResult := do
   let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts
   let pipeCfg : PassConfig := {
-    enableFusion := !opts.noFuse && !opts.strictVerified
+    enableFusion := !opts.noFuse
     allowViewOps := opts.allowViewOps
     quantize := opts.quantize
   }

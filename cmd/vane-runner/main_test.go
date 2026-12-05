@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2332,5 +2333,226 @@ func TestC2MultiOutputAndDumpIRCLI(t *testing.T) {
 	stderr.Reset()
 	if rcBad := runCLI([]string{"run", "--hwx", hwxPath, "--manifest", badOverlap, "--input", inPath}, tr, &stdout, &stderr); rcBad == 0 || !strings.Contains(stderr.String(), "overlap") {
 		t.Fatalf("expected overlapping manifest rejection, rc=%d stderr=%s", rcBad, stderr.String())
+	}
+}
+
+func TestValidatePackedRange(t *testing.T) {
+	alignedMax := (math.MaxInt / 64) * 64
+
+	validCases := []struct {
+		name            string
+		offset, size    int
+		bufLen, wantEnd int
+	}{
+		{"full_buffer", 0, 64, 64, 64},
+		{"second_slice", 64, 64, 128, 128},
+		{"max_int_boundary", math.MaxInt - 64, 64, math.MaxInt, math.MaxInt},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			end, err := validatePackedRange(tc.offset, tc.size, tc.bufLen)
+			if err != nil {
+				t.Fatalf("validatePackedRange(%d, %d, %d) unexpected error: %v", tc.offset, tc.size, tc.bufLen, err)
+			}
+			if end != tc.wantEnd {
+				t.Fatalf("validatePackedRange(%d, %d, %d) = %d, want %d", tc.offset, tc.size, tc.bufLen, end, tc.wantEnd)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name                 string
+		offset, size, bufLen int
+	}{
+		{"negative_offset", -64, 64, 256},
+		{"zero_size", 0, 0, 256},
+		{"negative_size", 0, -64, 256},
+		{"negative_buflen", 0, 64, -1},
+		{"offset_gt_buflen", 320, 64, 256},
+		{"size_gt_remaining", 192, 128, 256},
+		{"overflow_max_minus_63_plus_128", math.MaxInt - 63, 128, 256},
+		{"overflow_aligned_max_plus_64", alignedMax, 64, math.MaxInt},
+		{"overflow_small_offset_max_size", 64, math.MaxInt, 256},
+		{"overflow_max_offset_plus_1", math.MaxInt, 1, math.MaxInt},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			if end, err := validatePackedRange(tc.offset, tc.size, tc.bufLen); err == nil {
+				t.Fatalf("validatePackedRange(%d, %d, %d) unexpectedly succeeded with end=%d", tc.offset, tc.size, tc.bufLen, end)
+			}
+		})
+	}
+}
+
+func TestPackedOutputManifestOverflowAndBounds(t *testing.T) {
+	vaneBin := findVaneBin(t)
+	tmp := t.TempDir()
+	specPath := filepath.Join(tmp, "multi_out.json")
+	compDir := filepath.Join(tmp, "compiled")
+
+	wVals := make([]uint16, 64)
+	for i := 0; i < 8; i++ {
+		wVals[i*8+i] = fp16.FromFloat64(1.0)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "w.bin"), fp16.EncodeLE(wVals), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	graphJSON := `{
+		"target": "h17",
+		"placement": "auto",
+		"inputs": [{"name": "x", "c": 8, "h": 4, "w": 8}],
+		"nodes": [
+			{"id": "y0", "op": "conv1x1", "cin": 8, "cout": 8, "weights": "w.bin", "relu": true, "inputs": ["x"]},
+			{"id": "y1", "op": "pe", "pe_op": "abs", "inputs": ["x"]}
+		],
+		"outputs": ["y0", "y1"]
+	}`
+	if err := os.WriteFile(specPath, []byte(graphJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--out-dir", compDir)
+
+	hwxPath := filepath.Join(compDir, "program.hwx")
+	manifestPath := filepath.Join(compDir, "manifest.json")
+	var manifest struct {
+		Surfaces []struct {
+			Span int `json:"span"`
+		} `json:"surfaces"`
+		Outputs []struct {
+			Name   string `json:"name"`
+			Offset int    `json:"offset"`
+			Bytes  int    `json:"bytes"`
+		} `json:"outputs"`
+	}
+	mRaw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(mRaw, &manifest); err != nil || len(manifest.Surfaces) != 2 || len(manifest.Outputs) != 2 {
+		t.Fatalf("unexpected compiled manifest: %s (err=%v)", string(mRaw), err)
+	}
+	inSpan := manifest.Surfaces[0].Span
+	outSpan := manifest.Surfaces[1].Span
+
+	inBytes := make([]byte, inSpan)
+	altInBytes := make([]byte, inSpan)
+	for i := range inBytes {
+		inBytes[i] = byte(i & 0x3f)
+		altInBytes[i] = byte((i + 17) & 0x3f)
+	}
+	packedOut := make([]byte, outSpan)
+	altPackedOut := make([]byte, outSpan)
+	for i := range packedOut {
+		packedOut[i] = byte((i + 3) & 0x7f)
+		altPackedOut[i] = packedOut[i] ^ 0x55
+	}
+	inPath := filepath.Join(tmp, "in.bin")
+	altInPath := filepath.Join(tmp, "alt_in.bin")
+	if err := os.WriteFile(inPath, inBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(altInPath, altInBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, func(inputs [][]byte, _ int) []byte {
+		cp := make([]byte, outSpan)
+		if bytes.Equal(inputs[0], altInBytes) {
+			copy(cp, altPackedOut)
+		} else {
+			copy(cp, packedOut)
+		}
+		return cp
+	})
+
+	alignedMax := (math.MaxInt / 64) * 64
+	badCases := []struct {
+		name     string
+		manifest string
+		wantErr  string
+		withAlt  bool
+	}{
+		{
+			name:     "single_overflow_aligned_max_plus_64",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":%d,"bytes":64}]}`, alignedMax),
+			wantErr:  "overflows int",
+		},
+		{
+			name:     "single_overflow_max_minus_63_plus_128",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":%d,"bytes":128}]}`, math.MaxInt-63),
+			wantErr:  "overflows int",
+		},
+		{
+			name:     "multi_overflow_second_entry_before_overlap",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":%d,"bytes":64}]}`, alignedMax),
+			wantErr:  "overflows int",
+			withAlt:  true,
+		},
+		{
+			name:     "multi_overflow_small_offset_max_bytes",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":64,"bytes":%d},{"name":"y1","offset":0,"bytes":64}]}`, math.MaxInt),
+			wantErr:  "overflows int",
+			withAlt:  true,
+		},
+		{
+			name:     "offset_exceeds_out_bytes",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":%d,"bytes":64}]}`, outSpan+64),
+			wantErr:  "exceeds output size",
+			withAlt:  true,
+		},
+		{
+			name:     "bytes_exceeds_remaining_out_bytes",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":64,"bytes":%d}]}`, outSpan),
+			wantErr:  "exceeds output size",
+			withAlt:  true,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badPath := filepath.Join(tmp, tc.name+".json")
+			if err := os.WriteFile(badPath, []byte(tc.manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"run", "--hwx", hwxPath, "--manifest", badPath, "--input", inPath}
+			if tc.withAlt {
+				args = append(args, "--alt-input", altInPath, "--runs", "2")
+			}
+			var stdout, stderr bytes.Buffer
+			rc := runCLI(args, tr, &stdout, &stderr)
+			if rc == 0 {
+				t.Fatalf("expected non-zero exit code for %s, got 0 (stdout=%s)", tc.name, stdout.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Fatalf("expected stderr containing %q for %s, got %q", tc.wantErr, tc.name, stderr.String())
+			}
+		})
+	}
+
+	// Verify valid packed multi-output with alt-inputs still passes cleanly.
+	var stdout, stderr bytes.Buffer
+	rc := runCLI([]string{
+		"run",
+		"--hwx", hwxPath,
+		"--manifest", manifestPath,
+		"--input", inPath,
+		"--alt-input", altInPath,
+		"--runs", "2",
+		"--json",
+	}, tr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("valid packed multi-output with alt-input failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var rep ane.RunReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("parse RunReport: %v\nstdout=%s", err, stdout.String())
+	}
+	if len(rep.Outputs) != 2 ||
+		rep.Outputs[0].AltOutputSHA256 == "" || rep.Outputs[1].AltOutputSHA256 == "" ||
+		rep.Outputs[0].AltOutputSHA256 == rep.Outputs[0].OutputSHA256 ||
+		rep.Outputs[1].AltOutputSHA256 == rep.Outputs[1].OutputSHA256 {
+		t.Fatalf("unexpected valid packed multi-output report: %+v", rep)
 	}
 }
