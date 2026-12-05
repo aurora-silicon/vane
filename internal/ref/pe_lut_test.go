@@ -38,7 +38,7 @@ func TestPeUnaryChainAndBinaryBroadcast(t *testing.T) {
 	}
 
 	// 1-source 3-step chain: in_scale=1.5, bias=-0.25, scale=0.5
-	// Also test intermediate in extended [65520, 131072) binade:
+	// Also test an intermediate above the fp16 range:
 	// x = 65504 (0x7bff) * 1.5 = 98256 -> RNA16Step = 98240 -> + (-0.25) = 98240 -> * 0.5 = 49120 (finite!)
 	inS := fp16.FromFloat64(1.5)
 	bias := fp16.FromFloat64(-0.25)
@@ -54,9 +54,9 @@ func TestPeUnaryChainAndBinaryBroadcast(t *testing.T) {
 	if yChain.Data[1] != fp16.RNA16(-3.125) {
 		t.Fatalf("PeChain[1] = 0x%04x, want -3.125", yChain.Data[1])
 	}
-	// Extended intermediate stays finite after scaling by 0.5
-	if !fp16.IsFinite(yChain.Data[2]) {
-		t.Fatalf("expected finite output via extended intermediate binade, got 0x%04x", yChain.Data[2])
+	// The out-of-range intermediate comes back into range after scaling by 0.5
+	if yChain.Data[2] != fp16.RNA16(49120) {
+		t.Fatalf("PeChain[2] = 0x%04x, want 49120 via an intermediate above the fp16 range", yChain.Data[2])
 	}
 
 	// 2-source binary with broadcast & rev (rsub)

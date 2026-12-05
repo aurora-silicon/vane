@@ -10,7 +10,7 @@ import (
 )
 
 // ============================================================================
-// Planar Engine (PE) Reference Models (H17 exact ValInH17 / RNA16 semantics)
+// Planar Engine (PE) Reference Models (H17 exact ValInH17 / RNA16PE semantics)
 // ============================================================================
 
 // PeUnary evaluates 1-source PE unary ops ("abs", "square") with exact H17 PE arithmetic.
@@ -22,12 +22,12 @@ func PeUnary(op string, x Tensor) (Tensor, error) {
 	switch op {
 	case "abs":
 		for i, h := range x.Data {
-			out.Data[i] = fp16.RNA16(math.Abs(fp16.ValInH17(h)))
+			out.Data[i] = fp16.RNA16PE(math.Abs(fp16.ValInH17(h)))
 		}
 	case "square":
 		for i, h := range x.Data {
 			v := fp16.ValInH17(h)
-			out.Data[i] = fp16.RNA16(v * v)
+			out.Data[i] = fp16.RNA16PE(v * v)
 		}
 	default:
 		return Tensor{}, fmt.Errorf("unsupported PE unary op %q (expected abs or square)", op)
@@ -36,8 +36,9 @@ func PeUnary(op string, x Tensor) (Tensor, error) {
 }
 
 // PeChain evaluates a 1-source PE affine/scalar chain:
-// optional inScale -> optional bias -> optional scale, using RNA16Step intermediates
-// and final RNA16 writeback.
+// optional inScale -> optional bias -> optional scale. Inputs are read with ValInH17 and
+// constants with ValConstPE; every step is rounded and clamped by RNA16Step, so no
+// intermediate is infinite or NaN, and only the final RNA16PE writeback can overflow.
 func PeChain(x Tensor, inScale, bias, scale *uint16) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
@@ -49,15 +50,15 @@ func PeChain(x Tensor, inScale, bias, scale *uint16) (Tensor, error) {
 	for i, h := range x.Data {
 		t := fp16.ValInH17(h)
 		if inScale != nil {
-			t = fp16.RNA16Step(t * fp16.ValInH17(*inScale))
+			t = fp16.RNA16Step(t * fp16.ValConstPE(*inScale))
 		}
 		if bias != nil {
-			t = fp16.RNA16Step(t + fp16.ValInH17(*bias))
+			t = fp16.RNA16Step(t + fp16.ValConstPE(*bias))
 		}
 		if scale != nil {
-			t = fp16.RNA16Step(t * fp16.ValInH17(*scale))
+			t = fp16.RNA16Step(t * fp16.ValConstPE(*scale))
 		}
-		out.Data[i] = fp16.RNA16(t)
+		out.Data[i] = fp16.RNA16PE(t)
 	}
 	return out, nil
 }
@@ -102,7 +103,7 @@ func broadcastAxis(a, b int, axis string) (int, error) {
 
 // PeBinary evaluates a 2-source PE binary op ("add", "sub", "rsub", "mul", "max", "min")
 // with full broadcasting across (C, H, W) and optional operand reversal (rev=true computes z op x),
-// using exact H17 ValInH17 + RNA16 semantics.
+// using exact H17 ValInH17 + RNA16PE semantics.
 func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
@@ -197,7 +198,7 @@ func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
 							y = b
 						}
 					}
-					out.Data[out.Index(n, c, h, w)] = fp16.RNA16(y)
+					out.Data[out.Index(n, c, h, w)] = fp16.RNA16PE(y)
 				}
 			}
 		}

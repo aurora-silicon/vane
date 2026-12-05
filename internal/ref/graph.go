@@ -806,7 +806,7 @@ func EvalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 }
 
 // EvalGraphQ1516 evaluates a multi-task DAG using the exact hardware arithmetic models:
-// Q15.16 NE conv accumulation, 128-byte NE LUT interpolation, and H17 PE RNA16 rounding.
+// Q15.16 NE conv accumulation, 128-byte NE LUT interpolation, and H17 PE RNA16PE rounding.
 func EvalGraphQ1516(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]GraphNodeWeights) (Tensor, map[string]Tensor, error) {
 	return evalGraph(spec, inputs, nodeWeights, true)
 }
