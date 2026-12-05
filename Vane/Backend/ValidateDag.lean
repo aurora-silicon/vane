@@ -1123,6 +1123,14 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (classifyTask task == .neMatmul)
       s!"DAG validator (task {taskId}): expected NE matmul task"
     validateDagNeMatmulSingle info out0 totalTasks taskId ws heads m k n scaleBits aReg bReg
+  | .constAnchor inId _ inDims =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): constAnchor input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): constAnchor input value {inId} dims mismatch"
+    guardOk (classifyTask task == .neView)
+      s!"DAG validator (task {taskId}): expected NE view task for constAnchor"
+    validateDagNeViewCopy info out0 ws { c := 1, h := 1, w := 1 } srcReg taskId
   | .cSlice .. | .cConcat .. | .matmulJoin .. =>
     .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat/matmulJoin handled directly in validateDagSteps"
 

@@ -340,6 +340,16 @@ theorem dagInputShapeEnv_pos_c2a {inps : List DagAneInput}
     NeMatmulSatisfied cEnvFinal cA cB cOut heads m k n m0 totalM scaleBits
   | .matmulJoin cIns cOut heads totalM n sliceMs =>
     MatmulJoinSatisfied cEnvFinal cIns cOut heads totalM n sliceMs
+  | .constAnchor cIn cOut inDims =>
+    ∃ (hc : 0 < inDims.c) (hh : 0 < inDims.h) (hw : 0 < inDims.w)
+      (txVal tyVal : TensorVal UInt16)
+      (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
+      (hy : tyVal.shape = [1, 1, 1, 1]),
+      cEnvFinal cIn = some txVal ∧
+      cEnvFinal cOut = some tyVal ∧
+      ∀ (ch : Fin 1) (r : Fin 1) (col : Fin 1),
+        tensorValToTensor { c := 1, h := 1, w := 1 } tyVal hy ch r col =
+          neNorm (tensorValToTensor inDims txVal hx ⟨0, hc⟩ ⟨0, hh⟩ ⟨0, hw⟩)
 
 theorem flatIndex_4d (d : TensorDims) (ch r col : Nat) :
     flatIndex [1, d.c, d.h, d.w] [0, ch, r, col] = flatIdx4D d ch r col := by
@@ -665,6 +675,12 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
     exact matmulSubNodeSatisfied_of_agree (cn := .neMatmul cA cB cOut heads m k n m0 totalM scaleBits) hsat hOut hIn
   | matmulJoin cIns cOut heads totalM n sliceMs =>
     exact matmulSubNodeSatisfied_of_agree (cn := .matmulJoin cIns cOut heads totalM n sliceMs) hsat hOut hIn
+  | constAnchor cIn cOut inDims =>
+    rcases hsat with ⟨hc, hh, hw, txVal, tyVal, hx, hy, h1, h2, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨hc, hh, hw, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
+    · rw [hOut]; exact h2
 
 
 end Vane.Proofs.V2

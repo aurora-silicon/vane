@@ -365,6 +365,9 @@ inductive DagAneNode where
       (outId : ValueId)
       (heads totalM n : Nat)
       (sliceMs : List Nat)
+  | constAnchor
+      (inId outId : ValueId)
+      (inDims : TensorDims)
   deriving Repr, BEq, DecidableEq
 
 /-- Output `ValueId` defined by a `DagAneNode`. -/
@@ -383,6 +386,7 @@ def DagAneNode.outId : DagAneNode → ValueId
   | .matmulTr _ outId _ _ _ => outId
   | .neMatmul _ _ outId _ _ _ _ _ _ _ => outId
   | .matmulJoin _ outId _ _ _ _ => outId
+  | .constAnchor _ outId _ => outId
 
 /-- Output 3D dimensions of a `DagAneNode`. -/
 def DagAneNode.outDims : DagAneNode → TensorDims
@@ -400,6 +404,7 @@ def DagAneNode.outDims : DagAneNode → TensorDims
   | .matmulTr _ _ heads rows cols => { c := heads * cols, h := 1, w := rows }
   | .neMatmul _ _ _ heads m _ n _ _ _ => { c := heads * m, h := 1, w := n }
   | .matmulJoin _ _ heads totalM n _ => { c := heads * totalM, h := 1, w := n }
+  | .constAnchor _ _ _ => { c := 1, h := 1, w := 1 }
 
 /-- Input `ValueId`s read by a `DagAneNode`. -/
 def DagAneNode.inIds : DagAneNode → List ValueId
@@ -417,6 +422,7 @@ def DagAneNode.inIds : DagAneNode → List ValueId
   | .matmulTr inId _ _ _ _ => [inId]
   | .neMatmul aId bId _ _ _ _ _ _ _ _ => [aId, bId]
   | .matmulJoin inIds _ _ _ _ _ => inIds
+  | .constAnchor inId _ _ => [inId]
 
 /-- Spec-owned descriptor of an unstripped multi-task (`N ≥ 1`) PE + NE Act + NE Conv `AneProgram` DAG. -/
 structure DagAneDesc where
@@ -557,6 +563,10 @@ def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
     sliceMs.all (fun mi => decide (1 ≤ mi ∧ mi ≤ 16)) = true ∧
     sliceMs.sum = totalM ∧
     (∀ p ∈ inIds.zip sliceMs, lookupShape env p.1 = some { c := heads * p.2, h := 1, w := n })
+  | .constAnchor inId outId inDims =>
+    0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w ∧
+    lookupShape env outId = none ∧
+    lookupShape env inId = some inDims
 
 /-- Structural well-formedness of a topological node list, threading `env` to `envOut`. -/
 def DagNodesValid : List (ValueId × TensorDims) → List DagAneNode → List (ValueId × TensorDims) → Prop
@@ -752,6 +762,21 @@ def extractDagDmaViewNode (env : List (ValueId × TensorDims)) (inputs : Array V
               some (.matmulTr inId outId heads rows cols, (outId, outDims) :: env)
             else none
           | .error _ => none
+        else none
+      | none => none
+    | _ => none
+  else if lbl == "const_anchor" && desc.concatAxis? == none && inputs.size == 1 &&
+          !desc.transposeCW && desc.batchN == 1 && desc.d == 1 &&
+          desc.srcBaseOff == 0 && desc.dstBaseOff == 0 &&
+          outDims == { c := 1, h := 1, w := 1 } then
+    match inputs.toList with
+    | [inId] =>
+      match lookupShape env inId with
+      | some inDims =>
+        let inSh : Shape4D := { n := 1, c := inDims.c, h := inDims.h, w := inDims.w }
+        let oneSh : Shape4D := { n := 1, c := 1, h := 1, w := 1 }
+        if desc.inShape == inSh && desc.outShape == oneSh then
+          some (.constAnchor inId outId inDims, (outId, outDims) :: env)
         else none
       | none => none
     | _ => none
@@ -1425,6 +1450,17 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
         some ((outId, ⟨outDims, outT⟩) :: env)
       else none
     | none => none
+  | .constAnchor inId outId inDims =>
+    match lookupDagVal env inId with
+    | some ⟨d, t⟩ =>
+      if h : d = inDims ∧ 0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w then
+        let t' : Tensor UInt16 inDims := h.1 ▸ t
+        let outDims : TensorDims := { c := 1, h := 1, w := 1 }
+        let outT : Tensor UInt16 outDims := fun _ _ _ =>
+          neNorm (t' ⟨0, h.2.1⟩ ⟨0, h.2.2.1⟩ ⟨0, h.2.2.2⟩)
+        some ((outId, ⟨outDims, outT⟩) :: env)
+      else none
+    | none => none
 
 /-- Evaluate a list of `DagAneNode`s sequentially in `env`. -/
 def evalDagNodes (env : DagEnv) : List DagAneNode → Option DagEnv
@@ -1802,7 +1838,28 @@ private theorem extractDagDmaViewNode_valid {env : List (ValueId × TensorDims)}
                   · cases h
                 · cases h
               · cases h
-            · cases h
+            · split at h
+              · -- constAnchor
+                rename_i hcaCond
+                simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hcaCond
+                have hOutOne : outDims = { c := 1, h := 1, w := 1 } := tensorDims_eq_of_beq hcaCond.2
+                split at h
+                · rename_i inId _
+                  split at h
+                  · rename_i inDims hin
+                    dsimp only at h
+                    split at h
+                    · cases h
+                      have hinPos := lookupShape_pos_of_all hall hin
+                      refine ⟨⟨hinPos.1, hinPos.2.1, hinPos.2.2, hfreshNone, hin⟩,
+                        by dsimp only [DagAneNode.outId, DagAneNode.outDims]; exact congrArg (fun d => (outId, d) :: env) hOutOne, ?_⟩
+                      intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                      · exact houtPos
+                      · exact hall p hm'
+                    · cases h
+                  · cases h
+                · cases h
+              · cases h
 
 private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : IRNode AneOp}
     {dNode : DagAneNode} {env' : List (ValueId × TensorDims)}
@@ -2598,6 +2655,26 @@ theorem evalDagNode_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} 
       subst hl; exact ⟨outT, rfl⟩
     · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
       exact hm v d hl
+  | constAnchor inId outId inDims =>
+    rcases hv with ⟨hic, hih, hiw, _, hin⟩
+    obtain ⟨t, ht⟩ := hm inId inDims hin
+    have hcond : inDims = inDims ∧ 0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w :=
+      ⟨rfl, hic, hih, hiw⟩
+    let outDims : TensorDims := { c := 1, h := 1, w := 1 }
+    let outT : Tensor UInt16 outDims := fun _ _ _ =>
+      neNorm (t ⟨0, hic⟩ ⟨0, hih⟩ ⟨0, hiw⟩)
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · dsimp only [evalDagNode]; rw [ht]; dsimp only
+      rw [dite_eq_left_of_eq_true (eq_true hcond)]
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
 
 /-- Every valid `DagAneNode` defines a fresh `outId` not yet bound in `env`. -/
 theorem DagAneNode.Valid.fresh {env : List (ValueId × TensorDims)} {nd : DagAneNode}
@@ -2617,6 +2694,7 @@ theorem DagAneNode.Valid.fresh {env : List (ValueId × TensorDims)} {nd : DagAne
   | matmulTr _ _ _ _ _ => exact h.2.2.2.1
   | neMatmul _ _ _ _ _ _ _ _ _ _ => exact h.2.2.2.2.2.2.2.1
   | matmulJoin _ _ _ _ _ _ => exact h.2.2.2.1
+  | constAnchor _ _ _ => exact h.2.2.2.1
 
 /-- Whenever `evalDagNode vEnv nd = some vEnv'`, `vEnv'` prepends `(nd.outId, val')` to `vEnv`. -/
 theorem evalDagNode_eq_cons {vEnv vEnv' : DagEnv} {nd : DagAneNode}
@@ -2700,6 +2778,11 @@ theorem evalDagNode_eq_cons {vEnv vEnv' : DagEnv} {nd : DagAneNode}
   | matmulJoin inIds outId heads totalM n sliceMs =>
     simp only [evalDagNode] at h
     cases hlu : lookupDagMatmulJoinInputs vEnv heads n inIds sliceMs <;> rw [hlu] at h
+    · cases h
+    · dsimp only at h; split at h <;> cases h; exact ⟨_, rfl⟩
+  | constAnchor inId outId inDims =>
+    simp only [evalDagNode] at h
+    cases hlu : lookupDagVal vEnv inId <;> rw [hlu] at h
     · cases h
     · dsimp only at h; split at h <;> cases h; exact ⟨_, rfl⟩
 

@@ -691,6 +691,7 @@ private theorem evalDagNode_wStrip_neNorm
   | matmulTr _ _ _ _ _ => cases hElig
   | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hElig
   | matmulJoin _ _ _ _ _ _ => cases hElig
+  | constAnchor _ _ _ => cases hElig
 
 private theorem evalDagNodes_wStrip_neNorm {env0 : List (ValueId × TensorDims)} {wFull : Nat} :
     ∀ {sEnv sEnvOut : List (ValueId × TensorDims)} {vEnv1 vEnv2 vEnv1F : DagEnv} {nodes : List DagAneNode},
@@ -809,6 +810,7 @@ private theorem dagNodeValid_stripNodeW {sEnv : List (ValueId × TensorDims)}
   | matmulTr _ _ _ _ _ => cases hElig
   | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hElig
   | matmulJoin _ _ _ _ _ _ => cases hElig
+  | constAnchor _ _ _ => cases hElig
 
 private theorem dagNodesValid_stripNodeW {wFull curW : Nat} (hCurW : 0 < curW) :
     ∀ {sEnv sEnvOut : List (ValueId × TensorDims)} {nodes : List DagAneNode},
@@ -1107,6 +1109,7 @@ private theorem evalDagNode_stripNodeW
   | matmulTr _ _ _ _ _ => cases hElig
   | neMatmul _ _ _ _ _ _ _ _ _ _ => cases hElig
   | matmulJoin _ _ _ _ _ _ => cases hElig
+  | constAnchor _ _ _ => cases hElig
 
 private theorem evalDagNodes_stripNodeW
     {wFull w0 w1 : Nat} (hW01 : w0 < w1) (hW1 : w1 ≤ wFull) :

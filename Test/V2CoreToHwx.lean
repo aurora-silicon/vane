@@ -278,9 +278,9 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
     pure ()
   ))
 
-  -- 6. Out-of-scope CoreIR passthrough (`div`, `log`, `softplus`, multi-output, non-fp16 dtype)
-  --    has zero regressions (while `silu` is now in-scope)
-  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (div, log, softplus, multi-out, non-fp16) and silu modelled" (do
+  -- 6. Out-of-scope CoreIR passthrough (`log`, `softplus`, multi-output, non-fp16 dtype)
+  --    has zero regressions (while `silu` and `div` are now in-scope)
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (log, softplus, multi-out, non-fp16) and silu/div modelled" (do
     let ty := mkTy 4 3 8
     let gSilu : SSAGraph CoreOp := {
       target := .h17
@@ -298,7 +298,7 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
       nodes := #[{ name := "div", op := .elemBinary .div, inputs := #[0, 1], outputs := #[(2, ty)] }]
       outputs := #[2]
     }
-    if (extractCoreDag? gDiv).isSome then throw "expected extractCoreDag? gDiv = none"
+    if (extractCoreDag? gDiv).isNone then throw "expected extractCoreDag? gDiv = some"
     let aneDiv ← lowerCoreToAne gDiv
     let _ ← compileAneProgram aneDiv .off true
 

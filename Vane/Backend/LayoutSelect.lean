@@ -227,6 +227,12 @@ private def planTransposeScratch (x : Shape4D) (perm : Array Nat) : Except Strin
 private def f64ArrayToFp16Bytes (vals : Array Float) (ctx : String) : Except String ByteArray :=
   (ConstPayload.f32 vals).toFp16Bytes ctx
 
+private def f16WordsToBytes (words : Array UInt16) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (2 * words.size)
+  for w in words do
+    out := pushU16LE out w
+  return out
+
 private def isUniformF64Array (vals : Array Float) : Option Float :=
   if vals.isEmpty then none
   else
@@ -268,6 +274,11 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     throw "LayoutSelect: graph has no outputs"
   if g.inputs.size > 3 then
     throw s!"LayoutSelect: graph has {g.inputs.size} runtime inputs (Vane supports 1..3 inputs)"
+
+  -- Whenever the graph is inside the formally verified CoreIR fp16 DAG subset (or `--strict-verified`
+  -- is set), `finalizeLowerCoreToAne` validates exact equivalence against `extractMultiCoreDag? g`,
+  -- so lower constant-operand binary ops through the bit-exact PE RNA16 / inverse-LUT paths.
+  let useVerifiedLowering := opts.strictVerified || (Vane.Spec.extractMultiCoreDag? g).isSome
 
   let mut usedNames : Array String := #[]
   let mut aneInputs : Array (ValueId × String × TensorType) := Array.mkEmpty g.inputs.size
@@ -348,21 +359,21 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
         (.dmaView (dmaViewSpecFromPlan in0Sh vp (aliasable := false)) "const_anchor") #[in0Vid] oneSh
       pure (av, some av, n1, m1, s1, id1, u1)
 
-  -- Materialize any finite float constant tensor of 4D shape `[1, Cc, Hc, Wc]` as a verified runtime `AneOp` value
+  -- Materialize any fp16 constant tensor of 4D shape `[1, Cc, Hc, Wc]` as a verified runtime `AneOp` value
   -- (via `neConv 1x1` with zero weights + fp16 bias + optional `reshape`/`transpose` [0,3,2,1], cached per `(coreVid, sh)`).
   let materializeConstChunk := fun (ancVid : ValueId)
       (nds : Array (IRNode AneOp)) (ms : Array AneNodeMeta)
       (shM : Array (ValueId × Shape4D)) (nid wgId wCnt wBts : Nat) (uNames : Array String)
-      (baseLabel : String) (cc hc wc : Nat) (vals : Array Float) => do
+      (baseLabel : String) (cc hc wc : Nat) (words : Array UInt16) => do
     let mut ndsC := nds; let mut msC := ms; let mut shMC := shM
     let mut nidC := nid; let mut wgC := wgId; let mut wCntC := wCnt; let mut wBtsC := wBts; let mut uC := uNames
     let ch := cc * hc
     let total := ch * wc
-    if vals.size != total then
-      throw s!"{baseLabel}: constant element count {vals.size} != {cc}*{hc}*{wc}"
+    if words.size != total then
+      throw s!"{baseLabel}: constant element count {words.size} != {cc}*{hc}*{wc}"
     if hc == 1 && wc == 1 then
       let wZero := zeroBytes (2 * cc)
-      let bBytes ← f64ArrayToFp16Bytes vals s!"{baseLabel}_const"
+      let bBytes := f16WordsToBytes words
       wCntC := wCntC + 2; wBtsC := wBtsC + wZero.size + bBytes.size
       let wg := wgC; wgC := wgC + 1
       let (nm, u1) := sanitizeName s!"{baseLabel}_c" uC; uC := u1
@@ -372,7 +383,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
       pure (v, n1, m1, s1, id1, wgC, wCntC, wBtsC, uC)
     else if wc == 1 then
       let wZero := zeroBytes (2 * ch)
-      let bBytes ← f64ArrayToFp16Bytes vals s!"{baseLabel}_const"
+      let bBytes := f16WordsToBytes words
       wCntC := wCntC + 2; wBtsC := wBtsC + wZero.size + bBytes.size
       let wg := wgC; wgC := wgC + 1
       let (nm0, u1) := sanitizeName s!"{baseLabel}_c" uC
@@ -388,12 +399,9 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
       pure (v1, n1, m1, s1, id1, wgC, wCntC, wBtsC, uC)
     else
       -- `wc ∈ 2..128`: pack `[cc, hc, wc]` into `[wc, cc*hc]` so `transpose [0,3,2,1]` produces `[1, 1, cc*hc, wc]`!
-      let mut packed : Array Float := Array.mkEmpty total
-      for wIdx in [:wc] do
-        for chIdx in [:ch] do
-          packed := packed.push vals[chIdx * wc + wIdx]!
+      let packed := Vane.Spec.packMatConstWords ch wc words
       let wZero := zeroBytes (2 * total)
-      let bBytes ← f64ArrayToFp16Bytes packed s!"{baseLabel}_const"
+      let bBytes := f16WordsToBytes packed
       wCntC := wCntC + 2; wBtsC := wBtsC + wZero.size + bBytes.size
       let wg := wgC; wgC := wgC + 1
       let (nm0, u1) := sanitizeName s!"{baseLabel}_c" uC; uC := u1
@@ -424,7 +432,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
         ndsC := n3; msC := m3; shMC := s3; nidC := id3; curV := v3
       pure (curV, ndsC, msC, shMC, nidC, wgC, wCntC, wBtsC, uC)
 
-  let materializeConst4D := fun (cVid : ValueId) (cSh : Shape4D) (vals : Array Float) (baseLabel : String)
+  let materializeConst4D := fun (cVid : ValueId) (cSh : Shape4D) (words : Array UInt16) (baseLabel : String)
       (anc? : Option ValueId) (cache : Array (ValueId × Shape4D × ValueId))
       (nds : Array (IRNode AneOp)) (ms : Array AneNodeMeta)
       (shM : Array (ValueId × Shape4D)) (nid wgId wCnt wBts : Nat) (uNames : Array String) => do
@@ -435,7 +443,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
       let (ancVid, anc1?, nds0, ms0, shM0, nid0, u0) ← ensureAnchor1x1 anc? nds ms shM nid uNames
       if cSh.w <= 128 then
         let (av, n1, m1, s1, id1, wg1, wc1, wb1, u1) ←
-          materializeConstChunk ancVid nds0 ms0 shM0 nid0 wgId wCnt wBts u0 baseLabel cSh.c cSh.h cSh.w vals
+          materializeConstChunk ancVid nds0 ms0 shM0 nid0 wgId wCnt wBts u0 baseLabel cSh.c cSh.h cSh.w words
         pure (av, anc1?, cache.push (cVid, cSh, av), n1, m1, s1, id1, wg1, wc1, wb1, u1)
       else
         -- Split W into 128-element chunks (multiples of 32 for 64B-aligned W-concat)
@@ -447,13 +455,13 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
         for ci in [:numChunks] do
           let w0 := ci * 128
           let cw := min 128 (cSh.w - w0)
-          let mut subVals : Array Float := Array.mkEmpty (cSh.c * cSh.h * cw)
+          let mut subWords : Array UInt16 := Array.mkEmpty (cSh.c * cSh.h * cw)
           for chIdx in [:cSh.c * cSh.h] do
             let rowBase := chIdx * cSh.w + w0
             for wi in [:cw] do
-              subVals := subVals.push vals[rowBase + wi]!
+              subWords := subWords.push words[rowBase + wi]!
           let (cv, n1, m1, s1, id1, wg1, wc1, wb1, u1) ←
-            materializeConstChunk ancVid ndsC msC shMC nidC wgC wcC wbC uC s!"{baseLabel}_p{ci}" cSh.c cSh.h cw subVals
+            materializeConstChunk ancVid ndsC msC shMC nidC wgC wcC wbC uC s!"{baseLabel}_p{ci}" cSh.c cSh.h cw subWords
           ndsC := n1; msC := m1; shMC := s1; nidC := id1; wgC := wg1; wcC := wc1; wbC := wb1; uC := u1
           chunkVids := chunkVids.push cv
           chunkShapes := chunkShapes.push { cSh with w := cw }
@@ -855,14 +863,29 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             let oSh ← logicalToShape4D outL ctx
             pure (outL, oSh)
         -- 1. Scalar constant OR uniform constant (all elements equal, same physical layout) for {add, sub, mul, div}
-        let unifScalar? : Option Float :=
-          if cTy.numElems == 1 && vals.size == 1 then some vals[0]!
-          else if outSh4 == xSh4 then isUniformF64Array vals
-          else none
-        if let (some sVal, true) := (unifScalar?, bop == .add || bop == .sub || bop == .mul || bop == .div) then
+        let unifBits? : Option UInt16 ←
+          if useVerifiedLowering then
+            let cBytes ← cPay.toFp16Bytes s!"{baseName}_const"
+            let cWords := Vane.Spec.f16BytesToWords cBytes
+            if (cTy.numElems == 1 && cWords.size == 1) || outSh4 == xSh4 then
+              pure (Vane.Spec.uniformFiniteF16? cWords)
+            else pure none
+          else
+            let unifScalar? : Option Float :=
+              if cTy.numElems == 1 && vals.size == 1 then some vals[0]!
+              else if outSh4 == xSh4 then isUniformF64Array vals
+              else none
+            match unifScalar? with
+            | some sVal =>
+              if bop == .add || bop == .sub || bop == .mul || bop == .div then
+                if outSh4 != xSh4 then
+                  throw s!"{ctx}: scalar-constant {bop.name} changes physical layout ({xSh4.toArray.toList} -> {outSh4.toArray.toList}; rank-increasing broadcast is not supported)"
+                some <$> validateFiniteFp16Scalar sVal ctx
+              else pure none
+            | none => pure none
+        if let (some scBits, true) := (unifBits?, bop == .add || bop == .sub || bop == .mul || bop == .div) then
           if outSh4 != xSh4 then
             throw s!"{ctx}: scalar-constant {bop.name} changes physical layout ({xSh4.toArray.toList} -> {outSh4.toArray.toList}; rank-increasing broadcast is not supported)"
-          let scBits ← validateFiniteFp16Scalar sVal ctx
           match bop with
           | .add =>
             let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary (.scalarAdd scBits))) #[xAVid] outSh4
@@ -876,9 +899,18 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
           | .div =>
             if !constOnLeft then
-              let peOp ← PeOp.scalarDiv scBits
-              let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary peOp)) #[xAVid] outSh4
-              aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
+              if useVerifiedLowering then
+                let some invAct := Vane.Spec.extractNeActOp? (.lut .inverse)
+                  | throw s!"{ctx}: internal error extracting inverse LUT"
+                let invBits := invAct.eval scBits
+                if (scBits &&& 0x7fff) == 0 || !f16IsFinite invBits then
+                  throw s!"{ctx}: scalar-constant div requires non-zero divisor with finite hardware inverse LUT result"
+                let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary (.scalarMul invBits))) #[xAVid] outSh4
+                aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
+              else
+                let peOp ← PeOp.scalarDiv scBits
+                let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary peOp)) #[xAVid] outSh4
+                aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
             else
               let (invNm, u1) := sanitizeName s!"{baseName}_inv" usedNames; usedNames := u1
               let wg := nextWgId; nextWgId := nextWgId + 1
@@ -895,7 +927,9 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             else cTy.shape
           let cSh4 ← logicalToShape4D cAligned ctx
           -- Fast 1-task diagonal/identity `neConv 1x1` for small per-channel constants (`C <= 128`, `Hc=Wc=1`)
+          -- Disabled when inside the verified CoreIR subset so per-channel constants run true PE RNA16 `peF16Binary`.
           let useChannelConvFast :=
+            !useVerifiedLowering &&
             cSh4.h == 1 && cSh4.w == 1 && cSh4.c == xSh4.c && cSh4.c <= 128 &&
             outSh4 == xSh4 && vals.size == cSh4.c &&
             (bop == .mul || bop == .add || bop == .sub)
@@ -930,8 +964,10 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             let _ ←
               if constOnLeft then resolveBroadcast cAligned xTy.shape ctx
               else resolveBroadcast xTy.shape cAligned ctx
+            let cBytes ← cPay.toFp16Bytes s!"{baseName}_const"
+            let cWords := Vane.Spec.f16BytesToWords cBytes
             let (cAVid, anc1?, cache1, n0, m0, s0, id0, wg1, wc1, wb1, u1) ←
-              materializeConst4D cVid cSh4 vals s!"{baseName}_const"
+              materializeConst4D cVid cSh4 cWords s!"{baseName}_const"
                 anchor1x1Vid? matConstCache aneNodes nodeMeta sh4Map nextId nextWgId weightCount weightBytes usedNames
             anchor1x1Vid? := anc1?; matConstCache := cache1
             aneNodes := n0; nodeMeta := m0; sh4Map := s0; nextId := id0
