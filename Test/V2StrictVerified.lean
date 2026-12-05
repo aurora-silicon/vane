@@ -1,7 +1,11 @@
-import Test.V2StrictVerified.Common
-import Test.V2StrictVerified.Lut
-import Test.V2StrictVerified.Reduce
-import Test.V2StrictVerified.MatmulView
+module
+
+public import Test.V2StrictVerified.Common
+public import Test.V2StrictVerified.Lut
+public import Test.V2StrictVerified.Reduce
+public import Test.V2StrictVerified.MatmulView
+
+@[expose] public section
 
 open Vane.Binary
 open Vane.Float16

@@ -1,15 +1,19 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Tiling
-import Vane.Quant
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.IR.Graph
+module
+
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.TaskStream
+public import Vane.Tiling
+public import Vane.Quant
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Conv
+public import Vane.View
+public import Vane.Matmul
+public import Vane.IR.Graph
+
+@[expose] public section
 
 namespace Vane.Ane
 

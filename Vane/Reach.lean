@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Vane.Reach
 
 /-- Return `true` iff `p j = true` for some `j < m`. -/

@@ -1,6 +1,10 @@
-import Vane.Backend.ValidateDag
-import Vane.Proofs.V2.MachineFootprint.Refinement
-import Vane.Proofs.V2.BackendDag
+module
+
+public import Vane.Backend.ValidateDag
+public import Vane.Proofs.V2.MachineFootprint.Refinement
+public import Vane.Proofs.V2.BackendDag
+
+@[expose] public section
 
 /-!
 # Aliased-BO Buffer Donation Concurrent Soundness (`DonatedConcurrent`)

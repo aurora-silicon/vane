@@ -1,6 +1,10 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.HighFuse
-import Vane.View
+module
+
+public import Vane.IR.Rewrite
+public import Vane.IR.Passes.HighFuse
+public import Vane.View
+
+@[expose] public section
 
 namespace Vane.IR
 

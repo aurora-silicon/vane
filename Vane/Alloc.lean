@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Vane.Alloc
 
 /-- A half-open byte range `[base, base + bytes)`. -/

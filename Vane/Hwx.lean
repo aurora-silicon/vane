@@ -1,5 +1,9 @@
-import Vane.Binary
-import Vane.TaskStream
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+
+@[expose] public section
 
 namespace Vane.Hwx
 

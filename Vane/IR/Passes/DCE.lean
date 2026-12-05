@@ -1,4 +1,8 @@
-import Vane.IR.Rewrite
+module
+
+public import Vane.IR.Rewrite
+
+@[expose] public section
 
 namespace Vane.IR
 

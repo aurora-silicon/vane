@@ -1,16 +1,20 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Verify
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.Ane.Types
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Hwx
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.Verify
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Conv
+public import Vane.View
+public import Vane.Matmul
+public import Vane.Ane.Types
+
+@[expose] public section
 
 namespace Vane.Machine
 

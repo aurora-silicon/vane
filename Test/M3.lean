@@ -1,4 +1,8 @@
-import Test.Harness
+module
+
+public import Test.Harness
+
+@[expose] public section
 
 open Vane.Binary
 open Vane.Float16

@@ -1,7 +1,11 @@
-import Vane.Spec.FrozenCoreToHwx
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
-import Vane.Proofs.V2.CoreToHwx.MatmulView
+module
+
+public import Vane.Spec.FrozenCoreToHwx
+public import Vane.Proofs.CoreIR
+public import Vane.Proofs.ViewSimplify
+public import Vane.Proofs.V2.CoreToHwx.MatmulView
+
+@[expose] public section
 
 /-!
 # Shared CoreIR → `DagAneNode` Invariants & Helpers for `Vane.Proofs.V2.CoreToHwx`

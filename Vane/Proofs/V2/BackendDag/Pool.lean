@@ -1,4 +1,8 @@
-import Vane.Proofs.V2.BackendDag.Core
+module
+
+public import Vane.Proofs.V2.BackendDag.Core
+
+@[expose] public section
 
 /-!
 # Soundness of Verified Pooling Validators (`validateDagPePool_sound`, `validateDagNePool_sound`)

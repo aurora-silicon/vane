@@ -1,6 +1,10 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.Frontend.SafeTensors
+module
+
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.Frontend.SafeTensors
+
+@[expose] public section
 
 namespace Vane.Frontend.Onnx
 

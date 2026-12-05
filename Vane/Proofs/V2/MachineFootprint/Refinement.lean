@@ -1,14 +1,18 @@
-import Vane.Proofs.V2.MachineFootprint.StepEquiv
-import Vane.Proofs.V2.MachineFootprint.Concurrency
-import Vane.Proofs.V2.MachineFootprint.VerifyPe
-import Vane.Proofs.V2.MachineFootprint.VerifyNeAct
-import Vane.Proofs.V2.MachineFootprint.VerifyNeView
-import Vane.Proofs.V2.MachineFootprint.VerifyNeMatmul
-import Vane.Proofs.V2.MachineFootprint.VerifyNeConv
-import Vane.Proofs.V2.MachineFootprint.VerifyPePool
-import Vane.Proofs.V2.MachineFootprint.VerifyNePool
-import Vane.Proofs.V2.MachineFootprint.VerifyPeReduce
-import Vane.Proofs.V2.MachineFootprint.VerifyNeChannelReduce
+module
+
+public import Vane.Proofs.V2.MachineFootprint.StepEquiv
+public import Vane.Proofs.V2.MachineFootprint.Concurrency
+public import Vane.Proofs.V2.MachineFootprint.VerifyPe
+public import Vane.Proofs.V2.MachineFootprint.VerifyNeAct
+public import Vane.Proofs.V2.MachineFootprint.VerifyNeView
+public import Vane.Proofs.V2.MachineFootprint.VerifyNeMatmul
+public import Vane.Proofs.V2.MachineFootprint.VerifyNeConv
+public import Vane.Proofs.V2.MachineFootprint.VerifyPePool
+public import Vane.Proofs.V2.MachineFootprint.VerifyNePool
+public import Vane.Proofs.V2.MachineFootprint.VerifyPeReduce
+public import Vane.Proofs.V2.MachineFootprint.VerifyNeChannelReduce
+
+@[expose] public section
 
 /-!
 # Machine ↔ Verify Footprint Soundness & Concrete Concurrent Refinement

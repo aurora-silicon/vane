@@ -1,14 +1,18 @@
-import Vane.Spec.FrozenStripE2E
-import Vane.Backend.ValidateStripDag
-import Vane.Backend.SyncAndEmit
-import Vane.Proofs.V2.BackendPe
-import Vane.Proofs.V2.BackendNeAct
-import Vane.Proofs.V2.BackendDag
-import Vane.Proofs.V2.CoreToHwx
-import Vane.Proofs.V2.ConcurrentSync
-import Vane.Proofs.V2.MachineFootprint
-import Vane.Proofs.V2.BackendWStripDag
-import Vane.Proofs.V2.DonatedConcurrent
+module
+
+public import Vane.Spec.FrozenStripE2E
+public import Vane.Backend.ValidateStripDag
+public import Vane.Backend.SyncAndEmit
+public import Vane.Proofs.V2.BackendPe
+public import Vane.Proofs.V2.BackendNeAct
+public import Vane.Proofs.V2.BackendDag
+public import Vane.Proofs.V2.CoreToHwx
+public import Vane.Proofs.V2.ConcurrentSync
+public import Vane.Proofs.V2.MachineFootprint
+public import Vane.Proofs.V2.BackendWStripDag
+public import Vane.Proofs.V2.DonatedConcurrent
+
+@[expose] public section
 
 /-!
 # Verified End-to-End Spatial H-Strip Splitting Soundness Proof

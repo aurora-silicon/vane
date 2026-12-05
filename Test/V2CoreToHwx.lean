@@ -1,21 +1,25 @@
-import Test.Harness
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.CoreFuse
-import Vane.IR.Pipeline
-import Vane.Backend.LayoutSelect
-import Vane.Backend.ValidateCoreToAne
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.FrozenCoreToHwx
+module
+
+public import Test.Harness
+public import Vane.IR.Ops
+public import Vane.IR.Graph
+public import Vane.IR.Validate
+public import Vane.IR.Semantics
+public import Vane.IR.Passes.DCE
+public import Vane.IR.Passes.ViewSimplify
+public import Vane.IR.Passes.CoreFuse
+public import Vane.IR.Pipeline
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.ValidateCoreToAne
+public import Vane.Backend.SyncAndEmit
+public import Vane.Spec.Machine
+public import Vane.Spec.PeAneDesc
+public import Vane.Spec.NeActAneDesc
+public import Vane.Spec.DagAneDesc
+public import Vane.Spec.CoreFp16Sem
+public import Vane.Spec.FrozenCoreToHwx
+
+@[expose] public section
 
 open Vane.Binary
 open Vane.Float16

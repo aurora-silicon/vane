@@ -1,9 +1,13 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Alloc
-import Vane.Tiling
-import Vane.View
-import Vane.Ane.Types
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.View
+public import Vane.Ane.Types
+
+@[expose] public section
 
 namespace Vane.Backend.Cascade
 

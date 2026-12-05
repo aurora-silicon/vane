@@ -1,5 +1,9 @@
-import Vane.Spec.MachineMicroOp
-import Vane.Proofs.V2.ConcurrentSync.Core
+module
+
+public import Vane.Spec.MachineMicroOp
+public import Vane.Proofs.V2.ConcurrentSync.Core
+
+@[expose] public section
 
 /-!
 # MachineFootprint Common Infrastructure

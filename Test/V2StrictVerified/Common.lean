@@ -1,33 +1,37 @@
-import Test.Harness
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.CoreFuse
-import Vane.IR.Passes.Decompose
-import Vane.Ane.Types
-import Vane.Float16
-import Vane.Reach
-import Vane.Verify
-import Vane.Backend.LayoutSelect
-import Vane.Backend.ChannelSplit
-import Vane.Backend.Cascade
-import Vane.Backend.MemoryPlan
-import Vane.Backend.ValidateCoreToAne
-import Vane.Backend.ValidateNeAct
-import Vane.Backend.ValidateDag
-import Vane.Backend.ValidateStripDag
-import Vane.Backend.ValidateWStripDag
-import Vane.Backend.SyncAndEmit
-import Vane.Graph
-import Vane.Spec.Machine
-import Vane.Spec.DagAneDesc
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.ConcurrentMachine
-import Vane.Spec.MachineMicroOp
-import Vane.Spec.FrozenStripE2E
+module
+
+public import Test.Harness
+public import Vane.IR.Ops
+public import Vane.IR.Graph
+public import Vane.IR.Validate
+public import Vane.IR.Semantics
+public import Vane.IR.Passes.DCE
+public import Vane.IR.Passes.ViewSimplify
+public import Vane.IR.Passes.CoreFuse
+public import Vane.IR.Passes.Decompose
+public import Vane.Ane.Types
+public import Vane.Float16
+public import Vane.Reach
+public import Vane.Verify
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.ChannelSplit
+public import Vane.Backend.Cascade
+public import Vane.Backend.MemoryPlan
+public import Vane.Backend.ValidateCoreToAne
+public import Vane.Backend.ValidateNeAct
+public import Vane.Backend.ValidateDag
+public import Vane.Backend.ValidateStripDag
+public import Vane.Backend.ValidateWStripDag
+public import Vane.Backend.SyncAndEmit
+public import Vane.Graph
+public import Vane.Spec.Machine
+public import Vane.Spec.DagAneDesc
+public import Vane.Spec.CoreFp16Sem
+public import Vane.Spec.ConcurrentMachine
+public import Vane.Spec.MachineMicroOp
+public import Vane.Spec.FrozenStripE2E
+
+@[expose] public section
 
 open Vane.Binary
 open Vane.Float16

@@ -1,6 +1,10 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
+module
+
+public import Vane.IR.Rewrite
+public import Vane.IR.Passes.DCE
+public import Vane.IR.Passes.ViewSimplify
+
+@[expose] public section
 
 namespace Vane.IR
 

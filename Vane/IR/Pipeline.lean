@@ -1,11 +1,15 @@
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.ConstFold
-import Vane.IR.Passes.HighFuse
-import Vane.IR.Passes.Decompose
-import Vane.IR.Passes.CoreFuse
-import Vane.IR.Passes.DecomposeConv
-import Vane.IR.Passes.Quantize
+module
+
+public import Vane.IR.Passes.DCE
+public import Vane.IR.Passes.ViewSimplify
+public import Vane.IR.Passes.ConstFold
+public import Vane.IR.Passes.HighFuse
+public import Vane.IR.Passes.Decompose
+public import Vane.IR.Passes.CoreFuse
+public import Vane.IR.Passes.DecomposeConv
+public import Vane.IR.Passes.Quantize
+
+@[expose] public section
 
 namespace Vane.IR
 

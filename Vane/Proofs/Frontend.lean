@@ -1,8 +1,12 @@
-import Vane.Binary
-import Vane.Tiling
-import Vane.View
-import Vane.Frontend.SafeTensors
-import Vane.Frontend.Lower
+module
+
+public import Vane.Binary
+public import Vane.Tiling
+public import Vane.View
+public import Vane.Frontend.SafeTensors
+public import Vane.Frontend.Lower
+
+@[expose] public section
 
 namespace Vane.Proofs
 

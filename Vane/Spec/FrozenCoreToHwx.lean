@@ -1,10 +1,14 @@
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.CoreFuse
-import Vane.Backend.LayoutSelect
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.DagAneDesc
+module
+
+public import Vane.IR.Passes.DCE
+public import Vane.IR.Passes.ViewSimplify
+public import Vane.IR.Passes.CoreFuse
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.SyncAndEmit
+public import Vane.Spec.CoreFp16Sem
+public import Vane.Spec.DagAneDesc
+
+@[expose] public section
 
 /-!
 # Frozen End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX Specification

@@ -1,6 +1,10 @@
-import Vane.Spec.FrozenBackendPe
-import Vane.Backend.ValidatePe
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Spec.FrozenBackendPe
+public import Vane.Backend.ValidatePe
+public import Vane.Backend.SyncAndEmit
+
+@[expose] public section
 
 /-!
 # Verified Translation Validation soundness for C2 single-task Planar Engine compilation
@@ -221,7 +225,7 @@ private theorem inputFor_pair_left {α : Type} {in0 in1 s : ValidatedSurface}
     {sx sz : Machine.Surface α} (hs : s.sect.addr = in0.sect.addr) :
     Machine.inputFor #[in0, in1] #[sx, sz] s = .ok sx := by
   unfold Machine.inputFor
-  have hzip : (#[in0, in1]).zip #[sx, sz] = #[(in0, sx), (in1, sz)] := by simp [Array.zip]
+  have hzip : (#[in0, in1]).zip #[sx, sz] = #[(in0, sx), (in1, sz)] := by rw [← Array.toList_inj]; simp
   have hfind : (#[(in0, sx), (in1, sz)]).find? (fun p => p.1.sect.addr == s.sect.addr) =
       some (in0, sx) := by simp [hs]
   rw [hzip, hfind]; rfl
@@ -231,7 +235,7 @@ private theorem inputFor_pair_right {α : Type} {in0 in1 s : ValidatedSurface}
     (hne : in0.sect.addr ≠ in1.sect.addr) (hs : s.sect.addr = in1.sect.addr) :
     Machine.inputFor #[in0, in1] #[sx, sz] s = .ok sz := by
   unfold Machine.inputFor
-  have hzip : (#[in0, in1]).zip #[sx, sz] = #[(in0, sx), (in1, sz)] := by simp [Array.zip]
+  have hzip : (#[in0, in1]).zip #[sx, sz] = #[(in0, sx), (in1, sz)] := by rw [← Array.toList_inj]; simp
   have hfind : (#[(in0, sx), (in1, sz)]).find? (fun p => p.1.sect.addr == s.sect.addr) =
       some (in1, sz) := by simp [hs, hne]
   rw [hzip, hfind]; rfl
@@ -414,7 +418,7 @@ private theorem validateTwoSrc_sound {α : Type} [PeScalar α]
       (fun p => p.2.size == p.1.span.toNat / 2) = true := by
     rw [hInsEq]
     have hzip : (#[in0, in1]).zip #[surfaceOf dx x, surfaceOf dz z] =
-        #[(in0, surfaceOf dx x), (in1, surfaceOf dz z)] := by simp [Array.zip]
+        #[(in0, surfaceOf dx x), (in1, surfaceOf dz z)] := by rw [← Array.toList_inj]; simp
     rw [hzip]
     simp [surfaceOf_size, hSpan0, hSpan1]
   have hInp1 : Machine.inputFor (info.surfaces.filter (·.direction == .input))

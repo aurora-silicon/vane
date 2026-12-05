@@ -1,15 +1,19 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Verify
-import Vane.Lut
-import Vane.Ane.Types
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Backend.ValidatePe
+module
+
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.TaskStream
+public import Vane.Hwx
+public import Vane.Register
+public import Vane.Verify
+public import Vane.Lut
+public import Vane.Ane.Types
+public import Vane.Spec.Machine
+public import Vane.Spec.PeAneDesc
+public import Vane.Spec.NeActAneDesc
+public import Vane.Backend.ValidatePe
+
+@[expose] public section
 
 /-!
 # Translation validator for single-task standalone NE activation programs

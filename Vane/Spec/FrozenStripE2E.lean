@@ -1,6 +1,10 @@
-import Vane.Spec.DagAneDesc
-import Vane.Spec.FrozenCoreToHwx
-import Vane.Spec.MachineMicroOp
+module
+
+public import Vane.Spec.DagAneDesc
+public import Vane.Spec.FrozenCoreToHwx
+public import Vane.Spec.MachineMicroOp
+
+@[expose] public section
 
 /-!
 # Frozen End-to-End Spatial H-Strip Splitting Specification

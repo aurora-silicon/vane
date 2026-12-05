@@ -1,23 +1,27 @@
-import Lean.Data.Json
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Tiling
-import Vane.Quant
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.Graph
-import Vane.Frontend.SafeTensors
-import Vane.Frontend.Onnx
-import Vane.IR.ToGraph
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.LayoutSelect
-import Vane.Backend.SyncAndEmit
+module
+
+public import Lean.Data.Json
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.TaskStream
+public import Vane.Tiling
+public import Vane.Quant
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Conv
+public import Vane.View
+public import Vane.Matmul
+public import Vane.Graph
+public import Vane.Frontend.SafeTensors
+public import Vane.Frontend.Onnx
+public import Vane.IR.ToGraph
+public import Vane.Ane.Types
+public import Vane.Machine.Types
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.SyncAndEmit
+
+@[expose] public section
 
 namespace Vane.Frontend.Lower
 

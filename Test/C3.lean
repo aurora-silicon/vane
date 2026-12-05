@@ -1,10 +1,14 @@
-import Test.Harness
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.ChannelSplit
-import Vane.Backend.Cascade
-import Vane.Backend.MemoryPlan
-import Vane.Backend.SyncAndEmit
+module
+
+public import Test.Harness
+public import Vane.Ane.Types
+public import Vane.Machine.Types
+public import Vane.Backend.ChannelSplit
+public import Vane.Backend.Cascade
+public import Vane.Backend.MemoryPlan
+public import Vane.Backend.SyncAndEmit
+
+@[expose] public section
 
 -- ============================================================================
 -- Milestone C3: Compiler-to-Verifier Soundness Witnesses

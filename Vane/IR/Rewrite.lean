@@ -1,4 +1,8 @@
-import Vane.IR.Semantics
+module
+
+public import Vane.IR.Semantics
+
+@[expose] public section
 
 namespace Vane.IR
 

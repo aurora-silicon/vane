@@ -1,4 +1,8 @@
-import Vane.Proofs.V2.MachineFootprint.VerifyCommon
+module
+
+public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
+
+@[expose] public section
 
 /-!
 # PE Op-Family Footprint Containment (`verifyPeTaskMulti_footprint`)

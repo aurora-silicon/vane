@@ -1,5 +1,9 @@
-import Vane.Verify
-import Vane.Spec.FrozenCoreToHwx
+module
+
+public import Vane.Verify
+public import Vane.Spec.FrozenCoreToHwx
+
+@[expose] public section
 
 /-!
 # Concurrent ANE Multi-Task Hardware Operational Semantics & Trace Equivalence Specification

@@ -1,7 +1,11 @@
-import Vane.Proofs.V2.CoreToHwx.Common
-import Vane.Proofs.V2.CoreToHwx.MatmulView
-import Vane.Proofs.V2.BackendDag.Conv
-import Vane.Proofs.V2.BackendDag.Pool
+module
+
+public import Vane.Proofs.V2.CoreToHwx.Common
+public import Vane.Proofs.V2.CoreToHwx.MatmulView
+public import Vane.Proofs.V2.BackendDag.Conv
+public import Vane.Proofs.V2.BackendDag.Pool
+
+@[expose] public section
 
 /-!
 # CoreIR ↔ `DagAneNode` Translation Validation Soundness (`validateDagNodes_sound`)

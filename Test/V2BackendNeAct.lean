@@ -1,11 +1,15 @@
-import Test.Harness
-import Vane.Ane.Types
-import Vane.Backend.ValidateNeAct
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.FrozenBackendNeAct
+module
+
+public import Test.Harness
+public import Vane.Ane.Types
+public import Vane.Backend.ValidateNeAct
+public import Vane.Backend.SyncAndEmit
+public import Vane.Spec.Machine
+public import Vane.Spec.PeAneDesc
+public import Vane.Spec.NeActAneDesc
+public import Vane.Spec.FrozenBackendNeAct
+
+@[expose] public section
 
 open Vane.Binary
 open Vane.Float16

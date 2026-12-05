@@ -1,21 +1,25 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
-import Vane.Quant
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Passes.Quantize
-import Vane.Ane.Types
-import Vane.Backend.ValidateCoreToAne
+module
+
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.TaskStream
+public import Vane.Register
+public import Vane.Tiling
+public import Vane.Quant
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Conv
+public import Vane.View
+public import Vane.Matmul
+public import Vane.IR.Ops
+public import Vane.IR.Graph
+public import Vane.IR.Validate
+public import Vane.IR.Passes.Quantize
+public import Vane.Ane.Types
+public import Vane.Backend.ValidateCoreToAne
+
+@[expose] public section
 
 namespace Vane.Backend.LayoutSelect
 

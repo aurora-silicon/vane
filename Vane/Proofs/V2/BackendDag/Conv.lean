@@ -1,4 +1,8 @@
-import Vane.Proofs.V2.BackendDag.Core
+module
+
+public import Vane.Proofs.V2.BackendDag.Core
+
+@[expose] public section
 
 /-!
 # Soundness of Verified NE Convolution Validator (`validateDagNeConv_sound`)

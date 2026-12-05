@@ -506,6 +506,117 @@ func TestCmdTCB(t *testing.T) {
 			t.Fatalf("stderr = %q", stderr.String())
 		}
 	})
+
+	t.Run("header bypass forms rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "module and public import on one line",
+				src:  "module public import Vane.Graph\n",
+			},
+			{
+				name: "newline between import and module",
+				src:  "public import\nVane.Graph\n",
+			},
+			{
+				name: "newlines and comments between header keywords and module",
+				src:  "module\npublic -- vis\nmeta /- phase -/\nimport\n-- comment\nall\nVane.Graph\n",
+			},
+			{
+				name: "two imports on one line",
+				src:  "import Vane.Binary public import Vane.Graph\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTempFile(t, dir, "Vane/Verify.lean", tc.src)
+				writeTempFile(t, dir, "Vane/Binary.lean", "module\ndef b := 1\n")
+
+				var stdout, stderr bytes.Buffer
+				code := runCLI([]string{"tcb", dir}, &stdout, &stderr)
+				if code != 1 {
+					t.Fatalf("code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "Vane.Verify imports Vane.Graph, which is outside the verifier TCB") {
+					t.Fatalf("stderr = %q", stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("header stops cleanly at body declarations", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTempFile(t, dir, "Vane/Verify.lean", strings.Join([]string{
+			"module prelude",
+			"public import Vane.Binary",
+			"public section",
+			"private def ok := 1",
+			"meta def m := 2",
+		}, "\n")+"\n")
+		writeTempFile(t, dir, "Vane/Binary.lean", "module\n@[expose] public section\ndef b := 1\n")
+
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"tcb", dir}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[PASS] tcb-check: Vane.Verify imports Vane.Binary; import closure (1 modules)") {
+			t.Fatalf("stdout = %q", stdout.String())
+		}
+	})
+
+	t.Run("malformed import clauses fail closed", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			src    string
+			needle string
+		}{
+			{
+				name:   "dangling import at EOF",
+				src:    "module\npublic import\n",
+				needle: "Vane/Verify.lean:2: expected module name after import",
+			},
+			{
+				name:   "dangling import all at EOF",
+				src:    "import all\n",
+				needle: "Vane/Verify.lean:1: expected module name after import",
+			},
+			{
+				name:   "attribute after import",
+				src:    "public import\n@[expose] public section\n",
+				needle: `Vane/Verify.lean:2: invalid module name "@[expose]" after import`,
+			},
+			{
+				name:   "french-quoted module name",
+				src:    "import «Vane.Graph»\n",
+				needle: `Vane/Verify.lean:1: invalid module name "«Vane.Graph»" after import`,
+			},
+			{
+				name:   "header keyword after import",
+				src:    "import public import Vane.Binary\n",
+				needle: `Vane/Verify.lean:1: invalid module name "public" after import`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTempFile(t, dir, "Vane/Verify.lean", tc.src)
+				writeTempFile(t, dir, "Vane/Binary.lean", "module\ndef b := 1\n")
+
+				var stdout, stderr bytes.Buffer
+				code := runCLI([]string{"tcb", dir}, &stdout, &stderr)
+				if code != 1 {
+					t.Fatalf("code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.needle) {
+					t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.needle)
+				}
+			})
+		}
+	})
 }
 
 func TestRepoRootChecks(t *testing.T) {

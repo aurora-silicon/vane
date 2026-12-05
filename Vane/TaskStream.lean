@@ -1,4 +1,8 @@
-import Vane.Binary
+module
+
+public import Vane.Binary
+
+@[expose] public section
 
 namespace Vane.TaskStream
 

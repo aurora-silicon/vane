@@ -1,14 +1,18 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Register
-import Vane.Reach
-import Vane.Alloc
-import Vane.Verify
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.Machine.Types
-import Vane.Backend.SyncAndEmit
-import Vane.Proofs.Verify
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Register
+public import Vane.Reach
+public import Vane.Alloc
+public import Vane.Verify
+public import Vane.IR.Graph
+public import Vane.IR.Validate
+public import Vane.Machine.Types
+public import Vane.Backend.SyncAndEmit
+public import Vane.Proofs.Verify
+
+@[expose] public section
 
 namespace Vane.Proofs.C3Sync
 

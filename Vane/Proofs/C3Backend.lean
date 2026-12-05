@@ -1,15 +1,19 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Tiling
-import Vane.View
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Passes.Decompose
-import Vane.Ane.Types
-import Vane.Backend.ChannelSplit
-import Vane.Backend.Cascade
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Tiling
+public import Vane.View
+public import Vane.IR.Ops
+public import Vane.IR.Graph
+public import Vane.IR.Validate
+public import Vane.IR.Semantics
+public import Vane.IR.Passes.Decompose
+public import Vane.Ane.Types
+public import Vane.Backend.ChannelSplit
+public import Vane.Backend.Cascade
+
+@[expose] public section
 
 namespace Vane.Proofs.C3Backend
 

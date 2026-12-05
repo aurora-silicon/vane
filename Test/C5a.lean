@@ -1,6 +1,10 @@
-import Test.Harness
-import Vane.Ane.Types
-import Vane.Backend.LayoutSelect
+module
+
+public import Test.Harness
+public import Vane.Ane.Types
+public import Vane.Backend.LayoutSelect
+
+@[expose] public section
 
 open Vane.Float16
 

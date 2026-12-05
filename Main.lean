@@ -1,5 +1,9 @@
-import Lean.Data.Json
-import Vane
+module
+
+public import Lean.Data.Json
+public import Vane
+
+@[expose] public section
 
 open Lean (Json)
 open Vane.Binary

@@ -1,26 +1,30 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Reach
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Quant
-import Vane.Program
-import Vane.Verify
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.TaskStream
+public import Vane.Hwx
+public import Vane.Sections
+public import Vane.Register
+public import Vane.Reach
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.Quant
+public import Vane.Program
+public import Vane.Verify
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Conv
+public import Vane.View
+public import Vane.Matmul
+public import Vane.IR.Ops
+public import Vane.IR.Graph
+public import Vane.Ane.Types
+public import Vane.Machine.Types
+public import Vane.Backend.SyncAndEmit
+
+@[expose] public section
 
 namespace Vane.Graph
 

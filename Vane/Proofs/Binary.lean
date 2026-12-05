@@ -1,7 +1,11 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Register
-import Vane.Proofs.WordLayout
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Register
+public import Vane.Proofs.WordLayout
+
+@[expose] public section
 
 namespace Vane.Proofs
 

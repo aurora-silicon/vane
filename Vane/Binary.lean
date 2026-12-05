@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Vane.Binary
 
 /-- Maximum representable 64-bit unsigned integer as a `Nat`. -/

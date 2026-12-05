@@ -25,7 +25,7 @@ nix build .#vane .#vane-runner .#vane-runner-arm64
 - `go-lint`: `gofmt`, `go vet`, and no `require` in `go.mod` / no `go.sum`.
 - `go-tests`: `go test -race -v ./...` against the built `vane`.
 
-Lean warnings are errors (`moreLeanArgs` in `lakefile.toml`).
+Lean warnings are errors (`moreLeanArgs` in `lakefile.toml`, which currently also carries the Lean 4 `module`-migration backward-compatibility shims `-Dbackward.privateInPublic=true`, `-Dbackward.privateInPublic.warn=false`, and `-Dbackward.proofsInPublic=true` pending a future visibility/encapsulation pass).
 
 Without Nix (Lean 4 + Go 1.22+):
 

@@ -1,6 +1,10 @@
-import Vane.Proofs.V2.CoreToHwx.Common
-import Vane.Proofs.V2.CoreToHwx.MatmulView
-import Vane.Proofs.V2.BackendDag.Conv
+module
+
+public import Vane.Proofs.V2.CoreToHwx.Common
+public import Vane.Proofs.V2.CoreToHwx.MatmulView
+public import Vane.Proofs.V2.BackendDag.Conv
+
+@[expose] public section
 
 /-!
 # CoreIR Extraction Soundness (`extractCoreDagNode_step`, `evalCoreNodes_satisfies`)

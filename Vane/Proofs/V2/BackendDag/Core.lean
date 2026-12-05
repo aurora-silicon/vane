@@ -1,8 +1,12 @@
-import Vane.Spec.FrozenBackendDag
-import Vane.Backend.ValidateDag
-import Vane.Backend.SyncAndEmit
-import Vane.Proofs.V2.BackendPe
-import Vane.Proofs.V2.BackendNeAct
+module
+
+public import Vane.Spec.FrozenBackendDag
+public import Vane.Backend.ValidateDag
+public import Vane.Backend.SyncAndEmit
+public import Vane.Proofs.V2.BackendPe
+public import Vane.Proofs.V2.BackendNeAct
+
+@[expose] public section
 
 /-!
 # Verified Translation Validation soundness for C2 multi-task PE + NE Act DAG compilation
@@ -1150,17 +1154,9 @@ theorem neNorm_evalPeReduceCell (sH sD w : Nat) (kind : PeReduceKind)
   unfold evalPeReduceCell
   split
   · dsimp only
-    cases (List.range sH).foldl (fun accH h =>
-      (List.range sD).foldl (fun accD d =>
-        (List.range w).foldl (fun accX x =>
-          let v := F16Exact.ofBits (readIn h d x)
-          match accX with
-          | none => some v
-          | some cur =>
-            some (if (kind.reducer == 2) = true then (if cur.le v = true then v else cur)
-                  else (if v.le cur = true then v else cur))) accD) accH) none with
-    | none => rfl
-    | some best => exact neNorm_round16 best
+    split
+    · rfl
+    · exact neNorm_round16 _
   · exact neNorm_evalPeRedPostOp _ _
 
 theorem neNorm_evalNeChannelReducePixel (cin : Nat) (kind : NeChannelReduceKind)

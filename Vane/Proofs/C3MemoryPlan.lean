@@ -1,14 +1,18 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Program
-import Vane.Alloc
-import Vane.Tiling
-import Vane.View
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.MemoryPlan
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Hwx
+public import Vane.Register
+public import Vane.Program
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.View
+public import Vane.Ane.Types
+public import Vane.Machine.Types
+public import Vane.Backend.MemoryPlan
+
+@[expose] public section
 
 namespace Vane.Proofs.C3MemoryPlan
 

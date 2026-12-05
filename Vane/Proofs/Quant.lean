@@ -1,8 +1,12 @@
-import Vane.Binary
-import Vane.Register
-import Vane.Quant
-import Vane.Proofs.WordLayout
-import Vane.Proofs.Binary
+module
+
+public import Vane.Binary
+public import Vane.Register
+public import Vane.Quant
+public import Vane.Proofs.WordLayout
+public import Vane.Proofs.Binary
+
+@[expose] public section
 
 namespace Vane.Proofs
 

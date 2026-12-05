@@ -1,10 +1,14 @@
-import Vane.Spec.FrozenCoreToHwx
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
-import Vane.Proofs.V2.BackendDag
-import Vane.Proofs.V2.CoreToHwx.Common
-import Vane.Proofs.V2.CoreToHwx.Extract
-import Vane.Proofs.V2.CoreToHwx.Validate
+module
+
+public import Vane.Spec.FrozenCoreToHwx
+public import Vane.Proofs.CoreIR
+public import Vane.Proofs.ViewSimplify
+public import Vane.Proofs.V2.BackendDag
+public import Vane.Proofs.V2.CoreToHwx.Common
+public import Vane.Proofs.V2.CoreToHwx.Extract
+public import Vane.Proofs.V2.CoreToHwx.Validate
+
+@[expose] public section
 
 /-!
 # Target 4 Soundness Proof — End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX

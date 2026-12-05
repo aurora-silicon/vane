@@ -1,7 +1,11 @@
-import Vane.Ane.Types
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
+module
+
+public import Vane.Ane.Types
+public import Vane.Spec.Machine
+public import Vane.Spec.PeAneDesc
+public import Vane.Spec.NeActAneDesc
+
+@[expose] public section
 
 /-!
 # Shared multi-task PE + NE Act DAG `AneProgram` descriptor and semantics (spec-owned)
@@ -2089,15 +2093,8 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
               split at h
               · rename_i inDims hin
                 dsimp only at h
-                cases hkind : (match op with
-                  | .max => some NeChannelReduceKind.max
-                  | .min => some .min
-                  | .sum => some (.sum 0x3c00)
-                  | .mean => if inDims.c <= 16384 then some (.sum (invF16 inDims.c)) else none
-                  | _ => none) with
-                | none => rw [hkind] at h; cases h
-                | some kind =>
-                  rw [hkind] at h
+                split at h
+                · rename_i kind
                   by_cases hcond :
                     (inDims.c <= 65535 &&
                      outDims.c == 1 && outDims.h == inDims.h && outDims.w == inDims.w) = true
@@ -2112,6 +2109,7 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
                     · exact houtPos
                     · exact hall p hm'
                   · simp only [hcond] at h; cases h
+                · cases h
               · cases h
             · cases h
           · -- neMatmul

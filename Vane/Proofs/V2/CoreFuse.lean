@@ -1,6 +1,10 @@
-import Vane.Spec.FrozenCoreFuse
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
+module
+
+public import Vane.Spec.FrozenCoreFuse
+public import Vane.Proofs.CoreIR
+public import Vane.Proofs.ViewSimplify
+
+@[expose] public section
 
 namespace Vane.Proofs.V2
 

@@ -1,5 +1,9 @@
-import Vane.Proofs.V2.MachineFootprint.Refinement
-import Vane.Proofs.V2.ConcurrentSync
+module
+
+public import Vane.Proofs.V2.MachineFootprint.Refinement
+public import Vane.Proofs.V2.ConcurrentSync
+
+@[expose] public section
 
 /-!
 # Machine ↔ Verify Footprint Soundness & End-to-End Concrete Concurrent Refinement

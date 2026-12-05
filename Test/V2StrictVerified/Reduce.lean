@@ -1,4 +1,8 @@
-import Test.V2StrictVerified.Common
+module
+
+public import Test.V2StrictVerified.Common
+
+@[expose] public section
 
 open Vane.Binary
 open Vane.Float16

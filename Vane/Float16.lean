@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Vane.Float16
 
 /-- IEEE-754 binary16 special bit patterns. -/

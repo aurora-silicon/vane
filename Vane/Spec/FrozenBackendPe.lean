@@ -1,5 +1,9 @@
-import Vane.Spec.PeAneDesc
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Spec.PeAneDesc
+public import Vane.Backend.SyncAndEmit
+
+@[expose] public section
 
 /-!
 # Frozen specification for single-task Planar Engine compilation on C2 (`compileAneProgram`)

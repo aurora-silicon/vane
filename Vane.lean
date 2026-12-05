@@ -1,66 +1,68 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Reach
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Quant
-import Vane.Program
-import Vane.Verify
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.Conv1x1
-import Vane.Conv3x3
-import Vane.View
-import Vane.Matmul
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Rewrite
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.Quantize
-import Vane.IR.Passes.ConstFold
-import Vane.IR.Passes.HighFuse
-import Vane.IR.Passes.Decompose
-import Vane.IR.Passes.CoreFuse
-import Vane.IR.Passes.DecomposeConv
-import Vane.IR.Pipeline
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.LayoutSelect
-import Vane.Backend.ValidateCoreToAne
-import Vane.Backend.ChannelSplit
-import Vane.Backend.Cascade
-import Vane.Backend.MemoryPlan
-import Vane.Backend.ValidatePe
-import Vane.Backend.ValidateNeAct
-import Vane.Backend.ValidateDag
-import Vane.Backend.ValidateStripDag
-import Vane.Backend.ValidateWStripDag
-import Vane.Backend.SyncAndEmit
-import Vane.Graph
-import Vane.IR.ToGraph
-import Vane.Frontend.SafeTensors
-import Vane.Frontend.Onnx
-import Vane.Frontend.Lower
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.FrozenCoreFuse
-import Vane.Spec.FrozenBackendPe
-import Vane.Spec.FrozenBackendNeAct
-import Vane.Spec.FrozenBackendDag
-import Vane.Spec.FrozenCoreToHwx
-import Vane.Spec.ConcurrentMachine
-import Vane.Spec.MachineMicroOp
-import Vane.Spec.FrozenStripE2E
-import Vane.Proofs
+module
+
+public import Vane.Binary
+public import Vane.Float16
+public import Vane.TaskStream
+public import Vane.Hwx
+public import Vane.Sections
+public import Vane.Register
+public import Vane.Reach
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.Quant
+public import Vane.Program
+public import Vane.Verify
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Conv
+public import Vane.Conv1x1
+public import Vane.Conv3x3
+public import Vane.View
+public import Vane.Matmul
+public import Vane.IR.Ops
+public import Vane.IR.Graph
+public import Vane.IR.Validate
+public import Vane.IR.Semantics
+public import Vane.IR.Rewrite
+public import Vane.IR.Passes.DCE
+public import Vane.IR.Passes.ViewSimplify
+public import Vane.IR.Passes.Quantize
+public import Vane.IR.Passes.ConstFold
+public import Vane.IR.Passes.HighFuse
+public import Vane.IR.Passes.Decompose
+public import Vane.IR.Passes.CoreFuse
+public import Vane.IR.Passes.DecomposeConv
+public import Vane.IR.Pipeline
+public import Vane.Ane.Types
+public import Vane.Machine.Types
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.ValidateCoreToAne
+public import Vane.Backend.ChannelSplit
+public import Vane.Backend.Cascade
+public import Vane.Backend.MemoryPlan
+public import Vane.Backend.ValidatePe
+public import Vane.Backend.ValidateNeAct
+public import Vane.Backend.ValidateDag
+public import Vane.Backend.ValidateStripDag
+public import Vane.Backend.ValidateWStripDag
+public import Vane.Backend.SyncAndEmit
+public import Vane.Graph
+public import Vane.IR.ToGraph
+public import Vane.Frontend.SafeTensors
+public import Vane.Frontend.Onnx
+public import Vane.Frontend.Lower
+public import Vane.Spec.Machine
+public import Vane.Spec.PeAneDesc
+public import Vane.Spec.NeActAneDesc
+public import Vane.Spec.DagAneDesc
+public import Vane.Spec.CoreFp16Sem
+public import Vane.Spec.FrozenCoreFuse
+public import Vane.Spec.FrozenBackendPe
+public import Vane.Spec.FrozenBackendNeAct
+public import Vane.Spec.FrozenBackendDag
+public import Vane.Spec.FrozenCoreToHwx
+public import Vane.Spec.ConcurrentMachine
+public import Vane.Spec.MachineMicroOp
+public import Vane.Spec.FrozenStripE2E
+public import Vane.Proofs

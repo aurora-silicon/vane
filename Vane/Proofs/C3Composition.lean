@@ -1,19 +1,23 @@
-import Vane.Proofs.WordLayout
-import Vane.Proofs.Binary
-import Vane.Proofs.Alloc
-import Vane.Proofs.Conv
-import Vane.Proofs.DmaView
-import Vane.Proofs.Layouts
-import Vane.Proofs.Verify
-import Vane.Proofs.TilingBridge
-import Vane.Proofs.Frontend
-import Vane.Proofs.Quant
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
-import Vane.Proofs.C3Backend
-import Vane.Proofs.C3MemoryPlan
-import Vane.Proofs.C3Sync
-import Vane.Proofs.C3Emit
+module
+
+public import Vane.Proofs.WordLayout
+public import Vane.Proofs.Binary
+public import Vane.Proofs.Alloc
+public import Vane.Proofs.Conv
+public import Vane.Proofs.DmaView
+public import Vane.Proofs.Layouts
+public import Vane.Proofs.Verify
+public import Vane.Proofs.TilingBridge
+public import Vane.Proofs.Frontend
+public import Vane.Proofs.Quant
+public import Vane.Proofs.CoreIR
+public import Vane.Proofs.ViewSimplify
+public import Vane.Proofs.C3Backend
+public import Vane.Proofs.C3MemoryPlan
+public import Vane.Proofs.C3Sync
+public import Vane.Proofs.C3Emit
+
+@[expose] public section
 
 namespace Vane.Proofs
 

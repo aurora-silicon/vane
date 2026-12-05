@@ -1,5 +1,9 @@
-import Vane.Spec.NeActAneDesc
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Spec.NeActAneDesc
+public import Vane.Backend.SyncAndEmit
+
+@[expose] public section
 
 /-!
 # Frozen specification for single-task standalone NE activation compilation on C2 (`compileAneProgram`)

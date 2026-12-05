@@ -1,15 +1,19 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Verify
-import Vane.View
-import Vane.Matmul
-import Vane.Conv
-import Vane.Proofs.WordLayout
+module
+
+public import Vane.Binary
+public import Vane.TaskStream
+public import Vane.Register
+public import Vane.Tiling
+public import Vane.Pe
+public import Vane.Lut
+public import Vane.Pool
+public import Vane.Verify
+public import Vane.View
+public import Vane.Matmul
+public import Vane.Conv
+public import Vane.Proofs.WordLayout
+
+@[expose] public section
 
 namespace Vane.Proofs
 

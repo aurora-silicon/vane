@@ -1,4 +1,8 @@
-import Vane.Proofs.V2.MachineFootprint.VerifyCommon
+module
+
+public import Vane.Proofs.V2.MachineFootprint.VerifyCommon
+
+@[expose] public section
 
 /-!
 # NE View Op-Family Footprint Containment (`verifyNeViewTaskMulti_footprint`)

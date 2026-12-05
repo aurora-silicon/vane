@@ -87,8 +87,6 @@ var tcbAllowlist = map[string]bool{
 	"Vane.Reach":      true,
 }
 
-var importRe = regexp.MustCompile(`^\s*(?:public\s+|private\s+)?(?:meta\s+)?import\s+(?:all\s+)?(.*)$`)
-
 func lineOf(runes []rune, pos int) int {
 	line := 1
 	for i := 0; i < pos && i < len(runes); i++ {
@@ -611,6 +609,131 @@ func cmdForbidden(root string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type headerTok struct {
+	text string
+	line int
+}
+
+func scanHeaderTokens(code string) []headerTok {
+	var toks []headerTok
+	line := 1
+	i := 0
+	for i < len(code) {
+		r, size := utf8.DecodeRuneInString(code[i:])
+		if unicode.IsSpace(r) {
+			if r == '\n' {
+				line++
+			}
+			i += size
+			continue
+		}
+		tokLine := line
+		start := i
+		for i < len(code) {
+			r2, size2 := utf8.DecodeRuneInString(code[i:])
+			if unicode.IsSpace(r2) {
+				break
+			}
+			i += size2
+		}
+		toks = append(toks, headerTok{text: code[start:i], line: tokLine})
+	}
+	return toks
+}
+
+func isHeaderKeyword(tok string) bool {
+	switch tok {
+	case "public", "private", "meta", "import":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidModuleName(tok string) bool {
+	if tok == "" || isHeaderKeyword(tok) {
+		return false
+	}
+	for _, seg := range strings.Split(tok, ".") {
+		if seg == "" {
+			return false
+		}
+		for idx, r := range seg {
+			if idx == 0 {
+				if !unicode.IsLetter(r) && r != '_' {
+					return false
+				}
+			} else if !isWordIdentChar(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// parseHeaderImports extracts imported module names from a comment- and string-stripped
+// Lean 4 module header:
+//
+//	[module] [prelude] ([public | private] [meta] import [all] <mod1> [<mod2>...])*
+//
+// It fails closed on malformed import clauses (missing or invalid module names).
+func parseHeaderImports(code, rel string) ([]string, error) {
+	toks := scanHeaderTokens(code)
+	i := 0
+	if i < len(toks) && toks[i].text == "module" {
+		i++
+	}
+	if i < len(toks) && toks[i].text == "prelude" {
+		i++
+	}
+
+	var mods []string
+	for i < len(toks) {
+		importIdx := -1
+		switch toks[i].text {
+		case "import":
+			importIdx = i
+		case "meta":
+			if i+1 < len(toks) && toks[i+1].text == "import" {
+				importIdx = i + 1
+			}
+		case "public", "private":
+			if i+1 < len(toks) && toks[i+1].text == "import" {
+				importIdx = i + 1
+			} else if i+2 < len(toks) && toks[i+1].text == "meta" && toks[i+2].text == "import" {
+				importIdx = i + 2
+			}
+		}
+		if importIdx < 0 {
+			break
+		}
+
+		importLine := toks[importIdx].line
+		i = importIdx + 1
+		if i < len(toks) && toks[i].text == "all" {
+			i++
+		}
+		if i >= len(toks) {
+			return nil, fmt.Errorf("%s:%d: expected module name after import", rel, importLine)
+		}
+		if !isValidModuleName(toks[i].text) {
+			return nil, fmt.Errorf("%s:%d: invalid module name %q after import", rel, toks[i].line, toks[i].text)
+		}
+		modLine := toks[i].line
+		mods = append(mods, toks[i].text)
+		i++
+
+		for i < len(toks) && toks[i].line == modLine && !isHeaderKeyword(toks[i].text) {
+			if !isValidModuleName(toks[i].text) {
+				return nil, fmt.Errorf("%s:%d: invalid module name %q in import", rel, toks[i].line, toks[i].text)
+			}
+			mods = append(mods, toks[i].text)
+			i++
+		}
+	}
+	return mods, nil
+}
+
 func importsOf(root, module string) ([]string, error) {
 	rel := strings.ReplaceAll(module, ".", "/") + ".lean"
 	path := filepath.Join(root, filepath.FromSlash(rel))
@@ -622,15 +745,7 @@ func importsOf(root, module string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var mods []string
-	for _, line := range strings.Split(code, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		m := importRe.FindStringSubmatch(line)
-		if m != nil {
-			mods = append(mods, strings.Fields(m[1])...)
-		}
-	}
-	return mods, nil
+	return parseHeaderImports(code, rel)
 }
 
 func allowedModulesSorted() []string {
@@ -944,7 +1059,7 @@ func cmdPins(root string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// selftestGuards runs the pins and evidence commands against small throwaway trees, one per
+// selftestGuards runs the pins, evidence, and tcb commands against small throwaway trees, one per
 // failure they must report.
 func selftestGuards() error {
 	const (
@@ -1004,6 +1119,22 @@ func selftestGuards() error {
 			"[PASS] evidence-check: 1 row(s)"},
 		{"no evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(header, evidencePath), evidencePath: header}, 1,
 			evidencePath + " has no evidence rows"},
+		{"tcb module public import same line", cmdTCB, map[string]string{
+			"Vane/Verify.lean": "module public import Vane.Graph\n",
+		}, 1, "Vane.Verify imports Vane.Graph, which is outside the verifier TCB"},
+		{"tcb public import newline module", cmdTCB, map[string]string{
+			"Vane/Verify.lean": "public import\nVane.Graph\n",
+		}, 1, "Vane.Verify imports Vane.Graph, which is outside the verifier TCB"},
+		{"tcb multiline header keywords and comments", cmdTCB, map[string]string{
+			"Vane/Verify.lean": "public -- vis\nmeta /- phase -/\nimport\nall\nVane.Graph\n",
+		}, 1, "Vane.Verify imports Vane.Graph, which is outside the verifier TCB"},
+		{"tcb two imports on one line", cmdTCB, map[string]string{
+			"Vane/Verify.lean": "import Vane.Binary public import Vane.Graph\n",
+			"Vane/Binary.lean": "module\ndef b := 1\n",
+		}, 1, "Vane.Verify imports Vane.Graph, which is outside the verifier TCB"},
+		{"tcb malformed import fails closed", cmdTCB, map[string]string{
+			"Vane/Verify.lean": "public import «Vane.Graph»\n",
+		}, 1, "Vane/Verify.lean:1: invalid module name"},
 	}
 	for _, tc := range cases {
 		root, err := os.MkdirTemp("", "lean-guard-selftest-")
@@ -1143,7 +1274,7 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintln(stdout, "[PASS] lean-guard selftest: raw-string fail-closed, interpolation scanning, forbidden tokens, spec pins and evidence rows verified")
+	fmt.Fprintln(stdout, "[PASS] lean-guard selftest: raw-string fail-closed, interpolation scanning, forbidden tokens, TCB header parsing, spec pins and evidence rows verified")
 	return 0
 }
 

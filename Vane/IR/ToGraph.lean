@@ -1,8 +1,12 @@
-import Vane.IR.Pipeline
-import Vane.Graph
-import Vane.View
-import Vane.Matmul
-import Vane.Frontend.Onnx
+module
+
+public import Vane.IR.Pipeline
+public import Vane.Graph
+public import Vane.View
+public import Vane.Matmul
+public import Vane.Frontend.Onnx
+
+@[expose] public section
 
 namespace Vane.IR.ToGraph
 

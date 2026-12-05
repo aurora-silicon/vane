@@ -1,28 +1,30 @@
-import Vane.Proofs.WordLayout
-import Vane.Proofs.Binary
-import Vane.Proofs.Alloc
-import Vane.Proofs.Conv
-import Vane.Proofs.DmaView
-import Vane.Proofs.Layouts
-import Vane.Proofs.Verify
-import Vane.Proofs.TilingBridge
-import Vane.Proofs.Frontend
-import Vane.Proofs.Quant
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
-import Vane.Proofs.C3Backend
-import Vane.Proofs.C3MemoryPlan
-import Vane.Proofs.C3Sync
-import Vane.Proofs.C3Emit
-import Vane.Proofs.C3Composition
-import Vane.Proofs.C4Conv
-import Vane.Proofs.V2.CoreFuse
-import Vane.Proofs.V2.BackendPe
-import Vane.Proofs.V2.BackendNeAct
-import Vane.Proofs.V2.BackendDag
-import Vane.Proofs.V2.CoreToHwx
-import Vane.Proofs.V2.ConcurrentSync
-import Vane.Proofs.V2.MachineFootprint
-import Vane.Proofs.V2.DonatedConcurrent
-import Vane.Proofs.V2.BackendWStripDag
-import Vane.Proofs.V2.BackendStripDag
+module
+
+public import Vane.Proofs.WordLayout
+public import Vane.Proofs.Binary
+public import Vane.Proofs.Alloc
+public import Vane.Proofs.Conv
+public import Vane.Proofs.DmaView
+public import Vane.Proofs.Layouts
+public import Vane.Proofs.Verify
+public import Vane.Proofs.TilingBridge
+public import Vane.Proofs.Frontend
+public import Vane.Proofs.Quant
+public import Vane.Proofs.CoreIR
+public import Vane.Proofs.ViewSimplify
+public import Vane.Proofs.C3Backend
+public import Vane.Proofs.C3MemoryPlan
+public import Vane.Proofs.C3Sync
+public import Vane.Proofs.C3Emit
+public import Vane.Proofs.C3Composition
+public import Vane.Proofs.C4Conv
+public import Vane.Proofs.V2.CoreFuse
+public import Vane.Proofs.V2.BackendPe
+public import Vane.Proofs.V2.BackendNeAct
+public import Vane.Proofs.V2.BackendDag
+public import Vane.Proofs.V2.CoreToHwx
+public import Vane.Proofs.V2.ConcurrentSync
+public import Vane.Proofs.V2.MachineFootprint
+public import Vane.Proofs.V2.DonatedConcurrent
+public import Vane.Proofs.V2.BackendWStripDag
+public import Vane.Proofs.V2.BackendStripDag

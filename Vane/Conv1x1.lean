@@ -1,4 +1,8 @@
-import Vane.Conv
+module
+
+public import Vane.Conv
+
+@[expose] public section
 
 namespace Vane.Conv1x1
 

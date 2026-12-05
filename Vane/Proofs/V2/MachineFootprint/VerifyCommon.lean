@@ -1,5 +1,9 @@
-import Vane.Proofs.V2.MachineFootprint.Common
-import Vane.Proofs.V2.BackendDag.Core
+module
+
+public import Vane.Proofs.V2.MachineFootprint.Common
+public import Vane.Proofs.V2.BackendDag.Core
+
+@[expose] public section
 
 /-!
 # Verifier Extraction Helpers

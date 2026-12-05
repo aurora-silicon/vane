@@ -1,9 +1,13 @@
-import Vane.Proofs.V2.BackendDag.Core
-import Vane.Proofs.V2.BackendDag.Conv
-import Vane.Proofs.V2.BackendDag.Pool
-import Vane.Proofs.V2.BackendDag.Reduce
-import Vane.Proofs.V2.BackendDag.View
-import Vane.Proofs.V2.BackendDag.Matmul
+module
+
+public import Vane.Proofs.V2.BackendDag.Core
+public import Vane.Proofs.V2.BackendDag.Conv
+public import Vane.Proofs.V2.BackendDag.Pool
+public import Vane.Proofs.V2.BackendDag.Reduce
+public import Vane.Proofs.V2.BackendDag.View
+public import Vane.Proofs.V2.BackendDag.Matmul
+
+@[expose] public section
 
 /-!
 # Verified Translation Validation soundness for C2 multi-task PE + NE Act + NE View + NE MatMul DAG compilation

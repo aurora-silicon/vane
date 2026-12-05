@@ -1,6 +1,10 @@
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.DagAneDesc
-import Vane.Backend.ValidateCoreToAne
+module
+
+public import Vane.Spec.CoreFp16Sem
+public import Vane.Spec.DagAneDesc
+public import Vane.Backend.ValidateCoreToAne
+
+@[expose] public section
 
 /-!
 # CoreIR → `DagAneNode` Semantic Equivalence & Matcher Specs for `reshape`, `transpose`, `matmul`

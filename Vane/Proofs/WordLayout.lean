@@ -1,5 +1,9 @@
-import Vane.Binary
-import Vane.Register
+module
+
+public import Vane.Binary
+public import Vane.Register
+
+@[expose] public section
 
 namespace Vane.Proofs
 

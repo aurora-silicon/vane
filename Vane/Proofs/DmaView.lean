@@ -1,8 +1,12 @@
-import Vane.Binary
-import Vane.Register
-import Vane.View
-import Vane.Verify
-import Vane.Proofs.WordLayout
+module
+
+public import Vane.Binary
+public import Vane.Register
+public import Vane.View
+public import Vane.Verify
+public import Vane.Proofs.WordLayout
+
+@[expose] public section
 
 namespace Vane.Proofs
 

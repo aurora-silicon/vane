@@ -1,5 +1,9 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.DCE
+module
+
+public import Vane.IR.Rewrite
+public import Vane.IR.Passes.DCE
+
+@[expose] public section
 
 namespace Vane.IR
 
