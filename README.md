@@ -25,6 +25,10 @@ A Lean 4 compiler, static safety verifier, and formally verified translation-val
      - *Value-changing / NaN-sensitive L1 fusions:* `Conv + BatchNorm` (f64 affine folding), `Conv + Add(channel bias)`, `x * Sigmoid(x) → SiLU`, `MatMul + scalar Mul/Div`, shifted-LUT `Conv + Act`, and 3D `MatMul + Transpose [0, 2, 1]` (whose `trB = true` fold adds `neNorm` on NaN inputs) unconditionally preserve `WellFormed` while intentionally altering intermediate fp16 rounding or NaN normalization vs unfused fp16; `Conv + Add(channel bias)`, `x * Sigmoid(x) → SiLU`, `MatMul + Transpose`, and `Conv + Gelu` satisfy exact rational (`Rat`) algebraic soundness unconditionally, while `MatMul + scalar Mul/Div` and `Conv + BatchNorm` satisfy exact rational (`Rat`) algebraic soundness under exact-rational parameter hypotheses (`GraphExactMatmulScales` / `GraphExactBnFolds`, e.g. when `var + eps` is a rational square and folded fp16 scale / Float64 affine parameters are exact rationals, backed by concrete kernel-checked firing witnesses in `S_fusion_concrete_firing_witnesses`). Pass `--no-fuse` to disable all L1 fusions.
 3. **Hardware Evidence:** `Vane/Spec/EVIDENCE.md` (pinned to the SHA-256 of `Vane/Spec/Machine.lean` via `lean-guard evidence`) records byte-identical comparisons between `vane sim-hwx` and real Linux `accel/ane` hardware runs on Apple M4 Air (H16) and M5 Air (H17) across PE, NE activation/LUT, `kh×kw` convolution, pooling, reductions, views, matmul, SDPA, Transformer blocks, H/W-strips, SOK channel splits, and multi-output DAGs.
 
+## Examples
+
+- [Courtyard relighting](examples/courtyard/README.md) compares Vulkan and H17 producers for a shared lighting workload.
+
 ## Building & Testing
 
 ### Lean 4 Compiler, Verifier & Proof Audit

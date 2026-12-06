@@ -1,0 +1,116 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "geometry.h"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Probe { uint page[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Reference { uint reference[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Frame { uint pixels[]; };
+layout(set = 0, binding = 3, std430) buffer Validation { uint compared; uint errors; };
+layout(push_constant) uniform Camera {
+    uint frame;
+    uint lit;
+    uint verify;
+    uint epoch;
+} scene;
+
+const vec4 pillars[4] = vec4[4](vec4(.26,.28,.075,.37), vec4(.60,.15,.09,.41),
+                                vec4(.51,.61,.075,.54), vec4(.84,.64,.065,.49));
+
+vec3 lookup(uint index, uint key)
+{
+    uint offset = key * 3 * PROBE_COUNT / 2 + index / 2;
+    uint lane = index & 1;
+    return vec3(unpackHalf2x16(page[offset])[lane],
+                unpackHalf2x16(page[offset + PROBE_COUNT / 2])[lane],
+                unpackHalf2x16(page[offset + PROBE_COUNT])[lane]);
+}
+
+vec3 key_sample(vec2 xy, uint key)
+{
+    vec2 pos = clamp(xy * PROBE_SIDE - .5, vec2(0.0), vec2(PROBE_SIDE - 1));
+    uvec2 lo = uvec2(pos), hi = min(lo + 1, uvec2(PROBE_SIDE - 1));
+    vec2 f = fract(pos);
+    vec3 a = mix(lookup(lo.y * PROBE_SIDE + lo.x, key), lookup(lo.y * PROBE_SIDE + hi.x, key), f.x);
+    vec3 b = mix(lookup(hi.y * PROBE_SIDE + lo.x, key), lookup(hi.y * PROBE_SIDE + hi.x, key), f.x);
+    return mix(a, b, f.y);
+}
+
+vec3 irradiance(vec2 xy)
+{
+    if (scene.lit == 0)
+        return vec3(.135, .15, .19);
+    float key = min(float(scene.frame % PERIOD) * (KEY_COUNT - 1) / float(PERIOD - 1), KEY_COUNT - 1);
+    return mix(key_sample(xy, uint(key)), key_sample(xy, min(uint(key) + 1, KEY_COUNT - 1)), fract(key));
+}
+
+void main()
+{
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= WIDTH || pixel.y >= HEIGHT)
+        return;
+    uint index = pixel.y * WIDTH + pixel.x;
+
+    // Validation runs once per published batch. Check all active RGB coefficients.
+    if (scene.verify != 0 && index < LIGHT_ROWS * PROBE_COUNT / 2) {
+        vec2 actual = unpackHalf2x16(page[index]);
+        vec2 expected = unpackHalf2x16(reference[index]);
+        if (!(all(lessThanEqual(abs(actual - expected), vec2(.0013)))))
+            atomicAdd(errors, 1);
+        if (index == 0) compared = LIGHT_ROWS * PROBE_COUNT / 2;
+    }
+
+    float time = float(scene.frame % TICKS) / TICKS;
+    vec3 camera = vec3(.5 + .76 * sin(time * 6.283), -.64 - .12 * cos(time * 6.283), .72);
+    vec3 front = normalize(vec3(.52, .48, .08) - camera);
+    vec3 right = normalize(cross(front, vec3(0,0,1)));
+    vec3 up = cross(right, front);
+    vec2 ndc = (vec2(pixel) + .5) / vec2(WIDTH, HEIGHT) * 2.0 - 1.0;
+    vec3 ray = normalize(front + right * ndc.x * 1.05 - up * ndc.y * .66);
+    float distance = ray.z < -.0001 ? max(.0, -camera.z / ray.z) : 1e5;
+    vec3 hit = camera + ray * distance;
+    vec3 normal = vec3(0,0,1);
+    int column = -1;
+
+    for (int i = 0; i < pillars.length(); ++i) {
+        vec4 p = pillars[i];
+        vec2 v = camera.xy - p.xy;
+        float a = dot(ray.xy, ray.xy);
+        float b = dot(v, ray.xy);
+        float disc = b*b - a * (dot(v,v) - p.z*p.z);
+        if (disc > 0 && a > .000001) {
+            float side = (-b - sqrt(disc)) / a;
+            vec3 q = camera + side * ray;
+            if (side > 0 && side < distance && q.z >= 0 && q.z <= p.w) {
+                column = i;
+                distance = side;
+                hit = q;
+                normal = vec3(normalize(q.xy - p.xy), 0);
+            }
+        }
+        if (ray.z < -.0001) {
+            float top = (p.w - camera.z) / ray.z;
+            vec3 q = camera + top * ray;
+            if (top > 0 && top < distance && length(q.xy - p.xy) <= p.z) {
+                column = i;
+                distance = top;
+                hit = q;
+                normal = vec3(0,0,1);
+            }
+        }
+    }
+
+    vec3 color = mix(vec3(.018,.024,.052), vec3(.17,.27,.38), clamp(.4 + ray.z, 0, 1));
+    bool floor_hit = all(greaterThanEqual(hit.xy, vec2(0))) && all(lessThanEqual(hit.xy, vec2(1)));
+    if (floor_hit || column >= 0) {
+        vec2 tile = abs(fract(hit.xy * 12.0) - .5);
+        float grout = smoothstep(.464, .49, max(tile.x,tile.y));
+        vec3 ground = mix(vec3(.67,.51,.38), vec3(.21,.15,.12), grout);
+        vec3 material = column < 0 ? ground : vec3(.52,.60,.70) * (1 + .09 * float(column));
+        float sun = max(0., dot(normal, normalize(vec3(-.44,-.38,.68)))) * .30;
+        color = material * (irradiance(hit.xy) + sun);
+        color = mix(color, vec3(.07,.11,.19), 1. - exp(-distance * .16));
+    }
+    color = pow(clamp(color, 0., 1.), vec3(.454545));
+    pixels[index] = packUnorm4x8(vec4(color,1.0));
+}
