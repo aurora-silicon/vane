@@ -4,6 +4,7 @@ public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.MachineFootprint.VerifyConvPool
 import Vane.Proofs.MachineFootprint.VerifyPhases
+import Vane.Proofs.ProofHelpers
 import all Vane.Verify
 
 public section
@@ -43,23 +44,23 @@ theorem verifyNePoolTaskMulti_footprint
   have ⟨hsSrc, _⟩ := decodeSrcMemPort_props hSrc
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
   unfold verifyNePoolTaskMulti at hVer
-  obtain ⟨⟨vTaskId, ene, h7, _⟩, ⟨⟩, ⟨⟩, _, _, _, _, _, _, _, hVer⟩ := ex_bind_5 hVer
+  obtain ⟨⟨vTaskId, ene, h7, _⟩, ⟨⟩, ⟨⟩, _, _, _, _, _, _, _, hVer⟩ := ProofHelpers.except_bind_5 hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer -- perGroupIn != 1
-  obtain ⟨⟨⟩, dims, _, hDimsV, hVer⟩ := ex_bind_2 hVer -- vCheckSingleBatchN, vDecodeCommonDims
-  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer -- dims, th
-  obtain ⟨cfg, neCtrl, _, _, _, hCfgV, hNeCtrl, _, _, _, hVer⟩ := ex_bind_5 hVer
+  obtain ⟨⟨⟩, dims, _, hDimsV, hVer⟩ := ProofHelpers.except_bind_2 hVer -- vCheckSingleBatchN, vDecodeCommonDims
+  have ⟨_, _, hVer⟩ := ProofHelpers.except_ite_throw_2 hVer -- dims, th
+  obtain ⟨cfg, neCtrl, _, _, _, hCfgV, hNeCtrl, _, _, _, hVer⟩ := ProofHelpers.except_bind_5 hVer
   extract_lets -underBinder +onlyGivenNames jpOp at hVer
   have hOpEx : ∃ isMaxPool : Bool, jpOp isMaxPool = Except.ok fp := by
     split at hVer
     · obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+      have ⟨_, _, hVer⟩ := ProofHelpers.except_ite_throw_2 hVer
       obtain ⟨_, hb, hVer⟩ := ex_bind_mf hVer; cases hb
       exact ⟨true, hVer⟩
     · split at hVer
-      · obtain ⟨⟨⟩, _, _, _, _, _, hVer⟩ := ex_bind_3 hVer
-        have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+      · obtain ⟨⟨⟩, _, _, _, _, _, hVer⟩ := ProofHelpers.except_bind_3 hVer
+        have ⟨_, _, hVer⟩ := ProofHelpers.except_ite_throw_2 hVer
         obtain ⟨_, hb, hVer⟩ := ex_bind_mf hVer; cases hb
         exact ⟨false, hVer⟩
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer
@@ -78,14 +79,14 @@ theorem verifyNePoolTaskMulti_footprint
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
   clear hDims hCfg hTh hSrc hDst hDimsV hCfgV hNeCtrl hPorts hfS1Cfg hm1V hmResV
   -- Resolve `src1DmaTarget?`, pool geom, and `resDmaTarget?`
-  obtain ⟨src1DmaTgt?, ⟨⟩, ⟨⟩, resDmaTgt?, hS1TgtOk, hGeomH, hGeomW, hResTgtOk, hVer⟩ := ex_bind_4 hVer
-  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1TgtOk (fun hne => (hS1DmaEx hne).2.2.2)
+  obtain ⟨src1DmaTgt?, ⟨⟩, ⟨⟩, resDmaTgt?, hS1TgtOk, hGeomH, hGeomW, hResTgtOk, hVer⟩ := ProofHelpers.except_bind_4 hVer
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveDmaPort_match (isOutput := false) hS1IsL2 hS1TgtOk (fun hne => (hS1DmaEx hne).2.2.2)
   have ⟨hHinLe, hWinLe⟩ := pool_fullDims_le hGeomH hGeomW
-  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgtOk (fun hne => (hResDmaEx hne).2.2.2)
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgtOk (fun hne => (hResDmaEx hne).2.2.2)
   clear hS1TgtOk hGeomH hGeomW hResTgtOk
   -- L2 & DRAM accesses
-  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer⟩ := ex_bind_3 hVer
-  obtain ⟨⟨d1, sy1⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, _, _, _, hPureFp⟩ := ex_bind_5 hVer
+  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer⟩ := ProofHelpers.except_bind_3 hVer
+  obtain ⟨⟨d1, sy1⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, _, _, _, hPureFp⟩ := ProofHelpers.except_bind_5 hVer
   cases hPureFp
   have hL2_1 := vVerifySrcL2Port_mem_cov (hOk := hL2S1) (opT := .s1 t) hS1IsL2 (fun _ _ => trivial) (fun _ _ => trivial)
     hS1L2Ex (fun hne => (hS1DmaEx hne).2.1) (decodePoolSrcStage_props hSS).1
@@ -96,10 +97,8 @@ theorem verifyNePoolTaskMulti_footprint
       rw [hCtrlF, hCtrlFat, hCtrlWu]
       exact decodeResStage_l2_ne_dir_bounds hfResCfg hDirU hfB hfNC hFU hfNT hFatU hWuU hDS hDir1 r hr)
     (fun wB wR hfB hfR hDirNe1 r hr => decodeResStage_l2_nondir_bounds_align64 hfResCfg hDirU hfB hDS hDirNe1 r wR hr hfR)
-  have ⟨_, hD1Cov⟩ := vAppendSrc1Dma3D_ok (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
-    (fun h => (hS1L2Ex h).1)
-    (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
-    (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+  have ⟨_, hD1Cov⟩ := vAppendSrcDma3D_ok false (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
+    hS1IsL2 (fun h => (hS1L2Ex h).1) hS1TgtL2 hS1TgtDma
     (fun h => (hS1DmaEx h).2.2.1) hsSrc hcin0 hhin0 (Nat.le_refl _) hHinLe hWinLe hD1
   have ⟨hD12, hD2Cov⟩ := vAppendResDma3D_ok (t := t) (c := dims.cout) (h := dims.hout) (w := dims.wout)
     hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma

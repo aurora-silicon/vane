@@ -4,6 +4,7 @@ public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.MachineFootprint.VerifyConvPool
 import Vane.Proofs.MachineFootprint.VerifyPhases
+import Vane.Proofs.ProofHelpers
 import all Vane.Verify
 
 public section
@@ -49,9 +50,8 @@ theorem verifyConvTaskMulti_footprint
   have ⟨hsSrc, _⟩ := decodeSrcMemPort_props hSrc
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
   unfold verifyConvTaskMulti at hVer
-  obtain ⟨⟨vTaskId, _, h7, _⟩, ⟨⟩, dims, cfg, _, _, hDimsV, hCfgV, hVer_⟩ := ex_bind_4 hVer; clear hVer; revert hVer_; intro hVer
-  have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- hx/vy in {1, 2}
-  have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- outH/outW <= 65535
+  obtain ⟨⟨vTaskId, _, h7, _⟩, ⟨⟩, dims, cfg, _, _, hDimsV, hCfgV, hVer_⟩ := ProofHelpers.except_bind_4 hVer; clear hVer; revert hVer_; intro hVer
+  have hVer_ := (ProofHelpers.except_ite_throw_2 hVer).2.2; clear hVer; revert hVer_; intro hVer -- hx/vy in {1, 2}, outH/outW <= 65535
   obtain ⟨neCtrl, hNeCtrl, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- dims >= 1
   obtain ⟨⟨src1Cfg, resIsL2, direct⟩, hPorts, hVer1⟩ := ex_bind_mf hVer; clear hVer
@@ -93,15 +93,15 @@ theorem verifyConvTaskMulti_footprint
     hKW2 hKH2 hSX2 hSY2 hPL2 hPT2 hHX2 hVY2 hfNC hFU hOcgU hFatU hfS1Cfg hm1V hmResV
   -- Step 5: resolve `src1DmaTarget?`, `(fullH, fullW)`, and `resDmaTarget?`
   obtain ⟨src1DmaTgt?, hS1Tgt, hVer2⟩ := ex_bind_mf hVer1; clear hVer1
-  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveDmaPort_match (isOutput := false) hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
   clear hS1Tgt
   dsimp -zeta only at hVer2
   obtain ⟨resDmaTgt?, hResTgt, hVer3⟩ := ex_bind_mf hVer2; clear hVer2
   let fullHW : Nat × Nat := vConvFullHW src1DmaTgt? cfg.kw cfg.sx dims.hin dims.win
-  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
   clear hResTgt
   -- Step 5b: skip `neCfg` checks
-  obtain ⟨_, wKind, wWidth, neCfgSparse, _, hasZPBit, _, _, _, _, _, _, hVer3_⟩ := ex_bind_6 hVer3; clear hVer3; revert hVer3_; intro hVer3
+  obtain ⟨_, wKind, wWidth, neCfgSparse, _, hasZPBit, _, _, _, _, _, _, hVer3_⟩ := ProofHelpers.except_bind_6 hVer3; clear hVer3; revert hVer3_; intro hVer3
   obtain ⟨_, _, hVer3_⟩ := ex_bind_mf hVer3; clear hVer3; revert hVer3_; intro hVer3 -- h17Flag
   have hVer3_ := (ex_throw_ite hVer3).2; clear hVer3; revert hVer3_; intro hVer3
   have hVer3_ := (ex_throw_ite hVer3).2; clear hVer3; revert hVer3_; intro hVer3
@@ -120,7 +120,7 @@ theorem verifyConvTaskMulti_footprint
         exact (ex_throw_ite hVer3).2
   dsimp -zeta only [jpTgt] at hVer3t; clear hVer3; try clear jpTgt
   -- Step 6: geometry & `isDepthwise = isDw` & `dims.win ≤ fullW ∧ dims.hin ≤ fullH`
-  obtain ⟨_, _, _, _, hVer3t_⟩ := ex_bind_2 hVer3t; clear hVer3t; revert hVer3t_; intro hVer3t -- wNeOpEarly, edgePadBit
+  obtain ⟨_, _, _, _, hVer3t_⟩ := ProofHelpers.except_bind_2 hVer3t; clear hVer3t; revert hVer3t_; intro hVer3t -- wNeOpEarly, edgePadBit
   have hVer3t_ := (ex_throw_ite hVer3t).2; clear hVer3t; revert hVer3t_; intro hVer3t
   have hVer3t_ := (ex_throw_ite hVer3t).2; clear hVer3t; revert hVer3t_; intro hVer3t
   dsimp -zeta only at hVer3t
@@ -151,7 +151,7 @@ theorem verifyConvTaskMulti_footprint
           change (task.writes.find? (fun w => w.byteAddr == regDwGroups)).isSome = false at hNoDw
           rw [hNoDw] at hS; cases hS
       rw [hIsDwF]
-      exact ⟨by omega, by omega, hVer3t⟩
+      exact ⟨Nat.le_of_eq hW, Nat.le_of_eq hH, hVer3t⟩
     | false =>
       simp -zeta only [h11, Bool.false_eq_true, ↓reduceIte] at hVer3t
       obtain ⟨⟨expWin, expHin⟩, hGeom, hVer3t⟩ := ex_bind_mf hVer3t
@@ -171,7 +171,7 @@ theorem verifyConvTaskMulti_footprint
         | some wDw =>
           simp -zeta only [hfind] at hVer3t
           obtain ⟨_, _, hVer3t_⟩ := ex_bind_mf hVer3t; clear hVer3t; revert hVer3t_; intro hVer3t
-          have hVer3t_ := (ex_throw_ite_2 hVer3t).2.2; clear hVer3t; revert hVer3t_; intro hVer3t
+          have hVer3t_ := (ProofHelpers.except_ite_throw_2 hVer3t).2.2; clear hVer3t; revert hVer3t_; intro hVer3t
           obtain ⟨_, hP, hVer3t_⟩ := ex_bind_mf hVer3t; clear hVer3t; revert hVer3t_; intro hVer3t; cases hP
           have hIsDwT : isDw = true := hDwIff.mpr (by simp [hfind])
           rw [hIsDwT]; exact hVer3t
@@ -218,7 +218,7 @@ theorem verifyConvTaskMulti_footprint
   dsimp -zeta only [jpWide] at hVer4w; clear hVer4q; try clear jpWide
   have hVer4w_ := (ex_throw_ite hVer4w).2; clear hVer4w; revert hVer4w_; intro hVer4w -- th range
   -- Step 7: L2 accesses (`src1`, `res`)
-  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer6⟩ := ex_bind_3 hVer4w; clear hVer4w
+  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer6⟩ := ProofHelpers.except_bind_3 hVer4w; clear hVer4w
   have hL2_1 := vVerifySrcL2Port_mem_cov (hOk := hL2S1) (opT := .s1 t) hS1IsL2 (fun _ _ => trivial) (fun _ _ => trivial)
     hS1L2Ex (fun hne => (hS1DmaEx hne).2.1) (decodeNeConvSrcStage_props hSS).1
     (fun wB wR r hfB hfR hr => by
@@ -246,15 +246,15 @@ theorem verifyConvTaskMulti_footprint
       exact ⟨hLo, by rw [hHi]; exact Nat.le_refl _⟩)
   clear hL2S1 hL2Res hSS hDS hfResCfg hDirU hfNT hWuU hCtrlF hCtrlFat hCtrlWu hCtrlOcg
   -- Step 8: kernelStage, neOp, edgePad, scalarBias, neScale
-  obtain ⟨⟨⟩, _, _, _, _, _, _, _, _, _, _, _, hVer6_⟩ := ex_bind_6 hVer6; clear hVer6; revert hVer6_; intro hVer6
-  obtain ⟨_, _, _, _, hVer6_⟩ := ex_bind_2 hVer6; clear hVer6; revert hVer6_; intro hVer6
+  obtain ⟨⟨⟩, _, _, _, _, _, _, _, _, _, _, _, hVer6_⟩ := ProofHelpers.except_bind_6 hVer6; clear hVer6; revert hVer6_; intro hVer6
+  obtain ⟨_, _, _, _, hVer6_⟩ := ProofHelpers.except_bind_2 hVer6; clear hVer6; revert hVer6_; intro hVer6
   have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6
   have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6
   dsimp -zeta only at hVer6
   extract_lets -underBinder +onlyGivenNames biasInKernel perLaneScale hasLut jpEdge at hVer6
   have hVer6e : jpEdge () = Except.ok fp := by
     split at hVer6
-    · have hVer6_ := (ex_throw_ite_3 hVer6).2.2.2; clear hVer6; revert hVer6_; intro hVer6
+    · have hVer6_ := (ProofHelpers.except_ite_throw_3 hVer6).2.2.2; clear hVer6; revert hVer6_; intro hVer6
       obtain ⟨_, _, hVer6_⟩ := ex_bind_mf hVer6; clear hVer6; revert hVer6_; intro hVer6
       exact (ex_throw_ite hVer6).2
     · exact (ex_throw_ite hVer6).2
@@ -262,7 +262,7 @@ theorem verifyConvTaskMulti_footprint
   extract_lets -underBinder +onlyGivenNames jpOpSc at hVer6e
   have hVer6a : jpOpSc () = Except.ok fp := by
     split at hVer6e
-    · exact (ex_throw_ite_2 hVer6e).2.2
+    · exact (ProofHelpers.except_ite_throw_2 hVer6e).2.2
     · exact (ex_throw_ite hVer6e).2
   dsimp -zeta only [jpOpSc] at hVer6a; clear hVer6e; try clear biasInKernel perLaneScale hasLut jpOpSc
   have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
@@ -271,10 +271,10 @@ theorem verifyConvTaskMulti_footprint
   have hVer6b : jpSb () = Except.ok fp := by
     split at hVer6a
     · split at hVer6a
-      · obtain ⟨_, _, _, _, hVer6a_⟩ := ex_bind_2 hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
-        exact (ex_throw_ite_2 hVer6a).2.2
+      · obtain ⟨_, _, _, _, hVer6a_⟩ := ProofHelpers.except_bind_2 hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
+        exact (ProofHelpers.except_ite_throw_2 hVer6a).2.2
       · exact (ex_throw_ite hVer6a).2
-    · obtain ⟨_, _, _, _, _, _, hVer6a_⟩ := ex_bind_3 hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
+    · obtain ⟨_, _, _, _, _, _, hVer6a_⟩ := ProofHelpers.except_bind_3 hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
       extract_lets -underBinder +onlyGivenNames jpSbShift at hVer6a
       have hVer6as : jpSbShift () = Except.ok fp := by
         split at hVer6a
@@ -284,7 +284,7 @@ theorem verifyConvTaskMulti_footprint
       dsimp -zeta only [jpSbShift] at hVer6as
       exact (ex_throw_ite hVer6as).2
   dsimp -zeta only [jpSb] at hVer6b; clear hVer6a; try clear sbMode jpSb
-  obtain ⟨_, _, _, _, _, _, hVer6b_⟩ := ex_bind_3 hVer6b; clear hVer6b; revert hVer6b_; intro hVer6b -- wNeScale, neScaleVal, neScalePexp
+  obtain ⟨_, _, _, _, _, _, hVer6b_⟩ := ProofHelpers.except_bind_3 hVer6b; clear hVer6b; revert hVer6b_; intro hVer6b -- wNeScale, neScaleVal, neScalePexp
   extract_lets -underBinder +onlyGivenNames jpNs at hVer6b
   have hVer6c : jpNs () = Except.ok fp := by
     split at hVer6b
@@ -312,16 +312,14 @@ theorem verifyConvTaskMulti_footprint
     | _ => cases hVer6c
   obtain ⟨kSec, hVer6c⟩ := hKSec
   dsimp -zeta only [jpKSec] at hVer6c; try clear jpKSec
-  have hVer6c_ := (ex_throw_ite_3 hVer6c).2.2.2; clear hVer6c; revert hVer6c_; intro hVer6c
-  obtain ⟨_, ⟨_, _, _, _⟩, _, _, hVer6c⟩ := ex_bind_2 hVer6c -- expectedSlotMap & 16-slot chunk loop
+  have hVer6c_ := (ProofHelpers.except_ite_throw_3 hVer6c).2.2.2; clear hVer6c; revert hVer6c_; intro hVer6c
+  obtain ⟨_, ⟨_, _, _, _⟩, _, _, hVer6c⟩ := ProofHelpers.except_bind_2 hVer6c -- expectedSlotMap & 16-slot chunk loop
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- activeChunks == 0
   -- Step 10..12: DMA accesses & output/allowlist
-  obtain ⟨⟨d1, sy1⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, _, _, _, hPureFp⟩ := ex_bind_5 hVer6c; clear hVer6c
+  obtain ⟨⟨d1, sy1⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, _, _, _, hPureFp⟩ := ProofHelpers.except_bind_5 hVer6c; clear hVer6c
   cases hPureFp
-  have ⟨_, hD1Cov⟩ := vAppendSrc1Dma3D_ok (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
-    (fun h => (hS1L2Ex h).1)
-    (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
-    (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+  have ⟨_, hD1Cov⟩ := vAppendSrcDma3D_ok false (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
+    hS1IsL2 (fun h => (hS1L2Ex h).1) hS1TgtL2 hS1TgtDma
     (fun h => (hS1DmaEx h).2.2.1) hsSrc hcin0 hhin0 (Nat.le_refl _) hHinLe hWinLe hD1
   have ⟨hD12, hD2Cov⟩ := vAppendResDma3D_ok (t := t) (c := dims.cout) (h := dims.hout * cfg.vy) (w := dims.wout * cfg.hx)
     hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma

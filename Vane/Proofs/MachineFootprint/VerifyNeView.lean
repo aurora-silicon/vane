@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.MachineFootprint.VerifyViewMatmul
+import Vane.Proofs.ProofHelpers
 import all Vane.Verify
 
 public section
@@ -89,7 +90,7 @@ private theorem neView_dram1_step
       have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifySrcDmaHeader_ok hHdr)
       have ⟨hOffMod, hVer⟩ := ex_throw_ite hVer
       have hOff64 : off % 64 = 0 := bne_eq_false_iff_eq.mp hOffMod
-      obtain ⟨inR, inP, inD, inN, hInR, hInP, _, hInN, hVer⟩ := ex_bind_4 hVer
+      obtain ⟨inR, inP, inD, inN, hInR, hInP, _, hInN, hVer⟩ := ProofHelpers.except_bind_4 hVer
       have ⟨_, hVerF⟩ := ex_throw_ite_prop hVer
       have hEqR := hInREq hMode inR hInR
       have hEqP := hInPEq hMode inP hInP
@@ -97,17 +98,10 @@ private theorem neView_dram1_step
       have hEndEq : alignUp (off + (2 * w + (h - 1) * inR + (c - 1) * inP + (1 - 1) * inD + (batchN - 1) * inN)) 64 =
           off + src.extent batchN c h w := by
         rw [hEqR, hEqP, hEqN, alignUp64_add_left hOff64, NeViewSrcPort.extent, hIsL2F]; simp
-      cases tgt with
-      | surface s =>
-        refine ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl,
-          by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
-        dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
-      | scratch sc =>
-        refine ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl,
-          by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl,
-          by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
-      | kernel _ => exact False.elim hTgtMatch
-      | configZero => exact False.elim hTgtMatch
+      have hMemRes : MemTargetRes info (mySurfRes info) src.target resId :=
+        hResId ▸ dmaBarTarget_res_witness (isOutput := false) hResT hTgtMatch
+      exact ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl, hMemRes, rfl,
+        by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
 
 private theorem neView_dram2_step
     {info : HwxInfo} {ws : Array DecodedWrite} {t batchN c h w outC outW rw rch taskId : Nat}
@@ -178,7 +172,7 @@ private theorem neView_dram2_step
       have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifyResDmaHeader_ok hHdr)
       have ⟨hOffMod, hVer⟩ := ex_throw_ite hVer
       have hOff64 : off % 64 = 0 := bne_eq_false_iff_eq.mp hOffMod
-      obtain ⟨outR, outP, outD, outN, hOutR, hOutP, _, hOutN, hVer⟩ := ex_bind_4 hVer
+      obtain ⟨outR, outP, outD, outN, hOutR, hOutP, _, hOutN, hVer⟩ := ProofHelpers.except_bind_4 hVer
       have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVerF⟩ := ex_throw_ite_prop hVer
@@ -188,17 +182,10 @@ private theorem neView_dram2_step
       have hEndEq : alignUp (off + (2 * rw + (h - 1) * outR + (rch - 1) * outP + (1 - 1) * outD + (batchN - 1) * outN)) 64 =
           off + dst.extent batchN outC h outW := by
         rw [hOutWEq, hOutCEq, hEqR, hEqP, hEqN, alignUp64_add_left hOff64, NeViewDstPort.extent, hIsL2F]; simp
-      cases tgt with
-      | surface s =>
-        refine ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl,
-          by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
-        dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
-      | scratch sc =>
-        refine ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl,
-          by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl,
-          by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
-      | kernel _ => exact False.elim hTgtMatch
-      | configZero => exact False.elim hTgtMatch
+      have hMemRes : MemTargetRes info (mySurfRes info) dst.target resId :=
+        hResId ▸ dmaBarTarget_res_witness (isOutput := true) hResT hTgtMatch
+      exact ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl, hMemRes, rfl,
+        by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
 
 theorem verifyNeViewTaskMulti_footprint
     {n t : Nat} {hpNe hpPe : Bool} {info : HwxInfo} {task : DecodedTask}
@@ -209,8 +196,8 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨batchN, c, h, w, th, ctrl, src, dst, srcStage?, dstStage?,
     hDims, hTh, hCtrl, hSrc, hDst, hSS, hDS, rfl⟩ := decodeNeViewOp_extract hDec
   unfold verifyNeViewTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, dims, dIn, dOut, _, _, _, hDimsV, hDinV, hDoutV, hVer⟩ := ex_bind_6 hVer
-  obtain ⟨batchNV, _, wNeCommon, wNeTile, _, hBnV, _, hNCW, hNTW, _, hVer⟩ := ex_bind_5 hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, dims, dIn, dOut, _, _, _, hDimsV, hDinV, hDoutV, hVer⟩ := ProofHelpers.except_bind_6 hVer
+  obtain ⟨batchNV, _, wNeCommon, wNeTile, _, hBnV, _, hNCW, hNTW, _, hVer⟩ := ProofHelpers.except_bind_5 hVer
   have hfNC := myRequireDecodedWrite_ok hNCW
   have hfNT := myRequireDecodedWrite_ok hNTW
   clear hNCW hNTW
@@ -226,7 +213,7 @@ theorem verifyNeViewTaskMulti_footprint
   rw [hfWin] at hfW'; cases hfW'; rw [hWinU] at hWin'; cases hWin'
   rw [hfHin] at hfH'; cases hfH'; rw [hHinU] at hHin'; cases hHin'
   rw [hfCin] at hfC'; cases hfC'; rw [hfTh] at hfT'; cases hfT'; rw [hThU] at hThU'; cases hThU'
-  rw [← hdW, ← hdH, ← hdC, ← hdTh] at *
+  rw [← hdW] at hCtrl hSrc hDst hSS ⊢; rw [← hdH] at hSrc hDst ⊢; rw [← hdC] at hCtrl hSrc hDst hSS ⊢; rw [← hdTh] at hSS hDS
   have hDIn1 : dIn = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDinEq; exact hDinEq.1
   have hDOut1 : dOut = 1 := by
@@ -243,12 +230,12 @@ theorem verifyNeViewTaskMulti_footprint
   clear hDims hTh hDimsV hDinV hDoutV hBnV hDinEq hDin1 hDout1 hBnNone hBnSome
     hfWin hWinU hfHin hHinU hfCin hfTh hThU
   -- Decode `neViewCommon`, `dwGroups`, `neTile`, `neOp`, `neScale`, ports
-  obtain ⟨_, _, _, _, fU, tOutU, _, _, _, _, hFU, hTOutU, hVer⟩ := ex_bind_6 hVer
+  obtain ⟨_, _, _, _, fU, tOutU, _, _, _, _, hFU, hTOutU, hVer⟩ := ProofHelpers.except_bind_6 hVer
   obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer -- transposeWideGroup
-  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+  have ⟨_, _, hVer⟩ := ProofHelpers.except_ite_throw_2 hVer
   obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer -- gotCode
-  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
-  obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer⟩ := ex_bind_3 hVer
+  have ⟨_, _, hVer⟩ := ProofHelpers.except_ite_throw_2 hVer
+  obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer⟩ := ProofHelpers.except_bind_3 hVer
   obtain ⟨wNC', wNT', fU', tOutU', ocgU', fatU', wuU', hfNC', hF', hCtrlF, hTOut', hCtrlTcw,
     hfNT', hOcg', hCtrlOcg, hFat', hCtrlFat, hWu', hCtrlWu⟩ := decodeNeViewCtrl_extract hCtrl
   rw [hfNC] at hfNC'; cases hfNC'; rw [hfNT] at hfNT'; cases hfNT'
@@ -285,19 +272,19 @@ theorem verifyNeViewTaskMulti_footprint
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   obtain ⟨src1DmaTgt?, hS1Tgt, hVer⟩ := ex_bind_mf hVer
-  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match (portBase := src.base) (portTgt := src.target) hS1IsL2 hS1Tgt
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveDmaPort_match (isOutput := false) (portBase := src.base) (portTgt := src.target) hS1IsL2 hS1Tgt
     (fun hne => by
       obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, _, _, _, hTm⟩ := hS1DmaEx hne
       exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, hTm⟩)
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   obtain ⟨resDmaTgt?, hResTgt, hVer⟩ := ex_bind_mf hVer
-  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match (portBase := dst.base) (portTgt := dst.target) hResIsL2 hResTgt
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) (portBase := dst.base) (portTgt := dst.target) hResIsL2 hResTgt
     (fun hne => by
       obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, _, _, _, hTm⟩ := hResDmaEx hne
       exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, hTm⟩)
   clear hS1Tgt hResTgt
   -- Step 6: L2 accesses (`src1`, `res`)
-  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer⟩ := ex_bind_3 hVer
+  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer⟩ := ProofHelpers.except_bind_3 hVer
   let outC := (if ctrl.transposeCW = true then (dims.win, dims.cin) else (dims.cin, dims.win)).1
   let outW := (if ctrl.transposeCW = true then (dims.win, dims.cin) else (dims.cin, dims.win)).2
   have hL2_1 :
@@ -384,7 +371,7 @@ theorem verifyNeViewTaskMulti_footprint
       (by intro hm _ hOutP; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecP, _, _⟩ := hResDmaEx hm; rw [hCtrlTcw] at hDecP; exact vCheckNeViewDmaStride_eq hOutP hDecP)
       (by intro hm _ hOutN; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecN, _⟩ := hResDmaEx hm; exact vCheckNeViewDmaStride_eq hOutN hDecN)
   dsimp -zeta only [jpD2] at hVer9; clear hVer8; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
-  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, _, _, _, hPureFp⟩ := ex_bind_3 hVer9
+  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, _, _, _, hPureFp⟩ := ProofHelpers.except_bind_3 hVer9
   cases hPureFp
   have ha1 : src1L2Acc ∈ (#[src1L2Acc, resL2Acc] : Array VerifiedL2Access).toList := List.Mem.head _
   have ha2 : resL2Acc ∈ (#[src1L2Acc, resL2Acc] : Array VerifiedL2Access).toList := List.Mem.tail _ (List.Mem.head _)

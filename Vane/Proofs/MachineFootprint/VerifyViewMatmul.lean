@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.MachineFootprint.Common
 import Vane.Proofs.MachineFootprint.VerifyCommon
+import Vane.Proofs.ProofHelpers
 import all Vane.Verify
 
 public section
@@ -97,8 +98,14 @@ private theorem decode_opt_dim16_jp {ws : Array DecodedWrite} {addr : Nat} {name
     exact ⟨1, (fun _ => rfl), (fun _ h' => by cases h'), h⟩
   | some w =>
     rw [hf] at h; dsimp only at h
-    obtain ⟨u, v, hu, hP, h⟩ := ex_bind_2 h; cases hP
+    obtain ⟨u, v, hu, hP, h⟩ := ProofHelpers.except_bind_2 h; cases hP
     exact ⟨u.toNat, (fun h' => by cases h'), (fun w' h' => by cases h'; exact ⟨u, hu, rfl⟩), h⟩
+
+private theorem checkStageRange_bind_some_ok {lo size : Nat} {label : String} {r : L2Range}
+    (h : (checkStageRange lo size label >>= fun r' => pure (some r')) = .ok (some r)) :
+    r = { lo := lo, hi := lo + size } := by
+  obtain ⟨r', hSr, hMap⟩ := ex_bind_mf h
+  cases hMap; exact checkStageRange_ok hSr
 
 -- ============================================================================
 -- 2. NE View Extraction Helpers
@@ -123,8 +130,8 @@ theorem decodeNeViewDims_extract {ws : Array DecodedWrite} {batchN c h w : Nat}
       (∀ wn, ws.find? (fun x => x.byteAddr == regBatchN) = some wn →
         ∃ bnU, decodeFieldChecked (dim16Layout "BatchN") wn.value "val" = .ok bnU ∧ batchN = bnU.toNat) := by
   unfold decodeNeViewDims at hOk
-  obtain ⟨vW, winU, vH, hinU, vC, _, hW, hWin, hH, hHin, hC, _, hOk⟩ := ex_bind_6 hOk
-  obtain ⟨woutU, _, houtU, vCout, _, _, _, _, hOk⟩ := ex_bind_4 hOk
+  obtain ⟨vW, winU, vH, hinU, vC, _, hW, hWin, hH, hHin, hC, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
+  obtain ⟨woutU, _, houtU, vCout, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_4 hOk
   extract_lets -underBinder +onlyGivenNames jpDIn at hOk
   obtain ⟨dIn, _, hDInSome, hOk⟩ := decode_opt_dim16_jp hOk
   dsimp -zeta only [jpDIn] at hOk
@@ -134,7 +141,7 @@ theorem decodeNeViewDims_extract {ws : Array DecodedWrite} {batchN c h w : Nat}
   extract_lets -underBinder +onlyGivenNames jpBn at hOk
   obtain ⟨bn, hBnNone, hBnSome, hOk⟩ := decode_opt_dim16_jp hOk
   dsimp -zeta only [jpBn] at hOk
-  have ⟨hD1, _, _, hOk⟩ := ex_ite_err_3 hOk
+  have ⟨hD1, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
   cases hOk
   simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hD1
   obtain ⟨wWin, hfWin, rfl⟩ := reg_eq_find hW
@@ -163,36 +170,31 @@ theorem decodeNeViewCtrl_extract {target : Target} {ws : Array DecodedWrite} {c 
   unfold decodeNeViewCtrl at hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨vNC, _, _, _, _, fU, hNC, _, _, _, _, hFU, hOk⟩ := ex_bind_6 hOk
+  obtain ⟨vNC, _, _, _, _, fU, hNC, _, _, _, _, hFU, hOk⟩ := ProofHelpers.except_bind_6 hOk
   obtain ⟨wNC, hfNC, rfl⟩ := reg_eq_find hNC
-  obtain ⟨tOutU, _, hTOutU, _, hOk⟩ := ex_bind_2 hOk
-  have ⟨_, _, hOk⟩ := ex_ite_err_2 hOk
-  obtain ⟨_, _, _, _, hOk⟩ := ex_bind_2 hOk
-  have ⟨_, _, hOk⟩ := ex_ite_err_2 hOk
-  obtain ⟨vNT, ocgU, fatU, wuU, hNT, hOcgU, hFatU, hWuU, hOk⟩ := ex_bind_4 hOk
+  obtain ⟨tOutU, _, hTOutU, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
+  have ⟨_, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
+  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
+  have ⟨_, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
+  obtain ⟨vNT, ocgU, fatU, wuU, hNT, hOcgU, hFatU, hWuU, hOk⟩ := ProofHelpers.except_bind_4 hOk
   obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
-  have ⟨_, _, hOk⟩ := ex_ite_err_2 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  dsimp -zeta only at hOk
-  extract_lets -underBinder +onlyGivenNames jpT at hOk
-  have hOk1 : jpT () = .ok ctrl := by
-    split at hOk
-    · split at hOk
-      · simp [bind, Except.bind] at hOk
-      · dsimp only at hOk
-        split at hOk
-        · simp [bind, Except.bind] at hOk
-        · split at hOk
-          · simp [bind, Except.bind] at hOk
-          · exact hOk
-    · exact hOk
-  dsimp -zeta only [jpT] at hOk1
-  obtain ⟨_, _, hOk1⟩ := ex_bind_mf hOk1
-  have ⟨_, hOk1⟩ := ex_ite_err hOk1
-  obtain ⟨_, _, hOk1⟩ := ex_bind_mf hOk1
-  have ⟨_, hOk1⟩ := ex_ite_err hOk1
-  cases hOk1
-  exact ⟨wNC, wNT, fU, tOutU, ocgU, fatU, wuU, hfNC, hFU, rfl, hTOutU, rfl, hfNT, hOcgU, rfl, hFatU, rfl, hWuU, rfl⟩
+  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
+  split at hOk
+  · have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+    have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+    have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    cases hOk
+    exact ⟨wNC, wNT, fU, tOutU, ocgU, fatU, wuU, hfNC, hFU, rfl, hTOutU, rfl, hfNT, hOcgU, rfl, hFatU, rfl, hWuU, rfl⟩
+  · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    cases hOk
+    exact ⟨wNC, wNT, fU, tOutU, ocgU, fatU, wuU, hfNC, hFU, rfl, hTOutU, rfl, hfNT, hOcgU, rfl, hFatU, rfl, hWuU, rfl⟩
 
 private theorem decodeNeViewDmaStride_extract {ws : Array DecodedWrite} {dim addr sv : Nat}
     {nm dirLbl : String}
@@ -229,7 +231,7 @@ theorem vCheckNeViewDmaStride_eq
   cases hf : ws.find? (fun x => x.byteAddr == addr) with
   | some wr =>
     rw [hf] at hChk; dsimp only at hChk
-    have ⟨_, _, hP⟩ := ex_throw_ite_2 hChk
+    have ⟨_, _, hP⟩ := ProofHelpers.except_ite_throw_2 hChk
     cases hP
     exact (hSome wr hf).symm
   | none =>
@@ -266,20 +268,20 @@ theorem decodeNeViewSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
           | .scratch sc => src.target = .scratch sc.size.toNat
           | _ => False) := by
   unfold decodeNeViewSrcPort at hOk
-  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ex_bind_3 hOk
+  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
   obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
   have ⟨_, hOk⟩ := ex_ite_err hOk
   refine ⟨cfgW, mode, hfCfg, hMode, ?_, ?_⟩
   · intro hL2Eq
     have hL2B : (mode == portModeL2) = true := beq_iff_eq.mpr hL2Eq
     simp -zeta only [hL2B, ↓reduceIte] at hOk
-    have ⟨_, _, hOk⟩ := ex_ite_err_2 hOk
+    have ⟨_, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
     obtain ⟨vB, hB, hOk⟩ := ex_bind_mf hOk
     obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
     have ⟨_, hOk⟩ := ex_ite_err hOk
-    obtain ⟨_, vR, _, hR, hOk⟩ := ex_bind_2 hOk
+    obtain ⟨_, vR, _, hR, hOk⟩ := ProofHelpers.except_bind_2 hOk
     obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-    have ⟨_, _, hOk⟩ := ex_ite_err_2 hOk
+    have ⟨_, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
     have ⟨_, hOk⟩ := ex_ite_prop_err hOk
     cases hOk
     exact ⟨rfl, rfl, wB, wR, hfB, hfR, rfl, rfl⟩
@@ -293,38 +295,17 @@ theorem decodeNeViewSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       have hDmaEq : mode = portModeDma := beq_iff_eq.mp hDma
       obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
       have ⟨_, hOk⟩ := ex_ite_err hOk
-      cases hLo : ws.find? (fun x => x.byteAddr == regSrc1BaseLo) with
-      | none => rw [hLo] at hOk; cases hOk
-      | some wLo =>
-        rw [hLo] at hOk; dsimp -zeta only at hOk
-        cases hHi : ws.find? (fun x => x.byteAddr == regSrc1BaseHi) with
-        | none => rw [hHi] at hOk; cases hOk
-        | some wHi =>
-          rw [hHi] at hOk; dsimp -zeta only at hOk
-          cases hSl : wLo.barSlot with
-          | none => rw [hSl] at hOk; cases hOk
-          | some slot =>
-            rw [hSl] at hOk; dsimp -zeta only at hOk
-            have ⟨hHiSl, _, hOk⟩ := ex_ite_err_2 hOk
-            have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
-            obtain ⟨hSt, cSt, _, nSt, tgt, hHSt, hCSt, _, hNSt, hRes, hOk⟩ := ex_bind_5 hOk
-            cases tgt with
-            | surface s =>
-              dsimp only [unsupported] at hOk
-              have ⟨_, hOk⟩ := ex_ite_err hOk
-              have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-              cases hOk
-              exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .surface s,
-                rfl, rfl, hSl, hHiSlEq, hRes, rfl, hHSt, hCSt, hNSt, rfl⟩
-            | scratch sc =>
-              dsimp only [unsupported] at hOk
-              have ⟨_, hOk⟩ := ex_ite_err hOk
-              have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-              cases hOk
-              exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .scratch sc,
-                rfl, rfl, hSl, hHiSlEq, hRes, rfl, hHSt, hCSt, hNSt, rfl⟩
-            | kernel _ => dsimp only [unsupported] at hOk; cases hOk
-            | configZero => cases hOk
+      obtain ⟨wLo, wHi, slot, hfLo, hfHi, hSl, hOk⟩ := dmaBasePair_match_ok hOk
+      have ⟨hHiSl, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
+      have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
+      obtain ⟨hSt, cSt, _, nSt, tgt, hHSt, hCSt, _, hNSt, hRes, hOk⟩ := ProofHelpers.except_bind_5 hOk
+      obtain ⟨mt, hEq, hNeL2, hTgtMatch⟩ :=
+        dmaBarTarget_surfaceOrScratch_ok (isOutput := false)
+          (P := fun mt => src = { target := mt, base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat, nStride := nSt, cStride := cSt, hStride := hSt, isL2 := false }) hOk
+          (fun _ h => by have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+          (fun _ h => by have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+      rw [hEq]
+      exact ⟨hDmaEq, hNeL2, rfl, wLo, wHi, slot, tgt, hfLo, hfHi, hSl, hHiSlEq, hRes, rfl, hHSt, hCSt, hNSt, hTgtMatch⟩
 
 theorem decodeNeViewDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {batchN c h w : Nat} {transposeCW : Bool} {dst : NeViewDstPort}
@@ -356,21 +337,21 @@ theorem decodeNeViewDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
           | _ => False) := by
   intro outC
   unfold decodeNeViewDstPort at hOk
-  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ex_bind_3 hOk
+  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
   obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
   have ⟨_, hOk⟩ := ex_ite_err hOk
   refine ⟨cfgW, mode, hfCfg, hMode, ?_, ?_⟩
   · intro hL2Eq
     have hL2B : (mode == portModeL2) = true := beq_iff_eq.mpr hL2Eq
     simp -zeta only [hL2B, ↓reduceIte] at hOk
-    have ⟨hTcwOrBn, _, hOk⟩ := ex_ite_err_2 hOk
+    have ⟨hTcwOrBn, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
     have hTcwF : transposeCW = false := (Bool.or_eq_false_iff.mp hTcwOrBn).1
     obtain ⟨vB, hB, hOk⟩ := ex_bind_mf hOk
     obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
     have ⟨_, hOk⟩ := ex_ite_err hOk
-    obtain ⟨_, vR, _, hR, hOk⟩ := ex_bind_2 hOk
+    obtain ⟨_, vR, _, hR, hOk⟩ := ProofHelpers.except_bind_2 hOk
     obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-    have ⟨_, _, hOk⟩ := ex_ite_err_2 hOk
+    have ⟨_, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
     have ⟨_, hOk⟩ := ex_ite_prop_err hOk
     cases hOk
     exact ⟨rfl, rfl, hTcwF, wB, wR, hfB, hfR, rfl, rfl⟩
@@ -384,50 +365,27 @@ theorem decodeNeViewDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       have hDmaEq : mode = portModeDma := beq_iff_eq.mp hDma
       obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
       have ⟨_, hOk⟩ := ex_ite_err hOk
-      cases hLo : ws.find? (fun x => x.byteAddr == regResBaseLo) with
-      | none => rw [hLo] at hOk; cases hOk
-      | some wLo =>
-        rw [hLo] at hOk; dsimp -zeta only at hOk
-        cases hHi : ws.find? (fun x => x.byteAddr == regResBaseHi) with
-        | none => rw [hHi] at hOk; cases hOk
-        | some wHi =>
-          rw [hHi] at hOk; dsimp -zeta only at hOk
-          cases hSl : wLo.barSlot with
-          | none => rw [hSl] at hOk; cases hOk
-          | some slot =>
-            rw [hSl] at hOk; dsimp -zeta only at hOk
-            have ⟨hHiSl, _, hOk⟩ := ex_ite_err_2 hOk
-            have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
-            obtain ⟨hSt, cSt, _, nSt, hHSt, hCSt, _, hNSt, hOk⟩ := ex_bind_4 hOk
-            have hOutCEq : (if transposeCW = true then (c, w) else (w, c)).2 = outC := by
-              cases transposeCW <;> rfl
-            rw [hOutCEq] at hCSt
-            extract_lets -underBinder +onlyGivenNames rowW at hOk
-            cases hOrd : neViewFindAxisOrder rowW
-                batchN nSt (if transposeCW = true then (c, w) else (w, c)).2 cSt h hSt with
-            | none => rw [hOrd] at hOk; cases hOk
-            | some ord =>
-              rw [hOrd] at hOk; dsimp -zeta only at hOk
-              obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
-              cases tgt with
-              | surface s =>
-                dsimp only [unsupported] at hOk
-                have ⟨_, hOk⟩ := ex_ite_err hOk
-                have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-                have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-                cases hOk
-                exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .surface s,
-                  rfl, rfl, hSl, hHiSlEq, hRes, rfl, hHSt, hCSt, hNSt, rfl⟩
-              | scratch sc =>
-                dsimp only [unsupported] at hOk
-                have ⟨_, hOk⟩ := ex_ite_err hOk
-                have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-                have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-                cases hOk
-                exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .scratch sc,
-                  rfl, rfl, hSl, hHiSlEq, hRes, rfl, hHSt, hCSt, hNSt, rfl⟩
-              | kernel _ => dsimp only [unsupported] at hOk; cases hOk
-              | configZero => cases hOk
+      obtain ⟨wLo, wHi, slot, hfLo, hfHi, hSl, hOk⟩ := dmaBasePair_match_ok hOk
+      have ⟨hHiSl, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
+      have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
+      obtain ⟨hSt, cSt, _, nSt, hHSt, hCSt, _, hNSt, hOk⟩ := ProofHelpers.except_bind_4 hOk
+      have hOutCEq : (if transposeCW = true then (c, w) else (w, c)).2 = outC := by
+        cases transposeCW <;> rfl
+      rw [hOutCEq] at hCSt
+      extract_lets -underBinder +onlyGivenNames rowW at hOk
+      cases hOrd : neViewFindAxisOrder rowW
+          batchN nSt (if transposeCW = true then (c, w) else (w, c)).2 cSt h hSt with
+      | none => rw [hOrd] at hOk; cases hOk
+      | some ord =>
+        rw [hOrd] at hOk; dsimp -zeta only at hOk
+        obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+        obtain ⟨mt, hEq, hNeL2, hTgtMatch⟩ :=
+          dmaBarTarget_surfaceOrScratch_ok (isOutput := true)
+            (P := fun mt => dst = { target := mt, base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat, nStride := nSt, cStride := cSt, hStride := hSt, isL2 := false, axisOrder := ord }) hOk
+            (fun _ h => by have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_prop_err h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+            (fun _ h => by have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_prop_err h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+        rw [hEq]
+        exact ⟨hDmaEq, hNeL2, rfl, wLo, wHi, slot, tgt, hfLo, hfHi, hSl, hHiSlEq, hRes, rfl, hHSt, hCSt, hNSt, hTgtMatch⟩
 
 theorem decodeNeViewSrcStage_some_extract {ws : Array DecodedWrite} {src : NeViewSrcPort}
     {c w th : Nat} {ctrl : NeViewCtrl} {r : L2Range}
@@ -437,19 +395,13 @@ theorem decodeNeViewSrcStage_some_extract {ws : Array DecodedWrite} {src : NeVie
       ws.find? (fun x => x.byteAddr == regSrc1Base) = some wB ∧
       ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wR ∧
       r.lo = wB.value.toNat ∧ r.hi = r.lo + th * wR.value.toNat := by
-  unfold decodeNeViewSrcStage at hOk
-  cases ht : src.target with
-  | l2 => rw [ht] at hOk; cases hOk
-  | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-    rw [ht] at hOk
-    obtain ⟨vB, _, vR, _, _, hB, _, hR, _, _, hOk⟩ := ex_bind_5 hOk
-    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
-    obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-    have ⟨_, _, _, hOk⟩ := ex_ite_err_3 hOk
-    obtain ⟨r', hSr, hMap⟩ := ex_bind_mf hOk
-    cases hMap
-    have hR' := checkStageRange_ok hSr; subst hR'
-    exact ⟨(by intro h; cases h), wB, wR, hfB, hfR, rfl, rfl⟩
+  obtain ⟨hNe, hOk⟩ := decodeStage_nonL2_ok hOk
+  obtain ⟨vB, _, vR, _, _, hB, _, hR, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
+  obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+  obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
+  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
+  cases checkStageRange_bind_some_ok hOk
+  exact ⟨hNe, wB, wR, hfB, hfR, rfl, rfl⟩
 
 theorem decodeNeViewDstStage_some_extract {target : Target} {ws : Array DecodedWrite}
     {dst : NeViewDstPort} {c w th : Nat} {ctrl : NeViewCtrl} {r : L2Range}
@@ -463,35 +415,27 @@ theorem decodeNeViewDstStage_some_extract {target : Target} {ws : Array DecodedW
       (dirU = 1 → r.hi = r.lo + neDirectResBytes ctrl.f ctrl.fat ctrl.wu ctrl.ocg) ∧
       (dirU ≠ 1 → ∃ wR, ws.find? (fun x => x.byteAddr == regResRowStride) = some wR ∧
         r.hi = r.lo + th * wR.value.toNat) := by
-  unfold decodeNeViewDstStage at hOk
-  cases ht : dst.target with
-  | l2 => rw [ht] at hOk; cases hOk
-  | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-    rw [ht] at hOk
-    obtain ⟨vCfg, dirU, hCfg, hDir, hOk⟩ := ex_bind_2 hOk
-    obtain ⟨wCfg, hfCfg, rfl⟩ := reg_eq_find hCfg
-    have ⟨_, hOk⟩ := ex_ite_err hOk
-    obtain ⟨vB, hB, hOk⟩ := ex_bind_mf hOk
-    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
-    cases hD : (dirU == 1) with
-    | true =>
-      simp only [hD, ↓reduceIte] at hOk
-      obtain ⟨r', hSr, hMap⟩ := ex_bind_mf hOk
-      cases hMap
-      have hR' := checkStageRange_ok hSr; subst hR'
-      exact ⟨(by intro h; cases h), wCfg, dirU, wB, hfCfg, hDir, hfB, rfl, fun _ => rfl,
-        fun hne => absurd (beq_iff_eq.mp hD) hne⟩
-    | false =>
-      simp only [hD, Bool.false_eq_true, ↓reduceIte] at hOk
-      obtain ⟨_, vR, _, _, _, hR, _, _, hOk⟩ := ex_bind_4 hOk
-      obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-      have ⟨_, _, _, hOk⟩ := ex_ite_err_3 hOk
-      obtain ⟨r', hSr, hMap⟩ := ex_bind_mf hOk
-      cases hMap
-      have hR' := checkStageRange_ok hSr; subst hR'
-      exact ⟨(by intro h; cases h), wCfg, dirU, wB, hfCfg, hDir, hfB, rfl,
-        fun h1 => Bool.noConfusion (hD.symm.trans (beq_iff_eq.mpr h1)),
-        fun _ => ⟨wR, hfR, rfl⟩⟩
+  obtain ⟨hNe, hOk⟩ := decodeStage_nonL2_ok hOk
+  obtain ⟨vCfg, dirU, hCfg, hDir, hOk⟩ := ProofHelpers.except_bind_2 hOk
+  obtain ⟨wCfg, hfCfg, rfl⟩ := reg_eq_find hCfg
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨vB, hB, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+  cases hD : (dirU == 1) with
+  | true =>
+    simp only [hD, ↓reduceIte] at hOk
+    cases checkStageRange_bind_some_ok hOk
+    exact ⟨hNe, wCfg, dirU, wB, hfCfg, hDir, hfB, rfl, fun _ => rfl,
+      fun hne => absurd (beq_iff_eq.mp hD) hne⟩
+  | false =>
+    simp only [hD, Bool.false_eq_true, ↓reduceIte] at hOk
+    obtain ⟨_, vR, _, _, _, hR, _, _, hOk⟩ := ProofHelpers.except_bind_4 hOk
+    obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
+    have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
+    cases checkStageRange_bind_some_ok hOk
+    exact ⟨hNe, wCfg, dirU, wB, hfCfg, hDir, hfB, rfl,
+      fun h1 => Bool.noConfusion (hD.symm.trans (beq_iff_eq.mpr h1)),
+      fun _ => ⟨wR, hfR, rfl⟩⟩
 
 theorem decodeNeViewOp_extract {info : HwxInfo} {ws : Array DecodedWrite} {op : DecodedTaskOp}
     (hOk : decodeNeViewOp info ws = .ok op) :
@@ -505,20 +449,10 @@ theorem decodeNeViewOp_extract {info : HwxInfo} {ws : Array DecodedWrite} {op : 
       decodeNeViewDstStage info.target ws dst c w th ctrl = .ok dstStage? ∧
       op = .neView batchN c h w ctrl.transposeCW src dst srcStage? dstStage? := by
   unfold decodeNeViewOp at hOk
-  extract_lets -underBinder +onlyGivenNames jpKn at hOk
-  have hOk0 : jpKn () = .ok op := by
-    cases hkn : ws.find? (fun w => !neViewRegs.contains w.byteAddr) with
-    | some w => rw [hkn] at hOk; simp [unsupported, bind, Except.bind] at hOk
-    | none => rw [hkn] at hOk; exact hOk
-  dsimp -zeta only [jpKn] at hOk0
-  obtain ⟨⟨batchN, c, h, w⟩, th, ctrl, hDims, hTh, hCtrl, hOk0⟩ := ex_bind_3 hOk0
-  extract_lets -underBinder +onlyGivenNames jpS2 at hOk0
-  have hOk1 : jpS2 () = .ok op := by
-    cases hs2 : ws.find? (fun x => x.byteAddr == regSrc2Cfg) with
-    | none => rw [hs2] at hOk0; exact hOk0
-    | some s2 => rw [hs2] at hOk0; exact (ex_ite_err hOk0).2
-  dsimp -zeta only [jpS2] at hOk1
-  obtain ⟨src, dst, ⟨⟩, srcStage?, dstStage?, ⟨⟩, hSrc, hDst, _, hSS, hDS, _, hPure⟩ := ex_bind_6 hOk1
+  have ⟨_, hOk0⟩ := checkKnownRegs_ok hOk
+  obtain ⟨⟨batchN, c, h, w⟩, th, ctrl, hDims, hTh, hCtrl, hOk0⟩ := ProofHelpers.except_bind_3 hOk0
+  have hOk1 := checkOptReg_ok hOk0
+  obtain ⟨src, dst, ⟨⟩, srcStage?, dstStage?, ⟨⟩, hSrc, hDst, _, hSS, hDS, _, hPure⟩ := ProofHelpers.except_bind_6 hOk1
   cases hPure
   exact ⟨batchN, c, h, w, th, ctrl, src, dst, srcStage?, dstStage?,
     hDims, hTh, hCtrl, hSrc, hDst, hSS, hDS, rfl⟩
@@ -541,12 +475,12 @@ theorem decodeNeMatmulDims_extract {ws : Array DecodedWrite} {b m k n : Nat}
       (∀ wB, ws.find? (fun x => x.byteAddr == regBatchN) = some wB →
         ∃ bU, decodeFieldChecked (dim16Layout "BatchN") wB.value "val" = .ok bU ∧ b = bU.toNat) := by
   unfold decodeNeMatmulDims at hOk
-  obtain ⟨vW, winU, _, _, vC, _, hW, hWin, _, _, hC, _, hOk⟩ := ex_bind_6 hOk
-  obtain ⟨_, _, _, vCo, _, _, _, _, _, hCo, _, _, hOk⟩ := ex_bind_6 hOk
+  obtain ⟨vW, winU, _, _, vC, _, hW, hWin, _, _, hC, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
+  obtain ⟨_, _, _, vCo, _, _, _, _, _, hCo, _, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
   extract_lets -underBinder +onlyGivenNames th jpBn at hOk
   obtain ⟨bn, hBnNone, hBnSome, hOk⟩ := decode_opt_dim16_jp hOk
   dsimp -zeta only [jpBn] at hOk
-  have ⟨_, _, _, hOk⟩ := ex_ite_err_3 hOk
+  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
   have ⟨_, hOk⟩ := ex_ite_prop_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   cases hOk
@@ -568,28 +502,28 @@ theorem decodeNeMatmulCtrl_extract {target : Target} {ws : Array DecodedWrite}
       decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU ∧
       ctrl.wu = wuU.toNat := by
   unfold decodeNeMatmulCtrl at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ex_bind_6 hOk
-  obtain ⟨_, _, _, _, _, _, hOk⟩ := ex_bind_3 hOk
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
+  obtain ⟨_, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨vNC, _, _, _, _, fU, hNC, _, _, _, _, hFU, hOk⟩ := ex_bind_6 hOk
+  obtain ⟨vNC, _, _, _, _, fU, hNC, _, _, _, _, hFU, hOk⟩ := ProofHelpers.except_bind_6 hOk
   obtain ⟨wNC, hfNC, rfl⟩ := reg_eq_find hNC
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-  have ⟨_, _, _, hOk⟩ := ex_ite_err_3 hOk
-  obtain ⟨vNT, _, fatU, wuU, hNT, _, hFatU, hWuU, hOk⟩ := ex_bind_4 hOk
+  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
+  obtain ⟨vNT, _, fatU, wuU, hNT, _, hFatU, hWuU, hOk⟩ := ProofHelpers.except_bind_4 hOk
   obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
-  have ⟨_, _, _, hOk⟩ := ex_ite_err_3 hOk
+  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
   have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-  obtain ⟨_, _, _, _, hOk⟩ := ex_bind_2 hOk
+  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨_, _, _, _, hOk⟩ := ex_bind_2 hOk
+  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ex_bind_6 hOk
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-  have ⟨_, _, _, _, hOk⟩ := ex_ite_err_4 hOk
+  have ⟨_, _, _, _, hOk⟩ := ex_throw_ite_4 hOk
   cases hOk
   exact ⟨wNC, wNT, fU, fatU, wuU, hfNC, hFU, rfl, hfNT, hFatU, rfl, hWuU, rfl⟩
 
@@ -614,84 +548,87 @@ theorem decodeNeMatmulKernPort_extract {info : HwxInfo} {ws : Array DecodedWrite
   have hStr := (decodeNeMatmulKernPort_props hOk).1
   refine ⟨hStr, ?_⟩
   unfold decodeNeMatmulKernPort at hOk
-  cases hLo : ws.find? (fun x => x.byteAddr == regKernelBaseLo) with
-  | none => rw [hLo] at hOk; cases hOk
-  | some wLo =>
-    rw [hLo] at hOk; dsimp -zeta only at hOk
-    cases hHi : ws.find? (fun x => x.byteAddr == regKernelBaseHi) with
-    | none => rw [hHi] at hOk; cases hOk
-    | some wHi =>
-      rw [hHi] at hOk; dsimp -zeta only at hOk
-      cases hSl : wLo.barSlot with
-      | none => rw [hSl] at hOk; cases hOk
-      | some slot =>
-        rw [hSl] at hOk; dsimp -zeta only at hOk
-        extract_lets -underBinder +onlyGivenNames jpSlot at hOk
-        have ⟨hHiSl, hOk⟩ := ex_ite_err hOk
-        have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
-        dsimp -zeta only [jpSlot] at hOk
-        extract_lets -underBinder +onlyGivenNames kOff jpOff at hOk
-        have ⟨_, hOk⟩ := ex_ite_err hOk
-        dsimp -zeta only [jpOff] at hOk
-        obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
-        extract_lets -underBinder +onlyGivenNames jpTgt at hOk
-        have hTgtEx : ∃ produced kTgt kCap,
-            (match tgt with
-             | .surface s => kTgt = .inputSurf s.sect.addr s.span.toNat
-             | .scratch sc => kTgt = .scratch sc.size.toNat
-             | _ => False) ∧
-            jpTgt (produced, kTgt, kCap) = .ok kern := by
-          cases tgt with
-          | surface s =>
-            dsimp -zeta only at hOk
-            have ⟨_, hOk⟩ := ex_ite_err hOk
-            obtain ⟨⟨_, _, _⟩, hP, hOk⟩ := ex_bind_mf hOk; cases hP
-            exact ⟨_, _, _, rfl, hOk⟩
-          | scratch sc =>
-            dsimp -zeta only at hOk
-            have ⟨_, hOk⟩ := ex_ite_err hOk
-            obtain ⟨⟨_, _, _⟩, hP, hOk⟩ := ex_bind_mf hOk; cases hP
-            exact ⟨_, _, _, rfl, hOk⟩
-          | kernel _ => obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
-          | configZero => obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
-        obtain ⟨produced, kTgt, kCap, hTgtSpec, hOk⟩ := hTgtEx
-        dsimp -zeta only [jpTgt] at hOk
-        extract_lets -underBinder +onlyGivenNames chunkSize jpCs at hOk
-        have ⟨_, hOk⟩ := ex_ite_err hOk
-        dsimp -zeta only [jpCs] at hOk
-        extract_lets -underBinder +onlyGivenNames jpBatch at hOk
-        have hBatchEx : ∃ kBatchSt,
-            (b > 1 → ∃ wBs, ws.find? (fun x => x.byteAddr == regKernelBatchStride) = some wBs ∧
-              kBatchSt = wBs.value.toNat) ∧
-            (¬(b > 1) → kBatchSt = m * alignUp (2 * k) 64) ∧
-            jpBatch kBatchSt = .ok kern := by
-          by_cases hbGt : b > 1
-          · simp only [hbGt, ↓reduceIte] at hOk
-            obtain ⟨vBs, hBs, hOk⟩ := ex_bind_mf hOk
-            obtain ⟨wBs, hfBs, rfl⟩ := reg_eq_find hBs
-            have ⟨_, hOk⟩ := ex_ite_err hOk
-            obtain ⟨_, hP, hOk⟩ := ex_bind_mf hOk; cases hP
-            exact ⟨wBs.value.toNat, fun _ => ⟨wBs, hfBs, rfl⟩, fun h => absurd hbGt h, hOk⟩
-          · simp only [hbGt, ↓reduceIte] at hOk
-            have ⟨_, hOk⟩ := ex_ite_err hOk
-            obtain ⟨_, hP, hOk⟩ := ex_bind_mf hOk; cases hP
-            exact ⟨m * alignUp (2 * k) 64, fun h => absurd h hbGt, fun _ => rfl, hOk⟩
-        obtain ⟨kBatchSt, hB1, hB0, hOk⟩ := hBatchEx
-        dsimp -zeta only [jpBatch] at hOk
-        extract_lets -underBinder +onlyGivenNames jpRnd at hOk
-        have hOk1 : jpRnd () = .ok kern := by
-          by_cases hmb : m * b > 1
-          · simp only [hmb, ↓reduceIte] at hOk
-            obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-            exact (ex_ite_err hOk).2
-          · simp only [hmb, ↓reduceIte] at hOk
-            exact (ex_ite_err hOk).2
-        dsimp -zeta only [jpRnd] at hOk1
-        obtain ⟨⟨⟩, _, hOk1⟩ := ex_bind_mf hOk1
-        have ⟨_, hOk1⟩ := ex_ite_prop_err hOk1
-        cases hOk1
-        exact ⟨wLo, wHi, slot, tgt, rfl, rfl, hSl, hHiSlEq, hRes, rfl, rfl,
-          hB1, hB0, by cases tgt <;> exact hTgtSpec⟩
+  obtain ⟨wLo, wHi, slot, hfLo, hfHi, hSl, hOk⟩ := dmaBasePair_match_ok hOk
+  extract_lets -underBinder +onlyGivenNames jpSlot at hOk
+  have ⟨hHiSl, hOk⟩ := ex_ite_err hOk
+  have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
+  dsimp -zeta only [jpSlot] at hOk
+  extract_lets -underBinder +onlyGivenNames kOff jpOff at hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  dsimp -zeta only [jpOff] at hOk
+  obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+  extract_lets -underBinder +onlyGivenNames jpTgt at hOk
+  obtain ⟨kTgt, ⟨produced, kCap, hOk⟩, _, hTgtSpec⟩ :=
+    dmaBarTarget_surfaceOrScratch_ok (isOutput := false)
+      (P := fun kTgt => ∃ produced kCap, jpTgt (produced, kTgt, kCap) = .ok kern) hOk
+      (fun _ h => by
+        have ⟨_, h⟩ := ex_ite_err h
+        obtain ⟨⟨_, _, _⟩, hP, h⟩ := ex_bind_mf h; cases hP; exact ⟨_, _, h⟩)
+      (fun _ h => by
+        have ⟨_, h⟩ := ex_ite_err h
+        obtain ⟨⟨_, _, _⟩, hP, h⟩ := ex_bind_mf h; cases hP; exact ⟨_, _, h⟩)
+  dsimp -zeta only [jpTgt] at hOk
+  extract_lets -underBinder +onlyGivenNames chunkSize jpCs at hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  dsimp -zeta only [jpCs] at hOk
+  extract_lets -underBinder +onlyGivenNames jpBatch at hOk
+  have hBatchEx : ∃ kBatchSt,
+      (b > 1 → ∃ wBs, ws.find? (fun x => x.byteAddr == regKernelBatchStride) = some wBs ∧
+        kBatchSt = wBs.value.toNat) ∧
+      (¬(b > 1) → kBatchSt = m * alignUp (2 * k) 64) ∧
+      jpBatch kBatchSt = .ok kern := by
+    by_cases hbGt : b > 1
+    · simp only [hbGt, ↓reduceIte] at hOk
+      obtain ⟨vBs, hBs, hOk⟩ := ex_bind_mf hOk
+      obtain ⟨wBs, hfBs, rfl⟩ := reg_eq_find hBs
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      obtain ⟨_, hP, hOk⟩ := ex_bind_mf hOk; cases hP
+      exact ⟨wBs.value.toNat, fun _ => ⟨wBs, hfBs, rfl⟩, fun h => absurd hbGt h, hOk⟩
+    · simp only [hbGt, ↓reduceIte] at hOk
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      obtain ⟨_, hP, hOk⟩ := ex_bind_mf hOk; cases hP
+      exact ⟨m * alignUp (2 * k) 64, fun h => absurd h hbGt, fun _ => rfl, hOk⟩
+  obtain ⟨kBatchSt, hB1, hB0, hOk⟩ := hBatchEx
+  dsimp -zeta only [jpBatch] at hOk
+  extract_lets -underBinder +onlyGivenNames jpRnd at hOk
+  have hOk1 : jpRnd () = .ok kern := by
+    by_cases hmb : m * b > 1
+    · simp only [hmb, ↓reduceIte] at hOk
+      obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+      exact (ex_ite_err hOk).2
+    · simp only [hmb, ↓reduceIte] at hOk
+      exact (ex_ite_err hOk).2
+  dsimp -zeta only [jpRnd] at hOk1
+  obtain ⟨⟨⟩, _, hOk1⟩ := ex_bind_mf hOk1
+  have ⟨_, hOk1⟩ := ex_ite_prop_err hOk1
+  cases hOk1
+  exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSl, hHiSlEq, hRes, rfl, rfl, hB1, hB0, hTgtSpec⟩
+
+private theorem decodeNeMatmul_optStride_jp {α : Type} {ws : Array DecodedWrite} {addr defVal : Nat}
+    {cSome : DecodedWrite → Bool} {eSome : DecodedWrite → String}
+    {pNone : Prop} [Decidable pNone] {eNone : String}
+    {jp : Nat → Except String α} {r : α}
+    (h : (match ws.find? (fun (x : DecodedWrite) => x.byteAddr == addr) with
+      | some w => if cSome w = true then Except.error (eSome w) >>= jp else pure w.value.toNat >>= jp
+      | none => if pNone then Except.error eNone >>= jp else pure defVal >>= jp) = .ok r) :
+    ∃ sv,
+      (match ws.find? (fun x => x.byteAddr == addr) with
+       | some w => sv = w.value.toNat
+       | none => sv = defVal) ∧
+      jp sv = .ok r := by
+  cases hf : ws.find? (fun x => x.byteAddr == addr) with
+  | none =>
+    rw [hf] at h; dsimp -zeta only at h
+    split at h
+    · cases h
+    · obtain ⟨sv, hP, h⟩ := ex_bind_mf h; cases hP
+      exact ⟨defVal, rfl, h⟩
+  | some w =>
+    rw [hf] at h; dsimp only at h
+    split at h
+    · cases h
+    · obtain ⟨sv, hP, h⟩ := ex_bind_mf h; cases hP
+      exact ⟨w.value.toNat, rfl, h⟩
 
 theorem decodeNeMatmulSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {b k n : Nat} {src : NeMatmulSrcPort}
@@ -721,7 +658,7 @@ theorem decodeNeMatmulSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
           | .scratch sc => src.target = .scratch sc.size.toNat
           | _ => False) := by
   unfold decodeNeMatmulSrcPort at hOk
-  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ex_bind_3 hOk
+  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
   obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
   have ⟨_, hOk⟩ := ex_ite_err hOk
   refine ⟨cfgW, mode, hfCfg, hMode, ?_, ?_⟩
@@ -739,13 +676,8 @@ theorem decodeNeMatmulSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       | some wChs => rw [hC] at hOk; exact (ex_ite_err hOk).2
       | none => rw [hC] at hOk; exact (ex_ite_prop_err hOk).2
     dsimp -zeta only [jpChs] at hOk1
-    extract_lets -underBinder +onlyGivenNames jpRow at hOk1
-    have hOk2 : jpRow () = .ok src := by
-      cases hR : ws.find? (fun x => x.byteAddr == regSrc1RowStride) with
-      | some wR => rw [hR] at hOk1; exact (ex_ite_err hOk1).2
-      | none => rw [hR] at hOk1; exact hOk1
-    dsimp -zeta only [jpRow] at hOk2
-    have ⟨_, _, hOk2⟩ := ex_ite_err_2 hOk2
+    have hOk2 := checkOptReg_ok hOk1
+    have ⟨_, _, hOk2⟩ := ProofHelpers.except_ite_throw_2 hOk2
     have ⟨_, hOk2⟩ := ex_ite_prop_err hOk2
     cases hOk2
     exact ⟨rfl, rfl, wB, hfB, rfl⟩
@@ -758,94 +690,32 @@ theorem decodeNeMatmulSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       simp -zeta only [hDma, ↓reduceIte] at hOk
       have hDmaEq : mode = portModeDma := beq_iff_eq.mp hDma
       obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-      extract_lets -underBinder +onlyGivenNames jpFmt at hOk
       have ⟨_, hOk⟩ := ex_ite_err hOk
-      dsimp -zeta only [jpFmt] at hOk
-      cases hLo : ws.find? (fun x => x.byteAddr == regSrc1BaseLo) with
-      | none => rw [hLo] at hOk; cases hOk
-      | some wLo =>
-        rw [hLo] at hOk; dsimp -zeta only at hOk
-        cases hHi : ws.find? (fun x => x.byteAddr == regSrc1BaseHi) with
-        | none => rw [hHi] at hOk; cases hOk
-        | some wHi =>
-          rw [hHi] at hOk; dsimp -zeta only at hOk
-          cases hSl : wLo.barSlot with
-          | none => rw [hSl] at hOk; cases hOk
-          | some slot =>
-            rw [hSl] at hOk; dsimp -zeta only at hOk
-            extract_lets -underBinder +onlyGivenNames jpSlot at hOk
-            have ⟨hHiSl, hOk⟩ := ex_ite_err hOk
-            have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
-            dsimp -zeta only [jpSlot] at hOk
-            extract_lets -underBinder +onlyGivenNames base jpBase at hOk
-            have ⟨_, hOk⟩ := ex_ite_err hOk
-            dsimp -zeta only [jpBase] at hOk
-            extract_lets -underBinder +onlyGivenNames rowBN jpWr at hOk
-            have hOk1 : jpWr () = .ok src := by
-              cases hWr : ws.find? (fun x => x.byteAddr == regSrc1DmaRowStride) with
-              | none => rw [hWr] at hOk; exact hOk
-              | some wr => rw [hWr] at hOk; exact (ex_ite_err hOk).2
-            dsimp -zeta only [jpWr] at hOk1
-            extract_lets -underBinder +onlyGivenNames jpPl at hOk1
-            have hPlEx : ∃ inPl,
-                (match ws.find? (fun x => x.byteAddr == regSrc1DmaPlaneStride) with
-                 | some wp => inPl = wp.value.toNat
-                 | none => inPl = alignUp (2 * n) 64) ∧
-                jpPl inPl = .ok src := by
-              cases hWp : ws.find? (fun x => x.byteAddr == regSrc1DmaPlaneStride) with
-              | none =>
-                rw [hWp] at hOk1; dsimp -zeta only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨alignUp (2 * n) 64, rfl, hOk1⟩
-              | some wp =>
-                rw [hWp] at hOk1; dsimp only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨wp.value.toNat, rfl, hOk1⟩
-            obtain ⟨inPl, hPlSpec, hOk1⟩ := hPlEx
-            dsimp -zeta only [jpPl] at hOk1
-            extract_lets -underBinder +onlyGivenNames jpN at hOk1
-            have hNEx : ∃ inN,
-                (match ws.find? (fun x => x.byteAddr == regSrc1DmaNStride) with
-                 | some wn => inN = wn.value.toNat
-                 | none => inN = k * inPl) ∧
-                jpN inN = .ok src := by
-              cases hWn : ws.find? (fun x => x.byteAddr == regSrc1DmaNStride) with
-              | none =>
-                rw [hWn] at hOk1; dsimp -zeta only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨k * inPl, rfl, hOk1⟩
-              | some wn =>
-                rw [hWn] at hOk1; dsimp only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨wn.value.toNat, rfl, hOk1⟩
-            obtain ⟨inN, hNSpec, hOk1⟩ := hNEx
-            dsimp -zeta only [jpN] at hOk1
-            obtain ⟨tgt, hRes, hOk1⟩ := ex_bind_mf hOk1
-            cases tgt with
-            | surface s =>
-              dsimp -zeta only at hOk1
-              have ⟨_, _, hOk1⟩ := ex_ite_err_2 hOk1
-              have ⟨_, hOk1⟩ := ex_ite_prop_err hOk1
-              cases hOk1
-              exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .surface s,
-                rfl, rfl, hSl, hHiSlEq, hRes, rfl, hPlSpec, hNSpec, rfl⟩
-            | scratch sc =>
-              dsimp -zeta only at hOk1
-              have ⟨_, hOk1⟩ := ex_ite_err hOk1
-              have ⟨_, hOk1⟩ := ex_ite_prop_err hOk1
-              cases hOk1
-              exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .scratch sc,
-                rfl, rfl, hSl, hHiSlEq, hRes, rfl, hPlSpec, hNSpec, rfl⟩
-            | kernel _ => cases hOk1
-            | configZero => cases hOk1
+      obtain ⟨wLo, wHi, slot, hfLo, hfHi, hSl, hOk⟩ := dmaBasePair_match_ok hOk
+      extract_lets -underBinder +onlyGivenNames jpSlot at hOk
+      have ⟨hHiSl, hOk⟩ := ex_ite_err hOk
+      have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
+      dsimp -zeta only [jpSlot] at hOk
+      extract_lets -underBinder +onlyGivenNames base jpBase at hOk
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      dsimp -zeta only [jpBase] at hOk
+      extract_lets -underBinder +onlyGivenNames rowBN at hOk
+      have hOk1 := checkOptReg_ok hOk
+      dsimp -zeta only at hOk1
+      extract_lets -underBinder +onlyGivenNames jpPl at hOk1
+      obtain ⟨inPl, hPlSpec, hOk1⟩ := decodeNeMatmul_optStride_jp hOk1
+      dsimp -zeta only [jpPl] at hOk1
+      extract_lets -underBinder +onlyGivenNames jpN at hOk1
+      obtain ⟨inN, hNSpec, hOk1⟩ := decodeNeMatmul_optStride_jp hOk1
+      dsimp -zeta only [jpN] at hOk1
+      obtain ⟨tgt, hRes, hOk1⟩ := ex_bind_mf hOk1
+      obtain ⟨mt, hEq, hNeL2, hTgtMatch⟩ :=
+        dmaBarTarget_surfaceOrScratch_ok (isOutput := false)
+          (P := fun mt => src = { target := mt, base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat, nStride := inN, kStride := inPl, isL2 := false }) hOk1
+          (fun _ h => by have ⟨_, _, h⟩ := ProofHelpers.except_ite_throw_2 h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+          (fun _ h => by have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+      rw [hEq]
+      exact ⟨hDmaEq, hNeL2, rfl, wLo, wHi, slot, tgt, hfLo, hfHi, hSl, hHiSlEq, hRes, rfl, hPlSpec, hNSpec, hTgtMatch⟩
 
 theorem decodeNeMatmulDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {b m n : Nat} {dst : NeMatmulDstPort}
@@ -878,7 +748,7 @@ theorem decodeNeMatmulDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
   have hStr := (decodeNeMatmulDstPort_props hOk).1
   refine ⟨hStr, ?_⟩
   unfold decodeNeMatmulDstPort at hOk
-  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ex_bind_3 hOk
+  obtain ⟨vCfg, mode, _, hCfg, hMode, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
   obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
   have ⟨_, hOk⟩ := ex_ite_err hOk
   refine ⟨cfgW, mode, hfCfg, hMode, ?_, ?_⟩
@@ -896,13 +766,8 @@ theorem decodeNeMatmulDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       | some wChs => rw [hC] at hOk; exact (ex_ite_err hOk).2
       | none => rw [hC] at hOk; exact (ex_ite_prop_err hOk).2
     dsimp -zeta only [jpChs] at hOk1
-    extract_lets -underBinder +onlyGivenNames jpRow at hOk1
-    have hOk2 : jpRow () = .ok dst := by
-      cases hR : ws.find? (fun x => x.byteAddr == regResRowStride) with
-      | some wR => rw [hR] at hOk1; exact (ex_ite_err hOk1).2
-      | none => rw [hR] at hOk1; exact hOk1
-    dsimp -zeta only [jpRow] at hOk2
-    have ⟨_, _, hOk2⟩ := ex_ite_err_2 hOk2
+    have hOk2 := checkOptReg_ok hOk1
+    have ⟨_, _, hOk2⟩ := ProofHelpers.except_ite_throw_2 hOk2
     have ⟨_, hOk2⟩ := ex_ite_prop_err hOk2
     cases hOk2
     exact ⟨rfl, rfl, wB, hfB, rfl⟩
@@ -915,94 +780,32 @@ theorem decodeNeMatmulDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       simp -zeta only [hDma, ↓reduceIte] at hOk
       have hDmaEq : mode = portModeDma := beq_iff_eq.mp hDma
       obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-      extract_lets -underBinder +onlyGivenNames jpFmt at hOk
       have ⟨_, hOk⟩ := ex_ite_err hOk
-      dsimp -zeta only [jpFmt] at hOk
-      cases hLo : ws.find? (fun x => x.byteAddr == regResBaseLo) with
-      | none => rw [hLo] at hOk; cases hOk
-      | some wLo =>
-        rw [hLo] at hOk; dsimp -zeta only at hOk
-        cases hHi : ws.find? (fun x => x.byteAddr == regResBaseHi) with
-        | none => rw [hHi] at hOk; cases hOk
-        | some wHi =>
-          rw [hHi] at hOk; dsimp -zeta only at hOk
-          cases hSl : wLo.barSlot with
-          | none => rw [hSl] at hOk; cases hOk
-          | some slot =>
-            rw [hSl] at hOk; dsimp -zeta only at hOk
-            extract_lets -underBinder +onlyGivenNames jpSlot at hOk
-            have ⟨hHiSl, hOk⟩ := ex_ite_err hOk
-            have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
-            dsimp -zeta only [jpSlot] at hOk
-            extract_lets -underBinder +onlyGivenNames base jpBase at hOk
-            have ⟨_, hOk⟩ := ex_ite_err hOk
-            dsimp -zeta only [jpBase] at hOk
-            extract_lets -underBinder +onlyGivenNames rowBN jpWr at hOk
-            have hOk1 : jpWr () = .ok dst := by
-              cases hWr : ws.find? (fun x => x.byteAddr == regResDmaRowStride) with
-              | none => rw [hWr] at hOk; exact hOk
-              | some wr => rw [hWr] at hOk; exact (ex_ite_err hOk).2
-            dsimp -zeta only [jpWr] at hOk1
-            extract_lets -underBinder +onlyGivenNames jpPl at hOk1
-            have hPlEx : ∃ outPl,
-                (match ws.find? (fun x => x.byteAddr == regResDmaPlaneStride) with
-                 | some wp => outPl = wp.value.toNat
-                 | none => outPl = alignUp (2 * n) 64) ∧
-                jpPl outPl = .ok dst := by
-              cases hWp : ws.find? (fun x => x.byteAddr == regResDmaPlaneStride) with
-              | none =>
-                rw [hWp] at hOk1; dsimp -zeta only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨alignUp (2 * n) 64, rfl, hOk1⟩
-              | some wp =>
-                rw [hWp] at hOk1; dsimp only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨wp.value.toNat, rfl, hOk1⟩
-            obtain ⟨outPl, hPlSpec, hOk1⟩ := hPlEx
-            dsimp -zeta only [jpPl] at hOk1
-            extract_lets -underBinder +onlyGivenNames jpN at hOk1
-            have hNEx : ∃ outN,
-                (match ws.find? (fun x => x.byteAddr == regResDmaNStride) with
-                 | some wn => outN = wn.value.toNat
-                 | none => outN = m * outPl) ∧
-                jpN outN = .ok dst := by
-              cases hWn : ws.find? (fun x => x.byteAddr == regResDmaNStride) with
-              | none =>
-                rw [hWn] at hOk1; dsimp -zeta only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨m * outPl, rfl, hOk1⟩
-              | some wn =>
-                rw [hWn] at hOk1; dsimp only at hOk1
-                split at hOk1
-                · obtain ⟨_, hE, _⟩ := ex_bind_mf hOk1; cases hE
-                · obtain ⟨_, hP, hOk1⟩ := ex_bind_mf hOk1; cases hP
-                  exact ⟨wn.value.toNat, rfl, hOk1⟩
-            obtain ⟨outN, hNSpec, hOk1⟩ := hNEx
-            dsimp -zeta only [jpN] at hOk1
-            obtain ⟨tgt, hRes, hOk1⟩ := ex_bind_mf hOk1
-            cases tgt with
-            | surface s =>
-              dsimp -zeta only at hOk1
-              have ⟨_, _, hOk1⟩ := ex_ite_err_2 hOk1
-              have ⟨_, hOk1⟩ := ex_ite_prop_err hOk1
-              cases hOk1
-              exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .surface s,
-                rfl, rfl, hSl, hHiSlEq, hRes, rfl, hPlSpec, hNSpec, rfl⟩
-            | scratch sc =>
-              dsimp -zeta only at hOk1
-              have ⟨_, hOk1⟩ := ex_ite_err hOk1
-              have ⟨_, hOk1⟩ := ex_ite_prop_err hOk1
-              cases hOk1
-              exact ⟨hDmaEq, (by intro h; cases h), rfl, wLo, wHi, slot, .scratch sc,
-                rfl, rfl, hSl, hHiSlEq, hRes, rfl, hPlSpec, hNSpec, rfl⟩
-            | kernel _ => cases hOk1
-            | configZero => cases hOk1
+      obtain ⟨wLo, wHi, slot, hfLo, hfHi, hSl, hOk⟩ := dmaBasePair_match_ok hOk
+      extract_lets -underBinder +onlyGivenNames jpSlot at hOk
+      have ⟨hHiSl, hOk⟩ := ex_ite_err hOk
+      have hHiSlEq : wHi.barSlot = some slot := bne_eq_false_iff_eq.mp hHiSl
+      dsimp -zeta only [jpSlot] at hOk
+      extract_lets -underBinder +onlyGivenNames base jpBase at hOk
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      dsimp -zeta only [jpBase] at hOk
+      extract_lets -underBinder +onlyGivenNames rowBN at hOk
+      have hOk1 := checkOptReg_ok hOk
+      dsimp -zeta only at hOk1
+      extract_lets -underBinder +onlyGivenNames jpPl at hOk1
+      obtain ⟨outPl, hPlSpec, hOk1⟩ := decodeNeMatmul_optStride_jp hOk1
+      dsimp -zeta only [jpPl] at hOk1
+      extract_lets -underBinder +onlyGivenNames jpN at hOk1
+      obtain ⟨outN, hNSpec, hOk1⟩ := decodeNeMatmul_optStride_jp hOk1
+      dsimp -zeta only [jpN] at hOk1
+      obtain ⟨tgt, hRes, hOk1⟩ := ex_bind_mf hOk1
+      obtain ⟨mt, hEq, hNeL2, hTgtMatch⟩ :=
+        dmaBarTarget_surfaceOrScratch_ok (isOutput := true)
+          (P := fun mt => dst = { target := mt, base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat, nStride := outN, mStride := outPl, isL2 := false }) hOk1
+          (fun _ h => by have ⟨_, _, h⟩ := ProofHelpers.except_ite_throw_2 h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+          (fun _ h => by have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_prop_err h; cases h; rfl)
+      rw [hEq]
+      exact ⟨hDmaEq, hNeL2, rfl, wLo, wHi, slot, tgt, hfLo, hfHi, hSl, hHiSlEq, hRes, rfl, hPlSpec, hNSpec, hTgtMatch⟩
 
 theorem decodeNeMatmulSrcStage_some_extract {ws : Array DecodedWrite} {src : NeMatmulSrcPort}
     {k n stripW : Nat} {r : L2Range}
@@ -1012,19 +815,13 @@ theorem decodeNeMatmulSrcStage_some_extract {ws : Array DecodedWrite} {src : NeM
       ws.find? (fun x => x.byteAddr == regSrc1Base) = some wB ∧
       ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wR ∧
       r.lo = wB.value.toNat ∧ r.hi = r.lo + wR.value.toNat := by
-  unfold decodeNeMatmulSrcStage at hOk
-  cases ht : src.target with
-  | l2 => rw [ht] at hOk; cases hOk
-  | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-    rw [ht] at hOk
-    obtain ⟨vB, _, vR, _, _, hB, _, hR, _, _, hOk⟩ := ex_bind_5 hOk
-    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
-    obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-    have ⟨_, _, _, hOk⟩ := ex_ite_err_3 hOk
-    obtain ⟨r', hSr, hMap⟩ := ex_bind_mf hOk
-    cases hMap
-    have hR' := checkStageRange_ok hSr; subst hR'
-    exact ⟨(by intro h; cases h), wB, wR, hfB, hfR, rfl, rfl⟩
+  obtain ⟨hNe, hOk⟩ := decodeStage_nonL2_ok hOk
+  obtain ⟨vB, _, vR, _, _, hB, _, hR, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
+  obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+  obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
+  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
+  cases checkStageRange_bind_some_ok hOk
+  exact ⟨hNe, wB, wR, hfB, hfR, rfl, rfl⟩
 
 theorem decodeNeMatmulDstStage_some_extract {target : Target} {ws : Array DecodedWrite}
     {dst : NeMatmulDstPort} {m n : Nat} {ctrl : NeMatmulCtrl} {r : L2Range}
@@ -1038,22 +835,17 @@ theorem decodeNeMatmulDstStage_some_extract {target : Target} {ws : Array Decode
       (dirU = 1 → r.hi = r.lo + neDirectResBytes ctrl.f ctrl.fat ctrl.wu 0) ∧
       (dirU ≠ 1 → ∃ wR, ws.find? (fun x => x.byteAddr == regResRowStride) = some wR ∧
         r.hi = r.lo + wR.value.toNat) := by
-  unfold decodeNeMatmulDstStage at hOk
-  cases ht : dst.target with
-  | l2 => rw [ht] at hOk; cases hOk
-  | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-    rw [ht] at hOk
-    obtain ⟨vCfg, dirU, hCfg, hDir, hOk⟩ := ex_bind_2 hOk
-    obtain ⟨wCfg, hfCfg, rfl⟩ := reg_eq_find hCfg
-    have ⟨hNotDirF, _, hOk⟩ := ex_ite_err_2 hOk
-    have hD : (dirU == 1) = true := by
-      cases hc : (dirU == 1) <;> simp [hc] at hNotDirF ⊢
-    obtain ⟨vB, r', hB, hSr, hMap⟩ := ex_bind_2 hOk
-    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
-    cases hMap
-    have hR' := checkStageRange_ok hSr; subst hR'
-    exact ⟨(by intro h; cases h), wCfg, dirU, wB, hfCfg, hDir, hfB, rfl, fun _ => rfl,
-      fun hne => absurd (beq_iff_eq.mp hD) hne⟩
+  obtain ⟨hNe, hOk⟩ := decodeStage_nonL2_ok hOk
+  obtain ⟨vCfg, dirU, hCfg, hDir, hOk⟩ := ProofHelpers.except_bind_2 hOk
+  obtain ⟨wCfg, hfCfg, rfl⟩ := reg_eq_find hCfg
+  have ⟨hNotDirF, _, hOk⟩ := ProofHelpers.except_ite_throw_2 hOk
+  have hD : (dirU == 1) = true := by
+    cases hc : (dirU == 1) <;> simp [hc] at hNotDirF ⊢
+  obtain ⟨vB, hB, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+  cases checkStageRange_bind_some_ok hOk
+  exact ⟨hNe, wCfg, dirU, wB, hfCfg, hDir, hfB, rfl, fun _ => rfl,
+    fun hne => absurd (beq_iff_eq.mp hD) hne⟩
 
 theorem decodeNeMatmulOp_extract {info : HwxInfo} {totalTasks taskId : Nat}
     {ws : Array DecodedWrite} {op : DecodedTaskOp}
@@ -1070,26 +862,17 @@ theorem decodeNeMatmulOp_extract {info : HwxInfo} {totalTasks taskId : Nat}
       op = .neMatmul b m k n ctrl.scaleBits kern src dst srcStage? dstStage? := by
   intro isLast
   unfold decodeNeMatmulOp at hOk
-  extract_lets -underBinder +onlyGivenNames jpKn at hOk
-  have hOk0 : jpKn () = .ok op := by
-    cases hkn : ws.find? (fun w => !neMatmulRegs.contains w.byteAddr) with
-    | some w => rw [hkn] at hOk; simp [unsupported, bind, Except.bind] at hOk
-    | none => rw [hkn] at hOk; exact hOk
-  dsimp -zeta only [jpKn] at hOk0
+  have ⟨_, hOk0⟩ := checkKnownRegs_ok hOk
+  dsimp -zeta only at hOk0
   extract_lets -underBinder +onlyGivenNames jpRel at hOk0
   have hOk1 : jpRel () = .ok op := by
     cases hrel : ws.find? (fun w => info.relocPatchOffsets.contains w.payloadOffset.toUInt32) with
     | some w => rw [hrel] at hOk0; simp [bind, Except.bind] at hOk0
     | none => rw [hrel] at hOk0; exact hOk0
   dsimp -zeta only [jpRel] at hOk1
-  obtain ⟨⟨b, m, k, n⟩, ctrl, hDims, hCtrl, hOk1⟩ := ex_bind_2 hOk1
-  extract_lets -underBinder +onlyGivenNames jpS2 at hOk1
-  have hOk2 : jpS2 () = .ok op := by
-    cases hs2 : ws.find? (fun x => x.byteAddr == regSrc2Cfg) with
-    | none => rw [hs2] at hOk1; exact hOk1
-    | some s2 => rw [hs2] at hOk1; exact (ex_ite_err hOk1).2
-  dsimp -zeta only [jpS2] at hOk2
-  obtain ⟨kern, src, dst, ⟨⟩, srcStage?, dstStage?, hKern, hSrc, hDst, _, hSS, hDS, hOk2⟩ := ex_bind_6 hOk2
+  obtain ⟨⟨b, m, k, n⟩, ctrl, hDims, hCtrl, hOk1⟩ := ProofHelpers.except_bind_2 hOk1
+  have hOk2 := checkOptReg_ok hOk1
+  obtain ⟨kern, src, dst, ⟨⟩, srcStage?, dstStage?, hKern, hSrc, hDst, _, hSS, hDS, hOk2⟩ := ProofHelpers.except_bind_6 hOk2
   obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hOk2
   cases hPure
   exact ⟨b, m, k, n, ctrl, kern, src, dst, srcStage?, dstStage?,
@@ -1125,6 +908,34 @@ theorem vVerifyNeMatmulL2Resident_ok {ws : Array DecodedWrite} {b c n : Nat}
   cases hP
   exact ⟨wBase, myRequireDecodedWrite_ok hBW, rfl⟩
 
+private theorem vVerifyNeMatmulDmaStrides_opt_jp {α : Type} {ws : Array DecodedWrite} {addr defVal : Nat}
+    {cSome : DecodedWrite → Bool} {eSome : DecodedWrite → String}
+    {pNone : Prop} [Decidable pNone] {eNone : String}
+    {jp : Nat → Except String α} {r : α}
+    (h : (match ws.find? (fun (x : DecodedWrite) => x.byteAddr == addr) with
+      | some w =>
+        if cSome w = true then (throw (eSome w) : Except String Unit) >>= fun _ => pure w.value.toNat >>= jp
+        else pure w.value.toNat >>= jp
+      | none =>
+        if pNone then (throw eNone : Except String Unit) >>= fun _ => pure defVal >>= jp
+        else pure defVal >>= jp) = .ok r) :
+    ∃ sv,
+      (match ws.find? (fun x => x.byteAddr == addr) with
+       | some w => sv = w.value.toNat
+       | none => sv = defVal) ∧
+      jp sv = .ok r := by
+  cases hf : ws.find? (fun x => x.byteAddr == addr) with
+  | some w =>
+    rw [hf] at h; dsimp only at h
+    have ⟨_, hP⟩ := ex_throw_ite h
+    obtain ⟨sv, hS, hJ⟩ := ex_bind_mf hP; cases hS
+    exact ⟨w.value.toNat, rfl, hJ⟩
+  | none =>
+    rw [hf] at h; dsimp only at h
+    have ⟨_, hP⟩ := ex_throw_ite_prop h
+    obtain ⟨sv, hS, hJ⟩ := ex_bind_mf hP; cases hS
+    exact ⟨defVal, rfl, hJ⟩
+
 /-- Elimination lemma for `Vane.Verify.vVerifyNeMatmulDmaStrides`. -/
 theorem vVerifyNeMatmulDmaStrides_ok
     {ws : Array DecodedWrite} {b outerDim n off cap nAlign : Nat}
@@ -1151,44 +962,10 @@ theorem vVerifyNeMatmulDmaStrides_ok
     · exact hOk
   dsimp -zeta only [jpR] at h1
   extract_lets -underBinder +onlyGivenNames jpPl at h1
-  have hPl : ∃ ps,
-      (match ws.find? (fun x => x.byteAddr == planeAddr) with
-       | some wp => ps = wp.value.toNat
-       | none => ps = alignUp (2 * n) 64) ∧
-      jpPl ps = .ok (planeSt, nSt, ext) := by
-    change (match ws.find? (fun x => x.byteAddr == planeAddr) with | some _ => _ | none => _) = _ at h1
-    cases hf : ws.find? (fun x => x.byteAddr == planeAddr) with
-    | some wp =>
-      rw [hf] at h1; dsimp only at h1
-      have ⟨_, h1⟩ := ex_throw_ite h1
-      obtain ⟨_, hP, h1⟩ := ex_bind_mf h1; cases hP
-      exact ⟨wp.value.toNat, rfl, h1⟩
-    | none =>
-      rw [hf] at h1; dsimp only at h1
-      have ⟨_, h1⟩ := ex_throw_ite_prop h1
-      obtain ⟨_, hP, h1⟩ := ex_bind_mf h1; cases hP
-      exact ⟨alignUp (2 * n) 64, rfl, h1⟩
-  obtain ⟨ps, hPsM, h2⟩ := hPl
+  obtain ⟨ps, hPsM, h2⟩ := vVerifyNeMatmulDmaStrides_opt_jp h1
   dsimp -zeta only [jpPl] at h2
   extract_lets -underBinder +onlyGivenNames jpN at h2
-  have hN : ∃ ns,
-      (match ws.find? (fun x => x.byteAddr == nAddr) with
-       | some wn => ns = wn.value.toNat
-       | none => ns = outerDim * ps) ∧
-      jpN ns = .ok (planeSt, nSt, ext) := by
-    change (match ws.find? (fun x => x.byteAddr == nAddr) with | some _ => _ | none => _) = _ at h2
-    cases hf : ws.find? (fun x => x.byteAddr == nAddr) with
-    | some wn =>
-      rw [hf] at h2; dsimp only at h2
-      have ⟨_, h2⟩ := ex_throw_ite h2
-      obtain ⟨_, hP, h2⟩ := ex_bind_mf h2; cases hP
-      exact ⟨wn.value.toNat, rfl, h2⟩
-    | none =>
-      rw [hf] at h2; dsimp only at h2
-      have ⟨_, h2⟩ := ex_throw_ite_prop h2
-      obtain ⟨_, hP, h2⟩ := ex_bind_mf h2; cases hP
-      exact ⟨outerDim * ps, rfl, h2⟩
-  obtain ⟨ns, hNsM, h3⟩ := hN
+  obtain ⟨ns, hNsM, h3⟩ := vVerifyNeMatmulDmaStrides_opt_jp h2
   dsimp -zeta only [jpN] at h3
   have ⟨_, hP⟩ := ex_throw_ite_prop h3
   cases hP

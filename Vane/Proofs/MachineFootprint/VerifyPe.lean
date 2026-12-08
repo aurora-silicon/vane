@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.MachineFootprint.VerifyPhases
+import Vane.Proofs.ProofHelpers
 import all Vane.Verify
 
 public section
@@ -39,7 +40,7 @@ private theorem srcDims_eq_of_bcast {bcastWord : UInt32} {pfx : String}
     h' = (if bH == 1 then 1 else h) ∧
     w' = (if bW == 1 then 1 else w) := by
   unfold srcDims at hD
-  obtain ⟨fc, fh, fw, hFc, hFh, hFw, hPure⟩ := ex_bind_3 hD
+  obtain ⟨fc, fh, fw, hFc, hFh, hFw, hPure⟩ := ProofHelpers.except_bind_3 hD
   rw [hC] at hFc; cases hFc
   rw [hH] at hFh; cases hFh
   rw [hW] at hFw; cases hFw
@@ -71,22 +72,23 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
       decodeFieldChecked peCommonLayout wPc.value "mode" = .ok peCommonTwoSrcValue) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold verifyPeTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, ⟨⟩, dims, _, _, _, _, hDimsV, hVer⟩ := ex_bind_5 hVer
-  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, ⟨⟩, dims, _, _, _, _, hDimsV, hVer⟩ := ProofHelpers.except_bind_5 hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
   obtain ⟨⟨peMode, k, m⟩, hPeCtrl, hVer⟩ := ex_bind_mf hVer
-  have ⟨_, _, _, hVer⟩ := ex_throw_ite_3 hVer
+  have ⟨_, _, _, hVer⟩ := ProofHelpers.except_ite_throw_3 hVer
   obtain ⟨wPc, wPt, kU, hfPc, hPeMode, hfPt, hKU, hKEq⟩ := vDecodePeCtrl_ok hPeCtrl
   obtain ⟨wPc', hfPc', hPM'⟩ := hModeTwo
   rw [hfPc] at hfPc'; cases hfPc'; rw [hPeMode] at hPM'; cases hPM'
   have hTwo : (peCommonTwoSrcValue == peCommonTwoSrcValue) = true := beq_self_eq_true _
   clear hPeCtrl hfPc hPeMode
   -- Decode `src1Cfg`, `src2Cfg?` (twoSource = true), `resCfg`
-  obtain ⟨wSrc1Cfg, src1Cfg, hS1CfgW, hS1Cfg, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨wSrc1Cfg, src1Cfg, hS1CfgW, hS1Cfg, hVer⟩ := ProofHelpers.except_bind_2 hVer
   have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
   obtain ⟨m1V, hm1V, hS1IsL2⟩ := vDecodeSrcPortCfg_ok hS1Cfg; clear hS1Cfg
   extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer
   simp -zeta only [hTwo, ↓reduceIte] at hVer
-  obtain ⟨wSrc2Cfg, s2Opt, hS2CfgW, hS2Opt, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨wSrc2Cfg, s2Opt, hS2CfgW, hS2Opt, hVer⟩ := ProofHelpers.except_bind_2 hVer
   have hfS2Cfg := myRequireDecodedWrite_ok hS2CfgW; clear hS2CfgW
   obtain ⟨s2Cfg, hS2Cfg, rfl⟩ : ∃ s2,
       vDecodeSrcPortCfg "src2Cfg" wSrc2Cfg.value (task.taskIndex == 0) hpNe hpPe
@@ -97,7 +99,7 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
     | ok s2 => rw [hEq] at hS2Opt; cases hS2Opt; exact ⟨s2, rfl, rfl⟩
   obtain ⟨m2V, hm2V, hS2IsL2⟩ := vDecodeSrcPortCfg_ok hS2Cfg; clear hS2Opt hS2Cfg
   dsimp -zeta only [jpS2Cfg] at hVer; try clear jpS2Cfg
-  obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer⟩ := ProofHelpers.except_bind_2 hVer
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
   obtain ⟨mResV, dirU, hmResV, hDirU, hResIsL2, hDirectEq⟩ := vDecodeResPortCfg_ok hResCfg; clear hResCfg
   -- Decode `hTwoOp`
@@ -106,10 +108,10 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
   have ⟨hc0, hh0, hw0⟩ := decodeDims_pos hDims
   have ⟨hc1c, hh1c, hw1c⟩ := srcDims_cases hD1
   have ⟨hc2c, hh2c, hw2c⟩ := srcDims_cases hD2
-  have hc1p : 0 < c1 := by rcases hc1c with rfl | rfl <;> omega
-  have hh1p : 0 < h1 := by rcases hh1c with rfl | rfl <;> omega
-  have hc2p : 0 < c2 := by rcases hc2c with rfl | rfl <;> omega
-  have hh2p : 0 < h2 := by rcases hh2c with rfl | rfl <;> omega
+  have hc1p : 0 < c1 := hc1c.elim (fun h => h ▸ Nat.zero_lt_one) (fun h => h ▸ hc0)
+  have hh1p : 0 < h1 := hh1c.elim (fun h => h ▸ Nat.zero_lt_one) (fun h => h ▸ hh0)
+  have hc2p : 0 < c2 := hc2c.elim (fun h => h ▸ Nat.zero_lt_one) (fun h => h ▸ hc0)
+  have hh2p : 0 < h2 := hh2c.elim (fun h => h ▸ Nat.zero_lt_one) (fun h => h ▸ hh0)
   have ⟨hsSrc1, _⟩ := decodeSrcMemPort_props hSrc1
   have ⟨hsSrc2, _⟩ := decodeSrcMemPort_props hSrc2
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
@@ -124,7 +126,7 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
     change (match task.writes.find? (fun w => w.byteAddr == regPeBcast) with | some wb => wb.value | none => 0) = wBc.value
     rw [hfBc]
   rw [hBcastEq] at hVer; clear bcastWord hBcastEq hfBc
-  obtain ⟨b1W, b1H, b1C, b2W, b2H, b2C, hB1W, hB1H, hB1C, hB2W, hB2H, hB2C, hVer⟩ := ex_bind_6 hVer
+  obtain ⟨b1W, b1H, b1C, b2W, b2H, b2C, hB1W, hB1H, hB1C, hB2W, hB2H, hB2C, hVer⟩ := ProofHelpers.except_bind_6 hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   dsimp -zeta only at hVer
@@ -148,25 +150,25 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
   clear hSrc1 hSrc2 hDst hfS1Cfg hm1V hfS2Cfg hm2V hmResV
   -- Step 6: resolve `src1DmaTarget?`, `src2DmaTarget?`, `resDmaTarget?`
-  obtain ⟨src1DmaTgt?, src2DmaTgt?, resDmaTgt?, hS1Tgt, hS2Tgt, hResTgt, hVer⟩ := ex_bind_3 hVerBc2; clear hVerBc2
-  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
-  have ⟨hS2TgtL2, hS2TgtDma⟩ := vResolveSrc2Port_match hS2IsL2 hS2Tgt (fun hne => (hS2DmaEx hne).2.2.2)
-  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
+  obtain ⟨src1DmaTgt?, src2DmaTgt?, resDmaTgt?, hS1Tgt, hS2Tgt, hResTgt, hVer⟩ := ProofHelpers.except_bind_3 hVerBc2; clear hVerBc2
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveDmaPort_match (isOutput := false) hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
+  have ⟨hS2TgtL2, hS2TgtDma⟩ := vResolveDmaPort_match (isOutput := false) hS2IsL2 hS2Tgt (fun hne => (hS2DmaEx hne).2.2.2)
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
   clear hS1Tgt hS2Tgt hResTgt
   -- Step 7: skip PE arithmetic block
   extract_lets -underBinder +onlyGivenNames peOpW peBiasW peScaleW peInScaleW jpS7 at hVer
   simp -zeta only [hTwo, ↓reduceIte] at hVer
   have hVer5 : jpS7 () = Except.ok fp := by
     cases hOp : peOpW with
-    | some _ => simp -zeta only [hOp] at hVer; exact (ex_throw_ite_2 hVer).2.2
+    | some _ => simp -zeta only [hOp] at hVer; exact (ProofHelpers.except_ite_throw_2 hVer).2.2
     | none => simp -zeta only [hOp] at hVer; simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer
   dsimp -zeta only [jpS7] at hVer5; clear hVer; try clear peOpW peBiasW peScaleW peInScaleW jpS7
   -- Step 8: L2 accesses (`src1`, `src2`, `res`)
-  obtain ⟨src1L2Acc, src2L2Acc, hL2S1, hL2S2, hVer⟩ := ex_bind_2 hVer5; clear hVer5
+  obtain ⟨src1L2Acc, src2L2Acc, hL2S1, hL2S2, hVer⟩ := ProofHelpers.except_bind_2 hVer5; clear hVer5
   have ⟨_, hVer⟩ := ex_throw_ite hVer -- [DL] rule
-  obtain ⟨resL2Acc, ⟨⟩, hL2Res, _, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨resL2Acc, ⟨⟩, hL2Res, _, hVer⟩ := ProofHelpers.except_bind_2 hVer
   -- Step 9..10: DMA accesses (`src1Dma`, `src2Dma`, `resDma`) & tail checks
-  obtain ⟨⟨d1, sy1⟩, ⟨d2, sy2⟩, d3, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, hD3, _, _, _, hPureFp⟩ := ex_bind_6 hVer
+  obtain ⟨⟨d1, sy1⟩, ⟨d2, sy2⟩, d3, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, hD3, _, _, _, hPureFp⟩ := ProofHelpers.except_bind_6 hVer
   cases hPureFp
   have hL2_1 := vVerifySrcL2Port_mem_cov (hOk := hL2S1) (opT := .s1 t) hS1IsL2 (fun _ _ => trivial) (fun _ _ => trivial)
     hS1L2Ex (fun hne => (hS1DmaEx hne).2.1) (decodeSrcStage_props hSS1).1
@@ -186,17 +188,13 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
       rw [hKEq]
       exact decodeResStage_l2_pe_dir_bounds hfResCfg hDirU hfB hfPt hKU hDS hDir1 r hr)
     (fun wB wR hfB hfR hDirNe1 r hr => decodeResStage_l2_nondir_bounds hfResCfg hDirU hfB hDS hDirNe1 r wR hr hfR)
-  have ⟨_, hD1Cov⟩ := vAppendSrc1Dma3D_ok (t := t)
+  have ⟨_, hD1Cov⟩ := vAppendSrcDma3D_ok false (t := t)
     (c := if b1C == 1 then 1 else dims.cin) (h := if b1H == 1 then 1 else dims.hin) (w := if b1W == 1 then 1 else dims.win)
-    (fun h => (hS1L2Ex h).1)
-    (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
-    (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+    hS1IsL2 (fun h => (hS1L2Ex h).1) hS1TgtL2 hS1TgtDma
     (fun h => (hS1DmaEx h).2.2.1) hsSrc1 hc1p hh1p (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hD1
-  have ⟨hD12, hD2Cov⟩ := vAppendSrc2Dma3D_ok (t := t)
+  have ⟨hD12, hD2Cov⟩ := vAppendSrcDma3D_ok true (t := t)
     (c := if b2C == 1 then 1 else dims.cin) (h := if b2H == 1 then 1 else dims.hin) (w := if b2W == 1 then 1 else dims.win)
-    (fun h => (hS2L2Ex h).1)
-    (fun h => hS2TgtL2 (hS2IsL2.trans (beq_iff_eq.mpr h)))
-    (fun h => hS2TgtDma (hS2IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+    hS2IsL2 (fun h => (hS2L2Ex h).1) hS2TgtL2 hS2TgtDma
     (fun h => (hS2DmaEx h).2.2.1) hsSrc2 hc2p hh2p (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hD2
   have ⟨hD23, hD3Cov⟩ := vAppendResDma3D_ok (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
     hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma
@@ -229,15 +227,16 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
       (peMode == peCommonTwoSrcValue) = false) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold verifyPeTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, ⟨⟩, dims, _, _, _, _, hDimsV, hVer⟩ := ex_bind_5 hVer
-  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, ⟨⟩, dims, _, _, _, _, hDimsV, hVer⟩ := ProofHelpers.except_bind_5 hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
   obtain ⟨⟨peMode, k, m⟩, hPeCtrl, hVer⟩ := ex_bind_mf hVer
-  have ⟨_, _, _, hVer⟩ := ex_throw_ite_3 hVer
+  have ⟨_, _, _, hVer⟩ := ProofHelpers.except_ite_throw_3 hVer
   obtain ⟨wPc, wPt, kU, hfPc, hPeMode, hfPt, hKU, hKEq⟩ := vDecodePeCtrl_ok hPeCtrl
   obtain ⟨wPc', pm', hfPc', hPM', hTwo⟩ := hModeNotTwo
   rw [hfPc] at hfPc'; cases hfPc'; rw [hPeMode] at hPM'; cases hPM'
   clear hPeCtrl hfPc hPeMode
-  obtain ⟨wSrc1Cfg, src1Cfg, hS1CfgW, hS1Cfg, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨wSrc1Cfg, src1Cfg, hS1CfgW, hS1Cfg, hVer⟩ := ProofHelpers.except_bind_2 hVer
   have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
   obtain ⟨m1V, hm1V, hS1IsL2⟩ := vDecodeSrcPortCfg_ok hS1Cfg; clear hS1Cfg
   extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer
@@ -245,7 +244,7 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
   obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
   dsimp -zeta only [jpS2Cfg] at hVer; try clear jpS2Cfg
-  obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer⟩ := ProofHelpers.except_bind_2 hVer
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
   obtain ⟨mResV, dirU, hmResV, hDirU, hResIsL2, hDirectEq⟩ := vDecodeResPortCfg_ok hResCfg; clear hResCfg
   obtain ⟨_, c, h, w, th, src, dst, srcStage?, dstStage?, hDims, hTh, hSrc, hDst, hSS, hDS, rfl⟩ :=
@@ -272,24 +271,24 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   obtain ⟨_, hP, hVerBc⟩ := ex_bind_mf hVerBc; cases hP
   dsimp -zeta only [jpBcast] at hVerBc; try clear jpBcast
   -- Step 6: resolve `src1DmaTarget?`, `src2DmaTarget?` (none), `resDmaTarget?`
-  obtain ⟨src1DmaTgt?, _, resDmaTgt?, hS1Tgt, hS2P, hResTgt, hVer⟩ := ex_bind_3 hVerBc; clear hVerBc
+  obtain ⟨src1DmaTgt?, _, resDmaTgt?, hS1Tgt, hS2P, hResTgt, hVer⟩ := ProofHelpers.except_bind_3 hVerBc; clear hVerBc
   cases hS2P
-  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
-  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveDmaPort_match (isOutput := false) hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
   clear hS1Tgt hResTgt
   -- Step 7: skip PE arithmetic block
   extract_lets -underBinder +onlyGivenNames peOpW peBiasW peScaleW peInScaleW jpS7 at hVer
   simp -zeta only [hTwo, Bool.false_eq_true, ↓reduceIte] at hVer
   have hVer4 : jpS7 () = Except.ok fp := by
     cases hOp : peOpW with
-    | some _ => simp -zeta only [hOp] at hVer; exact (ex_throw_ite_2 hVer).2.2
+    | some _ => simp -zeta only [hOp] at hVer; exact (ProofHelpers.except_ite_throw_2 hVer).2.2
     | none => simp -zeta only [hOp] at hVer; exact (ex_throw_ite hVer).2
   dsimp -zeta only [jpS7] at hVer4; clear hVer; try clear peBiasW peScaleW peInScaleW jpS7
   -- Step 8: L2 accesses (`src1`, `res`) & Step 9..10: DMA accesses
   obtain ⟨src1L2Acc, hL2S1, hVer⟩ := ex_bind_mf hVer4; clear hVer4
   have ⟨_, hVer⟩ := ex_throw_ite hVer -- [DL] rule
-  obtain ⟨resL2Acc, ⟨⟩, hL2Res, _, hVer⟩ := ex_bind_2 hVer
-  obtain ⟨⟨d1, sy1⟩, ⟨_, _⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2P, hD2, _, _, _, hPureFp⟩ := ex_bind_6 hVer
+  obtain ⟨resL2Acc, ⟨⟩, hL2Res, _, hVer⟩ := ProofHelpers.except_bind_2 hVer
+  obtain ⟨⟨d1, sy1⟩, ⟨_, _⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2P, hD2, _, _, _, hPureFp⟩ := ProofHelpers.except_bind_6 hVer
   cases hD2P; cases hPureFp
   have hL2_1 := vVerifySrcL2Port_mem_cov (hOk := hL2S1) (opT := .s1 t) hS1IsL2 (fun _ _ => trivial) (fun _ _ => trivial)
     hS1L2Ex (fun hne => (hS1DmaEx hne).2.1) (decodeSrcStage_props hSS).1
@@ -303,10 +302,8 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
       rw [hKEq]
       exact decodeResStage_l2_pe_dir_bounds hfResCfg hDirU hfB hfPt hKU hDS hDir1 r hr)
     (fun wB wR hfB hfR hDirNe1 r hr => decodeResStage_l2_nondir_bounds hfResCfg hDirU hfB hDS hDirNe1 r wR hr hfR)
-  have ⟨_, hD1Cov⟩ := vAppendSrc1Dma3D_ok (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
-    (fun h => (hS1L2Ex h).1)
-    (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
-    (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+  have ⟨_, hD1Cov⟩ := vAppendSrcDma3D_ok false (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
+    hS1IsL2 (fun h => (hS1L2Ex h).1) hS1TgtL2 hS1TgtDma
     (fun h => (hS1DmaEx h).2.2.1) hsSrc hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hD1
   have ⟨hD12, hD2Cov⟩ := vAppendResDma3D_ok (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
     hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma
@@ -337,7 +334,7 @@ theorem verifyPeTaskMulti_footprint
           else if w.value == peOpSquareValue then decodeOneSrcOp info task.writes knownRegs false (peF16Unary .square)
           else unsupported s!"peOp {toHex w.value.toNat}") = .ok op) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
-  obtain ⟨pcV, peMode, hPcReg, hPeMode, hPe⟩ := ex_bind_2 hPe
+  obtain ⟨pcV, peMode, hPcReg, hPeMode, hPe⟩ := ProofHelpers.except_bind_2 hPe
   obtain ⟨wPc, hfPc, rfl⟩ := reg_eq_find hPcReg
   cases hTwo : (peMode == peCommonTwoSrcValue) with
   | true =>
@@ -352,7 +349,7 @@ theorem verifyPeTaskMulti_footprint
       · cases hpo : task.writes.find? (fun w => w.byteAddr == regPeOp) with
         | none =>
           simp only [hpo] at hPe
-          obtain ⟨inS, bi, sc, _, _, _, hPe⟩ := ex_bind_3 hPe
+          obtain ⟨inS, bi, sc, _, _, _, hPe⟩ := ProofHelpers.except_bind_3 hPe
           have ⟨_, hPe⟩ := ex_ite_err hPe
           exact ⟨chainRegs, peF16Chain inS bi sc, hPe⟩
         | some w =>

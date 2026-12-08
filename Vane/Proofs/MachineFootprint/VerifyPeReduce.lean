@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.MachineFootprint.VerifyPeReduceExtract
+import Vane.Proofs.ProofHelpers
 import all Vane.Verify
 
 public section
@@ -39,17 +40,17 @@ theorem verifyPeReduceTaskMulti_footprint
     hDims, hTh, hSrc, hDst, hSSL2, hSSSome, hDSL2, hDSSome, rfl⟩ :=
     decodePeReduceOp_extract hRed
   unfold verifyPeReduceTaskMulti at hVer
-  obtain ⟨⟨vTaskId, _, h7, _⟩, ⟨⟩, ⟨⟩, dims, _, _, _, hDimsV, hVer⟩ := ex_bind_4 hVer
-  obtain ⟨wDin, wBatchN, wDout, dinU, batchNU, _, hDinW, hBatchNW, _, hDinU, hBatchNU, _, hVer⟩ := ex_bind_6 hVer
+  obtain ⟨⟨vTaskId, _, h7, _⟩, ⟨⟩, ⟨⟩, dims, _, _, _, hDimsV, hVer⟩ := ProofHelpers.except_bind_4 hVer
+  obtain ⟨wDin, wBatchN, wDout, dinU, batchNU, _, hDinW, hBatchNW, _, hDinU, hBatchNU, _, hVer⟩ := ProofHelpers.except_bind_6 hVer
   have hfDin := myRequireDecodedWrite_ok hDinW
   have hfBatchN := myRequireDecodedWrite_ok hBatchNW
   clear hDinW hBatchNW
-  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+  have ⟨_, _, hVer⟩ := ProofHelpers.except_ite_throw_2 hVer
   obtain ⟨⟨_, k, m⟩, hPeCtrl, hVer⟩ := ex_bind_mf hVer
   have ⟨_, _, _, _, hVer⟩ := ex_throw_ite_4 hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   dsimp -zeta only at hVer
-  obtain ⟨wPeOp, ⟨⟩, _, _, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨wPeOp, ⟨⟩, _, _, hVer⟩ := ProofHelpers.except_bind_2 hVer
   extract_lets -underBinder +onlyGivenNames legalOp jpLeg at hVer
   have hVerL : jpLeg () = Except.ok fp := (ex_throw_ite hVer).2
   dsimp -zeta only [jpLeg] at hVerL; clear hVer legalOp; try clear jpLeg
@@ -74,13 +75,13 @@ theorem verifyPeReduceTaskMulti_footprint
   extract_lets -underBinder +onlyGivenNames jpEps at hVerCmp
   have hVerEps : jpEps () = Except.ok fp := by
     split at hVerCmp
-    · exact (ex_throw_ite_2 hVerCmp).2.2
+    · exact (ProofHelpers.except_ite_throw_2 hVerCmp).2.2
     · exact hVerCmp
   dsimp -zeta only [jpEps] at hVerEps; clear hVerCmp; try clear jpEps
   extract_lets -underBinder +onlyGivenNames jpScl at hVerEps
   have hVerScl : jpScl () = Except.ok fp := by
     split at hVerEps
-    · exact (ex_throw_ite_2 hVerEps).2.2
+    · exact (ProofHelpers.except_ite_throw_2 hVerEps).2.2
     · exact hVerEps
   dsimp -zeta only [jpScl] at hVerScl; clear hVerEps; try clear jpScl
   obtain ⟨⟨src1Cfg, resIsL2, direct⟩, hPorts, hVer1⟩ := ex_bind_mf hVerScl; clear hVerScl
@@ -98,7 +99,7 @@ theorem verifyPeReduceTaskMulti_footprint
   rw [hfDin] at hfD'; cases hfD'; rw [hDinU] at hDin'; cases hDin'
   rw [hfBatchN] at hfN'; cases hfN'; rw [hBatchNU] at hBatchN'; cases hBatchN'
   rw [hfTh] at hfT'; cases hfT'; rw [hThU] at hThU'; cases hThU'
-  rw [← hdW, ← hdH, ← hdC, ← hdTh] at *
+  rw [← hdW] at hSrc ⊢; rw [← hdH] at hSrc ⊢; rw [← hdC] at hSrc hDst ⊢; rw [← hdTh] at hSSSome
   obtain ⟨wSrc1Cfg, m1V, wResCfg, mResV, _, hfS1Cfg, hm1V, hS1IsL2, hfResCfg, hmResV, _, hResIsL2, _⟩ :=
     vDecodeStdPortCfgs_ok hPorts
   obtain ⟨cfgW1', m1', hfC1', hm1', hS1L2Ex, hS1DmaEx⟩ := decodePeRedSrcPort_extract hSrc
@@ -110,11 +111,11 @@ theorem verifyPeReduceTaskMulti_footprint
   -- Resolve `src1DmaTarget?` and `resDmaTarget?`
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer1
   obtain ⟨src1DmaTgt?, hS1Tgt, hVer2⟩ := ex_bind_mf hVer1; clear hVer1
-  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2.2.2.2.2.2.2.2.2)
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveDmaPort_match (isOutput := false) hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2.2.2.2.2.2.2.2.2)
   clear hS1Tgt
   have ⟨_, hVer2⟩ := ex_throw_ite hVer2
   obtain ⟨resDmaTgt?, hResTgt, hVer3⟩ := ex_bind_mf hVer2; clear hVer2
-  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2.2.2.2.2)
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2.2.2.2.2)
   clear hResTgt
   -- L2 accesses (`src1`, `res`)
   extract_lets -underBinder +onlyGivenNames l2Accs0 at hVer3
@@ -135,7 +136,7 @@ theorem verifyPeReduceTaskMulti_footprint
       simp -zeta only [hL2, ↓reduceIte] at hVer3
       obtain ⟨hTgtL2, hIsL2, wB', hfB', hB, hC1, hC0, hH1, hH0, hD1, hD0, hN1, hN0⟩ := hS1L2Ex (beq_iff_eq.mp hL2)
       rw [hfS1B] at hfB'; cases hfB'
-      obtain ⟨strC, strH, strD, strN, hSC, hSH, hSD, hSN, hVer3⟩ := ex_bind_4 hVer3
+      obtain ⟨strC, strH, strD, strN, hSC, hSH, hSD, hSN, hVer3⟩ := ProofHelpers.except_bind_4 hVer3
       have hEqC := vCheckExtentAxisStride_eq hC1 hC0 hSC
       have hEqH := vCheckExtentAxisStride_eq hH1 hH0 hSH
       have hEqD := vCheckExtentAxisStride_eq hD1 hD0 hSD
@@ -147,7 +148,7 @@ theorem verifyPeReduceTaskMulti_footprint
       · intro r hr; rw [hSSL2 hTgtL2] at hr; cases hr
     | false =>
       simp -zeta only [hL2, Bool.false_eq_true, ↓reduceIte] at hVer3
-      obtain ⟨_, wSrc1Row, _, _, _, hS1RW, _, _, hVer3⟩ := ex_bind_4 hVer3
+      obtain ⟨_, wSrc1Row, _, _, _, hS1RW, _, _, hVer3⟩ := ProofHelpers.except_bind_4 hVer3
       have hfS1R := myRequireDecodedWrite_ok hS1RW
       have ⟨_, hRowEq, _, _, hVer3⟩ := ex_throw_ite_4 hVer3
       have hRowVal : wSrc1Row.value.toNat =
@@ -233,7 +234,7 @@ theorem verifyPeReduceTaskMulti_footprint
         obtain ⟨⟨_, _, resId, _, _, _⟩, hHdr, hVer5a⟩ := ex_bind_mf hVer5
         have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifySrcDmaHeader_ok hHdr)
         have ⟨_, hVer5b⟩ := ex_throw_ite hVer5a
-        obtain ⟨dH, dC, dD, dN, hDH', hDC', hDD', hDN', hVer5c⟩ := ex_bind_4 hVer5b
+        obtain ⟨dH, dC, dD, dN, hDH', hDC', hDD', hDN', hVer5c⟩ := ProofHelpers.except_bind_4 hVer5b
         have ⟨_, hVer5f⟩ := ex_throw_ite_prop hVer5c
         have hEqH := vCheckExtentAxisStride_eq hH1 hH0 hDH'
         have hEqC := vCheckExtentAxisStride_eq hC1 hC0 hDC'
@@ -243,18 +244,11 @@ theorem verifyPeReduceTaskMulti_footprint
             (dims.hin - 1) * dH + (dims.cin - 1) * dC + (dinU.toNat - 1) * dD +
               (batchNU.toNat - 1) * dN + alignUp (2 * dims.win) 64 := by
           rw [PeRedSrcPort.extent, hIsL2F, hEqH, hEqC, hEqD, hEqN]; rfl
-        cases tgt with
-        | surface s =>
-          refine ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl, by dsimp only; rw [hB1]; exact Nat.le_refl _,
-            by dsimp only; rw [hB1, hExtEq]; exact Nat.le_refl _⟩, hVer5f⟩
-          dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
-        | scratch sc =>
-          refine ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl,
-            by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl,
-            by dsimp only; rw [hB1]; exact Nat.le_refl _,
-            by dsimp only; rw [hB1, hExtEq]; exact Nat.le_refl _⟩, hVer5f⟩
-        | kernel _ => exact False.elim hTgtMatch
-        | configZero => exact False.elim hTgtMatch
+        have hMemRes : MemTargetRes info (mySurfRes info) src.target resId :=
+          hResId ▸ dmaBarTarget_res_witness (isOutput := false) hResT hTgtMatch
+        exact ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl, hMemRes, rfl,
+          by dsimp only; rw [hB1]; exact Nat.le_refl _,
+          by dsimp only; rw [hB1, hExtEq]; exact Nat.le_refl _⟩, hVer5f⟩
   obtain ⟨d1, _, hD1Cov, hVer6⟩ := hStepD1
   dsimp -zeta only [jpD1] at hVer6; clear hVer5; try clear dramAccs0 sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx jpD1
   extract_lets -underBinder +onlyGivenNames jpD2 at hVer6
@@ -283,27 +277,20 @@ theorem verifyPeReduceTaskMulti_footprint
         obtain ⟨⟨resId, _, _, _⟩, hHdr, hVer6⟩ := ex_bind_mf hVer6
         have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifyResDmaHeader_ok hHdr)
         have ⟨_, hVer6⟩ := ex_throw_ite hVer6
-        obtain ⟨⟨⟩, outC, outN, _, hOutC, hOutN, hVer6⟩ := ex_bind_3 hVer6
+        obtain ⟨⟨⟩, outC, outN, _, hOutC, hOutN, hVer6⟩ := ProofHelpers.except_bind_3 hVer6
         have ⟨_, hVer6⟩ := ex_throw_ite hVer6
         have ⟨_, hVer6f⟩ := ex_throw_ite_prop hVer6
         have hEqC := vCheckExtentAxisStride_eq hC1 hC0 hOutC
         have hEqN := vCheckExtentAxisStride_eq hN1 hN0 hOutN
         have hExtEq : dst.extent batchNU.toNat dims.cin = (dims.cin - 1) * outC + (batchNU.toNat - 1) * outN + 64 := by
           rw [PeRedDstPort.extent, hIsL2F, hEqC, hEqN]; rfl
-        cases tgt with
-        | surface s =>
-          refine ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl,
-            by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hExtEq]; exact Nat.le_refl _⟩, hVer6f⟩
-          dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
-        | scratch sc =>
-          refine ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl,
-            by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl,
-            by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hExtEq]; exact Nat.le_refl _⟩, hVer6f⟩
-        | kernel _ => exact False.elim hTgtMatch
-        | configZero => exact False.elim hTgtMatch
+        have hMemRes : MemTargetRes info (mySurfRes info) dst.target resId :=
+          hResId ▸ dmaBarTarget_res_witness (isOutput := true) hResT hTgtMatch
+        exact ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl, hMemRes, rfl,
+          by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hExtEq]; exact Nat.le_refl _⟩, hVer6f⟩
   obtain ⟨d2, hD12, hD2Cov, hVer7⟩ := hStepD2
   dsimp -zeta only [jpD2] at hVer7; clear hVer6; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
-  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, _, _, _, hPureFp⟩ := ex_bind_3 hVer7
+  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, _, _, _, hPureFp⟩ := ProofHelpers.except_bind_3 hVer7
   cases hPureFp
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq; exact ⟨a, hL2_12 _ ha, ht, Or.inl rfl, hlo, hhi⟩
