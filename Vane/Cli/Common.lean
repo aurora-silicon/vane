@@ -50,9 +50,9 @@ public def usage : String :=
   "                      --h <H> --w <W> --c <C> --axes <w|h|c|hw|cw|ch|chw> [--eps F] --out-dir <dir>\n" ++
   "  vane compile-view --target <h16|h17> --op <transpose|slice|concat|split|reshape> [op flags] --out-dir <dir>\n" ++
   "  vane compile-matmul --target <h16|h17> [--b <B>] --m <M> --k <K> --n <N> [--transpose-a] [--transpose-b] [--scale <F>] --out-dir <dir>\n" ++
-  "  vane compile-graph --spec <graph.json> [--strip-height <off|auto|N>] [--strict-verified] [--allow-w-strip] [--dump-ir[=ane|machine|all]] --out-dir <dir>\n" ++
+  "  vane compile-graph --spec <graph.json> [--strip-height <off|auto|N>] [--partition <off|auto|N>] [--strict-verified] [--allow-w-strip] [--dump-ir[=ane|machine|all]] --out-dir <dir>\n" ++
   "  vane compile-onnx --target <h16|h17> --model <path> [--safetensors <path>] [--input-shape NAME=C,H,W]...\n" ++
-  "                    [--placement auto|l2|dram] [--strip-height <off|auto|N>] [--no-fuse]\n" ++
+  "                    [--placement auto|l2|dram] [--strip-height <off|auto|N>] [--partition <off|auto|N>] [--no-fuse]\n" ++
   "                    [--allow-view-ops=true|false] [--quantize <int8|int4|pal4|pal2>] [--strict-verified] [--allow-w-strip]\n" ++
   "                    [--dump-ir[=high|core|ane|machine|all]] --out-dir <dir>\n" ++
   "  (All compilation commands unconditionally run the formally verified translation-validation pipeline;\n" ++

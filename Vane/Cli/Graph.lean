@@ -2,6 +2,7 @@ module
 
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
+import Vane.Backend.Partition
 import Vane.Cli.Common
 import Vane.Frontend.Lower
 import Vane.IR.Passes.Quantize
@@ -18,6 +19,7 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
+open Vane.Backend.Partition
 open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
@@ -224,10 +226,40 @@ private def renderGraphManifestJson (compiled : CompiledGraph) : String :=
   "  ]\n" ++
   "}\n"
 
+private def writeCompiledStageDir (dir : System.FilePath) (compiled : CompiledGraph) : IO Unit := do
+  let manifest := renderGraphManifestJson compiled
+  IO.FS.createDirAll dir
+  IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
+  IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
+  IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
+  IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
+  IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
+  IO.FS.writeFile (dir / "manifest.json") manifest
+
+private def writePartitionedOutput (dirStr : String) (part : PartitionedProgram) :
+    IO (Except String (Nat × String)) := do
+  let dir := System.FilePath.mk dirStr
+  let mut totalHwx : Nat := 0
+  let mut taskCounts : Array Nat := Array.mkEmpty part.stages.size
+  try
+    IO.FS.createDirAll dir
+    for st in part.stages do
+      let stCompiled := compiledMachineToGraph st.compiled (some st.aneProgram)
+      writeCompiledStageDir (dir / st.name) stCompiled
+      totalHwx := totalHwx + stCompiled.hwx.size
+      taskCounts := taskCounts.push stCompiled.taskCount
+    let chainPath := dir / "chain.json"
+    IO.FS.writeFile chainPath (renderChainManifestJson part)
+    let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
+    return .ok (totalHwx, tasksStr)
+  catch e =>
+    return .error s!"failed to write partitioned outputs to '{dirStr}': {e}"
+
 public def cmdCompileGraph (args : List String) : IO UInt32 := do
   let mut specPath : Option String := none
   let mut outDir : Option String := none
   let mut stripFlag : Option StripMode := none
+  let mut partitionMode : PartitionMode := .off
   let mut allowWStrip : Bool := false
   let mut dumpIrMode : Option String := none
   let mut rest := args
@@ -247,6 +279,13 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         match StripMode.parse? v with
         | some m => stripFlag := some m; rest := tl'
         | none => IO.eprintln s!"error: invalid --strip-height '{v}' (expected off, auto, or positive integer)"; return 1
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--partition" :: tl =>
+      match requireArgValue "--partition" tl with
+      | .ok (v, tl') =>
+        match PartitionMode.parse? v with
+        | some m => partitionMode := m; rest := tl'
+        | none => IO.eprintln s!"error: invalid --partition '{v}' (expected off, auto, or positive integer)"; return 1
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--strict-verified" :: tl =>
       -- Accepted as a backwards-compatible no-op: all compilation paths are unconditionally verified.
@@ -268,6 +307,11 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           dumpIrMode := some val; rest := rest.tail
         else
           IO.eprintln s!"error: invalid --dump-ir '{val}' (expected ane, machine, or all)"; return 1
+      else if flag.startsWith "--partition=" then
+        let val := (flag.drop 12).toString
+        match PartitionMode.parse? val with
+        | some m => partitionMode := m; rest := rest.tail
+        | none => IO.eprintln s!"error: invalid --partition '{val}' (expected off, auto, or positive integer)"; return 1
       else
         IO.eprintln s!"error: unknown argument '{flag}' for compile-graph"
         IO.eprintln usage
@@ -832,44 +876,95 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
     allowWStrip := allowWStrip
   }
 
-  let compiled ← match compileGraph graphSpec with
-    | .ok c => pure c
+  if partitionMode == .off then
+    let compiled ← match compileGraph graphSpec with
+      | .ok c => pure c
+      | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
+
+    if let some mode := dumpIrMode then
+      if mode == "ane" || mode == "all" then
+        if let some ane := compiled.aneProgram then
+          IO.println "=== AneIR (L2) ==="
+          IO.println ane.dumpAne
+      if mode == "machine" || mode == "all" then
+        if let some mp := compiled.machineProgram then
+          IO.println "=== MachineIR (L3) ==="
+          IO.println mp.pretty
+
+    try
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+    catch e =>
+      IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
+      return 1
+
+    let stripInfo :=
+      if compiled.stripCount > 1 || compiled.stripHeight > 0 then
+        s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
+      else ""
+    IO.println (
+      s!"compiled {target.name} graph ({compiled.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
+      s!"to {dirStr}: hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+    )
+    return 0
+
+  let aneProg ← match graphSpecToAne graphSpec with
+    | .ok a => pure a
     | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
 
-  if let some mode := dumpIrMode then
-    if mode == "ane" || mode == "all" then
-      if let some ane := compiled.aneProgram then
-        IO.println "=== AneIR (L2) ==="
-        IO.println ane.dumpAne
-    if mode == "machine" || mode == "all" then
-      if let some mp := compiled.machineProgram then
-        IO.println "=== MachineIR (L3) ==="
-        IO.println mp.pretty
+  let part ← match compilePartitionedAneProgram aneProg partitionMode stripMode allowWStrip with
+    | .ok p => pure p
+    | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
 
-  let manifest := renderGraphManifestJson compiled
-  let dir := System.FilePath.mk dirStr
-  try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
-  catch e =>
-    IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
-    return 1
+  if h1 : part.stages.size = 1 then
+    have h0 : 0 < part.stages.size := by omega
+    let st := part.stages[0]
+    let compiled := compiledMachineToGraph st.compiled (some st.aneProgram)
+    if let some mode := dumpIrMode then
+      if mode == "ane" || mode == "all" then
+        if let some ane := compiled.aneProgram then
+          IO.println "=== AneIR (L2) ==="
+          IO.println ane.dumpAne
+      if mode == "machine" || mode == "all" then
+        if let some mp := compiled.machineProgram then
+          IO.println "=== MachineIR (L3) ==="
+          IO.println mp.pretty
 
-  let stripInfo :=
-    if compiled.stripCount > 1 || compiled.stripHeight > 0 then
-      s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
-    else ""
-  IO.println (
-    s!"compiled {target.name} graph ({compiled.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
-    s!"to {dirStr}: hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
-    s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
-  )
-  return 0
+    try
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+    catch e =>
+      IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
+      return 1
+
+    let stripInfo :=
+      if compiled.stripCount > 1 || compiled.stripHeight > 0 then
+        s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
+      else ""
+    IO.println (
+      s!"compiled {target.name} graph ({compiled.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
+      s!"to {dirStr}: hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+    )
+    return 0
+  else
+    if let some mode := dumpIrMode then
+      for st in part.stages do
+        if mode == "ane" || mode == "all" then
+          IO.println s!"=== {st.name} AneIR (L2) ==="
+          IO.println st.aneProgram.dumpAne
+        if mode == "machine" || mode == "all" then
+          IO.println s!"=== {st.name} MachineIR (L3) ==="
+          IO.println st.compiled.machine.pretty
+
+    match ← writePartitionedOutput dirStr part with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, tasksStr) =>
+      let chainPath := System.FilePath.mk dirStr / "chain.json"
+      IO.println (
+        s!"compiled {target.name} partitioned graph (mode={partitionMode.name}, {part.stages.size} stages, " ++
+        s!"tasks={tasksStr}, total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
+      )
+      return 0
 
 public def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let mut targetStr : Option String := none
@@ -878,6 +973,7 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let mut inputShapes : Array (String × TensorDims) := #[]
   let mut placement : EdgePlacementMode := .auto
   let mut stripMode : StripMode := .off
+  let mut partitionMode : PartitionMode := .off
   let mut noFuse : Bool := false
   let mut allowViewOps : Bool := true
   let mut quantizeFmt : Option QuantFormat := none
@@ -920,6 +1016,13 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         match StripMode.parse? v with
         | some m => stripMode := m; rest := tl'
         | none => IO.eprintln s!"error: invalid --strip-height '{v}' (expected off, auto, or positive integer)"; return 1
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--partition" :: tl =>
+      match requireArgValue "--partition" tl with
+      | .ok (v, tl') =>
+        match PartitionMode.parse? v with
+        | some m => partitionMode := m; rest := tl'
+        | none => IO.eprintln s!"error: invalid --partition '{v}' (expected off, auto, or positive integer)"; return 1
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--no-fuse" :: tl =>
       noFuse := true; rest := tl
@@ -983,6 +1086,11 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         match Vane.IR.parsePTQFormat? val with
         | some fmt => quantizeFmt := some fmt; rest := rest.tail
         | none => IO.eprintln s!"error: invalid --quantize '{val}' (expected int8, int4, pal4, or pal2)"; return 1
+      else if flag.startsWith "--partition=" then
+        let val := (flag.drop 12).toString
+        match PartitionMode.parse? val with
+        | some m => partitionMode := m; rest := rest.tail
+        | none => IO.eprintln s!"error: invalid --partition '{val}' (expected off, auto, or positive integer)"; return 1
       else
         IO.eprintln s!"error: unknown argument '{flag}' for compile-onnx"
         IO.eprintln usage
@@ -1009,22 +1117,67 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     | .ok m => pure m
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let co ← match compileOnnx model {
-      target := target
-      placement := placement
-      stripMode := stripMode
-      inputShapes := inputShapes
-      safeTensors := sf?
-      noFuse := noFuse
-      allowViewOps := allowViewOps
-      quantize := quantizeFmt
-      allowWStrip := allowWStrip
-    } with
+  let lowerOpts : LowerOptions := {
+    target := target
+    placement := placement
+    stripMode := stripMode
+    inputShapes := inputShapes
+    safeTensors := sf?
+    noFuse := noFuse
+    allowViewOps := allowViewOps
+    quantize := quantizeFmt
+    allowWStrip := allowWStrip
+  }
+
+  if partitionMode == .off then
+    let co ← match compileOnnx model lowerOpts with
+      | .ok r => pure r
+      | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+
+    let lowered := co.lowered
+    let compiled := co.compiled
+    if let some mode := dumpIrMode then
+      if mode == "high" || mode == "both" || mode == "all" then
+        IO.println "=== TensorIR (HighOp) ==="
+        IO.println (Vane.IR.SSAGraph.dumpHigh lowered.highGraph)
+      if mode == "core" || mode == "both" || mode == "all" then
+        IO.println "=== TensorIR (CoreOp) ==="
+        IO.println (Vane.IR.SSAGraph.dumpCore lowered.coreGraph)
+      if mode == "ane" || mode == "all" then
+        IO.println "=== AneIR (L2) ==="
+        IO.println co.aneProgram.dumpAne
+      if mode == "machine" || mode == "all" then
+        IO.println "=== MachineIR (L3) ==="
+        IO.println co.machineProgram.pretty
+
+    for w in lowered.summary.warnings do
+      IO.eprintln w
+
+    try
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+    catch e =>
+      IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
+      return 1
+
+    let sm := lowered.summary
+    let outS := sm.outputShape
+    let multiOutNote := if sm.outputs.size > 1 then s!", outputs={sm.outputs.size}" else ""
+    IO.println (
+      s!"compiled {target.name} onnx ({compiled.taskCount} tasks, nodes={sm.nodeCount}, " ++
+      s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
+      s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
+      s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+    )
+    return 0
+
+  let lowered ← match lowerOnnx model lowerOpts with
     | .ok r => pure r
     | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
 
-  let lowered := co.lowered
-  let compiled := co.compiled
+  let part ← match compilePartitionedAneProgram lowered.aneProgram partitionMode stripMode allowWStrip with
+    | .ok p => pure p
+    | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
 
   if let some mode := dumpIrMode then
     if mode == "high" || mode == "both" || mode == "all" then
@@ -1033,40 +1186,59 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     if mode == "core" || mode == "both" || mode == "all" then
       IO.println "=== TensorIR (CoreOp) ==="
       IO.println (Vane.IR.SSAGraph.dumpCore lowered.coreGraph)
-    if mode == "ane" || mode == "all" then
-      IO.println "=== AneIR (L2) ==="
-      IO.println co.aneProgram.dumpAne
-    if mode == "machine" || mode == "all" then
-      IO.println "=== MachineIR (L3) ==="
-      IO.println co.machineProgram.pretty
 
   for w in lowered.summary.warnings do
     IO.eprintln w
 
-  let manifest := renderGraphManifestJson compiled
-  let dir := System.FilePath.mk dirStr
-  try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
-  catch e =>
-    IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
-    return 1
-
   let sm := lowered.summary
   let outS := sm.outputShape
   let multiOutNote := if sm.outputs.size > 1 then s!", outputs={sm.outputs.size}" else ""
-  IO.println (
-    s!"compiled {target.name} onnx ({compiled.taskCount} tasks, nodes={sm.nodeCount}, " ++
-    s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
-    s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
-    s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
-  )
-  return 0
+
+  if h1 : part.stages.size = 1 then
+    have h0 : 0 < part.stages.size := by omega
+    let st := part.stages[0]
+    let compiled := compiledMachineToGraph st.compiled (some st.aneProgram)
+    if let some mode := dumpIrMode then
+      if mode == "ane" || mode == "all" then
+        IO.println "=== AneIR (L2) ==="
+        IO.println st.aneProgram.dumpAne
+      if mode == "machine" || mode == "all" then
+        IO.println "=== MachineIR (L3) ==="
+        IO.println st.compiled.machine.pretty
+
+    try
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+    catch e =>
+      IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
+      return 1
+
+    IO.println (
+      s!"compiled {target.name} onnx ({compiled.taskCount} tasks, nodes={sm.nodeCount}, " ++
+      s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
+      s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
+      s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+    )
+    return 0
+  else
+    if let some mode := dumpIrMode then
+      for st in part.stages do
+        if mode == "ane" || mode == "all" then
+          IO.println s!"=== {st.name} AneIR (L2) ==="
+          IO.println st.aneProgram.dumpAne
+        if mode == "machine" || mode == "all" then
+          IO.println s!"=== {st.name} MachineIR (L3) ==="
+          IO.println st.compiled.machine.pretty
+
+    match ← writePartitionedOutput dirStr part with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, tasksStr) =>
+      let chainPath := System.FilePath.mk dirStr / "chain.json"
+      IO.println (
+        s!"compiled {target.name} partitioned onnx (mode={partitionMode.name}, {part.stages.size} stages, " ++
+        s!"tasks={tasksStr}, nodes={sm.nodeCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}, " ++
+        s!"total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
+      )
+      return 0
 
 end Vane.Cli
