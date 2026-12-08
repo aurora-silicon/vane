@@ -1120,5 +1120,101 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     lowerOnnx m {}
   ) "overflows finite fp16")
 
+  -- 15. FP8 E4M3FN (FLOAT8E4M3FN = 17) lossless decoder, ONNX raw/int32, SafeTensors F8_E4M3 & Conv E2E
+  tasks := tasks.push (fun () => checkOk "fp8 e4m3fn: exhaustive 256-code lossless fp16 mapping & special values" (do
+    -- Special bit patterns: ±0.0, NaN (0x7f / 0xff), min subnormal, min normal, ±1.0, -1.5, max finite ±448.0
+    if fp8E4M3FnToF16 0x00 != f16PosZero then throw "0x00 != +0.0"
+    if fp8E4M3FnToF16 0x80 != f16NegZero then throw "0x80 != -0.0"
+    if fp8E4M3FnIsFinite 0x7f || fp8E4M3FnIsFinite 0xff then throw "0x7f/0xff must be NaN"
+    if fp8E4M3FnToF16 0x7f != f16QNaN || fp8E4M3FnToF16 0xff != f16QNaN then throw "NaN mapping mismatch"
+    if fp8E4M3FnToF16 0x38 != f16PosOne then throw "0x38 != +1.0"
+    if fp8E4M3FnToF16 0xb8 != f16NegOne then throw "0xb8 != -1.0"
+    if fp8E4M3FnToFloat 0x7e != 448.0 then throw s!"0x7e != 448.0 (got {fp8E4M3FnToFloat 0x7e})"
+    if fp8E4M3FnToFloat 0xfe != -448.0 then throw s!"0xfe != -448.0 (got {fp8E4M3FnToFloat 0xfe})"
+    if fp8E4M3FnToFloat 0xbc != -1.5 then throw s!"0xbc != -1.5 (got {fp8E4M3FnToFloat 0xbc})"
+    -- Verify every single one of the 254 finite FP8 E4M3FN codes against exact mathematical formula
+    for code in [:256] do
+      let b : UInt8 := code.toUInt8
+      let isNan := (b == 0x7f) || (b == 0xff)
+      if fp8E4M3FnIsFinite b == isNan then
+        throw s!"finiteness mismatch at byte {toHex code}"
+      if !isNan then
+        let s : Float := if (b &&& 0x80) != 0 then -1.0 else 1.0
+        let e : Nat := ((b >>> 3) &&& 0x0f).toNat
+        let m : Nat := (b &&& 0x07).toNat
+        let expectedF : Float :=
+          if e == 0 then
+            s * ldexp (Float.ofNat m) (-9)
+          else
+            s * ldexp (1.0 + Float.ofNat m / 8.0) ((e : Int) - 7)
+        let h := fp8E4M3FnToF16 b
+        if !f16IsFinite h then
+          throw s!"finite FP8 {toHex code} produced non-finite fp16 {toHex h.toNat}"
+        let wantH := floatToF16 expectedF
+        if h != wantH then
+          throw s!"FP8 {toHex code}: got fp16 {toHex h.toNat}, expected {toHex wantH.toNat} ({expectedF})"
+        if fp8E4M3FnToFloat b != expectedF then
+          throw s!"FP8 {toHex code}: float mismatch {fp8E4M3FnToFloat b} != {expectedF}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "fp8 e4m3fn: ONNX raw_data + int32_data + SafeTensors F8_E4M3 + Conv compile" (do
+    let pbF8Raw (nm : String) (dims : Array Int) (bs : ByteArray) : ProtoBuilder :=
+      (((ProtoBuilder.empty.writeString 8 nm).writeInt64 2 onnxFloat8E4M3FN).writePackedInt64 1 dims).writeBytes 9 bs
+    let pbF8Int32 (nm : String) (dims : Array Int) (bs : Array UInt8) : ProtoBuilder :=
+      (((ProtoBuilder.empty.writeString 8 nm).writeInt64 2 onnxFloat8E4M3FN).writePackedInt64 1 dims).writePackedInt32 5
+        (bs.map fun u => (u.toNat : Int))
+    -- 1. ONNX raw_data & int32_data round-trip
+    let sample := ByteArray.mk #[0x00, 0x01, 0x07, 0x08, 0x38, 0xbc, 0x7e, 0xfe]
+    let tRaw := pbF8Raw "w_raw" #[8] sample
+    let tI32 := pbF8Int32 "w_i32" #[4] #[0x38, 0x40, 0xb8, 0x04]
+    let gb0 := pbGraph "fp8_dec" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 4, 4]] #[tRaw, tI32] #[]
+    let m0 ← parseOnnx (pbWrapModel 19 gb0)
+    let f16Raw ← m0.graph.initializers[0]!.toFp16FromFp8E4M3Fn
+    let f64Raw ← m0.graph.initializers[0]!.toFloat64
+    if f16Raw.size != 8 || f64Raw.size != 8 then throw "FP8 raw_data size mismatch"
+    for i in [:8] do
+      let b := sample.get! i
+      if f16Raw[i]! != fp8E4M3FnToF16 b then throw s!"ONNX toFp16FromFp8E4M3Fn mismatch at {i}"
+      if f64Raw[i]! != fp8E4M3FnToFloat b then throw s!"ONNX toFloat64 mismatch at {i}"
+    let f16I32 ← m0.graph.initializers[1]!.toFp16FromFp8E4M3Fn
+    if f16I32 != #[fp8E4M3FnToF16 0x38, fp8E4M3FnToF16 0x40, fp8E4M3FnToF16 0xb8, fp8E4M3FnToF16 0x04] then
+      throw "ONNX int32_data FP8 mismatch"
+    -- 2. SafeTensors F8_E4M3 round-trip
+    let stBlob ← writeSafeTensors #[{ name := "w_fp8", dtype := "F8_E4M3", shape := #[8], data := sample }]
+    let sf ← parseSafeTensors stBlob { strict := true }
+    let stF16 ← sf.toFp16 "w_fp8"
+    if stF16 != f16Raw then throw "SafeTensors F8_E4M3 toFp16 mismatch"
+    -- 3. End-to-end ONNX Conv1x1 with FLOAT8E4M3FN weights compiling cleanly to verified H16 HWX
+    let wBytes := ByteArray.mk (Array.ofFn (n := 16) fun i => if i.val % 5 == 0 then (0x38 : UInt8) else 0x20)
+    let wConv := pbF8Raw "w" #[4, 4, 1, 1] wBytes
+    let gbConv := pbGraph "fp8_conv" #[pbVI "x" #[1, 4, 4, 8]] #[pbVI "y" #[1, 4, 4, 8]]
+      #[wConv] #[pbNode "Conv" "c0" #["x", "w"] #["y"]]
+    let mConv ← parseOnnx (pbWrapModel 19 gbConv)
+    let co ← compileOnnx mConv { target := .h16 }
+    let _ ← verifyCompiledOnnx co
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "fp8 e4m3fn neg: ONNX 0x7f NaN rejected" (do
+    let tBad := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat8E4M3FN).writePackedInt64 1 #[2]).writeBytes 9 (ByteArray.mk #[0x38, 0x7f])
+    let gb := pbGraph "fp8_nan" #[pbVI "x" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 1, 1]] #[tBad] #[]
+    let m ← parseOnnx (pbWrapModel 19 gb)
+    m.graph.initializers[0]!.toFloat64
+  ) "non-finite")
+
+  tasks := tasks.push (fun () => checkErr "fp8 e4m3fn neg: ONNX 0xff NaN rejected on toFp16FromFp8E4M3Fn" (do
+    let tBad := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat8E4M3FN).writePackedInt64 1 #[1]).writePackedInt32 5 #[0xff]
+    let gb := pbGraph "fp8_nan2" #[pbVI "x" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[tBad] #[]
+    let m ← parseOnnx (pbWrapModel 19 gb)
+    m.graph.initializers[0]!.toFp16FromFp8E4M3Fn
+  ) "non-finite")
+
+  tasks := tasks.push (fun () => checkErr "fp8 e4m3fn neg: SafeTensors F8_E4M3 0xff NaN rejected" (do
+    let blob ← writeSafeTensors #[{ name := "nan_fp8", dtype := "F8_E4M3", shape := #[2], data := ByteArray.mk #[0x38, 0xff] }]
+    let sf ← parseSafeTensors blob
+    sf.toFp16 "nan_fp8"
+  ) "non-finite")
+
   runTasks parallel tasks
 

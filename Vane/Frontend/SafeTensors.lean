@@ -279,13 +279,21 @@ def rawBytes (sf : SafeTensorsFile) (name : String) : Except String ByteArray :=
     throw s!"safetensors: tensor '{name}' slice [{start}, {stop}) out of bounds ({sf.raw.size})"
   pure (sf.raw.extract start stop)
 
-/-- Decode a float tensor (`F16`, `BF16`, `F32`, or `F64`) to finite binary64 `Float` values.
+/-- Decode a float tensor (`F8_E4M3`, `F16`, `BF16`, `F32`, or `F64`) to finite binary64 `Float` values.
     Rejects `NaN` and `Inf`. -/
 def toFloat64 (sf : SafeTensorsFile) (name : String) : Except String (Array Float) := do
   let some info := sf.find? name
     | throw s!"safetensors: tensor '{name}' not found"
   let raw ← sf.rawBytes name
   match info.dtype with
+  | "F8_E4M3" =>
+    let mut out : Array Float := Array.mkEmpty raw.size
+    for i in [:raw.size] do
+      let b ← readU8 raw i
+      if !fp8E4M3FnIsFinite b then
+        throw s!"safetensors tensor '{name}': non-finite F8_E4M3 element at index {i} ({toHex b.toNat})"
+      out := out.push (fp8E4M3FnToFloat b)
+    pure out
   | "F16" =>
     let n := raw.size / 2
     let mut out : Array Float := Array.mkEmpty n
@@ -328,13 +336,21 @@ def toFloat64 (sf : SafeTensorsFile) (name : String) : Except String (Array Floa
   | other =>
     throw s!"safetensors tensor '{name}': dtype '{other}' cannot be decoded as float64"
 
-/-- Convert a float tensor (`F16`, `BF16`, `F32`, or `F64`) to finite IEEE-754 binary16 bit patterns.
+/-- Convert a float tensor (`F8_E4M3`, `F16`, `BF16`, `F32`, or `F64`) to finite IEEE-754 binary16 bit patterns.
     Rejects `NaN`, `Inf`, and values overflowing the finite fp16 range `[-65504, 65504]`. -/
 def toFp16 (sf : SafeTensorsFile) (name : String) : Except String (Array UInt16) := do
   let some info := sf.find? name
     | throw s!"safetensors: tensor '{name}' not found"
   let raw ← sf.rawBytes name
   match info.dtype with
+  | "F8_E4M3" =>
+    let mut out : Array UInt16 := Array.mkEmpty raw.size
+    for i in [:raw.size] do
+      let b ← readU8 raw i
+      if !fp8E4M3FnIsFinite b then
+        throw s!"safetensors tensor '{name}': non-finite F8_E4M3 element at index {i} ({toHex b.toNat})"
+      out := out.push (fp8E4M3FnToF16 b)
+    pure out
   | "F16" =>
     let n := raw.size / 2
     let mut out : Array UInt16 := Array.mkEmpty n
@@ -355,7 +371,7 @@ def toFp16 (sf : SafeTensorsFile) (name : String) : Except String (Array UInt16)
       out := out.push h
     pure out
   | other =>
-    throw s!"safetensors tensor '{name}': dtype '{other}' cannot be converted to fp16 (supported: F16, BF16, F32, F64)"
+    throw s!"safetensors tensor '{name}': dtype '{other}' cannot be converted to fp16 (supported: F8_E4M3, F16, BF16, F32, F64)"
 
 /-- Convert a float tensor (`F16`, `BF16`, `F32`, or `F64`) to little-endian fp16 bytes. -/
 def toFp16Bytes (sf : SafeTensorsFile) (name : String) : Except String ByteArray := do
@@ -404,7 +420,7 @@ private def sanitizeFilenameBase (name : String) : String :=
   let s := String.ofList trimmed
   if s.isEmpty then "tensor" else s
 
-/-- Export every float tensor (`F16`, `BF16`, `F32`, `F64`) to little-endian fp16 `.bin` files in `outDir`.
+/-- Export every float tensor (`F8_E4M3`, `F16`, `BF16`, `F32`, `F64`) to little-endian fp16 `.bin` files in `outDir`.
     Non-float tensors (`I64`, `I32`, `BOOL`, etc.) are skipped. -/
 def exportFp16Dir (sf : SafeTensorsFile) (outDir : System.FilePath) : IO (Except String (Array ExportedTensor)) := do
   try
@@ -415,7 +431,7 @@ def exportFp16Dir (sf : SafeTensorsFile) (outDir : System.FilePath) : IO (Except
   let mut usedFiles : Array String := #[]
   let mut exported : Array ExportedTensor := #[]
   for info in sf.tensors do
-    if info.dtype == "F16" || info.dtype == "BF16" || info.dtype == "F32" || info.dtype == "F64" then
+    if info.dtype == "F8_E4M3" || info.dtype == "F16" || info.dtype == "BF16" || info.dtype == "F32" || info.dtype == "F64" then
       let buf ← match sf.toFp16Bytes info.name with
         | .ok b => pure b
         | .error e => return .error e

@@ -31,9 +31,10 @@ def onnxInt8      : Nat := 3
 def onnxInt32     : Nat := 6
 def onnxInt64     : Nat := 7
 def onnxBool      : Nat := 9
-def onnxFloat16   : Nat := 10
-def onnxDouble    : Nat := 11
-def onnxBFloat16  : Nat := 16
+def onnxFloat16       : Nat := 10
+def onnxDouble        : Nat := 11
+def onnxBFloat16      : Nat := 16
+def onnxFloat8E4M3FN  : Nat := 17
 
 -- ONNX TensorProto.DataLocation enum values per onnx.proto3.
 def onnxDataDefault  : Nat := 0
@@ -305,7 +306,37 @@ def numElements (t : OnnxTensor) : Except String Nat := do
   let ds ← t.dimsToNat
   shapeProductChecked ds s!"tensor '{t.name}'"
 
-/-- Extract finite float64 values from a `FLOAT`, `DOUBLE`, `FLOAT16`, or `BFLOAT16` `OnnxTensor`. -/
+/-- Losslessly decode a `FLOAT8E4M3FN` (OCP FP8 E4M3) `OnnxTensor` directly to finite IEEE-754
+    binary16 bit patterns. Rejects `0x7f`/`0xff` (`NaN`) and external data locations. -/
+def toFp16FromFp8E4M3Fn (t : OnnxTensor) : Except String (Array UInt16) := do
+  if t.dataLocation == onnxDataExternal then
+    throw s!"tensor '{t.name}' uses external data_location=EXTERNAL (provide --safetensors override or embedded weights)"
+  if t.dataType != onnxFloat8E4M3FN then
+    throw s!"tensor '{t.name}': expected FLOAT8E4M3FN (17), got data_type {t.dataType}"
+  let nElems ← t.numElements
+  if t.rawData.size > 0 then
+    if t.rawData.size != nElems then
+      throw s!"tensor '{t.name}' (FLOAT8E4M3FN): raw_data length {t.rawData.size} != expected {nElems}"
+    let mut out : Array UInt16 := Array.mkEmpty nElems
+    for i in [:nElems] do
+      let b ← readU8 t.rawData i
+      if !fp8E4M3FnIsFinite b then
+        throw s!"tensor '{t.name}' (FLOAT8E4M3FN): non-finite value (NaN) at index {i} ({toHex b.toNat})"
+      out := out.push (fp8E4M3FnToF16 b)
+    pure out
+  else
+    -- Per ONNX spec, FLOAT8E4M3FN may be stored in the low 8 bits of int32_data.
+    if t.int32Data.size != nElems then
+      throw s!"tensor '{t.name}' (FLOAT8E4M3FN): int32_data length {t.int32Data.size} != expected {nElems}"
+    let mut out : Array UInt16 := Array.mkEmpty nElems
+    for i in [:nElems] do
+      let b : UInt8 := (int32ToU32 t.int32Data[i]! &&& 0xff).toUInt8
+      if !fp8E4M3FnIsFinite b then
+        throw s!"tensor '{t.name}' (FLOAT8E4M3FN): non-finite value (NaN) at index {i} ({toHex b.toNat})"
+      out := out.push (fp8E4M3FnToF16 b)
+    pure out
+
+/-- Extract finite float64 values from a `FLOAT`, `DOUBLE`, `FLOAT16`, `BFLOAT16`, or `FLOAT8E4M3FN` `OnnxTensor`. -/
 def toFloat64 (t : OnnxTensor) : Except String (Array Float) := do
   if t.dataLocation == onnxDataExternal then
     throw s!"tensor '{t.name}' uses external data_location=EXTERNAL (provide --safetensors override or embedded weights)"
@@ -403,6 +434,9 @@ def toFloat64 (t : OnnxTensor) : Except String (Array Float) := do
           throw s!"tensor '{t.name}' (BFLOAT16): non-finite value at index {i} ({toHex b.toNat})"
         out := out.push f
       pure out
+  else if t.dataType == onnxFloat8E4M3FN then
+    let f16s ← t.toFp16FromFp8E4M3Fn
+    pure (f16s.map f16ToFloat)
   else
     throw s!"tensor '{t.name}': unsupported float data_type {t.dataType}"
 

@@ -108,6 +108,37 @@ def f32BitsToFloat (u : UInt32) : Float :=
 def bf16ToFloat (b : UInt16) : Float :=
   f32BitsToFloat (b.toUInt32 <<< 16)
 
+/-- Return `true` iff OCP/IEEE FP8 E4M3FN byte `b` is finite (`0x7f` and `0xff` are NaN; no Inf). -/
+def fp8E4M3FnIsFinite (b : UInt8) : Bool :=
+  (b &&& 0x7f) != 0x7f
+
+/-- Exact lossless widening of an OCP/IEEE FP8 E4M3FN byte (`1 sign, 4 exp bias 7, 3 mantissa`,
+    `0x7f`/`0xff` NaN, no infinities, max finite `±448.0`) to IEEE-754 binary16 bits. -/
+def fp8E4M3FnToF16 (b : UInt8) : UInt16 :=
+  let sign16 : UInt16 := ((b.toUInt16 >>> 7) &&& 1) <<< 15
+  let exp : Nat := ((b >>> 3) &&& 0x0f).toNat
+  let mant : Nat := (b &&& 0x07).toNat
+  if exp == 0x0f && mant == 0x07 then
+    f16QNaN
+  else if exp == 0 then
+    -- Zero (`±0.0`) or subnormal (`mant * 2^-9`, all exact normal numbers in binary16).
+    match mant with
+    | 0 => sign16
+    | 1 => sign16 ||| ((6 : UInt16) <<< 10)
+    | 2 => sign16 ||| ((7 : UInt16) <<< 10)
+    | 3 => sign16 ||| ((7 : UInt16) <<< 10) ||| 0x0200
+    | 4 => sign16 ||| ((8 : UInt16) <<< 10)
+    | 5 => sign16 ||| ((8 : UInt16) <<< 10) ||| 0x0100
+    | 6 => sign16 ||| ((8 : UInt16) <<< 10) ||| 0x0200
+    | _ => sign16 ||| ((8 : UInt16) <<< 10) ||| 0x0300
+  else
+    let e16 : UInt16 := (exp + 8).toUInt16
+    sign16 ||| (e16 <<< 10) ||| (mant.toUInt16 <<< 7)
+
+/-- Exact lossless widening of an OCP/IEEE FP8 E4M3FN byte to IEEE-754 binary64 `Float`. -/
+def fp8E4M3FnToFloat (b : UInt8) : Float :=
+  f16ToFloat (fp8E4M3FnToF16 b)
+
 /-- Convert an IEEE-754 binary64 `Float` to IEEE-754 binary32 bits (round-to-nearest-even). -/
 def floatToF32Bits (f : Float) : UInt32 :=
   let bits := f.toBits
