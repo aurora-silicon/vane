@@ -38,6 +38,7 @@ import Test.VerifyChain
 import Test.CompareWhereE2E
 import Test.SpatialTile
 import Test.VerifyTile
+import Test.VerifyTileView
 import Test.NormActGatherE2E
 import Test.VerifiedHwx
 import Test.VerifiedOp
@@ -112,6 +113,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => SpatialTileTests.runSpatialTileTests parallel),
     timedSuite "VerifyTileTests.runVerifyTileTests"
       (fun () => VerifyTileTests.runVerifyTileTests parallel),
+    timedSuite "VerifyTileViewTests.runVerifyTileViewTests"
+      (fun () => VerifyTileViewTests.runVerifyTileViewTests parallel),
     timedSuite "NormActGatherE2ETests.runNormActGatherE2ETests"
       (fun () => NormActGatherE2ETests.runNormActGatherE2ETests parallel),
     timedSuite "VerifiedHwxTests.runVerifiedHwxTests"

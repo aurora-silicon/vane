@@ -650,7 +650,9 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOps_unary_binary_disjoint, "b7e91e9aebc54fe913736b2e3f0a4ce70d77944b524b69f957d0376e83d99c97"),
   (`Vane.Proofs.evalOnnxScalarUnaryFp16_isSome, "8b6bc5ef48236bdab30a651912387c7919c627e24898d8d373781c6cfd3817e3"),
   (`Vane.Proofs.evalOnnxScalarBinaryFp16_isSome, "61e6544c97aa2f4be1c0b5d09623a1fece658cee66f78febf0bdd447ce8b3c25"),
-  (`Vane.Proofs.evalOnnxTensor_nonvacuous, "5e4012f53126952b290bf53bde0d8820b06cb58cf809e6aa26938126ff7f83ca")
+  (`Vane.Proofs.evalOnnxTensor_nonvacuous, "5e4012f53126952b290bf53bde0d8820b06cb58cf809e6aa26938126ff7f83ca"),
+  (`Vane.Proofs.verifyTiledWithViews_e2e_concurrent_sound, "4a675bb8ae963c1a362573d260f9d331c5f0fac8062cb0dc0deb728fa5b61f8e"),
+  (`Vane.Proofs.e2e_core_to_tiledWithViews_concurrent_sound, "9b3595199ed8823d71f5f5e7a2ee9a1bf30c7aef0c1b91944fedde2aadd7ee72")
 ]
 
 structure Report where
