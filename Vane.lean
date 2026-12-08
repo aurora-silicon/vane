@@ -12,6 +12,8 @@ public import Vane.Tiling
 public import Vane.Quant
 public import Vane.Program
 public import Vane.Verify
+public import Vane.VerifiedHwx
+public import Vane.Cli.Emit
 public import Vane.Pe
 public import Vane.Lut
 public import Vane.Pool

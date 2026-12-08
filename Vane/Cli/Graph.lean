@@ -5,6 +5,7 @@ import Lean.Data.Json.Parser
 import Vane.Backend.Partition
 import Vane.Backend.SpatialTile
 import Vane.Cli.Common
+import Vane.Cli.Emit
 import Vane.Frontend.Lower
 import Vane.IR.Passes.Quantize
 
@@ -23,6 +24,7 @@ open Vane.Matmul
 open Vane.Backend.Partition
 open Vane.Backend.SpatialTile
 open Vane.Graph
+open Vane.VerifiedHwx
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
@@ -160,9 +162,9 @@ private def parseJsonQuantField (j : Json) (ctx : String) : Except String (Optio
     let pal? ← jsonOptStr qj "palette" s!"{ctx}.quant"
     pure (some { format := fmt, scales? := sc?, zeroPoints? := zp?, palette? := pal? })
 
-private def renderGraphManifestJson (compiled : CompiledGraph) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderGraphManifestJson (compiled : CompiledGraph) (vh : VerifiedHwx) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let nodeItems := compiled.nodes.toList.map fun nd =>
     let engStr := match nd.engine with | .ne => "ne" | .pe => "pe"
     "    {\n" ++
@@ -199,7 +201,7 @@ private def renderGraphManifestJson (compiled : CompiledGraph) : String :=
       "  ],\n"
   "{\n" ++
   "  \"op\": \"graph\",\n" ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -207,7 +209,7 @@ private def renderGraphManifestJson (compiled : CompiledGraph) : String :=
   "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
   "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
   "  },\n" ++
-  s!"  \"task_count\": {compiled.taskCount},\n" ++
+  s!"  \"task_count\": {info.taskStream.taskCount},\n" ++
   s!"  \"record_count\": {info.records},\n" ++
   s!"  \"relocation_count\": {info.relocCount},\n" ++
   s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
@@ -228,28 +230,34 @@ private def renderGraphManifestJson (compiled : CompiledGraph) : String :=
   "  ]\n" ++
   "}\n"
 
-private def writeCompiledStageDir (dir : System.FilePath) (compiled : CompiledGraph) : IO Unit := do
-  let manifest := renderGraphManifestJson compiled
-  IO.FS.createDirAll dir
-  IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-  IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-  IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-  IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-  IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-  IO.FS.writeFile (dir / "manifest.json") manifest
+private def writeCompiledStageDir (dir : System.FilePath) (compiled : CompiledGraph) (vh : VerifiedHwx) : IO Unit := do
+  let manifest := renderGraphManifestJson compiled vh
+  writeVerifiedHwxBundle dir vh manifest
 
-private def writePartitionedOutput (dirStr : String) (part : PartitionedProgram) :
+private def sealPartitionedStages (expectedTarget : Target) (part : PartitionedProgram) :
+    Except String (Array (String × CompiledGraph × VerifiedHwx)) := do
+  let mut sealed : Array (String × CompiledGraph × VerifiedHwx) := Array.mkEmpty part.stages.size
+  for st in part.stages do
+    let stCompiled := compiledMachineToGraph st.compiled (some st.aneProgram)
+    match sealHwxWithTarget expectedTarget stCompiled.hwx stCompiled.sections with
+    | .ok vh => sealed := sealed.push (st.name, stCompiled, vh)
+    | .error e => throw s!"stage '{st.name}' failed verification/sealing: {e}"
+  pure sealed
+
+private def writePartitionedOutput (dirStr : String) (expectedTarget : Target) (part : PartitionedProgram) :
     IO (Except String (Nat × String)) := do
+  let sealed ← match sealPartitionedStages expectedTarget part with
+    | .ok s => pure s
+    | .error e => return .error e
   let dir := System.FilePath.mk dirStr
   let mut totalHwx : Nat := 0
-  let mut taskCounts : Array Nat := Array.mkEmpty part.stages.size
+  let mut taskCounts : Array Nat := Array.mkEmpty sealed.size
   try
     IO.FS.createDirAll dir
-    for st in part.stages do
-      let stCompiled := compiledMachineToGraph st.compiled (some st.aneProgram)
-      writeCompiledStageDir (dir / st.name) stCompiled
-      totalHwx := totalHwx + stCompiled.hwx.size
-      taskCounts := taskCounts.push stCompiled.taskCount
+    for (stName, stCompiled, vh) in sealed do
+      writeCompiledStageDir (dir / stName) stCompiled vh
+      totalHwx := totalHwx + vh.hwx.size
+      taskCounts := taskCounts.push vh.info.taskStream.taskCount
     let chainPath := dir / "chain.json"
     IO.FS.writeFile chainPath (renderChainManifestJson part)
     let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
@@ -257,18 +265,30 @@ private def writePartitionedOutput (dirStr : String) (part : PartitionedProgram)
   catch e =>
     return .error s!"failed to write partitioned outputs to '{dirStr}': {e}"
 
-private def writeSpatialTiledOutput (dirStr : String) (tiled : SpatialTiledProgram) :
+private def sealSpatialTiledPrograms (expectedTarget : Target) (tiled : SpatialTiledProgram) :
+    Except String (Array (String × CompiledGraph × VerifiedHwx)) := do
+  let mut sealed : Array (String × CompiledGraph × VerifiedHwx) := Array.mkEmpty tiled.programs.size
+  for p in tiled.programs do
+    let pCompiled := compiledMachineToGraph p.compiled (some p.aneProgram)
+    match sealHwxWithTarget expectedTarget pCompiled.hwx pCompiled.sections with
+    | .ok vh => sealed := sealed.push (p.name, pCompiled, vh)
+    | .error e => throw s!"tile '{p.name}' failed verification/sealing: {e}"
+  pure sealed
+
+private def writeSpatialTiledOutput (dirStr : String) (expectedTarget : Target) (tiled : SpatialTiledProgram) :
     IO (Except String (Nat × String)) := do
+  let sealed ← match sealSpatialTiledPrograms expectedTarget tiled with
+    | .ok s => pure s
+    | .error e => return .error e
   let dir := System.FilePath.mk dirStr
   let mut totalHwx : Nat := 0
-  let mut taskCounts : Array Nat := Array.mkEmpty tiled.programs.size
+  let mut taskCounts : Array Nat := Array.mkEmpty sealed.size
   try
     IO.FS.createDirAll dir
-    for p in tiled.programs do
-      let pCompiled := compiledMachineToGraph p.compiled (some p.aneProgram)
-      writeCompiledStageDir (dir / p.name) pCompiled
-      totalHwx := totalHwx + pCompiled.hwx.size
-      taskCounts := taskCounts.push pCompiled.taskCount
+    for (pName, pCompiled, vh) in sealed do
+      writeCompiledStageDir (dir / pName) pCompiled vh
+      totalHwx := totalHwx + vh.hwx.size
+      taskCounts := taskCounts.push vh.info.taskStream.taskCount
     let manifestPath := dir / "tile_manifest.json"
     IO.FS.writeFile manifestPath (renderTileManifestJson tiled)
     let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
@@ -932,7 +952,7 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) MachineIR (L3) ==="
           IO.println p.compiled.machine.pretty
 
-    match ← writeSpatialTiledOutput dirStr tiled with
+    match ← writeSpatialTiledOutput dirStr target tiled with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
       let manifestPath := System.FilePath.mk dirStr / "tile_manifest.json"
@@ -958,8 +978,14 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println "=== MachineIR (L3) ==="
           IO.println mp.pretty
 
+    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+      | .ok v => pure v
+      | .error e =>
+        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
+        return 1
+
     try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
     catch e =>
       IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
       return 1
@@ -969,8 +995,8 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
       else ""
     IO.println (
-      s!"compiled {target.name} graph ({compiled.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
-      s!"to {dirStr}: hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"compiled {vh.info.target.name} graph ({vh.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
+      s!"to {dirStr}: hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
       s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
     )
     return 0
@@ -997,8 +1023,14 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println "=== MachineIR (L3) ==="
           IO.println mp.pretty
 
+    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+      | .ok v => pure v
+      | .error e =>
+        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
+        return 1
+
     try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
     catch e =>
       IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
       return 1
@@ -1008,8 +1040,8 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
       else ""
     IO.println (
-      s!"compiled {target.name} graph ({compiled.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
-      s!"to {dirStr}: hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"compiled {vh.info.target.name} graph ({vh.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
+      s!"to {dirStr}: hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
       s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
     )
     return 0
@@ -1023,7 +1055,7 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println s!"=== {st.name} MachineIR (L3) ==="
           IO.println st.compiled.machine.pretty
 
-    match ← writePartitionedOutput dirStr part with
+    match ← writePartitionedOutput dirStr target part with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
@@ -1242,7 +1274,7 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
 
     let sm := lowered.summary
     let outS := sm.outputShape
-    match ← writeSpatialTiledOutput dirStr tiled with
+    match ← writeSpatialTiledOutput dirStr target tiled with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
       let manifestPath := System.FilePath.mk dirStr / "tile_manifest.json"
@@ -1277,8 +1309,14 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     for w in lowered.summary.warnings do
       IO.eprintln w
 
+    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+      | .ok v => pure v
+      | .error e =>
+        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
+        return 1
+
     try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
     catch e =>
       IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
       return 1
@@ -1287,10 +1325,10 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     let outS := sm.outputShape
     let multiOutNote := if sm.outputs.size > 1 then s!", outputs={sm.outputs.size}" else ""
     IO.println (
-      s!"compiled {target.name} onnx ({compiled.taskCount} tasks, nodes={sm.nodeCount}, " ++
+      s!"compiled {vh.info.target.name} onnx ({vh.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
       s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
       s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
-      s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
       s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
     )
     return 0
@@ -1330,17 +1368,23 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         IO.println "=== MachineIR (L3) ==="
         IO.println st.compiled.machine.pretty
 
+    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+      | .ok v => pure v
+      | .error e =>
+        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
+        return 1
+
     try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled
+      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
     catch e =>
       IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
       return 1
 
     IO.println (
-      s!"compiled {target.name} onnx ({compiled.taskCount} tasks, nodes={sm.nodeCount}, " ++
+      s!"compiled {vh.info.target.name} onnx ({vh.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
       s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
       s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
-      s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B " ++
+      s!"hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
       s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
     )
     return 0
@@ -1354,7 +1398,7 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
           IO.println s!"=== {st.name} MachineIR (L3) ==="
           IO.println st.compiled.machine.pretty
 
-    match ← writePartitionedOutput dirStr part with
+    match ← writePartitionedOutput dirStr target part with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"

@@ -1,6 +1,7 @@
 module
 
 import Vane.Cli.Common
+import Vane.Cli.Emit
 
 namespace Vane.Cli
 
@@ -16,6 +17,7 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
+open Vane.VerifiedHwx
 
 private def compilePeVerified
     (target : Target) (peOp : PeOp) (dims zDims : TensorDims) :
@@ -339,15 +341,15 @@ private def compileMatmulVerified (target : Target) (spec : MatmulSpec) : Except
     sections := cm.sections
   }
 
-private def renderPeManifestJson (compiled : CompiledPe) (peOpLabel : String) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderPeManifestJson (compiled : CompiledPe) (vh : VerifiedHwx) (peOpLabel : String) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let t := compiled.tiling
   let m := peTileM compiled.op.isTwoSource t.k t.tileHeight
   "{\n" ++
   "  \"op\": \"pe\",\n" ++
   s!"  \"pe_op\": \"{escapeJsonString peOpLabel}\",\n" ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -373,9 +375,9 @@ private def renderPeManifestJson (compiled : CompiledPe) (peOpLabel : String) : 
   "  ]\n" ++
   "}\n"
 
-private def renderNeActManifestJson (compiled : CompiledNeAct) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderNeActManifestJson (compiled : CompiledNeAct) (vh : VerifiedHwx) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let t := compiled.tiling
   let lutExtra := match compiled.lutPayload with
     | none => ""
@@ -389,7 +391,7 @@ private def renderNeActManifestJson (compiled : CompiledNeAct) : String :=
   "{\n" ++
   "  \"op\": \"ne_act\",\n" ++
   s!"  \"act\": \"{escapeJsonString compiled.act.name}\",\n" ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -419,14 +421,14 @@ private def renderNeActManifestJson (compiled : CompiledNeAct) : String :=
   "  ]\n" ++
   "}\n"
 
-private def renderPoolManifestJson (compiled : CompiledPool) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderPoolManifestJson (compiled : CompiledPool) (vh : VerifiedHwx) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let sp := compiled.spec
   "{\n" ++
   s!"  \"op\": \"{sp.op.opName}\",\n" ++
   s!"  \"backend\": \"{compiled.backend.name}\",\n" ++
-  s!"  \"target\": \"{sp.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -451,16 +453,16 @@ private def renderPoolManifestJson (compiled : CompiledPool) : String :=
   "  ]\n" ++
   "}\n"
 
-private def renderReduceManifestJson (compiled : CompiledReduce) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderReduceManifestJson (compiled : CompiledReduce) (vh : VerifiedHwx) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let sp := compiled.spec
   "{\n" ++
   "  \"op\": \"reduce\",\n" ++
   s!"  \"reduce_op\": \"{sp.op.name}\",\n" ++
   s!"  \"axes\": \"{sp.axes.name}\",\n" ++
   s!"  \"backend\": \"{compiled.backend.name}\",\n" ++
-  s!"  \"target\": \"{sp.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -481,9 +483,9 @@ private def renderReduceManifestJson (compiled : CompiledReduce) : String :=
   "  ]\n" ++
   "}\n"
 
-private def renderViewManifestJson (compiled : CompiledView) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderViewManifestJson (compiled : CompiledView) (vh : VerifiedHwx) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let pl := compiled.plan
   let outS := pl.outShape
   let copyItems := pl.copies.toList.map fun cp =>
@@ -491,7 +493,7 @@ private def renderViewManifestJson (compiled : CompiledView) : String :=
   "{\n" ++
   "  \"op\": \"view\",\n" ++
   s!"  \"view_op\": \"{escapeJsonString pl.opName}\",\n" ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -514,13 +516,13 @@ private def renderViewManifestJson (compiled : CompiledView) : String :=
   "  ]\n" ++
   "}\n"
 
-private def renderMatmulManifestJson (compiled : CompiledMatmul) : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+private def renderMatmulManifestJson (compiled : CompiledMatmul) (vh : VerifiedHwx) : String :=
+  let info := vh.info
+  let secs := vh.sections
   let sp := compiled.spec
   "{\n" ++
   "  \"op\": \"matmul\",\n" ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -537,7 +539,7 @@ private def renderMatmulManifestJson (compiled : CompiledMatmul) : String :=
   s!"  \"direct\": {if compiled.direct then "true" else "false"},\n" ++
   s!"  \"l2_peak_bytes\": {compiled.l2PeakBytes},\n" ++
   s!"  \"scratch_bytes\": {compiled.scratchBytes},\n" ++
-  s!"  \"task_count\": {compiled.taskCount},\n" ++
+  s!"  \"task_count\": {info.taskStream.taskCount},\n" ++
   s!"  \"record_count\": {info.records},\n" ++
   s!"  \"relocation_count\": {info.relocCount},\n" ++
   s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
@@ -707,24 +709,22 @@ public def cmdCompilePe (args : List String) : IO UInt32 := do
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-pe failed: {e}"; return 1
 
-  let manifest := renderPeManifestJson compiled opLow
+  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: compile-pe failed: {e}"; return 1
+
+  let manifest := renderPeManifestJson compiled vh opLow
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir vh manifest
   catch e =>
     IO.eprintln s!"error: failed to write PE outputs to '{dirStr}': {e}"
     return 1
 
   let t := compiled.tiling
   IO.println (
-    s!"compiled {target.name} pe {opLow} (out={compiled.outDims.c}x{compiled.outDims.h}x{compiled.outDims.w}) " ++
-    s!"to {dirStr}: hwx={compiled.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct} " ++
+    s!"compiled {vh.info.target.name} pe {opLow} (out={compiled.outDims.c}x{compiled.outDims.h}x{compiled.outDims.w}) " ++
+    s!"to {dirStr}: hwx={vh.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct} " ++
     s!"tiling=(k={t.k},T={peStripWidth t.k},TH={t.tileHeight})"
   )
   return 0
@@ -844,26 +844,22 @@ public def cmdCompileLut (args : List String) : IO UInt32 := do
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-lut failed: {e}"; return 1
 
-  let manifest := renderNeActManifestJson compiled
+  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: compile-lut failed: {e}"; return 1
+
+  let manifest := renderNeActManifestJson compiled vh
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    if let some lp := compiled.lutPayload then
-      IO.FS.writeBinFile (dir / "lut.bin") lp.bytes
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir vh manifest (compiled.lutPayload.map (·.bytes))
   catch e =>
     IO.eprintln s!"error: failed to write LUT outputs to '{dirStr}': {e}"
     return 1
 
   let t := compiled.tiling
   IO.println (
-    s!"compiled {target.name} ne_act {compiled.act.name} ({c}x{h}x{w}) " ++
-    s!"to {dirStr}: hwx={compiled.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct} " ++
+    s!"compiled {vh.info.target.name} ne_act {compiled.act.name} ({c}x{h}x{w}) " ++
+    s!"to {dirStr}: hwx={vh.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct} " ++
     s!"tiling=(logNE={t.logNE},F={t.f},fat={t.fat},WU={t.wu},sh={t.shPref}..{t.shMax},TH={t.tileHeight})"
   )
   return 0
@@ -1010,25 +1006,23 @@ public def cmdCompilePool (args : List String) : IO UInt32 := do
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-pool failed: {e}"; return 1
 
-  let manifest := renderPoolManifestJson compiled
+  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: compile-pool failed: {e}"; return 1
+
+  let manifest := renderPoolManifestJson compiled vh
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir vh manifest
   catch e =>
     IO.eprintln s!"error: failed to write pool outputs to '{dirStr}': {e}"
     return 1
 
   IO.println (
-    s!"compiled {target.name} {spec.op.opName} ({spec.dims.c}x{spec.dims.h}x{spec.dims.w} -> " ++
+    s!"compiled {vh.info.target.name} {spec.op.opName} ({spec.dims.c}x{spec.dims.h}x{spec.dims.w} -> " ++
     s!"{compiled.outDims.c}x{compiled.outDims.h}x{compiled.outDims.w}, k={spec.kh}x{spec.kw}, " ++
     s!"s={spec.sh}x{spec.sw}, pad={spec.pad.name}, backend={compiled.backend.name}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct}"
+    s!"hwx={vh.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct}"
   )
   return 0
 
@@ -1129,24 +1123,22 @@ public def cmdCompileReduce (args : List String) : IO UInt32 := do
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-reduce failed: {e}"; return 1
 
-  let manifest := renderReduceManifestJson compiled
+  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: compile-reduce failed: {e}"; return 1
+
+  let manifest := renderReduceManifestJson compiled vh
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir vh manifest
   catch e =>
     IO.eprintln s!"error: failed to write reduce outputs to '{dirStr}': {e}"
     return 1
 
   IO.println (
-    s!"compiled {target.name} reduce {spec.op.name} axes={spec.axes.name} ({spec.dims.c}x{spec.dims.h}x{spec.dims.w} -> " ++
+    s!"compiled {vh.info.target.name} reduce {spec.op.name} axes={spec.axes.name} ({spec.dims.c}x{spec.dims.h}x{spec.dims.w} -> " ++
     s!"{compiled.outDims.c}x{compiled.outDims.h}x{compiled.outDims.w}, backend={compiled.backend.name}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct}"
+    s!"hwx={vh.hwx.size}B l2={compiled.l2UseBytes}B direct={compiled.direct}"
   )
   return 0
 
@@ -1314,24 +1306,22 @@ public def cmdCompileView (args : List String) : IO UInt32 := do
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-view failed: {e}"; return 1
 
-  let manifest := renderViewManifestJson compiled
+  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: compile-view failed: {e}"; return 1
+
+  let manifest := renderViewManifestJson compiled vh
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir vh manifest
   catch e =>
     IO.eprintln s!"error: failed to write view outputs to '{dirStr}': {e}"
     return 1
 
   let os := compiled.plan.outShape
   IO.println (
-    s!"compiled {target.name} view {compiled.plan.opName} (out={os.n}x{os.c}x{os.h}x{os.w}, " ++
-    s!"tasks={compiled.info.taskStream.taskCount}) to {dirStr}: hwx={compiled.hwx.size}B l2_peak={compiled.l2PeakBytes}B"
+    s!"compiled {vh.info.target.name} view {compiled.plan.opName} (out={os.n}x{os.c}x{os.h}x{os.w}, " ++
+    s!"tasks={vh.info.taskStream.taskCount}) to {dirStr}: hwx={vh.hwx.size}B l2_peak={compiled.l2PeakBytes}B"
   )
   return 0
 
@@ -1423,24 +1413,22 @@ public def cmdCompileMatmul (args : List String) : IO UInt32 := do
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-matmul failed: {e}"; return 1
 
-  let manifest := renderMatmulManifestJson compiled
+  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: compile-matmul failed: {e}"; return 1
+
+  let manifest := renderMatmulManifestJson compiled vh
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir vh manifest
   catch e =>
     IO.eprintln s!"error: failed to write matmul outputs to '{dirStr}': {e}"
     return 1
 
   IO.println (
-    s!"compiled {target.name} matmul (B={spec.b}, M={spec.m}, K={spec.k}, N={spec.n}, " ++
-    s!"trA={spec.transposeA}, trB={spec.transposeB}, tasks={compiled.taskCount}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+    s!"compiled {vh.info.target.name} matmul (B={spec.b}, M={spec.m}, K={spec.k}, N={spec.n}, " ++
+    s!"trA={spec.transposeA}, trB={spec.transposeB}, tasks={vh.info.taskStream.taskCount}) to {dirStr}: " ++
+    s!"hwx={vh.hwx.size}B scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
   )
   return 0
 
