@@ -158,51 +158,58 @@ type GraphQuantSpec struct {
 // Note: Bias is stored as json.RawMessage so the same JSON field name "bias" can hold
 // a filename string or boolean on conv nodes, or a numeric scalar on PE chain nodes.
 type GraphNodeSpec struct {
-	ID           string          `json:"id"`
-	Op           string          `json:"op"`
-	Inputs       []string        `json:"inputs"`
-	OutPlacement string          `json:"out_placement,omitempty"`
-	Mode         string          `json:"mode,omitempty"`
-	Cin          int             `json:"cin,omitempty"`
-	Cout         int             `json:"cout,omitempty"`
-	K            int             `json:"k,omitempty"`
-	N            int             `json:"n,omitempty"`
-	Stride       int             `json:"stride,omitempty"`
-	Pad          string          `json:"pad,omitempty"`
-	Weights      string          `json:"weights,omitempty"`
-	Quant        *GraphQuantSpec `json:"quant,omitempty"`
-	Bias         json.RawMessage `json:"bias,omitempty"`
-	HasBias      bool            `json:"has_bias,omitempty"`
-	Relu         bool            `json:"relu,omitempty"`
-	Act          *GraphActSpec   `json:"act,omitempty"`
-	PeOp         string          `json:"pe_op,omitempty"`
-	Alpha        *float64        `json:"alpha,omitempty"`
-	Beta         *float64        `json:"beta,omitempty"`
-	InScale      *float64        `json:"in_scale,omitempty"`
-	Scale        *float64        `json:"scale,omitempty"`
-	Scalar       *float64        `json:"scalar,omitempty"`
-	KH           int             `json:"kh,omitempty"`
-	KW           int             `json:"kw,omitempty"`
-	SH           int             `json:"sh,omitempty"`
-	SW           int             `json:"sw,omitempty"`
-	PT           int             `json:"pt,omitempty"`
-	PB           int             `json:"pb,omitempty"`
-	PL           int             `json:"pl,omitempty"`
-	PR           int             `json:"pr,omitempty"`
-	ExcludePad   *bool           `json:"exclude_pad,omitempty"`
-	ReduceOp     string          `json:"reduce_op,omitempty"`
-	Axes         string          `json:"axes,omitempty"`
-	Eps          *float64        `json:"eps,omitempty"`
-	Perm         []int           `json:"perm,omitempty"`
-	Begin        []int           `json:"begin,omitempty"`
-	End          []int           `json:"end,omitempty"`
-	Step         []int           `json:"step,omitempty"`
-	Axis         *int            `json:"axis,omitempty"`
-	OutShape     []int           `json:"out_shape,omitempty"`
-	Blocksize    int             `json:"blocksize,omitempty"`
-	Heads        int             `json:"heads,omitempty"`
-	TransposeA   bool            `json:"transpose_a,omitempty"`
-	TransposeB   bool            `json:"transpose_b,omitempty"`
+	ID            string          `json:"id"`
+	Op            string          `json:"op"`
+	Inputs        []string        `json:"inputs"`
+	OutPlacement  string          `json:"out_placement,omitempty"`
+	Mode          string          `json:"mode,omitempty"`
+	Cin           int             `json:"cin,omitempty"`
+	Cout          int             `json:"cout,omitempty"`
+	K             int             `json:"k,omitempty"`
+	N             int             `json:"n,omitempty"`
+	Stride        int             `json:"stride,omitempty"`
+	Pad           string          `json:"pad,omitempty"`
+	Weights       string          `json:"weights,omitempty"`
+	Quant         *GraphQuantSpec `json:"quant,omitempty"`
+	Bias          json.RawMessage `json:"bias,omitempty"`
+	HasBias       bool            `json:"has_bias,omitempty"`
+	Relu          bool            `json:"relu,omitempty"`
+	Act           *GraphActSpec   `json:"act,omitempty"`
+	PeOp          string          `json:"pe_op,omitempty"`
+	Alpha         *float64        `json:"alpha,omitempty"`
+	Beta          *float64        `json:"beta,omitempty"`
+	InScale       *float64        `json:"in_scale,omitempty"`
+	Scale         *float64        `json:"scale,omitempty"`
+	Scalar        *float64        `json:"scalar,omitempty"`
+	KH            int             `json:"kh,omitempty"`
+	KW            int             `json:"kw,omitempty"`
+	SH            int             `json:"sh,omitempty"`
+	SW            int             `json:"sw,omitempty"`
+	DH            int             `json:"dh,omitempty"`
+	DW            int             `json:"dw,omitempty"`
+	PT            int             `json:"pt,omitempty"`
+	PB            int             `json:"pb,omitempty"`
+	PL            int             `json:"pl,omitempty"`
+	PR            int             `json:"pr,omitempty"`
+	Group         int             `json:"group,omitempty"`
+	Strides       []int           `json:"strides,omitempty"`
+	Dilations     []int           `json:"dilations,omitempty"`
+	Pads          []int           `json:"pads,omitempty"`
+	OutputPadding []int           `json:"output_padding,omitempty"`
+	ExcludePad    *bool           `json:"exclude_pad,omitempty"`
+	ReduceOp      string          `json:"reduce_op,omitempty"`
+	Axes          string          `json:"axes,omitempty"`
+	Eps           *float64        `json:"eps,omitempty"`
+	Perm          []int           `json:"perm,omitempty"`
+	Begin         []int           `json:"begin,omitempty"`
+	End           []int           `json:"end,omitempty"`
+	Step          []int           `json:"step,omitempty"`
+	Axis          *int            `json:"axis,omitempty"`
+	OutShape      []int           `json:"out_shape,omitempty"`
+	Blocksize     int             `json:"blocksize,omitempty"`
+	Heads         int             `json:"heads,omitempty"`
+	TransposeA    bool            `json:"transpose_a,omitempty"`
+	TransposeB    bool            `json:"transpose_b,omitempty"`
 }
 
 // EffectiveCin returns Cin if set, otherwise K (for linear nodes).
@@ -554,6 +561,86 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				}
 			} else {
 				out, err = Conv2d3x3PadAct(x, nw.Weights, cout, nw.Bias, stride, pad, groups, actSpec)
+			}
+
+		case "conv_transpose", "convtranspose":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			if nd.Relu || nd.Act != nil {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): fused activation (relu/act) is not supported on conv_transpose", nd.ID, nd.Op)
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			}
+			nw, ok := nodeWeights[nd.ID]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q: missing weights", nd.ID)
+			}
+			kh, kw := nd.KH, nd.KW
+			if kh == 0 && nd.K > 0 {
+				kh = nd.K
+			}
+			if kw == 0 && nd.K > 0 {
+				kw = nd.K
+			}
+			sh, sw := nd.SH, nd.SW
+			if len(nd.Strides) > 0 {
+				if len(nd.Strides) != 2 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): strides must have length 2, got %d", nd.ID, nd.Op, len(nd.Strides))
+				}
+				if nd.Strides[0] <= 0 || nd.Strides[1] <= 0 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): strides must be > 0, got %v", nd.ID, nd.Op, nd.Strides)
+				}
+				sh, sw = nd.Strides[0], nd.Strides[1]
+			} else if sh == 0 && sw == 0 && nd.Stride > 0 {
+				sh, sw = nd.Stride, nd.Stride
+			}
+			dh, dw := nd.DH, nd.DW
+			if len(nd.Dilations) > 0 {
+				if len(nd.Dilations) != 2 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): dilations must have length 2, got %d", nd.ID, nd.Op, len(nd.Dilations))
+				}
+				if nd.Dilations[0] <= 0 || nd.Dilations[1] <= 0 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): dilations must be > 0, got %v", nd.ID, nd.Op, nd.Dilations)
+				}
+				dh, dw = nd.Dilations[0], nd.Dilations[1]
+			}
+			pt, pl, pb, pr := nd.PT, nd.PL, nd.PB, nd.PR
+			if len(nd.Pads) > 0 {
+				if len(nd.Pads) != 4 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): pads must have length 4, got %d", nd.ID, nd.Op, len(nd.Pads))
+				}
+				pt, pl, pb, pr = nd.Pads[0], nd.Pads[1], nd.Pads[2], nd.Pads[3]
+			}
+			opH, opW := 0, 0
+			if len(nd.OutputPadding) > 0 {
+				if len(nd.OutputPadding) != 2 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): output_padding must have length 2, got %d", nd.ID, nd.Op, len(nd.OutputPadding))
+				}
+				opH, opW = nd.OutputPadding[0], nd.OutputPadding[1]
+			}
+			ctSpec := ConvTransposeSpec{
+				Cout:  nd.Cout,
+				KH:    kh,
+				KW:    kw,
+				SH:    sh,
+				SW:    sw,
+				DH:    dh,
+				DW:    dw,
+				PT:    pt,
+				PL:    pl,
+				PB:    pb,
+				PR:    pr,
+				OpH:   opH,
+				OpW:   opW,
+				Group: nd.Group,
+			}
+			if exactHW {
+				out, err = ConvTranspose2dQ1516(x, nw.Weights, nw.Bias, ctSpec)
+			} else {
+				out, err = ConvTranspose2d(x, nw.Weights, nw.Bias, ctSpec)
 			}
 
 		case "pe":

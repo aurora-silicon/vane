@@ -344,83 +344,206 @@ private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
   else s!"{nd.opType.toLower}_{idx}"
 
-/-- Lower ONNX `DepthToSpace` (`blocksize = b >= 2`, `mode ∈ {"DCR", "CRD"}`) on 4D `[1, C, H, W]`
-    into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
-    `<= 128` T-mode tiling. -/
-private def emitDepthToSpaceIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (c h w b : Nat) (mode lbl ctx : String)
+/-- Compute concrete ONNX `ConvTranspose` pads `[pT, pL, pB, pR]` and output spatial dims `(ho, wo)`. -/
+private def computeConvTransposePads
+    (h w kh kw sh sw dh dw opH opW : Nat)
+    (autoPad : String) (rawPads? : Option (Array Int)) (outShape? : Option (Array Int))
+    (ctx : String) :
+    Except String (Array Nat × Nat × Nat) := do
+  let ekH := (kh - 1) * dh + 1
+  let ekW := (kw - 1) * dw + 1
+  let baseH := sh * (h - 1) + ekH
+  let baseW := sw * (w - 1) + ekW
+  let rawH := baseH + opH
+  let rawW := baseW + opW
+  let maxOpH := Nat.max sh dh
+  let maxOpW := Nat.max sw dw
+  let validAuto := autoPad == "" || autoPad == "NOTSET" || autoPad == "VALID" ||
+    autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER"
+  if !validAuto then
+    throw s!"{ctx}: ConvTranspose unsupported auto_pad '{autoPad}'"
+  let checkDerivedIn (pt pl pb pr oh ow : Nat) : Except String Unit := do
+    if oh + pt + pb < opH + ekH || ow + pl + pr < opW + ekW then
+      throw s!"{ctx}: ConvTranspose output dims [{oh},{ow}] with pads [{pt},{pl},{pb},{pr}] smaller than output_padding+effective kernel [{opH + ekH},{opW + ekW}]"
+    let derivedH := (oh + pt + pb - opH - ekH) / sh + 1
+    let derivedW := (ow + pl + pr - opW - ekW) / sw + 1
+    if derivedH != h || derivedW != w then
+      throw s!"{ctx}: ConvTranspose output dims [{oh},{ow}] incompatible with input [{h},{w}] (derived input [{derivedH},{derivedW}])"
+    if oh + pt + pb >= baseH + maxOpH || ow + pl + pr >= baseW + maxOpW then
+      throw s!"{ctx}: ConvTranspose output dims [{oh},{ow}] incompatible with input [{h},{w}] (exceeds max output_padding [{maxOpH - 1},{maxOpW - 1}])"
+  match outShape? with
+  | some os =>
+    if os.size != 2 || os[0]! <= 0 || os[1]! <= 0 then
+      throw s!"{ctx}: ConvTranspose output_shape must be 2 positive ints, got {os.toList}"
+    let oh := os[0]!.toNat; let ow := os[1]!.toNat
+    if autoPad == "VALID" then
+      if oh < rawH || ow < rawW then
+        throw s!"{ctx}: ConvTranspose output_shape [{oh},{ow}] incompatible with auto_pad='VALID' (requires >= [{rawH},{rawW}])"
+      checkDerivedIn 0 0 0 0 oh ow
+      pure (#[0, 0, 0, 0], oh, ow)
+    else
+      let totalPadH := if rawH >= oh then rawH - oh else 0
+      let totalPadW := if rawW >= ow then rawW - ow else 0
+      -- Per ONNX ConvTranspose spec, when `output_shape` is specified, `pads` values are ignored;
+      -- SAME_UPPER puts `totalPad / 2` at start, while SAME_LOWER / NOTSET / default puts
+      -- `totalPad - totalPad / 2 = (totalPad + 1) / 2` at start.
+      let (pt, pl) :=
+        if autoPad == "SAME_UPPER" then (totalPadH / 2, totalPadW / 2)
+        else ((totalPadH + 1) / 2, (totalPadW + 1) / 2)
+      let pb := totalPadH - pt; let pr := totalPadW - pl
+      checkDerivedIn pt pl pb pr oh ow
+      pure (#[pt, pl, pb, pr], oh, ow)
+  | none =>
+    match autoPad with
+    | "VALID" =>
+      pure (#[0, 0, 0, 0], rawH, rawW)
+    | "SAME_UPPER" =>
+      let oh := h * sh; let ow := w * sw
+      let totalPadH := if rawH >= oh then rawH - oh else 0
+      let totalPadW := if rawW >= ow then rawW - ow else 0
+      let pt := totalPadH / 2; let pl := totalPadW / 2
+      let pb := totalPadH - pt; let pr := totalPadW - pl
+      checkDerivedIn pt pl pb pr oh ow
+      pure (#[pt, pl, pb, pr], oh, ow)
+    | "SAME_LOWER" =>
+      let oh := h * sh; let ow := w * sw
+      let totalPadH := if rawH >= oh then rawH - oh else 0
+      let totalPadW := if rawW >= ow then rawW - ow else 0
+      let pt := (totalPadH + 1) / 2; let pl := (totalPadW + 1) / 2
+      let pb := totalPadH - pt; let pr := totalPadW - pl
+      checkDerivedIn pt pl pb pr oh ow
+      pure (#[pt, pl, pb, pr], oh, ow)
+    | _ =>
+      let rawPads := rawPads?.getD #[0, 0, 0, 0]
+      if rawPads.size != 4 then
+        throw s!"{ctx}: ConvTranspose pads must have length 4, got {rawPads.size}"
+      for p in rawPads do
+        if p < 0 then throw s!"{ctx}: ConvTranspose negative pad {p}"
+      let pt := rawPads[0]!.toNat; let pl := rawPads[1]!.toNat
+      let pb := rawPads[2]!.toNat; let pr := rawPads[3]!.toNat
+      if rawH <= pt + pb || rawW <= pl + pr then
+        throw s!"{ctx}: ConvTranspose pads [{pt},{pl},{pb},{pr}] leave non-positive output dims from raw [{rawH},{rawW}]"
+      pure (#[pt, pl, pb, pr], rawH - pt - pb, rawW - pl - pr)
+
+/-- Compute minimal hardware-native `(padBefore, padAfter, pk, convDim)` for one polyphase axis
+    given input extent `dim`, target grid extent `gridDim >= 1`, and active input-offset range `[minD, maxD]`.
+    Guarantees `padBefore < pk`, `padAfter < pk`, `convDim >= gridDim`, `d + padBefore ∈ [0, pk)`,
+    and avoids the H16 `2×2` `padBefore=0` overhang condition. -/
+private def computePolyphaseAxisGeometry (dim gridDim : Nat) (minD maxD : Int) :
+    Nat × Nat × Nat × Nat :=
+  let pt0 : Nat := Nat.max
+    (if minD < 0 then (-minD).toNat else 0)
+    (if gridDim > dim then gridDim - dim else 0)
+  let needKFromMax : Nat :=
+    if (pt0 : Int) + maxD + 1 > 0 then ((pt0 : Int) + maxD + 1).toNat else 1
+  let pk0 : Nat := Nat.max 1 (Nat.max (pt0 + 1) needKFromMax)
+  let pb0 : Nat :=
+    if gridDim + pk0 - 1 > dim + pt0 then gridDim + pk0 - 1 - (dim + pt0) else 0
+  let (pt, pk, pb) :=
+    if pk0 == 2 && pt0 == 0 && pb0 > 0 then (1, 3, pb0)
+    else (pt0, pk0, pb0)
+  let convDim := dim + pt + pb - pk + 1
+  (pt, pb, pk, convDim)
+
+/-- Lower rectangular `(sH, sW)` depth-to-space (`sH >= 1, sW >= 1, sH * sW >= 2`, `mode ∈ {"DCR", "CRD"}`)
+    on 4D `[1, C, H, W]` into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`)
+    with 64B-aligned `<= 128` T-mode tiling. -/
+private def emitRectDepthToSpaceIR
+    (xVid0 : ValueId) (xTy0 : TensorType) (c h w sH sW : Nat) (mode lbl ctx : String)
     (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
     Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
   let mut nodes := nodes0
   let mut tyOf := tyOf0
   let mut nextId := nextId0
-  let b2 := b * b
-  let cOut := c / b2
-  let c1 := b * cOut
+  let p := sH * sW
+  let cOut := c / p
+  let c1 := sH * cOut
 
   -- Step 0: Reorder channels from DCR (by, bx, cOut) or CRD (cOut, by, bx)
-  -- into (bx, by, cOut) via b*b channel slices + concat(axis=1).
-  let mut chSlices : Array ValueId := Array.mkEmpty b2
-  let slChTy : TensorType := { shape := #[1, cOut, h, w], dtype := xTy0.dtype }
-  for bx in [:b] do
-    for byIdx in [:b] do
-      let sv := nextId; nextId := nextId + 1
-      let (beg, en, st) :=
-        if mode == "DCR" then
-          let c0 := (byIdx * b + bx) * cOut
-          (#[0, c0, 0, 0], #[1, c0 + cOut, h, w], #[1, 1, 1, 1])
-        else
-          let c0 := byIdx * b + bx
-          (#[0, c0, 0, 0], #[1, c, h, w], #[1, b2, 1, 1])
+  -- into (bx, by, cOut) via sW*sH channel slices + concat(axis=1).
+  -- When mode == "DCR" and either sH == 1 or sW == 1, input is already in (bx, by, cOut) order!
+  let reordVid ←
+    if mode == "DCR" && (sH == 1 || sW == 1) then
+      pure xVid0
+    else
+      let mut chSlices : Array ValueId := Array.mkEmpty p
+      let slChTy : TensorType := { shape := #[1, cOut, h, w], dtype := xTy0.dtype }
+      for bx in [:sW] do
+        for byIdx in [:sH] do
+          let sv := nextId; nextId := nextId + 1
+          let (beg, en, st) :=
+            if mode == "DCR" then
+              let c0 := (byIdx * sW + bx) * cOut
+              (#[0, c0, 0, 0], #[1, c0 + cOut, h, w], #[1, 1, 1, 1])
+            else
+              let c0 := byIdx * sW + bx
+              (#[0, c0, 0, 0], #[1, c, h, w], #[1, p, 1, 1])
+          nodes := nodes.push {
+            name := s!"{lbl}_ch_{bx}_{byIdx}"
+            op := .core (.slice beg en st)
+            inputs := #[xVid0]
+            outputs := #[(sv, slChTy)]
+          }
+          tyOf := tyOf.push (sv, slChTy)
+          chSlices := chSlices.push sv
+      let rv := nextId; nextId := nextId + 1
+      let reordTy : TensorType := { shape := #[1, c, h, w], dtype := xTy0.dtype }
       nodes := nodes.push {
-        name := s!"{lbl}_ch_{bx}_{byIdx}"
-        op := .core (.slice beg en st)
-        inputs := #[xVid0]
-        outputs := #[(sv, slChTy)]
+        name := s!"{lbl}_reord"
+        op := .core (.concat 1)
+        inputs := chSlices
+        outputs := #[(rv, reordTy)]
       }
-      tyOf := tyOf.push (sv, slChTy)
-      chSlices := chSlices.push sv
-  let reordVid := nextId; nextId := nextId + 1
-  let reordTy : TensorType := { shape := #[1, c, h, w], dtype := xTy0.dtype }
-  nodes := nodes.push {
-    name := s!"{lbl}_reord"
-    op := .core (.concat 1)
-    inputs := chSlices
-    outputs := #[(reordVid, reordTy)]
-  }
-  tyOf := tyOf.push (reordVid, reordTy)
+      tyOf := tyOf.push (rv, reordTy)
+      pure rv
 
-  -- Phase 1: W-interleave [1, b*c1, H, W] (bx, by, cOut, y, x) -> [1, c1, H, W*b] (by, cOut, y, x, bx).
-  let emitD2SWBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
+  -- Phase 1: W-interleave [1, sW*c1, H, W] (bx, by, cOut, y, x) -> [1, c1, H, W*sW] (by, cOut, y, x, bx).
+  let emitD2SWBlock := fun (inV : ValueId) (bh bw : Nat) (tag finalNm : String)
       (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
     let t1 := nid; let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3; let t5 := nid + 4
     let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
-    let ty2 : TensorType := { shape := #[1, b, c1 * bw, bh], dtype := xTy0.dtype }
-    let ty3 : TensorType := { shape := #[1, c1 * bw, b, bh], dtype := xTy0.dtype }
-    let ty4 : TensorType := { shape := #[1, c1, bw * b, bh], dtype := xTy0.dtype }
-    let ty5 : TensorType := { shape := #[1, c1, bh, bw * b], dtype := xTy0.dtype }
+    let ty2 : TensorType := { shape := #[1, sW, c1 * bw, bh], dtype := xTy0.dtype }
+    let ty3 : TensorType := { shape := #[1, c1 * bw, sW, bh], dtype := xTy0.dtype }
+    let ty4 : TensorType := { shape := #[1, c1, bw * sW, bh], dtype := xTy0.dtype }
+    let ty5 : TensorType := { shape := #[1, c1, bh, bw * sW], dtype := xTy0.dtype }
     let nds' := nds
       |>.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
       |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
       |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[t2], outputs := #[(t3, ty3)] }
       |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
-      |>.push { name := s!"{tag}_tr3", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
+      |>.push { name := finalNm, op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
     let tm' := tm.push (t1, ty1) |>.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4) |>.push (t5, ty5)
     (t5, nds', tm', nid + 5)
 
-  let wOut := w * b
-  let hOut := h * b
+  let wOut := w * sW
+  let hOut := h * sH
   let midVid ←
-    if h <= 128 && wOut <= 128 && c1 * w <= 16384 then
-      let (vW, nds', tm', nid') := emitD2SWBlock reordVid h w s!"{lbl}_w" nodes tyOf nextId
+    if sW == 1 then
+      pure reordVid
+    else if h <= 128 && wOut <= 128 && c1 * w <= 16384 then
+      let needsCopyGuard := sH == 1 && wOut > h
+      let finalW := if sH == 1 && !needsCopyGuard then lbl else s!"{lbl}_w_tr3"
+      let (vW, nds', tm', nid') := emitD2SWBlock reordVid h w s!"{lbl}_w" finalW nodes tyOf nextId
       nodes := nds'; tyOf := tm'; nextId := nid'
-      pure vW
+      if needsCopyGuard then
+        let cv := nextId; nextId := nextId + 1
+        let cTy : TensorType := { shape := #[1, c1, h, wOut], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := lbl
+          op := .core (.lut .copy)
+          inputs := #[vW]
+          outputs := #[(cv, cTy)]
+        }
+        tyOf := tyOf.push (cv, cTy)
+        pure cv
+      else
+        pure vW
     else
       let hStep := min h 128
-      let rawMaxW := min (128 / b) (16384 / c1)
+      let rawMaxW := min (128 / sW) (16384 / c1)
       let wStep := if wOut <= 128 && c1 * w <= 16384 then w else (rawMaxW / 32) * 32
-      if wStep == 0 || wStep * b > 128 || c1 * wStep > 16384 || (w > wStep && wStep % 32 != 0) then
-        throw s!"{ctx}: DepthToSpace blocksize={b} on [1,{c},{h},{w}] cannot be tiled into 64B-aligned <=128 chunks"
+      if wStep == 0 || wStep * sW > 128 || c1 * wStep > 16384 || (w > wStep && wStep % 32 != 0) then
+        throw s!"{ctx}: DepthToSpace stride=({sH},{sW}) on [1,{c},{h},{w}] cannot be tiled into 64B-aligned <=128 chunks"
       let nH := ceilDiv h hStep
       let nW := ceilDiv w wStep
       let mut hBandVids : Array ValueId := Array.mkEmpty nH
@@ -438,7 +561,7 @@ private def emitDepthToSpaceIR
             outputs := #[(slV, slTy)]
           }
           tyOf := tyOf.push (slV, slTy)
-          let (vB, nds', tm', nid') := emitD2SWBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
+          let (vB, nds', tm', nid') := emitD2SWBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" s!"{lbl}_w_{hi}_{wi}_tr3" nodes tyOf nextId
           nodes := nds'; tyOf := tm'; nextId := nid'
           wBandVids := wBandVids.push vB
         let rowBandV ←
@@ -460,7 +583,7 @@ private def emitDepthToSpaceIR
         let fv := nextId; nextId := nextId + 1
         let fTy : TensorType := { shape := #[1, c1, h, wOut], dtype := xTy0.dtype }
         nodes := nodes.push {
-          name := s!"{lbl}_hcat"
+          name := if sH == 1 then lbl else s!"{lbl}_hcat"
           op := .core (.concat 2)
           inputs := hBandVids
           outputs := #[(fv, fTy)]
@@ -468,13 +591,13 @@ private def emitDepthToSpaceIR
         tyOf := tyOf.push (fv, fTy)
         pure fv
 
-  -- Phase 2: H-interleave [1, b*cOut, H, W*b] (by, cOut, y, x_out) -> [1, cOut, H*b, W*b].
+  -- Phase 2: H-interleave [1, sH*cOut, H, W*sW] (by, cOut, y, x_out) -> [1, cOut, H*sH, W*sW].
   let emitD2SHBlock := fun (inV : ValueId) (bh : Nat) (tag finalNm : String)
       (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
     let u1 := nid; let u2 := nid + 1; let u3 := nid + 2
-    let ty1 : TensorType := { shape := #[1, b, cOut * bh, wOut], dtype := xTy0.dtype }
-    let ty2 : TensorType := { shape := #[1, cOut * bh, b, wOut], dtype := xTy0.dtype }
-    let ty3 : TensorType := { shape := #[1, cOut, bh * b, wOut], dtype := xTy0.dtype }
+    let ty1 : TensorType := { shape := #[1, sH, cOut * bh, wOut], dtype := xTy0.dtype }
+    let ty2 : TensorType := { shape := #[1, cOut * bh, sH, wOut], dtype := xTy0.dtype }
+    let ty3 : TensorType := { shape := #[1, cOut, bh * sH, wOut], dtype := xTy0.dtype }
     let nds' := nds
       |>.push { name := s!"{tag}_hrs1", op := .core (.reshape ty1.shape), inputs := #[inV], outputs := #[(u1, ty1)] }
       |>.push { name := s!"{tag}_htr", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[u1], outputs := #[(u2, ty2)] }
@@ -483,7 +606,9 @@ private def emitDepthToSpaceIR
     (u3, nds', tm', nid + 3)
 
   let outVid ←
-    if cOut * h <= 16384 then
+    if sH == 1 then
+      pure midVid
+    else if cOut * h <= 16384 then
       let (ov, nds', tm', nid') := emitD2SHBlock midVid h lbl lbl nodes tyOf nextId
       nodes := nds'; tyOf := tm'; nextId := nid'
       pure ov
@@ -516,6 +641,263 @@ private def emitDepthToSpaceIR
       tyOf := tyOf.push (fv, fTy)
       pure fv
   pure (outVid, nodes, tyOf, nextId)
+
+/-- Lower ONNX `DepthToSpace` (`blocksize = b >= 2`, `mode ∈ {"DCR", "CRD"}`) on 4D `[1, C, H, W]`
+    into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
+    `<= 128` T-mode tiling. -/
+private def emitDepthToSpaceIR
+    (xVid0 : ValueId) (xTy0 : TensorType) (c h w b : Nat) (mode lbl ctx : String)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) :=
+  emitRectDepthToSpaceIR xVid0 xTy0 c h w b b mode lbl ctx nodes0 tyOf0 nextId0
+
+/-- Lower ONNX `ConvTranspose` on 4D `[1, Cin, H, W]` with constant weight `[Cin, Cout/G, kH, kW]`
+    and optional constant bias `[Cout]` into verified `CoreOp.conv` + rectangular `DepthToSpace`
+    + optional zero-offset `CoreOp.slice`. -/
+private def emitConvTransposeIR
+    (nd : OnnxNode) (inps : Array String) (lbl ctx : String)
+    (opts : LowerOptions) (consts : Array (String × RawConst))
+    (xVid0 : ValueId) (xTy0 : TensorType)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId)
+    (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId × Nat × Array String) := do
+  let mut nodes := nodes0
+  let mut tyOf := tyOf0
+  let mut nextId := nextId0
+  let mut sfUsed := sfUsed0
+  let mut sfCounted := sfCounted0
+
+  if xTy0.shape.size != 4 then
+    throw s!"{ctx}: ConvTranspose requires 4D [1,C,H,W] input, got rank {xTy0.shape.size} ({xTy0.shape.toList})"
+  if xTy0.shape[0]! != 1 then
+    throw s!"{ctx}: ConvTranspose batch dimension N={xTy0.shape[0]!} != 1"
+  let cin := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+  if cin == 0 || h == 0 || w == 0 then
+    throw s!"{ctx}: ConvTranspose input dims [1,{cin},{h},{w}] must all be > 0"
+  if inps[1]!.isEmpty then
+    throw s!"{ctx}: ConvTranspose missing weight input"
+  let some wc := lookupAssoc consts inps[1]!
+    | throw s!"{ctx}: ConvTranspose weight '{inps[1]!}' must be a constant initializer"
+  if wc.dims.size != 4 then
+    throw s!"{ctx}: ConvTranspose weight must be 4D [Cin,Cout/G,kH,kW], got shape {wc.dims.toList}"
+  let wCin := wc.dims[0]!; let coutPerG := wc.dims[1]!
+  let kh := wc.dims[2]!; let kw := wc.dims[3]!
+  if wCin != cin || coutPerG == 0 || kh == 0 || kw == 0 then
+    throw s!"{ctx}: incompatible ConvTranspose weight shape {wc.dims.toList} for Cin={cin}"
+  if let some kShape := nd.attrInts? "kernel_shape" then
+    if kShape.size != 2 || kShape[0]! != (kh : Int) || kShape[1]! != (kw : Int) then
+      throw s!"{ctx}: ConvTranspose kernel_shape {kShape.toList} != weight kernel dims [{kh},{kw}]"
+  let groupInt := nd.attrInt "group" 1
+  if groupInt <= 0 then
+    throw s!"{ctx}: ConvTranspose invalid group={groupInt}"
+  let group := groupInt.toNat
+  if cin % group != 0 then
+    throw s!"{ctx}: incompatible ConvTranspose channels Cin={cin} not divisible by group={group}"
+  let cinPerG := cin / group
+  let cout := coutPerG * group
+  let (sh, sw) ← match nd.attrInts? "strides" with
+    | some st =>
+      if st.size != 2 || st[0]! <= 0 || st[1]! <= 0 then
+        throw s!"{ctx}: ConvTranspose strides must be 2 positive ints, got {st.toList}"
+      pure (st[0]!.toNat, st[1]!.toNat)
+    | none => pure (1, 1)
+  let (dh, dw) ← match nd.attrInts? "dilations" with
+    | some ds =>
+      if ds.size != 2 || ds[0]! <= 0 || ds[1]! <= 0 then
+        throw s!"{ctx}: ConvTranspose dilations must be 2 positive ints, got {ds.toList}"
+      pure (ds[0]!.toNat, ds[1]!.toNat)
+    | none => pure (1, 1)
+  let (opH, opW) ← match nd.attrInts? "output_padding" with
+    | some ops =>
+      if ops.size != 2 then
+        throw s!"{ctx}: ConvTranspose output_padding must have length 2, got {ops.toList}"
+      let maxH := Nat.max sh dh; let maxW := Nat.max sw dw
+      if ops[0]! < 0 || ops[1]! < 0 || ops[0]! >= (maxH : Int) || ops[1]! >= (maxW : Int) then
+        throw s!"{ctx}: ConvTranspose invalid output_padding {ops.toList} (must satisfy 0 <= opH < max({sh},{dh}) and 0 <= opW < max({sw},{dw}))"
+      pure (ops[0]!.toNat, ops[1]!.toNat)
+    | none => pure (0, 0)
+  let autoPad := (← nd.attrStringChecked "auto_pad" "NOTSET").toUpper
+  let (pads4, ho, wo) ← computeConvTransposePads h w kh kw sh sw dh dw opH opW
+    autoPad (nd.attrInts? "pads") (nd.attrInts? "output_shape") ctx
+  let pt := pads4[0]!; let pl := pads4[1]!
+  if (sh > 1 || sw > 1) && !opts.allowViewOps then
+    throw s!"{ctx}: ConvTranspose with strides=({sh},{sw}) requires --allow-view-ops=true"
+
+  let wRaw ← wc.float64s
+  if wc.isFromSafeTensors && !sfCounted.contains inps[1]! then
+    sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+  if wRaw.size != cin * coutPerG * kh * kw then
+    throw s!"{ctx}: ConvTranspose weight element count {wRaw.size} != {cin * coutPerG * kh * kw}"
+
+  let bRaw? : Option (Array Float) ←
+    if inps.size >= 3 && !inps[2]!.isEmpty then
+      let some bc := lookupAssoc consts inps[2]!
+        | throw s!"{ctx}: ConvTranspose bias '{inps[2]!}' must be a constant initializer"
+      if bc.dims.size != 1 || bc.dims[0]! != cout then
+        throw s!"{ctx}: ConvTranspose bias '{inps[2]!}' must have shape [{cout}], got {bc.dims.toList}"
+      let bs ← bc.float64s
+      if bc.isFromSafeTensors && !sfCounted.contains inps[2]! then
+        sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+      if bs.size != cout then
+        throw s!"{ctx}: ConvTranspose bias length {bs.size} != Cout={cout}"
+      pure (some bs)
+    else
+      pure none
+
+  -- Collect exact active polyphase taps `(phase, kernelIdx, inputDelta)` per spatial axis
+  let mut yTaps : Array (Nat × Nat × Int) := #[]
+  for byIdx in [:sh] do
+    for ky in [:kh] do
+      let numH : Int := (byIdx : Int) + (pt : Int) - (ky : Int) * (dh : Int)
+      if numH % (sh : Int) == 0 then
+        yTaps := yTaps.push (byIdx, ky, numH / (sh : Int))
+  let mut xTaps : Array (Nat × Nat × Int) := #[]
+  for bxIdx in [:sw] do
+    for kx in [:kw] do
+      let numW : Int := (bxIdx : Int) + (pl : Int) - (kx : Int) * (dw : Int)
+      if numW % (sw : Int) == 0 then
+        xTaps := xTaps.push (bxIdx, kx, numW / (sw : Int))
+
+  let mut minDy : Int := if yTaps.isEmpty then 0 else yTaps[0]!.2.2
+  let mut maxDy : Int := minDy
+  for (_, _, dy) in yTaps do
+    if dy < minDy then minDy := dy
+    if dy > maxDy then maxDy := dy
+  let mut minDx : Int := if xTaps.isEmpty then 0 else xTaps[0]!.2.2
+  let mut maxDx : Int := minDx
+  for (_, _, dx) in xTaps do
+    if dx < minDx then minDx := dx
+    if dx > maxDx then maxDx := dx
+
+  let hGrid := ceilDiv ho sh
+  let wGrid := ceilDiv wo sw
+  let (convPt, convPb, pkH, convH) := computePolyphaseAxisGeometry h hGrid minDy maxDy
+  let (convPl, convPr, pkW, convW) := computePolyphaseAxisGeometry w wGrid minDx maxDx
+
+  -- For group > 1 with spatial upsampling, pack polyphase channels in CRD order
+  -- `((g * coutPerG + ocg) * sh + by) * sw + bx` so each group stays contiguous;
+  -- for group == 1, pack in DCR order `(by * sw + bx) * cout + oc` for zero-copy C-slices.
+  let needsShuffle := sh > 1 || sw > 1
+  let useCrd := group > 1 && needsShuffle
+  let phases := sh * sw
+  let coutPoly := cout * phases
+
+  let wPoly : Array Float := Id.run do
+    let mut arr := Array.replicate (coutPoly * cinPerG * pkH * pkW) 0.0
+    for gi in [:group] do
+      for icg in [:cinPerG] do
+        let ic := gi * cinPerG + icg
+        for ocg in [:coutPerG] do
+          let oc := gi * coutPerG + ocg
+          for (byIdx, ky, dy) in yTaps do
+            let pky := (dy + (convPt : Int)).toNat
+            for (bxIdx, kx, dx) in xTaps do
+              let pkx := (dx + (convPl : Int)).toNat
+              let ocPoly :=
+                if useCrd then (oc * sh + byIdx) * sw + bxIdx
+                else (byIdx * sw + bxIdx) * cout + oc
+              let srcIdx := ((ic * coutPerG + ocg) * kh + ky) * kw + kx
+              let dstIdx := ((ocPoly * cinPerG + icg) * pkH + pky) * pkW + pkx
+              arr := arr.set! dstIdx wRaw[srcIdx]!
+    return arr
+
+  let wVid := nextId; nextId := nextId + 1
+  let wTy : TensorType := { shape := #[coutPoly, cinPerG, pkH, pkW], dtype := .f32 }
+  nodes := nodes.push {
+    name := s!"{lbl}_w"
+    op := .core (.const (.f32 wPoly))
+    inputs := #[]
+    outputs := #[(wVid, wTy)]
+  }
+  tyOf := tyOf.push (wVid, wTy)
+
+  let mut convInps : Array ValueId := #[xVid0, wVid]
+  let mut hasBias := false
+  if let some bRaw := bRaw? then
+    let bPoly : Array Float := Id.run do
+      let mut arr := Array.replicate coutPoly 0.0
+      for oc in [:cout] do
+        let bv := bRaw[oc]!
+        for byIdx in [:sh] do
+          for bxIdx in [:sw] do
+            let ocPoly :=
+              if useCrd then (oc * sh + byIdx) * sw + bxIdx
+              else (byIdx * sw + bxIdx) * cout + oc
+            arr := arr.set! ocPoly bv
+      return arr
+    let bVid := nextId; nextId := nextId + 1
+    let bTy : TensorType := { shape := #[coutPoly], dtype := .f32 }
+    nodes := nodes.push {
+      name := s!"{lbl}_b"
+      op := .core (.const (.f32 bPoly))
+      inputs := #[]
+      outputs := #[(bVid, bTy)]
+    }
+    tyOf := tyOf.push (bVid, bTy)
+    convInps := convInps.push bVid
+    hasBias := true
+
+  let needsFinalCrop :=
+    if needsShuffle then hGrid * sh != ho || wGrid * sw != wo
+    else convH != ho || convW != wo
+  let convOutVid := nextId; nextId := nextId + 1
+  let convOutTy : TensorType := { shape := #[1, coutPoly, convH, convW], dtype := .fp16 }
+  nodes := nodes.push {
+    name := if !needsShuffle && !needsFinalCrop then lbl else s!"{lbl}_conv"
+    op := .core (.conv pkH pkW 1 1 #[convPt, convPl, convPb, convPr] group hasBias .none)
+    inputs := convInps
+    outputs := #[(convOutVid, convOutTy)]
+  }
+  tyOf := tyOf.push (convOutVid, convOutTy)
+
+  let finalVid ←
+    if needsShuffle then
+      let (shufInVid, shufInTy) ←
+        if convH > hGrid || convW > wGrid then
+          let pv := nextId; nextId := nextId + 1
+          let pTy : TensorType := { shape := #[1, coutPoly, hGrid, wGrid], dtype := .fp16 }
+          nodes := nodes.push {
+            name := s!"{lbl}_presl"
+            op := .core (.slice #[0, 0, 0, 0] #[1, coutPoly, hGrid, wGrid] #[1, 1, 1, 1])
+            inputs := #[convOutVid]
+            outputs := #[(pv, pTy)]
+          }
+          tyOf := tyOf.push (pv, pTy)
+          pure (pv, pTy)
+        else
+          pure (convOutVid, convOutTy)
+      let d2sMode := if useCrd then "CRD" else "DCR"
+      let d2sLbl := if needsFinalCrop then s!"{lbl}_d2s" else lbl
+      let (d2sVid, nds', tm', nid') ← emitRectDepthToSpaceIR shufInVid shufInTy
+        coutPoly hGrid wGrid sh sw d2sMode d2sLbl ctx nodes tyOf nextId
+      nodes := nds'; tyOf := tm'; nextId := nid'
+      if needsFinalCrop then
+        let cv := nextId; nextId := nextId + 1
+        let cTy : TensorType := { shape := #[1, cout, ho, wo], dtype := .fp16 }
+        nodes := nodes.push {
+          name := lbl
+          op := .core (.slice #[0, 0, 0, 0] #[1, cout, ho, wo] #[1, 1, 1, 1])
+          inputs := #[d2sVid]
+          outputs := #[(cv, cTy)]
+        }
+        tyOf := tyOf.push (cv, cTy)
+        pure cv
+      else
+        pure d2sVid
+    else if needsFinalCrop then
+      let cv := nextId; nextId := nextId + 1
+      let cTy : TensorType := { shape := #[1, cout, ho, wo], dtype := .fp16 }
+      nodes := nodes.push {
+        name := lbl
+        op := .core (.slice #[0, 0, 0, 0] #[1, cout, ho, wo] #[1, 1, 1, 1])
+        inputs := #[convOutVid]
+        outputs := #[(cv, cTy)]
+      }
+      tyOf := tyOf.push (cv, cTy)
+      pure cv
+    else
+      pure convOutVid
+  pure (finalVid, nodes, tyOf, nextId, sfUsed, sfCounted)
 
 /-- Lower ONNX `SpaceToDepth` (`blocksize = b >= 2`) on 4D `[1, C, H, W]`
     into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
@@ -1050,6 +1432,17 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           valOf := setAssoc valOf out0 out3Vid
         else
           valOf := setAssoc valOf out0 convOutVid
+
+      | "ConvTranspose" =>
+        if inps.size < 2 then
+          throw s!"{ctx}: ConvTranspose requires at least 2 inputs (X, W)"
+        if inps.size > 3 && !(inps.extract 3 inps.size).all String.isEmpty then
+          throw s!"{ctx}: ConvTranspose expects at most 3 inputs (X, W[, B]), got {inps.size}"
+        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let (outVid, nds', tm', nid', sfc', sfs') ← emitConvTransposeIR nd inps lbl ctx opts consts
+          xVid0 xTy0 nodes tyOf nextId sfUsed sfCounted
+        nodes := nds'; tyOf := tm'; nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
+        valOf := setAssoc valOf out0 outVid
 
       | "BatchNormalization" =>
         if inps.size < 5 then throw s!"{ctx}: expected 5 inputs (X, scale, B, mean, var)"
