@@ -36,6 +36,7 @@ import Test.PadResizeE2E
 import Test.Partition
 import Test.CompareWhereE2E
 import Test.SpatialTile
+import Test.VerifyTile
 import Test.NormActGatherE2E
 
 public def main (args : List String) : IO UInt32 := do
@@ -104,6 +105,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => CompareWhereE2ETests.runCompareWhereE2ETests parallel),
     timedSuite "SpatialTileTests.runSpatialTileTests"
       (fun () => SpatialTileTests.runSpatialTileTests parallel),
+    timedSuite "VerifyTileTests.runVerifyTileTests"
+      (fun () => VerifyTileTests.runVerifyTileTests parallel),
     timedSuite "NormActGatherE2ETests.runNormActGatherE2ETests"
       (fun () => NormActGatherE2ETests.runNormActGatherE2ETests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)

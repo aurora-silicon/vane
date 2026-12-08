@@ -631,7 +631,11 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.fuseMatmulTranspose4D_bitExact_coreFp16Sem, "a4dc944b3491e0154463cc48bec6731e3829d7501f76de664dcedd93025e9a8e"),
   (`Vane.Proofs.e2e_strict_verified_fused_concurrent_sound, "30ed303c91ca8bcd00a22c1bc29978a5a516c7f6c414010ea221c4d36dce6626"),
   (`Vane.Proofs.fusion_concrete_firing_witnesses, "05e118a4e9e43548e73cfc25dfb0f9f5629ee0e2cb74409d70cd23604747e9d3"),
-  (`Vane.Proofs.evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs, "389f5355a400bf5d38d56188c41a4030598abd9fcc188c67b4ef21640b607aa9")
+  (`Vane.Proofs.evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs, "389f5355a400bf5d38d56188c41a4030598abd9fcc188c67b4ef21640b607aa9"),
+  (`Vane.Proofs.verifyTiled_e2e_concurrent_sound, "901a59543880bc3902e5e49ad6717f10f9b122893d44b8334113f768b2facd8a"),
+  (`Vane.Proofs.s_verifyTiled_e2e_concurrent_unfolded, "2874b3ba1d0002626c144aef06a7232b29b9629512eef50267898104e2bd191b"),
+  (`Vane.Proofs.e2e_core_to_tiled_concurrent_sound, "a1a91c5d08c2fba9afd8dbb73d00f7a11a803d843e517aad763e8a3977e06d08"),
+  (`Vane.Proofs.s_e2e_core_to_tiled_concurrent_unfolded, "bfdc53ac671a126074f662a099968deb4602fcc58a07b24694ec52c5bdd0a7e3")
 ]
 
 structure Report where
