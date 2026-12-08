@@ -1,13 +1,8 @@
 package ane
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,8 +10,6 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
-
-	"github.com/aurora-silicon/vane/internal/ref"
 )
 
 // Linux accel/ane ABI v2 (H14) constants matching uapi/drm/ane_accel.h.
@@ -293,13 +286,8 @@ func ValidateV2Bundle(b *V2Bundle) error {
 // to baseDir, and validates the resulting bundle.
 func ParseV2Bundle(data []byte, baseDir string) (*V2Bundle, error) {
 	var raw rawV2Bundle
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("parse v2 bundle manifest: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, errors.New("parse v2 bundle manifest: trailing data after JSON object")
+	if err := strictUnmarshalJSON(data, &raw, "parse v2 bundle manifest"); err != nil {
+		return nil, err
 	}
 
 	prio := uint32(DefaultPriorityV2)
@@ -330,10 +318,7 @@ func ParseV2Bundle(data []byte, baseDir string) (*V2Bundle, error) {
 
 	sections := make([]V2SectionSpec, len(raw.Sections))
 	for i, s := range raw.Sections {
-		secPath := s.File
-		if !filepath.IsAbs(secPath) {
-			secPath = filepath.Join(baseDir, secPath)
-		}
+		secPath := resolveRelativePath(baseDir, s.File)
 		payload, err := os.ReadFile(secPath)
 		if err != nil {
 			return nil, fmt.Errorf("read v2 section id %d (%q): %w", s.ID, secPath, err)
@@ -404,15 +389,10 @@ func ExecuteV2(
 	if opts.InPlace {
 		return nil, RunReport{}, errors.New("--in-place is not supported for ABI v2 execution (BOs are always mmap-backed)")
 	}
-	runs := opts.Runs
-	if runs <= 0 {
-		runs = 1
+	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
-	warmup := opts.Warmup
-	if warmup < 0 {
-		return nil, RunReport{}, fmt.Errorf("--warmup must be >= 0, got %d", warmup)
-	}
-	totalRuns := warmup + runs
 
 	var inputIndices []int
 	var outputIndices []int
@@ -468,20 +448,8 @@ func ExecuteV2(
 		allocAlign = uint64(ps)
 	}
 
-	type allocBO struct {
-		handle uint32
-		mapped []byte
-	}
-	var allocated []allocBO
-	defer func() {
-		for i := len(allocated) - 1; i >= 0; i-- {
-			if allocated[i].mapped != nil {
-				_ = tr.Munmap(allocated[i].mapped)
-				allocated[i].mapped = nil
-			}
-			_ = tr.BoFree(fd, allocated[i].handle)
-		}
-	}()
+	pool := newBOPool(tr, fd)
+	defer pool.Close()
 
 	// 1. Allocate, populate, and unmap section BOs.
 	secEntries := make([]SectionV2, len(bundle.Sections))
@@ -491,26 +459,19 @@ func ExecuteV2(
 		if !ok || boSize > uint64(math.MaxInt) {
 			return nil, RunReport{}, fmt.Errorf("section id %d BO size overflow", sec.ID)
 		}
-		bo, err := tr.BoInit(fd, boSize)
+		label := fmt.Sprintf("section id %d", sec.ID)
+		handle, mm, idx, err := pool.AllocAndMap(boSize, label)
 		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("BO_INIT section id %d (%d bytes): %w", sec.ID, boSize, err)
+			return nil, RunReport{}, err
 		}
-		idx := len(allocated)
-		allocated = append(allocated, allocBO{handle: bo.Handle})
-		mm, err := tr.Mmap(fd, int64(bo.Offset), int(boSize), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("mmap section id %d (%d bytes): %w", sec.ID, boSize, err)
-		}
-		allocated[idx].mapped = mm
 		clear(mm)
 		copy(mm[sec.Offset:secEnd], sec.Data)
-		if err := tr.Munmap(mm); err != nil {
-			return nil, RunReport{}, fmt.Errorf("munmap section id %d: %w", sec.ID, err)
+		if err := pool.Unmap(idx, label); err != nil {
+			return nil, RunReport{}, err
 		}
-		allocated[idx].mapped = nil
 		secEntries[i] = SectionV2{
 			ID:       sec.ID,
-			BoHandle: bo.Handle,
+			BoHandle: handle,
 			Size:     uint64(len(sec.Data)),
 			Offset:   sec.Offset,
 		}
@@ -551,22 +512,16 @@ func ExecuteV2(
 		if !ok || boSize > uint64(math.MaxInt) {
 			return nil, RunReport{}, fmt.Errorf("io[%d] (buffer_id=%d) BO size overflow", i, spec.BufferID)
 		}
-		bo, err := tr.BoInit(fd, boSize)
+		label := fmt.Sprintf("io[%d] (buffer_id=%d)", i, spec.BufferID)
+		handle, mm, _, err := pool.AllocAndMap(boSize, label)
 		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("BO_INIT io[%d] (buffer_id=%d, %d bytes): %w", i, spec.BufferID, boSize, err)
+			return nil, RunReport{}, err
 		}
-		idx := len(allocated)
-		allocated = append(allocated, allocBO{handle: bo.Handle})
-		mm, err := tr.Mmap(fd, int64(bo.Offset), int(boSize), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("mmap io[%d] (buffer_id=%d, %d bytes): %w", i, spec.BufferID, boSize, err)
-		}
-		allocated[idx].mapped = mm
 		clear(mm)
 		ioMaps[i] = mm
 		execIOs[i] = ExecIOV2{
 			BufferID: spec.BufferID,
-			BoHandle: bo.Handle,
+			BoHandle: handle,
 			Type:     spec.Type,
 			Flags:    0,
 			Reserved: 0,
@@ -588,31 +543,7 @@ func ExecuteV2(
 	outSize := int(bundle.IOs[primaryOutIdx].Size)
 
 	latencies := make([]float64, 0, runs)
-	var firstOutput []byte
-	var firstAltOutput []byte
-
-	recordOutput := func(r int, isAlt bool, outBytes []byte) error {
-		if isAlt {
-			if firstAltOutput == nil {
-				firstAltOutput = outBytes
-			} else if !bytes.Equal(outBytes, firstAltOutput) {
-				s1 := sha256.Sum256(firstAltOutput)
-				s2 := sha256.Sum256(outBytes)
-				return fmt.Errorf("non-deterministic alt-input output on run %d: sha256 %s != run 2 sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
-			return nil
-		}
-		if firstOutput == nil {
-			firstOutput = outBytes
-		} else if !bytes.Equal(outBytes, firstOutput) {
-			s1 := sha256.Sum256(firstOutput)
-			s2 := sha256.Sum256(outBytes)
-			return fmt.Errorf("non-deterministic output on run %d: sha256 %s != run 1 sha256 %s",
-				r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-		}
-		return nil
-	}
+	tracker := newSingleRepeatabilityTracker()
 
 	for r := 0; r < totalRuns; r++ {
 		isAlt := resolvedAltInputs != nil && (r%2 == 1)
@@ -625,10 +556,7 @@ func ExecuteV2(
 			copy(ioMaps[ioIdx], curInputs[k])
 		}
 		for _, ioIdx := range outputIndices {
-			outMap := ioMaps[ioIdx]
-			for j := range outMap {
-				outMap[j] = 0xff
-			}
+			poisonBytes(ioMaps[ioIdx])
 		}
 
 		t0 := time.Now()
@@ -641,28 +569,16 @@ func ExecuteV2(
 			latencies = append(latencies, dt)
 		}
 
-		outBytes := make([]byte, outSize)
-		copy(outBytes, ioMaps[primaryOutIdx][:outSize])
-		if err := recordOutput(r, isAlt, outBytes); err != nil {
+		if err := tracker.RecordOne(r, isAlt, ioMaps[primaryOutIdx][:outSize]); err != nil {
 			return nil, RunReport{}, err
 		}
 	}
 
 	minMS, medianMS, p95MS, meanMS := ComputeLatencyStats(latencies)
-	sum := sha256.Sum256(firstOutput)
-	var altSHA string
-	if firstAltOutput != nil {
-		as := sha256.Sum256(firstAltOutput)
-		altSHA = hex.EncodeToString(as[:])
-	}
-
-	var compPtr *ref.ComparisonResult
-	if opts.Expected != nil {
-		comp, err := ref.CompareFP16Bytes(firstOutput, opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("reference comparison failed: %w", err)
-		}
-		compPtr = &comp
+	outSHA, altSHA := tracker.Digests(0)
+	compPtr, err := tracker.CompareOne(opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
 
 	surfSizes := make([]uint64, len(bundle.IOs))
@@ -690,7 +606,7 @@ func ExecuteV2(
 		SurfaceSizes:      surfSizes,
 		SurfaceDirections: surfDirs,
 		OutputSize:        uint64(outSize),
-		OutputSHA256:      hex.EncodeToString(sum[:]),
+		OutputSHA256:      outSHA,
 		AltOutputSHA256:   altSHA,
 		LatenciesMS:       latencies,
 		MinMS:             minMS,
@@ -700,5 +616,5 @@ func ExecuteV2(
 		Repeatable:        true,
 		Comparison:        compPtr,
 	}
-	return firstOutput, report, nil
+	return tracker.Primary(), report, nil
 }

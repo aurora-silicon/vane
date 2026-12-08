@@ -1,20 +1,14 @@
 package ane
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/aurora-silicon/vane/internal/ref"
@@ -146,21 +140,6 @@ type TiledReport struct {
 	MeanMS          float64               `json:"mean_ms"`
 	Repeatable      bool                  `json:"repeatable"`
 	Comparison      *ref.ComparisonResult `json:"comparison,omitempty"`
-}
-
-func alignUpInt(v, align int) (int, bool) {
-	if align <= 0 || v < 0 {
-		return 0, false
-	}
-	rem := v % align
-	if rem == 0 {
-		return v, true
-	}
-	add := align - rem
-	if v > math.MaxInt-add {
-		return 0, false
-	}
-	return v + add, true
 }
 
 func checkedSurfaceLayout(c, h, w, rowStride int) (rs, planeStride, totalBytes int, err error) {
@@ -348,13 +327,8 @@ func ValidateTileManifest(m *TileManifest) error {
 // relative HWX/sections paths, and validates all fields and tile partition invariants.
 func ParseTileManifest(data []byte, baseDir string) (*TileManifest, error) {
 	var m TileManifest
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
-		return nil, fmt.Errorf("parse tile manifest: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, errors.New("parse tile manifest: trailing data after JSON object")
+	if err := strictUnmarshalJSON(data, &m, "parse tile manifest"); err != nil {
+		return nil, err
 	}
 	m.BaseDir = baseDir
 	if err := ValidateTileManifest(&m); err != nil {
@@ -678,12 +652,6 @@ var (
 	tiledStitchTileOutput = StitchTileOutput
 )
 
-func poisonOutputSurface(buf []byte) {
-	for j := range buf {
-		buf[j] = 0xff
-	}
-}
-
 // ExecuteTiled pre-loads every unique ABI v3 HWX tile program once onto its own /dev/accel
 // file descriptor (or two double-buffered slots for programs used by adjacent tiles when
 // opts.Pipeline is enabled and len(manifest.Tiles) >= 2) and executes the validated 2D spatial
@@ -702,21 +670,10 @@ func ExecuteTiled(
 		return nil, TiledReport{}, err
 	}
 
-	runs := opts.Runs
-	if runs < 0 {
-		return nil, TiledReport{}, fmt.Errorf("--runs must be >= 1, got %d", runs)
+	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
+	if err != nil {
+		return nil, TiledReport{}, err
 	}
-	if runs == 0 {
-		runs = 1
-	}
-	warmup := opts.Warmup
-	if warmup < 0 {
-		return nil, TiledReport{}, fmt.Errorf("--warmup must be >= 0, got %d", warmup)
-	}
-	if warmup > math.MaxInt-runs {
-		return nil, TiledReport{}, fmt.Errorf("warmup (%d) + runs (%d) overflows int", warmup, runs)
-	}
-	totalRuns := warmup + runs
 
 	borderMode, err := normalizeBorderMode(manifest.BorderMode)
 	if err != nil {
@@ -755,8 +712,7 @@ func ExecuteTiled(
 	// Phase 1: Host-side HWX/section loading and chip consistency validation before opening any fd.
 	type preparedProgram struct {
 		spec     TileProgramSpec
-		hwxBytes []byte
-		sections map[uint32][]byte
+		asset    hwxAsset
 		inBytes  int
 		outBytes int
 	}
@@ -774,37 +730,20 @@ func ExecuteTiled(
 			return nil, TiledReport{}, fmt.Errorf("program %q output layout: %w", ps.Name, err)
 		}
 
-		hwxPath := resolveChainPath(manifest.BaseDir, ps.HWX)
-		hwxBytes, err := os.ReadFile(hwxPath)
+		asset, err := loadHWXAsset(manifest.BaseDir, ps.HWX, ps.SectionsDir)
 		if err != nil {
-			return nil, TiledReport{}, fmt.Errorf("program %q read HWX %q: %w", ps.Name, hwxPath, err)
-		}
-		chip, err := ExpectedChipFromHWX(hwxBytes)
-		if err != nil {
-			return nil, TiledReport{}, fmt.Errorf("program %q (%s): %w", ps.Name, hwxPath, err)
+			return nil, TiledReport{}, fmt.Errorf("program %q %w", ps.Name, err)
 		}
 		if i == 0 {
-			expectedChip = chip
-		} else if chip != expectedChip {
+			expectedChip = asset.expectedChip
+		} else if asset.expectedChip != expectedChip {
 			return nil, TiledReport{}, fmt.Errorf("mixed chip families in tile manifest: program %q targets H%d, expected H%d (from program %q)",
-				ps.Name, chip, expectedChip, manifest.Programs[0].Name)
-		}
-
-		var sections map[uint32][]byte
-		if ps.SectionsDir != "" {
-			secDir := resolveChainPath(manifest.BaseDir, ps.SectionsDir)
-			sections, err = LoadSectionsFromDir(secDir)
-		} else {
-			sections, err = BuildSectionsFromHWX(hwxBytes)
-		}
-		if err != nil {
-			return nil, TiledReport{}, fmt.Errorf("program %q load/build sections: %w", ps.Name, err)
+				ps.Name, asset.expectedChip, expectedChip, manifest.Programs[0].Name)
 		}
 
 		prepared[i] = preparedProgram{
 			spec:     ps,
-			hwxBytes: hwxBytes,
-			sections: sections,
+			asset:    asset,
 			inBytes:  inBytes,
 			outBytes: outBytes,
 		}
@@ -828,14 +767,12 @@ func ExecuteTiled(
 
 	pipelineActive := opts.Pipeline && len(manifest.Tiles) >= 2
 	progSlotCount := make([]int, len(prepared))
-	totalSlots := 0
 	for i := range prepared {
 		if pipelineActive && progHasAdjacentUse[i] {
 			progSlotCount[i] = 2
 		} else {
 			progSlotCount[i] = 1
 		}
-		totalSlots += progSlotCount[i]
 	}
 
 	tileSlotIdx := make([]int, len(manifest.Tiles))
@@ -850,13 +787,15 @@ func ExecuteTiled(
 	}
 
 	// Phase 2: Open /dev/accel fds and pre-load all HWX program slots up front.
-	// Defer closing fds in LIFO order so cleanup is guaranteed on all paths.
-	openedFDs := make([]int, 0, totalSlots)
-	defer func() {
-		for i := len(openedFDs) - 1; i >= 0; i-- {
-			_ = tr.Close(openedFDs[i])
-		}
-	}()
+	// Defer pool.Close() FIRST so Munmap (LIFO) runs before Close (LIFO), then hoist
+	// the pipeline worker WaitGroup and register defer bgWG.Wait() AFTER defer pool.Close()
+	// so LIFO unwind order is always bgWG.Wait() -> Munmap -> Close, even if tr.H16Exec
+	// panics while the background goroutine is in flight.
+	pool := newSurfaceProgramPool(tr)
+	defer pool.Close()
+
+	var bgWG sync.WaitGroup
+	defer bgWG.Wait()
 
 	type runtimeSlot struct {
 		fd           int
@@ -886,38 +825,26 @@ func ExecuteTiled(
 				}
 				return nil, TiledReport{}, fmt.Errorf("program %q discover/open device: %w", pp.spec.Name, err)
 			}
-			openedFDs = append(openedFDs, fd)
+			pool.TrackFD(fd)
 			if i == 0 && slotIdx == 0 {
 				firstCaps = caps
 				targetDevice = caps.Path
 			}
 
-			loaded, err := LoadProgram(tr, fd, pp.hwxBytes, pp.sections)
+			loaded, err := LoadProgram(tr, fd, pp.asset.hwxBytes, pp.asset.sections)
 			if err != nil {
 				return nil, TiledReport{}, fmt.Errorf("program %q load program: %w", pp.spec.Name, err)
 			}
 
-			inIdx, outIdx := -1, -1
-			inCount, outCount := 0, 0
-			for sIdx, dir := range loaded.SurfaceDirections {
-				if loaded.SurfaceSizes[sIdx] > uint64(math.MaxInt) {
-					return nil, TiledReport{}, fmt.Errorf("program %q surface %d size %d overflows int", pp.spec.Name, sIdx, loaded.SurfaceSizes[sIdx])
-				}
-				switch dir {
-				case 1:
-					inIdx = sIdx
-					inCount++
-				case 2:
-					outIdx = sIdx
-					outCount++
-				default:
-					return nil, TiledReport{}, fmt.Errorf("program %q surface %d invalid direction %d", pp.spec.Name, sIdx, dir)
-				}
+			inIndices, outIndices, err := classifySurfaces(loaded, fmt.Sprintf("program %q", pp.spec.Name))
+			if err != nil {
+				return nil, TiledReport{}, err
 			}
-			if inCount != 1 || outCount != 1 || loaded.SurfaceCount != 2 {
+			if len(inIndices) != 1 || len(outIndices) != 1 || loaded.SurfaceCount != 2 {
 				return nil, TiledReport{}, fmt.Errorf("program %q must have exactly 1 input surface and 1 output surface, got %d inputs and %d outputs",
-					pp.spec.Name, inCount, outCount)
+					pp.spec.Name, len(inIndices), len(outIndices))
 			}
+			inIdx, outIdx := inIndices[0], outIndices[0]
 			if loaded.SurfaceSizes[inIdx] != uint64(pp.inBytes) {
 				return nil, TiledReport{}, fmt.Errorf("program %q input surface size %d != expected %d (c=%d, in_h=%d, in_w=%d)",
 					pp.spec.Name, loaded.SurfaceSizes[inIdx], pp.inBytes, manifest.Input.C, pp.spec.InH, pp.spec.InW)
@@ -928,11 +855,10 @@ func ExecuteTiled(
 			}
 
 			slots[slotIdx] = runtimeSlot{
-				fd:           fd,
-				loaded:       loaded,
-				inIdx:        inIdx,
-				outIdx:       outIdx,
-				surfaceViews: make([][]byte, loaded.SurfaceCount),
+				fd:     fd,
+				loaded: loaded,
+				inIdx:  inIdx,
+				outIdx: outIdx,
 			}
 		}
 		programs[i] = runtimeProgram{
@@ -942,59 +868,22 @@ func ExecuteTiled(
 	}
 
 	// Phase 3: Prepare per-slot surface buffers (mmap in-place or heap copy buffers).
-	// Registered AFTER openedFDs defer so LIFO executes all Munmap calls before any Close call.
-	var mappings [][]byte
-	defer func() {
-		for i := len(mappings) - 1; i >= 0; i-- {
-			_ = tr.Munmap(mappings[i])
-		}
-	}()
-
-	// Hoist the pipeline worker WaitGroup and register defer bgWG.Wait() AFTER
-	// the mappings defer so LIFO unwind order is always bgWG.Wait() -> Munmap -> Close,
-	// even if tr.H16Exec panics while the background goroutine is in flight.
-	var bgWG sync.WaitGroup
-	defer bgWG.Wait()
-
-	mode := "copy"
+	mode := execModeString(opts.InPlace)
 	if opts.InPlace {
-		mode = "in-place"
-		psize := tr.PageSize()
-		if psize != PageSize16K {
-			return nil, TiledReport{}, fmt.Errorf("--in-place requires 16 KiB host page size (%d), got %d", PageSize16K, psize)
+		if err := pool.CheckInPlacePageSize(); err != nil {
+			return nil, TiledReport{}, err
 		}
-		for i := range programs {
-			prog := &programs[i]
-			for slotIdx := range prog.slots {
-				slot := &prog.slots[slotIdx]
-				for sIdx := 0; sIdx < slot.loaded.SurfaceCount; sIdx++ {
-					sz := slot.loaded.SurfaceSizes[sIdx]
-					mapLen, ok := alignUpU64(sz, PageSize16K)
-					if !ok || mapLen > uint64(math.MaxInt) {
-						return nil, TiledReport{}, fmt.Errorf("program %q surface %d mmap size %d overflows int", prog.spec.Name, sIdx, sz)
-					}
-					prot := syscall.PROT_READ
-					if slot.loaded.SurfaceDirections[sIdx] == 1 {
-						prot = syscall.PROT_READ | syscall.PROT_WRITE
-					}
-					mm, err := tr.Mmap(slot.fd, MmapOffset(sIdx), int(mapLen), prot, syscall.MAP_SHARED)
-					if err != nil {
-						return nil, TiledReport{}, fmt.Errorf("program %q mmap surface %d: %w", prog.spec.Name, sIdx, err)
-					}
-					mappings = append(mappings, mm)
-					slot.surfaceViews[sIdx] = mm[:int(sz)]
-				}
+	}
+	for i := range programs {
+		prog := &programs[i]
+		label := fmt.Sprintf("program %q", prog.spec.Name)
+		for slotIdx := range prog.slots {
+			slot := &prog.slots[slotIdx]
+			views, err := pool.PrepareSurfaces(slot.fd, slot.loaded, opts.InPlace, label)
+			if err != nil {
+				return nil, TiledReport{}, err
 			}
-		}
-	} else {
-		for i := range programs {
-			prog := &programs[i]
-			for slotIdx := range prog.slots {
-				slot := &prog.slots[slotIdx]
-				for sIdx := 0; sIdx < slot.loaded.SurfaceCount; sIdx++ {
-					slot.surfaceViews[sIdx] = make([]byte, int(slot.loaded.SurfaceSizes[sIdx]))
-				}
-			}
+			slot.surfaceViews = views
 		}
 	}
 
@@ -1016,12 +905,10 @@ func ExecuteTiled(
 	// output width is not 64B-aligned (fullRS > Output.W*2), row-stride padding
 	// tail bytes are zero-initialized once here and never written by
 	// StitchTileOutput, so they remain deterministically zero across all runs.
-	// First-run snapshots (firstOutput / firstAltOutput) are copied into freshly
-	// allocated slices so they never alias runOut on subsequent runs or in the
-	// returned slice.
+	// First-run snapshots are copied into freshly allocated slices by tracker so
+	// they never alias runOut on subsequent runs or in the returned slice.
 	runOut := make([]byte, fullOutBytes)
-	var firstOutput []byte
-	var firstAltOutput []byte
+	tracker := newSingleRepeatabilityTracker()
 	numTiles := len(manifest.Tiles)
 
 	for r := 0; r < totalRuns; r++ {
@@ -1041,16 +928,11 @@ func ExecuteTiled(
 				}
 
 				if !opts.InPlace {
-					poisonOutputSurface(slot.surfaceViews[slot.outIdx])
+					poisonBytes(slot.surfaceViews[slot.outIdx])
 				}
 
 				tileT0 := time.Now()
-				var execErr error
-				if opts.InPlace {
-					execErr = tr.H16Exec(slot.fd, nil, slot.loaded.SurfaceCount, true)
-				} else {
-					execErr = tr.H16Exec(slot.fd, slot.surfaceViews, slot.loaded.SurfaceCount, false)
-				}
+				execErr := execH16(tr, slot.fd, slot.surfaceViews, slot.loaded.SurfaceCount, opts.InPlace)
 				tileDT := float64(time.Since(tileT0).Nanoseconds()) / 1e6
 				if execErr != nil {
 					return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) program %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w",
@@ -1081,7 +963,7 @@ func ExecuteTiled(
 				return nil, TiledReport{}, fmt.Errorf("tile[0] (%s) extract input: %w", effectiveTileName(0, firstTile), err)
 			}
 			if !opts.InPlace {
-				poisonOutputSurface(firstSlot.surfaceViews[firstSlot.outIdx])
+				poisonBytes(firstSlot.surfaceViews[firstSlot.outIdx])
 			}
 
 			for ti, tile := range manifest.Tiles {
@@ -1111,19 +993,14 @@ func ExecuteTiled(
 								return
 							}
 							if !opts.InPlace {
-								poisonOutputSurface(nextSlot.surfaceViews[nextSlot.outIdx])
+								poisonBytes(nextSlot.surfaceViews[nextSlot.outIdx])
 							}
 						}
 					}(ti-1, ti+1)
 				}
 
 				tileT0 := time.Now()
-				var execErr error
-				if opts.InPlace {
-					execErr = tr.H16Exec(slot.fd, nil, slot.loaded.SurfaceCount, true)
-				} else {
-					execErr = tr.H16Exec(slot.fd, slot.surfaceViews, slot.loaded.SurfaceCount, false)
-				}
+				execErr := execH16(tr, slot.fd, slot.surfaceViews, slot.loaded.SurfaceCount, opts.InPlace)
 				tileDT := float64(time.Since(tileT0).Nanoseconds()) / 1e6
 
 				// Always join the background goroutine before returning so deferred
@@ -1154,26 +1031,8 @@ func ExecuteTiled(
 			fullLatencies = append(fullLatencies, runDT)
 		}
 
-		if isAlt {
-			if firstAltOutput == nil {
-				firstAltOutput = make([]byte, fullOutBytes)
-				parallelCopy(firstAltOutput, runOut)
-			} else if !bytes.Equal(runOut, firstAltOutput) {
-				s1 := sha256.Sum256(firstAltOutput)
-				s2 := sha256.Sum256(runOut)
-				return nil, TiledReport{}, fmt.Errorf("non-deterministic alt-input output on run %d: sha256 %s != first alt run sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
-		} else {
-			if firstOutput == nil {
-				firstOutput = make([]byte, fullOutBytes)
-				parallelCopy(firstOutput, runOut)
-			} else if !bytes.Equal(runOut, firstOutput) {
-				s1 := sha256.Sum256(firstOutput)
-				s2 := sha256.Sum256(runOut)
-				return nil, TiledReport{}, fmt.Errorf("non-deterministic output on run %d: sha256 %s != run 1 sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
+		if err := tracker.RecordOne(r, isAlt, runOut); err != nil {
+			return nil, TiledReport{}, err
 		}
 	}
 
@@ -1213,20 +1072,10 @@ func ExecuteTiled(
 		}
 	}
 
-	sum := sha256.Sum256(firstOutput)
-	var altSHA string
-	if firstAltOutput != nil {
-		as := sha256.Sum256(firstAltOutput)
-		altSHA = hex.EncodeToString(as[:])
-	}
-
-	var compPtr *ref.ComparisonResult
-	if opts.Expected != nil {
-		comp, err := ref.CompareFP16Bytes(firstOutput, opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
-		if err != nil {
-			return nil, TiledReport{}, fmt.Errorf("reference comparison failed: %w", err)
-		}
-		compPtr = &comp
+	outSHA, altSHA := tracker.Digests(0)
+	compPtr, err := tracker.CompareOne(opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
+	if err != nil {
+		return nil, TiledReport{}, err
 	}
 
 	report := TiledReport{
@@ -1243,7 +1092,7 @@ func ExecuteTiled(
 		Programs:        progReports,
 		Tiles:           tileReports,
 		OutputSize:      uint64(fullOutBytes),
-		OutputSHA256:    hex.EncodeToString(sum[:]),
+		OutputSHA256:    outSHA,
 		AltOutputSHA256: altSHA,
 		LatenciesMS:     fullLatencies,
 		MinMS:           minMS,
@@ -1253,5 +1102,5 @@ func ExecuteTiled(
 		Repeatable:      true,
 		Comparison:      compPtr,
 	}
-	return firstOutput, report, nil
+	return tracker.Primary(), report, nil
 }

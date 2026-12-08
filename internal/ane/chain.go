@@ -1,19 +1,14 @@
 package ane
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -306,13 +301,8 @@ func ValidateChainManifest(m *ChainManifest) error {
 // stage paths, and validates the manifest structure.
 func ParseChainManifest(data []byte, baseDir string) (*ChainManifest, error) {
 	var m ChainManifest
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
-		return nil, fmt.Errorf("parse chain manifest: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, errors.New("parse chain manifest: trailing data after JSON object")
+	if err := strictUnmarshalJSON(data, &m, "parse chain manifest"); err != nil {
+		return nil, err
 	}
 	m.BaseDir = baseDir
 	if err := ValidateChainManifest(&m); err != nil {
@@ -328,13 +318,6 @@ func LoadChainManifest(path string) (*ChainManifest, error) {
 		return nil, err
 	}
 	return ParseChainManifest(raw, filepath.Dir(path))
-}
-
-func resolveChainPath(baseDir, p string) string {
-	if p == "" || filepath.IsAbs(p) || baseDir == "" {
-		return p
-	}
-	return filepath.Join(baseDir, p)
 }
 
 // CheckedSliceRange validates that [offset, offset+size) is a positive-length,
@@ -413,21 +396,10 @@ func ExecuteChain(
 		return nil, ChainReport{}, err
 	}
 
-	runs := opts.Runs
-	if runs < 0 {
-		return nil, ChainReport{}, fmt.Errorf("--runs must be >= 1, got %d", runs)
+	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
+	if err != nil {
+		return nil, ChainReport{}, err
 	}
-	if runs == 0 {
-		runs = 1
-	}
-	warmup := opts.Warmup
-	if warmup < 0 {
-		return nil, ChainReport{}, fmt.Errorf("--warmup must be >= 0, got %d", warmup)
-	}
-	if warmup > math.MaxInt-runs {
-		return nil, ChainReport{}, fmt.Errorf("warmup (%d) + runs (%d) overflows int", warmup, runs)
-	}
-	totalRuns := warmup + runs
 
 	if len(inputs) > 0 && len(inputs) != len(manifest.Inputs) {
 		return nil, ChainReport{}, fmt.Errorf("provided %d input buffers, chain expects %d", len(inputs), len(manifest.Inputs))
@@ -448,8 +420,7 @@ func ExecuteChain(
 	// before opening any /dev/accel device.
 	type preparedStage struct {
 		spec            ChainStageSpec
-		hwxBytes        []byte
-		sections        map[uint32][]byte
+		asset           hwxAsset
 		manifestOutputs []StageLogicalOutput
 	}
 
@@ -458,36 +429,20 @@ func ExecuteChain(
 	var expectedChip uint32
 	for i, st := range manifest.Stages {
 		stageByName[st.Name] = i
-		hwxPath := resolveChainPath(manifest.BaseDir, st.HWX)
-		hwxBytes, err := os.ReadFile(hwxPath)
+		asset, err := loadHWXAsset(manifest.BaseDir, st.HWX, st.SectionsDir)
 		if err != nil {
-			return nil, ChainReport{}, fmt.Errorf("stage %q read HWX %q: %w", st.Name, hwxPath, err)
-		}
-		chip, err := ExpectedChipFromHWX(hwxBytes)
-		if err != nil {
-			return nil, ChainReport{}, fmt.Errorf("stage %q (%s): %w", st.Name, hwxPath, err)
+			return nil, ChainReport{}, fmt.Errorf("stage %q %w", st.Name, err)
 		}
 		if i == 0 {
-			expectedChip = chip
-		} else if chip != expectedChip {
+			expectedChip = asset.expectedChip
+		} else if asset.expectedChip != expectedChip {
 			return nil, ChainReport{}, fmt.Errorf("mixed chip families in chain: stage %q targets H%d, expected H%d (from stage %q)",
-				st.Name, chip, expectedChip, manifest.Stages[0].Name)
-		}
-
-		var sections map[uint32][]byte
-		if st.SectionsDir != "" {
-			secDir := resolveChainPath(manifest.BaseDir, st.SectionsDir)
-			sections, err = LoadSectionsFromDir(secDir)
-		} else {
-			sections, err = BuildSectionsFromHWX(hwxBytes)
-		}
-		if err != nil {
-			return nil, ChainReport{}, fmt.Errorf("stage %q load/build sections: %w", st.Name, err)
+				st.Name, asset.expectedChip, expectedChip, manifest.Stages[0].Name)
 		}
 
 		var manOuts []StageLogicalOutput
 		if st.Manifest != "" {
-			manPath := resolveChainPath(manifest.BaseDir, st.Manifest)
+			manPath := resolveRelativePath(manifest.BaseDir, st.Manifest)
 			manOuts, err = LoadStageOutputsManifest(manPath)
 			if err != nil {
 				return nil, ChainReport{}, fmt.Errorf("stage %q: %w", st.Name, err)
@@ -496,20 +451,15 @@ func ExecuteChain(
 
 		prepared[i] = preparedStage{
 			spec:            st,
-			hwxBytes:        hwxBytes,
-			sections:        sections,
+			asset:           asset,
 			manifestOutputs: manOuts,
 		}
 	}
 
 	// Phase 2: Open one /dev/accel fd per stage and pre-load all HWX programs up front.
-	// Defer closing every opened fd (in reverse order) so cleanup is guaranteed on all paths.
-	openedFDs := make([]int, 0, len(prepared))
-	defer func() {
-		for i := len(openedFDs) - 1; i >= 0; i-- {
-			_ = tr.Close(openedFDs[i])
-		}
-	}()
+	// Defer pool.Close() so all Munmap calls execute in LIFO order before any Close call.
+	pool := newSurfaceProgramPool(tr)
+	defer pool.Close()
 
 	type downstreamCopy struct {
 		dstStageIdx int
@@ -545,37 +495,25 @@ func ExecuteChain(
 			}
 			return nil, ChainReport{}, fmt.Errorf("stage %q discover/open device: %w", ps.spec.Name, err)
 		}
-		openedFDs = append(openedFDs, fd)
+		pool.TrackFD(fd)
 		if i == 0 {
 			firstCaps = caps
 			targetDevice = caps.Path
 		}
 
-		loaded, err := LoadProgram(tr, fd, ps.hwxBytes, ps.sections)
+		loaded, err := LoadProgram(tr, fd, ps.asset.hwxBytes, ps.asset.sections)
 		if err != nil {
 			return nil, ChainReport{}, fmt.Errorf("stage %q load program: %w", ps.spec.Name, err)
 		}
 
-		var inIndices []int
-		outIdx := -1
-		outCount := 0
-		for sIdx, dir := range loaded.SurfaceDirections {
-			if loaded.SurfaceSizes[sIdx] > uint64(math.MaxInt) {
-				return nil, ChainReport{}, fmt.Errorf("stage %q surface %d size %d overflows int", ps.spec.Name, sIdx, loaded.SurfaceSizes[sIdx])
-			}
-			switch dir {
-			case 1:
-				inIndices = append(inIndices, sIdx)
-			case 2:
-				outIdx = sIdx
-				outCount++
-			default:
-				return nil, ChainReport{}, fmt.Errorf("stage %q surface %d invalid direction %d", ps.spec.Name, sIdx, dir)
-			}
+		inIndices, outIndices, err := classifySurfaces(loaded, fmt.Sprintf("stage %q", ps.spec.Name))
+		if err != nil {
+			return nil, ChainReport{}, err
 		}
-		if outCount != 1 || outIdx < 0 {
-			return nil, ChainReport{}, fmt.Errorf("stage %q ABI v3 program must have exactly 1 output surface, got %d", ps.spec.Name, outCount)
+		if len(outIndices) != 1 {
+			return nil, ChainReport{}, fmt.Errorf("stage %q ABI v3 program must have exactly 1 output surface, got %d", ps.spec.Name, len(outIndices))
 		}
+		outIdx := outIndices[0]
 		if len(ps.spec.Inputs) != len(inIndices) {
 			return nil, ChainReport{}, fmt.Errorf("stage %q declares %d inputs in chain manifest, HWX expects %d input surfaces",
 				ps.spec.Name, len(ps.spec.Inputs), len(inIndices))
@@ -610,7 +548,6 @@ func ExecuteChain(
 			outIdx:         outIdx,
 			outSize:        outSize,
 			logicalOutputs: logicalOuts,
-			surfaceViews:   make([][]byte, loaded.SurfaceCount),
 		}
 	}
 
@@ -725,48 +662,19 @@ func ExecuteChain(
 	}
 
 	// Phase 4: Prepare per-stage surface buffers (either mmap in-place or heap copy buffers).
-	// Registered AFTER openedFDs defer so all Munmap calls execute before any Close call.
-	var mappings [][]byte
-	defer func() {
-		for i := len(mappings) - 1; i >= 0; i-- {
-			_ = tr.Munmap(mappings[i])
-		}
-	}()
-
-	mode := "copy"
+	mode := execModeString(opts.InPlace)
 	if opts.InPlace {
-		mode = "in-place"
-		psize := tr.PageSize()
-		if psize != PageSize16K {
-			return nil, ChainReport{}, fmt.Errorf("--in-place requires 16 KiB host page size (%d), got %d", PageSize16K, psize)
+		if err := pool.CheckInPlacePageSize(); err != nil {
+			return nil, ChainReport{}, err
 		}
-		for i := range stages {
-			st := &stages[i]
-			for sIdx := 0; sIdx < st.loaded.SurfaceCount; sIdx++ {
-				sz := st.loaded.SurfaceSizes[sIdx]
-				mapLen, ok := alignUpU64(sz, PageSize16K)
-				if !ok || mapLen > uint64(math.MaxInt) {
-					return nil, ChainReport{}, fmt.Errorf("stage %q surface %d mmap size %d overflows int", st.name, sIdx, sz)
-				}
-				prot := syscall.PROT_READ
-				if st.loaded.SurfaceDirections[sIdx] == 1 {
-					prot = syscall.PROT_READ | syscall.PROT_WRITE
-				}
-				mm, err := tr.Mmap(st.fd, MmapOffset(sIdx), int(mapLen), prot, syscall.MAP_SHARED)
-				if err != nil {
-					return nil, ChainReport{}, fmt.Errorf("stage %q mmap surface %d: %w", st.name, sIdx, err)
-				}
-				mappings = append(mappings, mm)
-				st.surfaceViews[sIdx] = mm[:int(sz)]
-			}
+	}
+	for i := range stages {
+		st := &stages[i]
+		views, err := pool.PrepareSurfaces(st.fd, st.loaded, opts.InPlace, fmt.Sprintf("stage %q", st.name))
+		if err != nil {
+			return nil, ChainReport{}, err
 		}
-	} else {
-		for i := range stages {
-			st := &stages[i]
-			for sIdx := 0; sIdx < st.loaded.SurfaceCount; sIdx++ {
-				st.surfaceViews[sIdx] = make([]byte, int(st.loaded.SurfaceSizes[sIdx]))
-			}
-		}
+		st.surfaceViews = views
 	}
 
 	// Phase 5: Execute warmup + timed runs with end-to-end and per-stage timing and
@@ -777,8 +685,12 @@ func ExecuteChain(
 		stageLatencies[i] = make([]float64, 0, runs)
 	}
 
-	var firstOutputs [][]byte
-	var firstAltOutputs [][]byte
+	outNames := make([]string, len(graphOutputs))
+	for oi, goBind := range graphOutputs {
+		outNames[oi] = goBind.name
+	}
+	tracker := newMultiRepeatabilityTracker(outNames)
+	curOutputs := make([][]byte, len(graphOutputs))
 
 	for r := 0; r < totalRuns; r++ {
 		isAlt := resolvedAltInputs != nil && (r%2 == 1)
@@ -797,10 +709,7 @@ func ExecuteChain(
 		// In copy mode, poison every stage's output surface with 0xff before executing.
 		if !opts.InPlace {
 			for i := range stages {
-				outBuf := stages[i].surfaceViews[stages[i].outIdx]
-				for j := range outBuf {
-					outBuf[j] = 0xff
-				}
+				poisonBytes(stages[i].surfaceViews[stages[i].outIdx])
 			}
 		}
 
@@ -808,12 +717,7 @@ func ExecuteChain(
 		for i := range stages {
 			st := &stages[i]
 			stT0 := time.Now()
-			var err error
-			if opts.InPlace {
-				err = tr.H16Exec(st.fd, nil, st.loaded.SurfaceCount, true)
-			} else {
-				err = tr.H16Exec(st.fd, st.surfaceViews, st.loaded.SurfaceCount, false)
-			}
+			err := execH16(tr, st.fd, st.surfaceViews, st.loaded.SurfaceCount, opts.InPlace)
 			stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
 			if err != nil {
 				return nil, ChainReport{}, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", st.name, mode, r+1, err)
@@ -836,48 +740,12 @@ func ExecuteChain(
 		// Snapshot graph-level outputs once per input variant (so returned bytes never
 		// alias mmap/surface buffers after Munmap) and compare directly on subsequent
 		// runs without allocating per-run output copies.
-		if isAlt {
-			if firstAltOutputs == nil {
-				firstAltOutputs = make([][]byte, len(graphOutputs))
-				for oi, goBind := range graphOutputs {
-					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
-					cp := make([]byte, goBind.bytes)
-					parallelCopy(cp, srcOut[goBind.offset:goBind.end])
-					firstAltOutputs[oi] = cp
-				}
-			} else {
-				for oi, goBind := range graphOutputs {
-					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
-					got := srcOut[goBind.offset:goBind.end]
-					if !bytes.Equal(got, firstAltOutputs[oi]) {
-						s1 := sha256.Sum256(firstAltOutputs[oi])
-						s2 := sha256.Sum256(got)
-						return nil, ChainReport{}, fmt.Errorf("non-deterministic alt-input output[%d] (%s) on run %d: sha256 %s != first alt run sha256 %s",
-							oi, goBind.name, r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-					}
-				}
-			}
-		} else {
-			if firstOutputs == nil {
-				firstOutputs = make([][]byte, len(graphOutputs))
-				for oi, goBind := range graphOutputs {
-					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
-					cp := make([]byte, goBind.bytes)
-					parallelCopy(cp, srcOut[goBind.offset:goBind.end])
-					firstOutputs[oi] = cp
-				}
-			} else {
-				for oi, goBind := range graphOutputs {
-					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
-					got := srcOut[goBind.offset:goBind.end]
-					if !bytes.Equal(got, firstOutputs[oi]) {
-						s1 := sha256.Sum256(firstOutputs[oi])
-						s2 := sha256.Sum256(got)
-						return nil, ChainReport{}, fmt.Errorf("non-deterministic output[%d] (%s) on run %d: sha256 %s != run 1 sha256 %s",
-							oi, goBind.name, r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-					}
-				}
-			}
+		for oi, goBind := range graphOutputs {
+			srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
+			curOutputs[oi] = srcOut[goBind.offset:goBind.end]
+		}
+		if err := tracker.RecordMany(r, isAlt, curOutputs); err != nil {
+			return nil, ChainReport{}, err
 		}
 	}
 
@@ -901,19 +769,14 @@ func ExecuteChain(
 
 	outReports := make([]ChainOutputReport, len(graphOutputs))
 	for oi, goBind := range graphOutputs {
-		sum := sha256.Sum256(firstOutputs[oi])
-		var altSHA string
-		if firstAltOutputs != nil {
-			as := sha256.Sum256(firstAltOutputs[oi])
-			altSHA = hex.EncodeToString(as[:])
+		outSHA, altSHA := tracker.Digests(oi)
+		var expected []byte
+		if oi < len(opts.Expected) {
+			expected = opts.Expected[oi]
 		}
-		var compPtr *ref.ComparisonResult
-		if oi < len(opts.Expected) && opts.Expected[oi] != nil {
-			comp, err := ref.CompareFP16Bytes(firstOutputs[oi], opts.Expected[oi], opts.Atol, opts.Rtol, opts.MaxULP)
-			if err != nil {
-				return nil, ChainReport{}, fmt.Errorf("reference comparison failed for output[%d] (%s): %w", oi, goBind.name, err)
-			}
-			compPtr = &comp
+		compPtr, err := tracker.CompareAt(oi, expected, opts.Atol, opts.Rtol, opts.MaxULP)
+		if err != nil {
+			return nil, ChainReport{}, err
 		}
 		outReports[oi] = ChainOutputReport{
 			Name:            goBind.name,
@@ -921,7 +784,7 @@ func ExecuteChain(
 			OutputIndex:     goBind.outIndex,
 			Offset:          uint64(goBind.offset),
 			OutputSize:      uint64(goBind.bytes),
-			OutputSHA256:    hex.EncodeToString(sum[:]),
+			OutputSHA256:    outSHA,
 			AltOutputSHA256: altSHA,
 			Comparison:      compPtr,
 		}
@@ -944,5 +807,5 @@ func ExecuteChain(
 		MeanMS:       meanMS,
 		Repeatable:   true,
 	}
-	return firstOutputs, report, nil
+	return tracker.PrimaryAll(), report, nil
 }
