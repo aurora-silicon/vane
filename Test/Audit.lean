@@ -635,7 +635,11 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifyTiled_e2e_concurrent_sound, "901a59543880bc3902e5e49ad6717f10f9b122893d44b8334113f768b2facd8a"),
   (`Vane.Proofs.s_verifyTiled_e2e_concurrent_unfolded, "2874b3ba1d0002626c144aef06a7232b29b9629512eef50267898104e2bd191b"),
   (`Vane.Proofs.e2e_core_to_tiled_concurrent_sound, "a1a91c5d08c2fba9afd8dbb73d00f7a11a803d843e517aad763e8a3977e06d08"),
-  (`Vane.Proofs.s_e2e_core_to_tiled_concurrent_unfolded, "bfdc53ac671a126074f662a099968deb4602fcc58a07b24694ec52c5bdd0a7e3")
+  (`Vane.Proofs.s_e2e_core_to_tiled_concurrent_unfolded, "bfdc53ac671a126074f662a099968deb4602fcc58a07b24694ec52c5bdd0a7e3"),
+  (`Vane.Proofs.verifyChain_e2e_concurrent_spec, "00f17572ee08c0df38df3c4257d27ab86eb503b3ec235ee668b41a67edae2b6b"),
+  (`Vane.Proofs.verifyChain_e2e_concurrent_sound, "bccd27d676c350b60cc9da69ad8ba4bfb66a2ad68f9fca3d96b289299b7a05c8"),
+  (`Vane.Proofs.e2e_core_to_chain_concurrent_spec, "d20dc47d28d89f024a304a2d976e829ebac3b811b9573af9e759e4a83ba21c2e"),
+  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "83927d7cdde721d2291aff471ef43aafec35c0cd75675bf3198822aa35f3d915")
 ]
 
 structure Report where

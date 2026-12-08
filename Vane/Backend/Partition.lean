@@ -93,6 +93,7 @@ structure CompiledStage where
   name : String
   startIdx : Nat
   endIdx : Nat
+  slicedProgram : AneProgram
   aneProgram : AneProgram
   compiled : CompiledMachineProgram
   inputRefs : Array StageInputRef
@@ -713,6 +714,7 @@ private def buildMonolithicPartitioned
     name := "stage_0"
     startIdx := 0
     endIdx := g.nodes.size
+    slicedProgram := prog
     aneProgram := finalAne
     compiled := cm
     inputRefs := inRefs
@@ -764,6 +766,7 @@ private def compileStageList
       name := st.name
       startIdx := st.startIdx
       endIdx := st.endIdx
+      slicedProgram := st.program
       aneProgram := finalAne
       compiled := cm
       inputRefs := st.inputRefs
@@ -891,6 +894,7 @@ def compilePartitionedAneProgramWithMaxTasks
           name := st.name
           startIdx := st.startIdx
           endIdx := st.endIdx
+          slicedProgram := st.program
           aneProgram := finalAne
           compiled := cm
           inputRefs := st.inputRefs

@@ -31,3 +31,4 @@ public import Vane.Proofs.BackendWStripDag
 public import Vane.Proofs.BackendStripDag
 public import Vane.Proofs.Fusion
 public import Vane.Proofs.VerifyTile
+public import Vane.Proofs.VerifyChain
