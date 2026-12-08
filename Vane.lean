@@ -69,4 +69,5 @@ public import Vane.Spec.ConcurrentMachine
 public import Vane.Spec.MachineMicroOp
 public import Vane.Spec.FrozenStripE2E
 public import Vane.Spec.FrozenVerifyTile
+public import Vane.Spec.FrozenVerifyChain
 public import Vane.Proofs

@@ -1,7 +1,6 @@
 module
 
-public import Vane.VerifyChain
-public import Vane.Spec.FrozenStripE2E
+public import Vane.Spec.FrozenVerifyChain
 import all Vane.VerifyChain
 import all Vane.View
 import all Vane.Pe
@@ -18,19 +17,19 @@ public section
 /-!
 # Formal End-to-End Multi-Stage Concurrent Chain Soundness Proof
 
-Defines the exact formal multi-stage concurrent execution semantics (`runChainConcurrent`,
-mirroring `vane-runner run-chain` with packed output surface unpacking at `stagePackedOutOffset`
-and `Vane.Spec.MachineMicroOp.runProgramConcurrent` per stage) and proves:
+Proves against the frozen multi-stage concurrent execution semantics (`Vane.Spec.runChainConcurrent`)
+and specifications in `Vane.Spec.FrozenVerifyChain`:
 
-1. `verifyChain_e2e_concurrent_sound`: For any sealed `vc : VerifiedChain` and any
-   `hProg : MultiDagAneProgram vc.prog`, executing `runChainConcurrent` over ANY complete
-   per-stage concurrent hardware traces permitted by `verifyHwxTasksWithFootprints` produces
-   bit-for-bit `multiDagAneSem vc.prog hProg xs` on every whole-graph output and every coordinate.
+1. `verifyChain_e2e_concurrent_sound` & `verifyChain_e2e_concurrent_spec`: For any sealed
+   `vc : VerifiedChain` and any `hProg : MultiDagAneProgram vc.prog`, executing `runChainConcurrent`
+   over ANY complete per-stage concurrent hardware traces permitted by `verifyHwxTasksWithFootprints`
+   produces bit-for-bit `multiDagAneSem vc.prog hProg xs` on every whole-graph output and every coordinate.
 2. `compileVerifiedPartitionedAneProgramWithMaxTasks_e2e_concurrent_sound` and
    `compileVerifiedPartitionedAneProgram_e2e_concurrent_sound`: Direct corollaries for
    `compileVerifiedPartitionedAneProgramWithMaxTasks` and `compileVerifiedPartitionedAneProgram`.
-3. `e2e_core_to_chain_concurrent_sound`: Unbroken end-to-end CoreIR → `lowerCoreToAne` →
-   sealed multi-stage chain → `runChainConcurrent` soundness against `evalCoreFp16Outputs g env`.
+3. `e2e_core_to_chain_concurrent_sound` & `e2e_core_to_chain_concurrent_spec`: Unbroken end-to-end
+   CoreIR → `lowerCoreToAne` → sealed multi-stage chain → `runChainConcurrent` soundness against
+   `evalCoreFp16Outputs g env`.
 -/
 
 namespace Vane.Proofs
@@ -59,119 +58,7 @@ open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
--- 1. Formal Multi-Stage Concurrent Chain Execution Semantics
--- ============================================================================
-
-/-- Extract logical output surface `oi` of shape `d` at 64B-aligned byte offset `byteOff`
-    from a packed multi-output HWX output surface `yHwx`, producing a standalone 64B-row-aligned
-    `Machine.Surface UInt16` matching `vane-runner run-chain` and `surfaceOf d`. -/
-def unpackOutputSurface (d : TensorDims) (byteOff : Nat) (yHwx : Machine.Surface UInt16) :
-    Machine.Surface UInt16 :=
-  Array.ofFn (n := surfSpan d / 2) fun i =>
-    let b := 2 * i.val
-    let ch := b / surfPlane d
-    let r := b % surfPlane d / surfRow d
-    let xb := b % surfPlane d % surfRow d
-    if ch < d.c ∧ r < d.h ∧ xb / 2 < d.w then
-      yHwx.getD ((byteOff + b) / 2) none
-    else
-      none
-
-/-- Unpack every logical output surface of stage `st` from its single packed HWX output surface
-    `yHwx` into standalone 64B-row-aligned `Machine.Surface UInt16` buffers. -/
-def unpackStageOutputs (st : CompiledStage) (yHwx : Machine.Surface UInt16) :
-    Array (Machine.Surface UInt16) :=
-  Array.ofFn (n := st.outputs.size) fun oi =>
-    unpackOutputSurface (shape4DToDims st.outputs[oi].shape)
-      (stagePackedOutOffset st.outputs oi.val) yHwx
-
-/-- Resolve one stage's runtime input surfaces from whole-graph inputs and earlier unpacked
-    stage outputs according to `refs`. -/
-def resolveStageInputs
-    (graphInputs : Array (Machine.Surface UInt16))
-    (prevStageOuts : Array (Array (Machine.Surface UInt16)))
-    (refs : Array StageInputRef) : Except String (Array (Machine.Surface UInt16)) :=
-  let rec go (j : Nat) (acc : Array (Machine.Surface UInt16)) :
-      Except String (Array (Machine.Surface UInt16)) :=
-    if h : j < refs.size then
-      match refs[j] with
-      | .graphInput gi =>
-        match graphInputs[gi]? with
-        | some surf => go (j + 1) (acc.push surf)
-        | none => .error s!"runChain: missing graph input {gi}"
-      | .stageOutput srcStage srcOut =>
-        match prevStageOuts[srcStage]?.bind (·[srcOut]?) with
-        | some surf => go (j + 1) (acc.push surf)
-        | none => .error s!"runChain: missing stage_{srcStage} output {srcOut}"
-    else .ok acc
-  termination_by refs.size - j
-  go 0 (Array.mkEmpty refs.size)
-
-/-- Execute stages `i .. stages.size - 1` sequentially, parsing each stage's `HwxInfo` directly
-    from `st.compiled.hwx` via `validateHwx` (mirroring `Machine.runBytes` and `vane-runner`),
-    running each stage `i` under `runProgramConcurrent` on its concurrent trace `stageTraces[i]`,
-    and unpacking its packed output surface into standalone 64B-aligned surfaces for downstream stages. -/
-def runChainStagesConcurrent
-    (stages : Array CompiledStage)
-    (graphInputs : Array (Machine.Surface UInt16))
-    (stageTraces : Array (List MicroOp))
-    (i : Nat)
-    (prevStageOuts : Array (Array (Machine.Surface UInt16))) :
-    Except String (Array (Array (Machine.Surface UInt16))) :=
-  if h : i < stages.size then
-    let st := stages[i]
-    match stageTraces[i]? with
-    | none => .error s!"runChain: missing concurrent trace for stage {i}"
-    | some tr =>
-      match resolveStageInputs graphInputs prevStageOuts st.inputRefs with
-      | .error e => .error e
-      | .ok stageInSurfs =>
-        match validateHwx st.compiled.hwx with
-        | .error e => .error e
-        | .ok info =>
-          match runProgramConcurrent st.compiled.hwx info stageInSurfs tr with
-          | .error e => .error e
-          | .ok hwOuts =>
-            match hwOuts.toList with
-            | [yHwx] =>
-              let unpacked := unpackStageOutputs st yHwx
-              runChainStagesConcurrent stages graphInputs stageTraces (i + 1)
-                (prevStageOuts.push unpacked)
-            | _ => .error s!"runChain: stage {i} expected 1 HWX output surface, got {hwOuts.size}"
-  else .ok prevStageOuts
-termination_by stages.size - i
-
-/-- Collect whole-graph output surfaces from completed per-stage unpacked outputs according
-    to `outRefs`. -/
-def collectChainOutputs
-    (stageOuts : Array (Array (Machine.Surface UInt16)))
-    (outRefs : Array ChainOutputRef) : Except String (Array (Machine.Surface UInt16)) :=
-  let rec go (j : Nat) (acc : Array (Machine.Surface UInt16)) :
-      Except String (Array (Machine.Surface UInt16)) :=
-    if h : j < outRefs.size then
-      let o := outRefs[j]
-      match stageOuts[o.stageIdx]?.bind (·[o.outputIdx]?) with
-      | some surf => go (j + 1) (acc.push surf)
-      | none => .error s!"runChain: missing output {o.outputIdx} of stage {o.stageIdx}"
-    else .ok acc
-  termination_by outRefs.size - j
-  go 0 (Array.mkEmpty outRefs.size)
-
-/-- Complete formal multi-stage concurrent execution semantics mirroring `vane-runner run-chain`:
-    runs stages `0 .. K-1` sequentially under `runProgramConcurrent` on per-stage concurrent
-    traces `stageTraces`, unpacks packed output surfaces into standalone 64B-aligned surfaces,
-    routes inter-stage edges via `inputRefs`, and collects whole-graph outputs via `part.outputs`. -/
-def runChainConcurrent
-    (part : PartitionedProgram)
-    (graphInputs : Array (Machine.Surface UInt16))
-    (stageTraces : Array (List MicroOp)) : Except String (Array (Machine.Surface UInt16)) := do
-  if stageTraces.size != part.stages.size then
-    .error s!"runChain: expected {part.stages.size} stage traces, got {stageTraces.size}"
-  let stageOuts ← runChainStagesConcurrent part.stages graphInputs stageTraces 0 #[]
-  collectChainOutputs stageOuts part.outputs
-
--- ============================================================================
--- 2. Surface Unpacking & Packed Output Offset Lemmas
+-- 1. Surface Unpacking & Packed Output Offset Lemmas
 -- ============================================================================
 
 private theorem unpackOutputSurface_eq_surfaceOf
@@ -3433,6 +3320,10 @@ theorem verifyChain_e2e_concurrent_sound
                 some (multiDagAneSem vc.prog hProg xs goi ch r col) :=
   verifyChain_e2e_concurrent_sound_aux vc (multiDagAneDesc vc.prog hProg) (Option.some_get hProg).symm
 
+/-- Frozen specification form of `verifyChain_e2e_concurrent_sound`. -/
+theorem verifyChain_e2e_concurrent_spec : Vane.Spec.S_verifyChain_e2e_concurrent :=
+  verifyChain_e2e_concurrent_sound
+
 /-- Direct corollary for `compileVerifiedPartitionedAneProgramWithMaxTasks`: any `vc` returned by
     `compileVerifiedPartitionedAneProgramWithMaxTasks prog mode stripMode allowW maxTasks? = .ok vc`
     executes bit-for-bit identically to `multiDagAneSem prog hProg xs` across all valid concurrent traces. -/
@@ -3615,5 +3506,9 @@ theorem e2e_core_to_chain_concurrent_sound
                     some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
                       flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) :=
   e2e_core_to_chain_concurrent_sound_aux g opts vc (hVcProg.symm ▸ hLower)
+
+/-- Frozen specification form of `e2e_core_to_chain_concurrent_sound`. -/
+theorem e2e_core_to_chain_concurrent_spec : Vane.Spec.S_e2e_core_to_chain_concurrent :=
+  e2e_core_to_chain_concurrent_sound
 
 end Vane.Proofs
