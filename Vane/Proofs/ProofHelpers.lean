@@ -64,14 +64,12 @@ theorem except_bind_eq_ok {ε α β : Type} {x : Except ε α} {a : α} {f : α 
 theorem except_bind_elim_with {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
     {P : α → Prop} (h : (x >>= f) = .ok b) (hInv : ∀ a, x = .ok a → P a) :
     ∃ a, P a ∧ f a = .ok b :=
-  let ⟨a, hx, hf⟩ := except_bind_ok h
-  ⟨a, hInv a hx, hf⟩
+  (except_bind_ok h).elim fun a h' => ⟨a, hInv a h'.1, h'.2⟩
 
 theorem except_bind_unit_elim_with {ε β : Type} {x : Except ε Unit} {f : Unit → Except ε β} {b : β}
     {P : Prop} (h : (x >>= f) = .ok b) (hInv : x = .ok () → P) :
     P ∧ f () = .ok b :=
-  let ⟨⟨⟩, hx, hf⟩ := except_bind_ok h
-  ⟨hInv hx, hf⟩
+  (except_bind_ok h).elim fun _ h' => ⟨hInv h'.1, h'.2⟩
 
 theorem except_bind_pure_ok {ε α β : Type} {a : α} {k : α → Except ε β} {b : β}
     (h : ((pure a : Except ε α) >>= k) = .ok b) : k a = .ok b :=
@@ -109,7 +107,7 @@ theorem except_ite_throw_ok {ε α : Type} {c : Bool} {e : ε} {k : Unit → Exc
     (h : (if c = true then (throw e >>= k) else k ()) = .ok r) :
     c = false ∧ k () = .ok r := by
   cases c with
-  | true => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  | true => cases h
   | false => exact ⟨rfl, h⟩
 
 theorem except_ite_prop_throw_ok {ε α : Type} {p : Prop} [Decidable p] {e : ε}
@@ -117,7 +115,7 @@ theorem except_ite_prop_throw_ok {ε α : Type} {p : Prop} [Decidable p] {e : ε
     (h : (if p then (throw e >>= k) else k ()) = .ok r) :
     ¬ p ∧ k () = .ok r := by
   by_cases hp : p
-  · simp [hp, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  · simp only [hp, ↓reduceIte] at h; cases h
   · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
 
 theorem except_ite_throw_2 {ε β : Type} {c1 c2 : Bool} {e1 e2 : ε} {k : Except ε β} {b : β}
@@ -125,10 +123,8 @@ theorem except_ite_throw_2 {ε β : Type} {c1 c2 : Bool} {e1 e2 : ε} {k : Excep
       if c1 then throw e1
       if c2 then throw e2
       k) = .ok b) :
-    c1 = false ∧ c2 = false ∧ k = .ok b := by
-  have ⟨h1, h⟩ := except_ite_throw_ok h
-  have ⟨h2, h⟩ := except_ite_throw_ok h
-  exact ⟨h1, h2, h⟩
+    c1 = false ∧ c2 = false ∧ k = .ok b :=
+  let h1 := except_ite_throw_ok h; let h2 := except_ite_throw_ok h1.2; ⟨h1.1, h2.1, h2.2⟩
 
 theorem except_ite_throw_3 {ε β : Type} {c1 c2 c3 : Bool} {e1 e2 e3 : ε} {k : Except ε β} {b : β}
     (h : (do
@@ -136,38 +132,32 @@ theorem except_ite_throw_3 {ε β : Type} {c1 c2 c3 : Bool} {e1 e2 e3 : ε} {k :
       if c2 then throw e2
       if c3 then throw e3
       k) = .ok b) :
-    c1 = false ∧ c2 = false ∧ c3 = false ∧ k = .ok b := by
-  have ⟨h1, h⟩ := except_ite_throw_ok h
-  have ⟨h2, h3, h⟩ := except_ite_throw_2 h
-  exact ⟨h1, h2, h3, h⟩
+    c1 = false ∧ c2 = false ∧ c3 = false ∧ k = .ok b :=
+  let h1 := except_ite_throw_ok h; let h2 := except_ite_throw_2 h1.2; ⟨h1.1, h2.1, h2.2.1, h2.2.2⟩
 
 theorem except_bind_2 {ε α1 α2 β : Type}
     {m1 : Except ε α1} {m2 : α1 → Except ε α2}
     {k : α1 → α2 → Except ε β} {b : β}
     (h : (do let x1 ← m1; let x2 ← m2 x1; k x1 x2) = .ok b) :
-    ∃ x1 x2, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ k x1 x2 = .ok b := by
-  obtain ⟨x1, h1, h⟩ := except_bind_ok h
-  obtain ⟨x2, h2, h⟩ := except_bind_ok h
-  exact ⟨x1, x2, h1, h2, h⟩
+    ∃ x1 x2, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ k x1 x2 = .ok b :=
+  (except_bind_ok h).elim fun x1 h1 => (except_bind_ok h1.2).elim fun x2 h2 => ⟨x1, x2, h1.1, h2.1, h2.2⟩
 
 theorem except_bind_3 {ε α1 α2 α3 β : Type}
     {m1 : Except ε α1} {m2 : α1 → Except ε α2} {m3 : α1 → α2 → Except ε α3}
     {k : α1 → α2 → α3 → Except ε β} {b : β}
     (h : (do let x1 ← m1; let x2 ← m2 x1; let x3 ← m3 x1 x2; k x1 x2 x3) = .ok b) :
-    ∃ x1 x2 x3, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ k x1 x2 x3 = .ok b := by
-  obtain ⟨x1, h1, h⟩ := except_bind_ok h
-  obtain ⟨x2, x3, h2, h3, h⟩ := except_bind_2 h
-  exact ⟨x1, x2, x3, h1, h2, h3, h⟩
+    ∃ x1 x2 x3, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ k x1 x2 x3 = .ok b :=
+  (except_bind_ok h).elim fun x1 h1 => (except_bind_2 h1.2).elim fun x2 h2 => h2.elim fun x3 h3 =>
+    ⟨x1, x2, x3, h1.1, h3.1, h3.2.1, h3.2.2⟩
 
 theorem except_bind_4 {ε α1 α2 α3 α4 β : Type}
     {m1 : Except ε α1} {m2 : α1 → Except ε α2}
     {m3 : α1 → α2 → Except ε α3} {m4 : α1 → α2 → α3 → Except ε α4}
     {k : α1 → α2 → α3 → α4 → Except ε β} {b : β}
     (h : (do let x1 ← m1; let x2 ← m2 x1; let x3 ← m3 x1 x2; let x4 ← m4 x1 x2 x3; k x1 x2 x3 x4) = .ok b) :
-    ∃ x1 x2 x3 x4, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ m4 x1 x2 x3 = .ok x4 ∧ k x1 x2 x3 x4 = .ok b := by
-  obtain ⟨x1, h1, h⟩ := except_bind_ok h
-  obtain ⟨x2, x3, x4, h2, h3, h4, h⟩ := except_bind_3 h
-  exact ⟨x1, x2, x3, x4, h1, h2, h3, h4, h⟩
+    ∃ x1 x2 x3 x4, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ m4 x1 x2 x3 = .ok x4 ∧ k x1 x2 x3 x4 = .ok b :=
+  (except_bind_ok h).elim fun x1 h1 => (except_bind_3 h1.2).elim fun x2 h2 => h2.elim fun x3 h3 => h3.elim fun x4 h4 =>
+    ⟨x1, x2, x3, x4, h1.1, h4.1, h4.2.1, h4.2.2.1, h4.2.2.2⟩
 
 theorem except_bind_5 {ε α1 α2 α3 α4 α5 β : Type}
     {m1 : Except ε α1} {m2 : α1 → Except ε α2}
@@ -175,10 +165,9 @@ theorem except_bind_5 {ε α1 α2 α3 α4 α5 β : Type}
     {m5 : α1 → α2 → α3 → α4 → Except ε α5}
     {k : α1 → α2 → α3 → α4 → α5 → Except ε β} {b : β}
     (h : (do let x1 ← m1; let x2 ← m2 x1; let x3 ← m3 x1 x2; let x4 ← m4 x1 x2 x3; let x5 ← m5 x1 x2 x3 x4; k x1 x2 x3 x4 x5) = .ok b) :
-    ∃ x1 x2 x3 x4 x5, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ m4 x1 x2 x3 = .ok x4 ∧ m5 x1 x2 x3 x4 = .ok x5 ∧ k x1 x2 x3 x4 x5 = .ok b := by
-  obtain ⟨x1, h1, h⟩ := except_bind_ok h
-  obtain ⟨x2, x3, x4, x5, h2, h3, h4, h5, h⟩ := except_bind_4 h
-  exact ⟨x1, x2, x3, x4, x5, h1, h2, h3, h4, h5, h⟩
+    ∃ x1 x2 x3 x4 x5, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ m4 x1 x2 x3 = .ok x4 ∧ m5 x1 x2 x3 x4 = .ok x5 ∧ k x1 x2 x3 x4 x5 = .ok b :=
+  (except_bind_ok h).elim fun x1 h1 => (except_bind_4 h1.2).elim fun x2 h2 => h2.elim fun x3 h3 =>
+    h3.elim fun x4 h4 => h4.elim fun x5 h5 => ⟨x1, x2, x3, x4, x5, h1.1, h5.1, h5.2.1, h5.2.2.1, h5.2.2.2.1, h5.2.2.2.2⟩
 
 theorem except_bind_6 {ε α1 α2 α3 α4 α5 α6 β : Type}
     {m1 : Except ε α1} {m2 : α1 → Except ε α2}
@@ -186,10 +175,10 @@ theorem except_bind_6 {ε α1 α2 α3 α4 α5 α6 β : Type}
     {m5 : α1 → α2 → α3 → α4 → Except ε α5} {m6 : α1 → α2 → α3 → α4 → α5 → Except ε α6}
     {k : α1 → α2 → α3 → α4 → α5 → α6 → Except ε β} {b : β}
     (h : (do let x1 ← m1; let x2 ← m2 x1; let x3 ← m3 x1 x2; let x4 ← m4 x1 x2 x3; let x5 ← m5 x1 x2 x3 x4; let x6 ← m6 x1 x2 x3 x4 x5; k x1 x2 x3 x4 x5 x6) = .ok b) :
-    ∃ x1 x2 x3 x4 x5 x6, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ m4 x1 x2 x3 = .ok x4 ∧ m5 x1 x2 x3 x4 = .ok x5 ∧ m6 x1 x2 x3 x4 x5 = .ok x6 ∧ k x1 x2 x3 x4 x5 x6 = .ok b := by
-  obtain ⟨x1, h1, h⟩ := except_bind_ok h
-  obtain ⟨x2, x3, x4, x5, x6, h2, h3, h4, h5, h6, h⟩ := except_bind_5 h
-  exact ⟨x1, x2, x3, x4, x5, x6, h1, h2, h3, h4, h5, h6, h⟩
+    ∃ x1 x2 x3 x4 x5 x6, m1 = .ok x1 ∧ m2 x1 = .ok x2 ∧ m3 x1 x2 = .ok x3 ∧ m4 x1 x2 x3 = .ok x4 ∧ m5 x1 x2 x3 x4 = .ok x5 ∧ m6 x1 x2 x3 x4 x5 = .ok x6 ∧ k x1 x2 x3 x4 x5 x6 = .ok b :=
+  (except_bind_ok h).elim fun x1 h1 => (except_bind_5 h1.2).elim fun x2 h2 => h2.elim fun x3 h3 =>
+    h3.elim fun x4 h4 => h4.elim fun x5 h5 => h5.elim fun x6 h6 =>
+      ⟨x1, x2, x3, x4, x5, x6, h1.1, h6.1, h6.2.1, h6.2.2.1, h6.2.2.2.1, h6.2.2.2.2.1, h6.2.2.2.2.2⟩
 
 /-- Peel a conditional double guard `if c then (if c1 then throw e1; if c2 then throw e2)` before join point `k`. -/
 theorem except_ite_throw2_guard_ok {ε β : Type} {c c1 c2 : Bool} {e1 e2 : ε}
@@ -203,7 +192,7 @@ theorem except_ite_throw2_guard_ok {ε β : Type} {c c1 c2 : Bool} {e1 e2 : ε}
   | false => exact h
   | true =>
     cases c1 with
-    | true => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+    | true => cases h
     | false => exact (except_ite_throw_ok h).2
 
 /-- Peel a pure state-update branch `if c then k () a1 else k () a2` when `a` is irrelevant to downstream goals. -/
@@ -226,15 +215,18 @@ theorem forIn_list_except_yield {ε α : Type} {f : α → Except ε (ForInStep 
     (hYield : ∀ x s, f x = .ok s → s = .yield ()) :
     ∀ (l : List α),
       forIn (m := Except ε) l () (fun x _ => f x) = .ok () →
-      ∀ x ∈ l, f x = .ok (.yield ())
-  | [], _, _, hm => nomatch hm
-  | a :: rest, h, x, hm => by
+      ∀ x ∈ l, f x = .ok (.yield ()) := by
+  intro l
+  induction l with
+  | nil => intro _ _ hm; cases hm
+  | cons a rest ih =>
+    intro h x hm
     rw [List.forIn_cons] at h
     obtain ⟨step, hFa, hRest⟩ := except_bind_ok h
     obtain rfl := hYield a step hFa
     rcases List.mem_cons.mp hm with rfl | hm'
     · exact hFa
-    · exact forIn_list_except_yield hYield rest hRest x hm'
+    · exact ih hRest x hm'
 
 theorem forIn_list_except_unit {ε α : Type} {f : α → Except ε Unit} {l : List α}
     (h : forIn (m := Except ε) l () (fun x _ => f x >>= fun _ => pure (.yield ())) = .ok ()) :
@@ -272,7 +264,9 @@ theorem mul_eq_of_eq_one_or_eq {x d a b : Nat} (hx : x < d) (h : d = 1 ∨ a = b
   · rfl
 
 theorem pred_mul_eq_of_eq_one_or_eq {d a b : Nat} (h : d = 1 ∨ a = b) : (d - 1) * a = (d - 1) * b := by
-  rcases h with rfl | rfl <;> simp
+  rcases h with rfl | rfl
+  · rw [Nat.sub_self, Nat.zero_mul, Nat.zero_mul]
+  · rfl
 
 theorem pred_mul_add {a s : Nat} (ha : 0 < a) : (a - 1) * s + s = a * s := by
   cases a with | zero => exact absurd ha (Nat.lt_irrefl 0) | succ _ => rw [Nat.add_sub_cancel, Nat.succ_mul]
@@ -301,30 +295,25 @@ theorem compare_map_of_mono {α β : Type} [Ord α] [Ord β]
 
 theorem mem_map_filter_iff {α β : Type} {xs : List α} {p : α → Bool} {f : α → β} {y : β} :
     y ∈ (xs.filter p).map f ↔ ∃ x ∈ xs, p x = true ∧ f x = y :=
-  ⟨fun h =>
-    let ⟨x, hx, hfx⟩ := List.mem_map.mp h
-    let ⟨hxs, hpx⟩ := List.mem_filter.mp hx
-    ⟨x, hxs, hpx, hfx⟩,
-   fun ⟨x, hxs, hpx, hfx⟩ =>
-    List.mem_map.mpr ⟨x, List.mem_filter.mpr ⟨hxs, hpx⟩, hfx⟩⟩
+  ⟨fun h => (List.mem_map.mp h).elim fun x hx => (List.mem_filter.mp hx.1).elim fun hxs hpx => ⟨x, hxs, hpx, hx.2⟩,
+   fun h => h.elim fun x hx => List.mem_map.mpr ⟨x, List.mem_filter.mpr ⟨hx.1, hx.2.1⟩, hx.2.2⟩⟩
 
 theorem mem_map_map_filter_iff {α β γ : Type} {xs : List α} {p : α → Bool}
     {f : α → β} {g : β → γ} {z : γ} :
     z ∈ ((xs.filter p).map f).map g ↔ ∃ x ∈ xs, p x = true ∧ g (f x) = z :=
-  ⟨fun h =>
-    let ⟨_, hy, hgy⟩ := List.mem_map.mp h
-    let ⟨x, hxs, hpx, hfx⟩ := mem_map_filter_iff.mp hy
-    ⟨x, hxs, hpx, hfx ▸ hgy⟩,
-   fun ⟨x, hxs, hpx, hgfx⟩ =>
-    List.mem_map.mpr ⟨f x, mem_map_filter_iff.mpr ⟨x, hxs, hpx, rfl⟩, hgfx⟩⟩
+  ⟨fun h => (List.mem_map.mp h).elim fun _ hy => (mem_map_filter_iff.mp hy.1).elim fun x hx => ⟨x, hx.1, hx.2.1, hx.2.2 ▸ hy.2⟩,
+   fun h => h.elim fun x hx => List.mem_map.mpr ⟨f x, mem_map_filter_iff.mpr ⟨x, hx.1, hx.2.1, rfl⟩, hx.2.2⟩⟩
 
 theorem list_foldl_congr {α β : Type} {f g : β → α → β} :
     ∀ {xs : List α} {init : β},
-      (∀ acc, ∀ x ∈ xs, f acc x = g acc x) → xs.foldl f init = xs.foldl g init
-  | [], _, _ => rfl
-  | x :: rest, init, h => by
+      (∀ acc, ∀ x ∈ xs, f acc x = g acc x) → xs.foldl f init = xs.foldl g init := by
+  intro xs
+  induction xs with
+  | nil => intro _ _; rfl
+  | cons x rest ih =>
+    intro init h
     simp only [List.foldl_cons, h init x (List.mem_cons_self ..)]
-    exact list_foldl_congr fun acc y hy => h acc y (List.mem_cons_of_mem _ hy)
+    exact ih fun acc y hy => h acc y (List.mem_cons_of_mem _ hy)
 
 theorem array_foldl_congr {α β : Type} {f g : β → α → β} {arr : Array α} {init : β}
     (h : ∀ acc, ∀ x ∈ arr.toList, f acc x = g acc x) : arr.foldl f init = arr.foldl g init := by
@@ -340,13 +329,16 @@ theorem array_extract_getD {α : Type} (a : Array α) (start stop i : Nat) (d : 
 
 theorem array_replicate_getD {α : Type} (n : Nat) (v : α) (i : Nat) :
     (Array.replicate n v).getD i v = v := by
-  rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+  by_cases hi : i < n <;> simp only [hi, ↓reduceIte, Option.getD_some, Option.getD_none]
 
 theorem array_eq_singleton_of_size_one {α : Type} {a : Array α} {x : α}
     (hSz : a.size = 1) (h0 : a[0]? = some x) : a = #[x] := by
   cases a with | mk l => cases l with
-    | nil => simp at hSz
-    | cons _ tl => cases tl with | nil => simp at h0; subst h0; rfl | cons _ _ => simp at hSz
+    | nil => cases hSz
+    | cons _ tl => cases tl with
+      | nil => exact congrArg Array.mk (congrArg (· :: []) (Option.some.inj h0))
+      | cons _ _ => cases hSz
 
 theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)
     {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j := by

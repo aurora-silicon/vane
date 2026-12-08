@@ -18,7 +18,7 @@ open Vane.Tiling
 
 theorem ceilDiv_eq_of_pos (a b : Nat) (hb : b > 0) :
     ceilDiv a b = (a + b - 1) / b := by
-  unfold ceilDiv; simp [Nat.ne_of_gt hb]
+  unfold ceilDiv; rw [beq_false_of_ne (Nat.ne_of_gt hb)]; rfl
 
 theorem ceilDiv_mul_ge {a b : Nat} (hb : 0 < b) : a ≤ ceilDiv a b * b := by
   rw [ceilDiv_eq_of_pos a b hb]

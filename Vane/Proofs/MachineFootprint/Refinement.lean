@@ -72,6 +72,26 @@ private def TaskVerifiedBy (n : Nat) (info : HwxInfo) (kBytes? : Option ByteArra
     | .neChannelReduce => verifyNeChannelReduceTaskMulti n hpNe hpPe info task = .ok fp
     | _ => True
 
+private theorem ex_ite_unit_jp {α : Type} {c : Bool} {m : Except String Unit}
+    {jp : Unit → Except String α} {r : α}
+    (h : (if c = true then (m >>= jp) else jp ()) = .ok r) : jp () = .ok r := by
+  cases c with
+  | false => exact h
+  | true => exact (ex_bind_mf h).elim fun _ h' => h'.2
+
+private theorem ex_bind_skip2 {α1 α2 β : Type} {m1 : Except String α1}
+    {m2 : α1 → Except String α2} {k : α1 → α2 → Except String β} {r : β} {P : Prop}
+    (h : (m1 >>= fun x1 => m2 x1 >>= fun x2 => k x1 x2) = .ok r)
+    (hk : ∀ x1 x2, k x1 x2 = .ok r → P) : P :=
+  (ex_bind_mf h).elim fun x1 h1 => (ex_bind_mf h1.2).elim fun x2 h2 => hk x1 x2 h2.2
+
+private theorem ex_bind_skip3 {α1 α2 α3 β : Type} {m1 : Except String α1}
+    {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
+    {k : α1 → α2 → α3 → Except String β} {r : β} {P : Prop}
+    (h : (m1 >>= fun x1 => m2 x1 >>= fun x2 => m3 x1 x2 >>= fun x3 => k x1 x2 x3) = .ok r)
+    (hk : ∀ x1 x2 x3, k x1 x2 x3 = .ok r → P) : P :=
+  ex_bind_skip2 h fun x1 x2 h2 => (ex_bind_mf h2).elim fun x3 h3 => hk x1 x2 x3 h3.2
+
 /-- Per-task footprint containment: any task statically decoded by `decodeTaskOp` and verified
     by `verifyHwxTasksWithFootprints` has every L2/DRAM access covered by its `VerifiedTaskFootprint`. -/
 private theorem decodeTaskOp_footprint_sound
@@ -81,75 +101,50 @@ private theorem decodeTaskOp_footprint_sound
     (hVer : TaskVerifiedBy totalTasks info kBytes? task fp) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold decodeTaskOp at hDec
-  have ⟨_, hDec⟩ := ex_ite_err hDec
+  have hDec := (ex_ite_err hDec).2
   rcases hVer with ⟨hpNe, hpPe, hVer⟩
   cases hc : classifyTask task with
-  | peOp =>
-    rw [hc] at hDec hVer
-    exact verifyPeTaskMulti_footprint hVer hDec
+  | peOp => rw [hc] at hDec hVer; exact verifyPeTaskMulti_footprint hVer hDec
+  | neView => rw [hc] at hDec hVer; exact verifyNeViewTaskMulti_footprint hVer hDec
+  | neConv => rw [hc] at hDec hVer; exact verifyConvTaskMulti_footprint hVer hDec
+  | pePool => rw [hc] at hDec hVer; exact verifyPePoolTaskMulti_footprint hVer hDec
+  | nePool => rw [hc] at hDec hVer; exact verifyNePoolTaskMulti_footprint hVer hDec
+  | peReduce => rw [hc] at hDec hVer; exact verifyPeReduceTaskMulti_footprint hVer hDec
+  | neChannelReduce => rw [hc] at hDec hVer; exact verifyNeChannelReduceTaskMulti_footprint hVer hDec
+  | neMatmul => rw [hc] at hDec hVer; exact verifyNeMatmulTaskMulti_footprint hVer hDec
+  | unknown => rw [hc] at hDec; cases hDec
   | neAct =>
     rw [hc] at hDec hVer
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨relu, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨lut, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    split at hDec
-    · have ⟨_, hDec⟩ := ex_ite_err hDec
-      have ⟨_, hDec⟩ := ex_ite_err hDec
-      exact verifyNeActTaskMulti_footprint hVer hDec
-    · split at hDec
-      · have ⟨_, hDec⟩ := ex_ite_err hDec
-        have ⟨_, hDec⟩ := ex_ite_err hDec
-        exact verifyNeActTaskMulti_footprint hVer hDec
-      · split at hDec
-        · have ⟨_, hDec⟩ := ex_ite_err hDec
-          obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-          split at hDec
-          · exact verifyNeActTaskMulti_footprint hVer hDec
-          · obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-            obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-            have ⟨_, hDec⟩ := ex_ite_err hDec
-            obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-            obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-            have ⟨_, hDec⟩ := ex_ite_err hDec
-            exact verifyNeActTaskMulti_footprint hVer hDec
-        · simp [unsupported] at hDec
-  | neView =>
-    rw [hc] at hDec hVer
-    exact verifyNeViewTaskMulti_footprint hVer hDec
-  | neConv =>
-    rw [hc] at hDec hVer
-    exact verifyConvTaskMulti_footprint hVer hDec
-  | pePool =>
-    rw [hc] at hDec hVer
-    exact verifyPePoolTaskMulti_footprint hVer hDec
-  | nePool =>
-    rw [hc] at hDec hVer
-    exact verifyNePoolTaskMulti_footprint hVer hDec
-  | peReduce =>
-    rw [hc] at hDec hVer
-    exact verifyPeReduceTaskMulti_footprint hVer hDec
-  | neChannelReduce =>
-    rw [hc] at hDec hVer
-    exact verifyNeChannelReduceTaskMulti_footprint hVer hDec
-  | neMatmul =>
-    rw [hc] at hDec hVer
-    exact verifyNeMatmulTaskMulti_footprint hVer hDec
-  | unknown =>
-    rw [hc] at hDec; simp [unsupported] at hDec
+    refine ex_bind_skip2 hDec fun _ _ hDec =>
+      ex_bind_skip3 (ex_ite_err hDec).2 fun _ _ _ hDec =>
+      ex_bind_skip2 (ex_ite_err hDec).2 fun _ _ hDec =>
+      ex_bind_skip2 (ex_ite_err hDec).2 fun _ noShift hDec =>
+      ex_bind_skip2 hDec fun relu lut hDec =>
+      ex_bind_skip2 (ex_ite_err hDec).2 fun _ _ hDec => ?_
+    cases h00 : (lut == 0 && relu == 0) with
+    | true =>
+      simp only [h00, ↓reduceIte] at hDec
+      exact verifyNeActTaskMulti_footprint hVer (ex_ite_err (ex_ite_err hDec).2).2
+    | false =>
+      simp only [h00, Bool.false_eq_true, ↓reduceIte] at hDec
+      cases h01 : (lut == 0 && relu == 1) with
+      | true =>
+        simp only [h01, ↓reduceIte] at hDec
+        exact verifyNeActTaskMulti_footprint hVer (ex_ite_err (ex_ite_err hDec).2).2
+      | false =>
+        simp only [h01, Bool.false_eq_true, ↓reduceIte] at hDec
+        cases h10 : (lut == 1 && relu == 0) with
+        | false => simp only [h10, Bool.false_eq_true, ↓reduceIte] at hDec; cases hDec
+        | true =>
+          simp only [h10, ↓reduceIte] at hDec
+          obtain ⟨_, _, hDec⟩ := ex_bind_mf (ex_ite_err hDec).2
+          cases hns : (noShift == 1) with
+          | true => simp only [hns, ↓reduceIte] at hDec; exact verifyNeActTaskMulti_footprint hVer hDec
+          | false =>
+            simp only [hns, Bool.false_eq_true, ↓reduceIte] at hDec
+            exact ex_bind_skip2 hDec fun _ _ hDec =>
+              ex_bind_skip2 (ex_ite_err hDec).2 fun _ _ hDec =>
+                verifyNeActTaskMulti_footprint hVer (ex_ite_err hDec).2
 
 private abbrev VerifyLoopState :=
   Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Bool × Bool × Array VerifiedTaskFootprint
@@ -213,12 +208,13 @@ private theorem verifyLoopStep_ok {n : Nat} {info : HwxInfo} {kBytes? : Option B
       verifyLoopFps s' = (verifyLoopFps s).push fp ∧
       TaskVerifiedBy n info kBytes? task fp := by
   unfold verifyLoopStep at h
-  cases hc : classifyTask task with
+  generalize hc : classifyTask task = kind at h
+  cases kind with
   | neConv | neAct | neView | peOp | pePool | nePool | peReduce | neChannelReduce | neMatmul =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
+    obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
     exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
   | unknown =>
-    rw [hc] at h; simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+    cases h
 
 private theorem forIn_verifyLoop_inv {n : Nat} {info : HwxInfo} {kBytes? : Option ByteArray} :
     ∀ (l : List DecodedTask) (s0 s1 : VerifyLoopState),
@@ -227,17 +223,21 @@ private theorem forIn_verifyLoop_inv {n : Nat} {info : HwxInfo} {kBytes? : Optio
         (∀ i (hi : i < (verifyLoopFps s0).size),
           (verifyLoopFps s1)[i]'(hSz.symm ▸ Nat.lt_of_lt_of_le hi (Nat.le_add_right _ _)) = (verifyLoopFps s0)[i]) ∧
         (∀ j (hj : j < l.length),
-          TaskVerifiedBy n info kBytes? l[j] ((verifyLoopFps s1)[(verifyLoopFps s0).size + j]'(hSz.symm ▸ Nat.add_lt_add_left hj _)))
-  | [], s0, s1, h => by
+          TaskVerifiedBy n info kBytes? l[j] ((verifyLoopFps s1)[(verifyLoopFps s0).size + j]'(hSz.symm ▸ Nat.add_lt_add_left hj _))) := by
+  intro l
+  induction l with
+  | nil =>
+    intro s0 s1 h
     simp only [List.forIn_nil, pure, Except.pure, Except.ok.injEq] at h
     subst h
     exact ⟨(Nat.add_zero _).symm, fun _ _ => rfl, fun _ hj => by cases hj⟩
-  | t :: rest, s0, s1, h => by
+  | cons t rest ih =>
+    intro s0 s1 h
     simp only [List.forIn_cons] at h
     obtain ⟨step, hStep, hRest⟩ := ex_bind_mf h
     obtain ⟨s', fp, rfl, hPush, hTask⟩ := verifyLoopStep_ok hStep
     dsimp only at hRest
-    obtain ⟨hSz, hOld, hNew⟩ := forIn_verifyLoop_inv rest s' s1 hRest
+    obtain ⟨hSz, hOld, hNew⟩ := ih s' s1 hRest
     have hPushSz : (verifyLoopFps s').size = (verifyLoopFps s0).size + 1 := by
       rw [hPush, Array.size_push]
     refine ⟨by rw [hSz, hPushSz, List.length_cons, Nat.add_assoc, Nat.add_comm 1], ?_, ?_⟩
@@ -256,7 +256,7 @@ private theorem forIn_verifyLoop_inv {n : Nat} {info : HwxInfo} {kBytes? : Optio
         simp only [List.getElem_cons_succ]
         have hIdx : (verifyLoopFps s').size + j' = (verifyLoopFps s0).size + (j' + 1) := by
           rw [hPushSz, Nat.add_assoc, Nat.add_comm 1]
-        simpa [hIdx] using h2
+        simp only [hIdx] at h2; exact h2
 
 /-- Full extraction from `verifyHwxTasksWithFootprints hwx info true = .ok (summary, fps)`:
     recovers the decoded task stream, kernel section bytes, `fps.size = tasks.size`,
@@ -275,7 +275,7 @@ private theorem verifyHwxTasksWithFootprints_full
   obtain ⟨text, hText, hOk⟩ := ex_bind_mf hOk
   obtain ⟨tasks, hTasks, hOk⟩ := ex_bind_mf hOk
   extract_lets -underBinder +onlyGivenNames jpMax at hOk
-  have ⟨_, hOk⟩ := ex_throw_ite_prop hOk
+  have hOk := (ex_throw_ite_prop hOk).2
   dsimp -zeta only [jpMax] at hOk
   extract_lets -underBinder +onlyGivenNames jpK at hOk
   have hKEx : ∃ kBytes?, jpK kBytes? = Except.ok (summary, fps) := by
@@ -298,28 +298,24 @@ private theorem verifyHwxTasksWithFootprints_full
     exact hLoop
   obtain ⟨hLoopSz, _, hLoopEach⟩ := forIn_verifyLoop_inv tasks.toList _ stLoop hLoopList
   have hFpEq : fps = verifyLoopFps stLoop := by
-    have ⟨_, hAfter⟩ := ex_throw_ite hAfter
-    have ⟨_, hAfter⟩ := ex_throw_ite hAfter
+    have hAfter := (ex_throw_ite hAfter).2
+    have hAfter := (ex_throw_ite hAfter).2
     dsimp -zeta only at hAfter
     extract_lets -underBinder +onlyGivenNames jpHaz at hAfter
-    have hAfter2 : jpHaz () = Except.ok (summary, fps) := by
-      split at hAfter
-      · obtain ⟨⟨⟩, _, hAfter⟩ := ex_bind_mf hAfter; exact hAfter
-      · exact hAfter
+    have hAfter2 : jpHaz () = Except.ok (summary, fps) := ex_ite_unit_jp hAfter
     dsimp -zeta only [jpHaz] at hAfter2
     obtain ⟨⟨⟩, _, hAfter3⟩ := ex_bind_mf hAfter2
     obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hAfter3
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
     exact hPure.2.symm
+  have h0 : (verifyLoopFps (0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, Array.mkEmpty tasks.size)).size = 0 := rfl
   have hSz : fps.size = tasks.size := by
-    rw [hFpEq, hLoopSz]; simp [verifyLoopFps]
+    rw [hFpEq, hLoopSz, h0, Nat.zero_add, Array.length_toList]
   refine ⟨text, tasks, kBytes?, hSz, hText, hTasks, hExt, hHaz, ?_⟩
   intro i hi
-  have hTask := hLoopEach i (by simpa using hi)
-  have h0 : (verifyLoopFps (0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, Array.mkEmpty tasks.size)).size = 0 := by
-    simp [verifyLoopFps]
-  simp only [h0, Nat.zero_add, Array.getElem_toList] at hTask
-  simpa [hFpEq] using hTask
+  have hTask := hLoopEach i (Array.length_toList (xs := tasks).symm ▸ hi)
+  simp only [h0, Nat.zero_add, Array.getElem_toList, ← hFpEq] at hTask
+  exact hTask
 
 /-- Combined extraction from `verifyHwxTasksWithFootprints` + `Machine.runProgram`:
     recovers decoded `tasks` and `ops`, size equalities, `ExtProducersValid`, `verifyProgramHazards`,
@@ -337,7 +333,7 @@ theorem verifyHwxTasksWithFootprints_ops_footprint
         ExtProducersValid fps ∧
         verifyProgramHazards fps = .ok () ∧
         (∀ i (hi : i < ops.size), DecodedTaskOpWf ops[i]) ∧
-        (∀ i (hi : i < ops.size), TaskOpWithinFootprint info (mySurfRes info) i ops[i] (fps[i]'(by omega))) := by
+        (∀ i (hi : i < ops.size), TaskOpWithinFootprint info (mySurfRes info) i ops[i] (fps[i]'(hFpsSz.symm ▸ hOpsSz ▸ hi))) := by
   obtain ⟨text, tasks, kBytes?, hFpsSz, hText, hTasks, hExt, hHaz, hPerTask⟩ :=
     verifyHwxTasksWithFootprints_full hVer
   obtain ⟨text', tasks', ops, hOpsSz, hText', hTasks', hDecOps, hEachOp, _⟩ :=
@@ -381,11 +377,11 @@ theorem runProgramConcurrent_eq_runProgram : S_machine_footprint_concurrent := b
   unfold runProgramConcurrent at hSeqRun ⊢
   rw [hText] at hSeqRun ⊢; dsimp only [bind, Except.bind] at hSeqRun ⊢
   rw [hTasks] at hSeqRun ⊢; dsimp only [bind, Except.bind] at hSeqRun ⊢
-  have ⟨h1, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h1, ↓reduceIte]
-  have ⟨h2, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h2]
-  have ⟨h3, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h3]
-  have ⟨h4, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h4]
-  have ⟨h5, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h5]
+  obtain ⟨h1, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h1, ↓reduceIte]
+  obtain ⟨h2, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h2]
+  obtain ⟨h3, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h3]
+  obtain ⟨h4, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h4]
+  obtain ⟨h5, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h5]
   rw [hDecOps] at hSeqRun ⊢; dsimp only [bind, Except.bind] at hSeqRun ⊢
   rw [hEvalEq, hFpsSz]
   exact hSeqRun
