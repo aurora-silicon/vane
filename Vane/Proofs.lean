@@ -34,3 +34,4 @@ public import Vane.Proofs.VerifyTile
 public import Vane.Proofs.VerifyChain
 public import Vane.Proofs.VerifiedOp
 public import Vane.Proofs.VerifyTileView
+public import Vane.Proofs.VerifiedOpWave2

@@ -652,7 +652,15 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.evalOnnxScalarBinaryFp16_isSome, "61e6544c97aa2f4be1c0b5d09623a1fece658cee66f78febf0bdd447ce8b3c25"),
   (`Vane.Proofs.evalOnnxTensor_nonvacuous, "5e4012f53126952b290bf53bde0d8820b06cb58cf809e6aa26938126ff7f83ca"),
   (`Vane.Proofs.verifyTiledWithViews_e2e_concurrent_sound, "4a675bb8ae963c1a362573d260f9d331c5f0fac8062cb0dc0deb728fa5b61f8e"),
-  (`Vane.Proofs.e2e_core_to_tiledWithViews_concurrent_sound, "9b3595199ed8823d71f5f5e7a2ee9a1bf30c7aef0c1b91944fedde2aadd7ee72")
+  (`Vane.Proofs.e2e_core_to_tiledWithViews_concurrent_sound, "9b3595199ed8823d71f5f5e7a2ee9a1bf30c7aef0c1b91944fedde2aadd7ee72"),
+  (`Vane.Proofs.wave2_paramUnaryCore_sound, "0343606161babe34d32049777eaff0605e2d06742752386977e2c18b2938118b"),
+  (`Vane.Proofs.wave2_compositeUnaryCore_sound, "38cb1c64b02f154d7a23380a0cbf9c034c2812bea0108c2b1b9fad93615f511e"),
+  (`Vane.Proofs.wave2_highUnary_sound, "5c6ee9d1e9b432b29236ab8d8b7a98e322f7a1e1349e3c7616c9ccb996859491"),
+  (`Vane.Proofs.wave2_passthrough_sound, "eaae582cd8bc4a3a0bdb8000d8110655736f670af9c17d87202a8e4e7e9766f2"),
+  (`Vane.Proofs.verifiedOnnxOpsWave2_nodup, "755b47080d2ed6b910cccf3f095e50afec8bd82e20e04fc667b3de22b873b2fd"),
+  (`Vane.Proofs.verifiedOnnxOpsWave2_disjoint_wave1, "b2231894904d6acddde5910f37114550fcfa1b83cde15bc95c013d4febbc9c65"),
+  (`Vane.Proofs.verifiedOnnxOpsWave2_complete, "b36e0eb7c2784cbeea14b8bd06313d853df6454b1759f16f71cda6f5fd874627"),
+  (`Vane.Proofs.wave2_nonvacuous, "bcde384cf6692da3a5265a1beb05f657e6e9a7254505eadc74b97ca7e98cec00")
 ]
 
 structure Report where
