@@ -91,6 +91,7 @@ structure CompiledTileProgram where
   inW : Nat
   outH : Nat
   outW : Nat
+  tileProgram : AneProgram
   aneProgram : AneProgram
   compiled : CompiledMachineProgram
 
@@ -1783,6 +1784,7 @@ def compileSpatialTiledAneProgram
             inW := tileInW
             outH := tileOutH
             outW := tileOutW
+            tileProgram := tileAne
             aneProgram := finalAne
             compiled := cm
           }

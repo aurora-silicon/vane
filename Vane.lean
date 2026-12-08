@@ -47,6 +47,7 @@ public import Vane.Backend.ValidateWStripDag
 public import Vane.Backend.SyncAndEmit
 public import Vane.Backend.Partition
 public import Vane.Backend.SpatialTile
+public import Vane.VerifyTile
 public import Vane.Graph
 public import Vane.Frontend.SafeTensors
 public import Vane.Frontend.Onnx
@@ -64,4 +65,5 @@ public import Vane.Spec.FrozenCoreToHwx
 public import Vane.Spec.ConcurrentMachine
 public import Vane.Spec.MachineMicroOp
 public import Vane.Spec.FrozenStripE2E
+public import Vane.Spec.FrozenVerifyTile
 public import Vane.Proofs
