@@ -59,6 +59,7 @@ public import Vane.Frontend.Onnx
 public import Vane.Frontend.OnnxSem
 public import Vane.Frontend.VerifiedOp
 public import Vane.Frontend.VerifiedOpWave2
+public import Vane.Frontend.VerifiedOpWave3
 public import Vane.Frontend.Lower
 public import Vane.Spec.Machine
 public import Vane.Spec.PeAneDesc
@@ -79,4 +80,5 @@ public import Vane.Spec.FrozenVerifiedOp
 public import Vane.Spec.FrozenVerifyTileView
 public import Vane.Spec.FrozenVerifiedOpWave2
 public import Vane.Spec.FrozenUnifiedChain
+public import Vane.Spec.FrozenVerifiedOpWave3
 public import Vane.Proofs

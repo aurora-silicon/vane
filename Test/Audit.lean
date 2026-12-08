@@ -661,7 +661,16 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave2_disjoint_wave1, "b2231894904d6acddde5910f37114550fcfa1b83cde15bc95c013d4febbc9c65"),
   (`Vane.Proofs.verifiedOnnxOpsWave2_complete, "b36e0eb7c2784cbeea14b8bd06313d853df6454b1759f16f71cda6f5fd874627"),
   (`Vane.Proofs.wave2_nonvacuous, "bcde384cf6692da3a5265a1beb05f657e6e9a7254505eadc74b97ca7e98cec00"),
-  (`Vane.Proofs.unifiedChain_e2e_concurrent_sound, "6e8441de1246d8496263fd74e55d168b49fe014f3af34130bd5fae21a2b9b8ca")
+  (`Vane.Proofs.unifiedChain_e2e_concurrent_sound, "6e8441de1246d8496263fd74e55d168b49fe014f3af34130bd5fae21a2b9b8ca"),
+  (`Vane.Proofs.wave3_compare_sound, "49f61ad71da081707dd16f8ccb7011d81b30e1af3172e180741ff35f2569ca9d"),
+  (`Vane.Proofs.wave3_logic_sound, "e231ee5a9326dc4803c4269adc4ad12dfc77f6c6b7b22e49631ced2fa3b6e1ab"),
+  (`Vane.Proofs.wave3_where_sound, "33fffa9b4b0d5366dd6819cef6d2cd4fb03dfdc0d76aa1f51d3d91b60ff5c0b3"),
+  (`Vane.Proofs.wave3_prelu_sound, "8a99f53cc07f4d91ffebdd0e0b55a4e9cedfe52ff43911daa6a52a3037ab9553"),
+  (`Vane.Proofs.wave3_cast_sound, "0d9a86e90e376b7452ba123fee9a8cf7a06861a8e73b42c06b746d3a7a139777"),
+  (`Vane.Proofs.verifiedOnnxOpsWave3_nodup, "80a3598afd8d78e85f613c54dccfadc081fb9e5bdb73f7a5286cb157679a3ab3"),
+  (`Vane.Proofs.verifiedOnnxOpsWave3_disjoint, "1c382f627d7c188c9766a180f3063cfc29293d19924465c66a862b414c18671b"),
+  (`Vane.Proofs.verifiedOnnxOpsWave3_complete, "eb5cc9926bba88e8c1b1af25b3d60a38cdcfe4c5ada807da61dc4cd6762e31e3"),
+  (`Vane.Proofs.wave3_nonvacuous, "3f047aae9a4183836ea514ca2eec99b46cacf35a410fd74830fb9d2e58d37936")
 ]
 
 structure Report where
