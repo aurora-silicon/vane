@@ -2,8 +2,6 @@ module
 
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
-import Vane.Backend.Partition
-import Vane.Backend.SpatialTile
 import Vane.Cli.Common
 import Vane.Cli.Emit
 import Vane.Frontend.Lower
@@ -21,10 +19,11 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
+open Vane.Backend.SyncAndEmit
 open Vane.Backend.Partition
 open Vane.Backend.SpatialTile
 open Vane.Graph
-open Vane.VerifiedHwx
+open Vane.UnifiedChain
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
@@ -162,137 +161,26 @@ private def parseJsonQuantField (j : Json) (ctx : String) : Except String (Optio
     let pal? ← jsonOptStr qj "palette" s!"{ctx}.quant"
     pure (some { format := fmt, scales? := sc?, zeroPoints? := zp?, palette? := pal? })
 
-private def renderGraphManifestJson (compiled : CompiledGraph) (vh : VerifiedHwx) : String :=
-  let info := vh.info
-  let secs := vh.sections
-  let nodeItems := compiled.nodes.toList.map fun nd =>
-    let engStr := match nd.engine with | .ne => "ne" | .pe => "pe"
-    "    {\n" ++
-    s!"      \"id\": \"{escapeJsonString nd.id}\",\n" ++
-    s!"      \"task_id\": {nd.taskId},\n" ++
-    s!"      \"engine\": \"{engStr}\",\n" ++
-    s!"      \"op\": \"{escapeJsonString nd.opKind}\",\n" ++
-    s!"      \"shape\": [1, {nd.outDims.c}, {nd.outDims.h}, {nd.outDims.w}],\n" ++
-    s!"      \"out_placement\": \"{nd.outLocation.placementName}\",\n" ++
-    s!"      \"direct\": {if nd.direct then "true" else "false"},\n" ++
-    s!"      \"l2_use_bytes\": {nd.l2UseBytes}\n" ++
-    "    }"
-  let outSlotItems : List String := match compiled.machineProgram with
-    | some mp =>
-      mp.outputs.toList.map fun o =>
-        "    {\n" ++
-        s!"      \"name\": \"{escapeJsonString o.name}\",\n" ++
-        s!"      \"n\": {o.shape.n},\n" ++
-        s!"      \"channels\": {o.shape.c},\n" ++
-        s!"      \"height\": {o.shape.h},\n" ++
-        s!"      \"width\": {o.shape.w},\n" ++
-        s!"      \"row_stride\": {o.rowStride},\n" ++
-        s!"      \"plane_stride\": {o.planeStride},\n" ++
-        s!"      \"batch_stride\": {o.batchStride},\n" ++
-        s!"      \"offset\": {o.byteOffset},\n" ++
-        s!"      \"bytes\": {o.byteSize}\n" ++
-        "    }"
-    | none => []
-  let outputsField :=
-    if outSlotItems.isEmpty then ""
-    else
-      "  \"outputs\": [\n" ++
-      String.intercalate ",\n" outSlotItems ++ "\n" ++
-      "  ],\n"
-  "{\n" ++
-  "  \"op\": \"graph\",\n" ++
-  s!"  \"target\": \"{info.target.name}\",\n" ++
-  "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
-  s!"  \"task_count\": {info.taskStream.taskCount},\n" ++
-  s!"  \"record_count\": {info.records},\n" ++
-  s!"  \"relocation_count\": {info.relocCount},\n" ++
-  s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
-  s!"  \"has_scratch\": {if info.scratchSection.isSome then "true" else "false"},\n" ++
-  s!"  \"kernel_bytes\": {compiled.kernelBytes},\n" ++
-  s!"  \"scratch_bytes\": {compiled.scratchBytes},\n" ++
-  s!"  \"l2_peak_bytes\": {compiled.l2PeakBytes},\n" ++
-  s!"  \"strip_count\": {compiled.stripCount},\n" ++
-  s!"  \"strip_height\": {compiled.stripHeight},\n" ++
-  s!"  \"strip_axis\": {compiled.stripAxis},\n" ++
-  s!"  \"requires_non_nan_inputs\": {if compiled.requiresNonNaNInputs then "true" else "false"},\n" ++
-  outputsField ++
-  "  \"nodes\": [\n" ++
-  String.intercalate ",\n" nodeItems ++ "\n" ++
-  "  ],\n" ++
-  "  \"surfaces\": [\n" ++
-  renderSurfacesJson info.surfaces ++ "\n" ++
-  "  ]\n" ++
-  "}\n"
-
-private def writeCompiledStageDir (dir : System.FilePath) (compiled : CompiledGraph) (vh : VerifiedHwx) : IO Unit := do
-  let manifest := renderGraphManifestJson compiled vh
-  writeVerifiedHwxBundle dir vh manifest
-
-private def sealPartitionedStages (expectedTarget : Target) (part : PartitionedProgram) :
-    Except String (Array (String × CompiledGraph × VerifiedHwx)) := do
-  let mut sealed : Array (String × CompiledGraph × VerifiedHwx) := Array.mkEmpty part.stages.size
-  for st in part.stages do
-    let stCompiled := compiledMachineToGraph st.compiled (some st.aneProgram)
-    match sealHwxWithTarget expectedTarget stCompiled.hwx stCompiled.sections with
-    | .ok vh => sealed := sealed.push (st.name, stCompiled, vh)
-    | .error e => throw s!"stage '{st.name}' failed verification/sealing: {e}"
-  pure sealed
-
-private def writePartitionedOutput (dirStr : String) (expectedTarget : Target) (part : PartitionedProgram) :
-    IO (Except String (Nat × String)) := do
-  let sealed ← match sealPartitionedStages expectedTarget part with
-    | .ok s => pure s
-    | .error e => return .error e
+private def writeCliSealedOutput (dirStr : String) (sealed : CliSealedChain) :
+    IO (Except String (Nat × String × String)) := do
   let dir := System.FilePath.mk dirStr
-  let mut totalHwx : Nat := 0
-  let mut taskCounts : Array Nat := Array.mkEmpty sealed.size
   try
-    IO.FS.createDirAll dir
-    for (stName, stCompiled, vh) in sealed do
-      writeCompiledStageDir (dir / stName) stCompiled vh
-      totalHwx := totalHwx + vh.hwx.size
-      taskCounts := taskCounts.push vh.info.taskStream.taskCount
-    let chainPath := dir / "chain.json"
-    IO.FS.writeFile chainPath (renderChainManifestJson part)
-    let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
-    return .ok (totalHwx, tasksStr)
+    match sealed with
+    | .semantic uc =>
+      let (totalHwx, tasksStr) ← writeVerifiedUnifiedChain dir uc
+      return .ok (totalHwx, tasksStr, "semantic")
+    | .hwxOnly hc =>
+      let (totalHwx, tasksStr) ← writeHwxSealedChain dir hc
+      return .ok (totalHwx, tasksStr, "hwx_only")
   catch e =>
-    return .error s!"failed to write partitioned outputs to '{dirStr}': {e}"
+    return .error s!"failed to write compiled outputs to '{dirStr}': {e}"
 
-private def sealSpatialTiledPrograms (expectedTarget : Target) (tiled : SpatialTiledProgram) :
-    Except String (Array (String × CompiledGraph × VerifiedHwx)) := do
-  let mut sealed : Array (String × CompiledGraph × VerifiedHwx) := Array.mkEmpty tiled.programs.size
-  for p in tiled.programs do
-    let pCompiled := compiledMachineToGraph p.compiled (some p.aneProgram)
-    match sealHwxWithTarget expectedTarget pCompiled.hwx pCompiled.sections with
-    | .ok vh => sealed := sealed.push (p.name, pCompiled, vh)
-    | .error e => throw s!"tile '{p.name}' failed verification/sealing: {e}"
-  pure sealed
-
-private def writeSpatialTiledOutput (dirStr : String) (expectedTarget : Target) (tiled : SpatialTiledProgram) :
+private def writeUnifiedSpatialOutput (dirStr : String) (uc : VerifiedUnifiedChain) :
     IO (Except String (Nat × String)) := do
-  let sealed ← match sealSpatialTiledPrograms expectedTarget tiled with
-    | .ok s => pure s
-    | .error e => return .error e
   let dir := System.FilePath.mk dirStr
-  let mut totalHwx : Nat := 0
-  let mut taskCounts : Array Nat := Array.mkEmpty sealed.size
   try
-    IO.FS.createDirAll dir
-    for (pName, pCompiled, vh) in sealed do
-      writeCompiledStageDir (dir / pName) pCompiled vh
-      totalHwx := totalHwx + vh.hwx.size
-      taskCounts := taskCounts.push vh.info.taskStream.taskCount
-    let manifestPath := dir / "tile_manifest.json"
-    IO.FS.writeFile manifestPath (renderTileManifestJson tiled)
-    let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
-    return .ok (totalHwx, tasksStr)
+    let res ← writeVerifiedUnifiedChain dir uc
+    return .ok res
   catch e =>
     return .error s!"failed to write spatial-tiled outputs to '{dirStr}': {e}"
 
@@ -943,6 +831,10 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
       | .ok t => pure t
       | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
 
+    let uc ← match sealUnifiedSpatialTiled aneProg tiled with
+      | .ok u => pure u
+      | .error e => IO.eprintln s!"error: spatial-tiled verification/sealing failed: {e}"; return 1
+
     if let some mode := dumpIrMode then
       for p in tiled.programs do
         if mode == "ane" || mode == "all" then
@@ -952,62 +844,64 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) MachineIR (L3) ==="
           IO.println p.compiled.machine.pretty
 
-    match ← writeSpatialTiledOutput dirStr target tiled with
+    match ← writeUnifiedSpatialOutput dirStr uc with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
-      let manifestPath := System.FilePath.mk dirStr / "tile_manifest.json"
+      let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} spatial-tiled graph (grid={tiled.grid.name}, {tiled.tiles.size} tiles, " ++
-        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, total_hwx={totalHwx}B) " ++
-        s!"to {dirStr} (manifest={manifestPath})"
+        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, verification=semantic, total_hwx={totalHwx}B) " ++
+        s!"to {dirStr} (chain={chainPath})"
       )
       return 0
-
-  if partitionMode == .off then
-    let compiled ← match compileGraph graphSpec with
-      | .ok c => pure c
-      | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
-
-    if let some mode := dumpIrMode then
-      if mode == "ane" || mode == "all" then
-        if let some ane := compiled.aneProgram then
-          IO.println "=== AneIR (L2) ==="
-          IO.println ane.dumpAne
-      if mode == "machine" || mode == "all" then
-        if let some mp := compiled.machineProgram then
-          IO.println "=== MachineIR (L3) ==="
-          IO.println mp.pretty
-
-    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-      | .ok v => pure v
-      | .error e =>
-        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
-        return 1
-
-    try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
-    catch e =>
-      IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
-      return 1
-
-    let stripInfo :=
-      if compiled.stripCount > 1 || compiled.stripHeight > 0 then
-        s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
-      else ""
-    IO.println (
-      s!"compiled {vh.info.target.name} graph ({vh.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
-      s!"to {dirStr}: hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
-      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
-    )
-    return 0
 
   let aneProg ← match graphSpecToAne graphSpec with
     | .ok a => pure a
     | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
 
+  if partitionMode == .off then
+    let (finalAne, cm) ← match compileAneProgram aneProg stripMode allowWStrip with
+      | .ok res => pure res
+      | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
+
+    let compiled := compiledMachineToGraph cm (some finalAne)
+    if let some mode := dumpIrMode then
+      if mode == "ane" || mode == "all" then
+        IO.println "=== AneIR (L2) ==="
+        IO.println finalAne.dumpAne
+      if mode == "machine" || mode == "all" then
+        IO.println "=== MachineIR (L3) ==="
+        IO.println cm.machine.pretty
+
+    let sealed ← match sealCliSingle aneProg cm finalAne with
+      | .ok s => pure s
+      | .error e =>
+        IO.eprintln s!"error: compiled graph failed verification/sealing: {e}"
+        return 1
+
+    match ← writeCliSealedOutput dirStr sealed with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, _, verTag) =>
+      let stripInfo :=
+        if compiled.stripCount > 1 || compiled.stripHeight > 0 then
+          s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
+        else ""
+      IO.println (
+        s!"compiled {cm.info.target.name} graph ({cm.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}, verification={verTag}) " ++
+        s!"to {dirStr}: hwx={totalHwx}B kernel={compiled.kernelBytes}B " ++
+        s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+      )
+      return 0
+
   let part ← match compilePartitionedAneProgram aneProg partitionMode stripMode allowWStrip with
     | .ok p => pure p
     | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
+
+  let sealed ← match sealCliChain aneProg part with
+    | .ok s => pure s
+    | .error e =>
+      IO.eprintln s!"error: partitioned graph failed verification/sealing: {e}"
+      return 1
 
   if h1 : part.stages.size = 1 then
     have h0 : 0 < part.stages.size := by omega
@@ -1015,36 +909,25 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
     let compiled := compiledMachineToGraph st.compiled (some st.aneProgram)
     if let some mode := dumpIrMode then
       if mode == "ane" || mode == "all" then
-        if let some ane := compiled.aneProgram then
-          IO.println "=== AneIR (L2) ==="
-          IO.println ane.dumpAne
+        IO.println "=== AneIR (L2) ==="
+        IO.println st.aneProgram.dumpAne
       if mode == "machine" || mode == "all" then
-        if let some mp := compiled.machineProgram then
-          IO.println "=== MachineIR (L3) ==="
-          IO.println mp.pretty
+        IO.println "=== MachineIR (L3) ==="
+        IO.println st.compiled.machine.pretty
 
-    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-      | .ok v => pure v
-      | .error e =>
-        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
-        return 1
-
-    try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
-    catch e =>
-      IO.eprintln s!"error: failed to write graph outputs to '{dirStr}': {e}"
-      return 1
-
-    let stripInfo :=
-      if compiled.stripCount > 1 || compiled.stripHeight > 0 then
-        s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
-      else ""
-    IO.println (
-      s!"compiled {vh.info.target.name} graph ({vh.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}) " ++
-      s!"to {dirStr}: hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
-      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
-    )
-    return 0
+    match ← writeCliSealedOutput dirStr sealed with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, _, verTag) =>
+      let stripInfo :=
+        if compiled.stripCount > 1 || compiled.stripHeight > 0 then
+          s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
+        else ""
+      IO.println (
+        s!"compiled {st.compiled.info.target.name} graph ({st.compiled.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}, verification={verTag}) " ++
+        s!"to {dirStr}: hwx={totalHwx}B kernel={compiled.kernelBytes}B " ++
+        s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+      )
+      return 0
   else
     if let some mode := dumpIrMode then
       for st in part.stages do
@@ -1055,13 +938,13 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println s!"=== {st.name} MachineIR (L3) ==="
           IO.println st.compiled.machine.pretty
 
-    match ← writePartitionedOutput dirStr target part with
+    match ← writeCliSealedOutput dirStr sealed with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, tasksStr) =>
+    | .ok (totalHwx, tasksStr, verTag) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} partitioned graph (mode={partitionMode.name}, {part.stages.size} stages, " ++
-        s!"tasks={tasksStr}, total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
+        s!"tasks={tasksStr}, verification={verTag}, total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
       )
       return 0
 
@@ -1245,14 +1128,18 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     allowWStrip := allowWStrip
   }
 
-  if spatialTileMode != .off then
-    let lowered ← match lowerOnnx model lowerOpts with
-      | .ok r => pure r
-      | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+  let lowered ← match lowerOnnx model lowerOpts with
+    | .ok r => pure r
+    | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
 
+  if spatialTileMode != .off then
     let tiled ← match compileSpatialTiledAneProgram lowered.aneProgram spatialTileMode stripMode allowWStrip with
       | .ok t => pure t
       | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+
+    let uc ← match sealUnifiedSpatialTiled lowered.aneProgram tiled with
+      | .ok u => pure u
+      | .error e => IO.eprintln s!"error: spatial-tiled onnx verification/sealing failed: {e}"; return 1
 
     if let some mode := dumpIrMode then
       if mode == "high" || mode == "both" || mode == "all" then
@@ -1274,24 +1161,23 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
 
     let sm := lowered.summary
     let outS := sm.outputShape
-    match ← writeSpatialTiledOutput dirStr target tiled with
+    match ← writeUnifiedSpatialOutput dirStr uc with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
-      let manifestPath := System.FilePath.mk dirStr / "tile_manifest.json"
+      let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} spatial-tiled onnx (grid={tiled.grid.name}, {tiled.tiles.size} tiles, " ++
-        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, nodes={sm.nodeCount}, " ++
-        s!"out=[{outS.n},{outS.c},{outS.h},{outS.w}], total_hwx={totalHwx}B) to {dirStr} (manifest={manifestPath})"
+        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, verification=semantic, nodes={sm.nodeCount}, " ++
+        s!"out=[{outS.n},{outS.c},{outS.h},{outS.w}], total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
       )
       return 0
 
   if partitionMode == .off then
-    let co ← match compileOnnx model lowerOpts with
-      | .ok r => pure r
+    let (finalAne, cm) ← match compileAneProgram lowered.aneProgram stripMode allowWStrip with
+      | .ok res => pure res
       | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
 
-    let lowered := co.lowered
-    let compiled := co.compiled
+    let compiled := compiledMachineToGraph cm (some finalAne)
     if let some mode := dumpIrMode then
       if mode == "high" || mode == "both" || mode == "all" then
         IO.println "=== TensorIR (HighOp) ==="
@@ -1301,45 +1187,44 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         IO.println (Vane.IR.SSAGraph.dumpCore lowered.coreGraph)
       if mode == "ane" || mode == "all" then
         IO.println "=== AneIR (L2) ==="
-        IO.println co.aneProgram.dumpAne
+        IO.println finalAne.dumpAne
       if mode == "machine" || mode == "all" then
         IO.println "=== MachineIR (L3) ==="
-        IO.println co.machineProgram.pretty
+        IO.println cm.machine.pretty
 
     for w in lowered.summary.warnings do
       IO.eprintln w
 
-    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-      | .ok v => pure v
+    let sealed ← match sealCliSingle lowered.aneProgram cm finalAne with
+      | .ok s => pure s
       | .error e =>
-        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
+        IO.eprintln s!"error: compiled onnx failed verification/sealing: {e}"
         return 1
 
-    try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
-    catch e =>
-      IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
-      return 1
-
-    let sm := lowered.summary
-    let outS := sm.outputShape
-    let multiOutNote := if sm.outputs.size > 1 then s!", outputs={sm.outputs.size}" else ""
-    IO.println (
-      s!"compiled {vh.info.target.name} onnx ({vh.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
-      s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
-      s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
-      s!"hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
-      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
-    )
-    return 0
-
-  let lowered ← match lowerOnnx model lowerOpts with
-    | .ok r => pure r
-    | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+    match ← writeCliSealedOutput dirStr sealed with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, _, verTag) =>
+      let sm := lowered.summary
+      let outS := sm.outputShape
+      let multiOutNote := if sm.outputs.size > 1 then s!", outputs={sm.outputs.size}" else ""
+      IO.println (
+        s!"compiled {cm.info.target.name} onnx ({cm.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
+        s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
+        s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}, verification={verTag}) to {dirStr}: " ++
+        s!"hwx={totalHwx}B kernel={compiled.kernelBytes}B " ++
+        s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+      )
+      return 0
 
   let part ← match compilePartitionedAneProgram lowered.aneProgram partitionMode stripMode allowWStrip with
     | .ok p => pure p
     | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+
+  let sealed ← match sealCliChain lowered.aneProgram part with
+    | .ok s => pure s
+    | .error e =>
+      IO.eprintln s!"error: partitioned onnx failed verification/sealing: {e}"
+      return 1
 
   if let some mode := dumpIrMode then
     if mode == "high" || mode == "both" || mode == "all" then
@@ -1368,26 +1253,17 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         IO.println "=== MachineIR (L3) ==="
         IO.println st.compiled.machine.pretty
 
-    let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-      | .ok v => pure v
-      | .error e =>
-        IO.eprintln s!"error: compiled HWX failed verification/sealing: {e}"
-        return 1
-
-    try
-      writeCompiledStageDir (System.FilePath.mk dirStr) compiled vh
-    catch e =>
-      IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
-      return 1
-
-    IO.println (
-      s!"compiled {vh.info.target.name} onnx ({vh.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
-      s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
-      s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}) to {dirStr}: " ++
-      s!"hwx={vh.hwx.size}B kernel={compiled.kernelBytes}B " ++
-      s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
-    )
-    return 0
+    match ← writeCliSealedOutput dirStr sealed with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, _, verTag) =>
+      IO.println (
+        s!"compiled {st.compiled.info.target.name} onnx ({st.compiled.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
+        s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
+        s!"elided={sm.elidedCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}, verification={verTag}) to {dirStr}: " ++
+        s!"hwx={totalHwx}B kernel={compiled.kernelBytes}B " ++
+        s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
+      )
+      return 0
   else
     if let some mode := dumpIrMode then
       for st in part.stages do
@@ -1398,13 +1274,13 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
           IO.println s!"=== {st.name} MachineIR (L3) ==="
           IO.println st.compiled.machine.pretty
 
-    match ← writePartitionedOutput dirStr target part with
+    match ← writeCliSealedOutput dirStr sealed with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, tasksStr) =>
+    | .ok (totalHwx, tasksStr, verTag) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} partitioned onnx (mode={partitionMode.name}, {part.stages.size} stages, " ++
-        s!"tasks={tasksStr}, nodes={sm.nodeCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}, " ++
+        s!"tasks={tasksStr}, verification={verTag}, nodes={sm.nodeCount}, out=[{outS.n},{outS.c},{outS.h},{outS.w}]{multiOutNote}, " ++
         s!"total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
       )
       return 0

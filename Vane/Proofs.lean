@@ -35,3 +35,4 @@ public import Vane.Proofs.VerifyChain
 public import Vane.Proofs.VerifiedOp
 public import Vane.Proofs.VerifyTileView
 public import Vane.Proofs.VerifiedOpWave2
+public import Vane.Proofs.UnifiedChain

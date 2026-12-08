@@ -278,6 +278,10 @@ public def formatBarSlots (slots : Array UInt8) : String :=
   let parts := slots.toList.map fun s => toString s.toNat
   "[" ++ String.intercalate ", " parts ++ "]"
 
+private def hexDigitLower (n : Nat) : Char :=
+  let d := n % 16
+  if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
+
 public def escapeJsonString (s : String) : String :=
   s.foldl (fun acc c =>
     match c with
@@ -286,7 +290,14 @@ public def escapeJsonString (s : String) : String :=
     | '\n' => acc ++ "\\n"
     | '\r' => acc ++ "\\r"
     | '\t' => acc ++ "\\t"
-    | _ => acc.push c
+    | _ =>
+      let code := c.toNat
+      if code < 0x20 then
+        let hi := hexDigitLower (code / 16)
+        let lo := hexDigitLower (code % 16)
+        ((acc ++ "\\u00").push hi).push lo
+      else
+        acc.push c
   ) ""
 
 public def renderSurfacesJsonWithBatch (surfaces : Array ValidatedSurface) (batchN : Nat) : String :=

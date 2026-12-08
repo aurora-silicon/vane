@@ -660,7 +660,8 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave2_nodup, "755b47080d2ed6b910cccf3f095e50afec8bd82e20e04fc667b3de22b873b2fd"),
   (`Vane.Proofs.verifiedOnnxOpsWave2_disjoint_wave1, "b2231894904d6acddde5910f37114550fcfa1b83cde15bc95c013d4febbc9c65"),
   (`Vane.Proofs.verifiedOnnxOpsWave2_complete, "b36e0eb7c2784cbeea14b8bd06313d853df6454b1759f16f71cda6f5fd874627"),
-  (`Vane.Proofs.wave2_nonvacuous, "bcde384cf6692da3a5265a1beb05f657e6e9a7254505eadc74b97ca7e98cec00")
+  (`Vane.Proofs.wave2_nonvacuous, "bcde384cf6692da3a5265a1beb05f657e6e9a7254505eadc74b97ca7e98cec00"),
+  (`Vane.Proofs.unifiedChain_e2e_concurrent_sound, "6e8441de1246d8496263fd74e55d168b49fe014f3af34130bd5fae21a2b9b8ca")
 ]
 
 structure Report where

@@ -4,7 +4,6 @@ import Lean.Data.Json.Printer
 import Vane.Cli.Common
 import Vane.Cli.Emit
 import Vane.Frontend.SafeTensors
-import Vane.Spec.Machine
 
 namespace Vane.Cli
 

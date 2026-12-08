@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/aurora-silicon/vane/internal/fp16"
+	"github.com/aurora-silicon/vane/internal/ref"
 )
 
 type syntheticSurface struct {
@@ -1308,4 +1309,271 @@ func TestExecuteChainLargeInterStageRepeatabilityAltAndNoAliasing(t *testing.T) 
 			t.Fatalf("expected non-deterministic alt-input error, got %v", err)
 		}
 	})
+}
+
+func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantSub string
+	}{
+		{
+			name:    "bad_version_3",
+			raw:     `{"version":3,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "version 3 unsupported",
+		},
+		{
+			name:    "v2_missing_kind",
+			raw:     `{"version":2,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "version 2 invalid kind",
+		},
+		{
+			name:    "v2_unknown_kind",
+			raw:     `{"version":2,"kind":"pipeline","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid kind",
+		},
+		{
+			name:    "v2_invalid_verification",
+			raw:     `{"version":2,"kind":"dag","verification":"trust_me","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_spatial_tile_hwx_only_rejected",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"hwx_only","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "cannot use verification",
+		},
+		{
+			name:    "v2_dag_mixed_with_spatial_tile_fields",
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"border_mode":"zero"}`,
+			wantSub: "must not set spatial_tile fields",
+		},
+		{
+			name:    "v2_spatial_tile_mixed_with_dag_fields",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_spatial_tile_empty_stages_array",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_spatial_tile_empty_inputs_array",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"inputs":[]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_spatial_tile_empty_outputs_array",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"outputs":[]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_dag_empty_tiles_array",
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"tiles":[]}`,
+			wantSub: "must not set spatial_tile fields",
+		},
+		{
+			name:    "v2_dag_empty_programs_array",
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"programs":[]}`,
+			wantSub: "must not set spatial_tile fields",
+		},
+		{
+			name:    "v1_mixed_with_spatial_tile_fields",
+			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"input":{"c":1,"h":4,"w":4}}`,
+			wantSub: "must not set spatial_tile fields",
+		},
+		{
+			name:    "v1_spatial_tile_kind_rejected",
+			raw:     `{"version":1,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "version 1 invalid kind",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseChainManifest([]byte(tc.raw), "/tmp"); err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestExecuteUnifiedChainV2SingleStageAndMultiStageDAG(t *testing.T) {
+	dir := t.TempDir()
+	hwx := buildSyntheticHWX(ChipH17, []syntheticSurface{{1, 64}, {2, 64}})
+	writeStageFile(t, dir, "program.hwx", hwx)
+	writeStageFile(t, dir, "manifest.json", []byte(`{"outputs":[{"name":"y","offset":0,"bytes":64}]}`))
+	singleJSON := `{
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
+		"inputs": [{"name": "x", "bytes": 64}],
+		"stages": [{
+			"name": "stage_0",
+			"hwx": "program.hwx",
+			"manifest": "manifest.json",
+			"inputs": [{"from": "input", "index": 0}]
+		}],
+		"outputs": [{"name": "y", "stage": "stage_0", "output": 0}]
+	}`
+	singlePath := writeStageFile(t, dir, "chain.json", []byte(singleJSON))
+	manifest, err := LoadChainManifest(singlePath)
+	if err != nil {
+		t.Fatalf("LoadChainManifest v2 single-stage failed: %v", err)
+	}
+	if manifest.EffectiveKind() != ChainKindDAG || manifest.Verification != ChainVerificationSemantic || manifest.OutputCount() != 1 {
+		t.Fatalf("unexpected v2 single manifest: %+v", manifest)
+	}
+
+	inVals := make([]uint16, 32)
+	wantVals := make([]uint16, 32)
+	for i := range inVals {
+		v := float64(i+1) * 0.25
+		inVals[i] = fp16.FromFloat64(v)
+		wantVals[i] = fp16.FromFloat64(v * 3.0)
+	}
+	inBytes := fp16.EncodeLE(inVals)
+	wantBytes := fp16.EncodeLE(wantVals)
+
+	tr := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, func(_ int, inputs [][]byte, _ int) []byte {
+		vals, _ := fp16.DecodeLE(inputs[0])
+		out := make([]uint16, len(vals))
+		for i, v := range vals {
+			out[i] = fp16.FromFloat64(fp16.ToFloat64(v) * 3.0)
+		}
+		return fp16.EncodeLE(out)
+	})
+
+	zeroULP := 0
+	outs, rep, err := ExecuteChain(tr, manifest, [][]byte{inBytes}, ChainExecOptions{
+		Runs:     2,
+		Expected: [][]byte{wantBytes},
+		MaxULP:   &zeroULP,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteChain v2 single-stage failed: %v", err)
+	}
+	if rep.Kind != ChainKindDAG || rep.Verification != ChainVerificationSemantic || rep.StageCount != 1 {
+		t.Fatalf("unexpected v2 single report: %+v", rep)
+	}
+	if len(outs) != 1 || !bytes.Equal(outs[0], wantBytes) {
+		t.Fatalf("v2 single-stage output mismatch")
+	}
+	if rep.Outputs[0].Comparison == nil || !rep.Outputs[0].Comparison.Passed {
+		t.Fatalf("v2 single-stage expected comparison pass: %+v", rep.Outputs[0].Comparison)
+	}
+}
+
+func TestExecuteUnifiedChainV2SpatialTileAndRunTiledCompat(t *testing.T) {
+	dir := t.TempDir()
+	const C, fullH, fullW = 2, 8, 8
+	const tileH, tileW = 6, 6
+	tileRS := ref.AlignUp(tileW*2, 64)
+	tileBytes := uint64(C * tileH * tileRS)
+
+	writeStageFile(t, dir, "prog_0/program.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: tileBytes},
+		{dir: 2, size: tileBytes},
+	}))
+
+	chainJSON := fmt.Sprintf(`{
+		"version": 2,
+		"kind": "spatial_tile",
+		"verification": "semantic",
+		"input":  {"name": "x", "c": %d, "h": %d, "w": %d},
+		"output": {"name": "y", "c": %d, "h": %d, "w": %d},
+		"border_mode": "zero",
+		"programs": [
+			{"name": "prog_0", "hwx": "prog_0/program.hwx", "in_h": %d, "in_w": %d, "out_h": %d, "out_w": %d}
+		],
+		"tiles": [
+			{"name": "tile_0_0", "program": "prog_0", "in_y0": -1, "in_x0": -1, "crop_y": 1, "crop_x": 1, "out_y0": 0, "out_x0": 0, "out_h": 4, "out_w": 4},
+			{"name": "tile_0_1", "program": "prog_0", "in_y0": -1, "in_x0": 3,  "crop_y": 1, "crop_x": 1, "out_y0": 0, "out_x0": 4, "out_h": 4, "out_w": 4},
+			{"name": "tile_1_0", "program": "prog_0", "in_y0": 3,  "in_x0": -1, "crop_y": 1, "crop_x": 1, "out_y0": 4, "out_x0": 0, "out_h": 4, "out_w": 4},
+			{"name": "tile_1_1", "program": "prog_0", "in_y0": 3,  "in_x0": 3,  "crop_y": 1, "crop_x": 1, "out_y0": 4, "out_x0": 4, "out_h": 4, "out_w": 4}
+		]
+	}`, C, fullH, fullW, C, fullH, fullW, tileH, tileW, tileH, tileW)
+	chainPath := writeStageFile(t, dir, "chain.json", []byte(chainJSON))
+
+	// Both LoadChainManifest and backward-compatible LoadTileManifest accept chain.json v2 spatial_tile.
+	manifest, err := LoadChainManifest(chainPath)
+	if err != nil {
+		t.Fatalf("LoadChainManifest v2 spatial_tile failed: %v", err)
+	}
+	if manifest.EffectiveKind() != ChainKindSpatialTile || manifest.OutputCount() != 1 {
+		t.Fatalf("unexpected v2 spatial_tile manifest: %+v", manifest)
+	}
+	tmCompat, err := LoadTileManifest(chainPath)
+	if err != nil {
+		t.Fatalf("LoadTileManifest v2 spatial_tile compat failed: %v", err)
+	}
+	if len(tmCompat.Tiles) != 4 || len(tmCompat.Programs) != 1 {
+		t.Fatalf("unexpected compat TileManifest: %+v", tmCompat)
+	}
+	// LoadTileManifest must reject v2 kind="dag".
+	if _, err := ParseTileManifest([]byte(`{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`), dir); err == nil {
+		t.Fatalf("expected ParseTileManifest to reject v2 kind=\"dag\"")
+	}
+
+	inT, _ := ref.NewTensor(1, C, fullH, fullW)
+	outT, _ := ref.NewTensor(1, C, fullH, fullW)
+	for ci := 0; ci < C; ci++ {
+		for hi := 0; hi < fullH; hi++ {
+			for wi := 0; wi < fullW; wi++ {
+				v := float64(ci*7+hi+wi+1) * 0.25
+				inT.Data[inT.Index(0, ci, hi, wi)] = fp16.FromFloat64(v)
+				outT.Data[outT.Index(0, ci, hi, wi)] = fp16.FromFloat64(v*2.0 + 0.5)
+			}
+		}
+	}
+	fullRS := ref.AlignUp(fullW*2, 64)
+	inBytes, _ := ref.PackSurface(inT, 0, 0, fullRS, 0)
+	wantBytes, _ := ref.PackSurface(outT, 0, 0, fullRS, 0)
+
+	zeroULP := 0
+	for _, pipeline := range []bool{false, true} {
+		name := "sequential"
+		if pipeline {
+			name = "pipeline"
+		}
+		t.Run(name, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, func(_ int, inputs [][]byte, _ int) []byte {
+				vals, _ := fp16.DecodeLE(inputs[0])
+				out := make([]uint16, len(vals))
+				for i, u := range vals {
+					out[i] = fp16.FromFloat64(fp16.ToFloat64(u)*2.0 + 0.5)
+				}
+				return fp16.EncodeLE(out)
+			})
+			outs, rep, err := ExecuteChain(tr, manifest, [][]byte{inBytes}, ChainExecOptions{
+				Runs:     2,
+				Warmup:   1,
+				Pipeline: pipeline,
+				Expected: [][]byte{wantBytes},
+				MaxULP:   &zeroULP,
+			})
+			if err != nil {
+				t.Fatalf("ExecuteChain spatial_tile (%s) failed: %v", name, err)
+			}
+			if rep.Kind != ChainKindSpatialTile || rep.Verification != ChainVerificationSemantic ||
+				rep.Pipeline != pipeline || rep.ProgramCount != 1 || rep.TileCount != 4 || rep.StageCount != 4 {
+				t.Fatalf("unexpected spatial_tile ChainReport (%s): %+v", name, rep)
+			}
+			if len(outs) != 1 || !bytes.Equal(outs[0], wantBytes) {
+				t.Fatalf("spatial_tile stitched output mismatch (%s)", name)
+			}
+			if len(rep.Outputs) != 1 || rep.Outputs[0].Comparison == nil || !rep.Outputs[0].Comparison.Passed {
+				t.Fatalf("spatial_tile comparison failed (%s): %+v", name, rep.Outputs)
+			}
+			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+				t.Fatalf("resource leak (%s): fds=%d mmaps=%d", name, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+			}
+		})
+	}
 }
