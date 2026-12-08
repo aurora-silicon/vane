@@ -26,14 +26,23 @@ const (
 	canonicalMaterializeFloatConst = `let materializeFloatConst := fun (name : String) (consts' : Array (String × RawConst)) (valM : Array (String × ValueId)) (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId) (sfCnt : Nat) (sfSeen : Array String) (ctx : String) => do match lookupAssoc valM name with | some existingVid => pure (existingVid, valM, tyM, nds, nid, sfCnt, sfSeen) | none => let some cs := lookupAssoc consts' name | throw s!"{ctx}: unknown constant '{name}'" let vals ← cs.float64s let vid := nid let ty : TensorType := { shape := cs.dims, dtype := .f32 } let nd : IRNode HighOp := { name := name op := .core (.const (.f32 vals)) inputs := #[] outputs := #[(vid, ty)] } let (sfCnt', sfSeen') := if cs.isFromSafeTensors && !sfSeen.contains name then (sfCnt + 1, sfSeen.push name) else (sfCnt, sfSeen) pure (vid, setAssoc valM name vid, tyM.push (vid, ty), nds.push nd, nid + 1, sfCnt', sfSeen')`
 	canonicalLookupRuntime         = `let lookupRuntime := fun (valM : Array (String × ValueId)) (tyM : Array (ValueId × TensorType)) (name ctx : String) => do let some vid := lookupAssoc valM name | throw s!"{ctx}: unknown runtime tensor '{name}' (missing producer or constant)" let ty ← getTy tyM vid ctx pure (vid, ty)`
 
-	canonicalOnnxReadVarint       = `def readVarint (c : ProtoCursor) : Except String (UInt64 × ProtoCursor) := do let mut pos := c.pos let mut val : UInt64 := 0 for i in [:10] do if pos >= c.buf.size then throw s!"protobuf truncated varint at offset {pos}" let b := c.buf.get! pos pos := pos + 1 let shift : UInt64 := (7 * i).toUInt64 if i == 9 && b > 0x01 then throw s!"protobuf varint overflow at offset {pos - 1}" val := val ||| ((b &&& 0x7f).toUInt64 <<< shift) if (b &&& 0x80) == 0 then return (val, { c with pos := pos }) throw s!"protobuf varint exceeds 10 bytes at offset {pos}"`
-	canonicalOnnxNextTag          = `def nextTag (c : ProtoCursor) : Except String (Nat × UInt8 × ProtoCursor) := do let (tag, c') ← readVarint c let wt : UInt8 := (tag &&& 0x07).toUInt8 let fn : Nat := (tag >>> 3).toNat if fn == 0 || fn > ((1 : Nat) <<< 29) - 1 then throw s!"protobuf invalid field number {fn}" if wt != wireVarint && wt != wireFixed64 && wt != wireBytes && wt != wireFixed32 then throw s!"protobuf unsupported wire type {wt.toNat} for field {fn}" pure (fn, wt, c')`
-	canonicalOnnxReadProtoBytes   = `def readProtoBytes (c : ProtoCursor) : Except String (ByteArray × ProtoCursor) := do let (n64, c1) ← readVarint c let n := n64.toNat if n > c1.remaining then throw s!"protobuf length-delimited field size {n} exceeds remaining {c1.remaining} bytes" let out := c1.buf.extract c1.pos (c1.pos + n) pure (out, { c1 with pos := c1.pos + n })`
-	canonicalOnnxReadProtoString  = `def readProtoString (c : ProtoCursor) : Except String (String × ProtoCursor) := do let (bs, c1) ← readProtoBytes c match String.fromUTF8? bs with | some s => pure (s, c1) | none => throw s!"protobuf string at offset {c.pos} is not valid UTF-8"`
-	canonicalOnnxDecodeGraphProto = `private def decodeGraphProto (buf : ByteArray) : Nat → Except String OnnxGraph | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded" | d + 1 => do let mut cur : ProtoCursor := { buf := buf, pos := 0 } let mut g : OnnxGraph := {} for _ in [:buf.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireBytes then throw s!"GraphProto.node: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let nd ← decodeNodeProto sub d g := { g with nodes := g.nodes.push nd } cur := cur2 | 2 => if wt != wireBytes then throw s!"GraphProto.name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 g := { g with name := s } cur := cur2 | 5 => if wt != wireBytes then throw s!"GraphProto.initializer: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let _ ← checkDepth d let t ← decodeTensorProto sub g := { g with initializers := g.initializers.push t } cur := cur2 | 11 => if wt != wireBytes then throw s!"GraphProto.input: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let dNext ← checkDepth d let vi ← decodeValueInfoProto sub dNext g := { g with inputs := g.inputs.push vi } cur := cur2 | 12 => if wt != wireBytes then throw s!"GraphProto.output: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let dNext ← checkDepth d let vi ← decodeValueInfoProto sub dNext g := { g with outputs := g.outputs.push vi } cur := cur2 | _ => cur ← skipField cur1 wt pure g`
-	canonicalOnnxDecodeNodeProto  = `private def decodeNodeProto (buf : ByteArray) : Nat → Except String OnnxNode | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded" | d + 1 => do let mut cur : ProtoCursor := { buf := buf, pos := 0 } let mut nd : OnnxNode := {} for _ in [:buf.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireBytes then throw s!"NodeProto.input: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with inputs := nd.inputs.push s } cur := cur2 | 2 => if wt != wireBytes then throw s!"NodeProto.output: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with outputs := nd.outputs.push s } cur := cur2 | 3 => if wt != wireBytes then throw s!"NodeProto.name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with name := s } cur := cur2 | 4 => if wt != wireBytes then throw s!"NodeProto.op_type: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with opType := s } cur := cur2 | 5 => if wt != wireBytes then throw s!"NodeProto.attribute: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let attr ← decodeAttributeProto sub d nd := { nd with attributes := nd.attributes.push attr } cur := cur2 | 7 => if wt != wireBytes then throw s!"NodeProto.domain: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with domain := s } cur := cur2 | _ => cur ← skipField cur1 wt pure nd`
-	canonicalOnnxParseOnnx        = `def parseOnnx (data : ByteArray) : Except String OnnxModel := do if data.isEmpty then throw "onnx buffer is empty" let mut cur : ProtoCursor := { buf := data, pos := 0 } let mut m : OnnxModel := {} for _ in [:data.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireVarint then throw s!"ModelProto.ir_version: unexpected wire type {wt.toNat}" let (v, cur2) ← readVarint cur1 m := { m with irVersion := u64ToInt64 v } cur := cur2 | 2 => if wt != wireBytes then throw s!"ModelProto.producer_name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 m := { m with producerName := s } cur := cur2 | 7 => if wt != wireBytes then throw s!"ModelProto.graph: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let g ← decodeGraphProto sub maxProtoDepth m := { m with graph := g, hasGraph := true } cur := cur2 | 8 => if wt != wireBytes then throw s!"ModelProto.opset_import: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let op ← decodeOpsetImport sub m := { m with opsetImports := m.opsetImports.push op } cur := cur2 | _ => cur ← skipField cur1 wt if !m.hasGraph then throw "ModelProto: missing graph field" pure m`
-	canonicalOnnxLoadOnnx         = `def loadOnnx (path : System.FilePath) : IO (Except String OnnxModel) := do let data ← try IO.FS.readBinFile path catch e => return .error s!"read onnx '{path}': {e}" return parseOnnx data`
+	canonicalOnnxWireVarint           = `def wireVarint : UInt8 := 0`
+	canonicalOnnxWireFixed64          = `def wireFixed64 : UInt8 := 1`
+	canonicalOnnxWireBytes            = `def wireBytes : UInt8 := 2`
+	canonicalOnnxWireFixed32          = `def wireFixed32 : UInt8 := 5`
+	canonicalOnnxMaxProtoDepth        = `def maxProtoDepth : Nat := 32`
+	canonicalOnnxProtoCursor          = `structure ProtoCursor where buf : ByteArray pos : Nat := 0 deriving BEq, Inhabited`
+	canonicalOnnxProtoCursorDone      = `def ProtoCursor.done (c : ProtoCursor) : Bool := c.pos >= c.buf.size`
+	canonicalOnnxProtoCursorRemaining = `def ProtoCursor.remaining (c : ProtoCursor) : Nat := c.buf.size - c.pos`
+	canonicalOnnxReadVarint           = `def readVarint (c : ProtoCursor) : Except String (UInt64 × ProtoCursor) := do let mut pos := c.pos let mut val : UInt64 := 0 for i in [:10] do if pos >= c.buf.size then throw s!"protobuf truncated varint at offset {pos}" let b := c.buf.get! pos pos := pos + 1 let shift : UInt64 := (7 * i).toUInt64 if i == 9 && b > 0x01 then throw s!"protobuf varint overflow at offset {pos - 1}" val := val ||| ((b &&& 0x7f).toUInt64 <<< shift) if (b &&& 0x80) == 0 then return (val, { c with pos := pos }) throw s!"protobuf varint exceeds 10 bytes at offset {pos}"`
+	canonicalOnnxNextTag              = `def nextTag (c : ProtoCursor) : Except String (Nat × UInt8 × ProtoCursor) := do let (tag, c') ← readVarint c let wt : UInt8 := (tag &&& 0x07).toUInt8 let fn : Nat := (tag >>> 3).toNat if fn == 0 || fn > ((1 : Nat) <<< 29) - 1 then throw s!"protobuf invalid field number {fn}" if wt != wireVarint && wt != wireFixed64 && wt != wireBytes && wt != wireFixed32 then throw s!"protobuf unsupported wire type {wt.toNat} for field {fn}" pure (fn, wt, c')`
+	canonicalOnnxReadProtoBytes       = `def readProtoBytes (c : ProtoCursor) : Except String (ByteArray × ProtoCursor) := do let (n64, c1) ← readVarint c let n := n64.toNat if n > c1.remaining then throw s!"protobuf length-delimited field size {n} exceeds remaining {c1.remaining} bytes" let out := c1.buf.extract c1.pos (c1.pos + n) pure (out, { c1 with pos := c1.pos + n })`
+	canonicalOnnxReadProtoString      = `def readProtoString (c : ProtoCursor) : Except String (String × ProtoCursor) := do let (bs, c1) ← readProtoBytes c match String.fromUTF8? bs with | some s => pure (s, c1) | none => throw s!"protobuf string at offset {c.pos} is not valid UTF-8"`
+	canonicalOnnxSkipField            = `def skipField (c : ProtoCursor) (wt : UInt8) : Except String ProtoCursor := if wt == wireVarint then do let (_, c') ← readVarint c pure c' else if wt == wireFixed64 then do let (_, c') ← readFixed64 c pure c' else if wt == wireBytes then do let (_, c') ← readProtoBytes c pure c' else if wt == wireFixed32 then do let (_, c') ← readFixed32 c pure c' else throw s!"protobuf cannot skip unsupported wire type {wt.toNat}"`
+	canonicalOnnxDecodeGraphProto     = `private def decodeGraphProto (buf : ByteArray) : Nat → Except String OnnxGraph | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded" | d + 1 => do let mut cur : ProtoCursor := { buf := buf, pos := 0 } let mut g : OnnxGraph := {} for _ in [:buf.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireBytes then throw s!"GraphProto.node: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let nd ← decodeNodeProto sub d g := { g with nodes := g.nodes.push nd } cur := cur2 | 2 => if wt != wireBytes then throw s!"GraphProto.name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 g := { g with name := s } cur := cur2 | 5 => if wt != wireBytes then throw s!"GraphProto.initializer: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let _ ← checkDepth d let t ← decodeTensorProto sub g := { g with initializers := g.initializers.push t } cur := cur2 | 11 => if wt != wireBytes then throw s!"GraphProto.input: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let dNext ← checkDepth d let vi ← decodeValueInfoProto sub dNext g := { g with inputs := g.inputs.push vi } cur := cur2 | 12 => if wt != wireBytes then throw s!"GraphProto.output: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let dNext ← checkDepth d let vi ← decodeValueInfoProto sub dNext g := { g with outputs := g.outputs.push vi } cur := cur2 | _ => cur ← skipField cur1 wt pure g`
+	canonicalOnnxDecodeNodeProto      = `private def decodeNodeProto (buf : ByteArray) : Nat → Except String OnnxNode | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded" | d + 1 => do let mut cur : ProtoCursor := { buf := buf, pos := 0 } let mut nd : OnnxNode := {} for _ in [:buf.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireBytes then throw s!"NodeProto.input: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with inputs := nd.inputs.push s } cur := cur2 | 2 => if wt != wireBytes then throw s!"NodeProto.output: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with outputs := nd.outputs.push s } cur := cur2 | 3 => if wt != wireBytes then throw s!"NodeProto.name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with name := s } cur := cur2 | 4 => if wt != wireBytes then throw s!"NodeProto.op_type: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with opType := s } cur := cur2 | 5 => if wt != wireBytes then throw s!"NodeProto.attribute: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let attr ← decodeAttributeProto sub d nd := { nd with attributes := nd.attributes.push attr } cur := cur2 | 7 => if wt != wireBytes then throw s!"NodeProto.domain: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with domain := s } cur := cur2 | _ => cur ← skipField cur1 wt pure nd`
+	canonicalOnnxParseOnnx            = `def parseOnnx (data : ByteArray) : Except String OnnxModel := do if data.isEmpty then throw "onnx buffer is empty" let mut cur : ProtoCursor := { buf := data, pos := 0 } let mut m : OnnxModel := {} for _ in [:data.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireVarint then throw s!"ModelProto.ir_version: unexpected wire type {wt.toNat}" let (v, cur2) ← readVarint cur1 m := { m with irVersion := u64ToInt64 v } cur := cur2 | 2 => if wt != wireBytes then throw s!"ModelProto.producer_name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 m := { m with producerName := s } cur := cur2 | 7 => if wt != wireBytes then throw s!"ModelProto.graph: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let g ← decodeGraphProto sub maxProtoDepth m := { m with graph := g, hasGraph := true } cur := cur2 | 8 => if wt != wireBytes then throw s!"ModelProto.opset_import: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let op ← decodeOpsetImport sub m := { m with opsetImports := m.opsetImports.push op } cur := cur2 | _ => cur ← skipField cur1 wt if !m.hasGraph then throw "ModelProto: missing graph field" pure m`
+	canonicalOnnxLoadOnnx             = `def loadOnnx (path : System.FilePath) : IO (Except String OnnxModel) := do let data ← try IO.FS.readBinFile path catch e => return .error s!"read onnx '{path}': {e}" return parseOnnx data`
 )
 
 var (
@@ -118,6 +127,10 @@ var (
 	typedBinderRe            = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_'.!?]*\s+)*[A-Za-z_][A-Za-z0-9_'.!?]*)\s*:`)
 	renamingWordRe           = regexp.MustCompile(`\brenaming\b`)
 	exportWordRe             = regexp.MustCompile(`\bexport\b`)
+	importWordRe             = regexp.MustCompile(`\bimport\b`)
+	openWordRe               = regexp.MustCompile(`\bopen\b`)
+	hidingWordRe             = regexp.MustCompile(`\bhiding\b`)
+	stdlibShadowPrefixRe     = regexp.MustCompile(`^(?:String|ByteArray|Array|Except|Option|List|Nat|UInt8|UInt16|UInt32|UInt64|Int|Char|IO)\.`)
 	canonicalLowerExportRe   = regexp.MustCompile(`\bexport\s+Vane\.IR\s*\(\s*PowKind\s+powKindToF64Bits\s+classifyPowBits\s+classifyPowExponent\s+GeluApprox\s+classifyGeluApprox\s+isValidLayerNormParamShape\s*\)`)
 	whereWordRe              = regexp.MustCompile(`\bwhere\b`)
 	allowedTypeWhereLineRe   = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public)\s+)*(?:structure|inductive|class)\s+[A-Za-z_][A-Za-z0-9_'.]*\s+where\s*$`)
@@ -131,48 +144,87 @@ var (
 	sigDisjointFrozenRe      = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_unary_binary_disjoint$`)
 )
 
-// leanLexed holds two equal-length, column-aligned views of comment-stripped Lean source:
-//   - rawLines:      comments blanked to spaces (newlines preserved), string/char literals intact
-//   - maskLines:     comments AND plain string/char interiors blanked to spaces (same rune width,
-//     newlines and `{...}` interpolation code preserved)
-//   - startInStr[i]: true iff line i begins inside an open multi-line string literal
+// leanLexed holds three equal-length, column-aligned views of comment-stripped Lean source plus
+// exact per-line interpolation-aware lexer metadata:
+//   - rawLines:        comments blanked to spaces (newlines preserved), string/char literals intact
+//   - maskLines:       comments AND plain string/char interiors blanked to spaces (same rune width,
+//     newlines, quote delimiters, and `{...}` interpolation code preserved)
+//   - codeLines:       ONLY true Lean code (outside comments, outside string/char literals including
+//     their quote delimiters; `{...}` interpolation code preserved with balanced `{`/`}` delimiters)
+//   - startInStr[i]:   true iff line i begins inside an open multi-line string literal
 //   - closeStrRune[i]: rune column on line i where the open multi-line string from line start
-//     closes (or -1 if line i does not begin in a string or does not close that string).
+//     closes (or -1 if line i does not begin in a string or does not close that string)
+//   - startDelimDepth / endDelimDepth / minDelimDepth / hasTopPipe: exact per-line delimiter
+//     depth and depth-0 standalone `|` flags computed directly by the single-pass lexer
+//   - hasMultiLineStr[i]: true iff line i is part of any multi-line string literal
+//   - hasNestedInterp[i]: true iff line i enters a nested string interpolation (`strDepth > 1` or
+//     an interpolated `s!"..."` inside an interpolation).
 type leanLexed struct {
-	rawLines     []string
-	maskLines    []string
-	startInStr   []bool
-	closeStrRune []int
+	rawLines        []string
+	maskLines       []string
+	codeLines       []string
+	startInStr      []bool
+	closeStrRune    []int
+	startDelimDepth []int
+	endDelimDepth   []int
+	minDelimDepth   []int
+	hasTopPipe      []bool
+	hasMultiLineStr []bool
+	hasNestedInterp []bool
 }
 
 // lexLeanDual performs a single-pass interpolation-aware lex producing equal-width
-// string-preserving and character-level string-masked buffers. Raw strings and
-// unterminated comments, strings, or interpolations fail closed.
+// string-preserving, character-level string-masked, and code-only buffers alongside exact
+// per-line delimiter depth and nesting flags. Raw strings and unterminated or unbalanced
+// comments, strings, or interpolations fail closed.
 func lexLeanDual(src, filename string) (*leanLexed, error) {
 	runes := []rune(src)
 	n := len(runes)
 	keep := make([]rune, 0, n)
 	mask := make([]rune, 0, n)
+	code := make([]rune, 0, n)
 	startInStr := []bool{false}
 	closeStrRune := []int{-1}
+	startDelimDepth := []int{0}
+	endDelimDepth := []int{0}
+	minDelimDepth := []int{0}
+	hasTopPipe := []bool{false}
+	hasMultiLineStr := []bool{false}
+	hasNestedInterp := []bool{false}
 	curLine := 0
 	lineStartOutIdx := 0
+	curDelimDepth := 0
 
 	nextLine := func(inStr bool) {
+		endDelimDepth[curLine] = curDelimDepth
 		curLine++
 		lineStartOutIdx = len(mask)
 		startInStr = append(startInStr, inStr)
 		closeStrRune = append(closeStrRune, -1)
+		startDelimDepth = append(startDelimDepth, curDelimDepth)
+		endDelimDepth = append(endDelimDepth, curDelimDepth)
+		minDelimDepth = append(minDelimDepth, curDelimDepth)
+		hasTopPipe = append(hasTopPipe, false)
+		hasMultiLineStr = append(hasMultiLineStr, false)
+		hasNestedInterp = append(hasNestedInterp, false)
 	}
 
-	var scanCodeDual func(i int, stopOnRbrace bool, strDepth int) (int, error)
-	var scanStrDual func(i int, interpolated bool, strDepth int) (int, error)
+	var scanCodeDual func(i int, stopOnRbrace bool, strDepth, interpDepth int) (int, error)
+	var scanStrDual func(i int, interpolated bool, strDepth, interpDepth int) (int, error)
 
-	scanStrDual = func(i int, interpolated bool, strDepth int) (int, error) {
+	scanStrDual = func(i int, interpolated bool, strDepth, interpDepth int) (int, error) {
 		start := i
 		openLine := curLine
+		if strDepth > 1 || (interpolated && interpDepth >= 1) {
+			hasNestedInterp[curLine] = true
+		}
+		nextInterpDepth := interpDepth
+		if interpolated {
+			nextInterpDepth++
+		}
 		keep = append(keep, '"')
 		mask = append(mask, '"')
+		code = append(code, ' ')
 		i++ // consume opening '"'
 		for i < n {
 			c := runes[i]
@@ -180,6 +232,12 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 				closeCol := len(mask) - lineStartOutIdx
 				keep = append(keep, '"')
 				mask = append(mask, '"')
+				code = append(code, ' ')
+				if curLine > openLine {
+					for ln := openLine; ln <= curLine; ln++ {
+						hasMultiLineStr[ln] = true
+					}
+				}
 				if strDepth == 0 && curLine > openLine && startInStr[curLine] && closeStrRune[curLine] < 0 {
 					closeStrRune[curLine] = closeCol
 				}
@@ -193,28 +251,41 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 				keep = append(keep, c, nxt)
 				if nxt == '\n' {
 					mask = append(mask, ' ', '\n')
+					code = append(code, ' ', '\n')
 					nextLine(true)
 				} else {
 					mask = append(mask, ' ', ' ')
+					code = append(code, ' ', ' ')
 				}
 				i += 2
 			} else if interpolated && c == '{' {
 				keep = append(keep, '{')
 				mask = append(mask, '{')
+				code = append(code, '{')
+				curDelimDepth++
 				var err error
-				i, err = scanCodeDual(i+1, true, strDepth+1)
+				i, err = scanCodeDual(i+1, true, strDepth+1, nextInterpDepth)
 				if err != nil {
 					return 0, err
 				}
 				keep = append(keep, '}')
 				mask = append(mask, '}')
+				code = append(code, '}')
+				if curDelimDepth > 0 {
+					curDelimDepth--
+					if curDelimDepth < minDelimDepth[curLine] {
+						minDelimDepth[curLine] = curDelimDepth
+					}
+				}
 			} else {
 				keep = append(keep, c)
 				if c == '\n' {
 					mask = append(mask, '\n')
+					code = append(code, '\n')
 					nextLine(true)
 				} else {
 					mask = append(mask, ' ')
+					code = append(code, ' ')
 				}
 				i++
 			}
@@ -222,8 +293,10 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 		return 0, fmt.Errorf("%s:%d: unterminated string literal", filename, lineOf(runes, start))
 	}
 
-	scanCodeDual = func(i int, stopOnRbrace bool, strDepth int) (int, error) {
+	scanCodeDual = func(i int, stopOnRbrace bool, strDepth, interpDepth int) (int, error) {
 		braceDepth := 0
+		parenDepth := 0
+		bracketDepth := 0
 		pendingInterp := false
 		for i < n {
 			c := runes[i]
@@ -233,17 +306,29 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 					pendingInterp = false
 					keep = append(keep, c)
 					mask = append(mask, c)
+					code = append(code, c)
+					curDelimDepth++
 					i++
 					continue
 				}
 				if c == '}' {
 					if braceDepth == 0 {
+						if parenDepth != 0 || bracketDepth != 0 {
+							return 0, fmt.Errorf("%s:%d: unbalanced delimiter inside string interpolation", filename, lineOf(runes, i))
+						}
 						return i + 1, nil
 					}
 					braceDepth--
 					pendingInterp = false
 					keep = append(keep, c)
 					mask = append(mask, c)
+					code = append(code, c)
+					if curDelimDepth > 0 {
+						curDelimDepth--
+						if curDelimDepth < minDelimDepth[curLine] {
+							minDelimDepth[curLine] = curDelimDepth
+						}
+					}
 					i++
 					continue
 				}
@@ -254,26 +339,31 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 				depth := 1
 				keep = append(keep, ' ', ' ')
 				mask = append(mask, ' ', ' ')
+				code = append(code, ' ', ' ')
 				i += 2
 				for i < n && depth > 0 {
 					if hasPrefixAt(runes, i, '/', '-') {
 						depth++
 						keep = append(keep, ' ', ' ')
 						mask = append(mask, ' ', ' ')
+						code = append(code, ' ', ' ')
 						i += 2
 					} else if hasPrefixAt(runes, i, '-', '/') {
 						depth--
 						keep = append(keep, ' ', ' ')
 						mask = append(mask, ' ', ' ')
+						code = append(code, ' ', ' ')
 						i += 2
 					} else {
 						if runes[i] == '\n' {
 							keep = append(keep, '\n')
 							mask = append(mask, '\n')
+							code = append(code, '\n')
 							nextLine(false)
 						} else {
 							keep = append(keep, ' ')
 							mask = append(mask, ' ')
+							code = append(code, ' ')
 						}
 						i++
 					}
@@ -285,27 +375,31 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 				for i < n && runes[i] != '\n' {
 					keep = append(keep, ' ')
 					mask = append(mask, ' ')
+					code = append(code, ' ')
 					i++
 				}
 			} else if c == '\n' {
 				keep = append(keep, '\n')
 				mask = append(mask, '\n')
+				code = append(code, '\n')
 				nextLine(false)
 				i++
 			} else if unicode.IsSpace(c) {
 				keep = append(keep, c)
 				mask = append(mask, c)
+				code = append(code, c)
 				i++
 			} else if isRawStringOpener(runes, i) {
 				return 0, fmt.Errorf("%s:%d: raw string literal is forbidden by lean-guard", filename, lineOf(runes, i))
 			} else if isInterpPrefix(runes, i) {
 				keep = append(keep, runes[i], runes[i+1])
 				mask = append(mask, runes[i], runes[i+1])
+				code = append(code, runes[i], runes[i+1])
 				i += 2
 				pendingInterp = true
 			} else if c == '"' {
 				var err error
-				i, err = scanStrDual(i, pendingInterp, strDepth)
+				i, err = scanStrDual(i, pendingInterp, strDepth, interpDepth)
 				if err != nil {
 					return 0, err
 				}
@@ -315,20 +409,76 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 				if nextIdx, ok := matchCharLit(runes, i); ok {
 					keep = append(keep, runes[i:nextIdx]...)
 					mask = append(mask, '\'')
+					code = append(code, ' ')
 					for k := i + 1; k < nextIdx-1; k++ {
 						mask = append(mask, ' ')
+						code = append(code, ' ')
 					}
 					mask = append(mask, '\'')
+					code = append(code, ' ')
 					i = nextIdx
 				} else {
 					keep = append(keep, c)
 					mask = append(mask, c)
+					code = append(code, c)
 					i++
 				}
 			} else {
 				pendingInterp = false
+				switch c {
+				case '(':
+					parenDepth++
+					curDelimDepth++
+				case ')':
+					if stopOnRbrace && parenDepth == 0 {
+						return 0, fmt.Errorf("%s:%d: unbalanced ')' inside string interpolation", filename, lineOf(runes, i))
+					}
+					if parenDepth > 0 {
+						parenDepth--
+					}
+					if curDelimDepth > 0 {
+						curDelimDepth--
+						if curDelimDepth < minDelimDepth[curLine] {
+							minDelimDepth[curLine] = curDelimDepth
+						}
+					}
+				case '[':
+					bracketDepth++
+					curDelimDepth++
+				case ']':
+					if stopOnRbrace && bracketDepth == 0 {
+						return 0, fmt.Errorf("%s:%d: unbalanced ']' inside string interpolation", filename, lineOf(runes, i))
+					}
+					if bracketDepth > 0 {
+						bracketDepth--
+					}
+					if curDelimDepth > 0 {
+						curDelimDepth--
+						if curDelimDepth < minDelimDepth[curLine] {
+							minDelimDepth[curLine] = curDelimDepth
+						}
+					}
+				case '{':
+					curDelimDepth++
+				case '}':
+					if curDelimDepth > 0 {
+						curDelimDepth--
+						if curDelimDepth < minDelimDepth[curLine] {
+							minDelimDepth[curLine] = curDelimDepth
+						}
+					}
+				case '|':
+					if curDelimDepth == 0 {
+						prevPipe := i > 0 && runes[i-1] == '|'
+						nextPipeOrGt := i+1 < n && (runes[i+1] == '|' || runes[i+1] == '>')
+						if !prevPipe && !nextPipeOrGt {
+							hasTopPipe[curLine] = true
+						}
+					}
+				}
 				keep = append(keep, c)
 				mask = append(mask, c)
+				code = append(code, c)
 				i++
 			}
 		}
@@ -338,14 +488,22 @@ func lexLeanDual(src, filename string) (*leanLexed, error) {
 		return i, nil
 	}
 
-	if _, err := scanCodeDual(0, false, 0); err != nil {
+	if _, err := scanCodeDual(0, false, 0, 0); err != nil {
 		return nil, err
 	}
+	endDelimDepth[curLine] = curDelimDepth
 	return &leanLexed{
-		rawLines:     strings.Split(string(keep), "\n"),
-		maskLines:    strings.Split(string(mask), "\n"),
-		startInStr:   startInStr,
-		closeStrRune: closeStrRune,
+		rawLines:        strings.Split(string(keep), "\n"),
+		maskLines:       strings.Split(string(mask), "\n"),
+		codeLines:       strings.Split(string(code), "\n"),
+		startInStr:      startInStr,
+		closeStrRune:    closeStrRune,
+		startDelimDepth: startDelimDepth,
+		endDelimDepth:   endDelimDepth,
+		minDelimDepth:   minDelimDepth,
+		hasTopPipe:      hasTopPipe,
+		hasMultiLineStr: hasMultiLineStr,
+		hasNestedInterp: hasNestedInterp,
 	}, nil
 }
 
@@ -385,35 +543,38 @@ func sliceByRuneRange(s string, startByte, endByte int, maskRef string) string {
 	return string(sr[startRune:endRune])
 }
 
-// splitTopLevelPipes splits aligned (raw, mask) strings on standalone `|` tokens (ignoring `||`,
-// `|>`, anything inside strings/char literals, and anything inside balanced `(...)`/`[...]`/`{...}`).
-func splitTopLevelPipes(raw, mask string) (rawParts, maskParts []string) {
+// trimSpaceAligned trims leading and trailing whitespace using `mask`'s rune boundaries and
+// slices `raw`, `mask`, and `code` identically so all three remain strictly column-aligned.
+func trimSpaceAligned(raw, mask, code string) (string, string, string) {
 	rr := []rune(raw)
 	mr := []rune(mask)
+	cr := []rune(code)
 	n := len(mr)
+	if len(rr) != n || len(cr) != n {
+		return strings.TrimSpace(raw), strings.TrimSpace(mask), strings.TrimSpace(code)
+	}
+	lo := 0
+	for lo < n && unicode.IsSpace(mr[lo]) {
+		lo++
+	}
+	hi := n
+	for hi > lo && unicode.IsSpace(mr[hi-1]) {
+		hi--
+	}
+	return string(rr[lo:hi]), string(mr[lo:hi]), string(cr[lo:hi])
+}
+
+// splitTopLevelPipes splits column-aligned (raw, mask, code) strings on standalone `|` tokens
+// at delimiter depth 0 using the lexer's code-only view `code` (zero ad-hoc quote toggling!).
+func splitTopLevelPipes(raw, mask, code string) (rawParts, maskParts, codeParts []string) {
+	rr := []rune(raw)
+	mr := []rune(mask)
+	cr := []rune(code)
+	n := len(cr)
 	start := 0
-	inStr := false
 	delimDepth := 0
 	for i := 0; i < n; {
-		c := mr[i]
-		if inStr {
-			if c == '"' {
-				inStr = false
-			}
-			i++
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			i++
-			continue
-		}
-		if c == '\'' && (i == 0 || !isIdentChar(mr[i-1])) {
-			if nextIdx, ok := matchCharLit(mr, i); ok {
-				i = nextIdx
-				continue
-			}
-		}
+		c := cr[i]
 		switch c {
 		case '(', '[', '{':
 			delimDepth++
@@ -423,12 +584,13 @@ func splitTopLevelPipes(raw, mask string) (rawParts, maskParts []string) {
 			}
 		case '|':
 			if delimDepth == 0 {
-				if i+1 < n && (mr[i+1] == '|' || mr[i+1] == '>') {
+				if i+1 < n && (cr[i+1] == '|' || cr[i+1] == '>') {
 					i += 2
 					continue
 				}
 				rawParts = append(rawParts, string(rr[start:i]))
 				maskParts = append(maskParts, string(mr[start:i]))
+				codeParts = append(codeParts, string(cr[start:i]))
 				start = i + 1
 			}
 		}
@@ -436,37 +598,18 @@ func splitTopLevelPipes(raw, mask string) (rawParts, maskParts []string) {
 	}
 	rawParts = append(rawParts, string(rr[start:]))
 	maskParts = append(maskParts, string(mr[start:]))
-	return rawParts, maskParts
+	codeParts = append(codeParts, string(cr[start:]))
+	return rawParts, maskParts, codeParts
 }
 
-// containsStandalonePipe returns true iff mask contains a standalone `|` token (excluding `||` and
-// `|>`) outside double-quoted strings and Lean char literals.
-func containsStandalonePipe(mask string) bool {
-	mr := []rune(mask)
-	n := len(mr)
-	inStr := false
+// containsStandalonePipe returns true iff code (the lexer's code-only view, already stripped of
+// comments, string literals, and char literals) contains a standalone `|` (excluding `||`/`|>`).
+func containsStandalonePipe(code string) bool {
+	cr := []rune(code)
+	n := len(cr)
 	for i := 0; i < n; {
-		c := mr[i]
-		if inStr {
-			if c == '"' {
-				inStr = false
-			}
-			i++
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			i++
-			continue
-		}
-		if c == '\'' && (i == 0 || !isIdentChar(mr[i-1])) {
-			if nextIdx, ok := matchCharLit(mr, i); ok {
-				i = nextIdx
-				continue
-			}
-		}
-		if c == '|' {
-			if i+1 < n && (mr[i+1] == '|' || mr[i+1] == '>') {
+		if cr[i] == '|' {
+			if i+1 < n && (cr[i+1] == '|' || cr[i+1] == '>') {
 				i += 2
 				continue
 			}
@@ -478,35 +621,15 @@ func containsStandalonePipe(mask string) bool {
 }
 
 // scanDelimAndTopPipe updates the running delimiter depth (`(`, `[`, `{` vs `)`, `]`, `}`)
-// across a masked code line (skipping double-quoted strings and Lean char literals), returning
-// the end-of-line depth, the minimum depth reached anywhere on the line (including entry depth),
-// and whether any standalone `|` (excluding `||` and `|>`) occurs at depth 0.
-func scanDelimAndTopPipe(mask string, depth int) (endDepth, minDepth int, hasTopPipe bool) {
-	mr := []rune(mask)
-	n := len(mr)
+// across a lexer-produced code-only line `code` (where all string/char literals and comments
+// are already blanked to spaces, eliminating any quote-toggle desync), returning the end-of-line
+// depth, minimum depth reached on the line, and whether any standalone `|` occurs at depth 0.
+func scanDelimAndTopPipe(code string, depth int) (endDepth, minDepth int, hasTopPipe bool) {
+	cr := []rune(code)
+	n := len(cr)
 	minDepth = depth
-	inStr := false
 	for i := 0; i < n; {
-		c := mr[i]
-		if inStr {
-			if c == '"' {
-				inStr = false
-			}
-			i++
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			i++
-			continue
-		}
-		if c == '\'' && (i == 0 || !isIdentChar(mr[i-1])) {
-			if nextIdx, ok := matchCharLit(mr, i); ok {
-				i = nextIdx
-				continue
-			}
-		}
-		switch c {
+		switch cr[i] {
 		case '(', '[', '{':
 			depth++
 		case ')', ']', '}':
@@ -517,7 +640,7 @@ func scanDelimAndTopPipe(mask string, depth int) (endDepth, minDepth int, hasTop
 				}
 			}
 		case '|':
-			if i+1 < n && (mr[i+1] == '|' || mr[i+1] == '>') {
+			if i+1 < n && (cr[i+1] == '|' || cr[i+1] == '>') {
 				i += 2
 				continue
 			}
@@ -530,39 +653,15 @@ func scanDelimAndTopPipe(mask string, depth int) (endDepth, minDepth int, hasTop
 	return depth, minDepth, hasTopPipe
 }
 
-// hasWordAtDepth returns true iff mask contains a match for wordRe at delimiter depth
-// targetDepth (outside double-quoted strings and Lean char literals), starting from startDepth.
-func hasWordAtDepth(mask string, startDepth, targetDepth int, wordRe *regexp.Regexp) bool {
-	mr := []rune(mask)
-	n := len(mr)
-	var out []rune
-	inStr := false
+// hasWordAtDepth returns true iff code (lexer code-only view) contains a match for wordRe at
+// delimiter depth targetDepth, starting from startDepth.
+func hasWordAtDepth(code string, startDepth, targetDepth int, wordRe *regexp.Regexp) bool {
+	cr := []rune(code)
+	n := len(cr)
+	out := make([]rune, 0, n)
 	depth := startDepth
-	for i := 0; i < n; {
-		c := mr[i]
-		if inStr {
-			if c == '"' {
-				inStr = false
-			}
-			out = append(out, ' ')
-			i++
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			out = append(out, ' ')
-			i++
-			continue
-		}
-		if c == '\'' && (i == 0 || !isIdentChar(mr[i-1])) {
-			if nextIdx, ok := matchCharLit(mr, i); ok {
-				for k := i; k < nextIdx; k++ {
-					out = append(out, ' ')
-				}
-				i = nextIdx
-				continue
-			}
-		}
+	for i := 0; i < n; i++ {
+		c := cr[i]
 		switch c {
 		case '(', '[', '{':
 			depth++
@@ -579,15 +678,8 @@ func hasWordAtDepth(mask string, startDepth, targetDepth int, wordRe *regexp.Reg
 				out = append(out, ' ')
 			}
 		}
-		i++
 	}
 	return wordRe.MatchString(string(out))
-}
-
-// hasTopLevelMatchWith returns true iff mask contains `match ... with` at delimiter depth 0
-// (outside `(...)`, `[...]`, `{...}`, strings, and char literals).
-func hasTopLevelMatchWith(mask string) bool {
-	return hasWordAtDepth(mask, 0, 0, anyMatchWithRe)
 }
 
 // indexOutsideStrings finds the first byte index of needle in s outside double-quoted strings
@@ -668,13 +760,13 @@ func rejectGuillemets(maskLines []string, rel string) error {
 	return nil
 }
 
-// extractStrictPatternOps splits an `opType` match pattern `(patRaw, patMask)` on top-level `|`
-// and enforces that either:
+// extractStrictPatternOps splits an `opType` match pattern `(patRaw, patMask, patCode)` on
+// top-level `|` and enforces that either:
 //   - it is a single standalone identifier/wildcard catch-all (when allowCatchAll is true), OR
 //   - EVERY segment is a strict unescaped quoted ONNX identifier `"([A-Za-z][A-Za-z0-9_]*)"`
 //     (rejecting escape sequences like `"\x53neakyOp"`, interpolations, or mixed wildcards).
-func extractStrictPatternOps(patRaw, patMask string, allowCatchAll bool, rel string, lineNum int) (ops []string, isCatchAll bool, err error) {
-	rawSegs, maskSegs := splitTopLevelPipes(patRaw, patMask)
+func extractStrictPatternOps(patRaw, patMask, patCode string, allowCatchAll bool, rel string, lineNum int) (ops []string, isCatchAll bool, err error) {
+	rawSegs, maskSegs, _ := splitTopLevelPipes(patRaw, patMask, patCode)
 	var nonEmptyRaw []string
 	for k := range maskSegs {
 		if strings.TrimSpace(maskSegs[k]) == "" {
@@ -702,16 +794,15 @@ func extractStrictPatternOps(patRaw, patMask string, allowCatchAll bool, rel str
 // (raw, mask) segments (already split at top-level `|`). Properly accumulates OR-patterns
 // spanning multiple `|` segments without `=>`, validates every pattern segment strictly (P0-2),
 // and returns whether an unclosed pattern remains pending for the next line.
-func parseInlineMatchArms(rawParts, maskParts []string, startIdx, lineIdx int, opSet map[string]bool, blk *matchBlock, rel string) (openPat bool, openPatOps int, err error) {
+func parseInlineMatchArms(rawParts, maskParts, codeParts []string, startIdx, lineIdx int, opSet map[string]bool, blk *matchBlock, rel string) (openPat bool, openPatOps int, err error) {
 	var pendingOps []string
 	sawPat := false
 	for k := startIdx; k < len(maskParts); k++ {
-		segMask := strings.TrimSpace(maskParts[k])
-		segRaw := strings.TrimSpace(rawParts[k])
+		segRaw, segMask, segCode := trimSpaceAligned(rawParts[k], maskParts[k], codeParts[k])
 		if segMask == "" {
 			continue
 		}
-		arrow := indexOutsideStrings(segMask, "=>")
+		arrow := strings.Index(segCode, "=>")
 		if arrow < 0 {
 			// OR-pattern segment without `=>` (e.g. `"SneakyOp"` in `| "SneakyOp" | "Conv" => ()`).
 			m := strictQuotedOpRe.FindStringSubmatch(segRaw)
@@ -722,8 +813,8 @@ func parseInlineMatchArms(rawParts, maskParts []string, startIdx, lineIdx int, o
 			pendingOps = append(pendingOps, m[1])
 			continue
 		}
-		patRaw := strings.TrimSpace(sliceByRuneRange(segRaw, 0, arrow, segMask))
-		bodyRaw := strings.TrimSpace(sliceByRuneRange(segRaw, arrow+2, len(segMask), segMask))
+		patRaw := strings.TrimSpace(sliceByRuneRange(segRaw, 0, arrow, segCode))
+		bodyRaw := strings.TrimSpace(sliceByRuneRange(segRaw, arrow+2, len(segCode), segCode))
 		if len(pendingOps) == 0 && plainIdentPatRe.MatchString(patRaw) {
 			blk.hasCatch = true
 			blk.catchStart = lineIdx
@@ -1101,6 +1192,70 @@ func checkThrowCallSites(crossWithQuotes, rel string) error {
 	}
 }
 
+// auditImportsAndOpens pins the exact permitted `import` and `open` statements of an audited
+// Lean file, rejecting any unauthorized `import`, unauthorized `open`, `hiding`, duplicate, or
+// split-line continuation (`open ... in`, `open ... (`, etc.), and verifying all required
+// imports and opens are present.
+func auditImportsAndOpens(allRaw, allMask, allCode []string, allStartInStr []bool, allowedImports, allowedOpens map[string]bool, requiredImports, requiredOpens []string, rel string) error {
+	crossCode := collapseMaskWhitespace(allCode, false)
+	if hidingWordRe.MatchString(crossCode) {
+		return fmt.Errorf("%s: forbidden `hiding` directive", rel)
+	}
+	seenImports := make(map[string]bool)
+	seenOpens := make(map[string]bool)
+
+	for i, cline := range allCode {
+		if strings.TrimSpace(cline) == "" {
+			continue
+		}
+		isTopCol0 := !allStartInStr[i] && len(allMask[i]) > 0 && !unicode.IsSpace(rune(allMask[i][0]))
+		norm := strings.Join(strings.Fields(allMask[i]), " ")
+
+		if locs := importWordRe.FindAllStringIndex(cline, -1); len(locs) > 0 {
+			if len(locs) > 1 || !isTopCol0 || !allowedImports[norm] {
+				return fmt.Errorf("%s:%d: unauthorized `import` statement: %q", rel, i+1, strings.TrimSpace(allRaw[i]))
+			}
+			if seenImports[norm] {
+				return fmt.Errorf("%s:%d: duplicate `import` statement: %q", rel, i+1, norm)
+			}
+			seenImports[norm] = true
+		}
+
+		if locs := openWordRe.FindAllStringIndex(cline, -1); len(locs) > 0 {
+			if len(locs) > 1 || !isTopCol0 || !allowedOpens[norm] {
+				return fmt.Errorf("%s:%d: unauthorized `open` statement: %q", rel, i+1, strings.TrimSpace(allRaw[i]))
+			}
+			if seenOpens[norm] {
+				return fmt.Errorf("%s:%d: duplicate `open` statement: %q", rel, i+1, norm)
+			}
+			seenOpens[norm] = true
+			// Reject split-line `open Foo\n  in ...` or `open Foo\n  (bar)` continuations.
+			for j := i + 1; j < len(allCode); j++ {
+				nxt := strings.TrimSpace(allCode[j])
+				if nxt == "" {
+					continue
+				}
+				if strings.HasPrefix(nxt, "(") || nxt == "in" || strings.HasPrefix(nxt, "in ") {
+					return fmt.Errorf("%s:%d: forbidden multi-line `open` continuation: %q", rel, j+1, strings.TrimSpace(allRaw[j]))
+				}
+				break
+			}
+		}
+	}
+
+	for _, req := range requiredImports {
+		if !seenImports[req] {
+			return fmt.Errorf("%s: missing required import `%s`", rel, req)
+		}
+	}
+	for _, req := range requiredOpens {
+		if !seenOpens[req] {
+			return fmt.Errorf("%s: missing required open `%s`", rel, req)
+		}
+	}
+	return nil
+}
+
 // auditLowerShadowing enforces P0-1 + P0-3 + P0-6 across all of Vane/Frontend/Lower.lean:
 //   - Forbids any `namespace` other than `namespace Vane.Frontend.Lower`.
 //   - Forbids `renaming`, any `export` other than the single pinned `export Vane.IR (...)`,
@@ -1209,6 +1364,9 @@ func auditLowerShadowing(allRaw, allMask []string, allStartInStr []bool, allClos
 			// 1. Check all `def`/`abbrev`/`opaque`/`theorem`/`lemma`/etc. heads.
 			for _, m := range anyDeclHeadRe.FindAllStringSubmatch(seg, -1) {
 				fullName := m[1]
+				if stdlibShadowPrefixRe.MatchString(fullName) {
+					return fmt.Errorf("%s:%d: forbidden core/stdlib shadowing declaration `%s`: %q", rel, i+1, fullName, strings.TrimSpace(allRaw[i]))
+				}
 				baseName := fullName
 				if dot := strings.LastIndex(fullName, "."); dot >= 0 {
 					baseName = fullName[dot+1:]
@@ -1325,6 +1483,9 @@ func auditLowerShadowing(allRaw, allMask []string, allStartInStr []bool, allClos
 	crossTopDefCounts := make(map[string]int)
 	for _, m := range anyDeclHeadRe.FindAllStringSubmatch(crossCode, -1) {
 		fullName := m[1]
+		if stdlibShadowPrefixRe.MatchString(fullName) {
+			return fmt.Errorf("%s: forbidden cross-line core/stdlib shadowing declaration `%s`", rel, fullName)
+		}
 		baseName := fullName
 		if dot := strings.LastIndex(fullName, "."); dot >= 0 {
 			baseName = fullName[dot+1:]
@@ -1921,7 +2082,7 @@ func auditPreMatchNodeUses(fnRaw, fnMask []string, fnStartInStr []bool, primaryS
 //     extracting every matched literal into `outsideOps` to check against `legacy-onnx-ops.txt`.
 //  3. Audits `lowerOnnx` / `compileOnnx` (and bans any other `OnnxModel`/`OnnxGraph` helper in
 //     `Lower.lean`) so `model` cannot be preprocessed before `decodeOnnxToHighGraph model opts`.
-func auditLowerOutsideDecode(allRaw, allMask []string, allStartInStr []bool, startLine, endLine int, rel string) ([]string, error) {
+func auditLowerOutsideDecode(allRaw, allMask, allCode []string, allStartInStr []bool, startLine, endLine int, rel string) ([]string, error) {
 	joinedAll := strings.Join(allMask, "\n")
 	if ndCtorDestructRe.MatchString(joinedAll) {
 		return nil, fmt.Errorf("%s: forbidden `OnnxNode.mk`/`OnnxGraph.mk`/`OnnxModel.mk` destructuring/construction in Lower.lean", rel)
@@ -2156,13 +2317,17 @@ func auditLowerOutsideDecode(allRaw, allMask []string, allStartInStr []bool, sta
 				s = outsideMatchOpTypeRe.ReplaceAllString(s, " _match_ ")
 				matchCol := leadingSpaces(mline)
 				dummyBlk := matchBlock{lineIdx: i, matchCol: matchCol, armCol: -1, catchStart: -1}
-				restMask := strings.TrimSpace(mline[loc[1]:])
-				restRaw := strings.TrimSpace(sliceByRuneRange(rline, loc[1], len(mline), mline))
+				cline := allCode[i]
+				restRaw, restMask, restCode := trimSpaceAligned(
+					sliceByRuneRange(rline, loc[1], len(mline), mline),
+					mline[loc[1]:],
+					sliceByRuneRange(cline, loc[1], len(mline), mline),
+				)
 				inPat := false
 				if restMask != "" {
-					rawParts, maskParts := splitTopLevelPipes(restRaw, restMask)
+					rawParts, maskParts, codeParts := splitTopLevelPipes(restRaw, restMask, restCode)
 					var err error
-					inPat, _, err = parseInlineMatchArms(rawParts, maskParts, 0, i, outsideOpSet, &dummyBlk, rel)
+					inPat, _, err = parseInlineMatchArms(rawParts, maskParts, codeParts, 0, i, outsideOpSet, &dummyBlk, rel)
 					if err != nil {
 						return err
 					}
@@ -2178,29 +2343,29 @@ func auditLowerOutsideDecode(allRaw, allMask []string, allStartInStr []bool, sta
 							if allStartInStr[j] {
 								continue
 							}
-							maskTrim := strings.TrimSpace(allMask[j])
+							rawTrim, maskTrim, codeTrim := trimSpaceAligned(allRaw[j], allMask[j], allCode[j])
 							if maskTrim == "" {
 								continue
 							}
-							rawTrim := strings.TrimSpace(allRaw[j])
 							col := leadingSpaces(allMask[j])
 							if !inPat && col < armCol {
 								break
 							}
-							startsPipe := strings.HasPrefix(maskTrim, "|") && !strings.HasPrefix(maskTrim, "|>") && !strings.HasPrefix(maskTrim, "||")
+							startsPipe := strings.HasPrefix(codeTrim, "|") && !strings.HasPrefix(codeTrim, "|>") && !strings.HasPrefix(codeTrim, "||")
 							if col == armCol && startsPipe {
-								rawParts, maskParts := splitTopLevelPipes(rawTrim, maskTrim)
+								rawParts, maskParts, codeParts := splitTopLevelPipes(rawTrim, maskTrim, codeTrim)
 								var err error
-								inPat, _, err = parseInlineMatchArms(rawParts, maskParts, 0, j, outsideOpSet, &dummyBlk, rel)
+								inPat, _, err = parseInlineMatchArms(rawParts, maskParts, codeParts, 0, j, outsideOpSet, &dummyBlk, rel)
 								if err != nil {
 									return err
 								}
 							} else if inPat {
-								arrow := indexOutsideStrings(maskTrim, "=>")
+								arrow := strings.Index(codeTrim, "=>")
 								if arrow >= 0 {
-									patRaw := sliceByRuneRange(rawTrim, 0, arrow, maskTrim)
-									patMask := maskTrim[:arrow]
-									qops, _, err := extractStrictPatternOps(patRaw, patMask, false, rel, j+1)
+									patRaw := sliceByRuneRange(rawTrim, 0, arrow, codeTrim)
+									patMask := sliceByRuneRange(maskTrim, 0, arrow, codeTrim)
+									patCode := codeTrim[:arrow]
+									qops, _, err := extractStrictPatternOps(patRaw, patMask, patCode, false, rel, j+1)
 									if err != nil {
 										return err
 									}
@@ -2209,7 +2374,7 @@ func auditLowerOutsideDecode(allRaw, allMask []string, allStartInStr []bool, sta
 									}
 									inPat = false
 								} else {
-									qops, _, err := extractStrictPatternOps(rawTrim, maskTrim, false, rel, j+1)
+									qops, _, err := extractStrictPatternOps(rawTrim, maskTrim, codeTrim, false, rel, j+1)
 									if err != nil {
 										return err
 									}
@@ -2246,9 +2411,15 @@ func auditLowerOutsideDecode(allRaw, allMask []string, allStartInStr []bool, sta
 	return ops, nil
 }
 
-// auditOtherVaneFiles implements Layer B repo-wide defense: verifies that NO `.lean` file under
-// `Vane/` outside the 6 explicitly allowed modules references `OnnxNode`, `OnnxGraph`, `OnnxModel`,
-// or `opType`.
+// auditOtherVaneFiles implements Layer B + v12 P0-1 repo-wide defense:
+//  1. Across ALL `.lean` files under `Vane/` outside `Vane/Frontend/VerifiedOp.lean`:
+//     - rejects any `namespace Vane.Frontend.VerifiedOp` or `namespace VerifiedOp`,
+//     - rejects any declaration, `export`, or `renaming` of `lowerVerifiedUnaryOpWithAttrs?`,
+//     `lowerVerifiedUnaryOp?`, or `lowerVerifiedBinaryOp?`.
+//  2. Outside `{VerifiedOp, Lower, FrozenVerifiedOp, Proofs/VerifiedOp}`: rejects ANY non-comment
+//     reference to `lowerVerifiedUnaryOpWithAttrs?`, `lowerVerifiedUnaryOp?`, or `lowerVerifiedBinaryOp?`.
+//  3. Outside the 6 explicitly allowed Onnx/VerifiedOp modules: rejects ANY non-comment reference
+//     to `OnnxNode`, `OnnxGraph`, `OnnxModel`, or `opType`.
 func auditOtherVaneFiles(root string) ([]string, error) {
 	vaneDir := filepath.Join(root, "Vane")
 	if _, err := os.Stat(vaneDir); err != nil {
@@ -2265,6 +2436,17 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		"Vane/Spec/FrozenVerifiedOp.lean": true,
 		"Vane/Proofs/VerifiedOp.lean":     true,
 	}
+	allowedVerifiedOpRef := map[string]bool{
+		"Vane/Frontend/VerifiedOp.lean":   true,
+		"Vane/Frontend/Lower.lean":        true,
+		"Vane/Spec/FrozenVerifiedOp.lean": true,
+		"Vane/Proofs/VerifiedOp.lean":     true,
+	}
+	verifiedOpSyms := []string{
+		"lowerVerifiedUnaryOpWithAttrs?",
+		"lowerVerifiedUnaryOp?",
+		"lowerVerifiedBinaryOp?",
+	}
 	var errs []string
 	err := filepath.WalkDir(vaneDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -2278,7 +2460,7 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 			return err
 		}
 		relPosix := filepath.ToSlash(rel)
-		if allowedVane[relPosix] {
+		if relPosix == legacyVerifiedOpPath || relPosix == legacyLowerPath {
 			return nil
 		}
 		src, err := readUTF8File(path, relPosix)
@@ -2289,8 +2471,46 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		for i, mline := range lexed.maskLines {
-			if otherVaneForbiddenWordRe.MatchString(mline) {
+		crossCode := collapseMaskWhitespace(lexed.codeLines, false)
+
+		// v12 P0-1: Reject cross-module shadowing/re-exporting of VerifiedOp symbols or namespace.
+		for _, m := range namespaceDeclRe.FindAllStringSubmatch(crossCode, -1) {
+			if m[1] == "Vane.Frontend.VerifiedOp" || m[1] == "VerifiedOp" || strings.HasSuffix(m[1], ".VerifiedOp") {
+				errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` outside %s", relPosix, m[1], legacyVerifiedOpPath))
+			}
+		}
+		for _, m := range anyDeclHeadRe.FindAllStringSubmatch(crossCode, -1) {
+			fullName := m[1]
+			baseName := fullName
+			if dot := strings.LastIndex(fullName, "."); dot >= 0 {
+				baseName = fullName[dot+1:]
+			}
+			for _, sym := range verifiedOpSyms {
+				if baseName == sym || fullName == sym {
+					errs = append(errs, fmt.Sprintf("%s: forbidden cross-module declaration shadowing `%s` (%q) outside %s", relPosix, sym, fullName, legacyVerifiedOpPath))
+				}
+			}
+		}
+		if exportWordRe.MatchString(crossCode) || renamingWordRe.MatchString(crossCode) {
+			for _, sym := range verifiedOpSyms {
+				if containsProtectedToken(crossCode, sym) {
+					errs = append(errs, fmt.Sprintf("%s: forbidden `export`/`renaming` of `%s` outside %s", relPosix, sym, legacyVerifiedOpPath))
+				}
+			}
+		}
+		if !allowedVerifiedOpRef[relPosix] {
+			for _, sym := range verifiedOpSyms {
+				if containsProtectedToken(crossCode, sym) {
+					errs = append(errs, fmt.Sprintf("%s: forbidden reference to `%s` outside allowed VerifiedOp modules", relPosix, sym))
+				}
+			}
+		}
+
+		if allowedVane[relPosix] {
+			return nil
+		}
+		for i, cline := range lexed.codeLines {
+			if otherVaneForbiddenWordRe.MatchString(cline) {
 				errs = append(errs, fmt.Sprintf("%s:%d: forbidden reference to `OnnxNode`/`OnnxGraph`/`OnnxModel`/`opType` outside allowed Vane modules: %q",
 					relPosix, i+1, strings.TrimSpace(lexed.rawLines[i])))
 			}
@@ -2383,8 +2603,33 @@ func auditOnnxAstFile(root string) error {
 		}
 	}
 
-	// v11 P0-2: Forbid unexpected namespaces, `renaming`, `export`, local `where`, and cross-line
-	// shadowing of the protobuf decode pipeline in Onnx.lean.
+	// v12 P0-3: Pin exact `import` and `open` header of Vane/Frontend/Onnx.lean.
+	allowedOnnxImports := map[string]bool{
+		"import Vane.Binary":               true,
+		"import Vane.Float16":              true,
+		"import Vane.Frontend.SafeTensors": true,
+	}
+	allowedOnnxOpens := map[string]bool{
+		"open Vane.Binary":               true,
+		"open Vane.Float16":              true,
+		"open Vane.Frontend.SafeTensors": true,
+	}
+	reqOnnxImports := []string{
+		"import Vane.Binary",
+		"import Vane.Float16",
+		"import Vane.Frontend.SafeTensors",
+	}
+	reqOnnxOpens := []string{
+		"open Vane.Binary",
+		"open Vane.Float16",
+		"open Vane.Frontend.SafeTensors",
+	}
+	if err := auditImportsAndOpens(lexed.rawLines, lexed.maskLines, lexed.codeLines, lexed.startInStr, allowedOnnxImports, allowedOnnxOpens, reqOnnxImports, reqOnnxOpens, legacyOnnxPath); err != nil {
+		return err
+	}
+
+	// v11 P0-2 + v12 P0-2/P0-3: Forbid unexpected namespaces, `renaming`, `export`, local `where`,
+	// core/stdlib shadowing, and cross-line shadowing of the protobuf decode pipeline in Onnx.lean.
 	allowedOnnxNamespaces := map[string]bool{
 		"Vane.Frontend.Onnx": true,
 		"OnnxModel":          true,
@@ -2396,7 +2641,7 @@ func auditOnnxAstFile(root string) error {
 			return fmt.Errorf("%s: forbidden `namespace %s` declaration in Onnx.lean", legacyOnnxPath, m[1])
 		}
 	}
-	crossCode := collapseMaskWhitespace(lexed.maskLines, true)
+	crossCode := collapseMaskWhitespace(lexed.codeLines, false)
 	crossWithQuotes := collapseMaskWhitespace(lexed.maskLines, false)
 	if renamingWordRe.MatchString(crossCode) {
 		return fmt.Errorf("%s: forbidden `renaming` directive in Onnx.lean", legacyOnnxPath)
@@ -2434,23 +2679,44 @@ func auditOnnxAstFile(root string) error {
 		}
 	}
 
-	onnxPipelineProtected := []string{
-		"readVarint",
-		"nextTag",
-		"readProtoBytes",
-		"readProtoString",
-		"decodeGraphProto",
-		"decodeNodeProto",
-		"parseOnnx",
-		"loadOnnx",
+	onnxPinnedNames := []string{
 		"wireVarint",
 		"wireFixed64",
 		"wireBytes",
 		"wireFixed32",
 		"maxProtoDepth",
+		"ProtoCursor",
+		"ProtoCursor.done",
+		"ProtoCursor.remaining",
+		"readVarint",
+		"nextTag",
+		"readProtoBytes",
+		"readProtoString",
+		"skipField",
+		"decodeGraphProto",
+		"decodeNodeProto",
+		"parseOnnx",
+		"loadOnnx",
 	}
-	onnxProtectedSet := make(map[string]bool, len(onnxPipelineProtected))
-	for _, n := range onnxPipelineProtected {
+	onnxPinnedSet := make(map[string]bool, len(onnxPinnedNames))
+	for _, n := range onnxPinnedNames {
+		onnxPinnedSet[n] = true
+	}
+	onnxNeverShadow := []string{
+		"fromUTF8?",
+		"extract",
+		"push",
+		"pure",
+		"throw",
+		"bind",
+	}
+	onnxNeverShadowSet := make(map[string]bool, len(onnxNeverShadow))
+	for _, n := range onnxNeverShadow {
+		onnxNeverShadowSet[n] = true
+	}
+	onnxAllProtected := append(append([]string{}, onnxPinnedNames...), onnxNeverShadow...)
+	onnxProtectedSet := make(map[string]bool, len(onnxAllProtected))
+	for _, n := range onnxAllProtected {
 		onnxProtectedSet[n] = true
 	}
 
@@ -2478,7 +2744,7 @@ func auditOnnxAstFile(root string) error {
 			}
 		}
 		topDeclCounts[declName]++
-		if onnxProtectedSet[declName] {
+		if onnxPinnedSet[declName] {
 			if topDeclCounts[declName] > 1 {
 				return fmt.Errorf("%s:%d: duplicate declaration of `%s` in Onnx.lean", legacyOnnxPath, i+1, declName)
 			}
@@ -2486,19 +2752,24 @@ func auditOnnxAstFile(root string) error {
 		}
 	}
 
-	// Cross-line shadowing checks across ALL of Onnx.lean for all protobuf pipeline symbols.
+	// Cross-line shadowing & stdlib-shadowing checks across ALL of Onnx.lean.
 	crossDeclCounts := make(map[string]int)
 	for _, m := range anyDeclHeadRe.FindAllStringSubmatch(crossCode, -1) {
 		fullName := m[1]
+		if stdlibShadowPrefixRe.MatchString(fullName) {
+			return fmt.Errorf("%s: forbidden core/stdlib shadowing declaration `%s` in Onnx.lean", legacyOnnxPath, fullName)
+		}
 		baseName := fullName
 		if dot := strings.LastIndex(fullName, "."); dot >= 0 {
 			baseName = fullName[dot+1:]
 		}
-		if onnxProtectedSet[baseName] {
-			if fullName != baseName {
-				return fmt.Errorf("%s: forbidden qualified declaration shadowing `%s` (%q) in Onnx.lean", legacyOnnxPath, baseName, fullName)
-			}
-			crossDeclCounts[baseName]++
+		if onnxNeverShadowSet[baseName] || onnxNeverShadowSet[fullName] {
+			return fmt.Errorf("%s: forbidden core/stdlib shadowing declaration `%s` in Onnx.lean", legacyOnnxPath, fullName)
+		}
+		if onnxPinnedSet[fullName] {
+			crossDeclCounts[fullName]++
+		} else if onnxPinnedSet[baseName] {
+			return fmt.Errorf("%s: forbidden qualified declaration shadowing `%s` (%q) in Onnx.lean", legacyOnnxPath, baseName, fullName)
 		}
 	}
 	for name, cnt := range crossDeclCounts {
@@ -2510,13 +2781,13 @@ func auditOnnxAstFile(root string) error {
 		for _, loc := range kwRe.FindAllStringIndex(crossCode, -1) {
 			rest := crossCode[loc[1]:]
 			endIdx := len(rest)
-			for _, sep := range []string{":=", "←", ";", "|"} {
+			for _, sep := range []string{":", "←", ";", "|"} {
 				if idx := strings.Index(rest, sep); idx >= 0 && idx < endIdx {
 					endIdx = idx
 				}
 			}
 			lhs := rest[:endIdx]
-			for _, name := range onnxPipelineProtected {
+			for _, name := range onnxAllProtected {
 				if containsProtectedToken(lhs, name) {
 					return fmt.Errorf("%s: forbidden `let`/`have` binding shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
 				}
@@ -2530,7 +2801,7 @@ func auditOnnxAstFile(root string) error {
 			endIdx = idx
 		}
 		params := rest[:endIdx]
-		for _, name := range onnxPipelineProtected {
+		for _, name := range onnxAllProtected {
 			if containsProtectedToken(params, name) {
 				return fmt.Errorf("%s: forbidden `fun` parameter shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
 			}
@@ -2553,39 +2824,43 @@ func auditOnnxAstFile(root string) error {
 		if strings.ContainsAny(binderSeg, ";") || strings.Contains(binderSeg, ":=") || strings.Contains(binderSeg, "←") {
 			continue
 		}
-		for _, name := range onnxPipelineProtected {
+		for _, name := range onnxAllProtected {
 			if containsProtectedToken(binderSeg, name) {
 				return fmt.Errorf("%s: forbidden `for` loop binder shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
 			}
 		}
 	}
-	if err := checkCrossLineMatchArmShadowing(crossWithQuotes, onnxPipelineProtected, legacyOnnxPath); err != nil {
+	if err := checkCrossLineMatchArmShadowing(crossWithQuotes, onnxAllProtected, legacyOnnxPath); err != nil {
 		return err
 	}
 
-	// Pin the exact canonical normalized bodies of the 6 required protobuf decode pipeline
-	// functions (plus `readVarint` and `loadOnnx` when present).
+	// v12 P0-2 + P0-3: Pin ALL 17 protobuf decode pipeline definitions as REQUIRED in Onnx.lean.
 	pinnedPipeline := []struct {
-		name     string
-		body     string
-		required bool
+		name string
+		body string
 	}{
-		{"nextTag", canonicalOnnxNextTag, true},
-		{"readProtoBytes", canonicalOnnxReadProtoBytes, true},
-		{"readProtoString", canonicalOnnxReadProtoString, true},
-		{"decodeGraphProto", canonicalOnnxDecodeGraphProto, true},
-		{"decodeNodeProto", canonicalOnnxDecodeNodeProto, true},
-		{"parseOnnx", canonicalOnnxParseOnnx, true},
-		{"readVarint", canonicalOnnxReadVarint, false},
-		{"loadOnnx", canonicalOnnxLoadOnnx, false},
+		{"wireVarint", canonicalOnnxWireVarint},
+		{"wireFixed64", canonicalOnnxWireFixed64},
+		{"wireBytes", canonicalOnnxWireBytes},
+		{"wireFixed32", canonicalOnnxWireFixed32},
+		{"maxProtoDepth", canonicalOnnxMaxProtoDepth},
+		{"ProtoCursor", canonicalOnnxProtoCursor},
+		{"ProtoCursor.done", canonicalOnnxProtoCursorDone},
+		{"ProtoCursor.remaining", canonicalOnnxProtoCursorRemaining},
+		{"readVarint", canonicalOnnxReadVarint},
+		{"nextTag", canonicalOnnxNextTag},
+		{"readProtoBytes", canonicalOnnxReadProtoBytes},
+		{"readProtoString", canonicalOnnxReadProtoString},
+		{"skipField", canonicalOnnxSkipField},
+		{"decodeGraphProto", canonicalOnnxDecodeGraphProto},
+		{"decodeNodeProto", canonicalOnnxDecodeNodeProto},
+		{"parseOnnx", canonicalOnnxParseOnnx},
+		{"loadOnnx", canonicalOnnxLoadOnnx},
 	}
 	for _, fn := range pinnedPipeline {
 		sp, ok := topDecls[fn.name]
 		if !ok {
-			if fn.required {
-				return fmt.Errorf("%s: missing pinned protobuf decoder `def %s` in Onnx.lean", legacyOnnxPath, fn.name)
-			}
-			continue
+			return fmt.Errorf("%s: missing required pinned protobuf definition `%s` in Onnx.lean", legacyOnnxPath, fn.name)
 		}
 		norm := strings.Join(strings.Fields(strings.Join(lexed.rawLines[sp.start:sp.end], "\n")), " ")
 		if norm != fn.body {
@@ -2598,7 +2873,7 @@ func auditOnnxAstFile(root string) error {
 	graphSpan := topDecls["decodeGraphProto"]
 	nodeSpan := topDecls["decodeNodeProto"]
 	parseSpan := topDecls["parseOnnx"]
-	loadSpan, hasLoad := topDecls["loadOnnx"]
+	loadSpan := topDecls["loadOnnx"]
 	for i, mline := range lexed.maskLines {
 		rtrim := strings.TrimSpace(lexed.rawLines[i])
 		mtrim := strings.TrimSpace(mline)
@@ -2619,7 +2894,7 @@ func auditOnnxAstFile(root string) error {
 		}
 		if c := countProtectedToken(mline, "parseOnnx"); c > 0 {
 			isDef := !lexed.startInStr[i] && c == 1 && i == parseSpan.start
-			isLoadCall := hasLoad && !lexed.startInStr[i] && c == 1 && i > loadSpan.start && i < loadSpan.end && mtrim == "return parseOnnx data"
+			isLoadCall := !lexed.startInStr[i] && c == 1 && i > loadSpan.start && i < loadSpan.end && mtrim == "return parseOnnx data"
 			if !isDef && !isLoadCall {
 				return fmt.Errorf("%s:%d: unauthorized occurrence of `parseOnnx` in Onnx.lean: %q", legacyOnnxPath, i+1, rtrim)
 			}
@@ -2643,18 +2918,21 @@ func auditOnnxAstFile(root string) error {
 //
 // while enforcing all fail-closed lexer, guillemet, shadowing, match-arm, region, Layer A pre-match
 // `nd`/`ctx`/`lbl`/`g.nodes`/`try-catch` audit, and Layer B whole-file `opType`/`OnnxNode` audit invariants.
-func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []string, err error) {
+func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []string, extraErrs []string, err error) {
 	lexed, err := lexLeanDual(src, rel)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := rejectGuillemets(lexed.maskLines, rel); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	allRaw := lexed.rawLines
 	allMask := lexed.maskLines
+	allCode := lexed.codeLines
 	allStartInStr := lexed.startInStr
 	allCloseStrRune := lexed.closeStrRune
+	allHasMultiLineStr := lexed.hasMultiLineStr
+	allHasNestedInterp := lexed.hasNestedInterp
 
 	startLine := -1
 	for i, mline := range allMask {
@@ -2663,13 +2941,13 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		}
 		if decodeFnDefRe.MatchString(mline) {
 			if startLine >= 0 {
-				return nil, nil, fmt.Errorf("%s: multiple `def decodeOnnxToHighGraph` declarations found", rel)
+				return nil, nil, nil, fmt.Errorf("%s: multiple `def decodeOnnxToHighGraph` declarations found", rel)
 			}
 			startLine = i
 		}
 	}
 	if startLine < 0 {
-		return nil, nil, fmt.Errorf("%s: missing `def decodeOnnxToHighGraph`", rel)
+		return nil, nil, nil, fmt.Errorf("%s: missing `def decodeOnnxToHighGraph`", rel)
 	}
 	endLine := len(allMask)
 	for i := startLine + 1; i < len(allMask); i++ {
@@ -2683,8 +2961,20 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 	}
 	fnRaw := allRaw[startLine:endLine]
 	fnMask := allMask[startLine:endLine]
+	fnCode := allCode[startLine:endLine]
 	fnStartInStr := allStartInStr[startLine:endLine]
 	fnCloseStrRune := allCloseStrRune[startLine:endLine]
+	fnHasMultiLineStr := allHasMultiLineStr[startLine:endLine]
+	fnHasNestedInterp := allHasNestedInterp[startLine:endLine]
+
+	// v12 P0-4: Immediately reject nested string interpolations (`strDepth > 1` / `s!"...{s!"..."}..."`)
+	// anywhere inside decodeOnnxToHighGraph.
+	for i, nestedInterp := range fnHasNestedInterp {
+		if nestedInterp {
+			return nil, nil, nil, fmt.Errorf("%s: nested string interpolation inside decodeOnnxToHighGraph (line +%d) is forbidden: %q",
+				rel, i+1, strings.TrimSpace(fnRaw[i]))
+		}
+	}
 
 	opSet := make(map[string]bool)
 	extractCmpOps := func(re *regexp.Regexp, maskLine, rawLine string) {
@@ -2721,19 +3011,22 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		}
 		matchCol := leadingSpaces(fnMask[i])
 		blk := matchBlock{lineIdx: i, matchCol: matchCol, armCol: -1, catchStart: -1}
-		restMask := strings.TrimSpace(fnMask[i][loc[1]:])
-		restRaw := strings.TrimSpace(sliceByRuneRange(fnRaw[i], loc[1], len(fnMask[i]), fnMask[i]))
+		restRaw, restMask, restCode := trimSpaceAligned(
+			sliceByRuneRange(fnRaw[i], loc[1], len(fnMask[i]), fnMask[i]),
+			fnMask[i][loc[1]:],
+			sliceByRuneRange(fnCode[i], loc[1], len(fnMask[i]), fnMask[i]),
+		)
 		hadInlineArms := false
 		inPat := false
 		patOps := 0
 		if restMask != "" {
 			hadInlineArms = true
 			blk.armCol = matchCol
-			rawParts, maskParts := splitTopLevelPipes(restRaw, restMask)
+			rawParts, maskParts, codeParts := splitTopLevelPipes(restRaw, restMask, restCode)
 			var err error
-			inPat, patOps, err = parseInlineMatchArms(rawParts, maskParts, 0, i, opSet, &blk, rel)
+			inPat, patOps, err = parseInlineMatchArms(rawParts, maskParts, codeParts, 0, i, opSet, &blk, rel)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 
@@ -2743,7 +3036,7 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		}
 		if !hadInlineArms {
 			if j >= len(fnMask) || fnStartInStr[j] || !strings.HasPrefix(strings.TrimSpace(fnMask[j]), "|") {
-				return nil, nil, fmt.Errorf("%s: `match nd.opType with` at line +%d has no pattern arms", rel, i+1)
+				return nil, nil, nil, fmt.Errorf("%s: `match nd.opType with` at line +%d has no pattern arms", rel, i+1)
 			}
 			blk.armCol = leadingSpaces(fnMask[j])
 		} else if j < len(fnMask) && !fnStartInStr[j] && (inPat || (strings.HasPrefix(strings.TrimSpace(fnMask[j]), "|") && leadingSpaces(fnMask[j]) >= matchCol)) {
@@ -2760,7 +3053,7 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		var nested []nestedMatch
 		delimDepth := 0
 		if hadInlineArms {
-			delimDepth, _, _ = scanDelimAndTopPipe(restMask, 0)
+			delimDepth, _, _ = scanDelimAndTopPipe(restCode, 0)
 		}
 
 		popNestedForCol := func(col int, startsPipe bool) {
@@ -2803,11 +3096,11 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 			return nil
 		}
 
-		isAllowedLetThrowLine := func(rawStr, maskStr string) bool {
-			if !strings.HasPrefix(maskStr, "let ") || indexOutsideStrings(maskStr, "=>") >= 0 {
+		isAllowedLetThrowLine := func(rawStr, maskStr, codeStr string) bool {
+			if !strings.HasPrefix(codeStr, "let ") || strings.Contains(codeStr, "=>") {
 				return false
 			}
-			_, parts := splitTopLevelPipes(rawStr, maskStr)
+			_, _, parts := splitTopLevelPipes(rawStr, maskStr, codeStr)
 			return len(parts) == 2 && strings.HasPrefix(strings.TrimSpace(parts[1]), "throw ")
 		}
 
@@ -2816,36 +3109,35 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 				if inCatchBody {
 					blk.catchBody = append(blk.catchBody, fnRaw[j])
 				} else if fnCloseStrRune[j] >= 0 {
-					mr := []rune(fnMask[j])
-					if fnCloseStrRune[j]+1 < len(mr) {
-						afterMask := string(mr[fnCloseStrRune[j]+1:])
+					cr := []rune(fnCode[j])
+					if fnCloseStrRune[j]+1 < len(cr) {
+						afterCode := string(cr[fnCloseStrRune[j]+1:])
 						// P1-4: Reject ANY standalone `|` after closing multi-line string quote,
 						// even if `=>` is on a subsequent line!
-						if containsStandalonePipe(afterMask) {
-							return nil, nil, fmt.Errorf("%s: standalone `|` after closing multi-line string quote at line +%d is forbidden: %q",
+						if containsStandalonePipe(afterCode) {
+							return nil, nil, nil, fmt.Errorf("%s: standalone `|` after closing multi-line string quote at line +%d is forbidden: %q",
 								rel, j+1, strings.TrimSpace(fnRaw[j]))
 						}
-						if rawOpenEndedMatchWithRe.MatchString(afterMask) || ifThenMatchWithRe.MatchString(afterMask) {
-							return nil, nil, fmt.Errorf("%s: `match ... with` after closing multi-line string quote at line +%d is forbidden: %q",
+						if rawOpenEndedMatchWithRe.MatchString(afterCode) || ifThenMatchWithRe.MatchString(afterCode) {
+							return nil, nil, nil, fmt.Errorf("%s: `match ... with` after closing multi-line string quote at line +%d is forbidden: %q",
 								rel, j+1, strings.TrimSpace(fnRaw[j]))
 						}
 						var minD int
-						delimDepth, minD, _ = scanDelimAndTopPipe(afterMask, delimDepth)
+						delimDepth, minD, _ = scanDelimAndTopPipe(afterCode, delimDepth)
 						popNestedForDepth(minD)
 					}
 				}
 				continue
 			}
-			maskTrim := strings.TrimSpace(fnMask[j])
+			rawTrim, maskTrim, codeTrim := trimSpaceAligned(fnRaw[j], fnMask[j], fnCode[j])
 			if maskTrim == "" {
 				continue
 			}
-			rawTrim := strings.TrimSpace(fnRaw[j])
 			col := leadingSpaces(fnMask[j])
 			prevDepth := delimDepth
 			var minDepth int
 			var hasTopPipe bool
-			delimDepth, minDepth, hasTopPipe = scanDelimAndTopPipe(fnMask[j], delimDepth)
+			delimDepth, minDepth, hasTopPipe = scanDelimAndTopPipe(fnCode[j], delimDepth)
 			// Pop any parenthesized/bracketed nested match whose enclosing delimiter already closed
 			// before this line began.
 			popNestedForDepth(prevDepth)
@@ -2857,11 +3149,11 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 				// col < armCol without ending the enclosing match. Do not break early, and reject
 				// any top-level `|` appearing after the closing delimiter on this line.
 				if hasTopPipe {
-					return nil, nil, fmt.Errorf("%s: standalone `|` after closing delimiter at line +%d (col %d < armCol %d) is forbidden: %q",
+					return nil, nil, nil, fmt.Errorf("%s: standalone `|` after closing delimiter at line +%d (col %d < armCol %d) is forbidden: %q",
 						rel, j+1, col, armCol, rawTrim)
 				}
-				if rawOpenEndedMatchWithRe.MatchString(maskTrim) || ifThenMatchWithRe.MatchString(maskTrim) {
-					return nil, nil, fmt.Errorf("%s: `match ... with` at under-indented line +%d (col %d < armCol %d) is forbidden: %q",
+				if rawOpenEndedMatchWithRe.MatchString(codeTrim) || ifThenMatchWithRe.MatchString(codeTrim) {
+					return nil, nil, nil, fmt.Errorf("%s: `match ... with` at under-indented line +%d (col %d < armCol %d) is forbidden: %q",
 						rel, j+1, col, armCol, rawTrim)
 				}
 				popNestedForDepth(minDepth)
@@ -2872,12 +3164,12 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 			}
 
 			// v11 P0-3a: Forbid `if ... then ... match ... with` anywhere inside primary match.
-			if ifThenMatchWithRe.MatchString(maskTrim) {
-				return nil, nil, fmt.Errorf("%s: forbidden `if ... then ... match ... with` inside primary match at line +%d: %q",
+			if ifThenMatchWithRe.MatchString(codeTrim) {
+				return nil, nil, nil, fmt.Errorf("%s: forbidden `if ... then ... match ... with` inside primary match at line +%d: %q",
 					rel, j+1, rawTrim)
 			}
 
-			startsPipe := strings.HasPrefix(maskTrim, "|") && !strings.HasPrefix(maskTrim, "|>") && !strings.HasPrefix(maskTrim, "||")
+			startsPipe := strings.HasPrefix(codeTrim, "|") && !strings.HasPrefix(codeTrim, "|>") && !strings.HasPrefix(codeTrim, "||")
 			if !inPat {
 				popNestedForCol(col, startsPipe)
 			}
@@ -2893,46 +3185,46 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 					// P1-2 (v5): Catch closing a parenthesized nested match followed by a top-level `|`
 					// even when the line re-opens a delimiter (`| false => pure ()) | "SneakyOp" => (`).
 					if (minDepth < topOpenDepth || topOpenDepth > 0) && hasTopPipe {
-						return nil, nil, fmt.Errorf("%s: standalone `|` after closing delimiter on nested arm line +%d is forbidden: %q",
+						return nil, nil, nil, fmt.Errorf("%s: standalone `|` after closing delimiter on nested arm line +%d is forbidden: %q",
 							rel, j+1, rawTrim)
 					}
 					// v11 P0-3d: Forbid `else` at enclosing depth on any nested `|` arm line so a nested
 					// arm cannot close an inner match and open an `else do` block.
-					if hasWordAtDepth(fnMask[j], prevDepth, topOpenDepth, elseWordRe) {
-						return nil, nil, fmt.Errorf("%s: forbidden `else` on nested match arm line +%d: %q",
+					if hasWordAtDepth(fnCode[j], prevDepth, topOpenDepth, elseWordRe) {
+						return nil, nil, nil, fmt.Errorf("%s: forbidden `else` on nested match arm line +%d: %q",
 							rel, j+1, rawTrim)
 					}
-					afterPipe := strings.TrimSpace(maskTrim[1:])
-					isLetThrow := strings.HasPrefix(afterPipe, "throw ") && indexOutsideStrings(maskTrim, "=>") < 0
+					afterPipe := strings.TrimSpace(codeTrim[1:])
+					isLetThrow := strings.HasPrefix(afterPipe, "throw ") && !strings.Contains(codeTrim, "=>")
 					if top.armCol >= 0 && col > top.armCol {
 						if isLetThrow {
 							popNestedForDepth(minDepth)
 							continue
 						}
-						return nil, nil, fmt.Errorf("%s: over-indented `|` arm at line +%d (col %d > nested armCol %d) outside any nested `match ... with`: %q",
+						return nil, nil, nil, fmt.Errorf("%s: over-indented `|` arm at line +%d (col %d > nested armCol %d) outside any nested `match ... with`: %q",
 							rel, j+1, col, top.armCol, rawTrim)
 					}
 					// v11 P0-3e: Reject string-literal `|` arms inside unaudited nested matches.
 					if !isLetThrow && nestedStringPatRe.MatchString(maskTrim) && !top.allowStringArms {
-						return nil, nil, fmt.Errorf("%s: string-literal `|` arm inside unaudited nested match at line +%d is forbidden: %q",
+						return nil, nil, nil, fmt.Errorf("%s: string-literal `|` arm inside unaudited nested match at line +%d is forbidden: %q",
 							rel, j+1, rawTrim)
 					}
 					if nested[len(nested)-1].armCol < 0 {
 						nested[len(nested)-1].armCol = col
 					}
 					popNestedForDepth(minDepth)
-					if rawOpenEndedMatchWithRe.MatchString(maskTrim) {
-						return nil, nil, fmt.Errorf("%s: open-ended `match ... with` on nested arm line +%d is forbidden: %q",
+					if rawOpenEndedMatchWithRe.MatchString(codeTrim) {
+						return nil, nil, nil, fmt.Errorf("%s: open-ended `match ... with` on nested arm line +%d is forbidden: %q",
 							rel, j+1, rawTrim)
 					}
 					continue
 				}
-				afterPipe := strings.TrimSpace(maskTrim[1:])
-				if strings.HasPrefix(afterPipe, "throw ") && indexOutsideStrings(maskTrim, "=>") < 0 {
+				afterPipe := strings.TrimSpace(codeTrim[1:])
+				if strings.HasPrefix(afterPipe, "throw ") && !strings.Contains(codeTrim, "=>") {
 					popNestedForDepth(minDepth)
 					continue
 				}
-				return nil, nil, fmt.Errorf("%s: misaligned or over-indented `|` arm at line +%d (col %d > armCol %d) outside any nested `match ... with`: %q",
+				return nil, nil, nil, fmt.Errorf("%s: misaligned or over-indented `|` arm at line +%d (col %d > armCol %d) outside any nested `match ... with`: %q",
 					rel, j+1, col, armCol, rawTrim)
 			}
 
@@ -2947,20 +3239,24 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 			}
 
 			if inPat {
-				arrow := indexOutsideStrings(maskTrim, "=>")
+				arrow := strings.Index(codeTrim, "=>")
 				if arrow >= 0 {
-					patRaw := sliceByRuneRange(rawTrim, 0, arrow, maskTrim)
-					patMask := maskTrim[:arrow]
-					qops, isCatch, err := extractStrictPatternOps(patRaw, patMask, patOps == 0, rel, j+1)
+					patRaw := sliceByRuneRange(rawTrim, 0, arrow, codeTrim)
+					patMask := sliceByRuneRange(maskTrim, 0, arrow, codeTrim)
+					patCode := codeTrim[:arrow]
+					qops, isCatch, err := extractStrictPatternOps(patRaw, patMask, patCode, patOps == 0, rel, j+1)
 					if err != nil {
-						return nil, nil, err
+						return nil, nil, nil, err
 					}
 					for _, op := range qops {
 						opSet[op] = true
 						patOps++
 					}
-					afterArrowMask := strings.TrimSpace(maskTrim[arrow+2:])
-					afterArrowRaw := strings.TrimSpace(sliceByRuneRange(rawTrim, arrow+2, len(maskTrim), maskTrim))
+					afterArrowRaw, afterArrowMask, afterArrowCode := trimSpaceAligned(
+						sliceByRuneRange(rawTrim, arrow+2, len(codeTrim), codeTrim),
+						sliceByRuneRange(maskTrim, arrow+2, len(codeTrim), codeTrim),
+						codeTrim[arrow+2:],
+					)
 					inPat = false
 					if isCatch {
 						blk.hasCatch = true
@@ -2973,15 +3269,15 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 						// v11 P0-3a: On a primary arm header line, FORBID `match ... with` on the
 						// same line after `=>` (eliminating `| "Conv" => if false then match () with`
 						// and all primary-arm-line nested-stack desyncs).
-						if anyMatchWithRe.MatchString(afterArrowMask) {
-							return nil, nil, fmt.Errorf("%s: `match ... with` on primary arm header line +%d after `=>` is forbidden: %q",
+						if anyMatchWithRe.MatchString(afterArrowCode) {
+							return nil, nil, nil, fmt.Errorf("%s: `match ... with` on primary arm header line +%d after `=>` is forbidden: %q",
 								rel, j+1, rawTrim)
 						}
-						rawParts, maskParts := splitTopLevelPipes(afterArrowRaw, afterArrowMask)
+						rawParts, maskParts, codeParts := splitTopLevelPipes(afterArrowRaw, afterArrowMask, afterArrowCode)
 						if len(maskParts) > 1 {
-							openP, openOps, err := parseInlineMatchArms(rawParts, maskParts, 1, j, opSet, &blk, rel)
+							openP, openOps, err := parseInlineMatchArms(rawParts, maskParts, codeParts, 1, j, opSet, &blk, rel)
 							if err != nil {
-								return nil, nil, err
+								return nil, nil, nil, err
 							}
 							if openP {
 								inPat = true
@@ -2994,9 +3290,9 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 						}
 					}
 				} else {
-					qops, _, err := extractStrictPatternOps(rawTrim, maskTrim, false, rel, j+1)
+					qops, _, err := extractStrictPatternOps(rawTrim, maskTrim, codeTrim, false, rel, j+1)
 					if err != nil {
-						return nil, nil, err
+						return nil, nil, nil, err
 					}
 					for _, op := range qops {
 						opSet[op] = true
@@ -3012,16 +3308,16 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 
 			// P1-1 (v5): Ordinary body line (`!inPat && !startsPipe && !inCatchBody && col >= armCol`).
 			// Reject any top-level standalone `|` UNLESS it is an audited `let ... | throw ...` line.
-			if hasTopPipe && !isAllowedLetThrowLine(rawTrim, maskTrim) {
-				return nil, nil, fmt.Errorf("%s: standalone `|` on body line +%d is forbidden: %q",
+			if hasTopPipe && !isAllowedLetThrowLine(rawTrim, maskTrim, codeTrim) {
+				return nil, nil, nil, fmt.Errorf("%s: standalone `|` on body line +%d is forbidden: %q",
 					rel, j+1, rawTrim)
 			}
 			popNestedForDepth(minDepth)
-			if rawOpenEndedMatchWithRe.MatchString(maskTrim) {
+			if rawOpenEndedMatchWithRe.MatchString(codeTrim) {
 				// v11 P0-3b/c: Only clean canonical open-ended `match ... with` lines strictly
 				// indented past `armCol` may push onto `nested`; all others fail closed.
 				if err := pushNestedMatch(maskTrim, rawTrim, col, j, delimDepth); err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 			}
 		}
@@ -3029,7 +3325,7 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 	}
 
 	if len(blocks) == 0 {
-		return nil, nil, fmt.Errorf("%s: no `match nd.opType with` dispatch found in decodeOnnxToHighGraph", rel)
+		return nil, nil, nil, fmt.Errorf("%s: no `match nd.opType with` dispatch found in decodeOnnxToHighGraph", rel)
 	}
 
 	primary := blocks[0]
@@ -3039,10 +3335,10 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		}
 	}
 	if !primary.hasCatch {
-		return nil, nil, fmt.Errorf("%s: primary `match nd.opType with` is missing a fail-closed catch-all arm", rel)
+		return nil, nil, nil, fmt.Errorf("%s: primary `match nd.opType with` is missing a fail-closed catch-all arm", rel)
 	}
 	if err := validateCatchAllBody(primary.catchBody, rel); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	validMatchLines := map[int]bool{primary.lineIdx: true}
@@ -3051,20 +3347,20 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 			continue
 		}
 		if !(b.lineIdx > primary.lineIdx && b.lineIdx < primary.catchStart) {
-			return nil, nil, fmt.Errorf("%s: secondary `match nd.opType with` at line +%d is outside explicit legacy arms of primary match (lines +%d..+%d)",
+			return nil, nil, nil, fmt.Errorf("%s: secondary `match nd.opType with` at line +%d is outside explicit legacy arms of primary match (lines +%d..+%d)",
 				rel, b.lineIdx+1, primary.lineIdx+1, primary.catchStart+1)
 		}
 		validMatchLines[b.lineIdx] = true
 	}
 
 	if err := auditOpTypeUses(fnRaw, fnMask, primary.lineIdx, primary.catchStart, validMatchLines, rel); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Layer A: Strict pre-match & post-catch-all `nd` / `ctx` / `lbl` / `g.nodes` / `g` / `model` / `try-catch` audit inside decodeOnnxToHighGraph.
 	forLoopLine, err := auditPreMatchNodeUses(fnRaw, fnMask, fnStartInStr, primary.lineIdx, primary.catchStart, rel)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// P0-1 + P0-3 + P0-6: Shadowing ban across all of Lower.lean (including post-quote and cross-line binders).
@@ -3073,29 +3369,79 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		forLoopAbs = startLine + forLoopLine
 	}
 	if err := auditLowerShadowing(allRaw, allMask, allStartInStr, allCloseStrRune, startLine, endLine, forLoopAbs, rel); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+
+	// v12 P0-1: Pin exact `import` and `open` statements of Vane/Frontend/Lower.lean.
+	isUnitDecode := decodeFnHeaderUnitRe.MatchString(strings.Join(strings.Fields(allMask[startLine]), " "))
+	allowedLowerImports := map[string]bool{
+		"public import Vane.Frontend.Onnx":        true,
+		"import Vane.Frontend.VerifiedOp":         true,
+		"import Vane.Backend.LayoutSelect":        true,
+		"import Vane.IR.Pipeline":                 true,
+		"public import Vane.Frontend.SafeTensors": true,
+		"public import Vane.Graph":                true,
+	}
+	allowedLowerOpens := map[string]bool{
+		"open Vane.Binary":               true,
+		"open Vane.Float16":              true,
+		"open Vane.TaskStream":           true,
+		"open Vane.Tiling":               true,
+		"open Vane.Quant":                true,
+		"open Vane.Pe":                   true,
+		"open Vane.Lut":                  true,
+		"open Vane.Pool":                 true,
+		"open Vane.Conv":                 true,
+		"open Vane.View":                 true,
+		"open Vane.Matmul":               true,
+		"open Vane.Graph":                true,
+		"open Vane.Frontend.SafeTensors": true,
+		"open Vane.Frontend.Onnx":        true,
+		"open Vane.Frontend.VerifiedOp":  true,
+		"open Vane.IR":                   true,
+		"open Vane.Ane":                  true,
+		"open Vane.Machine":              true,
+		"open Vane.Backend.LayoutSelect": true,
+		"open Vane.Backend.SyncAndEmit":  true,
+	}
+	var reqLowerImports, reqLowerOpens []string
+	if !isUnitDecode {
+		reqLowerImports = []string{"import Vane.Frontend.VerifiedOp"}
+		reqLowerOpens = []string{"open Vane.Frontend.VerifiedOp"}
+	}
+	if err := auditImportsAndOpens(allRaw, allMask, allCode, allStartInStr, allowedLowerImports, allowedLowerOpens, reqLowerImports, reqLowerOpens, rel); err != nil {
+		return nil, nil, nil, err
 	}
 
 	// Layer B: Whole-file `Lower.lean` audit outside decodeOnnxToHighGraph (opType + OnnxNode destructuring).
-	outsideOps, err = auditLowerOutsideDecode(allRaw, allMask, allStartInStr, startLine, endLine, rel)
+	outsideOps, err = auditLowerOutsideDecode(allRaw, allMask, allCode, allStartInStr, startLine, endLine, rel)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// v10 P0-1: Strict occurrence allowlist across ALL of Lower.lean for verified lowering & entry-point symbols.
 	if err := auditProtectedSymbolOccurrences(allRaw, allMask, allStartInStr, startLine, startLine+primary.lineIdx, rel); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+
+	// v12 P0-4: Record multi-line string literals inside decodeOnnxToHighGraph as fail-closed errors
+	// (reported alongside any extracted unverified op errors in cmdLegacyRatchet).
+	for i, isML := range fnHasMultiLineStr {
+		if isML {
+			extraErrs = append(extraErrs, fmt.Sprintf("%s: multi-line string literal inside decodeOnnxToHighGraph (line +%d) is forbidden", rel, i+1))
+			break
+		}
 	}
 
 	if len(opSet) == 0 {
-		return nil, nil, fmt.Errorf("%s: zero legacy ONNX opTypes extracted from decodeOnnxToHighGraph", rel)
+		return nil, nil, nil, fmt.Errorf("%s: zero legacy ONNX opTypes extracted from decodeOnnxToHighGraph", rel)
 	}
 	ops := make([]string, 0, len(opSet))
 	for op := range opSet {
 		ops = append(ops, op)
 	}
 	sort.Strings(ops)
-	return ops, outsideOps, nil
+	return ops, outsideOps, extraErrs, nil
 }
 
 // extractVerifiedOps extracts the sorted, deduplicated list of ONNX opType strings
@@ -3391,7 +3737,7 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	lowerOps, outsideOps, err := extractLegacyLowerOps(lowerSrc, legacyLowerPath)
+	lowerOps, outsideOps, lowerExtraErrs, err := extractLegacyLowerOps(lowerSrc, legacyLowerPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
 		return 1
@@ -3408,6 +3754,7 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	}
 
 	var errs []string
+	errs = append(errs, lowerExtraErrs...)
 	allowSet := make(map[string]bool, len(allowOps))
 	for _, op := range allowOps {
 		allowSet[op] = true
