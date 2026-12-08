@@ -12,6 +12,8 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -368,6 +370,116 @@ func LoadTileManifest(path string) (*TileManifest, error) {
 	return ParseTileManifest(raw, filepath.Dir(path))
 }
 
+const tileParallelThresholdBytes = 256 * 1024
+
+type extractTileParams struct {
+	fullPlane   int
+	tilePlane   int
+	fullRS      int
+	tileRS      int
+	inY0        int
+	inX0        int
+	inH         int
+	inW         int
+	progInH     int
+	progInW     int
+	activeBytes int
+	padBytes    int
+	leftPad     int
+	txAfterMid  int
+	midCount    int
+	sxStart     int
+	interiorX   bool
+	mode        string
+}
+
+func extractTileChannels(fullInput, dst []byte, p extractTileParams, cStart, cEnd int) {
+	for c := cStart; c < cEnd; c++ {
+		srcPlaneOff := c * p.fullPlane
+		dstPlaneOff := c * p.tilePlane
+		for ty := 0; ty < p.progInH; ty++ {
+			sy := p.inY0 + ty
+			dstRow := dst[dstPlaneOff+ty*p.tileRS : dstPlaneOff+(ty+1)*p.tileRS]
+
+			if sy < 0 || sy >= p.inH {
+				if p.mode == TileBorderZero {
+					clear(dstRow)
+					continue
+				}
+				if sy < 0 {
+					sy = 0
+				} else {
+					sy = p.inH - 1
+				}
+			}
+
+			srcRow := fullInput[srcPlaneOff+sy*p.fullRS : srcPlaneOff+(sy+1)*p.fullRS]
+			if p.interiorX {
+				srcOff := p.inX0 * 2
+				copy(dstRow[:p.activeBytes], srcRow[srcOff:srcOff+p.activeBytes])
+				if p.padBytes > 0 {
+					clear(dstRow[p.activeBytes:])
+				}
+				continue
+			}
+
+			// Left overhang [0, leftPad)
+			if p.leftPad > 0 {
+				if p.mode == TileBorderZero {
+					clear(dstRow[:p.leftPad*2])
+				} else {
+					b0, b1 := srcRow[0], srcRow[1]
+					for tx := 0; tx < p.leftPad; tx++ {
+						dstRow[tx*2] = b0
+						dstRow[tx*2+1] = b1
+					}
+				}
+			}
+
+			// Interior contiguous overlap [leftPad, txAfterMid)
+			if p.midCount > 0 {
+				copy(dstRow[p.leftPad*2:p.txAfterMid*2], srcRow[p.sxStart*2:(p.sxStart+p.midCount)*2])
+			}
+
+			// Right overhang [txAfterMid, prog.InW)
+			if p.txAfterMid < p.progInW {
+				if p.mode == TileBorderZero {
+					clear(dstRow[p.txAfterMid*2 : p.activeBytes])
+				} else {
+					lastOff := (p.inW - 1) * 2
+					b0, b1 := srcRow[lastOff], srcRow[lastOff+1]
+					for tx := p.txAfterMid; tx < p.progInW; tx++ {
+						dstRow[tx*2] = b0
+						dstRow[tx*2+1] = b1
+					}
+				}
+			}
+
+			// Zero 64-byte row-stride padding bytes so stale bytes never leak into ANE.
+			if p.padBytes > 0 {
+				clear(dstRow[p.activeBytes:])
+			}
+		}
+	}
+}
+
+func stitchTileChannels(
+	tileOut, fullOut []byte,
+	tilePlane, fullPlane, tileRS, fullRS int,
+	cropY, outY0, outH, srcXOff, dstXOff, rowCopyBytes int,
+	cStart, cEnd int,
+) {
+	for c := cStart; c < cEnd; c++ {
+		srcPlaneOff := c * tilePlane
+		dstPlaneOff := c * fullPlane
+		for dy := 0; dy < outH; dy++ {
+			srcOff := srcPlaneOff + (cropY+dy)*tileRS + srcXOff
+			dstOff := dstPlaneOff + (outY0+dy)*fullRS + dstXOff
+			copy(fullOut[dstOff:dstOff+rowCopyBytes], tileOut[srcOff:srcOff+rowCopyBytes])
+		}
+	}
+}
+
 // ExtractTileInput extracts one tile's 64-byte row-aligned FP16 input surface from a full-frame
 // [1, C, H, W] FP16 surface into dst, applying borderMode ("zero" or "edge") for halo coordinates
 // extending outside [0, inSpec.H) x [0, inSpec.W) and zeroing all 64-byte row-stride padding bytes.
@@ -430,74 +542,56 @@ func ExtractTileInput(
 		txAfterMid = leftPad + midCount
 	}
 
-	for c := 0; c < inSpec.C; c++ {
-		srcPlaneOff := c * fullPlane
-		dstPlaneOff := c * tilePlane
-		for ty := 0; ty < prog.InH; ty++ {
-			sy := tile.InY0 + ty
-			dstRow := dst[dstPlaneOff+ty*tileRS : dstPlaneOff+(ty+1)*tileRS]
+	params := extractTileParams{
+		fullPlane:   fullPlane,
+		tilePlane:   tilePlane,
+		fullRS:      fullRS,
+		tileRS:      tileRS,
+		inY0:        tile.InY0,
+		inX0:        tile.InX0,
+		inH:         inSpec.H,
+		inW:         inSpec.W,
+		progInH:     prog.InH,
+		progInW:     prog.InW,
+		activeBytes: activeBytes,
+		padBytes:    padBytes,
+		leftPad:     leftPad,
+		txAfterMid:  txAfterMid,
+		midCount:    midCount,
+		sxStart:     sxStart,
+		interiorX:   interiorX,
+		mode:        mode,
+	}
 
-			if sy < 0 || sy >= inSpec.H {
-				if mode == TileBorderZero {
-					clear(dstRow)
-					continue
+	if inSpec.C >= 2 && tileBytes >= tileParallelThresholdBytes && !slicesOverlap(fullInput, dst) {
+		if workers := min(runtime.GOMAXPROCS(0), inSpec.C, maxParallelWorkers); workers > 1 {
+			base := inSpec.C / workers
+			rem := inSpec.C % workers
+			firstEnd := base
+			if rem > 0 {
+				firstEnd++
+			}
+			var wg sync.WaitGroup
+			wg.Add(workers - 1)
+			cStart := firstEnd
+			for w := 1; w < workers; w++ {
+				cEnd := cStart + base
+				if w < rem {
+					cEnd++
 				}
-				if sy < 0 {
-					sy = 0
-				} else {
-					sy = inSpec.H - 1
-				}
+				go func(s, e int) {
+					defer wg.Done()
+					extractTileChannels(fullInput, dst, params, s, e)
+				}(cStart, cEnd)
+				cStart = cEnd
 			}
-
-			srcRow := fullInput[srcPlaneOff+sy*fullRS : srcPlaneOff+(sy+1)*fullRS]
-			if interiorX {
-				srcOff := tile.InX0 * 2
-				copy(dstRow[:activeBytes], srcRow[srcOff:srcOff+activeBytes])
-				if padBytes > 0 {
-					clear(dstRow[activeBytes:])
-				}
-				continue
-			}
-
-			// Left overhang [0, leftPad)
-			if leftPad > 0 {
-				if mode == TileBorderZero {
-					clear(dstRow[:leftPad*2])
-				} else {
-					b0, b1 := srcRow[0], srcRow[1]
-					for tx := 0; tx < leftPad; tx++ {
-						dstRow[tx*2] = b0
-						dstRow[tx*2+1] = b1
-					}
-				}
-			}
-
-			// Interior contiguous overlap [leftPad, txAfterMid)
-			if midCount > 0 {
-				copy(dstRow[leftPad*2:txAfterMid*2], srcRow[sxStart*2:(sxStart+midCount)*2])
-			}
-
-			// Right overhang [txAfterMid, prog.InW)
-			if txAfterMid < prog.InW {
-				if mode == TileBorderZero {
-					clear(dstRow[txAfterMid*2 : activeBytes])
-				} else {
-					lastOff := (inSpec.W - 1) * 2
-					b0, b1 := srcRow[lastOff], srcRow[lastOff+1]
-					for tx := txAfterMid; tx < prog.InW; tx++ {
-						dstRow[tx*2] = b0
-						dstRow[tx*2+1] = b1
-					}
-				}
-			}
-
-			// Zero 64-byte row-stride padding bytes so stale bytes never leak into ANE.
-			if padBytes > 0 {
-				clear(dstRow[activeBytes:])
-			}
+			extractTileChannels(fullInput, dst, params, 0, firstEnd)
+			wg.Wait()
+			return nil
 		}
 	}
 
+	extractTileChannels(fullInput, dst, params, 0, inSpec.C)
 	return nil
 }
 
@@ -540,16 +634,37 @@ func StitchTileOutput(
 	rowCopyBytes := tile.OutW * 2
 	srcXOff := tile.CropX * 2
 	dstXOff := tile.OutX0 * 2
+	workBytes := rowCopyBytes * tile.OutH * outSpec.C
 
-	for c := 0; c < outSpec.C; c++ {
-		srcPlaneOff := c * tilePlane
-		dstPlaneOff := c * fullPlane
-		for dy := 0; dy < tile.OutH; dy++ {
-			srcOff := srcPlaneOff + (tile.CropY+dy)*tileRS + srcXOff
-			dstOff := dstPlaneOff + (tile.OutY0+dy)*fullRS + dstXOff
-			copy(fullOut[dstOff:dstOff+rowCopyBytes], tileOut[srcOff:srcOff+rowCopyBytes])
+	if outSpec.C >= 2 && workBytes >= tileParallelThresholdBytes && !slicesOverlap(tileOut, fullOut) {
+		if workers := min(runtime.GOMAXPROCS(0), outSpec.C, maxParallelWorkers); workers > 1 {
+			base := outSpec.C / workers
+			rem := outSpec.C % workers
+			firstEnd := base
+			if rem > 0 {
+				firstEnd++
+			}
+			var wg sync.WaitGroup
+			wg.Add(workers - 1)
+			cStart := firstEnd
+			for w := 1; w < workers; w++ {
+				cEnd := cStart + base
+				if w < rem {
+					cEnd++
+				}
+				go func(s, e int) {
+					defer wg.Done()
+					stitchTileChannels(tileOut, fullOut, tilePlane, fullPlane, tileRS, fullRS, tile.CropY, tile.OutY0, tile.OutH, srcXOff, dstXOff, rowCopyBytes, s, e)
+				}(cStart, cEnd)
+				cStart = cEnd
+			}
+			stitchTileChannels(tileOut, fullOut, tilePlane, fullPlane, tileRS, fullRS, tile.CropY, tile.OutY0, tile.OutH, srcXOff, dstXOff, rowCopyBytes, 0, firstEnd)
+			wg.Wait()
+			return nil
 		}
 	}
+
+	stitchTileChannels(tileOut, fullOut, tilePlane, fullPlane, tileRS, fullRS, tile.CropY, tile.OutY0, tile.OutH, srcXOff, dstXOff, rowCopyBytes, 0, outSpec.C)
 	return nil
 }
 
@@ -818,6 +933,20 @@ func ExecuteTiled(
 		tileLatencies[ti] = make([]float64, 0, runs)
 	}
 
+	// Pre-allocate one reusable full-frame output buffer before the run loop so
+	// large outputs avoid per-run heap allocations and OS page faults inside the
+	// timed run window.
+	//
+	// Padding invariant: ValidateTileManifest enforces that manifest.Tiles form an
+	// exact non-overlapping partition of [0, Output.H) x [0, Output.W), so every
+	// active pixel byte is overwritten on every run by StitchTileOutput. When the
+	// output width is not 64B-aligned (fullRS > Output.W*2), row-stride padding
+	// tail bytes are zero-initialized once here and never written by
+	// StitchTileOutput, so they remain deterministically zero across all runs.
+	// First-run snapshots (firstOutput / firstAltOutput) are copied into freshly
+	// allocated slices so they never alias runOut on subsequent runs or in the
+	// returned slice.
+	runOut := make([]byte, fullOutBytes)
 	var firstOutput []byte
 	var firstAltOutput []byte
 
@@ -828,7 +957,6 @@ func ExecuteTiled(
 			curInput = resolvedAltInput
 		}
 
-		runOut := make([]byte, fullOutBytes)
 		runT0 := time.Now()
 		for ti, tile := range manifest.Tiles {
 			prog := &programs[tileProgIdx[ti]]
@@ -870,7 +998,8 @@ func ExecuteTiled(
 
 		if isAlt {
 			if firstAltOutput == nil {
-				firstAltOutput = runOut
+				firstAltOutput = make([]byte, fullOutBytes)
+				parallelCopy(firstAltOutput, runOut)
 			} else if !bytes.Equal(runOut, firstAltOutput) {
 				s1 := sha256.Sum256(firstAltOutput)
 				s2 := sha256.Sum256(runOut)
@@ -879,7 +1008,8 @@ func ExecuteTiled(
 			}
 		} else {
 			if firstOutput == nil {
-				firstOutput = runOut
+				firstOutput = make([]byte, fullOutBytes)
+				parallelCopy(firstOutput, runOut)
 			} else if !bytes.Equal(runOut, firstOutput) {
 				s1 := sha256.Sum256(firstOutput)
 				s2 := sha256.Sum256(runOut)
