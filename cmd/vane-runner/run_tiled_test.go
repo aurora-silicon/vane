@@ -373,3 +373,139 @@ func TestRunTiledCLISkipUsageAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestRunTiledCLIPipelineCopyInPlaceJSONAndHelp(t *testing.T) {
+	manifestPath, inPath, altInPath, expPath, wantOut := buildTestTiledFixture(t)
+	tmp := t.TempDir()
+	outPath := filepath.Join(tmp, "out_pipe.bin")
+	jsonPath := filepath.Join(tmp, "report_pipe.json")
+
+	// 1. Subcommand --help mentions --pipeline
+	var stdout, stderr bytes.Buffer
+	_ = runCLI([]string{"run-tiled", "--help"}, ane.NewMockTransport(nil, nil), &stdout, &stderr)
+	if !strings.Contains(stderr.String(), "-pipeline") {
+		t.Fatalf("run-tiled --help missing -pipeline flag:\n%s", stderr.String())
+	}
+
+	// 2. Default (non-pipelined) omits "pipeline" from JSON and "pipeline=" from human output
+	trDef := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, makeTiledScaleBiasFn())
+	stdout.Reset()
+	stderr.Reset()
+	rc := runCLI([]string{
+		"run-tiled",
+		"--manifest", manifestPath,
+		"--input", inPath,
+		"--json",
+	}, trDef, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("default run-tiled failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	if strings.Contains(stdout.String(), `"pipeline"`) {
+		t.Fatalf("default JSON should omit pipeline field:\n%s", stdout.String())
+	}
+	if trDef.loadCount != 1 {
+		t.Fatalf("default loadCount=%d, want 1", trDef.loadCount)
+	}
+	trDefHuman := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, makeTiledScaleBiasFn())
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{
+		"run-tiled",
+		"--manifest", manifestPath,
+		"--input", inPath,
+	}, trDefHuman, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("default human run-tiled failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "pipeline=") {
+		t.Fatalf("default human output should omit pipeline=:\n%s", stdout.String())
+	}
+
+	// 3. --pipeline copy mode with --json, --json-out, --output-out, --expected, --alt-input, --warmup, --runs
+	trPipe := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, makeTiledScaleBiasFn())
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{
+		"run-tiled",
+		"--manifest", manifestPath,
+		"--input", inPath,
+		"--alt-input", altInPath,
+		"--output-out", outPath,
+		"--expected", expPath,
+		"--warmup", "1",
+		"--runs", "4",
+		"--max-ulp", "0",
+		"--pipeline",
+		"--json",
+		"--json-out", jsonPath,
+	}, trPipe, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-tiled --pipeline failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"pipeline": true`) {
+		t.Fatalf("pipelined JSON missing \"pipeline\": true:\n%s", stdout.String())
+	}
+	var rep ane.TiledReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("parse pipelined JSON: %v", err)
+	}
+	if !rep.Pipeline || rep.Mode != "copy" || rep.ProgramCount != 1 || rep.TileCount != 4 ||
+		rep.Warmup != 1 || rep.Runs != 4 || !rep.Repeatable ||
+		rep.Comparison == nil || !rep.Comparison.Passed ||
+		rep.AltOutputSHA256 == "" || rep.AltOutputSHA256 == rep.OutputSHA256 {
+		t.Fatalf("unexpected pipelined report: %+v", rep)
+	}
+	// Shared program across 4 tiles loads 2 double-buffered slots.
+	if trPipe.loadCount != 2 || trPipe.execCount != 20 || len(trPipe.openFDs) != 0 || trPipe.activeMmaps != 0 {
+		t.Fatalf("unexpected pipelined transport stats: load=%d exec=%d openFDs=%d mmaps=%d",
+			trPipe.loadCount, trPipe.execCount, len(trPipe.openFDs), trPipe.activeMmaps)
+	}
+	gotOut, err := os.ReadFile(outPath)
+	if err != nil || !bytes.Equal(gotOut, wantOut) {
+		t.Fatalf("pipelined --output-out mismatch err=%v", err)
+	}
+	jsonFileBytes, err := os.ReadFile(jsonPath)
+	if err != nil || !strings.Contains(string(jsonFileBytes), `"pipeline": true`) {
+		t.Fatalf("pipelined --json-out mismatch err=%v content=%s", err, string(jsonFileBytes))
+	}
+
+	// 4. --pipeline --in-place human summary prints pipeline=true
+	trIP := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, makeTiledScaleBiasFn())
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{
+		"run-tiled",
+		"--manifest", manifestPath,
+		"--input", inPath,
+		"--expected", expPath,
+		"--in-place",
+		"--pipeline",
+		"--runs", "2",
+		"--warmup", "1",
+	}, trIP, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-tiled --pipeline --in-place failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	text := stdout.String()
+	for _, sub := range []string{
+		"mode=in-place", "border=edge", "programs=1", "tiles=4", "pipeline=true", "warmup=1",
+		"tile[0] (tl)", "tile[1] (tr)", "tile[2] (bl)", "tile[3] (br)",
+		"reference: passed=true",
+	} {
+		if !strings.Contains(text, sub) {
+			t.Fatalf("pipelined human stdout missing %q:\n%s", sub, text)
+		}
+	}
+	if trIP.loadCount != 2 || len(trIP.openFDs) != 0 || trIP.activeMmaps != 0 {
+		t.Fatalf("pipelined --in-place stats/leak: load=%d openFDs=%d mmaps=%d",
+			trIP.loadCount, len(trIP.openFDs), trIP.activeMmaps)
+	}
+}

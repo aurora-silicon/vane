@@ -23,6 +23,7 @@ func cmdRunTiled(args []string, tr ane.Transport, stdout, stderr io.Writer) int 
 	runs := fs.Int("runs", 1, "Number of consecutive timed runs for repeatability verification")
 	warmup := fs.Int("warmup", 0, "Number of unmeasured warmup runs before timed --runs (checked for determinism)")
 	inPlace := fs.Bool("in-place", false, "Use mmap in-place execution mode (requires 16 KiB pages)")
+	pipeline := fs.Bool("pipeline", false, "Overlap CPU tile extract/stitch with ANE execution via double-buffered program slots (when >= 2 tiles)")
 	atol := fs.Float64("atol", 1e-3, "Absolute tolerance for reference comparison")
 	rtol := fs.Float64("rtol", 1e-3, "Relative tolerance for reference comparison")
 	maxULPVal := fs.Int("max-ulp", -1, "Maximum allowed fp16 ULP error (negative disables)")
@@ -94,6 +95,7 @@ func cmdRunTiled(args []string, tr ane.Transport, stdout, stderr io.Writer) int 
 		Runs:     *runs,
 		Warmup:   *warmup,
 		InPlace:  *inPlace,
+		Pipeline: *pipeline,
 		AltInput: altInputBytes,
 		Expected: expectedBytes,
 		Atol:     *atol,
@@ -147,6 +149,9 @@ func cmdRunTiled(args []string, tr ane.Transport, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d mode=%s border=%s programs=%d tiles=%d runs=%d",
 			report.Device, report.ABIVersion, report.ChipFamily, report.Mode, report.BorderMode,
 			report.ProgramCount, report.TileCount, report.Runs)
+		if report.Pipeline {
+			fmt.Fprintf(stdout, " pipeline=true")
+		}
 		if report.Warmup > 0 {
 			fmt.Fprintf(stdout, " warmup=%d", report.Warmup)
 		}
