@@ -51,11 +51,7 @@ open Vane.Proofs.ProofHelpers
 -- ============================================================================
 
 private theorem microOp_phase_lt_4 (m : MicroOp) : m.phase < 4 := by
-  cases m
-  · exact Nat.zero_lt_succ 3
-  · exact Nat.succ_lt_succ (Nat.zero_lt_succ 2)
-  · exact Nat.succ_lt_succ (Nat.succ_lt_succ (Nat.zero_lt_succ 1))
-  · exact Nat.lt_succ_self 3
+  cases m <;> first | exact Nat.zero_lt_succ 3 | exact Nat.succ_lt_succ (Nat.zero_lt_succ 2) | exact Nat.succ_lt_succ (Nat.succ_lt_succ (Nat.zero_lt_succ 1)) | exact Nat.lt_succ_self 3
 
 private theorem microOp_seqIdx_div4 (m : MicroOp) : m.seqIdx / 4 = m.task := by
   rw [MicroOp.seqIdx, Nat.mul_comm 4]
@@ -82,22 +78,17 @@ private theorem seqTrace_mem_iff (n : Nat) (m : MicroOp) :
     m ∈ seqTrace n ↔ m.task < n := by
   unfold seqTrace
   induction n with
-  | zero => simp [seqTraceAux]
+  | zero => exact ⟨fun h => (by cases h), fun h => absurd h (Nat.not_lt_zero _)⟩
   | succ k ih =>
     simp only [seqTraceAux, List.mem_append, ih, List.mem_cons, List.not_mem_nil, or_false]
     constructor
     · intro h
-      rcases h with hlt | rfl | rfl | rfl | rfl
-      · exact Nat.lt_succ_of_lt hlt
-      · exact Nat.lt_succ_self k
-      · exact Nat.lt_succ_self k
-      · exact Nat.lt_succ_self k
-      · exact Nat.lt_succ_self k
+      rcases h with hlt | rfl | rfl | rfl | rfl <;> first | exact Nat.lt_succ_of_lt hlt | exact Nat.lt_succ_self k
     · intro hlt
       rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hlt) with hk | hEq
       · exact Or.inl hk
-      · right
-        cases m <;> simp only [MicroOp.task] at hEq <;> subst hEq <;> simp
+      · right; cases m <;> cases hEq <;>
+          first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr (Or.inl rfl)) | exact Or.inr (Or.inr (Or.inr rfl))
 
 private theorem seqTrace_length (n : Nat) : (seqTrace n).length = 4 * n := by
   unfold seqTrace
@@ -107,6 +98,19 @@ private theorem seqTrace_length (n : Nat) : (seqTrace n).length = 4 * n := by
     simp only [seqTraceAux, List.length_append, ih, List.length_cons, List.length_nil]
     rw [Nat.mul_succ]
 
+private theorem pairwise_4_lt {a b c d : MicroOp}
+    (h1 : a.seqIdx < b.seqIdx) (h2 : b.seqIdx < c.seqIdx) (h3 : c.seqIdx < d.seqIdx) :
+    [a, b, c, d].Pairwise (fun x y => x.seqIdx < y.seqIdx) :=
+  List.Pairwise.cons
+    (fun _ h => (List.mem_cons.mp h).elim (· ▸ h1) fun h =>
+      (List.mem_cons.mp h).elim (· ▸ Nat.lt_trans h1 h2) fun h =>
+        (List.mem_singleton.mp h) ▸ Nat.lt_trans h1 (Nat.lt_trans h2 h3))
+    (List.Pairwise.cons
+      (fun _ h => (List.mem_cons.mp h).elim (· ▸ h2) fun h =>
+        (List.mem_singleton.mp h) ▸ Nat.lt_trans h2 h3)
+      (List.Pairwise.cons (fun _ h => (List.mem_singleton.mp h) ▸ h3)
+        (List.Pairwise.cons (fun _ h => by cases h) List.Pairwise.nil)))
+
 private theorem seqTrace_pairwise_lt (n : Nat) :
     (seqTrace n).Pairwise (fun a b => a.seqIdx < b.seqIdx) := by
   unfold seqTrace
@@ -115,30 +119,17 @@ private theorem seqTrace_pairwise_lt (n : Nat) :
   | succ k ih =>
     unfold seqTraceAux
     rw [List.pairwise_append]
-    refine ⟨ih, ?_, ?_⟩
-    · refine List.Pairwise.cons ?_ (List.Pairwise.cons ?_ (List.Pairwise.cons ?_
-        (List.Pairwise.cons (fun _ h => nomatch h) List.Pairwise.nil)))
-      · intro b hb; rcases List.mem_cons.mp hb with rfl | hb
-        · exact Nat.add_lt_add_left (Nat.zero_lt_succ 0) _
-        · rcases List.mem_cons.mp hb with rfl | hb
-          · exact Nat.add_lt_add_left (Nat.zero_lt_succ 1) _
-          · rcases List.mem_singleton.mp hb with rfl
-            exact Nat.add_lt_add_left (Nat.zero_lt_succ 2) _
-      · intro b hb; rcases List.mem_cons.mp hb with rfl | hb
-        · exact Nat.add_lt_add_left (Nat.succ_lt_succ (Nat.zero_lt_succ 0)) _
-        · rcases List.mem_singleton.mp hb with rfl
-          exact Nat.add_lt_add_left (Nat.succ_lt_succ (Nat.zero_lt_succ 1)) _
-      · intro b hb; rcases List.mem_singleton.mp hb with rfl
-        exact Nat.add_lt_add_left (Nat.succ_lt_succ (Nat.succ_lt_succ (Nat.zero_lt_succ 0))) _
-    · intro a ha b hb
-      have haLt : a.task < k := (seqTrace_mem_iff k a).mp ha
-      have hbTask : b.task = k := by
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hb
-        rcases hb with rfl | rfl | rfl | rfl <;> rfl
-      have h1 : a.seqIdx < 4 * k := by
-        rw [MicroOp.seqIdx, Nat.mul_comm 4 a.task, Nat.mul_comm 4 k]
-        exact mul_add_lt_mul haLt (microOp_phase_lt_4 a)
-      exact Nat.lt_of_lt_of_le h1 (by rw [MicroOp.seqIdx, hbTask]; exact Nat.le_add_right _ _)
+    refine ⟨ih, pairwise_4_lt (Nat.add_lt_add_left (Nat.zero_lt_succ 0) _)
+      (Nat.add_lt_add_left (Nat.lt_succ_self 1) _) (Nat.add_lt_add_left (Nat.lt_succ_self 2) _), ?_⟩
+    intro a ha b hb
+    have haLt : a.task < k := (seqTrace_mem_iff k a).mp ha
+    have hbTask : b.task = k := by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hb
+      rcases hb with rfl | rfl | rfl | rfl <;> rfl
+    have h1 : a.seqIdx < 4 * k := by
+      rw [MicroOp.seqIdx, Nat.mul_comm 4 a.task, Nat.mul_comm 4 k]
+      exact mul_add_lt_mul haLt (microOp_phase_lt_4 a)
+    exact Nat.lt_of_lt_of_le h1 (by rw [MicroOp.seqIdx, hbTask]; exact Nat.le_add_right _ _)
 
 -- ============================================================================
 -- 2. Reachable-State Invariants & Monotonicity
@@ -146,12 +137,14 @@ private theorem seqTrace_pairwise_lt (n : Nat) :
 
 private theorem microOpDone_set_self (st : ConcState) (m : MicroOp) :
     microOpDone (setMicroOpDone st m) m = true := by
-  cases m <;> simp [microOpDone, setMicroOpDone]
+  cases m <;> simp only [microOpDone, setMicroOpDone, beq_self_eq_true, ↓reduceIte]
 
 private theorem microOpDone_set_ne (st : ConcState) {m m' : MicroOp} (hne : m' ≠ m) :
     microOpDone (setMicroOpDone st m) m' = microOpDone st m' := by
-  cases m <;> cases m' <;> simp [microOpDone, setMicroOpDone] at hne ⊢ <;>
-    exact fun h => absurd h hne
+  cases m <;> cases m' <;> simp only [microOpDone, setMicroOpDone] <;>
+    first
+    | rfl
+    | exact ite_eq_right (fun h => hne (congrArg _ (beq_iff_eq.mp h)))
 
 private theorem setMicroOpDone_mono (st : ConcState) (m m' : MicroOp)
     (h : microOpDone st m' = true) :
@@ -160,45 +153,24 @@ private theorem setMicroOpDone_mono (st : ConcState) (m m' : MicroOp)
   · subst heq; exact microOpDone_set_self st m'
   · rw [microOpDone_set_ne st heq]; exact h
 
-private theorem setMicroOpDone_rDone_mono (st : ConcState) (m : MicroOp) (t : Nat)
-    (h : st.rDone t = true) : (setMicroOpDone st m).rDone t = true :=
-  setMicroOpDone_mono st m (.r t) h
-
-private theorem setMicroOpDone_cDone_mono (st : ConcState) (m : MicroOp) (t : Nat)
-    (h : st.cDone t = true) : (setMicroOpDone st m).cDone t = true :=
-  setMicroOpDone_mono st m (.c t) h
-
-private theorem setMicroOpDone_s1Done_mono (st : ConcState) (m : MicroOp) (t : Nat)
-    (h : st.s1Done t = true) : (setMicroOpDone st m).s1Done t = true :=
-  setMicroOpDone_mono st m (.s1 t) h
-
-private theorem setMicroOpDone_s2Done_mono (st : ConcState) (m : MicroOp) (t : Nat)
-    (h : st.s2Done t = true) : (setMicroOpDone st m).s2Done t = true :=
-  setMicroOpDone_mono st m (.s2 t) h
+private theorem latestEngDone_mono {fps : Array VerifiedTaskFootprint} {st : ConcState} {m : MicroOp}
+    {eng : Engine} {i : Nat} {op : Nat → MicroOp}
+    (h : match vLatestEngBefore fps eng i with | some j => microOpDone st (op j) = true | none => True) :
+    match vLatestEngBefore fps eng i with | some j => microOpDone (setMicroOpDone st m) (op j) = true | none => True := by
+  cases hlat : vLatestEngBefore fps eng i with
+  | none => trivial
+  | some j => rw [hlat] at h; exact setMicroOpDone_mono st m (op j) h
 
 private theorem src1WaitOk_mono {fps : Array VerifiedTaskFootprint} {st : ConcState} {m : MicroOp} {i : Nat}
-    (h : src1WaitOk fps st i) : src1WaitOk fps (setMicroOpDone st m) i := by
-  refine ⟨fun hw5 j hj heng => setMicroOpDone_rDone_mono st m j (h.1 hw5 j hj heng),
-    fun hw22 => ?_⟩
-  have h2 := h.2 hw22
-  unfold latestPeRDone at h2 ⊢
-  cases hlat : vLatestEngBefore fps .pe i with
-  | none => trivial
-  | some j => rw [hlat] at h2; exact setMicroOpDone_rDone_mono st m j h2
+    (h : src1WaitOk fps st i) : src1WaitOk fps (setMicroOpDone st m) i :=
+  ⟨fun hw5 j hj heng => setMicroOpDone_mono st m (.r j) (h.1 hw5 j hj heng),
+   fun hw22 => latestEngDone_mono (op := MicroOp.r) (h.2 hw22)⟩
 
-private theorem latestNeCDone_mono {fps : Array VerifiedTaskFootprint} {st : ConcState} {m : MicroOp} {i : Nat}
-    (h : latestNeCDone fps st i) : latestNeCDone fps (setMicroOpDone st m) i := by
-  unfold latestNeCDone at h ⊢
-  cases hlat : vLatestEngBefore fps .ne i with
-  | none => trivial
-  | some j => rw [hlat] at h; exact setMicroOpDone_cDone_mono st m j h
-
-private theorem latestPeCDone_mono {fps : Array VerifiedTaskFootprint} {st : ConcState} {m : MicroOp} {i : Nat}
-    (h : latestPeCDone fps st i) : latestPeCDone fps (setMicroOpDone st m) i := by
-  unfold latestPeCDone at h ⊢
-  cases hlat : vLatestEngBefore fps .pe i with
-  | none => trivial
-  | some j => rw [hlat] at h; exact setMicroOpDone_cDone_mono st m j h
+private theorem ite_beq_true_elim {t t0 : Nat} {b : Bool}
+    (h : (if (t == t0) = true then true else b) = true) : t = t0 ∨ b = true := by
+  cases hEq : (t == t0) with
+  | true => exact Or.inl (beq_iff_eq.mp hEq)
+  | false => rw [hEq] at h; exact Or.inr h
 
 /-- Structural invariant preserved by every `ConcStep` from `initConcState`. -/
 private structure ConcInv (fps : Array VerifiedTaskFootprint) (st : ConcState) : Prop where
@@ -206,10 +178,7 @@ private structure ConcInv (fps : Array VerifiedTaskFootprint) (st : ConcState) :
   rImpC : ∀ t, st.rDone t = true → st.cDone t = true
   cImpS1 : ∀ t, st.cDone t = true → st.s1Done t = true
   cImpS2 : ∀ t, st.cDone t = true → st.s2Done t = true
-  neS2ImpS1 : ∀ t, fps[t]!.engine = .ne → st.s2Done t = true → st.s1Done t = true
   s1Wait : ∀ i, st.s1Done i = true → src1WaitOk fps st i
-  s1HoNe : ∀ i, st.s1Done i = true → fps[i]!.sync.src1HandoffNe = true → latestNeCDone fps st i
-  s1HoPe : ∀ i, st.s1Done i = true → fps[i]!.sync.src1HandoffPe = true → latestPeCDone fps st i
   s1Raw : ∀ i, st.s1Done i = true →
     (fps[i]!.sync.hasSrc1Dma = true ∧
      (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
@@ -217,14 +186,12 @@ private structure ConcInv (fps : Array VerifiedTaskFootprint) (st : ConcState) :
      vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! = true) → st.rDone (i - 1) = true
   s1EngNe : ∀ i, st.s1Done i = true → fps[i]!.engine = .ne → latestNeCDone fps st i
   s1EngPe : ∀ i, st.s1Done i = true → fps[i]!.engine = .pe → latestPeCDone fps st i
-  s1Ext : ∀ i, st.s1Done i = true → ∀ p, fps[i]!.extProducerTask = some p → p < i → st.rDone p = true
 
 private theorem concInv_init (fps : Array VerifiedTaskFootprint) : ConcInv fps initConcState :=
   ⟨(fun m hm => by cases m <;> cases hm),
    (fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h),
-   (fun _ _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h),
    (fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h),
-   (fun _ h => by cases h), (fun _ h => by cases h)⟩
+   (fun _ h => by cases h)⟩
 
 private theorem canStartOp_task_lt {fps : Array VerifiedTaskFootprint} {st : ConcState} {m : MicroOp}
     (h : canStartOp fps st m) : m.task < fps.size := by
@@ -244,67 +211,40 @@ private theorem s1_inv_step {fps : Array VerifiedTaskFootprint} {st : ConcState}
   intro i hs1
   cases m with
   | s1 t0 =>
-    simp only [setMicroOpDone, beq_iff_eq] at hs1
-    split at hs1
-    · rename_i heq; subst heq; exact hMono i (hNew i hCan)
-    · exact hMono i (hPrev i hs1)
+    rcases ite_beq_true_elim hs1 with rfl | hs1'
+    · exact hMono i (hNew i hCan)
+    · exact hMono i (hPrev i hs1')
   | s2 _ | c _ | r _ => exact hMono i (hPrev i hs1)
 
 private theorem concInv_step {fps : Array VerifiedTaskFootprint} {st st' : ConcState} {m : MicroOp}
     (hInv : ConcInv fps st) (hStep : ConcStep fps st m st') : ConcInv fps st' := by
   cases hStep with
   | step hCan =>
-    refine ⟨?_, ?_, ?_, ?_, ?_,
+    refine ⟨?_, ?_, ?_, ?_,
       s1_inv_step (fun s i => src1WaitOk fps s i) hCan hInv.s1Wait (fun _ => src1WaitOk_mono) (fun _ h => h.2.2.1),
-      s1_inv_step (fun s i => fps[i]!.sync.src1HandoffNe = true → latestNeCDone fps s i) hCan hInv.s1HoNe
-        (fun _ h hho => latestNeCDone_mono (h hho)) (fun _ h => h.2.2.2.1),
-      s1_inv_step (fun s i => fps[i]!.sync.src1HandoffPe = true → latestPeCDone fps s i) hCan hInv.s1HoPe
-        (fun _ h hho => latestPeCDone_mono (h hho)) (fun _ h => h.2.2.2.2.1),
       s1_inv_step (fun s i => (fps[i]!.sync.hasSrc1Dma = true ∧ (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
           fps[i]!.sync.src1DepDist = 0 ∧ 0 < i ∧ vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! = true) → s.rDone (i - 1) = true)
-        hCan hInv.s1Raw (fun _ h hraw => setMicroOpDone_rDone_mono st m _ (h hraw)) (fun _ h => h.2.2.2.2.2.1),
+        hCan hInv.s1Raw (fun _ h hraw => setMicroOpDone_mono st m (.r _) (h hraw)) (fun _ h => h.2.2.2.2.2.1),
       s1_inv_step (fun s i => fps[i]!.engine = .ne → latestNeCDone fps s i) hCan hInv.s1EngNe
-        (fun _ h hne => latestNeCDone_mono (h hne)) (fun _ h => h.2.2.2.2.2.2.1),
+        (fun _ h hne => latestEngDone_mono (op := MicroOp.c) (h hne)) (fun _ h => h.2.2.2.2.2.2.1),
       s1_inv_step (fun s i => fps[i]!.engine = .pe → latestPeCDone fps s i) hCan hInv.s1EngPe
-        (fun _ h hpe => latestPeCDone_mono (h hpe)) (fun _ h => h.2.2.2.2.2.2.2.1),
-      s1_inv_step (fun s i => ∀ p, fps[i]!.extProducerTask = some p → p < i → s.rDone p = true) hCan hInv.s1Ext
-        (fun _ h p hp hpi => setMicroOpDone_rDone_mono st m _ (h p hp hpi)) (fun _ h => h.2.2.2.2.2.2.2.2)⟩
+        (fun _ h hpe => latestEngDone_mono (op := MicroOp.c) (h hpe)) (fun _ h => h.2.2.2.2.2.2.2.1)⟩
     · intro m' hm'
       by_cases heq : m' = m
       · subst heq; exact canStartOp_task_lt hCan
       · rw [microOpDone_set_ne st heq] at hm'; exact hInv.bound m' hm'
     · intro t hr
       cases m with
-      | r t0 =>
-        simp only [setMicroOpDone, beq_iff_eq] at hr ⊢
-        split at hr
-        · rename_i heq; subst heq; exact hCan.2.2
-        · exact hInv.rImpC t hr
-      | s1 _ | s2 _ | c _ => exact setMicroOpDone_cDone_mono st _ t (hInv.rImpC t hr)
+      | r t0 => rcases ite_beq_true_elim hr with rfl | hr'; exact hCan.2.2; exact hInv.rImpC t hr'
+      | s1 _ | s2 _ | c _ => exact setMicroOpDone_mono st _ (.c t) (hInv.rImpC t hr)
     · intro t hc
       cases m with
-      | c t0 =>
-        simp only [setMicroOpDone, beq_iff_eq] at hc ⊢
-        split at hc
-        · rename_i heq; subst heq; exact hCan.2.2.1
-        · exact hInv.cImpS1 t hc
-      | s1 _ | s2 _ | r _ => exact setMicroOpDone_s1Done_mono st _ t (hInv.cImpS1 t hc)
+      | c t0 => rcases ite_beq_true_elim hc with rfl | hc'; exact hCan.2.2.1; exact hInv.cImpS1 t hc'
+      | s1 _ | s2 _ | r _ => exact setMicroOpDone_mono st _ (.s1 t) (hInv.cImpS1 t hc)
     · intro t hc
       cases m with
-      | c t0 =>
-        simp only [setMicroOpDone, beq_iff_eq] at hc ⊢
-        split at hc
-        · rename_i heq; subst heq; exact hCan.2.2.2.1
-        · exact hInv.cImpS2 t hc
-      | s1 _ | s2 _ | r _ => exact setMicroOpDone_s2Done_mono st _ t (hInv.cImpS2 t hc)
-    · intro t hNe hs2
-      cases m with
-      | s2 t0 =>
-        simp only [setMicroOpDone, beq_iff_eq] at hs2 ⊢
-        split at hs2
-        · rename_i heq; subst heq; exact hCan.2.2.2.2.2 hNe
-        · exact hInv.neS2ImpS1 t hNe hs2
-      | s1 _ | c _ | r _ => exact setMicroOpDone_s1Done_mono st _ t (hInv.neS2ImpS1 t hNe hs2)
+      | c t0 => rcases ite_beq_true_elim hc with rfl | hc'; exact hCan.2.2.2.1; exact hInv.cImpS2 t hc'
+      | s1 _ | s2 _ | r _ => exact setMicroOpDone_mono st _ (.s2 t) (hInv.cImpS2 t hc)
 
 private theorem concInv_trace {fps : Array VerifiedTaskFootprint} {st0 st1 : ConcState} {tr : List MicroOp}
     (hInv : ConcInv fps st0) (hTr : ConcTrace fps st0 tr st1) : ConcInv fps st1 := by
@@ -344,7 +284,7 @@ private theorem concTrace_nodup_and_mem {fps : Array VerifiedTaskFootprint}
       · intro m hm
         rcases List.mem_cons.mp hm with rfl | hm'
         · exact ⟨hNotDone0, concTrace_done_mono hRest hDoneB⟩
-        · have ⟨hF, hT⟩ := hMem m hm'
+        · obtain ⟨hF, hT⟩ := hMem m hm'
           rw [microOpDone_set_ne stA (fun hEq => hNotMemRest (by rw [← hEq]; exact hm'))] at hF
           exact ⟨hF, hT⟩
       · intro m hm
@@ -366,22 +306,24 @@ private theorem optNat_beq_eq {o1 o2 : Option Nat} (h : (o1 == o2) = true) : o1 
   | none => first | rfl | cases h
   | some _ => first | cases h | exact congrArg some (beq_iff_eq.mp h)
 
+private theorem not_and_if_false_elim {c1 c2 b : Bool}
+    (h : (if (!(c1 && c2)) = true then false else b) = true) :
+    c1 = true ∧ c2 = true ∧ b = true := by
+  cases c1 with
+  | false => cases h
+  | true => cases c2 with | false => cases h | true => exact ⟨rfl, rfl, h⟩
+
 private theorem stepHB_elim {fps : Array VerifiedTaskFootprint} {j i : Nat}
     (h : stepHB fps j i = true) :
     j < i ∧ i < fps.size ∧
     ((fps[j]!.engine = .ne ∧ fps[i]!.sync.src1WaitNe5 = true) ∨
      (fps[j]!.engine = .pe ∧ vLatestEngBefore fps .pe i = some j ∧ fps[i]!.sync.src1WaitPe22 = true)) := by
-  unfold stepHB at h
-  split at h
-  · cases h
-  · rename_i hc
-    simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not, not_or,
-               Classical.not_not] at hc
-    simp only [Bool.or_eq_true, Bool.and_eq_true] at h
-    refine ⟨hc.1, hc.2, ?_⟩
-    rcases h with ⟨hNe, hw5⟩ | ⟨⟨hPe, hLp⟩, hw22⟩
-    · exact Or.inl ⟨engine_beq_eq hNe, hw5⟩
-    · exact Or.inr ⟨engine_beq_eq hPe, optNat_beq_eq hLp, hw22⟩
+  obtain ⟨hji, hiSz, hBody⟩ := not_and_if_false_elim h
+  simp only [Bool.or_eq_true, Bool.and_eq_true] at hBody
+  refine ⟨of_decide_eq_true hji, of_decide_eq_true hiSz, ?_⟩
+  rcases hBody with ⟨hNe, hw5⟩ | ⟨⟨hPe, hLp⟩, hw22⟩
+  · exact Or.inl ⟨engine_beq_eq hNe, hw5⟩
+  · exact Or.inr ⟨engine_beq_eq hPe, optNat_beq_eq hLp, hw22⟩
 
 private theorem stepHBL_elim {fps : Array VerifiedTaskFootprint} {j i : Nat}
     (h : stepHBL fps j i = true) :
@@ -389,18 +331,13 @@ private theorem stepHBL_elim {fps : Array VerifiedTaskFootprint} {j i : Nat}
     (stepHB fps j i = true ∨
      (fps[i]!.engine = .ne ∧ vLatestEngBefore fps .ne i = some j) ∨
      (fps[i]!.engine = .pe ∧ vLatestEngBefore fps .pe i = some j)) := by
-  unfold stepHBL at h
-  split at h
-  · cases h
-  · rename_i hc
-    simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not, not_or,
-               Classical.not_not] at hc
-    simp only [Bool.or_eq_true, Bool.and_eq_true] at h
-    refine ⟨hc.1, hc.2, ?_⟩
-    rcases h with (hHb | ⟨hNe, hLn⟩) | ⟨hPe, hLp⟩
-    · exact Or.inl hHb
-    · exact Or.inr (Or.inl ⟨engine_beq_eq hNe, optNat_beq_eq hLn⟩)
-    · exact Or.inr (Or.inr ⟨engine_beq_eq hPe, optNat_beq_eq hLp⟩)
+  obtain ⟨hji, hiSz, hBody⟩ := not_and_if_false_elim h
+  simp only [Bool.or_eq_true, Bool.and_eq_true] at hBody
+  refine ⟨of_decide_eq_true hji, of_decide_eq_true hiSz, ?_⟩
+  rcases hBody with (hHb | ⟨hNe, hLn⟩) | ⟨hPe, hLp⟩
+  · exact Or.inl hHb
+  · exact Or.inr (Or.inl ⟨engine_beq_eq hNe, optNat_beq_eq hLn⟩)
+  · exact Or.inr (Or.inr ⟨engine_beq_eq hPe, optNat_beq_eq hLp⟩)
 
 private theorem stepHB_imp_rDone_of_src1WaitOk {fps : Array VerifiedTaskFootprint} {st : ConcState}
     {j i : Nat} (hStep : stepHB fps j i = true) (hWait : src1WaitOk fps st i) :
@@ -471,7 +408,7 @@ private theorem vLatestEngBefore_lt_local (fps : Array VerifiedTaskFootprint) (e
     ∀ n j, vLatestEngBefore fps eng n = some j → j < n := by
   intro n
   induction n with
-  | zero => intro j h; simp [vLatestEngBefore] at h
+  | zero => intro j h; cases h
   | succ m ih =>
     intro j h
     unfold vLatestEngBefore at h
@@ -479,17 +416,18 @@ private theorem vLatestEngBefore_lt_local (fps : Array VerifiedTaskFootprint) (e
     | none => rw [hget] at h; exact Nat.lt_succ_of_lt (ih j h)
     | some fp =>
       rw [hget] at h; dsimp only at h
-      split at h
-      · cases h; exact Nat.lt_succ_self m
-      · exact Nat.lt_succ_of_lt (ih j h)
+      cases hEng : (fp.engine == eng) with
+      | true => rw [hEng] at h; cases h; exact Nat.lt_succ_self m
+      | false => rw [hEng] at h; exact Nat.lt_succ_of_lt (ih j h)
 
 private theorem exists_min_incomplete (P : Nat → Prop) :
     ∀ n, (∃ i < n, ¬ P i) → ∃ i < n, ¬ P i ∧ ∀ j < i, P j := by
   intro n
   induction n with
-  | zero => intro ⟨_, hi, _⟩; exact absurd hi (Nat.not_lt_zero _)
+  | zero => intro h; obtain ⟨_, hi, _⟩ := h; exact absurd hi (Nat.not_lt_zero _)
   | succ m ih =>
-    intro ⟨i, hi, hni⟩
+    intro h
+    obtain ⟨i, hi, hni⟩ := h
     by_cases hprev : ∃ j < m, ¬ P j
     · obtain ⟨j, hjm, hnj, hmin⟩ := ih hprev
       exact ⟨j, Nat.lt_succ_of_lt hjm, hnj, hmin⟩
@@ -500,6 +438,13 @@ private theorem exists_min_incomplete (P : Nat → Prop) :
           (fun hlt => absurd ⟨i, hlt, hni⟩ hprev) id
       subst hiEq
       exact ⟨i, Nat.lt_succ_self i, hni, hall⟩
+
+private theorem latestEng_done_of_prior {fps : Array VerifiedTaskFootprint} {eng : Engine} {i : Nat}
+    {P : Nat → Prop} (hPrior : ∀ j < i, P j) :
+    match vLatestEngBefore fps eng i with | some j => P j | none => True := by
+  cases hlat : vLatestEngBefore fps eng i with
+  | none => trivial
+  | some j => exact hPrior j (vLatestEngBefore_lt_local fps eng i j hlat)
 
 /-- Deadlock freedom: for any task list `fps` with valid forward extended-header producers
     (`ExtProducersValid fps`), every reachable state `st` either has all tasks completed or
@@ -522,37 +467,25 @@ theorem concurrent_deadlock_free
       (fun t => st.s1Done t = true ∧ st.s2Done t = true ∧ st.cDone t = true ∧ st.rDone t = true)
       fps.size hEx
     have hAllNeR : allPriorNeRDone fps st i := fun j hj _ => (hPriorDone j hj).2.2.2
-    have hLatPeR : latestPeRDone fps st i := by
-      unfold latestPeRDone
-      cases hlat : vLatestEngBefore fps .pe i with
-      | none => trivial
-      | some j => exact (hPriorDone j (vLatestEngBefore_lt_local fps .pe i j hlat)).2.2.2
-    have hLatNeC : latestNeCDone fps st i := by
-      unfold latestNeCDone
-      cases hlat : vLatestEngBefore fps .ne i with
-      | none => trivial
-      | some j => exact (hPriorDone j (vLatestEngBefore_lt_local fps .ne i j hlat)).2.2.1
-    have hLatPeC : latestPeCDone fps st i := by
-      unfold latestPeCDone
-      cases hlat : vLatestEngBefore fps .pe i with
-      | none => trivial
-      | some j => exact (hPriorDone j (vLatestEngBefore_lt_local fps .pe i j hlat)).2.2.1
+    have hLatPeR : latestPeRDone fps st i := latestEng_done_of_prior (fun j hj => (hPriorDone j hj).2.2.2)
+    have hLatNeC : latestNeCDone fps st i := latestEng_done_of_prior (fun j hj => (hPriorDone j hj).2.2.1)
+    have hLatPeC : latestPeCDone fps st i := latestEng_done_of_prior (fun j hj => (hPriorDone j hj).2.2.1)
     have hW1 : src1WaitOk fps st i := ⟨fun _ => hAllNeR, fun _ => hLatPeR⟩
     have hW2 : src2WaitOk fps st i := ⟨fun _ => hAllNeR, fun _ => hLatPeR⟩
     cases hs1 : st.s1Done i with
     | false =>
-      refine ⟨.s1 i, hiSz, hs1, hW1, (fun _ => hLatNeC), (fun _ => hLatPeC), ?_,
+      exact ⟨.s1 i, hiSz, hs1, hW1, (fun _ => hLatNeC), (fun _ => hLatPeC),
+        (fun hraw => (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.1 Nat.zero_lt_one)).2.2.2),
         (fun _ => hLatNeC), (fun _ => hLatPeC), fun p _ hpi => (hPriorDone p hpi).2.2.2⟩
-      intro hraw; exact (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.1 Nat.zero_lt_one)).2.2.2
     | true =>
       cases hs2 : st.s2Done i with
       | false =>
-        refine ⟨.s2 i, hiSz, hs2, hW2, (fun _ => hLatNeC), ?_, (fun _ => hs1)⟩
-        intro hraw; exact (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.2.1 Nat.zero_lt_one)).2.2.2
+        exact ⟨.s2 i, hiSz, hs2, hW2, (fun _ => hLatNeC),
+          (fun hraw => (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.2.1 Nat.zero_lt_one)).2.2.2),
+          (fun _ => hs1)⟩
       | true =>
         cases hc : st.cDone i with
-        | false =>
-          exact ⟨.c i, hiSz, hc, hs1, hs2, (fun _ => hLatNeC), (fun _ => hLatPeC), hW1⟩
+        | false => exact ⟨.c i, hiSz, hc, hs1, hs2, (fun _ => hLatNeC), (fun _ => hLatPeC), hW1⟩
         | true =>
           cases hr : st.rDone i with
           | false => exact ⟨.r i, hiSz, hr, hc⟩
@@ -640,9 +573,10 @@ theorem concTrace_hb_all_before_r
 private theorem rDone_imp_l2AccessDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k : Nat} (hr : st.rDone k = true) (a : VerifiedL2Access) :
     l2AccessDone fps st k a := by
-  unfold l2AccessDone; split
-  · exact hr
-  · exact hInv.rImpC k hr
+  unfold l2AccessDone
+  cases (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
+  | false => exact hInv.rImpC k hr
+  | true => exact hr
 
 private theorem rDone_imp_dramAccessDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k : Nat} (hr : st.rDone k = true) (a : VerifiedDramAccess) :
@@ -733,11 +667,48 @@ private theorem dramAccessOp_ready {fps : Array VerifiedTaskFootprint} {st : Con
     | pe => exact absurd ⟨heng, hp⟩ hNotPeS2
     | ne => exact Or.inr (hCan.2.2.2.2.2 heng)
 
+private theorem ite_prop_elim {p : Prop} [Decidable p] {A B C : Prop}
+    (h : if p then A else B) (hT : p → A → C) (hF : ¬ p → B → C) : C := by
+  by_cases hp : p
+  · rw [ite_eq_left hp] at h; exact hT hp h
+  · rw [ite_eq_right hp] at h; exact hF hp h
+
+private theorem except_ite_branch_ok {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
+    (h : (if c = true then t else e) = .ok r)
+    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
+  cases c with | true => exact ht h | false => exact he h
+
+private theorem except_ite_prop_branch_ok {ε α : Type} {p : Prop} [Decidable p]
+    {t e : Except ε α} {r : α} {P : Prop}
+    (h : (if p then t else e) = .ok r)
+    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
+  by_cases hp : p
+  · rw [ite_eq_left hp] at h; exact ht h
+  · rw [ite_eq_right hp] at h; exact he h
+
 private theorem mem_toList_getElem! {α : Type} [Inhabited α] {arr : Array α} {x : α}
     (h : x ∈ arr.toList) : ∃ idx, idx < arr.size ∧ arr[idx]! = x := by
   obtain ⟨idx, hidx, hx⟩ := List.mem_iff_getElem.mp h
   have hsz : idx < arr.size := Array.length_toList ▸ hidx
   exact ⟨idx, hsz, by rw [getElem!_pos _ idx hsz]; exact hx⟩
+
+private theorem latestEngCDone_imp_cDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
+    (hInv : ConcInv fps st) {eng : Engine} {k i j : Nat}
+    (hLatC : match vLatestEngBefore fps eng i with | some t => st.cDone t = true | none => True)
+    (hLat : vLatestEngBefore fps eng i = some j)
+    (hEq : HappensBeforeL2Eq fps k j) : st.cDone k = true := by
+  rw [hLat] at hLatC; exact concInv_hblEq_of_cDone hInv hEq hLatC
+
+private theorem peS2_barriers_imp_rDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
+    (hInv : ConcInv fps st) {k i : Nat} (hki : k < i) (hPe : fps[i]!.engine = .pe)
+    (hCanS2 : canStartS2 fps st i)
+    (hBar : Src2WaitPe22Barrier fps k i ∨ Src2WaitNe5Barrier fps k i ∨ Src2KindBarrier fps k i) :
+    st.rDone k = true := by
+  rcases hBar with hW22 | hW5 | ⟨hPrevPe, hhas, hkind, hdist, hEq⟩
+  · exact waitPe22_imp_rDone hInv hW22 hCanS2.2.2.1.2
+  · exact waitNe5_imp_rDone hInv hki hW5 hCanS2.2.2.1.1
+  · exact concInv_hbEq_of_rDone hInv hEq
+      (hCanS2.2.2.2.2.1 ⟨hPe, hhas, hkind, hdist, Nat.lt_of_le_of_lt (Nat.zero_le k) hki, hPrevPe⟩)
 
 /-- Concurrent race-freedom and BAR 3 scratch coherence: whenever `verifyProgramHazards fps = .ok ()`
     and `ExtProducersValid fps`, every reachable concurrent state satisfies `NoL2DataRace`,
@@ -758,65 +729,44 @@ theorem concurrent_race_free
     have hOrd := verifyProgramHazards_l2_ordered_of_overlap fps hHaz k i hki hiSz ia ib hia' hib'
       (ha' ▸ hb' ▸ hWr) (ha' ▸ hb' ▸ hOv)
     rw [ha', hb'] at hOrd
-    unfold L2Ordered at hOrd
-    dsimp only at hOrd
-    split at hOrd
-    · rename_i hs2
-      have hCanS2 : canStartS2 fps st i := by
-        rcases hs2.2 with hr | hr <;> simpa [l2AccessStartOp, canStartOp, hr] using hCan
+    clear ha hb hWr hOv ia hia' ha' ib hib' hb' hHaz hExt tr hTr
+    unfold L2Ordered at hOrd; dsimp only at hOrd
+    refine ite_prop_elim hOrd (fun hs2 hOrd => ?_) (fun hs2 hOrd => ?_)
+    · have hCanS2 : canStartS2 fps st i := by
+        unfold l2AccessStartOp at hCan; rcases hs2.2 with hr | hr <;> (rw [hr] at hCan; exact hCan)
       rcases hOrd with hW22 | hW5 | hS2k | ⟨_, _, har, hNotRes, hHoDisj, j, hLat, hEq⟩
-      · exact rDone_imp_l2AccessDone hInv (waitPe22_imp_rDone hInv hW22 hCanS2.2.2.1.2) a
-      · exact rDone_imp_l2AccessDone hInv (waitNe5_imp_rDone hInv hki hW5 hCanS2.2.2.1.1) a
-      · rcases hS2k with ⟨hPrevPe, hhas, hkind, hdist, hEq⟩
-        have hrPrev := hCanS2.2.2.2.2.1 ⟨hs2.1, hhas, hkind, hdist, Nat.lt_of_le_of_lt (Nat.zero_le k) hki, hPrevPe⟩
-        exact rDone_imp_l2AccessDone hInv (concInv_hbEq_of_rDone hInv hEq hrPrev) a
+      · exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 (Or.inl hW22)) a
+      · exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 (Or.inr (Or.inl hW5))) a
+      · exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 (Or.inr (Or.inr hS2k))) a
       · have hNotMb : fps[k]!.isMultiBatch = false := by
-          cases hmb : fps[k]!.isMultiBatch with
-          | false => rfl
-          | true => exact absurd (Or.inr ⟨har, hmb⟩) hNotRes
+          cases hmb : fps[k]!.isMultiBatch with | false => rfl | true => exact absurd (Or.inr ⟨har, hmb⟩) hNotRes
         unfold l2AccessDone; rw [har, hNotMb]
-        simp only [show (L2AccessRole.resL2 == L2AccessRole.resStage) = false from rfl,
-          Bool.and_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
         rcases hHoDisj with ⟨hb1, _⟩ | ⟨_, h2⟩
         · rcases hs2.2 with h | h <;> (rw [hb1] at h; cases h)
-        · have hLatC := hCanS2.2.2.2.1 h2
-          unfold latestNeCDone at hLatC; rw [hLat] at hLatC
-          exact concInv_hblEq_of_cDone hInv hEq hLatC
-    · rename_i hs2
-      split at hOrd
-      · rename_i hst
-        have hCanS1 : canStartS1 fps st i := by simpa [l2AccessStartOp, canStartOp, hst.1] using hCan
-        rcases hOrd with hW5 | hW22
-        · exact rDone_imp_l2AccessDone hInv (waitNe5_imp_rDone hInv hki hW5 hCanS1.2.2.1.1) a
-        · exact rDone_imp_l2AccessDone hInv (waitPe22_imp_rDone hInv hW22 hCanS1.2.2.1.2) a
-      · split at hOrd
-        · exact rDone_imp_l2AccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hOrd (l2AccessStartOp_ready hCan hs2)) a
-        · rename_i haRes
-          have hNotRes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
-            cases har : a.role
-            case resStage => exact absurd (Or.inl har) haRes
-            case resL2 =>
-              cases hmb : fps[k]!.isMultiBatch
-              · rfl
-              · exact absurd (Or.inr ⟨har, hmb⟩) haRes
-            all_goals rfl
-          unfold l2AccessDone
-          simp only [hNotRes, Bool.false_eq_true, ↓reduceIte]
-          rcases hOrd with hHbl | ⟨_, _, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, _, hbS1L2, hHoPe, j, hLat, hEq⟩
-          · exact hbl_imp_cDone_of_s1_or_c hInv hHbl (l2AccessStartOp_ready hCan hs2)
-          · rcases hHo2Disj with ⟨hb1, hHo1⟩ | ⟨hb2, hHo2⟩
-            · have hCanS1 : canStartS1 fps st i := by simpa [l2AccessStartOp, canStartOp, hb1] using hCan
-              have hLatC := hCanS1.2.2.2.1 hHo1
-              unfold latestNeCDone at hLatC; rw [hLat] at hLatC
-              exact concInv_hblEq_of_cDone hInv hEq hLatC
-            · have hCanS2 : canStartS2 fps st i := by simpa [l2AccessStartOp, canStartOp, hb2] using hCan
-              have hLatC := hCanS2.2.2.2.1 hHo2
-              unfold latestNeCDone at hLatC; rw [hLat] at hLatC
-              exact concInv_hblEq_of_cDone hInv hEq hLatC
-          · have hCanS1 : canStartS1 fps st i := by simpa [l2AccessStartOp, canStartOp, hbS1L2] using hCan
-            have hLatC := hCanS1.2.2.2.2.1 hHoPe
-            unfold latestPeCDone at hLatC; rw [hLat] at hLatC
-            exact concInv_hblEq_of_cDone hInv hEq hLatC
+        · exact latestEngCDone_imp_cDone hInv (hCanS2.2.2.2.1 h2) hLat hEq
+    · refine ite_prop_elim hOrd (fun hst hOrd => ?_) (fun _ hOrd => ?_)
+      · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hst.1] at hCan; exact hCan
+        exact rDone_imp_l2AccessDone hInv
+          (hOrd.elim (fun hW5 => waitNe5_imp_rDone hInv hki hW5 hCanS1.2.2.1.1)
+                     (fun hW22 => waitPe22_imp_rDone hInv hW22 hCanS1.2.2.1.2)) a
+      · refine ite_prop_elim hOrd
+          (fun _ hOrd => rDone_imp_l2AccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hOrd (l2AccessStartOp_ready hCan hs2)) a)
+          (fun haRes hOrd => ?_)
+        have hNotRes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
+          cases har : a.role with
+          | resStage => exact absurd (Or.inl har) haRes
+          | resL2 => cases hmb : fps[k]!.isMultiBatch with | false => rfl | true => exact absurd (Or.inr ⟨har, hmb⟩) haRes
+          | src1Stage | src1L2 | src2Stage | src2L2 => rfl
+        unfold l2AccessDone; simp only [hNotRes, Bool.false_eq_true, ↓reduceIte]
+        rcases hOrd with hHbl | ⟨_, _, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, _, hbS1L2, hHoPe, j, hLat, hEq⟩
+        · exact hbl_imp_cDone_of_s1_or_c hInv hHbl (l2AccessStartOp_ready hCan hs2)
+        · rcases hHo2Disj with ⟨hb1, hHo1⟩ | ⟨hb2, hHo2⟩
+          · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hb1] at hCan; exact hCan
+            exact latestEngCDone_imp_cDone hInv (hCanS1.2.2.2.1 hHo1) hLat hEq
+          · have hCanS2 : canStartS2 fps st i := by unfold l2AccessStartOp at hCan; rw [hb2] at hCan; exact hCan
+            exact latestEngCDone_imp_cDone hInv (hCanS2.2.2.2.1 hHo2) hLat hEq
+        · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hbS1L2] at hCan; exact hCan
+          exact latestEngCDone_imp_cDone hInv (hCanS1.2.2.2.2.1 hHoPe) hLat hEq
   -- 2. NoDramDataRace
   · intro k i hki hiSz a ha b hb hRes hWr hOv hCan
     obtain ⟨ia, hia', ha'⟩ := mem_toList_getElem! ha
@@ -824,38 +774,28 @@ theorem concurrent_race_free
     have hOrd := verifyProgramHazards_dram_ordered_of_overlap fps hHaz k i hki hiSz ia ib hia' hib'
       (ha' ▸ hb' ▸ hRes) (ha' ▸ hb' ▸ hWr) (ha' ▸ hb' ▸ hOv)
     rw [ha', hb'] at hOrd
-    unfold DramOrdered at hOrd
-    dsimp only at hOrd
-    split at hOrd
-    · rename_i hkern
-      obtain ⟨_, p, hp, hEq⟩ := hOrd
-      have hCanS1 : canStartS1 fps st i := by simpa [dramAccessOp, canStartOp, hkern] using hCan
-      exact rDone_imp_dramAccessDone hInv
-        (concInv_hbEq_of_rDone hInv hEq (hCanS1.2.2.2.2.2.2.2.2 p hp (hExt i hiSz p hp))) a
-    · split at hOrd
-      · rename_i hne1
-        have hCanS1 : canStartS1 fps st i := by simpa [dramAccessOp, canStartOp, hne1.2] using hCan
-        rcases hOrd.2 with hHb | hRaw
-        · exact rDone_imp_dramAccessDone hInv (concInv_hb_of_src1WaitOk hInv hHb hCanS1.2.2.1) a
-        · exact rDone_imp_dramAccessDone hInv (dramRaw_imp_rDone_of_s1 hInv hki hRaw (Or.inl hCanS1)) a
-      · split at hOrd
-        · rename_i hpe2
-          have hCanS2 : canStartS2 fps st i := by simpa [dramAccessOp, canStartOp, hpe2.2] using hCan
-          rcases hOrd with hS2k | hW22 | hW5
-          · rcases hS2k with ⟨hPrevPe, hhas, hkind, hdist, hEq⟩
-            have hrPrev := hCanS2.2.2.2.2.1 ⟨hpe2.1, hhas, hkind, hdist, Nat.lt_of_le_of_lt (Nat.zero_le k) hki, hPrevPe⟩
-            exact rDone_imp_dramAccessDone hInv (concInv_hbEq_of_rDone hInv hEq hrPrev) a
-          · exact rDone_imp_dramAccessDone hInv (waitPe22_imp_rDone hInv hW22 hCanS2.2.2.1.2) a
-          · exact rDone_imp_dramAccessDone hInv (waitNe5_imp_rDone hInv hki hW5 hCanS2.2.2.1.1) a
-        · rename_i hpe2
-          have hS1Ready := dramAccessOp_ready hInv hCan hpe2
+    clear ha hb hRes hWr hOv ia hia' ha' ib hib' hb' hHaz tr hTr
+    unfold DramOrdered at hOrd; dsimp only at hOrd
+    refine rDone_imp_dramAccessDone hInv ?_ a
+    refine ite_prop_elim hOrd (fun hkern hOrd => ?_) (fun _ hOrd => ?_)
+    · obtain ⟨_, p, hp, hEq⟩ := hOrd
+      have hCanS1 : canStartS1 fps st i := by unfold dramAccessOp at hCan; rw [hkern] at hCan; exact hCan
+      exact concInv_hbEq_of_rDone hInv hEq (hCanS1.2.2.2.2.2.2.2.2 p hp (hExt i hiSz p hp))
+    · refine ite_prop_elim hOrd (fun hne1 hOrd => ?_) (fun _ hOrd => ?_)
+      · have hCanS1 : canStartS1 fps st i := by unfold dramAccessOp at hCan; rw [hne1.2] at hCan; exact hCan
+        exact hOrd.2.elim (fun hHb => concInv_hb_of_src1WaitOk hInv hHb hCanS1.2.2.1)
+                          (fun hRaw => dramRaw_imp_rDone_of_s1 hInv hki hRaw (Or.inl hCanS1))
+      · refine ite_prop_elim hOrd (fun hpe2 hOrd => ?_) (fun hpe2 hOrd => ?_)
+        · have hCanS2 : canStartS2 fps st i := by unfold dramAccessOp at hCan; rw [hpe2.2] at hCan; exact hCan
+          exact peS2_barriers_imp_rDone hInv hki hpe2.1 hCanS2
+            (hOrd.elim (Or.inr ∘ Or.inr) (fun h => h.elim Or.inl (Or.inr ∘ Or.inl)))
+        · have hS1Ready := dramAccessOp_ready hInv hCan hpe2
           have hR : canStartS1 fps st i ∨ canStartC fps st i ∨ st.s1Done i = true :=
             hS1Ready.elim Or.inl (fun h => Or.inr (Or.inr h))
-          split at hOrd
-          · rcases hOrd with hHb | hRaw
-            · exact rDone_imp_dramAccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hHb hR) a
-            · exact rDone_imp_dramAccessDone hInv (dramRaw_imp_rDone_of_s1 hInv hki hRaw hS1Ready) a
-          · exact rDone_imp_dramAccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hOrd hR) a
+          exact ite_prop_elim hOrd
+            (fun _ hOrd => hOrd.elim (fun hHb => hb_imp_rDone_of_s1_or_c hInv hHb hR)
+                                     (fun hRaw => dramRaw_imp_rDone_of_s1 hInv hki hRaw hS1Ready))
+            (fun _ hOrd => hb_imp_rDone_of_s1_or_c hInv hOrd hR)
   -- 3. NoStaleScratchRead
   · intro i hiSz b hb hSc hRd
     obtain ⟨ib, hib', hb'⟩ := mem_toList_getElem! hb
@@ -867,10 +807,8 @@ theorem concurrent_race_free
     obtain ⟨p, hpLt, ia, hia, haRes, haPort, haWr, hCov, hOv, _⟩ :=
       verifyProgramHazards_scratch_read_covered fps hHaz i hiSz ib hib' x
         (hb' ▸ hSc) (hb' ▸ hRd) (hb' ▸ hxLo) (hb' ▸ hxHi)
-    have haMem : fps[p]!.dramAccesses[ia]! ∈ fps[p]!.dramAccesses.toList := by
-      rw [getElem!_pos _ ia hia, List.mem_iff_getElem]
-      exact ⟨ia, Array.length_toList.symm ▸ hia, rfl⟩
-    exact ⟨p, hpLt, fps[p]!.dramAccesses[ia]!, haMem, haRes, haPort, haWr, hCov, hb' ▸ hOv⟩
+    exact ⟨p, hpLt, fps[p]!.dramAccesses[ia]!, getElem!_pos fps[p]!.dramAccesses ia hia ▸ Array.getElem_mem_toList hia,
+      haRes, haPort, haWr, hCov, hb' ▸ hOv⟩
 
 -- ============================================================================
 -- 6. Deliverable 3.3: Mazurkiewicz Trace Serializability
@@ -880,33 +818,37 @@ private def countInv : List MicroOp → Nat
   | [] => 0
   | x :: xs => (xs.filter (fun y => y.seqIdx.blt x.seqIdx)).length + countInv xs
 
-private theorem countInv_eq_zero_iff_pairwise :
-    ∀ l : List MicroOp, countInv l = 0 ↔ l.Pairwise (fun a b => a.seqIdx ≤ b.seqIdx)
-  | [] => by simp [countInv]
-  | x :: xs => by
+private theorem countInv_eq_zero_iff_pairwise (l : List MicroOp) :
+    countInv l = 0 ↔ l.Pairwise (fun a b => a.seqIdx ≤ b.seqIdx) := by
+  induction l with
+  | nil => exact ⟨fun _ => List.Pairwise.nil, fun _ => rfl⟩
+  | cons x xs ih =>
     simp only [countInv, Nat.add_eq_zero_iff, List.length_eq_zero_iff, List.filter_eq_nil_iff,
-               Nat.blt_eq, Nat.not_lt, List.pairwise_cons, countInv_eq_zero_iff_pairwise]
+               Nat.blt_eq, Nat.not_lt, List.pairwise_cons, ih]
 
-private theorem exists_adj_inversion :
-    ∀ l : List MicroOp, 0 < countInv l →
-      ∃ pre a b suf, l = pre ++ a :: b :: suf ∧ b.seqIdx < a.seqIdx
-  | [] => fun h => absurd h (Nat.lt_irrefl 0)
-  | [_] => fun h => absurd h (Nat.lt_irrefl 0)
-  | x :: y :: rest => fun h => by
-    by_cases hxy : y.seqIdx < x.seqIdx
-    · exact ⟨[], x, y, rest, rfl, hxy⟩
-    · have hle : x.seqIdx ≤ y.seqIdx := Nat.le_of_not_lt hxy
-      by_cases hrest : 0 < countInv (y :: rest)
-      · obtain ⟨pre, a, b, suf, heq, hlt⟩ := exists_adj_inversion (y :: rest) hrest
-        exact ⟨x :: pre, a, b, suf, congrArg (x :: ·) heq, hlt⟩
-      · have hpw : (y :: rest).Pairwise (fun a b => a.seqIdx ≤ b.seqIdx) :=
-          (countInv_eq_zero_iff_pairwise _).mp (Nat.eq_zero_of_not_pos hrest)
-        have hpwFull : (x :: y :: rest).Pairwise (fun a b => a.seqIdx ≤ b.seqIdx) :=
-          List.Pairwise.cons (fun z hz =>
-            (List.mem_cons.mp hz).elim (· ▸ hle)
-              (fun hmem => Nat.le_trans hle ((List.pairwise_cons.mp hpw).1 z hmem))) hpw
-        rw [(countInv_eq_zero_iff_pairwise _).mpr hpwFull] at h
-        exact absurd h (Nat.lt_irrefl 0)
+private theorem exists_adj_inversion (l : List MicroOp) :
+    0 < countInv l → ∃ pre a b suf, l = pre ++ a :: b :: suf ∧ b.seqIdx < a.seqIdx := by
+  induction l with
+  | nil => intro h; exact absurd h (Nat.lt_irrefl 0)
+  | cons x rest ih =>
+    intro h
+    cases rest with
+    | nil => exact absurd h (Nat.lt_irrefl 0)
+    | cons y tl =>
+      by_cases hxy : y.seqIdx < x.seqIdx
+      · exact ⟨[], x, y, tl, rfl, hxy⟩
+      · have hle : x.seqIdx ≤ y.seqIdx := Nat.le_of_not_lt hxy
+        by_cases hrest : 0 < countInv (y :: tl)
+        · obtain ⟨pre, a, b, suf, heq, hlt⟩ := ih hrest
+          exact ⟨x :: pre, a, b, suf, congrArg (x :: ·) heq, hlt⟩
+        · have hpw : (y :: tl).Pairwise (fun a b => a.seqIdx ≤ b.seqIdx) :=
+            (countInv_eq_zero_iff_pairwise _).mp (Nat.eq_zero_of_not_pos hrest)
+          have hpwFull : (x :: y :: tl).Pairwise (fun a b => a.seqIdx ≤ b.seqIdx) :=
+            List.Pairwise.cons (fun z hz =>
+              (List.mem_cons.mp hz).elim (· ▸ hle)
+                (fun hmem => Nat.le_trans hle ((List.pairwise_cons.mp hpw).1 z hmem))) hpw
+          rw [(countInv_eq_zero_iff_pairwise _).mpr hpwFull] at h
+          exact absurd h (Nat.lt_irrefl 0)
 
 private theorem countInv_swap (pre suf : List MicroOp) (a b : MicroOp) (hlt : b.seqIdx < a.seqIdx) :
     countInv (pre ++ b :: a :: suf) + 1 = countInv (pre ++ a :: b :: suf) := by
@@ -928,37 +870,43 @@ private theorem countInv_swap (pre suf : List MicroOp) (a b : MicroOp) (hlt : b.
       ((List.Perm.append_left xs (List.Perm.swap a b suf)).filter _).length_eq
     rw [hFiltLen, Nat.add_assoc, ih]
 
-private theorem list_eq_of_pairwise_lt_same_mem :
-    ∀ (l1 l2 : List MicroOp),
-      l1.Pairwise (fun a b => a.seqIdx < b.seqIdx) →
-      l2.Pairwise (fun a b => a.seqIdx < b.seqIdx) →
-      (∀ m, m ∈ l1 ↔ m ∈ l2) →
-      l1 = l2
-  | [], [], _, _, _ => rfl
-  | [], y :: _, _, _, hMem => nomatch (hMem y).mpr List.mem_cons_self
-  | x :: _, [], _, _, hMem => nomatch (hMem x).mp List.mem_cons_self
-  | x :: xs, y :: ys, h1, h2, hMem => by
-    have ⟨hxAll, hxsPw⟩ := List.pairwise_cons.mp h1
-    have ⟨hyAll, hysPw⟩ := List.pairwise_cons.mp h2
-    have hxy : x = y := by
-      rcases List.mem_cons.mp ((hMem x).mp List.mem_cons_self) with rfl | hxYs
-      · rfl
-      · rcases List.mem_cons.mp ((hMem y).mpr List.mem_cons_self) with rfl | hyXs
+private theorem list_eq_of_pairwise_lt_same_mem (l1 l2 : List MicroOp) :
+    l1.Pairwise (fun a b => a.seqIdx < b.seqIdx) →
+    l2.Pairwise (fun a b => a.seqIdx < b.seqIdx) →
+    (∀ m, m ∈ l1 ↔ m ∈ l2) →
+    l1 = l2 := by
+  induction l1 generalizing l2 with
+  | nil =>
+    intro _ _ hMem
+    cases l2 with
+    | nil => rfl
+    | cons y _ => exact False.elim (List.not_mem_nil ((hMem y).mpr List.mem_cons_self))
+  | cons x xs ih =>
+    intro h1 h2 hMem
+    cases l2 with
+    | nil => exact False.elim (List.not_mem_nil ((hMem x).mp List.mem_cons_self))
+    | cons y ys =>
+      obtain ⟨hxAll, hxsPw⟩ := List.pairwise_cons.mp h1
+      obtain ⟨hyAll, hysPw⟩ := List.pairwise_cons.mp h2
+      have hxy : x = y := by
+        rcases List.mem_cons.mp ((hMem x).mp List.mem_cons_self) with rfl | hxYs
         · rfl
-        · exact absurd (Nat.lt_trans (hxAll y hyXs) (hyAll x hxYs)) (Nat.lt_irrefl _)
-    subst hxy
-    refine congrArg (x :: ·) (list_eq_of_pairwise_lt_same_mem xs ys hxsPw hysPw fun m => ⟨?_, ?_⟩)
-    · intro hm
-      have hne : m ≠ x := fun hEq => Nat.lt_irrefl _ (hEq ▸ hxAll m hm)
-      exact (List.mem_cons.mp ((hMem m).mp (List.mem_cons_of_mem x hm))).elim (absurd · hne) id
-    · intro hm
-      have hne : m ≠ x := fun hEq => Nat.lt_irrefl _ (hEq ▸ hyAll m hm)
-      exact (List.mem_cons.mp ((hMem m).mpr (List.mem_cons_of_mem x hm))).elim (absurd · hne) id
+        · rcases List.mem_cons.mp ((hMem y).mpr List.mem_cons_self) with rfl | hyXs
+          · rfl
+          · exact absurd (Nat.lt_trans (hxAll y hyXs) (hyAll x hxYs)) (Nat.lt_irrefl _)
+      subst hxy
+      refine congrArg (x :: ·) (ih ys hxsPw hysPw fun m => ⟨?_, ?_⟩)
+      · intro hm
+        have hne : m ≠ x := fun hEq => Nat.lt_irrefl _ (hEq ▸ hxAll m hm)
+        exact (List.mem_cons.mp ((hMem m).mp (List.mem_cons_of_mem x hm))).elim (absurd · hne) id
+      · intro hm
+        have hne : m ≠ x := fun hEq => Nat.lt_irrefl _ (hEq ▸ hyAll m hm)
+        exact (List.mem_cons.mp ((hMem m).mpr (List.mem_cons_of_mem x hm))).elim (absurd · hne) id
 
 private theorem microOpsConflict_symm {fps : Array VerifiedTaskFootprint} {m1 m2 : MicroOp}
     (h : MicroOpsConflict fps m1 m2) : MicroOpsConflict fps m2 m1 := by
   rcases h with ⟨heq, hnot⟩ | ⟨hne, hL2 | hDram⟩
-  · exact Or.inl ⟨heq.symm, fun h12 => hnot (h12.elim (fun ⟨h1, h2⟩ => Or.inr ⟨h2, h1⟩) (fun ⟨h1, h2⟩ => Or.inl ⟨h2, h1⟩))⟩
+  · exact Or.inl ⟨heq.symm, fun h12 => hnot (h12.elim (fun h1 => Or.inr ⟨h1.2, h1.1⟩) (fun h1 => Or.inl ⟨h1.2, h1.1⟩))⟩
   · rcases hL2 with ⟨h1, h2, a, ha, b, hb, ht1, ht2, hwr, hov⟩
     exact Or.inr ⟨hne.symm, Or.inl ⟨h2, h1, b, hb, a, ha, ht2, ht1, hwr.symm, vIntervalsOverlap_symm _ _ _ _ ▸ hov⟩⟩
   · rcases hDram with ⟨h1, h2, a, ha, b, hb, hop1, hop2, hres, hwr, hov⟩
@@ -968,88 +916,101 @@ private theorem microOpsConflict_symm {fps : Array VerifiedTaskFootprint} {m1 m2
 private def InOrder (l : List MicroOp) (a b : MicroOp) : Prop :=
   ∀ (i j : Nat) (hi : i < l.length) (hj : j < l.length), l[i] = a → l[j] = b → i < j
 
+private theorem append_cons2_len_lt {α : Type} (pre suf : List α) (a b : α) :
+    pre.length < (pre ++ a :: b :: suf).length ∧ pre.length + 1 < (pre ++ a :: b :: suf).length := by
+  have hL : (pre ++ a :: b :: suf).length = pre.length + (suf.length + 2) := by
+    rw [List.length_append, List.length_cons, List.length_cons]
+  rw [hL]
+  exact ⟨Nat.lt_add_of_pos_right (Nat.succ_pos _),
+         Nat.add_lt_add_left (Nat.succ_lt_succ (Nat.succ_pos _)) pre.length⟩
+
+private theorem append_cons2_get0 {α : Type} (pre suf : List α) (a b : α)
+    (h : pre.length < (pre ++ a :: b :: suf).length) :
+    (pre ++ a :: b :: suf)[pre.length]'h = a := by
+  rw [List.getElem_append_right (Nat.le_refl _)]; simp only [Nat.sub_self, List.getElem_cons_zero]
+
+private theorem append_cons2_get1 {α : Type} (pre suf : List α) (a b : α)
+    (h : pre.length + 1 < (pre ++ a :: b :: suf).length) :
+    (pre ++ a :: b :: suf)[pre.length + 1]'h = b := by
+  simp only [List.getElem_append_right (Nat.le_add_right pre.length 1), Nat.add_sub_cancel_left]
+  rfl
+
 private theorem not_inOrder_adj_rev (pre suf : List MicroOp) (a b : MicroOp)
     (hOrd : InOrder (pre ++ a :: b :: suf) b a) : False := by
-  have hi : pre.length < (pre ++ a :: b :: suf).length := by simp
-  have hj : pre.length + 1 < (pre ++ a :: b :: suf).length := by simp
-  have hlt := hOrd (pre.length + 1) pre.length hj hi (by simp) (by simp)
-  exact Nat.not_lt_of_ge (Nat.le_succ _) hlt
-
-private theorem nat_cases_around (n k : Nat) :
-    k < n ∨ k = n ∨ k = n + 1 ∨ n + 1 < k := by
-  rcases Nat.lt_trichotomy k n with hlt | heq | hgt
-  · exact Or.inl hlt
-  · exact Or.inr (Or.inl heq)
-  · rcases Nat.lt_or_eq_of_le hgt with hlt2 | heq2
-    · exact Or.inr (Or.inr (Or.inr hlt2))
-    · exact Or.inr (Or.inr (Or.inl heq2.symm))
+  obtain ⟨hi, hj⟩ := append_cons2_len_lt pre suf a b
+  exact Nat.not_lt_of_ge (Nat.le_succ _)
+    (hOrd (pre.length + 1) pre.length hj hi (append_cons2_get1 pre suf a b hj) (append_cons2_get0 pre suf a b hi))
 
 private theorem getElem_swap_tail {α : Type} (a b : α) (suf : List α) {d : Nat}
     (h2 : 2 ≤ d) (h1 : d < (a :: b :: suf).length) (h2' : d < (b :: a :: suf).length) :
     (a :: b :: suf)[d]'h1 = (b :: a :: suf)[d]'h2' := by
-  match d, h2 with | _ + 2, _ => rfl
+  cases d with
+  | zero => cases h2
+  | succ d1 => cases d1 with | zero => cases Nat.le_of_succ_le_succ h2 | succ _ => rfl
+
+private def swapIdx (n k : Nat) : Nat :=
+  if k = n then n + 1 else if k = n + 1 then n else k
+
+private theorem swapIdx_lt_of_ne {n i j : Nat}
+    (hOrd : swapIdx n i < swapIdx n j) (hNe : ¬ (i = n + 1 ∧ j = n)) : i < j := by
+  dsimp only [swapIdx] at hOrd
+  by_cases hi : i = n
+  · rw [hi] at hOrd; simp only [↓reduceIte] at hOrd
+    by_cases hj : j = n
+    · rw [hj] at hOrd; simp only [↓reduceIte] at hOrd; exact absurd hOrd (Nat.lt_irrefl _)
+    · by_cases hj1 : j = n + 1
+      · rw [hj1] at hOrd; simp only [hj1 ▸ hj, ↓reduceIte] at hOrd; exact absurd hOrd (Nat.not_lt_of_ge (Nat.le_succ _))
+      · simp only [hj, hj1, ↓reduceIte] at hOrd; exact hi ▸ Nat.lt_of_le_of_lt (Nat.le_succ _) hOrd
+  · by_cases hi1 : i = n + 1
+    · rw [hi1] at hOrd; simp only [hi1 ▸ hi, ↓reduceIte] at hOrd
+      by_cases hj : j = n
+      · exact absurd ⟨hi1, hj⟩ hNe
+      · by_cases hj1 : j = n + 1
+        · rw [hj1] at hOrd; simp only [hj1 ▸ hj, ↓reduceIte] at hOrd; exact absurd hOrd (Nat.lt_irrefl _)
+        · simp only [hj, hj1, ↓reduceIte] at hOrd; exact hi1 ▸ Nat.lt_of_le_of_ne hOrd (Ne.symm hj1)
+    · simp only [hi, hi1, ↓reduceIte] at hOrd
+      by_cases hj : j = n
+      · rw [hj] at hOrd; simp only [↓reduceIte] at hOrd; exact hj ▸ Nat.lt_of_le_of_ne (Nat.le_of_lt_succ hOrd) hi
+      · by_cases hj1 : j = n + 1
+        · rw [hj1] at hOrd; simp only [hj1 ▸ hj, ↓reduceIte] at hOrd; exact hj1 ▸ Nat.lt_succ_of_lt hOrd
+        · simp only [hj, hj1, ↓reduceIte] at hOrd; exact hOrd
 
 private theorem inOrder_swap_of_ne_pair (pre suf : List MicroOp) (a b x y : MicroOp)
-    (hOrd : InOrder (pre ++ a :: b :: suf) x y)
-    (hNe : ¬ (x = a ∧ y = b)) :
+    (hOrd : InOrder (pre ++ a :: b :: suf) x y) (hNe : ¬ (x = a ∧ y = b)) :
     InOrder (pre ++ b :: a :: suf) x y := by
   intro i j hi hj hxi hyj
   let n := pre.length
-  let mapIdx (k : Nat) : Nat := if k = n then n + 1 else if k = n + 1 then n else k
-  have hLen : (pre ++ b :: a :: suf).length = (pre ++ a :: b :: suf).length := by simp
-  have hMapLt : ∀ k, k < (pre ++ b :: a :: suf).length → mapIdx k < (pre ++ a :: b :: suf).length := by
-    intro k hk; dsimp only [mapIdx]
-    split
-    · simp [n]
-    · split
-      · simp [n]
-      · exact hLen ▸ hk
+  have hLen : (pre ++ b :: a :: suf).length = (pre ++ a :: b :: suf).length := by
+    rw [List.length_append, List.length_append, List.length_cons, List.length_cons, List.length_cons, List.length_cons]
+  obtain ⟨hLt0, hLt1⟩ := append_cons2_len_lt pre suf a b
+  have hMapLt : ∀ k, k < (pre ++ b :: a :: suf).length → swapIdx n k < (pre ++ a :: b :: suf).length := by
+    intro k hk; dsimp only [swapIdx]
+    by_cases h1 : k = n
+    · rw [ite_eq_left h1]; exact hLt1
+    · rw [ite_eq_right h1]; by_cases h2 : k = n + 1
+      · rw [ite_eq_left h2]; exact hLt0
+      · rw [ite_eq_right h2]; exact hLen ▸ hk
   have hMapGet : ∀ k (hk : k < (pre ++ b :: a :: suf).length),
-      (pre ++ a :: b :: suf)[mapIdx k]'(hMapLt k hk) = (pre ++ b :: a :: suf)[k]'hk := by
-    intro k hk; dsimp only [mapIdx]
-    rcases nat_cases_around n k with hlt | rfl | rfl | hgt
-    · have h1 : k ≠ n := Nat.ne_of_lt hlt
-      have h2 : k ≠ n + 1 := Nat.ne_of_lt (Nat.lt_succ_of_lt hlt)
-      simp only [h1, h2, ↓reduceIte]
-      rw [List.getElem_append_left hlt, List.getElem_append_left hlt]
-    · simp [n]
-    · simp [n]
-    · have h1 : k ≠ n := Nat.ne_of_gt (Nat.lt_trans (Nat.lt_succ_self n) hgt)
-      have h2 : k ≠ n + 1 := Nat.ne_of_gt hgt
-      simp only [h1, h2, ↓reduceIte]
-      have hge : n ≤ k := Nat.le_of_lt (Nat.lt_trans (Nat.lt_succ_self n) hgt)
-      rw [List.getElem_append_right hge, List.getElem_append_right hge]
-      exact getElem_swap_tail a b suf (Nat.le_sub_of_add_le' hgt) _ _
-  have hOrdMap : mapIdx i < mapIdx j :=
-    hOrd (mapIdx i) (mapIdx j) (hMapLt i hi) (hMapLt j hj)
-      ((hMapGet i hi).trans hxi) ((hMapGet j hj).trans hyj)
-  have hMapEq : ∀ k, (k < n → mapIdx k = k) ∧ (k = n → mapIdx k = n + 1) ∧
-      (k = n + 1 → mapIdx k = n) ∧ (n + 1 < k → mapIdx k = k) := fun k =>
-    ⟨fun h => by dsimp only [mapIdx]; rw [ite_eq_right (Nat.ne_of_lt h), ite_eq_right (Nat.ne_of_lt (Nat.lt_succ_of_lt h))],
-     fun h => by dsimp only [mapIdx]; rw [ite_eq_left h],
-     fun h => by dsimp only [mapIdx]; rw [ite_eq_right (h ▸ Nat.ne_of_gt (Nat.lt_succ_self n)), ite_eq_left h],
-     fun h => by dsimp only [mapIdx]; rw [ite_eq_right (Nat.ne_of_gt (Nat.lt_trans (Nat.lt_succ_self n) h)), ite_eq_right (Nat.ne_of_gt h)]⟩
-  rcases nat_cases_around n i with hi1 | hi2 | hi3 | hi4 <;>
-    rcases nat_cases_around n j with hj1 | hj2 | hj3 | hj4
-  · rw [(hMapEq i).1 hi1, (hMapEq j).1 hj1] at hOrdMap; exact hOrdMap
-  · exact hj2 ▸ hi1
-  · exact hj3 ▸ Nat.lt_succ_of_lt hi1
-  · exact Nat.lt_trans (Nat.lt_succ_of_lt hi1) hj4
-  · rw [(hMapEq i).2.1 hi2, (hMapEq j).1 hj1] at hOrdMap
-    exact absurd (Nat.lt_trans hOrdMap hj1) (Nat.not_lt_of_ge (Nat.le_succ n))
-  · rw [(hMapEq i).2.1 hi2, (hMapEq j).2.1 hj2] at hOrdMap; exact absurd hOrdMap (Nat.lt_irrefl _)
-  · rw [(hMapEq i).2.1 hi2, (hMapEq j).2.2.1 hj3] at hOrdMap; exact absurd hOrdMap (Nat.not_lt_of_ge (Nat.le_succ n))
-  · exact hi2 ▸ Nat.lt_trans (Nat.lt_succ_self n) hj4
-  · rw [(hMapEq i).2.2.1 hi3, (hMapEq j).1 hj1] at hOrdMap; exact absurd (Nat.lt_trans hOrdMap hj1) (Nat.lt_irrefl _)
-  · exfalso; exact hNe ⟨by rw [← hxi]; subst hi3; simp [n], by rw [← hyj]; subst hj2; simp [n]⟩
-  · rw [(hMapEq i).2.2.1 hi3, (hMapEq j).2.2.1 hj3] at hOrdMap; exact absurd hOrdMap (Nat.lt_irrefl _)
-  · exact hi3 ▸ hj4
-  · rw [(hMapEq i).2.2.2 hi4, (hMapEq j).1 hj1] at hOrdMap
-    exact absurd (Nat.lt_trans hi4 (Nat.lt_trans hOrdMap hj1)) (Nat.not_lt_of_ge (Nat.le_succ n))
-  · rw [(hMapEq i).2.2.2 hi4, (hMapEq j).2.1 hj2] at hOrdMap; exact absurd (Nat.lt_trans hi4 hOrdMap) (Nat.lt_irrefl _)
-  · rw [(hMapEq i).2.2.2 hi4, (hMapEq j).2.2.1 hj3] at hOrdMap
-    exact absurd (Nat.lt_trans hi4 hOrdMap) (Nat.not_lt_of_ge (Nat.le_succ n))
-  · rw [(hMapEq i).2.2.2 hi4, (hMapEq j).2.2.2 hj4] at hOrdMap; exact hOrdMap
+      (pre ++ a :: b :: suf)[swapIdx n k]'(hMapLt k hk) = (pre ++ b :: a :: suf)[k]'hk := by
+    intro k hk; dsimp only [swapIdx]
+    by_cases h1 : k = n
+    · subst h1; simp only [↓reduceIte]; exact (append_cons2_get1 pre suf a b _).trans (append_cons2_get0 pre suf b a hk).symm
+    · by_cases h2 : k = n + 1
+      · subst h2; simp only [Nat.ne_of_gt (Nat.lt_succ_self n), ↓reduceIte]
+        exact (append_cons2_get0 pre suf a b _).trans (append_cons2_get1 pre suf b a hk).symm
+      · simp only [h1, h2, ↓reduceIte]
+        by_cases hlt : k < n
+        · rw [List.getElem_append_left hlt, List.getElem_append_left hlt]
+        · have hge : n ≤ k := Nat.not_lt.mp hlt
+          have hgt : n + 1 < k := Nat.lt_of_le_of_ne (Nat.lt_of_le_of_ne hge (Ne.symm h1)) (Ne.symm h2)
+          rw [List.getElem_append_right hge, List.getElem_append_right hge]
+          exact getElem_swap_tail a b suf (Nat.le_sub_of_add_le' hgt) _ _
+  exact swapIdx_lt_of_ne
+    (hOrd (swapIdx n i) (swapIdx n j) (hMapLt i hi) (hMapLt j hj)
+      ((hMapGet i hi).trans hxi) ((hMapGet j hj).trans hyj))
+    (fun ⟨hi3, hj2⟩ => by
+      subst hi3; subst hj2
+      exact hNe ⟨hxi.symm.trans (append_cons2_get1 pre suf b a hi), hyj.symm.trans (append_cons2_get0 pre suf b a hj)⟩)
 
 private theorem traceEquiv_of_conflict_ordered
     (fps : Array VerifiedTaskFootprint) :
@@ -1088,19 +1049,21 @@ private theorem traceEquiv_of_conflict_ordered
       have hPerm : tr'.Perm tr := hTrEq ▸ List.Perm.append_left pre (List.Perm.swap a b suf)
       have hConfOrd' : ∀ m1 m2, MicroOpsConflict fps m1 m2 → m1.seqIdx < m2.seqIdx → InOrder tr' m1 m2 :=
         fun m1 m2 hC hLt => inOrder_swap_of_ne_pair pre suf a b m1 m2 (hTrEq ▸ hConfOrd m1 m2 hC hLt)
-          (fun ⟨h1, h2⟩ => hNoConf (h1 ▸ h2 ▸ hC))
+          (fun h12 => hNoConf (h12.1 ▸ h12.2 ▸ hC))
       exact TraceEquiv.head hStep
         (ih (countInv tr') hCountLt tr' rfl (hPerm.nodup_iff.mpr hNd) (fun m => hPerm.mem_iff.trans (hMem m)) hConfOrd')
 
-private theorem evalMicroTrace_append {σ : Type} (sem : MicroOp → σ → Except String σ) :
-    ∀ (l1 l2 : List MicroOp) (s : σ),
-      evalMicroTrace sem (l1 ++ l2) s = (evalMicroTrace sem l1 s >>= evalMicroTrace sem l2)
-  | [], _, _ => rfl
-  | m :: ms, l2, s => by
+private theorem evalMicroTrace_append {σ : Type} (sem : MicroOp → σ → Except String σ)
+    (l1 l2 : List MicroOp) :
+    ∀ s : σ, evalMicroTrace sem (l1 ++ l2) s = (evalMicroTrace sem l1 s >>= evalMicroTrace sem l2) := by
+  induction l1 with
+  | nil => intro _; rfl
+  | cons m ms ih =>
+    intro s
     simp only [List.cons_append, evalMicroTrace]
     cases sem m s with
     | error _ => rfl
-    | ok s' => exact evalMicroTrace_append sem ms l2 s'
+    | ok s' => exact ih s'
 
 private theorem evalMicroTrace_two {σ : Type} (sem : MicroOp → σ → Except String σ)
     (a b : MicroOp) (s : σ) :
@@ -1184,9 +1147,10 @@ private theorem concTrace_inOrder_of_step_guard {fps : Array VerifiedTaskFootpri
             rw [hDoneS1] at hFalse; cases hFalse
         | succ j' =>
           exact Nat.succ_lt_succ (ih rfl (trPre ++ [m]) (concTrace_snoc hPre hStep)
-            (by simpa [List.append_assoc] using hEq) i' j'
+            (by rw [List.append_assoc]; exact hEq) i' j'
             (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hj)
-            (by simpa using hxi) (by simpa using hyj))
+            (by rw [List.getElem_cons_succ] at hxi; exact hxi)
+            (by rw [List.getElem_cons_succ] at hyj; exact hyj))
   exact hAux hTr rfl [] (ConcTrace.nil st0) rfl
 
 private theorem inOrder_trans {l : List MicroOp} {a b c : MicroOp}
@@ -1199,22 +1163,41 @@ private theorem l2OpTouches_done_of_l2AccessDone {fps : Array VerifiedTaskFootpr
     (hInv : ConcInv fps st) {k : Nat} {a : VerifiedL2Access} {m : MicroOp}
     (hmTask : m.task = k) (hT : l2OpTouches fps m a) (hDone : l2AccessDone fps st k a) :
     microOpDone st m = true := by
-  unfold l2AccessDone at hDone
-  cases ha : a.role <;> cases m
-  all_goals simp [l2OpTouches, ha] at hT
-  all_goals
-    simp [MicroOp.task] at hmTask; subst hmTask
-    try simp only [ha, hT, show (L2AccessRole.resStage == L2AccessRole.resStage) = true from rfl,
-      show (L2AccessRole.resL2 == L2AccessRole.resL2) = true from rfl,
-      show (L2AccessRole.resL2 == L2AccessRole.resStage) = false from rfl,
-      Bool.true_or, Bool.false_or, Bool.true_and, Bool.and_true, ↓reduceIte] at hDone
-    (try split at hDone) <;> first
-      | exact hDone
-      | exact hInv.rImpC _ hDone
-      | exact hInv.cImpS1 _ hDone
-      | exact hInv.cImpS2 _ hDone
-      | exact hInv.cImpS1 _ (hInv.rImpC _ hDone)
-      | exact hInv.cImpS2 _ (hInv.rImpC _ hDone)
+  unfold l2AccessDone at hDone; unfold l2OpTouches at hT
+  cases m with
+  | s1 _ =>
+    dsimp only [MicroOp.task] at hmTask; cases hmTask
+    cases ha : a.role with
+    | src1Stage | src1L2 => rw [ha] at hDone; exact hInv.cImpS1 k hDone
+    | _ => rw [ha] at hT; exact False.elim hT
+  | s2 _ =>
+    dsimp only [MicroOp.task] at hmTask; cases hmTask
+    cases ha : a.role with
+    | src2Stage | src2L2 => rw [ha] at hDone; exact hInv.cImpS2 k hDone
+    | _ => rw [ha] at hT; exact False.elim hT
+  | c _ =>
+    dsimp only [MicroOp.task] at hmTask; cases hmTask
+    cases ha : a.role with
+    | resStage => rw [ha] at hDone; exact hInv.rImpC k hDone
+    | resL2 =>
+      rw [ha] at hDone
+      cases hmb : fps[k]!.isMultiBatch with
+      | false => rw [hmb] at hDone; exact hDone
+      | true => rw [hmb] at hDone; exact hInv.rImpC k hDone
+    | _ => rw [ha] at hDone; exact hDone
+  | r _ =>
+    dsimp only [MicroOp.task] at hmTask; cases hmTask
+    cases ha : a.role with
+    | resStage => rw [ha] at hDone; exact hDone
+    | resL2 => rw [ha] at hT hDone; dsimp only at hT; rw [hT] at hDone; exact hDone
+    | _ => rw [ha] at hT; exact False.elim hT
+
+private theorem concTrace_inOrder_of_canStart {fps : Array VerifiedTaskFootprint}
+    {st0 st1 : ConcState} {tr : List MicroOp} (hTr : ConcTrace fps st0 tr st1)
+    {m1 m2 : MicroOp} (h : ∀ stA, canStartOp fps stA m2 → microOpDone stA m1 = true) :
+    InOrder tr m1 m2 :=
+  concTrace_inOrder_of_step_guard hTr fun _ _ _ _ _ hStep _ _ => by
+    cases hStep with | step hc => exact h _ hc
 
 private theorem l2StartOp_le_touched {fps : Array VerifiedTaskFootprint}
     {tr : List MicroOp} {stEnd : ConcState}
@@ -1222,30 +1205,25 @@ private theorem l2StartOp_le_touched {fps : Array VerifiedTaskFootprint}
     {i : Nat} {b : VerifiedL2Access} {m2 : MicroOp}
     (hm2Task : m2.task = i) (hT2 : l2OpTouches fps m2 b) :
     l2AccessStartOp i b = m2 ∨ InOrder tr (l2AccessStartOp i b) m2 := by
-  have hS1C : ∀ t, InOrder tr (.s1 t) (.c t) := fun _ =>
-    concTrace_inOrder_of_step_guard hTr fun _ _ _ _ _ hStep _ _ => by
-      cases hStep with | step hCan => exact hCan.2.2.1
-  have hS2C : ∀ t, InOrder tr (.s2 t) (.c t) := fun _ =>
-    concTrace_inOrder_of_step_guard hTr fun _ _ _ _ _ hStep _ _ => by
-      cases hStep with | step hCan => exact hCan.2.2.2.1
-  have hCR : ∀ t, InOrder tr (.c t) (.r t) := fun _ =>
-    concTrace_inOrder_of_step_guard hTr fun _ _ _ _ _ hStep _ _ => by
-      cases hStep with | step hCan => exact hCan.2.2
-  unfold l2AccessStartOp
-  cases hb : b.role <;> cases m2 <;> simp [l2OpTouches, hb] at hT2 <;>
-    (simp [MicroOp.task] at hm2Task; subst hm2Task)
-  · exact Or.inl rfl
-  · exact Or.inr (hS1C _)
-  · exact Or.inl rfl
-  · exact Or.inr (hS2C _)
-  · exact Or.inl rfl
-  · exact Or.inr (hS1C _)
-  · exact Or.inl rfl
-  · exact Or.inr (hS2C _)
-  · exact Or.inl rfl
-  · exact Or.inr (hCR _)
-  · exact Or.inl rfl
-  · exact Or.inr (hCR _)
+  unfold l2AccessStartOp; unfold l2OpTouches at hT2
+  cases m2 with
+  | s1 _ =>
+    dsimp only [MicroOp.task] at hm2Task; cases hm2Task
+    cases hb : b.role with | src1Stage | src1L2 => exact Or.inl rfl | _ => rw [hb] at hT2; exact False.elim hT2
+  | s2 _ =>
+    dsimp only [MicroOp.task] at hm2Task; cases hm2Task
+    cases hb : b.role with | src2Stage | src2L2 => exact Or.inl rfl | _ => rw [hb] at hT2; exact False.elim hT2
+  | c _ =>
+    dsimp only [MicroOp.task] at hm2Task; cases hm2Task
+    cases b.role with
+    | src1Stage | src1L2 => exact Or.inr (concTrace_inOrder_of_canStart hTr fun _ hc => hc.2.2.1)
+    | src2Stage | src2L2 => exact Or.inr (concTrace_inOrder_of_canStart hTr fun _ hc => hc.2.2.2.1)
+    | resStage | resL2 => exact Or.inl rfl
+  | r _ =>
+    dsimp only [MicroOp.task] at hm2Task; cases hm2Task
+    cases hb : b.role with
+    | resStage | resL2 => exact Or.inr (concTrace_inOrder_of_canStart hTr fun _ hc => hc.2.2)
+    | _ => rw [hb] at hT2; exact False.elim hT2
 
 private theorem hazOk_of_two_tasks {fps : Array VerifiedTaskFootprint}
     (hHaz : fps.size ≤ 1 ∨ verifyProgramHazards fps = .ok ())
@@ -1318,13 +1296,36 @@ theorem concurrent_trace_serializable
         | step hCan =>
           have haDone := (concurrent_race_free fps hHazOk hExt _ sA hPre).2.1
             m1.task m2.task hTaskLt hm2Sz a ha b hb hRes hWr hOv (hOp2 ▸ hCan)
-          simpa [dramAccessDone, ← hOp1] using haDone
+          unfold dramAccessDone at haDone; rw [← hOp1] at haDone; exact haDone
   have hEquiv := traceEquiv_of_conflict_ordered fps (countInv tr) tr rfl hNd hMem hConfOrd
   exact ⟨hEquiv, fun sem hFR s0 => evalMicroTrace_of_traceEquiv hFR hEquiv s0⟩
 
 -- ============================================================================
 -- 7. Deliverable 3.4: Concrete Byte-Level Memory Model Non-Vacuity
 -- ============================================================================
+
+private theorem microOp_s1_s2_of_phase {m1 m2 : MicroOp}
+    (hSame : m1.task = m2.task) (hp1 : m1.phase = 0) (hp2 : m2.phase = 1) :
+    m1 = .s1 m1.task ∧ m2 = .s2 m1.task := by
+  cases m1 with
+  | s2 _ | c _ | r _ => cases hp1
+  | s1 t1 =>
+    cases m2 with
+    | s1 _ | c _ | r _ => cases hp2
+    | s2 t2 => exact ⟨rfl, congrArg MicroOp.s2 hSame.symm⟩
+
+private theorem either_write_of_flag {w1 w2 a1 a2 : Bool}
+    (hAtLeast : w1 = true ∨ w2 = true) (h1 : w1 = false ∨ a1 = true) (h2 : w2 = false ∨ a2 = true) :
+    a1 = true ∨ a2 = true :=
+  hAtLeast.elim (fun h => Or.inl (h1.elim (fun hc => by rw [h] at hc; cases hc) id))
+                (fun h => Or.inr (h2.elim (fun hc => by rw [h] at hc; cases hc) id))
+
+private theorem same_task_s1_s2_of_no_conflict {fps : Array VerifiedTaskFootprint} {m1 m2 : MicroOp}
+    (hNoConf : ¬ MicroOpsConflict fps m1 m2) (hSame : m1.task = m2.task) :
+    (m1 = .s1 m1.task ∧ m2 = .s2 m1.task) ∨ (m2 = .s1 m2.task ∧ m1 = .s2 m2.task) :=
+  (Classical.byContradiction fun hnot => hNoConf (Or.inl ⟨hSame, hnot⟩)).elim
+    (fun ⟨hp1, hp2⟩ => Or.inl (microOp_s1_s2_of_phase hSame hp1 hp2))
+    (fun ⟨hp1, hp2⟩ => Or.inr (microOp_s1_s2_of_phase hSame.symm hp2 hp1))
 
 private theorem byteInL2_disjoint_of_no_conflict
     {fps : Array VerifiedTaskFootprint} (hIntra : IntraTaskS1S2Disjoint fps)
@@ -1333,19 +1334,13 @@ private theorem byteInL2_disjoint_of_no_conflict
     (h1 : ByteInL2Footprint fps m1 w1 addr) (h2 : ByteInL2Footprint fps m2 w2 addr) : False := by
   rcases h1 with ⟨hm1Sz, a, ha, hT1, hW1, haLo, haHi⟩
   rcases h2 with ⟨hm2Sz, b, hb, hT2, hW2, hbLo, hbHi⟩
-  have hWr : a.isWrite = true ∨ b.isWrite = true :=
-    hAtLeastOneWrite.elim (fun h => Or.inl (hW1.elim (fun hc => by rw [h] at hc; cases hc) id))
-                          (fun h => Or.inr (hW2.elim (fun hc => by rw [h] at hc; cases hc) id))
+  have hWr := either_write_of_flag hAtLeastOneWrite hW1 hW2
   have hOv := vIntervalsOverlap_of_witness a.lo a.hi b.lo b.hi ⟨addr, haLo, haHi, hbLo, hbHi⟩
   by_cases hSame : m1.task = m2.task
-  · have hS1S2 : (m1.phase = 0 ∧ m2.phase = 1) ∨ (m1.phase = 1 ∧ m2.phase = 0) :=
-      Classical.byContradiction fun hnot => hNoConf (Or.inl ⟨hSame, hnot⟩)
-    rcases hS1S2 with ⟨hp1, hp2⟩ | ⟨hp1, hp2⟩
-    · cases m1 <;> cases m2 <;> simp [MicroOp.phase, MicroOp.task] at hp1 hp2 hSame
-      subst hSame
+  · rcases same_task_s1_s2_of_no_conflict hNoConf hSame with ⟨hm1, hm2⟩ | ⟨hm2, hm1⟩
+    · rw [hm1] at hT1; rw [hm2] at hT2; rw [← hSame] at hb
       rw [(hIntra _ hm1Sz).1 a ha b hb hT1 hT2 hWr] at hOv; cases hOv
-    · cases m1 <;> cases m2 <;> simp [MicroOp.phase, MicroOp.task] at hp1 hp2 hSame
-      subst hSame
+    · rw [hm1] at hT1; rw [hm2] at hT2; rw [hSame] at ha hm1Sz
       rw [vIntervalsOverlap_symm, (hIntra _ hm1Sz).1 b hb a ha hT2 hT1 hWr.symm] at hOv; cases hOv
   · exact hNoConf (Or.inr ⟨hSame, Or.inl ⟨hm1Sz, hm2Sz, a, ha, b, hb, hT1, hT2, hWr, hOv⟩⟩)
 
@@ -1356,19 +1351,13 @@ private theorem byteInDram_disjoint_of_no_conflict
     (h1 : ByteInDramFootprint fps m1 w1 res addr) (h2 : ByteInDramFootprint fps m2 w2 res addr) : False := by
   rcases h1 with ⟨hm1Sz, a, ha, hOp1, hRes1, hW1, haLo, haHi⟩
   rcases h2 with ⟨hm2Sz, b, hb, hOp2, hRes2, hW2, hbLo, hbHi⟩
-  have hWr : a.isWrite = true ∨ b.isWrite = true :=
-    hAtLeastOneWrite.elim (fun h => Or.inl (hW1.elim (fun hc => by rw [h] at hc; cases hc) id))
-                          (fun h => Or.inr (hW2.elim (fun hc => by rw [h] at hc; cases hc) id))
+  have hWr := either_write_of_flag hAtLeastOneWrite hW1 hW2
   have hOv := vIntervalsOverlap_of_witness a.lo a.hi b.lo b.hi ⟨addr, haLo, haHi, hbLo, hbHi⟩
   by_cases hSame : m1.task = m2.task
-  · have hS1S2 : (m1.phase = 0 ∧ m2.phase = 1) ∨ (m1.phase = 1 ∧ m2.phase = 0) :=
-      Classical.byContradiction fun hnot => hNoConf (Or.inl ⟨hSame, hnot⟩)
-    rcases hS1S2 with ⟨hp1, hp2⟩ | ⟨hp1, hp2⟩
-    · cases m1 <;> cases m2 <;> simp [MicroOp.phase, MicroOp.task] at hp1 hp2 hSame
-      subst hSame
+  · rcases same_task_s1_s2_of_no_conflict hNoConf hSame with ⟨hm1, hm2⟩ | ⟨hm2, hm1⟩
+    · rw [hm1] at hOp1; rw [hm2] at hOp2; rw [← hSame] at hb
       rw [(hIntra _ hm1Sz).2 a ha b hb hOp1 hOp2 (hRes1.trans hRes2.symm) hWr] at hOv; cases hOv
-    · cases m1 <;> cases m2 <;> simp [MicroOp.phase, MicroOp.task] at hp1 hp2 hSame
-      subst hSame
+    · rw [hm1] at hOp1; rw [hm2] at hOp2; rw [hSame] at ha hm1Sz
       rw [vIntervalsOverlap_symm, (hIntra _ hm1Sz).2 b hb a ha hOp2 hOp1 (hRes2.trans hRes1.symm) hWr.symm] at hOv; cases hOv
   · exact hNoConf (Or.inr ⟨hSame, Or.inr ⟨hm1Sz, hm2Sz, a, ha, b, hb, hOp1, hOp2,
       hRes1.trans hRes2.symm, hWr, hOv⟩⟩)
@@ -1456,65 +1445,59 @@ theorem verifyHwxTasksWithFootprints_props
     ExtProducersValid fps ∧
     verifyProgramHazards fps = .ok () := by
   unfold verifyHwxTasksWithFootprints at hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-  obtain ⟨tasks, _, hOk⟩ := except_bind_ok hOk
-  extract_lets -underBinder +onlyGivenNames jpMax at hOk
-  have ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-  dsimp -zeta only [jpMax] at hOk
-  extract_lets -underBinder +onlyGivenNames jpK at hOk
-  have ⟨_, hOk⟩ : ∃ kb, jpK kb = .ok (summary, fps) := by
+  obtain ⟨_, tasks, hRead, hDec, h1⟩ := except_bind_2 hOk; clear hOk hRead hDec
+  extract_lets -underBinder +onlyGivenNames jpMax at h1
+  obtain ⟨hMax, h2⟩ := except_ite_prop_throw_ok h1; clear h1 hMax
+  dsimp -zeta only [jpMax] at h2; clear jpMax
+  extract_lets -underBinder +onlyGivenNames jpK at h2
+  have hKEx : ∃ kb, jpK kb = .ok (summary, fps) := by
     cases hk : info.kernelSection with
-    | none => rw [hk] at hOk; exact ⟨none, hOk⟩
-    | some _ => rw [hk] at hOk; obtain ⟨kb, _, h⟩ := except_bind_ok hOk; exact ⟨kb, h⟩
-  dsimp -zeta only [jpK] at hOk
-  obtain ⟨stLoop, _, hOk⟩ := except_bind_ok hOk
-  extract_lets -underBinder +onlyGivenNames jpT0 at hOk
-  have ⟨hTotNe0, hOk⟩ := except_ite_throw_ok hOk
-  dsimp -zeta only [jpT0] at hOk
-  extract_lets -underBinder +onlyGivenNames jpSz at hOk
-  have ⟨hSzMatch, hOk⟩ := except_ite_throw_ok hOk
-  dsimp -zeta only [jpSz] at hOk
+    | none => rw [hk] at h2; exact ⟨none, h2⟩
+    | some _ => rw [hk] at h2; obtain ⟨kb, _, h⟩ := except_bind_ok h2; exact ⟨kb, h⟩
+  obtain ⟨_, h3⟩ := hKEx; clear h2
+  dsimp -zeta only [jpK] at h3; clear jpK
+  obtain ⟨stLoop, hLoop, h4⟩ := except_bind_ok h3; clear h3 hLoop
+  extract_lets -underBinder +onlyGivenNames jpT0 at h4
+  obtain ⟨hTotNe0, h5⟩ := except_ite_throw_ok h4; clear h4
+  dsimp -zeta only [jpT0] at h5
+  extract_lets -underBinder +onlyGivenNames jpSz at h5
+  obtain ⟨hSzMatch, h6⟩ := except_ite_throw_ok h5; clear h5
+  dsimp -zeta only [jpSz] at h6
   simp only [Bool.true_and, beq_eq_false_iff_ne, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hTotNe0 hSzMatch
-  have hGt0 : 0 < stLoop.2.2.2.2.2.2.2.2.2.2.2.size :=
-    Nat.pos_of_ne_zero (hSzMatch.1 ▸ hTotNe0)
   have hCondHaz : (stLoop.2.2.2.2.2.2.2.2.2.2.2.size == tasks.size &&
       stLoop.2.2.2.2.2.2.2.2.2.2.2.size > 0) = true := by
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
-    exact ⟨hSzMatch.2, hGt0⟩
-  simp only [hCondHaz, ↓reduceIte] at hOk
-  obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok hOk
-  obtain ⟨⟨⟩, hExtChk, hOk⟩ := except_bind_ok hOk
-  obtain ⟨⟨⟩, _, hPure⟩ := except_bind_ok hOk
+    exact ⟨hSzMatch.2, Nat.pos_of_ne_zero (hSzMatch.1 ▸ hTotNe0)⟩
+  simp only [hCondHaz, ↓reduceIte] at h6; clear hCondHaz hTotNe0
+  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, hHaz, hExtChk, hRel, hPure⟩ := except_bind_3 h6; clear h6 hRel
   cases hPure
   refine ⟨hSzMatch.1, ?_, hHaz⟩
   intro i hi p hp
   have hiOk := checkRange_ok_cs hExtChk i (Nat.zero_le i) hi
-  rw [hp] at hiOk
-  dsimp only at hiOk
-  split at hiOk
-  · assumption
-  · cases hiOk
+  rw [hp] at hiOk; dsimp only at hiOk
+  by_cases hlt : p < i
+  · exact hlt
+  · rw [ite_eq_right hlt] at hiOk; cases hiOk
+
+private theorem except_bind_pure_snd {ε α β γ : Type} {e : Except ε α} {a b : β} {c d : γ}
+    (h : (e >>= fun _ => pure (a, c)) = .ok (b, d)) : d = c := by
+  obtain ⟨_, _, h⟩ := except_bind_ok h; cases h; rfl
 
 private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : CompiledMachineProgram)
     (h : syncAndEmit mp = .ok cm) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold syncAndEmit at h
-  obtain ⟨_, _, h⟩ := except_bind_ok h
-  obtain ⟨_, _, h⟩ := except_bind_ok h
-  dsimp only at h
-  split at h
-  · obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, hVer, h⟩ := except_bind_ok h
-    have ⟨_, h⟩ := except_ite_throw_ok h
-    cases h; exact hVer
-  · obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, hVer, h⟩ := except_bind_ok h
-    have ⟨_, h⟩ := except_ite_throw_ok h
-    cases h; exact hVer
+  obtain ⟨_, _, hPrep, hLoop, h1⟩ := except_bind_2 h; clear h hPrep hLoop
+  extract_lets -underBinder +onlyGivenNames _ _ jpSc at h1
+  have hTail : ∀ sc, jpSc sc = .ok cm → verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
+    intro sc hSc
+    dsimp -zeta only [jpSc] at hSc; clear jpSc h1
+    obtain ⟨_, _, _, hVer, hSc⟩ := except_bind_2 hSc
+    obtain ⟨_, hSc⟩ := except_ite_throw_ok hSc
+    cases hSc; exact hVer
+  clear_value jpSc
+  refine except_ite_branch_ok h1 (hTail none) fun h2 => ?_
+  obtain ⟨_, _, _, _, h3⟩ := except_bind_2 h2; exact hTail _ h3
 
 private theorem finalizeAneCompile_cm_eq
     {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
@@ -1523,43 +1506,38 @@ private theorem finalizeAneCompile_cm_eq
   extract_lets -underBinder +onlyGivenNames jp1 at h
   have hTail : jp1 () = .ok (aneOut, cm) → cm = c := by
     intro hOk
-    dsimp -zeta only [jp1] at hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-    split at hOk
-    · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
-    · split at hOk
-      · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
-      · split at hOk
-        · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
-        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-  split at h
-  · obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    exact hTail h
-  · exact hTail h
+    dsimp -zeta only [jp1] at hOk; clear jp1 h
+    obtain ⟨_, _, _, _, _, _, hOk⟩ := except_bind_3 hOk
+    exact except_ite_branch_ok hOk except_bind_pure_snd fun h =>
+      except_ite_branch_ok h except_bind_pure_snd fun h =>
+        except_ite_branch_ok h except_bind_pure_snd fun h => by cases h
+  clear_value jp1
+  exact except_ite_branch_ok h (fun h1 => by obtain ⟨_, _, _, _, h2⟩ := except_bind_2 h1; exact hTail h2) hTail
 
 private theorem forIn_list_inv {α β : Type} (P : β → Prop)
     (f : α → β → Except String (ForInStep β))
-    (hStep : ∀ x a b, P a → f x a = .ok (.yield b) → P b)
-    (hDone : ∀ x a b, P a → f x a = .ok (.done b) → P b) :
-    ∀ (l : List α) (init res : β), P init → forIn l init f = .ok res → P res
-  | [], _, _, hInit, h => by rw [List.forIn_nil] at h; cases h; exact hInit
-  | x :: xs, init, res, hInit, h => by
+    (hPres : ∀ x a step, P a → f x a = .ok step →
+      match step with | .yield b => P b | .done b => P b)
+    (l : List α) :
+    ∀ (init res : β), P init → forIn l init f = .ok res → P res := by
+  induction l with
+  | nil => intro init res hInit h; rw [List.forIn_nil] at h; cases h; exact hInit
+  | cons x xs ih =>
+    intro init res hInit h
     rw [List.forIn_cons] at h
     obtain ⟨step, hfx, hRest⟩ := except_bind_ok h
+    have hP := hPres x init step hInit hfx
     cases step with
-    | done _ => cases hRest; exact hDone x init res hInit hfx
-    | yield b => exact forIn_list_inv P f hStep hDone xs b res (hStep x init b hInit hfx) hRest
+    | done _ => cases hRest; exact hP
+    | yield b => exact ih b res hP hRest
 
 private theorem forIn_range_inv {β : Type} (P : β → Prop)
     (r : Std.Legacy.Range) (f : Nat → β → Except String (ForInStep β))
-    (hStep : ∀ x a b, P a → f x a = .ok (.yield b) → P b)
-    (hDone : ∀ x a b, P a → f x a = .ok (.done b) → P b)
+    (hPres : ∀ x a step, P a → f x a = .ok step →
+      match step with | .yield b => P b | .done b => P b)
     (init res : β) (hInit : P init) (h : forIn r init f = .ok res) : P res := by
   rw [Std.Legacy.Range.forIn_eq_forIn_range'] at h
-  exact forIn_list_inv P f hStep hDone _ init res hInit h
+  exact forIn_list_inv P f hPres _ init res hInit h
 
 private theorem compileAneProgram_verified
     (aneProg : AneProgram) (stripMode : StripMode) (allowW : Bool)
@@ -1570,13 +1548,10 @@ private theorem compileAneProgram_verified
   obtain ⟨aneSplit, _, h⟩ := except_bind_ok h
   cases stripMode with
   | off =>
-    obtain ⟨mp, _, h⟩ := except_bind_ok h
-    obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
+    obtain ⟨mp, c, _, hSync, hFin⟩ := except_bind_2 h
     rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
   | fixed _ =>
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨mp, _, h⟩ := except_bind_ok h
-    obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
+    obtain ⟨_, mp, c, _, _, hSync, hFin⟩ := except_bind_3 h
     rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
   | auto =>
     dsimp -zeta only at h
@@ -1584,84 +1559,85 @@ private theorem compileAneProgram_verified
     have hAuto : jpAuto () = .ok (aneOut, cm) →
         verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
       intro hA
-      dsimp -zeta only [jpAuto] at hA
+      dsimp -zeta only [jpAuto] at hA; clear jpAuto h
       extract_lets -underBinder +onlyGivenNames jpFallback at hA
       have hFallback : jpFallback () = .ok (aneOut, cm) →
           verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
         intro hf
-        dsimp -zeta only [jpFallback] at hf
-        obtain ⟨mp, _, hf⟩ := except_bind_ok hf
-        obtain ⟨c, hSync, hFin⟩ := except_bind_ok hf
+        dsimp -zeta only [jpFallback] at hf; clear jpFallback hA
+        obtain ⟨mp, c, _, hSync, hFin⟩ := except_bind_2 hf
         rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
-      split at hA
-      · dsimp only at hA
-        split at hA
-        · split at hA
-          · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok hA
-            have hInvLoop : ∀ res, loopRes.2 = some res →
-                verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary :=
-              forIn_range_inv
-                (P := fun st : Nat × Option (AneProgram × CompiledMachineProgram) =>
-                  ∀ res, st.2 = some res →
-                    verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary)
-                _ _
-                (fun _ a b hPa hf => by
-                  split at hf
-                  · cases hf
-                  · split at hf
-                    · rename_i res hAtt
-                      cases hf; intro r hr; cases hr
-                      obtain ⟨_, _, hAtt⟩ := except_bind_ok hAtt
-                      obtain ⟨mp, _, hAtt⟩ := except_bind_ok hAtt
-                      obtain ⟨c, hSync, hPure⟩ := except_bind_ok hAtt
-                      cases hPure; exact syncAndEmit_verified mp c hSync
-                    · split at hf
-                      · split at hf
-                        · cases hf
-                        · cases hf; exact hPa
-                      · cases hf)
-                (fun _ a b hPa hf => by
-                  split at hf
-                  · cases hf; exact hPa
-                  · split at hf
-                    · cases hf
-                    · split at hf
-                      · split at hf
-                        · cases hf; exact hPa
-                        · cases hf
-                      · cases hf; exact hPa)
-                _ _ (fun _ hc => by cases hc) hLoop
-            split at hAfter
-            · rename_i res hSome
-              split at hAfter
-              · rename_i final hFin
-                cases hAfter; rw [finalizeAneCompile_cm_eq hFin]; exact hInvLoop res hSome
-              · exact hFallback hAfter
-            · exact hFallback hAfter
-          · exact hFallback hA
-        · exact hFallback hA
-      · split at hA
-        · split at hA
-          · split at hA
-            · split at hA
-              · split at hA
-                · rename_i c hSync
-                  split at hA
-                  · rename_i final hFin
-                    cases hA; rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified _ c hSync
-                  · exact hFallback hA
-                · exact hFallback hA
-              · exact hFallback hA
-            · exact hFallback hA
-          · exact hFallback hA
-        · exact hFallback hA
-    clear_value unstrippedMpRes
-    split at h
-    · split at h
-      · obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
-        rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified _ c hSync
-      · exact hAuto h
-    · exact hAuto h
+      clear_value jpFallback
+      cases hElig : Vane.Backend.Cascade.checkHStripEligible aneSplit with
+      | ok tup =>
+        rcases tup with ⟨hFull, _, radii, maxTasks⟩
+        rw [hElig] at hA; dsimp only at hA; clear hElig
+        refine except_ite_prop_branch_ok hA (fun hA => ?_) hFallback
+        cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
+        | none => rw [hStart] at hA; exact hFallback hA
+        | some startH =>
+          rw [hStart] at hA; clear hStart
+          obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok hA; clear hA
+          have hInvLoop : ∀ res, loopRes.2 = some res →
+              verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary := by
+            clear hAfter hFallback
+            exact forIn_range_inv
+              (P := fun st : Nat × Option (AneProgram × CompiledMachineProgram) =>
+                ∀ res, st.2 = some res →
+                  verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary)
+              _ _
+              (fun _ a step hPa hf =>
+                except_ite_branch_ok hf (fun hf => by cases hf; exact hPa) fun hf => by
+                  cases hAtt : (do
+                    let aneCasc ← Vane.Backend.Cascade.unrollHStripCascade aneSplit hFull radii maxTasks a.1
+                    let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
+                    let c ← syncAndEmit mp
+                    pure (aneCasc, c)) with
+                  | ok res =>
+                    rw [hAtt] at hf; cases hf; intro r hr; cases hr
+                    obtain ⟨_, mp, c, _, _, hSync, hPure⟩ := except_bind_3 hAtt
+                    cases hPure; exact syncAndEmit_verified mp c hSync
+                  | error msg =>
+                    rw [hAtt] at hf; dsimp only at hf
+                    exact except_ite_branch_ok hf
+                      (fun hf => except_ite_prop_branch_ok hf (fun hf => by cases hf; exact hPa) (fun hf => by cases hf; exact hPa))
+                      (fun hf => by cases hf; exact hPa))
+              _ _ (fun _ hc => by cases hc) hLoop
+          clear hLoop
+          cases hSome : loopRes.2 with
+          | none => rw [hSome] at hAfter; exact hFallback hAfter
+          | some res =>
+            rw [hSome] at hAfter; dsimp only at hAfter
+            cases hFin : finalizeAneCompile aneProg res.1 res.2 with
+            | error _ => rw [hFin] at hAfter; exact hFallback hAfter
+            | ok _ => rw [hFin] at hAfter; cases hAfter; rw [finalizeAneCompile_cm_eq hFin]; exact hInvLoop res hSome
+      | error _ =>
+        rw [hElig] at hA; dsimp only at hA; clear hElig
+        refine except_ite_branch_ok hA (fun hA => ?_) hFallback
+        cases hW : Vane.Backend.Cascade.cascadePass aneSplit { stripMode := .auto, allowSequenceWStrip := true } with
+        | error _ => rw [hW] at hA; exact hFallback hA
+        | ok wCasc =>
+          rw [hW] at hA; dsimp only at hA; clear hW
+          refine except_ite_prop_branch_ok hA (fun hA => ?_) hFallback
+          cases hMp : Vane.Backend.MemoryPlan.planMemory wCasc with
+          | error _ => rw [hMp] at hA; exact hFallback hA
+          | ok mp =>
+            rw [hMp] at hA; dsimp only at hA; clear hMp
+            cases hSync : syncAndEmit mp with
+            | error _ => rw [hSync] at hA; exact hFallback hA
+            | ok c =>
+              rw [hSync] at hA; dsimp only at hA
+              cases hFin : finalizeAneCompile aneProg wCasc c with
+              | error _ => rw [hFin] at hA; exact hFallback hA
+              | ok _ => rw [hFin] at hA; cases hA; rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
+    clear_value unstrippedMpRes jpAuto
+    cases unstrippedMpRes with
+    | error _ => exact hAuto h
+    | ok mp =>
+      dsimp only at h
+      refine except_ite_branch_ok h (fun h1 => ?_) hAuto
+      obtain ⟨c, hSync, hFin⟩ := except_bind_ok h1
+      rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
 
 /-- Every `.ok (aneOut, cm)` emitted by `compileAneProgram` passes `verifyHwxTasksWithFootprints`,
     producing footprints `fps` with `fps.size = cm.verifySummary.total`, `ExtProducersValid fps`,
@@ -1693,7 +1669,7 @@ theorem verifyScratchReadIntegrity_implies_ScratchDepDistFresh
     (hOk : verifyScratchReadIntegrity fps = .ok ()) :
     ScratchDepDistFresh fps := by
   intro i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
-  have ⟨h1, h2⟩ := verifyScratchReadIntegrity_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  obtain ⟨h1, h2⟩ := verifyScratchReadIntegrity_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
   exact ⟨fun hp1 => (h1 hp1).2, fun hp2 => (h2 hp2).2⟩
 
 /-- Direct TCB soundness: `verifyProgramHazards fps = .ok ()` implies `ScratchDepDistFresh fps`. -/
@@ -1702,7 +1678,7 @@ theorem verifyProgramHazards_implies_ScratchDepDistFresh
     (hOk : verifyProgramHazards fps = .ok ()) :
     ScratchDepDistFresh fps := by
   intro i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
-  have ⟨h1, h2⟩ := verifyProgramHazards_scratch_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  obtain ⟨h1, h2⟩ := verifyProgramHazards_scratch_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
   exact ⟨fun hp1 => (h1 hp1).2, fun hp2 => (h2 hp2).2⟩
 
 end Vane.Proofs
