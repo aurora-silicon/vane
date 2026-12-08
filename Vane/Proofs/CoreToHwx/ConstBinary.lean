@@ -62,6 +62,23 @@ private theorem log2_eq_of_bounds {n k : Nat} (hlo : 2 ^ k ≤ n) (hhi : n < 2 ^
   have hne : n ≠ 0 := Nat.ne_of_gt (Nat.lt_of_lt_of_le (Nat.two_pow_pos k) hlo)
   Nat.le_antisymm (Nat.le_of_lt_succ ((Nat.log2_lt hne).mpr hhi)) ((Nat.le_log2 hne).mpr hlo)
 
+private theorem top_le_iff_of_le_128 {m : Nat} {e : Int} (he : e ≤ 128) :
+    F16Exact.top.le ⟨false, m, e⟩ = true ↔ 2 ^ (128 - e).toNat ≤ m := by
+  unfold F16Exact.le F16Exact.top F16Exact.sigAt
+  simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+  rw [Int.min_eq_right he]; simp only [Int.sub_self, Int.toNat_zero, Int.pow_zero, Int.mul_one]
+  change ((1 : Nat) : Int) * ((2 : Nat) : Int) ^ (128 - e).toNat ≤ (m : Int) ↔ _
+  rw [Int.ofNat_one, Int.one_mul, ← Int.natCast_pow, Int.ofNat_le]
+
+private theorem top_le_false_of_lt {m b : Nat} {e : Int} (he : e + (b : Int) ≤ 128) (hm : m < 2 ^ b) :
+    F16Exact.top.le ⟨false, m, e⟩ = false := by
+  have he128 : e ≤ 128 := Int.le_trans (Int.le_add_of_nonneg_right (Int.natCast_nonneg b)) he
+  have hbLe : b ≤ (128 - e).toNat := Int.ofNat_le.mp (by
+    rw [Int.toNat_of_nonneg (Int.sub_nonneg.mpr he128)]
+    exact Int.add_sub_cancel (b : Int) e ▸ Int.sub_le_sub_right (Int.add_comm e (b : Int) ▸ he) e)
+  exact Bool.eq_false_iff.mpr fun hT =>
+    Nat.not_lt_of_ge ((top_le_iff_of_le_128 he128).mp hT) (Nat.lt_of_lt_of_le hm (Nat.pow_le_pow_right Nat.zero_lt_two hbLe))
+
 /-- `round16 (round11 v) = round16 v` for every `v : F16Exact`. -/
 theorem round16_round11 (v : F16Exact) :
     F16Exact.round16 (F16Exact.round11 v) = F16Exact.round16 v := by
@@ -82,23 +99,11 @@ theorem round16_round11 (v : F16Exact) :
       have hExpGe : (Nat.log2 v.mag : Int) + v.exp ≥ 16 := by
         by_cases hge : (Nat.log2 v.mag : Int) + v.exp ≥ 16
         · exact hge
-        · exfalso
-          have hlt16 : v.exp + (l : Int) ≤ 15 :=
-            Int.le_of_lt_add_one (Int.add_comm (l : Int) v.exp ▸ Int.lt_of_not_ge hge)
-          have hrLe5 : r.exp ≤ 5 := Int.sub_le_sub_right hlt16 10
-          have hrLe128 : r.exp ≤ 128 := Int.le_trans hrLe5 (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true rfl))
-          have h12Le : 12 ≤ (128 - r.exp).toNat :=
-            have hsub : (12 : Int) ≤ 128 - r.exp :=
-              Int.le_trans (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true rfl : 12 ≤ 123)) (Int.sub_le_sub_left hrLe5 128)
-            Int.ofNat_le.mp (Int.toNat_of_nonneg (Int.sub_nonneg.mpr hrLe128) ▸ hsub)
-          unfold F16Exact.le F16Exact.top F16Exact.sigAt at hClamp
-          simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at hClamp
-          rw [Int.min_eq_right hrLe128] at hClamp; simp only [Int.sub_self, Int.toNat_zero] at hClamp
-          change ((1 : Nat) : Int) * ((2 : Nat) : Int) ^ (128 - r.exp).toNat ≤ (n1 : Int) * (2 : Int) ^ 0 at hClamp
-          rw [Int.ofNat_one, Int.one_mul, Int.pow_zero, Int.mul_one, ← Int.natCast_pow] at hClamp
-          have hClampNat : 2 ^ (128 - r.exp).toNat ≤ n1 := Int.ofNat_le.mp hClamp
-          exact Nat.not_lt_of_ge (Nat.le_trans (Nat.pow_le_pow_right Nat.zero_lt_two h12Le) (Nat.le_trans hClampNat hn1Hi))
-            (nat_lt_of_ble rfl)
+        · have hrLe5 : r.exp ≤ 5 := Int.sub_le_sub_right
+            (show v.exp + (l : Int) ≤ 15 from Int.le_of_lt_add_one (Int.add_comm (l : Int) v.exp ▸ Int.lt_of_not_ge hge)) 10
+          exact absurd hClamp (Bool.false_ne_true ∘ (top_le_false_of_lt (b := 12)
+            (Int.le_trans (Int.add_le_add_right hrLe5 12) (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true rfl)))
+            (Nat.lt_of_le_of_lt hn1Hi (nat_lt_of_ble rfl))).symm.trans)
       rw [hTopVal]; unfold F16Exact.round16; simp only [h0b, Bool.false_eq_true, ↓reduceIte]
       by_cases h2048 : n1 = 2048
       · have h2048b : (scaleRna v.mag (10 - ↑(Nat.log2 v.mag)) == 2048) = true := beq_iff_eq.mpr h2048
@@ -268,6 +273,17 @@ private theorem uint16_eq_of_testBit {a b : UInt16}
 private theorem testBit_32768 {j : Nat} (hj : j ≠ 15) : Nat.testBit 32768 j = false := by
   rw [show (32768 : Nat) = 2 ^ 15 from rfl, Nat.testBit_two_pow, decide_eq_false (Ne.symm hj)]
 
+private theorem testBit_xor_sign_and_mask (b mask : UInt16) {sh w : Nat} (hsh : sh + w ≤ 15)
+    (hMaskLt : mask.toNat < 2 ^ w) (k : Nat) :
+    ((b.toNat ^^^ (0x8000 : UInt16).toNat).testBit (sh + k) && mask.toNat.testBit k) =
+    (b.toNat.testBit (sh + k) && mask.toNat.testBit k) := by
+  rw [Nat.testBit_xor]
+  by_cases hk : k < w
+  · rw [show (0x8000 : UInt16).toNat = 32768 from rfl,
+      testBit_32768 (Nat.ne_of_lt (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hk sh) hsh)), Bool.xor_false]
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hMaskLt (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.le_of_not_lt hk))),
+      Bool.and_false, Bool.and_false]
+
 private theorem ofBits_negF16CanonicalZero_sigAt (b : UInt16) :
     (F16Exact.ofBits (negF16CanonicalZero b)).sigAt
       (min (F16Exact.ofBits (negF16CanonicalZero b)).exp (F16Exact.ofBits b).exp) =
@@ -278,24 +294,14 @@ private theorem ofBits_negF16CanonicalZero_sigAt (b : UInt16) :
   · simp only [hz, ↓reduceIte]; rcases u16_and_7fff_eq_zero (beq_iff_eq.mp hz) with rfl | rfl <;> rfl
   · simp only [hz, Bool.false_eq_true, ↓reduceIte]
     have hXorF : ((b ^^^ 0x8000) &&& 0x3ff) = (b &&& 0x3ff) := uint16_eq_of_testBit fun k => by
-      simp only [UInt16.toNat_and, UInt16.toNat_xor, Nat.testBit_and, Nat.testBit_xor]
-      by_cases hk : k < 10
-      · rw [show (0x8000 : UInt16).toNat = 32768 from rfl,
-          testBit_32768 (Nat.ne_of_lt (Nat.lt_trans hk (nat_lt_of_ble rfl))), Bool.xor_false]
-      · rw [show (0x3ff : UInt16).toNat = 1023 from rfl,
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (nat_lt_of_ble rfl : (1023 : Nat) < 2 ^ 10)
-            (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.le_of_not_lt hk))),
-          Bool.and_false, Bool.and_false]
+      simp only [UInt16.toNat_and, UInt16.toNat_xor, Nat.testBit_and]
+      simpa only [Nat.zero_add] using
+        testBit_xor_sign_and_mask b 0x3ff (sh := 0) (w := 10) (Nat.le_of_ble_eq_true rfl) (nat_lt_of_ble rfl) k
     have hXorE : (((b ^^^ 0x8000) >>> (10 : UInt16)) &&& (0x1f : UInt16)) = ((b >>> (10 : UInt16)) &&& (0x1f : UInt16)) :=
       uint16_eq_of_testBit fun k => by
-        simp only [UInt16.toNat_and, UInt16.toNat_shiftRight, UInt16.toNat_xor, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_xor]
-        by_cases hk : k < 5
-        · rw [show (0x8000 : UInt16).toNat = 32768 from rfl, show (10 : UInt16).toNat % 16 = 10 from rfl,
-            testBit_32768 (Nat.ne_of_lt (Nat.add_lt_add_left hk 10)), Bool.xor_false]
-        · rw [show (0x1f : UInt16).toNat = 31 from rfl,
-            Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (nat_lt_of_ble rfl : (31 : Nat) < 2 ^ 5)
-              (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.le_of_not_lt hk))),
-            Bool.and_false, Bool.and_false]
+        simp only [UInt16.toNat_and, UInt16.toNat_shiftRight, UInt16.toNat_xor, Nat.testBit_and, Nat.testBit_shiftRight,
+          show (10 : UInt16).toNat % 16 = 10 from rfl]
+        exact testBit_xor_sign_and_mask b 0x1f (sh := 10) (w := 5) (Nat.le_refl _) (nat_lt_of_ble rfl) k
     have hXorSBit : ((b ^^^ 0x8000) >>> 15) = (b >>> 15) ^^^ 1 := uint16_eq_of_testBit fun k => by
       simp only [UInt16.toNat_shiftRight, UInt16.toNat_xor, Nat.testBit_shiftRight, Nat.testBit_xor]
       cases k with | zero => rfl | succ k' =>
@@ -369,23 +375,11 @@ private theorem round11_mul_negOne_sigAt (x : UInt16) :
     rw [show (1024 : Nat) = 2 ^ 10 from rfl, scaleRna_mul_two_pow (m := vx.mag) (k := 10) hmPos]
     unfold scaleRna; simp only [int10_sub_ge hLogLe, ↓reduceIte, int10_sub_toNat hLogLe]; rfl
   have hExpSubLe : vx.exp - (k : Int) ≤ vx.exp := Int.sub_le_self _ (Int.natCast_nonneg k)
-  have hExpSub128 : vx.exp - (k : Int) ≤ 128 :=
-    Int.le_trans hExpSubLe (Int.le_trans hExpLe (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true rfl)))
-  have hNotTop : F16Exact.top.le ⟨false, vx.mag * 2 ^ k, vx.exp - (k : Int)⟩ = false := by
-    unfold F16Exact.le F16Exact.top F16Exact.sigAt
-    simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_false_iff_not, Int.not_le]
-    rw [Int.min_eq_right hExpSub128]; simp only [Int.sub_self, Int.toNat_zero, Int.pow_zero, Int.mul_one]
-    have hProdLt : vx.mag * 2 ^ k < 2 ^ 21 :=
-      Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right hMagLt (Nat.two_pow_pos k))
-        (Nat.le_trans (Nat.mul_le_mul_left 2048 (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.sub_le 10 _))) (Nat.le_refl _))
-    have h21Le : 21 ≤ (128 - (vx.exp - (k : Int))).toNat :=
-      have h1 : (21 : Int) ≤ 128 - (vx.exp - (k : Int)) :=
-        Int.le_trans (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true rfl : 21 ≤ 122))
-          (Int.sub_le_sub_left (Int.le_trans hExpSubLe hExpLe) 128)
-      Int.ofNat_le.mp (Int.toNat_of_nonneg (Int.sub_nonneg.mpr hExpSub128) ▸ h1)
-    change ((vx.mag * 2 ^ k : Nat) : Int) < ((1 : Nat) : Int) * ((2 : Nat) : Int) ^ (128 - (vx.exp - (k : Int))).toNat
-    rw [Int.ofNat_one, Int.one_mul, ← Int.natCast_pow]
-    exact Int.ofNat_lt.mpr (Nat.lt_of_lt_of_le hProdLt (Nat.pow_le_pow_right Nat.zero_lt_two h21Le))
+  have hNotTop : F16Exact.top.le ⟨false, vx.mag * 2 ^ k, vx.exp - (k : Int)⟩ = false :=
+    top_le_false_of_lt (b := 21)
+      (Int.le_trans (Int.add_le_add_right (Int.le_trans hExpSubLe hExpLe) 21) (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true rfl)))
+      (Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right hMagLt (Nat.two_pow_pos k))
+        (Nat.le_trans (Nat.mul_le_mul_left 2048 (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.sub_le 10 _))) (Nat.le_refl _)))
   have hExpR11 : vx.exp + -10 + ((Nat.log2 vx.mag + 10 : Nat) : Int) - 10 = vx.exp - (k : Int) := by
     rw [show (k : Int) = (10 : Int) - (Nat.log2 vx.mag : Int) from Int.ofNat_sub hLogLe, Int.natCast_add]
     change vx.exp + -10 + ((Nat.log2 vx.mag : Int) + 10) - 10 = _
@@ -441,24 +435,26 @@ theorem peF16Binary_mul_canonicalZero_right (x w : UInt16) :
 -- ============================================================================
 
 private theorem macAdd_q15_zero (q : Nat) (neg : Bool) :
-    macAdd (if q ≥ q15OverflowLimit then
+    let acc : MacAcc := if q ≥ q15OverflowLimit then
         if neg then { val := 0, posInf := false, negInf := true } else { val := 0, posInf := true, negInf := false }
-      else { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false })
-      { val := 0, posInf := false, negInf := false } =
-    (if q ≥ q15OverflowLimit then
-        if neg then { val := 0, posInf := false, negInf := true } else { val := 0, posInf := true, negInf := false }
-      else { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }) := by
+      else { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
+    macAdd acc { val := 0, posInf := false, negInf := false } = acc := by
   by_cases hq : q ≥ q15OverflowLimit
   · simp only [hq, ↓reduceIte]; unfold macAdd; cases neg <;> rfl
   · simp only [hq, ↓reduceIte]
     have hlt : q < 2147483648 := Nat.lt_of_not_ge hq; unfold macAdd q15MaxVal q15MinVal
-    cases neg
-    · have h1 : ¬ ((q : Int) > 2147483647) := Int.not_lt.mpr (Int.ofNat_le.mpr (Nat.le_of_lt_succ hlt))
-      have h2 : ¬ ((q : Int) < -2147483648) := Int.not_lt.mpr (Int.le_trans (Int.neg_nonpos_of_nonneg (Int.natCast_nonneg 2147483648)) (Int.natCast_nonneg q))
-      simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte, Int.add_zero, h1, h2]
-    · have h1 : ¬ (-(q : Int) > 2147483647) := Int.not_lt.mpr (Int.le_trans (Int.neg_nonpos_of_nonneg (Int.natCast_nonneg q)) (Int.natCast_nonneg _))
-      have h2 : ¬ (-(q : Int) < -2147483648) := Int.not_lt.mpr (Int.neg_le_neg (Int.ofNat_le.mpr (Nat.le_of_lt hlt)))
-      simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte, Int.add_zero, h1, h2]
+    have hNoSat : ∀ v : Int, v ≤ 2147483647 → -2147483648 ≤ v →
+        (if v + 0 > 2147483647 then ({ val := 0, posInf := true, negInf := false } : MacAcc)
+         else if v + 0 < -2147483648 then { val := 0, posInf := false, negInf := true }
+         else { val := v + 0, posInf := false, negInf := false }) = { val := v, posInf := false, negInf := false } :=
+      fun v h1 h2 => by
+        simp only [Int.add_zero, show ¬ (v > 2147483647) from Int.not_lt.mpr h1,
+          show ¬ (v < -2147483648) from Int.not_lt.mpr h2, ↓reduceIte]
+    cases neg <;> simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte]
+    · exact hNoSat _ (Int.ofNat_le.mpr (Nat.le_of_lt_succ hlt))
+        (Int.le_trans (Int.neg_nonpos_of_nonneg (Int.natCast_nonneg 2147483648)) (Int.natCast_nonneg q))
+    · exact hNoSat _ (Int.le_trans (Int.neg_nonpos_of_nonneg (Int.natCast_nonneg q)) (Int.natCast_nonneg _))
+        (Int.neg_le_neg (Int.ofNat_le.mpr (Nat.le_of_lt hlt)))
 
 private theorem macAdd_zero_right (b : UInt16) :
     macAdd (biasToQ15 b) { val := 0, posInf := false, negInf := false } = biasToQ15 b := by
@@ -601,15 +597,11 @@ private theorem tensorValToTensor_cast {d1 d2 : TensorDims} (hd : d1 = d2)
 
 private theorem envSetOpt2_lt {cond : Prop} [Decidable cond] (e : Env UInt16) (k : Nat) (t0 t1 : TensorVal UInt16) {v : Nat} (hv : v < k) :
     (if cond then Env.set (Env.set e k t0) (k + 1) t1 else Env.set e k t0) v = e v := by
-  by_cases hc : cond
-  · simp only [hc, ↓reduceIte]; rw [envSet_ne _ (Nat.ne_of_lt (Nat.lt_succ_of_lt hv)), envSet_ne _ (Nat.ne_of_lt hv)]
-  · simp only [hc, ↓reduceIte]; rw [envSet_ne _ (Nat.ne_of_lt hv)]
+  by_cases hc : cond <;> simp only [hc, ↓reduceIte, envSet_ne _ (Nat.ne_of_lt (Nat.lt_succ_of_lt hv)), envSet_ne _ (Nat.ne_of_lt hv)]
 
 private theorem envSetOpt2_at {cond : Prop} [Decidable cond] (e : Env UInt16) (k : Nat) (t0 t1 : TensorVal UInt16) :
     (if cond then Env.set (Env.set e k t0) (k + 1) t1 else Env.set e k t0) k = some t0 := by
-  by_cases hc : cond
-  · simp only [hc, ↓reduceIte]; rw [envSet_ne _ (Nat.ne_of_lt (Nat.lt_succ_self _)), envSet_self]
-  · simp only [hc, ↓reduceIte]; rw [envSet_self]
+  by_cases hc : cond <;> simp only [hc, ↓reduceIte, envSet_ne _ (Nat.ne_of_lt (Nat.lt_succ_self _)), envSet_self]
 
 private theorem optStep_bnds {α : Type} {cond : Prop} [Decidable cond] (a b : α) (k : ValueId) :
     let p := if cond then (a, k + 1, k + 2) else (b, k, k + 1)
@@ -729,9 +721,9 @@ theorem buildMaterializeConstDagNodes_satisfies
       envC curV1 = some tCur ∧ ∀ (wIdx : Fin wc) (chIdx : Fin ch) (u : Fin 1),
         tensorValToTensor preTrD tCur hCurSh wIdx chIdx u = words.getD (chIdx.val * wc + wIdx.val) 0x0000 := by
     by_cases hChGt : ch > 1
-    · have hCurEq : curV1 = nid0 + 1 := by dsimp only [curV1, p1]; simp only [hChGt, ↓reduceIte]
-      refine ⟨tPre, rfl, ?_, fun wIdx chIdx u => tensorToTensorVal_data_flatIdx4D preTrD _ wIdx chIdx u⟩
-      rw [hEnvC_of_lt_v2 curV1 hCurV1Lt, hCurEq]; dsimp only [envA]; simp only [hChGt, ↓reduceIte, envSet_self]
+    · refine ⟨tPre, rfl, ?_, fun wIdx chIdx u => tensorToTensorVal_data_flatIdx4D preTrD _ wIdx chIdx u⟩
+      rw [hEnvC_of_lt_v2 curV1 hCurV1Lt, show curV1 = nid0 + 1 by dsimp only [curV1, p1]; simp only [hChGt, ↓reduceIte]]
+      dsimp only [envA]; simp only [hChGt, ↓reduceIte, envSet_self]
     · have hChEq1 : ch = 1 := Nat.le_antisymm (Nat.not_lt.mp hChGt) hChPos
       have hFlatEqPre : flatD = preTrD := by dsimp only [flatD, preTrD, total]; rw [hChEq1, Nat.one_mul]
       refine ⟨t0, by rw [show t0.shape = [1, flatD.c, flatD.h, flatD.w] from rfl, hFlatEqPre],
@@ -745,8 +737,7 @@ theorem buildMaterializeConstDagNodes_satisfies
         tensorValToTensor { c := cc, h := hc, w := wc } tMat hsh c0 r0 col0 =
           words.getD (flatIdx4D { c := cc, h := hc, w := wc } c0.val r0.val col0.val) 0x0000 := by
     by_cases hCcGt : cc > 1
-    · have hFv : finalV = v2 + 1 := by dsimp only [finalV, p2]; simp only [hCcGt, ↓reduceIte]
-      exact ⟨tFinal, rfl, by rw [hFv]; dsimp only [envC]; simp only [hCcGt, ↓reduceIte, envSet_self],
+    · exact ⟨tFinal, rfl, by rw [show finalV = v2 + 1 by dsimp only [finalV, p2]; simp only [hCcGt, ↓reduceIte]]; dsimp only [envC]; simp only [hCcGt, ↓reduceIte, envSet_self],
         fun c0 r0 col0 => tensorToTensorVal_data_flatIdx4D { c := cc, h := hc, w := wc } _ c0 r0 col0⟩
     · have hCcEq1 : cc = 1 := Nat.le_antisymm (Nat.not_lt.mp hCcGt) hcPos
       have hPostEq : postTrD = { c := cc, h := hc, w := wc } := by dsimp only [postTrD, ch]; rw [hCcEq1, Nat.one_mul]
@@ -930,20 +921,14 @@ private theorem buildWideConstChunks_satisfies
       have hCw128 : cw = 128 := by
         by_cases h128 : 128 ≤ cDims.w - w0
         · exact Nat.min_eq_left h128
-        · exfalso
-          have hEq : cw = cDims.w - w0 := Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge h128))
-          have hGe : cDims.w ≤ col.val :=
-            calc cDims.w = w0 + (cDims.w - w0) := (Nat.add_sub_of_le (Nat.le_of_lt hw0Lt)).symm
-              _ ≤ w0 + (col.val - w0) := Nat.add_le_add_left (hEq ▸ hcwLe) w0
-              _ = col.val := Nat.add_sub_of_le hColGe
-          exact Nat.not_lt_of_ge hGe col.isLt
+        · exact absurd col.isLt (Nat.not_lt_of_ge (Nat.le_trans (Nat.le_of_eq (Nat.add_sub_of_le (Nat.le_of_lt hw0Lt)).symm)
+            (Nat.le_trans (Nat.add_le_add_left (Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge h128)) ▸ hcwLe) w0)
+              (Nat.le_of_eq (Nat.add_sub_of_le hColGe)))))
       have hColGe1 : (ci + 1) * 128 ≤ col.val := by
         rw [Nat.add_mul, Nat.one_mul, ← Nat.add_sub_of_le hColGe]
         exact Nat.add_le_add_left (hCw128 ▸ hcwLe) (ci * 128)
-      have hSubEq : col.val - ci * 128 - chunkD.w = col.val - (ci + 1) * 128 := by
-        change col.val - ci * 128 - cw = _
-        rw [hCw128, Nat.sub_sub, ← Nat.succ_mul]
-      rw [hSubEq]
+      rw [show col.val - ci * 128 - chunkD.w = col.val - (ci + 1) * 128 by
+        change col.val - ci * 128 - cw = _; rw [hCw128, Nat.sub_sub, ← Nat.succ_mul]]
       exact hPixRest ch r col hColGe1
 
 /-- Pure soundness of `buildMaterializeConst4DDagNodes` for ANY positive width `cDims.w ≥ 1`
@@ -1198,10 +1183,8 @@ private theorem envSet_agree_base {synthBase outId : ValueId} {cEnv baseEnv : En
 
 private theorem envSet_synth_agree_base {synthBase nid outId : ValueId} {cEnv baseEnv : Env UInt16} {tSynth tyVal : TensorVal UInt16}
     (hNidGe : synthBase ≤ nid) (hAgree : ∀ v < synthBase, baseEnv v = cEnv v) :
-    ∀ v < synthBase, Env.set (Env.set baseEnv nid tSynth) outId tyVal v = Env.set cEnv outId tyVal v := fun v hv => by
-  unfold Env.set; by_cases heq : (v == outId) = true
-  · simp only [heq, ↓reduceIte]
-  · simp only [heq, beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hNidGe)), Bool.false_eq_true, ↓reduceIte, hAgree v hv]
+    ∀ v < synthBase, Env.set (Env.set baseEnv nid tSynth) outId tyVal v = Env.set cEnv outId tyVal v :=
+  envSet_agree_base fun v hv => (envSet_ne _ (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hNidGe)) _).trans (hAgree v hv)
 
 private theorem envSet_synth_pres {synthBase nid outId : ValueId} {baseEnv : Env UInt16} {tSynth tyVal : TensorVal UInt16} (hOutLt : outId < synthBase) :
     (∀ v, synthBase ≤ v → v < nid → Env.set (Env.set baseEnv nid tSynth) outId tyVal v = baseEnv v) ∧
@@ -1238,6 +1221,99 @@ private theorem matNodes_lift_final
         cases hlv : lookupLogicalShape sEnv v with
         | none => rw [hlv] at hs; cases hs
         | some entry => rw [hPresShape v entry.1 entry.2 hlv]; rfl⟩⟩
+
+section ConstBinFinish
+
+variable {synthBase nextSynthId nid1 outId : ValueId} {outLog : List Nat} {outDims : TensorDims}
+  {sEnv : CoreShapeEnv} {constEnv : CoreConstEnv} {mat1 : CoreMatState}
+  {cEnv cEnvExt cEnvMat : Env UInt16} {tyVal : TensorVal UInt16} {matNodes : List DagAneNode}
+
+private def CoreConstBinPost (synthBase nextSynthId nextSynthId' outId : ValueId)
+    (outLog : List Nat) (outDims : TensorDims) (sEnv : CoreShapeEnv) (constEnv : CoreConstEnv)
+    (mat' : CoreMatState) (cEnv cEnvExt : Env UInt16) (tyVal : TensorVal UInt16) (cNodes1 : List DagAneNode) : Prop :=
+  ∃ cEnvExt' : Env UInt16, nextSynthId ≤ nextSynthId' ∧
+    (∀ v < synthBase, cEnvExt' v = Env.set cEnv outId tyVal v) ∧
+    (∀ v, synthBase ≤ v → v < nextSynthId → cEnvExt' v = cEnvExt v) ∧
+    CoreMatStateValid synthBase nextSynthId' ((outId, outLog, outDims) :: sEnv) constEnv cEnvExt' mat' ∧
+    (∀ cn ∈ cNodes1, CoreNodeSatisfied cEnvExt' cn ∧ cn.outId < nextSynthId' ∧
+      (cn.outId < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) cn.outId).isSome = true) ∧
+      (∀ v ∈ cn.inIds, v < nextSynthId' ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true)))
+
+private def mkInvTensor {invDims : TensorDims} (invAct : NeActOpDesc) (invTv : TensorVal UInt16)
+    (hInvLog : logicalToDims? invTv.shape = some invDims) : TensorVal UInt16 :=
+  tensorToTensorVal invDims (fun ch r col => invAct.eval (tensorValToTensorLogical invDims invTv hInvLog ch r col))
+
+variable (hNid1Ge : nextSynthId ≤ nid1)
+  (hPresShape : ∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) → lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v = some (logSh, d))
+  (hMatAgree : ∀ v < nextSynthId, cEnvMat v = cEnvExt v)
+  (hMatValid1 : CoreMatStateValid synthBase nid1 sEnv constEnv cEnvMat mat1)
+  (hMatNodes : ∀ cn ∈ matNodes, CoreNodeSatisfied cEnvMat cn ∧ synthBase ≤ cn.outId ∧ cn.outId < nid1 ∧
+    ∀ v ∈ cn.inIds, v < nid1 ∧ (v < synthBase → (lookupLogicalShape sEnv v).isSome = true))
+  (hBaseLe : synthBase ≤ nextSynthId) (hOutLt : outId < synthBase)
+  (hFreshS : lookupLogicalShape sEnv outId = none) (hExtAgree : ∀ v < synthBase, cEnvExt v = cEnv v)
+
+include hNid1Ge hPresShape hMatAgree hMatValid1 hMatNodes hBaseLe hOutLt hFreshS hExtAgree
+
+private theorem finishConstBin {nidF : ValueId} {envF : Env UInt16} {extra : List DagAneNode} {lastNode : DagAneNode}
+    (hNidFGe : nid1 ≤ nidF)
+    (hAgreeMat : ∀ v < synthBase, envF v = Env.set cEnvMat outId tyVal v)
+    (hPresSyn : ∀ v, synthBase ≤ v → v < nid1 → envF v = cEnvMat v)
+    (hExtra : ∀ cn ∈ extra, CoreNodeSatisfied envF cn ∧ cn.outId < nidF ∧
+      (cn.outId < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) cn.outId).isSome = true) ∧
+      ∀ v ∈ cn.inIds, v < nidF ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true))
+    (hLastOut : lastNode.outId = outId) (hSatLast : CoreNodeSatisfied envF lastNode)
+    (hInLast : ∀ v ∈ lastNode.inIds, v < nidF ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true)) :
+    CoreConstBinPost synthBase nextSynthId nidF outId outLog outDims sEnv constEnv mat1 cEnv cEnvExt tyVal
+      (matNodes ++ (extra ++ [lastNode])) :=
+  ⟨envF, Nat.le_trans hNid1Ge hNidFGe,
+    fun v hv => (hAgreeMat v hv).trans (envSet_agree_base (fun u hu => (hMatAgree u (Nat.lt_of_lt_of_le hu hBaseLe)).trans (hExtAgree u hu)) v hv),
+    fun v hlo hhi => (hPresSyn v hlo (Nat.lt_of_lt_of_le hhi hNid1Ge)).trans (hMatAgree v hhi),
+    coreMatStateValid_mono hNidFGe hPresShape (fun _ _ _ h => h) hPresSyn hMatValid1,
+    fun cn hcn => (List.mem_append.mp hcn).elim
+      (matNodes_lift_final hNidFGe hPresShape hPresSyn
+        (fun v hv hs => (hAgreeMat v hv).trans (envSet_ne _ (fun hEq => by subst hEq; simp only [hFreshS, Option.isSome_none, Bool.false_eq_true] at hs) _))
+        hMatNodes cn)
+      fun hTail => (List.mem_append.mp hTail).elim (hExtra cn) fun h => by
+        cases List.mem_singleton.mp h
+        exact ⟨hSatLast, hLastOut ▸ Nat.lt_of_lt_of_le hOutLt (Nat.le_trans hBaseLe (Nat.le_trans hNid1Ge hNidFGe)),
+          fun _ => by rw [hLastOut]; simp only [lookupLogicalShape, beq_self_eq_true, ↓reduceIte, Option.isSome_some], hInLast⟩⟩
+
+private theorem finishSingleNode {lastNode : DagAneNode} (hLastOut : lastNode.outId = outId)
+    (hSatLast : CoreNodeSatisfied (Env.set cEnvMat outId tyVal) lastNode)
+    (hInLast : ∀ v ∈ lastNode.inIds, v < nid1 ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true)) :
+    CoreConstBinPost synthBase nextSynthId nid1 outId outLog outDims sEnv constEnv mat1 cEnv cEnvExt tyVal (matNodes ++ [lastNode]) :=
+  finishConstBin (extra := []) hNid1Ge hPresShape hMatAgree hMatValid1 hMatNodes hBaseLe hOutLt hFreshS hExtAgree (Nat.le_refl _)
+    (fun _ _ => rfl) (fun _ hlo _ => envSet_ne _ (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo)) _) (fun _ h => by cases h) hLastOut hSatLast hInLast
+
+private theorem finishInvPair {invInId : ValueId} {invDims : TensorDims} {invTv : TensorVal UInt16}
+    {invAct : NeActOpDesc} {lastNode : DagAneNode}
+    (hInvLog : logicalToDims? invTv.shape = some invDims) (hInvPos : 0 < invDims.c ∧ 0 < invDims.h ∧ 0 < invDims.w)
+    (hLastOut : lastNode.outId = outId)
+    (hInvInBnd : invInId < nid1 ∧ (invInId < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) invInId).isSome = true))
+    (hInLast : ∀ v ∈ lastNode.inIds, v < nid1 + 1 ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true))
+    (hInvInEnv : Env.set (Env.set cEnvMat nid1 (mkInvTensor invAct invTv hInvLog)) outId tyVal invInId = some invTv)
+    (hSatLast : let tInv := mkInvTensor invAct invTv hInvLog; let envF := Env.set (Env.set cEnvMat nid1 tInv) outId tyVal
+      ∀ (hTInvLog : logicalToDims? tInv.shape = some invDims), envF nid1 = some tInv →
+        (∀ ch r col, tensorValToTensorLogical invDims tInv hTInvLog ch r col =
+          invAct.eval (tensorValToTensorLogical invDims invTv hInvLog ch r col)) → CoreNodeSatisfied envF lastNode) :
+    CoreConstBinPost synthBase nextSynthId (nid1 + 1) outId outLog outDims sEnv constEnv mat1 cEnv cEnvExt tyVal
+      (matNodes ++ [.unary invInId nid1 invDims (.neAct invAct), lastNode]) := by
+  let tInv := mkInvTensor invAct invTv hInvLog; have hTInvLog := logicalToDims_of_4D (d := invDims) hInvPos
+  have hNid1GeBase : synthBase ≤ nid1 := Nat.le_trans hBaseLe hNid1Ge
+  rcases envSet_synth_pres (nid := nid1) (baseEnv := cEnvMat) (tSynth := tInv) (tyVal := tyVal) hOutLt with ⟨hPresSynF, hInvEnvF'⟩
+  have hTInvPix : ∀ ch r col, tensorValToTensorLogical invDims tInv hTInvLog ch r col =
+      invAct.eval (tensorValToTensorLogical invDims invTv hInvLog ch r col) := fun ch r col => tensorToTensorVal_data_flatIdx4D invDims _ ch r col
+  exact finishConstBin (extra := [.unary invInId nid1 invDims (.neAct invAct)])
+    hNid1Ge hPresShape hMatAgree hMatValid1 hMatNodes hBaseLe hOutLt hFreshS hExtAgree (Nat.le_succ _)
+    (envSet_synth_agree_base hNid1GeBase fun _ _ => rfl) hPresSynF
+    (fun _ h => by
+      cases List.mem_singleton.mp h
+      exact ⟨⟨invTv, tInv, hInvLog, hTInvLog, hInvInEnv, hInvEnvF' hNid1GeBase, hTInvPix⟩,
+        Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hNid1GeBase),
+        fun _ hv => by cases List.mem_singleton.mp hv; exact ⟨Nat.lt_succ_of_lt hInvInBnd.1, hInvInBnd.2⟩⟩)
+    hLastOut (hSatLast hTInvLog (hInvEnvF' hNid1GeBase) hTInvPix) hInLast
+
+end ConstBinFinish
 
 theorem extractCoreConstBinary_step
     {synthBase nextSynthId nextSynthId' : ValueId}
@@ -1291,60 +1367,52 @@ theorem extractCoreConstBinary_step
         (cn.outId < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) cn.outId).isSome = true) ∧
         (∀ v ∈ cn.inIds, v < nextSynthId' ∧
           (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true))) := by
-  have hXLt : xId < synthBase := by
-    obtain ⟨p, hp, hpid⟩ := lookupLogicalShape_mem_id hXSh; rw [← hpid]; exact hShapeLt p hp
+  have hXLt : xId < synthBase := by obtain ⟨p, hp, hpid⟩ := lookupLogicalShape_mem_id hXSh; rw [← hpid]; exact hShapeLt p hp
   have hXPos := logicalToDims_pos hTxLog
   unfold extractCoreConstBinary? at hExt
-  obtain ⟨hMaxBad, hExt1⟩ := option_ite_none_some hExt; clear hExt
+  obtain ⟨hMaxBad, hExt1⟩ := option_ite_none_some hExt; obtain ⟨_, hExt2⟩ := option_ite_none_some hExt1
   have hMaxLen : max xLog.length cSh.length = outLog.length := bne_eq_false_iff_eq.mp hMaxBad
-  clear hMaxBad
-  obtain ⟨_, hExt2⟩ := option_ite_none_some hExt1; clear hExt1
   cases hAlignX : alignToLogical? xLog outLog with
-  | none =>
-    cases hAlignC : alignToLogical? cSh outLog <;> (rw [hAlignX, hAlignC] at hExt2; cases hExt2)
+  | none => cases hAlignC : alignToLogical? cSh outLog <;> (rw [hAlignX, hAlignC] at hExt2; cases hExt2)
   | some xAlDims =>
   cases hAlignC : alignToLogical? cSh outLog with
   | none => rw [hAlignX, hAlignC] at hExt2; cases hExt2
   | some cDims =>
   rw [hAlignX, hAlignC] at hExt2; dsimp only at hExt2
-  obtain ⟨hAlNe, hExt3⟩ := option_ite_none_some hExt2; clear hExt2
+  obtain ⟨hAlNe, hExt3⟩ := option_ite_none_some hExt2
   have hAlEq : xAlDims = xDims := tensorDims_eq_of_not_bne_c2a (fun h => Bool.false_ne_true (hAlNe.symm.trans h))
-  clear hAlNe; subst xAlDims
+  subst xAlDims; clear hExt hExt1 hExt2 hMaxBad hAlNe
   have hCPos := alignToLogical_pos hAlignC
   have hCProd : shapeProd tcVal.shape = cDims.c * (cDims.h * cDims.w) := hTcSh ▸ shapeProd_of_alignToLogical hAlignC
   have hXProd : shapeProd txVal.shape = xDims.c * (xDims.h * xDims.w) := shapeProd_of_logicalToDims hTxLog
   let lhsVal := if constOnLeft then tcVal else txVal; let rhsVal := if constOnLeft then txVal else tcVal
   let lhsDims := if constOnLeft then cDims else xDims; let rhsDims := if constOnLeft then xDims else cDims
-  obtain ⟨hBad, hExt4⟩ := option_ite_none_some hExt3; clear hExt3
-  have hBad' := Bool.or_eq_false_iff.mp hBad; clear hBad
+  obtain ⟨hBad, hExt4⟩ := option_ite_none_some hExt3; have hBad' := Bool.or_eq_false_iff.mp hBad
   have hCWordsSz : cWords.size = cDims.c * (cDims.h * cDims.w) := bne_eq_false_iff_eq.mp hBad'.1
-  have hBc : bcastCompatible lhsDims rhsDims outDims = true := by
-    have h2 := hBad'.2; rw [Bool.not_eq_false'] at h2; exact h2
-  clear hBad'
-  have hLhsPos : 0 < lhsDims.c ∧ 0 < lhsDims.h ∧ 0 < lhsDims.w := by cases constOnLeft <;> assumption
-  have hRhsPos : 0 < rhsDims.c ∧ 0 < rhsDims.h ∧ 0 < rhsDims.w := by cases constOnLeft <;> assumption
-  rcases bcastCompatible_props hLhsPos hRhsPos hBc with ⟨hOutBcast, hBxL, hBxR⟩
-  have hMaxLR : max lhsVal.shape.length rhsVal.shape.length = outTy.shape.toList.length := by
+  have hBc : bcastCompatible lhsDims rhsDims outDims = true := by have h2 := hBad'.2; rw [Bool.not_eq_false'] at h2; exact h2
+  clear hExt3 hBad hBad'
+  have ⟨hLhsPos, hRhsPos, hMaxLR, hAlignL, hAlignR, hLProd, hRProd⟩ :
+      (0 < lhsDims.c ∧ 0 < lhsDims.h ∧ 0 < lhsDims.w) ∧ (0 < rhsDims.c ∧ 0 < rhsDims.h ∧ 0 < rhsDims.w) ∧
+      max lhsVal.shape.length rhsVal.shape.length = outTy.shape.toList.length ∧
+      alignToLogical? lhsVal.shape outTy.shape.toList = some lhsDims ∧
+      alignToLogical? rhsVal.shape outTy.shape.toList = some rhsDims ∧
+      shapeProd lhsVal.shape = lhsDims.c * (lhsDims.h * lhsDims.w) ∧
+      shapeProd rhsVal.shape = rhsDims.c * (rhsDims.h * rhsDims.w) := by
     cases constOnLeft
-    · rw [show lhsVal = txVal from rfl, show rhsVal = tcVal from rfl, hTxSh, hTcSh, hOutEq, hMaxLen]
-    · rw [show lhsVal = tcVal from rfl, show rhsVal = txVal from rfl, hTxSh, hTcSh, hOutEq, Nat.max_comm, hMaxLen]
-  have hAlignL : alignToLogical? lhsVal.shape outTy.shape.toList = some lhsDims := by
-    cases constOnLeft with | false => exact hTxSh.symm ▸ hOutEq.symm ▸ hAlignX | true => exact hTcSh.symm ▸ hOutEq.symm ▸ hAlignC
-  have hAlignR : alignToLogical? rhsVal.shape outTy.shape.toList = some rhsDims := by
-    cases constOnLeft with | false => exact hTcSh.symm ▸ hOutEq.symm ▸ hAlignC | true => exact hTxSh.symm ▸ hOutEq.symm ▸ hAlignX
-  have hLProd : shapeProd lhsVal.shape = lhsDims.c * (lhsDims.h * lhsDims.w) := by cases constOnLeft <;> assumption
-  have hRProd : shapeProd rhsVal.shape = rhsDims.c * (rhsDims.h * rhsDims.w) := by cases constOnLeft <;> assumption
+    · exact ⟨hXPos, hCPos, by rw [show lhsVal = txVal from rfl, show rhsVal = tcVal from rfl, hTxSh, hTcSh, hOutEq, hMaxLen],
+        hTxSh.symm ▸ hOutEq.symm ▸ hAlignX, hTcSh.symm ▸ hOutEq.symm ▸ hAlignC, hXProd, hCProd⟩
+    · exact ⟨hCPos, hXPos, by rw [show lhsVal = tcVal from rfl, show rhsVal = txVal from rfl, hTxSh, hTcSh, hOutEq, Nat.max_comm, hMaxLen],
+        hTcSh.symm ▸ hOutEq.symm ▸ hAlignC, hTxSh.symm ▸ hOutEq.symm ▸ hAlignX, hCProd, hXProd⟩
+  rcases bcastCompatible_props hLhsPos hRhsPos hBc with ⟨hOutBcast, hBxL, hBxR⟩
   have hEvalUnpack := evalCoreBinaryVal_unpack hFp16 hMaxLR hOutLog hAlignL hAlignR
     hLProd hRProd hOutBcast hBxL hBxR hTyLog hEval
   clear hMaxLen hMaxLR hAlignX hAlignC hAlignL hAlignR hFp16 hOutEq hOutLog hOutBcast hBc hEval hTxSh hTcSh
-  have hAlignedXEq : tensorValToTensorAligned xDims txVal hXProd = tensorValToTensorLogical xDims rxVal hRxLog := by
-    funext ch r col; exact (hXPix ch r col).symm
+  have hAlignedXEq : tensorValToTensorAligned xDims txVal hXProd = tensorValToTensorLogical xDims rxVal hRxLog :=
+    funext fun ch => funext fun r => funext fun col => (hXPix ch r col).symm
   have hAlignedCEq : ∀ (ch : Fin cDims.c) (r : Fin cDims.h) (col : Fin cDims.w),
       tensorValToTensorAligned cDims tcVal hCProd ch r col = cWords.getD (flatIdx4D cDims ch.val r.val col.val) 0x0000 :=
     fun _ _ _ => hTcData _
   clear hXPix hTcData
-  have hOutLookup : (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) outId).isSome = true := by
-    simp only [lookupLogicalShape, beq_self_eq_true, ↓reduceIte, Option.isSome_some]
   generalize hUnifDef : (if outDims == xDims && (bop == .add || bop == .sub || bop == .mul || bop == .div) then
       uniformFiniteF16? cWords else none) = unifSc? at hExt4
   cases unifSc? with
@@ -1353,157 +1421,116 @@ theorem extractCoreConstBinary_step
         uniformFiniteF16? cWords = some scBits := option_ite_some_none hUnifDef
     have hDimEq : outDims = xDims := tensorDims_eq_of_beq (Bool.and_eq_true _ _ |>.mp hCondUnif.1).1
     rcases uniformFiniteF16_spec hCondUnif.2 with ⟨hScFin, hAllSc⟩
-    clear hUnifDef hCondUnif htyped hShapeLt hCLu hFreshS hCPos hLhsPos hRhsPos hXPos
-    have hCValCanon : ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w) (hbc : BcastValid cDims outDims),
+    clear hUnifDef hCondUnif htyped hShapeLt hCLu hCPos hLhsPos hRhsPos hXPos
+    have hCValCanon : ∀ ch r col (hbc : BcastValid cDims outDims),
         canonicalZeroF16 ((tensorValToTensorAligned cDims tcVal hCProd).bget hbc ch r col) = scBits := fun ch r col hbc => by
       unfold Tensor.bget; rw [hAlignedCEq]
       exact hAllSc _ (hCWordsSz ▸ shapeProd_dimsToShape4D cDims ▸ flatIdx4D_lt cDims _ _ _)
-    have hLRVals : ∀ ch r col,
-        (constOnLeft = false →
-          (tensorValToTensorAligned lhsDims lhsVal hLProd).bget hBxL ch r col =
-            tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col ∧
-          canonicalZeroF16 ((tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col) = scBits) ∧
-        (constOnLeft = true →
-          canonicalZeroF16 ((tensorValToTensorAligned lhsDims lhsVal hLProd).bget hBxL ch r col) = scBits ∧
-          (tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col =
-            tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col) := fun ch r col => by
-      cases constOnLeft
-      · refine ⟨fun _ => ⟨?_, hCValCanon ch r col hBxR⟩, fun h => by cases h⟩
-        subst hDimEq; change (tensorValToTensorAligned outDims txVal hXProd).bget hBxL ch r col = _
-        rw [hAlignedXEq, bget_same_dims]
-      · refine ⟨(fun h => by cases h), fun _ => ⟨hCValCanon ch r col hBxL, ?_⟩⟩
-        subst hDimEq; change (tensorValToTensorAligned outDims txVal hXProd).bget hBxR ch r col = _
-        rw [hAlignedXEq, bget_same_dims]
-    have finishChain1 : ∀ (dagOp : DagNodeOp),
-        (∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
-          tensorValToTensorLogical outDims tyVal hTyLog ch r col =
-            evalDagUnaryOp dagOp (tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col)) →
-        ∃ cEnvExt' : Env UInt16, nextSynthId ≤ nextSynthId ∧
-          (∀ v < synthBase, cEnvExt' v = Env.set cEnv outId tyVal v) ∧
-          (∀ v, synthBase ≤ v → v < nextSynthId → cEnvExt' v = cEnvExt v) ∧
-          CoreMatStateValid synthBase nextSynthId ((outId, outLog, outDims) :: sEnv) constEnv cEnvExt' mat ∧
-          (∀ cn ∈ [DagAneNode.unary xId outId outDims dagOp],
-            CoreNodeSatisfied cEnvExt' cn ∧ cn.outId < nextSynthId ∧
-            (cn.outId < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) cn.outId).isSome = true) ∧
-            (∀ v ∈ cn.inIds, v < nextSynthId ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true))) := by
-      intro dagOp hEq
-      have hAgree1 := envSet_agree_base (outId := outId) (tyVal := tyVal) hExtAgree
-      have hPresSyn1 : ∀ v, synthBase ≤ v → v < nextSynthId → Env.set cEnvExt outId tyVal v = cEnvExt v :=
-        fun v hlo _ => envSet_ne _ (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo)) _
-      refine ⟨Env.set cEnvExt outId tyVal, Nat.le_refl _, hAgree1, hPresSyn1,
-        coreMatStateValid_mono (Nat.le_refl _) hPresShape (fun _ _ _ h => h) hPresSyn1 hMatValid, fun cn hcn => ?_⟩
-      cases List.mem_singleton.mp hcn
-      exact ⟨⟨rxVal, tyVal, hDimEq ▸ hRxLog, hTyLog,
-          (hAgree1 xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv), envSet_self .., hEq⟩,
-        Nat.lt_of_lt_of_le hOutLt hBaseLe, fun _ => hOutLookup, fun v hv => by
-          cases List.mem_singleton.mp hv
-          exact ⟨Nat.lt_of_lt_of_le hXLt hBaseLe, fun _ => by rw [hPresShape xId rxLog xDims hXSh]; rfl⟩⟩
+    have hXBget : ∀ ch r col (hbc : BcastValid xDims outDims),
+        (tensorValToTensorAligned xDims txVal hXProd).bget hbc ch r col =
+          tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col := fun ch r col hbc => by
+      subst hDimEq; rw [hAlignedXEq, bget_same_dims]
+    have hLRFalse : constOnLeft = false → ∀ ch r col,
+        (tensorValToTensorAligned lhsDims lhsVal hLProd).bget hBxL ch r col = tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col ∧
+        canonicalZeroF16 ((tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col) = scBits :=
+      fun h ch r col => by subst h; exact ⟨hXBget ch r col hBxL, hCValCanon ch r col hBxR⟩
+    have hLRTrue : constOnLeft = true → ∀ ch r col,
+        canonicalZeroF16 ((tensorValToTensorAligned lhsDims lhsVal hLProd).bget hBxL ch r col) = scBits ∧
+        (tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col = tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col :=
+      fun h ch r col => by subst h; exact ⟨hCValCanon ch r col hBxL, hXBget ch r col hBxR⟩
+    have hXBnd0 : xId < nextSynthId ∧
+        (xId < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) xId).isSome = true) :=
+      ⟨Nat.lt_of_lt_of_le hXLt hBaseLe, fun _ => by rw [hPresShape xId rxLog xDims hXSh]; rfl⟩
+    have finishChain1 := fun (dagOp : DagNodeOp)
+        (hEq : ∀ ch r col, tensorValToTensorLogical outDims tyVal hTyLog ch r col =
+          evalDagUnaryOp dagOp (tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col)) =>
+      finishSingleNode (matNodes := []) (lastNode := .unary xId outId outDims dagOp)
+        (Nat.le_refl _) hPresShape (fun _ _ => rfl) hMatValid (fun _ h => by cases h) hBaseLe hOutLt hFreshS hExtAgree rfl
+        ⟨rxVal, tyVal, hDimEq ▸ hRxLog, hTyLog,
+          (envSet_agree_base (outId := outId) (tyVal := tyVal) hExtAgree xId hXLt).trans
+            ((hPresS xId rxLog xDims hXSh).trans hRxEnv), envSet_self .., hEq⟩
+        (fun _ hv => by cases List.mem_singleton.mp hv; exact hXBnd0)
+    have finishComm := fun (peBin : PeBinOp) (dagOp : DagNodeOp) (hBin : coreBinaryToPeBinOp? bop = some peBin)
+        (hScEq : ∀ x, evalDagUnaryOp dagOp x = peF16Binary (peBinOpToMachine peBin) x scBits)
+        (hCanon : ∀ x w, peF16Binary (peBinOpToMachine peBin) x (canonicalZeroF16 w) = peF16Binary (peBinOpToMachine peBin) x w)
+        (hCm : ∀ a b, peF16Binary (peBinOpToMachine peBin) a b = peF16Binary (peBinOpToMachine peBin) b a) =>
+      finishChain1 dagOp fun ch r col => by
+        rw [hEvalUnpack.1 peBin hBin ch r col, hScEq]; cases hcol : constOnLeft
+        · obtain ⟨hx, hc⟩ := hLRFalse hcol ch r col; rw [hx, ← hc, hCanon]
+        · obtain ⟨hc, hx⟩ := hLRTrue hcol ch r col; rw [hx, ← hc, hCanon, hCm]
     cases bop with
-    | add | mul =>
+    | add =>
       obtain ⟨hRtB, hEq⟩ := option_ite_some_eq hExt4; cases hEq
-      refine finishChain1 _ fun ch r col => ?_
-      first
-      | (rw [hEvalUnpack.1 .add rfl ch r col, peF16Chain_scalarAdd_eq hScFin (beq_iff_eq.mp hRtB)]
-         dsimp only [peBinOpToMachine]; cases hcol : constOnLeft
-         · obtain ⟨hx, hc⟩ := (hLRVals ch r col).1 hcol; rw [hx, ← hc, peF16Binary_add_canonicalZero_right]
-         · obtain ⟨hc, hx⟩ := (hLRVals ch r col).2 hcol; rw [hx, ← hc, peF16Binary_add_canonicalZero_right, peF16Binary_add_comm])
-      | (rw [hEvalUnpack.1 .mul rfl ch r col, peF16Chain_scalarMul_eq hScFin (beq_iff_eq.mp hRtB)]
-         dsimp only [peBinOpToMachine]; cases hcol : constOnLeft
-         · obtain ⟨hx, hc⟩ := (hLRVals ch r col).1 hcol; rw [hx, ← hc, peF16Binary_mul_canonicalZero_right]
-         · obtain ⟨hc, hx⟩ := (hLRVals ch r col).2 hcol; rw [hx, ← hc, peF16Binary_mul_canonicalZero_right, peF16Binary_mul_comm])
+      exact finishComm .add _ rfl (peF16Chain_scalarAdd_eq hScFin (beq_iff_eq.mp hRtB))
+        peF16Binary_add_canonicalZero_right peF16Binary_add_comm
+    | mul =>
+      obtain ⟨hRtB, hEq⟩ := option_ite_some_eq hExt4; cases hEq
+      exact finishComm .mul _ rfl (peF16Chain_scalarMul_eq hScFin (beq_iff_eq.mp hRtB))
+        peF16Binary_mul_canonicalZero_right peF16Binary_mul_comm
     | sub =>
       cases hcol : constOnLeft with
       | true =>
-        simp only [hcol, ↓reduceIte] at hExt4
-        obtain ⟨hRtB, hEq⟩ := option_ite_some_eq hExt4; cases hEq
+        simp only [hcol, ↓reduceIte] at hExt4; obtain ⟨hRtB, hEq⟩ := option_ite_some_eq hExt4; cases hEq
         refine finishChain1 (.peChain (some f16NegOne) (some scBits) none) fun ch r col => ?_
         rw [hEvalUnpack.1 .sub rfl ch r col, peF16Chain_scalarRSub_eq hScFin (beq_iff_eq.mp hRtB)]
-        dsimp only [peBinOpToMachine]
-        obtain ⟨hc, hx⟩ := (hLRVals ch r col).2 hcol; rw [hx, ← hc, peF16Binary_sub_canonicalZero_left]
+        obtain ⟨hc, hx⟩ := hLRTrue hcol ch r col; rw [hx, ← hc, peF16Binary_sub_canonicalZero_left]; rfl
       | false =>
         simp only [hcol, Bool.false_eq_true, ↓reduceIte] at hExt4
-        obtain ⟨hCondN, hEq⟩ := option_ite_some_eq hExt4; cases hEq
-        simp only [Bool.and_eq_true, beq_iff_eq] at hCondN
+        obtain ⟨hCondN, hEq⟩ := option_ite_some_eq hExt4; cases hEq; simp only [Bool.and_eq_true, beq_iff_eq] at hCondN
         refine finishChain1 (.peChain none (some (negF16CanonicalZero scBits)) none) fun ch r col => ?_
         rw [hEvalUnpack.1 .sub rfl ch r col, peF16Chain_scalarSub_eq hCondN.1 hCondN.2]
-        dsimp only [peBinOpToMachine]
-        obtain ⟨hx, hc⟩ := (hLRVals ch r col).1 hcol; rw [hx, ← hc, peF16Binary_sub_canonicalZero_right]
+        obtain ⟨hx, hc⟩ := hLRFalse hcol ch r col; rw [hx, ← hc, peF16Binary_sub_canonicalZero_right]; rfl
     | div =>
       cases hInv : extractNeActOp? (.lut .inverse) with
       | none => rw [hInv] at hExt4; cases hExt4
       | some invAct =>
       rw [hInv] at hExt4; dsimp only at hExt4
-      obtain ⟨invAct', hInv', hEvDiv⟩ := hEvalUnpack.2 rfl
-      rw [hInv] at hInv'; cases hInv'
+      obtain ⟨invAct', hInv', hEvDiv⟩ := hEvalUnpack.2 rfl; rw [hInv] at hInv'; cases hInv'
       cases hcol : constOnLeft with
       | false =>
         simp only [hcol, Bool.not_false, ↓reduceIte] at hExt4
         obtain ⟨hDivCond, hEq⟩ := option_ite_some_eq hExt4; cases hEq
-        simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hDivCond
-        rcases hDivCond with ⟨⟨hScNZ, hInvFin⟩, hInvRt⟩
+        simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hDivCond; rcases hDivCond with ⟨⟨hScNZ, hInvFin⟩, hInvRt⟩
         refine finishChain1 (.peChain none none (some (invAct.eval scBits))) fun ch r col => ?_
         rw [hEvDiv ch r col, peF16Chain_scalarMul_eq hInvFin hInvRt]
-        obtain ⟨hx, hc⟩ := (hLRVals ch r col).1 hcol
+        obtain ⟨hx, hc⟩ := hLRFalse hcol ch r col
         have hCEq : (tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col = scBits := by
           unfold canonicalZeroF16 at hc
-          by_cases hz : ((((tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col) &&& 0x7fff) == 0) = true
+          cases hz : ((((tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col) &&& 0x7fff) == 0)
+          · simpa only [hz, Bool.false_eq_true, ↓reduceIte] using hc
           · simp only [hz, ↓reduceIte] at hc; subst hc; exact absurd rfl hScNZ
-          · simp only [hz, Bool.false_eq_true, ↓reduceIte] at hc; exact hc
         rw [hx, hCEq]
       | true =>
         simp only [hcol, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hExt4
         obtain ⟨hRtB, hEq⟩ := option_ite_some_eq hExt4; cases hEq
-        let tInv : TensorVal UInt16 := tensorToTensorVal outDims
-          (fun ch r col => invAct.eval (tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col))
-        have hTInvLog : logicalToDims? tInv.shape = some outDims := logicalToDims_of_4D _hOutPos
-        let env1 := Env.set (Env.set cEnvExt nextSynthId tInv) outId tyVal
-        have hAgree1 := envSet_synth_agree_base (outId := outId) (tSynth := tInv) (tyVal := tyVal) hBaseLe hExtAgree
-        rcases envSet_synth_pres (nid := nextSynthId) (baseEnv := cEnvExt) (tSynth := tInv) (tyVal := tyVal) hOutLt with ⟨hPresSyn1, hInvEnv1'⟩
-        have hInvEnv1 : env1 nextSynthId = some tInv := hInvEnv1' hBaseLe
-        refine ⟨env1, Nat.le_succ _, hAgree1, hPresSyn1,
-          coreMatStateValid_mono (Nat.le_succ _) hPresShape (fun _ _ _ h => h) hPresSyn1 hMatValid, fun cn hcn => ?_⟩
-        rcases List.mem_cons.mp hcn with rfl | hcn2
-        · exact ⟨⟨rxVal, tInv, hDimEq ▸ hRxLog, hTInvLog,
-              (hAgree1 xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv),
-              hInvEnv1, fun ch r col => tensorToTensorVal_data_flatIdx4D outDims _ ch r col⟩,
-            Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hBaseLe), fun v hv => by
-              cases List.mem_singleton.mp hv
-              exact ⟨Nat.lt_succ_of_lt (Nat.lt_of_lt_of_le hXLt hBaseLe), fun _ => by rw [hPresShape xId rxLog xDims hXSh]; rfl⟩⟩
-        · cases List.mem_singleton.mp hcn2
-          refine ⟨⟨tInv, tyVal, hTInvLog, hTyLog, hInvEnv1, envSet_self .., fun ch r col => ?_⟩,
-            Nat.lt_succ_of_lt (Nat.lt_of_lt_of_le hOutLt hBaseLe), fun _ => hOutLookup, fun v hv => by
-              cases List.mem_singleton.mp hv
-              exact ⟨Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hBaseLe)⟩⟩
-          rw [hEvDiv ch r col, peF16Chain_scalarMul_eq hScFin (beq_iff_eq.mp hRtB),
-            show tensorValToTensorLogical outDims tInv hTInvLog ch r col =
-              invAct.eval (tensorValToTensorLogical outDims rxVal (hDimEq ▸ hRxLog) ch r col) from
-              tensorToTensorVal_data_flatIdx4D outDims _ ch r col]
-          obtain ⟨hc, hx⟩ := (hLRVals ch r col).2 hcol
-          rw [hx, ← hc, peF16Binary_mul_canonicalZero_right, peF16Binary_mul_comm]
+        refine finishInvPair (matNodes := []) (invInId := xId) (invDims := outDims) (invAct := invAct)
+          (invTv := rxVal) (lastNode := .unary nextSynthId outId outDims (.peChain none none (some scBits)))
+          (Nat.le_refl _) hPresShape (fun _ _ => rfl) hMatValid (fun _ h => by cases h) hBaseLe hOutLt hFreshS hExtAgree
+          (hDimEq ▸ hRxLog) _hOutPos rfl hXBnd0
+          (fun _ hv => by cases List.mem_singleton.mp hv; exact ⟨Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hBaseLe)⟩)
+          ((envSet_synth_agree_base hBaseLe hExtAgree xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv))
+          fun hTInvLog hInvEnvF hTInvPix => ⟨_, tyVal, hTInvLog, hTyLog, hInvEnvF, envSet_self .., fun ch r col => by
+            rw [hEvDiv ch r col, peF16Chain_scalarMul_eq hScFin (beq_iff_eq.mp hRtB), hTInvPix]
+            obtain ⟨hc, hx⟩ := hLRTrue hcol ch r col
+            rw [hx, ← hc, peF16Binary_mul_canonicalZero_right, peF16Binary_mul_comm]⟩
     | max | min => cases hExt4
   | none =>
-    clear hUnifDef
-    obtain ⟨hMatBad, hExt5⟩ := option_ite_none_some hExt4; clear hExt4
+    obtain ⟨hMatBad, hExt5⟩ := option_ite_none_some hExt4
     have hQ15 : q15BiasRoundtripOk cWords = true := by rw [Bool.not_eq_false'] at hMatBad; exact hMatBad
-    clear hMatBad
+    clear hUnifDef hExt4 hMatBad
     have hMatStep := materializeConst_step hBaseLe hShapeLt htyped hExtAgree hCLu hCPos hCWordsSz hQ15 hMatValid
     change (match matStepTuple mat cId cDims cWords nextSynthId with
       | (matNodes, matVid, mat', nid1) =>
         match (if constOnLeft then (matVid, xId) else (xId, matVid)) with
-        | (lhsId, rhsId) =>
-          match coreBinaryToPeBinOp? bop with
-          | some peBin =>
-            some (matNodes ++ [DagAneNode.binary lhsId rhsId outId lhsDims rhsDims outDims peBin false], mat', nid1)
-          | none =>
-            match extractNeActOp? (.lut .inverse) with
+        | (lhsId, rhsId) => match coreBinaryToPeBinOp? bop with
+          | some peBin => some (matNodes ++ [DagAneNode.binary lhsId rhsId outId lhsDims rhsDims outDims peBin false], mat', nid1)
+          | none => match extractNeActOp? (.lut .inverse) with
             | none => none
-            | some invAct =>
-              some (matNodes ++ [DagAneNode.unary rhsId nid1 rhsDims (.neAct invAct),
+            | some invAct => some (matNodes ++ [DagAneNode.unary rhsId nid1 rhsDims (.neAct invAct),
                 DagAneNode.binary lhsId nid1 outId lhsDims rhsDims outDims .mul false], mat', nid1 + 1)) = _ at hExt5
     generalize hMatT : matStepTuple mat cId cDims cWords nextSynthId = matTuple at hExt5 hMatStep
     rcases matTuple with ⟨matNodes, matVid, mat1, nid1⟩; dsimp only at hExt5 hMatStep
-    obtain ⟨cEnvMat, hNid1Ge, hMvLo, hMvLt, hMatAgree, hMatValid1,
-      ⟨tMat, hMatLog, hMatEnv, hMatData⟩, hMatNodes⟩ := hMatStep
+    obtain ⟨cEnvMat, hNid1Ge, hMvLo, hMvLt, hMatAgree, hMatValid1, ⟨tMat, hMatLog, hMatEnv, hMatData⟩, hMatNodes⟩ := hMatStep
     clear hMatT htyped hShapeLt hCLu hQ15 hCWordsSz hCPos hXPos
     let lr := if constOnLeft then (matVid, xId) else (xId, matVid)
     let lhsId := lr.1; let rhsId := lr.2
@@ -1511,90 +1538,60 @@ theorem extractCoreConstBinary_step
     have hNid1GeBase : synthBase ≤ nid1 := Nat.le_trans hBaseLe hNid1Ge
     have hMatAgreeBase : ∀ v < synthBase, cEnvMat v = cEnv v := fun v hv =>
       (hMatAgree v (Nat.lt_of_lt_of_le hv hBaseLe)).trans (hExtAgree v hv)
-    have hMatTensorEq : tensorValToTensorLogical cDims tMat hMatLog = tensorValToTensorAligned cDims tcVal hCProd := by
-      funext ch r col; rw [hMatData, hAlignedCEq]
-    have hNotOutId : ∀ v, (lookupLogicalShape sEnv v).isSome = true → v ≠ outId := fun v hSome hEq => by
-      subst hEq; simp only [hFreshS, Option.isSome_none, Bool.false_eq_true] at hSome
-    have hLhsLog : logicalToDims? lhsTv.shape = some lhsDims := by cases constOnLeft <;> assumption
-    have hRhsLog : logicalToDims? rhsTv.shape = some rhsDims := by cases constOnLeft <;> assumption
-    have hLhsEq : tensorValToTensorLogical lhsDims lhsTv hLhsLog = tensorValToTensorAligned lhsDims lhsVal hLProd := by
-      cases constOnLeft with | false => exact hAlignedXEq.symm | true => exact hMatTensorEq
-    have hRhsEq : tensorValToTensorLogical rhsDims rhsTv hRhsLog = tensorValToTensorAligned rhsDims rhsVal hRProd := by
-      cases constOnLeft with | false => exact hMatTensorEq | true => exact hAlignedXEq.symm
+    have hMatTensorEq : tensorValToTensorLogical cDims tMat hMatLog = tensorValToTensorAligned cDims tcVal hCProd :=
+      funext fun ch => funext fun r => funext fun col => by rw [hMatData, hAlignedCEq]
     let inBnd (v : ValueId) : Prop :=
       v < nid1 ∧ (v < synthBase → (lookupLogicalShape ((outId, outLog, outDims) :: sEnv) v).isSome = true)
     have hXBnd : inBnd xId := ⟨Nat.lt_of_lt_of_le hXLt hNid1GeBase, fun _ => by rw [hPresShape xId rxLog xDims hXSh]; rfl⟩
     have hMvBnd : inBnd matVid := ⟨hMvLt, fun hlt => absurd hlt (Nat.not_lt_of_ge hMvLo)⟩
-    have hLhsBnd : inBnd lhsId := by cases constOnLeft with | false => exact hXBnd | true => exact hMvBnd
-    have hRhsBnd : inBnd rhsId := by cases constOnLeft with | false => exact hMvBnd | true => exact hXBnd
+    have ⟨hLhsLog, hRhsLog, hLhsBnd, hRhsBnd, hLhsEq, hRhsEq⟩ :
+        ∃ (hL : logicalToDims? lhsTv.shape = some lhsDims) (hR : logicalToDims? rhsTv.shape = some rhsDims),
+        inBnd lhsId ∧ inBnd rhsId ∧
+        tensorValToTensorLogical lhsDims lhsTv hL = tensorValToTensorAligned lhsDims lhsVal hLProd ∧
+        tensorValToTensorLogical rhsDims rhsTv hR = tensorValToTensorAligned rhsDims rhsVal hRProd := by
+      cases constOnLeft
+      · exact ⟨hRxLog, hMatLog, hXBnd, hMvBnd, hAlignedXEq.symm, hMatTensorEq⟩
+      · exact ⟨hMatLog, hRxLog, hMvBnd, hXBnd, hMatTensorEq, hAlignedXEq.symm⟩
     cases hBin : coreBinaryToPeBinOp? bop with
     | some peBin =>
       rw [hBin] at hExt5; dsimp only at hExt5
-      rcases Prod.mk.inj (Option.some.inj hExt5) with ⟨rfl, hEq⟩
-      rcases Prod.mk.inj hEq with ⟨rfl, rfl⟩
-      let envF := Env.set cEnvMat outId tyVal
-      have hAgreeF := envSet_agree_base (outId := outId) (tyVal := tyVal) hMatAgreeBase
-      have hPresSynF : ∀ v, synthBase ≤ v → v < nid1 → envF v = cEnvMat v :=
-        fun v hlo _ => envSet_ne _ (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo)) _
-      have hXEnvF : envF xId = some rxVal := (hAgreeF xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv)
-      have hMatEnvF : envF matVid = some tMat := (hPresSynF matVid hMvLo hMvLt).trans hMatEnv
-      refine ⟨envF, hNid1Ge, hAgreeF,
-        fun v hlo hhi => (hPresSynF v hlo (Nat.lt_of_lt_of_le hhi hNid1Ge)).trans (hMatAgree v hhi),
-        coreMatStateValid_mono (Nat.le_refl _) hPresShape (fun _ _ _ h => h) hPresSynF hMatValid1, fun cn hcn => ?_⟩
-      rcases List.mem_append.mp hcn with hM | hB
-      · exact matNodes_lift_final (Nat.le_refl _) hPresShape hPresSynF
-          (fun v _ hs => envSet_ne _ (hNotOutId v hs) _) hMatNodes cn hM
-      · cases List.mem_singleton.mp hB
-        exact ⟨⟨rfl, lhsTv, rhsTv, tyVal, hLhsLog, hRhsLog, hTyLog, hBxL, hBxR,
-            by cases constOnLeft <;> assumption, by cases constOnLeft <;> assumption, envSet_self ..,
-            fun ch r col => by rw [hEvalUnpack.1 peBin hBin ch r col, hLhsEq, hRhsEq]⟩,
-          Nat.lt_of_lt_of_le hOutLt hNid1GeBase, fun _ => hOutLookup, fun v hv => by
-            rcases List.mem_cons.mp hv with rfl | hv'; · exact hLhsBnd
-            cases List.mem_singleton.mp hv'; exact hRhsBnd⟩
+      rcases Prod.mk.inj (Option.some.inj hExt5) with ⟨rfl, hEq⟩; rcases Prod.mk.inj hEq with ⟨rfl, rfl⟩
+      have hXEnvF : Env.set cEnvMat outId tyVal xId = some rxVal :=
+        (envSet_agree_base (outId := outId) (tyVal := tyVal) hMatAgreeBase xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv)
+      have hMatEnvF : Env.set cEnvMat outId tyVal matVid = some tMat :=
+        (envSet_ne _ (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hMvLo)) _).trans hMatEnv
+      exact finishSingleNode (lastNode := .binary lhsId rhsId outId lhsDims rhsDims outDims peBin false)
+        hNid1Ge hPresShape hMatAgree hMatValid1 hMatNodes hBaseLe hOutLt hFreshS hExtAgree rfl
+        ⟨rfl, lhsTv, rhsTv, tyVal, hLhsLog, hRhsLog, hTyLog, hBxL, hBxR,
+          by cases constOnLeft <;> assumption, by cases constOnLeft <;> assumption, envSet_self ..,
+          fun ch r col => by rw [hEvalUnpack.1 peBin hBin ch r col, hLhsEq, hRhsEq]⟩
+        fun _ hv => (List.mem_cons.mp hv).elim (· ▸ hLhsBnd) (fun h => List.mem_singleton.mp h ▸ hRhsBnd)
     | none =>
       rw [hBin] at hExt5; dsimp only at hExt5
       cases hInv : extractNeActOp? (.lut .inverse) with
       | none => rw [hInv] at hExt5; cases hExt5
       | some invAct =>
       rw [hInv] at hExt5; dsimp only at hExt5
-      rcases Prod.mk.inj (Option.some.inj hExt5) with ⟨rfl, hEq⟩
-      rcases Prod.mk.inj hEq with ⟨rfl, rfl⟩
-      obtain ⟨invAct', hInv', hEvDiv⟩ := hEvalUnpack.2 hBin
-      rw [hInv] at hInv'; cases hInv'
-      let tInv : TensorVal UInt16 := tensorToTensorVal rhsDims
-        (fun ch r col => invAct.eval (tensorValToTensorLogical rhsDims rhsTv hRhsLog ch r col))
-      have hTInvLog : logicalToDims? tInv.shape = some rhsDims := logicalToDims_of_4D hRhsPos
-      let envF := Env.set (Env.set cEnvMat nid1 tInv) outId tyVal
-      have hAgreeF := envSet_synth_agree_base (outId := outId) (tSynth := tInv) (tyVal := tyVal) hNid1GeBase hMatAgreeBase
-      rcases envSet_synth_pres (nid := nid1) (baseEnv := cEnvMat) (tSynth := tInv) (tyVal := tyVal) hOutLt with ⟨hPresSynF, hInvEnvF'⟩
-      have hXEnvF : envF xId = some rxVal := (hAgreeF xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv)
-      have hMatEnvF : envF matVid = some tMat := (hPresSynF matVid hMvLo hMvLt).trans hMatEnv
-      have hInvEnvF : envF nid1 = some tInv := hInvEnvF' hNid1GeBase
-      refine ⟨envF, Nat.le_trans hNid1Ge (Nat.le_succ _), hAgreeF,
-        fun v hlo hhi => (hPresSynF v hlo (Nat.lt_of_lt_of_le hhi hNid1Ge)).trans (hMatAgree v hhi),
-        coreMatStateValid_mono (Nat.le_succ _) hPresShape (fun _ _ _ h => h) hPresSynF hMatValid1, fun cn hcn => ?_⟩
-      rcases List.mem_append.mp hcn with hM | hTail
-      · exact matNodes_lift_final (Nat.le_succ _) hPresShape hPresSynF
-          (fun v hv hs => by rw [envSet_ne _ (hNotOutId v hs), envSet_ne _ (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hNid1GeBase))])
-          hMatNodes cn hM
-      · rcases List.mem_cons.mp hTail with rfl | hTail2
-        · exact ⟨⟨rhsTv, tInv, hRhsLog, hTInvLog, by cases constOnLeft <;> assumption, hInvEnvF,
-              fun ch r col => tensorToTensorVal_data_flatIdx4D rhsDims _ ch r col⟩,
-            Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hNid1GeBase), fun v hv => by
-              cases List.mem_singleton.mp hv; exact ⟨Nat.lt_succ_of_lt hRhsBnd.1, hRhsBnd.2⟩⟩
-        · cases List.mem_singleton.mp hTail2
-          refine ⟨⟨rfl, lhsTv, tInv, tyVal, hLhsLog, hTInvLog, hTyLog, hBxL, hBxR,
-              by cases constOnLeft <;> assumption, hInvEnvF, envSet_self .., fun ch r col => ?_⟩,
-            Nat.lt_succ_of_lt (Nat.lt_of_lt_of_le hOutLt hNid1GeBase), fun _ => hOutLookup, fun v hv => by
-              rcases List.mem_cons.mp hv with rfl | hv'
-              · exact ⟨Nat.lt_succ_of_lt hLhsBnd.1, hLhsBnd.2⟩
-              · cases List.mem_singleton.mp hv'
-                exact ⟨Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hNid1GeBase)⟩⟩
-          rw [hEvDiv ch r col, hLhsEq]; dsimp only [peBinOpToMachine]
-          have hBgetInv : (tensorValToTensorLogical rhsDims tInv hTInvLog).bget hBxR ch r col =
-              invAct.eval ((tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col) := by
-            unfold Tensor.bget; change (tensorToTensorVal rhsDims _).data ⟨flatIdx4D rhsDims _ _ _, _⟩ = _
-            rw [tensorToTensorVal_data_flatIdx4D, hRhsEq]
-          rw [hBgetInv]
+      rcases Prod.mk.inj (Option.some.inj hExt5) with ⟨rfl, hEq⟩; rcases Prod.mk.inj hEq with ⟨rfl, rfl⟩
+      obtain ⟨invAct', hInv', hEvDiv⟩ := hEvalUnpack.2 hBin; rw [hInv] at hInv'; cases hInv'
+      let tInv := mkInvTensor invAct rhsTv hRhsLog
+      have hXEnvF : Env.set (Env.set cEnvMat nid1 tInv) outId tyVal xId = some rxVal :=
+        (envSet_synth_agree_base hNid1GeBase hMatAgreeBase xId hXLt).trans ((hPresS xId rxLog xDims hXSh).trans hRxEnv)
+      have hMatEnvF : Env.set (Env.set cEnvMat nid1 tInv) outId tyVal matVid = some tMat :=
+        ((envSet_synth_pres (nid := nid1) (baseEnv := cEnvMat) (tSynth := tInv) (tyVal := tyVal) hOutLt).1 matVid hMvLo hMvLt).trans hMatEnv
+      exact finishInvPair (invInId := rhsId) (invDims := rhsDims) (invAct := invAct) (invTv := rhsTv)
+        (lastNode := .binary lhsId nid1 outId lhsDims rhsDims outDims .mul false)
+        hNid1Ge hPresShape hMatAgree hMatValid1 hMatNodes hBaseLe hOutLt hFreshS hExtAgree
+        hRhsLog hRhsPos rfl hRhsBnd
+        (fun _ hv => (List.mem_cons.mp hv).elim
+          (fun h => h ▸ ⟨Nat.lt_succ_of_lt hLhsBnd.1, hLhsBnd.2⟩)
+          (fun h => by cases List.mem_singleton.mp h; exact ⟨Nat.lt_succ_self _, fun hlt => absurd hlt (Nat.not_lt_of_ge hNid1GeBase)⟩))
+        (by cases constOnLeft <;> assumption)
+        fun hTInvLog hInvEnvF hTInvPix => ⟨rfl, lhsTv, tInv, tyVal, hLhsLog, hTInvLog, hTyLog, hBxL, hBxR,
+          by cases constOnLeft <;> assumption, hInvEnvF, envSet_self .., fun ch r col => by
+            rw [hEvDiv ch r col, hLhsEq]; dsimp only [peBinOpToMachine]
+            rw [show (tensorValToTensorLogical rhsDims tInv hTInvLog).bget hBxR ch r col =
+                invAct.eval ((tensorValToTensorAligned rhsDims rhsVal hRProd).bget hBxR ch r col) by
+              unfold Tensor.bget; rw [hTInvPix, hRhsEq]]⟩
 
 end Vane.Proofs
