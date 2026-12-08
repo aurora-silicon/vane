@@ -62,6 +62,9 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  vane-runner run --hwx PATH [--sections-dir DIR] [--manifest PATH] [--input PATH]... [--alt-input PATH]... [--output-out PATH]...")
 	fmt.Fprintln(w, "                  [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                  [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
+	fmt.Fprintln(w, "  vane-runner run-chain --chain PATH [--input PATH]... [--alt-input PATH]... [--output-out PATH]...")
+	fmt.Fprintln(w, "                        [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")
+	fmt.Fprintln(w, "                        [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
 	fmt.Fprintln(w, "  vane-runner run-anec --anec PATH [--input PATH]... [--alt-input PATH]... [--output-out PATH]")
 	fmt.Fprintln(w, "                       [--expected PATH] [--runs N] [--warmup N] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                       [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
@@ -90,6 +93,8 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return cmdProbe(args[1:], tr, stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], tr, stdout, stderr)
+	case "run-chain":
+		return cmdRunChain(args[1:], tr, stdout, stderr)
 	case "run-anec":
 		return cmdRunAnec(args[1:], tr, stdout, stderr)
 	case "run-v2":
