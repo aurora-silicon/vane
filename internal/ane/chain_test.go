@@ -851,23 +851,32 @@ func TestChainValidationErrors(t *testing.T) {
 
 	// 2. Checked integer arithmetic boundary tests
 	alignedMax := (math.MaxInt / 64) * 64
-	if end, err := checkedSliceRange(64, 64, 128); err != nil || end != 128 {
-		t.Fatalf("checkedSliceRange valid failed: end=%d err=%v", end, err)
+	if end, err := CheckedSliceRange(64, 64, 128); err != nil || end != 128 {
+		t.Fatalf("CheckedSliceRange valid failed: end=%d err=%v", end, err)
+	}
+	if end, err := CheckedSliceRange(math.MaxInt-64, 64, math.MaxInt); err != nil || end != math.MaxInt {
+		t.Fatalf("CheckedSliceRange max_int boundary failed: end=%d err=%v", end, err)
 	}
 	for _, tc := range []struct {
 		name                 string
 		offset, size, bufLen int
+		wantSub              string
 	}{
-		{"neg_offset", -64, 64, 128},
-		{"zero_size", 0, 0, 128},
-		{"overflow_aligned_max", alignedMax, 64, math.MaxInt},
-		{"overflow_max_minus_63", math.MaxInt - 63, 128, 256},
-		{"overflow_max_size", 64, math.MaxInt, 256},
-		{"exceeds_buf", 64, 128, 128},
+		{"neg_offset", -64, 64, 128, "invalid slice"},
+		{"zero_size", 0, 0, 128, "invalid slice"},
+		{"neg_size", 0, -64, 128, "invalid slice"},
+		{"neg_buflen", 0, 64, -1, "exceeds output size"},
+		{"overflow_aligned_max", alignedMax, 64, math.MaxInt, "overflows int"},
+		{"overflow_max_minus_63", math.MaxInt - 63, 128, 256, "overflows int"},
+		{"overflow_max_size", 64, math.MaxInt, 256, "overflows int"},
+		{"overflow_max_offset_plus_1", math.MaxInt, 1, math.MaxInt, "overflows int"},
+		{"exceeds_buf", 64, 128, 128, "exceeds output size"},
 	} {
 		t.Run("range_"+tc.name, func(t *testing.T) {
-			if _, err := checkedSliceRange(tc.offset, tc.size, tc.bufLen); err == nil {
-				t.Fatalf("checkedSliceRange(%d,%d,%d) unexpectedly succeeded", tc.offset, tc.size, tc.bufLen)
+			if end, err := CheckedSliceRange(tc.offset, tc.size, tc.bufLen); err == nil {
+				t.Fatalf("CheckedSliceRange(%d,%d,%d) unexpectedly succeeded with end=%d", tc.offset, tc.size, tc.bufLen, end)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("CheckedSliceRange(%d,%d,%d) err=%q, want substring %q", tc.offset, tc.size, tc.bufLen, err.Error(), tc.wantSub)
 			}
 		})
 	}

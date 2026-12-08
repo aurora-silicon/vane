@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -54,6 +53,14 @@ func (f *optFloatFlag) Set(s string) error {
 	f.set = true
 	f.val = v
 	return nil
+}
+
+func (f optFloatFlag) Ptr() *float64 {
+	if !f.set {
+		return nil
+	}
+	v := f.val
+	return &v
 }
 
 func usage(w io.Writer) {
@@ -136,119 +143,35 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 }
 
 func buildActSpec(name string, alpha, beta, lo, hi, eps, scalar optFloatFlag) (ref.ActSpec, error) {
-	low := strings.ToLower(name)
-	spec := ref.ActSpec{Name: low}
-	switch low {
-	case "", "none", "relu", "copy", "relu6", "abs", "sign", "tanh", "erf", "sigmoid", "gelu", "silu", "exp2", "exp", "sqrt", "inverse", "log2":
-		return spec, nil
-	case "clip":
-		if !lo.set || !hi.set {
-			return spec, fmt.Errorf("clip requires both --lo/--act-lo and --hi/--act-hi")
-		}
-		spec.Lo, spec.Hi = lo.val, hi.val
-		return spec, nil
-	case "leaky_relu":
-		spec.Alpha = 0.01
-		if alpha.set {
-			spec.Alpha = alpha.val
-		}
-		return spec, nil
-	case "threshold":
-		if scalar.set {
-			spec.Scalar = scalar.val
-		} else if alpha.set {
-			spec.Scalar = alpha.val
-		} else if lo.set {
-			spec.Scalar = lo.val
-		}
-		return spec, nil
-	case "thresholded_relu":
-		spec.Alpha = 1.0
-		if alpha.set {
-			spec.Alpha = alpha.val
-		} else if scalar.set {
-			spec.Alpha = scalar.val
-		} else if lo.set {
-			spec.Alpha = lo.val
-		}
-		return spec, nil
-	case "hard_sigmoid":
-		spec.Alpha, spec.Beta = 0.2, 0.5
-		if alpha.set {
-			spec.Alpha = alpha.val
-		}
-		if beta.set {
-			spec.Beta = beta.val
-		}
-		return spec, nil
-	case "clamp_max":
-		if scalar.set {
-			spec.Scalar = scalar.val
-		} else if lo.set {
-			spec.Scalar = lo.val
-		} else if alpha.set {
-			spec.Scalar = alpha.val
-		}
-		return spec, nil
-	case "clamp_min":
-		if scalar.set {
-			spec.Scalar = scalar.val
-		} else if hi.set {
-			spec.Scalar = hi.val
-		} else if alpha.set {
-			spec.Scalar = alpha.val
-		}
-		return spec, nil
-	case "elu":
-		spec.Alpha = 1.0
-		if alpha.set {
-			spec.Alpha = alpha.val
-		}
-		return spec, nil
-	case "scaled_tanh":
-		spec.Alpha, spec.Beta = 1.0, 1.0
-		if alpha.set {
-			spec.Alpha = alpha.val
-		}
-		if beta.set {
-			spec.Beta = beta.val
-		}
-		return spec, nil
-	case "rsqrt":
-		if eps.set {
-			spec.Eps = eps.val
-		}
-		return spec, nil
-	default:
-		return spec, fmt.Errorf("unknown activation %q", name)
-	}
+	return (ref.GraphActSpec{
+		Name:   name,
+		Alpha:  alpha.Ptr(),
+		Beta:   beta.Ptr(),
+		Lo:     lo.Ptr(),
+		Hi:     hi.Ptr(),
+		Eps:    eps.Ptr(),
+		Scalar: scalar.Ptr(),
+	}).ToActSpec()
 }
 
 func resolveConvActivation(relu bool, actName string, alpha, beta, lo, hi, eps, scalar optFloatFlag) (ref.ActSpec, bool, error) {
-	low := strings.ToLower(actName)
-	if low == "" {
-		if relu {
-			return ref.ActSpec{Name: "relu"}, false, nil
+	var act *ref.GraphActSpec
+	if actName != "" {
+		act = &ref.GraphActSpec{
+			Name:   actName,
+			Alpha:  alpha.Ptr(),
+			Beta:   beta.Ptr(),
+			Lo:     lo.Ptr(),
+			Hi:     hi.Ptr(),
+			Eps:    eps.Ptr(),
+			Scalar: scalar.Ptr(),
 		}
-		return ref.ActSpec{Name: "none"}, false, nil
 	}
-	if low == "none" {
-		if relu {
-			return ref.ActSpec{}, false, fmt.Errorf("cannot combine --relu with --act none")
-		}
-		return ref.ActSpec{Name: "none"}, false, nil
-	}
-	if low == "relu" {
-		return ref.ActSpec{Name: "relu"}, false, nil
-	}
-	if relu {
-		return ref.ActSpec{}, false, fmt.Errorf("cannot combine --relu with --act %s", actName)
-	}
-	spec, err := buildActSpec(low, alpha, beta, lo, hi, eps, scalar)
-	if err != nil {
-		return ref.ActSpec{}, false, err
-	}
-	return spec, true, nil
+	return (ref.GraphNodeSpec{
+		ID:   "conv",
+		Relu: relu,
+		Act:  act,
+	}).ResolveConvAct()
 }
 
 func loadOrBuildLut(spec ref.ActSpec, lutBinPath string) ([]byte, uint16, *uint16, error) {
@@ -285,12 +208,7 @@ func cmdProbe(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 
 	devs, err := ane.ProbeDevicesFilter(tr, *device, uint32(*abiFilter))
 	if err != nil {
-		if errors.Is(err, ane.ErrNoMatchingDevice) {
-			fmt.Fprintf(stderr, "skip: %v\n", err)
-			return ane.ExitSkip
-		}
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
+		return handleDeviceErr(stderr, err)
 	}
 	if len(devs) == 0 {
 		if *asJSON {
@@ -320,16 +238,6 @@ func cmdProbe(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func validatePackedRange(offset, size, bufLen int) (int, error) {
-	if offset < 0 || size <= 0 {
-		return 0, fmt.Errorf("invalid range offset=%d bytes=%d", offset, size)
-	}
-	if offset > bufLen || size > bufLen-offset {
-		return 0, fmt.Errorf("range offset=%d bytes=%d exceeds output size %d", offset, size, bufLen)
-	}
-	return offset + size, nil
-}
-
 func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -344,29 +252,17 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs.Var(&outputOutPaths, "output-out", "Write output bytes to this path (repeatable with --manifest for packed multi-output HWX)")
 	var expectedPaths stringSliceFlag
 	fs.Var(&expectedPaths, "expected", "Expected output fp16 binary for comparison (repeatable with --manifest for packed multi-output HWX)")
-	runs := fs.Int("runs", 1, "Number of consecutive timed runs for repeatability verification")
-	warmup := fs.Int("warmup", 0, "Number of unmeasured warmup runs before timed --runs (checked for determinism)")
-	inPlace := fs.Bool("in-place", false, "Use mmap in-place execution mode (requires 16 KiB pages)")
-	atol := fs.Float64("atol", 1e-3, "Absolute tolerance for reference comparison")
-	rtol := fs.Float64("rtol", 1e-3, "Relative tolerance for reference comparison")
-	maxULPVal := fs.Int("max-ulp", -1, "Maximum allowed fp16 ULP error (negative disables)")
-	device := fs.String("device", "", "Explicit /dev/accel/accel* device path")
-	asJSON := fs.Bool("json", false, "Emit JSON report to stdout")
-	jsonOut := fs.String("json-out", "", "Write JSON report to this path")
+	var common commonRunFlags
+	common.register(fs, true)
 
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
+	if !common.validate(fs, stderr) {
+		return 1
+	}
 	if *hwxPath == "" {
 		fmt.Fprintln(stderr, "error: --hwx PATH is required")
-		return 1
-	}
-	if *runs < 1 {
-		fmt.Fprintf(stderr, "error: --runs must be >= 1, got %d\n", *runs)
-		return 1
-	}
-	if *warmup < 0 {
-		fmt.Fprintf(stderr, "error: --warmup must be >= 0, got %d\n", *warmup)
 		return 1
 	}
 
@@ -392,50 +288,27 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var inputPayloads [][]byte
-	for _, p := range inputPaths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: read input %q: %v\n", p, err)
-			return 1
-		}
-		inputPayloads = append(inputPayloads, b)
-	}
-
-	var altInputPayloads [][]byte
-	for _, p := range altInputPaths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: read alt-input %q: %v\n", p, err)
-			return 1
-		}
-		altInputPayloads = append(altInputPayloads, b)
-	}
-
-	var expectedPayloads [][]byte
-	for _, p := range expectedPaths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: read expected %q: %v\n", p, err)
-			return 1
-		}
-		expectedPayloads = append(expectedPayloads, b)
-	}
-
-	var maxULP *int
-	if *maxULPVal >= 0 {
-		v := *maxULPVal
-		maxULP = &v
-	}
-
-	fd, caps, err := ane.DiscoverDevice(tr, *device, expectedChip)
+	inputPayloads, err := readFileList(inputPaths, "input", false)
 	if err != nil {
-		if errors.Is(err, ane.ErrNoMatchingDevice) {
-			fmt.Fprintf(stderr, "skip: %v\n", err)
-			return ane.ExitSkip
-		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
+	}
+	altInputPayloads, err := readFileList(altInputPaths, "alt-input", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	expectedPayloads, err := readFileList(expectedPaths, "expected", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	maxULP := common.maxULPPtr()
+
+	fd, caps, err := ane.DiscoverDevice(tr, common.device, expectedChip)
+	if err != nil {
+		return handleDeviceErr(stderr, err)
 	}
 	defer tr.Close(fd)
 
@@ -445,61 +318,12 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	type manifestOutputSpec struct {
-		Name        string `json:"name"`
-		N           int    `json:"n"`
-		Channels    int    `json:"channels"`
-		Height      int    `json:"height"`
-		Width       int    `json:"width"`
-		RowStride   int    `json:"row_stride"`
-		PlaneStride int    `json:"plane_stride"`
-		BatchStride int    `json:"batch_stride"`
-		Offset      int    `json:"offset"`
-		Bytes       int    `json:"bytes"`
-	}
-	var manifestOutputs []manifestOutputSpec
+	var manifestOutputs []ane.StageLogicalOutput
 	if *manifestPath != "" {
-		rawMan, err := os.ReadFile(*manifestPath)
+		manifestOutputs, err = ane.LoadStageOutputsManifest(*manifestPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "error: read manifest %q: %v\n", *manifestPath, err)
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
-		}
-		var man struct {
-			Outputs []manifestOutputSpec `json:"outputs"`
-		}
-		if err := json.Unmarshal(rawMan, &man); err != nil {
-			fmt.Fprintf(stderr, "error: parse manifest %q: %v\n", *manifestPath, err)
-			return 1
-		}
-		manifestOutputs = man.Outputs
-		manifestEnds := make([]int, len(manifestOutputs))
-		for oi, spec := range manifestOutputs {
-			if spec.Offset < 0 || spec.Offset%64 != 0 {
-				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) offset %d must be non-negative and 64-byte aligned\n", oi, spec.Name, spec.Offset)
-				return 1
-			}
-			if spec.Bytes <= 0 {
-				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) bytes %d must be positive\n", oi, spec.Name, spec.Bytes)
-				return 1
-			}
-			if spec.Offset > math.MaxInt-spec.Bytes {
-				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) range offset=%d bytes=%d overflows int\n", oi, spec.Name, spec.Offset, spec.Bytes)
-				return 1
-			}
-			manifestEnds[oi] = spec.Offset + spec.Bytes
-		}
-		for oi, spec := range manifestOutputs {
-			specEnd := manifestEnds[oi]
-			for oj := oi + 1; oj < len(manifestOutputs); oj++ {
-				other := manifestOutputs[oj]
-				otherEnd := manifestEnds[oj]
-				if spec.Offset < otherEnd && other.Offset < specEnd {
-					fmt.Fprintf(stderr, "error: manifest outputs[%d] (%s) [%d,%d) and [%d] (%s) [%d,%d) overlap\n",
-						oi, spec.Name, spec.Offset, specEnd,
-						oj, other.Name, other.Offset, otherEnd)
-					return 1
-				}
-			}
 		}
 	}
 
@@ -530,13 +354,13 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	}
 
 	outBytes, report, err := ane.ExecuteProgram(tr, fd, caps, loaded, inputPayloads, ane.ExecOptions{
-		Runs:      *runs,
-		Warmup:    *warmup,
-		InPlace:   *inPlace,
+		Runs:      common.runs,
+		Warmup:    common.warmup,
+		InPlace:   common.inPlace,
 		AltInputs: altInputPayloads,
 		Expected:  singleExpected,
-		Atol:      *atol,
-		Rtol:      *rtol,
+		Atol:      common.atol,
+		Rtol:      common.rtol,
 		MaxULP:    maxULP,
 	})
 	if err != nil {
@@ -549,7 +373,7 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		outSlices = make([][]byte, len(manifestOutputs))
 		outReports := make([]ane.OutputReport, len(manifestOutputs))
 		for oi, spec := range manifestOutputs {
-			end, err := validatePackedRange(spec.Offset, spec.Bytes, len(outBytes))
+			end, err := ane.CheckedSliceRange(spec.Offset, spec.Bytes, len(outBytes))
 			if err != nil {
 				fmt.Fprintf(stderr, "error: manifest output[%d] (%s) %v (packed HWX output)\n", oi, spec.Name, err)
 				return 1
@@ -559,7 +383,7 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 			sum := sha256.Sum256(slice)
 			var altSHA string
 			if report.AltOutputBytes != nil {
-				altEnd, err := validatePackedRange(spec.Offset, spec.Bytes, len(report.AltOutputBytes))
+				altEnd, err := ane.CheckedSliceRange(spec.Offset, spec.Bytes, len(report.AltOutputBytes))
 				if err != nil {
 					fmt.Fprintf(stderr, "error: manifest output[%d] (%s) %v (alt packed HWX output)\n", oi, spec.Name, err)
 					return 1
@@ -569,7 +393,7 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 			}
 			var compPtr *ref.ComparisonResult
 			if oi < len(expectedPayloads) && expectedPayloads[oi] != nil {
-				comp, err := ref.CompareFP16Bytes(slice, expectedPayloads[oi], *atol, *rtol, maxULP)
+				comp, err := ref.CompareFP16Bytes(slice, expectedPayloads[oi], common.atol, common.rtol, maxULP)
 				if err != nil {
 					fmt.Fprintf(stderr, "error: reference comparison failed for output[%d] (%s): %v\n", oi, spec.Name, err)
 					return 1
@@ -594,65 +418,18 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		if outPath == "" {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			fmt.Fprintf(stderr, "error: create output dir: %v\n", err)
-			return 1
-		}
-		if err := os.WriteFile(outPath, outSlices[oi], 0o644); err != nil {
-			fmt.Fprintf(stderr, "error: write output %q: %v\n", outPath, err)
+		if err := writeFileWithDir(outPath, outSlices[oi], "output"); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 	}
 
-	if *jsonOut != "" {
-		if err := os.MkdirAll(filepath.Dir(*jsonOut), 0o755); err != nil {
-			fmt.Fprintf(stderr, "error: create json-out dir: %v\n", err)
-			return 1
-		}
-		raw, err := json.MarshalIndent(report, "", "  ")
-		if err != nil {
-			fmt.Fprintf(stderr, "error: marshal report: %v\n", err)
-			return 1
-		}
-		if err := os.WriteFile(*jsonOut, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "error: write json-out %q: %v\n", *jsonOut, err)
-			return 1
-		}
+	if err := writeJSONReport(report, common.jsonOut, common.asJSON, stdout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
-
-	if *asJSON {
-		raw, err := json.MarshalIndent(report, "", "  ")
-		if err != nil {
-			fmt.Fprintf(stderr, "error: marshal report: %v\n", err)
-			return 1
-		}
-		fmt.Fprintln(stdout, string(raw))
-	} else {
-		fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d mode=%s runs=%d",
-			report.Device, report.ABIVersion, report.ChipFamily, report.Mode, report.Runs)
-		if report.Warmup > 0 {
-			fmt.Fprintf(stdout, " warmup=%d", report.Warmup)
-		}
-		fmt.Fprintf(stdout, " min_ms=%.3f median_ms=%.3f p95_ms=%.3f mean_ms=%.3f sha256=%s",
-			report.MinMS, report.MedianMS, report.P95MS, report.MeanMS, report.OutputSHA256)
-		if report.AltOutputSHA256 != "" {
-			fmt.Fprintf(stdout, " alt_sha256=%s", report.AltOutputSHA256)
-		}
-		fmt.Fprintln(stdout)
-		if len(report.Outputs) > 1 {
-			for oi, o := range report.Outputs {
-				fmt.Fprintf(stdout, "output[%d] (%s): offset=%d size=%d sha256=%s\n", oi, o.Name, o.Offset, o.OutputSize, o.OutputSHA256)
-				if o.Comparison != nil {
-					c := o.Comparison
-					fmt.Fprintf(stdout, "reference[%d]: passed=%t max_abs=%.6g max_rel=%.6g rmse=%.6g max_ulp=%d exact=%d/%d\n",
-						oi, c.Passed, c.MaxAbsErr, c.MaxRelErr, c.RMSE, c.MaxULPErr, c.ExactFP16Count, c.TotalElements)
-				}
-			}
-		} else if report.Comparison != nil {
-			c := report.Comparison
-			fmt.Fprintf(stdout, "reference: passed=%t max_abs=%.6g max_rel=%.6g rmse=%.6g max_ulp=%d exact=%d/%d\n",
-				c.Passed, c.MaxAbsErr, c.MaxRelErr, c.RMSE, c.MaxULPErr, c.ExactFP16Count, c.TotalElements)
-		}
+	if !common.asJSON {
+		printSingleRunReport(stdout, report)
 	}
 
 	if len(report.Outputs) > 1 {
@@ -677,28 +454,17 @@ func cmdRunAnec(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs.Var(&altInputPaths, "alt-input", "Alternate input binary file used on odd runs when --runs > 1 (repeatable)")
 	outputOut := fs.String("output-out", "", "Write output surface bytes to this path")
 	expectedPath := fs.String("expected", "", "Expected output fp16 binary for direct byte comparison")
-	runs := fs.Int("runs", 1, "Number of consecutive timed runs for repeatability verification")
-	warmup := fs.Int("warmup", 0, "Number of unmeasured warmup runs before timed --runs (checked for determinism)")
-	atol := fs.Float64("atol", 1e-3, "Absolute tolerance for reference comparison")
-	rtol := fs.Float64("rtol", 1e-3, "Relative tolerance for reference comparison")
-	maxULPVal := fs.Int("max-ulp", -1, "Maximum allowed fp16 ULP error (negative disables)")
-	device := fs.String("device", "", "Explicit /dev/accel/accel* device path")
-	asJSON := fs.Bool("json", false, "Emit JSON report to stdout")
-	jsonOut := fs.String("json-out", "", "Write JSON report to this path")
+	var common commonRunFlags
+	common.register(fs, false)
 
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
+	if !common.validate(fs, stderr) {
+		return 1
+	}
 	if *anecPath == "" {
 		fmt.Fprintln(stderr, "error: --anec PATH is required")
-		return 1
-	}
-	if *runs < 1 {
-		fmt.Fprintf(stderr, "error: --runs must be >= 1, got %d\n", *runs)
-		return 1
-	}
-	if *warmup < 0 {
-		fmt.Fprintf(stderr, "error: --warmup must be >= 0, got %d\n", *warmup)
 		return 1
 	}
 
@@ -713,60 +479,36 @@ func cmdRunAnec(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var inputPayloads [][]byte
-	for _, p := range inputPaths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: read input %q: %v\n", p, err)
-			return 1
-		}
-		inputPayloads = append(inputPayloads, b)
-	}
-
-	var altInputPayloads [][]byte
-	for _, p := range altInputPaths {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: read alt-input %q: %v\n", p, err)
-			return 1
-		}
-		altInputPayloads = append(altInputPayloads, b)
-	}
-
-	var expectedBytes []byte
-	if *expectedPath != "" {
-		expectedBytes, err = os.ReadFile(*expectedPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: read expected %q: %v\n", *expectedPath, err)
-			return 1
-		}
-	}
-
-	var maxULP *int
-	if *maxULPVal >= 0 {
-		v := *maxULPVal
-		maxULP = &v
-	}
-
-	fd, caps, err := ane.DiscoverDeviceABI(tr, *device, ane.ABIV1, ane.ChipH13)
+	inputPayloads, err := readFileList(inputPaths, "input", false)
 	if err != nil {
-		if errors.Is(err, ane.ErrNoMatchingDevice) {
-			fmt.Fprintf(stderr, "skip: %v\n", err)
-			return ane.ExitSkip
-		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
+	}
+	altInputPayloads, err := readFileList(altInputPaths, "alt-input", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	expectedBytes, err := readOptionalFile(*expectedPath, "expected")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fd, caps, err := ane.DiscoverDeviceABI(tr, common.device, ane.ABIV1, ane.ChipH13)
+	if err != nil {
+		return handleDeviceErr(stderr, err)
 	}
 	defer tr.Close(fd)
 
 	outBytes, report, err := ane.ExecuteAnec(tr, fd, caps, prog, inputPayloads, ane.ExecOptions{
-		Runs:      *runs,
-		Warmup:    *warmup,
+		Runs:      common.runs,
+		Warmup:    common.warmup,
 		AltInputs: altInputPayloads,
 		Expected:  expectedBytes,
-		Atol:      *atol,
-		Rtol:      *rtol,
-		MaxULP:    maxULP,
+		Atol:      common.atol,
+		Rtol:      common.rtol,
+		MaxULP:    common.maxULPPtr(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -774,56 +516,18 @@ func cmdRunAnec(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	}
 
 	if *outputOut != "" {
-		if err := os.MkdirAll(filepath.Dir(*outputOut), 0o755); err != nil {
-			fmt.Fprintf(stderr, "error: create output dir: %v\n", err)
-			return 1
-		}
-		if err := os.WriteFile(*outputOut, outBytes, 0o644); err != nil {
-			fmt.Fprintf(stderr, "error: write output %q: %v\n", *outputOut, err)
+		if err := writeFileWithDir(*outputOut, outBytes, "output"); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 	}
 
-	if *jsonOut != "" {
-		if err := os.MkdirAll(filepath.Dir(*jsonOut), 0o755); err != nil {
-			fmt.Fprintf(stderr, "error: create json-out dir: %v\n", err)
-			return 1
-		}
-		raw, err := json.MarshalIndent(report, "", "  ")
-		if err != nil {
-			fmt.Fprintf(stderr, "error: marshal report: %v\n", err)
-			return 1
-		}
-		if err := os.WriteFile(*jsonOut, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "error: write json-out %q: %v\n", *jsonOut, err)
-			return 1
-		}
+	if err := writeJSONReport(report, common.jsonOut, common.asJSON, stdout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
-
-	if *asJSON {
-		raw, err := json.MarshalIndent(report, "", "  ")
-		if err != nil {
-			fmt.Fprintf(stderr, "error: marshal report: %v\n", err)
-			return 1
-		}
-		fmt.Fprintln(stdout, string(raw))
-	} else {
-		fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d mode=%s runs=%d",
-			report.Device, report.ABIVersion, report.ChipFamily, report.Mode, report.Runs)
-		if report.Warmup > 0 {
-			fmt.Fprintf(stdout, " warmup=%d", report.Warmup)
-		}
-		fmt.Fprintf(stdout, " min_ms=%.3f median_ms=%.3f p95_ms=%.3f mean_ms=%.3f sha256=%s",
-			report.MinMS, report.MedianMS, report.P95MS, report.MeanMS, report.OutputSHA256)
-		if report.AltOutputSHA256 != "" {
-			fmt.Fprintf(stdout, " alt_sha256=%s", report.AltOutputSHA256)
-		}
-		fmt.Fprintln(stdout)
-		if report.Comparison != nil {
-			c := report.Comparison
-			fmt.Fprintf(stdout, "reference: passed=%t max_abs=%.6g max_rel=%.6g rmse=%.6g max_ulp=%d exact=%d/%d\n",
-				c.Passed, c.MaxAbsErr, c.MaxRelErr, c.RMSE, c.MaxULPErr, c.ExactFP16Count, c.TotalElements)
-		}
+	if !common.asJSON {
+		printSingleRunReport(stdout, report)
 	}
 
 	if report.Comparison != nil && !report.Comparison.Passed {
