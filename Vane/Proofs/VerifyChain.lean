@@ -4,6 +4,7 @@ public import Vane.Spec.FrozenVerifyChain
 import all Vane.VerifyChain
 import all Vane.View
 import all Vane.Pe
+import Vane.Proofs.CoreIR
 import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.BackendDag
@@ -28,8 +29,8 @@ and specifications in `Vane.Spec.FrozenVerifyChain`:
    `compileVerifiedPartitionedAneProgram_e2e_concurrent_sound`: Direct corollaries for
    `compileVerifiedPartitionedAneProgramWithMaxTasks` and `compileVerifiedPartitionedAneProgram`.
 3. `e2e_core_to_chain_concurrent_sound` & `e2e_core_to_chain_concurrent_spec`: Unbroken end-to-end
-   CoreIR → `lowerCoreToAne` → sealed multi-stage chain → `runChainConcurrent` soundness against
-   `evalCoreFp16Outputs g env`.
+   CoreIR → `dce` → `viewSimplify` → `lowerCoreToAne` → sealed multi-stage chain →
+   `runChainConcurrent` soundness against `evalCoreFp16Outputs g0 env`.
 -/
 
 namespace Vane.Proofs
@@ -356,7 +357,7 @@ private theorem validateStageOutputsAux_elim
       unfold validateStageOutputsAux at hk
       have hkLt : k < st.outputs.size := Nat.lt_of_sub_pos (hrem ▸ Nat.zero_lt_succ r)
       simp only [hkLt, ↓reduceDIte] at hk
-      refine eb_guard hk fun hFind hkNext => ?_
+      refine eb_guard hk fun _ hk1 => eb_guard hk1 fun hFind hkNext => ?_
       have hrem' : r = st.outputs.size - (k + 1) := by
         rw [Nat.sub_add_eq, ← hrem, Nat.add_sub_cancel]
       by_cases hEq : oi = k
@@ -537,6 +538,8 @@ private theorem validateStagesAux_elim
               s!"verifyChain: {stK.name} target mismatch"
             guardChain (stK.slicedProgram.graph.nodes == prog.graph.nodes.extract stK.startIdx stK.endIdx)
               s!"verifyChain: {stK.name} slicedProgram nodes do not match prog.graph.nodes[{stK.startIdx}:{stK.endIdx}]"
+            guardChain (stK.inputRefs.size > 0)
+              s!"verifyChain: {stK.name} must have at least one input"
             guardChain (stK.slicedProgram.graph.inputs.size == stK.inputRefs.size)
               s!"verifyChain: {stK.name} slicedProgram input count {stK.slicedProgram.graph.inputs.size} != inputRefs {stK.inputRefs.size}"
             guardChain (stK.slicedProgram.graph.outputs == stK.outputs.map StageOutputInfo.vid)
@@ -562,7 +565,8 @@ private theorem validateStagesAux_elim
         · simp only [hNext, ↓reduceDIte] at hk4
           exact ⟨fun h => absurd h hNext, hk4⟩
       rcases hContig with ⟨hC, hk5⟩
-      refine eb_guard hk5 fun _ hk6 => eb_guard hk6 fun _ hk7 =>
+      refine eb_guard hk5 fun _ hk6 => eb_guard hk6 fun _ hk6b =>
+        eb_guard hk6b fun _ hk7 =>
         eb_guard_beq hk7 fun hInSz hk8 => eb_guard_beq hk8 fun hOutV hk9 =>
         eb_guard hk9 fun _ hk10 => eb_guard hk10 fun _ hk10b =>
         eb_ok hk10b fun ⟨⟩ hInRefs hk11 =>
@@ -3460,20 +3464,21 @@ private theorem e2e_core_to_chain_concurrent_sound_aux
   rw [← elem_cast_vc hDimOi.symm _ ch r col]
   exact h1.trans (congrArg some (hCoreElem ch r col))
 
-/-- Unbroken End-to-End CoreIR → `lowerCoreToAne` → Sealed Multi-Stage Chain →
-    `runChainConcurrent` Soundness:
-    For ANY `WellFormed g` lowered via `lowerCoreToAne g opts = .ok prog` and sealed into ANY
-    verified multi-stage chain `vc : VerifiedChain` (`vc.prog = prog`), running
-    `runChainConcurrent` on ANY complete per-stage concurrent hardware traces permitted by
-    `verifyHwxTasksWithFootprints` produces exact bit-for-bit `evalCoreFp16Outputs g env`
-    on every output tensor and every coordinate. -/
+/-- Unbroken End-to-End CoreIR → `dce` → `viewSimplify` → `lowerCoreToAne` →
+    Sealed Multi-Stage Chain → `runChainConcurrent` Soundness:
+    For ANY `WellFormed g0`, letting `g2 := viewSimplify (dce g0) fuel` lowered via
+    `lowerCoreToAne g2 opts = .ok prog` and sealed into ANY verified multi-stage chain
+    `vc : VerifiedChain` (`vc.prog = prog`), running `runChainConcurrent` on ANY complete
+    per-stage concurrent hardware traces permitted by `verifyHwxTasksWithFootprints` produces
+    exact bit-for-bit `evalCoreFp16Outputs g0 env` on every output tensor and every coordinate. -/
 theorem e2e_core_to_chain_concurrent_sound
-    (g : SSAGraph CoreOp) (opts : LayoutSelectOptions)
+    (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
     (prog : AneProgram) (vc : VerifiedChain)
-    (_hwf : WellFormed g)
-    (hLower : lowerCoreToAne g opts = .ok prog)
-    (hVcProg : vc.prog = prog) :
-    ∃ (hCore : MultiCoreDagGraph g)
+    (hwf0 : WellFormed g0) :
+    let g2 := viewSimplify (dce g0) fuel
+    lowerCoreToAne g2 opts = .ok prog →
+    vc.prog = prog →
+    ∃ (hCore : MultiCoreDagGraph g2)
       (stageSummaries : (i : Fin vc.part.stages.size) → TaskVerifySummary)
       (stageFps : (i : Fin vc.part.stages.size) → Array VerifiedTaskFootprint),
       (∀ i : Fin vc.part.stages.size,
@@ -3483,29 +3488,36 @@ theorem e2e_core_to_chain_concurrent_sound
         ScratchDepDistFresh (stageFps i)) ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (chainHasWStrip vc.part = true → EnvNonNaN env) →
-        (((multiCoreDagDesc g hCore).needsInputNeNorm || chainNeedsInputNeNorm vc.part) = true →
+        (((multiCoreDagDesc g2 hCore).needsInputNeNorm || chainNeedsInputNeNorm vc.part) = true →
           EnvNeNorm env) →
-        evalCoreFp16Outputs g env = some ysCore →
+        evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16))
           (outSurfs : Array (Machine.Surface UInt16)),
-          multiCoreInputSurfaces g hCore env = some inSurfs ∧
+          multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (stageTraces : Array (List MicroOp)) (hTrSz : stageTraces.size = vc.part.stages.size),
             (∀ i : Fin vc.part.stages.size,
               ∃ stEnd : ConcState,
                 ConcTrace (stageFps i) initConcState (stageTraces[i.val]'(hTrSz.symm ▸ i.isLt)) stEnd ∧
                 allDone (stageFps i).size stEnd) →
             runChainConcurrent vc.part inSurfs stageTraces = .ok outSurfs) ∧
-          ∃ (hLen : ysCore.length = (multiCoreDagOuts g hCore).size)
-            (hOutSz : outSurfs.size = (multiCoreDagOuts g hCore).size),
-            ∀ (oi : Fin (multiCoreDagOuts g hCore).size),
-              let outSpec := (multiCoreDagOuts g hCore)[oi]
+          ∃ (hLen : ysCore.length = (multiCoreDagOuts g2 hCore).size)
+            (hOutSz : outSurfs.size = (multiCoreDagOuts g2 hCore).size),
+            ∀ (oi : Fin (multiCoreDagOuts g2 hCore).size),
+              let outSpec := (multiCoreDagOuts g2 hCore)[oi]
               let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
               ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
                 ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
                   elem outSpec.dims (outSurfs[oi.val]'(hOutSz.symm ▸ oi.isLt)) ch r col =
                     some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-                      flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) :=
-  e2e_core_to_chain_concurrent_sound_aux g opts vc (hVcProg.symm ▸ hLower)
+                      flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) := by
+  intro g2 hLower hVcProg
+  obtain ⟨hCore, stageSummaries, stageFps, hStageVer, hRun⟩ :=
+    e2e_core_to_chain_concurrent_sound_aux g2 opts vc (hVcProg.symm ▸ hLower)
+  refine ⟨hCore, stageSummaries, stageFps, hStageVer, fun env ysCore hNonNaN hNeNorm hEval0 => ?_⟩
+  have hEval2 : evalCoreFp16Outputs g2 env = some ysCore :=
+    evalCoreFp16Outputs_viewSimplify (dce g0) (wellFormed_dce g0 hwf0) fuel env ysCore
+      (evalCoreFp16Outputs_dce g0 hwf0 env ysCore hEval0)
+  exact hRun env ysCore hNonNaN hNeNorm hEval2
 
 /-- Frozen specification form of `e2e_core_to_chain_concurrent_sound`. -/
 theorem e2e_core_to_chain_concurrent_spec : Vane.Spec.S_e2e_core_to_chain_concurrent :=

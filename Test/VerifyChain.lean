@@ -38,11 +38,16 @@ private def mkConvWeights (cout cin : Nat) (seed : Nat) : ByteArray := Id.run do
     bs := pushU16LE bs w
   return bs
 
-private def expectReject (label : String) (prog : AneProgram) (part : PartitionedProgram) :
+private def expectReject (label : String) (expectedSubstr : String)
+    (prog : AneProgram) (part : PartitionedProgram) :
     Except String Unit :=
   match verifyAndSealChain prog part with
   | .ok _ => .error s!"{label}: expected verifyAndSealChain to reject tampered chain, but it succeeded"
-  | .error _ => .ok ()
+  | .error msg =>
+    if !expectedSubstr.isEmpty && (msg.splitOn expectedSubstr).length > 1 then
+      .ok ()
+    else
+      .error s!"{label}: rejected with unexpected error {repr msg} (expected substring {repr expectedSubstr})"
 
 public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -164,8 +169,8 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     pure ()
   ))
 
-  -- 4. Negative tamper tests: topology, ranges, acyclicity, bounds, ValueId/shape, outputs, HWX/info binding, cross-chip, and machine outputs
-  tasks := tasks.push (fun () => checkOk "verify-chain: negative tamper suite rejects all 17 corruption classes" (do
+  -- 4. Negative tamper tests: topology, ranges, acyclicity, bounds, ValueId/shape, outputs, HWX/info binding, cross-chip, machine outputs, batch N=1, and non-empty stage inputs
+  tasks := tasks.push (fun () => checkOk "verify-chain: negative tamper suite rejects all 19 corruption classes with exact reason" (do
     let ty := mkTy 4 4 8
     let tyBad := mkTy 2 4 8
     let baseProg : AneProgram := {
@@ -193,54 +198,54 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     let pGap : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with endIdx := st0.endIdx - 1 }
     }
-    expectReject "gap in node ranges" baseProg pGap
+    expectReject "gap in node ranges" "gap/overlap between stage_0" baseProg pGap
 
     -- (2) Overlap in node ranges: move stage_1 startIdx down by 1
     let pOverlap : PartitionedProgram := {
       part with stages := part.stages.set! 1 { st1 with startIdx := st1.startIdx - 1 }
     }
-    expectReject "overlap in node ranges" baseProg pOverlap
+    expectReject "overlap in node ranges" "gap/overlap between stage_0" baseProg pOverlap
 
     -- (3) Non-zero start on stage_0
     let pNonZeroStart : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with startIdx := 1 }
     }
-    expectReject "non-zero startIdx" baseProg pNonZeroStart
+    expectReject "non-zero startIdx" "stage_0 startIdx=1 (expected 0)" baseProg pNonZeroStart
 
     -- (4) Incomplete end on last stage
     let pIncompleteEnd : PartitionedProgram := {
       part with stages := part.stages.set! 1 { st1 with endIdx := st1.endIdx - 1 }
     }
-    expectReject "incomplete endIdx" baseProg pIncompleteEnd
+    expectReject "incomplete endIdx" "last stage endIdx=" baseProg pIncompleteEnd
 
     -- (5) Forward / cyclic stageOutput ref (stage_0 referencing stage_1; stage_1 referencing itself)
     let pForwardRef : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with inputRefs := #[.stageOutput 1 0] }
     }
-    expectReject "forward stageOutput ref" baseProg pForwardRef
+    expectReject "forward stageOutput ref" "non-acyclic or out-of-bounds stage ref 1" baseProg pForwardRef
 
     let pSelfCycle : PartitionedProgram := {
       part with stages := part.stages.set! 1 { st1 with inputRefs := st1.inputRefs.set! 0 (.stageOutput 1 0) }
     }
-    expectReject "self-cyclic stageOutput ref" baseProg pSelfCycle
+    expectReject "self-cyclic stageOutput ref" "non-acyclic or out-of-bounds stage ref 1" baseProg pSelfCycle
 
     -- (6) OOB graphInput index
     let pOobGraphIn : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with inputRefs := #[.graphInput 99] }
     }
-    expectReject "OOB graphInput index" baseProg pOobGraphIn
+    expectReject "OOB graphInput index" "graphInput index 99 out of bounds" baseProg pOobGraphIn
 
     -- (7) OOB stageOutput index
     let pOobStageOut : PartitionedProgram := {
       part with stages := part.stages.set! 1 { st1 with inputRefs := st1.inputRefs.set! 0 (.stageOutput 0 99) }
     }
-    expectReject "OOB stageOutput index" baseProg pOobStageOut
+    expectReject "OOB stageOutput index" "stage_0 output index 99 out of bounds" baseProg pOobStageOut
 
     -- (8) Mismatched ValueId on inputRefs (swap graphInput 0 -> graphInput 1 on stage_0)
     let pBadVidRef : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with inputRefs := #[.graphInput 1] }
     }
-    expectReject "mismatched ValueId on inputRefs" baseProg pBadVidRef
+    expectReject "mismatched ValueId on inputRefs" "!= graphInput[1]" baseProg pBadVidRef
 
     -- (9) Mismatched shape on inputRefs (corrupt stage_0's input type in slicedProgram)
     let badIn0 := (st0.slicedProgram.graph.inputs[0]!.1, st0.slicedProgram.graph.inputs[0]!.2.1, tyBad)
@@ -251,23 +256,23 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     let pBadShapeRef : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with slicedProgram := badSliced0 }
     }
-    expectReject "mismatched shape on inputRefs" baseProg pBadShapeRef
+    expectReject "mismatched shape on inputRefs" "type mismatch vs graphInput[0]" baseProg pBadShapeRef
 
     -- (10) Corrupted part.outputs (wrong stageName, wrong stageIdx, wrong outputIdx)
     let pBadOutName : PartitionedProgram := {
       part with outputs := #[{ part.outputs[0]! with stageName := "stage_0" }]
     }
-    expectReject "corrupted part.outputs stageName" baseProg pBadOutName
+    expectReject "corrupted part.outputs stageName" "stageName 'stage_0' != 'stage_1'" baseProg pBadOutName
 
     let pBadOutStage : PartitionedProgram := {
       part with outputs := #[{ part.outputs[0]! with stageIdx := 0, stageName := "stage_0" }]
     }
-    expectReject "corrupted part.outputs stageIdx/vid" baseProg pBadOutStage
+    expectReject "corrupted part.outputs stageIdx/vid" "!= graph output %5" baseProg pBadOutStage
 
     let pBadOutIdx : PartitionedProgram := {
       part with outputs := #[{ part.outputs[0]! with outputIdx := 7 }]
     }
-    expectReject "corrupted part.outputs OOB outputIdx" baseProg pBadOutIdx
+    expectReject "corrupted part.outputs OOB outputIdx" "outputIdx 7 out of bounds" baseProg pBadOutIdx
 
     -- (11) Tampered stage HWX bytes (flip bytes in __TEXT_0 AND swap stage_1 HWX with stage_0 HWX)
     let textOff := st0.compiled.info.textSection.offset.toNat
@@ -279,34 +284,34 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     let pCorruptHwx : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with compiled := { st0.compiled with hwx := corruptedHwx } }
     }
-    expectReject "corrupted stage HWX bytes" baseProg pCorruptHwx
+    expectReject "corrupted stage HWX bytes" "task stream opening frame: non-zero reserved byte" baseProg pCorruptHwx
 
     let pSwappedHwx : PartitionedProgram := {
       part with stages := part.stages.set! 1 { st1 with compiled := st0.compiled }
     }
-    expectReject "swapped stage HWX binary" baseProg pSwappedHwx
+    expectReject "swapped stage HWX binary" "multi-DAG validator: expected 2 input surface(s), got 1" baseProg pSwappedHwx
 
     -- (12) Empty stages / wrong target / corrupted input byte span
-    expectReject "empty stages array" baseProg { part with stages := #[] }
-    expectReject "target mismatch" baseProg { part with target := .h16 }
+    expectReject "empty stages array" "partitioned program has 0 stages" baseProg { part with stages := #[] }
+    expectReject "target mismatch" "verifyChain: target mismatch" baseProg { part with target := .h16 }
     let pBadInBytes : PartitionedProgram := {
       part with inputs := part.inputs.set! 0 { part.inputs[0]! with bytes := part.inputs[0]!.bytes + 64 }
     }
-    expectReject "corrupted part.inputs byte span" baseProg pBadInBytes
+    expectReject "corrupted part.inputs byte span" "!= alignedSurfaceBytes4D" baseProg pBadInBytes
 
     -- (13) P0-1: Forged / desynced `st.compiled.info` vs `st.compiled.hwx`
     let badInfoText := {
       st0.compiled.info with
       textSection := { st0.compiled.info.textSection with size := st0.compiled.info.textSection.size + 4 }
     }
-    expectReject "desynced compiled.info.textSection" baseProg {
+    expectReject "desynced compiled.info.textSection" "compiled.info does not match parsed HWX header" baseProg {
       part with stages := part.stages.set! 0 { st0 with compiled := { st0.compiled with info := badInfoText } }
     }
     let badInfoDesc := {
       st0.compiled.info with
       programDescBytes := st0.compiled.info.programDescBytes.push 0x42
     }
-    expectReject "desynced compiled.info.programDescBytes" baseProg {
+    expectReject "desynced compiled.info.programDescBytes" "compiled.info does not match parsed HWX header" baseProg {
       part with stages := part.stages.set! 0 { st0 with compiled := { st0.compiled with info := badInfoDesc } }
     }
     let surf0 := st0.compiled.info.surfaces[0]!
@@ -314,13 +319,13 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
       st0.compiled.info with
       surfaces := st0.compiled.info.surfaces.set! 0 { surf0 with width := surf0.width + 1 }
     }
-    expectReject "desynced compiled.info.surfaces" baseProg {
+    expectReject "desynced compiled.info.surfaces" "compiled.info does not match parsed HWX header" baseProg {
       part with stages := part.stages.set! 0 { st0 with compiled := { st0.compiled with info := badInfoSurfs } }
     }
 
     -- (14) P1-3: Corrupted `st.compiled.machine.outputs` (`byteOffset`, `byteSize`, `shape`, count)
     let mo0 := st0.compiled.machine.outputs[0]!
-    expectReject "corrupted machine.outputs byteOffset" baseProg {
+    expectReject "corrupted machine.outputs byteOffset" "compiled.machine.outputs[0] byteOffset" baseProg {
       part with stages := part.stages.set! 0 {
         st0 with compiled := {
           st0.compiled with machine := {
@@ -330,7 +335,7 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
         }
       }
     }
-    expectReject "corrupted machine.outputs byteSize" baseProg {
+    expectReject "corrupted machine.outputs byteSize" "compiled.machine.outputs[0] byteSize" baseProg {
       part with stages := part.stages.set! 0 {
         st0 with compiled := {
           st0.compiled with machine := {
@@ -340,7 +345,7 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
         }
       }
     }
-    expectReject "corrupted machine.outputs shape" baseProg {
+    expectReject "corrupted machine.outputs shape" "compiled.machine.outputs[0] shape mismatch" baseProg {
       part with stages := part.stages.set! 0 {
         st0 with compiled := {
           st0.compiled with machine := {
@@ -350,7 +355,7 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
         }
       }
     }
-    expectReject "truncated machine.outputs array" baseProg {
+    expectReject "truncated machine.outputs array" "compiled.machine.outputs count 0 != stage outputs 1" baseProg {
       part with stages := part.stages.set! 0 {
         st0 with compiled := {
           st0.compiled with machine := { st0.compiled.machine with outputs := #[] }
@@ -364,7 +369,7 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
       graph := { baseProg.graph with outputs := #[] }
       outputNames := #[]
     }
-    expectReject "0-output chain" zeroOutProg { part with outputs := #[] }
+    expectReject "0-output chain" "verifyChain: chain has zero outputs" zeroOutProg { part with outputs := #[] }
 
     -- (16) Same-shape, different-op HWX swap (1-input `[1, 4, 4, 8]` abs vs square)
     let sameShapeProg : AneProgram := {
@@ -382,10 +387,10 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     let vcSame ← compileVerifiedPartitionedAneProgram sameShapeProg (.stages 2) .off true
     let some ss0 := vcSame.part.stages[0]? | throw "missing same-shape stage 0"
     let some ss1 := vcSame.part.stages[1]? | throw "missing same-shape stage 1"
-    expectReject "same-shape different-op HWX swap (abs into square)" sameShapeProg {
+    expectReject "same-shape different-op HWX swap (abs into square)" "DAG validator (task 0): expected peOp square" sameShapeProg {
       vcSame.part with stages := vcSame.part.stages.set! 1 { ss1 with compiled := ss0.compiled }
     }
-    expectReject "same-shape different-op HWX swap (square into abs)" sameShapeProg {
+    expectReject "same-shape different-op HWX swap (square into abs)" "DAG validator (task 0): expected peOp abs" sameShapeProg {
       vcSame.part with stages := vcSame.part.stages.set! 0 { ss0 with compiled := ss1.compiled }
     }
 
@@ -395,9 +400,40 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     }
     let vcH16 ← compileVerifiedPartitionedAneProgram sameShapeProgH16 (.stages 2) .off true
     let some h16St0 := vcH16.part.stages[0]? | throw "missing H16 stage 0"
-    expectReject "cross-chip H16 HWX inside H17 chain" sameShapeProg {
+    expectReject "cross-chip H16 HWX inside H17 chain" "HWX target mismatch" sameShapeProg {
       vcSame.part with stages := vcSame.part.stages.set! 0 { ss0 with compiled := h16St0.compiled }
     }
+
+    -- (18) Batch N != 1 rejected on graph inputs and stage outputs
+    let tyBatch2 : TensorType := { shape := #[2, 4, 4, 8], dtype := .fp16 }
+    let batch2Prog : AneProgram := {
+      baseProg with
+      graph := { baseProg.graph with inputs := baseProg.graph.inputs.set! 0 (0, "x", tyBatch2) }
+    }
+    expectReject "graph input batch N=2" "requires batch N=1" batch2Prog part
+
+    let out0 := st0.outputs[0]!
+    let pStageOutBatch2 : PartitionedProgram := {
+      part with
+      stages := part.stages.set! 0 {
+        st0 with outputs := st0.outputs.set! 0 { out0 with shape := { out0.shape with n := 2 } }
+      }
+    }
+    expectReject "stage output batch N=2" "stage_0.outputs[0] requires batch N=1" baseProg pStageOutBatch2
+
+    -- (19) 0-input stage rejected (matching Go internal/ane/chain.go)
+    let pZeroInputStage : PartitionedProgram := {
+      part with
+      stages := part.stages.set! 0 {
+        st0 with
+        inputRefs := #[]
+        slicedProgram := {
+          st0.slicedProgram with
+          graph := { st0.slicedProgram.graph with inputs := #[] }
+        }
+      }
+    }
+    expectReject "0-input stage" "stage_0 must have at least one input" baseProg pZeroInputStage
     pure ()
   ))
 

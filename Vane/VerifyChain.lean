@@ -176,6 +176,8 @@ def validateChainInputsAux (prog : AneProgram) (part : PartitionedProgram) (ii :
   if h : ii < prog.graph.inputs.size then do
     let (_, nm, ty) := prog.graph.inputs[ii]
     let sh ← tensorTypeToShape4D ty s!"verifyChain: input[{ii}] '{nm}'"
+    guardChain (sh.n == 1)
+      s!"verifyChain: input[{ii}] '{nm}' requires batch N=1 (got N={sh.n})"
     if hp : ii < part.inputs.size then
       let ci := part.inputs[ii]
       guardChain (ci.shape == sh)
@@ -233,13 +235,15 @@ def validateStageOutputsAux (prog : AneProgram) (st : CompiledStage) (oi : Nat) 
     Except String Unit :=
   if h : oi < st.outputs.size then do
     let o := st.outputs[oi]
+    guardChain (o.shape.n == 1)
+      s!"verifyChain: {st.name}.outputs[{oi}] requires batch N=1 (got N={o.shape.n})"
     guardChain (findNodeOutputShape prog.graph.nodes st.startIdx st.endIdx o.vid o.shape)
       s!"verifyChain: {st.name}.outputs[{oi}] (%{o.vid}) not produced with matching shape in [{st.startIdx}, {st.endIdx})"
     validateStageOutputsAux prog st (oi + 1)
   else .ok ()
 termination_by st.outputs.size - oi
 
-/-- Validate that `st.compiled.machine.outputs` matches `st.outputs` in 4D shape,
+/-- Validate that `st.compiled.machine.outputs` matches `st.outputs` in 4D shape (`N = 1`),
     cumulative packed byte offset (`stagePackedOutOffset`), and 64B-aligned byte size
     (`alignedSurfaceBytes4D`). -/
 def validateStageMachineOutputsAux (st : CompiledStage) (oi : Nat) : Except String Unit :=
@@ -247,6 +251,8 @@ def validateStageMachineOutputsAux (st : CompiledStage) (oi : Nat) : Except Stri
     if hm : oi < st.compiled.machine.outputs.size then
       let o := st.outputs[oi]
       let mo := st.compiled.machine.outputs[oi]
+      guardChain (o.shape.n == 1)
+        s!"verifyChain: {st.name}.compiled.machine.outputs[{oi}] requires batch N=1 (got N={o.shape.n})"
       guardChain (mo.shape == o.shape)
         s!"verifyChain: {st.name}.compiled.machine.outputs[{oi}] shape mismatch ({repr mo.shape} != {repr o.shape})"
       guardChain (mo.byteOffset == stagePackedOutOffset st.outputs oi)
@@ -310,6 +316,8 @@ def validateStagesAux (prog : AneProgram) (part : PartitionedProgram)
       s!"verifyChain: {st.name} target mismatch"
     guardChain (st.slicedProgram.graph.nodes == prog.graph.nodes.extract st.startIdx st.endIdx)
       s!"verifyChain: {st.name} slicedProgram nodes do not match prog.graph.nodes[{st.startIdx}:{st.endIdx}]"
+    guardChain (st.inputRefs.size > 0)
+      s!"verifyChain: {st.name} must have at least one input"
     guardChain (st.slicedProgram.graph.inputs.size == st.inputRefs.size)
       s!"verifyChain: {st.name} slicedProgram input count {st.slicedProgram.graph.inputs.size} != inputRefs {st.inputRefs.size}"
     guardChain (st.slicedProgram.graph.outputs == st.outputs.map (·.vid))

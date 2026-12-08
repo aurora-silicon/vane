@@ -21,8 +21,12 @@ Pins:
      `hProg : MultiDagAneProgram vc.prog`, executing `runChainConcurrent` over ANY complete
      per-stage concurrent hardware traces permitted by `verifyHwxTasksWithFootprints` produces
      bit-for-bit `multiDagAneSem vc.prog hProg xs` on every whole-graph output and every coordinate.
-   - `S_e2e_core_to_chain_concurrent`: unbroken end-to-end CoreIR → `lowerCoreToAne` → sealed
-     multi-stage chain → `runChainConcurrent` soundness against `evalCoreFp16Outputs g env`.
+   - `S_e2e_core_to_chain_concurrent`: unbroken end-to-end CoreIR → `dce` → `viewSimplify` →
+     `lowerCoreToAne` → sealed multi-stage chain → `runChainConcurrent` soundness against
+     `evalCoreFp16Outputs g0 env` (aligned with `S_e2e_strict_verified_concurrent`).
+
+Note: CLI `compile-graph --partition` sealing via `VerifiedChain` is wired in the follow-up
+CLI-gate PR.
 -/
 
 namespace Vane.Spec
@@ -45,7 +49,10 @@ open Vane.Spec.MachineMicroOp
 
 /-- Extract logical output surface `oi` of shape `d` at 64B-aligned byte offset `byteOff`
     from a packed multi-output HWX output surface `yHwx`, producing a standalone 64B-row-aligned
-    `Machine.Surface UInt16` matching `vane-runner run-chain` and `surfaceOf d`. -/
+    `Machine.Surface UInt16` matching `vane-runner run-chain` and `surfaceOf d`.
+
+    Row-padding bytes beyond `2 * d.w` are modeled as `none` (matching `surfaceOf` for graph
+    inputs in `Vane/Spec/Machine.lean`). -/
 def unpackOutputSurface (d : TensorDims) (byteOff : Nat) (yHwx : Machine.Surface UInt16) :
     Machine.Surface UInt16 :=
   Array.ofFn (n := surfSpan d / 2) fun i =>
@@ -190,20 +197,21 @@ def S_verifyChain_e2e_concurrent : Prop :=
                 (outSurfs[goi.val]'(hOutSz.symm ▸ goi.isLt)) ch r col =
                 some (multiDagAneSem vc.prog hProg xs goi ch r col)
 
-/-- Frozen End-to-End CoreIR → `lowerCoreToAne` → Sealed Multi-Stage Chain →
-    `runChainConcurrent` Soundness specification:
-    for ANY `WellFormed g` lowered via `lowerCoreToAne g opts = .ok prog` and sealed into ANY
-    verified multi-stage chain `vc : VerifiedChain` (`vc.prog = prog`), executing
-    `runChainConcurrent` over ANY complete per-stage concurrent hardware traces permitted by
-    `verifyHwxTasksWithFootprints` produces exact bit-for-bit `evalCoreFp16Outputs g env`
-    on every output tensor and every coordinate. -/
+/-- Frozen End-to-End CoreIR → `dce` → `viewSimplify` → `lowerCoreToAne` → Sealed Multi-Stage
+    Chain → `runChainConcurrent` Soundness specification:
+    for ANY `WellFormed g0`, letting `g2 := viewSimplify (dce g0) fuel` lowered via
+    `lowerCoreToAne g2 opts = .ok prog` and sealed into ANY verified multi-stage chain
+    `vc : VerifiedChain` (`vc.prog = prog`), executing `runChainConcurrent` over ANY complete
+    per-stage concurrent hardware traces permitted by `verifyHwxTasksWithFootprints` produces
+    exact bit-for-bit `evalCoreFp16Outputs g0 env` on every output tensor and every coordinate. -/
 def S_e2e_core_to_chain_concurrent : Prop :=
-  ∀ (g : SSAGraph CoreOp) (opts : LayoutSelectOptions)
+  ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
     (prog : AneProgram) (vc : VerifiedChain),
-    WellFormed g →
-    lowerCoreToAne g opts = .ok prog →
+    WellFormed g0 →
+    let g2 := viewSimplify (dce g0) fuel
+    lowerCoreToAne g2 opts = .ok prog →
     vc.prog = prog →
-    ∃ (hCore : MultiCoreDagGraph g)
+    ∃ (hCore : MultiCoreDagGraph g2)
       (stageSummaries : (i : Fin vc.part.stages.size) → TaskVerifySummary)
       (stageFps : (i : Fin vc.part.stages.size) → Array VerifiedTaskFootprint),
       (∀ i : Fin vc.part.stages.size,
@@ -213,22 +221,22 @@ def S_e2e_core_to_chain_concurrent : Prop :=
         ScratchDepDistFresh (stageFps i)) ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (chainHasWStrip vc.part = true → EnvNonNaN env) →
-        (((multiCoreDagDesc g hCore).needsInputNeNorm || chainNeedsInputNeNorm vc.part) = true →
+        (((multiCoreDagDesc g2 hCore).needsInputNeNorm || chainNeedsInputNeNorm vc.part) = true →
           EnvNeNorm env) →
-        evalCoreFp16Outputs g env = some ysCore →
+        evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16))
           (outSurfs : Array (Machine.Surface UInt16)),
-          multiCoreInputSurfaces g hCore env = some inSurfs ∧
+          multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (stageTraces : Array (List MicroOp)) (hTrSz : stageTraces.size = vc.part.stages.size),
             (∀ i : Fin vc.part.stages.size,
               ∃ stEnd : ConcState,
                 ConcTrace (stageFps i) initConcState (stageTraces[i.val]'(hTrSz.symm ▸ i.isLt)) stEnd ∧
                 allDone (stageFps i).size stEnd) →
             runChainConcurrent vc.part inSurfs stageTraces = .ok outSurfs) ∧
-          ∃ (hLen : ysCore.length = (multiCoreDagOuts g hCore).size)
-            (hOutSz : outSurfs.size = (multiCoreDagOuts g hCore).size),
-            ∀ (oi : Fin (multiCoreDagOuts g hCore).size),
-              let outSpec := (multiCoreDagOuts g hCore)[oi]
+          ∃ (hLen : ysCore.length = (multiCoreDagOuts g2 hCore).size)
+            (hOutSz : outSurfs.size = (multiCoreDagOuts g2 hCore).size),
+            ∀ (oi : Fin (multiCoreDagOuts g2 hCore).size),
+              let outSpec := (multiCoreDagOuts g2 hCore)[oi]
               let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
               ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
                 ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
