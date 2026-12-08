@@ -1058,6 +1058,66 @@ private def checkGeneralViewNegative : Except String Unit := do
   | none => throw "extractMultiDag-raw-hwConcat: expected some with needsInputNeNorm = true"
   let _ ← compileAneProgram aneRawCat .off false
 
+/-- Regression: non-trivial `Transpose -> Conv 1x1` and `Reshape -> Conv 1x1` directly consuming a
+    graph input must emit `dmaView` with `aliasable == false` (so `MemoryPlan` never elides the
+    data-reordering copy as a zero-copy C-slice subview) and compile + verify bit-exact. -/
+private def checkNonAliasableViewToConv1x1 (parallel : Bool) : Except String Unit := do
+  let assertNonAliasableView (label viewName : String) (prog : AneProgram) : Except String Unit := do
+    let some nd := prog.graph.nodes.find? (·.name == viewName)
+      | throw s!"{label}: expected dmaView node '{viewName}' in lowered AneProgram"
+    match nd.op with
+    | .dmaView desc _ =>
+      if desc.aliasable then
+        throw s!"{label}: dmaView node '{viewName}' unexpectedly has aliasable=true"
+    | _ =>
+      throw s!"{label}: expected node '{viewName}' to be dmaView"
+  let mut checks : Array (Unit → Except String Unit) := #[]
+  for tgt in (#[Target.h16, Target.h17] : Array Target) do
+    -- 1. Graph input [1, 4, 3, 6] -> Transpose(perm=[0, 2, 1, 3]) -> [1, 3, 4, 6] -> Conv 1x1 (sole consumer)
+    checks := checks.push fun () => do
+      let g : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 3 6)]
+        nodes := #[
+          { name := "tr", op := .transpose #[0, 2, 1, 3], inputs := #[0], outputs := #[(1, mkTy 3 4 6)] },
+          { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 3) 4601)),
+            inputs := #[], outputs := #[(2, { shape := #[4, 3, 1, 1], dtype := .fp16 })] },
+          { name := "b", op := .const (.fp16 (mkF16Bytes 4 4602)),
+            inputs := #[], outputs := #[(3, { shape := #[4], dtype := .fp16 })] },
+          { name := "c1x1", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .none,
+            inputs := #[1, 2, 3], outputs := #[(4, mkTy 4 4 6)] }
+        ]
+        outputs := #[4]
+      }
+      let lbl := s!"{tgt.name}/raw-transpose-0213-to-conv1x1"
+      let aneProg ← lowerCoreToAne g { allowViewOps := true }
+      assertNonAliasableView lbl "tr" aneProg
+      let _ ← checkStrictE2E lbl g 4603
+      pure ()
+
+    -- 2. Graph input [1, 4, 2, 4] -> Reshape([1, 8, 1, 4]) -> Conv 1x1 (sole consumer)
+    checks := checks.push fun () => do
+      let g : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 2 4)]
+        nodes := #[
+          { name := "rs", op := .reshape #[1, 8, 1, 4], inputs := #[0], outputs := #[(1, mkTy 8 1 4)] },
+          { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 8) 4604)),
+            inputs := #[], outputs := #[(2, { shape := #[4, 8, 1, 1], dtype := .fp16 })] },
+          { name := "b", op := .const (.fp16 (mkF16Bytes 4 4605)),
+            inputs := #[], outputs := #[(3, { shape := #[4], dtype := .fp16 })] },
+          { name := "c1x1", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .none,
+            inputs := #[1, 2, 3], outputs := #[(4, mkTy 4 1 4)] }
+        ]
+        outputs := #[4]
+      }
+      let lbl := s!"{tgt.name}/raw-reshape-to-conv1x1"
+      let aneProg ← lowerCoreToAne g { allowViewOps := true }
+      assertNonAliasableView lbl "rs" aneProg
+      let _ ← checkStrictE2E lbl g 4606
+      pure ()
+  runChecks parallel checks
+
 public def generalViewStrictTasks (parallel : Bool) : Array (Unit → TestResult) := #[
   fun () => checkOk "v2-strict slice4: general 4D slice (H contig/strided, W 32/64B aligned + odd width, C strided + singleton canonical step, combined C+H+W) bit-exact on H16 & H17"
     (checkGeneralSlice4D parallel),
@@ -1067,6 +1127,8 @@ public def generalViewStrictTasks (parallel : Bool) : Array (Unit → TestResult
     (checkWideMaterializedConst parallel),
   fun () => checkOk "v2-strict slice4: composed graphs (W-slice+op+W-concat, H-slice+conv+H-concat) bit-exact on H16 & H17"
     (checkComposedGeneralViews parallel),
+  fun () => checkOk "v2-strict slice4: non-aliasable raw-input Transpose/Reshape -> Conv 1x1 regression bit-exact on H16 & H17"
+    (checkNonAliasableViewToConv1x1 parallel),
   fun () => checkOk "v2-strict slice4 negative: pinned fail-closed rejections (ValidateDag/CoreToAne/H-strip/W-strip rules & strict E2E unaligned/strided/raw-input)"
     checkGeneralViewNegative
 ]

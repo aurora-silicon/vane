@@ -271,7 +271,7 @@ private def emitNeAct (nm : String) (act : NeActSpec) (inVid : ValueId) (sh : Sh
   pushAneNode nm (.neAct (.act act) none wg) #[inVid] sh
 
 private def emitPlanView (nm : String) (inSh : Shape4D) (vp : ViewPlan) (label : String)
-    (inVid : ValueId) (aliasable : Bool := true) : LayoutM ValueId :=
+    (inVid : ValueId) (aliasable : Bool := false) : LayoutM ValueId :=
   pushAneNode nm (.dmaView (dmaViewSpecFromPlan inSh vp (aliasable := aliasable)) label) #[inVid] vp.outShape
 
 private def registerVal (coreVid aneVid : ValueId) (logTy : TensorType) : LayoutM Unit :=
@@ -602,6 +602,7 @@ private def lowerElemUnary (nd : IRNode CoreOp) (baseName ctx : String) (uop : E
   let xAVid ← lookupVal nd.inputs[0]! ctx
   let (outVid, outTy) := nd.outputs[0]!
   let outSh ← logicalToShape4D outTy.shape ctx
+  let emitPe (peOp : PeOp) : LayoutM ValueId := emitPeUnary baseName peOp xAVid outSh
   let v ← match uop with
     | .log =>
       let v0 ← emitNeAct (← freshName s!"{baseName}_log2") (.lut .log2) xAVid outSh
@@ -614,19 +615,15 @@ private def lowerElemUnary (nd : IRNode CoreOp) (baseName ctx : String) (uop : E
       let v1 ← emitPeUnary addNm (.scalarAdd f16PosOne) v0 outSh
       let v2 ← emitNeAct log2Nm (.lut .log2) v1 outSh
       emitPeUnary baseName (.scalarMul (floatToF16CanonicalZero ln2Const)) v2 outSh
-    | _ =>
-      let peOp ← match uop with
-        | .abs => pure PeOp.abs
-        | .neg => pure (.scalarMul f16NegOne)
-        | .square => pure .square
-        | .scalarAdd b => pure (.scalarAdd b)
-        | .scalarSub b => pure (.scalarSub b)
-        | .scalarRSub b => pure (.scalarRSub b)
-        | .scalarMul b => pure (.scalarMul b)
-        | .scalarDiv b => PeOp.scalarDiv b
-        | .linearAct a b => pure (.linearActivation a b)
-        | .log | .softplus => pure .abs
-      emitPeUnary baseName peOp xAVid outSh
+    | .abs => emitPe .abs
+    | .neg => emitPe (.scalarMul f16NegOne)
+    | .square => emitPe .square
+    | .scalarAdd b => emitPe (.scalarAdd b)
+    | .scalarSub b => emitPe (.scalarSub b)
+    | .scalarRSub b => emitPe (.scalarRSub b)
+    | .scalarMul b => emitPe (.scalarMul b)
+    | .scalarDiv b => emitPe (← PeOp.scalarDiv b)
+    | .linearAct a b => emitPe (.linearActivation a b)
   registerVal outVid v outTy
 
 private def emitBinaryPeOrDiv (bop : ElemBinaryOp) (baseName : String)
@@ -660,27 +657,30 @@ private def lowerElemBinaryConst (bop : ElemBinaryOp) (baseName ctx : String)
   let unifBits? : Option UInt16 :=
     if (cTy.numElems == 1 && cWords.size == 1) || outSh4 == xSh4 then Vane.Spec.uniformFiniteF16? cWords
     else none
-  if let (some scBits, true) := (unifBits?, bop == .add || bop == .sub || bop == .mul || bop == .div) then
+  let emitScalarConst (emitOp : LayoutM ValueId) : LayoutM Unit := do
     if outSh4 != xSh4 then
       throw s!"{ctx}: scalar-constant {bop.name} changes physical layout ({xSh4.toArray.toList} -> {outSh4.toArray.toList}; rank-increasing broadcast is not supported)"
-    let v ← match bop with
-      | .add => emitPeUnary baseName (.scalarAdd scBits) xAVid outSh4
-      | .mul => emitPeUnary baseName (.scalarMul scBits) xAVid outSh4
-      | .sub => emitPeUnary baseName (if constOnLeft then .scalarRSub scBits else .scalarSub scBits) xAVid outSh4
-      | .div =>
-        if !constOnLeft then
-          let some invAct := Vane.Spec.extractNeActOp? (.lut .inverse)
-            | throw s!"{ctx}: internal error extracting inverse LUT"
-          let invBits := invAct.eval scBits
-          if (scBits &&& 0x7fff) == 0 || !f16IsFinite invBits then
-            throw s!"{ctx}: scalar-constant div requires non-zero divisor with finite hardware inverse LUT result"
-          emitPeUnary baseName (.scalarMul invBits) xAVid outSh4
-        else
-          let v0 ← emitNeAct (← freshName s!"{baseName}_inv") (.lut .inverse) xAVid outSh4
-          emitPeUnary baseName (.scalarMul scBits) v0 outSh4
-      | _ => pure xAVid
-    registerVal outVid v outTy
-  else
+    registerVal outVid (← emitOp) outTy
+  match unifBits?, bop with
+  | some scBits, .add =>
+    emitScalarConst (emitPeUnary baseName (.scalarAdd scBits) xAVid outSh4)
+  | some scBits, .mul =>
+    emitScalarConst (emitPeUnary baseName (.scalarMul scBits) xAVid outSh4)
+  | some scBits, .sub =>
+    emitScalarConst (emitPeUnary baseName (if constOnLeft then .scalarRSub scBits else .scalarSub scBits) xAVid outSh4)
+  | some scBits, .div =>
+    emitScalarConst do
+      if !constOnLeft then
+        let some invAct := Vane.Spec.extractNeActOp? (.lut .inverse)
+          | throw s!"{ctx}: internal error extracting inverse LUT"
+        let invBits := invAct.eval scBits
+        if (scBits &&& 0x7fff) == 0 || !f16IsFinite invBits then
+          throw s!"{ctx}: scalar-constant div requires non-zero divisor with finite hardware inverse LUT result"
+        emitPeUnary baseName (.scalarMul invBits) xAVid outSh4
+      else
+        let v0 ← emitNeAct (← freshName s!"{baseName}_inv") (.lut .inverse) xAVid outSh4
+        emitPeUnary baseName (.scalarMul scBits) v0 outSh4
+  | _, _ =>
     -- 2. Non-scalar constant operand: right-align to `outLog.size`, convert to 4D `cSh4`
     let cAligned :=
       if cTy.shape.size < outLog.size then Array.replicate (outLog.size - cTy.shape.size) 1 ++ cTy.shape
