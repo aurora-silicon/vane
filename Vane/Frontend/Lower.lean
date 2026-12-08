@@ -2,6 +2,7 @@ module
 
 public import Vane.Frontend.Onnx
 import Vane.Frontend.VerifiedOp
+import Vane.Frontend.VerifiedOpWave2
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 public import Vane.Frontend.SafeTensors
@@ -26,6 +27,7 @@ open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.VerifiedOp
+open Vane.Frontend.VerifiedOpWave2
 open Vane.IR
 open Vane.Ane
 open Vane.Machine
@@ -353,22 +355,6 @@ private def validateFiniteFp16ScalarLower (v : Float) (ctx : String) : Except St
   if !f16IsFinite h then
     throw s!"{ctx}: scalar {v} overflows finite fp16 range"
   pure h
-
-private def readOptionalScalarParam
-    (nd : OnnxNode) (inps : Array String) (consts : Array (String × RawConst))
-    (inputIdx : Nat) (attrName ctx : String) : Except String (Option Float) := do
-  if h : inputIdx < inps.size then
-    let nm := inps[inputIdx]
-    if !nm.isEmpty then
-      let some cs := lookupAssoc consts nm
-        | throw s!"{ctx}: input '{nm}' ({attrName}) must be a constant scalar"
-      let vals ← cs.float64s
-      if vals.size != 1 then
-        throw s!"{ctx}: {attrName} must be scalar, got {vals.size} elements"
-      return some vals[0]!
-  match nd.attr? attrName with
-  | some a => pure (some a.f)
-  | none => pure none
 
 private def computeConcreteConvPads
     (h w kh kw sh sw : Nat) (autoPad : String) (rawPads : Array Int) (ctx : String) :
@@ -2951,222 +2937,6 @@ private def decodeLogSoftmaxNodeIR
       pure outWorkVid
   pure { st with valOf := setAssoc st.valOf out0 finalVid }
 
-private def decodePhaseEUnaryActNodeIR
-    (nd : OnnxNode) (inps : Array String) (out0 lbl ctx : String)
-    (st0 : PhaseDDecodeState) : Except String PhaseDDecodeState := do
-  if inps.size != 1 then throw s!"{ctx}: {nd.opType} expects 1 input, got {inps.size}"
-  match nd.opType with
-  | "HardSwish" =>
-    match lookupAssoc st0.consts inps[0]! with
-    | some cs =>
-      let st := st0.trackSf inps[0]! cs
-      let vals ← cs.numericFloat64s
-      let outVals := vals.map fun x =>
-        let hs := max 0.0 (min 1.0 (x / 6.0 + 0.5))
-        x * hs
-      pure { st with
-        consts := setAssoc st.consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
-        elidedCount := st.elidedCount + 1
-      }
-    | none =>
-      let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-      let hsVid := st0.nextId; let outVid := st0.nextId + 1
-      let nds' := st0.nodes
-        |>.push { name := s!"{lbl}_hsig", op := .core (.lut (.lut (.hardSigmoid (1.0 / 6.0) 0.5))), inputs := #[xVid], outputs := #[(hsVid, xTy)] }
-        |>.push { name := lbl, op := .core (.elemBinary .mul), inputs := #[xVid, hsVid], outputs := #[(outVid, xTy)] }
-      pure { st0 with
-        nodes := nds', tyOf := st0.tyOf.push (hsVid, xTy) |>.push (outVid, xTy), nextId := st0.nextId + 2
-        valOf := setAssoc st0.valOf out0 outVid
-      }
-  | "Mish" =>
-    match lookupAssoc st0.consts inps[0]! with
-    | some cs =>
-      let st := st0.trackSf inps[0]! cs
-      let vals ← cs.numericFloat64s
-      let outVals := vals.map fun x =>
-        let sp := if x > 20.0 then x else Float.log (1.0 + Float.exp x)
-        x * Float.tanh sp
-      pure { st with
-        consts := setAssoc st.consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
-        elidedCount := st.elidedCount + 1
-      }
-    | none =>
-      let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-      let spVid := st0.nextId; let thVid := st0.nextId + 1; let outVid := st0.nextId + 2
-      let nds' := st0.nodes
-        |>.push { name := s!"{lbl}_sp", op := .core (.elemUnary .softplus), inputs := #[xVid], outputs := #[(spVid, xTy)] }
-        |>.push { name := s!"{lbl}_tanh", op := .core (.lut (.lut .tanh)), inputs := #[spVid], outputs := #[(thVid, xTy)] }
-        |>.push { name := lbl, op := .core (.elemBinary .mul), inputs := #[xVid, thVid], outputs := #[(outVid, xTy)] }
-      pure { st0 with
-        nodes := nds', tyOf := st0.tyOf.push (spVid, xTy) |>.push (thVid, xTy) |>.push (outVid, xTy), nextId := st0.nextId + 3
-        valOf := setAssoc st0.valOf out0 outVid
-      }
-  | "Selu" =>
-    let alpha := nd.attrFloat "alpha" 1.6732632423543772
-    let gamma := nd.attrFloat "gamma" 1.0507009873554805
-    let _ ← validateFiniteFp16ScalarLower alpha s!"{ctx} alpha"
-    let _ ← validateFiniteFp16ScalarLower (-alpha) s!"{ctx} -alpha"
-    let gammaBits ← validateFiniteFp16ScalarLower gamma s!"{ctx} gamma"
-    match lookupAssoc st0.consts inps[0]! with
-    | some cs =>
-      let st := st0.trackSf inps[0]! cs
-      let vals ← cs.numericFloat64s
-      let outVals := vals.map fun x =>
-        gamma * (if x >= 0.0 then x else alpha * expm1 x)
-      pure { st with
-        consts := setAssoc st.consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
-        elidedCount := st.elidedCount + 1
-      }
-    | none =>
-      let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-      if gammaBits == f16PosOne then
-        let outVid := st0.nextId
-        pure { st0 with
-          nodes := st0.nodes.push { name := lbl, op := .core (.lut (.lut (.elu alpha))), inputs := #[xVid], outputs := #[(outVid, xTy)] }
-          tyOf := st0.tyOf.push (outVid, xTy), nextId := st0.nextId + 1
-          valOf := setAssoc st0.valOf out0 outVid
-        }
-      else
-        let eVid := st0.nextId; let outVid := st0.nextId + 1
-        let nds' := st0.nodes
-          |>.push { name := s!"{lbl}_elu", op := .core (.lut (.lut (.elu alpha))), inputs := #[xVid], outputs := #[(eVid, xTy)] }
-          |>.push { name := lbl, op := .core (.elemUnary (.scalarMul gammaBits)), inputs := #[eVid], outputs := #[(outVid, xTy)] }
-        pure { st0 with
-          nodes := nds', tyOf := st0.tyOf.push (eVid, xTy) |>.push (outVid, xTy), nextId := st0.nextId + 2
-          valOf := setAssoc st0.valOf out0 outVid
-        }
-  | "Celu" =>
-    let alpha := nd.attrFloat "alpha" 1.0
-    if alpha.isNaN || alpha.isInf || alpha <= 0.0 then
-      throw s!"{ctx}: Celu alpha must be finite and > 0 (got {alpha})"
-    let _ ← validateFiniteFp16ScalarLower alpha s!"{ctx} alpha"
-    let _ ← validateFiniteFp16ScalarLower (-alpha) s!"{ctx} -alpha"
-    let invAlphaBits ← validateFiniteFp16ScalarLower (1.0 / alpha) s!"{ctx} 1/alpha"
-    if (invAlphaBits &&& 0x7fff) == 0 then
-      throw s!"{ctx}: Celu 1/alpha ({1.0 / alpha}) underflows fp16 to 0"
-    match lookupAssoc st0.consts inps[0]! with
-    | some cs =>
-      let st := st0.trackSf inps[0]! cs
-      let vals ← cs.numericFloat64s
-      let outVals := vals.map fun x =>
-        if x >= 0.0 then x else alpha * expm1 (x / alpha)
-      pure { st with
-        consts := setAssoc st.consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
-        elidedCount := st.elidedCount + 1
-      }
-    | none =>
-      let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-      if alpha == 1.0 then
-        let outVid := st0.nextId
-        pure { st0 with
-          nodes := st0.nodes.push { name := lbl, op := .core (.lut (.lut (.elu 1.0))), inputs := #[xVid], outputs := #[(outVid, xTy)] }
-          tyOf := st0.tyOf.push (outVid, xTy), nextId := st0.nextId + 1
-          valOf := setAssoc st0.valOf out0 outVid
-        }
-      else
-        -- Celu(x, alpha) = max(0, x) + elu(min(0, x) / alpha, alpha):
-        -- for x >= 0: min(0, x) = 0 -> elu(0, alpha) = 0 -> out = x;
-        -- for x < 0:  max(0, x) = 0 -> elu(x / alpha, alpha) = alpha * (exp(x / alpha) - 1)!
-        let posVid := st0.nextId; let negVid := st0.nextId + 1; let scVid := st0.nextId + 2
-        let eluVid := st0.nextId + 3; let outVid := st0.nextId + 4
-        let nds' := st0.nodes
-          |>.push { name := s!"{lbl}_pos", op := .core (.lut .relu), inputs := #[xVid], outputs := #[(posVid, xTy)] }
-          |>.push { name := s!"{lbl}_neg", op := .core (.lut (.lut (.clampMin 0.0))), inputs := #[xVid], outputs := #[(negVid, xTy)] }
-          |>.push { name := s!"{lbl}_diva", op := .core (.elemUnary (.scalarMul invAlphaBits)), inputs := #[negVid], outputs := #[(scVid, xTy)] }
-          |>.push { name := s!"{lbl}_elu", op := .core (.lut (.lut (.elu alpha))), inputs := #[scVid], outputs := #[(eluVid, xTy)] }
-          |>.push { name := lbl, op := .core (.elemBinary .add), inputs := #[posVid, eluVid], outputs := #[(outVid, xTy)] }
-        let tm' := st0.tyOf
-          |>.push (posVid, xTy) |>.push (negVid, xTy) |>.push (scVid, xTy) |>.push (eluVid, xTy) |>.push (outVid, xTy)
-        pure { st0 with
-          nodes := nds', tyOf := tm', nextId := st0.nextId + 5
-          valOf := setAssoc st0.valOf out0 outVid
-        }
-  | "Softsign" =>
-    match lookupAssoc st0.consts inps[0]! with
-    | some cs =>
-      let st := st0.trackSf inps[0]! cs
-      let vals ← cs.numericFloat64s
-      let outVals := vals.map fun x => x / (1.0 + Float.abs x)
-      pure { st with
-        consts := setAssoc st.consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
-        elidedCount := st.elidedCount + 1
-      }
-    | none =>
-      let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-      let absVid := st0.nextId; let denVid := st0.nextId + 1; let outVid := st0.nextId + 2
-      let nds' := st0.nodes
-        |>.push { name := s!"{lbl}_abs", op := .core (.elemUnary .abs), inputs := #[xVid], outputs := #[(absVid, xTy)] }
-        |>.push { name := s!"{lbl}_den", op := .core (.elemUnary (.scalarAdd f16PosOne)), inputs := #[absVid], outputs := #[(denVid, xTy)] }
-        |>.push { name := lbl, op := .core (.elemBinary .div), inputs := #[xVid, denVid], outputs := #[(outVid, xTy)] }
-      pure { st0 with
-        nodes := nds', tyOf := st0.tyOf.push (absVid, xTy) |>.push (denVid, xTy) |>.push (outVid, xTy), nextId := st0.nextId + 3
-        valOf := setAssoc st0.valOf out0 outVid
-      }
-  | _ =>
-    -- "Shrink": bias=0.0, lambd=0.5; x < -lambd -> x + bias, x > lambd -> x - bias, else 0
-    let bias := nd.attrFloat "bias" 0.0
-    let lambd := nd.attrFloat "lambd" 0.5
-    if lambd.isNaN || lambd.isInf || lambd < 0.0 then
-      throw s!"{ctx}: Shrink lambd must be finite and >= 0 (got {lambd})"
-    let biasBits ← validateFiniteFp16ScalarLower bias s!"{ctx} bias"
-    let lamBits ← validateFiniteFp16ScalarLower lambd s!"{ctx} lambd"
-    let negLamBits ← validateFiniteFp16ScalarLower (-lambd) s!"{ctx} -lambd"
-    match lookupAssoc st0.consts inps[0]! with
-    | some cs =>
-      let st := st0.trackSf inps[0]! cs
-      let vals ← cs.numericFloat64s
-      let outVals := vals.map fun x =>
-        if x < -lambd then x + bias
-        else if x > lambd then x - bias
-        else 0.0
-      pure { st with
-        consts := setAssoc st.consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
-        elidedCount := st.elidedCount + 1
-      }
-    | none =>
-      let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-      -- Exact FP16 masks (mutually exclusive since lambd >= 0):
-      --   mPos = relu(sign(x - lambd)) ∈ {0, 1}       (1 iff x > lambd)
-      --   mNeg = relu(sign((-lambd) - x)) ∈ {0, 1}    (1 iff x < -lambd)
-      --   out  = (mPos + mNeg) * x + (mNeg - mPos) * bias
-      -- Note: multiplying x by active=(mPos+mNeg) first and adding (mNeg-mPos)*bias
-      -- avoids any `0 * ±inf` NaN when x is near ±65504 and bias != 0!
-      let mut st := st0
-      let dPos := st.nextId; let sPos := st.nextId + 1; let mPos := st.nextId + 2
-      let dNeg := st.nextId + 3; let sNeg := st.nextId + 4; let mNeg := st.nextId + 5
-      let actVid := st.nextId + 6; let keptVid := st.nextId + 7
-      let hasBias := (biasBits &&& 0x7fff) != 0
-      st := { st with
-        nodes := st.nodes
-          |>.push { name := s!"{lbl}_dpos", op := .core (.elemUnary (.scalarSub lamBits)), inputs := #[xVid], outputs := #[(dPos, xTy)] }
-          |>.push { name := s!"{lbl}_spos", op := .core (.lut (.lut .sign)), inputs := #[dPos], outputs := #[(sPos, xTy)] }
-          |>.push { name := s!"{lbl}_mpos", op := .core (.lut .relu), inputs := #[sPos], outputs := #[(mPos, xTy)] }
-          |>.push { name := s!"{lbl}_dneg", op := .core (.elemUnary (.scalarRSub negLamBits)), inputs := #[xVid], outputs := #[(dNeg, xTy)] }
-          |>.push { name := s!"{lbl}_sneg", op := .core (.lut (.lut .sign)), inputs := #[dNeg], outputs := #[(sNeg, xTy)] }
-          |>.push { name := s!"{lbl}_mneg", op := .core (.lut .relu), inputs := #[sNeg], outputs := #[(mNeg, xTy)] }
-          |>.push { name := s!"{lbl}_act", op := .core (.elemBinary .add), inputs := #[mPos, mNeg], outputs := #[(actVid, xTy)] }
-          |>.push { name := if hasBias then s!"{lbl}_kept" else lbl, op := .core (.elemBinary .mul), inputs := #[actVid, xVid], outputs := #[(keptVid, xTy)] }
-        tyOf := st.tyOf
-          |>.push (dPos, xTy) |>.push (sPos, xTy) |>.push (mPos, xTy)
-          |>.push (dNeg, xTy) |>.push (sNeg, xTy) |>.push (mNeg, xTy)
-          |>.push (actVid, xTy) |>.push (keptVid, xTy)
-        nextId := st.nextId + 8
-      }
-      if !hasBias then
-        pure { st with valOf := setAssoc st.valOf out0 keptVid }
-      else
-        let diffM := st.nextId; let shB := st.nextId + 1; let outVid := st.nextId + 2
-        st := { st with
-          nodes := st.nodes
-            |>.push { name := s!"{lbl}_sdiff", op := .core (.elemBinary .sub), inputs := #[mNeg, mPos], outputs := #[(diffM, xTy)] }
-            |>.push { name := s!"{lbl}_bshift", op := .core (.elemUnary (.scalarMul biasBits)), inputs := #[diffM], outputs := #[(shB, xTy)] }
-            |>.push { name := lbl, op := .core (.elemBinary .add), inputs := #[keptVid, shB], outputs := #[(outVid, xTy)] }
-          tyOf := st.tyOf.push (diffM, xTy) |>.push (shB, xTy) |>.push (outVid, xTy)
-          nextId := st.nextId + 3
-          valOf := setAssoc st.valOf out0 outVid
-        }
-        pure st
-
 private def decodePReluNodeIR
     (inps : Array String) (out0 lbl ctx : String)
     (st0 : PhaseDDecodeState) : Except String PhaseDDecodeState := do
@@ -4087,47 +3857,50 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       | none =>
         consts := setAssoc consts cs.name cs
       elidedCount := elidedCount + 1
-    else if nd.opType == "Identity" then
-      if nd.inputs.size != 1 || nd.inputs[0]!.isEmpty || nd.outputs.size != 1 || nd.outputs[0]!.isEmpty then
-        throw s!"{ctx}: Identity requires 1 non-empty input and 1 non-empty output"
-      let src := resolveAliasStr aliases nd.inputs[0]!
-      let isKnown := (lookupAssoc valOf src).isSome || (lookupAssoc consts src).isSome ||
-        (virt5D.find? fun e => e.1 == src).isSome
-      if !isKnown then
-        throw s!"{ctx}: Identity unknown input '{nd.inputs[0]!}'"
-      aliases := setAssoc aliases nd.outputs[0]! src
-      elidedCount := elidedCount + 1
-    else if nd.opType == "Dropout" then
-      if nd.inputs.size < 1 || nd.inputs[0]!.isEmpty || nd.outputs.size < 1 || nd.outputs[0]!.isEmpty then
-        throw s!"{ctx}: Dropout requires at least 1 non-empty input and 1 non-empty output"
-      if nd.inputs.size > 3 && !(nd.inputs.extract 3 nd.inputs.size).all String.isEmpty then
-        throw s!"{ctx}: Dropout expects at most 3 inputs (data[, ratio[, training_mode]]), got {nd.inputs.size}"
-      if nd.outputs.size > 2 && !(nd.outputs.extract 2 nd.outputs.size).all String.isEmpty then
-        throw s!"{ctx}: Dropout expects at most 2 outputs (output[, mask]), got {nd.outputs.size}"
-      let src := resolveAliasStr aliases nd.inputs[0]!
-      let isKnown := (lookupAssoc valOf src).isSome || (lookupAssoc consts src).isSome ||
-        (virt5D.find? fun e => e.1 == src).isSome
-      if !isKnown then
-        throw s!"{ctx}: Dropout unknown input '{nd.inputs[0]!}'"
-      if nd.inputs.size >= 3 && !nd.inputs[2]!.isEmpty then
-        let tmName := resolveAliasStr aliases nd.inputs[2]!
-        match lookupAssoc consts tmName with
-        | some tmCs =>
-          let tmBs ← tmCs.toBoolMask
-          if tmBs.size != 1 then
-            throw s!"{ctx}: Dropout training_mode '{nd.inputs[2]!}' must be a scalar bool, got {tmBs.size} elements"
-          if tmBs[0]! then
-            throw s!"{ctx}: Dropout training_mode=true is not supported (inference mode only)"
-        | none =>
-          throw s!"{ctx}: Dropout non-constant training_mode '{nd.inputs[2]!}' is not supported (inference mode only)"
-      if nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty then
-        let maskName := nd.outputs[1]!
-        let consumedByNode := g.nodes.any fun dnd => dnd.inputs.contains maskName
-        let consumedByOut := g.outputs.any fun o => o.name == maskName
-        if consumedByNode || consumedByOut then
-          throw s!"{ctx}: Dropout mask output '{maskName}' is consumed, which is not supported (inference mode only)"
-      aliases := setAssoc aliases nd.outputs[0]! src
-      elidedCount := elidedCount + 1
+    else if isVerifiedPassthroughOp nd.opType then
+      match parsePassthroughOp? nd.opType with
+      | some .identity =>
+        if nd.inputs.size != 1 || nd.inputs[0]!.isEmpty || nd.outputs.size != 1 || nd.outputs[0]!.isEmpty then
+          throw s!"{ctx}: Identity requires 1 non-empty input and 1 non-empty output"
+        let src := resolveAliasStr aliases nd.inputs[0]!
+        let isKnown := (lookupAssoc valOf src).isSome || (lookupAssoc consts src).isSome ||
+          (virt5D.find? fun e => e.1 == src).isSome
+        if !isKnown then
+          throw s!"{ctx}: Identity unknown input '{nd.inputs[0]!}'"
+        aliases := setAssoc aliases nd.outputs[0]! src
+        elidedCount := elidedCount + 1
+      | some .dropout =>
+        if nd.inputs.size < 1 || nd.inputs[0]!.isEmpty || nd.outputs.size < 1 || nd.outputs[0]!.isEmpty then
+          throw s!"{ctx}: Dropout requires at least 1 non-empty input and 1 non-empty output"
+        if nd.inputs.size > 3 && !(nd.inputs.extract 3 nd.inputs.size).all String.isEmpty then
+          throw s!"{ctx}: Dropout expects at most 3 inputs (data[, ratio[, training_mode]]), got {nd.inputs.size}"
+        if nd.outputs.size > 2 && !(nd.outputs.extract 2 nd.outputs.size).all String.isEmpty then
+          throw s!"{ctx}: Dropout expects at most 2 outputs (output[, mask]), got {nd.outputs.size}"
+        let src := resolveAliasStr aliases nd.inputs[0]!
+        let isKnown := (lookupAssoc valOf src).isSome || (lookupAssoc consts src).isSome ||
+          (virt5D.find? fun e => e.1 == src).isSome
+        if !isKnown then
+          throw s!"{ctx}: Dropout unknown input '{nd.inputs[0]!}'"
+        if nd.inputs.size >= 3 && !nd.inputs[2]!.isEmpty then
+          let tmName := resolveAliasStr aliases nd.inputs[2]!
+          match lookupAssoc consts tmName with
+          | some tmCs =>
+            let tmBs ← tmCs.toBoolMask
+            if tmBs.size != 1 then
+              throw s!"{ctx}: Dropout training_mode '{nd.inputs[2]!}' must be a scalar bool, got {tmBs.size} elements"
+            let _ ← (checkVerifiedPassthroughMode nd.opType (some tmBs[0]!)).mapError fun e => s!"{ctx}: {e}"
+          | none =>
+            throw s!"{ctx}: Dropout non-constant training_mode '{nd.inputs[2]!}' is not supported (inference mode only)"
+        if nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty then
+          let maskName := nd.outputs[1]!
+          let consumedByNode := g.nodes.any fun dnd => dnd.inputs.contains maskName
+          let consumedByOut := g.outputs.any fun o => o.name == maskName
+          if consumedByNode || consumedByOut then
+            throw s!"{ctx}: Dropout mask output '{maskName}' is consumed, which is not supported (inference mode only)"
+        aliases := setAssoc aliases nd.outputs[0]! src
+        elidedCount := elidedCount + 1
+      | none =>
+        throw s!"{ctx}: internal error: unexpected passthrough op"
     else
       if nd.outputs.isEmpty || nd.outputs[0]!.isEmpty then
         throw s!"{ctx}: missing output tensor name"
@@ -4176,6 +3949,100 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, outTy)
         valOf := setAssoc valOf out0 outVid
+      else if let some pKind := parseParamUnaryCoreOp? nd.opType then
+        let (xVid, xTy, optMin?, optMax?) ← match pKind with
+          | .clip =>
+            if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let lo? ←
+              if h1 : 1 < inps.size then
+                let nm := inps[1]
+                if !nm.isEmpty then
+                  let some cs := lookupAssoc consts nm
+                    | throw s!"{ctx}: input '{nm}' (min) must be a constant scalar"
+                  let vals ← cs.float64s
+                  if vals.size != 1 then throw s!"{ctx}: min must be scalar, got {vals.size} elements"
+                  pure (some vals[0]!)
+                else pure none
+              else pure none
+            let hi? ←
+              if h2 : 2 < inps.size then
+                let nm := inps[2]
+                if !nm.isEmpty then
+                  let some cs := lookupAssoc consts nm
+                    | throw s!"{ctx}: input '{nm}' (max) must be a constant scalar"
+                  let vals ← cs.float64s
+                  if vals.size != 1 then throw s!"{ctx}: max must be scalar, got {vals.size} elements"
+                  pure (some vals[0]!)
+                else pure none
+              else pure none
+            pure (xv, xt, lo?, hi?)
+          | _ =>
+            if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            pure (xv, xt, none, none)
+        let some cop ← (lowerVerifiedParamUnaryCoreOp? nd.opType nd.attributes optMin? optMax?).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified param unary op returned none"
+        let outVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := lbl, op := .core cop, inputs := #[xVid], outputs := #[(outVid, xTy)]
+        }
+        tyOf := tyOf.push (outVid, xTy)
+        valOf := setAssoc valOf out0 outVid
+      else if let some hKind := parseHighUnaryOp? nd.opType then
+        let (xVid, xTy, optExp?) ← match hKind with
+          | .gelu =>
+            if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            pure (xv, xt, none)
+          | .pow =>
+            if inps.size != 2 then throw s!"{ctx}: Pow requires 2 inputs (X, exponent)"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let some expCs := lookupAssoc consts inps[1]!
+              | throw s!"{ctx}: Pow exponent '{inps[1]!}' must be a constant scalar"
+            if !(← expCs.isScalar) then
+              throw s!"{ctx}: Pow exponent '{inps[1]!}' must be scalar, got shape {expCs.dims.toList}"
+            let expVals ← expCs.float64s
+            pure (xv, xt, some expVals[0]!)
+        let some hop ← (lowerVerifiedHighUnaryOp? nd.opType nd.attributes optExp?).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified high unary op returned none"
+        let outVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := lbl
+          op := hop
+          inputs := #[xVid]
+          outputs := #[(outVid, xTy)]
+        }
+        tyOf := tyOf.push (outVid, xTy)
+        valOf := setAssoc valOf out0 outVid
+      else if let some steps := (← (lowerVerifiedCompositeUnaryCoreOp? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}") then
+        if inps.size != 1 then throw s!"{ctx}: {nd.opType} expects 1 input, got {inps.size}"
+        match lookupAssoc consts inps[0]! with
+        | some cs =>
+          if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1
+            sfCounted := sfCounted.push inps[0]!
+          let vals ← cs.numericFloat64s
+          let some outVals := evalCompositeUnaryConstF64? nd.opType nd.attributes vals
+            | throw s!"{ctx}: internal error: verified composite unary const-fold returned none"
+          consts := setAssoc consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
+          elidedCount := elidedCount + 1
+        | none =>
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let baseId := nextId
+          for k in [:steps.size] do
+            let step := steps[k]!
+            let stepVid := baseId + k
+            let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+            nodes := nodes.push {
+              name := step.nodeName lbl
+              op := .core step.op
+              inputs := stepInps
+              outputs := #[(stepVid, xTy)]
+            }
+            tyOf := tyOf.push (stepVid, xTy)
+          nextId := baseId + steps.size
+          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
       else
       match nd.opType with
       | "DequantizeLinear" =>
@@ -4495,103 +4362,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           }
           tyOf := tyOf.push (outVid, outTy)
           valOf := setAssoc valOf out0 outVid
-
-      | "Pow" =>
-        if inps.size != 2 then throw s!"{ctx}: Pow requires 2 inputs (X, exponent)"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some expCs := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: Pow exponent '{inps[1]!}' must be a constant scalar"
-        if !(← expCs.isScalar) then
-          throw s!"{ctx}: Pow exponent '{inps[1]!}' must be scalar, got shape {expCs.dims.toList}"
-        let expVals ← expCs.float64s
-        let powKind ← classifyPowExponent expVals[0]! ctx
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl
-          op := .pow powKind
-          inputs := #[xVid]
-          outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Gelu" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let approxStr ← nd.attrStringChecked "approximate" ""
-        let approx ← match classifyGeluApprox approxStr with
-          | .ok a => pure a
-          | .error e => throw s!"{ctx}: {e}"
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl
-          op := .gelu approx
-          inputs := #[xVid]
-          outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Elu" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let alpha := nd.attrFloat "alpha" 1.0
-        let _ ← validateFiniteFp16ScalarLower alpha ctx
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut (.elu alpha))), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "LeakyRelu" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let alpha := nd.attrFloat "alpha" 0.01
-        let _ ← validateFiniteFp16ScalarLower alpha ctx
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut (.leakyRelu alpha))), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "HardSigmoid" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let alpha := nd.attrFloat "alpha" 0.2
-        let beta := nd.attrFloat "beta" 0.5
-        if alpha.isNaN || alpha.isInf || alpha <= 0.0 then
-          throw s!"{ctx}: HardSigmoid alpha must be finite and > 0 (got {alpha})"
-        let _ ← validateFiniteFp16ScalarLower alpha ctx
-        let _ ← validateFiniteFp16ScalarLower beta ctx
-        let preBits ← validateFiniteFp16ScalarLower (alpha / 0.2) ctx
-        if (preBits &&& 0x7fff) == 0 then
-          throw s!"{ctx}: HardSigmoid alpha ({alpha}) underflows pre-LUT scale to 0"
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut (.hardSigmoid alpha beta))), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Clip" =>
-        if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some lo ← readOptionalScalarParam nd inps consts 1 "min" ctx
-          | throw s!"{ctx}: Clip requires both constant min and max bounds"
-        let some hi ← readOptionalScalarParam nd inps consts 2 "max" ctx
-          | throw s!"{ctx}: Clip requires both constant min and max bounds"
-        let _ ← validateFiniteFp16ScalarLower lo ctx
-        let _ ← validateFiniteFp16ScalarLower hi ctx
-        if lo > hi then throw s!"{ctx}: Clip requires min <= max (got min={lo}, max={hi})"
-        let lspec := if lo == 0.0 && hi == 6.0 then LutSpec.relu6 else LutSpec.clip lo hi
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut lspec)), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
 
       | "MaxPool" | "AveragePool" =>
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
@@ -5400,7 +5170,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       | "Equal" | "Greater" | "Less" | "GreaterOrEqual" | "LessOrEqual"
       | "Not" | "And" | "Or" | "Xor" | "Where" | "ArgMax" | "ArgMin" | "Cast"
       | "InstanceNormalization" | "GroupNormalization" | "LogSoftmax"
-      | "HardSwish" | "Mish" | "PRelu" | "Selu" | "Celu" | "Softsign" | "Shrink"
+      | "PRelu"
       | "Gather" =>
         let st0 : PhaseDDecodeState := {
           consts := consts, valOf := valOf, tyOf := tyOf, aliases := aliases
@@ -5426,8 +5196,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             decodeGroupNormNodeIR nd inps out0 lbl ctx opts.allowViewOps st0
           | "LogSoftmax" =>
             decodeLogSoftmaxNodeIR nd inps out0 lbl ctx legacySoftmax opts.allowViewOps st0
-          | "HardSwish" | "Mish" | "Selu" | "Celu" | "Softsign" | "Shrink" =>
-            decodePhaseEUnaryActNodeIR nd inps out0 lbl ctx st0
           | "PRelu" =>
             decodePReluNodeIR inps out0 lbl ctx st0
           | _ =>

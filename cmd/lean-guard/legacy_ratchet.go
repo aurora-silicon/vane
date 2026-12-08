@@ -14,11 +14,13 @@ import (
 )
 
 const (
-	legacyLowerPath      = "Vane/Frontend/Lower.lean"
-	legacyOnnxPath       = "Vane/Frontend/Onnx.lean"
-	legacyVerifiedOpPath = "Vane/Frontend/VerifiedOp.lean"
-	legacyAllowlistPath  = "Vane/Frontend/legacy-onnx-ops.txt"
-	legacyProofsPath     = "Vane/Proofs/VerifiedOp.lean"
+	legacyLowerPath           = "Vane/Frontend/Lower.lean"
+	legacyOnnxPath            = "Vane/Frontend/Onnx.lean"
+	legacyVerifiedOpPath      = "Vane/Frontend/VerifiedOp.lean"
+	legacyVerifiedOpWave2Path = "Vane/Frontend/VerifiedOpWave2.lean"
+	legacyAllowlistPath       = "Vane/Frontend/legacy-onnx-ops.txt"
+	legacyProofsPath          = "Vane/Proofs/VerifiedOp.lean"
+	legacyProofsWave2Path     = "Vane/Proofs/VerifiedOpWave2.lean"
 
 	canonicalNodeNameOrOut = `private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String := if !nd.name.isEmpty then nd.name else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]! else s!"{nd.opType.toLower}_{idx}"`
 
@@ -58,6 +60,7 @@ var (
 	opTypeNeqRe                 = regexp.MustCompile(`(?:\b(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\s*!=|!=\s*(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\b)`)
 	preMatchOpBranchRe          = regexp.MustCompile(`^\s*(?:else\s+)?if\s+nd\.opType\s*==\s*"([A-Za-z][A-Za-z0-9_]*)"\s+then(?:\s+\(\))?\s*$`)
 	verifiedDefRe               = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOps\b`)
+	verifiedWave2DefRe          = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOpsWave2\b`)
 	decodeFnDefRe               = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+decodeOnnxToHighGraph\b`)
 	decodeFnHeaderFullRe        = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:(?:\s+Except\s+String\s+\(SSAGraph\s+HighOp\s*×\s*Nat\s*×\s*Nat\)\s*:=\s*do)?$`)
 	decodeFnHeaderUnitRe        = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s*:\s*Unit\s*:=$`)
@@ -77,7 +80,7 @@ var (
 	nestedStringPatRe           = regexp.MustCompile(`^\|\s*"`)
 	allowedNestedStrMatchRe     = regexp.MustCompile(`^(?:let\s+padMode\s*:\s*PoolPad\s*←\s*match\s+autoPad\s+with|.*\bmatch\s+nd\.opType\s+with)$`)
 	catchAllUnsupportedRe       = regexp.MustCompile(`^throw\s+s!"[^"]*unsupported ONNX operator[^"]*"$`)
-	allowedNdOpTypeRe           = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|decodeCompareNodeIR|decodeLogicBinaryNodeIR)\s+nd\.opType)\b`)
+	allowedNdOpTypeRe           = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedCompositeUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes|evalCompositeUnaryConstF64\?\s+nd\.opType\s+nd\.attributes|checkVerifiedPassthroughMode\s+nd\.opType|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|isVerifiedPassthroughOp|parsePassthroughOp\?|parseParamUnaryCoreOp\?|parseHighUnaryOp\?|decodeCompareNodeIR|decodeLogicBinaryNodeIR)\s+nd\.opType)\b`)
 	allowedThrowFormatRe        = regexp.MustCompile(`^\s*(?:\|\s*(?:[^;]+=>\s*)?)?(?:if\s+.+\s+then\s+)?(throw\s+s!")`)
 	rawOpTypeWordRe             = regexp.MustCompile(`\bopType\b`)
 	onnxAstWordRe               = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\b`)
@@ -101,9 +104,9 @@ var (
 	ctxParamDeclRe              = regexp.MustCompile(`\((?:[A-Za-z_][A-Za-z0-9_']*\s+)*ctx\s*:\s*String\)`)
 	ctxHelperSigStartRe         = regexp.MustCompile(`^\s*let\s+(getTy|materializeFloatConst|lookupRuntime)\s*:=\s*fun\b`)
 	ctxTrailingHelperRe         = regexp.MustCompile(`^\s*(?:let\s+(?:[A-Za-z_][A-Za-z0-9_']*|\(\s*[A-Za-z_][A-Za-z0-9_']*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_']*)*\s*\))\s*←\s*)?(?:lookupRuntime|materializeFloatConst|getTy)\s+((?:[A-Za-z_][A-Za-z0-9_']*(?:\[\d+\]!?)?\s+)+)ctx\s*$`)
-	ctxVerifiedMapErrorRe       = regexp.MustCompile(`\(\s*←\s*\(\s*lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)`)
+	ctxVerifiedMapErrorRe       = regexp.MustCompile(`(?:\(\s*←\s*\(\s*(?:lowerVerifiedUnaryOpWithAttrs\?|lowerVerifiedCompositeUnaryCoreOp\?)\s+nd\.opType\s+nd\.attributes\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)|\(\s*(?:lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes\s+optMin\?\s+optMax\?|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes\s+optExp\?|checkVerifiedPassthroughMode\s+nd\.opType\s+\(some\s+tmBs\[0\]!\))\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*")`)
 	lblWordRe                   = regexp.MustCompile(`\blbl\b`)
-	lblNameFieldRe              = regexp.MustCompile(`^\s*name\s*:=\s*lbl(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
+	lblNameFieldRe              = regexp.MustCompile(`^\s*name\s*:=\s*(?:lbl|step\.nodeName\s+lbl)(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
 	opTypeParamDeclRe           = regexp.MustCompile(`\(\s*opType\s*:\s*String\s*\)`)
 	emitCompareOpTypeRe         = regexp.MustCompile(`\bemitCompareIR\s+opType\b`)
 	modelWordRe                 = regexp.MustCompile(`\bmodel\b`)
@@ -118,6 +121,7 @@ var (
 	modelOrGDestructRe          = regexp.MustCompile(`(?:⟨[^⟩]*⟩\s*:=\s*(?:model|g)\b|\bmatch\s+(?:model|g)\s+with\b)`)
 	namespaceDeclRe             = regexp.MustCompile(`\bnamespace\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
 	proofsForbiddenDeclRe       = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_verifiedOnnxOps_|VerifiedOpProof|Vane\.Spec\.)`)
+	proofsWave2ForbiddenDeclRe  = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_wave2_|S_verifiedOnnxOpsWave2_|VerifiedOpWave2Proof|Vane\.Spec\.)`)
 	anyDeclHeadRe               = regexp.MustCompile(`\b(?:def|abbrev|opaque|theorem|lemma|structure|inductive|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.!?]*)`)
 	letKeywordRe                = regexp.MustCompile(`\blet\b`)
 	haveKeywordRe               = regexp.MustCompile(`\bhave\b`)
@@ -149,6 +153,14 @@ var (
 	sigCompleteBinFrozen        = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_binary$`)
 	sigNodupFrozenRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_nodup$`)
 	sigDisjointFrozenRe         = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_unary_binary_disjoint$`)
+	sigWave2ParamSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_paramUnaryCore_sound$`)
+	sigWave2CompositeSoundRe    = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_compositeUnaryCore_sound$`)
+	sigWave2HighSoundRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_highUnary_sound$`)
+	sigWave2PassthroughRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_passthrough_sound$`)
+	sigWave2NodupRe             = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_nodup$`)
+	sigWave2DisjointRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_disjoint_wave1$`)
+	sigWave2CompleteRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_complete$`)
+	sigWave2NonvacuousRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_nonvacuous$`)
 )
 
 // leanLexed holds three equal-length, column-aligned views of comment-stripped Lean source plus
@@ -998,7 +1010,12 @@ func auditOpTypeUses(rawLines, maskLines, codeLines []string, primaryStart, prim
 		}
 		// 4. Strip verified lowering calls and (strictly inside explicit primary match arms) legacy helpers.
 		s = allowedNdOpTypeRe.ReplaceAllStringFunc(s, func(m string) string {
-			if strings.HasPrefix(m, "lowerVerifiedUnaryOp?") || strings.HasPrefix(m, "lowerVerifiedUnaryOpWithAttrs?") || strings.HasPrefix(m, "lowerVerifiedBinaryOp?") {
+			if strings.HasPrefix(m, "lowerVerifiedUnaryOp?") || strings.HasPrefix(m, "lowerVerifiedUnaryOpWithAttrs?") ||
+				strings.HasPrefix(m, "lowerVerifiedBinaryOp?") || strings.HasPrefix(m, "lowerVerifiedParamUnaryCoreOp?") ||
+				strings.HasPrefix(m, "lowerVerifiedCompositeUnaryCoreOp?") || strings.HasPrefix(m, "lowerVerifiedHighUnaryOp?") ||
+				strings.HasPrefix(m, "evalCompositeUnaryConstF64?") || strings.HasPrefix(m, "checkVerifiedPassthroughMode") ||
+				strings.HasPrefix(m, "isVerifiedPassthroughOp") || strings.HasPrefix(m, "parsePassthroughOp?") ||
+				strings.HasPrefix(m, "parseParamUnaryCoreOp?") || strings.HasPrefix(m, "parseHighUnaryOp?") {
 				return " _verified_ "
 			}
 			if primaryStart >= 0 && i > primaryStart && (primaryCatchAll < 0 || i < primaryCatchAll) {
@@ -1286,6 +1303,15 @@ func auditLowerShadowing(allRaw, allMask, allCode []string, allStartInStr []bool
 		"lowerVerifiedUnaryOpWithAttrs?",
 		"lowerVerifiedUnaryOp?",
 		"lowerVerifiedBinaryOp?",
+		"lowerVerifiedParamUnaryCoreOp?",
+		"lowerVerifiedCompositeUnaryCoreOp?",
+		"lowerVerifiedHighUnaryOp?",
+		"evalCompositeUnaryConstF64?",
+		"isVerifiedPassthroughOp",
+		"checkVerifiedPassthroughMode",
+		"parsePassthroughOp?",
+		"parseParamUnaryCoreOp?",
+		"parseHighUnaryOp?",
 		"fromUTF8?",
 		"readBinFile",
 		"writeBinFile",
@@ -1308,6 +1334,15 @@ func auditLowerShadowing(allRaw, allMask, allCode []string, allStartInStr []bool
 		"lowerVerifiedUnaryOpWithAttrs?",
 		"lowerVerifiedUnaryOp?",
 		"lowerVerifiedBinaryOp?",
+		"lowerVerifiedParamUnaryCoreOp?",
+		"lowerVerifiedCompositeUnaryCoreOp?",
+		"lowerVerifiedHighUnaryOp?",
+		"evalCompositeUnaryConstF64?",
+		"isVerifiedPassthroughOp",
+		"checkVerifiedPassthroughMode",
+		"parsePassthroughOp?",
+		"parseParamUnaryCoreOp?",
+		"parseHighUnaryOp?",
 		"decodeOnnxToHighGraph",
 		"lowerOnnx",
 		"compileOnnx",
@@ -2446,12 +2481,15 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		return nil, err
 	}
 	allowedVane := map[string]bool{
-		"Vane/Frontend/Onnx.lean":         true,
-		"Vane/Frontend/OnnxSem.lean":      true,
-		"Vane/Frontend/VerifiedOp.lean":   true,
-		"Vane/Frontend/Lower.lean":        true,
-		"Vane/Spec/FrozenVerifiedOp.lean": true,
-		"Vane/Proofs/VerifiedOp.lean":     true,
+		"Vane/Frontend/Onnx.lean":              true,
+		"Vane/Frontend/OnnxSem.lean":           true,
+		"Vane/Frontend/VerifiedOp.lean":        true,
+		"Vane/Frontend/VerifiedOpWave2.lean":   true,
+		"Vane/Frontend/Lower.lean":             true,
+		"Vane/Spec/FrozenVerifiedOp.lean":      true,
+		"Vane/Spec/FrozenVerifiedOpWave2.lean": true,
+		"Vane/Proofs/VerifiedOp.lean":          true,
+		"Vane/Proofs/VerifiedOpWave2.lean":     true,
 	}
 	allowedVerifiedOpRef := map[string]bool{
 		"Vane/Frontend/VerifiedOp.lean":   true,
@@ -2459,10 +2497,22 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		"Vane/Spec/FrozenVerifiedOp.lean": true,
 		"Vane/Proofs/VerifiedOp.lean":     true,
 	}
+	allowedVerifiedOpWave2Ref := map[string]bool{
+		"Vane/Frontend/VerifiedOpWave2.lean":   true,
+		"Vane/Frontend/Lower.lean":             true,
+		"Vane/Spec/FrozenVerifiedOpWave2.lean": true,
+		"Vane/Proofs/VerifiedOpWave2.lean":     true,
+	}
 	verifiedOpSyms := []string{
 		"lowerVerifiedUnaryOpWithAttrs?",
 		"lowerVerifiedUnaryOp?",
 		"lowerVerifiedBinaryOp?",
+	}
+	verifiedOpWave2Syms := []string{
+		"lowerVerifiedParamUnaryCoreOp?",
+		"lowerVerifiedCompositeUnaryCoreOp?",
+		"lowerVerifiedHighUnaryOp?",
+		"isVerifiedPassthroughOp",
 	}
 	globalNeverShadowDecl := map[string]bool{
 		"fromUTF8?":    true,
@@ -2541,6 +2591,9 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 			if relPosix != legacyVerifiedOpPath && targetMatchesModule(ns, "VerifiedOp") {
 				errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` outside %s", relPosix, ns, legacyVerifiedOpPath))
 			}
+			if relPosix != legacyVerifiedOpWave2Path && targetMatchesModule(ns, "VerifiedOpWave2") {
+				errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` outside %s", relPosix, ns, legacyVerifiedOpWave2Path))
+			}
 		}
 
 		// v13 P0-3 + P0-4: Cross-module declaration isolation, `_root_.`, stdlib segment shadowing,
@@ -2566,6 +2619,9 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 				if relPosix != legacyVerifiedOpPath && targetMatchesModule(prefix, "VerifiedOp") {
 					errs = append(errs, fmt.Sprintf("%s: forbidden declaration `%s` targeting VerifiedOp namespace outside %s", relPosix, fullName, legacyVerifiedOpPath))
 				}
+				if relPosix != legacyVerifiedOpWave2Path && targetMatchesModule(prefix, "VerifiedOpWave2") {
+					errs = append(errs, fmt.Sprintf("%s: forbidden declaration `%s` targeting VerifiedOpWave2 namespace outside %s", relPosix, fullName, legacyVerifiedOpWave2Path))
+				}
 			}
 			if globalNeverShadowDecl[baseName] || globalNeverShadowDecl[fullName] {
 				errs = append(errs, fmt.Sprintf("%s: forbidden core/IO shadowing declaration `%s`", relPosix, fullName))
@@ -2577,9 +2633,16 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 					}
 				}
 			}
+			if relPosix != legacyVerifiedOpWave2Path && relPosix != legacyLowerPath {
+				for _, sym := range verifiedOpWave2Syms {
+					if baseName == sym || fullName == sym {
+						errs = append(errs, fmt.Sprintf("%s: forbidden cross-module declaration shadowing `%s` (%q) outside %s", relPosix, sym, fullName, legacyVerifiedOpWave2Path))
+					}
+				}
+			}
 		}
 
-		if relPosix == legacyVerifiedOpPath || relPosix == legacyLowerPath {
+		if relPosix == legacyVerifiedOpPath || relPosix == legacyVerifiedOpWave2Path || relPosix == legacyLowerPath {
 			return nil
 		}
 
@@ -2589,11 +2652,23 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 					errs = append(errs, fmt.Sprintf("%s: forbidden `export`/`renaming` of `%s` outside %s", relPosix, sym, legacyVerifiedOpPath))
 				}
 			}
+			for _, sym := range verifiedOpWave2Syms {
+				if containsProtectedToken(crossCode, sym) {
+					errs = append(errs, fmt.Sprintf("%s: forbidden `export`/`renaming` of `%s` outside %s", relPosix, sym, legacyVerifiedOpWave2Path))
+				}
+			}
 		}
 		if !allowedVerifiedOpRef[relPosix] {
 			for _, sym := range verifiedOpSyms {
 				if containsProtectedToken(crossCode, sym) {
 					errs = append(errs, fmt.Sprintf("%s: forbidden reference to `%s` outside allowed VerifiedOp modules", relPosix, sym))
+				}
+			}
+		}
+		if !allowedVerifiedOpWave2Ref[relPosix] {
+			for _, sym := range verifiedOpWave2Syms {
+				if containsProtectedToken(crossCode, sym) {
+					errs = append(errs, fmt.Sprintf("%s: forbidden reference to `%s` outside allowed VerifiedOpWave2 modules", relPosix, sym))
 				}
 			}
 		}
@@ -3518,32 +3593,34 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 	allowedLowerImports := map[string]bool{
 		"public import Vane.Frontend.Onnx":        true,
 		"import Vane.Frontend.VerifiedOp":         true,
+		"import Vane.Frontend.VerifiedOpWave2":    true,
 		"import Vane.Backend.LayoutSelect":        true,
 		"import Vane.IR.Pipeline":                 true,
 		"public import Vane.Frontend.SafeTensors": true,
 		"public import Vane.Graph":                true,
 	}
 	allowedLowerOpens := map[string]bool{
-		"open Vane.Binary":               true,
-		"open Vane.Float16":              true,
-		"open Vane.TaskStream":           true,
-		"open Vane.Tiling":               true,
-		"open Vane.Quant":                true,
-		"open Vane.Pe":                   true,
-		"open Vane.Lut":                  true,
-		"open Vane.Pool":                 true,
-		"open Vane.Conv":                 true,
-		"open Vane.View":                 true,
-		"open Vane.Matmul":               true,
-		"open Vane.Graph":                true,
-		"open Vane.Frontend.SafeTensors": true,
-		"open Vane.Frontend.Onnx":        true,
-		"open Vane.Frontend.VerifiedOp":  true,
-		"open Vane.IR":                   true,
-		"open Vane.Ane":                  true,
-		"open Vane.Machine":              true,
-		"open Vane.Backend.LayoutSelect": true,
-		"open Vane.Backend.SyncAndEmit":  true,
+		"open Vane.Binary":                   true,
+		"open Vane.Float16":                  true,
+		"open Vane.TaskStream":               true,
+		"open Vane.Tiling":                   true,
+		"open Vane.Quant":                    true,
+		"open Vane.Pe":                       true,
+		"open Vane.Lut":                      true,
+		"open Vane.Pool":                     true,
+		"open Vane.Conv":                     true,
+		"open Vane.View":                     true,
+		"open Vane.Matmul":                   true,
+		"open Vane.Graph":                    true,
+		"open Vane.Frontend.SafeTensors":     true,
+		"open Vane.Frontend.Onnx":            true,
+		"open Vane.Frontend.VerifiedOp":      true,
+		"open Vane.Frontend.VerifiedOpWave2": true,
+		"open Vane.IR":                       true,
+		"open Vane.Ane":                      true,
+		"open Vane.Machine":                  true,
+		"open Vane.Backend.LayoutSelect":     true,
+		"open Vane.Backend.SyncAndEmit":      true,
 	}
 	var reqLowerImports, reqLowerOpens []string
 	if !isUnitDecode {
@@ -3589,6 +3666,10 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 // from `def verifiedOnnxOps` in Vane/Frontend/VerifiedOp.lean, failing closed if the
 // RHS contains anything other than a single `#[ "Op1", "Op2", ... ]` string-array literal.
 func extractVerifiedOps(src, rel string) ([]string, error) {
+	return extractVerifiedOpsNamed(src, rel, "verifiedOnnxOps", verifiedDefRe)
+}
+
+func extractVerifiedOpsNamed(src, rel, defName string, defRe *regexp.Regexp) ([]string, error) {
 	lexed, err := lexLeanDual(src, rel)
 	if err != nil {
 		return nil, err
@@ -3619,15 +3700,15 @@ func extractVerifiedOps(src, rel string) ([]string, error) {
 		if startInStr[i] {
 			continue
 		}
-		if verifiedDefRe.MatchString(line) {
+		if defRe.MatchString(line) {
 			if startLine >= 0 {
-				return nil, fmt.Errorf("%s: multiple `def verifiedOnnxOps` declarations found", rel)
+				return nil, fmt.Errorf("%s: multiple `def %s` declarations found", rel, defName)
 			}
 			startLine = i
 		}
 	}
 	if startLine < 0 {
-		return nil, fmt.Errorf("%s: missing `def verifiedOnnxOps`", rel)
+		return nil, fmt.Errorf("%s: missing `def %s`", rel, defName)
 	}
 	endLine := len(maskLines)
 	for i := startLine + 1; i < len(maskLines); i++ {
@@ -3643,15 +3724,15 @@ func extractVerifiedOps(src, rel string) ([]string, error) {
 	declCode := strings.Join(codeLines[startLine:endLine], "\n")
 	assignIdx := strings.Index(declCode, ":=")
 	if assignIdx < 0 {
-		return nil, fmt.Errorf("%s: `def verifiedOnnxOps` missing `:=`", rel)
+		return nil, fmt.Errorf("%s: `def %s` missing `:=`", rel, defName)
 	}
 	rhs := strings.TrimSpace(sliceByRuneRange(declText, assignIdx+2, len(declCode), declCode))
 	if !strings.HasPrefix(rhs, "#[") || !strings.HasSuffix(rhs, "]") {
-		return nil, fmt.Errorf("%s: `def verifiedOnnxOps` RHS must be a single `#[ ... ]` array literal of strings", rel)
+		return nil, fmt.Errorf("%s: `def %s` RHS must be a single `#[ ... ]` array literal of strings", rel, defName)
 	}
 	inner := strings.TrimSpace(rhs[2 : len(rhs)-1])
 	if inner == "" {
-		return nil, fmt.Errorf("%s: `verifiedOnnxOps` is empty; refusing to pass an empty verified registry", rel)
+		return nil, fmt.Errorf("%s: `%s` is empty; refusing to pass an empty verified registry", rel, defName)
 	}
 
 	var ops []string
@@ -3664,17 +3745,17 @@ func extractVerifiedOps(src, rel string) ([]string, error) {
 			break
 		}
 		if inner[i] != '"' {
-			return nil, fmt.Errorf("%s: `def verifiedOnnxOps` must contain only quoted string literals (unexpected token near %q)", rel, inner[i:])
+			return nil, fmt.Errorf("%s: `def %s` must contain only quoted string literals (unexpected token near %q)", rel, defName, inner[i:])
 		}
 		j := i + 1
 		for j < len(inner) && inner[j] != '"' {
 			if inner[j] == '\\' {
-				return nil, fmt.Errorf("%s: escaped character not allowed in verifiedOnnxOps entry", rel)
+				return nil, fmt.Errorf("%s: escaped character not allowed in %s entry", rel, defName)
 			}
 			j++
 		}
 		if j >= len(inner) {
-			return nil, fmt.Errorf("%s: unterminated string literal in verifiedOnnxOps", rel)
+			return nil, fmt.Errorf("%s: unterminated string literal in %s", rel, defName)
 		}
 		ops = append(ops, inner[i+1:j])
 		i = j + 1
@@ -3683,26 +3764,26 @@ func extractVerifiedOps(src, rel string) ([]string, error) {
 		}
 		if i < len(inner) {
 			if inner[i] != ',' {
-				return nil, fmt.Errorf("%s: `def verifiedOnnxOps` must be a pure `#[...]` literal (unexpected trailing token near %q)", rel, inner[i:])
+				return nil, fmt.Errorf("%s: `def %s` must be a pure `#[...]` literal (unexpected trailing token near %q)", rel, defName, inner[i:])
 			}
 			i++
 		}
 	}
 
 	if len(ops) == 0 {
-		return nil, fmt.Errorf("%s: `verifiedOnnxOps` is empty; refusing to pass an empty verified registry", rel)
+		return nil, fmt.Errorf("%s: `%s` is empty; refusing to pass an empty verified registry", rel, defName)
 	}
 	seen := make(map[string]bool, len(ops))
 	for idx, op := range ops {
 		if !onnxOpIdentRe.MatchString(op) {
-			return nil, fmt.Errorf("%s: invalid opType %q in verifiedOnnxOps", rel, op)
+			return nil, fmt.Errorf("%s: invalid opType %q in %s", rel, op, defName)
 		}
 		if seen[op] {
-			return nil, fmt.Errorf("%s: duplicate opType %q in verifiedOnnxOps", rel, op)
+			return nil, fmt.Errorf("%s: duplicate opType %q in %s", rel, op, defName)
 		}
 		seen[op] = true
 		if idx > 0 && ops[idx-1] >= op {
-			return nil, fmt.Errorf("%s: verifiedOnnxOps is not strictly sorted (%q before %q)", rel, ops[idx-1], op)
+			return nil, fmt.Errorf("%s: %s is not strictly sorted (%q before %q)", rel, defName, ops[idx-1], op)
 		}
 	}
 	return ops, nil
@@ -3874,6 +3955,101 @@ func checkVerifiedProofs(src, rel string, verifiedOps []string) ([]string, error
 	return errs, nil
 }
 
+func checkWave2RegistryTheoremSig(name, sig string) bool {
+	switch name {
+	case "wave2_paramUnaryCore_sound":
+		return sigWave2ParamSoundRe.MatchString(sig)
+	case "wave2_compositeUnaryCore_sound":
+		return sigWave2CompositeSoundRe.MatchString(sig)
+	case "wave2_highUnary_sound":
+		return sigWave2HighSoundRe.MatchString(sig)
+	case "wave2_passthrough_sound":
+		return sigWave2PassthroughRe.MatchString(sig)
+	case "verifiedOnnxOpsWave2_nodup":
+		return sigWave2NodupRe.MatchString(sig)
+	case "verifiedOnnxOpsWave2_disjoint_wave1":
+		return sigWave2DisjointRe.MatchString(sig)
+	case "verifiedOnnxOpsWave2_complete":
+		return sigWave2CompleteRe.MatchString(sig)
+	case "wave2_nonvacuous":
+		return sigWave2NonvacuousRe.MatchString(sig)
+	default:
+		return false
+	}
+}
+
+// checkVerifiedWave2Proofs structurally verifies that Vane/Proofs/VerifiedOpWave2.lean declares:
+//  1. No local `Vane.Spec` namespace or declaration shadowing;
+//  2. A top-level `theorem verifiedOpWave2Proof_<Op> : VerifiedOpWave2Proof "<Op>"` for EVERY op in wave2Ops;
+//  3. All 8 frozen Wave 2 soundness/completeness/nodup/disjointness/non-vacuity theorems with exact
+//     anchored `: Vane.Spec.S_*` signatures.
+func checkVerifiedWave2Proofs(src, rel string, wave2Ops []string) ([]string, error) {
+	lexed, err := lexLeanDual(src, rel)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectGuillemets(lexed.maskLines, rel); err != nil {
+		return nil, err
+	}
+	var errs []string
+	joinedMask := strings.Join(lexed.maskLines, "\n")
+	for _, m := range namespaceDeclRe.FindAllStringSubmatch(joinedMask, -1) {
+		if m[1] != "Vane.Proofs" {
+			errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` declaration in proofs file (only `namespace Vane.Proofs` is permitted)", rel, m[1]))
+		}
+	}
+	for _, m := range proofsWave2ForbiddenDeclRe.FindAllString(joinedMask, -1) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden spec-shadowing declaration in proofs file: %q", rel, m))
+	}
+	if renamingWordRe.MatchString(joinedMask) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden `renaming` directive in proofs file", rel))
+	}
+	if exportWordRe.MatchString(joinedMask) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden `export` directive in proofs file", rel))
+	}
+
+	sigs, err := extractTopLevelTheoremSigs(src, rel)
+	if err != nil {
+		return nil, err
+	}
+
+	requiredWave2Theorems := []string{
+		"wave2_paramUnaryCore_sound",
+		"wave2_compositeUnaryCore_sound",
+		"wave2_highUnary_sound",
+		"wave2_passthrough_sound",
+		"verifiedOnnxOpsWave2_nodup",
+		"verifiedOnnxOpsWave2_disjoint_wave1",
+		"verifiedOnnxOpsWave2_complete",
+		"wave2_nonvacuous",
+	}
+	for _, name := range requiredWave2Theorems {
+		sig, ok := sigs[name]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s is missing required theorem `%s`", rel, name))
+			continue
+		}
+		if !checkWave2RegistryTheoremSig(name, sig) {
+			errs = append(errs, fmt.Sprintf("theorem `%s` in %s has invalid signature %q", name, rel, sig))
+		}
+	}
+
+	for _, op := range wave2Ops {
+		thmName := "verifiedOpWave2Proof_" + op
+		sig, ok := sigs[thmName]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("verified Wave 2 op %q is missing soundness witness `theorem %s` in %s", op, thmName, rel))
+			continue
+		}
+		want1 := fmt.Sprintf(`: VerifiedOpWave2Proof "%s"`, op)
+		want2 := fmt.Sprintf(`: Vane.Spec.VerifiedOpWave2Proof "%s"`, op)
+		if sig != want1 && sig != want2 {
+			errs = append(errs, fmt.Sprintf("theorem `%s` in %s has invalid signature %q (expected %q)", thmName, rel, sig, want1))
+		}
+	}
+	return errs, nil
+}
+
 func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	lowerSrc, err := readUTF8File(filepath.Join(root, filepath.FromSlash(legacyLowerPath)), legacyLowerPath)
 	if err != nil {
@@ -3912,6 +4088,31 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// Wave 2 support: required whenever Lower.lean imports VerifiedOpWave2 or either Wave 2 file exists.
+	wave2Full := filepath.Join(root, filepath.FromSlash(legacyVerifiedOpWave2Path))
+	proofsWave2Full := filepath.Join(root, filepath.FromSlash(legacyProofsWave2Path))
+	hasWave2 := isRegularFile(wave2Full) || isRegularFile(proofsWave2Full) ||
+		strings.Contains(lowerSrc, "Vane.Frontend.VerifiedOpWave2")
+	var wave2Ops []string
+	var proofsWave2Src string
+	if hasWave2 {
+		wave2Src, err := readUTF8File(wave2Full, legacyVerifiedOpWave2Path)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+		proofsWave2Src, err = readUTF8File(proofsWave2Full, legacyProofsWave2Path)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+		wave2Ops, err = extractVerifiedOpsNamed(wave2Src, legacyVerifiedOpWave2Path, "verifiedOnnxOpsWave2", verifiedWave2DefRe)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+	}
+
 	var errs []string
 	errs = append(errs, lowerExtraErrs...)
 	allowSet := make(map[string]bool, len(allowOps))
@@ -3925,6 +4126,10 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	verifiedSet := make(map[string]bool, len(verifiedOps))
 	for _, op := range verifiedOps {
 		verifiedSet[op] = true
+	}
+	wave2Set := make(map[string]bool, len(wave2Ops))
+	for _, op := range wave2Ops {
+		wave2Set[op] = true
 	}
 
 	// Invariant 1: Every ONNX opType dispatched in Lower.lean must be in legacy-onnx-ops.txt.
@@ -3958,11 +4163,22 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	}
 	errs = append(errs, otherVaneErrs...)
 
-	// Invariant 2: legacy-onnx-ops.txt must be disjoint from verifiedOnnxOps.
+	// Invariant 2: legacy-onnx-ops.txt must be disjoint from verifiedOnnxOps (Wave 1) and verifiedOnnxOpsWave2 (Wave 2),
+	// and Wave 1 and Wave 2 must be mutually disjoint.
 	for _, op := range allowOps {
 		if verifiedSet[op] {
 			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOps (%s) and %s; remove it from %s",
 				op, legacyVerifiedOpPath, legacyAllowlistPath, legacyAllowlistPath))
+		}
+		if wave2Set[op] {
+			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOpsWave2 (%s) and %s; remove it from %s",
+				op, legacyVerifiedOpWave2Path, legacyAllowlistPath, legacyAllowlistPath))
+		}
+	}
+	for _, op := range wave2Ops {
+		if verifiedSet[op] {
+			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOps (%s) and verifiedOnnxOpsWave2 (%s)",
+				op, legacyVerifiedOpPath, legacyVerifiedOpWave2Path))
 		}
 	}
 
@@ -3982,6 +4198,16 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	}
 	errs = append(errs, proofErrs...)
 
+	// Invariant 4b (Wave 2): Every op in verifiedOnnxOpsWave2 must have a real soundness witness + all 8 frozen theorems.
+	if hasWave2 {
+		proofWave2Errs, err := checkVerifiedWave2Proofs(proofsWave2Src, legacyProofsWave2Path, wave2Ops)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+		errs = append(errs, proofWave2Errs...)
+	}
+
 	sort.Strings(errs)
 	for _, e := range errs {
 		fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %s\n", e)
@@ -3989,7 +4215,12 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	if len(errs) > 0 {
 		return 1
 	}
-	fmt.Fprintf(stdout, "[PASS] legacy-ratchet: %d verified ONNX op(s) proven in %s; %d legacy ONNX op(s) pinned in %s (disjoint, sorted, zero drift)\n",
-		len(verifiedOps), legacyProofsPath, len(allowOps), legacyAllowlistPath)
+	if hasWave2 {
+		fmt.Fprintf(stdout, "[PASS] legacy-ratchet: %d verified ONNX op(s) proven (%d Wave 1 + %d Wave 2); %d legacy ONNX op(s) pinned in %s (disjoint, sorted, zero drift)\n",
+			len(verifiedOps)+len(wave2Ops), len(verifiedOps), len(wave2Ops), len(allowOps), legacyAllowlistPath)
+	} else {
+		fmt.Fprintf(stdout, "[PASS] legacy-ratchet: %d verified ONNX op(s) proven in %s; %d legacy ONNX op(s) pinned in %s (disjoint, sorted, zero drift)\n",
+			len(verifiedOps), legacyProofsPath, len(allowOps), legacyAllowlistPath)
+	}
 	return 0
 }
