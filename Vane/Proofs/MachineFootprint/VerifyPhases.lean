@@ -241,6 +241,40 @@ private theorem decodeDmaMemPort_extract {info : HwxInfo} {ws : Array DecodedWri
     exact ⟨(fun h => by cases h), hPort, wLo, wHi, slot, .scratch sc, hfLo, hfHi, hSLo, hSHi, hRes, rfl, rfl⟩
   | kernel _ | configZero => cases hOk
 
+private theorem decodeMemPort_extract_aux (isRes : Bool) {info : HwxInfo} {ws : Array DecodedWrite}
+    {cfgA l2B l2C l2R fmtA loA hiA dmaR dmaP c h w : Nat} {cfgNm lbl : String} {r : MemRegion}
+    (hOk : (if isRes then decodeResMemPort info ws c h w lbl
+            else decodeSrcMemPort info ws cfgA cfgNm l2B l2C l2R fmtA loA hiA dmaR dmaP c h w lbl) = .ok r) :
+    ∃ cfgW mode, ws.find? (·.byteAddr == if isRes then regResCfg else cfgA) = some cfgW ∧
+      decodeFieldChecked (if isRes then resCfgMultiLayout else portCfgMultiLayout cfgNm) cfgW.value "mode" = .ok mode ∧
+      (mode = portModeL2 → r.target = .l2 ∧ r.port.layout = .hcw ∧
+        ∃ wB wC wR, ws.find? (·.byteAddr == if isRes then regResBase else l2B) = some wB ∧
+          ws.find? (·.byteAddr == if isRes then regResChanStride else l2C) = some wC ∧
+          ws.find? (·.byteAddr == if isRes then regResRowStride else l2R) = some wR ∧
+          r.port.base = wB.value.toNat ∧ r.port.chanStride = wC.value.toNat ∧ r.port.rowStride = wR.value.toNat) ∧
+      (mode ≠ portModeL2 → mode = portModeDma ∧ r.target ≠ .l2 ∧
+        DmaPortSpec ws (if isRes then regResDmaRowStride else dmaR) (if isRes then regResDmaPlaneStride else dmaP) c h w r.port ∧
+        ∃ wLo wHi slot tgt, ws.find? (·.byteAddr == if isRes then regResBaseLo else loA) = some wLo ∧
+          ws.find? (·.byteAddr == if isRes then regResBaseHi else hiA) = some wHi ∧
+          wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧ resolveBarTarget info slot = .ok tgt ∧
+          r.port.base = (wHi.value.toNat <<< 32) ||| wLo.value.toNat ∧
+          match tgt with | .surface s => r.target = if isRes then .outputSurf s.sect.addr s.span.toNat else .inputSurf s.sect.addr s.span.toNat
+                         | .scratch sc => r.target = .scratch sc.size.toNat | _ => False) := by
+  cases isRes <;> simp only [Bool.false_eq_true, ↓reduceIte] at hOk ⊢ <;>
+  · first | unfold decodeSrcMemPort at hOk | unfold decodeResMemPort at hOk
+    obtain ⟨_, mode, _, hCfg, hMode, _, h1⟩ := ProofHelpers.except_bind_3 hOk; clear hOk
+    obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg; have h2 := ex_ite1 h1; clear h1
+    refine ⟨cfgW, mode, hfCfg, hMode, fun hL2 => ?_, fun hNe => ?_⟩
+    · subst hL2; rw [ite_bt (BEq.refl _)] at h2
+      obtain ⟨_, _, _, ⟨⟩, hB, hC, hR, _, h3⟩ := ProofHelpers.except_bind_4 h2; cases ex_ite1p h3
+      obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB; obtain ⟨wC, hfC, rfl⟩ := reg_eq_find hC; obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
+      exact ⟨rfl, rfl, wB, wC, wR, hfB, hfC, hfR, rfl, rfl, rfl⟩
+    · rw [ite_bf (beq_eq_false_iff_ne.mpr hNe)] at h2
+      by_cases hDma : mode = portModeDma
+      · subst hDma; rw [ite_bt (BEq.refl _)] at h2; obtain ⟨_, _, h3⟩ := ex_bind_mf h2
+        exact ⟨rfl, decodeDmaMemPort_extract (ex_ite1 h3)⟩
+      · rw [ite_bf (beq_eq_false_iff_ne.mpr hDma)] at h2; cases h2
+
 theorem decodeSrcMemPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {cfgAddr : Nat} {cfgName : String}
     {l2BaseAddr l2ChanAddr l2RowAddr fmtAddr loAddr hiAddr dmaRowAddr dmaPlaneAddr : Nat}
@@ -270,23 +304,8 @@ theorem decodeSrcMemPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
           match tgt with
           | .surface s => r.target = .inputSurf s.sect.addr s.span.toNat
           | .scratch sc => r.target = .scratch sc.size.toNat
-          | _ => False) := by
-  unfold decodeSrcMemPort at hOk
-  obtain ⟨cfgVal, mode, _, hCfg, hMode, _, h1⟩ := ProofHelpers.except_bind_3 hOk; clear hOk
-  obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
-  have h2 := ex_ite1 h1; clear h1
-  refine ⟨cfgW, mode, hfCfg, hMode, fun hL2 => ?_, fun hNe => ?_⟩
-  · subst hL2; rw [ite_bt (BEq.refl _)] at h2
-    obtain ⟨_, _, _, ⟨⟩, hB, hC, hR, _, h3⟩ := ProofHelpers.except_bind_4 h2; clear h2
-    cases ex_ite1p h3
-    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB; obtain ⟨wC, hfC, rfl⟩ := reg_eq_find hC; obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-    exact ⟨rfl, rfl, wB, wC, wR, hfB, hfC, hfR, rfl, rfl, rfl⟩
-  · rw [ite_bf (beq_eq_false_iff_ne.mpr hNe)] at h2
-    by_cases hDma : mode = portModeDma
-    · subst hDma; rw [ite_bt (BEq.refl _)] at h2
-      obtain ⟨_, _, h3⟩ := ex_bind_mf h2; clear h2
-      exact ⟨rfl, decodeDmaMemPort_extract (ex_ite1 h3)⟩
-    · rw [ite_bf (beq_eq_false_iff_ne.mpr hDma)] at h2; cases h2
+          | _ => False) :=
+  decodeMemPort_extract_aux false hOk
 
 theorem decodeResMemPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {c h w : Nat} {label : String} {r : MemRegion}
@@ -314,23 +333,9 @@ theorem decodeResMemPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
           match tgt with
           | .surface s => r.target = .outputSurf s.sect.addr s.span.toNat
           | .scratch sc => r.target = .scratch sc.size.toNat
-          | _ => False) := by
-  unfold decodeResMemPort at hOk
-  obtain ⟨cfgVal, mode, _, hCfg, hMode, _, h1⟩ := ProofHelpers.except_bind_3 hOk; clear hOk
-  obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
-  have h2 := ex_ite1 h1; clear h1
-  refine ⟨cfgW, mode, hfCfg, hMode, fun hL2 => ?_, fun hNe => ?_⟩
-  · subst hL2; rw [ite_bt (BEq.refl _)] at h2
-    obtain ⟨_, _, _, ⟨⟩, hB, hC, hR, _, h3⟩ := ProofHelpers.except_bind_4 h2; clear h2
-    cases ex_ite1p h3
-    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB; obtain ⟨wC, hfC, rfl⟩ := reg_eq_find hC; obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-    exact ⟨rfl, rfl, wB, wC, wR, hfB, hfC, hfR, rfl, rfl, rfl⟩
-  · rw [ite_bf (beq_eq_false_iff_ne.mpr hNe)] at h2
-    by_cases hDma : mode = portModeDma
-    · subst hDma; rw [ite_bt (BEq.refl _)] at h2
-      obtain ⟨_, _, h3⟩ := ex_bind_mf h2; clear h2
-      exact ⟨rfl, decodeDmaMemPort_extract (ex_ite1 h3)⟩
-    · rw [ite_bf (beq_eq_false_iff_ne.mpr hDma)] at h2; cases h2
+          | _ => False) :=
+  decodeMemPort_extract_aux true (cfgA := 0) (l2B := 0) (l2C := 0) (l2R := 0) (fmtA := 0)
+    (loA := 0) (hiA := 0) (dmaR := 0) (dmaP := 0) (cfgNm := "") hOk
 
 -- ============================================================================
 -- 2. Stage Extraction & Standard Op Decoders
@@ -1048,5 +1053,87 @@ theorem pair_l2_dram_footprint_mk
     exact ⟨a, hDEq ▸ ha, hop, hres, hw, hlo, hhi⟩
   · intro r hr; obtain ⟨ht, hw, hlo, hhi⟩ := hL2_2.2 r hr
     exact ⟨a2, ha2, ht, Or.inr hw, hlo, hhi⟩
+
+theorem ex_cps_bind {α β : Type} {x : Except String α} {f : α → Except String β} {r : β} {P : Prop}
+    (h : (x >>= f) = .ok r) (k : ∀ a, x = .ok a → f a = .ok r → P) : P := by
+  cases x with | error _ => cases h | ok a => exact k a rfl h
+
+theorem ex_cps_bind_ {α β : Type} {x : Except String α} {f : α → Except String β} {r : β} {P : Prop}
+    (h : (x >>= f) = .ok r) (k : ∀ a, f a = .ok r → P) : P := ex_cps_bind h fun a _ => k a
+
+theorem ex_cps_ite_ {α : Type} {c : Bool} {e : String} {f : Unit → Except String α} {r : α} {P : Prop}
+    (h : (if c = true then throw e >>= f else f ()) = .ok r) (k : f () = .ok r → P) : P := by
+  cases c with | true => cases h | false => exact k h
+
+theorem ex_cps_bind6 {α1 α2 α3 α4 α5 α6 β : Type} {m1 : Except String α1}
+    {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
+    {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
+    {m6 : α1 → α2 → α3 → α4 → α5 → Except String α6}
+    {f : α1 → α2 → α3 → α4 → α5 → α6 → Except String β} {r : β} {P : Prop}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 => m6 a1 a2 a3 a4 a5 >>= fun a6 => f a1 a2 a3 a4 a5 a6) = .ok r)
+    (k : ∀ a1 a2 a3 a4 a5 a6, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → m5 a1 a2 a3 a4 = .ok a5 → m6 a1 a2 a3 a4 a5 = .ok a6 → f a1 a2 a3 a4 a5 a6 = .ok r → P) : P :=
+  ex_cps_bind h fun _ h1 h => ex_cps_bind h fun _ h2 h => ex_cps_bind h fun _ h3 h =>
+    ex_cps_bind h fun _ h4 h => ex_cps_bind h fun _ h5 h => ex_cps_bind h fun _ h6 hf => k _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 hf
+
+/-- Assemble 1-source `src`/`dst` footprint containment shared by `VerifyPePool` and `VerifyNePool`. -/
+theorem std_pair_footprint_mk {info : HwxInfo} {ws : Array DecodedWrite} {t taskId : Nat}
+    {isFirst isLast hpNe hpPe isNeRes expDir exactDir checkDirFloor resIsL2 direct : Bool}
+    {taskLabel prefixMsg l2R1 l2RR dirLbl stgDet : String} {minAH? : Option Nat}
+    {chkS1 chkSR : UInt8 → ValidatedSurface → Except String Unit}
+    {cIn hIn wIn fullH fullW cOut hOut wOut th expRow rowA rowB stageRowsIn expDrow directBytes : Nat}
+    {src1Cfg : DecodedSrcPortCfg} {src1DmaTgt? resDmaTgt? : Option (UInt8 × BarTarget × Nat)}
+    {src1L2Acc resL2Acc : VerifiedL2Access} {d0 d1 d2 : Array VerifiedDramAccess} {sy0 sy1 : TaskSyncInfo}
+    {src dst : MemRegion} {srcStage? dstStage? : Option L2Range} {fp : VerifiedTaskFootprint}
+    (hPorts : vDecodeStdPortCfgs ws isFirst isLast hpNe hpPe taskLabel prefixMsg = .ok (src1Cfg, resIsL2, direct))
+    (hSrc : decodeSrcMemPort info ws regSrc1Cfg "src1Cfg" regSrc1Base regSrc1ChanStride regSrc1RowStride
+      regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride cIn hIn wIn "source port" = .ok src)
+    (hDst : decodeResMemPort info ws cOut hOut wOut "result port" = .ok dst)
+    (hDS : decodeResStage ws isNeRes dst cOut wOut th "result port" = .ok dstStage?)
+    (hS1TgtOk : vResolveSrc1Port info ws src1Cfg.isL2 isFirst true false false l2R1 prefixMsg chkS1 = .ok src1DmaTgt?)
+    (hResTgtOk : vResolveResPort info ws resIsL2 isLast true false false l2RR prefixMsg chkSR = .ok resDmaTgt?)
+    (hL2S1 : vVerifySrcL2Port ws src1Cfg.isL2 false true cIn hIn wIn expRow rowA rowB stageRowsIn
+      regSrc1Base regSrc1ChanStride regSrc1RowStride regSrc1RowBytesA regSrc1RowBytesB
+      "src1Base" "src1ChanStride" "src1RowStride" "src1RowBytesA" "src1RowBytesB"
+      l2R1 prefixMsg .src1L2 .src1Stage minAH? stgDet = .ok src1L2Acc)
+    (hL2Res : vVerifyResL2Port ws resIsL2 direct expDir exactDir false true cOut hOut wOut cOut expDrow directBytes th l2RR prefixMsg checkDirFloor dirLbl = .ok resL2Acc)
+    (hD1 : vAppendSrc1Dma3D info ws src1DmaTgt? cIn fullH fullW taskId isFirst prefixMsg d0 sy0 = .ok (d1, sy1))
+    (hD2 : vAppendResDma3D info ws resDmaTgt? cOut hOut wOut taskId direct prefixMsg d1 = .ok d2)
+    (hL2Eq : fp.l2Accesses = #[src1L2Acc, resL2Acc]) (hDEq : fp.dramAccesses = d2)
+    (hcin0 : 0 < cIn) (hhin0 : 0 < hIn) (hcout0 : 0 < cOut) (hhout0 : 0 < hOut)
+    (hHinLe : hIn ≤ fullH) (hWinLe : wIn ≤ fullW) (hS1StgNone : src.target = .l2 → srcStage? = none)
+    (hS1StgSome : ∀ wB wR r, ws.find? (·.byteAddr == regSrc1Base) = some wB →
+      ws.find? (·.byteAddr == regSrc1RowStride) = some wR → srcStage? = some r →
+      r.lo = wB.value.toNat ∧ r.hi ≤ wB.value.toNat + alignUp (stageRowsIn * wR.value.toNat) 64)
+    (hResStgDir : ∀ wResCfg dirU wB, ws.find? (·.byteAddr == regResCfg) = some wResCfg →
+      decodeFieldChecked resCfgMultiLayout wResCfg.value "direct" = .ok dirU →
+      ws.find? (·.byteAddr == regResBase) = some wB → dirU = 1 → ∀ r, dstStage? = some r →
+      r.lo = wB.value.toNat ∧ r.hi ≤ wB.value.toNat + directBytes) :
+    (src.target = .l2 → L2Covered fp (.s1 t) false src.port.base (src.port.base + src.port.extent cIn hIn wIn)) ∧
+    (src.target ≠ .l2 → DramCovered info (mySurfRes info) fp t (.s1 t) false src.target src.port.base (src.port.base + src.port.extent cIn hIn wIn)) ∧
+    (∀ r, srcStage? = some r → L2Covered fp (.s1 t) true r.lo r.hi) ∧
+    (dst.target = .l2 → L2Covered fp (.c t) true dst.port.base (dst.port.base + dst.port.extent cOut hOut wOut)) ∧
+    (dst.target ≠ .l2 → DramCovered info (mySurfRes info) fp t (.r t) true dst.target dst.port.base (dst.port.base + dst.port.extent cOut hOut wOut)) ∧
+    (∀ r, dstStage? = some r → L2Covered fp (.c t) true r.lo r.hi) := by
+  rcases vDecodeStdPortCfgs_ok hPorts with
+    ⟨wSrc1Cfg, m1V, wResCfg, mResV, dirU, hfS1Cfg, hm1V, hS1IsL2, hfResCfg, hmResV, hDirU, hResIsL2, hDirectEq⟩
+  rcases decodeSrcMemPort_extract hSrc with ⟨_, _, hfC1', hm1', hS1L2Ex, hS1DmaEx⟩
+  rw [hfS1Cfg] at hfC1'; cases hfC1'; rw [hm1V] at hm1'; cases hm1'
+  rcases decodeResMemPort_extract hDst with ⟨_, _, hfCR', hmR', hResL2Ex, hResDmaEx⟩
+  rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
+  rcases vResolveDmaPort_match (isOutput := false) hS1IsL2 hS1TgtOk (fun hne => (hS1DmaEx hne).2.2.2) with ⟨hS1TgtL2, hS1TgtDma⟩
+  rcases vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgtOk (fun hne => (hResDmaEx hne).2.2.2) with ⟨hResTgtL2, hResTgtDma⟩
+  have hL2_1 := vVerifySrcL2Port_mem_cov (hOk := hL2S1) (opT := .s1 t) hS1IsL2 (fun _ _ => trivial) (fun _ _ => trivial)
+    hS1L2Ex (fun hne => (hS1DmaEx hne).2.1) hS1StgNone hS1StgSome
+  have hL2_2 := vVerifyResL2Port_mem_cov (hOk := hL2Res) (t := t) hResIsL2 hDirectEq
+    hResL2Ex (fun hne => (hResDmaEx hne).2.1) (decodeResStage_props hDS).1
+    (fun wB hfB hDir1 r hr => hResStgDir wResCfg dirU wB hfResCfg hDirU hfB hDir1 r hr)
+    (fun wB wR hfB hfR hDirNe1 r hr => decodeResStage_l2_nondir_bounds_align64 hfResCfg hDirU hfB hDS hDirNe1 r wR hr hfR)
+  have hD1Cov := (vAppendSrcDma3D_ok false (t := t) (c := cIn) (h := hIn) (w := wIn)
+    hS1IsL2 (fun h => (hS1L2Ex h).1) hS1TgtL2 hS1TgtDma (fun h => (hS1DmaEx h).2.2.1)
+    (decodeSrcMemPort_props hSrc).1 hcin0 hhin0 (Nat.le_refl _) hHinLe hWinLe hD1).2
+  rcases vAppendResDma3D_ok (t := t) (c := cOut) (h := hOut) (w := wOut)
+    hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma (fun h => (hResDmaEx h).2.2.1)
+    (decodeResMemPort_props hDst).1 hcout0 hhout0 hD2 with ⟨hD12, hD2Cov⟩
+  exact pair_l2_dram_footprint_mk hL2Eq hDEq hD12 hL2_1 hL2_2 hD1Cov hD2Cov
 
 end Vane.Proofs
