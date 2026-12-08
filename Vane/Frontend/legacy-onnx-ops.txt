@@ -3,45 +3,36 @@
 # RATCHET RULE (enforced by `lean-guard legacy-ratchet`):
 #   1. Do NOT add new ONNX operators to this file or to Vane/Frontend/Lower.lean.
 #      All new ONNX operators MUST go through the proof-gated registries in
-#      Vane/Frontend/VerifiedOp.lean + Vane/Frontend/VerifiedOpWave2.lean and their
-#      corresponding proof modules.
+#      Vane/Frontend/VerifiedOp.lean + Vane/Frontend/VerifiedOpWave2.lean +
+#      Vane/Frontend/VerifiedOpWave3.lean and their corresponding proof modules.
 #   2. This file MUST remain strictly sorted, deduplicated, and disjoint from
-#      `verifiedOnnxOps` (Wave 1) and `verifiedOnnxOpsWave2` (Wave 2).
+#      `verifiedOnnxOps` (Wave 1), `verifiedOnnxOpsWave2` (Wave 2), and
+#      `verifiedOnnxOpsWave3` (Wave 3).
 #   3. Every entry here MUST correspond to an active dispatch in Vane/Frontend/Lower.lean.
 #      When a legacy operator is migrated and proven, REMOVE it here
 #      so the legacy set monotonically shrinks toward zero.
-And
 ArgMax
 ArgMin
 AveragePool
 BatchNormalization
-Cast
 Concat
 Constant
 Conv
 ConvTranspose
 DepthToSpace
 DequantizeLinear
-Equal
 Expand
 Flatten
 Gather
 Gemm
 GlobalAveragePool
 GlobalMaxPool
-Greater
-GreaterOrEqual
 GroupNormalization
 InstanceNormalization
 LayerNormalization
-Less
-LessOrEqual
 LogSoftmax
 MatMul
 MaxPool
-Not
-Or
-PRelu
 Pad
 RMSNormalization
 ReduceL1
@@ -63,5 +54,3 @@ Tile
 Transpose
 Unsqueeze
 Upsample
-Where
-Xor
