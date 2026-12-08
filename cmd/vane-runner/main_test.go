@@ -2350,12 +2350,12 @@ func TestValidatePackedRange(t *testing.T) {
 	}
 	for _, tc := range validCases {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
-			end, err := validatePackedRange(tc.offset, tc.size, tc.bufLen)
+			end, err := ane.CheckedSliceRange(tc.offset, tc.size, tc.bufLen)
 			if err != nil {
-				t.Fatalf("validatePackedRange(%d, %d, %d) unexpected error: %v", tc.offset, tc.size, tc.bufLen, err)
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) unexpected error: %v", tc.offset, tc.size, tc.bufLen, err)
 			}
 			if end != tc.wantEnd {
-				t.Fatalf("validatePackedRange(%d, %d, %d) = %d, want %d", tc.offset, tc.size, tc.bufLen, end, tc.wantEnd)
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) = %d, want %d", tc.offset, tc.size, tc.bufLen, end, tc.wantEnd)
 			}
 		})
 	}
@@ -2363,22 +2363,25 @@ func TestValidatePackedRange(t *testing.T) {
 	invalidCases := []struct {
 		name                 string
 		offset, size, bufLen int
+		wantSub              string
 	}{
-		{"negative_offset", -64, 64, 256},
-		{"zero_size", 0, 0, 256},
-		{"negative_size", 0, -64, 256},
-		{"negative_buflen", 0, 64, -1},
-		{"offset_gt_buflen", 320, 64, 256},
-		{"size_gt_remaining", 192, 128, 256},
-		{"overflow_max_minus_63_plus_128", math.MaxInt - 63, 128, 256},
-		{"overflow_aligned_max_plus_64", alignedMax, 64, math.MaxInt},
-		{"overflow_small_offset_max_size", 64, math.MaxInt, 256},
-		{"overflow_max_offset_plus_1", math.MaxInt, 1, math.MaxInt},
+		{"negative_offset", -64, 64, 256, "invalid slice"},
+		{"zero_size", 0, 0, 256, "invalid slice"},
+		{"negative_size", 0, -64, 256, "invalid slice"},
+		{"negative_buflen", 0, 64, -1, "exceeds output size"},
+		{"offset_gt_buflen", 320, 64, 256, "exceeds output size"},
+		{"size_gt_remaining", 192, 128, 256, "exceeds output size"},
+		{"overflow_max_minus_63_plus_128", math.MaxInt - 63, 128, 256, "overflows int"},
+		{"overflow_aligned_max_plus_64", alignedMax, 64, math.MaxInt, "overflows int"},
+		{"overflow_small_offset_max_size", 64, math.MaxInt, 256, "overflows int"},
+		{"overflow_max_offset_plus_1", math.MaxInt, 1, math.MaxInt, "overflows int"},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
-			if end, err := validatePackedRange(tc.offset, tc.size, tc.bufLen); err == nil {
-				t.Fatalf("validatePackedRange(%d, %d, %d) unexpectedly succeeded with end=%d", tc.offset, tc.size, tc.bufLen, end)
+			if end, err := ane.CheckedSliceRange(tc.offset, tc.size, tc.bufLen); err == nil {
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) unexpectedly succeeded with end=%d", tc.offset, tc.size, tc.bufLen, end)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) err=%q, want substring %q", tc.offset, tc.size, tc.bufLen, err.Error(), tc.wantSub)
 			}
 		})
 	}

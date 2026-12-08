@@ -192,7 +192,9 @@ type ChainReport struct {
 	Repeatable   bool                `json:"repeatable"`
 }
 
-type stageLogicalOutput struct {
+// StageLogicalOutput describes one validated logical output slice packed inside
+// a stage or single-HWX output surface.
+type StageLogicalOutput struct {
 	Name   string
 	Offset int
 	Bytes  int
@@ -335,7 +337,9 @@ func resolveChainPath(baseDir, p string) string {
 	return filepath.Join(baseDir, p)
 }
 
-func checkedSliceRange(offset, size, bufLen int) (int, error) {
+// CheckedSliceRange validates that [offset, offset+size) is a positive-length,
+// non-overflowing byte slice within a buffer of length bufLen, returning offset+size.
+func CheckedSliceRange(offset, size, bufLen int) (int, error) {
 	if offset < 0 || size <= 0 {
 		return 0, fmt.Errorf("invalid slice offset=%d bytes=%d", offset, size)
 	}
@@ -348,7 +352,10 @@ func checkedSliceRange(offset, size, bufLen int) (int, error) {
 	return offset + size, nil
 }
 
-func parseStageManifestOutputs(path string) ([]stageLogicalOutput, error) {
+// LoadStageOutputsManifest reads a compiled stage or HWX manifest JSON file and
+// validates its logical output slices (64-byte alignment, positive byte size,
+// int overflow, and pairwise non-overlap).
+func LoadStageOutputsManifest(path string) ([]StageLogicalOutput, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read stage manifest %q: %w", path, err)
@@ -360,7 +367,7 @@ func parseStageManifestOutputs(path string) ([]stageLogicalOutput, error) {
 	if len(man.Outputs) == 0 {
 		return nil, nil
 	}
-	outs := make([]stageLogicalOutput, len(man.Outputs))
+	outs := make([]StageLogicalOutput, len(man.Outputs))
 	for i, spec := range man.Outputs {
 		if spec.Offset < 0 || spec.Offset%64 != 0 {
 			return nil, fmt.Errorf("stage manifest %q output[%d] (%s) offset %d must be non-negative and 64-byte aligned", path, i, spec.Name, spec.Offset)
@@ -371,7 +378,7 @@ func parseStageManifestOutputs(path string) ([]stageLogicalOutput, error) {
 		if spec.Offset > math.MaxInt-spec.Bytes {
 			return nil, fmt.Errorf("stage manifest %q output[%d] (%s) range offset=%d bytes=%d overflows int", path, i, spec.Name, spec.Offset, spec.Bytes)
 		}
-		outs[i] = stageLogicalOutput{
+		outs[i] = StageLogicalOutput{
 			Name:   spec.Name,
 			Offset: spec.Offset,
 			Bytes:  spec.Bytes,
@@ -443,7 +450,7 @@ func ExecuteChain(
 		spec            ChainStageSpec
 		hwxBytes        []byte
 		sections        map[uint32][]byte
-		manifestOutputs []stageLogicalOutput
+		manifestOutputs []StageLogicalOutput
 	}
 
 	prepared := make([]preparedStage, len(manifest.Stages))
@@ -478,10 +485,10 @@ func ExecuteChain(
 			return nil, ChainReport{}, fmt.Errorf("stage %q load/build sections: %w", st.Name, err)
 		}
 
-		var manOuts []stageLogicalOutput
+		var manOuts []StageLogicalOutput
 		if st.Manifest != "" {
 			manPath := resolveChainPath(manifest.BaseDir, st.Manifest)
-			manOuts, err = parseStageManifestOutputs(manPath)
+			manOuts, err = LoadStageOutputsManifest(manPath)
 			if err != nil {
 				return nil, ChainReport{}, fmt.Errorf("stage %q: %w", st.Name, err)
 			}
@@ -521,7 +528,7 @@ func ExecuteChain(
 		inIndices      []int
 		outIdx         int
 		outSize        int
-		logicalOutputs []stageLogicalOutput
+		logicalOutputs []StageLogicalOutput
 		inputBinds     []graphInputBind
 		downstream     []downstreamCopy
 		surfaceViews   [][]byte
@@ -575,11 +582,11 @@ func ExecuteChain(
 		}
 
 		outSize := int(loaded.SurfaceSizes[outIdx])
-		var logicalOuts []stageLogicalOutput
+		var logicalOuts []StageLogicalOutput
 		if len(ps.manifestOutputs) > 0 {
-			logicalOuts = make([]stageLogicalOutput, len(ps.manifestOutputs))
+			logicalOuts = make([]StageLogicalOutput, len(ps.manifestOutputs))
 			for oi, lo := range ps.manifestOutputs {
-				end, err := checkedSliceRange(lo.Offset, lo.Bytes, outSize)
+				end, err := CheckedSliceRange(lo.Offset, lo.Bytes, outSize)
 				if err != nil {
 					return nil, ChainReport{}, fmt.Errorf("stage %q logical output[%d] (%s): %w", ps.spec.Name, oi, lo.Name, err)
 				}
@@ -587,7 +594,7 @@ func ExecuteChain(
 				logicalOuts[oi] = lo
 			}
 		} else {
-			logicalOuts = []stageLogicalOutput{{
+			logicalOuts = []StageLogicalOutput{{
 				Name:   "",
 				Offset: 0,
 				Bytes:  outSize,
