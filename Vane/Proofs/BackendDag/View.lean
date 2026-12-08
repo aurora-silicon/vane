@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.BackendDag.Core
+import Vane.Proofs.MachinePortHelpers
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.WordLayout
 import all Vane.Backend.ValidateDag
@@ -21,7 +22,8 @@ Proves single-task soundness of the three new `.neView` translation validators a
 namespace Vane.Proofs
 
 open Vane.Binary Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify Vane.Pe Vane.IR
-open Vane.Backend.ValidatePe Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine Vane.Proofs.ProofHelpers
+open Vane.Backend.ValidatePe Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
+open Vane.Proofs.MachinePortHelpers Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 0. Compact Monadic Inversion, Arithmetic & `stepNeView` Helpers
@@ -39,13 +41,6 @@ private theorem except_bind_2_elim {ε α₁ α₂ β : Type} {P : Prop}
     (h : (do let x₁ ← m₁; let x₂ ← m₂ x₁; k x₁ x₂) = .ok b)
     (cont : ∀ x₁ x₂, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → k x₁ x₂ = .ok b → P) : P := by
   obtain ⟨x₁, x₂, h1, h2, hk⟩ := except_bind_2 h; exact cont x₁ x₂ h1 h2 hk
-
-private theorem except_bind_3_elim {ε α₁ α₂ α₃ β : Type} {P : Prop}
-    {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂} {m₃ : α₁ → α₂ → Except ε α₃}
-    {k : α₁ → α₂ → α₃ → Except ε β} {b : β}
-    (h : (do let x₁ ← m₁; let x₂ ← m₂ x₁; let x₃ ← m₃ x₁ x₂; k x₁ x₂ x₃) = .ok b)
-    (cont : ∀ x₁ x₂ x₃, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → m₃ x₁ x₂ = .ok x₃ → k x₁ x₂ x₃ = .ok b → P) : P := by
-  obtain ⟨x₁, x₂, x₃, h1, h2, h3, hk⟩ := except_bind_3 h; exact cont x₁ x₂ x₃ h1 h2 h3 hk
 
 private theorem except_bind_4_elim {ε α₁ α₂ α₃ α₄ β : Type} {P : Prop}
     {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂} {m₃ : α₁ → α₂ → Except ε α₃} {m₄ : α₁ → α₂ → α₃ → Except ε α₄}
@@ -92,32 +87,6 @@ private theorem guardOk_5_elim {β : Type} {P : Prop} {c1 c2 c3 c4 c5 : Bool} {m
     (cont : c1 = true → c2 = true → c3 = true → c4 = true → c5 = true → k () = .ok r → P) : P := by
   apply guardOk_elim h; intro h1 h; exact guardOk_4_elim h (cont h1)
 
-private theorem ex_ite_elim {α : Type} {P : Prop} {c : Bool} {e : String} {k : Unit → Except String α} {r : α}
-    (h : (if c = true then ((Except.error e : Except String Unit) >>= k) else k ()) = .ok r)
-    (cont : c = false → k () = .ok r → P) : P := by
-  cases c with | true => cases h | false => exact cont rfl h
-
-private theorem ex_ite2_elim {α : Type} {P : Prop} {c1 c2 : Bool} {e1 e2 : String}
-    {k : Unit → Except String α} {r : α}
-    (h : (if c1 = true then ((Except.error e1 : Except String Unit) >>= fun _ =>
-            if c2 = true then ((Except.error e2 : Except String Unit) >>= k) else k ())
-          else if c2 = true then ((Except.error e2 : Except String Unit) >>= k) else k ()) = .ok r)
-    (cont : c1 = false → c2 = false → k () = .ok r → P) : P := by
-  apply ex_ite_elim h; intro h1 h; exact ex_ite_elim h (cont h1)
-
-private theorem ex_ite_prop_elim {α : Type} {P : Prop} {p : Prop} [Decidable p] {e : String}
-    {k : Unit → Except String α} {r : α}
-    (h : (if p then ((Except.error e : Except String Unit) >>= k) else k ()) = .ok r)
-    (cont : ¬p → k () = .ok r → P) : P := by
-  obtain ⟨hp, hk⟩ := ex_ite_prop_bind_err_dag h; exact cont hp hk
-
-private theorem ite2_err_elim {α : Type} {P : Prop} {c1 c2 : Bool} {t1 t2 : Except String α} {e : String} {r : α}
-    (h : (if c1 = true then t1 else if c2 = true then t2 else .error e) = .ok r)
-    (ht1 : c1 = true → t1 = .ok r → P) (ht2 : c1 = false → c2 = true → t2 = .ok r → P) : P := by
-  cases c1 with
-  | true => exact ht1 rfl h
-  | false => cases c2 with | true => exact ht2 rfl rfl h | false => cases h
-
 private theorem ite_pair_eq {α β : Type} (b : Bool) (a₁ a₂ : α) (b₁ b₂ : β) :
     (if b = true then (a₁, b₁) else (a₂, b₂)) = (if b = true then a₁ else a₂, if b = true then b₁ else b₂) := by
   cases b <;> rfl
@@ -156,22 +125,8 @@ private theorem neView_tail_elim {P : Prop} {info : HwxInfo} {ws : Array Decoded
   apply except_bind_4_elim hTail; intro _ ss ds _ hDisj hSS hDS hL2 hPure
   cases hPure; exact cont ss ds hDisj hSS hDS hL2 rfl rfl
 
-private theorem mod2_of_mod64 {n : Nat} (h : n % 64 = 0) : n % 2 = 0 := by
-  rw [← Nat.mod_mod_of_dvd n ⟨32, rfl⟩, h]
-
-private theorem two_mul_div_two {n : Nat} (h : n % 2 = 0) : 2 * (n / 2) = n := by
-  have hdm := Nat.div_add_mod n 2; rw [h, Nat.add_zero] at hdm; exact hdm
-
-private theorem mul2_add1_lt {a b : Nat} (h : a < b) : 2 * a + 1 < 2 * b := by
-  have h1 : 2 * (a + 1) ≤ 2 * b := Nat.mul_le_mul_left 2 h
-  rw [Nat.mul_add, Nat.mul_one] at h1
-  exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left (by decide : 1 < 2) (2 * a)) h1
-
 private theorem mul2_lt_mul2 {a b : Nat} (h : a < b) : 2 * a < 2 * b :=
-  Nat.mul_lt_mul_of_pos_left h (by decide)
-
-private theorem div2_lt_of_lt_even {a b : Nat} (ha : a % 2 = 0) (hb : b % 2 = 0) (hlt : a < b) : a / 2 < b / 2 :=
-  Nat.lt_of_mul_lt_mul_left (by rw [two_mul_div_two ha, two_mul_div_two hb]; exact hlt)
+  Nat.mul_lt_mul_of_pos_left h Nat.two_pos
 
 private theorem stepNeView_eq_ok {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
     {batchN c h w th : Nat} {ctrl : NeViewCtrl} {src : NeViewSrcPort} {dst : NeViewDstPort}
@@ -206,25 +161,6 @@ private theorem stepNeView_eq_ok {info : HwxInfo} {ws : Array DecodedWrite} {st 
 -- 1. General 4D DMA `NeViewDstPort` Geometry & Write Lemmas
 -- ============================================================================
 
-private theorem ite_some_or {α : Type} {c : Bool} {a x : α} {k : Option α}
-    (h : (if c = true then some a else k) = some x) : (c = true ∧ a = x) ∨ k = some x := by
-  cases c with | true => cases h; exact Or.inl ⟨rfl, rfl⟩ | false => exact Or.inr h
-
-private theorem neViewFindAxisOrder_ok {rowW n nSt outC cSt h hSt : Nat} {ord : NeViewAxisOrder}
-    (hFind : neViewFindAxisOrder rowW n nSt outC cSt h hSt = some ord) :
-    let (da, sa, db, sb, dc, sc) :=
-      ({ target := .l2, base := 0, nStride := nSt, cStride := cSt, hStride := hSt,
-         isL2 := false, axisOrder := ord } : NeViewDstPort).orderedAxes n outC h
-    neViewAxisOrderOk rowW da sa db sb dc sc = true := by
-  unfold neViewFindAxisOrder at hFind
-  rcases ite_some_or hFind with ⟨hc, rfl⟩ | hFind; · exact hc
-  rcases ite_some_or hFind with ⟨hc, rfl⟩ | hFind; · exact hc
-  rcases ite_some_or hFind with ⟨hc, rfl⟩ | hFind; · exact hc
-  rcases ite_some_or hFind with ⟨hc, rfl⟩ | hFind; · exact hc
-  rcases ite_some_or hFind with ⟨hc, rfl⟩ | hFind; · exact hc
-  rcases ite_some_or hFind with ⟨hc, rfl⟩ | hFind; · exact hc
-  cases hFind
-
 private theorem decodeNeViewDstPort_dma_props {info : HwxInfo} {ws : Array DecodedWrite}
     {batchN c h w : Nat} {transposeCW : Bool} {dst : NeViewDstPort}
     (hOk : decodeNeViewDstPort info ws batchN c h w transposeCW = .ok dst) (hDma : dst.isL2 = false) :
@@ -233,47 +169,10 @@ private theorem decodeNeViewDstPort_dma_props {info : HwxInfo} {ws : Array Decod
     dst.base % 64 = 0 ∧ dst.hStride % 64 = 0 ∧ dst.cStride % 64 = 0 ∧ dst.nStride % 64 = 0 ∧
     dst.target ≠ .l2 ∧ (∀ a sp, dst.target ≠ .inputSurf a sp) ∧
     neViewAxisOrderOk (alignUp (2 * outW) 64) da sa db sb dc sc = true := by
-  unfold decodeNeViewDstPort at hOk
-  apply except_bind_3_elim hOk; clear hOk; intro _ mode _ _ _ _ hOk
-  apply ex_ite_elim hOk; clear hOk; intro _ hOk
-  generalize hOwc : (if transposeCW = true then (c, w) else (w, c)) = owc at hOk; rcases owc with ⟨outW, outC⟩
-  apply ite2_err_elim hOk
-  · clear hOk; intro _ hL2
-    apply ex_ite2_elim hL2; clear hL2; intro _ _ hL2; apply except_bind_elim hL2; clear hL2; intro _ _ hL2
-    apply ex_ite_elim hL2; clear hL2; intro _ hL2; apply except_bind_2_elim hL2; clear hL2; intro _ _ _ _ hL2
-    apply ex_ite2_elim hL2; clear hL2; intro _ _ hL2; apply ex_ite_prop_elim hL2; clear hL2; intro _ hL2
-    cases hL2; cases hDma
-  · clear hOk; intro _ _ hDmaOk
-    apply except_bind_elim hDmaOk; clear hDmaOk; intro _ _ hDmaOk
-    apply ex_ite_elim hDmaOk; clear hDmaOk; intro _ hDmaOk
-    dsimp -zeta only at hDmaOk; generalize ws.find? (·.byteAddr == regResBaseLo) = oLo at hDmaOk
-    cases oLo with | none => cases hDmaOk | some wLo =>
-    dsimp -zeta only at hDmaOk; generalize ws.find? (·.byteAddr == regResBaseHi) = oHi at hDmaOk
-    cases oHi with | none => cases hDmaOk | some wHi =>
-    dsimp -zeta only at hDmaOk; generalize wLo.barSlot = oSl at hDmaOk
-    cases oSl with | none => cases hDmaOk | some slot =>
-    apply ex_ite2_elim hDmaOk; clear hDmaOk; intro _ hBaseModB hDmaOk
-    have hBaseMod : ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) % 64 = 0 := bne_eq_false_iff_eq.mp hBaseModB
-    apply except_bind_4_elim hDmaOk; clear hDmaOk; intro hSt cSt _ nSt hHStOk hCStOk _ hNStOk hDmaOk
-    dsimp only at hDmaOk
-    generalize hFind : neViewFindAxisOrder (alignUp (2 * outW) 64) batchN nSt outC cSt h hSt = oOrd at hDmaOk
-    cases oOrd with | none => cases hDmaOk | some ord =>
-    dsimp -zeta only at hDmaOk; apply except_bind_elim hDmaOk; clear hDmaOk; intro bt _ hBt
-    have hAx := neViewFindAxisOrder_ok hFind
-    have hDstEq : dst.base = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
-        dst.hStride = hSt ∧ dst.cStride = cSt ∧ dst.nStride = nSt ∧ dst.axisOrder = ord ∧
-        dst.target ≠ .l2 ∧ (∀ a sp, dst.target ≠ .inputSurf a sp) := by
-      cases bt with
-      | surface _ | scratch _ =>
-        apply ex_ite_elim hBt; clear hBt; intro _ hBt; apply ex_ite_prop_elim hBt; clear hBt; intro _ hBt
-        apply ex_ite_prop_elim hBt; clear hBt; intro _ hBt; cases hBt
-        exact ⟨rfl, rfl, rfl, rfl, rfl, (fun h => by cases h), (fun _ _ h => by cases h)⟩
-      | kernel _ | configZero => cases hBt
-    clear hBt hFind; rcases hDstEq with ⟨hB, hH, hC, hN, hO, hNL2, hNIn⟩
-    refine ⟨hB ▸ hBaseMod, hH ▸ decodeNeViewDmaStride_dvd_dag hHStOk, hC ▸ decodeNeViewDmaStride_dvd_dag hCStOk,
-      hN ▸ decodeNeViewDmaStride_dvd_dag hNStOk, hNL2, hNIn, ?_⟩
-    clear hHStOk hCStOk hNStOk hBaseMod hBaseModB hDma
-    cases transposeCW <;> (cases hOwc; rw [hO, hH, hC, hN]; exact hAx)
+  have ⟨⟨hBase, hRest⟩, hNotIn⟩ := decodeNeViewDstPort_props hOk
+  simp only [hDma, Bool.false_eq_true, ↓reduceIte] at hRest
+  rcases hRest with ⟨hNotL2, hH, hC, hN, hAx⟩
+  exact ⟨hBase, hH, hC, hN, hNotL2, hNotIn, hAx⟩
 
 private theorem decodeAxis_encode {d s v rem bound : Nat}
     (hOk : d ≤ 1 ∨ bound ≤ s) (hv : v < d) (hrem : rem < bound) : decodeAxis d s (v * s + rem) = (v, rem) := by
@@ -302,17 +201,6 @@ private theorem decode3Axes_encode {rowW da sa db sb dc sc va vb vc xb : Nat}
   unfold decode3Axes
   rw [Nat.add_assoc (vc * sc + vb * sb), Nat.add_assoc (vc * sc), decodeAxis_encode hOkC hvc h2]
   dsimp only; rw [decodeAxis_encode hOkB hvb h1]; dsimp only; rw [decodeAxis_encode hOkA hva hxb]
-
-private theorem decodeAxis_reconstruct (d s rem : Nat) : (decodeAxis d s rem).1 * s + (decodeAxis d s rem).2 = rem := by
-  unfold decodeAxis; by_cases hd : d > 1
-  · simp only [hd, ↓reduceIte]; rw [Nat.mul_comm, Nat.div_add_mod]
-  · simp only [hd, ↓reduceIte, Nat.zero_mul, Nat.zero_add]
-
-private theorem decode3Axes_reconstruct (da sa db sb dc sc j : Nat) :
-    let d := decode3Axes da sa db sb dc sc j
-    d.1 * sc + d.2.1 * sb + d.2.2.1 * sa + d.2.2.2 = j := by
-  unfold decode3Axes; dsimp only
-  rw [Nat.add_assoc, Nat.add_assoc, decodeAxis_reconstruct da sa _, decodeAxis_reconstruct db sb _, decodeAxis_reconstruct dc sc j]
 
 private theorem orderedAxes_perm_elim {P : Prop} {dst : NeViewDstPort} {batchN outC h ni oc y : Nat}
     (hni : ni < batchN) (hoc : oc < outC) (hy : y < h)
@@ -347,7 +235,7 @@ private theorem neViewDstPort_coordOf_offset_dma {dst : NeViewDstPort} {batchN o
         2 * outW + (h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride := by
       have hC := Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_right dst.nStride (Nat.le_sub_one_of_lt hni))
         (Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_right dst.cStride (Nat.le_sub_one_of_lt hoc))
-          (Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_right dst.hStride (Nat.le_sub_one_of_lt hy)) (mul2_add1_lt hox)))
+          (Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_right dst.hStride (Nat.le_sub_one_of_lt hy)) (two_mul_add_one_lt hox)))
       rw [Nat.add_comm ((h - 1) * dst.hStride), Nat.add_comm ((outC - 1) * dst.cStride),
           Nat.add_comm ((batchN - 1) * dst.nStride)] at hC
       simpa only [Nat.add_assoc] using hC
@@ -361,51 +249,7 @@ private theorem neViewDstPort_coordOf_offset_dma {dst : NeViewDstPort} {batchN o
   generalize dst.orderedAxes batchN outC h = ax at hAx ⊢; rcases ax with ⟨da, sa, db, sb, dc, sc⟩
   intro va vb vc hva hvb hvc hUnpack hSum
   dsimp only at hAx ⊢; rw [hSum, decode3Axes_encode hAx hva hvb hvc (Nat.lt_of_lt_of_le (mul2_lt_mul2 hox) (alignUp64_ge _))]
-  simp only [hvc, hvb, hva, Nat.mul_mod_right, Nat.mul_div_right _ (by decide : 0 < 2), hox, and_self, ↓reduceIte, hUnpack]
-
-private theorem neViewDstPort_disjoint_outside_dma {dst : NeViewDstPort} {batchN outC h outW b : Nat}
-    (hDma : dst.isL2 = false) (hHSt : dst.hStride % 64 = 0) (hCSt : dst.cStride % 64 = 0) (hNSt : dst.nStride % 64 = 0)
-    (hDisj : b < dst.base ∨ dst.base + dst.extent batchN outC h outW ≤ b) :
-    dst.coordOf batchN outC h outW b = none ∧ dst.inWrittenRow batchN outC h outW b = false := by
-  by_cases hlt : b < dst.base
-  · simp only [NeViewDstPort.coordOf, NeViewDstPort.inWrittenRow, hlt, ↓reduceIte, and_self]
-  · have hge : dst.base + dst.extent batchN outC h outW ≤ b := hDisj.resolve_left hlt
-    have hExtEq : dst.extent batchN outC h outW =
-        alignUp (2 * outW) 64 + ((h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride) := by
-      unfold NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]
-      rw [Nat.add_assoc (2 * outW), Nat.add_assoc (2 * outW)]
-      exact alignUp_add_dvd _ _ 64 (add_mod_zero_of_both (add_mod_zero_of_both (mul_mod_zero_of_right hHSt) (mul_mod_zero_of_right hCSt)) (mul_mod_zero_of_right hNSt))
-    have hSumOrd : let (da, sa, db, sb, dc, sc) := dst.orderedAxes batchN outC h
-        (da - 1) * sa + (db - 1) * sb + (dc - 1) * sc =
-          (h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride := by
-      cases hOrd : dst.axisOrder <;> simp only [NeViewDstPort.orderedAxes, hOrd]
-      · rw [Nat.add_comm ((outC - 1) * dst.cStride)]
-      · rw [Nat.add_right_comm]
-      · rw [Nat.add_comm ((batchN - 1) * dst.nStride), Nat.add_right_comm]
-      · rw [Nat.add_right_comm, Nat.add_comm ((outC - 1) * dst.cStride)]
-      · rw [Nat.add_comm ((batchN - 1) * dst.nStride), Nat.add_right_comm, Nat.add_comm ((outC - 1) * dst.cStride)]
-    unfold NeViewDstPort.coordOf NeViewDstPort.inWrittenRow; simp only [hlt, hDma, Bool.false_eq_true, ↓reduceIte]
-    generalize dst.orderedAxes batchN outC h = ax at hSumOrd ⊢; rcases ax with ⟨da, sa, db, sb, dc, sc⟩
-    have hRec := decode3Axes_reconstruct da sa db sb dc sc (b - dst.base)
-    generalize decode3Axes da sa db sb dc sc (b - dst.base) = d at hRec ⊢; rcases d with ⟨vc, vb, va, xb⟩
-    dsimp only at hRec ⊢
-    have hNo : ¬(vc < dc ∧ vb < db ∧ va < da ∧ xb < alignUp (2 * outW) 64) := by
-      rintro ⟨hvc, hvb, hva, hxb⟩
-      have hA := Nat.add_le_add (Nat.add_le_add (Nat.mul_le_mul_right sc (Nat.le_sub_one_of_lt hvc))
-        (Nat.mul_le_mul_right sb (Nat.le_sub_one_of_lt hvb))) (Nat.mul_le_mul_right sa (Nat.le_sub_one_of_lt hva))
-      rw [Nat.add_comm ((dc - 1) * sc + (db - 1) * sb), Nat.add_comm ((dc - 1) * sc), ← Nat.add_assoc] at hA
-      have hLt : b - dst.base < dst.extent batchN outC h outW := by
-        rw [← hRec, hExtEq, ← hSumOrd, Nat.add_comm (alignUp (2 * outW) 64)]
-        exact Nat.add_lt_add_of_le_of_lt hA hxb
-      exact Nat.not_lt_of_ge (Nat.le_sub_of_add_le' hge) hLt
-    constructor
-    · split
-      · rename_i hc; rcases hc with ⟨h1, h2, h3, h4, h5⟩
-        exact absurd ⟨h1, h2, h3, Nat.lt_of_lt_of_le (by rw [← two_mul_div_two h4]; exact mul2_lt_mul2 h5) (alignUp64_ge _)⟩ hNo
-      · rfl
-    · cases hB : (decide (vc < dc) && decide (vb < db) && decide (va < da) && decide (xb < alignUp (2 * outW) 64)) with
-      | false => rfl
-      | true => simp only [Bool.and_eq_true, decide_eq_true_eq] at hB; exact absurd ⟨hB.1.1.1, hB.1.1.2, hB.1.2, hB.2⟩ hNo
+  simp only [hvc, hvb, hva, Nat.mul_mod_right, Nat.mul_div_right _ Nat.two_pos, hox, and_self, ↓reduceIte, hUnpack]
 
 private theorem read_writeNeViewDstRegion_same (buf : Surface UInt16) {dst : NeViewDstPort}
     {batchN outC h outW ni oc y ox : Nat} (hDma : dst.isL2 = false) (hBase : dst.base % 64 = 0)
@@ -419,21 +263,21 @@ private theorem read_writeNeViewDstRegion_same (buf : Surface UInt16) {dst : NeV
   rcases neViewDstPort_coordOf_offset_dma hDma hBase hHSt hCSt hNSt hAx hni hoc hy hox with ⟨hEv, hLt, hCo⟩
   have hExtEv : (dst.base + dst.extent batchN outC h outW) % 2 = 0 :=
     add_mod_zero_of_both (mod2_of_mod64 hBase) (mod2_of_mod64 (by unfold NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]; exact alignUp64_dvd _))
-  have hIdxLt := Nat.lt_of_lt_of_le (div2_lt_of_lt_even hEv hExtEv (Nat.lt_of_succ_lt hLt)) (Nat.le_max_right buf.size _)
+  have hIdxLt := Nat.lt_of_lt_of_le (div2_lt_of_lt_even hExtEv (Nat.lt_of_succ_lt hLt)) (Nat.le_max_right buf.size _)
   rw [Array.getD_eq_getD_getElem?]
   simp only [writeNeViewDstRegion, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, two_mul_div_two hEv, hCo]
 
 private theorem read_writeNeViewDstRegion_disjoint (buf : Surface UInt16) {dst : NeViewDstPort} {batchN outC h outW b : Nat}
-    (hDma : dst.isL2 = false) (hHSt : dst.hStride % 64 = 0) (hCSt : dst.cStride % 64 = 0) (hNSt : dst.nStride % 64 = 0)
+    (hDma : dst.isL2 = false) (hBase : dst.base % 64 = 0) (hNotL2 : dst.target ≠ .l2)
+    (hHSt : dst.hStride % 64 = 0) (hCSt : dst.cStride % 64 = 0) (hNSt : dst.nStride % 64 = 0)
+    (hAx : let (da, sa, db, sb, dc, sc) := dst.orderedAxes batchN outC h
+      neViewAxisOrderOk (alignUp (2 * outW) 64) da sa db sb dc sc = true)
     (hbEv : b % 2 = 0) (hDisj : b < dst.base ∨ dst.base + dst.extent batchN outC h outW ≤ b)
     (val : Nat → Nat → Nat → Nat → Option UInt16) :
-    (writeNeViewDstRegion buf dst batchN outC h outW (dst.extent batchN outC h outW) val).getD (b / 2) none = buf.getD (b / 2) none := by
-  rcases neViewDstPort_disjoint_outside_dma hDma hHSt hCSt hNSt hDisj with ⟨hCo, hRow⟩
-  rw [Array.getD_eq_getD_getElem?]
-  by_cases hlt : b / 2 < max buf.size ((dst.base + dst.extent batchN outC h outW) / 2)
-  · simp only [writeNeViewDstRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_some, two_mul_div_two hbEv, hCo, hRow, Bool.false_eq_true, ↓reduceIte]
-  · simp only [writeNeViewDstRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_none]
-    rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_of_not_lt hlt))]; rfl
+    (writeNeViewDstRegion buf dst batchN outC h outW (dst.extent batchN outC h outW) val).getD (b / 2) none = buf.getD (b / 2) none :=
+  writeNeViewDstRegion_getD_outside buf
+    ⟨hBase, by simp only [hDma, Bool.false_eq_true, ↓reduceIte]; exact ⟨hNotL2, hHSt, hCSt, hNSt, hAx⟩⟩
+    (by rwa [two_mul_div_two hbEv]) val
 
 private theorem canonChw_inWrittenRow_false_imp_disjoint {base : Nat} {d : TensorDims} {b : Nat}
     (hdPos : 0 < d.c ∧ 0 < d.h ∧ 0 < d.w)
@@ -510,7 +354,7 @@ private theorem writeNeViewBuf_step_canonChw
       rcases hDisj with h1 | h2
       · exact Or.inr (Nat.le_trans h1 hbLo)
       · exact Or.inl (Nat.lt_of_lt_of_le (Nat.lt_of_succ_lt hbHi) h2)
-    rw [read_writeNeViewDstRegion_disjoint buf hDma hHSt hCSt hNSt hbEv hDisjB val]; exact hLiveElem ch r col
+    rw [read_writeNeViewDstRegion_disjoint buf hDma hBase hNotL2 hHSt hCSt hNSt hAx hbEv hDisjB val]; exact hLiveElem ch r col
   rcases hOuts with ⟨y0, hy0⟩
   refine ⟨hDstV, ?_⟩
   cases ht : dst.target with
@@ -526,7 +370,7 @@ private theorem writeNeViewBuf_step_canonChw
         rw [hy0] at hy1; simp only [st', Array.mk.injEq, List.cons.injEq, Prod.mk.injEq] at hy1 hy2
         rw [← hy1.1.2, ← hy2.1.2]
         have hDisj0 := canonChw_inWrittenRow_false_imp_disjoint hOutPos hRowF; rw [← hExtEq] at hDisj0
-        exact read_writeNeViewDstRegion_disjoint y0 hDma hHSt hCSt hNSt hbEv hDisj0 val⟩,
+        exact read_writeNeViewDstRegion_disjoint y0 hDma hBase hNotL2 hHSt hCSt hNSt hAx hbEv hDisj0 val⟩,
       fun liveReg liveD liveT hLiveV ⟨buf, hRead, hElem⟩ hDisj => ?_⟩
     cases hlt : liveReg.target with
     | inputSurf _ _ | l2 | scratch _ => exact ⟨buf, by simpa only [ProgState.readBuf, hlt, st'] using hRead, hElem⟩

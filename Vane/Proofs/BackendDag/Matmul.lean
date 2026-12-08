@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
+import Vane.Proofs.MachinePortHelpers
 import Vane.Proofs.ProofHelpers
 
 public section
@@ -20,7 +21,8 @@ against `Vane.Spec.Machine.stepNeMatmul`:
 namespace Vane.Proofs
 
 open Vane.Binary Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify Vane.Pe Vane.IR
-open Vane.Proofs.ProofHelpers Vane.Backend.ValidatePe Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
+open Vane.Proofs.MachinePortHelpers Vane.Proofs.ProofHelpers
+open Vane.Backend.ValidatePe Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
 
 -- ============================================================================
 -- 1. `evalNeMatmulCell` Normalization, Congruence & Arithmetic/Monad Helpers
@@ -34,31 +36,14 @@ theorem neNorm_evalNeMatmulCell (k : Nat) (scaleBits : UInt16)
 private theorem evalNeMatmulCell_congr {k : Nat} {scaleBits : UInt16}
     {readA1 readA2 readB1 readB2 : Nat → UInt16}
     (hA : ∀ ki < k, readA1 ki = readA2 ki) (hB : ∀ ki < k, readB1 ki = readB2 ki) :
-    evalNeMatmulCell k scaleBits readA1 readB1 = evalNeMatmulCell k scaleBits readA2 readB2 := by
-  unfold evalNeMatmulCell
-  rw [list_foldl_congr fun _ ki hki => by
-    have hlt := List.mem_range.mp hki; rw [hA ki hlt, hB ki hlt]]
+    evalNeMatmulCell k scaleBits readA1 readB1 = evalNeMatmulCell k scaleBits readA2 readB2 :=
+  evalNeMatmulCell_read_congr hA hB
 
-private theorem mod_eq_zero_of_dvd_mod {x d k : Nat} (hk : d % k = 0) (hx : x % d = 0) :
-    x % k = 0 := by
-  have hdm := Nat.div_add_mod x d; rw [hx, Nat.add_zero] at hdm
-  rw [← hdm, Nat.mul_comm]; exact mul_mod_zero_of_right hk
-
-private theorem two_mul_div_two {x : Nat} (h : x % 2 = 0) : 2 * (x / 2) = x := by
-  have hdm := Nat.div_add_mod x 2; rwa [h, Nat.add_zero] at hdm
-
-private theorem two_mul_add_one_lt {x n m : Nat} (hx : x < n) (hm : 2 * n ≤ m) : 2 * x + 1 < m :=
-  Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_trans (Nat.mul_le_mul_left 2 hx) hm)
-
-private theorem lt_two_mul_of_div2_lt {xb n : Nat} (h : xb / 2 < n) : xb < 2 * n := by
-  rw [← Nat.div_add_mod xb 2, Nat.mul_comm 2 (xb / 2), Nat.mul_comm 2 n]
-  exact mul_add_lt_mul h (Nat.mod_lt xb Nat.two_pos)
+private theorem two_mul_add_one_lt_of_le {x n m : Nat} (hx : x < n) (hm : 2 * n ≤ m) : 2 * x + 1 < m :=
+  Nat.lt_of_lt_of_le (two_mul_add_one_lt hx) hm
 
 private theorem div_lt_of_lt_mul_comm {x a b : Nat} (h : x < a * b) : x / b < a :=
   Nat.div_lt_of_lt_mul (Nat.mul_comm a b ▸ h)
-
-private theorem div_mul_add_mod (x b : Nat) : x / b * b + x % b = x :=
-  Nat.mul_comm b (x / b) ▸ Nat.div_add_mod x b
 
 private theorem chw_flat_offset (base bi m mi row x : Nat) :
     base + (bi * m + mi) * row + x = base + bi * (m * row) + mi * row + x := by
@@ -71,21 +56,13 @@ private theorem chw_row_shift_offset (base m0 bi totalM mi row x : Nat) :
     Nat.add_left_comm (bi * (totalM * row)) (m0 * row)]
   simp only [Nat.add_assoc]
 
-private theorem alignUp64_add_mul64 (a m : Nat) (hm : m % 64 = 0) :
-    alignUp (a + m) 64 = alignUp a 64 + m := by
-  have hmod : (a + m) % 64 = a % 64 := by rw [Nat.add_mod, hm, Nat.add_zero, Nat.mod_mod]
-  unfold alignUp
-  simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, hmod]
-  split
-  · rfl
-  · exact Nat.add_right_comm a m (64 - a % 64)
-
 private theorem canonChw_h1_extent {base c w : Nat} (hc : 0 < c) :
     (MemPort.mk .chw base (alignUp (2 * w) 64) (alignUp (2 * w) 64)).extent c 1 w =
       c * alignUp (2 * w) 64 := by
   unfold MemPort.extent; dsimp only
   simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero]
-  rw [alignUp64_add_mul64 _ _ (mul_mod_zero_of_right (alignUp64_dvd _)), add_pred_mul hc]
+  rw [Nat.add_comm (2 * w), alignUp64_add_left (mul_mod_zero_of_right (alignUp64_dvd _)),
+    Nat.add_comm, add_pred_mul hc]
 
 private theorem except_ok_bind {ε α β : Type} {x : Except ε α} {a : α} {f : α → Except ε β}
     (hx : x = .ok a) : (x >>= f) = f a := by
@@ -100,20 +77,6 @@ private theorem bind_reqNone_ok {α β : Type} {o : Option α} {msg : α → Str
     {k : Unit → Except String β} {r : β}
     (h : (requireNone o msg >>= k) = .ok r) : o = none ∧ k () = .ok r := by
   obtain ⟨_, ho, hr⟩ := except_bind_ok h; exact ⟨requireNone_ok_dag ho, hr⟩
-
-private theorem ex_ite_bool_val_mem {α β : Type} {c : Bool} {e : String} {v : α}
-    {k : α → Except String β} {r : β} {P : α → Prop}
-    (h : (if c = true then (Except.error e >>= k) else (pure v >>= k)) = .ok r)
-    (hp : c = false → P v) : ∃ x, P x ∧ k x = .ok r := by
-  cases c with | true => cases h | false => exact ⟨v, hp rfl, h⟩
-
-private theorem ex_ite_prop_val_mem {α β : Type} {p : Prop} [Decidable p] {e : String} {v : α}
-    {k : α → Except String β} {r : β} {P : α → Prop}
-    (h : (if p then (Except.error e >>= k) else (pure v >>= k)) = .ok r)
-    (hp : ¬p → P v) : ∃ x, P x ∧ k x = .ok r := by
-  by_cases h' : p
-  · simp only [h', ↓reduceIte] at h; cases h
-  · simp only [h', ↓reduceIte] at h; exact ⟨v, hp h', h⟩
 
 private theorem ex_ite_1_3_ok {β : Type} {c : Bool}
     {a b1 b2 b3 : Except String Unit} {k : Unit → Except String β} {r : β}
@@ -140,133 +103,20 @@ def NeMatmulDstPortValid (dst : NeMatmulDstPort) (_b m n : Nat) : Prop :=
     alignUp (2 * n) 64 ≤ dst.mStride ∧ dst.mStride % 64 = 0 ∧
     m * dst.mStride ≤ dst.nStride ∧ dst.nStride % 64 = 0
 
-private theorem ex_ite2_err_elim {α : Type} {c1 c2 : Bool} {t1 t2 : Except String α} {e : String} {r : α}
-    (h : (if c1 = true then t1 else if c2 = true then t2 else Except.error e) = .ok r) :
-    (c1 = true ∧ t1 = .ok r) ∨ (c1 = false ∧ c2 = true ∧ t2 = .ok r) := by
-  cases c1 with
-  | true => exact Or.inl ⟨rfl, h⟩
-  | false => cases c2 with | true => exact Or.inr ⟨rfl, rfl, h⟩ | false => cases h
-
 private theorem decodeNeMatmulDstPort_valid {info : HwxInfo} {ws : Array DecodedWrite}
     {b m n : Nat} {dst : NeMatmulDstPort}
     (hOk : decodeNeMatmulDstPort info ws b m n = .ok dst) :
-    NeMatmulDstPortValid dst b m n := by
-  unfold decodeNeMatmulDstPort at hOk
-  obtain ⟨_, mode, _, _, _, _, hOk⟩ := except_bind_3 hOk
-  obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-  rcases ex_ite2_err_elim hOk with ⟨_, hOk⟩ | ⟨_, _, hOk⟩
-  · obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-    obtain ⟨wBase, _, hOk⟩ := except_bind_ok hOk
-    obtain ⟨hBaseModB, hOk⟩ := except_ite_throw_ok hOk
-    have hOk := by
-      dsimp only at hOk; split at hOk
-      · exact (except_ite_throw_ok hOk).2
-      · exact (except_ite_prop_throw_ok hOk).2
-    have hOk := by
-      split at hOk
-      · exact (except_ite_throw_ok hOk).2
-      · exact hOk
-    obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
-    obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-    cases hOk
-    exact ⟨bne_eq_false_iff_eq.mp hBaseModB, (fun _ _ h => by cases h), rfl, rfl, rfl⟩
-  · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-    obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-    dsimp only at hOk
-    split at hOk; case h_2 => cases hOk
-    split at hOk; case h_2 => cases hOk
-    split at hOk; case h_2 => cases hOk
-    obtain ⟨_, hBaseModB, hOk⟩ := except_ite_throw_2 hOk
-    have hBaseMod := bne_eq_false_iff_eq.mp hBaseModB
-    have hOk := by
-      split at hOk
-      · exact (except_ite_throw_ok hOk).2
-      · exact hOk
-    have hPl := by
-      split at hOk
-      · exact ex_ite_bool_val_mem (P := fun ps => alignUp (2 * n) 64 ≤ ps ∧ ps % 64 = 0) hOk fun hc => by
-          simpa only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq, Nat.not_lt] using hc
-      · exact ex_ite_prop_val_mem (P := fun ps => alignUp (2 * n) 64 ≤ ps ∧ ps % 64 = 0) hOk
-          fun _ => ⟨Nat.le_refl _, alignUp64_dvd _⟩
-    rcases hPl with ⟨outPlaneSt, ⟨hPlGe, hPl64⟩, hOk⟩
-    have hN := by
-      split at hOk
-      · exact ex_ite_bool_val_mem (P := fun ns => m * outPlaneSt ≤ ns ∧ ns % 64 = 0) hOk fun hc => by
-          simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq, Nat.not_lt] at hc
-          exact ⟨hc.1, mod_eq_zero_of_dvd_mod (alignUp64_dvd _) hc.2⟩
-      · exact ex_ite_prop_val_mem (P := fun ns => m * outPlaneSt ≤ ns ∧ ns % 64 = 0) hOk
-          fun _ => ⟨Nat.le_refl _, mul_mod_zero_of_right hPl64⟩
-    rcases hN with ⟨outNSt, ⟨hNGe, hN64⟩, hOk⟩
-    obtain ⟨bt, _, hOk⟩ := except_bind_ok hOk
-    cases bt with
-    | surface _ =>
-      obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
-      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-      cases hOk
-      exact ⟨hBaseMod, (fun _ _ h => by cases h), (fun h => by cases h), hPlGe, hPl64, hNGe, hN64⟩
-    | scratch _ =>
-      obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-      cases hOk
-      exact ⟨hBaseMod, (fun _ _ h => by cases h), (fun h => by cases h), hPlGe, hPl64, hNGe, hN64⟩
-    | kernel _ => cases hOk
-    | configZero => cases hOk
+    NeMatmulDstPortValid dst b m n :=
+  let ⟨⟨hB, hM⟩, hNI⟩ := decodeNeMatmulDstPort_props hOk
+  ⟨hB, hNI, hM⟩
 
 private theorem decodeNeMatmulSrcPort_l2 {info : HwxInfo} {ws : Array DecodedWrite}
     {b k n : Nat} {src : NeMatmulSrcPort}
     (hOk : decodeNeMatmulSrcPort info ws b k n = .ok src) (hL2 : src.isL2 = true) :
     src.target = .l2 ∧ src.nStride = k * src.kStride := by
-  unfold decodeNeMatmulSrcPort at hOk
-  obtain ⟨_, mode, _, _, _, _, hOk⟩ := except_bind_3 hOk
-  obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-  rcases ex_ite2_err_elim hOk with ⟨_, hOk⟩ | ⟨_, _, hOk⟩
-  · obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-    obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-    have hOk := by
-      dsimp only at hOk; split at hOk
-      · exact (except_ite_throw_ok hOk).2
-      · exact (except_ite_prop_throw_ok hOk).2
-    have hOk := by
-      split at hOk
-      · exact (except_ite_throw_ok hOk).2
-      · exact hOk
-    obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
-    obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-    cases hOk; exact ⟨rfl, rfl⟩
-  · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-    obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-    dsimp only at hOk
-    split at hOk; case h_2 => cases hOk
-    split at hOk; case h_2 => cases hOk
-    split at hOk; case h_2 => cases hOk
-    obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
-    have hOk := by
-      split at hOk
-      · exact (except_ite_throw_ok hOk).2
-      · exact hOk
-    have hPl := by
-      split at hOk
-      · exact ex_ite_bool_val_mem (P := fun _ => True) hOk fun _ => trivial
-      · exact ex_ite_prop_val_mem (P := fun _ => True) hOk fun _ => trivial
-    rcases hPl with ⟨_, _, hOk⟩
-    have hN := by
-      split at hOk
-      · exact ex_ite_bool_val_mem (P := fun _ => True) hOk fun _ => trivial
-      · exact ex_ite_prop_val_mem (P := fun _ => True) hOk fun _ => trivial
-    rcases hN with ⟨_, _, hOk⟩
-    obtain ⟨bt, _, hOk⟩ := except_bind_ok hOk
-    cases bt with
-    | surface _ =>
-      obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
-      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-      cases hOk; cases hL2
-    | scratch _ =>
-      obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
-      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
-      cases hOk; cases hL2
-    | kernel _ => cases hOk
-    | configZero => cases hOk
+  have ⟨⟨_, hMode⟩, _⟩ := decodeNeMatmulSrcPort_props hOk
+  simp only [hL2, ↓reduceIte] at hMode
+  exact ⟨hMode.1, hMode.2.2⟩
 
 private theorem neMatmulDstPort_even_and_bounds {dst : NeMatmulDstPort} {b m n bi mi ni : Nat}
     (hV : NeMatmulDstPortValid dst b m n)
@@ -276,7 +126,7 @@ private theorem neMatmulDstPort_even_and_bounds {dst : NeMatmulDstPort} {b m n b
     dst.offset bi mi ni + 1 < dst.base + dst.extent b m n ∧
     dst.coordOf b m n (dst.offset bi mi ni) = some (bi, mi, ni) := by
   rcases hV with ⟨hBase64, _, hMode⟩
-  have hBase2 : dst.base % 2 = 0 := mod_eq_zero_of_dvd_mod rfl hBase64
+  have hBase2 : dst.base % 2 = 0 := mod2_of_mod64 hBase64
   have ⟨hm2, hn2, hmGe, hnGe, hExt2, hOffLt⟩ : dst.mStride % 2 = 0 ∧ dst.nStride % 2 = 0 ∧
       2 * n ≤ dst.mStride ∧ m * dst.mStride ≤ dst.nStride ∧
       dst.extent b m n % 2 = 0 ∧
@@ -287,28 +137,28 @@ private theorem neMatmulDstPort_even_and_bounds {dst : NeMatmulDstPort} {b m n b
       rcases hMode with ⟨_, hmSt, hnSt⟩
       have hm2 : dst.mStride % 2 = 0 := hmSt ▸ Nat.mul_mod_right 2 _
       have hmGe : 2 * n ≤ dst.mStride := hmSt ▸ Nat.mul_le_mul_left 2 (alignUp8_ge_dag n)
-      have h2 := mul_add_lt_mul hbi (mul_add_lt_mul hmi (two_mul_add_one_lt hni hmGe))
+      have h2 := mul_add_lt_mul hbi (mul_add_lt_mul hmi (two_mul_add_one_lt_of_le hni hmGe))
       refine ⟨hm2, hnSt ▸ mul_mod_zero_of_right hm2, hmGe, hnSt ▸ Nat.le_refl _,
-        by unfold NeMatmulDstPort.extent; simp only [hL2, ↓reduceIte]; exact mod_eq_zero_of_dvd_mod rfl (alignUp64_dvd _),
+        by unfold NeMatmulDstPort.extent; simp only [hL2, ↓reduceIte]; exact mod2_of_mod64 (alignUp64_dvd _),
         by unfold NeMatmulDstPort.extent; simp only [hL2, ↓reduceIte]
            rw [hnSt, ← hmSt, Nat.add_assoc, Nat.add_assoc]; exact Nat.lt_of_lt_of_le h2 (alignUp64_ge _)⟩
     | false =>
       simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hMode
       rcases hMode with ⟨_, hmGe64, hm64, hnGe, hn64⟩
-      have hm2 : dst.mStride % 2 = 0 := mod_eq_zero_of_dvd_mod rfl hm64
-      have hn2 : dst.nStride % 2 = 0 := mod_eq_zero_of_dvd_mod rfl hn64
+      have hm2 : dst.mStride % 2 = 0 := mod2_of_mod64 hm64
+      have hn2 : dst.nStride % 2 = 0 := mod2_of_mod64 hn64
       refine ⟨hm2, hn2, Nat.le_trans (alignUp64_ge _) hmGe64, hnGe,
         by unfold NeMatmulDstPort.extent; simp only [hL2, Bool.false_eq_true, ↓reduceIte]
            exact add_mod_zero_of_both
              (add_mod_zero_of_both (mul_mod_zero_of_right hn2) (mul_mod_zero_of_right hm2))
-             (mod_eq_zero_of_dvd_mod rfl (alignUp64_dvd _)),
+             (mod2_of_mod64 (alignUp64_dvd _)),
         by unfold NeMatmulDstPort.extent; simp only [hL2, Bool.false_eq_true, ↓reduceIte]
            rw [Nat.add_assoc]
            exact Nat.add_lt_add_of_le_of_lt
              (Nat.add_le_add (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hbi))
                (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hmi)))
-             (two_mul_add_one_lt hni (alignUp64_ge _))⟩
-  have h2niLt : 2 * ni < dst.mStride := Nat.lt_of_succ_lt (two_mul_add_one_lt hni hmGe)
+             (two_mul_add_one_lt_of_le hni (alignUp64_ge _))⟩
+  have h2niLt : 2 * ni < dst.mStride := Nat.lt_of_succ_lt (two_mul_add_one_lt_of_le hni hmGe)
   have hRem1Lt : mi * dst.mStride + 2 * ni < dst.nStride :=
     Nat.lt_of_lt_of_le (mul_add_lt_mul hmi h2niLt) hnGe
   refine ⟨by unfold NeMatmulDstPort.offset
@@ -347,45 +197,6 @@ private theorem neMatmulDstPort_dma_outside_of_not_in_row {dst : NeMatmulDstPort
       · exact Or.inl (Or.inr h2)
     · exact Or.inl (Or.inl h1)
 
-private theorem neMatmulDstPort_disjoint_outside {dst : NeMatmulDstPort} {b m n byteOff : Nat}
-    (hV : NeMatmulDstPortValid dst b m n)
-    (hDisj : byteOff < dst.base ∨ dst.base + dst.extent b m n ≤ byteOff) :
-    dst.coordOf b m n byteOff = none ∧ dst.inWrittenRow b m n byteOff = false := by
-  by_cases hlt : byteOff < dst.base
-  · simp [NeMatmulDstPort.coordOf, NeMatmulDstPort.inWrittenRow, hlt]
-  · have hge : dst.base + dst.extent b m n ≤ byteOff := hDisj.resolve_left hlt
-    have hExtLe : dst.extent b m n ≤ byteOff - dst.base := Nat.le_sub_of_add_le' hge
-    rcases hV with ⟨_, _, hMode⟩
-    have hj := div_mul_add_mod (byteOff - dst.base) dst.nStride
-    have hrem := div_mul_add_mod ((byteOff - dst.base) % dst.nStride) dst.mStride
-    cases hL2 : dst.isL2 with
-    | true =>
-      simp only [hL2, ↓reduceIte] at hMode; rcases hMode with ⟨_, hmSt, hnSt⟩
-      refine ⟨?_, by unfold NeMatmulDstPort.inWrittenRow
-                     simp only [hlt, hL2, ↓reduceIte, decide_eq_false_iff_not]; exact Nat.not_lt.mpr hge⟩
-      unfold NeMatmulDstPort.coordOf; simp only [hlt, ↓reduceIte]
-      split
-      · rename_i hc; rcases hc with ⟨hbi, hmi, _, hni⟩
-        have hxb : (byteOff - dst.base) % dst.nStride % dst.mStride < dst.mStride :=
-          Nat.lt_of_lt_of_le (lt_two_mul_of_div2_lt hni) (hmSt ▸ Nat.mul_le_mul_left 2 (alignUp8_ge_dag n))
-        have h1 : (byteOff - dst.base) % dst.nStride < dst.nStride := by
-          have := mul_add_lt_mul hmi hxb; rwa [hrem, ← hnSt] at this
-        have h2 : byteOff - dst.base < b * dst.nStride := by rw [← hj]; exact mul_add_lt_mul hbi h1
-        unfold NeMatmulDstPort.extent at hExtLe; simp only [hL2, ↓reduceIte] at hExtLe
-        rw [hnSt, hmSt] at h2
-        exact absurd (Nat.lt_of_le_of_lt (Nat.le_trans (alignUp64_ge _) hExtLe) h2) (Nat.lt_irrefl _)
-      · rfl
-    | false =>
-      refine neMatmulDstPort_dma_outside_of_not_in_row hL2 hlt ?_
-      rintro ⟨hbi, hmi, hxb⟩
-      unfold NeMatmulDstPort.extent at hExtLe; simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hExtLe
-      have hltJ : byteOff - dst.base < (b - 1) * dst.nStride + (m - 1) * dst.mStride + alignUp (2 * n) 64 := by
-        rw [← hj, ← hrem, ← Nat.add_assoc]
-        exact Nat.add_lt_add_of_le_of_lt
-          (Nat.add_le_add (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hbi))
-            (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hmi))) hxb
-      exact Nat.lt_irrefl _ (Nat.lt_of_le_of_lt hExtLe hltJ)
-
 private theorem read_writeNeMatmulDstRegion_same (buf : Surface UInt16) {dst : NeMatmulDstPort}
     {b m n bi mi ni : Nat} (hV : NeMatmulDstPortValid dst b m n)
     (hbi : bi < b) (hmi : mi < m) (hni : ni < n) (val : Nat → Nat → Nat → Option UInt16) :
@@ -393,9 +204,7 @@ private theorem read_writeNeMatmulDstRegion_same (buf : Surface UInt16) {dst : N
       val bi mi ni := by
   have ⟨hEv, hExtEv, hLt, hCo⟩ := neMatmulDstPort_even_and_bounds hV hbi hmi hni
   have hIdxLt : dst.offset bi mi ni / 2 < max buf.size ((dst.base + dst.extent b m n) / 2) :=
-    Nat.lt_of_lt_of_le
-      (Nat.div_lt_of_lt_mul (by rw [two_mul_div_two hExtEv]; exact Nat.lt_of_succ_lt hLt))
-      (Nat.le_max_right _ _)
+    Nat.lt_of_lt_of_le (div2_lt_of_lt_even hExtEv (Nat.lt_of_succ_lt hLt)) (Nat.le_max_right _ _)
   rw [Array.getD_eq_getD_getElem?]
   simp only [writeNeMatmulDstRegion, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some,
     two_mul_div_two hEv, hCo]
@@ -405,14 +214,9 @@ private theorem read_writeNeMatmulDstRegion_outside_cell (buf : Surface UInt16)
     (hCo : dst.coordOf b m n byteOff = none) (hRow : dst.inWrittenRow b m n byteOff = false)
     (val : Nat → Nat → Nat → Option UInt16) :
     (writeNeMatmulDstRegion buf dst b m n (dst.extent b m n) val).getD (byteOff / 2) none =
-      buf.getD (byteOff / 2) none := by
-  rw [Array.getD_eq_getD_getElem?]
-  by_cases hlt : byteOff / 2 < max buf.size ((dst.base + dst.extent b m n) / 2)
-  · simp only [writeNeMatmulDstRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_some,
-      two_mul_div_two hbEv, hCo, hRow, Bool.false_eq_true, ↓reduceIte]
-  · simp only [writeNeMatmulDstRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_none]
-    rw [Array.getD_eq_getD_getElem?,
-      Array.getElem?_eq_none (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_of_not_lt hlt))]; rfl
+      buf.getD (byteOff / 2) none :=
+  ofFn_getD_outside buf _ (byteOff / 2) _ fun _ => by
+    simp only [two_mul_div_two hbEv, hCo, hRow, Bool.false_eq_true, ↓reduceIte]
 
 private theorem read_writeNeMatmulDstRegion_disjoint (buf : Surface UInt16)
     {dst : NeMatmulDstPort} {b m n byteOff : Nat}
@@ -421,8 +225,12 @@ private theorem read_writeNeMatmulDstRegion_disjoint (buf : Surface UInt16)
     (val : Nat → Nat → Nat → Option UInt16) :
     (writeNeMatmulDstRegion buf dst b m n (dst.extent b m n) val).getD (byteOff / 2) none =
       buf.getD (byteOff / 2) none :=
-  let ⟨hCo, hRow⟩ := neMatmulDstPort_disjoint_outside hV hDisj
-  read_writeNeMatmulDstRegion_outside_cell buf hbEv hCo hRow val
+  have hStr : neMatmulDstStridesOk dst b m n := ⟨hV.1, hV.2.2⟩
+  writeNeMatmulDstRegion_getD_outside buf hStr (fun hT => by
+    have ⟨h1, h2⟩ := neMatmulDst_touches_in_extent hStr hT
+    rw [two_mul_div_two hbEv] at h1 h2
+    exact hDisj.elim (Nat.not_lt.mpr h1)
+      (Nat.not_le.mpr (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right Nat.two_pos) h2))) val
 
 /-- Key inter-slice preservation lemma: a DMA matmul slice writing rows `[m0, m0 + m)` of every
     head into `parentBase` preserves any earlier row `row' < m0` of ANY head `bi' < heads`,
@@ -439,7 +247,7 @@ private theorem neMatmulDstPort_disjoint_earlier_row {dst : NeMatmulDstPort}
     dst.coordOf heads m n byteOff = none ∧ dst.inWrittenRow heads m n byteOff = false := by
   intro rowBN byteOff
   have hRowGe : 2 * n ≤ rowBN := alignUp64_ge _
-  have h2colLt : 2 * col' < rowBN := Nat.lt_of_succ_lt (two_mul_add_one_lt hcol' hRowGe)
+  have h2colLt : 2 * col' < rowBN := Nat.lt_of_succ_lt (two_mul_add_one_lt_of_le hcol' hRowGe)
   by_cases hbi0 : bi' = 0
   · have hlt : byteOff < dst.base := by
       dsimp only [byteOff, rowBN]; rw [hbi0, Nat.zero_mul, Nat.zero_add, hBase, Nat.add_assoc]
@@ -1297,8 +1105,8 @@ private theorem neMatmul_dmaSlice_step
       rwa [Nat.add_mod, mul_mod_zero_of_right (alignUp64_dvd _), Nat.add_zero, Nat.mod_mod] at h1
     have hbEv : (parentBase + (bi.val * totalM + row) * rowBN + 2 * ni.val) % 2 = 0 :=
       add_mod_zero_of_both
-        (add_mod_zero_of_both (mod_eq_zero_of_dvd_mod rfl hBase64)
-          (mul_mod_zero_of_right (mod_eq_zero_of_dvd_mod rfl (alignUp64_dvd _))))
+        (add_mod_zero_of_both (mod2_of_mod64 hBase64)
+          (mul_mod_zero_of_right (mod2_of_mod64 (alignUp64_dvd _))))
         (Nat.mul_mod_right 2 _)
     have hOffEq : parentPort.offset (bi.val * totalM + row) 0 ni.val =
         parentBase + (bi.val * totalM + row) * rowBN + 2 * ni.val := by simp [parentPort, MemPort.offset]

@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
+import Vane.Proofs.MachinePortHelpers
 
 public section
 
@@ -31,6 +32,7 @@ open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Spec
 open Vane.Spec.Machine
+open Vane.Proofs.MachinePortHelpers
 
 private theorem pePoolKind_eq_of_beq {a b : PePoolKind} (h : (a == b) = true) : a = b := by
   cases a with
@@ -64,17 +66,6 @@ private theorem poolBound_iff {dim k s pad outLen o kk : Nat}
   · rw [Nat.min_eq_left hmin]
   · rw [Nat.min_eq_right (by omega)]; omega
 
-private theorem pePoolSumAxis_congr (k : Nat) {f g : Nat → F16Exact}
-    (h : ∀ i < k, f i = g i) : pePoolSumAxis k f = pePoolSumAxis k g := by
-  unfold pePoolSumAxis
-  split
-  · exact h 0 (by omega)
-  · rw [h 0 (by omega), h 1 (by omega)]
-  · rw [h 0 (by omega), h 1 (by omega), h 2 (by omega)]
-  · rw [h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega)]
-  · rw [h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega), h 4 (by omega)]
-  · rfl
-
 theorem evalPePoolPixel_congr
     {hin1 win1 hin2 win2 kh kw sy sx pt pl : Nat} {kind : PePoolKind}
     {readIn1 readIn2 : Nat → Nat → Nat → UInt16} {ch oy ox : Nat}
@@ -86,107 +77,8 @@ theorem evalPePoolPixel_congr
       (0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧ ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)))
     (hRead : ∀ y < hin1, ∀ x < win1, readIn1 ch y x = readIn2 ch y x) :
     evalPePoolPixel hin1 win1 kh kw sy sx pt pl kind readIn1 ch oy ox =
-    evalPePoolPixel hin2 win2 kh kw sy sx pt pl kind readIn2 ch oy ox := by
-  unfold evalPePoolPixel
-  cases kind with
-  | max =>
-    dsimp only
-    congr 1
-    apply list_foldl_congr
-    intro accY ky hky
-    rw [List.mem_range] at hky
-    have hby := hBoundY ky hky
-    by_cases h1 : 0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-        ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin1 : Int)
-    · have h2 := hby.mp h1
-      simp only [h1.1, h1.2, h2.2, and_self, ↓reduceIte]
-      apply list_foldl_congr
-      intro accX kx hkx
-      rw [List.mem_range] at hkx
-      have hbx := hBoundX kx hkx
-      by_cases hx1 : 0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-          ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win1 : Int)
-      · have hx2 := hbx.mp hx1
-        simp only [hx1.1, hx1.2, hx2.2, and_self, ↓reduceIte]
-        rw [hRead _ (by omega) _ (by omega)]
-      · have hx2 : ¬(0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-            ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)) := fun h => hx1 (hbx.mpr h)
-        simp only [hx1, hx2, ↓reduceIte]
-    · have h2 : ¬(0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-          ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin2 : Int)) := fun h => h1 (hby.mpr h)
-      simp only [h1, h2, ↓reduceIte]
-  | avg excl =>
-    dsimp only
-    have hSumEq : pePoolSumAxis kh (fun ky =>
-        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
-        if 0 ≤ iyInt ∧ iyInt < (hin1 : Int) then
-          pePoolSumAxis kw fun kx =>
-            let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
-            if 0 ≤ ixInt ∧ ixInt < (win1 : Int) then F16Exact.ofBits (readIn1 ch iyInt.toNat ixInt.toNat)
-            else ⟨false, 0, 0⟩
-        else ⟨false, 0, 0⟩) =
-      pePoolSumAxis kh (fun ky =>
-        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
-        if 0 ≤ iyInt ∧ iyInt < (hin2 : Int) then
-          pePoolSumAxis kw fun kx =>
-            let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
-            if 0 ≤ ixInt ∧ ixInt < (win2 : Int) then F16Exact.ofBits (readIn2 ch iyInt.toNat ixInt.toNat)
-            else ⟨false, 0, 0⟩
-        else ⟨false, 0, 0⟩) := by
-      apply pePoolSumAxis_congr
-      intro ky hky
-      have hby := hBoundY ky hky
-      by_cases h1 : 0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-          ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin1 : Int)
-      · have h2 := hby.mp h1
-        simp only [h1.1, h1.2, h2.2, and_self, ↓reduceIte]
-        apply pePoolSumAxis_congr
-        intro kx hkx
-        have hbx := hBoundX kx hkx
-        by_cases hx1 : 0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-            ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win1 : Int)
-        · have hx2 := hbx.mp hx1
-          simp only [hx1.1, hx1.2, hx2.2, and_self, ↓reduceIte]
-          rw [hRead _ (by omega) _ (by omega)]
-        · have hx2 : ¬(0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-              ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)) := fun h => hx1 (hbx.mpr h)
-          simp only [hx1, hx2, ↓reduceIte]
-      · have h2 : ¬(0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-            ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin2 : Int)) := fun h => h1 (hby.mpr h)
-        simp only [h1, h2, ↓reduceIte]
-    have hCntY : (List.range kh).foldl (fun c ky =>
-        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
-        if 0 ≤ iyInt ∧ iyInt < (hin1 : Int) then c + 1 else c) 0 =
-      (List.range kh).foldl (fun c ky =>
-        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
-        if 0 ≤ iyInt ∧ iyInt < (hin2 : Int) then c + 1 else c) 0 := by
-      apply list_foldl_congr
-      intro c ky hky
-      rw [List.mem_range] at hky
-      have hby := hBoundY ky hky
-      by_cases h1 : 0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-          ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin1 : Int)
-      · have h2 := hby.mp h1; simp only [h1.1, h1.2, h2.2, and_self, ↓reduceIte]
-      · have h2 : ¬(0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-            ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin2 : Int)) := fun h => h1 (hby.mpr h)
-        simp only [h1, h2, ↓reduceIte]
-    have hCntX : (List.range kw).foldl (fun c kx =>
-        let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
-        if 0 ≤ ixInt ∧ ixInt < (win1 : Int) then c + 1 else c) 0 =
-      (List.range kw).foldl (fun c kx =>
-        let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
-        if 0 ≤ ixInt ∧ ixInt < (win2 : Int) then c + 1 else c) 0 := by
-      apply list_foldl_congr
-      intro c kx hkx
-      rw [List.mem_range] at hkx
-      have hbx := hBoundX kx hkx
-      by_cases hx1 : 0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-          ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win1 : Int)
-      · have hx2 := hbx.mp hx1; simp only [hx1.1, hx1.2, hx2.2, and_self, ↓reduceIte]
-      · have hx2 : ¬(0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-            ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)) := fun h => hx1 (hbx.mpr h)
-        simp only [hx1, hx2, ↓reduceIte]
-    rw [hSumEq, hCntY, hCntX]
+    evalPePoolPixel hin2 win2 kh kw sy sx pt pl kind readIn2 ch oy ox :=
+  MachinePortHelpers.evalPePoolPixel_congr hBoundY hBoundX hRead
 
 theorem evalNePoolPixel_congr
     {hin1 win1 hin2 win2 kh kw sy sx pt pl : Nat} {kind : NePoolKind}
@@ -199,61 +91,8 @@ theorem evalNePoolPixel_congr
       (0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧ ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)))
     (hRead : ∀ y < hin1, ∀ x < win1, readIn1 ch y x = readIn2 ch y x) :
     evalNePoolPixel hin1 win1 kh kw sy sx pt pl kind readIn1 ch oy ox =
-    evalNePoolPixel hin2 win2 kh kw sy sx pt pl kind readIn2 ch oy ox := by
-  unfold evalNePoolPixel
-  cases kind with
-  | max =>
-    dsimp only
-    congr 1
-    apply list_foldl_congr
-    intro accY ky hky
-    rw [List.mem_range] at hky
-    have hby := hBoundY ky hky
-    by_cases h1 : 0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-        ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin1 : Int)
-    · have h2 := hby.mp h1
-      simp only [h1.1, h1.2, h2.2, and_self, ↓reduceIte]
-      apply list_foldl_congr
-      intro accX kx hkx
-      rw [List.mem_range] at hkx
-      have hbx := hBoundX kx hkx
-      by_cases hx1 : 0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-          ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win1 : Int)
-      · have hx2 := hbx.mp hx1
-        simp only [hx1.1, hx1.2, hx2.2, and_self, ↓reduceIte]
-        rw [hRead _ (by omega) _ (by omega)]
-      · have hx2 : ¬(0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-            ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)) := fun h => hx1 (hbx.mpr h)
-        simp only [hx1, hx2, ↓reduceIte]
-    · have h2 : ¬(0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-          ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin2 : Int)) := fun h => h1 (hby.mpr h)
-      simp only [h1, h2, ↓reduceIte]
-  | avg scaleBits =>
-    dsimp only
-    congr 2
-    apply list_foldl_congr
-    intro accY ky hky
-    rw [List.mem_range] at hky
-    have hby := hBoundY ky hky
-    by_cases h1 : 0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-        ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin1 : Int)
-    · have h2 := hby.mp h1
-      simp only [h1.1, h1.2, h2.2, and_self, ↓reduceIte]
-      apply list_foldl_congr
-      intro accX kx hkx
-      rw [List.mem_range] at hkx
-      have hbx := hBoundX kx hkx
-      by_cases hx1 : 0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-          ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win1 : Int)
-      · have hx2 := hbx.mp hx1
-        simp only [hx1.1, hx1.2, hx2.2, and_self, ↓reduceIte]
-        rw [hRead _ (by omega) _ (by omega)]
-      · have hx2 : ¬(0 ≤ ((ox * sx + kx : Nat) : Int) - (pl : Int) ∧
-            ((ox * sx + kx : Nat) : Int) - (pl : Int) < (win2 : Int)) := fun h => hx1 (hbx.mpr h)
-        simp only [hx1, hx2, ↓reduceIte]
-    · have h2 : ¬(0 ≤ ((oy * sy + ky : Nat) : Int) - (pt : Int) ∧
-          ((oy * sy + ky : Nat) : Int) - (pt : Int) < (hin2 : Int)) := fun h => h1 (hby.mpr h)
-      simp only [h1, h2, ↓reduceIte]
+    evalNePoolPixel hin2 win2 kh kw sy sx pt pl kind readIn2 ch oy ox :=
+  MachinePortHelpers.evalNePoolPixel_congr hBoundY hBoundX hRead
 
 theorem validateDagPePool_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {taskId : Nat} {ws : Array DecodedWrite}

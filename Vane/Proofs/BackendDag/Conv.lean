@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.MachinePortHelpers
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.WordLayout
 
@@ -30,6 +31,7 @@ open Vane.Pool
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.ValidatePe
+open Vane.Proofs.MachinePortHelpers
 open Vane.Proofs.ProofHelpers
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
@@ -49,32 +51,10 @@ private theorem except_bind_reqNone_ok {α β : Type} {o : Option α} {msg : α 
     (h : (requireNone o msg >>= k) = .ok r) : o = none ∧ k () = .ok r := by
   obtain ⟨_, ho, hk⟩ := except_bind_ok_dag h; exact ⟨requireNone_ok_dag ho, hk⟩
 
-private theorem ite_bounds_congr {a b : Prop} [Decidable a] [Decidable b]
-    (hIff : a ↔ b) {α : Type} {x y d : α} (hVal : a → x = y) :
-    (if a then x else d) = (if b then y else d) := by
-  by_cases ha : a
-  · simp only [ha, hIff.mp ha, ↓reduceIte]; exact hVal ha
-  · simp only [ha, mt hIff.mpr ha, ↓reduceIte]
-
-private theorem and4_iff {a1 a2 b1 b2 c1 c2 d1 d2 : Prop}
-    (h1 : (a1 ∧ a2) ↔ (b1 ∧ b2)) (h2 : (c1 ∧ c2) ↔ (d1 ∧ d2)) :
-    (a1 ∧ a2 ∧ c1 ∧ c2) ↔ (b1 ∧ b2 ∧ d1 ∧ d2) :=
-  ⟨fun ⟨x1, x2, x3, x4⟩ => ⟨(h1.mp ⟨x1, x2⟩).1, (h1.mp ⟨x1, x2⟩).2, (h2.mp ⟨x3, x4⟩).1, (h2.mp ⟨x3, x4⟩).2⟩,
-   fun ⟨x1, x2, x3, x4⟩ => ⟨(h1.mpr ⟨x1, x2⟩).1, (h1.mpr ⟨x1, x2⟩).2, (h2.mpr ⟨x3, x4⟩).1, (h2.mpr ⟨x3, x4⟩).2⟩⟩
-
 theorem convPhaseTapSlots_mem_lt {kh kw sy sx tp : Nat}
     (hMem : some tp ∈ (convPhaseTapSlots kh kw sy sx).toList) :
-    tp / kw < kh ∧ tp % kw < kw ∧ tp < kh * kw := by
-  unfold convPhaseTapSlots at hMem
-  simp only [List.mem_flatMap, List.mem_map, List.mem_range] at hMem
-  rcases hMem with ⟨p, _, q, _, r, _, c, _, hIf⟩
-  split at hIf
-  · rename_i hCond; cases hIf
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
-    rcases hCond with ⟨hky, hkx⟩
-    have ⟨hDiv, hMod⟩ := div_mod_linear (a := r * sy + p) hkx
-    exact ⟨by rw [hDiv]; exact hky, by rw [hMod]; exact hkx, mul_add_lt_mul hky hkx⟩
-  · cases hIf
+    tp / kw < kh ∧ tp % kw < kw ∧ tp < kh * kw :=
+  MachinePortHelpers.convPhaseTapSlots_mem_lt hMem
 
 /-- Congruence lemma for `evalNeConvPixel`, bridging cropped hardware extents (`hinReg`/`winReg`),
     `zeroNormF16` sparse weights, `ProgState` buffer reads, `Tensor UInt16`, and `TensorVal UInt16`. -/
@@ -96,17 +76,8 @@ theorem evalNeConvPixel_congr
     (hRead : ∀ ci < cinW, ∀ y < hin1, ∀ x < win1,
       readIn1 (if isDw then oc else ci) y x = readIn2 (if isDw then oc else ci) y x) :
     evalNeConvPixel hin1 win1 cinW kh kw sy sx pt pl isDw readIn1 weightAt1 biasAt1 oc oy ox =
-    evalNeConvPixel hin2 win2 cinW kh kw sy sx pt pl isDw readIn2 weightAt2 biasAt2 oc oy ox := by
-  unfold evalNeConvPixel; dsimp only; rw [hBias]; apply congrArg q15ToFp16
-  apply list_foldl_congr; intro accCi ci hci; rw [List.mem_range] at hci
-  apply array_foldl_congr; intro accTp tpOpt htpMem
-  cases tpOpt with
-  | none => rfl
-  | some tp =>
-    have ⟨hky, hkx, htpLt⟩ := convPhaseTapSlots_mem_lt htpMem
-    dsimp only; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [ite_bounds_congr (and4_iff (hBoundY (tp / kw) hky) (hBoundX (tp % kw) hkx))
-      (fun h1 => hRead ci hci _ (by omega) _ (by omega)), hWeight ci hci tp htpLt]
+    evalNeConvPixel hin2 win2 cinW kh kw sy sx pt pl isDw readIn2 weightAt2 biasAt2 oc oy ox :=
+  MachinePortHelpers.evalNeConvPixel_congr_gen hBias hWeight hBoundY hBoundX (fun h => by cases h) hRead
 
 /-- Generalized congruence lemma for `evalNeConvPixel` supporting both zero-padding (`edgePad = false`)
     and edge-replicate clamping (`edgePad = true`). -/
@@ -129,21 +100,9 @@ theorem evalNeConvPixel_congr_gen
     (hRead : ∀ ci < cinW, ∀ y < hin1, ∀ x < win1,
       readIn1 (if isDw then oc else ci) y x = readIn2 (if isDw then oc else ci) y x) :
     evalNeConvPixel hin1 win1 cinW kh kw sy sx pt pl isDw readIn1 weightAt1 biasAt1 oc oy ox edgePad =
-    evalNeConvPixel hin2 win2 cinW kh kw sy sx pt pl isDw readIn2 weightAt2 biasAt2 oc oy ox edgePad := by
-  cases edgePad with
-  | false => exact evalNeConvPixel_congr hBias hWeight hBoundY hBoundX hRead
-  | true =>
-    obtain ⟨rfl, rfl, hHinPos, hWinPos⟩ := hEdgeDims rfl
-    have hNe0 : (hin1 == 0 || win1 == 0) = false := by simp; omega
-    unfold evalNeConvPixel; dsimp only; rw [hBias]; apply congrArg q15ToFp16
-    apply list_foldl_congr; intro accCi ci hci; rw [List.mem_range] at hci
-    apply array_foldl_congr; intro accTp tpOpt htpMem
-    cases tpOpt with
-    | none => rfl
-    | some tp =>
-      have ⟨_, _, htpLt⟩ := convPhaseTapSlots_mem_lt htpMem
-      dsimp only; simp only [hNe0, Bool.false_eq_true, ↓reduceIte]
-      rw [hRead ci hci _ (by split <;> omega) _ (by split <;> omega), hWeight ci hci tp htpLt]
+    evalNeConvPixel hin2 win2 cinW kh kw sy sx pt pl isDw readIn2 weightAt2 biasAt2 oc oy ox edgePad :=
+  MachinePortHelpers.evalNeConvPixel_congr_gen hBias hWeight hBoundY hBoundX
+    (fun h => let ⟨h1, h2, _, _⟩ := hEdgeDims h; ⟨h1, h2⟩) hRead
 
 private theorem macProd_zeroNorm (x w : UInt16) : macProd x (zeroNormF16 w) = macProd x w := by
   unfold zeroNormF16; split
@@ -186,31 +145,9 @@ private theorem convDimReg_bound_iff {n k s p o idx tap : Nat} {edgePad : Bool}
 private theorem decodeNeConvDims_hin_win_pos {ws : Array DecodedWrite}
     {cin hin win cout hout wout : Nat}
     (h : Machine.decodeNeConvDims ws = .ok (cin, hin, win, cout, hout, wout)) :
-    0 < hin ∧ 0 < win := by
-  unfold Machine.decodeNeConvDims at h
-  obtain ⟨_, _, h1⟩ := except_bind_ok_dag h; clear h
-  obtain ⟨wWin, _, h2⟩ := except_bind_ok_dag h1; clear h1
-  obtain ⟨_, _, h3⟩ := except_bind_ok_dag h2; clear h2
-  obtain ⟨wHin, _, h4⟩ := except_bind_ok_dag h3; clear h3
-  obtain ⟨wCin, _, h5⟩ := except_bind_ok_dag h4; clear h4
-  obtain ⟨_, _, h6⟩ := except_bind_ok_dag h5; clear h5
-  obtain ⟨wWout, _, h7⟩ := except_bind_ok_dag h6; clear h6
-  obtain ⟨_, _, h8⟩ := except_bind_ok_dag h7; clear h7
-  obtain ⟨wHout, _, h9⟩ := except_bind_ok_dag h8; clear h8
-  obtain ⟨wCout, _, h10⟩ := except_bind_ok_dag h9; clear h9
-  cases hb : (wWin.toNat == 0 || wHin.toNat == 0 || wCin.toNat == 0 || wWout.toNat == 0 || wHout.toNat == 0 || wCout.toNat == 0) with
-  | true => simp [hb, bind, Except.bind] at h10
-  | false =>
-    simp only [hb, Bool.false_eq_true, ↓reduceIte] at h10
-    have hEq : wHin.toNat = hin ∧ wWin.toNat = win := by
-      cases hbn : ws.find? (·.byteAddr == regBatchN) with
-      | none => simp only [hbn, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h10; exact ⟨h10.2.1, h10.2.2.1⟩
-      | some b =>
-        simp only [hbn] at h10; split at h10
-        · simp [unsupported, bind, Except.bind] at h10
-        · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h10; exact ⟨h10.2.1, h10.2.2.1⟩
-    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hb
-    exact ⟨hEq.1 ▸ Nat.pos_of_ne_zero hb.1.1.1.1.2, hEq.2 ▸ Nat.pos_of_ne_zero hb.1.1.1.1.1⟩
+    0 < hin ∧ 0 < win :=
+  let ⟨_, h1, h2, _, _, _⟩ := decodeNeConvDims_pos h
+  ⟨h1, h2⟩
 
 private theorem expectedLutConfig_preScale {actOp : NeActOpDesc} {tbl : LutTable}
     {preSc : UInt16} {sh? : Option UInt16}
