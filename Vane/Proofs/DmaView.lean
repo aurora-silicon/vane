@@ -34,69 +34,34 @@ theorem neViewCommon_roundTrip
       decodeFieldChecked neViewCommonLayout w "shMax" = .ok shMax ∧
       decodeFieldChecked neViewCommonLayout w "F" = .ok f ∧
       decodeFieldChecked neViewCommonLayout w "transposeOut" = .ok transposeOut ∧
-      decodeFieldChecked neViewCommonLayout w "transposeWideGroup" = .ok transposeWideGroup := by
-  have h1 : ¬ kind.toNat ≥ 256 := u32_not_ge_of_lt hk
-  have h2 : ¬ shPref.toNat ≥ 8 := u32_not_ge_of_lt hsp
-  have h3 : ¬ shMin.toNat ≥ 8 := u32_not_ge_of_lt hsm
-  have h4 : ¬ shMax.toNat ≥ 8 := u32_not_ge_of_lt hsx
-  have h5 : ¬ f.toNat ≥ 8 := u32_not_ge_of_lt hf
-  have h6 : ¬ transposeOut.toNat ≥ 2 := u32_not_ge_of_lt ht
-  have h7 : ¬ transposeWideGroup.toNat ≥ 2 := u32_not_ge_of_lt hwg
-  have henc : encodeWord neViewCommonLayout #[
-      ("kind", kind), ("shPref", shPref), ("shMin", shMin), ("shMax", shMax),
-      ("F", f), ("transposeOut", transposeOut), ("transposeWideGroup", transposeWideGroup)
-    ] = .ok ((((((((0 : UInt32) ||| (kind <<< 0)) ||| (shPref <<< 8)) ||| (shMin <<< 12)) |||
-        (shMax <<< 16)) ||| (f <<< 19)) ||| (transposeOut <<< 28)) ||| (transposeWideGroup <<< 29)) := by
-    change (if kind.toNat ≥ 256 then _ else if shPref.toNat ≥ 8 then _ else
-            if shMin.toNat ≥ 8 then _ else if shMax.toNat ≥ 8 then _ else
-            if f.toNat ≥ 8 then _ else if transposeOut.toNat ≥ 2 then _ else
-            if transposeWideGroup.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, h4, h5, h6, h7, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "kind" kind henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "shPref" shPref henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "shMin" shMin henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "shMax" shMax henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "F" f henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "transposeOut" transposeOut henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "transposeWideGroup" transposeWideGroup henc rfl⟩
+      decodeFieldChecked neViewCommonLayout w "transposeWideGroup" = .ok transposeWideGroup :=
+  encodeWord_roundTrip_of_bounds neViewCommonLayout _ neViewCommonLayout_valid rfl
+    ⟨u32_toNat_lt hk, u32_toNat_lt hsp, u32_toNat_lt hsm, u32_toNat_lt hsx,
+     u32_toNat_lt hf, u32_toNat_lt ht, u32_toNat_lt hwg⟩
 
 /-- `groupCode c` is always at least `1`. -/
 theorem groupCode_pos (c : Nat) : 1 ≤ groupCode c := by
   unfold groupCode
-  split
-  · omega
-  · split
-    · omega
-    · split <;> omega
+  split <;> try split <;> try split
+  all_goals exact Nat.le_of_ble_eq_true rfl
 
 /-- `groupCode c` is always at most `8`. -/
 theorem groupCode_le_eight (c : Nat) : groupCode c ≤ 8 := by
   unfold groupCode
-  split
-  · omega
-  · split
-    · omega
-    · split <;> omega
+  split <;> try split <;> try split
+  all_goals exact Nat.le_of_ble_eq_true rfl
 
 /-- `groupCodeLog2 c` always fits in the 2-bit range `0..3`. -/
 theorem groupCodeLog2_le_three (c : Nat) : groupCodeLog2 c ≤ 3 := by
   unfold groupCodeLog2
-  split
-  · omega
-  · split
-    · omega
-    · split <;> omega
+  split <;> try split <;> try split
+  all_goals exact Nat.le_of_ble_eq_true rfl
 
 /-- `groupCode c` is the exact power of two `1 <<< groupCodeLog2 c`. -/
 theorem groupCode_eq_pow (c : Nat) : groupCode c = 1 <<< groupCodeLog2 c := by
   unfold groupCode groupCodeLog2
-  split
-  · rfl
-  · split
-    · rfl
-    · split <;> rfl
+  split <;> try split <;> try split
+  all_goals rfl
 
 /-- Single-task T-mode channel-group coverage bound: for all `c ≤ 128`,
     `F = 4` with `ocg = groupCodeLog2 c` covers all `c` channels (`c ≤ 2 ^ (4 + groupCodeLog2 c)`). -/
@@ -104,10 +69,12 @@ theorem tmode_channel_coverage_le_128 (c : Nat) (hc : c ≤ 128) :
     c ≤ 2 ^ (4 + groupCodeLog2 c) := by
   unfold groupCodeLog2
   split
-  · omega
+  · assumption
   · split
-    · omega
-    · split <;> omega
+    · assumption
+    · split
+      · assumption
+      · exact hc
 
 /-- `prefixStartsAux` preserves list length. -/
 theorem prefixStartsAux_length (acc : Nat) (sizes : List Nat) :
@@ -128,36 +95,33 @@ theorem sliceIntervalsAux_bounds (acc : Nat) (sizes : List Nat) :
   induction sizes generalizing acc with
   | nil =>
     intro iv hiv
-    simp [sliceIntervalsAux] at hiv
+    cases hiv
   | cons sz rest ih =>
     intro iv hiv
-    simp only [sliceIntervalsAux, List.mem_cons] at hiv
-    rcases hiv with rfl | hmem
-    · simp only [sumSizes]
-      omega
-    · have h := ih (acc + sz) iv hmem
-      simp only [sumSizes]
-      omega
+    rcases List.mem_cons.mp hiv with rfl | hmem
+    · exact ⟨Nat.le_refl acc, Nat.le_add_right acc sz,
+        Nat.add_assoc acc sz (sumSizes rest) ▸ Nat.le_add_right (acc + sz) _⟩
+    · have ⟨h1, h2, h3⟩ := ih (acc + sz) iv hmem
+      exact ⟨Nat.le_trans (Nat.le_add_right acc sz) h1, h2,
+        Nat.add_assoc acc sz (sumSizes rest) ▸ h3⟩
 
 /-- Every interval `(a, b)` in `sliceIntervals sizes` lies within `[0, sumSizes sizes]`. -/
 theorem sliceIntervals_bounds (sizes : List Nat) :
     ∀ iv ∈ sliceIntervals sizes, iv.1 ≤ iv.2 ∧ iv.2 ≤ sumSizes sizes := by
   intro iv hiv
-  have h := sliceIntervalsAux_bounds 0 sizes iv hiv
-  omega
+  have ⟨_, h2, h3⟩ := sliceIntervalsAux_bounds 0 sizes iv hiv
+  rw [Nat.zero_add] at h3
+  exact ⟨h2, h3⟩
 
 /-- Intervals generated by `sliceIntervalsAux` are pairwise strictly non-overlapping (`a.2 ≤ b.1`). -/
 theorem sliceIntervalsAux_pairwise_disjoint (acc : Nat) (sizes : List Nat) :
     (sliceIntervalsAux acc sizes).Pairwise (fun a b => a.2 ≤ b.1) := by
   induction sizes generalizing acc with
-  | nil =>
-    exact List.Pairwise.nil
+  | nil => exact List.Pairwise.nil
   | cons sz rest ih =>
-    simp only [sliceIntervalsAux]
-    apply List.Pairwise.cons
-    · intro iv hiv
-      exact (sliceIntervalsAux_bounds (acc + sz) rest iv hiv).1
-    · exact ih (acc + sz)
+    exact List.Pairwise.cons
+      (fun iv hiv => (sliceIntervalsAux_bounds (acc + sz) rest iv hiv).1)
+      (ih (acc + sz))
 
 /-- Intervals generated by `sliceIntervals` are pairwise non-overlapping (`a.2 ≤ b.1`). -/
 theorem sliceIntervals_pairwise_disjoint (sizes : List Nat) :
@@ -171,8 +135,7 @@ private theorem insertInterval_head_of_le (a : Nat × Nat) (xs : List (Nat × Na
   | nil => rfl
   | cons hd tl =>
     unfold insertInterval
-    have h1 : a.1 ≤ hd.1 := hle hd List.mem_cons_self
-    simp [h1]
+    simp only [hle hd List.mem_cons_self, ↓reduceIte]
 
 private theorem sortIntervals_sliceIntervalsAux (acc : Nat) (sizes : List Nat) :
     sortIntervals (sliceIntervalsAux acc sizes) = sliceIntervalsAux acc sizes := by
@@ -181,21 +144,16 @@ private theorem sortIntervals_sliceIntervalsAux (acc : Nat) (sizes : List Nat) :
   | cons sz rest ih =>
     simp only [sliceIntervalsAux, sortIntervals]
     rw [ih (acc + sz)]
-    apply insertInterval_head_of_le
-    intro iv hiv
-    have h := (sliceIntervalsAux_bounds (acc + sz) rest iv hiv).1
-    omega
+    exact insertInterval_head_of_le _ _ fun iv hiv =>
+      Nat.le_trans (Nat.le_add_right acc sz) (sliceIntervalsAux_bounds (acc + sz) rest iv hiv).1
 
 private theorem sweepCover_sliceIntervalsAux (acc : Nat) (sizes : List Nat) :
     sweepCover (sliceIntervalsAux acc sizes) acc = acc + sumSizes sizes := by
   induction sizes generalizing acc with
-  | nil =>
-    simp [sliceIntervalsAux, sweepCover, sumSizes]
+  | nil => exact (Nat.add_zero acc).symm
   | cons sz rest ih =>
     simp only [sliceIntervalsAux, sweepCover, sumSizes, Nat.le_refl, ↓reduceIte]
-    have hmax : max acc (acc + sz) = acc + sz := by omega
-    rw [hmax, ih (acc + sz)]
-    omega
+    rw [Nat.max_eq_right (Nat.le_add_right acc sz), ih (acc + sz), Nat.add_assoc]
 
 /-- Contiguous `sliceIntervals sizes` completely cover `[0, sumSizes sizes)` under `Vane.Verify.intervalsCover`. -/
 theorem sliceIntervals_cover (sizes : List Nat) :
@@ -203,28 +161,30 @@ theorem sliceIntervals_cover (sizes : List Nat) :
   unfold intervalsCover sliceIntervals
   split
   · rfl
-  · rw [sortIntervals_sliceIntervalsAux 0 sizes, sweepCover_sliceIntervalsAux 0 sizes]
-    simp
+  · rw [sortIntervals_sliceIntervalsAux 0 sizes, sweepCover_sliceIntervalsAux 0 sizes,
+      Nat.zero_add]
+    exact decide_eq_true (Nat.le_refl _)
 
 /-- Membership characterization for `Vane.Verify.insertInterval`. -/
 theorem mem_insertInterval (iv x : Nat × Nat) (xs : List (Nat × Nat)) :
     x ∈ insertInterval iv xs ↔ x = iv ∨ x ∈ xs := by
   induction xs with
-  | nil =>
-    simp [insertInterval]
+  | nil => simp only [insertInterval, List.mem_singleton, List.not_mem_nil, or_false]
   | cons hd tl ih =>
     unfold insertInterval
     split
-    · simp [List.mem_cons]
+    · exact List.mem_cons
     · simp only [List.mem_cons, ih]
-      exact ⟨fun h => by rcases h with rfl | rfl | hm <;> simp [*],
-             fun h => by rcases h with rfl | rfl | hm <;> simp [*]⟩
+      exact ⟨fun h => h.elim (fun h1 => Or.inr (Or.inl h1))
+               (fun h2 => h2.elim Or.inl (fun h3 => Or.inr (Or.inr h3))),
+             fun h => h.elim (fun h1 => Or.inr (Or.inl h1))
+               (fun h2 => h2.elim Or.inl (fun h3 => Or.inr (Or.inr h3)))⟩
 
 /-- Membership preservation for `Vane.Verify.sortIntervals`. -/
 theorem mem_sortIntervals (x : Nat × Nat) (xs : List (Nat × Nat)) :
     x ∈ sortIntervals xs ↔ x ∈ xs := by
   induction xs with
-  | nil => simp [sortIntervals]
+  | nil => exact Iff.rfl
   | cons hd tl ih =>
     simp only [sortIntervals, mem_insertInterval, ih, List.mem_cons]
 
@@ -234,20 +194,18 @@ theorem sweepCover_sound (ivs : List (Nat × Nat)) (cur x : Nat)
     (hcur : cur ≤ x) (hlt : x < sweepCover ivs cur) :
     ∃ iv ∈ ivs, iv.1 ≤ x ∧ x < iv.2 := by
   induction ivs generalizing cur with
-  | nil =>
-    simp [sweepCover] at hlt
-    omega
+  | nil => exact absurd hlt (Nat.not_lt_of_ge hcur)
   | cons iv rest ih =>
     rcases iv with ⟨a, b⟩
     simp only [sweepCover] at hlt
     split at hlt
     · rename_i hac
       by_cases hxb : x < b
-      · exact ⟨(a, b), List.mem_cons_self, by omega, hxb⟩
-      · have hmax : max cur b ≤ x := by omega
-        obtain ⟨w, hwMem, hwLo, hwHi⟩ := ih (max cur b) hmax hlt
+      · exact ⟨(a, b), List.mem_cons_self, Nat.le_trans hac hcur, hxb⟩
+      · obtain ⟨w, hwMem, hwLo, hwHi⟩ :=
+          ih (max cur b) (Nat.max_le.mpr ⟨hcur, Nat.le_of_not_lt hxb⟩) hlt
         exact ⟨w, List.mem_cons_of_mem _ hwMem, hwLo, hwHi⟩
-    · omega
+    · exact absurd hlt (Nat.not_lt_of_ge hcur)
 
 /-- Soundness of `Vane.Verify.intervalsCover`: if `intervalsCover ivs lo hi = true`, then every
     byte offset `x ∈ [lo, hi)` is written by at least one interval `(a, b) ∈ ivs`. -/
@@ -255,10 +213,9 @@ theorem intervalsCover_sound (ivs : List (Nat × Nat)) (lo hi x : Nat)
     (hcov : intervalsCover ivs lo hi = true) (hlo : lo ≤ x) (hhi : x < hi) :
     ∃ iv ∈ ivs, iv.1 ≤ x ∧ x < iv.2 := by
   unfold intervalsCover at hcov
-  have hnot : ¬ (lo ≥ hi) := by omega
-  simp only [hnot, ↓reduceIte, decide_eq_true_eq] at hcov
-  have hlt : x < sweepCover (sortIntervals ivs) lo := by omega
-  obtain ⟨iv, hivMem, hivLo, hivHi⟩ := sweepCover_sound (sortIntervals ivs) lo x hlo hlt
+  simp only [Nat.not_le_of_gt (Nat.lt_of_le_of_lt hlo hhi), ↓reduceIte, decide_eq_true_eq] at hcov
+  obtain ⟨iv, hivMem, hivLo, hivHi⟩ :=
+    sweepCover_sound (sortIntervals ivs) lo x hlo (Nat.lt_of_lt_of_le hhi hcov)
   exact ⟨iv, (mem_sortIntervals iv ivs).mp hivMem, hivLo, hivHi⟩
 
 /-- Every element index `x < sumSizes sizes` belongs to a slice interval in `sliceIntervals sizes`. -/
@@ -288,16 +245,18 @@ theorem periodicGroupCovered_sound
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
     rcases hcond with ⟨⟨_, hStridePos⟩, hcov⟩
     let d := x - outerBase
-    have hdLt : d < outerCount * outerStride := by omega
-    have hjLt : d / outerStride < outerCount := by
-      have hcomm : d < outerStride * outerCount := by rw [Nat.mul_comm]; exact hdLt
-      exact Nat.div_lt_of_lt_mul hcomm
+    have hdLt : d < outerCount * outerStride :=
+      Nat.sub_lt_left_of_lt_add hlo (Nat.add_comm _ _ ▸ hhi)
+    have hjLt : d / outerStride < outerCount :=
+      Nat.div_lt_of_lt_mul (Nat.mul_comm outerCount outerStride ▸ hdLt)
     have hrLt : d % outerStride < outerStride := Nat.mod_lt d hStridePos
-    have hdivMod : outerStride * (d / outerStride) + d % outerStride = d := Nat.div_add_mod d outerStride
-    have hmulComm : (d / outerStride) * outerStride = outerStride * (d / outerStride) := Nat.mul_comm _ _
+    have hdecomp : outerBase + (d / outerStride) * outerStride + d % outerStride = x := by
+      rw [Nat.add_assoc, Nat.mul_comm, Nat.div_add_mod, Nat.add_sub_of_le hlo]
     obtain ⟨iv, hivMem, hivLo, hivHi⟩ :=
       intervalsCover_sound innerIvs 0 outerStride (d % outerStride) hcov (Nat.zero_le _) hrLt
-    refine ⟨d / outerStride, hjLt, iv, hivMem, ?_, ?_⟩ <;> omega
+    exact ⟨d / outerStride, hjLt, iv, hivMem,
+      hdecomp ▸ Nat.add_le_add_left hivLo _,
+      hdecomp ▸ Nat.add_lt_add_left hivHi _⟩
   · cases h
 
 end Vane.Proofs
