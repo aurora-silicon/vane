@@ -214,31 +214,7 @@ private theorem verifyLoopStep_ok {n : Nat} {info : HwxInfo} {kBytes? : Option B
       TaskVerifiedBy n info kBytes? task fp := by
   unfold verifyLoopStep at h
   cases hc : classifyTask task with
-  | neConv =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | neAct =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | neView =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | peOp =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | pePool =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | nePool =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | peReduce =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | neChannelReduce =>
-    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
-    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | neMatmul =>
+  | neConv | neAct | neView | peOp | pePool | nePool | peReduce | neChannelReduce | neMatmul =>
     rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
     exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
   | unknown =>
@@ -249,13 +225,13 @@ private theorem forIn_verifyLoop_inv {n : Nat} {info : HwxInfo} {kBytes? : Optio
       forIn l s0 (verifyLoopStep n info kBytes?) = .ok s1 →
       ∃ hSz : (verifyLoopFps s1).size = (verifyLoopFps s0).size + l.length,
         (∀ i (hi : i < (verifyLoopFps s0).size),
-          (verifyLoopFps s1)[i]'(by omega) = (verifyLoopFps s0)[i]) ∧
+          (verifyLoopFps s1)[i]'(hSz.symm ▸ Nat.lt_of_lt_of_le hi (Nat.le_add_right _ _)) = (verifyLoopFps s0)[i]) ∧
         (∀ j (hj : j < l.length),
-          TaskVerifiedBy n info kBytes? l[j] ((verifyLoopFps s1)[(verifyLoopFps s0).size + j]'(by omega)))
+          TaskVerifiedBy n info kBytes? l[j] ((verifyLoopFps s1)[(verifyLoopFps s0).size + j]'(hSz.symm ▸ Nat.add_lt_add_left hj _)))
   | [], s0, s1, h => by
     simp only [List.forIn_nil, pure, Except.pure, Except.ok.injEq] at h
     subst h
-    exact ⟨by simp, fun _ _ => rfl, fun _ hj => by cases hj⟩
+    exact ⟨(Nat.add_zero _).symm, fun _ _ => rfl, fun _ hj => by cases hj⟩
   | t :: rest, s0, s1, h => by
     simp only [List.forIn_cons] at h
     obtain ⟨step, hStep, hRest⟩ := ex_bind_mf h
@@ -264,23 +240,22 @@ private theorem forIn_verifyLoop_inv {n : Nat} {info : HwxInfo} {kBytes? : Optio
     obtain ⟨hSz, hOld, hNew⟩ := forIn_verifyLoop_inv rest s' s1 hRest
     have hPushSz : (verifyLoopFps s').size = (verifyLoopFps s0).size + 1 := by
       rw [hPush, Array.size_push]
-    refine ⟨by simp [hSz, hPushSz]; omega, ?_, ?_⟩
+    refine ⟨by rw [hSz, hPushSz, List.length_cons, Nat.add_assoc, Nat.add_comm 1], ?_, ?_⟩
     · intro i hi
-      have h1 := hOld i (by omega)
-      rw [h1]
+      rw [hOld i (hPushSz.symm ▸ Nat.lt_succ_of_lt hi)]
       simp only [hPush, Array.getElem_push_lt hi]
     · intro j hj
       cases j with
       | zero =>
-        have h1 := hOld (verifyLoopFps s0).size (by omega)
         simp only [Nat.add_zero, List.getElem_cons_zero]
-        rw [h1]
+        rw [hOld (verifyLoopFps s0).size (hPushSz.symm ▸ Nat.lt_succ_self _)]
         simp only [hPush, Array.getElem_push_eq]
         exact hTask
       | succ j' =>
-        have h2 := hNew j' (by simpa using hj)
+        have h2 := hNew j' (Nat.lt_of_succ_lt_succ hj)
         simp only [List.getElem_cons_succ]
-        have hIdx : (verifyLoopFps s').size + j' = (verifyLoopFps s0).size + (j' + 1) := by omega
+        have hIdx : (verifyLoopFps s').size + j' = (verifyLoopFps s0).size + (j' + 1) := by
+          rw [hPushSz, Nat.add_assoc, Nat.add_comm 1]
         simpa [hIdx] using h2
 
 /-- Full extraction from `verifyHwxTasksWithFootprints hwx info true = .ok (summary, fps)`:
@@ -370,12 +345,18 @@ theorem verifyHwxTasksWithFootprints_ops_footprint
   rw [hText] at hText'; cases hText'
   rw [hTasks] at hTasks'; cases hTasks'
   exact ⟨text, tasks, ops, hText, hTasks, hDecOps, hFpsSz, hOpsSz, hExt, hHaz,
-    fun i hi => (hEachOp i (by omega)).2,
-    fun i hi => decodeTaskOp_footprint_sound (hDec := (hEachOp i (by omega)).1) (hVer := hPerTask i (by omega))⟩
+    fun i hi => (hEachOp i (hOpsSz ▸ hi)).2,
+    fun i hi => decodeTaskOp_footprint_sound (hDec := (hEachOp i (hOpsSz ▸ hi)).1) (hVer := hPerTask i (hOpsSz ▸ hi))⟩
 
 -- ============================================================================
 -- 6. Top-Level Concrete Concurrent Machine Refinement Theorems
 -- ============================================================================
+
+private theorem ite_err_ok {p : Prop} [Decidable p] {α : Type} {e : String} {k : Except String α} {r : α}
+    (h : (if p then Except.error e else k) = .ok r) : ¬ p ∧ k = .ok r := by
+  by_cases hp : p
+  · simp only [hp, ↓reduceIte] at h; cases h
+  · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
 
 /-- Machine ↔ Verify Concrete Concurrent Refinement:
     For every HWX binary passing `verifyHwxTasksWithFootprints hwx info true` and
@@ -390,43 +371,23 @@ theorem runProgramConcurrent_eq_runProgram : S_machine_footprint_concurrent := b
     evalMicroTrace_seqTrace_eq_runProgram hRun
   rw [hText] at hText'; cases hText'
   rw [hTasks] at hTasks'; cases hTasks'
-  have hOpsFpsSz : ops.size = fps.size := by omega
   have hFR : FootprintRespecting fps (machineMicroStep ops) :=
-    machineMicroStep_footprintRespecting hOpsFpsSz
-      (fun i hi => (hEachOp i (by omega)).2)
-      (fun i hi =>
-        decodeTaskOp_footprint_sound
-          (hDec := (hEachOp i (by omega)).1)
-          (hVer := by
-            have hT := hPerTask i (by omega)
-            exact hT))
+    machineMicroStep_footprintRespecting (hOpsSz.trans hFpsSz.symm)
+      (fun i hi => (hEachOp i (hOpsSz ▸ hi)).2)
+      (fun i hi => decodeTaskOp_footprint_sound (hDec := (hEachOp i (hOpsSz ▸ hi)).1) (hVer := hPerTask i (hOpsSz ▸ hi)))
   have hEvalEq :=
     (concurrent_trace_serializable fps (Or.inr hHaz) hExt tr stEnd hTr hDone).2
       (machineMicroStep ops) hFR
-  -- Unfold `runProgramConcurrent` on both `tr` and `seqTrace tasks.size`
   unfold runProgramConcurrent at hSeqRun ⊢
-  rw [hText] at hSeqRun ⊢
-  dsimp only [bind, Except.bind] at hSeqRun ⊢
-  rw [hTasks] at hSeqRun ⊢
-  dsimp only [bind, Except.bind] at hSeqRun ⊢
-  split at hSeqRun
-  · cases hSeqRun
-  · rename_i h1; simp only [h1, ↓reduceIte]
-    split at hSeqRun
-    · cases hSeqRun
-    · rename_i h2; simp only [h2]
-      split at hSeqRun
-      · cases hSeqRun
-      · rename_i h3; simp only [h3]
-        split at hSeqRun
-        · cases hSeqRun
-        · rename_i h4; simp only [h4]
-          split at hSeqRun
-          · cases hSeqRun
-          · rename_i h5; simp only [h5]
-            rw [hDecOps] at hSeqRun ⊢
-            dsimp only [bind, Except.bind] at hSeqRun ⊢
-            rw [hEvalEq, hFpsSz]
-            exact hSeqRun
+  rw [hText] at hSeqRun ⊢; dsimp only [bind, Except.bind] at hSeqRun ⊢
+  rw [hTasks] at hSeqRun ⊢; dsimp only [bind, Except.bind] at hSeqRun ⊢
+  have ⟨h1, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h1, ↓reduceIte]
+  have ⟨h2, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h2]
+  have ⟨h3, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h3]
+  have ⟨h4, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h4]
+  have ⟨h5, hSeqRun⟩ := ite_err_ok hSeqRun; simp only [h5]
+  rw [hDecOps] at hSeqRun ⊢; dsimp only [bind, Except.bind] at hSeqRun ⊢
+  rw [hEvalEq, hFpsSz]
+  exact hSeqRun
 
 end Vane.Proofs

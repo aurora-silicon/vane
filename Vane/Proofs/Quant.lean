@@ -132,7 +132,8 @@ private theorem testBit_shifted_single_bit (x k j r : Nat) :
   · subst h; simp
   · by_cases hle : j ≤ r
     · have h1 : (1 : Nat).testBit (r - j) = false :=
-        testBit_eq_false_of_lt_two_pow (w := 1) (by decide) (by omega)
+        testBit_eq_false_of_lt_two_pow (w := 1) (Nat.lt_succ_self 1)
+          (Nat.sub_pos_of_lt (Nat.lt_of_le_of_ne hle (Ne.symm h)))
       simp [h, hle, h1]
     · simp [h, hle]
 
@@ -175,7 +176,7 @@ private theorem testBit_packByteLSB (w : Nat) (codes : Array UInt8) (b r : Nat) 
   | 5 => simp
   | 6 => simp
   | 7 => simp
-  | _ + 8 => omega
+  | _ + 8 => exact absurd hr (Nat.not_lt.mpr (Nat.le_add_left 8 _))
 
 private theorem testBit_unpackCodeLSB_go (w : Nat) (bytes : ByteArray) (i : Nat) :
     ∀ (k acc m : Nat),
@@ -187,14 +188,11 @@ private theorem testBit_unpackCodeLSB_go (w : Nat) (bytes : ByteArray) (i : Nat)
           else false)) := by
   intro k
   induction k with
-  | zero =>
-    intro acc m
-    simp [unpackCodeLSB.go]
+  | zero => intro acc m; simp [unpackCodeLSB.go]
   | succ k' ih =>
     intro acc m
     unfold unpackCodeLSB.go
-    rw [ih]
-    rw [Nat.testBit_or]
+    rw [ih, Nat.testBit_or]
     have hbit :
         (if h : (i * w + k') / 8 < bytes.data.size then
            ((bytes.data[(i * w + k') / 8].toNat >>> ((i * w + k') % 8)) &&& 1) <<< k'
@@ -208,13 +206,11 @@ private theorem testBit_unpackCodeLSB_go (w : Nat) (bytes : ByteArray) (i : Nat)
       · simp
     rw [hbit]
     by_cases hlt : m < k'
-    · have hne : m ≠ k' := by omega
-      have hlt2 : m < k' + 1 := by omega
-      simp [hlt, hne, hlt2]
+    · simp [hlt, Nat.ne_of_lt hlt, Nat.lt_succ_of_lt hlt]
     · by_cases heq : m = k'
-      · subst heq
-        simp
-      · have hnot : ¬ m < k' + 1 := by omega
+      · subst heq; simp
+      · have hnot : ¬ m < k' + 1 :=
+          Nat.not_lt.mpr (Nat.lt_of_le_of_ne (Nat.le_of_not_lt hlt) (Ne.symm heq))
         simp [hlt, heq, hnot]
 
 /-- Lossless bit-packing round-trip theorem: for ANY bit width `1 ≤ w ≤ 8` and ANY code array `codes`,
@@ -236,24 +232,23 @@ theorem unpackBitsLSB_packBitsLSB (w : Nat) (hw1 : 1 ≤ w) (hw8 : w ≤ 8) (cod
     rw [UInt8.toNat_and, hmod8, Nat.testBit_and, Nat.testBit_mod_two_pow, testBit_one_shift_sub_one]
     simp only [Nat.zero_testBit, Bool.false_or]
     by_cases hm : m < w
-    · have hm8 : m < 8 := by omega
+    · have hm8 : m < 8 := Nat.lt_of_lt_of_le hm hw8
       simp only [hm8, hm, decide_true, Bool.true_and, Bool.and_true]
-      have hgLt : i * w + m < codes.size * w := by
-        have h1 : (i + 1) * w ≤ codes.size * w := Nat.mul_le_mul_right w (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at h1
-        omega
+      have hgLt : i * w + m < codes.size * w :=
+        Nat.lt_of_lt_of_le (Nat.add_lt_add_left hm _)
+          (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right w hi)
       have hbLt : (i * w + m) / 8 < (packBitsLSB w codes).data.size := by
         simp only [packBitsLSB, Array.size_ofFn, packedByteCount]
-        omega
+        have hdiv := Nat.div_le_div_right (c := 8) (Nat.add_le_add_right hgLt 7)
+        rwa [Nat.add_div_right _ (Nat.zero_lt_succ 7)] at hdiv
       simp only [hbLt, ↓reduceDIte]
       have hget : (packBitsLSB w codes).data[(i * w + m) / 8]'hbLt =
                   packByteLSB w codes ((i * w + m) / 8) := by
         simp [packBitsLSB]
-      rw [hget, testBit_packByteLSB w codes ((i * w + m) / 8) ((i * w + m) % 8) (Nat.mod_lt _ (by omega))]
-      have hdivmod : 8 * ((i * w + m) / 8) + (i * w + m) % 8 = i * w + m := Nat.div_add_mod _ 8
-      rw [hdivmod]
+      rw [hget, testBit_packByteLSB w codes ((i * w + m) / 8) ((i * w + m) % 8)
+        (Nat.mod_lt _ (Nat.zero_lt_succ 7)), Nat.div_add_mod _ 8]
       have hdivW : (i * w + m) / w = i := by
-        rw [Nat.mul_comm i w, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hm, Nat.add_zero]
+        rw [Nat.mul_comm i w, Nat.mul_add_div hw1, Nat.div_eq_of_lt hm, Nat.add_zero]
       have hmodW : (i * w + m) % w = m := by
         rw [Nat.mul_comm i w, Nat.mul_add_mod, Nat.mod_eq_of_lt hm]
       simp [hgLt, hdivW, hmodW, hi]
@@ -264,9 +259,8 @@ theorem unpackBitsLSB_packBitsLSB_supported (w : Nat)
     (hw : w = 1 ∨ w = 2 ∨ w = 4 ∨ w = 6 ∨ w = 8) (codes : Array UInt8) :
     unpackBitsLSB w (packBitsLSB w codes) codes.size =
     codes.map (fun c => c &&& (((1 : Nat) <<< w) - 1).toUInt8) := by
-  have h1 : 1 ≤ w := by rcases hw with rfl | rfl | rfl | rfl | rfl <;> omega
-  have h8 : w ≤ 8 := by rcases hw with rfl | rfl | rfl | rfl | rfl <;> omega
-  exact unpackBitsLSB_packBitsLSB w h1 h8 codes
+  rcases hw with rfl | rfl | rfl | rfl | rfl <;>
+    exact unpackBitsLSB_packBitsLSB _ (Nat.ble_eq.mp rfl) (Nat.ble_eq.mp rfl) codes
 
 /-- Exact identity round-trip when every input code is already in `[0, 2^w)`. -/
 theorem unpackBitsLSB_packBitsLSB_exact (w : Nat) (hw1 : 1 ≤ w) (hw8 : w ≤ 8) (codes : Array UInt8)
@@ -283,10 +277,9 @@ theorem unpackBitsLSB_packBitsLSB_exact (w : Nat) (hw1 : 1 ≤ w) (hw8 : w ≤ 8
     have hmod8 : ∀ n : Nat, n.toUInt8.toNat = n % 2 ^ 8 := fun _ => rfl
     rw [UInt8.toNat_and, hmod8, Nat.testBit_and, Nat.testBit_mod_two_pow, testBit_one_shift_sub_one]
     by_cases hm : m < w
-    · have hm8 : m < 8 := by omega
-      simp [hm, hm8]
+    · simp [hm, Nat.lt_of_lt_of_le hm hw8]
     · have hzero : codes[i].toNat.testBit m = false :=
-        testBit_eq_false_of_lt_two_pow (hbound i hi2) (by omega)
+        testBit_eq_false_of_lt_two_pow (hbound i hi2) (Nat.le_of_not_lt hm)
       simp [hm, hzero]
 
 -- 22.4 Quantized chunk size, 64-byte alignment, monotonicity & packQuantChunk exactness
@@ -298,7 +291,7 @@ theorem quantTableBytes_dvd_64 (wKind : UInt32) (wWidth : Nat) :
   split
   · rfl
   · split
-    · exact alignUp_dvd _ 64 (by omega)
+    · exact alignUp_dvd_64 _
     · rfl
 
 /-- `expectedQuantChunkSize` is always a multiple of 64 bytes (DMA line alignment). -/
@@ -306,9 +299,8 @@ theorem expectedQuantChunkSize_dvd_64
     (wKind : UInt32) (wWidth cin taps : Nat)
     (perLaneScale biasInKernel hasZeroPoint : Bool)
     (blocks : Array (Nat × Nat)) (hasLut : Bool := false) :
-    expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks hasLut % 64 = 0 := by
-  unfold expectedQuantChunkSize
-  exact alignUp_dvd _ 64 (by omega)
+    expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks hasLut % 64 = 0 :=
+  alignUp_dvd_64 _
 
 private theorem foldl_add_ge_init {α : Type} (f : α → Nat) :
     ∀ (xs : List α) (init : Nat), init ≤ xs.foldl (fun acc x => acc + f x) init
@@ -325,8 +317,8 @@ theorem expectedQuantChunkSize_ge_table
     quantTableBytes wKind wWidth ≤
     expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks hasLut := by
   unfold expectedQuantChunkSize
+  dsimp only
   let init := (if hasLut then 128 else 0) + quantTableBytes wKind wWidth
-  have h0 : quantTableBytes wKind wWidth ≤ init := Nat.le_add_left _ _
   have h1 : init ≤
       blocks.toList.foldl
         (fun acc p => acc + quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
@@ -338,9 +330,8 @@ theorem expectedQuantChunkSize_ge_table
         init =
       blocks.toList.foldl
         (fun acc p => acc + quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
-        init := by
-    rw [← Array.foldl_toList]
-  exact Nat.le_trans (Nat.le_trans h0 (hfold ▸ h1)) (alignUp_ge _ 64)
+        init := by rw [← Array.foldl_toList]
+  exact Nat.le_trans (Nat.le_trans (Nat.le_add_left _ _) (hfold ▸ h1)) (alignUp_ge _ 64)
 
 /-- `quantBlockBytes` is monotonic in lane count `n`. -/
 theorem quantBlockBytes_mono_lanes
@@ -349,11 +340,15 @@ theorem quantBlockBytes_mono_lanes
     quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint n1 ≤
     quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint n2 := by
   unfold quantBlockBytes packedByteCount
-  have hmul : cin * taps * n1 * wWidth ≤ cin * taps * n2 * wWidth :=
-    Nat.mul_le_mul_right wWidth (Nat.mul_le_mul_left (cin * taps) h)
   have hdiv : (cin * taps * n1 * wWidth + 7) / 8 ≤ (cin * taps * n2 * wWidth + 7) / 8 :=
-    Nat.div_le_div_right (by omega)
-  cases perLaneScale <;> cases biasInKernel <;> cases hasZeroPoint <;> simp <;> omega
+    Nat.div_le_div_right (Nat.add_le_add_right
+      (Nat.mul_le_mul_right wWidth (Nat.mul_le_mul_left (cin * taps) h)) 7)
+  have hif : ∀ (b : Bool) {x y : Nat}, x ≤ y → (if b then x else 0) ≤ (if b then y else 0) :=
+    fun b _ _ hxy => by cases b with | false => exact Nat.le_refl 0 | true => exact hxy
+  exact Nat.add_le_add
+    (Nat.add_le_add (Nat.add_le_add (hif _ (Nat.mul_le_mul_left 2 h))
+      (hif _ (Nat.mul_le_mul_left 2 h))) (hif _ h))
+    hdiv
 
 /-- `encodeQuantTable` produces the exact byte length predicted by `quantTableBytes`. -/
 theorem encodeQuantTable_size (format : QuantFormat) (palette : Array UInt16) :

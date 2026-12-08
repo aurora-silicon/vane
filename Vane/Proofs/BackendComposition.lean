@@ -81,21 +81,20 @@ theorem c3_channelSplit_sok_complete_soundness
       Vane.Backend.ChannelSplit.opWeightGroupId nd.op ≤
         Vane.Backend.ChannelSplit.maxExistingWeightGroupId g) := by
   intro k slices
-  have hCapNe : (bestDc == 0) = false := by simp [Nat.ne_of_gt hCap]
+  have hCapNe : (bestDc == 0) = false := beq_false_of_ne (Nat.ne_of_gt hCap)
   have hkPos : k > 0 := by
     dsimp only [k, ceilDiv]
     rw [hCapNe]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    exact Nat.div_pos (by omega) hCap
+    exact Nat.div_pos (Nat.le_sub_of_add_le (Nat.add_comm cout bestDc ▸ Nat.add_le_add_left hCout bestDc)) hCap
   have hkLe : k ≤ cout := by
     dsimp only [k, ceilDiv]
     rw [hCapNe]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    have h1 : cout + bestDc - 1 ≤ cout * bestDc + (bestDc - 1) := by
-      have : cout ≤ cout * bestDc := Nat.le_mul_of_pos_right cout hCap
-      omega
+    have h1 : cout + bestDc - 1 ≤ cout * bestDc + (bestDc - 1) :=
+      Nat.add_sub_assoc hCap cout ▸ Nat.add_le_add_right (Nat.le_mul_of_pos_right cout hCap) (bestDc - 1)
     have h2 : (cout * bestDc + (bestDc - 1)) / bestDc = cout := by
-      rw [Nat.mul_comm, Nat.mul_add_div hCap, Nat.div_eq_of_lt (by omega), Nat.add_zero]
+      rw [Nat.mul_comm, Nat.mul_add_div hCap, Nat.div_eq_of_lt (Nat.sub_lt hCap Nat.zero_lt_one), Nat.add_zero]
     exact Nat.le_trans (Nat.div_le_div_right h1) (Nat.le_of_eq h2)
   have hSum := BackendPass.balancedSlices_sum cout k hkPos
   refine ⟨hSum, ?_, ?_, BackendPass.opWeightGroupId_le_maxExisting g⟩
@@ -205,23 +204,24 @@ theorem c3_memoryPlan_multiOutput_pack_complete_soundness
       induction rem with
       | zero =>
         intro i off acc hrem hi hInv
-        have : i = shapes.size := by omega
+        have : i = shapes.size := Nat.le_antisymm hi (Nat.le_of_sub_eq_zero hrem.symm)
         subst this
         unfold Vane.Backend.MemoryPlan.packOutputSlots.go
         simp only [Nat.lt_irrefl, ↓reduceDIte]
         exact hInv
       | succ r ih =>
         intro i off acc hrem hi hInv
-        have hlt : i < shapes.size := by omega
+        have hlt : i < shapes.size :=
+          Nat.lt_of_le_of_ne hi fun h => by rw [h, Nat.sub_self] at hrem; cases hrem
         unfold Vane.Backend.MemoryPlan.packOutputSlots.go
         simp only [hlt, ↓reduceDIte]
-        apply ih (i + 1) _ _ (by omega) (by omega)
+        apply ih (i + 1) _ _ (by rw [Nat.sub_add_eq, ← hrem, Nat.add_sub_cancel]) hlt
         intro k hk
         simp only [Array.size_push] at hk
         by_cases hkl : k < acc.size
         · rw [Array.getElem_push_lt hkl]
           exact hInv k hkl
-        · have hkEq : k = acc.size := by omega
+        · have hkEq : k = acc.size := Nat.le_antisymm (Nat.le_of_lt_succ hk) (Nat.le_of_not_lt hkl)
           subst hkEq
           rw [Array.getElem_push_eq]
           dsimp only
@@ -229,12 +229,12 @@ theorem c3_memoryPlan_multiOutput_pack_complete_soundness
           change alignUp shapes[i].span 64 = shapes[i].span
           unfold alignUp
           simp [hSpan64]
-    exact hGo shapes.size 0 0 (Array.mkEmpty shapes.size) (by omega) (Nat.zero_le _)
+    exact hGo shapes.size 0 0 (Array.mkEmpty shapes.size) (Nat.sub_zero _).symm (Nat.zero_le _)
       (fun k hk => by simp at hk)
   have hCov := MemoryPlan.computeHwxOutShape_span_covers_packed
     (Vane.Backend.MemoryPlan.packOutputSlots shapes names).1
     (Vane.Backend.MemoryPlan.packOutputSlots shapes names).2
-    hwxShape isHomog (by omega) hS.2.1 hTotalEq hSpanEq hHwx
+    hwxShape isHomog (hS.1.symm ▸ hNonEmpty) hS.2.1 hTotalEq hSpanEq hHwx
   refine ⟨hS.1, hS.2.1, hCov, ?_, hS.2.2.2⟩
   intro k hk
   have hkS := hS.2.2.1 k hk
@@ -400,7 +400,7 @@ theorem c3_sync_s5_donation_and_scratch_soundness
     have hOv : vIntervalsOverlap a.lo a.hi b.lo b.hi = true := by
       unfold vIntervalsOverlap
       simp only [Bool.and_eq_true, decide_eq_true_eq]
-      omega
+      exact ⟨Nat.lt_of_le_of_lt hLo hNonEmpty, Nat.lt_of_lt_of_le hNonEmpty hHi⟩
     have hOrd := Sync.syncStateConverged_s1_s2_dram_ordered pre donations syncs hConv i hi p hpi ia hia ib hib
       (by rw [hARes, hBRes]) (Or.inl hAW) hOv
       (fun hk => ⟨hAW, hKern hk⟩) (fun he hs => ⟨hAW, hNeS1 he hs⟩)
@@ -533,9 +533,11 @@ theorem c3_emit_neMatmul_complete_soundness
   have hOff := Emit.neMatmul_kernel_offset_aligned_64 m0 k
   have hCom := Emit.encodeMatmulCommonWord_verifier_sound n shPref shMax f isDyn hSh hMax hF.1
   have hKsEq := Emit.encodeMatmulKernelStageWord_verifier_sound target isLast isDyn taskId ht
+  have ht1 : taskId + 1 < 256 := Nat.succ_lt_succ ht
   have hs256 : (taskId + 1).toUInt32 < 256 := by
-    have hMod : (taskId + 1).toUInt32.toNat = taskId + 1 := Nat.mod_eq_of_lt (by omega)
-    exact (UInt32.lt_iff_toNat_lt).mpr (by rw [hMod, show (256 : UInt32).toNat = 256 from rfl]; omega)
+    have hMod : (taskId + 1).toUInt32.toNat = taskId + 1 :=
+      Nat.mod_eq_of_lt (Nat.lt_trans ht1 (Nat.ble_eq.mp rfl))
+    exact UInt32.lt_iff_toNat_lt.mpr (by rw [hMod]; exact ht1)
   have hLast2 : (if isLast then (1 : UInt32) else 0) < 2 := by cases isLast <;> decide
   have h17D2 : (if target.profile.dynKernelStageBit && isDyn then (1 : UInt32) else 0) < 2 := by
     cases target <;> cases isDyn <;> decide
@@ -557,8 +559,8 @@ theorem c3_emit_neMatmul_complete_soundness
       have hT := hKsEq
       unfold encodeMatmulKernelStageWord at hT
       have h1 : natToU32Checked (taskId + 1) "kernelStage.stage" = .ok (taskId + 1).toUInt32 := by
-        unfold natToU32Checked; have : ¬ (taskId + 1 > maxU32Nat) := by unfold maxU32Nat; omega
-        simp [this]
+        have hle : taskId + 1 ≤ maxU32Nat := Nat.le_trans (Nat.le_of_lt ht1) (Nat.ble_eq.mp rfl)
+        simp [natToU32Checked, Nat.not_lt.mpr hle]
       simpa [bind, Except.bind, h1] using hT
     rw [hEncOk] at hKSEnc
     exact hKSEnc

@@ -457,7 +457,7 @@ theorem parseDims4DList_of_pos {d : TensorDims} (hp : 0 < d.c ∧ 0 < d.h ∧ 0 
   simp [parseDims4DList?, hp.1, hp.2.1, hp.2.2]
 
 theorem tensorDims_eq_of_not_bne_c2a {a b : TensorDims} (h : ¬((a != b) = true)) : a = b :=
-  tensorDims_eq_of_beq (by cases hb : (a == b) <;> simp_all [bne])
+  tensorDims_eq_of_beq (by cases hb : (a == b) with | true => rfl | false => exact absurd (by simp [bne, hb]) h)
 
 theorem bcastCompatible_props {dx dz outD : TensorDims}
     (hxp : 0 < dx.c ∧ 0 < dx.h ∧ 0 < dx.w)
@@ -772,8 +772,9 @@ theorem extractDagInputs_to_logical :
       cEnvFinal cOut = some tyVal ∧
       ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
         tensorValToTensorLogical outDims tyVal hy ch r col =
-          tensorValToTensorLogical inDims txVal hx ⟨cStart + ch.val, by omega⟩
-            ⟨r.val, by omega⟩ ⟨col.val, by omega⟩
+          tensorValToTensorLogical inDims txVal hx
+            ⟨cStart + ch.val, Nat.lt_of_lt_of_le (Nat.add_lt_add_left ch.isLt cStart) hCB⟩
+            ⟨r.val, hH ▸ r.isLt⟩ ⟨col.val, hW ▸ col.isLt⟩
   | .cConcat cInIds cOut cInDims outDims =>
     ∃ (tyVal : TensorVal UInt16)
       (hy : logicalToDims? tyVal.shape = some outDims)
@@ -836,15 +837,14 @@ theorem extractDagInputs_to_logical :
       cEnvFinal cIn = some txVal ∧
       cEnvFinal cOut = some tyVal ∧
       ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
-        have hch : c0 + ch.val * cStep < inDims.c := by
-          have hle : ch.val * cStep ≤ (outDims.c - 1) * cStep := Nat.mul_le_mul_right cStep (by omega)
-          omega
-        have hr : h0 + r.val * hStep < inDims.h := by
-          have hle : r.val * hStep ≤ (outDims.h - 1) * hStep := Nat.mul_le_mul_right hStep (by omega)
-          omega
+        have hch : c0 + ch.val * cStep < inDims.c :=
+          Nat.lt_of_le_of_lt (Nat.add_le_add_left (Nat.mul_le_mul_right cStep (Nat.le_sub_one_of_lt ch.isLt)) c0) hCB
+        have hr : h0 + r.val * hStep < inDims.h :=
+          Nat.lt_of_le_of_lt (Nat.add_le_add_left (Nat.mul_le_mul_right hStep (Nat.le_sub_one_of_lt r.isLt)) h0) hHB
         tensorValToTensorLogical outDims tyVal hy ch r col =
           tensorValToTensorLogical inDims txVal hx ⟨c0 + ch.val * cStep, hch⟩
-            ⟨h0 + r.val * hStep, hr⟩ ⟨w0 + col.val, by omega⟩
+            ⟨h0 + r.val * hStep, hr⟩
+            ⟨w0 + col.val, Nat.lt_of_lt_of_le (Nat.add_lt_add_left col.isLt w0) hWB⟩
   | .hwConcat cInIds cOut cInDims outDims axis =>
     ∃ (tyVal : TensorVal UInt16)
       (hy : logicalToDims? tyVal.shape = some outDims)
@@ -1003,7 +1003,8 @@ theorem concatValsMatch_4d_c :
       simp only [hlt0, hh0, hw0, and_self, ↓reduceDIte]
       exact hData
     · simp only [hlt0, ↓reduceIte]
-      have hch' : ch - d0.c < cConcatSumC (entriesRest.map Prod.snd) := by simp [cConcatSumC] at hch; omega
+      have hch' : ch - d0.c < cConcatSumC (entriesRest.map Prod.snd) :=
+        Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt0) (by simpa [cConcatSumC] using hch)
       obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
         concatValsMatch_4d_c hMatchRest hOut wOut (ch - d0.c) r col
           (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hch'
@@ -1042,7 +1043,8 @@ theorem concatValsMatch_2d_c :
       simp only [hlt0, hh0, hw0, and_self, ↓reduceDIte]
       exact hData
     · simp only [hlt0, ↓reduceIte]
-      have hch' : ch - d0.c < cConcatSumC (entriesRest.map Prod.snd) := by simp [cConcatSumC] at hch; omega
+      have hch' : ch - d0.c < cConcatSumC (entriesRest.map Prod.snd) :=
+        Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt0) (by simpa [cConcatSumC] using hch)
       obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
         concatValsMatch_2d_c hMatchRest (ch - d0.c) r col
           (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hch'
@@ -1087,7 +1089,8 @@ theorem concatValsMatch_4d_hw :
         simp only [hlt0, hc0, hw0, and_self, ↓reduceIte, ↓reduceDIte]
         exact hData
       · simp only [hlt0, ↓reduceIte]
-        have hcoord' : coord - d0.h < hwConcatSumAxis 2 (entriesRest.map Prod.snd) := by simp [hwConcatSumAxis] at hcoord; omega
+        have hcoord' : coord - d0.h < hwConcatSumAxis 2 (entriesRest.map Prod.snd) :=
+          Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt0) (by simpa [hwConcatSumAxis] using hcoord)
         obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
           concatValsMatch_4d_hw hMatchRest 2 outDims ch r col (coord - d0.h) (Or.inl rfl)
             (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hcoord'
@@ -1108,7 +1111,8 @@ theorem concatValsMatch_4d_hw :
         simp only [show ((3 : Nat) = 2) = False by decide, hlt0, hc0, hh0, and_self, ↓reduceIte, ↓reduceDIte]
         exact hData
       · simp only [hlt0, ↓reduceIte]
-        have hcoord' : coord - d0.w < hwConcatSumAxis 3 (entriesRest.map Prod.snd) := by simp [hwConcatSumAxis] at hcoord; omega
+        have hcoord' : coord - d0.w < hwConcatSumAxis 3 (entriesRest.map Prod.snd) :=
+          Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt0) (by simpa [hwConcatSumAxis] using hcoord)
         obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
           concatValsMatch_4d_hw hMatchRest 3 outDims ch r col (coord - d0.w) (Or.inr rfl)
             (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hcoord'
@@ -1151,8 +1155,8 @@ theorem concatValsMatch_3d_w :
       simp only [show ((3 : Nat) = 2) = False by decide, hd0Eq, hlt0, and_self, ↓reduceIte, ↓reduceDIte]
       exact hData
     · simp only [hlt0, ↓reduceIte]
-      have hcoord' : coord - k0 < hwConcatSumAxis 3 (entriesRest.map Prod.snd) := by
-        simp [hwConcatSumAxis, hd0Eq] at hcoord; omega
+      have hcoord' : coord - k0 < hwConcatSumAxis 3 (entriesRest.map Prod.snd) :=
+        Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt0) (by simpa [hwConcatSumAxis, hd0Eq] using hcoord)
       obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
         concatValsMatch_3d_w hMatchRest hO mO kO ch r col (coord - k0)
           (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hcoord'
@@ -1499,7 +1503,9 @@ theorem extractNeActOp?_valid {spec : NeActSpec} {op : NeActOpDesc}
     split at h; · cases h
     rename_i hps
     have hpsTrue : isFiniteNormF16 lp.preScaleBits = true := by
-      cases hp : isFiniteNormF16 lp.preScaleBits <;> simp_all
+      cases hp : isFiniteNormF16 lp.preScaleBits with
+      | true => rfl
+      | false => simp [hp] at hps
     have hShift : (match lp.inputShiftBits with | none => True | some sh => isFiniteNormF16 sh = true) ∧
         (match decodeLutBytes lp.bytes 0 with
          | .error _ => none
@@ -1508,7 +1514,8 @@ theorem extractNeActOp?_valid {spec : NeActSpec} {op : NeActOpDesc}
       | none => simp only [hs, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h; exact ⟨trivial, h⟩
       | some sh =>
         simp only [hs] at h; split at h; · cases h
-        exact ⟨by cases hok : isFiniteNormF16 sh <;> simp_all, h⟩
+        rename_i hsh
+        exact ⟨by cases hok : isFiniteNormF16 sh with | true => exact hok | false => simp [hok] at hsh, h⟩
     cases hd : decodeLutBytes lp.bytes 0 <;> simp only [hd] at hShift
     · cases hShift.2
     cases hShift.2

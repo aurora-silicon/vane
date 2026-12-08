@@ -94,13 +94,13 @@ theorem peIsDirect_line_rule (target : Target) (outW k : Nat)
     (h : peIsDirect target outW k = true) :
     outW ≤ peStripWidth k ∨ peStripWidth k % 32 = 0 := by
   unfold peIsDirect at h
-  dsimp only at h
-  by_cases hc : outW > peStripWidth k ∧ peStripWidth k % 32 ≠ 0
-  · have hcond : (decide (outW > peStripWidth k) && (peStripWidth k % 32 != 0)) = true := by
-      simp [hc.1, hc.2]
-    rw [hcond] at h
-    simp at h
-  · omega
+  by_cases h1 : outW ≤ peStripWidth k
+  · exact Or.inl h1
+  · by_cases h2 : peStripWidth k % 32 = 0
+    · exact Or.inr h2
+    · simp only [Nat.not_le.mp h1, decide_true, Bool.true_and, bne_iff_ne, ne_eq, h2,
+        not_false_eq_true, ↓reduceIte] at h
+      cases h
 
 
 -- ============================================================================
@@ -229,15 +229,14 @@ theorem multiHead_stacked_span_eq (heads m k : Nat) :
     `[0, m * chunkSize)`. -/
 theorem dynKernelSlot_end_le_round (s m chunkSize : Nat) (hs : s < min 16 m) :
     s * chunkSize + chunkSize ≤ m * chunkSize := by
-  have hsm : s + 1 ≤ m := by omega
-  have hmul : (s + 1) * chunkSize ≤ m * chunkSize := Nat.mul_le_mul_right chunkSize hsm
-  simpa [Nat.add_mul, Nat.one_mul] using hmul
+  have hmul := Nat.mul_le_mul_right chunkSize (Nat.lt_of_lt_of_le hs (Nat.min_le_right 16 m))
+  rwa [Nat.succ_mul] at hmul
 
 /-- Every dynamic-kernel chunk slot offset `s * matmulChunkSize k` is 64-byte aligned. -/
 theorem dynKernelSlot_aligned (s k : Nat) :
     (s * matmulChunkSize k) % 64 = 0 := by
-  have hcs : matmulChunkSize k % 64 = 0 := alignUp_dvd (2 * k) 64 (by omega)
-  rw [Nat.mul_mod, hcs, Nat.mul_zero, Nat.zero_mod]
+  unfold matmulChunkSize Program.dmaLineBytes
+  rw [Nat.mul_mod, alignUp_dvd_64 (2 * k), Nat.mul_zero, Nat.zero_mod]
 
 /-- The dynamic kernel round stride `(if m > 1 then m else b) * chunkSize` never exceeds
     the total runtime kernel span `b * m * chunkSize`. -/
@@ -245,17 +244,14 @@ theorem dynKernelRound_le_total (b m chunkSize : Nat) (hb : 1 ≤ b) (hm : 1 ≤
     (if m > 1 then m else b) * chunkSize ≤ b * m * chunkSize := by
   apply Nat.mul_le_mul_right
   split
-  · have h1 : 1 * m ≤ b * m := Nat.mul_le_mul_right m hb
-    simpa using h1
-  · have h1 : b * 1 ≤ b * m := Nat.mul_le_mul_left b hm
-    simpa using h1
+  · simpa using Nat.mul_le_mul_right m hb
+  · simpa using Nat.mul_le_mul_left b hm
 
 /-- Every batch slice `h < b` of size `m * chunkSize` fits inside the total kernel span `b * m * chunkSize`. -/
 theorem dynKernelBatch_end_le_total (h b m chunkSize : Nat) (hh : h < b) :
     h * (m * chunkSize) + m * chunkSize ≤ b * (m * chunkSize) := by
-  have hhb : h + 1 ≤ b := by omega
-  have hmul : (h + 1) * (m * chunkSize) ≤ b * (m * chunkSize) := Nat.mul_le_mul_right _ hhb
-  simpa [Nat.add_mul, Nat.one_mul] using hmul
+  have hmul := Nat.mul_le_mul_right (m * chunkSize) hh
+  rwa [Nat.succ_mul] at hmul
 
 /-- Row-slicing `M` into chunks of at most 16 rows produces valid slice bounds
     `1 ≤ Mi ≤ 16` and `m0 + Mi ≤ M` for every slice index `si < ceilDiv M 16`. -/
@@ -264,8 +260,15 @@ theorem matmulRowSlice_partition_bounds (m si : Nat) (hsi : si < ceilDiv m 16) :
     let mi := min 16 (m - m0)
     1 ≤ mi ∧ mi ≤ 16 ∧ m0 + mi ≤ m := by
   dsimp only
-  simp [ceilDiv] at hsi
-  omega
+  simp only [ceilDiv, show ((16 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte] at hsi
+  have hmul : si * 16 + 16 ≤ m + 15 := by
+    rw [← Nat.succ_mul]
+    exact Nat.le_trans (Nat.mul_le_mul_right 16 hsi) (Nat.div_mul_le_self (m + 15) 16)
+  have hlt : si * 16 < m :=
+    Nat.lt_of_add_lt_add_right (Nat.lt_of_lt_of_le (Nat.lt_succ_self (si * 16 + 15)) hmul)
+  exact ⟨Nat.le_min.mpr ⟨Nat.zero_lt_succ 15, Nat.sub_pos_of_lt hlt⟩,
+    Nat.min_le_left _ _,
+    Nat.le_trans (Nat.add_le_add_left (Nat.min_le_right 16 _) _) (Nat.le_of_eq (Nat.add_sub_of_le (Nat.le_of_lt hlt)))⟩
 
 /-- Every per-batch interval `[bIdx * (totalM * row) + m0 * row, bIdx * (totalM * row) + (m0 + mi) * row)`
     of a row slice `(m0, mi)` with `m0 + mi ≤ totalM` lies within `[0, b * (totalM * row))`. -/
@@ -273,11 +276,9 @@ theorem matmulRowSlice_end_le_total (bIdx b m0 mi totalM row : Nat)
     (hb : bIdx < b) (hslice : m0 + mi ≤ totalM) :
     bIdx * (totalM * row) + m0 * row + mi * row ≤ b * (totalM * row) := by
   have h1 : m0 * row + mi * row ≤ totalM * row := by
-    rw [← Nat.add_mul]
-    exact Nat.mul_le_mul_right row hslice
-  have h2 : bIdx * (totalM * row) + totalM * row ≤ b * (totalM * row) :=
-    dynKernelBatch_end_le_total bIdx b totalM row hb
-  omega
+    rw [← Nat.add_mul]; exact Nat.mul_le_mul_right row hslice
+  exact Nat.le_trans (Nat.add_assoc _ _ _ ▸ Nat.add_le_add_left h1 _)
+    (dynKernelBatch_end_le_total bIdx b totalM row hb)
 
 /-- Any two disjoint row slices `(m0a, ma)` and `(m0b, mb)` (`m0a + ma ≤ m0b`, `m0b + mb ≤ totalM`)
     have pairwise disjoint per-batch byte intervals across all batch pairs `(ba, bb)`. -/
@@ -290,22 +291,19 @@ theorem matmulRowSlice_disjoint (ba bb m0a ma m0b mb totalM row : Nat)
     hiA ≤ loB ∨ hiB ≤ loA := by
   dsimp only
   by_cases hlt : ba < bb
-  · left
-    have h1 : ba * (totalM * row) + m0a * row + ma * row ≤ bb * (totalM * row) :=
-      matmulRowSlice_end_le_total ba bb m0a ma totalM row hlt (by omega)
-    omega
+  · exact Or.inl (Nat.le_trans
+      (matmulRowSlice_end_le_total ba bb m0a ma totalM row hlt
+        (Nat.le_trans hab (Nat.le_trans (Nat.le_add_right m0b mb) hb)))
+      (Nat.le_add_right _ _))
   · by_cases heq : ba = bb
-    · left
-      subst heq
+    · subst heq
       have h1 : m0a * row + ma * row ≤ m0b * row := by
-        rw [← Nat.add_mul]
-        exact Nat.mul_le_mul_right row hab
-      omega
-    · right
-      have hgt : bb < ba := by omega
-      have h1 : bb * (totalM * row) + m0b * row + mb * row ≤ ba * (totalM * row) :=
-        matmulRowSlice_end_le_total bb ba m0b mb totalM row hgt hb
-      omega
+        rw [← Nat.add_mul]; exact Nat.mul_le_mul_right row hab
+      exact Or.inl (Nat.add_assoc _ _ _ ▸ Nat.add_le_add_left h1 _)
+    · exact Or.inr (Nat.le_trans
+        (matmulRowSlice_end_le_total bb ba m0b mb totalM row
+          (Nat.lt_of_le_of_ne (Nat.le_of_not_lt hlt) (Ne.symm heq)) hb)
+        (Nat.le_add_right _ _))
 
 
 -- ============================================================================

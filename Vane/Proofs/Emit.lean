@@ -206,7 +206,8 @@ theorem neConv_quant_bit27_legal (wide3x3 hasZP : Bool) (wKind : UInt32) :
 theorem neConv_neTile_wu_invariant (t : Tiling) (hSum : t.f + t.fat ≤ t.logNE)
     (hWu : t.logNE - t.f - t.fat ≤ 3) :
     t.wu ≤ 3 ∧ t.wu + t.f + t.fat = t.logNE := by
-  unfold Tiling.wu; omega
+  unfold Tiling.wu
+  exact ⟨hWu, by rw [Nat.add_assoc, Nat.sub_sub, Nat.sub_add_cancel hSum]⟩
 
 /-- `ConvSpec` 1×1 `convCfg` field bounds: for any 1×1 stride-`(1,1)` `ConvSpec` with positive dims,
     `(kw=1, kh=1, sx=1, sy=1, pl=0, pt=0, hx=1, vy=1)` and `outHq = h > 0`, `outWq = w > 0`. -/
@@ -370,15 +371,18 @@ private theorem checkConvDenseChunks64KLoop_sound
         convDenseGroupChunkBytes sh t extraChunkBytes hasBiasInKernel g % 64 = 0 ∧
         convDenseGroupChunkBytes sh t extraChunkBytes hasBiasInKernel g ≤ maxKernelChunkBytes := by
   intro rem; induction rem with
-  | zero => intro g0 hrem _ g hge hlt; omega
+  | zero =>
+    intro g0 hrem _ g hge hlt
+    exact absurd (Nat.lt_of_le_of_lt hge hlt) (Nat.not_lt.mpr (Nat.le_of_sub_eq_zero hrem.symm))
   | succ r ih =>
     intro g0 hrem hOk g hge hlt hPos
     unfold checkConvDenseChunks64KLoop at hOk; simp only [Nat.lt_of_le_of_lt hge hlt, ↓reduceIte] at hOk
     by_cases hEq : g = g0
     · subst hEq; simp only [hPos, ↓reduceIte] at hOk
       exact ⟨alignUp_dvd_64 _, Nat.le_of_not_lt (except_ite_prop_error_ok hOk).1⟩
-    · exact ih (g0 + 1) (by omega)
-        (by split at hOk <;> first | exact (except_ite_prop_error_ok hOk).2 | exact hOk) g (by omega) hlt hPos
+    · exact ih (g0 + 1) (by rw [Nat.sub_add_eq, ← hrem, Nat.add_sub_cancel])
+        (by split at hOk <;> first | exact (except_ite_prop_error_ok hOk).2 | exact hOk)
+        g (Nat.lt_of_le_of_ne hge (Ne.symm hEq)) hlt hPos
 
 /-- Direct soundness of `Vane.Tiling.checkConvDenseChunks64K` (called by `chooseConvTaskPlan`
     and `ChannelSplit`): whenever `sh.isSparse = false` and `checkConvDenseChunks64K = .ok ()`,
@@ -424,9 +428,11 @@ theorem pe_peTileM_matches_verifier (twoSource : Bool) (k th : Nat)
     (hkLo : 4 ≤ k) (hkHi : k ≤ peMaxK twoSource) :
     peTileM twoSource k th = min ((if twoSource then 8 else 9) - k) (ceilLog2 th) ∧
     peTileM twoSource k th < 16 ∧ k < 16 := by
+  let _ := hkLo
   unfold peTileM peMaxK at *
-  have h9 : (if twoSource then 8 else 9) ≤ 9 := by cases twoSource <;> decide
-  exact ⟨rfl, Nat.lt_of_le_of_lt (Nat.min_le_left _ _) (by omega), Nat.lt_of_le_of_lt hkHi (by omega)⟩
+  have h16 : (if twoSource then 8 else 9) < 16 := by cases twoSource <;> exact Nat.ble_eq.mp rfl
+  exact ⟨rfl, Nat.lt_of_le_of_lt (Nat.le_trans (Nat.min_le_left _ _) (Nat.sub_le _ _)) h16,
+    Nat.lt_of_le_of_lt hkHi h16⟩
 
 /-- `broadcastDims` legality: whenever `broadcastDims s1 s2 = .ok out`, the emitted `peBcast` flags
     satisfy BOTH `Vane.Verify` broadcast invariants:
@@ -463,8 +469,14 @@ theorem pe_broadcastDims_verifier_legal (s1 s2 out : TensorDims)
       ¬ ((if a != max a b then 1 else 0) = 1 ∧ (if b != max a b then 1 else 0) = 1) := by
     intro a b ha hb h1 h2
     have hne : ∀ x m : Nat, (if x != m then 1 else 0) = 1 → x ≠ m := fun x m h he => by simp [he] at h
-    exact ⟨fun h => by have := hne _ _ h; omega, fun h => by have := hne _ _ h; omega,
-           fun ⟨hA, hB⟩ => by have := hne _ _ hA; have := hne _ _ hB; omega⟩
+    refine ⟨fun h => ?_, fun h => ?_, fun ⟨hA, hB⟩ => ?_⟩
+    · have hneA := hne _ _ h
+      exact Nat.lt_of_le_of_ne (Nat.le_trans ha (Nat.le_max_left a b)) (h1.resolve_right hneA ▸ hneA)
+    · have hneB := hne _ _ h
+      exact Nat.lt_of_le_of_ne (Nat.le_trans hb (Nat.le_max_right a b)) (h2.resolve_right hneB ▸ hneB)
+    · by_cases hle : a ≤ b
+      · exact hne _ _ hB (Nat.max_eq_right hle).symm
+      · exact hne _ _ hA (Nat.max_eq_left (Nat.le_of_not_le hle)).symm
   unfold broadcastDims at hOk
   obtain ⟨_, _, _, _, _, _, hv1, hv2, ha1, ha2, ha3, ha4, hOk⟩ := except_bind_6 hOk
   obtain ⟨_, _, ha5, ha6, hOk⟩ := except_bind_2 hOk; cases hOk
@@ -621,7 +633,8 @@ theorem dmaView_packOut_dma_tile_bounds (n c h w : Nat)
         dsimp [alignedExt]
         rw [show rawExt = 2 * w + ((h - 1) * rSt + (c - 1) * pSt + (n - 1) * bSt) by dsimp [rawExt]; simp only [Nat.add_assoc],
             alignUp_add_dvd _ _ 64 hTail64]
-    _ = ((h - 1) * rSt + rSt) + (c - 1) * pSt + (n - 1) * bSt := by omega
+    _ = ((h - 1) * rSt + rSt) + (c - 1) * pSt + (n - 1) * bSt := by
+        rw [← Nat.add_assoc, ← Nat.add_assoc, Nat.add_comm rSt]
     _ = ((c - 1) * pSt + pSt) + (n - 1) * bSt := by rw [pred_mul_add hh, Nat.add_comm pSt]
     _ = (n - 1) * bSt + bSt := by rw [pred_mul_add hc, Nat.add_comm bSt]
     _ = n * bSt := pred_mul_add hn
@@ -648,8 +661,11 @@ theorem dmaView_packOut_strip_dma_bounds (slotOff rowOff stripH fullH c w : Nat)
       alignUp_add_dvd _ _ 64 hTail64, ← Nat.add_assoc, Nat.add_comm rSt, pred_mul_add hStrip]
   refine ⟨add_mod_zero_of_both hSlot64 (mul_mod_zero_of_right hRow64), alignUp_dvd_64 rawExt, ?_⟩
   have hRowFit : rowOff * rSt + stripH * rSt ≤ pSt := by rw [← Nat.add_mul]; exact Nat.mul_le_mul_right rSt hBound
-  have hSplitC := pred_mul_add hc (s := pSt)
-  rw [hExtEq]; dsimp [subOff]; omega
+  rw [hExtEq]; dsimp only [subOff]
+  calc slotOff + rowOff * rSt + (stripH * rSt + (c - 1) * pSt)
+      = slotOff + ((rowOff * rSt + stripH * rSt) + (c - 1) * pSt) := by simp only [Nat.add_assoc]
+    _ ≤ slotOff + (pSt + (c - 1) * pSt) := Nat.add_le_add_left (Nat.add_le_add_right hRowFit _) _
+    _ = slotOff + c * pSt := by rw [Nat.add_comm pSt, pred_mul_add hc]
 
 -- ============================================================================
 -- 4E. Engine Family 5: `neMatmul` → Verifier Soundness
