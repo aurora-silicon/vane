@@ -551,3 +551,164 @@ func TestEvalGraphResizeAndUpsample(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalGraphPhaseDCompareLogicalWhereArgExtremumCast(t *testing.T) {
+	// End-to-end Phase D graph exercising all 13 operators:
+	//   Inputs: a [2, 2, 4], b [1, 1, 4], alt [2, 2, 4]
+	//   1. gt  = greater(a, b)           (broadcasting b along C,H)
+	//   2. eq  = equal(a, b)
+	//   3. lt  = less(a, b)
+	//   4. ge  = GreaterOrEqual(a, b)    (PascalCase alias)
+	//   5. le  = less_or_equal(a, b)
+	//   6. nlt = not(lt)
+	//   7. m1  = and(ge, nlt)
+	//   8. m2  = or(gt, eq)
+	//   9. mx  = xor(m1, lt)
+	//  10. sel = where(m2, a, alt)       (alt contains ±Inf/NaN on unselected positions!)
+	//  11. ci  = cast(sel, to="int32")   (truncates fractional values toward zero)
+	//  12. amx = argmax(ci, axis=-1, select_last_index=true)
+	//  13. amn = argmin(ci, axis=3)
+	rawJSON := `{
+		"target": "h17",
+		"inputs": [
+			{"name": "a", "c": 2, "h": 2, "w": 4},
+			{"name": "b", "c": 1, "h": 1, "w": 4},
+			{"name": "alt", "c": 2, "h": 2, "w": 4}
+		],
+		"nodes": [
+			{"id": "gt", "op": "greater", "inputs": ["a", "b"]},
+			{"id": "eq", "op": "equal", "inputs": ["a", "b"]},
+			{"id": "lt", "op": "less", "inputs": ["a", "b"]},
+			{"id": "ge", "op": "GreaterOrEqual", "inputs": ["a", "b"]},
+			{"id": "le", "op": "less_or_equal", "inputs": ["a", "b"]},
+			{"id": "nlt", "op": "not", "inputs": ["lt"]},
+			{"id": "m1", "op": "and", "inputs": ["ge", "nlt"]},
+			{"id": "m2", "op": "or", "inputs": ["gt", "eq"]},
+			{"id": "mx", "op": "xor", "inputs": ["m1", "lt"]},
+			{"id": "sel", "op": "where", "inputs": ["m2", "a", "alt"]},
+			{"id": "ci", "op": "cast", "inputs": ["sel"], "to": "int32"},
+			{"id": "amn", "op": "argmin", "inputs": ["ci"], "axis": 3},
+			{"id": "amx", "op": "argmax", "inputs": ["ci"], "axis": -1, "select_last_index": true}
+		]
+	}`
+	var spec GraphSpec
+	if err := json.Unmarshal([]byte(rawJSON), &spec); err != nil {
+		t.Fatalf("unmarshal Phase D graph JSON: %v", err)
+	}
+
+	a, _ := NewTensor(1, 2, 2, 4)
+	aVals := []float64{
+		// c=0, h=0: compare vs b=[0, 1, -1, 2] -> >= at idx 0, 2, 3
+		0.0, 0.5, 2.75, 2.5,
+		// c=0, h=1: >= at idx 1, 2
+		-1.5, 3.9, 3.1, -0.5,
+		// c=1, h=0: >= at idx 0, 1, 2, 3
+		1.25, 1.0, -0.25, 4.75,
+		// c=1, h=1: >= at idx 2
+		-2.75, 0.25, -1.0, 1.5,
+	}
+	for i, v := range aVals {
+		a.Data[i] = fp16.FromFloat64(v)
+	}
+	// Put -0.0 at index 0 to test -0.0 == +0.0 through the full graph.
+	a.Data[0] = fp16.NegZero
+
+	b := makeConstTensor(1, 1, 4, []float64{0.0, 1.0, -1.0, 2.0})
+
+	// Populate alt with ±Inf and NaN wherever m2 is true (unselected), and finite values wherever m2 is false (selected).
+	alt, _ := NewTensor(1, 2, 2, 4)
+	for i := range alt.Data {
+		alt.Data[i] = fp16.QuietNaN
+	}
+	// Selected positions of alt (where a < b):
+	// c=0,h=0,w=1 (0.5 < 1.0) -> -2.75 (truncates to -2)
+	alt.Data[alt.Index(0, 0, 0, 1)] = fp16.FromFloat64(-2.75)
+	// c=0,h=1,w=0 (-1.5 < 0.0) -> -5.5 (truncates to -5)
+	alt.Data[alt.Index(0, 0, 1, 0)] = fp16.FromFloat64(-5.5)
+	// c=0,h=1,w=3 (-0.5 < 2.0) -> 3.8 (truncates to 3, ties with a[0,0,1,1]=3.9 -> 3 and a[0,0,1,2]=3.1 -> 3)
+	alt.Data[alt.Index(0, 0, 1, 3)] = fp16.FromFloat64(3.8)
+	// c=1,h=1,w=0 (-2.75 < 0.0) -> -3.2 (truncates to -3)
+	alt.Data[alt.Index(0, 1, 1, 0)] = fp16.FromFloat64(-3.2)
+	// c=1,h=1,w=1 (0.25 < 1.0) -> 0.4 (truncates to 0)
+	alt.Data[alt.Index(0, 1, 1, 1)] = fp16.FromFloat64(0.4)
+	// c=1,h=1,w=3 (1.5 < 2.0) -> 0.9 (truncates to 0)
+	alt.Data[alt.Index(0, 1, 1, 3)] = fp16.FromFloat64(0.9)
+	// Also test +Inf in an unselected alt slot
+	alt.Data[alt.Index(0, 0, 0, 0)] = fp16.PosInf
+	alt.Data[alt.Index(0, 1, 0, 3)] = fp16.NegInf
+
+	inps := map[string]Tensor{"a": a, "b": b, "alt": alt}
+	gotQ, envQ, err := EvalGraphQ1516(spec, inps, nil)
+	if err != nil {
+		t.Fatalf("EvalGraphQ1516 Phase D failed: %v", err)
+	}
+	gotF, envF, err := EvalGraphF64(spec, inps, nil)
+	if err != nil {
+		t.Fatalf("EvalGraphF64 Phase D failed: %v", err)
+	}
+
+	// Verify exact match between Q15.16 and F64 modes across every intermediate node
+	for id, qT := range envQ {
+		fT := envF[id]
+		assertExactTensor(t, "Phase D Q vs F "+id, qT, fT)
+	}
+
+	// Manually verify key outputs:
+	// mx = xor(ge & !lt, lt) must be all-true (1.0) because a,b are finite so ge == !lt
+	for i, bits := range envQ["mx"].Data {
+		if bits != fp16True {
+			t.Fatalf("mx[%d] = 0x%04x, want 0x3c00", i, bits)
+		}
+	}
+	// ci rows after Where + Cast(int32):
+	// (c=0,h=0): [0, -2, 2, 2] -> argmax(last)=3, argmin(first)=1
+	// (c=0,h=1): [-5, 3, 3, 3] -> argmax(last)=3, argmin(first)=0
+	// (c=1,h=0): [1, 1, 0, 4]  -> argmax(last)=3, argmin(first)=2
+	// (c=1,h=1): [-3, 0, -1, 0] -> argmax(last)=3, argmin(first)=0
+	wantAmx := mkF64Tensor(t, 1, 2, 2, 1, []float64{3, 3, 3, 3})
+	wantAmn := mkF64Tensor(t, 1, 2, 2, 1, []float64{1, 0, 2, 0})
+	assertExactTensor(t, "Phase D amx(Q)", gotQ, wantAmx)
+	assertExactTensor(t, "Phase D amx(F)", gotF, wantAmx)
+	assertExactTensor(t, "Phase D amn(Q)", envQ["amn"], wantAmn)
+
+	// Fail-closed negative graph tests for Phase D ops
+	keepFalse := false
+	ax4 := 4
+	axNeg5 := -5
+	badNodes := []struct {
+		name string
+		node GraphNodeSpec
+	}{
+		{"equal_1_input", GraphNodeSpec{ID: "bad", Op: "equal", Inputs: []string{"a"}}},
+		{"equal_3_inputs", GraphNodeSpec{ID: "bad", Op: "equal", Inputs: []string{"a", "b", "alt"}}},
+		{"greater_unknown_in", GraphNodeSpec{ID: "bad", Op: "greater", Inputs: []string{"a", "missing"}}},
+		{"and_1_input", GraphNodeSpec{ID: "bad", Op: "and", Inputs: []string{"a"}}},
+		{"not_2_inputs", GraphNodeSpec{ID: "bad", Op: "not", Inputs: []string{"a", "b"}}},
+		{"where_2_inputs", GraphNodeSpec{ID: "bad", Op: "where", Inputs: []string{"a", "b"}}},
+		{"where_4_inputs", GraphNodeSpec{ID: "bad", Op: "where", Inputs: []string{"a", "b", "alt", "a"}}},
+		{"argmax_2_inputs", GraphNodeSpec{ID: "bad", Op: "argmax", Inputs: []string{"a", "b"}}},
+		{"argmax_keepdims_false", GraphNodeSpec{ID: "bad", Op: "argmax", Inputs: []string{"a"}, KeepDims: &keepFalse}},
+		{"argmax_axis_4", GraphNodeSpec{ID: "bad", Op: "argmax", Inputs: []string{"a"}, Axis: &ax4}},
+		{"argmin_axis_neg5", GraphNodeSpec{ID: "bad", Op: "argmin", Inputs: []string{"a"}, Axis: &axNeg5}},
+		{"argmax_nan_input", GraphNodeSpec{ID: "bad", Op: "argmax", Inputs: []string{"alt"}}},
+		{"cast_missing_to", GraphNodeSpec{ID: "bad", Op: "cast", Inputs: []string{"a"}}},
+		{"cast_bad_to", GraphNodeSpec{ID: "bad", Op: "cast", Inputs: []string{"a"}, To: "bfloat16"}},
+		{"cast_2_inputs", GraphNodeSpec{ID: "bad", Op: "cast", Inputs: []string{"a", "b"}, To: "bool"}},
+		{"cast_nonfinite_to_int", GraphNodeSpec{ID: "bad", Op: "cast", Inputs: []string{"alt"}, To: "int32"}},
+		{"cast_neg_to_uint8", GraphNodeSpec{ID: "bad", Op: "cast", Inputs: []string{"a"}, To: "uint8"}},
+		{"unsupported_op", GraphNodeSpec{ID: "bad", Op: "not_equal", Inputs: []string{"a", "b"}}},
+	}
+	for _, tc := range badNodes {
+		badSpec := GraphSpec{
+			Target: "h17",
+			Inputs: spec.Inputs,
+			Nodes:  []GraphNodeSpec{tc.node},
+		}
+		if _, _, err := EvalGraphQ1516(badSpec, inps, nil); err == nil {
+			t.Fatalf("expected EvalGraphQ1516 error for Phase D %s", tc.name)
+		}
+		if _, _, err := EvalGraphF64(badSpec, inps, nil); err == nil {
+			t.Fatalf("expected EvalGraphF64 error for Phase D %s", tc.name)
+		}
+	}
+}

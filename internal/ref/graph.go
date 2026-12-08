@@ -158,63 +158,66 @@ type GraphQuantSpec struct {
 // Note: Bias is stored as json.RawMessage so the same JSON field name "bias" can hold
 // a filename string or boolean on conv nodes, or a numeric scalar on PE chain nodes.
 type GraphNodeSpec struct {
-	ID            string          `json:"id"`
-	Op            string          `json:"op"`
-	Inputs        []string        `json:"inputs"`
-	OutPlacement  string          `json:"out_placement,omitempty"`
-	Mode          string          `json:"mode,omitempty"`
-	Cin           int             `json:"cin,omitempty"`
-	Cout          int             `json:"cout,omitempty"`
-	K             int             `json:"k,omitempty"`
-	N             int             `json:"n,omitempty"`
-	Stride        int             `json:"stride,omitempty"`
-	Pad           string          `json:"pad,omitempty"`
-	Weights       string          `json:"weights,omitempty"`
-	Quant         *GraphQuantSpec `json:"quant,omitempty"`
-	Bias          json.RawMessage `json:"bias,omitempty"`
-	HasBias       bool            `json:"has_bias,omitempty"`
-	Relu          bool            `json:"relu,omitempty"`
-	Act           *GraphActSpec   `json:"act,omitempty"`
-	PeOp          string          `json:"pe_op,omitempty"`
-	Alpha         *float64        `json:"alpha,omitempty"`
-	Beta          *float64        `json:"beta,omitempty"`
-	InScale       *float64        `json:"in_scale,omitempty"`
-	Scale         *float64        `json:"scale,omitempty"`
-	Scalar        *float64        `json:"scalar,omitempty"`
-	KH            int             `json:"kh,omitempty"`
-	KW            int             `json:"kw,omitempty"`
-	SH            int             `json:"sh,omitempty"`
-	SW            int             `json:"sw,omitempty"`
-	DH            int             `json:"dh,omitempty"`
-	DW            int             `json:"dw,omitempty"`
-	PT            int             `json:"pt,omitempty"`
-	PB            int             `json:"pb,omitempty"`
-	PL            int             `json:"pl,omitempty"`
-	PR            int             `json:"pr,omitempty"`
-	Group         int             `json:"group,omitempty"`
-	Strides       []int           `json:"strides,omitempty"`
-	Dilations     []int           `json:"dilations,omitempty"`
-	Pads          []int           `json:"pads,omitempty"`
-	OutputPadding []int           `json:"output_padding,omitempty"`
-	ExcludePad    *bool           `json:"exclude_pad,omitempty"`
-	ReduceOp      string          `json:"reduce_op,omitempty"`
-	Axes          string          `json:"axes,omitempty"`
-	Eps           *float64        `json:"eps,omitempty"`
-	Perm          []int           `json:"perm,omitempty"`
-	Begin         []int           `json:"begin,omitempty"`
-	End           []int           `json:"end,omitempty"`
-	Step          []int           `json:"step,omitempty"`
-	Axis          *int            `json:"axis,omitempty"`
-	OutShape      []int           `json:"out_shape,omitempty"`
-	Blocksize     int             `json:"blocksize,omitempty"`
-	ConstantValue *float64        `json:"constant_value,omitempty"`
-	Sizes         []int           `json:"sizes,omitempty"`
-	Scales        []float64       `json:"scales,omitempty"`
-	CoordMode     string          `json:"coord_mode,omitempty"`
-	NearestMode   string          `json:"nearest_mode,omitempty"`
-	Heads         int             `json:"heads,omitempty"`
-	TransposeA    bool            `json:"transpose_a,omitempty"`
-	TransposeB    bool            `json:"transpose_b,omitempty"`
+	ID              string          `json:"id"`
+	Op              string          `json:"op"`
+	Inputs          []string        `json:"inputs"`
+	OutPlacement    string          `json:"out_placement,omitempty"`
+	Mode            string          `json:"mode,omitempty"`
+	Cin             int             `json:"cin,omitempty"`
+	Cout            int             `json:"cout,omitempty"`
+	K               int             `json:"k,omitempty"`
+	N               int             `json:"n,omitempty"`
+	Stride          int             `json:"stride,omitempty"`
+	Pad             string          `json:"pad,omitempty"`
+	Weights         string          `json:"weights,omitempty"`
+	Quant           *GraphQuantSpec `json:"quant,omitempty"`
+	Bias            json.RawMessage `json:"bias,omitempty"`
+	HasBias         bool            `json:"has_bias,omitempty"`
+	Relu            bool            `json:"relu,omitempty"`
+	Act             *GraphActSpec   `json:"act,omitempty"`
+	PeOp            string          `json:"pe_op,omitempty"`
+	Alpha           *float64        `json:"alpha,omitempty"`
+	Beta            *float64        `json:"beta,omitempty"`
+	InScale         *float64        `json:"in_scale,omitempty"`
+	Scale           *float64        `json:"scale,omitempty"`
+	Scalar          *float64        `json:"scalar,omitempty"`
+	KH              int             `json:"kh,omitempty"`
+	KW              int             `json:"kw,omitempty"`
+	SH              int             `json:"sh,omitempty"`
+	SW              int             `json:"sw,omitempty"`
+	DH              int             `json:"dh,omitempty"`
+	DW              int             `json:"dw,omitempty"`
+	PT              int             `json:"pt,omitempty"`
+	PB              int             `json:"pb,omitempty"`
+	PL              int             `json:"pl,omitempty"`
+	PR              int             `json:"pr,omitempty"`
+	Group           int             `json:"group,omitempty"`
+	Strides         []int           `json:"strides,omitempty"`
+	Dilations       []int           `json:"dilations,omitempty"`
+	Pads            []int           `json:"pads,omitempty"`
+	OutputPadding   []int           `json:"output_padding,omitempty"`
+	ExcludePad      *bool           `json:"exclude_pad,omitempty"`
+	ReduceOp        string          `json:"reduce_op,omitempty"`
+	Axes            string          `json:"axes,omitempty"`
+	Eps             *float64        `json:"eps,omitempty"`
+	Perm            []int           `json:"perm,omitempty"`
+	Begin           []int           `json:"begin,omitempty"`
+	End             []int           `json:"end,omitempty"`
+	Step            []int           `json:"step,omitempty"`
+	Axis            *int            `json:"axis,omitempty"`
+	OutShape        []int           `json:"out_shape,omitempty"`
+	Blocksize       int             `json:"blocksize,omitempty"`
+	ConstantValue   *float64        `json:"constant_value,omitempty"`
+	Sizes           []int           `json:"sizes,omitempty"`
+	Scales          []float64       `json:"scales,omitempty"`
+	CoordMode       string          `json:"coord_mode,omitempty"`
+	NearestMode     string          `json:"nearest_mode,omitempty"`
+	Heads           int             `json:"heads,omitempty"`
+	TransposeA      bool            `json:"transpose_a,omitempty"`
+	TransposeB      bool            `json:"transpose_b,omitempty"`
+	KeepDims        *bool           `json:"keepdims,omitempty"`
+	SelectLastIndex bool            `json:"select_last_index,omitempty"`
+	To              string          `json:"to,omitempty"`
 }
 
 // EffectiveCin returns Cin if set, otherwise K (for linear nodes).
@@ -1059,6 +1062,98 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				TransposeB: nd.TransposeB,
 				Scale:      nd.Scale,
 			}, exactHW)
+
+		case "equal", "greater", "less", "greater_or_equal", "greaterorequal", "less_or_equal", "lessorequal":
+			if len(nd.Inputs) != 2 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 2 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			a, ok1 := env[nd.Inputs[0]]
+			if !ok1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			b, ok2 := env[nd.Inputs[1]]
+			if !ok2 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
+			}
+			out, err = Compare(a, b, CompareOp(strings.ToLower(nd.Op)))
+
+		case "and", "or", "xor":
+			if len(nd.Inputs) != 2 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 2 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			a, ok1 := env[nd.Inputs[0]]
+			if !ok1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			b, ok2 := env[nd.Inputs[1]]
+			if !ok2 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
+			}
+			out, err = LogicalBin(a, b, LogicalOp(strings.ToLower(nd.Op)))
+
+		case "not":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			out, err = LogicalNot(x)
+
+		case "where":
+			if len(nd.Inputs) != 3 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 3 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			cond, ok0 := env[nd.Inputs[0]]
+			if !ok0 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			x, ok1 := env[nd.Inputs[1]]
+			if !ok1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
+			}
+			y, ok2 := env[nd.Inputs[2]]
+			if !ok2 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[2])
+			}
+			out, err = Where(cond, x, y)
+
+		case "argmax", "arg_max", "argmin", "arg_min":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			axis := 0
+			if nd.Axis != nil {
+				axis = *nd.Axis
+			}
+			keepDims := true
+			if nd.KeepDims != nil {
+				keepDims = *nd.KeepDims
+			}
+			lowOp := strings.ToLower(nd.Op)
+			if lowOp == "argmax" || lowOp == "arg_max" {
+				out, err = ArgMax(x, axis, keepDims, nd.SelectLastIndex)
+			} else {
+				out, err = ArgMin(x, axis, keepDims, nd.SelectLastIndex)
+			}
+
+		case "cast":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			if strings.TrimSpace(nd.To) == "" {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): missing required field 'to'", nd.ID, nd.Op)
+			}
+			out, err = Cast(x, nd.To)
 
 		default:
 			return Tensor{}, nil, fmt.Errorf("node %q: unsupported op %q", nd.ID, nd.Op)
