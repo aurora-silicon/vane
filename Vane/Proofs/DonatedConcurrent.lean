@@ -5,6 +5,7 @@ public import Vane.Spec.MachineMicroOp
 import Vane.Proofs.BackendDag
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.ConcurrentSync.Core
+import Vane.Proofs.MachineFootprint.Concurrency
 import Vane.Proofs.MachineFootprint.Refinement
 public import Vane.Backend.ValidateDag
 
@@ -317,63 +318,27 @@ theorem validateDonationsHwxRaw_elim
 -- 4. Micro-Op Read/Write Classification & Trace Ordering
 -- ============================================================================
 
-private def opSrc1Target : DecodedTaskOp → MemTarget
-  | .oneSrc _ _ _ src _ _ _ _ => src.target
-  | .twoSrc _ _ _ _ _ _ _ _ _ src1 _ _ _ _ _ _ => src1.target
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ _ _ => src.target
-  | .pePool _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ => src.target
-  | .nePool _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ => src.target
-  | .peReduce _ _ _ _ _ _ src _ _ _ => src.target
-  | .neChannelReduce _ _ _ _ src _ _ _ => src.target
-  | .neView _ _ _ _ _ src _ _ _ => src.target
-  | .neMatmul _ _ _ _ _ _ src _ _ _ => src.target
+/-- `m`'s task footprint records a DRAM read of `inS`. -/
+private def microReadsInputSurf (info : HwxInfo) (fps : Array VerifiedTaskFootprint)
+    (inS : ValidatedSurface) (m : MicroOp) : Prop :=
+  ∃ (hk : m.task < fps.size),
+    ∃ a ∈ fps[m.task].dramAccesses.toList, ∃ nm,
+      a.resource = .surface (surfaceIndexOf info inS) nm ∧ a.isWrite = false
 
-private def opKernTarget? : DecodedTaskOp → Option MemTarget
-  | .neMatmul _ _ _ _ _ kern _ _ _ _ => some kern.target
-  | .oneSrc .. | .twoSrc .. | .neConv .. | .pePool .. | .nePool .. | .peReduce .. | .neChannelReduce .. | .neView .. => none
+/-- `m` is an `.r` micro-op whose task footprint records a DRAM write to `out0`. -/
+private def microWritesOutputSurf (info : HwxInfo) (fps : Array VerifiedTaskFootprint)
+    (out0 : ValidatedSurface) (m : MicroOp) : Prop :=
+  ∃ (hi : m.task < fps.size), m = .r m.task ∧
+    ∃ b ∈ fps[m.task].dramAccesses.toList, ∃ nm,
+      b.resource = .surface (surfaceIndexOf info out0) nm ∧ b.isWrite = true
 
-private def opSrc2Target? : DecodedTaskOp → Option MemTarget
-  | .twoSrc _ _ _ _ _ _ _ _ _ _ src2 _ _ _ _ _ => some src2.target
-  | .oneSrc .. | .neConv .. | .pePool .. | .nePool .. | .peReduce .. | .neChannelReduce .. | .neView .. | .neMatmul .. => none
-
-private def opDstTarget : DecodedTaskOp → MemTarget
-  | .oneSrc _ _ _ _ dst _ _ _ => dst.target
-  | .twoSrc _ _ _ _ _ _ _ _ _ _ _ dst _ _ _ _ => dst.target
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ _ _ => dst.target
-  | .pePool _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ => dst.target
-  | .nePool _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ => dst.target
-  | .peReduce _ _ _ _ _ _ _ dst _ _ => dst.target
-  | .neChannelReduce _ _ _ _ _ dst _ _ => dst.target
-  | .neView _ _ _ _ _ _ dst _ _ => dst.target
-  | .neMatmul _ _ _ _ _ _ _ dst _ _ => dst.target
-
-/-- `m` is an `.s1` or `.s2` micro-op whose decoded task reads `.inputSurf inAddr _`. -/
-private def microReadsInputAddr (ops : Array DecodedTaskOp) (inAddr : UInt64) (m : MicroOp) : Prop :=
-  match ops[m.task]? with
-  | none => False
-  | some op =>
-    match m with
-    | .s1 _ => (∃ sp, opSrc1Target op = .inputSurf inAddr sp) ∨
-               (∃ sp, opKernTarget? op = some (.inputSurf inAddr sp))
-    | .s2 _ => ∃ sp, opSrc2Target? op = some (.inputSurf inAddr sp)
-    | _ => False
-
-/-- `m` is an `.r` micro-op whose decoded task writes `.outputSurf outAddr _`. -/
-private def microWritesOutputAddr (ops : Array DecodedTaskOp) (outAddr : UInt64) (m : MicroOp) : Prop :=
-  match ops[m.task]? with
-  | none => False
-  | some op =>
-    match m with
-    | .r _ => ∃ sp, opDstTarget op = .outputSurf outAddr sp
-    | _ => False
-
-/-- Trace-level property: no micro-op after any write to `outAddr` ever reads `inAddr`. -/
-private def NoReadAfterWrite (ops : Array DecodedTaskOp) (inAddr outAddr : UInt64)
-    (tr : List MicroOp) : Prop :=
+/-- Trace-level property: no micro-op after any write to `out0` ever reads `inS`. -/
+private def NoReadAfterWrite (info : HwxInfo) (fps : Array VerifiedTaskFootprint)
+    (inS out0 : ValidatedSurface) (tr : List MicroOp) : Prop :=
   ∀ (trPre trSuf : List MicroOp) (mW : MicroOp),
     tr = trPre ++ mW :: trSuf →
-    microWritesOutputAddr ops outAddr mW →
-    ∀ mR ∈ trSuf, ¬ microReadsInputAddr ops inAddr mR
+    microWritesOutputSurf info fps out0 mW →
+    ∀ mR ∈ trSuf, ¬ microReadsInputSurf info fps inS mR
 
 private theorem dramCovered_surf_access
     {info : HwxInfo} {fp : VerifiedTaskFootprint} {k : Nat} {m : MicroOp} {isW : Bool}
@@ -385,117 +350,17 @@ private theorem dramCovered_surf_access
   rcases hCov with ⟨a, haMem, _, hRes, haW, _, _⟩
   rcases hTgt with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;>
   · rcases hRes with ⟨s, hsFind, haRes⟩
-    have hsAddr : s.sect.addr = surf.sect.addr := by
-      have h := Array.find?_some hsFind
-      exact beq_iff_eq.mp h
+    have h := Array.find?_some hsFind
+    have hsAddr : s.sect.addr = surf.sect.addr := beq_iff_eq.mp h
     exact ⟨a, haMem, s.shortName, by
       rw [haRes, mySurfRes, myFindSurfaceIndex_eq_surfaceIndexOf, surfaceIndexOf_eq_of_addr_eq hsAddr],
       haW⟩
 
-private theorem taskOp_readInput_dramAccess
-    {info : HwxInfo} {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
-    {inS : ValidatedSurface} {m : MicroOp}
-    (hSz : ops.size = fps.size)
-    (hWf : ∀ t (ht : t < ops.size), DecodedTaskOpWf ops[t])
-    (hFp : ∀ t (ht : t < ops.size), TaskOpWithinFootprint info (mySurfRes info) t ops[t] (fps[t]'(hSz ▸ ht)))
-    (hRead : microReadsInputAddr ops inS.sect.addr m) :
-    ∃ (hk : m.task < fps.size),
-      ∃ a ∈ fps[m.task].dramAccesses.toList, ∃ nm,
-        a.resource = .surface (surfaceIndexOf info inS) nm ∧ a.isWrite = false := by
-  unfold microReadsInputAddr at hRead
-  cases hOp : ops[m.task]? with
-  | none => rw [hOp] at hRead; exact False.elim hRead
-  | some op =>
-    rw [hOp] at hRead
-    obtain ⟨hLt, hOpEq⟩ := Array.getElem?_eq_some_iff.mp hOp
-    have hFpK := hOpEq ▸ hFp m.task hLt
-    have hWfK := hOpEq ▸ hWf m.task hLt
-    refine ⟨hSz ▸ hLt, ?_⟩
-    cases m with
-    | s1 _ =>
-      rcases hRead with ⟨sp, hSrc⟩ | ⟨sp, hKern⟩
-      · cases op with
-        | neMatmul _ _ _ _ _ _ _ _ _ _ =>
-          simp only [opSrc1Target] at hSrc
-          exact dramCovered_surf_access (.inl ⟨sp, hSrc⟩) (hFpK.2.2.1 (by rw [hSrc]; intro hc; cases hc))
-        | _ =>
-          simp only [opSrc1Target] at hSrc
-          exact dramCovered_surf_access (.inl ⟨sp, hSrc⟩) (hFpK.2.1 (by rw [hSrc]; intro hc; cases hc))
-      · cases op with
-        | neMatmul _ _ _ _ _ _ _ _ _ _ =>
-          simp only [opKernTarget?, Option.some.injEq] at hKern
-          exact dramCovered_surf_access (.inl ⟨sp, hKern⟩) (hFpK.1 0 hWfK.1 0 hWfK.2.1 0 hWfK.2.2.1)
-        | _ => simp only [opKernTarget?] at hKern; cases hKern
-    | s2 _ =>
-      rcases hRead with ⟨sp, hSrc2⟩
-      cases op with
-      | twoSrc _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
-        simp only [opSrc2Target?, Option.some.injEq] at hSrc2
-        exact dramCovered_surf_access (.inl ⟨sp, hSrc2⟩) (hFpK.2.2.2.2.1 (by rw [hSrc2]; intro hc; cases hc))
-      | _ => simp only [opSrc2Target?] at hSrc2; cases hSrc2
-    | c _ | r _ => exact False.elim hRead
-
-private theorem taskOp_writeOutput_dramAccess
-    {info : HwxInfo} {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
-    {out0 : ValidatedSurface} {m : MicroOp}
-    (hSz : ops.size = fps.size)
-    (hWf : ∀ t (ht : t < ops.size), DecodedTaskOpWf ops[t])
-    (hFp : ∀ t (ht : t < ops.size), TaskOpWithinFootprint info (mySurfRes info) t ops[t] (fps[t]'(hSz ▸ ht)))
-    (hWrite : microWritesOutputAddr ops out0.sect.addr m) :
-    ∃ (hi : m.task < fps.size), m = .r m.task ∧
-      ∃ b ∈ fps[m.task].dramAccesses.toList, ∃ nm,
-        b.resource = .surface (surfaceIndexOf info out0) nm ∧ b.isWrite = true := by
-  unfold microWritesOutputAddr at hWrite
-  cases hOp : ops[m.task]? with
-  | none => rw [hOp] at hWrite; exact False.elim hWrite
-  | some op =>
-    rw [hOp] at hWrite
-    obtain ⟨hLt, hOpEq⟩ := Array.getElem?_eq_some_iff.mp hOp
-    have hFpI := hOpEq ▸ hFp m.task hLt
-    have hWfI := hOpEq ▸ hWf m.task hLt
-    cases m with
-    | r _ =>
-      rcases hWrite with ⟨sp, hDst⟩
-      refine ⟨hSz ▸ hLt, rfl, ?_⟩
-      cases op with
-      | twoSrc _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
-        simp only [opDstTarget] at hDst
-        exact dramCovered_surf_access (.inr ⟨sp, hDst⟩) (hFpI.2.2.2.2.2.2.2.1 (by rw [hDst]; intro hc; cases hc))
-      | neMatmul b m k n _ _ _ dst _ _ =>
-        simp only [opDstTarget] at hDst
-        have hNeL2 : dst.target ≠ .l2 := by rw [hDst]; intro hc; cases hc
-        have hBase64 : dst.base % 64 = 0 := hWfI.2.2.2.2.2.2.1.1
-        have hBase2 : dst.base % 2 = 0 :=
-          Nat.mod_eq_zero_of_dvd (Nat.dvd_trans ⟨32, rfl⟩ (Nat.dvd_of_mod_eq_zero hBase64))
-        have hIsL2F : dst.isL2 = false := by
-          have hRest := hWfI.2.2.2.2.2.2.1.2
-          cases hl : dst.isL2 with
-          | false => rfl
-          | true => simp only [hl, ↓reduceIte] at hRest; exact absurd hRest.1 hNeL2
-        have hTouch : neMatmulDstTouchesCell dst b m n (dst.base / 2) := by
-          unfold neMatmulDstTouchesCell
-          simp only [hIsL2F, Bool.false_eq_true, ↓reduceIte]
-          have h2Base : 2 * (dst.base / 2) = dst.base := by
-            have hd := Nat.div_add_mod dst.base 2
-            rwa [hBase2, Nat.add_zero] at hd
-          rw [h2Base, Nat.sub_self, Nat.zero_div, Nat.zero_mod, Nat.zero_div, Nat.zero_mod]
-          have hAlignPos : 0 < alignUp (2 * n) 64 :=
-            Nat.lt_of_lt_of_le (Nat.mul_pos (Nat.zero_lt_succ 1) hWfI.2.2.2.1) (alignUp64_ge_mf (2 * n))
-          exact ⟨Nat.le_refl _, hWfI.1, hWfI.2.1, hAlignPos⟩
-        exact dramCovered_surf_access (.inr ⟨sp, hDst⟩) (hFpI.2.2.2.2.2.1 hNeL2 (dst.base / 2) hTouch)
-      | _ =>
-        simp only [opDstTarget] at hDst
-        exact dramCovered_surf_access (.inr ⟨sp, hDst⟩) (hFpI.2.2.2.2.1 (by rw [hDst]; intro hc; cases hc))
-    | s1 _ | s2 _ | c _ => exact False.elim hWrite
-
 /-- Every complete concurrent trace of a donation-validated HWX program executes every read of
     the donated input surface strictly before every write to the aliased output surface. -/
 private theorem donated_no_read_after_write
-    {info : HwxInfo} {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
+    {info : HwxInfo} {fps : Array VerifiedTaskFootprint}
     {inS out0 : ValidatedSurface} {tr : List MicroOp} {stEnd : ConcState}
-    (hSz : ops.size = fps.size)
-    (hWf : ∀ t (ht : t < ops.size), DecodedTaskOpWf ops[t])
-    (hFp : ∀ t (ht : t < ops.size), TaskOpWithinFootprint info (mySurfRes info) t ops[t] (fps[t]'(hSz ▸ ht)))
     (hAllHB : ∀ k i (hk : k < fps.size) (hi : i < fps.size),
       (∃ a ∈ fps[k].dramAccesses.toList, ∃ nm,
         a.resource = .surface (surfaceIndexOf info inS) nm ∧ a.isWrite = false) →
@@ -503,10 +368,8 @@ private theorem donated_no_read_after_write
         b.resource = .surface (surfaceIndexOf info out0) nm' ∧ b.isWrite = true) →
       k < i ∧ reachB (buildHBReachTables fps).1 k i = true)
     (hTr : ConcTrace fps initConcState tr stEnd) :
-    NoReadAfterWrite ops inS.sect.addr out0.sect.addr tr := by
-  intro trPre trSuf mW hEq hW mR hInSuf hR
-  obtain ⟨hi, hMW, hWriteAcc⟩ := taskOp_writeOutput_dramAccess hSz hWf hFp hW
-  obtain ⟨hk, hReadAcc⟩ := taskOp_readInput_dramAccess hSz hWf hFp hR
+    NoReadAfterWrite info fps inS out0 tr := by
+  intro trPre trSuf mW hEq ⟨hi, hMW, hWriteAcc⟩ mR hInSuf ⟨hk, hReadAcc⟩
   have hHB : HappensBefore fps mR.task mW.task :=
     (Vane.Proofs.buildHBReachTables_hb_iff fps mR.task mW.task hi).mp
       (hAllHB mR.task mW.task hk hi hReadAcc hWriteAcc).2
@@ -829,536 +692,209 @@ private theorem donSim_sync_newOut
       inInitVal := hSim.inInitVal
       outShape := ⟨yD', yM', hSP.1, rfl, hSz', hLe', (fun hF => by cases hF), hCells'⟩ }
 
-/-- Generic cell-invariant preservation for all four `write*Region` surface updaters. -/
-private theorem array_ofFn_write_donSim_step {α : Type}
-    {yD yM yInit : Surface UInt16} {endCell : Nat}
-    {coord : Nat → Option α} {inRow : Nat → Bool} {outVal : α → Option UInt16} {W : Nat → Prop}
-    (hSzEq : yD.size = yM.size)
-    (hInitLe : yInit.size ≤ yM.size)
+/-- Generic cell-invariant preservation for any `SurfaceWriter` satisfying `WriterWf`. -/
+private theorem writer_donSim_step {wr : SurfaceWriter} (hWr : WriterWf wr)
+    {yD yM yInit : Surface UInt16} {W : Nat → Prop} (v : Nat → Nat → Nat → Option UInt16)
+    (hSzEq : yD.size = yM.size) (hInitLe : yInit.size ≤ yM.size)
     (hCells : ∀ idx, (W idx → yD.getD idx none = yM.getD idx none) ∧
                      (¬ W idx → yM.getD idx none = none ∧ yD.getD idx none = yInit.getD idx none)) :
-    let upd (buf : Surface UInt16) : Surface UInt16 :=
-      Array.ofFn (n := max buf.size endCell) fun i =>
-        match coord i.val with
-        | some c => outVal c
-        | none => if inRow i.val then none else buf.getD i.val none
-    let W' : Nat → Prop := fun idx => W idx ∨ (coord idx).isSome = true ∨ inRow idx = true
-    (upd yD).size = (upd yM).size ∧
-    yInit.size ≤ (upd yM).size ∧
-    (∀ idx, (W' idx → (upd yD).getD idx none = (upd yM).getD idx none) ∧
-            (¬ W' idx → (upd yM).getD idx none = none ∧ (upd yD).getD idx none = yInit.getD idx none)) := by
-  intro upd W'
-  refine ⟨by simp only [upd, Array.size_ofFn, hSzEq],
-    by rw [Array.size_ofFn]; exact Nat.le_trans hInitLe (Nat.le_max_left _ _), fun idx => ?_⟩
-  have hGet (buf : Surface UInt16) (hB : buf.size = yM.size) :
-      (upd buf).getD idx none =
-        if idx < max yM.size endCell then
-          match coord idx with
-          | some c => outVal c
-          | none => if inRow idx then none else buf.getD idx none
-        else none := by
-    dsimp only [upd]
-    rw [hB, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn]
-    by_cases hlt : idx < max yM.size endCell
-    · simp only [hlt, ↓reduceDIte, ↓reduceIte, Option.getD_some]
-    · simp only [hlt, ↓reduceDIte, ↓reduceIte, Option.getD_none]
-  rw [hGet yD hSzEq, hGet yM rfl]
-  constructor
-  · intro hW'
-    by_cases hlt : idx < max yM.size endCell
-    · simp only [hlt, ↓reduceIte]
-      cases hc : coord idx with
-      | some _ => rfl
-      | none =>
-        cases hr : inRow idx with
-        | true => rfl
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          rcases hW' with hW | hSome | hRow
-          · exact (hCells idx).1 hW
-          · simp only [hc, Option.isSome_none, Bool.false_eq_true] at hSome
-          · simp only [hr, Bool.false_eq_true] at hRow
-    · simp only [hlt, ↓reduceIte]
+    let W' : Nat → Prop := fun idx =>
+      W idx ∨ ∀ buf1 buf2 v', buf1.size = buf2.size →
+        (wr.apply buf1 v').getD idx none = (wr.apply buf2 v').getD idx none
+    (wr.apply yD v).size = (wr.apply yM v).size ∧
+    yInit.size ≤ (wr.apply yM v).size ∧
+    (∀ idx, (W' idx → (wr.apply yD v).getD idx none = (wr.apply yM v).getD idx none) ∧
+            (¬ W' idx → (wr.apply yM v).getD idx none = none ∧ (wr.apply yD v).getD idx none = yInit.getD idx none)) := by
+  refine ⟨by rw [hWr.sizeEq, hWr.sizeEq, hSzEq],
+    by rw [hWr.sizeEq]; exact Nat.le_trans hInitLe (Nat.le_max_left _ _), fun idx => ⟨?_, ?_⟩⟩
+  · rintro (hW | hOv)
+    · rcases hWr.cellDichotomy idx with hOv' | hPres
+      · exact hOv' yD yM v hSzEq
+      · rw [hPres yD v, hPres yM v]; exact (hCells idx).1 hW
+    · exact hOv yD yM v hSzEq
   · intro hNotW'
-    have hNotW : ¬ W idx := fun h => hNotW' (.inl h)
-    have hCoordNone : coord idx = none := by
-      cases hc : coord idx with
-      | none => rfl
-      | some _ => exact False.elim (hNotW' (.inr (.inl (by simp only [hc, Option.isSome_some]))))
-    have hRowFalse : inRow idx = false := by
-      cases hr : inRow idx with
-      | false => rfl
-      | true => exact False.elim (hNotW' (.inr (.inr hr)))
-    by_cases hlt : idx < max yM.size endCell
-    · simp only [hlt, ↓reduceIte, hCoordNone, hRowFalse, Bool.false_eq_true]
-      exact (hCells idx).2 hNotW
-    · simp only [hlt, ↓reduceIte]
-      have hNotLtInit : ¬ idx < yInit.size :=
-        fun h => hlt (Nat.lt_of_lt_of_le h (Nat.le_trans hInitLe (Nat.le_max_left _ _)))
-      have hInitNone : yInit.getD idx none = none := by
-        simp only [Array.getD, hNotLtInit, ↓reduceDIte]
-      exact ⟨trivial, hInitNone.symm⟩
+    rcases hWr.cellDichotomy idx with hOv | hPres
+    · exact False.elim (hNotW' (.inr hOv))
+    · rw [hPres yM v, hPres yD v]; exact (hCells idx).2 fun hW => hNotW' (.inl hW)
 
-/-- Unified `.r t` simulation step shared across all four `ProgState.write*Buf` variants
-    (`writeBuf`, `writePeRedBuf`, `writeNeViewBuf`, `writeNeMatmulBuf`). -/
-private theorem donSim_r_generic {α : Type}
+private theorem donSim_preserve
     {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
     {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop}
     {d : DonatedMicroState} {m : MicroProgState}
-    {t : Nat} {tgt : MemTarget} {Q : Prop}
-    (writeProg : ProgState → MemTarget → (Nat → Nat → Nat → Option UInt16) → Except String ProgState)
-    (upd : (Nat → Nat → Nat → Option UInt16) → Surface UInt16 → Surface UInt16)
-    (endCell : Nat)
-    (coord : Nat → Option α)
-    (inRow : Nat → Bool)
-    (mkVal : (Nat → Nat → Nat → Option UInt16) → α → Option UInt16)
-    (hin : inIdx < ins.size)
     (hSim : DonSimRel ins inIdx out0 yInit outWritten W d m)
-    (hUpd : ∀ outVal buf, upd outVal buf =
-      Array.ofFn (n := max buf.size endCell) fun i =>
-        match coord i.val with
-        | some c => mkVal outVal c
-        | none => if inRow i.val then none else buf.getD i.val none)
-    (hWriteSpec : ∀ (st : ProgState) (outVal : Nat → Nat → Nat → Option UInt16),
-      writeProg st tgt outVal =
-        match tgt with
-        | .inputSurf _ _ => .error "cannot write to an input surface"
-        | .outputSurf addr _ =>
-          if st.outputs.any (fun q => q.1.sect.addr == addr) then
-            .ok { st with outputs := st.outputs.map fun q => if q.1.sect.addr == addr then (q.1, upd outVal q.2) else q }
-          else .error s!"output surface at {toHex addr.toNat} not found in machine state"
-        | .l2 => .ok { st with l2 := upd outVal st.l2 }
-        | .scratch _ => .ok { st with scratch := upd outVal st.scratch })
-    (hQ : (∃ sp, tgt = .outputSurf out0.sect.addr sp) → Q) :
-    let stepM : Except String MicroProgState :=
-      match (generalizing := false) tgt with
-      | .l2 => .ok m
-      | tgt' =>
-        match m.resBuf t with
-        | none => .error microOpErr
-        | some outVal =>
-          match writeProg m.prog tgt' outVal with
-          | .error _ => .error microOpErr
-          | .ok prog' => .ok { m with prog := prog' }
-    let stepD : Except String DonatedMicroState :=
-      (match (generalizing := false) tgt with
-        | .l2 => .ok d.base
-        | tgt' =>
-          match d.base.resBuf t with
-          | none => .error microOpErr
-          | some outVal =>
-            match writeProg d.base.prog tgt' outVal with
-            | .error _ => .error microOpErr
-            | .ok prog' => .ok { d.base with prog := prog' }) >>= fun base' =>
-      pure { d with base := { base' with prog := syncDonatedInputs d.donations base'.prog } }
-    match stepM with
-    | .error e => stepD = .error e
-    | .ok m' =>
-      ∃ d' outWritten' W',
-        stepD = .ok d' ∧
-        DonSimRel ins inIdx out0 yInit outWritten' W' d' m' ∧
-        (outWritten' = true → outWritten = true ∨ Q) := by
-  dsimp only
-  obtain ⟨yD, yM, hOutD, hOutM, hYSz, hYInitLe, _, hYCells⟩ := hSim.outShape
-  have hResAt : d.base.resBuf t = m.resBuf t := congrFun hSim.resEq t
-  cases tgt with
-  | l2 =>
-    simp only [bind, Except.bind, pure, Except.pure]
-    exact ⟨_, outWritten, W, rfl, donSim_sync_noop hin hSim, fun h => .inl h⟩
-  | inputSurf a sp =>
-    rw [hResAt]
-    cases m.resBuf t with
-    | none => rfl
-    | some outVal => simp only [hWriteSpec m.prog outVal, hWriteSpec d.base.prog outVal, bind, Except.bind]
-  | scratch sp =>
-    rw [hResAt]
-    cases m.resBuf t with
-    | none => rfl
-    | some outVal =>
-      simp only [hWriteSpec m.prog outVal, hWriteSpec d.base.prog outVal, bind, Except.bind, pure, Except.pure, hSim.scratchEq]
-      exact ⟨_, outWritten, W, rfl, donSim_sync_sameOut hin hSim _, fun h => .inl h⟩
-  | outputSurf addr sp =>
-    rw [hResAt]
-    cases m.resBuf t with
-    | none => rfl
-    | some outVal =>
-      have hSpecM := hWriteSpec m.prog outVal; have hSpecD := hWriteSpec d.base.prog outVal
-      dsimp only at hSpecM hSpecD; rw [hOutM] at hSpecM; rw [hOutD] at hSpecD
-      have hAny (y : Surface UInt16) : (#[(out0, y)].any fun q => q.1.sect.addr == addr) = (out0.sect.addr == addr) := by
-        rw [← Array.any_toList]; simp only [List.any_cons, List.any_nil, Bool.or_false]
-      rw [hAny yM] at hSpecM; rw [hAny yD] at hSpecD
-      by_cases hAddr : (out0.sect.addr == addr) = true
-      · simp only [hAddr, ↓reduceIte] at hSpecM hSpecD
-        have hAddrEq : addr = out0.sect.addr := (beq_iff_eq.mp hAddr).symm
-        have hMap (y : Surface UInt16) :
-            (#[(out0, y)].map fun q => if (q.1.sect.addr == addr) = true then (q.1, upd outVal q.2) else q) =
-              #[(out0, upd outVal y)] := by
-          rw [List.map_toArray]; simp only [List.map_cons, List.map_nil, hAddrEq, BEq.refl, ↓reduceIte]
-        rw [hMap yM] at hSpecM; rw [hMap yD] at hSpecD
-        simp only [hSpecM, hSpecD, bind, Except.bind, pure, Except.pure]
-        have hWR := array_ofFn_write_donSim_step (endCell := endCell) (coord := coord)
-          (inRow := inRow) (outVal := mkVal outVal) hYSz hYInitLe hYCells
-        dsimp only at hWR; rw [← hUpd outVal yD, ← hUpd outVal yM] at hWR
-        exact ⟨_, true, _, rfl, donSim_sync_newOut hin hSim hWR.1 hWR.2.1 hWR.2.2,
-          fun _ => .inr (hQ ⟨sp, hAddrEq ▸ rfl⟩)⟩
-      · simp only [hAddr, Bool.false_eq_true, ↓reduceIte] at hSpecM hSpecD
-        simp only [hSpecM, hSpecD, bind, Except.bind]
-
-private theorem donSim_preserve_raw
-    {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop}
-    {dIns dOuts mIns mOuts : Array (ValidatedSurface × Surface UInt16)}
-    {mL2 mScr : Surface UInt16}
-    {mS1 mS2 mR : Nat → Option (Nat → Nat → Nat → Option UInt16)}
-    {dDon : List (Nat × Nat)}
-    (hSim : DonSimRel ins inIdx out0 yInit outWritten W
-      { base := { prog := { inputs := dIns, outputs := dOuts, l2 := mL2, scratch := mScr }, src1Buf := mS1, src2Buf := mS2, resBuf := mR }, donations := dDon }
-      { prog := { inputs := mIns, outputs := mOuts, l2 := mL2, scratch := mScr }, src1Buf := mS1, src2Buf := mS2, resBuf := mR })
     (l2' : Surface UInt16)
     (s1' s2' r' : Nat → Option (Nat → Nat → Nat → Option UInt16)) :
     DonSimRel ins inIdx out0 yInit outWritten W
-      { base := { prog := { inputs := dIns, outputs := dOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' }, donations := dDon }
-      { prog := { inputs := mIns, outputs := mOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' } :=
-  { donEq := hSim.donEq, l2Eq := rfl, scratchEq := rfl
+      { d with base := { prog := { d.base.prog with l2 := l2' }, src1Buf := s1', src2Buf := s2', resBuf := r' } }
+      { prog := { m.prog with l2 := l2' }, src1Buf := s1', src2Buf := s2', resBuf := r' } :=
+  { donEq := hSim.donEq, l2Eq := rfl, scratchEq := hSim.scratchEq
     src1Eq := rfl, src2Eq := rfl, resEq := rfl
     inSzM := hSim.inSzM, inSzD := hSim.inSzD
     inSurfM := hSim.inSurfM, inSurfD := hSim.inSurfD
     inAgreeNe := hSim.inAgreeNe, inAgreeBefore := hSim.inAgreeBefore
     inInitVal := hSim.inInitVal, outShape := hSim.outShape }
 
-private theorem donSim_ite_raw
+private theorem donSim_readOptLoad_eq
+    {info : HwxInfo} {fps : Array VerifiedTaskFootprint}
     {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop} {Q : Prop}
-    {dIns dOuts mIns mOuts : Array (ValidatedSurface × Surface UInt16)}
-    {mL2 mScr : Surface UInt16}
-    {mS1 mS2 mR : Nat → Option (Nat → Nat → Nat → Option UInt16)}
-    {dDon : List (Nat × Nat)}
-    {c : Bool} {l2' : Surface UInt16}
-    {s1' s2' r' : Nat → Option (Nat → Nat → Nat → Option UInt16)}
-    (hSim : DonSimRel ins inIdx out0 yInit outWritten W
-      { base := { prog := { inputs := dIns, outputs := dOuts, l2 := mL2, scratch := mScr }, src1Buf := mS1, src2Buf := mS2, resBuf := mR }, donations := dDon }
-      { prog := { inputs := mIns, outputs := mOuts, l2 := mL2, scratch := mScr }, src1Buf := mS1, src2Buf := mS2, resBuf := mR }) :
-    match (if c = true then (Except.error microOpErr : Except String MicroProgState)
-           else Except.ok { prog := { inputs := mIns, outputs := mOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' }) with
+    {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop}
+    {d : DonatedMicroState} {m : MicroProgState} {opM : MicroOp} {p? : Option LoadSpec}
+    (hin : inIdx < ins.size) (ht : opM.task < fps.size)
+    (hSim : DonSimRel ins inIdx out0 yInit outWritten W d m)
+    (hOpt : OptLoadWf info (mySurfRes info) fps[opM.task]! opM.task opM p?)
+    (hNoRead : outWritten = true → ¬ microReadsInputSurf info fps ins[inIdx] opM) :
+    readOptLoad d.base.prog p? = readOptLoad m.prog p? := by
+  cases p? with
+  | none => rfl
+  | some p =>
+    have hRdEq : d.base.prog.readBuf p.tgt = m.prog.readBuf p.tgt :=
+      donSim_readBuf_eq hin hSim hOpt.noOut fun hW sp hTgt => by
+        have hNeL2 : p.tgt ≠ .l2 := by rw [hTgt]; intro hc; cases hc
+        have hCov := (hOpt.atCoord 0 hOpt.cPos 0 hOpt.hPos 0 hOpt.wPos).2.2 hNeL2
+        rw [getElem!_pos fps opM.task ht] at hCov
+        exact hNoRead hW ⟨ht, dramCovered_surf_access (.inl ⟨sp, hTgt⟩) hCov⟩
+    dsimp only [readOptLoad, readLoad]; rw [hRdEq]
+
+private theorem donSim_drainDma
+    {info : HwxInfo} {fps : Array VerifiedTaskFootprint}
+    {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
+    {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop}
+    {d : DonatedMicroState} {m : MicroProgState} {opM : MicroOp}
+    {tgt : MemTarget} {wr : SurfaceWriter}
+    (hin : inIdx < ins.size) (ht : opM.task < fps.size)
+    (hSim : DonSimRel ins inIdx out0 yInit outWritten W d m)
+    (hIsR : opM = .r opM.task) (hWrWf : WriterWf wr)
+    (hNeL2 : tgt ≠ .l2) (hNoIn : ∀ a s, tgt ≠ .inputSurf a s)
+    (hDram : ∀ i, wr.touches i → DramCovered info (mySurfRes info) fps[opM.task]! opM.task opM true tgt (2 * i) (2 * i + 2)) :
+    match execAction (.drainDma opM.task tgt wr) m with
     | .error e =>
-      ((if c = true then (Except.error microOpErr : Except String MicroProgState)
-        else Except.ok { prog := { inputs := dIns, outputs := dOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' }) >>= fun base' =>
-        pure ({ base := base', donations := dDon } : DonatedMicroState)) = .error e
+      (execAction (.drainDma opM.task tgt wr) d.base >>= fun base' =>
+        pure { d with base := { base' with prog := syncDonatedInputs d.donations base'.prog } }) = .error e
     | .ok m' =>
       ∃ d' outWritten' W',
-        ((if c = true then (Except.error microOpErr : Except String MicroProgState)
-          else Except.ok { prog := { inputs := dIns, outputs := dOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' }) >>= fun base' =>
-          pure ({ base := base', donations := dDon } : DonatedMicroState)) = .ok d' ∧
+        (execAction (.drainDma opM.task tgt wr) d.base >>= fun base' =>
+          pure { d with base := { base' with prog := syncDonatedInputs d.donations base'.prog } }) = .ok d' ∧
         DonSimRel ins inIdx out0 yInit outWritten' W' d' m' ∧
-        (outWritten' = true → outWritten = true ∨ Q) := by
-  cases c with
-  | true => rfl
-  | false =>
-    simp only [Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
-    exact ⟨_, outWritten, W, rfl, donSim_preserve_raw hSim _ _ _ _, fun h => .inl h⟩
-
-private theorem donSim_ok_raw
-    {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop} {Q : Prop}
-    {dIns dOuts mIns mOuts : Array (ValidatedSurface × Surface UInt16)}
-    {mL2 mScr : Surface UInt16}
-    {mS1 mS2 mR : Nat → Option (Nat → Nat → Nat → Option UInt16)}
-    {dDon : List (Nat × Nat)}
-    {l2' : Surface UInt16}
-    {s1' s2' r' : Nat → Option (Nat → Nat → Nat → Option UInt16)}
-    (hSim : DonSimRel ins inIdx out0 yInit outWritten W
-      { base := { prog := { inputs := dIns, outputs := dOuts, l2 := mL2, scratch := mScr }, src1Buf := mS1, src2Buf := mS2, resBuf := mR }, donations := dDon }
-      { prog := { inputs := mIns, outputs := mOuts, l2 := mL2, scratch := mScr }, src1Buf := mS1, src2Buf := mS2, resBuf := mR }) :
-    ∃ d' outWritten' W',
-      ((Except.ok { prog := { inputs := dIns, outputs := dOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' } : Except String MicroProgState) >>= fun base' =>
-        pure ({ base := base', donations := dDon } : DonatedMicroState)) = .ok d' ∧
-      DonSimRel ins inIdx out0 yInit outWritten' W' d'
-        { prog := { inputs := mIns, outputs := mOuts, l2 := l2', scratch := mScr }, src1Buf := s1', src2Buf := s2', resBuf := r' } ∧
-      (outWritten' = true → outWritten = true ∨ Q) :=
-  ⟨_, outWritten, W, rfl, donSim_preserve_raw hSim _ _ _ _, fun h => .inl h⟩
-
-private theorem donSim_read_s1_step
-    {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {ops : Array DecodedTaskOp} {yInit : Surface UInt16}
-    {outWritten : Bool} {W : Nat → Prop}
-    {d : DonatedMicroState} {m : MicroProgState} {t : Nat}
-    {op : DecodedTaskOp} (tgt : MemTarget)
-    (hin : inIdx < ins.size)
-    (hSim : DonSimRel ins inIdx out0 yInit outWritten W d m)
-    (hOp : ops[(MicroOp.s1 t).task]? = some op)
-    (hTgt : opSrc1Target op = tgt)
-    (hNotOut : ∀ a sp, tgt ≠ .outputSurf a sp)
-    (hNoRead : outWritten = true → ¬ microReadsInputAddr ops ins[inIdx].sect.addr (.s1 t)) :
-    d.base.prog.readBuf tgt = m.prog.readBuf tgt :=
-  donSim_readBuf_eq hin hSim hNotOut fun hW sp hEq =>
-    hNoRead hW (by unfold microReadsInputAddr; rw [hOp]; exact Or.inl ⟨sp, hTgt.trans hEq⟩)
-
-/-- Specialization of `donSim_r_generic` for `ProgState.writeBuf` (shared across 6 `DecodedTaskOp` kinds). -/
-private theorem donSim_r_writeBuf_of_op
-    {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {ops : Array DecodedTaskOp} {yInit : Surface UInt16}
-    {outWritten : Bool} {W : Nat → Prop}
-    {d : DonatedMicroState} {m : MicroProgState}
-    {t c h w : Nat} {op : DecodedTaskOp} {dst : MemRegion}
-    (hin : inIdx < ins.size)
-    (hSim : DonSimRel ins inIdx out0 yInit outWritten W d m)
-    (hOp : ops[(MicroOp.r t).task]? = some op)
-    (hDst : opDstTarget op = dst.target) :
-    let stepM : Except String MicroProgState :=
-      match dst.target with
-      | .l2 => .ok m
-      | tgt =>
-        match m.resBuf t with
-        | none => .error microOpErr
-        | some outVal =>
-          match m.prog.writeBuf tgt dst.port c h w outVal with
-          | .error _ => .error microOpErr
-          | .ok prog' => .ok { m with prog := prog' }
-    let stepD : Except String DonatedMicroState :=
-      (match dst.target with
-        | .l2 => .ok d.base
-        | tgt =>
-          match d.base.resBuf t with
-          | none => .error microOpErr
-          | some outVal =>
-            match d.base.prog.writeBuf tgt dst.port c h w outVal with
-            | .error _ => .error microOpErr
-            | .ok prog' => .ok { d.base with prog := prog' }) >>= fun base' =>
-      pure { d with base := { base' with prog := syncDonatedInputs d.donations base'.prog } }
-    match stepM with
-    | .error e => stepD = .error e
-    | .ok m' =>
-      ∃ d' outWritten' W',
-        stepD = .ok d' ∧
-        DonSimRel ins inIdx out0 yInit outWritten' W' d' m' ∧
-        (outWritten' = true → outWritten = true ∨ microWritesOutputAddr ops out0.sect.addr (.r t)) :=
-  donSim_r_generic (t := t) (tgt := dst.target)
-    (Q := microWritesOutputAddr ops out0.sect.addr (.r t))
-    (fun st tgt' v => st.writeBuf tgt' dst.port c h w v)
-    (fun v buf => writeRegion buf dst.port c h w (dst.port.extent c h w) v)
-    ((dst.port.base + dst.port.extent c h w) / 2)
-    (fun i => dst.port.coordOf c h w (2 * i))
-    (fun i => dst.port.inWrittenRow c h w (dst.port.extent c h w) (2 * i))
-    (fun v x => v x.1 x.2.1 x.2.2)
-    hin hSim
-    (fun outVal buf => by unfold writeRegion; congr 1; funext i; cases dst.port.coordOf c h w (2 * i.val) <;> rfl)
-    (fun _ _ => rfl)
-    fun ⟨sp, hEq⟩ => by unfold microWritesOutputAddr; rw [hOp]; exact ⟨sp, hDst.trans hEq⟩
-
-private theorem opWf_src1_noOut : ∀ {op : DecodedTaskOp}, DecodedTaskOpWf op →
-    ∀ a sp, opSrc1Target op ≠ .outputSurf a sp
-  | .oneSrc .., hWf => hWf.2.2.2.2.2.2.2.2.2.2.2.1
-  | .twoSrc .., hWf => hWf.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  | .neConv .., hWf | .pePool .., hWf | .nePool .., hWf => hWf.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  | .peReduce .., hWf => hWf.2.2.2.2.2.2.2.2.2.2.2.1
-  | .neChannelReduce .., hWf => hWf.2.2.2.2.2.2.2.2.2.1
-  | .neView .., hWf => hWf.2.2.2.2.2.2.2.2.2.2.1
-  | .neMatmul .., hWf => hWf.2.2.2.2.2.2.2.2.2.2.2.2.1
-
-private def donSingleSrcStep (cin hin win cout hout wout : Nat)
-    (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
-    (mkOut : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16)) :
-    MicroOp → MicroProgState → Except String MicroProgState
-  | .s1 t, s => match s.prog.readBuf src.target with
-    | .error _ => .error microOpErr
-    | .ok srcBuf =>
-      let read ch y x := if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none
-      if !allCoords cin hin win (fun ch y x => (read ch y x).isSome) then .error microOpErr
-      else .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }, src1Buf := fun k => if k == t then some read else s.src1Buf k }
-  | .s2 _, s => .ok s
-  | .c t, s => match s.src1Buf t with
-    | none => .error microOpErr
-    | some read => match dst.target with
-      | .l2 => .ok { s with prog := { s.prog with l2 := writeRegion s.prog.l2 dst.port cout hout wout (dst.port.extent cout hout wout) (mkOut read) } }
-      | _ => .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }, resBuf := fun k => if k == t then some (mkOut read) else s.resBuf k }
-  | .r t, s => match dst.target with
-    | .l2 => .ok s
-    | tgt => match s.resBuf t with
-      | none => .error microOpErr
-      | some outVal => match s.prog.writeBuf tgt dst.port cout hout wout outVal with
-        | .error _ => .error microOpErr | .ok prog' => .ok { s with prog := prog' }
-
-private theorem donSim_step_singleSrc
-    {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {ops : Array DecodedTaskOp} {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop}
-    {op : DecodedTaskOp} {opM : MicroOp}
-    (cin hin' win cout hout wout : Nat) {src dst : MemRegion} (srcStage? dstStage? : Option L2Range)
-    {mkOut : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16)}
-    {dIns dOuts mIns mOuts : Array (ValidatedSurface × Surface UInt16)} {dL2 dScr : Surface UInt16}
-    {dS1 dS2 dR : Nat → Option (Nat → Nat → Nat → Option UInt16)} {dDon : List (Nat × Nat)}
-    (hin : inIdx < ins.size)
-    (hSim : DonSimRel ins inIdx out0 yInit outWritten W
-      { base := { prog := { inputs := dIns, outputs := dOuts, l2 := dL2, scratch := dScr }, src1Buf := dS1, src2Buf := dS2, resBuf := dR }, donations := dDon }
-      { prog := { inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr }, src1Buf := dS1, src2Buf := dS2, resBuf := dR })
-    (hOp : ops[opM.task]? = some op) (hSrcTgt : opSrc1Target op = src.target) (hDstTgt : opDstTarget op = dst.target)
-    (hSrcNoOut : ∀ a sp, src.target ≠ .outputSurf a sp)
-    (hNoRead : outWritten = true → ¬ microReadsInputAddr ops ins[inIdx].sect.addr opM)
-    (hEq : ∀ s, machineMicroStep ops opM s = donSingleSrcStep cin hin' win cout hout wout src dst srcStage? dstStage? mkOut opM s) :
-    match machineMicroStep ops opM { prog := { inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr }, src1Buf := dS1, src2Buf := dS2, resBuf := dR } with
-    | .error e => donatedMicroStep ops opM { base := { prog := { inputs := dIns, outputs := dOuts, l2 := dL2, scratch := dScr }, src1Buf := dS1, src2Buf := dS2, resBuf := dR }, donations := dDon } = .error e
-    | .ok m' =>
-      ∃ d' outWritten' W', donatedMicroStep ops opM { base := { prog := { inputs := dIns, outputs := dOuts, l2 := dL2, scratch := dScr }, src1Buf := dS1, src2Buf := dS2, resBuf := dR }, donations := dDon } = .ok d' ∧
-        DonSimRel ins inIdx out0 yInit outWritten' W' d' m' ∧ (outWritten' = true → outWritten = true ∨ microWritesOutputAddr ops out0.sect.addr opM) := by
-  unfold donatedMicroStep; rw [hEq, hEq]
-  cases opM with
-  | s1 t =>
-    dsimp only [donSingleSrcStep]; rw [donSim_read_s1_step src.target hin hSim hOp hSrcTgt hSrcNoOut hNoRead]
-    cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf src.target with
-    | error _ => rfl | ok _ => exact donSim_ite_raw hSim
-  | s2 _ => exact ⟨_, outWritten, W, rfl, hSim, fun h => .inl h⟩
-  | c t => dsimp only [donSingleSrcStep]; cases dS1 t with | none => rfl | some _ => cases dst.target <;> exact donSim_ok_raw hSim
-  | r t => exact donSim_r_writeBuf_of_op hin hSim hOp hDstTgt
+        (outWritten' = true → outWritten = true ∨ microWritesOutputSurf info fps out0 opM) := by
+  obtain ⟨yD, yM, hOutD, hOutM, hYSz, hYInitLe, _, hYCells⟩ := hSim.outShape
+  simp only [execAction, congrFun hSim.resEq opM.task]
+  cases m.resBuf opM.task with
+  | none => rfl
+  | some outVal =>
+    cases hTgt : tgt with
+    | l2 => exact absurd hTgt hNeL2
+    | inputSurf a sp => exact absurd hTgt (hNoIn a sp)
+    | scratch sp =>
+      simp only [writeProgTarget, bind, Except.bind, pure, Except.pure, hSim.scratchEq]
+      exact ⟨_, outWritten, W, rfl, donSim_sync_sameOut hin hSim _, fun h => .inl h⟩
+    | outputSurf addr sp =>
+      simp only [writeProgTarget, hOutM, hOutD]
+      have hAny (y : Surface UInt16) : (#[(out0, y)].any fun q => q.1.sect.addr == addr) = (out0.sect.addr == addr) := by
+        rw [← Array.any_toList]; simp only [List.any_cons, List.any_nil, Bool.or_false]
+      rw [hAny yM, hAny yD]
+      by_cases hAddr : (out0.sect.addr == addr) = true
+      · have hAddrEq : addr = out0.sect.addr := (beq_iff_eq.mp hAddr).symm
+        have hMap (y : Surface UInt16) :
+            (#[(out0, y)].map fun q => if (q.1.sect.addr == addr) = true then (q.1, wr.apply q.2 outVal) else q) =
+              #[(out0, wr.apply y outVal)] := by
+          rw [List.map_toArray]; simp only [List.map_cons, List.map_nil, hAddrEq, BEq.refl, ↓reduceIte]
+        simp only [hAddr, ↓reduceIte, hMap yM, hMap yD, bind, Except.bind, pure, Except.pure]
+        have hWR := writer_donSim_step hWrWf outVal hYSz hYInitLe hYCells
+        refine ⟨_, true, _, rfl, donSim_sync_newOut hin hSim hWR.1 hWR.2.1 hWR.2.2, fun _ => .inr ?_⟩
+        obtain ⟨i, hTi⟩ := hWrWf.nonempty
+        have hCov := hDram i hTi
+        rw [getElem!_pos fps opM.task ht] at hCov
+        exact ⟨ht, hIsR, dramCovered_surf_access (.inr ⟨sp, hAddrEq ▸ hTgt⟩) hCov⟩
+      · simp only [hAddr, Bool.false_eq_true, ↓reduceIte, bind, Except.bind]
 
 /-- Single micro-op simulation step between `donatedMicroStep` and `machineMicroStep`. -/
 private theorem donSim_step
+    {info : HwxInfo} {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
     {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {ops : Array DecodedTaskOp} {yInit : Surface UInt16}
-    {outWritten : Bool} {W : Nat → Prop}
+    {yInit : Surface UInt16} {outWritten : Bool} {W : Nat → Prop}
     {d : DonatedMicroState} {m : MicroProgState} {opM : MicroOp}
-    (hin : inIdx < ins.size)
+    (hin : inIdx < ins.size) (hSz : ops.size = fps.size)
     (hWf : ∀ t (ht : t < ops.size), DecodedTaskOpWf ops[t])
+    (hFp : ∀ t (ht : t < ops.size), TaskOpWithinFootprint info (mySurfRes info) t ops[t] (fps[t]'(hSz ▸ ht)))
     (hSim : DonSimRel ins inIdx out0 yInit outWritten W d m)
-    (hNoRead : outWritten = true → ¬ microReadsInputAddr ops ins[inIdx].sect.addr opM) :
+    (hNoRead : outWritten = true → ¬ microReadsInputSurf info fps ins[inIdx] opM) :
     match machineMicroStep ops opM m with
     | .error e => donatedMicroStep ops opM d = .error e
     | .ok m' =>
       ∃ d' outWritten' W',
         donatedMicroStep ops opM d = .ok d' ∧
         DonSimRel ins inIdx out0 yInit outWritten' W' d' m' ∧
-        (outWritten' = true → outWritten = true ∨ microWritesOutputAddr ops out0.sect.addr opM) := by
-  rcases d with ⟨⟨⟨dIns, dOuts, dL2, dScr⟩, dS1, dS2, dR⟩, dDon⟩
-  rcases m with ⟨⟨mIns, mOuts, mL2, mScr⟩, mS1, mS2, mR⟩
-  have hL2 := hSim.l2Eq; have hScr := hSim.scratchEq
-  have hS1 := hSim.src1Eq; have hS2 := hSim.src2Eq; have hRes := hSim.resEq
-  dsimp only at hL2 hScr hS1 hS2 hRes
-  subst hL2 hScr hS1 hS2 hRes
-  cases hOp : ops[opM.task]? with
-  | none =>
-    unfold donatedMicroStep machineMicroStep; rw [hOp]
+        (outWritten' = true → outWritten = true ∨ microWritesOutputSurf info fps out0 opM) := by
+  by_cases hm : opM.task < ops.size
+  · obtain ⟨act, hActEq, hActWf⟩ := action_of_microStep hSz hWf hFp opM hm
+    unfold donatedMicroStep; rw [hActEq d.base, hActEq m]
+    cases act with
+    | noop =>
+      simp only [execAction, bind, Except.bind, pure, Except.pure]
+      cases opM with
+      | s1 _ | s2 _ | c _ => exact ⟨_, outWritten, W, rfl, hSim, fun h => .inl h⟩
+      | r _ => exact ⟨_, outWritten, W, rfl, donSim_sync_noop hin hSim, fun h => .inl h⟩
+    | load t p1? p2? stage? =>
+      rcases hActWf with ⟨rfl, hNotR, hlp1, hlp2, _⟩
+      have hPairEq : readLoadPair d.base.prog p1? p2? = readLoadPair m.prog p1? p2? := by
+        unfold readLoadPair
+        rw [donSim_readOptLoad_eq hin (hSz ▸ hm) hSim hlp2 hNoRead,
+            donSim_readOptLoad_eq hin (hSz ▸ hm) hSim hlp1 hNoRead]
+      simp only [execAction, hPairEq]
+      cases readLoadPair m.prog p1? p2? with
+      | error _ => rfl
+      | ok p =>
+        cases opM with
+        | r t' => exact absurd rfl (hNotR t')
+        | s1 _ | s2 _ | c _ =>
+          simp only [bind, Except.bind, pure, Except.pure, hSim.l2Eq, hSim.src1Eq, hSim.src2Eq, hSim.resEq]
+          exact ⟨_, outWritten, W, rfl, donSim_preserve hSim _ _ _ m.resBuf, fun h => .inl h⟩
+    | computeL2 t wr need2 makeOut =>
+      rcases hActWf with ⟨rfl, hIsC, _, _⟩
+      have hFetchEq : fetchSrcs d.base opM.task need2 makeOut = fetchSrcs m opM.task need2 makeOut := by
+        unfold fetchSrcs; rw [hSim.src1Eq, hSim.src2Eq]
+      simp only [execAction, hFetchEq]
+      cases fetchSrcs m opM.task need2 makeOut with
+      | none => rfl
+      | some outVal =>
+        rw [hIsC]; simp only [bind, Except.bind, pure, Except.pure, hSim.l2Eq, hSim.src1Eq, hSim.src2Eq, hSim.resEq]
+        exact ⟨_, outWritten, W, rfl, donSim_preserve hSim _ m.src1Buf m.src2Buf m.resBuf, fun h => .inl h⟩
+    | computeDma t dstStage? need2 makeOut =>
+      rcases hActWf with ⟨rfl, hIsC, _⟩
+      have hFetchEq : fetchSrcs d.base opM.task need2 makeOut = fetchSrcs m opM.task need2 makeOut := by
+        unfold fetchSrcs; rw [hSim.src1Eq, hSim.src2Eq]
+      simp only [execAction, hFetchEq]
+      cases fetchSrcs m opM.task need2 makeOut with
+      | none => rfl
+      | some outVal =>
+        rw [hIsC]; simp only [bind, Except.bind, pure, Except.pure, hSim.l2Eq, hSim.src1Eq, hSim.src2Eq, hSim.resEq]
+        exact ⟨_, outWritten, W, rfl, donSim_preserve hSim _ m.src1Buf m.src2Buf _, fun h => .inl h⟩
+    | drainDma t tgt wr =>
+      rcases hActWf with ⟨rfl, hIsR, hWrWf, hNeL2, hNoIn, hDram⟩
+      have hDrain := donSim_drainDma hin (hSz ▸ hm) hSim hIsR hWrWf hNeL2 hNoIn hDram
+      cases opM with
+      | s1 _ | s2 _ | c _ => cases hIsR
+      | r _ => exact hDrain
+  · have hNone : ops[opM.task]? = none := Array.getElem?_eq_none (Nat.not_lt.mp hm)
+    unfold donatedMicroStep machineMicroStep; rw [hNone]
     simp only [bind, Except.bind, pure, Except.pure]
     cases opM with
     | s1 _ | s2 _ | c _ => exact ⟨_, outWritten, W, rfl, hSim, fun h => .inl h⟩
     | r _ => exact ⟨_, outWritten, W, rfl, donSim_sync_noop hin hSim, fun h => .inl h⟩
-  | some op =>
-    obtain ⟨hLt, hOpEq⟩ := Array.getElem?_eq_some_iff.mp hOp
-    have hOpWf : DecodedTaskOpWf op := hOpEq ▸ hWf opM.task hLt
-    have hSrc1NoOut := opWf_src1_noOut hOpWf
-    cases op with
-    | oneSrc c h w src dst srcStage? dstStage? f =>
-      exact donSim_step_singleSrc c h w c h w srcStage? dstStage?
-        (mkOut := fun read ch y x => if ch < c ∧ y < h ∧ x < w then (read ch y x).map f else none)
-        hin hSim hOp rfl rfl hSrc1NoOut hNoRead (fun s => by unfold machineMicroStep; rw [hOp]; cases opM <;> rfl)
-    | neConv cin hin' win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy =>
-      exact donSim_step_singleSrc cin hin' win cout hout wout srcStage? dstStage?
-        (mkOut := fun readOpt oc oy ox => if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (evalNeConvKernelPixel hin' win (if isDw then 1 else cin) kh kw sy sx pt pl isDw kern
-            (fun ch y x => (readOpt ch y x).getD 0x0000) oc oy ox hx vy) else none)
-        hin hSim hOp rfl rfl hSrc1NoOut hNoRead (fun s => by unfold machineMicroStep; rw [hOp]; cases opM <;> rfl)
-    | pePool cin hin' win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage? =>
-      exact donSim_step_singleSrc cin hin' win cout hout wout srcStage? dstStage?
-        (mkOut := fun readOpt ch oy ox => if ch < cout ∧ oy < hout ∧ ox < wout then
-          some (evalPePoolPixel hin' win kh kw sy sx pt pl kind (fun c y x => (readOpt c y x).getD 0x0000) ch oy ox) else none)
-        hin hSim hOp rfl rfl hSrc1NoOut hNoRead (fun s => by unfold machineMicroStep; rw [hOp]; cases opM <;> rfl)
-    | nePool cin hin' win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage? =>
-      exact donSim_step_singleSrc cin hin' win cout hout wout srcStage? dstStage?
-        (mkOut := fun readOpt ch oy ox => if ch < cout ∧ oy < hout ∧ ox < wout then
-          some (evalNePoolPixel hin' win kh kw sy sx pt pl kind (fun c y x => (readOpt c y x).getD 0x0000) ch oy ox) else none)
-        hin hSim hOp rfl rfl hSrc1NoOut hNoRead (fun s => by unfold machineMicroStep; rw [hOp]; cases opM <;> rfl)
-    | neChannelReduce cin h w kind src dst srcStage? dstStage? =>
-      exact donSim_step_singleSrc cin h w 1 h w srcStage? dstStage?
-        (mkOut := fun readOpt ch oy ox => if ch < 1 ∧ oy < h ∧ ox < w then
-          some (evalNeChannelReducePixel cin kind (fun c y x => (readOpt c y x).getD 0x0000) oy ox) else none)
-        hin hSim hOp rfl rfl hSrc1NoOut hNoRead (fun s => by unfold machineMicroStep; rw [hOp]; cases opM <;> rfl)
-    | twoSrc c h w c1 h1 w1 c2 h2 w2 src1 src2 dst src1Stage? src2Stage? dstStage? bop =>
-      unfold donatedMicroStep machineMicroStep; rw [hOp]
-      cases opM with
-      | s1 t =>
-        dsimp only; rw [donSim_read_s1_step src1.target hin hSim hOp rfl hSrc1NoOut hNoRead]
-        cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf src1.target with
-        | error _ => rfl | ok _ => exact donSim_ite_raw hSim
-      | s2 t =>
-        dsimp only
-        rw [donSim_readBuf_eq hin hSim hOpWf.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 fun hW sp hEq =>
-          hNoRead hW (by unfold microReadsInputAddr; rw [hOp]; exact ⟨sp, by rw [opSrc2Target?, hEq]⟩)]
-        cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf src2.target with
-        | error _ => rfl | ok _ => exact donSim_ite_raw hSim
-      | c t =>
-        dsimp only
-        cases dS1 t with | none => rfl | some _ => cases dS2 t with | none => rfl | some _ => cases dst.target <;> exact donSim_ok_raw hSim
-      | r t => exact donSim_r_writeBuf_of_op hin hSim hOp rfl
-    | peReduce sN sC sH sD w kind src dst srcStage? dstStage? =>
-      unfold donatedMicroStep machineMicroStep; rw [hOp]
-      cases opM with
-      | s1 t =>
-        dsimp only; rw [donSim_read_s1_step src.target hin hSim hOp rfl hSrc1NoOut hNoRead]
-        cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf src.target with
-        | error _ => rfl | ok _ => exact donSim_ite_raw hSim
-      | s2 _ => exact ⟨_, outWritten, W, rfl, hSim, fun h => .inl h⟩
-      | c t => dsimp only; cases dS1 t with | none => rfl | some _ => cases dst.target <;> exact donSim_ok_raw hSim
-      | r t =>
-        exact donSim_r_generic (t := t) (tgt := dst.target) (Q := microWritesOutputAddr ops out0.sect.addr (.r t))
-          (fun st _ v => st.writePeRedBuf dst sN sC (fun n c => v n c 0))
-          (fun v buf => writePeRedDstRegion buf dst sN sC (dst.extent sN sC) (fun n c => v n c 0))
-          ((dst.base + dst.extent sN sC) / 2) (fun i => dst.coordOf sN sC (2 * i)) (fun i => dst.inWrittenRow sN sC (2 * i))
-          (fun v (n, c) => v n c 0) hin hSim
-          (fun _ _ => by unfold writePeRedDstRegion; congr 1; funext i; cases dst.coordOf sN sC (2 * i.val) <;> rfl)
-          (fun _ _ => rfl) (fun ⟨sp, hEq⟩ => by unfold microWritesOutputAddr; rw [hOp]; exact ⟨sp, hEq⟩)
-    | neView batchN c h w transposeCW src dst srcStage? dstStage? =>
-      unfold donatedMicroStep machineMicroStep; rw [hOp]
-      cases opM with
-      | s1 t =>
-        dsimp only; rw [donSim_read_s1_step src.target hin hSim hOp rfl hSrc1NoOut hNoRead]
-        cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf src.target with
-        | error _ => rfl | ok _ => exact donSim_ite_raw hSim
-      | s2 _ => exact ⟨_, outWritten, W, rfl, hSim, fun h => .inl h⟩
-      | c t => dsimp only; cases dS1 t with | none => rfl | some _ => cases dst.target <;> exact donSim_ok_raw hSim
-      | r t =>
-        let outC := (if transposeCW = true then (w, c) else (c, w)).1
-        let outW := (if transposeCW = true then (w, c) else (c, w)).2
-        exact donSim_r_generic (t := t) (tgt := dst.target) (Q := microWritesOutputAddr ops out0.sect.addr (.r t))
-          (fun st _ v => st.writeNeViewBuf dst batchN outC h outW (fun ni oc y ox => v (ni * outC + oc) y ox))
-          (fun v buf => writeNeViewDstRegion buf dst batchN outC h outW (dst.extent batchN outC h outW) (fun ni oc y ox => v (ni * outC + oc) y ox))
-          ((dst.base + dst.extent batchN outC h outW) / 2) (fun i => dst.coordOf batchN outC h outW (2 * i))
-          (fun i => dst.inWrittenRow batchN outC h outW (2 * i)) (fun v (ni, oc, y, ox) => v (ni * outC + oc) y ox) hin hSim
-          (fun _ _ => by unfold writeNeViewDstRegion; congr 1; funext i; cases dst.coordOf batchN outC h outW (2 * i.val) <;> rfl)
-          (fun _ _ => rfl) (fun ⟨sp, hEq⟩ => by unfold microWritesOutputAddr; rw [hOp]; exact ⟨sp, hEq⟩)
-    | neMatmul b mm k n scaleBits kern src dst srcStage? dstStage? =>
-      unfold donatedMicroStep machineMicroStep; rw [hOp]
-      cases opM with
-      | s1 t =>
-        dsimp only
-        rw [donSim_readBuf_eq hin hSim hOpWf.2.2.2.2.2.2.2.2.2.2.2.1 (fun hW sp hEq =>
-              hNoRead hW (by unfold microReadsInputAddr; rw [hOp]; exact Or.inr ⟨sp, by rw [opKernTarget?, hEq]⟩)),
-            donSim_read_s1_step src.target hin hSim hOp rfl hSrc1NoOut hNoRead]
-        cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf kern.target with
-        | error _ => rfl
-        | ok kernBuf =>
-          by_cases hAllA : (!allCoords b mm k fun bi mi ki => (if bi < b ∧ mi < mm ∧ ki < k then kernBuf.getD (kern.offset bi mi ki / 2) none else none).isSome) = true
-          · simp only [hAllA, ↓reduceIte, bind, Except.bind]
-          · simp only [hAllA]
-            cases ({ inputs := mIns, outputs := mOuts, l2 := dL2, scratch := dScr } : ProgState).readBuf src.target with
-            | error _ => rfl | ok _ => exact donSim_ite_raw hSim
-      | s2 _ => exact ⟨_, outWritten, W, rfl, hSim, fun h => .inl h⟩
-      | c t => dsimp only; cases dS1 t with | none => rfl | some _ => cases dS2 t with | none => rfl | some _ => cases dst.target <;> exact donSim_ok_raw hSim
-      | r t =>
-        exact donSim_r_generic (t := t) (tgt := dst.target) (Q := microWritesOutputAddr ops out0.sect.addr (.r t))
-          (fun st _ v => st.writeNeMatmulBuf dst b mm n v) (fun v buf => writeNeMatmulDstRegion buf dst b mm n (dst.extent b mm n) v)
-          ((dst.base + dst.extent b mm n) / 2) (fun i => dst.coordOf b mm n (2 * i)) (fun i => dst.inWrittenRow b mm n (2 * i))
-          (fun v (bi, mi, ni) => v bi mi ni) hin hSim
-          (fun _ _ => by unfold writeNeMatmulDstRegion; congr 1; funext i; cases dst.coordOf b mm n (2 * i.val) <;> rfl)
-          (fun _ _ => rfl) (fun ⟨sp, hEq⟩ => by unfold microWritesOutputAddr; rw [hOp]; exact ⟨sp, hEq⟩)
 
 /-- Multi-step lockstep simulation along any trace `tr` satisfying `NoReadAfterWrite`. -/
 private theorem donSim_trace
+    {info : HwxInfo} {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
     {ins : Array ValidatedSurface} {inIdx : Nat} {out0 : ValidatedSurface}
-    {ops : Array DecodedTaskOp} {yInit : Surface UInt16}
-    (hin : inIdx < ins.size)
-    (hWf : ∀ t (ht : t < ops.size), DecodedTaskOpWf ops[t]) :
+    {yInit : Surface UInt16}
+    (hin : inIdx < ins.size) (hSz : ops.size = fps.size)
+    (hWf : ∀ t (ht : t < ops.size), DecodedTaskOpWf ops[t])
+    (hFp : ∀ t (ht : t < ops.size), TaskOpWithinFootprint info (mySurfRes info) t ops[t] (fps[t]'(hSz ▸ ht))) :
     ∀ (tr : List MicroOp) {outWritten : Bool} {W : Nat → Prop}
       {d : DonatedMicroState} {m mEnd : MicroProgState},
       DonSimRel ins inIdx out0 yInit outWritten W d m →
-      NoReadAfterWrite ops ins[inIdx].sect.addr out0.sect.addr tr →
-      (outWritten = true → ∀ mR ∈ tr, ¬ microReadsInputAddr ops ins[inIdx].sect.addr mR) →
+      NoReadAfterWrite info fps ins[inIdx] out0 tr →
+      (outWritten = true → ∀ mR ∈ tr, ¬ microReadsInputSurf info fps ins[inIdx] mR) →
       evalMicroTrace (machineMicroStep ops) tr m = .ok mEnd →
       ∃ dEnd outWrittenEnd WEnd,
         evalMicroTrace (donatedMicroStep ops) tr d = .ok dEnd ∧
@@ -1371,16 +907,16 @@ private theorem donSim_trace
   | cons opM rest ih =>
     intro _ _ d m _ hSim hNRAW hNoRem hEval
     simp only [evalMicroTrace, bind, Except.bind] at hEval ⊢
-    have hStep := donSim_step hin hWf hSim (fun hW => hNoRem hW opM (List.mem_cons_self ..))
+    have hStep := donSim_step hin hSz hWf hFp hSim (fun hW => hNoRem hW opM (List.mem_cons_self ..))
     cases hM1 : machineMicroStep ops opM m with
     | error _ => rw [hM1] at hEval; cases hEval
     | ok m1 =>
       rw [hM1] at hEval hStep
       rcases hStep with ⟨d1, outWritten1, W1, hD1, hSim1, hImp1⟩
       rw [hD1]
-      have hNRAWRest : NoReadAfterWrite ops ins[inIdx].sect.addr out0.sect.addr rest :=
+      have hNRAWRest : NoReadAfterWrite info fps ins[inIdx] out0 rest :=
         fun trPre trSuf mW hEq => hNRAW (opM :: trPre) trSuf mW (by rw [List.cons_append, hEq])
-      have hNoRem1 : outWritten1 = true → ∀ mR ∈ rest, ¬ microReadsInputAddr ops ins[inIdx].sect.addr mR := by
+      have hNoRem1 : outWritten1 = true → ∀ mR ∈ rest, ¬ microReadsInputSurf info fps ins[inIdx] mR := by
         intro hW1 mR hInRest
         rcases hImp1 hW1 with hW0 | hWriteOp
         · exact hNoRem hW0 mR (List.mem_cons_of_mem _ hInRest)
@@ -1540,9 +1076,9 @@ private theorem runProgramConcurrentDonated_core
             rfl, hInitOutM, by rw [Array.size_replicate, hYInitSz],
             by rw [Array.size_replicate, hYInitSz]; exact Nat.le_refl _, fun _ => rfl,
             fun idx => ⟨False.elim, fun _ => ⟨array_replicate_getD _ none idx, rfl⟩⟩⟩ }
-      have hNRAW := donated_no_read_after_write hOpsFpsSz hWf hFp hAllHB hTr
+      have hNRAW := donated_no_read_after_write hAllHB hTr
       obtain ⟨dEnd, _, WEnd, hEvalD, hSimEnd⟩ :=
-        donSim_trace hin hWf tr hSim0 hNRAW (fun hF => by cases hF) hEvalM
+        donSim_trace hin hOpsFpsSz hWf hFp tr hSim0 hNRAW (fun hF => by cases hF) hEvalM
       obtain ⟨yD, yM, hOutD', hOutM', hYSz', _, _, hYCells'⟩ := hSimEnd.outShape
       have hYMEq : yM = yHwx := by
         rw [hOutM', List.map_toArray] at hConcUnf
