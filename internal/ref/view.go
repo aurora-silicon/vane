@@ -3,6 +3,9 @@ package ref
 import (
 	"fmt"
 	"math"
+	"strings"
+
+	"github.com/aurora-silicon/vane/internal/fp16"
 )
 
 // Transpose permutes the 4D NCHW axes of x according to perm (a permutation of {0,1,2,3}),
@@ -321,6 +324,362 @@ func SpaceToDepth(x Tensor, blocksize int) (Tensor, error) {
 							out.Data[out.Index(n, oc, oy, ox)] = x.Data[x.Index(n, ic, iy, ix)]
 						}
 					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func checkedShapeElems(n, c, h, w int) (int, bool) {
+	elems, ok := mulInt(n, c)
+	if ok {
+		elems, ok = mulInt(elems, h)
+	}
+	if ok {
+		elems, ok = mulInt(elems, w)
+	}
+	return elems, ok
+}
+
+func padReflectBound(dim int) (int, bool) {
+	return mulInt(2, dim-1)
+}
+
+// Pad2d pads the spatial (H, W) dimensions of a 4D NCHW fp16 tensor by (pT, pL, pB, pR)
+// using ONNX Pad mode "constant" (default when mode == ""), "edge", or "reflect" (case-insensitive).
+// Copied input pixels preserve exact IEEE-754 binary16 bit patterns. In "constant" mode,
+// constVal must be a finite binary16 value and -0.0 is canonicalized to +0.0.
+func Pad2d(x Tensor, pT, pL, pB, pR int, mode string, constVal float64) (Tensor, error) {
+	if err := x.Validate(); err != nil {
+		return Tensor{}, err
+	}
+	if inElems, ok := checkedShapeElems(x.N, x.C, x.H, x.W); !ok || len(x.Data) != inElems {
+		return Tensor{}, fmt.Errorf("pad2d: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
+	}
+	if pT < 0 || pL < 0 || pB < 0 || pR < 0 {
+		return Tensor{}, fmt.Errorf("pad2d: pads must be >= 0, got [%d,%d,%d,%d]", pT, pL, pB, pR)
+	}
+	m := strings.ToLower(mode)
+	if m == "" {
+		m = "constant"
+	}
+	if m != "constant" && m != "edge" && m != "reflect" {
+		return Tensor{}, fmt.Errorf("pad2d: unsupported mode %q (expected \"constant\", \"edge\", or \"reflect\")", mode)
+	}
+
+	var fillBits uint16
+	if m == "constant" {
+		if math.IsNaN(constVal) || math.IsInf(constVal, 0) {
+			return Tensor{}, fmt.Errorf("pad2d: constant value %v must be finite", constVal)
+		}
+		fillBits = fp16.FromFloat64(constVal)
+		if !fp16.IsFinite(fillBits) {
+			return Tensor{}, fmt.Errorf("pad2d: constant value %v overflows finite fp16", constVal)
+		}
+		if fillBits == fp16.NegZero {
+			fillBits = fp16.PosZero
+		}
+	}
+
+	var twoMaxH, twoMaxW int
+	if m == "reflect" {
+		if pT >= x.H || pB >= x.H || pL >= x.W || pR >= x.W {
+			return Tensor{}, fmt.Errorf("pad2d: reflect pads [%d,%d,%d,%d] must be strictly less than input spatial dims (%d,%d)",
+				pT, pL, pB, pR, x.H, x.W)
+		}
+		var ok bool
+		twoMaxH, ok = padReflectBound(x.H)
+		if !ok {
+			return Tensor{}, fmt.Errorf("pad2d: reflect height bound 2*(H-1) overflows int for H=%d", x.H)
+		}
+		twoMaxW, ok = padReflectBound(x.W)
+		if !ok {
+			return Tensor{}, fmt.Errorf("pad2d: reflect width bound 2*(W-1) overflows int for W=%d", x.W)
+		}
+	}
+
+	outH, ok := addInt(x.H, pT)
+	if ok {
+		outH, ok = addInt(outH, pB)
+	}
+	if !ok {
+		return Tensor{}, fmt.Errorf("pad2d: output height overflows int for H=%d, pT=%d, pB=%d", x.H, pT, pB)
+	}
+	outW, ok := addInt(x.W, pL)
+	if ok {
+		outW, ok = addInt(outW, pR)
+	}
+	if !ok {
+		return Tensor{}, fmt.Errorf("pad2d: output width overflows int for W=%d, pL=%d, pR=%d", x.W, pL, pR)
+	}
+	if _, ok := checkedShapeElems(x.N, x.C, outH, outW); !ok {
+		return Tensor{}, fmt.Errorf("pad2d: output tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, outH, outW)
+	}
+
+	out, err := NewTensor(x.N, x.C, outH, outW)
+	if err != nil {
+		return Tensor{}, err
+	}
+	if pT == 0 && pL == 0 && pB == 0 && pR == 0 {
+		copy(out.Data, x.Data)
+		return out, nil
+	}
+
+	switch m {
+	case "constant":
+		for n := 0; n < x.N; n++ {
+			for c := 0; c < x.C; c++ {
+				for oy := 0; oy < outH; oy++ {
+					iy := oy - pT
+					outRow := out.Index(n, c, oy, 0)
+					if iy < 0 || iy >= x.H {
+						for ox := 0; ox < outW; ox++ {
+							out.Data[outRow+ox] = fillBits
+						}
+						continue
+					}
+					inRow := x.Index(n, c, iy, 0)
+					for ox := 0; ox < outW; ox++ {
+						ix := ox - pL
+						if ix < 0 || ix >= x.W {
+							out.Data[outRow+ox] = fillBits
+						} else {
+							out.Data[outRow+ox] = x.Data[inRow+ix]
+						}
+					}
+				}
+			}
+		}
+	case "edge":
+		for n := 0; n < x.N; n++ {
+			for c := 0; c < x.C; c++ {
+				for oy := 0; oy < outH; oy++ {
+					iy := oy - pT
+					if iy < 0 {
+						iy = 0
+					} else if iy >= x.H {
+						iy = x.H - 1
+					}
+					inRow := x.Index(n, c, iy, 0)
+					outRow := out.Index(n, c, oy, 0)
+					for ox := 0; ox < outW; ox++ {
+						ix := ox - pL
+						if ix < 0 {
+							ix = 0
+						} else if ix >= x.W {
+							ix = x.W - 1
+						}
+						out.Data[outRow+ox] = x.Data[inRow+ix]
+					}
+				}
+			}
+		}
+	case "reflect":
+		for n := 0; n < x.N; n++ {
+			for c := 0; c < x.C; c++ {
+				for oy := 0; oy < outH; oy++ {
+					iy := oy - pT
+					if iy < 0 {
+						iy = -iy
+					} else if iy >= x.H {
+						iy = twoMaxH - iy
+					}
+					inRow := x.Index(n, c, iy, 0)
+					outRow := out.Index(n, c, oy, 0)
+					for ox := 0; ox < outW; ox++ {
+						ix := ox - pL
+						if ix < 0 {
+							ix = -ix
+						} else if ix >= x.W {
+							ix = twoMaxW - ix
+						}
+						out.Data[outRow+ox] = x.Data[inRow+ix]
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// ResizeNearest upsamples the spatial (H, W) dimensions of x to (outH, outW) using
+// exact integer-factor nearest-neighbor duplication, preserving exact IEEE-754 binary16
+// bit patterns.
+func ResizeNearest(x Tensor, outH, outW int, coordMode, nearestMode string) (Tensor, error) {
+	if err := x.Validate(); err != nil {
+		return Tensor{}, err
+	}
+	if inElems, ok := checkedShapeElems(x.N, x.C, x.H, x.W); !ok || len(x.Data) != inElems {
+		return Tensor{}, fmt.Errorf("resize_nearest: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
+	}
+	if outH <= 0 || outW <= 0 {
+		return Tensor{}, fmt.Errorf("resize_nearest: output spatial dims (%d,%d) must be > 0", outH, outW)
+	}
+	if outH%x.H != 0 || outW%x.W != 0 {
+		return Tensor{}, fmt.Errorf("resize_nearest: output spatial dims (%d,%d) must be integer multiples of input (%d,%d)",
+			outH, outW, x.H, x.W)
+	}
+
+	cm := strings.ToLower(coordMode)
+	if cm == "" {
+		cm = "half_pixel"
+	}
+	nm := strings.ToLower(nearestMode)
+	if nm == "" {
+		nm = "round_prefer_floor"
+	}
+	exactFloorDup := ((cm == "half_pixel" || cm == "pytorch_half_pixel") &&
+		(nm == "round_prefer_floor" || nm == "round_prefer_ceil")) ||
+		(cm == "asymmetric" && nm == "floor")
+	if !exactFloorDup {
+		return Tensor{}, fmt.Errorf("resize_nearest: unsupported coord_mode=%q with nearest_mode=%q", coordMode, nearestMode)
+	}
+	if _, ok := checkedShapeElems(x.N, x.C, outH, outW); !ok {
+		return Tensor{}, fmt.Errorf("resize_nearest: output tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, outH, outW)
+	}
+
+	out, err := NewTensor(x.N, x.C, outH, outW)
+	if err != nil {
+		return Tensor{}, err
+	}
+	sh := outH / x.H
+	sw := outW / x.W
+	if sh == 1 && sw == 1 {
+		copy(out.Data, x.Data)
+		return out, nil
+	}
+
+	for n := 0; n < x.N; n++ {
+		for c := 0; c < x.C; c++ {
+			for oy := 0; oy < outH; oy++ {
+				inRow := x.Index(n, c, oy/sh, 0)
+				outRow := out.Index(n, c, oy, 0)
+				for ox := 0; ox < outW; ox++ {
+					out.Data[outRow+ox] = x.Data[inRow+ox/sw]
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+type linearTap struct {
+	i0, i1 int
+	w0, w1 float64
+}
+
+func makeLinearTaps(inDim, outDim int, coordMode string) []linearTap {
+	taps := make([]linearTap, outDim)
+	maxCoord := float64(inDim - 1)
+	for o := 0; o < outDim; o++ {
+		var src float64
+		switch coordMode {
+		case "half_pixel":
+			src = (float64(o)+0.5)*float64(inDim)/float64(outDim) - 0.5
+		case "pytorch_half_pixel":
+			if outDim > 1 {
+				src = (float64(o)+0.5)*float64(inDim)/float64(outDim) - 0.5
+			} else {
+				src = 0.0
+			}
+		case "asymmetric":
+			src = float64(o) * float64(inDim) / float64(outDim)
+		}
+		if src < 0 {
+			src = 0
+		} else if src > maxCoord {
+			src = maxCoord
+		}
+		i0 := int(math.Floor(src))
+		if i0 < 0 {
+			i0 = 0
+		} else if i0 >= inDim {
+			i0 = inDim - 1
+		}
+		i1 := i0 + 1
+		if i1 >= inDim {
+			i1 = inDim - 1
+		}
+		w1 := src - float64(i0)
+		w0 := 1.0 - w1
+		taps[o] = linearTap{i0: i0, i1: i1, w0: w0, w1: w1}
+	}
+	return taps
+}
+
+// ResizeLinear resizes the spatial (H, W) dimensions of x to (outH, outW) using ONNX
+// bilinear interpolation in float64 rounded to binary16. Supported coordMode values are
+// "half_pixel" (default when coordMode == ""), "pytorch_half_pixel", and "asymmetric".
+func ResizeLinear(x Tensor, outH, outW int, coordMode string) (Tensor, error) {
+	if err := x.Validate(); err != nil {
+		return Tensor{}, err
+	}
+	if inElems, ok := checkedShapeElems(x.N, x.C, x.H, x.W); !ok || len(x.Data) != inElems {
+		return Tensor{}, fmt.Errorf("resize_linear: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
+	}
+	if outH <= 0 || outW <= 0 {
+		return Tensor{}, fmt.Errorf("resize_linear: output spatial dims (%d,%d) must be > 0", outH, outW)
+	}
+
+	cm := strings.ToLower(coordMode)
+	if cm == "" {
+		cm = "half_pixel"
+	}
+	if cm != "half_pixel" && cm != "pytorch_half_pixel" && cm != "asymmetric" {
+		return Tensor{}, fmt.Errorf("resize_linear: unsupported coord_mode %q", coordMode)
+	}
+	if _, ok := checkedShapeElems(x.N, x.C, outH, outW); !ok {
+		return Tensor{}, fmt.Errorf("resize_linear: output tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, outH, outW)
+	}
+
+	out, err := NewTensor(x.N, x.C, outH, outW)
+	if err != nil {
+		return Tensor{}, err
+	}
+	if outH == x.H && outW == x.W {
+		copy(out.Data, x.Data)
+		return out, nil
+	}
+
+	yTaps := makeLinearTaps(x.H, outH, cm)
+	xTaps := makeLinearTaps(x.W, outW, cm)
+
+	for n := 0; n < x.N; n++ {
+		for c := 0; c < x.C; c++ {
+			for oy := 0; oy < outH; oy++ {
+				yt := yTaps[oy]
+				inRow0 := x.Index(n, c, yt.i0, 0)
+				outRow := out.Index(n, c, oy, 0)
+				if yt.w1 == 0 {
+					for ox := 0; ox < outW; ox++ {
+						xt := xTaps[ox]
+						v00 := fp16.ToFloat64(x.Data[inRow0+xt.i0])
+						if xt.w1 == 0 {
+							out.Data[outRow+ox] = fp16.FromFloat64(v00)
+						} else {
+							v01 := fp16.ToFloat64(x.Data[inRow0+xt.i1])
+							out.Data[outRow+ox] = fp16.FromFloat64(xt.w0*v00 + xt.w1*v01)
+						}
+					}
+					continue
+				}
+				inRow1 := x.Index(n, c, yt.i1, 0)
+				for ox := 0; ox < outW; ox++ {
+					xt := xTaps[ox]
+					var top, bot float64
+					if xt.w1 == 0 {
+						top = fp16.ToFloat64(x.Data[inRow0+xt.i0])
+						bot = fp16.ToFloat64(x.Data[inRow1+xt.i0])
+					} else {
+						v00 := fp16.ToFloat64(x.Data[inRow0+xt.i0])
+						v01 := fp16.ToFloat64(x.Data[inRow0+xt.i1])
+						v10 := fp16.ToFloat64(x.Data[inRow1+xt.i0])
+						v11 := fp16.ToFloat64(x.Data[inRow1+xt.i1])
+						top = xt.w0*v00 + xt.w1*v01
+						bot = xt.w0*v10 + xt.w1*v11
+					}
+					out.Data[outRow+ox] = fp16.FromFloat64(yt.w0*top + yt.w1*bot)
 				}
 			}
 		}

@@ -305,3 +305,249 @@ func TestEvalGraphConvTranspose(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalGraphPad(t *testing.T) {
+	rawJSON := `{
+		"target": "h17",
+		"inputs": [{"name": "x", "c": 2, "h": 3, "w": 4}],
+		"nodes": [
+			{"id": "p_const", "op": "pad", "inputs": ["x"], "pt": 1, "pl": 2, "pb": 1, "pr": 0, "mode": "constant", "constant_value": 0.5},
+			{"id": "p_4", "op": "pad", "inputs": ["x"], "pads": [1, 1, 0, 2], "scalar": -0.25},
+			{"id": "p_8_edge", "op": "pad", "inputs": ["x"], "pads": [0, 0, 1, 2, 0, 0, 2, 1], "mode": "edge"},
+			{"id": "p_refl", "op": "pad", "inputs": ["p_const"], "pads": [1, 1, 2, 2], "mode": "reflect"}
+		]
+	}`
+	var spec GraphSpec
+	if err := json.Unmarshal([]byte(rawJSON), &spec); err != nil {
+		t.Fatalf("unmarshal pad graph JSON: %v", err)
+	}
+	x := makeConstTensor(2, 3, 4, []float64{-0.5, 0.25, 0.75, -1.0, 1.5})
+	x.Data[0] = fp16.NegZero
+
+	gotQ, envQ, err := EvalGraphQ1516(spec, map[string]Tensor{"x": x}, nil)
+	if err != nil {
+		t.Fatalf("EvalGraphQ1516 pad failed: %v", err)
+	}
+	gotF, envF, err := EvalGraphF64(spec, map[string]Tensor{"x": x}, nil)
+	if err != nil {
+		t.Fatalf("EvalGraphF64 pad failed: %v", err)
+	}
+
+	wantConst, _ := Pad2d(x, 1, 2, 1, 0, "constant", 0.5)
+	want4, _ := Pad2d(x, 1, 1, 0, 2, "constant", -0.25)
+	wantEdge, _ := Pad2d(x, 1, 2, 2, 1, "edge", 0.0)
+	wantRefl, _ := Pad2d(wantConst, 1, 1, 2, 2, "reflect", 0.0)
+
+	checkExact := func(name string, got, want Tensor) {
+		t.Helper()
+		if got.N != want.N || got.C != want.C || got.H != want.H || got.W != want.W {
+			t.Fatalf("%s shape (%d,%d,%d,%d) != want (%d,%d,%d,%d)", name, got.N, got.C, got.H, got.W, want.N, want.C, want.H, want.W)
+		}
+		for i := range want.Data {
+			if got.Data[i] != want.Data[i] {
+				t.Fatalf("%s[%d] = 0x%04x, want 0x%04x", name, i, got.Data[i], want.Data[i])
+			}
+		}
+	}
+	checkExact("p_const(Q)", envQ["p_const"], wantConst)
+	checkExact("p_4(Q)", envQ["p_4"], want4)
+	checkExact("p_8_edge(Q)", envQ["p_8_edge"], wantEdge)
+	checkExact("p_refl(Q)", gotQ, wantRefl)
+	checkExact("p_refl(F)", gotF, wantRefl)
+	checkExact("p_const(F)", envF["p_const"], wantConst)
+
+	// Negative error checks for pad
+	badVal := math.Inf(1)
+	badNodes := []struct {
+		name string
+		node GraphNodeSpec
+	}{
+		{"wrong_inputs", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x", "x"}, Pads: []int{1, 1, 1, 1}}},
+		{"bad_pads_len_2", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, Pads: []int{1, 1}}},
+		{"bad_pads_len_6", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, Pads: []int{0, 0, 1, 1, 0, 0}}},
+		{"nonzero_N0_pad8", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, Pads: []int{1, 0, 0, 0, 0, 0, 0, 0}}},
+		{"nonzero_C0_pad8", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, Pads: []int{0, 1, 0, 0, 0, 0, 0, 0}}},
+		{"nonzero_N1_pad8", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, Pads: []int{0, 0, 0, 0, 1, 0, 0, 0}}},
+		{"nonzero_C1_pad8", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, Pads: []int{0, 0, 0, 0, 0, 1, 0, 0}}},
+		{"neg_pad", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, PT: -1}},
+		{"bad_mode", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, PT: 1, Mode: "wrap"}},
+		{"reflect_oob", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, PT: 3, Mode: "reflect"}},
+		{"nonfinite_const", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, PT: 1, ConstantValue: &badVal}},
+		{"overflow_pad", GraphNodeSpec{ID: "bad", Op: "pad", Inputs: []string{"x"}, PT: math.MaxInt}},
+	}
+	inMap := map[string]Tensor{"x": x}
+	for _, tc := range badNodes {
+		badSpec := GraphSpec{
+			Target: "h17",
+			Inputs: []GraphInputSpec{{Name: "x", C: 2, H: 3, W: 4}},
+			Nodes:  []GraphNodeSpec{tc.node},
+		}
+		if _, _, err := EvalGraphQ1516(badSpec, inMap, nil); err == nil {
+			t.Fatalf("expected EvalGraphQ1516 error for pad %s", tc.name)
+		}
+		if _, _, err := EvalGraphF64(badSpec, inMap, nil); err == nil {
+			t.Fatalf("expected EvalGraphF64 error for pad %s", tc.name)
+		}
+	}
+}
+
+func TestEvalGraphResizeAndUpsample(t *testing.T) {
+	rawJSON := `{
+		"target": "h17",
+		"inputs": [{"name": "x", "c": 2, "h": 2, "w": 2}],
+		"nodes": [
+			{"id": "rn_sizes4", "op": "resize", "inputs": ["x"], "mode": "nearest", "sizes": [1, 2, 4, 4]},
+			{"id": "rn_sizes2", "op": "resize", "inputs": ["x"], "sizes": [4, 2], "coord_mode": "asymmetric", "nearest_mode": "floor"},
+			{"id": "rn_scales4", "op": "resize", "inputs": ["x"], "scales": [1.0, 1.0, 2.0, 3.0]},
+			{"id": "rn_scales2", "op": "resize", "inputs": ["x"], "scales": [1.0, 2.0]},
+			{"id": "rn_shsw", "op": "resize", "inputs": ["x"], "sh": 2, "sw": 2},
+			{"id": "rn_sh_only", "op": "resize", "inputs": ["x"], "sh": 2},
+			{"id": "rl_hp", "op": "resize", "inputs": ["x"], "mode": "linear", "sizes": [4, 4]},
+			{"id": "rl_pt", "op": "resize", "inputs": ["x"], "mode": "linear", "sizes": [1, 1], "coord_mode": "pytorch_half_pixel"},
+			{"id": "rl_scales", "op": "resize", "inputs": ["x"], "mode": "linear", "scales": [1.0, 1.0, 2.0, 2.0], "coord_mode": "asymmetric"},
+			{"id": "rl_scales_exact_frac", "op": "resize", "inputs": ["x"], "mode": "linear", "scales": [1.0, 1.0, 1.5, 2.0]},
+			{"id": "rl_shsw", "op": "resize", "inputs": ["x"], "mode": "linear", "sh": 2, "sw": 1},
+			{"id": "up_near", "op": "upsample", "inputs": ["x"], "scales": [1.0, 1.0, 2.0, 2.0]},
+			{"id": "up_lin", "op": "upsample", "inputs": ["x"], "mode": "linear", "scales": [2.0, 2.0]},
+			{"id": "up_lin_exact_frac", "op": "upsample", "inputs": ["x"], "mode": "linear", "scales": [1.0, 1.0, 1.5, 2.0]}
+		]
+	}`
+	var spec GraphSpec
+	if err := json.Unmarshal([]byte(rawJSON), &spec); err != nil {
+		t.Fatalf("unmarshal resize/upsample graph JSON: %v", err)
+	}
+	x, _ := NewTensor(1, 2, 2, 2)
+	for i, v := range []float64{0, 4, 8, 12, 1, 5, 9, 13} {
+		x.Data[i] = fp16.FromFloat64(v)
+	}
+
+	_, envQ, err := EvalGraphQ1516(spec, map[string]Tensor{"x": x}, nil)
+	if err != nil {
+		t.Fatalf("EvalGraphQ1516 resize/upsample failed: %v", err)
+	}
+	_, envF, err := EvalGraphF64(spec, map[string]Tensor{"x": x}, nil)
+	if err != nil {
+		t.Fatalf("EvalGraphF64 resize/upsample failed: %v", err)
+	}
+
+	mustEqual := func(id string, want Tensor) {
+		t.Helper()
+		for _, tag := range []struct {
+			lbl string
+			m   map[string]Tensor
+		}{{"Q15.16", envQ}, {"F64", envF}} {
+			got := tag.m[id]
+			if got.N != want.N || got.C != want.C || got.H != want.H || got.W != want.W {
+				t.Fatalf("%s (%s): shape (%d,%d,%d,%d) != (%d,%d,%d,%d)",
+					id, tag.lbl, got.N, got.C, got.H, got.W, want.N, want.C, want.H, want.W)
+			}
+			for i := range want.Data {
+				if got.Data[i] != want.Data[i] {
+					t.Fatalf("%s (%s)[%d] = 0x%04x, want 0x%04x", id, tag.lbl, i, got.Data[i], want.Data[i])
+				}
+			}
+		}
+	}
+
+	w, _ := ResizeNearest(x, 4, 4, "half_pixel", "round_prefer_floor")
+	mustEqual("rn_sizes4", w)
+	mustEqual("rn_shsw", w)
+	w, _ = ResizeNearest(x, 4, 2, "asymmetric", "floor")
+	mustEqual("rn_sizes2", w)
+	mustEqual("rn_sh_only", w)
+	w, _ = ResizeNearest(x, 4, 6, "", "")
+	mustEqual("rn_scales4", w)
+	w, _ = ResizeNearest(x, 2, 4, "", "")
+	mustEqual("rn_scales2", w)
+	w, _ = ResizeLinear(x, 4, 4, "half_pixel")
+	mustEqual("rl_hp", w)
+	w, _ = ResizeLinear(x, 1, 1, "pytorch_half_pixel")
+	mustEqual("rl_pt", w)
+	w, _ = ResizeLinear(x, 4, 4, "asymmetric")
+	mustEqual("rl_scales", w)
+	// Upsample defaults coord_mode to asymmetric (distinct from half_pixel)
+	mustEqual("up_lin", w)
+	w, _ = ResizeLinear(x, 3, 4, "half_pixel")
+	mustEqual("rl_scales_exact_frac", w)
+	w, _ = ResizeLinear(x, 3, 4, "asymmetric")
+	mustEqual("up_lin_exact_frac", w)
+	w, _ = ResizeLinear(x, 4, 2, "half_pixel")
+	mustEqual("rl_shsw", w)
+	w, _ = ResizeNearest(x, 4, 4, "asymmetric", "floor")
+	mustEqual("up_near", w)
+
+	// Negative error checks for resize & upsample (on H=2, W=2 input)
+	badNodes := []struct {
+		name string
+		node GraphNodeSpec
+	}{
+		{"wrong_inputs", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x", "x"}, Sizes: []int{4, 4}}},
+		{"sizes_and_scales_mutex", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Sizes: []int{4, 4}, Scales: []float64{2, 2}}},
+		{"sizes_and_sh_mutex", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Sizes: []int{4, 4}, SH: 2}},
+		{"scales_and_sw_mutex", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{2, 2}, SW: 2}},
+		{"missing_target_size", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}}},
+		{"bad_sizes_len", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Sizes: []int{1, 2, 4}}},
+		{"bad_sizes_NC", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Sizes: []int{1, 3, 4, 4}}},
+		{"bad_scales_len", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{1, 2, 2}}},
+		{"bad_scales_N", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{2, 1, 2, 2}}},
+		{"bad_scales_C", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{1, 0.5, 2, 2}}},
+		{"bad_scales_nan", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{math.NaN(), 2}}},
+		{"bad_scales_inf", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{2, math.Inf(1)}}},
+		{"bad_scales_zero", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{0, 2}}},
+		{"bad_scales_huge", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Scales: []float64{1e30, 1}}},
+		{"nearest_non_exact_scale_2_4", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "nearest", Scales: []float64{1, 1, 2.4, 2.0}}},
+		{"upsample_non_exact_scale_2_4", GraphNodeSpec{ID: "bad", Op: "upsample", Inputs: []string{"x"}, Scales: []float64{1, 1, 2.4, 2.0}}},
+		{"nearest_frac_scale_1_5", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "nearest", Scales: []float64{1, 1, 1.5, 2.0}}},
+		{"nearest_downsample_scale_0_5", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "nearest", Scales: []float64{1, 1, 0.5, 1.0}}},
+		{"linear_non_exact_scale_2_4", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "linear", Scales: []float64{1, 1, 2.4, 2.0}}},
+		{"neg_sh", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, SH: -2, SW: 2}},
+		{"neg_sw", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, SH: 2, SW: -1}},
+		{"overflow_sh_mul", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, SH: math.MaxInt, SW: 1}},
+		{"overflow_sw_mul", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, SH: 1, SW: math.MaxInt}},
+		{"bad_mode", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "cubic", Sizes: []int{4, 4}}},
+		{"nearest_non_multiple", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "nearest", Sizes: []int{3, 4}}},
+		{"nearest_bad_coord", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "nearest", Sizes: []int{4, 4}, CoordMode: "asymmetric", NearestMode: "round_prefer_floor"}},
+		{"linear_bad_coord", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "linear", Sizes: []int{4, 4}, CoordMode: "align_corners"}},
+		{"upsample_sizes_and_scales", GraphNodeSpec{ID: "bad", Op: "upsample", Inputs: []string{"x"}, Sizes: []int{4, 4}, Scales: []float64{2, 2}}},
+		{"upsample_overflow_sh", GraphNodeSpec{ID: "bad", Op: "upsample", Inputs: []string{"x"}, SH: math.MaxInt}},
+	}
+	inMap := map[string]Tensor{"x": x}
+	for _, tc := range badNodes {
+		badSpec := GraphSpec{
+			Target: "h17",
+			Inputs: []GraphInputSpec{{Name: "x", C: 2, H: 2, W: 2}},
+			Nodes:  []GraphNodeSpec{tc.node},
+		}
+		if _, _, err := EvalGraphQ1516(badSpec, inMap, nil); err == nil {
+			t.Fatalf("expected EvalGraphQ1516 error for resize/upsample %s", tc.name)
+		}
+		if _, _, err := EvalGraphF64(badSpec, inMap, nil); err == nil {
+			t.Fatalf("expected EvalGraphF64 error for resize/upsample %s", tc.name)
+		}
+	}
+
+	// Non-exact scale truncation rejection on H=3 input (e.g., 3*2.3=6.9 -> floor 6, 3*1.5=4.5 -> floor 4)
+	x3 := makeConstTensor(2, 3, 2, []float64{1, 2, 3, 4, 5, 6})
+	inMap3 := map[string]Tensor{"x": x3}
+	badNodesH3 := []struct {
+		name string
+		node GraphNodeSpec
+	}{
+		{"nearest_half_pixel_H3_scale_2_3", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "nearest", CoordMode: "half_pixel", Scales: []float64{1, 1, 2.3, 1.0}}},
+		{"linear_H3_scale_1_5", GraphNodeSpec{ID: "bad", Op: "resize", Inputs: []string{"x"}, Mode: "linear", Scales: []float64{1, 1, 1.5, 1.0}}},
+		{"upsample_linear_H3_scale_1_5", GraphNodeSpec{ID: "bad", Op: "upsample", Inputs: []string{"x"}, Mode: "linear", Scales: []float64{1, 1, 1.5, 1.0}}},
+	}
+	for _, tc := range badNodesH3 {
+		badSpec := GraphSpec{
+			Target: "h17",
+			Inputs: []GraphInputSpec{{Name: "x", C: 2, H: 3, W: 2}},
+			Nodes:  []GraphNodeSpec{tc.node},
+		}
+		if _, _, err := EvalGraphQ1516(badSpec, inMap3, nil); err == nil {
+			t.Fatalf("expected EvalGraphQ1516 error for resize/upsample %s", tc.name)
+		}
+		if _, _, err := EvalGraphF64(badSpec, inMap3, nil); err == nil {
+			t.Fatalf("expected EvalGraphF64 error for resize/upsample %s", tc.name)
+		}
+	}
+}
