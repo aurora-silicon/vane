@@ -97,7 +97,7 @@ theorem allocate_dvd_64 (firstFit : Bool) (bs : List LiveBuf)
     ∀ p ∈ allocate firstFit bs, p.base % 64 = 0 ∧ p.hi % 64 = 0 := fun p hp =>
   placeAll_dvd_64 firstFit _ []
     (fun b hb => hBs b ((List.mergeSort_perm bs liveBufBefore).subset hb))
-    (fun _ h => nomatch h) p (List.mem_reverse.mp hp)
+    (fun _ h => False.elim (List.not_mem_nil h)) p (List.mem_reverse.mp hp)
 
 /-- `Vane.Alloc.allocate` preserves exact buffer count (`(allocate firstFit bs).length = bs.length`). -/
 theorem allocate_length (firstFit : Bool) (bs : List LiveBuf) :
@@ -172,25 +172,27 @@ theorem surfaceDmaWindow_within_parent (win : SurfaceWindow) (c h w : Nat)
     let (baseOff, rowSt, planeSt, ext) := surfaceDmaWindow win c h w
     baseOff % 64 = 0 ∧ rowSt % 64 = 0 ∧ planeSt % 64 = 0 ∧ ext % 64 = 0 ∧
     baseOff + ext ≤ c * effFullH * rowSt := by
-  intro effFullH
-  simp only [surfaceDmaWindow]
   let rSt := alignUp (2 * w) 64
   have hRow64 : rSt % 64 = 0 := alignUp_dvd_64 (2 * w)
-  have hPlane64 : (effFullH * rSt) % 64 = 0 := mul_mod_zero_of_right hRow64
-  refine ⟨mul_mod_zero_of_right hRow64, hRow64, hPlane64, ?_, ?_⟩
-  · split
-    · rfl
-    · exact add_mod_zero_of_both (mul_mod_zero_of_right hPlane64) (mul_mod_zero_of_right hRow64)
-  · split
-    · rw [Nat.add_zero]
-      exact Nat.mul_le_mul_right rSt
-        (Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) hBound) (Nat.le_mul_of_pos_left effFullH hc))
-    · obtain ⟨c', rfl⟩ := Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hc)
-      change win.rowOffset * rSt + (c' * (effFullH * rSt) + h * rSt) ≤ (c' + 1) * effFullH * rSt
-      have hEq : win.rowOffset * rSt + (c' * (effFullH * rSt) + h * rSt) =
-          (c' * effFullH + (win.rowOffset + h)) * rSt := by
-        rw [Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.add_left_comm]
-      rw [hEq, Nat.succ_mul]
+  cases c with
+  | zero => exact False.elim (Nat.lt_irrefl 0 hc)
+  | succ c' =>
+    cases h with
+    | zero =>
+      intro effFullH
+      exact ⟨mul_mod_zero_of_right hRow64, hRow64, mul_mod_zero_of_right hRow64, rfl,
+        Nat.add_zero _ ▸ Nat.mul_le_mul_right rSt
+          (Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) hBound) (Nat.le_mul_of_pos_left effFullH (Nat.succ_pos c')))⟩
+    | succ h' =>
+      intro effFullH
+      have hPlane64 : (effFullH * rSt) % 64 = 0 := mul_mod_zero_of_right hRow64
+      refine ⟨mul_mod_zero_of_right hRow64, hRow64, hPlane64,
+        add_mod_zero_of_both (mul_mod_zero_of_right hPlane64) (mul_mod_zero_of_right hRow64), ?_⟩
+      change win.rowOffset * rSt + (c' * (effFullH * rSt) + (h' + 1) * rSt) ≤ (c' + 1) * effFullH * rSt
+      rw [show win.rowOffset * rSt + (c' * (effFullH * rSt) + (h' + 1) * rSt) =
+            (c' * effFullH + (win.rowOffset + (h' + 1))) * rSt by
+            rw [Nat.add_mul (c' * effFullH), Nat.add_mul win.rowOffset, Nat.mul_assoc, Nat.add_left_comm],
+          Nat.succ_mul]
       exact Nat.mul_le_mul_right rSt (Nat.add_le_add_left hBound (c' * effFullH))
 
 /-- `resolveBufferStorageAux` preserves 64B offset alignment through any finite `subview` chain
@@ -213,7 +215,7 @@ theorem resolveBufferStorageAux_aligned_64 (buffers : Array BufferStorage)
   | zero => intro _ _ _ _ _ h; cases h
   | succ f ih =>
     intro bid accOff win res hAcc hRes
-    unfold resolveBufferStorageAux at hRes
+    dsimp only [resolveBufferStorageAux] at hRes
     cases hGet : buffers[bid]? with
     | none => rw [hGet] at hRes; cases hRes
     | some b =>
@@ -221,11 +223,7 @@ theorem resolveBufferStorageAux_aligned_64 (buffers : Array BufferStorage)
       rw [hGet] at hRes
       cases b with
       | surface _ _ _ _ _ => cases hRes; exact hAcc
-      | l2 _ _ _ =>
-        dsimp only at hRes hbProp
-        split at hRes
-        · cases hRes
-        · cases hRes; exact hbProp
+      | l2 _ _ _ => cases (except_ite_err_ok hRes).2; exact hbProp
       | dramScratch _ _ _ =>
         cases hRes
         exact ⟨add_mod_zero_of_both hbProp.1 hAcc, hbProp.2⟩
@@ -259,7 +257,7 @@ theorem resolveBufferStorageAux_within_parent (buffers : Array BufferStorage)
   | zero => intro _ _ _ _ _ _ h; cases h
   | succ f ih =>
     intro bid accOff win res childBytes ⟨b, hGet, hChildLe⟩ hRes
-    unfold resolveBufferStorageAux at hRes
+    dsimp only [resolveBufferStorageAux] at hRes
     rw [hGet] at hRes
     have hbMem := Array.mem_toList_iff.mpr (Array.mem_of_getElem? hGet)
     cases b with
@@ -267,14 +265,10 @@ theorem resolveBufferStorageAux_within_parent (buffers : Array BufferStorage)
       cases hRes
       exact ⟨Nat.le_refl _, hChildLe⟩
     | l2 _ _ _ =>
-      dsimp only [storageByteSpan] at hChildLe hRes
-      split at hRes
-      · cases hRes
-      · rename_i hne
-        have hZero : accOff = 0 := by simpa [bne_iff_ne] using hne
-        subst hZero
-        cases hRes
-        exact ⟨rfl, Nat.zero_add childBytes ▸ hChildLe⟩
+      obtain ⟨hZ, hEq⟩ := except_ite_err_ok hRes
+      have hZero : accOff = 0 := bne_eq_false_iff_eq.mp hZ
+      subst hZero; cases hEq
+      exact ⟨rfl, Nat.zero_add childBytes ▸ hChildLe⟩
     | dramScratch rootOff _ _ =>
       cases hRes
       exact ⟨rootOff, Nat.le_refl _, Nat.add_assoc rootOff accOff childBytes ▸ Nat.add_le_add_left hChildLe rootOff⟩
@@ -323,18 +317,14 @@ theorem resolveBufferStorageAux_l2_zero_offset (buffers : Array BufferStorage) :
   | zero => intro _ _ _ _ _ h; cases h
   | succ f ih =>
     intro bid accOff win base bytes h
-    unfold resolveBufferStorageAux at h
+    dsimp only [resolveBufferStorageAux] at h
     cases hGet : buffers[bid]? with
     | none => rw [hGet] at h; cases h
     | some b =>
       rw [hGet] at h
       cases b with
       | surface _ _ _ _ _ | dramScratch _ _ _ => cases h
-      | l2 _ _ _ =>
-        dsimp only at h
-        split at h
-        · cases h
-        · simpa [bne_iff_ne] using ‹¬ (accOff != 0) = true›
+      | l2 _ _ _ => exact bne_eq_false_iff_eq.mp (except_ite_err_ok h).1
       | subview parent subOff _ _ =>
         exact (Nat.add_eq_zero_iff.mp (ih parent (accOff + subOff) _ base bytes h)).1
 
@@ -343,6 +333,51 @@ private abbrev slotAlignedBounded (bound : Nat) (s : OutputSlot) : Prop :=
   s.rowStride % 64 = 0 ∧ s.planeStride % 64 = 0 ∧
   s.batchStride % 64 = 0 ∧
   s.byteOffset + s.byteSize ≤ bound
+
+private theorem ite_bool_cases {α : Type} {c : Bool} {t f r : α}
+    (h : (if c = true then t else f) = r) :
+    (c = true ∧ t = r) ∨ (c = false ∧ f = r) := by
+  cases c with | true => exact Or.inl ⟨rfl, h⟩ | false => exact Or.inr ⟨rfl, h⟩
+
+private theorem slot_push_inv {acc : Array OutputSlot} {packOffset : Nat}
+    {nm : String} {sh : Shape4D} {sz rSt pSt bSt : Nat}
+    (hOff64 : packOffset % 64 = 0)
+    (hSum : packOffset = acc.foldl (fun a s => a + s.byteSize) 0)
+    (hPrev : ∀ k (hk : k < acc.size), slotAlignedBounded packOffset acc[k])
+    (hPair : ∀ a b (ha : a < acc.size) (hb : b < acc.size), a < b →
+      acc[a].byteOffset + acc[a].byteSize ≤ acc[b].byteOffset)
+    (hSz64 : sz % 64 = 0) (hr64 : rSt % 64 = 0) (hp64 : pSt % 64 = 0) (hb64 : bSt % 64 = 0) :
+    let slot : OutputSlot := {
+      name := nm, shape := sh, byteOffset := packOffset, byteSize := sz,
+      rowStride := rSt, planeStride := pSt, batchStride := bSt
+    }
+    (packOffset + sz) % 64 = 0 ∧
+    packOffset + sz = (acc.push slot).foldl (fun a s => a + s.byteSize) 0 ∧
+    (∀ k (hk : k < (acc.push slot).size), slotAlignedBounded (packOffset + sz) (acc.push slot)[k]) ∧
+    (∀ a b (ha : a < (acc.push slot).size) (hb : b < (acc.push slot).size), a < b →
+      (acc.push slot)[a].byteOffset + (acc.push slot)[a].byteSize ≤ (acc.push slot)[b].byteOffset) := by
+  intro slot
+  refine ⟨add_mod_zero_of_both hOff64 hSz64, by rw [Array.foldl_push, ← hSum],
+    fun idx hk => ?_, fun a b ha hb hab => ?_⟩
+  · by_cases hkl : idx < acc.size
+    · rw [Array.getElem_push_lt hkl]
+      have hp := hPrev idx hkl
+      exact ⟨hp.1, hp.2.1, hp.2.2.1, hp.2.2.2.1, hp.2.2.2.2.1,
+             Nat.le_trans hp.2.2.2.2.2 (Nat.le_add_right _ _)⟩
+    · rw [Array.size_push] at hk
+      have hkEq : idx = acc.size := Nat.le_antisymm (Nat.le_of_lt_succ hk) (Nat.le_of_not_lt hkl)
+      subst hkEq
+      rw [Array.getElem_push_eq]
+      exact ⟨hOff64, hSz64, hr64, hp64, hb64, Nat.le_refl _⟩
+  · by_cases hbl : b < acc.size
+    · have hal : a < acc.size := Nat.lt_trans hab hbl
+      rw [Array.getElem_push_lt hal, Array.getElem_push_lt hbl]
+      exact hPair a b hal hbl hab
+    · rw [Array.size_push] at hb
+      have hbEq : b = acc.size := Nat.le_antisymm (Nat.le_of_lt_succ hb) (Nat.le_of_not_lt hbl)
+      subst hbEq
+      rw [Array.getElem_push_lt hab, Array.getElem_push_eq]
+      exact (hPrev a hab).2.2.2.2.2
 
 /-- Core invariant of `packOutputSlots.go`:
     every packed `OutputSlot` is 64B-aligned (`byteOffset`, `byteSize`, `rowStride`, `planeStride`,
@@ -369,54 +404,33 @@ private theorem packOutputSlots_go_spec (shapes : Array Shape4D) (names : Array 
   | zero =>
     intro i packOffset acc hrem hsz hOff64 hSum hPrev hPair
     subst hrem
-    unfold packOutputSlots.go
-    simp only [Nat.lt_irrefl, ↓reduceDIte]
-    exact ⟨hsz, hOff64, hSum, hPrev, hPair⟩
+    have hEq : packOutputSlots.go shapes names shapes.size packOffset acc = (acc, packOffset) := by
+      rw [packOutputSlots.go, dite_eq_right_of_eq_false (eq_false (Nat.lt_irrefl _))]
+    rw [hEq]; exact ⟨hsz, hOff64, hSum, hPrev, hPair⟩
   | succ r ih =>
     intro i packOffset acc hrem hsz hOff64 hSum hPrev hPair
     have hlt : i < shapes.size := hrem ▸ Nat.lt_add_of_pos_right (Nat.succ_pos r)
-    unfold packOutputSlots.go
-    simp only [hlt, ↓reduceDIte]
     let sh := shapes[i]
     let rSt := alignUp (2 * sh.w) dmaLineBytes
     let pSt := sh.h * rSt
     let bSt := sh.c * pSt
     let sz := alignUp (sh.n * bSt) dmaLineBytes
+    let nm := names.getD i (if shapes.size == 1 then "y" else s!"y{i}")
     let slot : OutputSlot := {
-      name := names.getD i (if shapes.size == 1 then "y" else s!"y{i}"),
-      shape := sh, byteOffset := packOffset, byteSize := sz,
+      name := nm, shape := sh, byteOffset := packOffset, byteSize := sz,
       rowStride := rSt, planeStride := pSt, batchStride := bSt
     }
-    have hr64 : rSt % 64 = 0 := alignUp_dvd_64 (2 * sh.w)
+    have hEq : packOutputSlots.go shapes names i packOffset acc =
+        packOutputSlots.go shapes names (i + 1) (packOffset + sz) (acc.push slot) := by
+      rw [packOutputSlots.go, dite_eq_left_of_eq_true (eq_true hlt)]
+    rw [hEq]
+    have hr64 : rSt % 64 = 0 := alignUp_dvd_64 _
     have hp64 : pSt % 64 = 0 := mul_mod_zero_of_right hr64
     have hb64 : bSt % 64 = 0 := mul_mod_zero_of_right hp64
-    have hsz64 : sz % 64 = 0 := alignUp_dvd_64 (sh.n * bSt)
-    have hSum' : packOffset + sz = (acc.push slot).foldl (fun a s => a + s.byteSize) 0 := by
-      rw [← Array.foldl_toList, Array.toList_push, List.foldl_append, List.foldl_cons, List.foldl_nil,
-          Array.foldl_toList, ← hSum]
-    refine ih (i + 1) (packOffset + sz) (acc.push slot)
-      ((Nat.succ_add_eq_add_succ i r).trans hrem)
-      (by rw [Array.size_push, hsz])
-      (add_mod_zero_of_both hOff64 hsz64) hSum' (fun k hk => ?_) (fun a b ha hb hab => ?_)
-    · by_cases hkl : k < acc.size
-      · rw [Array.getElem_push_lt hkl]
-        have hp := hPrev k hkl
-        exact ⟨hp.1, hp.2.1, hp.2.2.1, hp.2.2.2.1, hp.2.2.2.2.1,
-               Nat.le_trans hp.2.2.2.2.2 (Nat.le_add_right _ _)⟩
-      · rw [Array.size_push] at hk
-        have hkEq : k = acc.size := Nat.le_antisymm (Nat.le_of_lt_succ hk) (Nat.le_of_not_lt hkl)
-        subst hkEq
-        rw [Array.getElem_push_eq]
-        exact ⟨hOff64, hsz64, hr64, hp64, hb64, Nat.le_refl _⟩
-    · by_cases hbl : b < acc.size
-      · have hal : a < acc.size := Nat.lt_trans hab hbl
-        rw [Array.getElem_push_lt hal, Array.getElem_push_lt hbl]
-        exact hPair a b hal hbl hab
-      · rw [Array.size_push] at hb
-        have hbEq : b = acc.size := Nat.le_antisymm (Nat.le_of_lt_succ hb) (Nat.le_of_not_lt hbl)
-        subst hbEq
-        rw [Array.getElem_push_lt hab, Array.getElem_push_eq]
-        exact (hPrev a hab).2.2.2.2.2
+    have hStep := slot_push_inv (nm := nm) (sh := sh) (sz := sz) hOff64 hSum hPrev hPair (alignUp_dvd_64 _) hr64 hp64 hb64
+    exact ih (i + 1) (packOffset + sz) (acc.push slot) ((Nat.succ_add_eq_add_succ i r).trans hrem)
+      ((Array.size_push _).trans (congrArg (· + 1) hsz))
+      hStep.1 hStep.2.1 hStep.2.2.1 hStep.2.2.2
 
 /-- Packed multi-output soundness: every `OutputSlot` returned by `packOutputSlots` is 64B-aligned,
     strictly within `[0, totalBytes)`, and pairwise disjoint across all logical outputs! -/
@@ -432,7 +446,8 @@ theorem packOutputSlots_sound (shapes : Array Shape4D) (names : Array String) :
     (∀ a b (ha : a < slots.size) (hb : b < slots.size), a < b →
       slots[a].byteOffset + slots[a].byteSize ≤ slots[b].byteOffset) := by
   have h := packOutputSlots_go_spec shapes names shapes.size 0 0 (Array.mkEmpty shapes.size)
-    (Nat.zero_add _) rfl rfl rfl (fun _ hk => nomatch hk) (fun _ _ ha => nomatch ha)
+    (Nat.zero_add _) rfl rfl rfl (fun _ hk => False.elim (Nat.not_lt_zero _ hk))
+    (fun _ _ ha => False.elim (Nat.not_lt_zero _ ha))
   exact ⟨h.1, h.2.1, h.2.2.2.1, h.2.2.2.2⟩
 
 /-- `packOutputSlots` total packed bytes equals the exact sum of `slot.byteSize` across all slots. -/
@@ -440,7 +455,8 @@ theorem packOutputSlots_total_eq_sum (shapes : Array Shape4D) (names : Array Str
     let (slots, totalBytes) := packOutputSlots shapes names
     totalBytes = slots.foldl (fun acc s => acc + s.byteSize) 0 :=
   (packOutputSlots_go_spec shapes names shapes.size 0 0 (Array.mkEmpty shapes.size)
-    (Nat.zero_add _) rfl rfl rfl (fun _ hk => nomatch hk) (fun _ _ ha => nomatch ha)).2.2.1
+    (Nat.zero_add _) rfl rfl rfl (fun _ hk => False.elim (Nat.not_lt_zero _ hk))
+    (fun _ _ ha => False.elim (Nat.not_lt_zero _ ha))).2.2.1
 
 /-- Every packed output slot fits strictly inside `hwxOutShape.span` for BOTH homogeneous and
     heterogeneous multi-output packing in `computeHwxOutShape`! -/
@@ -452,87 +468,57 @@ theorem computeHwxOutShape_span_covers_packed (outSlots : Array OutputSlot) (pac
     (hSlots : ∀ k (hk : k < outSlots.size), outSlots[k].byteSize = outSlots[k].shape.span)
     (hOk : computeHwxOutShape outSlots packOffset = .ok (hwxShape, isHomog)) :
     packOffset ≤ hwxShape.span := by
-  unfold computeHwxOutShape at hOk
-  by_cases h1 : outSlots.size = 1
-  · simp only [h1, beq_self_eq_true, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
-    rcases hOk with ⟨rfl, _⟩
-    cases hl : outSlots.toList with
-    | nil =>
-      have h0 : 0 = 1 := by rw [← List.length_nil, ← hl, Array.length_toList, h1]
-      cases h0
-    | cons x xs =>
-      have hLen : (x :: xs).length = 1 := hl ▸ Array.length_toList.trans h1
-      have hxs : xs = [] := List.eq_nil_of_length_eq_zero (Nat.succ.inj hLen)
-      subst hxs
-      have hx : outSlots[0]'hNonEmpty = x := by simp [← Array.getElem_toList, hl]
-      rw [hTotal, ← Array.foldl_toList, hl, List.foldl_cons, List.foldl_nil, Nat.zero_add, ← hx,
-          getElem!_pos outSlots 0 hNonEmpty, hSlots 0 hNonEmpty]
-      exact Nat.le_refl _
-  · have hNe : (outSlots.size == 1) = false := beq_false_of_ne h1
-    simp only [hNe, Bool.false_eq_true, ↓reduceIte] at hOk
-    split at hOk
-    · rename_i hHom
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hHom
-      simp only [Except.ok.injEq, Prod.mk.injEq] at hOk
-      rcases hOk with ⟨rfl, _⟩
-      have hAll := Array.all_eq_true.mp hHom.1
+  rcases ite_bool_cases hOk with ⟨h1, hOk'⟩ | ⟨_, hOk1⟩
+  · clear hOk
+    obtain ⟨rfl, _⟩ := Prod.mk.inj (Except.ok.inj hOk')
+    have hArr := array_eq_singleton_of_size_one (beq_iff_eq.mp h1) (Array.getElem?_eq_getElem hNonEmpty)
+    rw [hTotal, getElem!_pos outSlots 0 hNonEmpty, ← hSlots 0 hNonEmpty]
+    conv => lhs; rw [hArr]
+    rw [← Array.foldl_toList]
+    exact Nat.le_of_eq (Nat.zero_add _)
+  · clear hOk
+    rcases ite_bool_cases hOk1 with ⟨hHom, hOk2⟩ | ⟨_, hOk2⟩
+    · clear hOk1
+      obtain ⟨rfl, _⟩ := Prod.mk.inj (Except.ok.inj hOk2)
+      have hAll := Array.all_eq_true.mp (Bool.and_eq_true_iff.mp hHom).1
       have hFold : ∀ (l : List OutputSlot) (a : Nat),
           (∀ s ∈ l, s.byteSize = s.shape.c * outSlots[0]!.shape.planeStride) →
           l.foldl (fun acc s => acc + s.byteSize) (a * outSlots[0]!.shape.planeStride) =
           (l.foldl (fun acc s => acc + s.shape.c) a) * outSlots[0]!.shape.planeStride := by
-        intro l
-        induction l with
-        | nil => intro _ _; rfl
-        | cons s rest ih =>
-          intro a hmem
-          simp only [List.foldl_cons, hmem s List.mem_cons_self, ← Nat.add_mul]
-          exact ih (a + s.shape.c) (fun x hx => hmem x (List.mem_cons_of_mem _ hx))
-      have hMemEq : ∀ s ∈ outSlots.toList, s.byteSize = s.shape.c * outSlots[0]!.shape.planeStride := by
-        intro s hs
+        intro l; induction l with
+        | nil => exact fun _ _ => rfl
+        | cons s _ ih => intro a hm; simp only [List.foldl_cons, hm s List.mem_cons_self, ← Nat.add_mul]; exact ih _ (fun x hx => hm x (List.mem_cons_of_mem _ hx))
+      have hFull := hFold outSlots.toList 0 fun s hs => by
         obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hs
         have hi' : i < outSlots.size := Array.length_toList ▸ hi
-        have hm := hAll i hi'
-        simp only [Bool.and_eq_true, beq_iff_eq] at hm
+        have hm := Bool.and_eq_true_iff.mp (hAll i hi'); have hm1 := Bool.and_eq_true_iff.mp hm.1
         rw [Array.getElem_toList, hSlots i hi']
         unfold Shape4D.span Shape4D.batchStride Shape4D.planeStride Shape4D.rowStride
-        rw [hm.1.1, hm.1.2, hm.2, Nat.one_mul]
-      have hFull := hFold outSlots.toList 0 hMemEq
+        rw [beq_iff_eq.mp hm1.1, beq_iff_eq.mp hm1.2, beq_iff_eq.mp hm.2, Nat.one_mul]
       rw [Nat.zero_mul, Array.foldl_toList, Array.foldl_toList] at hFull
-      rw [hTotal, hFull]
-      unfold Shape4D.span Shape4D.batchStride Shape4D.planeStride Shape4D.rowStride
-      rw [Nat.one_mul]
-      exact Nat.le_refl _
-    · have hRow32 : alignUp (2 * 32) dmaLineBytes = 64 := rfl
+      rw [hTotal, hFull]; unfold Shape4D.span Shape4D.batchStride Shape4D.planeStride Shape4D.rowStride
+      rw [Nat.one_mul]; exact Nat.le_refl _
+    · clear hOk1; dsimp only at hOk2
+      generalize hCh : (if packOffset / dmaLineBytes ≤ 65535 then (packOffset / dmaLineBytes, 1)
+        else let hp := (packOffset / dmaLineBytes + 65534) / 65535
+             ((packOffset / dmaLineBytes + hp - 1) / hp, hp)) = ch at hOk2
+      obtain ⟨_, hOk3⟩ := except_ite_err_ok hOk2; clear hOk2
+      obtain ⟨rfl, _⟩ := Prod.mk.inj hOk3
       have hPackEq : (packOffset / 64) * 64 = packOffset := by
         rw [← Nat.add_zero ((packOffset / 64) * 64), ← hOff64, Nat.div_add_mod']
-      let ch := if packOffset / dmaLineBytes ≤ 65535 then (packOffset / dmaLineBytes, 1)
-        else let hp := (packOffset / dmaLineBytes + 65534) / 65535
-             ((packOffset / dmaLineBytes + hp - 1) / hp, hp)
-      change (if (ch.1 == 0 || decide (ch.1 > 65535) || ch.2 == 0 || decide (ch.2 > 65535)) = true
-              then _ else Except.ok (({ n := 1, c := ch.1, h := ch.2, w := 32 } : Shape4D), false)) =
-              Except.ok (hwxShape, isHomog) at hOk
-      split at hOk
-      · cases hOk
-      · obtain ⟨rfl, _⟩ := Prod.mk.inj (Except.ok.inj hOk)
-        unfold Shape4D.span Shape4D.batchStride Shape4D.planeStride Shape4D.rowStride
-        dsimp only [ch]
-        rw [hRow32, Nat.one_mul]
-        split
-        · rw [Nat.one_mul]
-          exact Nat.le_of_eq hPackEq.symm
-        · rename_i hNotSmall
-          let totalLines := packOffset / 64
-          let hp := (totalLines + 65534) / 65535
-          have hHpPos : hp > 0 := Nat.div_pos
-            (Nat.le_trans (Nat.le_of_lt (Nat.lt_of_not_ge hNotSmall)) (Nat.le_add_right _ _))
-            (Nat.zero_lt_succ _)
-          have hGe : totalLines ≤ ((totalLines + hp - 1) / hp) * hp := by
-            have h1 := Nat.div_add_mod' (totalLines + hp - 1) hp
-            have h2 := Nat.le_sub_one_of_lt (Nat.mod_lt (totalLines + hp - 1) hHpPos)
-            exact Nat.le_of_add_le_add_right (b := (totalLines + hp - 1) % hp)
-              (h1.symm ▸ Nat.add_sub_assoc hHpPos totalLines ▸ Nat.add_le_add_left h2 totalLines)
-          rw [← Nat.mul_assoc]
-          exact Nat.le_trans (Nat.le_of_eq hPackEq.symm) (Nat.mul_le_mul_right 64 hGe)
+      unfold Shape4D.span Shape4D.batchStride Shape4D.planeStride Shape4D.rowStride
+      rw [show alignUp (2 * 32) dmaLineBytes = 64 from rfl, Nat.one_mul]
+      by_cases hSmall : packOffset / dmaLineBytes ≤ 65535
+      · simp only [hSmall, ↓reduceIte] at hCh; subst hCh; rw [Nat.one_mul]; exact Nat.le_of_eq hPackEq.symm
+      · simp only [hSmall, ↓reduceIte] at hCh; subst hCh
+        let totalLines := packOffset / 64
+        let hp := (totalLines + 65534) / 65535
+        have hHpPos : hp > 0 := Nat.div_pos (Nat.le_trans (Nat.le_of_lt (Nat.lt_of_not_ge hSmall)) (Nat.le_add_right _ _)) (Nat.zero_lt_succ _)
+        have hGe : totalLines ≤ ((totalLines + hp - 1) / hp) * hp :=
+          Nat.le_of_add_le_add_right (b := (totalLines + hp - 1) % hp)
+            ((Nat.div_add_mod' (totalLines + hp - 1) hp).symm ▸ Nat.add_sub_assoc hHpPos totalLines ▸
+              Nat.add_le_add_left (Nat.le_sub_one_of_lt (Nat.mod_lt (totalLines + hp - 1) hHpPos)) totalLines)
+        rw [← Nat.mul_assoc]; exact Nat.le_trans (Nat.le_of_eq hPackEq.symm) (Nat.mul_le_mul_right 64 hGe)
 
 -- ============================================================================
 -- 2C. Temp Staging Non-Overlap (`placeTempBuffers`)
@@ -548,8 +534,7 @@ private theorem findFreeOffset_spec {occupied : List Range} {bytes cap off : Nat
     (off = 0 ∨ ∃ r ∈ occupied, off = r.hi) ∧
     off + bytes ≤ cap ∧
     ∀ r ∈ occupied, Apart r { base := off, bytes := bytes } := by
-  unfold findFreeOffset at h
-  dsimp only at h
+  unfold findFreeOffset at h; dsimp only at h
   generalize hv : (0 :: occupied.map Range.hi).filter (fun o =>
     decide (o + bytes ≤ cap) &&
     occupied.all (fun r => decide (Apart r { base := o, bytes := bytes }))) = valid at h
@@ -560,26 +545,19 @@ private theorem findFreeOffset_spec {occupied : List Range} {bytes cap off : Nat
     have hpred : ∀ x ∈ first :: rest,
         (x = 0 ∨ ∃ r ∈ occupied, x = r.hi) ∧
         x + bytes ≤ cap ∧ ∀ r ∈ occupied, Apart r { base := x, bytes := bytes } := by
-      intro x hx
-      rw [← hv, List.mem_filter] at hx
+      intro x hx; rw [← hv, List.mem_filter] at hx
       have hcond := hx.2
       simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcond
-      refine ⟨?_, hcond.1, hcond.2⟩
-      rcases List.mem_cons.mp hx.1 with rfl | hmap
-      · exact Or.inl rfl
-      · obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hmap
-        exact Or.inr ⟨r, hr, rfl⟩
-    exact foldl_min_preserves (hpred first List.mem_cons_self)
-      (fun x hx => hpred x (List.mem_cons_of_mem _ hx))
+      exact ⟨(List.mem_cons.mp hx.1).elim Or.inl (fun hm => by obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hm; exact Or.inr ⟨r, hr, rfl⟩),
+             hcond.1, hcond.2⟩
+    exact foldl_min_preserves (hpred first List.mem_cons_self) (fun x hx => hpred x (List.mem_cons_of_mem _ hx))
 
 /-- `findFreeOffset` always returns a 64B-aligned offset when all occupied ranges have 64B-aligned ends. -/
 theorem findFreeOffset_dvd_64 (occupied : List Range) (bytes cap off : Nat)
     (hOcc : ∀ r ∈ occupied, r.hi % 64 = 0)
     (hFind : findFreeOffset occupied bytes cap = some off) :
-    off % 64 = 0 := by
-  rcases (findFreeOffset_spec hFind).1 with rfl | ⟨r, hr, rfl⟩
-  · rfl
-  · exact hOcc r hr
+    off % 64 = 0 :=
+  (findFreeOffset_spec hFind).1.elim (fun h => by rw [h]) fun ⟨r, hr, h⟩ => h ▸ hOcc r hr
 
 private theorem placeTempBuffers_cons_some {occupied : List Range} {sz : Nat} {rest offs : List Nat}
     (h : placeTempBuffers occupied (sz :: rest) = some offs) :
@@ -594,8 +572,7 @@ private theorem placeTempBuffers_cons_some {occupied : List Range} {sz : Nat} {r
     rw [hFind] at h; dsimp only at h
     cases hRest : placeTempBuffers ({ base := off, bytes := alignUp sz dmaLineBytes } :: occupied) rest with
     | none => rw [hRest] at h; cases h
-    | some restOffs =>
-      rw [hRest] at h; exact ⟨off, restOffs, rfl, hRest, (Option.some.inj h).symm⟩
+    | some restOffs => rw [hRest] at h; exact ⟨off, restOffs, rfl, hRest, (Option.some.inj h).symm⟩
 
 /-- Complete temp staging soundness for `placeTempBuffers`:
     whenever `placeTempBuffers occupied sizes = some offs`:
@@ -610,24 +587,15 @@ theorem placeTempBuffers_sound (occupied : List Range) (sizes offs : List Nat)
     (∀ tr ∈ tempRangesOf sizes offs, ∀ r ∈ occupied, Apart r tr) ∧
     (tempRangesOf sizes offs).Pairwise Apart := by
   induction sizes generalizing occupied offs with
-  | nil =>
-    cases hOk
-    exact ⟨rfl, (fun _ h => nomatch h), (fun _ h => nomatch h), .nil⟩
+  | nil => cases hOk; exact ⟨rfl, (fun _ h => False.elim (List.not_mem_nil h)), (fun _ h => False.elim (List.not_mem_nil h)), .nil⟩
   | cons sz rest ih =>
     obtain ⟨off, restOffs, hFind, hRest, rfl⟩ := placeTempBuffers_cons_some hOk
     have hFirst := (findFreeOffset_spec hFind).2
     have hRec := ih ({ base := off, bytes := alignUp sz dmaLineBytes } :: occupied) restOffs hRest
-    refine ⟨congrArg (· + 1) hRec.1, ?_, ?_, ?_⟩
-    · intro tr htr
-      rcases List.mem_cons.mp htr with rfl | hmem
-      · exact hFirst.1
-      · exact hRec.2.1 tr hmem
-    · intro tr htr r hr
-      rcases List.mem_cons.mp htr with rfl | hmem
-      · exact hFirst.2 r hr
-      · exact hRec.2.2.1 tr hmem r (List.mem_cons_of_mem _ hr)
-    · exact List.Pairwise.cons
-        (fun tr htr => hRec.2.2.1 tr htr _ List.mem_cons_self) hRec.2.2.2
+    exact ⟨congrArg (· + 1) hRec.1,
+      fun tr htr => (List.mem_cons.mp htr).elim (· ▸ hFirst.1) (hRec.2.1 tr),
+      fun tr htr r hr => (List.mem_cons.mp htr).elim (· ▸ hFirst.2 r hr) (fun hm => hRec.2.2.1 tr hm r (List.mem_cons_of_mem _ hr)),
+      List.Pairwise.cons (fun tr htr => hRec.2.2.1 tr htr _ List.mem_cons_self) hRec.2.2.2⟩
 
 /-- 64-byte alignment of `placeTempBuffers`: if all live L2 ranges in `occupied` have 64B-aligned
     ends, then every temp buffer range returned by `placeTempBuffers` has 64B-aligned `base` and `hi`. -/
@@ -636,18 +604,14 @@ theorem placeTempBuffers_aligned_64 (occupied : List Range) (sizes offs : List N
     (hOk : placeTempBuffers occupied sizes = some offs) :
     ∀ tr ∈ tempRangesOf sizes offs, tr.base % 64 = 0 ∧ tr.hi % 64 = 0 := by
   induction sizes generalizing occupied offs with
-  | nil => cases hOk; intro _ h; cases h
+  | nil => cases hOk; exact fun _ h => False.elim (List.not_mem_nil h)
   | cons sz rest ih =>
     obtain ⟨off, restOffs, hFind, hRest, rfl⟩ := placeTempBuffers_cons_some hOk
     have hOff64 := findFreeOffset_dvd_64 occupied (alignUp sz dmaLineBytes) l2CapacityBytes off hOcc hFind
     have hHi64 : ({ base := off, bytes := alignUp sz dmaLineBytes } : Range).hi % 64 = 0 :=
       add_mod_zero_of_both hOff64 (alignUp_dvd_64 sz)
-    have hRec := ih _ restOffs (fun r hr =>
-      (List.mem_cons.mp hr).elim (fun h => h ▸ hHi64) (hOcc r)) hRest
-    intro tr htr
-    rcases List.mem_cons.mp htr with rfl | hmem
-    · exact ⟨hOff64, hHi64⟩
-    · exact hRec tr hmem
+    have hRec := ih _ restOffs (fun r hr => (List.mem_cons.mp hr).elim (· ▸ hHi64) (hOcc r)) hRest
+    exact fun tr htr => (List.mem_cons.mp htr).elim (· ▸ ⟨hOff64, hHi64⟩) (hRec tr)
 
 /-- Combined live-L2 + temp-staging packing soundness: if `occupied` is `Packed l2CapacityBytes`,
     then `tempRangesOf sizes offs ++ occupied` is ALSO `Packed l2CapacityBytes`! -/
@@ -699,7 +663,7 @@ private theorem nodup_push_map {α β : Type} (acc : Array α) (d : α) (f : α 
     (hNd : (acc.toList.map f).Nodup) (hSeen : ∀ x ∈ acc.toList, f x ∈ seen) (hNot : f d ∉ seen) :
     ((acc.push d).toList.map f).Nodup := by
   rw [Array.toList_push, List.map_append, List.map_cons, List.map_nil, List.nodup_append]
-  refine ⟨hNd, List.Pairwise.cons (fun _ h => nomatch h) .nil, fun a ha b hb hab => ?_⟩
+  refine ⟨hNd, List.Pairwise.cons (fun _ h => False.elim (List.not_mem_nil h)) .nil, fun a ha b hb hab => ?_⟩
   obtain rfl := List.mem_singleton.mp hb
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp ha
   exact hNot (hab ▸ hSeen x hx)
@@ -730,59 +694,41 @@ private theorem validateDonationsAux_sound
   | cons pair rest ih =>
     rcases pair with ⟨inIdx, outIdx⟩
     intro seenIn seenOut acc ds hSeen hNdIn hNdOut hAll hOk
-    unfold validateDonationsAux at hOk
-    dsimp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hOk
-    split at hOk; · cases hOk
-    rename_i hBnd
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_le] at hBnd
-    split at hOk; · cases hOk
-    rename_i hNotSeenIn
-    split at hOk; · cases hOk
-    rename_i hNotSeenOut
-    split at hOk; · cases hOk
-    rename_i hShapeOk
-    split at hOk; · cases hOk
-    rename_i hSpanOk
-    cases hBounds : computeDonationTaskBounds buffers machineTasks taskOutSurfIdx inIdx outIdx with
-    | error _ => rw [hBounds] at hOk; cases hOk
-    | ok lrFw =>
-      rcases lrFw with ⟨lr, fw⟩
-      rw [hBounds] at hOk
-      dsimp only at hOk
-      split at hOk; · cases hOk
-      rename_i hOrdOk
-      have hInNotMem : inIdx ∉ seenIn := fun hm => hNotSeenIn (List.elem_eq_true_of_mem hm)
-      have hOutNotMem : outIdx ∉ seenOut := fun hm => hNotSeenOut (List.elem_eq_true_of_mem hm)
-      let d : BufferDonation := {
-        inputSurfIdx := inIdx, outputSurfIdx := outIdx,
-        inputBuf := inSurfBufIds[inIdx]!, outputBuf := outSurfBufId,
-        lastReadTask := lr, firstWriteTask := fw
-      }
-      rw [getElem!_pos inputSurfs inIdx hBnd.1, getElem!_pos outSlots outIdx hBnd.2] at hShapeOk
-      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Classical.not_not] at hShapeOk
-      rw [getElem!_pos inputSurfs inIdx hBnd.1] at hSpanOk
-      simp only [bne_iff_ne, ne_eq, Classical.not_not] at hSpanOk
-      have hSeen' : ∀ x ∈ (acc.push d).toList, x.inputSurfIdx ∈ inIdx :: seenIn ∧ x.outputSurfIdx ∈ outIdx :: seenOut := by
-        intro x hx
-        rcases List.mem_append.mp (Array.toList_push ▸ hx) with hxOld | hxNew
-        · exact ⟨List.mem_cons_of_mem _ (hSeen x hxOld).1, List.mem_cons_of_mem _ (hSeen x hxOld).2⟩
-        · obtain rfl := List.mem_singleton.mp hxNew
-          exact ⟨List.mem_cons_self, List.mem_cons_self⟩
-      have hAll' : ∀ x ∈ (acc.push d).toList, donationValid inputSurfs outSlots hwxOutSpanBytes x := by
-        intro x hx
-        rcases List.mem_append.mp (Array.toList_push ▸ hx) with hxOld | hxNew
-        · exact hAll x hxOld
-        · obtain rfl := List.mem_singleton.mp hxNew
-          exact ⟨hBnd.1, hBnd.2, hShapeOk.1.1.1, hShapeOk.1.1.2, hShapeOk.1.2, hShapeOk.2,
-                 hSpanOk, Nat.lt_of_not_ge hOrdOk⟩
-      have hRec := ih (inIdx :: seenIn) (outIdx :: seenOut) (acc.push d) ds hSeen'
-        (nodup_push_map acc d BufferDonation.inputSurfIdx seenIn hNdIn (fun x hx => (hSeen x hx).1) hInNotMem)
-        (nodup_push_map acc d BufferDonation.outputSurfIdx seenOut hNdOut (fun x hx => (hSeen x hx).2) hOutNotMem)
-        hAll' hOk
-      refine ⟨?_, hRec.2.1, hRec.2.2.1, hRec.2.2.2⟩
-      rw [Array.size_push] at hRec
-      rw [List.length_cons, Nat.add_succ, ← Nat.succ_add]
-      exact hRec.1
+    obtain ⟨hBnd, hNotSeenIn, hNotSeenOut, hOk⟩ := except_ite_throw_3 hOk
+    obtain ⟨hShapeOk, hSpanOk, hOk⟩ := except_ite_throw_2 hOk
+    obtain ⟨⟨lr, fw⟩, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨hOrdOk, hOk⟩ := except_ite_prop_throw_ok hOk
+    obtain ⟨hInBnd, hOutBnd⟩ := Bool.or_eq_false_iff.mp hBnd
+    have hInLt : inIdx < inputSurfs.size := Nat.lt_of_not_ge (decide_eq_false_iff_not.mp hInBnd)
+    have hOutLt : outIdx < outSlots.size := Nat.lt_of_not_ge (decide_eq_false_iff_not.mp hOutBnd)
+    have hInNotMem : inIdx ∉ seenIn := fun hm => Bool.noConfusion (hNotSeenIn.symm.trans (List.elem_eq_true_of_mem hm))
+    have hOutNotMem : outIdx ∉ seenOut := fun hm => Bool.noConfusion (hNotSeenOut.symm.trans (List.elem_eq_true_of_mem hm))
+    rw [getElem!_pos inputSurfs inIdx hInLt, getElem!_pos outSlots outIdx hOutLt] at hShapeOk
+    obtain ⟨hSh123, hN⟩ := Bool.or_eq_false_iff.mp hShapeOk
+    obtain ⟨hSh12, hW⟩ := Bool.or_eq_false_iff.mp hSh123
+    obtain ⟨hC, hH⟩ := Bool.or_eq_false_iff.mp hSh12
+    rw [getElem!_pos inputSurfs inIdx hInLt] at hSpanOk
+    let d : BufferDonation := {
+      inputSurfIdx := inIdx, outputSurfIdx := outIdx,
+      inputBuf := inSurfBufIds[inIdx]!, outputBuf := outSurfBufId,
+      lastReadTask := lr, firstWriteTask := fw
+    }
+    have hRec := ih (inIdx :: seenIn) (outIdx :: seenOut) (acc.push d) ds
+      (fun x hx => by
+        rcases List.mem_append.mp (Array.toList_push ▸ hx) with h | h
+        · exact ⟨List.mem_cons_of_mem _ (hSeen x h).1, List.mem_cons_of_mem _ (hSeen x h).2⟩
+        · obtain rfl := List.mem_singleton.mp h; exact ⟨List.mem_cons_self, List.mem_cons_self⟩)
+      (nodup_push_map acc d BufferDonation.inputSurfIdx seenIn hNdIn (fun x hx => (hSeen x hx).1) hInNotMem)
+      (nodup_push_map acc d BufferDonation.outputSurfIdx seenOut hNdOut (fun x hx => (hSeen x hx).2) hOutNotMem)
+      (fun x hx => by
+        rcases List.mem_append.mp (Array.toList_push ▸ hx) with h | h
+        · exact hAll x h
+        · obtain rfl := List.mem_singleton.mp h
+          exact ⟨hInLt, hOutLt, bne_eq_false_iff_eq.mp hC, bne_eq_false_iff_eq.mp hH,
+            bne_eq_false_iff_eq.mp hW, bne_eq_false_iff_eq.mp hN,
+            bne_eq_false_iff_eq.mp hSpanOk, Nat.lt_of_not_ge hOrdOk⟩) hOk
+    refine ⟨?_, hRec.2.1, hRec.2.2.1, hRec.2.2.2⟩
+    rw [Array.size_push] at hRec; rw [List.length_cons, Nat.add_succ, ← Nat.succ_add]; exact hRec.1
 
 /-- Complete soundness of `Vane.Backend.MemoryPlan.validateDonations` (called directly by `planMemory`):
     every accepted `BufferDonation` array satisfies:
@@ -811,31 +757,27 @@ theorem validateDonations_sound
         inS.width.toNat = outSl.shape.w ∧ inS.n.toNat = outSl.shape.n ∧
         inS.batchStride.toNat * inS.n.toNat = hwxOutSpanBytes ∧
         d.lastReadTask < d.firstWriteTask) := by
-  unfold validateDonations at hOk
-  dsimp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hOk
-  split at hOk
-  · cases hOk
-  · rename_i hNotMulti
-    have hAux := validateDonationsAux_sound inputSurfs outSlots hwxOutSpanBytes inSurfBufIds outSurfBufId
-      buffers machineTasks taskOutSurfIdx rawDonations.toList [] [] #[] ds
-      (fun _ h => nomatch h) .nil .nil (fun _ h => nomatch h) hOk
-    have hSz : ds.size = rawDonations.size := by simpa using hAux.1
-    refine ⟨hSz, ?_, ?_, hAux.2.2.2⟩
-    · intro hPos
-      by_cases hGt : outSlots.size > 1
-      · exfalso; apply hNotMulti
-        have hSzPos : rawDonations.size > 0 := hSz ▸ hPos
-        have hNe : rawDonations.isEmpty = false := by
-          cases rawDonations with | mk l => cases l with | nil => cases hSzPos | cons _ _ => rfl
-        simp [hNe, hGt]
-      · exact Nat.le_of_not_lt hGt
-    · intro i j hi hj hne
-      have hMapNe : ∀ (f : BufferDonation → Nat), (ds.toList.map f).Nodup → f ds[i] ≠ f ds[j] :=
-        fun f hnd heq => hne (list_nodup_getElem_inj hnd
-          (by rw [List.length_map, Array.length_toList]; exact hi)
-          (by rw [List.length_map, Array.length_toList]; exact hj)
-          (by simpa only [List.getElem_map, Array.getElem_toList] using heq))
-      exact ⟨hMapNe BufferDonation.inputSurfIdx hAux.2.1,
-             hMapNe BufferDonation.outputSurfIdx hAux.2.2.1⟩
+  obtain ⟨hNotMulti, hOk⟩ := except_ite_throw_ok hOk
+  have hAux := validateDonationsAux_sound inputSurfs outSlots hwxOutSpanBytes inSurfBufIds outSurfBufId
+    buffers machineTasks taskOutSurfIdx rawDonations.toList [] [] #[] ds
+    (fun _ h => False.elim (List.not_mem_nil h)) .nil .nil
+    (fun _ h => False.elim (List.not_mem_nil h)) hOk
+  have hSz : ds.size = rawDonations.size := (hAux.1.trans (Nat.zero_add _)).trans Array.length_toList
+  refine ⟨hSz, ?_, ?_, hAux.2.2.2⟩
+  · intro hPos
+    rcases Bool.and_eq_false_iff.mp hNotMulti with hEmp | hNotGt
+    · have hSzPos : rawDonations.size > 0 := hSz ▸ hPos
+      cases rawDonations with | mk l => cases l with
+        | nil => exact False.elim (Nat.lt_irrefl 0 hSzPos)
+        | cons _ _ => cases hEmp
+    · exact Nat.le_of_not_lt (decide_eq_false_iff_not.mp hNotGt)
+  · intro i j hi hj hne
+    have hMapNe : ∀ (f : BufferDonation → Nat), (ds.toList.map f).Nodup → f ds[i] ≠ f ds[j] :=
+      fun f hnd heq => hne (list_nodup_getElem_inj hnd
+        (by rw [List.length_map, Array.length_toList]; exact hi)
+        (by rw [List.length_map, Array.length_toList]; exact hj)
+        (by simpa only [List.getElem_map, Array.getElem_toList] using heq))
+    exact ⟨hMapNe BufferDonation.inputSurfIdx hAux.2.1,
+           hMapNe BufferDonation.outputSurfIdx hAux.2.2.1⟩
 
 end Vane.Proofs.MemoryPlan
