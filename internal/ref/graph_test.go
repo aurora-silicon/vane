@@ -208,3 +208,100 @@ func TestEvalGraphSpaceToDepthAndDepthToSpace(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalGraphConvTranspose(t *testing.T) {
+	rawJSON := `{
+		"target": "h17",
+		"inputs": [{"name": "x", "c": 4, "h": 4, "w": 5}],
+		"nodes": [
+			{
+				"id": "up",
+				"op": "ConvTranspose",
+				"inputs": ["x"],
+				"cout": 6,
+				"kh": 3,
+				"kw": 3,
+				"strides": [2, 2],
+				"pads": [1, 1, 1, 1],
+				"output_padding": [1, 1],
+				"group": 2
+			},
+			{
+				"id": "post",
+				"op": "conv1x1",
+				"inputs": ["up"],
+				"cout": 4,
+				"relu": true
+			}
+		]
+	}`
+	var spec GraphSpec
+	if err := json.Unmarshal([]byte(rawJSON), &spec); err != nil {
+		t.Fatalf("unmarshal ConvTranspose graph JSON: %v", err)
+	}
+	x := makeConstTensor(4, 4, 5, []float64{-0.5, 0.25, 0.75, -0.125, 0.5})
+	// group=2, cin=4, cout=6 -> coutPerG=3 -> weight len = 4 * 3 * 3 * 3 = 108
+	wUp := makeConstWeights(4*3*3*3, []float64{0.125, -0.0625, 0.25, -0.125, 0.0625})
+	bUp := makeConstWeights(6, []float64{0.125, -0.25, 0.0, 0.25, -0.125, 0.0625})
+	wPost := makeConstWeights(4*6, []float64{0.25, -0.125, 0.125, 0.5})
+
+	nw := map[string]GraphNodeWeights{
+		"up":   {Weights: wUp, Bias: bUp},
+		"post": {Weights: wPost},
+	}
+	gotQ, envQ, err := EvalGraphQ1516(spec, map[string]Tensor{"x": x}, nw)
+	if err != nil {
+		t.Fatalf("EvalGraphQ1516 ConvTranspose failed: %v", err)
+	}
+	gotF, envF, err := EvalGraphF64(spec, map[string]Tensor{"x": x}, nw)
+	if err != nil {
+		t.Fatalf("EvalGraphF64 ConvTranspose failed: %v", err)
+	}
+	if envQ["up"].C != 6 || envQ["up"].H != 8 || envQ["up"].W != 10 {
+		t.Fatalf("unexpected up shape: (%d,%d,%d,%d)", envQ["up"].N, envQ["up"].C, envQ["up"].H, envQ["up"].W)
+	}
+	manualUp, err := ConvTranspose2d(x, wUp, bUp, ConvTransposeSpec{
+		Cout: 6, KH: 3, KW: 3, SH: 2, SW: 2, PT: 1, PL: 1, PB: 1, PR: 1, OpH: 1, OpW: 1, Group: 2,
+	})
+	if err != nil {
+		t.Fatalf("manual ConvTranspose2d failed: %v", err)
+	}
+	for i := range manualUp.Data {
+		if envF["up"].Data[i] != manualUp.Data[i] {
+			t.Fatalf("graph F64 ConvTranspose mismatch at %d: got 0x%04x, want 0x%04x", i, envF["up"].Data[i], manualUp.Data[i])
+		}
+	}
+	res, err := CompareFP16(gotQ.Data, gotF.Data, 2e-2, 2e-2, nil)
+	if err != nil || !res.Passed {
+		t.Fatalf("ConvTranspose graph Q15.16 vs F64 mismatch: err=%v res=%+v", err, res)
+	}
+
+	// Negative checks: fail-closed validation in EvalGraph for ConvTranspose
+	badIn := map[string]Tensor{"x": makeConstTensor(4, 4, 4, []float64{1.0})}
+	badW := map[string]GraphNodeWeights{"bad": {Weights: makeConstWeights(4*4*4, []float64{0.1})}}
+	badNodes := []struct {
+		name string
+		node GraphNodeSpec
+	}{
+		{"invalid_output_padding_len", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, OutputPadding: []int{1}}},
+		{"zero_stride", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, Strides: []int{0, 2}}},
+		{"neg_stride", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, Strides: []int{2, -1}}},
+		{"zero_dilation", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, Dilations: []int{0, 1}}},
+		{"neg_dilation", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, Dilations: []int{1, -1}}},
+		{"unsupported_relu", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, Relu: true}},
+		{"unsupported_act", GraphNodeSpec{ID: "bad", Op: "ConvTranspose", Inputs: []string{"x"}, Cout: 4, KH: 2, KW: 2, Act: &GraphActSpec{Name: "relu"}}},
+	}
+	for _, tc := range badNodes {
+		badSpec := GraphSpec{
+			Target: "h17",
+			Inputs: []GraphInputSpec{{Name: "x", C: 4, H: 4, W: 4}},
+			Nodes:  []GraphNodeSpec{tc.node},
+		}
+		if _, _, err := EvalGraphF64(badSpec, badIn, badW); err == nil {
+			t.Fatalf("expected EvalGraphF64 error for %s", tc.name)
+		}
+		if _, _, err := EvalGraphQ1516(badSpec, badIn, badW); err == nil {
+			t.Fatalf("expected EvalGraphQ1516 error for %s", tc.name)
+		}
+	}
+}

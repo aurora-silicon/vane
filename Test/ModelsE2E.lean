@@ -222,6 +222,46 @@ private def naiveConv2DRef
         out := out.set! ((oc * ho + oy) * wo + ox) yv
   return (out, ho, wo)
 
+/-- Direct naive 2D ONNX `ConvTranspose` reference in float64.
+    Weight layout is ONNX `[Cin, Cout/group, kH, kW]`. -/
+private def naiveConvTranspose2DRef
+    (x : Array Float) (cin hi wi : Nat)
+    (w : Array Float) (coutPerG kh kw : Nat)
+    (sh sw dh dw pt pl pb pr opH opW groups : Nat)
+    (bias? : Option (Array Float) := none) :
+    Array Float × Nat × Nat := Id.run do
+  let ekH := (kh - 1) * dh + 1
+  let ekW := (kw - 1) * dw + 1
+  let ho := sh * (hi - 1) + opH + ekH - pt - pb
+  let wo := sw * (wi - 1) + opW + ekW - pl - pr
+  let cinPerG := cin / groups
+  let cout := coutPerG * groups
+  let mut out := Array.replicate (cout * ho * wo) 0.0
+  for g in [:groups] do
+    for ocg in [:coutPerG] do
+      let oc := g * coutPerG + ocg
+      let bVal := match bias? with | some bs => bs[oc]! | none => 0.0
+      for oh in [:ho] do
+        for ow in [:wo] do
+          let mut acc := bVal
+          for icg in [:cinPerG] do
+            let ic := g * cinPerG + icg
+            for ky in [:kh] do
+              let numH : Int := (oh : Int) + (pt : Int) - (ky : Int) * (dh : Int)
+              if numH >= 0 && numH % (sh : Int) == 0 then
+                let ih := (numH / (sh : Int)).toNat
+                if ih < hi then
+                  for kx in [:kw] do
+                    let numW : Int := (ow : Int) + (pl : Int) - (kx : Int) * (dw : Int)
+                    if numW >= 0 && numW % (sw : Int) == 0 then
+                      let iw := (numW / (sw : Int)).toNat
+                      if iw < wi then
+                        let xv := x[(ic * hi + ih) * wi + iw]!
+                        let wv := w[((ic * coutPerG + ocg) * kh + ky) * kw + kx]!
+                        acc := acc + xv * wv
+          out := out.set! ((oc * ho + oh) * wo + ow) acc
+  return (out, ho, wo)
+
 private def assertCoreConvsNative (g : SSAGraph CoreOp) (ctx : String) : Except String Unit := do
   let mut tyMap : Array (ValueId × TensorType) := g.inputs.map fun (v, _, ty) => (v, ty)
   for nd in g.nodes do
@@ -1347,6 +1387,382 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
     compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "requires 4D [1,C,H,W]")
+
+  -- 13. Phase C2b: ONNX ConvTranspose (polyphase Conv + DepthToSpace + optional Slice)
+  tasks := tasks.push (fun () => checkOk "c2b ConvTranspose: pixel-exact evalCore + strict HWX verification on H16 & H17 across all key configs" (do
+    -- (label, cin, cout, h, w, kh, kw, sh, sw, dh, dw, pt, pl, pb, pr, opH, opW, groups, withBias)
+    let cases : Array (String × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Bool) := #[
+      ("ct_k2_s2_p0_nonsq",   3, 4, 4, 6, 2, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, true),
+      ("ct_k4_s2_p1_dcgan",   4, 3, 5, 5, 4, 4, 2, 2, 1, 1, 1, 1, 1, 1, 0, 0, 1, true),
+      ("ct_k3_s2_p1_op1",     3, 4, 4, 5, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, true),
+      ("ct_k3_s2_p1_op0_odd", 3, 4, 4, 5, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1, 0, 0, 1, true),
+      ("ct_k3_s2_p0_op0_bnd", 2, 3, 4, 3, 3, 3, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, true),
+      ("ct_k3_s1_p1_flip",    3, 4, 5, 6, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, true),
+      ("ct_grouped_g2_s2",    4, 6, 4, 5, 4, 4, 2, 2, 1, 1, 1, 1, 1, 1, 0, 0, 2, true),
+      ("ct_depthwise_s2",     4, 4, 4, 5, 2, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 4, true),
+      ("ct_depthwise_k3_s2",  4, 4, 4, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 4, true),
+      ("ct_k3_s3_p0",         2, 3, 4, 4, 3, 3, 3, 3, 1, 1, 0, 0, 0, 0, 0, 0, 1, false),
+      ("ct_k1_s2_p0_op1",     2, 3, 4, 4, 1, 1, 2, 2, 1, 1, 0, 0, 0, 0, 1, 1, 1, true),
+      ("ct_dilated_d2_s1",    2, 3, 5, 5, 3, 3, 1, 1, 2, 2, 2, 2, 2, 2, 0, 0, 1, true),
+      ("ct_asym_s2x1",        2, 3, 4, 5, 2, 3, 2, 1, 1, 1, 0, 1, 0, 1, 0, 0, 1, true),
+      ("ct_asym_s1x2",        2, 3, 4, 5, 3, 2, 1, 2, 1, 1, 1, 0, 1, 0, 0, 0, 1, true)
+    ]
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for idx in [:cases.size] do
+      let (lbl, cin, cout, h, w, kh, kw, sh, sw, dh, dw, pt, pl, pb, pr, opH, opW, groups, withBias) := cases[idx]!
+      let coutPerG := cout / groups
+      let xVals := mkNonUniformF32 (cin * h * w) 0.125 (idx + 1)
+      let wVals := mkNonUniformF32 (cin * coutPerG * kh * kw) 0.0625 (idx + 17)
+      let bVals := mkNonUniformF32 cout 0.125 (idx + 31)
+      let (refVals, ho, wo) := naiveConvTranspose2DRef xVals cin h w wVals coutPerG kh kw sh sw dh dw pt pl pb pr opH opW groups
+        (if withBias then some bVals else none)
+      let mut inits : Array ProtoBuilder := #[pbF32Tensor "w" #[cin, coutPerG, kh, kw] wVals]
+      let mut ctInps : Array String := #["x", "w"]
+      if withBias then
+        inits := inits.push (pbF32Tensor "b" #[cout] bVals)
+        ctInps := ctInps.push "b"
+      let attrs : Array ProtoBuilder := #[
+        pbAttrInts "kernel_shape" #[kh, kw],
+        pbAttrInts "strides" #[sh, sw],
+        pbAttrInts "dilations" #[dh, dw],
+        pbAttrInts "pads" #[pt, pl, pb, pr],
+        pbAttrInts "output_padding" #[opH, opW],
+        pbAttrInt "group" groups
+      ]
+      let gb := pbGraph lbl #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[1, cout, ho, wo]] inits
+        #[pbNode "ConvTranspose" "ct" ctInps #["y"] attrs]
+      let m ← parseOnnx (pbWrapModel 17 gb)
+      for tgt in #[Target.h16, Target.h17] do
+        checks := checks.push (fun () => do
+          let co ← compileOnnx m { target := tgt }
+          assertCoreConvsNative co.lowered.coreGraph s!"{lbl} ({tgt.name})"
+          let _ ← verifyCompiledOnnx co)
+      -- Stride-1 same-shape ConvTranspose needs zero view ops and must compile with allowViewOps=false
+      if sh == 1 && sw == 1 && groups == 1 then
+        checks := checks.push (fun () => do
+          let co ← compileOnnx m { target := .h17, allowViewOps := false }
+          let _ ← verifyCompiledOnnx co)
+      -- Pixel-exact evalCore verification against naiveConvTranspose2DRef
+      checks := checks.push (fun () => do
+        let coRef ← compileOnnx m { target := .h17 }
+        let (gotVals, outSh) ← evalSingleInputCoreF64 coRef.lowered.coreGraph xVals
+        if outSh != [1, cout, ho, wo] then
+          throw s!"{lbl}: out shape {outSh} != [1,{cout},{ho},{wo}]"
+        checkMaxAbsErr gotVals refVals 1e-6 lbl)
+    -- Also test auto_pad (SAME_UPPER, SAME_LOWER, VALID) and output_shape attributes
+    checks := checks.push (fun () => do
+      let wVals := mkNonUniformF32 (2 * 3 * 9) 0.0625 41
+      let xVals := mkNonUniformF32 (2 * 4 * 4) 0.125 42
+      for (ap, pt, pb) in #[("SAME_UPPER", 0, 1), ("SAME_LOWER", 1, 0)] do
+        let (refVals, ho, wo) := naiveConvTranspose2DRef xVals 2 4 4 wVals 3 3 3 2 2 1 1 pt pt pb pb 0 0 1 none
+        let gb := pbGraph s!"ct_{ap}" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 3, ho, wo]]
+          #[pbF32Tensor "w" #[2, 3, 3, 3] wVals]
+          #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrString "auto_pad" ap]]
+        let m ← parseOnnx (pbWrapModel 17 gb)
+        let co ← compileOnnx m { target := .h17 }
+        let _ ← verifyCompiledOnnx co
+        let (gotVals, outSh) ← evalSingleInputCoreF64 co.lowered.coreGraph xVals
+        if outSh != [1, 3, 8, 8] then throw s!"ct_{ap}: shape {outSh} != [1,3,8,8]"
+        checkMaxAbsErr gotVals refVals 1e-6 s!"ct_{ap}"
+      -- output_shape=[8, 8] with k=3, s=2, op=0 -> totalPad=1:
+      -- ONNX default / NOTSET puts totalPad - totalPad/2 = 1 at start (pads=[1,1,0,0]) and ignores explicit `pads`;
+      -- auto_pad="SAME_UPPER" puts totalPad/2 = 0 at start (pads=[0,0,1,1]).
+      let (refOSDef, _, _) := naiveConvTranspose2DRef xVals 2 4 4 wVals 3 3 3 2 2 1 1 1 1 0 0 0 0 1 none
+      let gOSDef := pbGraph "ct_out_shape" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]]
+        #[pbF32Tensor "w" #[2, 3, 3, 3] wVals]
+        #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+          pbAttrInts "strides" #[2, 2],
+          pbAttrInts "output_shape" #[8, 8],
+          pbAttrInts "pads" #[0, 0, 0, 0]
+        ]]
+      let mOSDef ← parseOnnx (pbWrapModel 17 gOSDef)
+      let coOSDef ← compileOnnx mOSDef { target := .h17 }
+      let _ ← verifyCompiledOnnx coOSDef
+      let (gotOSDef, _) ← evalSingleInputCoreF64 coOSDef.lowered.coreGraph xVals
+      checkMaxAbsErr gotOSDef refOSDef 1e-6 "ct_out_shape"
+      let (refOSSU, _, _) := naiveConvTranspose2DRef xVals 2 4 4 wVals 3 3 3 2 2 1 1 0 0 1 1 0 0 1 none
+      let gOSSU := pbGraph "ct_out_shape_same_upper" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]]
+        #[pbF32Tensor "w" #[2, 3, 3, 3] wVals]
+        #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+          pbAttrInts "strides" #[2, 2],
+          pbAttrInts "output_shape" #[8, 8],
+          pbAttrString "auto_pad" "SAME_UPPER"
+        ]]
+      let mOSSU ← parseOnnx (pbWrapModel 17 gOSSU)
+      let coOSSU ← compileOnnx mOSSU { target := .h17 }
+      let _ ← verifyCompiledOnnx coOSSU
+      let (gotOSSU, _) ← evalSingleInputCoreF64 coOSSU.lowered.coreGraph xVals
+      checkMaxAbsErr gotOSSU refOSSU 1e-6 "ct_out_shape_same_upper"
+
+      -- Exact ONNX `test_convtranspose_output_shape` conformance case:
+      -- X=[1,1,3,3] with [[0,1,2],[3,4,5],[6,7,8]], W=[1,2,3,3] all 1.0, strides=[3,2],
+      -- output_shape=[10,8] (exceeds unpadded [9,7], leaving trailing zero row & column).
+      let xOnnx : Array Float := #[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+      let wOnnx : Array Float := Array.replicate (1 * 2 * 3 * 3) 1.0
+      let chExp : Array Float :=
+        #[0.0, 0.0, 1.0, 1.0, 3.0, 2.0, 2.0, 0.0,
+          0.0, 0.0, 1.0, 1.0, 3.0, 2.0, 2.0, 0.0,
+          0.0, 0.0, 1.0, 1.0, 3.0, 2.0, 2.0, 0.0,
+          3.0, 3.0, 7.0, 4.0, 9.0, 5.0, 5.0, 0.0,
+          3.0, 3.0, 7.0, 4.0, 9.0, 5.0, 5.0, 0.0,
+          3.0, 3.0, 7.0, 4.0, 9.0, 5.0, 5.0, 0.0,
+          6.0, 6.0, 13.0, 7.0, 15.0, 8.0, 8.0, 0.0,
+          6.0, 6.0, 13.0, 7.0, 15.0, 8.0, 8.0, 0.0,
+          6.0, 6.0, 13.0, 7.0, 15.0, 8.0, 8.0, 0.0,
+          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      let expOnnx : Array Float := chExp ++ chExp
+      let gOnnxOS := pbGraph "onnx_test_convtranspose_output_shape"
+        #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 2, 10, 8]]
+        #[pbF32Tensor "w" #[1, 2, 3, 3] wOnnx]
+        #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+          pbAttrInts "strides" #[3, 2],
+          pbAttrInts "output_shape" #[10, 8]
+        ]]
+      let mOnnxOS ← parseOnnx (pbWrapModel 17 gOnnxOS)
+      for tgt in #[Target.h16, Target.h17] do
+        let co ← compileOnnx mOnnxOS { target := tgt }
+        assertCoreConvsNative co.lowered.coreGraph s!"onnx_test_convtranspose_output_shape ({tgt.name})"
+        let _ ← verifyCompiledOnnx co
+      let coOnnxOS ← compileOnnx mOnnxOS { target := .h17 }
+      let (gotOnnxOS, outShOnnxOS) ← evalSingleInputCoreF64 coOnnxOS.lowered.coreGraph xOnnx
+      if outShOnnxOS != [1, 2, 10, 8] then
+        throw s!"onnx_test_convtranspose_output_shape: out shape {outShOnnxOS} != [1,2,10,8]"
+      checkMaxAbsErr gotOnnxOS expOnnx 1e-6 "onnx_test_convtranspose_output_shape"
+
+      -- Same `test_convtranspose_output_shape` with non-zero bias: trailing row/col must receive bias.
+      let bOnnx : Array Float := #[1.5, -2.25]
+      let expOnnxBias : Array Float :=
+        (chExp.map (· + bOnnx[0]!)) ++ (chExp.map (· + bOnnx[1]!))
+      let gOnnxOSB := pbGraph "onnx_test_convtranspose_output_shape_bias"
+        #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 2, 10, 8]]
+        #[pbF32Tensor "w" #[1, 2, 3, 3] wOnnx, pbF32Tensor "b" #[2] bOnnx]
+        #[pbNode "ConvTranspose" "ct" #["x", "w", "b"] #["y"] #[
+          pbAttrInts "strides" #[3, 2],
+          pbAttrInts "output_shape" #[10, 8]
+        ]]
+      let mOnnxOSB ← parseOnnx (pbWrapModel 17 gOnnxOSB)
+      for tgt in #[Target.h16, Target.h17] do
+        let co ← compileOnnx mOnnxOSB { target := tgt }
+        assertCoreConvsNative co.lowered.coreGraph s!"onnx_test_convtranspose_output_shape_bias ({tgt.name})"
+        let _ ← verifyCompiledOnnx co
+      let coOnnxOSB ← compileOnnx mOnnxOSB { target := .h17 }
+      let (gotOnnxOSB, outShOnnxOSB) ← evalSingleInputCoreF64 coOnnxOSB.lowered.coreGraph xOnnx
+      if outShOnnxOSB != [1, 2, 10, 8] then
+        throw s!"onnx_test_convtranspose_output_shape_bias: out shape {outShOnnxOSB} != [1,2,10,8]"
+      checkMaxAbsErr gotOnnxOSB expOnnxBias 1e-6 "onnx_test_convtranspose_output_shape_bias"
+
+      -- `auto_pad="SAME_UPPER"` with k=1, s=2 where unpadded raw=2*(h-1)+1 < 2*h:
+      let w1x1 := mkNonUniformF32 (2 * 3 * 1 * 1) 0.125 51
+      let b1x1 := mkNonUniformF32 3 0.25 52
+      let (refK1SU, _, _) := naiveConvTranspose2DRef xVals 2 4 4 w1x1 3 1 1 2 2 1 1 0 0 0 0 1 1 1 (some b1x1)
+      let gK1SU := pbGraph "ct_k1_s2_same_upper"
+        #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]]
+        #[pbF32Tensor "w" #[2, 3, 1, 1] w1x1, pbF32Tensor "b" #[3] b1x1]
+        #[pbNode "ConvTranspose" "ct" #["x", "w", "b"] #["y"] #[
+          pbAttrInts "strides" #[2, 2],
+          pbAttrString "auto_pad" "SAME_UPPER"
+        ]]
+      let mK1SU ← parseOnnx (pbWrapModel 17 gK1SU)
+      for tgt in #[Target.h16, Target.h17] do
+        let co ← compileOnnx mK1SU { target := tgt }
+        assertCoreConvsNative co.lowered.coreGraph s!"ct_k1_s2_same_upper ({tgt.name})"
+        let _ ← verifyCompiledOnnx co
+      let coK1SU ← compileOnnx mK1SU { target := .h17 }
+      let (gotK1SU, outShK1SU) ← evalSingleInputCoreF64 coK1SU.lowered.coreGraph xVals
+      if outShK1SU != [1, 3, 8, 8] then
+        throw s!"ct_k1_s2_same_upper: out shape {outShK1SU} != [1,3,8,8]"
+      checkMaxAbsErr gotK1SU refK1SU 1e-6 "ct_k1_s2_same_upper"
+
+      -- Dilated ConvTranspose with opH >= sh (dh=2 > sh=1, op=[1,0]):
+      -- Explicit output_shape=[6,4] must compile & match omitted-output_shape pixel-for-pixel and naive ref.
+      let xDil := mkNonUniformF32 (1 * 3 * 3) 0.125 61
+      let wDil := mkNonUniformF32 (1 * 1 * 2 * 2) 0.0625 62
+      let (refDilOS, hoDilOS, woDilOS) :=
+        naiveConvTranspose2DRef xDil 1 3 3 wDil 1 2 2 1 1 2 1 0 0 0 0 1 0 1 none
+      if hoDilOS != 6 || woDilOS != 4 then
+        throw s!"ct_dilated_op_out_shape: ref shape [{hoDilOS},{woDilOS}] != [6,4]"
+      let gDilWithOS := pbGraph "ct_dilated_op_out_shape"
+        #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 1, 6, 4]]
+        #[pbF32Tensor "w" #[1, 1, 2, 2] wDil]
+        #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+          pbAttrInts "strides" #[1, 1],
+          pbAttrInts "dilations" #[2, 1],
+          pbAttrInts "output_padding" #[1, 0],
+          pbAttrInts "output_shape" #[6, 4]
+        ]]
+      let gDilNoOS := pbGraph "ct_dilated_op_no_out_shape"
+        #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 1, 6, 4]]
+        #[pbF32Tensor "w" #[1, 1, 2, 2] wDil]
+        #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+          pbAttrInts "strides" #[1, 1],
+          pbAttrInts "dilations" #[2, 1],
+          pbAttrInts "output_padding" #[1, 0]
+        ]]
+      let mDilWithOS ← parseOnnx (pbWrapModel 17 gDilWithOS)
+      let mDilNoOS ← parseOnnx (pbWrapModel 17 gDilNoOS)
+      for tgt in #[Target.h16, Target.h17] do
+        let coWithOS ← compileOnnx mDilWithOS { target := tgt }
+        assertCoreConvsNative coWithOS.lowered.coreGraph s!"ct_dilated_op_out_shape ({tgt.name})"
+        let _ ← verifyCompiledOnnx coWithOS
+        let coNoOS ← compileOnnx mDilNoOS { target := tgt }
+        assertCoreConvsNative coNoOS.lowered.coreGraph s!"ct_dilated_op_no_out_shape ({tgt.name})"
+        let _ ← verifyCompiledOnnx coNoOS
+      let coDilWithOS ← compileOnnx mDilWithOS { target := .h17 }
+      let coDilNoOS ← compileOnnx mDilNoOS { target := .h17 }
+      let (gotDilWithOS, outShDilWithOS) ← evalSingleInputCoreF64 coDilWithOS.lowered.coreGraph xDil
+      let (gotDilNoOS, outShDilNoOS) ← evalSingleInputCoreF64 coDilNoOS.lowered.coreGraph xDil
+      if outShDilWithOS != [1, 1, 6, 4] then
+        throw s!"ct_dilated_op_out_shape: out shape {outShDilWithOS} != [1,1,6,4]"
+      if outShDilNoOS != [1, 1, 6, 4] then
+        throw s!"ct_dilated_op_no_out_shape: out shape {outShDilNoOS} != [1,1,6,4]"
+      if gotDilWithOS.size != gotDilNoOS.size then
+        throw s!"ct_dilated_op_out_shape: size mismatch vs omitted output_shape ({gotDilWithOS.size} != {gotDilNoOS.size})"
+      for i in [:gotDilWithOS.size] do
+        if gotDilWithOS[i]! != gotDilNoOS[i]! then
+          throw s!"ct_dilated_op_out_shape: pixel mismatch vs omitted output_shape at {i}: {gotDilWithOS[i]!} != {gotDilNoOS[i]!}"
+      checkMaxAbsErr gotDilWithOS refDilOS 1e-6 "ct_dilated_op_out_shape"
+
+      -- SAME_UPPER with dh > sh and opH >= sh (raw=[6,4], out=[3,3], totalPad=[3,1] -> pads=[1,0,2,1])
+      let (refDilSU, hoDilSU, woDilSU) :=
+        naiveConvTranspose2DRef xDil 1 3 3 wDil 1 2 2 1 1 2 1 1 0 2 1 1 0 1 none
+      if hoDilSU != 3 || woDilSU != 3 then
+        throw s!"ct_dilated_op_same_upper: ref shape [{hoDilSU},{woDilSU}] != [3,3]"
+      let gDilSU := pbGraph "ct_dilated_op_same_upper"
+        #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 1, 3, 3]]
+        #[pbF32Tensor "w" #[1, 1, 2, 2] wDil]
+        #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+          pbAttrInts "strides" #[1, 1],
+          pbAttrInts "dilations" #[2, 1],
+          pbAttrInts "output_padding" #[1, 0],
+          pbAttrString "auto_pad" "SAME_UPPER"
+        ]]
+      let mDilSU ← parseOnnx (pbWrapModel 17 gDilSU)
+      for tgt in #[Target.h16, Target.h17] do
+        let co ← compileOnnx mDilSU { target := tgt }
+        assertCoreConvsNative co.lowered.coreGraph s!"ct_dilated_op_same_upper ({tgt.name})"
+        let _ ← verifyCompiledOnnx co
+      let coDilSU ← compileOnnx mDilSU { target := .h17 }
+      let (gotDilSU, outShDilSU) ← evalSingleInputCoreF64 coDilSU.lowered.coreGraph xDil
+      if outShDilSU != [1, 1, 3, 3] then
+        throw s!"ct_dilated_op_same_upper: out shape {outShDilSU} != [1,1,3,3]"
+      checkMaxAbsErr gotDilSU refDilSU 1e-6 "ct_dilated_op_same_upper")
+    runChecks parallel checks
+  ))
+
+  tasks := tasks.push (fun () => checkOk "c2b ConvTranspose tiled U-Net decoder: [1,16,128,128]->[1,8,256,256] & [1,16,256,256]->[1,8,512,512] verify on H16 & H17" (do
+    let wVals := mkNonUniformF32 (16 * 8 * 4) 0.05 7
+    let bVals := mkNonUniformF32 8 0.05 9
+    let g256 := pbGraph "ct_unet_256"
+      #[pbVI "x" #[1, 16, 128, 128]] #[pbVI "y" #[1, 8, 256, 256]]
+      #[pbF32Tensor "w" #[16, 8, 2, 2] wVals, pbF32Tensor "b" #[8] bVals]
+      #[pbNode "ConvTranspose" "up" #["x", "w", "b"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    let m256 ← parseOnnx (pbWrapModel 17 g256)
+    let g512 := pbGraph "ct_unet_512"
+      #[pbVI "x" #[1, 16, 256, 256]] #[pbVI "y" #[1, 8, 512, 512]]
+      #[pbF32Tensor "w" #[16, 8, 2, 2] wVals, pbF32Tensor "b" #[8] bVals]
+      #[pbNode "ConvTranspose" "up" #["x", "w", "b"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    let m512 ← parseOnnx (pbWrapModel 17 g512)
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx m256 { target := tgt }))
+      checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx m512 { target := tgt }))
+    runChecks parallel checks
+  ))
+
+  -- Fail-closed negative tests for ConvTranspose
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose non-4D input rejected" (do
+    let g := pbGraph "ct_3d" #[pbVI "x" #[1, 4, 8]] #[pbVI "y" #[1, 4, 16]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "requires 4D [1,C,H,W]")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose N!=1 input rejected" (do
+    let g := pbGraph "ct_n2" #[pbVI "x" #[2, 4, 4, 4]] #[pbVI "y" #[2, 4, 8, 8]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "batch dimension")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose missing weight rejected" (do
+    let g := pbGraph "ct_no_w" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]] #[]
+      #[pbNode "ConvTranspose" "ct" #["x"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "requires at least 2 inputs")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose non-constant weight rejected" (do
+    let g := pbGraph "ct_dyn_w" #[pbVI "x" #[1, 4, 4, 4], pbVI "w" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 8, 8]] #[]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "must be a constant initializer")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose mismatched Cin vs weight rejected" (do
+    let g := pbGraph "ct_bad_cin" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
+      #[pbF32Tensor "w" #[6, 4, 2, 2] (Array.replicate 96 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "incompatible ConvTranspose weight shape")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose Cin not divisible by group rejected" (do
+    let g := pbGraph "ct_bad_grp" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 6, 8, 8]]
+      #[pbF32Tensor "w" #[4, 2, 2, 2] (Array.replicate 32 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInt "group" 3]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "not divisible by group")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose invalid output_padding >= stride rejected" (do
+    let g := pbGraph "ct_bad_op" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 10, 10]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_padding" #[2, 0]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "invalid output_padding")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose negative output_padding rejected" (do
+    let g := pbGraph "ct_neg_op" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_padding" #[-1, 0]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "invalid output_padding")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose s>=2 rejected when allowViewOps=false" (do
+    let g := pbGraph "ct_no_view" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
+  ) "allow-view-ops")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose oversized inconsistent output_shape=[12,8] rejected" (do
+    let g := pbGraph "ct_bad_out_shape" #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 2, 12, 8]]
+      #[pbF32Tensor "w" #[1, 2, 3, 3] (Array.replicate 18 1.0)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+        pbAttrInts "strides" #[3, 2],
+        pbAttrInts "output_shape" #[12, 8]
+      ]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "incompatible with input")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose dilated op=[1,0] oversized output_shape=[7,4] rejected" (do
+    let g := pbGraph "ct_dil_bad_out_shape" #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 1, 7, 4]]
+      #[pbF32Tensor "w" #[1, 1, 2, 2] (Array.replicate 4 1.0)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+        pbAttrInts "strides" #[1, 1],
+        pbAttrInts "dilations" #[2, 1],
+        pbAttrInts "output_padding" #[1, 0],
+        pbAttrInts "output_shape" #[7, 4]
+      ]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "incompatible with input")
+
+  tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose double-counted op=[2,0] + output_shape=[12,8] rejected" (do
+    let g := pbGraph "ct_double_op_out_shape" #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 2, 12, 8]]
+      #[pbF32Tensor "w" #[1, 2, 3, 3] (Array.replicate 18 1.0)]
+      #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[
+        pbAttrInts "strides" #[3, 2],
+        pbAttrInts "output_padding" #[2, 0],
+        pbAttrInts "output_shape" #[12, 8]
+      ]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+  ) "incompatible with input")
 
   runTasks parallel tasks
 
