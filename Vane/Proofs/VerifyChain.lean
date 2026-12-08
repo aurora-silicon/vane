@@ -430,7 +430,7 @@ private theorem taskStreamInfoEq_eq {a b : TaskStreamInfo}
 
 /-- Exact propositional soundness of `hwxInfoEq`: structural equality implies exact Lean equality
     of every field of `HwxInfo`. -/
-theorem hwxInfoEq_eq {a b : HwxInfo} (h : hwxInfoEq a b = true) : a = b := by
+private theorem hwxInfoEq_eq {a b : HwxInfo} (h : hwxInfoEq a b = true) : a = b := by
   cases a with
   | mk t1 tx1 cx1 kx1 sx1 svm1 sus1 sf1 pdo1 pds1 pdb1 bto1 ts1 rec1 wh1 rc1 rpo1 id1 nv1 =>
   cases b with
