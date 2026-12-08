@@ -3,7 +3,7 @@ module
 public import Test.Harness
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
-import Vane.UnifiedChain
+import Vane.Cli.Emit
 
 open Lean (Json)
 open Vane.Binary
@@ -16,6 +16,7 @@ open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Backend.Partition
 open Vane.Backend.SpatialTile
+open Vane.Cli
 open Vane.UnifiedChain
 open Vane.Spec
 
@@ -68,6 +69,60 @@ private def expectNatField (label : String) (j : Json) (key : String) (want : Na
     if got != want then
       throw s!"{label}: field '{key}' = {got}, expected {want}"
   | .error e => throw s!"{label}: missing nat field '{key}' ({e})"
+
+private def testManifestRfc8259Escaping : IO TestResult := do
+  let name := "unified-chain: RFC 8259 control-char escaping in emitted manifest.json"
+  try
+    let ty := mkTy 4 4 8
+    let trickyName := "n\"\\\n\r\t" ++ String.ofList [Char.ofNat 0x01, Char.ofNat 0x1f]
+    let prog : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := trickyName, op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] }
+        ]
+        outputs := #[1]
+      }
+      outputNames := #[trickyName]
+    }
+    let (finalAne, cm) ← match compileAneProgram prog .off true with
+      | .ok res => pure res
+      | .error e => return { name := name, passed := false, detail := s!"compileAneProgram failed: {e}" }
+    let uc ← match sealUnifiedSingle prog cm finalAne with
+      | .ok res => pure res
+      | .error e => return { name := name, passed := false, detail := s!"sealUnifiedSingle failed: {e}" }
+    let tmpDir ← IO.FS.createTempDir
+    try
+      let _ ← writeVerifiedUnifiedChain tmpDir uc
+      let rawManifest ← IO.FS.readFile (tmpDir / "manifest.json")
+      let root ← match parseJsonObj "manifest_rfc8259" rawManifest with
+        | .ok j => pure j
+        | .error e => throw (IO.userError e)
+      for esc in #["\\\"", "\\\\", "\\n", "\\r", "\\t", "\\u0001", "\\u001f"] do
+        if (rawManifest.splitOn esc).length <= 1 then
+          throw (IO.userError s!"manifest.json missing RFC 8259 escape '{esc}'")
+      let nodes ← match root.getObjValAs? (Array Json) "nodes" with
+        | .ok a => pure a
+        | .error e => throw (IO.userError s!"manifest.json missing nodes: {e}")
+      if nodes.size != 1 then
+        throw (IO.userError s!"manifest.json expected 1 node, got {nodes.size}")
+      match expectStrField "manifest/node0" nodes[0]! "id" trickyName with
+      | .ok () => pure ()
+      | .error e => throw (IO.userError e)
+      let outputs ← match root.getObjValAs? (Array Json) "outputs" with
+        | .ok a => pure a
+        | .error e => throw (IO.userError s!"manifest.json missing outputs: {e}")
+      if outputs.size != 1 then
+        throw (IO.userError s!"manifest.json expected 1 output, got {outputs.size}")
+      match expectStrField "manifest/out0" outputs[0]! "name" trickyName with
+      | .ok () => pure ()
+      | .error e => throw (IO.userError e)
+    finally
+      IO.FS.removeDirAll tmpDir
+    return { name := name, passed := true, detail := "ok" }
+  catch e =>
+    return { name := name, passed := false, detail := s!"unexpected error: {e}" }
 
 public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -311,6 +366,8 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
         throw s!"chain.json v2 missing RFC 8259 escape '{esc}'"
   ))
 
-  runTasks parallel tasks
+  let pureResults ← runTasks parallel tasks
+  let manifestEscResult ← testManifestRfc8259Escaping
+  return pureResults.push manifestEscResult
 
 end UnifiedChainTests

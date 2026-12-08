@@ -1699,6 +1699,36 @@ func selftestGuards() error {
 			"Vane/Cli/Emit.lean":    cliGateValidEmit + "def writeRawHwx (dir : System.FilePath) (hwx : ByteArray) : IO Unit := pure ()\n",
 			"Vane/Cli/Inspect.lean": cliGateValidInspect,
 		}, 1, "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean"},
+		{"cli-gate rejects indented public def in Vane/Cli/Emit.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit + "  def writeRawHwx (dir : System.FilePath) (hwx : ByteArray) : IO Unit := pure ()\n",
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+		}, 1, "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean"},
+		{"cli-gate rejects indented export in Vane/Cli/Emit.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit + "  export IO.FS (writeBinFile)\n",
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+		}, 1, "forbidden `export` directive in Vane/Cli/Emit.lean"},
+		{"cli-gate rejects @[inline] def in Vane/Cli/Emit.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit + "@[inline] def writeRawHwx (dir : System.FilePath) (hwx : ByteArray) : IO Unit := pure ()\n",
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+		}, 1, "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean"},
+		{"cli-gate rejects open IO.FS in def in Vane/Cli/Emit.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit + "open IO.FS in def writeRawHwx (dir : System.FilePath) (hwx : ByteArray) : IO Unit := pure ()\n",
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+		}, 1, "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean"},
+		{"cli-gate rejects multiline writeBinFile .hwx in Vane/Cli/Inspect.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := do\n  IO.FS.writeBinFile\n    (dir / \"program.hwx\")\n    bs\n",
+		}, 1, "forbidden target artifact `.hwx`"},
+		{"cli-gate rejects def-bound .hwx path in Vane/Cli/Inspect.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": "module\nprivate def outPath (dir : System.FilePath) := dir / \"program.hwx\"\n",
+		}, 1, "forbidden target artifact `.hwx`"},
 	}
 	for _, tc := range cases {
 		root, err := os.MkdirTemp("", "lean-guard-selftest-")
@@ -1849,12 +1879,171 @@ var (
 		"writeVerifiedUnifiedChain": "VerifiedUnifiedChain",
 		"writeHwxSealedChain":       "HwxSealedChain",
 	}
-	cliTopDeclRe          = regexp.MustCompile(`^(?:(?:public|private|protected|local|scoped|meta|noncomputable|partial)\s+)*(def|abbrev|opaque)\s+([A-Za-z_][A-Za-z0-9_'?!.]*)`)
-	cliForbiddenWriteToks = []string{"writeBinFile", "writeFile", "withFile"}
-	cliInspectBannedFiles = []string{".hwx", "chain.json", "tile_manifest.json", "manifest.json"}
-	cliInspectWriteLineRe = regexp.MustCompile(`\b(?:IO\.FS\.)?(?:writeBinFile|writeFile)\b`)
-	cliInspectLetBindRe   = regexp.MustCompile(`^\s*let\b`)
+	cliDeclHeadRe             = regexp.MustCompile(`^(def|abbrev|opaque)\s+(«[^»]+»|[A-Za-z_][A-Za-z0-9_'?!.]*)`)
+	cliEmitLutParamRe         = regexp.MustCompile(`\(\s*lutBytes\?\s*:\s*Option\s+ByteArray(?:\s*:=\s*none)?\s*\)`)
+	cliForbiddenWriteToks     = []string{"writeBinFile", "writeFile", "withFile"}
+	cliInspectWriteLineRe     = regexp.MustCompile(`\b(?:IO\.FS\.)?(?:writeBinFile|writeFile)\b`)
+	cliInspectImportOpenHwxRe = regexp.MustCompile(`^\s*(?:(?:public|private)\s+)?(?:import|open)\s+Vane\.Hwx\s*$`)
+	cliInspectDiagLineRe      = regexp.MustCompile(`^\s*(?:\|\s*do\s+)?(?:IO\.eprintln|IO\.println|throw)\b`)
+	cliInspectReturnTailRe    = regexp.MustCompile(`^return\s+\d+$`)
 )
+
+func cliLineIndent(line string) int {
+	indent := 0
+	for _, r := range line {
+		if r == ' ' {
+			indent++
+		} else if r == '\t' {
+			indent += 4
+		} else {
+			break
+		}
+	}
+	return indent
+}
+
+func hasLeadingKeyword(s, kw string) bool {
+	if !strings.HasPrefix(s, kw) {
+		return false
+	}
+	if len(s) == len(kw) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(s[len(kw):])
+	return unicode.IsSpace(r)
+}
+
+func consumeLeadingDeclMod(s string) (mod, rest string, ok bool) {
+	for _, kw := range []string{"public", "private", "protected", "local", "scoped", "meta", "noncomputable", "partial", "unsafe", "nonrec"} {
+		if hasLeadingKeyword(s, kw) {
+			return kw, s[len(kw):], true
+		}
+	}
+	return "", s, false
+}
+
+func stripLeadingOpenIn(s string) (string, bool) {
+	if !hasLeadingKeyword(s, "open") {
+		return "", false
+	}
+	runes := []rune(s)
+	n := len(runes)
+	depth := 0
+	for i := 4; i < n; {
+		r := runes[i]
+		switch r {
+		case '(', '[', '{':
+			depth++
+			i++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		default:
+			if depth == 0 && i+2 <= n && runes[i] == 'i' && runes[i+1] == 'n' {
+				prevOK := i == 0 || (!isWordIdentChar(runes[i-1]) && runes[i-1] != '.')
+				nextOK := i+2 == n || !isWordIdentChar(runes[i+2])
+				if prevOK && nextOK {
+					return string(runes[i+2:]), true
+				}
+			}
+			i++
+		}
+	}
+	return "", false
+}
+
+func stripCliDeclPrefix(s string) (rest string, isPrivate bool) {
+	rest = strings.TrimSpace(s)
+	for {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return "", isPrivate
+		}
+		if strings.HasPrefix(rest, "@[") {
+			depth := 0
+			end := -1
+			for idx := 1; idx < len(rest); idx++ {
+				if rest[idx] == '[' {
+					depth++
+				} else if rest[idx] == ']' {
+					depth--
+					if depth == 0 {
+						end = idx + 1
+						break
+					}
+				}
+			}
+			if end < 0 {
+				return rest, isPrivate
+			}
+			rest = rest[end:]
+			continue
+		}
+		if hasLeadingKeyword(rest, "open") {
+			if afterIn, ok := stripLeadingOpenIn(rest); ok {
+				rest = afterIn
+				continue
+			}
+		}
+		if mod, after, ok := consumeLeadingDeclMod(rest); ok {
+			if mod == "private" {
+				isPrivate = true
+			}
+			rest = after
+			continue
+		}
+		break
+	}
+	return rest, isPrivate
+}
+
+// findTopLevelAssign returns the byte offset of the first `:=` outside `()`, `[]`, `{}`.
+func findTopLevelAssign(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 && i+1 < len(s) && s[i+1] == '=' {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// isAllowedInspectHwxLine permits only `import`/`open Vane.Hwx` and pure diagnostic
+// `IO.eprintln`/`IO.println`/`throw` lines (with optional `; return <digits>`) in Inspect.lean.
+func isAllowedInspectHwxLine(rawLine, strippedLine string) bool {
+	if cliInspectImportOpenHwxRe.MatchString(strippedLine) && cliInspectImportOpenHwxRe.MatchString(rawLine) {
+		return true
+	}
+	if cliInspectDiagLineRe.MatchString(strippedLine) {
+		if cliInspectWriteLineRe.MatchString(strippedLine) ||
+			containsWord(strippedLine, "withFile") ||
+			strings.Contains(strippedLine, "Handle.mk") ||
+			strings.Contains(strippedLine, ":=") ||
+			strings.Contains(strippedLine, "←") ||
+			strings.Contains(strippedLine, "<-") {
+			return false
+		}
+		if idx := strings.Index(strippedLine, ";"); idx >= 0 {
+			tail := strings.TrimSpace(strippedLine[idx+1:])
+			if !cliInspectReturnTailRe.MatchString(tail) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 func stripCommentsKeepStrings(src, filename string) (string, error) {
 	runes := []rune(src)
@@ -1924,46 +2113,40 @@ func inspectEmitPublicWriters(stripped, rel string) []string {
 
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
-		if line == "" || unicode.IsSpace(rune(line[0])) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "export ") {
+		rest, isPrivate := stripCliDeclPrefix(trimmed)
+		if hasLeadingKeyword(rest, "export") {
 			errs = append(errs, fmt.Sprintf("%s:%d: forbidden `export` directive in Vane/Cli/Emit.lean", rel, i+1))
 			continue
 		}
-		m := cliTopDeclRe.FindStringSubmatch(trimmed)
+		m := cliDeclHeadRe.FindStringSubmatch(rest)
 		if m == nil {
 			continue
-		}
-		// Check whether `private` modifier appears before `def`/`abbrev`/`opaque`.
-		prefix := trimmed[:strings.Index(trimmed, m[1])]
-		isPrivate := false
-		for _, tok := range strings.Fields(prefix) {
-			if tok == "private" {
-				isPrivate = true
-				break
-			}
 		}
 		if isPrivate {
 			continue
 		}
 		declName := m[2]
-		// Collect full signature up to `:=` (or next top-level col-0 line).
+		declIndent := cliLineIndent(line)
+		// Collect full signature up to top-level `:=` (or next declaration at <= declIndent).
 		var sigBuf strings.Builder
-		sigBuf.WriteString(trimmed)
+		sigBuf.WriteString(rest)
 		for j := i + 1; j < len(lines); j++ {
-			if strings.Contains(sigBuf.String(), ":=") {
+			if findTopLevelAssign(sigBuf.String()) >= 0 {
 				break
 			}
-			if lines[j] != "" && !unicode.IsSpace(rune(lines[j][0])) {
+			nextTrimmed := strings.TrimSpace(lines[j])
+			if nextTrimmed != "" && cliLineIndent(lines[j]) <= declIndent {
 				break
 			}
 			sigBuf.WriteByte(' ')
-			sigBuf.WriteString(strings.TrimSpace(lines[j]))
+			sigBuf.WriteString(nextTrimmed)
 		}
 		sig := sigBuf.String()
-		if idx := strings.Index(sig, ":="); idx >= 0 {
+		if idx := findTopLevelAssign(sig); idx >= 0 {
 			sig = sig[:idx]
 		}
 
@@ -1977,10 +2160,10 @@ func inspectEmitPublicWriters(stripped, rel string) []string {
 		if !containsWord(sig, reqToken) {
 			errs = append(errs, fmt.Sprintf("%s:%d: public writer `%s` must require sealed token `%s`", rel, i+1, declName, reqToken))
 		}
-		// Reject any raw ByteArray parameter (except optional `lutBytes? : Option ByteArray` on writeVerifiedHwxBundle).
+		// Reject any raw ByteArray parameter (except optional `(lutBytes? : Option ByteArray := none)` on writeVerifiedHwxBundle).
 		sigNoLut := sig
 		if declName == "writeVerifiedHwxBundle" {
-			sigNoLut = strings.ReplaceAll(sigNoLut, "lutBytes? : Option ByteArray", "")
+			sigNoLut = cliEmitLutParamRe.ReplaceAllString(sigNoLut, "")
 		}
 		if containsWord(sigNoLut, "ByteArray") {
 			errs = append(errs, fmt.Sprintf("%s:%d: public writer `%s` must not accept raw unsealed `ByteArray`", rel, i+1, declName))
@@ -2082,13 +2265,14 @@ func cmdCliGate(root string, stdout, stderr io.Writer) int {
 						errs = append(errs, fmt.Sprintf("%s:%d: forbidden target artifact `%s` in Vane/Cli/Inspect.lean", rel, lineno, banned))
 					}
 				}
-				// On any writeBinFile / writeFile / let binding line, forbid .hwx as well.
-				if cliInspectWriteLineRe.MatchString(rawLine) || cliInspectLetBindRe.MatchString(rawLine) {
-					for _, banned := range cliInspectBannedFiles {
-						if strings.Contains(lower, banned) {
-							errs = append(errs, fmt.Sprintf("%s:%d: forbidden target artifact `%s` in disk-write or path binding in Vane/Cli/Inspect.lean", rel, lineno, banned))
-						}
-					}
+				// Reject `.hwx` across all non-comment lines except explicitly allowlisted
+				// `import`/`open Vane.Hwx` and pure diagnostic print/throw lines.
+				strippedLine := ""
+				if i < len(lines) {
+					strippedLine = lines[i]
+				}
+				if strings.Contains(lower, ".hwx") && !isAllowedInspectHwxLine(rawLine, strippedLine) {
+					errs = append(errs, fmt.Sprintf("%s:%d: forbidden target artifact `.hwx` in Vane/Cli/Inspect.lean", rel, lineno))
 				}
 			}
 		default:

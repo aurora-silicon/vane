@@ -33,10 +33,10 @@ private def renderGraphManifestJson (compiled : CompiledGraph) (vh : VerifiedHwx
   let nodeItems := compiled.nodes.toList.map fun nd =>
     let engStr := match nd.engine with | .ne => "ne" | .pe => "pe"
     "    {\n" ++
-    s!"      \"id\": \"{escapeJsonString nd.id}\",\n" ++
+    s!"      \"id\": \"{escapeJsonStr nd.id}\",\n" ++
     s!"      \"task_id\": {nd.taskId},\n" ++
     s!"      \"engine\": \"{engStr}\",\n" ++
-    s!"      \"op\": \"{escapeJsonString nd.opKind}\",\n" ++
+    s!"      \"op\": \"{escapeJsonStr nd.opKind}\",\n" ++
     s!"      \"shape\": [1, {nd.outDims.c}, {nd.outDims.h}, {nd.outDims.w}],\n" ++
     s!"      \"out_placement\": \"{nd.outLocation.placementName}\",\n" ++
     s!"      \"direct\": {if nd.direct then "true" else "false"},\n" ++
@@ -46,7 +46,7 @@ private def renderGraphManifestJson (compiled : CompiledGraph) (vh : VerifiedHwx
     | some mp =>
       mp.outputs.toList.map fun o =>
         "    {\n" ++
-        s!"      \"name\": \"{escapeJsonString o.name}\",\n" ++
+        s!"      \"name\": \"{escapeJsonStr o.name}\",\n" ++
         s!"      \"n\": {o.shape.n},\n" ++
         s!"      \"channels\": {o.shape.c},\n" ++
         s!"      \"height\": {o.shape.h},\n" ++

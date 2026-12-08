@@ -3067,6 +3067,108 @@ func TestCmdCliGate(t *testing.T) {
 			wantCode: 1,
 			needle:   "must require sealed token `HwxSealedChain`",
 		},
+		{
+			name: "Emit.lean indented public def fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit + "  def writeRawHwx (dir : System.FilePath) (raw : ByteArray) : IO Unit := IO.FS.writeBinFile dir raw\n",
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean",
+		},
+		{
+			name: "Emit.lean indented export fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit + "  export IO.FS (writeBinFile)\n",
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "forbidden `export` directive in Vane/Cli/Emit.lean",
+		},
+		{
+			name: "Emit.lean @[inline] def fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit + "@[inline] def writeRawHwx (dir : System.FilePath) (raw : ByteArray) : IO Unit := IO.FS.writeBinFile dir raw\n",
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean",
+		},
+		{
+			name: "Emit.lean open IO.FS in def fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit + "open IO.FS in def writeRawHwx (dir : System.FilePath) (raw : ByteArray) : IO Unit := writeBinFile dir raw\n",
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean",
+		},
+		{
+			name: "Emit.lean writeVerifiedHwxBundle tolerates colon spacing around lutBytes?",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    strings.Replace(validEmit, "(lutBytes? : Option ByteArray := none)", "(lutBytes?:Option ByteArray:=none)", 1),
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 0,
+			needle:   "[PASS] cli-gate:",
+		},
+		{
+			name: "Emit.lean writeVerifiedHwxBundle rejects extra raw ByteArray after lutBytes? default",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    strings.Replace(validEmit, "(lutBytes? : Option ByteArray := none)", "(lutBytes? : Option ByteArray := none) (raw : ByteArray)", 1),
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "must not accept raw unsealed `ByteArray`",
+		},
+		{
+			name: "Inspect.lean multiline writeBinFile targeting .hwx fails",
+			files: map[string]string{
+				"Main.lean":          validMain,
+				"Vane/Cli/Emit.lean": validEmit,
+				"Vane/Cli/Inspect.lean": strings.Join([]string{
+					"module",
+					"public def cmdSections : IO Unit := do",
+					"  IO.FS.writeBinFile",
+					"    (dir / \"program.hwx\")",
+					"    bs",
+				}, "\n") + "\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden target artifact `.hwx`",
+		},
+		{
+			name: "Inspect.lean def-bound .hwx path fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": "module\nprivate def outPath (dir : System.FilePath) := dir / \"program.hwx\"\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden target artifact `.hwx`",
+		},
+		{
+			name: "Inspect.lean open Vane.Hwx and diagnostic println with vd.hwx.size pass",
+			files: map[string]string{
+				"Main.lean":          validMain,
+				"Vane/Cli/Emit.lean": validEmit,
+				"Vane/Cli/Inspect.lean": strings.Join([]string{
+					"module",
+					"open Vane.Hwx",
+					"public def cmdEmitDemo : IO UInt32 := do",
+					"  IO.println s!\"emitted ({vd.hwx.size}B)\"",
+					"  IO.eprintln \"error: --hwx <program.hwx> is required\"; return 1",
+				}, "\n") + "\n",
+			},
+			wantCode: 0,
+			needle:   "[PASS] cli-gate:",
+		},
 	}
 
 	for _, tc := range cases {

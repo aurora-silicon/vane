@@ -1353,6 +1353,31 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 			wantSub: "must not set dag fields",
 		},
 		{
+			name:    "v2_spatial_tile_empty_stages_array",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_spatial_tile_empty_inputs_array",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"inputs":[]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_spatial_tile_empty_outputs_array",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"outputs":[]}`,
+			wantSub: "must not set dag fields",
+		},
+		{
+			name:    "v2_dag_empty_tiles_array",
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"tiles":[]}`,
+			wantSub: "must not set spatial_tile fields",
+		},
+		{
+			name:    "v2_dag_empty_programs_array",
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"programs":[]}`,
+			wantSub: "must not set spatial_tile fields",
+		},
+		{
 			name:    "v1_mixed_with_spatial_tile_fields",
 			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"input":{"c":1,"h":4,"w":4}}`,
 			wantSub: "must not set spatial_tile fields",

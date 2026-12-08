@@ -289,11 +289,11 @@ type stageManifestJSON struct {
 }
 
 func hasSpatialTileFields(m *ChainManifest) bool {
-	return m.Input != nil || m.Output != nil || m.BorderMode != "" || len(m.Programs) > 0 || len(m.Tiles) > 0
+	return m.Input != nil || m.Output != nil || m.BorderMode != "" || m.Programs != nil || m.Tiles != nil
 }
 
 func hasDAGFields(m *ChainManifest) bool {
-	return len(m.Inputs) > 0 || len(m.Stages) > 0 || len(m.Outputs) > 0
+	return m.Inputs != nil || m.Stages != nil || m.Outputs != nil
 }
 
 // ValidateChainManifest enforces schema, uniqueness, bounds, non-mixing of dag/spatial_tile
