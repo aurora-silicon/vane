@@ -1,5 +1,6 @@
 module
 
+public import Vane.Frontend.Onnx
 public import Vane.Frontend.OnnxSem
 
 @[expose] public section
@@ -8,8 +9,10 @@ public import Vane.Frontend.OnnxSem
 # Proof-Gated Verified ONNX Operator Lowering Registry (`VerifiedOp`)
 
 Defines the closed, pure computable lowering registry for ONNX operators backed by machine-checked
-bit-exact FP16 soundness proofs in `Vane/Proofs/VerifiedOp.lean`:
+ANE-exact FP16 soundness proofs in `Vane/Proofs/VerifiedOp.lean`:
 - `lowerVerifiedUnaryOp? : String → Option CoreOp` (14 stateless unary ops)
+- `lowerVerifiedUnaryOpWithAttrs? : String → Array OnnxAttribute → Except String (Option CoreOp)`
+  (validates operator attributes such as `Swish`'s `alpha = 1.0` fail-closed)
 - `lowerVerifiedBinaryOp? : String → Option ElemBinaryOp` (6 stateless broadcast binary ops)
 - `verifiedOnnxOps : Array String` (sorted canonical list of all 20 proven ONNX opTypes)
 
@@ -20,6 +23,7 @@ Enforced structurally by `lean-guard legacy-ratchet` and formally by
 namespace Vane.Frontend.VerifiedOp
 
 open Vane.IR
+open Vane.Frontend.Onnx
 open Vane.Frontend.OnnxSem
 
 /-- Declarative unary lowering rule binding an ONNX `op_type` to its `OnnxSem` op and `CoreOp`. -/
@@ -64,6 +68,33 @@ def lowerBinaryScalarOp : OnnxScalarBinaryOp → ElemBinaryOp
 /-- Pure computable lowering for verified stateless unary ONNX operators. -/
 def lowerVerifiedUnaryOp? (opType : String) : Option CoreOp :=
   (parseOnnxUnaryOp? opType).map lowerUnaryScalarOp
+
+/-- Pure attribute validator for verified stateless unary ONNX operators.
+    ONNX `Swish(x; alpha=1.0)` computes `x * sigmoid(alpha * x)`. Because the verified ANE LUT path
+    lowers `Swish` to `.lut (.lut .silu)` (`alpha = 1.0` only), any explicit `alpha` attribute that
+    is not a float equal to `1.0` (including `NaN`, non-`1.0` floats, and non-float attribute types)
+    is rejected fail-closed. -/
+def checkVerifiedUnaryAttrs (opType : String) (attrs : Array OnnxAttribute) : Except String Unit := do
+  if opType == "Swish" then
+    for a in attrs do
+      if a.name == "alpha" then
+        let validFloatType := a.attrType == 0 || a.attrType == 1
+        let hasOtherPayload := a.i != 0 || !a.s.isEmpty || a.t.isSome ||
+          !a.floats.isEmpty || !a.ints.isEmpty || !a.strings.isEmpty
+        if !validFloatType || hasOtherPayload || !(a.f == 1.0) then
+          throw "Swish: only alpha=1.0 is supported on the verified path"
+  pure ()
+
+/-- Pure computable lowering for verified stateless unary ONNX operators with fail-closed attribute
+    validation (e.g. requiring `Swish` `alpha = 1.0`). -/
+def lowerVerifiedUnaryOpWithAttrs? (opType : String) (attrs : Array OnnxAttribute) :
+    Except String (Option CoreOp) :=
+  match lowerVerifiedUnaryOp? opType with
+  | none => .ok none
+  | some cop =>
+    match checkVerifiedUnaryAttrs opType attrs with
+    | .ok () => .ok (some cop)
+    | .error e => .error e
 
 /-- Pure computable lowering for verified stateless broadcast binary ONNX operators. -/
 def lowerVerifiedBinaryOp? (opType : String) : Option ElemBinaryOp :=

@@ -13,7 +13,27 @@ Spec-owned frozen definitions and statement signatures for Arch PR 3a (`Verified
 - `GeneralLutOpsReady` predicate capturing well-formedness of the 8 compiled 128-byte `.generalLut`
   tables (`log2`, `exp`, `sigmoid`, `tanh`, `erf`, `sqrt`, `silu`, `inverse`) whose table builder
   uses Lean's opaque `Float` primitives (verified executable in `Test/VerifiedOp.lean`);
-- Frozen `Prop` specifications (`S_*`) pinned via `spec-pins.sha256` and `Test/Audit.lean`.
+- Unconditional tensor-level non-vacuity (`S_evalOnnxTensor_nonvacuous`, no `GeneralLutOpsReady`);
+- Frozen `Prop` specifications (`S_*`) directly typed on every pinned theorem in
+  `Vane/Proofs/VerifiedOp.lean` and pinned via `spec-pins.sha256` and `Test/Audit.lean`.
+
+## Scope & Honest Framing (ANE-Exact Semantics vs. IEEE-754 ONNX Conformance)
+
+**What is proven:** ANE-hardware-exact FP16 lowering soundness of the `VerifiedOp` dispatch table
+against the frozen `OnnxSem` / `coreFp16Sem` primitive semantics — **NOT** IEEE-754 ONNX
+specification conformance.
+
+**Known per-op divergences from IEEE-754 ONNX semantics:**
+- `Relu(NaN)` produces `±Inf` via ANE `neNorm` (ONNX specifies `NaN`);
+- `Sign(NaN)` produces `±1` (ONNX specifies `NaN`);
+- `Max` / `Min` do not propagate `NaN`;
+- `Log`, `Sqrt`, `Reciprocal`, `Div` (and `Exp`, `Erf`, `Sigmoid`, `Tanh`, `Softplus`, `Silu`/`Swish`)
+  use 128-byte ANE LUT approximations (domain edge values such as `Log(≤0)` and `Sqrt(<0)` return
+  the compiled ANE LUT output).
+
+**Non-standard alias note:** `Silu` is a common non-standard ONNX alias lowered identically to
+`Swish (alpha = 1.0)`. `Swish` with any `alpha ≠ 1.0` (including `NaN` or non-float `alpha`) is
+rejected fail-closed by `lowerVerifiedUnaryOpWithAttrs?`.
 
 Does not import `Vane.Verify` or any backend module; keeps `Vane.Verify` TCB unchanged (5 modules).
 -/
@@ -22,6 +42,7 @@ namespace Vane.Spec
 
 open Vane.TaskStream
 open Vane.IR
+open Vane.Frontend.Onnx
 open Vane.Frontend.OnnxSem
 open Vane.Frontend.VerifiedOp
 
@@ -102,6 +123,13 @@ def S_lowerVerifiedUnaryOp_coreFp16Sem_sound : Prop :=
     lowerVerifiedUnaryOp? opType = some cop →
     coreFp16Sem.evalOp cop [x] [outTy] = (evalOnnxUnaryFp16 opType x outTy).map (fun r => [r])
 
+def S_lowerVerifiedUnaryOpWithAttrs_coreFp16Sem_sound : Prop :=
+  ∀ (opType : String) (attrs : Array OnnxAttribute) (cop : CoreOp)
+    (x : TensorVal UInt16) (outTy : TensorType),
+    lowerVerifiedUnaryOpWithAttrs? opType attrs = .ok (some cop) →
+    lowerVerifiedUnaryOp? opType = some cop ∧
+    coreFp16Sem.evalOp cop [x] [outTy] = (evalOnnxUnaryFp16 opType x outTy).map (fun r => [r])
+
 def S_lowerVerifiedBinaryOp_coreFp16Sem_sound : Prop :=
   ∀ (opType : String) (bop : ElemBinaryOp) (x z : TensorVal UInt16) (outTy : TensorType),
     lowerVerifiedBinaryOp? opType = some bop →
@@ -131,5 +159,27 @@ def S_evalOnnxScalarUnaryFp16_isSome : Prop :=
 
 def S_evalOnnxScalarBinaryFp16_isSome : Prop :=
   GeneralLutOpsReady → ∀ (bop : OnnxScalarBinaryOp), (evalOnnxScalarBinaryFp16? bop).isSome = true
+
+/-- Concrete 4D FP16 tensor type `[1, 1, 1, 1]` for unconditional tensor-level non-vacuity. -/
+def nonvacuousFp16TensorTy : TensorType :=
+  { shape := #[1, 1, 1, 1], dtype := .fp16 }
+
+/-- Concrete 4D FP16 `TensorVal UInt16` filled with FP16 bit word `w` for unconditional non-vacuity. -/
+def nonvacuousFp16TensorVal (w : UInt16) : TensorVal UInt16 :=
+  { shape := [1, 1, 1, 1], data := fun _ => w }
+
+/-- Unconditional (zero `GeneralLutOpsReady` hypothesis) tensor-level non-vacuity: all 9 zero-`Float`
+    verified ops (`Relu`, `Abs`, `Neg`, `Sign`, `Add`, `Sub`, `Mul`, `Max`, `Min`) evaluate to `some _`
+    on concrete `TensorVal UInt16` inputs under `evalOnnxUnaryFp16` / `evalOnnxBinaryFp16`. -/
+def S_evalOnnxTensor_nonvacuous : Prop :=
+  (evalOnnxUnaryFp16 "Relu" (nonvacuousFp16TensorVal 0x3c00) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxUnaryFp16 "Abs"  (nonvacuousFp16TensorVal 0xbc00) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxUnaryFp16 "Neg"  (nonvacuousFp16TensorVal 0x3c00) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxUnaryFp16 "Sign" (nonvacuousFp16TensorVal 0x3c00) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxBinaryFp16 "Add" (nonvacuousFp16TensorVal 0x3c00) (nonvacuousFp16TensorVal 0x4000) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxBinaryFp16 "Sub" (nonvacuousFp16TensorVal 0x4000) (nonvacuousFp16TensorVal 0x3c00) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxBinaryFp16 "Mul" (nonvacuousFp16TensorVal 0x3c00) (nonvacuousFp16TensorVal 0x4000) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxBinaryFp16 "Max" (nonvacuousFp16TensorVal 0x3c00) (nonvacuousFp16TensorVal 0x4000) nonvacuousFp16TensorTy).isSome = true ∧
+  (evalOnnxBinaryFp16 "Min" (nonvacuousFp16TensorVal 0x3c00) (nonvacuousFp16TensorVal 0x4000) nonvacuousFp16TensorTy).isSome = true
 
 end Vane.Spec

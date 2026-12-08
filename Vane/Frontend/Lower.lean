@@ -4134,7 +4134,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       let inps := nd.inputs.map fun s => if s.isEmpty then "" else resolveAliasStr aliases s
       let out0 := nd.outputs[0]!
 
-      if let some cop := lowerVerifiedUnaryOp? nd.opType then
+      if let some cop := (← (lowerVerifiedUnaryOpWithAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}") then
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
         let outVid := nextId; nextId := nextId + 1

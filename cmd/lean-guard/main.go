@@ -1143,121 +1143,121 @@ func selftestGuards() error {
 			legacyAllowlistPath:  "# header\nConstant\nConv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Add : VerifiedOpProof \"Add\" := sorry\n" +
 				"theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 0, "[PASS] legacy-ratchet: 2 verified ONNX op(s)"},
 		{"legacy-ratchet unverified new op rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | \"SneakyOp\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unverified ONNX op "SneakyOp"`},
 		{"legacy-ratchet overlap rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | \"Relu\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\nRelu\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `ONNX op "Relu" is in both verifiedOnnxOps`},
 		{"legacy-ratchet trivial proof signature rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : True := trivial\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `theorem ` + "`verifiedOpProof_Relu`" + ` in Vane/Proofs/VerifiedOp.lean has invalid signature`},
 		{"legacy-ratchet verifiedOnnxOps trailing concat rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"] ++ #[\"Sneaky\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `must be a pure`},
 		{"legacy-ratchet multiline col0 string bypass rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    let _ := \"line1\ncol0\"\n    ()\n  | \"SneakyOp\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unverified ONNX op "SneakyOp"`},
 		{"legacy-ratchet sneaky helper call rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if let some _ := decodeExtra? nd.opType then ()\n  else\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unaudited use of ` + "`opType`"},
 		{"legacy-ratchet multiline closing-line trailing code rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    let _ := \"line1\nline2\"; let op := nd.opType\n    ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unaudited use of ` + "`opType`"},
 		{"legacy-ratchet secondary match before primary rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if true then\n    match nd.opType with\n    | other => ()\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "secondary `match nd.opType with`"},
 		{"legacy-ratchet over-indented sneaky arm rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    ()\n   | \"SneakyOp\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "misaligned or over-indented"},
 		{"legacy-ratchet struct destructuring opType rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let { opType := op, .. } := nd\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unaudited use of ` + "`opType`"},
 		{"legacy-ratchet weakened registry theorem disjunction rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
@@ -1265,121 +1265,401 @@ func selftestGuards() error {
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
 				"theorem verifiedOnnxOps_all_sound : (∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op) ∨ True := Or.inr trivial\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `theorem ` + "`verifiedOnnxOps_all_sound`" + ` in Vane/Proofs/VerifiedOp.lean has invalid signature`},
 		{"legacy-ratchet inline OR-pattern sneaky op rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with | \"SneakyOp\" | \"Conv\" => () | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unverified ONNX op "SneakyOp"`},
 		{"legacy-ratchet let op := s!{nd.opType} rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let op := s!\"{nd.opType}\"\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unaudited use of ` + "`opType`"},
 		{"legacy-ratchet nd.4 positional projection rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let op := nd.4\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "forbidden positional projection"},
 		{"legacy-ratchet inline sibling arm ending with open-ended match rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => pure () | \"SneakyOp\" => match () with\n    | () => pure ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
-		}, 1, `unverified ONNX op "SneakyOp"`},
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "`match ... with` on primary arm header line"},
 		{"legacy-ratchet closed parenthesized nested match followed by over-indented arm rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    let _ := (match true with\n      | true => pure ()\n      | false => pure ())\n   | \"SneakyOp\" => pure ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "misaligned or over-indented"},
 		{"legacy-ratchet throw s! with trailing pipe continuation rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  throw s!\"{nd.opType}\" |> fun r => r\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unaudited use of ` + "`opType`"},
 		{"legacy-ratchet if-condition fun throw binding rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if (← (fun throw => pure (throw == \"Sneaky\")) s!\"{nd.opType}\") then throw s!\"err\"\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, `unaudited use of ` + "`opType`"},
 		{"legacy-ratchet body line inline sneaky arm rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    pure () | \"SneakyOp\" => pure ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "standalone `|` on body line"},
 		{"legacy-ratchet closing paren body line inline sneaky arm rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    let _ := (match true with\n      | true => pure ()\n      | false => pure ()\n    ) | \"SneakyOp\" => pure ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "standalone `|` on body line"},
 		{"legacy-ratchet nested arm depth dip 1->0->1 inline sneaky arm rejected", cmdLegacyRatchet, map[string]string{
 			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" =>\n    let _ := (match true with\n      | true => pure ()\n      | false => pure ()) | \"SneakyOp\" => (pure ()\n    )\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
 			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
 			legacyAllowlistPath:  "Conv\n",
 			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
-				"theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := sorry\n" +
-				"theorem verifiedOnnxOps_complete_unary : ∀ o c, lowerVerifiedUnaryOp? o = some c → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_complete_binary : ∀ o b, lowerVerifiedBinaryOp? o = some b → o ∈ verifiedOnnxOps.toList := sorry\n" +
-				"theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := sorry\n" +
-				"theorem verifiedOnnxOps_unary_binary_disjoint : ∀ o, ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := sorry\n",
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "standalone `|` after closing delimiter on nested arm line"},
+		{"legacy-ratchet helper decodeSneaky? nd bypass rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "private def decodeSneaky? (nd : OnnxNode) : Option CoreOp :=\n  match nd.opType with\n  | \"SneakyOp\" => some (.lut .relu)\n  | _ => none\ndef decodeOnnxToHighGraph : Unit :=\n  if let some cop := decodeSneaky? nd then ()\n  else if let some _ := lowerVerifiedUnaryOpWithAttrs? nd.opType nd.attributes then ()\n  else\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `nd` before primary `match nd.opType with`"},
+		{"legacy-ratchet externalDecode? nd bypass rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if let some _ := externalDecode? nd then ()\n  else\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `nd` before primary `match nd.opType with`"},
+		{"legacy-ratchet unverified opType in helper outside decodeOnnxToHighGraph rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "private def decodeSneaky? (nd : OnnxNode) : Option CoreOp :=\n  match nd.opType with | \"SneakyOp\" => some (.lut .relu) | _ => none\ndef decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, `unverified ONNX op "SneakyOp" matched outside decodeOnnxToHighGraph`},
+		{"legacy-ratchet aliasing let n2 := nd before primary match rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let n2 := nd\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `nd` before primary `match nd.opType with`"},
+		{"legacy-ratchet other Frontend module referencing OnnxNode/opType rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:             "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			"Vane/Frontend/Sneaky.lean": "def sneaky (n : OnnxNode) := n.opType\n",
+			legacyVerifiedOpPath:        "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:         "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden reference to `OnnxNode`/`OnnxGraph`/`OnnxModel`/`opType` outside allowed Vane modules"},
+		{"legacy-ratchet P0-1 ctx.endsWith side-channel rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if ctx.endsWith \" (SneakyOp)\" then ()\n  else\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `ctx` outside legacy match arms"},
+		{"legacy-ratchet P0-2 try/catch wrapper around primary match rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  try\n    match nd.opType with\n    | \"Conv\" => ()\n    | other => throw s!\"unsupported ONNX operator '{other}'\"\n  catch e => if e.endsWith \"'SneakyOp'\" then () else throw e\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `try`/`catch` inside decodeOnnxToHighGraph"},
+		{"legacy-ratchet P0-3 line-0 model parameter alias rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph (model : OnnxModel) (m : OnnxModel := model) : Unit :=\n  let _ := m.graph.nodes[idx]!\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unexpected decodeOnnxToHighGraph header signature"},
+		{"legacy-ratchet P0-4 lbl side-channel rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if lbl == \"__SNEAKY__\" then ()\n  else\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `lbl` outside legacy match arms"},
+		{"legacy-ratchet P0-5a let tag := n.opType outside decodeOnnxToHighGraph rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "private def h (n : OnnxNode) : Bool :=\n  let tag := n.opType\n  tag == \"SneakyOp\"\ndef decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `opType` outside decodeOnnxToHighGraph"},
+		{"legacy-ratchet P0-5b implicit binder {n : OnnxNode} positional proj rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "private def peek {n : OnnxNode} : String := n.4\ndef decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden positional field projection"},
+		{"legacy-ratchet P0-5d external Vane/IR file referencing OnnxNode/opType rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:       "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			"Vane/IR/Sneaky.lean": "def sneaky (n : OnnxNode) := n.opType\n",
+			legacyVerifiedOpPath:  "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:   "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden reference to `OnnxNode`/`OnnxGraph`/`OnnxModel`/`opType` outside allowed Vane modules"},
+		{"legacy-ratchet P0-5d lowerOnnx preprocessing model rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\ndef lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do\n  let m' := rewriteModel model\n  let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph m' opts\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "first statement of `lowerOnnx` must be `let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts`"},
+		{"legacy-ratchet P2-2 local Vane.Spec namespace shadowing in proofs rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "namespace Vane.Spec\ndef S_verifiedOnnxOps_all_sound := True\nend Vane.Spec\n" +
+				"theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `namespace Vane.Spec` declaration in proofs file"},
+		{"legacy-ratchet v9 guillemet identifier spoofing rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let «throw» := 1\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden guillemet identifier"},
+		{"legacy-ratchet v9 P0-1 local let lowerVerifiedUnaryOpWithAttrs? shadow rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let lowerVerifiedUnaryOpWithAttrs? := fun _ _ => .ok none\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `let` binding shadowing `lowerVerifiedUnaryOpWithAttrs?`"},
+		{"legacy-ratchet v9 P0-2 hex-escaped match arm rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" | \"\\x53neakyOp\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "invalid `opType` match pattern"},
+		{"legacy-ratchet v9 P0-3 local let throw shadow rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let throw (s : String) := pure s\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `let` binding shadowing `throw`"},
+		{"legacy-ratchet v9 P0-4 unanchored getTy ctx call rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  let _ := (fun _ c => c) getTy ctx\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `ctx` outside legacy match arms"},
+		{"legacy-ratchet v9 P0-5 tampered nodeNameOrOut + isSneaky (name := lbl) rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=\n  if false then nd.name else s!\"{nd.opType.toLower}_{idx}\"\ndef decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "`nodeNameOrOut` does not match pinned canonical definition"},
+		{"legacy-ratchet v9 P0-6 local let decodeOnnxToHighGraph shadow in lowerOnnx rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\ndef lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do\n  let decodeOnnxToHighGraph := fun m o => decodeOnnxToHighGraph m o\n  let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `let` binding shadowing `decodeOnnxToHighGraph`"},
+		{"legacy-ratchet v9 P0-7 complement nd.opType != rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  if nd.opType != \"Conv\" then ()\n  else\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `!=` comparison on `opType`"},
+		{"legacy-ratchet v9 P1-1 Onnx.lean attrInt opType backdoor rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyOnnxPath:       "structure OnnxNode where\n  opType : String := \"\"\ndef attrInt (nd : OnnxNode) : Int := if nd.opType == \"SneakyOp\" then 1 else 0\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "unaudited use of `opType` in Onnx.lean"},
+		{"legacy-ratchet v9 P1-2 @[inline] attributed decl OnnxNode destructuring rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "@[inline] private def peekOp (n : OnnxNode) : String := n.4\ndef decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden positional field projection"},
+		{"legacy-ratchet v9 P2-1 nested namespace Vane / namespace Spec in proofs rejected", cmdLegacyRatchet, map[string]string{
+			legacyLowerPath:      "def decodeOnnxToHighGraph : Unit :=\n  match nd.opType with\n  | \"Conv\" => ()\n  | other => throw s!\"unsupported ONNX operator '{other}'\"\n",
+			legacyVerifiedOpPath: "def verifiedOnnxOps : Array String := #[\"Relu\"]\n",
+			legacyAllowlistPath:  "Conv\n",
+			legacyProofsPath: "namespace Vane\nnamespace Spec\ndef S_verifiedOnnxOps_all_sound := True\nend Spec\nend Vane\n" +
+				"theorem verifiedOpProof_Relu : VerifiedOpProof \"Relu\" := sorry\n" +
+				"theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := sorry\n" +
+				"theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := sorry\n" +
+				"theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := sorry\n" +
+				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
+				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
+		}, 1, "forbidden `namespace Vane` declaration in proofs file"},
 	}
 	for _, tc := range cases {
 		root, err := os.MkdirTemp("", "lean-guard-selftest-")

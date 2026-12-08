@@ -13,9 +13,28 @@ wave of stateless elementwise ONNX operators:
   `Erf`, `Sqrt`, `Sign`, `Silu`, `Swish`, `Reciprocal`);
 - 6 broadcast binary ONNX operators (`Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`).
 
-Semantics note: this module models Vane's exact Apple Neural Engine (ANE) FP16 execution
-semantics matching `Vane.Spec.coreFp16Sem` bit-for-bit, rather than ideal real-valued / IEEE-754
-transcendental arithmetic:
+## Scope & Honest Framing (ANE-Exact Semantics vs. IEEE-754 ONNX Conformance)
+
+**What is proven:** `Vane/Proofs/VerifiedOp.lean` proves **ANE-hardware-exact FP16 lowering
+soundness** of the `VerifiedOp` dispatch table against this frozen `OnnxSem` / `Vane.Spec.coreFp16Sem`
+primitive semantics bit-for-bit. It does **NOT** claim IEEE-754 ONNX specification conformance.
+
+**Known per-op divergences from IEEE-754 ONNX semantics:**
+- `Relu(NaN)` produces `±Inf` via ANE `neNorm` (ONNX specifies `NaN`);
+- `Sign(NaN)` produces `±1` (ONNX specifies `NaN`);
+- `Max` / `Min` do not propagate `NaN` (hardware PE comparison semantics);
+- `Log`, `Sqrt`, `Reciprocal`, `Div` (as well as `Exp`, `Erf`, `Sigmoid`, `Tanh`, `Softplus`,
+  and `Silu`/`Swish`) use compiled 128-byte ANE LUT approximations; domain edge values such as
+  `Log(≤0)` and `Sqrt(<0)` return the compiled ANE LUT output rather than IEEE-754 `NaN`/`-Inf`.
+
+**Non-standard operator alias & attribute note:**
+- `Silu` is a common non-standard ONNX alias (not in the standard `ai.onnx` opset) lowered
+  identically to `Swish` with `alpha = 1.0`.
+- ONNX `Swish(x; alpha=1.0)` computes `x * sigmoid(alpha * x)`; the verified path supports only
+  `alpha = 1.0` and rejects any non-`1.0`, `NaN`, or non-float `alpha` attribute fail-closed in
+  `Vane.Frontend.VerifiedOp.lowerVerifiedUnaryOpWithAttrs?`.
+
+Hardware primitive breakdown modeled by this module:
 - PE FP16 arithmetic (`peF16Unary`, `peF16Chain`, `peF16Binary`) for `Abs`, `Neg`, `Add`, `Sub`,
   `Mul`, `Max`, `Min`;
 - Exact NE PWL semantics (`neRelu`, `NeActOpDesc.eval .sign`) for `Relu` and `Sign`;

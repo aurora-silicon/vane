@@ -3,53 +3,132 @@ package main
 import (
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	legacyLowerPath      = "Vane/Frontend/Lower.lean"
+	legacyOnnxPath       = "Vane/Frontend/Onnx.lean"
 	legacyVerifiedOpPath = "Vane/Frontend/VerifiedOp.lean"
 	legacyAllowlistPath  = "Vane/Frontend/legacy-onnx-ops.txt"
 	legacyProofsPath     = "Vane/Proofs/VerifiedOp.lean"
+
+	canonicalNodeNameOrOut = `private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String := if !nd.name.isEmpty then nd.name else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]! else s!"{nd.opType.toLower}_{idx}"`
+
+	canonicalGetTy                 = `let getTy := fun (tyM : Array (ValueId × TensorType)) (v : ValueId) (ctx : String) => do match tyM.find? fun p => p.1 == v with | some (_, ty) => pure ty | none => throw s!"{ctx}: internal error: missing type for SSA value %{v}"`
+	canonicalMaterializeFloatConst = `let materializeFloatConst := fun (name : String) (consts' : Array (String × RawConst)) (valM : Array (String × ValueId)) (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId) (sfCnt : Nat) (sfSeen : Array String) (ctx : String) => do match lookupAssoc valM name with | some existingVid => pure (existingVid, valM, tyM, nds, nid, sfCnt, sfSeen) | none => let some cs := lookupAssoc consts' name | throw s!"{ctx}: unknown constant '{name}'" let vals ← cs.float64s let vid := nid let ty : TensorType := { shape := cs.dims, dtype := .f32 } let nd : IRNode HighOp := { name := name op := .core (.const (.f32 vals)) inputs := #[] outputs := #[(vid, ty)] } let (sfCnt', sfSeen') := if cs.isFromSafeTensors && !sfSeen.contains name then (sfCnt + 1, sfSeen.push name) else (sfCnt, sfSeen) pure (vid, setAssoc valM name vid, tyM.push (vid, ty), nds.push nd, nid + 1, sfCnt', sfSeen')`
+	canonicalLookupRuntime         = `let lookupRuntime := fun (valM : Array (String × ValueId)) (tyM : Array (ValueId × TensorType)) (name ctx : String) => do let some vid := lookupAssoc valM name | throw s!"{ctx}: unknown runtime tensor '{name}' (missing producer or constant)" let ty ← getTy tyM vid ctx pure (vid, ty)`
+
+	canonicalOnnxReadVarint       = `def readVarint (c : ProtoCursor) : Except String (UInt64 × ProtoCursor) := do let mut pos := c.pos let mut val : UInt64 := 0 for i in [:10] do if pos >= c.buf.size then throw s!"protobuf truncated varint at offset {pos}" let b := c.buf.get! pos pos := pos + 1 let shift : UInt64 := (7 * i).toUInt64 if i == 9 && b > 0x01 then throw s!"protobuf varint overflow at offset {pos - 1}" val := val ||| ((b &&& 0x7f).toUInt64 <<< shift) if (b &&& 0x80) == 0 then return (val, { c with pos := pos }) throw s!"protobuf varint exceeds 10 bytes at offset {pos}"`
+	canonicalOnnxNextTag          = `def nextTag (c : ProtoCursor) : Except String (Nat × UInt8 × ProtoCursor) := do let (tag, c') ← readVarint c let wt : UInt8 := (tag &&& 0x07).toUInt8 let fn : Nat := (tag >>> 3).toNat if fn == 0 || fn > ((1 : Nat) <<< 29) - 1 then throw s!"protobuf invalid field number {fn}" if wt != wireVarint && wt != wireFixed64 && wt != wireBytes && wt != wireFixed32 then throw s!"protobuf unsupported wire type {wt.toNat} for field {fn}" pure (fn, wt, c')`
+	canonicalOnnxReadProtoBytes   = `def readProtoBytes (c : ProtoCursor) : Except String (ByteArray × ProtoCursor) := do let (n64, c1) ← readVarint c let n := n64.toNat if n > c1.remaining then throw s!"protobuf length-delimited field size {n} exceeds remaining {c1.remaining} bytes" let out := c1.buf.extract c1.pos (c1.pos + n) pure (out, { c1 with pos := c1.pos + n })`
+	canonicalOnnxReadProtoString  = `def readProtoString (c : ProtoCursor) : Except String (String × ProtoCursor) := do let (bs, c1) ← readProtoBytes c match String.fromUTF8? bs with | some s => pure (s, c1) | none => throw s!"protobuf string at offset {c.pos} is not valid UTF-8"`
+	canonicalOnnxDecodeGraphProto = `private def decodeGraphProto (buf : ByteArray) : Nat → Except String OnnxGraph | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded" | d + 1 => do let mut cur : ProtoCursor := { buf := buf, pos := 0 } let mut g : OnnxGraph := {} for _ in [:buf.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireBytes then throw s!"GraphProto.node: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let nd ← decodeNodeProto sub d g := { g with nodes := g.nodes.push nd } cur := cur2 | 2 => if wt != wireBytes then throw s!"GraphProto.name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 g := { g with name := s } cur := cur2 | 5 => if wt != wireBytes then throw s!"GraphProto.initializer: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let _ ← checkDepth d let t ← decodeTensorProto sub g := { g with initializers := g.initializers.push t } cur := cur2 | 11 => if wt != wireBytes then throw s!"GraphProto.input: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let dNext ← checkDepth d let vi ← decodeValueInfoProto sub dNext g := { g with inputs := g.inputs.push vi } cur := cur2 | 12 => if wt != wireBytes then throw s!"GraphProto.output: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let dNext ← checkDepth d let vi ← decodeValueInfoProto sub dNext g := { g with outputs := g.outputs.push vi } cur := cur2 | _ => cur ← skipField cur1 wt pure g`
+	canonicalOnnxDecodeNodeProto  = `private def decodeNodeProto (buf : ByteArray) : Nat → Except String OnnxNode | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded" | d + 1 => do let mut cur : ProtoCursor := { buf := buf, pos := 0 } let mut nd : OnnxNode := {} for _ in [:buf.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireBytes then throw s!"NodeProto.input: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with inputs := nd.inputs.push s } cur := cur2 | 2 => if wt != wireBytes then throw s!"NodeProto.output: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with outputs := nd.outputs.push s } cur := cur2 | 3 => if wt != wireBytes then throw s!"NodeProto.name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with name := s } cur := cur2 | 4 => if wt != wireBytes then throw s!"NodeProto.op_type: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with opType := s } cur := cur2 | 5 => if wt != wireBytes then throw s!"NodeProto.attribute: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let attr ← decodeAttributeProto sub d nd := { nd with attributes := nd.attributes.push attr } cur := cur2 | 7 => if wt != wireBytes then throw s!"NodeProto.domain: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 nd := { nd with domain := s } cur := cur2 | _ => cur ← skipField cur1 wt pure nd`
+	canonicalOnnxParseOnnx        = `def parseOnnx (data : ByteArray) : Except String OnnxModel := do if data.isEmpty then throw "onnx buffer is empty" let mut cur : ProtoCursor := { buf := data, pos := 0 } let mut m : OnnxModel := {} for _ in [:data.size] do if cur.done then break let (fn, wt, cur1) ← nextTag cur match fn with | 1 => if wt != wireVarint then throw s!"ModelProto.ir_version: unexpected wire type {wt.toNat}" let (v, cur2) ← readVarint cur1 m := { m with irVersion := u64ToInt64 v } cur := cur2 | 2 => if wt != wireBytes then throw s!"ModelProto.producer_name: unexpected wire type {wt.toNat}" let (s, cur2) ← readProtoString cur1 m := { m with producerName := s } cur := cur2 | 7 => if wt != wireBytes then throw s!"ModelProto.graph: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let g ← decodeGraphProto sub maxProtoDepth m := { m with graph := g, hasGraph := true } cur := cur2 | 8 => if wt != wireBytes then throw s!"ModelProto.opset_import: unexpected wire type {wt.toNat}" let (sub, cur2) ← readProtoBytes cur1 let op ← decodeOpsetImport sub m := { m with opsetImports := m.opsetImports.push op } cur := cur2 | _ => cur ← skipField cur1 wt if !m.hasGraph then throw "ModelProto: missing graph field" pure m`
+	canonicalOnnxLoadOnnx         = `def loadOnnx (path : System.FilePath) : IO (Except String OnnxModel) := do let data ← try IO.FS.readBinFile path catch e => return .error s!"read onnx '{path}': {e}" return parseOnnx data`
 )
 
 var (
-	onnxOpIdentRe          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
-	quotedStrRe            = regexp.MustCompile(`"([^"\\]*)"`)
-	opTypeCmpFwdMaskRe     = regexp.MustCompile(`\bnd\.opType\s*(?:==|!=)\s*"([^"]*)"`)
-	opTypeCmpRevMaskRe     = regexp.MustCompile(`"([^"]*)"\s*(?:==|!=)\s*nd\.opType\b`)
-	verifiedDefRe          = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOps\b`)
-	decodeFnDefRe          = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+decodeOnnxToHighGraph\b`)
-	topLevelDeclRe         = regexp.MustCompile(`^(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local)\s+)*(?:(?:def|theorem|structure|inductive|abbrev|class|instance|namespace)\s+[A-Za-z_«]|end(?:\s|$))`)
-	topLevelTheoremRe      = regexp.MustCompile(`^(?:(?:public|private|protected|noncomputable|meta|local|scoped)\s+)*theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b`)
-	matchOpTypeStartRe     = regexp.MustCompile(`\bmatch\s+nd\.opType\s+with\b`)
-	openEndedMatchWithRe   = regexp.MustCompile(`\bmatch\b.*\bwith\s*$`)
-	anyMatchWithRe         = regexp.MustCompile(`\bmatch\b.*\bwith\b`)
-	catchAllUnsupportedRe  = regexp.MustCompile(`^throw\s+s!"[^"]*unsupported ONNX operator[^"]*"$`)
-	allowedNdOpTypeRe      = regexp.MustCompile(`\b(lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|decodeCompareNodeIR|decodeLogicBinaryNodeIR)\s+nd\.opType\b`)
-	allowedThrowFormatRe   = regexp.MustCompile(`^\s*(?:\|\s+)?(?:if\s+.+\s+then\s+)?(throw\s+s!")`)
-	rawOpTypeWordRe        = regexp.MustCompile(`\bopType\b`)
-	ndPositionalProjRe     = regexp.MustCompile(`\bnd\.\d+\b`)
-	ndAnonDestructRe       = regexp.MustCompile(`⟨[^⟩]*⟩\s*:=\s*nd\b`)
-	ndCtorDestructRe       = regexp.MustCompile(`\bOnnxNode\.mk\b[^:=]*:=\s*nd\b`)
-	ndMatchDestructRe      = regexp.MustCompile(`\bmatch\s+nd\s+with\b`)
-	sigAllSoundFrozenRe    = regexp.MustCompile(`^: (?:Vane\.Spec\.)?S_verifiedOnnxOps_all_sound$`)
-	sigAllSoundExplicitRe  = regexp.MustCompile(`^: ∀ ([A-Za-z_][A-Za-z0-9_']*) ∈ (?:Vane\.Frontend\.VerifiedOp\.)?verifiedOnnxOps\.toList, (?:Vane\.Spec\.)?VerifiedOpProof ([A-Za-z_][A-Za-z0-9_']*)$`)
-	sigCompleteUnaryFrozen = regexp.MustCompile(`^: (?:Vane\.Spec\.)?S_verifiedOnnxOps_complete_unary$`)
-	sigCompleteUnaryBind   = regexp.MustCompile(`^\(([A-Za-z_][A-Za-z0-9_']*) : String\) \(([A-Za-z_][A-Za-z0-9_']*) : (?:Vane\.IR\.)?CoreOp\) \([A-Za-z_][A-Za-z0-9_']* : (?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedUnaryOp\? ([A-Za-z_][A-Za-z0-9_']*) = some ([A-Za-z_][A-Za-z0-9_']*)\) : ([A-Za-z_][A-Za-z0-9_']*) ∈ (?:Vane\.Frontend\.VerifiedOp\.)?verifiedOnnxOps\.toList$`)
-	sigCompleteUnaryForall = regexp.MustCompile(`^: ∀ \(?([A-Za-z_][A-Za-z0-9_']*)(?: : String)?\)? \(?([A-Za-z_][A-Za-z0-9_']*)(?: : (?:Vane\.IR\.)?CoreOp)?\)?, (?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedUnaryOp\? ([A-Za-z_][A-Za-z0-9_']*) = some ([A-Za-z_][A-Za-z0-9_']*) → ([A-Za-z_][A-Za-z0-9_']*) ∈ (?:Vane\.Frontend\.VerifiedOp\.)?verifiedOnnxOps\.toList$`)
-	sigCompleteBinFrozen   = regexp.MustCompile(`^: (?:Vane\.Spec\.)?S_verifiedOnnxOps_complete_binary$`)
-	sigCompleteBinBind     = regexp.MustCompile(`^\(([A-Za-z_][A-Za-z0-9_']*) : String\) \(([A-Za-z_][A-Za-z0-9_']*) : (?:Vane\.IR\.)?ElemBinaryOp\) \([A-Za-z_][A-Za-z0-9_']* : (?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedBinaryOp\? ([A-Za-z_][A-Za-z0-9_']*) = some ([A-Za-z_][A-Za-z0-9_']*)\) : ([A-Za-z_][A-Za-z0-9_']*) ∈ (?:Vane\.Frontend\.VerifiedOp\.)?verifiedOnnxOps\.toList$`)
-	sigCompleteBinForall   = regexp.MustCompile(`^: ∀ \(?([A-Za-z_][A-Za-z0-9_']*)(?: : String)?\)? \(?([A-Za-z_][A-Za-z0-9_']*)(?: : (?:Vane\.IR\.)?ElemBinaryOp)?\)?, (?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedBinaryOp\? ([A-Za-z_][A-Za-z0-9_']*) = some ([A-Za-z_][A-Za-z0-9_']*) → ([A-Za-z_][A-Za-z0-9_']*) ∈ (?:Vane\.Frontend\.VerifiedOp\.)?verifiedOnnxOps\.toList$`)
-	sigNodupFrozenRe       = regexp.MustCompile(`^: (?:Vane\.Spec\.)?S_verifiedOnnxOps_nodup$`)
-	sigNodupExplicitRe     = regexp.MustCompile(`^: (?:Vane\.Frontend\.VerifiedOp\.)?verifiedOnnxOps\.toList\.Nodup$`)
-	sigDisjointFrozenRe    = regexp.MustCompile(`^: (?:Vane\.Spec\.)?S_verifiedOnnxOps_unary_binary_disjoint$`)
-	sigDisjointBindersRe   = regexp.MustCompile(`^\(([A-Za-z_][A-Za-z0-9_']*) : String\) : ¬ \(\((?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedUnaryOp\? ([A-Za-z_][A-Za-z0-9_']*)\)\.isSome ∧ \((?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedBinaryOp\? ([A-Za-z_][A-Za-z0-9_']*)\)\.isSome\)$`)
-	sigDisjointForallRe    = regexp.MustCompile(`^: ∀ \(?([A-Za-z_][A-Za-z0-9_']*)(?: : String)?\)?, ¬ \(\((?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedUnaryOp\? ([A-Za-z_][A-Za-z0-9_']*)\)\.isSome ∧ \((?:Vane\.Frontend\.VerifiedOp\.)?lowerVerifiedBinaryOp\? ([A-Za-z_][A-Za-z0-9_']*)\)\.isSome\)$`)
+	onnxOpIdentRe            = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+	strictQuotedOpRe         = regexp.MustCompile(`^"([A-Za-z][A-Za-z0-9_]*)"$`)
+	plainIdentPatRe          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_']*$`)
+	quotedStrRe              = regexp.MustCompile(`"([^"\\]*)"`)
+	opTypeCmpFwdMaskRe       = regexp.MustCompile(`\bnd\.opType\s*==\s*"([^"]*)"`)
+	opTypeCmpRevMaskRe       = regexp.MustCompile(`"([^"]*)"\s*==\s*nd\.opType\b`)
+	outsideOpTypeCmpFwdRe    = regexp.MustCompile(`\b(?:nd\.)?opType\s*==\s*"([^"]*)"`)
+	outsideOpTypeCmpRevRe    = regexp.MustCompile(`"([^"]*)"\s*==\s*(?:nd\.)?opType\b`)
+	opTypeNeqRe              = regexp.MustCompile(`(?:\b(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\s*!=|!=\s*(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\b)`)
+	preMatchOpBranchRe       = regexp.MustCompile(`^\s*(?:else\s+)?if\s+nd\.opType\s*==\s*"([A-Za-z][A-Za-z0-9_]*)"\s+then(?:\s+\(\))?\s*$`)
+	verifiedDefRe            = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOps\b`)
+	decodeFnDefRe            = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+decodeOnnxToHighGraph\b`)
+	decodeFnHeaderFullRe     = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:(?:\s+Except\s+String\s+\(SSAGraph\s+HighOp\s*×\s*Nat\s*×\s*Nat\)\s*:=\s*do)?$`)
+	decodeFnHeaderUnitRe     = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s*:\s*Unit\s*:=$`)
+	lowerOnnxHeaderFullRe    = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+lowerOnnx\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:\s*Except\s+String\s+LowerResult\s*:=\s*do$`)
+	lowerOnnxHeaderUnitRe    = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+lowerOnnx\s*:\s*Unit\s*:=\s*\(\)$`)
+	compileOnnxHeaderFullRe  = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+compileOnnx\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:\s*Except\s+String\s+CompiledOnnx\s*:=\s*do$`)
+	topLevelDeclRe           = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local|meta)\s+)*(?:(?:def|theorem|lemma|opaque|structure|inductive|abbrev|class|instance|namespace|mutual)\s+[A-Za-z_«]|end(?:\s|$))`)
+	topLevelDeclNameRe       = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local|meta)\s+)*(?:def|theorem|lemma|opaque|structure|inductive|abbrev|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
+	topLevelTheoremRe        = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:public|private|protected|noncomputable|meta|local|scoped)\s+)*theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b`)
+	matchOpTypeStartRe       = regexp.MustCompile(`\bmatch\s+nd\.opType\s+with\b`)
+	outsideMatchOpTypeRe     = regexp.MustCompile(`\bmatch\s+(?:nd\.)?opType\s+with\b`)
+	rawOpenEndedMatchWithRe  = regexp.MustCompile(`\bmatch\b.*\bwith\s*$`)
+	openEndedMatchWithRe     = regexp.MustCompile(`^\s*(?:let\s+[^=←\n]+(?::=|←)\s*|return\s+|pure\s+|else\s+)?(?:\(\s*)?match\b.*\bwith\s*$`)
+	anyMatchWithRe           = regexp.MustCompile(`\bmatch\b.*\bwith\b`)
+	ifThenMatchWithRe        = regexp.MustCompile(`\bif\b.*\bthen\b.*\bmatch\b.*\bwith\b`)
+	elseWordRe               = regexp.MustCompile(`\belse\b`)
+	nestedStringPatRe        = regexp.MustCompile(`^\|\s*"`)
+	allowedNestedStrMatchRe  = regexp.MustCompile(`^(?:let\s+padMode\s*:\s*PoolPad\s*←\s*match\s+autoPad\s+with|.*\bmatch\s+nd\.opType\s+with)$`)
+	catchAllUnsupportedRe    = regexp.MustCompile(`^throw\s+s!"[^"]*unsupported ONNX operator[^"]*"$`)
+	allowedNdOpTypeRe        = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.(?:attributes|attrs)|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|decodeCompareNodeIR|decodeLogicBinaryNodeIR)\s+nd\.opType)\b`)
+	allowedThrowFormatRe     = regexp.MustCompile(`^\s*(?:\|\s*(?:[^;]+=>\s*)?)?(?:if\s+.+\s+then\s+)?(throw\s+s!")`)
+	rawOpTypeWordRe          = regexp.MustCompile(`\bopType\b`)
+	onnxAstWordRe            = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\b`)
+	onnxModelOrGraphWordRe   = regexp.MustCompile(`\b(?:OnnxGraph|OnnxModel)\b`)
+	otherVaneForbiddenWordRe = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel|opType)\b`)
+	onnxBinderRe             = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_']*\s+)*[A-Za-z_][A-Za-z0-9_']*)\s*:\s*(?:Vane\.Frontend\.Onnx\.)?(?:OnnxNode|OnnxGraph|OnnxModel)\b[^)\}\]]*[\)\}\]]`)
+	anyPosProjGe2Re          = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_']*\.(?:[2-9]|\d{2,})\b`)
+	structOpTypeDestructRe   = regexp.MustCompile(`\{[^}]*\bopType\s*:=`)
+	ndPositionalProjRe       = regexp.MustCompile(`\bnd\.\d+\b`)
+	ndAnonDestructRe         = regexp.MustCompile(`⟨[^⟩]*⟩\s*:=\s*nd\b`)
+	ndCtorDestructRe         = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\.mk\b`)
+	ndMatchDestructRe        = regexp.MustCompile(`\bmatch\s+nd\s+with\b`)
+	ndWordRe                 = regexp.MustCompile(`\bnd\b`)
+	ndDirectFieldRe          = regexp.MustCompile(`\bnd\.(?:opType|inputs|outputs|attributes|attrs|name|attrFloat|attrInt|attr\?|attrInts\?|attrFloats\?|attrStringChecked|attrTensor\?|findAttr\?)\b`)
+	constBranchHeaderRe      = regexp.MustCompile(`^(?:else\s+)?if\s+nd\.opType\s*==\s*"Constant"\s+then$`)
+	tryOrCatchWordRe         = regexp.MustCompile(`\b(?:try|catch)\b`)
+	dotNodesRe               = regexp.MustCompile(`\.nodes\b`)
+	dotGraphRe               = regexp.MustCompile(`\.graph\b`)
+	stPrimeNodesRe           = regexp.MustCompile(`\bst'\.nodes\b`)
+	ctxWordRe                = regexp.MustCompile(`\bctx\b`)
+	ctxParamDeclRe           = regexp.MustCompile(`\((?:[A-Za-z_][A-Za-z0-9_']*\s+)*ctx\s*:\s*String\)`)
+	ctxHelperSigStartRe      = regexp.MustCompile(`^\s*let\s+(getTy|materializeFloatConst|lookupRuntime)\s*:=\s*fun\b`)
+	ctxTrailingHelperRe      = regexp.MustCompile(`^\s*(?:let\s+(?:[A-Za-z_][A-Za-z0-9_']*|\(\s*[A-Za-z_][A-Za-z0-9_']*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_']*)*\s*\))\s*←\s*)?(?:lookupRuntime|materializeFloatConst|getTy)\s+((?:[A-Za-z_][A-Za-z0-9_']*(?:\[\d+\]!?)?\s+)+)ctx\s*$`)
+	ctxVerifiedMapErrorRe    = regexp.MustCompile(`\(\s*←\s*\(\s*lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.(?:attributes|attrs)\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)`)
+	lblWordRe                = regexp.MustCompile(`\blbl\b`)
+	lblNameFieldRe           = regexp.MustCompile(`^\s*name\s*:=\s*lbl(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
+	opTypeParamDeclRe        = regexp.MustCompile(`\(\s*opType\s*:\s*String\s*\)`)
+	emitCompareOpTypeRe      = regexp.MustCompile(`\bemitCompareIR\s+opType\b`)
+	modelWordRe              = regexp.MustCompile(`\bmodel\b`)
+	modelAllowedFieldRe      = regexp.MustCompile(`\bmodel\.(?:hasGraph|defaultOpsetVersion)\b`)
+	modelGraphOutputsRe      = regexp.MustCompile(`\bmodel\.graph\.outputs\b`)
+	aneProgGraphInputsRe     = regexp.MustCompile(`\baneProg\.graph\.inputs\b`)
+	gNodesRe                 = regexp.MustCompile(`\bg\.nodes\b`)
+	gWordRe                  = regexp.MustCompile(`\bg\b`)
+	gAllowedFieldRe          = regexp.MustCompile(`\bg\.(?:outputs|name|initializers|inputs)\b`)
+	modelGraphNodesRe        = regexp.MustCompile(`\b(?:model\.graph\.nodes|OnnxGraph\.nodes|OnnxModel\.graph|OnnxGraph\.mk|OnnxModel\.mk)\b`)
+	modelOrGPosProjRe        = regexp.MustCompile(`\b(?:model|g)\.\d+\b`)
+	modelOrGDestructRe       = regexp.MustCompile(`(?:⟨[^⟩]*⟩\s*:=\s*(?:model|g)\b|\bmatch\s+(?:model|g)\s+with\b)`)
+	namespaceDeclRe          = regexp.MustCompile(`\bnamespace\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
+	proofsForbiddenDeclRe    = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_verifiedOnnxOps_|VerifiedOpProof|Vane\.Spec\.)`)
+	anyDeclHeadRe            = regexp.MustCompile(`\b(?:def|abbrev|opaque|theorem|lemma|structure|inductive|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.!?]*)`)
+	letKeywordRe             = regexp.MustCompile(`\blet\b`)
+	haveKeywordRe            = regexp.MustCompile(`\bhave\b`)
+	funKeywordRe             = regexp.MustCompile(`\bfun\b`)
+	forKeywordRe             = regexp.MustCompile(`\bfor\b`)
+	inKeywordRe              = regexp.MustCompile(`\bin\b`)
+	forBinderRe              = regexp.MustCompile(`\bfor\s+([A-Za-z_][A-Za-z0-9_'.!?]*)\s+in\b`)
+	typedBinderRe            = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_'.!?]*\s+)*[A-Za-z_][A-Za-z0-9_'.!?]*)\s*:`)
+	renamingWordRe           = regexp.MustCompile(`\brenaming\b`)
+	exportWordRe             = regexp.MustCompile(`\bexport\b`)
+	canonicalLowerExportRe   = regexp.MustCompile(`\bexport\s+Vane\.IR\s*\(\s*PowKind\s+powKindToF64Bits\s+classifyPowBits\s+classifyPowExponent\s+GeluApprox\s+classifyGeluApprox\s+isValidLayerNormParamShape\s*\)`)
+	whereWordRe              = regexp.MustCompile(`\bwhere\b`)
+	allowedTypeWhereLineRe   = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public)\s+)*(?:structure|inductive|class)\s+[A-Za-z_][A-Za-z0-9_'.]*\s+where\s*$`)
+	throwFollowedByStrRe     = regexp.MustCompile(`^\s*(?:s!)?"`)
+	anyIdentPosProjRe        = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_']*\.\d+\b`)
+	onnxStructPatArmRe       = regexp.MustCompile(`\|[^=\n]*\{[^}\n]*:=[^}\n]*\}[^=\n]*=>`)
+	sigAllSoundFrozenRe      = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_all_sound$`)
+	sigCompleteUnaryFrozen   = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_unary$`)
+	sigCompleteBinFrozen     = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_binary$`)
+	sigNodupFrozenRe         = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_nodup$`)
+	sigDisjointFrozenRe      = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_unary_binary_disjoint$`)
 )
 
 // leanLexed holds two equal-length, column-aligned views of comment-stripped Lean source:
@@ -451,34 +530,34 @@ func scanDelimAndTopPipe(mask string, depth int) (endDepth, minDepth int, hasTop
 	return depth, minDepth, hasTopPipe
 }
 
-// hasTopLevelMatchWith returns true iff mask contains `match ... with` at delimiter depth 0
-// (outside `(...)`, `[...]`, `{...}`, strings, and char literals).
-func hasTopLevelMatchWith(mask string) bool {
+// hasWordAtDepth returns true iff mask contains a match for wordRe at delimiter depth
+// targetDepth (outside double-quoted strings and Lean char literals), starting from startDepth.
+func hasWordAtDepth(mask string, startDepth, targetDepth int, wordRe *regexp.Regexp) bool {
 	mr := []rune(mask)
 	n := len(mr)
-	var top []rune
+	var out []rune
 	inStr := false
-	depth := 0
+	depth := startDepth
 	for i := 0; i < n; {
 		c := mr[i]
 		if inStr {
 			if c == '"' {
 				inStr = false
 			}
-			top = append(top, ' ')
+			out = append(out, ' ')
 			i++
 			continue
 		}
 		if c == '"' {
 			inStr = true
-			top = append(top, ' ')
+			out = append(out, ' ')
 			i++
 			continue
 		}
 		if c == '\'' && (i == 0 || !isIdentChar(mr[i-1])) {
 			if nextIdx, ok := matchCharLit(mr, i); ok {
 				for k := i; k < nextIdx; k++ {
-					top = append(top, ' ')
+					out = append(out, ' ')
 				}
 				i = nextIdx
 				continue
@@ -487,22 +566,28 @@ func hasTopLevelMatchWith(mask string) bool {
 		switch c {
 		case '(', '[', '{':
 			depth++
-			top = append(top, ' ')
+			out = append(out, ' ')
 		case ')', ']', '}':
 			if depth > 0 {
 				depth--
 			}
-			top = append(top, ' ')
+			out = append(out, ' ')
 		default:
-			if depth == 0 {
-				top = append(top, c)
+			if depth == targetDepth {
+				out = append(out, c)
 			} else {
-				top = append(top, ' ')
+				out = append(out, ' ')
 			}
 		}
 		i++
 	}
-	return anyMatchWithRe.MatchString(string(top))
+	return wordRe.MatchString(string(out))
+}
+
+// hasTopLevelMatchWith returns true iff mask contains `match ... with` at delimiter depth 0
+// (outside `(...)`, `[...]`, `{...}`, strings, and char literals).
+func hasTopLevelMatchWith(mask string) bool {
+	return hasWordAtDepth(mask, 0, 0, anyMatchWithRe)
 }
 
 // indexOutsideStrings finds the first byte index of needle in s outside double-quoted strings
@@ -572,11 +657,52 @@ type matchBlock struct {
 	catchBody  []string
 }
 
+// rejectGuillemets rejects any French-quote identifier delimiter `«` in comment-/string-masked
+// Lean code so guillemet spoofing (`«Vane».«Spec»`, `«throw»`, etc.) fails closed.
+func rejectGuillemets(maskLines []string, rel string) error {
+	for i, mline := range maskLines {
+		if strings.Contains(mline, "«") {
+			return fmt.Errorf("%s:%d: forbidden guillemet identifier `«...»` in audited Lean source", rel, i+1)
+		}
+	}
+	return nil
+}
+
+// extractStrictPatternOps splits an `opType` match pattern `(patRaw, patMask)` on top-level `|`
+// and enforces that either:
+//   - it is a single standalone identifier/wildcard catch-all (when allowCatchAll is true), OR
+//   - EVERY segment is a strict unescaped quoted ONNX identifier `"([A-Za-z][A-Za-z0-9_]*)"`
+//     (rejecting escape sequences like `"\x53neakyOp"`, interpolations, or mixed wildcards).
+func extractStrictPatternOps(patRaw, patMask string, allowCatchAll bool, rel string, lineNum int) (ops []string, isCatchAll bool, err error) {
+	rawSegs, maskSegs := splitTopLevelPipes(patRaw, patMask)
+	var nonEmptyRaw []string
+	for k := range maskSegs {
+		if strings.TrimSpace(maskSegs[k]) == "" {
+			continue
+		}
+		nonEmptyRaw = append(nonEmptyRaw, strings.TrimSpace(rawSegs[k]))
+	}
+	if len(nonEmptyRaw) == 0 {
+		return nil, false, fmt.Errorf("%s:%d: empty `opType` match pattern", rel, lineNum)
+	}
+	if len(nonEmptyRaw) == 1 && allowCatchAll && plainIdentPatRe.MatchString(nonEmptyRaw[0]) {
+		return nil, true, nil
+	}
+	for _, seg := range nonEmptyRaw {
+		m := strictQuotedOpRe.FindStringSubmatch(seg)
+		if m == nil {
+			return nil, false, fmt.Errorf("%s:%d: invalid `opType` match pattern %q (only unescaped identifier string literals or a standalone catch-all wildcard are permitted)", rel, lineNum, seg)
+		}
+		ops = append(ops, m[1])
+	}
+	return ops, false, nil
+}
+
 // parseInlineMatchArms parses one or more inline `| pat1 | pat2 => body` arms from aligned
 // (raw, mask) segments (already split at top-level `|`). Properly accumulates OR-patterns
-// spanning multiple `|` segments without `=>`, and returns whether an unclosed pattern
-// remains pending for the next line.
-func parseInlineMatchArms(rawParts, maskParts []string, startIdx, lineIdx int, opSet map[string]bool, blk *matchBlock) (openPat bool, openPatOps int) {
+// spanning multiple `|` segments without `=>`, validates every pattern segment strictly (P0-2),
+// and returns whether an unclosed pattern remains pending for the next line.
+func parseInlineMatchArms(rawParts, maskParts []string, startIdx, lineIdx int, opSet map[string]bool, blk *matchBlock, rel string) (openPat bool, openPatOps int, err error) {
 	var pendingOps []string
 	sawPat := false
 	for k := startIdx; k < len(maskParts); k++ {
@@ -588,18 +714,26 @@ func parseInlineMatchArms(rawParts, maskParts []string, startIdx, lineIdx int, o
 		arrow := indexOutsideStrings(segMask, "=>")
 		if arrow < 0 {
 			// OR-pattern segment without `=>` (e.g. `"SneakyOp"` in `| "SneakyOp" | "Conv" => ()`).
+			m := strictQuotedOpRe.FindStringSubmatch(segRaw)
+			if m == nil {
+				return false, 0, fmt.Errorf("%s:%d: invalid `opType` OR-pattern segment %q (only unescaped identifier string literals are permitted)", rel, lineIdx+1, segRaw)
+			}
 			sawPat = true
-			pendingOps = append(pendingOps, extractQuotedOps(segRaw)...)
+			pendingOps = append(pendingOps, m[1])
 			continue
 		}
-		patRaw := sliceByRuneRange(segRaw, 0, arrow, segMask)
+		patRaw := strings.TrimSpace(sliceByRuneRange(segRaw, 0, arrow, segMask))
 		bodyRaw := strings.TrimSpace(sliceByRuneRange(segRaw, arrow+2, len(segMask), segMask))
-		allOps := append(pendingOps, extractQuotedOps(patRaw)...)
-		if len(allOps) == 0 {
+		if len(pendingOps) == 0 && plainIdentPatRe.MatchString(patRaw) {
 			blk.hasCatch = true
 			blk.catchStart = lineIdx
 			blk.catchBody = []string{bodyRaw}
 		} else {
+			m := strictQuotedOpRe.FindStringSubmatch(patRaw)
+			if m == nil {
+				return false, 0, fmt.Errorf("%s:%d: invalid `opType` match pattern %q (only unescaped identifier string literals or a standalone catch-all wildcard are permitted)", rel, lineIdx+1, patRaw)
+			}
+			allOps := append(pendingOps, m[1])
 			for _, op := range allOps {
 				opSet[op] = true
 			}
@@ -611,9 +745,9 @@ func parseInlineMatchArms(rawParts, maskParts []string, startIdx, lineIdx int, o
 		for _, op := range pendingOps {
 			opSet[op] = true
 		}
-		return true, len(pendingOps)
+		return true, len(pendingOps), nil
 	}
-	return false, 0
+	return false, 0, nil
 }
 
 // validateCatchAllBody ensures the catch-all arm (`| other =>` / `| _ =>`) of the primary
@@ -701,16 +835,11 @@ func findClosingMaskInterpQuote(maskLine string, openQuoteByte int) (int, bool) 
 	return openQuoteByte + len(string(mr[:endRune])), true
 }
 
-// stripAllowedOpTypeFormat replaces `{nd.opType}` with `{}` ONLY when it appears in:
-//   - the exact diagnostic context binding `let ctx := s!"node '{lbl}' ({nd.opType})"`, or
-//   - strictly inside the anchored `throw s!"..."` literal of a `throw s!"..."` /
-//     `| throw s!"..."` / `if ... then throw s!"..."` statement whose closing `"` is
-//     followed ONLY by trailing whitespace (rejecting any `if`-condition `throw` binding,
-//     trailing `|> ...`, `;`, or other continuation expressions).
-func stripAllowedOpTypeFormat(rawLine, maskLine string) string {
-	if strings.TrimSpace(rawLine) == `let ctx := s!"node '{lbl}' ({nd.opType})"` {
-		return strings.ReplaceAll(maskLine, "{nd.opType}", "{}")
-	}
+// stripAllowedThrowInterp replaces `needle` (e.g. "{nd.opType}" or "{ctx}") with "{}"
+// strictly inside the anchored `throw s!"..."` literal of a `throw s!"..."` /
+// `| ... => throw s!"..."` / `| throw s!"..."` / `if ... then throw s!"..."` statement
+// whose closing `"` is followed ONLY by trailing whitespace and contains no `;`.
+func stripAllowedThrowInterp(maskLine, needle string) string {
 	loc := allowedThrowFormatRe.FindStringSubmatchIndex(maskLine)
 	if loc == nil || len(loc) < 4 {
 		return maskLine
@@ -728,7 +857,17 @@ func stripAllowedOpTypeFormat(rawLine, maskLine string) string {
 	if strings.Contains(tail, ";") {
 		return maskLine
 	}
-	return maskLine[:throwStart] + strings.ReplaceAll(tail, "{nd.opType}", "{}") + maskLine[endAfterQuote:]
+	return maskLine[:throwStart] + strings.ReplaceAll(tail, needle, "{}") + maskLine[endAfterQuote:]
+}
+
+// stripAllowedOpTypeFormat replaces `{nd.opType}` with `{}` ONLY when it appears in:
+//   - the exact diagnostic context binding `let ctx := s!"node '{lbl}' ({nd.opType})"`, or
+//   - strictly inside the anchored `throw s!"..."` literal.
+func stripAllowedOpTypeFormat(rawLine, maskLine string) string {
+	if strings.TrimSpace(rawLine) == `let ctx := s!"node '{lbl}' ({nd.opType})"` {
+		return strings.ReplaceAll(maskLine, "{nd.opType}", "{}")
+	}
+	return stripAllowedThrowInterp(maskLine, "{nd.opType}")
 }
 
 // auditOpTypeUses enforces that:
@@ -757,10 +896,17 @@ func auditOpTypeUses(rawLines, maskLines []string, primaryStart, primaryCatchAll
 		if !strings.Contains(maskLine, "opType") {
 			continue
 		}
+		if opTypeNeqRe.MatchString(maskLine) {
+			return fmt.Errorf("%s: forbidden `!=` comparison on `opType` in decodeOnnxToHighGraph (line +%d): %q",
+				rel, i+1, strings.TrimSpace(rawLines[i]))
+		}
 		s := maskLine
 		// 1. P1-3: Strip `{nd.opType}` ONLY inside `throw s!"..."` tails and the exact `let ctx` diagnostic line.
 		s = stripAllowedOpTypeFormat(rawLines[i], s)
-		// 2. Strip plain-literal equality/inequality comparisons (no `{` interpolation).
+		// 2. P0-7: Before `primaryStart`, allow `nd.opType == "<Op>"` ONLY on exact positive
+		// single-op branch headers `if nd.opType == "<Op>" then` / `else if nd.opType == "<Op>" then`.
+		// Inside explicit legacy primary match arms (`primaryStart < i < primaryCatchAll`),
+		// allow plain-literal `==` comparisons (no `{` interpolation).
 		stripPlainCmp := func(re *regexp.Regexp, line string) string {
 			return re.ReplaceAllStringFunc(line, func(m string) string {
 				if strings.Contains(m, "{") {
@@ -769,15 +915,21 @@ func auditOpTypeUses(rawLines, maskLines []string, primaryStart, primaryCatchAll
 				return " _cmp_ "
 			})
 		}
-		s = stripPlainCmp(opTypeCmpFwdMaskRe, s)
-		s = stripPlainCmp(opTypeCmpRevMaskRe, s)
+		if primaryStart >= 0 && i < primaryStart {
+			if preMatchOpBranchRe.MatchString(rawLines[i]) {
+				s = stripPlainCmp(opTypeCmpFwdMaskRe, s)
+			}
+		} else if primaryStart >= 0 && i > primaryStart && (primaryCatchAll < 0 || i < primaryCatchAll) {
+			s = stripPlainCmp(opTypeCmpFwdMaskRe, s)
+			s = stripPlainCmp(opTypeCmpRevMaskRe, s)
+		}
 		// 3. Strip `match nd.opType with` only on audited match lines.
 		if validMatchLines[i] {
 			s = matchOpTypeStartRe.ReplaceAllString(s, " _match_ ")
 		}
 		// 4. Strip verified lowering calls and (strictly inside explicit primary match arms) legacy helpers.
 		s = allowedNdOpTypeRe.ReplaceAllStringFunc(s, func(m string) string {
-			if strings.HasPrefix(m, "lowerVerifiedUnaryOp?") || strings.HasPrefix(m, "lowerVerifiedBinaryOp?") {
+			if strings.HasPrefix(m, "lowerVerifiedUnaryOp?") || strings.HasPrefix(m, "lowerVerifiedUnaryOpWithAttrs?") || strings.HasPrefix(m, "lowerVerifiedBinaryOp?") {
 				return " _verified_ "
 			}
 			if primaryStart >= 0 && i > primaryStart && (primaryCatchAll < 0 || i < primaryCatchAll) {
@@ -793,13 +945,1711 @@ func auditOpTypeUses(rawLines, maskLines []string, primaryStart, primaryCatchAll
 	return nil
 }
 
-// extractLegacyLowerOps extracts the sorted, deduplicated set of all ONNX opType strings
-// dispatched directly in decodeOnnxToHighGraph inside Vane/Frontend/Lower.lean while enforcing
-// all fail-closed lexer, match-arm, region, and `opType`/`nd` audit invariants.
-func extractLegacyLowerOps(src, rel string) ([]string, error) {
-	lexed, err := lexLeanDual(src, rel)
+// isSimpleIdentChar reports whether r is a single-component Lean identifier character
+// (excluding `.`, so qualified tokens like `Foo.throw` or `Vane.Frontend.VerifiedOp.lowerVerifiedUnaryOpWithAttrs?`
+// still match standalone component names).
+func isSimpleIdentChar(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '_' || r == '\'' || r == '!' || r == '?'
+}
+
+// countProtectedToken counts standalone occurrences of `name` in `seg` (checking non-identifier
+// neighbors without treating `.` as part of the token, supporting trailing `?` / `!` on names
+// like `lowerVerifiedUnaryOpWithAttrs?`).
+func countProtectedToken(seg, name string) int {
+	if name == "" {
+		return 0
+	}
+	count := 0
+	offset := 0
+	for {
+		idx := strings.Index(seg[offset:], name)
+		if idx < 0 {
+			return count
+		}
+		start := offset + idx
+		end := start + len(name)
+		leftOK := true
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(seg[:start])
+			leftOK = !isSimpleIdentChar(r)
+		}
+		rightOK := true
+		if end < len(seg) {
+			r, _ := utf8.DecodeRuneInString(seg[end:])
+			rightOK = !isSimpleIdentChar(r)
+		}
+		if leftOK && rightOK {
+			count++
+		}
+		offset = start + 1
+	}
+}
+
+// containsProtectedToken returns true iff `seg` contains `name` as a standalone Lean identifier.
+func containsProtectedToken(seg, name string) bool {
+	return countProtectedToken(seg, name) > 0
+}
+
+// collapseMaskWhitespace collapses all whitespace/newlines in comment-/string-masked lines into
+// single ASCII spaces. When stripQuotes is true, double-quote delimiters are also replaced with
+// spaces so cross-line binder scanning cannot be disrupted by string boundaries.
+func collapseMaskWhitespace(maskLines []string, stripQuotes bool) string {
+	joined := strings.Join(maskLines, "\n")
+	if stripQuotes {
+		joined = strings.ReplaceAll(joined, `"`, " ")
+	}
+	return strings.Join(strings.Fields(joined), " ")
+}
+
+// matchArmPatternStopWordRe matches Lean keywords/tokens that cannot appear inside a match-arm
+// pattern between `|` and `=>` (used to bound backward pattern scanning from `=>`).
+var matchArmPatternStopWordRe = regexp.MustCompile(`\b(?:with|fun|let|do|then|else|return|pure|for|if)\b`)
+
+// checkCrossLineMatchArmShadowing scans a whitespace-collapsed masked token stream (with quotes
+// preserved so `s!"` is recognizable) and rejects any `| <pattern> =>` arm whose pattern binds
+// a protected identifier (e.g. `| throw =>`, `| some throw =>`, `| (a, throw) =>`).
+func checkCrossLineMatchArmShadowing(crossWithQuotes string, protected []string, rel string) error {
+	offset := 0
+	for {
+		idx := strings.Index(crossWithQuotes[offset:], "=>")
+		if idx < 0 {
+			return nil
+		}
+		arrowPos := offset + idx
+		// Walk backward from arrowPos to find the closest statement/clause boundary.
+		// Start with a bounded lookback window and tighten using exact delimiters/keywords.
+		stop := 0
+		if arrowPos > 512 {
+			stop = arrowPos - 512
+		}
+		prefix := crossWithQuotes[stop:arrowPos]
+		cut := 0
+		for _, delim := range []string{"=>", ":=", "←", ";", `s!"`} {
+			if p := strings.LastIndex(prefix, delim); p >= 0 {
+				if end := p + len(delim); end > cut {
+					cut = end
+				}
+			}
+		}
+		for _, loc := range matchArmPatternStopWordRe.FindAllStringIndex(prefix, -1) {
+			if loc[1] > cut {
+				cut = loc[1]
+			}
+		}
+		cand := prefix[cut:]
+		// Locate the first standalone `|` (not `||`, not `|>`) in cand.
+		firstPipe := -1
+		for i := 0; i < len(cand); i++ {
+			if cand[i] != '|' {
+				continue
+			}
+			prevPipe := i > 0 && cand[i-1] == '|'
+			nextPipeOrGt := i+1 < len(cand) && (cand[i+1] == '|' || cand[i+1] == '>')
+			if !prevPipe && !nextPipeOrGt {
+				firstPipe = i
+				break
+			}
+		}
+		if firstPipe >= 0 {
+			pat := cand[firstPipe+1:]
+			for _, name := range protected {
+				if containsProtectedToken(pat, name) {
+					return fmt.Errorf("%s: forbidden `match`-arm pattern shadowing `%s` in `| %s =>`", rel, name, strings.TrimSpace(pat))
+				}
+			}
+		}
+		offset = arrowPos + 2
+	}
+}
+
+// checkThrowCallSites enforces across all of Lower.lean (outside comments/strings) that every
+// standalone occurrence of `throw` is a direct string-literal error call (`throw s!"..."` or
+// `throw "..."`), blocking any residual aliasing/binding/projection of `throw`.
+func checkThrowCallSites(crossWithQuotes, rel string) error {
+	offset := 0
+	for {
+		idx := strings.Index(crossWithQuotes[offset:], "throw")
+		if idx < 0 {
+			return nil
+		}
+		start := offset + idx
+		end := start + len("throw")
+		leftOK := true
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(crossWithQuotes[:start])
+			leftOK = !isSimpleIdentChar(r)
+		}
+		rightOK := true
+		if end < len(crossWithQuotes) {
+			r, _ := utf8.DecodeRuneInString(crossWithQuotes[end:])
+			rightOK = !isSimpleIdentChar(r)
+		}
+		if leftOK && rightOK {
+			after := crossWithQuotes[end:]
+			if !throwFollowedByStrRe.MatchString(after) {
+				snippet := strings.TrimSpace(after)
+				if len(snippet) > 40 {
+					snippet = snippet[:40]
+				}
+				return fmt.Errorf("%s: forbidden non-call or shadowed use of `throw` (must be `throw s!\"...\"` or `throw \"...\"`, near `throw %s`)", rel, snippet)
+			}
+		}
+		offset = start + 1
+	}
+}
+
+// auditLowerShadowing enforces P0-1 + P0-3 + P0-6 across all of Vane/Frontend/Lower.lean:
+//   - Forbids any `namespace` other than `namespace Vane.Frontend.Lower`.
+//   - Forbids `renaming`, any `export` other than the single pinned `export Vane.IR (...)`,
+//     and any `where` clause outside `structure`/`inductive`/`class ... where`.
+//   - Slices `allStartInStr[i]` lines from `allCloseStrRune[i]+1` onward (and audits any
+//     pre-quote `{...}` interpolation code) so post-quote code on multi-line string closing
+//     lines is NEVER skipped.
+//   - Runs declaration, `let`, `have`, `fun`, typed-binder, `for`, and `match`-arm `| ... =>`
+//     shadowing checks BOTH per-line and on a cross-line whitespace-collapsed masked buffer.
+//   - Restricts `decodeOnnxToHighGraph`, `lowerOnnx`, `compileOnnx`, `nodeNameOrOut`, and
+//     `extractConstantNode` strictly to their single canonical top-level `def`.
+//   - Restricts `lookupRuntime`, `materializeFloatConst`, and `getTy` to their single canonical
+//     pre-loop `let` binding inside `decodeOnnxToHighGraph` (plus `PhaseDDecodeState.lookupRuntime`
+//     for `lookupRuntime`).
+func auditLowerShadowing(allRaw, allMask []string, allStartInStr []bool, allCloseStrRune []int, decodeStart, decodeEnd, forLoopAbsLine int, rel string) error {
+	joinedMask := strings.Join(allMask, "\n")
+	for _, m := range namespaceDeclRe.FindAllStringSubmatch(joinedMask, -1) {
+		if m[1] != "Vane.Frontend.Lower" {
+			return fmt.Errorf("%s: forbidden `namespace %s` declaration in Lower.lean (only `namespace Vane.Frontend.Lower` is permitted)", rel, m[1])
+		}
+	}
+
+	crossCode := collapseMaskWhitespace(allMask, true)
+	crossWithQuotes := collapseMaskWhitespace(allMask, false)
+
+	if renamingWordRe.MatchString(crossCode) {
+		return fmt.Errorf("%s: forbidden `renaming` directive in Lower.lean", rel)
+	}
+	exportCheck := crossCode
+	if loc := canonicalLowerExportRe.FindStringIndex(exportCheck); loc != nil {
+		exportCheck = exportCheck[:loc[0]] + " " + exportCheck[loc[1]:]
+	}
+	if exportWordRe.MatchString(exportCheck) {
+		return fmt.Errorf("%s: forbidden `export` directive in Lower.lean (only the single pinned `export Vane.IR (...)` block is permitted)", rel)
+	}
+
+	neverBind := []string{
+		"throw",
+		"lowerVerifiedUnaryOpWithAttrs?",
+		"lowerVerifiedUnaryOp?",
+		"lowerVerifiedBinaryOp?",
+	}
+	singleTopDef := map[string]bool{
+		"decodeOnnxToHighGraph": true,
+		"lowerOnnx":             true,
+		"compileOnnx":           true,
+		"nodeNameOrOut":         true,
+		"extractConstantNode":   true,
+	}
+	singlePreLoopLet := map[string]bool{
+		"lookupRuntime":         true,
+		"materializeFloatConst": true,
+		"getTy":                 true,
+	}
+	allProtected := []string{
+		"throw",
+		"lowerVerifiedUnaryOpWithAttrs?",
+		"lowerVerifiedUnaryOp?",
+		"lowerVerifiedBinaryOp?",
+		"decodeOnnxToHighGraph",
+		"lowerOnnx",
+		"compileOnnx",
+		"nodeNameOrOut",
+		"extractConstantNode",
+		"lookupRuntime",
+		"materializeFloatConst",
+		"getTy",
+	}
+
+	topDefCounts := make(map[string]int)
+	preLoopLetCounts := make(map[string]int)
+
+	for i, mline := range allMask {
+		var auditSegs []string
+		isTopCol0 := false
+		if allStartInStr[i] {
+			mr := []rune(mline)
+			if i < len(allCloseStrRune) && allCloseStrRune[i] >= 0 && allCloseStrRune[i] < len(mr) {
+				if pre := string(mr[:allCloseStrRune[i]]); strings.TrimSpace(pre) != "" {
+					auditSegs = append(auditSegs, pre)
+				}
+				if allCloseStrRune[i]+1 < len(mr) {
+					if post := string(mr[allCloseStrRune[i]+1:]); strings.TrimSpace(post) != "" {
+						auditSegs = append(auditSegs, post)
+					}
+				}
+			} else if strings.TrimSpace(mline) != "" {
+				auditSegs = append(auditSegs, mline)
+			}
+		} else if strings.TrimSpace(mline) != "" {
+			isTopCol0 = len(mline) > 0 && !unicode.IsSpace(rune(mline[0]))
+			auditSegs = append(auditSegs, mline)
+		}
+		if len(auditSegs) == 0 {
+			continue
+		}
+
+		for _, seg := range auditSegs {
+			// 0. Reject local `where` clauses (only top-level `structure`/`inductive`/`class ... where` is permitted).
+			if whereWordRe.MatchString(seg) {
+				if allStartInStr[i] || !isTopCol0 || !allowedTypeWhereLineRe.MatchString(mline) {
+					return fmt.Errorf("%s:%d: forbidden `where` clause in Lower.lean (local `where` bindings are forbidden): %q", rel, i+1, strings.TrimSpace(allRaw[i]))
+				}
+			}
+
+			// 1. Check all `def`/`abbrev`/`opaque`/`theorem`/`lemma`/etc. heads.
+			for _, m := range anyDeclHeadRe.FindAllStringSubmatch(seg, -1) {
+				fullName := m[1]
+				baseName := fullName
+				if dot := strings.LastIndex(fullName, "."); dot >= 0 {
+					baseName = fullName[dot+1:]
+				}
+				for _, bad := range neverBind {
+					if baseName == bad || fullName == bad {
+						return fmt.Errorf("%s:%d: forbidden declaration shadowing `%s`: %q", rel, i+1, bad, strings.TrimSpace(allRaw[i]))
+					}
+				}
+				if singleTopDef[baseName] {
+					if allStartInStr[i] || !isTopCol0 || fullName != baseName || !strings.Contains(mline, "def ") {
+						return fmt.Errorf("%s:%d: forbidden non-canonical declaration shadowing `%s`: %q", rel, i+1, baseName, strings.TrimSpace(allRaw[i]))
+					}
+					topDefCounts[baseName]++
+					if topDefCounts[baseName] > 1 {
+						return fmt.Errorf("%s:%d: duplicate declaration of `%s`: %q", rel, i+1, baseName, strings.TrimSpace(allRaw[i]))
+					}
+				}
+				if singlePreLoopLet[baseName] {
+					if !(!allStartInStr[i] && isTopCol0 && fullName == "PhaseDDecodeState.lookupRuntime") {
+						return fmt.Errorf("%s:%d: forbidden declaration shadowing `%s`: %q", rel, i+1, baseName, strings.TrimSpace(allRaw[i]))
+					}
+				}
+			}
+
+			// 2. Check all `let ... :=` / `let ... ←` LHS segments (including nested `(let ... := ...)`).
+			for _, loc := range letKeywordRe.FindAllStringIndex(seg, -1) {
+				rest := seg[loc[1]:]
+				endIdx := len(rest)
+				for _, sep := range []string{":=", "←", ";", "|"} {
+					if idx := indexOutsideStrings(rest, sep); idx >= 0 && idx < endIdx {
+						endIdx = idx
+					}
+				}
+				lhs := rest[:endIdx]
+				for _, name := range allProtected {
+					if !containsProtectedToken(lhs, name) {
+						continue
+					}
+					if singlePreLoopLet[name] {
+						trimmed := strings.TrimSpace(mline)
+						isCanonicalPreLoop := !allStartInStr[i] && i > decodeStart && i < decodeEnd && (forLoopAbsLine < 0 || i < forLoopAbsLine) &&
+							strings.HasPrefix(trimmed, "let "+name+" := fun ")
+						if !isCanonicalPreLoop {
+							return fmt.Errorf("%s:%d: forbidden `let` shadowing of `%s`: %q", rel, i+1, name, strings.TrimSpace(allRaw[i]))
+						}
+						preLoopLetCounts[name]++
+						if preLoopLetCounts[name] > 1 {
+							return fmt.Errorf("%s:%d: duplicate `let %s` binding inside decodeOnnxToHighGraph", rel, i+1, name)
+						}
+						continue
+					}
+					return fmt.Errorf("%s:%d: forbidden `let` binding shadowing `%s`: %q", rel, i+1, name, strings.TrimSpace(allRaw[i]))
+				}
+			}
+
+			// 2b. Check all `have ... :=` / `have ... ←` LHS segments.
+			for _, loc := range haveKeywordRe.FindAllStringIndex(seg, -1) {
+				rest := seg[loc[1]:]
+				endIdx := len(rest)
+				for _, sep := range []string{":=", "←", ";", "|"} {
+					if idx := indexOutsideStrings(rest, sep); idx >= 0 && idx < endIdx {
+						endIdx = idx
+					}
+				}
+				lhs := rest[:endIdx]
+				for _, name := range allProtected {
+					if containsProtectedToken(lhs, name) {
+						return fmt.Errorf("%s:%d: forbidden `have` binding shadowing `%s`: %q", rel, i+1, name, strings.TrimSpace(allRaw[i]))
+					}
+				}
+			}
+
+			// 3. Check all `fun ... =>` parameter lists.
+			for _, loc := range funKeywordRe.FindAllStringIndex(seg, -1) {
+				rest := seg[loc[1]:]
+				endIdx := len(rest)
+				if idx := indexOutsideStrings(rest, "=>"); idx >= 0 {
+					endIdx = idx
+				}
+				params := rest[:endIdx]
+				for _, name := range allProtected {
+					if containsProtectedToken(params, name) {
+						return fmt.Errorf("%s:%d: forbidden `fun` parameter shadowing `%s`: %q", rel, i+1, name, strings.TrimSpace(allRaw[i]))
+					}
+				}
+			}
+
+			// 4. Check all typed binders `(x : T)` / `{x : T}` / `[x : T]`.
+			for _, m := range typedBinderRe.FindAllStringSubmatch(seg, -1) {
+				for _, tok := range strings.Fields(m[1]) {
+					for _, name := range allProtected {
+						if tok == name {
+							return fmt.Errorf("%s:%d: forbidden parameter binder shadowing `%s`: %q", rel, i+1, name, strings.TrimSpace(allRaw[i]))
+						}
+					}
+				}
+			}
+
+			// 5. Check all `for <x> in` loop binders.
+			for _, m := range forBinderRe.FindAllStringSubmatch(seg, -1) {
+				for _, name := range allProtected {
+					if m[1] == name {
+						return fmt.Errorf("%s:%d: forbidden `for` loop binder shadowing `%s`: %q", rel, i+1, name, strings.TrimSpace(allRaw[i]))
+					}
+				}
+			}
+		}
+	}
+
+	// Cross-line binder checks on whitespace-collapsed masked buffer (`crossCode`) so newline
+	// splits between keywords and identifiers (`let\n throw :=`, `def\n throw`, `fun\n throw =>`,
+	// `have\n throw :=`, `(\n throw : ...)`, `for\n (a, throw) in`, `|\n throw =>`) fail closed.
+	crossTopDefCounts := make(map[string]int)
+	for _, m := range anyDeclHeadRe.FindAllStringSubmatch(crossCode, -1) {
+		fullName := m[1]
+		baseName := fullName
+		if dot := strings.LastIndex(fullName, "."); dot >= 0 {
+			baseName = fullName[dot+1:]
+		}
+		for _, bad := range neverBind {
+			if baseName == bad || fullName == bad {
+				return fmt.Errorf("%s: forbidden cross-line declaration shadowing `%s`", rel, bad)
+			}
+		}
+		if singleTopDef[baseName] {
+			if fullName != baseName {
+				return fmt.Errorf("%s: forbidden qualified declaration shadowing `%s` (%q)", rel, baseName, fullName)
+			}
+			crossTopDefCounts[baseName]++
+		}
+		if singlePreLoopLet[baseName] && fullName != "PhaseDDecodeState.lookupRuntime" {
+			return fmt.Errorf("%s: forbidden cross-line declaration shadowing `%s` (%q)", rel, baseName, fullName)
+		}
+	}
+	for name, cnt := range crossTopDefCounts {
+		if cnt != topDefCounts[name] {
+			return fmt.Errorf("%s: forbidden cross-line or non-canonical declaration of `%s`", rel, name)
+		}
+	}
+
+	crossPreLoopLetCounts := make(map[string]int)
+	for _, loc := range letKeywordRe.FindAllStringIndex(crossCode, -1) {
+		rest := crossCode[loc[1]:]
+		endIdx := len(rest)
+		for _, sep := range []string{":=", "←", ";", "|"} {
+			if idx := strings.Index(rest, sep); idx >= 0 && idx < endIdx {
+				endIdx = idx
+			}
+		}
+		lhs := rest[:endIdx]
+		for _, name := range allProtected {
+			if !containsProtectedToken(lhs, name) {
+				continue
+			}
+			if singlePreLoopLet[name] {
+				crossPreLoopLetCounts[name]++
+				continue
+			}
+			return fmt.Errorf("%s: forbidden cross-line `let` binding shadowing `%s`", rel, name)
+		}
+	}
+	for name, cnt := range crossPreLoopLetCounts {
+		if cnt != preLoopLetCounts[name] {
+			return fmt.Errorf("%s: forbidden cross-line `let` shadowing of `%s`", rel, name)
+		}
+	}
+
+	for _, loc := range haveKeywordRe.FindAllStringIndex(crossCode, -1) {
+		rest := crossCode[loc[1]:]
+		endIdx := len(rest)
+		for _, sep := range []string{":=", "←", ";", "|"} {
+			if idx := strings.Index(rest, sep); idx >= 0 && idx < endIdx {
+				endIdx = idx
+			}
+		}
+		lhs := rest[:endIdx]
+		for _, name := range allProtected {
+			if containsProtectedToken(lhs, name) {
+				return fmt.Errorf("%s: forbidden cross-line `have` binding shadowing `%s`", rel, name)
+			}
+		}
+	}
+
+	for _, loc := range funKeywordRe.FindAllStringIndex(crossCode, -1) {
+		rest := crossCode[loc[1]:]
+		endIdx := len(rest)
+		if idx := strings.Index(rest, "=>"); idx >= 0 {
+			endIdx = idx
+		}
+		params := rest[:endIdx]
+		for _, name := range allProtected {
+			if containsProtectedToken(params, name) {
+				return fmt.Errorf("%s: forbidden cross-line `fun` parameter shadowing `%s`", rel, name)
+			}
+		}
+	}
+
+	for _, m := range typedBinderRe.FindAllStringSubmatch(crossCode, -1) {
+		for _, tok := range strings.Fields(m[1]) {
+			for _, name := range allProtected {
+				if tok == name {
+					return fmt.Errorf("%s: forbidden cross-line parameter binder shadowing `%s`", rel, name)
+				}
+			}
+		}
+	}
+
+	for _, loc := range forKeywordRe.FindAllStringIndex(crossCode, -1) {
+		rest := crossCode[loc[1]:]
+		inLoc := inKeywordRe.FindStringIndex(rest)
+		if inLoc == nil {
+			continue
+		}
+		binderSeg := rest[:inLoc[0]]
+		if strings.ContainsAny(binderSeg, ";") || strings.Contains(binderSeg, ":=") || strings.Contains(binderSeg, "←") {
+			continue
+		}
+		for _, name := range allProtected {
+			if containsProtectedToken(binderSeg, name) {
+				return fmt.Errorf("%s: forbidden cross-line `for` loop binder shadowing `%s`", rel, name)
+			}
+		}
+	}
+
+	if err := checkCrossLineMatchArmShadowing(crossWithQuotes, allProtected, rel); err != nil {
+		return err
+	}
+	if err := checkThrowCallSites(crossWithQuotes, rel); err != nil {
+		return err
+	}
+	return nil
+}
+
+// auditProtectedSymbolOccurrences enforces a strict occurrence allowlist across ALL of
+// Vane/Frontend/Lower.lean (outside comments/strings, including post-quote and interpolated
+// segments on multi-line string lines) for:
+//   - `lowerVerifiedUnaryOpWithAttrs?` (at most 1 canonical dispatch line in decodeOnnxToHighGraph)
+//   - `lowerVerifiedBinaryOp?`         (at most 1 canonical dispatch line in decodeOnnxToHighGraph)
+//   - `lowerVerifiedUnaryOp?`          (0 occurrences allowed)
+//   - `nodeNameOrOut`                  (pinned top-level def header + canonical call site in decodeOnnxToHighGraph)
+//   - `decodeOnnxToHighGraph`          (pinned top-level def header + canonical call site in lowerOnnx)
+//   - `lowerOnnx`                      (pinned top-level def header + canonical call site in compileOnnx)
+//   - `compileOnnx`                    (pinned top-level def header only)
+func auditProtectedSymbolOccurrences(allRaw, allMask []string, allStartInStr []bool, decodeStart, primaryStartAbs int, rel string) error {
+	isUnitDecode := decodeFnHeaderUnitRe.MatchString(strings.Join(strings.Fields(allMask[decodeStart]), " "))
+
+	// Locate top-level ranges of `lowerOnnx` and `compileOnnx` (if present).
+	lowerStart, lowerEnd := -1, -1
+	compileStart, compileEnd := -1, -1
+	for i := 0; i < len(allMask); i++ {
+		if allStartInStr[i] || len(allMask[i]) == 0 || unicode.IsSpace(rune(allMask[i][0])) || !topLevelDeclRe.MatchString(allMask[i]) {
+			continue
+		}
+		nm := topLevelDeclNameRe.FindStringSubmatch(allMask[i])
+		if nm == nil {
+			continue
+		}
+		declEnd := len(allMask)
+		for j := i + 1; j < len(allMask); j++ {
+			if !allStartInStr[j] && len(allMask[j]) > 0 && !unicode.IsSpace(rune(allMask[j][0])) && topLevelDeclRe.MatchString(allMask[j]) {
+				declEnd = j
+				break
+			}
+		}
+		switch nm[1] {
+		case "lowerOnnx":
+			lowerStart, lowerEnd = i, declEnd
+		case "compileOnnx":
+			compileStart, compileEnd = i, declEnd
+		}
+	}
+
+	counts := make(map[string]int)
+	const (
+		canonUnaryDispatch  = `if let some cop := (← (lowerVerifiedUnaryOpWithAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}") then`
+		unitUnaryDispatch   = `else if let some _ := lowerVerifiedUnaryOpWithAttrs? nd.opType nd.attributes then ()`
+		canonBinaryDispatch = `else if let some bop := lowerVerifiedBinaryOp? nd.opType then`
+		unitBinaryDispatch  = `else if let some _ := lowerVerifiedBinaryOp? nd.opType then ()`
+		canonNodeNameDefHdr = `private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=`
+		canonNodeNameCall   = `let lbl := nodeNameOrOut nd idx`
+		canonDecodeCall     = `let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts`
+		canonLowerOnnxCall  = `let lowered ← lowerOnnx model opts`
+	)
+
+	for i, mline := range allMask {
+		rtrim := strings.TrimSpace(allRaw[i])
+		mtrim := strings.TrimSpace(mline)
+		mnorm := strings.Join(strings.Fields(mline), " ")
+		isTopCol0 := !allStartInStr[i] && len(mline) > 0 && !unicode.IsSpace(rune(mline[0]))
+
+		if c := countProtectedToken(mline, "lowerVerifiedUnaryOpWithAttrs?"); c > 0 {
+			counts["lowerVerifiedUnaryOpWithAttrs?"] += c
+			okLine := !allStartInStr[i] && c == 1 && i > decodeStart && i < primaryStartAbs &&
+				(rtrim == canonUnaryDispatch || (isUnitDecode && rtrim == unitUnaryDispatch))
+			if !okLine || counts["lowerVerifiedUnaryOpWithAttrs?"] > 1 {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `lowerVerifiedUnaryOpWithAttrs?` (only the single canonical dispatch site in decodeOnnxToHighGraph is permitted): %q", rel, i+1, rtrim)
+			}
+		}
+
+		if c := countProtectedToken(mline, "lowerVerifiedBinaryOp?"); c > 0 {
+			counts["lowerVerifiedBinaryOp?"] += c
+			okLine := !allStartInStr[i] && c == 1 && i > decodeStart && i < primaryStartAbs &&
+				(rtrim == canonBinaryDispatch || (isUnitDecode && rtrim == unitBinaryDispatch))
+			if !okLine || counts["lowerVerifiedBinaryOp?"] > 1 {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `lowerVerifiedBinaryOp?` (only the single canonical dispatch site in decodeOnnxToHighGraph is permitted): %q", rel, i+1, rtrim)
+			}
+		}
+
+		if c := countProtectedToken(mline, "lowerVerifiedUnaryOp?"); c > 0 {
+			return fmt.Errorf("%s:%d: unauthorized occurrence of `lowerVerifiedUnaryOp?` in Lower.lean (0 occurrences permitted; use `lowerVerifiedUnaryOpWithAttrs?`): %q", rel, i+1, rtrim)
+		}
+
+		if c := countProtectedToken(mline, "nodeNameOrOut"); c > 0 {
+			isDef := isTopCol0 && c == 1 && mnorm == canonNodeNameDefHdr
+			isCall := !allStartInStr[i] && c == 1 && i > decodeStart && i < primaryStartAbs && mtrim == canonNodeNameCall
+			if isDef {
+				counts["nodeNameOrOut.def"]++
+				if counts["nodeNameOrOut.def"] > 1 {
+					return fmt.Errorf("%s:%d: duplicate `nodeNameOrOut` definition", rel, i+1)
+				}
+			} else if isCall {
+				counts["nodeNameOrOut.call"]++
+				if counts["nodeNameOrOut.call"] > 1 {
+					return fmt.Errorf("%s:%d: duplicate `nodeNameOrOut` call site in decodeOnnxToHighGraph", rel, i+1)
+				}
+			} else {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `nodeNameOrOut` in Lower.lean: %q", rel, i+1, rtrim)
+			}
+		}
+
+		if c := countProtectedToken(mline, "decodeOnnxToHighGraph"); c > 0 {
+			isDef := isTopCol0 && c == 1 && i == decodeStart
+			isCall := !allStartInStr[i] && c == 1 && lowerStart >= 0 && i > lowerStart && i < lowerEnd && mtrim == canonDecodeCall
+			if isDef {
+				counts["decodeOnnxToHighGraph.def"]++
+			} else if isCall {
+				counts["decodeOnnxToHighGraph.call"]++
+				if counts["decodeOnnxToHighGraph.call"] > 1 {
+					return fmt.Errorf("%s:%d: duplicate `decodeOnnxToHighGraph` call site in `lowerOnnx`", rel, i+1)
+				}
+			} else {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `decodeOnnxToHighGraph` in Lower.lean: %q", rel, i+1, rtrim)
+			}
+		}
+
+		if c := countProtectedToken(mline, "lowerOnnx"); c > 0 {
+			isDef := isTopCol0 && c == 1 && i == lowerStart && (lowerOnnxHeaderFullRe.MatchString(mnorm) || lowerOnnxHeaderUnitRe.MatchString(mnorm))
+			isCall := !allStartInStr[i] && c == 1 && compileStart >= 0 && i > compileStart && i < compileEnd && mtrim == canonLowerOnnxCall
+			if isDef {
+				counts["lowerOnnx.def"]++
+			} else if isCall {
+				counts["lowerOnnx.call"]++
+				if counts["lowerOnnx.call"] > 1 {
+					return fmt.Errorf("%s:%d: duplicate `lowerOnnx` call site in `compileOnnx`", rel, i+1)
+				}
+			} else {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `lowerOnnx` in Lower.lean: %q", rel, i+1, rtrim)
+			}
+		}
+
+		if c := countProtectedToken(mline, "compileOnnx"); c > 0 {
+			isDef := isTopCol0 && c == 1 && i == compileStart && compileOnnxHeaderFullRe.MatchString(mnorm)
+			if isDef {
+				counts["compileOnnx.def"]++
+			} else {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `compileOnnx` in Lower.lean: %q", rel, i+1, rtrim)
+			}
+		}
+	}
+	return nil
+}
+
+// auditPreMatchNodeUses implements Layer A defense inside decodeOnnxToHighGraph:
+//  1. Validates the exact line-0 signature of `decodeOnnxToHighGraph` (blocking default-parameter
+//     aliasing like `(m : OnnxModel := model)`).
+//  2. Forbids `try` and `catch` anywhere inside `decodeOnnxToHighGraph` (blocking `try match ...
+//     catch e => ...` error-string side-channel dispatch).
+//  3. Across all of `decodeOnnxToHighGraph`, bans `.graph` outside `let g := model.graph`, bans
+//     `.nodes` outside the 3 exact `g.nodes` lines (and `st'.nodes` strictly inside legacy primary
+//     match arms), and restricts `model` and `g` to audited read-only header/loop/Dropout uses.
+//  4. Strictly BEFORE the primary `match nd.opType with` AND on ALL lines `i >= primaryCatchAll`:
+//     - restricts `nd` ONLY to `let nd := g.nodes[idx]!`, `let lbl := nodeNameOrOut nd idx`,
+//     `let cs ← extractConstantNode nd` (strictly inside `if nd.opType == "Constant" then`),
+//     and direct field/method accesses on `nd`;
+//     - restricts `ctx` ONLY to `let ctx := s!"node '{lbl}' ({nd.opType})"`, `{ctx}` inside
+//     anchored `throw s!"..."` or `.mapError fun e => s!"{ctx}: {e}"`, pre-loop helper parameter
+//     declarations `(ctx : String)`, and trailing `ctx` arg to `lookupRuntime` /
+//     `materializeFloatConst` / `getTy`;
+//     - restricts `lbl` ONLY to `let lbl := nodeNameOrOut nd idx`,
+//     `let ctx := s!"node '{lbl}' ({nd.opType})"`, and `name := lbl`.
+func auditPreMatchNodeUses(fnRaw, fnMask []string, fnStartInStr []bool, primaryStart, primaryCatchAll int, rel string) (int, error) {
+	if len(fnMask) == 0 {
+		return -1, fmt.Errorf("%s: empty decodeOnnxToHighGraph body", rel)
+	}
+	// P0-3: Validate exact decodeOnnxToHighGraph signature line 0 (reject parameter aliasing).
+	hdr0 := strings.Join(strings.Fields(fnMask[0]), " ")
+	isUnitDecode := decodeFnHeaderUnitRe.MatchString(hdr0)
+	if !decodeFnHeaderFullRe.MatchString(hdr0) && !isUnitDecode {
+		return -1, fmt.Errorf("%s: unexpected decodeOnnxToHighGraph header signature %q (extra parameters or aliases are forbidden)", rel, strings.TrimSpace(fnRaw[0]))
+	}
+
+	joinedMask := strings.Join(fnMask, "\n")
+	// P0-2: Forbid try/catch anywhere inside decodeOnnxToHighGraph.
+	if tryOrCatchWordRe.MatchString(joinedMask) {
+		for i, mline := range fnMask {
+			if tryOrCatchWordRe.MatchString(mline) {
+				return -1, fmt.Errorf("%s: forbidden `try`/`catch` inside decodeOnnxToHighGraph (line +%d): %q",
+					rel, i+1, strings.TrimSpace(fnRaw[i]))
+			}
+		}
+	}
+	if modelGraphNodesRe.MatchString(joinedMask) {
+		return -1, fmt.Errorf("%s: forbidden direct graph/node constructor or projection (`model.graph.nodes` / `OnnxGraph.nodes` / `OnnxModel.graph` / `.mk`) inside decodeOnnxToHighGraph", rel)
+	}
+	if modelOrGPosProjRe.MatchString(joinedMask) {
+		return -1, fmt.Errorf("%s: forbidden positional projection on `model`/`g` inside decodeOnnxToHighGraph", rel)
+	}
+	if modelOrGDestructRe.MatchString(joinedMask) {
+		return -1, fmt.Errorf("%s: forbidden destructuring of `model`/`g` inside decodeOnnxToHighGraph", rel)
+	}
+
+	letGCount := 0
+	forLoopLine := -1
+	ndBindLine := -1
+
+	for i, maskLine := range fnMask {
+		trimmed := strings.TrimSpace(maskLine)
+		if i > 0 && modelWordRe.MatchString(maskLine) {
+			if trimmed == "let g := model.graph" {
+				letGCount++
+				if letGCount > 1 {
+					return -1, fmt.Errorf("%s: duplicate `let g := model.graph` inside decodeOnnxToHighGraph (line +%d)", rel, i+1)
+				}
+			} else {
+				s := modelAllowedFieldRe.ReplaceAllString(maskLine, " _model_field_ ")
+				if modelWordRe.MatchString(s) {
+					return -1, fmt.Errorf("%s: unaudited use of `model` inside decodeOnnxToHighGraph (line +%d): %q",
+						rel, i+1, strings.TrimSpace(fnRaw[i]))
+				}
+			}
+		}
+
+		// P0-3: Ban any `.graph` projection outside `let g := model.graph`.
+		if dotGraphRe.MatchString(maskLine) && trimmed != "let g := model.graph" {
+			return -1, fmt.Errorf("%s: forbidden `.graph` projection inside decodeOnnxToHighGraph (line +%d): %q",
+				rel, i+1, strings.TrimSpace(fnRaw[i]))
+		}
+
+		isAllowedGNodesLine := false
+		if gNodesRe.MatchString(maskLine) {
+			switch trimmed {
+			case "for idx in [:g.nodes.size] do":
+				if i >= primaryStart {
+					return -1, fmt.Errorf("%s: `for idx in [:g.nodes.size] do` must precede primary `match nd.opType with` (line +%d)", rel, i+1)
+				}
+				if forLoopLine >= 0 {
+					return -1, fmt.Errorf("%s: duplicate `for idx in [:g.nodes.size] do` inside decodeOnnxToHighGraph (line +%d)", rel, i+1)
+				}
+				forLoopLine = i
+				isAllowedGNodesLine = true
+			case "let nd := g.nodes[idx]!":
+				if i >= primaryStart {
+					return -1, fmt.Errorf("%s: `let nd := g.nodes[idx]!` must precede primary `match nd.opType with` (line +%d)", rel, i+1)
+				}
+				if ndBindLine >= 0 {
+					return -1, fmt.Errorf("%s: duplicate `let nd := g.nodes[idx]!` inside decodeOnnxToHighGraph (line +%d)", rel, i+1)
+				}
+				ndBindLine = i
+				isAllowedGNodesLine = true
+			case "let consumedByNode := g.nodes.any fun dnd => dnd.inputs.contains maskName":
+				if i >= primaryStart {
+					return -1, fmt.Errorf("%s: `g.nodes.any` mask check must precede primary `match nd.opType with` (line +%d)", rel, i+1)
+				}
+				isAllowedGNodesLine = true
+			default:
+				return -1, fmt.Errorf("%s: unaudited use of `g.nodes` inside decodeOnnxToHighGraph (line +%d): %q",
+					rel, i+1, strings.TrimSpace(fnRaw[i]))
+			}
+		}
+
+		// P0-3: Ban any other `.nodes` projection outside the 3 exact `g.nodes` lines (and
+		// `st'.nodes` strictly inside explicit legacy arms of the primary match).
+		if dotNodesRe.MatchString(maskLine) && !isAllowedGNodesLine {
+			s := maskLine
+			if primaryStart >= 0 && i > primaryStart && (primaryCatchAll < 0 || i < primaryCatchAll) {
+				s = stPrimeNodesRe.ReplaceAllString(s, " _st_nodes_ ")
+			}
+			if dotNodesRe.MatchString(s) {
+				return -1, fmt.Errorf("%s: forbidden `.nodes` projection inside decodeOnnxToHighGraph (line +%d): %q",
+					rel, i+1, strings.TrimSpace(fnRaw[i]))
+			}
+		}
+
+		if gWordRe.MatchString(maskLine) && !isAllowedGNodesLine && trimmed != "let g := model.graph" {
+			s := gAllowedFieldRe.ReplaceAllString(maskLine, " _g_field_ ")
+			if gWordRe.MatchString(s) {
+				return -1, fmt.Errorf("%s: unaudited use of `g` inside decodeOnnxToHighGraph (line +%d): %q",
+					rel, i+1, strings.TrimSpace(fnRaw[i]))
+			}
+		}
+	}
+
+	loopStart := 0
+	if forLoopLine >= 0 {
+		loopStart = forLoopLine
+	}
+
+	ctxHelperForbiddenArgWords := map[string]bool{
+		"fun": true, "do": true, "if": true, "then": true, "else": true,
+		"match": true, "with": true, "let": true, "in": true, "by": true,
+		"where": true, "try": true, "catch": true, "return": true, "pure": true,
+		"have": true, "for": true, "ctx": true,
+	}
+	isAllowedCtxTrailingHelper := func(s string) bool {
+		m := ctxTrailingHelperRe.FindStringSubmatch(s)
+		if m == nil {
+			return false
+		}
+		for _, tok := range strings.Fields(m[1]) {
+			base := tok
+			if idx := strings.IndexByte(base, '['); idx >= 0 {
+				base = base[:idx]
+			}
+			if ctxHelperForbiddenArgWords[base] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Audit `ctx` and `lbl` across BOTH `[0, primaryStart)` and `[primaryCatchAll, len(fnMask))`,
+	// and audit `nd` across BOTH `[loopStart, primaryStart)` and `[primaryCatchAll, len(fnMask))`.
+	auditSideChannelsLine := func(i int, allowCtxParam bool) error {
+		trimmed := strings.TrimSpace(fnMask[i])
+		rawTrim := strings.TrimSpace(fnRaw[i])
+
+		// P0-1 + P0-4 + v10 P0-2: Strict `ctx` audit with atomic-operand `ctxTrailingHelperRe`
+		// and `ctxParamDeclRe` strictly restricted to the 3 canonical helper signature lines before `=>`.
+		if ctxWordRe.MatchString(fnMask[i]) {
+			if rawTrim != `let ctx := s!"node '{lbl}' ({nd.opType})"` {
+				s := stripAllowedThrowInterp(fnMask[i], "{ctx}")
+				s = ctxVerifiedMapErrorRe.ReplaceAllString(s, " _verified_map_err_ ")
+				if allowCtxParam {
+					if arrowIdx := indexOutsideStrings(s, "=>"); arrowIdx >= 0 {
+						s = ctxParamDeclRe.ReplaceAllString(s[:arrowIdx], " _ctx_param_ ") + s[arrowIdx:]
+					} else {
+						s = ctxParamDeclRe.ReplaceAllString(s, " _ctx_param_ ")
+					}
+				}
+				if isAllowedCtxTrailingHelper(s) {
+					idx := strings.LastIndex(s, "ctx")
+					if idx >= 0 {
+						s = s[:idx] + " _ctx_arg_ " + s[idx+3:]
+					}
+				}
+				if ctxWordRe.MatchString(s) {
+					return fmt.Errorf("%s: unaudited use of `ctx` outside legacy match arms in decodeOnnxToHighGraph (line +%d): %q — `ctx` may only be bound as diagnostic context, formatted in `throw s!\"...\"`/verified `.mapError`, or passed as trailing arg to `lookupRuntime`/`materializeFloatConst`/`getTy`",
+						rel, i+1, rawTrim)
+				}
+			}
+		}
+
+		// P0-4 + P0-5 + v10 P2-1: Strict `lbl` audit with anchored struct-field `lblNameFieldRe`
+		// immediately preceded (ignoring blank lines) by `nodes := nodes.push {`.
+		if lblWordRe.MatchString(fnMask[i]) {
+			prevNonEmpty := ""
+			for p := i - 1; p >= 0; p-- {
+				if t := strings.TrimSpace(fnMask[p]); t != "" {
+					prevNonEmpty = t
+					break
+				}
+			}
+			isPushedNodeName := lblNameFieldRe.MatchString(fnMask[i]) && prevNonEmpty == "nodes := nodes.push {"
+			if trimmed != "let lbl := nodeNameOrOut nd idx" &&
+				rawTrim != `let ctx := s!"node '{lbl}' ({nd.opType})"` &&
+				!isPushedNodeName {
+				return fmt.Errorf("%s: unaudited use of `lbl` outside legacy match arms in decodeOnnxToHighGraph (line +%d): %q — `lbl` may only be bound via `nodeNameOrOut nd idx`, formatted into `ctx`, or assigned as a `name := lbl` field inside `nodes := nodes.push {`",
+					rel, i+1, rawTrim)
+			}
+		}
+		return nil
+	}
+
+	inHelperSig := false
+	helperSigSeen := make(map[string]bool)
+	helperStartLines := make(map[string]int)
+	for i := 0; i < loopStart; i++ {
+		if !fnStartInStr[i] {
+			if m := ctxHelperSigStartRe.FindStringSubmatch(fnMask[i]); m != nil {
+				hName := m[1]
+				if helperSigSeen[hName] {
+					return -1, fmt.Errorf("%s: duplicate pre-loop helper `let %s` inside decodeOnnxToHighGraph (line +%d)", rel, hName, i+1)
+				}
+				helperSigSeen[hName] = true
+				helperStartLines[hName] = i
+				inHelperSig = true
+			}
+		}
+		allowCtxParam := inHelperSig
+		if err := auditSideChannelsLine(i, allowCtxParam); err != nil {
+			return -1, err
+		}
+		if inHelperSig && indexOutsideStrings(fnMask[i], "=>") >= 0 {
+			inHelperSig = false
+		}
+	}
+
+	// v11 P0-1: Pin the exact canonical normalized bodies of the 3 pre-loop helper definitions
+	// (`getTy`, `materializeFloatConst`, `lookupRuntime`) in `[0, loopStart)`, blocking
+	// parameter-rename (`(ctx : String)` -> `(c : String)`) or branch-injection bypasses.
+	canonicalPreLoopHelpers := []struct {
+		name string
+		body string
+	}{
+		{"getTy", canonicalGetTy},
+		{"materializeFloatConst", canonicalMaterializeFloatConst},
+		{"lookupRuntime", canonicalLookupRuntime},
+	}
+	for _, h := range canonicalPreLoopHelpers {
+		hStart, ok := helperStartLines[h.name]
+		if !ok {
+			if !isUnitDecode {
+				return -1, fmt.Errorf("%s: missing canonical pre-loop helper `let %s` in decodeOnnxToHighGraph", rel, h.name)
+			}
+			continue
+		}
+		hCol := leadingSpaces(fnMask[hStart])
+		hEnd := loopStart
+		for j := hStart + 1; j < loopStart; j++ {
+			if fnStartInStr[j] || strings.TrimSpace(fnMask[j]) == "" {
+				continue
+			}
+			if leadingSpaces(fnMask[j]) <= hCol {
+				hEnd = j
+				break
+			}
+		}
+		norm := strings.Join(strings.Fields(strings.Join(fnRaw[hStart:hEnd], "\n")), " ")
+		if norm != h.body {
+			return -1, fmt.Errorf("%s: pre-loop helper `%s` (line +%d) does not match pinned canonical definition (got %q)", rel, h.name, hStart+1, norm)
+		}
+	}
+
+	inConstantBranch := false
+	constIfCol := -1
+	for i := loopStart; i < primaryStart; i++ {
+		trimmed := strings.TrimSpace(fnMask[i])
+		rawTrim := strings.TrimSpace(fnRaw[i])
+		if trimmed != "" {
+			col := leadingSpaces(fnMask[i])
+			if inConstantBranch && col <= constIfCol {
+				inConstantBranch = false
+			}
+			if constBranchHeaderRe.MatchString(rawTrim) {
+				inConstantBranch = true
+				constIfCol = col
+			}
+		}
+		if err := auditSideChannelsLine(i, false); err != nil {
+			return -1, err
+		}
+		if !ndWordRe.MatchString(fnMask[i]) {
+			continue
+		}
+		if trimmed == "let nd := g.nodes[idx]!" || trimmed == "let lbl := nodeNameOrOut nd idx" {
+			continue
+		}
+		if trimmed == "let cs ← extractConstantNode nd" {
+			if !inConstantBranch {
+				return -1, fmt.Errorf("%s: `extractConstantNode nd` is only permitted inside `if nd.opType == \"Constant\" then` (line +%d)",
+					rel, i+1)
+			}
+			continue
+		}
+		s := ndDirectFieldRe.ReplaceAllString(fnMask[i], " _nd_field_ ")
+		if ndWordRe.MatchString(s) {
+			return -1, fmt.Errorf("%s: unaudited use of `nd` before primary `match nd.opType with` in decodeOnnxToHighGraph (line +%d): %q — passing `nd` to helpers or aliasing `nd` is forbidden",
+				rel, i+1, rawTrim)
+		}
+	}
+
+	// P0-2: Also audit ALL lines `i >= primaryCatchAll` (catch-all arm and post-match lines).
+	if primaryCatchAll >= 0 {
+		for i := primaryCatchAll; i < len(fnMask); i++ {
+			if err := auditSideChannelsLine(i, false); err != nil {
+				return -1, err
+			}
+			if ndWordRe.MatchString(fnMask[i]) {
+				s := ndDirectFieldRe.ReplaceAllString(fnMask[i], " _nd_field_ ")
+				if ndWordRe.MatchString(s) {
+					return -1, fmt.Errorf("%s: unaudited use of `nd` at/after primary catch-all arm in decodeOnnxToHighGraph (line +%d): %q",
+						rel, i+1, strings.TrimSpace(fnRaw[i]))
+				}
+			}
+		}
+	}
+	return forLoopLine, nil
+}
+
+// auditLowerOutsideDecode implements Layer B defense across all of Vane/Frontend/Lower.lean
+// outside decodeOnnxToHighGraph:
+//  1. Rejects constructor/struct destructuring (`OnnxNode.mk`, `OnnxGraph.mk`, `OnnxModel.mk`,
+//     `{ opType := ... }`, `⟨...⟩` in any decl mentioning `OnnxNode`/`OnnxGraph`/`OnnxModel`)
+//     and positional field projections across ALL binder forms (`(...)`, `{...}`, `[...]`,
+//     equation/lambda `.2`/`.4`/etc.).
+//  2. Enforces a strict allowlist on EVERY `\bopType\b` occurrence outside decodeOnnxToHighGraph
+//     (blocking aliasing `let tag := n.opType`, multi-line `n.opType\n == ...`, parenthesized
+//     `match (n.opType) with`, and any `opType` reference in `extractConstantNode`), while
+//     extracting every matched literal into `outsideOps` to check against `legacy-onnx-ops.txt`.
+//  3. Audits `lowerOnnx` / `compileOnnx` (and bans any other `OnnxModel`/`OnnxGraph` helper in
+//     `Lower.lean`) so `model` cannot be preprocessed before `decodeOnnxToHighGraph model opts`.
+func auditLowerOutsideDecode(allRaw, allMask []string, allStartInStr []bool, startLine, endLine int, rel string) ([]string, error) {
+	joinedAll := strings.Join(allMask, "\n")
+	if ndCtorDestructRe.MatchString(joinedAll) {
+		return nil, fmt.Errorf("%s: forbidden `OnnxNode.mk`/`OnnxGraph.mk`/`OnnxModel.mk` destructuring/construction in Lower.lean", rel)
+	}
+	if structOpTypeDestructRe.MatchString(joinedAll) {
+		return nil, fmt.Errorf("%s: forbidden `{ opType := ... }` destructuring in Lower.lean", rel)
+	}
+	if ndPositionalProjRe.MatchString(joinedAll) {
+		return nil, fmt.Errorf("%s: forbidden positional projection `nd.<digit>` in Lower.lean", rel)
+	}
+	if ndAnonDestructRe.MatchString(joinedAll) {
+		return nil, fmt.Errorf("%s: forbidden anonymous constructor destructuring `⟨...⟩ := nd` in Lower.lean", rel)
+	}
+	if ndMatchDestructRe.MatchString(joinedAll) {
+		return nil, fmt.Errorf("%s: forbidden `match nd with` destructuring in Lower.lean", rel)
+	}
+
+	// Track line range of `nodeNameOrOut` (the sole decl permitted to use `s!"{nd.opType.toLower}_{idx}"`).
+	nodeNameOrOutStart, nodeNameOrOutEnd := -1, -1
+
+	auditOnnxAstBlock := func(blockMask string, lineNum int) error {
+		if !onnxAstWordRe.MatchString(blockMask) {
+			return nil
+		}
+		if strings.Contains(blockMask, "⟨") {
+			return fmt.Errorf("%s:%d: forbidden anonymous constructor `⟨...⟩` in declaration mentioning OnnxNode/OnnxGraph/OnnxModel", rel, lineNum)
+		}
+		if anyPosProjGe2Re.MatchString(blockMask) {
+			return fmt.Errorf("%s:%d: forbidden positional field projection (`.2`+) in declaration mentioning OnnxNode/OnnxGraph/OnnxModel", rel, lineNum)
+		}
+		for _, m := range onnxBinderRe.FindAllStringSubmatch(blockMask, -1) {
+			for _, param := range strings.Fields(m[1]) {
+				q := regexp.QuoteMeta(param)
+				if regexp.MustCompile(`\b` + q + `\.\d+\b`).MatchString(blockMask) {
+					return fmt.Errorf("%s:%d: forbidden positional projection `%s.<digit>` on Onnx AST parameter", rel, lineNum, param)
+				}
+				if regexp.MustCompile(`\bmatch\s+` + q + `\s+with\b`).MatchString(blockMask) {
+					return fmt.Errorf("%s:%d: forbidden `match %s with` destructuring on Onnx AST parameter", rel, lineNum, param)
+				}
+			}
+		}
+		return nil
+	}
+
+	// Audit every top-level declaration AND non-declaration preamble region outside decodeOnnxToHighGraph.
+	for i := 0; i < len(allMask); {
+		if i >= startLine && i < endLine {
+			i = endLine
+			continue
+		}
+		if allStartInStr[i] || len(allMask[i]) == 0 || unicode.IsSpace(rune(allMask[i][0])) || !topLevelDeclRe.MatchString(allMask[i]) {
+			// P1-2: Audit non-decl / preamble lines outside decodeOnnxToHighGraph too.
+			preStart := i
+			for i < len(allMask) && !(i >= startLine && i < endLine) {
+				if !allStartInStr[i] && len(allMask[i]) > 0 && !unicode.IsSpace(rune(allMask[i][0])) && topLevelDeclRe.MatchString(allMask[i]) {
+					break
+				}
+				i++
+			}
+			preMask := strings.Join(allMask[preStart:i], "\n")
+			if err := auditOnnxAstBlock(preMask, preStart+1); err != nil {
+				return nil, err
+			}
+			if onnxModelOrGraphWordRe.MatchString(preMask) {
+				return nil, fmt.Errorf("%s:%d: forbidden preamble reference to `OnnxModel`/`OnnxGraph` outside `decodeOnnxToHighGraph`/`lowerOnnx`/`compileOnnx`", rel, preStart+1)
+			}
+			continue
+		}
+		declEnd := len(allMask)
+		for j := i + 1; j < len(allMask); j++ {
+			if allStartInStr[j] {
+				continue
+			}
+			if len(allMask[j]) > 0 && !unicode.IsSpace(rune(allMask[j][0])) && topLevelDeclRe.MatchString(allMask[j]) {
+				declEnd = j
+				break
+			}
+		}
+		declName := ""
+		if nm := topLevelDeclNameRe.FindStringSubmatch(allMask[i]); nm != nil {
+			declName = nm[1]
+		}
+		declMaskLines := allMask[i:declEnd]
+		declRawLines := allRaw[i:declEnd]
+		declMask := strings.Join(declMaskLines, "\n")
+
+		// P0-5: Pin exact normalized body of `nodeNameOrOut`.
+		if declName == "nodeNameOrOut" {
+			nodeNameOrOutStart, nodeNameOrOutEnd = i, declEnd
+			norm := strings.Join(strings.Fields(strings.Join(declRawLines, "\n")), " ")
+			if norm != canonicalNodeNameOrOut {
+				return nil, fmt.Errorf("%s:%d: `nodeNameOrOut` does not match pinned canonical definition (got %q)", rel, i+1, norm)
+			}
+		}
+		// P0-4: `extractConstantNode` must never touch `opType`.
+		if declName == "extractConstantNode" && rawOpTypeWordRe.MatchString(declMask) {
+			return nil, fmt.Errorf("%s:%d: `extractConstantNode` must not reference `opType`", rel, i+1)
+		}
+
+		// P0-5b + P1-2: Audit any declaration mentioning OnnxNode/OnnxGraph/OnnxModel.
+		if err := auditOnnxAstBlock(declMask, i+1); err != nil {
+			return nil, err
+		}
+
+		// P0-5d + P0-6: Only `lowerOnnx` and `compileOnnx` may accept/reference `OnnxModel`/`OnnxGraph`
+		// outside `decodeOnnxToHighGraph`, neither may use `try`/`catch`, and each must invoke its
+		// exact entry call on the very first non-empty line of its body.
+		if onnxModelOrGraphWordRe.MatchString(declMask) || declName == "lowerOnnx" || declName == "compileOnnx" {
+			switch declName {
+			case "lowerOnnx":
+				hdr := strings.Join(strings.Fields(declMaskLines[0]), " ")
+				if !lowerOnnxHeaderUnitRe.MatchString(hdr) {
+					if !lowerOnnxHeaderFullRe.MatchString(hdr) {
+						return nil, fmt.Errorf("%s:%d: unexpected `lowerOnnx` signature %q", rel, i+1, strings.TrimSpace(declRawLines[0]))
+					}
+					if tryOrCatchWordRe.MatchString(declMask) {
+						return nil, fmt.Errorf("%s:%d: forbidden `try`/`catch` inside `lowerOnnx`", rel, i+1)
+					}
+					firstBodyIdx := -1
+					for k := 1; k < len(declMaskLines); k++ {
+						if strings.TrimSpace(declMaskLines[k]) != "" {
+							firstBodyIdx = k
+							break
+						}
+					}
+					if firstBodyIdx < 0 || strings.TrimSpace(declMaskLines[firstBodyIdx]) != "let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts" {
+						return nil, fmt.Errorf("%s:%d: first statement of `lowerOnnx` must be `let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts`", rel, i+1)
+					}
+					for k := firstBodyIdx + 1; k < len(declMaskLines); k++ {
+						lineTrim := strings.TrimSpace(declMaskLines[k])
+						if lineTrim == "" {
+							continue
+						}
+						if lineTrim == "onnxNodeCount := model.graph.nodes.size" || lineTrim == "nodeCount := aneProg.graph.nodes.size" {
+							continue
+						}
+						s := modelGraphOutputsRe.ReplaceAllString(declMaskLines[k], " _model_outputs_ ")
+						s = aneProgGraphInputsRe.ReplaceAllString(s, " _ane_inputs_ ")
+						if modelWordRe.MatchString(s) {
+							return nil, fmt.Errorf("%s:%d: unaudited use of `model` in `lowerOnnx`: %q",
+								rel, i+k+1, strings.TrimSpace(declRawLines[k]))
+						}
+						if dotGraphRe.MatchString(s) || dotNodesRe.MatchString(s) {
+							return nil, fmt.Errorf("%s:%d: forbidden `.graph`/`.nodes` projection in `lowerOnnx`: %q",
+								rel, i+k+1, strings.TrimSpace(declRawLines[k]))
+						}
+					}
+				}
+			case "compileOnnx":
+				hdr := strings.Join(strings.Fields(declMaskLines[0]), " ")
+				if !compileOnnxHeaderFullRe.MatchString(hdr) {
+					return nil, fmt.Errorf("%s:%d: unexpected `compileOnnx` signature %q", rel, i+1, strings.TrimSpace(declRawLines[0]))
+				}
+				if tryOrCatchWordRe.MatchString(declMask) {
+					return nil, fmt.Errorf("%s:%d: forbidden `try`/`catch` inside `compileOnnx`", rel, i+1)
+				}
+				if dotGraphRe.MatchString(declMask) || dotNodesRe.MatchString(declMask) {
+					return nil, fmt.Errorf("%s:%d: forbidden `.graph`/`.nodes` projection inside `compileOnnx`", rel, i+1)
+				}
+				firstBodyIdx := -1
+				for k := 1; k < len(declMaskLines); k++ {
+					if strings.TrimSpace(declMaskLines[k]) != "" {
+						firstBodyIdx = k
+						break
+					}
+				}
+				if firstBodyIdx < 0 || strings.TrimSpace(declMaskLines[firstBodyIdx]) != "let lowered ← lowerOnnx model opts" {
+					return nil, fmt.Errorf("%s:%d: first statement of `compileOnnx` must be `let lowered ← lowerOnnx model opts`", rel, i+1)
+				}
+				for k := firstBodyIdx + 1; k < len(declMaskLines); k++ {
+					if modelWordRe.MatchString(declMaskLines[k]) {
+						return nil, fmt.Errorf("%s:%d: unaudited use of `model` in `compileOnnx`: %q",
+							rel, i+k+1, strings.TrimSpace(declRawLines[k]))
+					}
+				}
+			default:
+				return nil, fmt.Errorf("%s:%d: forbidden declaration `%s` referencing `OnnxModel`/`OnnxGraph` outside `decodeOnnxToHighGraph`/`lowerOnnx`/`compileOnnx`",
+					rel, i+1, declName)
+			}
+		}
+
+		i = declEnd
+	}
+
+	// P0-5a, P0-5c, P0-7: Extract all matched opTypes outside decodeOnnxToHighGraph AND enforce
+	// a strict allowlist on EVERY `\bopType\b` occurrence outside decodeOnnxToHighGraph!
+	outsideOpSet := make(map[string]bool)
+	auditOutsideRegion := func(regStart, regEnd int) error {
+		for i := regStart; i < regEnd; i++ {
+			mline := allMask[i]
+			rline := allRaw[i]
+			if !strings.Contains(mline, "opType") {
+				continue
+			}
+			if opTypeNeqRe.MatchString(mline) {
+				return fmt.Errorf("%s:%d: forbidden `!=` comparison on `opType` outside decodeOnnxToHighGraph: %q",
+					rel, i+1, strings.TrimSpace(rline))
+			}
+
+			s := mline
+			// 1. Inside `nodeNameOrOut`, allow exact `else s!"{nd.opType.toLower}_{idx}"`.
+			if i >= nodeNameOrOutStart && i < nodeNameOrOutEnd && strings.TrimSpace(rline) == `else s!"{nd.opType.toLower}_{idx}"` {
+				s = strings.ReplaceAll(s, "{nd.opType.toLower}", "{}")
+			}
+			// 2. Allow `{nd.opType}` strictly inside anchored `throw s!"..."`.
+			s = stripAllowedThrowInterp(s, "{nd.opType}")
+			// 3. Allow helper parameter declaration `(opType : String)`.
+			s = opTypeParamDeclRe.ReplaceAllString(s, " _optype_param_ ")
+			// 4. Allow direct pass-through `emitCompareIR opType`.
+			s = emitCompareOpTypeRe.ReplaceAllString(s, " _emit_cmp_ ")
+			// 5. Allow single-line plain-literal `(?:nd.)?opType == "<lit>"` (reversed too) and record `<lit>`.
+			stripOutsideCmp := func(re *regexp.Regexp, line string) string {
+				for _, loc := range re.FindAllStringSubmatchIndex(line, -1) {
+					if len(loc) < 4 || strings.Contains(line[loc[2]:loc[3]], "{") {
+						continue
+					}
+					if lit := sliceByRuneRange(rline, loc[2], loc[3], mline); lit != "" {
+						outsideOpSet[lit] = true
+					}
+				}
+				return re.ReplaceAllStringFunc(line, func(m string) string {
+					if strings.Contains(m, "{") {
+						return m
+					}
+					return " _cmp_ "
+				})
+			}
+			s = stripOutsideCmp(outsideOpTypeCmpFwdRe, s)
+			s = stripOutsideCmp(outsideOpTypeCmpRevRe, s)
+			// 6. Allow `match opType with` / `match nd.opType with` (no parens/aliases) and strictly validate all arms.
+			if loc := outsideMatchOpTypeRe.FindStringIndex(mline); loc != nil {
+				s = outsideMatchOpTypeRe.ReplaceAllString(s, " _match_ ")
+				matchCol := leadingSpaces(mline)
+				dummyBlk := matchBlock{lineIdx: i, matchCol: matchCol, armCol: -1, catchStart: -1}
+				restMask := strings.TrimSpace(mline[loc[1]:])
+				restRaw := strings.TrimSpace(sliceByRuneRange(rline, loc[1], len(mline), mline))
+				inPat := false
+				if restMask != "" {
+					rawParts, maskParts := splitTopLevelPipes(restRaw, restMask)
+					var err error
+					inPat, _, err = parseInlineMatchArms(rawParts, maskParts, 0, i, outsideOpSet, &dummyBlk, rel)
+					if err != nil {
+						return err
+					}
+				}
+				j := i + 1
+				for j < regEnd && !allStartInStr[j] && strings.TrimSpace(allMask[j]) == "" {
+					j++
+				}
+				if j < regEnd && !allStartInStr[j] && (strings.HasPrefix(strings.TrimSpace(allMask[j]), "|") || inPat) {
+					armCol := leadingSpaces(allMask[j])
+					if restMask == "" || inPat || armCol >= matchCol {
+						for ; j < regEnd; j++ {
+							if allStartInStr[j] {
+								continue
+							}
+							maskTrim := strings.TrimSpace(allMask[j])
+							if maskTrim == "" {
+								continue
+							}
+							rawTrim := strings.TrimSpace(allRaw[j])
+							col := leadingSpaces(allMask[j])
+							if !inPat && col < armCol {
+								break
+							}
+							startsPipe := strings.HasPrefix(maskTrim, "|") && !strings.HasPrefix(maskTrim, "|>") && !strings.HasPrefix(maskTrim, "||")
+							if col == armCol && startsPipe {
+								rawParts, maskParts := splitTopLevelPipes(rawTrim, maskTrim)
+								var err error
+								inPat, _, err = parseInlineMatchArms(rawParts, maskParts, 0, j, outsideOpSet, &dummyBlk, rel)
+								if err != nil {
+									return err
+								}
+							} else if inPat {
+								arrow := indexOutsideStrings(maskTrim, "=>")
+								if arrow >= 0 {
+									patRaw := sliceByRuneRange(rawTrim, 0, arrow, maskTrim)
+									patMask := maskTrim[:arrow]
+									qops, _, err := extractStrictPatternOps(patRaw, patMask, false, rel, j+1)
+									if err != nil {
+										return err
+									}
+									for _, op := range qops {
+										outsideOpSet[op] = true
+									}
+									inPat = false
+								} else {
+									qops, _, err := extractStrictPatternOps(rawTrim, maskTrim, false, rel, j+1)
+									if err != nil {
+										return err
+									}
+									for _, op := range qops {
+										outsideOpSet[op] = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if rawOpTypeWordRe.MatchString(s) {
+				return fmt.Errorf("%s:%d: unaudited use of `opType` outside decodeOnnxToHighGraph: %q",
+					rel, i+1, strings.TrimSpace(rline))
+			}
+		}
+		return nil
+	}
+
+	if err := auditOutsideRegion(0, startLine); err != nil {
+		return nil, err
+	}
+	if err := auditOutsideRegion(endLine, len(allMask)); err != nil {
+		return nil, err
+	}
+
+	ops := make([]string, 0, len(outsideOpSet))
+	for op := range outsideOpSet {
+		ops = append(ops, op)
+	}
+	sort.Strings(ops)
+	return ops, nil
+}
+
+// auditOtherVaneFiles implements Layer B repo-wide defense: verifies that NO `.lean` file under
+// `Vane/` outside the 6 explicitly allowed modules references `OnnxNode`, `OnnxGraph`, `OnnxModel`,
+// or `opType`.
+func auditOtherVaneFiles(root string) ([]string, error) {
+	vaneDir := filepath.Join(root, "Vane")
+	if _, err := os.Stat(vaneDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	allowedVane := map[string]bool{
+		"Vane/Frontend/Onnx.lean":         true,
+		"Vane/Frontend/OnnxSem.lean":      true,
+		"Vane/Frontend/VerifiedOp.lean":   true,
+		"Vane/Frontend/Lower.lean":        true,
+		"Vane/Spec/FrozenVerifiedOp.lean": true,
+		"Vane/Proofs/VerifiedOp.lean":     true,
+	}
+	var errs []string
+	err := filepath.WalkDir(vaneDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".lean") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		relPosix := filepath.ToSlash(rel)
+		if allowedVane[relPosix] {
+			return nil
+		}
+		src, err := readUTF8File(path, relPosix)
+		if err != nil {
+			return err
+		}
+		lexed, err := lexLeanDual(src, relPosix)
+		if err != nil {
+			return err
+		}
+		for i, mline := range lexed.maskLines {
+			if otherVaneForbiddenWordRe.MatchString(mline) {
+				errs = append(errs, fmt.Sprintf("%s:%d: forbidden reference to `OnnxNode`/`OnnxGraph`/`OnnxModel`/`opType` outside allowed Vane modules: %q",
+					relPosix, i+1, strings.TrimSpace(lexed.rawLines[i])))
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
+	}
+	return errs, nil
+}
+
+// auditOnnxAstFile implements P1-1 (v9 + v10) + P0-2 (v11): scans Vane/Frontend/Onnx.lean
+// (when present) to:
+//  1. Forbid guillemets (`«...»`).
+//  2. Ensure `\bopType\b` appears ONLY on the 2 canonical lines:
+//     - `opType : String := ""` (once, inside `structure OnnxNode`)
+//     - `nd := { nd with opType := s }` (once, inside `decodeNodeProto`'s `| 4 =>` arm).
+//  3. Forbid positional field projections (`<ident>.<digit>`), anonymous constructors (`⟨...⟩`),
+//     `OnnxNode.mk`/`OnnxGraph.mk`/`OnnxModel.mk`, `match` destructuring on `OnnxNode`/`nd`,
+//     and struct-pattern match arms in `Onnx.lean`.
+//  4. Pin the exact canonical normalized bodies of the entire protobuf node-decode pipeline
+//     (`nextTag`, `readProtoBytes`, `readProtoString`, `decodeGraphProto`, `decodeNodeProto`,
+//     `parseOnnx`, plus `readVarint` and `loadOnnx` when present) AND forbid any cross-line
+//     shadowing, unauthorized namespaces, `renaming`, `export`, local `where`, or extra
+//     declarations/occurrences of those pipeline symbols.
+func auditOnnxAstFile(root string) error {
+	onnxFullPath := filepath.Join(root, filepath.FromSlash(legacyOnnxPath))
+	if !isRegularFile(onnxFullPath) {
+		return nil
+	}
+	src, err := readUTF8File(onnxFullPath, legacyOnnxPath)
+	if err != nil {
+		return err
+	}
+	lexed, err := lexLeanDual(src, legacyOnnxPath)
+	if err != nil {
+		return err
+	}
+	if err := rejectGuillemets(lexed.maskLines, legacyOnnxPath); err != nil {
+		return err
+	}
+
+	var opTypeFieldLines []int
+	var opTypeAssignLines []int
+	for i, mline := range lexed.maskLines {
+		if !rawOpTypeWordRe.MatchString(mline) {
+			continue
+		}
+		rtrim := strings.TrimSpace(lexed.rawLines[i])
+		switch rtrim {
+		case `opType : String := ""`:
+			opTypeFieldLines = append(opTypeFieldLines, i)
+		case `nd := { nd with opType := s }`:
+			opTypeAssignLines = append(opTypeAssignLines, i)
+		default:
+			return fmt.Errorf("%s:%d: unaudited use of `opType` in Onnx.lean: %q (only `opType : String := \"\"` and `nd := { nd with opType := s }` are permitted)",
+				legacyOnnxPath, i+1, rtrim)
+		}
+	}
+
+	// v10 P1-1: Forbid OnnxNode positional projections and destructuring across Onnx.lean.
+	joinedMask := strings.Join(lexed.maskLines, "\n")
+	if ndCtorDestructRe.MatchString(joinedMask) {
+		return fmt.Errorf("%s: forbidden `OnnxNode.mk`/`OnnxGraph.mk`/`OnnxModel.mk` destructuring/construction in Onnx.lean", legacyOnnxPath)
+	}
+	if strings.Contains(joinedMask, "⟨") {
+		return fmt.Errorf("%s: forbidden anonymous constructor `⟨...⟩` in Onnx.lean", legacyOnnxPath)
+	}
+	if anyIdentPosProjRe.MatchString(joinedMask) || anyPosProjGe2Re.MatchString(joinedMask) {
+		for i, mline := range lexed.maskLines {
+			if anyIdentPosProjRe.MatchString(mline) || anyPosProjGe2Re.MatchString(mline) {
+				return fmt.Errorf("%s:%d: forbidden positional field projection in Onnx.lean: %q",
+					legacyOnnxPath, i+1, strings.TrimSpace(lexed.rawLines[i]))
+			}
+		}
+	}
+	if onnxStructPatArmRe.MatchString(joinedMask) {
+		return fmt.Errorf("%s: forbidden struct-pattern destructuring arm in Onnx.lean", legacyOnnxPath)
+	}
+	if regexp.MustCompile(`\bmatch\s*\(?\s*nd\s*\)?\s*with\b`).MatchString(joinedMask) {
+		return fmt.Errorf("%s: forbidden `match nd with` destructuring in Onnx.lean", legacyOnnxPath)
+	}
+	for _, m := range onnxBinderRe.FindAllStringSubmatch(joinedMask, -1) {
+		for _, param := range strings.Fields(m[1]) {
+			q := regexp.QuoteMeta(param)
+			if regexp.MustCompile(`\bmatch\s*\(?\s*` + q + `\s*\)?\s*with\b`).MatchString(joinedMask) {
+				return fmt.Errorf("%s: forbidden `match %s with` destructuring on Onnx AST parameter in Onnx.lean", legacyOnnxPath, param)
+			}
+		}
+	}
+
+	// v11 P0-2: Forbid unexpected namespaces, `renaming`, `export`, local `where`, and cross-line
+	// shadowing of the protobuf decode pipeline in Onnx.lean.
+	allowedOnnxNamespaces := map[string]bool{
+		"Vane.Frontend.Onnx": true,
+		"OnnxModel":          true,
+		"OnnxNode":           true,
+		"OnnxTensor":         true,
+	}
+	for _, m := range namespaceDeclRe.FindAllStringSubmatch(joinedMask, -1) {
+		if !allowedOnnxNamespaces[m[1]] {
+			return fmt.Errorf("%s: forbidden `namespace %s` declaration in Onnx.lean", legacyOnnxPath, m[1])
+		}
+	}
+	crossCode := collapseMaskWhitespace(lexed.maskLines, true)
+	crossWithQuotes := collapseMaskWhitespace(lexed.maskLines, false)
+	if renamingWordRe.MatchString(crossCode) {
+		return fmt.Errorf("%s: forbidden `renaming` directive in Onnx.lean", legacyOnnxPath)
+	}
+	if exportWordRe.MatchString(crossCode) {
+		return fmt.Errorf("%s: forbidden `export` directive in Onnx.lean", legacyOnnxPath)
+	}
+	for i, mline := range lexed.maskLines {
+		var segs []string
+		isTopCol0 := false
+		if lexed.startInStr[i] {
+			mr := []rune(mline)
+			if i < len(lexed.closeStrRune) && lexed.closeStrRune[i] >= 0 && lexed.closeStrRune[i] < len(mr) {
+				if pre := string(mr[:lexed.closeStrRune[i]]); strings.TrimSpace(pre) != "" {
+					segs = append(segs, pre)
+				}
+				if lexed.closeStrRune[i]+1 < len(mr) {
+					if post := string(mr[lexed.closeStrRune[i]+1:]); strings.TrimSpace(post) != "" {
+						segs = append(segs, post)
+					}
+				}
+			} else if strings.TrimSpace(mline) != "" {
+				segs = append(segs, mline)
+			}
+		} else if strings.TrimSpace(mline) != "" {
+			isTopCol0 = len(mline) > 0 && !unicode.IsSpace(rune(mline[0]))
+			segs = append(segs, mline)
+		}
+		for _, seg := range segs {
+			if whereWordRe.MatchString(seg) {
+				if lexed.startInStr[i] || !isTopCol0 || !allowedTypeWhereLineRe.MatchString(mline) {
+					return fmt.Errorf("%s:%d: forbidden `where` clause in Onnx.lean: %q", legacyOnnxPath, i+1, strings.TrimSpace(lexed.rawLines[i]))
+				}
+			}
+		}
+	}
+
+	onnxPipelineProtected := []string{
+		"readVarint",
+		"nextTag",
+		"readProtoBytes",
+		"readProtoString",
+		"decodeGraphProto",
+		"decodeNodeProto",
+		"parseOnnx",
+		"loadOnnx",
+		"wireVarint",
+		"wireFixed64",
+		"wireBytes",
+		"wireFixed32",
+		"maxProtoDepth",
+	}
+	onnxProtectedSet := make(map[string]bool, len(onnxPipelineProtected))
+	for _, n := range onnxPipelineProtected {
+		onnxProtectedSet[n] = true
+	}
+
+	// Collect all top-level col-0 declarations in Onnx.lean.
+	type declSpan struct {
+		start int
+		end   int
+	}
+	topDecls := make(map[string]declSpan)
+	topDeclCounts := make(map[string]int)
+	for i := 0; i < len(lexed.maskLines); i++ {
+		if lexed.startInStr[i] || len(lexed.maskLines[i]) == 0 || unicode.IsSpace(rune(lexed.maskLines[i][0])) || !topLevelDeclRe.MatchString(lexed.maskLines[i]) {
+			continue
+		}
+		nm := topLevelDeclNameRe.FindStringSubmatch(lexed.maskLines[i])
+		if nm == nil {
+			continue
+		}
+		declName := nm[1]
+		declEnd := len(lexed.maskLines)
+		for j := i + 1; j < len(lexed.maskLines); j++ {
+			if !lexed.startInStr[j] && len(lexed.maskLines[j]) > 0 && !unicode.IsSpace(rune(lexed.maskLines[j][0])) && topLevelDeclRe.MatchString(lexed.maskLines[j]) {
+				declEnd = j
+				break
+			}
+		}
+		topDeclCounts[declName]++
+		if onnxProtectedSet[declName] {
+			if topDeclCounts[declName] > 1 {
+				return fmt.Errorf("%s:%d: duplicate declaration of `%s` in Onnx.lean", legacyOnnxPath, i+1, declName)
+			}
+			topDecls[declName] = declSpan{start: i, end: declEnd}
+		}
+	}
+
+	// Cross-line shadowing checks across ALL of Onnx.lean for all protobuf pipeline symbols.
+	crossDeclCounts := make(map[string]int)
+	for _, m := range anyDeclHeadRe.FindAllStringSubmatch(crossCode, -1) {
+		fullName := m[1]
+		baseName := fullName
+		if dot := strings.LastIndex(fullName, "."); dot >= 0 {
+			baseName = fullName[dot+1:]
+		}
+		if onnxProtectedSet[baseName] {
+			if fullName != baseName {
+				return fmt.Errorf("%s: forbidden qualified declaration shadowing `%s` (%q) in Onnx.lean", legacyOnnxPath, baseName, fullName)
+			}
+			crossDeclCounts[baseName]++
+		}
+	}
+	for name, cnt := range crossDeclCounts {
+		if cnt != topDeclCounts[name] {
+			return fmt.Errorf("%s: forbidden cross-line or non-canonical declaration shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
+		}
+	}
+	for _, kwRe := range []*regexp.Regexp{letKeywordRe, haveKeywordRe} {
+		for _, loc := range kwRe.FindAllStringIndex(crossCode, -1) {
+			rest := crossCode[loc[1]:]
+			endIdx := len(rest)
+			for _, sep := range []string{":=", "←", ";", "|"} {
+				if idx := strings.Index(rest, sep); idx >= 0 && idx < endIdx {
+					endIdx = idx
+				}
+			}
+			lhs := rest[:endIdx]
+			for _, name := range onnxPipelineProtected {
+				if containsProtectedToken(lhs, name) {
+					return fmt.Errorf("%s: forbidden `let`/`have` binding shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
+				}
+			}
+		}
+	}
+	for _, loc := range funKeywordRe.FindAllStringIndex(crossCode, -1) {
+		rest := crossCode[loc[1]:]
+		endIdx := len(rest)
+		if idx := strings.Index(rest, "=>"); idx >= 0 {
+			endIdx = idx
+		}
+		params := rest[:endIdx]
+		for _, name := range onnxPipelineProtected {
+			if containsProtectedToken(params, name) {
+				return fmt.Errorf("%s: forbidden `fun` parameter shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
+			}
+		}
+	}
+	for _, m := range typedBinderRe.FindAllStringSubmatch(crossCode, -1) {
+		for _, tok := range strings.Fields(m[1]) {
+			if onnxProtectedSet[tok] {
+				return fmt.Errorf("%s: forbidden parameter binder shadowing `%s` in Onnx.lean", legacyOnnxPath, tok)
+			}
+		}
+	}
+	for _, loc := range forKeywordRe.FindAllStringIndex(crossCode, -1) {
+		rest := crossCode[loc[1]:]
+		inLoc := inKeywordRe.FindStringIndex(rest)
+		if inLoc == nil {
+			continue
+		}
+		binderSeg := rest[:inLoc[0]]
+		if strings.ContainsAny(binderSeg, ";") || strings.Contains(binderSeg, ":=") || strings.Contains(binderSeg, "←") {
+			continue
+		}
+		for _, name := range onnxPipelineProtected {
+			if containsProtectedToken(binderSeg, name) {
+				return fmt.Errorf("%s: forbidden `for` loop binder shadowing `%s` in Onnx.lean", legacyOnnxPath, name)
+			}
+		}
+	}
+	if err := checkCrossLineMatchArmShadowing(crossWithQuotes, onnxPipelineProtected, legacyOnnxPath); err != nil {
+		return err
+	}
+
+	// Pin the exact canonical normalized bodies of the 6 required protobuf decode pipeline
+	// functions (plus `readVarint` and `loadOnnx` when present).
+	pinnedPipeline := []struct {
+		name     string
+		body     string
+		required bool
+	}{
+		{"nextTag", canonicalOnnxNextTag, true},
+		{"readProtoBytes", canonicalOnnxReadProtoBytes, true},
+		{"readProtoString", canonicalOnnxReadProtoString, true},
+		{"decodeGraphProto", canonicalOnnxDecodeGraphProto, true},
+		{"decodeNodeProto", canonicalOnnxDecodeNodeProto, true},
+		{"parseOnnx", canonicalOnnxParseOnnx, true},
+		{"readVarint", canonicalOnnxReadVarint, false},
+		{"loadOnnx", canonicalOnnxLoadOnnx, false},
+	}
+	for _, fn := range pinnedPipeline {
+		sp, ok := topDecls[fn.name]
+		if !ok {
+			if fn.required {
+				return fmt.Errorf("%s: missing pinned protobuf decoder `def %s` in Onnx.lean", legacyOnnxPath, fn.name)
+			}
+			continue
+		}
+		norm := strings.Join(strings.Fields(strings.Join(lexed.rawLines[sp.start:sp.end], "\n")), " ")
+		if norm != fn.body {
+			return fmt.Errorf("%s:%d: `%s` in Onnx.lean does not match pinned canonical definition", legacyOnnxPath, sp.start+1, fn.name)
+		}
+	}
+
+	// Enforce strict occurrence allowlist for `decodeNodeProto`, `decodeGraphProto`, and `parseOnnx`
+	// across ALL of Onnx.lean (outside comments/strings).
+	graphSpan := topDecls["decodeGraphProto"]
+	nodeSpan := topDecls["decodeNodeProto"]
+	parseSpan := topDecls["parseOnnx"]
+	loadSpan, hasLoad := topDecls["loadOnnx"]
+	for i, mline := range lexed.maskLines {
+		rtrim := strings.TrimSpace(lexed.rawLines[i])
+		mtrim := strings.TrimSpace(mline)
+		if c := countProtectedToken(mline, "decodeNodeProto"); c > 0 {
+			isDef := !lexed.startInStr[i] && c == 1 && i == nodeSpan.start
+			isCall := !lexed.startInStr[i] && c == 1 && i > graphSpan.start && i < graphSpan.end && mtrim == "let nd ← decodeNodeProto sub d"
+			if !isDef && !isCall {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `decodeNodeProto` in Onnx.lean: %q", legacyOnnxPath, i+1, rtrim)
+			}
+		}
+		if c := countProtectedToken(mline, "decodeGraphProto"); c > 0 {
+			isDef := !lexed.startInStr[i] && c == 1 && i == graphSpan.start
+			isParseCall := !lexed.startInStr[i] && c == 1 && i > parseSpan.start && i < parseSpan.end && mtrim == "let g ← decodeGraphProto sub maxProtoDepth"
+			isAttrCall := !lexed.startInStr[i] && c == 1 && mtrim == "let _ ← decodeGraphProto sub d"
+			if !isDef && !isParseCall && !isAttrCall {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `decodeGraphProto` in Onnx.lean: %q", legacyOnnxPath, i+1, rtrim)
+			}
+		}
+		if c := countProtectedToken(mline, "parseOnnx"); c > 0 {
+			isDef := !lexed.startInStr[i] && c == 1 && i == parseSpan.start
+			isLoadCall := hasLoad && !lexed.startInStr[i] && c == 1 && i > loadSpan.start && i < loadSpan.end && mtrim == "return parseOnnx data"
+			if !isDef && !isLoadCall {
+				return fmt.Errorf("%s:%d: unauthorized occurrence of `parseOnnx` in Onnx.lean: %q", legacyOnnxPath, i+1, rtrim)
+			}
+		}
+	}
+
+	if len(opTypeFieldLines) != 1 {
+		return fmt.Errorf("%s: expected exactly 1 `opType : String := \"\"` field declaration in Onnx.lean, got %d", legacyOnnxPath, len(opTypeFieldLines))
+	}
+	if len(opTypeAssignLines) != 1 || opTypeAssignLines[0] <= nodeSpan.start || opTypeAssignLines[0] >= nodeSpan.end {
+		return fmt.Errorf("%s: `nd := { nd with opType := s }` must appear exactly once, strictly inside `decodeNodeProto` (got %d occurrence(s))",
+			legacyOnnxPath, len(opTypeAssignLines))
+	}
+	return nil
+}
+
+// extractLegacyLowerOps extracts:
+//   - lowerOps:   sorted, deduplicated ONNX opType strings dispatched directly in decodeOnnxToHighGraph
+//   - outsideOps: sorted, deduplicated ONNX opType strings matched in helper functions outside
+//     decodeOnnxToHighGraph in Vane/Frontend/Lower.lean
+//
+// while enforcing all fail-closed lexer, guillemet, shadowing, match-arm, region, Layer A pre-match
+// `nd`/`ctx`/`lbl`/`g.nodes`/`try-catch` audit, and Layer B whole-file `opType`/`OnnxNode` audit invariants.
+func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []string, err error) {
+	lexed, err := lexLeanDual(src, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := rejectGuillemets(lexed.maskLines, rel); err != nil {
+		return nil, nil, err
 	}
 	allRaw := lexed.rawLines
 	allMask := lexed.maskLines
@@ -813,13 +2663,13 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 		}
 		if decodeFnDefRe.MatchString(mline) {
 			if startLine >= 0 {
-				return nil, fmt.Errorf("%s: multiple `def decodeOnnxToHighGraph` declarations found", rel)
+				return nil, nil, fmt.Errorf("%s: multiple `def decodeOnnxToHighGraph` declarations found", rel)
 			}
 			startLine = i
 		}
 	}
 	if startLine < 0 {
-		return nil, fmt.Errorf("%s: missing `def decodeOnnxToHighGraph`", rel)
+		return nil, nil, fmt.Errorf("%s: missing `def decodeOnnxToHighGraph`", rel)
 	}
 	endLine := len(allMask)
 	for i := startLine + 1; i < len(allMask); i++ {
@@ -857,9 +2707,10 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 	}
 
 	type nestedMatch struct {
-		stmtCol   int
-		armCol    int
-		openDepth int
+		stmtCol         int
+		armCol          int
+		openDepth       int
+		allowStringArms bool
 	}
 	var blocks []matchBlock
 
@@ -879,7 +2730,11 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 			hadInlineArms = true
 			blk.armCol = matchCol
 			rawParts, maskParts := splitTopLevelPipes(restRaw, restMask)
-			inPat, patOps = parseInlineMatchArms(rawParts, maskParts, 0, i, opSet, &blk)
+			var err error
+			inPat, patOps, err = parseInlineMatchArms(rawParts, maskParts, 0, i, opSet, &blk, rel)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 
 		j := i + 1
@@ -888,7 +2743,7 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 		}
 		if !hadInlineArms {
 			if j >= len(fnMask) || fnStartInStr[j] || !strings.HasPrefix(strings.TrimSpace(fnMask[j]), "|") {
-				return nil, fmt.Errorf("%s: `match nd.opType with` at line +%d has no pattern arms", rel, i+1)
+				return nil, nil, fmt.Errorf("%s: `match nd.opType with` at line +%d has no pattern arms", rel, i+1)
 			}
 			blk.armCol = leadingSpaces(fnMask[j])
 		} else if j < len(fnMask) && !fnStartInStr[j] && (inPat || (strings.HasPrefix(strings.TrimSpace(fnMask[j]), "|") && leadingSpaces(fnMask[j]) >= matchCol)) {
@@ -912,12 +2767,12 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 			for len(nested) > 0 {
 				top := nested[len(nested)-1]
 				if top.armCol >= 0 {
-					if col < top.armCol || (col == top.stmtCol && !startsPipe) {
+					if col < top.armCol || (col <= top.armCol && !startsPipe) || (col <= top.stmtCol && !startsPipe) {
 						nested = nested[:len(nested)-1]
 						continue
 					}
 				} else {
-					if col < top.stmtCol || (col == top.stmtCol && !startsPipe) {
+					if col < top.stmtCol || (col <= top.stmtCol && !startsPipe) {
 						nested = nested[:len(nested)-1]
 						continue
 					}
@@ -930,6 +2785,22 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 			for len(nested) > 0 && depth < nested[len(nested)-1].openDepth {
 				nested = nested[:len(nested)-1]
 			}
+		}
+
+		pushNestedMatch := func(maskTrim, rawTrim string, lineCol, lineIdx, curDepth int) error {
+			if !openEndedMatchWithRe.MatchString(maskTrim) {
+				return fmt.Errorf("%s: non-canonical open-ended `match ... with` at line +%d is forbidden: %q", rel, lineIdx+1, rawTrim)
+			}
+			if lineCol <= armCol {
+				return fmt.Errorf("%s: nested `match ... with` at line +%d (col %d <= armCol %d) is forbidden: %q", rel, lineIdx+1, lineCol, armCol, rawTrim)
+			}
+			nested = append(nested, nestedMatch{
+				stmtCol:         lineCol,
+				armCol:          -1,
+				openDepth:       curDepth,
+				allowStringArms: allowedNestedStrMatchRe.MatchString(maskTrim),
+			})
+			return nil
 		}
 
 		isAllowedLetThrowLine := func(rawStr, maskStr string) bool {
@@ -951,15 +2822,16 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 						// P1-4: Reject ANY standalone `|` after closing multi-line string quote,
 						// even if `=>` is on a subsequent line!
 						if containsStandalonePipe(afterMask) {
-							return nil, fmt.Errorf("%s: standalone `|` after closing multi-line string quote at line +%d is forbidden: %q",
+							return nil, nil, fmt.Errorf("%s: standalone `|` after closing multi-line string quote at line +%d is forbidden: %q",
+								rel, j+1, strings.TrimSpace(fnRaw[j]))
+						}
+						if rawOpenEndedMatchWithRe.MatchString(afterMask) || ifThenMatchWithRe.MatchString(afterMask) {
+							return nil, nil, fmt.Errorf("%s: `match ... with` after closing multi-line string quote at line +%d is forbidden: %q",
 								rel, j+1, strings.TrimSpace(fnRaw[j]))
 						}
 						var minD int
 						delimDepth, minD, _ = scanDelimAndTopPipe(afterMask, delimDepth)
 						popNestedForDepth(minD)
-						if openEndedMatchWithRe.MatchString(afterMask) {
-							nested = append(nested, nestedMatch{stmtCol: fnCloseStrRune[j] + 1, armCol: -1, openDepth: delimDepth})
-						}
 					}
 				}
 				continue
@@ -985,17 +2857,26 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 				// col < armCol without ending the enclosing match. Do not break early, and reject
 				// any top-level `|` appearing after the closing delimiter on this line.
 				if hasTopPipe {
-					return nil, fmt.Errorf("%s: standalone `|` after closing delimiter at line +%d (col %d < armCol %d) is forbidden: %q",
+					return nil, nil, fmt.Errorf("%s: standalone `|` after closing delimiter at line +%d (col %d < armCol %d) is forbidden: %q",
+						rel, j+1, col, armCol, rawTrim)
+				}
+				if rawOpenEndedMatchWithRe.MatchString(maskTrim) || ifThenMatchWithRe.MatchString(maskTrim) {
+					return nil, nil, fmt.Errorf("%s: `match ... with` at under-indented line +%d (col %d < armCol %d) is forbidden: %q",
 						rel, j+1, col, armCol, rawTrim)
 				}
 				popNestedForDepth(minDepth)
 				if inCatchBody {
 					blk.catchBody = append(blk.catchBody, fnRaw[j])
-				} else if openEndedMatchWithRe.MatchString(maskTrim) {
-					nested = append(nested, nestedMatch{stmtCol: col, armCol: -1, openDepth: delimDepth})
 				}
 				continue
 			}
+
+			// v11 P0-3a: Forbid `if ... then ... match ... with` anywhere inside primary match.
+			if ifThenMatchWithRe.MatchString(maskTrim) {
+				return nil, nil, fmt.Errorf("%s: forbidden `if ... then ... match ... with` inside primary match at line +%d: %q",
+					rel, j+1, rawTrim)
+			}
+
 			startsPipe := strings.HasPrefix(maskTrim, "|") && !strings.HasPrefix(maskTrim, "|>") && !strings.HasPrefix(maskTrim, "||")
 			if !inPat {
 				popNestedForCol(col, startsPipe)
@@ -1007,19 +2888,42 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 				isPrimaryArmLine = true
 			} else if !inPat && col > armCol && startsPipe {
 				if len(nested) > 0 {
-					topOpenDepth := nested[len(nested)-1].openDepth
+					top := nested[len(nested)-1]
+					topOpenDepth := top.openDepth
 					// P1-2 (v5): Catch closing a parenthesized nested match followed by a top-level `|`
 					// even when the line re-opens a delimiter (`| false => pure ()) | "SneakyOp" => (`).
 					if (minDepth < topOpenDepth || topOpenDepth > 0) && hasTopPipe {
-						return nil, fmt.Errorf("%s: standalone `|` after closing delimiter on nested arm line +%d is forbidden: %q",
+						return nil, nil, fmt.Errorf("%s: standalone `|` after closing delimiter on nested arm line +%d is forbidden: %q",
+							rel, j+1, rawTrim)
+					}
+					// v11 P0-3d: Forbid `else` at enclosing depth on any nested `|` arm line so a nested
+					// arm cannot close an inner match and open an `else do` block.
+					if hasWordAtDepth(fnMask[j], prevDepth, topOpenDepth, elseWordRe) {
+						return nil, nil, fmt.Errorf("%s: forbidden `else` on nested match arm line +%d: %q",
+							rel, j+1, rawTrim)
+					}
+					afterPipe := strings.TrimSpace(maskTrim[1:])
+					isLetThrow := strings.HasPrefix(afterPipe, "throw ") && indexOutsideStrings(maskTrim, "=>") < 0
+					if top.armCol >= 0 && col > top.armCol {
+						if isLetThrow {
+							popNestedForDepth(minDepth)
+							continue
+						}
+						return nil, nil, fmt.Errorf("%s: over-indented `|` arm at line +%d (col %d > nested armCol %d) outside any nested `match ... with`: %q",
+							rel, j+1, col, top.armCol, rawTrim)
+					}
+					// v11 P0-3e: Reject string-literal `|` arms inside unaudited nested matches.
+					if !isLetThrow && nestedStringPatRe.MatchString(maskTrim) && !top.allowStringArms {
+						return nil, nil, fmt.Errorf("%s: string-literal `|` arm inside unaudited nested match at line +%d is forbidden: %q",
 							rel, j+1, rawTrim)
 					}
 					if nested[len(nested)-1].armCol < 0 {
 						nested[len(nested)-1].armCol = col
 					}
 					popNestedForDepth(minDepth)
-					if openEndedMatchWithRe.MatchString(maskTrim) {
-						nested = append(nested, nestedMatch{stmtCol: col, armCol: -1, openDepth: delimDepth})
+					if rawOpenEndedMatchWithRe.MatchString(maskTrim) {
+						return nil, nil, fmt.Errorf("%s: open-ended `match ... with` on nested arm line +%d is forbidden: %q",
+							rel, j+1, rawTrim)
 					}
 					continue
 				}
@@ -1028,7 +2932,7 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 					popNestedForDepth(minDepth)
 					continue
 				}
-				return nil, fmt.Errorf("%s: misaligned or over-indented `|` arm at line +%d (col %d > armCol %d) outside any nested `match ... with`: %q",
+				return nil, nil, fmt.Errorf("%s: misaligned or over-indented `|` arm at line +%d (col %d > armCol %d) outside any nested `match ... with`: %q",
 					rel, j+1, col, armCol, rawTrim)
 			}
 
@@ -1046,7 +2950,11 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 				arrow := indexOutsideStrings(maskTrim, "=>")
 				if arrow >= 0 {
 					patRaw := sliceByRuneRange(rawTrim, 0, arrow, maskTrim)
-					qops := extractQuotedOps(patRaw)
+					patMask := maskTrim[:arrow]
+					qops, isCatch, err := extractStrictPatternOps(patRaw, patMask, patOps == 0, rel, j+1)
+					if err != nil {
+						return nil, nil, err
+					}
 					for _, op := range qops {
 						opSet[op] = true
 						patOps++
@@ -1054,7 +2962,7 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 					afterArrowMask := strings.TrimSpace(maskTrim[arrow+2:])
 					afterArrowRaw := strings.TrimSpace(sliceByRuneRange(rawTrim, arrow+2, len(maskTrim), maskTrim))
 					inPat = false
-					if patOps == 0 {
+					if isCatch {
 						blk.hasCatch = true
 						blk.catchStart = j
 						inCatchBody = true
@@ -1062,53 +2970,35 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 							blk.catchBody = append(blk.catchBody, afterArrowRaw)
 						}
 					} else {
-						// P1-1 (v4): ALWAYS split on top-level `|` FIRST before checking
-						// `openEndedMatchWithRe`, so an inline sibling arm ending with an
-						// open-ended `match ... with` cannot bypass sibling arm extraction!
+						// v11 P0-3a: On a primary arm header line, FORBID `match ... with` on the
+						// same line after `=>` (eliminating `| "Conv" => if false then match () with`
+						// and all primary-arm-line nested-stack desyncs).
+						if anyMatchWithRe.MatchString(afterArrowMask) {
+							return nil, nil, fmt.Errorf("%s: `match ... with` on primary arm header line +%d after `=>` is forbidden: %q",
+								rel, j+1, rawTrim)
+						}
 						rawParts, maskParts := splitTopLevelPipes(afterArrowRaw, afterArrowMask)
 						if len(maskParts) > 1 {
-							if hasTopLevelMatchWith(maskParts[0]) {
-								return nil, fmt.Errorf("%s: unparenthesized inline `match ... with` on primary arm line +%d is forbidden: %q",
-									rel, j+1, rawTrim)
+							openP, openOps, err := parseInlineMatchArms(rawParts, maskParts, 1, j, opSet, &blk, rel)
+							if err != nil {
+								return nil, nil, err
 							}
-							openP, openOps := parseInlineMatchArms(rawParts, maskParts, 1, j, opSet, &blk)
 							if openP {
 								inPat = true
 								patOps = openOps
 							} else {
-								for k := 1; k < len(maskParts)-1; k++ {
-									segMask := strings.TrimSpace(maskParts[k])
-									if segArrow := indexOutsideStrings(segMask, "=>"); segArrow >= 0 {
-										if hasTopLevelMatchWith(strings.TrimSpace(segMask[segArrow+2:])) {
-											return nil, fmt.Errorf("%s: unparenthesized inline `match ... with` on primary arm line +%d is forbidden: %q",
-												rel, j+1, rawTrim)
-										}
-									}
-								}
-								lastMask := strings.TrimSpace(maskParts[len(maskParts)-1])
-								if lastArrow := indexOutsideStrings(lastMask, "=>"); lastArrow >= 0 {
-									lastBodyMask := strings.TrimSpace(lastMask[lastArrow+2:])
-									popNestedForDepth(minDepth)
-									if openEndedMatchWithRe.MatchString(lastBodyMask) {
-										nested = append(nested, nestedMatch{stmtCol: col, armCol: -1, openDepth: delimDepth})
-									} else if hasTopLevelMatchWith(lastBodyMask) {
-										return nil, fmt.Errorf("%s: unparenthesized inline `match ... with` on primary arm line +%d is forbidden: %q",
-											rel, j+1, rawTrim)
-									}
-								}
+								popNestedForDepth(minDepth)
 							}
 						} else {
 							popNestedForDepth(minDepth)
-							if openEndedMatchWithRe.MatchString(afterArrowMask) {
-								nested = append(nested, nestedMatch{stmtCol: col, armCol: -1, openDepth: delimDepth})
-							} else if hasTopLevelMatchWith(afterArrowMask) {
-								return nil, fmt.Errorf("%s: unparenthesized inline `match ... with` on primary arm line +%d is forbidden: %q",
-									rel, j+1, rawTrim)
-							}
 						}
 					}
 				} else {
-					for _, op := range extractQuotedOps(rawTrim) {
+					qops, _, err := extractStrictPatternOps(rawTrim, maskTrim, false, rel, j+1)
+					if err != nil {
+						return nil, nil, err
+					}
+					for _, op := range qops {
 						opSet[op] = true
 						patOps++
 					}
@@ -1123,21 +3013,23 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 			// P1-1 (v5): Ordinary body line (`!inPat && !startsPipe && !inCatchBody && col >= armCol`).
 			// Reject any top-level standalone `|` UNLESS it is an audited `let ... | throw ...` line.
 			if hasTopPipe && !isAllowedLetThrowLine(rawTrim, maskTrim) {
-				return nil, fmt.Errorf("%s: standalone `|` on body line +%d is forbidden: %q",
+				return nil, nil, fmt.Errorf("%s: standalone `|` on body line +%d is forbidden: %q",
 					rel, j+1, rawTrim)
 			}
 			popNestedForDepth(minDepth)
-			if openEndedMatchWithRe.MatchString(maskTrim) {
-				// P1-2: Only push open-ended `match ... with` lines onto `nested` (never completed inline matches!),
-				// and record `openDepth` so closing its enclosing `(...)` pops it immediately.
-				nested = append(nested, nestedMatch{stmtCol: col, armCol: -1, openDepth: delimDepth})
+			if rawOpenEndedMatchWithRe.MatchString(maskTrim) {
+				// v11 P0-3b/c: Only clean canonical open-ended `match ... with` lines strictly
+				// indented past `armCol` may push onto `nested`; all others fail closed.
+				if err := pushNestedMatch(maskTrim, rawTrim, col, j, delimDepth); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		blocks = append(blocks, blk)
 	}
 
 	if len(blocks) == 0 {
-		return nil, fmt.Errorf("%s: no `match nd.opType with` dispatch found in decodeOnnxToHighGraph", rel)
+		return nil, nil, fmt.Errorf("%s: no `match nd.opType with` dispatch found in decodeOnnxToHighGraph", rel)
 	}
 
 	primary := blocks[0]
@@ -1147,10 +3039,10 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 		}
 	}
 	if !primary.hasCatch {
-		return nil, fmt.Errorf("%s: primary `match nd.opType with` is missing a fail-closed catch-all arm", rel)
+		return nil, nil, fmt.Errorf("%s: primary `match nd.opType with` is missing a fail-closed catch-all arm", rel)
 	}
 	if err := validateCatchAllBody(primary.catchBody, rel); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	validMatchLines := map[int]bool{primary.lineIdx: true}
@@ -1159,25 +3051,51 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 			continue
 		}
 		if !(b.lineIdx > primary.lineIdx && b.lineIdx < primary.catchStart) {
-			return nil, fmt.Errorf("%s: secondary `match nd.opType with` at line +%d is outside explicit legacy arms of primary match (lines +%d..+%d)",
+			return nil, nil, fmt.Errorf("%s: secondary `match nd.opType with` at line +%d is outside explicit legacy arms of primary match (lines +%d..+%d)",
 				rel, b.lineIdx+1, primary.lineIdx+1, primary.catchStart+1)
 		}
 		validMatchLines[b.lineIdx] = true
 	}
 
 	if err := auditOpTypeUses(fnRaw, fnMask, primary.lineIdx, primary.catchStart, validMatchLines, rel); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	// Layer A: Strict pre-match & post-catch-all `nd` / `ctx` / `lbl` / `g.nodes` / `g` / `model` / `try-catch` audit inside decodeOnnxToHighGraph.
+	forLoopLine, err := auditPreMatchNodeUses(fnRaw, fnMask, fnStartInStr, primary.lineIdx, primary.catchStart, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// P0-1 + P0-3 + P0-6: Shadowing ban across all of Lower.lean (including post-quote and cross-line binders).
+	forLoopAbs := -1
+	if forLoopLine >= 0 {
+		forLoopAbs = startLine + forLoopLine
+	}
+	if err := auditLowerShadowing(allRaw, allMask, allStartInStr, allCloseStrRune, startLine, endLine, forLoopAbs, rel); err != nil {
+		return nil, nil, err
+	}
+
+	// Layer B: Whole-file `Lower.lean` audit outside decodeOnnxToHighGraph (opType + OnnxNode destructuring).
+	outsideOps, err = auditLowerOutsideDecode(allRaw, allMask, allStartInStr, startLine, endLine, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// v10 P0-1: Strict occurrence allowlist across ALL of Lower.lean for verified lowering & entry-point symbols.
+	if err := auditProtectedSymbolOccurrences(allRaw, allMask, allStartInStr, startLine, startLine+primary.lineIdx, rel); err != nil {
+		return nil, nil, err
 	}
 
 	if len(opSet) == 0 {
-		return nil, fmt.Errorf("%s: zero legacy ONNX opTypes extracted from decodeOnnxToHighGraph", rel)
+		return nil, nil, fmt.Errorf("%s: zero legacy ONNX opTypes extracted from decodeOnnxToHighGraph", rel)
 	}
 	ops := make([]string, 0, len(opSet))
 	for op := range opSet {
 		ops = append(ops, op)
 	}
 	sort.Strings(ops)
-	return ops, nil
+	return ops, outsideOps, nil
 }
 
 // extractVerifiedOps extracts the sorted, deduplicated list of ONNX opType strings
@@ -1186,6 +3104,9 @@ func extractLegacyLowerOps(src, rel string) ([]string, error) {
 func extractVerifiedOps(src, rel string) ([]string, error) {
 	lexed, err := lexLeanDual(src, rel)
 	if err != nil {
+		return nil, err
+	}
+	if err := rejectGuillemets(lexed.maskLines, rel); err != nil {
 		return nil, err
 	}
 	rawLines := lexed.rawLines
@@ -1362,62 +3283,57 @@ func extractTopLevelTheoremSigs(src, rel string) (map[string]string, error) {
 func checkRegistryTheoremSig(name, sig string) bool {
 	switch name {
 	case "verifiedOnnxOps_all_sound":
-		if sigAllSoundFrozenRe.MatchString(sig) {
-			return true
-		}
-		if m := sigAllSoundExplicitRe.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[2]
-		}
-		return false
+		return sigAllSoundFrozenRe.MatchString(sig)
 	case "verifiedOnnxOps_complete_unary":
-		if sigCompleteUnaryFrozen.MatchString(sig) {
-			return true
-		}
-		if m := sigCompleteUnaryBind.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[3] && m[1] == m[5] && m[2] == m[4]
-		}
-		if m := sigCompleteUnaryForall.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[3] && m[1] == m[5] && m[2] == m[4]
-		}
-		return false
+		return sigCompleteUnaryFrozen.MatchString(sig)
 	case "verifiedOnnxOps_complete_binary":
-		if sigCompleteBinFrozen.MatchString(sig) {
-			return true
-		}
-		if m := sigCompleteBinBind.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[3] && m[1] == m[5] && m[2] == m[4]
-		}
-		if m := sigCompleteBinForall.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[3] && m[1] == m[5] && m[2] == m[4]
-		}
-		return false
+		return sigCompleteBinFrozen.MatchString(sig)
 	case "verifiedOnnxOps_nodup":
-		return sigNodupFrozenRe.MatchString(sig) || sigNodupExplicitRe.MatchString(sig)
+		return sigNodupFrozenRe.MatchString(sig)
 	case "verifiedOnnxOps_unary_binary_disjoint":
-		if sigDisjointFrozenRe.MatchString(sig) {
-			return true
-		}
-		if m := sigDisjointBindersRe.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[2] && m[1] == m[3]
-		}
-		if m := sigDisjointForallRe.FindStringSubmatch(sig); m != nil {
-			return m[1] == m[2] && m[1] == m[3]
-		}
-		return false
+		return sigDisjointFrozenRe.MatchString(sig)
 	default:
 		return false
 	}
 }
 
 // checkVerifiedProofs structurally verifies that Vane/Proofs/VerifiedOp.lean declares:
-//  1. A top-level `theorem verifiedOpProof_<Op> : VerifiedOpProof "<Op>"` for EVERY op in verifiedOps;
-//  2. All 5 registry-wide soundness/completeness/nodup/disjointness theorems with exact anchored signatures.
+//  1. No local `Vane.Spec` namespace or declaration shadowing (`namespace Vane.Spec`, `def Vane.Spec.*`, etc.);
+//  2. A top-level `theorem verifiedOpProof_<Op> : VerifiedOpProof "<Op>"` for EVERY op in verifiedOps;
+//  3. All 5 registry-wide soundness/completeness/nodup/disjointness theorems with exact anchored
+//     `: Vane.Spec.S_verifiedOnnxOps_*` signatures.
 func checkVerifiedProofs(src, rel string, verifiedOps []string) ([]string, error) {
+	lexed, err := lexLeanDual(src, rel)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectGuillemets(lexed.maskLines, rel); err != nil {
+		return nil, err
+	}
+	var errs []string
+	// P2-1: Cross-line namespace & spec-shadowing defense in Vane/Proofs/VerifiedOp.lean.
+	// Forbid any namespace other than `Vane.Proofs` (closing nested `namespace Vane` / `namespace Spec`),
+	// and forbid any declaration naming `S_verifiedOnnxOps_`, `VerifiedOpProof`, or `Vane.Spec.*`.
+	joinedMask := strings.Join(lexed.maskLines, "\n")
+	for _, m := range namespaceDeclRe.FindAllStringSubmatch(joinedMask, -1) {
+		if m[1] != "Vane.Proofs" {
+			errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` declaration in proofs file (only `namespace Vane.Proofs` is permitted)", rel, m[1]))
+		}
+	}
+	for _, m := range proofsForbiddenDeclRe.FindAllString(joinedMask, -1) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden spec-shadowing declaration in proofs file: %q", rel, m))
+	}
+	if renamingWordRe.MatchString(joinedMask) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden `renaming` directive in proofs file", rel))
+	}
+	if exportWordRe.MatchString(joinedMask) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden `export` directive in proofs file", rel))
+	}
+
 	sigs, err := extractTopLevelTheoremSigs(src, rel)
 	if err != nil {
 		return nil, err
 	}
-	var errs []string
 
 	requiredRegistryTheorems := []string{
 		"verifiedOnnxOps_all_sound",
@@ -1475,7 +3391,7 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	lowerOps, err := extractLegacyLowerOps(lowerSrc, legacyLowerPath)
+	lowerOps, outsideOps, err := extractLegacyLowerOps(lowerSrc, legacyLowerPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
 		return 1
@@ -1512,6 +3428,29 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 				op, legacyLowerPath, legacyAllowlistPath, legacyVerifiedOpPath, legacyProofsPath))
 		}
 	}
+
+	// Invariant 1b (Layer B): Every ONNX opType matched outside decodeOnnxToHighGraph in Lower.lean
+	// must also belong to legacy-onnx-ops.txt (blocks helper-function op dispatch bypass).
+	for _, op := range outsideOps {
+		if !allowSet[op] {
+			errs = append(errs, fmt.Sprintf("unverified ONNX op %q matched outside decodeOnnxToHighGraph in %s is not in %s",
+				op, legacyLowerPath, legacyAllowlistPath))
+		}
+	}
+
+	// P1-1: Audit Vane/Frontend/Onnx.lean (guillemets + exact opType sites).
+	if err := auditOnnxAstFile(root); err != nil {
+		fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+		return 1
+	}
+
+	// Invariant 1c (Layer B): No other .lean file under Vane/ may reference OnnxNode/OnnxGraph/OnnxModel/opType.
+	otherVaneErrs, err := auditOtherVaneFiles(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+		return 1
+	}
+	errs = append(errs, otherVaneErrs...)
 
 	// Invariant 2: legacy-onnx-ops.txt must be disjoint from verifiedOnnxOps.
 	for _, op := range allowOps {

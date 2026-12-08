@@ -153,6 +153,56 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
     lowerOnnx m {}
   ) "expected 2 inputs")
 
+  -- 6. Swish `alpha` attribute validation (unit + end-to-end decodeOnnxToHighGraph).
+  tasks := tasks.push (fun () => checkOk "verified-op: Swish omitted alpha and alpha=1.0 succeed" (do
+    let rDefault ← lowerVerifiedUnaryOpWithAttrs? "Swish" #[]
+    if rDefault != some (.lut (.lut .silu)) then
+      throw "expected Swish with omitted alpha to lower to .lut (.lut .silu)"
+    let rOne ← lowerVerifiedUnaryOpWithAttrs? "Swish" #[{ name := "alpha", attrType := 1, f := 1.0 }]
+    if rOne != some (.lut (.lut .silu)) then
+      throw "expected Swish with alpha=1.0 to lower to .lut (.lut .silu)"
+    let gb := pbGraph "swish_alpha_one"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+      #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrFloat "alpha" 1.0]]
+    let m ← parseOnnx (pbWrapModel 17 gb)
+    let (hg, _, _) ← decodeOnnxToHighGraph m {}
+    if hg.nodes.size != 1 || hg.nodes[0]!.op != .core (.lut (.lut .silu)) then
+      throw "expected decodeOnnxToHighGraph Swish(alpha=1.0) to emit 1 silu node"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "verified-op neg: Swish alpha=2.0 rejected by lowerVerifiedUnaryOpWithAttrs?" (do
+    lowerVerifiedUnaryOpWithAttrs? "Swish" #[{ name := "alpha", attrType := 1, f := 2.0 }]
+  ) "alpha=1.0")
+
+  tasks := tasks.push (fun () => checkErr "verified-op neg: Swish alpha=0.5 rejected by lowerVerifiedUnaryOpWithAttrs?" (do
+    lowerVerifiedUnaryOpWithAttrs? "Swish" #[{ name := "alpha", attrType := 1, f := 0.5 }]
+  ) "alpha=1.0")
+
+  tasks := tasks.push (fun () => checkErr "verified-op neg: Swish alpha=NaN rejected by lowerVerifiedUnaryOpWithAttrs?" (do
+    lowerVerifiedUnaryOpWithAttrs? "Swish" #[{ name := "alpha", attrType := 1, f := 0.0 / 0.0 }]
+  ) "alpha=1.0")
+
+  tasks := tasks.push (fun () => checkErr "verified-op neg: Swish non-float alpha rejected by lowerVerifiedUnaryOpWithAttrs?" (do
+    lowerVerifiedUnaryOpWithAttrs? "Swish" #[{ name := "alpha", attrType := 2, i := 1 }]
+  ) "alpha=1.0")
+
+  tasks := tasks.push (fun () => checkErr "verified-op neg: e2e decodeOnnxToHighGraph rejects Swish alpha=2.0" (do
+    let gb := pbGraph "swish_bad_alpha"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+      #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrFloat "alpha" 2.0]]
+    let m ← parseOnnx (pbWrapModel 17 gb)
+    decodeOnnxToHighGraph m {}
+  ) "alpha=1.0")
+
+  tasks := tasks.push (fun () => checkErr "verified-op neg: e2e decodeOnnxToHighGraph rejects Swish int alpha=1" (do
+    let gb := pbGraph "swish_int_alpha"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+      #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrInt "alpha" 1]]
+    let m ← parseOnnx (pbWrapModel 17 gb)
+    decodeOnnxToHighGraph m {}
+  ) "alpha=1.0")
+
   runTasks parallel tasks
 
 end VerifiedOpTests

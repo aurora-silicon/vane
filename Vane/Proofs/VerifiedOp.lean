@@ -368,10 +368,9 @@ theorem lowerBinaryScalarOp_coreFp16Sem_eq (bop : OnnxScalarBinaryOp)
 
 /-- Whenever `lowerVerifiedUnaryOp? opType = some cop`, evaluating `cop` under `coreFp16Sem`
     produces the exact result of `evalOnnxUnaryFp16 opType` on every input tensor `x`. -/
-theorem lowerVerifiedUnaryOp_coreFp16Sem_sound (opType : String) (cop : CoreOp)
-    (x : TensorVal UInt16) (outTy : TensorType)
-    (h : lowerVerifiedUnaryOp? opType = some cop) :
-    coreFp16Sem.evalOp cop [x] [outTy] = (evalOnnxUnaryFp16 opType x outTy).map (fun r => [r]) := by
+theorem lowerVerifiedUnaryOp_coreFp16Sem_sound :
+    Vane.Spec.S_lowerVerifiedUnaryOp_coreFp16Sem_sound := by
+  intro opType cop x outTy h
   unfold lowerVerifiedUnaryOp? at h
   simp only [Option.map_eq_some_iff] at h
   rcases h with ⟨uop, hParse, rfl⟩
@@ -379,14 +378,34 @@ theorem lowerVerifiedUnaryOp_coreFp16Sem_sound (opType : String) (cop : CoreOp)
   rw [hParse]
   exact lowerUnaryScalarOp_coreFp16Sem_eq uop x outTy
 
+/-- Whenever `lowerVerifiedUnaryOpWithAttrs? opType attrs = .ok (some cop)`, `lowerVerifiedUnaryOp?`
+    returns `some cop` and evaluating `cop` under `coreFp16Sem` produces the exact result of
+    `evalOnnxUnaryFp16 opType` on every input tensor `x`. -/
+theorem lowerVerifiedUnaryOpWithAttrs?_sound :
+    Vane.Spec.S_lowerVerifiedUnaryOpWithAttrs_coreFp16Sem_sound := by
+  intro opType attrs cop x outTy h
+  unfold lowerVerifiedUnaryOpWithAttrs? at h
+  cases hLow : lowerVerifiedUnaryOp? opType with
+  | none =>
+    rw [hLow] at h
+    cases h
+  | some cop' =>
+    rw [hLow] at h
+    cases hChk : checkVerifiedUnaryAttrs opType attrs with
+    | error e =>
+      rw [hChk] at h
+      cases h
+    | ok u =>
+      rw [hChk] at h
+      cases h
+      exact ⟨rfl, lowerVerifiedUnaryOp_coreFp16Sem_sound opType cop x outTy hLow⟩
+
 /-- Whenever `lowerVerifiedBinaryOp? opType = some bop`, evaluating `CoreOp.elemBinary bop` under
     `coreFp16Sem` produces the exact result of `evalOnnxBinaryFp16 opType` on every broadcast-
     compatible input pair `(x, z)`. -/
-theorem lowerVerifiedBinaryOp_coreFp16Sem_sound (opType : String) (bop : ElemBinaryOp)
-    (x z : TensorVal UInt16) (outTy : TensorType)
-    (h : lowerVerifiedBinaryOp? opType = some bop) :
-    coreFp16Sem.evalOp (.elemBinary bop) [x, z] [outTy] =
-      (evalOnnxBinaryFp16 opType x z outTy).map (fun r => [r]) := by
+theorem lowerVerifiedBinaryOp_coreFp16Sem_sound :
+    Vane.Spec.S_lowerVerifiedBinaryOp_coreFp16Sem_sound := by
+  intro opType bop x z outTy h
   unfold lowerVerifiedBinaryOp? at h
   simp only [Option.map_eq_some_iff] at h
   rcases h with ⟨sOp, hParse, rfl⟩
@@ -529,8 +548,8 @@ theorem evalOnnxScalarBinaryFp16_pe_isSome (bop : OnnxScalarBinaryOp)
 /-- Complete Wave 1 unary scalar non-vacuity: every `OnnxScalarUnaryOp` evaluates to `some _`
     whenever the compiled `.generalLut` tables satisfy `GeneralLutOpsReady` (unconditionally for
     `abs`, `neg`, `relu`, `sign`). -/
-theorem evalOnnxScalarUnaryFp16_isSome (hLut : GeneralLutOpsReady) (uop : OnnxScalarUnaryOp) :
-    (evalOnnxScalarUnaryFp16? uop).isSome = true := by
+theorem evalOnnxScalarUnaryFp16_isSome : Vane.Spec.S_evalOnnxScalarUnaryFp16_isSome := by
+  intro hLut uop
   rcases hLut with ⟨hLog2, hExp, hSig, hTanh, hErf, hSqrt, hSilu, hInv⟩
   cases uop with
   | abs | neg | relu | sign => rfl
@@ -585,8 +604,8 @@ theorem evalOnnxScalarUnaryFp16_isSome (hLut : GeneralLutOpsReady) (uop : OnnxSc
 
 /-- Complete Wave 1 binary scalar non-vacuity: every `OnnxScalarBinaryOp` evaluates to `some _`
     whenever `GeneralLutOpsReady` holds (unconditionally for `add`, `sub`, `mul`, `max`, `min`). -/
-theorem evalOnnxScalarBinaryFp16_isSome (hLut : GeneralLutOpsReady) (bop : OnnxScalarBinaryOp) :
-    (evalOnnxScalarBinaryFp16? bop).isSome = true := by
+theorem evalOnnxScalarBinaryFp16_isSome : Vane.Spec.S_evalOnnxScalarBinaryFp16_isSome := by
+  intro hLut bop
   rcases hLut with ⟨_, _, _, _, _, _, _, hInv⟩
   cases bop with
   | add | sub | mul | max | min => rfl
@@ -595,6 +614,12 @@ theorem evalOnnxScalarBinaryFp16_isSome (hLut : GeneralLutOpsReady) (bop : OnnxS
     cases h : extractNeActOp? (.lut .inverse) with
     | none => rw [h] at hInv; cases hInv
     | some _ => rfl
+
+/-- Unconditional (no `GeneralLutOpsReady` assumption) tensor-level non-vacuity for all 9
+    zero-`Float` verified ops (`Relu`, `Abs`, `Neg`, `Sign`, `Add`, `Sub`, `Mul`, `Max`, `Min`)
+    on concrete `TensorVal UInt16` inputs. -/
+theorem evalOnnxTensor_nonvacuous : Vane.Spec.S_evalOnnxTensor_nonvacuous :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- ============================================================================
 -- 4. Per-Op Soundness Witnesses
@@ -668,8 +693,7 @@ theorem verifiedBinaryRules_sound :
 
 /-- EVERY op listed in `verifiedOnnxOps` has a verified lowering AND a kernel-checked bit-exact
     FP16 soundness proof. -/
-theorem verifiedOnnxOps_all_sound :
-    ∀ opType ∈ verifiedOnnxOps.toList, VerifiedOpProof opType := by
+theorem verifiedOnnxOps_all_sound : Vane.Spec.S_verifiedOnnxOps_all_sound := by
   intro opType hmem
   simp only [verifiedOnnxOps, List.mem_cons, List.not_mem_nil, or_false] at hmem
   rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
@@ -696,34 +720,34 @@ theorem verifiedOnnxOps_all_sound :
   · exact verifiedOpProof_Tanh
 
 /-- Every ONNX opType accepted by `lowerVerifiedUnaryOp?` is listed in `verifiedOnnxOps`. -/
-theorem verifiedOnnxOps_complete_unary (opType : String) (cop : CoreOp)
-    (h : lowerVerifiedUnaryOp? opType = some cop) :
-    opType ∈ verifiedOnnxOps.toList := by
+theorem verifiedOnnxOps_complete_unary : Vane.Spec.S_verifiedOnnxOps_complete_unary := by
+  intro opType cop h
   unfold lowerVerifiedUnaryOp? parseOnnxUnaryOp? at h
   split at h <;> simp_all [verifiedOnnxOps]
 
 /-- Every ONNX opType accepted by `lowerVerifiedBinaryOp?` is listed in `verifiedOnnxOps`. -/
-theorem verifiedOnnxOps_complete_binary (opType : String) (bop : ElemBinaryOp)
-    (h : lowerVerifiedBinaryOp? opType = some bop) :
-    opType ∈ verifiedOnnxOps.toList := by
+theorem verifiedOnnxOps_complete_binary : Vane.Spec.S_verifiedOnnxOps_complete_binary := by
+  intro opType bop h
   unfold lowerVerifiedBinaryOp? parseOnnxBinaryOp? at h
   split at h <;> simp_all [verifiedOnnxOps]
 
 /-- `verifiedOnnxOps` contains no duplicate opType names. -/
-theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := by
+theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := by
+  unfold S_verifiedOnnxOps_nodup
   decide
 
 /-- The unary and binary verified lowering registries are strictly disjoint. -/
-theorem verifiedOnnxOps_unary_binary_disjoint (opType : String) :
-    ¬ ((lowerVerifiedUnaryOp? opType).isSome ∧ (lowerVerifiedBinaryOp? opType).isSome) := by
-  intro ⟨hu, hb⟩
+theorem verifiedOnnxOps_unary_binary_disjoint :
+    Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := by
+  intro opType ⟨hu, hb⟩
   unfold lowerVerifiedUnaryOp? parseOnnxUnaryOp? at hu
   split at hu
   all_goals first | exact absurd hb (by decide) | cases hu
 
-/-- Bundle witnessing all 9 frozen specifications in `Vane.Spec.FrozenVerifiedOp`. -/
+/-- Bundle witnessing all 11 frozen specifications in `Vane.Spec.FrozenVerifiedOp`. -/
 theorem verifiedOp_frozen_bundle :
     S_lowerVerifiedUnaryOp_coreFp16Sem_sound ∧
+    S_lowerVerifiedUnaryOpWithAttrs_coreFp16Sem_sound ∧
     S_lowerVerifiedBinaryOp_coreFp16Sem_sound ∧
     S_verifiedOnnxOps_all_sound ∧
     S_verifiedOnnxOps_complete_unary ∧
@@ -731,8 +755,10 @@ theorem verifiedOp_frozen_bundle :
     S_verifiedOnnxOps_nodup ∧
     S_verifiedOnnxOps_unary_binary_disjoint ∧
     S_evalOnnxScalarUnaryFp16_isSome ∧
-    S_evalOnnxScalarBinaryFp16_isSome :=
+    S_evalOnnxScalarBinaryFp16_isSome ∧
+    S_evalOnnxTensor_nonvacuous :=
   ⟨lowerVerifiedUnaryOp_coreFp16Sem_sound,
+   lowerVerifiedUnaryOpWithAttrs?_sound,
    lowerVerifiedBinaryOp_coreFp16Sem_sound,
    verifiedOnnxOps_all_sound,
    verifiedOnnxOps_complete_unary,
@@ -740,6 +766,7 @@ theorem verifiedOp_frozen_bundle :
    verifiedOnnxOps_nodup,
    verifiedOnnxOps_unary_binary_disjoint,
    evalOnnxScalarUnaryFp16_isSome,
-   evalOnnxScalarBinaryFp16_isSome⟩
+   evalOnnxScalarBinaryFp16_isSome,
+   evalOnnxTensor_nonvacuous⟩
 
 end Vane.Proofs
