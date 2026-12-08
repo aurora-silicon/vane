@@ -8,9 +8,9 @@ public import Vane.Proofs.BackendDag.View
 public import Vane.Proofs.BackendDag.Matmul
 public import Vane.Spec.FrozenBackendDag
 public import Vane.Backend.ValidateNeAct
-import all Vane.Backend.SyncAndEmit
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.CompileGate
 import Vane.Proofs.ProofHelpers
 
 public section
@@ -3342,90 +3342,8 @@ theorem compileAneProgram_finalize_elim
     {aneIn aneOut : AneProgram} {stripMode : StripMode} {allowW : Bool} {cm : CompiledMachineProgram}
     (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm)) :
     ∃ a c, finalizeAneCompile aneIn a c = .ok (aneOut, cm) := by
-  unfold compileAneProgram at h
-  refine ebind h fun aneSplit _ h => ?_
-  have hTail : ∀ {r : Except String Vane.Machine.MachineProgram},
-      (do let mp ← r; let cm' ← syncAndEmit mp; finalizeAneCompile aneIn aneSplit cm') = .ok (aneOut, cm) →
-      ∃ a c, finalizeAneCompile aneIn a c = .ok (aneOut, cm) := fun ht =>
-    ebind2 ht fun _ _ _ _ hf => ⟨_, _, hf⟩
-  cases stripMode with
-  | off => exact hTail h
-  | fixed hOut => exact ebind3 h fun _ _ _ _ _ _ hf => ⟨_, _, hf⟩
-  | auto =>
-    dsimp only at h
-    cases hUn : Vane.Backend.MemoryPlan.planMemory aneSplit
-    rotate_left
-    rename_i mp; rw [hUn] at h; dsimp only at h
-    cases hScr : (mp.scratchBytes == 0)
-    rotate_left
-    · simp only [hScr, ↓reduceIte] at h; exact ebind h fun _ _ hf => ⟨_, _, hf⟩
-    rw [hUn] at h; dsimp only at h
-    rotate_left
-    simp only [hScr, Bool.false_eq_true, ↓reduceIte] at h
-    all_goals
-      cases hElig : Vane.Backend.Cascade.checkHStripEligible aneSplit with
-      | ok tup =>
-        rcases tup with ⟨hFull, _, radii, maxTasks⟩; rw [hElig] at h; dsimp only at h
-        by_cases hMax : maxTasks / aneSplit.graph.nodes.size > 1
-        · simp only [hMax, ↓reduceIte] at h
-          cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
-          | none => rw [hStart] at h; exact hTail h
-          | some startH =>
-            rw [hStart] at h; dsimp only at h; refine ebind h fun r _ hR => ?_
-            cases hRes : r.2 with
-            | none => rw [hRes] at hR; exact hTail hR
-            | some res =>
-              rw [hRes] at hR; dsimp only at hR
-              cases hFin : finalizeAneCompile aneIn res.1 res.2 with
-              | ok final => rw [hFin] at hR; cases hR; exact ⟨_, _, hFin⟩
-              | error _ => rw [hFin] at hR; exact hTail hR
-        · simp only [hMax, ↓reduceIte] at h; exact hTail h
-      | error _ =>
-        rw [hElig] at h; dsimp only at h
-        cases allowW with
-        | false => exact hTail h
-        | true =>
-          cases hW : Vane.Backend.Cascade.cascadePass aneSplit { stripMode := .auto, allowSequenceWStrip := true } with
-          | error _ => rw [hW] at h; exact hTail h
-          | ok wCasc =>
-            rw [hW] at h; dsimp only at h
-            by_cases hSc : wCasc.stripCount > 1
-            · simp only [hSc, ↓reduceIte] at h
-              cases hMp : Vane.Backend.MemoryPlan.planMemory wCasc with | error _ => rw [hMp] at h; exact hTail h | ok mp =>
-              rw [hMp] at h; dsimp only at h
-              cases hCm : syncAndEmit mp with | error _ => rw [hCm] at h; exact hTail h | ok cm' =>
-              rw [hCm] at h; dsimp only at h
-              cases hFin : finalizeAneCompile aneIn wCasc cm' with
-              | ok final => rw [hFin] at h; cases h; exact ⟨_, _, hFin⟩
-              | error _ => rw [hFin] at h; exact hTail h
-            · simp only [hSc, ↓reduceIte] at h; exact hTail h
-
-private theorem finalizeAneCompile_multi_dag_sound {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
-    validateMultiDagHwx aneIn cm.hwx cm.info true = .ok () := by
-  unfold finalizeAneCompile at h; refine ebind3 (except_ite_bind2_ok h) fun _ _ _ _ _ _ h1 => ?_; clear h
-  cases h1c : (a.stripCount == 1) with
-  | true => simp only [h1c, ↓reduceIte] at h1; exact ebind h1 fun _ hVal hPure => by cases hPure; exact hVal
-  | false =>
-    simp only [h1c, Bool.false_eq_true, ↓reduceIte] at h1
-    by_cases hGt : c.verifySummary.total > aneIn.graph.nodes.size
-    · by_cases h2 : a.stripAxis = 2 ∧ a.stripCount > 1
-      · simp only [h2.1, beq_self_eq_true, decide_eq_true h2.2, decide_eq_true hGt, Bool.and_self, ↓reduceIte] at h1
-        exact ebind h1 fun _ _ hPure => by cases hPure; exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
-      · have h2f : (a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) = false := by
-          cases hB : (a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) with
-          | false => rfl
-          | true => simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hB; exact absurd hB.1 h2
-        rw [h2f] at h1; simp only [Bool.false_eq_true, ↓reduceIte] at h1
-        by_cases h3 : a.stripAxis = 3 ∧ a.stripCount > 1
-        · simp only [h3.1, beq_self_eq_true, decide_eq_true h3.2, decide_eq_true hGt, Bool.and_self, ↓reduceIte] at h1
-          exact ebind h1 fun _ _ hPure => by cases hPure; exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
-        · have h3f : (a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) = false := by
-            cases hB : (a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) with
-            | false => rfl
-            | true => simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hB; exact absurd hB.1 h3
-          rw [h3f] at h1; simp only [Bool.false_eq_true, ↓reduceIte] at h1; exact ebind h1 fun _ hE _ => by cases hE
-    · simp only [decide_eq_false hGt, Bool.and_false, Bool.false_eq_true, ↓reduceIte] at h1; exact ebind h1 fun _ hE _ => by cases hE
+  obtain ⟨a, _, c, _, hFin⟩ := CompileGate.compileAneProgram_elim h
+  exact ⟨a, c, hFin⟩
 
 /-- Every unstripped `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
     (`cm.verifySummary.total = aneIn.graph.nodes.size`) has passed `validateMultiDagHwx ... true`. -/
@@ -3435,8 +3353,12 @@ theorem compileAneProgram_multi_dag_validated
     (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
     (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
     validateMultiDagHwx aneIn cm.hwx cm.info true = .ok () := by
-  rcases compileAneProgram_finalize_elim h with ⟨_, _, hFin⟩
-  exact finalizeAneCompile_multi_dag_sound hFin htot
+  obtain ⟨_, _, _, _, hFin⟩ := CompileGate.compileAneProgram_elim h
+  rcases (CompileGate.finalizeAneCompile_elim hFin).2.2.2.2.2.2 with
+    ⟨_, hVal⟩ | ⟨_, _, hGt, _⟩ | ⟨_, _, hGt, _⟩
+  · exact hVal
+  · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
+  · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
 
 /-- End-to-end soundness of C2's `compileAneProgram` for multi-task PE + NE Act DAGs. -/
 theorem backend_dag_sound : Vane.Spec.S_c2_dag := by

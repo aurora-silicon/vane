@@ -1,8 +1,8 @@
 module
 
 public import Vane.Spec.FrozenStripE2E
-import all Vane.Backend.SyncAndEmit
 import all Vane.Backend.ValidateDag
+import Vane.Proofs.CompileGate
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.StripHelpers
@@ -96,10 +96,6 @@ private theorem ebind_ite_prop_err {β : Type} {P Q : Prop} [Decidable Q] {e : S
   by_cases hq : Q
   · rw [ite_eq_left hq] at h; cases h
   · rw [ite_eq_right hq] at h; exact cont hq h
-private theorem ebind_ite_pure {α β : Type} {P : Prop} {c : Bool} {m : Except String α} {fb : Except String β} {x r : β}
-    (h : (if c = true then m >>= fun _ => pure x else fb) = .ok r)
-    (hT : c = true → (∃ a, m = .ok a) → x = r → P) (hF : c = false → fb = .ok r → P) : P := by
-  cases c with | true => exact ebind h fun a ha hp => hT rfl ⟨a, ha⟩ (Except.ok.inj hp) | false => exact hF rfl h
 private theorem mod16_of_two_mul_mod8 {x : Nat} (h : x % 8 = 0) : (2 * x) % 16 = 0 := by
   have hdm := Nat.div_add_mod x 8; rw [h, Nat.add_zero] at hdm; rw [← hdm, ← Nat.mul_assoc, Nat.mul_comm 16]; exact Nat.mul_mod_left _ 16
 private theorem int_sub_toNat_lt {a b n : Nat} (h0 : 0 ≤ (a : Int) - (b : Int)) (hLt : (a : Int) - (b : Int) < (n : Int)) :
@@ -1825,35 +1821,6 @@ theorem validateScratchDepDistFresh_sound
            simp only [show (DramAccessPort.src2Dma == DramAccessPort.src2Dma) = true from rfl,
              ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at h2; exact h2.2⟩
 
-private theorem finalizeAneCompile_strict_sound
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) :
-    validateDonationsHwx aneIn cm = .ok () ∧
-    validateScratchDepDistFresh cm.hwx cm.info = .ok () ∧
-    validateNeMatmulKeepLive cm.hwx cm.info = .ok () ∧
-    ((aneOut.stripCount = 1 ∧ validateMultiDagHwx aneIn cm.hwx cm.info true = .ok ()) ∨
-     (aneOut.stripAxis = 2 ∧ aneOut.stripCount > 1 ∧
-        validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ()) ∨
-     (aneOut.stripAxis = 3 ∧ aneOut.stripCount > 1 ∧
-        validateWStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ())) := by
-  unfold finalizeAneCompile at h
-  have hTail := except_ite_bind2_ok h; clear h
-  apply ebind2 hTail; clear hTail; intro ⟨⟩ ⟨⟩ hDon hDepFresh hTail
-  apply ebind hTail; clear hTail; intro ⟨⟩ hKeepLive hTail
-  apply ebind_ite_pure hTail; clear hTail
-  · rintro h1 ⟨⟨⟩, hVal⟩ hEq; cases hEq; exact ⟨hDon, hDepFresh, hKeepLive, Or.inl ⟨beq_iff_eq.mp h1, hVal⟩⟩
-  · intro _ hTail
-    apply ebind_ite_pure hTail; clear hTail
-    · rintro h2 ⟨⟨⟩, hVal⟩ hEq; cases hEq
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h2
-      exact ⟨hDon, hDepFresh, hKeepLive, Or.inr (Or.inl ⟨h2.1.1, h2.1.2, hVal⟩)⟩
-    · intro _ hTail
-      apply ebind_ite_pure hTail; clear hTail
-      · rintro h3 ⟨⟨⟩, hVal⟩ hEq; cases hEq
-        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h3
-        exact ⟨hDon, hDepFresh, hKeepLive, Or.inr (Or.inr ⟨h3.1.1, h3.1.2, hVal⟩)⟩
-      · intro _ hTail; exact ebind hTail fun _ hE _ => by cases hE
-
 /-- Fail-closed gate: every `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
     has passed `validateDonationsHwx`, `validateScratchDepDistFresh`, `validateNeMatmulKeepLive`,
     AND one of the three strict multi-output validators (`validateMultiDagHwx`,
@@ -1870,8 +1837,13 @@ theorem compileAneProgram_strict_validated
         validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ()) ∨
      (aneOut.stripAxis = 3 ∧ aneOut.stripCount > 1 ∧
         validateWStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ())) := by
-  rcases compileAneProgram_finalize_elim h with ⟨_, _, hFin⟩
-  exact finalizeAneCompile_strict_sound hFin
+  obtain ⟨_, _, _, _, hFin⟩ := CompileGate.compileAneProgram_elim h
+  obtain ⟨_, _, _, hDon, hDepFresh, hKeepLive, hBranch⟩ := CompileGate.finalizeAneCompile_elim hFin
+  refine ⟨hDon, hDepFresh, hKeepLive, ?_⟩
+  rcases hBranch with h1 | ⟨hA, hS, _, hV⟩ | ⟨hA, hS, _, hV⟩
+  · exact Or.inl h1
+  · exact Or.inr (Or.inl ⟨hA, hS, hV⟩)
+  · exact Or.inr (Or.inr ⟨hA, hS, hV⟩)
 
 /-- End-to-end soundness of C2's `compileAneProgram` with Spatial H-Strip Splitting
     (`StripMode.off`, `StripMode.fixed`, `StripMode.auto`, `stripAxis = 2`, `stripCount ≥ 1`). -/
@@ -2044,7 +2016,7 @@ private theorem compileAneProgram_strict_bundle
           validateWStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ())) := by
   obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ := compileAneProgram_verifyFootprints aneIn stripMode allowW aneOut cm hComp
   obtain ⟨hDon, hDepFresh, _, hBranch⟩ := compileAneProgram_strict_validated aneIn stripMode allowW aneOut cm hComp
-  unfold validateDonationsHwx at hDon
+  rw [CompileGate.validateDonationsHwx_def] at hDon
   have hDonEq : cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneIn.donations := by
     rcases validateDonationsHwxRaw_elim hDon hFp with ⟨hE1, hE2⟩ | ⟨_, _, _, hEq, _⟩
     · rw [hE1, hE2]
