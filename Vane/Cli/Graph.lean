@@ -3,6 +3,7 @@ module
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 import Vane.Backend.Partition
+import Vane.Backend.SpatialTile
 import Vane.Cli.Common
 import Vane.Frontend.Lower
 import Vane.IR.Passes.Quantize
@@ -20,6 +21,7 @@ open Vane.Conv
 open Vane.View
 open Vane.Matmul
 open Vane.Backend.Partition
+open Vane.Backend.SpatialTile
 open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
@@ -255,11 +257,31 @@ private def writePartitionedOutput (dirStr : String) (part : PartitionedProgram)
   catch e =>
     return .error s!"failed to write partitioned outputs to '{dirStr}': {e}"
 
+private def writeSpatialTiledOutput (dirStr : String) (tiled : SpatialTiledProgram) :
+    IO (Except String (Nat × String)) := do
+  let dir := System.FilePath.mk dirStr
+  let mut totalHwx : Nat := 0
+  let mut taskCounts : Array Nat := Array.mkEmpty tiled.programs.size
+  try
+    IO.FS.createDirAll dir
+    for p in tiled.programs do
+      let pCompiled := compiledMachineToGraph p.compiled (some p.aneProgram)
+      writeCompiledStageDir (dir / p.name) pCompiled
+      totalHwx := totalHwx + pCompiled.hwx.size
+      taskCounts := taskCounts.push pCompiled.taskCount
+    let manifestPath := dir / "tile_manifest.json"
+    IO.FS.writeFile manifestPath (renderTileManifestJson tiled)
+    let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
+    return .ok (totalHwx, tasksStr)
+  catch e =>
+    return .error s!"failed to write spatial-tiled outputs to '{dirStr}': {e}"
+
 public def cmdCompileGraph (args : List String) : IO UInt32 := do
   let mut specPath : Option String := none
   let mut outDir : Option String := none
   let mut stripFlag : Option StripMode := none
   let mut partitionMode : PartitionMode := .off
+  let mut spatialTileMode : SpatialTileMode := .off
   let mut allowWStrip : Bool := false
   let mut dumpIrMode : Option String := none
   let mut rest := args
@@ -287,6 +309,13 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         | some m => partitionMode := m; rest := tl'
         | none => IO.eprintln s!"error: invalid --partition '{v}' (expected off, auto, or positive integer)"; return 1
       | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--spatial-tile" :: tl =>
+      match requireArgValue "--spatial-tile" tl with
+      | .ok (v, tl') =>
+        match SpatialTileMode.parse? v with
+        | some m => spatialTileMode := m; rest := tl'
+        | none => IO.eprintln s!"error: invalid --spatial-tile '{v}' (expected off or GyxGx with Gy>=1, Gx>=1, Gy*Gx>=2)"; return 1
+      | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--strict-verified" :: tl =>
       -- Accepted as a backwards-compatible no-op: all compilation paths are unconditionally verified.
       rest := tl
@@ -312,11 +341,20 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         match PartitionMode.parse? val with
         | some m => partitionMode := m; rest := rest.tail
         | none => IO.eprintln s!"error: invalid --partition '{val}' (expected off, auto, or positive integer)"; return 1
+      else if flag.startsWith "--spatial-tile=" then
+        let val := (flag.drop 15).toString
+        match SpatialTileMode.parse? val with
+        | some m => spatialTileMode := m; rest := rest.tail
+        | none => IO.eprintln s!"error: invalid --spatial-tile '{val}' (expected off or GyxGx with Gy>=1, Gx>=1, Gy*Gx>=2)"; return 1
       else
         IO.eprintln s!"error: unknown argument '{flag}' for compile-graph"
         IO.eprintln usage
         return 1
     | [] => break
+
+  if let .error e := checkSpatialTilePartitionConflict spatialTileMode (partitionMode != .off) then
+    IO.eprintln s!"error: {e}"
+    return 1
 
   let some sPathStr := specPath
     | do IO.eprintln "error: --spec <graph.json> is required"; return 1
@@ -876,6 +914,35 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
     allowWStrip := allowWStrip
   }
 
+  if spatialTileMode != .off then
+    let aneProg ← match graphSpecToAne graphSpec with
+      | .ok a => pure a
+      | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
+
+    let tiled ← match compileSpatialTiledAneProgram aneProg spatialTileMode stripMode allowWStrip with
+      | .ok t => pure t
+      | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
+
+    if let some mode := dumpIrMode then
+      for p in tiled.programs do
+        if mode == "ane" || mode == "all" then
+          IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) AneIR (L2) ==="
+          IO.println p.aneProgram.dumpAne
+        if mode == "machine" || mode == "all" then
+          IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) MachineIR (L3) ==="
+          IO.println p.compiled.machine.pretty
+
+    match ← writeSpatialTiledOutput dirStr tiled with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, tasksStr) =>
+      let manifestPath := System.FilePath.mk dirStr / "tile_manifest.json"
+      IO.println (
+        s!"compiled {target.name} spatial-tiled graph (grid={tiled.grid.name}, {tiled.tiles.size} tiles, " ++
+        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, total_hwx={totalHwx}B) " ++
+        s!"to {dirStr} (manifest={manifestPath})"
+      )
+      return 0
+
   if partitionMode == .off then
     let compiled ← match compileGraph graphSpec with
       | .ok c => pure c
@@ -974,6 +1041,7 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let mut placement : EdgePlacementMode := .auto
   let mut stripMode : StripMode := .off
   let mut partitionMode : PartitionMode := .off
+  let mut spatialTileMode : SpatialTileMode := .off
   let mut noFuse : Bool := false
   let mut allowViewOps : Bool := true
   let mut quantizeFmt : Option QuantFormat := none
@@ -1023,6 +1091,13 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         match PartitionMode.parse? v with
         | some m => partitionMode := m; rest := tl'
         | none => IO.eprintln s!"error: invalid --partition '{v}' (expected off, auto, or positive integer)"; return 1
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--spatial-tile" :: tl =>
+      match requireArgValue "--spatial-tile" tl with
+      | .ok (v, tl') =>
+        match SpatialTileMode.parse? v with
+        | some m => spatialTileMode := m; rest := tl'
+        | none => IO.eprintln s!"error: invalid --spatial-tile '{v}' (expected off or GyxGx with Gy>=1, Gx>=1, Gy*Gx>=2)"; return 1
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--no-fuse" :: tl =>
       noFuse := true; rest := tl
@@ -1091,11 +1166,20 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         match PartitionMode.parse? val with
         | some m => partitionMode := m; rest := rest.tail
         | none => IO.eprintln s!"error: invalid --partition '{val}' (expected off, auto, or positive integer)"; return 1
+      else if flag.startsWith "--spatial-tile=" then
+        let val := (flag.drop 15).toString
+        match SpatialTileMode.parse? val with
+        | some m => spatialTileMode := m; rest := rest.tail
+        | none => IO.eprintln s!"error: invalid --spatial-tile '{val}' (expected off or GyxGx with Gy>=1, Gx>=1, Gy*Gx>=2)"; return 1
       else
         IO.eprintln s!"error: unknown argument '{flag}' for compile-onnx"
         IO.eprintln usage
         return 1
     | [] => break
+
+  if let .error e := checkSpatialTilePartitionConflict spatialTileMode (partitionMode != .off) then
+    IO.eprintln s!"error: {e}"
+    return 1
 
   let some tStr := targetStr
     | do IO.eprintln "error: --target <h16|h17> is required"; return 1
@@ -1128,6 +1212,46 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     quantize := quantizeFmt
     allowWStrip := allowWStrip
   }
+
+  if spatialTileMode != .off then
+    let lowered ← match lowerOnnx model lowerOpts with
+      | .ok r => pure r
+      | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+
+    let tiled ← match compileSpatialTiledAneProgram lowered.aneProgram spatialTileMode stripMode allowWStrip with
+      | .ok t => pure t
+      | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+
+    if let some mode := dumpIrMode then
+      if mode == "high" || mode == "both" || mode == "all" then
+        IO.println "=== TensorIR (HighOp) ==="
+        IO.println (Vane.IR.SSAGraph.dumpHigh lowered.highGraph)
+      if mode == "core" || mode == "both" || mode == "all" then
+        IO.println "=== TensorIR (CoreOp) ==="
+        IO.println (Vane.IR.SSAGraph.dumpCore lowered.coreGraph)
+      for p in tiled.programs do
+        if mode == "ane" || mode == "all" then
+          IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) AneIR (L2) ==="
+          IO.println p.aneProgram.dumpAne
+        if mode == "machine" || mode == "all" then
+          IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) MachineIR (L3) ==="
+          IO.println p.compiled.machine.pretty
+
+    for w in lowered.summary.warnings do
+      IO.eprintln w
+
+    let sm := lowered.summary
+    let outS := sm.outputShape
+    match ← writeSpatialTiledOutput dirStr tiled with
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+    | .ok (totalHwx, tasksStr) =>
+      let manifestPath := System.FilePath.mk dirStr / "tile_manifest.json"
+      IO.println (
+        s!"compiled {target.name} spatial-tiled onnx (grid={tiled.grid.name}, {tiled.tiles.size} tiles, " ++
+        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, nodes={sm.nodeCount}, " ++
+        s!"out=[{outS.n},{outS.c},{outS.h},{outS.w}], total_hwx={totalHwx}B) to {dirStr} (manifest={manifestPath})"
+      )
+      return 0
 
   if partitionMode == .off then
     let co ← match compileOnnx model lowerOpts with
