@@ -108,8 +108,9 @@ private theorem memTargetRes_eq_of_same_output {info : HwxInfo}
 
 private theorem l2OpTouches_of_empty {fps : Array VerifiedTaskFootprint} {m : MicroOp}
     {a : VerifiedL2Access} (h : l2OpTouches #[] m a) : l2OpTouches fps m a := by
-  cases ha : a.role <;> cases m <;> simp [l2OpTouches, ha] at h ⊢
-  cases h
+  unfold l2OpTouches at h ⊢
+  generalize a.role = role at h ⊢
+  cases role <;> cases m <;> first | exact h | cases h
 
 private theorem l2_disjoint_of_not_conflict
     {fps : Array VerifiedTaskFootprint} {m1 m2 : MicroOp}
@@ -281,7 +282,8 @@ private theorem array_ext_getD {α : Type} {a b : Array α} (d : α)
   apply Array.ext hSz
   intro i hi1 hi2
   have h := hGet i
-  simpa [Array.getD, hi1, hi2] using h
+  simp only [Array.getD, hi1, hi2, ↓reduceDIte] at h
+  exact h
 
 private theorem poisonRange_getD_inside (buf : Surface UInt16) {lo hi i : Nat}
     (hIn : lo ≤ 2 * i ∧ 2 * i < hi) :
@@ -358,7 +360,9 @@ private theorem writeProgTarget_with_l2 (st : ProgState) (l2' : Surface UInt16) 
   cases tgt with
   | l2 => exact absurd rfl hne
   | inputSurf _ _ | scratch _ => rfl
-  | outputSurf _ _ => unfold writeProgTarget; dsimp only; split <;> rfl
+  | outputSurf addr _ =>
+    unfold writeProgTarget; dsimp only
+    cases st.outputs.any (fun q => q.1.sect.addr == addr) <;> rfl
 
 private theorem writeProgTarget_nonL2_l2 {st st' : ProgState} {tgt : MemTarget}
     (hne : tgt ≠ .l2) {wr : SurfaceWriter} {val : Nat → Nat → Nat → Option UInt16}
@@ -367,7 +371,10 @@ private theorem writeProgTarget_nonL2_l2 {st st' : ProgState} {tgt : MemTarget}
   | l2 => exact absurd rfl hne
   | inputSurf _ _ => cases hOk
   | scratch _ => cases hOk; rfl
-  | outputSurf _ _ => unfold writeProgTarget at hOk; dsimp only at hOk; split at hOk <;> cases hOk; rfl
+  | outputSurf addr _ =>
+    unfold writeProgTarget at hOk; dsimp only at hOk
+    cases hA : st.outputs.any (fun q => q.1.sect.addr == addr) <;> rw [hA] at hOk <;> cases hOk
+    rfl
 
 /-- Helper action descriptors to factor the distinct-task commutativity proof cleanly.
     Every `machineMicroStep ops m` reduces to one of 5 primitive micro-actions. -/
@@ -512,54 +519,48 @@ private theorem loadPortWf_of_range
     (hDram : tgt ≠ .l2 → DramCovered info surfRes fp t m false tgt lo hi) :
     LoadPortWf info surfRes fp t m c h w tgt offAt := by
   refine ⟨fun ch hch y hy x hx => ?_, hNoOut⟩
-  have ⟨hev, hlo, hhi⟩ := hOff ch hch y hy x hx
+  obtain ⟨hev, hlo, hhi⟩ := hOff ch hch y hy x hx
   exact ⟨hev, fun hl2 => l2Covered_sub (hL2 hl2) hlo hhi,
     fun hne => dramCovered_sub (hDram hne) hlo hhi⟩
 
 private theorem touches_l2Covered_of_range {fp : VerifiedTaskFootprint} {m : MicroOp} {lo hi : Nat}
     (hev : hi % 2 = 0) (hc : L2Covered fp m true lo hi) :
     ∀ i, (lo ≤ 2 * i ∧ 2 * i < hi) → L2Covered fp m true (2 * i) (2 * i + 2) :=
-  fun _ ⟨hlo, hhi⟩ => l2Covered_sub hc hlo (two_mul_add_two_le_of_lt_even hev hhi)
+  fun _ h => l2Covered_sub hc h.1 (two_mul_add_two_le_of_lt_even hev h.2)
 
 private theorem touches_dramCovered_of_range {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
     {fp : VerifiedTaskFootprint} {t : Nat} {m : MicroOp} {tgt : MemTarget} {lo hi : Nat}
     (hev : hi % 2 = 0) (hc : DramCovered info surfRes fp t m true tgt lo hi) :
     ∀ i, (lo ≤ 2 * i ∧ 2 * i < hi) → DramCovered info surfRes fp t m true tgt (2 * i) (2 * i + 2) :=
-  fun _ ⟨hlo, hhi⟩ => dramCovered_sub hc hlo (two_mul_add_two_le_of_lt_even hev hhi)
+  fun _ h => dramCovered_sub hc h.1 (two_mul_add_two_le_of_lt_even hev h.2)
 
 private theorem exec_load1_eq (t c h w : Nat) (tgt : MemTarget)
     (stage? : Option L2Range) (offAt : Nat → Nat → Nat → Nat) (s : MicroProgState) :
     (match s.prog.readBuf tgt with
      | .error _ => Except.error microOpErr
      | .ok srcBuf =>
-       let read (ch y x : Nat) : Option UInt16 :=
-         if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none
+       let read ch y x := if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none
        if !allCoords c h w (fun ch y x => (read ch y x).isSome) then .error microOpErr
-       else .ok { s with
-         prog := { s.prog with l2 := poisonRanges s.prog.l2 stage?.toList }
-         src1Buf := fun k => if k == t then some read else s.src1Buf k }) =
+       else .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 stage?.toList }, src1Buf := fun k => if k == t then some read else s.src1Buf k }) =
     execAction (.load t (some ⟨c, h, w, tgt, offAt⟩) none stage?) s := by
   simp only [execAction, readLoadPair, readOptLoad, readLoad, setOptBuf]
   cases s.prog.readBuf tgt with
   | error _ => rfl
-  | ok _ => dsimp only; split <;> rfl
+  | ok srcBuf => dsimp only; cases (!allCoords c h w fun ch y x => (if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none).isSome) <;> rfl
 
 private theorem exec_load2_eq (t c h w : Nat) (tgt : MemTarget)
     (stage? : Option L2Range) (offAt : Nat → Nat → Nat → Nat) (s : MicroProgState) :
     (match s.prog.readBuf tgt with
      | .error _ => Except.error microOpErr
      | .ok srcBuf =>
-       let read (ch y x : Nat) : Option UInt16 :=
-         if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none
+       let read ch y x := if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none
        if !allCoords c h w (fun ch y x => (read ch y x).isSome) then .error microOpErr
-       else .ok { s with
-         prog := { s.prog with l2 := poisonRanges s.prog.l2 stage?.toList }
-         src2Buf := fun k => if k == t then some read else s.src2Buf k }) =
+       else .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 stage?.toList }, src2Buf := fun k => if k == t then some read else s.src2Buf k }) =
     execAction (.load t none (some ⟨c, h, w, tgt, offAt⟩) stage?) s := by
   simp only [execAction, readLoadPair, readOptLoad, readLoad, setOptBuf]
   cases s.prog.readBuf tgt with
   | error _ => rfl
-  | ok _ => dsimp only; split <;> rfl
+  | ok srcBuf => dsimp only; cases (!allCoords c h w fun ch y x => (if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none).isSome) <;> rfl
 
 private theorem action_s1_memPort
     {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
@@ -653,6 +654,112 @@ private theorem action_r_memPort
           rw [← hDt]; dsimp only
           rw [writeProgTarget_eq_writeBuf s.prog dst.target dst.port c h w v])
 
+private theorem action_c_need1
+    {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
+    {fp : VerifiedTaskFootprint} {t : Nat} {tgt : MemTarget} {dstStage? : Option L2Range} {wr : SurfaceWriter}
+    {mkOut : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16)}
+    {step : MicroProgState → Except String MicroProgState}
+    (hStep : ∀ s, step s = match s.src1Buf t with
+      | none => .error microOpErr
+      | some r1 => let outVal := mkOut r1; match tgt with
+        | .l2 => .ok { s with prog := { s.prog with l2 := wr.apply s.prog.l2 outVal } }
+        | _ => .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }, resBuf := fun k => if k == t then some outVal else s.resBuf k })
+    (hWrWf : WriterWf wr) (hL2 : tgt = .l2 → ∀ i, wr.touches i → L2Covered fp (.c t) true (2 * i) (2 * i + 2))
+    (hDma : ∀ r, dstStage? = some r → L2Covered fp (.c t) true r.lo r.hi) :
+    ∃ act : MicroAction, (∀ s, step s = execAction act s) ∧ ActionWf info surfRes fp (.c t) act :=
+  action_c_dispatch (need2 := false) (mkOut := fun r1 _ => mkOut r1) hWrWf hL2 hDma
+    (fun hDt s => by rw [hStep s, hDt]; unfold execAction fetchSrcs; dsimp only; cases s.src1Buf t <;> rfl)
+    (fun hNe s => by rw [hStep s]; unfold execAction fetchSrcs; dsimp only; cases s.src1Buf t with | none => rfl | some _ => cases hDt : tgt <;> first | exact absurd hDt hNe | rfl)
+
+private theorem action_c_need2
+    {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
+    {fp : VerifiedTaskFootprint} {t : Nat} {tgt : MemTarget} {dstStage? : Option L2Range} {wr : SurfaceWriter}
+    {mkOut : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16)}
+    {step : MicroProgState → Except String MicroProgState}
+    (hStep : ∀ s, step s = match s.src1Buf t, s.src2Buf t with
+      | some r1, some r2 => let outVal := mkOut r1 r2; match tgt with
+        | .l2 => .ok { s with prog := { s.prog with l2 := wr.apply s.prog.l2 outVal } }
+        | _ => .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }, resBuf := fun k => if k == t then some outVal else s.resBuf k }
+      | _, _ => .error microOpErr)
+    (hWrWf : WriterWf wr) (hL2 : tgt = .l2 → ∀ i, wr.touches i → L2Covered fp (.c t) true (2 * i) (2 * i + 2))
+    (hDma : ∀ r, dstStage? = some r → L2Covered fp (.c t) true r.lo r.hi) :
+    ∃ act : MicroAction, (∀ s, step s = execAction act s) ∧ ActionWf info surfRes fp (.c t) act :=
+  action_c_dispatch (need2 := true) (mkOut := mkOut) hWrWf hL2 hDma
+    (fun hDt s => by rw [hStep s, hDt]; unfold execAction fetchSrcs; dsimp only; cases s.src1Buf t <;> cases s.src2Buf t <;> rfl)
+    (fun hNe s => by rw [hStep s]; unfold execAction fetchSrcs; dsimp only; cases s.src1Buf t <;> cases s.src2Buf t <;> first | rfl | (cases hDt : tgt <;> first | exact absurd hDt hNe | rfl))
+
+private theorem action_r_custom
+    {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
+    {fp : VerifiedTaskFootprint} {t : Nat} {tgt : MemTarget} {wr : SurfaceWriter}
+    {writeProg : ProgState → (Nat → Nat → Nat → Option UInt16) → Except String ProgState}
+    {step : MicroProgState → Except String MicroProgState}
+    (hStep : ∀ s, step s = match tgt with
+      | .l2 => .ok s
+      | _ => match s.resBuf t with | none => .error microOpErr | some v => match writeProg s.prog v with | .error _ => .error microOpErr | .ok prog' => .ok { s with prog := prog' })
+    (hEqW : ∀ p v, writeProgTarget p tgt wr v = writeProg p v)
+    (hWrWf : WriterWf wr) (hNoIn : ∀ a s, tgt ≠ .inputSurf a s)
+    (hDram : tgt ≠ .l2 → ∀ i, wr.touches i → DramCovered info surfRes fp t (.r t) true tgt (2 * i) (2 * i + 2)) :
+    ∃ act : MicroAction, (∀ s, step s = execAction act s) ∧ ActionWf info surfRes fp (.r t) act :=
+  action_r_dispatch (tgt := tgt) (wr := wr) hWrWf hNoIn hDram (fun hDt s => by rw [hStep s, hDt])
+    (fun hNe s => by
+      rw [hStep s]; unfold execAction; dsimp only
+      cases hDt : tgt with
+      | l2 => exact absurd hDt hNe
+      | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+        cases s.resBuf t with | none => rfl | some v => have hW := hEqW s.prog v; rw [hDt] at hW; dsimp only; rw [hW])
+
+private def concSingleSrcStep (cin hin win cout hout wout : Nat)
+    (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
+    (mkOut : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16)) :
+    MicroOp → MicroProgState → Except String MicroProgState
+  | .s1 t, s => match s.prog.readBuf src.target with
+    | .error _ => .error microOpErr
+    | .ok srcBuf =>
+      let read ch y x := if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none
+      if !allCoords cin hin win (fun ch y x => (read ch y x).isSome) then .error microOpErr
+      else .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }, src1Buf := fun k => if k == t then some read else s.src1Buf k }
+  | .s2 _, s => .ok s
+  | .c t, s => match s.src1Buf t with
+    | none => .error microOpErr
+    | some read => match dst.target with
+      | .l2 => .ok { s with prog := { s.prog with l2 := writeRegion s.prog.l2 dst.port cout hout wout (dst.port.extent cout hout wout) (mkOut read) } }
+      | _ => .ok { s with prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }, resBuf := fun k => if k == t then some (mkOut read) else s.resBuf k }
+  | .r t, s => match dst.target with
+    | .l2 => .ok s
+    | tgt => match s.resBuf t with
+      | none => .error microOpErr
+      | some outVal => match s.prog.writeBuf tgt dst.port cout hout wout outVal with
+        | .error _ => .error microOpErr | .ok prog' => .ok { s with prog := prog' }
+
+private theorem action_of_singleSrcStep
+    {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
+    {ops : Array DecodedTaskOp} {fp : VerifiedTaskFootprint} {m : MicroOp}
+    {cin hin win cout hout wout : Nat} {src dst : MemRegion} {srcStage? dstStage? : Option L2Range}
+    {mkOut : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16)}
+    (hEq : ∀ s, machineMicroStep ops m s = concSingleSrcStep cin hin win cout hout wout src dst srcStage? dstStage? mkOut m s)
+    (hcout0 : 0 < cout) (hhout0 : 0 < hout) (hwout0 : 0 < wout)
+    (hsSrc : mfPortStridesOk src.port cin hin win)
+    (hsDst : mfPortStridesOk dst.port cout hout wout)
+    (hSrcNoOut : ∀ a s, src.target ≠ .outputSurf a s)
+    (hDstNoIn : ∀ a s, dst.target ≠ .inputSurf a s)
+    (hF1 : src.target = .l2 → L2Covered fp (.s1 m.task) false src.port.base (src.port.base + src.port.extent cin hin win))
+    (hF2 : src.target ≠ .l2 → DramCovered info surfRes fp m.task (.s1 m.task) false src.target src.port.base (src.port.base + src.port.extent cin hin win))
+    (hF3 : ∀ r, srcStage? = some r → L2Covered fp (.s1 m.task) true r.lo r.hi)
+    (hF4 : dst.target = .l2 → L2Covered fp (.c m.task) true dst.port.base (dst.port.base + dst.port.extent cout hout wout))
+    (hF5 : dst.target ≠ .l2 → DramCovered info surfRes fp m.task (.r m.task) true dst.target dst.port.base (dst.port.base + dst.port.extent cout hout wout))
+    (hF6 : ∀ r, dstStage? = some r → L2Covered fp (.c m.task) true r.lo r.hi) :
+    ∃ act : MicroAction, (∀ s, machineMicroStep ops m s = execAction act s) ∧ ActionWf info surfRes fp m act := by
+  cases m with
+  | s1 t => exact action_s1_memPort (fun s => (hEq s).trans (exec_load1_eq ..)) hsSrc hSrcNoOut hF1 hF2 hF3
+  | s2 t => exact ⟨.noop, hEq, trivial⟩
+  | c t =>
+    exact action_c_need1 (wr := memPortWriter dst.port cout hout wout) (dstStage? := dstStage?) (mkOut := mkOut)
+      hEq (memPortWriter_wf hsDst hcout0 hhout0 hwout0)
+      (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF4 hDt)) hF6
+  | r t =>
+    exact action_r_memPort (t := t) (c := cout) (h := hout) (w := wout) (dst := dst)
+      hEq hsDst hcout0 hhout0 hwout0 hDstNoIn hF5
+
 private theorem action_of_microStep
     {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
     {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
@@ -673,229 +780,110 @@ private theorem action_of_microStep
     rw [hOp] at hAt hW hF
     rcases hW with ⟨hc0, hh0, hw0, hsSrc, hsDst, _, _, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
     rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
-    cases m with
-    | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
-      exact action_s1_memPort (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..)
-        hsSrc hSrcNoOut hF1 hF2 hF3
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
-    | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_c_dispatch (wr := memPortWriter dst.port c h w) (dstStage? := dstStage?) (need2 := false)
-        (mkOut := fun r1 _ ch y x => if ch < c ∧ y < h ∧ x < w then (r1 ch y x).map f else none)
-        (memPortWriter_wf hsDst hc0 hh0 hw0)
-        (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF4 hDt)) hF6
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, memPortWriter]; cases s.src1Buf t <;> rfl)
-        (fun hNe s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]; cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
-    | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_memPort (t := t) (c := c) (h := h) (w := w) (dst := dst)
-        (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; cases dst.target <;> rfl)
-        hsDst hc0 hh0 hw0 hDstNoIn hF5
+    exact action_of_singleSrcStep
+      (mkOut := fun r1 ch y x => if ch < c ∧ y < h ∧ x < w then (r1 ch y x).map f else none)
+      (fun s => by unfold machineMicroStep; rw [hAt]; cases m <;> rfl)
+      hc0 hh0 hw0 hsSrc hsDst hSrcNoOut hDstNoIn hF1 hF2 hF3 hF4 hF5 hF6
+  | neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy =>
+    rw [hOp] at hAt hW hF
+    rcases hW with ⟨_, _, _, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
+    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
+    exact action_of_singleSrcStep
+      (mkOut := fun readOpt oc oy ox => if oc < cout ∧ oy < hout ∧ ox < wout then
+        some (evalNeConvKernelPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw kern
+          (fun ch y x => (readOpt ch y x).getD 0x0000) oc oy ox hx vy) else none)
+      (fun s => by unfold machineMicroStep; rw [hAt]; cases m <;> rfl)
+      hcout0 hhout0 hwout0 hsSrc hsDst hSrcNoOut hDstNoIn hF1 hF2 hF3 hF4 hF5 hF6
+  | pePool cin hin win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage? =>
+    rw [hOp] at hAt hW hF
+    rcases hW with ⟨_, _, _, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
+    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
+    exact action_of_singleSrcStep
+      (mkOut := fun readOpt ch oy ox => if ch < cout ∧ oy < hout ∧ ox < wout then
+        some (evalPePoolPixel hin win kh kw sy sx pt pl kind (fun c y x => (readOpt c y x).getD 0x0000) ch oy ox) else none)
+      (fun s => by unfold machineMicroStep; rw [hAt]; cases m <;> rfl)
+      hcout0 hhout0 hwout0 hsSrc hsDst hSrcNoOut hDstNoIn hF1 hF2 hF3 hF4 hF5 hF6
+  | nePool cin hin win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage? =>
+    rw [hOp] at hAt hW hF
+    rcases hW with ⟨_, _, _, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
+    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
+    exact action_of_singleSrcStep
+      (mkOut := fun readOpt ch oy ox => if ch < cout ∧ oy < hout ∧ ox < wout then
+        some (evalNePoolPixel hin win kh kw sy sx pt pl kind (fun c y x => (readOpt c y x).getD 0x0000) ch oy ox) else none)
+      (fun s => by unfold machineMicroStep; rw [hAt]; cases m <;> rfl)
+      hcout0 hhout0 hwout0 hsSrc hsDst hSrcNoOut hDstNoIn hF1 hF2 hF3 hF4 hF5 hF6
+  | neChannelReduce cin h w kind src dst srcStage? dstStage? =>
+    rw [hOp] at hAt hW hF
+    rcases hW with ⟨_, hh0, hw0, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
+    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
+    exact action_of_singleSrcStep
+      (mkOut := fun readOpt ch oy ox => if ch < 1 ∧ oy < h ∧ ox < w then
+        some (evalNeChannelReducePixel cin kind (fun c y x => (readOpt c y x).getD 0x0000) oy ox) else none)
+      (fun s => by unfold machineMicroStep; rw [hAt]; cases m <;> rfl)
+      Nat.zero_lt_one hh0 hw0 hsSrc hsDst hSrcNoOut hDstNoIn hF1 hF2 hF3 hF4 hF5 hF6
   | twoSrc c h w c1 h1 w1 c2 h2 w2 src1 src2 dst src1Stage? src2Stage? dstStage? bop =>
     rw [hOp] at hAt hW hF
     rcases hW with ⟨hc0, hh0, hw0, hc1, hh1, hw1, hc2, hh2, hw2, hsSrc1, hsSrc2, hsDst,
       _, _, _, _, _, _, hS1NoOut, hS2NoOut, hDstNoIn, _⟩
     rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6, hF7, hF8, hF9⟩
+    unfold machineMicroStep; rw [hAt]; dsimp only
     cases m with
     | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
       exact ⟨.load t (some ⟨c, h, w, src1.target,
           fun a b d => src1.port.offset (bcastIdx c1 a) (bcastIdx h1 b) (bcastIdx w1 d)⟩) none src1Stage?,
-        fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..,
+        fun s => exec_load1_eq ..,
         rfl, loadPortWf_of_range (fun a ha b hb d hd => ⟨mf_port_offset_even hsSrc1 _ _ _,
           mf_port_offset_in_extent hsSrc1 (bcastIdx_lt hc0 hc1 ha) (bcastIdx_lt hh0 hh1 hb) (bcastIdx_lt hw0 hw1 hd)⟩)
           hS1NoOut hF1 hF2, trivial, hF3⟩
     | s2 t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
       exact ⟨.load t none (some ⟨c, h, w, src2.target,
           fun a b d => src2.port.offset (bcastIdx c2 a) (bcastIdx h2 b) (bcastIdx w2 d)⟩) src2Stage?,
-        fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load2_eq ..,
+        fun s => exec_load2_eq ..,
         rfl, trivial, loadPortWf_of_range (fun a ha b hb d hd => ⟨mf_port_offset_even hsSrc2 _ _ _,
           mf_port_offset_in_extent hsSrc2 (bcastIdx_lt hc0 hc2 ha) (bcastIdx_lt hh0 hh2 hb) (bcastIdx_lt hw0 hw2 hd)⟩)
           hS2NoOut hF4 hF5, hF6⟩
     | c t =>
-      dsimp only [MicroOp.task] at hAt hF7 hF8 hF9 ⊢
-      exact action_c_dispatch (wr := memPortWriter dst.port c h w) (dstStage? := dstStage?) (need2 := true)
+      exact action_c_need2 (wr := memPortWriter dst.port c h w) (dstStage? := dstStage?)
         (mkOut := fun r1 r2 ch y x =>
           if ch < c ∧ y < h ∧ x < w then (r1 ch y x).bind fun a => (r2 ch y x).map fun b => peF16Binary bop a b else none)
-        (memPortWriter_wf hsDst hc0 hh0 hw0)
+        (fun _ => rfl) (memPortWriter_wf hsDst hc0 hh0 hw0)
         (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF7 hDt)) hF9
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, memPortWriter]; cases s.src1Buf t <;> cases s.src2Buf t <;> rfl)
-        (fun hNe s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]
-          cases s.src1Buf t <;> cases s.src2Buf t <;> first | rfl | (cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl))
     | r t =>
-      dsimp only [MicroOp.task] at hAt hF7 hF8 hF9 ⊢
       exact action_r_memPort (t := t) (c := c) (h := h) (w := w) (dst := dst)
-        (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; cases dst.target <;> rfl)
-        hsDst hc0 hh0 hw0 hDstNoIn hF8
-  | neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy =>
-    rw [hOp] at hAt hW hF
-    rcases hW with ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
-    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
-    cases m with
-    | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
-      exact action_s1_memPort (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..)
-        hsSrc hSrcNoOut hF1 hF2 hF3
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
-    | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_c_dispatch (wr := memPortWriter dst.port cout hout wout) (dstStage? := dstStage?) (need2 := false)
-        (mkOut := fun readOpt _ oc oy ox =>
-          let cinW := if isDw then 1 else cin
-          let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-          if oc < cout ∧ oy < hout ∧ ox < wout then
-            some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox hx vy)
-          else none)
-        (memPortWriter_wf hsDst hcout0 hhout0 hwout0)
-        (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF4 hDt)) hF6
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, memPortWriter]; cases s.src1Buf t <;> rfl)
-        (fun hNe s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]; cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
-    | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_memPort (t := t) (c := cout) (h := hout) (w := wout) (dst := dst)
-        (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; cases dst.target <;> rfl)
-        hsDst hcout0 hhout0 hwout0 hDstNoIn hF5
-  | pePool cin hin win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage? =>
-    rw [hOp] at hAt hW hF
-    rcases hW with ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
-    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
-    cases m with
-    | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
-      exact action_s1_memPort (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..)
-        hsSrc hSrcNoOut hF1 hF2 hF3
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
-    | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_c_dispatch (wr := memPortWriter dst.port cout hout wout) (dstStage? := dstStage?) (need2 := false)
-        (mkOut := fun readOpt _ ch oy ox =>
-          let readIn (c y x : Nat) : UInt16 := (readOpt c y x).getD 0x0000
-          if ch < cout ∧ oy < hout ∧ ox < wout then
-            some (evalPePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
-          else none)
-        (memPortWriter_wf hsDst hcout0 hhout0 hwout0)
-        (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF4 hDt)) hF6
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, memPortWriter]; cases s.src1Buf t <;> rfl)
-        (fun hNe s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]; cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
-    | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_memPort (t := t) (c := cout) (h := hout) (w := wout) (dst := dst)
-        (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; cases dst.target <;> rfl)
-        hsDst hcout0 hhout0 hwout0 hDstNoIn hF5
-  | nePool cin hin win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage? =>
-    rw [hOp] at hAt hW hF
-    rcases hW with ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
-    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
-    cases m with
-    | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
-      exact action_s1_memPort (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..)
-        hsSrc hSrcNoOut hF1 hF2 hF3
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
-    | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_c_dispatch (wr := memPortWriter dst.port cout hout wout) (dstStage? := dstStage?) (need2 := false)
-        (mkOut := fun readOpt _ ch oy ox =>
-          let readIn (c y x : Nat) : UInt16 := (readOpt c y x).getD 0x0000
-          if ch < cout ∧ oy < hout ∧ ox < wout then
-            some (evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
-          else none)
-        (memPortWriter_wf hsDst hcout0 hhout0 hwout0)
-        (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF4 hDt)) hF6
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, memPortWriter]; cases s.src1Buf t <;> rfl)
-        (fun hNe s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]; cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
-    | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_memPort (t := t) (c := cout) (h := hout) (w := wout) (dst := dst)
-        (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; cases dst.target <;> rfl)
-        hsDst hcout0 hhout0 hwout0 hDstNoIn hF5
+        (fun _ => rfl) hsDst hc0 hh0 hw0 hDstNoIn hF8
   | peReduce sN sC sH sD w kind src dst srcStage? dstStage? =>
     rw [hOp] at hAt hW hF
     rcases hW with ⟨hsN0, hsC0, hsH0, hsD0, hw0, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
     rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
+    unfold machineMicroStep; rw [hAt]; dsimp only
     cases m with
     | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
       exact ⟨.load t (some ⟨sN * sC, sH * sD, w, src.target,
           fun nc hd x => src.offset (nc / sC) (nc % sC) (hd / sD) (hd % sD) x⟩) none srcStage?,
-        fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..,
+        fun s => exec_load1_eq ..,
         rfl, loadPortWf_of_range (fun nc hnc hd hhd x hx =>
           ⟨peRedSrc_offset_even hsSrc _ _ _ _ _,
            peRedSrc_offset_in_extent hsSrc
              (Nat.div_lt_of_lt_mul (Nat.mul_comm sN sC ▸ hnc)) (Nat.mod_lt nc hsC0)
              (Nat.div_lt_of_lt_mul (Nat.mul_comm sH sD ▸ hhd)) (Nat.mod_lt hd hsD0) hx⟩)
           hSrcNoOut hF1 hF2, trivial, hF3⟩
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
+    | s2 t => exact ⟨.noop, fun _ => rfl, trivial⟩
     | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_c_dispatch (wr := peRedDstWriter dst sN sC) (dstStage? := dstStage?) (need2 := false)
-        (mkOut := fun readOpt _ n c _ =>
+      exact action_c_need1 (wr := peRedDstWriter dst sN sC) (dstStage? := dstStage?)
+        (mkOut := fun readOpt n c _ =>
           if n < sN ∧ c < sC then
             let readIn (h d x : Nat) : UInt16 := (readOpt (n * sC + c) (h * sD + d) x).getD 0x0000
             some (evalPeReduceCell sH sD w kind readIn)
           else none)
-        (peRedDstWriter_wf hsDst hsN0 hsC0)
+        (fun _ => rfl) (peRedDstWriter_wf hsDst hsN0 hsC0)
         (fun hDt => touches_l2Covered_of_range (peRedDst_base_ext_even hsDst) (hF4 hDt)) hF6
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, peRedDstWriter]; cases s.src1Buf t <;> rfl)
-        (fun hNe s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]; cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
     | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_dispatch (tgt := dst.target) (wr := peRedDstWriter dst sN sC)
+      exact action_r_custom (tgt := dst.target) (wr := peRedDstWriter dst sN sC)
+        (writeProg := fun p v => p.writePeRedBuf dst sN sC (fun n c => v n c 0))
+        (fun _ => rfl)
+        (fun p v => by unfold writeProgTarget ProgState.writePeRedBuf peRedDstWriter; cases dst.target <;> rfl)
         (peRedDstWriter_wf hsDst hsN0 hsC0) hDstNoIn
         (fun hNe => touches_dramCovered_of_range (peRedDst_base_ext_even hsDst) (hF5 hNe))
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt])
-        (fun hNe s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, execAction]
-          cases hDt : dst.target with
-          | l2 => exact absurd hDt hNe
-          | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-            cases s.resBuf t with | none => rfl | some v =>
-              have hEqW : writeProgTarget s.prog dst.target (peRedDstWriter dst sN sC) v =
-                  s.prog.writePeRedBuf dst sN sC (fun n c => v n c 0) := by
-                unfold writeProgTarget ProgState.writePeRedBuf peRedDstWriter; cases dst.target <;> rfl
-              rw [← hDt]; dsimp only; rw [hEqW]; cases s.prog.writePeRedBuf dst sN sC (fun n c => v n c 0) <;> rfl)
-  | neChannelReduce cin h w kind src dst srcStage? dstStage? =>
-    rw [hOp] at hAt hW hF
-    rcases hW with ⟨hcin0, hh0, hw0, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
-    rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
-    cases m with
-    | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
-      exact action_s1_memPort (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..)
-        hsSrc hSrcNoOut hF1 hF2 hF3
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
-    | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_c_dispatch (wr := memPortWriter dst.port 1 h w) (dstStage? := dstStage?) (need2 := false)
-        (mkOut := fun readOpt _ ch oy ox =>
-          let readIn (c y x : Nat) : UInt16 := (readOpt c y x).getD 0x0000
-          if ch < 1 ∧ oy < h ∧ ox < w then
-            some (evalNeChannelReducePixel cin kind readIn oy ox)
-          else none)
-        (memPortWriter_wf hsDst Nat.zero_lt_one hh0 hw0)
-        (fun hDt => touches_l2Covered_of_range (mf_port_base_ext_even hsDst) (hF4 hDt)) hF6
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, memPortWriter]; cases s.src1Buf t <;> rfl)
-        (fun hNe s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]; cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
-    | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_memPort (t := t) (c := 1) (h := h) (w := w) (dst := dst)
-        (fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; cases dst.target <;> rfl)
-        hsDst Nat.zero_lt_one hh0 hw0 hDstNoIn hF5
   | neView batchN c h w transposeCW src dst srcStage? dstStage? =>
     rw [hOp] at hAt hW hF
     let outC := (if transposeCW then (w, c) else (c, w)).1
@@ -904,22 +892,19 @@ private theorem action_of_microStep
       dsimp only [outC]; rcases hW with ⟨_, hc0, _, hw0, _⟩; cases transposeCW <;> assumption
     rcases hW with ⟨hb0, hc0, hh0, hw0, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
     rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
+    unfold machineMicroStep; rw [hAt]; dsimp only
     cases m with
     | s1 t =>
-      dsimp only [MicroOp.task] at hAt hF1 hF2 hF3 ⊢
       exact ⟨.load t (some ⟨batchN * c, h, w, src.target,
           fun nc y x => src.offset (nc / c) (nc % c) y x⟩) none srcStage?,
-        fun s => by simp only [machineMicroStep, MicroOp.task, hAt]; exact exec_load1_eq ..,
+        fun s => exec_load1_eq ..,
         rfl, loadPortWf_of_range (fun nc hnc y hy x hx =>
           ⟨neViewSrc_offset_even hsSrc _ _ _ _,
            neViewSrc_offset_in_extent hsSrc
              (Nat.div_lt_of_lt_mul (Nat.mul_comm batchN c ▸ hnc)) (Nat.mod_lt nc hc0) hy hx⟩)
           hSrcNoOut hF1 hF2, trivial, hF3⟩
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
+    | s2 t => exact ⟨.noop, fun _ => rfl, trivial⟩
     | c t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
       let outValOf (readOpt : Nat → Nat → Nat → Option UInt16) (ni oc y ox : Nat) : Option UInt16 :=
         if ni < batchN ∧ oc < outC ∧ y < h ∧ ox < outW then
           let (ic, ix) := if transposeCW then (ox, oc) else (oc, ox)
@@ -930,11 +915,11 @@ private theorem action_of_microStep
         (neViewDstWriter_wf hsDst)
         (fun hDt => touches_l2Covered_of_range (neViewDst_base_ext_even hsDst) (hF4 hDt)) hF6
         (fun hDt s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, neViewDstWriter]
+          unfold execAction fetchSrcs; dsimp only [neViewDstWriter]
           cases s.src1Buf t with
           | none => rfl
           | some readOpt =>
-            dsimp only; congr 1; congr 1; congr 1
+            rw [hDt]; dsimp only; congr 1; congr 1; congr 1
             apply writeNeViewDstRegion_val_congr
             intro ni _ oc hoc y _ ox _
             have hd : (ni * outC + oc) / outC = ni := by
@@ -943,44 +928,40 @@ private theorem action_of_microStep
               rw [Nat.mul_comm ni outC, Nat.mul_add_mod, Nat.mod_eq_of_lt hoc]
             dsimp only [outValOf, outC] at hd hm' ⊢; rw [hd, hm'])
         (fun hNe s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]
+          unfold execAction fetchSrcs; dsimp only
           cases s.src1Buf t with | none => rfl | some _ => cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl)
     | r t =>
-      dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
-      exact action_r_dispatch (tgt := dst.target) (wr := neViewDstWriter dst batchN outC h outW)
+      exact action_r_custom (tgt := dst.target) (wr := neViewDstWriter dst batchN outC h outW)
+        (writeProg := fun p v => p.writeNeViewBuf dst batchN outC h outW (fun ni oc y ox => v (ni * outC + oc) y ox))
+        (fun _ => rfl)
+        (fun p v => by unfold writeProgTarget ProgState.writeNeViewBuf neViewDstWriter; cases dst.target <;> rfl)
         (neViewDstWriter_wf hsDst) hDstNoIn
         (fun hNe => touches_dramCovered_of_range (neViewDst_base_ext_even hsDst) (hF5 hNe))
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt])
-        (fun hNe s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, execAction]
-          cases hDt : dst.target with
-          | l2 => exact absurd hDt hNe
-          | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-            cases s.resBuf t with | none => rfl | some v =>
-              have hEqW : writeProgTarget s.prog dst.target (neViewDstWriter dst batchN outC h outW) v =
-                  s.prog.writeNeViewBuf dst batchN outC h outW (fun ni oc y ox => v (ni * outC + oc) y ox) := by
-                unfold writeProgTarget ProgState.writeNeViewBuf neViewDstWriter; cases dst.target <;> rfl
-              rw [← hDt]; dsimp only; rw [hEqW]
-              cases s.prog.writeNeViewBuf dst batchN outC h outW (fun ni oc y ox => v (ni * outC + oc) y ox) <;> rfl)
   | neMatmul b mm k n scaleBits kern src dst srcStage? dstStage? =>
     rw [hOp] at hAt hW hF
     rcases hW with ⟨hb0, hm0, hk0, hn0, hsKern, hsSrc, hsDst, _, _, _, _, hKernNoOut, hSrcNoOut, hDstNoIn, _⟩
     rcases hF with ⟨hFK, hFS1, hFS2, hFS3, hFD1, hFD2, hFD3⟩
+    unfold machineMicroStep; rw [hAt]; dsimp only
     cases m with
     | s1 t =>
-      dsimp only [MicroOp.task] at hAt hFK hFS1 hFS2 hFS3 ⊢
       refine ⟨.load t (some ⟨b, k, n, src.target, fun bi ki ni => src.offset bi ki ni⟩)
         (some ⟨b, mm, k, kern.target, fun bi mi ki => kern.offset bi mi ki⟩) srcStage?, ?_, ?_⟩
       · intro s
-        simp only [machineMicroStep, MicroOp.task, hAt, execAction, readLoadPair, readOptLoad, readLoad, setOptBuf]
+        simp only [execAction, readLoadPair, readOptLoad, readLoad, setOptBuf]
         cases s.prog.readBuf kern.target with
         | error _ => rfl
-        | ok _ =>
-          dsimp only; split
-          · rfl
-          · cases s.prog.readBuf src.target with
+        | ok kernBuf =>
+          dsimp only
+          cases (!allCoords b mm k fun bi mi ki =>
+              (if bi < b ∧ mi < mm ∧ ki < k then kernBuf.getD (kern.offset bi mi ki / 2) none else none).isSome) with
+          | true => rfl
+          | false =>
+            cases s.prog.readBuf src.target with
             | error _ => rfl
-            | ok _ => dsimp only; split <;> rfl
+            | ok srcBuf =>
+              dsimp only
+              cases (!allCoords b k n fun bi ki ni =>
+                (if bi < b ∧ ki < k ∧ ni < n then srcBuf.getD (src.offset bi ki ni / 2) none else none).isSome) <;> rfl
       · refine ⟨rfl,
           loadPortWf_of_range
             (fun bi hbi ki hki ni hni => ⟨neMatmulSrc_offset_even hsSrc bi ki ni, neMatmulSrc_offset_in_extent hsSrc hbi hki hni⟩)
@@ -990,42 +971,26 @@ private theorem action_of_microStep
              fun hL2 => absurd hL2 hsKern.2.1,
              fun _ => hFK bi hbi mi hmi ki hki⟩, hKernNoOut⟩,
           hFS3⟩
-    | s2 t =>
-      dsimp only [MicroOp.task] at hAt
-      exact ⟨.noop, fun s => by simp only [machineMicroStep, MicroOp.task, hAt, execAction], trivial⟩
+    | s2 t => exact ⟨.noop, fun _ => rfl, trivial⟩
     | c t =>
-      dsimp only [MicroOp.task] at hAt hFD1 hFD2 hFD3 ⊢
-      exact action_c_dispatch (wr := neMatmulDstWriter dst b mm n) (dstStage? := dstStage?) (need2 := true)
+      exact action_c_need2 (wr := neMatmulDstWriter dst b mm n) (dstStage? := dstStage?)
         (mkOut := fun readBOpt readAOpt bi mi ni =>
           if bi < b ∧ mi < mm ∧ ni < n then
             some (evalNeMatmulCell k scaleBits
               (fun ki => (readAOpt bi mi ki).getD 0x0000)
               (fun ki => (readBOpt bi ki ni).getD 0x0000))
           else none)
-        (neMatmulDstWriter_wf hsDst)
-        (fun hDt i hT =>
-          have ⟨hlo, hhi⟩ := neMatmulDst_touches_in_extent hsDst hT
-          l2Covered_sub (hFD1 hDt) hlo hhi)
+        (fun _ => rfl) (neMatmulDstWriter_wf hsDst)
+        (fun hDt i hT => by
+          obtain ⟨hlo, hhi⟩ := neMatmulDst_touches_in_extent hsDst hT
+          exact l2Covered_sub (hFD1 hDt) hlo hhi)
         hFD3
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt, execAction, fetchSrcs, neMatmulDstWriter]; cases s.src1Buf t <;> cases s.src2Buf t <;> rfl)
-        (fun hNe s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, execAction, fetchSrcs]
-          cases s.src1Buf t <;> cases s.src2Buf t <;> first | rfl | (cases hDt : dst.target <;> first | exact absurd hDt hNe | rfl))
     | r t =>
-      dsimp only [MicroOp.task] at hAt hFD1 hFD2 hFD3 ⊢
-      exact action_r_dispatch (tgt := dst.target) (wr := neMatmulDstWriter dst b mm n)
+      exact action_r_custom (tgt := dst.target) (wr := neMatmulDstWriter dst b mm n)
+        (writeProg := fun p v => p.writeNeMatmulBuf dst b mm n v)
+        (fun _ => rfl)
+        (fun p v => by unfold writeProgTarget ProgState.writeNeMatmulBuf neMatmulDstWriter; cases dst.target <;> rfl)
         (neMatmulDstWriter_wf hsDst) hDstNoIn hFD2
-        (fun hDt s => by simp only [machineMicroStep, MicroOp.task, hAt, hDt])
-        (fun hNe s => by
-          simp only [machineMicroStep, MicroOp.task, hAt, execAction]
-          cases hDt : dst.target with
-          | l2 => exact absurd hDt hNe
-          | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-            cases s.resBuf t with | none => rfl | some v =>
-              have hEqW : writeProgTarget s.prog dst.target (neMatmulDstWriter dst b mm n) v =
-                  s.prog.writeNeMatmulBuf dst b mm n v := by
-                unfold writeProgTarget ProgState.writeNeMatmulBuf neMatmulDstWriter; cases dst.target <;> rfl
-              rw [← hDt]; dsimp only; rw [hEqW]; cases s.prog.writeNeMatmulBuf dst b mm n v <;> rfl)
 
 private theorem fun_update_comm {α : Type} {t1 t2 : Nat} (hne : t1 ≠ t2) (v1 v2 : α) (f : Nat → α) :
     (fun k => if k == t2 then v2 else if k == t1 then v1 else f k) =
@@ -1052,10 +1017,10 @@ private theorem load_read_invariant_under_l2
   | l2 =>
     simp only [ProgState.readBuf]
     funext ch y x
-    split
-    · rename_i hB
+    by_cases hB : ch < c ∧ y < h ∧ x < w
+    · simp only [hB, and_self, ↓reduceIte]
       exact (hL2Eq ht ch hB.1 y hB.2.1 x hB.2.2).symm
-    · rfl
+    · simp only [hB, ↓reduceIte]
   | inputSurf a sp | outputSurf a sp | scratch sp =>
     have hEq := readBuf_with_l2 st l2' (tgt := tgt) (by rw [ht]; intro hc; cases hc)
     rw [ht] at hEq; rw [hEq]
@@ -1081,13 +1046,14 @@ private theorem writeProgTarget_readBuf_invariant
   | inputSurf a sp => exact absurd hdt (hDstNoIn a sp)
   | outputSurf a sp =>
     rw [hdt] at hWr; unfold writeProgTarget at hWr; dsimp only at hWr
-    split at hWr
-    · cases hWr
+    cases hA : st.outputs.any (fun q => q.1.sect.addr == a) with
+    | false => rw [hA] at hWr; cases hWr
+    | true =>
+      rw [hA] at hWr; cases hWr
       cases hst : srcTgt with
       | outputSurf a2 sp2 => exact absurd hst (hSrcNoOut a2 sp2)
       | inputSurf _ _ => simp only [ProgState.readBuf]; cases st.inputs.find? _ <;> trivial
       | l2 | scratch _ => rfl
-    · cases hWr
   | scratch sp1 =>
     rw [hdt] at hWr; simp only [writeProgTarget, Except.ok.injEq] at hWr; subst hWr
     cases hst : srcTgt with
@@ -1097,11 +1063,11 @@ private theorem writeProgTarget_readBuf_invariant
     | scratch sp2 =>
       simp only [ProgState.readBuf]
       funext ch y x
-      split
-      · rename_i hB
+      by_cases hB : ch < c ∧ y < h ∧ x < w
+      · simp only [hB, and_self, ↓reduceIte]
         exact (hWrWf.2.2.1 st.scratch outVal (offAt ch y x / 2)
           (hScrDisj sp1 sp2 hdt hst ch hB.1 y hB.2.1 x hB.2.2)).symm
-      · rfl
+      · simp only [hB, ↓reduceIte]
 
 private def MicroAction.rank : MicroAction → Nat
   | .noop => 0
@@ -1121,11 +1087,16 @@ private theorem microOpsConflict_symm {fps : Array VerifiedTaskFootprint} {m1 m2
 
 private theorem readLoad_error_eq {st : ProgState} {c h w : Nat} {tgt : MemTarget}
     {offAt : Nat → Nat → Nat → Nat} {e : String}
-    (h : readLoad st c h w tgt offAt = .error e) : e = microOpErr := by
-  unfold readLoad at h
+    (hErr : readLoad st c h w tgt offAt = .error e) : e = microOpErr := by
+  unfold readLoad at hErr
   cases hR : st.readBuf tgt with
-  | error _ => rw [hR] at h; cases h; rfl
-  | ok _ => rw [hR] at h; dsimp only at h; split at h <;> cases h; rfl
+  | error _ => rw [hR] at hErr; cases hErr; rfl
+  | ok srcBuf =>
+    rw [hR] at hErr; dsimp only at hErr
+    cases hAll : (!allCoords c h w fun ch y x =>
+      (if ch < c ∧ y < h ∧ x < w then srcBuf.getD (offAt ch y x / 2) none else none).isSome) <;>
+      rw [hAll] at hErr <;> cases hErr
+    rfl
 
 private theorem readLoad_eq_of_inv {st1 st2 : ProgState} {c h w : Nat} {tgt : MemTarget}
     {offAt : Nat → Nat → Nat → Nat}
@@ -1183,7 +1154,7 @@ private theorem readLoad_poison_of_loadPortWf
   | none => rw [hsr] at hr; cases hr
   | some r0 =>
     rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
-    have ⟨hev, hl2, _⟩ := hLP.1 ch hch y hy x hx
+    obtain ⟨hev, hl2, _⟩ := hLP.1 ch hch y hy x hx
     exact even_disj_range hev (l2_disjoint_of_not_conflict ht1 ht2 hne hNoConf (Or.inr rfl) (hl2 htL2) (hStg r hsr))
 
 private theorem readLoad_writer_l2_of_loadPortWf
@@ -1201,7 +1172,7 @@ private theorem readLoad_writer_l2_of_loadPortWf
   intro htL2 ch hch y hy x hx
   apply hWrWf.2.2.1 st.l2 outVal (offAt ch y x / 2)
   intro hT
-  have ⟨hev, hl2, _⟩ := hLP.1 ch hch y hy x hx
+  obtain ⟨hev, hl2, _⟩ := hLP.1 ch hch y hy x hx
   exact even_cell_disj_contra hev
     (l2_disjoint_of_not_conflict ht1 ht2 hne hNoConf (Or.inr rfl) (hl2 htL2) (hWrL2 _ hT))
 
@@ -1220,7 +1191,7 @@ private theorem readLoad_drain_of_loadPortWf
   apply readLoad_writeProgTarget hWrWf hDstNeL2 hDstNoIn hLP.2 _ hWr
   intro sp1 sp2 hdt2 hst1 ch hch y hy x hx hT
   have hSrcNeL2 : srcTgt ≠ .l2 := by rw [hst1]; intro hc; cases hc
-  have ⟨hev, _, hdram⟩ := hLP.1 ch hch y hy x hx
+  obtain ⟨hev, _, hdram⟩ := hLP.1 ch hch y hy x hx
   exact even_cell_disj_contra hev
     (dram_disjoint_of_not_conflict ht1 ht2 hne hNoConf (Or.inr rfl)
       (Or.inl ⟨sp2, sp1, hst1, hdt2⟩) (hdram hSrcNeL2) (hWrDram _ hT))
@@ -1247,12 +1218,12 @@ private theorem outputs_map_any_eq (outs : Array (ValidatedSurface × Surface UI
     (a1 a2 : UInt64) (wr : SurfaceWriter) (v : Nat → Nat → Nat → Option UInt16) :
     (outs.map fun q => if q.1.sect.addr == a2 then (q.1, wr.apply q.2 v) else q).any
       (fun q => q.1.sect.addr == a1) = outs.any (fun q => q.1.sect.addr == a1) := by
+  have hFst : ∀ q : ValidatedSurface × Surface UInt16,
+      (if (q.1.sect.addr == a2) = true then (q.1, wr.apply q.2 v) else q).1 = q.1 := fun q => by
+    cases q.1.sect.addr == a2 <;> rfl
   apply Bool.eq_iff_iff.mpr
   rw [Array.any_iff_exists, Array.any_iff_exists]
-  simp only [Array.size_map, Array.getElem_map]
-  constructor
-  · rintro ⟨i, hi, hq⟩; refine ⟨i, hi, ?_⟩; split at hq <;> exact hq
-  · rintro ⟨i, hi, hq⟩; refine ⟨i, hi, ?_⟩; split <;> exact hq
+  simp only [Array.size_map, Array.getElem_map, hFst]
 
 private theorem fetchSrcs_with_prog (s : MicroProgState) (p : ProgState) (t : Nat) (need2 : Bool)
     (mk : (Nat → Nat → Nat → Option UInt16) → (Nat → Nat → Nat → Option UInt16) →
@@ -1475,15 +1446,12 @@ private theorem execAction_comm_distinct_le
       simp only [execAction]
       cases hE1 : fetchSrcs s m1.task need1 mk1 <;> cases hRes : s.resBuf m2.task
       · rfl
-      · simp only [bind, Except.bind]
-        cases writeProgTarget s.prog tgt2 wr2 _ <;> simp only [execAction, fetchSrcs_with_prog, hE1]
+      · simp only [bind, Except.bind]; cases writeProgTarget s.prog tgt2 wr2 _ <;> simp only [execAction, fetchSrcs_with_prog, hE1]
       · simp only [execAction, bind, Except.bind, hRes]
       · rename_i v1 outVal
         have hWL2 := writeProgTarget_with_l2 s.prog (wr1.apply s.prog.l2 v1) hNeL2 wr2 outVal
         cases hWr : writeProgTarget s.prog tgt2 wr2 outVal with
-        | error _ =>
-          rw [hWr] at hWL2; simp only [Except.map] at hWL2
-          simp only [execAction, bind, Except.bind, hRes, hWr, hWL2]
+        | error _ => rw [hWr] at hWL2; simp only [Except.map] at hWL2; simp only [execAction, bind, Except.bind, hRes, hWr, hWL2]
         | ok _ =>
           have hL2Eq := writeProgTarget_nonL2_l2 hNeL2 hWr
           rw [hWr] at hWL2; simp only [Except.map] at hWL2
@@ -1491,8 +1459,7 @@ private theorem execAction_comm_distinct_le
   | computeDma t1 dstStg1 need1 mk1 =>
     rcases hw1 with ⟨rfl, hstg1⟩
     cases a2 with
-    | noop | load _ _ _ _ | computeL2 _ _ _ _ =>
-      exact absurd hrank (Nat.not_le_of_gt (nat_lt_of_ble rfl))
+    | noop | load _ _ _ _ | computeL2 _ _ _ _ => exact absurd hrank (Nat.not_le_of_gt (nat_lt_of_ble rfl))
     | computeDma t2 dstStg2 need2 mk2 =>
       rcases hw2 with ⟨rfl, hstg2⟩
       simp only [execAction]
@@ -1507,15 +1474,12 @@ private theorem execAction_comm_distinct_le
       simp only [execAction]
       cases hE1 : fetchSrcs s m1.task need1 mk1 <;> cases hRes : s.resBuf m2.task
       · rfl
-      · simp only [bind, Except.bind]
-        cases writeProgTarget s.prog tgt2 wr2 _ <;> simp only [execAction, fetchSrcs_with_prog, hE1]
+      · simp only [bind, Except.bind]; cases writeProgTarget s.prog tgt2 wr2 _ <;> simp only [execAction, fetchSrcs_with_prog, hE1]
       · simp only [execAction, bind, Except.bind, hneB, Bool.false_eq_true, ↓reduceIte, hRes]
       · rename_i v1 outVal
         have hWL2 := writeProgTarget_with_l2 s.prog (poisonRanges s.prog.l2 dstStg1.toList) hNeL2 wr2 outVal
         cases hWr : writeProgTarget s.prog tgt2 wr2 outVal with
-        | error _ =>
-          rw [hWr] at hWL2; simp only [Except.map] at hWL2
-          simp only [execAction, bind, Except.bind, hneB, Bool.false_eq_true, ↓reduceIte, hRes, hWr, hWL2]
+        | error _ => rw [hWr] at hWL2; simp only [Except.map] at hWL2; simp only [execAction, bind, Except.bind, hneB, Bool.false_eq_true, ↓reduceIte, hRes, hWr, hWL2]
         | ok _ =>
           have hL2Eq := writeProgTarget_nonL2_l2 hNeL2 hWr
           rw [hWr] at hWL2; simp only [Except.map] at hWL2
@@ -1606,6 +1570,25 @@ private theorem execAction_comm_distinct
   · exact (execAction_comm_distinct_le (Nat.le_of_not_ge hle) ht2 ht1 hne.symm
       (fun hc => hNoConf (microOpsConflict_symm hc)) hw2 hw1 s).symm
 
+private theorem readLoad_bcast_poison_of_disj {c h w cs hs ws : Nat} {src : MemRegion} {stg : Option L2Range}
+    (hc0 : 0 < c) (hh0 : 0 < h) (hw0 : 0 < w)
+    (hcS : cs = 1 ∨ cs = c) (hhS : hs = 1 ∨ hs = h) (hwS : ws = 1 ∨ ws = w)
+    (hStr : mfPortStridesOk src.port cs hs ws) (st : ProgState)
+    (hDisj : src.target = .l2 → ∀ r, stg = some r →
+      r.hi ≤ src.port.base ∨ src.port.base + src.port.extent cs hs ws ≤ r.lo) :
+    readLoad { st with l2 := poisonRanges st.l2 stg.toList } c h w src.target
+      (fun a b d => src.port.offset (bcastIdx cs a) (bcastIdx hs b) (bcastIdx ws d)) =
+    readLoad st c h w src.target
+      (fun a b d => src.port.offset (bcastIdx cs a) (bcastIdx hs b) (bcastIdx ws d)) :=
+  readLoad_with_l2 fun htl2 a ha b hb d hd => by
+    apply poisonRanges_getD_outside; intro r hr
+    cases hsr : stg with
+    | none => rw [hsr] at hr; cases hr
+    | some r0 =>
+      rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
+      obtain ⟨hlo, hhi⟩ := mf_port_offset_in_extent hStr (bcastIdx_lt hc0 hcS ha) (bcastIdx_lt hh0 hhS hb) (bcastIdx_lt hw0 hwS hd)
+      exact even_disj_range_of_in_extent (mf_port_offset_even hStr _ _ _) hlo hhi (hDisj htl2 r hsr)
+
 private theorem machineMicroStep_comm_s1_s2
     {ops : Array DecodedTaskOp} {t : Nat} (ht : t < ops.size)
     (hWf : DecodedTaskOpWf ops[t]) (s : MicroProgState) :
@@ -1617,59 +1600,40 @@ private theorem machineMicroStep_comm_s1_s2
     rw [hOp] at hWf
     rcases hWf with ⟨hc0, hh0, hw0, hc1, hh1, hw1, hc2, hh2, hw2, hs1, hs2, _,
       _, _, _, _, _, _, _, _, _, hL2⟩
-    have hRL12 := readLoad_with_l2 (c := c) (h := h) (w := w)
-      (tgt := src2.target) (st := s.prog) (l2' := poisonRanges s.prog.l2 stg1.toList)
-      (offAt := fun a b d => src2.port.offset (bcastIdx c2 a) (bcastIdx h2 b) (bcastIdx w2 d))
-      (fun ht2l2 a ha b hb d hd => by
-        apply poisonRanges_getD_outside; intro r hr
-        have hev := mf_port_offset_even hs2 (bcastIdx c2 a) (bcastIdx h2 b) (bcastIdx w2 d)
-        have ⟨hlo, hhi⟩ := mf_port_offset_in_extent hs2 (bcastIdx_lt hc0 hc2 ha) (bcastIdx_lt hh0 hh2 hb) (bcastIdx_lt hw0 hw2 hd)
-        cases hsr : stg1 with
-        | none => rw [hsr] at hr; cases hr
-        | some r0 =>
-          rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
-          have hd := checkIntraTaskL2_pairs hL2 (l1 := (l2AccessOfRegion src1 c1 h1 w1 false).toList)
-            (l2 := { range := { lo := src2.port.base, hi := src2.port.base + src2.port.extent c2 h2 w2 }, isWrite := false } ::
-                   ((stg2.map fun r => { range := r, isWrite := true : L2Access }).toList ++
-                    (l2AccessOfRegion dst c h w true).toList ++
-                    (dstStg.map fun r => { range := r, isWrite := true : L2Access }).toList))
-            (a := { range := r, isWrite := true })
-            (b := { range := { lo := src2.port.base, hi := src2.port.base + src2.port.extent c2 h2 w2 }, isWrite := false })
-            (by simp [twoSrcL2Accesses, hsr, l2AccessOfRegion, ht2l2, List.append_assoc])
-            (List.mem_cons_self ..) (Or.inl rfl)
-          unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
-          exact even_disj_range_of_in_extent hev hlo hhi hd)
-    have hRL21 := readLoad_with_l2 (c := c) (h := h) (w := w)
-      (tgt := src1.target) (st := s.prog) (l2' := poisonRanges s.prog.l2 stg2.toList)
-      (offAt := fun a b d => src1.port.offset (bcastIdx c1 a) (bcastIdx h1 b) (bcastIdx w1 d))
-      (fun ht1l2 a ha b hb d hd => by
-        apply poisonRanges_getD_outside; intro r hr
-        have hev := mf_port_offset_even hs1 (bcastIdx c1 a) (bcastIdx h1 b) (bcastIdx w1 d)
-        have ⟨hlo, hhi⟩ := mf_port_offset_in_extent hs1 (bcastIdx_lt hc0 hc1 ha) (bcastIdx_lt hh0 hh1 hb) (bcastIdx_lt hw0 hw1 hd)
-        cases hsr : stg2 with
-        | none => rw [hsr] at hr; cases hr
-        | some r0 =>
-          rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
-          have hd := checkIntraTaskL2_pairs hL2 (l1 := [])
-            (l2 := (stg1.map fun r => { range := r, isWrite := true : L2Access }).toList ++
-                   (l2AccessOfRegion src2 c2 h2 w2 false).toList ++
-                   ({ range := r, isWrite := true } ::
-                    ((l2AccessOfRegion dst c h w true).toList ++
-                     (dstStg.map fun r => { range := r, isWrite := true : L2Access }).toList)))
-            (a := { range := { lo := src1.port.base, hi := src1.port.base + src1.port.extent c1 h1 w1 }, isWrite := false })
-            (b := { range := r, isWrite := true })
-            (by simp [twoSrcL2Accesses, hsr, l2AccessOfRegion, ht1l2, List.append_assoc])
-            (by simp) (Or.inr rfl)
-          unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
-          exact even_disj_range_of_in_extent hev hlo hhi (hd.elim Or.inr Or.inl))
+    have hRL12 := readLoad_bcast_poison_of_disj (stg := stg1) hc0 hh0 hw0 hc2 hh2 hw2 hs2 s.prog fun ht2l2 r hsr => by
+      have hd := checkIntraTaskL2_pairs hL2 (l1 := (l2AccessOfRegion src1 c1 h1 w1 false).toList)
+        (l2 := { range := { lo := src2.port.base, hi := src2.port.base + src2.port.extent c2 h2 w2 }, isWrite := false } ::
+               ((stg2.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+                (l2AccessOfRegion dst c h w true).toList ++
+                (dstStg.map fun r => { range := r, isWrite := true : L2Access }).toList))
+        (a := { range := r, isWrite := true })
+        (b := { range := { lo := src2.port.base, hi := src2.port.base + src2.port.extent c2 h2 w2 }, isWrite := false })
+        (by simp only [twoSrcL2Accesses, hsr, l2AccessOfRegion, ht2l2, Option.map_some, Option.toList_some,
+              List.cons_append, List.nil_append, List.append_assoc])
+        (List.mem_cons_self ..) (Or.inl rfl)
+      unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd; exact hd
+    have hRL21 := readLoad_bcast_poison_of_disj (stg := stg2) hc0 hh0 hw0 hc1 hh1 hw1 hs1 s.prog fun ht1l2 r hsr => by
+      have hd := checkIntraTaskL2_pairs hL2 (l1 := [])
+        (l2 := (stg1.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+               (l2AccessOfRegion src2 c2 h2 w2 false).toList ++
+               ({ range := r, isWrite := true } ::
+                ((l2AccessOfRegion dst c h w true).toList ++
+                 (dstStg.map fun r => { range := r, isWrite := true : L2Access }).toList)))
+        (a := { range := { lo := src1.port.base, hi := src1.port.base + src1.port.extent c1 h1 w1 }, isWrite := false })
+        (b := { range := r, isWrite := true })
+        (by simp only [twoSrcL2Accesses, hsr, l2AccessOfRegion, ht1l2, Option.map_some, Option.toList_some,
+              List.cons_append, List.nil_append, List.append_assoc])
+        (List.mem_append.mpr (Or.inr (List.mem_cons_self ..))) (Or.inr rfl)
+      unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
+      exact hd.elim Or.inr Or.inl
     have hStep1 : ∀ st, machineMicroStep ops (.s1 t) st =
         execAction (.load t (some ⟨c, h, w, src1.target,
           fun a b d => src1.port.offset (bcastIdx c1 a) (bcastIdx h1 b) (bcastIdx w1 d)⟩) none stg1) st := fun st => by
-      simp only [machineMicroStep, MicroOp.task, hAt, hOp]; exact exec_load1_eq ..
+      unfold machineMicroStep; dsimp only [MicroOp.task]; rw [hAt, hOp]; exact exec_load1_eq ..
     have hStep2 : ∀ st, machineMicroStep ops (.s2 t) st =
         execAction (.load t none (some ⟨c, h, w, src2.target,
           fun a b d => src2.port.offset (bcastIdx c2 a) (bcastIdx h2 b) (bcastIdx w2 d)⟩) stg2) st := fun st => by
-      simp only [machineMicroStep, MicroOp.task, hAt, hOp]; exact exec_load2_eq ..
+      unfold machineMicroStep; dsimp only [MicroOp.task]; rw [hAt, hOp]; exact exec_load2_eq ..
     rw [hStep1 s, hStep2 s]
     simp only [execAction, readLoadPair, readOptLoad, setOptBuf]
     cases hE1 : readLoad s.prog c h w src1.target (fun a b d => src1.port.offset (bcastIdx c1 a) (bcastIdx h1 b) (bcastIdx w1 d)) <;>
@@ -1681,9 +1645,17 @@ private theorem machineMicroStep_comm_s1_s2
         hRL12, hRL21, hE1, hE2, poisonRanges_comm]
   | _ =>
     have h2 : ∀ st, machineMicroStep ops (.s2 t) st = .ok st := fun st => by
-      simp only [machineMicroStep, MicroOp.task, hAt, hOp]
+      unfold machineMicroStep; dsimp only [MicroOp.task]; rw [hAt, hOp]
     rw [h2 s]
     cases h1 : machineMicroStep ops (.s1 t) s <;> simp only [bind, Except.bind, h2, h1]
+
+private theorem machineMicroStep_comm_of_oob {ops : Array DecodedTaskOp} {m1 m2 : MicroOp}
+    (hOob : ¬ m1.task < ops.size) (s : MicroProgState) :
+    (machineMicroStep ops m1 s >>= machineMicroStep ops m2) =
+    (machineMicroStep ops m2 s >>= machineMicroStep ops m1) := by
+  have hNone : ops[m1.task]? = none := Array.getElem?_eq_none (Nat.not_lt.mp hOob)
+  have hStep : ∀ st, machineMicroStep ops m1 st = .ok st := fun st => by unfold machineMicroStep; rw [hNone]
+  rw [hStep s]; cases hM2 : machineMicroStep ops m2 s <;> simp only [bind, Except.bind, hStep, hM2]
 
 /-- Concrete `FootprintRespecting` instance for `machineMicroStep ops` over all `MicroProgState`s. -/
 theorem machineMicroStep_footprintRespecting
@@ -1691,7 +1663,7 @@ theorem machineMicroStep_footprintRespecting
     {ops : Array DecodedTaskOp} {fps : Array VerifiedTaskFootprint}
     (hSz : ops.size = fps.size)
     (hWf : ∀ i (hi : i < ops.size), DecodedTaskOpWf ops[i])
-    (hFp : ∀ i (hi : i < ops.size), TaskOpWithinFootprint info surfRes i ops[i] (fps[i]'(by omega))) :
+    (hFp : ∀ i (hi : i < ops.size), TaskOpWithinFootprint info surfRes i ops[i] (fps[i]'(hSz ▸ hi))) :
     FootprintRespecting fps (machineMicroStep ops) := by
   intro m1 m2 hNoConf s
   by_cases h1 : m1.task < ops.size
@@ -1700,29 +1672,20 @@ theorem machineMicroStep_footprintRespecting
       · have hPh : (m1.phase = 0 ∧ m2.phase = 1) ∨ (m1.phase = 1 ∧ m2.phase = 0) :=
           Classical.byContradiction fun hP => hNoConf (Or.inl ⟨heq, hP⟩)
         rcases hPh with ⟨hp1, hp2⟩ | ⟨hp1, hp2⟩
-        · cases m1 <;> cases m2 <;> simp [MicroOp.phase, MicroOp.task] at hp1 hp2 heq
-          subst heq
-          exact machineMicroStep_comm_s1_s2 h1 (hWf _ h1) s
-        · cases m1 <;> cases m2 <;> simp [MicroOp.phase, MicroOp.task] at hp1 hp2 heq
-          subst heq
-          exact (machineMicroStep_comm_s1_s2 h1 (hWf _ h1) s).symm
+        · cases m1 <;> cases m2 <;> first
+            | (cases hp1; done) | (cases hp2; done)
+            | (dsimp only [MicroOp.task] at heq h1; subst heq; exact machineMicroStep_comm_s1_s2 h1 (hWf _ h1) s)
+        · cases m1 <;> cases m2 <;> first
+            | (cases hp1; done) | (cases hp2; done)
+            | (dsimp only [MicroOp.task] at heq h1; subst heq; exact (machineMicroStep_comm_s1_s2 h1 (hWf _ h1) s).symm)
       · obtain ⟨a1, hEq1, hAw1⟩ := action_of_microStep hSz hWf hFp m1 h1
         obtain ⟨a2, hEq2, hAw2⟩ := action_of_microStep hSz hWf hFp m2 h2
-        have hL : (machineMicroStep ops m1 s >>= machineMicroStep ops m2) =
-            (execAction a1 s >>= execAction a2) := by
+        have hL : (machineMicroStep ops m1 s >>= machineMicroStep ops m2) = (execAction a1 s >>= execAction a2) := by
           rw [hEq1 s]; cases execAction a1 s <;> simp only [bind, Except.bind, hEq2]
-        have hR : (machineMicroStep ops m2 s >>= machineMicroStep ops m1) =
-            (execAction a2 s >>= execAction a1) := by
+        have hR : (machineMicroStep ops m2 s >>= machineMicroStep ops m1) = (execAction a2 s >>= execAction a1) := by
           rw [hEq2 s]; cases execAction a2 s <;> simp only [bind, Except.bind, hEq1]
-        rw [hL, hR]
-        exact execAction_comm_distinct (hSz ▸ h1) (hSz ▸ h2) heq hNoConf hAw1 hAw2 s
-    · have hNone : ops[m2.task]? = none := Array.getElem?_eq_none (Nat.not_lt.mp h2)
-      have hStep2 : ∀ st, machineMicroStep ops m2 st = .ok st := fun st => by
-        simp only [machineMicroStep, hNone]
-      rw [hStep2 s]; cases hM1 : machineMicroStep ops m1 s <;> simp only [bind, Except.bind, hStep2, hM1]
-  · have hNone : ops[m1.task]? = none := Array.getElem?_eq_none (Nat.not_lt.mp h1)
-    have hStep1 : ∀ st, machineMicroStep ops m1 st = .ok st := fun st => by
-      simp only [machineMicroStep, hNone]
-    rw [hStep1 s]; cases hM2 : machineMicroStep ops m2 s <;> simp only [bind, Except.bind, hStep1, hM2]
+        rw [hL, hR]; exact execAction_comm_distinct (hSz ▸ h1) (hSz ▸ h2) heq hNoConf hAw1 hAw2 s
+    · exact (machineMicroStep_comm_of_oob h2 s).symm
+  · exact machineMicroStep_comm_of_oob h1 s
 
 end Vane.Proofs
