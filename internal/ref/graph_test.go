@@ -712,3 +712,215 @@ func TestEvalGraphPhaseDCompareLogicalWhereArgExtremumCast(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalGraphPhaseENormActGatherIdentity(t *testing.T) {
+	// End-to-end Phase E graph exercising every new operator and dispatch path:
+	//   Inputs: x [4, 2, 4], slope [1, 1, 4], gn_scale [2, 1, 1] (opset 18 per-group),
+	//           gn_bias [2, 1, 1] (or passed via inputs/weights)
+	// Note: GraphSpec allows 1..3 inputs, so we supply x, slope, and gn_scale via inputs
+	// and test both 1-input+nodeWeights AND 3-input forms cleanly across two graphs.
+	rawJSON := `{
+		"target": "h17",
+		"inputs": [
+			{"name": "x", "c": 4, "h": 2, "w": 4},
+			{"name": "slope", "c": 1, "h": 1, "w": 4}
+		],
+		"nodes": [
+			{"id": "id0", "op": "Identity", "inputs": ["x"]},
+			{"id": "drop0", "op": "dropout", "inputs": ["id0"]},
+			{"id": "inorm", "op": "InstanceNormalization", "inputs": ["drop0"], "eps": 1e-4},
+			{"id": "gnorm21", "op": "GroupNormalization", "inputs": ["inorm"], "num_groups": 2, "eps": 1e-5},
+			{"id": "gnorm18", "op": "group_norm", "inputs": ["inorm"], "num_groups": 2},
+			{"id": "gnorm_grp", "op": "group_norm", "inputs": ["inorm"], "group": 2},
+			{"id": "hs", "op": "HardSwish", "inputs": ["gnorm21"]},
+			{"id": "mi", "op": "mish", "inputs": ["hs"]},
+			{"id": "pr2", "op": "PRelu", "inputs": ["mi", "slope"]},
+			{"id": "pr1", "op": "prelu", "inputs": ["mi"]},
+			{"id": "pr1s", "op": "prelu", "inputs": ["mi"]},
+			{"id": "se_def", "op": "Selu", "inputs": ["pr2"]},
+			{"id": "se_cus", "op": "selu", "inputs": ["pr2"], "alpha": 1.5, "gamma": 1.25},
+			{"id": "ce", "op": "Celu", "inputs": ["se_def"], "alpha": 0.5},
+			{"id": "ce_def", "op": "celu", "inputs": ["se_def"]},
+			{"id": "ss", "op": "Softsign", "inputs": ["ce"]},
+			{"id": "sh", "op": "Shrink", "inputs": ["ss"], "bias": 0.125, "lambd": 0.25},
+			{"id": "sh_def", "op": "shrink", "inputs": ["ss"]},
+			{"id": "lsm", "op": "LogSoftmax", "inputs": ["sh"], "axis": -1},
+			{"id": "lsm_def", "op": "log_softmax", "inputs": ["sh"]},
+			{"id": "gath", "op": "Gather", "inputs": ["lsm"], "axis": -3, "indices": [-1, 0, 2]},
+			{"id": "gath0", "op": "gather", "inputs": ["lsm"], "indices": [0]},
+			{"id": "gmp", "op": "GlobalMaxPool", "inputs": ["gath"]}
+		]
+	}`
+	var spec GraphSpec
+	if err := json.Unmarshal([]byte(rawJSON), &spec); err != nil {
+		t.Fatalf("unmarshal Phase E graph JSON: %v", err)
+	}
+
+	x := makeConstTensor(4, 2, 4, []float64{-2.5, -1.0, -0.25, 0.0, 0.5, 1.25, 2.0, 3.5, -0.75})
+	x.Data[0] = fp16.NegZero
+	slope := makeConstTensor(1, 1, 4, []float64{0.25, 0.5, -0.125, 1.0})
+
+	inScale := fp16Slice(1.5, 0.5, 2.0, -1.0)
+	inBias := fp16Slice(0.25, -0.5, 0.0, 0.75)
+	gn21Scale := fp16Slice(1.0, 1.5, 0.75, 1.25)
+	gn21Bias := fp16Slice(-0.25, 0.25, 0.5, -0.5)
+	gn18Scale := fp16Slice(1.25, 0.75)
+	gn18Bias := fp16Slice(0.125, -0.125)
+	pr1Slope := fp16Slice(0.25, 0.5, 0.125, -0.25)
+
+	inps := map[string]Tensor{"x": x, "slope": slope}
+	nw := map[string]GraphNodeWeights{
+		"inorm":     {Weights: inScale, Bias: inBias},
+		"gnorm21":   {Weights: gn21Scale, Bias: gn21Bias},
+		"gnorm18":   {Weights: gn18Scale, Bias: gn18Bias},
+		"gnorm_grp": {Weights: gn18Scale, Bias: gn18Bias},
+		"pr1":       {Weights: pr1Slope},
+		"pr1s":      {Weights: fp16Slice(0.25)},
+	}
+
+	gotQ, envQ, err := EvalGraphQ1516(spec, inps, nw)
+	if err != nil {
+		t.Fatalf("EvalGraphQ1516 Phase E failed: %v", err)
+	}
+	gotF, envF, err := EvalGraphF64(spec, inps, nw)
+	if err != nil {
+		t.Fatalf("EvalGraphF64 Phase E failed: %v", err)
+	}
+
+	// Q15.16 and F64 modes must match bit-for-bit across all Phase E nodes
+	for id, qT := range envQ {
+		assertExactTensor(t, "Phase E Q vs F "+id, qT, envF[id])
+	}
+
+	// Identity and Dropout must preserve exact bits AND be defensive copies (no aliasing with x)
+	assertExactTensor(t, "identity", envQ["id0"], x)
+	assertExactTensor(t, "dropout", envQ["drop0"], x)
+	envQ["id0"].Data[0] = fp16.FromFloat64(42.0)
+	envQ["drop0"].Data[1] = fp16.FromFloat64(-42.0)
+	if x.Data[0] != fp16.NegZero || x.Data[1] == fp16.FromFloat64(-42.0) {
+		t.Fatalf("identity/dropout aliased input tensor data slice")
+	}
+
+	// Manually step the entire pipeline and assert bit-exact agreement on every node
+	wInorm, _ := InstanceNormalization(x, inScale, inBias, 1e-4)
+	wGn21, _ := GroupNormalization(wInorm, gn21Scale, gn21Bias, 2, 1e-5)
+	wGn18, _ := GroupNormalization(wInorm, gn18Scale, gn18Bias, 2, 1e-5)
+	wHs, _ := HardSwish(wGn21)
+	wMi, _ := Mish(wHs)
+	wPr2, _ := PRelu(wMi, slope)
+	wPr1, _ := PRelu(wMi, Tensor{N: 1, C: 4, H: 1, W: 1, Data: pr1Slope})
+	wSeDef, _ := Selu(wPr2, DefaultSeluAlpha, DefaultSeluGamma)
+	wSeCus, _ := Selu(wPr2, 1.5, 1.25)
+	wCe, _ := Celu(wSeDef, 0.5)
+	wSs, _ := Softsign(wCe)
+	wSh, _ := Shrink(wSs, 0.125, 0.25)
+	wLsm, _ := LogSoftmax(wSh, -1)
+	wGath, _ := Gather(wLsm, -3, []int{-1, 0, 2})
+	wGmp, _ := GlobalMaxPool(wGath)
+
+	assertExactTensor(t, "inorm", envF["inorm"], wInorm)
+	assertExactTensor(t, "gnorm21", envF["gnorm21"], wGn21)
+	assertExactTensor(t, "gnorm18", envF["gnorm18"], wGn18)
+	assertExactTensor(t, "gnorm_grp", envF["gnorm_grp"], wGn18)
+	assertExactTensor(t, "hs", envF["hs"], wHs)
+	assertExactTensor(t, "mi", envF["mi"], wMi)
+	assertExactTensor(t, "pr2", envF["pr2"], wPr2)
+	assertExactTensor(t, "pr1", envF["pr1"], wPr1)
+	wPr1s, _ := PRelu(wMi, Tensor{N: 1, C: 1, H: 1, W: 1, Data: fp16Slice(0.25)})
+	assertExactTensor(t, "pr1s", envF["pr1s"], wPr1s)
+	assertExactTensor(t, "se_def", envF["se_def"], wSeDef)
+	assertExactTensor(t, "se_cus", envF["se_cus"], wSeCus)
+	assertExactTensor(t, "ce", envF["ce"], wCe)
+	wCeDef, _ := Celu(wSeDef, 1.0)
+	assertExactTensor(t, "ce_def", envF["ce_def"], wCeDef)
+	assertExactTensor(t, "ss", envF["ss"], wSs)
+	assertExactTensor(t, "sh", envF["sh"], wSh)
+	wShDef, _ := Shrink(wSs, 0.0, 0.5)
+	assertExactTensor(t, "sh_def", envF["sh_def"], wShDef)
+	assertExactTensor(t, "lsm", envF["lsm"], wLsm)
+	assertExactTensor(t, "lsm_def", envF["lsm_def"], wLsm)
+	assertExactTensor(t, "gath", envF["gath"], wGath)
+	wGath0, _ := Gather(wLsm, 0, []int{0})
+	assertExactTensor(t, "gath0", envF["gath0"], wGath0)
+	assertExactTensor(t, "gmp(Q)", gotQ, wGmp)
+	assertExactTensor(t, "gmp(F)", gotF, wGmp)
+
+	// Also verify 3-input ONNX style for InstanceNormalization and GroupNormalization
+	threeInSpec := GraphSpec{
+		Target: "h17",
+		Inputs: []GraphInputSpec{
+			{Name: "x", C: 4, H: 2, W: 4},
+			{Name: "sc", C: 4, H: 1, W: 1},
+			{Name: "bi", C: 4, H: 1, W: 1},
+		},
+		Nodes: []GraphNodeSpec{
+			{ID: "in3", Op: "instance_norm", Inputs: []string{"x", "sc", "bi"}},
+			{ID: "gn3", Op: "group_norm", Inputs: []string{"x", "sc", "bi"}, NumGroups: 2},
+		},
+	}
+	scT := Tensor{N: 1, C: 4, H: 1, W: 1, Data: inScale}
+	biT := Tensor{N: 1, C: 4, H: 1, W: 1, Data: inBias}
+	_, env3, err := EvalGraphF64(threeInSpec, map[string]Tensor{"x": x, "sc": scT, "bi": biT}, nil)
+	if err != nil {
+		t.Fatalf("3-input norm graph failed: %v", err)
+	}
+	wIn3, _ := InstanceNormalization(x, inScale, inBias, 1e-5)
+	wGn3, _ := GroupNormalization(x, inScale, inBias, 2, 1e-5)
+	assertExactTensor(t, "in3", env3["in3"], wIn3)
+	assertExactTensor(t, "gn3", env3["gn3"], wGn3)
+
+	// Fail-closed negative graph tests for Phase E ops
+	negEps := -1e-5
+	nanVal := math.NaN()
+	infVal := math.Inf(1)
+	zeroVal := 0.0
+	negVal := -0.5
+	badAx := 4
+	badNodes := []struct {
+		name string
+		node GraphNodeSpec
+		w    map[string]GraphNodeWeights
+	}{
+		{"inorm_missing_weights", GraphNodeSpec{ID: "bad", Op: "instance_norm", Inputs: []string{"x"}}, nil},
+		{"inorm_2_inputs", GraphNodeSpec{ID: "bad", Op: "instance_norm", Inputs: []string{"x", "slope"}}, nil},
+		{"inorm_neg_eps", GraphNodeSpec{ID: "bad", Op: "instance_norm", Inputs: []string{"x"}, Eps: &negEps}, map[string]GraphNodeWeights{"bad": {Weights: inScale, Bias: inBias}}},
+		{"inorm_non_1d_scale_input", GraphNodeSpec{ID: "bad", Op: "instance_norm", Inputs: []string{"x", "x", "slope"}}, nil},
+		{"gnorm_missing_groups", GraphNodeSpec{ID: "bad", Op: "group_norm", Inputs: []string{"x"}}, map[string]GraphNodeWeights{"bad": {Weights: gn21Scale, Bias: gn21Bias}}},
+		{"gnorm_conflicting_groups", GraphNodeSpec{ID: "bad", Op: "group_norm", Inputs: []string{"x"}, NumGroups: 2, Group: 4}, map[string]GraphNodeWeights{"bad": {Weights: gn21Scale, Bias: gn21Bias}}},
+		{"gnorm_bad_div", GraphNodeSpec{ID: "bad", Op: "group_norm", Inputs: []string{"x"}, NumGroups: 3}, map[string]GraphNodeWeights{"bad": {Weights: gn21Scale, Bias: gn21Bias}}},
+		{"gnorm_ambiguous_weights", GraphNodeSpec{ID: "bad", Op: "group_norm", Inputs: []string{"x", "x", "x"}, NumGroups: 2}, map[string]GraphNodeWeights{"bad": {Weights: gn18Scale, Bias: gn18Bias}}},
+		{"gmp_2_inputs", GraphNodeSpec{ID: "bad", Op: "global_max_pool", Inputs: []string{"x", "slope"}}, nil},
+		{"logsoftmax_bad_axis", GraphNodeSpec{ID: "bad", Op: "log_softmax", Inputs: []string{"x"}, Axis: &badAx}, nil},
+		{"hardswish_2_inputs", GraphNodeSpec{ID: "bad", Op: "hard_swish", Inputs: []string{"x", "slope"}}, nil},
+		{"mish_2_inputs", GraphNodeSpec{ID: "bad", Op: "mish", Inputs: []string{"x", "slope"}}, nil},
+		{"prelu_missing_weights", GraphNodeSpec{ID: "bad", Op: "prelu", Inputs: []string{"x"}}, nil},
+		{"prelu_bad_weight_len", GraphNodeSpec{ID: "bad", Op: "prelu", Inputs: []string{"x"}}, map[string]GraphNodeWeights{"bad": {Weights: fp16Slice(0.1, 0.2)}}},
+		{"prelu_ambiguous_weights", GraphNodeSpec{ID: "bad", Op: "prelu", Inputs: []string{"x", "slope"}}, map[string]GraphNodeWeights{"bad": {Weights: fp16Slice(0.1)}}},
+		{"prelu_3_inputs", GraphNodeSpec{ID: "bad", Op: "prelu", Inputs: []string{"x", "slope", "x"}}, nil},
+		{"selu_nan_alpha", GraphNodeSpec{ID: "bad", Op: "selu", Inputs: []string{"x"}, Alpha: &nanVal}, nil},
+		{"selu_inf_gamma", GraphNodeSpec{ID: "bad", Op: "selu", Inputs: []string{"x"}, Gamma: &infVal}, nil},
+		{"celu_zero_alpha", GraphNodeSpec{ID: "bad", Op: "celu", Inputs: []string{"x"}, Alpha: &zeroVal}, nil},
+		{"celu_neg_alpha", GraphNodeSpec{ID: "bad", Op: "celu", Inputs: []string{"x"}, Alpha: &negVal}, nil},
+		{"softsign_2_inputs", GraphNodeSpec{ID: "bad", Op: "softsign", Inputs: []string{"x", "slope"}}, nil},
+		{"shrink_neg_lambd", GraphNodeSpec{ID: "bad", Op: "shrink", Inputs: []string{"x"}, Lambd: &negVal}, nil},
+		{"shrink_non_numeric_bias", GraphNodeSpec{ID: "bad", Op: "shrink", Inputs: []string{"x"}, Bias: json.RawMessage(`"bad"`)}, nil},
+		{"gather_empty_indices", GraphNodeSpec{ID: "bad", Op: "gather", Inputs: []string{"x"}}, nil},
+		{"gather_oob_index", GraphNodeSpec{ID: "bad", Op: "gather", Inputs: []string{"x"}, Axis: &badAx, Indices: []int{0}}, nil},
+		{"gather_2_inputs", GraphNodeSpec{ID: "bad", Op: "gather", Inputs: []string{"x", "slope"}, Indices: []int{0}}, nil},
+		{"identity_2_inputs", GraphNodeSpec{ID: "bad", Op: "identity", Inputs: []string{"x", "slope"}}, nil},
+		{"dropout_0_inputs", GraphNodeSpec{ID: "bad", Op: "dropout", Inputs: []string{}}, nil},
+	}
+	for _, tc := range badNodes {
+		badSpec := GraphSpec{
+			Target: "h17",
+			Inputs: spec.Inputs,
+			Nodes:  []GraphNodeSpec{tc.node},
+		}
+		if _, _, err := EvalGraphQ1516(badSpec, inps, tc.w); err == nil {
+			t.Fatalf("expected EvalGraphQ1516 error for Phase E %s", tc.name)
+		}
+		if _, _, err := EvalGraphF64(badSpec, inps, tc.w); err == nil {
+			t.Fatalf("expected EvalGraphF64 error for Phase E %s", tc.name)
+		}
+	}
+}
