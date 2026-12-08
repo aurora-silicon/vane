@@ -116,8 +116,8 @@ private theorem weightsMatch_macProd {a b : Array UInt16} (h : weightsMatch a b 
   rcases h with ⟨hsz, hall⟩
   by_cases hi : idx < a.size
   · rw [← macProd_zeroNorm x (a.getD idx 0x0000), hall idx hi, macProd_zeroNorm]
-  · simp only [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : a.size ≤ idx),
-      Array.getElem?_eq_none (by omega : b.size ≤ idx)]
+  · simp only [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_of_not_lt hi),
+      Array.getElem?_eq_none (hsz ▸ Nat.le_of_not_lt hi)]
 
 private theorem convDimReg_le (n k s p o : Nat) (edgePad : Bool) :
     (if s == 1 || edgePad then n else min n ((o - 1) * s + alignUp k s - p)) ≤ n := by
@@ -138,9 +138,13 @@ private theorem convDimReg_bound_iff {n k s p o idx tap : Nat} {edgePad : Bool}
     rcases hs with rfl | rfl
     · simp
     · simp only [show ((2 : Nat) == 1) = false from rfl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-      have hAlign : k ≤ alignUp k 2 := alignUp_ge k 2
-      have hle : idx * 2 ≤ (o - 1) * 2 := Nat.mul_le_mul_right 2 (by omega)
-      omega
+      exact ⟨fun ⟨h0, hlt⟩ => ⟨h0, Int.lt_of_lt_of_le hlt (Int.ofNat_le.mpr (Nat.min_le_left _ _))⟩,
+        fun ⟨h0, hlt⟩ => ⟨h0,
+          let hPLe : p ≤ idx * 2 + tap := Int.ofNat_le.mp (Int.le_of_sub_nonneg h0)
+          Int.ofNat_sub hPLe ▸ Int.ofNat_lt.mpr (Nat.lt_min.mpr
+            ⟨Int.ofNat_lt.mp (Int.ofNat_sub hPLe ▸ hlt),
+             Nat.sub_lt_sub_right hPLe
+               (add_lt_of_le_lt (mul_le_pred_mul ho) (Nat.lt_of_lt_of_le hk (alignUp_ge k 2)))⟩)⟩⟩
 
 private theorem decodeNeConvDims_hin_win_pos {ws : Array DecodedWrite}
     {cin hin win cout hout wout : Nat}
@@ -335,19 +339,14 @@ private theorem stepNeConv_eq
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte] at hDw hDstSt
     have hNoDw := requireNone_ok_dag hDw; clear hDw
+    simp only [hKnown, hDims, hCfg, hTh, hNeCom, hKind, hWide, hF, hNeTile, hOcg, hFat, hWu,
+      hNoDw, hKern, hSrc, hDst, hDisj, hSrcSt, hDstSt, hL2, hReadSrc, hAllRead,
+      bne_self_eq_false, Bool.or_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      bind, Except.bind, pure, Except.pure]
     cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
-    | none =>
-      simp only [hKnown, hDims, hCfg, hTh, hNeCom, hKind, hWide, hF, hNeTile, hOcg, hFat, hWu,
-        hNoDw, hKern, hSrc, hDst, hDisj, hSrcSt, hDstSt, hL2, hReadSrc, hAllRead,
-        bne_self_eq_false, Bool.or_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        bind, Except.bind, pure, Except.pure]
-      cases kern.quant? with | none => rfl | some q => cases q <;> rfl
+    | none => cases kern.quant? with | none => rfl | some q => cases q <;> rfl
     | some s2 =>
-      have hv := hSrc2Val s2 hs2
-      simp only [hKnown, hDims, hCfg, hTh, hv, hNeCom, hKind, hWide, hF, hNeTile, hOcg, hFat, hWu,
-        hNoDw, hKern, hSrc, hDst, hDisj, hSrcSt, hDstSt, hL2, hReadSrc, hAllRead,
-        bne_self_eq_false, Bool.or_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        bind, Except.bind, pure, Except.pure]
+      simp only [hSrc2Val s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
       cases kern.quant? with | none => rfl | some q => cases q <;> rfl
   | true =>
     simp only [↓reduceIte] at hDw hDstSt
@@ -359,21 +358,16 @@ private theorem stepNeConv_eq
     rcases hCond with ⟨⟨⟨⟨hPgi1, hCC⟩, hCGt1⟩, hOcg0⟩, hNot1x1⟩
     have hCCb : (cin != cout) = false := by simp [hCC]
     have hOcg0b : (ocgU32.toNat != 0) = false := by simp [hOcg0]
-    have hLe1 : decide (cin ≤ 1) = false := by simp; omega
+    have hLe1 : decide (cin ≤ 1) = false := decide_eq_false (Nat.not_le_of_gt hCGt1)
     clear hDw hRest0 hRest1
+    simp only [hKnown, hDims, hCfg, hTh, hNeCom, hKind, hWide, hF, hNeTile, hOcg, hFat, hWu,
+      hDwFind, hPgiDec, hPgi1, hCCb, hOcg0b, hLe1, hNot1x1, hKern, hSrc, hDst, hDisj,
+      hSrcSt, hDstSt, hL2, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
+      Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
     cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
-    | none =>
-      simp only [hKnown, hDims, hCfg, hTh, hNeCom, hKind, hWide, hF, hNeTile, hOcg, hFat, hWu,
-        hDwFind, hPgiDec, hPgi1, hCCb, hOcg0b, hLe1, hNot1x1, hKern, hSrc, hDst, hDisj,
-        hSrcSt, hDstSt, hL2, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
-        Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
-      cases kern.quant? with | none => rfl | some q => cases q <;> rfl
+    | none => cases kern.quant? with | none => rfl | some q => cases q <;> rfl
     | some s2 =>
-      have hv := hSrc2Val s2 hs2
-      simp only [hKnown, hDims, hCfg, hTh, hv, hNeCom, hKind, hWide, hF, hNeTile, hOcg, hFat, hWu,
-        hDwFind, hPgiDec, hPgi1, hCCb, hOcg0b, hLe1, hNot1x1, hKern, hSrc, hDst, hDisj,
-        hSrcSt, hDstSt, hL2, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
-        Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+      simp only [hSrc2Val s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
       cases kern.quant? with | none => rfl | some q => cases q <;> rfl
 
 private theorem neConv_write_finish
@@ -536,7 +530,7 @@ theorem validateDagNeConv_sound
         have hChLt : (if isDw then oc.val else ci) < inDims.c := by
           cases hdw : isDw with
           | false => simpa [cinW, hdw] using hci
-          | true => have ⟨hcc, _, _⟩ := hDwC hdw; simp only [↓reduceIte]; omega
+          | true => simp only [↓reduceIte]; rw [(hDwC hdw).1]; exact oc.isLt
         rw [hSrcElem _ hChLt y hy x hx']
         simp [readIn, hChLt, Nat.lt_of_lt_of_le hy hHinLe, Nat.lt_of_lt_of_le hx' hWinLe])
 
@@ -629,7 +623,7 @@ private theorem computeBiasShiftExact_le (storedScales : Array UInt16) (scalePex
       fun_induction Vane.Quant.computeBiasShiftExactAux storedScales scalePexp biasWords cur with
       | case1 _ _ => intro _; exact Nat.le_refl _
       | case2 _ _ _ => intro hle; exact hle
-      | case3 _ hng _ ih => intro _; exact ih (by omega)
+      | case3 _ hng _ ih => intro _; exact ih (Nat.lt_of_not_le hng)
     exact hAux 0 (Nat.zero_le _)
 
 theorem foldQuantBiasesExact_slice
@@ -654,39 +648,36 @@ theorem foldQuantBiasesExact_slice
     simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hSzOk; exact hSzOk
   have hScFinT : storedScales.all (fun s => f16IsFinite s && s != 0 && (s &&& 0x8000) == 0) = true := by simpa using hScFin
   have hBFinT : biasWords.all f16IsFinite = true := by simpa using hBFin
-  have hBSliceSz : (biasWords.extract cOff (cOff + dc)).size = dc := by rw [Array.size_extract]; omega
-  have hSzOk' : (scSlice.size != 1 && scSlice.size != (biasWords.extract cOff (cOff + dc)).size) = false := by
-    rw [hBSliceSz]; simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq]; dsimp only [scSlice]
-    by_cases hgt : storedScales.size > 1
-    · simp only [hgt, ↓reduceIte, Array.size_extract]; right; rcases hScSzCases with h1 | hEq <;> omega
-    · simp only [hgt, ↓reduceIte]; left; rcases hScSzCases with h1 | hEq <;> omega
-  have hScFin' : scSlice.all (fun s => f16IsFinite s && s != 0 && (s &&& 0x8000) == 0) = true := by
-    rw [Array.all_eq_true] at hScFinT ⊢; intro i hi; dsimp only [scSlice] at hi ⊢
-    by_cases hgt : storedScales.size > 1
-    · simp only [hgt, ↓reduceIte] at hi ⊢; rw [Array.getElem_extract]
-      exact hScFinT (cOff + i) (by rw [Array.size_extract] at hi; omega)
-    · simp only [hgt, ↓reduceIte] at hi ⊢; exact hScFinT i hi
+  have hBPos : 0 < biasWords.size := Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hDcPos (Nat.le_add_left dc cOff)) hBound
+  have hBSliceSz : (biasWords.extract cOff (cOff + dc)).size = dc := by
+    rw [Array.size_extract, Nat.min_eq_left hBound, Nat.add_sub_cancel_left]
   have hBFin' : (biasWords.extract cOff (cOff + dc)).all f16IsFinite = true := by
     rw [Array.all_eq_true] at hBFinT ⊢; intro i hi; rw [Array.getElem_extract]
-    exact hBFinT (cOff + i) (by rw [hBSliceSz] at hi; omega)
-  have hScaleAtEq : ∀ i < dc,
-      (if scSlice.size == 1 then scSlice.getD 0 0x3c00 else scSlice.getD i 0x3c00) =
-      (if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + i) 0x3c00) := by
-    intro i hi
+    exact hBFinT (cOff + i) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (hBSliceSz ▸ hi) cOff) hBound)
+  have ⟨hSzOk', hScFin', hScaleAtEq⟩ :
+      (scSlice.size != 1 && scSlice.size != (biasWords.extract cOff (cOff + dc)).size) = false ∧
+      scSlice.all (fun s => f16IsFinite s && s != 0 && (s &&& 0x8000) == 0) = true ∧
+      ∀ i < dc,
+        (if scSlice.size == 1 then scSlice.getD 0 0x3c00 else scSlice.getD i 0x3c00) =
+        (if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + i) 0x3c00) := by
     by_cases hgt : storedScales.size > 1
     · have hScEx : scSlice = storedScales.extract cOff (cOff + dc) := by dsimp only [scSlice]; simp [hgt]
-      have hScSz : scSlice.size = dc := by rw [hScEx, Array.size_extract]; omega
-      simp only [beq_false_of_ne (by omega : storedScales.size ≠ 1), Bool.false_eq_true, ↓reduceIte]
-      have hPick : (if scSlice.size == 1 then scSlice.getD 0 0x3c00 else scSlice.getD i 0x3c00) = scSlice.getD i 0x3c00 := by
-        split
-        · rename_i h1; have : i = 0 := by simp only [beq_iff_eq] at h1; omega
-          subst this; rfl
-        · rfl
-      rw [hPick, hScEx]
-      exact array_extract_getD storedScales cOff (cOff + dc) i 0x3c00 (by rcases hScSzCases with h1 | hEq <;> omega) (by omega)
-    · have hSc1 : storedScales.size = 1 := by rcases hScSzCases with h1 | hEq <;> omega
+      have hScBd : cOff + dc ≤ storedScales.size := hScSzCases.resolve_left (Nat.ne_of_gt hgt) ▸ hBound
+      have hScSz : scSlice.size = dc := by rw [hScEx, Array.size_extract, Nat.min_eq_left hScBd, Nat.add_sub_cancel_left]
+      refine ⟨by rw [hBSliceSz, hScSz]; simp,
+        by rw [Array.all_eq_true] at hScFinT ⊢; intro i hi; simp only [hScEx, Array.getElem_extract]
+           exact hScFinT (cOff + i) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (hScSz ▸ hi) cOff) hScBd),
+        fun i hi => by
+          simp only [beq_false_of_ne (Nat.ne_of_gt hgt), Bool.false_eq_true, ↓reduceIte]
+          rw [show (if scSlice.size == 1 then scSlice.getD 0 0x3c00 else scSlice.getD i 0x3c00) = scSlice.getD i 0x3c00 by
+                split
+                · rename_i h1; have hi0 : i = 0 := Nat.lt_one_iff.mp ((hScSz.symm.trans (beq_iff_eq.mp h1)) ▸ hi); rw [hi0]
+                · rfl, hScEx]
+          exact array_extract_getD storedScales cOff (cOff + dc) i 0x3c00 hScBd (by rw [Nat.add_sub_cancel_left]; exact hi)⟩
+    · have hSc1 : storedScales.size = 1 :=
+        hScSzCases.elim id fun hEq => Nat.le_antisymm (Nat.le_of_not_lt hgt) (hEq ▸ hBPos)
       have hScEq : scSlice = storedScales := by dsimp only [scSlice]; simp [hgt]
-      rw [hScEq, hSc1]; rfl
+      exact ⟨by rw [hScEq, hSc1]; rfl, hScEq ▸ hScFinT, fun _ _ => by rw [hScEq, hSc1]; rfl⟩
   have hCore : ∀ (bs : Nat), bs ≤ maxQuantBiasShift →
       (let opts := Array.ofFn (n := biasWords.size) fun o =>
          let s := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD o.val 0x3c00
@@ -703,7 +694,7 @@ theorem foldQuantBiasesExact_slice
           Vane.Quant.divExactToF16Rne biasWords[o] s scalePexp bs).all Option.isSome = true
     · simp only [hOptsAll, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hInner
       rcases hInner with ⟨rfl, rfl⟩
-      have hNotGt : ¬(bs > maxQuantBiasShift) := by omega
+      have hNotGt : ¬(bs > maxQuantBiasShift) := Nat.not_lt.mpr hBsLe
       unfold Vane.Quant.foldQuantBiasesExact; dsimp only
       simp only [hSzOk', hPexpOk, hScFin', hBFin', Bool.not_true, Bool.false_eq_true, ↓reduceIte, hNotGt]
       have hOptsAll' :
@@ -712,21 +703,22 @@ theorem foldQuantBiasesExact_slice
             Vane.Quant.divExactToF16Rne (biasWords.extract cOff (cOff + dc))[o] s scalePexp bs).all Option.isSome = true := by
         rw [Array.all_eq_true] at hOptsAll ⊢; intro i hi; simp only [Array.size_ofFn] at hi
         rw [Array.getElem_ofFn]; dsimp only
-        simp only [Fin.getElem_fin, Array.getElem_extract, hScaleAtEq i (by omega)]
-        simpa only [Array.getElem_ofFn, Fin.getElem_fin] using hOptsAll (cOff + i) (by simp only [Array.size_ofFn]; omega)
+        simp only [Fin.getElem_fin, Array.getElem_extract, hScaleAtEq i (hBSliceSz ▸ hi)]
+        simpa only [Array.getElem_ofFn, Fin.getElem_fin] using hOptsAll (cOff + i)
+          (by rw [Array.size_ofFn]; exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left (hBSliceSz ▸ hi) cOff) hBound)
       simp only [hOptsAll', ↓reduceIte]
       apply congrArg Except.ok; apply congrArg (bs, ·)
       apply Array.ext
       · simp [Array.size_extract, Nat.min_eq_left hBound]
       · intro i hi1 _; simp only [Array.size_map, Array.size_ofFn] at hi1
         rw [Array.getElem_map, Array.getElem_ofFn, Array.getElem_extract, Array.getElem_map, Array.getElem_ofFn]
-        dsimp only; simp only [Fin.getElem_fin, Array.getElem_extract, hScaleAtEq i (by omega)]
+        dsimp only; simp only [Fin.getElem_fin, Array.getElem_extract, hScaleAtEq i (hBSliceSz ▸ hi1)]
     · simp only [hOptsAll] at hInner; cases hInner
   cases forcedShift? with
   | some fs =>
     by_cases hgt : fs > maxQuantBiasShift
     · simp [hgt] at hF4
-    · simp only [hgt, ↓reduceIte] at hF4; exact hCore fs (by omega) hF4
+    · simp only [hgt, ↓reduceIte] at hF4; exact hCore fs (Nat.le_of_not_lt hgt) hF4
   | none => exact hCore _ (computeBiasShiftExact_le storedScales scalePexp biasWords) hF4
 
 theorem neNorm_evalNeConvQuantTensor
@@ -908,6 +900,7 @@ theorem validateDagNeConvQuant_sound
             simp only [Bool.false_eq_true, ↓reduceIte]
             apply evalNeConvQuantIntPixel_congr (hBiasAt oc.val) (hScAt oc) (fun _ _ _ _ => Iff.rfl)
             intro ci hci ky _ kx _ h1 _
-            rw [hReadEq ci hci _ (by omega) _ (by omega), hZpAt oc])
+            rw [hReadEq ci hci _ (Int.ofNat_lt.mp ((Int.toNat_of_nonneg h1.1).symm ▸ h1.2.1))
+                  _ (Int.ofNat_lt.mp ((Int.toNat_of_nonneg h1.2.2.1).symm ▸ h1.2.2.2)), hZpAt oc])
 
 end Vane.Proofs

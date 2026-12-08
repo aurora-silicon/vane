@@ -60,11 +60,88 @@ private theorem poolBound_iff {dim k s pad outLen o kk : Nat}
     (0 ≤ ((o * s + kk : Nat) : Int) - (pad : Int) ∧
       ((o * s + kk : Nat) : Int) - (pad : Int) < ((min dim ((outLen - 1) * s + k - pad) : Nat) : Int)) ↔
     (0 ≤ ((o * s + kk : Nat) : Int) - (pad : Int) ∧
-      ((o * s + kk : Nat) : Int) - (pad : Int) < (dim : Int)) := by
-  have hle : o * s ≤ (outLen - 1) * s := Nat.mul_le_mul_right s (by omega)
-  by_cases hmin : dim ≤ (outLen - 1) * s + k - pad
-  · rw [Nat.min_eq_left hmin]
-  · rw [Nat.min_eq_right (by omega)]; omega
+      ((o * s + kk : Nat) : Int) - (pad : Int) < (dim : Int)) :=
+  ⟨fun ⟨h0, hlt⟩ => ⟨h0, Int.lt_of_lt_of_le hlt (Int.ofNat_le.mpr (Nat.min_le_left _ _))⟩,
+   fun ⟨h0, hlt⟩ => ⟨h0,
+     let hPadLe : pad ≤ o * s + kk := Int.ofNat_le.mp (Int.le_of_sub_nonneg h0)
+     Int.ofNat_sub hPadLe ▸ Int.ofNat_lt.mpr (Nat.lt_min.mpr
+       ⟨Int.ofNat_lt.mp (Int.ofNat_sub hPadLe ▸ hlt),
+        Nat.sub_lt_sub_right hPadLe (add_lt_of_le_lt (mul_le_pred_mul ho) hkk)⟩)⟩⟩
+
+private theorem pool_src_ready {st : ProgState} {srcReg src : MemRegion}
+    {inDims : TensorDims} {hin win : Nat} {t : Tensor UInt16 inDims}
+    (hSrcM : RegionMatches st srcReg inDims t)
+    (hSrcEq : memRegionEquiv { c := inDims.c, h := hin, w := win } src srcReg = true)
+    (hHinLe : hin ≤ inDims.h) (hWinLe : win ≤ inDims.w) :
+    ∃ srcBuf,
+      st.readBuf src.target = .ok srcBuf ∧
+      (∀ (ch : Nat) (hch : ch < inDims.c) (y : Nat) (hy : y < hin) (x : Nat) (hx : x < win),
+        srcBuf.getD (src.port.offset ch y x / 2) none =
+          some (t ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩)) ∧
+      Machine.allCoords inDims.c hin win
+        (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) = true := by
+  rcases hSrcM with ⟨srcBuf, hReadSrc0, hSrcElem0⟩
+  have hElem : ∀ (ch : Nat) (hch : ch < inDims.c) (y : Nat) (hy : y < hin) (x : Nat) (hx : x < win),
+      srcBuf.getD (src.port.offset ch y x / 2) none =
+        some (t ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩) := fun ch hch y hy x hx => by
+    rw [memRegionEquiv_offset (d := { c := inDims.c, h := hin, w := win }) hSrcEq hch hy]
+    exact hSrcElem0 ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩
+  exact ⟨srcBuf, by rw [(memRegionEquiv_elim hSrcEq).1]; exact hReadSrc0, hElem,
+    allCoords_true_dag _ _ _ _ fun ch hch y hy x hx => by rw [hElem ch hch y hy x hx]; rfl⟩
+
+private theorem pool_write_finish
+    {info : HwxInfo} {ws : Array DecodedWrite} {src dst : MemRegion} {inDims outDims : TensorDims}
+    {hin win : Nat} {srcStage? dstStage? : Option L2Range}
+    {out0 : ValidatedSurface} {st : ProgState} {outT : Tensor UInt16 outDims}
+    {stepFn : ProgState → Except String ProgState} {val : Nat → Nat → Nat → Option UInt16}
+    (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (hDecDst : decodeResMemPort info ws outDims.c outDims.h outDims.w "result port" = .ok dst)
+    (hOutMatch : (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true) = true)
+    (hDstL2None : dst.target = .l2 → dstStage? = none)
+    (hL2Ok : checkIntraTaskL2 (poolL2Accesses src inDims.c hin win dst outDims.c outDims.h outDims.w srcStage? dstStage?) = .ok ())
+    (hOuts : ∃ y, st.outputs = #[(out0, y)])
+    (hStep : ∀ st', st.writeBuf dst.target dst.port outDims.c outDims.h outDims.w val = .ok st' →
+      stepFn st = .ok { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) })
+    (hPixelEq : ∀ (ch : Fin outDims.c) (oy : Fin outDims.h) (ox : Fin outDims.w),
+      val ch.val oy.val ox.val = some (outT ch oy ox)) :
+    let stages := srcStage?.toList ++ dstStage?.toList
+    RegionValid dst outDims ∧
+    ∃ st', stepFn st = .ok st' ∧
+      (∃ y', st'.outputs = #[(out0, y')]) ∧
+      RegionMatches st' dst outDims outT ∧
+      OutputsPreservedOutside out0 dst outDims st st' ∧
+      (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
+        regionDisjointFromWrite dst outDims liveReg liveD = true →
+        (liveReg.target = .l2 →
+          ∀ r ∈ stages,
+            r.disjoint { lo := liveReg.port.base, hi := liveReg.port.base + liveReg.port.extent liveD.c liveD.h liveD.w } = true) →
+        RegionMatches st' liveReg liveD liveT) := by
+  have ⟨hDstStr, hNotIn⟩ := decodeResMemPort_props_dag hDecDst
+  have hDstV : RegionValid dst outDims := ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, hDstStr⟩
+  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT val hPixelEq
+  have hDstStageDisj : dst.target = .l2 →
+      ∀ r ∈ srcStage?.toList ++ dstStage?.toList,
+        r.disjoint { lo := dst.port.base, hi := dst.port.base + dst.port.extent outDims.c outDims.h outDims.w } = true := by
+    intro hL2 r hr
+    have hDstNone := hDstL2None hL2
+    subst hDstNone; simp only [Option.toList_none, List.append_nil] at hr
+    cases hss : srcStage? with
+    | none => simp [hss] at hr
+    | some s =>
+      simp only [hss, Option.toList_some, List.mem_singleton] at hr; subst hr
+      have hSplit : poolL2Accesses src inDims.c hin win dst outDims.c outDims.h outDims.w (some r) none =
+          ((l2AccessOfRegion src inDims.c hin win false).toList ++ [L2Access.mk r true]) ++
+          (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList := by
+        simp [poolL2Accesses, List.append_assoc]
+      rw [hss, hSplit] at hL2Ok
+      exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
+        (by simp [l2AccessOfRegion, hL2] :
+          L2Access.mk ⟨dst.port.base, dst.port.base + dst.port.extent outDims.c outDims.h outDims.w⟩ true ∈
+            (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList) (Or.inl rfl)
+  exact ⟨hDstV, { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) },
+    hStep st' hWb, hOuts', regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres,
+    fun liveReg liveD liveT hLiveV hLiveM hDisj hStDisj =>
+      regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj⟩
 
 theorem evalPePoolPixel_congr
     {hin1 win1 hin2 win2 kh kw sy sx pt pl : Nat} {kind : PePoolKind}
@@ -143,9 +220,6 @@ theorem validateDagPePool_sound
   subst dkh dkw dsy dsx dpt dpl
   obtain ⟨th, hTh, hVal10⟩ := except_bind_ok_dag hVal9
   obtain ⟨_, hSrc2, hVal11⟩ := except_bind_ok_dag hVal10
-  have hSrc2Val : ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
-    intro s2 hs2; unfold checkDisabledSrc2 at hSrc2; simp only [hs2] at hSrc2
-    exact beq_iff_eq.mp (guardOk_ok_dag hSrc2)
   obtain ⟨dKind, hKindDec, hVal12⟩ := except_bind_ok_dag hVal11
   obtain ⟨_, hKindEq, hVal13⟩ := except_bind_ok_dag hVal12
   have hKindEq : dKind = kind := pePoolKind_eq_of_beq (guardOk_ok_dag hKindEq)
@@ -160,81 +234,31 @@ theorem validateDagPePool_sound
   obtain ⟨dstStage?, hDecDstSt, hVal21⟩ := except_bind_ok_dag hVal20
   obtain ⟨_, hL2Ok, hPure⟩ := except_bind_ok_dag hVal21
   cases hPure
-  have ⟨hDstStr, hNotIn⟩ := decodeResMemPort_props_dag hDecDst
-  have hDstV : RegionValid dst outDims := ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, hDstStr⟩
-  rcases hSrcM with ⟨srcBuf, hReadSrc0, hSrcElem0⟩
-  have hReadSrc : st.readBuf src.target = .ok srcBuf := by
-    rw [(memRegionEquiv_elim hSrcEq).1]; exact hReadSrc0
   have hHinLe : hin ≤ inDims.h := hHinEq ▸ Nat.min_le_left _ _
   have hWinLe : win ≤ inDims.w := hWinEq ▸ Nat.min_le_left _ _
-  have hSrcElem : ∀ (ch : Nat) (hch : ch < inDims.c) (y : Nat) (hy : y < hin) (x : Nat) (hx : x < win),
-      srcBuf.getD (src.port.offset ch y x / 2) none =
-        some (t ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩) := by
-    intro ch hch y hy x hx
-    rw [memRegionEquiv_offset (d := { c := inDims.c, h := hin, w := win }) hSrcEq hch hy]
-    exact hSrcElem0 ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩
-  have hAllRead : Machine.allCoords inDims.c hin win
-      (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) = true :=
-    allCoords_true_dag _ _ _ _ fun ch hch y hy x hx => by
-      rw [hSrcElem ch hch y hy x hx]; rfl
-  have hPixelEq : ∀ (ch : Fin outDims.c) (oy : Fin outDims.h) (ox : Fin outDims.w),
-      some (evalPePoolPixel hin win kh kw sy sx pt pl kind
-        (fun c y x => (srcBuf.getD (src.port.offset c y x / 2) none).getD 0x0000)
-        ch.val oy.val ox.val) = some (outT ch oy ox) := by
-    intro ch oy ox
-    congr 1
-    apply evalPePoolPixel_congr
-    · intro ky hky; rw [hHinEq]; exact poolBound_iff hPt oy.isLt hky
-    · intro kx hkx; rw [hWinEq]; exact poolBound_iff hPl ox.isLt hkx
-    · intro y hy x hx
-      have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
-      have hyFull : y < inDims.h := Nat.lt_of_lt_of_le hy hHinLe
-      have hxFull : x < inDims.w := Nat.lt_of_lt_of_le hx hWinLe
-      rw [hSrcElem ch.val hchIn y hy x hx]
-      simp [readIn, hchIn, hyFull, hxFull]
-  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
-    (fun ch oy ox => some (evalPePoolPixel hin win kh kw sy sx pt pl kind
+  obtain ⟨srcBuf, hReadSrc, hSrcElem, hAllRead⟩ := pool_src_ready hSrcM hSrcEq hHinLe hWinLe
+  refine pool_write_finish
+    (val := fun ch oy ox => some (evalPePoolPixel hin win kh kw sy sx pt pl kind
       (fun c y x => (srcBuf.getD (src.port.offset c y x / 2) none).getD 0x0000) ch oy ox))
-    hPixelEq
-  let stages' := srcStage?.toList ++ dstStage?.toList
-  have hDstStageDisj : dst.target = .l2 →
-      ∀ r ∈ stages',
-        r.disjoint { lo := dst.port.base, hi := dst.port.base + dst.port.extent outDims.c outDims.h outDims.w } = true := by
-    intro hL2 r hr
-    have hDstNone := decodeResStage_none_of_l2 hDecDstSt hL2
-    subst hDstNone
-    simp only [stages', Option.toList_none, List.append_nil] at hr
-    cases hss : srcStage? with
-    | none => simp [hss] at hr
-    | some s =>
-      simp only [hss, Option.toList_some, List.mem_singleton] at hr; subst hr
-      have hSplit : poolL2Accesses src inDims.c hin win dst outDims.c outDims.h outDims.w (some r) none =
-          ((l2AccessOfRegion src inDims.c hin win false).toList ++ [L2Access.mk r true]) ++
-          (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList := by
-        simp [poolL2Accesses, List.append_assoc]
-      rw [hss, hSplit] at hL2Ok
-      have hDstMem : L2Access.mk (L2Range.mk dst.port.base (dst.port.base + dst.port.extent outDims.c outDims.h outDims.w)) true ∈
-          (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList := by
-        simp [l2AccessOfRegion, hL2]
-      exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
-        hDstMem (Or.inl rfl)
-  refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
-    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩
-  · unfold Machine.stepPePool
-    cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
-    | none =>
+    hOutPos hDecDst hOutMatch (decodeResStage_none_of_l2 hDecDstSt) hL2Ok hOuts
+    (fun st' hWb => by
+      unfold Machine.stepPePool
       simp only [hKnown, hDims, hTgtReg, hTgt0, hPeComReg, hModeDec, hModeEq, hCfg, hTh, hKindDec,
         hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt, hDecDstSt, hL2Ok, hReadSrc, hAllRead,
         bne_self_eq_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        bind, Except.bind, pure, Except.pure, hWb, stages']
-    | some s2 =>
-      have hv := hSrc2Val s2 hs2
-      simp only [hKnown, hDims, hTgtReg, hTgt0, hPeComReg, hModeDec, hModeEq, hCfg, hTh, hv,
-        hKindDec, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt, hDecDstSt, hL2Ok, hReadSrc, hAllRead,
-        bne_self_eq_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        bind, Except.bind, pure, Except.pure, hWb, stages']
-  · intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
-    exact regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj
+        bind, Except.bind, pure, Except.pure, hWb]
+      cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
+      | none => rfl
+      | some s2 => simp only [checkDisabledSrc2_elim hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
+    (fun ch oy ox => by
+      apply congrArg some
+      apply evalPePoolPixel_congr
+      · intro ky hky; rw [hHinEq]; exact poolBound_iff hPt oy.isLt hky
+      · intro kx hkx; rw [hWinEq]; exact poolBound_iff hPl ox.isLt hkx
+      · intro y hy x hx
+        have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
+        rw [hSrcElem ch.val hchIn y hy x hx]
+        simp [readIn, hchIn, Nat.lt_of_lt_of_le hy hHinLe, Nat.lt_of_lt_of_le hx hWinLe])
 
 theorem validateDagNePool_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {taskId : Nat} {ws : Array DecodedWrite}
@@ -292,9 +316,6 @@ theorem validateDagNePool_sound
   obtain ⟨_, hOcg3, hVal14⟩ := except_bind_ok_dag hVal13; have hOcg3 := beq_iff_eq.mp (guardOk_ok_dag hOcg3)
   obtain ⟨th, hTh, hVal15⟩ := except_bind_ok_dag hVal14
   obtain ⟨_, hSrc2, hVal16⟩ := except_bind_ok_dag hVal15
-  have hSrc2Val : ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
-    intro s2 hs2; unfold checkDisabledSrc2 at hSrc2; simp only [hs2] at hSrc2
-    exact beq_iff_eq.mp (guardOk_ok_dag hSrc2)
   obtain ⟨dKind, hKindDec2, hVal17⟩ := except_bind_ok_dag hVal16
   obtain ⟨_, hKindEq, hVal18⟩ := except_bind_ok_dag hVal17
   have hKindEq : dKind = kind := nePoolKind_eq_of_beq (guardOk_ok_dag hKindEq)
@@ -309,81 +330,31 @@ theorem validateDagNePool_sound
   obtain ⟨dstStage?, hDecDstSt, hVal26⟩ := except_bind_ok_dag hVal25
   obtain ⟨_, hL2Ok, hPure⟩ := except_bind_ok_dag hVal26
   cases hPure
-  have ⟨hDstStr, hNotIn⟩ := decodeResMemPort_props_dag hDecDst
-  have hDstV : RegionValid dst outDims := ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, hDstStr⟩
-  rcases hSrcM with ⟨srcBuf, hReadSrc0, hSrcElem0⟩
-  have hReadSrc : st.readBuf src.target = .ok srcBuf := by
-    rw [(memRegionEquiv_elim hSrcEq).1]; exact hReadSrc0
   have hHinLe : hin ≤ inDims.h := hHinEq ▸ Nat.min_le_left _ _
   have hWinLe : win ≤ inDims.w := hWinEq ▸ Nat.min_le_left _ _
-  have hSrcElem : ∀ (ch : Nat) (hch : ch < inDims.c) (y : Nat) (hy : y < hin) (x : Nat) (hx : x < win),
-      srcBuf.getD (src.port.offset ch y x / 2) none =
-        some (t ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩) := by
-    intro ch hch y hy x hx
-    rw [memRegionEquiv_offset (d := { c := inDims.c, h := hin, w := win }) hSrcEq hch hy]
-    exact hSrcElem0 ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩
-  have hAllRead : Machine.allCoords inDims.c hin win
-      (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) = true :=
-    allCoords_true_dag _ _ _ _ fun ch hch y hy x hx => by
-      rw [hSrcElem ch hch y hy x hx]; rfl
-  have hPixelEq : ∀ (ch : Fin outDims.c) (oy : Fin outDims.h) (ox : Fin outDims.w),
-      some (evalNePoolPixel hin win kh kw sy sx pt pl kind
-        (fun c y x => (srcBuf.getD (src.port.offset c y x / 2) none).getD 0x0000)
-        ch.val oy.val ox.val) = some (outT ch oy ox) := by
-    intro ch oy ox
-    congr 1
-    apply evalNePoolPixel_congr
-    · intro ky hky; rw [hHinEq]; exact poolBound_iff hPt oy.isLt hky
-    · intro kx hkx; rw [hWinEq]; exact poolBound_iff hPl ox.isLt hkx
-    · intro y hy x hx
-      have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
-      have hyFull : y < inDims.h := Nat.lt_of_lt_of_le hy hHinLe
-      have hxFull : x < inDims.w := Nat.lt_of_lt_of_le hx hWinLe
-      rw [hSrcElem ch.val hchIn y hy x hx]
-      simp [readIn, hchIn, hyFull, hxFull]
-  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
-    (fun ch oy ox => some (evalNePoolPixel hin win kh kw sy sx pt pl kind
+  obtain ⟨srcBuf, hReadSrc, hSrcElem, hAllRead⟩ := pool_src_ready hSrcM hSrcEq hHinLe hWinLe
+  refine pool_write_finish
+    (val := fun ch oy ox => some (evalNePoolPixel hin win kh kw sy sx pt pl kind
       (fun c y x => (srcBuf.getD (src.port.offset c y x / 2) none).getD 0x0000) ch oy ox))
-    hPixelEq
-  let stages' := srcStage?.toList ++ dstStage?.toList
-  have hDstStageDisj : dst.target = .l2 →
-      ∀ r ∈ stages',
-        r.disjoint { lo := dst.port.base, hi := dst.port.base + dst.port.extent outDims.c outDims.h outDims.w } = true := by
-    intro hL2 r hr
-    have hDstNone := decodeResStage_none_of_l2 hDecDstSt hL2
-    subst hDstNone
-    simp only [stages', Option.toList_none, List.append_nil] at hr
-    cases hss : srcStage? with
-    | none => simp [hss] at hr
-    | some s =>
-      simp only [hss, Option.toList_some, List.mem_singleton] at hr; subst hr
-      have hSplit : poolL2Accesses src inDims.c hin win dst outDims.c outDims.h outDims.w (some r) none =
-          ((l2AccessOfRegion src inDims.c hin win false).toList ++ [L2Access.mk r true]) ++
-          (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList := by
-        simp [poolL2Accesses, List.append_assoc]
-      rw [hss, hSplit] at hL2Ok
-      have hDstMem : L2Access.mk (L2Range.mk dst.port.base (dst.port.base + dst.port.extent outDims.c outDims.h outDims.w)) true ∈
-          (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList := by
-        simp [l2AccessOfRegion, hL2]
-      exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
-        hDstMem (Or.inl rfl)
-  refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
-    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩
-  · unfold Machine.stepNePool
-    cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
-    | none =>
+    hOutPos hDecDst hOutMatch (decodeResStage_none_of_l2 hDecDstSt) hL2Ok hOuts
+    (fun st' hWb => by
+      unfold Machine.stepNePool
       simp only [hKnown, hDims, hCfg, hDwReg, hPgiDec, hPgi1, hNeComReg, hKindDec, hWideDec,
         hNeTileReg, hOcgDec, hOcg3, hTh, hKindDec2, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt,
         hDecDstSt, hL2Ok, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
-        Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb, stages']
-    | some s2 =>
-      have hv := hSrc2Val s2 hs2
-      simp only [hKnown, hDims, hCfg, hDwReg, hPgiDec, hPgi1, hNeComReg, hKindDec, hWideDec,
-        hNeTileReg, hOcgDec, hOcg3, hTh, hv, hKindDec2, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt,
-        hDecDstSt, hL2Ok, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
-        Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb, stages']
-  · intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
-    exact regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj
+        Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb]
+      cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
+      | none => rfl
+      | some s2 => simp only [checkDisabledSrc2_elim hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
+    (fun ch oy ox => by
+      apply congrArg some
+      apply evalNePoolPixel_congr
+      · intro ky hky; rw [hHinEq]; exact poolBound_iff hPt oy.isLt hky
+      · intro kx hkx; rw [hWinEq]; exact poolBound_iff hPl ox.isLt hkx
+      · intro y hy x hx
+        have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
+        rw [hSrcElem ch.val hchIn y hy x hx]
+        simp [readIn, hchIn, Nat.lt_of_lt_of_le hy hHinLe, Nat.lt_of_lt_of_le hx hWinLe])
 
 
 end Vane.Proofs
