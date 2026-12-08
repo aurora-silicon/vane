@@ -2,7 +2,7 @@ module
 
 public import Vane.Spec.FrozenBackendPe
 import all Vane.Pe
-import all Vane.Backend.SyncAndEmit
+import Vane.Proofs.CompileGate
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.WordLayout
 public import Vane.Backend.ValidatePe
@@ -506,41 +506,6 @@ theorem validateSinglePeHwx_sound
 -- 4. `compileAneProgram` Validation Gate & End-to-End `S_c2_pe`
 -- ============================================================================
 
-private theorem ite_bind_pure_eq {α β : Type} {c : Bool} {m : Except String α} {k : Except String β} {r x : β}
-    (h : (if c = true then m >>= fun _ => pure x else k) = .ok r) (hk : k = .ok r → x = r) : x = r := by
-  cases c with | true => exact ebind_d h fun _ hp => Except.ok.inj hp | false => exact hk h
-
-private theorem finalizeAneCompile_tail_cm_eq
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : (do
-      validateDonationsHwx aneIn c
-      Vane.Backend.ValidateDag.validateScratchDepDistFresh c.hwx c.info
-      Vane.Backend.ValidateDag.validateNeMatmulKeepLive c.hwx c.info
-      if a.stripCount == 1 then Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info true
-      else if a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
-        Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info true
-      else if a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
-        Vane.Backend.ValidateWStripDag.validateWStripDagHwx aneIn a c.hwx c.info true
-      else
-        throw s!"verified compile: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
-      pure (a, c)) = .ok (aneOut, cm)) : cm = c :=
-  ebind_d2 h fun _ _ h => ebind_d h fun _ h =>
-  (Prod.mk.inj <| ite_bind_pure_eq h fun h => ite_bind_pure_eq h fun h =>
-    ite_bind_pure_eq h fun h => ebind h fun _ hErr _ => by cases hErr).2.symm
-
-private theorem finalizeAneCompile_sound
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) (htot : cm.verifySummary.total = 1) :
-    validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
-  unfold finalizeAneCompile at h
-  cases h1 : (c.verifySummary.total == 1) with
-  | true =>
-    rw [h1] at h; simp only [↓reduceIte] at h
-    exact ebind_u h fun hVal h => ebind_d h fun _ h => finalizeAneCompile_tail_cm_eq h ▸ hVal
-  | false =>
-    rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
-    have hCm := finalizeAneCompile_tail_cm_eq h; rw [hCm] at htot; rw [htot] at h1; cases h1
-
 /-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
     `validateSinglePeHwx` against the caller's input program `aneIn`. -/
 theorem compileAneProgram_validated
@@ -549,63 +514,8 @@ theorem compileAneProgram_validated
     (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
     (htot : cm.verifySummary.total = 1) :
     validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
-  unfold compileAneProgram at h; apply ebind_d h; clear h; intro aneSplit h
-  cases stripMode with
-  | off => exact ebind_d2 h fun _ _ h => finalizeAneCompile_sound h htot
-  | fixed _ => exact ebind_d2 h fun _ _ h => ebind_d h fun _ h => finalizeAneCompile_sound h htot
-  | auto =>
-    dsimp only at h
-    have hFb : ∀ {r : Except String Vane.Machine.MachineProgram},
-        (do let mp ← r; let cm0 ← syncAndEmit mp; finalizeAneCompile aneIn aneSplit cm0) = .ok (aneOut, cm) →
-        validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := fun h1 =>
-      ebind_d2 h1 fun _ _ h1 => finalizeAneCompile_sound h1 htot
-    cases hmp : Vane.Backend.MemoryPlan.planMemory aneSplit <;> (rw [hmp] at h; dsimp only at h; clear hmp)
-    rotate_left; rename_i mp
-    cases hsc : (mp.scratchBytes == 0) <;> (rw [hsc] at h; clear hsc)
-    simp only [Bool.false_eq_true, ↓reduceIte] at h; rotate_left
-    · simp only [↓reduceIte] at h; exact ebind_d h fun _ h => finalizeAneCompile_sound h htot
-    all_goals
-      cases hElig : Vane.Backend.Cascade.checkHStripEligible aneSplit with
-      | ok tup =>
-        rcases tup with ⟨hFull, wFull, radii, maxTasks⟩; rw [hElig] at h; dsimp only at h
-        by_cases hMax : maxTasks / aneSplit.graph.nodes.size > 1
-        · rw [ite_eq_left hMax] at h
-          cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
-          | none => rw [hStart] at h; exact hFb h
-          | some startH =>
-            rw [hStart] at h; dsimp only at h; apply ebind_d h; clear h; intro r h
-            cases hr : r.2 with
-            | none => rw [hr] at h; exact hFb h
-            | some res =>
-              rw [hr] at h; dsimp only at h
-              cases hFin : finalizeAneCompile aneIn res.1 res.2 with
-              | ok _ => rw [hFin] at h; cases Except.ok.inj h; exact finalizeAneCompile_sound hFin htot
-              | error _ => rw [hFin] at h; exact hFb h
-        · rw [ite_eq_right hMax] at h; exact hFb h
-      | error _ =>
-        rw [hElig] at h; dsimp only at h
-        cases allowW with
-        | false => simp only [Bool.false_eq_true, ↓reduceIte] at h; exact hFb h
-        | true =>
-          simp only [↓reduceIte] at h
-          cases hCasc : Vane.Backend.Cascade.cascadePass aneSplit { stripMode := .auto, allowSequenceWStrip := true } with
-          | error _ => rw [hCasc] at h; exact hFb h
-          | ok wCasc =>
-            rw [hCasc] at h; dsimp only at h
-            by_cases hSc : wCasc.stripCount > 1
-            · rw [ite_eq_left hSc] at h
-              cases hMpW : Vane.Backend.MemoryPlan.planMemory wCasc with
-              | error _ => rw [hMpW] at h; exact hFb h
-              | ok mpW =>
-                rw [hMpW] at h; dsimp only at h
-                cases hCmW : syncAndEmit mpW with
-                | error _ => rw [hCmW] at h; exact hFb h
-                | ok cmW =>
-                  rw [hCmW] at h; dsimp only at h
-                  cases hFin : finalizeAneCompile aneIn wCasc cmW with
-                  | ok _ => rw [hFin] at h; cases Except.ok.inj h; exact finalizeAneCompile_sound hFin htot
-                  | error _ => rw [hFin] at h; exact hFb h
-            · rw [ite_eq_right hSc] at h; exact hFb h
+  obtain ⟨_, _, _, _, hFin⟩ := CompileGate.compileAneProgram_elim h
+  exact ((CompileGate.finalizeAneCompile_elim hFin).2.2.1 htot).1
 
 /-- End-to-end soundness of C2's `compileAneProgram` for single-task PE elementwise programs. -/
 theorem backend_pe_sound : Vane.Spec.S_c2_pe := by

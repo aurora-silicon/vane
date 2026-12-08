@@ -2,7 +2,7 @@ module
 
 public import Vane.Spec.ConcurrentMachine
 import all Vane.Verify
-import all Vane.Backend.SyncAndEmit
+import Vane.Proofs.CompileGate
 import Vane.Proofs.ProofHelpers
 public import Vane.Proofs.Verify
 
@@ -672,19 +672,6 @@ private theorem ite_prop_elim {p : Prop} [Decidable p] {A B C : Prop}
   by_cases hp : p
   · rw [ite_eq_left hp] at h; exact hT hp h
   · rw [ite_eq_right hp] at h; exact hF hp h
-
-private theorem except_ite_branch_ok {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
-    (h : (if c = true then t else e) = .ok r)
-    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
-  cases c with | true => exact ht h | false => exact he h
-
-private theorem except_ite_prop_branch_ok {ε α : Type} {p : Prop} [Decidable p]
-    {t e : Except ε α} {r : α} {P : Prop}
-    (h : (if p then t else e) = .ok r)
-    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; exact ht h
-  · rw [ite_eq_right hp] at h; exact he h
 
 private theorem mem_toList_getElem! {α : Type} [Inhabited α] {arr : Array α} {x : α}
     (h : x ∈ arr.toList) : ∃ idx, idx < arr.size ∧ arr[idx]! = x := by
@@ -1479,166 +1466,6 @@ theorem verifyHwxTasksWithFootprints_props
   · exact hlt
   · rw [ite_eq_right hlt] at hiOk; cases hiOk
 
-private theorem except_bind_pure_snd {ε α β γ : Type} {e : Except ε α} {a b : β} {c d : γ}
-    (h : (e >>= fun _ => pure (a, c)) = .ok (b, d)) : d = c := by
-  obtain ⟨_, _, h⟩ := except_bind_ok h; cases h; rfl
-
-private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : CompiledMachineProgram)
-    (h : syncAndEmit mp = .ok cm) :
-    verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
-  unfold syncAndEmit at h
-  obtain ⟨_, _, hPrep, hLoop, h1⟩ := except_bind_2 h; clear h hPrep hLoop
-  extract_lets -underBinder +onlyGivenNames _ _ jpSc at h1
-  have hTail : ∀ sc, jpSc sc = .ok cm → verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
-    intro sc hSc
-    dsimp -zeta only [jpSc] at hSc; clear jpSc h1
-    obtain ⟨_, _, _, hVer, hSc⟩ := except_bind_2 hSc
-    obtain ⟨_, hSc⟩ := except_ite_throw_ok hSc
-    cases hSc; exact hVer
-  clear_value jpSc
-  refine except_ite_branch_ok h1 (hTail none) fun h2 => ?_
-  obtain ⟨_, _, _, _, h3⟩ := except_bind_2 h2; exact hTail _ h3
-
-private theorem finalizeAneCompile_cm_eq
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) : cm = c := by
-  unfold finalizeAneCompile at h
-  extract_lets -underBinder +onlyGivenNames jp1 at h
-  have hTail : jp1 () = .ok (aneOut, cm) → cm = c := by
-    intro hOk
-    dsimp -zeta only [jp1] at hOk; clear jp1 h
-    obtain ⟨_, _, _, _, _, _, hOk⟩ := except_bind_3 hOk
-    exact except_ite_branch_ok hOk except_bind_pure_snd fun h =>
-      except_ite_branch_ok h except_bind_pure_snd fun h =>
-        except_ite_branch_ok h except_bind_pure_snd fun h => by cases h
-  clear_value jp1
-  exact except_ite_branch_ok h (fun h1 => by obtain ⟨_, _, _, _, h2⟩ := except_bind_2 h1; exact hTail h2) hTail
-
-private theorem forIn_list_inv {α β : Type} (P : β → Prop)
-    (f : α → β → Except String (ForInStep β))
-    (hPres : ∀ x a step, P a → f x a = .ok step →
-      match step with | .yield b => P b | .done b => P b)
-    (l : List α) :
-    ∀ (init res : β), P init → forIn l init f = .ok res → P res := by
-  induction l with
-  | nil => intro init res hInit h; rw [List.forIn_nil] at h; cases h; exact hInit
-  | cons x xs ih =>
-    intro init res hInit h
-    rw [List.forIn_cons] at h
-    obtain ⟨step, hfx, hRest⟩ := except_bind_ok h
-    have hP := hPres x init step hInit hfx
-    cases step with
-    | done _ => cases hRest; exact hP
-    | yield b => exact ih b res hP hRest
-
-private theorem forIn_range_inv {β : Type} (P : β → Prop)
-    (r : Std.Legacy.Range) (f : Nat → β → Except String (ForInStep β))
-    (hPres : ∀ x a step, P a → f x a = .ok step →
-      match step with | .yield b => P b | .done b => P b)
-    (init res : β) (hInit : P init) (h : forIn r init f = .ok res) : P res := by
-  rw [Std.Legacy.Range.forIn_eq_forIn_range'] at h
-  exact forIn_list_inv P f hPres _ init res hInit h
-
-private theorem compileAneProgram_verified
-    (aneProg : AneProgram) (stripMode : StripMode) (allowW : Bool)
-    (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
-    verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
-  unfold compileAneProgram at h
-  obtain ⟨aneSplit, _, h⟩ := except_bind_ok h
-  cases stripMode with
-  | off =>
-    obtain ⟨mp, c, _, hSync, hFin⟩ := except_bind_2 h
-    rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
-  | fixed _ =>
-    obtain ⟨_, mp, c, _, _, hSync, hFin⟩ := except_bind_3 h
-    rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
-  | auto =>
-    dsimp -zeta only at h
-    extract_lets -underBinder +onlyGivenNames unstrippedMpRes jpAuto at h
-    have hAuto : jpAuto () = .ok (aneOut, cm) →
-        verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
-      intro hA
-      dsimp -zeta only [jpAuto] at hA; clear jpAuto h
-      extract_lets -underBinder +onlyGivenNames jpFallback at hA
-      have hFallback : jpFallback () = .ok (aneOut, cm) →
-          verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
-        intro hf
-        dsimp -zeta only [jpFallback] at hf; clear jpFallback hA
-        obtain ⟨mp, c, _, hSync, hFin⟩ := except_bind_2 hf
-        rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
-      clear_value jpFallback
-      cases hElig : Vane.Backend.Cascade.checkHStripEligible aneSplit with
-      | ok tup =>
-        rcases tup with ⟨hFull, _, radii, maxTasks⟩
-        rw [hElig] at hA; dsimp only at hA; clear hElig
-        refine except_ite_prop_branch_ok hA (fun hA => ?_) hFallback
-        cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
-        | none => rw [hStart] at hA; exact hFallback hA
-        | some startH =>
-          rw [hStart] at hA; clear hStart
-          obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok hA; clear hA
-          have hInvLoop : ∀ res, loopRes.2 = some res →
-              verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary := by
-            clear hAfter hFallback
-            exact forIn_range_inv
-              (P := fun st : Nat × Option (AneProgram × CompiledMachineProgram) =>
-                ∀ res, st.2 = some res →
-                  verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary)
-              _ _
-              (fun _ a step hPa hf =>
-                except_ite_branch_ok hf (fun hf => by cases hf; exact hPa) fun hf => by
-                  cases hAtt : (do
-                    let aneCasc ← Vane.Backend.Cascade.unrollHStripCascade aneSplit hFull radii maxTasks a.1
-                    let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
-                    let c ← syncAndEmit mp
-                    pure (aneCasc, c)) with
-                  | ok res =>
-                    rw [hAtt] at hf; cases hf; intro r hr; cases hr
-                    obtain ⟨_, mp, c, _, _, hSync, hPure⟩ := except_bind_3 hAtt
-                    cases hPure; exact syncAndEmit_verified mp c hSync
-                  | error msg =>
-                    rw [hAtt] at hf; dsimp only at hf
-                    exact except_ite_branch_ok hf
-                      (fun hf => except_ite_prop_branch_ok hf (fun hf => by cases hf; exact hPa) (fun hf => by cases hf; exact hPa))
-                      (fun hf => by cases hf; exact hPa))
-              _ _ (fun _ hc => by cases hc) hLoop
-          clear hLoop
-          cases hSome : loopRes.2 with
-          | none => rw [hSome] at hAfter; exact hFallback hAfter
-          | some res =>
-            rw [hSome] at hAfter; dsimp only at hAfter
-            cases hFin : finalizeAneCompile aneProg res.1 res.2 with
-            | error _ => rw [hFin] at hAfter; exact hFallback hAfter
-            | ok _ => rw [hFin] at hAfter; cases hAfter; rw [finalizeAneCompile_cm_eq hFin]; exact hInvLoop res hSome
-      | error _ =>
-        rw [hElig] at hA; dsimp only at hA; clear hElig
-        refine except_ite_branch_ok hA (fun hA => ?_) hFallback
-        cases hW : Vane.Backend.Cascade.cascadePass aneSplit { stripMode := .auto, allowSequenceWStrip := true } with
-        | error _ => rw [hW] at hA; exact hFallback hA
-        | ok wCasc =>
-          rw [hW] at hA; dsimp only at hA; clear hW
-          refine except_ite_prop_branch_ok hA (fun hA => ?_) hFallback
-          cases hMp : Vane.Backend.MemoryPlan.planMemory wCasc with
-          | error _ => rw [hMp] at hA; exact hFallback hA
-          | ok mp =>
-            rw [hMp] at hA; dsimp only at hA; clear hMp
-            cases hSync : syncAndEmit mp with
-            | error _ => rw [hSync] at hA; exact hFallback hA
-            | ok c =>
-              rw [hSync] at hA; dsimp only at hA
-              cases hFin : finalizeAneCompile aneProg wCasc c with
-              | error _ => rw [hFin] at hA; exact hFallback hA
-              | ok _ => rw [hFin] at hA; cases hA; rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
-    clear_value unstrippedMpRes jpAuto
-    cases unstrippedMpRes with
-    | error _ => exact hAuto h
-    | ok mp =>
-      dsimp only at h
-      refine except_ite_branch_ok h (fun h1 => ?_) hAuto
-      obtain ⟨c, hSync, hFin⟩ := except_bind_ok h1
-      rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
-
 /-- Every `.ok (aneOut, cm)` emitted by `compileAneProgram` passes `verifyHwxTasksWithFootprints`,
     producing footprints `fps` with `fps.size = cm.verifySummary.total`, `ExtProducersValid fps`,
     and `verifyProgramHazards fps = .ok ()`. -/
@@ -1652,7 +1479,7 @@ theorem compileAneProgram_verifyFootprints
       ExtProducersValid fps ∧
       (fps.size > 1 → verifyProgramHazards fps = .ok ()) ∧
       verifyProgramHazards fps = .ok () := by
-  have hSum := compileAneProgram_verified aneProg stripMode allowW aneOut cm h
+  have hSum := CompileGate.compileAneProgram_verified h
   unfold verifyHwxTasksSummary at hSum
   cases hFp : verifyHwxTasksWithFootprints cm.hwx cm.info true with
   | error _ => rw [hFp] at hSum; cases hSum
