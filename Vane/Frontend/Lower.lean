@@ -1056,6 +1056,660 @@ private def emitSpaceToDepthIR
     outVid := fv
   return (outVid, nodes, tyOf, nextId)
 
+/-- Pad a 4D `[1, C, D, W]` tensor along axis 2 (`D -> pBefore + D + pAfter`) using pure
+    verified `CoreOp` primitives (`slice`, `concat 2`, and `elemUnary (.linearAct 0 v)` for
+    `"constant"` mode). Caller must pre-validate `mode ∈ {"constant", "edge", "reflect"}` and
+    `reflect` bounds (`pBefore < D && pAfter < D`). -/
+private def emitAxis2PadIR
+    (inVid : ValueId) (dtype : DType) (c d w pBefore pAfter : Nat)
+    (mode : String) (constValBits : UInt16) (lbl : String)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
+  if pBefore == 0 && pAfter == 0 then
+    return (inVid, nodes0, tyOf0, nextId0)
+  let mut nodes := nodes0
+  let mut tyOf := tyOf0
+  let mut nextId := nextId0
+  let dOut := pBefore + d + pAfter
+  let rowTy : TensorType := { shape := #[1, c, 1, w], dtype := dtype }
+  let mut catInps : Array ValueId := Array.mkEmpty (pBefore + 1 + pAfter)
+  if mode == "constant" then
+    let mut baseRowVid := inVid
+    if d > 1 then
+      let rv := nextId; nextId := nextId + 1
+      nodes := nodes.push {
+        name := s!"{lbl}_r0"
+        op := .core (.slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1])
+        inputs := #[inVid]
+        outputs := #[(rv, rowTy)]
+      }
+      tyOf := tyOf.push (rv, rowTy)
+      baseRowVid := rv
+    let cRowVid := nextId; nextId := nextId + 1
+    nodes := nodes.push {
+      name := s!"{lbl}_cfill"
+      op := .core (.elemUnary (.linearAct f16PosZero constValBits))
+      inputs := #[baseRowVid]
+      outputs := #[(cRowVid, rowTy)]
+    }
+    tyOf := tyOf.push (cRowVid, rowTy)
+    for _ in [:pBefore] do
+      catInps := catInps.push cRowVid
+    catInps := catInps.push inVid
+    for _ in [:pAfter] do
+      catInps := catInps.push cRowVid
+  else if mode == "edge" then
+    if pBefore > 0 then
+      let mut topVid := inVid
+      if d > 1 then
+        let tv := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := s!"{lbl}_top"
+          op := .core (.slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1])
+          inputs := #[inVid]
+          outputs := #[(tv, rowTy)]
+        }
+        tyOf := tyOf.push (tv, rowTy)
+        topVid := tv
+      for _ in [:pBefore] do
+        catInps := catInps.push topVid
+    catInps := catInps.push inVid
+    if pAfter > 0 then
+      let mut botVid := inVid
+      if d > 1 then
+        let bv := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := s!"{lbl}_bot"
+          op := .core (.slice #[0, 0, d - 1, 0] #[1, c, d, w] #[1, 1, 1, 1])
+          inputs := #[inVid]
+          outputs := #[(bv, rowTy)]
+        }
+        tyOf := tyOf.push (bv, rowTy)
+        botVid := bv
+      for _ in [:pAfter] do
+        catInps := catInps.push botVid
+  else
+    -- mode == "reflect": excludes boundary pixel itself (pBefore < d, pAfter < d)
+    for i in [:pBefore] do
+      let ry := pBefore - i
+      let sv := nextId; nextId := nextId + 1
+      nodes := nodes.push {
+        name := s!"{lbl}_rfb_{i}"
+        op := .core (.slice #[0, 0, ry, 0] #[1, c, ry + 1, w] #[1, 1, 1, 1])
+        inputs := #[inVid]
+        outputs := #[(sv, rowTy)]
+      }
+      tyOf := tyOf.push (sv, rowTy)
+      catInps := catInps.push sv
+    catInps := catInps.push inVid
+    for i in [:pAfter] do
+      let ry := d - 2 - i
+      let sv := nextId; nextId := nextId + 1
+      nodes := nodes.push {
+        name := s!"{lbl}_rfa_{i}"
+        op := .core (.slice #[0, 0, ry, 0] #[1, c, ry + 1, w] #[1, 1, 1, 1])
+        inputs := #[inVid]
+        outputs := #[(sv, rowTy)]
+      }
+      tyOf := tyOf.push (sv, rowTy)
+      catInps := catInps.push sv
+  let outVid := nextId; nextId := nextId + 1
+  let outTy : TensorType := { shape := #[1, c, dOut, w], dtype := dtype }
+  nodes := nodes.push {
+    name := lbl
+    op := .core (.concat 2)
+    inputs := catInps
+    outputs := #[(outVid, outTy)]
+  }
+  tyOf := tyOf.push (outVid, outTy)
+  return (outVid, nodes, tyOf, nextId)
+
+/-- Lower 2D spatial `Pad` (`[pT, pL, pB, pR]`, `mode ∈ {"constant", "edge", "reflect"}`)
+    on 4D `[1, C, H, W]` into pure verified `CoreOp` ops (`slice`, `concat`, `transpose`,
+    `elemUnary .linearAct`, and optional `lut .copy` output guard when an unchunked final
+    T-mode transpose requires oversized scratch). Works for arbitrary non-32-aligned pads
+    and scales to `512×512`+ via `<= 128` tiled H↔W transposes. -/
+private def emitSpatialPadIR
+    (xVid0 : ValueId) (xTy0 : TensorType) (pT pL pB pR : Nat)
+    (mode : String) (constValBits : UInt16) (lbl : String) (needOutCopyGuard : Bool)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
+  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+  let h1 := pT + h + pB
+  let w1 := pL + w + pR
+  let (hVid, nds1, tm1, nid1) := emitAxis2PadIR xVid0 xTy0.dtype c h w pT pB mode constValBits
+    (if pL == 0 && pR == 0 then lbl else s!"{lbl}_h") nodes0 tyOf0 nextId0
+  if pL == 0 && pR == 0 then
+    return (hVid, nds1, tm1, nid1)
+  let mut nodes := nds1
+  let mut tyOf := tm1
+  let mut nextId := nid1
+  let hStep := min h1 128
+  let nH := ceilDiv h1 hStep
+  let mut hBandVids : Array ValueId := Array.mkEmpty nH
+  for hi in [:nH] do
+    let y0 := hi * hStep; let y1 := min h1 (y0 + hStep); let bh := y1 - y0
+    let tag := if nH == 1 then s!"{lbl}_w" else s!"{lbl}_hb{hi}"
+    let mut bandInV := hVid
+    if nH > 1 then
+      let sv := nextId; nextId := nextId + 1
+      let slTy : TensorType := { shape := #[1, c, bh, w], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := s!"{tag}_hsl"
+        op := .core (.slice #[0, 0, y0, 0] #[1, c, y1, w] #[1, 1, 1, 1])
+        inputs := #[hVid]
+        outputs := #[(sv, slTy)]
+      }
+      tyOf := tyOf.push (sv, slTy)
+      bandInV := sv
+    -- Forward H <-> W transpose: `[1, C, bh, W]` -> `[1, C, W, bh]`
+    let mut trInV : ValueId := bandInV
+    if w <= 128 then
+      let tv := nextId; nextId := nextId + 1
+      let tTy : TensorType := { shape := #[1, c, w, bh], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := s!"{tag}_tr1"
+        op := .core (.transpose #[0, 1, 3, 2])
+        inputs := #[bandInV]
+        outputs := #[(tv, tTy)]
+      }
+      tyOf := tyOf.push (tv, tTy)
+      trInV := tv
+    else
+      let nWIn := ceilDiv w 128
+      let mut inChunks : Array ValueId := Array.mkEmpty nWIn
+      for wi in [:nWIn] do
+        let x0 := wi * 128; let x1 := min w (x0 + 128); let bw := x1 - x0
+        let sv := nextId; nextId := nextId + 1
+        let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{tag}_wsl_{wi}"
+          op := .core (.slice #[0, 0, 0, x0] #[1, c, bh, x1] #[1, 1, 1, 1])
+          inputs := #[bandInV]
+          outputs := #[(sv, slTy)]
+        }
+        tyOf := tyOf.push (sv, slTy)
+        let tv := nextId; nextId := nextId + 1
+        let tTy : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{tag}_tr1_{wi}"
+          op := .core (.transpose #[0, 1, 3, 2])
+          inputs := #[sv]
+          outputs := #[(tv, tTy)]
+        }
+        tyOf := tyOf.push (tv, tTy)
+        inChunks := inChunks.push tv
+      let cv := nextId; nextId := nextId + 1
+      let cTy : TensorType := { shape := #[1, c, w, bh], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := s!"{tag}_in_cat"
+        op := .core (.concat 2)
+        inputs := inChunks
+        outputs := #[(cv, cTy)]
+      }
+      tyOf := tyOf.push (cv, cTy)
+      trInV := cv
+    -- 1D pad along axis 2 (which holds W): `[1, C, W, bh]` -> `[1, C, W', bh]`
+    let (padTrV, nds2, tm2, nid2) := emitAxis2PadIR trInV xTy0.dtype c w bh pL pR mode constValBits
+      s!"{tag}_pad" nodes tyOf nextId
+    nodes := nds2; tyOf := tm2; nextId := nid2
+    -- Inverse H <-> W transpose: `[1, C, W', bh]` -> `[1, C, bh, W']`
+    let mut bandOutV : ValueId := padTrV
+    if w1 <= 128 then
+      let needsGuard := needOutCopyGuard && nH == 1 &&
+        match planTranspose { n := 1, c := c, h := w1, w := bh } #[0, 1, 3, 2] with
+        | .ok _ => false
+        | .error _ => true
+      let tv := nextId; nextId := nextId + 1
+      let tTy : TensorType := { shape := #[1, c, bh, w1], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := if nH == 1 && !needsGuard then lbl else s!"{tag}_tr2"
+        op := .core (.transpose #[0, 1, 3, 2])
+        inputs := #[padTrV]
+        outputs := #[(tv, tTy)]
+      }
+      tyOf := tyOf.push (tv, tTy)
+      if needsGuard then
+        let cv := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := lbl
+          op := .core (.lut .copy)
+          inputs := #[tv]
+          outputs := #[(cv, tTy)]
+        }
+        tyOf := tyOf.push (cv, tTy)
+        bandOutV := cv
+      else
+        bandOutV := tv
+    else
+      let nWOut := ceilDiv w1 128
+      let mut outChunks : Array ValueId := Array.mkEmpty nWOut
+      for wi in [:nWOut] do
+        let x0 := wi * 128; let x1 := min w1 (x0 + 128); let bwOut := x1 - x0
+        let sv := nextId; nextId := nextId + 1
+        let slTy : TensorType := { shape := #[1, c, bwOut, bh], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{tag}_osl_{wi}"
+          op := .core (.slice #[0, 0, x0, 0] #[1, c, x1, bh] #[1, 1, 1, 1])
+          inputs := #[padTrV]
+          outputs := #[(sv, slTy)]
+        }
+        tyOf := tyOf.push (sv, slTy)
+        let tv := nextId; nextId := nextId + 1
+        let tTy : TensorType := { shape := #[1, c, bh, bwOut], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{tag}_tr2_{wi}"
+          op := .core (.transpose #[0, 1, 3, 2])
+          inputs := #[sv]
+          outputs := #[(tv, tTy)]
+        }
+        tyOf := tyOf.push (tv, tTy)
+        outChunks := outChunks.push tv
+      let cv := nextId; nextId := nextId + 1
+      let cTy : TensorType := { shape := #[1, c, bh, w1], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := if nH == 1 then lbl else s!"{tag}_wcat"
+        op := .core (.concat 3)
+        inputs := outChunks
+        outputs := #[(cv, cTy)]
+      }
+      tyOf := tyOf.push (cv, cTy)
+      bandOutV := cv
+    hBandVids := hBandVids.push bandOutV
+  if hBandVids.size == 1 then
+    return (hBandVids[0]!, nodes, tyOf, nextId)
+  else
+    let fv := nextId; nextId := nextId + 1
+    let fTy : TensorType := { shape := #[1, c, h1, w1], dtype := xTy0.dtype }
+    nodes := nodes.push {
+      name := lbl
+      op := .core (.concat 2)
+      inputs := hBandVids
+      outputs := #[(fv, fTy)]
+    }
+    tyOf := tyOf.push (fv, fTy)
+    return (fv, nodes, tyOf, nextId)
+
+/-- Lower ONNX bilinear 2× `Resize`/`Upsample` (`mode = "linear"`, `(sh, sw) ∈ {(2,2), (2,1), (1,2)}`,
+    `coordMode ∈ {"half_pixel", "pytorch_half_pixel", "asymmetric"}`) on 4D `[1, C, H, W]`
+    into edge `Pad` + native depthwise `valid` `CoreOp.conv`s with exact dyadic FP16 weights
+    + `concat(axis=1)` + `emitRectDepthToSpaceIR(mode="DCR")`. -/
+private def emitBilinearResize2xIR
+    (xVid0 : ValueId) (xTy0 : TensorType) (c h w sh sw : Nat) (coordMode lbl ctx : String)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
+  let isAsym := coordMode == "asymmetric"
+  let pT := if !isAsym && sh == 2 then 1 else 0
+  let pB := if sh == 2 then 1 else 0
+  let pL := if !isAsym && sw == 2 then 1 else 0
+  let pR := if sw == 2 then 1 else 0
+  let kh := if sh == 1 then 1 else if isAsym then 2 else 3
+  let kw := if sw == 1 then 1 else if isAsym then 2 else 3
+  let wyArr : Array (Array Float) :=
+    if sh == 1 then #[#[1.0]]
+    else if isAsym then #[#[1.0, 0.0], #[0.5, 0.5]]
+    else #[#[0.25, 0.75, 0.0], #[0.0, 0.75, 0.25]]
+  let wxArr : Array (Array Float) :=
+    if sw == 1 then #[#[1.0]]
+    else if isAsym then #[#[1.0, 0.0], #[0.5, 0.5]]
+    else #[#[0.25, 0.75, 0.0], #[0.0, 0.75, 0.25]]
+
+  let (padVid, nds1, tm1, nid1) := emitSpatialPadIR xVid0 xTy0 pT pL pB pR "edge" f16PosZero
+    s!"{lbl}_pad" false nodes0 tyOf0 nextId0
+  let mut nodes := nds1
+  let mut tyOf := tm1
+  let mut nextId := nid1
+  let groups := if c > 1 then c else 1
+  let phaseTy : TensorType := { shape := #[1, c, h, w], dtype := xTy0.dtype }
+  let wTy : TensorType := { shape := #[c, 1, kh, kw], dtype := .f32 }
+  let mut phaseVids : Array ValueId := Array.mkEmpty (sh * sw)
+
+  for byIdx in [:sh] do
+    let wy := wyArr[byIdx]!
+    for bxIdx in [:sw] do
+      if isAsym && byIdx == 0 && bxIdx == 0 then
+        phaseVids := phaseVids.push xVid0
+      else
+        let wx := wxArr[bxIdx]!
+        let wVals : Array Float := Id.run do
+          let mut arr := Array.mkEmpty (c * kh * kw)
+          for _ in [:c] do
+            for ky in [:kh] do
+              let vy := wy[ky]!
+              for kx in [:kw] do
+                arr := arr.push (vy * wx[kx]!)
+          return arr
+        let wVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := s!"{lbl}_w_{byIdx}_{bxIdx}"
+          op := .core (.const (.f32 wVals))
+          inputs := #[]
+          outputs := #[(wVid, wTy)]
+        }
+        tyOf := tyOf.push (wVid, wTy)
+        let pVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := s!"{lbl}_p_{byIdx}_{bxIdx}"
+          op := .core (.conv kh kw 1 1 #[0, 0, 0, 0] groups false .none)
+          inputs := #[padVid, wVid]
+          outputs := #[(pVid, phaseTy)]
+        }
+        tyOf := tyOf.push (pVid, phaseTy)
+        phaseVids := phaseVids.push pVid
+
+  let cPoly := sh * sw * c
+  let catVid := nextId; nextId := nextId + 1
+  let catTy : TensorType := { shape := #[1, cPoly, h, w], dtype := xTy0.dtype }
+  nodes := nodes.push {
+    name := s!"{lbl}_pcat"
+    op := .core (.concat 1)
+    inputs := phaseVids
+    outputs := #[(catVid, catTy)]
+  }
+  tyOf := tyOf.push (catVid, catTy)
+  emitRectDepthToSpaceIR catVid catTy cPoly h w sh sw "DCR" lbl ctx nodes tyOf nextId
+
+/-- Decode and lower ONNX `Pad` (opset 10/11/18) into zero-pad alias elision or `emitSpatialPadIR`.
+    Returns `(some outVid, ...)` when nodes were emitted, or `(none, ...)` for zero-pad alias elision. -/
+private def decodePadNodeIR
+    (nd : OnnxNode) (inps : Array String) (lbl ctx : String)
+    (opts : LowerOptions) (consts : Array (String × RawConst))
+    (xVid0 : ValueId) (xTy0 : TensorType)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    Except String (Option ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
+  if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
+    throw s!"{ctx}: Pad requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
+  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+  if c == 0 || h == 0 || w == 0 then
+    throw s!"{ctx}: Pad input dims [1,{c},{h},{w}] must all be > 0"
+  let mode := (← nd.attrStringChecked "mode" "constant").toLower
+  if mode != "constant" && mode != "edge" && mode != "reflect" then
+    throw s!"{ctx}: Pad unsupported mode '{mode}' (supported: 'constant', 'edge', 'reflect')"
+  let rawPads ←
+    if inps.size >= 2 && !inps[1]!.isEmpty then
+      let some pc := lookupAssoc consts inps[1]!
+        | throw s!"{ctx}: Pad pads '{inps[1]!}' must be a constant int64 tensor"
+      if pc.dims.size != 1 then
+        throw s!"{ctx}: Pad pads '{inps[1]!}' must be 1D, got shape {pc.dims.toList}"
+      pc.int64s
+    else if let some ps := nd.attrInts? "pads" then
+      pure ps
+    else
+      throw s!"{ctx}: Pad missing constant 'pads' input/attribute"
+  let pads8 ←
+    if inps.size >= 4 && !inps[3]!.isEmpty then
+      let some ac := lookupAssoc consts inps[3]!
+        | throw s!"{ctx}: Pad axes '{inps[3]!}' must be a constant int64 tensor"
+      if ac.dims.size != 1 then
+        throw s!"{ctx}: Pad axes '{inps[3]!}' must be 1D, got shape {ac.dims.toList}"
+      let rawAxes ← ac.int64s
+      if rawPads.size != 2 * rawAxes.size then
+        throw s!"{ctx}: Pad pads length {rawPads.size} != 2 * axes length ({2 * rawAxes.size})"
+      let mut seen := Array.replicate 4 false
+      let mut full := Array.replicate 8 (0 : Int)
+      for i in [:rawAxes.size] do
+        let a0 := rawAxes[i]!
+        let aInt := if a0 < 0 then a0 + 4 else a0
+        if aInt < 0 || aInt >= 4 then
+          throw s!"{ctx}: Pad axis {a0} out of range [-4, 3] for 4D input"
+        let ax := aInt.toNat
+        if seen[ax]! then
+          throw s!"{ctx}: Pad duplicate axis {ax}"
+        seen := seen.set! ax true
+        full := full.set! ax rawPads[i]!
+        full := full.set! (4 + ax) rawPads[rawAxes.size + i]!
+      pure full
+    else
+      if rawPads.size != 8 then
+        throw s!"{ctx}: Pad pads must have length 8 for 4D input, got {rawPads.size}"
+      pure rawPads
+  for p in pads8 do
+    if p < 0 then
+      throw s!"{ctx}: Pad negative pad {p} is not supported"
+  if pads8[0]! != 0 || pads8[4]! != 0 || pads8[1]! != 0 || pads8[5]! != 0 then
+    throw s!"{ctx}: Pad only supports spatial (H, W) padding (got N=[{pads8[0]!},{pads8[4]!}], C=[{pads8[1]!},{pads8[5]!}] )"
+  let pT := pads8[2]!.toNat; let pL := pads8[3]!.toNat
+  let pB := pads8[6]!.toNat; let pR := pads8[7]!.toNat
+  let constVal : Float ←
+    if inps.size >= 3 && !inps[2]!.isEmpty then
+      let some vc := lookupAssoc consts inps[2]!
+        | throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be a constant scalar"
+      if !(← vc.isScalar) then
+        throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be scalar, got shape {vc.dims.toList}"
+      let vs ← vc.float64s
+      if vs.size != 1 then
+        throw s!"{ctx}: Pad constant_value must have 1 element, got {vs.size}"
+      pure vs[0]!
+    else if let some a := nd.attr? "value" then
+      pure a.f
+    else
+      pure 0.0
+  let constValBits ←
+    if mode == "constant" then validateFiniteFp16ScalarLower constVal ctx
+    else pure f16PosZero
+  if mode == "reflect" then
+    if pT >= h || pB >= h || pL >= w || pR >= w then
+      throw s!"{ctx}: Pad reflect requires pad < dim (got pT={pT}, pB={pB} for H={h}; pL={pL}, pR={pR} for W={w})"
+  if h + pT + pB > 65535 || w + pL + pR > 65535 then
+    throw s!"{ctx}: Pad output spatial dims ({h + pT + pB}x{w + pL + pR}) exceed maximum 65535"
+  if pT == 0 && pB == 0 && pL == 0 && pR == 0 then
+    pure (none, nodes0, tyOf0, nextId0)
+  else
+    if !opts.allowViewOps then
+      throw s!"{ctx}: non-zero Pad [{pT},{pL},{pB},{pR}] requires --allow-view-ops=true"
+    let (outVid, nds', tm', nid') := emitSpatialPadIR xVid0 xTy0 pT pL pB pR mode constValBits
+      lbl true nodes0 tyOf0 nextId0
+    pure (some outVid, nds', tm', nid')
+
+/-- Decode and lower ONNX `Resize` / `Upsample` (`mode="nearest"` or `"linear"`).
+    Returns `(some outVid, ...)` when nodes were emitted, or `(none, ...)` for `1×1` alias elision. -/
+private def decodeResizeNodeIR
+    (nd : OnnxNode) (inps : Array String) (lbl ctx : String)
+    (opts : LowerOptions) (consts : Array (String × RawConst))
+    (xVid0 : ValueId) (xTy0 : TensorType)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    Except String (Option ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
+  if nd.opType == "Resize" then
+    if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
+      throw s!"{ctx}: Resize expects at most 4 inputs (X, roi, scales, sizes), got {inps.size}"
+  else
+    if inps.size > 2 && !(inps.extract 2 inps.size).all String.isEmpty then
+      throw s!"{ctx}: Upsample expects at most 2 inputs (X, scales), got {inps.size}"
+  if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
+    throw s!"{ctx}: {nd.opType} requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
+  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+  if c == 0 || h == 0 || w == 0 then
+    throw s!"{ctx}: {nd.opType} input dims [1,{c},{h},{w}] must all be > 0"
+  let mode := (← nd.attrStringChecked "mode" "nearest").toLower
+  if mode != "nearest" && mode != "linear" then
+    throw s!"{ctx}: {nd.opType} mode '{mode}' is not supported (only mode='nearest' and mode='linear' are supported)"
+  let coordMode ←
+    if nd.opType == "Resize" then
+      if inps.size >= 2 && !inps[1]!.isEmpty then
+        throw s!"{ctx}: Resize non-empty roi input '{inps[1]!}' is not supported"
+      if let some axAttr := nd.attrInts? "axes" then
+        if !axAttr.isEmpty then
+          throw s!"{ctx}: Resize non-empty axes attribute {axAttr.toList} is not supported"
+      if nd.attrInt "exclude_outside" 0 != 0 then
+        throw s!"{ctx}: Resize exclude_outside != 0 is not supported"
+      if nd.attrInt "antialias" 0 != 0 then
+        throw s!"{ctx}: Resize antialias != 0 is not supported"
+      let policy := (← nd.attrStringChecked "keep_aspect_ratio_policy" "").toLower
+      if !policy.isEmpty && policy != "stretch" then
+        throw s!"{ctx}: Resize keep_aspect_ratio_policy '{policy}' is not supported (only 'stretch' is supported)"
+      let cm := (← nd.attrStringChecked "coordinate_transformation_mode" "half_pixel").toLower
+      if mode == "nearest" then
+        let nearMode := (← nd.attrStringChecked "nearest_mode" "round_prefer_floor").toLower
+        let exactFloorDup : Bool :=
+          ((cm == "half_pixel" || cm == "pytorch_half_pixel") &&
+            (nearMode == "round_prefer_floor" || nearMode == "round_prefer_ceil")) ||
+          (cm == "asymmetric" && nearMode == "floor")
+        if !exactFloorDup then
+          throw s!"{ctx}: Resize coordinate_transformation_mode='{cm}' with nearest_mode='{nearMode}' is not supported (only half_pixel/pytorch_half_pixel + round_prefer_floor/round_prefer_ceil or asymmetric + floor match exact integer pixel duplication)"
+      else
+        if cm != "half_pixel" && cm != "pytorch_half_pixel" && cm != "asymmetric" then
+          throw s!"{ctx}: Resize linear coordinate_transformation_mode='{cm}' is not supported (supported: 'half_pixel', 'pytorch_half_pixel', 'asymmetric')"
+      pure cm
+    else
+      pure "asymmetric"
+  let parseIntScale := fun (f : Float) (axLbl : String) => do
+    if f.isNaN || f.isInf || f < 1.0 || f > 65535.0 then
+      throw s!"{ctx}: {nd.opType} {axLbl} scale {f} must be an exact positive integer in [1, 65535]"
+    let n := f.toUInt64.toNat
+    if f != Float.ofNat n || n == 0 then
+      throw s!"{ctx}: {nd.opType} {axLbl} scale {f} must be an exact positive integer"
+    pure n
+  let (sh, sw) ←
+    if nd.opType == "Upsample" then
+      let scVals ←
+        if inps.size >= 2 && !inps[1]!.isEmpty then
+          let some cs := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Upsample scales must be constant"
+          if cs.dims.size != 1 then
+            throw s!"{ctx}: Upsample scales '{inps[1]!}' must be 1D, got shape {cs.dims.toList}"
+          cs.float64s
+        else if let some fs := nd.attrFloats? "scales" then pure fs
+        else throw s!"{ctx}: Upsample missing scales"
+      if scVals.size != 4 then throw s!"{ctx}: Upsample scales length {scVals.size} != 4"
+      let sn ← parseIntScale scVals[0]! "N"
+      let sc ← parseIntScale scVals[1]! "C"
+      let sh1 ← parseIntScale scVals[2]! "H"
+      let sw1 ← parseIntScale scVals[3]! "W"
+      if sn != 1 || sc != 1 then throw s!"{ctx}: Upsample only supports spatial (H,W) scaling (got N={sn}, C={sc})"
+      pure (sh1, sw1)
+    else
+      let hasScales := inps.size >= 3 && !inps[2]!.isEmpty
+      let hasSizes := inps.size >= 4 && !inps[3]!.isEmpty
+      if hasScales && hasSizes then
+        throw s!"{ctx}: Resize cannot specify both 'scales' (input 2) and 'sizes' (input 3)"
+      if hasSizes then
+        let some szCs := lookupAssoc consts inps[3]!
+          | throw s!"{ctx}: Resize sizes '{inps[3]!}' must be a constant int64 tensor"
+        if szCs.dims.size != 1 then
+          throw s!"{ctx}: Resize sizes '{inps[3]!}' must be 1D, got shape {szCs.dims.toList}"
+        let szs ← szCs.int64s
+        if szs.size != 4 then throw s!"{ctx}: Resize sizes length {szs.size} != 4"
+        if szs[0]! != 1 || szs[1]! != (c : Int) || szs[2]! <= 0 || szs[3]! <= 0 then
+          throw s!"{ctx}: Resize sizes {szs.toList} incompatible with input [1,{c},{h},{w}]"
+        let oh := szs[2]!.toNat; let ow := szs[3]!.toNat
+        if oh % h != 0 || ow % w != 0 then
+          throw s!"{ctx}: Resize {mode} sizes ({oh}x{ow}) must be integer multiples of input ({h}x{w})"
+        pure (oh / h, ow / w)
+      else if hasScales then
+        let some scCs := lookupAssoc consts inps[2]!
+          | throw s!"{ctx}: Resize scales '{inps[2]!}' must be a constant float tensor"
+        if scCs.dims.size != 1 then
+          throw s!"{ctx}: Resize scales '{inps[2]!}' must be 1D, got shape {scCs.dims.toList}"
+        let scVals ← scCs.float64s
+        if scVals.size != 4 then throw s!"{ctx}: Resize scales length {scVals.size} != 4"
+        let sn ← parseIntScale scVals[0]! "N"
+        let sc ← parseIntScale scVals[1]! "C"
+        let sh1 ← parseIntScale scVals[2]! "H"
+        let sw1 ← parseIntScale scVals[3]! "W"
+        if sn != 1 || sc != 1 then throw s!"{ctx}: Resize only supports spatial (H,W) scaling (got N={sn}, C={sc})"
+        pure (sh1, sw1)
+      else
+        throw s!"{ctx}: Resize requires either constant 'scales' (input 2) or 'sizes' (input 3)"
+  if sh * h > 65535 || sw * w > 65535 then
+    throw s!"{ctx}: {nd.opType} output spatial dims ({sh * h}x{sw * w}) exceed maximum 65535"
+  if sh == 1 && sw == 1 then
+    pure (none, nodes0, tyOf0, nextId0)
+  else if mode == "linear" then
+    if !((sh == 2 && sw == 2) || (sh == 2 && sw == 1) || (sh == 1 && sw == 2)) then
+      throw s!"{ctx}: {nd.opType} mode='linear' only supports 2x spatial upsampling (scales (2,2), (2,1), or (1,2)), got ({sh},{sw})"
+    if !opts.allowViewOps then
+      throw s!"{ctx}: {nd.opType} mode='linear' with scales=({sh},{sw}) requires --allow-view-ops=true"
+    let (outVid, nds', tm', nid') ← emitBilinearResize2xIR xVid0 xTy0 c h w sh sw coordMode lbl ctx
+      nodes0 tyOf0 nextId0
+    pure (some outVid, nds', tm', nid')
+  else
+    if !opts.allowViewOps then
+      throw s!"{ctx}: {nd.opType} mode='nearest' with scales=({sh},{sw}) requires --allow-view-ops=true"
+    let mut nodes := nodes0
+    let mut tyOf := tyOf0
+    let mut nextId := nextId0
+    let emitWUpsampleBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
+        (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
+      let t1 := nid; let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3; let t5 := nid + 4
+      let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
+      let ty2 : TensorType := { shape := #[1, c * bw, 1, bh], dtype := xTy0.dtype }
+      let ty3 : TensorType := { shape := #[1, c * bw, sw, bh], dtype := xTy0.dtype }
+      let ty4 : TensorType := { shape := #[1, c, sw * bw, bh], dtype := xTy0.dtype }
+      let ty5 : TensorType := { shape := #[1, c, bh, sw * bw], dtype := xTy0.dtype }
+      let nds' := nds
+        |>.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
+        |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
+        |>.push { name := s!"{tag}_cat", op := .core (.concat 2), inputs := Array.replicate sw t2, outputs := #[(t3, ty3)] }
+        |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
+        |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
+      let tm' := tm.push (t1, ty1) |>.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4) |>.push (t5, ty5)
+      (t5, nds', tm', nid + 5)
+
+    let mut curVid := xVid0
+    let mut curW := w
+    if sw > 1 then
+      if h <= 128 && sw * w <= 128 then
+        let (vW, nds', tm', nid') := emitWUpsampleBlock curVid h w s!"{lbl}_w" nodes tyOf nextId
+        curVid := vW; nodes := nds'; tyOf := tm'; nextId := nid'; curW := sw * w
+      else
+        let hStep := min h 128
+        let rawMaxW := 128 / sw
+        let wStep := if sw * w <= 128 then w else (rawMaxW / 32) * 32
+        if wStep == 0 || sw * wStep > 128 || (w > wStep && wStep % 32 != 0) then
+          throw s!"{ctx}: Resize W scale {sw} with W={w} cannot be tiled into 64B-aligned <=128 chunks"
+        let nH := ceilDiv h hStep
+        let nW := ceilDiv w wStep
+        let mut hBandVids : Array ValueId := Array.mkEmpty nH
+        for hi in [:nH] do
+          let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
+          let mut wBandVids : Array ValueId := Array.mkEmpty nW
+          for wi in [:nW] do
+            let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
+            let slV := nextId; nextId := nextId + 1
+            let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
+            nodes := nodes.push {
+              name := s!"{lbl}_sl_{hi}_{wi}", op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1]),
+              inputs := #[curVid], outputs := #[(slV, slTy)]
+            }
+            tyOf := tyOf.push (slV, slTy)
+            let (vB, nds', tm', nid') := emitWUpsampleBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
+            nodes := nds'; tyOf := tm'; nextId := nid'
+            wBandVids := wBandVids.push vB
+          let rowBandV ←
+            if wBandVids.size == 1 then pure wBandVids[0]!
+            else
+              let rv := nextId; nextId := nextId + 1
+              let rTy : TensorType := { shape := #[1, c, bh, sw * w], dtype := xTy0.dtype }
+              nodes := nodes.push {
+                name := s!"{lbl}_wcat_{hi}", op := .core (.concat 3), inputs := wBandVids, outputs := #[(rv, rTy)]
+              }
+              tyOf := tyOf.push (rv, rTy)
+              pure rv
+          hBandVids := hBandVids.push rowBandV
+        curVid ←
+          if hBandVids.size == 1 then pure hBandVids[0]!
+          else
+            let fv := nextId; nextId := nextId + 1
+            let fTy : TensorType := { shape := #[1, c, h, sw * w], dtype := xTy0.dtype }
+            nodes := nodes.push {
+              name := s!"{lbl}_hcat", op := .core (.concat 2), inputs := hBandVids, outputs := #[(fv, fTy)]
+            }
+            tyOf := tyOf.push (fv, fTy)
+            pure fv
+        curW := sw * w
+    if sh > 1 then
+      let u1 := nextId; let u2 := nextId + 1; let u3 := nextId + 2; nextId := nextId + 3
+      let ty1 : TensorType := { shape := #[1, c * h, 1, curW], dtype := xTy0.dtype }
+      let ty2 : TensorType := { shape := #[1, c * h, sh, curW], dtype := xTy0.dtype }
+      let ty3 : TensorType := { shape := #[1, c, sh * h, curW], dtype := xTy0.dtype }
+      nodes := nodes
+        |>.push { name := s!"{lbl}_hrs1", op := .core (.reshape ty1.shape), inputs := #[curVid], outputs := #[(u1, ty1)] }
+        |>.push { name := s!"{lbl}_hdup", op := .core (.concat 2), inputs := Array.replicate sh u1, outputs := #[(u2, ty2)] }
+        |>.push { name := lbl, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
+      tyOf := tyOf.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
+      curVid := u3
+    pure (some curVid, nodes, tyOf, nextId)
+
 /-- Decode an `OnnxModel` + optional `SafeTensorsFile` mechanically into a typed
     `SSAGraph HighOp` (zero lookahead fusion or composite op decomposition!). -/
 def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
@@ -2395,166 +3049,28 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       | "Resize" | "Upsample" =>
         if inps.size < 1 then throw s!"{ctx}: {nd.opType} missing data input"
         let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
-          throw s!"{ctx}: {nd.opType} requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
-        let mode := (← nd.attrStringChecked "mode" "nearest").toLower
-        if mode != "nearest" then
-          throw s!"{ctx}: {nd.opType} mode '{mode}' is not supported (only mode='nearest' is supported)"
-        if nd.opType == "Resize" then
-          if inps.size >= 2 && !inps[1]!.isEmpty then
-            throw s!"{ctx}: Resize non-empty roi input '{inps[1]!}' is not supported"
-          if let some axAttr := nd.attrInts? "axes" then
-            if !axAttr.isEmpty then
-              throw s!"{ctx}: Resize non-empty axes attribute {axAttr.toList} is not supported"
-          if nd.attrInt "exclude_outside" 0 != 0 then
-            throw s!"{ctx}: Resize exclude_outside != 0 is not supported"
-          let policy := (← nd.attrStringChecked "keep_aspect_ratio_policy" "").toLower
-          if !policy.isEmpty && policy != "stretch" then
-            throw s!"{ctx}: Resize keep_aspect_ratio_policy '{policy}' is not supported (only 'stretch' is supported)"
-          let coordMode := (← nd.attrStringChecked "coordinate_transformation_mode" "half_pixel").toLower
-          let nearMode := (← nd.attrStringChecked "nearest_mode" "round_prefer_floor").toLower
-          let exactFloorDup : Bool :=
-            ((coordMode == "half_pixel" || coordMode == "pytorch_half_pixel") &&
-              (nearMode == "round_prefer_floor" || nearMode == "round_prefer_ceil")) ||
-            (coordMode == "asymmetric" && nearMode == "floor")
-          if !exactFloorDup then
-            throw s!"{ctx}: Resize coordinate_transformation_mode='{coordMode}' with nearest_mode='{nearMode}' is not supported (only half_pixel/pytorch_half_pixel + round_prefer_floor/round_prefer_ceil or asymmetric + floor match exact integer pixel duplication)"
-        let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
-        let parseIntScale := fun (f : Float) (axLbl : String) => do
-          if f.isNaN || f.isInf || f < 1.0 then
-            throw s!"{ctx}: {nd.opType} {axLbl} scale {f} must be a positive integer >= 1"
-          let n := (f + 0.5).toUInt64.toNat
-          if Float.abs (f - Float.ofNat n) > 1e-4 || n == 0 then
-            throw s!"{ctx}: {nd.opType} {axLbl} scale {f} must be an exact positive integer"
-          pure n
-        let (sh, sw) ←
-          if nd.opType == "Upsample" then
-            let scVals ←
-              if inps.size >= 2 && !inps[1]!.isEmpty then
-                let some cs := lookupAssoc consts inps[1]!
-                  | throw s!"{ctx}: Upsample scales must be constant"
-                cs.float64s
-              else if let some fs := nd.attrFloats? "scales" then pure fs
-              else throw s!"{ctx}: Upsample missing scales"
-            if scVals.size != 4 then throw s!"{ctx}: Upsample scales length {scVals.size} != 4"
-            let sn ← parseIntScale scVals[0]! "N"
-            let sc ← parseIntScale scVals[1]! "C"
-            let sh1 ← parseIntScale scVals[2]! "H"
-            let sw1 ← parseIntScale scVals[3]! "W"
-            if sn != 1 || sc != 1 then throw s!"{ctx}: Upsample only supports spatial (H,W) scaling (got N={sn}, C={sc})"
-            pure (sh1, sw1)
-          else
-            if inps.size >= 4 && !inps[3]!.isEmpty then
-              let some szCs := lookupAssoc consts inps[3]!
-                | throw s!"{ctx}: Resize sizes '{inps[3]!}' must be a constant int64 tensor"
-              let szs ← szCs.int64s
-              if szs.size != 4 then throw s!"{ctx}: Resize sizes length {szs.size} != 4"
-              if szs[0]! != 1 || szs[1]! != (c : Int) || szs[2]! <= 0 || szs[3]! <= 0 then
-                throw s!"{ctx}: Resize sizes {szs.toList} incompatible with input [1,{c},{h},{w}]"
-              let oh := szs[2]!.toNat; let ow := szs[3]!.toNat
-              if oh % h != 0 || ow % w != 0 then
-                throw s!"{ctx}: Resize nearest sizes ({oh}x{ow}) must be integer multiples of input ({h}x{w})"
-              pure (oh / h, ow / w)
-            else if inps.size >= 3 && !inps[2]!.isEmpty then
-              let some scCs := lookupAssoc consts inps[2]!
-                | throw s!"{ctx}: Resize scales '{inps[2]!}' must be a constant float tensor"
-              let scVals ← scCs.float64s
-              if scVals.size != 4 then throw s!"{ctx}: Resize scales length {scVals.size} != 4"
-              let sn ← parseIntScale scVals[0]! "N"
-              let sc ← parseIntScale scVals[1]! "C"
-              let sh1 ← parseIntScale scVals[2]! "H"
-              let sw1 ← parseIntScale scVals[3]! "W"
-              if sn != 1 || sc != 1 then throw s!"{ctx}: Resize only supports spatial (H,W) scaling (got N={sn}, C={sc})"
-              pure (sh1, sw1)
-            else
-              throw s!"{ctx}: Resize requires either constant 'scales' (input 2) or 'sizes' (input 3)"
-        if sh == 1 && sw == 1 then
+        let (outVid?, nds', tm', nid') ← decodeResizeNodeIR nd inps lbl ctx opts consts
+          xVid0 xTy0 nodes tyOf nextId
+        nodes := nds'; tyOf := tm'; nextId := nid'
+        match outVid? with
+        | some outVid => valOf := setAssoc valOf out0 outVid
+        | none =>
           aliases := setAssoc aliases out0 inps[0]!
           elidedCount := elidedCount + 1
-        else
-          -- Exact pure-CoreOp nearest-neighbor upsampling (`W -> sw*W` first while H is small, then `H -> sh*H`)!
-          let emitWUpsampleBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
-              (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
-            let t1 := nid; let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3; let t5 := nid + 4
-            let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
-            let ty2 : TensorType := { shape := #[1, c * bw, 1, bh], dtype := xTy0.dtype }
-            let ty3 : TensorType := { shape := #[1, c * bw, sw, bh], dtype := xTy0.dtype }
-            let ty4 : TensorType := { shape := #[1, c, sw * bw, bh], dtype := xTy0.dtype }
-            let ty5 : TensorType := { shape := #[1, c, bh, sw * bw], dtype := xTy0.dtype }
-            let nds' := nds
-              |>.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
-              |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
-              |>.push { name := s!"{tag}_cat", op := .core (.concat 2), inputs := Array.replicate sw t2, outputs := #[(t3, ty3)] }
-              |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
-              |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
-            let tm' := tm.push (t1, ty1) |>.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4) |>.push (t5, ty5)
-            (t5, nds', tm', nid + 5)
 
-          let mut curVid := xVid0
-          let mut curW := w
-          if sw > 1 then
-            if h <= 128 && sw * w <= 128 then
-              let (vW, nds', tm', nid') := emitWUpsampleBlock curVid h w s!"{lbl}_w" nodes tyOf nextId
-              curVid := vW; nodes := nds'; tyOf := tm'; nextId := nid'; curW := sw * w
-            else
-              -- Chunk H into <=128 bands and W into <=maxChunkW (multiple of 32) bands so every T-mode transpose has tc <= 128
-              let hStep := min h 128
-              let rawMaxW := 128 / sw
-              let wStep := if sw * w <= 128 then w else (rawMaxW / 32) * 32
-              if wStep == 0 || sw * wStep > 128 || (w > wStep && wStep % 32 != 0) then
-                throw s!"{ctx}: Resize W scale {sw} with W={w} cannot be tiled into 64B-aligned <=128 chunks"
-              let nH := ceilDiv h hStep
-              let nW := ceilDiv w wStep
-              let mut hBandVids : Array ValueId := Array.mkEmpty nH
-              for hi in [:nH] do
-                let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
-                let mut wBandVids : Array ValueId := Array.mkEmpty nW
-                for wi in [:nW] do
-                  let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
-                  let slV := nextId; nextId := nextId + 1
-                  let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
-                  nodes := nodes.push {
-                    name := s!"{lbl}_sl_{hi}_{wi}", op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1]),
-                    inputs := #[curVid], outputs := #[(slV, slTy)]
-                  }
-                  tyOf := tyOf.push (slV, slTy)
-                  let (vB, nds', tm', nid') := emitWUpsampleBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
-                  nodes := nds'; tyOf := tm'; nextId := nid'
-                  wBandVids := wBandVids.push vB
-                let rowBandV ←
-                  if wBandVids.size == 1 then pure wBandVids[0]!
-                  else
-                    let rv := nextId; nextId := nextId + 1
-                    let rTy : TensorType := { shape := #[1, c, bh, sw * w], dtype := xTy0.dtype }
-                    nodes := nodes.push {
-                      name := s!"{lbl}_wcat_{hi}", op := .core (.concat 3), inputs := wBandVids, outputs := #[(rv, rTy)]
-                    }
-                    tyOf := tyOf.push (rv, rTy)
-                    pure rv
-                hBandVids := hBandVids.push rowBandV
-              curVid ←
-                if hBandVids.size == 1 then pure hBandVids[0]!
-                else
-                  let fv := nextId; nextId := nextId + 1
-                  let fTy : TensorType := { shape := #[1, c, h, sw * w], dtype := xTy0.dtype }
-                  nodes := nodes.push {
-                    name := s!"{lbl}_hcat", op := .core (.concat 2), inputs := hBandVids, outputs := #[(fv, fTy)]
-                  }
-                  tyOf := tyOf.push (fv, fTy)
-                  pure fv
-              curW := sw * w
-          if sh > 1 then
-            let u1 := nextId; let u2 := nextId + 1; let u3 := nextId + 2; nextId := nextId + 3
-            let ty1 : TensorType := { shape := #[1, c * h, 1, curW], dtype := xTy0.dtype }
-            let ty2 : TensorType := { shape := #[1, c * h, sh, curW], dtype := xTy0.dtype }
-            let ty3 : TensorType := { shape := #[1, c, sh * h, curW], dtype := xTy0.dtype }
-            nodes := nodes
-              |>.push { name := s!"{lbl}_hrs1", op := .core (.reshape ty1.shape), inputs := #[curVid], outputs := #[(u1, ty1)] }
-              |>.push { name := s!"{lbl}_hdup", op := .core (.concat 2), inputs := Array.replicate sh u1, outputs := #[(u2, ty2)] }
-              |>.push { name := lbl, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
-            tyOf := tyOf.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
-            curVid := u3
-          valOf := setAssoc valOf out0 curVid
+      | "Pad" =>
+        if inps.size < 1 then throw s!"{ctx}: Pad missing data input"
+        if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
+          throw s!"{ctx}: Pad expects at most 4 inputs (data, pads[, constant_value[, axes]]), got {inps.size}"
+        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let (outVid?, nds', tm', nid') ← decodePadNodeIR nd inps lbl ctx opts consts
+          xVid0 xTy0 nodes tyOf nextId
+        nodes := nds'; tyOf := tm'; nextId := nid'
+        match outVid? with
+        | some outVid => valOf := setAssoc valOf out0 outVid
+        | none =>
+          aliases := setAssoc aliases out0 inps[0]!
+          elidedCount := elidedCount + 1
 
       | "DepthToSpace" =>
         if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
