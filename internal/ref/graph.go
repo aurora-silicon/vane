@@ -315,14 +315,6 @@ type GraphNodeWeights struct {
 	Quant   *QuantWeights
 }
 
-func graphF16CanonZero(v float64) uint16 {
-	u := fp16.FromFloat64(v)
-	if u == fp16.NegZero {
-		return fp16.PosZero
-	}
-	return u
-}
-
 func scaledResizeDim(inDim int, scale float64, requireIntScale bool) (int, error) {
 	if inDim <= 0 {
 		return 0, fmt.Errorf("input dimension %d must be > 0", inDim)
@@ -357,18 +349,18 @@ func resolvePe1ChainParams(nd GraphNodeSpec) (inScale, bias, scale *uint16, err 
 		if p == nil {
 			return nil
 		}
-		u := graphF16CanonZero(*p)
+		u := f16CanonZero(*p)
 		return &u
 	}
 	switch strings.ToLower(nd.PeOp) {
 	case "linear":
 		a := uint16(fp16.FromFloat64(1.0))
 		if nd.Alpha != nil {
-			a = graphF16CanonZero(*nd.Alpha)
+			a = f16CanonZero(*nd.Alpha)
 		}
 		b := uint16(fp16.PosZero)
 		if nd.Beta != nil {
-			b = graphF16CanonZero(*nd.Beta)
+			b = f16CanonZero(*nd.Beta)
 		}
 		return &a, &b, nil, nil
 	case "chain":
@@ -381,13 +373,13 @@ func resolvePe1ChainParams(nd GraphNodeSpec) (inScale, bias, scale *uint16, err 
 		if nd.Scalar == nil {
 			return nil, nil, nil, fmt.Errorf("node %q: sadd requires scalar", nd.ID)
 		}
-		b := graphF16CanonZero(*nd.Scalar)
+		b := f16CanonZero(*nd.Scalar)
 		return nil, &b, nil, nil
 	case "ssub":
 		if nd.Scalar == nil {
 			return nil, nil, nil, fmt.Errorf("node %q: ssub requires scalar", nd.ID)
 		}
-		sBits := graphF16CanonZero(*nd.Scalar)
+		sBits := f16CanonZero(*nd.Scalar)
 		var b uint16
 		if (sBits & 0x7fff) == 0 {
 			b = fp16.PosZero
@@ -400,19 +392,19 @@ func resolvePe1ChainParams(nd GraphNodeSpec) (inScale, bias, scale *uint16, err 
 			return nil, nil, nil, fmt.Errorf("node %q: srsub requires scalar", nd.ID)
 		}
 		negOne := fp16.FromFloat64(-1.0)
-		b := graphF16CanonZero(*nd.Scalar)
+		b := f16CanonZero(*nd.Scalar)
 		return &negOne, &b, nil, nil
 	case "smul":
 		if nd.Scalar == nil {
 			return nil, nil, nil, fmt.Errorf("node %q: smul requires scalar", nd.ID)
 		}
-		a := graphF16CanonZero(*nd.Scalar)
+		a := f16CanonZero(*nd.Scalar)
 		return nil, nil, &a, nil
 	case "sdiv":
 		if nd.Scalar == nil {
 			return nil, nil, nil, fmt.Errorf("node %q: sdiv requires scalar", nd.ID)
 		}
-		raw := graphF16CanonZero(*nd.Scalar)
+		raw := f16CanonZero(*nd.Scalar)
 		if !fp16.IsFinite(raw) {
 			return nil, nil, nil, fmt.Errorf("node %q: sdiv scalar must be finite fp16", nd.ID)
 		}
@@ -421,7 +413,7 @@ func resolvePe1ChainParams(nd GraphNodeSpec) (inScale, bias, scale *uint16, err 
 			return nil, nil, nil, fmt.Errorf("node %q: sdiv scalar cannot be zero", nd.ID)
 		}
 		inv := 1.0 / sv
-		u := graphF16CanonZero(inv)
+		u := f16CanonZero(inv)
 		if !fp16.IsFinite(u) {
 			return nil, nil, nil, fmt.Errorf("node %q: sdiv reciprocal overflows fp16", nd.ID)
 		}
@@ -462,31 +454,80 @@ func is1DTensor(t Tensor) bool {
 	return nonOne <= 1
 }
 
+func requireInputs(env map[string]Tensor, nd GraphNodeSpec, n int) ([]Tensor, error) {
+	if len(nd.Inputs) != n {
+		unit := "inputs"
+		if n == 1 {
+			unit = "input"
+		}
+		return nil, fmt.Errorf("node %q (%s): expected %d %s, got %d", nd.ID, nd.Op, n, unit, len(nd.Inputs))
+	}
+	out := make([]Tensor, n)
+	for i, name := range nd.Inputs {
+		t, ok := env[name]
+		if !ok {
+			return nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, name)
+		}
+		out[i] = t
+	}
+	return out, nil
+}
+
+func evalGraphConv(
+	nd GraphNodeSpec, nw GraphNodeWeights, exactHW bool,
+	evalQuant func(relu bool) (Tensor, error),
+	evalQ1516 func(relu bool) (Tensor, error),
+	evalQ1516Lut func(tbl []byte, preScale uint16, shift *uint16) (Tensor, error),
+	evalF64 func(actSpec ActSpec) (Tensor, error),
+) (Tensor, error) {
+	actSpec, isLut, err := nd.ResolveConvAct()
+	if err != nil {
+		return Tensor{}, err
+	}
+	isQuant := nw.Quant != nil || (nd.Quant != nil && strings.ToLower(nd.Quant.Format) != "fp16")
+	if isQuant {
+		if nw.Quant == nil {
+			return Tensor{}, fmt.Errorf("spec declares quant=%q but GraphNodeWeights.Quant is nil", nd.Quant.Format)
+		}
+		if nd.Quant != nil && strings.ToLower(nd.Quant.Format) != strings.ToLower(nw.Quant.Format) {
+			return Tensor{}, fmt.Errorf("quant format mismatch spec=%q vs weights=%q", nd.Quant.Format, nw.Quant.Format)
+		}
+		if isLut {
+			return Tensor{}, fmt.Errorf("fused LUT activation is not supported with quantized weights")
+		}
+		return evalQuant(actSpec.Name == "relu")
+	}
+	if exactHW {
+		if isLut {
+			tbl, preScale, shift, errL := BuildLutTable(actSpec)
+			if errL != nil {
+				return Tensor{}, errL
+			}
+			return evalQ1516Lut(tbl, preScale, shift)
+		}
+		return evalQ1516(actSpec.Name == "relu")
+	}
+	return evalF64(actSpec)
+}
+
 func resolveGraphNormInputs(nd GraphNodeSpec, env map[string]Tensor, nodeWeights map[string]GraphNodeWeights) (Tensor, []uint16, []uint16, error) {
 	switch len(nd.Inputs) {
 	case 1:
-		x, ok := env[nd.Inputs[0]]
-		if !ok {
-			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+		ins, err := requireInputs(env, nd, 1)
+		if err != nil {
+			return Tensor{}, nil, nil, err
 		}
 		nw, ok := nodeWeights[nd.ID]
 		if !ok {
 			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): missing weights (scale/bias)", nd.ID, nd.Op)
 		}
-		return x, nw.Weights, nw.Bias, nil
+		return ins[0], nw.Weights, nw.Bias, nil
 	case 3:
-		x, ok0 := env[nd.Inputs[0]]
-		if !ok0 {
-			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+		ins, err := requireInputs(env, nd, 3)
+		if err != nil {
+			return Tensor{}, nil, nil, err
 		}
-		sT, ok1 := env[nd.Inputs[1]]
-		if !ok1 {
-			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
-		}
-		bT, ok2 := env[nd.Inputs[2]]
-		if !ok2 {
-			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[2])
-		}
+		x, sT, bT := ins[0], ins[1], ins[2]
 		if nw, ok := nodeWeights[nd.ID]; ok && (len(nw.Weights) > 0 || len(nw.Bias) > 0) {
 			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): scale/bias provided in both inputs and nodeWeights", nd.ID, nd.Op)
 		}
@@ -539,13 +580,11 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 		var err error
 		switch strings.ToLower(nd.Op) {
 		case "conv1x1", "linear":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
+			x := ins[0]
 			nw, ok := nodeWeights[nd.ID]
 			if !ok {
 				return Tensor{}, nil, fmt.Errorf("node %q: missing weights", nd.ID)
@@ -554,44 +593,21 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			if cout <= 0 {
 				return Tensor{}, nil, fmt.Errorf("node %q (%s): cout/n must be > 0", nd.ID, nd.Op)
 			}
-			actSpec, isLut, errAct := nd.ResolveConvAct()
-			if errAct != nil {
-				return Tensor{}, nil, errAct
-			}
-			isQuant := nw.Quant != nil || (nd.Quant != nil && strings.ToLower(nd.Quant.Format) != "fp16")
-			if isQuant {
-				if nw.Quant == nil {
-					return Tensor{}, nil, fmt.Errorf("node %q: spec declares quant=%q but GraphNodeWeights.Quant is nil", nd.ID, nd.Quant.Format)
-				}
-				if nd.Quant != nil && strings.ToLower(nd.Quant.Format) != strings.ToLower(nw.Quant.Format) {
-					return Tensor{}, nil, fmt.Errorf("node %q: quant format mismatch spec=%q vs weights=%q", nd.ID, nd.Quant.Format, nw.Quant.Format)
-				}
-				if isLut {
-					return Tensor{}, nil, fmt.Errorf("node %q: fused LUT activation is not supported with quantized weights", nd.ID)
-				}
-				out, err = EvalConv1x1Quant(x, *nw.Quant, cout, nw.Bias, actSpec.Name == "relu")
-			} else if exactHW {
-				if isLut {
-					tbl, preScale, shift, errL := BuildLutTable(actSpec)
-					if errL != nil {
-						return Tensor{}, nil, fmt.Errorf("node %q: %w", nd.ID, errL)
-					}
-					out, err = Conv2d1x1Q1516Lut(x, nw.Weights, cout, nw.Bias, tbl, preScale, shift)
-				} else {
-					out, err = Conv2d1x1Q1516(x, nw.Weights, cout, nw.Bias, actSpec.Name == "relu")
-				}
-			} else {
-				out, err = Conv2d1x1Act(x, nw.Weights, cout, nw.Bias, actSpec)
-			}
+			out, err = evalGraphConv(nd, nw, exactHW,
+				func(relu bool) (Tensor, error) { return EvalConv1x1Quant(x, *nw.Quant, cout, nw.Bias, relu) },
+				func(relu bool) (Tensor, error) { return Conv2d1x1Q1516(x, nw.Weights, cout, nw.Bias, relu) },
+				func(tbl []byte, preScale uint16, shift *uint16) (Tensor, error) {
+					return Conv2d1x1Q1516Lut(x, nw.Weights, cout, nw.Bias, tbl, preScale, shift)
+				},
+				func(actSpec ActSpec) (Tensor, error) { return Conv2d1x1Act(x, nw.Weights, cout, nw.Bias, actSpec) },
+			)
 
 		case "conv3x3":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (conv3x3): expected 1 input, got %d", nd.ID, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
+			x := ins[0]
 			nw, ok := nodeWeights[nd.ID]
 			if !ok {
 				return Tensor{}, nil, fmt.Errorf("node %q: missing weights", nd.ID)
@@ -621,50 +637,33 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			if pad == "" {
 				pad = "same"
 			}
-			actSpec, isLut, errAct := nd.ResolveConvAct()
-			if errAct != nil {
-				return Tensor{}, nil, errAct
-			}
-			isQuant := nw.Quant != nil || (nd.Quant != nil && strings.ToLower(nd.Quant.Format) != "fp16")
-			if isQuant {
-				if nw.Quant == nil {
-					return Tensor{}, nil, fmt.Errorf("node %q: spec declares quant=%q but GraphNodeWeights.Quant is nil", nd.ID, nd.Quant.Format)
-				}
-				if nd.Quant != nil && strings.ToLower(nd.Quant.Format) != strings.ToLower(nw.Quant.Format) {
-					return Tensor{}, nil, fmt.Errorf("node %q: quant format mismatch spec=%q vs weights=%q", nd.ID, nd.Quant.Format, nw.Quant.Format)
-				}
-				if mode != "dense" {
-					return Tensor{}, nil, fmt.Errorf("node %q: quantized conv3x3 only supports dense mode", nd.ID)
-				}
-				if isLut {
-					return Tensor{}, nil, fmt.Errorf("node %q: fused LUT activation is not supported with quantized weights", nd.ID)
-				}
-				out, err = EvalConv3x3Quant(x, *nw.Quant, cout, nw.Bias, stride, pad, actSpec.Name == "relu")
-			} else if exactHW {
-				if isLut {
-					tbl, preScale, shift, errL := BuildLutTable(actSpec)
-					if errL != nil {
-						return Tensor{}, nil, fmt.Errorf("node %q: %w", nd.ID, errL)
+			out, err = evalGraphConv(nd, nw, exactHW,
+				func(relu bool) (Tensor, error) {
+					if mode != "dense" {
+						return Tensor{}, fmt.Errorf("quantized conv3x3 only supports dense mode")
 					}
-					out, err = Conv2d3x3Q1516Lut(x, nw.Weights, cout, nw.Bias, stride, pad, groups, tbl, preScale, shift)
-				} else {
-					out, err = Conv2d3x3Q1516(x, nw.Weights, cout, nw.Bias, stride, pad, groups, actSpec.Name == "relu")
-				}
-			} else {
-				out, err = Conv2d3x3PadAct(x, nw.Weights, cout, nw.Bias, stride, pad, groups, actSpec)
-			}
+					return EvalConv3x3Quant(x, *nw.Quant, cout, nw.Bias, stride, pad, relu)
+				},
+				func(relu bool) (Tensor, error) {
+					return Conv2d3x3Q1516(x, nw.Weights, cout, nw.Bias, stride, pad, groups, relu)
+				},
+				func(tbl []byte, preScale uint16, shift *uint16) (Tensor, error) {
+					return Conv2d3x3Q1516Lut(x, nw.Weights, cout, nw.Bias, stride, pad, groups, tbl, preScale, shift)
+				},
+				func(actSpec ActSpec) (Tensor, error) {
+					return Conv2d3x3PadAct(x, nw.Weights, cout, nw.Bias, stride, pad, groups, actSpec)
+				},
+			)
 
 		case "conv_transpose", "convtranspose":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			if nd.Relu || nd.Act != nil {
 				return Tensor{}, nil, fmt.Errorf("node %q (%s): fused activation (relu/act) is not supported on conv_transpose", nd.ID, nd.Op)
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
+			x := ins[0]
 			nw, ok := nodeWeights[nd.ID]
 			if !ok {
 				return Tensor{}, nil, fmt.Errorf("node %q: missing weights", nd.ID)
@@ -738,64 +737,49 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			peOp := strings.ToLower(nd.PeOp)
 			switch peOp {
 			case "abs", "square":
-				if len(nd.Inputs) != 1 {
-					return Tensor{}, nil, fmt.Errorf("node %q (pe %s): expected 1 input", nd.ID, peOp)
-				}
-				x, ok := env[nd.Inputs[0]]
-				if !ok {
-					return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+				ins, errIn := requireInputs(env, nd, 1)
+				if errIn != nil {
+					return Tensor{}, nil, errIn
 				}
 				if exactHW {
-					out, err = PeUnary(peOp, x)
+					out, err = PeUnary(peOp, ins[0])
 				} else {
-					out, err = peUnaryF64(peOp, x)
+					out, err = peUnaryF64(peOp, ins[0])
 				}
 			case "linear", "chain", "sadd", "ssub", "srsub", "smul", "sdiv":
-				if len(nd.Inputs) != 1 {
-					return Tensor{}, nil, fmt.Errorf("node %q (pe %s): expected 1 input", nd.ID, peOp)
-				}
-				x, ok := env[nd.Inputs[0]]
-				if !ok {
-					return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+				ins, errIn := requireInputs(env, nd, 1)
+				if errIn != nil {
+					return Tensor{}, nil, errIn
 				}
 				inSc, b, sc, errP := resolvePe1ChainParams(nd)
 				if errP != nil {
 					return Tensor{}, nil, errP
 				}
 				if exactHW {
-					out, err = PeChain(x, inSc, b, sc)
+					out, err = PeChain(ins[0], inSc, b, sc)
 				} else {
-					out, err = PeChainF64(x, inSc, b, sc)
+					out, err = PeChainF64(ins[0], inSc, b, sc)
 				}
 			case "add", "sub", "rsub", "mul", "max", "min":
-				if len(nd.Inputs) != 2 {
-					return Tensor{}, nil, fmt.Errorf("node %q (pe %s): expected 2 inputs", nd.ID, peOp)
-				}
-				x, ok1 := env[nd.Inputs[0]]
-				if !ok1 {
-					return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-				}
-				z, ok2 := env[nd.Inputs[1]]
-				if !ok2 {
-					return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[1])
+				ins, errIn := requireInputs(env, nd, 2)
+				if errIn != nil {
+					return Tensor{}, nil, errIn
 				}
 				if exactHW {
-					out, err = PeBinary(peOp, x, z, false)
+					out, err = PeBinary(peOp, ins[0], ins[1], false)
 				} else {
-					out, err = PeBinaryF64(peOp, x, z, false)
+					out, err = PeBinaryF64(peOp, ins[0], ins[1], false)
 				}
 			default:
 				return Tensor{}, nil, fmt.Errorf("node %q: unknown pe_op %q", nd.ID, nd.PeOp)
 			}
 
 		case "lut":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (lut): expected 1 input", nd.ID)
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
+			x := ins[0]
 			if nd.Act == nil || nd.Act.Name == "" {
 				return Tensor{}, nil, fmt.Errorf("node %q (lut): missing act field", nd.ID)
 			}
@@ -823,12 +807,9 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			}
 
 		case "max_pool", "avg_pool":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input", nd.ID, nd.Op)
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			excl := true
 			if nd.ExcludePad != nil {
@@ -847,15 +828,12 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				PR:         nd.PR,
 				ExcludePad: excl,
 			}
-			out, err = EvalPool(x, pspec)
+			out, err = EvalPool(ins[0], pspec)
 
 		case "reduce":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (reduce): expected 1 input", nd.ID)
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			rc, rh, rw, errAx := ParseReduceAxes(nd.Axes)
 			if errAx != nil {
@@ -865,7 +843,7 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			if nd.Eps != nil {
 				eps = *nd.Eps
 			}
-			out, err = EvalReduce(x, ReduceSpec{
+			out, err = EvalReduce(ins[0], ReduceSpec{
 				Op:      nd.ReduceOp,
 				ReduceC: rc,
 				ReduceH: rh,
@@ -874,25 +852,19 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			})
 
 		case "transpose":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (transpose): expected 1 input", nd.ID)
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			if len(nd.Perm) != 4 {
 				return Tensor{}, nil, fmt.Errorf("node %q (transpose): perm must have length 4", nd.ID)
 			}
-			out, err = Transpose(x, [4]int{nd.Perm[0], nd.Perm[1], nd.Perm[2], nd.Perm[3]})
+			out, err = Transpose(ins[0], [4]int{nd.Perm[0], nd.Perm[1], nd.Perm[2], nd.Perm[3]})
 
 		case "slice":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (slice): expected 1 input", nd.ID)
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			if len(nd.Begin) != 4 || len(nd.End) != 4 {
 				return Tensor{}, nil, fmt.Errorf("node %q (slice): begin and end must each have length 4", nd.ID)
@@ -904,7 +876,7 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				}
 				step = [4]int{nd.Step[0], nd.Step[1], nd.Step[2], nd.Step[3]}
 			}
-			out, err = Slice(x, [4]int{nd.Begin[0], nd.Begin[1], nd.Begin[2], nd.Begin[3]}, [4]int{nd.End[0], nd.End[1], nd.End[2], nd.End[3]}, step)
+			out, err = Slice(ins[0], [4]int{nd.Begin[0], nd.Begin[1], nd.Begin[2], nd.Begin[3]}, [4]int{nd.End[0], nd.End[1], nd.End[2], nd.End[3]}, step)
 
 		case "concat":
 			if len(nd.Inputs) < 2 {
@@ -924,12 +896,9 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			out, err = Concat(inTs, *nd.Axis)
 
 		case "reshape":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (reshape): expected 1 input", nd.ID)
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			var osh [4]int
 			if len(nd.OutShape) == 4 {
@@ -939,35 +908,26 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			} else {
 				return Tensor{}, nil, fmt.Errorf("node %q (reshape): out_shape must have length 4 or 3, got %d", nd.ID, len(nd.OutShape))
 			}
-			out, err = Reshape(x, osh)
+			out, err = Reshape(ins[0], osh)
 
 		case "depth_to_space", "depthtospace":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input", nd.ID, nd.Op)
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
-			out, err = DepthToSpace(x, nd.Blocksize, nd.Mode)
+			out, err = DepthToSpace(ins[0], nd.Blocksize, nd.Mode)
 
 		case "space_to_depth", "spacetodepth":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input", nd.ID, nd.Op)
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
-			out, err = SpaceToDepth(x, nd.Blocksize)
+			out, err = SpaceToDepth(ins[0], nd.Blocksize)
 
 		case "pad":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (pad): expected 1 input, got %d", nd.ID, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			pt, pl, pb, pr := nd.PT, nd.PL, nd.PB, nd.PR
 			if len(nd.Pads) > 0 {
@@ -989,16 +949,14 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			} else if nd.Scalar != nil {
 				constVal = *nd.Scalar
 			}
-			out, err = Pad2d(x, pt, pl, pb, pr, nd.Mode, constVal)
+			out, err = Pad2d(ins[0], pt, pl, pb, pr, nd.Mode, constVal)
 
 		case "resize", "upsample":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
-			}
+			x := ins[0]
 			mode := strings.ToLower(nd.Mode)
 			if mode == "" {
 				mode = "nearest"
@@ -1095,22 +1053,15 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			}
 
 		case "matmul":
-			if len(nd.Inputs) != 2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (matmul): expected 2 inputs, got %d", nd.ID, len(nd.Inputs))
-			}
-			a, ok1 := env[nd.Inputs[0]]
-			if !ok1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (matmul): unknown input %q", nd.ID, nd.Inputs[0])
-			}
-			b, ok2 := env[nd.Inputs[1]]
-			if !ok2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (matmul): unknown input %q", nd.ID, nd.Inputs[1])
+			ins, errIn := requireInputs(env, nd, 2)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			heads := nd.Heads
 			if heads == 0 {
 				heads = 1
 			}
-			out, err = EvalMatmul(a, b, MatmulSpec{
+			out, err = EvalMatmul(ins[0], ins[1], MatmulSpec{
 				Heads:      heads,
 				TransposeA: nd.TransposeA,
 				TransposeB: nd.TransposeB,
@@ -1118,68 +1069,37 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			}, exactHW)
 
 		case "equal", "greater", "less", "greater_or_equal", "greaterorequal", "less_or_equal", "lessorequal":
-			if len(nd.Inputs) != 2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 2 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 2)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			a, ok1 := env[nd.Inputs[0]]
-			if !ok1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			b, ok2 := env[nd.Inputs[1]]
-			if !ok2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
-			}
-			out, err = Compare(a, b, CompareOp(strings.ToLower(nd.Op)))
+			out, err = Compare(ins[0], ins[1], CompareOp(strings.ToLower(nd.Op)))
 
 		case "and", "or", "xor":
-			if len(nd.Inputs) != 2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 2 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 2)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			a, ok1 := env[nd.Inputs[0]]
-			if !ok1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			b, ok2 := env[nd.Inputs[1]]
-			if !ok2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
-			}
-			out, err = LogicalBin(a, b, LogicalOp(strings.ToLower(nd.Op)))
+			out, err = LogicalBin(ins[0], ins[1], LogicalOp(strings.ToLower(nd.Op)))
 
 		case "not":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			out, err = LogicalNot(x)
+			out, err = LogicalNot(ins[0])
 
 		case "where":
-			if len(nd.Inputs) != 3 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 3 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 3)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			cond, ok0 := env[nd.Inputs[0]]
-			if !ok0 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			x, ok1 := env[nd.Inputs[1]]
-			if !ok1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
-			}
-			y, ok2 := env[nd.Inputs[2]]
-			if !ok2 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[2])
-			}
-			out, err = Where(cond, x, y)
+			out, err = Where(ins[0], ins[1], ins[2])
 
 		case "argmax", "arg_max", "argmin", "arg_min":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			axis := 0
 			if nd.Axis != nil {
@@ -1191,23 +1111,20 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			}
 			lowOp := strings.ToLower(nd.Op)
 			if lowOp == "argmax" || lowOp == "arg_max" {
-				out, err = ArgMax(x, axis, keepDims, nd.SelectLastIndex)
+				out, err = ArgMax(ins[0], axis, keepDims, nd.SelectLastIndex)
 			} else {
-				out, err = ArgMin(x, axis, keepDims, nd.SelectLastIndex)
+				out, err = ArgMin(ins[0], axis, keepDims, nd.SelectLastIndex)
 			}
 
 		case "cast":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			if strings.TrimSpace(nd.To) == "" {
 				return Tensor{}, nil, fmt.Errorf("node %q (%s): missing required field 'to'", nd.ID, nd.Op)
 			}
-			out, err = Cast(x, nd.To)
+			out, err = Cast(ins[0], nd.To)
 
 		case "instance_norm", "instancenorm", "instance_normalization", "instancenormalization":
 			x, scale, bias, errN := resolveGraphNormInputs(nd, env, nodeWeights)
@@ -1239,69 +1156,54 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			out, err = GroupNormalization(x, scale, bias, numGroups, eps)
 
 		case "global_max_pool", "globalmaxpool":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			out, err = GlobalMaxPool(x)
+			out, err = GlobalMaxPool(ins[0])
 
 		case "log_softmax", "logsoftmax":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			axis := -1
 			if nd.Axis != nil {
 				axis = *nd.Axis
 			}
-			out, err = LogSoftmax(x, axis)
+			out, err = LogSoftmax(ins[0], axis)
 
 		case "hard_swish", "hardswish":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			out, err = HardSwish(x)
+			out, err = HardSwish(ins[0])
 
 		case "mish":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			out, err = Mish(x)
+			out, err = Mish(ins[0])
 
 		case "prelu", "p_relu":
 			switch len(nd.Inputs) {
 			case 2:
-				x, ok0 := env[nd.Inputs[0]]
-				if !ok0 {
-					return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-				}
-				slope, ok1 := env[nd.Inputs[1]]
-				if !ok1 {
-					return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
+				ins, errIn := requireInputs(env, nd, 2)
+				if errIn != nil {
+					return Tensor{}, nil, errIn
 				}
 				if nw, ok := nodeWeights[nd.ID]; ok && len(nw.Weights) > 0 {
 					return Tensor{}, nil, fmt.Errorf("node %q (%s): slope provided in both inputs and nodeWeights", nd.ID, nd.Op)
 				}
-				out, err = PRelu(x, slope)
+				out, err = PRelu(ins[0], ins[1])
 			case 1:
-				x, ok := env[nd.Inputs[0]]
-				if !ok {
-					return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+				ins, errIn := requireInputs(env, nd, 1)
+				if errIn != nil {
+					return Tensor{}, nil, errIn
 				}
+				x := ins[0]
 				nw, ok := nodeWeights[nd.ID]
 				if !ok || len(nw.Weights) == 0 {
 					return Tensor{}, nil, fmt.Errorf("node %q (%s): missing slope weights", nd.ID, nd.Op)
@@ -1324,12 +1226,9 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			}
 
 		case "selu":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			alpha := DefaultSeluAlpha
 			if nd.Alpha != nil {
@@ -1339,39 +1238,30 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			if nd.Gamma != nil {
 				gamma = *nd.Gamma
 			}
-			out, err = Selu(x, alpha, gamma)
+			out, err = Selu(ins[0], alpha, gamma)
 
 		case "celu":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			alpha := 1.0
 			if nd.Alpha != nil {
 				alpha = *nd.Alpha
 			}
-			out, err = Celu(x, alpha)
+			out, err = Celu(ins[0], alpha)
 
 		case "softsign", "soft_sign":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
-			out, err = Softsign(x)
+			out, err = Softsign(ins[0])
 
 		case "shrink":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			bias := 0.0
 			if trimmed := strings.TrimSpace(string(nd.Bias)); len(trimmed) > 0 && trimmed != "null" {
@@ -1383,30 +1273,25 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 			if nd.Lambd != nil {
 				lambd = *nd.Lambd
 			}
-			out, err = Shrink(x, bias, lambd)
+			out, err = Shrink(ins[0], bias, lambd)
 
 		case "gather":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
-			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
 			axis := 0
 			if nd.Axis != nil {
 				axis = *nd.Axis
 			}
-			out, err = Gather(x, axis, nd.Indices)
+			out, err = Gather(ins[0], axis, nd.Indices)
 
 		case "identity", "dropout":
-			if len(nd.Inputs) != 1 {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			ins, errIn := requireInputs(env, nd, 1)
+			if errIn != nil {
+				return Tensor{}, nil, errIn
 			}
-			x, ok := env[nd.Inputs[0]]
-			if !ok {
-				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
-			}
+			x := ins[0]
 			out, err = NewTensor(x.N, x.C, x.H, x.W)
 			if err == nil {
 				copy(out.Data, x.Data)

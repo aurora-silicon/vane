@@ -3,6 +3,7 @@ package ref
 import (
 	"encoding/json"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"testing"
 
@@ -490,5 +491,50 @@ func TestQ1516NaNMatchesH17StickyInf(t *testing.T) {
 	yBias, err := Conv2d1x1Q1516(xZero, []uint16{posOne}, 1, []uint16{posQNaN}, false)
 	if err != nil || yBias.Data[0] != fp16.PosInf {
 		t.Fatalf("bias qNaN: got 0x%04x (err=%v), want +inf", yBias.Data[0], err)
+	}
+}
+
+func TestTensorValidateAndNewTensorOverflow(t *testing.T) {
+	halfShift := bits.UintSize / 2
+	powHalf := 1 << halfShift // powHalf * powHalf == 0 mod 2^UintSize
+
+	overflowShapes := []struct {
+		name       string
+		n, c, h, w int
+	}{
+		{"N*C wraps to 0", powHalf, powHalf, 1, 1},
+		{"(N*C)*H wraps to 0", 1, powHalf, powHalf, 1},
+		{"(N*C*H)*W wraps to 0", 1, 1, powHalf, powHalf},
+		{"4-way wrap to 0", 1 << (bits.UintSize / 4), 1 << (bits.UintSize / 4), 1 << (bits.UintSize / 4), 1 << (bits.UintSize / 4)},
+		{"N*C overflows MaxInt", math.MaxInt/2 + 1, 2, 1, 1},
+		{"(N*C*H)*W overflows MaxInt", 1, 2, math.MaxInt/4 + 1, 2},
+	}
+
+	for _, tc := range overflowShapes {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewTensor(tc.n, tc.c, tc.h, tc.w); err == nil {
+				t.Fatalf("NewTensor(%d,%d,%d,%d): expected overflow error, got nil", tc.n, tc.c, tc.h, tc.w)
+			}
+			// Even when Data is empty (matching a wrapped product of 0), Validate must fail closed.
+			bad := Tensor{N: tc.n, C: tc.c, H: tc.h, W: tc.w, Data: nil}
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("Tensor(%d,%d,%d,%d).Validate(): expected overflow error, got nil", tc.n, tc.c, tc.h, tc.w)
+			}
+		})
+	}
+
+	// Verify ops that rely on Tensor.Validate() reject an overflow-wrapping tensor automatically.
+	wrapZero := Tensor{N: powHalf, C: powHalf, H: 1, W: 1, Data: nil}
+	if _, err := Relu(wrapZero); err == nil {
+		t.Fatalf("Relu: expected overflow error for wrap-to-zero tensor")
+	}
+	if _, err := PackSurface(wrapZero, 0, 0, 0, 0); err == nil {
+		t.Fatalf("PackSurface: expected overflow error for wrap-to-zero tensor")
+	}
+	if _, err := Elementwise("add", wrapZero, wrapZero); err == nil {
+		t.Fatalf("Elementwise: expected overflow error for wrap-to-zero tensor")
+	}
+	if _, err := Conv2d1x1(wrapZero, []uint16{0x3c00}, 1, nil, false); err == nil {
+		t.Fatalf("Conv2d1x1: expected overflow error for wrap-to-zero tensor")
 	}
 }

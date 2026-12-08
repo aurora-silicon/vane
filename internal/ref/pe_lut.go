@@ -101,32 +101,87 @@ func broadcastAxis(a, b int, axis string) (int, error) {
 	return 0, fmt.Errorf("incompatible broadcast on %s: %d vs %d", axis, a, b)
 }
 
-// PeBinary evaluates a 2-source PE binary op ("add", "sub", "rsub", "mul", "max", "min")
-// with full broadcasting across (C, H, W) and optional operand reversal (rev=true computes z op x),
-// using exact H17 ValInH17 + RNA16PE semantics.
-func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
-	if err := x.Validate(); err != nil {
-		return Tensor{}, err
+func broadcastStrides(t Tensor) (sW, sH, sC, sN int) {
+	if t.W > 1 {
+		sW = 1
 	}
-	if err := z.Validate(); err != nil {
-		return Tensor{}, err
+	if t.H > 1 {
+		sH = t.W
 	}
-	if x.N != z.N {
-		return Tensor{}, fmt.Errorf("PE binary batch mismatch: %d vs %d", x.N, z.N)
+	if t.C > 1 {
+		sC = t.H * t.W
 	}
-	outC, err := broadcastAxis(x.C, z.C, "C")
+	if t.N > 1 {
+		sN = t.C * t.H * t.W
+	}
+	return sW, sH, sC, sN
+}
+
+// evalBroadcast2 validates a and b, resolves the 4D NCHW broadcast output shape
+// (requiring a.N == b.N when broadcastN is false, or broadcasting N when true),
+// allocates the output tensor, and applies fn(aBits, bBits) to every output element
+// using precomputed strides (0 on broadcast axes).
+func evalBroadcast2(op string, a, b Tensor, broadcastN bool, fn func(aBits, bBits uint16) uint16) (Tensor, error) {
+	if err := a.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("%s input a: %w", op, err)
+	}
+	if err := b.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("%s input b: %w", op, err)
+	}
+	var outN int
+	var err error
+	if broadcastN {
+		outN, err = broadcastAxis(a.N, b.N, "N")
+		if err != nil {
+			return Tensor{}, fmt.Errorf("%s: %w", op, err)
+		}
+	} else {
+		if a.N != b.N {
+			return Tensor{}, fmt.Errorf("%s batch mismatch: %d vs %d", op, a.N, b.N)
+		}
+		outN = a.N
+	}
+	outC, err := broadcastAxis(a.C, b.C, "C")
 	if err != nil {
-		return Tensor{}, err
+		return Tensor{}, fmt.Errorf("%s: %w", op, err)
 	}
-	outH, err := broadcastAxis(x.H, z.H, "H")
+	outH, err := broadcastAxis(a.H, b.H, "H")
 	if err != nil {
-		return Tensor{}, err
+		return Tensor{}, fmt.Errorf("%s: %w", op, err)
 	}
-	outW, err := broadcastAxis(x.W, z.W, "W")
+	outW, err := broadcastAxis(a.W, b.W, "W")
 	if err != nil {
-		return Tensor{}, err
+		return Tensor{}, fmt.Errorf("%s: %w", op, err)
+	}
+	out, err := NewTensor(outN, outC, outH, outW)
+	if err != nil {
+		return Tensor{}, fmt.Errorf("%s: %w", op, err)
 	}
 
+	aSW, aSH, aSC, aSN := broadcastStrides(a)
+	bSW, bSH, bSC, bSN := broadcastStrides(b)
+
+	oIdx := 0
+	for n := 0; n < outN; n++ {
+		aN := n * aSN
+		bN := n * bSN
+		for c := 0; c < outC; c++ {
+			aNC := aN + c*aSC
+			bNC := bN + c*bSC
+			for h := 0; h < outH; h++ {
+				aNCH := aNC + h*aSH
+				bNCH := bNC + h*bSH
+				for w := 0; w < outW; w++ {
+					out.Data[oIdx] = fn(a.Data[aNCH+w*aSW], b.Data[bNCH+w*bSW])
+					oIdx++
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func resolvePeBinaryOp(op string, rev bool) (string, bool, error) {
 	effOp := op
 	effRev := rev
 	if effOp == "rsub" {
@@ -135,173 +190,90 @@ func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
 	}
 	switch effOp {
 	case "add", "sub", "mul", "max", "min":
+		return effOp, effRev, nil
 	default:
-		return Tensor{}, fmt.Errorf("unsupported PE binary op %q", op)
+		return "", false, fmt.Errorf("unsupported PE binary op %q", op)
 	}
+}
 
-	out, err := NewTensor(x.N, outC, outH, outW)
+// PeBinary evaluates a 2-source PE binary op ("add", "sub", "rsub", "mul", "max", "min")
+// with full broadcasting across (C, H, W) and optional operand reversal (rev=true computes z op x),
+// using exact H17 ValInH17 + RNA16PE semantics.
+func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
+	effOp, effRev, err := resolvePeBinaryOp(op, rev)
 	if err != nil {
 		return Tensor{}, err
 	}
-
-	for n := 0; n < x.N; n++ {
-		for c := 0; c < outC; c++ {
-			xc := c
-			if x.C == 1 {
-				xc = 0
+	return evalBroadcast2("PE binary", x, z, false, func(ah, bh uint16) uint16 {
+		a := fp16.ValInH17(ah)
+		b := fp16.ValInH17(bh)
+		if effRev {
+			a, b = b, a
+		}
+		var y float64
+		switch effOp {
+		case "add":
+			y = a + b
+		case "sub":
+			y = a - b
+		case "mul":
+			y = a * b
+		case "max":
+			if a >= b {
+				y = a
+			} else {
+				y = b
 			}
-			zc := c
-			if z.C == 1 {
-				zc = 0
-			}
-			for h := 0; h < outH; h++ {
-				xh := h
-				if x.H == 1 {
-					xh = 0
-				}
-				zh := h
-				if z.H == 1 {
-					zh = 0
-				}
-				for w := 0; w < outW; w++ {
-					xw := w
-					if x.W == 1 {
-						xw = 0
-					}
-					zw := w
-					if z.W == 1 {
-						zw = 0
-					}
-					a := fp16.ValInH17(x.Data[x.Index(n, xc, xh, xw)])
-					b := fp16.ValInH17(z.Data[z.Index(n, zc, zh, zw)])
-					if effRev {
-						a, b = b, a
-					}
-					var y float64
-					switch effOp {
-					case "add":
-						y = a + b
-					case "sub":
-						y = a - b
-					case "mul":
-						y = a * b
-					case "max":
-						if a >= b {
-							y = a
-						} else {
-							y = b
-						}
-					case "min":
-						if a <= b {
-							y = a
-						} else {
-							y = b
-						}
-					}
-					out.Data[out.Index(n, c, h, w)] = fp16.RNA16PE(y)
-				}
+		case "min":
+			if a <= b {
+				y = a
+			} else {
+				y = b
 			}
 		}
-	}
-	return out, nil
+		return fp16.RNA16PE(y)
+	})
 }
 
 // PeBinaryF64 evaluates a 2-source binary op with broadcasting in standard float64 -> fp16.
 func PeBinaryF64(op string, x, z Tensor, rev bool) (Tensor, error) {
-	if err := x.Validate(); err != nil {
-		return Tensor{}, err
-	}
-	if err := z.Validate(); err != nil {
-		return Tensor{}, err
-	}
-	if x.N != z.N {
-		return Tensor{}, fmt.Errorf("PE binary batch mismatch: %d vs %d", x.N, z.N)
-	}
-	outC, err := broadcastAxis(x.C, z.C, "C")
+	effOp, effRev, err := resolvePeBinaryOp(op, rev)
 	if err != nil {
 		return Tensor{}, err
 	}
-	outH, err := broadcastAxis(x.H, z.H, "H")
-	if err != nil {
-		return Tensor{}, err
-	}
-	outW, err := broadcastAxis(x.W, z.W, "W")
-	if err != nil {
-		return Tensor{}, err
-	}
-	effOp := op
-	effRev := rev
-	if effOp == "rsub" {
-		effOp = "sub"
-		effRev = !effRev
-	}
-	out, err := NewTensor(x.N, outC, outH, outW)
-	if err != nil {
-		return Tensor{}, err
-	}
-	for n := 0; n < x.N; n++ {
-		for c := 0; c < outC; c++ {
-			xc, zc := c, c
-			if x.C == 1 {
-				xc = 0
+	return evalBroadcast2("PE binary", x, z, false, func(ah, bh uint16) uint16 {
+		a := fp16.ToFloat64(ah)
+		b := fp16.ToFloat64(bh)
+		if effRev {
+			a, b = b, a
+		}
+		var y float64
+		switch effOp {
+		case "add":
+			y = a + b
+		case "sub":
+			y = a - b
+		case "mul":
+			y = a * b
+		case "max":
+			if math.IsNaN(a) || math.IsNaN(b) {
+				y = math.NaN()
+			} else if a >= b {
+				y = a
+			} else {
+				y = b
 			}
-			if z.C == 1 {
-				zc = 0
-			}
-			for h := 0; h < outH; h++ {
-				xh, zh := h, h
-				if x.H == 1 {
-					xh = 0
-				}
-				if z.H == 1 {
-					zh = 0
-				}
-				for w := 0; w < outW; w++ {
-					xw, zw := w, w
-					if x.W == 1 {
-						xw = 0
-					}
-					if z.W == 1 {
-						zw = 0
-					}
-					a := fp16.ToFloat64(x.Data[x.Index(n, xc, xh, xw)])
-					b := fp16.ToFloat64(z.Data[z.Index(n, zc, zh, zw)])
-					if effRev {
-						a, b = b, a
-					}
-					var y float64
-					switch effOp {
-					case "add":
-						y = a + b
-					case "sub":
-						y = a - b
-					case "mul":
-						y = a * b
-					case "max":
-						if math.IsNaN(a) || math.IsNaN(b) {
-							y = math.NaN()
-						} else if a >= b {
-							y = a
-						} else {
-							y = b
-						}
-					case "min":
-						if math.IsNaN(a) || math.IsNaN(b) {
-							y = math.NaN()
-						} else if a <= b {
-							y = a
-						} else {
-							y = b
-						}
-					default:
-						return Tensor{}, fmt.Errorf("unsupported PE binary op %q", op)
-					}
-					out.Data[out.Index(n, c, h, w)] = fp16.FromFloat64(y)
-				}
+		case "min":
+			if math.IsNaN(a) || math.IsNaN(b) {
+				y = math.NaN()
+			} else if a <= b {
+				y = a
+			} else {
+				y = b
 			}
 		}
-	}
-	return out, nil
+		return fp16.FromFloat64(y)
+	})
 }
 
 // ============================================================================
@@ -652,13 +624,42 @@ func decodeLutTable(tableBytes []byte) (words [64]uint16, err error) {
 	return words, nil
 }
 
-// EvalLutFloat64 evaluates a 128-byte NE LUT table on a float64 input value (e.g. a Q15.16
-// convolution accumulator before fp16 rounding), applying optional input shift and pre-LUT scale.
-func EvalLutFloat64(tableBytes []byte, x float64, preScaleBits uint16, inputShiftBits *uint16) (uint16, error) {
+type decodedLut struct {
+	lo, hi       float64
+	outLo, outHi float64
+	y            [33]float64
+	ls, li       float64
+	rs, ri       float64
+	k            int
+	sym          uint16
+	base         uint16
+}
+
+func decodeLut(tableBytes []byte) (decodedLut, error) {
 	words, err := decodeLutTable(tableBytes)
 	if err != nil {
-		return 0, err
+		return decodedLut{}, err
 	}
+	d := decodedLut{
+		lo:    fp16.ToFloat64(words[0]),
+		hi:    fp16.ToFloat64(words[1]),
+		outLo: fp16.ToFloat64(words[2]),
+		outHi: fp16.ToFloat64(words[3]),
+		ls:    fp16.ToFloat64(words[37]),
+		li:    fp16.ToFloat64(words[38]),
+		rs:    fp16.ToFloat64(words[39]),
+		ri:    fp16.ToFloat64(words[40]),
+		k:     int(words[41]),
+		sym:   words[42] & 0xe0,
+		base:  words[42] & 0x1f,
+	}
+	for i := 0; i < 33; i++ {
+		d.y[i] = fp16.ToFloat64(words[4+i])
+	}
+	return d, nil
+}
+
+func (d *decodedLut) evalFloat64(x float64, preScaleBits uint16, inputShiftBits *uint16) (uint16, error) {
 	if math.IsNaN(x) {
 		return fp16.PosZero, nil
 	}
@@ -672,26 +673,9 @@ func EvalLutFloat64(tableBytes []byte, x float64, preScaleBits uint16, inputShif
 		return fp16.PosZero, nil
 	}
 
-	lo := fp16.ToFloat64(words[0])
-	hi := fp16.ToFloat64(words[1])
-	outLo := fp16.ToFloat64(words[2])
-	outHi := fp16.ToFloat64(words[3])
-	var y [33]float64
-	for i := 0; i < 33; i++ {
-		y[i] = fp16.ToFloat64(words[4+i])
-	}
-	ls := fp16.ToFloat64(words[37])
-	li := fp16.ToFloat64(words[38])
-	rs := fp16.ToFloat64(words[39])
-	ri := fp16.ToFloat64(words[40])
-	k := int(words[41])
-	mode := words[42]
-	sym := mode & 0xe0
-	base := mode & 0x1f
-
 	negOut := false
 	xp := x
-	switch sym {
+	switch d.sym {
 	case 0x00:
 	case 0x20:
 		xp = math.Abs(x)
@@ -713,55 +697,55 @@ func EvalLutFloat64(tableBytes []byte, x float64, preScaleBits uint16, inputShif
 			return fp16.PosZero, nil
 		}
 	default:
-		return 0, fmt.Errorf("unsupported LUT symmetry flag 0x%02x", sym)
+		return 0, fmt.Errorf("unsupported LUT symmetry flag 0x%02x", d.sym)
 	}
 
 	var out float64
-	if xp <= lo {
-		out = outLo
-	} else if xp >= hi {
-		out = outHi
+	if xp <= d.lo {
+		out = d.outLo
+	} else if xp >= d.hi {
+		out = d.outHi
 	} else {
-		switch base {
+		switch d.base {
 		case 0x01:
 			if xp == 0 {
-				out = y[0]
+				out = d.y[0]
 			} else if xp < 0 {
-				out = ls*xp + li
+				out = d.ls*xp + d.li
 			} else {
-				out = rs*xp + ri
+				out = d.rs*xp + d.ri
 			}
 		case 0x00:
-			scale := math.Ldexp(1.0, k)
+			scale := math.Ldexp(1.0, d.k)
 			dom := 32.0 / scale
 			if xp < 0 {
-				out = ls*xp + li
+				out = d.ls*xp + d.li
 			} else if xp >= dom {
-				out = rs*xp + ri
+				out = d.rs*xp + d.ri
 			} else {
-				out = lerp33(&y, xp*scale)
+				out = lerp33(&d.y, xp*scale)
 			}
 		case 0x02:
-			scale := math.Ldexp(1.0, k)
+			scale := math.Ldexp(1.0, d.k)
 			dom := 32.0 / scale
 			if xp < -dom {
-				out = ls*xp + li
+				out = d.ls*xp + d.li
 			} else if xp >= 0 {
-				out = rs*xp + ri
+				out = d.rs*xp + d.ri
 			} else {
-				out = lerp33(&y, 32.0+xp*scale)
+				out = lerp33(&d.y, 32.0+xp*scale)
 			}
 		case 0x11:
-			scale := math.Ldexp(1.0, k)
+			scale := math.Ldexp(1.0, d.k)
 			dom := 16.0 / scale
 			if xp < -dom {
-				out = ls*xp + li
+				out = d.ls*xp + d.li
 			} else if xp >= dom {
-				out = rs*xp + ri
+				out = d.rs*xp + d.ri
 			} else {
-				out = lerp33(&y, 16.0+xp*scale)
+				out = lerp33(&d.y, 16.0+xp*scale)
 			}
-		case 0x05:
+		case 0x05, 0x06:
 			m, e := math.Frexp(xp)
 			var m2 float64
 			var q int
@@ -772,36 +756,27 @@ func EvalLutFloat64(tableBytes []byte, x float64, preScaleBits uint16, inputShif
 				m2 = 2.0 * m
 				q = (e - 1) / 2
 			}
-			out = math.Ldexp(lerp33(&y, math.Ldexp(m2, k)), q)
-		case 0x06:
-			m, e := math.Frexp(xp)
-			var m2 float64
-			var q int
-			if e%2 == 0 {
-				m2 = m
-				q = e / 2
-			} else {
-				m2 = 2.0 * m
-				q = (e - 1) / 2
+			if d.base == 0x06 {
+				q = -q
 			}
-			out = math.Ldexp(lerp33(&y, math.Ldexp(m2, k)), -q)
+			out = math.Ldexp(lerp33(&d.y, math.Ldexp(m2, d.k)), q)
 		case 0x07:
 			if xp == 0 {
 				out = math.Inf(1)
 			} else {
 				m, e := math.Frexp(xp)
-				out = math.Ldexp(lerp33(&y, math.Ldexp(m, k)), -e)
+				out = math.Ldexp(lerp33(&d.y, math.Ldexp(m, d.k)), -e)
 			}
 		case 0x09:
 			m, e := math.Frexp(xp)
-			out = float64(e) + lerp33(&y, math.Ldexp(m, k))
+			out = float64(e) + lerp33(&d.y, math.Ldexp(m, d.k))
 		case 0x0a:
-			s := math.Ldexp(xp, k)
+			s := math.Ldexp(xp, d.k)
 			qF := math.Floor(s / 32.0)
 			u := s - 32.0*qF
-			out = math.Ldexp(lerp33(&y, u), int(qF))
+			out = math.Ldexp(lerp33(&d.y, u), int(qF))
 		default:
-			return 0, fmt.Errorf("unsupported LUT base mode 0x%02x", base)
+			return 0, fmt.Errorf("unsupported LUT base mode 0x%02x", d.base)
 		}
 	}
 
@@ -809,6 +784,16 @@ func EvalLutFloat64(tableBytes []byte, x float64, preScaleBits uint16, inputShif
 		out = -out
 	}
 	return fp16.RNA16(out), nil
+}
+
+// EvalLutFloat64 evaluates a 128-byte NE LUT table on a float64 input value (e.g. a Q15.16
+// convolution accumulator before fp16 rounding), applying optional input shift and pre-LUT scale.
+func EvalLutFloat64(tableBytes []byte, x float64, preScaleBits uint16, inputShiftBits *uint16) (uint16, error) {
+	lut, err := decodeLut(tableBytes)
+	if err != nil {
+		return 0, err
+	}
+	return lut.evalFloat64(x, preScaleBits, inputShiftBits)
 }
 
 // EvalLut evaluates a 128-byte NE LUT table on an IEEE-754 binary16 input bit pattern.
@@ -821,12 +806,16 @@ func ApplyLutTensor(x Tensor, tableBytes []byte, preScaleBits uint16, inputShift
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
 	}
-	if _, err := decodeLutTable(tableBytes); err != nil {
+	lut, err := decodeLut(tableBytes)
+	if err != nil {
 		return Tensor{}, err
 	}
-	out, _ := NewTensor(x.N, x.C, x.H, x.W)
+	out, err := NewTensor(x.N, x.C, x.H, x.W)
+	if err != nil {
+		return Tensor{}, err
+	}
 	for i, h := range x.Data {
-		y, err := EvalLut(tableBytes, h, preScaleBits, inputShiftBits)
+		y, err := lut.evalFloat64(fp16.ToFloat64(h), preScaleBits, inputShiftBits)
 		if err != nil {
 			return Tensor{}, err
 		}
@@ -952,45 +941,12 @@ func (a *q1516Acc) toFloat64() float64 {
 
 // Conv2d1x1Act computes a 1x1 convolution with float64 accumulation followed by an exact float64 activation.
 func Conv2d1x1Act(x Tensor, weight []uint16, cout int, bias []uint16, spec ActSpec) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv1x1Params(x, weight, cout, bias); err != nil {
 		return Tensor{}, err
 	}
-	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
-	}
-	if len(weight) != cout*x.C {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*cin (%d)", len(weight), cout*x.C)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
-	}
-	out, err := NewTensor(x.N, cout, x.H, x.W)
-	if err != nil {
-		return Tensor{}, err
-	}
-	hw := x.H * x.W
-	for n := 0; n < x.N; n++ {
-		xBaseN := n * x.C * hw
-		yBaseN := n * cout * hw
-		for o := 0; o < cout; o++ {
-			bVal := 0.0
-			if bias != nil {
-				bVal = fp16.ToFloat64(bias[o])
-			}
-			for p := 0; p < hw; p++ {
-				acc := bVal
-				for c := 0; c < x.C; c++ {
-					acc += fp16.ToFloat64(x.Data[xBaseN+c*hw+p]) * fp16.ToFloat64(weight[o*x.C+c])
-				}
-				y, err := EvalActExactF64(spec, acc)
-				if err != nil {
-					return Tensor{}, err
-				}
-				out.Data[yBaseN+o*hw+p] = fp16.FromFloat64(y)
-			}
-		}
-	}
-	return out, nil
+	return conv1x1F64Core(x, fp16SliceToF64(weight), cout, fp16SliceToF64(bias), func(acc float64) (float64, error) {
+		return EvalActExactF64(spec, acc)
+	})
 }
 
 // foldFusedBiasShift folds an optional LUT input shift into the fp16 convolution bias
@@ -1024,140 +980,44 @@ func foldFusedBiasShift(bias []uint16, cout int, inputShiftBits *uint16) ([]uint
 // Conv2d1x1Q1516Lut computes a 1x1 convolution in Q15.16 followed by a fused 128-byte NE LUT.
 // Any inputShiftBits is folded into the fp16 bias before Q15.16 accumulation, matching hardware lowering.
 func Conv2d1x1Q1516Lut(x Tensor, weight []uint16, cout int, bias []uint16, tableBytes []byte, preScaleBits uint16, inputShiftBits *uint16) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv1x1Params(x, weight, cout, bias); err != nil {
 		return Tensor{}, err
 	}
-	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
-	}
-	if len(weight) != cout*x.C {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*cin (%d)", len(weight), cout*x.C)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
-	}
-	if _, err := decodeLutTable(tableBytes); err != nil {
+	lut, err := decodeLut(tableBytes)
+	if err != nil {
 		return Tensor{}, err
 	}
 	effBias, err := foldFusedBiasShift(bias, cout, inputShiftBits)
 	if err != nil {
 		return Tensor{}, err
 	}
-	out, err := NewTensor(x.N, cout, x.H, x.W)
-	if err != nil {
-		return Tensor{}, err
-	}
-	hw := x.H * x.W
-	for n := 0; n < x.N; n++ {
-		xBaseN := n * x.C * hw
-		yBaseN := n * cout * hw
-		for o := 0; o < cout; o++ {
-			wRow := weight[o*x.C : (o+1)*x.C]
-			yBaseO := yBaseN + o*hw
-			for p := 0; p < hw; p++ {
-				var acc q1516Acc
-				for c := 0; c < x.C; c++ {
-					acc.addProduct(x.Data[xBaseN+c*hw+p], wRow[c])
-				}
-				if effBias != nil {
-					acc.addBias(effBias[o])
-				}
-				y, err := EvalLutFloat64(tableBytes, acc.toFloat64(), preScaleBits, nil)
-				if err != nil {
-					return Tensor{}, err
-				}
-				out.Data[yBaseO+p] = y
-			}
-		}
-	}
-	return out, nil
+	return conv1x1Q1516Core(x, weight, cout, effBias, func(acc *q1516Acc) (uint16, error) {
+		return lut.evalFloat64(acc.toFloat64(), preScaleBits, nil)
+	})
 }
 
 // Conv2d3x3PadAct computes a 3x3 convolution in float64 followed by an exact float64 activation.
 func Conv2d3x3PadAct(x Tensor, weight []uint16, cout int, bias []uint16, stride int, pad string, groups int, spec ActSpec) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv3x3Params(x, weight, cout, bias, groups); err != nil {
 		return Tensor{}, err
-	}
-	if cout <= 0 || groups <= 0 || x.C%groups != 0 || cout%groups != 0 {
-		return Tensor{}, fmt.Errorf("invalid 3x3 channels/groups: Cin=%d, Cout=%d, groups=%d", x.C, cout, groups)
-	}
-	cinPerG := x.C / groups
-	coutPerG := cout / groups
-	if len(weight) != cout*cinPerG*9 {
-		return Tensor{}, fmt.Errorf("weight length %d != %d", len(weight), cout*cinPerG*9)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != %d", len(bias), cout)
 	}
 	hout, wout, padTop, padLeft, err := Conv3x3Geometry(x.H, x.W, stride, pad)
 	if err != nil {
 		return Tensor{}, err
 	}
-	out, err := NewTensor(x.N, cout, hout, wout)
-	if err != nil {
-		return Tensor{}, err
-	}
-	for n := 0; n < x.N; n++ {
-		for g := 0; g < groups; g++ {
-			cinStart := g * cinPerG
-			coutStart := g * coutPerG
-			for og := 0; og < coutPerG; og++ {
-				o := coutStart + og
-				bVal := 0.0
-				if bias != nil {
-					bVal = fp16.ToFloat64(bias[o])
-				}
-				for oh := 0; oh < hout; oh++ {
-					for ow := 0; ow < wout; ow++ {
-						acc := bVal
-						for cg := 0; cg < cinPerG; cg++ {
-							c := cinStart + cg
-							wBase := (o*cinPerG + cg) * 9
-							for kh := 0; kh < 3; kh++ {
-								ih := oh*stride + kh - padTop
-								if ih < 0 || ih >= x.H {
-									continue
-								}
-								for kw := 0; kw < 3; kw++ {
-									iw := ow*stride + kw - padLeft
-									if iw < 0 || iw >= x.W {
-										continue
-									}
-									acc += fp16.ToFloat64(x.Data[x.Index(n, c, ih, iw)]) * fp16.ToFloat64(weight[wBase+kh*3+kw])
-								}
-							}
-						}
-						y, err := EvalActExactF64(spec, acc)
-						if err != nil {
-							return Tensor{}, err
-						}
-						out.Data[out.Index(n, o, oh, ow)] = fp16.FromFloat64(y)
-					}
-				}
-			}
-		}
-	}
-	return out, nil
+	return conv3x3F64Core(x, fp16SliceToF64(weight), cout, fp16SliceToF64(bias), stride, stride, padTop, padLeft, hout, wout, groups, func(acc float64) (float64, error) {
+		return EvalActExactF64(spec, acc)
+	})
 }
 
 // Conv2d3x3Q1516Lut computes a 3x3 convolution in Q15.16 followed by a fused 128-byte NE LUT.
 // Any inputShiftBits is folded into the fp16 bias before Q15.16 accumulation, matching hardware lowering.
 func Conv2d3x3Q1516Lut(x Tensor, weight []uint16, cout int, bias []uint16, stride int, pad string, groups int, tableBytes []byte, preScaleBits uint16, inputShiftBits *uint16) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv3x3Params(x, weight, cout, bias, groups); err != nil {
 		return Tensor{}, err
 	}
-	if cout <= 0 || groups <= 0 || x.C%groups != 0 || cout%groups != 0 {
-		return Tensor{}, fmt.Errorf("invalid 3x3 channels/groups: Cin=%d, Cout=%d, groups=%d", x.C, cout, groups)
-	}
-	cinPerG := x.C / groups
-	coutPerG := cout / groups
-	if len(weight) != cout*cinPerG*9 {
-		return Tensor{}, fmt.Errorf("weight length %d != %d", len(weight), cout*cinPerG*9)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != %d", len(bias), cout)
-	}
-	if _, err := decodeLutTable(tableBytes); err != nil {
+	lut, err := decodeLut(tableBytes)
+	if err != nil {
 		return Tensor{}, err
 	}
 	effBias, err := foldFusedBiasShift(bias, cout, inputShiftBits)
@@ -1168,48 +1028,7 @@ func Conv2d3x3Q1516Lut(x Tensor, weight []uint16, cout int, bias []uint16, strid
 	if err != nil {
 		return Tensor{}, err
 	}
-	out, err := NewTensor(x.N, cout, hout, wout)
-	if err != nil {
-		return Tensor{}, err
-	}
-	for n := 0; n < x.N; n++ {
-		for g := 0; g < groups; g++ {
-			cinStart := g * cinPerG
-			coutStart := g * coutPerG
-			for og := 0; og < coutPerG; og++ {
-				o := coutStart + og
-				for oh := 0; oh < hout; oh++ {
-					for ow := 0; ow < wout; ow++ {
-						var acc q1516Acc
-						for cg := 0; cg < cinPerG; cg++ {
-							c := cinStart + cg
-							wBase := (o*cinPerG + cg) * 9
-							for kh := 0; kh < 3; kh++ {
-								ih := oh*stride + kh - padTop
-								if ih < 0 || ih >= x.H {
-									continue
-								}
-								for kw := 0; kw < 3; kw++ {
-									iw := ow*stride + kw - padLeft
-									if iw < 0 || iw >= x.W {
-										continue
-									}
-									acc.addProduct(x.Data[x.Index(n, c, ih, iw)], weight[wBase+kh*3+kw])
-								}
-							}
-						}
-						if effBias != nil {
-							acc.addBias(effBias[o])
-						}
-						y, err := EvalLutFloat64(tableBytes, acc.toFloat64(), preScaleBits, nil)
-						if err != nil {
-							return Tensor{}, err
-						}
-						out.Data[out.Index(n, o, oh, ow)] = y
-					}
-				}
-			}
-		}
-	}
-	return out, nil
+	return conv3x3Q1516Core(x, weight, cout, effBias, stride, padTop, padLeft, hout, wout, groups, func(acc *q1516Acc) (uint16, error) {
+		return lut.evalFloat64(acc.toFloat64(), preScaleBits, nil)
+	})
 }

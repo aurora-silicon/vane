@@ -29,8 +29,8 @@ func normalizeAxis4D(op string, axis int) (int, error) {
 // (H, W) per (n, c) in float64 and rounds each output to IEEE-754 binary16.
 // scale and bias must each have length x.C, and eps must be finite and >= 0.
 func InstanceNormalization(x Tensor, scale, bias []uint16, eps float64) (Tensor, error) {
-	if err := validateTensorChecked("instance_norm", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("instance_norm input: %w", err)
 	}
 	if len(scale) != x.C {
 		return Tensor{}, fmt.Errorf("instance_norm: scale length %d != C (%d)", len(scale), x.C)
@@ -84,8 +84,8 @@ func InstanceNormalization(x Tensor, scale, bias []uint16, eps float64) (Tensor,
 // Both per-channel scale/bias (len == x.C, opset 21) and per-group scale/bias
 // (len == numGroups, opset 18) are accepted, provided len(scale) == len(bias).
 func GroupNormalization(x Tensor, scale, bias []uint16, numGroups int, eps float64) (Tensor, error) {
-	if err := validateTensorChecked("group_norm", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("group_norm input: %w", err)
 	}
 	if numGroups < 1 {
 		return Tensor{}, fmt.Errorf("group_norm: num_groups=%d must be >= 1", numGroups)
@@ -160,8 +160,8 @@ func GroupNormalization(x Tensor, scale, bias []uint16, numGroups int, eps float
 // GlobalMaxPool reduces x over spatial dimensions (H, W) producing shape (N, C, 1, 1).
 // NaN propagation matches EvalPool / EvalReduce (any NaN in a spatial plane yields NaN).
 func GlobalMaxPool(x Tensor) (Tensor, error) {
-	if err := validateTensorChecked("global_max_pool", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("global_max_pool input: %w", err)
 	}
 	out, err := NewTensor(x.N, x.C, 1, 1)
 	if err != nil {
@@ -190,8 +190,8 @@ func GlobalMaxPool(x Tensor) (Tensor, error) {
 // LogSoftmax evaluates numerically stable ONNX LogSoftmax along axis (in [-4, 3])
 // in float64 and rounds outputs to binary16.
 func LogSoftmax(x Tensor, axis int) (Tensor, error) {
-	if err := validateTensorChecked("log_softmax", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("log_softmax input: %w", err)
 	}
 	normAxis, err := normalizeAxis4D("log_softmax", axis)
 	if err != nil {
@@ -247,8 +247,8 @@ func LogSoftmax(x Tensor, axis int) (Tensor, error) {
 // HardSwish evaluates ONNX HardSwish: y = x * clip(x/6 + 0.5, 0, 1) in float64
 // and rounds each output to binary16.
 func HardSwish(x Tensor) (Tensor, error) {
-	if err := validateTensorChecked("hard_swish", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("hard_swish input: %w", err)
 	}
 	out, err := NewTensor(x.N, x.C, x.H, x.W)
 	if err != nil {
@@ -270,8 +270,8 @@ func HardSwish(x Tensor) (Tensor, error) {
 // Mish evaluates ONNX Mish: y = x * tanh(ln(1 + exp(x))) using a numerically stable
 // softplus (for x > 20, softplus(x) = x) in float64 and rounds each output to binary16.
 func Mish(x Tensor) (Tensor, error) {
-	if err := validateTensorChecked("mish", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("mish input: %w", err)
 	}
 	out, err := NewTensor(x.N, x.C, x.H, x.W)
 	if err != nil {
@@ -290,79 +290,24 @@ func Mish(x Tensor) (Tensor, error) {
 	return out, nil
 }
 
-// PRelu evaluates ONNX PRelu with 4D NCHW NumPy broadcasting via broadcastShape2:
+// PRelu evaluates ONNX PRelu with 4D NCHW NumPy broadcasting:
 // y = x * slope if x < 0, else x, computed in float64 and rounded to binary16.
 func PRelu(x, slope Tensor) (Tensor, error) {
-	if err := validateTensorChecked("prelu", "input", x); err != nil {
-		return Tensor{}, err
-	}
-	if err := validateTensorChecked("prelu", "slope", slope); err != nil {
-		return Tensor{}, err
-	}
-	outN, outC, outH, outW, err := broadcastShape2("prelu", x, slope)
-	if err != nil {
-		return Tensor{}, err
-	}
-	out, err := NewTensor(outN, outC, outH, outW)
-	if err != nil {
-		return Tensor{}, err
-	}
-
-	for n := 0; n < outN; n++ {
-		xn, sn := n, n
-		if x.N == 1 {
-			xn = 0
+	return evalBroadcast2("prelu", x, slope, true, func(xh, sh uint16) uint16 {
+		xv := fp16.ToFloat64(xh)
+		if xv < 0.0 {
+			return fp16.FromFloat64(xv * fp16.ToFloat64(sh))
 		}
-		if slope.N == 1 {
-			sn = 0
-		}
-		for c := 0; c < outC; c++ {
-			xc, sc := c, c
-			if x.C == 1 {
-				xc = 0
-			}
-			if slope.C == 1 {
-				sc = 0
-			}
-			for h := 0; h < outH; h++ {
-				xh, sh := h, h
-				if x.H == 1 {
-					xh = 0
-				}
-				if slope.H == 1 {
-					sh = 0
-				}
-				xRow := x.Index(xn, xc, xh, 0)
-				sRow := slope.Index(sn, sc, sh, 0)
-				oRow := out.Index(n, c, h, 0)
-				for w := 0; w < outW; w++ {
-					xw, sw := w, w
-					if x.W == 1 {
-						xw = 0
-					}
-					if slope.W == 1 {
-						sw = 0
-					}
-					xv := fp16.ToFloat64(x.Data[xRow+xw])
-					y := xv
-					if xv < 0.0 {
-						sv := fp16.ToFloat64(slope.Data[sRow+sw])
-						y = xv * sv
-					}
-					out.Data[oRow+w] = fp16.FromFloat64(y)
-				}
-			}
-		}
-	}
-	return out, nil
+		return fp16.FromFloat64(xv)
+	})
 }
 
 // Selu evaluates ONNX Selu in float64 and rounds outputs to binary16:
 // y = gamma * x for x > 0, and gamma * (alpha * exp(x) - alpha) for x <= 0.
 // Fails closed if alpha or gamma is NaN or Inf.
 func Selu(x Tensor, alpha, gamma float64) (Tensor, error) {
-	if err := validateTensorChecked("selu", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("selu input: %w", err)
 	}
 	if math.IsNaN(alpha) || math.IsInf(alpha, 0) {
 		return Tensor{}, fmt.Errorf("selu: alpha must be finite (got %g)", alpha)
@@ -393,8 +338,8 @@ func Selu(x Tensor, alpha, gamma float64) (Tensor, error) {
 // y = max(0, x) + min(0, alpha * (exp(x/alpha) - 1)).
 // Fails closed if alpha is <= 0, NaN, or Inf.
 func Celu(x Tensor, alpha float64) (Tensor, error) {
-	if err := validateTensorChecked("celu", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("celu input: %w", err)
 	}
 	if math.IsNaN(alpha) || math.IsInf(alpha, 0) || alpha <= 0.0 {
 		return Tensor{}, fmt.Errorf("celu: alpha must be finite and > 0 (got %g)", alpha)
@@ -420,8 +365,8 @@ func Celu(x Tensor, alpha float64) (Tensor, error) {
 
 // Softsign evaluates ONNX Softsign: y = x / (1 + |x|) in float64 and rounds outputs to binary16.
 func Softsign(x Tensor) (Tensor, error) {
-	if err := validateTensorChecked("softsign", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("softsign input: %w", err)
 	}
 	out, err := NewTensor(x.N, x.C, x.H, x.W)
 	if err != nil {
@@ -438,8 +383,8 @@ func Softsign(x Tensor) (Tensor, error) {
 // if x < -lambd -> x + bias; if x > lambd -> x - bias; else 0 (NaN propagates).
 // Fails closed if bias or lambd is NaN/Inf or lambd < 0.
 func Shrink(x Tensor, bias, lambd float64) (Tensor, error) {
-	if err := validateTensorChecked("shrink", "input", x); err != nil {
-		return Tensor{}, err
+	if err := x.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("shrink input: %w", err)
 	}
 	if math.IsNaN(bias) || math.IsInf(bias, 0) {
 		return Tensor{}, fmt.Errorf("shrink: bias must be finite (got %g)", bias)
@@ -473,8 +418,8 @@ func Shrink(x Tensor, bias, lambd float64) (Tensor, error) {
 // by adding the axis dimension; any out-of-range index, invalid axis, empty indices,
 // or output shape overflow fails closed.
 func Gather(data Tensor, axis int, indices []int) (Tensor, error) {
-	if err := validateTensorChecked("gather", "data", data); err != nil {
-		return Tensor{}, err
+	if err := data.Validate(); err != nil {
+		return Tensor{}, fmt.Errorf("gather data: %w", err)
 	}
 	normAxis, err := normalizeAxis4D("gather", axis)
 	if err != nil {
@@ -500,13 +445,9 @@ func Gather(data Tensor, axis int, indices []int) (Tensor, error) {
 
 	outShape := inShape
 	outShape[normAxis] = len(indices)
-	if _, ok := checkedShapeElems(outShape[0], outShape[1], outShape[2], outShape[3]); !ok {
-		return Tensor{}, fmt.Errorf("gather: output tensor shape (%d,%d,%d,%d) overflows int",
-			outShape[0], outShape[1], outShape[2], outShape[3])
-	}
 	out, err := NewTensor(outShape[0], outShape[1], outShape[2], outShape[3])
 	if err != nil {
-		return Tensor{}, err
+		return Tensor{}, fmt.Errorf("gather: %w", err)
 	}
 
 	for on := 0; on < out.N; on++ {

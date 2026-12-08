@@ -318,3 +318,113 @@ func TestThresholdedReluBoundaryAndLutParamValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodedLutParityWithEvalLutFloat64(t *testing.T) {
+	specs := []ActSpec{
+		{Name: "relu6"},
+		{Name: "clip", Lo: -1.5, Hi: 2.5},
+		{Name: "leaky_relu", Alpha: 0.25},
+		{Name: "abs"},
+		{Name: "sign"},
+		{Name: "threshold", Scalar: 0.5},
+		{Name: "thresholded_relu", Alpha: 1.0},
+		{Name: "hard_sigmoid", Alpha: 0.2, Beta: 0.5},
+		{Name: "hard_sigmoid", Alpha: 0.5, Beta: 0.25},
+		{Name: "clamp_max", Scalar: -0.5},
+		{Name: "clamp_min", Scalar: 2.0},
+		{Name: "elu", Alpha: 1.0},
+		{Name: "tanh"},
+		{Name: "scaled_tanh", Alpha: 2.0, Beta: 0.5},
+		{Name: "scaled_tanh", Alpha: -2.0, Beta: 0.5},
+		{Name: "erf"},
+		{Name: "sigmoid"},
+		{Name: "gelu"},
+		{Name: "silu"},
+		{Name: "exp2"},
+		{Name: "exp"},
+		{Name: "sqrt"},
+		{Name: "rsqrt", Eps: 0.0},
+		{Name: "rsqrt", Eps: 0.25},
+		{Name: "inverse"},
+		{Name: "log2"},
+	}
+
+	inputs := []float64{
+		math.Inf(-1), -1e6, -65536, -65504, -24.5, -16, -8, -4.0001, -4, -2.5,
+		-1.25, -0.5, -0.0625, -1.0 / 65536.0, -1e-8, math.Copysign(0, -1), 0.0,
+		1e-8, 1.0 / 65536.0, 0.0625, 0.5, 1.25, 2.5, 4, 4.0001, 6, 8, 16, 24.5,
+		65504, 65536, 1e6, math.Inf(1), math.NaN(),
+	}
+
+	specialBits := []uint16{
+		fp16.NegInf, fp16.FromFloat64(-8.0), fp16.FromFloat64(-1.5), 0x8001,
+		fp16.NegZero, fp16.PosZero, 0x0001, fp16.FromFloat64(0.5),
+		fp16.FromFloat64(3.25), fp16.FromFloat64(65504.0), fp16.PosInf,
+		fp16.QuietNaN, 0xfe00, 0x7c01,
+	}
+	tSpecial := Tensor{N: 1, C: 1, H: 1, W: len(specialBits), Data: specialBits}
+
+	for _, spec := range specs {
+		tbl, preScale, shift, err := BuildLutTable(spec)
+		if err != nil {
+			t.Fatalf("BuildLutTable(%s): %v", spec.Name, err)
+		}
+		dl, err := decodeLut(tbl)
+		if err != nil {
+			t.Fatalf("decodeLut(%s): %v", spec.Name, err)
+		}
+		for _, x := range inputs {
+			got, errD := dl.evalFloat64(x, preScale, shift)
+			want, errE := EvalLutFloat64(tbl, x, preScale, shift)
+			if (errD != nil) != (errE != nil) {
+				t.Fatalf("%s(%v): err mismatch decoded=%v eval=%v", spec.Name, x, errD, errE)
+			}
+			if got != want {
+				t.Fatalf("%s(%v): decoded=0x%04x != EvalLutFloat64=0x%04x", spec.Name, x, got, want)
+			}
+		}
+
+		// ApplyLutTensor (pre-decoded path) must match elementwise EvalLut bit-for-bit.
+		gotT, err := ApplyLutTensor(tSpecial, tbl, preScale, shift)
+		if err != nil {
+			t.Fatalf("ApplyLutTensor(%s): %v", spec.Name, err)
+		}
+		for i, h := range specialBits {
+			want, err := EvalLut(tbl, h, preScale, shift)
+			if err != nil {
+				t.Fatalf("EvalLut(%s, 0x%04x): %v", spec.Name, h, err)
+			}
+			if gotT.Data[i] != want {
+				t.Fatalf("ApplyLutTensor(%s)[%d] (in=0x%04x) = 0x%04x, want 0x%04x", spec.Name, i, h, gotT.Data[i], want)
+			}
+		}
+	}
+
+	// Synthetic tables: symmetry 0x80/0xc0, invalid symmetry 0x40, invalid base 0x1f, reserved word, bad length.
+	if _, err := decodeLut(make([]byte, 64)); err == nil {
+		t.Fatalf("decodeLut: expected error on 64-byte table")
+	}
+	badRes := make([]byte, 128)
+	binary.LittleEndian.PutUint16(badRes[43*2:], 0x0001)
+	if _, err := decodeLut(badRes); err == nil {
+		t.Fatalf("decodeLut: expected error on non-zero reserved word")
+	}
+
+	badBase := make([]byte, 128)
+	binary.LittleEndian.PutUint16(badBase[0:], fp16.NegInf)
+	binary.LittleEndian.PutUint16(badBase[2:], fp16.PosInf)
+	binary.LittleEndian.PutUint16(badBase[42*2:], 0x001f) // unsupported base mode
+	dlBadBase, err := decodeLut(badBase)
+	if err != nil {
+		t.Fatalf("decodeLut(badBase): unexpected error %v", err)
+	}
+	// NaN short-circuits to +0 before mode dispatch, matching EvalLutFloat64.
+	gotNaN, errD := dlBadBase.evalFloat64(math.NaN(), 0x3c00, nil)
+	wantNaN, errE := EvalLutFloat64(badBase, math.NaN(), 0x3c00, nil)
+	if errD != nil || errE != nil || gotNaN != wantNaN || gotNaN != fp16.PosZero {
+		t.Fatalf("badBase(NaN): decoded=(0x%04x,%v) eval=(0x%04x,%v)", gotNaN, errD, wantNaN, errE)
+	}
+	if _, err := dlBadBase.evalFloat64(1.0, 0x3c00, nil); err == nil {
+		t.Fatalf("badBase(1.0): expected unsupported base mode error")
+	}
+}

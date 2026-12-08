@@ -93,16 +93,6 @@ func normalizeConvTransposeSpec(x Tensor, weight, bias []uint16, spec ConvTransp
 	if err := x.Validate(); err != nil {
 		return spec, 0, 0, 0, 0, err
 	}
-	inElems, ok := mulInt(x.N, x.C)
-	if ok {
-		inElems, ok = mulInt(inElems, x.H)
-	}
-	if ok {
-		inElems, ok = mulInt(inElems, x.W)
-	}
-	if !ok || len(x.Data) != inElems {
-		return spec, 0, 0, 0, 0, fmt.Errorf("conv_transpose: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
-	}
 	if spec.SH == 0 {
 		spec.SH = 1
 	}
@@ -198,14 +188,7 @@ func normalizeConvTransposeSpec(x Tensor, weight, bias []uint16, spec ConvTransp
 	if wOut-1 > math.MaxInt-spec.PL {
 		return spec, 0, 0, 0, 0, fmt.Errorf("conv_transpose: output width index %d + left pad %d overflows int", wOut-1, spec.PL)
 	}
-	outElems, ok := mulInt(x.N, spec.Cout)
-	if ok {
-		outElems, ok = mulInt(outElems, hOut)
-	}
-	if ok {
-		_, ok = mulInt(outElems, wOut)
-	}
-	if !ok {
+	if _, ok := checkedShapeElems(x.N, spec.Cout, hOut, wOut); !ok {
 		return spec, 0, 0, 0, 0, fmt.Errorf("conv_transpose: output tensor shape (%d,%d,%d,%d) overflows int", x.N, spec.Cout, hOut, wOut)
 	}
 	return spec, cinPerG, coutPerG, hOut, wOut, nil
