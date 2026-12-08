@@ -32,6 +32,7 @@ import Test.VerifyS5Hardening
 import Test.VerifyPeReduceViewHardening
 import Test.VerifyS8ParityHardening
 import Test.VerifyRelaxations
+import Test.PadResizeE2E
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -91,6 +92,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests parallel),
     timedSuite "VerifyRelaxationsTests.runVerifyRelaxationsTests"
       (fun () => VerifyRelaxationsTests.runVerifyRelaxationsTests parallel),
+    timedSuite "PadResizeE2ETests.runPadResizeE2ETests"
+      (fun () => PadResizeE2ETests.runPadResizeE2ETests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites
