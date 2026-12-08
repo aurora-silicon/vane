@@ -663,6 +663,15 @@ func TestRepoRootChecks(t *testing.T) {
 	if !strings.Contains(stdout.String(), "[PASS] legacy-ratchet:") {
 		t.Fatalf("unexpected legacy-ratchet stdout: %q", stdout.String())
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"cli-gate", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cli-gate on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[PASS] cli-gate:") {
+		t.Fatalf("unexpected cli-gate stdout: %q", stdout.String())
+	}
 }
 
 func TestCmdEvidence(t *testing.T) {
@@ -2895,6 +2904,179 @@ func TestCmdLegacyRatchet(t *testing.T) {
 			}
 			var stdout, stderr bytes.Buffer
 			code := runCLI([]string{"legacy-ratchet", root}, &stdout, &stderr)
+			out := stdout.String() + stderr.String()
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d; output=%q", code, tc.wantCode, out)
+			}
+			if !strings.Contains(out, tc.needle) {
+				t.Fatalf("output %q missing %q", out, tc.needle)
+			}
+		})
+	}
+}
+
+func TestCmdCliGate(t *testing.T) {
+	validEmit := strings.Join([]string{
+		"module",
+		"public section",
+		"private def writeBundleFiles (dir : System.FilePath) (hwx : ByteArray) : IO Unit := IO.FS.writeBinFile dir hwx",
+		"def writeVerifiedHwxBundle (dir : System.FilePath) (vh : VerifiedHwx) (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := pure ()",
+		"def writeVerifiedDemoBundle (dir : System.FilePath) (vd : VerifiedDemoHwx) (manifest : String) : IO Unit := pure ()",
+		"def writeVerifiedUnifiedChain (dir : System.FilePath) (chain : VerifiedUnifiedChain) : IO (Nat × String) := pure (0, \"[]\")",
+		"def writeHwxSealedChain (dir : System.FilePath) (chain : HwxSealedChain) : IO (Nat × String) := pure (0, \"[]\")",
+		"end",
+	}, "\n") + "\n"
+	validInspect := strings.Join([]string{
+		"module",
+		"public def cmdSections : IO Unit := do",
+		"  IO.FS.writeBinFile (dir / \"generic.bin\") bs",
+		"public def cmdSimHwx : IO Unit := do",
+		"  IO.eprintln \"error: --hwx <program.hwx> is required\"",
+		"  IO.FS.writeBinFile path out",
+	}, "\n") + "\n"
+	validMain := "module\npublic def main : IO UInt32 := pure 0\n"
+	validGraph := "module\npublic def cmdCompileGraph : IO UInt32 := pure 0\n"
+
+	cases := []struct {
+		name     string
+		files    map[string]string
+		wantCode int
+		needle   string
+	}{
+		{
+			name: "valid sealed CLI layout passes",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": validInspect,
+				"Vane/Cli/Graph.lean":   validGraph,
+			},
+			wantCode: 0,
+			needle:   "[PASS] cli-gate:",
+		},
+		{
+			name: "comments mentioning writeFile outside Emit are ignored",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": validInspect,
+				"Vane/Cli/Graph.lean":   "module\n-- IO.FS.writeFile is forbidden here\npublic def cmdCompileGraph : IO UInt32 := pure 0\n",
+			},
+			wantCode: 0,
+			needle:   "[PASS] cli-gate:",
+		},
+		{
+			name: "direct IO.FS.writeFile in Graph.lean fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": validInspect,
+				"Vane/Cli/Graph.lean":   "module\npublic def cmdCompileGraph : IO Unit := IO.FS.writeFile \"chain.json\" \"{}\"\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden disk write `writeFile`",
+		},
+		{
+			name: "direct IO.FS.writeBinFile in Ops.lean fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": validInspect,
+				"Vane/Cli/Ops.lean":     "module\npublic def cmdCompilePe : IO Unit := IO.FS.writeBinFile \"program.hwx\" ByteArray.empty\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden disk write `writeBinFile`",
+		},
+		{
+			name: "direct IO.FS.writeFile in Main.lean fails",
+			files: map[string]string{
+				"Main.lean":             "module\npublic def main : IO Unit := IO.FS.writeFile \"manifest.json\" \"{}\"\n",
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "forbidden disk write `writeFile`",
+		},
+		{
+			name: "Inspect.lean writing .hwx directly fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := IO.FS.writeBinFile (dir / \"evil.hwx\") bs\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden target artifact `.hwx`",
+		},
+		{
+			name: "Inspect.lean binding .hwx path in let fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := do\n  let p := dir / \"program.hwx\"\n  IO.FS.writeBinFile p bs\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden target artifact `.hwx`",
+		},
+		{
+			name: "Inspect.lean referencing tile_manifest.json fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := IO.FS.writeBinFile (dir / \"tile_manifest.json\") bs\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden target artifact `tile_manifest.json`",
+		},
+		{
+			name: "Inspect.lean referencing manifest.json fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit,
+				"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := IO.FS.writeBinFile (dir / \"manifest.json\") bs\n",
+			},
+			wantCode: 1,
+			needle:   "forbidden target artifact `manifest.json`",
+		},
+		{
+			name: "Emit.lean exposing extra raw ByteArray writer fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    validEmit + "def writeRawBytes (dir : System.FilePath) (raw : ByteArray) : IO Unit := IO.FS.writeBinFile dir raw\n",
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "unauthorized public declaration `writeRawBytes` in Vane/Cli/Emit.lean",
+		},
+		{
+			name: "Emit.lean adding raw ByteArray arg to writeVerifiedUnifiedChain fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    strings.Replace(validEmit, "(chain : VerifiedUnifiedChain)", "(chain : VerifiedUnifiedChain) (raw : ByteArray)", 1),
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "must not accept raw unsealed `ByteArray`",
+		},
+		{
+			name: "Emit.lean removing sealed token param from writeHwxSealedChain fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    strings.Replace(validEmit, "(chain : HwxSealedChain)", "(raw : String)", 1),
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "must require sealed token `HwxSealedChain`",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for rel, content := range tc.files {
+				writeTempFile(t, root, rel, content)
+			}
+			var stdout, stderr bytes.Buffer
+			code := runCLI([]string{"cli-gate", root}, &stdout, &stderr)
 			out := stdout.String() + stderr.String()
 			if code != tc.wantCode {
 				t.Fatalf("exit %d, want %d; output=%q", code, tc.wantCode, out)

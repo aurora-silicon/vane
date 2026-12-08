@@ -13,6 +13,7 @@ import (
 
 	"github.com/aurora-silicon/vane/internal/ane"
 	"github.com/aurora-silicon/vane/internal/fp16"
+	"github.com/aurora-silicon/vane/internal/ref"
 )
 
 type cliTestSurface struct {
@@ -499,5 +500,233 @@ func TestRunChainCLISkipUsageAndErrors(t *testing.T) {
 				t.Fatalf("run-chain (%s) rc=%d, want 1 (stderr=%s)", tc.name, got, errBuf.String())
 			}
 		})
+	}
+}
+
+func pbVarint(v uint64) []byte {
+	var out []byte
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v == 0 {
+			return append(out, b)
+		}
+		out = append(out, b|0x80)
+	}
+}
+
+func pbBytesField(fieldNum uint64, data []byte) []byte {
+	var out []byte
+	out = append(out, pbVarint((fieldNum<<3)|2)...)
+	out = append(out, pbVarint(uint64(len(data)))...)
+	out = append(out, data...)
+	return out
+}
+
+func pbVarintField(fieldNum, v uint64) []byte {
+	var out []byte
+	out = append(out, pbVarint(fieldNum<<3)...)
+	out = append(out, pbVarint(v)...)
+	return out
+}
+
+func makeMinimalOnnxReluModel(c, h, w int) []byte {
+	mkShape := func() []byte {
+		var dims []byte
+		for _, d := range []int{1, c, h, w} {
+			dims = append(dims, pbBytesField(1, pbVarintField(1, uint64(d)))...)
+		}
+		return dims
+	}
+	mkValInfo := func(name string) []byte {
+		tensorType := append(pbVarintField(1, 10), pbBytesField(2, mkShape())...) // FLOAT16=10
+		typeProto := pbBytesField(1, tensorType)
+		return append(pbBytesField(1, []byte(name)), pbBytesField(2, typeProto)...)
+	}
+	node := append(pbBytesField(1, []byte("x")), pbBytesField(2, []byte("y"))...)
+	node = append(node, pbBytesField(3, []byte("relu0"))...)
+	node = append(node, pbBytesField(4, []byte("Relu"))...)
+
+	var graph []byte
+	graph = append(graph, pbBytesField(1, node)...)
+	graph = append(graph, pbBytesField(2, []byte("relu_graph"))...)
+	graph = append(graph, pbBytesField(11, mkValInfo("x"))...)
+	graph = append(graph, pbBytesField(12, mkValInfo("y"))...)
+
+	opset := pbVarintField(2, 17)
+	var model []byte
+	model = append(model, pbVarintField(1, 8)...) // ir_version = 8
+	model = append(model, pbBytesField(8, opset)...)
+	model = append(model, pbBytesField(7, graph)...)
+	return model
+}
+
+func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
+	vaneBin := findVaneBin(t)
+	tmp := t.TempDir()
+
+	// Build a 2-node Conv3x3(same)+ReLU graph spec (supports single-HWX, --partition 2, and --spatial-tile 2x2).
+	wBytes := make([]byte, 2*4*4*9)
+	for i := 0; i < len(wBytes)/2; i++ {
+		binary.LittleEndian.PutUint16(wBytes[2*i:], fp16.FromFloat64(0.0625))
+	}
+	wPath := filepath.Join(tmp, "w.bin")
+	if err := os.WriteFile(wPath, wBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	specJSON := `{
+		"target": "h17",
+		"inputs": [{"name": "x", "c": 4, "h": 16, "w": 16}],
+		"nodes": [
+			{"id": "c0", "op": "conv3x3", "mode": "dense", "cin": 4, "cout": 4, "stride": 1, "pad": "same", "weights": "w.bin", "inputs": ["x"]},
+			{"id": "r0", "op": "lut", "act": "relu", "inputs": ["c0"]}
+		],
+		"outputs": ["r0"]
+	}`
+	specPath := filepath.Join(tmp, "graph.json")
+	if err := os.WriteFile(specPath, []byte(specJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inT, _ := ref.NewTensor(1, 4, 16, 16)
+	for i := range inT.Data {
+		inT.Data[i] = fp16.FromFloat64(float64((i%7)+1) * 0.25)
+	}
+	fullRS := ref.AlignUp(16*2, 64)
+	inBytes, err := ref.PackSurface(inT, 0, 0, fullRS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPath := filepath.Join(tmp, "x.bin")
+	if err := os.WriteFile(inPath, inBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	copyThrough := func(_ int, inputs [][]byte) []byte {
+		out := make([]byte, len(inputs[0]))
+		copy(out, inputs[0])
+		return out
+	}
+
+	// 1. Single-HWX compile-graph -> emits BOTH root program.hwx/manifest.json AND unified chain.json v2 (kind="dag", 1 stage)
+	singleDir := filepath.Join(tmp, "out_single")
+	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--out-dir", singleDir)
+	for _, f := range []string{"program.hwx", "manifest.json", "chain.json", "generic.bin"} {
+		if _, err := os.Stat(filepath.Join(singleDir, f)); err != nil {
+			t.Fatalf("single-HWX missing expected file %s: %v", f, err)
+		}
+	}
+	trSingle := newCLIChainTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, copyThrough)
+	var stdout, stderr bytes.Buffer
+	rc := runCLI([]string{
+		"run-chain", "--chain", filepath.Join(singleDir, "chain.json"),
+		"--input", inPath, "--json",
+	}, trSingle, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-chain on single-HWX chain.json v2 failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var repSingle ane.ChainReport
+	if err := json.Unmarshal(stdout.Bytes(), &repSingle); err != nil {
+		t.Fatalf("parse single-HWX report: %v\nstdout=%s", err, stdout.String())
+	}
+	if repSingle.Kind != ane.ChainKindDAG || repSingle.Verification != ane.ChainVerificationSemantic || repSingle.StageCount != 1 {
+		t.Fatalf("unexpected single-HWX ChainReport: %+v", repSingle)
+	}
+
+	// 2. Multi-stage --partition 2 compile-graph -> chain.json v2 (kind="dag", 2 stages) -> run-chain
+	partDir := filepath.Join(tmp, "out_part2")
+	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--partition", "2", "--out-dir", partDir)
+	trPart := newCLIChainTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, copyThrough)
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{
+		"run-chain", "--chain", filepath.Join(partDir, "chain.json"),
+		"--input", inPath, "--json",
+	}, trPart, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-chain on --partition 2 chain.json v2 failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var repPart ane.ChainReport
+	if err := json.Unmarshal(stdout.Bytes(), &repPart); err != nil {
+		t.Fatalf("parse partition report: %v\nstdout=%s", err, stdout.String())
+	}
+	if repPart.Kind != ane.ChainKindDAG || repPart.Verification != ane.ChainVerificationSemantic || repPart.StageCount != 2 {
+		t.Fatalf("unexpected partition ChainReport: %+v", repPart)
+	}
+
+	// 3. 2D --spatial-tile 2x2 compile-graph -> chain.json v2 (kind="spatial_tile") -> run-chain (with & without --pipeline) AND run-tiled compat!
+	tileDir := filepath.Join(tmp, "out_tile")
+	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--spatial-tile", "2x2", "--out-dir", tileDir)
+	tileChainPath := filepath.Join(tileDir, "chain.json")
+	if _, err := os.Stat(tileChainPath); err != nil {
+		t.Fatalf("spatial-tile missing chain.json: %v", err)
+	}
+	for _, pipeFlag := range []bool{false, true} {
+		trTile := newCLIChainTransport(map[string]ane.MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+		}, copyThrough)
+		args := []string{"run-chain", "--chain", tileChainPath, "--input", inPath, "--json"}
+		if pipeFlag {
+			args = append(args, "--pipeline")
+		}
+		stdout.Reset()
+		stderr.Reset()
+		rc = runCLI(args, trTile, &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("run-chain on spatial-tile (pipeline=%v) failed rc=%d stderr=%s", pipeFlag, rc, stderr.String())
+		}
+		var repTile ane.ChainReport
+		if err := json.Unmarshal(stdout.Bytes(), &repTile); err != nil {
+			t.Fatalf("parse spatial-tile ChainReport: %v\nstdout=%s", err, stdout.String())
+		}
+		if repTile.Kind != ane.ChainKindSpatialTile || repTile.Verification != ane.ChainVerificationSemantic ||
+			repTile.TileCount != 4 || repTile.Pipeline != pipeFlag {
+			t.Fatalf("unexpected spatial-tile ChainReport (pipeline=%v): %+v", pipeFlag, repTile)
+		}
+	}
+	// Verify backward-compatible run-tiled also accepts unified chain.json v2 spatial_tile!
+	trCompat := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, func(_ int, input []byte) []byte {
+		out := make([]byte, len(input))
+		copy(out, input)
+		return out
+	})
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{"run-tiled", "--manifest", tileChainPath, "--input", inPath, "--json"}, trCompat, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-tiled compat on chain.json v2 spatial_tile failed rc=%d stderr=%s", rc, stderr.String())
+	}
+
+	// 4. End-to-end compile-onnx -> chain.json v2 -> run-chain with mock transport
+	onnxPath := filepath.Join(tmp, "relu.onnx")
+	if err := os.WriteFile(onnxPath, makeMinimalOnnxReluModel(4, 16, 16), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	onnxDir := filepath.Join(tmp, "out_onnx")
+	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", onnxPath, "--out-dir", onnxDir)
+	trOnnx := newCLIChainTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, copyThrough)
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{
+		"run-chain", "--chain", filepath.Join(onnxDir, "chain.json"),
+		"--input", inPath, "--json",
+	}, trOnnx, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-chain on compile-onnx chain.json v2 failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var repOnnx ane.ChainReport
+	if err := json.Unmarshal(stdout.Bytes(), &repOnnx); err != nil {
+		t.Fatalf("parse compile-onnx ChainReport: %v\nstdout=%s", err, stdout.String())
+	}
+	if repOnnx.Kind != ane.ChainKindDAG || repOnnx.Verification != ane.ChainVerificationSemantic || repOnnx.StageCount != 1 {
+		t.Fatalf("unexpected compile-onnx ChainReport: %+v", repOnnx)
 	}
 }

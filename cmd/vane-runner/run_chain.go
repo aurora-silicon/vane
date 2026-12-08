@@ -11,7 +11,8 @@ import (
 func cmdRunChain(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run-chain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	chainPath := fs.String("chain", "", "Path to multi-stage chain manifest JSON")
+	chainPath := fs.String("chain", "", "Path to unified chain manifest JSON (v1 DAG or v2 DAG / spatial_tile)")
+	pipeline := fs.Bool("pipeline", false, "Overlap CPU tile extract/stitch with ANE execution via double-buffered program slots (when kind is spatial_tile and >= 2 tiles)")
 	var inputPaths stringSliceFlag
 	fs.Var(&inputPaths, "input", "Input binary file (repeatable in chain manifest inputs order)")
 	var altInputPaths stringSliceFlag
@@ -39,12 +40,12 @@ func cmdRunChain(args []string, tr ane.Transport, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "error: load chain manifest %q: %v\n", *chainPath, err)
 		return 1
 	}
-	if len(outputOutPaths) > len(manifest.Outputs) {
-		fmt.Fprintf(stderr, "error: provided %d --output-out paths, chain declares %d graph outputs\n", len(outputOutPaths), len(manifest.Outputs))
+	if len(outputOutPaths) > manifest.OutputCount() {
+		fmt.Fprintf(stderr, "error: provided %d --output-out paths, chain declares %d graph outputs\n", len(outputOutPaths), manifest.OutputCount())
 		return 1
 	}
-	if len(expectedPaths) > len(manifest.Outputs) {
-		fmt.Fprintf(stderr, "error: provided %d --expected paths, chain declares %d graph outputs\n", len(expectedPaths), len(manifest.Outputs))
+	if len(expectedPaths) > manifest.OutputCount() {
+		fmt.Fprintf(stderr, "error: provided %d --expected paths, chain declares %d graph outputs\n", len(expectedPaths), manifest.OutputCount())
 		return 1
 	}
 
@@ -69,6 +70,7 @@ func cmdRunChain(args []string, tr ane.Transport, stdout, stderr io.Writer) int 
 		Runs:      common.runs,
 		Warmup:    common.warmup,
 		InPlace:   common.inPlace,
+		Pipeline:  *pipeline,
 		AltInputs: altInputPayloads,
 		Expected:  expectedPayloads,
 		Atol:      common.atol,
@@ -94,8 +96,17 @@ func cmdRunChain(args []string, tr ane.Transport, stdout, stderr io.Writer) int 
 		return 1
 	}
 	if !common.asJSON {
-		fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d mode=%s stages=%d runs=%d",
-			report.Device, report.ABIVersion, report.ChipFamily, report.Mode, report.StageCount, report.Runs)
+		if report.Kind == ane.ChainKindSpatialTile {
+			fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d kind=%s mode=%s border=%s programs=%d tiles=%d runs=%d",
+				report.Device, report.ABIVersion, report.ChipFamily, report.Kind, report.Mode, report.BorderMode,
+				report.ProgramCount, report.TileCount, report.Runs)
+			if report.Pipeline {
+				fmt.Fprintf(stdout, " pipeline=true")
+			}
+		} else {
+			fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d mode=%s stages=%d runs=%d",
+				report.Device, report.ABIVersion, report.ChipFamily, report.Mode, report.StageCount, report.Runs)
+		}
 		if report.Warmup > 0 {
 			fmt.Fprintf(stdout, " warmup=%d", report.Warmup)
 		}

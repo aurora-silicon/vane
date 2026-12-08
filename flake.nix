@@ -61,6 +61,7 @@
         root = ./.;
         fileset = fs.unions [
           ./Vane
+          ./Main.lean
           ./spec-pins.sha256
         ];
       };
@@ -224,6 +225,7 @@
             ${leanGuard}/bin/lean-guard evidence ${tcbSrc}
             ${leanGuard}/bin/lean-guard pins ${tcbSrc}
             ${leanGuard}/bin/lean-guard legacy-ratchet ${tcbSrc}
+            ${leanGuard}/bin/lean-guard cli-gate ${tcbSrc}
             touch $out
           '';
 

@@ -52,6 +52,7 @@ public import Vane.Backend.SpatialTile
 public import Vane.VerifyTile
 public import Vane.VerifyChain
 public import Vane.VerifyTileView
+public import Vane.UnifiedChain
 public import Vane.Graph
 public import Vane.Frontend.SafeTensors
 public import Vane.Frontend.Onnx
@@ -77,4 +78,5 @@ public import Vane.Spec.FrozenVerifyChain
 public import Vane.Spec.FrozenVerifiedOp
 public import Vane.Spec.FrozenVerifyTileView
 public import Vane.Spec.FrozenVerifiedOpWave2
+public import Vane.Spec.FrozenUnifiedChain
 public import Vane.Proofs

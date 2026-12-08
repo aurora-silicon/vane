@@ -1,6 +1,7 @@
 package ane
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -323,9 +324,23 @@ func ValidateTileManifest(m *TileManifest) error {
 	return nil
 }
 
-// ParseTileManifest decodes a strict JSON tile manifest, records baseDir for resolving
-// relative HWX/sections paths, and validates all fields and tile partition invariants.
+// ParseTileManifest decodes either a legacy v1 tile manifest JSON or a unified v2
+// chain.json with kind="spatial_tile", records baseDir for resolving relative HWX/sections
+// paths, and validates all fields and tile partition invariants.
 func ParseTileManifest(data []byte, baseDir string) (*TileManifest, error) {
+	var env struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &env); err == nil && env.Version == ChainManifestVersionV2 {
+		cm, err := ParseChainManifest(data, baseDir)
+		if err != nil {
+			return nil, err
+		}
+		if cm.EffectiveKind() != ChainKindSpatialTile {
+			return nil, fmt.Errorf("tile manifest version 2 requires kind %q, got %q", ChainKindSpatialTile, cm.EffectiveKind())
+		}
+		return cm.AsTileManifest()
+	}
 	var m TileManifest
 	if err := strictUnmarshalJSON(data, &m, "parse tile manifest"); err != nil {
 		return nil, err

@@ -5,6 +5,7 @@
 //	lean-guard evidence [ROOT]        keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
 //	lean-guard pins [ROOT]            keep Vane/Spec/* and pinned IR semantic vocabulary files at spec-pins.sha256
 //	lean-guard legacy-ratchet [ROOT]  lock Vane/Frontend/Lower.lean against unverified ONNX op growth
+//	lean-guard cli-gate [ROOT]        enforce sanctioned sealed disk emission in Vane/Cli/ and Main.lean
 //	lean-guard selftest               run built-in lexer and scanner self-tests
 //
 // The forbidden and tcb checks inspect code only: comments (-- ..., nested /- ... -/) and the
@@ -36,6 +37,7 @@ const usageText = `Source-level guards for the Lean code, run by ` + "`nix flake
   lean-guard evidence [ROOT]        keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
   lean-guard pins [ROOT]            keep Vane/Spec/* and pinned IR semantic vocabulary files at spec-pins.sha256
   lean-guard legacy-ratchet [ROOT]  lock Vane/Frontend/Lower.lean against unverified ONNX op growth
+  lean-guard cli-gate [ROOT]        enforce sanctioned sealed disk emission in Vane/Cli/ and Main.lean
   lean-guard selftest               run built-in lexer and scanner self-tests
 
 The forbidden and tcb commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
@@ -1085,6 +1087,11 @@ func selftestGuards() error {
 	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean") + vocabPins
 	goodRows := header + "| `" + sumOf(model) + "` | core |\n"
 	twoRows := goodRows + "| `" + sumOf(model) + "` | chain |\n"
+	cliGateValidEmit := "module\npublic section\nprivate def writeBundleFiles (dir : System.FilePath) (hwx : ByteArray) : IO Unit := IO.FS.writeBinFile dir hwx\ndef writeVerifiedHwxBundle (dir : System.FilePath) (vh : VerifiedHwx) (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := pure ()\ndef writeVerifiedDemoBundle (dir : System.FilePath) (vd : VerifiedDemoHwx) (manifest : String) : IO Unit := pure ()\ndef writeVerifiedUnifiedChain (dir : System.FilePath) (chain : VerifiedUnifiedChain) : IO (Nat × String) := pure (0, \"[]\")\ndef writeHwxSealedChain (dir : System.FilePath) (chain : HwxSealedChain) : IO (Nat × String) := pure (0, \"[]\")\n"
+	cliGateValidInspect := "module\npublic def cmdSections : IO Unit := IO.FS.writeBinFile (dir / \"generic.bin\") bs\npublic def cmdSimHwx : IO Unit := do\n  IO.eprintln \"error: --hwx <program.hwx> is required\"\n  IO.FS.writeBinFile path out\n"
+	cliGateValidMain := "module\npublic def main : IO UInt32 := pure 0\n"
+	cliGateValidGraph := "module\npublic def cmdCompileGraph : IO UInt32 := pure 0\n"
+
 	cases := []struct {
 		name     string
 		cmd      func(string, io.Writer, io.Writer) int
@@ -1660,6 +1667,38 @@ func selftestGuards() error {
 				"theorem verifiedOnnxOps_nodup : Vane.Spec.S_verifiedOnnxOps_nodup := sorry\n" +
 				"theorem verifiedOnnxOps_unary_binary_disjoint : Vane.Spec.S_verifiedOnnxOps_unary_binary_disjoint := sorry\n",
 		}, 1, "forbidden `namespace Vane` declaration in proofs file"},
+		{"cli-gate passes valid CLI tree", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+			"Vane/Cli/Graph.lean":   cliGateValidGraph,
+		}, 0, "[PASS] cli-gate:"},
+		{"cli-gate rejects IO.FS.writeFile in Vane/Cli/Graph.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+			"Vane/Cli/Graph.lean":   "module\npublic def cmdCompileGraph : IO Unit := IO.FS.writeFile \"chain.json\" \"{}\"\n",
+		}, 1, "forbidden disk write `writeFile`"},
+		{"cli-gate rejects IO.FS.writeBinFile in Main.lean", cmdCliGate, map[string]string{
+			"Main.lean":             "module\npublic def main : IO Unit := IO.FS.writeBinFile \"program.hwx\" ByteArray.empty\n",
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+		}, 1, "forbidden disk write `writeBinFile`"},
+		{"cli-gate rejects .hwx write in Vane/Cli/Inspect.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := IO.FS.writeBinFile (dir / \"program.hwx\") bs\n",
+		}, 1, "forbidden target artifact"},
+		{"cli-gate rejects chain.json in Vane/Cli/Inspect.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit,
+			"Vane/Cli/Inspect.lean": "module\npublic def cmdSections : IO Unit := IO.FS.writeFile (dir / \"chain.json\") \"{}\"\n",
+		}, 1, "forbidden disk write `writeFile`"},
+		{"cli-gate rejects raw ByteArray public writer in Vane/Cli/Emit.lean", cmdCliGate, map[string]string{
+			"Main.lean":             cliGateValidMain,
+			"Vane/Cli/Emit.lean":    cliGateValidEmit + "def writeRawHwx (dir : System.FilePath) (hwx : ByteArray) : IO Unit := pure ()\n",
+			"Vane/Cli/Inspect.lean": cliGateValidInspect,
+		}, 1, "unauthorized public declaration `writeRawHwx` in Vane/Cli/Emit.lean"},
 	}
 	for _, tc := range cases {
 		root, err := os.MkdirTemp("", "lean-guard-selftest-")
@@ -1799,7 +1838,282 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintln(stdout, "[PASS] lean-guard selftest: raw-string fail-closed, interpolation scanning, forbidden tokens, TCB header parsing, spec pins, evidence rows and legacy-ratchet verified")
+	fmt.Fprintln(stdout, "[PASS] lean-guard selftest: raw-string fail-closed, interpolation scanning, forbidden tokens, TCB header parsing, spec pins, evidence rows, legacy-ratchet and cli-gate verified")
+	return 0
+}
+
+var (
+	cliEmitSanctionedPublic = map[string]string{
+		"writeVerifiedHwxBundle":    "VerifiedHwx",
+		"writeVerifiedDemoBundle":   "VerifiedDemoHwx",
+		"writeVerifiedUnifiedChain": "VerifiedUnifiedChain",
+		"writeHwxSealedChain":       "HwxSealedChain",
+	}
+	cliTopDeclRe          = regexp.MustCompile(`^(?:(?:public|private|protected|local|scoped|meta|noncomputable|partial)\s+)*(def|abbrev|opaque)\s+([A-Za-z_][A-Za-z0-9_'?!.]*)`)
+	cliForbiddenWriteToks = []string{"writeBinFile", "writeFile", "withFile"}
+	cliInspectBannedFiles = []string{".hwx", "chain.json", "tile_manifest.json", "manifest.json"}
+	cliInspectWriteLineRe = regexp.MustCompile(`\b(?:IO\.FS\.)?(?:writeBinFile|writeFile)\b`)
+	cliInspectLetBindRe   = regexp.MustCompile(`^\s*let\b`)
+)
+
+func stripCommentsKeepStrings(src, filename string) (string, error) {
+	runes := []rune(src)
+	n := len(runes)
+	out := make([]rune, 0, n)
+	i := 0
+	for i < n {
+		if hasPrefixAt(runes, i, '/', '-') {
+			start := i
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if hasPrefixAt(runes, i, '/', '-') {
+					depth++
+					i += 2
+				} else if hasPrefixAt(runes, i, '-', '/') {
+					depth--
+					i += 2
+				} else {
+					if runes[i] == '\n' {
+						out = append(out, '\n')
+					}
+					i++
+				}
+			}
+			if depth > 0 {
+				return "", fmt.Errorf("%s:%d: unterminated block comment", filename, lineOf(runes, start))
+			}
+			out = append(out, ' ')
+			continue
+		}
+		if hasPrefixAt(runes, i, '-', '-') {
+			for i < n && runes[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if runes[i] == '"' {
+			out = append(out, '"')
+			i++
+			for i < n {
+				c := runes[i]
+				out = append(out, c)
+				if c == '\\' && i+1 < n {
+					i++
+					out = append(out, runes[i])
+					i++
+					continue
+				}
+				i++
+				if c == '"' {
+					break
+				}
+			}
+			continue
+		}
+		out = append(out, runes[i])
+		i++
+	}
+	return string(out), nil
+}
+
+func inspectEmitPublicWriters(stripped, rel string) []string {
+	var errs []string
+	lines := strings.Split(stripped, "\n")
+	seenPublic := map[string]bool{}
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if line == "" || unicode.IsSpace(rune(line[0])) {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "export ") {
+			errs = append(errs, fmt.Sprintf("%s:%d: forbidden `export` directive in Vane/Cli/Emit.lean", rel, i+1))
+			continue
+		}
+		m := cliTopDeclRe.FindStringSubmatch(trimmed)
+		if m == nil {
+			continue
+		}
+		// Check whether `private` modifier appears before `def`/`abbrev`/`opaque`.
+		prefix := trimmed[:strings.Index(trimmed, m[1])]
+		isPrivate := false
+		for _, tok := range strings.Fields(prefix) {
+			if tok == "private" {
+				isPrivate = true
+				break
+			}
+		}
+		if isPrivate {
+			continue
+		}
+		declName := m[2]
+		// Collect full signature up to `:=` (or next top-level col-0 line).
+		var sigBuf strings.Builder
+		sigBuf.WriteString(trimmed)
+		for j := i + 1; j < len(lines); j++ {
+			if strings.Contains(sigBuf.String(), ":=") {
+				break
+			}
+			if lines[j] != "" && !unicode.IsSpace(rune(lines[j][0])) {
+				break
+			}
+			sigBuf.WriteByte(' ')
+			sigBuf.WriteString(strings.TrimSpace(lines[j]))
+		}
+		sig := sigBuf.String()
+		if idx := strings.Index(sig, ":="); idx >= 0 {
+			sig = sig[:idx]
+		}
+
+		reqToken, ok := cliEmitSanctionedPublic[declName]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s:%d: unauthorized public declaration `%s` in Vane/Cli/Emit.lean (only %s may be public)",
+				rel, i+1, declName, "writeVerifiedHwxBundle, writeVerifiedDemoBundle, writeVerifiedUnifiedChain, writeHwxSealedChain"))
+			continue
+		}
+		seenPublic[declName] = true
+		if !containsWord(sig, reqToken) {
+			errs = append(errs, fmt.Sprintf("%s:%d: public writer `%s` must require sealed token `%s`", rel, i+1, declName, reqToken))
+		}
+		// Reject any raw ByteArray parameter (except optional `lutBytes? : Option ByteArray` on writeVerifiedHwxBundle).
+		sigNoLut := sig
+		if declName == "writeVerifiedHwxBundle" {
+			sigNoLut = strings.ReplaceAll(sigNoLut, "lutBytes? : Option ByteArray", "")
+		}
+		if containsWord(sigNoLut, "ByteArray") {
+			errs = append(errs, fmt.Sprintf("%s:%d: public writer `%s` must not accept raw unsealed `ByteArray`", rel, i+1, declName))
+		}
+	}
+
+	var missing []string
+	for name := range cliEmitSanctionedPublic {
+		if !seenPublic[name] {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	for _, name := range missing {
+		errs = append(errs, fmt.Sprintf("%s: missing required sanctioned public writer `%s`", rel, name))
+	}
+	return errs
+}
+
+func cmdCliGate(root string, stdout, stderr io.Writer) int {
+	cliDir := filepath.Join(root, "Vane", "Cli")
+	emitPath := filepath.Join(cliDir, "Emit.lean")
+	mainPath := filepath.Join(root, "Main.lean")
+	if !isRegularFile(emitPath) {
+		fmt.Fprintf(stderr, "[FAIL] cli-gate: missing %s\n", filepath.ToSlash(emitPath))
+		return 1
+	}
+	if !isRegularFile(mainPath) {
+		fmt.Fprintf(stderr, "[FAIL] cli-gate: missing %s\n", filepath.ToSlash(mainPath))
+		return 1
+	}
+
+	var files []string
+	files = append(files, mainPath)
+	err := filepath.WalkDir(cliDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".lean") && isRegularFile(path) {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] cli-gate: walk Vane/Cli: %v\n", err)
+		return 1
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return filepath.ToSlash(files[i]) < filepath.ToSlash(files[j])
+	})
+
+	var errs []string
+	for _, f := range files {
+		relPath, err := filepath.Rel(root, f)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] cli-gate: %v\n", err)
+			return 1
+		}
+		rel := filepath.ToSlash(relPath)
+		src, err := readUTF8File(f, rel)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] cli-gate: %v\n", err)
+			return 1
+		}
+		stripped, err := stripLean(src, rel)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] cli-gate: %v\n", err)
+			return 1
+		}
+		lines := strings.Split(stripped, "\n")
+
+		switch rel {
+		case "Vane/Cli/Emit.lean":
+			errs = append(errs, inspectEmitPublicWriters(stripped, rel)...)
+		case "Vane/Cli/Inspect.lean":
+			// Non-HWX debug extractor: forbid writeFile / withFile / Handle.mk,
+			// and forbid writing .hwx, chain.json, tile_manifest.json, or manifest.json.
+			for i, line := range lines {
+				lineno := i + 1
+				if containsWord(line, "writeFile") {
+					errs = append(errs, fmt.Sprintf("%s:%d: forbidden disk write `writeFile` in Vane/Cli/Inspect.lean", rel, lineno))
+				}
+				if containsWord(line, "withFile") || strings.Contains(line, "Handle.mk") {
+					errs = append(errs, fmt.Sprintf("%s:%d: forbidden low-level file handle write in Vane/Cli/Inspect.lean", rel, lineno))
+				}
+			}
+			noComments, err := stripCommentsKeepStrings(src, rel)
+			if err != nil {
+				fmt.Fprintf(stderr, "[FAIL] cli-gate: %v\n", err)
+				return 1
+			}
+			rawLines := strings.Split(noComments, "\n")
+			for i, rawLine := range rawLines {
+				lineno := i + 1
+				lower := strings.ToLower(rawLine)
+				// Manifest filenames must never appear in Inspect.lean non-comment code.
+				for _, banned := range []string{"chain.json", "tile_manifest.json", "manifest.json"} {
+					if strings.Contains(lower, banned) {
+						errs = append(errs, fmt.Sprintf("%s:%d: forbidden target artifact `%s` in Vane/Cli/Inspect.lean", rel, lineno, banned))
+					}
+				}
+				// On any writeBinFile / writeFile / let binding line, forbid .hwx as well.
+				if cliInspectWriteLineRe.MatchString(rawLine) || cliInspectLetBindRe.MatchString(rawLine) {
+					for _, banned := range cliInspectBannedFiles {
+						if strings.Contains(lower, banned) {
+							errs = append(errs, fmt.Sprintf("%s:%d: forbidden target artifact `%s` in disk-write or path binding in Vane/Cli/Inspect.lean", rel, lineno, banned))
+						}
+					}
+				}
+			}
+		default:
+			// Every other file under Vane/Cli/ and Main.lean must NOT perform direct disk writes.
+			for i, line := range lines {
+				lineno := i + 1
+				for _, tok := range cliForbiddenWriteToks {
+					if containsWord(line, tok) {
+						errs = append(errs, fmt.Sprintf("%s:%d: forbidden disk write `%s` outside Vane/Cli/Emit.lean", rel, lineno, tok))
+					}
+				}
+				if strings.Contains(line, "Handle.mk") {
+					errs = append(errs, fmt.Sprintf("%s:%d: forbidden low-level file handle `Handle.mk` outside Vane/Cli/Emit.lean", rel, lineno))
+				}
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintf(stderr, "[FAIL] cli-gate: %s\n", e)
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "[PASS] cli-gate: %d CLI file(s) verified; all HWX/chain/manifest disk writes gated through sealed Vane/Cli/Emit.lean writers\n", len(files))
 	return 0
 }
 
@@ -1807,7 +2121,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "selftest" {
 		return cmdSelftest(stdout, stderr)
 	}
-	if (len(args) != 1 && len(args) != 2) || (args[0] != "forbidden" && args[0] != "tcb" && args[0] != "evidence" && args[0] != "pins" && args[0] != "legacy-ratchet") {
+	if (len(args) != 1 && len(args) != 2) || (args[0] != "forbidden" && args[0] != "tcb" && args[0] != "evidence" && args[0] != "pins" && args[0] != "legacy-ratchet" && args[0] != "cli-gate") {
 		fmt.Fprint(stderr, usageText)
 		return 2
 	}
@@ -1826,6 +2140,9 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	if args[0] == "legacy-ratchet" {
 		return cmdLegacyRatchet(root, stdout, stderr)
+	}
+	if args[0] == "cli-gate" {
+		return cmdCliGate(root, stdout, stderr)
 	}
 	return cmdTCB(root, stdout, stderr)
 }

@@ -70,7 +70,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "                  [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                  [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
 	fmt.Fprintln(w, "  vane-runner run-chain --chain PATH [--input PATH]... [--alt-input PATH]... [--output-out PATH]...")
-	fmt.Fprintln(w, "                        [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")
+	fmt.Fprintln(w, "                        [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--pipeline] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                        [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
 	fmt.Fprintln(w, "  vane-runner run-tiled --manifest PATH [--input PATH] [--alt-input PATH] [--output-out PATH]")
 	fmt.Fprintln(w, "                        [--expected PATH] [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")

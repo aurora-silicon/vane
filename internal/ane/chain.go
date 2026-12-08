@@ -86,8 +86,22 @@ func parallelCopy(dst, src []byte) {
 	wg.Wait()
 }
 
-// ChainManifestVersion is the only supported chain manifest schema version.
-const ChainManifestVersion = 1
+const (
+	// ChainManifestVersion is the legacy chain manifest v1 schema version (treated as kind "dag").
+	ChainManifestVersion = 1
+	// ChainManifestVersionV2 is the unified single-chain manifest v2 schema version.
+	ChainManifestVersionV2 = 2
+
+	// ChainKindDAG identifies a 1-stage single-HWX or K-stage partitioned DAG chain.
+	ChainKindDAG = "dag"
+	// ChainKindSpatialTile identifies a T-step 2D spatial tile chain.
+	ChainKindSpatialTile = "spatial_tile"
+
+	// ChainVerificationSemantic tags chains that passed full formal semantic translation validation.
+	ChainVerificationSemantic = "semantic"
+	// ChainVerificationHwxOnly tags chains outside the semantic fragment that passed HWX/section sealing.
+	ChainVerificationHwxOnly = "hwx_only"
+)
 
 // ChainInputSpec declares one graph-level input tensor for a multi-stage HWX chain.
 type ChainInputSpec struct {
@@ -120,21 +134,81 @@ type ChainOutputSpec struct {
 	Output int    `json:"output,omitempty"`
 }
 
-// ChainManifest describes a topological DAG of ABI v3 HWX stages.
+// ChainManifest describes either a topological DAG of ABI v3 HWX stages (v1, or v2 with
+// kind="dag") or a 2D spatially tiled execution grid (v2 with kind="spatial_tile").
 type ChainManifest struct {
-	Version int               `json:"version"`
-	Inputs  []ChainInputSpec  `json:"inputs"`
-	Stages  []ChainStageSpec  `json:"stages"`
-	Outputs []ChainOutputSpec `json:"outputs"`
-	BaseDir string            `json:"-"`
+	Version      int               `json:"version"`
+	Kind         string            `json:"kind,omitempty"`
+	Verification string            `json:"verification,omitempty"`
+	Inputs       []ChainInputSpec  `json:"inputs,omitempty"`
+	Stages       []ChainStageSpec  `json:"stages,omitempty"`
+	Outputs      []ChainOutputSpec `json:"outputs,omitempty"`
+	Input        *TileTensorSpec   `json:"input,omitempty"`
+	Output       *TileTensorSpec   `json:"output,omitempty"`
+	BorderMode   string            `json:"border_mode,omitempty"`
+	Programs     []TileProgramSpec `json:"programs,omitempty"`
+	Tiles        []TileSpec        `json:"tiles,omitempty"`
+	BaseDir      string            `json:"-"`
 }
 
-// ChainExecOptions configures multi-stage chain execution and optional reference checking.
+// EffectiveKind returns the normalized chain kind ("dag" for v1 manifests with omitted kind).
+func (m *ChainManifest) EffectiveKind() string {
+	if m == nil {
+		return ""
+	}
+	if m.Version == ChainManifestVersion && m.Kind == "" {
+		return ChainKindDAG
+	}
+	return m.Kind
+}
+
+// OutputCount returns the number of graph-level outputs declared by the chain manifest.
+func (m *ChainManifest) OutputCount() int {
+	if m == nil {
+		return 0
+	}
+	if m.EffectiveKind() == ChainKindSpatialTile {
+		return 1
+	}
+	return len(m.Outputs)
+}
+
+// AsTileManifest converts a spatial_tile ChainManifest into a validated v1 TileManifest view.
+func (m *ChainManifest) AsTileManifest() (*TileManifest, error) {
+	if m == nil {
+		return nil, errors.New("nil ChainManifest")
+	}
+	if m.EffectiveKind() != ChainKindSpatialTile {
+		return nil, fmt.Errorf("chain manifest kind %q is not %q", m.EffectiveKind(), ChainKindSpatialTile)
+	}
+	if m.Input == nil {
+		return nil, errors.New("spatial_tile chain manifest missing input spec")
+	}
+	if m.Output == nil {
+		return nil, errors.New("spatial_tile chain manifest missing output spec")
+	}
+	tm := &TileManifest{
+		Version:    TileManifestVersion,
+		Input:      *m.Input,
+		Output:     *m.Output,
+		BorderMode: m.BorderMode,
+		Programs:   m.Programs,
+		Tiles:      m.Tiles,
+		BaseDir:    m.BaseDir,
+	}
+	if err := ValidateTileManifest(tm); err != nil {
+		return nil, err
+	}
+	return tm, nil
+}
+
+// ChainExecOptions configures unified chain execution and optional reference checking.
 type ChainExecOptions struct {
 	Device    string
 	Runs      int
 	Warmup    int
 	InPlace   bool
+	Pipeline  bool     // Opt-in double-buffered CPU extract/stitch overlapped with ANE execution (used for kind="spatial_tile").
 	AltInputs [][]byte // Optional alternate graph inputs used on odd runs (r%2 == 1) when Runs >= 2.
 	Expected  [][]byte // Optional expected output fp16 binaries, one per graph output.
 	Atol      float64
@@ -167,17 +241,25 @@ type ChainOutputReport struct {
 	Comparison      *ref.ComparisonResult `json:"comparison,omitempty"`
 }
 
-// ChainReport summarizes multi-stage execution, per-stage and end-to-end latencies,
-// repeatability, and optional per-output reference comparison.
+// ChainReport summarizes unified chain execution (DAG or spatial_tile), per-step and
+// end-to-end latencies, repeatability, and optional per-output reference comparison.
 type ChainReport struct {
+	Kind         string              `json:"kind,omitempty"`
+	Verification string              `json:"verification,omitempty"`
 	Device       string              `json:"device"`
 	ABIVersion   uint32              `json:"abi_version"`
 	ChipFamily   uint32              `json:"chip_family"`
 	Mode         string              `json:"mode"`
+	Pipeline     bool                `json:"pipeline,omitempty"`
+	BorderMode   string              `json:"border_mode,omitempty"`
 	Runs         int                 `json:"runs"`
 	Warmup       int                 `json:"warmup"`
 	StageCount   int                 `json:"stage_count"`
+	ProgramCount int                 `json:"program_count,omitempty"`
+	TileCount    int                 `json:"tile_count,omitempty"`
 	StageReports []StageReport       `json:"stages"`
+	Programs     []TileProgramReport `json:"programs,omitempty"`
+	Tiles        []TileReport        `json:"tiles,omitempty"`
 	Outputs      []ChainOutputReport `json:"outputs"`
 	LatenciesMS  []float64           `json:"latencies_ms"`
 	MinMS        float64             `json:"min_ms"`
@@ -206,13 +288,53 @@ type stageManifestJSON struct {
 	Outputs []stageManifestOutputJSON `json:"outputs"`
 }
 
-// ValidateChainManifest enforces schema, uniqueness, bounds, and topological DAG order.
+func hasSpatialTileFields(m *ChainManifest) bool {
+	return m.Input != nil || m.Output != nil || m.BorderMode != "" || len(m.Programs) > 0 || len(m.Tiles) > 0
+}
+
+func hasDAGFields(m *ChainManifest) bool {
+	return len(m.Inputs) > 0 || len(m.Stages) > 0 || len(m.Outputs) > 0
+}
+
+// ValidateChainManifest enforces schema, uniqueness, bounds, non-mixing of dag/spatial_tile
+// fields, and either topological DAG order or exact 2D spatial tile partition coverage.
 func ValidateChainManifest(m *ChainManifest) error {
 	if m == nil {
 		return errors.New("nil ChainManifest")
 	}
-	if m.Version != ChainManifestVersion {
-		return fmt.Errorf("chain manifest version %d unsupported (expected %d)", m.Version, ChainManifestVersion)
+	if m.Verification != "" && m.Verification != ChainVerificationSemantic && m.Verification != ChainVerificationHwxOnly {
+		return fmt.Errorf("chain manifest invalid verification %q (expected %q or %q)", m.Verification, ChainVerificationSemantic, ChainVerificationHwxOnly)
+	}
+
+	var kind string
+	switch m.Version {
+	case ChainManifestVersion:
+		if m.Kind != "" && m.Kind != ChainKindDAG {
+			return fmt.Errorf("chain manifest version %d invalid kind %q (expected omitted or %q)", m.Version, m.Kind, ChainKindDAG)
+		}
+		kind = ChainKindDAG
+	case ChainManifestVersionV2:
+		if m.Kind != ChainKindDAG && m.Kind != ChainKindSpatialTile {
+			return fmt.Errorf("chain manifest version %d invalid kind %q (expected %q or %q)", m.Version, m.Kind, ChainKindDAG, ChainKindSpatialTile)
+		}
+		kind = m.Kind
+	default:
+		return fmt.Errorf("chain manifest version %d unsupported (expected %d or %d)", m.Version, ChainManifestVersion, ChainManifestVersionV2)
+	}
+
+	if kind == ChainKindSpatialTile {
+		if hasDAGFields(m) {
+			return errors.New("chain manifest kind \"spatial_tile\" must not set dag fields (inputs, stages, outputs)")
+		}
+		if m.Verification == ChainVerificationHwxOnly {
+			return errors.New("chain manifest kind \"spatial_tile\" cannot use verification \"hwx_only\"")
+		}
+		_, err := m.AsTileManifest()
+		return err
+	}
+
+	if hasSpatialTileFields(m) {
+		return errors.New("chain manifest kind \"dag\" must not set spatial_tile fields (input, output, border_mode, programs, tiles)")
 	}
 	if len(m.Inputs) == 0 {
 		return errors.New("chain manifest must declare at least 1 input")
@@ -394,6 +516,105 @@ func ExecuteChain(
 	}
 	if err := ValidateChainManifest(manifest); err != nil {
 		return nil, ChainReport{}, err
+	}
+
+	if manifest.EffectiveKind() == ChainKindSpatialTile {
+		if len(inputs) > 1 {
+			return nil, ChainReport{}, fmt.Errorf("provided %d input buffers, spatial_tile chain expects at most 1", len(inputs))
+		}
+		if len(opts.AltInputs) > 1 {
+			return nil, ChainReport{}, fmt.Errorf("provided %d alt-input buffers, spatial_tile chain expects at most 1", len(opts.AltInputs))
+		}
+		if len(opts.Expected) > 1 {
+			return nil, ChainReport{}, fmt.Errorf("provided %d expected outputs, spatial_tile chain declares 1", len(opts.Expected))
+		}
+		var inBuf, altBuf, expBuf []byte
+		if len(inputs) == 1 {
+			inBuf = inputs[0]
+		}
+		if len(opts.AltInputs) == 1 {
+			altBuf = opts.AltInputs[0]
+		}
+		if len(opts.Expected) == 1 {
+			expBuf = opts.Expected[0]
+		}
+		tm, err := manifest.AsTileManifest()
+		if err != nil {
+			return nil, ChainReport{}, err
+		}
+		outBytes, tiledRep, err := ExecuteTiled(tr, tm, inBuf, TiledExecOptions{
+			Device:   opts.Device,
+			Runs:     opts.Runs,
+			Warmup:   opts.Warmup,
+			InPlace:  opts.InPlace,
+			Pipeline: opts.Pipeline,
+			AltInput: altBuf,
+			Expected: expBuf,
+			Atol:     opts.Atol,
+			Rtol:     opts.Rtol,
+			MaxULP:   opts.MaxULP,
+		})
+		if err != nil {
+			return nil, ChainReport{}, err
+		}
+		progByName := make(map[string]TileProgramReport, len(tiledRep.Programs))
+		for _, pr := range tiledRep.Programs {
+			progByName[pr.Name] = pr
+		}
+		stageReports := make([]StageReport, len(tiledRep.Tiles))
+		for ti, tileRep := range tiledRep.Tiles {
+			pr := progByName[tileRep.Program]
+			stageReports[ti] = StageReport{
+				Name:              tileRep.Name,
+				SurfaceCount:      pr.SurfaceCount,
+				SurfaceSizes:      pr.SurfaceSizes,
+				SurfaceDirections: pr.SurfaceDirections,
+				LatenciesMS:       tileRep.LatenciesMS,
+				MinMS:             tileRep.MinMS,
+				MedianMS:          tileRep.MedianMS,
+				P95MS:             tileRep.P95MS,
+				MeanMS:            tileRep.MeanMS,
+			}
+		}
+		outName := manifest.Output.Name
+		if outName == "" {
+			outName = "y"
+		}
+		report := ChainReport{
+			Kind:         ChainKindSpatialTile,
+			Verification: manifest.Verification,
+			Device:       tiledRep.Device,
+			ABIVersion:   tiledRep.ABIVersion,
+			ChipFamily:   tiledRep.ChipFamily,
+			Mode:         tiledRep.Mode,
+			Pipeline:     tiledRep.Pipeline,
+			BorderMode:   tiledRep.BorderMode,
+			Runs:         tiledRep.Runs,
+			Warmup:       tiledRep.Warmup,
+			StageCount:   tiledRep.TileCount,
+			ProgramCount: tiledRep.ProgramCount,
+			TileCount:    tiledRep.TileCount,
+			StageReports: stageReports,
+			Programs:     tiledRep.Programs,
+			Tiles:        tiledRep.Tiles,
+			Outputs: []ChainOutputReport{{
+				Name:            outName,
+				Stage:           ChainKindSpatialTile,
+				OutputIndex:     0,
+				Offset:          0,
+				OutputSize:      tiledRep.OutputSize,
+				OutputSHA256:    tiledRep.OutputSHA256,
+				AltOutputSHA256: tiledRep.AltOutputSHA256,
+				Comparison:      tiledRep.Comparison,
+			}},
+			LatenciesMS: tiledRep.LatenciesMS,
+			MinMS:       tiledRep.MinMS,
+			MedianMS:    tiledRep.MedianMS,
+			P95MS:       tiledRep.P95MS,
+			MeanMS:      tiledRep.MeanMS,
+			Repeatable:  tiledRep.Repeatable,
+		}
+		return [][]byte{outBytes}, report, nil
 	}
 
 	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
@@ -791,6 +1012,8 @@ func ExecuteChain(
 	}
 
 	report := ChainReport{
+		Kind:         ChainKindDAG,
+		Verification: manifest.Verification,
 		Device:       firstCaps.Path,
 		ABIVersion:   firstCaps.ABIVersion,
 		ChipFamily:   firstCaps.ChipFamily,
