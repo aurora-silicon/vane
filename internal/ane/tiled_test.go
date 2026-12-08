@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/aurora-silicon/vane/internal/fp16"
@@ -1489,5 +1492,1143 @@ func TestExecuteTiledLargeMultiChannelWarmupAltAndNoAliasing(t *testing.T) {
 		}); err == nil || !strings.Contains(err.Error(), "non-deterministic alt-input") {
 			t.Fatalf("expected non-deterministic alt-input error, got %v", err)
 		}
+	})
+}
+
+// pipelineStressTransport tracks per-slot fd/mmap lifecycle, maps each unique HWX
+// digest to a logical program index (so double-buffered slots share logical program
+// semantics), and forces H16Exec to read the full input surface, yield/sleep to
+// overlap with CPU extract/stitch goroutines, and write the full output surface.
+type pipelineStressTransport struct {
+	*MockTransport
+	progByHWXHash     map[[32]byte]int
+	fdToLogicalProg   map[int]int
+	nextLogicalProg   int
+	compute           func(logicalProg int, input []byte, execCall int) []byte
+	execDelay         time.Duration
+	openCount         int
+	openSucceeded     int
+	closeCount        int
+	loadCount         int
+	mmapCount         int
+	munmapCount       int
+	execCount         int
+	maxConcurrentFDs  int
+	activeMmaps       map[uintptr]int
+	closedBeforeUnmap int
+	execFDs           []int
+	openFailAt        int
+	loadFailAt        int
+	mmapFailAt        int
+	execFailAt        int
+	execPanicAt       int
+	failAfterFirstFD  bool
+	onMunmap          func()
+	onClose           func()
+}
+
+func newPipelineStressTransport(
+	devices map[string]MockDeviceSpec,
+	delay time.Duration,
+	compute func(logicalProg int, input []byte, execCall int) []byte,
+) *pipelineStressTransport {
+	return &pipelineStressTransport{
+		MockTransport:   NewMockTransport(devices, nil),
+		progByHWXHash:   map[[32]byte]int{},
+		fdToLogicalProg: map[int]int{},
+		compute:         compute,
+		execDelay:       delay,
+		activeMmaps:     map[uintptr]int{},
+	}
+}
+
+func (pt *pipelineStressTransport) Open(path string) (int, error) {
+	pt.openCount++
+	if pt.openFailAt > 0 && pt.openCount == pt.openFailAt {
+		return -1, syscall.EMFILE
+	}
+	if pt.failAfterFirstFD && pt.openCount >= 2 {
+		return -1, syscall.ENOENT
+	}
+	fd, err := pt.MockTransport.Open(path)
+	if err == nil {
+		pt.openSucceeded++
+		if len(pt.MockTransport.openFDs) > pt.maxConcurrentFDs {
+			pt.maxConcurrentFDs = len(pt.MockTransport.openFDs)
+		}
+	}
+	return fd, err
+}
+
+func (pt *pipelineStressTransport) Close(fd int) error {
+	if pt.onClose != nil {
+		pt.onClose()
+	}
+	for _, mappedFD := range pt.activeMmaps {
+		if mappedFD == fd {
+			pt.closedBeforeUnmap++
+		}
+	}
+	pt.closeCount++
+	return pt.MockTransport.Close(fd)
+}
+
+func (pt *pipelineStressTransport) H16Load(fd int, hwx []byte, sections [4]struct {
+	Kind uint32
+	Data []byte
+}) (H16LoadArgs, error) {
+	pt.loadCount++
+	if pt.loadFailAt > 0 && pt.loadCount == pt.loadFailAt {
+		return H16LoadArgs{}, syscall.ENOMEM
+	}
+	args, err := pt.MockTransport.H16Load(fd, hwx, sections)
+	if err == nil {
+		h := sha256.Sum256(hwx)
+		logicalIdx, exists := pt.progByHWXHash[h]
+		if !exists {
+			logicalIdx = pt.nextLogicalProg
+			pt.progByHWXHash[h] = logicalIdx
+			pt.nextLogicalProg++
+		}
+		pt.fdToLogicalProg[fd] = logicalIdx
+	}
+	return args, err
+}
+
+func (pt *pipelineStressTransport) Mmap(fd int, offset int64, length int, prot int, flags int) ([]byte, error) {
+	pt.mmapCount++
+	if pt.mmapFailAt > 0 && pt.mmapCount == pt.mmapFailAt {
+		return nil, syscall.ENOMEM
+	}
+	b, err := pt.MockTransport.Mmap(fd, offset, length, prot, flags)
+	if err == nil && len(b) > 0 {
+		pt.activeMmaps[uintptr(unsafe.Pointer(&b[0]))] = fd
+	}
+	return b, err
+}
+
+func (pt *pipelineStressTransport) Munmap(b []byte) error {
+	if pt.onMunmap != nil {
+		pt.onMunmap()
+	}
+	pt.munmapCount++
+	if len(b) > 0 {
+		delete(pt.activeMmaps, uintptr(unsafe.Pointer(&b[0])))
+	}
+	return pt.MockTransport.Munmap(b)
+}
+
+func (pt *pipelineStressTransport) H16Exec(fd int, bufs [][]byte, surfaceCount int, inPlace bool) error {
+	pt.execCount++
+	call := pt.execCount
+	pt.execFDs = append(pt.execFDs, fd)
+	if pt.execDelay > 0 {
+		runtime.Gosched()
+		time.Sleep(pt.execDelay)
+	} else {
+		runtime.Gosched()
+	}
+	if pt.execPanicAt > 0 && call == pt.execPanicAt {
+		panic("injected H16Exec panic")
+	}
+	if pt.execFailAt > 0 && call == pt.execFailAt {
+		return syscall.EIO
+	}
+	logicalProg, ok := pt.fdToLogicalProg[fd]
+	if !ok {
+		return syscall.EINVAL
+	}
+	pt.MockTransport.ComputeFn = func(inputs [][]byte, outSz int) []byte {
+		// Read every byte of input surface to maximize -race coverage against CPU extract.
+		var checksum byte
+		for _, b := range inputs[0] {
+			checksum ^= b
+		}
+		_ = checksum
+		if pt.execDelay > 0 {
+			runtime.Gosched()
+		}
+		if pt.compute != nil {
+			return pt.compute(logicalProg, inputs[0], call)
+		}
+		out := make([]byte, outSz)
+		copy(out, inputs[0])
+		return out
+	}
+	return pt.MockTransport.H16Exec(fd, bufs, surfaceCount, inPlace)
+}
+
+func assertNoConsecutiveSameFDPerRun(t *testing.T, execFDs []int, tilesPerRun, totalRuns int) {
+	t.Helper()
+	if len(execFDs) != tilesPerRun*totalRuns {
+		t.Fatalf("execFDs len=%d, want %d", len(execFDs), tilesPerRun*totalRuns)
+	}
+	for r := 0; r < totalRuns; r++ {
+		base := r * tilesPerRun
+		for ti := 1; ti < tilesPerRun; ti++ {
+			if execFDs[base+ti] == execFDs[base+ti-1] {
+				t.Fatalf("run %d tile %d reused fd %d from tile %d", r, ti, execFDs[base+ti], ti-1)
+			}
+		}
+	}
+}
+
+func TestExecuteTiledPipelineSingleTileFallback(t *testing.T) {
+	dir := t.TempDir()
+	const C, H, W = 2, 8, 8
+	_, _, surfBytes, _ := checkedSurfaceLayout(C, H, W, 0)
+	writeStageFile(t, dir, "single.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(surfBytes)},
+		{dir: 2, size: uint64(surfBytes)},
+	}))
+
+	manifest := &TileManifest{
+		Version: 1,
+		Input:   TileTensorSpec{Name: "x", C: C, H: H, W: W},
+		Output:  TileTensorSpec{Name: "y", C: C, H: H, W: W},
+		Programs: []TileProgramSpec{
+			{Name: "full", HWX: "single.hwx", InH: H, InW: W, OutH: H, OutW: W},
+		},
+		Tiles: []TileSpec{
+			{Name: "only", Program: "full", InY0: 0, InX0: 0, OutY0: 0, OutX0: 0, OutH: H, OutW: W},
+		},
+		BaseDir: dir,
+	}
+
+	fullIn := packTestTensor(t, C, H, W, 0, func(c, y, x int) uint16 {
+		return fp16.FromFloat64(float64(c*10+y+x+1) * 0.25)
+	})
+	compute := func(_ int, inBuf []byte, _ int) []byte {
+		return evalBox3x3Surface(inBuf, C, H, W, TileBorderZero)
+	}
+
+	for _, inPlace := range []bool{false, true} {
+		modeName := "copy"
+		if inPlace {
+			modeName = "in-place"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			trSeq := newPipelineStressTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, 0, compute)
+			outSeq, repSeq, err := ExecuteTiled(trSeq, manifest, fullIn, TiledExecOptions{
+				Runs:     2,
+				InPlace:  inPlace,
+				Pipeline: false,
+			})
+			if err != nil {
+				t.Fatalf("sequential ExecuteTiled: %v", err)
+			}
+
+			trPipe := newPipelineStressTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, 0, compute)
+			outPipe, repPipe, err := ExecuteTiled(trPipe, manifest, fullIn, TiledExecOptions{
+				Runs:     2,
+				InPlace:  inPlace,
+				Pipeline: true,
+			})
+			if err != nil {
+				t.Fatalf("pipelined 1-tile ExecuteTiled: %v", err)
+			}
+			if !bytes.Equal(outPipe, outSeq) {
+				t.Fatalf("1-tile output mismatch between Pipeline=true and Pipeline=false")
+			}
+			// 1-tile fallback must be 100% identical to non-pipelined: 1 fd, 1 load, Pipeline=false.
+			if trPipe.loadCount != 1 || trPipe.maxConcurrentFDs != 1 || trPipe.openCount != trPipe.closeCount ||
+				len(trPipe.MockTransport.openFDs) != 0 || trPipe.closedBeforeUnmap != 0 {
+				t.Fatalf("1-tile fallback allocated extra resources: load=%d maxFD=%d opens=%d closes=%d active=%d",
+					trPipe.loadCount, trPipe.maxConcurrentFDs, trPipe.openCount, trPipe.closeCount, len(trPipe.MockTransport.openFDs))
+			}
+			if inPlace && (trPipe.mmapCount != 2 || trPipe.munmapCount != 2 || len(trPipe.activeMmaps) != 0) {
+				t.Fatalf("1-tile fallback mmap mismatch: mmap=%d munmap=%d active=%d",
+					trPipe.mmapCount, trPipe.munmapCount, len(trPipe.activeMmaps))
+			}
+			if repPipe.Pipeline || repSeq.Pipeline {
+				t.Fatalf("expected Pipeline=false for 1-tile fallback: pipe=%v seq=%v", repPipe.Pipeline, repSeq.Pipeline)
+			}
+			rawJSON, err := json.Marshal(repPipe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawJSON), `"pipeline"`) {
+				t.Fatalf("expected omitted pipeline field in 1-tile JSON, got: %s", string(rawJSON))
+			}
+		})
+	}
+}
+
+func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
+	// 1. 1-program 4-tile (2x2) with halo, alt-input, copy & in-place
+	t.Run("1prog_4tile_2x2", func(t *testing.T) {
+		dir := t.TempDir()
+		const C, fullH, fullW = 2, 12, 12
+		const tileH, tileW = 8, 8
+		_, _, tileBytes, _ := checkedSurfaceLayout(C, tileH, tileW, 0)
+		writeStageFile(t, dir, "tile.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(tileBytes)},
+			{dir: 2, size: uint64(tileBytes)},
+		}))
+
+		manifest := &TileManifest{
+			Version:    1,
+			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode: TileBorderEdge,
+			Programs: []TileProgramSpec{
+				{Name: "box3x3", HWX: "tile.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
+			},
+			Tiles: []TileSpec{
+				{Name: "tl", Program: "box3x3", InY0: -1, InX0: -1, CropY: 1, CropX: 1, OutY0: 0, OutX0: 0, OutH: 6, OutW: 6},
+				{Name: "tr", Program: "box3x3", InY0: -1, InX0: 5, CropY: 1, CropX: 1, OutY0: 0, OutX0: 6, OutH: 6, OutW: 6},
+				{Name: "bl", Program: "box3x3", InY0: 5, InX0: -1, CropY: 1, CropX: 1, OutY0: 6, OutX0: 0, OutH: 6, OutW: 6},
+				{Name: "br", Program: "box3x3", InY0: 5, InX0: 5, CropY: 1, CropX: 1, OutY0: 6, OutX0: 6, OutH: 6, OutW: 6},
+			},
+			BaseDir: dir,
+		}
+
+		inA := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64((c+1)*3+y*2+x) * 0.25)
+		})
+		inB := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64((c+1)*5+y+x*3) * 0.25)
+		})
+		wantA := evalBox3x3Surface(inA, C, fullH, fullW, TileBorderEdge)
+		wantB := evalBox3x3Surface(inB, C, fullH, fullW, TileBorderEdge)
+		wantBSHA := sha256.Sum256(wantB)
+		compute := func(_ int, inBuf []byte, _ int) []byte {
+			return evalBox3x3Surface(inBuf, C, tileH, tileW, TileBorderZero)
+		}
+
+		zeroULP := 0
+		for _, inPlace := range []bool{false, true} {
+			modeName := "copy"
+			if inPlace {
+				modeName = "in-place"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+					"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+				}, 150*time.Microsecond, compute)
+
+				warmup, runs := 1, 4
+				out, rep, err := ExecuteTiled(tr, manifest, inA, TiledExecOptions{
+					Warmup:   warmup,
+					Runs:     runs,
+					InPlace:  inPlace,
+					Pipeline: true,
+					AltInput: inB,
+					Expected: wantA,
+					Atol:     0,
+					Rtol:     0,
+					MaxULP:   &zeroULP,
+				})
+				if err != nil {
+					t.Fatalf("ExecuteTiled pipelined (%s): %v", modeName, err)
+				}
+				if !bytes.Equal(out, wantA) {
+					t.Fatalf("pipelined output mismatch (%s)", modeName)
+				}
+				assertPaddingZeroed(t, out, C, fullH, fullW, 0)
+				if !rep.Pipeline || rep.ProgramCount != 1 || rep.TileCount != 4 || !rep.Repeatable ||
+					rep.Comparison == nil || !rep.Comparison.Passed ||
+					rep.AltOutputSHA256 != hex.EncodeToString(wantBSHA[:]) {
+					t.Fatalf("unexpected pipelined report (%s): %+v", modeName, rep)
+				}
+				rawJSON, err := json.Marshal(rep)
+				if err != nil || !strings.Contains(string(rawJSON), `"pipeline":true`) {
+					t.Fatalf("expected \"pipeline\":true in JSON, got %s (err=%v)", string(rawJSON), err)
+				}
+				// 1 shared program used by 4 tiles -> 2 double-buffered slots.
+				if tr.loadCount != 2 || tr.maxConcurrentFDs != 2 || len(tr.MockTransport.openFDs) != 0 ||
+					tr.openCount != tr.closeCount || tr.closedBeforeUnmap != 0 {
+					t.Fatalf("fd lifecycle violation (%s): load=%d maxFD=%d open=%d close=%d active=%d closedBeforeUnmap=%d",
+						modeName, tr.loadCount, tr.maxConcurrentFDs, tr.openCount, tr.closeCount, len(tr.MockTransport.openFDs), tr.closedBeforeUnmap)
+				}
+				assertNoConsecutiveSameFDPerRun(t, tr.execFDs, 4, warmup+runs)
+				if inPlace {
+					if tr.mmapCount != 4 || tr.munmapCount != 4 || len(tr.activeMmaps) != 0 {
+						t.Fatalf("mmap lifecycle violation: mmap=%d munmap=%d active=%d",
+							tr.mmapCount, tr.munmapCount, len(tr.activeMmaps))
+					}
+				} else {
+					wantExecs := 4 * (warmup + runs)
+					if len(tr.ObservedOutputPoisonOK) != wantExecs {
+						t.Fatalf("poison checks=%d, want %d", len(tr.ObservedOutputPoisonOK), wantExecs)
+					}
+					for i, ok := range tr.ObservedOutputPoisonOK {
+						if !ok {
+							t.Fatalf("exec %d missed 0xff output poison", i)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	// 2. 1-program 9-tile (3x3, odd tile count so slot(ti-1) == slot(ti+1) on every interior tile)
+	t.Run("1prog_9tile_3x3", func(t *testing.T) {
+		dir := t.TempDir()
+		const C, fullH, fullW = 2, 12, 12
+		const tileH, tileW = 6, 6
+		_, _, tileBytes, _ := checkedSurfaceLayout(C, tileH, tileW, 0)
+		writeStageFile(t, dir, "tile3x3.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(tileBytes)},
+			{dir: 2, size: uint64(tileBytes)},
+		}))
+
+		tiles := make([]TileSpec, 0, 9)
+		for gy := 0; gy < 3; gy++ {
+			for gx := 0; gx < 3; gx++ {
+				tiles = append(tiles, TileSpec{
+					Name:    fmt.Sprintf("r%dc%d", gy, gx),
+					Program: "box3x3",
+					InY0:    gy*4 - 1,
+					InX0:    gx*4 - 1,
+					CropY:   1,
+					CropX:   1,
+					OutY0:   gy * 4,
+					OutX0:   gx * 4,
+					OutH:    4,
+					OutW:    4,
+				})
+			}
+		}
+		manifest := &TileManifest{
+			Version:    1,
+			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode: TileBorderZero,
+			Programs: []TileProgramSpec{
+				{Name: "box3x3", HWX: "tile3x3.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
+			},
+			Tiles:   tiles,
+			BaseDir: dir,
+		}
+
+		inA := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64(c*20+y*3+x+1) * 0.125)
+		})
+		inB := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64(c*11+y*2+x*2+3) * 0.125)
+		})
+		wantA := evalBox3x3Surface(inA, C, fullH, fullW, TileBorderZero)
+		compute := func(_ int, inBuf []byte, _ int) []byte {
+			return evalBox3x3Surface(inBuf, C, tileH, tileW, TileBorderZero)
+		}
+
+		for _, inPlace := range []bool{false, true} {
+			modeName := "copy"
+			if inPlace {
+				modeName = "in-place"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+					"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+				}, 100*time.Microsecond, compute)
+
+				warmup, runs := 1, 4
+				out, rep, err := ExecuteTiled(tr, manifest, inA, TiledExecOptions{
+					Warmup:   warmup,
+					Runs:     runs,
+					InPlace:  inPlace,
+					Pipeline: true,
+					AltInput: inB,
+				})
+				if err != nil {
+					t.Fatalf("ExecuteTiled 9-tile (%s): %v", modeName, err)
+				}
+				if !bytes.Equal(out, wantA) {
+					t.Fatalf("9-tile pipelined output mismatch (%s)", modeName)
+				}
+				if tr.loadCount != 2 || tr.maxConcurrentFDs != 2 || rep.ProgramCount != 1 || rep.TileCount != 9 || !rep.Pipeline {
+					t.Fatalf("unexpected 9-tile stats (%s): load=%d maxFD=%d rep=%+v", modeName, tr.loadCount, tr.maxConcurrentFDs, rep)
+				}
+				assertNoConsecutiveSameFDPerRun(t, tr.execFDs, 9, warmup+runs)
+				if !inPlace {
+					for i, ok := range tr.ObservedOutputPoisonOK {
+						if !ok {
+							t.Fatalf("9-tile exec %d missed 0xff poison", i)
+						}
+					}
+				}
+				if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+					t.Fatalf("resource leak (%s): fds=%d mmaps=%d closedBeforeUnmap=%d",
+						modeName, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+				}
+			})
+		}
+	})
+
+	// 3. Multi-program 3x3 non-adjacent schedule: [p0, p1, p0, p2, p3, p2, p0, p1, p0]
+	//    No two adjacent tiles share a program, so pipelining allocates ONLY 4 slots (zero extra fds!).
+	t.Run("multi_prog_3x3", func(t *testing.T) {
+		dir := t.TempDir()
+		const C, fullH, fullW = 2, 12, 12
+		// Distinct tile geometries so each program has a unique HWX digest and distinct surface size:
+		// corner:  5x5 (out 4x4) -- used 4 times non-adjacently -> 1 slot
+		// edge_tb: 5x6 (out 4x4) -- reversed surface order (dir 2 then dir 1), used 2 times non-adjacently -> 1 slot
+		// edge_lr: 6x5 (out 4x4) -- used 2 times non-adjacently -> 1 slot
+		// center:  6x6 (out 4x4) -- used 1 time -> 1 slot
+		_, _, cornerBytes, _ := checkedSurfaceLayout(C, 5, 5, 0)
+		_, _, edgeTBBytes, _ := checkedSurfaceLayout(C, 5, 6, 0)
+		_, _, edgeLRBytes, _ := checkedSurfaceLayout(C, 6, 5, 0)
+		_, _, centerBytes, _ := checkedSurfaceLayout(C, 6, 6, 0)
+
+		writeStageFile(t, dir, "corner.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(cornerBytes)},
+			{dir: 2, size: uint64(cornerBytes)},
+		}))
+		writeStageFile(t, dir, "edge_tb.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 2, size: uint64(edgeTBBytes)},
+			{dir: 1, size: uint64(edgeTBBytes)},
+		}))
+		writeStageFile(t, dir, "edge_lr.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(edgeLRBytes)},
+			{dir: 2, size: uint64(edgeLRBytes)},
+		}))
+		writeStageFile(t, dir, "center.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(centerBytes)},
+			{dir: 2, size: uint64(centerBytes)},
+		}))
+
+		manifest := &TileManifest{
+			Version:    1,
+			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode: TileBorderEdge,
+			Programs: []TileProgramSpec{
+				{Name: "corner", HWX: "corner.hwx", InH: 5, InW: 5, OutH: 5, OutW: 5},
+				{Name: "edge_tb", HWX: "edge_tb.hwx", InH: 5, InW: 6, OutH: 5, OutW: 6},
+				{Name: "edge_lr", HWX: "edge_lr.hwx", InH: 6, InW: 5, OutH: 6, OutW: 5},
+				{Name: "center", HWX: "center.hwx", InH: 6, InW: 6, OutH: 6, OutW: 6},
+			},
+			Tiles: []TileSpec{
+				{Name: "tl", Program: "corner", InY0: 0, InX0: 0, CropY: 0, CropX: 0, OutY0: 0, OutX0: 0, OutH: 4, OutW: 4},
+				{Name: "tm", Program: "edge_tb", InY0: 0, InX0: 3, CropY: 0, CropX: 1, OutY0: 0, OutX0: 4, OutH: 4, OutW: 4},
+				{Name: "tr", Program: "corner", InY0: 0, InX0: 7, CropY: 0, CropX: 1, OutY0: 0, OutX0: 8, OutH: 4, OutW: 4},
+				{Name: "ml", Program: "edge_lr", InY0: 3, InX0: 0, CropY: 1, CropX: 0, OutY0: 4, OutX0: 0, OutH: 4, OutW: 4},
+				{Name: "mm", Program: "center", InY0: 3, InX0: 3, CropY: 1, CropX: 1, OutY0: 4, OutX0: 4, OutH: 4, OutW: 4},
+				{Name: "mr", Program: "edge_lr", InY0: 3, InX0: 7, CropY: 1, CropX: 1, OutY0: 4, OutX0: 8, OutH: 4, OutW: 4},
+				{Name: "bl", Program: "corner", InY0: 7, InX0: 0, CropY: 1, CropX: 0, OutY0: 8, OutX0: 0, OutH: 4, OutW: 4},
+				{Name: "bm", Program: "edge_tb", InY0: 7, InX0: 3, CropY: 1, CropX: 1, OutY0: 8, OutX0: 4, OutH: 4, OutW: 4},
+				{Name: "br", Program: "corner", InY0: 7, InX0: 7, CropY: 1, CropX: 1, OutY0: 8, OutX0: 8, OutH: 4, OutW: 4},
+			},
+			BaseDir: dir,
+		}
+
+		inA := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64(c*15+y*2+x+1) * 0.25)
+		})
+		inB := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64(c*7+y*3+x+2) * 0.25)
+		})
+		// Each logical program applies a distinct bias so misrouted slots are caught immediately.
+		compute := func(logicalProg int, inBuf []byte, _ int) []byte {
+			vals, _ := fp16.DecodeLE(inBuf)
+			out := make([]uint16, len(vals))
+			bias := float64(logicalProg + 1)
+			for i, u := range vals {
+				out[i] = fp16.FromFloat64(fp16.ToFloat64(u) + bias)
+			}
+			return fp16.EncodeLE(out)
+		}
+
+		trRef := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, compute)
+		wantOut, wantRep, err := ExecuteTiled(trRef, manifest, inA, TiledExecOptions{
+			Warmup:   1,
+			Runs:     3,
+			AltInput: inB,
+			Pipeline: false,
+		})
+		if err != nil {
+			t.Fatalf("reference sequential ExecuteTiled: %v", err)
+		}
+		if trRef.loadCount != 4 || trRef.maxConcurrentFDs != 4 {
+			t.Fatalf("sequential multi-prog counts: load=%d maxFD=%d", trRef.loadCount, trRef.maxConcurrentFDs)
+		}
+
+		for _, inPlace := range []bool{false, true} {
+			modeName := "copy"
+			if inPlace {
+				modeName = "in-place"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+					"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+				}, 100*time.Microsecond, compute)
+
+				out, rep, err := ExecuteTiled(tr, manifest, inA, TiledExecOptions{
+					Warmup:   1,
+					Runs:     3,
+					InPlace:  inPlace,
+					Pipeline: true,
+					AltInput: inB,
+				})
+				if err != nil {
+					t.Fatalf("pipelined multi-prog (%s): %v", modeName, err)
+				}
+				if !bytes.Equal(out, wantOut) {
+					t.Fatalf("pipelined multi-prog output mismatch (%s)", modeName)
+				}
+				if rep.OutputSHA256 != wantRep.OutputSHA256 || rep.AltOutputSHA256 != wantRep.AltOutputSHA256 {
+					t.Fatalf("SHA mismatch (%s): got (%s, %s), want (%s, %s)",
+						modeName, rep.OutputSHA256, rep.AltOutputSHA256, wantRep.OutputSHA256, wantRep.AltOutputSHA256)
+				}
+				// No adjacent tiles share a program -> ONLY 4 slots (zero extra fds) while fully pipelining!
+				if tr.loadCount != 4 || tr.maxConcurrentFDs != 4 || rep.ProgramCount != 4 || len(rep.Programs) != 4 || !rep.Pipeline {
+					t.Fatalf("unexpected multi-prog slot/report counts (%s): load=%d maxFD=%d progCount=%d progs=%d pipe=%v",
+						modeName, tr.loadCount, tr.maxConcurrentFDs, rep.ProgramCount, len(rep.Programs), rep.Pipeline)
+				}
+				assertNoConsecutiveSameFDPerRun(t, tr.execFDs, 9, 4)
+				if inPlace {
+					if tr.mmapCount != 8 || tr.munmapCount != 8 || len(tr.activeMmaps) != 0 {
+						t.Fatalf("multi-prog mmap mismatch: mmap=%d munmap=%d active=%d",
+							tr.mmapCount, tr.munmapCount, len(tr.activeMmaps))
+					}
+				} else {
+					for i, ok := range tr.ObservedOutputPoisonOK {
+						if !ok {
+							t.Fatalf("multi-prog exec %d missed 0xff poison", i)
+						}
+					}
+				}
+				if len(tr.MockTransport.openFDs) != 0 || tr.closedBeforeUnmap != 0 {
+					t.Fatalf("multi-prog cleanup violation (%s): openFDs=%d closedBeforeUnmap=%d",
+						modeName, len(tr.MockTransport.openFDs), tr.closedBeforeUnmap)
+				}
+			})
+		}
+	})
+
+	// 4. Mixed schedule [p0, p0, p1, p2, p1]:
+	//    p0 has adjacent uses -> 2 slots; p1 has non-adjacent repeated uses -> 1 slot; p2 single use -> 1 slot.
+	//    Total = 4 slots (not 5!).
+	t.Run("mixed_adjacent_and_nonadjacent_5tile", func(t *testing.T) {
+		dir := t.TempDir()
+		const C, fullH, fullW = 2, 4, 20
+		_, _, p0Bytes, _ := checkedSurfaceLayout(C, 4, 6, 0)
+		_, _, p1Bytes, _ := checkedSurfaceLayout(C, 4, 7, 0)
+		_, _, p2Bytes, _ := checkedSurfaceLayout(C, 4, 8, 0)
+
+		writeStageFile(t, dir, "p0.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(p0Bytes)},
+			{dir: 2, size: uint64(p0Bytes)},
+		}))
+		writeStageFile(t, dir, "p1.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 2, size: uint64(p1Bytes)},
+			{dir: 1, size: uint64(p1Bytes)},
+		}))
+		writeStageFile(t, dir, "p2.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(p2Bytes)},
+			{dir: 2, size: uint64(p2Bytes)},
+		}))
+
+		manifest := &TileManifest{
+			Version:    1,
+			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode: TileBorderEdge,
+			Programs: []TileProgramSpec{
+				{Name: "p0", HWX: "p0.hwx", InH: 4, InW: 6, OutH: 4, OutW: 6},
+				{Name: "p1", HWX: "p1.hwx", InH: 4, InW: 7, OutH: 4, OutW: 7},
+				{Name: "p2", HWX: "p2.hwx", InH: 4, InW: 8, OutH: 4, OutW: 8},
+			},
+			Tiles: []TileSpec{
+				{Name: "t0", Program: "p0", InY0: 0, InX0: -1, CropY: 0, CropX: 1, OutY0: 0, OutX0: 0, OutH: 4, OutW: 4},
+				{Name: "t1", Program: "p0", InY0: 0, InX0: 3, CropY: 0, CropX: 1, OutY0: 0, OutX0: 4, OutH: 4, OutW: 4},
+				{Name: "t2", Program: "p1", InY0: 0, InX0: 7, CropY: 0, CropX: 1, OutY0: 0, OutX0: 8, OutH: 4, OutW: 4},
+				{Name: "t3", Program: "p2", InY0: 0, InX0: 10, CropY: 0, CropX: 2, OutY0: 0, OutX0: 12, OutH: 4, OutW: 4},
+				{Name: "t4", Program: "p1", InY0: 0, InX0: 15, CropY: 0, CropX: 1, OutY0: 0, OutX0: 16, OutH: 4, OutW: 4},
+			},
+			BaseDir: dir,
+		}
+
+		inA := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64(c*23+y*5+x+1) * 0.25)
+		})
+		inB := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
+			return fp16.FromFloat64(float64(c*13+y*3+x+2) * 0.25)
+		})
+		compute := func(logicalProg int, inBuf []byte, _ int) []byte {
+			vals, _ := fp16.DecodeLE(inBuf)
+			out := make([]uint16, len(vals))
+			bias := float64((logicalProg + 1) * 2)
+			for i, u := range vals {
+				out[i] = fp16.FromFloat64(fp16.ToFloat64(u) + bias)
+			}
+			return fp16.EncodeLE(out)
+		}
+
+		trRef := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, compute)
+		wantOut, wantRep, err := ExecuteTiled(trRef, manifest, inA, TiledExecOptions{
+			Warmup:   1,
+			Runs:     4,
+			AltInput: inB,
+			Pipeline: false,
+		})
+		if err != nil {
+			t.Fatalf("mixed sequential ExecuteTiled: %v", err)
+		}
+
+		for _, inPlace := range []bool{false, true} {
+			modeName := "copy"
+			if inPlace {
+				modeName = "in-place"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+					"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+				}, 100*time.Microsecond, compute)
+
+				out, rep, err := ExecuteTiled(tr, manifest, inA, TiledExecOptions{
+					Warmup:   1,
+					Runs:     4,
+					InPlace:  inPlace,
+					Pipeline: true,
+					AltInput: inB,
+				})
+				if err != nil {
+					t.Fatalf("mixed pipelined (%s): %v", modeName, err)
+				}
+				if !bytes.Equal(out, wantOut) || rep.OutputSHA256 != wantRep.OutputSHA256 || rep.AltOutputSHA256 != wantRep.AltOutputSHA256 {
+					t.Fatalf("mixed pipelined output/SHA mismatch (%s)", modeName)
+				}
+				// p0 (adjacent) = 2 slots, p1 (non-adjacent repeat) = 1 slot, p2 (single) = 1 slot => 4 slots total!
+				if tr.loadCount != 4 || tr.maxConcurrentFDs != 4 || rep.ProgramCount != 3 || rep.TileCount != 5 || !rep.Pipeline {
+					t.Fatalf("mixed slot/report mismatch (%s): load=%d maxFD=%d progCount=%d tileCount=%d pipe=%v",
+						modeName, tr.loadCount, tr.maxConcurrentFDs, rep.ProgramCount, rep.TileCount, rep.Pipeline)
+				}
+				assertNoConsecutiveSameFDPerRun(t, tr.execFDs, 5, 5)
+				if inPlace {
+					if tr.mmapCount != 8 || tr.munmapCount != 8 || len(tr.activeMmaps) != 0 {
+						t.Fatalf("mixed mmap mismatch: mmap=%d munmap=%d active=%d",
+							tr.mmapCount, tr.munmapCount, len(tr.activeMmaps))
+					}
+				} else {
+					for i, ok := range tr.ObservedOutputPoisonOK {
+						if !ok {
+							t.Fatalf("mixed exec %d missed 0xff poison", i)
+						}
+					}
+				}
+				if len(tr.MockTransport.openFDs) != 0 || tr.closedBeforeUnmap != 0 {
+					t.Fatalf("mixed cleanup violation (%s): openFDs=%d closedBeforeUnmap=%d",
+						modeName, len(tr.MockTransport.openFDs), tr.closedBeforeUnmap)
+				}
+			})
+		}
+	})
+
+	// 4. Large multi-channel tiles (> 256 KiB) exercising nested parallel ExtractTileInput/StitchTileOutput under -race
+	t.Run("large_multichannel_nested_parallel", func(t *testing.T) {
+		dir := t.TempDir()
+		const (
+			C     = 16
+			fullH = 128
+			fullW = 138
+			tileH = 68
+			tileW = 138
+		)
+		fullRS, fullPlane, fullBytes, _ := checkedSurfaceLayout(C, fullH, fullW, 0)
+		tileRS, tilePlane, tileBytes, _ := checkedSurfaceLayout(C, tileH, tileW, 0)
+		if tileBytes < tileParallelThresholdBytes {
+			t.Fatalf("setup error: tileBytes=%d < %d", tileBytes, tileParallelThresholdBytes)
+		}
+		writeStageFile(t, dir, "big.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(tileBytes)},
+			{dir: 2, size: uint64(tileBytes)},
+		}))
+		manifest := &TileManifest{
+			Version:    1,
+			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode: TileBorderEdge,
+			Programs: []TileProgramSpec{
+				{Name: "p", HWX: "big.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
+			},
+			Tiles: []TileSpec{
+				{Name: "top", Program: "p", InY0: -2, InX0: 0, CropY: 2, CropX: 0, OutY0: 0, OutX0: 0, OutH: 64, OutW: fullW},
+				{Name: "bot", Program: "p", InY0: 62, InX0: 0, CropY: 2, CropX: 0, OutY0: 64, OutX0: 0, OutH: 64, OutW: fullW},
+			},
+			BaseDir: dir,
+		}
+		buildInput := func(seed byte) []byte {
+			buf := make([]byte, fullBytes)
+			activeBytes := fullW * 2
+			for c := 0; c < C; c++ {
+				for y := 0; y < fullH; y++ {
+					rowOff := c*fullPlane + y*fullRS
+					for b := 0; b < activeBytes; b++ {
+						buf[rowOff+b] = byte((c*19 + y*7 + b*3 + int(seed)) & 0xff)
+					}
+				}
+			}
+			return buf
+		}
+		inPrimary := buildInput(0x21)
+		inAlt := buildInput(0x83)
+		compute := func(_ int, inBuf []byte, _ int) []byte {
+			out := make([]byte, len(inBuf))
+			activeBytes := tileW * 2
+			for c := 0; c < C; c++ {
+				for y := 0; y < tileH; y++ {
+					rowOff := c*tilePlane + y*tileRS
+					for b := 0; b < activeBytes; b++ {
+						out[rowOff+b] = inBuf[rowOff+b] ^ 0x33
+					}
+				}
+			}
+			return out
+		}
+
+		trSeq := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, compute)
+		wantOut, wantRep, err := ExecuteTiled(trSeq, manifest, inPrimary, TiledExecOptions{
+			Warmup:   1,
+			Runs:     3,
+			AltInput: inAlt,
+			Pipeline: false,
+		})
+		if err != nil {
+			t.Fatalf("large sequential: %v", err)
+		}
+
+		for _, inPlace := range []bool{false, true} {
+			modeName := "copy"
+			if inPlace {
+				modeName = "in-place"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+					"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+				}, 100*time.Microsecond, compute)
+				out, rep, err := ExecuteTiled(tr, manifest, inPrimary, TiledExecOptions{
+					Warmup:   1,
+					Runs:     3,
+					InPlace:  inPlace,
+					Pipeline: true,
+					AltInput: inAlt,
+				})
+				if err != nil {
+					t.Fatalf("large pipelined (%s): %v", modeName, err)
+				}
+				if !bytes.Equal(out, wantOut) || rep.AltOutputSHA256 != wantRep.AltOutputSHA256 || !rep.Pipeline {
+					t.Fatalf("large pipelined mismatch (%s)", modeName)
+				}
+				assertPaddingZeroed(t, out, C, fullH, fullW, 0)
+				if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+					t.Fatalf("large pipelined leak (%s): fds=%d mmaps=%d closedBeforeUnmap=%d",
+						modeName, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+				}
+			})
+		}
+	})
+}
+
+func TestExecuteTiledPipelineErrorInjectionAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	const C, fullH, fullW = 1, 4, 12
+	_, _, tileBytes, _ := checkedSurfaceLayout(C, 4, 4, 0)
+	hwxPath := writeStageFile(t, dir, "tile.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(tileBytes)},
+		{dir: 2, size: uint64(tileBytes)},
+	}))
+
+	// 1 shared program, 3 tiles -> allocates 2 double-buffered slots and exercises
+	// pre-loop extract, bg stitch + bg extract, exec, and post-loop stitch.
+	manifest := &TileManifest{
+		Version: 1,
+		Input:   TileTensorSpec{C: C, H: fullH, W: fullW},
+		Output:  TileTensorSpec{C: C, H: fullH, W: fullW},
+		Programs: []TileProgramSpec{
+			{Name: "p0", HWX: hwxPath, InH: 4, InW: 4, OutH: 4, OutW: 4},
+		},
+		Tiles: []TileSpec{
+			{Name: "t0", Program: "p0", InY0: 0, InX0: 0, OutY0: 0, OutX0: 0, OutH: 4, OutW: 4},
+			{Name: "t1", Program: "p0", InY0: 0, InX0: 4, OutY0: 0, OutX0: 4, OutH: 4, OutW: 4},
+			{Name: "t2", Program: "p0", InY0: 0, InX0: 8, OutY0: 0, OutX0: 8, OutH: 4, OutW: 4},
+		},
+	}
+
+	assertClean := func(t *testing.T, tr *pipelineStressTransport) {
+		t.Helper()
+		if len(tr.MockTransport.openFDs) != 0 {
+			t.Fatalf("leaked %d fds", len(tr.MockTransport.openFDs))
+		}
+		if len(tr.activeMmaps) != 0 {
+			t.Fatalf("leaked %d mmaps", len(tr.activeMmaps))
+		}
+		if tr.closedBeforeUnmap != 0 {
+			t.Fatalf("closed %d fds before munmap", tr.closedBeforeUnmap)
+		}
+		if tr.openSucceeded != tr.closeCount {
+			t.Fatalf("openSucceeded (%d) != closeCount (%d)", tr.openSucceeded, tr.closeCount)
+		}
+	}
+
+	// 1. Setup & H16Exec failures in pipelined mode (slot 1 open/load/discover/mmap, exec fail)
+	setupCases := []struct {
+		name    string
+		inPlace bool
+		setup   func(tr *pipelineStressTransport)
+		wantSub string
+		notSkip bool
+	}{
+		{
+			name:    "open_fail_slot1",
+			setup:   func(tr *pipelineStressTransport) { tr.openFailAt = 2 },
+			wantSub: "discover/open device",
+		},
+		{
+			name:    "load_fail_slot1",
+			setup:   func(tr *pipelineStressTransport) { tr.loadFailAt = 2 },
+			wantSub: "load program",
+		},
+		{
+			name:    "discover_disappear_slot1",
+			setup:   func(tr *pipelineStressTransport) { tr.failAfterFirstFD = true },
+			wantSub: "discover/open device",
+			notSkip: true,
+		},
+		{
+			name:    "mmap_fail_slot1_mid",
+			inPlace: true,
+			setup:   func(tr *pipelineStressTransport) { tr.mmapFailAt = 3 },
+			wantSub: "mmap surface",
+		},
+		{
+			name:    "exec_fail_tile0_copy",
+			setup:   func(tr *pipelineStressTransport) { tr.execFailAt = 1 },
+			wantSub: "tile[0] (t0)",
+		},
+		{
+			name:    "exec_fail_tile1_inplace",
+			inPlace: true,
+			setup:   func(tr *pipelineStressTransport) { tr.execFailAt = 2 },
+			wantSub: "tile[1] (t1)",
+		},
+	}
+
+	for _, tc := range setupCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, 100*time.Microsecond, nil)
+			tc.setup(tr)
+			_, _, err := ExecuteTiled(tr, manifest, nil, TiledExecOptions{
+				Runs:     1,
+				InPlace:  tc.inPlace,
+				Pipeline: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("%s err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if tc.notSkip && errors.Is(err, ErrNoMatchingDevice) {
+				t.Fatalf("%s must NOT preserve ErrNoMatchingDevice: %v", tc.name, err)
+			}
+			assertClean(t, tr)
+		})
+	}
+
+	// 2. Deterministic extract/stitch error injection via package-internal seams
+	t.Run("extract_fail_preloop_tile0", func(t *testing.T) {
+		orig := tiledExtractTileInput
+		defer func() { tiledExtractTileInput = orig }()
+		tiledExtractTileInput = func(fullInput []byte, tile TileSpec, prog TileProgramSpec, inSpec TileTensorSpec, borderMode string, dst []byte) error {
+			if tile.Name == "t0" {
+				return errors.New("injected extract t0 boom")
+			}
+			return orig(fullInput, tile, prog, inSpec, borderMode, dst)
+		}
+		tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, nil)
+		_, _, err := ExecuteTiled(tr, manifest, nil, TiledExecOptions{Runs: 1, InPlace: true, Pipeline: true})
+		if err == nil || !strings.Contains(err.Error(), "tile[0] (t0) extract input: injected extract t0 boom") {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		assertClean(t, tr)
+	})
+
+	t.Run("extract_fail_bg_tile2", func(t *testing.T) {
+		orig := tiledExtractTileInput
+		defer func() { tiledExtractTileInput = orig }()
+		tiledExtractTileInput = func(fullInput []byte, tile TileSpec, prog TileProgramSpec, inSpec TileTensorSpec, borderMode string, dst []byte) error {
+			if tile.Name == "t2" {
+				return errors.New("injected bg extract t2 boom")
+			}
+			return orig(fullInput, tile, prog, inSpec, borderMode, dst)
+		}
+		tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 100*time.Microsecond, nil)
+		_, _, err := ExecuteTiled(tr, manifest, nil, TiledExecOptions{Runs: 1, InPlace: true, Pipeline: true})
+		if err == nil || !strings.Contains(err.Error(), "tile[2] (t2) extract input: injected bg extract t2 boom") {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		assertClean(t, tr)
+	})
+
+	t.Run("stitch_fail_bg_tile0", func(t *testing.T) {
+		orig := tiledStitchTileOutput
+		defer func() { tiledStitchTileOutput = orig }()
+		tiledStitchTileOutput = func(tileOut []byte, tile TileSpec, prog TileProgramSpec, outSpec TileTensorSpec, fullOut []byte) error {
+			if tile.Name == "t0" {
+				return errors.New("injected bg stitch t0 boom")
+			}
+			return orig(tileOut, tile, prog, outSpec, fullOut)
+		}
+		tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 100*time.Microsecond, nil)
+		_, _, err := ExecuteTiled(tr, manifest, nil, TiledExecOptions{Runs: 1, InPlace: true, Pipeline: true})
+		if err == nil || !strings.Contains(err.Error(), "tile[0] (t0) stitch output: injected bg stitch t0 boom") {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		assertClean(t, tr)
+	})
+
+	t.Run("stitch_fail_postloop_final_tile", func(t *testing.T) {
+		orig := tiledStitchTileOutput
+		defer func() { tiledStitchTileOutput = orig }()
+		tiledStitchTileOutput = func(tileOut []byte, tile TileSpec, prog TileProgramSpec, outSpec TileTensorSpec, fullOut []byte) error {
+			if tile.Name == "t2" {
+				return errors.New("injected final stitch t2 boom")
+			}
+			return orig(tileOut, tile, prog, outSpec, fullOut)
+		}
+		tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 50*time.Microsecond, nil)
+		_, _, err := ExecuteTiled(tr, manifest, nil, TiledExecOptions{Runs: 1, InPlace: false, Pipeline: true})
+		if err == nil || !strings.Contains(err.Error(), "tile[2] (t2) stitch output: injected final stitch t2 boom") {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		assertClean(t, tr)
+	})
+
+	t.Run("simultaneous_exec_and_bg_err_precedence_and_join", func(t *testing.T) {
+		orig := tiledStitchTileOutput
+		defer func() { tiledStitchTileOutput = orig }()
+		var bgFinished atomic.Bool
+		tiledStitchTileOutput = func(tileOut []byte, tile TileSpec, prog TileProgramSpec, outSpec TileTensorSpec, fullOut []byte) error {
+			if tile.Name == "t0" {
+				time.Sleep(500 * time.Microsecond)
+				bgFinished.Store(true)
+				return errors.New("injected bg stitch error")
+			}
+			return orig(tileOut, tile, prog, outSpec, fullOut)
+		}
+		tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, nil)
+		tr.execFailAt = 2 // fails tile[1] while bg is stitching tile[0]
+		_, _, err := ExecuteTiled(tr, manifest, nil, TiledExecOptions{Runs: 1, InPlace: true, Pipeline: true})
+		if err == nil || !strings.Contains(err.Error(), "DRM_IOCTL_ANE_H16_EXEC") {
+			t.Fatalf("expected execErr precedence over bgErr, got: %v", err)
+		}
+		if !bgFinished.Load() {
+			t.Fatalf("ExecuteTiled returned before background goroutine finished")
+		}
+		assertClean(t, tr)
+	})
+
+	t.Run("exec_panic_joins_bg_before_munmap_and_close", func(t *testing.T) {
+		orig := tiledStitchTileOutput
+		defer func() { tiledStitchTileOutput = orig }()
+		var bgFinished atomic.Bool
+		var munmapBeforeBgDone atomic.Bool
+		var closeBeforeBgDone atomic.Bool
+
+		tiledStitchTileOutput = func(tileOut []byte, tile TileSpec, prog TileProgramSpec, outSpec TileTensorSpec, fullOut []byte) error {
+			if tile.Name == "t0" {
+				time.Sleep(1 * time.Millisecond)
+				err := orig(tileOut, tile, prog, outSpec, fullOut)
+				bgFinished.Store(true)
+				return err
+			}
+			return orig(tileOut, tile, prog, outSpec, fullOut)
+		}
+
+		tr := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, nil)
+		tr.execPanicAt = 2 // panics on tile[1] while bg goroutine is stitching tile[0]
+		tr.onMunmap = func() {
+			if !bgFinished.Load() {
+				munmapBeforeBgDone.Store(true)
+			}
+		}
+		tr.onClose = func() {
+			if !bgFinished.Load() {
+				closeBeforeBgDone.Store(true)
+			}
+		}
+
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			_, _, _ = ExecuteTiled(tr, manifest, nil, TiledExecOptions{Runs: 1, InPlace: true, Pipeline: true})
+		}()
+
+		if recovered == nil {
+			t.Fatalf("expected H16Exec panic to propagate")
+		}
+		if !bgFinished.Load() {
+			t.Fatalf("background goroutine did not finish before panic unwind completed")
+		}
+		if munmapBeforeBgDone.Load() {
+			t.Fatalf("Munmap executed before background goroutine finished")
+		}
+		if closeBeforeBgDone.Load() {
+			t.Fatalf("Close executed before background goroutine finished")
+		}
+		assertClean(t, tr)
+	})
+
+	// 3. Non-determinism detection in pipelined mode (primary and alt)
+	t.Run("non_deterministic_primary_and_alt", func(t *testing.T) {
+		inA := packTestTensor(t, C, fullH, fullW, 0, func(_, y, x int) uint16 {
+			return fp16.FromFloat64(float64(y*12 + x + 1))
+		})
+		inB := packTestTensor(t, C, fullH, fullW, 0, func(_, y, x int) uint16 {
+			return fp16.FromFloat64(float64(y*12+x+1) + 0.5)
+		})
+
+		trPrimary := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, func(_ int, inBuf []byte, call int) []byte {
+			out := append([]byte(nil), inBuf...)
+			if call == 5 { // run 2, tile 1
+				out[0] ^= 0x01
+			}
+			return out
+		})
+		if _, _, err := ExecuteTiled(trPrimary, manifest, inA, TiledExecOptions{Runs: 2, Pipeline: true}); err == nil || !strings.Contains(err.Error(), "non-deterministic output") {
+			t.Fatalf("expected non-deterministic output error, got %v", err)
+		}
+		assertClean(t, trPrimary)
+
+		trAlt := newPipelineStressTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, 0, func(_ int, inBuf []byte, call int) []byte {
+			out := append([]byte(nil), inBuf...)
+			if call == 11 { // run 4 (second alt run), tile 1
+				out[2] ^= 0x04
+			}
+			return out
+		})
+		if _, _, err := ExecuteTiled(trAlt, manifest, inA, TiledExecOptions{Runs: 4, AltInput: inB, Pipeline: true}); err == nil || !strings.Contains(err.Error(), "non-deterministic alt-input") {
+			t.Fatalf("expected non-deterministic alt-input error, got %v", err)
+		}
+		assertClean(t, trAlt)
 	})
 }

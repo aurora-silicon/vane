@@ -86,6 +86,7 @@ type TiledExecOptions struct {
 	Runs     int
 	Warmup   int
 	InPlace  bool
+	Pipeline bool   // Opt-in double-buffered CPU extract/stitch overlapped with ANE execution (when >= 2 tiles).
 	AltInput []byte // Optional alternate full-frame input used on odd runs (r%2 == 1) when Runs >= 2.
 	Expected []byte // Optional expected stitched full-frame output fp16 binary.
 	Atol     float64
@@ -127,6 +128,7 @@ type TiledReport struct {
 	ABIVersion      uint32                `json:"abi_version"`
 	ChipFamily      uint32                `json:"chip_family"`
 	Mode            string                `json:"mode"`
+	Pipeline        bool                  `json:"pipeline,omitempty"`
 	BorderMode      string                `json:"border_mode"`
 	Runs            int                   `json:"runs"`
 	Warmup          int                   `json:"warmup"`
@@ -668,9 +670,25 @@ func StitchTileOutput(
 	return nil
 }
 
+// Package-internal seams defaulting to ExtractTileInput / StitchTileOutput so
+// unit tests in package ane can deterministically inject extract/stitch errors
+// without data races.
+var (
+	tiledExtractTileInput = ExtractTileInput
+	tiledStitchTileOutput = StitchTileOutput
+)
+
+func poisonOutputSurface(buf []byte) {
+	for j := range buf {
+		buf[j] = 0xff
+	}
+}
+
 // ExecuteTiled pre-loads every unique ABI v3 HWX tile program once onto its own /dev/accel
-// file descriptor and executes the validated 2D spatial tile grid for opts.Warmup warmup runs
-// followed by opts.Runs timed runs in copy or --in-place mmap mode.
+// file descriptor (or two double-buffered slots for programs used by adjacent tiles when
+// opts.Pipeline is enabled and len(manifest.Tiles) >= 2) and executes the validated 2D spatial
+// tile grid for opts.Warmup warmup runs followed by opts.Runs timed runs in copy or --in-place
+// mmap mode.
 func ExecuteTiled(
 	tr Transport,
 	manifest *TileManifest,
@@ -796,91 +814,134 @@ func ExecuteTiled(
 	for ti, tile := range manifest.Tiles {
 		tileProgIdx[ti] = progByName[tile.Program]
 	}
+	// A program only needs 2 double-buffered slots when adjacent tiles execute it
+	// back-to-back. When no two consecutive tiles share a program p, slot(ti) is
+	// strictly disjoint from both slot(ti-1) and slot(ti+1) with a single slot
+	// (and any ti-1/ti+1 reuse of another program q is serialized inside the single
+	// background goroutine: stitch(ti-1) completes before extract/poison(ti+1)).
+	progHasAdjacentUse := make([]bool, len(prepared))
+	for ti := 0; ti+1 < len(tileProgIdx); ti++ {
+		if tileProgIdx[ti] == tileProgIdx[ti+1] {
+			progHasAdjacentUse[tileProgIdx[ti]] = true
+		}
+	}
 
-	// Phase 2: Open one /dev/accel fd per unique program and pre-load all HWX programs up front.
+	pipelineActive := opts.Pipeline && len(manifest.Tiles) >= 2
+	progSlotCount := make([]int, len(prepared))
+	totalSlots := 0
+	for i := range prepared {
+		if pipelineActive && progHasAdjacentUse[i] {
+			progSlotCount[i] = 2
+		} else {
+			progSlotCount[i] = 1
+		}
+		totalSlots += progSlotCount[i]
+	}
+
+	tileSlotIdx := make([]int, len(manifest.Tiles))
+	if pipelineActive {
+		progOcc := make([]int, len(prepared))
+		for ti, pIdx := range tileProgIdx {
+			if progSlotCount[pIdx] > 1 {
+				tileSlotIdx[ti] = progOcc[pIdx] % progSlotCount[pIdx]
+				progOcc[pIdx]++
+			}
+		}
+	}
+
+	// Phase 2: Open /dev/accel fds and pre-load all HWX program slots up front.
 	// Defer closing fds in LIFO order so cleanup is guaranteed on all paths.
-	openedFDs := make([]int, 0, len(prepared))
+	openedFDs := make([]int, 0, totalSlots)
 	defer func() {
 		for i := len(openedFDs) - 1; i >= 0; i-- {
 			_ = tr.Close(openedFDs[i])
 		}
 	}()
 
-	type runtimeProgram struct {
-		spec         TileProgramSpec
+	type runtimeSlot struct {
 		fd           int
 		loaded       LoadedProgram
 		inIdx        int
 		outIdx       int
 		surfaceViews [][]byte
 	}
+	type runtimeProgram struct {
+		spec  TileProgramSpec
+		slots []runtimeSlot
+	}
 	programs := make([]runtimeProgram, len(prepared))
 	var firstCaps DeviceCaps
 	targetDevice := opts.Device
 
 	for i, pp := range prepared {
-		fd, caps, err := DiscoverDevice(tr, targetDevice, expectedChip)
-		if err != nil {
-			if i == 0 && errors.Is(err, ErrNoMatchingDevice) {
-				return nil, TiledReport{}, err
+		slots := make([]runtimeSlot, progSlotCount[i])
+		for slotIdx := 0; slotIdx < progSlotCount[i]; slotIdx++ {
+			fd, caps, err := DiscoverDevice(tr, targetDevice, expectedChip)
+			if err != nil {
+				if i == 0 && slotIdx == 0 && errors.Is(err, ErrNoMatchingDevice) {
+					return nil, TiledReport{}, err
+				}
+				if errors.Is(err, ErrNoMatchingDevice) {
+					return nil, TiledReport{}, fmt.Errorf("program %q discover/open device %q: %s", pp.spec.Name, targetDevice, err.Error())
+				}
+				return nil, TiledReport{}, fmt.Errorf("program %q discover/open device: %w", pp.spec.Name, err)
 			}
-			if errors.Is(err, ErrNoMatchingDevice) {
-				return nil, TiledReport{}, fmt.Errorf("program %q discover/open device %q: %s", pp.spec.Name, targetDevice, err.Error())
+			openedFDs = append(openedFDs, fd)
+			if i == 0 && slotIdx == 0 {
+				firstCaps = caps
+				targetDevice = caps.Path
 			}
-			return nil, TiledReport{}, fmt.Errorf("program %q discover/open device: %w", pp.spec.Name, err)
-		}
-		openedFDs = append(openedFDs, fd)
-		if i == 0 {
-			firstCaps = caps
-			targetDevice = caps.Path
-		}
 
-		loaded, err := LoadProgram(tr, fd, pp.hwxBytes, pp.sections)
-		if err != nil {
-			return nil, TiledReport{}, fmt.Errorf("program %q load program: %w", pp.spec.Name, err)
-		}
-
-		inIdx, outIdx := -1, -1
-		inCount, outCount := 0, 0
-		for sIdx, dir := range loaded.SurfaceDirections {
-			if loaded.SurfaceSizes[sIdx] > uint64(math.MaxInt) {
-				return nil, TiledReport{}, fmt.Errorf("program %q surface %d size %d overflows int", pp.spec.Name, sIdx, loaded.SurfaceSizes[sIdx])
+			loaded, err := LoadProgram(tr, fd, pp.hwxBytes, pp.sections)
+			if err != nil {
+				return nil, TiledReport{}, fmt.Errorf("program %q load program: %w", pp.spec.Name, err)
 			}
-			switch dir {
-			case 1:
-				inIdx = sIdx
-				inCount++
-			case 2:
-				outIdx = sIdx
-				outCount++
-			default:
-				return nil, TiledReport{}, fmt.Errorf("program %q surface %d invalid direction %d", pp.spec.Name, sIdx, dir)
+
+			inIdx, outIdx := -1, -1
+			inCount, outCount := 0, 0
+			for sIdx, dir := range loaded.SurfaceDirections {
+				if loaded.SurfaceSizes[sIdx] > uint64(math.MaxInt) {
+					return nil, TiledReport{}, fmt.Errorf("program %q surface %d size %d overflows int", pp.spec.Name, sIdx, loaded.SurfaceSizes[sIdx])
+				}
+				switch dir {
+				case 1:
+					inIdx = sIdx
+					inCount++
+				case 2:
+					outIdx = sIdx
+					outCount++
+				default:
+					return nil, TiledReport{}, fmt.Errorf("program %q surface %d invalid direction %d", pp.spec.Name, sIdx, dir)
+				}
+			}
+			if inCount != 1 || outCount != 1 || loaded.SurfaceCount != 2 {
+				return nil, TiledReport{}, fmt.Errorf("program %q must have exactly 1 input surface and 1 output surface, got %d inputs and %d outputs",
+					pp.spec.Name, inCount, outCount)
+			}
+			if loaded.SurfaceSizes[inIdx] != uint64(pp.inBytes) {
+				return nil, TiledReport{}, fmt.Errorf("program %q input surface size %d != expected %d (c=%d, in_h=%d, in_w=%d)",
+					pp.spec.Name, loaded.SurfaceSizes[inIdx], pp.inBytes, manifest.Input.C, pp.spec.InH, pp.spec.InW)
+			}
+			if loaded.SurfaceSizes[outIdx] != uint64(pp.outBytes) {
+				return nil, TiledReport{}, fmt.Errorf("program %q output surface size %d != expected %d (c=%d, out_h=%d, out_w=%d)",
+					pp.spec.Name, loaded.SurfaceSizes[outIdx], pp.outBytes, manifest.Output.C, pp.spec.OutH, pp.spec.OutW)
+			}
+
+			slots[slotIdx] = runtimeSlot{
+				fd:           fd,
+				loaded:       loaded,
+				inIdx:        inIdx,
+				outIdx:       outIdx,
+				surfaceViews: make([][]byte, loaded.SurfaceCount),
 			}
 		}
-		if inCount != 1 || outCount != 1 || loaded.SurfaceCount != 2 {
-			return nil, TiledReport{}, fmt.Errorf("program %q must have exactly 1 input surface and 1 output surface, got %d inputs and %d outputs",
-				pp.spec.Name, inCount, outCount)
-		}
-		if loaded.SurfaceSizes[inIdx] != uint64(pp.inBytes) {
-			return nil, TiledReport{}, fmt.Errorf("program %q input surface size %d != expected %d (c=%d, in_h=%d, in_w=%d)",
-				pp.spec.Name, loaded.SurfaceSizes[inIdx], pp.inBytes, manifest.Input.C, pp.spec.InH, pp.spec.InW)
-		}
-		if loaded.SurfaceSizes[outIdx] != uint64(pp.outBytes) {
-			return nil, TiledReport{}, fmt.Errorf("program %q output surface size %d != expected %d (c=%d, out_h=%d, out_w=%d)",
-				pp.spec.Name, loaded.SurfaceSizes[outIdx], pp.outBytes, manifest.Output.C, pp.spec.OutH, pp.spec.OutW)
-		}
-
 		programs[i] = runtimeProgram{
-			spec:         pp.spec,
-			fd:           fd,
-			loaded:       loaded,
-			inIdx:        inIdx,
-			outIdx:       outIdx,
-			surfaceViews: make([][]byte, loaded.SurfaceCount),
+			spec:  pp.spec,
+			slots: slots,
 		}
 	}
 
-	// Phase 3: Prepare per-program surface buffers (mmap in-place or heap copy buffers).
+	// Phase 3: Prepare per-slot surface buffers (mmap in-place or heap copy buffers).
 	// Registered AFTER openedFDs defer so LIFO executes all Munmap calls before any Close call.
 	var mappings [][]byte
 	defer func() {
@@ -888,6 +949,12 @@ func ExecuteTiled(
 			_ = tr.Munmap(mappings[i])
 		}
 	}()
+
+	// Hoist the pipeline worker WaitGroup and register defer bgWG.Wait() AFTER
+	// the mappings defer so LIFO unwind order is always bgWG.Wait() -> Munmap -> Close,
+	// even if tr.H16Exec panics while the background goroutine is in flight.
+	var bgWG sync.WaitGroup
+	defer bgWG.Wait()
 
 	mode := "copy"
 	if opts.InPlace {
@@ -898,29 +965,35 @@ func ExecuteTiled(
 		}
 		for i := range programs {
 			prog := &programs[i]
-			for sIdx := 0; sIdx < prog.loaded.SurfaceCount; sIdx++ {
-				sz := prog.loaded.SurfaceSizes[sIdx]
-				mapLen, ok := alignUpU64(sz, PageSize16K)
-				if !ok || mapLen > uint64(math.MaxInt) {
-					return nil, TiledReport{}, fmt.Errorf("program %q surface %d mmap size %d overflows int", prog.spec.Name, sIdx, sz)
+			for slotIdx := range prog.slots {
+				slot := &prog.slots[slotIdx]
+				for sIdx := 0; sIdx < slot.loaded.SurfaceCount; sIdx++ {
+					sz := slot.loaded.SurfaceSizes[sIdx]
+					mapLen, ok := alignUpU64(sz, PageSize16K)
+					if !ok || mapLen > uint64(math.MaxInt) {
+						return nil, TiledReport{}, fmt.Errorf("program %q surface %d mmap size %d overflows int", prog.spec.Name, sIdx, sz)
+					}
+					prot := syscall.PROT_READ
+					if slot.loaded.SurfaceDirections[sIdx] == 1 {
+						prot = syscall.PROT_READ | syscall.PROT_WRITE
+					}
+					mm, err := tr.Mmap(slot.fd, MmapOffset(sIdx), int(mapLen), prot, syscall.MAP_SHARED)
+					if err != nil {
+						return nil, TiledReport{}, fmt.Errorf("program %q mmap surface %d: %w", prog.spec.Name, sIdx, err)
+					}
+					mappings = append(mappings, mm)
+					slot.surfaceViews[sIdx] = mm[:int(sz)]
 				}
-				prot := syscall.PROT_READ
-				if prog.loaded.SurfaceDirections[sIdx] == 1 {
-					prot = syscall.PROT_READ | syscall.PROT_WRITE
-				}
-				mm, err := tr.Mmap(prog.fd, MmapOffset(sIdx), int(mapLen), prot, syscall.MAP_SHARED)
-				if err != nil {
-					return nil, TiledReport{}, fmt.Errorf("program %q mmap surface %d: %w", prog.spec.Name, sIdx, err)
-				}
-				mappings = append(mappings, mm)
-				prog.surfaceViews[sIdx] = mm[:int(sz)]
 			}
 		}
 	} else {
 		for i := range programs {
 			prog := &programs[i]
-			for sIdx := 0; sIdx < prog.loaded.SurfaceCount; sIdx++ {
-				prog.surfaceViews[sIdx] = make([]byte, int(prog.loaded.SurfaceSizes[sIdx]))
+			for slotIdx := range prog.slots {
+				slot := &prog.slots[slotIdx]
+				for sIdx := 0; sIdx < slot.loaded.SurfaceCount; sIdx++ {
+					slot.surfaceViews[sIdx] = make([]byte, int(slot.loaded.SurfaceSizes[sIdx]))
+				}
 			}
 		}
 	}
@@ -949,6 +1022,7 @@ func ExecuteTiled(
 	runOut := make([]byte, fullOutBytes)
 	var firstOutput []byte
 	var firstAltOutput []byte
+	numTiles := len(manifest.Tiles)
 
 	for r := 0; r < totalRuns; r++ {
 		isAlt := resolvedAltInput != nil && (r%2 == 1)
@@ -958,37 +1032,121 @@ func ExecuteTiled(
 		}
 
 		runT0 := time.Now()
-		for ti, tile := range manifest.Tiles {
-			prog := &programs[tileProgIdx[ti]]
-			if err := ExtractTileInput(curInput, tile, prog.spec, manifest.Input, borderMode, prog.surfaceViews[prog.inIdx]); err != nil {
-				return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) extract input: %w", ti, effectiveTileName(ti, tile), err)
+		if !pipelineActive {
+			for ti, tile := range manifest.Tiles {
+				prog := &programs[tileProgIdx[ti]]
+				slot := &prog.slots[0]
+				if err := tiledExtractTileInput(curInput, tile, prog.spec, manifest.Input, borderMode, slot.surfaceViews[slot.inIdx]); err != nil {
+					return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) extract input: %w", ti, effectiveTileName(ti, tile), err)
+				}
+
+				if !opts.InPlace {
+					poisonOutputSurface(slot.surfaceViews[slot.outIdx])
+				}
+
+				tileT0 := time.Now()
+				var execErr error
+				if opts.InPlace {
+					execErr = tr.H16Exec(slot.fd, nil, slot.loaded.SurfaceCount, true)
+				} else {
+					execErr = tr.H16Exec(slot.fd, slot.surfaceViews, slot.loaded.SurfaceCount, false)
+				}
+				tileDT := float64(time.Since(tileT0).Nanoseconds()) / 1e6
+				if execErr != nil {
+					return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) program %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w",
+						ti, effectiveTileName(ti, tile), prog.spec.Name, mode, r+1, execErr)
+				}
+				if r >= warmup {
+					tileLatencies[ti] = append(tileLatencies[ti], tileDT)
+				}
+
+				if err := tiledStitchTileOutput(slot.surfaceViews[slot.outIdx], tile, prog.spec, manifest.Output, runOut); err != nil {
+					return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) stitch output: %w", ti, effectiveTileName(ti, tile), err)
+				}
+			}
+		} else {
+			// Double-buffered CPU/ANE pipeline:
+			//   Pre-loop: extract tile 0 (+ poison tile 0 output in copy mode).
+			//   Iteration ti: concurrently execute tile ti on ANE (slot(ti)) while one
+			//   background goroutine stitches tile ti-1 from slot(ti-1) THEN extracts
+			//   (+ poisons) tile ti+1 into slot(ti+1). Because slot(ti) is guaranteed
+			//   disjoint from both slot(ti-1) and slot(ti+1), and stitch(ti-1) finishes
+			//   strictly before extract/poison(ti+1), there are zero buffer races even
+			//   when slot(ti-1) == slot(ti+1).
+			//   Post-loop: stitch final tile N-1.
+			firstTile := manifest.Tiles[0]
+			firstProg := &programs[tileProgIdx[0]]
+			firstSlot := &firstProg.slots[tileSlotIdx[0]]
+			if err := tiledExtractTileInput(curInput, firstTile, firstProg.spec, manifest.Input, borderMode, firstSlot.surfaceViews[firstSlot.inIdx]); err != nil {
+				return nil, TiledReport{}, fmt.Errorf("tile[0] (%s) extract input: %w", effectiveTileName(0, firstTile), err)
+			}
+			if !opts.InPlace {
+				poisonOutputSurface(firstSlot.surfaceViews[firstSlot.outIdx])
 			}
 
-			if !opts.InPlace {
-				outBuf := prog.surfaceViews[prog.outIdx]
-				for j := range outBuf {
-					outBuf[j] = 0xff
+			for ti, tile := range manifest.Tiles {
+				prog := &programs[tileProgIdx[ti]]
+				slot := &prog.slots[tileSlotIdx[ti]]
+
+				var bgErr error
+				if ti > 0 || ti+1 < numTiles {
+					bgWG.Add(1)
+					go func(prevIdx, nextIdx int) {
+						defer bgWG.Done()
+						if prevIdx >= 0 {
+							prevTile := manifest.Tiles[prevIdx]
+							prevProg := &programs[tileProgIdx[prevIdx]]
+							prevSlot := &prevProg.slots[tileSlotIdx[prevIdx]]
+							if err := tiledStitchTileOutput(prevSlot.surfaceViews[prevSlot.outIdx], prevTile, prevProg.spec, manifest.Output, runOut); err != nil {
+								bgErr = fmt.Errorf("tile[%d] (%s) stitch output: %w", prevIdx, effectiveTileName(prevIdx, prevTile), err)
+								return
+							}
+						}
+						if nextIdx < numTiles {
+							nextTile := manifest.Tiles[nextIdx]
+							nextProg := &programs[tileProgIdx[nextIdx]]
+							nextSlot := &nextProg.slots[tileSlotIdx[nextIdx]]
+							if err := tiledExtractTileInput(curInput, nextTile, nextProg.spec, manifest.Input, borderMode, nextSlot.surfaceViews[nextSlot.inIdx]); err != nil {
+								bgErr = fmt.Errorf("tile[%d] (%s) extract input: %w", nextIdx, effectiveTileName(nextIdx, nextTile), err)
+								return
+							}
+							if !opts.InPlace {
+								poisonOutputSurface(nextSlot.surfaceViews[nextSlot.outIdx])
+							}
+						}
+					}(ti-1, ti+1)
+				}
+
+				tileT0 := time.Now()
+				var execErr error
+				if opts.InPlace {
+					execErr = tr.H16Exec(slot.fd, nil, slot.loaded.SurfaceCount, true)
+				} else {
+					execErr = tr.H16Exec(slot.fd, slot.surfaceViews, slot.loaded.SurfaceCount, false)
+				}
+				tileDT := float64(time.Since(tileT0).Nanoseconds()) / 1e6
+
+				// Always join the background goroutine before returning so deferred
+				// Munmap/Close calls never race with active extract/stitch slices.
+				bgWG.Wait()
+				if execErr != nil {
+					return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) program %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w",
+						ti, effectiveTileName(ti, tile), prog.spec.Name, mode, r+1, execErr)
+				}
+				if bgErr != nil {
+					return nil, TiledReport{}, bgErr
+				}
+				if r >= warmup {
+					tileLatencies[ti] = append(tileLatencies[ti], tileDT)
 				}
 			}
 
-			tileT0 := time.Now()
-			var execErr error
-			if opts.InPlace {
-				execErr = tr.H16Exec(prog.fd, nil, prog.loaded.SurfaceCount, true)
-			} else {
-				execErr = tr.H16Exec(prog.fd, prog.surfaceViews, prog.loaded.SurfaceCount, false)
-			}
-			tileDT := float64(time.Since(tileT0).Nanoseconds()) / 1e6
-			if execErr != nil {
-				return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) program %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w",
-					ti, effectiveTileName(ti, tile), prog.spec.Name, mode, r+1, execErr)
-			}
-			if r >= warmup {
-				tileLatencies[ti] = append(tileLatencies[ti], tileDT)
-			}
-
-			if err := StitchTileOutput(prog.surfaceViews[prog.outIdx], tile, prog.spec, manifest.Output, runOut); err != nil {
-				return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) stitch output: %w", ti, effectiveTileName(ti, tile), err)
+			lastIdx := numTiles - 1
+			lastTile := manifest.Tiles[lastIdx]
+			lastProg := &programs[tileProgIdx[lastIdx]]
+			lastSlot := &lastProg.slots[tileSlotIdx[lastIdx]]
+			if err := tiledStitchTileOutput(lastSlot.surfaceViews[lastSlot.outIdx], lastTile, lastProg.spec, manifest.Output, runOut); err != nil {
+				return nil, TiledReport{}, fmt.Errorf("tile[%d] (%s) stitch output: %w", lastIdx, effectiveTileName(lastIdx, lastTile), err)
 			}
 		}
 		runDT := float64(time.Since(runT0).Nanoseconds()) / 1e6
@@ -1024,11 +1182,12 @@ func ExecuteTiled(
 
 	progReports := make([]TileProgramReport, len(programs))
 	for i, p := range programs {
+		slot0 := p.slots[0]
 		progReports[i] = TileProgramReport{
 			Name:              p.spec.Name,
-			SurfaceCount:      p.loaded.SurfaceCount,
-			SurfaceSizes:      p.loaded.SurfaceSizes,
-			SurfaceDirections: p.loaded.SurfaceDirections,
+			SurfaceCount:      slot0.loaded.SurfaceCount,
+			SurfaceSizes:      slot0.loaded.SurfaceSizes,
+			SurfaceDirections: slot0.loaded.SurfaceDirections,
 		}
 	}
 
@@ -1075,6 +1234,7 @@ func ExecuteTiled(
 		ABIVersion:      firstCaps.ABIVersion,
 		ChipFamily:      firstCaps.ChipFamily,
 		Mode:            mode,
+		Pipeline:        pipelineActive,
 		BorderMode:      borderMode,
 		Runs:            runs,
 		Warmup:          warmup,
