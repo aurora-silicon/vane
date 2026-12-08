@@ -47,41 +47,13 @@ open Vane.Proofs Vane.Proofs.ProofHelpers
 -- 0. Compact Zero-Omega Arithmetic Helpers
 -- ============================================================================
 
-private theorem mod2_of_mod64_sd {x : Nat} (h : x % 64 = 0) : x % 2 = 0 := by
-  have hdm := Nat.div_add_mod x 64; rw [h, Nat.add_zero] at hdm; rw [← hdm, Nat.mul_comm]; exact mul_mod_zero_of_right rfl
-
 private theorem mod16_of_two_mul_mod8 {x : Nat} (h : x % 8 = 0) : (2 * x) % 16 = 0 := by
   have hdm := Nat.div_add_mod x 8; rw [h, Nat.add_zero] at hdm; rw [← hdm, ← Nat.mul_assoc, Nat.mul_comm 16]; exact Nat.mul_mod_left _ 16
-
-private theorem lt_two_mul_of_div2_lt_sd {x n : Nat} (h : x / 2 < n) : x < 2 * n := by
-  rw [← Nat.div_add_mod x 2, Nat.mul_comm 2 (x / 2), Nat.mul_comm 2 n]; exact mul_add_lt_mul h (Nat.mod_lt x Nat.two_pos)
-
-private theorem sub_eq_succ_lt_sd {a b r : Nat} (h : r + 1 = b - a) : a < b ∧ r = b - (a + 1) := by
-  have hlt : a < b := Nat.lt_of_sub_ne_zero fun hz => by rw [hz] at h; cases h
-  exact ⟨hlt, Nat.succ.inj (by rw [← Nat.add_one, h, Nat.sub_succ, Nat.succ_pred_eq_of_pos (Nat.sub_pos_of_lt hlt)])⟩
-
-private theorem min_eq_of_ge_left_sd {w a b : Nat} (hwa : w ≤ a) (hab : a ≤ b) : min w b = min w a := by
-  rw [Nat.min_eq_left (Nat.le_trans hwa hab), Nat.min_eq_left hwa]
-
-private theorem sub_lt_of_le_of_lt_sd {a b c : Nat} (hab : a ≤ b) (hbc : b < c) : b - a < c - a :=
-  Nat.lt_of_add_lt_add_left (by rw [Nat.add_sub_of_le hab, Nat.add_sub_of_le (Nat.le_of_lt (Nat.lt_of_le_of_lt hab hbc))]; exact hbc)
-
-private theorem add_lt_of_sub_lt_sd {a b c d : Nat} (h : c < b - a) (hb : b ≤ d) : a + c < d :=
-  Nat.lt_of_lt_of_le (Nat.add_lt_of_lt_sub' h) hb
-
-private theorem bind_guard_ok_2_sd {β : Type} {c1 c2 : Bool} {m1 m2 : String} {k : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => k) = .ok r) : c1 = true ∧ c2 = true ∧ k = .ok r :=
-  let ⟨h1, h⟩ := bind_guard_ok h; let ⟨h2, h⟩ := bind_guard_ok h; ⟨h1, h2, h⟩
 
 private theorem bind_guard_ok_3_sd {β : Type} {c1 c2 c3 : Bool} {m1 m2 m3 : String} {k : Except String β} {r : β}
     (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ => k) = .ok r) :
     c1 = true ∧ c2 = true ∧ c3 = true ∧ k = .ok r :=
-  let ⟨h1, h2, h⟩ := bind_guard_ok_2_sd h; let ⟨h3, h⟩ := bind_guard_ok h; ⟨h1, h2, h3, h⟩
-
-private theorem bind_guard_ok_4_sd {β : Type} {c1 c2 c3 c4 : Bool} {m1 m2 m3 m4 : String} {k : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ => guardOk c4 m4 >>= fun _ => k) = .ok r) :
-    c1 = true ∧ c2 = true ∧ c3 = true ∧ c4 = true ∧ k = .ok r :=
-  let ⟨h1, h2, h⟩ := bind_guard_ok_2_sd h; let ⟨h3, h4, h⟩ := bind_guard_ok_2_sd h; ⟨h1, h2, h3, h4, h⟩
+  let ⟨h1, h2, h⟩ := bind_guard_ok_2 h; let ⟨h3, h⟩ := bind_guard_ok h; ⟨h1, h2, h3, h⟩
 
 private theorem int_sub_toNat_lt {a b n : Nat} (h0 : 0 ≤ (a : Int) - (b : Int)) (hLt : (a : Int) - (b : Int) < (n : Int)) :
     ((a : Int) - (b : Int)).toNat < n := Int.ofNat_lt.mp (by rw [Int.toNat_of_nonneg h0]; exact hLt)
@@ -190,7 +162,7 @@ theorem writeRegion_preserves_other_strip_rows
 /-- Slice rows `[lo, hi)` out of a global fp16 tensor `t : Tensor UInt16 fullD`. -/
 def sliceTensor (fullD : TensorDims) (t : Tensor UInt16 fullD) (lo hi : Nat)
     (hHi : hi ≤ fullD.h) : Tensor UInt16 { fullD with h := hi - lo } :=
-  fun ch oy col => t ch ⟨lo + oy.val, add_lt_of_sub_lt_sd oy.isLt hHi⟩ col
+  fun ch oy col => t ch ⟨lo + oy.val, StripHelpers.add_lt_of_sub_lt oy.isLt hHi⟩ col
 
 private theorem surfaceOf_getD_stripInputPort (s : ValidatedSurface) (fullD : TensorDims)
     (t : Tensor UInt16 fullD) {inLo inHi : Nat} (hHi : inHi ≤ fullD.h)
@@ -198,13 +170,9 @@ private theorem surfaceOf_getD_stripInputPort (s : ValidatedSurface) (fullD : Te
     (surfaceOf fullD t).getD
       ((inputStripSurfRegion s fullD inLo).port.offset ch.val oy.val col.val / 2) none =
     some (sliceTensor fullD t inLo inHi hHi ch oy col) := by
-  have hOffEq : (inputStripSurfRegion s fullD inLo).port.offset ch.val oy.val col.val =
-      ({ layout := .chw, base := 0, chanStride := surfPlane fullD, rowStride := surfRow fullD } : MemPort).offset
-        ch.val (inLo + oy.val) col.val := by
-    simp only [inputStripSurfRegion, MemPort.offset, Nat.zero_add, Nat.add_mul]
-    rw [Nat.add_comm (inLo * surfRow fullD), Nat.add_assoc (ch.val * surfPlane fullD)]
-  rw [hOffEq]
-  exact surfaceOf_getD_inputPort fullD t ch ⟨inLo + oy.val, add_lt_of_sub_lt_sd oy.isLt hHi⟩ col
+  simpa only [inputStripSurfRegion, Nat.mul_zero, Nat.add_zero, Nat.zero_add, sliceTensor] using
+    surfaceOf_getD_subWindow fullD t (y0 := inLo) (x0 := 0) (ch := ch) (oy := oy.val) (ox := col.val)
+      (StripHelpers.add_lt_of_sub_lt oy.isLt hHi) (by rw [Nat.zero_add]; exact col.isLt)
 
 -- ============================================================================
 -- 2. Strip-Slice 1x1 & 3x3 `neConv` Exact Equivalence
@@ -237,7 +205,7 @@ private theorem strip_halo_row_bridge
     rcases hHalo with ⟨rfl, rfl⟩
     rw [Nat.lt_one_iff.mp hky, Nat.add_zero, Nat.add_zero]
     simp only [Int.ofNat_zero, Int.sub_zero, Int.natCast_nonneg, true_and, Int.ofNat_lt, Int.toNat_natCast,
-      hoy, add_lt_of_sub_lt_sd hoy hOutBounds.2]
+      hoy, StripHelpers.add_lt_of_sub_lt hoy hOutBounds.2]
     exact fun _ _ => trivial
   · simp only [show ((3 : Nat) == 3) = true from rfl, ↓reduceIte, haloInBand, Prod.mk.injEq] at hHalo ⊢
     rcases hHalo with ⟨rfl, rfl⟩
@@ -480,7 +448,7 @@ private theorem sliceTensor_bget {d outD : TensorDims} {lo hi : Nat}
     (t : Tensor UInt16 d)
     (ch : Fin outD.c) (oy : Fin (hi - lo)) (col : Fin outD.w) :
     (sliceTensor d t lo hi (hdH.symm ▸ hHi)).bget hbStrip ch oy col =
-      t.bget hbFull ch ⟨lo + oy.val, add_lt_of_sub_lt_sd oy.isLt hHi⟩ col := by
+      t.bget hbFull ch ⟨lo + oy.val, StripHelpers.add_lt_of_sub_lt oy.isLt hHi⟩ col := by
   unfold Tensor.bget sliceTensor; apply congrArg (fun y => t _ y _); apply Fin.ext; dsimp only
   unfold Machine.bcastIdx
   have hne : (d.h == 1) = false := beq_false_of_ne (Nat.ne_of_gt (hdH.symm ▸ hFullGt1))
@@ -609,28 +577,20 @@ private theorem evalNeConvQuantTensor_strip_eq
     evalNeConvQuantTensor { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
       kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? act
       (sliceTensor inDims t inLo inHi hInHiDim) =
-      some (sliceTensor outDims outT outLo outHi hOutHiDim) := by
-  unfold evalNeConvQuantTensor at hEvalQ ⊢
-  cases hQW : qWeights with
-  | pal wWidth pal codes =>
-    simp only [hQW, Option.some.injEq] at hEvalQ ⊢; funext oc oy ox; dsimp only [sliceTensor]; rw [← hEvalQ]
-    exact congrArg act.eval (strip_neConv_eval_eq (isDw := false) (cinW := inDims.c)
-      (weightAt := fun o ci tp => pal.getD (codes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
-      (biasAt := fun o => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD o 0x0000)
-      t hInH hOutBounds hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt)
-  | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
-    simp only [hQW] at hEvalQ ⊢
-    cases hbi : bias? with
-    | none =>
-      simp only [hbi, Option.some.injEq] at hEvalQ ⊢; funext oc oy ox; dsimp only [sliceTensor]; rw [← hEvalQ]
-      exact congrArg act.eval (strip_neConvQuantInt_eval_eq t hInH hOutBounds hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt)
-    | some b =>
-      simp only [hbi] at hEvalQ ⊢
-      cases hf : Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? with
-      | error _ => simp only [hf] at hEvalQ; cases hEvalQ
-      | ok p =>
-        simp only [hf, Option.some.injEq] at hEvalQ ⊢; funext oc oy ox; dsimp only [sliceTensor]; rw [← hEvalQ]
-        exact congrArg act.eval (strip_neConvQuantInt_eval_eq t hInH hOutBounds hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt)
+      some (sliceTensor outDims outT outLo outHi hOutHiDim) :=
+  evalNeConvQuantTensor_pointwise_eq (c := inDims.c) (h1 := inDims.h) (w1 := inDims.w)
+    (h2 := inHi - inLo) (w2 := inDims.w) (outD1 := outDims) (outD2 := { outDims with h := outHi - outLo })
+    (fCh := id) (fRow := fun oy => ⟨outLo + oy.val, StripHelpers.add_lt_of_sub_lt oy.isLt hOutHiDim⟩) (fCol := id)
+    (t1 := t) (t2 := sliceTensor inDims t inLo inHi hInHiDim)
+    (outT1 := outT) (outT2 := sliceTensor outDims outT outLo outHi hOutHiDim)
+    (fun _ _ _ => rfl)
+    (fun weightAt biasAt oc oy ox =>
+      strip_neConv_eval_eq (isDw := false) (cinW := inDims.c)
+        (weightAt := weightAt) (biasAt := biasAt)
+        t hInH hOutBounds hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt)
+    (fun _ _ _ _ _ _ _ _ _ _ oc oy ox =>
+      strip_neConvQuantInt_eval_eq t hInH hOutBounds hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt)
+    hEvalQ
 
 private theorem validateStripNodeTask_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
@@ -816,7 +776,7 @@ private theorem validateStripNodeTask_sound
     unfold Machine.stepTask; simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hStep
   | _ =>
     dsimp only [validateStripNodeTask] at hBody
-    obtain ⟨_, _, hBody⟩ := bind_guard_ok_2_sd hBody; cases hBody
+    obtain ⟨_, _, hBody⟩ := bind_guard_ok_2 hBody; cases hBody
 
 private theorem validateStripStep_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
@@ -1007,12 +967,12 @@ private theorem validateStripLoop_sound
     unfold validateStripLoop at hLoop; simp only [hsGe, ↓reduceIte] at hLoop
     have hEmpty := guardOk_ok_dag hLoop
     obtain rfl : tasks = [] := by cases tasks with | nil => rfl | cons _ _ => cases hEmpty
-    rw [min_eq_of_ge_left_sd (hSCountEq ▸ ceilDiv_mul_ge hOutGe1) (Nat.mul_le_mul_right hOut hsGe)] at hOutM
+    rw [StripHelpers.min_eq_of_ge_left (hSCountEq ▸ ceilDiv_mul_ge hOutGe1) (Nat.mul_le_mul_right hOut hsGe)] at hOutM
     exact ⟨st, rfl, hOutM⟩
   | rem + 1, s, tasks, st, hRem, hInM, hOutM, hLoop => by
-    obtain ⟨hsLt, hRemNext⟩ := sub_eq_succ_lt_sd hRem
+    obtain ⟨hsLt, hRemNext⟩ := StripHelpers.sub_eq_succ_lt hRem
     unfold validateStripLoop at hLoop; simp only [Nat.not_le.mpr hsLt, ↓reduceIte] at hLoop
-    obtain ⟨hTakeLenB, hBandOk, hLoop⟩ := bind_guard_ok_2_sd hLoop
+    obtain ⟨hTakeLenB, hBandOk, hLoop⟩ := bind_guard_ok_2 hLoop
     have hTakeLen := beq_iff_eq.mp hTakeLenB; simp only [Bool.and_eq_true, decide_eq_true_eq] at hBandOk
     obtain ⟨⟨_, _⟩, _, hLoop⟩ := except_bind_ok_dag hLoop; dsimp only at hLoop
     obtain ⟨_, hLoop⟩ := bind_guard_ok hLoop
@@ -1046,7 +1006,7 @@ private theorem validateStripLoop_sound
       · have hGe0 : s * hOut ≤ r.val := Nat.le_of_not_lt hlt0
         have hoyLt : r.val - s * hOut < (stripOutBand hFull hOut s).2 - (stripOutBand hFull hOut s).1 := by
           have hNextEq : (s + 1) * hOut = s * hOut + hOut := by rw [Nat.add_mul, Nat.one_mul]
-          rw [hy0Eq, hy1Eq]; exact sub_lt_of_le_of_lt_sd hGe0 (hNextEq ▸ hrLt)
+          rw [hy0Eq, hy1Eq]; exact StripHelpers.sub_lt_of_le_of_lt hGe0 (hNextEq ▸ hrLt)
         have hOffEq : (outputStripSurfRegion out0 desc.outDims (stripOutBand hFull hOut s).1).port.offset
             ch.val (r.val - s * hOut) col.val = surfOffset desc.outDims ch.val r.val col.val := by
           simp only [outputStripSurfRegion, MemPort.offset, surfOffset, hy0Eq]
@@ -1077,12 +1037,12 @@ private theorem validateStripDagHwx_sound_desc
       ∀ (ch : Fin desc.outDims.c) (r : Fin desc.outDims.h) (col : Fin desc.outDims.w),
         elem desc.outDims y ch r col = some (desc.eval hValid xs ch r col) := by
   unfold validateStripDagHwx at hVal; rw [hDesc] at hVal; dsimp only at hVal
-  obtain ⟨_, _, hOutGe1B, hFullDimsOk, hVal⟩ := bind_guard_ok_4_sd hVal
+  obtain ⟨_, _, hOutGe1B, hFullDimsOk, hVal⟩ := bind_guard_ok_4 hVal
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hFullDimsOk
   obtain ⟨hSCountEq, hVal⟩ := bind_guard_beq hVal
   obtain ⟨text, tasks, hSlice, hDecode, hVal⟩ := except_bind_2 hVal
-  obtain ⟨hTGeB, _, hInSzB, hOutSzB, hVal⟩ := bind_guard_ok_4_sd hVal
-  obtain ⟨hInNdB, hOutNdB, hVal⟩ := bind_guard_ok_2_sd hVal
+  obtain ⟨hTGeB, _, hInSzB, hOutSzB, hVal⟩ := bind_guard_ok_4 hVal
+  obtain ⟨hInNdB, hOutNdB, hVal⟩ := bind_guard_ok_2 hVal
   obtain ⟨out0, hOut0, hVal⟩ := bind_requireSome_ok hVal
   obtain ⟨_, hVal⟩ := bind_guard_ok hVal
   obtain ⟨inMap, radii, hInMap, _, hLoop⟩ := except_bind_2 hVal
@@ -1386,31 +1346,8 @@ private theorem outputStripAt_outside_slot
     dst.port.inWrittenRow d.c (y1 - y0) d.w (dst.port.extent d.c (y1 - y0) d.w) b = false := by
   dsimp only [RegionValid] at hDstV
   have ⟨hBase, _, _, _, _, hHi⟩ := outputStripAt_extent_bound hDstV.1 hy01 hy1 hEquiv
-  have hDisj : b < dst.port.base ∨ dst.port.base + dst.port.extent d.c (y1 - y0) d.w ≤ b :=
-    hOut.imp (fun h => hBase ▸ Nat.lt_of_lt_of_le h (Nat.le_add_right _ _)) (Nat.le_trans hHi)
-  exact ⟨memPort_coordOf_disjoint hDstV.2.2.2 hDstV.1 (Nat.sub_pos_of_lt hy01) hDstV.2.2.1 hDisj,
-    memPort_inWrittenRow_false_of_disjoint dst.port d.c (y1 - y0) d.w _ b hDisj⟩
-
-private theorem chw_outside_of_not_both {p : MemPort} {c h w b : Nat}
-    (hLay : p.layout = .chw) (hltBase : ¬ b < p.base)
-    (hNotBoth : let rem := (b - p.base) % p.chanStride
-      ¬(rem / p.rowStride < h ∧ rem % p.rowStride < alignUp (2 * w) 64)) :
-    p.coordOf c h w b = none ∧ p.inWrittenRow c h w (p.extent c h w) b = false := by
-  let rem := (b - p.base) % p.chanStride
-  constructor
-  · unfold MemPort.coordOf; simp only [hltBase, ↓reduceIte, hLay]
-    have hFalse : ¬((b - p.base) / p.chanStride < c ∧
-        rem / p.rowStride < h ∧ rem % p.rowStride % 2 = 0 ∧ rem % p.rowStride / 2 < w) :=
-      fun ⟨_, hy, _, hx⟩ => hNotBoth ⟨hy, Nat.lt_of_lt_of_le (lt_two_mul_of_div2_lt_sd hx) (alignUp64_ge _)⟩
-    exact ite_eq_right hFalse
-  · unfold MemPort.inWrittenRow; rw [hLay]; dsimp only
-    split
-    · rfl
-    · change (decide ((b - p.base) / p.chanStride < c) &&
-        decide (rem / p.rowStride < h) && decide (rem % p.rowStride < alignUp (2 * w) 64)) = false
-      by_cases hy : rem / p.rowStride < h
-      · simp only [decide_eq_false (show ¬(rem % p.rowStride < alignUp (2 * w) 64) from fun h => hNotBoth ⟨hy, h⟩), Bool.and_false]
-      · simp only [decide_eq_false hy, Bool.and_false, Bool.false_and]
+  exact memPort_outside_of_slot_bounds hDstV.2.2.2 hDstV.1 (Nat.sub_pos_of_lt hy01) hDstV.2.2.1
+    (hBase ▸ Nat.le_add_right _ _) hHi hOut
 
 /-- Writing a packed H-strip `[y0, y1)` into slot `slotOff` via any `dst` equivalent to
     `outputStripSurfRegionAt out0 d slotOff y0` preserves EVERY row `r < y0 ∨ y1 ≤ r`
@@ -1498,7 +1435,7 @@ private theorem multiOutputBandMatch_after_write
   rcases hOutsNext with ⟨y', hy'⟩
   refine ⟨y', hy', fun j tj htjLu ch r col hCond => ?_⟩
   have hEvenB : (packedOutOffset outputs j.val + surfOffset (outputs[j]'j.isLt).dims ch.val r.val col.val) % 2 = 0 :=
-    add_mod_zero_of_both (mod2_of_mod64_sd (packedOutOffset_dvd_64 outputs j.val))
+    add_mod_zero_of_both (StripHelpers.mod2_of_mod64 (packedOutOffset_dvd_64 outputs j.val))
       (surfOffset_even (outputs[j]'j.isLt).dims ch.val r.val col.val)
   by_cases hjEq : j.val = oi
   · let oiFin : Fin outputs.size := ⟨oi, hOiLt⟩
@@ -1524,7 +1461,7 @@ private theorem multiOutputBandMatch_after_write
         rw [Nat.add_assoc (packedOutOffset outputs oi) (y0 * _), Nat.add_comm (y0 * surfRow outSpec.dims) (ch.val * surfPlane outSpec.dims),
             Nat.add_assoc (packedOutOffset outputs oi), Nat.add_assoc (packedOutOffset outputs oi),
             Nat.add_assoc (ch.val * surfPlane outSpec.dims), ← Nat.add_mul, Nat.add_sub_of_le hGe0]
-      have hSubLt : r.val - y0 < y1 - y0 := sub_lt_of_le_of_lt_sd hGe0 (hCond.elim (fun h => absurd h hrLt0) And.right)
+      have hSubLt : r.val - y0 < y1 - y0 := StripHelpers.sub_lt_of_le_of_lt hGe0 (hCond.elim (fun h => absurd h hrLt0) And.right)
       unfold elemAt; rw [← hOffEq, hElemsOut ⟨ch.val, hDimEq ▸ ch.isLt⟩ ⟨r.val - y0, hSubLt⟩ ⟨col.val, hDimEq ▸ col.isLt⟩]
       rw [hIdJ] at htjLu
       have hSigEq : (⟨outSpec.dims, outT⟩ : DagVal) = ⟨(outputs[oiFin]'oiFin.isLt).dims, tj⟩ := Option.some.inj (hSubFull.symm.trans htjLu)
@@ -1533,13 +1470,7 @@ private theorem multiOutputBandMatch_after_write
         intro _ _ rfl _ _ hS _ _ _; cases eq_of_heq (Sigma.mk.inj hS).2; rfl
       rw [← hSub outSpec.dims (outputs[oiFin]'oiFin.isLt).dims hDimEq.symm outT tj hSigEq ch r col]
       exact congrArg (fun y => some (outT ⟨ch.val, hDimEq ▸ ch.isLt⟩ y ⟨col.val, hDimEq ▸ col.isLt⟩)) (Fin.ext (Nat.add_sub_of_le hGe0))
-  · have hOutSlot : packedOutOffset outputs j.val + surfOffset (outputs[j]'j.isLt).dims ch.val r.val col.val < packedOutOffset outputs oi ∨
-        packedOutOffset outputs oi + surfSpan outSpec.dims ≤ packedOutOffset outputs j.val + surfOffset (outputs[j]'j.isLt).dims ch.val r.val col.val := by
-      have hOffLt := surfOffset_lt_surfSpan ch.isLt r.isLt col.isLt; simp only [Fin.getElem_fin] at hOffLt ⊢
-      rcases Nat.lt_or_gt_of_ne hjEq with hjLt | hoiLt
-      · exact Or.inl (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hOffLt _) (packedOutOffset_slot_le (outs := outputs) hjLt (Nat.le_of_lt hOiLt)))
-      · have hLe := packedOutOffset_slot_le (outs := outputs) hoiLt (Nat.le_of_lt j.isLt); rw [hSpecEq] at hLe
-        exact Or.inr (Nat.le_trans hLe (Nat.le_add_right _ _))
+  · have hOutSlot := hSpecEq ▸ packedOutOffset_outside_slot (outs := outputs) (j := j) hOiLt hjEq (ch := ch) (r := r) (col := col)
     have ⟨hCoord, hRow⟩ := outputStripAt_outside_slot (out0 := out0) (d := outSpec.dims) hY01 (hSpecH.symm ▸ hY1Le) hDstV hEquiv hOutSlot
     unfold elemAt; rw [hOutPres.2.2 y y' hy hy' _ hEvenB hCoord hRow]
     have hIdNe : outId ≠ (outputs[j]'j.isLt).id := fun hEq => hjEq <|
@@ -1750,12 +1681,12 @@ private theorem validateMultiStripLoop_sound
     unfold validateMultiStripLoop at hLoop; simp only [hsGe, ↓reduceIte] at hLoop
     have hEmpty := guardOk_ok_dag hLoop
     obtain rfl : tasks = [] := by cases tasks with | nil => rfl | cons _ _ => cases hEmpty
-    have hMinEq := min_eq_of_ge_left_sd (hSCountEq ▸ ceilDiv_mul_ge hOutGe1) (Nat.mul_le_mul_right hOut hsGe)
+    have hMinEq := StripHelpers.min_eq_of_ge_left (hSCountEq ▸ ceilDiv_mul_ge hOutGe1) (Nat.mul_le_mul_right hOut hsGe)
     rcases hOutM with ⟨y, hy, hCells⟩
     exact ⟨st, rfl, y, hy, fun oi t htLu ch r col hCond =>
       hCells oi t htLu ch r col (Or.inl (hMinEq.symm ▸ hCond.elim id And.right))⟩
   | rem + 1, s, taskId, tasks, st, hRem, hInM, hOutM, hLoop => by
-    obtain ⟨hsLt, hRemNext⟩ := sub_eq_succ_lt_sd hRem
+    obtain ⟨hsLt, hRemNext⟩ := StripHelpers.sub_eq_succ_lt hRem
     unfold validateMultiStripLoop at hLoop; simp only [Nat.not_le.mpr hsLt, ↓reduceIte] at hLoop
     obtain ⟨hBandOk, hLoop⟩ := bind_guard_ok hLoop; simp only [Bool.and_eq_true, decide_eq_true_eq] at hBandOk
     obtain ⟨⟨_, _⟩, _, hLoop⟩ := except_bind_ok_dag hLoop; dsimp only at hLoop
@@ -1810,7 +1741,7 @@ private theorem multiStrip_unpack_header
       validateMultiStripLoop hwx info out0 desc radii inMap (lastInStripUseOf desc.nodes.toList)
         out0Spec.dims.h out0Spec.dims.w aneOut.stripHeight aneOut.stripCount tasks.size 0 0 tasks.toList = .ok () := by
   unfold validateMultiStripDagHwx at hVal; rw [hDesc] at hVal
-  obtain ⟨_, _, hOutGe1B, hOutNdB, hVal⟩ := bind_guard_ok_4_sd hVal
+  obtain ⟨_, _, hOutGe1B, hOutNdB, hVal⟩ := bind_guard_ok_4 hVal
   obtain ⟨out0Spec, _, hVal⟩ := bind_requireSome_ok hVal
   obtain ⟨hFullOk, hVal⟩ := bind_guard_ok hVal; simp only [Bool.and_eq_true, decide_eq_true_eq] at hFullOk
   obtain ⟨_, hOutsLoop, hVal⟩ := except_bind_ok_dag hVal
@@ -1821,7 +1752,7 @@ private theorem multiStrip_unpack_header
     simpa only [Bool.and_eq_true, beq_iff_eq] using this
   obtain ⟨hSCountEq, hVal⟩ := bind_guard_beq hVal
   obtain ⟨text, tasks, hSlice, hDecode, hVal⟩ := except_bind_2 hVal
-  obtain ⟨hTGeB, hInSzB, hOutSzB, hInNdB, hVal⟩ := bind_guard_ok_4_sd hVal
+  obtain ⟨hTGeB, hInSzB, hOutSzB, hInNdB, hVal⟩ := bind_guard_ok_4 hVal
   obtain ⟨hOutNdSB, hVal⟩ := bind_guard_ok hVal
   obtain ⟨out0, hOut0, hVal⟩ := bind_requireSome_ok hVal
   have hAfterSpan :
