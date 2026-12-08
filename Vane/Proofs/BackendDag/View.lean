@@ -34,58 +34,50 @@ private abbrev canonChwPort (base : Nat) (d : TensorDims) : MemPort :=
 
 private theorem except_bind_elim {ε α β : Type} {P : Prop} {x : Except ε α} {f : α → Except ε β} {b : β}
     (h : (x >>= f) = .ok b) (cont : ∀ a, x = .ok a → f a = .ok b → P) : P := by
-  obtain ⟨a, hx, hf⟩ := ProofHelpers.except_bind_ok h; exact cont a hx hf
-
-private theorem except_bind_2_elim {ε α₁ α₂ β : Type} {P : Prop}
-    {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂} {k : α₁ → α₂ → Except ε β} {b : β}
-    (h : (do let x₁ ← m₁; let x₂ ← m₂ x₁; k x₁ x₂) = .ok b)
-    (cont : ∀ x₁ x₂, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → k x₁ x₂ = .ok b → P) : P := by
-  obtain ⟨x₁, x₂, h1, h2, hk⟩ := except_bind_2 h; exact cont x₁ x₂ h1 h2 hk
-
-private theorem except_bind_4_elim {ε α₁ α₂ α₃ α₄ β : Type} {P : Prop}
-    {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂} {m₃ : α₁ → α₂ → Except ε α₃} {m₄ : α₁ → α₂ → α₃ → Except ε α₄}
-    {k : α₁ → α₂ → α₃ → α₄ → Except ε β} {b : β}
+  cases hx : x with | error _ => rw [hx] at h; cases h | ok a => rw [hx] at h; exact cont a hx h
+private theorem except_bind_2_elim {ε α₁ α₂ β : Type} {P : Prop} {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂}
+    {k : α₁ → α₂ → Except ε β} {b : β} (h : (do let x₁ ← m₁; let x₂ ← m₂ x₁; k x₁ x₂) = .ok b)
+    (cont : ∀ x₁ x₂, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → k x₁ x₂ = .ok b → P) : P :=
+  except_bind_elim h fun x₁ h1 h => except_bind_elim h fun x₂ h2 h => cont x₁ x₂ h1 h2 h
+private theorem except_bind_4_elim {ε α₁ α₂ α₃ α₄ β : Type} {P : Prop} {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂}
+    {m₃ : α₁ → α₂ → Except ε α₃} {m₄ : α₁ → α₂ → α₃ → Except ε α₄} {k : α₁ → α₂ → α₃ → α₄ → Except ε β} {b : β}
     (h : (do let x₁ ← m₁; let x₂ ← m₂ x₁; let x₃ ← m₃ x₁ x₂; let x₄ ← m₄ x₁ x₂ x₃; k x₁ x₂ x₃ x₄) = .ok b)
-    (cont : ∀ x₁ x₂ x₃ x₄, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → m₃ x₁ x₂ = .ok x₃ → m₄ x₁ x₂ x₃ = .ok x₄ →
-      k x₁ x₂ x₃ x₄ = .ok b → P) : P := by
-  obtain ⟨x₁, x₂, x₃, x₄, h1, h2, h3, h4, hk⟩ := except_bind_4 h; exact cont x₁ x₂ x₃ x₄ h1 h2 h3 h4 hk
-
-private theorem except_bind_6_elim {ε α₁ α₂ α₃ α₄ α₅ α₆ β : Type} {P : Prop}
-    {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂} {m₃ : α₁ → α₂ → Except ε α₃}
-    {m₄ : α₁ → α₂ → α₃ → Except ε α₄} {m₅ : α₁ → α₂ → α₃ → α₄ → Except ε α₅}
-    {m₆ : α₁ → α₂ → α₃ → α₄ → α₅ → Except ε α₆}
-    {k : α₁ → α₂ → α₃ → α₄ → α₅ → α₆ → Except ε β} {b : β}
+    (cont : ∀ x₁ x₂ x₃ x₄, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → m₃ x₁ x₂ = .ok x₃ → m₄ x₁ x₂ x₃ = .ok x₄ → k x₁ x₂ x₃ x₄ = .ok b → P) : P :=
+  except_bind_2_elim h fun x₁ x₂ h1 h2 h => except_bind_2_elim h fun x₃ x₄ h3 h4 h => cont x₁ x₂ x₃ x₄ h1 h2 h3 h4 h
+private theorem except_bind_6_elim {ε α₁ α₂ α₃ α₄ α₅ α₆ β : Type} {P : Prop} {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂}
+    {m₃ : α₁ → α₂ → Except ε α₃} {m₄ : α₁ → α₂ → α₃ → Except ε α₄} {m₅ : α₁ → α₂ → α₃ → α₄ → Except ε α₅}
+    {m₆ : α₁ → α₂ → α₃ → α₄ → α₅ → Except ε α₆} {k : α₁ → α₂ → α₃ → α₄ → α₅ → α₆ → Except ε β} {b : β}
     (h : (do let x₁ ← m₁; let x₂ ← m₂ x₁; let x₃ ← m₃ x₁ x₂; let x₄ ← m₄ x₁ x₂ x₃;
              let x₅ ← m₅ x₁ x₂ x₃ x₄; let x₆ ← m₆ x₁ x₂ x₃ x₄ x₅; k x₁ x₂ x₃ x₄ x₅ x₆) = .ok b)
-    (cont : ∀ x₁ x₂ x₃ x₄ x₅ x₆, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → m₃ x₁ x₂ = .ok x₃ →
-      m₄ x₁ x₂ x₃ = .ok x₄ → m₅ x₁ x₂ x₃ x₄ = .ok x₅ → m₆ x₁ x₂ x₃ x₄ x₅ = .ok x₆ →
-      k x₁ x₂ x₃ x₄ x₅ x₆ = .ok b → P) : P := by
-  obtain ⟨x₁, x₂, x₃, x₄, x₅, x₆, h1, h2, h3, h4, h5, h6, hk⟩ := except_bind_6 h
-  exact cont x₁ x₂ x₃ x₄ x₅ x₆ h1 h2 h3 h4 h5 h6 hk
-
-private theorem requireNone_elim {α β : Type} {P : Prop} {o : Option α} {msg : α → String}
-    {k : Unit → Except String β} {r : β} (h : (requireNone o msg >>= k) = .ok r)
-    (cont : o = none → k () = .ok r → P) : P := by
+    (cont : ∀ x₁ x₂ x₃ x₄ x₅ x₆, m₁ = .ok x₁ → m₂ x₁ = .ok x₂ → m₃ x₁ x₂ = .ok x₃ → m₄ x₁ x₂ x₃ = .ok x₄ →
+      m₅ x₁ x₂ x₃ x₄ = .ok x₅ → m₆ x₁ x₂ x₃ x₄ x₅ = .ok x₆ → k x₁ x₂ x₃ x₄ x₅ x₆ = .ok b → P) : P :=
+  except_bind_2_elim h fun x₁ x₂ h1 h2 h => except_bind_4_elim h fun x₃ x₄ x₅ x₆ h3 h4 h5 h6 h =>
+    cont x₁ x₂ x₃ x₄ x₅ x₆ h1 h2 h3 h4 h5 h6 h
+private theorem requireNone_elim {α β : Type} {P : Prop} {o : Option α} {msg : α → String} {k : Unit → Except String β} {r : β}
+    (h : (requireNone o msg >>= k) = .ok r) (cont : o = none → k () = .ok r → P) : P := by
   unfold requireNone at h; cases o with | some _ => cases h | none => exact cont rfl h
-
-private theorem guardOk_elim {β : Type} {P : Prop} {c : Bool} {msg : String}
-    {k : Unit → Except String β} {r : β} (h : (guardOk c msg >>= k) = .ok r)
-    (cont : c = true → k () = .ok r → P) : P := by
+private theorem guardOk_elim {β : Type} {P : Prop} {c : Bool} {msg : String} {k : Unit → Except String β} {r : β}
+    (h : (guardOk c msg >>= k) = .ok r) (cont : c = true → k () = .ok r → P) : P := by
   unfold guardOk at h; cases c with | false => cases h | true => exact cont rfl h
-
 private theorem guardOk_4_elim {β : Type} {P : Prop} {c1 c2 c3 c4 : Bool} {m1 m2 m3 m4 : String}
     {k : Unit → Except String β} {r : β}
     (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ => guardOk c4 m4 >>= k) = .ok r)
-    (cont : c1 = true → c2 = true → c3 = true → c4 = true → k () = .ok r → P) : P := by
-  apply guardOk_elim h; intro h1 h; apply guardOk_elim h; intro h2 h
-  apply guardOk_elim h; intro h3 h; exact guardOk_elim h (cont h1 h2 h3)
-
+    (cont : c1 = true → c2 = true → c3 = true → c4 = true → k () = .ok r → P) : P :=
+  guardOk_elim h fun h1 h => guardOk_elim h fun h2 h => guardOk_elim h fun h3 h => guardOk_elim h (cont h1 h2 h3)
 private theorem guardOk_5_elim {β : Type} {P : Prop} {c1 c2 c3 c4 c5 : Bool} {m1 m2 m3 m4 m5 : String}
     {k : Unit → Except String β} {r : β}
     (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ =>
           guardOk c4 m4 >>= fun _ => guardOk c5 m5 >>= k) = .ok r)
-    (cont : c1 = true → c2 = true → c3 = true → c4 = true → c5 = true → k () = .ok r → P) : P := by
-  apply guardOk_elim h; intro h1 h; exact guardOk_4_elim h (cont h1)
+    (cont : c1 = true → c2 = true → c3 = true → c4 = true → c5 = true → k () = .ok r → P) : P :=
+  guardOk_elim h fun h1 h => guardOk_4_elim h (cont h1)
+private theorem except_bne_eq_ok {α β : Type} [BEq α] [LawfulBEq α] {a b : α}
+    {err : Except String Unit} {k : Except String β} {r : β} (h : a = b) (hk : k = .ok r) :
+    (if (a != b) = true then err >>= fun _ => k else k) = .ok r := by
+  rw [h, bne_self_eq_false, ite_eq_right Bool.false_ne_true]; exact hk
+private theorem except_not_eq_ok {β : Type} {c : Bool}
+    {err : Except String Unit} {k : Except String β} {r : β} (h : c = true) (hk : k = .ok r) :
+    (if (!c) = true then err >>= fun _ => k else k) = .ok r := by
+  rw [h, Bool.not_true, ite_eq_right Bool.false_ne_true]; exact hk
 
 private theorem ite_pair_eq {α β : Type} (b : Bool) (a₁ a₂ : α) (b₁ b₂ : β) :
     (if b = true then (a₁, b₁) else (a₂, b₂)) = (if b = true then a₁ else a₂, if b = true then b₁ else b₂) := by
@@ -150,12 +142,15 @@ private theorem stepNeView_eq_ok {info : HwxInfo} {ws : Array DecodedWrite} {st 
       (List.range w).all fun x => (srcBuf.getD (src.offset ni ch y x / 2) none).isSome) = true := by
     simp only [List.all_eq_true, List.mem_range]; exact hAllRead
   unfold Machine.stepNeView
-  simp only [hKnown, hDims, hTh, hCtrl, hDecSrc, hDecDst, ite_pair_eq ctrl.transposeCW w c c w,
-    hSrcDstDisj, hDecSrcSt, hDecDstSt, hL2Ok, hReadSrc, hAllB, Bool.not_true, Bool.false_eq_true,
-    ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb]
-  cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
-  | none => rfl
-  | some s2 => simp only [checkDisabledSrc2_elim hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  rw [hKnown]; dsimp only
+  apply except_bind_eq_ok hDims; dsimp only
+  apply except_bind_eq_ok hTh; apply except_bind_eq_ok hCtrl
+  cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) <;> (
+    try (dsimp only; apply except_bne_eq_ok (checkDisabledSrc2_elim hSrc2 _ hs2))
+    rw [ite_pair_eq ctrl.transposeCW w c c w]; dsimp only
+    exact except_bind_eq_ok hDecSrc <| except_bind_eq_ok hDecDst <| except_bind_eq_ok hSrcDstDisj <|
+      except_bind_eq_ok hDecSrcSt <| except_bind_eq_ok hDecDstSt <| except_bind_eq_ok hL2Ok <|
+      except_bind_eq_ok hReadSrc <| except_not_eq_ok hAllB <| except_bind_eq_ok hWb rfl)
 
 -- ============================================================================
 -- 1. General 4D DMA `NeViewDstPort` Geometry & Write Lemmas
@@ -169,7 +164,7 @@ private theorem decodeNeViewDstPort_dma_props {info : HwxInfo} {ws : Array Decod
     dst.base % 64 = 0 ∧ dst.hStride % 64 = 0 ∧ dst.cStride % 64 = 0 ∧ dst.nStride % 64 = 0 ∧
     dst.target ≠ .l2 ∧ (∀ a sp, dst.target ≠ .inputSurf a sp) ∧
     neViewAxisOrderOk (alignUp (2 * outW) 64) da sa db sb dc sc = true := by
-  have ⟨⟨hBase, hRest⟩, hNotIn⟩ := decodeNeViewDstPort_props hOk
+  rcases decodeNeViewDstPort_props hOk with ⟨⟨hBase, hRest⟩, hNotIn⟩
   simp only [hDma, Bool.false_eq_true, ↓reduceIte] at hRest
   rcases hRest with ⟨hNotL2, hH, hC, hN, hAx⟩
   exact ⟨hBase, hH, hC, hN, hNotL2, hNotIn, hAx⟩
@@ -287,7 +282,7 @@ private theorem canonChw_inWrittenRow_false_imp_disjoint {base : Nat} {d : Tenso
   · right; by_cases hGe : base + (canonChwPort base d).extent d.c d.h d.w ≤ b; · exact hGe
     · exfalso
       have hRowDvd : surfRow d % 64 = 0 := alignUp64_dvd _
-      have hRowPos : 0 < surfRow d := Nat.lt_of_lt_of_le (Nat.mul_pos (by decide) hdPos.2.2) (alignUp64_ge _)
+      have hRowPos : 0 < surfRow d := Nat.lt_of_lt_of_le (Nat.mul_pos Nat.two_pos hdPos.2.2) (alignUp64_ge _)
       have hPlanePos : 0 < surfPlane d := Nat.mul_pos hdPos.2.1 hRowPos
       have hExtEq : (canonChwPort base d).extent d.c d.h d.w = d.c * surfPlane d := by
         unfold canonChwPort MemPort.extent; dsimp only
@@ -303,6 +298,12 @@ private theorem canonChw_inWrittenRow_false_imp_disjoint {base : Nat} {d : Tenso
       have hxbLt : (b - base) % surfPlane d % surfRow d < alignUp (2 * d.w) 64 := Nat.mod_lt _ hRowPos
       unfold canonChwPort MemPort.inWrittenRow at hRowF
       simp only [hlt, hGe, hchLt, hyLt, hxbLt, decide_true, Bool.and_self] at hRowF; cases hRowF
+
+private theorem view_singleton_out_any (out0 : ValidatedSurface) (y : Surface UInt16) :
+    (#[(out0, y)] : Array (ValidatedSurface × Surface UInt16)).any
+      (fun p => p.1.sect.addr == out0.sect.addr) = true := by
+  rw [← Array.any_toList]
+  exact List.any_eq_true.mpr ⟨(out0, y), List.mem_singleton_self _, beq_self_eq_true _⟩
 
 private theorem writeNeViewBuf_step_canonChw
     {st : ProgState} {out0 : ValidatedSurface} {dst : NeViewDstPort} {batchN outC h outW : Nat} {outDims : TensorDims}
@@ -364,8 +365,10 @@ private theorem writeNeViewBuf_step_canonChw
     simp only [ht, beq_iff_eq] at hOutMatch; subst hOutMatch
     let y' := writeNeViewDstRegion y0 dst batchN outC h outW (dst.extent batchN outC h outW) val
     let st' : ProgState := { st with outputs := #[(out0, y')] }
-    refine ⟨st', by unfold ProgState.writeNeViewBuf; rw [ht, hy0]; simp [st', y'], ⟨y', rfl⟩,
-      ⟨y', by simp only [dstReg, ProgState.readBuf, ht, st', beq_self_eq_true, Array.find?_singleton, ↓reduceIte], hReadSame y0⟩,
+    refine ⟨st', by
+        unfold ProgState.writeNeViewBuf; rw [ht, hy0]; dsimp only
+        rw [view_singleton_out_any out0 y0]; simp only [↓reduceIte, Array.map_singleton, beq_self_eq_true, st', y'],
+      ⟨y', rfl⟩, ⟨y', by simp only [dstReg, ProgState.readBuf, ht, st', beq_self_eq_true, Array.find?_singleton, ↓reduceIte], hReadSame y0⟩,
       ⟨rfl, fun hne => absurd ht (hne _ _), fun y1 y2 hy1 hy2 b hbEv _ hRowF => by
         rw [hy0] at hy1; simp only [st', Array.mk.injEq, List.cons.injEq, Prod.mk.injEq] at hy1 hy2
         rw [← hy1.1.2, ← hy2.1.2]
@@ -376,9 +379,7 @@ private theorem writeNeViewBuf_step_canonChw
     | inputSurf _ _ | l2 | scratch _ => exact ⟨buf, by simpa only [ProgState.readBuf, hlt, st'] using hRead, hElem⟩
     | outputSurf a2 sp2 =>
       by_cases ha : a2 = out0.sect.addr
-      · subst ha
-        simp only [ProgState.readBuf, hlt, hy0, beq_self_eq_true, Array.find?_singleton, ↓reduceIte, Except.ok.injEq] at hRead
-        subst hRead
+      · subst ha; simp only [ProgState.readBuf, hlt, hy0, beq_self_eq_true, Array.find?_singleton, ↓reduceIte, Except.ok.injEq] at hRead; subst hRead
         exact ⟨y', by simp only [ProgState.readBuf, hlt, st', beq_self_eq_true, Array.find?_singleton, ↓reduceIte],
           hReadLive y0 liveReg liveD liveT hLiveV hElem (by rw [ht, hlt]; exact beq_self_eq_true _) hDisj⟩
       · simp only [ProgState.readBuf, hlt, hy0, Array.find?_singleton, beq_eq_false_iff_ne.mpr (Ne.symm ha)] at hRead; cases hRead
@@ -388,15 +389,12 @@ private theorem writeNeViewBuf_step_canonChw
     refine ⟨st', by unfold ProgState.writeNeViewBuf; rw [ht], ⟨y0, hy0⟩,
       ⟨sc', by simp only [dstReg, ProgState.readBuf, ht, st'], hReadSame st.scratch⟩,
       ⟨rfl, fun _ => rfl, fun y1 y2 hy1 hy2 _ _ _ _ => by
-        rw [hy0] at hy1; simp only [st', hy0, Array.mk.injEq, List.cons.injEq, Prod.mk.injEq] at hy1 hy2
-        rw [← hy1.1.2, ← hy2.1.2]⟩,
-      fun liveReg liveD liveT hLiveV ⟨buf, hRead, hElem⟩ hDisj => ?_⟩
-    cases hlt : liveReg.target with
-    | inputSurf _ _ | outputSurf _ _ | l2 => exact ⟨buf, by simpa only [ProgState.readBuf, hlt, st'] using hRead, hElem⟩
-    | scratch sc2 =>
-      simp only [ProgState.readBuf, hlt, Except.ok.injEq] at hRead; subst hRead
-      exact ⟨sc', by simp only [ProgState.readBuf, hlt, st'],
-        hReadLive st.scratch liveReg liveD liveT hLiveV hElem (by rw [ht, hlt]; rfl) hDisj⟩
+        rw [hy0] at hy1; simp only [st', hy0, Array.mk.injEq, List.cons.injEq, Prod.mk.injEq] at hy1 hy2; rw [← hy1.1.2, ← hy2.1.2]⟩,
+      fun liveReg liveD liveT hLiveV ⟨buf, hRead, hElem⟩ hDisj => by
+        cases hlt : liveReg.target with
+        | scratch _ => simp only [ProgState.readBuf, hlt, Except.ok.injEq] at hRead; subst hRead
+                       exact ⟨sc', by simp only [ProgState.readBuf, hlt, st'], hReadLive st.scratch liveReg liveD liveT hLiveV hElem (by rw [ht, hlt]; rfl) hDisj⟩
+        | _ => exact ⟨buf, by simpa only [ProgState.readBuf, hlt, st'] using hRead, hElem⟩⟩
 
 /-- Shared final assembly for DMA `.neView` tasks writing canonical CHW `outDims`. -/
 private theorem neView_dma_step_sound
@@ -477,29 +475,22 @@ private theorem reshape_offset_match {base : Nat} {inDims outDims : TensorDims} 
   intro flat inHw
   have hFlatLt : flat < inDims.c * inHw := flat_lt_inDims hCount ch r col
   rcases hLayout with ⟨⟨hwEq, hhSt⟩, hcSt⟩ | ⟨⟨hDense, hhSt⟩, hcSt⟩
-  · let row := ch.val * outDims.h + r.val
-    let q := row / inDims.h; let s := row % inDims.h
-    have hs : s < inDims.h := Nat.mod_lt _ hInPos.2.1
-    have hCol : col.val < inDims.w := hwEq ▸ col.isLt
+  · let row := ch.val * outDims.h + r.val; let q := row / inDims.h; let s := row % inDims.h
+    have hs : s < inDims.h := Nat.mod_lt _ hInPos.2.1; have hCol : col.val < inDims.w := hwEq ▸ col.isLt
     have hRowEq : q * inDims.h + s = row := by rw [Nat.mul_comm, Nat.div_add_mod]
     have hFlatEq : flat = q * inHw + (s * inDims.w + col.val) := by
-      have hFlatW : flat = row * inDims.w + col.val := by simp only [flat, row, hwEq]
-      dsimp only [inHw]; rw [hFlatW, ← hRowEq, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+      dsimp only [inHw]; rw [show flat = row * inDims.w + col.val by simp only [flat, row, hwEq], ← hRowEq, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
     rcases div_mod_linear (a := q) (mul_add_lt_mul hs hCol) with ⟨hd1, hm1⟩
     rcases div_mod_linear (a := s) hCol with ⟨hd2, hm2⟩
     unfold NeViewSrcPort.offset canonChwPort MemPort.offset
-    rw [hBase, mul_eq_of_eq_one_or_eq ch.isLt hcSt, mul_eq_of_eq_one_or_eq r.isLt hhSt,
-      hFlatEq, hd1, hm1, hd2, hm2]
+    rw [hBase, mul_eq_of_eq_one_or_eq ch.isLt hcSt, mul_eq_of_eq_one_or_eq r.isLt hhSt, hFlatEq, hd1, hm1, hd2, hm2]
     simp only [Nat.zero_mul, Nat.add_zero, surfPlane]
-    rw [Nat.add_assoc base, ← Nat.mul_assoc ch.val, ← Nat.add_mul,
-      Nat.add_assoc base (q * _), ← Nat.mul_assoc q, ← Nat.add_mul, hRowEq]
+    rw [Nat.add_assoc base, ← Nat.mul_assoc ch.val, ← Nat.add_mul, Nat.add_assoc base (q * _), ← Nat.mul_assoc q, ← Nat.add_mul, hRowEq]
   · have hLhs : src.offset 0 ch.val r.val col.val = base + 2 * flat := by
-      unfold NeViewSrcPort.offset
-      rw [hBase, mul_eq_of_eq_one_or_eq ch.isLt hcSt, mul_eq_of_eq_one_or_eq r.isLt hhSt]
+      unfold NeViewSrcPort.offset; rw [hBase, mul_eq_of_eq_one_or_eq ch.isLt hcSt, mul_eq_of_eq_one_or_eq r.isLt hhSt]
       simp only [Nat.zero_mul, Nat.add_zero, flat]
       rw [Nat.add_mul, Nat.mul_add, Nat.mul_add,
-        show ch.val * (2 * outDims.h * outDims.w) = 2 * (ch.val * outDims.h * outDims.w) by
-          rw [Nat.mul_assoc 2, Nat.mul_left_comm, ← Nat.mul_assoc ch.val],
+        show ch.val * (2 * outDims.h * outDims.w) = 2 * (ch.val * outDims.h * outDims.w) by rw [Nat.mul_assoc 2, Nat.mul_left_comm, ← Nat.mul_assoc ch.val],
         Nat.mul_left_comm r.val 2, Nat.add_assoc base, Nat.add_assoc base]
     rw [hLhs]; unfold canonChwPort MemPort.offset
     rcases hDense with hw32 | ⟨hc1, hh1⟩
@@ -509,12 +500,10 @@ private theorem reshape_offset_match {base : Nat} {inDims outDims : TensorDims} 
       rw [hRowEq, hPlaneEq]; dsimp only
       have hRecomb : (flat / inHw) * inHw + ((flat % inHw) / inDims.w) * inDims.w + (flat % inHw) % inDims.w = flat := by
         rw [Nat.add_assoc, Nat.mul_comm ((flat % inHw) / inDims.w), Nat.div_add_mod, Nat.mul_comm (flat / inHw), Nat.div_add_mod]
-      rw [Nat.add_assoc base, Nat.add_assoc base, Nat.mul_left_comm (flat / inHw) 2,
-        Nat.mul_left_comm ((flat % inHw) / inDims.w) 2, ← Nat.mul_add, ← Nat.mul_add, hRecomb]
+      rw [Nat.add_assoc base, Nat.add_assoc base, Nat.mul_left_comm (flat / inHw) 2, Nat.mul_left_comm ((flat % inHw) / inDims.w) 2, ← Nat.mul_add, ← Nat.mul_add, hRecomb]
     · have hLtHw : flat < inHw := by rw [hc1, Nat.one_mul] at hFlatLt; exact hFlatLt
       have hLtW : flat < inDims.w := by simpa only [inHw, hh1, Nat.one_mul] using hLtHw
-      rw [Nat.div_eq_of_lt hLtHw, Nat.mod_eq_of_lt hLtHw, Nat.div_eq_of_lt hLtW, Nat.mod_eq_of_lt hLtW]
-      simp only [Nat.zero_mul, Nat.add_zero]
+      rw [Nat.div_eq_of_lt hLtHw, Nat.mod_eq_of_lt hLtHw, Nat.div_eq_of_lt hLtW, Nat.mod_eq_of_lt hLtW]; simp only [Nat.zero_mul, Nat.add_zero]
 
 private theorem writeNeViewBuf_batch1_ignore_ni {st : ProgState} {dst : NeViewDstPort} {c h w : Nat}
     (val : Nat → Nat → Nat → Nat → Option UInt16)
@@ -545,7 +534,7 @@ private theorem neView_l2_stage_disjoint {target : Target} {ws : Array DecodedWr
   | some s =>
     simp only [hss, Option.toList_some, Option.toList_none, List.append_nil, List.mem_singleton] at hr; subst hr
     have hBase3 : (dst.toMemRegion3D outDims.c outDims.h outDims.w).port.base = dst.base := by
-      unfold NeViewDstPort.toMemRegion3D; split <;> rfl
+      unfold NeViewDstPort.toMemRegion3D; cases dst.isL2 <;> rfl
     rw [hss] at hL2Ok
     simp only [neViewL2Accesses, hL2, Option.map_some, Option.map_none, Option.toList_some, Option.toList_none, List.append_nil] at hL2Ok
     rw [hBase3, ← hDstExt]
@@ -568,15 +557,13 @@ theorem validateDagReshape_sound
       let inHw := inDims.h * inDims.w
       have hInHwPos : 0 < inHw := Nat.mul_pos hInPos.2.1 hInPos.2.2
       have hFlatLt : flat < inDims.c * inHw := by
-        have hA : ch.val * outDims.h + r.val < outDims.c * outDims.h := by
-          have h2 : (ch.val + 1) * outDims.h ≤ outDims.c * outDims.h := Nat.mul_le_mul_right _ ch.isLt
-          rw [Nat.add_mul, Nat.one_mul] at h2; omega
-        have hB : (ch.val * outDims.h + r.val + 1) * outDims.w ≤ outDims.c * outDims.h * outDims.w :=
-          Nat.mul_le_mul_right _ hA
-        rw [Nat.add_mul, Nat.one_mul] at hB
-        have hcol := col.isLt
-        have hAssoc : inDims.c * inHw = inDims.c * inDims.h * inDims.w := (Nat.mul_assoc ..).symm
-        omega
+        have hA : ch.val * outDims.h + r.val < outDims.c * outDims.h :=
+          Nat.lt_of_lt_of_le (Nat.add_lt_add_left r.isLt _)
+            (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ ch.isLt)
+        have hB : (ch.val * outDims.h + r.val) * outDims.w + col.val < outDims.c * outDims.h * outDims.w :=
+          Nat.lt_of_lt_of_le (Nat.add_lt_add_left col.isLt _)
+            (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hA)
+        rw [← Nat.mul_assoc, hCount]; exact hB
       let v := t ⟨flat / inHw, Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
         ⟨(flat % inHw) / inDims.w, Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact Nat.mod_lt _ hInHwPos)⟩
         ⟨(flat % inHw) % inDims.w, Nat.mod_lt _ hInPos.2.2⟩
@@ -596,7 +583,8 @@ theorem validateDagReshape_sound
   intro outT
   unfold validateDagReshape at hVal
   apply requireNone_elim hVal; clear hVal; intro hKnown hVal
-  apply except_bind_6_elim hVal; clear hVal; intro ⟨batchN, c, h, w⟩ _ th ctrl _ _ hDims hDimsEq hTh hCtrl hNotT hSrc2 hVal
+  apply except_bind_6_elim hVal; clear hVal; intro dTup _ th ctrl _ _ hDims hDimsEq hTh hCtrl hNotT hSrc2 hVal
+  rcases dTup with ⟨batchN, c, h, w⟩; dsimp only at hDimsEq hTh hCtrl hVal
   apply except_bind_elim hVal; clear hVal; intro src hDecSrc hVal
   apply guardOk_5_elim hVal; clear hVal; intro _ hCanonEq hSrcTB _ hLayB hVal
   apply except_bind_elim hVal; clear hVal; intro dst hDecDst hVal
@@ -672,15 +660,15 @@ theorem validPerm4_cases {perm : Array Nat}
     (hSz : perm.size = 4) (h0 : perm[0]! = 0) (hV : isValidPerm perm = true) :
     perm = #[0, 1, 2, 3] ∨ perm = #[0, 1, 3, 2] ∨ perm = #[0, 2, 1, 3] ∨
     perm = #[0, 2, 3, 1] ∨ perm = #[0, 3, 1, 2] ∨ perm = #[0, 3, 2, 1] := by
-  have ⟨b, c, d, hEq⟩ : ∃ b c d, perm = #[0, b, c, d] := by
+  obtain ⟨b, c, d, hEq⟩ : ∃ b c d, perm = #[0, b, c, d] := by
     rcases perm with ⟨_ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | _⟩⟩⟩⟩⟩ <;> try cases hSz
     exact ⟨b, c, d, congrArg (fun x => #[x, b, c, d]) h0⟩
   subst hEq; unfold isValidPerm at hV
   simp only [Bool.and_eq_true, Array.all_eq_true, decide_eq_true_eq, listNodupB, Bool.not_eq_true'] at hV
   have hsz4 : (#[0, b, c, d] : Array Nat).size = 4 := rfl
-  have hb : b < 4 := hV.1 1 (hsz4 ▸ by decide)
-  have hc : c < 4 := hV.1 2 (hsz4 ▸ by decide)
-  have hd : d < 4 := hV.1 3 (hsz4 ▸ by decide)
+  have hb : b < 4 := hV.1 1 (hsz4 ▸ Nat.lt_of_succ_le (Nat.le_of_ble_eq_true rfl))
+  have hc : c < 4 := hV.1 2 (hsz4 ▸ Nat.lt_of_succ_le (Nat.le_of_ble_eq_true rfl))
+  have hd : d < 4 := hV.1 3 (hsz4 ▸ Nat.lt_of_succ_le (Nat.le_of_ble_eq_true rfl))
   rcases elem_cons_false hV.2.1 with ⟨hb0, h1⟩
   rcases elem_cons_false h1 with ⟨hc0, h2⟩
   rcases elem_cons_false h2 with ⟨hd0, _⟩
@@ -794,34 +782,29 @@ private theorem transpose_plain_branch
     rw [mul_eq_of_eq_one_or_eq ch.isLt hSrcSt.1, mul_eq_of_eq_one_or_eq r.isLt hSrcSt.2]
     clear hSrcSt hDstSt hExtEq hDstOff hCanonRead hNorm hDstDma
     have hZ : ∀ {k n : Nat}, k < n → n = 1 → k = 0 := fun hk hn => Nat.lt_one_iff.mp (hn ▸ hk)
+    have hL : ∀ {k a b : Nat}, k < a → a = b → k < b := fun hk h => h ▸ hk
     rcases hPermCases with rfl | rfl | rfl | rfl | rfl | rfl
-    · change outDims.c = inDims.c at hOutC; change outDims.h = inDims.h at hOutH; change outDims.w = inDims.w at hOutW
-      exact ⟨⟨ch.val, hOutC ▸ ch.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩, ⟨col.val, hOutW ▸ col.isLt⟩, rfl, transposeOut_eq _ _ _ rfl rfl rfl⟩
-    · change outDims.c = inDims.c at hOutC; change outDims.h = inDims.w at hOutH; change outDims.w = inDims.h at hOutW
-      rcases hWPres.resolve_left (by decide) with ⟨hInW1, hOutW1⟩
-      exact ⟨⟨ch.val, hOutC ▸ ch.isLt⟩, ⟨col.val, hOutW ▸ col.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩,
+    · exact ⟨⟨ch.val, hL ch.isLt hOutC⟩, ⟨r.val, hL r.isLt hOutH⟩, ⟨col.val, hL col.isLt hOutW⟩, rfl, transposeOut_eq _ _ _ rfl rfl rfl⟩
+    · rcases hWPres.resolve_left (fun h => by cases h) with ⟨hInW1, hOutW1⟩
+      exact ⟨⟨ch.val, hL ch.isLt hOutC⟩, ⟨col.val, hL col.isLt hOutW⟩, ⟨r.val, hL r.isLt hOutH⟩,
         by change src.base + ch.val * surfPlane inDims + r.val * 2 + 2 * col.val = _
            rw [hZ col.isLt hOutW1, hZ r.isLt (hOutH.trans hInW1)]; simp only [Nat.zero_mul, Nat.mul_zero, Nat.add_zero],
         transposeOut_eq _ _ _ rfl rfl rfl⟩
-    · change outDims.c = inDims.h at hOutC; change outDims.h = inDims.c at hOutH; change outDims.w = inDims.w at hOutW
-      exact ⟨⟨r.val, hOutH ▸ r.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩, ⟨col.val, hOutW ▸ col.isLt⟩,
+    · exact ⟨⟨r.val, hL r.isLt hOutH⟩, ⟨ch.val, hL ch.isLt hOutC⟩, ⟨col.val, hL col.isLt hOutW⟩,
         by change src.base + ch.val * surfRow inDims + r.val * surfPlane inDims + 2 * col.val = _; rw [Nat.add_right_comm src.base],
         transposeOut_eq _ _ _ rfl rfl rfl⟩
-    · change outDims.c = inDims.h at hOutC; change outDims.h = inDims.w at hOutH; change outDims.w = inDims.c at hOutW
-      rcases hWPres.resolve_left (by decide) with ⟨hInW1, hOutW1⟩
-      exact ⟨⟨col.val, hOutW ▸ col.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩,
+    · rcases hWPres.resolve_left (fun h => by cases h) with ⟨hInW1, hOutW1⟩
+      exact ⟨⟨col.val, hL col.isLt hOutW⟩, ⟨ch.val, hL ch.isLt hOutC⟩, ⟨r.val, hL r.isLt hOutH⟩,
         by change src.base + ch.val * surfRow inDims + r.val * 2 + 2 * col.val = _
            rw [hZ col.isLt hOutW1, hZ r.isLt (hOutH.trans hInW1)]; simp only [Nat.zero_mul, Nat.mul_zero, Nat.add_zero],
         transposeOut_eq _ _ _ rfl rfl rfl⟩
-    · change outDims.c = inDims.w at hOutC; change outDims.h = inDims.c at hOutH; change outDims.w = inDims.h at hOutW
-      rcases hWPres.resolve_left (by decide) with ⟨hInW1, hOutW1⟩
-      exact ⟨⟨r.val, hOutH ▸ r.isLt⟩, ⟨col.val, hOutW ▸ col.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩,
+    · rcases hWPres.resolve_left (fun h => by cases h) with ⟨hInW1, hOutW1⟩
+      exact ⟨⟨r.val, hL r.isLt hOutH⟩, ⟨col.val, hL col.isLt hOutW⟩, ⟨ch.val, hL ch.isLt hOutC⟩,
         by change src.base + ch.val * 2 + r.val * surfPlane inDims + 2 * col.val = _
            rw [hZ col.isLt hOutW1, hZ ch.isLt (hOutC.trans hInW1)]; simp only [Nat.zero_mul, Nat.mul_zero, Nat.add_zero],
         transposeOut_eq _ _ _ rfl rfl rfl⟩
-    · change outDims.c = inDims.w at hOutC; change outDims.h = inDims.h at hOutH; change outDims.w = inDims.c at hOutW
-      rcases hWPres.resolve_left (by decide) with ⟨hInW1, hOutW1⟩
-      exact ⟨⟨col.val, hOutW ▸ col.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩,
+    · rcases hWPres.resolve_left (fun h => by cases h) with ⟨hInW1, hOutW1⟩
+      exact ⟨⟨col.val, hL col.isLt hOutW⟩, ⟨r.val, hL r.isLt hOutH⟩, ⟨ch.val, hL ch.isLt hOutC⟩,
         by change src.base + ch.val * 2 + r.val * surfRow inDims + 2 * col.val = _
            rw [hZ col.isLt hOutW1, hZ ch.isLt (hOutC.trans hInW1)]; simp only [Nat.zero_mul, Nat.mul_zero, Nat.add_zero],
         transposeOut_eq _ _ _ rfl rfl rfl⟩
@@ -949,27 +932,24 @@ private theorem transpose_tmode_branch
       ∃ ni oc y ox, ni < batchN ∧ oc < w ∧ y < h ∧ ox < c ∧
         dst.offset ni oc y ox = (canonChwPort dst.base outDims).offset ch.val r.val col.val ∧
         (srcBuf.getD (src.offset ni ox y oc / 2) none).map neNorm = some (TransposeOutT inDims outDims perm t ch r col)) := by
+  have hL : ∀ {k a b : Nat}, k < a → a = b → k < b := fun hk h => h ▸ hk
   rcases hPermCases with rfl | rfl | rfl | rfl | rfl | rfl
   · exact absurd rfl hTGuard
-  · change outDims.c = inDims.c at hOutC; change outDims.h = inDims.w at hOutH; change outDims.w = inDims.h at hOutW
-    exact tmode_nch_branch (surfPlane inDims) (surfRow inDims) (hOutC.symm ▸ hInPos.1) hNorm hDstDma hOutH
+  · exact tmode_nch_branch (surfPlane inDims) (surfRow inDims) (hOutC.symm ▸ hInPos.1) hNorm hDstDma hOutH
       hTChecks hOutC.symm hOutW.symm rfl rfl rfl rfl hCanonRead fun ch r col =>
-      ⟨⟨ch.val, hOutC ▸ ch.isLt⟩, ⟨col.val, hOutW ▸ col.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩, rfl, transposeOut_eq _ _ _ rfl rfl rfl⟩
+      ⟨⟨ch.val, hL ch.isLt hOutC⟩, ⟨col.val, hL col.isLt hOutW⟩, ⟨r.val, hL r.isLt hOutH⟩, rfl, transposeOut_eq _ _ _ rfl rfl rfl⟩
   · exact absurd rfl hTGuard
-  · change outDims.c = inDims.h at hOutC; change outDims.h = inDims.w at hOutH; change outDims.w = inDims.c at hOutW
-    exact tmode_nch_branch (surfRow inDims) (surfPlane inDims) (hOutC.symm ▸ hInPos.2.1) hNorm hDstDma hOutH
+  · exact tmode_nch_branch (surfRow inDims) (surfPlane inDims) (hOutC.symm ▸ hInPos.2.1) hNorm hDstDma hOutH
       hTChecks hOutC.symm hOutW.symm rfl rfl rfl rfl hCanonRead fun ch r col =>
-      ⟨⟨col.val, hOutW ▸ col.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩,
+      ⟨⟨col.val, hL col.isLt hOutW⟩, ⟨ch.val, hL ch.isLt hOutC⟩, ⟨r.val, hL r.isLt hOutH⟩,
         by rw [Nat.add_right_comm src.base], transposeOut_eq _ _ _ rfl rfl rfl⟩
-  · change outDims.c = inDims.w at hOutC; change outDims.h = inDims.c at hOutH; change outDims.w = inDims.h at hOutW
-    exact tmode_1ch_branch (surfRow inDims) (surfPlane inDims) hNorm hDstDma hOutC
+  · exact tmode_1ch_branch (surfRow inDims) (surfPlane inDims) hNorm hDstDma hOutC
       hTChecks hOutW.symm hOutH.symm rfl rfl rfl rfl hCanonRead fun ch r col =>
-      ⟨⟨r.val, hOutH ▸ r.isLt⟩, ⟨col.val, hOutW ▸ col.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩,
+      ⟨⟨r.val, hL r.isLt hOutH⟩, ⟨col.val, hL col.isLt hOutW⟩, ⟨ch.val, hL ch.isLt hOutC⟩,
         by rw [Nat.add_right_comm src.base], transposeOut_eq _ _ _ rfl rfl rfl⟩
-  · change outDims.c = inDims.w at hOutC; change outDims.h = inDims.h at hOutH; change outDims.w = inDims.c at hOutW
-    exact tmode_1ch_branch (surfPlane inDims) (surfRow inDims) hNorm hDstDma hOutC
+  · exact tmode_1ch_branch (surfPlane inDims) (surfRow inDims) hNorm hDstDma hOutC
       hTChecks hOutW.symm hOutH.symm rfl rfl rfl rfl hCanonRead fun ch r col =>
-      ⟨⟨col.val, hOutW ▸ col.isLt⟩, ⟨r.val, hOutH ▸ r.isLt⟩, ⟨ch.val, hOutC ▸ ch.isLt⟩, rfl, transposeOut_eq _ _ _ rfl rfl rfl⟩
+      ⟨⟨col.val, hL col.isLt hOutW⟩, ⟨r.val, hL r.isLt hOutH⟩, ⟨ch.val, hL ch.isLt hOutC⟩, rfl, transposeOut_eq _ _ _ rfl rfl rfl⟩
 
 theorem validateDagTranspose_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
@@ -1006,7 +986,8 @@ theorem validateDagTranspose_sound
   apply requireNone_elim hVal; clear hVal; intro hKnown hVal
   apply guardOk_elim hVal; clear hVal; intro hPermOk hVal
   apply guardOk_elim hVal; clear hVal; intro hOutD hVal
-  apply except_bind_6_elim hVal; clear hVal; intro ⟨batchN, c, h, w⟩ th ctrl _ src dst hDims hTh hCtrl hSrc2 hDecSrc hDecDst hVal
+  apply except_bind_6_elim hVal; clear hVal; intro dTup th ctrl _ src dst hDims hTh hCtrl hSrc2 hDecSrc hDecDst hVal
+  rcases dTup with ⟨batchN, c, h, w⟩; dsimp only at hTh hCtrl hDecSrc hDecDst hVal
   apply guardOk_4_elim hVal; clear hVal; intro hDmaB hCanonEq hSrcTB hOutMatch hVal
   simp only [Bool.and_eq_true, beq_iff_eq] at hPermOk hOutD
   rcases hPermOk with ⟨⟨hPermSz, hPerm0⟩, hPermV⟩
@@ -1015,40 +996,37 @@ theorem validateDagTranspose_sound
   have hDstDma : dst.isL2 = false := hDmaB.1.1.2
   obtain ⟨_, srcBuf, hReadSrc, hCanonRead⟩ := canonSrc_read hSrcM hCanonEq hSrcTB
   have hOutNorm : TensorNormed outDims outT := fun ch r col => by
-    dsimp only [outT]; split <;> first | exact hNorm _ _ _ | rfl
+    dsimp only [outT]
+    by_cases hc : transposeReadCoord perm ch.val r.val col.val 1 < inDims.c ∧
+        transposeReadCoord perm ch.val r.val col.val 2 < inDims.h ∧
+        transposeReadCoord perm ch.val r.val col.val 3 < inDims.w
+    · rw [dite_eq_left_of_eq_true (eq_true hc)]; exact hNorm _ _ _
+    · rw [dite_eq_right_of_eq_false (eq_false hc)]; rfl
   have hPermCases := validPerm4_cases hPermSz hPerm0 hPermV
-  clear hDmaB hCanonEq hSrcTB hPermSz hPerm0 hPermV
+  clear hDmaB hCanonEq hSrcTB hPermSz hPerm0 hPermV hSrcM
   revert hDecDst hVal
   cases hT : ctrl.transposeCW with
   | false =>
     intro hDecDst hVal
     apply guardOk_4_elim hVal; clear hVal; intro hWPres hDimsP hSrcSt hDstSt hTail
     apply neView_tail_elim hTail; clear hTail
-    intro srcStage? dstStage? hSrcDstDisj hDecSrcSt hDecDstSt hL2Ok hDstRegEq hStagesEq
-    subst hDstRegEq hStagesEq
+    intro ss ds hDisj hSS hDS hL2 hDstEq hStEq; subst hDstEq hStEq
     simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hWPres hDimsP hSrcSt hDstSt
-    rcases transpose_plain_branch hNorm hDstDma hPermCases hOutC hOutH hOutW hCanonRead
-        hWPres hDimsP hSrcSt hDstSt with ⟨hExtEq, hAllRead, hMatch⟩
-    exact neView_dma_step_sound hOuts hOutPos hOutNorm hKnown hDims hTh hCtrl hSrc2 hDecSrc
-      (by rw [hT]; exact hDecDst) hDstDma hOutMatch
-      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hSrcDstDisj) hDecSrcSt hDecDstSt
-      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hL2Ok) hReadSrc
-      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hExtEq) hAllRead
-      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hMatch)
+    rcases transpose_plain_branch hNorm hDstDma hPermCases hOutC hOutH hOutW hCanonRead hWPres hDimsP hSrcSt hDstSt with ⟨hExt, hAll, hMatch⟩
+    exact neView_dma_step_sound hOuts hOutPos hOutNorm hKnown hDims hTh hCtrl hSrc2 hDecSrc (by rw [hT]; exact hDecDst) hDstDma hOutMatch
+      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hDisj) hSS hDS
+      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hL2) hReadSrc
+      (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hExt) hAll (by simp only [hT, Bool.false_eq_true, ↓reduceIte]; exact hMatch)
   | true =>
     intro hDecDst hVal
     apply guardOk_4_elim hVal; clear hVal; intro hTGuard hDimsT hSrcSt hDstSt hTail
     apply neView_tail_elim hTail; clear hTail
-    intro srcStage? dstStage? hSrcDstDisj hDecSrcSt hDecDstSt hL2Ok hDstRegEq hStagesEq
-    subst hDstRegEq hStagesEq
+    intro ss ds hDisj hSS hDS hL2 hDstEq hStEq; subst hDstEq hStEq
     simp only [Bool.and_eq_true, bne_iff_ne] at hTGuard
-    rcases transpose_tmode_branch hInPos hNorm hDstDma hPermCases hOutC hOutH hOutW hCanonRead
-        hTGuard.1 ⟨hDimsT, hSrcSt, hDstSt⟩ with ⟨hExtEq, hAllRead, hMatch⟩
-    exact neView_dma_step_sound hOuts hOutPos hOutNorm hKnown hDims hTh hCtrl hSrc2 hDecSrc
-      (by rw [hT]; exact hDecDst) hDstDma hOutMatch
-      (by simp only [hT, ↓reduceIte]; exact hSrcDstDisj) hDecSrcSt hDecDstSt
-      (by simp only [hT, ↓reduceIte]; exact hL2Ok) hReadSrc
-      (by simp only [hT, ↓reduceIte]; exact hExtEq) hAllRead (by simp only [hT, ↓reduceIte]; exact hMatch)
+    rcases transpose_tmode_branch hInPos hNorm hDstDma hPermCases hOutC hOutH hOutW hCanonRead hTGuard.1 ⟨hDimsT, hSrcSt, hDstSt⟩ with ⟨hExt, hAll, hMatch⟩
+    exact neView_dma_step_sound hOuts hOutPos hOutNorm hKnown hDims hTh hCtrl hSrc2 hDecSrc (by rw [hT]; exact hDecDst) hDstDma hOutMatch
+      (by simp only [hT, ↓reduceIte]; exact hDisj) hSS hDS (by simp only [hT, ↓reduceIte]; exact hL2) hReadSrc
+      (by simp only [hT, ↓reduceIte]; exact hExt) hAll (by simp only [hT, ↓reduceIte]; exact hMatch)
 
 -- ============================================================================
 -- 4. `validateDagMatmulTr_sound`
@@ -1092,7 +1070,8 @@ theorem validateDagMatmulTr_sound
   have hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w := ⟨Nat.mul_pos hPos.1 hPos.2.2, Nat.zero_lt_one, hPos.2.1⟩
   unfold validateDagMatmulTr at hVal
   apply requireNone_elim hVal; clear hVal; intro hKnown hVal
-  apply except_bind_6_elim hVal; clear hVal; intro ⟨batchN, c, h, w⟩ _ th ctrl _ _ hDims hDimsEq hTh hCtrl hTMode hSrc2 hVal
+  apply except_bind_6_elim hVal; clear hVal; intro dTup _ th ctrl _ _ hDims hDimsEq hTh hCtrl hTMode hSrc2 hVal
+  rcases dTup with ⟨batchN, c, h, w⟩; dsimp only at hDimsEq hTh hCtrl hVal
   apply except_bind_2_elim hVal; clear hVal; intro src dst hDecSrc hDecDst hVal
   apply guardOk_elim hVal; clear hVal; intro hDmaB hVal
   apply guardOk_5_elim hVal; clear hVal; intro hCanonEq hSrcTB hSrcSt hDstSt hOutMatch hTail
@@ -1107,9 +1086,11 @@ theorem validateDagMatmulTr_sound
   have hDstDma : dst.isL2 = false := hDmaB.1.1.2
   have hOutCW : (if ctrl.transposeCW = true then cols else rows) = cols ∧
       (if ctrl.transposeCW = true then rows else cols) = rows := by
+    clear hKnown hDims hTh hCtrl hSrc2 hDecSrc hDecDst hDmaB hCanonEq hSrcTB hSrcSt hDstSt hOutMatch
+      hSrcDstDisj hDecSrcSt hDecDstSt hL2Ok hDstDma hOuts hSrcM hOutPos
     rcases hTMode' with hT | ⟨rfl, rfl⟩
     · simp only [hT, ↓reduceIte, and_self]
-    · split <;> exact ⟨rfl, rfl⟩
+    · cases ctrl.transposeCW <;> exact ⟨rfl, rfl⟩
   obtain ⟨_, srcBuf, hReadSrc, hSrcElem0⟩ := canonSrc_read hSrcM hCanonEq hSrcTB
   have hOutPlane : surfPlane outDims = surfRow outDims := Nat.one_mul _
   clear hDmaB hCanonEq hSrcTB
@@ -1130,6 +1111,8 @@ theorem validateDagMatmulTr_sound
     rw [hOutCW.1, hOutCW.2]; unfold NeViewDstPort.extent canonChwPort MemPort.extent
     simp only [hDstDma, Bool.false_eq_true, ↓reduceIte, Nat.sub_self, Nat.zero_mul, Nat.add_zero, hOutPlane, outDims]
     have hSub : cols - 1 + (heads - 1) * cols = heads * cols - 1 := by
+      clear hKnown hDims hTh hCtrl hSrc2 hDecSrc hDecDst hSrcSt hDstSt hOutMatch hSrcDstDisj hDecSrcSt
+        hDecDstSt hL2Ok hDstDma hOuts hSrcM hOutPos hTMode' hOutCW hReadSrc hSrcElem0 hOutPlane hSrcRead hAllRead
       cases heads with
       | zero => exact absurd hPos.1 (Nat.lt_irrefl 0)
       | succ a =>
@@ -1158,7 +1141,9 @@ theorem validateDagMatmulTr_sound
       · have hci0 : ci = 0 := Nat.lt_one_iff.mp (hC1 ▸ hci)
         have hcol0 : col.val = 0 := Nat.lt_one_iff.mp (hR1 ▸ col.isLt)
         have hSwapEq : (if ctrl.transposeCW = true then (col.val, ci) else (ci, col.val)) = (col.val, ci) := by
-          split <;> simp only [hci0, hcol0]
+          clear hKnown hDims hTh hCtrl hSrc2 hDecSrc hDecDst hSrcSt hDstSt hOutMatch hSrcDstDisj hDecSrcSt
+            hDecDstSt hL2Ok hDstDma hOuts hSrcM hOutPos hOutCW hReadSrc hSrcElem0 hOutPlane hSrcRead hAllRead hExtEq
+          cases ctrl.transposeCW <;> simp only [hci0, hcol0, ↓reduceIte, Bool.false_eq_true]
         rw [hSwapEq, hSrcRead ⟨bi, hbi⟩ col ⟨ci, hci⟩]; rfl
   rw [show MemRegion.mk dst.target (MemPort.mk .chw dst.base (surfRow outDims) (surfRow outDims)) =
       MemRegion.mk dst.target (canonChwPort dst.base outDims) by simp only [canonChwPort, hOutPlane]]
