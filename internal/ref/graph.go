@@ -207,6 +207,11 @@ type GraphNodeSpec struct {
 	Axis          *int            `json:"axis,omitempty"`
 	OutShape      []int           `json:"out_shape,omitempty"`
 	Blocksize     int             `json:"blocksize,omitempty"`
+	ConstantValue *float64        `json:"constant_value,omitempty"`
+	Sizes         []int           `json:"sizes,omitempty"`
+	Scales        []float64       `json:"scales,omitempty"`
+	CoordMode     string          `json:"coord_mode,omitempty"`
+	NearestMode   string          `json:"nearest_mode,omitempty"`
 	Heads         int             `json:"heads,omitempty"`
 	TransposeA    bool            `json:"transpose_a,omitempty"`
 	TransposeB    bool            `json:"transpose_b,omitempty"`
@@ -309,6 +314,35 @@ func graphF16CanonZero(v float64) uint16 {
 		return fp16.PosZero
 	}
 	return u
+}
+
+func scaledResizeDim(inDim int, scale float64, requireIntScale bool) (int, error) {
+	if inDim <= 0 {
+		return 0, fmt.Errorf("input dimension %d must be > 0", inDim)
+	}
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
+		return 0, fmt.Errorf("scale %v must be finite and > 0", scale)
+	}
+	if requireIntScale {
+		if scale < 1 || scale != math.Trunc(scale) || scale >= float64(math.MaxInt) {
+			return 0, fmt.Errorf("nearest scale %v must be a positive integer", scale)
+		}
+		intScale := int(scale)
+		outDim, ok := mulInt(inDim, intScale)
+		if !ok || float64(inDim)*scale != float64(outDim) || outDim%inDim != 0 {
+			return 0, fmt.Errorf("nearest scaled dimension %d * %v is not an exact integer multiple", inDim, scale)
+		}
+		return outDim, nil
+	}
+	prod := float64(inDim) * scale
+	if math.IsNaN(prod) || math.IsInf(prod, 0) || prod < 1 || prod >= float64(math.MaxInt) {
+		return 0, fmt.Errorf("scaled dimension %d * %v out of range", inDim, scale)
+	}
+	outDim := int(math.Floor(prod))
+	if outDim < 1 || prod != float64(outDim) {
+		return 0, fmt.Errorf("linear scaled dimension %d * %v = %v must be an exact integer", inDim, scale, prod)
+	}
+	return outDim, nil
 }
 
 func resolvePe1ChainParams(nd GraphNodeSpec) (inScale, bias, scale *uint16, err error) {
@@ -869,6 +903,139 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
 			}
 			out, err = SpaceToDepth(x, nd.Blocksize)
+
+		case "pad":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (pad): expected 1 input, got %d", nd.ID, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			}
+			pt, pl, pb, pr := nd.PT, nd.PL, nd.PB, nd.PR
+			if len(nd.Pads) > 0 {
+				switch len(nd.Pads) {
+				case 4:
+					pt, pl, pb, pr = nd.Pads[0], nd.Pads[1], nd.Pads[2], nd.Pads[3]
+				case 8:
+					if nd.Pads[0] != 0 || nd.Pads[1] != 0 || nd.Pads[4] != 0 || nd.Pads[5] != 0 {
+						return Tensor{}, nil, fmt.Errorf("node %q (pad): only spatial (H,W) padding is supported, got 8-elem pads %v", nd.ID, nd.Pads)
+					}
+					pt, pl, pb, pr = nd.Pads[2], nd.Pads[3], nd.Pads[6], nd.Pads[7]
+				default:
+					return Tensor{}, nil, fmt.Errorf("node %q (pad): pads must have length 4 or 8, got %d", nd.ID, len(nd.Pads))
+				}
+			}
+			constVal := 0.0
+			if nd.ConstantValue != nil {
+				constVal = *nd.ConstantValue
+			} else if nd.Scalar != nil {
+				constVal = *nd.Scalar
+			}
+			out, err = Pad2d(x, pt, pl, pb, pr, nd.Mode, constVal)
+
+		case "resize", "upsample":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			}
+			mode := strings.ToLower(nd.Mode)
+			if mode == "" {
+				mode = "nearest"
+			}
+			if mode != "nearest" && mode != "linear" {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unsupported mode %q (expected \"nearest\" or \"linear\")", nd.ID, nd.Op, nd.Mode)
+			}
+			hasSizes := len(nd.Sizes) > 0
+			hasScales := len(nd.Scales) > 0
+			hasSHSW := nd.SH != 0 || nd.SW != 0
+			if hasSizes && hasScales {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): sizes and scales are mutually exclusive", nd.ID, nd.Op)
+			}
+			if (hasSizes || hasScales) && hasSHSW {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): cannot combine sh/sw with sizes or scales", nd.ID, nd.Op)
+			}
+			var outH, outW int
+			switch {
+			case hasSizes:
+				switch len(nd.Sizes) {
+				case 2:
+					outH, outW = nd.Sizes[0], nd.Sizes[1]
+				case 4:
+					if nd.Sizes[0] != x.N || nd.Sizes[1] != x.C {
+						return Tensor{}, nil, fmt.Errorf("node %q (%s): sizes %v incompatible with input (%d,%d,%d,%d)",
+							nd.ID, nd.Op, nd.Sizes, x.N, x.C, x.H, x.W)
+					}
+					outH, outW = nd.Sizes[2], nd.Sizes[3]
+				default:
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): sizes must have length 2 or 4, got %d", nd.ID, nd.Op, len(nd.Sizes))
+				}
+			case hasScales:
+				var scaleH, scaleW float64
+				switch len(nd.Scales) {
+				case 2:
+					scaleH, scaleW = nd.Scales[0], nd.Scales[1]
+				case 4:
+					if math.IsNaN(nd.Scales[0]) || math.IsInf(nd.Scales[0], 0) || nd.Scales[0] != 1.0 ||
+						math.IsNaN(nd.Scales[1]) || math.IsInf(nd.Scales[1], 0) || nd.Scales[1] != 1.0 {
+						return Tensor{}, nil, fmt.Errorf("node %q (%s): only spatial (H,W) scaling is supported, got N/C scales (%v,%v)",
+							nd.ID, nd.Op, nd.Scales[0], nd.Scales[1])
+					}
+					scaleH, scaleW = nd.Scales[2], nd.Scales[3]
+				default:
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): scales must have length 2 or 4, got %d", nd.ID, nd.Op, len(nd.Scales))
+				}
+				requireIntScale := mode == "nearest"
+				var errS error
+				outH, errS = scaledResizeDim(x.H, scaleH, requireIntScale)
+				if errS != nil {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): H %w", nd.ID, nd.Op, errS)
+				}
+				outW, errS = scaledResizeDim(x.W, scaleW, requireIntScale)
+				if errS != nil {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): W %w", nd.ID, nd.Op, errS)
+				}
+			case hasSHSW:
+				sh, sw := nd.SH, nd.SW
+				if sh < 0 || sw < 0 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): sh/sw must be >= 0, got (%d,%d)", nd.ID, nd.Op, sh, sw)
+				}
+				if sh == 0 {
+					sh = 1
+				}
+				if sw == 0 {
+					sw = 1
+				}
+				var okH, okW bool
+				outH, okH = mulInt(x.H, sh)
+				outW, okW = mulInt(x.W, sw)
+				if !okH || !okW {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): scaled spatial dims (%d*%d, %d*%d) overflow int",
+						nd.ID, nd.Op, x.H, sh, x.W, sw)
+				}
+			default:
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): requires one of sizes, scales, or sh/sw", nd.ID, nd.Op)
+			}
+
+			coordMode := nd.CoordMode
+			nearestMode := nd.NearestMode
+			if strings.ToLower(nd.Op) == "upsample" {
+				if coordMode == "" {
+					coordMode = "asymmetric"
+				}
+				if nearestMode == "" {
+					nearestMode = "floor"
+				}
+			}
+			switch mode {
+			case "nearest":
+				out, err = ResizeNearest(x, outH, outW, coordMode, nearestMode)
+			case "linear":
+				out, err = ResizeLinear(x, outH, outW, coordMode)
+			}
 
 		case "matmul":
 			if len(nd.Inputs) != 2 {
