@@ -44,6 +44,7 @@ func TestCLIUsage(t *testing.T) {
 		{"tcb", ".", "extra"},
 		{"evidence", ".", "extra"},
 		{"pins", ".", "extra"},
+		{"legacy-ratchet", ".", "extra"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -653,6 +654,15 @@ func TestRepoRootChecks(t *testing.T) {
 	if !strings.Contains(stdout.String(), "[PASS] spec-pins:") {
 		t.Fatalf("unexpected pins stdout: %q", stdout.String())
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"legacy-ratchet", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("legacy-ratchet on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[PASS] legacy-ratchet:") {
+		t.Fatalf("unexpected legacy-ratchet stdout: %q", stdout.String())
+	}
 }
 
 func TestCmdEvidence(t *testing.T) {
@@ -823,6 +833,534 @@ func TestCmdPins(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "no files found under Vane/Spec/") {
 		t.Errorf("empty spec directory: exit %d, stderr=%q", code, stderr.String())
+	}
+}
+
+func TestCmdLegacyRatchet(t *testing.T) {
+	baseLower := strings.Join([]string{
+		"def helper : Unit := ()",
+		"def decodeOnnxToHighGraph : Unit :=",
+		"  if nd.opType == \"Constant\" then ()",
+		"  else if nd.opType == \"Identity\" then ()",
+		"  else if let some _ := lowerVerifiedUnaryOp? nd.opType then ()",
+		"  else if let some _ := lowerVerifiedBinaryOp? nd.opType then ()",
+		"  else",
+		"    match nd.opType with",
+		"    | \"Conv\" =>",
+		"      let ctx := s!\"node '{lbl}' ({nd.opType})\"",
+		"      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"",
+		"      ()",
+		"    | \"Equal\" | \"Greater\"",
+		"    | \"Less\" =>",
+		"      let _ := \"not_an_op\"",
+		"      ()",
+		"    | other => throw s!\"{ctx}: unsupported ONNX operator '{other}'\"",
+		"def lowerOnnx : Unit := ()",
+	}, "\n") + "\n"
+	baseVerified := "def verifiedOnnxOps : Array String := #[\n  \"Abs\",\n  \"Add\",\n  \"Relu\"\n]\n"
+	baseAllow := "# legacy ratchet allowlist\nConstant\nConv\nEqual\nGreater\nIdentity\nLess\n"
+	baseProofs := strings.Join([]string{
+		`theorem verifiedOpProof_Abs : VerifiedOpProof "Abs" := trivial`,
+		`theorem verifiedOpProof_Add : VerifiedOpProof "Add" := trivial`,
+		`theorem verifiedOpProof_Relu : VerifiedOpProof "Relu" := trivial`,
+		`theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := trivial`,
+		`theorem verifiedOnnxOps_complete_unary (o : String) (c : CoreOp) (h : lowerVerifiedUnaryOp? o = some c) : o ∈ verifiedOnnxOps.toList := trivial`,
+		`theorem verifiedOnnxOps_complete_binary (o : String) (b : ElemBinaryOp) (h : lowerVerifiedBinaryOp? o = some b) : o ∈ verifiedOnnxOps.toList := trivial`,
+		`theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := trivial`,
+		`theorem verifiedOnnxOps_unary_binary_disjoint (o : String) : ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := trivial`,
+	}, "\n") + "\n"
+
+	cases := []struct {
+		name     string
+		lower    string
+		verified string
+		allow    string
+		proofs   string
+		wantCode int
+		needle   string
+	}{
+		{
+			name:     "valid synthetic tree passes",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 0,
+			needle:   "[PASS] legacy-ratchet: 3 verified ONNX op(s) proven in Vane/Proofs/VerifiedOp.lean; 6 legacy ONNX op(s) pinned",
+		},
+		{
+			name:     "new unverified match arm in Lower.lean fails",
+			lower:    strings.Replace(baseLower, `| "Conv" =>`, "| \"Conv\" => ()\n    | \"NewUnverifiedOp\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "NewUnverifiedOp" dispatched in Vane/Frontend/Lower.lean`,
+		},
+		{
+			name:     "new unverified if-branch in Lower.lean fails",
+			lower:    strings.Replace(baseLower, `nd.opType == "Identity"`, `nd.opType == "Identity" || nd.opType == "SneakyBypass"`, 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyBypass" dispatched in Vane/Frontend/Lower.lean`,
+		},
+		{
+			name:     "reverse equality opType check fails",
+			lower:    strings.Replace(baseLower, `nd.opType == "Identity"`, `nd.opType == "Identity" || "SneakyOp" == nd.opType`, 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyOp" dispatched in Vane/Frontend/Lower.lean`,
+		},
+		{
+			name: "multiline string at col0 followed by sneaky arm fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := \"line1\ncol0\"\n      ()\n    | \"SneakyOp\" => ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyOp" dispatched in Vane/Frontend/Lower.lean`,
+		},
+		{
+			name:     "sneaky helper call with nd.opType fails",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else if let some _ := decodeExtra? nd.opType then ()\n  else\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name:     "sneaky alias let op := nd.opType fails",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let op := nd.opType\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name: "P1-1: multiline string closing line with trailing opType code fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := \"line1\nline2\"; let op := nd.opType\n      ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name: "P1-1: multiline string closing line followed by inline sneaky arm fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := \"line1\nline2\" | \"SneakyOp\" => ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "standalone `|` after closing multi-line string quote",
+		},
+		{
+			name: "v3 P1-4: multiline string closing line followed by split-line sneaky arm without arrow fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := \"line1\nline2\" | \"SneakyOp\"\n      => ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "standalone `|` after closing multi-line string quote",
+		},
+		{
+			name: "v3 P1-4: col-0 lemma) identifier inside match arm does not truncate scan",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := (\nlemma)\n      ()\n    | \"SneakyAfterLemma\" => ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyAfterLemma"`,
+		},
+		{
+			name:     "v3 P1-4: col-0 lemma) identifier before match does not truncate decodeOnnxToHighGraph",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let _ := (\nlemma)\n    if nd.opType == \"SneakyBeforeMatch\" then () else\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyBeforeMatch"`,
+		},
+		{
+			name:     "v3 P1-1: single-line match OR-pattern catches unverified op",
+			lower:    strings.Replace(baseLower, "    match nd.opType with\n    | \"Conv\" =>", "    match nd.opType with | \"SneakyOp\" | \"Conv\" => ()\n    | \"Conv\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyOp"`,
+		},
+		{
+			name:     "v3 P1-1: inline sibling OR-pattern catches unverified op",
+			lower:    strings.Replace(baseLower, "    | \"Conv\" =>", "    | \"Conv\" => () | \"SneakyOp\" | \"Conv\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyOp"`,
+		},
+		{
+			name:     "v3 P1-2: parenthesized inline nested match followed by inline sibling sneaky arm fails",
+			lower:    strings.Replace(baseLower, "    | \"Conv\" =>", "    | \"Conv\" => (match true with | true => () | false => ()) | \"SneakyOp\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyOp"`,
+		},
+		{
+			name: "v3 P1-2: completed inline nested match followed by over-indented sneaky arm fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := (match true with | true => () | false => ())\n     | \"SneakyOp\" => ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "misaligned or over-indented",
+		},
+		{
+			name:     "v3 P1-3: let op := s!{nd.opType} fails closed",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let op := s!\"{nd.opType}\"\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name:     "v3 P1-3: s!{nd.opType} in if-condition before throw fails closed",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    if s!\"{nd.opType}\" == \"Sneaky\" then throw s!\"err\"\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name: "v5 P1-1: standalone pipe on ordinary body line fails closed",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      pure () | \"SneakyOp\" => pure ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "standalone `|` on body line",
+		},
+		{
+			name: "v5 P1-1: closing paren followed by inline sneaky arm on body line fails closed",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := (match true with\n        | true => pure ()\n        | false => pure ()\n      ) | \"SneakyOp\" => pure ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "standalone `|` on body line",
+		},
+		{
+			name: "v5 P1-2: nested arm dipping depth 1->0->1 with inline sneaky arm fails closed",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := (match true with\n        | true => pure ()\n        | false => pure ()) | \"SneakyOp\" => (pure ()\n      )", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "standalone `|` after closing delimiter on nested arm line",
+		},
+		{
+			name:     "v4 P1-1: inline sibling arm ending with open-ended match catches unverified op",
+			lower:    strings.Replace(baseLower, "    | \"Conv\" =>", "    | \"Conv\" => pure () | \"SneakyOp\" => match () with\n      | () => ()\n    | \"Conv\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyOp"`,
+		},
+		{
+			name: "v4 P1-2: closed parenthesized nested match followed by over-indented sneaky arm fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      let _ := (match true with\n        | true => pure ()\n        | false => pure ())\n     | \"SneakyOp\" => pure ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "misaligned or over-indented",
+		},
+		{
+			name:     "v4 P1-3: if-condition binding named throw cannot strip {nd.opType} before real throw",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    if (← (fun throw => pure (throw == \"Sneaky\")) s!\"{nd.opType}\") then throw s!\"err\"\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name:     "v4 P1-3: throw s!{nd.opType} with trailing pipe continuation fails closed",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    throw s!\"{nd.opType}\" |> fun r => r\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name:     "v3 P2-1: positional projection nd.4 fails closed",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let op := nd.4\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "forbidden positional projection",
+		},
+		{
+			name:     "v3 P2-1: anonymous constructor destructuring of nd fails closed",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let ⟨_, _, _, op, _, _⟩ := nd\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "forbidden anonymous constructor destructuring",
+		},
+		{
+			name:     "v3 P2-1: match nd with destructuring fails closed",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    match nd with | _ => ()\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "forbidden `match nd with` destructuring",
+		},
+		{
+			name:     "P1-2: secondary match nd.opType with before primary at deeper indent fails",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    if true then\n      match nd.opType with\n      | other => ()\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "secondary `match nd.opType with`",
+		},
+		{
+			name:     "P1-2: single-line match nd.opType with followed by continuation arm catches unverified op",
+			lower:    strings.Replace(baseLower, "    match nd.opType with\n    | \"Conv\" =>", "    match nd.opType with | \"Conv\" => ()\n    | \"SneakyCont\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unverified ONNX op "SneakyCont"`,
+		},
+		{
+			name: "P1-3: over-indented sneaky arm inside primary match fails",
+			lower: strings.Replace(baseLower,
+				"      let ctx := s!\"node '{lbl}' ({nd.opType})\"\n      if false then throw s!\"nested {\"quote\"} ok {nd.opType}\"\n      ()",
+				"      ()\n     | \"SneakyOp\" => ()", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "misaligned or over-indented",
+		},
+		{
+			name:     "P1-4: structure destructuring let { opType := op, .. } := nd fails",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let { opType := op, .. } := nd\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name:     "P1-4: OnnxNode.opType nd projection bypass fails",
+			lower:    strings.Replace(baseLower, "  else\n    match nd.opType with", "  else\n    let op := OnnxNode.opType nd\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `unaudited use of ` + "`opType`",
+		},
+		{
+			name:     "P2-1: weakened registry theorem with disjunction Or True fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, `theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := trivial`, `theorem verifiedOnnxOps_all_sound : (∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op) ∨ True := Or.inr trivial`, 1),
+			wantCode: 1,
+			needle:   `theorem ` + "`verifiedOnnxOps_all_sound`" + ` in Vane/Proofs/VerifiedOp.lean has invalid signature`,
+		},
+		{
+			name:     "P2-1: char literal quote inside arm does not break outside-string scanning",
+			lower:    strings.Replace(baseLower, `let _ := "not_an_op"`, `let _ := '"'`, 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 0,
+			needle:   "[PASS] legacy-ratchet: 3 verified ONNX op(s)",
+		},
+		{
+			name:     "catch-all arm dispatching instead of throwing unsupported fails",
+			lower:    strings.Replace(baseLower, `| other => throw s!"{ctx}: unsupported ONNX operator '{other}'"`, `| other => decodeExtra other`, 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `catch-all arm must directly throw an unsupported ONNX operator error`,
+		},
+		{
+			name:     "duplicate entry in legacy-onnx-ops.txt fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    "Constant\nConv\nConv\nEqual\nGreater\nIdentity\nLess\n",
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `duplicate legacy ONNX opType "Conv"`,
+		},
+		{
+			name:     "unsorted legacy-onnx-ops.txt fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    "Conv\nConstant\nEqual\nGreater\nIdentity\nLess\n",
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `legacy ONNX opTypes must be strictly sorted ("Conv" precedes "Constant")`,
+		},
+		{
+			name:     "stale entry in legacy-onnx-ops.txt fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow + "ZebraOp\n",
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `stale entry "ZebraOp" in Vane/Frontend/legacy-onnx-ops.txt is not dispatched in Vane/Frontend/Lower.lean`,
+		},
+		{
+			name:     "overlap between verifiedOnnxOps and legacy-onnx-ops.txt fails",
+			lower:    strings.Replace(baseLower, `| "Conv" =>`, "| \"Conv\" => ()\n    | \"Relu\" =>", 1),
+			verified: baseVerified,
+			allow:    baseAllow + "Relu\n",
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `ONNX op "Relu" is in both verifiedOnnxOps`,
+		},
+		{
+			name:     "verifiedOnnxOps trailing array concat fails",
+			lower:    baseLower,
+			verified: "def verifiedOnnxOps : Array String := #[\"Abs\", \"Add\", \"Relu\"] ++ #[\"Sneaky\"]\n",
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   `must be a pure`,
+		},
+		{
+			name:     "trivial per-op proof signature True fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, `theorem verifiedOpProof_Add : VerifiedOpProof "Add" := trivial`, `theorem verifiedOpProof_Add : True := trivial`, 1),
+			wantCode: 1,
+			needle:   `theorem ` + "`verifiedOpProof_Add`" + ` in Vane/Proofs/VerifiedOp.lean has invalid signature`,
+		},
+		{
+			name:     "missing per-op proof witness in Vane/Proofs/VerifiedOp.lean fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, "theorem verifiedOpProof_Add : VerifiedOpProof \"Add\" := trivial\n", "", 1),
+			wantCode: 1,
+			needle:   `verified op "Add" is missing soundness witness`,
+		},
+		{
+			name:     "commented-out proof witness cannot spoof check",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, `theorem verifiedOpProof_Add`, `-- theorem verifiedOpProof_Add`, 1),
+			wantCode: 1,
+			needle:   `verified op "Add" is missing soundness witness`,
+		},
+		{
+			name:     "missing verifiedOnnxOps_all_sound theorem fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, "theorem verifiedOnnxOps_all_sound : ∀ op ∈ verifiedOnnxOps.toList, VerifiedOpProof op := trivial\n", "", 1),
+			wantCode: 1,
+			needle:   `missing required theorem ` + "`verifiedOnnxOps_all_sound`",
+		},
+		{
+			name:     "missing verifiedOnnxOps_complete_unary fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, "theorem verifiedOnnxOps_complete_unary (o : String) (c : CoreOp) (h : lowerVerifiedUnaryOp? o = some c) : o ∈ verifiedOnnxOps.toList := trivial\n", "", 1),
+			wantCode: 1,
+			needle:   `missing required theorem ` + "`verifiedOnnxOps_complete_unary`",
+		},
+		{
+			name:     "missing verifiedOnnxOps_complete_binary fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, "theorem verifiedOnnxOps_complete_binary (o : String) (b : ElemBinaryOp) (h : lowerVerifiedBinaryOp? o = some b) : o ∈ verifiedOnnxOps.toList := trivial\n", "", 1),
+			wantCode: 1,
+			needle:   `missing required theorem ` + "`verifiedOnnxOps_complete_binary`",
+		},
+		{
+			name:     "missing verifiedOnnxOps_nodup fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, "theorem verifiedOnnxOps_nodup : verifiedOnnxOps.toList.Nodup := trivial\n", "", 1),
+			wantCode: 1,
+			needle:   `missing required theorem ` + "`verifiedOnnxOps_nodup`",
+		},
+		{
+			name:     "missing verifiedOnnxOps_unary_binary_disjoint fails",
+			lower:    baseLower,
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   strings.Replace(baseProofs, "theorem verifiedOnnxOps_unary_binary_disjoint (o : String) : ¬ ((lowerVerifiedUnaryOp? o).isSome ∧ (lowerVerifiedBinaryOp? o).isSome) := trivial\n", "", 1),
+			wantCode: 1,
+			needle:   `missing required theorem ` + "`verifiedOnnxOps_unary_binary_disjoint`",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTempFile(t, root, legacyLowerPath, tc.lower)
+			writeTempFile(t, root, legacyVerifiedOpPath, tc.verified)
+			writeTempFile(t, root, legacyAllowlistPath, tc.allow)
+			writeTempFile(t, root, legacyProofsPath, tc.proofs)
+			var stdout, stderr bytes.Buffer
+			code := runCLI([]string{"legacy-ratchet", root}, &stdout, &stderr)
+			out := stdout.String() + stderr.String()
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d; output=%q", code, tc.wantCode, out)
+			}
+			if !strings.Contains(out, tc.needle) {
+				t.Fatalf("output %q missing %q", out, tc.needle)
+			}
+		})
 	}
 }
 

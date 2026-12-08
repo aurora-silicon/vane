@@ -639,7 +639,16 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifyChain_e2e_concurrent_spec, "00f17572ee08c0df38df3c4257d27ab86eb503b3ec235ee668b41a67edae2b6b"),
   (`Vane.Proofs.verifyChain_e2e_concurrent_sound, "bccd27d676c350b60cc9da69ad8ba4bfb66a2ad68f9fca3d96b289299b7a05c8"),
   (`Vane.Proofs.e2e_core_to_chain_concurrent_spec, "d20dc47d28d89f024a304a2d976e829ebac3b811b9573af9e759e4a83ba21c2e"),
-  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "83927d7cdde721d2291aff471ef43aafec35c0cd75675bf3198822aa35f3d915")
+  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "83927d7cdde721d2291aff471ef43aafec35c0cd75675bf3198822aa35f3d915"),
+  (`Vane.Proofs.lowerVerifiedUnaryOp_coreFp16Sem_sound, "bc01ee7eb3de572fd30147bb71416d8e969d422694bf17e25b04925264d25f01"),
+  (`Vane.Proofs.lowerVerifiedBinaryOp_coreFp16Sem_sound, "490321076ce21026c5f528c5d57a461fbdb911fdfba99b7f41e1d659fd25c282"),
+  (`Vane.Proofs.verifiedOnnxOps_all_sound, "ff8b3cba0764031e1f256c590be170a22159ef8c750db4eb3587dae8eaca15a9"),
+  (`Vane.Proofs.verifiedOnnxOps_complete_unary, "86d7a964eadf4b1f16eef292fde735c8691832d58a31a65397c14c15a2bb1aa5"),
+  (`Vane.Proofs.verifiedOnnxOps_complete_binary, "1780c62d76b62c454aed9efd463578c41c827a422826ea1cf0283d4be82ff068"),
+  (`Vane.Proofs.verifiedOnnxOps_nodup, "dc9aa19f07936f158eb8f191469fa81b373d270b7164386201ef818891e5266c"),
+  (`Vane.Proofs.verifiedOnnxOps_unary_binary_disjoint, "3875731073aff484a74f910c6b1f64a01837773dbe329c20c08eafc902c78e91"),
+  (`Vane.Proofs.evalOnnxScalarUnaryFp16_isSome, "43fac3de19a5d57fb389223a9a729dc15a4887c34ed7c39485dcebb97c5a2bef"),
+  (`Vane.Proofs.evalOnnxScalarBinaryFp16_isSome, "912d29b766ced99381d9634db7a3a87e93d3c923a774260242abc01a3fb8dcd9")
 ]
 
 structure Report where

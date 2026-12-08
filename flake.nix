@@ -37,10 +37,10 @@
         fileset = goFileset;
       };
 
-      # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb`, `evidence` and
-      # `pins` against the repository root, so go-tests needs the Lean sources, every
-      # file under Vane/Spec/ (pinned whether Lean or not) and the spec pin table
-      # alongside Go.
+      # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb`, `evidence`,
+      # `pins` and `legacy-ratchet` against the repository root, so go-tests needs
+      # the Lean sources, every file under Vane/Spec/ (pinned whether Lean or not),
+      # the spec pin table, and the legacy ONNX op ratchet list alongside Go.
       goTestSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
@@ -48,12 +48,15 @@
           (fs.fileFilter (f: f.hasExt "lean") ./.)
           ./Vane/Spec
           ./spec-pins.sha256
+          ./Vane/Frontend/legacy-onnx-ops.txt
         ];
       };
 
       # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
       # under Vane/; evidence and pins read Vane/Spec/, the pinned IR semantic
-      # vocabulary files under Vane/IR/, and the spec pin table.
+      # vocabulary files under Vane/IR/, and the spec pin table; legacy-ratchet
+      # checks Vane/Frontend/legacy-onnx-ops.txt against Vane/Frontend/ and
+      # Vane/Proofs/VerifiedOp.lean.
       tcbSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
@@ -213,12 +216,14 @@
           '';
 
           # The verifier's import closure must stay inside the TCB allowlist, recorded
-          # device evidence must match the current core machine model, and every file
-          # under Vane/Spec/ (the evidence ledger included) must match its pinned SHA-256.
+          # device evidence must match the current core machine model, every file
+          # under Vane/Spec/ (the evidence ledger included) must match its pinned SHA-256,
+          # and the legacy ONNX operator dispatch set must stay within the ratchet list.
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
             ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
             ${leanGuard}/bin/lean-guard evidence ${tcbSrc}
             ${leanGuard}/bin/lean-guard pins ${tcbSrc}
+            ${leanGuard}/bin/lean-guard legacy-ratchet ${tcbSrc}
             touch $out
           '';
 
