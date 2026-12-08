@@ -46,6 +46,7 @@ public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag
 public import Vane.Backend.SyncAndEmit
 public import Vane.Backend.Partition
+public import Vane.Backend.SpatialTile
 public import Vane.Graph
 public import Vane.Frontend.SafeTensors
 public import Vane.Frontend.Onnx

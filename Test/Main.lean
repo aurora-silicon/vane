@@ -35,6 +35,7 @@ import Test.VerifyRelaxations
 import Test.PadResizeE2E
 import Test.Partition
 import Test.CompareWhereE2E
+import Test.SpatialTile
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -100,6 +101,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => PartitionTests.runPartitionTests parallel),
     timedSuite "CompareWhereE2ETests.runCompareWhereE2ETests"
       (fun () => CompareWhereE2ETests.runCompareWhereE2ETests parallel),
+    timedSuite "SpatialTileTests.runSpatialTileTests"
+      (fun () => SpatialTileTests.runSpatialTileTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites
