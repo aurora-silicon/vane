@@ -40,6 +40,18 @@ theorem taskHeader8Multi_roundTrip (active isLast ene : UInt32)
   encodeWord_roundTrip_of_bounds taskHeader8MultiLayout _ taskHeader8MultiLayout_valid rfl
     ⟨u32_toNat_lt ha, u32_toNat_lt hl, u32_toNat_lt he⟩
 
+private theorem u32_bit_eq {u : UInt32} {i : Nat} (hi : i < 32) (b : Bool)
+    (h : u.toNat.testBit i = b) : u.toBitVec[i] = b :=
+  (BitVec.getElem_eq_testBit_toNat u.toBitVec i hi).trans h
+
+private theorem u32_one_shl_bit (s i : Nat) (hs : s < 32) (hi : i < 32) (b : Bool)
+    (h : (((1 <<< s) % 4294967296).testBit i) = b) :
+    ((1 : UInt32) <<< s.toUInt32).toBitVec[i] = b := by
+  refine u32_bit_eq hi b ?_
+  have hs32 : s.toUInt32.toNat = s := Nat.mod_eq_of_lt (Nat.lt_trans hs Nat.lt_two_pow_self)
+  rw [UInt32.toNat_shiftLeft, show (1 : UInt32).toNat = 1 from rfl, hs32, Nat.mod_eq_of_lt hs]
+  exact h
+
 /-- Any 9-word multi-task `header[8]` encoded with `active = 1` never sets bit 1,
     so `(w &&& 3) ≠ 3` and task-stream decoders always classify it as a 9-word header. -/
 theorem taskHeader8Multi_never_10word (isLast ene : UInt32)
@@ -48,18 +60,16 @@ theorem taskHeader8Multi_never_10word (isLast ene : UInt32)
          (w &&& 3) ≠ 3 := by
   have henc := encodeWord_eq_ok_of_bounds taskHeader8MultiLayout
     #[("active", 1), ("isLast", isLast), ("ene", ene)] taskHeader8MultiLayout_valid rfl
-    ⟨by decide, u32_toNat_lt hl, u32_toNat_lt he⟩
-  refine ⟨_, henc, ?_⟩
-  intro heq
+    ⟨Nat.lt_succ_self 1, u32_toNat_lt hl, u32_toNat_lt he⟩
+  refine ⟨_, henc, fun heq => ?_⟩
   have hbit := congrArg (fun u : UInt32 => u.toBitVec[1]) heq
   dsimp only [taskHeader8MultiLayout, encodeWordRaw] at hbit
-  simp only [u32_bit_and _ _ 1 (by decide), u32_bit_or _ _ 1 (by decide),
-    u32_bit_shiftLeft_of_lt _ 3 1 (by decide) (by decide) (by decide),
-    u32_bit_shiftLeft_of_lt _ 16 1 (by decide) (by decide) (by decide)] at hbit
-  have h0 : (0 : UInt32).toBitVec[1] = false := by decide
-  have hone : ((1 : UInt32) <<< (0 : Nat).toUInt32).toBitVec[1] = false := by decide
-  have h3 : (3 : UInt32).toBitVec[1] = true := by decide
-  rw [h0, hone, h3] at hbit
+  have h1_32 : 1 < 32 := Nat.le_of_ble_eq_true rfl
+  simp only [u32_bit_and _ _ 1 h1_32, u32_bit_or _ _ 1 h1_32,
+    u32_bit_shiftLeft_of_lt _ 3 1 (Nat.le_of_ble_eq_true rfl) h1_32 (Nat.le_of_ble_eq_true rfl),
+    u32_bit_shiftLeft_of_lt _ 16 1 (Nat.le_of_ble_eq_true rfl) h1_32 (Nat.le_of_ble_eq_true rfl)] at hbit
+  rw [u32_bit_eq (u := 0) h1_32 false rfl, u32_one_shl_bit 0 1 (Nat.le_of_ble_eq_true rfl) h1_32 false rfl,
+    u32_bit_eq (u := 3) h1_32 true rfl] at hbit
   exact Bool.false_ne_true hbit
 
 theorem srcDepMulti_roundTrip (name : String) (code task depDist depKind : UInt32)
@@ -98,8 +108,7 @@ theorem peIsDirect_line_rule (target : Target) (outW k : Nat)
   · exact Or.inl h1
   · by_cases h2 : peStripWidth k % 32 = 0
     · exact Or.inr h2
-    · simp only [Nat.not_le.mp h1, decide_true, Bool.true_and, bne_iff_ne, ne_eq, h2,
-        not_false_eq_true, ↓reduceIte] at h
+    · simp only [Nat.not_le.mp h1, decide_true, Bool.true_and, bne_iff_ne, ne_eq, h2, not_false_eq_true, ↓reduceIte] at h
       cases h
 
 
@@ -108,12 +117,12 @@ theorem peIsDirect_line_rule (target : Target) (outW k : Nat)
 --     and Kernel Slot Bounds
 -- ============================================================================
 
-theorem taskHeader8ExtLayout_valid : (validateWordLayout taskHeader8ExtLayout).isOk = true := by decide
-theorem neMatmulCommonLayout_valid : (validateWordLayout neMatmulCommonLayout).isOk = true := by decide
-theorem neMatmulCfgLayout_h16_valid : (validateWordLayout (neMatmulCfgLayout .h16)).isOk = true := by decide
-theorem neMatmulCfgLayout_h17_valid : (validateWordLayout (neMatmulCfgLayout .h17)).isOk = true := by decide
-theorem kernelStageDynLayout_valid : (validateWordLayout kernelStageDynLayout).isOk = true := by decide
-theorem chunkSlotDynLayout_valid : (validateWordLayout chunkSlotDynLayout).isOk = true := by decide
+theorem taskHeader8ExtLayout_valid : (validateWordLayout taskHeader8ExtLayout).isOk = true := rfl
+theorem neMatmulCommonLayout_valid : (validateWordLayout neMatmulCommonLayout).isOk = true := rfl
+theorem neMatmulCfgLayout_h16_valid : (validateWordLayout (neMatmulCfgLayout .h16)).isOk = true := rfl
+theorem neMatmulCfgLayout_h17_valid : (validateWordLayout (neMatmulCfgLayout .h17)).isOk = true := rfl
+theorem kernelStageDynLayout_valid : (validateWordLayout kernelStageDynLayout).isOk = true := rfl
+theorem chunkSlotDynLayout_valid : (validateWordLayout chunkSlotDynLayout).isOk = true := rfl
 
 theorem taskHeader8Ext_roundTrip (active hasExtHdr isLast ene : UInt32)
     (ha : active < 2) (hext : hasExtHdr < 2) (hl : isLast < 2) (he : ene < 8) :
@@ -137,25 +146,20 @@ theorem taskHeader8Ext_is_10word (isLast ene : UInt32)
          (w &&& 3) = 3 := by
   have henc := encodeWord_eq_ok_of_bounds taskHeader8ExtLayout
     #[("active", 1), ("hasExtHdr", 1), ("isLast", isLast), ("ene", ene)]
-    taskHeader8ExtLayout_valid rfl ⟨by decide, by decide, u32_toNat_lt hl, u32_toNat_lt he⟩
+    taskHeader8ExtLayout_valid rfl ⟨Nat.lt_succ_self 1, Nat.lt_succ_self 1, u32_toNat_lt hl, u32_toNat_lt he⟩
   refine ⟨_, henc, ?_⟩
   apply u32_eq_of_bit_eq; intro i hi
   dsimp only [taskHeader8ExtLayout, encodeWordRaw]
   simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi]
   by_cases hi2 : i < 2
-  · match i with
-    | 0 =>
-      have h10 : ((1 : UInt32) <<< (0 : Nat).toUInt32).toBitVec[0]'(by decide) = true := by decide
-      have h30 : (3 : UInt32).toBitVec[0]'(by decide) = true := by decide
-      simp only [h10, h30, Bool.or_true, Bool.true_or, Bool.and_true]
-    | 1 =>
-      have h11 : ((1 : UInt32) <<< (1 : Nat).toUInt32).toBitVec[1]'(by decide) = true := by decide
-      have h31 : (3 : UInt32).toBitVec[1]'(by decide) = true := by decide
-      simp only [h11, h31, Bool.or_true, Bool.true_or, Bool.and_true]
-  · have h3_i : (3 : UInt32).toBitVec[i] = false := by
-      rw [BitVec.getElem_eq_testBit_toNat]
-      exact testBit_eq_false_of_lt_two_pow (w := 2) (by decide) (Nat.le_of_not_lt hi2)
-    rw [h3_i, Bool.and_false]
+  · rcases i with _ | _ | _
+    · simp only [u32_one_shl_bit 0 0 (Nat.le_of_ble_eq_true rfl) hi true rfl,
+        u32_bit_eq (u := 3) hi true rfl, Bool.or_true, Bool.true_or, Bool.and_true]
+    · simp only [u32_one_shl_bit 1 1 (Nat.le_of_ble_eq_true rfl) hi true rfl,
+        u32_bit_eq (u := 3) hi true rfl, Bool.or_true, Bool.true_or, Bool.and_true]
+    · exact absurd hi2 (Nat.not_lt.mpr (Nat.succ_le_succ (Nat.succ_le_succ (Nat.zero_le _))))
+  · rw [u32_bit_eq (u := 3) hi false (testBit_eq_false_of_lt_two_pow (w := 2) (Nat.lt_succ_self 3) (Nat.le_of_not_lt hi2)),
+      Bool.and_false]
 
 theorem neMatmulCommon_roundTrip (lo2 shPref shMin shMax f dynKern : UInt32)
     (hlo : lo2 < 2) (hsp : shPref < 8) (hsm : shMin < 8) (hsx : shMax < 8) (hf : f < 8) (hd : dynKern < 2) :
@@ -223,7 +227,8 @@ theorem multiHead_stacked_offset_eq (m k h i j : Nat) :
 theorem multiHead_stacked_span_eq (heads m k : Nat) :
     Shape4D.span { n := 1, c := heads * m, h := 1, w := k } =
     Shape4D.span { n := heads, c := m, h := 1, w := k } := by
-  simp [Shape4D.span, Shape4D.batchStride, Shape4D.planeStride, Shape4D.rowStride, Nat.mul_assoc]
+  simp only [Shape4D.span, Shape4D.batchStride, Shape4D.planeStride, Shape4D.rowStride,
+    Nat.one_mul, Nat.mul_assoc]
 
 /-- Every active dynamic-kernel chunk slot `s < min 16 m` fits inside one per-batch kernel slice
     `[0, m * chunkSize)`. -/
@@ -243,9 +248,9 @@ theorem dynKernelSlot_aligned (s k : Nat) :
 theorem dynKernelRound_le_total (b m chunkSize : Nat) (hb : 1 ≤ b) (hm : 1 ≤ m) :
     (if m > 1 then m else b) * chunkSize ≤ b * m * chunkSize := by
   apply Nat.mul_le_mul_right
-  split
-  · simpa using Nat.mul_le_mul_right m hb
-  · simpa using Nat.mul_le_mul_left b hm
+  by_cases h : m > 1
+  · rw [ite_eq_left h]; have h' := Nat.mul_le_mul_right m hb; rwa [Nat.one_mul] at h'
+  · rw [ite_eq_right h]; have h' := Nat.mul_le_mul_left b hm; rwa [Nat.mul_one] at h'
 
 /-- Every batch slice `h < b` of size `m * chunkSize` fits inside the total kernel span `b * m * chunkSize`. -/
 theorem dynKernelBatch_end_le_total (h b m chunkSize : Nat) (hh : h < b) :
@@ -290,20 +295,11 @@ theorem matmulRowSlice_disjoint (ba bb m0a ma m0b mb totalM row : Nat)
     let hiB := loB + mb * row
     hiA ≤ loB ∨ hiB ≤ loA := by
   dsimp only
-  by_cases hlt : ba < bb
-  · exact Or.inl (Nat.le_trans
-      (matmulRowSlice_end_le_total ba bb m0a ma totalM row hlt
-        (Nat.le_trans hab (Nat.le_trans (Nat.le_add_right m0b mb) hb)))
-      (Nat.le_add_right _ _))
-  · by_cases heq : ba = bb
-    · subst heq
-      have h1 : m0a * row + ma * row ≤ m0b * row := by
-        rw [← Nat.add_mul]; exact Nat.mul_le_mul_right row hab
-      exact Or.inl (Nat.add_assoc _ _ _ ▸ Nat.add_le_add_left h1 _)
-    · exact Or.inr (Nat.le_trans
-        (matmulRowSlice_end_le_total bb ba m0b mb totalM row
-          (Nat.lt_of_le_of_ne (Nat.le_of_not_lt hlt) (Ne.symm heq)) hb)
-        (Nat.le_add_right _ _))
+  rcases Nat.lt_trichotomy ba bb with hlt | rfl | hgt
+  · exact Or.inl (Nat.le_trans (matmulRowSlice_end_le_total ba bb m0a ma totalM row hlt
+      (Nat.le_trans hab (Nat.le_trans (Nat.le_add_right m0b mb) hb))) (Nat.le_add_right _ _))
+  · exact Or.inl (Nat.add_assoc _ _ _ ▸ Nat.add_le_add_left (Nat.add_mul .. ▸ Nat.mul_le_mul_right row hab) _)
+  · exact Or.inr (Nat.le_trans (matmulRowSlice_end_le_total bb ba m0b mb totalM row hgt hb) (Nat.le_add_right _ _))
 
 
 -- ============================================================================

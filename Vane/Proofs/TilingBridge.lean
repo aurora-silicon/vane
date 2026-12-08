@@ -54,7 +54,7 @@ private theorem mem_natRange_iff (lo hi x : Nat) :
       have hnot : ¬ lo < hi := Nat.not_lt.mpr (Nat.sub_eq_zero_iff_le.mp hd.symm)
       unfold natRange
       simp only [hnot, ↓reduceDIte, List.not_mem_nil, false_iff]
-      exact fun ⟨h1, h2⟩ => hnot (Nat.lt_of_le_of_lt h1 h2)
+      exact fun h => hnot (Nat.lt_of_le_of_lt h.1 h.2)
     | succ r ih =>
       intro lo hd
       have hlt : lo < hi := Nat.lt_of_not_le fun hle => Nat.succ_ne_zero r (hd.trans (Nat.sub_eq_zero_of_le hle))
@@ -71,23 +71,29 @@ private theorem mem_natRange_iff (lo hi x : Nat) :
         · exact Or.inr ⟨hgt, h2⟩
   exact haux (hi - lo) lo rfl
 
+private theorem option_ite_prop_some {p : Prop} [Decidable p] {α : Type} {a : Option α} {y : α}
+    (h : (if p then a else none) = some y) : p ∧ a = some y := by
+  by_cases hp : p
+  · rw [ite_eq_left hp] at h; exact ⟨hp, h⟩
+  · rw [ite_eq_right hp] at h; cases h
+
 /-- `ceilLog2 m` covers `m` (`m ≤ 2 ^ ceilLog2 m`) for all `m ≥ 1`, and `ceilLog2 m ≤ 4` for `m ≤ 16`. -/
 theorem ceilLog2_spec (m : Nat) :
     (1 ≤ m → m ≤ 2 ^ ceilLog2 m) ∧ (m ≤ 16 → ceilLog2 m ≤ 4) := by
   constructor
   · intro hm
     unfold ceilLog2
-    split
-    · rename_i hle; exact hle
-    · rename_i hgt
-      have hpos : m - 1 ≠ 0 := Nat.ne_of_gt (Nat.sub_pos_of_lt (Nat.lt_of_not_le hgt))
+    by_cases hle : m ≤ 1
+    · rw [ite_eq_left hle]; exact hle
+    · rw [ite_eq_right hle]
+      have hpos : m - 1 ≠ 0 := Nat.ne_of_gt (Nat.sub_pos_of_lt (Nat.lt_of_not_le hle))
       exact Nat.sub_add_cancel hm ▸ (Nat.log2_lt hpos).mp (Nat.lt_succ_self _)
   · intro hm16
     unfold ceilLog2
-    split
-    · exact Nat.zero_le 4
-    · rename_i hgt
-      have h1lt : 1 < m := Nat.lt_of_not_le hgt
+    by_cases hle : m ≤ 1
+    · rw [ite_eq_left hle]; exact Nat.zero_le 4
+    · rw [ite_eq_right hle]
+      have h1lt : 1 < m := Nat.lt_of_not_le hle
       have hpos : m - 1 ≠ 0 := Nat.ne_of_gt (Nat.sub_pos_of_lt h1lt)
       exact (Nat.log2_lt hpos).mpr
         (Nat.lt_of_lt_of_le (Nat.sub_lt (Nat.lt_trans Nat.zero_lt_one h1lt) Nat.zero_lt_one) hm16)
@@ -106,13 +112,13 @@ theorem validateMatmulSpec_bounds (spec : MatmulSpec)
     1 ≤ spec.n ∧ spec.n ≤ 65535 ∧
     matmulChunkSize spec.k ≤ maxKernelChunkBytes := by
   unfold validateMatmulSpec at h
-  have ⟨hb, hm, hk, h⟩ := ProofHelpers.except_ite_throw_3 h
-  have ⟨hn, _, h⟩ := ProofHelpers.except_ite_throw_2 h
+  obtain ⟨hb, hm, hk, h⟩ := ProofHelpers.except_ite_throw_3 h
+  obtain ⟨hn, _, h⟩ := ProofHelpers.except_ite_throw_2 h
   obtain ⟨hcs, _⟩ := except_if_do_throw_ok h
-  have ⟨hb1, hb2⟩ := nat_range_of_or_false hb
-  have ⟨hm1, hm2⟩ := nat_range_of_or_false hm
-  have ⟨hk1, hk2⟩ := nat_range_of_or_false hk
-  have ⟨hn1, hn2⟩ := nat_range_of_or_false hn
+  obtain ⟨hb1, hb2⟩ := nat_range_of_or_false hb
+  obtain ⟨hm1, hm2⟩ := nat_range_of_or_false hm
+  obtain ⟨hk1, hk2⟩ := nat_range_of_or_false hk
+  obtain ⟨hn1, hn2⟩ := nat_range_of_or_false hn
   exact ⟨hb1, hb2, hm1, hm2, hk1, hk2, hn1, hn2, Nat.le_of_not_lt hcs⟩
 
 /-- Any scratch transpose planned by `planMatmulScratchTranspose` has a 64-byte-aligned scratch
@@ -123,20 +129,21 @@ theorem planMatmulScratchTranspose_aligned_and_covers
     reqScratch % 64 = 0 ∧ b * cols * alignUp (2 * rows) 64 ≤ reqScratch := by
   unfold planMatmulScratchTranspose at h
   obtain ⟨_, h1⟩ := except_if_do_throw_ok h
-  split at h1
-  · rename_i h11
+  cases h11 : (rows == 1 && cols == 1) with
+  | true =>
+    rw [h11, ite_eq_left rfl] at h1
     simp only [Bool.and_eq_true, beq_iff_eq] at h11
-    rcases h11 with ⟨rfl, rfl⟩
-    injection h1 with hpair
-    injection hpair with _ hreq
+    obtain ⟨rfl, rfl⟩ := h11
+    obtain ⟨_, hreq⟩ := Prod.mk.inj (Except.ok.inj h1)
     rw [← hreq]
     exact ⟨alignUp_dvd_64 _, by
       change b * 1 * 64 ≤ alignUp (b * 64) 64
       rw [Nat.mul_one]
       exact alignUp_ge (b * 64) 64⟩
-  · obtain ⟨_, h2⟩ := except_if_do_throw_ok h1
-    injection h2 with hpair
-    injection hpair with _ hreq
+  | false =>
+    rw [h11, ite_eq_right Bool.false_ne_true] at h1
+    obtain ⟨_, h2⟩ := except_if_do_throw_ok h1
+    obtain ⟨_, hreq⟩ := Prod.mk.inj (Except.ok.inj h2)
     rw [← hreq]
     exact ⟨alignUp_dvd_64 _, Nat.le_trans (Nat.le_max_left _ _) (alignUp_ge _ 64)⟩
 
@@ -167,12 +174,12 @@ private theorem except_if_err_4 {α : Type} {c1 c2 c3 c4 : Prop}
 private theorem validateConvShape_cout_vy (sh : ConvSpec) (h : validateConvShape sh = .ok ()) :
     1 ≤ sh.cout ∧ 1 ≤ sh.vy := by
   unfold validateConvShape at h
-  have ⟨_, _, _, h⟩ := ProofHelpers.except_ite_throw_3 h
-  have ⟨_, hcout, _, h⟩ := ProofHelpers.except_ite_throw_3 h
-  have ⟨hhv, _⟩ := ProofHelpers.except_ite_throw_ok h
-  simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hhv
+  obtain ⟨_, _, _, h⟩ := ProofHelpers.except_ite_throw_3 h
+  obtain ⟨_, hcout, _, h⟩ := ProofHelpers.except_ite_throw_3 h
+  obtain ⟨hhv, _⟩ := ProofHelpers.except_ite_throw_ok h
   refine ⟨(nat_range_of_or_false hcout).1, ?_⟩
-  rcases hhv.2 with h1 | h1 <;> rw [h1] <;> exact Nat.le_of_ble_eq_true rfl
+  rcases Bool.and_eq_false_iff.mp (Bool.or_eq_false_iff.mp hhv).2 with h1 | h1 <;>
+    rw [bne_eq_false_iff_eq.mp h1] <;> exact Nat.le_of_ble_eq_true rfl
 
 private theorem findFreeOffset_add_le {occ : List Range} {sz off : Nat}
     (hf : findFreeOffset occ (alignUp sz Vane.Program.dmaLineBytes) l2CapacityBytes = some off) :
@@ -200,14 +207,15 @@ private theorem matmul_placed_peak_le (srcIsL2 resIsL2 : Bool) (occupied : List 
   cases srcIsL2 <;> cases resIsL2 <;> simp only [Bool.and_true, Bool.and_false, Bool.not_true,
     Bool.not_false, ↓reduceIte, Bool.false_eq_true] at hpl
   · cases hf1 : findFreeOffset occupied (alignUp srcSz Vane.Program.dmaLineBytes) l2CapacityBytes with
-    | none => simp [hf1] at hpl
+    | none => rw [hf1] at hpl; cases hpl
     | some sb' =>
-      simp only [hf1] at hpl
+      rw [hf1] at hpl; dsimp only at hpl
       cases hf2 : findFreeOffset ({ base := sb', bytes := alignUp srcSz Vane.Program.dmaLineBytes } :: occupied)
           (alignUp resSz Vane.Program.dmaLineBytes) l2CapacityBytes with
-      | none => simp [hf2] at hpl
+      | none => rw [hf2] at hpl; cases hpl
       | some rb' =>
-        simp only [hf2, Option.some.injEq, Prod.mk.injEq] at hpl
+        rw [hf2] at hpl
+        simp only [Option.some.injEq, Prod.mk.injEq] at hpl
         rcases hpl with ⟨rfl, rfl, rfl⟩
         exact Nat.max_le.mpr ⟨hmaxOcc, Nat.max_le.mpr ⟨findFreeOffset_add_le hf1, findFreeOffset_add_le hf2⟩⟩
   · obtain ⟨_, hf1, hpl⟩ := Option.map_eq_some_iff.mp hpl
@@ -242,34 +250,31 @@ theorem chooseMatmulTaskPlan_legal
   unfold chooseMatmulTaskPlan at hok
   obtain ⟨hdims, hok⟩ := except_if_err_ok hok
   simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hdims
-  rcases hdims with ⟨⟨⟨⟨hm0, hm16⟩, hk0⟩, hn0⟩, hn65⟩
+  obtain ⟨⟨⟨⟨hm0, hm16⟩, hk0⟩, hn0⟩, hn65⟩ := hdims
   have hm1 : 1 ≤ m := Nat.pos_of_ne_zero hm0
   have hm16' : m ≤ 16 := Nat.le_of_not_lt hm16
-  have hk1 : 1 ≤ k := Nat.pos_of_ne_zero hk0
-  have hn1 : 1 ≤ n := Nat.pos_of_ne_zero hn0
-  have hn65' : n ≤ 65535 := Nat.le_of_not_lt hn65
-  dsimp only at hok
-  split at hok
-  · rename_i p hch
-    injection hok with hok; subst hok
-    obtain ⟨wantDirect, _, h1⟩ := findFirstSome_eq_some hch
-    obtain ⟨shPref, _, h2⟩ := findFirstSome_eq_some h1
-    obtain ⟨hstrip, h2⟩ := ProofHelpers.option_ite_some_none h2
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hstrip
-    by_cases hstart : max shPref (coverMin n ((128 : Nat) >>> shPref) 0) ≤ 4
-    · rw [ite_eq_left hstart] at h2
-      obtain ⟨shMax, hshMaxMem, hcand⟩ := findFirstSome_eq_some h2
-      rw [mem_natRange_iff] at hshMaxMem
-      unfold tryMatmulPlanCandidate at hcand
-      obtain ⟨_, hcand⟩ := ProofHelpers.option_ite_some_none hcand
-      obtain ⟨⟨sb, rb, pk⟩, hpl, hpEq⟩ := Option.map_eq_some_iff.mp hcand
-      subst hpEq
-      have hcl := ceilLog2_spec m
-      exact ⟨hm1, hm16', hk1, hn1, hn65', rfl, rfl, hcl.2 hm16', hcl.1 hm1, rfl, rfl, rfl,
-        Nat.le_trans (Nat.le_max_left _ _) hshMaxMem.1, Nat.le_of_lt_succ hshMaxMem.2,
-        hstrip.1, hstrip.2, fun hocc => matmul_placed_peak_le srcIsL2 resIsL2 occupied _ _ sb rb pk hocc hpl⟩
-    · rw [ite_eq_right hstart] at h2; cases h2
-  · cases hok
+  extract_lets f chosen? at hok
+  have hch : chosen? = some plan := by
+    cases hopt : chosen? with
+    | none => rw [hopt] at hok; cases hok
+    | some p => rw [hopt] at hok; exact congrArg some (Except.ok.inj hok)
+  dsimp only [chosen?, f] at hch
+  obtain ⟨_, _, h1⟩ := findFirstSome_eq_some hch
+  obtain ⟨shPref, _, h2⟩ := findFirstSome_eq_some h1
+  obtain ⟨hstrip, h2⟩ := ProofHelpers.option_ite_some_none h2
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hstrip
+  obtain ⟨_, h2⟩ := option_ite_prop_some h2
+  obtain ⟨shMax, hshMaxMem, hcand⟩ := findFirstSome_eq_some h2
+  rw [mem_natRange_iff] at hshMaxMem
+  unfold tryMatmulPlanCandidate at hcand
+  obtain ⟨_, hcand⟩ := ProofHelpers.option_ite_some_none hcand
+  obtain ⟨⟨sb, rb, pk⟩, hpl, hpEq⟩ := Option.map_eq_some_iff.mp hcand
+  subst hpEq
+  have hcl := ceilLog2_spec m
+  exact ⟨hm1, hm16', Nat.pos_of_ne_zero hk0, Nat.pos_of_ne_zero hn0, Nat.le_of_not_lt hn65,
+    rfl, rfl, hcl.2 hm16', hcl.1 hm1, rfl, rfl, rfl,
+    Nat.le_trans (Nat.le_max_left _ _) hshMaxMem.1, Nat.le_of_lt_succ hshMaxMem.2,
+    hstrip.1, hstrip.2, fun hocc => matmul_placed_peak_le srcIsL2 resIsL2 occupied _ _ sb rb pk hocc hpl⟩
 
 /-- Full legality bounds extracted from `validateConvTiling`: covers `logNE`, `fat`, `f`, `wu`,
     `ocg`, `cout` coverage, `stripWidth`, `shPref`, `shMax`, `tileHeight`, 64-byte L2 alignment,
@@ -295,7 +300,6 @@ theorem validateConvTiling_full_bounds
   obtain ⟨⟨⟩, hsaf, hpol⟩ := except_bind_ok h
   unfold validateConvSafety at hsaf
   obtain ⟨⟨⟩, hshOk, hsaf⟩ := except_bind_ok hsaf
-  have hvyPos : 1 ≤ sh.vy := (validateConvShape_cout_vy sh hshOk).2
   obtain ⟨hLogNE, hFat, hFfat, hWu, hsaf⟩ := except_if_err_4 hsaf
   obtain ⟨⟨⟩, hocg, hsaf⟩ := except_bind_ok hsaf
   obtain ⟨⟨⟩, hcov, hsaf⟩ := except_bind_ok hsaf
@@ -307,34 +311,14 @@ theorem validateConvTiling_full_bounds
   obtain ⟨_, hpol⟩ := except_if_do_throw_ok hpol
   obtain ⟨_, hpol⟩ := except_if_do_throw_ok hpol
   obtain ⟨hthHo, _⟩ := except_if_do_throw_ok hpol
-  have hThOutH : t.tileHeight ≤ sh.outH :=
-    Nat.le_trans (Nat.le_of_not_lt hthHo) (Nat.le_mul_of_pos_right _ hvyPos)
-  have hocgDw : sh.effMode = .depthwise → t.ocg = 0 := by
-    intro hdw
-    unfold validateConvOcgSafety at hocg
-    rw [hdw] at hocg
-    obtain ⟨h0, _⟩ := except_if_err_ok hocg
-    simpa using h0
-  have hocgDense : sh.effMode = .dense →
-      t.ocg ≤ (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then target.profile.dense3x3Stride1MaxOcg else 4) := by
-    intro hd
-    unfold validateConvOcgSafety at hocg
-    rw [hd] at hocg
-    obtain ⟨hle, _⟩ := except_if_err_ok hocg
-    exact Nat.le_of_not_lt hle
-  have hcov1x1 : sh.effMode = .dense → sh.is1x1 = true →
-      sh.cout ≤ target.profile.conv1x1MaxCout t.f t.ocg := by
-    intro hd hk1
-    unfold validateConvCoverageSafety at hcov
-    rw [hd] at hcov
-    rw [ite_eq_left hk1] at hcov
-    obtain ⟨hle, _⟩ := except_if_err_ok hcov
-    exact Nat.le_of_not_lt hle
   exact ⟨Nat.le_of_not_lt hLogNE, Nat.le_of_not_lt hFat, Nat.le_of_not_lt hFfat, Nat.le_of_not_lt hWu,
-    hocgDw, hocgDense, hcov1x1,
+    fun hdw => by unfold validateConvOcgSafety at hocg; rw [hdw] at hocg; exact bne_eq_false_iff_eq.mp (Bool.eq_false_iff.mpr (except_if_err_ok hocg).1),
+    fun hd => by unfold validateConvOcgSafety at hocg; rw [hd] at hocg; exact Nat.le_of_not_lt (except_if_err_ok hocg).1,
+    fun hd hk1 => by unfold validateConvCoverageSafety at hcov; rw [hd, ite_eq_left hk1] at hcov; exact Nat.le_of_not_lt (except_if_err_ok hcov).1,
     Nat.le_of_not_lt hstrip.1, Nat.le_of_not_lt hstrip.2,
     Nat.le_of_not_lt hSh, Nat.le_of_not_lt hShMax,
-    Nat.pos_of_ne_zero (fun h0 => hTh (by rw [h0]; rfl)), hThOutH,
+    Nat.pos_of_ne_zero (fun h0 => hTh (by rw [h0]; rfl)),
+    Nat.le_trans (Nat.le_of_not_lt hthHo) (Nat.le_mul_of_pos_right _ (validateConvShape_cout_vy sh hshOk).2),
     alignUp_dvd_64 _, Nat.le_of_not_lt hL2⟩
 
 /-- Any tiling returned by production `chooseConvTiling` passes `validateConvTiling`. -/
@@ -345,27 +329,33 @@ theorem chooseConvTiling_valid
     validateConvTiling target sh t extraChunkBytes hasBiasInKernel = .ok () := by
   unfold chooseConvTiling at h
   obtain ⟨⟨⟩, _, h⟩ := except_bind_ok h
-  dsimp only at h
-  split at h
-  · rename_i cand hch
-    injection h with h; subst h
-    obtain ⟨_, _, h1⟩ := findFirstSome_eq_some hch
-    obtain ⟨_, _, h2⟩ := findFirstSome_eq_some h1
-    obtain ⟨_, _, h3⟩ := findFirstSome_eq_some h2
-    obtain ⟨_, h3⟩ := ProofHelpers.option_ite_some_none h3
-    split at h3
-    · cases h3
-    · obtain ⟨_, _, h4⟩ := findFirstSome_eq_some h3
-      obtain ⟨_, h4⟩ := ProofHelpers.option_ite_some_none h4
-      split at h4
-      · obtain ⟨_, _, h5⟩ := findFirstSome_eq_some h4
-        split at h5
-        · split at h5
-          · rename_i hv; injection h5 with h5; subst h5; exact hv
-          · cases h5
-        · cases h5
-      · cases h4
-  · cases h
+  extract_lets eff wo maxF fCandidates logNEs fats chosen? at h
+  have hch : chosen? = some t := by
+    cases hopt : chosen? with
+    | none => rw [hopt] at h; cases h
+    | some cand => rw [hopt] at h; exact congrArg some (Except.ok.inj h)
+  dsimp only [chosen?] at hch
+  obtain ⟨logNE, _, h1⟩ := findFirstSome_eq_some hch
+  obtain ⟨fat, _, h2⟩ := findFirstSome_eq_some h1
+  obtain ⟨f, _, h3⟩ := findFirstSome_eq_some h2
+  obtain ⟨_, h3⟩ := ProofHelpers.option_ite_some_none h3
+  cases hocg : chooseConvOcg? target sh f with
+  | none => rw [hocg] at h3; cases h3
+  | some ocg =>
+    rw [hocg] at h3
+    obtain ⟨shPref, _, h4⟩ := findFirstSome_eq_some h3
+    obtain ⟨_, h4⟩ := ProofHelpers.option_ite_some_none h4
+    obtain ⟨_, h4⟩ := option_ite_prop_some h4
+    obtain ⟨shMax, _, h5⟩ := findFirstSome_eq_some h4
+    obtain ⟨_, h5⟩ := option_ite_prop_some h5
+    let cand : Tiling := {
+      logNE := logNE, f := f, fat := fat, ocg := ocg, shPref := shPref, shMax := shMax,
+      tileHeight := maxTileHeightConv target sh
+        { logNE := logNE, f := f, fat := fat, ocg := ocg, shPref := shPref, shMax := shMax, tileHeight := 1 }
+    }
+    cases hv : validateConvTiling target sh cand extraChunkBytes hasBiasInKernel with
+    | error _ => rw [hv] at h5; cases h5
+    | ok u => cases u; rw [hv] at h5; exact Option.some.inj h5 ▸ hv
 
 /-- Direct legality bridge for production `chooseConvTiling`: every `.ok t` satisfies all hardware
     safety bounds, `ocg` & channel-coverage bounds, strip width, alignment, and the 2 MiB L2 cap. -/
@@ -420,17 +410,20 @@ theorem chooseConv3x3Tiling_legal
     chooseConvTiling_legal target sh.toConvSpec t 0 false h
   have hocg : sh.effMode = .dense →
       t.ocg ≤ (if sh.stride == 1 then target.profile.dense3x3Stride1MaxOcg else 4) := fun hd => by
-    simpa [Conv3x3Shape.toConvSpec, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sx, ConvSpec.sy]
-      using hdn hd
+    have hcond : (!sh.toConvSpec.is1x1 && sh.toConvSpec.sx == 1 && sh.toConvSpec.sy == 1) = (sh.stride == 1) := by
+      simp only [Conv3x3Shape.toConvSpec, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sx, ConvSpec.sy,
+        Option.getD_none]
+      exact (Bool.true_and _).trans (Bool.and_self _)
+    exact hcond ▸ hdn hd
   exact ⟨h1, h2, h3, h4, hdw, hocg, hsw1, hsw2, hsp, hsm, hth1, hth2, hl2⟩
 
 private theorem foldl_add_replicate (n s init : Nat) :
     (Array.replicate n s).foldl (· + ·) init = init + n * s := by
   induction n generalizing init with
-  | zero => simp
+  | zero => rw [Nat.zero_mul, Nat.add_zero]; rfl
   | succ k ih =>
-    have hpush : Array.replicate (k + 1) s = (Array.replicate k s).push s := by
-      apply Array.ext'; simp [List.replicate_succ']
+    have hpush : Array.replicate (k + 1) s = (Array.replicate k s).push s :=
+      Array.ext' (by rw [Array.toList_replicate, Array.toList_push, Array.toList_replicate, List.replicate_succ'])
     rw [hpush, Array.foldl_push, ih, Nat.succ_mul, Nat.add_assoc]
 
 private theorem ceilDiv_eq_div_add_ite {a b : Nat} (hb : 0 < b) :
@@ -527,13 +520,15 @@ theorem chooseConv1x1OutputSlices_sound
     change (if canFit cout = true then _ else _) = Except.ok slices at hok
     rw [ite_eq_right (by rw [hfit]; exact Bool.false_ne_true)] at hok
     obtain ⟨_, hok⟩ := except_if_do_throw_ok hok
-    dsimp only at hok
-    split at hok
-    · rename_i sl hch
-      injection hok with hok; subst hok
-      obtain ⟨_, _, h1⟩ := findFirstSome_eq_some hch
-      obtain ⟨_, _, htry⟩ := findFirstSome_eq_some h1
-      exact trySliceWidth_sound canFit cout _ sl htry
-    · cases hok
+    dsimp -zeta -zetaHave only at hok
+    extract_lets tryWidth chosen? at hok
+    have hch : chosen? = some slices := by
+      cases hopt : chosen? with
+      | none => rw [hopt] at hok; cases hok
+      | some sl => rw [hopt] at hok; exact congrArg some (Except.ok.inj hok)
+    dsimp only [chosen?, tryWidth] at hch
+    obtain ⟨_, _, h1⟩ := findFirstSome_eq_some hch
+    obtain ⟨_, _, htry⟩ := findFirstSome_eq_some h1
+    exact trySliceWidth_sound canFit cout _ slices htry
 
 end Vane.Proofs
