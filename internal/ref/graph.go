@@ -218,6 +218,10 @@ type GraphNodeSpec struct {
 	KeepDims        *bool           `json:"keepdims,omitempty"`
 	SelectLastIndex bool            `json:"select_last_index,omitempty"`
 	To              string          `json:"to,omitempty"`
+	NumGroups       int             `json:"num_groups,omitempty"`
+	Indices         []int           `json:"indices,omitempty"`
+	Lambd           *float64        `json:"lambd,omitempty"`
+	Gamma           *float64        `json:"gamma,omitempty"`
 }
 
 // EffectiveCin returns Cin if set, otherwise K (for linear nodes).
@@ -446,6 +450,56 @@ func peUnaryF64(op string, x Tensor) (Tensor, error) {
 		return Tensor{}, fmt.Errorf("unsupported PE unary op %q", op)
 	}
 	return out, nil
+}
+
+func is1DTensor(t Tensor) bool {
+	nonOne := 0
+	for _, d := range [4]int{t.N, t.C, t.H, t.W} {
+		if d != 1 {
+			nonOne++
+		}
+	}
+	return nonOne <= 1
+}
+
+func resolveGraphNormInputs(nd GraphNodeSpec, env map[string]Tensor, nodeWeights map[string]GraphNodeWeights) (Tensor, []uint16, []uint16, error) {
+	switch len(nd.Inputs) {
+	case 1:
+		x, ok := env[nd.Inputs[0]]
+		if !ok {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+		}
+		nw, ok := nodeWeights[nd.ID]
+		if !ok {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): missing weights (scale/bias)", nd.ID, nd.Op)
+		}
+		return x, nw.Weights, nw.Bias, nil
+	case 3:
+		x, ok0 := env[nd.Inputs[0]]
+		if !ok0 {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+		}
+		sT, ok1 := env[nd.Inputs[1]]
+		if !ok1 {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
+		}
+		bT, ok2 := env[nd.Inputs[2]]
+		if !ok2 {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[2])
+		}
+		if nw, ok := nodeWeights[nd.ID]; ok && (len(nw.Weights) > 0 || len(nw.Bias) > 0) {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): scale/bias provided in both inputs and nodeWeights", nd.ID, nd.Op)
+		}
+		if !is1DTensor(sT) {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): scale input shape (%d,%d,%d,%d) must be 1D", nd.ID, nd.Op, sT.N, sT.C, sT.H, sT.W)
+		}
+		if !is1DTensor(bT) {
+			return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): bias input shape (%d,%d,%d,%d) must be 1D", nd.ID, nd.Op, bT.N, bT.C, bT.H, bT.W)
+		}
+		return x, sT.Data, bT.Data, nil
+	default:
+		return Tensor{}, nil, nil, fmt.Errorf("node %q (%s): expected 1 or 3 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+	}
 }
 
 func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]GraphNodeWeights, exactHW bool) (Tensor, map[string]Tensor, error) {
@@ -1154,6 +1208,209 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				return Tensor{}, nil, fmt.Errorf("node %q (%s): missing required field 'to'", nd.ID, nd.Op)
 			}
 			out, err = Cast(x, nd.To)
+
+		case "instance_norm", "instancenorm", "instance_normalization", "instancenormalization":
+			x, scale, bias, errN := resolveGraphNormInputs(nd, env, nodeWeights)
+			if errN != nil {
+				return Tensor{}, nil, errN
+			}
+			eps := 1e-5
+			if nd.Eps != nil {
+				eps = *nd.Eps
+			}
+			out, err = InstanceNormalization(x, scale, bias, eps)
+
+		case "group_norm", "groupnorm", "group_normalization", "groupnormalization":
+			x, scale, bias, errN := resolveGraphNormInputs(nd, env, nodeWeights)
+			if errN != nil {
+				return Tensor{}, nil, errN
+			}
+			if nd.NumGroups != 0 && nd.Group != 0 && nd.NumGroups != nd.Group {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): conflicting num_groups=%d and group=%d", nd.ID, nd.Op, nd.NumGroups, nd.Group)
+			}
+			numGroups := nd.NumGroups
+			if numGroups == 0 {
+				numGroups = nd.Group
+			}
+			eps := 1e-5
+			if nd.Eps != nil {
+				eps = *nd.Eps
+			}
+			out, err = GroupNormalization(x, scale, bias, numGroups, eps)
+
+		case "global_max_pool", "globalmaxpool":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			out, err = GlobalMaxPool(x)
+
+		case "log_softmax", "logsoftmax":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			axis := -1
+			if nd.Axis != nil {
+				axis = *nd.Axis
+			}
+			out, err = LogSoftmax(x, axis)
+
+		case "hard_swish", "hardswish":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			out, err = HardSwish(x)
+
+		case "mish":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			out, err = Mish(x)
+
+		case "prelu", "p_relu":
+			switch len(nd.Inputs) {
+			case 2:
+				x, ok0 := env[nd.Inputs[0]]
+				if !ok0 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+				}
+				slope, ok1 := env[nd.Inputs[1]]
+				if !ok1 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[1])
+				}
+				if nw, ok := nodeWeights[nd.ID]; ok && len(nw.Weights) > 0 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): slope provided in both inputs and nodeWeights", nd.ID, nd.Op)
+				}
+				out, err = PRelu(x, slope)
+			case 1:
+				x, ok := env[nd.Inputs[0]]
+				if !ok {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+				}
+				nw, ok := nodeWeights[nd.ID]
+				if !ok || len(nw.Weights) == 0 {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): missing slope weights", nd.ID, nd.Op)
+				}
+				var slope Tensor
+				switch len(nw.Weights) {
+				case 1:
+					slope = Tensor{N: 1, C: 1, H: 1, W: 1, Data: nw.Weights}
+				case x.C:
+					slope = Tensor{N: 1, C: x.C, H: 1, W: 1, Data: nw.Weights}
+				case len(x.Data):
+					slope = Tensor{N: x.N, C: x.C, H: x.H, W: x.W, Data: nw.Weights}
+				default:
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): slope weights length %d must be 1, C (%d), or total (%d)",
+						nd.ID, nd.Op, len(nw.Weights), x.C, len(x.Data))
+				}
+				out, err = PRelu(x, slope)
+			default:
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 or 2 inputs, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+
+		case "selu":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			alpha := DefaultSeluAlpha
+			if nd.Alpha != nil {
+				alpha = *nd.Alpha
+			}
+			gamma := DefaultSeluGamma
+			if nd.Gamma != nil {
+				gamma = *nd.Gamma
+			}
+			out, err = Selu(x, alpha, gamma)
+
+		case "celu":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			alpha := 1.0
+			if nd.Alpha != nil {
+				alpha = *nd.Alpha
+			}
+			out, err = Celu(x, alpha)
+
+		case "softsign", "soft_sign":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			out, err = Softsign(x)
+
+		case "shrink":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			bias := 0.0
+			if trimmed := strings.TrimSpace(string(nd.Bias)); len(trimmed) > 0 && trimmed != "null" {
+				if errB := json.Unmarshal(nd.Bias, &bias); errB != nil {
+					return Tensor{}, nil, fmt.Errorf("node %q (%s): 'bias' must be a number: %w", nd.ID, nd.Op, errB)
+				}
+			}
+			lambd := 0.5
+			if nd.Lambd != nil {
+				lambd = *nd.Lambd
+			}
+			out, err = Shrink(x, bias, lambd)
+
+		case "gather":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			axis := 0
+			if nd.Axis != nil {
+				axis = *nd.Axis
+			}
+			out, err = Gather(x, axis, nd.Indices)
+
+		case "identity", "dropout":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input, got %d", nd.ID, nd.Op, len(nd.Inputs))
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): unknown input %q", nd.ID, nd.Op, nd.Inputs[0])
+			}
+			out, err = NewTensor(x.N, x.C, x.H, x.W)
+			if err == nil {
+				copy(out.Data, x.Data)
+			}
 
 		default:
 			return Tensor{}, nil, fmt.Errorf("node %q: unsupported op %q", nd.ID, nd.Op)
