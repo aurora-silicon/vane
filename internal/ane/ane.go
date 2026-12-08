@@ -4,9 +4,7 @@ package ane
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -928,36 +926,24 @@ func ExecuteProgram(
 	inputs [][]byte,
 	opts ExecOptions,
 ) ([]byte, RunReport, error) {
-	runs := opts.Runs
-	if runs <= 0 {
-		runs = 1
+	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
-	warmup := opts.Warmup
-	if warmup < 0 {
-		return nil, RunReport{}, fmt.Errorf("--warmup must be >= 0, got %d", warmup)
-	}
-	totalRuns := warmup + runs
 
-	var inIndices []int
-	outIdx := -1
-	outCount := 0
-	for i, d := range loaded.SurfaceDirections {
-		switch d {
-		case 1:
-			inIndices = append(inIndices, i)
-		case 2:
-			outIdx = i
-			outCount++
-		}
+	inIndices, outIndices, err := classifySurfaces(loaded, "")
+	if err != nil {
+		return nil, RunReport{}, err
 	}
-	if outCount != 1 || outIdx < 0 {
-		return nil, RunReport{}, fmt.Errorf("ABI v3 program must have exactly 1 output surface, got %d", outCount)
+	if len(outIndices) != 1 {
+		return nil, RunReport{}, fmt.Errorf("ABI v3 program must have exactly 1 output surface, got %d", len(outIndices))
 	}
+	outIdx := outIndices[0]
 
 	resolvedInputs := make([][]byte, len(inIndices))
 	if len(inputs) == 0 {
 		for k, sIdx := range inIndices {
-			resolvedInputs[k] = make([]byte, loaded.SurfaceSizes[sIdx])
+			resolvedInputs[k] = make([]byte, int(loaded.SurfaceSizes[sIdx]))
 		}
 	} else {
 		if len(inputs) != len(inIndices) {
@@ -990,141 +976,57 @@ func ExecuteProgram(
 		}
 	}
 
-	latencies := make([]float64, 0, runs)
-	var firstOutput []byte
-	var firstAltOutput []byte
-	outSize := int(loaded.SurfaceSizes[outIdx])
+	pool := newSurfaceProgramPool(tr)
+	defer pool.Close()
 
-	recordOutput := func(r int, isAlt bool, outBytes []byte) error {
-		if isAlt {
-			if firstAltOutput == nil {
-				firstAltOutput = outBytes
-			} else if !bytes.Equal(outBytes, firstAltOutput) {
-				s1 := sha256.Sum256(firstAltOutput)
-				s2 := sha256.Sum256(outBytes)
-				return fmt.Errorf("non-deterministic alt-input output on run %d: sha256 %s != run 2 sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
-		} else {
-			if firstOutput == nil {
-				firstOutput = outBytes
-			} else if !bytes.Equal(outBytes, firstOutput) {
-				s1 := sha256.Sum256(firstOutput)
-				s2 := sha256.Sum256(outBytes)
-				return fmt.Errorf("non-deterministic output on run %d: sha256 %s != run 1 sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
+	mode := execModeString(opts.InPlace)
+	if opts.InPlace {
+		if err := pool.CheckInPlacePageSize(); err != nil {
+			return nil, RunReport{}, err
 		}
-		return nil
+	}
+	surfaceViews, err := pool.PrepareSurfaces(fd, loaded, opts.InPlace, "")
+	if err != nil {
+		return nil, RunReport{}, err
 	}
 
-	if opts.InPlace {
-		psize := tr.PageSize()
-		if psize != PageSize16K {
-			return nil, RunReport{}, fmt.Errorf("--in-place requires 16 KiB host page size (%d), got %d", PageSize16K, psize)
-		}
-		mappings := make([][]byte, loaded.SurfaceCount)
-		defer func() {
-			for _, mm := range mappings {
-				if mm != nil {
-					_ = tr.Munmap(mm)
-				}
-			}
-		}()
-		for i := 0; i < loaded.SurfaceCount; i++ {
-			mapLen := ref.AlignUp(int(loaded.SurfaceSizes[i]), PageSize16K)
-			prot := syscall.PROT_READ
-			if loaded.SurfaceDirections[i] == 1 {
-				prot = syscall.PROT_READ | syscall.PROT_WRITE
-			}
-			mm, err := tr.Mmap(fd, MmapOffset(i), mapLen, prot, syscall.MAP_SHARED)
-			if err != nil {
-				return nil, RunReport{}, fmt.Errorf("mmap surface %d: %w", i, err)
-			}
-			mappings[i] = mm
-		}
+	latencies := make([]float64, 0, runs)
+	tracker := newSingleRepeatabilityTracker()
+	outSize := int(loaded.SurfaceSizes[outIdx])
 
-		for r := 0; r < totalRuns; r++ {
-			isAlt := resolvedAltInputs != nil && (r%2 == 1)
-			curInputs := resolvedInputs
-			if isAlt {
-				curInputs = resolvedAltInputs
-			}
-			for k, sIdx := range inIndices {
-				copy(mappings[sIdx][:len(curInputs[k])], curInputs[k])
-			}
-			t0 := time.Now()
-			err := tr.H16Exec(fd, nil, loaded.SurfaceCount, true)
-			dt := float64(time.Since(t0).Nanoseconds()) / 1e6
-			if err != nil {
-				return nil, RunReport{}, fmt.Errorf("DRM_IOCTL_ANE_H16_EXEC (in-place run %d): %w", r+1, err)
-			}
-			if r >= warmup {
-				latencies = append(latencies, dt)
-			}
-			outBytes := make([]byte, outSize)
-			copy(outBytes, mappings[outIdx][:outSize])
-			if err := recordOutput(r, isAlt, outBytes); err != nil {
-				return nil, RunReport{}, err
-			}
+	for r := 0; r < totalRuns; r++ {
+		isAlt := resolvedAltInputs != nil && (r%2 == 1)
+		curInputs := resolvedInputs
+		if isAlt {
+			curInputs = resolvedAltInputs
 		}
-	} else {
-		// Copy mode: allocate per-surface byte buffers and poison output with 0xff before every run.
-		surfBufs := make([][]byte, loaded.SurfaceCount)
-		for i := 0; i < loaded.SurfaceCount; i++ {
-			surfBufs[i] = make([]byte, int(loaded.SurfaceSizes[i]))
+		for k, sIdx := range inIndices {
+			copy(surfaceViews[sIdx], curInputs[k])
 		}
-
-		for r := 0; r < totalRuns; r++ {
-			isAlt := resolvedAltInputs != nil && (r%2 == 1)
-			curInputs := resolvedInputs
-			if isAlt {
-				curInputs = resolvedAltInputs
-			}
-			for k, sIdx := range inIndices {
-				copy(surfBufs[sIdx], curInputs[k])
-			}
-			for j := range surfBufs[outIdx] {
-				surfBufs[outIdx][j] = 0xff
-			}
-			t0 := time.Now()
-			err := tr.H16Exec(fd, surfBufs, loaded.SurfaceCount, false)
-			dt := float64(time.Since(t0).Nanoseconds()) / 1e6
-			if err != nil {
-				return nil, RunReport{}, fmt.Errorf("DRM_IOCTL_ANE_H16_EXEC (copy run %d): %w", r+1, err)
-			}
-			if r >= warmup {
-				latencies = append(latencies, dt)
-			}
-			outBytes := make([]byte, outSize)
-			copy(outBytes, surfBufs[outIdx])
-			if err := recordOutput(r, isAlt, outBytes); err != nil {
-				return nil, RunReport{}, err
-			}
+		if !opts.InPlace {
+			poisonBytes(surfaceViews[outIdx])
+		}
+		t0 := time.Now()
+		err := execH16(tr, fd, surfaceViews, loaded.SurfaceCount, opts.InPlace)
+		dt := float64(time.Since(t0).Nanoseconds()) / 1e6
+		if err != nil {
+			return nil, RunReport{}, fmt.Errorf("DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", mode, r+1, err)
+		}
+		if r >= warmup {
+			latencies = append(latencies, dt)
+		}
+		if err := tracker.RecordOne(r, isAlt, surfaceViews[outIdx]); err != nil {
+			return nil, RunReport{}, err
 		}
 	}
 
 	minMS, medianMS, p95MS, meanMS := ComputeLatencyStats(latencies)
-	sum := sha256.Sum256(firstOutput)
-	var altSHA string
-	if firstAltOutput != nil {
-		as := sha256.Sum256(firstAltOutput)
-		altSHA = hex.EncodeToString(as[:])
+	outSHA, altSHA := tracker.Digests(0)
+	compPtr, err := tracker.CompareOne(opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
 
-	var compPtr *ref.ComparisonResult
-	if opts.Expected != nil {
-		comp, err := ref.CompareFP16Bytes(firstOutput, opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("reference comparison failed: %w", err)
-		}
-		compPtr = &comp
-	}
-
-	mode := "copy"
-	if opts.InPlace {
-		mode = "in-place"
-	}
 	report := RunReport{
 		Device:            caps.Path,
 		ABIVersion:        caps.ABIVersion,
@@ -1136,9 +1038,9 @@ func ExecuteProgram(
 		SurfaceSizes:      loaded.SurfaceSizes,
 		SurfaceDirections: loaded.SurfaceDirections,
 		OutputSize:        uint64(outSize),
-		OutputSHA256:      hex.EncodeToString(sum[:]),
+		OutputSHA256:      outSHA,
 		AltOutputSHA256:   altSHA,
-		AltOutputBytes:    firstAltOutput,
+		AltOutputBytes:    tracker.Alt(),
 		LatenciesMS:       latencies,
 		MinMS:             minMS,
 		MedianMS:          medianMS,
@@ -1147,5 +1049,5 @@ func ExecuteProgram(
 		Repeatable:        true,
 		Comparison:        compPtr,
 	}
-	return firstOutput, report, nil
+	return tracker.Primary(), report, nil
 }
