@@ -37,39 +37,34 @@ open Vane.Proofs.ProofHelpers (except_bind_2 except_bind_6 except_ite_prop_error
 -- Pillar 4: Unified 5-Engine Emission → Verifier Soundness
 -- ============================================================================
 
-private theorem natToU32_lt {n k : Nat} (h : n < k) (label : String) (hk : k ≤ 256 := by decide) :
+private theorem nat_lt_of_ble {a b : Nat} (h : (a + 1).ble b = true) : a < b :=
+  Nat.lt_of_succ_le (Nat.le_of_ble_eq_true h)
+private theorem u32_lt_of_ble {a b : UInt32} (h : (a.toNat + 1).ble b.toNat = true) : a < b :=
+  UInt32.lt_iff_toNat_lt.mpr (nat_lt_of_ble h)
+private theorem natToU32_lt {n k : Nat} (h : n < k) (hk : k.ble 256 = true) (label : String) :
     natToU32Checked n label = .ok n.toUInt32 := by
-  have hle : n ≤ maxU32Nat := Nat.le_trans (Nat.le_of_lt (Nat.lt_of_lt_of_le h hk)) (by decide)
-  simp [natToU32Checked, Nat.not_lt.mpr hle]
-
-private theorem nat_toUInt32_lt {n k : Nat} (h : n < k) (hk : k ≤ 256 := by decide) :
+  have hle : n ≤ maxU32Nat :=
+    Nat.le_trans (Nat.le_of_lt (Nat.lt_of_lt_of_le h (Nat.le_of_ble_eq_true hk))) (Nat.le_of_ble_eq_true rfl)
+  simp only [natToU32Checked, Nat.not_lt.mpr hle, ↓reduceIte]
+private theorem nat_toUInt32_lt {n k : Nat} (h : n < k) (hk : k.ble 256 = true) :
     n.toUInt32.toNat < k := by
   change n % 2 ^ 32 < k
-  rwa [Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le h hk) (by decide))]
-
-private theorem bool_ite_u32_lt (b : Bool) {k : Nat} (hk : 1 < k := by decide) :
-    (if b then (1 : UInt32) else 0).toNat < k := by
-  cases b
-  · exact Nat.lt_trans Nat.zero_lt_one hk
-  · exact hk
-
-private theorem le4_lt8 {n : Nat} (h : n ≤ 4) : n < 8 := Nat.lt_of_le_of_lt h (by decide)
-
-private theorem encodeWord_roundtrip_ex {layout : WordLayout} {vals : Array (String × UInt32)}
-    {P : UInt32 → Prop}
-    (hvalid : (validateWordLayout layout).isOk = true)
-    (hbounds : ValuesInBounds layout.fields.toList vals.toList)
-    (hP : ∀ w, DecodeFieldsAll layout w vals.toList → P w)
-    (hnames : vals.toList.map Prod.fst = layout.fields.toList.map BitField.name := by rfl) :
-    ∃ w, encodeWord layout vals = .ok w ∧ P w :=
-  let ⟨w, hw, hd⟩ := encodeWord_roundTrip_of_bounds layout vals hvalid hnames hbounds
-  ⟨w, hw, hP w hd⟩
-
+  rwa [Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le h (Nat.le_of_ble_eq_true hk)) (Nat.le_of_ble_eq_true rfl))]
+private theorem bool_ite_u32_lt (b : Bool) : (if b then (1 : UInt32) else 0).toNat < 2 := by
+  cases b <;> exact nat_lt_of_ble rfl
+private theorem bool_inv_u32_lt (b : Bool) : (if b then (0 : UInt32) else 1).toNat < 2 := by
+  cases b <;> exact nat_lt_of_ble rfl
+private theorem portMode_lt (isL2 : Bool) : (if isL2 then portModeL2 else portModeDma).toNat < 4 := by
+  cases isL2 <;> exact nat_lt_of_ble rfl
+private theorem le4_lt8 {n : Nat} (h : n ≤ 4) : n < 8 := Nat.lt_of_le_of_lt h (nat_lt_of_ble rfl)
+private theorem encodeWord_roundtrip_ex {layout : WordLayout} {vals : Array (String × UInt32)} {P : UInt32 → Prop}
+    (hvalid : (validateWordLayout layout).isOk = true) (hnames : vals.toList.map Prod.fst = layout.fields.toList.map BitField.name)
+    (hbounds : ValuesInBounds layout.fields.toList vals.toList) (hP : ∀ w, DecodeFieldsAll layout w vals.toList → P w) :
+    ∃ w, encodeWord layout vals = .ok w ∧ P w := by
+  rcases encodeWord_roundTrip_of_bounds layout vals hvalid hnames hbounds with ⟨w, hw, hd⟩; exact ⟨w, hw, hP w hd⟩
 private theorem encodeWord_isOk_of_bounds {layout : WordLayout} {vals : Array (String × UInt32)}
-    (hvalid : (validateWordLayout layout).isOk = true)
-    (hbounds : ValuesInBounds layout.fields.toList vals.toList)
-    (hnames : vals.toList.map Prod.fst = layout.fields.toList.map BitField.name := by rfl) :
-    (encodeWord layout vals).isOk = true := by
+    (hvalid : (validateWordLayout layout).isOk = true) (hnames : vals.toList.map Prod.fst = layout.fields.toList.map BitField.name)
+    (hbounds : ValuesInBounds layout.fields.toList vals.toList) : (encodeWord layout vals).isOk = true := by
   rw [encodeWord_eq_ok_of_bounds layout vals hvalid hnames hbounds]; rfl
 
 -- ============================================================================
@@ -91,13 +86,10 @@ theorem encodeSrcPortCfgMulti_succeeds
       decodeFieldChecked (portCfgMultiLayout name) w "waitNe5" = .ok (if isFirst || waitNe5 then 1 else 0) ∧
       decodeFieldChecked (portCfgMultiLayout name) w "waitPe22" = .ok (if isFirst || waitPe22 then 1 else 0) ∧
       decodeFieldChecked (portCfgMultiLayout name) w "handoffNe" = .ok (if !isFirst && isL2 && handoffNe then 1 else 0) ∧
-      decodeFieldChecked (portCfgMultiLayout name) w "handoffPe" = .ok (if !isFirst && isL2 && handoffPe then 1 else 0) := by
-  have hMode : (if isL2 then portModeL2 else portModeDma).toNat < 4 := by cases isL2 <;> decide
-  have hDma : (if isL2 then (0 : UInt32) else 1).toNat < 2 := by cases isL2 <;> decide
-  unfold encodeSrcPortCfgMulti
-  exact encodeWord_roundtrip_ex (portCfgMultiLayout_valid name)
-    ⟨hMode, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _,
-      hDma, by decide, bool_ite_u32_lt _, bool_ite_u32_lt _⟩
+      decodeFieldChecked (portCfgMultiLayout name) w "handoffPe" = .ok (if !isFirst && isL2 && handoffPe then 1 else 0) :=
+  encodeWord_roundtrip_ex (portCfgMultiLayout_valid name) rfl
+    ⟨portMode_lt isL2, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _,
+      bool_inv_u32_lt isL2, nat_lt_of_ble rfl, bool_ite_u32_lt _, bool_ite_u32_lt _⟩
     fun _ h => ⟨h.2.2.2.2.2.2.1, h.1, h.2.2.2.2.2.1, h.2.2.2.1, h.2.2.2.2.2.2.2.1,
       h.2.2.2.2.1, h.2.2.2.2.2.2.2.2, h.2.1, h.2.2.1⟩
 
@@ -113,11 +105,9 @@ theorem encodeResPortCfgMulti_succeeds (isFirst isL2 direct : Bool) :
       decodeFieldChecked resCfgMultiLayout w "waitNe4" = .ok (if isFirst then 1 else 0) ∧
       decodeFieldChecked resCfgMultiLayout w "waitNe5" = .ok (if isFirst then 1 else 0) ∧
       decodeFieldChecked resCfgMultiLayout w "waitPe20" = .ok (if isFirst then 1 else 0) ∧
-      decodeFieldChecked resCfgMultiLayout w "waitPe22" = .ok (if isFirst then 1 else 0) := by
-  have hMode : (if isL2 then portModeL2 else portModeDma).toNat < 4 := by cases isL2 <;> decide
-  unfold encodeResPortCfgMulti
-  exact encodeWord_roundtrip_ex resCfgMultiLayout_valid
-    ⟨hMode, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, by decide, by decide,
+      decodeFieldChecked resCfgMultiLayout w "waitPe22" = .ok (if isFirst then 1 else 0) :=
+  encodeWord_roundtrip_ex resCfgMultiLayout_valid rfl
+    ⟨portMode_lt isL2, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, nat_lt_of_ble rfl, nat_lt_of_ble rfl,
       bool_ite_u32_lt _, bool_ite_u32_lt _⟩
     fun _ h => ⟨h.2.2.2.2.2.1, h.2.2.2.2.1, h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2⟩
 
@@ -127,19 +117,19 @@ theorem encodeSrcDepMulti_succeeds (name : String) (taskId depKind depDist : Nat
     encodeSrcDepMulti name taskId depKind depDist =
       .ok (((((0 : UInt32) ||| (srcDepCodeDma <<< 0)) ||| (taskId.toUInt32 <<< 16)) |||
         (depDist.toUInt32 <<< 24)) ||| (depKind.toUInt32 <<< 28)) := by
-  have hk4 : depKind < 4 := Nat.lt_of_le_of_lt hk (by decide)
-  unfold encodeSrcDepMulti; simp only [bind, Except.bind, natToU32_lt ht, natToU32_lt hk4, natToU32_lt hd]
+  have hk4 : depKind < 4 := Nat.lt_of_le_of_lt hk (nat_lt_of_ble rfl)
+  unfold encodeSrcDepMulti; simp only [bind, Except.bind, natToU32_lt ht rfl, natToU32_lt hk4 rfl, natToU32_lt hd rfl]
   exact encodeWord_eq_ok_of_bounds (srcDepMultiLayout name) _ (srcDepMultiLayout_valid name) rfl
-    ⟨by decide, nat_toUInt32_lt ht, nat_toUInt32_lt hd, nat_toUInt32_lt hk4⟩
+    ⟨nat_lt_of_ble rfl, nat_toUInt32_lt ht rfl, nat_toUInt32_lt hd rfl, nat_toUInt32_lt hk4 rfl⟩
 
 /-- `encodeKernelStageMulti` succeeds for any `taskId < 255` (the exact `__KERN_0` hardware limit!). -/
 theorem encodeKernelStageMulti_succeeds (taskId : Nat) (isLast isSparse : Bool)
     (ht : taskId < 255) :
     (encodeKernelStageMulti taskId isLast isSparse).isOk = true := by
   have ht1 : taskId + 1 < 256 := Nat.succ_lt_succ ht
-  unfold encodeKernelStageMulti; simp only [bind, Except.bind, natToU32_lt ht1]
-  exact encodeWord_isOk_of_bounds kernelStageMultiLayout_valid
-    ⟨bool_ite_u32_lt _, by decide, bool_ite_u32_lt _, by decide, nat_toUInt32_lt ht1⟩
+  unfold encodeKernelStageMulti; simp only [bind, Except.bind, natToU32_lt ht1 rfl]
+  exact encodeWord_isOk_of_bounds kernelStageMultiLayout_valid rfl
+    ⟨bool_ite_u32_lt _, nat_lt_of_ble rfl, bool_ite_u32_lt _, nat_lt_of_ble rfl, nat_toUInt32_lt ht1 rfl⟩
 
 /-- `outputStageWrites` succeeds for every `taskId < 256` and emits all 6 exact output stage registers
     `regOut0 .. regOut5`. -/
@@ -147,10 +137,10 @@ theorem outputStageWrites_succeeds (taskId : Nat) (ht : taskId < 256) :
     ∃ ws, outputStageWrites taskId = .ok ws ∧ ws.size = 6 ∧
       ws[0]!.byteAddr = regOut0 ∧ ws[1]!.byteAddr = regOut1 ∧ ws[2]!.byteAddr = regOut2 ∧
       ws[3]!.byteAddr = regOut3 ∧ ws[4]!.byteAddr = regOut4 ∧ ws[5]!.byteAddr = regOut5 := by
-  unfold outputStageWrites; simp only [bind, Except.bind, pure, Except.pure, natToU32_lt ht]
-  have hEnc : encodeWord out2Layout #[("form", out2FormValue), ("task", taskId.toUInt32)] =
-      .ok _ := encodeWord_eq_ok_of_bounds out2Layout _ out2Layout_valid rfl ⟨by decide, nat_toUInt32_lt ht⟩
-  rw [hEnc]; exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  unfold outputStageWrites; simp only [bind, Except.bind, pure, Except.pure, natToU32_lt ht rfl]
+  rw [encodeWord_eq_ok_of_bounds out2Layout #[("form", out2FormValue), ("task", taskId.toUInt32)]
+    out2Layout_valid rfl ⟨nat_lt_of_ble rfl, nat_toUInt32_lt ht rfl⟩]
+  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- ============================================================================
 -- 4B. Engine Family 1: `neConv` (fp16 & quantized) → Verifier Soundness
@@ -162,8 +152,8 @@ theorem quantFormat_isLegalNeWeightFormat (fmt : QuantFormat) (hv : fmt.isValid 
   cases fmt with
   | pal _ =>
     unfold QuantFormat.isValid at hv; simp only [Bool.or_eq_true, beq_iff_eq] at hv
-    rcases hv with (((rfl | rfl) | rfl) | rfl) | rfl <;> decide
-  | _ => decide
+    rcases hv with (((rfl | rfl) | rfl) | rfl) | rfl <;> rfl
+  | _ => rfl
 
 /-- Every valid `QuantFormat` has `wKind < 8` and `wWidth < 16` (strictly within `neCfgQuantLayout` bitfields). -/
 theorem quantFormat_field_bounds (fmt : QuantFormat) (hv : fmt.isValid = true) :
@@ -171,8 +161,8 @@ theorem quantFormat_field_bounds (fmt : QuantFormat) (hv : fmt.isValid = true) :
   cases fmt with
   | pal _ =>
     unfold QuantFormat.isValid at hv; simp only [Bool.or_eq_true, beq_iff_eq] at hv
-    rcases hv with (((rfl | rfl) | rfl) | rfl) | rfl <;> decide
-  | _ => decide
+    rcases hv with (((rfl | rfl) | rfl) | rfl) | rfl <;> exact ⟨u32_lt_of_ble rfl, nat_lt_of_ble rfl⟩
+  | _ => exact ⟨u32_lt_of_ble rfl, nat_lt_of_ble rfl⟩
 
 /-- fp16 `neCfgLayout target` word (`0x4900`) is legal under `Vane.Verify`'s unified `neCfgQuantLayout`:
     its `wKind` is `wKindFp16`, `wWidth = 8`, `dynKern = 0`, `hasZP = 0`, and
@@ -185,8 +175,7 @@ theorem neConv_fp16_neCfg_legal (target : Target) (sparse : Bool) :
       decodeFieldChecked neCfgQuantLayout w "hasZP" = .ok 0 ∧
       decodeFieldChecked neCfgQuantLayout w "sparse" = .ok (if sparse then 1 else 0) ∧
       isLegalNeWeightFormat wKindFp16 8 = true := by
-  cases target <;> cases sparse <;>
-    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, by decide⟩
+  cases target <;> cases sparse <;> exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Quantized `neCommon` bit 27 (`neCommonQuantBit27`) is always in `{0, 1}` (`< 2`) and
     strictly cleared whenever `hasZeroPoint = true` or `wKind` is unsigned (`uint8` / `uint4`)
@@ -196,18 +185,18 @@ theorem neConv_quant_bit27_legal (wide3x3 hasZP : Bool) (wKind : UInt32) :
     ((hasZP = true ∨ isUnsignedWeightKind wKind = true) →
       neCommonQuantBit27 wide3x3 hasZP wKind = 0) := by
   unfold neCommonQuantBit27
-  refine ⟨by split <;> decide, fun h => ?_⟩
-  split
-  · rename_i hc; rcases h with h | h <;> simp [h] at hc
-  · rfl
+  by_cases hc : (wide3x3 && !hasZP && !isUnsignedWeightKind wKind) = true
+  · simp only [hc, ↓reduceIte]
+    exact ⟨u32_lt_of_ble rfl, fun h => by
+      rcases h with h | h <;> simp only [h, Bool.not_true, Bool.and_false, Bool.false_and] at hc <;> cases hc⟩
+  · rw [ite_eq_right hc]; exact ⟨u32_lt_of_ble rfl, fun _ => rfl⟩
 
 /-- `neTile` work-unit invariant: whenever `f + fat ≤ logNE` and `logNE - f - fat ≤ 3`,
     the emitted `WU = t.wu` satisfies `Vane.Verify`'s exact check `WU + F + fat = logNE ∧ WU ≤ 3`. -/
 theorem neConv_neTile_wu_invariant (t : Tiling) (hSum : t.f + t.fat ≤ t.logNE)
     (hWu : t.logNE - t.f - t.fat ≤ 3) :
-    t.wu ≤ 3 ∧ t.wu + t.f + t.fat = t.logNE := by
-  unfold Tiling.wu
-  exact ⟨hWu, by rw [Nat.add_assoc, Nat.sub_sub, Nat.sub_add_cancel hSum]⟩
+    t.wu ≤ 3 ∧ t.wu + t.f + t.fat = t.logNE :=
+  ⟨hWu, by unfold Tiling.wu; rw [Nat.add_assoc, Nat.sub_sub, Nat.sub_add_cancel hSum]⟩
 
 /-- `ConvSpec` 1×1 `convCfg` field bounds: for any 1×1 stride-`(1,1)` `ConvSpec` with positive dims,
     `(kw=1, kh=1, sx=1, sy=1, pl=0, pt=0, hx=1, vy=1)` and `outHq = h > 0`, `outWq = w > 0`. -/
@@ -228,10 +217,10 @@ theorem neConv_1x1_convCfg_legal (sh : ConvSpec)
       decodeFieldChecked convCfgLayout wCfg "sy" = .ok 1 ∧
       decodeFieldChecked convCfgLayout wCfg "pl" = .ok 0 ∧
       decodeFieldChecked convCfgLayout wCfg "pt" = .ok 0 := by
-  have hpl : sh.padLeft = 0 := by simp [ConvSpec.padLeft, h1x1]
-  have hpt : sh.padTop = 0 := by simp [ConvSpec.padTop, h1x1]
-  have hoH : sh.outHq = sh.h := by simp [ConvSpec.outHq, h1x1]
-  have hoW : sh.outWq = sh.w := by simp [ConvSpec.outWq, h1x1]
+  have hpl : sh.padLeft = 0 := by unfold ConvSpec.padLeft; rw [ite_eq_left h1x1]
+  have hpt : sh.padTop = 0 := by unfold ConvSpec.padTop; rw [ite_eq_left h1x1]
+  have hoH : sh.outHq = sh.h := by unfold ConvSpec.outHq; rw [ite_eq_left h1x1]
+  have hoW : sh.outWq = sh.w := by unfold ConvSpec.outWq; rw [ite_eq_left h1x1]
   unfold ConvSpec.is1x1 at h1x1; simp only [Bool.and_eq_true, beq_iff_eq] at h1x1
   rcases h1x1 with ⟨⟨⟨hkh, hkw⟩, hsy⟩, hsx⟩
   refine ⟨hpl, hpt, hoH, hoW, hoH ▸ hh, hoW ▸ hw, ?_⟩
@@ -251,11 +240,11 @@ theorem neConv_3x3_convCfg_legal (stride pl pt : Nat)
       decodeFieldChecked convCfgLayout wCfg "sy" = .ok stride.toUInt32 ∧
       decodeFieldChecked convCfgLayout wCfg "pl" = .ok pl.toUInt32 ∧
       decodeFieldChecked convCfgLayout wCfg "pt" = .ok pt.toUInt32 := by
-  have hsLt : stride < 4 := by rcases hs with rfl | rfl <;> decide
-  exact encodeWord_roundtrip_ex convCfgLayout_valid
-    ⟨by decide, by decide, nat_toUInt32_lt hsLt, nat_toUInt32_lt hsLt,
-      nat_toUInt32_lt (Nat.lt_of_le_of_lt hpl (by decide)),
-      nat_toUInt32_lt (Nat.lt_of_le_of_lt hpt (by decide)), by decide, show (1 : UInt32).toNat < 4 by decide⟩
+  have hsLt : stride < 4 := by rcases hs with rfl | rfl <;> exact nat_lt_of_ble rfl
+  exact encodeWord_roundtrip_ex convCfgLayout_valid rfl
+    ⟨nat_lt_of_ble rfl, nat_lt_of_ble rfl, nat_toUInt32_lt hsLt rfl, nat_toUInt32_lt hsLt rfl,
+      nat_toUInt32_lt (Nat.lt_of_le_of_lt hpl (nat_lt_of_ble rfl)) rfl,
+      nat_toUInt32_lt (Nat.lt_of_le_of_lt hpt (nat_lt_of_ble rfl)) rfl, nat_lt_of_ble rfl, nat_lt_of_ble rfl⟩
     fun _ h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1⟩
 
 /-- `ConvKernCacheKey` equality soundness: if two `neConv` tasks match on `ConvKernCacheKey`
@@ -278,7 +267,8 @@ theorem convKernCacheKey_sound (k1 k2 : ConvKernCacheKey) (hEq : (k1 == k2) = tr
     k1.vy = k2.vy := by
   cases k1 with | mk _ _ a3 _ _ _ _ _ _ _ _ _ _ _ _ =>
   cases k2 with | mk _ _ b3 _ _ _ _ _ _ _ _ _ _ _ _ =>
-    simp only [BEq.beq, instBEqConvKernCacheKey.beq, Bool.and_eq_true] at hEq
+    dsimp only [BEq.beq, instBEqConvKernCacheKey, instBEqConvKernCacheKey.beq] at hEq
+    simp only [Bool.and_eq_true] at hEq
     rcases hEq with ⟨h1, h2, h3, h4, h5, h6, _, h8, _, h10, h11, h12, h13, h14, h15⟩
     have hMode : a3 = b3 := by cases a3 <;> cases b3 <;> first | rfl | cases h3
     exact ⟨beq_iff_eq.mp h1, beq_iff_eq.mp h2, hMode, beq_iff_eq.mp h4, beq_iff_eq.mp h5,
@@ -305,11 +295,11 @@ theorem encodeNeConvQuantCfgWord_verifier_sound
       (fmt.wKind = wKindPal → hasZeroPoint = false) := by
   have hB := quantFormat_field_bounds fmt hFmt
   have hPal : fmt.wKind = wKindPal → hasZeroPoint = false := by
-    cases fmt with | pal _ => exact fun _ => hNoPalZP rfl | _ => exact fun h => nomatch h
-  unfold encodeNeConvQuantCfgWord; simp only [bind, Except.bind, natToU32_lt hB.2]
-  exact encodeWord_roundtrip_ex (by decide)
-    ⟨Nat.lt_trans (u32_toNat_lt hB.1) (by decide), nat_toUInt32_lt hB.2, by decide, by decide,
-      bool_ite_u32_lt _, bool_ite_u32_lt _⟩
+    cases fmt with | pal _ => exact fun _ => hNoPalZP rfl | _ => exact fun h => by cases h
+  unfold encodeNeConvQuantCfgWord; simp only [bind, Except.bind, natToU32_lt hB.2 rfl]
+  exact encodeWord_roundtrip_ex rfl rfl
+    ⟨Nat.lt_trans (u32_toNat_lt hB.1) (nat_lt_of_ble rfl), nat_toUInt32_lt hB.2 rfl,
+      nat_lt_of_ble rfl, nat_lt_of_ble rfl, bool_ite_u32_lt _, bool_ite_u32_lt _⟩
     fun _ h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2,
       quantFormat_isLegalNeWeightFormat fmt hFmt, hPal⟩
 
@@ -323,10 +313,10 @@ theorem encodeNeConvQuantOpWord_verifier_sound (biasInKernel isPalette perLaneSc
       decodeFieldChecked neOpQuantLayout w "relu" = .ok (if isRelu then 1 else 0) ∧
       decodeFieldChecked neOpQuantLayout w "lut" = .ok 0 ∧
       decodeFieldChecked neOpQuantLayout w "base20" = .ok 1 := by
-  have hUnsc : (if isPalette then neOpUnscaledBits else 0).toNat < 16 := by cases isPalette <;> decide
+  have hUnsc : (if isPalette then neOpUnscaledBits else 0).toNat < 16 := by cases isPalette <;> exact nat_lt_of_ble rfl
   unfold encodeNeConvQuantOpWord; simp only [Bool.not_false, Bool.and_true]
-  exact encodeWord_roundtrip_ex (by decide)
-    ⟨bool_ite_u32_lt _, hUnsc, bool_ite_u32_lt _, bool_ite_u32_lt _, by decide, by decide, show (1 : UInt32).toNat < 2 by decide⟩
+  exact encodeWord_roundtrip_ex rfl rfl
+    ⟨bool_ite_u32_lt _, hUnsc, bool_ite_u32_lt _, bool_ite_u32_lt _, nat_lt_of_ble rfl, nat_lt_of_ble rfl, nat_lt_of_ble rfl⟩
     fun _ h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.2⟩
 
 /-- Direct soundness of `encodeNeConvCommonWord` (called inside `emitNeConvTask` & `emitNeActTask`):
@@ -343,9 +333,9 @@ theorem encodeNeConvCommonWord_verifier_sound
       decodeFieldChecked neCommonLayout w "F" = .ok f.toUInt32 ∧
       decodeFieldChecked neCommonLayout w "wide3x3" = .ok bit27Val := by
   have hsp := le4_lt8 (Nat.le_trans hSh hMax); have hsm := le4_lt8 hMax; have hfc := le4_lt8 hf
-  unfold encodeNeConvCommonWord; simp only [bind, Except.bind, natToU32_lt hsp, natToU32_lt hsm, natToU32_lt hfc]
+  unfold encodeNeConvCommonWord; simp only [bind, Except.bind, natToU32_lt hsp rfl, natToU32_lt hsm rfl, natToU32_lt hfc rfl]
   exact encodeWord_roundTrip_of_bounds neCommonLayout _ neCommonLayout_valid rfl
-    ⟨by decide, nat_toUInt32_lt hsp, nat_toUInt32_lt hsp, nat_toUInt32_lt hsm, nat_toUInt32_lt hfc, u32_toNat_lt hb⟩
+    ⟨nat_lt_of_ble rfl, nat_toUInt32_lt hsp rfl, nat_toUInt32_lt hsp rfl, nat_toUInt32_lt hsm rfl, nat_toUInt32_lt hfc rfl, u32_toNat_lt hb⟩
 
 /-- Direct soundness of `encodeNeConvTileWord` (called inside `emitNeConvTask`, `emitNeActTask`,
     and `emitDmaViewTask`): for `ocg ≤ 4`, `fat ≤ 1`, `wu ≤ 3`, succeeds and decodes identically. -/
@@ -355,11 +345,11 @@ theorem encodeNeConvTileWord_verifier_sound
       decodeFieldChecked neTileLayout w "ocg" = .ok ocg.toUInt32 ∧
       decodeFieldChecked neTileLayout w "fat" = .ok fat.toUInt32 ∧
       decodeFieldChecked neTileLayout w "WU" = .ok wu.toUInt32 := by
-  have ho := le4_lt8 hocg; have hf : fat < 2 := Nat.lt_of_le_of_lt hfat (by decide)
-  have hw : wu < 4 := Nat.lt_of_le_of_lt hwu (by decide)
-  unfold encodeNeConvTileWord; simp only [bind, Except.bind, natToU32_lt ho, natToU32_lt hf, natToU32_lt hw]
+  have ho := le4_lt8 hocg; have hf : fat < 2 := Nat.lt_of_le_of_lt hfat (nat_lt_of_ble rfl)
+  have hw : wu < 4 := Nat.lt_of_le_of_lt hwu (nat_lt_of_ble rfl)
+  unfold encodeNeConvTileWord; simp only [bind, Except.bind, natToU32_lt ho rfl, natToU32_lt hf rfl, natToU32_lt hw rfl]
   exact encodeWord_roundTrip_of_bounds neTileLayout _ neTileLayout_valid rfl
-    ⟨nat_toUInt32_lt ho, nat_toUInt32_lt hf, nat_toUInt32_lt hw⟩
+    ⟨nat_toUInt32_lt ho rfl, nat_toUInt32_lt hf rfl, nat_toUInt32_lt hw rfl⟩
 
 private theorem checkConvDenseChunks64KLoop_sound
     (sh : ConvSpec) (t : Tiling) (extraChunkBytes : Nat) (hasBiasInKernel : Bool)
@@ -380,8 +370,11 @@ private theorem checkConvDenseChunks64KLoop_sound
     by_cases hEq : g = g0
     · subst hEq; simp only [hPos, ↓reduceIte] at hOk
       exact ⟨alignUp_dvd_64 _, Nat.le_of_not_lt (except_ite_prop_error_ok hOk).1⟩
-    · exact ih (g0 + 1) (by rw [Nat.sub_add_eq, ← hrem, Nat.add_sub_cancel])
-        (by split at hOk <;> first | exact (except_ite_prop_error_ok hOk).2 | exact hOk)
+    · have hNext : checkConvDenseChunks64KLoop sh t extraChunkBytes hasBiasInKernel groups (g0 + 1) = .ok () := by
+        by_cases hPos0 : (groupOutputBlocksConv sh t g0).foldl (fun (acc : Nat) (_, n) => acc + n) 0 > 0
+        · simp only [hPos0, ↓reduceIte] at hOk; exact (except_ite_prop_error_ok hOk).2
+        · simp only [hPos0, ↓reduceIte] at hOk; exact hOk
+      exact ih (g0 + 1) (by rw [Nat.sub_add_eq, ← hrem, Nat.add_sub_cancel]) hNext
         g (Nat.lt_of_le_of_ne hge (Ne.symm hEq)) hlt hPos
 
 /-- Direct soundness of `Vane.Tiling.checkConvDenseChunks64K` (called by `chooseConvTaskPlan`
@@ -408,16 +401,16 @@ theorem convOcgSafety_bounds (target : Target) (sh : ConvSpec) (t : Tiling)
   cases hMode : sh.effMode with
   | depthwise =>
     rw [hMode] at hOk; dsimp only at hOk
-    have h0 : t.ocg = 0 := by simpa using (except_ite_prop_error_ok hOk).1
+    have h0 : t.ocg = 0 := bne_eq_false_iff_eq.mp (Bool.eq_false_iff.mpr (except_ite_prop_error_ok hOk).1)
     exact ⟨h0 ▸ Nat.zero_le 4, fun _ => h0⟩
   | dense =>
     rw [hMode] at hOk; dsimp only at hOk
     have hMaxLe4 : (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then
         target.profile.dense3x3Stride1MaxOcg else 4) ≤ 4 := by
-      split
-      · cases target <;> decide
-      · exact Nat.le_refl 4
-    exact ⟨Nat.le_trans (Nat.le_of_not_lt (except_ite_prop_error_ok hOk).1) hMaxLe4, fun h => nomatch h⟩
+      by_cases hc : (!sh.is1x1 && sh.sx == 1 && sh.sy == 1) = true
+      · simp only [hc, ↓reduceIte]; cases target <;> exact Nat.le_of_ble_eq_true rfl
+      · simp only [hc, Bool.false_eq_true, ↓reduceIte]; exact Nat.le_refl 4
+    exact ⟨Nat.le_trans (Nat.le_of_not_lt (except_ite_prop_error_ok hOk).1) hMaxLe4, fun h => by cases h⟩
 
 -- ============================================================================
 -- 4C. Engine Family 2 & 3: `pe` & `neAct` (LUT / Pool / Reduce) → Verifier Soundness
@@ -430,7 +423,7 @@ theorem pe_peTileM_matches_verifier (twoSource : Bool) (k th : Nat)
     peTileM twoSource k th < 16 ∧ k < 16 := by
   let _ := hkLo
   unfold peTileM peMaxK at *
-  have h16 : (if twoSource then 8 else 9) < 16 := by cases twoSource <;> exact Nat.ble_eq.mp rfl
+  have h16 : (if twoSource then 8 else 9) < 16 := by cases twoSource <;> exact nat_lt_of_ble rfl
   exact ⟨rfl, Nat.lt_of_le_of_lt (Nat.le_trans (Nat.min_le_left _ _) (Nat.sub_le _ _)) h16,
     Nat.lt_of_le_of_lt hkHi h16⟩
 
@@ -455,32 +448,27 @@ theorem pe_broadcastDims_verifier_legal (s1 s2 out : TensorDims)
     · exact Or.inl h1
     · by_cases h2 : a = b
       · exact Or.inr h2
-      · exact absurd (by simp [h1, h2]) hc
+      · exact absurd (by simp only [bne, beq_false_of_ne h1, beq_false_of_ne h2]; rfl) hc
   have hValDims : ∀ d lbl, validateTensorDims d lbl = .ok () → d.c > 0 ∧ d.h > 0 ∧ d.w > 0 := fun d _ h => by
     unfold validateTensorDims at h; simp only [bind, Except.bind, pure, Except.pure] at h
-    obtain ⟨hc, h⟩ := except_ite_prop_error_ok h
-    obtain ⟨hh, h⟩ := except_ite_prop_error_ok h
+    obtain ⟨hc, h⟩ := except_ite_prop_error_ok h; obtain ⟨hh, h⟩ := except_ite_prop_error_ok h
     obtain ⟨hw, _⟩ := except_ite_prop_error_ok h
     simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hc hh hw
     exact ⟨Nat.pos_of_ne_zero hc.1, Nat.pos_of_ne_zero hh.1, Nat.pos_of_ne_zero hw.1⟩
   have hAxisRule : ∀ a b : Nat, a > 0 → b > 0 → (a = 1 ∨ a = max a b) → (b = 1 ∨ b = max a b) →
-      ((if a != max a b then 1 else 0) = 1 → max a b > 1) ∧
-      ((if b != max a b then 1 else 0) = 1 → max a b > 1) ∧
-      ¬ ((if a != max a b then 1 else 0) = 1 ∧ (if b != max a b then 1 else 0) = 1) := by
-    intro a b ha hb h1 h2
-    have hne : ∀ x m : Nat, (if x != m then 1 else 0) = 1 → x ≠ m := fun x m h he => by simp [he] at h
-    refine ⟨fun h => ?_, fun h => ?_, fun ⟨hA, hB⟩ => ?_⟩
-    · have hneA := hne _ _ h
-      exact Nat.lt_of_le_of_ne (Nat.le_trans ha (Nat.le_max_left a b)) (h1.resolve_right hneA ▸ hneA)
-    · have hneB := hne _ _ h
-      exact Nat.lt_of_le_of_ne (Nat.le_trans hb (Nat.le_max_right a b)) (h2.resolve_right hneB ▸ hneB)
-    · by_cases hle : a ≤ b
-      · exact hne _ _ hB (Nat.max_eq_right hle).symm
-      · exact hne _ _ hA (Nat.max_eq_left (Nat.le_of_not_le hle)).symm
+      ((if a != max a b then 1 else 0) = 1 → max a b > 1) ∧ ((if b != max a b then 1 else 0) = 1 → max a b > 1) ∧
+      ¬ ((if a != max a b then 1 else 0) = 1 ∧ (if b != max a b then 1 else 0) = 1) := fun a b ha hb h1 h2 => by
+    have hne : ∀ x m : Nat, (if x != m then 1 else 0) = 1 → x ≠ m := fun x m h he => by
+      subst he; simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at h; cases h
+    refine ⟨fun h => Nat.lt_of_le_of_ne (Nat.le_trans ha (Nat.le_max_left a b)) (h1.resolve_right (hne _ _ h) ▸ hne _ _ h),
+      fun h => Nat.lt_of_le_of_ne (Nat.le_trans hb (Nat.le_max_right a b)) (h2.resolve_right (hne _ _ h) ▸ hne _ _ h), fun hAB => ?_⟩
+    by_cases hle : a ≤ b
+    · exact hne _ _ hAB.2 (Nat.max_eq_right hle).symm
+    · exact hne _ _ hAB.1 (Nat.max_eq_left (Nat.le_of_not_le hle)).symm
   unfold broadcastDims at hOk
   obtain ⟨_, _, _, _, _, _, hv1, hv2, ha1, ha2, ha3, ha4, hOk⟩ := except_bind_6 hOk
   obtain ⟨_, _, ha5, ha6, hOk⟩ := except_bind_2 hOk; cases hOk
-  have ⟨hc1, hh1, hw1⟩ := hValDims s1 "src1" hv1; have ⟨hc2, hh2, hw2⟩ := hValDims s2 "src2" hv2
+  rcases hValDims s1 "src1" hv1 with ⟨hc1, hh1, hw1⟩; rcases hValDims s2 "src2" hv2 with ⟨hc2, hh2, hw2⟩
   have rc := hAxisRule s1.c s2.c hc1 hc2 (hValAxis _ _ _ _ ha1) (hValAxis _ _ _ _ ha4)
   have rh := hAxisRule s1.h s2.h hh1 hh2 (hValAxis _ _ _ _ ha2) (hValAxis _ _ _ _ ha5)
   have rw' := hAxisRule s1.w s2.w hw1 hw2 (hValAxis _ _ _ _ ha3) (hValAxis _ _ _ _ ha6)
@@ -490,7 +478,7 @@ theorem pe_broadcastDims_verifier_legal (s1 s2 out : TensorDims)
 theorem peBinOp_regValue_valid (op : PeBinOp) :
     op.regValue = peOpAddValue ∨ op.regValue = peOpSubValue ∨ op.regValue = peOpMulValue ∨
     op.regValue = peOpMaxValue ∨ op.regValue = peOpMinValue := by
-  cases op <;> simp [PeBinOp.regValue]
+  cases op <;> first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr (Or.inl rfl)) | exact Or.inr (Or.inr (Or.inr (Or.inl rfl))) | exact Or.inr (Or.inr (Or.inr (Or.inr rfl)))
 
 /-- PE anti-hang L2 channel stride invariant: `2 * min (alignUp w 8) (max (peStripWidth k) 32)`
     is always at least `2 * min (alignUp w 8) 32` (never below 64B when `w ≥ 32`) and even. -/
@@ -508,9 +496,9 @@ theorem encodePeTileWord_verifier_sound (twoSource : Bool) (k th : Nat)
       decodeFieldChecked peTileLayout w "k" = .ok k.toUInt32 ∧
       decodeFieldChecked peTileLayout w "m" = .ok (peTileM twoSource k th).toUInt32 := by
   have hM := pe_peTileM_matches_verifier twoSource k th hkLo hkHi
-  unfold encodePeTileWord; simp only [bind, Except.bind, natToU32_lt hM.2.2, natToU32_lt hM.2.1]
+  unfold encodePeTileWord; simp only [bind, Except.bind, natToU32_lt hM.2.2 rfl, natToU32_lt hM.2.1 rfl]
   exact encodeWord_roundTrip_of_bounds peTileLayout _ peTileLayout_valid rfl
-    ⟨nat_toUInt32_lt hM.2.2, nat_toUInt32_lt hM.2.1⟩
+    ⟨nat_toUInt32_lt hM.2.2 rfl, nat_toUInt32_lt hM.2.1 rfl⟩
 
 /-- Direct soundness of `encodePeBcastWord` (called inside `emitPeTask`): succeeds for any
     `broadcastDims`-validated `(s1, s2, out)`, decodes every broadcast bit back identically,
@@ -528,14 +516,12 @@ theorem encodePeBcastWord_verifier_sound (s1 s2 out : TensorDims)
       ¬ (s1.h != out.h ∧ s2.h != out.h) ∧
       ¬ (s1.c != out.c ∧ s2.c != out.c) := by
   have hBr := pe_broadcastDims_verifier_legal s1 s2 out hOk
-  unfold encodePeBcastWord
-  exact encodeWord_roundtrip_ex peBcastLayout_valid
-    ⟨bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _,
-      bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _⟩
+  exact encodeWord_roundtrip_ex peBcastLayout_valid rfl
+    ⟨bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _, bool_ite_u32_lt _⟩
     fun _ h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2,
-      fun ⟨ha, hb⟩ => hBr.2.2.2.2.2.2.1 ⟨by simp [ha], by simp [hb]⟩,
-      fun ⟨ha, hb⟩ => hBr.2.2.2.2.2.2.2.1 ⟨by simp [ha], by simp [hb]⟩,
-      fun ⟨ha, hb⟩ => hBr.2.2.2.2.2.2.2.2 ⟨by simp [ha], by simp [hb]⟩⟩
+      fun hab => hBr.2.2.2.2.2.2.1 ⟨ite_eq_left hab.1, ite_eq_left hab.2⟩,
+      fun hab => hBr.2.2.2.2.2.2.2.1 ⟨ite_eq_left hab.1, ite_eq_left hab.2⟩,
+      fun hab => hBr.2.2.2.2.2.2.2.2 ⟨ite_eq_left hab.1, ite_eq_left hab.2⟩⟩
 
 /-- Standalone `neAct` register consistency directly on `encodeNeActOpWord` (called inside `emitNeActTask`). -/
 theorem neAct_control_regs_sound (hasShift isRelu isLut : Bool) :
@@ -544,21 +530,20 @@ theorem neAct_control_regs_sound (hasShift isRelu isLut : Bool) :
     (∃ wOp, encodeNeActOpWord hasShift isRelu isLut = .ok wOp ∧
       decodeFieldChecked neActOpLayout wOp "noShift" = .ok (if hasShift then 0 else 1) ∧
       decodeFieldChecked neActOpLayout wOp "relu" = .ok (if isRelu then 1 else 0) ∧
-      decodeFieldChecked neActOpLayout wOp "lut" = .ok (if isLut then 1 else 0)) := by
-  have hNoSh : (if hasShift then (0 : UInt32) else 1).toNat < 2 := by cases hasShift <;> decide
-  refine ⟨⟨_, rfl, rfl⟩, ?_⟩; unfold encodeNeActOpWord
-  exact encodeWord_roundTrip_of_bounds neActOpLayout _ neActOpLayout_valid rfl
-    ⟨hNoSh, bool_ite_u32_lt _, bool_ite_u32_lt _⟩
+      decodeFieldChecked neActOpLayout wOp "lut" = .ok (if isLut then 1 else 0)) :=
+  ⟨⟨_, rfl, rfl⟩, encodeWord_roundTrip_of_bounds neActOpLayout _ neActOpLayout_valid rfl
+    ⟨bool_inv_u32_lt hasShift, bool_ite_u32_lt _, bool_ite_u32_lt _⟩⟩
 
 /-- `neAct` LUT table size is 128B (64B-aligned) and `encodeNeActLutCfgWord` (called inside
     `emitNeActTask`) encodes cleanly for any `taskId < 255`. -/
 theorem neAct_lut_table_and_cfg_sound (taskId : Nat) (ht : taskId < 255) :
     lutTableBytes = 128 ∧ lutTableBytes % 64 = 0 ∧
     (encodeNeActLutCfgWord taskId).isOk = true := by
-  refine ⟨rfl, by decide, ?_⟩
-  have ht256 : taskId < 256 := Nat.lt_trans ht (by decide)
-  unfold encodeNeActLutCfgWord; simp only [bind, Except.bind, natToU32_lt ht256]
-  exact encodeWord_isOk_of_bounds chunkSlotLayout_valid ⟨by decide, by decide, nat_toUInt32_lt ht256⟩
+  refine ⟨rfl, rfl, ?_⟩
+  have ht256 : taskId < 256 := Nat.lt_trans ht (nat_lt_of_ble rfl)
+  unfold encodeNeActLutCfgWord; simp only [bind, Except.bind, natToU32_lt ht256 rfl]
+  exact encodeWord_isOk_of_bounds chunkSlotLayout_valid rfl
+    ⟨nat_lt_of_ble rfl, nat_lt_of_ble rfl, nat_toUInt32_lt ht256 rfl⟩
 
 /-- `peReduceAxes` preserves exact total elements (`sN * sC * sD * sH = c * h`) for all 4
     `(reduceC, reduceH)` axis combinations (matching `verifyPeReduceTaskMulti`!). -/
@@ -566,10 +551,14 @@ theorem peReduceAxes_element_conservation (c h : Nat) (reduceC reduceH : Bool) :
     let ax := peReduceAxes c h reduceC reduceH
     ax.sN * ax.sC * ax.sD * ax.sH = c * h := by
   cases reduceC <;> cases reduceH
-  · by_cases hc : c = 1 <;> simp [peReduceAxes, hc, Nat.mul_comm]
-  · simp [peReduceAxes, Nat.mul_comm]
-  · simp [peReduceAxes, Nat.mul_comm]
-  · by_cases hlt : h < c <;> simp [peReduceAxes, hlt, Nat.mul_comm]
+  · by_cases hc : c = 1
+    · simp only [peReduceAxes, hc, beq_self_eq_true, ↓reduceIte, Nat.one_mul, Nat.mul_one]
+    · simp only [peReduceAxes, beq_false_of_ne hc, Bool.false_eq_true, ↓reduceIte, Nat.mul_one, Nat.mul_comm]
+  · simp only [peReduceAxes, Nat.one_mul, Nat.mul_one]
+  · simp only [peReduceAxes, Nat.mul_one, Nat.mul_comm]
+  · by_cases hlt : h < c
+    · simp only [peReduceAxes, hlt, ↓reduceIte, Nat.mul_one, Nat.mul_comm]
+    · simp only [peReduceAxes, hlt, ↓reduceIte, Nat.one_mul, Nat.mul_one]
 
 -- ============================================================================
 -- 4D. Engine Family 4: `dmaView` → Verifier Soundness
@@ -590,9 +579,9 @@ theorem encodeDmaViewCommonWord_verifier_sound
       decodeFieldChecked neViewCommonLayout w "transposeOut" = .ok (if transposeOut then 1 else 0) ∧
       decodeFieldChecked neViewCommonLayout w "transposeWideGroup" = .ok (if transposeWideGroup then 1 else 0) := by
   have hsp := le4_lt8 (Nat.le_trans hSh hMax); have hsm := le4_lt8 hMax; have hfc := le4_lt8 hf
-  unfold encodeDmaViewCommonWord; simp only [bind, Except.bind, natToU32_lt hsp, natToU32_lt hsm, natToU32_lt hfc]
-  exact encodeWord_roundTrip_of_bounds neViewCommonLayout _ (by decide) rfl
-    ⟨by decide, nat_toUInt32_lt hsp, nat_toUInt32_lt hsp, nat_toUInt32_lt hsm, nat_toUInt32_lt hfc,
+  unfold encodeDmaViewCommonWord; simp only [bind, Except.bind, natToU32_lt hsp rfl, natToU32_lt hsm rfl, natToU32_lt hfc rfl]
+  exact encodeWord_roundTrip_of_bounds neViewCommonLayout _ rfl rfl
+    ⟨nat_lt_of_ble rfl, nat_toUInt32_lt hsp rfl, nat_toUInt32_lt hsp rfl, nat_toUInt32_lt hsm rfl, nat_toUInt32_lt hfc rfl,
       bool_ite_u32_lt _, bool_ite_u32_lt _⟩
 
 /-- `dmaView` T-mode (`transposeCW = true`) groupCode / ocg / channel-group coverage consistency
@@ -602,13 +591,13 @@ theorem dmaView_tmode_matches_verifier (c : Nat) :
     groupCodeLog2 c ≤ 3 ∧
     (c ≤ 128 → c ≤ (1 : Nat) <<< (4 + groupCodeLog2 c)) := by
   unfold groupCode groupCodeLog2
-  split
-  · rename_i h; exact ⟨rfl, by decide, fun _ => h⟩
-  · split
-    · rename_i h; exact ⟨rfl, by decide, fun _ => h⟩
-    · split
-      · rename_i h; exact ⟨rfl, by decide, fun _ => h⟩
-      · exact ⟨rfl, by decide, fun hc => hc⟩
+  by_cases h16 : c ≤ 16
+  · simp only [h16, ↓reduceIte]; exact ⟨rfl, Nat.zero_le 3, fun _ => h16⟩
+  · simp only [h16, ↓reduceIte]; by_cases h32 : c ≤ 32
+    · simp only [h32, ↓reduceIte]; exact ⟨rfl, Nat.le_of_ble_eq_true rfl, fun _ => h32⟩
+    · simp only [h32, ↓reduceIte]; by_cases h64 : c ≤ 64
+      · simp only [h64, ↓reduceIte]; exact ⟨rfl, Nat.le_of_ble_eq_true rfl, fun _ => h64⟩
+      · simp only [h64, ↓reduceIte]; exact ⟨rfl, Nat.le_refl 3, id⟩
 
 /-- `dmaView` `pack_out` DMA tile extent soundness (supporting `n ≥ 1` batch strides!):
     for any `OutputSlot` packed by `packOutputSlots` with `n, c, h, w ≥ 1`, the `ane_hx_dma_tile`
@@ -624,20 +613,13 @@ theorem dmaView_packOut_dma_tile_bounds (n c h w : Nat)
     alignedExt % 64 = 0 ∧ alignedExt = n * bSt := by
   intro rSt pSt bSt rawExt alignedExt
   have hRow64 := alignUp_dvd_64 (2 * w); have hp64 := mul_mod_zero_of_right (a := h) hRow64
-  have hTail64 := add_mod_zero_of_both
-    (add_mod_zero_of_both (mul_mod_zero_of_right (a := h - 1) hRow64) (mul_mod_zero_of_right (a := c - 1) hp64))
+  have hTail64 := add_mod_zero_of_both (add_mod_zero_of_both (mul_mod_zero_of_right (a := h - 1) hRow64) (mul_mod_zero_of_right (a := c - 1) hp64))
     (mul_mod_zero_of_right (a := n - 1) (mul_mod_zero_of_right (a := c) hp64))
   refine ⟨alignUp_dvd_64 rawExt, ?_⟩
-  calc alignedExt
-      = rSt + ((h - 1) * rSt + (c - 1) * pSt + (n - 1) * bSt) := by
-        dsimp [alignedExt]
-        rw [show rawExt = 2 * w + ((h - 1) * rSt + (c - 1) * pSt + (n - 1) * bSt) by dsimp [rawExt]; simp only [Nat.add_assoc],
-            alignUp_add_dvd _ _ 64 hTail64]
-    _ = ((h - 1) * rSt + rSt) + (c - 1) * pSt + (n - 1) * bSt := by
-        rw [← Nat.add_assoc, ← Nat.add_assoc, Nat.add_comm rSt]
-    _ = ((c - 1) * pSt + pSt) + (n - 1) * bSt := by rw [pred_mul_add hh, Nat.add_comm pSt]
-    _ = (n - 1) * bSt + bSt := by rw [pred_mul_add hc, Nat.add_comm bSt]
-    _ = n * bSt := pred_mul_add hn
+  dsimp only [alignedExt]
+  rw [show rawExt = 2 * w + ((h - 1) * rSt + (c - 1) * pSt + (n - 1) * bSt) by dsimp [rawExt]; simp only [Nat.add_assoc],
+    alignUp_add_dvd _ _ 64 hTail64, ← Nat.add_assoc, ← Nat.add_assoc, Nat.add_comm rSt,
+    pred_mul_add hh, Nat.add_comm pSt, pred_mul_add hc, Nat.add_comm bSt, pred_mul_add hn]
 
 /-- H-stripped multi-output `pack_out_{oi}_s{si}` DMA tile bounds:
     for strip `rowOff` with `rowOff + stripH ≤ fullH` and `stripH > 0, c > 0`,
@@ -662,10 +644,9 @@ theorem dmaView_packOut_strip_dma_bounds (slotOff rowOff stripH fullH c w : Nat)
   refine ⟨add_mod_zero_of_both hSlot64 (mul_mod_zero_of_right hRow64), alignUp_dvd_64 rawExt, ?_⟩
   have hRowFit : rowOff * rSt + stripH * rSt ≤ pSt := by rw [← Nat.add_mul]; exact Nat.mul_le_mul_right rSt hBound
   rw [hExtEq]; dsimp only [subOff]
-  calc slotOff + rowOff * rSt + (stripH * rSt + (c - 1) * pSt)
-      = slotOff + ((rowOff * rSt + stripH * rSt) + (c - 1) * pSt) := by simp only [Nat.add_assoc]
-    _ ≤ slotOff + (pSt + (c - 1) * pSt) := Nat.add_le_add_left (Nat.add_le_add_right hRowFit _) _
-    _ = slotOff + c * pSt := by rw [Nat.add_comm pSt, pred_mul_add hc]
+  rw [show slotOff + rowOff * rSt + (stripH * rSt + (c - 1) * pSt) = slotOff + ((rowOff * rSt + stripH * rSt) + (c - 1) * pSt) by simp only [Nat.add_assoc],
+    show slotOff + c * pSt = slotOff + (pSt + (c - 1) * pSt) by rw [Nat.add_comm pSt, pred_mul_add hc]]
+  exact Nat.add_le_add_left (Nat.add_le_add_right hRowFit _) _
 
 -- ============================================================================
 -- 4E. Engine Family 5: `neMatmul` → Verifier Soundness
@@ -686,11 +667,11 @@ theorem encodeMatmulCommonWord_verifier_sound
       decodeFieldChecked neMatmulCommonLayout w "F" = .ok f.toUInt32 ∧
       decodeFieldChecked neMatmulCommonLayout w "dynKern" = .ok (if isDyn then 1 else 0) := by
   have hsp := le4_lt8 (Nat.le_trans hSh hMax); have hsm := le4_lt8 hMax; have hfc := le4_lt8 hf
-  have hLo : (if alignUp n 8 ≤ 64 then (1 : UInt32) else 0).toNat < 2 := by split <;> decide
-  unfold encodeMatmulCommonWord; simp only [bind, Except.bind, natToU32_lt hsp, natToU32_lt hsm, natToU32_lt hfc]
-  exact encodeWord_roundTrip_of_bounds neMatmulCommonLayout _ (by decide) rfl
-    ⟨hLo, nat_toUInt32_lt hsp, nat_toUInt32_lt hsp, nat_toUInt32_lt hsm, nat_toUInt32_lt hfc,
-      bool_ite_u32_lt _⟩
+  have hLo : (if alignUp n 8 ≤ 64 then (1 : UInt32) else 0).toNat < 2 := by
+    by_cases h : alignUp n 8 ≤ 64 <;> simp only [h, ↓reduceIte] <;> exact nat_lt_of_ble rfl
+  unfold encodeMatmulCommonWord; simp only [bind, Except.bind, natToU32_lt hsp rfl, natToU32_lt hsm rfl, natToU32_lt hfc rfl]
+  exact encodeWord_roundTrip_of_bounds neMatmulCommonLayout _ rfl rfl
+    ⟨hLo, nat_toUInt32_lt hsp rfl, nat_toUInt32_lt hsp rfl, nat_toUInt32_lt hsm rfl, nat_toUInt32_lt hfc rfl, bool_ite_u32_lt _⟩
 
 /-- Direct soundness of `encodeMatmulKernelStageWord` (called inside `Vane.Matmul.buildMatmulTaskMulti`):
     for `taskId < 255`, succeeds and satisfies EVERY `kernelStage` (`0x5500`) check in `Vane.Verify`
@@ -704,9 +685,9 @@ theorem encodeMatmulKernelStageWord_verifier_sound
         ((if target.profile.dynKernelStageBit && isDyn then (1 : UInt32) else 0) <<< 10)) |||
         ((taskId + 1).toUInt32 <<< 16)) := by
   have ht1 : taskId + 1 < 256 := Nat.succ_lt_succ ht
-  unfold encodeMatmulKernelStageWord; simp only [bind, Except.bind, natToU32_lt ht1]
-  exact encodeWord_eq_ok_of_bounds kernelStageDynLayout _ (by decide) rfl
-    ⟨by decide, by decide, bool_ite_u32_lt _, by decide, bool_ite_u32_lt _, nat_toUInt32_lt ht1⟩
+  unfold encodeMatmulKernelStageWord; simp only [bind, Except.bind, natToU32_lt ht1 rfl]
+  exact encodeWord_eq_ok_of_bounds kernelStageDynLayout _ rfl rfl
+    ⟨nat_lt_of_ble rfl, nat_lt_of_ble rfl, bool_ite_u32_lt _, nat_lt_of_ble rfl, bool_ite_u32_lt _, nat_toUInt32_lt ht1 rfl⟩
 
 /-- `neMatmul` 1×1 stride-1 `convCfg`, `neMatmulCfg` (`dynKern=1`), and `neTile` (`ocg=0, fat=0, WU=0`)
     encode cleanly and satisfy `verifyNeMatmulTaskMulti`'s register checks for all targets! -/
@@ -726,15 +707,21 @@ theorem neMatmul_static_regs_sound (target : Target) :
     (∃ wTile, encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 0)] = .ok wTile ∧
       decodeFieldChecked neTileLayout wTile "ocg" = .ok 0 ∧
       decodeFieldChecked neTileLayout wTile "fat" = .ok 0 ∧
-      decodeFieldChecked neTileLayout wTile "WU" = .ok 0) := by
-  refine ⟨⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, ?_, ⟨_, rfl, rfl, rfl, rfl⟩⟩
-  cases target <;> rfl
+      decodeFieldChecked neTileLayout wTile "WU" = .ok 0) :=
+  ⟨⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, by cases target <;> rfl, ⟨_, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `neMatmul` M-slice bound soundness: for any `1 ≤ m ≤ 16`, `f = ceilLog2 m` satisfies
     `f ≤ 4` and `m ≤ (1 : Nat) <<< f` (the exact `verifyNeMatmulTaskMulti` checks!). -/
 theorem neMatmul_m_slice_f_sound (m : Nat) (h1 : 1 ≤ m) (h16 : m ≤ 16) :
-    ceilLog2 m ≤ 4 ∧ m ≤ (1 : Nat) <<< ceilLog2 m :=
-  (show ∀ k < 17, 1 ≤ k → ceilLog2 k ≤ 4 ∧ k ≤ (1 : Nat) <<< ceilLog2 k by decide) m (Nat.lt_succ_of_le h16) h1
+    ceilLog2 m ≤ 4 ∧ m ≤ (1 : Nat) <<< ceilLog2 m := by
+  unfold ceilLog2
+  by_cases hm1 : m ≤ 1
+  · simp only [hm1, ↓reduceIte]; exact ⟨Nat.zero_le 4, hm1⟩
+  · simp only [hm1, ↓reduceIte]
+    have hne : m - 1 ≠ 0 := Nat.ne_of_gt (Nat.sub_pos_of_lt (Nat.lt_of_not_ge hm1))
+    refine ⟨(Nat.log2_lt hne).mpr (Nat.lt_of_lt_of_le (Nat.sub_lt (Nat.lt_of_lt_of_le Nat.zero_lt_one h1) Nat.zero_lt_one) h16), ?_⟩
+    rw [Nat.shiftLeft_eq, Nat.one_mul]
+    exact Nat.le_trans (Nat.le_of_eq (Nat.sub_add_cancel h1).symm) ((Nat.log2_lt hne).mp (Nat.lt_succ_self _))
 
 /-- `neMatmul` kernel chunk size and M-slice offset `m0 * matmulChunkSize k` are always 64B-aligned. -/
 theorem neMatmul_kernel_offset_aligned_64 (m0 k : Nat) :
@@ -756,17 +743,20 @@ theorem neMatmul_scratch_transpose_workspace_sound (b rows cols : Nat) (cp : Vie
     cp.outPlaneStride % 64 = 0 ∧ cp.outNStride % 64 = 0 ∧
     (cp.transposeCW = true → rows ≤ 128) := by
   have hIte64 : ∀ (p : Prop) [Decidable p] {x : Nat}, x % 64 = 0 → (if p then x else 0) % 64 = 0 :=
-    fun _ _ _ hx => by split <;> first | exact hx | rfl
+    fun p _ _ hx => by
+      by_cases hp : p
+      · simp only [hp, ↓reduceIte]; exact hx
+      · simp only [hp, ↓reduceIte]
   unfold planMatmulScratchTranspose at hOk; simp only [bind, Except.bind, pure, Except.pure] at hOk
   obtain ⟨_, hOk⟩ := except_ite_prop_error_ok hOk
-  split at hOk
-  · rename_i h11
-    simp only [Bool.and_eq_true, beq_iff_eq] at h11
-    simp only [Except.ok.injEq, Prod.mk.injEq] at hOk; rcases hOk with ⟨rfl, rfl⟩
-    refine ⟨alignUp_dvd_64 _, ?_, rfl, hIte64 _ rfl, rfl, hIte64 _ rfl, fun h => nomatch h⟩
-    rw [h11.1, h11.2, Nat.mul_one, show alignUp (2 * 1) 64 = 64 by decide]
+  by_cases h11 : (rows == 1 && cols == 1) = true
+  · simp only [h11, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+    simp only [Bool.and_eq_true, beq_iff_eq] at h11; rcases hOk with ⟨rfl, rfl⟩
+    refine ⟨alignUp_dvd_64 _, ?_, rfl, hIte64 _ rfl, rfl, hIte64 _ rfl, fun h => by cases h⟩
+    rw [h11.1, h11.2, Nat.mul_one, show alignUp (2 * 1) 64 = 64 from rfl]
     exact alignUp_ge (b * dmaLineBytes) 64
-  · obtain ⟨hLe128, hOk⟩ := except_ite_prop_error_ok hOk
+  · simp only [h11, Bool.false_eq_true, ↓reduceIte] at hOk
+    obtain ⟨hLe128, hOk⟩ := except_ite_prop_error_ok hOk
     simp only [Except.ok.injEq, Prod.mk.injEq] at hOk; rcases hOk with ⟨rfl, rfl⟩
     have hInRow64 := alignUp_dvd_64 (2 * cols); have hOutRow64 := alignUp_dvd_64 (2 * rows)
     refine ⟨alignUp_dvd_64 _, Nat.le_trans (Nat.le_max_left _ _) (alignUp_ge _ 64),

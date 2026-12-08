@@ -35,6 +35,9 @@ open Vane.Proofs.ProofHelpers
 -- 1. Local Arithmetic, `neNorm`, and Permutation Helpers
 -- ============================================================================
 
+private theorem nat_lt_of_ble {a b : Nat} (h : (a + 1).ble b = true) : a < b :=
+  Nat.lt_of_succ_le (Nat.le_of_ble_eq_true h)
+
 private theorem div_mul_decomp {x r c ci : Nat} (hr : 0 < r) (hci : ci < c) :
     (x * c + ci) / (r * c) = x / r ∧ (x * c + ci) % (r * c) = (x % r) * c + ci := by
   have h1 : x * c + ci = (x / r) * (r * c) + ((x % r) * c + ci) := by
@@ -59,25 +62,33 @@ theorem neNorm_idem_mv (u : UInt16) : neNorm (neNorm u) = neNorm u :=
   neNorm_idem u
 
 private theorem lt4_ne0 {n : Nat} (h : n < 4) (h0 : 0 ≠ n) : n = 1 ∨ n = 2 ∨ n = 3 := by
-  match n with
-  | 0 => exact absurd rfl h0
-  | 1 => exact Or.inl rfl | 2 => exact Or.inr (Or.inl rfl) | 3 => exact Or.inr (Or.inr rfl)
-  | _ + 4 => exact absurd h (Nat.not_lt_of_ge (Nat.le_add_left 4 _))
+  rcases n with _ | (_ | (_ | (_ | n)))
+  · exact absurd rfl h0
+  · exact Or.inl rfl
+  · exact Or.inr (Or.inl rfl)
+  · exact Or.inr (Or.inr rfl)
+  · exact absurd h (Nat.not_lt_of_ge (Nat.le_add_left 4 n))
 
 theorem validPerm4_cases_mv {perm : Array Nat}
     (hSz : perm.size = 4) (h0 : perm[0]! = 0) (hV : isValidPerm perm = true) :
     perm = #[0, 1, 2, 3] ∨ perm = #[0, 1, 3, 2] ∨ perm = #[0, 2, 1, 3] ∨
     perm = #[0, 2, 3, 1] ∨ perm = #[0, 3, 1, 2] ∨ perm = #[0, 3, 2, 1] := by
   rcases perm with ⟨l⟩
-  rcases l with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | _⟩⟩⟩⟩
-  any_goals simp at hSz
-  have ha0 : a = 0 := by simpa using h0
+  cases l with | nil => cases hSz | cons a l1 =>
+  cases l1 with | nil => cases hSz | cons b l2 =>
+  cases l2 with | nil => cases hSz | cons c l3 =>
+  cases l3 with | nil => cases hSz | cons d l4 =>
+  cases l4 with | cons _ _ => cases hSz | nil =>
+  have ha0 : a = 0 := h0
   subst ha0
   simp only [isValidPerm, Bool.and_eq_true, Array.all_eq_true, decide_eq_true_eq] at hV
-  have hb : b < 4 := by simpa using hV.1 1 (by simp)
-  have hc : c < 4 := by simpa using hV.1 2 (by simp)
-  have hd : d < 4 := by simpa using hV.1 3 (by simp)
-  have hnd := hV.2; simp [listNodupB] at hnd
+  have hb : b < 4 := hV.1 1 (nat_lt_of_ble rfl)
+  have hc : c < 4 := hV.1 2 (nat_lt_of_ble rfl)
+  have hd : d < 4 := hV.1 3 (nat_lt_of_ble rfl)
+  have hnd := hV.2
+  simp only [listNodupB, List.elem_eq_mem, List.mem_cons, List.not_mem_nil, or_false,
+    decide_false, Bool.not_false, Bool.and_true, Bool.and_eq_true, Bool.not_eq_true',
+    decide_eq_false_iff_not, not_or] at hnd
   rcases hnd with ⟨⟨h0b, h0c, h0d⟩, ⟨hbc, hbd⟩, hcd⟩
   rcases lt4_ne0 hb h0b with rfl | rfl | rfl <;> rcases lt4_ne0 hc h0c with rfl | rfl | rfl <;>
     rcases lt4_ne0 hd h0d with rfl | rfl | rfl
@@ -147,10 +158,9 @@ theorem matchesCoreReshape_spec {rel : List (ValueId × ValueId)} {aIn : ValueId
       cn = .reshape cIn cn.outId aInDims aOutDims aApplyNorm := by
   cases cn with
   | reshape cIn' _ _ _ _ =>
-    simp only [matchesCoreReshape, Bool.and_eq_true, beq_iff_eq] at h
-    rcases h with ⟨⟨⟨hInRel, hid⟩, hod⟩, rfl⟩
-    rw [tensorDims_eq_of_beq hid, tensorDims_eq_of_beq hod]; exact ⟨cIn', hInRel, rfl⟩
-  | _ => simp [matchesCoreReshape] at h
+    unfold matchesCoreReshape at h; dsimp only at h; simp only [Bool.and_eq_true, beq_iff_eq] at h
+    rcases h with ⟨⟨⟨hInRel, hid⟩, hod⟩, rfl⟩; rw [tensorDims_eq_of_beq hid, tensorDims_eq_of_beq hod]; exact ⟨cIn', hInRel, rfl⟩
+  | _ => cases h
 
 theorem matchesCoreTranspose_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aInDims aOutDims : TensorDims} {aPerm : Array Nat} {cn : DagAneNode}
@@ -160,10 +170,9 @@ theorem matchesCoreTranspose_spec {rel : List (ValueId × ValueId)} {aIn : Value
       cn = .transpose cIn cn.outId aInDims aOutDims cPerm := by
   cases cn with
   | transpose cIn' _ _ _ cPerm =>
-    simp only [matchesCoreTranspose, Bool.and_eq_true] at h
-    rcases h with ⟨⟨⟨hInRel, hid⟩, hod⟩, hpEq⟩
-    rw [tensorDims_eq_of_beq hid, tensorDims_eq_of_beq hod]; exact ⟨cIn', cPerm, hInRel, hpEq, rfl⟩
-  | _ => simp [matchesCoreTranspose] at h
+    unfold matchesCoreTranspose at h; dsimp only at h; simp only [Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨hInRel, hid⟩, hod⟩, hpEq⟩; rw [tensorDims_eq_of_beq hid, tensorDims_eq_of_beq hod]; exact ⟨cIn', cPerm, hInRel, hpEq, rfl⟩
+  | _ => cases h
 
 theorem matchesCoreMatmulTr_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aHeads aRows aCols : Nat} {cn : DagAneNode}
@@ -172,9 +181,9 @@ theorem matchesCoreMatmulTr_spec {rel : List (ValueId × ValueId)} {aIn : ValueI
       cn = .matmulTr cIn cn.outId aHeads aRows aCols := by
   cases cn with
   | matmulTr cIn' _ _ _ _ =>
-    simp only [matchesCoreMatmulTr, Bool.and_eq_true, beq_iff_eq] at h
+    unfold matchesCoreMatmulTr at h; dsimp only at h; simp only [Bool.and_eq_true, beq_iff_eq] at h
     rcases h with ⟨⟨⟨hInRel, rfl⟩, rfl⟩, rfl⟩; exact ⟨cIn', hInRel, rfl⟩
-  | _ => simp [matchesCoreMatmulTr] at h
+  | _ => cases h
 
 theorem matchesCoreNeMatmul_spec {rel : List (ValueId × ValueId)} {aA aB : ValueId}
     {aHeads aM aK aN aM0 aTotalM : Nat} {aScaleBits : UInt16} {cn : DagAneNode}
@@ -183,9 +192,9 @@ theorem matchesCoreNeMatmul_spec {rel : List (ValueId × ValueId)} {aA aB : Valu
       cn = .neMatmul cA cB cn.outId aHeads aM aK aN aM0 aTotalM aScaleBits := by
   cases cn with
   | neMatmul cA' cB' _ _ _ _ _ _ _ _ =>
-    simp only [matchesCoreNeMatmul, Bool.and_eq_true, beq_iff_eq] at h
+    unfold matchesCoreNeMatmul at h; dsimp only at h; simp only [Bool.and_eq_true, beq_iff_eq] at h
     rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hARel, hBRel⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩; exact ⟨cA', cB', hARel, hBRel, rfl⟩
-  | _ => simp [matchesCoreNeMatmul] at h
+  | _ => cases h
 
 theorem matchesCoreMatmulJoin_spec {rel : List (ValueId × ValueId)} {aInIds : List ValueId}
     {aHeads aTotalM aN : Nat} {aSliceMs : List Nat} {cn : DagAneNode}
@@ -194,9 +203,9 @@ theorem matchesCoreMatmulJoin_spec {rel : List (ValueId × ValueId)} {aInIds : L
       cn = .matmulJoin cInIds cn.outId aHeads aTotalM aN aSliceMs := by
   cases cn with
   | matmulJoin cInIds _ _ _ _ _ =>
-    simp only [matchesCoreMatmulJoin, Bool.and_eq_true, beq_iff_eq] at h
+    unfold matchesCoreMatmulJoin at h; dsimp only at h; simp only [Bool.and_eq_true, beq_iff_eq] at h
     rcases h with ⟨⟨⟨⟨hAllR, rfl⟩, rfl⟩, rfl⟩, rfl⟩; exact ⟨cInIds, hAllR, rfl⟩
-  | _ => simp [matchesCoreMatmulJoin] at h
+  | _ => cases h
 
 -- ============================================================================
 -- 3. `CoreNodeSatisfied` Predicates for the 5 New Node Constructors
@@ -262,14 +271,16 @@ theorem evalMatmulJoinPixel_of_allRelated
     intro cInIds sliceMs tsA tsC hAllR hLuA hCmi bi row ni
     cases cInIds with | nil => cases hAllR | cons c cs =>
     cases sliceMs with | nil => cases hLuA | cons mi ms =>
-    simp only [allRelated, Bool.and_eq_true] at hAllR
+    unfold allRelated at hAllR; simp only [Bool.and_eq_true] at hAllR
     unfold lookupDagMatmulJoinInputs at hLuA
-    cases hLu0 : lookupDagVal vEnv a with | none => simp [hLu0] at hLuA | some val0 =>
+    cases hLu0 : lookupDagVal vEnv a with | none => rw [hLu0] at hLuA; cases hLuA | some val0 =>
     rcases val0 with ⟨dA0, tA0⟩
-    cases hLuRest : lookupDagMatmulJoinInputs vEnv heads n as ms with | none => simp [hLu0, hLuRest] at hLuA | some tsARest =>
-    simp only [hLu0, hLuRest] at hLuA
-    split at hLuA
-    · rename_i hCond0; subst hCond0; cases hLuA
+    cases hLuRest : lookupDagMatmulJoinInputs vEnv heads n as ms with
+    | none => rw [hLu0, hLuRest] at hLuA; cases hLuA
+    | some tsARest =>
+      simp only [hLu0, hLuRest] at hLuA
+      rcases option_dite_some hLuA with ⟨hCond0, hLuA⟩
+      subst hCond0; cases hLuA
       cases tsC with | nil => exact False.elim hCmi | cons elemC tsCRest =>
       rcases elemC with ⟨miC, tC0⟩
       rcases hCmi with ⟨rfl, ⟨cVal0, hsh0, hcEnv0, htC0Eq⟩, hCmiRest⟩
@@ -281,7 +292,6 @@ theorem evalMatmulJoinPixel_of_allRelated
         have hIdx := mul_add_lt_mul hc.2 hc.1
         rw [htA0Eq ⟨bi * miC + row, hIdx⟩ ⟨0, Nat.zero_lt_one⟩ ni, htC0Eq ⟨bi * miC + row, hIdx⟩ ⟨0, Nat.zero_lt_one⟩ ni]
       · simp only [hc, ↓reduceDIte]; exact ih hAllR.2 hLuRest hCmiRest bi (row - miC) ni
-    · cases hLuA
 
 @[expose] def ReshapeSatisfied (cEnv : Env UInt16) (cIn cOut : ValueId)
     (inDims outDims : TensorDims) (applyNorm : Bool) : Prop :=
@@ -435,34 +445,30 @@ theorem evalReshape_pixel_eq
         ⟨(flat % inHw) / inDims.w, Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact Nat.mod_lt _ hInHwPos)⟩
         ⟨(flat % inHw) % inDims.w, Nat.mod_lt _ hInPos.2.2⟩ := by
   unfold evalReshape at hEv
-  split at hEv
-  · split at hEv
-    · simp only [Option.some.injEq] at hEv; subst hEv
-      dsimp only [tensorValToTensorLogical]; congr 1; apply Fin.ext; dsimp only
-      have hFlatEq : flatIdx4D outDims ch.val r.val col.val = (ch.val * outDims.h + r.val) * outDims.w + col.val := by
-        unfold flatIdx4D; rw [Nat.add_mul, Nat.mul_assoc]
-      have hFlatLt : (ch.val * outDims.h + r.val) * outDims.w + col.val < inDims.c * (inDims.h * inDims.w) := by
-        rw [← Nat.mul_assoc, hCount]; exact mul_add_lt_mul (mul_add_lt_mul ch.isLt r.isLt) col.isLt
-      rw [hFlatEq, flatIdx4D_recomb inDims hInPos hFlatLt]
-    · cases hEv
-  · cases hEv
+  rcases option_dite_some hEv with ⟨_, hEv⟩
+  rcases option_ite_some_none hEv with ⟨_, hEv⟩
+  cases hEv
+  dsimp only [tensorValToTensorLogical]; congr 1; apply Fin.ext; dsimp only
+  have hFlatEq : flatIdx4D outDims ch.val r.val col.val = (ch.val * outDims.h + r.val) * outDims.w + col.val := by
+    unfold flatIdx4D; rw [Nat.add_mul, Nat.mul_assoc]
+  have hFlatLt : (ch.val * outDims.h + r.val) * outDims.w + col.val < inDims.c * (inDims.h * inDims.w) := by
+    rw [← Nat.mul_assoc, hCount]; exact mul_add_lt_mul (mul_add_lt_mul ch.isLt r.isLt) col.isLt
+  rw [hFlatEq, flatIdx4D_recomb inDims hInPos hFlatLt]
 
-private theorem unflatten_cons {d : Nat} {ds : List Nat} {i rem : Nat}
-    (hrem : rem < shapeProd ds) :
+private theorem unflatten_cons {d : Nat} {ds : List Nat} {i rem : Nat} (hrem : rem < shapeProd ds) :
     unflatten (d :: ds) (i * shapeProd ds + rem) = i :: unflatten ds rem := by
   simp only [unflatten, mul_add_div hrem, mul_add_mod hrem]
-
+private theorem unflatten_singleton (d i : Nat) : unflatten [d] i = [i] := by simp only [unflatten, shapeProd, Nat.div_one]
 private theorem unflatten_flatIdx4D_mv (d : TensorDims) (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
     unflatten [1, d.c, d.h, d.w] (flatIdx4D d ch.val r.val col.val) = [0, ch.val, r.val, col.val] := by
   have h1 : r.val * d.w + col.val < d.h * (d.w * 1) := by rw [Nat.mul_one]; exact mul_add_lt_mul r.isLt col.isLt
   have h2 : ch.val * (d.h * d.w) + (r.val * d.w + col.val) < d.c * (d.h * (d.w * 1)) := by
     rw [Nat.mul_one]; exact mul_add_lt_mul ch.isLt (mul_add_lt_mul r.isLt col.isLt)
   rw [show flatIdx4D d ch.val r.val col.val = 0 * shapeProd [d.c, d.h, d.w] + (ch.val * (d.h * d.w) + (r.val * d.w + col.val)) by
-    simp only [flatIdx4D, Nat.zero_mul, Nat.zero_add, Nat.add_assoc]]
-  rw [unflatten_cons h2,
-      show ch.val * (d.h * d.w) = ch.val * shapeProd [d.h, d.w] by simp [shapeProd], unflatten_cons h1,
-      show r.val * d.w = r.val * shapeProd [d.w] by simp [shapeProd], unflatten_cons (by simp [shapeProd])]
-  simp [unflatten, shapeProd]
+    simp only [flatIdx4D, Nat.zero_mul, Nat.zero_add, Nat.add_assoc],
+    unflatten_cons h2, show ch.val * (d.h * d.w) = ch.val * shapeProd [d.h, d.w] by simp only [shapeProd, Nat.mul_one],
+    unflatten_cons h1, show r.val * d.w = r.val * shapeProd [d.w] by simp only [shapeProd, Nat.mul_one],
+    unflatten_cons (by simp only [shapeProd, Nat.mul_one]; exact col.isLt), unflatten_singleton]
 
 theorem unflatten_flatIdx4D_3d_mv {h0 r0 c0 : Nat} (bi : Fin h0) (ri : Fin r0) (ci : Fin c0) :
     unflatten [h0, r0, c0] (flatIdx4D { c := h0 * r0, h := 1, w := c0 } (bi.val * r0 + ri.val) 0 ci.val) =
@@ -470,15 +476,15 @@ theorem unflatten_flatIdx4D_3d_mv {h0 r0 c0 : Nat} (bi : Fin h0) (ri : Fin r0) (
   have h1 : ri.val * c0 + ci.val < r0 * (c0 * 1) := by rw [Nat.mul_one]; exact mul_add_lt_mul ri.isLt ci.isLt
   rw [show flatIdx4D { c := h0 * r0, h := 1, w := c0 } (bi.val * r0 + ri.val) 0 ci.val =
       bi.val * shapeProd [r0, c0] + (ri.val * c0 + ci.val) by
-    simp only [flatIdx4D, shapeProd, Nat.one_mul, Nat.zero_mul, Nat.mul_one, Nat.add_zero, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]]
-  rw [unflatten_cons h1,
-      show ri.val * c0 = ri.val * shapeProd [c0] by simp [shapeProd], unflatten_cons (by simp [shapeProd])]
-  simp [unflatten, shapeProd]
+    simp only [flatIdx4D, shapeProd, Nat.one_mul, Nat.zero_mul, Nat.mul_one, Nat.add_zero, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc],
+    unflatten_cons h1, show ri.val * c0 = ri.val * shapeProd [c0] by simp only [shapeProd, Nat.mul_one],
+    unflatten_cons (by simp only [shapeProd, Nat.mul_one]; exact ci.isLt), unflatten_singleton]
 
 theorem unflatten_flatIdx4D_2d_mv {c0 : Nat} (ci : Fin c0) :
     unflatten [1, c0] (flatIdx4D { c := c0, h := 1, w := 1 } ci.val 0 0) = [0, ci.val] := by
-  rw [show flatIdx4D { c := c0, h := 1, w := 1 } ci.val 0 0 = 0 * shapeProd [c0] + ci.val by simp [flatIdx4D]]
-  rw [unflatten_cons (by simp [shapeProd])]; simp [unflatten, shapeProd]
+  rw [show flatIdx4D { c := c0, h := 1, w := 1 } ci.val 0 0 = 0 * shapeProd [c0] + ci.val by
+    simp only [flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero],
+    unflatten_cons (by simp only [shapeProd, Nat.mul_one]; exact ci.isLt), unflatten_singleton]
 
 private theorem evalTranspose_pixel_general
     {inDims outDims : TensorDims} {perm : Array Nat} {txVal tyVal : TensorVal UInt16}
@@ -493,15 +499,13 @@ private theorem evalTranspose_pixel_general
     tensorValToTensorLogical outDims tyVal hyL ch r col =
       tensorValToTensorLogical inDims txVal hxL inCh inR inCol := by
   unfold evalTranspose at hEv
-  split at hEv
-  · dsimp only at hEv; split at hEv
-    · simp only [Option.some.injEq] at hEv; subst hEv
-      have hFlt : flatIndex txVal.shape inCoords < shapeProd txVal.shape :=
-        hFlat ▸ flatIdx4D_lt_of_logicalToDims hxL inCh inR inCol
-      dsimp only [tensorValToTensorLogical]; rw [hUnf, hMap]; simp only [hFlt, ↓reduceDIte]
-      congr 1; exact Fin.ext hFlat
-    · cases hEv
-  · cases hEv
+  rcases option_ite_some_none hEv with ⟨_, hEv⟩
+  rcases option_dite_some hEv with ⟨_, hEv⟩
+  cases hEv
+  have hFlt : flatIndex txVal.shape inCoords < shapeProd txVal.shape :=
+    hFlat ▸ flatIdx4D_lt_of_logicalToDims hxL inCh inR inCol
+  dsimp only [tensorValToTensorLogical]; rw [hUnf, hMap]; simp only [hFlt, ↓reduceDIte]
+  congr 1; exact Fin.ext hFlat
 
 theorem evalTranspose_pixel_eq
     {inDims outDims : TensorDims} {perm : Array Nat}
@@ -527,23 +531,18 @@ theorem evalTranspose_pixel_eq
   have hBounds : transposeReadCoord perm ch.val r.val col.val 1 < inDims.c ∧
       transposeReadCoord perm ch.val r.val col.val 2 < inDims.h ∧
       transposeReadCoord perm ch.val r.val col.val 3 < inDims.w := by
+    have ltEq : ∀ {a b c : Nat}, a < b → b = c → a < c := fun h he => he ▸ h
     have hch := ch.isLt; have hr := r.isLt; have hcol := col.isLt
     rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl <;>
-    · simp [dimAt, transposeReadCoord] at hOutC hOutH hOutW ⊢
-      exact ⟨by first | exact hOutC ▸ hch | exact hOutH ▸ hr | exact hOutW ▸ hcol,
-             by first | exact hOutC ▸ hch | exact hOutH ▸ hr | exact hOutW ▸ hcol,
-             by first | exact hOutC ▸ hch | exact hOutH ▸ hr | exact hOutW ▸ hcol⟩
+      exact ⟨ltEq (by assumption) (by assumption), ltEq (by assumption) (by assumption), ltEq (by assumption) (by assumption)⟩
   simp only [hBounds, and_self, ↓reduceDIte]
   exact evalTranspose_pixel_general hxL hyL hEv ch r col
     [0, ch.val, r.val, col.val]
-    [0, transposeReadCoord perm ch.val r.val col.val 1,
-        transposeReadCoord perm ch.val r.val col.val 2,
-        transposeReadCoord perm ch.val r.val col.val 3]
+    [0, transposeReadCoord perm ch.val r.val col.val 1, transposeReadCoord perm ch.val r.val col.val 2, transposeReadCoord perm ch.val r.val col.val 3]
     (by rw [hy]; exact unflatten_flatIdx4D_mv outDims ch r col)
     (by rw [hx]; rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl)
     ⟨_, hBounds.1⟩ ⟨_, hBounds.2.1⟩ ⟨_, hBounds.2.2⟩
-    (by rw [hx]; simp only [flatIndex, shapeProd, flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
-        rw [Nat.add_assoc])
+    (by rw [hx]; simp only [flatIndex, shapeProd, flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero, Nat.add_assoc])
 
 theorem evalTranspose_2d_id_pixel_eq
     {c0 : Nat} {txVal tyVal : TensorVal UInt16}
@@ -559,7 +558,7 @@ theorem evalTranspose_2d_id_pixel_eq
   exact evalTranspose_pixel_general hxL hyL hEv ch r col [0, ch.val] [0, ch.val]
     (by rw [hy, hr0, hcol0]; exact unflatten_flatIdx4D_2d_mv ch)
     (by rw [hx]; rfl) ch r col
-    (by rw [hx, hr0, hcol0]; simp [flatIndex, shapeProd, flatIdx4D])
+    (by rw [hx, hr0, hcol0]; simp only [flatIndex, shapeProd, flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero])
 
 theorem evalTranspose_3d_id_pixel_eq
     {h0 r0 c0 : Nat} {txVal tyVal : TensorVal UInt16}
@@ -571,7 +570,9 @@ theorem evalTranspose_3d_id_pixel_eq
     tensorValToTensorLogical { c := h0 * r0, h := 1, w := c0 } tyVal hyL ch r col =
       tensorValToTensorLogical { c := h0 * r0, h := 1, w := c0 } txVal hxL ch r col := by
   have hr0 : r.val = 0 := Nat.lt_one_iff.mp r.isLt
-  have hRPos : 0 < r0 := Nat.pos_of_ne_zero fun h => by have := ch.isLt; simp [h] at this
+  have hRPos : 0 < r0 := Nat.pos_of_ne_zero fun h => by
+    have h0' : h0 * r0 = 0 := by rw [h, Nat.mul_zero]
+    exact Nat.not_lt_zero ch.val (h0' ▸ ch.isLt)
   have hRec : ch.val / r0 * r0 + ch.val % r0 = ch.val := by rw [Nat.mul_comm, Nat.div_add_mod]
   exact evalTranspose_pixel_general hxL hyL hEv ch r col
     [ch.val / r0, ch.val % r0, col.val] [ch.val / r0, ch.val % r0, col.val]
@@ -604,31 +605,20 @@ theorem evalTranspose_3d_021_pixel_eq
 -- 5. `parseCoreMatmulMode?`, `buildMatmulSliceNodes`, & `buildCoreMatmulDagNodes`
 -- ============================================================================
 
-private theorem f16IsFinite_of_not_bad {s : UInt16} {b : Bool}
-    (h : (!f16IsFinite s || b) = false) :
-    f16IsFinite s = true := by
+private theorem f16IsFinite_of_not_bad {s : UInt16} {b : Bool} (h : (!f16IsFinite s || b) = false) : f16IsFinite s = true := by
   cases hf : f16IsFinite s with | true => rfl | false => rw [hf] at h; cases h
-
-private theorem tensorDims_mk_eq {d : TensorDims} {c h w : Nat}
-    (hc : d.c = c) (hh : d.h = h) (hw : d.w = w) : d = { c := c, h := h, w := w } := by
-  cases d; cases hc; cases hh; cases hw; rfl
-
-private abbrev matmulCheckBounds (trA trB : Bool) : Nat → Nat → Nat → Nat → Bool :=
-  fun heads m k n =>
-    decide (heads > 0) && decide (heads ≤ 65535) && decide (m > 0) && decide (m ≤ 2048) &&
-    decide (k > 0) && decide (k ≤ 65535) && decide (n > 0) && decide (n ≤ 65535) &&
-    decide (Binary.alignUp (2 * k) 64 ≤ 65536) && (!trA || decide (k ≤ 128)) && (!trB || decide (n ≤ 128))
-
-private theorem matmulCheckBounds_pos {trA trB : Bool} {heads m k n : Nat}
-    (hb : matmulCheckBounds trA trB heads m k n = true) :
+private theorem tensorDims_mk_eq {d : TensorDims} {c h w : Nat} (hc : d.c = c) (hh : d.h = h) (hw : d.w = w) :
+    d = { c := c, h := h, w := w } := by cases d; cases hc; cases hh; cases hw; rfl
+private abbrev matmulCheckBounds (trA trB : Bool) : Nat → Nat → Nat → Nat → Bool := fun heads m k n =>
+  decide (heads > 0) && decide (heads ≤ 65535) && decide (m > 0) && decide (m ≤ 2048) &&
+  decide (k > 0) && decide (k ≤ 65535) && decide (n > 0) && decide (n ≤ 65535) &&
+  decide (Binary.alignUp (2 * k) 64 ≤ 65536) && (!trA || decide (k ≤ 128)) && (!trB || decide (n ≤ 128))
+private theorem matmulCheckBounds_pos {trA trB : Bool} {heads m k n : Nat} (hb : matmulCheckBounds trA trB heads m k n = true) :
     0 < heads ∧ 0 < m ∧ 0 < k ∧ 0 < n := by
   simp only [matmulCheckBounds, Bool.and_eq_true, decide_eq_true_eq] at hb
   exact ⟨hb.1.1.1.1.1.1.1.1.1.1, hb.1.1.1.1.1.1.1.1.2, hb.1.1.1.1.1.1.2, hb.1.1.1.1.2⟩
-
-private theorem option_ite_some_eq {α : Type} {c : Bool} {x y : α}
-    (h : (if c = true then some x else none) = some y) : c = true ∧ x = y :=
-  let ⟨hc, heq⟩ := option_ite_some_none h
-  ⟨hc, Option.some.inj heq⟩
+private theorem option_ite_some_eq {α : Type} {c : Bool} {x y : α} (h : (if c = true then some x else none) = some y) :
+    c = true ∧ x = y := ⟨(option_ite_some_none h).1, Option.some.inj (option_ite_some_none h).2⟩
 
 theorem parseCoreMatmulMode_props
     {trA trB : Bool} {scaleBits : UInt16} {aD bD outD : TensorDims}
@@ -662,8 +652,8 @@ theorem parseCoreMatmulMode_props
   cases is4 with
   | true =>
     obtain ⟨hCond, hEq⟩ := option_ite_some_eq h1; simp only [Prod.mk.injEq] at hEq; rcases hEq with ⟨rfl, rfl, rfl, rfl, rfl⟩; clear h1
-    have ⟨hMatch, hBnd⟩ := (Bool.and_eq_true ..).mp hCond
-    have ⟨hHp, hMp, hKp, hNp⟩ := matmulCheckBounds_pos hBnd
+    rcases (Bool.and_eq_true ..).mp hCond with ⟨hMatch, hBnd⟩
+    rcases matmulCheckBounds_pos hBnd with ⟨hHp, hMp, hKp, hNp⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hMatch; rcases hMatch with ⟨⟨⟨⟨hCab, hKeq⟩, hOc⟩, hOh⟩, hOw⟩
     refine ⟨hFin, hHp, hMp, hKp, hNp, ?_⟩
     clear h4Def hCond hBnd hFin hHp hMp hKp hNp haPos hbPos
@@ -687,8 +677,8 @@ theorem parseCoreMatmulMode_props
     cases dims? with | none => cases h1 | some quad =>
       rcases quad with ⟨h', m', k', n'⟩
       obtain ⟨hCond, hEq⟩ := option_ite_some_eq h1; simp only [Prod.mk.injEq] at hEq; rcases hEq with ⟨rfl, rfl, rfl, rfl, rfl⟩; clear h1
-      have ⟨hOut, hBnd⟩ := (Bool.and_eq_true ..).mp hCond
-      have ⟨hHp, hMp, hKp, hNp⟩ := matmulCheckBounds_pos hBnd
+      rcases (Bool.and_eq_true ..).mp hCond with ⟨hOut, hBnd⟩
+      rcases matmulCheckBounds_pos hBnd with ⟨hHp, hMp, hKp, hNp⟩
       simp only [Bool.and_eq_true, beq_iff_eq] at hOut; rcases hOut with ⟨⟨hOc, hOh⟩, hOw⟩
       refine ⟨hFin, hHp, hMp, hKp, hNp, ?_⟩
       clear hCond hBnd hFin hHp hMp hKp hNp
@@ -737,8 +727,8 @@ theorem parseCoreMatmulModeLogical_props
     rcases outSh with _ | ⟨o0, _ | ⟨o1, _ | ⟨o2, _ | _⟩⟩⟩ <;> try (change none = _ at h1; cases h1)
     dsimp only at h1
     obtain ⟨hCond, hEq⟩ := option_ite_some_eq h1; simp only [Prod.mk.injEq] at hEq; rcases hEq with ⟨rfl, rfl, rfl, rfl, rfl⟩; clear h1
-    have ⟨hMatch, hBnd⟩ := (Bool.and_eq_true ..).mp hCond
-    have ⟨hHp, hMp, hKp, hNp⟩ := matmulCheckBounds_pos hBnd
+    rcases (Bool.and_eq_true ..).mp hCond with ⟨hMatch, hBnd⟩
+    rcases matmulCheckBounds_pos hBnd with ⟨hHp, hMp, hKp, hNp⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
     rcases hMatch with ⟨⟨⟨⟨⟨⟨⟨hHab, hKeq⟩, hOh⟩, hOm⟩, hOn⟩, haD⟩, hbD⟩, houtD⟩
     refine ⟨hFin, hHp, hMp, hKp, hNp, ?_⟩
@@ -784,21 +774,15 @@ theorem matmulSubNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneN
     exact ⟨hp, ty, hy, ts, hOut.trans h1, coreMatmulJoinInputs_of_agree h2 hIn, heq⟩
   | _ => exact False.elim hsat
 
-private theorem evalNeMatmulCell_congr_mv {k : Nat} {sc : UInt16}
-    {a1 a2 b1 b2 : Nat → UInt16}
+private theorem evalNeMatmulCell_congr_mv {k : Nat} {sc : UInt16} {a1 a2 b1 b2 : Nat → UInt16}
     (ha : ∀ ki < k, a1 ki = a2 ki) (hb : ∀ ki < k, b1 ki = b2 ki) :
     evalNeMatmulCell k sc a1 b1 = evalNeMatmulCell k sc a2 b2 := by
   unfold evalNeMatmulCell
-  rw [list_foldl_congr fun _ ki hki => by
-    have hlt := List.mem_range.mp hki; rw [ha ki hlt, hb ki hlt]]
-
+  rw [list_foldl_congr fun _ ki hki => by have hlt := List.mem_range.mp hki; rw [ha ki hlt, hb ki hlt]]
 private theorem envSet_ne {env : Env UInt16} {k v : Nat} {val : TensorVal UInt16} (h : v ≠ k) :
-    Env.set env k val v = env v := by
-  simp [Env.set, beq_false_of_ne h]
-
+    Env.set env k val v = env v := by unfold Env.set; rw [beq_false_of_ne h]; rfl
 private theorem envSet_eq {env : Env UInt16} {k : Nat} {val : TensorVal UInt16} :
-    Env.set env k val k = some val := by
-  simp [Env.set]
+    Env.set env k val k = some val := by unfold Env.set; rw [beq_self_eq_true]; rfl
 
 /-- Soundness of `buildMatmulSliceNodes`: constructs an extended environment on `[nextId, nextId + rem)`
     satisfying every slice `.neMatmul` node and producing `CoreMatmulJoinInputs` whose
@@ -848,14 +832,14 @@ theorem buildMatmulSliceNodes_sound
   induction rem with
   | zero =>
     intro si nextId cEnv0 _ _ _ _ _
-    refine ⟨by simp [buildMatmulSliceNodes], (fun _ hm => by cases hm), cEnv0, [],
+    refine ⟨(Nat.add_zero nextId).symm, (fun _ hm => by cases hm), cEnv0, [],
       (fun _ _ => rfl), (fun _ hm => by cases hm), trivial,
-      (fun _ _ _ _ hlt => nomatch (Nat.zero_mul 16 ▸ hlt))⟩
+      (fun _ _ _ _ hlt => absurd (Nat.zero_mul 16 ▸ hlt) (Nat.not_lt_zero _))⟩
   | succ rem' ih =>
     intro si nextId cEnv0 hALt hBLt hAEnv hBEnv hLim
     have hM0Lt : si * 16 < totalM := by
       rcases hLim with h0 | hlt
-      · exact nomatch h0
+      · cases h0
       · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right 16 (Nat.add_sub_cancel (si + rem') 1 ▸ Nat.le_add_right si rem')) hlt
     let m0 := si * 16; let mi := min 16 (totalM - m0)
     have hmiPos : 0 < mi := Nat.lt_min.mpr ⟨Nat.zero_lt_succ 15, Nat.sub_pos_of_lt hM0Lt⟩
@@ -875,7 +859,7 @@ theorem buildMatmulSliceNodes_sound
     have hBMid : cEnvMid curB = some tbVal := (envSet_ne (Nat.ne_of_lt hBLt)).trans hBEnv
     have hLimRest : rem' = 0 ∨ (si + 1 + rem' - 1) * 16 < totalM := by
       cases rem' with | zero => exact Or.inl rfl | succ r'' =>
-      rcases hLim with h0 | hlt; · exact nomatch h0
+      rcases hLim with h0 | hlt; · cases h0
       exact Or.inr (Nat.add_right_comm si 1 (r'' + 1) ▸ hlt)
     obtain ⟨hNidRest, hIdsRest, cEnv1, tsRest, hPresRest, hNodesRest, hJoinRest, hPixRest⟩ :=
       ih (si + 1) (nextId + 1) cEnvMid (Nat.lt_succ_of_lt hALt) (Nat.lt_succ_of_lt hBLt) hAMid hBMid hLimRest
@@ -896,7 +880,7 @@ theorem buildMatmulSliceNodes_sound
       · exact ⟨⟨⟨hPos.1, hmiPos, hmiBound⟩, taVal, tbVal, tvSlice, ha, hb, htvSliceLog, hAEnv1, hBEnv1, hSelfEnv,
             fun _ _ _ => by rw [tensorValToTensorLogical_tensorToTensorVal _ hSlicePos]⟩,
           Nat.le_refl _, Nat.lt_add_of_pos_right (Nat.succ_pos _), rfl⟩
-      · have ⟨hsat, hlo, hhi, hins⟩ := hNodesRest cn hcn'
+      · rcases hNodesRest cn hcn' with ⟨hsat, hlo, hhi, hins⟩
         exact ⟨hsat, Nat.le_trans (Nat.le_succ _) hlo, hAddEq ▸ hhi, hins⟩
     · unfold evalMatmulJoinPixel
       by_cases hlt : remM < mi
@@ -917,33 +901,24 @@ theorem buildMatmulSliceNodes_sound
           rw [hmiEq16, Nat.add_mul, Nat.one_mul, Nat.add_assoc, Nat.add_sub_of_le h16LeRem]
         have hRemSub : remM - mi < rem' * 16 := by
           rw [hmiEq16]; exact Nat.sub_lt_left_of_lt_add h16LeRem (by rw [Nat.add_comm, ← Nat.succ_mul]; exact hRemLt)
-        simpa [hShiftEq] using hPixRest bi (remM - mi) ni (hShiftEq.symm ▸ hTotLt) hRemSub
+        rw [← hShiftEq]
+        exact hPixRest bi (remM - mi) ni (hShiftEq.symm ▸ hTotLt) hRemSub
 
 -- Private stage helpers for `buildCoreMatmulDagNodes_sound`
 
 private def NodeOk (cEnv : Env UInt16) (nid synthBase aId bId outId : Nat) (cn : DagAneNode) : Prop :=
-  MatmulSubNodeSatisfied cEnv cn ∧
-  cn.outId < nid ∧ (cn.outId < synthBase → cn.outId = outId) ∧
+  MatmulSubNodeSatisfied cEnv cn ∧ cn.outId < nid ∧ (cn.outId < synthBase → cn.outId = outId) ∧
   (∀ v ∈ cn.inIds, v < nid ∧ (v < synthBase → v = aId ∨ v = bId))
-
 private theorem nodeOk_mono {cEnv1 cEnv2 : Env UInt16} {nid1 nid2 synthBase aId bId outId : Nat}
     {ns : List DagAneNode} (hle : nid1 ≤ nid2) (hAg : ∀ v < nid1, cEnv2 v = cEnv1 v)
     (hAll : ∀ cn ∈ ns, NodeOk cEnv1 nid1 synthBase aId bId outId cn) :
     ∀ cn ∈ ns, NodeOk cEnv2 nid2 synthBase aId bId outId cn := fun cn hcn => by
-  have ⟨hsat, hoLt, hoBase, hins⟩ := hAll cn hcn
+  rcases hAll cn hcn with ⟨hsat, hoLt, hoBase, hins⟩
   exact ⟨matmulSubNodeSatisfied_of_agree hsat (hAg cn.outId hoLt) (fun v hv => hAg v (hins v hv).1),
     Nat.lt_of_lt_of_le hoLt hle, hoBase, fun v hv => ⟨Nat.lt_of_lt_of_le (hins v hv).1 hle, (hins v hv).2⟩⟩
-
-private def rawMatmulIn (is4D : Bool) (rX : Nat) (xDims : TensorDims)
-    (tx : Tensor UInt16 xDims) (bi ri ci : Nat) : UInt16 :=
-  if is4D then
-    if hc : bi < xDims.c ∧ ri < xDims.h ∧ ci < xDims.w then
-      tx ⟨bi, hc.1⟩ ⟨ri, hc.2.1⟩ ⟨ci, hc.2.2⟩
-    else 0x0000
-  else
-    if hc : bi * rX + ri < xDims.c ∧ 0 < xDims.h ∧ ci < xDims.w then
-      tx ⟨bi * rX + ri, hc.1⟩ ⟨0, hc.2.1⟩ ⟨ci, hc.2.2⟩
-    else 0x0000
+private def rawMatmulIn (is4D : Bool) (rX : Nat) (xDims : TensorDims) (tx : Tensor UInt16 xDims) (bi ri ci : Nat) : UInt16 :=
+  if is4D then if hc : bi < xDims.c ∧ ri < xDims.h ∧ ci < xDims.w then tx ⟨bi, hc.1⟩ ⟨ri, hc.2.1⟩ ⟨ci, hc.2.2⟩ else 0x0000
+  else if hc : bi * rX + ri < xDims.c ∧ 0 < xDims.h ∧ ci < xDims.w then tx ⟨bi * rX + ri, hc.1⟩ ⟨0, hc.2.1⟩ ⟨ci, hc.2.2⟩ else 0x0000
 
 private theorem packMatmulInput_sound
     {is4D : Bool} {heads rX cX xId nid synthBase aId bId outId : Nat}
@@ -966,7 +941,8 @@ private theorem packMatmulInput_sound
   by_cases hP : (is4D && rX != 1) = true
   · simp only [hP, ↓reduceIte, Prod.mk.injEq] at hRes; rcases hRes with ⟨rfl, rfl, rfl⟩
     have h4 : is4D = true := (Bool.and_eq_true .. |>.mp hP).1
-    have hxEq : xDims = { c := heads, h := rX, w := cX } := by simpa [h4] using hxMode
+    have hxEq : xDims = { c := heads, h := rX, w := cX } := by
+      simp only [h4, ↓reduceIte] at hxMode; exact hxMode
     let t1 : Tensor UInt16 { c := heads * rX, h := 1, w := cX } := fun ch _ ci =>
       neNorm (rawMatmulIn is4D rX xDims (tensorValToTensorLogical xDims txVal hxSh) (ch.val / rX) (ch.val % rX) ci.val)
     let tv1 := tensorToTensorVal { c := heads * rX, h := 1, w := cX } t1
@@ -976,45 +952,40 @@ private theorem packMatmulInput_sound
       fun ch r ci => by rw [tensorValToTensorLogical_tensorToTensorVal _ hPos1]; simp only [hP, ↓reduceIte]; rfl,
       fun cn hcn => ?_⟩
     simp only [List.mem_singleton] at hcn; subst hcn
-    refine ⟨⟨hxPos, by rw [hxEq]; simp [Nat.mul_one], txVal, tv1, hxSh, hsh1,
+    refine ⟨⟨hxPos, by rw [hxEq]; dsimp only; rw [Nat.mul_one], txVal, tv1, hxSh, hsh1,
         (envSet_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hxLt hBaseLe))).trans hxEnv, envSet_eq, fun ch r ci => ?_⟩,
       Nat.lt_succ_self _, fun hc => absurd hc (Nat.not_lt_of_ge hBaseLe),
-      fun v hv => by simp only [DagAneNode.inIds, List.mem_singleton] at hv; subst hv
-                     exact ⟨Nat.lt_succ_of_lt (Nat.lt_of_lt_of_le hxLt hBaseLe), fun _ => hxIsAB⟩⟩
+      fun v hv => by cases List.mem_singleton.mp hv; exact ⟨Nat.lt_succ_of_lt (Nat.lt_of_lt_of_le hxLt hBaseLe), fun _ => hxIsAB⟩⟩
     rw [tensorValToTensorLogical_tensorToTensorVal _ hPos1]; dsimp only [t1, rawMatmulIn]
     have hFlat : (ch.val * 1 + r.val) * cX + ci.val = ch.val * cX + ci.val := by
       simp only [Nat.lt_one_iff.mp r.isLt, Nat.mul_one, Nat.add_zero]
-    have ⟨hDiv1, hMod1⟩ := div_mul_decomp (x := ch.val) hrPos ci.isLt
+    rcases div_mul_decomp (x := ch.val) hrPos ci.isLt with ⟨hDiv1, hMod1⟩
     have hBnd : ch.val / rX < xDims.c ∧ ch.val % rX < xDims.h ∧ ci.val < xDims.w := by
       rw [hxEq]; exact ⟨(Nat.div_lt_iff_lt_mul hrPos).mpr ch.isLt, Nat.mod_lt _ hrPos, ci.isLt⟩
-    have hxH : xDims.h = rX := congrArg TensorDims.h hxEq
-    have hxW : xDims.w = cX := congrArg TensorDims.w hxEq
     simp only [h4, ↓reduceIte]; rw [dite_eq_left hBnd]
-    simp only [hFlat, hxH, hxW, hDiv1, hMod1, mul_add_div ci.isLt, mul_add_mod ci.isLt]
+    simp only [hFlat, congrArg TensorDims.h hxEq, congrArg TensorDims.w hxEq, hDiv1, hMod1, mul_add_div ci.isLt, mul_add_mod ci.isLt]
   · rw [ite_eq_right (fun hp => absurd hp hP)] at hRes; simp only [Prod.mk.injEq] at hRes; rcases hRes with ⟨rfl, rfl, rfl⟩
     have hxEq : xDims = { c := heads * rX, h := 1, w := cX } := by
       cases h4 : is4D with
-      | false => simpa [h4] using hxMode
-      | true => have hr1 : rX = 1 := by simp [h4] at hP; exact hP
-                simp only [h4, ↓reduceIte] at hxMode; rw [hxMode, hr1, Nat.mul_one]
+      | false => simp only [h4, Bool.false_eq_true, ↓reduceIte] at hxMode; exact hxMode
+      | true =>
+        have hr1 : rX = 1 := bne_eq_false_iff_eq.mp (Bool.eq_false_iff.mpr fun h => hP (by rw [h4, h]; rfl))
+        simp only [h4, ↓reduceIte] at hxMode; rw [hxMode, hr1, Nat.mul_one]
     have hsh1 : logicalToDims? txVal.shape = some { c := heads * rX, h := 1, w := cX } := by rw [hxSh, hxEq]
-    refine ⟨cEnv0, txVal, hsh1, Nat.le_refl _, Nat.lt_of_lt_of_le hxLt hBaseLe,
-      fun _ => rfl, fun _ _ => rfl, hxEnv, fun ch r ci => ?_, fun _ hcn => by cases hcn⟩
+    refine ⟨cEnv0, txVal, hsh1, Nat.le_refl _, Nat.lt_of_lt_of_le hxLt hBaseLe, fun _ => rfl, fun _ _ => rfl, hxEnv, fun ch r ci => ?_, fun _ hcn => by cases hcn⟩
     dsimp only; rw [ite_eq_right (fun hp => absurd hp hP)]; simp only [rawMatmulIn]
     have hr0 : r.val = 0 := Nat.lt_one_iff.mp r.isLt
     cases h4 : is4D with
     | false =>
       have hRec : ch.val / rX * rX + ch.val % rX = ch.val := by rw [Nat.mul_comm, Nat.div_add_mod]
-      have hBnd : ch.val / rX * rX + ch.val % rX < xDims.c ∧ 0 < xDims.h ∧ ci.val < xDims.w := by
-        rw [hRec, hxEq]; exact ⟨ch.isLt, Nat.zero_lt_one, ci.isLt⟩
+      have hBnd : ch.val / rX * rX + ch.val % rX < xDims.c ∧ 0 < xDims.h ∧ ci.val < xDims.w := by rw [hRec, hxEq]; exact ⟨ch.isLt, Nat.zero_lt_one, ci.isLt⟩
       simp only [Bool.false_eq_true, ↓reduceIte, hBnd, and_self, ↓reduceDIte]
       exact tensorVal_eq_of_dims hxEq.symm hsh1 hxSh hRec.symm hr0 rfl
     | true =>
-      have hr1 : rX = 1 := by simp [h4] at hP; exact hP
+      have hr1 : rX = 1 := bne_eq_false_iff_eq.mp (Bool.eq_false_iff.mpr fun h => hP (by rw [h4, h]; rfl))
       have hDiv1 : ch.val / rX = ch.val := (congrArg (ch.val / ·) hr1).trans (Nat.div_one _)
       have hMod1 : ch.val % rX = 0 := (congrArg (ch.val % ·) hr1).trans (Nat.mod_one _)
-      have hBnd : ch.val / rX < xDims.c ∧ ch.val % rX < xDims.h ∧ ci.val < xDims.w := by
-        rw [hxEq, hDiv1, hMod1]; exact ⟨ch.isLt, Nat.zero_lt_one, ci.isLt⟩
+      have hBnd : ch.val / rX < xDims.c ∧ ch.val % rX < xDims.h ∧ ci.val < xDims.w := by rw [hxEq, hDiv1, hMod1]; exact ⟨ch.isLt, Nat.zero_lt_one, ci.isLt⟩
       simp only [↓reduceIte, hBnd, and_self, ↓reduceDIte]
       exact tensorVal_eq_of_dims hxEq.symm hsh1 hxSh hDiv1.symm (hr0.trans hMod1.symm) rfl
 
@@ -1059,14 +1030,15 @@ private theorem trMatmulInput_sound
         simp only [mul_add_div ri.isLt, mul_add_mod ri.isLt]
         rw [hValIn ⟨bi.val * outC + ci.val, mul_add_lt_mul bi.isLt ci.isLt⟩ ⟨0, Nat.zero_lt_one⟩ ri]
         simp only [mul_add_div ci.isLt, mul_add_mod ci.isLt, Bool.or_true, ↓reduceIte]
-        cases packFlag <;> simp [neNorm_idem_mv],
+        cases packFlag
+        · rfl
+        · exact neNorm_idem_mv _,
       fun cn hcn => by
         simp only [List.mem_singleton] at hcn; subst hcn
         exact ⟨⟨⟨hHPos, hCPos, hRPos⟩, tvIn, tvOut, hshIn, hshOut, (envSet_ne (Nat.ne_of_lt hInLt)).trans hEnvIn,
             envSet_eq, fun _ _ _ => by rw [tensorValToTensorLogical_tensorToTensorVal _ hPosOut]⟩,
           Nat.lt_succ_self _, fun hc => absurd hc (Nat.not_lt_of_ge hBaseLe),
-          fun v hv => by simp only [DagAneNode.inIds, List.mem_singleton] at hv; subst hv
-                         exact ⟨Nat.lt_succ_of_lt hInLt, fun h => by rw [hInBase h]; exact hOrigAB⟩⟩⟩
+          fun v hv => by cases List.mem_singleton.mp hv; exact ⟨Nat.lt_succ_of_lt hInLt, fun h => by rw [hInBase h]; exact hOrigAB⟩⟩⟩
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte, Prod.mk.injEq] at hrIn hcIn hRes; rcases hRes with ⟨rfl, rfl, rfl⟩; subst rIn; subst cIn
     refine ⟨cEnv0, tvIn, hshIn, Nat.le_refl _, hInLt, hInBase, fun _ _ => rfl, hEnvIn, fun bi ri ci => ?_, fun _ hcn => by cases hcn⟩
@@ -1075,18 +1047,32 @@ private theorem trMatmulInput_sound
 
 private theorem condNeNorm_congr {b1 b2 : Bool} {x y : UInt16} (hb : b1 = b2) (hxy : x = y) :
     (if b1 then neNorm x else x) = (if b2 then neNorm y else y) := by rw [hb, hxy]
-
 private theorem rawMatmulIn_congr_pixel {is4D : Bool} {rX1 rX2 : Nat} {d : TensorDims} {t1 t2 : Tensor UInt16 d}
     (hr : rX1 = rX2) (h : ∀ ch r col, t1 ch r col = t2 ch r col) (bi ri ci : Nat) :
     rawMatmulIn is4D rX1 d t1 bi ri ci = rawMatmulIn is4D rX2 d t2 bi ri ci := by
-  subst hr; unfold rawMatmulIn; cases is4D <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> simp only [h]
-
-private theorem tensorValToTensorLogical_eq_of_mk
-    {sh : List Nat} {d : TensorDims} {tv : TensorVal UInt16} {t : Tensor UInt16 d}
-    (hsh : logicalToDims? sh = some d) (htv : logicalToDims? tv.shape = some d)
-    (heq : tensorToTensorValLogical sh d hsh t = tv) :
-    tensorValToTensorLogical d tv htv = t := by
-  subst heq; exact tensorValToTensorLogical_tensorToTensorValLogical sh d hsh t
+  subst hr; unfold rawMatmulIn
+  cases is4D with
+  | true =>
+    simp only [↓reduceIte]; by_cases hc : bi < d.c ∧ ri < d.h ∧ ci < d.w
+    · simp only [hc, and_self, ↓reduceDIte, h]
+    · simp only [hc, ↓reduceDIte]
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]; by_cases hc : bi * rX1 + ri < d.c ∧ 0 < d.h ∧ ci < d.w
+    · simp only [hc, and_self, ↓reduceDIte, h]
+    · simp only [hc, ↓reduceDIte]
+private theorem tensorValToTensorLogical_eq_of_mk {sh : List Nat} {d : TensorDims} {tv : TensorVal UInt16} {t : Tensor UInt16 d}
+    (hsh : logicalToDims? sh = some d) (htv : logicalToDims? tv.shape = some d) (heq : tensorToTensorValLogical sh d hsh t = tv) :
+    tensorValToTensorLogical d tv htv = t := by subst heq; exact tensorValToTensorLogical_tensorToTensorValLogical sh d hsh t
+private theorem eval_opt3_dep_match_eq {α β γ δ : Type}
+    {M : ∀ (o1 : Option α) (o2 : Option β) (o3 : Option γ),
+      ((a : α) → (b : β) → (c : γ) → o1 = some a → o2 = some b → o3 = some c → δ) →
+      ((x1 : Option α) → (x2 : Option β) → (x3 : Option γ) → o1 = x1 → o2 = x2 → o3 = x3 → δ) → δ}
+    {x : Option α} {y : Option β} {z : Option γ} {a : α} {b : β} {c : γ} {r : δ}
+    {f1 : (a' : α) → (b' : β) → (c' : γ) → x = some a' → y = some b' → z = some c' → δ}
+    {f0 : (x1 : Option α) → (x2 : Option β) → (x3 : Option γ) → x = x1 → y = x2 → z = x3 → δ}
+    (hx : x = some a) (hy : y = some b) (hz : z = some c) (h : M x y z f1 f0 = r) :
+    M (some a) (some b) (some c) (fun a' b' c' h1 h2 h3 => f1 a' b' c' (hx.trans h1) (hy.trans h2) (hz.trans h3))
+      (fun x1 x2 x3 h1 h2 h3 => f0 x1 x2 x3 (hx.trans h1) (hy.trans h2) (hz.trans h3)) = r := by subst hx; subst hy; subst hz; exact h
 
 /-- Full soundness of `buildCoreMatmulDagNodes` against `evalCoreMatmulVal` over 3D and 4D shapes
     (allowing cross-rank aliased input tensors `taVal`/`tbVal` that agree pixel-for-pixel with the
@@ -1123,13 +1109,13 @@ theorem buildCoreMatmulDagNodes_sound
         cn.outId < res.2 ∧
         (cn.outId < synthBase → cn.outId = outId) ∧
         (∀ v ∈ cn.inIds, v < res.2 ∧ (v < synthBase → v = aId ∨ v = bId))) := by
-  have ⟨_, hHPos, hMPos, hKPos, hNPos, hDimsMode⟩ := parseCoreMatmulModeLogical_props haPos hbPos hMode
+  rcases parseCoreMatmulModeLogical_props haPos hbPos hMode with ⟨_, hHPos, hMPos, hKPos, hNPos, hDimsMode⟩
   let rA := if trA then k else m; let cA := if trA then m else k
   let rB := if trB then n else k; let cB := if trB then k else n
-  have hrAPos : 0 < rA := by cases trA <;> simpa [rA]
-  have hcAPos : 0 < cA := by cases trA <;> simpa [cA]
-  have hrBPos : 0 < rB := by cases trB <;> simpa [rB]
-  have hcBPos : 0 < cB := by cases trB <;> simpa [cB]
+  have hrAPos : 0 < rA := by cases trA; exact hMPos; exact hKPos
+  have hcAPos : 0 < cA := by cases trA; exact hKPos; exact hMPos
+  have hrBPos : 0 < rB := by cases trB; exact hKPos; exact hNPos
+  have hcBPos : 0 < cB := by cases trB; exact hNPos; exact hKPos
   let rawA := rawMatmulIn is4D rA aDims (tensorValToTensorLogical aDims taVal haSh)
   let rawB := rawMatmulIn is4D rB bDims (tensorValToTensorLogical bDims tbVal hbSh)
   let readA (bi mi ki : Nat) : UInt16 :=
@@ -1139,35 +1125,33 @@ theorem buildCoreMatmulDagNodes_sound
     let v := rawB bi (if trB then ni else ki) (if trB then ki else ni)
     if ((is4D && rB != 1) || trB) then neNorm v else v
   have hAMode : if is4D then aDims = { c := heads, h := rA, w := cA } else aDims = { c := heads * rA, h := 1, w := cA } := by
-    cases h4 : is4D <;> simp only [h4, Bool.false_eq_true, ↓reduceIte] at hDimsMode ⊢ <;> exact hDimsMode.1
+    cases h4 : is4D <;> (simp only [h4, Bool.false_eq_true, ↓reduceIte] at hDimsMode ⊢; exact hDimsMode.1)
   have hBMode : if is4D then bDims = { c := heads, h := rB, w := cB } else bDims = { c := heads * rB, h := 1, w := cB } := by
-    cases h4 : is4D <;> simp only [h4, Bool.false_eq_true, ↓reduceIte] at hDimsMode ⊢ <;> exact hDimsMode.2.1
+    cases h4 : is4D <;> (simp only [h4, Bool.false_eq_true, ↓reduceIte] at hDimsMode ⊢; exact hDimsMode.2.1)
   have hOutMode : if is4D then outDims = { c := heads, h := m, w := n } else outDims = { c := heads * m, h := 1, w := n } := by
-    cases h4 : is4D <;> simp only [h4, Bool.false_eq_true, ↓reduceIte] at hDimsMode ⊢ <;> exact hDimsMode.2.2
+    cases h4 : is4D <;> (simp only [h4, Bool.false_eq_true, ↓reduceIte] at hDimsMode ⊢; exact hDimsMode.2.2)
   have hTyPixel : ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
       tensorValToTensorLogical outDims tyVal hySh ch r col =
         evalNeMatmulCell k scaleBits
           (fun ki => readA (if is4D then ch.val else ch.val / m) (if is4D then r.val else ch.val % m) ki)
           (fun ki => readB (if is4D then ch.val else ch.val / m) ki col.val) := fun ch r col => by
     have hNormAEq : ((is4D && aDims.h != 1) || trA) = ((is4D && rA != 1) || trA) := by
-      cases h4 : is4D <;> simp; rw [show aDims = _ from by simpa [h4] using hAMode]
+      cases h4 : is4D with | false => rfl | true => simp only [h4, ↓reduceIte] at hAMode; rw [hAMode]
     have hNormBEq : ((is4D && bDims.h != 1) || trB) = ((is4D && rB != 1) || trB) := by
-      cases h4 : is4D <;> simp; rw [show bDims = _ from by simpa [h4] using hBMode]
+      cases h4 : is4D with | false => rfl | true => simp only [h4, ↓reduceIte] at hBMode; rw [hBMode]
     have hRBEq : (if trB then outDims.w else k) = rB := by
-      have hw : outDims.w = n := by cases h4 : is4D <;> simp only [h4, Bool.false_eq_true, ↓reduceIte] at hOutMode <;> rw [hOutMode]
-      cases trB <;> simp [rB, hw]
+      have hw : outDims.w = n := by cases h4 : is4D <;> (simp only [h4, Bool.false_eq_true, ↓reduceIte] at hOutMode; rw [hOutMode])
+      cases trB with | false => rfl | true => exact hw
     unfold evalCoreMatmulVal at hEval
     simp only [show (outTy.dtype != .fp16) = false by rw [hOutTy.1]; rfl, Bool.false_eq_true, ↓reduceIte] at hEval
-    split at hEval
-    · rename_i aD bD outD hA hB hO
-      have := Option.some.inj (hA.symm.trans haOrig); have := Option.some.inj (hB.symm.trans hbOrig)
-      have := Option.some.inj (hO.symm.trans hOutTy.2.1); subst aD; subst bD; subst outD
-      rw [hMode] at hEval; simp only [Option.some.injEq, List.cons.injEq, and_true] at hEval
-      rw [tensorValToTensorLogical_eq_of_mk hO hySh hEval]
-      exact evalNeMatmulCell_congr_mv
-        (fun _ _ => condNeNorm_congr hNormAEq (rawMatmulIn_congr_pixel rfl (fun c' r' w' => (hAPix c' r' w').symm) _ _ _))
-        (fun _ _ => condNeNorm_congr hNormBEq (rawMatmulIn_congr_pixel hRBEq (fun c' r' w' => (hBPix c' r' w').symm) _ _ _))
-    · cases hEval
+    have hEval := eval_opt3_dep_match_eq haOrig hbOrig hOutTy.2.1 hEval
+    dsimp only at hEval
+    rw [hMode] at hEval; dsimp only at hEval
+    have hEq := (List.cons.inj (Option.some.inj hEval)).1
+    rw [tensorValToTensorLogical_eq_of_mk hOutTy.2.1 hySh hEq]
+    exact evalNeMatmulCell_congr_mv
+      (fun _ _ => condNeNorm_congr hNormAEq (rawMatmulIn_congr_pixel rfl (fun c' r' w' => (hAPix c' r' w').symm) _ _ _))
+      (fun _ _ => condNeNorm_congr hNormBEq (rawMatmulIn_congr_pixel hRBEq (fun c' r' w' => (hBPix c' r' w').symm) _ _ _))
   clear hEval hMode hAPix hBPix haOrig hbOrig hOutTy hDimsMode
   -- Stages 1–4: generalize each stage tuple to atomic fvars to avoid exponential `if` nesting
   unfold buildCoreMatmulDagNodes; dsimp only
@@ -1209,6 +1193,9 @@ theorem buildCoreMatmulDagNodes_sound
   have hPres14 : ∀ v < nid1, cEnv4 v = cEnv1 v := fun v hv => (hPres24 v (Nat.lt_of_lt_of_le hv hNid2Ge)).trans (hPres2 v hv)
   have hPres4Base : ∀ v < nextSynthId, cEnv4 v = envBase v := fun v hv => (hPres14 v (Nat.lt_of_lt_of_le hv hNid1Ge)).trans (hPres1 v hv)
   have hOutEnv4 : cEnv4 outId = some tyVal := (hPres4Base outId (Nat.lt_of_lt_of_le hOutLt hBaseLe)).trans hOutEnv
+  clear hNid1Ge hNid2Ge hNid3Ge hCurA1Lt hCurA1Base hCurB1Lt hCurB1Base hPres1 hPres2 hPres3 hEnvA1 hEnvB1
+    hValA1 hValB1 hAEnv hBEnv hALt hBLt hrAPos hcAPos hrBPos hcBPos hBaseLe1 hBaseLe2 hBaseLe3
+    haPos hbPos hAMode hBMode
   -- Stage 5: mmNodes (single `.neMatmul` or multi-slice + `.matmulJoin`)
   let needUnpack := is4D && m != 1
   have hPosMm : 0 < heads * m ∧ 0 < 1 ∧ 0 < n := ⟨Nat.mul_pos hHPos hMPos, Nat.zero_lt_one, hNPos⟩
@@ -1243,9 +1230,10 @@ theorem buildCoreMatmulDagNodes_sound
       simp only [Bool.false_eq_true, ↓reduceIte]
       have hOutD : outDims = { c := heads * m, h := 1, w := n } := by
         cases h4 : is4D with
-        | false => simpa [h4] using hOutMode
-        | true => have hm1 : m = 1 := by simp [needUnpack, h4] at hNU; exact hNU
-                  simp only [h4, ↓reduceIte] at hOutMode; rw [hOutMode, hm1, Nat.mul_one]
+        | false => simp only [h4, Bool.false_eq_true, ↓reduceIte] at hOutMode; exact hOutMode
+        | true =>
+          have hm1 : m = 1 := bne_eq_false_iff_eq.mp (by dsimp only [needUnpack] at hNU; rwa [h4, Bool.true_and] at hNU)
+          simp only [h4, ↓reduceIte] at hOutMode; rw [hOutMode, hm1, Nat.mul_one]
       have hySh' : logicalToDims? tyVal.shape = some { c := heads * m, h := 1, w := n } := by rw [hySh, hOutD]
       refine ⟨cEnvPre, tyVal, hySh', Nat.le_refl _, Nat.lt_of_lt_of_le hOutLt hPreGe, (fun hc => False.elim hc),
         fun _ => trivial, fun _ _ => rfl, hOutPre, fun outCh r ni => ?_⟩
@@ -1253,8 +1241,9 @@ theorem buildCoreMatmulDagNodes_sound
             (r2 := ⟨r.val, hOutD ▸ r.isLt⟩) (col2 := ⟨ni.val, hOutD ▸ ni.isLt⟩) rfl rfl rfl, hTyPixel]
       cases h4 : is4D with
       | false => simp only [Bool.false_eq_true, ↓reduceIte, tMm]
-      | true => have hm1 : m = 1 := by simp [needUnpack, h4] at hNU; exact hNU
-                simp only [↓reduceIte, hm1, Nat.div_one, Nat.mod_one, Nat.lt_one_iff.mp r.isLt, tMm]
+      | true =>
+        have hm1 : m = 1 := bne_eq_false_iff_eq.mp (by dsimp only [needUnpack] at hNU; rwa [h4, Bool.true_and] at hNU)
+        simp only [↓reduceIte, hm1, Nat.div_one, Nat.mod_one, Nat.lt_one_iff.mp r.isLt, tMm]
   generalize hmmRes :
     (if m <= 16 then
       let mmId := if needUnpack then nid4 else outId; let nidNext := if needUnpack then nid4 + 1 else nid4
@@ -1273,21 +1262,23 @@ theorem buildCoreMatmulDagNodes_sound
         tensorValToTensorLogical { c := heads * m, h := 1, w := n } tvMm hshMm outCh r ni = tMm outCh r ni) ∧
       (∀ cn ∈ mmNodes, NodeOk cEnv5 nid5 synthBase aId bId outId cn) := by
     have hCurA2Lt4 : curA2 < nid4 := Nat.lt_of_lt_of_le hCurA2Lt hNid4Ge
+    have hABInOk : ∀ {nidX : Nat} (hle : nid4 ≤ nidX) (v : Nat), v ∈ [curA2, curB2] →
+        v < nidX ∧ (v < synthBase → v = aId ∨ v = bId) := fun hle v hv => by
+      rcases List.mem_cons.mp hv with rfl | hv'
+      · exact ⟨Nat.lt_of_lt_of_le hCurA2Lt4 hle, fun h => Or.inl (hCurA2Base h)⟩
+      · cases List.mem_singleton.mp hv'
+        exact ⟨Nat.lt_of_lt_of_le hCurB2Lt hle, fun h => Or.inr (hCurB2Base h)⟩
     by_cases hm16 : m ≤ 16
     · simp only [hm16, ↓reduceIte, Prod.mk.injEq] at hmmRes; rcases hmmRes with ⟨rfl, rfl, rfl⟩
       obtain ⟨cEnv5, tvMm, hshMm, hNidLe, hMmLt, hMmGe, hMmBase, hPres5, hEnvMm, hValMm⟩ := hChooseMm cEnv4 nid4 hBaseLe4 hOutEnv4
       refine ⟨cEnv5, tvMm, hshMm, hNidLe, hMmLt, hMmGe, hPres5, hEnvMm, hValMm, fun cn hcn => ?_⟩
-      simp only [List.mem_singleton] at hcn; subst hcn
-      refine ⟨⟨⟨hHPos, hMPos, by rw [Nat.zero_add]; exact Nat.le_refl m⟩, tvA2, tvB2, tvMm, hshA2, hshB2, hshMm,
+      cases List.mem_singleton.mp hcn
+      exact ⟨⟨⟨hHPos, hMPos, by rw [Nat.zero_add]; exact Nat.le_refl m⟩, tvA2, tvB2, tvMm, hshA2, hshB2, hshMm,
           (hPres5 curA2 hCurA2Lt4).trans hEnvA2_4, (hPres5 curB2 hCurB2Lt).trans hEnvB2, hEnvMm, fun outCh r ni => by
             rw [hValMm outCh r ni, hTMmEqCell outCh r ni]; apply evalNeMatmulCell_congr_mv
             · intro ki hki; simp only [hki, ↓reduceDIte, Nat.zero_add]
             · intro ki hki; simp only [hki, ↓reduceDIte]⟩,
-        hMmLt, hMmBase, fun v hv => by
-          simp only [DagAneNode.inIds, List.mem_cons, List.not_mem_nil, or_false] at hv
-          rcases hv with rfl | rfl
-          · exact ⟨Nat.lt_of_lt_of_le hCurA2Lt4 hNidLe, fun h => Or.inl (hCurA2Base h)⟩
-          · exact ⟨Nat.lt_of_lt_of_le hCurB2Lt hNidLe, fun h => Or.inr (hCurB2Base h)⟩⟩
+        hMmLt, hMmBase, hABInOk hNidLe⟩
     · simp only [hm16, ↓reduceIte] at hmmRes
       have hSlSound := buildMatmulSliceNodes_sound (curA := curA2) (curB := curB2) (heads := heads) (totalM := m)
         (k := k) (n := n) (scaleBits := scaleBits) ⟨hHPos, hMPos, hKPos, hNPos⟩ hshA2 hshB2
@@ -1301,17 +1292,14 @@ theorem buildCoreMatmulDagNodes_sound
       obtain ⟨cEnv5, tvMm, hshMm, hNidLe, hMmLt, hMmGe, hMmBase, hPres5S, hEnvMm, hValMm⟩ :=
         hChooseMm cEnvS nidS (Nat.le_trans hBaseLe4 hSlNidGe4) ((hPresS outId (Nat.lt_of_lt_of_le hOutLt hBaseLe4)).trans hOutEnv4)
       have hSlNodesOk : ∀ cn ∈ slNodes, NodeOk cEnvS nidS synthBase aId bId outId cn := fun cn hSl => by
-        have ⟨hsat, hlo, hhi, hins⟩ := hSlNodesSat cn hSl
-        refine ⟨hsat, hSlNidEq.symm ▸ hhi, fun hc => absurd hc (Nat.not_lt_of_ge (Nat.le_trans hBaseLe4 hlo)), fun v hv => by
-          rw [hins] at hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-          rcases hv with rfl | rfl
-          · exact ⟨Nat.lt_of_lt_of_le hCurA2Lt4 hSlNidGe4, fun h => Or.inl (hCurA2Base h)⟩
-          · exact ⟨Nat.lt_of_lt_of_le hCurB2Lt hSlNidGe4, fun h => Or.inr (hCurB2Base h)⟩⟩
+        rcases hSlNodesSat cn hSl with ⟨hsat, hlo, hhi, hins⟩
+        exact ⟨hsat, hSlNidEq.symm ▸ hhi, fun hc => absurd hc (Nat.not_lt_of_ge (Nat.le_trans hBaseLe4 hlo)),
+          fun v hv => hABInOk hSlNidGe4 v (hins ▸ hv)⟩
       refine ⟨cEnv5, tvMm, hshMm, Nat.le_trans hSlNidGe4 hNidLe, hMmLt, hMmGe,
         fun v hv => (hPres5S v (Nat.lt_of_lt_of_le hv hSlNidGe4)).trans (hPresS v hv), hEnvMm, hValMm, fun cn hcn => ?_⟩
       rcases List.mem_append.mp hcn with hSl | hJn
       · exact nodeOk_mono hNidLe hPres5S hSlNodesOk cn hSl
-      · simp only [List.mem_singleton] at hJn; subst hJn
+      · cases List.mem_singleton.mp hJn
         refine ⟨⟨hMPos, tvMm, hshMm, tsSl, hEnvMm,
             coreMatmulJoinInputs_of_agree hJoinInputsS (fun v hv => hPres5S v (hSlNidEq.symm ▸ (hSlIdsRange v hv).2)),
             fun outCh r ni => by
@@ -1323,7 +1311,7 @@ theorem buildCoreMatmulDagNodes_sound
           hMmLt, hMmBase, fun v hv =>
             ⟨Nat.lt_of_lt_of_le (hSlNidEq.symm ▸ (hSlIdsRange v hv).2) hNidLe,
              fun hc => absurd hc (Nat.not_lt_of_ge (Nat.le_trans hBaseLe4 (hSlIdsRange v hv).1))⟩⟩
-  clear hmmRes
+  clear hmmRes hTMmEqCell hChooseMm hOutEnv4 hEnvA2_4 hEnvB2 hValA2 hValB2 hCurA2Lt hCurA2Base hCurB2Lt hCurB2Base hBaseLe4
   obtain ⟨cEnv5, tvMm, hshMm, hNid5Ge, hMmOutLt, hMmOutGe, hPres5, hEnvMm, hValMm, hSat5⟩ := hStage5
   have hNid05 : nextSynthId ≤ nid5 := Nat.le_trans hNid04 hNid5Ge
   have hPres5_all : ∀ v < nextSynthId, cEnv5 v = envBase v := fun v hv => (hPres5 v (Nat.lt_of_lt_of_le hv hNid04)).trans (hPres4Base v hv)
@@ -1338,21 +1326,24 @@ theorem buildCoreMatmulDagNodes_sound
   · by_cases hNU : needUnpack = true
     · simp only [show (is4D && m != 1) = true from hNU, ↓reduceIte, List.mem_singleton] at h6; subst h6
       have h4 : is4D = true := (Bool.and_eq_true .. |>.mp hNU).1
-      have hOut4D : outDims = { c := heads, h := m, w := n } := by simpa [h4] using hOutMode
-      refine ⟨⟨hPosMm, by rw [hOut4D]; simp [Nat.mul_one], tvMm, tyVal, hshMm, hySh,
+      have hOut4D : outDims = { c := heads, h := m, w := n } := by
+        simp only [h4, ↓reduceIte] at hOutMode; exact hOutMode
+      refine ⟨⟨hPosMm, by rw [hOut4D]; dsimp only; rw [Nat.mul_one], tvMm, tyVal, hshMm, hySh,
           hEnvMm, (hPres5_all outId (Nat.lt_of_lt_of_le hOutLt hBaseLe)).trans hOutEnv, fun ch r col => ?_⟩,
-        by dsimp only [DagAneNode.outId]; exact Nat.lt_of_lt_of_le hOutLt (Nat.le_trans hBaseLe hNid05), fun _ => rfl,
-        fun v hv => by simp only [DagAneNode.inIds, List.mem_singleton] at hv; subst hv
-                       exact ⟨hMmOutLt, fun hc => absurd hc (Nat.not_lt_of_ge (hMmOutGe hNU))⟩⟩
+        Nat.lt_of_lt_of_le hOutLt (Nat.le_trans hBaseLe hNid05), fun _ => rfl,
+        fun v hv => by cases List.mem_singleton.mp hv; exact ⟨hMmOutLt, fun hc => absurd hc (Nat.not_lt_of_ge (hMmOutGe hNU))⟩⟩
       simp only [Bool.false_eq_true, ↓reduceIte]; rw [hTyPixel ch r col, hValMm]
       have hOutH : outDims.h = m := congrArg TensorDims.h hOut4D
       have hOutW : outDims.w = n := congrArg TensorDims.w hOut4D
       have hrLtM : r.val < m := hOutH ▸ r.isLt; have hcolLtN : col.val < n := hOutW ▸ col.isLt
-      have hDivN : ((ch.val * outDims.h + r.val) * outDims.w + col.val) / (1 * n) = ch.val * m + r.val := by
-        simpa [hOutH, hOutW, Nat.one_mul] using mul_add_div (a := ch.val * m + r.val) hcolLtN
-      have hModN : ((ch.val * outDims.h + r.val) * outDims.w + col.val) % (1 * n) = col.val := by
-        simpa [hOutH, hOutW, Nat.one_mul] using mul_add_mod (a := ch.val * m + r.val) hcolLtN
-      simp only [h4, ↓reduceIte, hDivN, hModN, mul_add_div hrLtM, mul_add_mod hrLtM, Nat.mod_eq_of_lt hcolLtN, tMm]
+      have hDivMod : ((ch.val * outDims.h + r.val) * outDims.w + col.val) / (1 * n) = ch.val * m + r.val ∧
+          ((ch.val * outDims.h + r.val) * outDims.w + col.val) % (1 * n) = col.val := by
+        have hEq : (ch.val * outDims.h + r.val) * outDims.w + col.val = (ch.val * m + r.val) * n + col.val :=
+          (congrArg (fun x => (ch.val * x + r.val) * outDims.w + col.val) hOutH).trans
+            (congrArg (fun x => (ch.val * m + r.val) * x + col.val) hOutW)
+        rw [hEq, Nat.one_mul]; exact ⟨mul_add_div (a := ch.val * m + r.val) hcolLtN, mul_add_mod (a := ch.val * m + r.val) hcolLtN⟩
+      simp only [h4, ↓reduceIte, hDivMod.1, hDivMod.2, mul_add_div hrLtM, mul_add_mod hrLtM, Nat.mod_eq_of_lt hcolLtN,
+        tMm, readA, readB, rA, rB, rawA, rawB]
     · rw [ite_eq_right (fun hp => absurd hp hNU)] at h6; cases h6
 
 end Vane.Proofs
