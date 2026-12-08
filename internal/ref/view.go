@@ -188,15 +188,14 @@ func Reshape(x Tensor, outShape [4]int) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
 	}
-	want := 1
 	for ax, d := range outShape {
 		if d <= 0 {
 			return Tensor{}, fmt.Errorf("reshape: outShape[%d]=%d must be >= 1", ax, d)
 		}
-		if d > math.MaxInt/want {
-			return Tensor{}, fmt.Errorf("reshape: outShape %v element count overflows int", outShape)
-		}
-		want *= d
+	}
+	want, ok := checkedShapeElems(outShape[0], outShape[1], outShape[2], outShape[3])
+	if !ok {
+		return Tensor{}, fmt.Errorf("reshape: outShape %v element count overflows int", outShape)
 	}
 	if want != len(x.Data) {
 		return Tensor{}, fmt.Errorf("reshape: element count mismatch (%d != %d)", want, len(x.Data))
@@ -239,9 +238,6 @@ func DepthToSpace(x Tensor, blocksize int, mode string) (Tensor, error) {
 	outC := x.C / b2
 	outH := x.H * blocksize
 	outW := x.W * blocksize
-	if outC > math.MaxInt/x.N || outH > math.MaxInt/(x.N*outC) || outW > math.MaxInt/(x.N*outC*outH) {
-		return Tensor{}, fmt.Errorf("depth_to_space: output tensor shape (%d,%d,%d,%d) overflows int", x.N, outC, outH, outW)
-	}
 	out, err := NewTensor(x.N, outC, outH, outW)
 	if err != nil {
 		return Tensor{}, err
@@ -299,9 +295,6 @@ func SpaceToDepth(x Tensor, blocksize int) (Tensor, error) {
 	outC := x.C * b2
 	outH := x.H / blocksize
 	outW := x.W / blocksize
-	if outC > math.MaxInt/x.N || outH > math.MaxInt/(x.N*outC) || outW > math.MaxInt/(x.N*outC*outH) {
-		return Tensor{}, fmt.Errorf("space_to_depth: output tensor shape (%d,%d,%d,%d) overflows int", x.N, outC, outH, outW)
-	}
 	out, err := NewTensor(x.N, outC, outH, outW)
 	if err != nil {
 		return Tensor{}, err
@@ -331,17 +324,6 @@ func SpaceToDepth(x Tensor, blocksize int) (Tensor, error) {
 	return out, nil
 }
 
-func checkedShapeElems(n, c, h, w int) (int, bool) {
-	elems, ok := mulInt(n, c)
-	if ok {
-		elems, ok = mulInt(elems, h)
-	}
-	if ok {
-		elems, ok = mulInt(elems, w)
-	}
-	return elems, ok
-}
-
 func padReflectBound(dim int) (int, bool) {
 	return mulInt(2, dim-1)
 }
@@ -353,9 +335,6 @@ func padReflectBound(dim int) (int, bool) {
 func Pad2d(x Tensor, pT, pL, pB, pR int, mode string, constVal float64) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
-	}
-	if inElems, ok := checkedShapeElems(x.N, x.C, x.H, x.W); !ok || len(x.Data) != inElems {
-		return Tensor{}, fmt.Errorf("pad2d: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
 	}
 	if pT < 0 || pL < 0 || pB < 0 || pR < 0 {
 		return Tensor{}, fmt.Errorf("pad2d: pads must be >= 0, got [%d,%d,%d,%d]", pT, pL, pB, pR)
@@ -412,9 +391,6 @@ func Pad2d(x Tensor, pT, pL, pB, pR int, mode string, constVal float64) (Tensor,
 	}
 	if !ok {
 		return Tensor{}, fmt.Errorf("pad2d: output width overflows int for W=%d, pL=%d, pR=%d", x.W, pL, pR)
-	}
-	if _, ok := checkedShapeElems(x.N, x.C, outH, outW); !ok {
-		return Tensor{}, fmt.Errorf("pad2d: output tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, outH, outW)
 	}
 
 	out, err := NewTensor(x.N, x.C, outH, outW)
@@ -510,9 +486,6 @@ func ResizeNearest(x Tensor, outH, outW int, coordMode, nearestMode string) (Ten
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
 	}
-	if inElems, ok := checkedShapeElems(x.N, x.C, x.H, x.W); !ok || len(x.Data) != inElems {
-		return Tensor{}, fmt.Errorf("resize_nearest: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
-	}
 	if outH <= 0 || outW <= 0 {
 		return Tensor{}, fmt.Errorf("resize_nearest: output spatial dims (%d,%d) must be > 0", outH, outW)
 	}
@@ -534,9 +507,6 @@ func ResizeNearest(x Tensor, outH, outW int, coordMode, nearestMode string) (Ten
 		(cm == "asymmetric" && nm == "floor")
 	if !exactFloorDup {
 		return Tensor{}, fmt.Errorf("resize_nearest: unsupported coord_mode=%q with nearest_mode=%q", coordMode, nearestMode)
-	}
-	if _, ok := checkedShapeElems(x.N, x.C, outH, outW); !ok {
-		return Tensor{}, fmt.Errorf("resize_nearest: output tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, outH, outW)
 	}
 
 	out, err := NewTensor(x.N, x.C, outH, outW)
@@ -615,9 +585,6 @@ func ResizeLinear(x Tensor, outH, outW int, coordMode string) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
 	}
-	if inElems, ok := checkedShapeElems(x.N, x.C, x.H, x.W); !ok || len(x.Data) != inElems {
-		return Tensor{}, fmt.Errorf("resize_linear: input tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, x.H, x.W)
-	}
 	if outH <= 0 || outW <= 0 {
 		return Tensor{}, fmt.Errorf("resize_linear: output spatial dims (%d,%d) must be > 0", outH, outW)
 	}
@@ -628,9 +595,6 @@ func ResizeLinear(x Tensor, outH, outW int, coordMode string) (Tensor, error) {
 	}
 	if cm != "half_pixel" && cm != "pytorch_half_pixel" && cm != "asymmetric" {
 		return Tensor{}, fmt.Errorf("resize_linear: unsupported coord_mode %q", coordMode)
-	}
-	if _, ok := checkedShapeElems(x.N, x.C, outH, outW); !ok {
-		return Tensor{}, fmt.Errorf("resize_linear: output tensor shape (%d,%d,%d,%d) overflows int", x.N, x.C, outH, outW)
 	}
 
 	out, err := NewTensor(x.N, x.C, outH, outW)

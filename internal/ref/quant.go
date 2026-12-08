@@ -367,13 +367,38 @@ func QuantizePalette(weights []float64, bits int) (QuantWeights, error) {
 	}, nil
 }
 
+func effectiveQuantScales(norm string, scales []float32, cout int) ([]float64, error) {
+	if len(scales) != 1 && len(scales) != cout {
+		return nil, fmt.Errorf("%s scales length %d must be 1 or cout=%d", norm, len(scales), cout)
+	}
+	for i, s := range scales {
+		if math.IsNaN(float64(s)) || math.IsInf(float64(s), 0) || s <= 0 {
+			return nil, fmt.Errorf("%s scale[%d] = %v must be finite positive", norm, i, s)
+		}
+	}
+	pexp := ComputePexp(scales)
+	effScales := make([]float64, cout)
+	for o := 0; o < cout; o++ {
+		rawS := float64(scales[0])
+		if len(scales) > 1 {
+			rawS = float64(scales[o])
+		}
+		h := f16CanonZero(math.Ldexp(rawS, pexp))
+		if !fp16.IsFinite(h) || h == 0 || (h&0x8000) != 0 {
+			return nil, fmt.Errorf("%s scale[%d]=%g with pexp=%d fails finite positive fp16 encoding (0x%04x)", norm, o, rawS, pexp, h)
+		}
+		effScales[o] = math.Ldexp(fp16.ToFloat64(h), -pexp)
+	}
+	return effScales, nil
+}
+
 // DequantizeWeights produces hardware-accurate float64 and fp16 dequantized weights,
 // accounting for pexp + fp16 scale rounding and exact int4/uint4/palette decoding.
 func DequantizeWeights(qw QuantWeights, cout, inner int) ([]float64, []uint16, error) {
 	if cout <= 0 || inner <= 0 {
 		return nil, nil, fmt.Errorf("invalid dims (cout=%d, inner=%d)", cout, inner)
 	}
-	norm, bits, isInt, isUnsigned, err := ParseQuantFormat(qw.Format)
+	norm, bits, isInt, _, err := ParseQuantFormat(qw.Format)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -414,33 +439,12 @@ func DequantizeWeights(qw QuantWeights, cout, inner int) ([]float64, []uint16, e
 	if len(qw.Palette) != 0 {
 		return nil, nil, fmt.Errorf("%s must not specify palette", norm)
 	}
-	if len(qw.Scales) != 1 && len(qw.Scales) != cout {
-		return nil, nil, fmt.Errorf("%s scales length %d must be 1 or cout=%d", norm, len(qw.Scales), cout)
-	}
-	for i, s := range qw.Scales {
-		if math.IsNaN(float64(s)) || math.IsInf(float64(s), 0) || s <= 0 {
-			return nil, nil, fmt.Errorf("%s scale[%d] = %v must be finite positive", norm, i, s)
-		}
-	}
 	if len(qw.ZeroPoints) != 0 && len(qw.ZeroPoints) != cout {
 		return nil, nil, fmt.Errorf("%s zero_points length %d != cout=%d", norm, len(qw.ZeroPoints), cout)
 	}
-
-	pexp := ComputePexp(qw.Scales)
-	effScales := make([]float64, cout)
-	for o := 0; o < cout; o++ {
-		rawS := float64(qw.Scales[0])
-		if len(qw.Scales) > 1 {
-			rawS = float64(qw.Scales[o])
-		}
-		h := fp16.FromFloat64(math.Ldexp(rawS, pexp))
-		if h == fp16.NegZero {
-			h = fp16.PosZero
-		}
-		if !fp16.IsFinite(h) || h == 0 || (h&0x8000) != 0 {
-			return nil, nil, fmt.Errorf("%s scale[%d]=%g with pexp=%d fails finite positive fp16 encoding (0x%04x)", norm, o, rawS, pexp, h)
-		}
-		effScales[o] = math.Ldexp(fp16.ToFloat64(h), -pexp)
+	effScales, err := effectiveQuantScales(norm, qw.Scales, cout)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	for o := 0; o < cout; o++ {
@@ -491,7 +495,6 @@ func DequantizeWeights(qw QuantWeights, cout, inner int) ([]float64, []uint16, e
 				}
 				q = float64(c)
 			}
-			_ = isUnsigned
 			wEff := sEff * (q - zp)
 			outF64[rowOff+j] = wEff
 			outF16[rowOff+j] = fp16.FromFloat64(wEff)
@@ -509,29 +512,20 @@ func effectiveQuantBiases(qw QuantWeights, cout int, bias []uint16) ([]float64, 
 	if len(bias) != cout {
 		return nil, fmt.Errorf("bias length %d != cout=%d", len(bias), cout)
 	}
-	_, _, isInt, _, err := ParseQuantFormat(qw.Format)
+	norm, _, isInt, _, err := ParseQuantFormat(qw.Format)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]float64, cout)
 	if !isInt {
-		for o, h := range bias {
-			out[o] = fp16.ToFloat64(h)
-		}
-		return out, nil
+		return fp16SliceToF64(bias), nil
 	}
 
-	pexp := ComputePexp(qw.Scales)
-	effScales := make([]float64, cout)
-	for o := 0; o < cout; o++ {
-		rawS := float64(qw.Scales[0])
-		if len(qw.Scales) > 1 {
-			rawS = float64(qw.Scales[o])
-		}
-		h := fp16.FromFloat64(math.Ldexp(rawS, pexp))
-		effScales[o] = math.Ldexp(fp16.ToFloat64(h), -pexp)
+	effScales, err := effectiveQuantScales(norm, qw.Scales, cout)
+	if err != nil {
+		return nil, err
 	}
 	bShift := ComputeBiasShift(effScales, bias)
+	out := make([]float64, cout)
 	for o, bh := range bias {
 		folded := fp16.FromFloat64(math.Ldexp(fp16.ToFloat64(bh)/effScales[o], -bShift))
 		if !fp16.IsFinite(folded) {
@@ -555,40 +549,7 @@ func EvalConv1x1Quant(x Tensor, qw QuantWeights, cout int, bias []uint16, relu b
 	if err != nil {
 		return Tensor{}, err
 	}
-
-	out, err := NewTensor(x.N, cout, x.H, x.W)
-	if err != nil {
-		return Tensor{}, err
-	}
-	hw := x.H * x.W
-	xf := make([]float64, len(x.Data))
-	for i, h := range x.Data {
-		xf[i] = fp16.ToFloat64(h)
-	}
-
-	for n := 0; n < x.N; n++ {
-		xBaseN := n * x.C * hw
-		yBaseN := n * cout * hw
-		for o := 0; o < cout; o++ {
-			wRow := wf[o*x.C : (o+1)*x.C]
-			bVal := 0.0
-			if bf != nil {
-				bVal = bf[o]
-			}
-			yBaseO := yBaseN + o*hw
-			for p := 0; p < hw; p++ {
-				acc := bVal
-				for c := 0; c < x.C; c++ {
-					acc += xf[xBaseN+c*hw+p] * wRow[c]
-				}
-				if relu && acc < 0 {
-					acc = 0
-				}
-				out.Data[yBaseO+p] = fp16.FromFloat64(acc)
-			}
-		}
-	}
-	return out, nil
+	return conv1x1F64Core(x, wf, cout, bf, reluPost(relu))
 }
 
 // EvalLinearQuant evaluates a quantized linear layer [1, K, B, M] -> [1, N, B, M].
@@ -612,67 +573,15 @@ func EvalConv3x3Quant(x Tensor, qw QuantWeights, cout int, bias []uint16, stride
 	if err != nil {
 		return Tensor{}, err
 	}
-
-	var outH, outW, pt, pl int
-	switch strings.ToLower(pad) {
-	case "", "same":
-		outH = (x.H + stride - 1) / stride
-		outW = (x.W + stride - 1) / stride
-		pt = ((outH-1)*stride + 3 - x.H) / 2
-		pl = ((outW-1)*stride + 3 - x.W) / 2
-	case "valid":
-		if x.H < 3 || x.W < 3 {
-			return Tensor{}, fmt.Errorf("valid 3x3 requires H >= 3 and W >= 3, got (%d, %d)", x.H, x.W)
-		}
-		outH = (x.H-3)/stride + 1
-		outW = (x.W-3)/stride + 1
-	default:
-		return Tensor{}, fmt.Errorf("unsupported conv3x3 pad %q", pad)
+	padNorm := strings.ToLower(pad)
+	if padNorm == "" {
+		padNorm = "same"
 	}
-
-	out, err := NewTensor(x.N, cout, outH, outW)
+	outH, outW, pt, pl, err := Conv3x3Geometry(x.H, x.W, stride, padNorm)
 	if err != nil {
 		return Tensor{}, err
 	}
-	xf := make([]float64, len(x.Data))
-	for i, h := range x.Data {
-		xf[i] = fp16.ToFloat64(h)
-	}
-
-	for n := 0; n < x.N; n++ {
-		for o := 0; o < cout; o++ {
-			bVal := 0.0
-			if bf != nil {
-				bVal = bf[o]
-			}
-			for oy := 0; oy < outH; oy++ {
-				for ox := 0; ox < outW; ox++ {
-					acc := bVal
-					for c := 0; c < x.C; c++ {
-						wBase := (o*x.C + c) * 9
-						for ky := 0; ky < 3; ky++ {
-							iy := oy*stride + ky - pt
-							if iy < 0 || iy >= x.H {
-								continue
-							}
-							for kx := 0; kx < 3; kx++ {
-								ix := ox*stride + kx - pl
-								if ix < 0 || ix >= x.W {
-									continue
-								}
-								acc += xf[x.Index(n, c, iy, ix)] * wf[wBase+ky*3+kx]
-							}
-						}
-					}
-					if relu && acc < 0 {
-						acc = 0
-					}
-					out.Data[out.Index(n, o, oy, ox)] = fp16.FromFloat64(acc)
-				}
-			}
-		}
-	}
-	return out, nil
+	return conv3x3F64Core(x, wf, cout, bf, stride, stride, pt, pl, outH, outW, 1, reluPost(relu))
 }
 
 // EncodeFloat32LE encodes float32 values into raw little-endian bytes for Vane CLI/graph `--scales`.
@@ -686,9 +595,5 @@ func EncodeFloat32LE(vals []float32) []byte {
 
 // EncodeUint16LE encodes uint16 fp16 values into raw little-endian bytes for Vane CLI/graph `--palette` / `--bias`.
 func EncodeUint16LE(vals []uint16) []byte {
-	buf := make([]byte, 2*len(vals))
-	for i, v := range vals {
-		binary.LittleEndian.PutUint16(buf[2*i:], v)
-	}
-	return buf
+	return fp16.EncodeLE(vals)
 }
