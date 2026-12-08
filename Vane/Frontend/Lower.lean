@@ -3,6 +3,7 @@ module
 public import Vane.Frontend.Onnx
 import Vane.Frontend.VerifiedOp
 import Vane.Frontend.VerifiedOpWave3
+import Vane.Frontend.VerifiedOpWave4
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 public import Vane.Frontend.SafeTensors
@@ -29,6 +30,7 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
+open Vane.Frontend.VerifiedOpWave4
 open Vane.IR
 open Vane.Ane
 open Vane.Machine
@@ -2010,125 +2012,6 @@ private def evalConstCast (c : RawConst) (outName : String) (toType : Nat) (ctx 
   else
     throw s!"{ctx}: unsupported Cast target data_type {toType}"
 
-/-- Lower `ArgMax` / `ArgMin` (`keepdims=1`, `axisDim ∈ 1..2048`, `select_last_index ∈ {0, 1}`)
-    to verified existing CoreOps (`reduce`, `sub`, `sign`, `abs`, `scalarRSub`, `const`, `mul`,
-    `scalarMul`, `add`, and W-preserving `[0,2,1,3]` C↔H transpose when reducing H with `W > 1`). -/
-private def emitArgExtremumIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (axis : Nat) (isMax selectLast allowViewOps : Bool)
-    (lbl ctx : String)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
-  let sh := xTy0.shape
-  let rank := sh.size
-  if rank != 4 && rank != 3 && rank != 2 then
-    throw s!"{ctx}: requires 4D, 3D, or 2D input, got rank {rank} ({sh.toList})"
-  if (rank == 4 || rank == 2) && sh[0]! != 1 then
-    throw s!"{ctx}: batch dimension N={sh[0]!} != 1"
-  let axisDim := sh[axis]!
-  if axisDim == 0 || axisDim > 2048 then
-    throw s!"{ctx}: axis {axis} dimension {axisDim} must be in 1..2048 (exact FP16 integer limit)"
-  if rank == 3 && axis != 2 && axisDim > 1 then
-    throw s!"{ctx}: 3D ArgMax/ArgMin axis {axis} not supported (expected last axis 2/-1)"
-  let mut nodes := nodes0
-  let mut tyOf := tyOf0
-  let mut nextId := nextId0
-  -- D == 1 (including axis == 0 with N == 1): exact constant 0.0
-  if axisDim == 1 then
-    let outVid := nextId; nextId := nextId + 1
-    let outTy : TensorType := { shape := sh, dtype := .fp16 }
-    nodes := nodes.push {
-      name := lbl
-      op := .core (.elemUnary (.linearAct f16PosZero f16PosZero))
-      inputs := #[xVid0]
-      outputs := #[(outVid, outTy)]
-    }
-    tyOf := tyOf.push (outVid, outTy)
-    return (outVid, nodes, tyOf, nextId)
-  -- For 4D axis == 2 (H) with W > 1, transpose C <-> H ([0,2,1,3]) so reduction runs natively on C!
-  let needSwapCH := rank == 4 && axis == 2 && sh[3]! > 1
-  if needSwapCH && !allowViewOps then
-    throw s!"{ctx}: ArgMax/ArgMin along H (axis=2) with W={sh[3]!} > 1 requires --allow-view-ops=true"
-  let (workVid, workShape, workAxis) ←
-    if needSwapCH then
-      let swShape : Array Nat := #[sh[0]!, sh[2]!, sh[1]!, sh[3]!]
-      let swTy : TensorType := { shape := swShape, dtype := .fp16 }
-      let tv := nextId; nextId := nextId + 1
-      nodes := nodes.push {
-        name := s!"{lbl}_tr_in"
-        op := .core (.transpose #[0, 2, 1, 3])
-        inputs := #[xVid0]
-        outputs := #[(tv, swTy)]
-      }
-      tyOf := tyOf.push (tv, swTy)
-      pure (tv, swShape, 1)
-    else
-      pure (xVid0, sh, axis)
-  let workTy : TensorType := { shape := workShape, dtype := .fp16 }
-  let redShape := workShape.set! workAxis 1
-  let redTy : TensorType := { shape := redShape, dtype := .fp16 }
-  -- 1. Reduce extremum along workAxis
-  let extVid := nextId; nextId := nextId + 1
-  nodes := nodes.push {
-    name := s!"{lbl}_ext"
-    op := .core (.reduce (if isMax then .max else .min) #[workAxis] true 0)
-    inputs := #[workVid]
-    outputs := #[(extVid, redTy)]
-  }
-  tyOf := tyOf.push (extVid, redTy)
-  -- 2. Tie mask: neq = abs(sign(work - ext)) ∈ {0, 1}, mask = 1 - neq ∈ {1, 0}
-  let diffVid := nextId; let sgnVid := nextId + 1; let neqVid := nextId + 2; let maskVid := nextId + 3
-  nextId := nextId + 4
-  nodes := nodes
-    |>.push { name := s!"{lbl}_diff", op := .core (.elemBinary .sub), inputs := #[workVid, extVid], outputs := #[(diffVid, workTy)] }
-    |>.push { name := s!"{lbl}_sgn", op := .core (.lut (.lut .sign)), inputs := #[diffVid], outputs := #[(sgnVid, workTy)] }
-    |>.push { name := s!"{lbl}_neq", op := .core (.elemUnary .abs), inputs := #[sgnVid], outputs := #[(neqVid, workTy)] }
-    |>.push { name := s!"{lbl}_mask", op := .core (.elemUnary (.scalarRSub f16PosOne)), inputs := #[neqVid], outputs := #[(maskVid, workTy)] }
-  tyOf := tyOf.push (diffVid, workTy) |>.push (sgnVid, workTy) |>.push (neqVid, workTy) |>.push (maskVid, workTy)
-  -- 3. Index ramp constant along workAxis: [0.0, 1.0, ..., (D-1).0]
-  let idxShape := (Array.replicate rank 1).set! workAxis axisDim
-  let idxVals := Array.ofFn (n := axisDim) fun i => Float.ofNat i.val
-  let idxVid := nextId; nextId := nextId + 1
-  let idxTy : TensorType := { shape := idxShape, dtype := .f32 }
-  nodes := nodes.push {
-    name := s!"{lbl}_idx"
-    op := .core (.const (.f32 idxVals))
-    inputs := #[]
-    outputs := #[(idxVid, idxTy)]
-  }
-  tyOf := tyOf.push (idxVid, idxTy)
-  -- 4. Weighted index + sentinel:
-  --    select_last_index == 0 -> cand = mask * idx + neq * D     -> reduceMin
-  --    select_last_index == 1 -> cand = mask * idx + neq * (-1)  -> reduceMax
-  let sentinelBits : UInt16 :=
-    if selectLast then f16NegOne else floatToF16CanonicalZero (Float.ofNat axisDim)
-  let selVid := nextId; let penVid := nextId + 1; let candVid := nextId + 2; let resVid := nextId + 3
-  nextId := nextId + 4
-  let needsPostTr := needSwapCH && sh[1]! > 1
-  nodes := nodes
-    |>.push { name := s!"{lbl}_sel", op := .core (.elemBinary .mul), inputs := #[maskVid, idxVid], outputs := #[(selVid, workTy)] }
-    |>.push { name := s!"{lbl}_pen", op := .core (.elemUnary (.scalarMul sentinelBits)), inputs := #[neqVid], outputs := #[(penVid, workTy)] }
-    |>.push { name := s!"{lbl}_cand", op := .core (.elemBinary .add), inputs := #[selVid, penVid], outputs := #[(candVid, workTy)] }
-    |>.push {
-      name := if needsPostTr then s!"{lbl}_red" else lbl
-      op := .core (.reduce (if selectLast then .max else .min) #[workAxis] true 0)
-      inputs := #[candVid]
-      outputs := #[(resVid, redTy)]
-    }
-  tyOf := tyOf.push (selVid, workTy) |>.push (penVid, workTy) |>.push (candVid, workTy) |>.push (resVid, redTy)
-  if needsPostTr then
-    let outVid := nextId; nextId := nextId + 1
-    let outTy : TensorType := { shape := sh.set! axis 1, dtype := .fp16 }
-    nodes := nodes.push {
-      name := lbl
-      op := .core (.transpose #[0, 2, 1, 3])
-      inputs := #[resVid]
-      outputs := #[(outVid, outTy)]
-    }
-    tyOf := tyOf.push (outVid, outTy)
-    pure (outVid, nodes, tyOf, nextId)
-  else
-    pure (resVid, nodes, tyOf, nextId)
-
 /-- Mutable decoding state threaded into Phase D helper decoders to keep `decodeOnnxToHighGraph` compact. -/
 private structure PhaseDDecodeState where
   consts : Array (String × RawConst)
@@ -2155,59 +2038,6 @@ private def PhaseDDecodeState.lookupRuntime (st : PhaseDDecodeState) (nm ctx : S
   let some (_, ty) := st.tyOf.find? (fun p => p.1 == vid)
     | throw s!"{ctx}: internal error: missing type for SSA value %{vid}"
   pure (vid, ty)
-
-private def decodeArgExtremumNodeIR
-    (nd : OnnxNode) (inps : Array String) (out0 lbl ctx : String) (allowViewOps : Bool)
-    (st0 : PhaseDDecodeState) : Except String PhaseDDecodeState := do
-  if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
-  let keepDimsInt := nd.attrInt "keepdims" 1
-  if keepDimsInt == 0 then
-    throw s!"{ctx}: keepdims=0 is not supported (Vane {nd.opType} preserves tensor rank with keepdims=1)"
-  if keepDimsInt != 1 then
-    throw s!"{ctx}: invalid keepdims={keepDimsInt} (expected 0 or 1)"
-  let selLastInt := nd.attrInt "select_last_index" 0
-  if selLastInt != 0 && selLastInt != 1 then
-    throw s!"{ctx}: invalid select_last_index={selLastInt} (expected 0 or 1)"
-  let selectLast := selLastInt == 1
-  let isMax := nd.opType == "ArgMax"
-  let ax0 := nd.attrInt "axis" 0
-  match lookupAssoc st0.consts inps[0]! with
-  | some cs =>
-    let st := st0.trackSf inps[0]! cs
-    let rank := cs.dims.size
-    if rank == 0 then
-      throw s!"{ctx}: {nd.opType} requires rank >= 1 input, got scalar"
-    let axInt := if ax0 < 0 then ax0 + (rank : Int) else ax0
-    if axInt < 0 || axInt >= (rank : Int) then
-      throw s!"{ctx}: {nd.opType} axis {ax0} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
-    let (outShape, outInts) ← match ← cs.exactInt64s? with
-      | some ints =>
-        let better (v best : Int) : Bool :=
-          if isMax then (if selectLast then v >= best else v > best)
-          else (if selectLast then v <= best else v < best)
-        evalConstArgExtremum ints cs.dims axInt.toNat better ctx
-      | none =>
-        let vals ← cs.numericFloat64s
-        let better (v best : Float) : Bool :=
-          if isMax then (if selectLast then v >= best else v > best)
-          else (if selectLast then v <= best else v < best)
-        evalConstArgExtremum vals cs.dims axInt.toNat better ctx
-    pure { st with
-      consts := setAssoc st.consts out0 { name := out0, dims := outShape, payload := .inlineI64 outInts }
-      elidedCount := st.elidedCount + 1
-    }
-  | none =>
-    let (xVid, xTy) ← st0.lookupRuntime inps[0]! ctx
-    let rank := xTy.shape.size
-    let axInt := if ax0 < 0 then ax0 + (rank : Int) else ax0
-    if axInt < 0 || axInt >= (rank : Int) then
-      throw s!"{ctx}: {nd.opType} axis {ax0} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
-    let (outVid, nds', tm', nid') ←
-      emitArgExtremumIR xVid xTy axInt.toNat isMax selectLast allowViewOps lbl ctx st0.nodes st0.tyOf st0.nextId
-    pure { st0 with
-      nodes := nds', tyOf := tm', nextId := nid'
-      valOf := setAssoc st0.valOf out0 outVid
-    }
 
 -- ============================================================================
 -- Phase E Helpers: InstanceNorm, GroupNorm, LogSoftmax, Activations, Gather
@@ -2456,85 +2286,6 @@ private def decodeGroupNormNodeIR
     }
     let (outVid, st4) ← emitChannelAffineIR normCVid c h w inps[1]! inps[2]! lbl ctx st3
     pure { st4 with valOf := setAssoc st4.valOf out0 outVid }
-
-private def decodeLogSoftmaxNodeIR
-    (nd : OnnxNode) (inps : Array String) (out0 lbl ctx : String)
-    (legacySoftmax allowViewOps : Bool) (st0 : PhaseDDecodeState) : Except String PhaseDDecodeState := do
-  if inps.size != 1 then throw s!"{ctx}: LogSoftmax expects 1 input, got {inps.size}"
-  let (xVid0, xTy0) ← st0.lookupRuntime inps[0]! ctx
-  let rank := xTy0.shape.size
-  let axis := if legacySoftmax then nd.attrInt "axis" 1 else nd.attrInt "axis" (-1)
-  let axInt := if axis < 0 then axis + (rank : Int) else axis
-  if axInt < 0 || axInt >= (rank : Int) then
-    throw s!"{ctx}: LogSoftmax axis {axis} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
-  let axNat := axInt.toNat
-  -- Non-legacy single-axis LogSoftmax on a size-1 axis (including batch axis 0 with N=1): exact 0.0
-  if !legacySoftmax && xTy0.shape[axNat]! == 1 then
-    let outVid := st0.nextId
-    let outTy : TensorType := { shape := xTy0.shape, dtype := .fp16 }
-    return { st0 with
-      nodes := st0.nodes.push {
-        name := lbl, op := .core (.elemUnary (.linearAct f16PosZero f16PosZero)),
-        inputs := #[xVid0], outputs := #[(outVid, outTy)]
-      }
-      tyOf := st0.tyOf.push (outVid, outTy)
-      nextId := outVid + 1
-      valOf := setAssoc st0.valOf out0 outVid
-    }
-  let redAxes ← resolveSoftmaxRedAxes rank axis legacySoftmax ctx
-  let needSwapCH := rank == 4 && redAxes == #[2] && xTy0.shape[3]! > 1
-  if needSwapCH && !allowViewOps then
-    throw s!"{ctx}: LogSoftmax along H (axis=2) with W={xTy0.shape[3]!} > 1 requires --allow-view-ops=true"
-  let mut st := st0
-  let (workVid, workTy, workRedAxes) ←
-    if needSwapCH then
-      let swShape : Array Nat := #[xTy0.shape[0]!, xTy0.shape[2]!, xTy0.shape[1]!, xTy0.shape[3]!]
-      let swTy : TensorType := { shape := swShape, dtype := .fp16 }
-      let tv := st.nextId
-      st := { st with
-        nodes := st.nodes.push {
-          name := s!"{lbl}_tr_in", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[xVid0], outputs := #[(tv, swTy)]
-        }
-        tyOf := st.tyOf.push (tv, swTy)
-        nextId := tv + 1
-      }
-      pure (tv, swTy, #[1])
-    else
-      pure (xVid0, xTy0, redAxes)
-  let redShape := softmaxRedShape workTy.shape workRedAxes
-  let redTy : TensorType := { shape := redShape, dtype := .fp16 }
-  let mVid := st.nextId; let shVid := st.nextId + 1; let eVid := st.nextId + 2
-  let sVid := st.nextId + 3; let lsVid := st.nextId + 4; let outWorkVid := st.nextId + 5
-  st := { st with
-    nodes := st.nodes
-      |>.push { name := s!"{lbl}_max", op := .core (.reduce .max workRedAxes true 0), inputs := #[workVid], outputs := #[(mVid, redTy)] }
-      |>.push { name := s!"{lbl}_shift", op := .core (.elemBinary .sub), inputs := #[workVid, mVid], outputs := #[(shVid, workTy)] }
-      |>.push { name := s!"{lbl}_exp", op := .core (.lut (.lut .exp)), inputs := #[shVid], outputs := #[(eVid, workTy)] }
-      |>.push { name := s!"{lbl}_sum", op := .core (.reduce .sum workRedAxes true 0), inputs := #[eVid], outputs := #[(sVid, redTy)] }
-      |>.push { name := s!"{lbl}_log", op := .core (.elemUnary .log), inputs := #[sVid], outputs := #[(lsVid, redTy)] }
-      |>.push {
-        name := if needSwapCH then s!"{lbl}_sub" else lbl
-        op := .core (.elemBinary .sub), inputs := #[shVid, lsVid], outputs := #[(outWorkVid, workTy)]
-      }
-    tyOf := st.tyOf
-      |>.push (mVid, redTy) |>.push (shVid, workTy) |>.push (eVid, workTy)
-      |>.push (sVid, redTy) |>.push (lsVid, redTy) |>.push (outWorkVid, workTy)
-    nextId := st.nextId + 6
-  }
-  let finalVid ←
-    if needSwapCH then
-      let fv := st.nextId
-      st := { st with
-        nodes := st.nodes.push {
-          name := lbl, op := .core (.transpose #[0, 2, 1, 3]), inputs := #[outWorkVid], outputs := #[(fv, xTy0)]
-        }
-        tyOf := st.tyOf.push (fv, xTy0)
-        nextId := fv + 1
-      }
-      pure fv
-    else
-      pure outWorkVid
-  pure { st with valOf := setAssoc st.valOf out0 finalVid }
 
 /-- Coalesce an array of normalized non-negative indices into maximal contiguous `(start, len)` runs
     (e.g. `#[1, 2, 3, 0, 1]` -> `#[(1, 3), (0, 2)]`). -/
@@ -4274,6 +4025,114 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               tyOf := tyOf.push (stepVid, outTy)
             nextId := baseId + steps.size
             valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+      else if (parseReduceOp? nd.opType).isSome then
+        if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
+        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let optAxesInput? ← match nd.attrInts? "axes" with
+          | some _ => pure none
+          | none =>
+            if inps.size >= 2 && !inps[1]!.isEmpty then
+              let some ac := lookupAssoc consts inps[1]!
+                | throw s!"{ctx}: axes input '{inps[1]!}' must be a constant int64 tensor"
+              pure (some (← ac.int64s))
+            else pure none
+        let some plan ← (lowerVerifiedReduceOp? nd.opType nd.attributes optAxesInput? xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified reduce op returned none"
+        match plan with
+        | .noop _ =>
+          aliases := setAssoc aliases out0 inps[0]!
+          elidedCount := elidedCount + 1
+        | .reduce cop outTy =>
+          let outVid := nextId; nextId := nextId + 1
+          nodes := nodes.push {
+            name := lbl, op := .core cop, inputs := #[xVid], outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+      else if isVerifiedSoftmaxOp nd.opType then
+        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let some hop ← (lowerVerifiedSoftmaxOp? nd.opType nd.attributes legacySoftmax xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified Softmax returned none"
+        let outVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := lbl
+          op := hop
+          inputs := #[xVid]
+          outputs := #[(outVid, xTy)]
+        }
+        tyOf := tyOf.push (outVid, xTy)
+        valOf := setAssoc valOf out0 outVid
+      else if isVerifiedLogSoftmaxOp nd.opType then
+        if inps.size != 1 then throw s!"{ctx}: LogSoftmax expects 1 input, got {inps.size}"
+        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let some steps ← (lowerVerifiedLogSoftmaxOp? nd.opType nd.attributes legacySoftmax opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified LogSoftmax returned none"
+        let baseId := nextId
+        for k in [:steps.size] do
+          let step := steps[k]!
+          let stepVid := baseId + k
+          let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+          nodes := nodes.push {
+            name := step.nodeName lbl
+            op := .core step.op
+            inputs := stepInps
+            outputs := #[(stepVid, step.outTy)]
+          }
+          tyOf := tyOf.push (stepVid, step.outTy)
+        nextId := baseId + steps.size
+        valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+      else if (parseArgExtremumOp? nd.opType).isSome then
+        if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
+        let some va ← (validateArgExtremumAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
+        match lookupAssoc consts inps[0]! with
+        | some cs =>
+          if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          let rank := cs.dims.size
+          if rank == 0 then
+            throw s!"{ctx}: {nd.opType} requires rank >= 1 input, got scalar"
+          let axInt := if va.axisRaw < 0 then va.axisRaw + (rank : Int) else va.axisRaw
+          if axInt < 0 || axInt >= (rank : Int) then
+            throw s!"{ctx}: {nd.opType} axis {va.axisRaw} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
+          let isMax := va.kind == .argMax
+          let (outShape, outInts) ← match ← cs.exactInt64s? with
+            | some ints =>
+              let better (v best : Int) : Bool :=
+                if isMax then (if va.selectLast then v >= best else v > best)
+                else (if va.selectLast then v <= best else v < best)
+              match evalConstArgExtremum ints cs.dims axInt.toNat better "ArgExtremum" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            | none =>
+              let vals ← cs.numericFloat64s
+              let better (v best : Float) : Bool :=
+                if isMax then (if va.selectLast then v >= best else v > best)
+                else (if va.selectLast then v <= best else v < best)
+              match evalConstArgExtremum vals cs.dims axInt.toNat better "ArgExtremum" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+          consts := setAssoc consts out0 { name := out0, dims := outShape, payload := .inlineI64 outInts }
+          elidedCount := elidedCount + 1
+        | none =>
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let some steps ← (lowerVerifiedArgExtremumOp? nd.opType nd.attributes opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
+            | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
+          let baseId := nextId
+          for k in [:steps.size] do
+            let step := steps[k]!
+            let stepVid := baseId + k
+            let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+            nodes := nodes.push {
+              name := step.nodeName lbl
+              op := .core step.op
+              inputs := stepInps
+              outputs := #[(stepVid, step.outTy)]
+            }
+            tyOf := tyOf.push (stepVid, step.outTy)
+          nextId := baseId + steps.size
+          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
       else
       match nd.opType with
       | "DequantizeLinear" =>
@@ -4668,63 +4527,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           inputs := #[xVid], outputs := #[(outVid, outTy)]
         }
         tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "ReduceMean" | "ReduceSum" | "ReduceMax" | "ReduceMin" | "ReduceL1" | "ReduceL2" | "ReduceSumSquare" =>
-        if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if nd.attrInt "keepdims" 1 == 0 then
-          throw s!"{ctx}: keepdims=0 is not supported (Vane reduce preserves 4D rank with keepdims=1)"
-        let rawAxes ← match nd.attrInts? "axes" with
-          | some ax => pure ax
-          | none =>
-            if inps.size >= 2 && !inps[1]!.isEmpty then
-              let some ac := lookupAssoc consts inps[1]!
-                | throw s!"{ctx}: axes input '{inps[1]!}' must be a constant int64 tensor"
-              ac.int64s
-            else pure #[]
-        if rawAxes.isEmpty && nd.attrInt "noop_with_empty_axes" 0 != 0 then
-          aliases := setAssoc aliases out0 inps[0]!
-          elidedCount := elidedCount + 1
-        else
-          let rank := xTy.shape.size
-          let effRaw :=
-            if rawAxes.isEmpty then
-              if rank == 3 then #[0, 1, 2]
-              else if rank == 2 then #[1]
-              else #[1, 2, 3]
-            else rawAxes
-          let mut axes : Array Nat := #[]
-          let mut outShape := xTy.shape
-          for ax0 in effRaw do
-            let ax := if ax0 < 0 then ax0 + (rank : Int) else ax0
-            if ax < 0 || ax >= (rank : Int) then
-              throw s!"{ctx}: reduce axis {ax0} out of range for rank {rank}"
-            let aNat := ax.toNat
-            if !axes.contains aNat then
-              axes := axes.push aNat
-              outShape := outShape.set! aNat 1
-          let redOp : ReduceOp := match nd.opType with
-            | "ReduceMean" => .mean | "ReduceSum" => .sum | "ReduceMax" => .max
-            | "ReduceMin" => .min | "ReduceL1" => .l1 | "ReduceL2" => .l2 | _ => .sumSquare
-          let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-          nodes := nodes.push {
-            name := lbl, op := .core (.reduce redOp axes true 0)
-            inputs := #[xVid], outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
-          valOf := setAssoc valOf out0 outVid
-
-      | "Softmax" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let axis := if legacySoftmax then nd.attrInt "axis" 1 else nd.attrInt "axis" (-1)
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .softmax axis legacySoftmax, inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
 
       | "LayerNormalization" =>
@@ -5398,8 +5200,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         tyOf := tyOf.push (outVid, outTy)
         valOf := setAssoc valOf out0 outVid
 
-      | "ArgMax" | "ArgMin"
-      | "InstanceNormalization" | "GroupNormalization" | "LogSoftmax"
+      | "InstanceNormalization" | "GroupNormalization"
       | "Gather" =>
         let st0 : PhaseDDecodeState := {
           consts := consts, valOf := valOf, tyOf := tyOf, aliases := aliases
@@ -5407,14 +5208,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           sfUsed := sfUsed, sfCounted := sfCounted
         }
         let st' ← match nd.opType with
-          | "ArgMax" | "ArgMin" =>
-            decodeArgExtremumNodeIR nd inps out0 lbl ctx opts.allowViewOps st0
           | "InstanceNormalization" =>
             decodeInstanceNormNodeIR nd inps out0 lbl ctx st0
           | "GroupNormalization" =>
             decodeGroupNormNodeIR nd inps out0 lbl ctx opts.allowViewOps st0
-          | "LogSoftmax" =>
-            decodeLogSoftmaxNodeIR nd inps out0 lbl ctx legacySoftmax opts.allowViewOps st0
           | _ =>
             decodeGatherNodeIR nd inps out0 lbl ctx opts.allowViewOps st0
         consts := st'.consts; valOf := st'.valOf; tyOf := st'.tyOf; aliases := st'.aliases

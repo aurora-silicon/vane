@@ -4,15 +4,14 @@
 #   1. Do NOT add new ONNX operators to this file or to Vane/Frontend/Lower.lean.
 #      All new ONNX operators MUST go through the proof-gated registries in
 #      Vane/Frontend/VerifiedOp.lean + Vane/Frontend/VerifiedOpWave2.lean +
-#      Vane/Frontend/VerifiedOpWave3.lean and their corresponding proof modules.
+#      Vane/Frontend/VerifiedOpWave3.lean + Vane/Frontend/VerifiedOpWave4.lean
+#      and their corresponding proof modules.
 #   2. This file MUST remain strictly sorted, deduplicated, and disjoint from
-#      `verifiedOnnxOps` (Wave 1), `verifiedOnnxOpsWave2` (Wave 2), and
-#      `verifiedOnnxOpsWave3` (Wave 3).
+#      `verifiedOnnxOps` (Wave 1), `verifiedOnnxOpsWave2` (Wave 2),
+#      `verifiedOnnxOpsWave3` (Wave 3), and `verifiedOnnxOpsWave4` (Wave 4).
 #   3. Every entry here MUST correspond to an active dispatch in Vane/Frontend/Lower.lean.
 #      When a legacy operator is migrated and proven, REMOVE it here
 #      so the legacy set monotonically shrinks toward zero.
-ArgMax
-ArgMin
 AveragePool
 BatchNormalization
 Concat
@@ -30,23 +29,14 @@ GlobalMaxPool
 GroupNormalization
 InstanceNormalization
 LayerNormalization
-LogSoftmax
 MatMul
 MaxPool
 Pad
 RMSNormalization
-ReduceL1
-ReduceL2
-ReduceMax
-ReduceMean
-ReduceMin
-ReduceSum
-ReduceSumSquare
 Reshape
 Resize
 SimplifiedLayerNormalization
 Slice
-Softmax
 SpaceToDepth
 Split
 Squeeze
