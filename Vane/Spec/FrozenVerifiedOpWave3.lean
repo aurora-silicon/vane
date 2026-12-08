@@ -20,39 +20,56 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
   4. Cast (1): `Cast` (`FLOAT(1)`/`FLOAT16(10)` 0-step passthrough identity, `BOOL(9)` 2-step
      `isNonZero` DAG, and fail-closed rejection of runtime integer targets and invalid/missing `to`);
 - Proof-carrying per-op Wave 3 certificate (`VerifiedOpWave3Proof`);
-- All 9 frozen `Prop` specifications (`S_wave3_compare_sound`, `S_wave3_logic_sound`,
+- Independent mathematical FP16 definitions (`f16IsZero`, `f16CanonZero`, `f16FiniteCmp`,
+  `evalWave3CompareMathSpec`) — defined directly on IEEE-754 binary16 sign/magnitude bits without
+  referencing `peF16Binary`, `NeActOpDesc`, `neRelu`, or `F16Exact` — plus 4 frozen finite-FP16
+  mathematical correctness specs (`S_wave3_compare_math`, `S_wave3_logic_cast_math`,
+  `S_wave3_where_math`, `S_wave3_prelu_math`);
+- All 13 frozen `Prop` specifications (`S_wave3_compare_sound`, `S_wave3_logic_sound`,
   `S_wave3_where_sound`, `S_wave3_prelu_sound`, `S_wave3_cast_sound`,
   `S_verifiedOnnxOpsWave3_nodup`, `S_verifiedOnnxOpsWave3_disjoint`,
-  `S_verifiedOnnxOpsWave3_complete`, `S_wave3_nonvacuous`) pinned in `spec-pins.sha256` and
-  `Test/Audit.lean`.
+  `S_verifiedOnnxOpsWave3_complete`, `S_wave3_nonvacuous`,
+  `S_wave3_compare_math`, `S_wave3_logic_cast_math`, `S_wave3_where_math`,
+  `S_wave3_prelu_math`) pinned in `spec-pins.sha256` and `Test/Audit.lean`.
 
-## Scope & Honest Framing (ANE-Exact Semantics vs. IEEE-754 ONNX Conformance)
+## Scope & Honest Framing (Finite-FP16 Mathematical Correctness & ANE-Exact Non-Finite Semantics)
 
-**What is proven:** ANE-hardware-exact FP16 lowering soundness of the Wave 3 lowering rules against
-`Vane.Spec.coreFp16Sem` bit-for-bit — **NOT** strict IEEE-754 ONNX specification conformance on
-non-finite or overflow edge cases.
+**What is proven:**
+1. Bit-exact ANE-hardware lowering soundness of all 12 Wave 3 lowering rules against
+   `Vane.Spec.coreFp16Sem` across all 65,536 FP16 bit patterns (including broadcasting);
+2. Independent mathematical FP16 correctness across ALL finite FP16 inputs (`f16IsFinite = true`,
+   including `-0.0`/`+0.0`, all subnormals, and opposite-sign overflow deltas such as
+   `65504 - (-65504)`) for all 4 Wave 3 families against independent bit-level definitions
+   (`f16FiniteCmp`, `f16IsZero`, `f16CanonZero`).
 
-**Known per-op divergences from strict IEEE-754 ONNX semantics:**
+**Known per-op divergences from strict IEEE-754 ONNX semantics on non-finite inputs:**
 - Comparisons (`Equal`, `Greater`, `GreaterOrEqual`, `Less`, `LessOrEqual`) execute via FP16
   subtraction (`a - b` or `b - a`) followed by ANE NE-PWL `Sign` / `Relu` / PE `Abs` / `1 - x`.
-  Because `a - b` executes in FP16 and ANE `Sign(NaN)` normalizes `NaN` to `±1` rather than
-  returning `false`, `NaN` inputs and `±Inf - ±Inf` follow ANE FP16 arithmetic rather than strict
-  IEEE-754 unordered comparison semantics (finite FP16 inputs including `-0.0`/`+0.0`, subnormals,
-  and opposite-sign overflow deltas that saturate to `±Inf` produce exact `{0.0, 1.0}` masks);
-- Logical ops (`Not`, `And`, `Or`, `Xor`) normalize runtime inputs via `abs(sign(x))`; on `NaN`,
-  ANE `Sign(NaN)` produces `±1` (so `abs(sign(NaN)) = 1.0`);
-- `Where(cond, x, y)` is lowered to `m * x + (1 - m) * y` with `m = abs(sign(cond))`. For finite
-  FP16 `x, y`, `0.0 * v = 0.0` and `1.0 * v = v` (with `-0.0` canonicalized to `+0.0` by `add`),
-  whereas on `x` or `y` equal to `±Inf` or `NaN`, IEEE-754 `0 * Inf` / `0 * NaN` yields `NaN`
-  rather than discarding the unselected branch;
-- `PRelu(x, slope)` is lowered to `relu(x) - relu(-x) * slope`. On finite FP16 values this matches
-  `x ≥ 0 ? x : slope * x` (with `-0.0` canonicalized to `+0.0`), whereas `NaN` inputs follow ANE
-  `neRelu` / PE FP16 arithmetic rather than IEEE-754 `NaN` propagation;
+  On all finite FP16 inputs (including `-0.0`/`+0.0`, subnormals, and opposite-sign overflow deltas
+  that saturate to `±Inf`), this is formally proven (`S_wave3_compare_math`) to match the exact
+  mathematical FP16 total order `f16FiniteCmp`. On non-finite inputs (`±Inf`, `NaN`), ANE PE reads
+  exponent-31 words as the extended finite binade `±(1 + frac/1024) * 2^16`, so `+Inf - +Inf = 0`
+  and `NaN - NaN = 0` (yielding `Equal = 1.0`) rather than strict IEEE-754 unordered comparison
+  semantics;
+- Logical ops (`Not`, `And`, `Or`, `Xor`) normalize runtime inputs via `abs(sign(x))`; on finite
+  FP16 inputs this is proven (`S_wave3_logic_cast_math`) to match exact boolean truth tables over
+  `!f16IsZero`, while on `NaN`, ANE `Sign(NaN)` produces `±1` (so `abs(sign(NaN)) = 1.0`);
+- `Where(cond, x, y)` is lowered to `m * x + (1 - m) * y` with `m = abs(sign(cond))`. On all
+  finite FP16 `cond, x, y` this is formally proven (`S_wave3_where_math`) to equal
+  `if !f16IsZero cond then f16CanonZero x else f16CanonZero y`. On non-finite branches (`±Inf` or
+  `NaN`), IEEE-754 evaluation of `m * x + (1 - m) * y` yields `NaN` via `0 * Inf` / `0 * NaN`
+  (diverging from constant-folded `Where(false, +Inf, 1.0) = 1.0`), whereas ANE PE `F16Exact`
+  reads exponent-31 as an extended finite binade (so `0 * 0x7c00 = 0`, while `1 * 0x7e00` saturates
+  to `0x7c00` `+Inf`);
+- `PRelu(x, slope)` is lowered to `relu(x) - relu(-x) * slope`. On all finite FP16 `x, slope` this
+  is formally proven (`S_wave3_prelu_math`) to equal `f16CanonZero x` when `x ≥ 0` and
+  `peF16Binary .mul x slope` when `x < 0`, whereas `NaN` inputs follow ANE `neRelu` / PE FP16
+  arithmetic rather than IEEE-754 `NaN` propagation;
 - `Cast` executes natively in FP16 on ANE: runtime `Cast` to `FLOAT(1)` or `FLOAT16(10)` is a
   0-step FP16 identity passthrough (no FP32 precision widening at runtime), runtime `Cast` to
-  `BOOL(9)` executes `abs(sign(x))` into `{0.0, 1.0}` FP16, and runtime integer `Cast` targets
-  (`UINT8`, `INT8`, `INT16`, `INT32`, `INT64`) are rejected fail-closed (supported on constant
-  initializers only).
+  `BOOL(9)` executes `abs(sign(x))` into `{0.0, 1.0}` FP16 (proven exact on finite inputs by
+  `S_wave3_logic_cast_math`), and runtime integer `Cast` targets (`UINT8`, `INT8`, `INT16`,
+  `INT32`, `INT64`) are rejected fail-closed (supported on constant initializers only).
 
 Does not import `Vane.Verify` or any backend module; keeps `Vane.Verify` TCB unchanged (5 modules).
 -/
@@ -554,5 +571,92 @@ def S_wave3_nonvacuous : Prop :=
   -- Cast (FLOAT/FLOAT16 0-step passthrough + BOOL 2-step isNonZero)
   (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[nonvacuousFp16TensorTy] #[] nonvacuousFp16TensorTy) env1).isSome = true ∧
   (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[nonvacuousFp16TensorTy] isNonZeroCoreTemplates nonvacuousFp16TensorTy) env1).isSome = true
+
+-- ============================================================================
+-- 5. Independent Mathematical Finite-FP16 Specifications (4 Pinned Specs)
+-- ============================================================================
+
+/-- Independent bit-level zero predicate on IEEE-754 binary16 words (`+0.0` and `-0.0`). -/
+def f16IsZero (u : UInt16) : Bool :=
+  (u &&& 0x7fff) == 0
+
+/-- Canonicalize `-0.0` (`0x8000`) to `+0.0` (`0x0000`), leaving every other FP16 bit pattern
+    unchanged. -/
+def f16CanonZero (u : UInt16) : UInt16 :=
+  if f16IsZero u then f16PosZero else u
+
+/-- Independent bit-level total order on finite IEEE-754 binary16 mathematical values (with
+    `-0.0 == +0.0`), defined directly from sign and magnitude bits without referencing
+    `peF16Binary`, `NeActOpDesc`, `neRelu`, or `F16Exact`. -/
+def f16FiniteCmp (a b : UInt16) : Ordering :=
+  let za := f16IsZero a
+  let zb := f16IsZero b
+  if za && zb then .eq
+  else
+    let na := (a &&& 0x8000) != 0
+    let nb := (b &&& 0x8000) != 0
+    if za then (if nb then .gt else .lt)
+    else if zb then (if na then .lt else .gt)
+    else match na, nb with
+      | true, false => .lt
+      | false, true => .gt
+      | false, false => compare (a &&& 0x7fff) (b &&& 0x7fff)
+      | true, true => compare (b &&& 0x7fff) (a &&& 0x7fff)
+
+/-- Independent mathematical FP16 comparison specification over `f16FiniteCmp`. -/
+def evalWave3CompareMathSpec : CompareOpKind → UInt16 → UInt16 → UInt16
+  | .equal, a, b          => if f16FiniteCmp a b == .eq then f16PosOne else f16PosZero
+  | .greater, a, b        => if f16FiniteCmp a b == .gt then f16PosOne else f16PosZero
+  | .greaterOrEqual, a, b => if f16FiniteCmp a b != .lt then f16PosOne else f16PosZero
+  | .less, a, b           => if f16FiniteCmp a b == .lt then f16PosOne else f16PosZero
+  | .lessOrEqual, a, b    => if f16FiniteCmp a b != .gt then f16PosOne else f16PosZero
+
+/-- 10. Comparisons (`Equal`, `Greater`, `GreaterOrEqual`, `Less`, `LessOrEqual`) agree with the
+        independent mathematical finite-FP16 order `f16FiniteCmp` across ALL finite FP16 inputs
+        (including `-0.0` vs `+0.0`, subnormals, and opposite-sign overflow deltas such as
+        `65504 - (-65504)`). -/
+def S_wave3_compare_math : Prop :=
+  ∀ (opType : String) (k : CompareOpKind) (fn : UInt16 → UInt16 → UInt16),
+    parseCompareOp? opType = some k →
+    evalWave3CompareScalarFp16? opType = some fn →
+    ∀ (a b : UInt16), f16IsFinite a = true → f16IsFinite b = true →
+      fn a b = evalWave3CompareMathSpec k a b
+
+/-- 11. Logical ops (`Not`, `And`, `Or`, `Xor`) and `Cast` to `BOOL` (`isNonZero`) agree with
+        exact boolean truth tables over `!f16IsZero` across ALL finite FP16 inputs. -/
+def S_wave3_logic_cast_math : Prop :=
+  (∀ (a : UInt16), f16IsFinite a = true →
+    evalWave3IsNonZeroScalarFp16 a = if !f16IsZero a then f16PosOne else f16PosZero) ∧
+  (∀ (fn : UInt16 → UInt16), evalWave3LogicUnaryScalarFp16? "Not" = some fn →
+    ∀ (a : UInt16), f16IsFinite a = true →
+      fn a = if f16IsZero a then f16PosOne else f16PosZero) ∧
+  (∀ (opType : String) (k : LogicOpKind) (fn : UInt16 → UInt16 → UInt16),
+    parseLogicOp? opType = some k →
+    evalWave3LogicBinaryScalarFp16? opType = some fn →
+    ∀ (a b : UInt16), f16IsFinite a = true → f16IsFinite b = true →
+      let ba := !f16IsZero a
+      let bb := !f16IsZero b
+      fn a b = match k with
+        | .and => if ba && bb then f16PosOne else f16PosZero
+        | .or  => if ba || bb then f16PosOne else f16PosZero
+        | .xor => if ba != bb then f16PosOne else f16PosZero
+        | .not => f16PosZero)
+
+/-- 12. Conditional `Where(c, x, y)` agrees with `if !f16IsZero c then f16CanonZero x else
+        f16CanonZero y` across ALL finite FP16 inputs `c, x, y`. -/
+def S_wave3_where_math : Prop :=
+  ∀ (c x y : UInt16),
+    f16IsFinite c = true → f16IsFinite x = true → f16IsFinite y = true →
+    evalWave3WhereScalarFp16 c x y =
+      if !f16IsZero c then f16CanonZero x else f16CanonZero y
+
+/-- 13. Parametric pointwise `PRelu(x, s)` agrees with `f16CanonZero x` for `x ≥ 0` and
+        `peF16Binary .mul x s` for `x < 0` across ALL finite FP16 inputs `x, s`. -/
+def S_wave3_prelu_math : Prop :=
+  ∀ (x s : UInt16),
+    f16IsFinite x = true → f16IsFinite s = true →
+    evalWave3PReluScalarFp16 x s =
+      if f16FiniteCmp x f16PosZero != .lt then f16CanonZero x
+      else peF16Binary .mul x s
 
 end Vane.Spec

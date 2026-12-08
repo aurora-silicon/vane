@@ -670,7 +670,11 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave3_nodup, "80a3598afd8d78e85f613c54dccfadc081fb9e5bdb73f7a5286cb157679a3ab3"),
   (`Vane.Proofs.verifiedOnnxOpsWave3_disjoint, "1c382f627d7c188c9766a180f3063cfc29293d19924465c66a862b414c18671b"),
   (`Vane.Proofs.verifiedOnnxOpsWave3_complete, "eb5cc9926bba88e8c1b1af25b3d60a38cdcfe4c5ada807da61dc4cd6762e31e3"),
-  (`Vane.Proofs.wave3_nonvacuous, "3f047aae9a4183836ea514ca2eec99b46cacf35a410fd74830fb9d2e58d37936")
+  (`Vane.Proofs.wave3_nonvacuous, "3f047aae9a4183836ea514ca2eec99b46cacf35a410fd74830fb9d2e58d37936"),
+  (`Vane.Proofs.wave3_compare_math, "7a22783e2cce11e653123b531a362a5e1439615780381eae113ba878810ab859"),
+  (`Vane.Proofs.wave3_logic_cast_math, "234dab13d9c2bbd49e5adc6e02cccc90683f626f739217ecf2f90081aead9670"),
+  (`Vane.Proofs.wave3_where_math, "b73b6691ecfe14db169cd48c1de1b90d7238074d12689801e3bfc5305b8c451c"),
+  (`Vane.Proofs.wave3_prelu_math, "e150b78a8b3a3f0e0760dd3da62ac402e376557bf252faf179a2e83e8baa042d")
 ]
 
 structure Report where

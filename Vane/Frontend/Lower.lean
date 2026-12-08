@@ -3615,7 +3615,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               let vid := nextId; nextId := nextId + 1
               let ty : TensorType := { shape := cs.dims, dtype := .f32 }
               nodes := nodes.push {
-                name := s!"{out0}_lhs_c", op := .core (.const (.f32 vals)), inputs := #[], outputs := #[(vid, ty)]
+                name := s!"{lbl}_lhs_c"
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(vid, ty)]
               }
               tyOf := tyOf.push (vid, ty)
               pure (vid, ty)
@@ -3632,7 +3635,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               let vid := nextId; nextId := nextId + 1
               let ty : TensorType := { shape := cs.dims, dtype := .f32 }
               nodes := nodes.push {
-                name := s!"{out0}_rhs_c", op := .core (.const (.f32 vals)), inputs := #[], outputs := #[(vid, ty)]
+                name := s!"{lbl}_rhs_c"
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(vid, ty)]
               }
               tyOf := tyOf.push (vid, ty)
               pure (vid, ty)
@@ -3746,7 +3752,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let sv := aBase + k
                 let sInps := stp.inputRefs.map fun r => if r == 0 then aVid0 else aBase + (r - 1)
                 nodes := nodes.push {
-                  name := stp.nodeName s!"{out0}_lhs_bool"
+                  name := stp.nodeName s!"{lbl}_lhs_bool"
                   op := .core stp.op
                   inputs := sInps
                   outputs := #[(sv, aFp16Ty)]
@@ -3761,7 +3767,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let sv := bBase + k
                 let sInps := stp.inputRefs.map fun r => if r == 0 then bVid0 else bBase + (r - 1)
                 nodes := nodes.push {
-                  name := stp.nodeName s!"{out0}_rhs_bool"
+                  name := stp.nodeName s!"{lbl}_rhs_bool"
                   op := .core stp.op
                   inputs := sInps
                   outputs := #[(sv, bFp16Ty)]
@@ -3796,7 +3802,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let vid := nextId; nextId := nextId + 1
                 let ty : TensorType := { shape := cs.dims, dtype := .f32 }
                 nodes := nodes.push {
-                  name := s!"{out0}_lhs_c", op := .core (.const (.f32 vals)), inputs := #[], outputs := #[(vid, ty)]
+                  name := s!"{lbl}_lhs_c"
+                  op := .core (.const (.f32 vals))
+                  inputs := #[]
+                  outputs := #[(vid, ty)]
                 }
                 tyOf := tyOf.push (vid, ty)
                 pure (vid, ty)
@@ -3809,7 +3818,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                   let sv := aBase + k
                   let sInps := stp.inputRefs.map fun r => if r == 0 then rawVid else aBase + (r - 1)
                   nodes := nodes.push {
-                    name := stp.nodeName s!"{out0}_lhs_bool"
+                    name := stp.nodeName s!"{lbl}_lhs_bool"
                     op := .core stp.op
                     inputs := sInps
                     outputs := #[(sv, aFp16Ty)]
@@ -3826,7 +3835,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let vid := nextId; nextId := nextId + 1
                 let ty : TensorType := { shape := cs.dims, dtype := .f32 }
                 nodes := nodes.push {
-                  name := s!"{out0}_rhs_c", op := .core (.const (.f32 vals)), inputs := #[], outputs := #[(vid, ty)]
+                  name := s!"{lbl}_rhs_c"
+                  op := .core (.const (.f32 vals))
+                  inputs := #[]
+                  outputs := #[(vid, ty)]
                 }
                 tyOf := tyOf.push (vid, ty)
                 pure (vid, ty)
@@ -3839,7 +3851,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                   let sv := bBase + k
                   let sInps := stp.inputRefs.map fun r => if r == 0 then rawVid else bBase + (r - 1)
                   nodes := nodes.push {
-                    name := stp.nodeName s!"{out0}_rhs_bool"
+                    name := stp.nodeName s!"{lbl}_rhs_bool"
                     op := .core stp.op
                     inputs := sInps
                     outputs := #[(sv, bFp16Ty)]
@@ -3969,7 +3981,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                   let sv := cBase + k
                   let sInps := stp.inputRefs.map fun r => if r == 0 then cVid else cBase + (r - 1)
                   nodes := nodes.push {
-                    name := stp.nodeName s!"{out0}_cond"
+                    name := stp.nodeName s!"{lbl}_cond"
                     op := .core stp.op
                     inputs := sInps
                     outputs := #[(sv, cFp16Ty)]
@@ -3978,7 +3990,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let mVid := cBase + isNonZeroCoreTemplates.size - 1
                 let nmVid := cBase + isNonZeroCoreTemplates.size
                 nodes := nodes.push {
-                  name := s!"{out0}_notc"
+                  name := s!"{lbl}_notc"
                   op := .core (.elemUnary (.scalarRSub f16PosOne))
                   inputs := #[mVid]
                   outputs := #[(nmVid, cFp16Ty)]
@@ -4001,7 +4013,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let bVid := nextId; nextId := nextId + 1
                 let bTy : TensorType := { shape := bSh, dtype := .f32 }
                 nodes := nodes.push {
-                  name := s!"{out0}_t_c", op := .core (.const (.f32 bFs)), inputs := #[], outputs := #[(bVid, bTy)]
+                  name := s!"{lbl}_t_c"
+                  op := .core (.const (.f32 bFs))
+                  inputs := #[]
+                  outputs := #[(bVid, bTy)]
                 }
                 tyOf := tyOf.push (bVid, bTy)
                 pure bVid
@@ -4010,9 +4025,18 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let mCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
                 let mCTy : TensorType := { shape := shC, dtype := .f32 }
                 let outBTy : TensorType := { shape := shCX, dtype := .fp16 }
-                nodes := nodes
-                  |>.push { name := s!"{out0}_t_mc", op := .core (.const (.f32 mFs)), inputs := #[], outputs := #[(mCVid, mCTy)] }
-                  |>.push { name := s!"{out0}_t_mul", op := .core (.elemBinary .mul), inputs := #[mCVid, vVid], outputs := #[(outBVid, outBTy)] }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mc"
+                  op := .core (.const (.f32 mFs))
+                  inputs := #[]
+                  outputs := #[(mCVid, mCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mCVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
                 tyOf := tyOf.push (mCVid, mCTy) |>.push (outBVid, outBTy)
                 pure outBVid
               | none, some vCs =>
@@ -4027,9 +4051,18 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let vCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
                 let vCTy : TensorType := { shape := vCs.dims, dtype := .f32 }
                 let outBTy : TensorType := { shape := shCX, dtype := .fp16 }
-                nodes := nodes
-                  |>.push { name := s!"{out0}_t_vc", op := .core (.const (.f32 vFs)), inputs := #[], outputs := #[(vCVid, vCTy)] }
-                  |>.push { name := s!"{out0}_t_mul", op := .core (.elemBinary .mul), inputs := #[mVid, vCVid], outputs := #[(outBVid, outBTy)] }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_vc"
+                  op := .core (.const (.f32 vFs))
+                  inputs := #[]
+                  outputs := #[(vCVid, vCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vCVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
                 tyOf := tyOf.push (vCVid, vCTy) |>.push (outBVid, outBTy)
                 pure outBVid
               | none, none =>
@@ -4039,7 +4072,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let outBVid := nextId; nextId := nextId + 1
                 let outBTy : TensorType := { shape := shCX, dtype := .fp16 }
                 nodes := nodes.push {
-                  name := s!"{out0}_t_mul", op := .core (.elemBinary .mul), inputs := #[mVid, vVid], outputs := #[(outBVid, outBTy)]
+                  name := s!"{lbl}_t_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
                 }
                 tyOf := tyOf.push (outBVid, outBTy)
                 pure outBVid
@@ -4058,7 +4094,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let bVid := nextId; nextId := nextId + 1
                 let bTy : TensorType := { shape := bSh, dtype := .f32 }
                 nodes := nodes.push {
-                  name := s!"{out0}_f_c", op := .core (.const (.f32 bFs)), inputs := #[], outputs := #[(bVid, bTy)]
+                  name := s!"{lbl}_f_c"
+                  op := .core (.const (.f32 bFs))
+                  inputs := #[]
+                  outputs := #[(bVid, bTy)]
                 }
                 tyOf := tyOf.push (bVid, bTy)
                 pure bVid
@@ -4067,9 +4106,18 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let mCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
                 let mCTy : TensorType := { shape := shC, dtype := .f32 }
                 let outBTy : TensorType := { shape := shCY, dtype := .fp16 }
-                nodes := nodes
-                  |>.push { name := s!"{out0}_f_mc", op := .core (.const (.f32 mFs)), inputs := #[], outputs := #[(mCVid, mCTy)] }
-                  |>.push { name := s!"{out0}_f_mul", op := .core (.elemBinary .mul), inputs := #[mCVid, vVid], outputs := #[(outBVid, outBTy)] }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mc"
+                  op := .core (.const (.f32 mFs))
+                  inputs := #[]
+                  outputs := #[(mCVid, mCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mCVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
                 tyOf := tyOf.push (mCVid, mCTy) |>.push (outBVid, outBTy)
                 pure outBVid
               | none, some vCs =>
@@ -4084,9 +4132,18 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let vCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
                 let vCTy : TensorType := { shape := vCs.dims, dtype := .f32 }
                 let outBTy : TensorType := { shape := shCY, dtype := .fp16 }
-                nodes := nodes
-                  |>.push { name := s!"{out0}_f_vc", op := .core (.const (.f32 vFs)), inputs := #[], outputs := #[(vCVid, vCTy)] }
-                  |>.push { name := s!"{out0}_f_mul", op := .core (.elemBinary .mul), inputs := #[mVid, vCVid], outputs := #[(outBVid, outBTy)] }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_vc"
+                  op := .core (.const (.f32 vFs))
+                  inputs := #[]
+                  outputs := #[(vCVid, vCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vCVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
                 tyOf := tyOf.push (vCVid, vCTy) |>.push (outBVid, outBTy)
                 pure outBVid
               | none, none =>
@@ -4096,7 +4153,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 let outBVid := nextId; nextId := nextId + 1
                 let outBTy : TensorType := { shape := shCY, dtype := .fp16 }
                 nodes := nodes.push {
-                  name := s!"{out0}_f_mul", op := .core (.elemBinary .mul), inputs := #[mVid, vVid], outputs := #[(outBVid, outBTy)]
+                  name := s!"{lbl}_f_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
                 }
                 tyOf := tyOf.push (outBVid, outBTy)
                 pure outBVid
@@ -4144,7 +4204,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               let sv := nextId; nextId := nextId + 1
               let sTy : TensorType := { shape := sCs.dims, dtype := .f32 }
               nodes := nodes.push {
-                name := s!"{out0}_slope_c", op := .core (.const (.f32 vals)), inputs := #[], outputs := #[(sv, sTy)]
+                name := s!"{lbl}_slope_c"
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(sv, sTy)]
               }
               tyOf := tyOf.push (sv, sTy)
               pure (sv, sCs.dims)

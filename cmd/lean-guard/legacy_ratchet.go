@@ -83,7 +83,7 @@ var (
 	nestedStringPatRe           = regexp.MustCompile(`^\|\s*"`)
 	allowedNestedStrMatchRe     = regexp.MustCompile(`^(?:let\s+padMode\s*:\s*PoolPad\s*←\s*match\s+autoPad\s+with|.*\bmatch\s+nd\.opType\s+with)$`)
 	catchAllUnsupportedRe       = regexp.MustCompile(`^throw\s+s!"[^"]*unsupported ONNX operator[^"]*"$`)
-	allowedNdOpTypeRe           = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedCompositeUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes|evalCompositeUnaryConstF64\?\s+nd\.opType\s+nd\.attributes|checkVerifiedPassthroughMode\s+nd\.opType|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|isVerifiedPassthroughOp|parsePassthroughOp\?|parseParamUnaryCoreOp\?|parseHighUnaryOp\?|parseCompareOp\?|lowerVerifiedCompareOp\?|parseLogicOp\?|lowerVerifiedLogicOp\?|isVerifiedWhereOp|lowerVerifiedWhereOp\?|isVerifiedPReluOp|lowerVerifiedPReluOp\?|isVerifiedCastOp|decodeCompareNodeIR|decodeLogicBinaryNodeIR)\s+nd\.opType)\b`)
+	allowedNdOpTypeRe           = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedCompositeUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes|evalCompositeUnaryConstF64\?\s+nd\.opType\s+nd\.attributes|checkVerifiedPassthroughMode\s+nd\.opType|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|isVerifiedPassthroughOp|parsePassthroughOp\?|parseParamUnaryCoreOp\?|parseHighUnaryOp\?|parseCompareOp\?|lowerVerifiedCompareOp\?|parseLogicOp\?|lowerVerifiedLogicOp\?|isVerifiedWhereOp|lowerVerifiedWhereOp\?|isVerifiedPReluOp|lowerVerifiedPReluOp\?|isVerifiedCastOp)\s+nd\.opType)\b`)
 	allowedThrowFormatRe        = regexp.MustCompile(`^\s*(?:\|\s*(?:[^;]+=>\s*)?)?(?:if\s+.+\s+then\s+)?(throw\s+s!")`)
 	rawOpTypeWordRe             = regexp.MustCompile(`\bopType\b`)
 	onnxAstWordRe               = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\b`)
@@ -109,7 +109,7 @@ var (
 	ctxTrailingHelperRe         = regexp.MustCompile(`^\s*(?:let\s+(?:[A-Za-z_][A-Za-z0-9_']*|\(\s*[A-Za-z_][A-Za-z0-9_']*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_']*)*\s*\))\s*←\s*)?(?:lookupRuntime|materializeFloatConst|getTy)\s+((?:[A-Za-z_][A-Za-z0-9_']*(?:\[\d+\]!?)?\s+)+)ctx\s*$`)
 	ctxVerifiedMapErrorRe       = regexp.MustCompile(`(?:\(\s*←\s*\(\s*(?:lowerVerifiedUnaryOpWithAttrs\?|lowerVerifiedCompositeUnaryCoreOp\?)\s+nd\.opType\s+nd\.attributes\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)|\(\s*(?:lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes\s+optMin\?\s+optMax\?|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes\s+optExp\?|checkVerifiedPassthroughMode\s+nd\.opType\s+\(some\s+tmBs\[0\]!\)|classifyCastTarget\?\s+nd\.attributes|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes)\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*")`)
 	lblWordRe                   = regexp.MustCompile(`\blbl\b`)
-	lblNameFieldRe              = regexp.MustCompile(`^\s*name\s*:=\s*(?:lbl|step\.nodeName\s+lbl)(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
+	lblNameFieldRe              = regexp.MustCompile(`^\s*name\s*:=\s*(?:lbl|(?:step|stp)\.nodeName\s+(?:lbl|s!"\{lbl\}\s*")|s!"\{lbl\}\s*")(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
 	opTypeParamDeclRe           = regexp.MustCompile(`\(\s*opType\s*:\s*String\s*\)`)
 	emitCompareOpTypeRe         = regexp.MustCompile(`\bemitCompareIR\s+opType\b`)
 	modelWordRe                 = regexp.MustCompile(`\bmodel\b`)
@@ -174,6 +174,10 @@ var (
 	sigWave3DisjointRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_disjoint$`)
 	sigWave3CompleteRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_complete$`)
 	sigWave3NonvacuousRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_nonvacuous$`)
+	sigWave3CompareMathRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_compare_math$`)
+	sigWave3LogicCastMathRe     = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_logic_cast_math$`)
+	sigWave3WhereMathRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_where_math$`)
+	sigWave3PReluMathRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_prelu_math$`)
 )
 
 // leanLexed holds three equal-length, column-aligned views of comment-stripped Lean source plus
@@ -4153,6 +4157,14 @@ func checkWave3RegistryTheoremSig(name, sig string) bool {
 		return sigWave3CompleteRe.MatchString(sig)
 	case "wave3_nonvacuous":
 		return sigWave3NonvacuousRe.MatchString(sig)
+	case "wave3_compare_math":
+		return sigWave3CompareMathRe.MatchString(sig)
+	case "wave3_logic_cast_math":
+		return sigWave3LogicCastMathRe.MatchString(sig)
+	case "wave3_where_math":
+		return sigWave3WhereMathRe.MatchString(sig)
+	case "wave3_prelu_math":
+		return sigWave3PReluMathRe.MatchString(sig)
 	default:
 		return false
 	}
@@ -4203,6 +4215,10 @@ func checkVerifiedWave3Proofs(src, rel string, wave3Ops []string) ([]string, err
 		"verifiedOnnxOpsWave3_disjoint",
 		"verifiedOnnxOpsWave3_complete",
 		"wave3_nonvacuous",
+		"wave3_compare_math",
+		"wave3_logic_cast_math",
+		"wave3_where_math",
+		"wave3_prelu_math",
 	}
 	for _, name := range requiredWave3Theorems {
 		sig, ok := sigs[name]
