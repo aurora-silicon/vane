@@ -2,7 +2,9 @@ package ane
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1184,4 +1186,308 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 	if err != nil || !strings.Contains(string(rawRep), `"tile_count":4`) || !strings.Contains(string(rawRep), `"border_mode":"edge"`) {
 		t.Fatalf("unexpected TiledReport JSON: %s (err=%v)", string(rawRep), err)
 	}
+}
+
+func TestExtractAndStitchParallelLargeMultiChannel(t *testing.T) {
+	// C=16, H=128, W=140 -> non-64B-aligned (W*2=280, default row_stride=320),
+	// full surface = 655,360 bytes (> 512 KiB).
+	// Tile input 100x100 -> 409,600 bytes (> 256 KiB parallel threshold).
+	// Stitch crop 96x96 -> 192 * 96 * 16 = 294,912 bytes (> 256 KiB parallel threshold).
+	const (
+		C     = 16
+		fullH = 128
+		fullW = 140
+		progH = 100
+		progW = 100
+		outH  = 96
+		outW  = 96
+	)
+
+	prog := TileProgramSpec{Name: "p", HWX: "p.hwx", InH: progH, InW: progW, OutH: progH, OutW: progW}
+	tileCases := []struct {
+		name string
+		tile TileSpec
+	}{
+		{
+			name: "interior",
+			tile: TileSpec{Name: "int", Program: "p", InY0: 10, InX0: 12, CropY: 2, CropX: 2, OutY0: 12, OutX0: 14, OutH: outH, OutW: outW},
+		},
+		{
+			name: "overhang_top_left",
+			tile: TileSpec{Name: "tl", Program: "p", InY0: -4, InX0: -5, CropY: 4, CropX: 4, OutY0: 0, OutX0: 0, OutH: outH, OutW: outW},
+		},
+		{
+			name: "overhang_bottom_right",
+			tile: TileSpec{Name: "br", Program: "p", InY0: 36, InX0: 48, CropY: 0, CropX: 0, OutY0: 32, OutX0: 44, OutH: outH, OutW: outW},
+		},
+	}
+
+	_, tilePlane, tileBytes, err := checkedSurfaceLayout(C, progH, progW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tileBytes < tileParallelThresholdBytes {
+		t.Fatalf("test setup error: tileBytes=%d < threshold=%d", tileBytes, tileParallelThresholdBytes)
+	}
+
+	for _, customRS := range []int{0, 384} {
+		inSpec := TileTensorSpec{C: C, H: fullH, W: fullW, RowStride: customRS}
+		outSpec := TileTensorSpec{C: C, H: fullH, W: fullW, RowStride: customRS}
+		fullRS, fullPlane, fullBytes, err := checkedSurfaceLayout(C, fullH, fullW, customRS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fullBytes <= 512*1024 {
+			t.Fatalf("test setup error: fullBytes=%d <= 512 KiB", fullBytes)
+		}
+
+		// Populate fullIn with deterministic active pixels and zero padding.
+		fullIn := make([]byte, fullBytes)
+		for c := 0; c < C; c++ {
+			for y := 0; y < fullH; y++ {
+				rowOff := c*fullPlane + y*fullRS
+				for x := 0; x < fullW; x++ {
+					v := uint16(((c+1)*997 + y*131 + x*17) & 0xffff)
+					binary.LittleEndian.PutUint16(fullIn[rowOff+x*2:], v)
+				}
+			}
+		}
+
+		singleInSpec := TileTensorSpec{C: 1, H: fullH, W: fullW, RowStride: customRS}
+		singleOutSpec := TileTensorSpec{C: 1, H: fullH, W: fullW, RowStride: customRS}
+
+		for _, borderMode := range []string{TileBorderZero, TileBorderEdge} {
+			for _, tc := range tileCases {
+				t.Run(fmt.Sprintf("rs_%d_%s_%s", customRS, borderMode, tc.name), func(t *testing.T) {
+					// Parallel ExtractTileInput across all C=16 channels.
+					gotTile := make([]byte, tileBytes)
+					for i := range gotTile {
+						gotTile[i] = 0xa5 // poison so every byte must be written/zeroed
+					}
+					if err := ExtractTileInput(fullIn, tc.tile, prog, inSpec, borderMode, gotTile); err != nil {
+						t.Fatalf("ExtractTileInput: %v", err)
+					}
+					assertPaddingZeroed(t, gotTile, C, progH, progW, 0)
+
+					// Reference: invoke single-channel (C=1) ExtractTileInput per plane.
+					wantTile := make([]byte, tileBytes)
+					for c := 0; c < C; c++ {
+						srcPlane := fullIn[c*fullPlane : (c+1)*fullPlane]
+						dstPlane := wantTile[c*tilePlane : (c+1)*tilePlane]
+						if err := ExtractTileInput(srcPlane, tc.tile, prog, singleInSpec, borderMode, dstPlane); err != nil {
+							t.Fatalf("reference ExtractTileInput(c=%d): %v", c, err)
+						}
+					}
+					if !bytes.Equal(gotTile, wantTile) {
+						t.Fatalf("parallel ExtractTileInput differs from C=1 reference")
+					}
+
+					// Parallel StitchTileOutput across all C=16 channels.
+					gotFull := make([]byte, fullBytes)
+					if err := StitchTileOutput(gotTile, tc.tile, prog, outSpec, gotFull); err != nil {
+						t.Fatalf("StitchTileOutput: %v", err)
+					}
+					assertPaddingZeroed(t, gotFull, C, fullH, fullW, customRS)
+
+					// Reference: invoke single-channel (C=1) StitchTileOutput per plane.
+					wantFull := make([]byte, fullBytes)
+					for c := 0; c < C; c++ {
+						srcPlane := wantTile[c*tilePlane : (c+1)*tilePlane]
+						dstPlane := wantFull[c*fullPlane : (c+1)*fullPlane]
+						if err := StitchTileOutput(srcPlane, tc.tile, prog, singleOutSpec, dstPlane); err != nil {
+							t.Fatalf("reference StitchTileOutput(c=%d): %v", c, err)
+						}
+					}
+					if !bytes.Equal(gotFull, wantFull) {
+						t.Fatalf("parallel StitchTileOutput differs from C=1 reference")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestExecuteTiledLargeMultiChannelWarmupAltAndNoAliasing(t *testing.T) {
+	dir := t.TempDir()
+	// Full frame: C=16, H=128, W=138 (non-64B-aligned: W*2=276, fullRS=320, fullBytes=655,360 > 512 KiB).
+	// 2x1 vertical split with 2px halo:
+	//   prog: 68x138 -> tileBytes = 16 * 68 * 320 = 348,160 (> 256 KiB parallel extract)
+	//   stitch per tile: 276 * 64 * 16 = 282,624 (> 256 KiB parallel stitch)
+	const (
+		C     = 16
+		fullH = 128
+		fullW = 138
+		tileH = 68
+		tileW = 138
+	)
+	fullRS, fullPlane, fullBytes, err := checkedSurfaceLayout(C, fullH, fullW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tileRS, tilePlane, tileBytes, err := checkedSurfaceLayout(C, tileH, tileW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeStageFile(t, dir, "tile.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(tileBytes)},
+		{dir: 2, size: uint64(tileBytes)},
+	}))
+
+	manifest := &TileManifest{
+		Version:    1,
+		Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+		Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+		BorderMode: TileBorderEdge,
+		Programs: []TileProgramSpec{
+			{Name: "p", HWX: "tile.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
+		},
+		Tiles: []TileSpec{
+			{Name: "top", Program: "p", InY0: -2, InX0: 0, CropY: 2, CropX: 0, OutY0: 0, OutX0: 0, OutH: 64, OutW: fullW},
+			{Name: "bot", Program: "p", InY0: 62, InX0: 0, CropY: 2, CropX: 0, OutY0: 64, OutX0: 0, OutH: 64, OutW: fullW},
+		},
+		BaseDir: dir,
+	}
+
+	buildInput := func(seed byte) []byte {
+		buf := make([]byte, fullBytes)
+		activeBytes := fullW * 2
+		for c := 0; c < C; c++ {
+			for y := 0; y < fullH; y++ {
+				rowOff := c*fullPlane + y*fullRS
+				for b := 0; b < activeBytes; b++ {
+					buf[rowOff+b] = byte((c*19 + y*7 + b*3 + int(seed)) & 0xff)
+				}
+			}
+		}
+		return buf
+	}
+
+	// Deterministic per-pixel transform (XOR active bytes with 0x55) that also writes
+	// non-zero garbage (0xbb) into tile row-stride padding tails to verify StitchTileOutput
+	// never leaks tile padding bytes into the reused full-frame runOut buffer.
+	tileTransform := func(inBuf []byte) []byte {
+		out := make([]byte, len(inBuf))
+		activeBytes := tileW * 2
+		for c := 0; c < C; c++ {
+			for y := 0; y < tileH; y++ {
+				rowOff := c*tilePlane + y*tileRS
+				for b := 0; b < activeBytes; b++ {
+					out[rowOff+b] = inBuf[rowOff+b] ^ 0x55
+				}
+				for b := activeBytes; b < tileRS; b++ {
+					out[rowOff+b] = 0xbb
+				}
+			}
+		}
+		return out
+	}
+
+	expectedFull := func(in []byte) []byte {
+		out := make([]byte, fullBytes)
+		activeBytes := fullW * 2
+		for c := 0; c < C; c++ {
+			for y := 0; y < fullH; y++ {
+				rowOff := c*fullPlane + y*fullRS
+				for b := 0; b < activeBytes; b++ {
+					out[rowOff+b] = in[rowOff+b] ^ 0x55
+				}
+			}
+		}
+		return out
+	}
+
+	inPrimary := buildInput(0x11)
+	inAlt := buildInput(0x77)
+	wantPrimary := expectedFull(inPrimary)
+	wantAlt := expectedFull(inAlt)
+	wantPrimarySHA := sha256.Sum256(wantPrimary)
+	wantAltSHA := sha256.Sum256(wantAlt)
+
+	compute := func(_ int, inBuf []byte, _ int) []byte {
+		return tileTransform(inBuf)
+	}
+
+	for _, inPlace := range []bool{false, true} {
+		modeName := "copy"
+		if inPlace {
+			modeName = "in-place"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			tr := newTiledMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, compute)
+
+			// Warmup=2, Runs=4 => totalRuns=6, so the last iteration (r=5) runs AltInput and
+			// overwrites the reused runOut buffer with alt pixels right before ExecuteTiled returns.
+			// Verifying out == wantPrimary proves returned firstOutput never aliases runOut.
+			out, rep, err := ExecuteTiled(tr, manifest, inPrimary, TiledExecOptions{
+				Warmup:   2,
+				Runs:     4,
+				InPlace:  inPlace,
+				AltInput: inAlt,
+			})
+			if err != nil {
+				t.Fatalf("ExecuteTiled (%s): %v", modeName, err)
+			}
+			if !bytes.Equal(out, wantPrimary) {
+				t.Fatalf("ExecuteTiled (%s) output mismatch or aliased reused runOut buffer", modeName)
+			}
+			assertPaddingZeroed(t, out, C, fullH, fullW, 0)
+			if !rep.Repeatable || rep.Warmup != 2 || rep.Runs != 4 || len(rep.LatenciesMS) != 4 {
+				t.Fatalf("unexpected report (%s): %+v", modeName, rep)
+			}
+			if rep.OutputSHA256 != hex.EncodeToString(wantPrimarySHA[:]) {
+				t.Fatalf("primary SHA mismatch (%s): got %s, want %x", modeName, rep.OutputSHA256, wantPrimarySHA)
+			}
+			if rep.AltOutputSHA256 != hex.EncodeToString(wantAltSHA[:]) {
+				t.Fatalf("alt SHA mismatch (%s): got %s, want %x", modeName, rep.AltOutputSHA256, wantAltSHA)
+			}
+			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+				t.Fatalf("resource lifecycle violation (%s): fds=%d mmaps=%d closedBeforeUnmap=%d",
+					modeName, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+			}
+		})
+	}
+
+	// Verify repeatability check catches a 1-byte flip on a later primary run and on a later alt run.
+	t.Run("non_deterministic_primary", func(t *testing.T) {
+		tr := newTiledMockTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, func(_ int, inBuf []byte, call int) []byte {
+			res := tileTransform(inBuf)
+			if call == 6 { // r=2 bottom tile (second primary run)
+				res[2*tileRS] ^= 0x01
+			}
+			return res
+		})
+		if _, _, err := ExecuteTiled(tr, manifest, inPrimary, TiledExecOptions{
+			Warmup:   1,
+			Runs:     4,
+			InPlace:  true,
+			AltInput: inAlt,
+		}); err == nil || !strings.Contains(err.Error(), "non-deterministic output") {
+			t.Fatalf("expected non-deterministic output error, got %v", err)
+		}
+	})
+
+	t.Run("non_deterministic_alt", func(t *testing.T) {
+		tr := newTiledMockTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, func(_ int, inBuf []byte, call int) []byte {
+			res := tileTransform(inBuf)
+			if call == 8 { // r=3 bottom tile (second alt run)
+				res[2*tileRS] ^= 0x04
+			}
+			return res
+		})
+		if _, _, err := ExecuteTiled(tr, manifest, inPrimary, TiledExecOptions{
+			Warmup:   1,
+			Runs:     4,
+			InPlace:  true,
+			AltInput: inAlt,
+		}); err == nil || !strings.Contains(err.Error(), "non-deterministic alt-input") {
+			t.Fatalf("expected non-deterministic alt-input error, got %v", err)
+		}
+	})
 }

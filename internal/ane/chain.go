@@ -11,11 +11,85 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/aurora-silicon/vane/internal/ref"
 )
+
+const (
+	parallelCopyThreshold  = 1 << 20 // 1 MiB minimum byte count to parallelize contiguous copies
+	parallelCopyChunkAlign = 4096    // 4 KiB chunk alignment for page/cache-friendly worker ranges
+	maxParallelWorkers     = 8
+)
+
+// slicesOverlap reports whether the byte ranges a and b share any memory address.
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(&a[0]))
+	aEnd := uintptr(unsafe.Pointer(&a[len(a)-1]))
+	bStart := uintptr(unsafe.Pointer(&b[0]))
+	bEnd := uintptr(unsafe.Pointer(&b[len(b)-1]))
+	return aStart <= bEnd && bStart <= aEnd
+}
+
+// parallelCopy copies min(len(dst), len(src)) bytes from src into dst, splitting
+// large non-overlapping copies across at most min(GOMAXPROCS, 8) disjoint 4 KiB-aligned
+// contiguous chunks. Falls back directly to copy(dst, src) below threshold, when
+// single-threaded, or when dst and src overlap.
+func parallelCopy(dst, src []byte) {
+	n := min(len(dst), len(src))
+	if n == 0 {
+		return
+	}
+	if n < parallelCopyThreshold || slicesOverlap(dst[:n], src[:n]) {
+		copy(dst[:n], src[:n])
+		return
+	}
+	workers := min(runtime.GOMAXPROCS(0), maxParallelWorkers)
+	if workers <= 1 {
+		copy(dst[:n], src[:n])
+		return
+	}
+
+	rawChunk := n / workers
+	if n%workers != 0 {
+		rawChunk++
+	}
+	chunk, ok := alignUpInt(rawChunk, parallelCopyChunkAlign)
+	if !ok || chunk >= n {
+		copy(dst[:n], src[:n])
+		return
+	}
+
+	numChunks := n / chunk
+	if n%chunk != 0 {
+		numChunks++
+	}
+	if numChunks <= 1 {
+		copy(dst[:n], src[:n])
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(numChunks - 1)
+	for w := 1; w < numChunks; w++ {
+		start := w * chunk
+		end := min(start+chunk, n)
+		go func(d, s []byte) {
+			defer wg.Done()
+			copy(d, s)
+		}(dst[start:end], src[start:end])
+	}
+	// Run chunk 0 on the caller goroutine to minimize scheduling overhead.
+	copy(dst[:chunk], src[:chunk])
+	wg.Wait()
+}
 
 // ChainManifestVersion is the only supported chain manifest schema version.
 const ChainManifestVersion = 1
@@ -709,7 +783,7 @@ func ExecuteChain(
 		// Populate all stage inputs sourced from graph-level inputs.
 		for i := range stages {
 			for _, bind := range stages[i].inputBinds {
-				copy(stages[i].surfaceViews[bind.dstSurfIdx], curInputs[bind.graphInputIdx])
+				parallelCopy(stages[i].surfaceViews[bind.dstSurfIdx], curInputs[bind.graphInputIdx])
 			}
 		}
 
@@ -744,7 +818,7 @@ func ExecuteChain(
 			// Fan out stage output slices to all downstream stage inputs that reference them.
 			outBuf := st.surfaceViews[st.outIdx]
 			for _, edge := range st.downstream {
-				copy(stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx], outBuf[edge.srcOffset:edge.srcEnd])
+				parallelCopy(stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx], outBuf[edge.srcOffset:edge.srcEnd])
 			}
 		}
 		chainDT := float64(time.Since(chainT0).Nanoseconds()) / 1e6
@@ -752,38 +826,48 @@ func ExecuteChain(
 			chainLatencies = append(chainLatencies, chainDT)
 		}
 
-		// Snapshot all graph-level outputs and check byte-exact repeatability.
-		runOuts := make([][]byte, len(graphOutputs))
-		for oi, goBind := range graphOutputs {
-			srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
-			cp := make([]byte, goBind.bytes)
-			copy(cp, srcOut[goBind.offset:goBind.end])
-			runOuts[oi] = cp
-		}
-
+		// Snapshot graph-level outputs once per input variant (so returned bytes never
+		// alias mmap/surface buffers after Munmap) and compare directly on subsequent
+		// runs without allocating per-run output copies.
 		if isAlt {
 			if firstAltOutputs == nil {
-				firstAltOutputs = runOuts
+				firstAltOutputs = make([][]byte, len(graphOutputs))
+				for oi, goBind := range graphOutputs {
+					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
+					cp := make([]byte, goBind.bytes)
+					parallelCopy(cp, srcOut[goBind.offset:goBind.end])
+					firstAltOutputs[oi] = cp
+				}
 			} else {
-				for oi := range runOuts {
-					if !bytes.Equal(runOuts[oi], firstAltOutputs[oi]) {
+				for oi, goBind := range graphOutputs {
+					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
+					got := srcOut[goBind.offset:goBind.end]
+					if !bytes.Equal(got, firstAltOutputs[oi]) {
 						s1 := sha256.Sum256(firstAltOutputs[oi])
-						s2 := sha256.Sum256(runOuts[oi])
+						s2 := sha256.Sum256(got)
 						return nil, ChainReport{}, fmt.Errorf("non-deterministic alt-input output[%d] (%s) on run %d: sha256 %s != first alt run sha256 %s",
-							oi, graphOutputs[oi].name, r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
+							oi, goBind.name, r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
 					}
 				}
 			}
 		} else {
 			if firstOutputs == nil {
-				firstOutputs = runOuts
+				firstOutputs = make([][]byte, len(graphOutputs))
+				for oi, goBind := range graphOutputs {
+					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
+					cp := make([]byte, goBind.bytes)
+					parallelCopy(cp, srcOut[goBind.offset:goBind.end])
+					firstOutputs[oi] = cp
+				}
 			} else {
-				for oi := range runOuts {
-					if !bytes.Equal(runOuts[oi], firstOutputs[oi]) {
+				for oi, goBind := range graphOutputs {
+					srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
+					got := srcOut[goBind.offset:goBind.end]
+					if !bytes.Equal(got, firstOutputs[oi]) {
 						s1 := sha256.Sum256(firstOutputs[oi])
-						s2 := sha256.Sum256(runOuts[oi])
+						s2 := sha256.Sum256(got)
 						return nil, ChainReport{}, fmt.Errorf("non-deterministic output[%d] (%s) on run %d: sha256 %s != run 1 sha256 %s",
-							oi, graphOutputs[oi].name, r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
+							oi, goBind.name, r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
 					}
 				}
 			}

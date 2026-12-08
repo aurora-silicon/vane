@@ -2,7 +2,9 @@ package ane
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1064,4 +1066,237 @@ func TestChainValidationErrors(t *testing.T) {
 	if err != nil || !strings.Contains(string(rawRep), `"stage_count":1`) {
 		t.Fatalf("unexpected ChainReport JSON: %s (err=%v)", string(rawRep), err)
 	}
+}
+
+func fillPatternBytes(buf []byte, seed byte) {
+	for i := range buf {
+		buf[i] = byte((i*31 + int(seed)*17 + (i >> 8)) & 0xff)
+	}
+}
+
+func TestParallelCopy(t *testing.T) {
+	// 1. Direct slicesOverlap boundary checks.
+	arr := make([]byte, 32)
+	if slicesOverlap(nil, arr) || slicesOverlap(arr, nil) || slicesOverlap(arr[:0], arr) {
+		t.Fatalf("empty slices must not overlap")
+	}
+	if slicesOverlap(arr[:10], arr[10:20]) || slicesOverlap(arr[10:20], arr[:10]) {
+		t.Fatalf("adjacent disjoint slices must not overlap")
+	}
+	if !slicesOverlap(arr[:11], arr[10:20]) || !slicesOverlap(arr[10:20], arr[:11]) {
+		t.Fatalf("1-byte overlapping slices must report overlap")
+	}
+	if !slicesOverlap(arr, arr) {
+		t.Fatalf("identical slices must report overlap")
+	}
+
+	// 2. Non-overlapping sizes across small, threshold, large (> 2 MiB), and odd lengths.
+	sizeCases := []struct {
+		name   string
+		dstLen int
+		srcLen int
+	}{
+		{"empty", 0, 0},
+		{"tiny_1", 1, 1},
+		{"small_17", 17, 17},
+		{"below_threshold_64k", 64 << 10, 64 << 10},
+		{"exact_threshold_1m", parallelCopyThreshold, parallelCopyThreshold},
+		{"threshold_plus_odd", parallelCopyThreshold + 17, parallelCopyThreshold + 17},
+		{"large_2m_aligned", 2 << 20, 2 << 20},
+		{"large_2m_odd", (2 << 20) + 12345, (2 << 20) + 12345},
+		{"dst_shorter_than_src", (2 << 20) + 333, (2 << 20) + 7777},
+		{"dst_longer_than_src", (2 << 20) + 7777, (2 << 20) + 333},
+	}
+
+	for _, tc := range sizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := make([]byte, tc.srcLen)
+			fillPatternBytes(src, 0x3a)
+			dst := make([]byte, tc.dstLen)
+			want := make([]byte, tc.dstLen)
+			for i := range dst {
+				dst[i] = 0xa5
+				want[i] = 0xa5
+			}
+
+			parallelCopy(dst, src)
+			copy(want, src)
+
+			if !bytes.Equal(dst, want) {
+				t.Fatalf("parallelCopy mismatch for %s (dstLen=%d srcLen=%d)", tc.name, tc.dstLen, tc.srcLen)
+			}
+		})
+	}
+
+	// 3. Overlapping slices larger than 2 MiB must safely fall back to memmove semantics.
+	const overlapSize = (2 << 20) + 8192
+	overlapCases := []struct {
+		name   string
+		dstOff int
+		srcOff int
+		copyN  int
+	}{
+		{"identical", 0, 0, overlapSize},
+		{"forward_page_aligned", 4096, 0, overlapSize - 4096},
+		{"forward_unaligned", 7, 0, overlapSize - 7},
+		{"backward_page_aligned", 0, 4096, overlapSize - 4096},
+		{"backward_unaligned", 0, 7, overlapSize - 7},
+	}
+	for _, tc := range overlapCases {
+		t.Run("overlap_"+tc.name, func(t *testing.T) {
+			gotBuf := make([]byte, overlapSize)
+			fillPatternBytes(gotBuf, 0x71)
+			wantBuf := append([]byte(nil), gotBuf...)
+
+			parallelCopy(gotBuf[tc.dstOff:tc.dstOff+tc.copyN], gotBuf[tc.srcOff:tc.srcOff+tc.copyN])
+			copy(wantBuf[tc.dstOff:tc.dstOff+tc.copyN], wantBuf[tc.srcOff:tc.srcOff+tc.copyN])
+
+			if !bytes.Equal(gotBuf, wantBuf) {
+				t.Fatalf("parallelCopy overlap_%s mismatch", tc.name)
+			}
+		})
+	}
+}
+
+func TestExecuteChainLargeInterStageRepeatabilityAltAndNoAliasing(t *testing.T) {
+	dir := t.TempDir()
+	// > 2 MiB inter-stage tensor so both input copy, downstream stage-to-stage copy,
+	// and first-run snapshot exercise parallelCopy across CPU cores under -race.
+	const surfBytes = (2 << 20) + 4096
+
+	writeStageFile(t, dir, "s0.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: surfBytes},
+		{dir: 2, size: surfBytes},
+	}))
+	writeStageFile(t, dir, "s1.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: surfBytes},
+		{dir: 2, size: surfBytes},
+	}))
+
+	manifest := &ChainManifest{
+		Version: 1,
+		Inputs:  []ChainInputSpec{{Name: "x", Bytes: surfBytes}},
+		Stages: []ChainStageSpec{
+			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
+			{Name: "s1", HWX: "s1.hwx", Inputs: []ChainStageInputSource{{From: "stage", Stage: "s0", Output: 0}}},
+		},
+		Outputs: []ChainOutputSpec{{Name: "y", Stage: "s1", Output: 0}},
+		BaseDir: dir,
+	}
+
+	inPrimary := make([]byte, surfBytes)
+	inAlt := make([]byte, surfBytes)
+	fillPatternBytes(inPrimary, 0x11)
+	fillPatternBytes(inAlt, 0x99)
+
+	// Fast deterministic transform over the full >2 MiB buffer (keeps -race tests snappy
+	// while exercising boundaries and interior offsets across every 4 KiB page).
+	applyStage := func(stageIdx int, in []byte) []byte {
+		out := make([]byte, len(in))
+		copy(out, in)
+		xorVal := byte(0x3c)
+		if stageIdx == 1 {
+			xorVal = 0x5a
+		}
+		for i := 0; i < len(out); i += 256 {
+			out[i] ^= xorVal
+		}
+		for i := 0; i < 64; i++ {
+			out[i] ^= xorVal
+			out[len(out)-1-i] ^= xorVal
+		}
+		return out
+	}
+
+	wantPrimary := applyStage(1, applyStage(0, inPrimary))
+	wantAlt := applyStage(1, applyStage(0, inAlt))
+	wantPrimarySHA := sha256.Sum256(wantPrimary)
+	wantAltSHA := sha256.Sum256(wantAlt)
+
+	compute := func(stageIdx int, inputs [][]byte, _ int) []byte {
+		return applyStage(stageIdx, inputs[0])
+	}
+
+	for _, inPlace := range []bool{false, true} {
+		modeName := "copy"
+		if inPlace {
+			modeName = "in-place"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, compute)
+
+			// Warmup=2, Runs=4 => totalRuns=6, so the final iteration (r=5) runs AltInputs.
+			// If firstOutputs[0] aliased the stage surface buffer, returned outs[0] would be
+			// overwritten by wantAlt instead of preserving wantPrimary.
+			outs, rep, err := ExecuteChain(tr, manifest, [][]byte{inPrimary}, ChainExecOptions{
+				Warmup:    2,
+				Runs:      4,
+				InPlace:   inPlace,
+				AltInputs: [][]byte{inAlt},
+			})
+			if err != nil {
+				t.Fatalf("ExecuteChain (%s) failed: %v", modeName, err)
+			}
+			if len(outs) != 1 || !bytes.Equal(outs[0], wantPrimary) {
+				t.Fatalf("ExecuteChain (%s) returned output mismatch or aliased alt run", modeName)
+			}
+			if !rep.Repeatable || rep.Warmup != 2 || rep.Runs != 4 || len(rep.LatenciesMS) != 4 {
+				t.Fatalf("unexpected report metadata (%s): %+v", modeName, rep)
+			}
+			if rep.Outputs[0].OutputSHA256 != hex.EncodeToString(wantPrimarySHA[:]) {
+				t.Fatalf("primary SHA mismatch (%s): got %s, want %x", modeName, rep.Outputs[0].OutputSHA256, wantPrimarySHA)
+			}
+			if rep.Outputs[0].AltOutputSHA256 != hex.EncodeToString(wantAltSHA[:]) {
+				t.Fatalf("alt SHA mismatch (%s): got %s, want %x", modeName, rep.Outputs[0].AltOutputSHA256, wantAltSHA)
+			}
+			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+				t.Fatalf("resource lifecycle violation (%s): openFDs=%d activeMmaps=%d closedBeforeUnmap=%d",
+					modeName, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+			}
+		})
+	}
+
+	// Verify direct comparison catches a 1-byte non-deterministic flip on a later primary run
+	// and on a later alt run in the >2 MiB buffer.
+	t.Run("non_deterministic_primary", func(t *testing.T) {
+		tr := newChainMockTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, func(stageIdx int, inputs [][]byte, stageCall int) []byte {
+			out := applyStage(stageIdx, inputs[0])
+			if stageIdx == 1 && stageCall == 3 { // r=2 (second primary run)
+				out[len(out)-3] ^= 0x01
+			}
+			return out
+		})
+		if _, _, err := ExecuteChain(tr, manifest, [][]byte{inPrimary}, ChainExecOptions{
+			Warmup:    1,
+			Runs:      4,
+			InPlace:   true,
+			AltInputs: [][]byte{inAlt},
+		}); err == nil || !strings.Contains(err.Error(), "non-deterministic output") {
+			t.Fatalf("expected non-deterministic output error, got %v", err)
+		}
+	})
+
+	t.Run("non_deterministic_alt", func(t *testing.T) {
+		tr := newChainMockTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, func(stageIdx int, inputs [][]byte, stageCall int) []byte {
+			out := applyStage(stageIdx, inputs[0])
+			if stageIdx == 1 && stageCall == 4 { // r=3 (second alt run)
+				out[len(out)-5] ^= 0x02
+			}
+			return out
+		})
+		if _, _, err := ExecuteChain(tr, manifest, [][]byte{inPrimary}, ChainExecOptions{
+			Warmup:    1,
+			Runs:      4,
+			InPlace:   true,
+			AltInputs: [][]byte{inAlt},
+		}); err == nil || !strings.Contains(err.Error(), "non-deterministic alt-input") {
+			t.Fatalf("expected non-deterministic alt-input error, got %v", err)
+		}
+	})
 }
