@@ -48,26 +48,27 @@ private theorem mul_mod2_zero {a b : Nat} (hb : b % 2 = 0) : (a * b) % 2 = 0 :=
   ProofHelpers.mul_mod_zero_of_right hb
 
 private theorem lt_div2_of_two_mul_lt_even {i e : Nat} (he : e % 2 = 0) (hlt : 2 * i < e) :
-    i < e / 2 := by
-  obtain ⟨k, hk⟩ := Nat.dvd_of_mod_eq_zero he
-  rw [hk, Nat.mul_div_right _ (Nat.zero_lt_succ 1)]
-  exact Nat.lt_of_mul_lt_mul_left (hk ▸ hlt)
+    i < e / 2 :=
+  Nat.mul_div_right i Nat.two_pos ▸ div2_lt_of_lt_even he hlt
 
 private theorem disj_of_not_in_interval {lo hi x : Nat} (h : ¬(lo ≤ x ∧ x < hi)) :
     x < lo ∨ hi ≤ x :=
   if h1 : x < lo then Or.inl h1 else Or.inr (Nat.le_of_not_lt fun h2 => h ⟨Nat.le_of_not_lt h1, h2⟩)
 
-private theorem ex_axis_stride_ok (bad : Nat → Bool) {ext : Nat} {m : Except String UInt32}
+private theorem ex_axis_stride_bound (minS m : Nat) {ext : Nat} {mReg : Except String UInt32}
     {e1 : UInt32 → String} {e2 : String} {found : Bool} {sv : Nat}
     (h : (if ext > 1 then
-            (m >>= fun v => if bad v.toNat = true then Except.error (e1 v) else pure v.toNat)
+            (mReg >>= fun v => if (decide (v.toNat < minS) || v.toNat % m != 0) = true then Except.error (e1 v) else pure v.toNat)
           else if found = true then Except.error e2 else pure 0) = .ok sv) :
-    (ext > 1 → bad sv = false) ∧ (ext ≤ 1 → sv = 0) := by
+    (ext > 1 → minS ≤ sv ∧ sv % m = 0) ∧ (ext ≤ 1 → sv = 0) := by
   by_cases hgt : ext > 1
   · simp only [hgt, ↓reduceIte] at h
     obtain ⟨v, _, hv⟩ := ProofHelpers.except_bind_ok h
-    cases hb : bad v.toNat <;> simp only [hb, Bool.false_eq_true, ↓reduceIte] at hv
-    · cases hv; exact ⟨fun _ => hb, fun hle => absurd hgt (Nat.not_lt.mpr hle)⟩
+    cases hb : (decide (v.toNat < minS) || v.toNat % m != 0) <;>
+      simp only [hb, Bool.false_eq_true, ↓reduceIte] at hv
+    · cases hv
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq] at hb
+      exact ⟨fun _ => ⟨Nat.le_of_not_lt hb.1, hb.2⟩, fun hle => absurd hgt (Nat.not_lt.mpr hle)⟩
     · cases hv
   · simp only [hgt, ↓reduceIte] at h
     cases found
@@ -84,18 +85,14 @@ theorem ex_bind_mf {ε α β : Type} {x : Except ε α} {f : α → Except ε β
 
 theorem ex_ite_err {α : Type} {c : Bool} {msg : String} {k : Unit → Except String α} {r : α}
     (h : (if c = true then (Except.error msg >>= k) else k ()) = .ok r) :
-    c = false ∧ k () = .ok r := by
-  cases c with
-  | true => cases h
-  | false => exact ⟨rfl, h⟩
+    c = false ∧ k () = .ok r :=
+  ProofHelpers.except_ite_throw_ok h
 
 theorem ex_ite_prop_err {α : Type} {P : Prop} [Decidable P] {msg : String}
     {k : Unit → Except String α} {r : α}
     (h : (if P then (Except.error msg >>= k) else k ()) = .ok r) :
-    ¬ P ∧ k () = .ok r := by
-  by_cases hP : P
-  · simp [hP, bind, Except.bind] at h
-  · simp only [hP, ↓reduceIte] at h; exact ⟨hP, h⟩
+    ¬ P ∧ k () = .ok r :=
+  ProofHelpers.except_ite_prop_throw_ok h
 
 theorem ex_map_ok {ε α β : Type} {x : Except ε α} {f : α → β} {b : β}
     (h : (f <$> x) = .ok b) : ∃ a, x = .ok a ∧ f a = b :=
@@ -131,30 +128,89 @@ theorem mf_port_offset_in_extent {p : MemPort} {c h w ch y x : Nat}
     p.base ≤ p.offset ch y x ∧ p.offset ch y x + 1 < p.base + p.extent c h w :=
   port_offset_bounds hs hch hy hx
 
+private theorem opt_ite_none {α : Type} {c : Prop} [Decidable c] {e : Option α} {v : α}
+    (h : (if c then none else e) = some v) : ¬c ∧ e = some v := by
+  by_cases hc : c
+  · simp only [hc, ↓reduceIte] at h; cases h
+  · exact ⟨hc, by simpa only [hc, ↓reduceIte] using h⟩
+
+private theorem opt_ite_some {α : Type} {c : Prop} [Decidable c] {x v : α}
+    (h : (if c then some x else none) = some v) : c ∧ x = v := by
+  by_cases hc : c
+  · simp only [hc, ↓reduceIte, Option.some.injEq] at h; exact ⟨hc, h⟩
+  · simp only [hc, ↓reduceIte] at h; cases h
+
+private theorem opt_ite_cases {α : Type} {c : Prop} [Decidable c] {t e : Option α} {v : α} {P : Prop}
+    (h : (if c then t else e) = some v) (ht : c → t = some v → P) (he : ¬c → e = some v → P) : P := by
+  by_cases hc : c
+  · exact ht hc (by simpa only [hc, ↓reduceIte] using h)
+  · exact he hc (by simpa only [hc, ↓reduceIte] using h)
+
 private theorem mf_port_coordOf_bounds {p : MemPort} {c h w b ch y x : Nat}
     (hEq : p.coordOf c h w b = some (ch, y, x)) : ch < c ∧ y < h ∧ x < w := by
   unfold MemPort.coordOf at hEq
-  split at hEq
-  · cases hEq
-  · cases hl : p.layout <;> rw [hl] at hEq <;> dsimp only at hEq <;>
-    · split at hEq
-      · rename_i hc; cases hEq; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
-      · cases hEq
+  have hEq := (opt_ite_none hEq).2
+  cases hl : p.layout <;> rw [hl] at hEq <;> dsimp only at hEq <;>
+  · obtain ⟨hc, hv⟩ := opt_ite_some hEq
+    cases hv; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
+
+private def writeTargetBuf (st : ProgState) (target : MemTarget)
+    (wr : Surface UInt16 → Surface UInt16) : Except String ProgState :=
+  match target with
+  | .inputSurf _ _ => .error "cannot write to an input surface"
+  | .outputSurf addr _ =>
+    if st.outputs.any (fun q => q.1.sect.addr == addr) then
+      .ok { st with
+        outputs := st.outputs.map fun q =>
+          if q.1.sect.addr == addr then (q.1, wr q.2) else q }
+    else
+      .error s!"output surface at {toHex addr.toNat} not found in machine state"
+  | .l2 => .ok { st with l2 := wr st.l2 }
+  | .scratch _ => .ok { st with scratch := wr st.scratch }
+
+private theorem writeTargetBuf_congr (st : ProgState) (tgt : MemTarget)
+    {wr1 wr2 : Surface UInt16 → Surface UInt16} (hEq : ∀ buf, wr1 buf = wr2 buf) :
+    writeTargetBuf st tgt wr1 = writeTargetBuf st tgt wr2 := by
+  cases tgt with
+  | inputSurf _ _ => rfl
+  | outputSurf _ _ =>
+    dsimp only [writeTargetBuf]; split
+    · congr 1; congr 1; apply Array.map_congr_left; intro q _; split
+      · exact congrArg (q.1, ·) (hEq q.2)
+      · rfl
+    · rfl
+  | l2 => dsimp only [writeTargetBuf]; rw [hEq]
+  | scratch _ => dsimp only [writeTargetBuf]; rw [hEq]
+
+private theorem writeTargetBuf_with_l2 (st : ProgState) (l2' : Surface UInt16) {tgt : MemTarget}
+    (hne : tgt ≠ .l2) (wr : Surface UInt16 → Surface UInt16) :
+    writeTargetBuf { st with l2 := l2' } tgt wr =
+      (writeTargetBuf st tgt wr).map (fun st' => { st' with l2 := l2' }) := by
+  cases tgt with
+  | inputSurf _ _ => rfl
+  | outputSurf _ _ => dsimp only [writeTargetBuf]; split <;> rfl
+  | l2 => exact absurd rfl hne
+  | scratch _ => rfl
+
+private theorem writeTargetBuf_nonL2_l2 {st st' : ProgState} {tgt : MemTarget}
+    (hne : tgt ≠ .l2) {wr : Surface UInt16 → Surface UInt16}
+    (hOk : writeTargetBuf st tgt wr = .ok st') : st'.l2 = st.l2 := by
+  cases tgt with
+  | inputSurf _ _ => cases hOk
+  | outputSurf _ _ => dsimp only [writeTargetBuf] at hOk; split at hOk <;> cases hOk; rfl
+  | l2 => exact absurd rfl hne
+  | scratch _ => cases hOk; rfl
 
 theorem writeRegion_val_congr (buf : Surface UInt16) (p : MemPort) (c h w ext : Nat)
     {v1 v2 : Nat → Nat → Nat → Option UInt16}
     (hEq : ∀ ch < c, ∀ y < h, ∀ x < w, v1 ch y x = v2 ch y x) :
-    writeRegion buf p c h w ext v1 = writeRegion buf p c h w ext v2 := by
-  unfold writeRegion
-  apply Array.ext
-  · simp only [Array.size_ofFn]
-  · intro i _ _
-    simp only [Array.getElem_ofFn]
-    cases hc : p.coordOf c h w (2 * i) with
+    writeRegion buf p c h w ext v1 = writeRegion buf p c h w ext v2 :=
+  congrArg Array.ofFn <| funext fun i => by
+    cases hc : p.coordOf c h w (2 * i.val) with
     | none => rfl
     | some coord =>
       rcases coord with ⟨ch, y, x⟩
-      have ⟨hch, hy, hx⟩ := mf_port_coordOf_bounds hc
+      obtain ⟨hch, hy, hx⟩ := mf_port_coordOf_bounds hc
       exact hEq ch hch y hy x hx
 
 theorem writeRegion_getD_outside (buf : Surface UInt16) {p : MemPort} {c h w i : Nat}
@@ -196,6 +252,10 @@ theorem poisonRange_size (buf : Surface UInt16) (lo hi : Nat) :
     (poisonRange buf lo hi).size = buf.size := by
   simp only [poisonRange, Array.size_ofFn]
 
+private theorem ite_none_comm {α : Type} (p q : Prop) [Decidable p] [Decidable q] (x : Option α) :
+    (if p then none else if q then none else x) = (if q then none else if p then none else x) := by
+  by_cases hp : p <;> by_cases hq : q <;> simp only [hp, hq, ↓reduceIte]
+
 private theorem poisonRange_comm (buf : Surface UInt16) (lo1 hi1 lo2 hi2 : Nat) :
     poisonRange (poisonRange buf lo1 hi1) lo2 hi2 =
     poisonRange (poisonRange buf lo2 hi2) lo1 hi1 := by
@@ -206,8 +266,7 @@ private theorem poisonRange_comm (buf : Surface UInt16) (lo1 hi1 lo2 hi2 : Nat) 
     have hlt : i < buf.size := by simpa only [Array.size_ofFn] using hiL
     simp only [Array.getElem_ofFn, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hlt,
       ↓reduceDIte, Option.getD_some]
-    by_cases h1 : lo1 ≤ 2 * i ∧ 2 * i < hi1 <;> by_cases h2 : lo2 ≤ 2 * i ∧ 2 * i < hi2 <;>
-      simp [h1, h2]
+    exact ite_none_comm _ _ _
 
 private theorem poisonRange_poisonRanges_comm (buf : Surface UInt16) (lo hi : Nat) (rs : List L2Range) :
     poisonRange (poisonRanges buf rs) lo hi = poisonRanges (poisonRange buf lo hi) rs := by
@@ -280,6 +339,38 @@ theorem writeRegion_poisonRanges_comm (rs : List L2Range) (buf : Surface UInt16)
         Bool.false_eq_true, ↓reduceIte])
     (fun _ _ _ hEq => by cases p.coordOf c h w _ <;> simp only [hEq])
 
+private theorem writeRegion_getElem (buf : Surface UInt16) (p : MemPort) (c h w ext : Nat)
+    (val : Nat → Nat → Nat → Option UInt16) (i : Nat)
+    (hi : i < (writeRegion buf p c h w ext val).size) :
+    (writeRegion buf p c h w ext val)[i] =
+      match p.coordOf c h w (2 * i) with
+      | some (ch, y, x) => val ch y x
+      | none => if p.inWrittenRow c h w ext (2 * i) then none else buf.getD i none := by
+  simp only [writeRegion, Array.getElem_ofFn]; rfl
+
+private theorem writeRegion_getElem_of_out {buf : Surface UInt16}
+    {p1 p2 : MemPort} {c1 h1 w1 c2 h2 w2 i : Nat}
+    (hs1 : mfPortStridesOk p1 c1 h1 w1)
+    (hs2 : mfPortStridesOk p2 c2 h2 w2) (hc2 : 0 < c2) (hh2 : 0 < h2) (hw2 : 0 < w2)
+    (hIn1 : p1.base ≤ 2 * i ∧ 2 * i < p1.base + p1.extent c1 h1 w1)
+    (hOut2 : 2 * i < p2.base ∨ p2.base + p2.extent c2 h2 w2 ≤ 2 * i)
+    (v1 v2 : Nat → Nat → Nat → Option UInt16) :
+    (match p2.coordOf c2 h2 w2 (2 * i) with
+     | some (ch, y, x) => v2 ch y x
+     | none => if p2.inWrittenRow c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) then none
+               else (writeRegion buf p1 c1 h1 w1 (p1.extent c1 h1 w1) v1).getD i none) =
+    (match p1.coordOf c1 h1 w1 (2 * i) with
+     | some (ch, y, x) => v1 ch y x
+     | none => if p1.inWrittenRow c1 h1 w1 (p1.extent c1 h1 w1) (2 * i) then none
+               else (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2).getD i none) := by
+  have hlt1 : i < max buf.size ((p1.base + p1.extent c1 h1 w1) / 2) :=
+    Nat.lt_of_lt_of_le (lt_div2_of_two_mul_lt_even (mf_port_base_ext_even hs1) hIn1.2) (Nat.le_max_right _ _)
+  rw [port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2,
+    port_inWrittenRow_false_of_disjoint p2 c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) hOut2,
+    writeRegion_getD_outside buf hs2 hc2 hh2 hw2 hOut2 v2]
+  simp only [Bool.false_eq_true, ↓reduceIte, writeRegion, Array.getD_eq_getD_getElem?,
+    Array.getElem?_ofFn, hlt1, ↓reduceDIte, Option.getD_some]; rfl
+
 theorem writeRegion_writeRegion_comm (buf : Surface UInt16)
     {p1 p2 : MemPort} {c1 h1 w1 c2 h2 w2 : Nat}
     (hs1 : mfPortStridesOk p1 c1 h1 w1) (hc1 : 0 < c1) (hh1 : 0 < h1) (hw1 : 0 < w1)
@@ -288,44 +379,14 @@ theorem writeRegion_writeRegion_comm (buf : Surface UInt16)
     (v1 v2 : Nat → Nat → Nat → Option UInt16) :
     writeRegion (writeRegion buf p1 c1 h1 w1 (p1.extent c1 h1 w1) v1) p2 c2 h2 w2 (p2.extent c2 h2 w2) v2 =
     writeRegion (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2) p1 c1 h1 w1 (p1.extent c1 h1 w1) v1 := by
-  have hev1 := mf_port_base_ext_even hs1
-  have hev2 := mf_port_base_ext_even hs2
   apply Array.ext
   · simp only [writeRegion, Array.size_ofFn, Nat.max_assoc, Nat.max_comm ((p1.base + p1.extent c1 h1 w1) / 2)]
-  · intro i hiL hiR
-    have hL : (writeRegion (writeRegion buf p1 c1 h1 w1 (p1.extent c1 h1 w1) v1) p2 c2 h2 w2 (p2.extent c2 h2 w2) v2)[i] =
-        match p2.coordOf c2 h2 w2 (2 * i) with
-        | some (ch, y, x) => v2 ch y x
-        | none =>
-          if p2.inWrittenRow c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) then none
-          else (writeRegion buf p1 c1 h1 w1 (p1.extent c1 h1 w1) v1).getD i none := by
-      simp only [writeRegion, Array.getElem_ofFn]; rfl
-    have hR : (writeRegion (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2) p1 c1 h1 w1 (p1.extent c1 h1 w1) v1)[i] =
-        match p1.coordOf c1 h1 w1 (2 * i) with
-        | some (ch, y, x) => v1 ch y x
-        | none =>
-          if p1.inWrittenRow c1 h1 w1 (p1.extent c1 h1 w1) (2 * i) then none
-          else (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2).getD i none := by
-      simp only [writeRegion, Array.getElem_ofFn]; rfl
-    rw [hL, hR]
+  · intro i _ _
+    rw [writeRegion_getElem, writeRegion_getElem]
     by_cases hIn1 : p1.base ≤ 2 * i ∧ 2 * i < p1.base + p1.extent c1 h1 w1
-    · have hOut2 := out_of_interval_of_disj hDisj hIn1
-      have hlt1 : i < max buf.size ((p1.base + p1.extent c1 h1 w1) / 2) :=
-        Nat.lt_of_lt_of_le (lt_div2_of_two_mul_lt_even hev1 hIn1.2) (Nat.le_max_right _ _)
-      rw [port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2,
-        port_inWrittenRow_false_of_disjoint p2 c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) hOut2,
-        writeRegion_getD_outside buf hs2 hc2 hh2 hw2 hOut2 v2]
-      simp only [Bool.false_eq_true, ↓reduceIte, writeRegion, Array.getD_eq_getD_getElem?,
-        Array.getElem?_ofFn, hlt1, ↓reduceDIte, Option.getD_some]; rfl
+    · exact writeRegion_getElem_of_out hs1 hs2 hc2 hh2 hw2 hIn1 (out_of_interval_of_disj hDisj hIn1) v1 v2
     · by_cases hIn2 : p2.base ≤ 2 * i ∧ 2 * i < p2.base + p2.extent c2 h2 w2
-      · have hOut1 := out_of_interval_of_disj hDisj.symm hIn2
-        have hlt2 : i < max buf.size ((p2.base + p2.extent c2 h2 w2) / 2) :=
-          Nat.lt_of_lt_of_le (lt_div2_of_two_mul_lt_even hev2 hIn2.2) (Nat.le_max_right _ _)
-        rw [port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1,
-          port_inWrittenRow_false_of_disjoint p1 c1 h1 w1 (p1.extent c1 h1 w1) (2 * i) hOut1,
-          writeRegion_getD_outside buf hs1 hc1 hh1 hw1 hOut1 v1]
-        simp only [Bool.false_eq_true, ↓reduceIte, writeRegion, Array.getD_eq_getD_getElem?,
-          Array.getElem?_ofFn, hlt2, ↓reduceDIte, Option.getD_some]; rfl
+      · exact (writeRegion_getElem_of_out hs2 hs1 hc1 hh1 hw1 hIn2 (out_of_interval_of_disj hDisj.symm hIn2) v2 v1).symm
       · have hOut1 := disj_of_not_in_interval hIn1
         have hOut2 := disj_of_not_in_interval hIn2
         simp only [port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1,
@@ -378,7 +439,7 @@ theorem bcastIdx_lt {c c1 ch : Nat} (hc : 0 < c) (h1 : c1 = 1 ∨ c1 = c) (hch :
     bcastIdx c1 ch < c1 := by
   unfold bcastIdx
   rcases h1 with rfl | rfl
-  · simp
+  · exact Nat.zero_lt_one
   · split
     · exact hc
     · exact hch
@@ -426,7 +487,7 @@ private theorem list_all_range_mul (a b : Nat) (p : Nat → Nat → Bool) :
     simp only [Nat.mul_zero, List.range_zero, List.all_nil]
     induction a with
     | zero => rfl
-    | succ n ih => simp [List.range_succ, List.all_append, ih]
+    | succ n ih => simp only [List.range_succ, List.all_append, List.all_cons, List.all_nil, Bool.and_true, ih]
   | succ b' =>
     have hb : 0 < b' + 1 := Nat.succ_pos b'
     rw [Bool.eq_iff_iff]
@@ -485,7 +546,7 @@ theorem peRedSrc_offset_even {p : PeRedSrcPort} {sN sC sH sD w : Nat}
     p.offset n c h d x % 2 = 0 := by
   unfold PeRedSrcPort.offset peRedSrcStridesOk at *
   rcases hs with ⟨hb, hrest⟩
-  have ⟨hn2, hc2, hh2, hd2⟩ :
+  obtain ⟨hn2, hc2, hh2, hd2⟩ :
       p.nStride % 2 = 0 ∧ p.cStride % 2 = 0 ∧ p.hStride % 2 = 0 ∧ p.dStride % 2 = 0 := by
     cases hL2 : p.isL2 <;> simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hrest
     · rcases hrest with ⟨_, hh1, hh0, hc1, hc0, hd1, hd0, hn1, hn0⟩
@@ -519,16 +580,22 @@ theorem peRedSrc_offset_in_extent {p : PeRedSrcPort} {sN sC sH sD w n c h d x : 
   have h4 := mul_le_pred_mul (s := p.dStride) hd
   have hsum : n * p.nStride + c * p.cStride + h * p.hStride + d * p.dStride + 2 * x + 1 <
       (sC - 1) * p.cStride + (sH - 1) * p.hStride + (sD - 1) * p.dStride + (sN - 1) * p.nStride + 2 * w := by
-    have hle := Nat.add_le_add (Nat.add_le_add (Nat.add_le_add h2 h3) h4) h1
-    have hlt := add_lt_of_le_lt hle (two_mul_add_one_lt hx)
-    simpa only [Nat.add_comm, Nat.add_left_comm, Nat.add_assoc] using hlt
+    have h4a : n * p.nStride + c * p.cStride + h * p.hStride + d * p.dStride ≤
+        (sC - 1) * p.cStride + (sH - 1) * p.hStride + (sD - 1) * p.dStride + (sN - 1) * p.nStride := by
+      have hnc : n * p.nStride + c * p.cStride ≤ (sC - 1) * p.cStride + (sN - 1) * p.nStride :=
+        Nat.add_comm ((sN - 1) * p.nStride) _ ▸ Nat.add_le_add h1 h2
+      have h3a := Nat.add_le_add (Nat.add_le_add hnc h3) h4
+      rw [Nat.add_right_comm ((sC - 1) * p.cStride) ((sN - 1) * p.nStride),
+          Nat.add_right_comm (_ + _) ((sN - 1) * p.nStride)] at h3a
+      exact h3a
+    rw [Nat.add_assoc _ (2 * x) 1]
+    exact add_lt_of_le_lt h4a (two_mul_add_one_lt hx)
   cases hL2 : p.isL2
   · simp only [Bool.false_eq_true, ↓reduceIte]
     have hle : (sC - 1) * p.cStride + (sH - 1) * p.hStride + (sD - 1) * p.dStride + (sN - 1) * p.nStride + 2 * w ≤
         (sH - 1) * p.hStride + (sC - 1) * p.cStride + (sD - 1) * p.dStride + (sN - 1) * p.nStride + alignUp (2 * w) 64 := by
-      have := Nat.add_le_add_left (alignUp_ge (2 * w) 64)
-        ((sC - 1) * p.cStride + (sH - 1) * p.hStride + (sD - 1) * p.dStride + (sN - 1) * p.nStride)
-      simpa only [Nat.add_comm, Nat.add_left_comm, Nat.add_assoc] using this
+      rw [Nat.add_comm ((sH - 1) * p.hStride) ((sC - 1) * p.cStride)]
+      exact Nat.add_le_add_left (alignUp_ge (2 * w) 64) _
     exact Nat.lt_of_lt_of_le hsum hle
   · simp only [↓reduceIte]
     exact Nat.lt_of_lt_of_le hsum (Nat.le_trans
@@ -563,32 +630,18 @@ theorem peRedDst_coordOf_bounds {p : PeRedDstPort} {sN sC b n c : Nat}
     (hN : 0 < sN) (hC : 0 < sC)
     (hEq : p.coordOf sN sC b = some (n, c)) : n < sN ∧ c < sC := by
   unfold PeRedDstPort.coordOf at hEq
-  by_cases hlt : b < p.base
-  · simp only [hlt, ↓reduceIte] at hEq; cases hEq
-  simp only [hlt, ↓reduceIte] at hEq
-  cases h11 : (sN == 1 && sC == 1) <;> simp only [h11, Bool.false_eq_true, ↓reduceIte] at hEq
-  · cases hN1 : (sN == 1) <;> simp only [hN1, Bool.false_eq_true, ↓reduceIte] at hEq
-    · cases hC1 : (sC == 1) <;> simp only [hC1, Bool.false_eq_true, ↓reduceIte] at hEq
-      · by_cases hOrd : p.cStride ≥ sN * p.nStride <;> simp only [hOrd, ↓reduceIte] at hEq
-        · cases hc : ((b - p.base) % p.cStride / p.nStride < sN && (b - p.base) / p.cStride < sC &&
-              (b - p.base) % p.cStride % p.nStride == 0) <;> simp only [hc, Bool.false_eq_true, ↓reduceIte] at hEq
-          · cases hEq
-          · cases hEq; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1.1, hc.1.2⟩
-        · cases hc : ((b - p.base) / p.nStride < sN && (b - p.base) % p.nStride / p.cStride < sC &&
-              (b - p.base) % p.nStride % p.cStride == 0) <;> simp only [hc, Bool.false_eq_true, ↓reduceIte] at hEq
-          · cases hEq
-          · cases hEq; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1.1, hc.1.2⟩
-      · cases hc : ((b - p.base) / p.nStride < sN && (b - p.base) % p.nStride == 0) <;>
-          simp only [hc, Bool.false_eq_true, ↓reduceIte] at hEq
-        · cases hEq
-        · cases hEq; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1, hC⟩
-    · cases hc : ((b - p.base) / p.cStride < sC && (b - p.base) % p.cStride == 0) <;>
-        simp only [hc, Bool.false_eq_true, ↓reduceIte] at hEq
-      · cases hEq
-      · cases hEq; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hN, hc.1⟩
-  · cases hbe : (b == p.base) <;> simp only [hbe, Bool.false_eq_true, ↓reduceIte] at hEq
-    · cases hEq
-    · cases hEq; exact ⟨hN, hC⟩
+  have hEq := (opt_ite_none hEq).2
+  refine opt_ite_cases hEq (fun _ h => ?_) (fun _ hEq => ?_)
+  · obtain ⟨_, hv⟩ := opt_ite_some h; cases hv; exact ⟨hN, hC⟩
+  · refine opt_ite_cases hEq (fun _ h => ?_) (fun _ hEq => ?_)
+    · obtain ⟨hc, hv⟩ := opt_ite_some h; cases hv
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hN, hc.1⟩
+    · refine opt_ite_cases hEq (fun _ h => ?_) (fun _ hEq => ?_)
+      · obtain ⟨hc, hv⟩ := opt_ite_some h; cases hv
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1, hC⟩
+      · refine opt_ite_cases hEq (fun _ h => ?_) (fun _ h => ?_) <;>
+        · obtain ⟨hc, hv⟩ := opt_ite_some h; cases hv
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1.1, hc.1.2⟩
 
 private theorem peRedDst_l2_strides {p : PeRedDstPort} {sN sC : Nat}
     (hs : peRedDstStridesOk p sN sC) (hL2 : p.isL2 = true) :
@@ -611,17 +664,13 @@ theorem peRedDst_coordOf_disjoint {p : PeRedDstPort} {sN sC b : Nat}
 theorem writePeRedDstRegion_val_congr (buf : Surface UInt16) (p : PeRedDstPort) (sN sC ext : Nat)
     (hN : 0 < sN) (hC : 0 < sC) {v1 v2 : Nat → Nat → Option UInt16}
     (hEq : ∀ n < sN, ∀ c < sC, v1 n c = v2 n c) :
-    writePeRedDstRegion buf p sN sC ext v1 = writePeRedDstRegion buf p sN sC ext v2 := by
-  unfold writePeRedDstRegion
-  apply Array.ext
-  · simp only [Array.size_ofFn]
-  · intro i _ _
-    simp only [Array.getElem_ofFn]
-    cases hc : p.coordOf sN sC (2 * i) with
+    writePeRedDstRegion buf p sN sC ext v1 = writePeRedDstRegion buf p sN sC ext v2 :=
+  congrArg Array.ofFn <| funext fun i => by
+    cases hc : p.coordOf sN sC (2 * i.val) with
     | none => rfl
     | some coord =>
       rcases coord with ⟨n, c⟩
-      have ⟨hn, hc'⟩ := peRedDst_coordOf_bounds hN hC hc
+      obtain ⟨hn, hc'⟩ := peRedDst_coordOf_bounds hN hC hc
       exact hEq n hn c hc'
 
 theorem writePeRedDstRegion_getD_outside (buf : Surface UInt16) {p : PeRedDstPort} {sN sC i : Nat}
@@ -651,50 +700,22 @@ theorem writePeRedDstRegion_poisonRanges_comm (rs : List L2Range) (buf : Surface
 theorem writePeRedBuf_val_congr (st : ProgState) (p : PeRedDstPort) (sN sC : Nat)
     (hN : 0 < sN) (hC : 0 < sC) {v1 v2 : Nat → Nat → Option UInt16}
     (hEq : ∀ n < sN, ∀ c < sC, v1 n c = v2 n c) :
-    st.writePeRedBuf p sN sC v1 = st.writePeRedBuf p sN sC v2 := by
-  cases p with
-  | mk tgt base nS cS isL2 =>
-    cases tgt with
-    | inputSurf _ _ => rfl
-    | outputSurf addr _ =>
-      simp only [ProgState.writePeRedBuf]
-      split
-      · congr 1; congr 1
-        apply Array.map_congr_left; intro q _
-        split
-        · congr 1; exact writePeRedDstRegion_val_congr _ _ _ _ _ hN hC hEq
-        · rfl
-      · rfl
-    | l2 =>
-      simp only [ProgState.writePeRedBuf]
-      congr 1; congr 1; exact writePeRedDstRegion_val_congr _ _ _ _ _ hN hC hEq
-    | scratch _ =>
-      simp only [ProgState.writePeRedBuf]
-      congr 1; congr 1; exact writePeRedDstRegion_val_congr _ _ _ _ _ hN hC hEq
+    st.writePeRedBuf p sN sC v1 = st.writePeRedBuf p sN sC v2 :=
+  writeTargetBuf_congr st p.target
+    (wr1 := fun buf => writePeRedDstRegion buf p sN sC (p.extent sN sC) v1)
+    (wr2 := fun buf => writePeRedDstRegion buf p sN sC (p.extent sN sC) v2)
+    fun _ => writePeRedDstRegion_val_congr _ _ _ _ _ hN hC hEq
 
 theorem writePeRedBuf_with_l2 (st : ProgState) (l2' : Surface UInt16) {p : PeRedDstPort}
     (hne : p.target ≠ .l2) (sN sC : Nat) (val : Nat → Nat → Option UInt16) :
     ({ st with l2 := l2' }).writePeRedBuf p sN sC val =
-      (st.writePeRedBuf p sN sC val).map (fun st' => { st' with l2 := l2' }) := by
-  cases p with
-  | mk tgt base nS cS isL2 =>
-    dsimp only at hne
-    cases tgt <;> simp [ProgState.writePeRedBuf, Except.map] at hne ⊢
-    split <;> rfl
+      (st.writePeRedBuf p sN sC val).map (fun st' => { st' with l2 := l2' }) :=
+  writeTargetBuf_with_l2 st l2' hne (fun buf => writePeRedDstRegion buf p sN sC (p.extent sN sC) val)
 
 theorem writePeRedBuf_nonL2_l2 {st st' : ProgState} {p : PeRedDstPort}
     (hne : p.target ≠ .l2) {sN sC : Nat} {val : Nat → Nat → Option UInt16}
-    (hOk : st.writePeRedBuf p sN sC val = .ok st') : st'.l2 = st.l2 := by
-  cases p with
-  | mk tgt base nS cS isL2 =>
-    dsimp only at hne
-    cases tgt with
-    | inputSurf _ _ => simp [ProgState.writePeRedBuf] at hOk
-    | outputSurf _ _ =>
-      simp only [ProgState.writePeRedBuf] at hOk
-      split at hOk <;> cases hOk; rfl
-    | l2 => exact absurd rfl hne
-    | scratch _ => simp only [ProgState.writePeRedBuf] at hOk; cases hOk; rfl
+    (hOk : st.writePeRedBuf p sN sC val = .ok st') : st'.l2 = st.l2 :=
+  writeTargetBuf_nonL2_l2 hne (wr := fun buf => writePeRedDstRegion buf p sN sC (p.extent sN sC) val) hOk
 
 -- ============================================================================
 -- 1c. Generalized 4D NE View & Dynamic Runtime-Kernel NE MatMul Port/Eval Helpers
@@ -721,7 +742,7 @@ theorem neViewSrc_offset_even {p : NeViewSrcPort} {batchN c h w : Nat}
     p.offset ni ch y x % 2 = 0 := by
   unfold NeViewSrcPort.offset neViewSrcStridesOk at *
   rcases hs with ⟨hb, hrest⟩
-  have ⟨hn2, hc2, hh2⟩ : p.nStride % 2 = 0 ∧ p.cStride % 2 = 0 ∧ p.hStride % 2 = 0 := by
+  obtain ⟨hn2, hc2, hh2⟩ : p.nStride % 2 = 0 ∧ p.cStride % 2 = 0 ∧ p.hStride % 2 = 0 := by
     cases hL2 : p.isL2 <;> simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hrest
     · rcases hrest with ⟨_, hh, hc, hn⟩
       exact ⟨mod2_of_mod64 hn, mod2_of_mod64 hc, mod2_of_mod64 hh⟩
@@ -744,12 +765,20 @@ theorem neViewSrc_offset_in_extent {p : NeViewSrcPort} {batchN c h w ni ch y x :
   rw [Nat.add_assoc p.base, Nat.add_assoc p.base, Nat.add_assoc p.base, Nat.add_assoc p.base]
   apply Nat.add_lt_add_left
   cases hL2 : p.isL2 <;> simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hrest ⊢
-  · have hle := Nat.add_le_add (Nat.add_le_add (mul_le_pred_mul (s := p.hStride) hh)
-      (mul_le_pred_mul (s := p.cStride) hc)) (mul_le_pred_mul (s := p.nStride) hn)
+  · have hle : ni * p.nStride + ch * p.cStride + y * p.hStride ≤
+        (batchN - 1) * p.nStride + (c - 1) * p.cStride + (h - 1) * p.hStride :=
+      Nat.add_le_add (Nat.add_le_add (mul_le_pred_mul (s := p.nStride) hn)
+        (mul_le_pred_mul (s := p.cStride) hc)) (mul_le_pred_mul (s := p.hStride) hh)
     have hlt := add_lt_of_le_lt hle (two_mul_add_one_lt hx)
     have hlt' : ni * p.nStride + ch * p.cStride + y * p.hStride + 2 * x + 1 <
         2 * w + (h - 1) * p.hStride + (c - 1) * p.cStride + (batchN - 1) * p.nStride := by
-      simpa only [Nat.add_comm, Nat.add_left_comm, Nat.add_assoc] using hlt
+      rw [Nat.add_assoc _ (2 * x) 1]
+      refine Nat.lt_of_lt_of_eq hlt ?_
+      rw [Nat.add_comm ((batchN - 1) * p.nStride) ((c - 1) * p.cStride),
+          Nat.add_right_comm ((c - 1) * p.cStride) ((batchN - 1) * p.nStride),
+          Nat.add_comm ((c - 1) * p.cStride) ((h - 1) * p.hStride),
+          Nat.add_right_comm ((h - 1) * p.hStride + (c - 1) * p.cStride) ((batchN - 1) * p.nStride),
+          Nat.add_comm _ (2 * w), Nat.add_assoc (2 * w), Nat.add_assoc (2 * w), ← Nat.add_assoc (2 * w)]
     exact Nat.lt_of_lt_of_le hlt' (alignUp_ge _ 64)
   · rcases hrest with ⟨_, _, hn0, hcE, hhE⟩
     have hw2 : 2 * x + 1 < p.cStride :=
@@ -779,23 +808,35 @@ theorem neViewDst_base_ext_even {p : NeViewDstPort} {batchN outC h outW : Nat}
     unfold NeViewDstPort.extent; cases p.isL2 <;> exact alignUp_dvd_64 _
   exact add_mod2_zero (mod2_of_mod64 hs.1) (mod2_of_mod64 he)
 
+private theorem neView_unpack_bounds (p : NeViewDstPort) (batchN outC h vc vb va ni oc y : Nat)
+    (hc : vc < (p.orderedAxes batchN outC h).2.2.2.2.1)
+    (hb : vb < (p.orderedAxes batchN outC h).2.2.1)
+    (ha : va < (p.orderedAxes batchN outC h).1)
+    (hv : p.axisOrder.unpack vc vb va = (ni, oc, y)) :
+    ni < batchN ∧ oc < outC ∧ y < h := by
+  cases p with
+  | mk _ _ _ _ _ _ ord =>
+    cases ord <;> (rcases hv with ⟨rfl, rfl, rfl⟩)
+    · exact ⟨hc, hb, ha⟩
+    · exact ⟨hc, ha, hb⟩
+    · exact ⟨hb, hc, ha⟩
+    · exact ⟨ha, hc, hb⟩
+    · exact ⟨hb, ha, hc⟩
+    · exact ⟨ha, hb, hc⟩
+
 theorem neViewDst_coordOf_bounds {p : NeViewDstPort} {batchN outC h outW b ni oc y ox : Nat}
     (hEq : p.coordOf batchN outC h outW b = some (ni, oc, y, ox)) :
     ni < batchN ∧ oc < outC ∧ y < h ∧ ox < outW := by
   unfold NeViewDstPort.coordOf at hEq
-  split at hEq
-  · cases hEq
-  · dsimp only at hEq
-    split at hEq
-    · rename_i hcond
-      rcases hcond with ⟨hc, hb, ha, _, hox⟩
-      cases p with
-      | mk tgt base nS cS hS isL2 ord =>
-        cases ord <;>
-          (simp only [NeViewDstPort.orderedAxes, NeViewAxisOrder.unpack, Option.some.injEq, Prod.mk.injEq] at hc hb ha hox hEq
-           rcases hEq with ⟨rfl, rfl, rfl, rfl⟩
-           exact ⟨by assumption, by assumption, by assumption, hox⟩)
-    · cases hEq
+  have hEq := (opt_ite_none hEq).2
+  dsimp only at hEq
+  obtain ⟨⟨hc, hb, ha, _, hox⟩, hv⟩ := opt_ite_some hEq
+  rcases Prod.mk.inj hv with ⟨hni, hrest⟩
+  rcases Prod.mk.inj hrest with ⟨hoc, hrest2⟩
+  rcases Prod.mk.inj hrest2 with ⟨hy, hoxEq⟩
+  obtain ⟨h1, h2, h3⟩ := neView_unpack_bounds p batchN outC h _ _ _ ni oc y hc hb ha
+    (Prod.ext hni (Prod.ext hoc hy))
+  exact ⟨h1, h2, h3, hoxEq ▸ hox⟩
 
 theorem neViewDst_coordOf_disjoint {p : NeViewDstPort} {batchN outC h outW b : Nat}
     (hs : neViewDstStridesOk p batchN outC h outW)
@@ -813,17 +854,13 @@ theorem writeNeViewDstRegion_val_congr (buf : Surface UInt16) (p : NeViewDstPort
     (batchN outC h outW ext : Nat) {v1 v2 : Nat → Nat → Nat → Nat → Option UInt16}
     (hEq : ∀ ni < batchN, ∀ oc < outC, ∀ y < h, ∀ ox < outW, v1 ni oc y ox = v2 ni oc y ox) :
     writeNeViewDstRegion buf p batchN outC h outW ext v1 =
-    writeNeViewDstRegion buf p batchN outC h outW ext v2 := by
-  unfold writeNeViewDstRegion
-  apply Array.ext
-  · simp only [Array.size_ofFn]
-  · intro i _ _
-    simp only [Array.getElem_ofFn]
-    cases hc : p.coordOf batchN outC h outW (2 * i) with
+    writeNeViewDstRegion buf p batchN outC h outW ext v2 :=
+  congrArg Array.ofFn <| funext fun i => by
+    cases hc : p.coordOf batchN outC h outW (2 * i.val) with
     | none => rfl
     | some coord =>
       rcases coord with ⟨ni, oc, y, ox⟩
-      have ⟨hni, hoc, hy, hox⟩ := neViewDst_coordOf_bounds hc
+      obtain ⟨hni, hoc, hy, hox⟩ := neViewDst_coordOf_bounds hc
       exact hEq ni hni oc hoc y hy ox hox
 
 theorem writeNeViewDstRegion_getD_outside (buf : Surface UInt16) {p : NeViewDstPort}
@@ -854,48 +891,24 @@ theorem writeNeViewDstRegion_poisonRanges_comm (rs : List L2Range) (buf : Surfac
 theorem writeNeViewBuf_val_congr (st : ProgState) (p : NeViewDstPort) (batchN outC h outW : Nat)
     {v1 v2 : Nat → Nat → Nat → Nat → Option UInt16}
     (hEq : ∀ ni < batchN, ∀ oc < outC, ∀ y < h, ∀ ox < outW, v1 ni oc y ox = v2 ni oc y ox) :
-    st.writeNeViewBuf p batchN outC h outW v1 = st.writeNeViewBuf p batchN outC h outW v2 := by
-  cases p with
-  | mk tgt base nS cS hS isL2 ord =>
-    cases tgt with
-    | inputSurf _ _ => rfl
-    | outputSurf addr _ =>
-      simp only [ProgState.writeNeViewBuf]
-      split
-      · congr 1; congr 1; apply Array.map_congr_left; intro q _; split
-        · congr 1; exact writeNeViewDstRegion_val_congr _ _ _ _ _ _ _ hEq
-        · rfl
-      · rfl
-    | l2 =>
-      simp only [ProgState.writeNeViewBuf]
-      congr 1; congr 1; exact writeNeViewDstRegion_val_congr _ _ _ _ _ _ _ hEq
-    | scratch _ =>
-      simp only [ProgState.writeNeViewBuf]
-      congr 1; congr 1; exact writeNeViewDstRegion_val_congr _ _ _ _ _ _ _ hEq
+    st.writeNeViewBuf p batchN outC h outW v1 = st.writeNeViewBuf p batchN outC h outW v2 :=
+  writeTargetBuf_congr st p.target
+    (wr1 := fun buf => writeNeViewDstRegion buf p batchN outC h outW (p.extent batchN outC h outW) v1)
+    (wr2 := fun buf => writeNeViewDstRegion buf p batchN outC h outW (p.extent batchN outC h outW) v2)
+    fun _ => writeNeViewDstRegion_val_congr _ _ _ _ _ _ _ hEq
 
 theorem writeNeViewBuf_with_l2 (st : ProgState) (l2' : Surface UInt16) {p : NeViewDstPort}
     (hne : p.target ≠ .l2) (batchN outC h outW : Nat) (val : Nat → Nat → Nat → Nat → Option UInt16) :
     ({ st with l2 := l2' }).writeNeViewBuf p batchN outC h outW val =
-      (st.writeNeViewBuf p batchN outC h outW val).map (fun st' => { st' with l2 := l2' }) := by
-  cases p with
-  | mk tgt base nS cS hS isL2 ord =>
-    dsimp only at hne
-    cases tgt <;> simp [ProgState.writeNeViewBuf, Except.map] at hne ⊢
-    split <;> rfl
+      (st.writeNeViewBuf p batchN outC h outW val).map (fun st' => { st' with l2 := l2' }) :=
+  writeTargetBuf_with_l2 st l2' hne
+    (fun buf => writeNeViewDstRegion buf p batchN outC h outW (p.extent batchN outC h outW) val)
 
 theorem writeNeViewBuf_nonL2_l2 {st st' : ProgState} {p : NeViewDstPort}
     (hne : p.target ≠ .l2) {batchN outC h outW : Nat} {val : Nat → Nat → Nat → Nat → Option UInt16}
-    (hOk : st.writeNeViewBuf p batchN outC h outW val = .ok st') : st'.l2 = st.l2 := by
-  cases p with
-  | mk tgt base nS cS hS isL2 ord =>
-    dsimp only at hne
-    cases tgt with
-    | inputSurf _ _ => simp [ProgState.writeNeViewBuf] at hOk
-    | outputSurf _ _ =>
-      simp only [ProgState.writeNeViewBuf] at hOk
-      split at hOk <;> cases hOk; rfl
-    | l2 => exact absurd rfl hne
-    | scratch _ => simp only [ProgState.writeNeViewBuf] at hOk; cases hOk; rfl
+    (hOk : st.writeNeViewBuf p batchN outC h outW val = .ok st') : st'.l2 = st.l2 :=
+  writeTargetBuf_nonL2_l2 hne
+    (wr := fun buf => writeNeViewDstRegion buf p batchN outC h outW (p.extent batchN outC h outW) val) hOk
 
 theorem evalNeMatmulCell_read_congr {k : Nat} {scaleBits : UInt16}
     {a1 a2 b1 b2 : Nat → UInt16}
@@ -938,7 +951,7 @@ theorem neMatmulKern_offset_in_batch {p : NeMatmulKernPort} {b m k bi mi ki : Na
 theorem neMatmulKern_offset_in_extent {p : NeMatmulKernPort} {b m k bi mi ki : Nat}
     (hs : neMatmulKernStridesOk p b m k) (hbi : bi < b) (hmi : mi < m) (hki : ki < k) :
     p.base ≤ p.offset bi mi ki ∧ p.offset bi mi ki + 2 ≤ p.base + p.extent b m := by
-  have ⟨h1, h2⟩ := neMatmulKern_offset_in_batch (bi := bi) hs hmi hki
+  obtain ⟨h1, h2⟩ := neMatmulKern_offset_in_batch (bi := bi) hs hmi hki
   unfold NeMatmulKernPort.extent
   refine ⟨Nat.le_trans (Nat.le_add_right _ _) h1, Nat.le_trans h2 ?_⟩
   rw [← Nat.add_assoc]
@@ -959,7 +972,7 @@ theorem neMatmulSrc_offset_even {p : NeMatmulSrcPort} {b k n : Nat}
     p.offset bi ki ni % 2 = 0 := by
   unfold NeMatmulSrcPort.offset neMatmulSrcStridesOk at *
   rcases hs with ⟨hb, hrest⟩
-  have ⟨hn2, hk2⟩ : p.nStride % 2 = 0 ∧ p.kStride % 2 = 0 := by
+  obtain ⟨hn2, hk2⟩ : p.nStride % 2 = 0 ∧ p.kStride % 2 = 0 := by
     cases hL2 : p.isL2 <;> simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hrest
     · exact ⟨mod2_of_mod64 hrest.2.2.2.2, mod2_of_mod64 hrest.2.2.1⟩
     · have hk2 : p.kStride % 2 = 0 := hrest.2.1 ▸ Nat.mul_mod_right 2 _
@@ -1021,12 +1034,10 @@ theorem neMatmulDst_coordOf_bounds {p : NeMatmulDstPort} {b m n byteOff bi mi ni
     (hEq : p.coordOf b m n byteOff = some (bi, mi, ni)) :
     bi < b ∧ mi < m ∧ ni < n := by
   unfold NeMatmulDstPort.coordOf at hEq
-  split at hEq
-  · cases hEq
-  · dsimp only at hEq
-    split at hEq
-    · rename_i hc; cases hEq; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
-    · cases hEq
+  have hEq := (opt_ite_none hEq).2
+  dsimp only at hEq
+  obtain ⟨hc, hv⟩ := opt_ite_some hEq
+  cases hv; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
 
 theorem neMatmulDst_coordOf_none_of_not_touches {p : NeMatmulDstPort} {b m n i : Nat}
     (hs : neMatmulDstStridesOk p b m n) (hNot : ¬ neMatmulDstTouchesCell p b m n i) :
@@ -1076,17 +1087,13 @@ theorem neMatmulDst_touches_in_batch {p : NeMatmulDstPort} {b m n i : Nat}
 theorem writeNeMatmulDstRegion_val_congr (buf : Surface UInt16) (p : NeMatmulDstPort)
     (b m n ext : Nat) {v1 v2 : Nat → Nat → Nat → Option UInt16}
     (hEq : ∀ bi < b, ∀ mi < m, ∀ ni < n, v1 bi mi ni = v2 bi mi ni) :
-    writeNeMatmulDstRegion buf p b m n ext v1 = writeNeMatmulDstRegion buf p b m n ext v2 := by
-  unfold writeNeMatmulDstRegion
-  apply Array.ext
-  · simp only [Array.size_ofFn]
-  · intro i _ _
-    simp only [Array.getElem_ofFn]
-    cases hc : p.coordOf b m n (2 * i) with
+    writeNeMatmulDstRegion buf p b m n ext v1 = writeNeMatmulDstRegion buf p b m n ext v2 :=
+  congrArg Array.ofFn <| funext fun i => by
+    cases hc : p.coordOf b m n (2 * i.val) with
     | none => rfl
     | some coord =>
       rcases coord with ⟨bi, mi, ni⟩
-      have ⟨hbi, hmi, hni⟩ := neMatmulDst_coordOf_bounds hc
+      obtain ⟨hbi, hmi, hni⟩ := neMatmulDst_coordOf_bounds hc
       exact hEq bi hbi mi hmi ni hni
 
 theorem writeNeMatmulDstRegion_getD_outside (buf : Surface UInt16) {p : NeMatmulDstPort}
@@ -1107,11 +1114,11 @@ theorem writeNeMatmulDstRegion_poisonRanges_comm (rs : List L2Range) (buf : Surf
       | some (bi, mi, ni) => val bi mi ni
       | none => if p.inWrittenRow b m n (2 * i) then none else buf'.getD i none)
     (fun r hr _ i hIn => by
-      have hNotT : ¬ neMatmulDstTouchesCell p b m n i := fun hT =>
-        have ⟨h1, h2⟩ := neMatmulDst_touches_in_extent hs hT
-        (out_of_interval_of_disj (hDisj r hr) hIn).elim
+      have hNotT : ¬ neMatmulDstTouchesCell p b m n i := fun hT => by
+        obtain ⟨h1, h2⟩ := neMatmulDst_touches_in_extent hs hT
+        exact (out_of_interval_of_disj (hDisj r hr) hIn).elim
           (Nat.not_lt.mpr h1)
-          (Nat.not_le.mpr (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (Nat.zero_lt_succ 1)) h2))
+          (Nat.not_le.mpr (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right Nat.two_pos) h2))
       simp only [neMatmulDst_coordOf_none_of_not_touches hs hNotT,
         neMatmulDst_inWrittenRow_false_of_not_touches hNotT, Bool.false_eq_true, ↓reduceIte])
     (fun _ _ _ hEq => by cases p.coordOf b m n _ <;> simp only [hEq])
@@ -1119,68 +1126,40 @@ theorem writeNeMatmulDstRegion_poisonRanges_comm (rs : List L2Range) (buf : Surf
 theorem writeNeMatmulBuf_val_congr (st : ProgState) (p : NeMatmulDstPort) (b m n : Nat)
     {v1 v2 : Nat → Nat → Nat → Option UInt16}
     (hEq : ∀ bi < b, ∀ mi < m, ∀ ni < n, v1 bi mi ni = v2 bi mi ni) :
-    st.writeNeMatmulBuf p b m n v1 = st.writeNeMatmulBuf p b m n v2 := by
-  cases p with
-  | mk tgt base nS mS isL2 =>
-    cases tgt with
-    | inputSurf _ _ => rfl
-    | outputSurf addr _ =>
-      simp only [ProgState.writeNeMatmulBuf]
-      split
-      · congr 1; congr 1; apply Array.map_congr_left; intro q _; split
-        · congr 1; exact writeNeMatmulDstRegion_val_congr _ _ _ _ _ _ hEq
-        · rfl
-      · rfl
-    | l2 =>
-      simp only [ProgState.writeNeMatmulBuf]
-      congr 1; congr 1; exact writeNeMatmulDstRegion_val_congr _ _ _ _ _ _ hEq
-    | scratch _ =>
-      simp only [ProgState.writeNeMatmulBuf]
-      congr 1; congr 1; exact writeNeMatmulDstRegion_val_congr _ _ _ _ _ _ hEq
+    st.writeNeMatmulBuf p b m n v1 = st.writeNeMatmulBuf p b m n v2 :=
+  writeTargetBuf_congr st p.target
+    (wr1 := fun buf => writeNeMatmulDstRegion buf p b m n (p.extent b m n) v1)
+    (wr2 := fun buf => writeNeMatmulDstRegion buf p b m n (p.extent b m n) v2)
+    fun _ => writeNeMatmulDstRegion_val_congr _ _ _ _ _ _ hEq
 
 theorem writeNeMatmulBuf_with_l2 (st : ProgState) (l2' : Surface UInt16) {p : NeMatmulDstPort}
     (hne : p.target ≠ .l2) (b m n : Nat) (val : Nat → Nat → Nat → Option UInt16) :
     ({ st with l2 := l2' }).writeNeMatmulBuf p b m n val =
-      (st.writeNeMatmulBuf p b m n val).map (fun st' => { st' with l2 := l2' }) := by
-  cases p with
-  | mk tgt base nS mS isL2 =>
-    dsimp only at hne
-    cases tgt <;> simp [ProgState.writeNeMatmulBuf, Except.map] at hne ⊢
-    split <;> rfl
+      (st.writeNeMatmulBuf p b m n val).map (fun st' => { st' with l2 := l2' }) :=
+  writeTargetBuf_with_l2 st l2' hne (fun buf => writeNeMatmulDstRegion buf p b m n (p.extent b m n) val)
 
 theorem writeNeMatmulBuf_nonL2_l2 {st st' : ProgState} {p : NeMatmulDstPort}
     (hne : p.target ≠ .l2) {b m n : Nat} {val : Nat → Nat → Nat → Option UInt16}
-    (hOk : st.writeNeMatmulBuf p b m n val = .ok st') : st'.l2 = st.l2 := by
-  cases p with
-  | mk tgt base nS mS isL2 =>
-    dsimp only at hne
-    cases tgt with
-    | inputSurf _ _ => simp [ProgState.writeNeMatmulBuf] at hOk
-    | outputSurf _ _ =>
-      simp only [ProgState.writeNeMatmulBuf] at hOk
-      split at hOk <;> cases hOk; rfl
-    | l2 => exact absurd rfl hne
-    | scratch _ => simp only [ProgState.writeNeMatmulBuf] at hOk; cases hOk; rfl
+    (hOk : st.writeNeMatmulBuf p b m n val = .ok st') : st'.l2 = st.l2 :=
+  writeTargetBuf_nonL2_l2 hne (wr := fun buf => writeNeMatmulDstRegion buf p b m n (p.extent b m n) val) hOk
 
 theorem readBuf_with_l2 (st : ProgState) (l2' : Surface UInt16) {tgt : MemTarget}
     (hne : tgt ≠ .l2) :
     ({ st with l2 := l2' }).readBuf tgt = st.readBuf tgt := by
-  cases tgt <;> simp [ProgState.readBuf] at hne ⊢
+  cases tgt with
+  | l2 => exact absurd rfl hne
+  | inputSurf _ _ | outputSurf _ _ | scratch _ => rfl
 
 theorem writeBuf_with_l2 (st : ProgState) (l2' : Surface UInt16) {tgt : MemTarget}
     (hne : tgt ≠ .l2) (p : MemPort) (c h w : Nat) (val : Nat → Nat → Nat → Option UInt16) :
     ({ st with l2 := l2' }).writeBuf tgt p c h w val =
-      (st.writeBuf tgt p c h w val).map (fun st' => { st' with l2 := l2' }) := by
-  cases tgt <;> simp [ProgState.writeBuf, Except.map] at hne ⊢
-  rename_i addr span
-  split <;> rfl
+      (st.writeBuf tgt p c h w val).map (fun st' => { st' with l2 := l2' }) :=
+  writeTargetBuf_with_l2 st l2' hne (fun buf => writeRegion buf p c h w (p.extent c h w) val)
 
 theorem writeBuf_nonL2_l2 {st st' : ProgState} {tgt : MemTarget}
     (hne : tgt ≠ .l2) {p : MemPort} {c h w : Nat} {val : Nat → Nat → Nat → Option UInt16}
-    (hOk : st.writeBuf tgt p c h w val = .ok st') : st'.l2 = st.l2 := by
-  cases tgt <;> simp [ProgState.writeBuf] at hne hOk
-  · split at hOk <;> cases hOk; rfl
-  · cases hOk; rfl
+    (hOk : st.writeBuf tgt p c h w val = .ok st') : st'.l2 = st.l2 :=
+  writeTargetBuf_nonL2_l2 hne (wr := fun buf => writeRegion buf p c h w (p.extent c h w) val) hOk
 
 -- ============================================================================
 -- 2. `DecodedTaskOpWf` & Sequential Refinement (`stepTask` ↔ `[s1, s2, c, r]`)
@@ -1305,19 +1284,76 @@ theorem checkIntraTaskL2_pairs {l : List L2Access}
       a.range.disjoint b.range = true :=
   MachinePortHelpers.checkIntraTaskL2_pairs hOk
 
+private theorem ex_dma_bar_pair {α : Type} {oLo oHi : Option DecodedWrite}
+    {eLo eHi eSlot eMis : String} {k : DecodedWrite → DecodedWrite → UInt8 → Except String α} {r : α}
+    (h : (match oLo with
+          | some wLo => match oHi with
+            | some wHi => match wLo.barSlot with
+              | some slot =>
+                if (wHi.barSlot != some slot) = true then
+                  (Except.error eMis : Except String Unit) >>= fun _ => k wLo wHi slot
+                else k wLo wHi slot
+              | _ => Except.error eSlot
+            | _ => Except.error eHi
+          | _ => Except.error eLo) = .ok r) :
+    ∃ wLo wHi slot, k wLo wHi slot = .ok r := by
+  cases oLo with
+  | none => cases h
+  | some wLo => cases oHi with
+    | none => cases h
+    | some wHi =>
+      dsimp only at h
+      cases hSl : wLo.barSlot with
+      | none => rw [hSl] at h; cases h
+      | some slot => rw [hSl] at h; exact ⟨wLo, wHi, slot, (ex_ite_err h).2⟩
+
+private theorem ex_bind_skip_2 {α1 α2 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {k : α1 → α2 → Except String β} {v : β} {P : Prop}
+    (h : (m1 >>= fun x1 => m2 x1 >>= fun x2 => k x1 x2) = .ok v)
+    (hk : ∀ x1 x2, k x1 x2 = .ok v → P) : P := by
+  obtain ⟨x1, _, h⟩ := ProofHelpers.except_bind_ok h
+  obtain ⟨x2, _, h⟩ := ProofHelpers.except_bind_ok h
+  exact hk x1 x2 h
+
+private theorem ex_bind_skip_5 {α1 α2 α3 α4 α5 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
+    {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
+    {k : α1 → α2 → α3 → α4 → α5 → Except String β} {v : β} {P : Prop}
+    (h : (m1 >>= fun x1 => m2 x1 >>= fun x2 => m3 x1 x2 >>= fun x3 =>
+          m4 x1 x2 x3 >>= fun x4 => m5 x1 x2 x3 x4 >>= fun x5 => k x1 x2 x3 x4 x5) = .ok v)
+    (hk : ∀ x1 x2 x3 x4 x5, k x1 x2 x3 x4 x5 = .ok v → P) : P :=
+  ex_bind_skip_2 h fun x1 x2 h => ex_bind_skip_2 h fun x3 x4 h => by
+    obtain ⟨x5, _, h⟩ := ProofHelpers.except_bind_ok h
+    exact hk x1 x2 x3 x4 x5 h
+
+private theorem ex_bind_skip_6 {α1 α2 α3 α4 α5 α6 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
+    {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
+    {m6 : α1 → α2 → α3 → α4 → α5 → Except String α6}
+    {k : α1 → α2 → α3 → α4 → α5 → α6 → Except String β} {v : β} {P : Prop}
+    (h : (m1 >>= fun x1 => m2 x1 >>= fun x2 => m3 x1 x2 >>= fun x3 =>
+          m4 x1 x2 x3 >>= fun x4 => m5 x1 x2 x3 x4 >>= fun x5 =>
+          m6 x1 x2 x3 x4 x5 >>= fun x6 => k x1 x2 x3 x4 x5 x6) = .ok v)
+    (hk : ∀ x1 x2 x3 x4 x5 x6, k x1 x2 x3 x4 x5 x6 = .ok v → P) : P :=
+  ex_bind_skip_5 h fun x1 x2 x3 x4 x5 h => by
+    obtain ⟨x6, _, h⟩ := ProofHelpers.except_bind_ok h
+    exact hk x1 x2 x3 x4 x5 x6 h
+
+private theorem ex_ite_skip {α : Type} {c : Bool} {msg : String} {k : Unit → Except String α} {v : α} {P : Prop}
+    (h : (if c = true then Except.error msg >>= k else k ()) = .ok v) (hk : c = false → k () = .ok v → P) : P := by
+  cases hc : c with
+  | true => simp only [hc, ↓reduceIte] at h; cases h
+  | false => simp only [hc, Bool.false_eq_true, ↓reduceIte] at h; exact hk hc h
+
 theorem decodeDims_pos {ws : Array DecodedWrite} {c h w : Nat}
     (hOk : decodeDims ws = .ok (c, h, w)) : 0 < c ∧ 0 < h ∧ 0 < w := by
   unfold decodeDims at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  have ⟨hnz, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  refine ex_bind_skip_5 hOk fun _ _ _ _ _ hOk => ex_bind_skip_5 hOk fun _ _ _ _ _ hOk =>
+    ex_ite_skip hOk fun hnz hOk => ex_ite_skip hOk fun _ hOk => ?_
   dsimp -zeta only at hOk
   extract_lets -underBinder +onlyGivenNames jp at hOk
-  have hOk : jp () = .ok (c, h, w) := by
-    split at hOk
-    · exact (ex_ite_err hOk).2
-    · exact hOk
+  have hOk : jp () = .ok (c, h, w) := by split at hOk; exact (ex_ite_err hOk).2; exact hOk
   dsimp -zeta only [jp] at hOk; cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnz
   exact ⟨Nat.pos_of_ne_zero hnz.2, Nat.pos_of_ne_zero hnz.1.2, Nat.pos_of_ne_zero hnz.1.1⟩
@@ -1331,16 +1367,11 @@ theorem decodePePoolDims_pos {ws : Array DecodedWrite} {cin hin win cout hout wo
     (hOk : decodePePoolDims ws = .ok (cin, hin, win, cout, hout, wout)) :
     0 < cin ∧ 0 < hin ∧ 0 < win ∧ 0 < cout ∧ 0 < hout ∧ 0 < wout ∧ cout = cin := by
   unfold decodePePoolDims at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  have ⟨hnz, hOk⟩ := ex_ite_err hOk
-  have ⟨hEq, hOk⟩ := ex_ite_err hOk
+  refine ex_bind_skip_5 hOk fun _ _ _ _ _ hOk => ex_bind_skip_5 hOk fun _ _ _ _ _ hOk =>
+    ex_ite_skip hOk fun hnz hOk => ex_ite_skip hOk fun hEq hOk => ?_
   dsimp -zeta only at hOk
   extract_lets -underBinder +onlyGivenNames jp at hOk
-  have hOk : jp () = .ok (cin, hin, win, cout, hout, wout) := by
-    split at hOk
-    · exact (ex_ite_err hOk).2
-    · exact hOk
+  have hOk : jp () = .ok (cin, hin, win, cout, hout, wout) := by split at hOk; exact (ex_ite_err hOk).2; exact hOk
   dsimp -zeta only [jp] at hOk; cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq] at hnz hEq
   exact ⟨Nat.pos_of_ne_zero hnz.1.1.1.2, Nat.pos_of_ne_zero hnz.1.1.1.1.2,
@@ -1351,11 +1382,8 @@ theorem decodePeReduceDims_pos {ws : Array DecodedWrite} {sN sC sH sD w : Nat}
     (hOk : decodePeReduceDims ws = .ok (sN, sC, sH, sD, w)) :
     0 < sN ∧ 0 < sC ∧ 0 < sH ∧ 0 < sD ∧ 0 < w := by
   unfold decodePeReduceDims at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  have ⟨hnz, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  refine ex_bind_skip_6 hOk fun _ _ _ _ _ _ hOk => ex_bind_skip_5 hOk fun _ _ _ _ _ hOk =>
+    ex_bind_skip_5 hOk fun _ _ _ _ _ hOk => ex_ite_skip hOk fun hnz hOk => ex_ite_skip hOk fun _ hOk => ?_
   cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not] at hnz
   exact ⟨Nat.pos_of_ne_zero hnz.2, Nat.pos_of_ne_zero hnz.1.1.1.2,
@@ -1366,17 +1394,11 @@ theorem decodeNeChannelReduceDims_pos {ws : Array DecodedWrite} {cin h w : Nat}
     (hOk : decodeNeChannelReduceDims ws = .ok (cin, h, w)) :
     0 < cin ∧ 0 < h ∧ 0 < w := by
   unfold decodeNeChannelReduceDims at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  have ⟨hnz, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  refine ex_bind_skip_5 hOk fun _ _ _ _ _ hOk => ex_bind_skip_5 hOk fun _ _ _ _ _ hOk =>
+    ex_ite_skip hOk fun hnz hOk => ex_ite_skip hOk fun _ hOk => ex_ite_skip hOk fun _ hOk => ?_
   dsimp -zeta only at hOk
   extract_lets -underBinder +onlyGivenNames jp at hOk
-  have hOk : jp () = .ok (cin, h, w) := by
-    split at hOk
-    · exact (ex_ite_err hOk).2
-    · exact hOk
+  have hOk : jp () = .ok (cin, h, w) := by split at hOk; exact (ex_ite_err hOk).2; exact hOk
   dsimp -zeta only [jp] at hOk; cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not] at hnz
   exact ⟨Nat.pos_of_ne_zero hnz.1.2, Nat.pos_of_ne_zero hnz.1.1.2, Nat.pos_of_ne_zero hnz.1.1.1⟩
@@ -1386,76 +1408,55 @@ theorem decodePeRedSrcPort_props {info : HwxInfo} {ws : Array DecodedWrite}
     (hOk : decodePeRedSrcPort info ws sN sC sH sD w = .ok p) :
     peRedSrcStridesOk p sN sC sH sD w ∧ (∀ a s, p.target ≠ .outputSurf a s) := by
   unfold decodePeRedSrcPort at hOk
-  obtain ⟨_, mode, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
+  obtain ⟨mode, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
+  obtain ⟨_, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
+  refine ex_ite_skip hOk fun _ hOk => ?_
   dsimp -zeta only at hOk
   cases hmL2 : (mode == portModeL2) <;> simp -zeta only [hmL2, Bool.false_eq_true, ↓reduceIte] at hOk
   · cases hmDma : (mode == portModeDma) <;> simp -zeta only [hmDma, Bool.false_eq_true, ↓reduceIte] at hOk
     · cases hOk
     · obtain ⟨_, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
-      have ⟨_, hOk⟩ := ex_ite_err hOk
+      refine ex_ite_skip hOk fun _ hOk => ?_
       dsimp -zeta only at hOk
-      cases hLo : ws.find? (·.byteAddr == regSrc1BaseLo) <;> rw [hLo] at hOk <;> dsimp -zeta only at hOk
-      · cases hOk
-      · rename_i wLo
-        cases hHi : ws.find? (·.byteAddr == regSrc1BaseHi) <;> rw [hHi] at hOk <;> dsimp -zeta only at hOk
-        · cases hOk
-        · rename_i wHi
-          cases hSl : wLo.barSlot <;> rw [hSl] at hOk <;> dsimp -zeta only at hOk
-          · cases hOk
-          · have ⟨_, hOk⟩ := ex_ite_err hOk
-            have ⟨hb64, hOk⟩ := ex_ite_err hOk
-            obtain ⟨hS, cS, dS, nS, tgt, hHS, hCS, hDS, hNS, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-            dsimp only at hHS hCS hDS hNS
-            let badDma := fun s => decide (s < alignUp (2 * w) 64) || s % 64 != 0
-            have hUnpack : ∀ {ext s : Nat},
-                ((ext > 1 → badDma s = false) ∧ (ext ≤ 1 → s = 0)) →
-                (ext > 1 → alignUp (2 * w) 64 ≤ s ∧ s % 64 = 0) ∧ (ext ≤ 1 → s = 0) := by
-              intro _ _ ⟨h1, h0⟩
-              refine ⟨fun hgt => ?_, h0⟩
-              have hc := h1 hgt
-              simp only [badDma, Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq] at hc
-              exact ⟨Nat.le_of_not_lt hc.1, hc.2⟩
-            have hH := hUnpack (ex_axis_stride_ok badDma hHS); have hC := hUnpack (ex_axis_stride_ok badDma hCS)
-            have hD := hUnpack (ex_axis_stride_ok badDma hDS); have hN := hUnpack (ex_axis_stride_ok badDma hNS)
-            cases tgt with
-            | surface s =>
-              have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
-              exact ⟨⟨bne_eq_false_iff_eq.mp hb64, (fun hc => by cases hc), hH.1, hH.2, hC.1, hC.2, hD.1, hD.2, hN.1, hN.2⟩,
-                fun _ _ hc => by cases hc⟩
-            | scratch sc =>
-              have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
-              exact ⟨⟨bne_eq_false_iff_eq.mp hb64, (fun hc => by cases hc), hH.1, hH.2, hC.1, hC.2, hD.1, hD.2, hN.1, hN.2⟩,
-                fun _ _ hc => by cases hc⟩
-            | kernel _ => cases hOk
-            | configZero => cases hOk
-  · obtain ⟨bV, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
-    have ⟨hb64, hOk⟩ := ex_ite_err hOk
-    obtain ⟨cS, hS, dS, nS, hCS, hHS, hDS, hNS, hOk⟩ := ProofHelpers.except_bind_4 hOk
-    have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-    cases hOk
-    dsimp only at hCS hHS hDS hNS
-    let badL2 := fun s => decide (s < 2 * alignUp w 8) || s % 16 != 0
-    have hUnpack : ∀ {ext s : Nat},
-        ((ext > 1 → badL2 s = false) ∧ (ext ≤ 1 → s = 0)) →
-        (ext > 1 → 2 * alignUp w 8 ≤ s ∧ s % 16 = 0) ∧ (ext ≤ 1 → s = 0) := by
-      intro _ _ ⟨h1, h0⟩
-      refine ⟨fun hgt => ?_, h0⟩
-      have hc := h1 hgt
-      simp only [badL2, Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq] at hc
-      exact ⟨Nat.le_of_not_lt hc.1, hc.2⟩
-    have hC := hUnpack (ex_axis_stride_ok badL2 hCS); have hH := hUnpack (ex_axis_stride_ok badL2 hHS)
-    have hD := hUnpack (ex_axis_stride_ok badL2 hDS); have hN := hUnpack (ex_axis_stride_ok badL2 hNS)
+      obtain ⟨_, _, _, hOk⟩ := ex_dma_bar_pair hOk
+      refine ex_ite_skip hOk fun hb64 hOk => ?_
+      obtain ⟨hS, hHS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+      obtain ⟨cS, hCS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+      obtain ⟨dS, hDS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+      obtain ⟨nS, hNS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+      obtain ⟨tgt, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
+      have hH := ex_axis_stride_bound (alignUp (2 * w) 64) 64 hHS
+      have hC := ex_axis_stride_bound (alignUp (2 * w) 64) 64 hCS
+      have hD := ex_axis_stride_bound (alignUp (2 * w) 64) 64 hDS
+      have hN := ex_axis_stride_bound (alignUp (2 * w) 64) 64 hNS
+      cases tgt with
+      | surface _ | scratch _ =>
+        refine ex_ite_skip hOk fun _ hOk => ?_
+        have hOk := (ex_ite_prop_err hOk).2; cases hOk
+        exact ⟨⟨bne_eq_false_iff_eq.mp hb64, (fun hc => by cases hc), hH.1, hH.2, hC.1, hC.2, hD.1, hD.2, hN.1, hN.2⟩,
+          fun _ _ hc => by cases hc⟩
+      | kernel _ | configZero => cases hOk
+  · obtain ⟨_, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
+    refine ex_ite_skip hOk fun hb64 hOk => ?_
+    obtain ⟨cS, hCS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+    obtain ⟨hS, hHS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+    obtain ⟨dS, hDS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+    obtain ⟨nS, hNS, hOk⟩ := ProofHelpers.except_bind_ok hOk
+    have hOk := (ex_ite_prop_err hOk).2; cases hOk
+    have hC := ex_axis_stride_bound (2 * alignUp w 8) 16 hCS
+    have hH := ex_axis_stride_bound (2 * alignUp w 8) 16 hHS
+    have hD := ex_axis_stride_bound (2 * alignUp w 8) 16 hDS
+    have hN := ex_axis_stride_bound (2 * alignUp w 8) 16 hNS
     exact ⟨⟨bne_eq_false_iff_eq.mp hb64, rfl, hC.1, hC.2, hH.1, hH.2, hD.1, hD.2, hN.1, hN.2⟩,
       fun _ _ hc => by cases hc⟩
 
 theorem decodePeRedDstPort_props {info : HwxInfo} {ws : Array DecodedWrite}
     {sN sC : Nat} {p : PeRedDstPort}
     (hOk : decodePeRedDstPort info ws sN sC = .ok p) :
-    peRedDstStridesOk p sN sC ∧ (∀ a s, p.target ≠ .inputSurf a s) :=
-  let ⟨(h1 : MachinePortHelpers.peRedDstStridesOk p sN sC), h2, _⟩ :=
-    decodePeRedDstPort_props_full hOk
-  ⟨h1, h2⟩
+    peRedDstStridesOk p sN sC ∧ (∀ a s, p.target ≠ .inputSurf a s) := by
+  obtain ⟨h1, h2, _⟩ := decodePeRedDstPort_props_full hOk
+  exact ⟨(h1 : MachinePortHelpers.peRedDstStridesOk p sN sC), h2⟩
 
 theorem srcDims_cases {bcast : UInt32} {pfx : String} {c h w c' h' w' : Nat}
     (hOk : srcDims bcast pfx c h w = .ok (c', h', w')) :
@@ -1463,7 +1464,7 @@ theorem srcDims_cases {bcast : UInt32} {pfx : String} {c h w c' h' w' : Nat}
   unfold srcDims at hOk
   obtain ⟨_, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
   cases hOk
-  refine ⟨?_, ?_, ?_⟩ <;> split <;> simp
+  refine ⟨?_, ?_, ?_⟩ <;> split <;> first | exact Or.inl rfl | exact Or.inr rfl
 
 theorem decodeSrcMemPort_props {info : HwxInfo} {ws : Array DecodedWrite}
     {cfgA : Nat} {cfgN : String} {l2B l2C l2R fmtA lo hi dR dP c h w : Nat} {lbl : String}
@@ -1472,16 +1473,16 @@ theorem decodeSrcMemPort_props {info : HwxInfo} {ws : Array DecodedWrite}
     mfPortStridesOk r.port c h w ∧ (∀ a s, r.target ≠ .outputSurf a s) := by
   unfold decodeSrcMemPort at hOk
   obtain ⟨_, mode, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  have hOk := (ex_ite_err hOk).2
   split at hOk
   · obtain ⟨_, _, _, ⟨⟩, _, _, _, hStr, hOk⟩ := ProofHelpers.except_bind_4 hOk
-    have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+    have hOk := (ex_ite_prop_err hOk).2
     cases hOk
     exact ⟨checkStrides_elim hStr, fun _ _ hc => by cases hc⟩
   · split at hOk
     · obtain ⟨_, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
-      have ⟨_, hOk⟩ := ex_ite_err hOk
-      have ⟨h1, _, h3, _⟩ := decodeDmaMemPort_props hOk
+      have hOk := (ex_ite_err hOk).2
+      obtain ⟨h1, _, h3, _⟩ := decodeDmaMemPort_props hOk
       exact ⟨h1, h3 rfl⟩
     · cases hOk
 
@@ -1494,9 +1495,9 @@ theorem decodeResMemPort_props {info : HwxInfo} {ws : Array DecodedWrite}
 theorem checkStageRange_props {lo sz : Nat} {lbl : String} {r : L2Range}
     (hOk : checkStageRange lo sz lbl = .ok r) : r.lo < r.hi := by
   unfold checkStageRange at hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  have ⟨hlt, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+  have hOk := (ex_ite_err hOk).2
+  obtain ⟨hlt, hOk⟩ := ex_ite_err hOk
+  have hOk := (ex_ite_prop_err hOk).2
   cases hOk
   simp only [Bool.not_eq_false', decide_eq_true_eq] at hlt
   exact hlt
@@ -1518,17 +1519,31 @@ private theorem stage_nonL2_split {tgt : MemTarget} {st? : Option L2Range}
   | outputSurf _ _ => exact hOther (fun h => by cases h) hOk
   | scratch _ => exact hOther (fun h => by cases h) hOk
 
+private theorem stage_nonL2_props3 {tgt : MemTarget} {st? : Option L2Range}
+    {m : Except String (Option L2Range)}
+    (hOk : (match tgt with | .l2 => pure none | _ => m) = .ok st?)
+    (hOther : m = .ok st? → ∃ lo sz lbl, (some <$> checkStageRange lo sz lbl) = .ok st?) :
+    (tgt = .l2 → st? = none) ∧ (tgt ≠ .l2 → st?.isSome = true) ∧ (∀ r, st? = some r → r.lo < r.hi) :=
+  stage_nonL2_split hOk
+    (fun hL2 h => ⟨fun _ => h, fun hne => absurd hL2 hne, fun _ hr => by rw [h] at hr; cases hr⟩)
+    (fun hne h => by obtain ⟨_, _, _, hMap⟩ := hOther h; exact stage_map_props hne hMap)
+
+private theorem stage_nonL2_props {tgt : MemTarget} {st? : Option L2Range}
+    {m : Except String (Option L2Range)}
+    (hOk : (match tgt with | .l2 => pure none | _ => m) = .ok st?)
+    (hOther : m = .ok st? → ∃ lo sz lbl, (some <$> checkStageRange lo sz lbl) = .ok st?) :
+    (tgt = .l2 → st? = none) ∧ (∀ r, st? = some r → r.lo < r.hi) := by
+  obtain ⟨h1, _, h3⟩ := stage_nonL2_props3 hOk hOther
+  exact ⟨h1, h3⟩
+
 theorem decodeSrcStage_props {ws : Array DecodedWrite} {isNe : Bool} {src : MemRegion}
     {sh th bA rA : Nat} {lbl : String} {st? : Option L2Range}
     (hOk : decodeSrcStage ws isNe src sh th bA rA lbl = .ok st?) :
     (src.target = .l2 → st? = none) ∧
     (src.target ≠ .l2 → st?.isSome = true) ∧
     (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun hL2 h => ⟨fun _ => h, fun hne => absurd hL2 hne, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h
-      exact stage_map_props hne h)
+  stage_nonL2_props3 hOk fun h => by
+    obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, _, h⟩
 
 theorem decodeResStage_props {ws : Array DecodedWrite} {isNe : Bool} {dst : MemRegion}
     {c w th : Nat} {lbl : String} {st? : Option L2Range}
@@ -1536,87 +1551,59 @@ theorem decodeResStage_props {ws : Array DecodedWrite} {isNe : Bool} {dst : MemR
     (dst.target = .l2 → st? = none) ∧
     (dst.target ≠ .l2 → st?.isSome = true) ∧
     (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun hL2 h => ⟨fun _ => h, fun hne => absurd hL2 hne, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_3 h
-      have hFinal : ∃ lo sz, (some <$> checkStageRange lo sz lbl) = .ok st? := by
-        split at h
-        · split at h
-          · obtain ⟨_, _, _, _, _, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_5 h; exact ⟨_, _, h⟩
-          · obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, h⟩
-        · obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h; exact ⟨_, _, h⟩
-      obtain ⟨_, _, hMap⟩ := hFinal
-      exact stage_map_props hne hMap)
+  stage_nonL2_props3 hOk fun h => by
+    obtain ⟨_, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_3 h
+    split at h
+    · split at h
+      · obtain ⟨_, _, _, _, _, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_5 h; exact ⟨_, _, _, h⟩
+      · obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, _, h⟩
+    · obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h; exact ⟨_, _, _, h⟩
 
 theorem decodeNeConvSrcStage_props {ws : Array DecodedWrite} {src : MemRegion}
     {kh kw hin sy sx pt hout th : Nat} {lbl : String} {st? : Option L2Range}
     (hOk : decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th lbl = .ok st?) :
     (src.target = .l2 → st? = none) ∧
     (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h
-      have ⟨h1, _, h3⟩ := stage_map_props hne h
-      exact ⟨h1, h3⟩)
+  stage_nonL2_props hOk fun h => by
+    obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, _, h⟩
 
 theorem decodeNeConvResStage_props {ws : Array DecodedWrite} {dst : MemRegion}
     {f effOcg fat th hx vy : Nat} {lbl : String} {st? : Option L2Range}
     (hOk : decodeNeConvResStage ws dst f effOcg fat th lbl hx vy = .ok st?) :
     (dst.target = .l2 → st? = none) ∧
     (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_3 h
-      have hFinal : ∃ lo sz, (some <$> checkStageRange lo sz lbl) = .ok st? := by
-        split at h
-        · obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, h⟩
-        · obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h; exact ⟨_, _, h⟩
-      obtain ⟨_, _, hMap⟩ := hFinal
-      have ⟨h1, _, h3⟩ := stage_map_props hne hMap
-      exact ⟨h1, h3⟩)
+  stage_nonL2_props hOk fun h => by
+    obtain ⟨_, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_3 h
+    split at h
+    · obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, _, h⟩
+    · obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h; exact ⟨_, _, _, h⟩
 
 theorem decodePoolSrcStage_props {ws : Array DecodedWrite} {isNe : Bool} {src : MemRegion}
     {hin kh sy pt hout th : Nat} {lbl : String} {st? : Option L2Range}
     (hOk : decodePoolSrcStage ws isNe src hin kh sy pt hout th lbl = .ok st?) :
     (src.target = .l2 → st? = none) ∧
     (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h
-      have ⟨h1, _, h3⟩ := stage_map_props hne h
-      exact ⟨h1, h3⟩)
+  stage_nonL2_props hOk fun h => by
+    obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h; exact ⟨_, _, _, h⟩
 
 theorem decodeNeViewDims_pos {ws : Array DecodedWrite} {batchN c h w : Nat}
     (hOk : decodeNeViewDims ws = .ok (batchN, c, h, w)) :
     0 < batchN ∧ 0 < c ∧ 0 < h ∧ 0 < w := by
   unfold decodeNeViewDims at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_5 hOk
+  refine ex_bind_skip_5 hOk fun _ _ _ _ _ hOk => ex_bind_skip_5 hOk fun _ _ _ _ _ hOk => ?_
   extract_lets -underBinder +onlyGivenNames _cout jpDin at hOk
-  have h1 : ∃ dIn, jpDin dIn = .ok (batchN, c, h, w) := by
-    split at hOk
-    · obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩
-    · exact ⟨1, hOk⟩
-  obtain ⟨_, hOk⟩ := h1; dsimp -zeta only [jpDin] at hOk
+  obtain ⟨_, hOk⟩ : ∃ v, jpDin v = .ok (batchN, c, h, w) := by
+    split at hOk; (obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩); exact ⟨1, hOk⟩
+  dsimp -zeta only [jpDin] at hOk
   extract_lets -underBinder +onlyGivenNames jpDout at hOk
-  have h2 : ∃ dOut, jpDout dOut = .ok (batchN, c, h, w) := by
-    split at hOk
-    · obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩
-    · exact ⟨1, hOk⟩
-  obtain ⟨_, hOk⟩ := h2; dsimp -zeta only [jpDout] at hOk
+  obtain ⟨_, hOk⟩ : ∃ v, jpDout v = .ok (batchN, c, h, w) := by
+    split at hOk; (obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩); exact ⟨1, hOk⟩
+  dsimp -zeta only [jpDout] at hOk
   extract_lets -underBinder +onlyGivenNames jpBN at hOk
-  have h3 : ∃ bN, jpBN bN = .ok (batchN, c, h, w) := by
-    split at hOk
-    · obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩
-    · exact ⟨1, hOk⟩
-  obtain ⟨_, hOk⟩ := h3; dsimp -zeta only [jpBN] at hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  have ⟨hnz, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, hOk⟩ : ∃ v, jpBN v = .ok (batchN, c, h, w) := by
+    split at hOk; (obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩); exact ⟨1, hOk⟩
+  dsimp -zeta only [jpBN] at hOk
+  refine ex_ite_skip hOk fun _ hOk => ex_ite_skip hOk fun hnz hOk => ex_ite_skip hOk fun _ hOk => ?_
   cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnz
   exact ⟨Nat.pos_of_ne_zero hnz.2, Nat.pos_of_ne_zero hnz.1.2,
@@ -1642,51 +1629,33 @@ theorem decodeNeViewSrcStage_props {ws : Array DecodedWrite} {src : NeViewSrcPor
     {c w th : Nat} {ctrl : NeViewCtrl} {st? : Option L2Range}
     (hOk : decodeNeViewSrcStage ws src c w th ctrl = .ok st?) :
     (src.target = .l2 → st? = none) ∧ (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, _, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_5 h
-      have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h
-      have ⟨h1, _, h3⟩ := stage_map_props hne h
-      exact ⟨h1, h3⟩)
+  stage_nonL2_props hOk fun h =>
+    ex_bind_skip_5 h fun _ _ _ _ _ h =>
+      ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => ⟨_, _, _, h⟩
 
 theorem decodeNeViewDstStage_props {target : Target} {ws : Array DecodedWrite} {dst : NeViewDstPort}
     {c w th : Nat} {ctrl : NeViewCtrl} {st? : Option L2Range}
     (hOk : decodeNeViewDstStage target ws dst c w th ctrl = .ok st?) :
     (dst.target = .l2 → st? = none) ∧ (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h
-      have ⟨_, h⟩ := ex_ite_err h
+  stage_nonL2_props hOk fun h =>
+    ex_bind_skip_2 h fun _ _ h => ex_ite_skip h fun _ h => by
       obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h
-      have hFinal : ∃ lo sz, (some <$> checkStageRange lo sz "NE view result port") = .ok st? := by
-        split at h
-        · exact ⟨_, _, h⟩
-        · obtain ⟨_, _, _, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_4 h
-          have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h
-          exact ⟨_, _, h⟩
-      obtain ⟨_, _, hMap⟩ := hFinal
-      have ⟨h1, _, h3⟩ := stage_map_props hne hMap
-      exact ⟨h1, h3⟩)
+      split at h
+      · exact ⟨_, _, _, h⟩
+      · exact ex_bind_skip_2 h fun _ _ h => ex_bind_skip_2 h fun _ _ h =>
+          ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => ⟨_, _, _, h⟩
 
 theorem decodeNeMatmulDims_pos {ws : Array DecodedWrite} {b m k n : Nat}
     (hOk : decodeNeMatmulDims ws = .ok (b, m, k, n)) :
     0 < b ∧ 0 < m ∧ 0 < k ∧ 0 < n := by
   unfold decodeNeMatmulDims at hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_6 hOk
+  refine ex_bind_skip_6 hOk fun _ _ _ _ _ _ hOk => ex_bind_skip_6 hOk fun _ _ _ _ _ _ hOk => ?_
   extract_lets -underBinder +onlyGivenNames _th jpB at hOk
-  have h1 : ∃ bV, jpB bV = .ok (b, m, k, n) := by
-    split at hOk
-    · obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩
-    · exact ⟨1, hOk⟩
-  obtain ⟨_, hOk⟩ := h1; dsimp -zeta only [jpB] at hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  have ⟨hn, hOk⟩ := ex_ite_err hOk
-  have ⟨hkb, hOk⟩ := ex_ite_err hOk
-  have ⟨_, hOk⟩ := ex_ite_prop_err hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, hOk⟩ : ∃ v, jpB v = .ok (b, m, k, n) := by
+    split at hOk; (obtain ⟨u, _, hOk⟩ := ProofHelpers.except_bind_ok hOk; exact ⟨u.toNat, hOk⟩); exact ⟨1, hOk⟩
+  dsimp -zeta only [jpB] at hOk
+  refine ex_ite_skip hOk fun _ hOk => ex_ite_skip hOk fun hn hOk => ex_ite_skip hOk fun hkb hOk => ?_
+  have hOk := (ex_ite_err (ex_ite_prop_err hOk).2).2
   cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq] at hn hkb
   exact ⟨Nat.pos_of_ne_zero hkb.2, Nat.pos_of_ne_zero hkb.1.2,
@@ -1697,46 +1666,31 @@ theorem decodeNeMatmulKernPort_props {info : HwxInfo} {ws : Array DecodedWrite}
     (hOk : decodeNeMatmulKernPort info ws taskId isLast b m k = .ok p) :
     neMatmulKernStridesOk p b m k ∧ (∀ a s, p.target ≠ .outputSurf a s) := by
   unfold decodeNeMatmulKernPort at hOk
-  split at hOk
-  rotate_left
-  · cases hOk
-  split at hOk
-  rotate_left
-  · cases hOk
-  split at hOk
-  rotate_left
-  · cases hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  have ⟨hb64, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, _, _, hOk⟩ := ex_dma_bar_pair hOk
+  obtain ⟨hb64, hOk⟩ := ex_ite_err hOk
   obtain ⟨tgt, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
   dsimp -zeta only at hOk
   extract_lets -underBinder +onlyGivenNames jpTgt at hOk
-  have ⟨prod, kTgt, kCap, hNotL2, hNotOut, hOk⟩ :
+  obtain ⟨prod, kTgt, kCap, hNotL2, hNotOut, hOk⟩ :
       ∃ prod kTgt kCap, kTgt ≠ .l2 ∧ (∀ a s, kTgt ≠ .outputSurf a s) ∧
         jpTgt (prod, kTgt, kCap) = .ok p := by
     cases tgt with
-    | surface s =>
-      have ⟨_, hOk⟩ := ex_ite_err hOk
-      exact ⟨_, _, _, (fun hc => by cases hc), (fun _ _ hc => by cases hc), hOk⟩
-    | scratch sc =>
-      have ⟨_, hOk⟩ := ex_ite_err hOk
-      exact ⟨_, _, _, (fun hc => by cases hc), (fun _ _ hc => by cases hc), hOk⟩
-    | kernel _ => cases hOk
-    | configZero => cases hOk
+    | surface _ | scratch _ =>
+      exact ⟨_, _, _, (fun hc => by cases hc), (fun _ _ hc => by cases hc), (ex_ite_err hOk).2⟩
+    | kernel _ | configZero => cases hOk
   dsimp -zeta only [jpTgt] at hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
+  have hOk := (ex_ite_err hOk).2
   dsimp -zeta only at hOk
   extract_lets -underBinder +onlyGivenNames jpBs at hOk
-  have ⟨kBatchSt, hBsGe, hBsMod, hBsLe1, hOk⟩ :
+  obtain ⟨kBatchSt, hBsGe, hBsMod, hBsLe1, hOk⟩ :
       ∃ kBatchSt, m * alignUp (2 * k) 64 ≤ kBatchSt ∧ kBatchSt % alignUp (2 * k) 64 = 0 ∧
         (b ≤ 1 → kBatchSt = m * alignUp (2 * k) 64) ∧ jpBs kBatchSt = .ok p := by
     by_cases hgt : b > 1 <;> simp only [hgt, ↓reduceIte] at hOk
     · obtain ⟨v, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
-      have ⟨hInv, hOk⟩ := ex_ite_err hOk
+      obtain ⟨hInv, hOk⟩ := ex_ite_err hOk
       simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq] at hInv
       exact ⟨v.toNat, Nat.le_of_not_lt hInv.1, hInv.2, fun hle => absurd hgt (Nat.not_lt.mpr hle), hOk⟩
-    · have ⟨_, hOk⟩ := ex_ite_err hOk
-      exact ⟨m * alignUp (2 * k) 64, Nat.le_refl _, Nat.mul_mod_left m _, fun _ => rfl, hOk⟩
+    · exact ⟨m * alignUp (2 * k) 64, Nat.le_refl _, Nat.mul_mod_left m _, fun _ => rfl, (ex_ite_err hOk).2⟩
   dsimp -zeta only [jpBs] at hOk
   extract_lets -underBinder +onlyGivenNames jpRs at hOk
   have hOk : jpRs () = .ok p := by
@@ -1746,7 +1700,7 @@ theorem decodeNeMatmulKernPort_props {info : HwxInfo} {ws : Array DecodedWrite}
     · exact (ex_ite_err hOk).2
   dsimp -zeta only [jpRs] at hOk
   obtain ⟨⟨⟩, _, hOk⟩ := ProofHelpers.except_bind_ok hOk
-  have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+  have hOk := (ex_ite_prop_err hOk).2
   cases hOk
   exact ⟨⟨bne_eq_false_iff_eq.mp hb64, hNotL2, rfl, hBsGe, hBsMod, hBsLe1⟩, hNotOut⟩
 
@@ -1767,46 +1721,26 @@ theorem decodeNeMatmulSrcStage_props {ws : Array DecodedWrite} {src : NeMatmulSr
     {k n stripW : Nat} {st? : Option L2Range}
     (hOk : decodeNeMatmulSrcStage ws src k n stripW = .ok st?) :
     (src.target = .l2 → st? = none) ∧ (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, _, _, _, _, _, _, h⟩ := ProofHelpers.except_bind_5 h
-      have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h
-      have ⟨h1, _, h3⟩ := stage_map_props hne h
-      exact ⟨h1, h3⟩)
+  stage_nonL2_props hOk fun h =>
+    ex_bind_skip_5 h fun _ _ _ _ _ h =>
+      ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => ⟨_, _, _, h⟩
 
 theorem decodeNeMatmulDstStage_props {target : Target} {ws : Array DecodedWrite} {dst : NeMatmulDstPort}
     {m n : Nat} {ctrl : NeMatmulCtrl} {st? : Option L2Range}
     (hOk : decodeNeMatmulDstStage target ws dst m n ctrl = .ok st?) :
     (dst.target = .l2 → st? = none) ∧ (∀ r, st? = some r → r.lo < r.hi) :=
-  stage_nonL2_split hOk
-    (fun _ h => ⟨fun _ => h, fun _ hr => by rw [h] at hr; cases hr⟩)
-    (fun hne h => by
-      obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h
-      have ⟨_, h⟩ := ex_ite_err h; have ⟨_, h⟩ := ex_ite_err h
-      obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h
-      have ⟨h1, _, h3⟩ := stage_map_props hne h
-      exact ⟨h1, h3⟩)
+  stage_nonL2_props hOk fun h =>
+    ex_bind_skip_2 h fun _ _ h => ex_ite_skip h fun _ h => ex_ite_skip h fun _ h => by
+      obtain ⟨_, _, h⟩ := ProofHelpers.except_bind_ok h; exact ⟨_, _, _, h⟩
 
 theorem writeBuf_val_congr (st : ProgState) (tgt : MemTarget) (p : MemPort) (c h w : Nat)
     {v1 v2 : Nat → Nat → Nat → Option UInt16}
     (hEq : ∀ ch < c, ∀ y < h, ∀ x < w, v1 ch y x = v2 ch y x) :
-    st.writeBuf tgt p c h w v1 = st.writeBuf tgt p c h w v2 := by
-  cases tgt with
-  | inputSurf _ _ => rfl
-  | outputSurf addr _ =>
-    simp only [ProgState.writeBuf]
-    split
-    · congr 1; congr 1; apply Array.map_congr_left; intro q _; split
-      · congr 1; exact writeRegion_val_congr _ _ _ _ _ _ hEq
-      · rfl
-    · rfl
-  | l2 =>
-    simp only [ProgState.writeBuf]
-    congr 1; congr 1; exact writeRegion_val_congr _ _ _ _ _ _ hEq
-  | scratch _ =>
-    simp only [ProgState.writeBuf]
-    congr 1; congr 1; exact writeRegion_val_congr _ _ _ _ _ _ hEq
+    st.writeBuf tgt p c h w v1 = st.writeBuf tgt p c h w v2 :=
+  writeTargetBuf_congr st tgt
+    (wr1 := fun buf => writeRegion buf p c h w (p.extent c h w) v1)
+    (wr2 := fun buf => writeRegion buf p c h w (p.extent c h w) v2)
+    fun _ => writeRegion_val_congr _ _ _ _ _ _ hEq
 
 -- ============================================================================
 -- `TaskOpWithinFootprint` & Footprint Coverage Predicates
