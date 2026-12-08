@@ -639,7 +639,18 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifyChain_e2e_concurrent_spec, "00f17572ee08c0df38df3c4257d27ab86eb503b3ec235ee668b41a67edae2b6b"),
   (`Vane.Proofs.verifyChain_e2e_concurrent_sound, "bccd27d676c350b60cc9da69ad8ba4bfb66a2ad68f9fca3d96b289299b7a05c8"),
   (`Vane.Proofs.e2e_core_to_chain_concurrent_spec, "d20dc47d28d89f024a304a2d976e829ebac3b811b9573af9e759e4a83ba21c2e"),
-  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "83927d7cdde721d2291aff471ef43aafec35c0cd75675bf3198822aa35f3d915")
+  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "83927d7cdde721d2291aff471ef43aafec35c0cd75675bf3198822aa35f3d915"),
+  (`Vane.Proofs.lowerVerifiedUnaryOp_coreFp16Sem_sound, "5531e4eb3f5b4f80158ea2fd2c3509761e9743ee010c64b81a0c1129a0b514fa"),
+  (`Vane.Proofs.lowerVerifiedUnaryOpWithAttrs?_sound, "ba4ba0d61b5559d072f9f4fe9f4d7ffe7082da30001be8451951367e1160936c"),
+  (`Vane.Proofs.lowerVerifiedBinaryOp_coreFp16Sem_sound, "a28ded66bc8cd1101f5a5ceb5d37218e1cfc1b04a85b62cec57b803976756591"),
+  (`Vane.Proofs.verifiedOnnxOps_all_sound, "f053d6023a031b3bf617b8299e031c3e7641e7a318814bf59a21d84061abc46b"),
+  (`Vane.Proofs.verifiedOnnxOps_complete_unary, "2705991f1818099f16a5f491307553491285bb0049a36e8b85c091de1ed38aac"),
+  (`Vane.Proofs.verifiedOnnxOps_complete_binary, "09a6d7485d8af173c8c860bcd707f0ddeb21bf83bc2d428fd0cdf63ecb50b86e"),
+  (`Vane.Proofs.verifiedOnnxOps_nodup, "7accb639379bb762fc8bba2ace6f9873f79cd7a3bc1c5413a43fc46df150071e"),
+  (`Vane.Proofs.verifiedOnnxOps_unary_binary_disjoint, "b7e91e9aebc54fe913736b2e3f0a4ce70d77944b524b69f957d0376e83d99c97"),
+  (`Vane.Proofs.evalOnnxScalarUnaryFp16_isSome, "8b6bc5ef48236bdab30a651912387c7919c627e24898d8d373781c6cfd3817e3"),
+  (`Vane.Proofs.evalOnnxScalarBinaryFp16_isSome, "61e6544c97aa2f4be1c0b5d09623a1fece658cee66f78febf0bdd447ce8b3c25"),
+  (`Vane.Proofs.evalOnnxTensor_nonvacuous, "5e4012f53126952b290bf53bde0d8820b06cb58cf809e6aa26938126ff7f83ca")
 ]
 
 structure Report where

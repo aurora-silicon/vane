@@ -1,0 +1,80 @@
+# Legacy ONNX operators still dispatched directly in Vane/Frontend/Lower.lean.
+#
+# RATCHET RULE (enforced by `lean-guard legacy-ratchet`):
+#   1. Do NOT add new ONNX operators to this file or to Vane/Frontend/Lower.lean.
+#      All new ONNX operators MUST go through the proof-gated registry in
+#      Vane/Frontend/VerifiedOp.lean + Vane/Proofs/VerifiedOp.lean.
+#   2. This file MUST remain strictly sorted, deduplicated, and disjoint from
+#      `verifiedOnnxOps` in Vane/Frontend/VerifiedOp.lean.
+#   3. Every entry here MUST correspond to an active dispatch in Vane/Frontend/Lower.lean.
+#      When a legacy operator is migrated and proven in VerifiedOp.lean, REMOVE it here
+#      so the legacy set monotonically shrinks toward zero.
+And
+ArgMax
+ArgMin
+AveragePool
+BatchNormalization
+Cast
+Celu
+Clip
+Concat
+Constant
+Conv
+ConvTranspose
+DepthToSpace
+DequantizeLinear
+Dropout
+Elu
+Equal
+Expand
+Flatten
+Gather
+Gelu
+Gemm
+GlobalAveragePool
+GlobalMaxPool
+Greater
+GreaterOrEqual
+GroupNormalization
+HardSigmoid
+HardSwish
+Identity
+InstanceNormalization
+LayerNormalization
+LeakyRelu
+Less
+LessOrEqual
+LogSoftmax
+MatMul
+MaxPool
+Mish
+Not
+Or
+PRelu
+Pad
+Pow
+RMSNormalization
+ReduceL1
+ReduceL2
+ReduceMax
+ReduceMean
+ReduceMin
+ReduceSum
+ReduceSumSquare
+Reshape
+Resize
+Selu
+Shrink
+SimplifiedLayerNormalization
+Slice
+Softmax
+Softsign
+SpaceToDepth
+Split
+Squeeze
+Tile
+Transpose
+Unsqueeze
+Upsample
+Where
+Xor

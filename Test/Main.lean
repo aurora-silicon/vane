@@ -40,6 +40,7 @@ import Test.SpatialTile
 import Test.VerifyTile
 import Test.NormActGatherE2E
 import Test.VerifiedHwx
+import Test.VerifiedOp
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -115,6 +116,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => NormActGatherE2ETests.runNormActGatherE2ETests parallel),
     timedSuite "VerifiedHwxTests.runVerifiedHwxTests"
       (fun () => VerifiedHwxTests.runVerifiedHwxTests parallel),
+    timedSuite "VerifiedOpTests.runVerifiedOpTests"
+      (fun () => VerifiedOpTests.runVerifiedOpTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

@@ -1,6 +1,7 @@
 module
 
 public import Vane.Frontend.Onnx
+import Vane.Frontend.VerifiedOp
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 public import Vane.Frontend.SafeTensors
@@ -24,6 +25,7 @@ open Vane.Matmul
 open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOp
 open Vane.IR
 open Vane.Ane
 open Vane.Machine
@@ -4132,6 +4134,49 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       let inps := nd.inputs.map fun s => if s.isEmpty then "" else resolveAliasStr aliases s
       let out0 := nd.outputs[0]!
 
+      if let some cop := (← (lowerVerifiedUnaryOpWithAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}") then
+        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let outVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := lbl, op := .core cop, inputs := #[xVid], outputs := #[(outVid, xTy)]
+        }
+        tyOf := tyOf.push (outVid, xTy)
+        valOf := setAssoc valOf out0 outVid
+      else if let some bop := lowerVerifiedBinaryOp? nd.opType then
+        if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
+        let resolveOperand := fun (nm : String) (valM : Array (String × ValueId))
+            (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId)
+            (sfc : Nat) (sfs : Array String) => do
+          match lookupAssoc valM nm with
+          | some vid =>
+            let ty ← getTy tyM vid ctx
+            pure (vid, ty, valM, tyM, nds, nid, sfc, sfs)
+          | none =>
+            let (vid, vm, tm, nds', nid', sfc', sfs') ←
+              materializeFloatConst nm consts valM tyM nds nid sfc sfs ctx
+            let ty ← getTy tm vid ctx
+            pure (vid, ty, vm, tm, nds', nid', sfc', sfs')
+        let (aVid, aTy, vm1, tm1, nds1, nid1, sfc1, sfs1) ←
+          resolveOperand inps[0]! valOf tyOf nodes nextId sfUsed sfCounted
+        valOf := vm1; tyOf := tm1; nodes := nds1; nextId := nid1; sfUsed := sfc1; sfCounted := sfs1
+        let (bVid, bTy, vm2, tm2, nds2, nid2, sfc2, sfs2) ←
+          resolveOperand inps[1]! valOf tyOf nodes nextId sfUsed sfCounted
+        valOf := vm2; tyOf := tm2; nodes := nds2; nextId := nid2; sfUsed := sfc2; sfCounted := sfs2
+        let outShape ← match broadcastShapes aTy.shape bTy.shape with
+          | .ok s => pure s
+          | .error e => throw s!"{ctx}: {e}"
+        let outVid := nextId; nextId := nextId + 1
+        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+        nodes := nodes.push {
+          name := lbl
+          op := .core (.elemBinary bop)
+          inputs := #[aVid, bVid]
+          outputs := #[(outVid, outTy)]
+        }
+        tyOf := tyOf.push (outVid, outTy)
+        valOf := setAssoc valOf out0 outVid
+      else
       match nd.opType with
       | "DequantizeLinear" =>
         -- ONNX DequantizeLinear(x, x_scale, x_zero_point?) -> const(.quant spec) + CoreOp.dequantize
@@ -4451,43 +4496,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           tyOf := tyOf.push (outVid, outTy)
           valOf := setAssoc valOf out0 outVid
 
-      | "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" =>
-        if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
-        let bop : ElemBinaryOp := match nd.opType with
-          | "Add" => .add | "Sub" => .sub | "Mul" => .mul
-          | "Div" => .div | "Max" => .max | _ => .min
-        let resolveOperand := fun (nm : String) (valM : Array (String × ValueId))
-            (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId)
-            (sfc : Nat) (sfs : Array String) => do
-          match lookupAssoc valM nm with
-          | some vid =>
-            let ty ← getTy tyM vid ctx
-            pure (vid, ty, valM, tyM, nds, nid, sfc, sfs)
-          | none =>
-            let (vid, vm, tm, nds', nid', sfc', sfs') ←
-              materializeFloatConst nm consts valM tyM nds nid sfc sfs ctx
-            let ty ← getTy tm vid ctx
-            pure (vid, ty, vm, tm, nds', nid', sfc', sfs')
-        let (aVid, aTy, vm1, tm1, nds1, nid1, sfc1, sfs1) ←
-          resolveOperand inps[0]! valOf tyOf nodes nextId sfUsed sfCounted
-        valOf := vm1; tyOf := tm1; nodes := nds1; nextId := nid1; sfUsed := sfc1; sfCounted := sfs1
-        let (bVid, bTy, vm2, tm2, nds2, nid2, sfc2, sfs2) ←
-          resolveOperand inps[1]! valOf tyOf nodes nextId sfUsed sfCounted
-        valOf := vm2; tyOf := tm2; nodes := nds2; nextId := nid2; sfUsed := sfc2; sfCounted := sfs2
-        let outShape ← match broadcastShapes aTy.shape bTy.shape with
-          | .ok s => pure s
-          | .error e => throw s!"{ctx}: {e}"
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.elemBinary bop)
-          inputs := #[aVid, bVid]
-          outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
       | "Pow" =>
         if inps.size != 2 then throw s!"{ctx}: Pow requires 2 inputs (X, exponent)"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
@@ -4507,21 +4515,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
 
-      | "Abs" | "Neg" | "Log" | "Softplus" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let uop : ElemUnaryOp := match nd.opType with
-          | "Abs" => .abs | "Neg" => .neg | "Log" => .log | _ => .softplus
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.elemUnary uop)
-          inputs := #[xVid]
-          outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
       | "Gelu" =>
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
@@ -4535,20 +4528,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           op := .gelu approx
           inputs := #[xVid]
           outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Relu" | "Sigmoid" | "Tanh" | "Exp" | "Erf" | "Sqrt" | "Sign" | "Silu" | "Swish" | "Reciprocal" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let act : NeActSpec := match nd.opType with
-          | "Relu" => .relu | "Sigmoid" => .lut .sigmoid | "Tanh" => .lut .tanh
-          | "Exp" => .lut .exp | "Erf" => .lut .erf | "Sqrt" => .lut .sqrt
-          | "Sign" => .lut .sign | "Silu" | "Swish" => .lut .silu | _ => .lut .inverse
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut act), inputs := #[xVid], outputs := #[(outVid, xTy)]
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
