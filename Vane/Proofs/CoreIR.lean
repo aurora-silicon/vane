@@ -14,14 +14,6 @@ open Vane.IR
 -- 23. Parameterized SSA TensorIR, Rewriter & Polymorphic evalCore Proofs (C1)
 -- ============================================================================
 
-private theorem arr_getD_eq {α : Type} (a : Array α) (i : Nat) (d : α) (h : i < a.size) :
-    a.getD i d = a[i] := by
-  simp only [Array.getD, h, ↓reduceDIte]; rfl
-
-private theorem list_getD_eq {α : Type} (l : List α) (i : Nat) (d : α) (h : i < l.length) :
-    l.getD i d = l[i] := by
-  simp only [List.getD, List.getElem?_eq_getElem h, Option.getD_some]
-
 theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)
     {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j :=
   ProofHelpers.list_nodup_getElem_inj hnd hi hj heq
@@ -86,13 +78,11 @@ private theorem checkList_ok {α : Type} {p : α → Bool} {err : α → String}
   | nil => intro _ hx; cases hx
   | cons a rest ih =>
     unfold checkList at h
-    split at h
-    · rename_i hpa
-      intro x hx
-      rcases List.mem_cons.mp hx with rfl | hmem
-      · exact hpa
-      · exact ih h x hmem
-    · cases h
+    obtain ⟨hpa, hrest⟩ := ProofHelpers.except_ite_fail_ok h
+    intro x hx
+    rcases List.mem_cons.mp hx with rfl | hmem
+    · exact hpa
+    · exact ih hrest x hmem
 
 private theorem checkIdxRange_ok {lo hi : Nat} {f : Nat → Except String Unit}
     (h : checkIdxRange lo hi f = .ok ()) :
@@ -223,7 +213,7 @@ theorem mem_allDefinedIdsBefore_of_output {Op : Type} {g : SSAGraph Op} {j m : N
 theorem wellFormed_not_in_drop {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
     {k : Nat} {v : ValueId} (hv : v ∈ g.allDefinedIdsBefore k) :
     v ∉ (g.nodes.toList.drop k).flatMap IRNode.outputIds :=
-  nodup_append_disjoint (allDefinedIds_split g k ▸ hwf.uniqueIds) v hv
+  fun hv2 => (List.nodup_append.mp (allDefinedIds_split g k ▸ hwf.uniqueIds)).2.2 v hv v hv2 rfl
 
 theorem wellFormed_before_ne_output {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
     {k j : Nat} (hkj : k ≤ j) (hj : j < g.nodes.size) {v w : ValueId}
@@ -327,8 +317,8 @@ theorem validPerm_idPerm (n : Nat) : ValidPerm (idPerm n) := by
 private theorem composePerm_getElem (p1 p2 : Array Nat) (hp2 : ValidPerm p2)
     (hsz : p1.size = p2.size) (i : Nat) (hi : i < p2.size) :
     (composePerm p1 p2)[i]'(by rw [composePerm, Array.size_map]; exact hi) = p1[p2[i]]'(by rw [hsz]; exact hp2.1 i hi) := by
-  simp only [composePerm, Array.getElem_map]
-  exact arr_getD_eq _ _ _ (hsz.symm ▸ hp2.1 i hi)
+  simp only [composePerm, Array.getElem_map, Array.getD_eq_getD_getElem?,
+    Array.getElem?_eq_getElem (hsz.symm ▸ hp2.1 i hi), Option.getD_some]
 
 /-- Left identity law for `composePerm`. -/
 theorem composePerm_id_left (p : Array Nat) (hp : ValidPerm p) :
@@ -341,8 +331,8 @@ theorem composePerm_id_left (p : Array Nat) (hp : ValidPerm p) :
 theorem composePerm_id_right (p : Array Nat) :
     composePerm p (idPerm p.size) = p :=
   Array.ext (by simp only [composePerm, idPerm, Array.size_map, Array.size_ofFn]) fun i _ hi => by
-    simp only [composePerm, idPerm, Array.getElem_map, Array.getElem_ofFn]
-    exact arr_getD_eq _ _ _ hi
+    simp only [composePerm, idPerm, Array.getElem_map, Array.getElem_ofFn,
+      Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hi, Option.getD_some]
 
 /-- Associativity of `composePerm` on equal-length valid permutations. -/
 theorem composePerm_assoc (p1 p2 p3 : Array Nat)
@@ -352,8 +342,8 @@ theorem composePerm_assoc (p1 p2 p3 : Array Nat)
   refine Array.ext (by simp only [composePerm, Array.size_map]) fun i hi1 _ => ?_
   have hi3 : i < p3.size := by simpa only [composePerm, Array.size_map] using hi1
   have h3lt : p3[i] < p2.size := h23 ▸ hp3.1 i hi3
-  simp only [composePerm, Array.getElem_map]
-  rw [arr_getD_eq _ _ _ (by rw [Array.size_map]; exact h3lt), Array.getElem_map, arr_getD_eq _ _ _ h3lt]
+  simp only [composePerm, Array.getElem_map, Array.getD_eq_getD_getElem?,
+    Array.getElem?_map, Array.getElem?_eq_getElem h3lt, Option.map_some, Option.getD_some]
 
 /-- Bijectivity preservation: composing two valid equal-length permutations yields a valid permutation. -/
 theorem validPerm_composePerm (p1 p2 : Array Nat)
@@ -371,8 +361,8 @@ theorem validPerm_composePerm (p1 p2 : Array Nat)
     have h1 : (composePerm p1 p2)[i]'(by rw [composePerm, Array.size_map]; exact hi2) =
         (composePerm p1 p2)[j]'(by rw [composePerm, Array.size_map]; exact hj2) := heq
     rw [composePerm_getElem p1 p2 hp2 hsz i hi2, composePerm_getElem p1 p2 hp2 hsz j hj2] at h1
-    exact list_nodup_getElem_inj hp2.2 (by rw [Array.length_toList]; exact hi2) (by rw [Array.length_toList]; exact hj2)
-      (list_nodup_getElem_inj hp1.2
+    exact ProofHelpers.list_nodup_getElem_inj hp2.2 (by rw [Array.length_toList]; exact hi2) (by rw [Array.length_toList]; exact hj2)
+      (ProofHelpers.list_nodup_getElem_inj hp1.2
         (by simp only [Array.length_toList, Array.getElem_toList]; exact hp2i)
         (by simp only [Array.length_toList, Array.getElem_toList]; exact hp2j) h1)
 
@@ -526,8 +516,11 @@ theorem invPerm_composePerm (p1 p2 : Array Nat) (hp1 : ValidPerm p1) (hp2 : Vali
   have hEq : (invPerm (composePerm p1 p2))[a]'ha1 = k := by
     simpa only [hkComp] using invPerm_left (composePerm p1 p2) hcomp k (by rw [composePerm, Array.size_map]; exact hkLt2)
   rw [hEq]
-  simp only [composePerm, Array.getElem_map]
-  exact (arr_getD_eq _ _ _ (by simp only [invPerm, Array.size_ofFn]; exact hbLt2)).symm
+  have hbLtInv : (invPerm p1)[a]'(by simp only [invPerm, Array.size_ofFn]; exact ha) < (invPerm p2).size := by
+    simp only [invPerm, Array.size_ofFn]; exact hbLt2
+  simp only [composePerm, Array.getElem_map, Array.getD_eq_getD_getElem?,
+    Array.getElem?_eq_getElem hbLtInv, Option.getD_some]
+  rfl
 
 -- 23.3 Row-major index bijection & exact polymorphic tensor view equivalence
 
@@ -621,8 +614,8 @@ theorem evalTranspose_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shap
   have hn : 0 < shapeProd t.shape := shapeProd_pos t.shape hpos
   have houtSh : transposeShape t.shape id = t.shape :=
     List.ext_getElem (by simp only [transposeShape, id, idPerm, List.length_map, Array.length_toList, Array.size_ofFn]) fun i _ h2 => by
-      simp only [transposeShape, id, idPerm, List.getElem_map, Array.getElem_toList, Array.getElem_ofFn]
-      exact list_getD_eq t.shape i 0 h2
+      simp only [transposeShape, id, idPerm, List.getElem_map, Array.getElem_toList, Array.getElem_ofFn,
+        List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2, Option.getD_some]
   unfold evalTranspose
   simp only [show idPerm t.shape.length = id from rfl, hv, hsz, beq_self_eq_true, hall,
              Bool.and_self, ↓reduceIte, hn, ↓reduceDIte]
@@ -634,10 +627,10 @@ theorem evalTranspose_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shap
     rw [houtSh, show invPerm id = id from invPerm_idPerm _]
     refine List.ext_getElem (by rw [List.length_map, List.length_range, unflatten_length]) fun k hk1 _ => ?_
     have hk : k < t.shape.length := by simpa only [List.length_map, List.length_range] using hk1
-    simp only [List.getElem_map, List.getElem_range]
-    rw [arr_getD_eq _ _ _ (by rw [hsz]; exact hk)]
-    simp only [id, idPerm, Array.getElem_ofFn]
-    exact list_getD_eq (unflatten t.shape i) k 0 (by rw [unflatten_length]; exact hk)
+    have hkUnf : k < (unflatten t.shape i).length := (unflatten_length _ _).symm ▸ hk
+    simp only [List.getElem_map, List.getElem_range, Array.getD_eq_getD_getElem?,
+      id, idPerm, Array.getElem?_ofFn, hk, ↓reduceDIte, Option.getD_some,
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hkUnf]
   dsimp only
   simp only [hcoords, flatIndex_unflatten t.shape hpos i h2, h2, ↓reduceDIte]
 
@@ -647,9 +640,11 @@ private theorem transposeShape_compose (s : List Nat) (p1 p2 : Array Nat)
   refine List.ext_getElem (by simp only [transposeShape, composePerm, List.length_map, Array.length_toList, Array.size_map]) fun k hk1 _ => ?_
   have hk : k < p2.size := by simpa only [transposeShape, List.length_map, Array.length_toList] using hk1
   have hp2k : p2[k] < p1.size := hsz12 ▸ hp2.1 k hk
-  simp only [transposeShape, composePerm, List.getElem_map, Array.getElem_toList, Array.toList_map]
-  rw [list_getD_eq _ _ _ (by simp only [List.length_map, Array.length_toList]; exact hp2k),
-      arr_getD_eq _ _ _ hp2k, List.getElem_map, Array.getElem_toList]
+  simp only [transposeShape, composePerm, List.getElem_map, Array.getElem_toList, Array.toList_map,
+    List.getD_eq_getElem?_getD, List.getElem?_map,
+    List.getElem?_eq_getElem (Array.length_toList.symm ▸ hp2k),
+    Array.getElem_toList, Option.map_some, Array.getD_eq_getD_getElem?,
+    Array.getElem?_eq_getElem hp2k, Option.getD_some]
 
 private theorem transposeShape_pos (s : List Nat) (p : Array Nat)
     (hp : ValidPerm p) (hsz : p.size = s.length) (hpos : ∀ d ∈ s, d > 0) :
@@ -659,7 +654,7 @@ private theorem transposeShape_pos (s : List Nat) (p : Array Nat)
   obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp ha
   have hk' : k < p.size := Array.length_toList ▸ hk
   have hlt : p[k]'hk' < s.length := hsz ▸ hp.1 k hk'
-  rw [Array.getElem_toList, list_getD_eq s (p[k]'hk') 0 hlt]
+  simp only [Array.getElem_toList, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt, Option.getD_some]
   exact hpos _ (List.getElem_mem hlt)
 
 private theorem transpose_unflatten_flatIndex (s : List Nat) (p : Array Nat)
@@ -676,14 +671,17 @@ private theorem transpose_unflatten_flatIndex (s : List Nat) (p : Array Nat)
     have ⟨hinvLt, hinvGet⟩ := invPerm_right p hp b hbp
     have htsLen : (invPerm p)[b]'(by rw [invPerm, Array.size_ofFn]; exact hbp) < (transposeShape s p).length := by
       rw [transposeShape, List.length_map, Array.length_toList]; exact hinvLt
-    simp only [coords, List.getElem_map, List.getElem_range]
-    rw [arr_getD_eq _ _ _ (by rw [invPerm, Array.size_ofFn]; exact hbp)]
-    rw [list_getD_eq _ _ _ (by rw [unflatten_length]; exact htsLen)]
+    have hbpInv : b < (invPerm p).size := by rw [invPerm, Array.size_ofFn]; exact hbp
+    have htsUnf : (invPerm p)[b]'hbpInv < (unflatten (transposeShape s p) i).length := by
+      rw [unflatten_length]; exact htsLen
+    simp only [coords, List.getElem_map, List.getElem_range, Array.getD_eq_getD_getElem?,
+      Array.getElem?_eq_getElem hbpInv, Option.getD_some,
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem htsUnf]
     have hltOut := unflatten_lt (transposeShape s p) (transposeShape_pos s p hp hsz hpos) i hi
       ((invPerm p)[b]'(by rw [invPerm, Array.size_ofFn]; exact hbp)) htsLen
     have hdimEq : (transposeShape s p)[(invPerm p)[b]'(by rw [invPerm, Array.size_ofFn]; exact hbp)]'htsLen = s[b] := by
-      simp only [transposeShape, List.getElem_map, Array.getElem_toList, hinvGet]
-      exact list_getD_eq s b 0 hb
+      simp only [transposeShape, List.getElem_map, Array.getElem_toList, hinvGet,
+        List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hb, Option.getD_some]
     exact hdimEq ▸ hltOut
   exact ⟨flatIndex_lt s coords hlen hlt, unflatten_flatIndex s coords hpos hlen hlt⟩
 
@@ -735,17 +733,17 @@ theorem evalTranspose_compose {α : Type} (p1 p2 : Array Nat) (t t1 : TensorVal 
             ((invPerm (composePerm p1 p2)).getD a 0) 0) := by
       refine List.ext_getElem (by simp only [List.length_map, List.length_range]) fun a ha1 _ => ?_
       have ha1' : a < p1.size := hp1Len.symm ▸ (by simpa only [List.length_map, List.length_range] using ha1)
-      have hinv1Lt : (invPerm p1)[a]'(by rw [invPerm, Array.size_ofFn]; exact ha1') < p1.size :=
-        (invPerm_right p1 hp1 a ha1').1
+      have ha1Inv : a < (invPerm p1).size := by rw [invPerm, Array.size_ofFn]; exact ha1'
+      have hinv1Lt : (invPerm p1)[a]'ha1Inv < p1.size := (invPerm_right p1 hp1 a ha1').1
+      have hinv1Range : (invPerm p1)[a]'ha1Inv < (List.range p2.size).length := by
+        rw [List.length_range, ← hsz]; exact hinv1Lt
       simp only [List.getElem_map, List.getElem_range]
-      rw [arr_getD_eq _ _ _ (by rw [invPerm, Array.size_ofFn]; exact ha1'),
-          list_getD_eq _ _ _ (by rw [List.length_map, List.length_range, ← hsz]; exact hinv1Lt)]
-      simp only [List.getElem_map, List.getElem_range, invPerm_composePerm p1 p2 hp1 hp2 hsz]
-      have hcompIdx : (composePerm (invPerm p2) (invPerm p1)).getD a 0 =
-          (invPerm p2).getD ((invPerm p1)[a]'(by rw [invPerm, Array.size_ofFn]; exact ha1')) 0 := by
-        rw [arr_getD_eq _ _ _ (by rw [composePerm, Array.size_map, invPerm, Array.size_ofFn]; exact ha1')]
-        simp only [composePerm, Array.getElem_map]
-      rw [hcompIdx, hshEq]
+      rw [invPerm_composePerm p1 p2 hp1 hp2 hsz]
+      simp only [composePerm,
+        Array.getD_eq_getD_getElem?, Array.getElem?_map,
+        Array.getElem?_eq_getElem ha1Inv, Option.map_some, Option.getD_some,
+        List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_eq_getElem hinv1Range, List.getElem_range, hshEq]
     simp only [hfinalCoords]
   · cases ht1
 
@@ -779,10 +777,13 @@ theorem evalSlice_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d
       (Array.replicate t.shape.length 1) t = some t := by
   have hrep : ∀ v i, i < t.shape.length → (Array.replicate t.shape.length v).getD i 0 = v :=
     fun v i hi => by
-      rw [arr_getD_eq _ _ _ (by rw [Array.size_replicate]; exact hi), Array.getElem_replicate]
+      have hi' : i < (Array.replicate t.shape.length v).size := by rw [Array.size_replicate]; exact hi
+      simp only [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hi',
+        Option.getD_some, Array.getElem_replicate]
   have he : ∀ i (hi : i < t.shape.length), t.shape.toArray.getD i 0 = t.shape[i] :=
     fun i hi => by
-      rw [arr_getD_eq _ _ _ (by rw [List.size_toArray]; exact hi), List.getElem_toArray]
+      simp only [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by rw [List.size_toArray]; exact hi),
+        Option.getD_some, List.getElem_toArray]
   let b := Array.replicate t.shape.length 0
   let s := Array.replicate t.shape.length 1
   have hv : validSliceParams t.shape b t.shape.toArray s = true := by
@@ -790,7 +791,8 @@ theorem evalSlice_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d
     simp only [b, s, Array.size_replicate, List.size_toArray, beq_self_eq_true, Bool.true_and,
                List.all_eq_true, List.mem_range, Bool.and_eq_true, decide_eq_true_eq]
     intro i hi
-    rw [hrep 0 i hi, he i hi, hrep 1 i hi, list_getD_eq t.shape i 0 hi]
+    simp only [hrep 0 i hi, he i hi, hrep 1 i hi, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem hi, Option.getD_some]
     exact ⟨⟨Nat.zero_lt_one, hpos _ (List.getElem_mem hi)⟩, Nat.le_refl _⟩
   have hall : t.shape.all (· > 0) = true := (list_all_pos_iff t.shape).mpr hpos
   have hn : 0 < shapeProd t.shape := shapeProd_pos t.shape hpos
@@ -817,9 +819,10 @@ theorem evalSlice_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d
     rw [houtSh]
     refine List.ext_getElem (by rw [List.length_map, List.length_range, unflatten_length]) fun k hk1 _ => ?_
     have hk : k < t.shape.length := by simpa only [List.length_map, List.length_range] using hk1
+    have hkUnf : k < (unflatten t.shape i).length := (unflatten_length _ _).symm ▸ hk
     simp only [b, s, List.getElem_map, List.getElem_range, hrep 0 k hk, hrep 1 k hk,
-               Nat.zero_add, Nat.mul_one]
-    exact list_getD_eq _ _ _ (by rw [unflatten_length]; exact hk)
+               Nat.zero_add, Nat.mul_one, List.getD_eq_getElem?_getD,
+               List.getElem?_eq_getElem hkUnf, Option.getD_some]
   simp only [hcoords, flatIndex_unflatten t.shape hpos i h2, h2, ↓reduceDIte]
 
 -- 23.4 Generic `applyRewrites` and `runPasses` compositionality theorems
@@ -911,14 +914,44 @@ theorem runPasses_preservesSem {Op α : Type} (sem : OpSemantics Op α)
 
 -- 23.5 Functional Equivalence of `DCE` (`wellFormed_dce`, `evalGraph_dce`)
 
+private theorem lookupAll_rel {α β : Type} (R : TensorVal α → TensorVal β → Prop)
+    (L : List (TensorVal α) → List (TensorVal β) → Prop)
+    (hNil : L [] []) (hCons : ∀ {x y xs ys}, R x y → L xs ys → L (x :: xs) (y :: ys))
+    {env1 : Env α} {env2 : Env β} :
+    ∀ {ids : List ValueId},
+      (∀ v ∈ ids, Option.Rel R (env1 v) (env2 v)) →
+      Option.Rel L (lookupAll env1 ids) (lookupAll env2 ids)
+  | [], _ => .some hNil
+  | v :: vs, h => by
+    simp only [lookupAll]
+    have hv := h v (List.mem_cons_self ..)
+    have hvs := lookupAll_rel R L hNil hCons (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    cases he1 : env1 v <;> cases he2 : env2 v <;> rw [he1, he2] at hv
+    · exact .none
+    · cases hv
+    · cases hv
+    · cases hv with | some hxy =>
+      cases hl1 : lookupAll env1 vs <;> cases hl2 : lookupAll env2 vs <;> rw [hl1, hl2] at hvs
+      · exact .none
+      · cases hvs
+      · cases hvs
+      · cases hvs with | some hls => exact .some (hCons hxy hls)
+
 theorem lookupAll_congr {α : Type} {env1 env2 : Env α} {ids : List ValueId}
     (h : ∀ v ∈ ids, env2 v = env1 v) :
     lookupAll env2 ids = lookupAll env1 ids := by
-  induction ids with
-  | nil => rfl
-  | cons v vs ih =>
-    simp only [lookupAll]
-    rw [h v (List.mem_cons_self ..), ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+  have hRel := lookupAll_rel (α := α) (β := α) Eq Eq rfl (fun hxy hxs => by rw [hxy, hxs])
+    (env1 := env2) (env2 := env1) (ids := ids)
+    (fun v hv => by rw [h v hv]; cases env1 v with | none => exact .none | some _ => exact .some rfl)
+  cases h1 : lookupAll env2 ids <;> cases h2 : lookupAll env1 ids
+  · rfl
+  · rw [h1, h2] at hRel; cases hRel
+  · rw [h1, h2] at hRel; cases hRel
+  · rw [h1, h2] at hRel; cases hRel with | some hEq => exact congrArg some hEq
+
+private theorem envSet_frame {α : Type} (env : Env α) (k v : ValueId) (t : TensorVal α)
+    (hne : k ≠ v) : Env.set env k t v = env v := by
+  simp only [Env.set, beq_eq_false_iff_ne.mpr (Ne.symm hne), Bool.false_eq_true, ↓reduceIte]
 
 theorem bindOutputs_not_mem {α : Type} (env : Env α)
     (os : List (ValueId × TensorType)) (ts : List (TensorVal α))
@@ -930,9 +963,8 @@ theorem bindOutputs_not_mem {α : Type} (env : Env α)
     cases ts with
     | nil => rfl
     | cons t ts' =>
-      rw [bindOutputs, ih (Env.set env o.1 t) ts' (fun x hx => hnot x (List.mem_cons_of_mem _ hx))]
-      simp only [Env.set, beq_eq_false_iff_ne.mpr (Ne.symm (hnot o (List.mem_cons_self ..))),
-        Bool.false_eq_true, ↓reduceIte]
+      rw [bindOutputs, ih (Env.set env o.1 t) ts' (fun x hx => hnot x (List.mem_cons_of_mem _ hx)),
+        envSet_frame env o.1 v t (hnot o (List.mem_cons_self ..))]
 
 theorem bindOutputs_agree {α : Type} (env1 env2 : Env α)
     (os : List (ValueId × TensorType)) (ts : List (TensorVal α))

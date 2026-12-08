@@ -57,6 +57,22 @@ theorem except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except �
   | error _ => cases h
   | ok a => exact ⟨a, rfl, h⟩
 
+theorem except_bind_eq_ok {ε α β : Type} {x : Except ε α} {a : α} {f : α → Except ε β} {b : β}
+    (hx : x = .ok a) (hf : f a = .ok b) : (x >>= f) = .ok b :=
+  hx ▸ hf
+
+theorem except_bind_elim_with {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
+    {P : α → Prop} (h : (x >>= f) = .ok b) (hInv : ∀ a, x = .ok a → P a) :
+    ∃ a, P a ∧ f a = .ok b :=
+  let ⟨a, hx, hf⟩ := except_bind_ok h
+  ⟨a, hInv a hx, hf⟩
+
+theorem except_bind_unit_elim_with {ε β : Type} {x : Except ε Unit} {f : Unit → Except ε β} {b : β}
+    {P : Prop} (h : (x >>= f) = .ok b) (hInv : x = .ok () → P) :
+    P ∧ f () = .ok b :=
+  let ⟨⟨⟩, hx, hf⟩ := except_bind_ok h
+  ⟨hInv hx, hf⟩
+
 theorem except_bind_pure_ok {ε α β : Type} {a : α} {k : α → Except ε β} {b : β}
     (h : ((pure a : Except ε α) >>= k) = .ok b) : k a = .ok b :=
   h
@@ -77,6 +93,10 @@ theorem except_ite_err_ok {ε α : Type} {c : Bool} {e : ε} {a b : α}
 theorem except_ite_error_ok {ε α : Type} {c : Bool} {e : ε} {k : Except ε α} {r : α}
     (h : (if c = true then Except.error e else k) = .ok r) : c = false ∧ k = .ok r := by
   cases c with | true => cases h | false => exact ⟨rfl, h⟩
+
+theorem except_ite_fail_ok {ε α : Type} {c : Bool} {k : Except ε α} {e : ε} {r : α}
+    (h : (if c = true then k else Except.error e) = .ok r) : c = true ∧ k = .ok r := by
+  cases c with | true => exact ⟨rfl, h⟩ | false => cases h
 
 theorem except_ite_prop_error_ok {ε α : Type} {p : Prop} [Decidable p] {e : ε}
     {k : Except ε α} {r : α}
@@ -260,6 +280,21 @@ theorem pred_mul_add {a s : Nat} (ha : 0 < a) : (a - 1) * s + s = a * s := by
 theorem add_pred_mul {a s : Nat} (ha : 0 < a) : s + (a - 1) * s = a * s :=
   Nat.add_comm s _ ▸ pred_mul_add ha
 
+theorem div_lt_div_of_lt_dvd {a b m : Nat} (hlt : a < b) (hdvd : b % m = 0) : a / m < b / m :=
+  Nat.lt_of_mul_lt_mul_left (a := m) <|
+    Nat.lt_of_le_of_lt (Nat.mul_div_le a m)
+      (by rw [← Nat.add_zero (m * (b / m)), ← hdvd, Nat.div_add_mod]; exact hlt)
+
+theorem compare_map_of_mono {α β : Type} [Ord α] [Ord β]
+    [Std.OrientedOrd α] [Std.OrientedOrd β] [Std.LawfulEqOrd α] [Std.ReflOrd β]
+    {f : α → β} {a b : α}
+    (hMono : ∀ {x y : α}, compare x y = .lt → compare (f x) (f y) = .lt) :
+    compare (f a) (f b) = compare a b := by
+  cases h : compare a b
+  · exact hMono h
+  · rw [Std.LawfulEqCmp.eq_of_compare h]; exact Std.ReflCmp.compare_self
+  · exact Std.OrientedCmp.gt_iff_lt.mpr (hMono (Std.OrientedCmp.gt_iff_lt.mp h))
+
 -- ============================================================================
 -- 5. List / Array Helpers
 -- ============================================================================
@@ -315,21 +350,11 @@ theorem array_eq_singleton_of_size_one {α : Type} {a : Array α} {x : α}
 
 theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)
     {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j := by
-  induction l generalizing i j with
-  | nil => cases hi
-  | cons x xs ih =>
-    rw [List.nodup_cons] at hnd
-    match i, j with
-    | 0, 0 => rfl
-    | 0, _ + 1 =>
-      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
-      exact absurd (heq ▸ List.getElem_mem (Nat.lt_of_succ_lt_succ hj)) hnd.1
-    | _ + 1, 0 =>
-      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
-      exact absurd (heq.symm ▸ List.getElem_mem (Nat.lt_of_succ_lt_succ hi)) hnd.1
-    | _ + 1, _ + 1 =>
-      exact congrArg Nat.succ
-        (ih hnd.2 (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hj) (by simpa using heq))
+  have hpw := List.pairwise_iff_getElem.mp (List.nodup_iff_pairwise_ne.mp hnd)
+  rcases Nat.lt_trichotomy i j with hlt | rfl | hgt
+  · exact absurd heq (hpw i j hi hj hlt)
+  · rfl
+  · exact absurd heq.symm (hpw j i hj hi hgt)
 
 theorem list_split_at {α : Type} {l : List α} {j : Nat} (hj : j < l.length) :
     l = l.take j ++ [l[j]] ++ l.drop (j + 1) := by

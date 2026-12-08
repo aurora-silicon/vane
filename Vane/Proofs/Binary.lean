@@ -16,29 +16,16 @@ open Vane.Register
 -- ============================================================================
 
 private theorem byteArray_get!_eq_getElem {bs : ByteArray} {i : Nat} (hi : i < bs.size) :
-    bs.get! i = bs.data[i] := by
+    bs.get! i = bs[i] := by
   cases bs with
   | mk data => exact getElem!_pos data i hi
 
-private theorem byteArray_get!_append_left (a b : ByteArray) (i : Nat) (hi : i < a.size) :
-    (a ++ b).get! i = a.get! i := by
-  have hi' : i < (a ++ b).size :=
-    ByteArray.size_append ▸ Nat.lt_of_lt_of_le hi (Nat.le_add_right _ _)
-  rw [byteArray_get!_eq_getElem hi', byteArray_get!_eq_getElem hi]
-  exact ByteArray.getElem_append_left hi
-
-private theorem byteArray_get!_append_right (a b : ByteArray) (i : Nat)
-    (hlo : a.size ≤ i) (hhi : i < a.size + b.size) :
-    (a ++ b).get! i = b.get! (i - a.size) := by
-  have hi' : i < (a ++ b).size := ByteArray.size_append ▸ hhi
-  have hsub : i - a.size < b.size := Nat.sub_lt_left_of_lt_add hlo hhi
-  rw [byteArray_get!_eq_getElem hi', byteArray_get!_eq_getElem hsub]
-  exact ByteArray.getElem_append_right hlo
-
 private theorem byteArray_get!_append_right_add (a b : ByteArray) (k : Nat) (hk : k < b.size) :
     (a ++ b).get! (a.size + k) = b.get! k := by
-  rw [byteArray_get!_append_right a b (a.size + k) (Nat.le_add_right _ _) (Nat.add_lt_add_left hk _),
-      Nat.add_sub_cancel_left]
+  have hi' : a.size + k < (a ++ b).size := ByteArray.size_append ▸ Nat.add_lt_add_left hk _
+  rw [byteArray_get!_eq_getElem hi', byteArray_get!_eq_getElem hk,
+      ByteArray.getElem_append_right (Nat.le_add_right _ _)]
+  simp only [Nat.add_sub_cancel_left]
 
 private theorem zeroBytes_size (n : Nat) : (zeroBytes n).size = n := by
   simp [zeroBytes, ByteArray.size]
@@ -46,7 +33,7 @@ private theorem zeroBytes_size (n : Nat) : (zeroBytes n).size = n := by
 private theorem zeroBytes_get! (n i : Nat) (hi : i < n) : (zeroBytes n).get! i = 0 := by
   have hi' : i < (zeroBytes n).size := by rw [zeroBytes_size]; exact hi
   rw [byteArray_get!_eq_getElem hi']
-  simp [zeroBytes]
+  exact show (Array.replicate n 0)[i]'(by rw [Array.size_replicate]; exact hi) = 0 from Array.getElem_replicate _
 
 private def u16Bytes (v : UInt16) : ByteArray :=
   ByteArray.mk #[(v &&& 0xff).toUInt8, ((v >>> 8) &&& 0xff).toUInt8]
@@ -96,14 +83,16 @@ theorem pushU64LE_size (bs : ByteArray) (v : UInt64) :
 /-- `pushU16LE` preserves all prefix bytes before `bs.size`. -/
 theorem pushU16LE_get_prefix (bs : ByteArray) (v : UInt16) (i : Nat) (hi : i < bs.size) :
     (pushU16LE bs v).get! i = bs.get! i := by
-  rw [pushU16LE_eq_append]
-  exact byteArray_get!_append_left _ _ i hi
+  rw [pushU16LE_eq_append, byteArray_get!_eq_getElem (ByteArray.size_append ▸ Nat.lt_of_lt_of_le hi (Nat.le_add_right _ _)),
+      byteArray_get!_eq_getElem hi]
+  exact ByteArray.getElem_append_left hi
 
 /-- `pushU32LE` preserves all prefix bytes before `bs.size`. -/
 theorem pushU32LE_get_prefix (bs : ByteArray) (v : UInt32) (i : Nat) (hi : i < bs.size) :
     (pushU32LE bs v).get! i = bs.get! i := by
-  rw [pushU32LE_eq_append]
-  exact byteArray_get!_append_left _ _ i hi
+  rw [pushU32LE_eq_append, byteArray_get!_eq_getElem (ByteArray.size_append ▸ Nat.lt_of_lt_of_le hi (Nat.le_add_right _ _)),
+      byteArray_get!_eq_getElem hi]
+  exact ByteArray.getElem_append_left hi
 
 /-- `pushU64LE` preserves all prefix bytes before `bs.size`. -/
 theorem pushU64LE_get_prefix (bs : ByteArray) (v : UInt64) (i : Nat) (hi : i < bs.size) :
@@ -214,9 +203,13 @@ theorem readU16LE_append_prefix (bs tail : ByteArray) (off : Nat) (h : off + 2 �
   have h1 : ¬ (off + 2 > (bs ++ tail).size) :=
     Nat.not_lt.mpr (ByteArray.size_append ▸ Nat.le_trans h (Nat.le_add_right _ _))
   have h2 : ¬ (off + 2 > bs.size) := Nat.not_lt.mpr h
+  have hL : ∀ k (hk : k < bs.size), (bs ++ tail).get! k = bs.get! k := fun k hk => by
+    rw [byteArray_get!_eq_getElem (ByteArray.size_append ▸ Nat.lt_of_lt_of_le hk (Nat.le_add_right _ _)),
+        byteArray_get!_eq_getElem hk]
+    exact ByteArray.getElem_append_left hk
   simp only [h1, h2, ↓reduceIte]
-  rw [byteArray_get!_append_left bs tail off (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (by decide)) h),
-      byteArray_get!_append_left bs tail (off + 1) (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) h)]
+  rw [hL off (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (by decide)) h),
+      hL (off + 1) (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) h)]
 
 /-- `readU32LE` is preserved when any suffix `tail` is appended after `[off, off + 4)`. -/
 theorem readU32LE_append_prefix (bs tail : ByteArray) (off : Nat) (h : off + 4 ≤ bs.size) :
@@ -225,11 +218,15 @@ theorem readU32LE_append_prefix (bs tail : ByteArray) (off : Nat) (h : off + 4 �
   have h1 : ¬ (off + 4 > (bs ++ tail).size) :=
     Nat.not_lt.mpr (ByteArray.size_append ▸ Nat.le_trans h (Nat.le_add_right _ _))
   have h2 : ¬ (off + 4 > bs.size) := Nat.not_lt.mpr h
+  have hL : ∀ k (hk : k < bs.size), (bs ++ tail).get! k = bs.get! k := fun k hk => by
+    rw [byteArray_get!_eq_getElem (ByteArray.size_append ▸ Nat.lt_of_lt_of_le hk (Nat.le_add_right _ _)),
+        byteArray_get!_eq_getElem hk]
+    exact ByteArray.getElem_append_left hk
   simp only [h1, h2, ↓reduceIte]
-  rw [byteArray_get!_append_left bs tail off (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (by decide)) h),
-      byteArray_get!_append_left bs tail (off + 1) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (by decide) off) h),
-      byteArray_get!_append_left bs tail (off + 2) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (by decide) off) h),
-      byteArray_get!_append_left bs tail (off + 3) (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) h)]
+  rw [hL off (Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (by decide)) h),
+      hL (off + 1) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (by decide) off) h),
+      hL (off + 2) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (by decide) off) h),
+      hL (off + 3) (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) h)]
 
 /-- `readU64LE` is preserved when any suffix `tail` is appended after `[off, off + 8)`. -/
 theorem readU64LE_append_prefix (bs tail : ByteArray) (off : Nat) (h : off + 8 ≤ bs.size) :
@@ -298,7 +295,9 @@ theorem pushZeros_get_prefix (bs : ByteArray) (count i : Nat) (hi : i < bs.size)
   unfold pushZeros
   split
   · rfl
-  · exact byteArray_get!_append_left bs (zeroBytes count) i hi
+  · rw [byteArray_get!_eq_getElem (ByteArray.size_append ▸ Nat.lt_of_lt_of_le hi (Nat.le_add_right _ _)),
+        byteArray_get!_eq_getElem hi]
+    exact ByteArray.getElem_append_left hi
 
 /-- Every byte appended by `pushZeros` is `0`. -/
 theorem pushZeros_get_zero (bs : ByteArray) (count i : Nat)
@@ -310,8 +309,11 @@ theorem pushZeros_get_zero (bs : ByteArray) (count i : Nat)
     have hc : count = 0 := by simpa using h
     rw [hc, Nat.add_zero] at hhi
     exact absurd hhi (Nat.not_lt.mpr hlo)
-  · rw [byteArray_get!_append_right bs (zeroBytes count) i hlo (by rw [zeroBytes_size]; exact hhi)]
-    exact zeroBytes_get! count (i - bs.size) (Nat.sub_lt_left_of_lt_add hlo hhi)
+  · have hsub : i - bs.size < count := Nat.sub_lt_left_of_lt_add hlo hhi
+    have hi' : i < (bs ++ zeroBytes count).size := by rw [ByteArray.size_append, zeroBytes_size]; exact hhi
+    rw [byteArray_get!_eq_getElem hi', ByteArray.getElem_append_right hlo,
+        ← byteArray_get!_eq_getElem ((zeroBytes_size count).symm ▸ hsub)]
+    exact zeroBytes_get! count (i - bs.size) hsub
 
 /-- `padToAlign` produces a `ByteArray` of exact length `alignUp bs.size align`. -/
 theorem padToAlign_size (bs : ByteArray) (align : Nat) :
@@ -389,20 +391,12 @@ private theorem readU32LE_pushU32LEs_at (bs : ByteArray) (vals : List UInt32) (i
       rw [hoff]
       exact ih (pushU32LE bs v) k (Nat.lt_of_succ_lt_succ hi)
 
-private theorem u32_or_and (a b m : UInt32) :
-    (a ||| b) &&& m = (a &&& m) ||| (b &&& m) := by
-  apply UInt32.toNat_inj.mp; apply Nat.eq_of_testBit_eq; intro i
-  rw [UInt32.toNat_and, UInt32.toNat_or, UInt32.toNat_or, UInt32.toNat_and, UInt32.toNat_and,
-      Nat.testBit_and, Nat.testBit_or, Nat.testBit_or, Nat.testBit_and, Nat.testBit_and,
-      Bool.and_or_distrib_right]
-
 private theorem u32_or_shr_and (a b s m : UInt32) :
-    ((a ||| b) >>> s) &&& m = ((a >>> s) &&& m) ||| ((b >>> s) &&& m) := by
-  apply UInt32.toNat_inj.mp; apply Nat.eq_of_testBit_eq; intro i
-  rw [UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_or, UInt32.toNat_or,
-      UInt32.toNat_and, UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_shiftRight,
-      Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_or, Nat.testBit_or,
-      Nat.testBit_and, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_shiftRight,
+    ((a ||| b) >>> s) &&& m = ((a >>> s) &&& m) ||| ((b >>> s) &&& m) :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, UInt32.toBitVec_shiftRight,
+      BitVec.getElem_and, BitVec.getElem_or]
+    simp only [BitVec.ushiftRight_eq', BitVec.getElem_ushiftRight, BitVec.getLsbD_or,
       Bool.and_or_distrib_right]
 
 private theorem u32_shl_shr_and_eq_zero {x : UInt32} (p s m : UInt32) {w k : Nat}
@@ -476,7 +470,11 @@ private theorem u32_barBits_fields (barSlot : Option UInt8) (barBits : UInt32)
     · rw [u32_or_shr_and,
           u32_shl_shr_and_eq_zero 23 31 1 (w := 6) (k := 1) hslotLt rfl (by decide) (by decide) (Or.inl (by decide))]
       decide
-    · rw [u32_or_and,
+    · have hdist : (((1 : UInt32) <<< 29 ||| slot.toUInt32 <<< 23) &&& (0x7fff : UInt32)) =
+          (((1 : UInt32) <<< 29) &&& (0x7fff : UInt32)) ||| ((slot.toUInt32 <<< 23) &&& (0x7fff : UInt32)) :=
+        UInt32.eq_of_toBitVec_eq (by
+          simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, BitVec.and_or_distrib_right])
+      rw [hdist,
           u32_shl_and_eq_zero 23 0x7fff (w := 6) (k := 15) hslotLt rfl (by decide) (by decide)]
       decide
     · rw [u32_or_shr_and,
@@ -557,7 +555,9 @@ theorem encodeRegRecord_sequential_header
         u32_shl_shr_and_eq_zero 15 31 1 (w := 6) (k := 1) hcntLt rfl (by decide) (by decide) (Or.inl (by decide)),
         u32_shr_and_eq_zero 31 1 (w := 15) (k := 1) hbaseLt rfl (by decide) (by decide)]
     rfl
-  · rw [u32_or_and, u32_or_and, hbBase, hbaseSelf,
+  · have hOrAnd : ∀ a b m : UInt32, (a ||| b) &&& m = (a &&& m) ||| (b &&& m) := fun _ _ _ =>
+      UInt32.eq_of_toBitVec_eq (by simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, BitVec.and_or_distrib_right])
+    rw [hOrAnd, hOrAnd, hbBase, hbaseSelf,
         u32_shl_and_eq_zero 15 0x7fff (w := 6) (k := 15) hcntLt rfl (by decide) (by decide),
         UInt32.zero_or, UInt32.zero_or]
     simp
@@ -612,7 +612,9 @@ theorem encodeRegRecord_bitmask_header
         u32_shl_shr_and_eq_zero 15 31 1 (w := 16) (k := 1) hmaskLt rfl (by decide) (by decide) (Or.inl (by decide)),
         u32_shr_and_eq_zero 31 1 (w := 15) (k := 1) hbaseLt rfl (by decide) (by decide)]
     decide
-  · rw [hbaseSelf, u32_or_and, u32_or_and,
+  · have hOrAnd : ∀ a b m : UInt32, (a ||| b) &&& m = (a &&& m) ||| (b &&& m) := fun _ _ _ =>
+      UInt32.eq_of_toBitVec_eq (by simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, BitVec.and_or_distrib_right])
+    rw [hbaseSelf, hOrAnd, hOrAnd,
         u32_shl_and_eq_zero 15 0x7fff (w := 16) (k := 15) hmaskLt rfl (by decide) (by decide),
         hbaseSelf, show ((1 : UInt32) <<< 31) &&& 0x7fff = 0 from rfl,
         UInt32.zero_or, UInt32.zero_or]

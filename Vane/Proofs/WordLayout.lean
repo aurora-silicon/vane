@@ -1,6 +1,7 @@
 module
 
 public import Vane.Register
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -67,20 +68,12 @@ theorem alignUp_le_of_le_dvd {a b m : Nat} (hle : a ≤ b) (hdvd : b % m = 0) :
     split
     · exact hle
     · rename_i hne
-      have hremPos : 0 < a % m := Nat.pos_of_ne_zero (by simpa using hne)
+      have hremNe : a % m ≠ 0 := by simpa using hne
+      have hlt : a < b := Nat.lt_of_le_of_ne hle fun heq => hremNe (heq ▸ hdvd)
       have hdivA := Nat.div_add_mod a m
       have hdivB := Nat.div_add_mod b m
       rw [hdvd, Nat.add_zero] at hdivB
-      have hltDiv : a / m < b / m := by
-        rcases Nat.lt_or_eq_of_le (Nat.div_le_div_right hle) with hlt | heq
-        · exact hlt
-        · exfalso
-          have hba : b < a :=
-            calc b = m * (b / m) := hdivB.symm
-              _ = m * (a / m) := by rw [heq]
-              _ < m * (a / m) + a % m := Nat.lt_add_of_pos_right hremPos
-              _ = a := hdivA
-          exact Nat.not_lt_of_ge hle hba
+      have hltDiv : a / m < b / m := ProofHelpers.div_lt_div_of_lt_dvd hlt hdvd
       have hEq : a + (m - a % m) = m * (a / m + 1) :=
         calc a + (m - a % m)
             = m * (a / m) + a % m + (m - a % m) := by rw [hdivA]
@@ -200,10 +193,13 @@ theorem srcDepMultiLayout_valid (name : String) : (validateWordLayout (srcDepMul
 
 -- Kernel-clean BitVec / UInt32 bitwise algebra helpers (zero bv_decide, zero custom axioms)
 
+theorem u32_eq_of_bit_iff {a b : UInt32} :
+    a = b ↔ ∀ (i : Nat) (hi : i < 32), a.toBitVec[i] = b.toBitVec[i] :=
+  ⟨fun h _ _ => h ▸ rfl, fun h => UInt32.eq_of_toBitVec_eq (BitVec.eq_of_getElem_eq h)⟩
+
 theorem u32_eq_of_bit_eq {a b : UInt32}
-    (h : ∀ (i : Nat) (hi : i < 32), a.toBitVec[i] = b.toBitVec[i]) : a = b := by
-  apply UInt32.toBitVec_inj.mp
-  exact BitVec.eq_of_getElem_eq h
+    (h : ∀ (i : Nat) (hi : i < 32), a.toBitVec[i] = b.toBitVec[i]) : a = b :=
+  u32_eq_of_bit_iff.mpr h
 
 theorem u32_bit_and (a b : UInt32) (i : Nat) (hi : i < 32) :
     (a &&& b).toBitVec[i] = (a.toBitVec[i] && b.toBitVec[i]) := by
@@ -217,7 +213,7 @@ theorem u32_bit_shiftLeft_of_lt (x : UInt32) (s i : Nat) (hs : s < 32) (hi : i <
     (x <<< s.toUInt32).toBitVec[i] = false := by
   rw [BitVec.getElem_eq_testBit_toNat]
   change (x <<< s.toUInt32).toNat.testBit i = false
-  have htoNatS : s.toUInt32.toNat = s := Nat.mod_eq_of_lt (by omega)
+  have htoNatS : s.toUInt32.toNat = s := Nat.mod_eq_of_lt (Nat.lt_trans hs Nat.lt_two_pow_self)
   rw [UInt32.toNat_shiftLeft, htoNatS, Nat.mod_eq_of_lt hs]
   change ((x.toNat <<< s) % 2 ^ 32).testBit i = false
   rw [Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
@@ -233,70 +229,59 @@ private theorem u32_bit_zero (i : Nat) (hi : i < 32) :
   simp
 
 private theorem u32_and_eq_zero_of_subset {x m k : UInt32}
-    (hsub : x &&& ~~~m = 0) (hdisj : m &&& k = 0) : x &&& k = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hsub
-  have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hdisj
-  simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  revert h1 h2
-  cases x.toBitVec[i] <;> cases m.toBitVec[i] <;> cases k.toBitVec[i] <;>
-    intro h1 h2 <;> first | rfl | exact h1 | exact h2
+    (hsub : x &&& ~~~m = 0) (hdisj : m &&& k = 0) : x &&& k = 0 :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    have h1 := u32_eq_of_bit_iff.mp hsub i hi
+    have h2 := u32_eq_of_bit_iff.mp hdisj i hi
+    simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
+    cases hx : x.toBitVec[i] <;> cases hm : m.toBitVec[i] <;> cases hk : k.toBitVec[i] <;>
+      simp [hx, hm, hk] at h1 h2 ⊢
 
 private theorem u32_or_subset {x y m1 m2 : UInt32}
     (hx : x &&& ~~~m1 = 0) (hy : y &&& ~~~m2 = 0) :
-    (x ||| y) &&& ~~~(m1 ||| m2) = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hx
-  have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hy
-  simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  revert h1 h2
-  cases x.toBitVec[i] <;> cases y.toBitVec[i] <;>
-    cases m1.toBitVec[i] <;> cases m2.toBitVec[i] <;>
-    intro h1 h2 <;> first | rfl | exact h1 | exact h2
+    (x ||| y) &&& ~~~(m1 ||| m2) = 0 :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    have h1 := u32_eq_of_bit_iff.mp hx i hi
+    have h2 := u32_eq_of_bit_iff.mp hy i hi
+    simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
+    cases hx' : x.toBitVec[i] <;> cases hy' : y.toBitVec[i] <;>
+      cases hm1 : m1.toBitVec[i] <;> cases hm2 : m2.toBitVec[i] <;>
+      simp [hx', hy', hm1, hm2] at h1 h2 ⊢
 
 private theorem u32_subset_trans {a b c : UInt32}
-    (hab : a &&& ~~~b = 0) (hbc : b &&& ~~~c = 0) : a &&& ~~~c = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hab
-  have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hbc
-  simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  revert h1 h2
-  cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> cases c.toBitVec[i] <;>
-    intro h1 h2 <;> first | rfl | exact h1 | exact h2
+    (hab : a &&& ~~~b = 0) (hbc : b &&& ~~~c = 0) : a &&& ~~~c = 0 :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    have h1 := u32_eq_of_bit_iff.mp hab i hi
+    have h2 := u32_eq_of_bit_iff.mp hbc i hi
+    simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
+    cases ha : a.toBitVec[i] <;> cases hb : b.toBitVec[i] <;> cases hc : c.toBitVec[i] <;>
+      simp [ha, hb, hc] at h1 h2 ⊢
 
-private theorem u32_subset_or_left (a b : UInt32) : a &&& ~~~(a ||| b) = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
-  cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> rfl
+private theorem u32_subset_or_left (a b : UInt32) : a &&& ~~~(a ||| b) = 0 :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
+    cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> rfl
 
-private theorem u32_subset_or_right (a b : UInt32) : b &&& ~~~(a ||| b) = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
-  cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> rfl
+private theorem u32_subset_or_right (a b : UInt32) : b &&& ~~~(a ||| b) = 0 :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
+    cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> rfl
 
-private theorem u32_and_comm_zero {a b : UInt32} (h : a &&& b = 0) : b &&& a = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) h
-  simp only [u32_bit_and _ _ i hi, u32_bit_zero i hi] at h1 ⊢
-  revert h1
-  cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> intro h1 <;> first | rfl | exact h1
+private theorem u32_and_comm_zero {a b : UInt32} (h : a &&& b = 0) : b &&& a = 0 :=
+  UInt32.and_comm b a ▸ h
 
 private theorem u32_and_or_eq_of_disj {w x k v : UInt32}
     (hw : w &&& k = v) (hx : x &&& k = 0) : (w ||| x) &&& k = v := by
-  apply u32_eq_of_bit_eq; intro i hi
-  have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hw
-  have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hx
-  simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  revert h1 h2
-  cases w.toBitVec[i] <;> cases x.toBitVec[i] <;> cases k.toBitVec[i] <;>
-    intro h1 h2 <;> first | exact h1 | cases h2
+  have hdist : (w ||| x) &&& k = (w &&& k) ||| (x &&& k) :=
+    UInt32.eq_of_toBitVec_eq (by
+      simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, BitVec.and_or_distrib_right])
+  rw [hdist, hw, hx, UInt32.or_zero]
 
-private theorem u32_and_self_of_subset {a m : UInt32} (h : a &&& ~~~m = 0) : a &&& m = a := by
-  apply u32_eq_of_bit_eq; intro i hi
-  have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) h
-  simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 ⊢
-  revert h1
-  cases a.toBitVec[i] <;> cases m.toBitVec[i] <;> intro h1 <;> first | rfl | exact h1.symm
+private theorem u32_and_self_of_subset {a m : UInt32} (h : a &&& ~~~m = 0) : a &&& m = a :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    have h1 := u32_eq_of_bit_iff.mp h i hi
+    simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 ⊢
+    cases ha : a.toBitVec[i] <;> cases hm : m.toBitVec[i] <;> simp [ha, hm] at h1 ⊢
 
 /-- Helper: `testBit` of `(1 <<< w) - 1` is `decide (i < w)`. -/
 theorem testBit_one_shift_sub_one (w i : Nat) :
@@ -307,21 +292,16 @@ theorem testBit_one_shift_sub_one (w i : Nat) :
 theorem testBit_eq_false_of_lt_two_pow {x w i : Nat} (hx : x < 2 ^ w) (hi : w ≤ i) :
     x.testBit i = false := by
   apply Nat.testBit_lt_two_pow
-  calc
-    x < 2 ^ w := hx
-    _ ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hi
+  exact Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right Nat.zero_lt_two hi)
 
 private theorem bitfield_maskNat_lt (f : BitField) (hhi : f.lo + f.width ≤ 32) :
     f.maskNat < 2 ^ 32 := by
   unfold BitField.maskNat
   rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.one_mul]
-  have h1 : (2 ^ f.width - 1) * 2 ^ f.lo < 2 ^ f.width * 2 ^ f.lo := by
-    have hp : 0 < 2 ^ f.lo := Nat.two_pow_pos _
-    have hp2 : 0 < 2 ^ f.width := Nat.two_pow_pos _
-    exact Nat.mul_lt_mul_of_pos_right (by omega) hp
+  have h1 : (2 ^ f.width - 1) * 2 ^ f.lo < 2 ^ f.width * 2 ^ f.lo :=
+    Nat.mul_lt_mul_of_pos_right (Nat.sub_lt (Nat.two_pow_pos _) Nat.zero_lt_one) (Nat.two_pow_pos _)
   rw [← Nat.pow_add] at h1
-  have h2 : 2 ^ (f.width + f.lo) ≤ 2 ^ 32 := Nat.pow_le_pow_right (by omega) (by omega)
-  omega
+  exact Nat.lt_of_lt_of_le h1 (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.add_comm f.width f.lo ▸ hhi))
 
 private theorem bitfield_mask_toNat (f : BitField) (hhi : f.lo + f.width ≤ 32) :
     f.mask.toNat = f.maskNat := by
@@ -333,8 +313,8 @@ private theorem bitfield_rawMask_toNat (f : BitField) (hhi : f.lo + f.width ≤ 
     ((((1 : Nat) <<< f.width) - 1).toUInt32).toNat = ((1 : Nat) <<< f.width) - 1 := by
   have hmaskLt : ((1 : Nat) <<< f.width) - 1 < 2 ^ 32 := by
     rw [Nat.shiftLeft_eq, Nat.one_mul]
-    have hpow : 2 ^ f.width ≤ 2 ^ 32 := Nat.pow_le_pow_right (by omega) (by omega)
-    omega
+    exact Nat.lt_of_lt_of_le (Nat.sub_lt (Nat.two_pow_pos _) Nat.zero_lt_one)
+      (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.le_trans (Nat.le_add_left _ _) hhi))
   exact Nat.mod_eq_of_lt hmaskLt
 
 private theorem testBit_eq_false_of_and_mask_eq_zero {x : UInt32} {f : BitField} {i : Nat}
@@ -353,35 +333,36 @@ private theorem testBit_eq_false_of_and_mask_eq_zero {x : UInt32} {f : BitField}
 /-- Every bit set in `val <<< f.lo` (for `val < 2^f.width`, `f.lo + f.width ≤ 32`) lies inside `f.mask`. -/
 private theorem val_shiftLeft_subset_mask (val : UInt32) (f : BitField)
     (hhi : f.lo + f.width ≤ 32) (hval : val.toNat < 2 ^ f.width) :
-    (val <<< f.lo.toUInt32) &&& ~~~f.mask = 0 := by
-  apply u32_eq_of_bit_eq; intro i hi
-  simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
-  have htoNatLo : f.lo.toUInt32.toNat = f.lo := Nat.mod_eq_of_lt (by omega)
-  have hbitL : (val <<< f.lo.toUInt32).toBitVec[i] = (val <<< f.lo.toUInt32).toNat.testBit i := by
-    rw [BitVec.getElem_eq_testBit_toNat]; rfl
-  have hbitM : f.mask.toBitVec[i] = f.mask.toNat.testBit i := by
-    rw [BitVec.getElem_eq_testBit_toNat]; rfl
-  rw [hbitL, hbitM, UInt32.toNat_shiftLeft, htoNatLo, bitfield_mask_toNat f hhi]
-  by_cases h32 : f.lo = 32
-  · have hw0 : f.width = 0 := by omega
-    rw [hw0] at hval
-    have hv0 : val.toNat = 0 := by omega
-    simp [hv0]
-  · have hloLt : f.lo < 32 := by omega
-    rw [Nat.mod_eq_of_lt hloLt]
-    have hmod2 : (val.toNat <<< f.lo) % 4294967296 = (val.toNat <<< f.lo) % 2 ^ 32 := rfl
-    rw [hmod2, Nat.testBit_mod_two_pow]
-    simp only [hi, decide_true, Bool.true_and, Nat.testBit_shiftLeft]
-    unfold BitField.maskNat
-    rw [Nat.testBit_shiftLeft]
-    by_cases hge : f.lo ≤ i
-    · simp only [hge, decide_true, Bool.true_and, testBit_one_shift_sub_one]
-      by_cases hlt : i - f.lo < f.width
-      · simp [hlt]
-      · have hvFalse : val.toNat.testBit (i - f.lo) = false :=
-          testBit_eq_false_of_lt_two_pow hval (by omega)
-        simp [hvFalse]
-    · simp [hge]
+    (val <<< f.lo.toUInt32) &&& ~~~f.mask = 0 :=
+  u32_eq_of_bit_iff.mpr fun i hi => by
+    simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
+    have htoNatLo : f.lo.toUInt32.toNat = f.lo :=
+      Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_add_right _ _) hhi) Nat.lt_two_pow_self)
+    have hbitL : (val <<< f.lo.toUInt32).toBitVec[i] = (val <<< f.lo.toUInt32).toNat.testBit i := by
+      rw [BitVec.getElem_eq_testBit_toNat]; rfl
+    have hbitM : f.mask.toBitVec[i] = f.mask.toNat.testBit i := by
+      rw [BitVec.getElem_eq_testBit_toNat]; rfl
+    rw [hbitL, hbitM, UInt32.toNat_shiftLeft, htoNatLo, bitfield_mask_toNat f hhi]
+    by_cases h32 : f.lo = 32
+    · have hw0 : f.width = 0 := Nat.le_zero.mp (Nat.add_le_add_iff_left.mp (h32 ▸ hhi))
+      rw [hw0] at hval
+      have hv0 : val.toNat = 0 := Nat.lt_one_iff.mp hval
+      simp [hv0]
+    · have hloLt : f.lo < 32 := Nat.lt_of_le_of_ne (Nat.le_trans (Nat.le_add_right _ _) hhi) h32
+      rw [Nat.mod_eq_of_lt hloLt]
+      have hmod2 : (val.toNat <<< f.lo) % 4294967296 = (val.toNat <<< f.lo) % 2 ^ 32 := rfl
+      rw [hmod2, Nat.testBit_mod_two_pow]
+      simp only [hi, decide_true, Bool.true_and, Nat.testBit_shiftLeft]
+      unfold BitField.maskNat
+      rw [Nat.testBit_shiftLeft]
+      by_cases hge : f.lo ≤ i
+      · simp only [hge, decide_true, Bool.true_and, testBit_one_shift_sub_one]
+        by_cases hlt : i - f.lo < f.width
+        · simp [hlt]
+        · have hvFalse : val.toNat.testBit (i - f.lo) = false :=
+            testBit_eq_false_of_lt_two_pow hval (Nat.le_of_not_lt hlt)
+          simp [hvFalse]
+      · simp [hge]
 
 /-- General bitfield round-trip theorem: OR-ing a width-bounded value `val < 2^f.width`
     shifted by `f.lo` into any disjoint `rest` (`rest &&& f.mask = 0`) decodes back to `val`. -/
@@ -393,16 +374,18 @@ theorem decodeField_or_shift (rest val : UInt32) (f : BitField)
   apply UInt32.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro i
-  have htoNatLo : f.lo.toUInt32.toNat = f.lo := Nat.mod_eq_of_lt (by omega)
+  have htoNatLo : f.lo.toUInt32.toNat = f.lo :=
+    Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_add_right _ _) hhi) Nat.lt_two_pow_self)
   unfold decodeField
   rw [UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_or, UInt32.toNat_shiftLeft,
       bitfield_rawMask_toNat f hhi, htoNatLo, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_or,
       testBit_one_shift_sub_one]
   by_cases hi : i < f.width
   · simp only [hi, decide_true, Bool.and_true]
-    have hloLt : f.lo < 32 := by omega
+    have hloLt : f.lo < 32 :=
+      Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (Nat.lt_of_le_of_lt (Nat.zero_le _) hi)) hhi
     rw [Nat.mod_eq_of_lt hloLt]
-    have hloAdd : f.lo + i < 32 := by omega
+    have hloAdd : f.lo + i < 32 := Nat.lt_of_lt_of_le (Nat.add_lt_add_left hi _) hhi
     rw [testBit_eq_false_of_and_mask_eq_zero hhi hi hdisj, Bool.false_or]
     have hmod2 : (val.toNat <<< f.lo) % 4294967296 = (val.toNat <<< f.lo) % 2 ^ 32 := rfl
     rw [hmod2, Nat.testBit_mod_two_pow]
@@ -419,14 +402,16 @@ theorem decodeField_or_disjoint (w x : UInt32) (f : BitField)
   apply UInt32.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro i
-  have htoNatLo : f.lo.toUInt32.toNat = f.lo := Nat.mod_eq_of_lt (by omega)
+  have htoNatLo : f.lo.toUInt32.toNat = f.lo :=
+    Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_add_right _ _) hhi) Nat.lt_two_pow_self)
   unfold decodeField
   rw [UInt32.toNat_and, UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_shiftRight,
       UInt32.toNat_or, bitfield_rawMask_toNat f hhi, htoNatLo, Nat.testBit_and, Nat.testBit_and,
       Nat.testBit_shiftRight, Nat.testBit_shiftRight, Nat.testBit_or, testBit_one_shift_sub_one]
   by_cases hi : i < f.width
   · simp only [hi, decide_true, Bool.and_true]
-    have hloLt : f.lo < 32 := by omega
+    have hloLt : f.lo < 32 :=
+      Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (Nat.lt_of_le_of_lt (Nat.zero_le _) hi)) hhi
     rw [Nat.mod_eq_of_lt hloLt, testBit_eq_false_of_and_mask_eq_zero hhi hi hdisj, Bool.or_false]
   · simp only [hi, decide_false, Bool.and_false]
 
@@ -449,9 +434,9 @@ private theorem validateWordLayoutFields_sound
     simp only [validateWordLayoutFields, Except.ok.injEq] at h
     subst h
     refine ⟨?_, ?_, List.Pairwise.nil⟩
-    · apply u32_eq_of_bit_eq; intro i hi
-      simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
-      cases usedMask.toBitVec[i] <;> rfl
+    · exact UInt32.eq_of_toBitVec_eq (by
+        simp only [UInt32.toBitVec_and, UInt32.toBitVec_not, UInt32.toBitVec_ofNat]
+        exact BitVec.and_not_self _)
     · intro f hf; cases hf
   | cons f rest ih =>
     unfold validateWordLayoutFields at h
@@ -478,7 +463,7 @@ private theorem validateWordLayoutFields_sound
       cases hg with
       | head =>
         have hwNe : f.width ≠ 0 := by simpa using hw0
-        exact ⟨by omega, by omega, hfix0, hused0, hfSub, hnotSeen⟩
+        exact ⟨Nat.pos_of_ne_zero hwNe, Nat.le_of_not_gt hhi, hfix0, hused0, hfSub, hnotSeen⟩
       | tail _ hmem =>
         obtain ⟨gw, ghi, gfix, gused, gsub, gseen⟩ := hall g hmem
         have gused' : g.mask &&& usedMask = 0 :=
@@ -529,7 +514,7 @@ private theorem encodeWordFields_sound
     obtain ⟨husedDisj, hvalidRest⟩ := except_if_err_ok hvalid
     have hfixDisj0 : f.mask &&& fixedMask = 0 := by simpa using hfixDisj
     have husedDisj0 : f.mask &&& usedMask = 0 := by simpa using husedDisj
-    have hhiLe : f.lo + f.width ≤ 32 := by omega
+    have hhiLe : f.lo + f.width ≤ 32 := Nat.le_of_not_gt hhi
 
     unfold encodeWordFields at henc
     cases hfind : vals.find? (fun p => decide (p.1 = f.name)) with
@@ -544,7 +529,7 @@ private theorem encodeWordFields_sound
       obtain ⟨hvalLt, hencRest⟩ := except_if_err_ok henc
       have hvalPow : val.toNat < 2 ^ f.width := by
         rw [Nat.shiftLeft_eq, Nat.one_mul] at hvalLt
-        omega
+        exact Nat.lt_of_not_ge hvalLt
       have hshiftSub : (val <<< f.lo.toUInt32) &&& ~~~f.mask = 0 :=
         val_shiftLeft_subset_mask val f hhiLe hvalPow
       have hwordSub' : (word ||| (val <<< f.lo.toUInt32)) &&& ~~~(usedMask ||| f.mask) = 0 :=
@@ -676,9 +661,8 @@ theorem encodeWord_decodeFieldChecked
 -- Generalized encodeWord / decodeFieldChecked round-trip infrastructure
 -- ============================================================================
 
-theorem u32_not_ge_of_lt {x k : UInt32} (h : x < k) : ¬ x.toNat ≥ k.toNat := by
-  rw [UInt32.lt_iff_toNat_lt] at h
-  omega
+theorem u32_not_ge_of_lt {x k : UInt32} (h : x < k) : ¬ x.toNat ≥ k.toNat :=
+  Nat.not_le.mpr (UInt32.lt_iff_toNat_lt.mp h)
 
 theorem u32_toNat_lt {x k : UInt32} (h : x < k) : x.toNat < k.toNat :=
   UInt32.lt_iff_toNat_lt.mp h
@@ -845,7 +829,7 @@ theorem neTile_roundTrip (ocg fat wu : UInt32)
          decodeFieldChecked neTileLayout w "fat" = .ok fat ∧
          decodeFieldChecked neTileLayout w "WU" = .ok wu :=
   encodeWord_roundTrip_of_bounds neTileLayout _ neTileLayout_valid rfl
-    ⟨u32_toNat_lt hocg, u32_toNat_lt hfat, u32_toNat_lt hwu⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hocg, UInt32.lt_iff_toNat_lt.mp hfat, UInt32.lt_iff_toNat_lt.mp hwu⟩
 
 theorem neOp_roundTrip (bias relu lut edgePad : UInt32)
     (hbias : bias < 2) (hrelu : relu < 2) (hlut : lut < 2) (he : edgePad < 2) :
@@ -855,7 +839,8 @@ theorem neOp_roundTrip (bias relu lut edgePad : UInt32)
          decodeFieldChecked neOpLayout w "lut" = .ok lut ∧
          decodeFieldChecked neOpLayout w "edgePad" = .ok edgePad :=
   encodeWord_roundTrip_of_bounds neOpLayout _ neOpLayout_valid rfl
-    ⟨u32_toNat_lt hbias, u32_toNat_lt hrelu, u32_toNat_lt hlut, u32_toNat_lt he⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hbias, UInt32.lt_iff_toNat_lt.mp hrelu,
+     UInt32.lt_iff_toNat_lt.mp hlut, UInt32.lt_iff_toNat_lt.mp he⟩
 
 theorem neActOp_roundTrip (noShift relu lut : UInt32)
     (hns : noShift < 2) (hrelu : relu < 2) (hlut : lut < 2) :
@@ -864,14 +849,14 @@ theorem neActOp_roundTrip (noShift relu lut : UInt32)
          decodeFieldChecked neActOpLayout w "relu" = .ok relu ∧
          decodeFieldChecked neActOpLayout w "lut" = .ok lut :=
   encodeWord_roundTrip_of_bounds neActOpLayout _ neActOpLayout_valid rfl
-    ⟨u32_toNat_lt hns, u32_toNat_lt hrelu, u32_toNat_lt hlut⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hns, UInt32.lt_iff_toNat_lt.mp hrelu, UInt32.lt_iff_toNat_lt.mp hlut⟩
 
 theorem peTile_roundTrip (k m : UInt32) (hk : k < 16) (hm : m < 16) :
     ∃ w, encodeWord peTileLayout #[("k", k), ("m", m)] = .ok w ∧
          decodeFieldChecked peTileLayout w "k" = .ok k ∧
          decodeFieldChecked peTileLayout w "m" = .ok m :=
   encodeWord_roundTrip_of_bounds peTileLayout _ peTileLayout_valid rfl
-    ⟨u32_toNat_lt hk, u32_toNat_lt hm⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hk, UInt32.lt_iff_toNat_lt.mp hm⟩
 
 theorem peBcast_roundTrip (s1w s1h s1c s2w s2h s2c : UInt32)
     (h1w : s1w < 2) (h1h : s1h < 2) (h1c : s1c < 2)
@@ -887,8 +872,8 @@ theorem peBcast_roundTrip (s1w s1h s1c s2w s2h s2c : UInt32)
          decodeFieldChecked peBcastLayout w "src2H" = .ok s2h ∧
          decodeFieldChecked peBcastLayout w "src2C" = .ok s2c :=
   encodeWord_roundTrip_of_bounds peBcastLayout _ peBcastLayout_valid rfl
-    ⟨u32_toNat_lt h1w, u32_toNat_lt h1h, u32_toNat_lt h1c,
-     u32_toNat_lt h2w, u32_toNat_lt h2h, u32_toNat_lt h2c⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp h1w, UInt32.lt_iff_toNat_lt.mp h1h, UInt32.lt_iff_toNat_lt.mp h1c,
+     UInt32.lt_iff_toNat_lt.mp h2w, UInt32.lt_iff_toNat_lt.mp h2h, UInt32.lt_iff_toNat_lt.mp h2c⟩
 
 theorem resCfg_roundTrip (mode direct p : UInt32)
     (hmode : mode < 4) (hdir : direct < 2) (hp : p < 16) :
@@ -897,7 +882,7 @@ theorem resCfg_roundTrip (mode direct p : UInt32)
          decodeFieldChecked resCfgLayout w "direct" = .ok direct ∧
          decodeFieldChecked resCfgLayout w "P" = .ok p :=
   encodeWord_roundTrip_of_bounds resCfgLayout _ resCfgLayout_valid rfl
-    ⟨u32_toNat_lt hmode, u32_toNat_lt hdir, u32_toNat_lt hp⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hmode, UInt32.lt_iff_toNat_lt.mp hdir, UInt32.lt_iff_toNat_lt.mp hp⟩
 
 theorem kernelStage_roundTrip (sparse stage : UInt32)
     (hsp : sparse < 2) (hst : stage < 256) :
@@ -905,7 +890,7 @@ theorem kernelStage_roundTrip (sparse stage : UInt32)
          decodeFieldChecked kernelStageLayout w "sparse" = .ok sparse ∧
          decodeFieldChecked kernelStageLayout w "stage" = .ok stage :=
   encodeWord_roundTrip_of_bounds kernelStageLayout _ kernelStageLayout_valid rfl
-    ⟨u32_toNat_lt hsp, u32_toNat_lt hst⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hsp, UInt32.lt_iff_toNat_lt.mp hst⟩
 
 theorem taskHeader0_roundTrip (taskId taskWords : UInt32)
     (hid : taskId < 65536) (hw : taskWords < 2048) :
@@ -913,13 +898,13 @@ theorem taskHeader0_roundTrip (taskId taskWords : UInt32)
          decodeFieldChecked taskHeader0Layout w "taskId" = .ok taskId ∧
          decodeFieldChecked taskHeader0Layout w "taskWords" = .ok taskWords :=
   encodeWord_roundTrip_of_bounds taskHeader0Layout _ taskHeader0Layout_valid rfl
-    ⟨u32_toNat_lt hid, u32_toNat_lt hw⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hid, UInt32.lt_iff_toNat_lt.mp hw⟩
 
 theorem taskHeader8_roundTrip (ene : UInt32) (hene : ene < 8) :
     ∃ w, encodeWord taskHeader8Layout #[("ene", ene)] = .ok w ∧
          decodeFieldChecked taskHeader8Layout w "ene" = .ok ene :=
   encodeWord_roundTrip_of_bounds taskHeader8Layout _ taskHeader8Layout_valid rfl
-    (u32_toNat_lt hene)
+    (UInt32.lt_iff_toNat_lt.mp hene)
 
 theorem neCommon_roundTrip (kind shPref shMin shMax f wide3x3 : UInt32)
     (hk : kind < 256) (hsp : shPref < 8) (hsmn : shMin < 8)
@@ -935,8 +920,8 @@ theorem neCommon_roundTrip (kind shPref shMin shMax f wide3x3 : UInt32)
          decodeFieldChecked neCommonLayout w "F" = .ok f ∧
          decodeFieldChecked neCommonLayout w "wide3x3" = .ok wide3x3 :=
   encodeWord_roundTrip_of_bounds neCommonLayout _ neCommonLayout_valid rfl
-    ⟨u32_toNat_lt hk, u32_toNat_lt hsp, u32_toNat_lt hsmn,
-     u32_toNat_lt hsmx, u32_toNat_lt hf, u32_toNat_lt hw⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hk, UInt32.lt_iff_toNat_lt.mp hsp, UInt32.lt_iff_toNat_lt.mp hsmn,
+     UInt32.lt_iff_toNat_lt.mp hsmx, UInt32.lt_iff_toNat_lt.mp hf, UInt32.lt_iff_toNat_lt.mp hw⟩
 
 theorem convCfg_roundTrip (kw kh sx sy pl pt hx vy : UInt32)
     (hkw : kw < 64) (hkh : kh < 128) (hsx : sx < 4) (hsy : sy < 4)
@@ -954,7 +939,8 @@ theorem convCfg_roundTrip (kw kh sx sy pl pt hx vy : UInt32)
          decodeFieldChecked convCfgLayout w "hx" = .ok hx ∧
          decodeFieldChecked convCfgLayout w "vy" = .ok vy :=
   encodeWord_roundTrip_of_bounds convCfgLayout _ convCfgLayout_valid rfl
-    ⟨u32_toNat_lt hkw, u32_toNat_lt hkh, u32_toNat_lt hsx, u32_toNat_lt hsy,
-     u32_toNat_lt hpl, u32_toNat_lt hpt, u32_toNat_lt hhx, u32_toNat_lt hvy⟩
+    ⟨UInt32.lt_iff_toNat_lt.mp hkw, UInt32.lt_iff_toNat_lt.mp hkh, UInt32.lt_iff_toNat_lt.mp hsx,
+     UInt32.lt_iff_toNat_lt.mp hsy, UInt32.lt_iff_toNat_lt.mp hpl, UInt32.lt_iff_toNat_lt.mp hpt,
+     UInt32.lt_iff_toNat_lt.mp hhx, UInt32.lt_iff_toNat_lt.mp hvy⟩
 
 end Vane.Proofs

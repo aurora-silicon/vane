@@ -35,11 +35,6 @@ private theorem le_topOf {ps : List PlacedBuf} {p : PlacedBuf} (hp : p ∈ ps) :
     · exact Nat.le_max_left _ _
     · exact Nat.le_trans (ih htl) (Nat.le_max_right _ _)
 
-private theorem mem_toList_of_getElem? {α : Type} {arr : Array α} {i : Nat} {x : α}
-    (h : arr[i]? = some x) : x ∈ arr.toList := by
-  obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp h
-  exact Array.getElem_mem_toList hlt
-
 -- ============================================================================
 -- 2A. L2 Disjointness, 64-Byte Alignment & Capacity (incl. Rolling Slot Reuse)
 -- ============================================================================
@@ -222,7 +217,7 @@ theorem resolveBufferStorageAux_aligned_64 (buffers : Array BufferStorage)
     cases hGet : buffers[bid]? with
     | none => rw [hGet] at hRes; cases hRes
     | some b =>
-      have hbProp := hBufs b (mem_toList_of_getElem? hGet)
+      have hbProp := hBufs b (Array.mem_toList_iff.mpr (Array.mem_of_getElem? hGet))
       rw [hGet] at hRes
       cases b with
       | surface _ _ _ _ _ => cases hRes; exact hAcc
@@ -266,7 +261,7 @@ theorem resolveBufferStorageAux_within_parent (buffers : Array BufferStorage)
     intro bid accOff win res childBytes ⟨b, hGet, hChildLe⟩ hRes
     unfold resolveBufferStorageAux at hRes
     rw [hGet] at hRes
-    have hbMem := mem_toList_of_getElem? hGet
+    have hbMem := Array.mem_toList_iff.mpr (Array.mem_of_getElem? hGet)
     cases b with
     | surface _ _ _ _ _ =>
       cases hRes
@@ -835,14 +830,11 @@ theorem validateDonations_sound
         simp [hNe, hGt]
       · exact Nat.le_of_not_lt hGt
     · intro i j hi hj hne
-      have hMapNe : ∀ (f : BufferDonation → Nat), (ds.toList.map f).Nodup → f ds[i] ≠ f ds[j] := by
-        intro f hnd
-        have hPw := List.pairwise_iff_getElem.mp hnd
-        have hi' : i < (ds.toList.map f).length := by rw [List.length_map, Array.length_toList]; exact hi
-        have hj' : j < (ds.toList.map f).length := by rw [List.length_map, Array.length_toList]; exact hj
-        rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-        · simpa using hPw i j hi' hj' hlt
-        · simpa using (hPw j i hj' hi' hgt).symm
+      have hMapNe : ∀ (f : BufferDonation → Nat), (ds.toList.map f).Nodup → f ds[i] ≠ f ds[j] :=
+        fun f hnd heq => hne (list_nodup_getElem_inj hnd
+          (by rw [List.length_map, Array.length_toList]; exact hi)
+          (by rw [List.length_map, Array.length_toList]; exact hj)
+          (by simpa only [List.getElem_map, Array.getElem_toList] using heq))
       exact ⟨hMapNe BufferDonation.inputSurfIdx hAux.2.1,
              hMapNe BufferDonation.outputSurfIdx hAux.2.2.1⟩
 

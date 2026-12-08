@@ -87,20 +87,12 @@ private theorem placeAll_disjoint (firstFit : Bool) (bs : List LiveBuf) (acc : L
     apply ih
     exact List.Pairwise.cons (placeOne_apart firstFit acc b) hacc
 
-private theorem pairwise_reverse_symm {α : Type} {R : α → α → Prop}
-    (hsym : ∀ a b, R a b → R b a) (xs : List α) (h : xs.Pairwise R) :
-    xs.reverse.Pairwise R := by
-  rw [List.pairwise_reverse]
-  exact h.imp (fun {a b} hab => hsym a b hab)
-
 /-- Any two live-conflicting buffers placed by `allocate` occupy disjoint byte ranges. -/
 theorem allocate_disjoint (firstFit : Bool) (bs : List LiveBuf) :
-    Disjoint (allocate firstFit bs) := by
-  unfold allocate Disjoint
-  apply pairwise_reverse_symm
-  · intro a b hab hba
-    exact apart_symm (hab (meets_symm hba))
-  · exact placeAll_disjoint firstFit _ [] List.Pairwise.nil
+    Disjoint (allocate firstFit bs) :=
+  List.pairwise_reverse.mpr
+    ((placeAll_disjoint firstFit _ [] List.Pairwise.nil).imp fun hab hba =>
+      apart_symm (hab (meets_symm hba)))
 
 /-- Buffers live at any single task `t` are pairwise `Apart`. -/
 theorem liveAt_pairwise (ps : List PlacedBuf) (t : Nat) (hd : Disjoint ps) :
@@ -133,15 +125,11 @@ private theorem bytesOf_partition (p : Range → Bool) (rs : List Range) :
   | nil => simp [bytesOf]
   | cons r rest ih =>
     simp only [bytesOf, List.filter_cons]
-    cases h : p r <;> simp only [Bool.not_false, Bool.not_true, bytesOf, ↓reduceIte, Bool.false_eq_true] <;> omega
-
-private theorem filter_length_le {α : Type} (p : α → Bool) (xs : List α) :
-    (xs.filter p).length ≤ xs.length := by
-  induction xs with
-  | nil => simp
-  | cons x rest ih =>
-    simp only [List.filter_cons, List.length_cons]
-    cases p x <;> simp <;> omega
+    cases h : p r
+    · simp only [Bool.not_false, bytesOf, Bool.false_eq_true, ↓reduceIte]
+      rw [ih, Nat.add_left_comm]
+    · simp only [Bool.not_true, bytesOf, Bool.false_eq_true, ↓reduceIte]
+      rw [ih, Nat.add_assoc]
 
 private theorem sum_le_of_packed_in (n lo hi : Nat) (rs : List Range)
     (hlen : rs.length ≤ n)
@@ -161,13 +149,13 @@ private theorem sum_le_of_packed_in (n lo hi : Nat) (rs : List Range)
       have ⟨hrAll, hrestPw⟩ := List.pairwise_cons.mp hpw
       have hrLo : lo ≤ r.base := hlo r List.mem_cons_self
       have hrHi : r.hi ≤ hi := hhi r List.mem_cons_self
-      have hrestLen : rest.length ≤ m := by simp at hlen; omega
+      have hrestLen : rest.length ≤ m := Nat.le_of_succ_le_succ hlen
       let p : Range → Bool := fun x => decide (x.hi ≤ r.base)
       let left := rest.filter p
       let right := rest.filter (fun x => !p x)
       have hpart := bytesOf_partition p rest
-      have hleftLen : left.length ≤ m := Nat.le_trans (filter_length_le p rest) hrestLen
-      have hrightLen : right.length ≤ m := Nat.le_trans (filter_length_le _ rest) hrestLen
+      have hleftLen : left.length ≤ m := Nat.le_trans (List.length_filter_le p rest) hrestLen
+      have hrightLen : right.length ≤ m := Nat.le_trans (List.length_filter_le _ rest) hrestLen
       have hleftPw : left.Pairwise Apart := hrestPw.filter p
       have hrightPw : right.Pairwise Apart := hrestPw.filter (fun x => !p x)
       have hleftLo : ∀ x ∈ left, lo ≤ x.base := fun x hx =>
@@ -193,14 +181,20 @@ private theorem sum_le_of_packed_in (n lo hi : Nat) (rs : List Range)
       dsimp only [left, right] at hSumLeft hSumRight
       simp only [bytesOf, Range.hi] at hrHi hSumRight ⊢
       rw [hpart]
-      omega
+      have hBound : r.bytes + (bytesOf left + bytesOf right) ≤
+          (r.base - lo + r.bytes) + (hi - (r.base + r.bytes)) := by
+        rw [Nat.add_comm (r.base - lo) r.bytes, Nat.add_assoc]
+        exact Nat.add_le_add_left (Nat.add_le_add hSumLeft hSumRight) r.bytes
+      have hSum : (r.base - lo + r.bytes) + (hi - (r.base + r.bytes)) = hi - lo := by
+        rw [← Nat.sub_add_comm hrLo, Nat.add_comm,
+            Nat.sub_add_sub_cancel hrHi (Nat.le_trans hrLo (Nat.le_add_right _ _))]
+      exact hSum ▸ hBound
 
 /-- Any list of pairwise `Apart` ranges packed within `[0, cap)` has total bytes `≤ cap`. -/
 theorem sum_le_of_packed (cap : Nat) (rs : List Range) (hp : Packed cap rs) :
-    bytesOf rs ≤ cap := by
-  have h := sum_le_of_packed_in rs.length 0 cap rs (Nat.le_refl _) hp.1
+    bytesOf rs ≤ cap :=
+  Nat.sub_zero cap ▸ sum_le_of_packed_in rs.length 0 cap rs (Nat.le_refl _) hp.1
     (fun _ _ => Nat.zero_le _) hp.2
-  omega
 
 /-- Total live footprint at any task `t` is bounded by `cap` whenever placed buffers are
     live-disjoint and end within `cap`. -/
@@ -254,13 +248,13 @@ theorem anyLt_iff (p : Nat → Bool) (m : Nat) :
     simp only [anyLt, Bool.or_eq_true, ih]
     constructor
     · rintro (⟨j, hj, hp⟩ | hp)
-      · exact ⟨j, by omega, hp⟩
-      · exact ⟨k, by omega, hp⟩
+      · exact ⟨j, Nat.lt_succ_of_lt hj, hp⟩
+      · exact ⟨k, Nat.lt_succ_self k, hp⟩
     · rintro ⟨j, hj, hp⟩
       by_cases hjk : j < k
       · left; exact ⟨j, hjk, hp⟩
       · right
-        have hEq : j = k := by omega
+        have hEq : j = k := Nat.eq_of_le_of_lt_succ (Nat.le_of_not_lt hjk) hj
         subst hEq
         exact hp
 
@@ -274,15 +268,15 @@ theorem reachTableAux_size (step : Nat → Nat → Bool) (n m : Nat) :
 private theorem reachTableAux_getElem?_lt (step : Nat → Nat → Bool) (n m i : Nat) (hi : i < m) :
     (reachTableAux step n m)[i]? = (reachTableAux step n (i + 1))[i]? := by
   induction m with
-  | zero => omega
+  | zero => exact absurd hi (Nat.not_lt_zero i)
   | succ k ih =>
     by_cases hik : i = k
     · subst hik; rfl
-    · have hlt : i < k := by omega
+    · have hlt : i < k := Nat.lt_of_le_of_ne (Nat.le_of_lt_succ hi) hik
       conv => lhs; unfold reachTableAux
       dsimp only
       have hsz : (reachTableAux step n k).size = k := reachTableAux_size step n k
-      have hne : i ≠ (reachTableAux step n k).size := by omega
+      have hne : i ≠ (reachTableAux step n k).size := hsz.symm ▸ Nat.ne_of_lt hlt
       simp only [Array.getElem?_push, hne, ↓reduceIte]
       exact ih hlt
 
@@ -313,10 +307,10 @@ private theorem reachB_aux_iff (step : Nat → Nat → Bool)
   induction m with
   | zero =>
     intro i hi
-    omega
+    exact absurd hi (Nat.not_lt_zero i)
   | succ p ih =>
     intro i hi k
-    have ihp := ih (by omega)
+    have ihp := ih (Nat.le_of_succ_le hm)
     by_cases hip : i < p
     · have hrow : (reachTableAux step n (p + 1))[i]? = (reachTableAux step n p)[i]? := by
         rw [reachTableAux_getElem?_lt step n (p + 1) i hi,
@@ -324,7 +318,7 @@ private theorem reachB_aux_iff (step : Nat → Nat → Bool)
       unfold reachB
       rw [hrow]
       exact ihp i hip k
-    · have hiEq : i = p := by omega
+    · have hiEq : i = p := Nat.eq_of_le_of_lt_succ (Nat.le_of_not_lt hip) hi
       subst hiEq
       unfold reachB reachTableAux
       dsimp only
@@ -347,7 +341,7 @@ private theorem reachB_aux_iff (step : Nat → Nat → Bool)
         · cases hget
       · intro htg
         have hki : k < i := transGen_lt_of_fwd hFwd htg
-        have hkn : k < n := by omega
+        have hkn : k < n := Nat.lt_of_lt_of_le (Nat.lt_trans hki (Nat.lt_succ_self i)) hm
         simp only [hkn, ↓reduceDIte, Bool.or_eq_true]
         cases htg with
         | single hstep =>

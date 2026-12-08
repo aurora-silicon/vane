@@ -6,6 +6,7 @@ import all Vane.Verify
 import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
 import Vane.Proofs.DmaView
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.Verify
 public import Vane.Reach
 
@@ -72,33 +73,6 @@ private theorem not_lt_and_lt_eq_true {j i n : Nat} (h : ¬ (j < i ∧ i < n)) :
 
 private theorem array_ofFn_congr {α : Type} {n : Nat} {f g : Fin n → α}
     (h : ∀ i, f i = g i) : Array.ofFn f = Array.ofFn g := congrArg Array.ofFn (funext h)
-
-private theorem array_size_set! {α : Type} (a : Array α) (i : Nat) (v : α) :
-    (a.set! i v).size = a.size := by simp [Array.set!]
-
-private theorem array_getElem!_set!_self {α : Type} [Inhabited α] (a : Array α) (i : Nat) (v : α)
-    (hi : i < a.size) : (a.set! i v)[i]! = v := by
-  rw [getElem!_pos (a.set! i v) i (by rw [array_size_set!]; exact hi)]; simp [Array.set!]
-
-private theorem array_getElem!_set!_ne {α : Type} [Inhabited α] (a : Array α) (i j : Nat) (v : α)
-    (hne : j ≠ i) : (a.set! i v)[j]! = a[j]! := by
-  change (a.setIfInBounds i v)[j]! = a[j]!
-  by_cases hj : j < a.size
-  · rw [getElem!_pos (a.setIfInBounds i v) j (by rw [Array.size_setIfInBounds]; exact hj),
-        getElem!_pos a j hj, Array.getElem_setIfInBounds]
-    simp [Ne.symm hne]; exact hj
-  · rw [getElem!_neg (a.setIfInBounds i v) j (by rw [Array.size_setIfInBounds]; exact hj),
-        getElem!_neg a j hj]
-
-private theorem getElem!_mem_toList {α : Type} [Inhabited α] (a : Array α) {i : Nat} (hi : i < a.size) :
-    a[i]! ∈ a.toList := by
-  rw [getElem!_pos a i hi]; exact Array.getElem_mem_toList hi
-
-private theorem bool_ite_pos {α : Type} {c : Bool} (h : c = true) (a b : α) :
-    (if c = true then a else b) = a := by rw [h]; rfl
-
-private theorem bool_ite_neg {α : Type} {c : Bool} (h : ¬ c = true) (a b : α) :
-    (if c = true then a else b) = b := by cases c with | false => rfl | true => exact absurd rfl h
 
 private theorem array_getElem!_push_spec {α : Type} [Inhabited α] (a : Array α) (v : α) (n : Nat)
     (hSz : a.size = n) (P : Nat → α → Prop)
@@ -424,51 +398,160 @@ private theorem cleanupFootprints_getElem! (fps : Array VerifiedTaskFootprint) (
   simp only [cleanupFootprints, Array.getElem_map]
   rw [← getElem!_pos fps j hj]
 
-private theorem cleanupFootprints_vLatestEngBefore (fps : Array VerifiedTaskFootprint) (eng : Engine) (m : Nat) :
-    vLatestEngBefore (cleanupFootprints fps) eng m = vLatestEngBefore fps eng m :=
-  vLatestEngBefore_congr (cleanupFootprints fps) fps Array.size_map
-    (fun r hr => by simp [cleanupFootprints]) eng m
+/-- Equivalence between two footprint arrays agreeing on size and every field relevant to
+    whole-task `HB`/`HBL`, reachability tables, and DRAM pair ordering (all fields except
+    redundant handoff bits). Unifies all `cleanupFootprints_preserves_*` congruence proofs. -/
+private structure FootprintWaitEquiv (fps1 fps2 : Array VerifiedTaskFootprint) : Prop where
+  sizeEq : fps1.size = fps2.size
+  engine : ∀ i < fps1.size, fps1[i]!.engine = fps2[i]!.engine
+  isMultiBatch : ∀ i < fps1.size, fps1[i]!.isMultiBatch = fps2[i]!.isMultiBatch
+  extProducerTask : ∀ i < fps1.size, fps1[i]!.extProducerTask = fps2[i]!.extProducerTask
+  dramAccesses : ∀ i < fps1.size, fps1[i]!.dramAccesses = fps2[i]!.dramAccesses
+  waitNe5 : ∀ i < fps1.size, fps1[i]!.sync.src1WaitNe5 = fps2[i]!.sync.src1WaitNe5
+  waitPe22 : ∀ i < fps1.size, fps1[i]!.sync.src1WaitPe22 = fps2[i]!.sync.src1WaitPe22
+  src2WaitNe5 : ∀ i < fps1.size, fps1[i]!.sync.src2WaitNe5 = fps2[i]!.sync.src2WaitNe5
+  src2WaitPe22 : ∀ i < fps1.size, fps1[i]!.sync.src2WaitPe22 = fps2[i]!.sync.src2WaitPe22
+  hasSrc1Dma : ∀ i < fps1.size, fps1[i]!.sync.hasSrc1Dma = fps2[i]!.sync.hasSrc1Dma
+  hasSrc2Dma : ∀ i < fps1.size, fps1[i]!.sync.hasSrc2Dma = fps2[i]!.sync.hasSrc2Dma
+  src1DepKind : ∀ i < fps1.size, fps1[i]!.sync.src1DepKind = fps2[i]!.sync.src1DepKind
+  src1DepDist : ∀ i < fps1.size, fps1[i]!.sync.src1DepDist = fps2[i]!.sync.src1DepDist
+  src2DepKind : ∀ i < fps1.size, fps1[i]!.sync.src2DepKind = fps2[i]!.sync.src2DepKind
+  src2DepDist : ∀ i < fps1.size, fps1[i]!.sync.src2DepDist = fps2[i]!.sync.src2DepDist
 
-private theorem cleanupFootprints_preserves_vLatestEngArrays (fps : Array VerifiedTaskFootprint) :
-    vLatestEngArrays (cleanupFootprints fps) = vLatestEngArrays fps := by
+private theorem cleanupFootprints_waitEquiv (fps : Array VerifiedTaskFootprint) :
+    FootprintWaitEquiv (cleanupFootprints fps) fps := by
   have hSz : (cleanupFootprints fps).size = fps.size := Array.size_map
-  obtain ⟨h1a, h2a, h3a, h4a⟩ := vLatestEngArrays_spec_local (cleanupFootprints fps)
-  obtain ⟨h1b, h2b, h3b, h4b⟩ := vLatestEngArrays_spec_local fps
+  refine ⟨hSz, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals intro i hi; rw [cleanupFootprints_getElem! fps i (hSz ▸ hi)]
+  all_goals unfold cleanupRedundantHandoffs; rfl
+
+private theorem FootprintWaitEquiv.vLatestEngBefore {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (eng : Engine) (m : Nat) :
+    Vane.Verify.vLatestEngBefore fps1 eng m = Vane.Verify.vLatestEngBefore fps2 eng m :=
+  vLatestEngBefore_congr fps1 fps2 hEq.sizeEq
+    (fun r hr => by rw [← getElem!_pos fps1 r hr, ← getElem!_pos fps2 r (hEq.sizeEq ▸ hr)]; exact hEq.engine r hr) eng m
+
+private theorem FootprintWaitEquiv.vLatestEngArrays {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) :
+    Vane.Verify.vLatestEngArrays fps1 = Vane.Verify.vLatestEngArrays fps2 := by
+  obtain ⟨h1a, h2a, h3a, h4a⟩ := vLatestEngArrays_spec_local fps1
+  obtain ⟨h1b, h2b, h3b, h4b⟩ := vLatestEngArrays_spec_local fps2
   apply Prod.ext
-  · apply Array.ext (h1a.trans (hSz.trans h1b.symm))
+  · apply Array.ext (h1a.trans (hEq.sizeEq.trans h1b.symm))
     intro i hi1 hi2
     rw [← getElem!_pos _ i hi1, ← getElem!_pos _ i hi2,
-        h3a i (h1a ▸ hi1), h3b i (h1b ▸ hi2), cleanupFootprints_vLatestEngBefore]
-  · apply Array.ext (h2a.trans (hSz.trans h2b.symm))
+        h3a i (h1a ▸ hi1), h3b i (h1b ▸ hi2), hEq.vLatestEngBefore]
+  · apply Array.ext (h2a.trans (hEq.sizeEq.trans h2b.symm))
     intro i hi1 hi2
     rw [← getElem!_pos _ i hi1, ← getElem!_pos _ i hi2,
-        h4a i (h2a ▸ hi1), h4b i (h2b ▸ hi2), cleanupFootprints_vLatestEngBefore]
+        h4a i (h2a ▸ hi1), h4b i (h2b ▸ hi2), hEq.vLatestEngBefore]
+
+private theorem FootprintWaitEquiv.stepHB {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (j i : Nat) :
+    Vane.Verify.stepHB fps1 j i = Vane.Verify.stepHB fps2 j i := by
+  unfold Vane.Verify.stepHB
+  rw [hEq.sizeEq]
+  by_cases hlt : j < i ∧ i < fps2.size
+  · have hi1 : i < fps1.size := hEq.sizeEq.symm ▸ hlt.2
+    have hj1 : j < fps1.size := Nat.lt_trans hlt.1 hi1
+    rw [not_lt_and_lt_eq_false hlt.1 hlt.2]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hEq.engine j hj1, hEq.waitNe5 i hi1, hEq.waitPe22 i hi1, hEq.vLatestEngBefore]
+  · simp [not_lt_and_lt_eq_true hlt]
+
+private theorem FootprintWaitEquiv.stepHBL {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (j i : Nat) :
+    Vane.Verify.stepHBL fps1 j i = Vane.Verify.stepHBL fps2 j i := by
+  unfold Vane.Verify.stepHBL
+  rw [hEq.sizeEq, hEq.stepHB]
+  by_cases hlt : j < i ∧ i < fps2.size
+  · have hi1 : i < fps1.size := hEq.sizeEq.symm ▸ hlt.2
+    rw [not_lt_and_lt_eq_false hlt.1 hlt.2]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hEq.engine i hi1, hEq.vLatestEngBefore, hEq.vLatestEngBefore]
+  · simp [not_lt_and_lt_eq_true hlt]
+
+private theorem FootprintWaitEquiv.buildHBReachTables {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) :
+    Vane.Verify.buildHBReachTables fps1 = Vane.Verify.buildHBReachTables fps2 := by
+  unfold Vane.Verify.buildHBReachTables
+  rw [hEq.vLatestEngArrays, hEq.sizeEq]
+  dsimp only
+  let hbMatOf := fun (a : Array VerifiedTaskFootprint) =>
+    Array.ofFn (n := fps2.size) fun iFin =>
+      let ti := a[iFin.val]!
+      let latestPe := (Vane.Verify.vLatestEngArrays fps2).2[iFin.val]!
+      Array.ofFn (n := iFin.val) fun jFin =>
+        let tj := a[jFin.val]!
+        (tj.engine == .ne && ti.sync.src1WaitNe5) ||
+        (tj.engine == .pe && latestPe == some jFin.val && ti.sync.src1WaitPe22)
+  have hHbMat : hbMatOf fps1 = hbMatOf fps2 :=
+    array_ofFn_congr fun iFin => array_ofFn_congr fun jFin => by
+      have hi1 : iFin.val < fps1.size := hEq.sizeEq.symm ▸ iFin.isLt
+      have hj1 : jFin.val < fps1.size := Nat.lt_trans jFin.isLt hi1
+      dsimp only
+      rw [hEq.engine jFin.val hj1, hEq.waitNe5 iFin.val hi1, hEq.waitPe22 iFin.val hi1]
+  dsimp only [hbMatOf] at hHbMat
+  rw [hHbMat]
+  apply congrArg (Prod.mk _)
+  apply congrArg (fun f => reachTableAux f fps2.size fps2.size)
+  funext j i
+  split
+  · apply congrArg (fun a => a[i]![j]!)
+    exact array_ofFn_congr fun iFin => array_ofFn_congr fun jFin => by
+      rw [hEq.engine iFin.val (hEq.sizeEq.symm ▸ iFin.isLt)]
+  · rfl
+
+private theorem FootprintWaitEquiv.anyLt_ne {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (p : Nat → Bool) (i : Nat) (hi : i < fps1.size) :
+    anyLt (fun j => fps1[j]!.engine == .ne && p j) i =
+    anyLt (fun j => fps2[j]!.engine == .ne && p j) i :=
+  anyLt_congr _ _ i fun j hj => by rw [hEq.engine j (Nat.lt_trans hj hi)]
+
+private theorem FootprintWaitEquiv.vSrc2Wait5 {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (hbEq : Nat → Nat → Bool) (k i : Nat) (hki : k < i) (hi : i < fps1.size) :
+    Vane.Verify.vSrc2Wait5 fps1 hbEq k i = Vane.Verify.vSrc2Wait5 fps2 hbEq k i := by
+  unfold Vane.Verify.vSrc2Wait5; dsimp only
+  rw [hEq.src2WaitNe5 i hi, hEq.engine k (Nat.lt_trans hki hi), hEq.anyLt_ne (hbEq k) i hi]
+
+private theorem FootprintWaitEquiv.vSrc1Wait5 {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (hbEq : Nat → Nat → Bool) (k i : Nat) (hki : k < i) (hi : i < fps1.size) :
+    Vane.Verify.vSrc1Wait5 fps1 hbEq k i = Vane.Verify.vSrc1Wait5 fps2 hbEq k i := by
+  unfold Vane.Verify.vSrc1Wait5; dsimp only
+  rw [hEq.waitNe5 i hi, hEq.engine k (Nat.lt_trans hki hi), hEq.anyLt_ne (hbEq k) i hi]
+
+private theorem FootprintWaitEquiv.vSrc2Kind {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (hbEq : Nat → Nat → Bool) (k i : Nat) (hi : i < fps1.size) :
+    Vane.Verify.vSrc2Kind fps1 hbEq k i = Vane.Verify.vSrc2Kind fps2 hbEq k i := by
+  have hi1 : i - 1 < fps1.size := Nat.lt_of_le_of_lt (Nat.sub_le _ _) hi
+  unfold Vane.Verify.vSrc2Kind; dsimp only
+  rw [hEq.engine (i - 1) hi1, hEq.hasSrc2Dma i hi, hEq.src2DepKind i hi, hEq.src2DepDist i hi]
+
+private theorem FootprintWaitEquiv.syncDramPairSatisfied {fps1 fps2 : Array VerifiedTaskFootprint}
+    (hEq : FootprintWaitEquiv fps1 fps2) (pre : Array PreparedEmitTask)
+    (hbTbl : Array (Array Bool)) (latestPe : Option Nat)
+    (k i : Nat) (hki : k < i) (hi : i < fps1.size) (a b : VerifiedDramAccess) :
+    Vane.Backend.SyncAndEmit.syncDramPairSatisfied pre fps1 hbTbl latestPe k i a b =
+    Vane.Backend.SyncAndEmit.syncDramPairSatisfied pre fps2 hbTbl latestPe k i a b := by
+  have hi1 : i - 1 < fps1.size := Nat.lt_of_le_of_lt (Nat.sub_le _ _) hi
+  unfold Vane.Backend.SyncAndEmit.syncDramPairSatisfied syncDramWantDepKind vDramRawKind vSrc2Wait22
+  unfold vSrc1DramReadsFromWrite
+  dsimp only
+  rw [hEq.vSrc2Kind (fun x y => x == y || reachB hbTbl x y) k i hi,
+      hEq.vSrc2Wait5 (fun x y => x == y || reachB hbTbl x y) k i hki hi,
+      hEq.engine i hi, hEq.extProducerTask i hi, hEq.isMultiBatch i hi,
+      hEq.dramAccesses i hi, hEq.dramAccesses (i - 1) hi1,
+      hEq.src1DepKind i hi, hEq.src1DepDist i hi, hEq.hasSrc1Dma i hi, hEq.src2WaitPe22 i hi]
 
 /-- `cleanupRedundantHandoffs` preserves `stepHB` identically (since `stepHB` does not depend on handoff bits). -/
 theorem cleanupFootprints_preserves_stepHB (fps : Array VerifiedTaskFootprint) (j i : Nat) :
-    stepHB (cleanupFootprints fps) j i = stepHB fps j i := by
-  unfold stepHB
-  rw [show (cleanupFootprints fps).size = fps.size from Array.size_map]
-  by_cases hlt : j < i ∧ i < fps.size
-  · rw [not_lt_and_lt_eq_false hlt.1 hlt.2]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [cleanupFootprints_getElem! fps j (Nat.lt_trans hlt.1 hlt.2),
-        cleanupFootprints_getElem! fps i hlt.2, cleanupFootprints_vLatestEngBefore]
-    rfl
-  · simp [not_lt_and_lt_eq_true hlt]
+    stepHB (cleanupFootprints fps) j i = stepHB fps j i :=
+  (cleanupFootprints_waitEquiv fps).stepHB j i
 
 /-- `cleanupRedundantHandoffs` preserves `stepHBL` identically. -/
 theorem cleanupFootprints_preserves_stepHBL (fps : Array VerifiedTaskFootprint) (j i : Nat) :
-    stepHBL (cleanupFootprints fps) j i = stepHBL fps j i := by
-  unfold stepHBL
-  rw [show (cleanupFootprints fps).size = fps.size from Array.size_map,
-      cleanupFootprints_preserves_stepHB]
-  by_cases hlt : j < i ∧ i < fps.size
-  · rw [not_lt_and_lt_eq_false hlt.1 hlt.2]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [cleanupFootprints_getElem! fps i hlt.2,
-        cleanupFootprints_vLatestEngBefore, cleanupFootprints_vLatestEngBefore]
-  · simp [not_lt_and_lt_eq_true hlt]
+    stepHBL (cleanupFootprints fps) j i = stepHBL fps j i :=
+  (cleanupFootprints_waitEquiv fps).stepHBL j i
 
 /-- `cleanupRedundantHandoffs` preserves `HB` and `HBL` relations identically! -/
 theorem cleanupFootprints_preserves_hb_hbl (fps : Array VerifiedTaskFootprint) (k i : Nat) :
@@ -482,34 +565,8 @@ theorem cleanupFootprints_preserves_hb_hbl (fps : Array VerifiedTaskFootprint) (
 
 /-- `cleanupRedundantHandoffs` preserves `buildHBReachTables` identically! -/
 theorem cleanupFootprints_preserves_buildHBReachTables (fps : Array VerifiedTaskFootprint) :
-    buildHBReachTables (cleanupFootprints fps) = buildHBReachTables fps := by
-  unfold buildHBReachTables
-  rw [cleanupFootprints_preserves_vLatestEngArrays, show (cleanupFootprints fps).size = fps.size from Array.size_map]
-  dsimp only
-  let hbMatOf := fun (a : Array VerifiedTaskFootprint) =>
-    Array.ofFn (n := fps.size) fun iFin =>
-      let ti := a[iFin.val]!
-      let latestPe := (vLatestEngArrays fps).2[iFin.val]!
-      Array.ofFn (n := iFin.val) fun jFin =>
-        let tj := a[jFin.val]!
-        (tj.engine == .ne && ti.sync.src1WaitNe5) ||
-        (tj.engine == .pe && latestPe == some jFin.val && ti.sync.src1WaitPe22)
-  have hHbMat : hbMatOf (cleanupFootprints fps) = hbMatOf fps :=
-    array_ofFn_congr fun iFin => array_ofFn_congr fun jFin => by
-      dsimp only
-      rw [cleanupFootprints_getElem! fps jFin.val (Nat.lt_trans jFin.isLt iFin.isLt),
-          cleanupFootprints_getElem! fps iFin.val iFin.isLt]
-      rfl
-  dsimp only [hbMatOf] at hHbMat
-  rw [hHbMat]
-  apply congrArg (Prod.mk _)
-  apply congrArg (fun f => reachTableAux f fps.size fps.size)
-  funext j i
-  split
-  · apply congrArg (fun a => a[i]![j]!)
-    exact array_ofFn_congr fun iFin => array_ofFn_congr fun jFin => by
-      rw [cleanupFootprints_getElem! fps iFin.val iFin.isLt]
-  · rfl
+    buildHBReachTables (cleanupFootprints fps) = buildHBReachTables fps :=
+  (cleanupFootprints_waitEquiv fps).buildHBReachTables
 
 -- ============================================================================
 -- 3C. Real `syncStateConverged` → S1–S5 & Donation Soundness (Zero Shadow Structs)
@@ -559,15 +616,15 @@ theorem syncDramPairSatisfied_implies_vDramPairOrdered
   unfold vDramPairOrdered
   dsimp only at hSat ⊢
   split at hSat
-  · rename_i hK; rw [bool_ite_pos hK]
+  · rename_i hK; rw [ite_eq_left hK]
     obtain ⟨hAW, hExtSome⟩ := hKern ((dramPort_beq_iff _ _).mp hK)
     rw [hAW]; simp only [Bool.true_and]
     cases hExt : fps[i]!.extProducerTask with
     | none => rw [hExt] at hExtSome; cases hExtSome
     | some p => rw [hExt] at hSat; exact hSat
-  · rename_i hK; rw [bool_ite_neg hK]
+  · rename_i hK; rw [ite_eq_right hK]
     split at hSat
-    · rename_i hNeS1; rw [bool_ite_pos hNeS1]
+    · rename_i hNeS1; rw [ite_eq_left hNeS1]
       have hNS := (Bool.and_eq_true _ _).mp hNeS1
       obtain ⟨hAW, hDma⟩ := hNeSrc1 ((engine_beq_iff _ _).mp hNS.1) ((dramPort_beq_iff _ _).mp hNS.2)
       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hSat
@@ -578,7 +635,7 @@ theorem syncDramPairSatisfied_implies_vDramPairOrdered
         have hDk12 : (fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) = true := by
           rw [hDkEq]; rcases syncDramWantDepKind_one_or_two pre fps[i]! i b with h1 | h1 <;> simp [h1]
         unfold vDramRawKind; dsimp only; rw [hDma, hDk12, hDist0, hRaw]; simpa using hHbEq
-    · rename_i hNeS1; rw [bool_ite_neg hNeS1]; exact hSat
+    · rename_i hNeS1; rw [ite_eq_right hNeS1]; exact hSat
 
 /-- Real `syncL2PairSatisfied` (checked inside `computeSynchronization`) is definitionally
     identical to `Vane.Verify.vL2PairOrdered`! -/
@@ -1040,11 +1097,6 @@ private theorem range_0_toList (n : Nat) : List.range' [:n].start [:n].size [:n]
 private theorem range_1_toList (n : Nat) : List.range' [1:n].start [1:n].size [1:n].step = List.range' 1 (n - 1) 1 := by
   simp [Std.Legacy.Range.size]
 
-private theorem mem_range'_iff {s n k : Nat} : k ∈ List.range' s n 1 ↔ s ≤ k ∧ k < s + n := by
-  rw [List.mem_range']
-  exact ⟨fun ⟨i, hi, heq⟩ => by rw [heq, Nat.one_mul]; exact ⟨Nat.le_add_right s i, Nat.add_lt_add_left hi s⟩,
-    fun ⟨hlo, hhi⟩ => ⟨k - s, Nat.sub_lt_left_of_lt_add hlo hhi, by rw [Nat.one_mul, Nat.add_sub_of_le hlo]⟩⟩
-
 private theorem buildSyncFootprints_size (pre : Array PreparedEmitTask) (syncs : Array TaskSyncInfo) :
     (buildSyncFootprints pre syncs).size = pre.size := by simp [buildSyncFootprints]
 
@@ -1349,12 +1401,12 @@ private theorem syncProgressMeasureAux_set!_eq
     · intro hlt
       by_cases hEq : idx = m
       · subst hEq
-        rw [ih.2 (Nat.le_refl _), array_getElem!_set!_self syncs idx s' hIdxSz, Nat.add_right_comm]
-      · rw [array_getElem!_set!_ne syncs idx m s' (Ne.symm hEq), Nat.add_right_comm,
+        rw [ih.2 (Nat.le_refl _), Array.getElem!_set!_self syncs idx s' hIdxSz, Nat.add_right_comm]
+      · rw [Array.getElem!_set!_ne syncs idx m s' hEq, Nat.add_right_comm,
             ih.1 (Nat.lt_of_le_of_ne (Nat.le_of_lt_succ hlt) hEq), Nat.add_right_comm]
     · intro hle
       rw [ih.2 (Nat.le_of_succ_le hle),
-          array_getElem!_set!_ne syncs idx m s' (Nat.ne_of_lt (Nat.lt_of_succ_le hle))]
+          Array.getElem!_set!_ne syncs idx m s' (Nat.ne_of_gt (Nat.lt_of_succ_le hle))]
 
 private theorem syncProgressMeasure_set!_eq
     (pre : Array PreparedEmitTask) (syncs : Array TaskSyncInfo)
@@ -1495,8 +1547,8 @@ private theorem array_set!_lift {α : Type} [Inhabited α] {s : Array α} {idx :
     (hRefl : ∀ i x, R i x x) (hAt : R idx s[idx]! v) :
     ∀ i, R i s[i]! (s.set! idx v)[i]! := fun i => by
   by_cases hEq : i = idx
-  · subst hEq; rw [array_getElem!_set!_self s i v hIdx]; exact hAt
-  · rw [array_getElem!_set!_ne s idx i v hEq]; exact hRefl i s[i]!
+  · subst hEq; rw [Array.getElem!_set!_self s i v hIdx]; exact hAt
+  · rw [Array.getElem!_set!_ne s idx i v (Ne.symm hEq)]; exact hRefl i s[i]!
 
 private theorem array_set!_eq {α γ : Type} [Inhabited α] {s : Array α} {idx : Nat} {v : α}
     (hIdx : idx < s.size) (f : α → γ) (hAt : f v = f s[idx]!) :
@@ -1521,7 +1573,7 @@ private theorem syncStepMono_set! {pre : Array PreparedEmitTask} {s : Array Task
     (h9 : s[idx]!.src2WaitPe22 = true → sNew.src2WaitPe22 = true)
     (h10 : syncDepMeasure (taskWantDepKind pre idx) s[idx]! ≤ syncDepMeasure (taskWantDepKind pre idx) sNew) :
     SyncStepMono pre s (s.set! idx sNew) :=
-  ⟨array_size_set! _ _ _,
+  ⟨Array.size_set! _ _ _,
    fun i _ => array_set!_eq hIdxSz TaskSyncInfo.hasSrc1Dma h1 i,
    fun i _ => array_set!_eq hIdxSz TaskSyncInfo.hasSrc2Dma h2 i,
    fun i _ => array_set!_eq hIdxSz TaskSyncInfo.src2HandoffNe h3 i,
@@ -2514,10 +2566,10 @@ private theorem syncStep_core
     have hLoop := foldl_syncMono pre
       (fun k st => syncDonationPairStep pre donations fps tbls.1 lats.2 i k (gL2 i k (gDram i k st)))
       (List.range' 0 i 1) fun k hk => by
-        have hki : k < i := by simpa [Nat.zero_add] using (mem_range'_iff.mp hk).2
+        have hki : k < i := by simpa [Nat.zero_add] using (List.mem_range'_1.mp hk).2
         exact syncMono_comp (syncMono_comp (hDramMono i hi1 hiLt k hki).1 (hL2Mono i hi1 hiLt k hki).1) (hDPMono i hiLt k)
     refine ⟨hLoop.1, fun s hs hF k hki => ?_⟩
-    have hAll3 := hLoop.2 s hs hF k (mem_range'_iff.mpr ⟨Nat.zero_le _, by simpa using hki⟩)
+    have hAll3 := hLoop.2 s hs hF k (List.mem_range'_1.mpr ⟨Nat.zero_le _, by simpa using hki⟩)
     have hDL := syncMono_comp (hDramMono i hi1 hiLt k hki).1 (hL2Mono i hi1 hiLt k hki).1
     have ⟨hFDL, hFDP⟩ := monoStep_comp_false_imp hDL (hDPMono i hiLt k) hs hAll3
     have ⟨hFD, hFL⟩ := monoStep_comp_false_imp (hDramMono i hi1 hiLt k hki).1 (hL2Mono i hi1 hiLt k hki).1 hs hFDL
@@ -2529,7 +2581,7 @@ private theorem syncStep_core
         monoStep_if_id (SyncStepMono.refl pre) _ fun _ =>
           applySrc1Wait_monoStep pre initSyncs d.lastReadTask i hiLt pre[d.lastReadTask]!.task.engine
   have hAll := foldl_syncMono pre (fun i st => gDon i (gK i st)) (List.range' 1 (pre.size - 1) 1) fun i hi => by
-    obtain ⟨hi1, hi2⟩ := mem_range'_iff.mp hi
+    obtain ⟨hi1, hi2⟩ := List.mem_range'_1.mp hi
     have hiLt : i < pre.size :=
       Nat.lt_of_lt_of_le hi2 (by
         cases h : pre.size with
@@ -2543,7 +2595,7 @@ private theorem syncStep_core
   dsimp only at hRes
   rw [← hEq] at hRes
   have hMemRange : ∀ i, 1 ≤ i → i < pre.size → i ∈ List.range' 1 (pre.size - 1) 1 := fun i hi1 hiLt =>
-    mem_range'_iff.mpr ⟨hi1, by rw [Nat.add_sub_cancel' (Nat.le_trans hi1 (Nat.le_of_lt hiLt))]; exact hiLt⟩
+    List.mem_range'_1.mpr ⟨hi1, by rw [Nat.add_sub_cancel' (Nat.le_trans hi1 (Nat.le_of_lt hiLt))]; exact hiLt⟩
   refine ⟨hRes.inv, hRes.mono, hRes.meas, fun hT => hRes.inc rfl hT, fun hF => hRes.idEq rfl hF, ?_, ?_⟩
   · intro hF; dsimp only; intro i hi1 hiLt k hki
     have hOutF := hAll.2 initSyncs hInv (by rw [← hEq]; exact hF) i (hMemRange i hi1 hiLt)
@@ -2627,8 +2679,8 @@ theorem syncStep_progress
         · obtain ⟨ia, hia, hiaF⟩ := syncAllLt_false_exists _ fps[k]!.dramAccesses.size hDramF
           obtain ⟨ib, hib, hibF⟩ := syncAllLt_false_exists _ fps[i]!.dramAccesses.size hiaF
           obtain ⟨hConf, hibF⟩ := bool_ite_true_eq_false hibF
-          have haMem := getElem!_mem_toList fps[k]!.dramAccesses hia
-          have hbMem := getElem!_mem_toList fps[i]!.dramAccesses hib
+          have haMem := getElem!_pos fps[k]!.dramAccesses ia hia ▸ Array.getElem_mem_toList hia
+          have hbMem := getElem!_pos fps[i]!.dramAccesses ib hib ▸ Array.getElem_mem_toList hib
           have hT := syncDramPairStep_progress pre donations initSyncs hValid hInv i k hki hiLt _ _ haMem hbMem hConf hibF
           have hF := (hWitK i hiPos hiLt k hki).1 _ haMem _ hbMem
           rw [hT] at hF; cases hF
@@ -2636,7 +2688,8 @@ theorem syncStep_progress
           obtain ⟨ib, hib, hibF⟩ := syncAllLt_false_exists _ fps[i]!.l2Accesses.size hiaF
           obtain ⟨hConf, hibF⟩ := bool_ite_true_eq_false hibF
           have hT := syncL2PairStep_progress pre initSyncs hInv i k hki hiLt _ _ hConf hibF
-          have hF := (hWitK i hiPos hiLt k hki).2.1 _ (getElem!_mem_toList _ hia) _ (getElem!_mem_toList _ hib)
+          have hF := (hWitK i hiPos hiLt k hki).2.1 _ (getElem!_pos fps[k]!.l2Accesses ia hia ▸ Array.getElem_mem_toList hia)
+            _ (getElem!_pos fps[i]!.l2Accesses ib hib ▸ Array.getElem_mem_toList hib)
           rw [hT] at hF; cases hF
       · obtain ⟨hConf, hDonPairF⟩ := bool_ite_true_eq_false hDonPairF
         have hT := syncDonationPairStep_progress pre donations initSyncs hInv i k hki hiLt hConf hDonPairF
@@ -2647,7 +2700,7 @@ theorem syncStep_progress
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
       have hiLt : donations[di]!.firstWriteTask < pre.size := hFpsSz ▸ hCond.1
       have hT := syncDonationStep_progress pre initSyncs hInv donations[di]!.firstWriteTask hiLt donations[di]! rfl hCond.2 hdiF
-      have hF := hWitD donations[di]!.firstWriteTask (Nat.lt_of_le_of_lt (Nat.zero_le _) hCond.2) hiLt _ (getElem!_mem_toList donations hdi)
+      have hF := hWitD donations[di]!.firstWriteTask (Nat.lt_of_le_of_lt (Nat.zero_le _) hCond.2) hiLt _ (getElem!_pos donations di hdi ▸ Array.getElem_mem_toList hdi)
       rw [hT] at hF; cases hF
 
 -- ----------------------------------------------------------------------------
@@ -2669,28 +2722,6 @@ private theorem buildSyncFootprints_map_cleanup
       getElem!_pos (syncs.map cleanupRedundantHandoffs) i (by rw [Array.size_map]; exact hiSync),
       Array.getElem_map, ← getElem!_pos syncs i hiSync]
 
-private theorem cleanupFootprints_anyLt_ne (fps : Array VerifiedTaskFootprint)
-    (p : Nat → Bool) (i : Nat) (hi : i < fps.size) :
-    anyLt (fun j => (cleanupFootprints fps)[j]!.engine == .ne && p j) i =
-    anyLt (fun j => fps[j]!.engine == .ne && p j) i :=
-  anyLt_congr _ _ i fun j hj => by rw [cleanupFootprints_getElem! fps j (Nat.lt_trans hj hi)]
-
-private theorem cleanupFootprints_vSrc2Wait5 (fps : Array VerifiedTaskFootprint)
-    (hbEq : Nat → Nat → Bool) (k i : Nat) (hki : k < i) (hi : i < fps.size) :
-    vSrc2Wait5 (cleanupFootprints fps) hbEq k i = vSrc2Wait5 fps hbEq k i := by
-  unfold vSrc2Wait5
-  rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (Nat.lt_trans hki hi),
-      cleanupFootprints_anyLt_ne fps (hbEq k) i hi]
-  rfl
-
-private theorem cleanupFootprints_vSrc1Wait5 (fps : Array VerifiedTaskFootprint)
-    (hbEq : Nat → Nat → Bool) (k i : Nat) (hki : k < i) (hi : i < fps.size) :
-    vSrc1Wait5 (cleanupFootprints fps) hbEq k i = vSrc1Wait5 fps hbEq k i := by
-  unfold vSrc1Wait5
-  rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (Nat.lt_trans hki hi),
-      cleanupFootprints_anyLt_ne fps (hbEq k) i hi]
-  rfl
-
 private theorem hbl_reach_of_latest_and_wait (fps : Array VerifiedTaskFootprint)
     (eng : Engine) (k i : Nat) (hi : i < fps.size)
     (latOpt : Option Nat)
@@ -2710,30 +2741,6 @@ private theorem hbl_reach_of_latest_and_wait (fps : Array VerifiedTaskFootprint)
       · exact Relation.TransGen.trans ((Vane.Proofs.buildHBReachTables_hbl_iff fps k j hjSz).mp hReachJ) hHblJI
     exact (Vane.Proofs.buildHBReachTables_hbl_iff fps k i hi).mpr hHblKI
 
-private theorem cleanupFootprints_vSrc2Kind (fps : Array VerifiedTaskFootprint)
-    (hbEq : Nat → Nat → Bool) (k i : Nat) (hi : i < fps.size) :
-    vSrc2Kind (cleanupFootprints fps) hbEq k i = vSrc2Kind fps hbEq k i := by
-  unfold vSrc2Kind
-  rw [cleanupFootprints_getElem! fps i hi,
-      cleanupFootprints_getElem! fps (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hi)]; rfl
-
-private theorem cleanupFootprints_preserves_syncDramPairSatisfied
-    (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
-    (k i : Nat) (hki : k < i) (hi : i < fps.size) (a b : VerifiedDramAccess) :
-    syncDramPairSatisfied pre (cleanupFootprints fps)
-      (buildHBReachTables fps).1 (vLatestEngArrays fps).2[i]! k i a b =
-    syncDramPairSatisfied pre fps
-      (buildHBReachTables fps).1 (vLatestEngArrays fps).2[i]! k i a b := by
-  have hi1 : i - 1 < fps.size := Nat.lt_of_le_of_lt (Nat.sub_le _ _) hi
-  unfold syncDramPairSatisfied
-  rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps (i - 1) hi1]
-  let hbEq := fun x y => x == y || reachB (buildHBReachTables fps).1 x y
-  have hRawK : vDramRawKind (cleanupFootprints fps) hbEq k i = vDramRawKind fps hbEq k i := by
-    unfold vDramRawKind; rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps (i - 1) hi1]; rfl
-  dsimp only
-  rw [cleanupFootprints_vSrc2Kind fps hbEq k i hi, cleanupFootprints_vSrc2Wait5 fps hbEq k i hki hi, hRawK]
-  rfl
-
 private theorem cleanupFootprints_preserves_syncL2PairSatisfied
     (fps : Array VerifiedTaskFootprint)
     (k i : Nat) (hki : k < i) (hi : i < fps.size)
@@ -2743,27 +2750,29 @@ private theorem cleanupFootprints_preserves_syncL2PairSatisfied
       (vLatestEngArrays fps).1[i]! (vLatestEngArrays fps).2[i]! k i a b = true) :
     syncL2PairSatisfied (cleanupFootprints fps) (buildHBReachTables fps).1 (buildHBReachTables fps).2
       (vLatestEngArrays fps).1[i]! (vLatestEngArrays fps).2[i]! k i a b = true := by
+  have hEquiv := cleanupFootprints_waitEquiv fps
+  have hiC : i < (cleanupFootprints fps).size := hEquiv.sizeEq.symm ▸ hi
   unfold syncL2PairSatisfied vL2PairOrdered at hPair ⊢
   rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (Nat.lt_trans hki hi)]
   dsimp only at hPair ⊢
   let hbEq := fun x y => x == y || reachB (buildHBReachTables fps).1 x y
-  rw [cleanupFootprints_vSrc2Wait5 fps hbEq k i hki hi,
-      cleanupFootprints_vSrc2Kind fps hbEq k i hi,
-      cleanupFootprints_vSrc1Wait5 fps hbEq k i hki hi]
+  rw [hEquiv.vSrc2Wait5 hbEq k i hki hiC,
+      hEquiv.vSrc2Kind hbEq k i hiC,
+      hEquiv.vSrc1Wait5 hbEq k i hki hiC]
   split at hPair
-  · rename_i hB1; rw [bool_ite_pos hB1]
+  · rename_i hB1; rw [ite_eq_left hB1]
     rcases (Bool.or_eq_true _ _).mp hPair with hRest | hHo2
     · exact (Bool.or_eq_true _ _).mpr (Or.inl hRest)
     · simp only [Bool.and_eq_true, Bool.or_eq_true] at hHo2
       rw [(l2Role_beq_iff _ _).mp hHo2.1, hNoS2] at hHo2
       simp [show (L2AccessRole.src2L2 == L2AccessRole.src1L2) = false from rfl] at hHo2
-  · rename_i hB1; rw [bool_ite_neg hB1]
+  · rename_i hB1; rw [ite_eq_right hB1]
     split at hPair
-    · rename_i hB2; rw [bool_ite_pos hB2]; exact hPair
-    · rename_i hB2; rw [bool_ite_neg hB2]
+    · rename_i hB2; rw [ite_eq_left hB2]; exact hPair
+    · rename_i hB2; rw [ite_eq_right hB2]
       split at hPair
-      · rename_i hB3; rw [bool_ite_pos hB3]; exact hPair
-      · rename_i hB3; rw [bool_ite_neg hB3]
+      · rename_i hB3; rw [ite_eq_left hB3]; exact hPair
+      · rename_i hB3; rw [ite_eq_right hB3]
         simp only [Bool.or_eq_true] at hPair ⊢
         rcases hPair with (hHbl | hHo2) | hHo3
         · exact Or.inl (Or.inl hHbl)
@@ -2805,12 +2814,12 @@ theorem cleanupRedundantHandoffs_preserves_syncStateConverged
     syncStateConverged pre donations (syncs.map cleanupRedundantHandoffs) = true := by
   let fps := buildSyncFootprints pre syncs
   have hFpsSz : fps.size = pre.size := buildSyncFootprints_size pre syncs
-  have hCleanSz : (cleanupFootprints fps).size = fps.size := Array.size_map
+  have hEquiv := cleanupFootprints_waitEquiv fps
+  have hCleanSz : (cleanupFootprints fps).size = fps.size := hEquiv.sizeEq
   unfold syncStateConverged at hConv ⊢
   dsimp only at hConv ⊢
   rw [buildSyncFootprints_map_cleanup pre syncs hSz,
-      cleanupFootprints_preserves_buildHBReachTables fps,
-      cleanupFootprints_preserves_vLatestEngArrays fps, hCleanSz]
+      hEquiv.buildHBReachTables, hEquiv.vLatestEngArrays, hCleanSz]
   obtain ⟨hConvTasks, hConvDons⟩ := (Bool.and_eq_true _ _).mp hConv
   refine (Bool.and_eq_true _ _).mpr ⟨?_, hConvDons⟩
   refine syncAllLt_imp hConvTasks fun i hiFps hiOld => ?_
@@ -2828,7 +2837,7 @@ theorem cleanupRedundantHandoffs_preserves_syncStateConverged
     refine (Bool.and_eq_true _ _).mpr ⟨(Bool.and_eq_true _ _).mpr ⟨?_, ?_⟩, hDon⟩
     · refine syncAllLt_imp hDramOld fun ia _ hia => syncAllLt_imp hia fun ib _ hPair =>
         bool_ite_imp hPair fun _ hSat => ?_
-      rw [cleanupFootprints_preserves_syncDramPairSatisfied pre fps k i hki hiFps]; exact hSat
+      rw [hEquiv.syncDramPairSatisfied pre (buildHBReachTables fps).1 (vLatestEngArrays fps).2[i]! k i hki (hCleanSz.symm ▸ hiFps)]; exact hSat
     · refine syncAllLt_imp hL2Old fun ia _ hia => syncAllLt_imp hia fun ib _ hPair =>
         bool_ite_imp hPair fun _ hSat => ?_
       have hNoS2 : fps[i]!.sync.src2HandoffNe = false := by
@@ -2883,7 +2892,7 @@ private theorem latestScratchWriterBefore_isSome
     exact forIn_id_eq_foldl rfl fun x r2 => by dsimp only [innerStep]; split <;> rfl]
   refine foldl_option_isSome outerStep
     (fun j o h => foldl_option_isSome (innerStep j) (hInnerPres j) _ o (Or.inl h))
-    (List.range' 0 i 1) none (Or.inr ⟨k, mem_range'_iff.mpr ⟨Nat.zero_le _, by simpa using hki⟩, fun o' => ?_⟩)
+    (List.range' 0 i 1) none (Or.inr ⟨k, List.mem_range'_1.mpr ⟨Nat.zero_le _, by simpa using hki⟩, fun o' => ?_⟩)
   refine foldl_option_isSome (innerStep k) (hInnerPres k) pre[k]!.dramAccesses.toList o' (Or.inr ⟨a, haMem, fun _ => ?_⟩)
   have hCond : (a.resource == .scratch && a.isWrite && intervalsOverlap a.lo a.hi lo hi) = true := by
     rw [hRes, hW]
@@ -2917,10 +2926,10 @@ private theorem cleanupLoop_eq_map (n : Nat) (syncs : Array TaskSyncInfo) (hSz :
       dsimp only
       rw [hRange, List.foldl_append, List.foldl_cons, List.foldl_nil]
       obtain ⟨hSzM, hGetM⟩ := ih (Nat.le_of_succ_le hm)
-      refine ⟨by rw [array_size_set!]; exact hSzM, fun j hj => ?_⟩
+      refine ⟨by rw [Array.size_set!]; exact hSzM, fun j hj => ?_⟩
       by_cases hEq : j = m
-      · subst hEq; rw [array_getElem!_set!_self _ j _ (hSzM.symm ▸ hj), hGetM j hj]; simp
-      · rw [array_getElem!_set!_ne _ m j _ hEq, hGetM j hj]
+      · subst hEq; rw [Array.getElem!_set!_self _ j _ (hSzM.symm ▸ hj), hGetM j hj]; simp
+      · rw [Array.getElem!_set!_ne _ m j _ (Ne.symm hEq), hGetM j hj]
         by_cases hjm : j < m
         · simp [hjm, Nat.lt_succ_of_lt hjm]
         · have hNotSucc : ¬ j < m + 1 := Nat.not_lt.mpr (Nat.succ_le_of_lt (Nat.lt_of_le_of_ne (Nat.not_lt.mp hjm) (Ne.symm hEq)))
@@ -2946,7 +2955,7 @@ private theorem syncBaseInv_set! {pre : Array PreparedEmitTask} {s : Array TaskS
     (h3 : v.src2HandoffNe = s[i]!.src2HandoffNe) :
     SyncBaseInv pre (s.set! i v) :=
   let hiS : i < s.size := hB.sizeEq ▸ hi
-  ⟨by rw [array_size_set!]; exact hB.sizeEq,
+  ⟨by rw [Array.size_set!]; exact hB.sizeEq,
    fun j hj => (array_set!_eq hiS TaskSyncInfo.hasSrc1Dma h1 j).trans (hB.hasSrc1 j hj),
    fun j hj => (array_set!_eq hiS TaskSyncInfo.hasSrc2Dma h2 j).trans (hB.hasSrc2 j hj),
    fun j hj => (array_set!_eq hiS TaskSyncInfo.src2HandoffNe h3 j).trans (hB.noSrc2Ho j hj)⟩
@@ -3001,8 +3010,8 @@ private theorem syncPhase2Step_spec (pre : Array PreparedEmitTask) (i : Nat) (hi
       cases hP1 : (b.port == .src1Dma) with
       | true =>
         simp only [↓reduceIte]
-        have hSelf := array_getElem!_set!_self s i { s[i]! with src1DepKind := dk, src1DepDist := min 15 (i - j - 1) } (hB.sizeEq ▸ hi)
-        exact ⟨syncBaseInv_set! hB hi rfl rfl rfl, fun j hj => array_getElem!_set!_ne s i j _ hj,
+        have hSelf := Array.getElem!_set!_self s i { s[i]! with src1DepKind := dk, src1DepDist := min 15 (i - j - 1) } (hB.sizeEq ▸ hi)
+        exact ⟨syncBaseInv_set! hB hi rfl rfl rfl, fun j hj => Array.getElem!_set!_ne s i j _ (Ne.symm hj),
           fun _ => by rw [hSelf]; exact hDk12, fun h => by rw [hSelf]; exact h,
           fun b' hb' _ _ _ => by cases List.mem_singleton.mp hb'; exact ⟨fun _ => by rw [hSelf]; exact hDk12, fun hp2 => by rw [hp2] at hP1; cases hP1⟩⟩
       | false =>
@@ -3010,8 +3019,8 @@ private theorem syncPhase2Step_spec (pre : Array PreparedEmitTask) (i : Nat) (hi
         cases hP2 : (b.port == .src2Dma) with
         | true =>
           simp only [↓reduceIte]
-          have hSelf := array_getElem!_set!_self s i { s[i]! with src2DepKind := dk, src2DepDist := min 15 (i - j - 1) } (hB.sizeEq ▸ hi)
-          exact ⟨syncBaseInv_set! hB hi rfl rfl rfl, fun j hj => array_getElem!_set!_ne s i j _ hj,
+          have hSelf := Array.getElem!_set!_self s i { s[i]! with src2DepKind := dk, src2DepDist := min 15 (i - j - 1) } (hB.sizeEq ▸ hi)
+          exact ⟨syncBaseInv_set! hB hi rfl rfl rfl, fun j hj => Array.getElem!_set!_ne s i j _ (Ne.symm hj),
             fun h => by rw [hSelf]; exact h, fun _ => by rw [hSelf]; exact hDk12,
             fun b' hb' _ _ _ => by cases List.mem_singleton.mp hb'; exact ⟨(fun hp1 => by rw [hp1] at hP2; cases hP2), fun _ => by rw [hSelf]; exact hDk12⟩⟩
         | false =>
@@ -3160,7 +3169,7 @@ theorem computeSynchronization_complete_with_inv
   let s1 : Array TaskSyncInfo := (List.range' 1 (n - 1) 1).foldl (fun syncs i => syncPhase1Step pre i syncs) s0
   have hBase1 : SyncBaseInv pre s1 :=
     foldl_inv (SyncBaseInv pre) (syncPhase1Step pre) (List.range' 1 (n - 1) 1) s0 hBase0 fun i hi a hBa => by
-      obtain ⟨hi1, hi2⟩ := mem_range'_iff.mp hi
+      obtain ⟨hi1, hi2⟩ := List.mem_range'_1.mp hi
       have hiLt : i < pre.size := by
         cases h : pre.size with
         | zero => exact absurd hi1 (Nat.not_le.mpr (by simpa [n, h] using hi2))
@@ -3275,10 +3284,6 @@ private theorem checkRange_eq_ok (lo hi : Nat) (f : Nat → Except String Unit)
       exact ih (lo + 1) (by rw [Nat.sub_succ, ← hd]; rfl) (fun i h1 h2 => hF i (Nat.le_of_succ_le h1) h2)
   exact hAux (hi - lo) lo rfl h
 
-private theorem except_bind_eq_ok {a : Except String Unit} {f : Unit → Except String Unit}
-    (h1 : a = .ok ()) (h2 : f () = .ok ()) : (a >>= f) = .ok () := by
-  rw [h1]; exact h2
-
 private theorem bool_ite_except_ok {c : Bool} {e : Except String Unit}
     (h : c = true → e = .ok ()) : (if c = true then e else .ok ()) = .ok () := by
   cases c with
@@ -3308,7 +3313,7 @@ theorem computeSynchronization_verifyPairwiseHazards
   have hiPre : i < pre.size := hFpsSz ▸ hiSz
   apply checkRange_eq_ok; intro k _ hki
   have hkPre : k < pre.size := Nat.lt_trans hki hiPre
-  apply except_bind_eq_ok
+  apply ProofHelpers.except_bind_eq_ok
   · -- A. L2 pairwise hazard checks
     apply checkRange_eq_ok; intro ia _ hia
     apply checkRange_eq_ok; intro ib _ hib
@@ -3329,8 +3334,10 @@ theorem computeSynchronization_verifyPairwiseHazards
       congrArg VerifiedTaskFootprint.dramAccesses (buildSyncFootprints_getElem! pre _ k hkPre)
     have hDramI : fps[i]!.dramAccesses = pre[i]!.dramAccesses :=
       congrArg VerifiedTaskFootprint.dramAccesses (buildSyncFootprints_getElem! pre _ i hiPre)
-    have haMem : a ∈ pre[k]!.dramAccesses.toList := hDramK ▸ getElem!_mem_toList fps[k]!.dramAccesses hia
-    have hbMem : b ∈ pre[i]!.dramAccesses.toList := hDramI ▸ getElem!_mem_toList fps[i]!.dramAccesses hib
+    have haMem : a ∈ pre[k]!.dramAccesses.toList := by
+      rw [← hDramK]; dsimp only [a]; rw [getElem!_pos fps[k]!.dramAccesses ia hia]; exact Array.getElem_mem_toList hia
+    have hbMem : b ∈ pre[i]!.dramAccesses.toList := by
+      rw [← hDramI]; dsimp only [b]; rw [getElem!_pos fps[i]!.dramAccesses ib hib]; exact Array.getElem_mem_toList hib
     have hKern : b.port = .kernel → a.isWrite = true ∧ fps[i]!.extProducerTask.isSome = true := fun hP => by
       obtain ⟨hAW, _, hpEq, _, _⟩ := hValid.kernelProducerValid i hiPre k hki a haMem b hbMem hResEq hConf.1.2 hConf.2 hP
       exact ⟨hAW, by rw [buildSyncFootprints_getElem! pre _ i hiPre]; simp [hpEq]⟩

@@ -29,21 +29,8 @@ open Vane.Proofs.ProofHelpers
 -- Local Private Arithmetic, Collection & Monadic Peeling Helpers
 -- ============================================================================
 
-private theorem eq_of_lt_succ_not_lt {i n : Nat} (hi : i < n + 1) (h : ¬ i < n) : i = n :=
-  Nat.le_antisymm (Nat.le_of_lt_succ hi) (Nat.le_of_not_lt h)
 private theorem eq_of_le_of_sub_eq_zero {a b : Nat} (hle : a ≤ b) (h : 0 = b - a) : a = b :=
   Nat.le_antisymm hle (Nat.le_of_sub_eq_zero h.symm)
-private theorem sub_lt_of_le_of_lt_add {a b c : Nat} (hle : a ≤ b) (hlt : b < a + c) : b - a < c :=
-  Nat.lt_of_add_lt_add_left ((Nat.add_sub_of_le hle).symm ▸ hlt)
-private theorem add_le_of_le_of_le_sub {a b c : Nat} (hle : a ≤ b) (h : c ≤ b - a) : a + c ≤ b :=
-  (Nat.add_sub_of_le hle) ▸ Nat.add_le_add_left h a
-private theorem lt_add_of_le_of_sub_lt {a b c : Nat} (hle : a ≤ b) (h : b - a < c) : b < a + c :=
-  (Nat.add_sub_of_le hle) ▸ Nat.add_lt_add_left h a
-private theorem sub_add_sub_eq {a b c : Nat} (hab : a ≤ b) (hbc : b ≤ c) : (b - a) + (c - b) = c - a :=
-  Nat.add_right_cancel <| by
-    rw [Nat.add_right_comm, Nat.sub_add_cancel hab, Nat.add_sub_of_le hbc, Nat.sub_add_cancel (Nat.le_trans hab hbc)]
-private theorem nodup_singleton {α : Type} (a : α) : [a].Nodup :=
-  List.nodup_cons.mpr ⟨(fun h => nomatch h), List.nodup_nil⟩
 private theorem ge_of_not_lt_bool {a b : Nat} (h : decide (a < b) = false) : b ≤ a :=
   Nat.le_of_not_lt (decide_eq_false_iff_not.mp h)
 private theorem ite_bool_eq_true {α : Type} {a b r : α} (h : (if true = true then a else b) = r) : a = r := h
@@ -59,16 +46,6 @@ private theorem getType_ok {inputs : Array (ValueId × String × TensorType)}
   cases hL : lookupTypeInCore inputs nodes v <;> rw [hL] at h
   · cases h
   · rw [except_pure_ok h]
-
-private theorem forall_mem_arr0 {α : Type} {P : α → Prop} : ∀ x ∈ (#[] : Array α).toList, P x := fun _ h => nomatch h
-private theorem forall_mem_arr1 {α : Type} {P : α → Prop} {a : α} (ha : P a) : ∀ x ∈ (#[a]).toList, P x :=
-  fun _ hx => (List.mem_singleton.mp hx) ▸ ha
-private theorem forall_mem_arr2 {α : Type} {P : α → Prop} {a b : α} (ha : P a) (hb : P b) : ∀ x ∈ (#[a, b]).toList, P x :=
-  fun _ hx => (List.mem_cons.mp hx).elim (· ▸ ha) (forall_mem_arr1 hb _)
-private theorem forall_mem_arr3 {α : Type} {P : α → Prop} {a b c : α} (ha : P a) (hb : P b) (hc : P c) :
-    ∀ x ∈ (#[a, b, c]).toList, P x := fun _ hx => (List.mem_cons.mp hx).elim (· ▸ ha) (forall_mem_arr2 hb hc _)
-private theorem forall_mem_arr4 {α : Type} {P : α → Prop} {a b c d : α} (ha : P a) (hb : P b) (hc : P c) (hd : P d) :
-    ∀ x ∈ (#[a, b, c, d]).toList, P x := fun _ hx => (List.mem_cons.mp hx).elim (· ▸ ha) (forall_mem_arr3 hb hc hd _)
 
 private theorem forall_mem_array_set! {α : Type} [Inhabited α] {P : α → Prop}
     (arr : Array α) (idx : Nat) (val : α) (hArr : ∀ x ∈ arr.toList, P x) (hVal : P val) :
@@ -140,7 +117,7 @@ theorem pushNode_preservesWF {Op : Type} (g : SSAGraph Op) (nd : IRNode Op)
       unfold SSAGraph.allDefinedIdsBefore
       rw [hNodesList, List.take_append_of_le_length (Array.length_toList.symm ▸ Nat.le_of_lt hlt)]
       exact hwf.defBeforeUse i hlt v hv
-    · have hiEq : i = g.nodes.size := eq_of_lt_succ_not_lt (Array.size_push nd ▸ hi) hlt
+    · have hiEq : i = g.nodes.size := Nat.eq_of_le_of_lt_succ (Nat.le_of_not_lt hlt) (Array.size_push nd ▸ hi)
       subst hiEq
       rw [show g'.nodes[g.nodes.size] = nd from Array.getElem_push_eq] at hv
       unfold SSAGraph.allDefinedIdsBefore
@@ -150,7 +127,7 @@ theorem pushNode_preservesWF {Op : Type} (g : SSAGraph Op) (nd : IRNode Op)
     by_cases hlt : i < g.nodes.size
     · rw [show g'.nodes[i] = g.nodes[i] from Array.getElem_push_lt hlt] at ho
       exact hwf.nodeOutputsPositive i hlt o ho d hd
-    · have hiEq : i = g.nodes.size := eq_of_lt_succ_not_lt (Array.size_push nd ▸ hi) hlt
+    · have hiEq : i = g.nodes.size := Nat.eq_of_le_of_lt_succ (Nat.le_of_not_lt hlt) (Array.size_push nd ▸ hi)
       subst hiEq
       rw [show g'.nodes[g.nodes.size] = nd from Array.getElem_push_eq] at ho
       exact hOutPos o ho d hd
@@ -163,9 +140,9 @@ theorem pushSingleFreshNode_preservesWF {Op : Type} (g : SSAGraph Op)
     (hInDef : ∀ v ∈ inputs.toList, v ∈ g.allDefinedIds)
     (hPos : ∀ d ∈ ty.shape.toList, d > 0) :
     WellFormed { g with nodes := g.nodes.push { name := name, op := op, inputs := inputs, outputs := #[(vid, ty)] } } :=
-  pushNode_preservesWF g _ hwf (nodup_singleton vid)
+  pushNode_preservesWF g _ hwf (List.pairwise_singleton _ vid)
     (fun _ hv => (List.mem_singleton.mp hv) ▸ fresh_id_not_mem_allDefinedIds g vid hFresh)
-    hInDef (forall_mem_arr1 hPos)
+    hInDef (fun _ hx => List.mem_singleton.mp hx ▸ hPos)
 
 /-- Exact `nextValueId` recurrence when appending a single-output node:
     `(g.pushSingleNode vid).nextValueId = max g.nextValueId (vid + 1)`. -/
@@ -198,16 +175,6 @@ theorem redirectOutputs_preservesWF {Op : Type} (g : SSAGraph Op) (newOuts : Arr
     WellFormed { g with outputs := newOuts } :=
   ⟨hwf.inputsDense, hwf.inputsPositive, hwf.uniqueIds, hwf.defBeforeUse, hwf.nodeOutputsPositive, hValid⟩
 
-private theorem array_find?_mem {α : Type} {xs : Array α} {p : α → Bool} {a : α}
-    (h : xs.find? p = some a) : a ∈ xs.toList ∧ p a = true := by
-  have hL : xs.toList.find? p = some a := Array.find?_toList ▸ h
-  exact ⟨List.mem_of_find?_eq_some hL, List.find?_some hL⟩
-
-private theorem array_find?_eq_none_of_forall {α : Type} {xs : Array α} {p : α → Bool}
-    (h : ∀ a ∈ xs.toList, p a = false) : xs.find? p = none := by
-  rw [← Array.find?_toList]
-  exact List.find?_eq_none.mpr fun a ha => by rw [h a ha]; exact Bool.false_ne_true
-
 /-- If every alias pair `(oldId, newId)` maps into a closed set `S` of defined IDs, then
     `lookupAliasAux aliases fuel v` stays inside `S` for any `v ∈ S`. -/
 theorem lookupAliasAux_closed (aliases : Array (ValueId × ValueId)) (S : ValueId → Prop)
@@ -223,7 +190,7 @@ theorem lookupAliasAux_closed (aliases : Array (ValueId × ValueId)) (S : ValueI
     | some p =>
       dsimp only; split
       · exact hv
-      · exact ih p.2 (hAlias p (array_find?_mem hfind).1)
+      · exact ih p.2 (hAlias p (Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hfind)))
 
 /-- `lookupAlias` maps any defined `ValueId` into the closed set `S` whenever all recorded
     alias targets lie in `S` (preventing dangling SSA references after identity elision). -/
@@ -294,7 +261,7 @@ private theorem lookupTypeInCore_pos (g : SSAGraph HighOp) (nodes : Array (IRNod
   cases hIn : g.inputs.find? (fun e => e.1 == v) with
   | some e =>
     rw [hIn] at hFind; cases Option.some.inj hFind
-    obtain ⟨idx, hIdx, hEq⟩ := List.mem_iff_getElem.mp (array_find?_mem hIn).1
+    obtain ⟨idx, hIdx, hEq⟩ := List.mem_iff_getElem.mp (Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hIn))
     have hPos := hwf.inputsPositive idx (Array.length_toList ▸ hIdx)
     simpa [decompGraph, ← Array.getElem_toList, hEq] using hPos
   | none =>
@@ -306,7 +273,7 @@ private theorem lookupTypeInCore_pos (g : SSAGraph HighOp) (nodes : Array (IRNod
     | some o =>
       rw [hOut] at hNd; cases Option.some.inj hNd
       have hNdAt : (decompGraph g nodes).nodes[idx]'(Array.length_toList ▸ hIdx) = nd := hNdEq
-      exact hwf.nodeOutputsPositive idx (Array.length_toList ▸ hIdx) o (hNdAt ▸ (array_find?_mem hOut).1)
+      exact hwf.nodeOutputsPositive idx (Array.length_toList ▸ hIdx) o (hNdAt ▸ Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hOut))
 
 private theorem softmaxRedShape_pos (sh redAxes : Array Nat) (hPos : ∀ d ∈ sh.toList, d > 0) :
     ∀ d ∈ (softmaxRedShape sh redAxes).toList, d > 0 := by
@@ -342,24 +309,29 @@ private theorem resolveLayerNormConfig_pos (shape : Array Nat) (axis : Int) (ctx
   · rename_i h3; have hSz : shape.size = 3 := beq_iff_eq.mp h3
     split at hCfg
     · obtain ⟨rfl, rfl⟩ := hUnpack hCfg
-      exact ⟨forall_mem_arr3 (hAt 0 (hSz ▸ Nat.zero_lt_succ 2))
-        (hAt 1 (hSz ▸ Nat.succ_lt_succ (Nat.zero_lt_succ 1))) Nat.zero_lt_one, hAt 2 (hSz ▸ Nat.lt_succ_self 2)⟩
+      exact ⟨by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+                exact ⟨hAt 0 (hSz ▸ Nat.zero_lt_succ 2), hAt 1 (hSz ▸ Nat.succ_lt_succ (Nat.zero_lt_succ 1)), Nat.zero_lt_one⟩,
+             hAt 2 (hSz ▸ Nat.lt_succ_self 2)⟩
     · cases hCfg
   · split at hCfg
     · rename_i h2; split at hCfg
       · obtain ⟨rfl, rfl⟩ := hUnpack hCfg
-        exact ⟨forall_mem_arr2 Nat.zero_lt_one Nat.zero_lt_one, hAt 1 ((beq_iff_eq.mp h2) ▸ Nat.lt_succ_self 1)⟩
+        exact ⟨by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+                  exact ⟨Nat.zero_lt_one, Nat.zero_lt_one⟩,
+               hAt 1 ((beq_iff_eq.mp h2) ▸ Nat.lt_succ_self 1)⟩
       · cases hCfg
     · split at hCfg
       · rename_i h4; have hSz : shape.size = 4 := beq_iff_eq.mp h4
         have h1 : 1 < shape.size := hSz ▸ Nat.succ_lt_succ (Nat.zero_lt_succ 2)
         split at hCfg
         · obtain ⟨rfl, rfl⟩ := hUnpack (except_ite_throw_ok hCfg).2
-          exact ⟨forall_mem_arr4 Nat.zero_lt_one Nat.zero_lt_one Nat.zero_lt_one Nat.zero_lt_one, hAt 1 h1⟩
+          exact ⟨by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+                    exact ⟨Nat.zero_lt_one, Nat.zero_lt_one, Nat.zero_lt_one, Nat.zero_lt_one⟩, hAt 1 h1⟩
         · obtain ⟨rfl, rfl⟩ := hUnpack hCfg
-          exact ⟨forall_mem_arr4 Nat.zero_lt_one (hAt 1 h1)
-            (hAt 2 (hSz ▸ Nat.succ_lt_succ (Nat.succ_lt_succ (Nat.zero_lt_succ 1)))) Nat.zero_lt_one,
-            hAt 3 (hSz ▸ Nat.lt_succ_self 3)⟩
+          exact ⟨by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+                    exact ⟨Nat.zero_lt_one, hAt 1 h1,
+                      hAt 2 (hSz ▸ Nat.succ_lt_succ (Nat.succ_lt_succ (Nat.zero_lt_succ 1))), Nat.zero_lt_one⟩,
+                 hAt 3 (hSz ▸ Nat.lt_succ_self 3)⟩
         · cases hCfg
       · cases hCfg
 
@@ -425,8 +397,8 @@ private theorem stepInv_pushFresh
     | .inl h1 => hNotPrior h1
     | .inr (.inl h2) => Nat.not_lt_of_ge hInv.nextGe (hUsedOrig nextId h2)
     | .inr (.inr ⟨_, h3⟩) => Nat.lt_irrefl nextId h3
-  have hP := stepInv_pushNode hInv (Nat.le_succ _) (fun _ h => h) nd' (nodup_singleton nextId)
-    (fun _ hv => (List.mem_singleton.mp hv) ▸ hFresh) hInDef (forall_mem_arr1 hPos)
+  have hP := stepInv_pushNode hInv (Nat.le_succ _) (fun _ h => h) nd' (List.pairwise_singleton _ nextId)
+    (fun _ hv => (List.mem_singleton.mp hv) ▸ hFresh) hInDef (fun _ hx => List.mem_singleton.mp hx ▸ hPos)
     (fun _ hv => (List.mem_singleton.mp hv) ▸ Or.inr (Or.inr ⟨hInv.nextGe, Nat.lt_succ_self _⟩))
     (fun _ hv => (List.mem_singleton.mp hv) ▸ hNotPrior)
   exact ⟨hP.1, hP.2.1 (nextId, ty) List.mem_cons_self, hP.2.2⟩
@@ -470,14 +442,15 @@ private theorem stepInv_pushSingleOrig
     DecompStepInv g k (usedOrig ++ [yOut.1]) (nodes.push nd') aliases nextId ∧
     yOut.1 ∈ (decompGraph g (nodes.push nd')).allDefinedIds ∧
     (∀ v ∈ (decompGraph g nodes0).allDefinedIds, v ∈ (decompGraph g (nodes.push nd')).allDefinedIds) := by
-  have hP := stepInv_pushOrig hInv name op inputs #[yOut] hInDef (nodup_singleton yOut.1)
-    (forall_mem_arr1 hyLt) (forall_mem_arr1 hyNotPrior) (forall_mem_arr1 hyNotUsed) (forall_mem_arr1 hyPos)
+  have hP := stepInv_pushOrig hInv name op inputs #[yOut] hInDef (List.pairwise_singleton _ yOut.1)
+    (fun _ hx => List.mem_singleton.mp hx ▸ hyLt) (fun _ hx => List.mem_singleton.mp hx ▸ hyNotPrior)
+    (fun _ hx => List.mem_singleton.mp hx ▸ hyNotUsed) (fun _ hx => List.mem_singleton.mp hx ▸ hyPos)
   exact ⟨hP.1, hP.2.1 yOut List.mem_cons_self, fun v hv => hP.2.2 v (hLift v hv)⟩
 
 private theorem lookupAlias_of_not_key (aliases : Array (ValueId × ValueId)) (v : ValueId)
     (hNotKey : ∀ p ∈ aliases.toList, p.1 ≠ v) : lookupAlias aliases v = v := by
   unfold lookupAlias lookupAliasAux
-  rw [array_find?_eq_none_of_forall fun p hp => beq_eq_false_iff_ne.mpr (hNotKey p hp)]
+  rw [Array.find?_eq_none.mpr fun p hp => by simp [hNotKey p (Array.mem_toList_iff.mpr hp)]]
 
 private theorem lookupAlias_push_fresh
     (aliases : Array (ValueId × ValueId)) (outId xId : ValueId)
@@ -490,10 +463,10 @@ private theorem lookupAlias_push_fresh
     rw [← Array.find?_toList, Array.toList_push, List.find?_append,
         List.find?_eq_none.mpr fun p hp => by simp [hOutNotKey p hp]]; simp
   have hFindX : (aliases.push (outId, xId)).find? (fun p => p.1 == xId) = none :=
-    array_find?_eq_none_of_forall fun p hp =>
-      (List.mem_append.mp (Array.toList_push ▸ hp)).elim
-        (fun h => beq_eq_false_iff_ne.mpr (hXNotKey p h))
-        (fun h => (List.mem_singleton.mp h) ▸ beq_eq_false_iff_ne.mpr hNe)
+    Array.find?_eq_none.mpr fun p hp =>
+      (List.mem_append.mp (Array.toList_push ▸ Array.mem_toList_iff.mpr hp)).elim
+        (fun h => by simp [hXNotKey p h])
+        (fun h => by simp [List.mem_singleton.mp h, hNe])
   refine ⟨by unfold lookupAlias lookupAliasAux; rw [hFindOut]
              simp only [beq_eq_false_iff_ne.mpr (Ne.symm hNe), Bool.false_eq_true, ↓reduceIte]
              unfold lookupAliasAux; rw [hFindX],
@@ -513,7 +486,7 @@ private theorem lookupAlias_push_fresh
     | some p =>
       dsimp only; split
       · rfl
-      · exact ih p.2 (hTgtNe p (array_find?_mem hF).1)
+      · exact ih p.2 (hTgtNe p (Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hF)))
 
 private theorem stepInv_finish
     {g : SSAGraph HighOp} {k : Nat} (hk : k < g.nodes.size)
@@ -722,7 +695,7 @@ private theorem decomposeSplitSlicesAux_preserves
     have hPush := stepInv_pushSingleOrig hInv (fun _ h => h) s!"{nodeName}_p{i}"
       (.slice ((Array.replicate xShape.size 0).set! axis curStart)
               (xShape.set! axis (curStart + sizes[i])) (Array.replicate xShape.size 1))
-      #[xId] g.nodes[k].outputs[i] (forall_mem_arr1 hxDef)
+      #[xId] g.nodes[k].outputs[i] (fun _ hx => List.mem_singleton.mp hx ▸ hxDef)
       (hOutLt _ hOMem) (hOutNotPrior _ hOMem) hNotUsed (hwf.nodeOutputsPositive k hk _ hOMem)
     have hTakeSucc : (g.nodes[k].outputs.toList.take (i + 1)).map Prod.fst =
         (g.nodes[k].outputs.toList.take i).map Prod.fst ++ [g.nodes[k].outputs[i].1] := by
@@ -765,10 +738,11 @@ private theorem decomposeLayerNormNonUniformConst_preserves_inv
   unfold decomposeLayerNormNonUniformConst at hOk
   let fullSc := if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals
   have hPNorm := stepInv_pushFresh hInv hUsedLt s!"{ndName}_norm" (.elemBinary .mul) #[diffId, invStdId] xTy
-    (forall_mem_arr2 hDiffDef hInvDef) hxPos
+    (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hDiffDef, hInvDef⟩) hxPos
   have hPW := stepInv_pushFresh hPNorm.1 hUsedLt s!"{ndName}_w"
     (.const (.f32 (buildDiagWeights normDim fullSc))) #[] { shape := #[normDim, normDim, 1, 1], dtype := .f32 }
-    forall_mem_arr0 (forall_mem_arr4 hNormPos hNormPos Nat.zero_lt_one Nat.zero_lt_one)
+    (fun _ h => nomatch h)
+    (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hNormPos, hNormPos, Nat.zero_lt_one, Nat.zero_lt_one⟩)
   have hTail : ∀ {ns : Array (IRNode CoreOp)} {nid : Nat} {convInps : Array ValueId} {hasB : Bool} {e1 e2 : String},
       DecompStepInv g k usedOrig ns aliases nid →
       (∀ v ∈ (decompGraph g nodes).allDefinedIds, v ∈ (decompGraph g ns).allDefinedIds) →
@@ -791,12 +765,12 @@ private theorem decomposeLayerNormNonUniformConst_preserves_inv
     | false =>
       rcases Prod.mk.inj (except_pure_ok (except_ite_throw_2 hRest).2.2) with ⟨rfl, rfl⟩
       have hPTr1 := stepInv_pushFresh hI hUsedLt s!"{ndName}_tr1" (.transpose #[0, 3, 2, 1]) #[nextId] xTy
-        (forall_mem_arr1 hNormIn) hxPos
+        (fun _ hx => List.mem_singleton.mp hx ▸ hNormIn) hxPos
       have hPAff := stepInv_pushFresh hPTr1.1 hUsedLt s!"{ndName}_aff"
         (.conv 1 1 1 1 #[0, 0, 0, 0] 1 hasB .none) (convInps.set! 0 nid) xTy
         (forall_mem_array_set! convInps 0 nid (fun v hv => hPTr1.2.2 _ (hConvIn v hv)) hPTr1.2.1) hxPos
       exact stepInv_pushSingleOrig hPAff.1 (fun v hv => hPAff.2.2 _ (hPTr1.2.2 _ (hL v hv)))
-        ndName (.transpose #[0, 3, 2, 1]) #[nid + 1] yOut (forall_mem_arr1 hPAff.2.1)
+        ndName (.transpose #[0, 3, 2, 1]) #[nid + 1] yOut (fun _ hx => List.mem_singleton.mp hx ▸ hPAff.2.1)
         hyLt hyNotPrior hyNotUsed hyPos
     | true =>
       rcases Prod.mk.inj (except_pure_ok hRest) with ⟨rfl, rfl⟩
@@ -805,12 +779,15 @@ private theorem decomposeLayerNormNonUniformConst_preserves_inv
   cases fb? with
   | some fb =>
     have hPB := stepInv_pushFresh hPW.1 hUsedLt s!"{ndName}_b" (.const (.f32 fb)) #[]
-      { shape := #[normDim], dtype := .f32 } forall_mem_arr0 (forall_mem_arr1 hNormPos)
+      { shape := #[normDim], dtype := .f32 } (fun _ h => nomatch h) (fun _ hx => List.mem_singleton.mp hx ▸ hNormPos)
     exact hTail hPB.1 (fun v hv => hPB.2.2 _ (hPW.2.2 _ (hPNorm.2.2 _ hv))) (hPB.2.2 _ (hPW.2.2 _ hPNorm.2.1))
-      (forall_mem_arr3 (hPB.2.2 _ (hPW.2.2 _ hPNorm.2.1)) (hPB.2.2 _ hPW.2.1) hPB.2.1) hOk
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+          exact ⟨hPB.2.2 _ (hPW.2.2 _ hPNorm.2.1), hPB.2.2 _ hPW.2.1, hPB.2.1⟩) hOk
   | none =>
     exact hTail hPW.1 (fun v hv => hPW.2.2 _ (hPNorm.2.2 _ hv))
-      (hPW.2.2 _ hPNorm.2.1) (forall_mem_arr2 (hPW.2.2 _ hPNorm.2.1) hPW.2.1) hOk
+      (hPW.2.2 _ hPNorm.2.1)
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+          exact ⟨hPW.2.2 _ hPNorm.2.1, hPW.2.1⟩) hOk
 
 private theorem decomposeRmsNormNonUniformConst_preserves_inv
     {g : SSAGraph HighOp} {k : Nat} {usedOrig : List ValueId}
@@ -834,28 +811,31 @@ private theorem decomposeRmsNormNonUniformConst_preserves_inv
   unfold decomposeRmsNormNonUniformConst at hOk
   generalize (if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals) = fullSc at hOk
   have hPNorm := stepInv_pushFresh hInv hUsedLt s!"{ndName}_norm" (.elemBinary .mul) #[xId, invRmsId] xTy
-    (forall_mem_arr2 hxDef hInvDef) hxPos
+    (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hxDef, hInvDef⟩) hxPos
   have hPW := stepInv_pushFresh hPNorm.1 hUsedLt s!"{ndName}_w"
     (.const (.f32 (buildDiagWeights normDim fullSc))) #[] { shape := #[normDim, normDim, 1, 1], dtype := .f32 }
-    forall_mem_arr0 (forall_mem_arr4 hNormPos hNormPos Nat.zero_lt_one Nat.zero_lt_one)
+    (fun _ h => nomatch h)
+    (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hNormPos, hNormPos, Nat.zero_lt_one, Nat.zero_lt_one⟩)
   dsimp only at hOk
   split at hOk
   · rcases Prod.mk.inj (except_pure_ok hOk) with ⟨rfl, rfl⟩
     exact stepInv_pushSingleOrig hPW.1 (fun v hv => hPW.2.2 _ (hPNorm.2.2 _ hv)) ndName
       (.conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none) #[nextId, nextId + 1] yOut
-      (forall_mem_arr2 (hPW.2.2 _ hPNorm.2.1) hPW.2.1) hyLt hyNotPrior hyNotUsed hyPos
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPW.2.2 _ hPNorm.2.1, hPW.2.1⟩)
+      hyLt hyNotPrior hyNotUsed hyPos
   · split at hOk
     · rcases Prod.mk.inj (except_pure_ok hOk) with ⟨rfl, rfl⟩
       have hPTr1 := stepInv_pushFresh hPW.1 hUsedLt s!"{ndName}_tr1" (.transpose #[0, 3, 2, 1]) #[nextId] xTy
-        (forall_mem_arr1 (hPW.2.2 _ hPNorm.2.1)) hxPos
+        (fun _ hx => List.mem_singleton.mp hx ▸ hPW.2.2 _ hPNorm.2.1) hxPos
       have hPAff := stepInv_pushFresh hPTr1.1 hUsedLt s!"{ndName}_aff"
         (.conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none) #[nextId + 2, nextId + 1] xTy
-        (forall_mem_arr2 hPTr1.2.1 (hPTr1.2.2 _ hPW.2.1)) hxPos
+        (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPTr1.2.1, hPTr1.2.2 _ hPW.2.1⟩) hxPos
       exact stepInv_pushSingleOrig hPAff.1 (fun v hv => hPAff.2.2 _ (hPTr1.2.2 _ (hPW.2.2 _ (hPNorm.2.2 _ hv))))
-        ndName (.transpose #[0, 3, 2, 1]) #[nextId + 3] yOut (forall_mem_arr1 hPAff.2.1) hyLt hyNotPrior hyNotUsed hyPos
+        ndName (.transpose #[0, 3, 2, 1]) #[nextId + 3] yOut (fun _ hx => List.mem_singleton.mp hx ▸ hPAff.2.1) hyLt hyNotPrior hyNotUsed hyPos
     · rcases Prod.mk.inj (except_pure_ok hOk) with ⟨rfl, rfl⟩
       exact stepInv_pushSingleOrig hPNorm.1 hPNorm.2.2 ndName (.elemBinary .mul) #[nextId, scaleId] yOut
-        (forall_mem_arr2 hPNorm.2.1 (hPNorm.2.2 _ hScDef)) hyLt hyNotPrior hyNotUsed hyPos
+        (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPNorm.2.1, hPNorm.2.2 _ hScDef⟩)
+        hyLt hyNotPrior hyNotUsed hyPos
 
 private theorem decomposeLayerNormTail_preserves_inv
     {g : SSAGraph HighOp} {k : Nat} {usedOrig : List ValueId}
@@ -879,12 +859,13 @@ private theorem decomposeLayerNormTail_preserves_inv
     (∀ v ∈ (decompGraph g nodes).allDefinedIds, v ∈ (decompGraph g outNodes').allDefinedIds) := by
   unfold decomposeLayerNormTail at hOk
   have hPNorm := stepInv_pushFresh hInv hUsedLt s!"{ndName}_norm" (.elemBinary .mul) #[diffId, invStdId] xTy
-    (forall_mem_arr2 hDiffDef hInvDef) hxPos
+    (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hDiffDef, hInvDef⟩) hxPos
   cases hasScale with
   | false =>
     rcases Prod.mk.inj (except_pure_ok (ite_bool_eq_true hOk)) with ⟨rfl, rfl⟩
     exact stepInv_pushSingleOrig hInv (fun _ h => h) ndName (.elemBinary .mul) #[diffId, invStdId] yOut
-      (forall_mem_arr2 hDiffDef hInvDef) hyLt hyNotPrior hyNotUsed hyPos
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hDiffDef, hInvDef⟩)
+      hyLt hyNotPrior hyNotUsed hyPos
   | true =>
     obtain ⟨hInGe2, hOk⟩ := except_ite_prop_throw_ok (ite_bool_eq_false hOk)
     have hScaleDef := hInpAt 1 (Nat.le_of_not_lt hInGe2)
@@ -937,11 +918,12 @@ private theorem decomposeLayerNormTail_preserves_inv
                 obtain ⟨_, _, _, _, hA⟩ := except_bind_2 (have_elim (ite_bool_eq_false hA))
                 rcases Prod.mk.inj (except_pure_ok (have_elim (have_elim hA))) with ⟨rfl, rfl⟩
                 exact stepInv_pushSingleOrig hPNorm.1 hPNorm.2.2 ndName _ #[nextId] yOut
-                  (forall_mem_arr1 hPNorm.2.1) hyLt hyNotPrior hyNotUsed hyPos
+                  (fun _ hx => List.mem_singleton.mp hx ▸ hPNorm.2.1) hyLt hyNotPrior hyNotUsed hyPos
               | true =>
                 rcases Prod.mk.inj (except_pure_ok (ite_bool_eq_true hA)) with ⟨rfl, rfl⟩
                 exact stepInv_pushSingleOrig hInv (fun _ h => h) ndName (.elemBinary .mul) #[diffId, invStdId] yOut
-                  (forall_mem_arr2 hDiffDef hInvDef) hyLt hyNotPrior hyNotUsed hyPos
+                  (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hDiffDef, hInvDef⟩)
+                  hyLt hyNotPrior hyNotUsed hyPos
         cases biasId? with
         | none => exact hAff none (except_bind_pure_ok (have_elim hOk))
         | some bId =>
@@ -964,7 +946,8 @@ private theorem decomposeLayerNormTail_preserves_inv
       | none =>
         rcases Prod.mk.inj (except_pure_ok hOk) with ⟨rfl, rfl⟩
         exact stepInv_pushSingleOrig hPNorm.1 hPNorm.2.2 ndName (.elemBinary .mul) #[nextId, inps[1]!] yOut
-          (forall_mem_arr2 hPNorm.2.1 (hPNorm.2.2 _ hScaleDef)) hyLt hyNotPrior hyNotUsed hyPos
+          (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPNorm.2.1, hPNorm.2.2 _ hScaleDef⟩)
+          hyLt hyNotPrior hyNotUsed hyPos
       | some bId =>
         dsimp -zeta only at hOk
         obtain ⟨hCond, hBIdEq⟩ := option_ite_some_none hB
@@ -974,10 +957,11 @@ private theorem decomposeLayerNormTail_preserves_inv
         have hOk := (except_ite_throw_ok hOk).2; dsimp -zeta only at hOk
         rcases Prod.mk.inj (except_pure_ok (have_elim (have_elim hOk))) with ⟨rfl, rfl⟩
         have hPScaled := stepInv_pushFresh hPNorm.1 hUsedLt s!"{ndName}_scaled" (.elemBinary .mul) #[nextId, inps[1]!] xTy
-          (forall_mem_arr2 hPNorm.2.1 (hPNorm.2.2 _ hScaleDef)) hxPos
+          (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPNorm.2.1, hPNorm.2.2 _ hScaleDef⟩) hxPos
         exact stepInv_pushSingleOrig hPScaled.1 (fun v hv => hPScaled.2.2 _ (hPNorm.2.2 _ hv))
           ndName (.elemBinary .add) #[nextId + 1, bId] yOut
-          (forall_mem_arr2 hPScaled.2.1 (hPScaled.2.2 _ (hPNorm.2.2 _ hBDef))) hyLt hyNotPrior hyNotUsed hyPos
+          (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPScaled.2.1, hPScaled.2.2 _ (hPNorm.2.2 _ hBDef)⟩)
+          hyLt hyNotPrior hyNotUsed hyPos
 
 private theorem decomposeNode_preserves_inv
     (g : SSAGraph HighOp) (allowViewOps : Bool)
@@ -1012,31 +996,33 @@ private theorem decomposeNode_preserves_inv
     have hxDef := hInpAt 0 ((bne_eq_false_iff_eq.mp hIn1B) ▸ Nat.zero_lt_one)
     cases kind with
     | identity => cases except_pure_ok hStep; exact stepInv_finish_alias hk hwf hInv (bne_eq_false_iff_eq.mp hOut1B) hxDef
-    | square => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.elemBinary .mul) _ (forall_mem_arr2 hxDef hxDef)
-    | sqrt => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.lut (.lut .sqrt)) _ (forall_mem_arr1 hxDef)
-    | rsqrt => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.lut (.lut (.rsqrt 0.0))) _ (forall_mem_arr1 hxDef)
-    | reciprocal => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.lut (.lut .inverse)) _ (forall_mem_arr1 hxDef)
+    | square => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.elemBinary .mul) _ (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hxDef, hxDef⟩)
+    | sqrt => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.lut (.lut .sqrt)) _ (fun _ hx => List.mem_singleton.mp hx ▸ hxDef)
+    | rsqrt => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.lut (.lut (.rsqrt 0.0))) _ (fun _ hx => List.mem_singleton.mp hx ▸ hxDef)
+    | reciprocal => cases except_pure_ok hStep; exact stepInv_pushOrigAll_finish hk hwf hInv (.lut (.lut .inverse)) _ (fun _ hx => List.mem_singleton.mp hx ▸ hxDef)
   | batchNorm eps =>
     dsimp only at hAr
     obtain ⟨hInOut, hStep⟩ := except_ite_throw_ok hStep
     have hIn5 : 5 ≤ inps.size := ge_of_not_lt_bool (Bool.or_eq_false_iff.mp hInOut).1
-    obtain ⟨xTy, hGetTy, hStep⟩ := except_bind_ok hStep
+    obtain ⟨xTy, hGetTy, hStep⟩ := except_bind_elim_with hStep fun _ => getType_ok
     obtain ⟨hRank, hStep⟩ := except_ite_throw_ok hStep
     have hRankLt : 1 < xTy.shape.size := (Bool.and_eq_false_iff.mp hRank).elim
       (fun h4 => (bne_eq_false_iff_eq.mp h4) ▸ Nat.succ_lt_succ (Nat.zero_lt_succ 2))
       (fun h2 => (bne_eq_false_iff_eq.mp h2) ▸ Nat.lt_succ_self 1)
-    have hcPos := array_getElem!_pos_of_all_pos xTy.shape 1 (lookupTypeInCore_pos g st.outNodes hInv.wf _ xTy (getType_ok hGetTy)) hRankLt
+    have hcPos := array_getElem!_pos_of_all_pos xTy.shape 1 (lookupTypeInCore_pos g st.outNodes hInv.wf _ xTy hGetTy) hRankLt
     obtain ⟨_, _, _, _, ⟨factor, biasF64⟩, _, _, _, _, _, hStep⟩ := except_bind_5 hStep
     cases except_pure_ok hStep
     have hP1 := stepInv_pushFresh hInv (fun _ h => nomatch h) s!"{nd.name}_w"
       (.const (.f32 (buildDiagWeights xTy.shape[1]! factor))) #[]
       { shape := #[xTy.shape[1]!, xTy.shape[1]!, 1, 1], dtype := .f32 }
-      forall_mem_arr0 (forall_mem_arr4 hcPos hcPos Nat.zero_lt_one Nat.zero_lt_one)
+      (fun _ h => nomatch h)
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hcPos, hcPos, Nat.zero_lt_one, Nat.zero_lt_one⟩)
     have hP2 := stepInv_pushFresh hP1.1 (fun _ h => nomatch h) s!"{nd.name}_b"
       (.const (.f32 biasF64)) #[] { shape := #[xTy.shape[1]!], dtype := .f32 }
-      forall_mem_arr0 (forall_mem_arr1 hcPos)
+      (fun _ h => nomatch h) (fun _ hx => List.mem_singleton.mp hx ▸ hcPos)
     exact stepInv_pushSingleOut_finish hk hwf hP2.1 hAr (.conv 1 1 1 1 #[0, 0, 0, 0] 1 true .none) _
-      (forall_mem_arr3 (hP2.2.2 _ (hP1.2.2 _ (hInpAt 0 (Nat.lt_of_lt_of_le (Nat.zero_lt_succ 4) hIn5)))) (hP2.2.2 _ hP1.2.1) hP2.2.1)
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+          exact ⟨hP2.2.2 _ (hP1.2.2 _ (hInpAt 0 (Nat.lt_of_lt_of_le (Nat.zero_lt_succ 4) hIn5))), hP2.2.2 _ hP1.2.1, hP2.2.1⟩)
   | softmax axis legacyOpset =>
     obtain ⟨hInOut, hStep⟩ := except_ite_throw_ok hStep
     obtain ⟨hIn1B, hOut1B⟩ := Bool.or_eq_false_iff.mp hInOut
@@ -1046,24 +1032,24 @@ private theorem decomposeNode_preserves_inv
     have hxPos := lookupTypeInCore_pos g st.outNodes hInv.wf _ xTy (getType_ok hGetTy)
     have hRedPos := softmaxRedShape_pos xTy.shape redAxes hxPos
     have hP1 := stepInv_pushFresh hInv (fun _ h => nomatch h) s!"{nd.name}_max" (.reduce .max redAxes true 0) #[inps[0]!]
-      { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (forall_mem_arr1 hxDef) hRedPos
+      { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hxDef) hRedPos
     have hP2 := stepInv_pushFresh hP1.1 (fun _ h => nomatch h) s!"{nd.name}_sub" (.elemBinary .sub) #[inps[0]!, st.nextId] xTy
-      (forall_mem_arr2 (hP1.2.2 _ hxDef) hP1.2.1) hxPos
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hP1.2.2 _ hxDef, hP1.2.1⟩) hxPos
     have hP3 := stepInv_pushFresh hP2.1 (fun _ h => nomatch h) s!"{nd.name}_exp" (.lut (.lut .exp)) #[st.nextId + 1] xTy
-      (forall_mem_arr1 hP2.2.1) hxPos
+      (fun _ hx => List.mem_singleton.mp hx ▸ hP2.2.1) hxPos
     dsimp only at hStep; split at hStep
     · cases except_pure_ok hStep
       have hP4 := stepInv_pushFresh hP3.1 (fun _ h => nomatch h) s!"{nd.name}_sum" (.reduce .sum redAxes true 0) #[st.nextId + 2]
-        { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (forall_mem_arr1 hP3.2.1) hRedPos
+        { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hP3.2.1) hRedPos
       have hP5 := stepInv_pushFresh hP4.1 (fun _ h => nomatch h) s!"{nd.name}_invsum" (.lut (.lut .inverse)) #[st.nextId + 3]
-        { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (forall_mem_arr1 hP4.2.1) hRedPos
+        { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hP4.2.1) hRedPos
       exact stepInv_pushSingleOut_finish hk hwf hP5.1 hOut1 (.elemBinary .mul) #[st.nextId + 2, st.nextId + 4]
-        (forall_mem_arr2 (hP5.2.2 _ (hP4.2.2 _ hP3.2.1)) hP5.2.1)
+        (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hP5.2.2 _ (hP4.2.2 _ hP3.2.1), hP5.2.1⟩)
     · cases except_pure_ok hStep
       have hP4 := stepInv_pushFresh hP3.1 (fun _ h => nomatch h) s!"{nd.name}_invsum" (.reduce .invSum redAxes true 0) #[st.nextId + 2]
-        { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (forall_mem_arr1 hP3.2.1) hRedPos
+        { shape := softmaxRedShape xTy.shape redAxes, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hP3.2.1) hRedPos
       exact stepInv_pushSingleOut_finish hk hwf hP4.1 hOut1 (.elemBinary .mul) #[st.nextId + 2, st.nextId + 3]
-        (forall_mem_arr2 (hP4.2.2 _ hP3.2.1) hP4.2.1)
+        (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hP4.2.2 _ hP3.2.1, hP4.2.1⟩)
   | layerNorm axis eps hasScale hasBias =>
     dsimp only at hAr
     obtain ⟨hInOut, hStep⟩ := except_ite_throw_ok hStep
@@ -1081,22 +1067,22 @@ private theorem decomposeNode_preserves_inv
     let invStdId := if nd.outputs.size ≥ 3 then nd.outputs[2]!.1 else nextAfterMean + 4
     have hPMean := stepInv_pushOptOrig hk hwf hInv (fun _ h => nomatch h) (fun _ h => nomatch h) 1 Nat.zero_lt_one
       (fun _ h => nomatch h) (fun _ h => nomatch h) s!"{nd.name}_mean" (.reduce .mean redAxes true 0) #[inps[0]!]
-      { shape := redShape, dtype := xTy.dtype } (forall_mem_arr1 hxDef) hRedPos
+      { shape := redShape, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hxDef) hRedPos
     have hPDiff := stepInv_pushFresh hPMean.1 hPMean.2.2.2.1 s!"{nd.name}_diff" (.elemBinary .sub) #[inps[0]!, meanId] xTy
-      (forall_mem_arr2 (hPMean.2.2.1 _ hxDef) hPMean.2.1) hxPos
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPMean.2.2.1 _ hxDef, hPMean.2.1⟩) hxPos
     have hPSq := stepInv_pushFresh hPDiff.1 hPMean.2.2.2.1 s!"{nd.name}_sq" (.elemBinary .mul) #[nextAfterMean, nextAfterMean] xTy
-      (forall_mem_arr2 hPDiff.2.1 hPDiff.2.1) hxPos
+      (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPDiff.2.1, hPDiff.2.1⟩) hxPos
     have hPVar := stepInv_pushFresh hPSq.1 hPMean.2.2.2.1 s!"{nd.name}_var" (.reduce .mean redAxes true 0) #[nextAfterMean + 1]
-      { shape := redShape, dtype := xTy.dtype } (forall_mem_arr1 hPSq.2.1) hRedPos
+      { shape := redShape, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hPSq.2.1) hRedPos
     have hPVarEps := stepInv_pushFresh hPVar.1 hPMean.2.2.2.1 s!"{nd.name}_vareps" (.elemUnary (.scalarAdd epsBits)) #[nextAfterMean + 2]
-      { shape := redShape, dtype := xTy.dtype } (forall_mem_arr1 hPVar.2.1) hRedPos
+      { shape := redShape, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hPVar.2.1) hRedPos
     have hPInvStd := stepInv_pushOptOrig hk hwf hPVarEps.1 hPMean.2.2.2.1 hPMean.2.2.2.2.1 2 (Nat.zero_lt_succ 1)
       (fun h2 hmem => by
         have h1 : 1 < nd.outputs.size := Nat.lt_trans (Nat.lt_succ_self 1) h2
         simp only [List.nil_append, Nat.le_of_lt h2, ↓reduceIte, getElem!_pos g.nodes[k].outputs 1 h1, List.mem_singleton] at hmem
         exact wellFormed_node_output_ne hOutNd h2 h1 (by intro h; cases h) hmem)
       hPMean.2.2.2.2.2 s!"{nd.name}_invstd" (.lut (.lut (.rsqrt 0.0)))
-      #[nextAfterMean + 3] { shape := redShape, dtype := xTy.dtype } (forall_mem_arr1 hPVarEps.2.1) hRedPos
+      #[nextAfterMean + 3] { shape := redShape, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hPVarEps.2.1) hRedPos
     have hDiffDef := hPInvStd.2.2.1 _ (hPVarEps.2.2 _ (hPVar.2.2 _ (hPSq.2.2 _ hPDiff.2.1)))
     rw [getElem!_pos _ 0 h0] at hTail
     have hT := decomposeLayerNormTail_preserves_inv hPInvStd.1 hPInvStd.2.2.2.1 allowViewOps nd.name _
@@ -1134,7 +1120,7 @@ private theorem decomposeNode_preserves_inv
     have hOut0Mem := Array.getElem_mem_toList h0
     have hP1 := stepInv_pushOptOrig hk hwf hInv (fun _ h => nomatch h) (fun _ h => nomatch h) 1 Nat.zero_lt_one
       (fun _ h => nomatch h) (fun _ h => nomatch h) s!"{nd.name}_invrms" (.reduce .rsqrtMeanSquare #[axNat] true epsBits)
-      #[inps[0]!] { shape := xTy.shape.set! axNat 1, dtype := xTy.dtype } (forall_mem_arr1 hxDef)
+      #[inps[0]!] { shape := xTy.shape.set! axNat 1, dtype := xTy.dtype } (fun _ hx => List.mem_singleton.mp hx ▸ hxDef)
       (forall_mem_array_set! xTy.shape axNat 1 hxPos Nat.zero_lt_one)
     let nodes1 := st.outNodes.push {
       name := s!"{nd.name}_invrms", op := .reduce .rsqrtMeanSquare #[axNat] true epsBits,
@@ -1161,12 +1147,13 @@ private theorem decomposeNode_preserves_inv
         (hOutLt _ hOut0Mem) (hOutNotPrior _ hOut0Mem) (hP1.2.2.2.2.2 h0) (hwf.nodeOutputsPositive k hk _ hOut0Mem)
       hFinishInv hPF.1 hPF.2.1 hPF.2.2
     have hPNorm := stepInv_pushFresh hP1.1 hP1.2.2.2.1 s!"{nd.name}_norm" (.elemBinary .mul)
-      #[inps[0]!, invRmsId] xTy (forall_mem_arr2 (hP1.2.2.1 _ hxDef) hP1.2.1) hxPos
+      #[inps[0]!, invRmsId] xTy (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hP1.2.2.1 _ hxDef, hP1.2.1⟩) hxPos
     generalize hHasSc : (!hasScale || decide (inps.size < 2)) = bNoSc at hStep
     cases bNoSc with
     | true =>
       dsimp -zeta only at hStep; cases except_pure_ok (ite_bool_eq_true hStep); rw [getElem!_pos nd.outputs 0 h0]
-      exact hFinishRMS hP1.1 (fun _ hv => hv) (.elemBinary .mul) _ (forall_mem_arr2 (hP1.2.2.1 _ hxDef) hP1.2.1)
+      exact hFinishRMS hP1.1 (fun _ hv => hv) (.elemBinary .mul) _
+        (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hP1.2.2.1 _ hxDef, hP1.2.1⟩)
     | false =>
       dsimp -zeta only at hStep; have hStep := ite_bool_eq_false hStep
       have hScDef := hP1.2.2.1 _ (hInpAt 1 (ge_of_not_lt_bool (Bool.or_eq_false_iff.mp hHasSc).2))
@@ -1175,7 +1162,7 @@ private theorem decomposeNode_preserves_inv
       rcases sc? with _ | scPair
       · cases except_pure_ok hStep; rw [getElem!_pos nd.outputs 0 h0]
         exact hFinishRMS hPNorm.1 hPNorm.2.2 (.elemBinary .mul) #[nextAfterInv, inps[1]!]
-          (forall_mem_arr2 hPNorm.2.1 (hPNorm.2.2 _ hScDef))
+          (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hPNorm.2.1, hPNorm.2.2 _ hScDef⟩)
       · dsimp -zeta only at hStep; generalize scPair.2.toFloat64? = scVals? at hStep
         rcases scVals? with _ | scVals
         · cases hStep
@@ -1194,10 +1181,12 @@ private theorem decomposeNode_preserves_inv
             | false =>
               obtain ⟨sBits, _, hStep⟩ := except_bind_ok (ite_bool_eq_false hStep)
               cases except_pure_ok hStep; rw [getElem!_pos nd.outputs 0 h0]
-              exact hFinishRMS hPNorm.1 hPNorm.2.2 (.elemUnary (.scalarMul sBits)) #[nextAfterInv] (forall_mem_arr1 hPNorm.2.1)
+              exact hFinishRMS hPNorm.1 hPNorm.2.2 (.elemUnary (.scalarMul sBits)) #[nextAfterInv]
+                (fun _ hx => List.mem_singleton.mp hx ▸ hPNorm.2.1)
             | true =>
               cases except_pure_ok (ite_bool_eq_true hStep); rw [getElem!_pos nd.outputs 0 h0]
-              exact hFinishRMS hP1.1 (fun _ hv => hv) (.elemBinary .mul) _ (forall_mem_arr2 (hP1.2.2.1 _ hxDef) hP1.2.1)
+              exact hFinishRMS hP1.1 (fun _ hv => hv) (.elemBinary .mul) _
+                (by simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]; exact ⟨hP1.2.2.1 _ hxDef, hP1.2.1⟩)
   | split axis sizes =>
     obtain ⟨hIn1B, hSzNeB, hStep⟩ := except_ite_throw_2 hStep
     have hSzEq : sizes.size = nd.outputs.size := bne_eq_false_iff_eq.mp hSzNeB
@@ -1395,10 +1384,10 @@ theorem sok_channel_unique_owner (sizes : List Nat) (c : Nat) (hc : c < sumSizes
     by_cases h0 : c < sz
     · exact ⟨0, Nat.zero_lt_succ _, by simp [sumSizes], by simpa [sumSizes] using h0⟩
     · have hge := Nat.le_of_not_lt h0
-      obtain ⟨si', hsi', hlo', hhi'⟩ := ih (c - sz) (sub_lt_of_le_of_lt_add hge hc)
+      obtain ⟨si', hsi', hlo', hhi'⟩ := ih (c - sz) (Nat.sub_lt_left_of_lt_add hge hc)
       exact ⟨si' + 1, Nat.succ_lt_succ hsi',
-        by simp only [List.take_succ_cons, sumSizes]; exact add_le_of_le_of_le_sub hge hlo',
-        by simp only [List.take_succ_cons, sumSizes, List.getElem_cons_succ, Nat.add_assoc]; exact lt_add_of_le_of_sub_lt hge hhi'⟩
+        by simp only [List.take_succ_cons, sumSizes]; exact Nat.add_le_of_le_sub' hge hlo',
+        by simp only [List.take_succ_cons, sumSizes, List.getElem_cons_succ, Nat.add_assoc]; exact (Nat.sub_lt_iff_lt_add' hge).mp hhi'⟩
 
 /-- SOK fp16 weight slice bounds: extracting `[2 * c0 * cin * k2, 2 * (c0 + dc) * cin * k2)`
     from a weight tensor of size `2 * cout * cin * k2` stays strictly in-bounds and has
@@ -1468,13 +1457,13 @@ theorem concatLookup_channel_slices {α : Type} (h w : Nat) :
              by unfold concatLookup; simp only [hlt, ↓reduceIte]; rfl⟩
     · have hge := Nat.le_of_not_lt hlt
       obtain ⟨si', hsi', hlo', hhi', hlook'⟩ :=
-        ih (c - t.shape.getD 1 0) (fun x hx => hSh x (List.mem_cons_of_mem _ hx)) (sub_lt_of_le_of_lt_add hge hc)
+        ih (c - t.shape.getD 1 0) (fun x hx => hSh x (List.mem_cons_of_mem _ hx)) (Nat.sub_lt_left_of_lt_add hge hc)
       have hTakeC0 : ((t :: rest).take (si' + 1)).foldl (fun acc x => acc + x.shape.getD 1 0) 0 =
           t.shape.getD 1 0 + (rest.take si').foldl (fun acc x => acc + x.shape.getD 1 0) 0 := by
         simp only [List.take_succ_cons, List.foldl_cons, Nat.zero_add]
         exact hFoldAdd (rest.take si') (t.shape.getD 1 0)
-      refine ⟨si' + 1, Nat.succ_lt_succ hsi', hTakeC0 ▸ add_le_of_le_of_le_sub hge hlo',
-        by rw [hTakeC0, List.getElem_cons_succ, Nat.add_assoc]; exact lt_add_of_le_of_sub_lt hge hhi', ?_⟩
+      refine ⟨si' + 1, Nat.succ_lt_succ hsi', hTakeC0 ▸ Nat.add_le_of_le_sub' hge hlo',
+        by rw [hTakeC0, List.getElem_cons_succ, Nat.add_assoc]; exact (Nat.sub_lt_iff_lt_add' hge).mp hhi', ?_⟩
       rw [hTakeC0, List.getElem_cons_succ]; unfold concatLookup; simp only [hlt, ↓reduceIte, hlook']
       exact congrArg some (Prod.ext rfl (Nat.sub_sub c _ _))
 
@@ -1531,7 +1520,7 @@ theorem sok_evalConcat_shape_and_elements {α : Type} (h w cout : Nat)
       concatLookup_channel_slices h w (t0 :: rest) c (fun t ht => let ⟨dc, _, hs⟩ := hShapes t ht; ⟨dc, hs⟩) (hSum.symm ▸ hc)
     obtain ⟨dcsi, _, hTsi⟩ := hShapes (t0 :: rest)[si] (List.getElem_mem hsi)
     let c0 := ((t0 :: rest).take si).foldl (fun acc t => acc + t.shape.getD 1 0) 0
-    have hLoc : c - c0 < dcsi := sub_lt_of_le_of_lt_add hlo ((by rw [hTsi]; rfl : (t0 :: rest)[si].shape.getD 1 0 = dcsi) ▸ hhi)
+    have hLoc : c - c0 < dcsi := Nat.sub_lt_left_of_lt_add hlo ((by rw [hTsi]; rfl : (t0 :: rest)[si].shape.getD 1 0 = dcsi) ▸ hhi)
     have hInLt : (c - c0) * (h * w) + y * w + x < shapeProd (t0 :: rest)[si].shape := by
       rw [hTsi]; simp only [shapeProd, Nat.mul_one, Nat.one_mul, Nat.add_assoc]; exact mul_add_lt_mul hLoc (mul_add_lt_mul hy hx)
     refine ⟨si, hsi, hlo, hhi, hInLt, ?_⟩
@@ -1735,8 +1724,8 @@ theorem rollingHalo_stitch_bounds (hFull hOut s : Nat) (hFullPos : hFull > 0)
   have hHalo := haloInBand_in_bounds hFull 1 (stripOutBand hFull hOut s).1 (stripOutBand hFull hOut s).2 hCur.1 hCur.2.1
   rw [hTopEq, hBotEq, show min hFull (s * hOut + hOut) - s * hOut =
         (stripOutBand hFull hOut s).2 - (stripOutBand hFull hOut s).1 from rfl]
-  exact (congrArg (· + _) (sub_add_sub_eq hHalo.1 (Nat.le_of_lt hCur.1))).trans
-    (sub_add_sub_eq (Nat.le_trans hHalo.1 (Nat.le_of_lt hCur.1)) hHalo.2.1)
+  exact (congrArg (· + _) (Nat.add_comm _ _ ▸ Nat.sub_add_sub_cancel (Nat.le_of_lt hCur.1) hHalo.1)).trans
+    (Nat.add_comm _ _ ▸ Nat.sub_add_sub_cancel hHalo.2.1 (Nat.le_trans hHalo.1 (Nat.le_of_lt hCur.1)))
 
 private theorem rollingHaloLayerLagsAux_spec (radii : Array Nat) :
     ∀ rem l accLag (acc : Array Nat),
@@ -1770,7 +1759,7 @@ private theorem rollingHaloLayerLagsAux_spec (radii : Array Nat) :
             getElem!_pos _ (j - 1) (Array.size_push nextLag ▸ Nat.lt_succ_of_lt hjPrev),
             Array.getElem_push_lt hjl, Array.getElem_push_lt hjPrev]
         simpa [getElem!_pos acc j hjl, getElem!_pos acc (j - 1) hjPrev] using hRec j hjl hjPos
-      · have hjEq := eq_of_lt_succ_not_lt hj hjl; subst hjEq
+      · have hjEq := Nat.eq_of_le_of_lt_succ (Nat.le_of_not_lt hjl) hj; subst hjEq
         have hlPos : l > 0 := hsz ▸ hjPos
         have hPrev : acc.size - 1 < acc.size := Nat.sub_lt hjPos Nat.zero_lt_one
         rw [getElem!_pos _ acc.size (Array.size_push nextLag ▸ Nat.lt_succ_self _),
