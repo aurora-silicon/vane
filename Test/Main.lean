@@ -38,6 +38,7 @@ import Test.CompareWhereE2E
 import Test.SpatialTile
 import Test.VerifyTile
 import Test.NormActGatherE2E
+import Test.VerifiedHwx
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -109,6 +110,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => VerifyTileTests.runVerifyTileTests parallel),
     timedSuite "NormActGatherE2ETests.runNormActGatherE2ETests"
       (fun () => NormActGatherE2ETests.runNormActGatherE2ETests parallel),
+    timedSuite "VerifiedHwxTests.runVerifiedHwxTests"
+      (fun () => VerifiedHwxTests.runVerifiedHwxTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

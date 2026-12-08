@@ -1,6 +1,7 @@
 module
 
 import Vane.Cli.Common
+import Vane.Cli.Emit
 
 namespace Vane.Cli
 
@@ -12,6 +13,7 @@ open Vane.Quant
 open Vane.Lut
 open Vane.Conv
 open Vane.Graph
+open Vane.VerifiedHwx
 
 private structure CompiledConv1x1 where
   target : Target
@@ -25,9 +27,7 @@ private structure CompiledConv1x1 where
   direct : Bool
   l2UseBytes : Nat
   kernelBytes : Nat
-  hwx : ByteArray
-  info : HwxInfo
-  sections : LoadSections
+  verified : VerifiedHwx
 
 private structure CompiledConv3x3 where
   target : Target
@@ -42,9 +42,7 @@ private structure CompiledConv3x3 where
   direct : Bool
   l2UseBytes : Nat
   kernelBytes : Nat
-  hwx : ByteArray
-  info : HwxInfo
-  sections : LoadSections
+  verified : VerifiedHwx
 
 private def compileConv1x1Verified
     (target : Target) (shape : Conv1x1Shape) (weights : ByteArray)
@@ -62,6 +60,7 @@ private def compileConv1x1Verified
     outputs := #[if isLinear then "linear" else "conv1x1"]
   }
   let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let vh ← sealHwxWithTarget target cm.hwx cm.sections
   let lutBytes? : Option ByteArray ← match act with
     | .lut ls => pure (some (← buildLutTable ls).bytes)
     | _ => pure none
@@ -84,9 +83,7 @@ private def compileConv1x1Verified
     direct := firstDirect
     l2UseBytes := cm.machine.l2PeakBytes
     kernelBytes := cm.machine.kernelBytes
-    hwx := cm.hwx
-    info := cm.info
-    sections := cm.sections
+    verified := vh
   }
 
 private def compileConv3x3Verified
@@ -105,6 +102,7 @@ private def compileConv3x3Verified
     outputs := #["conv3x3"]
   }
   let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let vh ← sealHwxWithTarget target cm.hwx cm.sections
   let lutBytes? : Option ByteArray ← match act with
     | .lut ls => pure (some (← buildLutTable ls).bytes)
     | _ => pure none
@@ -133,15 +131,13 @@ private def compileConv3x3Verified
     direct := firstDirect
     l2UseBytes := cm.machine.l2PeakBytes
     kernelBytes := cm.machine.kernelBytes
-    hwx := cm.hwx
-    info := cm.info
-    sections := cm.sections
+    verified := vh
   }
 
 private def renderConv1x1ManifestJson (compiled : CompiledConv1x1) (opLabel : String := "conv1x1")
     (weightFormat : String := "fp16") : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+  let info := compiled.verified.info
+  let secs := compiled.verified.sections
   let sh := compiled.shape
   let t := compiled.tiling
   let lutLine := if compiled.lutBytes.isSome then "  \"lut_file\": \"lut.bin\",\n" else ""
@@ -149,7 +145,7 @@ private def renderConv1x1ManifestJson (compiled : CompiledConv1x1) (opLabel : St
   "{\n" ++
   s!"  \"op\": \"{escapeJsonString opLabel}\",\n" ++
   wfLine ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -194,8 +190,8 @@ private def renderConv1x1ManifestJson (compiled : CompiledConv1x1) (opLabel : St
   "}\n"
 
 private def renderConv3x3ManifestJson (compiled : CompiledConv3x3) (weightFormat : String := "fp16") : String :=
-  let info := compiled.info
-  let secs := compiled.sections
+  let info := compiled.verified.info
+  let secs := compiled.verified.sections
   let sh := compiled.shape
   let t := compiled.tiling
   let lutLine := if compiled.lutBytes.isSome then "  \"lut_file\": \"lut.bin\",\n" else ""
@@ -205,7 +201,7 @@ private def renderConv3x3ManifestJson (compiled : CompiledConv3x3) (weightFormat
   wfLine ++
   s!"  \"mode\": \"{sh.mode.name}\",\n" ++
   s!"  \"effective_mode\": \"{sh.effMode.name}\",\n" ++
-  s!"  \"target\": \"{compiled.target.name}\",\n" ++
+  s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
   "  \"sections\": {\n" ++
   "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
@@ -440,15 +436,7 @@ public def cmdCompileConv1x1 (args : List String) : IO UInt32 := do
   let manifest := renderConv1x1ManifestJson compiled "conv1x1" wfName
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    if let some lutBs := compiled.lutBytes then
-      IO.FS.writeBinFile (dir / "lut.bin") lutBs
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir compiled.verified manifest compiled.lutBytes
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
     return 1
@@ -457,9 +445,9 @@ public def cmdCompileConv1x1 (args : List String) : IO UInt32 := do
   let splitSuffix :=
     if compiled.slices.size > 1 then s!" slices={formatNatListJson compiled.slices}" else ""
   IO.println (
-    s!"compiled {target.name} conv1x1 ({shape.h}x{shape.w}, {shape.cin}->{shape.cout}, " ++
+    s!"compiled {compiled.verified.info.target.name} conv1x1 ({shape.h}x{shape.w}, {shape.cin}->{shape.cout}, " ++
     s!"bias={compiled.hasBias}, act={compiled.activation.name}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B l2={compiled.l2UseBytes}B " ++
+    s!"hwx={compiled.verified.hwx.size}B kernel={compiled.kernelBytes}B l2={compiled.l2UseBytes}B " ++
     s!"direct={compiled.direct}{splitSuffix} tiling=(logNE={t.logNE},F={t.f},fat={t.fat},ocg={t.ocg},WU={t.wu},sh={t.shPref}..{t.shMax},TH={t.tileHeight})"
   )
   return 0
@@ -643,23 +631,15 @@ public def cmdCompileLinear (args : List String) : IO UInt32 := do
   let manifest := renderConv1x1ManifestJson compiled "linear" wfName
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    if let some lutBs := compiled.lutBytes then
-      IO.FS.writeBinFile (dir / "lut.bin") lutBs
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir compiled.verified manifest compiled.lutBytes
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
     return 1
 
   IO.println (
-    s!"compiled {target.name} linear (batch={batch}, M={m}, K={k}, N={n}, " ++
+    s!"compiled {compiled.verified.info.target.name} linear (batch={batch}, M={m}, K={k}, N={n}, " ++
     s!"slices={formatNatListJson compiled.slices}, bias={compiled.hasBias}, act={compiled.activation.name}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B l2={compiled.l2UseBytes}B"
+    s!"hwx={compiled.verified.hwx.size}B kernel={compiled.kernelBytes}B l2={compiled.l2UseBytes}B"
   )
   return 0
 
@@ -879,25 +859,17 @@ public def cmdCompileConv3x3 (args : List String) : IO UInt32 := do
   let manifest := renderConv3x3ManifestJson compiled wfName
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") compiled.hwx
-    IO.FS.writeBinFile (dir / "generic.bin") compiled.sections.generic
-    IO.FS.writeBinFile (dir / "operation.bin") compiled.sections.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") compiled.sections.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") compiled.sections.textProperties
-    if let some lutBs := compiled.lutBytes then
-      IO.FS.writeBinFile (dir / "lut.bin") lutBs
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedHwxBundle dir compiled.verified manifest compiled.lutBytes
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
     return 1
 
   let t := compiled.tiling
   IO.println (
-    s!"compiled {target.name} conv3x3 {shape.mode.name} ({shape.h}x{shape.w}->{shape.outH}x{shape.outW}, " ++
+    s!"compiled {compiled.verified.info.target.name} conv3x3 {shape.mode.name} ({shape.h}x{shape.w}->{shape.outH}x{shape.outW}, " ++
     s!"{shape.cin}->{shape.cout}, s={shape.stride}, pad={shape.pad.name}, sparse={compiled.sparse}, " ++
     s!"wide3x3={compiled.wide3x3}, bias={compiled.hasBias}, act={compiled.activation.name}) to {dirStr}: " ++
-    s!"hwx={compiled.hwx.size}B kernel={compiled.kernelBytes}B l2={compiled.l2UseBytes}B " ++
+    s!"hwx={compiled.verified.hwx.size}B kernel={compiled.kernelBytes}B l2={compiled.l2UseBytes}B " ++
     s!"direct={compiled.direct} tiling=(logNE={t.logNE},F={t.f},fat={t.fat},ocg={effOcg shape t},WU={t.wu},sh={t.shPref}..{t.shMax},TH={t.tileHeight})"
   )
   return 0

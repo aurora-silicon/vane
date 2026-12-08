@@ -7,6 +7,7 @@ public import Vane.Proofs.Conv
 public import Vane.Proofs.DmaView
 public import Vane.Proofs.Layouts
 public import Vane.Proofs.Verify
+public import Vane.Proofs.VerifiedHwx
 public import Vane.Proofs.TilingBridge
 public import Vane.Proofs.Quant
 public import Vane.Proofs.CoreIR

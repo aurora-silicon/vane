@@ -2,6 +2,7 @@ module
 
 import Lean.Data.Json.Printer
 import Vane.Cli.Common
+import Vane.Cli.Emit
 import Vane.Frontend.SafeTensors
 import Vane.Spec.Machine
 
@@ -13,6 +14,7 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.Sections
 open Vane.Verify
+open Vane.VerifiedHwx
 open Vane.Frontend.SafeTensors
 
 private def buildDemoProgram (target : Target) (withKernel withScratch : Bool) : Except String HwxProgram := do
@@ -243,25 +245,19 @@ public def cmdEmitDemo (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: failed to build sections: {e}"; return 1
 
-  match validateSectionsWithInfo info secs with
-  | .ok () => pure ()
-  | .error e => IO.eprintln s!"error: built sections failed self-validation: {e}"; return 1
+  let vd ← match sealDemoHwx target hwxBytes secs with
+    | .ok v => pure v
+    | .error e => IO.eprintln s!"error: emitted demo HWX failed self-validation/sealing: {e}"; return 1
 
-  let manifest := renderManifestJson info secs
+  let manifest := renderManifestJson vd.info vd.sections
   let dir := System.FilePath.mk dirStr
   try
-    IO.FS.createDirAll dir
-    IO.FS.writeBinFile (dir / "program.hwx") hwxBytes
-    IO.FS.writeBinFile (dir / "generic.bin") secs.generic
-    IO.FS.writeBinFile (dir / "operation.bin") secs.operation
-    IO.FS.writeBinFile (dir / "procedure.bin") secs.procedure
-    IO.FS.writeBinFile (dir / "text-properties.bin") secs.textProperties
-    IO.FS.writeFile (dir / "manifest.json") manifest
+    writeVerifiedDemoBundle dir vd manifest
   catch e =>
     IO.eprintln s!"error: failed to write demo files to '{dirStr}': {e}"
     return 1
 
-  IO.println s!"emitted {target.name} demo container ({hwxBytes.size}B) and 4 sections to {dirStr}"
+  IO.println s!"emitted {vd.info.target.name} demo container ({vd.hwx.size}B) and 4 sections to {dirStr}"
   return 0
 
 public def cmdInspectSafeTensors (args : List String) : IO UInt32 := do
