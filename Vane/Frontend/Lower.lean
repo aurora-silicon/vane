@@ -4,6 +4,7 @@ public import Vane.Frontend.Onnx
 import Vane.Frontend.VerifiedOp
 import Vane.Frontend.VerifiedOpWave3
 import Vane.Frontend.VerifiedOpWave4
+import Vane.Frontend.VerifiedOpWave5
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 public import Vane.Frontend.SafeTensors
@@ -31,6 +32,7 @@ open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
 open Vane.Frontend.VerifiedOpWave4
+open Vane.Frontend.VerifiedOpWave5
 open Vane.IR
 open Vane.Ane
 open Vane.Machine
@@ -43,21 +45,6 @@ export Vane.IR (
   GeluApprox classifyGeluApprox
   isValidLayerNormParamShape
 )
-
-/-- Compute the ONNX 2D output shape `(d0, d1)` of `Flatten(dims, axis=ax0)`. -/
-def computeFlattenShape (dims : Array Nat) (ax0 : Int) : Except String (Nat × Nat) := do
-  let rank := dims.size
-  let axInt := if ax0 < 0 then ax0 + (rank : Int) else ax0
-  if axInt < 0 || axInt > (rank : Int) then
-    throw s!"Flatten axis {ax0} out of range [{-(rank : Int)},{rank}]"
-  let ax := axInt.toNat
-  let mut d0 : Nat := 1
-  for i in [:ax] do
-    d0 := d0 * dims[i]!
-  let mut d1 : Nat := 1
-  for i in [ax:rank] do
-    d1 := d1 * dims[i]!
-  pure (d0, d1)
 
 /-- Compute default ONNX `Split` partition sizes for `dim` across `numOutputs` outputs
     (equal chunks when divisible, otherwise opset-18 `ceilDiv dim numOutputs` chunks with positive remainder). -/
@@ -333,24 +320,6 @@ private def resolveAliasStr (aliases : Array (String × String)) (name : String)
     | none => return cur
   return cur
 
-private def extractConstantNode (nd : OnnxNode) : Except String RawConst := do
-  if nd.outputs.size != 1 || nd.outputs[0]!.isEmpty then
-    throw s!"Constant node '{nd.name}': expected 1 non-empty output"
-  let outName := nd.outputs[0]!
-  if let some t := nd.attrTensor? "value" then
-    let tNamed := if t.name.isEmpty then { t with name := outName } else t
-    let dims ← tNamed.dimsToNat
-    return { name := outName, dims := dims, payload := .onnx tNamed }
-  if let some a := nd.attr? "value_float" then
-    return { name := outName, dims := #[], payload := .inlineF64 #[a.f] }
-  if let some a := nd.attr? "value_int" then
-    return { name := outName, dims := #[], payload := .inlineI64 #[a.i] }
-  if let some fs := nd.attrFloats? "value_floats" then
-    return { name := outName, dims := #[fs.size], payload := .inlineF64 fs }
-  if let some is := nd.attrInts? "value_ints" then
-    return { name := outName, dims := #[is.size], payload := .inlineI64 is }
-  throw s!"Constant node '{nd.name}': missing supported value attribute"
-
 private def validateFiniteFp16ScalarLower (v : Float) (ctx : String) : Except String UInt16 := do
   if v.isNaN || v.isInf then
     throw s!"{ctx}: scalar {v} must be finite"
@@ -396,50 +365,6 @@ private def computeConcreteConvPads
     pure (#[pt, pl, pb, pr], (h + pt + pb - kh) / sh + 1, (w + pl + pr - kw) / sw + 1)
   | other =>
     throw s!"{ctx}: unsupported auto_pad '{other}'"
-
-private def resolveReshapeShapeIR (inDims : Array Nat) (raw : Array Int) (allowZero : Bool) (ctx : String) :
-    Except String (Array Nat) := do
-  if raw.isEmpty then
-    throw s!"{ctx}: empty Reshape target shape"
-  let total := inDims.foldl (· * ·) 1
-  let mut resolved : Array Nat := Array.replicate raw.size 0
-  let mut negIdx : Option Nat := none
-  let mut knownProd : Nat := 1
-  for i in [:raw.size] do
-    let d0 := raw[i]!
-    if d0 == -1 then
-      if negIdx.isSome then
-        throw s!"{ctx}: Reshape target {raw.toList} has multiple -1 dimensions"
-      negIdx := some i
-    else
-      let d ←
-        if d0 == 0 && !allowZero then
-          if h : i < inDims.size then pure inDims[i]
-          else throw s!"{ctx}: Reshape dim 0 at index {i} out of range for input rank {inDims.size}"
-        else if d0 <= 0 then
-          throw s!"{ctx}: Reshape target {raw.toList} has non-positive dim[{i}]={d0}"
-        else
-          pure d0.toNat
-      resolved := resolved.set! i d
-      let nextProd := knownProd * d
-      if nextProd > maxU64Nat then
-        throw s!"{ctx}: Reshape element count overflow"
-      knownProd := nextProd
-  if let some ni := negIdx then
-    if knownProd == 0 || total % knownProd != 0 then
-      throw s!"{ctx}: cannot infer -1 in Reshape target {raw.toList} for input size {total}"
-    resolved := resolved.set! ni (total / knownProd)
-  else if knownProd != total then
-    throw s!"{ctx}: Reshape target {resolved.toList} element count {knownProd} != input element count {total}"
-  if resolved.size == 4 then
-    if resolved[0]! != 1 then
-      throw s!"{ctx}: Reshape output batch dimension N must be 1, got {resolved[0]!}"
-  else if resolved.size == 2 then
-    if resolved[0]! != 1 then
-      throw s!"{ctx}: 2D Reshape output batch dimension N must be 1, got {resolved[0]!}"
-  else if resolved.size != 3 then
-    throw s!"{ctx}: Reshape target rank {resolved.size} not supported (expected 4D [1,C,H,W], 3D [H,M,K], or 2D [1,C])"
-  pure resolved
 
 private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   if !nd.name.isEmpty then nd.name
@@ -547,211 +472,29 @@ private def computePolyphaseAxisGeometry (dim gridDim : Nat) (minD maxD : Int) :
   let convDim := dim + pt + pb - pk + 1
   (pt, pb, pk, convDim)
 
-/-- Lower rectangular `(sH, sW)` depth-to-space (`sH >= 1, sW >= 1, sH * sW >= 2`, `mode ∈ {"DCR", "CRD"}`)
-    on 4D `[1, C, H, W]` into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`)
-    with 64B-aligned `<= 128` T-mode tiling. -/
-private def emitRectDepthToSpaceIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (c h w sH sW : Nat) (mode lbl ctx : String)
+/-- Instantiate a pure `Wave5CoreStep` sequence (from `Vane.Frontend.VerifiedOpWave5`) on
+    input SSA value `xVid0` with prefix `lbl`, preserving `{lbl}_...` naming bit-for-bit. -/
+private def emitWave5StepsIR
+    (xVid0 : ValueId) (steps : Array Wave5CoreStep) (lbl : String)
     (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
+    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
+  if steps.isEmpty then
+    return (xVid0, nodes0, tyOf0, nextId0)
   let mut nodes := nodes0
   let mut tyOf := tyOf0
-  let mut nextId := nextId0
-  let p := sH * sW
-  let cOut := c / p
-  let c1 := sH * cOut
-
-  -- Step 0: Reorder channels from DCR (by, bx, cOut) or CRD (cOut, by, bx)
-  -- into (bx, by, cOut) via sW*sH channel slices + concat(axis=1).
-  -- When mode == "DCR" and either sH == 1 or sW == 1, input is already in (bx, by, cOut) order!
-  let reordVid ←
-    if mode == "DCR" && (sH == 1 || sW == 1) then
-      pure xVid0
-    else
-      let mut chSlices : Array ValueId := Array.mkEmpty p
-      let slChTy : TensorType := { shape := #[1, cOut, h, w], dtype := xTy0.dtype }
-      for bx in [:sW] do
-        for byIdx in [:sH] do
-          let sv := nextId; nextId := nextId + 1
-          let (beg, en, st) :=
-            if mode == "DCR" then
-              let c0 := (byIdx * sW + bx) * cOut
-              (#[0, c0, 0, 0], #[1, c0 + cOut, h, w], #[1, 1, 1, 1])
-            else
-              let c0 := byIdx * sW + bx
-              (#[0, c0, 0, 0], #[1, c, h, w], #[1, p, 1, 1])
-          nodes := nodes.push {
-            name := s!"{lbl}_ch_{bx}_{byIdx}"
-            op := .core (.slice beg en st)
-            inputs := #[xVid0]
-            outputs := #[(sv, slChTy)]
-          }
-          tyOf := tyOf.push (sv, slChTy)
-          chSlices := chSlices.push sv
-      let rv := nextId; nextId := nextId + 1
-      let reordTy : TensorType := { shape := #[1, c, h, w], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := s!"{lbl}_reord"
-        op := .core (.concat 1)
-        inputs := chSlices
-        outputs := #[(rv, reordTy)]
-      }
-      tyOf := tyOf.push (rv, reordTy)
-      pure rv
-
-  -- Phase 1: W-interleave [1, sW*c1, H, W] (bx, by, cOut, y, x) -> [1, c1, H, W*sW] (by, cOut, y, x, bx).
-  let emitD2SWBlock := fun (inV : ValueId) (bh bw : Nat) (tag finalNm : String)
-      (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
-    let t1 := nid; let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3; let t5 := nid + 4
-    let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
-    let ty2 : TensorType := { shape := #[1, sW, c1 * bw, bh], dtype := xTy0.dtype }
-    let ty3 : TensorType := { shape := #[1, c1 * bw, sW, bh], dtype := xTy0.dtype }
-    let ty4 : TensorType := { shape := #[1, c1, bw * sW, bh], dtype := xTy0.dtype }
-    let ty5 : TensorType := { shape := #[1, c1, bh, bw * sW], dtype := xTy0.dtype }
-    let nds' := nds
-      |>.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
-      |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
-      |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[t2], outputs := #[(t3, ty3)] }
-      |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
-      |>.push { name := finalNm, op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
-    let tm' := tm.push (t1, ty1) |>.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4) |>.push (t5, ty5)
-    (t5, nds', tm', nid + 5)
-
-  let wOut := w * sW
-  let hOut := h * sH
-  let midVid ←
-    if sW == 1 then
-      pure reordVid
-    else if h <= 128 && wOut <= 128 && c1 * w <= 16384 then
-      let needsCopyGuard := sH == 1 && wOut > h
-      let finalW := if sH == 1 && !needsCopyGuard then lbl else s!"{lbl}_w_tr3"
-      let (vW, nds', tm', nid') := emitD2SWBlock reordVid h w s!"{lbl}_w" finalW nodes tyOf nextId
-      nodes := nds'; tyOf := tm'; nextId := nid'
-      if needsCopyGuard then
-        let cv := nextId; nextId := nextId + 1
-        let cTy : TensorType := { shape := #[1, c1, h, wOut], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.lut .copy)
-          inputs := #[vW]
-          outputs := #[(cv, cTy)]
-        }
-        tyOf := tyOf.push (cv, cTy)
-        pure cv
-      else
-        pure vW
-    else
-      let hStep := min h 128
-      let rawMaxW := min (128 / sW) (16384 / c1)
-      let wStep := if wOut <= 128 && c1 * w <= 16384 then w else (rawMaxW / 32) * 32
-      if wStep == 0 || wStep * sW > 128 || c1 * wStep > 16384 || (w > wStep && wStep % 32 != 0) then
-        throw s!"{ctx}: DepthToSpace stride=({sH},{sW}) on [1,{c},{h},{w}] cannot be tiled into 64B-aligned <=128 chunks"
-      let nH := ceilDiv h hStep
-      let nW := ceilDiv w wStep
-      let mut hBandVids : Array ValueId := Array.mkEmpty nH
-      for hi in [:nH] do
-        let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
-        let mut wBandVids : Array ValueId := Array.mkEmpty nW
-        for wi in [:nW] do
-          let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
-          let slV := nextId; nextId := nextId + 1
-          let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
-          nodes := nodes.push {
-            name := s!"{lbl}_sl_{hi}_{wi}"
-            op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1])
-            inputs := #[reordVid]
-            outputs := #[(slV, slTy)]
-          }
-          tyOf := tyOf.push (slV, slTy)
-          let (vB, nds', tm', nid') := emitD2SWBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" s!"{lbl}_w_{hi}_{wi}_tr3" nodes tyOf nextId
-          nodes := nds'; tyOf := tm'; nextId := nid'
-          wBandVids := wBandVids.push vB
-        let rowBandV ←
-          if wBandVids.size == 1 then pure wBandVids[0]!
-          else
-            let rv := nextId; nextId := nextId + 1
-            let rTy : TensorType := { shape := #[1, c1, bh, wOut], dtype := xTy0.dtype }
-            nodes := nodes.push {
-              name := s!"{lbl}_wcat_{hi}"
-              op := .core (.concat 3)
-              inputs := wBandVids
-              outputs := #[(rv, rTy)]
-            }
-            tyOf := tyOf.push (rv, rTy)
-            pure rv
-        hBandVids := hBandVids.push rowBandV
-      if hBandVids.size == 1 then pure hBandVids[0]!
-      else
-        let fv := nextId; nextId := nextId + 1
-        let fTy : TensorType := { shape := #[1, c1, h, wOut], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := if sH == 1 then lbl else s!"{lbl}_hcat"
-          op := .core (.concat 2)
-          inputs := hBandVids
-          outputs := #[(fv, fTy)]
-        }
-        tyOf := tyOf.push (fv, fTy)
-        pure fv
-
-  -- Phase 2: H-interleave [1, sH*cOut, H, W*sW] (by, cOut, y, x_out) -> [1, cOut, H*sH, W*sW].
-  let emitD2SHBlock := fun (inV : ValueId) (bh : Nat) (tag finalNm : String)
-      (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
-    let u1 := nid; let u2 := nid + 1; let u3 := nid + 2
-    let ty1 : TensorType := { shape := #[1, sH, cOut * bh, wOut], dtype := xTy0.dtype }
-    let ty2 : TensorType := { shape := #[1, cOut * bh, sH, wOut], dtype := xTy0.dtype }
-    let ty3 : TensorType := { shape := #[1, cOut, bh * sH, wOut], dtype := xTy0.dtype }
-    let nds' := nds
-      |>.push { name := s!"{tag}_hrs1", op := .core (.reshape ty1.shape), inputs := #[inV], outputs := #[(u1, ty1)] }
-      |>.push { name := s!"{tag}_htr", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[u1], outputs := #[(u2, ty2)] }
-      |>.push { name := finalNm, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
-    let tm' := tm.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
-    (u3, nds', tm', nid + 3)
-
-  let outVid ←
-    if sH == 1 then
-      pure midVid
-    else if cOut * h <= 16384 then
-      let (ov, nds', tm', nid') := emitD2SHBlock midVid h lbl lbl nodes tyOf nextId
-      nodes := nds'; tyOf := tm'; nextId := nid'
-      pure ov
-    else
-      let hStep2 := max 1 (16384 / cOut)
-      let nH2 := ceilDiv h hStep2
-      let mut hOutBands : Array ValueId := Array.mkEmpty nH2
-      for hi in [:nH2] do
-        let y0 := hi * hStep2; let y1 := min h (y0 + hStep2); let bh := y1 - y0
-        let slV := nextId; nextId := nextId + 1
-        let slTy : TensorType := { shape := #[1, c1, bh, wOut], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{lbl}_hsl_{hi}"
-          op := .core (.slice #[0, 0, y0, 0] #[1, c1, y1, wOut] #[1, 1, 1, 1])
-          inputs := #[midVid]
-          outputs := #[(slV, slTy)]
-        }
-        tyOf := tyOf.push (slV, slTy)
-        let (ovB, nds', tm', nid') := emitD2SHBlock slV bh s!"{lbl}_h_{hi}" s!"{lbl}_h_{hi}_out" nodes tyOf nextId
-        nodes := nds'; tyOf := tm'; nextId := nid'
-        hOutBands := hOutBands.push ovB
-      let fv := nextId; nextId := nextId + 1
-      let fTy : TensorType := { shape := #[1, cOut, hOut, wOut], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := lbl
-        op := .core (.concat 2)
-        inputs := hOutBands
-        outputs := #[(fv, fTy)]
-      }
-      tyOf := tyOf.push (fv, fTy)
-      pure fv
-  pure (outVid, nodes, tyOf, nextId)
-
-/-- Lower ONNX `DepthToSpace` (`blocksize = b >= 2`, `mode ∈ {"DCR", "CRD"}`) on 4D `[1, C, H, W]`
-    into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
-    `<= 128` T-mode tiling. -/
-private def emitDepthToSpaceIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (c h w b : Nat) (mode lbl ctx : String)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) :=
-  emitRectDepthToSpaceIR xVid0 xTy0 c h w b b mode lbl ctx nodes0 tyOf0 nextId0
+  let baseId := nextId0
+  for k in [:steps.size] do
+    let step := steps[k]!
+    let stepVid := baseId + k
+    let stepInps := step.inputRefs.map fun r => if r == 0 then xVid0 else baseId + (r - 1)
+    nodes := nodes.push {
+      name := step.nodeName lbl
+      op := .core step.op
+      inputs := stepInps
+      outputs := #[(stepVid, step.outTy)]
+    }
+    tyOf := tyOf.push (stepVid, step.outTy)
+  return (baseId + steps.size - 1, nodes, tyOf, baseId + steps.size)
 
 /-- Lower ONNX `ConvTranspose` on 4D `[1, Cin, H, W]` with constant weight `[Cin, Cout/G, kH, kW]`
     and optional constant bias `[Cout]` into verified `CoreOp.conv` + rectangular `DepthToSpace`
@@ -968,10 +711,12 @@ private def emitConvTransposeIR
           pure (pv, pTy)
         else
           pure (convOutVid, convOutTy)
-      let d2sMode := if useCrd then "CRD" else "DCR"
+      let d2sMode := if useCrd then DepthToSpaceMode.crd else DepthToSpaceMode.dcr
       let d2sLbl := if needsFinalCrop then s!"{lbl}_d2s" else lbl
-      let (d2sVid, nds', tm', nid') ← emitRectDepthToSpaceIR shufInVid shufInTy
-        coutPoly hGrid wGrid sh sw d2sMode d2sLbl ctx nodes tyOf nextId
+      let d2sSteps ← match lowerRectDepthToSpaceSteps shufInTy.dtype coutPoly hGrid wGrid sh sw d2sMode with
+        | .ok sts => pure sts
+        | .error e => throw s!"{ctx}: {e}"
+      let (d2sVid, nds', tm', nid') := emitWave5StepsIR shufInVid d2sSteps d2sLbl nodes tyOf nextId
       nodes := nds'; tyOf := tm'; nextId := nid'
       if needsFinalCrop then
         let cv := nextId; nextId := nextId + 1
@@ -1000,817 +745,6 @@ private def emitConvTransposeIR
     else
       pure convOutVid
   pure (finalVid, nodes, tyOf, nextId, sfUsed, sfCounted)
-
-/-- Lower ONNX `SpaceToDepth` (`blocksize = b >= 2`) on 4D `[1, C, H, W]`
-    into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
-    `<= 128` T-mode tiling. -/
-private def emitSpaceToDepthIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (c h w b : Nat) (lbl : String)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
-  let mut nodes := nodes0
-  let mut tyOf := tyOf0
-  let mut nextId := nextId0
-  let hOut := h / b
-  let wOut := w / b
-  let cMid := b * c
-  let cOut := b * b * c
-
-  -- Phase 1: W-unshuffle [1, C, H, W'*b] (c, y_full, x, bx) -> [1, b*C, H, W'] (bx, c, y_full, x).
-  let emitS2DWBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
-      (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
-    let bwOut := bw / b
-    let t1 := nid
-    let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
-    let nds1 := nds.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
-    let tm1 := tm.push (t1, ty1)
-    let (tMid, nds2, tm2, nid2) :=
-      if c * bwOut <= 16384 then
-        let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3
-        let ty2 : TensorType := { shape := #[1, c * bwOut, b, bh], dtype := xTy0.dtype }
-        let ty3 : TensorType := { shape := #[1, b, c * bwOut, bh], dtype := xTy0.dtype }
-        let ty4 : TensorType := { shape := #[1, cMid, bwOut, bh], dtype := xTy0.dtype }
-        let nds' := nds1
-          |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
-          |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[t2], outputs := #[(t3, ty3)] }
-          |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
-        let tm' := tm1.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4)
-        (t4, nds', tm', nid + 4)
-      else Id.run do
-        let mut ndsC := nds1; let mut tmC := tm1; let mut nidC := nid + 1
-        let mut bxSlices : Array ValueId := Array.mkEmpty b
-        let slTy : TensorType := { shape := #[1, c, bwOut, bh], dtype := xTy0.dtype }
-        for bx in [:b] do
-          let sv := nidC; nidC := nidC + 1
-          ndsC := ndsC.push {
-            name := s!"{tag}_slx_{bx}"
-            op := .core (.slice #[0, 0, bx, 0] #[1, c, bw, bh] #[1, 1, b, 1])
-            inputs := #[t1]
-            outputs := #[(sv, slTy)]
-          }
-          tmC := tmC.push (sv, slTy)
-          bxSlices := bxSlices.push sv
-        let cv := nidC; nidC := nidC + 1
-        let cTy : TensorType := { shape := #[1, cMid, bwOut, bh], dtype := xTy0.dtype }
-        ndsC := ndsC.push {
-          name := s!"{tag}_catx"
-          op := .core (.concat 1)
-          inputs := bxSlices
-          outputs := #[(cv, cTy)]
-        }
-        tmC := tmC.push (cv, cTy)
-        return (cv, ndsC, tmC, nidC)
-    let tOut := nid2
-    let tyOut : TensorType := { shape := #[1, cMid, bh, bwOut], dtype := xTy0.dtype }
-    let nds3 := nds2.push { name := s!"{tag}_tr3", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[tMid], outputs := #[(tOut, tyOut)] }
-    let tm3 := tm2.push (tOut, tyOut)
-    (tOut, nds3, tm3, nid2 + 1)
-
-  let mut midVid : ValueId := xVid0
-  if h <= 128 && wOut <= 128 then
-    let (vW, nds', tm', nid') := emitS2DWBlock xVid0 h w s!"{lbl}_w" nodes tyOf nextId
-    nodes := nds'; tyOf := tm'; nextId := nid'; midVid := vW
-  else
-    let hStep := min h 128
-    let wStep := if wOut <= 128 then w else 128 * b
-    let nH := ceilDiv h hStep
-    let nW := ceilDiv w wStep
-    let mut hBandVids : Array ValueId := Array.mkEmpty nH
-    for hi in [:nH] do
-      let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
-      let mut wBandVids : Array ValueId := Array.mkEmpty nW
-      for wi in [:nW] do
-        let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
-        let slV := nextId; nextId := nextId + 1
-        let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{lbl}_sl_{hi}_{wi}"
-          op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1])
-          inputs := #[xVid0]
-          outputs := #[(slV, slTy)]
-        }
-        tyOf := tyOf.push (slV, slTy)
-        let (vB, nds', tm', nid') := emitS2DWBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
-        nodes := nds'; tyOf := tm'; nextId := nid'
-        wBandVids := wBandVids.push vB
-      let mut rowBandV : ValueId := wBandVids[0]!
-      if wBandVids.size > 1 then
-        let rv := nextId; nextId := nextId + 1
-        let rTy : TensorType := { shape := #[1, cMid, bh, wOut], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{lbl}_wcat_{hi}"
-          op := .core (.concat 3)
-          inputs := wBandVids
-          outputs := #[(rv, rTy)]
-        }
-        tyOf := tyOf.push (rv, rTy)
-        rowBandV := rv
-      hBandVids := hBandVids.push rowBandV
-    if hBandVids.size == 1 then
-      midVid := hBandVids[0]!
-    else
-      let fv := nextId; nextId := nextId + 1
-      let fTy : TensorType := { shape := #[1, cMid, h, wOut], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := s!"{lbl}_hcat"
-        op := .core (.concat 2)
-        inputs := hBandVids
-        outputs := #[(fv, fTy)]
-      }
-      tyOf := tyOf.push (fv, fTy)
-      midVid := fv
-
-  -- Phase 2: H-unshuffle [1, b*C, H'*b, W'] (bx, c, y, by, x) -> [1, b*b*C, H', W'] (by, bx, c, y, x).
-  let mut outVid : ValueId := midVid
-  if cMid * hOut <= 16384 then
-    let u1 := nextId; let u2 := nextId + 1; let u3 := nextId + 2; nextId := nextId + 3
-    let ty1 : TensorType := { shape := #[1, cMid * hOut, b, wOut], dtype := xTy0.dtype }
-    let ty2 : TensorType := { shape := #[1, b, cMid * hOut, wOut], dtype := xTy0.dtype }
-    let ty3 : TensorType := { shape := #[1, cOut, hOut, wOut], dtype := xTy0.dtype }
-    nodes := nodes
-      |>.push { name := s!"{lbl}_hrs1", op := .core (.reshape ty1.shape), inputs := #[midVid], outputs := #[(u1, ty1)] }
-      |>.push { name := s!"{lbl}_htr", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[u1], outputs := #[(u2, ty2)] }
-      |>.push { name := lbl, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
-    tyOf := tyOf.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
-    outVid := u3
-  else
-    let mut bySlices : Array ValueId := Array.mkEmpty b
-    let slTy : TensorType := { shape := #[1, cMid, hOut, wOut], dtype := xTy0.dtype }
-    for byIdx in [:b] do
-      let sv := nextId; nextId := nextId + 1
-      nodes := nodes.push {
-        name := s!"{lbl}_sly_{byIdx}"
-        op := .core (.slice #[0, 0, byIdx, 0] #[1, cMid, h, wOut] #[1, 1, b, 1])
-        inputs := #[midVid]
-        outputs := #[(sv, slTy)]
-      }
-      tyOf := tyOf.push (sv, slTy)
-      bySlices := bySlices.push sv
-    let fv := nextId; nextId := nextId + 1
-    let fTy : TensorType := { shape := #[1, cOut, hOut, wOut], dtype := xTy0.dtype }
-    nodes := nodes.push {
-      name := lbl
-      op := .core (.concat 1)
-      inputs := bySlices
-      outputs := #[(fv, fTy)]
-    }
-    tyOf := tyOf.push (fv, fTy)
-    outVid := fv
-  return (outVid, nodes, tyOf, nextId)
-
-/-- Pad a 4D `[1, C, D, W]` tensor along axis 2 (`D -> pBefore + D + pAfter`) using pure
-    verified `CoreOp` primitives (`slice`, `concat 2`, and `elemUnary (.linearAct 0 v)` for
-    `"constant"` mode). Caller must pre-validate `mode ∈ {"constant", "edge", "reflect"}` and
-    `reflect` bounds (`pBefore < D && pAfter < D`). -/
-private def emitAxis2PadIR
-    (inVid : ValueId) (dtype : DType) (c d w pBefore pAfter : Nat)
-    (mode : String) (constValBits : UInt16) (lbl : String)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
-  if pBefore == 0 && pAfter == 0 then
-    return (inVid, nodes0, tyOf0, nextId0)
-  let mut nodes := nodes0
-  let mut tyOf := tyOf0
-  let mut nextId := nextId0
-  let dOut := pBefore + d + pAfter
-  let rowTy : TensorType := { shape := #[1, c, 1, w], dtype := dtype }
-  let mut catInps : Array ValueId := Array.mkEmpty (pBefore + 1 + pAfter)
-  if mode == "constant" then
-    let mut baseRowVid := inVid
-    if d > 1 then
-      let rv := nextId; nextId := nextId + 1
-      nodes := nodes.push {
-        name := s!"{lbl}_r0"
-        op := .core (.slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1])
-        inputs := #[inVid]
-        outputs := #[(rv, rowTy)]
-      }
-      tyOf := tyOf.push (rv, rowTy)
-      baseRowVid := rv
-    let cRowVid := nextId; nextId := nextId + 1
-    nodes := nodes.push {
-      name := s!"{lbl}_cfill"
-      op := .core (.elemUnary (.linearAct f16PosZero constValBits))
-      inputs := #[baseRowVid]
-      outputs := #[(cRowVid, rowTy)]
-    }
-    tyOf := tyOf.push (cRowVid, rowTy)
-    for _ in [:pBefore] do
-      catInps := catInps.push cRowVid
-    catInps := catInps.push inVid
-    for _ in [:pAfter] do
-      catInps := catInps.push cRowVid
-  else if mode == "edge" then
-    if pBefore > 0 then
-      let mut topVid := inVid
-      if d > 1 then
-        let tv := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := s!"{lbl}_top"
-          op := .core (.slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1])
-          inputs := #[inVid]
-          outputs := #[(tv, rowTy)]
-        }
-        tyOf := tyOf.push (tv, rowTy)
-        topVid := tv
-      for _ in [:pBefore] do
-        catInps := catInps.push topVid
-    catInps := catInps.push inVid
-    if pAfter > 0 then
-      let mut botVid := inVid
-      if d > 1 then
-        let bv := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := s!"{lbl}_bot"
-          op := .core (.slice #[0, 0, d - 1, 0] #[1, c, d, w] #[1, 1, 1, 1])
-          inputs := #[inVid]
-          outputs := #[(bv, rowTy)]
-        }
-        tyOf := tyOf.push (bv, rowTy)
-        botVid := bv
-      for _ in [:pAfter] do
-        catInps := catInps.push botVid
-  else
-    -- mode == "reflect": excludes boundary pixel itself (pBefore < d, pAfter < d)
-    for i in [:pBefore] do
-      let ry := pBefore - i
-      let sv := nextId; nextId := nextId + 1
-      nodes := nodes.push {
-        name := s!"{lbl}_rfb_{i}"
-        op := .core (.slice #[0, 0, ry, 0] #[1, c, ry + 1, w] #[1, 1, 1, 1])
-        inputs := #[inVid]
-        outputs := #[(sv, rowTy)]
-      }
-      tyOf := tyOf.push (sv, rowTy)
-      catInps := catInps.push sv
-    catInps := catInps.push inVid
-    for i in [:pAfter] do
-      let ry := d - 2 - i
-      let sv := nextId; nextId := nextId + 1
-      nodes := nodes.push {
-        name := s!"{lbl}_rfa_{i}"
-        op := .core (.slice #[0, 0, ry, 0] #[1, c, ry + 1, w] #[1, 1, 1, 1])
-        inputs := #[inVid]
-        outputs := #[(sv, rowTy)]
-      }
-      tyOf := tyOf.push (sv, rowTy)
-      catInps := catInps.push sv
-  let outVid := nextId; nextId := nextId + 1
-  let outTy : TensorType := { shape := #[1, c, dOut, w], dtype := dtype }
-  nodes := nodes.push {
-    name := lbl
-    op := .core (.concat 2)
-    inputs := catInps
-    outputs := #[(outVid, outTy)]
-  }
-  tyOf := tyOf.push (outVid, outTy)
-  return (outVid, nodes, tyOf, nextId)
-
-/-- Lower 2D spatial `Pad` (`[pT, pL, pB, pR]`, `mode ∈ {"constant", "edge", "reflect"}`)
-    on 4D `[1, C, H, W]` into pure verified `CoreOp` ops (`slice`, `concat`, `transpose`,
-    `elemUnary .linearAct`, and optional `lut .copy` output guard when an unchunked final
-    T-mode transpose requires oversized scratch). Works for arbitrary non-32-aligned pads
-    and scales to `512×512`+ via `<= 128` tiled H↔W transposes. -/
-private def emitSpatialPadIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (pT pL pB pR : Nat)
-    (mode : String) (constValBits : UInt16) (lbl : String) (needOutCopyGuard : Bool)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
-  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
-  let h1 := pT + h + pB
-  let w1 := pL + w + pR
-  let (hVid, nds1, tm1, nid1) := emitAxis2PadIR xVid0 xTy0.dtype c h w pT pB mode constValBits
-    (if pL == 0 && pR == 0 then lbl else s!"{lbl}_h") nodes0 tyOf0 nextId0
-  if pL == 0 && pR == 0 then
-    return (hVid, nds1, tm1, nid1)
-  let mut nodes := nds1
-  let mut tyOf := tm1
-  let mut nextId := nid1
-  let hStep := min h1 128
-  let nH := ceilDiv h1 hStep
-  let mut hBandVids : Array ValueId := Array.mkEmpty nH
-  for hi in [:nH] do
-    let y0 := hi * hStep; let y1 := min h1 (y0 + hStep); let bh := y1 - y0
-    let tag := if nH == 1 then s!"{lbl}_w" else s!"{lbl}_hb{hi}"
-    let mut bandInV := hVid
-    if nH > 1 then
-      let sv := nextId; nextId := nextId + 1
-      let slTy : TensorType := { shape := #[1, c, bh, w], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := s!"{tag}_hsl"
-        op := .core (.slice #[0, 0, y0, 0] #[1, c, y1, w] #[1, 1, 1, 1])
-        inputs := #[hVid]
-        outputs := #[(sv, slTy)]
-      }
-      tyOf := tyOf.push (sv, slTy)
-      bandInV := sv
-    -- Forward H <-> W transpose: `[1, C, bh, W]` -> `[1, C, W, bh]`
-    let mut trInV : ValueId := bandInV
-    if w <= 128 then
-      let tv := nextId; nextId := nextId + 1
-      let tTy : TensorType := { shape := #[1, c, w, bh], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := s!"{tag}_tr1"
-        op := .core (.transpose #[0, 1, 3, 2])
-        inputs := #[bandInV]
-        outputs := #[(tv, tTy)]
-      }
-      tyOf := tyOf.push (tv, tTy)
-      trInV := tv
-    else
-      let nWIn := ceilDiv w 128
-      let mut inChunks : Array ValueId := Array.mkEmpty nWIn
-      for wi in [:nWIn] do
-        let x0 := wi * 128; let x1 := min w (x0 + 128); let bw := x1 - x0
-        let sv := nextId; nextId := nextId + 1
-        let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{tag}_wsl_{wi}"
-          op := .core (.slice #[0, 0, 0, x0] #[1, c, bh, x1] #[1, 1, 1, 1])
-          inputs := #[bandInV]
-          outputs := #[(sv, slTy)]
-        }
-        tyOf := tyOf.push (sv, slTy)
-        let tv := nextId; nextId := nextId + 1
-        let tTy : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{tag}_tr1_{wi}"
-          op := .core (.transpose #[0, 1, 3, 2])
-          inputs := #[sv]
-          outputs := #[(tv, tTy)]
-        }
-        tyOf := tyOf.push (tv, tTy)
-        inChunks := inChunks.push tv
-      let cv := nextId; nextId := nextId + 1
-      let cTy : TensorType := { shape := #[1, c, w, bh], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := s!"{tag}_in_cat"
-        op := .core (.concat 2)
-        inputs := inChunks
-        outputs := #[(cv, cTy)]
-      }
-      tyOf := tyOf.push (cv, cTy)
-      trInV := cv
-    -- 1D pad along axis 2 (which holds W): `[1, C, W, bh]` -> `[1, C, W', bh]`
-    let (padTrV, nds2, tm2, nid2) := emitAxis2PadIR trInV xTy0.dtype c w bh pL pR mode constValBits
-      s!"{tag}_pad" nodes tyOf nextId
-    nodes := nds2; tyOf := tm2; nextId := nid2
-    -- Inverse H <-> W transpose: `[1, C, W', bh]` -> `[1, C, bh, W']`
-    let mut bandOutV : ValueId := padTrV
-    if w1 <= 128 then
-      let needsGuard := needOutCopyGuard && nH == 1 &&
-        match planTranspose { n := 1, c := c, h := w1, w := bh } #[0, 1, 3, 2] with
-        | .ok _ => false
-        | .error _ => true
-      let tv := nextId; nextId := nextId + 1
-      let tTy : TensorType := { shape := #[1, c, bh, w1], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := if nH == 1 && !needsGuard then lbl else s!"{tag}_tr2"
-        op := .core (.transpose #[0, 1, 3, 2])
-        inputs := #[padTrV]
-        outputs := #[(tv, tTy)]
-      }
-      tyOf := tyOf.push (tv, tTy)
-      if needsGuard then
-        let cv := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.lut .copy)
-          inputs := #[tv]
-          outputs := #[(cv, tTy)]
-        }
-        tyOf := tyOf.push (cv, tTy)
-        bandOutV := cv
-      else
-        bandOutV := tv
-    else
-      let nWOut := ceilDiv w1 128
-      let mut outChunks : Array ValueId := Array.mkEmpty nWOut
-      for wi in [:nWOut] do
-        let x0 := wi * 128; let x1 := min w1 (x0 + 128); let bwOut := x1 - x0
-        let sv := nextId; nextId := nextId + 1
-        let slTy : TensorType := { shape := #[1, c, bwOut, bh], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{tag}_osl_{wi}"
-          op := .core (.slice #[0, 0, x0, 0] #[1, c, x1, bh] #[1, 1, 1, 1])
-          inputs := #[padTrV]
-          outputs := #[(sv, slTy)]
-        }
-        tyOf := tyOf.push (sv, slTy)
-        let tv := nextId; nextId := nextId + 1
-        let tTy : TensorType := { shape := #[1, c, bh, bwOut], dtype := xTy0.dtype }
-        nodes := nodes.push {
-          name := s!"{tag}_tr2_{wi}"
-          op := .core (.transpose #[0, 1, 3, 2])
-          inputs := #[sv]
-          outputs := #[(tv, tTy)]
-        }
-        tyOf := tyOf.push (tv, tTy)
-        outChunks := outChunks.push tv
-      let cv := nextId; nextId := nextId + 1
-      let cTy : TensorType := { shape := #[1, c, bh, w1], dtype := xTy0.dtype }
-      nodes := nodes.push {
-        name := if nH == 1 then lbl else s!"{tag}_wcat"
-        op := .core (.concat 3)
-        inputs := outChunks
-        outputs := #[(cv, cTy)]
-      }
-      tyOf := tyOf.push (cv, cTy)
-      bandOutV := cv
-    hBandVids := hBandVids.push bandOutV
-  if hBandVids.size == 1 then
-    return (hBandVids[0]!, nodes, tyOf, nextId)
-  else
-    let fv := nextId; nextId := nextId + 1
-    let fTy : TensorType := { shape := #[1, c, h1, w1], dtype := xTy0.dtype }
-    nodes := nodes.push {
-      name := lbl
-      op := .core (.concat 2)
-      inputs := hBandVids
-      outputs := #[(fv, fTy)]
-    }
-    tyOf := tyOf.push (fv, fTy)
-    return (fv, nodes, tyOf, nextId)
-
-/-- Lower ONNX bilinear 2× `Resize`/`Upsample` (`mode = "linear"`, `(sh, sw) ∈ {(2,2), (2,1), (1,2)}`,
-    `coordMode ∈ {"half_pixel", "pytorch_half_pixel", "asymmetric"}`) on 4D `[1, C, H, W]`
-    into edge `Pad` + native depthwise `valid` `CoreOp.conv`s with exact dyadic FP16 weights
-    + `concat(axis=1)` + `emitRectDepthToSpaceIR(mode="DCR")`. -/
-private def emitBilinearResize2xIR
-    (xVid0 : ValueId) (xTy0 : TensorType) (c h w sh sw : Nat) (coordMode lbl ctx : String)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
-  let isAsym := coordMode == "asymmetric"
-  let pT := if !isAsym && sh == 2 then 1 else 0
-  let pB := if sh == 2 then 1 else 0
-  let pL := if !isAsym && sw == 2 then 1 else 0
-  let pR := if sw == 2 then 1 else 0
-  let kh := if sh == 1 then 1 else if isAsym then 2 else 3
-  let kw := if sw == 1 then 1 else if isAsym then 2 else 3
-  let wyArr : Array (Array Float) :=
-    if sh == 1 then #[#[1.0]]
-    else if isAsym then #[#[1.0, 0.0], #[0.5, 0.5]]
-    else #[#[0.25, 0.75, 0.0], #[0.0, 0.75, 0.25]]
-  let wxArr : Array (Array Float) :=
-    if sw == 1 then #[#[1.0]]
-    else if isAsym then #[#[1.0, 0.0], #[0.5, 0.5]]
-    else #[#[0.25, 0.75, 0.0], #[0.0, 0.75, 0.25]]
-
-  let (padVid, nds1, tm1, nid1) := emitSpatialPadIR xVid0 xTy0 pT pL pB pR "edge" f16PosZero
-    s!"{lbl}_pad" false nodes0 tyOf0 nextId0
-  let mut nodes := nds1
-  let mut tyOf := tm1
-  let mut nextId := nid1
-  let groups := if c > 1 then c else 1
-  let phaseTy : TensorType := { shape := #[1, c, h, w], dtype := xTy0.dtype }
-  let wTy : TensorType := { shape := #[c, 1, kh, kw], dtype := .f32 }
-  let mut phaseVids : Array ValueId := Array.mkEmpty (sh * sw)
-
-  for byIdx in [:sh] do
-    let wy := wyArr[byIdx]!
-    for bxIdx in [:sw] do
-      if isAsym && byIdx == 0 && bxIdx == 0 then
-        phaseVids := phaseVids.push xVid0
-      else
-        let wx := wxArr[bxIdx]!
-        let wVals : Array Float := Id.run do
-          let mut arr := Array.mkEmpty (c * kh * kw)
-          for _ in [:c] do
-            for ky in [:kh] do
-              let vy := wy[ky]!
-              for kx in [:kw] do
-                arr := arr.push (vy * wx[kx]!)
-          return arr
-        let wVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := s!"{lbl}_w_{byIdx}_{bxIdx}"
-          op := .core (.const (.f32 wVals))
-          inputs := #[]
-          outputs := #[(wVid, wTy)]
-        }
-        tyOf := tyOf.push (wVid, wTy)
-        let pVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := s!"{lbl}_p_{byIdx}_{bxIdx}"
-          op := .core (.conv kh kw 1 1 #[0, 0, 0, 0] groups false .none)
-          inputs := #[padVid, wVid]
-          outputs := #[(pVid, phaseTy)]
-        }
-        tyOf := tyOf.push (pVid, phaseTy)
-        phaseVids := phaseVids.push pVid
-
-  let cPoly := sh * sw * c
-  let catVid := nextId; nextId := nextId + 1
-  let catTy : TensorType := { shape := #[1, cPoly, h, w], dtype := xTy0.dtype }
-  nodes := nodes.push {
-    name := s!"{lbl}_pcat"
-    op := .core (.concat 1)
-    inputs := phaseVids
-    outputs := #[(catVid, catTy)]
-  }
-  tyOf := tyOf.push (catVid, catTy)
-  emitRectDepthToSpaceIR catVid catTy cPoly h w sh sw "DCR" lbl ctx nodes tyOf nextId
-
-/-- Decode and lower ONNX `Pad` (opset 10/11/18) into zero-pad alias elision or `emitSpatialPadIR`.
-    Returns `(some outVid, ...)` when nodes were emitted, or `(none, ...)` for zero-pad alias elision. -/
-private def decodePadNodeIR
-    (nd : OnnxNode) (inps : Array String) (lbl ctx : String)
-    (opts : LowerOptions) (consts : Array (String × RawConst))
-    (xVid0 : ValueId) (xTy0 : TensorType)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    Except String (Option ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
-  if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
-    throw s!"{ctx}: Pad requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
-  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
-  if c == 0 || h == 0 || w == 0 then
-    throw s!"{ctx}: Pad input dims [1,{c},{h},{w}] must all be > 0"
-  let mode := (← nd.attrStringChecked "mode" "constant").toLower
-  if mode != "constant" && mode != "edge" && mode != "reflect" then
-    throw s!"{ctx}: Pad unsupported mode '{mode}' (supported: 'constant', 'edge', 'reflect')"
-  let rawPads ←
-    if inps.size >= 2 && !inps[1]!.isEmpty then
-      let some pc := lookupAssoc consts inps[1]!
-        | throw s!"{ctx}: Pad pads '{inps[1]!}' must be a constant int64 tensor"
-      if pc.dims.size != 1 then
-        throw s!"{ctx}: Pad pads '{inps[1]!}' must be 1D, got shape {pc.dims.toList}"
-      pc.int64s
-    else if let some ps := nd.attrInts? "pads" then
-      pure ps
-    else
-      throw s!"{ctx}: Pad missing constant 'pads' input/attribute"
-  let pads8 ←
-    if inps.size >= 4 && !inps[3]!.isEmpty then
-      let some ac := lookupAssoc consts inps[3]!
-        | throw s!"{ctx}: Pad axes '{inps[3]!}' must be a constant int64 tensor"
-      if ac.dims.size != 1 then
-        throw s!"{ctx}: Pad axes '{inps[3]!}' must be 1D, got shape {ac.dims.toList}"
-      let rawAxes ← ac.int64s
-      if rawPads.size != 2 * rawAxes.size then
-        throw s!"{ctx}: Pad pads length {rawPads.size} != 2 * axes length ({2 * rawAxes.size})"
-      let mut seen := Array.replicate 4 false
-      let mut full := Array.replicate 8 (0 : Int)
-      for i in [:rawAxes.size] do
-        let a0 := rawAxes[i]!
-        let aInt := if a0 < 0 then a0 + 4 else a0
-        if aInt < 0 || aInt >= 4 then
-          throw s!"{ctx}: Pad axis {a0} out of range [-4, 3] for 4D input"
-        let ax := aInt.toNat
-        if seen[ax]! then
-          throw s!"{ctx}: Pad duplicate axis {ax}"
-        seen := seen.set! ax true
-        full := full.set! ax rawPads[i]!
-        full := full.set! (4 + ax) rawPads[rawAxes.size + i]!
-      pure full
-    else
-      if rawPads.size != 8 then
-        throw s!"{ctx}: Pad pads must have length 8 for 4D input, got {rawPads.size}"
-      pure rawPads
-  for p in pads8 do
-    if p < 0 then
-      throw s!"{ctx}: Pad negative pad {p} is not supported"
-  if pads8[0]! != 0 || pads8[4]! != 0 || pads8[1]! != 0 || pads8[5]! != 0 then
-    throw s!"{ctx}: Pad only supports spatial (H, W) padding (got N=[{pads8[0]!},{pads8[4]!}], C=[{pads8[1]!},{pads8[5]!}] )"
-  let pT := pads8[2]!.toNat; let pL := pads8[3]!.toNat
-  let pB := pads8[6]!.toNat; let pR := pads8[7]!.toNat
-  let constVal : Float ←
-    if inps.size >= 3 && !inps[2]!.isEmpty then
-      let some vc := lookupAssoc consts inps[2]!
-        | throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be a constant scalar"
-      if !(← vc.isScalar) then
-        throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be scalar, got shape {vc.dims.toList}"
-      let vs ← vc.float64s
-      if vs.size != 1 then
-        throw s!"{ctx}: Pad constant_value must have 1 element, got {vs.size}"
-      pure vs[0]!
-    else if let some a := nd.attr? "value" then
-      pure a.f
-    else
-      pure 0.0
-  let constValBits ←
-    if mode == "constant" then validateFiniteFp16ScalarLower constVal ctx
-    else pure f16PosZero
-  if mode == "reflect" then
-    if pT >= h || pB >= h || pL >= w || pR >= w then
-      throw s!"{ctx}: Pad reflect requires pad < dim (got pT={pT}, pB={pB} for H={h}; pL={pL}, pR={pR} for W={w})"
-  if h + pT + pB > 65535 || w + pL + pR > 65535 then
-    throw s!"{ctx}: Pad output spatial dims ({h + pT + pB}x{w + pL + pR}) exceed maximum 65535"
-  if pT == 0 && pB == 0 && pL == 0 && pR == 0 then
-    pure (none, nodes0, tyOf0, nextId0)
-  else
-    if !opts.allowViewOps then
-      throw s!"{ctx}: non-zero Pad [{pT},{pL},{pB},{pR}] requires --allow-view-ops=true"
-    let (outVid, nds', tm', nid') := emitSpatialPadIR xVid0 xTy0 pT pL pB pR mode constValBits
-      lbl true nodes0 tyOf0 nextId0
-    pure (some outVid, nds', tm', nid')
-
-/-- Decode and lower ONNX `Resize` / `Upsample` (`mode="nearest"` or `"linear"`).
-    Returns `(some outVid, ...)` when nodes were emitted, or `(none, ...)` for `1×1` alias elision. -/
-private def decodeResizeNodeIR
-    (nd : OnnxNode) (inps : Array String) (lbl ctx : String)
-    (opts : LowerOptions) (consts : Array (String × RawConst))
-    (xVid0 : ValueId) (xTy0 : TensorType)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    Except String (Option ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
-  if nd.opType == "Resize" then
-    if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
-      throw s!"{ctx}: Resize expects at most 4 inputs (X, roi, scales, sizes), got {inps.size}"
-  else
-    if inps.size > 2 && !(inps.extract 2 inps.size).all String.isEmpty then
-      throw s!"{ctx}: Upsample expects at most 2 inputs (X, scales), got {inps.size}"
-  if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
-    throw s!"{ctx}: {nd.opType} requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
-  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
-  if c == 0 || h == 0 || w == 0 then
-    throw s!"{ctx}: {nd.opType} input dims [1,{c},{h},{w}] must all be > 0"
-  let mode := (← nd.attrStringChecked "mode" "nearest").toLower
-  if mode != "nearest" && mode != "linear" then
-    throw s!"{ctx}: {nd.opType} mode '{mode}' is not supported (only mode='nearest' and mode='linear' are supported)"
-  let coordMode ←
-    if nd.opType == "Resize" then
-      if inps.size >= 2 && !inps[1]!.isEmpty then
-        throw s!"{ctx}: Resize non-empty roi input '{inps[1]!}' is not supported"
-      if let some axAttr := nd.attrInts? "axes" then
-        if !axAttr.isEmpty then
-          throw s!"{ctx}: Resize non-empty axes attribute {axAttr.toList} is not supported"
-      if nd.attrInt "exclude_outside" 0 != 0 then
-        throw s!"{ctx}: Resize exclude_outside != 0 is not supported"
-      if nd.attrInt "antialias" 0 != 0 then
-        throw s!"{ctx}: Resize antialias != 0 is not supported"
-      let policy := (← nd.attrStringChecked "keep_aspect_ratio_policy" "").toLower
-      if !policy.isEmpty && policy != "stretch" then
-        throw s!"{ctx}: Resize keep_aspect_ratio_policy '{policy}' is not supported (only 'stretch' is supported)"
-      let cm := (← nd.attrStringChecked "coordinate_transformation_mode" "half_pixel").toLower
-      if mode == "nearest" then
-        let nearMode := (← nd.attrStringChecked "nearest_mode" "round_prefer_floor").toLower
-        let exactFloorDup : Bool :=
-          ((cm == "half_pixel" || cm == "pytorch_half_pixel") &&
-            (nearMode == "round_prefer_floor" || nearMode == "round_prefer_ceil")) ||
-          (cm == "asymmetric" && nearMode == "floor")
-        if !exactFloorDup then
-          throw s!"{ctx}: Resize coordinate_transformation_mode='{cm}' with nearest_mode='{nearMode}' is not supported (only half_pixel/pytorch_half_pixel + round_prefer_floor/round_prefer_ceil or asymmetric + floor match exact integer pixel duplication)"
-      else
-        if cm != "half_pixel" && cm != "pytorch_half_pixel" && cm != "asymmetric" then
-          throw s!"{ctx}: Resize linear coordinate_transformation_mode='{cm}' is not supported (supported: 'half_pixel', 'pytorch_half_pixel', 'asymmetric')"
-      pure cm
-    else
-      pure "asymmetric"
-  let parseIntScale := fun (f : Float) (axLbl : String) => do
-    if f.isNaN || f.isInf || f < 1.0 || f > 65535.0 then
-      throw s!"{ctx}: {nd.opType} {axLbl} scale {f} must be an exact positive integer in [1, 65535]"
-    let n := f.toUInt64.toNat
-    if f != Float.ofNat n || n == 0 then
-      throw s!"{ctx}: {nd.opType} {axLbl} scale {f} must be an exact positive integer"
-    pure n
-  let (sh, sw) ←
-    if nd.opType == "Upsample" then
-      let scVals ←
-        if inps.size >= 2 && !inps[1]!.isEmpty then
-          let some cs := lookupAssoc consts inps[1]!
-            | throw s!"{ctx}: Upsample scales must be constant"
-          if cs.dims.size != 1 then
-            throw s!"{ctx}: Upsample scales '{inps[1]!}' must be 1D, got shape {cs.dims.toList}"
-          cs.float64s
-        else if let some fs := nd.attrFloats? "scales" then pure fs
-        else throw s!"{ctx}: Upsample missing scales"
-      if scVals.size != 4 then throw s!"{ctx}: Upsample scales length {scVals.size} != 4"
-      let sn ← parseIntScale scVals[0]! "N"
-      let sc ← parseIntScale scVals[1]! "C"
-      let sh1 ← parseIntScale scVals[2]! "H"
-      let sw1 ← parseIntScale scVals[3]! "W"
-      if sn != 1 || sc != 1 then throw s!"{ctx}: Upsample only supports spatial (H,W) scaling (got N={sn}, C={sc})"
-      pure (sh1, sw1)
-    else
-      let hasScales := inps.size >= 3 && !inps[2]!.isEmpty
-      let hasSizes := inps.size >= 4 && !inps[3]!.isEmpty
-      if hasScales && hasSizes then
-        throw s!"{ctx}: Resize cannot specify both 'scales' (input 2) and 'sizes' (input 3)"
-      if hasSizes then
-        let some szCs := lookupAssoc consts inps[3]!
-          | throw s!"{ctx}: Resize sizes '{inps[3]!}' must be a constant int64 tensor"
-        if szCs.dims.size != 1 then
-          throw s!"{ctx}: Resize sizes '{inps[3]!}' must be 1D, got shape {szCs.dims.toList}"
-        let szs ← szCs.int64s
-        if szs.size != 4 then throw s!"{ctx}: Resize sizes length {szs.size} != 4"
-        if szs[0]! != 1 || szs[1]! != (c : Int) || szs[2]! <= 0 || szs[3]! <= 0 then
-          throw s!"{ctx}: Resize sizes {szs.toList} incompatible with input [1,{c},{h},{w}]"
-        let oh := szs[2]!.toNat; let ow := szs[3]!.toNat
-        if oh % h != 0 || ow % w != 0 then
-          throw s!"{ctx}: Resize {mode} sizes ({oh}x{ow}) must be integer multiples of input ({h}x{w})"
-        pure (oh / h, ow / w)
-      else if hasScales then
-        let some scCs := lookupAssoc consts inps[2]!
-          | throw s!"{ctx}: Resize scales '{inps[2]!}' must be a constant float tensor"
-        if scCs.dims.size != 1 then
-          throw s!"{ctx}: Resize scales '{inps[2]!}' must be 1D, got shape {scCs.dims.toList}"
-        let scVals ← scCs.float64s
-        if scVals.size != 4 then throw s!"{ctx}: Resize scales length {scVals.size} != 4"
-        let sn ← parseIntScale scVals[0]! "N"
-        let sc ← parseIntScale scVals[1]! "C"
-        let sh1 ← parseIntScale scVals[2]! "H"
-        let sw1 ← parseIntScale scVals[3]! "W"
-        if sn != 1 || sc != 1 then throw s!"{ctx}: Resize only supports spatial (H,W) scaling (got N={sn}, C={sc})"
-        pure (sh1, sw1)
-      else
-        throw s!"{ctx}: Resize requires either constant 'scales' (input 2) or 'sizes' (input 3)"
-  if sh * h > 65535 || sw * w > 65535 then
-    throw s!"{ctx}: {nd.opType} output spatial dims ({sh * h}x{sw * w}) exceed maximum 65535"
-  if sh == 1 && sw == 1 then
-    pure (none, nodes0, tyOf0, nextId0)
-  else if mode == "linear" then
-    if !((sh == 2 && sw == 2) || (sh == 2 && sw == 1) || (sh == 1 && sw == 2)) then
-      throw s!"{ctx}: {nd.opType} mode='linear' only supports 2x spatial upsampling (scales (2,2), (2,1), or (1,2)), got ({sh},{sw})"
-    if !opts.allowViewOps then
-      throw s!"{ctx}: {nd.opType} mode='linear' with scales=({sh},{sw}) requires --allow-view-ops=true"
-    let (outVid, nds', tm', nid') ← emitBilinearResize2xIR xVid0 xTy0 c h w sh sw coordMode lbl ctx
-      nodes0 tyOf0 nextId0
-    pure (some outVid, nds', tm', nid')
-  else
-    if !opts.allowViewOps then
-      throw s!"{ctx}: {nd.opType} mode='nearest' with scales=({sh},{sw}) requires --allow-view-ops=true"
-    let mut nodes := nodes0
-    let mut tyOf := tyOf0
-    let mut nextId := nextId0
-    let emitWUpsampleBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
-        (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
-      let t1 := nid; let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3; let t5 := nid + 4
-      let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
-      let ty2 : TensorType := { shape := #[1, c * bw, 1, bh], dtype := xTy0.dtype }
-      let ty3 : TensorType := { shape := #[1, c * bw, sw, bh], dtype := xTy0.dtype }
-      let ty4 : TensorType := { shape := #[1, c, sw * bw, bh], dtype := xTy0.dtype }
-      let ty5 : TensorType := { shape := #[1, c, bh, sw * bw], dtype := xTy0.dtype }
-      let nds' := nds
-        |>.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
-        |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
-        |>.push { name := s!"{tag}_cat", op := .core (.concat 2), inputs := Array.replicate sw t2, outputs := #[(t3, ty3)] }
-        |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
-        |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
-      let tm' := tm.push (t1, ty1) |>.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4) |>.push (t5, ty5)
-      (t5, nds', tm', nid + 5)
-
-    let mut curVid := xVid0
-    let mut curW := w
-    if sw > 1 then
-      if h <= 128 && sw * w <= 128 then
-        let (vW, nds', tm', nid') := emitWUpsampleBlock curVid h w s!"{lbl}_w" nodes tyOf nextId
-        curVid := vW; nodes := nds'; tyOf := tm'; nextId := nid'; curW := sw * w
-      else
-        let hStep := min h 128
-        let rawMaxW := 128 / sw
-        let wStep := if sw * w <= 128 then w else (rawMaxW / 32) * 32
-        if wStep == 0 || sw * wStep > 128 || (w > wStep && wStep % 32 != 0) then
-          throw s!"{ctx}: Resize W scale {sw} with W={w} cannot be tiled into 64B-aligned <=128 chunks"
-        let nH := ceilDiv h hStep
-        let nW := ceilDiv w wStep
-        let mut hBandVids : Array ValueId := Array.mkEmpty nH
-        for hi in [:nH] do
-          let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
-          let mut wBandVids : Array ValueId := Array.mkEmpty nW
-          for wi in [:nW] do
-            let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
-            let slV := nextId; nextId := nextId + 1
-            let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
-            nodes := nodes.push {
-              name := s!"{lbl}_sl_{hi}_{wi}", op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1]),
-              inputs := #[curVid], outputs := #[(slV, slTy)]
-            }
-            tyOf := tyOf.push (slV, slTy)
-            let (vB, nds', tm', nid') := emitWUpsampleBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
-            nodes := nds'; tyOf := tm'; nextId := nid'
-            wBandVids := wBandVids.push vB
-          let rowBandV ←
-            if wBandVids.size == 1 then pure wBandVids[0]!
-            else
-              let rv := nextId; nextId := nextId + 1
-              let rTy : TensorType := { shape := #[1, c, bh, sw * w], dtype := xTy0.dtype }
-              nodes := nodes.push {
-                name := s!"{lbl}_wcat_{hi}", op := .core (.concat 3), inputs := wBandVids, outputs := #[(rv, rTy)]
-              }
-              tyOf := tyOf.push (rv, rTy)
-              pure rv
-          hBandVids := hBandVids.push rowBandV
-        curVid ←
-          if hBandVids.size == 1 then pure hBandVids[0]!
-          else
-            let fv := nextId; nextId := nextId + 1
-            let fTy : TensorType := { shape := #[1, c, h, sw * w], dtype := xTy0.dtype }
-            nodes := nodes.push {
-              name := s!"{lbl}_hcat", op := .core (.concat 2), inputs := hBandVids, outputs := #[(fv, fTy)]
-            }
-            tyOf := tyOf.push (fv, fTy)
-            pure fv
-        curW := sw * w
-    if sh > 1 then
-      let u1 := nextId; let u2 := nextId + 1; let u3 := nextId + 2; nextId := nextId + 3
-      let ty1 : TensorType := { shape := #[1, c * h, 1, curW], dtype := xTy0.dtype }
-      let ty2 : TensorType := { shape := #[1, c * h, sh, curW], dtype := xTy0.dtype }
-      let ty3 : TensorType := { shape := #[1, c, sh * h, curW], dtype := xTy0.dtype }
-      nodes := nodes
-        |>.push { name := s!"{lbl}_hrs1", op := .core (.reshape ty1.shape), inputs := #[curVid], outputs := #[(u1, ty1)] }
-        |>.push { name := s!"{lbl}_hdup", op := .core (.concat 2), inputs := Array.replicate sh u1, outputs := #[(u2, ty2)] }
-        |>.push { name := lbl, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
-      tyOf := tyOf.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
-      curVid := u3
-    pure (some curVid, nodes, tyOf, nextId)
 
 -- ============================================================================
 -- Phase D Helpers: Comparisons, Logical Ops, Where, ArgMax/ArgMin, Cast
@@ -3131,8 +2065,15 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
     let lbl := nodeNameOrOut nd idx
     let ctx := s!"node '{lbl}' ({nd.opType})"
 
-    if nd.opType == "Constant" then
-      let cs ← extractConstantNode nd
+    if isVerifiedConstantOp nd.opType then
+      let some (outName, payload) ← match extractVerifiedConstant? nd.opType nd.attributes nd.outputs nd.name with
+          | .ok r => pure r
+          | .error e => throw s!"{ctx}: {e}"
+        | throw s!"{ctx}: internal error: verified Constant returned none"
+      let cs : RawConst := match payload with
+        | .onnxTensor t dims => { name := outName, dims := dims, payload := .onnx t }
+        | .inlineF64 dims vals => { name := outName, dims := dims, payload := .inlineF64 vals }
+        | .inlineI64 dims vals => { name := outName, dims := dims, payload := .inlineI64 vals }
       match lookupAssoc consts cs.name with
       | some existing =>
         if existing.isFromSafeTensors then
@@ -4133,6 +3074,414 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf.push (stepVid, step.outTy)
           nextId := baseId + steps.size
           valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+      else if let some vcKind := parseViewCoreOp? nd.opType then
+        match vcKind with
+        | .reshape =>
+          if inps.size != 2 then throw s!"{ctx}: Reshape requires 2 inputs (data, shape)"
+          let some sc := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Reshape target shape '{inps[1]!}' must be a constant int64 tensor"
+          let rawTarget ← sc.int64s
+          let allowZero := nd.attrInt "allowzero" 0 != 0
+          match virt5D.find? fun e => e.1 == inps[0]! with
+          | some (_, base4DVid, base4DShape, shape5D, _, rep) =>
+            let gqaPlan ← match planGqa5DReshape base4DShape shape5D rep rawTarget allowZero with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let steps := lowerGqa5DReshapeSteps gqaPlan
+            if steps.isEmpty then
+              valOf := setAssoc valOf out0 base4DVid
+              elidedCount := elidedCount + 1
+            else
+              let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR base4DVid steps lbl nodes tyOf nextId
+              nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+              valOf := setAssoc valOf out0 outVid
+          | none =>
+            let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let outShape ← match planReshapeShape xTy.shape rawTarget allowZero with
+              | .ok s => pure s
+              | .error e => throw s!"{ctx}: {e}"
+            let outVid := nextId; nextId := nextId + 1
+            let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+            nodes := nodes.push {
+              name := lbl
+              op := .core (.reshape outShape)
+              inputs := #[xVid]
+              outputs := #[(outVid, outTy)]
+            }
+            tyOf := tyOf.push (outVid, outTy)
+            valOf := setAssoc valOf out0 outVid
+        | .flatten =>
+          if inps.size != 1 then throw s!"{ctx}: Flatten requires 1 input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let ax0 := nd.attrInt "axis" 1
+          let outShape ← match planFlattenShape xTy.shape ax0 with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.reshape outShape)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+        | .squeeze =>
+          if inps.size < 1 then throw s!"{ctx}: Squeeze missing data input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let rawAxes ← match nd.attrInts? "axes" with
+            | some ax => pure ax
+            | none =>
+              if inps.size >= 2 && !inps[1]!.isEmpty then
+                let some ac := lookupAssoc consts inps[1]!
+                  | throw s!"{ctx}: Squeeze axes '{inps[1]!}' must be a constant int64 tensor"
+                ac.int64s
+              else pure #[]
+          let outShape ← match planSqueezeShape xTy.shape rawAxes with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := xTy.dtype }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.reshape outShape)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+        | .unsqueeze =>
+          if inps.size < 1 then throw s!"{ctx}: Unsqueeze missing data input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let rawAxes ← match nd.attrInts? "axes" with
+            | some ax => pure ax
+            | none =>
+              if inps.size >= 2 && !inps[1]!.isEmpty then
+                let some ac := lookupAssoc consts inps[1]!
+                  | throw s!"{ctx}: Unsqueeze axes '{inps[1]!}' must be a constant int64 tensor"
+                ac.int64s
+              else
+                throw s!"{ctx}: Unsqueeze missing axes attribute/input"
+          let unsqPlan ← match planUnsqueezeShape xTy.shape rawAxes with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          match unsqPlan with
+          | .virt5DGqa outShape =>
+            virt5D := virt5D.push (out0, xVid, xTy.shape, outShape, 2, 1)
+            elidedCount := elidedCount + 1
+          | .reshape outShape =>
+            let outVid := nextId; nextId := nextId + 1
+            let outTy : TensorType := { shape := outShape, dtype := xTy.dtype }
+            nodes := nodes.push {
+              name := lbl
+              op := .core (.reshape outShape)
+              inputs := #[xVid]
+              outputs := #[(outVid, outTy)]
+            }
+            tyOf := tyOf.push (outVid, outTy)
+            valOf := setAssoc valOf out0 outVid
+        | .transpose =>
+          if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (perm, outShape) ← match planTransposeOp xTy.shape (nd.attrInts? "perm") with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.transpose perm)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+      else if let some ptKind := parsePartitionOp? nd.opType then
+        match ptKind with
+        | .concat =>
+          if inps.size < 2 then throw s!"{ctx}: Concat requires at least 2 inputs, got {inps.size}"
+          let mut cInps : Array ValueId := Array.mkEmpty inps.size
+          let mut cShapes : Array (Array Nat) := Array.mkEmpty inps.size
+          for nm in inps do
+            let (v, ty) ← lookupRuntime valOf tyOf nm ctx
+            cInps := cInps.push v
+            cShapes := cShapes.push ty.shape
+          let axAttr? := (nd.attr? "axis").map fun a => a.i
+          let (axis, outShape) ← match planConcatOp cShapes axAttr? with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.concat axis)
+            inputs := cInps
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+        | .split =>
+          if inps.size < 1 then throw s!"{ctx}: Split missing data input"
+          if nd.outputs.isEmpty then throw s!"{ctx}: Split requires at least 1 output"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let ax0 := nd.attrInt "axis" 0
+          let numOutAttr? := (nd.attr? "num_outputs").map fun a => a.i
+          let explicitSizes? : Option (Array Int) ←
+            if inps.size >= 2 && !inps[1]!.isEmpty then
+              let some sc := lookupAssoc consts inps[1]!
+                | throw s!"{ctx}: Split sizes input '{inps[1]!}' must be a constant int64 tensor"
+              some <$> sc.int64s
+            else
+              pure (nd.attrInts? "split")
+          let (axis, sizes, outShapes) ← match planSplitOp xTy.shape ax0 numOutAttr? explicitSizes? nd.outputs.size with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let mut spOuts : Array (ValueId × TensorType) := Array.mkEmpty sizes.size
+          for i in [:sizes.size] do
+            let oVid := nextId; nextId := nextId + 1
+            let oTy : TensorType := { shape := outShapes[i]!, dtype := .fp16 }
+            spOuts := spOuts.push (oVid, oTy)
+            tyOf := tyOf.push (oVid, oTy)
+            if !nd.outputs[i]!.isEmpty then
+              valOf := setAssoc valOf nd.outputs[i]! oVid
+          nodes := nodes.push {
+            name := lbl
+            op := .split axis sizes
+            inputs := #[xVid]
+            outputs := spOuts
+          }
+        | .slice =>
+          if inps.size < 1 then throw s!"{ctx}: Slice missing data input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (starts, ends, axes0, steps0) ←
+            if inps.size >= 3 then
+              let readI64 := fun (slot : Nat) (label : String) => do
+                let nm := inps[slot]!
+                let some cs := lookupAssoc consts nm
+                  | throw s!"{ctx}: Slice {label} '{nm}' must be a constant int64 tensor"
+                cs.int64s
+              let st ← readI64 1 "starts"
+              let en ← readI64 2 "ends"
+              let ax ← if inps.size >= 4 && !inps[3]!.isEmpty then readI64 3 "axes" else pure #[]
+              let sp ← if inps.size >= 5 && !inps[4]!.isEmpty then readI64 4 "steps" else pure #[]
+              pure (st, en, ax, sp)
+            else
+              let some st := nd.attrInts? "starts"
+                | throw s!"{ctx}: Slice missing starts"
+              let some en := nd.attrInts? "ends"
+                | throw s!"{ctx}: Slice missing ends"
+              let ax := (nd.attrInts? "axes").getD #[]
+              pure (st, en, ax, #[])
+          let (beg, en, st, outShape) ← match planSliceOp xTy.shape starts ends axes0 steps0 with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.slice beg en st)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+      else if let some rpKind := parseRepPadOp? nd.opType then
+        match rpKind with
+        | .expand =>
+          if inps.size != 2 then throw s!"{ctx}: Expand requires 2 inputs (input, shape)"
+          let some sc := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Expand target shape '{inps[1]!}' must be a constant int64 tensor"
+          let rawTarget ← sc.int64s
+          match virt5D.find? fun e => e.1 == inps[0]! with
+          | some (_, base4DVid, base4DShape, shape5D, unsqAx, _) =>
+            let (out5D, rep) ← match planExpandVirt5D shape5D unsqAx rawTarget with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            virt5D := virt5D.push (out0, base4DVid, base4DShape, out5D, unsqAx, rep)
+            elidedCount := elidedCount + 1
+          | none =>
+            let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let plan ← match planExpandOp xTy0.shape rawTarget with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let steps := lowerExpandSteps xTy0.dtype plan
+            if steps.isEmpty then
+              aliases := setAssoc aliases out0 inps[0]!
+              elidedCount := elidedCount + 1
+            else
+              let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+              nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+              valOf := setAssoc valOf out0 outVid
+        | .tile =>
+          if inps.size != 2 then throw s!"{ctx}: Tile requires 2 inputs (input, repeats)"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let some rc := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Tile repeats '{inps[1]!}' must be a constant int64 tensor"
+          let rawReps ← rc.int64s
+          let plan ← match planTileOp xTy0.shape rawReps with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let steps := lowerTileSteps xTy0.dtype plan
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+        | .pad =>
+          if inps.size < 1 then throw s!"{ctx}: Pad missing data input"
+          if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
+            throw s!"{ctx}: Pad expects at most 4 inputs (data, pads[, constant_value[, axes]]), got {inps.size}"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let modeStr ← nd.attrStringChecked "mode" "constant"
+          let rawPads ←
+            if inps.size >= 2 && !inps[1]!.isEmpty then
+              let some pc := lookupAssoc consts inps[1]!
+                | throw s!"{ctx}: Pad pads '{inps[1]!}' must be a constant int64 tensor"
+              if pc.dims.size != 1 then
+                throw s!"{ctx}: Pad pads '{inps[1]!}' must be 1D, got shape {pc.dims.toList}"
+              pc.int64s
+            else if let some ps := nd.attrInts? "pads" then
+              pure ps
+            else
+              throw s!"{ctx}: Pad missing constant 'pads' input/attribute"
+          let rawAxes? : Option (Array Int) ←
+            if inps.size >= 4 && !inps[3]!.isEmpty then
+              let some ac := lookupAssoc consts inps[3]!
+                | throw s!"{ctx}: Pad axes '{inps[3]!}' must be a constant int64 tensor"
+              if ac.dims.size != 1 then
+                throw s!"{ctx}: Pad axes '{inps[3]!}' must be 1D, got shape {ac.dims.toList}"
+              some <$> ac.int64s
+            else
+              pure none
+          let constVal : Float ←
+            if inps.size >= 3 && !inps[2]!.isEmpty then
+              let some vc := lookupAssoc consts inps[2]!
+                | throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be a constant scalar"
+              if !(← vc.isScalar) then
+                throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be scalar, got shape {vc.dims.toList}"
+              let vs ← vc.float64s
+              if vs.size != 1 then
+                throw s!"{ctx}: Pad constant_value must have 1 element, got {vs.size}"
+              pure vs[0]!
+            else if let some a := nd.attr? "value" then
+              pure a.f
+            else
+              pure 0.0
+          let plan ← match planPadOp xTy0.shape modeStr rawPads rawAxes? constVal with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          if plan.isElided then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            if !opts.allowViewOps then
+              throw s!"{ctx}: non-zero Pad [{plan.pT},{plan.pL},{plan.pB},{plan.pR}] requires --allow-view-ops=true"
+            let h1 := plan.pT + plan.h + plan.pB
+            let w1 := plan.pL + plan.w + plan.pR
+            let needsGuard := (h1 <= 128) && (w1 <= 128) &&
+              match planTranspose { n := 1, c := plan.c, h := w1, w := h1 } #[0, 1, 3, 2] with
+              | .ok _ => false
+              | .error _ => true
+            let steps := lowerSpatialPadSteps xTy0.dtype plan needsGuard
+            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+      else if let some slKind := parseSpatialLayoutOp? nd.opType then
+        match slKind with
+        | .depthToSpace =>
+          if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let bsAttr? := (nd.attr? "blocksize").map fun a => a.i
+          let modeStr ← nd.attrStringChecked "mode" "DCR"
+          let plan ← match planDepthToSpaceOp xTy0.shape bsAttr? modeStr with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let steps ← match lowerDepthToSpaceSteps xTy0.dtype plan with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+        | .spaceToDepth =>
+          if inps.size != 1 then throw s!"{ctx}: SpaceToDepth requires 1 input, got {inps.size}"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let bsAttr? := (nd.attr? "blocksize").map fun a => a.i
+          let plan ← match planSpaceToDepthOp xTy0.shape bsAttr? with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let steps := lowerSpaceToDepthSteps xTy0.dtype plan
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+        | .resize | .upsample =>
+          let isUpsample := slKind == .upsample
+          if inps.size < 1 then throw s!"{ctx}: {nd.opType} missing data input"
+          if !isUpsample then
+            if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
+              throw s!"{ctx}: Resize expects at most 4 inputs (X, roi, scales, sizes), got {inps.size}"
+          else
+            if inps.size > 2 && !(inps.extract 2 inps.size).all String.isEmpty then
+              throw s!"{ctx}: Upsample expects at most 2 inputs (X, scales), got {inps.size}"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let hasRoi := !isUpsample && inps.size >= 2 && !inps[1]!.isEmpty
+          let scales? : Option (Array Float) ←
+            if isUpsample then
+              if inps.size >= 2 && !inps[1]!.isEmpty then
+                let some cs := lookupAssoc consts inps[1]!
+                  | throw s!"{ctx}: Upsample scales must be constant"
+                if cs.dims.size != 1 then
+                  throw s!"{ctx}: Upsample scales '{inps[1]!}' must be 1D, got shape {cs.dims.toList}"
+                some <$> cs.float64s
+              else pure (nd.attrFloats? "scales")
+            else
+              if inps.size >= 3 && !inps[2]!.isEmpty then
+                let some scCs := lookupAssoc consts inps[2]!
+                  | throw s!"{ctx}: Resize scales '{inps[2]!}' must be a constant float tensor"
+                if scCs.dims.size != 1 then
+                  throw s!"{ctx}: Resize scales '{inps[2]!}' must be 1D, got shape {scCs.dims.toList}"
+                some <$> scCs.float64s
+              else pure none
+          let sizes? : Option (Array Int) ←
+            if !isUpsample && inps.size >= 4 && !inps[3]!.isEmpty then
+              let some szCs := lookupAssoc consts inps[3]!
+                | throw s!"{ctx}: Resize sizes '{inps[3]!}' must be a constant int64 tensor"
+              if szCs.dims.size != 1 then
+                throw s!"{ctx}: Resize sizes '{inps[3]!}' must be 1D, got shape {szCs.dims.toList}"
+              some <$> szCs.int64s
+            else pure none
+          let plan ← match planResizeOp isUpsample xTy0.shape nd.attributes hasRoi scales? sizes? with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          if plan.isElided then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            if !opts.allowViewOps then
+              let mName := if plan.mode == .linear then "linear" else "nearest"
+              throw s!"{ctx}: {nd.opType} mode='{mName}' with scales=({plan.sh},{plan.sw}) requires --allow-view-ops=true"
+            let steps ← match plan.mode with
+              | .linear =>
+                match lowerBilinearResize2xSteps xTy0.dtype plan with
+                | .ok s => pure s
+                | .error e => throw s!"{ctx}: {e}"
+              | .nearest =>
+                match lowerNearestResizeSteps xTy0.dtype plan with
+                | .ok s => pure s
+                | .error e => throw s!"{ctx}: {e}"
+            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
       else
       match nd.opType with
       | "DequantizeLinear" =>
@@ -4675,530 +4024,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           inputs := #[xVid, scVid]
           outputs := rnOuts
         }
-
-      | "Split" =>
-        if inps.size < 1 then throw s!"{ctx}: Split missing data input"
-        if nd.outputs.isEmpty then throw s!"{ctx}: Split requires at least 1 output"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        if rank != 4 && rank != 3 then
-          throw s!"{ctx}: Split requires 4D or 3D input, got rank {rank}"
-        let ax0 := nd.attrInt "axis" 0
-        let axNorm := if ax0 < 0 then ax0 + (rank : Int) else ax0
-        let axis : Nat ←
-          if rank == 3 then
-            if axNorm == 2 then pure 2
-            else throw s!"{ctx}: 3D Split axis {ax0} not supported (expected -1 or 2)"
-          else
-            if axNorm == 1 || axNorm == 2 || axNorm == 3 then pure axNorm.toNat
-            else throw s!"{ctx}: Split axis {ax0} must be in \{1,2,3}"
-        let dim := xTy.shape[axis]!
-        if let some numOutAttr := nd.attr? "num_outputs" then
-          if numOutAttr.i <= 0 || numOutAttr.i.toNat != nd.outputs.size then
-            throw s!"{ctx}: Split num_outputs={numOutAttr.i} != node outputs count {nd.outputs.size}"
-        let sizesList : List Nat ←
-          if inps.size >= 2 && !inps[1]!.isEmpty then
-            let some sc := lookupAssoc consts inps[1]!
-              | throw s!"{ctx}: Split sizes input '{inps[1]!}' must be a constant int64 tensor"
-            let raw ← sc.int64s
-            let mut ls : List Nat := []
-            for v in raw do
-              if v <= 0 then throw s!"{ctx}: Split size {v} must be >= 1"
-              ls := ls ++ [v.toNat]
-            pure ls
-          else if let some raw := nd.attrInts? "split" then
-            let mut ls : List Nat := []
-            for v in raw do
-              if v <= 0 then throw s!"{ctx}: Split size {v} must be >= 1"
-              ls := ls ++ [v.toNat]
-            pure ls
-          else
-            match computeDefaultSplitSizes dim nd.outputs.size with
-            | .ok ls => pure ls
-            | .error e => throw s!"{ctx}: {e}"
-        let sizes := sizesList.toArray
-        if sizes.size != nd.outputs.size then
-          throw s!"{ctx}: Split sizes length {sizes.size} != outputs count {nd.outputs.size}"
-        let total := sizes.foldl (· + ·) 0
-        if total != dim then
-          throw s!"{ctx}: Split sum(sizes)={total} != axis {axis} dim {dim}"
-        let mut spOuts : Array (ValueId × TensorType) := Array.mkEmpty sizes.size
-        for i in [:sizes.size] do
-          let oVid := nextId; nextId := nextId + 1
-          let oTy : TensorType := { shape := xTy.shape.set! axis sizes[i]!, dtype := .fp16 }
-          spOuts := spOuts.push (oVid, oTy)
-          tyOf := tyOf.push (oVid, oTy)
-          if !nd.outputs[i]!.isEmpty then
-            valOf := setAssoc valOf nd.outputs[i]! oVid
-        nodes := nodes.push {
-          name := lbl, op := .split axis sizes, inputs := #[xVid], outputs := spOuts
-        }
-
-      | "Transpose" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        let defaultPerm : Array Int := Array.ofFn (n := rank) fun i => ((rank - 1 - i.val) : Int)
-        let perm64 := (nd.attrInts? "perm").getD defaultPerm
-        if perm64.size != rank then
-          throw s!"{ctx}: perm must have length {rank}, got {perm64.toList}"
-        let mut perm : Array Nat := Array.mkEmpty rank
-        let mut seen : Array Bool := Array.replicate rank false
-        for p in perm64 do
-          if p < 0 || p >= (rank : Int) || seen[p.toNat]! then
-            throw s!"{ctx}: invalid permutation {perm64.toList}"
-          seen := seen.set! p.toNat true
-          perm := perm.push p.toNat
-        let outShape := perm.map fun a => xTy.shape[a]!
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.transpose perm), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Concat" =>
-        if inps.size < 2 then throw s!"{ctx}: Concat requires at least 2 inputs, got {inps.size}"
-        let some axAttr := nd.attr? "axis"
-          | throw s!"{ctx}: Concat missing required axis attribute"
-        let mut cInps : Array ValueId := Array.mkEmpty inps.size
-        let mut cTys : Array TensorType := Array.mkEmpty inps.size
-        for nm in inps do
-          let (v, ty) ← lookupRuntime valOf tyOf nm ctx
-          cInps := cInps.push v
-          cTys := cTys.push ty
-        let rank := cTys[0]!.shape.size
-        for i in [1:cTys.size] do
-          if cTys[i]!.shape.size != rank then
-            throw s!"{ctx}: Concat input[{i}] rank {cTys[i]!.shape.size} != input[0] rank {rank}"
-        if rank != 4 && rank != 3 && rank != 2 then
-          throw s!"{ctx}: Concat requires 4D, 3D, or 2D inputs, got rank {rank}"
-        let axInt := if axAttr.i < 0 then axAttr.i + (rank : Int) else axAttr.i
-        if axInt < 0 || axInt >= (rank : Int) then
-          throw s!"{ctx}: Concat axis {axAttr.i} out of range for rank {rank}"
-        let axis := axInt.toNat
-        if rank == 3 && axis != 2 then
-          throw s!"{ctx}: 3D Concat axis {axAttr.i} not supported (only last axis 2/-1 is supported on 3D [H,M,K])"
-        let mut sumDim : Nat := 0
-        for ty in cTys do sumDim := sumDim + ty.shape[axis]!
-        let outShape := cTys[0]!.shape.set! axis sumDim
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.concat axis), inputs := cInps, outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Unsqueeze" =>
-        if inps.size < 1 then throw s!"{ctx}: Unsqueeze missing data input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rawAxes ← match nd.attrInts? "axes" with
-          | some ax => pure ax
-          | none =>
-            if inps.size >= 2 && !inps[1]!.isEmpty then
-              let some ac := lookupAssoc consts inps[1]!
-                | throw s!"{ctx}: Unsqueeze axes '{inps[1]!}' must be a constant int64 tensor"
-              ac.int64s
-            else throw s!"{ctx}: Unsqueeze missing axes attribute/input"
-        let outRank := xTy.shape.size + rawAxes.size
-        let mut normAxes : Array Nat := Array.mkEmpty rawAxes.size
-        for a0 in rawAxes do
-          let aInt := if a0 < 0 then a0 + (outRank : Int) else a0
-          if aInt < 0 || aInt >= (outRank : Int) then
-            throw s!"{ctx}: Unsqueeze axis {a0} out of range for output rank {outRank}"
-          let aNat := aInt.toNat
-          if normAxes.contains aNat then
-            throw s!"{ctx}: Unsqueeze duplicate axis {aNat}"
-          normAxes := normAxes.push aNat
-        let mut outShape : Array Nat := Array.mkEmpty outRank
-        let mut xIdx : Nat := 0
-        for i in [:outRank] do
-          if normAxes.contains i then
-            outShape := outShape.push 1
-          else
-            outShape := outShape.push xTy.shape[xIdx]!
-            xIdx := xIdx + 1
-        if outRank == 5 && xTy.shape.size == 4 && xTy.shape[0]! == 1 && normAxes == #[2] then
-          -- Virtual 5D GQA `Unsqueeze(K[1, n_kv, L, D], axes=[2]) -> [1, n_kv, 1, L, D]`
-          virt5D := virt5D.push (out0, xVid, xTy.shape, outShape, 2, 1)
-          elidedCount := elidedCount + 1
-        else if outRank == 2 || outRank == 3 || outRank == 4 then
-          if (outRank == 2 || outRank == 4) && outShape[0]! != 1 then
-            throw s!"{ctx}: Unsqueeze batch dimension N={outShape[0]!} != 1"
-          let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := outShape, dtype := xTy.dtype }
-          nodes := nodes.push {
-            name := lbl, op := .core (.reshape outShape), inputs := #[xVid], outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
-          valOf := setAssoc valOf out0 outVid
-        else
-          throw s!"{ctx}: Unsqueeze to rank {outRank} ({outShape.toList}) is not supported"
-
-      | "Squeeze" =>
-        if inps.size < 1 then throw s!"{ctx}: Squeeze missing data input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        let rawAxes ← match nd.attrInts? "axes" with
-          | some ax => pure ax
-          | none =>
-            if inps.size >= 2 && !inps[1]!.isEmpty then
-              let some ac := lookupAssoc consts inps[1]!
-                | throw s!"{ctx}: Squeeze axes '{inps[1]!}' must be a constant int64 tensor"
-              ac.int64s
-            else pure #[]
-        let mut sqAxes : Array Nat := #[]
-        if rawAxes.isEmpty then
-          for i in [:rank] do
-            if xTy.shape[i]! == 1 then sqAxes := sqAxes.push i
-        else
-          for a0 in rawAxes do
-            let aInt := if a0 < 0 then a0 + (rank : Int) else a0
-            if aInt < 0 || aInt >= (rank : Int) then
-              throw s!"{ctx}: Squeeze axis {a0} out of range for rank {rank}"
-            let aNat := aInt.toNat
-            if sqAxes.contains aNat then
-              throw s!"{ctx}: Squeeze duplicate axis {aNat}"
-            if xTy.shape[aNat]! != 1 then
-              throw s!"{ctx}: Squeeze axis {aNat} has dim {xTy.shape[aNat]!} != 1"
-            sqAxes := sqAxes.push aNat
-        let mut outShape : Array Nat := #[]
-        for i in [:rank] do
-          if !sqAxes.contains i then outShape := outShape.push xTy.shape[i]!
-        if outShape.size != 2 && outShape.size != 3 && outShape.size != 4 then
-          throw s!"{ctx}: Squeeze output rank {outShape.size} ({outShape.toList}) not supported"
-        if (outShape.size == 2 || outShape.size == 4) && outShape[0]! != 1 then
-          throw s!"{ctx}: Squeeze output batch dimension N={outShape[0]!} != 1"
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := xTy.dtype }
-        nodes := nodes.push {
-          name := lbl, op := .core (.reshape outShape), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Expand" =>
-        if inps.size != 2 then throw s!"{ctx}: Expand requires 2 inputs (input, shape)"
-        let some sc := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: Expand target shape '{inps[1]!}' must be a constant int64 tensor"
-        let rawShape ← sc.int64s
-        let mut targetShape : Array Nat := Array.mkEmpty rawShape.size
-        for d in rawShape do
-          if d <= 0 then throw s!"{ctx}: Expand target shape has non-positive dim {d}"
-          targetShape := targetShape.push d.toNat
-        match virt5D.find? fun e => e.1 == inps[0]! with
-        | some (_, base4DVid, base4DShape, shape5D, unsqAx, _) =>
-          let out5D ← match broadcastShapes shape5D targetShape with
-            | .ok s => pure s
-            | .error e => throw s!"{ctx}: {e}"
-          if out5D.size != 5 then
-            throw s!"{ctx}: 5D GQA Expand output rank {out5D.size} != 5"
-          for i in [:5] do
-            if i != unsqAx && out5D[i]! != shape5D[i]! then
-              throw s!"{ctx}: 5D GQA Expand only supports expanding the unsqueezed repeat axis {unsqAx} (got {shape5D.toList} -> {out5D.toList})"
-          virt5D := virt5D.push (out0, base4DVid, base4DShape, out5D, unsqAx, out5D[unsqAx]!)
-          elidedCount := elidedCount + 1
-        | none =>
-          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-          let outShape ← match broadcastShapes xTy0.shape targetShape with
-            | .ok s => pure s
-            | .error e => throw s!"{ctx}: {e}"
-          if outShape.size != 2 && outShape.size != 3 && outShape.size != 4 then
-            throw s!"{ctx}: Expand output rank {outShape.size} ({outShape.toList}) not supported (expected 2D/3D/4D)"
-          if (outShape.size == 2 || outShape.size == 4) && outShape[0]! != 1 then
-            throw s!"{ctx}: Expand output batch dimension N={outShape[0]!} != 1"
-          if outShape == xTy0.shape then
-            aliases := setAssoc aliases out0 inps[0]!
-            elidedCount := elidedCount + 1
-          else
-            let mut curVid := xVid0
-            let mut curShape := xTy0.shape
-            if curShape.size < outShape.size then
-              let liftedShape := Array.replicate (outShape.size - curShape.size) 1 ++ curShape
-              let lv := nextId; nextId := nextId + 1
-              let lTy : TensorType := { shape := liftedShape, dtype := xTy0.dtype }
-              nodes := nodes.push {
-                name := s!"{lbl}_lift", op := .core (.reshape liftedShape), inputs := #[curVid], outputs := #[(lv, lTy)]
-              }
-              tyOf := tyOf.push (lv, lTy)
-              curVid := lv; curShape := liftedShape
-            let mut expandedCount : Nat := 0
-            for ax in [:outShape.size] do
-              if curShape[ax]! != outShape[ax]! then
-                if curShape[ax]! != 1 then
-                  throw s!"{ctx}: Expand cannot broadcast axis {ax} from {curShape[ax]!} to {outShape[ax]!}"
-                let rep := outShape[ax]!
-                let nextShape := curShape.set! ax rep
-                let nv := nextId; nextId := nextId + 1
-                let nTy : TensorType := { shape := nextShape, dtype := xTy0.dtype }
-                nodes := nodes.push {
-                  name := if expandedCount == 0 then lbl else s!"{lbl}_ax{ax}"
-                  op := .core (.concat ax)
-                  inputs := Array.replicate rep curVid
-                  outputs := #[(nv, nTy)]
-                }
-                tyOf := tyOf.push (nv, nTy)
-                curVid := nv; curShape := nextShape; expandedCount := expandedCount + 1
-            valOf := setAssoc valOf out0 curVid
-
-      | "Tile" =>
-        if inps.size != 2 then throw s!"{ctx}: Tile requires 2 inputs (input, repeats)"
-        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some rc := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: Tile repeats '{inps[1]!}' must be a constant int64 tensor"
-        let rawReps ← rc.int64s
-        if rawReps.size != xTy0.shape.size then
-          throw s!"{ctx}: Tile repeats length {rawReps.size} != input rank {xTy0.shape.size}"
-        let mut reps : Array Nat := Array.mkEmpty rawReps.size
-        for r in rawReps do
-          if r <= 0 then throw s!"{ctx}: Tile repeat {r} must be >= 1"
-          reps := reps.push r.toNat
-        if reps.all (· == 1) then
-          aliases := setAssoc aliases out0 inps[0]!
-          elidedCount := elidedCount + 1
-        else
-          let mut curVid := xVid0
-          let mut curShape := xTy0.shape
-          let mut stepCnt : Nat := 0
-          for ax in [:reps.size] do
-            let r := reps[ax]!
-            if r > 1 then
-              if (curShape.size == 2 || curShape.size == 4) && ax == 0 then
-                throw s!"{ctx}: Tile cannot repeat batch axis 0 (N must stay 1)"
-              let nextShape := curShape.set! ax (curShape[ax]! * r)
-              let nv := nextId; nextId := nextId + 1
-              let nTy : TensorType := { shape := nextShape, dtype := xTy0.dtype }
-              nodes := nodes.push {
-                name := if stepCnt == 0 then lbl else s!"{lbl}_ax{ax}"
-                op := .core (.concat ax)
-                inputs := Array.replicate r curVid
-                outputs := #[(nv, nTy)]
-              }
-              tyOf := tyOf.push (nv, nTy)
-              curVid := nv; curShape := nextShape; stepCnt := stepCnt + 1
-          valOf := setAssoc valOf out0 curVid
-
-      | "Resize" | "Upsample" =>
-        if inps.size < 1 then throw s!"{ctx}: {nd.opType} missing data input"
-        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let (outVid?, nds', tm', nid') ← decodeResizeNodeIR nd inps lbl ctx opts consts
-          xVid0 xTy0 nodes tyOf nextId
-        nodes := nds'; tyOf := tm'; nextId := nid'
-        match outVid? with
-        | some outVid => valOf := setAssoc valOf out0 outVid
-        | none =>
-          aliases := setAssoc aliases out0 inps[0]!
-          elidedCount := elidedCount + 1
-
-      | "Pad" =>
-        if inps.size < 1 then throw s!"{ctx}: Pad missing data input"
-        if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
-          throw s!"{ctx}: Pad expects at most 4 inputs (data, pads[, constant_value[, axes]]), got {inps.size}"
-        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let (outVid?, nds', tm', nid') ← decodePadNodeIR nd inps lbl ctx opts consts
-          xVid0 xTy0 nodes tyOf nextId
-        nodes := nds'; tyOf := tm'; nextId := nid'
-        match outVid? with
-        | some outVid => valOf := setAssoc valOf out0 outVid
-        | none =>
-          aliases := setAssoc aliases out0 inps[0]!
-          elidedCount := elidedCount + 1
-
-      | "DepthToSpace" =>
-        if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
-        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
-          throw s!"{ctx}: DepthToSpace requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
-        let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
-        if c == 0 || h == 0 || w == 0 then
-          throw s!"{ctx}: DepthToSpace input dims [1,{c},{h},{w}] must all be > 0"
-        let some bsAttr := nd.attr? "blocksize"
-          | throw s!"{ctx}: DepthToSpace missing required 'blocksize' attribute"
-        if bsAttr.i <= 0 then
-          throw s!"{ctx}: DepthToSpace blocksize={bsAttr.i} must be >= 1"
-        let b := bsAttr.i.toNat
-        let mode ← nd.attrStringChecked "mode" "DCR"
-        if mode != "DCR" && mode != "CRD" then
-          throw s!"{ctx}: DepthToSpace unsupported mode '{mode}' (expected 'DCR' or 'CRD')"
-        let b2 := b * b
-        if c % b2 != 0 then
-          throw s!"{ctx}: DepthToSpace input channels C={c} not divisible by blocksize^2={b2}"
-        if b == 1 then
-          aliases := setAssoc aliases out0 inps[0]!
-          elidedCount := elidedCount + 1
-        else
-          let (outVid, nds', tm', nid') ← emitDepthToSpaceIR xVid0 xTy0 c h w b mode lbl ctx nodes tyOf nextId
-          nodes := nds'; tyOf := tm'; nextId := nid'
-          valOf := setAssoc valOf out0 outVid
-
-      | "SpaceToDepth" =>
-        if inps.size != 1 then throw s!"{ctx}: SpaceToDepth requires 1 input, got {inps.size}"
-        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
-          throw s!"{ctx}: SpaceToDepth requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
-        let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
-        if c == 0 || h == 0 || w == 0 then
-          throw s!"{ctx}: SpaceToDepth input dims [1,{c},{h},{w}] must all be > 0"
-        let some bsAttr := nd.attr? "blocksize"
-          | throw s!"{ctx}: SpaceToDepth missing required 'blocksize' attribute"
-        if bsAttr.i <= 0 then
-          throw s!"{ctx}: SpaceToDepth blocksize={bsAttr.i} must be >= 1"
-        let b := bsAttr.i.toNat
-        if h % b != 0 || w % b != 0 then
-          throw s!"{ctx}: SpaceToDepth input spatial dims ({h}x{w}) not divisible by blocksize={b}"
-        if b == 1 then
-          aliases := setAssoc aliases out0 inps[0]!
-          elidedCount := elidedCount + 1
-        else
-          let (outVid, nds', tm', nid') := emitSpaceToDepthIR xVid0 xTy0 c h w b lbl nodes tyOf nextId
-          nodes := nds'; tyOf := tm'; nextId := nid'
-          valOf := setAssoc valOf out0 outVid
-
-      | "Reshape" =>
-        if inps.size != 2 then throw s!"{ctx}: Reshape requires 2 inputs (data, shape)"
-        let some sc := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: Reshape target shape '{inps[1]!}' must be a constant int64 tensor"
-        let rawTarget ← sc.int64s
-        let allowZero := nd.attrInt "allowzero" 0 != 0
-        match virt5D.find? fun e => e.1 == inps[0]! with
-        | some (_, base4DVid, base4DShape, shape5D, _, rep) =>
-          let outShape ← resolveReshapeShapeIR shape5D rawTarget allowZero ctx
-          let nKv := base4DShape[1]!; let lDim := base4DShape[2]!; let dDim := base4DShape[3]!
-          if outShape != #[1, nKv * rep, lDim, dDim] then
-            throw s!"{ctx}: 5D GQA Reshape target {outShape.toList} != expected [1,{nKv * rep},{lDim},{dDim}]"
-          if rep == 1 then
-            valOf := setAssoc valOf out0 base4DVid
-            elidedCount := elidedCount + 1
-          else if nKv == 1 then
-            let outVid := nextId; nextId := nextId + 1
-            let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-            nodes := nodes.push {
-              name := lbl, op := .core (.concat 1), inputs := Array.replicate rep base4DVid, outputs := #[(outVid, outTy)]
-            }
-            tyOf := tyOf.push (outVid, outTy)
-            valOf := setAssoc valOf out0 outVid
-          else
-            -- Interleaved GQA head repeat `[h0, ..., h0, h1, ..., h1, ...]` via per-head `slice` + single `concat(axis=1)`
-            let mut catInps : Array ValueId := Array.mkEmpty (nKv * rep)
-            let headTy : TensorType := { shape := #[1, 1, lDim, dDim], dtype := .fp16 }
-            for hi in [:nKv] do
-              let hVid := nextId; nextId := nextId + 1
-              nodes := nodes.push {
-                name := s!"{lbl}_kv{hi}"
-                op := .core (.slice #[0, hi, 0, 0] #[1, hi + 1, lDim, dDim] #[1, 1, 1, 1])
-                inputs := #[base4DVid]
-                outputs := #[(hVid, headTy)]
-              }
-              tyOf := tyOf.push (hVid, headTy)
-              for _ in [:rep] do
-                catInps := catInps.push hVid
-            let outVid := nextId; nextId := nextId + 1
-            let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-            nodes := nodes.push {
-              name := lbl, op := .core (.concat 1), inputs := catInps, outputs := #[(outVid, outTy)]
-            }
-            tyOf := tyOf.push (outVid, outTy)
-            valOf := setAssoc valOf out0 outVid
-        | none =>
-          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-          let outShape ← resolveReshapeShapeIR xTy.shape rawTarget allowZero ctx
-          let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-          nodes := nodes.push {
-            name := lbl, op := .core (.reshape outShape), inputs := #[xVid], outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
-          valOf := setAssoc valOf out0 outVid
-
-      | "Flatten" =>
-        if inps.size != 1 then throw s!"{ctx}: Flatten requires 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let ax0 := nd.attrInt "axis" 1
-        let (d0, d1) ← match computeFlattenShape xTy.shape ax0 with
-          | .ok p => pure p
-          | .error e => throw s!"{ctx}: {e}"
-        if d0 != 1 then
-          throw s!"{ctx}: Flatten on {xTy.shape.toList} with axis={ax0} produces batch dimension {d0} != 1 (only [1, C] output is supported)"
-        let outShape := #[1, d1]
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.reshape outShape), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Slice" =>
-        if inps.size < 1 then throw s!"{ctx}: Slice missing data input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        if rank != 4 && rank != 3 && rank != 2 then
-          throw s!"{ctx}: Slice requires 4D, 3D, or 2D input, got rank {rank}"
-        let (starts, ends, axes0, steps0) ←
-          if inps.size >= 3 then
-            let readI64 := fun (slot : Nat) (label : String) => do
-              let nm := inps[slot]!
-              let some cs := lookupAssoc consts nm
-                | throw s!"{ctx}: Slice {label} '{nm}' must be a constant int64 tensor"
-              cs.int64s
-            let st ← readI64 1 "starts"
-            let en ← readI64 2 "ends"
-            let ax ← if inps.size >= 4 && !inps[3]!.isEmpty then readI64 3 "axes" else pure #[]
-            let sp ← if inps.size >= 5 && !inps[4]!.isEmpty then readI64 4 "steps" else pure #[]
-            pure (st, en, ax, sp)
-          else
-            let some st := nd.attrInts? "starts" | throw s!"{ctx}: Slice missing starts"
-            let some en := nd.attrInts? "ends" | throw s!"{ctx}: Slice missing ends"
-            let ax := (nd.attrInts? "axes").getD #[]
-            pure (st, en, ax, #[])
-        if starts.size != ends.size || starts.isEmpty then
-          throw s!"{ctx}: Slice starts ({starts.size}) and ends ({ends.size}) length mismatch"
-        let axes : Array Int ←
-          if axes0.isEmpty then pure (Array.ofFn (n := starts.size) fun i => (i.val : Int))
-          else if axes0.size != starts.size then throw s!"{ctx}: Slice axes length {axes0.size} != starts length {starts.size}"
-          else pure axes0
-        let steps : Array Int ←
-          if steps0.isEmpty then pure (Array.replicate starts.size (1 : Int))
-          else if steps0.size != starts.size then throw s!"{ctx}: Slice steps length {steps0.size} != starts length {starts.size}"
-          else pure steps0
-
-        let mut beg := Array.replicate rank 0
-        let mut en := xTy.shape
-        let mut st := Array.replicate rank 1
-        let mut seen := Array.replicate rank false
-        for i in [:starts.size] do
-          let axRaw := axes[i]!
-          let axInt := if axRaw < 0 then axRaw + (rank : Int) else axRaw
-          if axInt < 0 || axInt >= (rank : Int) then
-            throw s!"{ctx}: Slice axis {axRaw} out of range [0,{rank - 1}] for rank-{rank} input"
-          let onnxAx := axInt.toNat
-          if seen[onnxAx]! then throw s!"{ctx}: Slice duplicate axis {onnxAx}"
-          seen := seen.set! onnxAx true
-          if rank == 3 && onnxAx != 2 && onnxAx != 0 then
-            throw s!"{ctx}: 3D Slice axis {axRaw} not supported (only axis 0 or last axis 2/-1 is supported on 3D [H,M,K])"
-          let stInt := steps[i]!
-          if stInt <= 0 then throw s!"{ctx}: Slice step {stInt} must be > 0"
-          let dim : Int := (xTy.shape[onnxAx]! : Int)
-          let mut s := starts[i]!
-          let mut e := ends[i]!
-          if s < 0 then s := s + dim
-          if e < 0 then e := e + dim
-          if s < 0 then s := 0 else if s > dim then s := dim
-          if e < 0 then e := 0 else if e > dim then e := dim
-          if e <= s then throw s!"{ctx}: Slice on axis {onnxAx} produces empty range [{s},{e})"
-          beg := beg.set! onnxAx s.toNat
-          en := en.set! onnxAx e.toNat
-          st := st.set! onnxAx stInt.toNat
-        let outShape := (sliceShape xTy.shape.toList beg en st).toArray
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.slice beg en st), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
 
       | "InstanceNormalization" | "GroupNormalization"
       | "Gather" =>
