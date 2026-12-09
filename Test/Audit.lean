@@ -687,7 +687,10 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.wave4_argMaxMin_math, "f0f10b89d63abe75b47b69567a8938430290e86374243b248031a39b1b3b3a83"),
   (`Vane.Proofs.wave4_size1_zero_math, "9ba6f7470b5f00cdc18a27abce758b7d2abc61ae05dcb77a2a5f2004361f9d10"),
   (`Vane.Proofs.wave4_softmax_decompose_eq, "01aeea03bbab4ebf370b7c9f14ad773c8cf96d123224168fc5c60285729cff26"),
-  (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2")
+  (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2"),
+  (`Vane.Proofs.wave4_argMaxMin_tensor_bridge, "dc0add5d4b81ca15b2365e4f2f44ec5043c439f3f8b40b6ecbc7fa276fa01d7c"),
+  (`Vane.Proofs.wave4_softmax_math, "52f4c12d58d850fe119c3db8205b6e66d9583eb146ec86f173730e8d78a1512f"),
+  (`Vane.Proofs.wave4_logSoftmax_math, "eb70b1b060ed10dc09eac3180527aa70048f13604a9a554f8e198212df933fef")
 ]
 
 structure Report where
