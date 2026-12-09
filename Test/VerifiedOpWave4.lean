@@ -108,8 +108,9 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       pure ()
     ))
 
-  -- ReduceSum opset-18 constant axes input & noop_with_empty_axes=1 passthrough
-  tasks := tasks.push (fun () => checkOk "wave4 reduce: opset-18 axes tensor input + noop_with_empty_axes=1 elision" (do
+  -- ReduceSum opset-18 constant axes input, duplicate axes [3, -1], default empty axes (noop=0),
+  -- empty opset-18 axes tensor (noop=1), and noop_with_empty_axes=1 passthrough
+  tasks := tasks.push (fun () => checkOk "wave4 reduce: opset-18 axes, dup axes [3,-1], default empty axes, empty axes tensor noop=1" (do
     let gbAx := pbGraph "w4_redsum_op18"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 1, 1]]
       #[pbI64Tensor "ax" #[2] #[2, 3]]
@@ -120,7 +121,34 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       throw s!"expected 1 core node for opset-18 ReduceSum, got {lowAx.coreGraph.nodes.size}"
     let coAx ← compileOnnx mAx { target := .h17, noFuse := true }
     let _ ← verifyCompiledOnnx coAx
-    -- noop_with_empty_axes=1 elision
+    -- Duplicate axes [3, -1] deduplicate cleanly to #[3] with shape #[1, 2, 2, 1]
+    let dupAttr : Array OnnxAttribute := #[{ name := "axes", attrType := 7, ints := #[3, -1] }]
+    let some (.reduce dupCop dupOutTy) ← lowerVerifiedReduceOp? "ReduceSum" dupAttr none #[1, 2, 2, 2]
+      | throw "lowerVerifiedReduceOp? failed on duplicate axes [3, -1]"
+    if dupCop != .reduce .sum #[3] true 0 || dupOutTy.shape != #[1, 2, 2, 1] then
+      throw s!"duplicate axes [3, -1] did not deduplicate cleanly: outShape={dupOutTy.shape.toList}"
+    let gbDup := pbGraph "w4_redsum_dup"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 1]] #[]
+      #[pbNode "ReduceSum" "r_dup" #["x"] #["y"] #[pbAttrInts "axes" #[3, -1], pbAttrInt "keepdims" 1]]
+    let lowDup ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbDup)) { target := .h17, noFuse := true }
+    if lowDup.coreGraph.nodes.size != 1 || lowDup.coreGraph.nodes[0]!.op != .reduce .sum #[3] true 0 then
+      throw "e2e duplicate axes [3, -1] ReduceSum did not deduplicate to #[3]"
+    -- Default empty axes with noop_with_empty_axes=0 reduces 4D #[1, 2, 3] -> #[1, 1, 1, 1]
+    let defAttr : Array OnnxAttribute := #[{ name := "noop_with_empty_axes", attrType := 2, i := 0 }]
+    let some (.reduce defCop defOutTy) ← lowerVerifiedReduceOp? "ReduceMean" defAttr none #[1, 2, 2, 2]
+      | throw "lowerVerifiedReduceOp? failed on default empty axes (noop=0)"
+    if defCop != .reduce .mean #[1, 2, 3] true 0 || defOutTy.shape != #[1, 1, 1, 1] then
+      throw s!"default empty axes mismatch: outShape={defOutTy.shape.toList}"
+    let gbDef := pbGraph "w4_redmean_def_empty"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 1, 1, 1]] #[]
+      #[pbNode "ReduceMean" "r_def" #["x"] #["y"] #[pbAttrInt "noop_with_empty_axes" 0]]
+    let mDef ← parseOnnx (pbWrapModel 18 gbDef)
+    let lowDef ← lowerOnnx mDef { target := .h17, noFuse := true }
+    if lowDef.coreGraph.nodes.size != 1 || lowDef.coreGraph.nodes[0]!.op != .reduce .mean #[1, 2, 3] true 0 then
+      throw "e2e default empty axes ReduceMean did not lower to #[1, 2, 3]"
+    let coDef ← compileOnnx mDef { target := .h17, noFuse := true }
+    let _ ← verifyCompiledOnnx coDef
+    -- noop_with_empty_axes=1 elision (no axes input)
     let gbNoop := pbGraph "w4_redsum_noop"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[
@@ -131,6 +159,18 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
     let lowNoop ← lowerOnnx mNoop { target := .h17, noFuse := true }
     if lowNoop.coreGraph.nodes.size != 1 || lowNoop.coreGraph.nodes[0]!.op != .lut .relu then
       throw s!"expected noop_with_empty_axes ReduceSum to elide, got {lowNoop.coreGraph.nodes.size} nodes"
+    -- opset-18 empty constant axes tensor with noop_with_empty_axes=1 elides cleanly
+    let gbNoopEmptyAx := pbGraph "w4_redsum_noop_empty_ax"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
+      #[pbI64Tensor "empty_ax" #[0] #[]]
+      #[
+        pbNode "ReduceSum" "r_empty" #["x", "empty_ax"] #["t"] #[pbAttrInt "noop_with_empty_axes" 1],
+        pbNode "Relu" "a0" #["t"] #["y"]
+      ]
+    let mNoopEmptyAx ← parseOnnx (pbWrapModel 18 gbNoopEmptyAx)
+    let lowNoopEmptyAx ← lowerOnnx mNoopEmptyAx { target := .h17, noFuse := true }
+    if lowNoopEmptyAx.coreGraph.nodes.size != 1 || lowNoopEmptyAx.coreGraph.nodes[0]!.op != .lut .relu then
+      throw s!"expected opset-18 empty axes tensor noop_with_empty_axes=1 ReduceSum to elide, got {lowNoopEmptyAx.coreGraph.nodes.size} nodes"
     pure ()
   ))
 
@@ -220,6 +260,10 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         | throw s!"mkWave4CoreGraph failed for LogSoftmax (opset={opset}, axis={axAttrVal})"
       if tensorValWords yCore != tensorValWords ySpec || tensorValWords yTpl != tensorValWords ySpec then
         throw s!"LogSoftmax CoreIR FP16 bit mismatch (opset={opset}, axis={axAttrVal})"
+      if !legacy && axAttrVal == 0 then
+        let wantZeros := Array.replicate (shapeProd ty.shape.toList) f16PosZero
+        if tensorValWords yCore != wantZeros then
+          throw s!"LogSoftmax non-legacy size-1 axis=0 expected all f16PosZero words, got {(tensorValWords yCore).toList}"
       let co ← compileOnnx m { target := .h17, noFuse := true }
       let _ ← verifyCompiledOnnx co
     -- Verify opset < 13 (default axis = 1 -> reduces #[1,2,3]) vs opset >= 13 (default axis = -1 -> reduces #[3])
@@ -321,23 +365,38 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
           | throw s!"evalWave4ArgExtremumFp16 tie-breaking failed for {opType} (sel={selLast})"
         if tensorValWords ySpecTie != #[wantWord] then
           throw s!"spec {opType} tie-breaking (sel={selLast}) mismatch"
-      -- 11-step C=1 H-swap (no post-transpose)
+      -- 11-step C=1 H-swap (no post-transpose) through full lowerOnnx/compileOnnx/verifyCompiledOnnx
       let tyC1 : TensorType := { shape := #[1, 1, 2, 2], dtype := .fp16 }
       let attrsH : Array OnnxAttribute := #[{ name := "axis", attrType := 2, i := 2 }]
       let some stepsC1 ← lowerVerifiedArgExtremumOp? opType attrsH true tyC1.shape
         | throw s!"lowerVerifiedArgExtremumOp? returned none for {opType} C=1 H-swap"
       if stepsC1.size != 11 then
         throw s!"expected 11 steps for {opType} C=1 H-swap, got {stepsC1.size}"
+      let gbC1 := pbGraph s!"w4_{opType}_c1_h"
+        #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 1, 2]] #[]
+        #[pbNode opType "a_c1" #["x"] #["y"] #[pbAttrInt "axis" 2, pbAttrInt "keepdims" 1]]
+      let mC1 ← parseOnnx (pbWrapModel 17 gbC1)
+      let lowC1 ← lowerOnnx mC1 { target := .h17, noFuse := true }
+      if lowC1.coreGraph.nodes.size != 11 then
+        throw s!"expected 11 lowered core nodes for {opType} C=1 H-swap, got {lowC1.coreGraph.nodes.size}"
+      for k in [:11] do
+        let wantName := stepsC1[k]!.nodeName "a_c1"
+        if lowC1.coreGraph.nodes[k]!.name != wantName then
+          throw s!"{opType} C=1 H-swap node[{k}] name mismatch: got '{lowC1.coreGraph.nodes[k]!.name}', want '{wantName}'"
       let xValC1 := mkF16TensorVal [1, 1, 2, 2] (sample8.extract 0 4)
       let envC1 : Env UInt16 := fun v => if v == 0 then some xValC1 else none
       let some ySpecC1 := evalWave4ArgExtremumFp16 opType attrsH true xValC1 tyC1
         | throw s!"evalWave4ArgExtremumFp16 failed for {opType} C=1 H-swap"
+      let some [yCoreC1] := evalCoreFp16Outputs lowC1.coreGraph envC1
+        | throw s!"evalCoreFp16Outputs failed for {opType} C=1 H-swap"
       let some [yTplC1] := evalCoreFp16Outputs (mkWave4CoreGraph .h17 tyC1 stepsC1) envC1
         | throw s!"mkWave4CoreGraph failed for {opType} C=1 H-swap"
-      if tensorValWords yTplC1 != tensorValWords ySpecC1 then
+      if tensorValWords yCoreC1 != tensorValWords ySpecC1 || tensorValWords yTplC1 != tensorValWords ySpecC1 then
         throw s!"{opType} C=1 H-swap CoreIR bit mismatch"
-      -- Constant folding: verify concrete folded INT64 payload value for BOTH select_last_index = 0 and 1
-      -- Cast the folded INT64 constant to FLOAT16 and add to zero input so the exact folded index is evaluated!
+      let coC1 ← compileOnnx mC1 { target := .h17, noFuse := true }
+      let _ ← verifyCompiledOnnx coC1
+      -- Constant folding: verify concrete folded INT64 payload value for BOTH select_last_index = 0 and 1,
+      -- covering both FLOAT32 constant inputs and INT64 constant inputs (`cs.exactInt64s?` branch).
       for (selLast, wantIdx) in #[
         (0, if opType == "ArgMax" then 1 else 0),
         (1, if opType == "ArgMax" then 2 else 3)
@@ -361,6 +420,23 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         let wantWord := natToF16Exact wantIdx
         if tensorValWords yCf != #[wantWord] then
           throw s!"constant-folded {opType} (sel={selLast}) payload mismatch: got {(tensorValWords yCf).toList}, want [{wantWord}]"
+        -- INT64 constant-input branch (`cs.exactInt64s?`)
+        let gbCfI64 := pbGraph s!"w4_{opType}_cf_i64_{selLast}"
+          #[pbVI "x" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]]
+          #[pbI64Tensor "c_i64" #[1, 1, 1, 4] #[-2, 3, 3, -2]]
+          #[
+            pbNode opType "a_i64" #["c_i64"] #["idx"] #[pbAttrInt "axis" 3, pbAttrInt "select_last_index" selLast],
+            pbNode "Cast" "c0" #["idx"] #["idx_f"] #[pbAttrInt "to" onnxFloat16],
+            pbNode "Add" "add0" #["x", "idx_f"] #["y"]
+          ]
+        let mCfI64 ← parseOnnx (pbWrapModel 17 gbCfI64)
+        let lowCfI64 ← lowerOnnx mCfI64 { target := .h17, noFuse := true }
+        if lowCfI64.summary.elidedCount < 2 then
+          throw s!"expected INT64 constant {opType} + Cast (sel={selLast}) to fold"
+        let some [yCfI64] := evalCoreFp16Outputs lowCfI64.coreGraph envZ
+          | throw s!"evalCoreFp16Outputs failed on INT64 constant-folded {opType} (sel={selLast})"
+        if tensorValWords yCfI64 != #[wantWord] then
+          throw s!"INT64 constant-folded {opType} (sel={selLast}) payload mismatch: got {(tensorValWords yCfI64).toList}, want [{wantWord}]"
       pure ()
     ))
 
@@ -379,6 +455,12 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbNode "ReduceMax" "r0" #["x"] #["y"] #[pbAttrInts "axes" #[4]]]
     lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
   ) "out of range")
+
+  tasks := tasks.push (fun () => checkErr "wave4 neg: ReduceSum non-constant runtime axes input rejected (e2e)" (do
+    let gb := pbGraph "w4_bad_red_rt_ax" #[pbVI "x" #[1, 2, 2, 2], pbVI "ax" #[1, 1, 1, 1]] #[pbVI "y" #[1, 2, 2, 1]] #[]
+      #[pbNode "ReduceSum" "r0" #["x", "ax"] #["y"] #[pbAttrInt "keepdims" 1]]
+    lowerOnnx (← parseOnnx (pbWrapModel 18 gb)) {}
+  ) "must be a constant int64 tensor")
 
   tasks := tasks.push (fun () => checkErr "wave4 neg: Softmax non-legacy axis=0 rejected (e2e)" (do
     let gb := pbGraph "w4_bad_sm_ax0" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
@@ -418,6 +500,14 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
     tasks := tasks.push (fun () => checkErr s!"wave4 neg: {opType} axisDim=2049 > 2048 rejected (unit)" (do
       lowerVerifiedArgExtremumOp? opType #[{ name := "axis", attrType := 2, i := 3 }] true #[1, 1, 1, 2049]
     ) "1..2048")
+
+    tasks := tasks.push (fun () => checkErr s!"wave4 neg: {opType} batch N!=1 rejected (unit)" (do
+      lowerVerifiedArgExtremumOp? opType #[{ name := "axis", attrType := 2, i := 3 }] true #[2, 2, 2, 2]
+    ) "batch dimension N=2 != 1")
+
+    tasks := tasks.push (fun () => checkErr s!"wave4 neg: {opType} 3D non-last axis=1 rejected (unit)" (do
+      lowerVerifiedArgExtremumOp? opType #[{ name := "axis", attrType := 2, i := 1 }] true #[2, 3, 4]
+    ) "3D ArgMax/ArgMin axis 1 not supported")
 
   tasks := tasks.push (fun () => checkErr "wave4 neg: ArgMin H-axis W>1 with allowViewOps=false rejected (e2e)" (do
     let gb := pbGraph "w4_bad_argmin_noview" #[pbVI "x" #[1, 2, 3, 2]] #[pbVI "y" #[1, 2, 1, 2]] #[]

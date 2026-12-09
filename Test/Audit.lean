@@ -682,7 +682,12 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave4_nodup, "40823f07363fc335f45ef342da21de1f2381f51899102293b5c1fc62e428a417"),
   (`Vane.Proofs.verifiedOnnxOpsWave4_disjoint, "b4591b3a0c848669fcedf0d43f295b89a3cbb424bfdfc14fb98c0d404416d1fa"),
   (`Vane.Proofs.verifiedOnnxOpsWave4_complete, "543b0baa70f067a5c41f1831b74f2cc7a0c7f19992c01ed6fc4f1e764adf4f2b"),
-  (`Vane.Proofs.wave4_nonvacuous, "e2375c57f8858e6a346d2e4ddb6a138f36342626463df445597b94a64108651c")
+  (`Vane.Proofs.wave4_nonvacuous, "e2375c57f8858e6a346d2e4ddb6a138f36342626463df445597b94a64108651c"),
+  (`Vane.Proofs.wave4_natToF16Exact_math, "2eb69e91398c878b6ebd9d35e7ce374e347ccdfbdddf929b3d55a15ae335edfd"),
+  (`Vane.Proofs.wave4_argMaxMin_math, "f0f10b89d63abe75b47b69567a8938430290e86374243b248031a39b1b3b3a83"),
+  (`Vane.Proofs.wave4_size1_zero_math, "9ba6f7470b5f00cdc18a27abce758b7d2abc61ae05dcb77a2a5f2004361f9d10"),
+  (`Vane.Proofs.wave4_softmax_decompose_eq, "01aeea03bbab4ebf370b7c9f14ad773c8cf96d123224168fc5c60285729cff26"),
+  (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2")
 ]
 
 structure Report where

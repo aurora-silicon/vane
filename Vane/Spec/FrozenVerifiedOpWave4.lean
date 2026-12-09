@@ -2,6 +2,7 @@ module
 
 public import Vane.Frontend.VerifiedOpWave4
 public import Vane.Spec.FrozenVerifiedOpWave3
+public import Vane.IR.Passes.Decompose
 
 @[expose] public section
 
@@ -22,10 +23,13 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
   4. ArgMax / ArgMin (2): `ArgMax`, `ArgMin` (size-1 exact-zero, direct 10-step tie-breaking
      CoreIR DAG, and 4D H-axis `W > 1` 11/12-step C↔H transpose-wrapped CoreIR DAGs);
 - Proof-carrying per-op Wave 4 certificate (`VerifiedOpWave4Proof`);
-- All 8 frozen `Prop` specifications (`S_wave4_reduce_sound`, `S_wave4_softmax_sound`,
-  `S_wave4_logSoftmax_sound`, `S_wave4_argMaxMin_sound`, `S_verifiedOnnxOpsWave4_nodup`,
-  `S_verifiedOnnxOpsWave4_disjoint`, `S_verifiedOnnxOpsWave4_complete`, `S_wave4_nonvacuous`)
-  pinned in `spec-pins.sha256` and `Test/Audit.lean`.
+- All 13 frozen `Prop` specifications:
+  - 8 lowering/registry/non-vacuity specs (`S_wave4_reduce_sound`, `S_wave4_softmax_sound`,
+    `S_wave4_logSoftmax_sound`, `S_wave4_argMaxMin_sound`, `S_verifiedOnnxOpsWave4_nodup`,
+    `S_verifiedOnnxOpsWave4_disjoint`, `S_verifiedOnnxOpsWave4_complete`, `S_wave4_nonvacuous`);
+  - 5 independent mathematical & decomposition-equivalence specs (`S_wave4_natToF16Exact_math`,
+    `S_wave4_argMaxMin_math`, `S_wave4_size1_zero_math`, `S_wave4_softmax_decompose_eq`,
+    `S_wave4_reduce_axes_shape_math`), pinned in `spec-pins.sha256` and `Test/Audit.lean`.
 
 ## Scope & Honest Framing (ANE-Exact Semantics vs. IEEE-754 ONNX Conformance)
 
@@ -616,5 +620,173 @@ def S_wave4_nonvacuous : Prop :=
     (evalWave4SoftmaxFp16 "Softmax" ax1Attr false nonvacuous4D222Val nonvacuous4D222Ty).isSome = true ∧
     (evalWave4LogSoftmaxFp16 "LogSoftmax" ax3Attr false true vW2 nonvacuousW2Ty).isSome = true ∧
     (evalWave4LogSoftmaxFp16 "LogSoftmax" ax2Attr false true nonvacuous4D222Val nonvacuous4D222Ty).isSome = true)
+
+-- ============================================================================
+-- 5. Independent Mathematical & Decomposition-Equivalence Specs (Specs 9–13)
+-- ============================================================================
+
+/-- 9. Independent bit-decoding exactness, finiteness, non-negativity, strict monotonicity under
+       `f16FiniteCmp`, and sentinel ordering for `natToF16Exact` across the full `0..2048` index
+       domain (pure `Nat` arithmetic, zero `Float`). -/
+def S_wave4_natToF16Exact_math : Prop :=
+  (∀ n : Nat, n ≤ 2048 →
+    f16IsFinite (natToF16Exact n) = true ∧
+    (((natToF16Exact n) &&& 0x8000) == 0) = true) ∧
+  natToF16Exact 0 = f16PosZero ∧
+  (∀ n : Nat, 1 ≤ n → n ≤ 2048 →
+    let w := natToF16Exact n
+    let exp := ((w >>> 10) &&& 0x1f).toNat
+    let frac := (w &&& 0x3ff).toNat
+    15 ≤ exp ∧ (1024 + frac) * 2 ^ (exp - 15) = n * 1024) ∧
+  (∀ m n : Nat, m < n → n ≤ 2048 →
+    f16FiniteCmp (natToF16Exact m) (natToF16Exact n) = .lt) ∧
+  f16FiniteCmp f16NegOne (natToF16Exact 0) = .lt ∧
+  (∀ n : Nat, n < 2048 →
+    f16FiniteCmp (natToF16Exact n) (natToF16Exact 2048) = .lt)
+
+/-- Scalar tie-breaking candidate gadget emitted by `ArgMax`/`ArgMin`:
+    `add (mul (1 - abs(sign(v - ext))) (natToF16Exact idx)) (sentinel * abs(sign(v - ext)))`. -/
+def evalWave4ArgCandidateFp16 (selectLast : Bool) (axisDim : Nat)
+    (v ext : UInt16) (idx : Nat) : UInt16 :=
+  let diff := peF16Binary .sub v ext
+  let sgn := NeActOpDesc.eval .sign diff
+  let neq := peF16Unary .abs sgn
+  let mask := evalWave3OneMinusScalarFp16 neq
+  let sel := peF16Binary .mul mask (natToF16Exact idx)
+  let sentinelBits := if selectLast then f16NegOne else natToF16Exact axisDim
+  let pen := evalDagUnaryOp (.peChain none none (some sentinelBits)) neq
+  peF16Binary .add sel pen
+
+/-- Hardware PE max/min reduction of a 1D FP16 slice `xs` via `evalPeReduceCell`. -/
+def evalWave4PeSliceExt (isMax : Bool) (xs : List UInt16) : UInt16 :=
+  evalPeReduceCell 1 1 xs.length
+    (peReduceKindOf (if isMax then .max else .min) xs.length 0)
+    (fun _ _ i => xs.getD i 0x0000)
+
+/-- Hardware NE channel max/min reduction of a 1D FP16 slice `xs` via `evalNeChannelReducePixel`. -/
+def evalWave4NeSliceExt (isMax : Bool) (xs : List UInt16) : UInt16 :=
+  evalNeChannelReducePixel xs.length (if isMax then .max else .min)
+    (fun i _ _ => xs.getD i 0x0000) 0 0
+
+/-- Independent mathematical specification of `bestIdx` being the exact first (`selectLast = false`)
+    or last (`selectLast = true`) extremum (`isMax = true` for `ArgMax`, `false` for `ArgMin`) of
+    `xs` under the independent finite-FP16 total order `f16FiniteCmp`. -/
+def IsMathArgExtremumIdx (isMax selectLast : Bool) (xs : List UInt16) (bestIdx : Nat) : Prop :=
+  ∃ hBest : bestIdx < xs.length,
+    (∀ (j : Nat) (hj : j < xs.length),
+      if isMax then f16FiniteCmp xs[j] xs[bestIdx] ≠ .gt
+      else f16FiniteCmp xs[j] xs[bestIdx] ≠ .lt) ∧
+    (selectLast = false → ∀ (j : Nat) (hj : j < xs.length), j < bestIdx →
+      f16FiniteCmp xs[j] xs[bestIdx] ≠ .eq) ∧
+    (selectLast = true → ∀ (j : Nat) (hj : j < xs.length), bestIdx < j →
+      f16FiniteCmp xs[j] xs[bestIdx] ≠ .eq)
+
+/-- 10. Independent finite-FP16 mathematical correctness of the `ArgMax`/`ArgMin` candidate gadget
+        and full-slice extremum + tie-breaking reduction over BOTH hardware reducers (`evalPeReduceCell`
+        and `evalNeChannelReducePixel`) for all finite slices of length `1 ≤ xs.length ≤ 2048`
+        (handling `-0.0`/`+0.0`, subnormals, opposite-sign overflow deltas, and first/last ties). -/
+def S_wave4_argMaxMin_math : Prop :=
+  (∀ (selectLast : Bool) (axisDim idx : Nat) (v ext : UInt16),
+    idx < axisDim → axisDim ≤ 2048 →
+    f16IsFinite v = true → f16IsFinite ext = true →
+    evalWave4ArgCandidateFp16 selectLast axisDim v ext idx =
+      if f16FiniteCmp v ext == .eq then natToF16Exact idx
+      else if selectLast then f16NegOne else natToF16Exact axisDim) ∧
+  (∀ (isMax selectLast : Bool) (xs : List UInt16),
+    1 ≤ xs.length → xs.length ≤ 2048 →
+    (∀ v ∈ xs, f16IsFinite v = true) →
+    ∃ bestIdx : Nat,
+      IsMathArgExtremumIdx isMax selectLast xs bestIdx ∧
+      (let extPe := evalWave4PeSliceExt isMax xs
+       let candsPe := (List.range xs.length).map fun i =>
+         evalWave4ArgCandidateFp16 selectLast xs.length (xs.getD i 0x0000) extPe i
+       evalWave4PeSliceExt selectLast candsPe = natToF16Exact bestIdx) ∧
+      (let extNe := evalWave4NeSliceExt isMax xs
+       let candsNe := (List.range xs.length).map fun i =>
+         evalWave4ArgCandidateFp16 selectLast xs.length (xs.getD i 0x0000) extNe i
+       evalWave4NeSliceExt selectLast candsNe = natToF16Exact bestIdx))
+
+/-- 11. Size-1 exact-zero mathematical correctness for `LogSoftmax` and `ArgMax`/`ArgMin`:
+        `linearAct 0 0` (`peChain (some +0.0) (some +0.0) none`) maps every finite FP16 word
+        to exact `+0.0` (`f16PosZero`). -/
+def S_wave4_size1_zero_math : Prop :=
+  ∀ u : UInt16, f16IsFinite u = true →
+    evalDagUnaryOp (.peChain (some f16PosZero) (some f16PosZero) none) u = f16PosZero
+
+/-- Instantiate a Wave 4 `TypedCoreStep` template slice as `IRNode CoreOp` nodes matching
+    `Vane.IR.decomposeNode`'s naming, intermediate `nextId` allocation, and final output binding. -/
+def instantiateWave4DecomposeSteps (baseName : String) (xId : ValueId) (baseId : ValueId)
+    (finalOut : ValueId × TensorType) (steps : Array TypedCoreStep) : Array (IRNode CoreOp) :=
+  Array.ofFn (n := steps.size) fun k =>
+    let st := steps[k.val]
+    let inps := st.inputRefs.map fun r => if r == 0 then xId else baseId + (r - 1)
+    let outBind := if k.val + 1 == steps.size then finalOut else (baseId + k.val, st.outTy)
+    {
+      name := st.nodeName baseName
+      op := st.op
+      inputs := inps
+      outputs := #[outBind]
+    }
+
+/-- 12. Exact equivalence between Wave 4's pure Softmax helpers (`softmaxRedShapeWave4`,
+        `resolveSoftmaxRedAxesWave4`, `decomposeWave4SoftmaxSteps?`) and `Vane/IR/Passes/Decompose.lean`
+        (`Vane.IR.softmaxRedShape`, `Vane.IR.resolveSoftmaxRedAxes`, and `Vane.IR.decomposeNode`
+        on `HighOp.softmax`, covering both 5-step PE `invSum` and 6-step NE channel-sum + LUT
+        `inverse` branches). -/
+def S_wave4_softmax_decompose_eq : Prop :=
+  (∀ shape redAxes, softmaxRedShapeWave4 shape redAxes = Vane.IR.softmaxRedShape shape redAxes) ∧
+  (∀ rank axis legacyOpset ctx,
+    (resolveSoftmaxRedAxesWave4 rank axis legacyOpset).toOption =
+      (Vane.IR.resolveSoftmaxRedAxes rank axis legacyOpset ctx).toOption) ∧
+  (∀ (gInputs : Array (ValueId × String × TensorType)) (allowViewOps : Bool)
+      (st : DecomposeState) (lbl : String) (axis : Int) (legacyOpset : Bool)
+      (xId outId : ValueId) (xTy outTy : TensorType) (steps : Array TypedCoreStep),
+    let xId' := lookupAlias st.aliases xId
+    lookupTypeInCore gInputs st.outNodes xId' = some xTy →
+    decomposeWave4SoftmaxSteps? (.softmax axis legacyOpset) xTy = some steps →
+    let nd : IRNode HighOp := {
+      name := lbl
+      op := .softmax axis legacyOpset
+      inputs := #[xId]
+      outputs := #[(outId, outTy)]
+    }
+    Vane.IR.decomposeNode gInputs allowViewOps st nd =
+      .ok {
+        outNodes := st.outNodes ++ instantiateWave4DecomposeSteps lbl xId' st.nextId (outId, outTy) steps
+        aliases := st.aliases
+        nextId := st.nextId + (steps.size - 1)
+        elidedCount := st.elidedCount
+      })
+
+/-- 13. Independent shape & axis invariants for `normalizeReduceAxesAux` and `lowerVerifiedReduceOp?`:
+        rank preservation (`outTy.shape.size = inShape.size`), axis deduplication (`axes.toList.Nodup`),
+        in-bounds axes (`∀ a ∈ axes.toList, a < inShape.size`), and exact `keepdims=1` dimension
+        mapping (`outTy.shape[j]! = if axes.contains j then 1 else inShape[j]!`). -/
+def S_wave4_reduce_axes_shape_math : Prop :=
+  (∀ (rank : Nat) (raw : List Int) (axesIn outIn axesOut outOut : Array Nat),
+    outIn.size = rank →
+    axesIn.toList.Nodup →
+    (∀ a ∈ axesIn.toList, a < rank) →
+    normalizeReduceAxesAux rank raw axesIn outIn = .ok (axesOut, outOut) →
+    outOut.size = rank ∧
+    axesOut.toList.Nodup ∧
+    (∀ a ∈ axesOut.toList, a < rank) ∧
+    (∀ j : Nat, j < rank →
+      outOut[j]! = if axesOut.contains j then (if axesIn.contains j then outIn[j]! else 1) else outIn[j]!)) ∧
+  (∀ (opType : String) (attrs : Array OnnxAttribute) (optAxes? : Option (Array Int))
+      (inShape : Array Nat) (plan : VerifiedReducePlan),
+    lowerVerifiedReduceOp? opType attrs optAxes? inShape = .ok (some plan) →
+    match plan with
+    | .noop outTy =>
+      outTy.shape.size = inShape.size ∧
+      ∀ j : Nat, j < inShape.size → outTy.shape[j]! = inShape[j]!
+    | .reduce cop outTy =>
+      ∃ redOp axes,
+        cop = .reduce redOp axes true 0 ∧
+        outTy.shape.size = inShape.size ∧
+        axes.toList.Nodup ∧
+        (∀ a ∈ axes.toList, a < inShape.size) ∧
+        (∀ j : Nat, j < inShape.size →
+          outTy.shape[j]! = if axes.contains j then 1 else inShape[j]!))
 
 end Vane.Spec
