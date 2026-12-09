@@ -84,5 +84,6 @@ public import Vane.Spec.FrozenVerifiedOpWave2
 public import Vane.Spec.FrozenUnifiedChain
 public import Vane.Spec.FrozenVerifiedOpWave3
 public import Vane.Spec.FrozenVerifiedOpWave4
+public import Vane.Spec.FrozenVerifiedOpWave4Math
 public import Vane.Spec.FrozenVerifiedOpWave5
 public import Vane.Proofs

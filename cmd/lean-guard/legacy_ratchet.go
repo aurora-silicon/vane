@@ -28,7 +28,9 @@ const (
 	legacyProofsWave4Path     = "Vane/Proofs/VerifiedOpWave4.lean"
 	legacyProofsWave5Path     = "Vane/Proofs/VerifiedOpWave5.lean"
 
-	canonicalNodeNameOrOut = `private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String := if !nd.name.isEmpty then nd.name else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]! else s!"{nd.opType.toLower}_{idx}"`
+	canonicalNodeNameOrOut          = `private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String := if !nd.name.isEmpty then nd.name else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]! else s!"{nd.opType.toLower}_{idx}"`
+	canonicalEmitTypedCoreSteps     = `private def emitTypedCoreSteps (lbl : String) (xVid baseId : ValueId) (steps : Array TypedCoreStep) (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) : Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId × ValueId := let (nodes', tyOf') := (List.range steps.size).foldl (fun (accN, accT) k => let step := steps[k]! let stepVid := baseId + k let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1) (accN.push { name := step.nodeName lbl, op := .core step.op, inputs := stepInps, outputs := #[(stepVid, step.outTy)] }, accT.push (stepVid, step.outTy)) ) (nodes, tyOf) (nodes', tyOf', baseId + steps.size, baseId + steps.size - 1)`
+	canonicalEmitTypedCoreStepsCall = `let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf`
 
 	canonicalGetTy                 = `let getTy := fun (tyM : Array (ValueId × TensorType)) (v : ValueId) (ctx : String) => do match tyM.find? fun p => p.1 == v with | some (_, ty) => pure ty | none => throw s!"{ctx}: internal error: missing type for SSA value %{v}"`
 	canonicalMaterializeFloatConst = `let materializeFloatConst := fun (name : String) (consts' : Array (String × RawConst)) (valM : Array (String × ValueId)) (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId) (sfCnt : Nat) (sfSeen : Array String) (ctx : String) => do match lookupAssoc valM name with | some existingVid => pure (existingVid, valM, tyM, nds, nid, sfCnt, sfSeen) | none => let some cs := lookupAssoc consts' name | throw s!"{ctx}: unknown constant '{name}'" let vals ← cs.float64s let vid := nid let ty : TensorType := { shape := cs.dims, dtype := .f32 } let nd : IRNode HighOp := { name := name op := .core (.const (.f32 vals)) inputs := #[] outputs := #[(vid, ty)] } let (sfCnt', sfSeen') := if cs.isFromSafeTensors && !sfSeen.contains name then (sfCnt + 1, sfSeen.push name) else (sfCnt, sfSeen) pure (vid, setAssoc valM name vid, tyM.push (vid, ty), nds.push nd, nid + 1, sfCnt', sfSeen')`
@@ -200,6 +202,9 @@ var (
 	sigWave4Size1ZeroMathRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_size1_zero_math$`)
 	sigWave4SoftmaxDecomposeEqRe  = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_softmax_decompose_eq$`)
 	sigWave4ReduceAxesShapeMathRe = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_reduce_axes_shape_math$`)
+	sigWave4ArgMaxMinBridgeRe     = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_argMaxMin_tensor_bridge$`)
+	sigWave4SoftmaxMathRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_softmax_math$`)
+	sigWave4LogSoftmaxMathRe      = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_logSoftmax_math$`)
 	sigWave5ConstantSoundRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave5_constant_sound$`)
 	sigWave5ViewReshapeSoundRe    = regexp.MustCompile(`^: Vane\.Spec\.S_wave5_view_reshape_family_sound$`)
 	sigWave5TransposeSoundRe      = regexp.MustCompile(`^: Vane\.Spec\.S_wave5_transpose_sound$`)
@@ -2090,11 +2095,13 @@ func auditPreMatchNodeUses(fnRaw, fnMask, fnCode []string, fnStartInStr []bool, 
 				}
 			}
 			isPushedNodeName := lblNameFieldRe.MatchString(fnMask[i]) && prevNonEmpty == "nodes := nodes.push {"
+			isEmitTypedCoreStepsCall := trimmed == canonicalEmitTypedCoreStepsCall
 			if trimmed != "let lbl := nodeNameOrOut nd idx" &&
 				rawTrim != `let ctx := s!"node '{lbl}' ({nd.opType})"` &&
 				!isPushedNodeName &&
+				!isEmitTypedCoreStepsCall &&
 				!lblEmitWave5StepsRe.MatchString(fnMask[i]) {
-				return fmt.Errorf("%s: unaudited use of `lbl` outside legacy match arms in decodeOnnxToHighGraph (line +%d): %q — `lbl` may only be bound via `nodeNameOrOut nd idx`, formatted into `ctx`, or assigned as a `name := lbl` field inside `nodes := nodes.push {`",
+				return fmt.Errorf("%s: unaudited use of `lbl` outside legacy match arms in decodeOnnxToHighGraph (line +%d): %q — `lbl` may only be bound via `nodeNameOrOut nd idx`, formatted into `ctx`, assigned as a `name := lbl` field inside `nodes := nodes.push {`, passed to pinned `emitTypedCoreSteps`, or passed to `emitWave5StepsIR`",
 					rel, i+1, rawTrim)
 			}
 		}
@@ -2322,6 +2329,13 @@ func auditLowerOutsideDecode(allRaw, allMask, allCode []string, allStartInStr []
 			norm := strings.Join(strings.Fields(strings.Join(declRawLines, "\n")), " ")
 			if norm != canonicalNodeNameOrOut {
 				return nil, fmt.Errorf("%s:%d: `nodeNameOrOut` does not match pinned canonical definition (got %q)", rel, i+1, norm)
+			}
+		}
+		// Pin exact normalized body of `emitTypedCoreSteps` (Wave 4 shared step emitter).
+		if declName == "emitTypedCoreSteps" {
+			norm := strings.Join(strings.Fields(strings.Join(declRawLines, "\n")), " ")
+			if norm != canonicalEmitTypedCoreSteps {
+				return nil, fmt.Errorf("%s:%d: `emitTypedCoreSteps` does not match pinned canonical definition (got %q)", rel, i+1, norm)
 			}
 		}
 		// P0-4: `extractConstantNode` must never touch `opType`.
@@ -2585,24 +2599,25 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		return nil, err
 	}
 	allowedVane := map[string]bool{
-		"Vane/Frontend/Onnx.lean":              true,
-		"Vane/Frontend/OnnxSem.lean":           true,
-		"Vane/Frontend/VerifiedOp.lean":        true,
-		"Vane/Frontend/VerifiedOpWave2.lean":   true,
-		"Vane/Frontend/VerifiedOpWave3.lean":   true,
-		"Vane/Frontend/VerifiedOpWave4.lean":   true,
-		"Vane/Frontend/VerifiedOpWave5.lean":   true,
-		"Vane/Frontend/Lower.lean":             true,
-		"Vane/Spec/FrozenVerifiedOp.lean":      true,
-		"Vane/Spec/FrozenVerifiedOpWave2.lean": true,
-		"Vane/Spec/FrozenVerifiedOpWave3.lean": true,
-		"Vane/Spec/FrozenVerifiedOpWave4.lean": true,
-		"Vane/Spec/FrozenVerifiedOpWave5.lean": true,
-		"Vane/Proofs/VerifiedOp.lean":          true,
-		"Vane/Proofs/VerifiedOpWave2.lean":     true,
-		"Vane/Proofs/VerifiedOpWave3.lean":     true,
-		"Vane/Proofs/VerifiedOpWave4.lean":     true,
-		"Vane/Proofs/VerifiedOpWave5.lean":     true,
+		"Vane/Frontend/Onnx.lean":                  true,
+		"Vane/Frontend/OnnxSem.lean":               true,
+		"Vane/Frontend/VerifiedOp.lean":            true,
+		"Vane/Frontend/VerifiedOpWave2.lean":       true,
+		"Vane/Frontend/VerifiedOpWave3.lean":       true,
+		"Vane/Frontend/VerifiedOpWave4.lean":       true,
+		"Vane/Frontend/VerifiedOpWave5.lean":       true,
+		"Vane/Frontend/Lower.lean":                 true,
+		"Vane/Spec/FrozenVerifiedOp.lean":          true,
+		"Vane/Spec/FrozenVerifiedOpWave2.lean":     true,
+		"Vane/Spec/FrozenVerifiedOpWave3.lean":     true,
+		"Vane/Spec/FrozenVerifiedOpWave4.lean":     true,
+		"Vane/Spec/FrozenVerifiedOpWave4Math.lean": true,
+		"Vane/Spec/FrozenVerifiedOpWave5.lean":     true,
+		"Vane/Proofs/VerifiedOp.lean":              true,
+		"Vane/Proofs/VerifiedOpWave2.lean":         true,
+		"Vane/Proofs/VerifiedOpWave3.lean":         true,
+		"Vane/Proofs/VerifiedOpWave4.lean":         true,
+		"Vane/Proofs/VerifiedOpWave5.lean":         true,
 	}
 	allowedVerifiedOpRef := map[string]bool{
 		"Vane/Frontend/VerifiedOp.lean":   true,
@@ -2623,10 +2638,11 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		"Vane/Proofs/VerifiedOpWave3.lean":     true,
 	}
 	allowedVerifiedOpWave4Ref := map[string]bool{
-		"Vane/Frontend/VerifiedOpWave4.lean":   true,
-		"Vane/Frontend/Lower.lean":             true,
-		"Vane/Spec/FrozenVerifiedOpWave4.lean": true,
-		"Vane/Proofs/VerifiedOpWave4.lean":     true,
+		"Vane/Frontend/VerifiedOpWave4.lean":       true,
+		"Vane/Frontend/Lower.lean":                 true,
+		"Vane/Spec/FrozenVerifiedOpWave4.lean":     true,
+		"Vane/Spec/FrozenVerifiedOpWave4Math.lean": true,
+		"Vane/Proofs/VerifiedOpWave4.lean":         true,
 	}
 	allowedVerifiedOpWave5Ref := map[string]bool{
 		"Vane/Frontend/VerifiedOpWave5.lean":   true,
@@ -4421,6 +4437,12 @@ func checkWave4RegistryTheoremSig(name, sig string) bool {
 		return sigWave4SoftmaxDecomposeEqRe.MatchString(sig)
 	case "wave4_reduce_axes_shape_math":
 		return sigWave4ReduceAxesShapeMathRe.MatchString(sig)
+	case "wave4_argMaxMin_tensor_bridge":
+		return sigWave4ArgMaxMinBridgeRe.MatchString(sig)
+	case "wave4_softmax_math":
+		return sigWave4SoftmaxMathRe.MatchString(sig)
+	case "wave4_logSoftmax_math":
+		return sigWave4LogSoftmaxMathRe.MatchString(sig)
 	default:
 		return false
 	}
@@ -4429,7 +4451,7 @@ func checkWave4RegistryTheoremSig(name, sig string) bool {
 // checkVerifiedWave4Proofs structurally verifies that Vane/Proofs/VerifiedOpWave4.lean declares:
 //  1. No local `Vane.Spec` namespace or declaration shadowing;
 //  2. A top-level `theorem verifiedOpWave4Proof_<Op> : VerifiedOpWave4Proof "<Op>"` for EVERY op in wave4Ops;
-//  3. All 13 frozen Wave 4 soundness/completeness/nodup/disjointness/non-vacuity/math/equivalence theorems
+//  3. All 16 frozen Wave 4 soundness/completeness/nodup/disjointness/non-vacuity/math/bridge/equivalence theorems
 //     with exact anchored `: Vane.Spec.S_*` signatures.
 func checkVerifiedWave4Proofs(src, rel string, wave4Ops []string) ([]string, error) {
 	lexed, err := lexLeanDual(src, rel)
@@ -4475,6 +4497,9 @@ func checkVerifiedWave4Proofs(src, rel string, wave4Ops []string) ([]string, err
 		"wave4_size1_zero_math",
 		"wave4_softmax_decompose_eq",
 		"wave4_reduce_axes_shape_math",
+		"wave4_argMaxMin_tensor_bridge",
+		"wave4_softmax_math",
+		"wave4_logSoftmax_math",
 	}
 	for _, name := range requiredWave4Theorems {
 		sig, ok := sigs[name]
