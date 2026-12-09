@@ -1014,6 +1014,50 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     planConcatOp #[#[1, 0, 2, 2], #[1, 2, 2, 2]] (some 1)
   ) "must have all dims > 0")
 
+  -- ==========================================================================
+  -- 17. Cross-target H16 coverage (lower, eval, compile & verify on .h16)
+  -- ==========================================================================
+  tasks := tasks.push (fun () => checkOk "wave5 h16 smoke: Reshape, Transpose, Pad, DepthToSpace, Resize compile & verify on .h16" (do
+    -- 17a. Constant + Reshape + Transpose + Pad (constant 2.5) on .h16
+    let gb1 := pbGraph "w5_h16_pad"
+      #[pbVI "x" #[1, 2, 1, 2]] #[pbVI "y" #[1, 1, 4, 4]] #[]
+      #[
+        pbNode "Constant" "c_sh" #[] #["sh"] #[pbAttrInts "value_ints" #[1, 1, 2, 2]],
+        pbNode "Constant" "c_pads" #[] #["pads"] #[pbAttrInts "value_ints" #[0, 0, 1, 1, 0, 0, 1, 1]],
+        pbNode "Constant" "c_val" #[] #["cv"] #[pbAttrFloat "value_float" 2.5],
+        pbNode "Reshape" "rs0" #["x", "sh"] #["r0"],
+        pbNode "Transpose" "tr0" #["r0"] #["t0"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
+        pbNode "Pad" "pad0" #["t0", "pads", "cv"] #["y"] #[pbAttrString "mode" "constant"]
+      ]
+    let m1 ← parseOnnx (pbWrapModel 17 gb1)
+    let low1 ← lowerOnnx m1 { target := .h16, noFuse := true }
+    let [y1] ← evalLoweredSingle low1 #[mkF16TensorVal [1, 2, 1, 2] (f16Seq 4)] | throw "expected 1 output"
+    let want1 := #[
+      2.5, 2.5, 2.5, 2.5,
+      2.5, 1.0, 3.0, 2.5,
+      2.5, 2.0, 4.0, 2.5,
+      2.5, 2.5, 2.5, 2.5
+    ].map floatToF16
+    assertWordsEq "h16 Reshape+Transpose+Pad payload" (tensorValWords y1) want1
+    let co1 ← compileOnnx m1 { target := .h16, noFuse := true }
+    let _ ← verifyCompiledOnnx co1
+    -- 17b. DepthToSpace (DCR) + Resize (nearest 2x2) on .h16
+    let gb2 := pbGraph "w5_h16_d2s_rsz"
+      #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 1, 4, 8]]
+      #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
+      #[
+        pbNode "DepthToSpace" "d2s0" #["x"] #["mid"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"],
+        pbNode "Resize" "rsz0" #["mid", "", "sc"] #["y"] #[pbAttrString "mode" "nearest"]
+      ]
+    let m2 ← parseOnnx (pbWrapModel 17 gb2)
+    let low2 ← lowerOnnx m2 { target := .h16, noFuse := true }
+    let [y2] ← evalLoweredSingle low2 #[mkF16TensorVal [1, 4, 1, 2] (f16Seq 8)] | throw "expected 1 output"
+    if y2.shape != [1, 1, 4, 8] then throw s!"unexpected h16 D2S+Resize shape {y2.shape}"
+    let co2 ← compileOnnx m2 { target := .h16, noFuse := true }
+    let _ ← verifyCompiledOnnx co2
+    pure ()
+  ))
+
   runTasks parallel tasks
 
 end VerifiedOpWave5Tests
