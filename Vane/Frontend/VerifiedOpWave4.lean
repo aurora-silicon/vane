@@ -25,24 +25,27 @@ ANE-exact FP16 soundness proofs in `Vane/Proofs/VerifiedOpWave4.lean`:
    sentinel, and W-preserving C↔H transpose when reducing H with `W > 1`).
 
 Enforced structurally by `lean-guard legacy-ratchet` and formally by the frozen specifications in
-`Vane/Spec/FrozenVerifiedOpWave4.lean` and theorems in `Vane/Proofs/VerifiedOpWave4.lean`.
+`Vane/Spec/FrozenVerifiedOpWave4.lean` and `Vane/Spec/FrozenVerifiedOpWave4Math.lean` and theorems
+in `Vane/Proofs/VerifiedOpWave4.lean`.
 
 ## Semantic Caveats & Hardware Edge Cases
 - **`Reduce*` legacy default axes (`axes` omitted and `noop_with_empty_axes = 0`)**: follows Vane's
   batch-1 layout convention (`#[1, 2, 3]` for rank 4, `#[1]` for rank 2, `#[0, 1, 2]` for rank 3).
   On rank-2 or rank-4 tensors with batch `N > 1`, this intentionally omits axis `0` and diverges
   from strict ONNX all-axes reduction (runtime ANE tensors require `N = 1`).
-- **Size-1 exact-zero (`linearAct 0 0`) on `LogSoftmax` and `ArgMax`/`ArgMin`**: emits
-  `peChain (some +0.0) (some +0.0) none` (`0 * x + 0`). For every finite FP16 input this yields
-  exact `+0.0` (`S_wave4_size1_zero_math`), whereas on real ANE / IEEE-754 hardware non-finite
-  inputs (`±Inf`, `NaN`) evaluate `0 * ±Inf = NaN` (in the `F16Exact` machine model `0x7c00`/`0xfc00`
-  are finite dyadic `±2^16`, so `0 * ±2^16 = +0.0`).
-- **`ArgMax(+Inf)` / `ArgMin(-Inf)` non-finite inputs**: tie-breaking computes `work - extremum`
-  followed by `abs(sign(...))`. On real ANE / IEEE-754 hardware `(+Inf) - (+Inf) = NaN` and
-  `(-Inf) - (-Inf) = NaN`, so `±Inf` inputs produce `NaN` or the sentinel rather than the winning
-  index; in `Vane/Spec/Machine.lean`'s `F16Exact` model `0x7c00`/`0xfc00` decode as dyadic `±2^16`,
-  yielding `0x0000` for `±Inf - ±Inf`. All mathematical correctness and tensor-bridge theorems in
-  `Vane/Spec/FrozenVerifiedOpWave4.lean` are therefore explicitly scoped to finite FP16 inputs.
+- **Finite-input scope & exponent-31 (`±Inf` / `NaN`) words**: all Wave 4 mathematical proofs
+  (`wave4_argMaxMin_math`, `wave4_argMaxMin_tensor_bridge`, `wave4_size1_zero_math`,
+  `wave4_softmax_math`, `wave4_logSoftmax_math`) in `Vane/Spec/FrozenVerifiedOpWave4.lean` and
+  `Vane/Spec/FrozenVerifiedOpWave4Math.lean` are scoped strictly to **finite FP16 inputs**
+  (`f16IsFinite`, exponent `< 31`). Under the pinned PE machine model (`Vane/Spec/Machine.lean`,
+  `F16Exact.ofBits`, backed by 136/136 H16 PE arithmetic checks in `Vane/Spec/EVIDENCE.md`),
+  exponent-31 patterns decode as the finite extended dyadic binade `±(1 + frac/1024) * 2^16`, so
+  `0x7c00 - 0x7c00 = 0x0000` (giving the winning index for `ArgMax(+Inf)` / `ArgMin(-Inf)`, pinned
+  in `Test/VerifiedOpWave4.lean`), `0 * 0x7c00 = 0x0000` for size-1 `linearAct 0 0`
+  (`peChain (some +0.0) (some +0.0) none`), and NaN bit patterns such as `0x7e00` decode as
+  `1.5 * 2^16 > 0x7c00` (non-finite / NaN `ArgMax`/`ArgMin` behavior is outside the finite-input
+  theorem scope and unspecified). End-to-end ANE silicon behavior on exponent-31 inputs for these
+  `ArgMax`/`ArgMin`/size-1 lowering paths has not been measured on device.
 -/
 
 namespace Vane.Frontend.VerifiedOpWave4

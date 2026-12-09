@@ -446,6 +446,7 @@ private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
   else s!"{nd.opType.toLower}_{idx}"
 
+-- Callers must pass non-empty `steps` (`steps.size > 0`, since `outVid := baseId + steps.size - 1`).
 private def emitTypedCoreSteps (lbl : String) (xVid baseId : ValueId)
     (steps : Array TypedCoreStep)
     (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) :

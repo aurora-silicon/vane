@@ -6547,7 +6547,8 @@ theorem wave4_logSoftmax_math : Vane.Spec.S_wave4_logSoftmax_math := by
     obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hy
     exact w4_peF16Binary_sub_nonPos_nonNeg s _ (hShNP s hs) hLsNN
 
-/-- Bundle witnessing all 16 frozen specifications in `Vane.Spec.FrozenVerifiedOpWave4`. -/
+/-- Bundle witnessing all 16 frozen specifications in `Vane.Spec.FrozenVerifiedOpWave4` (Specs 1–13)
+    and `Vane.Spec.FrozenVerifiedOpWave4Math` (Specs 14–16). -/
 theorem verifiedOpWave4_frozen_bundle :
     S_wave4_reduce_sound ∧
     S_wave4_softmax_sound ∧

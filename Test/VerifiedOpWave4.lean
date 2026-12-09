@@ -631,9 +631,13 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
     lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
   ) "allow-view-ops")
 
-  -- 7. Pin documented ANE machine-model (`F16Exact`) behavior for ArgMax(+Inf) / ArgMin(-Inf).
-  --    Note: real ANE / IEEE-754 hardware evaluates ±Inf - ±Inf = NaN (yielding NaN/sentinel),
-  --    whereas `F16Exact.ofBits` decodes `0x7c00`/`0xfc00` as dyadic `±2^16`, giving `0x0000`.
+  -- 7. Pin pinned PE machine-model (`Vane/Spec/Machine.lean`, `F16Exact`) behavior for exponent-31
+  --    words (`0x7c00` / `0xfc00`) in `ArgMax(+Inf)` / `ArgMin(-Inf)`: `F16Exact.ofBits` decodes
+  --    exponent-31 patterns as the finite extended dyadic binade `±(1 + frac/1024) * 2^16`, so
+  --    `0x7c00 - 0x7c00 = 0x0000` (giving the winning index) while NaN patterns such as `0x7e00`
+  --    decode as `1.5 * 2^16 > 0x7c00` (outside the finite-input theorem scope and unspecified).
+  --    End-to-end ANE silicon behavior on exponent-31 inputs for these ArgMax/ArgMin lowering
+  --    paths has not been measured on device.
   tasks := tasks.push (fun () => checkOk "wave4: pin F16Exact machine-model behavior for ArgMax(+Inf) / ArgMin(-Inf)" (do
     let tyInf : TensorType := { shape := #[1, 1, 1, 4], dtype := .fp16 }
     let posInfVal := mkF16TensorVal [1, 1, 1, 4] #[0x3c00, 0x7c00, 0x4000, 0x7c00] -- [1.0, +Inf, 2.0, +Inf]

@@ -17,11 +17,11 @@ spec-owned definitions:
     `natToF16Exact bestIdx`;
 15. `S_wave4_softmax_math`: independent finite-FP16 mathematical properties of `Softmax`
     (unconditional max-shift `≤ 0` with `0` attained at max, unconditional PE `invSum ∈ [0, 1]`
-    over `peRedInvTable`, unconditional PE `mul` closure on `[0, 1]`, and end-to-end `[0, 1]`
+    over `peRedInvTable`, unconditional PE `mul` closure on `[0, 1]`, and slice-level `[0, 1]`
     output bounds for both PE 5-step and NE 6-step paths under `Wave4SoftmaxLutBounds`);
 16. `S_wave4_logSoftmax_math`: independent finite-FP16 mathematical properties of `LogSoftmax`
     (unconditional PE `sum ≥ 1` and NE Q15.16 `sum ≥ 1`, unconditional `ln(2)` scaling and final
-    subtraction `[-Inf, 0] - [0, +Inf] ⊆ [-Inf, 0]`, and end-to-end `≤ 0` output bounds for both
+    subtraction `[-Inf, 0] - [0, +Inf] ⊆ [-Inf, 0]`, and slice-level `≤ 0` output bounds for both
     PE and NE paths under `Wave4LogSoftmaxLutBounds`).
 
 ## Scope & Honest Framing Notes (Follow-Up Clarifications)
@@ -33,22 +33,23 @@ spec-owned definitions:
   such as `[1, 0, 2, 2]` are rejected fail-closed at ONNX shape loading).
 - **`Softmax` / `LogSoftmax` LUT boundary**: because `Vane.Lut.buildLutTable` uses opaque `Float`
   primitives, the max-shift, PE `invSum`/`sum`, NE Q15.16 `sum`, and PE `mul`/`sub` steps are
-  proven unconditionally in the Lean kernel, while the end-to-end slice range bounds (`[0, 1]` for
+  proven unconditionally in the Lean kernel, while the slice-level range bounds (`[0, 1]` for
   `Softmax`, `≤ 0` for `LogSoftmax`) are parameterized over the explicit LUT range contracts
   `Wave4SoftmaxLutBounds` / `Wave4LogSoftmaxLutBounds`, which are exhaustively checked across all
   65,536 FP16 words against the production `.exp`, `.inverse`, and `.log2` ANE LUT tables in
   `Test/VerifiedOpWave4.lean`.
-- **Size-1 `linearAct 0 0` non-finite behavior**: `peChain (some +0.0) (some +0.0) none` (used by
-  non-legacy `LogSoftmax` and `ArgMax`/`ArgMin` when `axisDim = 1`) maps every finite FP16 input
-  to exact `+0.0` (`S_wave4_size1_zero_math`), whereas on real ANE / IEEE-754 hardware non-finite
-  inputs (`±Inf`, `NaN`) evaluate `0 * ±Inf = NaN` (in `Vane/Spec/Machine.lean`'s `F16Exact` model,
-  `0x7c00`/`0xfc00` decode as dyadic `±2^16`, so `0 * ±2^16 = +0.0`).
-- **`ArgMax(+Inf)` / `ArgMin(-Inf)` non-finite behavior**: on real ANE / IEEE-754 silicon,
-  `(+Inf) - (+Inf) = NaN` and `(-Inf) - (-Inf) = NaN`, yielding `NaN` or the sentinel rather than
-  the winning index; in `Vane/Spec/Machine.lean`'s `F16Exact` model, `0x7c00`/`0xfc00` are
-  represented as finite dyadic `±2^16`, so `0x7c00 - 0x7c00` evaluates to `+0.0` (pinned by a
-  dedicated test in `Test/VerifiedOpWave4.lean`). All mathematical and tensor-bridge proofs for
-  `ArgMax`/`ArgMin` are therefore explicitly scoped to finite FP16 inputs.
+- **Finite-input scope & exponent-31 (`±Inf` / `NaN`) words**: all Wave 4 mathematical proofs
+  (`wave4_argMaxMin_math`, `wave4_argMaxMin_tensor_bridge`, `wave4_size1_zero_math`,
+  `wave4_softmax_math`, `wave4_logSoftmax_math`) are scoped strictly to **finite FP16 inputs**
+  (`f16IsFinite`, exponent `< 31`). Under the pinned PE machine model (`Vane/Spec/Machine.lean`,
+  `F16Exact.ofBits`, backed by 136/136 H16 PE arithmetic checks in `Vane/Spec/EVIDENCE.md`),
+  exponent-31 patterns decode as the finite extended dyadic binade `±(1 + frac/1024) * 2^16`, so
+  `0x7c00 - 0x7c00 = 0x0000` (giving the winning index for `ArgMax(+Inf)` / `ArgMin(-Inf)`, pinned
+  in `Test/VerifiedOpWave4.lean`), `0 * 0x7c00 = 0x0000` for size-1 `linearAct 0 0`
+  (`peChain (some +0.0) (some +0.0) none`), and NaN bit patterns such as `0x7e00` decode as
+  `1.5 * 2^16 > 0x7c00` (non-finite / NaN `ArgMax`/`ArgMin` behavior is outside the finite-input
+  theorem scope and unspecified). End-to-end ANE silicon behavior on exponent-31 inputs for these
+  `ArgMax`/`ArgMin`/size-1 lowering paths has not been measured on device.
 
 Does not import `Vane.Verify` or any backend module; keeps `Vane.Verify` TCB unchanged (5 modules).
 -/
@@ -176,7 +177,7 @@ def Wave4LogSoftmaxLutBounds (expAct log2Act : NeActOpDesc) : Prop :=
         (b) Unconditional PE `invSum` range: for any slice `ex` in `[0.0, 1.0]` containing `1.0`,
             `evalWave4PeSliceInvSum ex ∈ [0.0, 1.0]` (using pure zero-`Float` `peRedInvTable`);
         (c) Unconditional PE `mul` closure: `[0.0, 1.0] * [0.0, 1.0] ⊆ [0.0, 1.0]`;
-        (d) End-to-end Softmax slice `[0.0, 1.0]` range (both PE `invSum` 5-step path and NE
+        (d) Slice-level Softmax `[0.0, 1.0]` range (both PE `invSum` 5-step path and NE
             channel-sum + `inverse` LUT 6-step path) for every non-empty finite FP16 slice under
             `Wave4SoftmaxLutBounds`. -/
 def S_wave4_softmax_math : Prop :=
@@ -216,7 +217,7 @@ def S_wave4_softmax_math : Prop :=
         (b) Unconditional `ln(2)` scaling and final subtraction: `peChain(none, none, f16Ln2)` maps
             `+0.0` to `+0.0` and preserves `[0.0, +Inf]`, and `peF16Binary .sub` of `[-Inf, 0.0]`
             minus `[0.0, +Inf]` stays in `[-Inf, 0.0]` (`≤ 0.0`);
-        (c) End-to-end LogSoftmax slice `≤ 0.0` upper bound (both PE `sum` and NE channel `sum`
+        (c) Slice-level LogSoftmax `≤ 0.0` upper bound (both PE `sum` and NE channel `sum`
             paths) for every non-empty finite FP16 slice under `Wave4LogSoftmaxLutBounds`. -/
 def S_wave4_logSoftmax_math : Prop :=
   (∀ ex : List UInt16, 1 ≤ ex.length →
