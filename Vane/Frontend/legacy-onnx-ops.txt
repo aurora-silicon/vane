@@ -12,30 +12,14 @@
 #   3. Every entry here MUST correspond to an active dispatch in Vane/Frontend/Lower.lean.
 #      When a legacy operator is migrated and proven, REMOVE it here
 #      so the legacy set monotonically shrinks toward zero.
-AveragePool
-BatchNormalization
 Concat
 Constant
-Conv
-ConvTranspose
 DepthToSpace
-DequantizeLinear
 Expand
 Flatten
-Gather
-Gemm
-GlobalAveragePool
-GlobalMaxPool
-GroupNormalization
-InstanceNormalization
-LayerNormalization
-MatMul
-MaxPool
 Pad
-RMSNormalization
 Reshape
 Resize
-SimplifiedLayerNormalization
 Slice
 SpaceToDepth
 Split

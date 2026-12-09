@@ -687,7 +687,19 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.wave4_argMaxMin_math, "f0f10b89d63abe75b47b69567a8938430290e86374243b248031a39b1b3b3a83"),
   (`Vane.Proofs.wave4_size1_zero_math, "9ba6f7470b5f00cdc18a27abce758b7d2abc61ae05dcb77a2a5f2004361f9d10"),
   (`Vane.Proofs.wave4_softmax_decompose_eq, "01aeea03bbab4ebf370b7c9f14ad773c8cf96d123224168fc5c60285729cff26"),
-  (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2")
+  (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2"),
+  (`Vane.Proofs.wave6_conv_sound, "40bc4c376d02a9e8acd6f8f0171756fa0fb883840e532bd3e6c83b0a388af4e6"),
+  (`Vane.Proofs.wave6_pool_sound, "358deb4042471990621a5de4f140113086c87d1a755f74f38b1c821dcd3033c2"),
+  (`Vane.Proofs.wave6_linear_sound, "e0a923878041137b122f7e6788221b1110c31c51c345a9c11f66a91292a4fcab"),
+  (`Vane.Proofs.wave6_batchNorm_sound, "b003ed538114874889b9aa4efe84664019d2514121127f76238909751676808c"),
+  (`Vane.Proofs.wave6_layerRmsNorm_sound, "fc18ae95918f7f3df651ea5ec1f1c5f191d34b5af04f07b4c59f882b41928b09"),
+  (`Vane.Proofs.wave6_instanceGroupNorm_sound, "17cabccf0637c2c7450f9463e13dcd654cdbc58a5987a866d6562d45dbf98617"),
+  (`Vane.Proofs.wave6_gather_sound, "fbe491bd2bb845baccbc0fbb4984fb68e25ebeb2f90415c0834e9906cb9eae1a"),
+  (`Vane.Proofs.wave6_dequantizeLinear_sound, "6e060641d6d8a4f4f99bcf95022dd1e7932db84753c7ca72ddbd62ad48137b1f"),
+  (`Vane.Proofs.verifiedOnnxOpsWave6_nodup, "f3d41206343daaa8234eac54ae969e697988df9dbfd058b78d0d77960869c553"),
+  (`Vane.Proofs.verifiedOnnxOpsWave6_disjoint, "8ebf3517c89a6d84462b2c2eac6da21a33e72a3df39f4654b8141b12c154dc63"),
+  (`Vane.Proofs.verifiedOnnxOpsWave6_complete, "d3f0adb1d32dc0d8ebaa3d3d75af58266c030ddb090c3c30ab99522f7b53eccb"),
+  (`Vane.Proofs.wave6_nonvacuous, "117388fb3ad61180e68efd49698df5b9d519cbfe531c9837e36709a65f7404a3")
 ]
 
 structure Report where

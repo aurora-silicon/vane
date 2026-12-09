@@ -38,3 +38,4 @@ public import Vane.Proofs.VerifiedOpWave2
 public import Vane.Proofs.UnifiedChain
 public import Vane.Proofs.VerifiedOpWave3
 public import Vane.Proofs.VerifiedOpWave4
+public import Vane.Proofs.VerifiedOpWave6
