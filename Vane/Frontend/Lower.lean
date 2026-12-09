@@ -446,6 +446,19 @@ private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
   else s!"{nd.opType.toLower}_{idx}"
 
+private def emitTypedCoreSteps (lbl : String) (xVid baseId : ValueId)
+    (steps : Array TypedCoreStep)
+    (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) :
+    Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId × ValueId :=
+  let (nodes', tyOf') := (List.range steps.size).foldl (fun (accN, accT) k =>
+    let step := steps[k]!
+    let stepVid := baseId + k
+    let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+    (accN.push { name := step.nodeName lbl, op := .core step.op, inputs := stepInps, outputs := #[(stepVid, step.outTy)] },
+     accT.push (stepVid, step.outTy))
+  ) (nodes, tyOf)
+  (nodes', tyOf', baseId + steps.size, baseId + steps.size - 1)
+
 /-- Compute concrete ONNX `ConvTranspose` pads `[pT, pL, pB, pR]` and output spatial dims `(ho, wo)`. -/
 private def computeConvTransposePads
     (h w kh kw sh sw dh dw opH opW : Nat)
@@ -4068,20 +4081,11 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
         let some steps ← (lowerVerifiedLogSoftmaxOp? nd.opType nd.attributes legacySoftmax opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified LogSoftmax returned none"
-        let baseId := nextId
-        for k in [:steps.size] do
-          let step := steps[k]!
-          let stepVid := baseId + k
-          let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
-          nodes := nodes.push {
-            name := step.nodeName lbl
-            op := .core step.op
-            inputs := stepInps
-            outputs := #[(stepVid, step.outTy)]
-          }
-          tyOf := tyOf.push (stepVid, step.outTy)
-        nextId := baseId + steps.size
-        valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+        let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+        nodes := nodes'
+        tyOf := tyOf'
+        nextId := nextId'
+        valOf := setAssoc valOf out0 outVid
       else if (parseArgExtremumOp? nd.opType).isSome then
         if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
         let some va ← (validateArgExtremumAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}"
@@ -4119,20 +4123,11 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
           let some steps ← (lowerVerifiedArgExtremumOp? nd.opType nd.attributes opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
             | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
-          let baseId := nextId
-          for k in [:steps.size] do
-            let step := steps[k]!
-            let stepVid := baseId + k
-            let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
-            nodes := nodes.push {
-              name := step.nodeName lbl
-              op := .core step.op
-              inputs := stepInps
-              outputs := #[(stepVid, step.outTy)]
-            }
-            tyOf := tyOf.push (stepVid, step.outTy)
-          nextId := baseId + steps.size
-          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+          let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nextId'
+          valOf := setAssoc valOf out0 outVid
       else
       match nd.opType with
       | "DequantizeLinear" =>
