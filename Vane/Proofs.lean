@@ -37,3 +37,4 @@ public import Vane.Proofs.VerifyTileView
 public import Vane.Proofs.VerifiedOpWave2
 public import Vane.Proofs.UnifiedChain
 public import Vane.Proofs.VerifiedOpWave3
+public import Vane.Proofs.VerifiedOpWave4

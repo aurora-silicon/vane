@@ -19,10 +19,12 @@ const (
 	legacyVerifiedOpPath      = "Vane/Frontend/VerifiedOp.lean"
 	legacyVerifiedOpWave2Path = "Vane/Frontend/VerifiedOpWave2.lean"
 	legacyVerifiedOpWave3Path = "Vane/Frontend/VerifiedOpWave3.lean"
+	legacyVerifiedOpWave4Path = "Vane/Frontend/VerifiedOpWave4.lean"
 	legacyAllowlistPath       = "Vane/Frontend/legacy-onnx-ops.txt"
 	legacyProofsPath          = "Vane/Proofs/VerifiedOp.lean"
 	legacyProofsWave2Path     = "Vane/Proofs/VerifiedOpWave2.lean"
 	legacyProofsWave3Path     = "Vane/Proofs/VerifiedOpWave3.lean"
+	legacyProofsWave4Path     = "Vane/Proofs/VerifiedOpWave4.lean"
 
 	canonicalNodeNameOrOut = `private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String := if !nd.name.isEmpty then nd.name else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]! else s!"{nd.opType.toLower}_{idx}"`
 
@@ -51,133 +53,148 @@ const (
 )
 
 var (
-	onnxOpIdentRe               = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
-	strictQuotedOpRe            = regexp.MustCompile(`^"([A-Za-z][A-Za-z0-9_]*)"$`)
-	plainIdentPatRe             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_']*$`)
-	quotedStrRe                 = regexp.MustCompile(`"([^"\\]*)"`)
-	opTypeCmpFwdMaskRe          = regexp.MustCompile(`\bnd\.opType\s*==\s*"([^"]*)"`)
-	opTypeCmpRevMaskRe          = regexp.MustCompile(`"([^"]*)"\s*==\s*nd\.opType\b`)
-	outsideOpTypeCmpFwdRe       = regexp.MustCompile(`\b(?:nd\.)?opType\s*==\s*"([^"]*)"`)
-	outsideOpTypeCmpRevRe       = regexp.MustCompile(`"([^"]*)"\s*==\s*(?:nd\.)?opType\b`)
-	opTypeNeqRe                 = regexp.MustCompile(`(?:\b(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\s*!=|!=\s*(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\b)`)
-	preMatchOpBranchRe          = regexp.MustCompile(`^\s*(?:else\s+)?if\s+nd\.opType\s*==\s*"([A-Za-z][A-Za-z0-9_]*)"\s+then(?:\s+\(\))?\s*$`)
-	verifiedDefRe               = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOps\b`)
-	verifiedWave2DefRe          = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOpsWave2\b`)
-	verifiedWave3DefRe          = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOpsWave3\b`)
-	decodeFnDefRe               = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+decodeOnnxToHighGraph\b`)
-	decodeFnHeaderFullRe        = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:(?:\s+Except\s+String\s+\(SSAGraph\s+HighOp\s*×\s*Nat\s*×\s*Nat\)\s*:=\s*do)?$`)
-	decodeFnHeaderUnitRe        = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s*:\s*Unit\s*:=$`)
-	lowerOnnxHeaderFullRe       = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+lowerOnnx\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:\s*Except\s+String\s+LowerResult\s*:=\s*do$`)
-	lowerOnnxHeaderUnitRe       = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+lowerOnnx\s*:\s*Unit\s*:=\s*\(\)$`)
-	compileOnnxHeaderFullRe     = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+compileOnnx\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:\s*Except\s+String\s+CompiledOnnx\s*:=\s*do$`)
-	topLevelDeclRe              = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local|meta)\s+)*(?:(?:def|theorem|lemma|opaque|structure|inductive|abbrev|class|instance|namespace|mutual)\s+[A-Za-z_«]|end(?:\s|$))`)
-	topLevelDeclNameRe          = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local|meta)\s+)*(?:def|theorem|lemma|opaque|structure|inductive|abbrev|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
-	topLevelTheoremRe           = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:public|private|protected|noncomputable|meta|local|scoped)\s+)*theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b`)
-	matchOpTypeStartRe          = regexp.MustCompile(`\bmatch\s+nd\.opType\s+with\b`)
-	outsideMatchOpTypeRe        = regexp.MustCompile(`\bmatch\s+(?:nd\.)?opType\s+with\b`)
-	rawOpenEndedMatchWithRe     = regexp.MustCompile(`\bmatch\b.*\bwith\s*$`)
-	openEndedMatchWithRe        = regexp.MustCompile(`^\s*(?:let\s+[^=←\n]+(?::=|←)\s*|return\s+|pure\s+|else\s+)?(?:\(\s*)?match\b.*\bwith\s*$`)
-	anyMatchWithRe              = regexp.MustCompile(`\bmatch\b.*\bwith\b`)
-	ifThenMatchWithRe           = regexp.MustCompile(`\bif\b.*\bthen\b.*\bmatch\b.*\bwith\b`)
-	elseWordRe                  = regexp.MustCompile(`\belse\b`)
-	nestedStringPatRe           = regexp.MustCompile(`^\|\s*"`)
-	allowedNestedStrMatchRe     = regexp.MustCompile(`^(?:let\s+padMode\s*:\s*PoolPad\s*←\s*match\s+autoPad\s+with|.*\bmatch\s+nd\.opType\s+with)$`)
-	catchAllUnsupportedRe       = regexp.MustCompile(`^throw\s+s!"[^"]*unsupported ONNX operator[^"]*"$`)
-	allowedNdOpTypeRe           = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedCompositeUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes|evalCompositeUnaryConstF64\?\s+nd\.opType\s+nd\.attributes|checkVerifiedPassthroughMode\s+nd\.opType|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|isVerifiedPassthroughOp|parsePassthroughOp\?|parseParamUnaryCoreOp\?|parseHighUnaryOp\?|parseCompareOp\?|lowerVerifiedCompareOp\?|parseLogicOp\?|lowerVerifiedLogicOp\?|isVerifiedWhereOp|lowerVerifiedWhereOp\?|isVerifiedPReluOp|lowerVerifiedPReluOp\?|isVerifiedCastOp)\s+nd\.opType)\b`)
-	allowedThrowFormatRe        = regexp.MustCompile(`^\s*(?:\|\s*(?:[^;]+=>\s*)?)?(?:if\s+.+\s+then\s+)?(throw\s+s!")`)
-	rawOpTypeWordRe             = regexp.MustCompile(`\bopType\b`)
-	onnxAstWordRe               = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\b`)
-	onnxModelOrGraphWordRe      = regexp.MustCompile(`\b(?:OnnxGraph|OnnxModel)\b`)
-	otherVaneForbiddenWordRe    = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel|opType)\b`)
-	onnxBinderRe                = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_']*\s+)*[A-Za-z_][A-Za-z0-9_']*)\s*:\s*(?:Vane\.Frontend\.Onnx\.)?(?:OnnxNode|OnnxGraph|OnnxModel)\b[^)\}\]]*[\)\}\]]`)
-	anyPosProjGe2Re             = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_']*\.(?:[2-9]|\d{2,})\b`)
-	structOpTypeDestructRe      = regexp.MustCompile(`\{[^}]*\bopType\s*:=`)
-	ndPositionalProjRe          = regexp.MustCompile(`\bnd\.\d+\b`)
-	ndAnonDestructRe            = regexp.MustCompile(`⟨[^⟩]*⟩\s*:=\s*nd\b`)
-	onnxEliminatorRe            = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\.(?:mk|casesOn|rec|recOn|brecOn|noConfusion|noConfusionType|below|ibelow)\b`)
-	ndMatchDestructRe           = regexp.MustCompile(`\bmatch\s+nd\s+with\b`)
-	ndWordRe                    = regexp.MustCompile(`\bnd\b`)
-	ndDirectFieldRe             = regexp.MustCompile(`\bnd\.(?:(?:opType|inputs|outputs|attributes|name|attrFloat|attrInt|attrStringChecked)|(?:attr|attrInts|attrFloats|attrTensor)\?)($|[^A-Za-z0-9_'!?])`)
-	constBranchHeaderRe         = regexp.MustCompile(`^(?:else\s+)?if\s+nd\.opType\s*==\s*"Constant"\s+then$`)
-	tryOrCatchWordRe            = regexp.MustCompile(`\b(?:try|catch)\b`)
-	dotNodesRe                  = regexp.MustCompile(`\.nodes\b`)
-	dotGraphRe                  = regexp.MustCompile(`\.graph\b`)
-	stPrimeNodesRe              = regexp.MustCompile(`\bst'\.nodes\b`)
-	ctxWordRe                   = regexp.MustCompile(`\bctx\b`)
-	ctxParamDeclRe              = regexp.MustCompile(`\((?:[A-Za-z_][A-Za-z0-9_']*\s+)*ctx\s*:\s*String\)`)
-	ctxHelperSigStartRe         = regexp.MustCompile(`^\s*let\s+(getTy|materializeFloatConst|lookupRuntime)\s*:=\s*fun\b`)
-	ctxTrailingHelperRe         = regexp.MustCompile(`^\s*(?:let\s+(?:[A-Za-z_][A-Za-z0-9_']*|\(\s*[A-Za-z_][A-Za-z0-9_']*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_']*)*\s*\))\s*←\s*)?(?:lookupRuntime|materializeFloatConst|getTy)\s+((?:[A-Za-z_][A-Za-z0-9_']*(?:\[\d+\]!?)?\s+)+)ctx\s*$`)
-	ctxVerifiedMapErrorRe       = regexp.MustCompile(`(?:\(\s*←\s*\(\s*(?:lowerVerifiedUnaryOpWithAttrs\?|lowerVerifiedCompositeUnaryCoreOp\?)\s+nd\.opType\s+nd\.attributes\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)|\(\s*(?:lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes\s+optMin\?\s+optMax\?|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes\s+optExp\?|checkVerifiedPassthroughMode\s+nd\.opType\s+\(some\s+tmBs\[0\]!\)|classifyCastTarget\?\s+nd\.attributes|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes)\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*")`)
-	lblWordRe                   = regexp.MustCompile(`\blbl\b`)
-	lblNameFieldRe              = regexp.MustCompile(`^\s*name\s*:=\s*(?:lbl|(?:step|stp)\.nodeName\s+(?:lbl|s!"\{lbl\}\s*")|s!"\{lbl\}\s*")(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
-	opTypeParamDeclRe           = regexp.MustCompile(`\(\s*opType\s*:\s*String\s*\)`)
-	emitCompareOpTypeRe         = regexp.MustCompile(`\bemitCompareIR\s+opType\b`)
-	modelWordRe                 = regexp.MustCompile(`\bmodel\b`)
-	modelAllowedFieldRe         = regexp.MustCompile(`\bmodel\.(?:hasGraph|defaultOpsetVersion)\b`)
-	modelGraphOutputsRe         = regexp.MustCompile(`\bmodel\.graph\.outputs\b`)
-	aneProgGraphInputsRe        = regexp.MustCompile(`\baneProg\.graph\.inputs\b`)
-	gNodesRe                    = regexp.MustCompile(`\bg\.nodes\b`)
-	gWordRe                     = regexp.MustCompile(`\bg\b`)
-	gAllowedFieldRe             = regexp.MustCompile(`\bg\.(?:outputs|name|initializers|inputs)\b`)
-	modelGraphNodesRe           = regexp.MustCompile(`\b(?:model\.graph\.nodes|OnnxGraph\.nodes|OnnxModel\.graph|OnnxGraph\.mk|OnnxModel\.mk)\b`)
-	modelOrGPosProjRe           = regexp.MustCompile(`\b(?:model|g)\.\d+\b`)
-	modelOrGDestructRe          = regexp.MustCompile(`(?:⟨[^⟩]*⟩\s*:=\s*(?:model|g)\b|\bmatch\s+(?:model|g)\s+with\b)`)
-	namespaceDeclRe             = regexp.MustCompile(`\bnamespace\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
-	proofsForbiddenDeclRe       = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_verifiedOnnxOps_|VerifiedOpProof|Vane\.Spec\.)`)
-	proofsWave2ForbiddenDeclRe  = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_wave2_|S_verifiedOnnxOpsWave2_|VerifiedOpWave2Proof|Vane\.Spec\.)`)
-	proofsWave3ForbiddenDeclRe  = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_wave3_|S_verifiedOnnxOpsWave3_|VerifiedOpWave3Proof|Vane\.Spec\.)`)
-	anyDeclHeadRe               = regexp.MustCompile(`\b(?:def|abbrev|opaque|theorem|lemma|structure|inductive|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.!?]*)`)
-	letKeywordRe                = regexp.MustCompile(`\blet\b`)
-	haveKeywordRe               = regexp.MustCompile(`\bhave\b`)
-	funKeywordRe                = regexp.MustCompile(`\bfun\b`)
-	forKeywordRe                = regexp.MustCompile(`\bfor\b`)
-	inKeywordRe                 = regexp.MustCompile(`\bin\b`)
-	forBinderRe                 = regexp.MustCompile(`\bfor\s+([A-Za-z_][A-Za-z0-9_'.!?]*)\s+in\b`)
-	typedBinderRe               = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_'.!?]*\s+)*[A-Za-z_][A-Za-z0-9_'.!?]*)\s*:`)
-	renamingWordRe              = regexp.MustCompile(`\brenaming\b`)
-	exportWordRe                = regexp.MustCompile(`\bexport\b`)
-	importWordRe                = regexp.MustCompile(`\bimport\b`)
-	openWordRe                  = regexp.MustCompile(`\bopen\b`)
-	hidingWordRe                = regexp.MustCompile(`\bhiding\b`)
-	stdlibShadowPrefixRe        = regexp.MustCompile(`(?:^|\.)(?:String|ByteArray|Array|Except|Option|List|Nat|UInt8|UInt16|UInt32|UInt64|Int|Char|IO|System)\.`)
-	lowerForbiddenDeclPrefixRe  = regexp.MustCompile(`(?:^|\.)(?:_root_|Vane\.Frontend\.Onnx|OnnxNode|OnnxGraph|OnnxModel)\.`)
-	forbiddenInstanceOrSyntaxRe = regexp.MustCompile(`\b(?:instance|attribute|macro|macro_rules|syntax|elab|elab_rules|notation|infix|infixl|infixr|prefix|postfix)\b`)
-	instanceKeywordRe           = regexp.MustCompile(`\binstance\b`)
-	attrInstanceRe              = regexp.MustCompile(`(?:attribute\s*\[|@\[)[^\]]*\binstance\b`)
-	forbiddenTypeclassInstRe    = regexp.MustCompile(`\b(?:(?:BEq|DecidableEq|ToString)\s+\(?\s*String\s*\)?|MonadExcept)\b`)
-	topLevelCmdStartRe          = regexp.MustCompile(`^(?:(?:import|open|public|private|protected|namespace|section|end|def|theorem|lemma|structure|inductive|abbrev|mutual|set_option|variable|universe|noncomputable|partial|unsafe|class|instance|export|attribute)\b|@\[|#)`)
-	canonicalLowerExportRe      = regexp.MustCompile(`\bexport\s+Vane\.IR\s*\(\s*PowKind\s+powKindToF64Bits\s+classifyPowBits\s+classifyPowExponent\s+GeluApprox\s+classifyGeluApprox\s+isValidLayerNormParamShape\s*\)`)
-	whereWordRe                 = regexp.MustCompile(`\bwhere\b`)
-	allowedTypeWhereLineRe      = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public)\s+)*(?:structure|inductive|class)\s+[A-Za-z_][A-Za-z0-9_'.]*\s+where\s*$`)
-	throwFollowedByStrRe        = regexp.MustCompile(`^\s*(?:s!)?"`)
-	anyIdentPosProjRe           = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_']*\.\d+\b`)
-	onnxStructPatArmRe          = regexp.MustCompile(`\|[^=\n]*\{[^}\n]*:=[^}\n]*\}[^=\n]*=>`)
-	sigAllSoundFrozenRe         = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_all_sound$`)
-	sigCompleteUnaryFrozen      = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_unary$`)
-	sigCompleteBinFrozen        = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_binary$`)
-	sigNodupFrozenRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_nodup$`)
-	sigDisjointFrozenRe         = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_unary_binary_disjoint$`)
-	sigWave2ParamSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_paramUnaryCore_sound$`)
-	sigWave2CompositeSoundRe    = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_compositeUnaryCore_sound$`)
-	sigWave2HighSoundRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_highUnary_sound$`)
-	sigWave2PassthroughRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_passthrough_sound$`)
-	sigWave2NodupRe             = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_nodup$`)
-	sigWave2DisjointRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_disjoint_wave1$`)
-	sigWave2CompleteRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_complete$`)
-	sigWave2NonvacuousRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_nonvacuous$`)
-	sigWave3CompareSoundRe      = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_compare_sound$`)
-	sigWave3LogicSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_logic_sound$`)
-	sigWave3WhereSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_where_sound$`)
-	sigWave3PReluSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_prelu_sound$`)
-	sigWave3CastSoundRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_cast_sound$`)
-	sigWave3NodupRe             = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_nodup$`)
-	sigWave3DisjointRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_disjoint$`)
-	sigWave3CompleteRe          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_complete$`)
-	sigWave3NonvacuousRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_nonvacuous$`)
-	sigWave3CompareMathRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_compare_math$`)
-	sigWave3LogicCastMathRe     = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_logic_cast_math$`)
-	sigWave3WhereMathRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_where_math$`)
-	sigWave3PReluMathRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_prelu_math$`)
+	onnxOpIdentRe                 = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+	strictQuotedOpRe              = regexp.MustCompile(`^"([A-Za-z][A-Za-z0-9_]*)"$`)
+	plainIdentPatRe               = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_']*$`)
+	quotedStrRe                   = regexp.MustCompile(`"([^"\\]*)"`)
+	opTypeCmpFwdMaskRe            = regexp.MustCompile(`\bnd\.opType\s*==\s*"([^"]*)"`)
+	opTypeCmpRevMaskRe            = regexp.MustCompile(`"([^"]*)"\s*==\s*nd\.opType\b`)
+	outsideOpTypeCmpFwdRe         = regexp.MustCompile(`\b(?:nd\.)?opType\s*==\s*"([^"]*)"`)
+	outsideOpTypeCmpRevRe         = regexp.MustCompile(`"([^"]*)"\s*==\s*(?:nd\.)?opType\b`)
+	opTypeNeqRe                   = regexp.MustCompile(`(?:\b(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\s*!=|!=\s*(?:[A-Za-z_][A-Za-z0-9_']*\.)?opType\b)`)
+	preMatchOpBranchRe            = regexp.MustCompile(`^\s*(?:else\s+)?if\s+nd\.opType\s*==\s*"([A-Za-z][A-Za-z0-9_]*)"\s+then(?:\s+\(\))?\s*$`)
+	verifiedDefRe                 = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOps\b`)
+	verifiedWave2DefRe            = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOpsWave2\b`)
+	verifiedWave3DefRe            = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOpsWave3\b`)
+	verifiedWave4DefRe            = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+verifiedOnnxOpsWave4\b`)
+	decodeFnDefRe                 = regexp.MustCompile(`(?m)^(?:public\s+|private\s+|protected\s+)?def\s+decodeOnnxToHighGraph\b`)
+	decodeFnHeaderFullRe          = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:(?:\s+Except\s+String\s+\(SSAGraph\s+HighOp\s*×\s*Nat\s*×\s*Nat\)\s*:=\s*do)?$`)
+	decodeFnHeaderUnitRe          = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+decodeOnnxToHighGraph\s*:\s*Unit\s*:=$`)
+	lowerOnnxHeaderFullRe         = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+lowerOnnx\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:\s*Except\s+String\s+LowerResult\s*:=\s*do$`)
+	lowerOnnxHeaderUnitRe         = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+lowerOnnx\s*:\s*Unit\s*:=\s*\(\)$`)
+	compileOnnxHeaderFullRe       = regexp.MustCompile(`^(?:(?:public|private|protected)\s+)?def\s+compileOnnx\s+\(model\s*:\s*OnnxModel\)\s+\(opts\s*:\s*LowerOptions\s*:=\s*\{\}\)\s*:\s*Except\s+String\s+CompiledOnnx\s*:=\s*do$`)
+	topLevelDeclRe                = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local|meta)\s+)*(?:(?:def|theorem|lemma|opaque|structure|inductive|abbrev|class|instance|namespace|mutual)\s+[A-Za-z_«]|end(?:\s|$))`)
+	topLevelDeclNameRe            = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public|noncomputable|partial|unsafe|scoped|local|meta)\s+)*(?:def|theorem|lemma|opaque|structure|inductive|abbrev|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
+	topLevelTheoremRe             = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:public|private|protected|noncomputable|meta|local|scoped)\s+)*theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b`)
+	matchOpTypeStartRe            = regexp.MustCompile(`\bmatch\s+nd\.opType\s+with\b`)
+	outsideMatchOpTypeRe          = regexp.MustCompile(`\bmatch\s+(?:nd\.)?opType\s+with\b`)
+	rawOpenEndedMatchWithRe       = regexp.MustCompile(`\bmatch\b.*\bwith\s*$`)
+	openEndedMatchWithRe          = regexp.MustCompile(`^\s*(?:let\s+[^=←\n]+(?::=|←)\s*|return\s+|pure\s+|else\s+)?(?:\(\s*)?match\b.*\bwith\s*$`)
+	anyMatchWithRe                = regexp.MustCompile(`\bmatch\b.*\bwith\b`)
+	ifThenMatchWithRe             = regexp.MustCompile(`\bif\b.*\bthen\b.*\bmatch\b.*\bwith\b`)
+	elseWordRe                    = regexp.MustCompile(`\belse\b`)
+	nestedStringPatRe             = regexp.MustCompile(`^\|\s*"`)
+	allowedNestedStrMatchRe       = regexp.MustCompile(`^(?:let\s+padMode\s*:\s*PoolPad\s*←\s*match\s+autoPad\s+with|.*\bmatch\s+nd\.opType\s+with)$`)
+	catchAllUnsupportedRe         = regexp.MustCompile(`^throw\s+s!"[^"]*unsupported ONNX operator[^"]*"$`)
+	allowedNdOpTypeRe             = regexp.MustCompile(`\b(?:lowerVerifiedUnaryOpWithAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedCompositeUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes|evalCompositeUnaryConstF64\?\s+nd\.opType\s+nd\.attributes|checkVerifiedPassthroughMode\s+nd\.opType|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedReduceOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedSoftmaxOp\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedLogSoftmaxOp\?\s+nd\.opType\s+nd\.attributes|validateArgExtremumAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedArgExtremumOp\?\s+nd\.opType\s+nd\.attributes|(?:lowerVerifiedUnaryOp\?|lowerVerifiedBinaryOp\?|isVerifiedPassthroughOp|parsePassthroughOp\?|parseParamUnaryCoreOp\?|parseHighUnaryOp\?|parseCompareOp\?|lowerVerifiedCompareOp\?|parseLogicOp\?|lowerVerifiedLogicOp\?|isVerifiedWhereOp|lowerVerifiedWhereOp\?|isVerifiedPReluOp|lowerVerifiedPReluOp\?|isVerifiedCastOp|parseReduceOp\?|isVerifiedSoftmaxOp|isVerifiedLogSoftmaxOp|parseArgExtremumOp\?)\s+nd\.opType)\b`)
+	allowedThrowFormatRe          = regexp.MustCompile(`^\s*(?:\|\s*(?:[^;]+=>\s*)?)?(?:if\s+.+\s+then\s+)?(throw\s+s!")`)
+	rawOpTypeWordRe               = regexp.MustCompile(`\bopType\b`)
+	onnxAstWordRe                 = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\b`)
+	onnxModelOrGraphWordRe        = regexp.MustCompile(`\b(?:OnnxGraph|OnnxModel)\b`)
+	otherVaneForbiddenWordRe      = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel|opType)\b`)
+	onnxBinderRe                  = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_']*\s+)*[A-Za-z_][A-Za-z0-9_']*)\s*:\s*(?:Vane\.Frontend\.Onnx\.)?(?:OnnxNode|OnnxGraph|OnnxModel)\b[^)\}\]]*[\)\}\]]`)
+	anyPosProjGe2Re               = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_']*\.(?:[2-9]|\d{2,})\b`)
+	structOpTypeDestructRe        = regexp.MustCompile(`\{[^}]*\bopType\s*:=`)
+	ndPositionalProjRe            = regexp.MustCompile(`\bnd\.\d+\b`)
+	ndAnonDestructRe              = regexp.MustCompile(`⟨[^⟩]*⟩\s*:=\s*nd\b`)
+	onnxEliminatorRe              = regexp.MustCompile(`\b(?:OnnxNode|OnnxGraph|OnnxModel)\.(?:mk|casesOn|rec|recOn|brecOn|noConfusion|noConfusionType|below|ibelow)\b`)
+	ndMatchDestructRe             = regexp.MustCompile(`\bmatch\s+nd\s+with\b`)
+	ndWordRe                      = regexp.MustCompile(`\bnd\b`)
+	ndDirectFieldRe               = regexp.MustCompile(`\bnd\.(?:(?:opType|inputs|outputs|attributes|name|attrFloat|attrInt|attrStringChecked)|(?:attr|attrInts|attrFloats|attrTensor)\?)($|[^A-Za-z0-9_'!?])`)
+	constBranchHeaderRe           = regexp.MustCompile(`^(?:else\s+)?if\s+nd\.opType\s*==\s*"Constant"\s+then$`)
+	tryOrCatchWordRe              = regexp.MustCompile(`\b(?:try|catch)\b`)
+	dotNodesRe                    = regexp.MustCompile(`\.nodes\b`)
+	dotGraphRe                    = regexp.MustCompile(`\.graph\b`)
+	stPrimeNodesRe                = regexp.MustCompile(`\bst'\.nodes\b`)
+	ctxWordRe                     = regexp.MustCompile(`\bctx\b`)
+	ctxParamDeclRe                = regexp.MustCompile(`\((?:[A-Za-z_][A-Za-z0-9_']*\s+)*ctx\s*:\s*String\)`)
+	ctxHelperSigStartRe           = regexp.MustCompile(`^\s*let\s+(getTy|materializeFloatConst|lookupRuntime)\s*:=\s*fun\b`)
+	ctxTrailingHelperRe           = regexp.MustCompile(`^\s*(?:let\s+(?:[A-Za-z_][A-Za-z0-9_']*|\(\s*[A-Za-z_][A-Za-z0-9_']*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_']*)*\s*\))\s*←\s*)?(?:lookupRuntime|materializeFloatConst|getTy)\s+((?:[A-Za-z_][A-Za-z0-9_']*(?:\[\d+\]!?)?\s+)+)ctx\s*$`)
+	ctxVerifiedMapErrorRe         = regexp.MustCompile(`(?:\(\s*←\s*\(\s*(?:lowerVerifiedUnaryOpWithAttrs\?|lowerVerifiedCompositeUnaryCoreOp\?)\s+nd\.opType\s+nd\.attributes\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)|\(\s*(?:lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes\s+optMin\?\s+optMax\?|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes\s+optExp\?|checkVerifiedPassthroughMode\s+nd\.opType\s+\(some\s+tmBs\[0\]!\)|classifyCastTarget\?\s+nd\.attributes|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedReduceOp\?\s+nd\.opType\s+nd\.attributes\s+optAxesInput\?\s+xTy\.shape|lowerVerifiedSoftmaxOp\?\s+nd\.opType\s+nd\.attributes\s+legacySoftmax\s+xTy\.shape|lowerVerifiedLogSoftmaxOp\?\s+nd\.opType\s+nd\.attributes\s+legacySoftmax\s+opts\.allowViewOps\s+xTy\.shape|validateArgExtremumAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedArgExtremumOp\?\s+nd\.opType\s+nd\.attributes\s+opts\.allowViewOps\s+xTy\.shape)\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*")`)
+	lblWordRe                     = regexp.MustCompile(`\blbl\b`)
+	lblNameFieldRe                = regexp.MustCompile(`^\s*name\s*:=\s*(?:lbl|(?:step|stp)\.nodeName\s+(?:lbl|s!"\{lbl\}\s*")|s!"\{lbl\}\s*")(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
+	opTypeParamDeclRe             = regexp.MustCompile(`\(\s*opType\s*:\s*String\s*\)`)
+	emitCompareOpTypeRe           = regexp.MustCompile(`\bemitCompareIR\s+opType\b`)
+	modelWordRe                   = regexp.MustCompile(`\bmodel\b`)
+	modelAllowedFieldRe           = regexp.MustCompile(`\bmodel\.(?:hasGraph|defaultOpsetVersion)\b`)
+	modelGraphOutputsRe           = regexp.MustCompile(`\bmodel\.graph\.outputs\b`)
+	aneProgGraphInputsRe          = regexp.MustCompile(`\baneProg\.graph\.inputs\b`)
+	gNodesRe                      = regexp.MustCompile(`\bg\.nodes\b`)
+	gWordRe                       = regexp.MustCompile(`\bg\b`)
+	gAllowedFieldRe               = regexp.MustCompile(`\bg\.(?:outputs|name|initializers|inputs)\b`)
+	modelGraphNodesRe             = regexp.MustCompile(`\b(?:model\.graph\.nodes|OnnxGraph\.nodes|OnnxModel\.graph|OnnxGraph\.mk|OnnxModel\.mk)\b`)
+	modelOrGPosProjRe             = regexp.MustCompile(`\b(?:model|g)\.\d+\b`)
+	modelOrGDestructRe            = regexp.MustCompile(`(?:⟨[^⟩]*⟩\s*:=\s*(?:model|g)\b|\bmatch\s+(?:model|g)\s+with\b)`)
+	namespaceDeclRe               = regexp.MustCompile(`\bnamespace\s+([A-Za-z_][A-Za-z0-9_'.]*)`)
+	proofsForbiddenDeclRe         = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_verifiedOnnxOps_|VerifiedOpProof|Vane\.Spec\.)`)
+	proofsWave2ForbiddenDeclRe    = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_wave2_|S_verifiedOnnxOpsWave2_|VerifiedOpWave2Proof|Vane\.Spec\.)`)
+	proofsWave3ForbiddenDeclRe    = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_wave3_|S_verifiedOnnxOpsWave3_|VerifiedOpWave3Proof|Vane\.Spec\.)`)
+	proofsWave4ForbiddenDeclRe    = regexp.MustCompile(`\b(?:def|abbrev|theorem|lemma|structure|inductive|opaque|axiom|class)\s+[A-Za-z0-9_'.]*(?:S_wave4_|S_verifiedOnnxOpsWave4_|VerifiedOpWave4Proof|Vane\.Spec\.)`)
+	anyDeclHeadRe                 = regexp.MustCompile(`\b(?:def|abbrev|opaque|theorem|lemma|structure|inductive|class|instance)\s+([A-Za-z_][A-Za-z0-9_'.!?]*)`)
+	letKeywordRe                  = regexp.MustCompile(`\blet\b`)
+	haveKeywordRe                 = regexp.MustCompile(`\bhave\b`)
+	funKeywordRe                  = regexp.MustCompile(`\bfun\b`)
+	forKeywordRe                  = regexp.MustCompile(`\bfor\b`)
+	inKeywordRe                   = regexp.MustCompile(`\bin\b`)
+	forBinderRe                   = regexp.MustCompile(`\bfor\s+([A-Za-z_][A-Za-z0-9_'.!?]*)\s+in\b`)
+	typedBinderRe                 = regexp.MustCompile(`[\(\{\[]\s*((?:[A-Za-z_][A-Za-z0-9_'.!?]*\s+)*[A-Za-z_][A-Za-z0-9_'.!?]*)\s*:`)
+	renamingWordRe                = regexp.MustCompile(`\brenaming\b`)
+	exportWordRe                  = regexp.MustCompile(`\bexport\b`)
+	importWordRe                  = regexp.MustCompile(`\bimport\b`)
+	openWordRe                    = regexp.MustCompile(`\bopen\b`)
+	hidingWordRe                  = regexp.MustCompile(`\bhiding\b`)
+	stdlibShadowPrefixRe          = regexp.MustCompile(`(?:^|\.)(?:String|ByteArray|Array|Except|Option|List|Nat|UInt8|UInt16|UInt32|UInt64|Int|Char|IO|System)\.`)
+	lowerForbiddenDeclPrefixRe    = regexp.MustCompile(`(?:^|\.)(?:_root_|Vane\.Frontend\.Onnx|OnnxNode|OnnxGraph|OnnxModel)\.`)
+	forbiddenInstanceOrSyntaxRe   = regexp.MustCompile(`\b(?:instance|attribute|macro|macro_rules|syntax|elab|elab_rules|notation|infix|infixl|infixr|prefix|postfix)\b`)
+	instanceKeywordRe             = regexp.MustCompile(`\binstance\b`)
+	attrInstanceRe                = regexp.MustCompile(`(?:attribute\s*\[|@\[)[^\]]*\binstance\b`)
+	forbiddenTypeclassInstRe      = regexp.MustCompile(`\b(?:(?:BEq|DecidableEq|ToString)\s+\(?\s*String\s*\)?|MonadExcept)\b`)
+	topLevelCmdStartRe            = regexp.MustCompile(`^(?:(?:import|open|public|private|protected|namespace|section|end|def|theorem|lemma|structure|inductive|abbrev|mutual|set_option|variable|universe|noncomputable|partial|unsafe|class|instance|export|attribute)\b|@\[|#)`)
+	canonicalLowerExportRe        = regexp.MustCompile(`\bexport\s+Vane\.IR\s*\(\s*PowKind\s+powKindToF64Bits\s+classifyPowBits\s+classifyPowExponent\s+GeluApprox\s+classifyGeluApprox\s+isValidLayerNormParamShape\s*\)`)
+	whereWordRe                   = regexp.MustCompile(`\bwhere\b`)
+	allowedTypeWhereLineRe        = regexp.MustCompile(`^(?:@\[[^\]]+\]\s*)*(?:(?:private|protected|public)\s+)*(?:structure|inductive|class)\s+[A-Za-z_][A-Za-z0-9_'.]*\s+where\s*$`)
+	throwFollowedByStrRe          = regexp.MustCompile(`^\s*(?:s!)?"`)
+	anyIdentPosProjRe             = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_']*\.\d+\b`)
+	onnxStructPatArmRe            = regexp.MustCompile(`\|[^=\n]*\{[^}\n]*:=[^}\n]*\}[^=\n]*=>`)
+	sigAllSoundFrozenRe           = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_all_sound$`)
+	sigCompleteUnaryFrozen        = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_unary$`)
+	sigCompleteBinFrozen          = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_complete_binary$`)
+	sigNodupFrozenRe              = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_nodup$`)
+	sigDisjointFrozenRe           = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOps_unary_binary_disjoint$`)
+	sigWave2ParamSoundRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_paramUnaryCore_sound$`)
+	sigWave2CompositeSoundRe      = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_compositeUnaryCore_sound$`)
+	sigWave2HighSoundRe           = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_highUnary_sound$`)
+	sigWave2PassthroughRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_passthrough_sound$`)
+	sigWave2NodupRe               = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_nodup$`)
+	sigWave2DisjointRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_disjoint_wave1$`)
+	sigWave2CompleteRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave2_complete$`)
+	sigWave2NonvacuousRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave2_nonvacuous$`)
+	sigWave3CompareSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_compare_sound$`)
+	sigWave3LogicSoundRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_logic_sound$`)
+	sigWave3WhereSoundRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_where_sound$`)
+	sigWave3PReluSoundRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_prelu_sound$`)
+	sigWave3CastSoundRe           = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_cast_sound$`)
+	sigWave3NodupRe               = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_nodup$`)
+	sigWave3DisjointRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_disjoint$`)
+	sigWave3CompleteRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave3_complete$`)
+	sigWave3NonvacuousRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_nonvacuous$`)
+	sigWave3CompareMathRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_compare_math$`)
+	sigWave3LogicCastMathRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_logic_cast_math$`)
+	sigWave3WhereMathRe           = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_where_math$`)
+	sigWave3PReluMathRe           = regexp.MustCompile(`^: Vane\.Spec\.S_wave3_prelu_math$`)
+	sigWave4ReduceSoundRe         = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_reduce_sound$`)
+	sigWave4SoftmaxSoundRe        = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_softmax_sound$`)
+	sigWave4LogSoftmaxSoundRe     = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_logSoftmax_sound$`)
+	sigWave4ArgMaxMinSoundRe      = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_argMaxMin_sound$`)
+	sigWave4NodupRe               = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave4_nodup$`)
+	sigWave4DisjointRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave4_disjoint$`)
+	sigWave4CompleteRe            = regexp.MustCompile(`^: Vane\.Spec\.S_verifiedOnnxOpsWave4_complete$`)
+	sigWave4NonvacuousRe          = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_nonvacuous$`)
+	sigWave4NatToF16ExactMathRe   = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_natToF16Exact_math$`)
+	sigWave4ArgMaxMinMathRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_argMaxMin_math$`)
+	sigWave4Size1ZeroMathRe       = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_size1_zero_math$`)
+	sigWave4SoftmaxDecomposeEqRe  = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_softmax_decompose_eq$`)
+	sigWave4ReduceAxesShapeMathRe = regexp.MustCompile(`^: Vane\.Spec\.S_wave4_reduce_axes_shape_math$`)
 )
 
 // leanLexed holds three equal-length, column-aligned views of comment-stripped Lean source plus
@@ -1037,7 +1054,12 @@ func auditOpTypeUses(rawLines, maskLines, codeLines []string, primaryStart, prim
 				strings.HasPrefix(m, "parseLogicOp?") || strings.HasPrefix(m, "lowerVerifiedLogicOp?") ||
 				strings.HasPrefix(m, "isVerifiedWhereOp") || strings.HasPrefix(m, "lowerVerifiedWhereOp?") ||
 				strings.HasPrefix(m, "isVerifiedPReluOp") || strings.HasPrefix(m, "lowerVerifiedPReluOp?") ||
-				strings.HasPrefix(m, "isVerifiedCastOp") || strings.HasPrefix(m, "lowerVerifiedCastRuntime?") {
+				strings.HasPrefix(m, "isVerifiedCastOp") || strings.HasPrefix(m, "lowerVerifiedCastRuntime?") ||
+				strings.HasPrefix(m, "parseReduceOp?") || strings.HasPrefix(m, "lowerVerifiedReduceOp?") ||
+				strings.HasPrefix(m, "isVerifiedSoftmaxOp") || strings.HasPrefix(m, "lowerVerifiedSoftmaxOp?") ||
+				strings.HasPrefix(m, "isVerifiedLogSoftmaxOp") || strings.HasPrefix(m, "lowerVerifiedLogSoftmaxOp?") ||
+				strings.HasPrefix(m, "parseArgExtremumOp?") || strings.HasPrefix(m, "validateArgExtremumAttrs?") ||
+				strings.HasPrefix(m, "lowerVerifiedArgExtremumOp?") {
 				return " _verified_ "
 			}
 			if primaryStart >= 0 && i > primaryStart && (primaryCatchAll < 0 || i < primaryCatchAll) {
@@ -2530,13 +2552,16 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		"Vane/Frontend/VerifiedOp.lean":        true,
 		"Vane/Frontend/VerifiedOpWave2.lean":   true,
 		"Vane/Frontend/VerifiedOpWave3.lean":   true,
+		"Vane/Frontend/VerifiedOpWave4.lean":   true,
 		"Vane/Frontend/Lower.lean":             true,
 		"Vane/Spec/FrozenVerifiedOp.lean":      true,
 		"Vane/Spec/FrozenVerifiedOpWave2.lean": true,
 		"Vane/Spec/FrozenVerifiedOpWave3.lean": true,
+		"Vane/Spec/FrozenVerifiedOpWave4.lean": true,
 		"Vane/Proofs/VerifiedOp.lean":          true,
 		"Vane/Proofs/VerifiedOpWave2.lean":     true,
 		"Vane/Proofs/VerifiedOpWave3.lean":     true,
+		"Vane/Proofs/VerifiedOpWave4.lean":     true,
 	}
 	allowedVerifiedOpRef := map[string]bool{
 		"Vane/Frontend/VerifiedOp.lean":   true,
@@ -2556,6 +2581,12 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		"Vane/Spec/FrozenVerifiedOpWave3.lean": true,
 		"Vane/Proofs/VerifiedOpWave3.lean":     true,
 	}
+	allowedVerifiedOpWave4Ref := map[string]bool{
+		"Vane/Frontend/VerifiedOpWave4.lean":   true,
+		"Vane/Frontend/Lower.lean":             true,
+		"Vane/Spec/FrozenVerifiedOpWave4.lean": true,
+		"Vane/Proofs/VerifiedOpWave4.lean":     true,
+	}
 	verifiedOpSyms := []string{
 		"lowerVerifiedUnaryOpWithAttrs?",
 		"lowerVerifiedUnaryOp?",
@@ -2573,6 +2604,12 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 		"lowerVerifiedWhereOp?",
 		"lowerVerifiedPReluOp?",
 		"lowerVerifiedCastRuntime?",
+	}
+	verifiedOpWave4Syms := []string{
+		"lowerVerifiedReduceOp?",
+		"lowerVerifiedSoftmaxOp?",
+		"lowerVerifiedLogSoftmaxOp?",
+		"lowerVerifiedArgExtremumOp?",
 	}
 	globalNeverShadowDecl := map[string]bool{
 		"fromUTF8?":    true,
@@ -2657,6 +2694,9 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 			if relPosix != legacyVerifiedOpWave3Path && targetMatchesModule(ns, "VerifiedOpWave3") {
 				errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` outside %s", relPosix, ns, legacyVerifiedOpWave3Path))
 			}
+			if relPosix != legacyVerifiedOpWave4Path && targetMatchesModule(ns, "VerifiedOpWave4") {
+				errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` outside %s", relPosix, ns, legacyVerifiedOpWave4Path))
+			}
 		}
 
 		// v13 P0-3 + P0-4: Cross-module declaration isolation, `_root_.`, stdlib segment shadowing,
@@ -2688,6 +2728,9 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 				if relPosix != legacyVerifiedOpWave3Path && targetMatchesModule(prefix, "VerifiedOpWave3") {
 					errs = append(errs, fmt.Sprintf("%s: forbidden declaration `%s` targeting VerifiedOpWave3 namespace outside %s", relPosix, fullName, legacyVerifiedOpWave3Path))
 				}
+				if relPosix != legacyVerifiedOpWave4Path && targetMatchesModule(prefix, "VerifiedOpWave4") {
+					errs = append(errs, fmt.Sprintf("%s: forbidden declaration `%s` targeting VerifiedOpWave4 namespace outside %s", relPosix, fullName, legacyVerifiedOpWave4Path))
+				}
 			}
 			if globalNeverShadowDecl[baseName] || globalNeverShadowDecl[fullName] {
 				errs = append(errs, fmt.Sprintf("%s: forbidden core/IO shadowing declaration `%s`", relPosix, fullName))
@@ -2713,9 +2756,16 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 					}
 				}
 			}
+			if relPosix != legacyVerifiedOpWave4Path && relPosix != legacyLowerPath {
+				for _, sym := range verifiedOpWave4Syms {
+					if baseName == sym || fullName == sym {
+						errs = append(errs, fmt.Sprintf("%s: forbidden cross-module declaration shadowing `%s` (%q) outside %s", relPosix, sym, fullName, legacyVerifiedOpWave4Path))
+					}
+				}
+			}
 		}
 
-		if relPosix == legacyVerifiedOpPath || relPosix == legacyVerifiedOpWave2Path || relPosix == legacyVerifiedOpWave3Path || relPosix == legacyLowerPath {
+		if relPosix == legacyVerifiedOpPath || relPosix == legacyVerifiedOpWave2Path || relPosix == legacyVerifiedOpWave3Path || relPosix == legacyVerifiedOpWave4Path || relPosix == legacyLowerPath {
 			return nil
 		}
 
@@ -2733,6 +2783,11 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 			for _, sym := range verifiedOpWave3Syms {
 				if containsProtectedToken(crossCode, sym) {
 					errs = append(errs, fmt.Sprintf("%s: forbidden `export`/`renaming` of `%s` outside %s", relPosix, sym, legacyVerifiedOpWave3Path))
+				}
+			}
+			for _, sym := range verifiedOpWave4Syms {
+				if containsProtectedToken(crossCode, sym) {
+					errs = append(errs, fmt.Sprintf("%s: forbidden `export`/`renaming` of `%s` outside %s", relPosix, sym, legacyVerifiedOpWave4Path))
 				}
 			}
 		}
@@ -2754,6 +2809,13 @@ func auditOtherVaneFiles(root string) ([]string, error) {
 			for _, sym := range verifiedOpWave3Syms {
 				if containsProtectedToken(crossCode, sym) {
 					errs = append(errs, fmt.Sprintf("%s: forbidden reference to `%s` outside allowed VerifiedOpWave3 modules", relPosix, sym))
+				}
+			}
+		}
+		if !allowedVerifiedOpWave4Ref[relPosix] {
+			for _, sym := range verifiedOpWave4Syms {
+				if containsProtectedToken(crossCode, sym) {
+					errs = append(errs, fmt.Sprintf("%s: forbidden reference to `%s` outside allowed VerifiedOpWave4 modules", relPosix, sym))
 				}
 			}
 		}
@@ -3680,6 +3742,7 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		"import Vane.Frontend.VerifiedOp":         true,
 		"import Vane.Frontend.VerifiedOpWave2":    true,
 		"import Vane.Frontend.VerifiedOpWave3":    true,
+		"import Vane.Frontend.VerifiedOpWave4":    true,
 		"import Vane.Backend.LayoutSelect":        true,
 		"import Vane.IR.Pipeline":                 true,
 		"public import Vane.Frontend.SafeTensors": true,
@@ -3703,6 +3766,7 @@ func extractLegacyLowerOps(src, rel string) (lowerOps []string, outsideOps []str
 		"open Vane.Frontend.VerifiedOp":      true,
 		"open Vane.Frontend.VerifiedOpWave2": true,
 		"open Vane.Frontend.VerifiedOpWave3": true,
+		"open Vane.Frontend.VerifiedOpWave4": true,
 		"open Vane.IR":                       true,
 		"open Vane.Ane":                      true,
 		"open Vane.Machine":                  true,
@@ -4173,7 +4237,7 @@ func checkWave3RegistryTheoremSig(name, sig string) bool {
 // checkVerifiedWave3Proofs structurally verifies that Vane/Proofs/VerifiedOpWave3.lean declares:
 //  1. No local `Vane.Spec` namespace or declaration shadowing;
 //  2. A top-level `theorem verifiedOpWave3Proof_<Op> : VerifiedOpWave3Proof "<Op>"` for EVERY op in wave3Ops;
-//  3. All 9 frozen Wave 3 soundness/completeness/nodup/disjointness/non-vacuity theorems with exact
+//  3. All 13 frozen Wave 3 soundness/completeness/nodup/disjointness/non-vacuity/math theorems with exact
 //     anchored `: Vane.Spec.S_*` signatures.
 func checkVerifiedWave3Proofs(src, rel string, wave3Ops []string) ([]string, error) {
 	lexed, err := lexLeanDual(src, rel)
@@ -4240,6 +4304,116 @@ func checkVerifiedWave3Proofs(src, rel string, wave3Ops []string) ([]string, err
 		}
 		want1 := fmt.Sprintf(`: VerifiedOpWave3Proof "%s"`, op)
 		want2 := fmt.Sprintf(`: Vane.Spec.VerifiedOpWave3Proof "%s"`, op)
+		if sig != want1 && sig != want2 {
+			errs = append(errs, fmt.Sprintf("theorem `%s` in %s has invalid signature %q (expected %q)", thmName, rel, sig, want1))
+		}
+	}
+	return errs, nil
+}
+
+func checkWave4RegistryTheoremSig(name, sig string) bool {
+	switch name {
+	case "wave4_reduce_sound":
+		return sigWave4ReduceSoundRe.MatchString(sig)
+	case "wave4_softmax_sound":
+		return sigWave4SoftmaxSoundRe.MatchString(sig)
+	case "wave4_logSoftmax_sound":
+		return sigWave4LogSoftmaxSoundRe.MatchString(sig)
+	case "wave4_argMaxMin_sound":
+		return sigWave4ArgMaxMinSoundRe.MatchString(sig)
+	case "verifiedOnnxOpsWave4_nodup":
+		return sigWave4NodupRe.MatchString(sig)
+	case "verifiedOnnxOpsWave4_disjoint":
+		return sigWave4DisjointRe.MatchString(sig)
+	case "verifiedOnnxOpsWave4_complete":
+		return sigWave4CompleteRe.MatchString(sig)
+	case "wave4_nonvacuous":
+		return sigWave4NonvacuousRe.MatchString(sig)
+	case "wave4_natToF16Exact_math":
+		return sigWave4NatToF16ExactMathRe.MatchString(sig)
+	case "wave4_argMaxMin_math":
+		return sigWave4ArgMaxMinMathRe.MatchString(sig)
+	case "wave4_size1_zero_math":
+		return sigWave4Size1ZeroMathRe.MatchString(sig)
+	case "wave4_softmax_decompose_eq":
+		return sigWave4SoftmaxDecomposeEqRe.MatchString(sig)
+	case "wave4_reduce_axes_shape_math":
+		return sigWave4ReduceAxesShapeMathRe.MatchString(sig)
+	default:
+		return false
+	}
+}
+
+// checkVerifiedWave4Proofs structurally verifies that Vane/Proofs/VerifiedOpWave4.lean declares:
+//  1. No local `Vane.Spec` namespace or declaration shadowing;
+//  2. A top-level `theorem verifiedOpWave4Proof_<Op> : VerifiedOpWave4Proof "<Op>"` for EVERY op in wave4Ops;
+//  3. All 13 frozen Wave 4 soundness/completeness/nodup/disjointness/non-vacuity/math/equivalence theorems
+//     with exact anchored `: Vane.Spec.S_*` signatures.
+func checkVerifiedWave4Proofs(src, rel string, wave4Ops []string) ([]string, error) {
+	lexed, err := lexLeanDual(src, rel)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectGuillemets(lexed.maskLines, rel); err != nil {
+		return nil, err
+	}
+	var errs []string
+	joinedMask := strings.Join(lexed.maskLines, "\n")
+	for _, m := range namespaceDeclRe.FindAllStringSubmatch(joinedMask, -1) {
+		if m[1] != "Vane.Proofs" {
+			errs = append(errs, fmt.Sprintf("%s: forbidden `namespace %s` declaration in proofs file (only `namespace Vane.Proofs` is permitted)", rel, m[1]))
+		}
+	}
+	for _, m := range proofsWave4ForbiddenDeclRe.FindAllString(joinedMask, -1) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden spec-shadowing declaration in proofs file: %q", rel, m))
+	}
+	if renamingWordRe.MatchString(joinedMask) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden `renaming` directive in proofs file", rel))
+	}
+	if exportWordRe.MatchString(joinedMask) {
+		errs = append(errs, fmt.Sprintf("%s: forbidden `export` directive in proofs file", rel))
+	}
+
+	sigs, err := extractTopLevelTheoremSigs(src, rel)
+	if err != nil {
+		return nil, err
+	}
+
+	requiredWave4Theorems := []string{
+		"wave4_reduce_sound",
+		"wave4_softmax_sound",
+		"wave4_logSoftmax_sound",
+		"wave4_argMaxMin_sound",
+		"verifiedOnnxOpsWave4_nodup",
+		"verifiedOnnxOpsWave4_disjoint",
+		"verifiedOnnxOpsWave4_complete",
+		"wave4_nonvacuous",
+		"wave4_natToF16Exact_math",
+		"wave4_argMaxMin_math",
+		"wave4_size1_zero_math",
+		"wave4_softmax_decompose_eq",
+		"wave4_reduce_axes_shape_math",
+	}
+	for _, name := range requiredWave4Theorems {
+		sig, ok := sigs[name]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s is missing required theorem `%s`", rel, name))
+			continue
+		}
+		if !checkWave4RegistryTheoremSig(name, sig) {
+			errs = append(errs, fmt.Sprintf("theorem `%s` in %s has invalid signature %q", name, rel, sig))
+		}
+	}
+
+	for _, op := range wave4Ops {
+		thmName := "verifiedOpWave4Proof_" + op
+		sig, ok := sigs[thmName]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("verified Wave 4 op %q is missing soundness witness `theorem %s` in %s", op, thmName, rel))
+			continue
+		}
+		want1 := fmt.Sprintf(`: VerifiedOpWave4Proof "%s"`, op)
+		want2 := fmt.Sprintf(`: Vane.Spec.VerifiedOpWave4Proof "%s"`, op)
 		if sig != want1 && sig != want2 {
 			errs = append(errs, fmt.Sprintf("theorem `%s` in %s has invalid signature %q (expected %q)", thmName, rel, sig, want1))
 		}
@@ -4335,6 +4509,31 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// Wave 4 support: required whenever Lower.lean imports VerifiedOpWave4 or either Wave 4 file exists.
+	wave4Full := filepath.Join(root, filepath.FromSlash(legacyVerifiedOpWave4Path))
+	proofsWave4Full := filepath.Join(root, filepath.FromSlash(legacyProofsWave4Path))
+	hasWave4 := isRegularFile(wave4Full) || isRegularFile(proofsWave4Full) ||
+		strings.Contains(lowerSrc, "Vane.Frontend.VerifiedOpWave4")
+	var wave4Ops []string
+	var proofsWave4Src string
+	if hasWave4 {
+		wave4Src, err := readUTF8File(wave4Full, legacyVerifiedOpWave4Path)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+		proofsWave4Src, err = readUTF8File(proofsWave4Full, legacyProofsWave4Path)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+		wave4Ops, err = extractVerifiedOpsNamed(wave4Src, legacyVerifiedOpWave4Path, "verifiedOnnxOpsWave4", verifiedWave4DefRe)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+	}
+
 	var errs []string
 	errs = append(errs, lowerExtraErrs...)
 	allowSet := make(map[string]bool, len(allowOps))
@@ -4356,6 +4555,10 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	wave3Set := make(map[string]bool, len(wave3Ops))
 	for _, op := range wave3Ops {
 		wave3Set[op] = true
+	}
+	wave4Set := make(map[string]bool, len(wave4Ops))
+	for _, op := range wave4Ops {
+		wave4Set[op] = true
 	}
 
 	// Invariant 1: Every ONNX opType dispatched in Lower.lean must be in legacy-onnx-ops.txt.
@@ -4390,8 +4593,8 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	errs = append(errs, otherVaneErrs...)
 
 	// Invariant 2: legacy-onnx-ops.txt must be disjoint from verifiedOnnxOps (Wave 1),
-	// verifiedOnnxOpsWave2 (Wave 2), and verifiedOnnxOpsWave3 (Wave 3),
-	// and Wave 1, Wave 2, and Wave 3 must be mutually disjoint.
+	// verifiedOnnxOpsWave2 (Wave 2), verifiedOnnxOpsWave3 (Wave 3), and verifiedOnnxOpsWave4 (Wave 4),
+	// and Waves 1, 2, 3, and 4 must be mutually disjoint.
 	for _, op := range allowOps {
 		if verifiedSet[op] {
 			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOps (%s) and %s; remove it from %s",
@@ -4404,6 +4607,10 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		if wave3Set[op] {
 			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOpsWave3 (%s) and %s; remove it from %s",
 				op, legacyVerifiedOpWave3Path, legacyAllowlistPath, legacyAllowlistPath))
+		}
+		if wave4Set[op] {
+			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOpsWave4 (%s) and %s; remove it from %s",
+				op, legacyVerifiedOpWave4Path, legacyAllowlistPath, legacyAllowlistPath))
 		}
 	}
 	for _, op := range wave2Ops {
@@ -4420,6 +4627,20 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		if wave2Set[op] {
 			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOpsWave2 (%s) and verifiedOnnxOpsWave3 (%s)",
 				op, legacyVerifiedOpWave2Path, legacyVerifiedOpWave3Path))
+		}
+	}
+	for _, op := range wave4Ops {
+		if verifiedSet[op] {
+			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOps (%s) and verifiedOnnxOpsWave4 (%s)",
+				op, legacyVerifiedOpPath, legacyVerifiedOpWave4Path))
+		}
+		if wave2Set[op] {
+			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOpsWave2 (%s) and verifiedOnnxOpsWave4 (%s)",
+				op, legacyVerifiedOpWave2Path, legacyVerifiedOpWave4Path))
+		}
+		if wave3Set[op] {
+			errs = append(errs, fmt.Sprintf("ONNX op %q is in both verifiedOnnxOpsWave3 (%s) and verifiedOnnxOpsWave4 (%s)",
+				op, legacyVerifiedOpWave3Path, legacyVerifiedOpWave4Path))
 		}
 	}
 
@@ -4449,7 +4670,7 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		errs = append(errs, proofWave2Errs...)
 	}
 
-	// Invariant 4c (Wave 3): Every op in verifiedOnnxOpsWave3 must have a real soundness witness + all 9 frozen theorems.
+	// Invariant 4c (Wave 3): Every op in verifiedOnnxOpsWave3 must have a real soundness witness + all 13 frozen theorems.
 	if hasWave3 {
 		proofWave3Errs, err := checkVerifiedWave3Proofs(proofsWave3Src, legacyProofsWave3Path, wave3Ops)
 		if err != nil {
@@ -4459,6 +4680,16 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 		errs = append(errs, proofWave3Errs...)
 	}
 
+	// Invariant 4d (Wave 4): Every op in verifiedOnnxOpsWave4 must have a real soundness witness + all 13 frozen theorems.
+	if hasWave4 {
+		proofWave4Errs, err := checkVerifiedWave4Proofs(proofsWave4Src, legacyProofsWave4Path, wave4Ops)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %v\n", err)
+			return 1
+		}
+		errs = append(errs, proofWave4Errs...)
+	}
+
 	sort.Strings(errs)
 	for _, e := range errs {
 		fmt.Fprintf(stderr, "[FAIL] legacy-ratchet: %s\n", e)
@@ -4466,7 +4697,10 @@ func cmdLegacyRatchet(root string, stdout, stderr io.Writer) int {
 	if len(errs) > 0 {
 		return 1
 	}
-	if hasWave3 {
+	if hasWave4 {
+		fmt.Fprintf(stdout, "[PASS] legacy-ratchet: %d verified ONNX op(s) proven (%d Wave 1 + %d Wave 2 + %d Wave 3 + %d Wave 4); %d legacy ONNX op(s) pinned in %s (disjoint, sorted, zero drift)\n",
+			len(verifiedOps)+len(wave2Ops)+len(wave3Ops)+len(wave4Ops), len(verifiedOps), len(wave2Ops), len(wave3Ops), len(wave4Ops), len(allowOps), legacyAllowlistPath)
+	} else if hasWave3 {
 		fmt.Fprintf(stdout, "[PASS] legacy-ratchet: %d verified ONNX op(s) proven (%d Wave 1 + %d Wave 2 + %d Wave 3); %d legacy ONNX op(s) pinned in %s (disjoint, sorted, zero drift)\n",
 			len(verifiedOps)+len(wave2Ops)+len(wave3Ops), len(verifiedOps), len(wave2Ops), len(wave3Ops), len(allowOps), legacyAllowlistPath)
 	} else if hasWave2 {

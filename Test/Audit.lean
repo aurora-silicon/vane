@@ -674,7 +674,20 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.wave3_compare_math, "7a22783e2cce11e653123b531a362a5e1439615780381eae113ba878810ab859"),
   (`Vane.Proofs.wave3_logic_cast_math, "234dab13d9c2bbd49e5adc6e02cccc90683f626f739217ecf2f90081aead9670"),
   (`Vane.Proofs.wave3_where_math, "b73b6691ecfe14db169cd48c1de1b90d7238074d12689801e3bfc5305b8c451c"),
-  (`Vane.Proofs.wave3_prelu_math, "e150b78a8b3a3f0e0760dd3da62ac402e376557bf252faf179a2e83e8baa042d")
+  (`Vane.Proofs.wave3_prelu_math, "e150b78a8b3a3f0e0760dd3da62ac402e376557bf252faf179a2e83e8baa042d"),
+  (`Vane.Proofs.wave4_reduce_sound, "39121154a6f4a130881b4d39de08cffc20e77f3b07f025bd319ee1786eb3dd96"),
+  (`Vane.Proofs.wave4_softmax_sound, "45b85cee495d4e5b3d2144bbc2d4b429fad6d6070150cade784642709d55617d"),
+  (`Vane.Proofs.wave4_logSoftmax_sound, "a27376cfe2b88cfd5c806aaa0a52ef2e4d1f346f09aae392198a7bc8a879d6a0"),
+  (`Vane.Proofs.wave4_argMaxMin_sound, "396c47f7a7a4861469ba0c115b90dc42658cec144e5ec50e8922d36f0aa3ea5c"),
+  (`Vane.Proofs.verifiedOnnxOpsWave4_nodup, "40823f07363fc335f45ef342da21de1f2381f51899102293b5c1fc62e428a417"),
+  (`Vane.Proofs.verifiedOnnxOpsWave4_disjoint, "b4591b3a0c848669fcedf0d43f295b89a3cbb424bfdfc14fb98c0d404416d1fa"),
+  (`Vane.Proofs.verifiedOnnxOpsWave4_complete, "543b0baa70f067a5c41f1831b74f2cc7a0c7f19992c01ed6fc4f1e764adf4f2b"),
+  (`Vane.Proofs.wave4_nonvacuous, "e2375c57f8858e6a346d2e4ddb6a138f36342626463df445597b94a64108651c"),
+  (`Vane.Proofs.wave4_natToF16Exact_math, "2eb69e91398c878b6ebd9d35e7ce374e347ccdfbdddf929b3d55a15ae335edfd"),
+  (`Vane.Proofs.wave4_argMaxMin_math, "f0f10b89d63abe75b47b69567a8938430290e86374243b248031a39b1b3b3a83"),
+  (`Vane.Proofs.wave4_size1_zero_math, "9ba6f7470b5f00cdc18a27abce758b7d2abc61ae05dcb77a2a5f2004361f9d10"),
+  (`Vane.Proofs.wave4_softmax_decompose_eq, "01aeea03bbab4ebf370b7c9f14ad773c8cf96d123224168fc5c60285729cff26"),
+  (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2")
 ]
 
 structure Report where
