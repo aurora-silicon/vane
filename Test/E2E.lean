@@ -111,8 +111,9 @@ private def checkReluModelBytes (label : String) (rawOnnx : ByteArray)
             throw s!"{label}/{tgt.name}: missing active element at ({ch},{r},{col})"
 
 public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
-  -- Fail closed if the pinned real ONNX corpus file is missing.
+  -- Fail closed if the pinned real ONNX corpus files are missing.
   let diskBytes ← IO.FS.readBinFile "tests/models/relu_fp16.onnx"
+  let dncnnBytes ← IO.FS.readBinFile "tests/models/dncnn20_fp16.onnx"
 
   let mut tasks : Array (Unit → TestResult) := #[]
 
@@ -447,6 +448,46 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     let _ ← compileOnnxBytes raw { target := .h17, stripMode := .auto }
     let _ ← compileOnnxBytes raw { target := .h17, partitionMode := .auto }
     let _ ← compileOnnxBytes raw { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: pinned tests/models/dncnn20_fp16.onnx (20 Conv 3x3 + 19 Relu + Sub) compiles, verifies, and runs identically (0 ULP) on h16 & h17" (do
+    let d : TensorDims := { c := 3, h := 32, w := 32 }
+    let sX := mkSurfaceFromPattern d #[0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400, 0x0000, 0x3600, 0xb400]
+    let chain16 ← compileOnnxBytes dncnnBytes { target := .h16 }
+    let chain17 ← compileOnnxBytes dncnnBytes { target := .h17 }
+    if !unifiedChainRequiresNonNaNInputs chain16 || !unifiedChainRequiresNonNaNInputs chain17 then
+      throw "dncnn20: expected requires_non_nan_inputs=true on h16 & h17"
+    let some vh16 := chain16.stageHwx[0]? | throw "dncnn20/h16: missing stageHwx[0]"
+    let some vh17 := chain17.stageHwx[0]? | throw "dncnn20/h17: missing stageHwx[0]"
+    let _ ← verifyHwxTasksSummary vh16.hwx vh16.info (requireKnownTask := true)
+    let _ ← verifyHwxTasksSummary vh17.hwx vh17.info (requireKnownTask := true)
+    let got16 ← runProgram vh16.hwx vh16.info #[sX]
+    let got17 ← runProgram vh17.hwx vh17.info #[sX]
+    if got16.size != 1 || got17.size != 1 then
+      throw "dncnn20: expected 1 output from runProgram"
+    -- Non-vacuity & cross-target bit-exact parity: residual branch alters >=1000 elements,
+    -- all outputs are finite non-NaN, and h16/h17 sealed HWX agree 0-ULP everywhere.
+    let mut changed : Nat := 0
+    for hCh : ch in [:d.c] do
+      for hR : r in [:d.h] do
+        for hCol : col in [:d.w] do
+          let g16 := elem d got16[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          let g17 := elem d got17[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          if g16 != g17 then
+            throw s!"dncnn20: h16 vs h17 mismatch at ({ch},{r},{col}): h16={repr g16} h17={repr g17}"
+          match g17 with
+          | none => throw s!"dncnn20: missing output element at ({ch},{r},{col})"
+          | some v =>
+            if !f16IsFinite v then
+              throw s!"dncnn20: non-finite output {repr v} at ({ch},{r},{col})"
+            if g17 != elem d sX ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩ then
+              changed := changed + 1
+    if changed < 1000 then
+      throw s!"dncnn20: expected residual branch to alter >=1000 elements, only {changed} changed"
+    let _ ← compileOnnxBytes dncnnBytes { target := .h17, stripMode := .auto }
+    let _ ← compileOnnxBytes dncnnBytes { target := .h17, partitionMode := .auto }
+    let _ ← compileOnnxBytes dncnnBytes { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
     pure ()
   ))
 
