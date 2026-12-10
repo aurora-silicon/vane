@@ -825,8 +825,9 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
     tamperM5aTaskReg gIntra.hwx gIntra.info 1 regResBaseLo kernOff
   ) "intra-task BAR 3 scratch overlap")
 
-  -- Tamper 37: Multi-batch consumer reading single-batch scratch producer with depKind=2 rejected ([multiBatchRaw])
-  tasks := tasks.push (fun () => checkErr "m5d neg tamper #37: multi-batch matmul consumer depKind=2 rejected by [multiBatchRaw]" (do
+  -- Tamper 37: Multi-batch matmul consumer reading single-batch scratch producer with depKind=2 rejected
+  -- (rejected by Phase 2 NE compute src1Dma barrier and also by Phase 3 [multiBatchRaw] directly)
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #37: multi-batch matmul consumer depKind=2 rejected by S5" (do
     let gMbCons ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[
@@ -838,11 +839,18 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
         { id := "mm", inputs := #["a", "b1"], op := .matmul 4 false false f16PosOne }
       ]
     }
+    let (_, fps) ← verifyHwxTasksWithFootprints gMbCons.hwx gMbCons.info (requireKnownTask := true)
+    let badFps := fps.modify 1 fun fp => { fp with sync := { fp.sync with src1DepKind := 2 } }
+    match verifyScratchReadIntegrity badFps with
+    | .ok () => throw "expected verifyScratchReadIntegrity to reject depKind=2 on multi-batch matmul"
+    | .error e =>
+      if (e.splitOn "[multiBatchRaw]").length <= 1 then
+        throw s!"expected [multiBatchRaw] from verifyScratchReadIntegrity, got: {e}"
     let wBadDep ← encodeWord (srcDepMultiLayout "src1Dep") #[
       ("code", srcDepCodeDma), ("task", 1), ("depDist", 0), ("depKind", 2)
     ]
     tamperM5aTaskReg gMbCons.hwx gMbCons.info 1 regSrc1Dep wBadDep
-  ) "[multiBatchRaw]")
+  ) "S5")
 
   -- Tamper 38: Coalesced 2-word BAR-4 record for chunkSlot[0..1] rejected (single-word granularity)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #38: multi-word BAR-4 chunkSlot[0..1] record rejected" (do
