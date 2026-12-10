@@ -163,11 +163,17 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "subgraph")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e neg: ONNX initializers rejected in Commit 1" (do
-    let initT := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat16).writePackedInt64 1 #[1]).writeBytes 9 (u16ArrayToBytes #[0x3c00])
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: non-FP16 ONNX initializer fails closed" (do
+    let initT := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat).writePackedInt64 1 #[1]).writeBytes 9 (ByteArray.mk #[0, 0, 0x80, 0x3f])
     let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[] onnxFloat16 #[initT]
     compileOnnxBytes raw { target := .h17 }
-  ) "initializers")
+  ) "FLOAT16")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: external-data ONNX initializer fails closed" (do
+    let initT := ((((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat16).writePackedInt64 1 #[1]).writeInt64 14 1).writeBytes 9 (u16ArrayToBytes #[0x3c00])
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[] onnxFloat16 #[initT]
+    compileOnnxBytes raw { target := .h17 }
+  ) "data_location")
 
   tasks := tasks.push (fun () => checkOk "v3 e2e spec: evalOnnxBytes supports Sub (same-shape and right-aligned broadcast) matching peF16Binary .sub" (do
     let dA : TensorDims := { c := 4, h := 4, w := 8 }
@@ -348,6 +354,101 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     let sX := mkSurfaceFromPattern { c := 2, h := 4, w := 4 } #[0x3c00]
     evalOnnxBytes (pbWrapModel 17 g) { target := .h17 } #[sX]
   ) "dilations")
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: Conv (dense 3x3 + bias, no-bias, SAME_UPPER, depthwise) compiles & matches evalOnnxBytes <-> runProgram (0 ULP) on h16 & h17" (do
+    let dIn : TensorDims := { c := 4, h := 8, w := 8 }
+    let dOut : TensorDims := { c := 4, h := 8, w := 8 }
+    let wVals : Array UInt16 := #[0x3400, 0xb400, 0x3800, 0xb000, 0x3000, 0x0000, 0x3200, 0xb200]
+    let mut wDense : Array UInt16 := Array.mkEmpty (4 * 4 * 9)
+    for idx in [:4 * 4 * 9] do
+      wDense := wDense.push (wVals.getD ((idx * 7 + 3) % wVals.size) 0x0000)
+    let bWords : Array UInt16 := #[0x3800, 0xb400, 0x3400, 0x0000]
+    let wInit := ((((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat16).writePackedInt64 1 #[4, 4, 3, 3]).writeBytes 9 (u16ArrayToBytes wDense))
+    let bInit := ((((ProtoBuilder.empty.writeString 8 "b").writeInt64 2 onnxFloat16).writePackedInt64 1 #[4]).writeBytes 9 (u16ArrayToBytes bWords))
+    let ndBias := pbNode "Conv" "conv_bias" #["x", "w", "b"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInts "kernel_shape" #[3, 3]]
+    let rawBias := pbWrapModel 17 (pbGraph "test_conv_bias" #[pbVITyped "x" #[1, 4, 8, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 8, 8] onnxFloat16] #[wInit, bInit] #[ndBias])
+    let ndNoBias := pbNode "Conv" "conv_nobias" #["x", "w"] #["y"] #[pbAttrString "auto_pad" "SAME_UPPER"]
+    let rawNoBias := pbWrapModel 17 (pbGraph "test_conv_nobias" #[pbVITyped "x" #[1, 4, 8, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 8, 8] onnxFloat16] #[wInit] #[ndNoBias])
+    -- Depthwise 3x3 (group = 4, W = [4, 1, 3, 3])
+    let mut wDw : Array UInt16 := Array.mkEmpty (4 * 1 * 9)
+    for idx in [:4 * 9] do
+      wDw := wDw.push (wVals.getD ((idx * 5 + 1) % wVals.size) 0x0000)
+    let wDwInit := ((((ProtoBuilder.empty.writeString 8 "wdw").writeInt64 2 onnxFloat16).writePackedInt64 1 #[4, 1, 3, 3]).writeBytes 9 (u16ArrayToBytes wDw))
+    let ndDw := pbNode "Conv" "conv_dw" #["x", "wdw", "b"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "group" 4]
+    let rawDw := pbWrapModel 17 (pbGraph "test_conv_dw" #[pbVITyped "x" #[1, 4, 8, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 8, 8] onnxFloat16] #[wDwInit, bInit] #[ndDw])
+    let sX := mkSurfaceFromPattern dIn #[0x0000, 0x3c00, 0xbc00, 0x3800, 0xb800, 0x4000, 0xc000, 0x3400]
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      for (label, raw) in #[("conv_bias", rawBias), ("conv_nobias", rawNoBias), ("conv_dw", rawDw)] do
+        let chain ← compileOnnxBytes raw opts
+        if !unifiedChainRequiresNonNaNInputs chain then
+          throw s!"{label}/{tgt.name}: expected requires_non_nan_inputs=true for Conv"
+        let some vh := chain.stageHwx[0]? | throw s!"{label}/{tgt.name}: missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let want ← evalOnnxBytes raw opts #[sX]
+        let got ← runProgram vh.hwx vh.info #[sX]
+        if got.size != 1 || want.size != 1 then
+          throw s!"{label}/{tgt.name}: expected 1 output"
+        for hCh : ch in [:dOut.c] do
+          for hR : r in [:dOut.h] do
+            for hCol : col in [:dOut.w] do
+              let wv := elem dOut want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              let gv := elem dOut got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              if gv != wv then
+                throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: mini-DnCNN residual block (Conv -> Relu -> Conv -> Sub) compiles (h16/h17/strip/partition/tile) & matches evalOnnxBytes <-> runProgram (0 ULP)" (do
+    let d : TensorDims := { c := 4, h := 8, w := 8 }
+    let wVals : Array UInt16 := #[0x3000, 0xb000, 0x3400, 0xb400, 0x2c00, 0xac00, 0x0000]
+    let mut w1 : Array UInt16 := Array.mkEmpty (8 * 4 * 9)
+    for idx in [:8 * 4 * 9] do w1 := w1.push (wVals.getD ((idx * 3 + 1) % wVals.size) 0x0000)
+    let mut w2 : Array UInt16 := Array.mkEmpty (4 * 8 * 9)
+    for idx in [:4 * 8 * 9] do w2 := w2.push (wVals.getD ((idx * 5 + 2) % wVals.size) 0x0000)
+    let b1 : Array UInt16 := #[0x3000, 0xb000, 0x3400, 0x0000, 0x2c00, 0xac00, 0x3000, 0xb400]
+    let b2 : Array UInt16 := #[0x2c00, 0xac00, 0x3000, 0x0000]
+    let mkInit (nm : String) (sh : Array Int) (ws : Array UInt16) : ProtoBuilder :=
+      ((((ProtoBuilder.empty.writeString 8 nm).writeInt64 2 onnxFloat16).writePackedInt64 1 sh).writeBytes 9 (u16ArrayToBytes ws))
+    let inits := #[
+      mkInit "w1" #[8, 4, 3, 3] w1,
+      mkInit "b1" #[8] b1,
+      mkInit "w2" #[4, 8, 3, 3] w2,
+      mkInit "b2" #[4] b2
+    ]
+    let pad1 := #[pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInts "kernel_shape" #[3, 3]]
+    let n1 := pbNode "Conv" "conv1" #["x", "w1", "b1"] #["h1"] pad1
+    let n2 := pbNode "Relu" "relu1" #["h1"] #["r1"] #[]
+    let n3 := pbNode "Conv" "conv2" #["r1", "w2", "b2"] #["noise"] pad1
+    let n4 := pbNode "Sub" "res_sub" #["x", "noise"] #["y"] #[]
+    let g := pbGraph "mini_dncnn" #[pbVITyped "x" #[1, 4, 8, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 8, 8] onnxFloat16] inits #[n1, n2, n3, n4]
+    let raw := pbWrapModel 17 g
+    let sX := mkSurfaceFromPattern d #[0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400, 0x0000, 0x4000]
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      let chain ← compileOnnxBytes raw opts
+      if !unifiedChainRequiresNonNaNInputs chain then
+        throw s!"mini_dncnn/{tgt.name}: expected requires_non_nan_inputs=true"
+      let some vh := chain.stageHwx[0]? | throw s!"mini_dncnn/{tgt.name}: missing stageHwx[0]"
+      let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      let want ← evalOnnxBytes raw opts #[sX]
+      let got ← runProgram vh.hwx vh.info #[sX]
+      for hCh : ch in [:d.c] do
+        for hR : r in [:d.h] do
+          for hCol : col in [:d.w] do
+            let wv := elem d want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            let gv := elem d got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            if gv != wv then
+              throw s!"mini_dncnn/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    let _ ← compileOnnxBytes raw { target := .h17, stripMode := .auto }
+    let _ ← compileOnnxBytes raw { target := .h17, partitionMode := .auto }
+    let _ ← compileOnnxBytes raw { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    pure ()
+  ))
 
   tasks := tasks.push (fun () => checkErr "v3 e2e neg: empty protobuf fails closed" (do
     compileOnnxBytes ByteArray.empty { target := .h17 }
