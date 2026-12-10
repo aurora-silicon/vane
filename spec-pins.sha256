@@ -1,7 +1,7 @@
 # SHA-256 of every file under Vane/Spec/ (the Lean files and the evidence ledger)
 # plus the pinned semantic vocabulary, LUT, and ONNX sealing specification files
 # (Vane/IR/{Graph,Semantics,Validate}.lean, Vane/Lut.lean, Vane/Frontend/{Onnx,VerifiedOnnxModel}.lean),
-# checked by `lean-guard pins`. Any change must update its line here in the same change.
+# checked by `vane-audit --tcb-and-pins` and `sha256sum -c spec-pins.sha256`. Any change must update its line here in the same change.
 # Regenerate with: sha256sum Vane/Spec/* Vane/IR/Graph.lean Vane/IR/Semantics.lean Vane/IR/Validate.lean Vane/Lut.lean Vane/Frontend/Onnx.lean Vane/Frontend/VerifiedOnnxModel.lean
 c44341a8bd2818da0da8195026de22e48bfe8a222e56f3a10676b4c5ec57a309  Vane/Frontend/Onnx.lean
 9b10fb11904c2503d858bcf7cced04a63bde22b4264ee7569d3882cac7fed5e8  Vane/Frontend/VerifiedOnnxModel.lean

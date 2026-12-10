@@ -83,9 +83,9 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 | --- | --- |
 | **Are the theorem statements real, not tautologies?** | Read the frozen top-level contracts in [`Vane/Spec/FrozenUnifiedChain.lean`](Vane/Spec/FrozenUnifiedChain.lean), [`Vane/Spec/FrozenCoreToHwx.lean`](Vane/Spec/FrozenCoreToHwx.lean), [`Vane/Spec/FrozenFusion.lean`](Vane/Spec/FrozenFusion.lean), and [`Vane/Frontend/VerifiedOp.lean`](Vane/Frontend/VerifiedOp.lean). |
 | **Could a PR silently weaken a spec or theorem?** | Every spec &amp; semantic file is SHA-256 pinned in [`spec-pins.sha256`](spec-pins.sha256), and every required theorem's transitive dependency closure is SHA-256 pinned in [`Test/Audit.lean`](Test/Audit.lean). |
-| **Are there hidden `sorry`s, axioms, or `native_decide`?** | [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) checks every `Vane.*` constant against standard axioms only (`propext`, `Classical.choice`, `Quot.sound`), [`cmd/lean-guard/main.go`](cmd/lean-guard/main.go) rejects forbidden escapes, and [`flake.nix`](flake.nix) replays every declaration through the independent Lean kernel (`leanchecker Vane Vane.Proofs`). |
-| **Could the CLI bypass verification when writing `.hwx`?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole disk writer and only accepts sealed `VerifiedChain` / `VerifiedHwx` tokens (private `mk`); [`cmd/lean-guard/main.go`](cmd/lean-guard/main.go) (`cli-gate`) rejects any other disk write in `Vane/Cli/`. |
-| **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`cmd/lean-guard/main.go`](cmd/lean-guard/main.go) (`tcb`) pins its import closure to just 5 low-level modules (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`). |
+| **Are there hidden `sorry`s, axioms, or `native_decide`?** | [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) checks every `Vane.*` + `Main` `.olean` constant against standard axioms only (`propext`, `Classical.choice`, `Quot.sound`) and rejects forbidden syntax/macro/elab/`bv_decide`/`import all` escapes, while [`flake.nix`](flake.nix) replays every declaration through the independent Lean kernel (`leanchecker Vane Vane.Proofs Main`). |
+| **Could the CLI bypass verification when writing `.hwx`?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole disk writer and only accepts sealed `VerifiedUnifiedChain` / `HwxSealedChain` / `VerifiedHwx` tokens (private `mk`); [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) pins its exact public API and rejects any other disk write or subprocess spawn in `Vane.*` + `Main`. |
+| **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit --tcb-and-pins`) pins its real `.olean` transitive import closure to `Init.*` plus just 5 low-level modules (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and `sha256sum -c spec-pins.sha256` cross-checks all spec pins. |
 | **Does `Machine.lean` actually match real M4/M5 silicon?** | Check [`Vane/Spec/Machine.lean`](Vane/Spec/Machine.lean) + [`Vane/Spec/ConcurrentMachine.lean`](Vane/Spec/ConcurrentMachine.lean) against [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md) (byte-identical `sim-hwx` vs. Linux `accel/ane` runs on M4 `h16` &amp; M5 `h17`, pinned to `Machine.lean`'s SHA-256), or run `vane sim-hwx` + `vane-runner run-chain` on your own hardware. |
 
 <details>
@@ -165,12 +165,12 @@ vane-runner compare-surface --manifest out_graph/manifest.json --actual actual.b
 
 ```bash
 lake build && lake exe vane-test
-LEAN_PATH=.lake/build/lib/lean lake exe vane-audit
-LEAN_PATH=.lake/build/lib/lean leanchecker Vane Vane.Proofs
+LEAN_PATH=.lake/build/lib/lean lake exe vane-audit --selftest
+LEAN_PATH=.lake/build/lib/lean lake exe vane-audit --root .
+LEAN_PATH=.lake/build/lib/lean lake exe vane-audit --tcb-and-pins --root .
+sha256sum -c spec-pins.sha256
+LEAN_PATH=.lake/build/lib/lean leanchecker Vane Vane.Proofs Main
 lake shake Vane Vane.Proofs Main && lake shake Test.Main && lake shake Test.Audit
-go run ./cmd/lean-guard selftest && go run ./cmd/lean-guard forbidden . && \
-  go run ./cmd/lean-guard tcb . && go run ./cmd/lean-guard pins . && \
-  go run ./cmd/lean-guard evidence . && go run ./cmd/lean-guard cli-gate .
 go test -race -v ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 ```
@@ -187,6 +187,6 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 | [`Vane/Proofs/`](Vane/Proofs/) | Kernel-checked soundness proofs (0 `sorry`, standard axioms only, SHA-256 closure-audited) |
 | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) | Sole authorized disk writer for sealed `VerifiedChain` / `VerifiedHwx` bundles (`cli-gate`) |
 | [`cmd/vane-runner/`](cmd/vane-runner/) | Zero-dependency Go Linux `accel/ane` device runner and independent reference harness |
-| [`cmd/lean-guard/`](cmd/lean-guard/) | Standalone Go guard enforcing `forbidden`, `tcb`, `pins`, `evidence`, frontend, and `cli-gate` invariants |
+| [`Test/Audit.lean`](Test/Audit.lean) | Compiled `.olean` proof, closure-hash, TCB, ONNX-seal, CLI-emit, dead-code, and `spec-pins.sha256` / `EVIDENCE.md` auditor (`vane-audit`) |
 
 See [ROADMAP.md](ROADMAP.md) for milestone history and upcoming work, and [AGENTS.md](AGENTS.md) for contributor & CI guidelines. Licensed under [MIT](LICENSE).

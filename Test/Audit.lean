@@ -1283,15 +1283,18 @@ def exprStrLits (e : Expr) : Array String := Id.run do
     | _ => pure ()
   return out
 
-/-- Extract the domain expressions of top-level `forallE` binders in a function type. -/
-def forallDomains : Expr → List Expr
-  | .forallE _ d b _ => d :: forallDomains b
-  | .mdata _ e => forallDomains e
-  | _ => []
+/-- Split top-level `forallE` binders into `((binderInfo, domainType) list, returnType)`
+(stripping metadata). -/
+def splitForallType : Expr → List (BinderInfo × Expr) × Expr
+  | .forallE _ d b bi =>
+    let (ds, ret) := splitForallType b
+    ((bi, d.consumeMData) :: ds, ret)
+  | .mdata _ e => splitForallType e
+  | e => ([], e.consumeMData)
 
 def isConstType (e : Expr) (n : Name) : Bool :=
   match e.consumeMData with
-  | .const c _ => c == n
+  | .const c [] => c == n
   | _ => false
 
 def isOptOptionByteArray (e : Expr) : Bool :=
@@ -1300,6 +1303,37 @@ def isOptOptionByteArray (e : Expr) : Bool :=
     if e.isAppOfArity ``optParam 2 then e.appFn!.appArg!.consumeMData
     else e
   inner.isAppOfArity ``Option 1 && isConstType inner.appArg! ``ByteArray
+
+inductive EmitParamSpec where
+  | exactConst (name : Name)
+  | optOptionByteArray
+
+def EmitParamSpec.describe : EmitParamSpec → String
+  | .exactConst n => toString n
+  | .optOptionByteArray => "optParam (Option ByteArray)"
+
+inductive EmitReturnSpec where
+  | ioUnit
+  | ioNatString
+
+def EmitReturnSpec.describe : EmitReturnSpec → String
+  | .ioUnit => "IO Unit"
+  | .ioNatString => "IO (Nat × String)"
+
+def matchEmitParamSpec (e : Expr) : EmitParamSpec → Bool
+  | .exactConst n => isConstType e n
+  | .optOptionByteArray => isOptOptionByteArray e
+
+def isIOOf (e : Expr) (p : Expr → Bool) : Bool :=
+  let e := e.consumeMData
+  e.isAppOfArity ``IO 1 && p e.appArg!.consumeMData
+
+def matchEmitReturnSpec (e : Expr) : EmitReturnSpec → Bool
+  | .ioUnit => isIOOf e fun a => isConstType a ``Unit
+  | .ioNatString => isIOOf e fun a =>
+      a.isAppOfArity ``Prod 2 &&
+      isConstType a.appFn!.appArg! ``Nat &&
+      isConstType a.appArg! ``String
 
 def nameMatchesPrefix (n pref : Name) : Bool :=
   n == pref || pref.isPrefixOf n
@@ -1347,18 +1381,58 @@ def forbiddenOleanExtensions : List Name := [
   `Lean.Elab.Tactic.tacticElabAttribute
 ]
 
+/-- Meta-programming / elaborator types whose appearance in any `Vane.*` or `Main` constant type
+is forbidden (catches `local macro_rules`, `local elab_rules`, `local macro`, `local elab`). -/
+def forbiddenMetaTypeConsts : List Name := [
+  `Lean.Macro,
+  `Lean.Elab.Term.TermElab,
+  `Lean.Elab.Command.CommandElab,
+  `Lean.Elab.Tactic.Tactic
+]
+
+def isForbiddenMetaTypeConst (n : Name) : Bool :=
+  forbiddenMetaTypeConsts.contains n
+
 /-- `bv_decide` module prefixes forbidden in `Vane.*` + `Main`. -/
 def forbiddenBvDecidePrefixes : List Name := [
   `Std.Tactic.BVDecide,
   `Lean.Elab.Tactic.BVDecide
 ]
 
-/-- Sanctioned public writers in `Vane.Cli.Emit`: `(declName, requiredSealedType, allowOptLutByteArray)`. -/
-def cliEmitSanctionedPublic : List (Name × Name × Bool) := [
-  (`Vane.Cli.writeVerifiedHwxBundle,    `Vane.VerifiedHwx.VerifiedHwx,          true),
-  (`Vane.Cli.writeVerifiedDemoBundle,   `Vane.VerifiedHwx.VerifiedDemoHwx,      false),
-  (`Vane.Cli.writeVerifiedUnifiedChain, `Vane.UnifiedChain.VerifiedUnifiedChain, false),
-  (`Vane.Cli.writeHwxSealedChain,       `Vane.UnifiedChain.HwxSealedChain,      false)
+structure CliEmitSpec where
+  name : Name
+  params : List EmitParamSpec
+  ret : EmitReturnSpec
+
+/-- Sanctioned public writers in `Vane.Cli.Emit` with exact pinned parameter and return types. -/
+def cliEmitSanctionedPublic : List CliEmitSpec := [
+  { name := `Vane.Cli.writeVerifiedHwxBundle
+    params := [
+      .exactConst `System.FilePath,
+      .exactConst `Vane.VerifiedHwx.VerifiedHwx,
+      .exactConst `String,
+      .optOptionByteArray
+    ]
+    ret := .ioUnit },
+  { name := `Vane.Cli.writeVerifiedDemoBundle
+    params := [
+      .exactConst `System.FilePath,
+      .exactConst `Vane.VerifiedHwx.VerifiedDemoHwx,
+      .exactConst `String
+    ]
+    ret := .ioUnit },
+  { name := `Vane.Cli.writeVerifiedUnifiedChain
+    params := [
+      .exactConst `System.FilePath,
+      .exactConst `Vane.UnifiedChain.VerifiedUnifiedChain
+    ]
+    ret := .ioNatString },
+  { name := `Vane.Cli.writeHwxSealedChain
+    params := [
+      .exactConst `System.FilePath,
+      .exactConst `Vane.UnifiedChain.HwxSealedChain
+    ]
+    ret := .ioNatString }
 ]
 
 def isRawOnnxSymbol (r : Name) : Bool :=
@@ -1369,7 +1443,9 @@ def isForbiddenFsWrite (n : Name) : Bool :=
   n == `IO.FS.writeBinFile ||
   n == `IO.FS.writeFile ||
   n == `IO.FS.withFile ||
-  nameMatchesPrefix n `IO.FS.Handle
+  n == `IO.FS.createTempFile ||
+  nameMatchesPrefix n `IO.FS.Handle ||
+  nameMatchesPrefix n `IO.Process
 
 def isBoundaryWatchedRef (r : Name) : Bool :=
   isForbiddenFsWrite r || isRawOnnxSymbol r
@@ -1403,7 +1479,9 @@ def checkProofsIsolationPure (mods : Array (Name × Array Import)) : Array Strin
   return errs
 
 /-- Guard 3: `Vane.Verify`'s real `.olean` transitive import closure must stay strictly inside
-`tcbAllowlist` (`Vane.Verify`, `Vane.Binary`, `Vane.TaskStream`, `Vane.Hwx`, `Vane.Register`, `Vane.Reach`). -/
+`Init` / `Init.*` plus `tcbAllowlist` (`Vane.Verify`, `Vane.Binary`, `Vane.TaskStream`, `Vane.Hwx`,
+`Vane.Register`, `Vane.Reach`). Every other module (`Lean.*`, `Std.*`, `Lake.*`, other `Vane.*`,
+etc.) is rejected fail-closed. -/
 def checkTcbClosurePure (mods : Array (Name × Array Import)) : Array String := Id.run do
   let mut byName : Std.HashMap Name (Array Import) := {}
   for (m, imps) in mods do
@@ -1421,19 +1499,19 @@ def checkTcbClosurePure (mods : Array (Name × Array Import)) : Array String := 
     stack := stack.pop
     if visited.contains cur then continue
     visited := visited.insert cur
-    let isRepoMod := isVaneModule cur || cur == `Main || cur == `Test || cur.toString.startsWith "Test."
-    if isRepoMod then
-      if !tcbAllowlist.contains cur then
-        errs := errs.push s!"TCB violation: {parent} imports {cur}, which is outside the verifier TCB allowlist"
-        continue
-      vaneReachCount := vaneReachCount + 1
-      match byName[cur]? with
-      | none =>
-        errs := errs.push s!"TCB check failed: allowlisted module {cur} imported by {parent} is missing from loaded .olean modules"
-      | some subImps =>
-        for imp in subImps do
-          if !visited.contains imp.module then
-            stack := stack.push (cur, imp.module)
+    if cur == `Init || cur.toString.startsWith "Init." then
+      continue
+    if !tcbAllowlist.contains cur then
+      errs := errs.push s!"TCB violation: {parent} imports {cur}, which is outside the verifier TCB allowlist"
+      continue
+    vaneReachCount := vaneReachCount + 1
+    match byName[cur]? with
+    | none =>
+      errs := errs.push s!"TCB check failed: allowlisted module {cur} imported by {parent} is missing from loaded .olean modules"
+    | some subImps =>
+      for imp in subImps do
+        if !visited.contains imp.module then
+          stack := stack.push (cur, imp.module)
   if errs.isEmpty && vaneReachCount == 0 then
     errs := errs.push "TCB check failed: Vane.Verify imported zero Vane.* modules; refusing vacuous pass"
   return errs
@@ -1463,10 +1541,14 @@ def checkOnnxRefsPure (decls : Array (Name × Name × Array Name)) : Array Strin
         errs := errs.push s!"{m}: {privateToUserName declName} references forbidden raw ONNX symbol {r} (must use Vane.Frontend.VerifiedOnnxModel)"
   return errs
 
-/-- Guard 5: Forbid parser/macro/elab/notation `.olean` extensions and `bv_decide` imports across
-all `Vane.*` and `Main` modules. -/
-def checkForbiddenOleanExtPure (modExts : Array (Name × Array Name))
-    (mods : Array (Name × Array Import)) : Array String := Id.run do
+/-- Guard 5: Forbid parser/macro/elab/notation `.olean` extensions, direct or transitive
+`bv_decide` imports/modules, and local macro/elab declarations (`Lean.Macro`, `TermElab`,
+`CommandElab`, `Tactic` in `ci.type`) across all `Vane.*` and `Main` modules. -/
+def checkForbiddenOleanExtPure
+    (modExts : Array (Name × Array Name))
+    (mods : Array (Name × Array Import))
+    (loadedModules : Array Name := #[])
+    (metaTypeDecls : Array (Name × Name × Array Name) := #[]) : Array String := Id.run do
   let mut errs : Array String := #[]
   for (m, exts) in modExts do
     if !isAuditedModule m then continue
@@ -1478,6 +1560,14 @@ def checkForbiddenOleanExtPure (modExts : Array (Name × Array Name))
     for imp in imps do
       if forbiddenBvDecidePrefixes.any fun p => nameMatchesPrefix imp.module p then
         errs := errs.push s!"{m}: forbidden bv_decide import `{imp.module}`"
+  for lm in loadedModules do
+    if forbiddenBvDecidePrefixes.any fun p => nameMatchesPrefix lm p then
+      errs := errs.push s!"forbidden transitive bv_decide module `{lm}` present in loaded .olean closure"
+  for (m, declName, refs) in metaTypeDecls do
+    if !isAuditedModule m then continue
+    for r in refs do
+      if isForbiddenMetaTypeConst r then
+        errs := errs.push s!"{m}: {privateToUserName declName} references forbidden macro/elab type `{r}` in declaration type"
   return errs
 
 /-- Guard 6a: Disk writes (`IO.FS.writeBinFile`, `IO.FS.writeFile`, `IO.FS.withFile`, `IO.FS.Handle.*`)
@@ -1515,33 +1605,36 @@ def checkCliInspectStrLitsPure (strLits : Array (Name × String)) : Array String
   return errs
 
 /-- Guard 6c: `Vane.Cli.Emit` exported non-private declarations must be EXACTLY the 4 sanctioned
-sealed writers (`cliEmitSanctionedPublic`), each requiring its sealed certificate type and
-rejecting raw `ByteArray` parameters, with zero `export` aliases (`Lean.aliasExtension`). -/
+sealed writers (`cliEmitSanctionedPublic`), each pinned to its exact arity, explicit parameter
+types, and exact return type (`IO Unit` or `IO (Nat × String)`), with zero `export` aliases
+(`Lean.aliasExtension`). -/
 def checkCliEmitPublicPure (publicDecls : Array (Name × Expr)) (emitHasAliases : Bool) : Array String := Id.run do
   let mut errs : Array String := #[]
   if emitHasAliases then
     errs := errs.push "Vane.Cli.Emit: forbidden `export` alias directive (`Lean.aliasExtension` non-empty)"
   let mut seen : NameHashSet := {}
   for (n, ty) in publicDecls do
-    match cliEmitSanctionedPublic.find? fun (nm, _, _) => nm == n with
+    match cliEmitSanctionedPublic.find? fun s => s.name == n with
     | none =>
-      errs := errs.push s!"Vane.Cli.Emit: unauthorized public declaration `{n}` (only {cliEmitSanctionedPublic.map (·.1)} may be public)"
-    | some (_, reqToken, allowOptLut) =>
+      errs := errs.push s!"Vane.Cli.Emit: unauthorized public declaration `{n}` (only {cliEmitSanctionedPublic.map (·.name)} may be public)"
+    | some spec =>
       seen := seen.insert n
-      let domains := forallDomains ty
-      if !domains.any fun d => isConstType d reqToken then
-        errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` must require sealed token `{reqToken}`"
-      let mut optLutCount : Nat := 0
-      for d in domains do
-        if allowOptLut && isOptOptionByteArray d then
-          optLutCount := optLutCount + 1
-          if optLutCount > 1 then
-            errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` accepts multiple optional `ByteArray` parameters"
-        else if (exprRefs d).contains ``ByteArray then
-          errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` must not accept raw unsealed `ByteArray`"
-  for (reqName, _, _) in cliEmitSanctionedPublic do
-    if !seen.contains reqName then
-      errs := errs.push s!"Vane.Cli.Emit: missing required sanctioned public writer `{reqName}`"
+      let (domains, retTy) := splitForallType ty
+      if domains.length != spec.params.length then
+        errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` has {domains.length} parameter(s), expected exactly {spec.params.length}"
+      else
+        let mut idx : Nat := 0
+        for ((bi, d), expected) in domains.zip spec.params do
+          idx := idx + 1
+          if bi != .default then
+            errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` parameter #{idx} must be an explicit binder"
+          else if !matchEmitParamSpec d expected then
+            errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` parameter #{idx} does not match pinned type `{expected.describe}`"
+      if !matchEmitReturnSpec retTy spec.ret then
+        errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` return type does not match pinned `{spec.ret.describe}`"
+  for spec in cliEmitSanctionedPublic do
+    if !seen.contains spec.name then
+      errs := errs.push s!"Vane.Cli.Emit: missing required sanctioned public writer `{spec.name}`"
   return errs
 
 structure BoundaryReport where
@@ -1584,12 +1677,17 @@ def auditBoundaries (env : Environment) : BoundaryReport := Id.run do
       modExts := modExts.push (m, nonEmptyExts)
 
   let mut declRefs : Array (Name × Name × Array Name) := #[]
+  let mut metaTypeDecls : Array (Name × Name × Array Name) := #[]
   let mut emitPublic : Array (Name × Expr) := #[]
   let mut inspectStrLits : Array (Name × String) := #[]
   for (n, ci) in envAll.constants.map₁.toList do
     let some idx := envAll.getModuleIdxFor? n | continue
     let some m := modules[idx.toNat]? | continue
     if !isAuditedModule m then continue
+    let metaRefs := ci.type.foldConsts #[] fun c acc =>
+      if isForbiddenMetaTypeConst c && !acc.contains c then acc.push c else acc
+    if !metaRefs.isEmpty then
+      metaTypeDecls := metaTypeDecls.push (m, n, metaRefs)
     if !isProofSubmodule m && m != proofsModule then
       let refs := constWatchedRefs isBoundaryWatchedRef ci
       if !refs.isEmpty then
@@ -1617,7 +1715,7 @@ def auditBoundaries (env : Environment) : BoundaryReport := Id.run do
   errs := errs ++ checkTcbClosurePure mods
   errs := errs ++ checkOnnxImportsPure mods
   errs := errs ++ checkOnnxRefsPure declRefs
-  errs := errs ++ checkForbiddenOleanExtPure modExts mods
+  errs := errs ++ checkForbiddenOleanExtPure modExts mods modules metaTypeDecls
   errs := errs ++ checkCliFsWritesPure declRefs
   errs := errs ++ checkCliInspectStrLitsPure inspectStrLits
   errs := errs ++ checkCliEmitPublicPure emitPublic emitHasAliases
@@ -1757,14 +1855,47 @@ def verifyEvidencePure (evidenceSrc : String) (machineSha256 : String) : Array S
       errs := errs.push s!"{evidenceRel} row {i + 1} records {got}, but {machineModelRel} is now {machineSha256}"
   return errs
 
+/-- Convert a relative `.lean` repo path (e.g. `"Vane/Foo/Bar.lean"`, `"Vane.lean"`, `"Main.lean"`)
+into its expected Lean module `Name`. -/
+def leanPathToModuleName (relPath : String) : Option Name :=
+  match relPath.dropSuffix? ".lean" with
+  | none => none
+  | some stem =>
+    let parts := stem.toString.splitOn "/"
+    if parts.isEmpty || parts.any (·.isEmpty) then none
+    else some (parts.foldl (fun acc seg => Name.str acc seg) Name.anonymous)
+
+/-- Every `.lean` file under `Vane/` plus `Vane.lean` and `Main.lean` must be loaded in
+`env.header.moduleNames` (prevents any `Vane/Sneaky.lean` imported only by `Test/` from
+escaping `vane-audit` and `leanchecker`). -/
+def checkAllVaneFilesLoadedPure (leanFiles : Array String) (loadedModules : Array Name) : Array String := Id.run do
+  if leanFiles.isEmpty then
+    return #["no Vane/**/*.lean files found; refusing vacuous module-coverage pass"]
+  let mut loaded : NameHashSet := {}
+  for m in loadedModules do
+    loaded := loaded.insert m
+  let mut errs : Array String := #[]
+  for rel in leanFiles do
+    match leanPathToModuleName rel with
+    | none =>
+      errs := errs.push s!"{rel}: cannot map .lean path to a valid Lean module name"
+    | some modName =>
+      if !loaded.contains modName then
+        errs := errs.push s!"{rel} (module {modName}) is present on disk but NOT loaded in `Vane`/`Vane.Proofs`/`Main` .olean closure"
+  return errs.qsort (· < ·)
+
 structure RepoFilesReport where
   pinnedFiles : Nat := 0
   evidenceRows : Nat := 0
+  vaneLeanFiles : Nat := 0
   machineSha256 : String := ""
   errors : Array String := #[]
 
-def auditRepoFiles (root : System.FilePath) : IO RepoFilesReport := do
+def auditRepoFiles (root : System.FilePath) (loadedModules : Array Name) : IO RepoFilesReport := do
   let mut errs : Array String := #[]
+  let rootPrefix :=
+    let s := root.toString
+    if s.endsWith "/" then s else s ++ "/"
 
   -- 1. Vane/Frontend/legacy-onnx-ops.txt must not exist.
   let legacyPath := root / legacyOnnxOpsRel
@@ -1782,9 +1913,6 @@ def auditRepoFiles (root : System.FilePath) : IO RepoFilesReport := do
     if !(← specDir.isDir) then
       errs := errs.push s!"missing required directory {specDirRel}/"
     else
-      let rootPrefix :=
-        let s := root.toString
-        if s.endsWith "/" then s else s ++ "/"
       let walked ← specDir.walkDir
       let mut onDisk : Array (String × String) := #[]
       for p in walked do
@@ -1820,9 +1948,34 @@ def auditRepoFiles (root : System.FilePath) : IO RepoFilesReport := do
       evRowCount := rows.size
     errs := errs ++ verifyEvidencePure evSrc machineSum
 
+  -- 4. Every `.lean` file under `Vane/` plus `Vane.lean` and `Main.lean` must be
+  --    loaded in `env.header.moduleNames`.
+  let vaneDir := root / "Vane"
+  let mut vaneLeanFiles : Array String := #[]
+  if !(← vaneDir.isDir) then
+    errs := errs.push "missing required directory Vane/"
+  else
+    let walkedVane ← vaneDir.walkDir
+    for p in walkedVane do
+      if ← p.isDir then continue
+      if !p.toString.endsWith ".lean" then continue
+      let rel := match p.toString.dropPrefix? rootPrefix with
+        | some r => r.toString
+        | none => p.toString
+      vaneLeanFiles := vaneLeanFiles.push rel
+  for topFile in ["Vane.lean", "Main.lean"] do
+    let full := root / topFile
+    if (← full.pathExists) && !(← full.isDir) then
+      vaneLeanFiles := vaneLeanFiles.push topFile
+    else
+      errs := errs.push s!"missing required {topFile}"
+  vaneLeanFiles := vaneLeanFiles.qsort (· < ·)
+  errs := errs ++ checkAllVaneFilesLoadedPure vaneLeanFiles loadedModules
+
   return {
     pinnedFiles := pinnedCount
     evidenceRows := evRowCount
+    vaneLeanFiles := vaneLeanFiles.size
     machineSha256 := machineSum
     errors := errs
   }
@@ -1893,12 +2046,12 @@ def boundariesSelfTest : Except String Unit := do
 
   -- 3. TCB gate
   let validTcbMods : Array (Name × Array Import) := #[
-    (`Vane.Verify, #[mkImp `Vane.Binary, mkImp `Vane.Hwx, mkImp `Vane.Register, mkImp `Vane.TaskStream, mkImp `Vane.Reach, mkImp `Init.Core]),
+    (`Vane.Verify, #[mkImp `Vane.Binary, mkImp `Vane.Hwx, mkImp `Vane.Register, mkImp `Vane.TaskStream, mkImp `Vane.Reach, mkImp `Init, mkImp `Init.Core]),
     (`Vane.Binary, #[mkImp `Init.Core]),
     (`Vane.Hwx, #[mkImp `Vane.Binary]),
     (`Vane.Register, #[mkImp `Vane.Binary]),
     (`Vane.TaskStream, #[mkImp `Vane.Register]),
-    (`Vane.Reach, #[mkImp `Init.Core])
+    (`Vane.Reach, #[mkImp `Init])
   ]
   assertNoErr "TCB valid" (checkTcbClosurePure validTcbMods)
   assertErrContains "TCB missing Vane.Verify"
@@ -1913,6 +2066,12 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "TCB transitive out-of-TCB import"
     (checkTcbClosurePure #[(`Vane.Verify, #[mkImp `Vane.Hwx]), (`Vane.Hwx, #[mkImp `Vane.Conv])])
     "Vane.Hwx imports Vane.Conv"
+  assertErrContains "TCB Lean import rejected"
+    (checkTcbClosurePure #[(`Vane.Verify, #[mkImp `Vane.Binary, mkImp `Lean]), (`Vane.Binary, #[mkImp `Init])])
+    "Vane.Verify imports Lean"
+  assertErrContains "TCB transitive Std.Data.HashMap import rejected"
+    (checkTcbClosurePure #[(`Vane.Verify, #[mkImp `Vane.Hwx]), (`Vane.Hwx, #[mkImp `Std.Data.HashMap])])
+    "Vane.Hwx imports Std.Data.HashMap"
 
   -- 4. Raw ONNX boundary gate
   assertNoErr "ONNX imports valid" <|
@@ -1952,7 +2111,7 @@ def boundariesSelfTest : Except String Unit := do
     (checkOnnxRefsPure #[(`Vane.Evil, `Vane.Evil.sneak, #[`Vane.Frontend.Onnx.OnnxNode.opType])])
     "forbidden raw ONNX symbol Vane.Frontend.Onnx.OnnxNode.opType"
 
-  -- 5. Forbidden .olean extensions & bv_decide
+  -- 5. Forbidden .olean extensions, transitive bv_decide & local macro/elab decl types
   assertErrContains "macroAttribute rejected"
     (checkForbiddenOleanExtPure #[(`Vane.Evil, #[`Lean.Elab.macroAttribute])] #[])
     "forbidden syntax/macro/elab extension `Lean.Elab.macroAttribute`"
@@ -1962,6 +2121,15 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "bv_decide import rejected"
     (checkForbiddenOleanExtPure #[] #[(`Vane.Evil, #[mkImp `Std.Tactic.BVDecide])])
     "forbidden bv_decide import `Std.Tactic.BVDecide`"
+  assertErrContains "transitive bv_decide module rejected"
+    (checkForbiddenOleanExtPure #[] #[] #[`Init, `Std.Tactic.BVDecide.BitBlast])
+    "forbidden transitive bv_decide module `Std.Tactic.BVDecide.BitBlast`"
+  assertErrContains "local macro_rules Lean.Macro type rejected"
+    (checkForbiddenOleanExtPure #[] #[] #[] #[(`Vane.Evil, `Vane.Evil._aux_macroRules, #[`Lean.Macro])])
+    "references forbidden macro/elab type `Lean.Macro`"
+  assertErrContains "local elab_rules TermElab type rejected"
+    (checkForbiddenOleanExtPure #[] #[] #[] #[(`Main, `Main._aux_elabRules, #[`Lean.Elab.Term.TermElab])])
+    "references forbidden macro/elab type `Lean.Elab.Term.TermElab`"
 
   -- 6. CLI Emit gate
   assertNoErr "CLI FS writes valid" <|
@@ -1987,6 +2155,12 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "Vane.Evil Handle.write rejected"
     (checkCliFsWritesPure #[(`Vane.Evil, `Vane.Evil.dump, #[`IO.FS.Handle.write])])
     "forbidden disk-write primitive `IO.FS.Handle.write`"
+  assertErrContains "Vane.Evil IO.Process.output rejected"
+    (checkCliFsWritesPure #[(`Vane.Evil, `Vane.Evil.shell, #[`IO.Process.output])])
+    "forbidden disk-write primitive `IO.Process.output`"
+  assertErrContains "Vane.Cli.Graph createTempFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.createTempFile])])
+    "forbidden disk-write primitive `IO.FS.createTempFile`"
   assertNoErr "Inspect strLits valid" <|
     checkCliInspectStrLitsPure #[
       (`Vane.Cli.cmdSimHwx, "error: --hwx <program.hwx> is required"),
@@ -2002,8 +2176,11 @@ def boundariesSelfTest : Except String Unit := do
   let mkArrow (a b : Expr) : Expr := .forallE `_ a b .default
   let cFilePath := Expr.const `System.FilePath []
   let cString := Expr.const `String []
+  let cNat := Expr.const ``Nat []
   let cByteArray := Expr.const ``ByteArray []
-  let cIOUnit := Expr.app (Expr.const `IO []) (Expr.const `Unit [])
+  let cIOUnit := Expr.app (Expr.const ``IO []) (Expr.const ``Unit [])
+  let cIONatString := Expr.app (Expr.const ``IO [])
+    (Expr.app (Expr.app (Expr.const ``Prod [Level.zero, Level.zero]) cNat) cString)
   let cOptLut :=
     Expr.app (Expr.app (Expr.const ``optParam [Level.succ Level.zero])
       (Expr.app (Expr.const ``Option [Level.zero]) cByteArray))
@@ -2014,9 +2191,9 @@ def boundariesSelfTest : Except String Unit := do
     (`Vane.Cli.writeVerifiedDemoBundle,
       mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedDemoHwx []) (mkArrow cString cIOUnit))),
     (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.VerifiedUnifiedChain []) cIOUnit)),
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.VerifiedUnifiedChain []) cIONatString)),
     (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIOUnit))
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIONatString))
   ]
   assertNoErr "Emit public API valid" (checkCliEmitPublicPure validEmitPublic false)
   assertErrContains "Emit export alias rejected"
@@ -2025,14 +2202,43 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "Emit unauthorized public writer rejected"
     (checkCliEmitPublicPure (validEmitPublic.push (`Vane.Cli.writeRawHwx, mkArrow cFilePath (mkArrow cByteArray cIOUnit))) false)
     "unauthorized public declaration `Vane.Cli.writeRawHwx`"
-  assertErrContains "Emit raw ByteArray param rejected"
+  assertErrContains "Emit extra RawBuf param rejected"
     (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) (mkArrow cByteArray cIOUnit)))) false)
-    "must not accept raw unsealed `ByteArray`"
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain [])
+        (mkArrow (Expr.const `Vane.Cli.RawBuf []) cIONatString)))) false)
+    "has 3 parameter(s), expected exactly 2"
+  assertErrContains "Emit aliased Array UInt8 param rejected"
+    (checkCliEmitPublicPure (validEmitPublic.set! 1 (`Vane.Cli.writeVerifiedDemoBundle,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedDemoHwx [])
+        (mkArrow (Expr.app (Expr.const ``Array [Level.zero]) (Expr.const ``UInt8 [])) cIOUnit)))) false)
+    "parameter #3 does not match pinned type `String`"
   assertErrContains "Emit missing sealed token rejected"
     (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow cString cIOUnit))) false)
-    "must require sealed token `Vane.UnifiedChain.HwxSealedChain`"
+      mkArrow cFilePath (mkArrow cString cIONatString))) false)
+    "parameter #2 does not match pinned type `Vane.UnifiedChain.HwxSealedChain`"
+  assertErrContains "Emit higher-order return type rejected"
+    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain [])
+        (Expr.app (Expr.const ``IO []) (mkArrow cByteArray cIOUnit))))) false)
+    "return type does not match pinned `IO (Nat × String)`"
+  assertErrContains "Emit wrong IO Unit return type rejected"
+    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIOUnit))) false)
+    "return type does not match pinned `IO (Nat × String)`"
+
+  -- 7. On-disk Vane/**/*.lean coverage check
+  assertNoErr "all Vane files loaded valid" <|
+    checkAllVaneFilesLoadedPure
+      #["Main.lean", "Vane.lean", "Vane/Verify.lean", "Vane/Cli/Emit.lean"]
+      #[`Init, `Main, `Vane, `Vane.Verify, `Vane.Cli.Emit]
+  assertErrContains "unloaded Vane/Sneaky.lean rejected"
+    (checkAllVaneFilesLoadedPure
+      #["Main.lean", "Vane.lean", "Vane/Sneaky.lean"]
+      #[`Main, `Vane])
+    "Vane/Sneaky.lean (module Vane.Sneaky) is present on disk but NOT loaded"
+  assertErrContains "empty Vane file list rejected"
+    (checkAllVaneFilesLoadedPure #[] #[`Main, `Vane])
+    "refusing vacuous module-coverage pass"
 
   -- 7. Spec pins & EVIDENCE.md pure checks
   let hA := sha256Hex "a".toUTF8
@@ -2154,11 +2360,11 @@ public def main (args : List String) : IO UInt32 := do
     IO.eprintln s!"[FAIL] boundary-audit: {br.errors.size} violation(s) across {br.auditedModules} Vane.* + Main .olean modules"
     failed := true
 
-  let rf ← Vane.Audit.auditRepoFiles opts.root
+  let rf ← Vane.Audit.auditRepoFiles opts.root env.header.moduleNames
   for e in rf.errors do
     IO.eprintln s!"[FAIL] repo-pins: {e}"
   if rf.errors.isEmpty then
-    IO.println s!"[PASS] repo-pins: {rf.pinnedFiles} file(s) match spec-pins.sha256; {rf.evidenceRows} evidence row(s) match Vane/Spec/Machine.lean (sha256 {rf.machineSha256}); 0 legacy ONNX list"
+    IO.println s!"[PASS] repo-pins: {rf.pinnedFiles} file(s) match spec-pins.sha256; {rf.evidenceRows} evidence row(s) match Vane/Spec/Machine.lean (sha256 {rf.machineSha256}); {rf.vaneLeanFiles} on-disk Vane/Main .lean file(s) loaded; 0 legacy ONNX list"
   else
     IO.eprintln s!"[FAIL] repo-pins: {rf.errors.size} problem(s)"
     failed := true
