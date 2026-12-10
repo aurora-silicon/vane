@@ -439,9 +439,9 @@ private theorem cleanupFootprints_vSrcWait5 (fps : Array VerifiedTaskFootprint)
   rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (Nat.lt_trans hki hi),
       anyLt_congr _ _ i (fun j hj => by rw [cleanupFootprints_getElem! fps j (Nat.lt_trans hj hi)]), hw5]
 
-private theorem cleanupFootprints_vSrc2Kind (fps : Array VerifiedTaskFootprint)
+private theorem cleanupFootprints_vSrc2Kind (target : Target) (fps : Array VerifiedTaskFootprint)
     (hbEq : Nat → Nat → Bool) (k i : Nat) (hi : i < fps.size) :
-    vSrc2Kind (cleanupFootprints fps) hbEq k i = vSrc2Kind fps hbEq k i := by
+    vSrc2Kind target (cleanupFootprints fps) hbEq k i = vSrc2Kind target fps hbEq k i := by
   unfold vSrc2Kind; dsimp only
   rw [cleanupFootprints_getElem! fps i hi,
       cleanupFootprints_getElem! fps (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hi)]; rfl
@@ -453,8 +453,7 @@ private theorem cleanupFootprints_syncDramPairSatisfied (pre : Array PreparedEmi
     syncDramPairSatisfied pre fps hbTbl latestPe k i a b := by
   unfold syncDramPairSatisfied syncDramWantDepKind vDramRawKind vSrc2Wait22 vSrc2Wait5 vSrc1DramReadsFromWrite
   dsimp only
-  rw [cleanupFootprints_vSrc2Kind fps _ k i hi,
-      cleanupFootprints_vSrcWait5 fps (fun j => k == j || reachB hbTbl k j) TaskSyncInfo.src2WaitNe5 (fun _ => rfl) k i hki hi,
+  rw [cleanupFootprints_vSrcWait5 fps (fun j => k == j || reachB hbTbl k j) TaskSyncInfo.src2WaitNe5 (fun _ => rfl) k i hki hi,
       cleanupFootprints_getElem! fps i hi,
       cleanupFootprints_getElem! fps (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hi)]; rfl
 
@@ -552,15 +551,15 @@ theorem syncDramWantDepKind_one_or_two
     `Vane.Verify.vDramPairOrdered = true` under the exact footprint port invariants:
     - `.kernel` reads are non-writes (`a.isWrite = true` on conflict) with a recorded `extProducerTask`,
     - NE `.src1Dma` reads are non-writes (`a.isWrite = true` on conflict) with `hasSrc1Dma = true`. -/
-theorem syncDramPairSatisfied_implies_vDramPairOrdered
+theorem syncDramPairSatisfied_implies_vDramPairOrdered_target
     (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
     (hbTbl : Array (Array Bool)) (latestPe : Option Nat)
-    (k i : Nat) (a b : VerifiedDramAccess)
+    (k i : Nat) (a b : VerifiedDramAccess) (target : Target)
     (hSat : syncDramPairSatisfied pre fps hbTbl latestPe k i a b = true)
     (hKern : b.port = .kernel → a.isWrite = true ∧ fps[i]!.extProducerTask.isSome = true)
     (hNeSrc1 : fps[i]!.engine = .ne → b.port = .src1Dma →
       a.isWrite = true ∧ fps[i]!.sync.hasSrc1Dma = true) :
-    vDramPairOrdered fps hbTbl latestPe k i a b = true := by
+    vDramPairOrdered fps hbTbl latestPe k i a b target = true := by
   unfold syncDramPairSatisfied at hSat
   unfold vDramPairOrdered
   dsimp only at hSat ⊢
@@ -590,16 +589,39 @@ theorem syncDramPairSatisfied_implies_vDramPairOrdered
         simp only [beq_self_eq_true, Bool.true_and, Bool.and_true, Bool.or_eq_true, beq_iff_eq]; exact hHbEq
     | false =>
       rw [bool_ite_f]; rw [hNeS1, bool_ite_f] at hSat
-      exact hSat
+      cases hPeS2 : (fps[i]!.engine == .pe && b.port == .src2Dma) with
+      | true =>
+        rw [bool_ite_t]; rw [hPeS2, bool_ite_t] at hSat
+        simp only [Bool.or_eq_true] at hSat ⊢
+        rcases hSat with h22 | h5
+        · exact Or.inl (Or.inr h22)
+        · exact Or.inr h5
+      | false =>
+        rw [bool_ite_f]; rw [hPeS2, bool_ite_f] at hSat
+        exact hSat
 
-/-- Real `syncL2PairSatisfied` (checked inside `computeSynchronization`) is definitionally
-    identical to `Vane.Verify.vL2PairOrdered`! -/
-theorem syncL2PairSatisfied_eq_vL2PairOrdered
+theorem syncDramPairSatisfied_implies_vDramPairOrdered
+    (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
+    (hbTbl : Array (Array Bool)) (latestPe : Option Nat)
+    (k i : Nat) (a b : VerifiedDramAccess)
+    (hSat : syncDramPairSatisfied pre fps hbTbl latestPe k i a b = true)
+    (hKern : b.port = .kernel → a.isWrite = true ∧ fps[i]!.extProducerTask.isSome = true)
+    (hNeSrc1 : fps[i]!.engine = .ne → b.port = .src1Dma →
+      a.isWrite = true ∧ fps[i]!.sync.hasSrc1Dma = true) :
+    vDramPairOrdered fps hbTbl latestPe k i a b = true :=
+  syncDramPairSatisfied_implies_vDramPairOrdered_target pre fps hbTbl latestPe k i a b .h17 hSat hKern hNeSrc1
+
+/-- Real `syncL2PairSatisfied` (checked inside `computeSynchronization` at `.h16`) implies
+    `Vane.Verify.vL2PairOrdered` for every `target : Target` (`.h16` and `.h17`)! -/
+theorem syncL2PairSatisfied_implies_vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
-    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) :
-    syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b =
-    vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b := by
-  rfl
+    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access)
+    (target : Target)
+    (hSat : syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b = true) :
+    vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b target = true := by
+  cases target with
+  | h16 => exact hSat
+  | h17 => exact Vane.Proofs.vL2PairOrdered_imp_h17 fps hbTbl hblTbl latestNe latestPe k i a b .h16 hSat
 
 private theorem syncStateConverged_pair_at
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation) (syncs : Array TaskSyncInfo)
@@ -736,6 +758,35 @@ theorem syncStateConverged_s1_s2_dram_war_waw_hb
 
 /-- S3/S4 L2 race-freedom directly from `syncStateConverged`: EVERY conflicting L2 access pair
     `(a, b)` on `k < i` satisfies `Vane.Verify.vL2PairOrdered = true`! -/
+theorem syncStateConverged_s3_s4_l2_ordered_target
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation) (syncs : Array TaskSyncInfo)
+    (hConv : syncStateConverged pre donations syncs = true)
+    (target : Target)
+    (i : Nat) (hi : i < pre.size) (k : Nat) (hk : k < i)
+    (ia : Nat) (hia : ia < (buildSyncFootprints pre syncs)[k]!.l2Accesses.size)
+    (ib : Nat) (hib : ib < (buildSyncFootprints pre syncs)[i]!.l2Accesses.size)
+    (hW : (buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.isWrite = true ∨
+          (buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.isWrite = true)
+    (hOv : vIntervalsOverlap
+      (buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.lo
+      (buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.hi
+      (buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.lo
+      (buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.hi = true) :
+    let fps := buildSyncFootprints pre syncs
+    let tbls := buildHBReachTables fps
+    let lats := vLatestEngArrays fps
+    vL2PairOrdered fps tbls.1 tbls.2 lats.1[i]! lats.2[i]! k i
+      fps[k]!.l2Accesses[ia]! fps[i]!.l2Accesses[ib]! target = true := by
+  have hL2 := (syncStateConverged_pair_at pre donations syncs hConv i hi k hk).2.1
+  have hibOk := (syncAllLt_iff _ _).mp ((syncAllLt_iff _ _).mp hL2 ia hia) ib hib
+  have hWb : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.isWrite ||
+              (buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.isWrite) = true :=
+    (Bool.or_eq_true _ _).mpr hW
+  dsimp only at hibOk
+  rw [hWb, hOv] at hibOk
+  simp only [Bool.and_self, ↓reduceIte] at hibOk
+  exact syncL2PairSatisfied_implies_vL2PairOrdered _ _ _ _ _ k i _ _ target hibOk
+
 theorem syncStateConverged_s3_s4_l2_ordered
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation) (syncs : Array TaskSyncInfo)
     (hConv : syncStateConverged pre donations syncs = true)
@@ -753,16 +804,8 @@ theorem syncStateConverged_s3_s4_l2_ordered
     let tbls := buildHBReachTables fps
     let lats := vLatestEngArrays fps
     vL2PairOrdered fps tbls.1 tbls.2 lats.1[i]! lats.2[i]! k i
-      fps[k]!.l2Accesses[ia]! fps[i]!.l2Accesses[ib]! = true := by
-  have hL2 := (syncStateConverged_pair_at pre donations syncs hConv i hi k hk).2.1
-  have hibOk := (syncAllLt_iff _ _).mp ((syncAllLt_iff _ _).mp hL2 ia hia) ib hib
-  have hWb : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.isWrite ||
-              (buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.isWrite) = true :=
-    (Bool.or_eq_true _ _).mpr hW
-  dsimp only at hibOk
-  rw [hWb, hOv] at hibOk
-  simp only [Bool.and_self, ↓reduceIte] at hibOk
-  exact hibOk
+      fps[k]!.l2Accesses[ia]! fps[i]!.l2Accesses[ib]! = true :=
+  syncStateConverged_s3_s4_l2_ordered_target pre donations syncs hConv .h17 i hi k hk ia hia ib hib hW hOv
 
 /-- Monotonicity of `buildHBReachTables`: whole-task `HB` reachability implies L2 `HBL` reachability. -/
 theorem buildHBReachTables_hb_imp_hbl (fps : Array VerifiedTaskFootprint) (k i : Nat)
@@ -2185,7 +2228,7 @@ private theorem syncDramPairStep_progress
       cases hPeS2 : (fps[i]!.engine == .pe && b.port == .src2Dma) with
       | true =>
         rw [bool_ite_t]; rw [hPeS2, bool_ite_t] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
-        exact vSrcWait_or_cascade_progress true pre initSyncs hInv k i hki hiLt hUnsat'.2 hUnsat'.1.2
+        exact vSrcWait_or_cascade_progress true pre initSyncs hInv k i hki hiLt hUnsat'.2 hUnsat'.1
       | false =>
         rw [bool_ite_f]; rw [hPeS2, bool_ite_f] at hUnsat'
         have hNotHb : reachB hbTbl k i = false := by
@@ -2646,7 +2689,7 @@ private theorem cleanupFootprints_preserves_syncL2PairSatisfied
   dsimp only at hPair ⊢
   let hbEq := fun x y => x == y || reachB (buildHBReachTables fps).1 x y
   rw [cleanupFootprints_vSrcWait5 fps (hbEq k) TaskSyncInfo.src2WaitNe5 (fun _ => rfl) k i hki hi,
-      cleanupFootprints_vSrc2Kind fps hbEq k i hi,
+      cleanupFootprints_vSrc2Kind .h16 fps hbEq k i hi,
       cleanupFootprints_vSrcWait5 fps (hbEq k) TaskSyncInfo.src1WaitNe5 (fun _ => rfl) k i hki hi,
       cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (Nat.lt_trans hki hi)]
   cases hB1 : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) with
@@ -3156,17 +3199,17 @@ private theorem depKind_not_one_or_two_false {dk : Nat} (h : dk = 1 ∨ dk = 2) 
     (!(dk == 1 || dk == 2)) = false := by
   rcases h with rfl | rfl <;> rfl
 
-/-- **Direct S5 verifier completeness corollary**: for ANY `(pre, donations)` satisfying
-    `SyncPreValid pre donations`, the footprints emitted by `computeSynchronization pre donations`
-    are GUARANTEED to pass `Vane.Verify.verifyPairwiseHazards = .ok ()` (covering all L2 hazards,
-    all DRAM hazards, and all BAR 3 scratch coherence `depKind ∈ {1, 2}` checks across both NE and PE). -/
-theorem computeSynchronization_verifyPairwiseHazards
+/-- **Direct S5 verifier completeness corollary (all targets)**: for ANY `(pre, donations)`
+    satisfying `SyncPreValid pre donations` and ANY `target : Target` (`.h16` or `.h17`), the
+    footprints emitted by `computeSynchronization pre donations` are GUARANTEED to pass
+    `Vane.Verify.verifyPairwiseHazards ... target = .ok ()`. -/
+theorem computeSynchronization_verifyPairwiseHazards_target
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
-    (hValid : SyncPreValid pre donations) :
+    (hValid : SyncPreValid pre donations) (target : Target) :
     let fps := buildSyncFootprints pre (computeSynchronization pre donations)
     let tbls := buildHBReachTables fps
     let lats := vLatestEngArrays fps
-    verifyPairwiseHazards fps tbls.1 tbls.2 lats.1 lats.2 = .ok () := by
+    verifyPairwiseHazards fps tbls.1 tbls.2 lats.1 lats.2 target = .ok () := by
   intro fps tbls lats
   obtain ⟨hInv, hConv⟩ := computeSynchronization_complete_with_inv pre donations hValid
   have hFpsSz : fps.size = pre.size := buildSyncFootprints_size pre (computeSynchronization pre donations)
@@ -3181,8 +3224,8 @@ theorem computeSynchronization_verifyPairwiseHazards
     apply checkRange_eq_ok; intro ib _ hib
     refine bool_ite_except_ok fun hConf => ?_
     simp only [Bool.and_eq_true, Bool.or_eq_true] at hConf
-    rw [syncStateConverged_s3_s4_l2_ordered pre donations (computeSynchronization pre donations)
-      hConv i hiPre k hki ia hia ib hib hConf.1 hConf.2]
+    rw [syncStateConverged_s3_s4_l2_ordered_target pre donations (computeSynchronization pre donations)
+      hConv target i hiPre k hki ia hia ib hib hConf.1 hConf.2]
     rfl
   · -- B. DRAM pairwise hazard + BAR 3 scratch coherence checks
     apply checkRange_eq_ok; intro ia _ hia
@@ -3208,9 +3251,11 @@ theorem computeSynchronization_verifyPairwiseHazards
       obtain ⟨hBW, hHas1⟩ := hValid.neSrc1ReadOnly i hiPre hPreNe b hbMem hP
       exact ⟨hConf.1.2.elim id (fun h2 => by rw [hBW] at h2; cases h2),
         by rw [buildSyncFootprints_getElem! pre _ i hiPre]; exact (hInv.hasSrc1 i hiPre).trans hHas1⟩
-    rw [syncStateConverged_s1_s2_dram_ordered pre donations (computeSynchronization pre donations)
-      hConv i hiPre k hki ia hia ib hib hResEq hConf.1.2 hConf.2 hKern hNeSrc1]
-    clear hKern hNeSrc1 hDramMem
+    have hDramOrd := syncDramPairSatisfied_implies_vDramPairOrdered_target pre fps tbls.1 lats.2[i]! k i a b target
+      (syncStateConverged_dram_at pre donations (computeSynchronization pre donations)
+        hConv i hiPre k hki ia hia ib hib hResEq hConf.1.2 hConf.2) hKern hNeSrc1
+    rw [hDramOrd]
+    clear hDramOrd hKern hNeSrc1 hDramMem
     dsimp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     refine bool_ite_except_ok fun hScRaw => ?_
     simp only [Bool.and_eq_true, Bool.not_eq_true'] at hScRaw
@@ -3242,5 +3287,18 @@ theorem computeSynchronization_verifyPairwiseHazards
       exact (hInv.peScratchSeeded i hiPre hPe k hki a haMem b hbMem hResA hResB hScRaw.1.2 hScRaw.2 hConf.2).2 hPort2
     change (if (b.port == .src1Dma && _) = true then _ else if (b.port == .src2Dma && _) = true then _ else _) = Except.ok ()
     rw [hCk1, hCk2]; rfl
+
+/-- **Direct S5 verifier completeness corollary**: for ANY `(pre, donations)` satisfying
+    `SyncPreValid pre donations`, the footprints emitted by `computeSynchronization pre donations`
+    are GUARANTEED to pass `Vane.Verify.verifyPairwiseHazards = .ok ()` (covering all L2 hazards,
+    all DRAM hazards, and all BAR 3 scratch coherence `depKind ∈ {1, 2}` checks across both NE and PE). -/
+theorem computeSynchronization_verifyPairwiseHazards
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
+    (hValid : SyncPreValid pre donations) :
+    let fps := buildSyncFootprints pre (computeSynchronization pre donations)
+    let tbls := buildHBReachTables fps
+    let lats := vLatestEngArrays fps
+    verifyPairwiseHazards fps tbls.1 tbls.2 lats.1 lats.2 = .ok () :=
+  computeSynchronization_verifyPairwiseHazards_target pre donations hValid .h17
 
 end Vane.Proofs.Sync

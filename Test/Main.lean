@@ -47,6 +47,7 @@ import Test.UnifiedChain
 import Test.VerifiedOpWave3
 import Test.VerifiedOpWave4
 import Test.VerifiedOpWave5
+import Test.VerifyHangZoo
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -136,6 +137,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => VerifiedOpWave4Tests.runVerifiedOpWave4Tests parallel),
     timedSuite "VerifiedOpWave5Tests.runVerifiedOpWave5Tests"
       (fun () => VerifiedOpWave5Tests.runVerifiedOpWave5Tests parallel),
+    timedSuite "VerifyHangZooTests.runVerifyHangZooTests"
+      (fun () => VerifyHangZooTests.runVerifyHangZooTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

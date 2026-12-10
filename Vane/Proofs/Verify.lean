@@ -230,7 +230,7 @@ private theorem vLatestEngArraysAux_spec
       (congrArg Prod.fst hnextEq) (congrArg Prod.snd hnextEq)
       (hpush hneSz hlastNe hnePre) (hpush hpeSz hlastPe hpePre)
 
-private theorem vLatestEngArrays_eq (fps : Array VerifiedTaskFootprint) :
+theorem vLatestEngArrays_eq (fps : Array VerifiedTaskFootprint) :
     (vLatestEngArrays fps).1.size = fps.size ∧
     (vLatestEngArrays fps).2.size = fps.size ∧
     (∀ i < fps.size, (vLatestEngArrays fps).1[i]! = vLatestEngBefore fps .ne i) ∧
@@ -521,11 +521,12 @@ private theorem vDramRawKind_sound (fps : Array VerifiedTaskFootprint) (k i : Na
   simp only [Bool.or_eq_true, beq_iff_eq] at hkind hdist
   exact ⟨hhas, hkind, hdist, hraw, hbEq_of_bool fps k (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le i 1) hi) hhb⟩
 
-private theorem vSrc2Kind_sound (fps : Array VerifiedTaskFootprint) (k i : Nat) (hi : i < fps.size)
-    (h : vSrc2Kind fps (fun x y => x == y || reachB (buildHBReachTables fps).1 x y) k i = true) :
+private theorem vSrc2Kind_sound (target : Target) (fps : Array VerifiedTaskFootprint)
+    (k i : Nat) (hi : i < fps.size)
+    (h : vSrc2Kind target fps (fun x y => x == y || reachB (buildHBReachTables fps).1 x y) k i = true) :
     Src2KindBarrier fps k i := by
   unfold vSrc2Kind at h; simp only [Bool.and_eq_true] at h
-  rcases h with ⟨⟨⟨⟨heng, hhas⟩, hkind⟩, hdist⟩, hhb⟩
+  rcases h with ⟨⟨⟨⟨⟨_, heng⟩, hhas⟩, hkind⟩, hdist⟩, hhb⟩
   simp only [Bool.or_eq_true, beq_iff_eq] at hkind hdist
   exact ⟨engine_beq_eq heng, hhas, hkind, hdist,
     hbEq_of_bool fps k (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le i 1) hi) hhb⟩
@@ -561,7 +562,7 @@ private theorem vDramPairOrdered_sound (fps : Array VerifiedTaskFootprint)
       refine ite_prop_of_bool hpe2Iff (fun hc => ?_) (fun hc => ?_)
       · simp only [hc, ↓reduceIte, Bool.or_eq_true] at h
         rcases h with (hs2k | hw22) | hw5
-        · exact Or.inl (vSrc2Kind_sound fps k i hi hs2k)
+        · exact Or.inl (vSrc2Kind_sound .h17 fps k i hi hs2k)
         · unfold vSrc2Wait22 at hw22; rw [Bool.and_eq_true] at hw22
           exact Or.inr (Or.inl ⟨hw22.1, vWait22_match_sound fps k i hi hw22.2⟩)
         · unfold vSrc2Wait5 at hw5; rw [Bool.and_eq_true] at hw5
@@ -641,7 +642,7 @@ private theorem vL2PairOrdered_sound (fps : Array VerifiedTaskFootprint)
       exact Or.inl ⟨hw22.1, vWait22_match_sound fps k i hi hw22.2⟩
     · unfold vSrc2Wait5 at hw5; rw [Bool.and_eq_true] at hw5
       exact Or.inr (Or.inl ⟨hw5.1, vWait5_match_sound fps k i hi hw5.2⟩)
-    · exact Or.inr (Or.inr (Or.inl (vSrc2Kind_sound fps k i hi hs2k)))
+    · exact Or.inr (Or.inr (Or.inl (vSrc2Kind_sound .h17 fps k i hi hs2k)))
     · rw [Bool.and_eq_true] at hbo2
       exact Or.inr (Or.inr (Or.inr ⟨l2AccessRole_beq_eq hbo2.1, hHO2 hbo2.2⟩))
   · simp only [hc, Bool.false_eq_true, ↓reduceIte] at h
@@ -1222,5 +1223,185 @@ theorem verifyProgramHazards_scratch_depDist_fresh
     (b.port = .src1Dma → fps[i]!.sync.src1DepDist < i ∧ p ≤ i - 1 - fps[i]!.sync.src1DepDist) ∧
     (b.port = .src2Dma → fps[i]!.sync.src2DepDist < i ∧ p ≤ i - 1 - fps[i]!.sync.src2DepDist) :=
   verifyScratchReadIntegrity_depDist_fresh fps (verifyProgramHazards_phases hok).2.1 i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+
+private theorem checkRange_mono {lo hi : Nat} {f g : Nat → Except String Unit}
+    (hf : checkRange lo hi f = .ok ())
+    (himp : ∀ i, lo ≤ i → i < hi → f i = .ok () → g i = .ok ()) :
+    checkRange lo hi g = .ok () := by
+  have haux : ∀ r lo, r = hi - lo → checkRange lo hi f = .ok () →
+      (∀ i, lo ≤ i → i < hi → f i = .ok () → g i = .ok ()) →
+      checkRange lo hi g = .ok () := by
+    intro r
+    induction r with
+    | zero =>
+      intro lo hd _ _
+      unfold checkRange
+      rw [dite_eq_right (not_lt_of_sub_eq_zero hd)]
+    | succ r ih =>
+      intro lo hd hchk hi'
+      have hlt : lo < hi := lt_of_sub_eq_succ hd
+      unfold checkRange at hchk ⊢
+      rw [dite_eq_left hlt] at hchk ⊢
+      cases hflo : f lo with
+      | error _ => rw [hflo] at hchk; cases hchk
+      | ok u =>
+        cases u; rw [hflo] at hchk
+        rw [hi' lo (Nat.le_refl lo) hlt hflo]
+        exact ih (lo + 1) (sub_succ_eq hd) hchk fun i hlo hhi =>
+          hi' i (Nat.le_trans (Nat.le_succ lo) hlo) hhi
+  exact haux (hi - lo) lo rfl hf himp
+
+/-- `vSrc2Kind` on any target implies `vSrc2Kind .h17` (H16 is strictly stricter). -/
+theorem vSrc2Kind_imp_h17 (target : Target) (fps : Array VerifiedTaskFootprint)
+    (hbEq : Nat → Nat → Bool) (k i : Nat)
+    (h : vSrc2Kind target fps hbEq k i = true) :
+    vSrc2Kind .h17 fps hbEq k i = true := by
+  cases target with
+  | h17 => exact h
+  | h16 =>
+    unfold vSrc2Kind at h
+    have hF : (Target.h16 == Target.h17) = false := rfl
+    rw [hF] at h; simp at h
+
+/-- `vL2PairOrdered` on any target implies `vL2PairOrdered` on `.h17`. -/
+theorem vL2PairOrdered_imp_h17
+    (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
+    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access)
+    (target : Target)
+    (h : vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b target = true) :
+    vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b .h17 = true := by
+  cases target with
+  | h17 => exact h
+  | h16 =>
+    unfold vL2PairOrdered at h ⊢; dsimp only at h ⊢
+    cases hC : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) with
+    | false =>
+      rw [hC] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢; exact h
+    | true =>
+      rw [hC] at h; simp only [↓reduceIte, Bool.or_eq_true] at h ⊢
+      rcases h with ((h1 | h2) | h3) | h4
+      · exact Or.inl (Or.inl (Or.inl h1))
+      · exact Or.inl (Or.inl (Or.inr h2))
+      · exact Or.inl (Or.inr (vSrc2Kind_imp_h17 .h16 fps _ k i h3))
+      · exact Or.inr h4
+
+/-- `vDramPairOrdered` on any target implies `vDramPairOrdered` on `.h17`. -/
+theorem vDramPairOrdered_imp_h17
+    (fps : Array VerifiedTaskFootprint) (hbTbl : Array (Array Bool))
+    (latestPe : Option Nat) (k i : Nat) (a b : VerifiedDramAccess)
+    (target : Target)
+    (h : vDramPairOrdered fps hbTbl latestPe k i a b target = true) :
+    vDramPairOrdered fps hbTbl latestPe k i a b .h17 = true := by
+  cases target with
+  | h17 => exact h
+  | h16 =>
+    unfold vDramPairOrdered at h ⊢; dsimp only at h ⊢
+    cases h1 : (b.port == .kernel) with
+    | true => rw [h1] at h; simp only [↓reduceIte] at h ⊢; exact h
+    | false =>
+      rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+      cases h2 : (fps[i]!.engine == .ne && b.port == .src1Dma) with
+      | true => rw [h2] at h; simp only [↓reduceIte] at h ⊢; exact h
+      | false =>
+        rw [h2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+        cases h3 : (fps[i]!.engine == .pe && b.port == .src2Dma) with
+        | false => rw [h3] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢; exact h
+        | true =>
+          rw [h3] at h; simp only [↓reduceIte, Bool.or_eq_true] at h ⊢
+          rcases h with (ha | hb) | hc
+          · exact Or.inl (Or.inl (vSrc2Kind_imp_h17 .h16 fps _ k i ha))
+          · exact Or.inl (Or.inr hb)
+          · exact Or.inr hc
+
+/-- Monotonicity of `verifyPairwiseHazards`: acceptance on any target implies acceptance on `.h17`. -/
+theorem verifyPairwiseHazards_imp_h17
+    (fps : Array VerifiedTaskFootprint)
+    (hbTbl hblTbl : Array (Array Bool))
+    (latestNeArr latestPeArr : Array (Option Nat))
+    (target : Target)
+    (hok : verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr target = .ok ()) :
+    verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr .h17 = .ok () := by
+  unfold verifyPairwiseHazards at hok ⊢
+  refine checkRange_mono hok fun i _ _ hiOk => ?_
+  refine checkRange_mono hiOk fun k _ _ hkOk => ?_
+  obtain ⟨⟨⟩, hL2, hDram⟩ := except_bind_ok hkOk
+  have hL2' : checkRange 0 fps[k]!.l2Accesses.size (fun ia =>
+      let a := fps[k]!.l2Accesses[ia]!
+      checkRange 0 fps[i]!.l2Accesses.size fun ib =>
+        let b := fps[i]!.l2Accesses[ib]!
+        if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
+          if !vL2PairOrdered fps hbTbl hblTbl latestNeArr[i]! latestPeArr[i]! k i a b .h17 then
+            let xeTag := if fps[k]!.engine != fps[i]!.engine then " [XE cross-engine]" else ""
+            let src2Tag := if fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then " [src2AheadPE]" else ""
+            let stageAheadTag := if b.role == .src1Stage && a.role == .resStage then " [srcStageAhead]" else ""
+            let mbL2Tag := if fps[k]!.isMultiBatch && a.role == .resL2 then " [multiBatchL2]" else ""
+            .error s!"S5 L2 hazard{xeTag}{src2Tag}{stageAheadTag}{mbL2Tag}: unordered conflict between task {k} ({a.role.name} [{toHex a.lo}, {toHex a.hi})) and task {i} ({b.role.name} [{toHex b.lo}, {toHex b.hi}))"
+          else .ok ()
+        else .ok ()) = .ok () := by
+    refine checkRange_mono hL2 fun ia _ _ hiaOk => checkRange_mono hiaOk fun ib _ _ hibOk => ?_
+    dsimp only at hibOk ⊢
+    split at hibOk
+    · rename_i hOv
+      rw [ite_eq_left hOv]
+      have hOrd : vL2PairOrdered fps hbTbl hblTbl latestNeArr[i]! latestPeArr[i]! k i
+          fps[k]!.l2Accesses[ia]! fps[i]!.l2Accesses[ib]! target = true := by
+        cases h : vL2PairOrdered fps hbTbl hblTbl latestNeArr[i]! latestPeArr[i]! k i
+            fps[k]!.l2Accesses[ia]! fps[i]!.l2Accesses[ib]! target with
+        | true => rfl
+        | false => rw [h] at hibOk; cases hibOk
+      rw [vL2PairOrdered_imp_h17 _ _ _ _ _ _ _ _ _ target hOrd]; rfl
+    · rename_i hOv
+      rw [ite_eq_right hOv]
+  have hDram' : checkRange 0 fps[k]!.dramAccesses.size (fun ia =>
+      let a := fps[k]!.dramAccesses[ia]!
+      checkRange 0 fps[i]!.dramAccesses.size fun ib =>
+        let b := fps[i]!.dramAccesses[ib]!
+        if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
+          if !vDramPairOrdered fps hbTbl latestPeArr[i]! k i a b .h17 then
+            let kindTag :=
+              if b.port == .kernel then " [kernelRaw]"
+              else if fps[i]!.engine == .ne && b.port == .src1Dma then " [srcReadNE]"
+              else if fps[i]!.engine == .pe && b.port == .src2Dma then " [src2AheadPE]"
+              else if !a.isWrite && b.isWrite then " [DRAM WAR]"
+              else if a.isWrite && b.isWrite then " [DRAM WAW]"
+              else " [DRAM RAW]"
+            .error s!"S5 DRAM hazard{kindTag}: unordered conflict on {a.resource.name} between task {k} ({a.port.name} [{toHex a.lo}, {toHex a.hi})) and task {i} ({b.port.name} [{toHex b.lo}, {toHex b.hi}))"
+          else if a.resource == .scratch && a.isWrite && !b.isWrite then
+            if b.port == .src1Dma && !(fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) then
+              .error s!"S5 DRAM scratch coherence: task {i} src1Dma reading scratch [{toHex b.lo}, {toHex b.hi}) written by task {k} must set 0x4d00 depKind to 1 or 2 (got {fps[i]!.sync.src1DepKind})"
+            else if b.port == .src2Dma && !(fps[i]!.sync.src2DepKind == 1 || fps[i]!.sync.src2DepKind == 2) then
+              .error s!"S5 DRAM scratch coherence: task {i} src2Dma reading scratch [{toHex b.lo}, {toHex b.hi}) written by task {k} must set 0x4d04 depKind to 1 or 2 (got {fps[i]!.sync.src2DepKind})"
+            else .ok ()
+          else .ok ()
+        else .ok ()) = .ok () := by
+    refine checkRange_mono hDram fun ia _ _ hiaOk => checkRange_mono hiaOk fun ib _ _ hibOk => ?_
+    dsimp only at hibOk ⊢
+    split at hibOk
+    · rename_i hOv
+      rw [ite_eq_left hOv]
+      have hOrd : vDramPairOrdered fps hbTbl latestPeArr[i]! k i
+          fps[k]!.dramAccesses[ia]! fps[i]!.dramAccesses[ib]! target = true := by
+        cases h : vDramPairOrdered fps hbTbl latestPeArr[i]! k i
+            fps[k]!.dramAccesses[ia]! fps[i]!.dramAccesses[ib]! target with
+        | true => rfl
+        | false => rw [h] at hibOk; cases hibOk
+      rw [hOrd] at hibOk
+      rw [vDramPairOrdered_imp_h17 _ _ _ _ _ _ _ target hOrd]
+      exact hibOk
+    · rename_i hOv
+      rw [ite_eq_right hOv]
+  exact ProofHelpers.except_bind_eq_ok hL2' hDram'
+
+/-- Monotonicity of `verifyProgramHazards`: acceptance on any target implies acceptance on `.h17`. -/
+theorem verifyProgramHazards_weaken_h17
+    (fps : Array VerifiedTaskFootprint) (target : Target)
+    (hok : verifyProgramHazards fps target = .ok ()) :
+    verifyProgramHazards fps .h17 = .ok () := by
+  unfold verifyProgramHazards at hok ⊢; dsimp only at hok ⊢
+  obtain ⟨⟨⟩, h1, hok⟩ := except_bind_ok hok
+  obtain ⟨⟨⟩, h2, hok⟩ := except_bind_ok hok
+  rw [h1]; dsimp only [Bind.bind, Except.bind]
+  rw [verifyPairwiseHazards_imp_h17 _ _ _ _ _ target h2]
+  exact hok
 
 end Vane.Proofs

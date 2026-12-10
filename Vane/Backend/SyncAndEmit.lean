@@ -745,17 +745,19 @@ def syncDramPairSatisfied
         (ti.sync.src1DepKind == wantDepKind && ti.sync.src1DepDist == 0 &&
          vSrc1DramReadsFromWrite fps[i - 1]! ti && hbEq k (i - 1)))
   else if ti.engine == .pe && b.port == .src2Dma then
-    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
+    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else
     hb k i
 
-/-- Pure predicate checked by `computeSynchronization` for a conflicting L2 pair `(a, b)` on `k < i`. -/
+/-- Pure predicate checked by `computeSynchronization` for a conflicting L2 pair `(a, b)` on `k < i`.
+    Evaluated at `.h16` (disabling H17-only `vSrc2Kind`) so emitted `0x4108` wait bits satisfy
+    both H16 and H17 verification. -/
 def syncL2PairSatisfied
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
     (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
-  vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b
+  vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b .h16
 
 /-- Pure predicate checked by `computeSynchronization` for a `BufferDonation` barrier. -/
 def syncDonationSatisfied (hbTbl : Array (Array Bool)) (d : BufferDonation) : Bool :=

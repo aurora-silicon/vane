@@ -261,7 +261,7 @@ theorem verifyNeMatmulTaskMulti_footprint
   obtain ⟨d0, hDKCov, hV20⟩ := hStepDK
   dsimp -zeta only [jpKernD] at hV20; clear hV19 dramAccs0 hKMemRes hKBaseEq hKChunk' hKernStr jpKernD
   -- Step 8: port configs & Step 9: DMA targets
-  obtain ⟨⟨src1Cfg, resIsL2, direct⟩, hPorts, hV21⟩ := ex_bind_mf hV20; clear hV20
+  obtain ⟨⟨src1Cfg, resIsL2, direct, _⟩, hPorts, hV21⟩ := ex_bind_mf hV20; clear hV20
   have hV22 := ex_ite1 hV21; clear hV21
   obtain ⟨wSrc1Cfg, m1V, wResCfg, mResV, dirU, hfS1Cfg, hm1V, hS1IsL2, hfResCfg, hmResV, hDirU, hResIsL2, hDirectEq⟩ :=
     vDecodeStdPortCfgs_ok hPorts

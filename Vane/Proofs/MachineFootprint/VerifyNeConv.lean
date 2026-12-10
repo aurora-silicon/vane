@@ -66,7 +66,7 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨⟨vTaskId, _, h7, _⟩, ⟨⟩, dims, cfg, _, _, hDimsV, hCfgV, hV1⟩ := ProofHelpers.except_bind_4 hVer; clear hVer
   have hV2 := ex_ite1 (ex_ite1 hV1); clear hV1
   obtain ⟨neCtrl, hNeCtrl, hV3⟩ := ex_bind_mf hV2; clear hV2
-  obtain ⟨⟨src1Cfg, resIsL2, direct⟩, hPorts, hV4⟩ := ex_bind_mf (ex_ite1 hV3); clear hV3
+  obtain ⟨⟨src1Cfg, resIsL2, direct, resP⟩, hPorts, hV4⟩ := ex_bind_mf (ex_ite1 hV3); clear hV3
   -- Match all decoded dims/cfg/th/neCommon/neTile/ports (shield `hV4` via `clear hV4`)
   obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ := vDecodeCommonDims_match_convDims hDimsV hDims hTh
   have hCfgEq : kw = cfg.kw ∧ kh = cfg.kh ∧ sx = cfg.sx ∧ sy = cfg.sy ∧
@@ -188,6 +188,7 @@ theorem verifyConvTaskMulti_footprint
       exact ⟨(bne_eq_false_iff_eq.mp hWinEq).symm ▸ hWLe, (bne_eq_false_iff_eq.mp hHinEq).symm ▸ hHLe, hE⟩
   obtain ⟨hWinLe, hHinLe, hV13⟩ := hStepDw
   dsimp -zeta only [jpDw] at hV13; clear hV12 is1x1 hDwIff jpDw
+  obtain ⟨⟨⟩, _, hV13⟩ := ex_bind_mf hV13
   have hV14 := ex_ite1 hV13; clear hV13
   dsimp -zeta only at hV14
   extract_lets -underBinder +onlyGivenNames jpPhase at hV14

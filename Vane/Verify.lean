@@ -927,9 +927,9 @@ def vDecodeSrcPortCfg
       handoffPe := handoffPe == 1
     }
 
-/-- Decode and validate `0x4148` (`resCfg`) in single- or multi-task mode. Returns `(isL2, direct)`. -/
+/-- Decode and validate `0x4148` (`resCfg`) in single- or multi-task mode. Returns `(isL2, direct, resP)`. -/
 def vDecodeResPortCfg
-    (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) : Except String (Bool × Bool) := do
+    (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) : Except String (Bool × Bool × Nat) := do
   let mode ← decodeFieldChecked resCfgMultiLayout word "mode"
   let direct ← decodeFieldChecked resCfgMultiLayout word "direct"
   let waitNe4 ← decodeFieldChecked resCfgMultiLayout word "waitNe4"
@@ -955,7 +955,19 @@ def vDecodeResPortCfg
   else
     if waitNe4 != 0 || waitNe5 != 0 || waitPe20 != 0 || waitPe22 != 0 then
       throw s!"{prefixMsg}: resCfg on taskId > 0 must clear wait bits ({toHex word.toNat})"
-  pure (isL2, direct == 1)
+  pure (isL2, direct == 1, p.toNat)
+
+/-- `[DR]` NE direct multi-round guard: when DMA-backed direct output runs more than one
+    channel round (`cout > (1 <<< (f + effOcg))`), the per-round channel count
+    `1 <<< (f + effOcg)` must be divisible by `resP` (and `resP > 0`). Defense-in-depth
+    guard complementing `vDecodeResPortCfg`'s current `P == 1` restriction. -/
+def vCheckNeDirectMultiRound
+    (resIsL2 direct : Bool) (f effOcg cout resP : Nat) (prefixMsg : String) :
+    Except String Unit := do
+  let roundCh := (1 : Nat) <<< (f + effOcg)
+  if !resIsL2 && direct && cout > roundCh && (resP == 0 || roundCh % resP != 0) then
+    throw s!"{prefixMsg}: [DR] NE direct multi-round illegal for Cout={cout} > 2^({f}+{effOcg})={roundCh} with resCfg P={resP} (round channels not divisible by P)"
+  pure ()
 
 /-- Decode and validate `0x4d00` (`src1Dep`) or `0x4d04` (`src2Dep`) and matching `dmaCfg`.
     Returns `(depKind, depDist)`. -/
@@ -1513,17 +1525,17 @@ def vDecodePeCtrl
   let m := (← decodeFieldChecked peTileLayout wPeTile.value "m").toNat
   pure (peMode, k, m)
 
-/-- Decode and validate `(src1Cfg, resIsL2, direct)` plus unused `src2Cfg` for 1-source tasks. -/
+/-- Decode and validate `(src1Cfg, resIsL2, direct, resP)` plus unused `src2Cfg` for 1-source tasks. -/
 def vDecodeStdPortCfgs
     (writes : Array DecodedWrite) (isFirst isLast hasPriorNe hasPriorPe : Bool)
     (taskLabel prefixMsg : String) :
-    Except String (DecodedSrcPortCfg × Bool × Bool) := do
+    Except String (DecodedSrcPortCfg × Bool × Bool × Nat) := do
   let wSrc1Cfg ← requireDecodedWrite writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
   vCheckUnusedSrc2Cfg writes isFirst taskLabel prefixMsg
   let wResCfg ← requireDecodedWrite writes regResCfg "resCfg"
-  let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
-  pure (src1Cfg, resIsL2, direct)
+  let (resIsL2, direct, resP) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
+  pure (src1Cfg, resIsL2, direct, resP)
 
 /-- Verify L2-resident or DMA-staged L2 geometry for a source port (`src1` or `src2`),
     returning its `VerifiedL2Access`. -/
@@ -1855,7 +1867,7 @@ def verifyConvTaskMulti
     throw s!"{prefixMsg}: conv dimensions must all be >= 1"
 
   -- 4. Decode L2/DMA port modes (`src1Cfg`, `src2Cfg`, `resCfg`)
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE conv" prefixMsg
+  let (src1Cfg, resIsL2, direct, resP) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE conv" prefixMsg
 
   -- 5. Resolve DMA endpoints (when DMA-backed) and determine full input dims `(fullH, fullW)`
   let mut dramAccs : Array VerifiedDramAccess := #[]
@@ -1965,6 +1977,7 @@ def verifyConvTaskMulti
       pure isDw
 
   let effOcg := if isDepthwise then 0 else ocg
+  vCheckNeDirectMultiRound resIsL2 direct f effOcg cout resP prefixMsg
   let isSparse := neCfgSparse == 1
   if isSparse && (sx == 1 && sy == 1) then
     throw s!"{prefixMsg}: sparse flag {neCfgSparse} is forbidden for stride (1,1) convolution"
@@ -2391,7 +2404,7 @@ def verifyPeTaskMulti
       pure none
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
-  let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
+  let (resIsL2, direct, _) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   -- 5. Decode broadcast flags & derive operand shapes `(s1C, s1H, s1W)` and `(s2C, s2H, s2W)`
   let (s1C, s1H, s1W, s2Dims?) ←
@@ -2626,7 +2639,7 @@ def verifyNeActTaskMulti
   let (shMax, f, fat, wu, stripW) := (neCtrl.shMax, neCtrl.f, neCtrl.fat, neCtrl.wu, neCtrl.stripW)
 
   -- 4. Decode port configs (`src1Cfg`, `src2Cfg`, `resCfg`)
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE act" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE act" prefixMsg
 
   -- 5. Resolve DMA endpoints (when DMA-backed)
   let mut dramAccs : Array VerifiedDramAccess := #[]
@@ -2822,7 +2835,7 @@ def verifyPePoolTaskMulti
     throw s!"{prefixMsg}: illegal PE pool 0x4500 opcode {toHex peOpVal.toNat}"
 
   -- Port configs
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "PE pool" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "PE pool" prefixMsg
 
   let dramAccs : Array VerifiedDramAccess := #[]
   let sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
@@ -2961,7 +2974,7 @@ def verifyPeReduceTaskMulti
       throw s!"{prefixMsg}: peRedScale (0x4514={toHex wscl.value.toNat}) must be finite and positive"
 
   -- Port configs
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "PE reduce" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "PE reduce" prefixMsg
 
   let mut dramAccs : Array VerifiedDramAccess := #[]
   let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
@@ -3190,7 +3203,7 @@ def verifyNePoolTaskMulti
       throw s!"{prefixMsg}: illegal NE pool neOp (0x4904) {toHex wNeOp.value.toNat}"
 
   -- Port configs
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE pool" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE pool" prefixMsg
 
   let dramAccs : Array VerifiedDramAccess := #[]
   let sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
@@ -3323,7 +3336,7 @@ def verifyNeChannelReduceTaskMulti
       throw s!"{prefixMsg}: unknown NE channel reduce neOp (0x4904) {toHex wNeOp.value.toNat}"
 
   -- Port configs
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE channel reduce" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE channel reduce" prefixMsg
 
   let dramAccs : Array VerifiedDramAccess := #[]
   let sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
@@ -3506,7 +3519,7 @@ def verifyNeViewTaskMulti
     throw s!"{prefixMsg}: neScale {toHex wNeScale.value.toNat} != expected neScaleOne ({toHex neScaleOne.toNat})"
 
   -- 4. Port configs
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE view" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "NE view" prefixMsg
 
   -- 5. Resolve DMA endpoints
   let mut dramAccs : Array VerifiedDramAccess := #[]
@@ -3878,7 +3891,7 @@ def verifyNeMatmulTaskMulti
     }
 
   -- 8. Decode L2/DMA port configs for src1 (B) and res (Y)
-  let (src1Cfg, resIsL2, direct) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "neMatmul" prefixMsg
+  let (src1Cfg, resIsL2, direct, _) ← vDecodeStdPortCfgs task.writes isFirst isLast hasPriorNe hasPriorPe "neMatmul" prefixMsg
   if (src1Cfg.isL2 || resIsL2) && b != 1 then
     throw s!"{prefixMsg}: L2-resident neMatmul requires B=1 (got B={b})"
 
@@ -4295,9 +4308,12 @@ def vDramRawKind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Boo
   vSrc1DramReadsFromWrite fps[i - 1]! ti &&
   hbEq k (i - 1)
 
-/-- Access-level PE `src2Dma` `depKind` barrier predicate for task pair `(k, i)`. -/
-def vSrc2Kind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
+/-- Access-level PE `src2Dma` `depKind` barrier predicate for task pair `(k, i)`.
+    Strictly gated on H17 (`target == .h17`); H16 requires explicit `0x4108` wait bits. -/
+def vSrc2Kind (target : Target) (fps : Array VerifiedTaskFootprint)
+    (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
   let ti := fps[i]!
+  target == .h17 &&
   fps[i - 1]!.engine == .pe &&
   ti.sync.hasSrc2Dma &&
   (ti.sync.src2DepKind == 1 || ti.sync.src2DepKind == 2) &&
@@ -4335,7 +4351,8 @@ def vSrc2Wait5 (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool)
 /-- Ordering predicate for conflicting L2 access pair `(a, b)` on tasks `(k, i)`. -/
 def vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
-    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
+    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access)
+    (target : Target := .h17) : Bool :=
   let ti := fps[i]!
   let hb := fun x y => reachB hbTbl x y
   let hbEq := fun x y => x == y || hb x y
@@ -4357,7 +4374,7 @@ def vL2PairOrdered
     | some j => hblEq k j
     | none => false
   if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
-    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i ||
+    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind target fps hbEq k i ||
       (b.role == .src2L2 && handoff2)
   else if b.role == .src1Stage && resNeedsR then
     vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k
@@ -4369,7 +4386,8 @@ def vL2PairOrdered
 /-- Ordering predicate for conflicting DRAM access pair `(a, b)` on tasks `(k, i)`. -/
 def vDramPairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl : Array (Array Bool))
-    (latestPe : Option Nat) (k i : Nat) (a b : VerifiedDramAccess) : Bool :=
+    (latestPe : Option Nat) (k i : Nat) (a b : VerifiedDramAccess)
+    (target : Target := .h17) : Bool :=
   let ti := fps[i]!
   let hb := fun x y => reachB hbTbl x y
   let hbEq := fun x y => x == y || hb x y
@@ -4380,7 +4398,7 @@ def vDramPairOrdered
   else if ti.engine == .ne && b.port == .src1Dma then
     a.isWrite && (hb k i || vDramRawKind fps hbEq k i)
   else if ti.engine == .pe && b.port == .src2Dma then
-    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
+    vSrc2Kind target fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else
@@ -4390,7 +4408,8 @@ def vDramPairOrdered
 def verifyPairwiseHazards
     (fps : Array VerifiedTaskFootprint)
     (hbTbl hblTbl : Array (Array Bool))
-    (latestNeArr latestPeArr : Array (Option Nat)) : Except String Unit :=
+    (latestNeArr latestPeArr : Array (Option Nat))
+    (target : Target := .h17) : Except String Unit :=
   checkRange 1 fps.size fun i =>
     let ti := fps[i]!
     let latestNe := latestNeArr[i]!
@@ -4403,7 +4422,7 @@ def verifyPairwiseHazards
         checkRange 0 ti.l2Accesses.size fun ib =>
           let b := ti.l2Accesses[ib]!
           if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b then
+            if !vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b target then
               let xeTag := if tk.engine != ti.engine then " [XE cross-engine]" else ""
               let src2Tag := if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then " [src2AheadPE]" else ""
               let stageAheadTag := if b.role == .src1Stage && a.role == .resStage then " [srcStageAhead]" else ""
@@ -4419,7 +4438,7 @@ def verifyPairwiseHazards
         checkRange 0 ti.dramAccesses.size fun ib =>
           let b := ti.dramAccesses[ib]!
           if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !vDramPairOrdered fps hbTbl latestPe k i a b then
+            if !vDramPairOrdered fps hbTbl latestPe k i a b target then
               let kindTag :=
                 if b.port == .kernel then " [kernelRaw]"
                 else if ti.engine == .ne && b.port == .src1Dma then " [srcReadNE]"
@@ -4654,11 +4673,11 @@ def verifyNeMatmulKeepLive (fps : Array VerifiedTaskFootprint) : Except String U
                       throw s!"S5 neMatmul keepLive: task {i} clears keepLive despite later scratch-kernel reader task {j} reading live bytes from shared scratch writer task {p}"
 
 /-- Verify Clause S5 (whole-program hazard freedom + live L2-resident integrity) across all `N` tasks. -/
-def verifyProgramHazards (fps : Array VerifiedTaskFootprint) : Except String Unit :=
+def verifyProgramHazards (fps : Array VerifiedTaskFootprint) (target : Target := .h17) : Except String Unit :=
   let (hbTbl, hblTbl) := buildHBReachTables fps
   let (latestNeArr, latestPeArr) := vLatestEngArrays fps
   verifyL2LiveIntegrity fps >>= fun () =>
-  verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr >>= fun () =>
+  verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr target >>= fun () =>
   verifyScratchReadIntegrity fps >>= fun () =>
   verifyIntraTaskScratch fps >>= fun () =>
   verifyNeMatmulKeepLive fps
@@ -4764,7 +4783,7 @@ def verifyHwxTasksWithFootprints (hwxBytes : ByteArray) (info : HwxInfo) (requir
   if requireKnownTask && (footprints.size != total || footprints.size != tasks.size) then
     throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
   if footprints.size == tasks.size && footprints.size > 0 then
-    verifyProgramHazards footprints
+    verifyProgramHazards footprints info.target
   checkRange 0 footprints.size fun i =>
     match footprints[i]!.extProducerTask with
     | some p =>
