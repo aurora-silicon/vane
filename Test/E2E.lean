@@ -207,6 +207,97 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ))
 
+  tasks := tasks.push (fun () => checkOk "v3 e2e: Sub (same-shape and broadcast) compiles & matches evalOnnxBytes <-> runProgram (0 ULP) on h16 & h17" (do
+    let dA : TensorDims := { c := 8, h := 8, w := 8 }
+    let dB : TensorDims := { c := 8, h := 1, w := 1 }
+    let nd := pbNode "Sub" "sub0" #["a", "b"] #["y"] #[]
+    let gSame := pbGraph "test_sub_same" #[pbVITyped "a" #[1, 8, 8, 8] onnxFloat16, pbVITyped "b" #[1, 8, 8, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 8, 8, 8] onnxFloat16] #[] #[nd]
+    let rawSame := pbWrapModel 17 gSame
+    let gBcast := pbGraph "test_sub_bcast" #[pbVITyped "a" #[1, 8, 8, 8] onnxFloat16, pbVITyped "b" #[1, 8, 1, 1] onnxFloat16]
+      #[pbVITyped "y" #[1, 8, 8, 8] onnxFloat16] #[] #[nd]
+    let rawBcast := pbWrapModel 17 gBcast
+    let valsWithNan := testFp16Values ++ #[0x7e00, 0xfe00]
+    let sA := mkSurfaceFromPattern dA valsWithNan
+    let sB := mkSurfaceFromPattern dA valsWithNan.reverse
+    let sBcast := mkSurfaceFromPattern dB #[0x3c00, 0xbc00, 0x4000, 0x0000, 0x3800, 0xb800, 0x7e00, 0x4200]
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      for (label, raw, ins) in #[("sub_same", rawSame, #[sA, sB]), ("sub_bcast", rawBcast, #[sA, sBcast])] do
+        let chain ← compileOnnxBytes raw opts
+        if unifiedChainRequiresNonNaNInputs chain then
+          throw s!"{label}/{tgt.name}: expected requires_non_nan_inputs=false for pure Sub"
+        let some vh := chain.stageHwx[0]? | throw s!"{label}/{tgt.name}: missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let want ← evalOnnxBytes raw opts ins
+        let got ← runProgram vh.hwx vh.info ins
+        if got.size != 1 || want.size != 1 then
+          throw s!"{label}/{tgt.name}: expected 1 output"
+        for hCh : ch in [:dA.c] do
+          for hR : r in [:dA.h] do
+            for hCol : col in [:dA.w] do
+              let wv := elem dA want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              let gv := elem dA got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              if gv != wv then
+                throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: residual Relu+Sub (x - Relu(x)) compiles (h16/h17/strip/partition/tile) & matches evalOnnxBytes <-> runProgram (0 ULP)" (do
+    let d : TensorDims := { c := 16, h := 8, w := 8 }
+    let nRelu := pbNode "Relu" "relu0" #["x"] #["r"] #[]
+    let nSub := pbNode "Sub" "sub0" #["x", "r"] #["y"] #[]
+    let g := pbGraph "test_res_sub" #[pbVITyped "x" #[1, 16, 8, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 16, 8, 8] onnxFloat16] #[] #[nRelu, nSub]
+    let raw := pbWrapModel 17 g
+    let sX := mkSurfaceFromPattern d testFp16Values
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      let chain ← compileOnnxBytes raw opts
+      if !unifiedChainRequiresNonNaNInputs chain then
+        throw s!"res_sub/{tgt.name}: expected requires_non_nan_inputs=true when Relu is live"
+      let some vh := chain.stageHwx[0]? | throw s!"res_sub/{tgt.name}: missing stageHwx[0]"
+      let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      let want ← evalOnnxBytes raw opts #[sX]
+      let got ← runProgram vh.hwx vh.info #[sX]
+      for hCh : ch in [:d.c] do
+        for hR : r in [:d.h] do
+          for hCol : col in [:d.w] do
+            let wv := elem d want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            let gv := elem d got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            if gv != wv then
+              throw s!"res_sub/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    let _ ← compileOnnxBytes raw { target := .h17, stripMode := .auto }
+    let _ ← compileOnnxBytes raw { target := .h17, partitionMode := .auto }
+    let _ ← compileOnnxBytes raw { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: dead Relu + live Sub compiles & matches evalOnnxBytes <-> runProgram (0 ULP) even on NaN inputs" (do
+    let d : TensorDims := { c := 4, h := 4, w := 8 }
+    let nDead := pbNode "Relu" "dead_relu" #["a"] #["unused"] #[]
+    let nSub := pbNode "Sub" "sub0" #["a", "b"] #["y"] #[]
+    let g := pbGraph "test_dead_relu_sub"
+      #[pbVITyped "a" #[1, 4, 4, 8] onnxFloat16, pbVITyped "b" #[1, 4, 4, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 4, 8] onnxFloat16] #[] #[nDead, nSub]
+    let raw := pbWrapModel 17 g
+    let sA := mkSurfaceFromPattern d (testFp16Values ++ #[0x7e00])
+    let sB := mkSurfaceFromPattern d (testFp16Values.reverse ++ #[0xfe00])
+    let opts : CompileOnnxOpts := { target := .h17 }
+    let chain ← compileOnnxBytes raw opts
+    let some vh := chain.stageHwx[0]? | throw "dead_relu_sub: missing stageHwx[0]"
+    let want ← evalOnnxBytes raw opts #[sA, sB]
+    let got ← runProgram vh.hwx vh.info #[sA, sB]
+    for hCh : ch in [:d.c] do
+      for hR : r in [:d.h] do
+        for hCol : col in [:d.w] do
+          let wv := elem d want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          let gv := elem d got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          if gv != wv then
+            throw s!"dead_relu_sub: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    pure ()
+  ))
+
   tasks := tasks.push (fun () => checkErr "v3 e2e neg: empty protobuf fails closed" (do
     compileOnnxBytes ByteArray.empty { target := .h17 }
   ) "onnx buffer is empty")

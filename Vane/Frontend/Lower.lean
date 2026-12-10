@@ -10,8 +10,8 @@ public section
 /-!
 # Verified ONNX Frontend Lowering (`Vane.Frontend.Lower`)
 
-Minimal, clean `Relu`-only ONNX → CoreIR → `dce` → `viewSimplify` → `lowerCoreToAne` →
-`VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`).
+Minimal, clean verified ONNX → CoreIR → `dce` → `viewSimplify` → `lowerCoreToAne` →
+`VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), currently supporting `Relu` and `Sub`.
 
 No unproved IR pass runs inside `compileOnnxBytes`: only `dce` and `viewSimplify`
 (both already composed into `e2e_core_to_chain_concurrent_sound` and
@@ -50,7 +50,7 @@ def registerOnnxInputs :
     registerOnnxInputs rest (nextVid + 1) ((spec.name, nextVid, spec.shape) :: mp)
       ((nextVid, spec.name, ty) :: acc)
 
-/-- Lower a single ONNX node into a CoreIR node (Commit 1: `Relu` only). -/
+/-- Lower a single ONNX node into a CoreIR node (`Relu` and `Sub`). -/
 def lowerOnnxNode (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × IRNode CoreOp) := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
@@ -78,6 +78,41 @@ def lowerOnnxNode (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
       outputs := #[(outVid, outTy)]
     }
     pure (nextVid + 1, (outName, outVid, inShape) :: mp, coreNode)
+  | "Sub" =>
+    if nd.inputs.size != 2 || nd.outputs.size != 1 then
+      throw s!"lowerOnnxToCore: Sub expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+    if !nd.attributes.isEmpty then
+      throw s!"lowerOnnxToCore: Sub expects 0 attributes, got {nd.attributes.size}"
+    let lhsName := nd.inputs[0]!
+    let rhsName := nd.inputs[1]!
+    let outName := nd.outputs[0]!
+    if outName.isEmpty then
+      throw "lowerOnnxToCore: Sub output name is empty"
+    if (lookupLowerMap mp outName).isSome then
+      throw s!"lowerOnnxToCore: duplicate SSA tensor name '{outName}'"
+    let some (lhsVid, lhsShape) := lookupLowerMap mp lhsName
+      | throw s!"lowerOnnxToCore: unknown lhs input tensor '{lhsName}'"
+    let some (rhsVid, rhsShape) := lookupLowerMap mp rhsName
+      | throw s!"lowerOnnxToCore: unknown rhs input tensor '{rhsName}'"
+    let some outShape := onnxBroadcastShape? lhsShape rhsShape
+      | throw s!"lowerOnnxToCore: Sub incompatible broadcast shapes {lhsShape} and {rhsShape}"
+    let some outD := logicalToDims? outShape
+      | throw s!"lowerOnnxToCore: Sub unsupported output shape {outShape}"
+    let some lhsD := alignToLogical? lhsShape outShape
+      | throw s!"lowerOnnxToCore: Sub unsupported lhs broadcast shape {lhsShape} -> {outShape}"
+    let some rhsD := alignToLogical? rhsShape outShape
+      | throw s!"lowerOnnxToCore: Sub unsupported rhs broadcast shape {rhsShape} -> {outShape}"
+    if max lhsShape.length rhsShape.length != outShape.length || !bcastCompatible lhsD rhsD outD then
+      throw s!"lowerOnnxToCore: Sub unsupported broadcast geometry {lhsShape} - {rhsShape} -> {outShape}"
+    let outVid := nextVid
+    let outTy : TensorType := { shape := outShape.toArray, dtype := .fp16 }
+    let coreNode : IRNode CoreOp := {
+      name := if nd.name.isEmpty then outName else nd.name
+      op := .elemBinary .sub
+      inputs := #[lhsVid, rhsVid]
+      outputs := #[(outVid, outTy)]
+    }
+    pure (nextVid + 1, (outName, outVid, outShape) :: mp, coreNode)
   | other =>
     throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
 
