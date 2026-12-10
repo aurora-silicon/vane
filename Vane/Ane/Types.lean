@@ -37,13 +37,6 @@ def name : EdgePlacementMode → String
   | .l2 => "l2"
   | .dram => "dram"
 
-def parse? (s : String) : Option EdgePlacementMode :=
-  match s.toLower with
-  | "auto" => some .auto
-  | "l2" => some .l2
-  | "dram" => some .dram
-  | _ => none
-
 end EdgePlacementMode
 
 /-- Spatial H-strip / W-strip rolling cascade mode. -/
@@ -52,19 +45,6 @@ inductive StripMode where
   | auto
   | fixed (height : Nat)
   deriving Repr, BEq, DecidableEq, Inhabited
-
-namespace StripMode
-
-def parse? (s : String) : Option StripMode :=
-  match s.toLower with
-  | "off" => some .off
-  | "auto" => some .auto
-  | raw =>
-    match raw.toNat? with
-    | some n => if n >= 1 then some (.fixed n) else none
-    | none => none
-
-end StripMode
 
 -- ============================================================================
 -- L2 Value-Semantic ANE Engine IR (`SSAGraph AneOp`)

@@ -46,20 +46,6 @@ def name : QuantFormat → String
   | .uint4 => "uint4"
   | .pal b => s!"pal{b}"
 
-/-- Parse a CLI / JSON quantized weight format name (`int8`, `uint8`, `int4`, `uint4`, `pal1|2|4|6|8`). -/
-def parse? (s : String) : Option QuantFormat :=
-  match s.toLower with
-  | "int8" => some .int8
-  | "uint8" => some .uint8
-  | "int4" => some .int4
-  | "uint4" => some .uint4
-  | "pal1" => some (.pal 1)
-  | "pal2" => some (.pal 2)
-  | "pal4" => some (.pal 4)
-  | "pal6" => some (.pal 6)
-  | "pal8" => some (.pal 8)
-  | _ => none
-
 /-- Hardware `0x4900[3:0]` (`wKind`) encoding for this format. -/
 def wKind : QuantFormat → UInt32
   | .uint8 => wKindUint8

@@ -17,9 +17,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 -- ===========================================================================
 -- Milestone 5C Tests: Views, Large-Channel Output-Split Conv1x1/Linear, S5 Multi-Writer

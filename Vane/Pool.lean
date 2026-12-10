@@ -43,12 +43,6 @@ def opName : PoolKind → String
   | .max => "max_pool"
   | .avg => "avg_pool"
 
-def parse? (s : String) : Option PoolKind :=
-  match s.toLower with
-  | "max" | "max_pool" => some .max
-  | "avg" | "avg_pool" => some .avg
-  | _ => none
-
 end PoolKind
 
 /-- Padding mode for 2D spatial pooling (`valid`, `same`, or `custom pt pb pl pr`). -/
@@ -99,15 +93,6 @@ inductive PoolBackend where
   | peReduceGlobal
   deriving Repr, BEq, DecidableEq, Inhabited
 
-namespace PoolBackend
-
-def name : PoolBackend → String
-  | .pePool => "pe_pool"
-  | .nePool => "ne_pool"
-  | .peReduceGlobal => "pe_reduce"
-
-end PoolBackend
-
 /-- All 10 supported tensor reduction operations. -/
 inductive ReduceOp where
   | sum
@@ -135,20 +120,6 @@ def name : ReduceOp → String
   | .invSum => "inv_sum"
   | .rsqrtSumSquare => "rsqrt_sum_square"
   | .rsqrtMeanSquare => "rsqrt_mean_square"
-
-def parse? (s : String) : Option ReduceOp :=
-  match s.toLower with
-  | "sum" => some .sum
-  | "mean" => some .mean
-  | "max" => some .max
-  | "min" => some .min
-  | "l1" => some .l1
-  | "sum_square" => some .sumSquare
-  | "l2" => some .l2
-  | "inv_sum" => some .invSum
-  | "rsqrt_sum_square" => some .rsqrtSumSquare
-  | "rsqrt_mean_square" => some .rsqrtMeanSquare
-  | _ => none
 
 def isNeChannelSupported : ReduceOp → Bool
   | .max | .min | .sum | .mean => true
@@ -205,18 +176,6 @@ def name (a : ReduceAxes) : String :=
   (if a.reduceH then "h" else "") ++
   (if a.reduceW then "w" else "")
 
-def parse? (s : String) : Option ReduceAxes :=
-  match s.toLower with
-  | "w" => some { reduceW := true }
-  | "h" => some { reduceH := true }
-  | "c" => some { reduceC := true }
-  | "hw" | "wh" => some { reduceH := true, reduceW := true }
-  | "cw" | "wc" => some { reduceC := true, reduceW := true }
-  | "ch" | "hc" => some { reduceC := true, reduceH := true }
-  | "chw" | "cwh" | "hcw" | "hwc" | "wch" | "whc" =>
-    some { reduceC := true, reduceH := true, reduceW := true }
-  | _ => none
-
 end ReduceAxes
 
 /-- Single-batch fp16 tensor reduction specification. -/
@@ -233,14 +192,6 @@ inductive ReduceBackend where
   | peReduce
   | neChannelReduce
   deriving Repr, BEq, DecidableEq, Inhabited
-
-namespace ReduceBackend
-
-def name : ReduceBackend → String
-  | .peReduce => "pe_reduce"
-  | .neChannelReduce => "ne_channel_reduce"
-
-end ReduceBackend
 
 -- ============================================================================
 -- Common Window Geometry & 4D PE Axis Remap (pure, kernel-reducible for proofs)
@@ -541,7 +492,8 @@ def choosePePoolTilingForL2
       let mut lo := 1
       let mut hi := gh.out - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
-      while lo <= hi do
+      for _ in [:64] do
+        if !(lo <= hi) then break
         let mid := (lo + hi) / 2
         match tryTh mid with
         | some (sb, rb, pk) =>
@@ -619,7 +571,8 @@ def choosePeReduceTilingForL2
       let mut lo := 1
       let mut hi := maxTh - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
-      while lo <= hi do
+      for _ in [:64] do
+        if !(lo <= hi) then break
         let mid := (lo + hi) / 2
         match tryTh mid with
         | some (sb, rb, pk) =>
@@ -674,7 +627,8 @@ def chooseNePoolTilingForL2
       let mut lo := 1
       let mut hi := gh.out - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
-      while lo <= hi do
+      for _ in [:64] do
+        if !(lo <= hi) then break
         let mid := (lo + hi) / 2
         match tryTh mid with
         | some (sb, rb, pk) =>
@@ -731,7 +685,8 @@ def chooseNeChannelReduceTilingForL2
       let mut lo := 1
       let mut hi := dims.h - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
-      while lo <= hi do
+      for _ in [:64] do
+        if !(lo <= hi) then break
         let mid := (lo + hi) / 2
         match tryTh mid with
         | some (sb, rb, pk) =>

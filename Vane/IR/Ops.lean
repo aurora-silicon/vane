@@ -199,41 +199,10 @@ inductive PowKind where
   | reciprocal  -- exp == -1.0 -> lut(inverse)
   deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- Exact IEEE-754 binary64 bit pattern for each supported `PowKind` exponent. -/
-def powKindToF64Bits : PowKind → UInt64
-  | .square     => 0x4000000000000000 --  2.0
-  | .identity   => 0x3ff0000000000000 --  1.0
-  | .sqrt       => 0x3fe0000000000000 --  0.5
-  | .rsqrt      => 0xbfe0000000000000 -- -0.5
-  | .reciprocal => 0xbff0000000000000 -- -1.0
-
-/-- Classify an IEEE-754 binary64 exponent bit pattern into a supported `PowKind`. -/
-def classifyPowBits (bits : UInt64) : Option PowKind :=
-  if bits == 0x4000000000000000 then some .square
-  else if bits == 0x3ff0000000000000 then some .identity
-  else if bits == 0x3fe0000000000000 then some .sqrt
-  else if bits == 0xbfe0000000000000 then some .rsqrt
-  else if bits == 0xbff0000000000000 then some .reciprocal
-  else none
-
-/-- Validate and classify a floating-point `Pow` scalar exponent. -/
-def classifyPowExponent (expVal : Float) (ctx : String) : Except String PowKind :=
-  match classifyPowBits expVal.toBits with
-  | some k => .ok k
-  | none => .error s!"{ctx}: unsupported Pow exponent {expVal} (supported: 2.0, 1.0, 0.5, -0.5, -1.0)"
-
 /-- Validated `Gelu` `approximate` attribute mode (only exact erf GELU is supported). -/
 inductive GeluApprox where
   | exact       -- "" or "none"
   deriving Repr, BEq, DecidableEq, Inhabited
-
-/-- Validate the ONNX `Gelu` `approximate` attribute value.
-    Rejects `"tanh"` and any unknown value instead of silently approximating. -/
-def classifyGeluApprox (raw : String) : Except String GeluApprox :=
-  match raw with
-  | "" | "none" => .ok .exact
-  | "tanh" => .error "Gelu: approximate='tanh' is not supported (only exact erf GELU with approximate='' or 'none' is supported)"
-  | other => .error s!"Gelu: unsupported approximate='{other}' (expected '' or 'none')"
 
 -- ============================================================================
 -- Closed 13-Op CoreOp & HighOp Dialect Hierarchy

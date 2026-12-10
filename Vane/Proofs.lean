@@ -32,11 +32,6 @@ public import Vane.Proofs.BackendStripDag
 public import Vane.Proofs.Fusion
 public import Vane.Proofs.VerifyTile
 public import Vane.Proofs.VerifyChain
-public import Vane.Proofs.VerifiedOp
 public import Vane.Proofs.VerifyTileView
-public import Vane.Proofs.VerifiedOpWave2
 public import Vane.Proofs.UnifiedChain
-public import Vane.Proofs.VerifiedOpWave3
-public import Vane.Proofs.VerifiedOpWave4
-public import Vane.Proofs.VerifiedOpWave5
-public import Vane.Proofs.VerifiedOpWave6
+public import Vane.Proofs.E2E

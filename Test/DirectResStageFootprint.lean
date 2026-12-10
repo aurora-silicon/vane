@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.Backend.MemoryPlan
+import Vane.Spec.Machine
 
 public section
 

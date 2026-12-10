@@ -1,0 +1,172 @@
+module
+
+public import Test.Harness
+import Vane.Frontend.Lower
+
+open Vane.Binary
+open Vane.Float16
+open Vane.TaskStream
+open Vane.Hwx
+open Vane.Verify
+open Vane.Pe
+open Vane.UnifiedChain
+open Vane.Frontend.Onnx
+open Vane.Frontend.Lower
+open Vane.Spec
+open Vane.Spec.Machine
+
+/-!
+# End-to-End Sealed ONNX → HWX Tests (`Test.E2E`)
+
+Commit 1 anti-vacuity and numerical parity tests for `compileOnnxBytes` and `evalOnnxBytes`:
+1. Real pinned `tests/models/relu_fp16.onnx` compiles cleanly on both `h16` and `h17`
+   (including `--strip-height auto`, `--partition auto`, `--spatial-tile 2x2`).
+2. `evalOnnxBytes` agrees bit-for-bit (`0 ULP`) with `runProgram` (`sim-hwx`) across all
+   non-NaN FP16 edge values (negative, `-0.0`, `+0.0`, positive, subnormals, `-Inf`, `+Inf`),
+   and `onnxFp16Relu` honestly preserves IEEE-754 `NaN`.
+3. Fail-closed negative checks: unsupported ops (`Sigmoid`), subgraph attributes
+   (`AttributeProto.g`), initializers, non-FP16 inputs, and empty protobufs are rejected.
+-/
+
+namespace E2ETests
+
+private def pbVITyped (name : String) (dims : Array Int) (elemType : Int) : ProtoBuilder := Id.run do
+  let mut sh := ProtoBuilder.empty
+  for d in dims do
+    sh := sh.writeMessage 1 (ProtoBuilder.empty.writeInt64 1 d)
+  let tt := (ProtoBuilder.empty.writeInt64 1 elemType).writeMessage 2 sh
+  let tp := ProtoBuilder.empty.writeMessage 1 tt
+  (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
+
+private def mkReluTestOnnx (dims : Array Int) (opType : String := "Relu")
+    (attrs : Array ProtoBuilder := #[])
+    (elemType : Int := onnxFloat16)
+    (inits : Array ProtoBuilder := #[]) : ByteArray :=
+  let nd := pbNode opType "op0" #["x"] #["y"] attrs
+  let viIn := pbVITyped "x" dims elemType
+  let viOut := pbVITyped "y" dims elemType
+  let g := pbGraph "test_relu" #[viIn] #[viOut] inits #[nd]
+  pbWrapModel 17 g
+
+private def testFp16Values : Array UInt16 := #[
+  0x0000, -- +0.0
+  0x8000, -- -0.0
+  0x3c00, -- +1.0
+  0xbc00, -- -1.0
+  0x4200, -- +3.0
+  0xc200, -- -3.0
+  0x0001, -- +min subnormal
+  0x8001, -- -min subnormal
+  0x03ff, -- +max subnormal
+  0x83ff, -- -max subnormal
+  0x0400, -- +min normal
+  0x8400, -- -min normal
+  0x7bff, -- +max finite
+  0xfbff, -- -max finite
+  0x7c00, -- +Inf
+  0xfc00  -- -Inf
+]
+
+private def mkSurfaceFromPattern (d : TensorDims) (vals : Array UInt16) : Machine.Surface UInt16 :=
+  surfaceOf d fun ch r col =>
+    let idx := ((ch.val * d.h + r.val) * d.w + col.val) % vals.size
+    vals.getD idx 0x0000
+
+private def checkReluModelBytes (label : String) (rawOnnx : ByteArray)
+    (d : TensorDims) : Except String Unit := do
+  let inSurf := mkSurfaceFromPattern d testFp16Values
+  let inSurfs := #[inSurf]
+  for tgt in #[Target.h16, Target.h17] do
+    let opts : CompileOnnxOpts := { target := tgt }
+    let chain ← compileOnnxBytes rawOnnx opts
+    if !unifiedChainRequiresNonNaNInputs chain then
+      throw s!"{label}/{tgt.name}: expected requires_non_nan_inputs=true for Relu"
+    let some vh := chain.stageHwx[0]?
+      | throw s!"{label}/{tgt.name}: expected stageHwx[0]"
+    if chain.stageHwx.size != 1 then
+      throw s!"{label}/{tgt.name}: expected 1 stage HWX, got {chain.stageHwx.size}"
+    let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+    let wantSurfs ← evalOnnxBytes rawOnnx opts inSurfs
+    if wantSurfs.size != 1 then
+      throw s!"{label}/{tgt.name}: expected 1 output surface from evalOnnxBytes, got {wantSurfs.size}"
+    let gotSurfs ← runProgram vh.hwx vh.info inSurfs
+    if gotSurfs.size != 1 then
+      throw s!"{label}/{tgt.name}: expected 1 output surface from runProgram, got {gotSurfs.size}"
+    let want := wantSurfs[0]!
+    let got := gotSurfs[0]!
+    for hCh : ch in [:d.c] do
+      for hR : r in [:d.h] do
+        for hCol : col in [:d.w] do
+          let wv := elem d want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          let gv := elem d got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          if gv != wv then
+            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+          let inp := elem d inSurf ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+          match inp, wv with
+          | some iv, some ov =>
+            let expected := onnxFp16Relu iv
+            if ov != expected then
+              throw s!"{label}/{tgt.name}: evalOnnxBytes mismatch at ({ch},{r},{col}): in={repr iv} got={repr ov} want={repr expected}"
+          | _, _ =>
+            throw s!"{label}/{tgt.name}: missing active element at ({ch},{r},{col})"
+
+public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
+  -- Fail closed if the pinned real ONNX corpus file is missing.
+  let diskBytes ← IO.FS.readBinFile "tests/models/relu_fp16.onnx"
+
+  let mut tasks : Array (Unit → TestResult) := #[]
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: pinned tests/models/relu_fp16.onnx compiles & matches evalOnnxBytes <-> runProgram bit-exactly (0 ULP) on h16 & h17" (do
+    let d : TensorDims := { c := 16, h := 8, w := 8 }
+    checkReluModelBytes "relu_fp16" diskBytes d
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: pinned relu_fp16.onnx compiles under strip-height auto, partition auto, and spatial-tile 2x2 on h17" (do
+    let _ ← compileOnnxBytes diskBytes { target := .h17, stripMode := .auto }
+    let _ ← compileOnnxBytes diskBytes { target := .h17, partitionMode := .auto }
+    let _ ← compileOnnxBytes diskBytes { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: onnxFp16Relu preserves IEEE NaN and maps -0.0/-Inf -> +0.0" (do
+    for nanBits in #[0x7e00, 0x7c01, 0xfe00, 0xffff] do
+      if onnxFp16Relu nanBits != nanBits then
+        throw s!"expected onnxFp16Relu({repr nanBits}) = {repr nanBits}"
+    if onnxFp16Relu 0x8000 != 0x0000 then throw "expected onnxFp16Relu(-0.0) = +0.0"
+    if onnxFp16Relu 0xfc00 != 0x0000 then throw "expected onnxFp16Relu(-Inf) = +0.0"
+    if onnxFp16Relu 0x7c00 != 0x7c00 then throw "expected onnxFp16Relu(+Inf) = +Inf"
+    if onnxFp16Relu 0x3c00 != 0x3c00 then throw "expected onnxFp16Relu(+1.0) = +1.0"
+    if onnxFp16Relu 0xbc00 != 0x0000 then throw "expected onnxFp16Relu(-1.0) = +0.0"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Sigmoid) fails closed" (do
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Sigmoid"
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported ONNX op")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: non-FP16 ONNX input fails closed" (do
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[] onnxFloat
+    compileOnnxBytes raw { target := .h17 }
+  ) "FLOAT16")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: ONNX subgraph attribute (AttributeProto.g) fails closed" (do
+    let subG := pbGraph "sub" #[pbVITyped "a" #[1, 4, 4, 4] onnxFloat16] #[pbVITyped "b" #[1, 4, 4, 4] onnxFloat16] #[] #[]
+    let gAttr := ((ProtoBuilder.empty.writeString 1 "body").writeInt64 20 5).writeMessage 5 subG
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[gAttr]
+    compileOnnxBytes raw { target := .h17 }
+  ) "subgraph")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: ONNX initializers rejected in Commit 1" (do
+    let initT := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat16).writePackedInt64 1 #[1]).writeBytes 9 (u16ArrayToBytes #[0x3c00])
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[] onnxFloat16 #[initT]
+    compileOnnxBytes raw { target := .h17 }
+  ) "initializers")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: empty protobuf fails closed" (do
+    compileOnnxBytes ByteArray.empty { target := .h17 }
+  ) "onnx buffer is empty")
+
+  runTasks parallel tasks
+
+end E2ETests

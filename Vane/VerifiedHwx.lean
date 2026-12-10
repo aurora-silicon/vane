@@ -40,4 +40,41 @@ def sealHwxWithTarget
     throw s!"verified HWX target mismatch: expected {expectedTarget.name}, got {vh.info.target.name}"
   pure vh
 
+/-- Sealing preserves the exact HWX bytes and LOAD sections. -/
+theorem sealHwx_hwx_sections
+    {hwx : ByteArray} {sections : LoadSections} {vh : VerifiedHwx}
+    (h : sealHwx hwx sections = .ok vh) :
+    vh.hwx = hwx ∧ vh.sections = sections := by
+  unfold sealHwx at h
+  cases hVal : validateHwx hwx with
+  | error e => simp [bind, Except.bind, hVal] at h
+  | ok info =>
+    simp only [bind, Except.bind, hVal] at h
+    cases hVer : verifyHwxTasksSummary hwx info true with
+    | error e => simp [hVer] at h
+    | ok summary =>
+      simp only [hVer] at h
+      cases hSec : validateSectionsWithInfo info sections with
+      | error e => simp [hSec] at h
+      | ok u =>
+        simp only [hSec, pure, Except.pure] at h
+        cases h
+        exact ⟨rfl, rfl⟩
+
+/-- Target-checked sealing preserves the exact HWX bytes and LOAD sections. -/
+theorem sealHwxWithTarget_hwx_sections
+    {expectedTarget : Target} {hwx : ByteArray} {sections : LoadSections} {vh : VerifiedHwx}
+    (h : sealHwxWithTarget expectedTarget hwx sections = .ok vh) :
+    vh.hwx = hwx ∧ vh.sections = sections := by
+  unfold sealHwxWithTarget at h
+  cases hSeal : sealHwx hwx sections with
+  | error e => simp [bind, Except.bind, hSeal] at h
+  | ok vh0 =>
+    simp only [bind, Except.bind, hSeal] at h
+    split at h
+    · cases h
+    · simp only [pure, Except.pure] at h
+      cases h
+      exact sealHwx_hwx_sections hSeal
+
 end Vane.VerifiedHwx

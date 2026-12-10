@@ -422,6 +422,7 @@ func TestExecuteChainUNetSkipDAGMultiOutput(t *testing.T) {
 		{dir: 2, size: 128},
 	})
 	man0 := []byte(`{
+		"verification": "semantic",
 		"target": "h16",
 		"outputs": [
 			{"name": "enc", "offset": 0, "bytes": 64},
@@ -443,6 +444,7 @@ func TestExecuteChainUNetSkipDAGMultiOutput(t *testing.T) {
 		{dir: 2, size: 128},
 	})
 	man2 := []byte(`{
+		"verification": "semantic",
 		"outputs": [
 			{"name": "y_main", "offset": 0, "bytes": 64},
 			{"name": "y_aux", "offset": 64, "bytes": 64}
@@ -703,9 +705,10 @@ func TestExecuteChainResourceCleanupOnFailure(t *testing.T) {
 		}))
 	}
 	manifest := &ChainManifest{
-		Version: ChainManifestVersionV2,
-		Kind:    ChainKindDAG,
-		Inputs:  []ChainInputSpec{{Name: "x", Bytes: 64}},
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "x", Bytes: 64}},
 		Stages: []ChainStageSpec{
 			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
 			{Name: "s1", HWX: "s1.hwx", Inputs: []ChainStageInputSource{{From: "stage", Stage: "s0", Output: 0}}},
@@ -778,62 +781,62 @@ func TestChainValidationErrors(t *testing.T) {
 		},
 		{
 			name:    "empty_inputs",
-			raw:     `{"version":2,"kind":"dag","inputs":[],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "at least 1 input",
 		},
 		{
 			name:    "negative_input_bytes",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x","bytes":-64}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x","bytes":-64}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "non-negative",
 		},
 		{
 			name:    "empty_stages",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "at least 1 stage",
 		},
 		{
 			name:    "empty_outputs",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[]}`,
 			wantSub: "at least 1 output",
 		},
 		{
 			name:    "empty_stage_name",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "missing stage name",
 		},
 		{
 			name:    "duplicate_stage_name",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]},{"name":"s0","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]},{"name":"s0","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "duplicate stage name",
 		},
 		{
 			name:    "self_reference_cycle",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s0","output":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s0","output":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "cannot reference itself",
 		},
 		{
 			name:    "forward_reference",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s1","output":0}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s1"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s1","output":0}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s1"}]}`,
 			wantSub: "topological order",
 		},
 		{
 			name:    "unknown_stage_in_input",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"nope","output":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"nope","output":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "unknown stage",
 		},
 		{
 			name:    "unknown_stage_in_output",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"missing"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"missing"}]}`,
 			wantSub: "unknown stage",
 		},
 		{
 			name:    "input_index_out_of_range",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":1}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":1}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "out of range",
 		},
 		{
 			name:    "invalid_from",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"magic","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"magic","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "invalid from",
 		},
 	}
@@ -885,10 +888,10 @@ func TestChainValidationErrors(t *testing.T) {
 	h16_64_64 := writeStageFile(t, dir, "h16_64_64.hwx", buildSyntheticHWX(ChipH16, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}}))
 	h17_2in := writeStageFile(t, dir, "h17_2in.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 1, size: 64}, {dir: 2, size: 64}}))
 
-	oobMan := writeStageFile(t, dir, "oob.json", []byte(`{"outputs":[{"name":"y0","offset":64,"bytes":64}]}`))
-	overflowMan := writeStageFile(t, dir, "overflow.json", []byte(fmt.Sprintf(`{"outputs":[{"name":"y0","offset":%d,"bytes":64}]}`, alignedMax)))
-	unalignedMan := writeStageFile(t, dir, "unaligned.json", []byte(`{"outputs":[{"name":"y0","offset":32,"bytes":32}]}`))
-	overlapMan := writeStageFile(t, dir, "overlap.json", []byte(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":0,"bytes":64}]}`))
+	oobMan := writeStageFile(t, dir, "oob.json", []byte(`{"verification":"semantic","outputs":[{"name":"y0","offset":64,"bytes":64}]}`))
+	overflowMan := writeStageFile(t, dir, "overflow.json", []byte(fmt.Sprintf(`{"verification":"semantic","outputs":[{"name":"y0","offset":%d,"bytes":64}]}`, alignedMax)))
+	unalignedMan := writeStageFile(t, dir, "unaligned.json", []byte(`{"verification":"semantic","outputs":[{"name":"y0","offset":32,"bytes":32}]}`))
+	overlapMan := writeStageFile(t, dir, "overlap.json", []byte(`{"verification":"semantic","outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":0,"bytes":64}]}`))
 
 	baseTr := func() *chainMockTransport {
 		return newChainMockTransport(map[string]MockDeviceSpec{
@@ -1324,52 +1327,52 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 	}{
 		{
 			name:    "bad_version_3",
-			raw:     `{"version":3,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":3,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "version 3 unsupported",
 		},
 		{
 			name:    "v2_missing_kind",
-			raw:     `{"version":2,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "version 2 invalid kind",
 		},
 		{
 			name:    "v2_unknown_kind",
-			raw:     `{"version":2,"kind":"pipeline","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"pipeline","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "invalid kind",
 		},
 		{
 			name:    "v2_dag_mixed_with_spatial_tile_fields",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"border_mode":"zero"}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"border_mode":"zero"}`,
 			wantSub: "must not set spatial_tile fields",
 		},
 		{
 			name:    "v2_spatial_tile_mixed_with_dag_fields",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}]}`,
 			wantSub: "must not set dag fields",
 		},
 		{
 			name:    "v2_spatial_tile_empty_stages_array",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[]}`,
 			wantSub: "must not set dag fields",
 		},
 		{
 			name:    "v2_spatial_tile_empty_inputs_array",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"inputs":[]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"inputs":[]}`,
 			wantSub: "must not set dag fields",
 		},
 		{
 			name:    "v2_spatial_tile_empty_outputs_array",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"outputs":[]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"outputs":[]}`,
 			wantSub: "must not set dag fields",
 		},
 		{
 			name:    "v2_dag_empty_tiles_array",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"tiles":[]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"tiles":[]}`,
 			wantSub: "must not set spatial_tile fields",
 		},
 		{
 			name:    "v2_dag_empty_programs_array",
-			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"programs":[]}`,
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"programs":[]}`,
 			wantSub: "must not set spatial_tile fields",
 		},
 		{
@@ -1383,6 +1386,21 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 			wantSub: "version 1 unsupported",
 		},
 		{
+			name:    "v2_dag_omitted_verification",
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_dag_empty_verification",
+			raw:     `{"version":2,"kind":"dag","verification":"","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_dag_semantic_post_ptq_rejected",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic_post_ptq","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
 			name:    "v2_dag_misspelled_verification",
 			raw:     `{"version":2,"kind":"dag","verification":"semantc","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "invalid verification",
@@ -1393,9 +1411,24 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 			wantSub: "invalid verification",
 		},
 		{
+			name:    "v2_spatial_tile_omitted_verification",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_spatial_tile_semantic_post_ptq_rejected",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic_post_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
 			name:    "v2_spatial_tile_misspelled_verification",
 			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_spatial_tile_edge_border_rejected",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","border_mode":"edge","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: `border_mode "edge" is unverified`,
 		},
 	}
 
@@ -1418,34 +1451,16 @@ func TestChainManifestVerificationLabelsAccepted(t *testing.T) {
 		wantVerifTag string
 	}{
 		{
-			name:         "dag_omitted",
-			raw:          `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
-			wantKind:     ChainKindDAG,
-			wantVerifTag: "",
-		},
-		{
 			name:         "dag_semantic",
 			raw:          `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantKind:     ChainKindDAG,
 			wantVerifTag: ChainVerificationSemantic,
 		},
 		{
-			name:         "dag_semantic_post_ptq",
-			raw:          `{"version":2,"kind":"dag","verification":"semantic_post_ptq","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
-			wantKind:     ChainKindDAG,
-			wantVerifTag: ChainVerificationSemanticPostPTQ,
-		},
-		{
 			name:         "spatial_tile_semantic",
 			raw:          `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantKind:     ChainKindSpatialTile,
 			wantVerifTag: ChainVerificationSemantic,
-		},
-		{
-			name:         "spatial_tile_semantic_post_ptq",
-			raw:          `{"version":2,"kind":"spatial_tile","verification":"semantic_post_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
-			wantKind:     ChainKindSpatialTile,
-			wantVerifTag: ChainVerificationSemanticPostPTQ,
 		},
 	}
 
@@ -1466,7 +1481,7 @@ func TestChainManifestVerificationLabelsAccepted(t *testing.T) {
 func TestExecuteUnifiedChainV2SingleStageAndMultiStageDAG(t *testing.T) {
 	dir := t.TempDir()
 	hwx := buildSyntheticHWX(ChipH17, []syntheticSurface{{1, 64}, {2, 64}})
-	manBytes := []byte(`{"outputs":[{"name":"y","offset":0,"bytes":64}]}`)
+	manBytes := []byte(`{"verification":"semantic","outputs":[{"name":"y","offset":0,"bytes":64}]}`)
 	writeStageFile(t, dir, "program.hwx", hwx)
 	writeStageFile(t, dir, "manifest.json", manBytes)
 	singleJSON := `{
@@ -1638,6 +1653,212 @@ func TestExecuteUnifiedChainV2SpatialTileAndRunTiledCompat(t *testing.T) {
 			}
 			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
 				t.Fatalf("resource leak (%s): fds=%d mmaps=%d", name, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+			}
+		})
+	}
+}
+
+func TestStageManifestVerificationRejected(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"omitted", `{"outputs":[{"name":"y","offset":0,"bytes":64}]}`},
+		{"empty", `{"verification":"","outputs":[{"name":"y","offset":0,"bytes":64}]}`},
+		{"semantic_post_ptq", `{"verification":"semantic_post_ptq","outputs":[{"name":"y","offset":0,"bytes":64}]}`},
+		{"hwx_only", `{"verification":"hwx_only","outputs":[{"name":"y","offset":0,"bytes":64}]}`},
+		{"unknown", `{"verification":"bogus","outputs":[{"name":"y","offset":0,"bytes":64}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeStageFile(t, dir, tc.name+".json", []byte(tc.raw))
+			if _, err := LoadStageManifestMeta(p); err == nil || !strings.Contains(err.Error(), "invalid verification") {
+				t.Fatalf("LoadStageManifestMeta(%s) err=%v, want substring %q", tc.name, err, "invalid verification")
+			}
+		})
+	}
+}
+
+func TestValidateFP16InputsPreconditions(t *testing.T) {
+	encode := func(vals ...uint16) []byte {
+		return fp16.EncodeLE(vals)
+	}
+	finiteBuf := encode(0x0000, fp16.FromFloat64(1.5), fp16.FromFloat64(-2.25), 0x7c00, 0xfc00) // +0.0, 1.5, -2.25, +inf, -inf
+	negZeroBuf := encode(0x0000, 0x8000, fp16.FromFloat64(1.0))                                 // contains -0.0 (0x8000)
+	qNaNBuf := encode(fp16.FromFloat64(1.0), 0x7e00)                                            // quiet NaN
+	sNaNBuf := encode(0x7c01, fp16.FromFloat64(1.0))                                            // signaling NaN
+	negNaNBuf := encode(fp16.FromFloat64(1.0), 0xfe01)                                          // negative NaN
+
+	// 1. Both flags false -> even NaN / -0.0 pass without error.
+	if err := ValidateFP16Inputs([][]byte{qNaNBuf, negZeroBuf}, false, false, "in"); err != nil {
+		t.Fatalf("unexpected error when preconditions disabled: %v", err)
+	}
+
+	// 2. RequiresNonNaNInputs=true: accepts finite, +0.0, -0.0, +-inf; rejects any NaN.
+	if err := ValidateFP16Inputs([][]byte{finiteBuf, negZeroBuf}, true, false, "in"); err != nil {
+		t.Fatalf("RequiresNonNaNInputs should accept finite and -0.0: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"qNaN", qNaNBuf},
+		{"sNaN", sNaNBuf},
+		{"negNaN", negNaNBuf},
+	} {
+		t.Run("non_nan_"+tc.name, func(t *testing.T) {
+			if err := ValidateFP16Inputs([][]byte{finiteBuf, tc.buf}, true, false, "input"); err == nil || !strings.Contains(err.Error(), "FP16 NaN") {
+				t.Fatalf("expected FP16 NaN rejection for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// 3. RequiresNeNormInputs=true: accepts finite, +0.0, +-inf; rejects -0.0 AND any NaN.
+	if err := ValidateFP16Inputs([][]byte{finiteBuf}, false, true, "in"); err != nil {
+		t.Fatalf("RequiresNeNormInputs should accept finite and +0.0: %v", err)
+	}
+	if err := ValidateFP16Inputs([][]byte{negZeroBuf}, false, true, "input"); err == nil || !strings.Contains(err.Error(), "-0.0") {
+		t.Fatalf("expected FP16 -0.0 rejection when RequiresNeNormInputs=true, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"qNaN", qNaNBuf},
+		{"sNaN", sNaNBuf},
+		{"negNaN", negNaNBuf},
+	} {
+		t.Run("ne_norm_"+tc.name, func(t *testing.T) {
+			if err := ValidateFP16Inputs([][]byte{tc.buf}, false, true, "input"); err == nil || !strings.Contains(err.Error(), "FP16 NaN") {
+				t.Fatalf("expected FP16 NaN rejection for %s when RequiresNeNormInputs=true, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// 4. Odd byte length rejected when checking is enabled.
+	if err := ValidateFP16Inputs([][]byte{{0x00, 0x00, 0x00}}, true, false, "input"); err == nil || !strings.Contains(err.Error(), "multiple of 2") {
+		t.Fatalf("expected odd byte length rejection, got %v", err)
+	}
+}
+
+func TestExecuteChainFP16PreconditionEnforcement(t *testing.T) {
+	dir := t.TempDir()
+	hwx := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}})
+	writeStageFile(t, dir, "s0.hwx", hwx)
+
+	stageNonNaNMan := writeStageFile(t, dir, "s0_non_nan.json", []byte(`{
+		"verification": "semantic",
+		"requires_non_nan_inputs": true,
+		"outputs": [{"name": "y", "offset": 0, "bytes": 64}]
+	}`))
+	stageNeNormMan := writeStageFile(t, dir, "s0_ne_norm.json", []byte(`{
+		"verification": "semantic",
+		"requires_ne_norm_inputs": true,
+		"outputs": [{"name": "y", "offset": 0, "bytes": 64}]
+	}`))
+
+	makeBuf := func(firstElem uint16) []byte {
+		vals := make([]uint16, 32)
+		vals[0] = firstElem
+		for i := 1; i < len(vals); i++ {
+			vals[i] = fp16.FromFloat64(1.0)
+		}
+		return fp16.EncodeLE(vals)
+	}
+	cleanBuf := makeBuf(fp16.FromFloat64(0.5))
+	negZeroBuf := makeBuf(0x8000)
+	nanBuf := makeBuf(0x7e00)
+
+	mkManifest := func(reqNonNaN, reqNeNorm bool, stageMan string) *ChainManifest {
+		return &ChainManifest{
+			Version:              ChainManifestVersionV2,
+			Kind:                 ChainKindDAG,
+			Verification:         ChainVerificationSemantic,
+			RequiresNonNaNInputs: reqNonNaN,
+			RequiresNeNormInputs: reqNeNorm,
+			Inputs:               []ChainInputSpec{{Name: "x", Bytes: 64}},
+			Stages: []ChainStageSpec{{
+				Name:     "s0",
+				HWX:      "s0.hwx",
+				Manifest: stageMan,
+				Inputs:   []ChainStageInputSource{{From: "input", Index: 0}},
+			}},
+			Outputs: []ChainOutputSpec{{Name: "y", Stage: "s0", Output: 0}},
+			BaseDir: dir,
+		}
+	}
+
+	cases := []struct {
+		name     string
+		manifest *ChainManifest
+		input    []byte
+		altInput []byte
+		wantSub  string
+	}{
+		{
+			name:     "manifest_non_nan_rejects_nan_primary",
+			manifest: mkManifest(true, false, ""),
+			input:    nanBuf,
+			wantSub:  "FP16 NaN",
+		},
+		{
+			name:     "manifest_non_nan_rejects_nan_alt",
+			manifest: mkManifest(true, false, ""),
+			input:    cleanBuf,
+			altInput: nanBuf,
+			wantSub:  "graph alt-input[0] contains FP16 NaN",
+		},
+		{
+			name:     "manifest_ne_norm_rejects_neg_zero_primary",
+			manifest: mkManifest(false, true, ""),
+			input:    negZeroBuf,
+			wantSub:  "FP16 -0.0",
+		},
+		{
+			name:     "manifest_ne_norm_rejects_nan_primary",
+			manifest: mkManifest(false, true, ""),
+			input:    nanBuf,
+			wantSub:  "FP16 NaN",
+		},
+		{
+			name:     "manifest_ne_norm_rejects_neg_zero_alt",
+			manifest: mkManifest(false, true, ""),
+			input:    cleanBuf,
+			altInput: negZeroBuf,
+			wantSub:  "graph alt-input[0] contains FP16 -0.0",
+		},
+		{
+			name:     "stage_manifest_non_nan_propagates_and_rejects_nan",
+			manifest: mkManifest(false, false, stageNonNaNMan),
+			input:    nanBuf,
+			wantSub:  "FP16 NaN",
+		},
+		{
+			name:     "stage_manifest_ne_norm_propagates_and_rejects_neg_zero",
+			manifest: mkManifest(false, false, stageNeNormMan),
+			input:    negZeroBuf,
+			wantSub:  "FP16 -0.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, nil)
+			opts := ChainExecOptions{Runs: 1}
+			if tc.altInput != nil {
+				opts.Runs = 2
+				opts.AltInputs = [][]byte{tc.altInput}
+			}
+			_, _, err := ExecuteChain(tr, tc.manifest, [][]byte{tc.input}, opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("ExecuteChain(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if tr.execCount != 0 || len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+				t.Fatalf("ExecuteChain(%s) must reject invalid FP16 input before exec and without leaking resources (execs=%d openFDs=%d mmaps=%d)",
+					tc.name, tr.execCount, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
 			}
 		})
 	}

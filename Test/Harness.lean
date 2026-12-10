@@ -1,12 +1,11 @@
 module
 
-public import Vane.Frontend.Lower
+public import Vane.Graph
 import Vane.Backend.MemoryPlan
-import Lean.Data.Json.Printer
+import Vane.Frontend.Onnx
 
 public section
 
-open Lean (Json)
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -28,13 +27,16 @@ open Vane.Ane
 open Vane.Machine
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
-open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 -- ============================================================================
 -- Test-Only Low-Level Helpers (moved from Vane/ to keep production dead-code free)
 -- ============================================================================
+
+def Vane.Graph.TensorLocation.placementName : Vane.Graph.TensorLocation → String
+  | .surface _ _ => "surface"
+  | .l2 _ _ => "l2"
+  | .dram _ _ => "dram"
 
 /-- Every supported target, in a fixed order, for cross-target smoke matrix tests. -/
 def allTargets : List Target := [.h16, .h17]
@@ -241,69 +243,16 @@ def packKernelChunks (target : Target) (shape : Conv1x1Shape) (tiling : Tiling)
 def computeWide3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Bool :=
   computeWide3x3Conv target sh.toConvSpec t
 
--- Test-only SafeTensors & ONNX ProtoBuilder helpers
+-- Test-only ONNX ProtoBuilder helpers
+def onnxFloat : Int := 1
+def onnxInt64 : Int := 7
+def onnxDataExternal : Int := 1
+
+def int32ToU32 (v : Int) : UInt32 :=
+  (v.emod ((1 : Nat) <<< 32 : Int)).toNat.toUInt32
+
 def int64ToU64 (v : Int) : UInt64 :=
   (v.emod ((1 : Nat) <<< 64 : Int)).toNat.toUInt64
-
-def safeTensorsToBool (sf : SafeTensorsFile) (name : String) : Except String (Array Bool) := do
-  let some info := sf.find? name
-    | throw s!"safetensors: tensor '{name}' not found"
-  if info.dtype != "BOOL" then
-    throw s!"safetensors tensor '{name}': dtype '{info.dtype}' is not BOOL"
-  let raw ← sf.rawBytes name
-  let mut out : Array Bool := Array.mkEmpty raw.size
-  for i in [:raw.size] do
-    let b ← readU8 raw i
-    out := out.push (b != 0)
-  pure out
-
-def writeSafeTensors (tensors : Array SafeTensorWrite) (metadata : Array (String × String) := #[]) :
-    Except String ByteArray := do
-  let sorted := tensors.qsort fun a b => a.name < b.name
-  let mut seen : Array String := #[]
-  let mut dataBuf := ByteArray.empty
-  let mut headerFields : List (String × Json) := []
-  if !metadata.isEmpty then
-    let sortedMeta := metadata.qsort fun a b => a.1 < b.1
-    let metaFields := sortedMeta.toList.map fun (k, v) => (k, Json.str v)
-    headerFields := headerFields ++ [("__metadata__", Json.mkObj metaFields)]
-  for t in sorted do
-    if t.name.isEmpty then
-      throw "safetensors write: empty tensor name"
-    if t.name == "__metadata__" then
-      throw "safetensors write: tensor name cannot be __metadata__"
-    if seen.contains t.name then
-      throw s!"safetensors write: duplicate tensor name '{t.name}'"
-    seen := seen.push t.name
-    let some elemBytes := dtypeBytes? t.dtype
-      | throw s!"safetensors write: unsupported dtype '{t.dtype}' for '{t.name}'"
-    let numElems ← shapeProductChecked t.shape s!"safetensors write '{t.name}'"
-    let wantBytes := numElems * elemBytes
-    if wantBytes > maxU64Nat then
-      throw s!"safetensors write '{t.name}': byte size overflow"
-    if t.data.size != wantBytes then
-      throw s!"safetensors write '{t.name}': data length {t.data.size} != expected {wantBytes}"
-    let beginOff := dataBuf.size
-    dataBuf := dataBuf ++ t.data
-    let endOff := dataBuf.size
-    let shapeJson := Json.arr (t.shape.map fun (d : Nat) => Json.num d)
-    let offsJson := Json.arr #[Json.num beginOff, Json.num endOff]
-    let entryJson := Json.mkObj [
-      ("dtype", Json.str t.dtype),
-      ("shape", shapeJson),
-      ("data_offsets", offsJson)
-    ]
-    headerFields := headerFields ++ [(t.name, entryJson)]
-  let headerStr := (Json.mkObj headerFields).compress
-  let headerBytes := headerStr.toUTF8
-  if headerBytes.size == 0 || headerBytes.size > maxHeaderBytes then
-    throw s!"safetensors write: header size {headerBytes.size} out of bounds (1..{maxHeaderBytes})"
-  let headerLenU64 ← natToU64Checked headerBytes.size "safetensors header_len"
-  let mut out := ByteArray.emptyWithCapacity (8 + headerBytes.size + dataBuf.size)
-  out := pushU64LE out headerLenU64
-  out := out ++ headerBytes
-  out := out ++ dataBuf
-  pure out
 
 def attrFloat  : Nat := 1
 def attrInt    : Nat := 2
@@ -1282,10 +1231,3 @@ def mkDetF32 (count : Nat) (scale : Float := 0.05) : Array Float :=
   Array.ofFn (n := count) fun i =>
     let k := (i.val % 7 : Nat)
     (Float.ofNat k - 3.0) * scale
-
-def verifyCompiledOnnx (co : CompiledOnnx) : Except String TaskVerifySummary := do
-  validateSections co.compiled.hwx co.compiled.sections
-  let s ← verifyHwxTasksSummary co.compiled.hwx co.compiled.info (requireKnownTask := true)
-  if s.total != co.compiled.taskCount then
-    throw s!"verified task count {s.total} != compiled taskCount {co.compiled.taskCount}"
-  pure s

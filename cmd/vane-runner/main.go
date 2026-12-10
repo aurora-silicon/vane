@@ -298,14 +298,25 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var manifestOutputs []ane.StageLogicalOutput
+	var manifestMeta ane.StageManifestMeta
 	if *manifestPath != "" {
-		manifestOutputs, err = ane.LoadStageOutputsManifest(*manifestPath)
+		manifestMeta, err = ane.LoadStageManifestMeta(*manifestPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		if err := ane.ValidateFP16Inputs(inputPayloads, manifestMeta.RequiresNonNaNInputs, manifestMeta.RequiresNeNormInputs, "input"); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if len(altInputPayloads) > 0 {
+			if err := ane.ValidateFP16Inputs(altInputPayloads, manifestMeta.RequiresNonNaNInputs, manifestMeta.RequiresNeNormInputs, "alt-input"); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+		}
 	}
+	manifestOutputs := manifestMeta.Outputs
 
 	maxULP := common.maxULPPtr()
 

@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Test.Verified.Common
+import Vane.IR.Passes.Decompose
 import Vane.Spec.MachineMicroOp
 import Vane.Backend.ValidateDag
 
@@ -22,9 +23,6 @@ open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.ValidateDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
@@ -172,38 +170,6 @@ private def checkVerifiedReductionsPositive (parallel : Bool) : Except String Un
         }
         let _ ← checkStrictE2E s!"{tgt.name}/{tag}" g 1401
         pure ()
-
-  -- ONNX GlobalAveragePool (`7x7`) and MaxPool (`7x7` global) through verified `compileOnnx`
-  for (opName, tag, attrs) in #[
-      ("GlobalAveragePool", "onnx-gap-7x7", #[]),
-      ("MaxPool", "onnx-gmp-7x7", #[pbAttrInts "kernel_shape" #[7, 7]])] do
-    checks := checks.push fun () => do
-      let gOnnx := pbGraph tag #[pbVI "x" #[1, 4, 7, 7]] #[pbVI "y" #[1, 4, 1, 1]] #[]
-        #[pbNode opName "gp" #["x"] #["y"] attrs]
-      let m ← parseVerifiedOnnx (pbWrapModel 17 gOnnx)
-      let co ← compileOnnx m { target := .h16 }
-      if hCore : MultiCoreDagGraph co.lowered.coreGraph then
-        let env ← mkCoreEnv co.lowered.coreGraph 1405
-        let some [yCore] := evalGraphOutputsMemo co.lowered.coreGraph env
-          | throw s!"{tag}: evalGraphOutputsMemo failed"
-        let some inSurfs := multiCoreInputSurfaces co.lowered.coreGraph hCore env
-          | throw s!"{tag}: multiCoreInputSurfaces failed"
-        let outSurfs ← Machine.runProgram co.compiled.hwx co.compiled.info inSurfs
-        let some outSpec := (multiCoreDagOuts co.lowered.coreGraph hCore)[0]?
-          | throw s!"{tag}: missing output spec"
-        let d := outSpec.dims
-        if hsh : yCore.shape = [1, d.c, d.h, d.w] then
-          for ch in [:d.c] do
-            for r in [:d.h] do
-              for col in [:d.w] do
-                if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-                  let got := elem d outSurfs[0]! ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
-                  let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩⟩
-                  if got != some want then
-                    throw s!"{tag}: mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-        else throw s!"{tag}: shape mismatch"
-      else throw s!"{tag}: coreGraph failed MultiCoreDagGraph"
-      pure ()
 
   runChecks parallel checks
 

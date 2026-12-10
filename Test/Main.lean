@@ -5,7 +5,6 @@ import Test.PeLut
 import Test.TensorIR
 import Test.AneBackend
 import Test.SoundnessWitnesses
-import Test.ModelsE2E
 import Test.FusionRegressions
 import Test.ConvNM
 import Test.AllocReach
@@ -13,7 +12,6 @@ import Test.StripCascade
 import Test.PoolReduce
 import Test.ViewsAndSplits
 import Test.MatmulTransformer
-import Test.OnnxFrontend
 import Test.QuantWeights
 import Test.Matrix
 import Test.BackendDag
@@ -33,22 +31,14 @@ import Test.VerifyS5Hardening
 import Test.VerifyPeReduceViewHardening
 import Test.VerifyS8ParityHardening
 import Test.VerifyRelaxations
-import Test.PadResizeE2E
 import Test.Partition
 import Test.VerifyChain
-import Test.CompareWhereE2E
 import Test.SpatialTile
 import Test.VerifyTile
 import Test.VerifyTileView
-import Test.NormActGatherE2E
 import Test.VerifiedHwx
-import Test.VerifiedOp
-import Test.VerifiedOpWave2
 import Test.UnifiedChain
-import Test.VerifiedOpWave3
-import Test.VerifiedOpWave4
-import Test.VerifiedOpWave5
-import Test.VerifiedOpWave6
+import Test.E2E
 import Test.VerifyHangZoo
 
 public def main (args : List String) : IO UInt32 := do
@@ -82,12 +72,10 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "runPoolReduceTests" (fun () => runPoolReduceTests parallel),
     timedSuite "runViewsAndSplitsTests" (fun () => runViewsAndSplitsTests parallel),
     timedSuite "runMatmulTransformerTests" (fun () => runMatmulTransformerTests parallel),
-    timedSuite "runOnnxFrontendTests" (fun () => runOnnxFrontendTests parallel),
     timedSuite "runQuantWeightsTests" (fun () => runQuantWeightsTests parallel),
     timedSuite "TensorIRTests.runTensorIRTests" (fun () => TensorIRTests.runTensorIRTests parallel),
     timedSuite "AneBackendTests.runAneBackendTests" (fun () => AneBackendTests.runAneBackendTests parallel),
     timedSuite "SoundnessWitnessesTests.runSoundnessWitnessesTests" (fun () => SoundnessWitnessesTests.runSoundnessWitnessesTests parallel),
-    timedSuite "ModelsE2ETests.runModelsE2ETests" (fun () => ModelsE2ETests.runModelsE2ETests parallel),
     timedSuite "FusionRegressionsTests.runFusionRegressionsTests" (fun () => FusionRegressionsTests.runFusionRegressionsTests parallel),
     timedSuite "CoreFuseTests.runCoreFuseTests" (fun () => CoreFuseTests.runCoreFuseTests parallel),
     timedSuite "BackendPeTests.runBackendPeTests" (fun () => BackendPeTests.runBackendPeTests parallel),
@@ -111,38 +99,22 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests parallel),
     timedSuite "VerifyRelaxationsTests.runVerifyRelaxationsTests"
       (fun () => VerifyRelaxationsTests.runVerifyRelaxationsTests parallel),
-    timedSuite "PadResizeE2ETests.runPadResizeE2ETests"
-      (fun () => PadResizeE2ETests.runPadResizeE2ETests parallel),
     timedSuite "PartitionTests.runPartitionTests"
       (fun () => PartitionTests.runPartitionTests parallel),
     timedSuite "VerifyChainTests.runVerifyChainTests"
       (fun () => VerifyChainTests.runVerifyChainTests parallel),
-    timedSuite "CompareWhereE2ETests.runCompareWhereE2ETests"
-      (fun () => CompareWhereE2ETests.runCompareWhereE2ETests parallel),
     timedSuite "SpatialTileTests.runSpatialTileTests"
       (fun () => SpatialTileTests.runSpatialTileTests parallel),
     timedSuite "VerifyTileTests.runVerifyTileTests"
       (fun () => VerifyTileTests.runVerifyTileTests parallel),
     timedSuite "VerifyTileViewTests.runVerifyTileViewTests"
       (fun () => VerifyTileViewTests.runVerifyTileViewTests parallel),
-    timedSuite "NormActGatherE2ETests.runNormActGatherE2ETests"
-      (fun () => NormActGatherE2ETests.runNormActGatherE2ETests parallel),
     timedSuite "VerifiedHwxTests.runVerifiedHwxTests"
       (fun () => VerifiedHwxTests.runVerifiedHwxTests parallel),
-    timedSuite "VerifiedOpTests.runVerifiedOpTests"
-      (fun () => VerifiedOpTests.runVerifiedOpTests parallel),
-    timedSuite "VerifiedOpWave2Tests.runVerifiedOpWave2Tests"
-      (fun () => VerifiedOpWave2Tests.runVerifiedOpWave2Tests parallel),
     timedSuite "UnifiedChainTests.runUnifiedChainTests"
       (fun () => UnifiedChainTests.runUnifiedChainTests parallel),
-    timedSuite "VerifiedOpWave3Tests.runVerifiedOpWave3Tests"
-      (fun () => VerifiedOpWave3Tests.runVerifiedOpWave3Tests parallel),
-    timedSuite "VerifiedOpWave4Tests.runVerifiedOpWave4Tests"
-      (fun () => VerifiedOpWave4Tests.runVerifiedOpWave4Tests parallel),
-    timedSuite "VerifiedOpWave5Tests.runVerifiedOpWave5Tests"
-      (fun () => VerifiedOpWave5Tests.runVerifiedOpWave5Tests parallel),
-    timedSuite "VerifiedOpWave6Tests.runVerifiedOpWave6Tests"
-      (fun () => VerifiedOpWave6Tests.runVerifiedOpWave6Tests parallel),
+    timedSuite "E2ETests.runE2ETests"
+      (fun () => E2ETests.runE2ETests parallel),
     timedSuite "VerifyHangZooTests.runVerifyHangZooTests"
       (fun () => VerifyHangZooTests.runVerifyHangZooTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)

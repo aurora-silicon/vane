@@ -212,7 +212,7 @@ func TestTileManifestValidation(t *testing.T) {
 		"verification": "semantic",
 		"input": {"name": "x", "c": 3, "h": 16, "w": 16},
 		"output": {"name": "y", "c": 3, "h": 16, "w": 16},
-		"border_mode": "edge",
+		"border_mode": "zero",
 		"programs": [{"name": "tile", "hwx": "tile.hwx", "in_h": 10, "in_w": 10, "out_h": 10, "out_w": 10}],
 		"tiles": [
 			{"name": "tl", "program": "tile", "in_y0": -1, "in_x0": -1, "crop_y": 1, "crop_x": 1, "out_y0": 0, "out_x0": 0, "out_h": 8, "out_w": 8},
@@ -241,97 +241,122 @@ func TestTileManifestValidation(t *testing.T) {
 		},
 		{
 			name:    "bad_version_2",
-			raw:     `{"version":2,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "version",
 		},
 		{
+			name:    "omitted_verification",
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "empty_verification",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "invalid_verification_post_ptq",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic_post_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "invalid_verification_unknown",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"unverified","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
 			name:    "unknown_field",
-			raw:     `{"version":2,"kind":"spatial_tile","mystery":42,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","mystery":42,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "unknown field",
 		},
 		{
 			name:    "trailing_json",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]} {}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]} {}`,
 			wantSub: "trailing",
 		},
 		{
 			name:    "bad_input_dim",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":0,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":0,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "dimensions must be >= 1",
 		},
 		{
 			name:    "bad_output_row_stride_unaligned",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4,"row_stride":48},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4,"row_stride":48},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "64-byte aligned",
 		},
 		{
 			name:    "bad_input_row_stride_too_small",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":40,"row_stride":64},"output":{"c":1,"h":4,"w":40},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":40,"out_h":4,"out_w":40}],"tiles":[{"program":"p","out_h":4,"out_w":40}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":40,"row_stride":64},"output":{"c":1,"h":4,"w":40},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":40,"out_h":4,"out_w":40}],"tiles":[{"program":"p","out_h":4,"out_w":40}]}`,
 			wantSub: "row_stride 64 < w*2 (80)",
 		},
 		{
 			name:    "bad_border_mode",
-			raw:     `{"version":2,"kind":"spatial_tile","border_mode":"reflect","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","border_mode":"reflect","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "invalid border_mode",
 		},
 		{
+			name:    "edge_border_mode_unverified",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","border_mode":"edge","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: `border_mode "edge" is unverified`,
+		},
+		{
 			name:    "empty_programs",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "at least 1 program",
 		},
 		{
 			name:    "empty_tiles",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[]}`,
 			wantSub: "at least 1 tile",
 		},
 		{
 			name:    "missing_program_name",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"","out_h":4,"out_w":4}]}`,
 			wantSub: "missing program name",
 		},
 		{
 			name:    "duplicate_program_name",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4},{"name":"p","hwx":"b.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4},{"name":"p","hwx":"b.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "duplicate program name",
 		},
 		{
 			name:    "missing_program_hwx",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "missing hwx path",
 		},
 		{
 			name:    "unknown_program_ref",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"ghost","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"ghost","out_h":4,"out_w":4}]}`,
 			wantSub: "unknown program",
 		},
 		{
 			name:    "crop_oob_y",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "exceeds program \"p\" out_h=4",
 		},
 		{
 			name:    "crop_oob_x",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":0,"crop_x":2,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":0,"crop_x":2,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "exceeds program \"p\" out_w=4",
 		},
 		{
 			name:    "negative_crop",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":-1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":-1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "must be non-negative",
 		},
 		{
 			name:    "out_oob",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_y0":1,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_y0":1,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "exceeds output.h=4",
 		},
 		{
 			name:    "output_gap",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":8,"out_h":4,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":4,"out_w":8},{"program":"p","out_y0":5,"out_x0":0,"out_h":3,"out_w":8}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":8,"out_h":4,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":4,"out_w":8},{"program":"p","out_y0":5,"out_x0":0,"out_h":3,"out_w":8}]}`,
 			wantSub: "gap detected",
 		},
 		{
 			name:    "output_overlap",
-			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":5,"in_w":8,"out_h":5,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":5,"out_w":8},{"program":"p","out_y0":3,"out_x0":0,"out_h":5,"out_w":8}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":5,"in_w":8,"out_h":5,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":5,"out_w":8},{"program":"p","out_y0":3,"out_x0":0,"out_h":5,"out_w":8}]}`,
 			wantSub: "overlap",
 		},
 	}
@@ -352,9 +377,10 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "w_times_2_overflow",
 			m: &TileManifest{
-				Version: TileManifestVersion,
-				Input:   TileTensorSpec{C: 1, H: 1, W: math.MaxInt/2 + 1},
-				Output:  TileTensorSpec{C: 1, H: 1, W: 1},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 1, W: math.MaxInt/2 + 1},
+				Output:       TileTensorSpec{C: 1, H: 1, W: 1},
 				Programs: []TileProgramSpec{
 					{Name: "p", HWX: "a.hwx", InH: 1, InW: 1, OutH: 1, OutW: 1},
 				},
@@ -364,9 +390,10 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "plane_stride_overflow",
 			m: &TileManifest{
-				Version: TileManifestVersion,
-				Input:   TileTensorSpec{C: 1, H: math.MaxInt/64 + 1, W: 1},
-				Output:  TileTensorSpec{C: 1, H: 1, W: 1},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: math.MaxInt/64 + 1, W: 1},
+				Output:       TileTensorSpec{C: 1, H: 1, W: 1},
 				Programs: []TileProgramSpec{
 					{Name: "p", HWX: "a.hwx", InH: 1, InW: 1, OutH: 1, OutW: 1},
 				},
@@ -376,9 +403,10 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "surface_bytes_overflow",
 			m: &TileManifest{
-				Version: TileManifestVersion,
-				Input:   TileTensorSpec{C: math.MaxInt/64 + 1, H: 1, W: 1},
-				Output:  TileTensorSpec{C: 1, H: 1, W: 1},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: math.MaxInt/64 + 1, H: 1, W: 1},
+				Output:       TileTensorSpec{C: 1, H: 1, W: 1},
 				Programs: []TileProgramSpec{
 					{Name: "p", HWX: "a.hwx", InH: 1, InW: 1, OutH: 1, OutW: 1},
 				},
@@ -388,9 +416,10 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "in_y0_plus_in_h_overflow",
 			m: &TileManifest{
-				Version: TileManifestVersion,
-				Input:   TileTensorSpec{C: 1, H: 4, W: 4},
-				Output:  TileTensorSpec{C: 1, H: 4, W: 4},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 4, W: 4},
+				Output:       TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{
 					{Name: "p", HWX: "a.hwx", InH: 4, InW: 4, OutH: 4, OutW: 4},
 				},
@@ -400,9 +429,10 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "in_x0_plus_in_w_overflow",
 			m: &TileManifest{
-				Version: TileManifestVersion,
-				Input:   TileTensorSpec{C: 1, H: 4, W: 4},
-				Output:  TileTensorSpec{C: 1, H: 4, W: 4},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 4, W: 4},
+				Output:       TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{
 					{Name: "p", HWX: "a.hwx", InH: 4, InW: 4, OutH: 4, OutW: 4},
 				},
@@ -729,7 +759,7 @@ func TestExecuteTiledSharedSingleProgram2x2CopyAndInPlace(t *testing.T) {
 	})
 	writeStageFile(t, dir, "tile.hwx", hwxBytes)
 
-	for _, borderMode := range []string{TileBorderZero, TileBorderEdge} {
+	for _, borderMode := range []string{TileBorderZero} {
 		t.Run("border_"+borderMode, func(t *testing.T) {
 			manifestJSON := fmt.Sprintf(`{
 				"version": 2,
@@ -877,9 +907,10 @@ func TestExecuteTiledMultiProgramAltInputExpectedAndRepeatability(t *testing.T) 
 	}))
 
 	manifest := &TileManifest{
-		Version: TileManifestVersion,
-		Input:   TileTensorSpec{Name: "x", C: 1, H: 4, W: 12},
-		Output:  TileTensorSpec{Name: "y", C: 1, H: 4, W: 12},
+		Version:      TileManifestVersion,
+		Verification: ChainVerificationSemantic,
+		Input:        TileTensorSpec{Name: "x", C: 1, H: 4, W: 12},
+		Output:       TileTensorSpec{Name: "y", C: 1, H: 4, W: 12},
 		Programs: []TileProgramSpec{
 			{Name: "left_edge", HWX: "left.hwx", InH: 4, InW: 6, OutH: 4, OutW: 6},
 			{Name: "right_body", HWX: "right.hwx", InH: 4, InW: 8, OutH: 4, OutW: 8},
@@ -1033,9 +1064,10 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 	}))
 
 	twoProgManifest := &TileManifest{
-		Version: TileManifestVersion,
-		Input:   TileTensorSpec{C: 1, H: 4, W: 8},
-		Output:  TileTensorSpec{C: 1, H: 4, W: 8},
+		Version:      TileManifestVersion,
+		Verification: ChainVerificationSemantic,
+		Input:        TileTensorSpec{C: 1, H: 4, W: 8},
+		Output:       TileTensorSpec{C: 1, H: 4, W: 8},
 		Programs: []TileProgramSpec{
 			{Name: "p0", HWX: h17Valid, InH: 4, InW: 4, OutH: 4, OutW: 4},
 			{Name: "p1", HWX: h17Valid, InH: 4, InW: 4, OutH: 4, OutW: 4},
@@ -1111,9 +1143,10 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 		{
 			name: "mixed_chips",
 			m: &TileManifest{
-				Version: TileManifestVersion,
-				Input:   TileTensorSpec{C: 1, H: 4, W: 8},
-				Output:  TileTensorSpec{C: 1, H: 4, W: 8},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 4, W: 8},
+				Output:       TileTensorSpec{C: 1, H: 4, W: 8},
 				Programs: []TileProgramSpec{
 					{Name: "p0", HWX: h17Valid, InH: 4, InW: 4, OutH: 4, OutW: 4},
 					{Name: "p1", HWX: h16Valid, InH: 4, InW: 4, OutH: 4, OutW: 4},
@@ -1128,33 +1161,36 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 		{
 			name: "wrong_surface_count",
 			m: &TileManifest{
-				Version:  TileManifestVersion,
-				Input:    TileTensorSpec{C: 1, H: 4, W: 4},
-				Output:   TileTensorSpec{C: 1, H: 4, W: 4},
-				Programs: []TileProgramSpec{{Name: "p0", HWX: h17TwoIn, InH: 4, InW: 4, OutH: 4, OutW: 4}},
-				Tiles:    []TileSpec{{Program: "p0", OutH: 4, OutW: 4}},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 4, W: 4},
+				Output:       TileTensorSpec{C: 1, H: 4, W: 4},
+				Programs:     []TileProgramSpec{{Name: "p0", HWX: h17TwoIn, InH: 4, InW: 4, OutH: 4, OutW: 4}},
+				Tiles:        []TileSpec{{Program: "p0", OutH: 4, OutW: 4}},
 			},
 			wantSub: "exactly 1 input surface and 1 output surface",
 		},
 		{
 			name: "input_surface_size_mismatch",
 			m: &TileManifest{
-				Version:  TileManifestVersion,
-				Input:    TileTensorSpec{C: 1, H: 4, W: 4},
-				Output:   TileTensorSpec{C: 1, H: 4, W: 4},
-				Programs: []TileProgramSpec{{Name: "p0", HWX: h17BadInSz, InH: 4, InW: 4, OutH: 4, OutW: 4}},
-				Tiles:    []TileSpec{{Program: "p0", OutH: 4, OutW: 4}},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 4, W: 4},
+				Output:       TileTensorSpec{C: 1, H: 4, W: 4},
+				Programs:     []TileProgramSpec{{Name: "p0", HWX: h17BadInSz, InH: 4, InW: 4, OutH: 4, OutW: 4}},
+				Tiles:        []TileSpec{{Program: "p0", OutH: 4, OutW: 4}},
 			},
 			wantSub: "input surface size",
 		},
 		{
 			name: "output_surface_size_mismatch",
 			m: &TileManifest{
-				Version:  TileManifestVersion,
-				Input:    TileTensorSpec{C: 1, H: 4, W: 4},
-				Output:   TileTensorSpec{C: 1, H: 4, W: 4},
-				Programs: []TileProgramSpec{{Name: "p0", HWX: h17BadOutSz, InH: 4, InW: 4, OutH: 4, OutW: 4}},
-				Tiles:    []TileSpec{{Program: "p0", OutH: 4, OutW: 4}},
+				Version:      TileManifestVersion,
+				Verification: ChainVerificationSemantic,
+				Input:        TileTensorSpec{C: 1, H: 4, W: 4},
+				Output:       TileTensorSpec{C: 1, H: 4, W: 4},
+				Programs:     []TileProgramSpec{{Name: "p0", HWX: h17BadOutSz, InH: 4, InW: 4, OutH: 4, OutW: 4}},
+				Tiles:        []TileSpec{{Program: "p0", OutH: 4, OutW: 4}},
 			},
 			wantSub: "output surface size",
 		},
@@ -1345,10 +1381,11 @@ func TestExecuteTiledLargeMultiChannelWarmupAltAndNoAliasing(t *testing.T) {
 	}))
 
 	manifest := &TileManifest{
-		Version:    TileManifestVersion,
-		Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
-		Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
-		BorderMode: TileBorderEdge,
+		Version:      TileManifestVersion,
+		Verification: ChainVerificationSemantic,
+		Input:        TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+		Output:       TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+		BorderMode:   TileBorderZero,
 		Programs: []TileProgramSpec{
 			{Name: "p", HWX: "tile.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
 		},
@@ -1690,9 +1727,10 @@ func TestExecuteTiledPipelineSingleTileFallback(t *testing.T) {
 	}))
 
 	manifest := &TileManifest{
-		Version: TileManifestVersion,
-		Input:   TileTensorSpec{Name: "x", C: C, H: H, W: W},
-		Output:  TileTensorSpec{Name: "y", C: C, H: H, W: W},
+		Version:      TileManifestVersion,
+		Verification: ChainVerificationSemantic,
+		Input:        TileTensorSpec{Name: "x", C: C, H: H, W: W},
+		Output:       TileTensorSpec{Name: "y", C: C, H: H, W: W},
 		Programs: []TileProgramSpec{
 			{Name: "full", HWX: "single.hwx", InH: H, InW: W, OutH: H, OutW: W},
 		},
@@ -1778,10 +1816,11 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		}))
 
 		manifest := &TileManifest{
-			Version:    TileManifestVersion,
-			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
-			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
-			BorderMode: TileBorderEdge,
+			Version:      TileManifestVersion,
+			Verification: ChainVerificationSemantic,
+			Input:        TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:       TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode:   TileBorderZero,
 			Programs: []TileProgramSpec{
 				{Name: "box3x3", HWX: "tile.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
 			},
@@ -1800,8 +1839,8 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		inB := packTestTensor(t, C, fullH, fullW, 0, func(c, y, x int) uint16 {
 			return fp16.FromFloat64(float64((c+1)*5+y+x*3) * 0.25)
 		})
-		wantA := evalBox3x3Surface(inA, C, fullH, fullW, TileBorderEdge)
-		wantB := evalBox3x3Surface(inB, C, fullH, fullW, TileBorderEdge)
+		wantA := evalBox3x3Surface(inA, C, fullH, fullW, TileBorderZero)
+		wantB := evalBox3x3Surface(inB, C, fullH, fullW, TileBorderZero)
 		wantBSHA := sha256.Sum256(wantB)
 		compute := func(_ int, inBuf []byte, _ int) []byte {
 			return evalBox3x3Surface(inBuf, C, tileH, tileW, TileBorderZero)
@@ -1902,10 +1941,11 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 			}
 		}
 		manifest := &TileManifest{
-			Version:    TileManifestVersion,
-			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
-			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
-			BorderMode: TileBorderZero,
+			Version:      TileManifestVersion,
+			Verification: ChainVerificationSemantic,
+			Input:        TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:       TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode:   TileBorderZero,
 			Programs: []TileProgramSpec{
 				{Name: "box3x3", HWX: "tile3x3.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
 			},
@@ -2000,10 +2040,11 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		}))
 
 		manifest := &TileManifest{
-			Version:    TileManifestVersion,
-			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
-			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
-			BorderMode: TileBorderEdge,
+			Version:      TileManifestVersion,
+			Verification: ChainVerificationSemantic,
+			Input:        TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:       TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode:   TileBorderZero,
 			Programs: []TileProgramSpec{
 				{Name: "corner", HWX: "corner.hwx", InH: 5, InW: 5, OutH: 5, OutW: 5},
 				{Name: "edge_tb", HWX: "edge_tb.hwx", InH: 5, InW: 6, OutH: 5, OutW: 6},
@@ -2134,10 +2175,11 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		}))
 
 		manifest := &TileManifest{
-			Version:    TileManifestVersion,
-			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
-			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
-			BorderMode: TileBorderEdge,
+			Version:      TileManifestVersion,
+			Verification: ChainVerificationSemantic,
+			Input:        TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:       TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode:   TileBorderZero,
 			Programs: []TileProgramSpec{
 				{Name: "p0", HWX: "p0.hwx", InH: 4, InW: 6, OutH: 4, OutW: 6},
 				{Name: "p1", HWX: "p1.hwx", InH: 4, InW: 7, OutH: 4, OutW: 7},
@@ -2251,10 +2293,11 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 			{dir: 2, size: uint64(tileBytes)},
 		}))
 		manifest := &TileManifest{
-			Version:    TileManifestVersion,
-			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
-			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
-			BorderMode: TileBorderEdge,
+			Version:      TileManifestVersion,
+			Verification: ChainVerificationSemantic,
+			Input:        TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
+			Output:       TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
+			BorderMode:   TileBorderZero,
 			Programs: []TileProgramSpec{
 				{Name: "p", HWX: "big.hwx", InH: tileH, InW: tileW, OutH: tileH, OutW: tileW},
 			},
@@ -2350,9 +2393,10 @@ func TestExecuteTiledPipelineErrorInjectionAndCleanup(t *testing.T) {
 	// 1 shared program, 3 tiles -> allocates 2 double-buffered slots and exercises
 	// pre-loop extract, bg stitch + bg extract, exec, and post-loop stitch.
 	manifest := &TileManifest{
-		Version: TileManifestVersion,
-		Input:   TileTensorSpec{C: C, H: fullH, W: fullW},
-		Output:  TileTensorSpec{C: C, H: fullH, W: fullW},
+		Version:      TileManifestVersion,
+		Verification: ChainVerificationSemantic,
+		Input:        TileTensorSpec{C: C, H: fullH, W: fullW},
+		Output:       TileTensorSpec{C: C, H: fullH, W: fullW},
 		Programs: []TileProgramSpec{
 			{Name: "p0", HWX: hwxPath, InH: 4, InW: 4, OutH: 4, OutW: 4},
 		},
@@ -2638,4 +2682,119 @@ func TestExecuteTiledPipelineErrorInjectionAndCleanup(t *testing.T) {
 		}
 		assertClean(t, trAlt)
 	})
+}
+
+func TestExecuteTiledHardeningRejectsUnverifiedEdgeAndBadFP16Inputs(t *testing.T) {
+	dir := t.TempDir()
+	const C, fullH, fullW = 1, 4, 4
+	_, _, surfBytes, _ := checkedSurfaceLayout(C, fullH, fullW, 0)
+	hwxPath := writeStageFile(t, dir, "tile.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(surfBytes)},
+		{dir: 2, size: uint64(surfBytes)},
+	}))
+
+	mkManifest := func(verif, border string, reqNonNaN, reqNeNorm bool) *TileManifest {
+		return &TileManifest{
+			Version:              TileManifestVersion,
+			Verification:         verif,
+			BorderMode:           border,
+			RequiresNonNaNInputs: reqNonNaN,
+			RequiresNeNormInputs: reqNeNorm,
+			Input:                TileTensorSpec{C: C, H: fullH, W: fullW},
+			Output:               TileTensorSpec{C: C, H: fullH, W: fullW},
+			Programs: []TileProgramSpec{
+				{Name: "p0", HWX: hwxPath, InH: fullH, InW: fullW, OutH: fullH, OutW: fullW},
+			},
+			Tiles: []TileSpec{
+				{Name: "t0", Program: "p0", InY0: 0, InX0: 0, OutY0: 0, OutX0: 0, OutH: fullH, OutW: fullW},
+			},
+		}
+	}
+
+	cleanIn := packTestTensor(t, C, fullH, fullW, 0, func(_, y, x int) uint16 {
+		return fp16.FromFloat64(float64(y*4 + x + 1))
+	})
+	nanIn := append([]byte(nil), cleanIn...)
+	binary.LittleEndian.PutUint16(nanIn[0:], 0x7e00) // quiet NaN
+	negZeroIn := append([]byte(nil), cleanIn...)
+	binary.LittleEndian.PutUint16(negZeroIn[2:], 0x8000) // -0.0
+
+	cases := []struct {
+		name     string
+		manifest *TileManifest
+		input    []byte
+		altInput []byte
+		wantSub  string
+	}{
+		{
+			name:     "empty_verification",
+			manifest: mkManifest("", TileBorderZero, false, false),
+			input:    cleanIn,
+			wantSub:  "invalid verification",
+		},
+		{
+			name:     "invalid_verification",
+			manifest: mkManifest("semantic_post_ptq", TileBorderZero, false, false),
+			input:    cleanIn,
+			wantSub:  "invalid verification",
+		},
+		{
+			name:     "edge_border_mode_rejected",
+			manifest: mkManifest(ChainVerificationSemantic, TileBorderEdge, false, false),
+			input:    cleanIn,
+			wantSub:  `border_mode "edge" is unverified`,
+		},
+		{
+			name:     "non_nan_rejects_nan_primary",
+			manifest: mkManifest(ChainVerificationSemantic, TileBorderZero, true, false),
+			input:    nanIn,
+			wantSub:  "FP16 NaN",
+		},
+		{
+			name:     "non_nan_rejects_nan_alt",
+			manifest: mkManifest(ChainVerificationSemantic, TileBorderZero, true, false),
+			input:    cleanIn,
+			altInput: nanIn,
+			wantSub:  "tile alt-input[0] contains FP16 NaN",
+		},
+		{
+			name:     "ne_norm_rejects_neg_zero_primary",
+			manifest: mkManifest(ChainVerificationSemantic, TileBorderZero, false, true),
+			input:    negZeroIn,
+			wantSub:  "FP16 -0.0",
+		},
+		{
+			name:     "ne_norm_rejects_nan_primary",
+			manifest: mkManifest(ChainVerificationSemantic, TileBorderZero, false, true),
+			input:    nanIn,
+			wantSub:  "FP16 NaN",
+		},
+		{
+			name:     "ne_norm_rejects_neg_zero_alt",
+			manifest: mkManifest(ChainVerificationSemantic, TileBorderZero, false, true),
+			input:    cleanIn,
+			altInput: negZeroIn,
+			wantSub:  "tile alt-input[0] contains FP16 -0.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newTiledMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, nil)
+			opts := TiledExecOptions{Runs: 1}
+			if tc.altInput != nil {
+				opts.Runs = 2
+				opts.AltInput = tc.altInput
+			}
+			_, _, err := ExecuteTiled(tr, tc.manifest, tc.input, opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("ExecuteTiled(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if tr.openCount != 0 || tr.loadCount != 0 {
+				t.Fatalf("ExecuteTiled(%s) must reject before device open/load (opens=%d loads=%d)", tc.name, tr.openCount, tr.loadCount)
+			}
+		})
+	}
 }

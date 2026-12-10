@@ -120,7 +120,7 @@ func buildTestTiledFixture(t *testing.T) (manifestPath, inPath, altInPath, expPa
 		"verification": "semantic",
 		"input":  {"name": "x", "c": %d, "h": %d, "w": %d},
 		"output": {"name": "y", "c": %d, "h": %d, "w": %d},
-		"border_mode": "edge",
+		"border_mode": "zero",
 		"programs": [
 			{"name": "tile_prog", "hwx": "prog/tile.hwx", "in_h": %d, "in_w": %d, "out_h": %d, "out_w": %d}
 		],
@@ -214,7 +214,7 @@ func TestRunTiledCLIHappyPathCopyInPlaceExpectedAndJSON(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 		t.Fatalf("parse run-tiled JSON: %v\nstdout=%s", err, stdout.String())
 	}
-	if rep.Mode != "copy" || rep.BorderMode != "edge" || rep.ABIVersion != ane.ABIV3 || rep.ChipFamily != ane.ChipH17 ||
+	if rep.Mode != "copy" || rep.BorderMode != "zero" || rep.ABIVersion != ane.ABIV3 || rep.ChipFamily != ane.ChipH17 ||
 		rep.ProgramCount != 1 || rep.TileCount != 4 || rep.Warmup != 1 || rep.Runs != 4 || !rep.Repeatable {
 		t.Fatalf("unexpected TiledReport header: %+v", rep)
 	}
@@ -265,7 +265,7 @@ func TestRunTiledCLIHappyPathCopyInPlaceExpectedAndJSON(t *testing.T) {
 	}
 	text := stdout.String()
 	for _, sub := range []string{
-		"mode=in-place", "border=edge", "programs=1", "tiles=4", "warmup=1",
+		"mode=in-place", "border=zero", "programs=1", "tiles=4", "warmup=1",
 		"tile[0] (tl)", "tile[1] (tr)", "tile[2] (bl)", "tile[3] (br)",
 		"reference: passed=true",
 	} {
@@ -499,7 +499,7 @@ func TestRunTiledCLIPipelineCopyInPlaceJSONAndHelp(t *testing.T) {
 	}
 	text := stdout.String()
 	for _, sub := range []string{
-		"mode=in-place", "border=edge", "programs=1", "tiles=4", "pipeline=true", "warmup=1",
+		"mode=in-place", "border=zero", "programs=1", "tiles=4", "pipeline=true", "warmup=1",
 		"tile[0] (tl)", "tile[1] (tr)", "tile[2] (bl)", "tile[3] (br)",
 		"reference: passed=true",
 	} {
@@ -541,5 +541,47 @@ func TestRunTiledRejectsLegacyV1Unconditionally(t *testing.T) {
 	}
 	if tr.loadCount != 0 {
 		t.Fatalf("legacy v1 rejection must occur before H16_LOAD, got loads=%d", tr.loadCount)
+	}
+
+	// Also verify unverified border_mode="edge" and missing/invalid verification are rejected before H16_LOAD.
+	rejectCases := []struct {
+		name    string
+		json    string
+		wantSub string
+	}{
+		{
+			name:    "edge_border_mode",
+			json:    `{"version":2,"kind":"spatial_tile","verification":"semantic","border_mode":"edge","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"tile.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: `border_mode "edge" is unverified`,
+		},
+		{
+			name:    "missing_verification",
+			json:    `{"version":2,"kind":"spatial_tile","border_mode":"zero","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"tile.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "invalid_verification",
+			json:    `{"version":2,"kind":"spatial_tile","verification":"semantic_post_ptq","border_mode":"zero","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"tile.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.json), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			trCase := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+			}, makeTiledScaleBiasFn())
+			var out, errBuf bytes.Buffer
+			got := runCLI([]string{"run-tiled", "--manifest", p}, trCase, &out, &errBuf)
+			if got == 0 || !strings.Contains(errBuf.String(), tc.wantSub) {
+				t.Fatalf("run-tiled(%s) rc=%d stderr=%q, want non-zero with %q", tc.name, got, errBuf.String(), tc.wantSub)
+			}
+			if trCase.loadCount != 0 {
+				t.Fatalf("run-tiled(%s) loaded program before rejecting manifest (loads=%d)", tc.name, trCase.loadCount)
+			}
+		})
 	}
 }

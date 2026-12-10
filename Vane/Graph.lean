@@ -29,11 +29,11 @@ open Vane.Backend.SyncAndEmit
 -- so all existing callers using `Vane.Graph.EdgePlacementMode.*` / `StripMode.*` remain source-compatible.
 export Vane.Ane (EdgePlacementMode StripMode)
 namespace EdgePlacementMode
-export Vane.Ane.EdgePlacementMode (auto l2 dram name parse?)
+export Vane.Ane.EdgePlacementMode (auto l2 dram name)
 end EdgePlacementMode
 
 namespace StripMode
-export Vane.Ane.StripMode (off auto fixed parse?)
+export Vane.Ane.StripMode (off auto fixed)
 end StripMode
 
 -- ============================================================================
@@ -96,11 +96,6 @@ inductive TensorLocation where
   | l2 (base : Nat) (bytes : Nat)
   | dram (offset : Nat) (bytes : Nat)
   deriving Repr, BEq, Inhabited
-
-def TensorLocation.placementName : TensorLocation → String
-  | .surface _ _ => "surface"
-  | .l2 _ _ => "l2"
-  | .dram _ _ => "dram"
 
 /-- Compilation metadata for one lowered node in a compiled multi-task graph. -/
 structure CompiledGraphNode where

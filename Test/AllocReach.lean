@@ -18,9 +18,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -211,7 +208,8 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
       let _ ← verifyCompiledGraph (← Vane.Graph.compileGraph (mkRes none none .dram)) 3
       let gHyb ← Vane.Graph.compileGraph (mkRes (some .l2) (some .dram) .auto)
       let _ ← verifyCompiledGraph gHyb 3
-      if gHyb.nodes[0]!.outLocation.placementName != "l2" || gHyb.nodes[1]!.outLocation.placementName != "dram" then
+      if !(match gHyb.nodes[0]!.outLocation with | .l2 _ _ => true | _ => false) ||
+         !(match gHyb.nodes[1]!.outLocation with | .dram _ _ => true | _ => false) then
         throw "hybrid residual placement mismatch"
 
       -- Residual where skip is an intermediate node (c0 -> c1 -> add(c1, c0))
@@ -266,7 +264,8 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     let _ ← verifyCompiledGraph gSpill 3
     if gSpill.scratchBytes == 0 then
       throw "expected auto-spill to allocate DRAM scratch > 0"
-    let spilledCount := (gSpill.nodes.filter fun nd => nd.outLocation.placementName == "dram").size
+    let spilledCount := (gSpill.nodes.filter fun nd =>
+      match nd.outLocation with | .dram _ _ => true | _ => false).size
     if spilledCount == 0 then
       throw "expected at least one spilled DRAM intermediate"
     pure ()

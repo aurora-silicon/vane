@@ -22,9 +22,6 @@ open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 
@@ -360,70 +357,6 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
       pure ()
   runChecks parallel checks
 
-/-- Group 5: Real ONNX end-to-end `--strict-verified` models (RMSNorm with learned `[W]` scale,
-    causal-masked SDPA `Q @ K^T / sqrt(d) + mask -> Softmax -> @ V`, and RoPE `x * cos + y * sin`). -/
-private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
-  let mut checks : Array (Unit → Except String Unit) := #[]
-  let tagErr {α : Type} (tag : String) (e : Except String α) : Except String α :=
-    match e with | .ok v => .ok v | .error msg => .error s!"[{tag}] {msg}"
-
-  for tgt in #[Target.h16, Target.h17] do
-    -- 5a. Transformer RMSNorm with learned scale `[W]` (W = 8)
-    checks := checks.push fun () => do
-      let gamma : Array Float := #[1.0, 0.75, 1.25, 0.5, 1.5, 0.875, 1.125, 0.625]
-      let gRms := pbGraph "onnx_rmsnorm_w"
-        #[pbVI "x" #[1, 1, 4, 8]]
-        #[pbVI "y" #[1, 1, 4, 8]]
-        #[pbF32Tensor "eps" #[] #[0.001],
-          pbF32Tensor "gamma" #[8] gamma]
-        #[pbNode "Mul" "sq" #["x", "x"] #["x2"],
-          pbNode "ReduceMean" "rm" #["x2"] #["mean"] #[pbAttrInts "axes" #[3], pbAttrInt "keepdims" 1],
-          pbNode "Add" "add_eps" #["mean", "eps"] #["var"],
-          pbNode "Sqrt" "sqt" #["var"] #["std"],
-          pbNode "Div" "norm" #["x", "std"] #["xn"],
-          pbNode "Mul" "scale" #["xn", "gamma"] #["y"]]
-      let m ← parseVerifiedOnnx (pbWrapModel 17 gRms)
-      let co ← tagErr s!"{tgt.name}/onnx-rmsnorm" (compileOnnx m { target := tgt })
-      verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-rmsnorm" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3301
-
-    -- 5b. Transformer causal-masked SDPA: `Q @ K^T / sqrt(d) + causal_mask -> Softmax -> @ V`
-    checks := checks.push fun () => do
-      let maskVals : Array Float := Array.ofFn (n := 16) fun idx =>
-        let r := idx.val / 4
-        let c := idx.val % 4
-        if c > r then -10000.0 else 0.0
-      let gSdpa := pbGraph "onnx_causal_sdpa"
-        #[pbVI "q" #[1, 2, 4, 4], pbVI "k" #[1, 2, 4, 4], pbVI "v" #[1, 2, 4, 4]]
-        #[pbVI "y" #[1, 2, 4, 4]]
-        #[pbF32Tensor "scale" #[] #[2.0],
-          pbF32Tensor "mask" #[1, 1, 4, 4] maskVals]
-        #[pbNode "Transpose" "tr_k" #["k"] #["kt"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
-          pbNode "MatMul" "qk" #["q", "kt"] #["scores"],
-          pbNode "Div" "sc" #["scores", "scale"] #["scaled"],
-          pbNode "Add" "msk" #["scaled", "mask"] #["masked"],
-          pbNode "Softmax" "sm" #["masked"] #["attn"] #[pbAttrInt "axis" (-1)],
-          pbNode "MatMul" "av" #["attn", "v"] #["y"]]
-      let m ← parseVerifiedOnnx (pbWrapModel 17 gSdpa)
-      let co ← tagErr s!"{tgt.name}/onnx-causal-sdpa" (compileOnnx m { target := tgt })
-      verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-causal-sdpa" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3302
-
-    -- 5c. RoPE-style `x * cos + y * sin` with cached constant tensors
-    checks := checks.push fun () => do
-      let cosVals : Array Float := Array.ofFn (n := 32) fun i => Float.cos (Float.ofNat i.val * 0.2)
-      let sinVals : Array Float := Array.ofFn (n := 32) fun i => Float.sin (Float.ofNat i.val * 0.2)
-      let gRope := pbGraph "onnx_rope"
-        #[pbVI "x" #[1, 2, 4, 4], pbVI "y" #[1, 2, 4, 4]]
-        #[pbVI "out" #[1, 2, 4, 4]]
-        #[pbF32Tensor "cos" #[1, 2, 4, 4] cosVals,
-          pbF32Tensor "sin" #[1, 2, 4, 4] sinVals]
-        #[pbNode "Mul" "m0" #["x", "cos"] #["xc"],
-          pbNode "Mul" "m1" #["y", "sin"] #["ys"],
-          pbNode "Add" "a0" #["xc", "ys"] #["out"]]
-      let m ← parseVerifiedOnnx (pbWrapModel 17 gRope)
-      let co ← tagErr s!"{tgt.name}/onnx-rope" (compileOnnx m { target := tgt })
-      verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-rope" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3303
-  runChecks parallel checks
-
 /-- Group 6: Negative fail-closed tests, tampered HWX rejection,
     and dedicated negative tests for every new `constAnchor` validator rejection rule. -/
 private def checkConstBinaryNegative : Except String Unit := do
@@ -581,8 +514,6 @@ public def constBinaryStrictTasks (parallel : Bool) : Array (Unit → TestResult
     (checkScalarUniformConstBinary parallel),
   fun () => checkOk "v2-strict slice3: materialized 4D constants (per-channel, [W], causal mask f32/-inf, 4D RoPE cached, W=1) bit-exact on H16 & H17"
     (checkMaterializedConstBinary parallel),
-  fun () => checkOk "v2-strict slice3: ONNX --strict-verified RMSNorm([W]), causal-masked SDPA, and RoPE bit-exact on H16 & H17"
-    (checkOnnxSlice3Models parallel),
   fun () => checkOk "v2-strict slice3 negative: pinned fail-closed rejections (Q15 overflow, NaN mat-const, div-by-0, tampered bias, and constAnchor ValidateDag/CoreToAne/H-strip/W-strip rules)"
     checkConstBinaryNegative
 ]

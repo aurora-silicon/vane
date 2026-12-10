@@ -66,6 +66,7 @@ type TileSpec struct {
 // TileManifest describes a 2D spatially tiled ABI v3 HWX execution grid.
 type TileManifest struct {
 	Version              int               `json:"version"`
+	Verification         string            `json:"verification,omitempty"`
 	RequiresNonNaNInputs bool              `json:"requires_non_nan_inputs,omitempty"`
 	RequiresNeNormInputs bool              `json:"requires_ne_norm_inputs,omitempty"`
 	Input                TileTensorSpec    `json:"input"`
@@ -205,14 +206,21 @@ func ValidateTileManifest(m *TileManifest) error {
 	if m.Version != TileManifestVersion {
 		return fmt.Errorf("tile manifest version %d unsupported (expected %d)", m.Version, TileManifestVersion)
 	}
+	if m.Verification != ChainVerificationSemantic {
+		return fmt.Errorf("tile manifest invalid verification %q (expected %q)", m.Verification, ChainVerificationSemantic)
+	}
 	if _, _, _, err := checkedSurfaceLayout(m.Input.C, m.Input.H, m.Input.W, m.Input.RowStride); err != nil {
 		return fmt.Errorf("tile manifest input: %w", err)
 	}
 	if _, _, _, err := checkedSurfaceLayout(m.Output.C, m.Output.H, m.Output.W, m.Output.RowStride); err != nil {
 		return fmt.Errorf("tile manifest output: %w", err)
 	}
-	if _, err := normalizeBorderMode(m.BorderMode); err != nil {
+	bm, err := normalizeBorderMode(m.BorderMode)
+	if err != nil {
 		return fmt.Errorf("tile manifest: %w", err)
+	}
+	if bm != TileBorderZero {
+		return fmt.Errorf("tile manifest: border_mode %q is unverified on verified spatial tiles (only %q is supported)", bm, TileBorderZero)
 	}
 	if len(m.Programs) == 0 {
 		return errors.New("tile manifest must declare at least 1 program")
@@ -700,6 +708,10 @@ func ExecuteTiled(
 		resolvedInput = input
 	}
 
+	if err := ValidateFP16Inputs([][]byte{resolvedInput}, manifest.RequiresNonNaNInputs, manifest.RequiresNeNormInputs, "tile input"); err != nil {
+		return nil, TiledReport{}, err
+	}
+
 	var resolvedAltInput []byte
 	if opts.AltInput != nil {
 		if runs < 2 {
@@ -709,6 +721,9 @@ func ExecuteTiled(
 			return nil, TiledReport{}, fmt.Errorf("alt-input size mismatch: got %d, expected %d", len(opts.AltInput), fullInBytes)
 		}
 		resolvedAltInput = opts.AltInput
+		if err := ValidateFP16Inputs([][]byte{resolvedAltInput}, manifest.RequiresNonNaNInputs, manifest.RequiresNeNormInputs, "tile alt-input"); err != nil {
+			return nil, TiledReport{}, err
+		}
 	}
 
 	// Phase 1: Host-side HWX loading and chip consistency validation before opening any fd.

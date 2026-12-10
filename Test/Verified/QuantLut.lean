@@ -17,8 +17,6 @@ open Vane.Quant
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 
@@ -156,38 +154,6 @@ private def mkUnfusedQuantConvActGraph (tgt : Target) (inTy outTy : TensorType)
     inputs := #[(0, "x", inTy)]
     nodes := nodes'
     outputs := #[nextId] }
-
-private def mkLutOnnxF32Tensor (name : String) (dims : Array Int) (vals : Array Float) : OnnxTensor :=
-  { name := name, dims := dims, dataType := onnxFloat, floatData := vals }
-
-private def mkLutOnnxValInfo (name : String) (dims : Array Int) : OnnxValueInfo :=
-  { name := name
-    elemType := onnxFloat
-    hasShape := true
-    dims := dims.map fun d => { hasValue := true, value := d } }
-
-private def mkSingleConvGeluOnnx : OnnxModel :=
-  let w := Array.ofFn (n := 8 * 4 * 1 * 1) fun i =>
-    let k := (i.val * 7 + 3) % 11
-    (Float.ofNat k - 5.0) * 0.0625
-  let b := Array.ofFn (n := 8) fun i => (Float.ofNat (i.val % 5) - 2.0) * 0.125
-  { irVersion := 8
-    producerName := "vane-test"
-    opsetImports := #[{ domain := "", version := 20 }]
-    hasGraph := true
-    graph := {
-      name := "quant_lut_onnx_test"
-      inputs := #[mkLutOnnxValInfo "x" #[1, 4, 4, 4]]
-      outputs := #[mkLutOnnxValInfo "y" #[1, 8, 4, 4]]
-      initializers := #[
-        mkLutOnnxF32Tensor "w" #[8, 4, 1, 1] w,
-        mkLutOnnxF32Tensor "b" #[8] b
-      ]
-      nodes := #[
-        { name := "c0", opType := "Conv", inputs := #["x", "w", "b"], outputs := #["h"] },
-        { name := "g0", opType := "Gelu", inputs := #["h"], outputs := #["y"] }
-      ]
-    } }
 
 private def patchReg (hwx : ByteArray) (info : HwxInfo) (taskIdx : Nat) (regAddr : Nat) (val : UInt32) :
     Except String ByteArray := do
@@ -336,11 +302,10 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
     runChecks parallel checks
   )),
 
-  -- 4. End-to-end fusion (`fuseConvActCore` + `compileOnnx --quantize --strict-verified`):
+  -- 4. End-to-end fusion (`fuseConvActCore`):
   --    int4+gelu, int8+sigmoid, pal4+exp fuse into 1 NE task; int8+exp stays 2 tasks and still passes strict-verified!
-  (fun () => checkOk "v2-strict phase-b e2e fusion: fuseConvActCore + compileOnnx --quantize --strict-verified fuse legal LUTs into 1 task and keep int8+exp as 2 tasks" (do
+  (fun () => checkOk "v2-strict phase-b e2e fusion: fuseConvActCore fuses legal LUTs into 1 task and keeps int8+exp as 2 tasks" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
-    let model ← Vane.Frontend.VerifiedOnnxModel.sealOnnxModel mkSingleConvGeluOnnx
     for tgt in #[Target.h16, Target.h17] do
       -- CoreFuse: int4+gelu -> 1 task
       checks := checks.push fun () => do
@@ -381,14 +346,6 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
         let (_, _, cm) ← checkStrictMultiE2E s!"{tgt.name}/no-fuse-int8-exp" gFused 407 (checkConc := true)
         if cm.verifySummary.total != 2 || cm.verifySummary.neConv != 1 || cm.verifySummary.neAct != 1 then
           throw s!"{tgt.name}/no-fuse-int8-exp: expected 2 tasks (1 neConv + 1 neAct), got {repr cm.verifySummary}"
-      -- compileOnnx --quantize int8/int4/pal4 --strict-verified on Conv -> Gelu => 1 NE task!
-      for fmt in #[QuantFormat.int8, .int4, .pal 4] do
-        checks := checks.push fun () => do
-          let co ← compileOnnx model { target := tgt, quantize := some fmt }
-          let info ← validateHwx co.compiled.hwx
-          let summary ← verifyHwxTasksSummary co.compiled.hwx info (requireKnownTask := true)
-          if summary.total != 1 || summary.neConv != 1 || summary.neAct != 0 then
-            throw s!"{tgt.name}/onnx-quant-{fmt.name}-gelu: expected 1 fused neConv task, got {repr summary}"
     runChecks parallel checks
   )),
 

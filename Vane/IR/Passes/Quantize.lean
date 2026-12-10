@@ -262,15 +262,6 @@ def quantizeWeightsPalette (bits : Nat) (vals : Array Float) (cout inner : Nat) 
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
-/-- Parse the `--quantize` CLI flag (`int8`, `int4`, `pal4`, `pal2`). -/
-def parsePTQFormat? (s : String) : Option QuantFormat :=
-  match s.toLower with
-  | "int8" => some .int8
-  | "int4" => some .int4
-  | "pal4" => some (.pal 4)
-  | "pal2" => some (.pal 2)
-  | _ => none
-
 /-- Dispatch PTQ weight quantization for supported formats (`int8`, `int4`, `pal4`, `pal2`, etc.). -/
 def quantizeWeights (fmt : QuantFormat) (vals : Array Float) (cout inner : Nat) :
     Except String QuantWeightSpec :=

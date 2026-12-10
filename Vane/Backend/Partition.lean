@@ -30,11 +30,6 @@ inductive PartitionMode where
 
 namespace PartitionMode
 
-def name : PartitionMode → String
-  | .off => "off"
-  | .auto => "auto"
-  | .stages n => toString n
-
 def parse? (s : String) : Option PartitionMode :=
   match s.trimAscii.toString.toLower with
   | "off" => some .off

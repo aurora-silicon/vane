@@ -1,61 +1,108 @@
 module
 
 public import Vane.UnifiedChain
-import Vane.Cli.Common
 
 public section
 
 namespace Vane.Cli
 
-open Vane.Sections
-open Vane.Graph
+open Vane.Hwx
+open Vane.Machine
+open Vane.Ane
+open Vane.Backend.SyncAndEmit
 open Vane.Backend.Partition
 open Vane.Backend.SpatialTile
 open Vane.VerifiedHwx
 open Vane.UnifiedChain
 
+private def hexDigitLower (n : Nat) : Char :=
+  let d := n % 16
+  if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
+
+private def escapeJsonString (s : String) : String :=
+  s.foldl (fun acc c =>
+    match c with
+    | '"' => acc ++ "\\\""
+    | '\\' => acc ++ "\\\\"
+    | '\n' => acc ++ "\\n"
+    | '\r' => acc ++ "\\r"
+    | '\t' => acc ++ "\\t"
+    | _ =>
+      let code := c.toNat
+      if code < 0x20 then
+        let hi := hexDigitLower (code / 16)
+        let lo := hexDigitLower (code % 16)
+        ((acc ++ "\\u00").push hi).push lo
+      else
+        acc.push c
+  ) ""
+
+private def renderSurfacesJson (surfaces : Array ValidatedSurface) : String :=
+  let surfaceItems := surfaces.toList.map fun s =>
+    "    {\n" ++
+    s!"      \"short_name\": \"{escapeJsonString s.shortName}\",\n" ++
+    s!"      \"symbol_name\": \"{escapeJsonString s.symbolName}\",\n" ++
+    s!"      \"direction\": \"{s.direction.name}\",\n" ++
+    s!"      \"shape\": [{s.n.toNat}, {s.channels.toNat}, {s.height}, {s.width}],\n" ++
+    s!"      \"strides\": [{s.batchStride.toNat}, {s.planeStride}, {s.rowStride}],\n" ++
+    s!"      \"span\": {s.span},\n" ++
+    s!"      \"section_size\": {s.sect.size},\n" ++
+    s!"      \"alloc_size\": {s.vmSize}\n" ++
+    "    }"
+  String.intercalate ",\n" surfaceItems
+
 private def writeBundleFiles
-    (dir : System.FilePath) (hwx : ByteArray)
-    (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := do
+    (dir : System.FilePath) (hwx : ByteArray) (manifest : String) : IO Unit := do
   IO.FS.createDirAll dir
   IO.FS.writeBinFile (dir / "program.hwx") hwx
-  if let some lutBs := lutBytes? then
-    IO.FS.writeBinFile (dir / "lut.bin") lutBs
   IO.FS.writeFile (dir / "manifest.json") manifest
 
-private def renderGraphManifestJson
-    (compiled : CompiledGraph) (vh : VerifiedHwx)
-    (requiresNeNormInputs : Bool := false)
-    (verLabel : ChainVerificationLabel := .semantic) : String :=
+private def storagePlacementNameAux (bufs : Array BufferStorage) : Nat → Nat → String
+  | 0, _ => "dram"
+  | fuel + 1, bufId =>
+    match bufs[bufId]? with
+    | some (.surface _ _ _ _ _) => "surface"
+    | some (.l2 _ _ _) => "l2"
+    | some (.dramScratch _ _ _) => "dram"
+    | some (.subview parent _ _ _) => storagePlacementNameAux bufs fuel parent
+    | none => "dram"
+
+private def storagePlacementName (mp : MachineProgram) (bufId : Nat) : String :=
+  storagePlacementNameAux mp.buffers (mp.buffers.size + 1) bufId
+
+private def renderStageManifestJson
+    (cm : CompiledMachineProgram) (ane : AneProgram) (vh : VerifiedHwx)
+    (requiresNonNaNInputs requiresNeNormInputs : Bool)
+    (verLabel : ChainVerificationLabel) : String :=
   let info := vh.info
-  let nodeItems := compiled.nodes.toList.map fun nd =>
-    let engStr := match nd.engine with | .ne => "ne" | .pe => "pe"
+  let mp := cm.machine
+  let nodeItems := mp.tasks.toList.map fun mt =>
+    let engStr := match mt.engine with | .ne => "ne" | .pe => "pe"
+    let placeStr := storagePlacementName mp mt.output
     "    {\n" ++
-    s!"      \"id\": \"{escapeJsonStr nd.id}\",\n" ++
-    s!"      \"task_id\": {nd.taskId},\n" ++
+    s!"      \"id\": \"{escapeJsonString mt.name}\",\n" ++
+    s!"      \"task_id\": {mt.id},\n" ++
     s!"      \"engine\": \"{engStr}\",\n" ++
-    s!"      \"op\": \"{escapeJsonStr nd.opKind}\",\n" ++
-    s!"      \"shape\": [1, {nd.outDims.c}, {nd.outDims.h}, {nd.outDims.w}],\n" ++
-    s!"      \"out_placement\": \"{nd.outLocation.placementName}\",\n" ++
-    s!"      \"direct\": {if nd.direct then "true" else "false"},\n" ++
-    s!"      \"l2_use_bytes\": {nd.l2UseBytes}\n" ++
+    s!"      \"op\": \"{escapeJsonString mt.opKind}\",\n" ++
+    s!"      \"shape\": [1, {mt.outShape.c}, {mt.outShape.h}, {mt.outShape.w}],\n" ++
+    s!"      \"out_placement\": \"{placeStr}\",\n" ++
+    s!"      \"direct\": {if mt.tilePlan.direct then "true" else "false"},\n" ++
+    s!"      \"l2_use_bytes\": {mt.tilePlan.l2Peak}\n" ++
     "    }"
-  let outSlotItems : List String := match compiled.machineProgram with
-    | some mp =>
-      mp.outputs.toList.map fun o =>
-        "    {\n" ++
-        s!"      \"name\": \"{escapeJsonStr o.name}\",\n" ++
-        s!"      \"n\": {o.shape.n},\n" ++
-        s!"      \"channels\": {o.shape.c},\n" ++
-        s!"      \"height\": {o.shape.h},\n" ++
-        s!"      \"width\": {o.shape.w},\n" ++
-        s!"      \"row_stride\": {o.rowStride},\n" ++
-        s!"      \"plane_stride\": {o.planeStride},\n" ++
-        s!"      \"batch_stride\": {o.batchStride},\n" ++
-        s!"      \"offset\": {o.byteOffset},\n" ++
-        s!"      \"bytes\": {o.byteSize}\n" ++
-        "    }"
-    | none => []
+  let outSlotItems : List String :=
+    mp.outputs.toList.map fun o =>
+      "    {\n" ++
+      s!"      \"name\": \"{escapeJsonString o.name}\",\n" ++
+      s!"      \"n\": {o.shape.n},\n" ++
+      s!"      \"channels\": {o.shape.c},\n" ++
+      s!"      \"height\": {o.shape.h},\n" ++
+      s!"      \"width\": {o.shape.w},\n" ++
+      s!"      \"row_stride\": {o.rowStride},\n" ++
+      s!"      \"plane_stride\": {o.planeStride},\n" ++
+      s!"      \"batch_stride\": {o.batchStride},\n" ++
+      s!"      \"offset\": {o.byteOffset},\n" ++
+      s!"      \"bytes\": {o.byteSize}\n" ++
+      "    }"
   let outputsField :=
     if outSlotItems.isEmpty then ""
     else
@@ -72,13 +119,13 @@ private def renderGraphManifestJson
   s!"  \"relocation_count\": {info.relocCount},\n" ++
   s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
   s!"  \"has_scratch\": {if info.scratchSection.isSome then "true" else "false"},\n" ++
-  s!"  \"kernel_bytes\": {compiled.kernelBytes},\n" ++
-  s!"  \"scratch_bytes\": {compiled.scratchBytes},\n" ++
-  s!"  \"l2_peak_bytes\": {compiled.l2PeakBytes},\n" ++
-  s!"  \"strip_count\": {compiled.stripCount},\n" ++
-  s!"  \"strip_height\": {compiled.stripHeight},\n" ++
-  s!"  \"strip_axis\": {compiled.stripAxis},\n" ++
-  s!"  \"requires_non_nan_inputs\": {if compiled.requiresNonNaNInputs then "true" else "false"},\n" ++
+  s!"  \"kernel_bytes\": {mp.kernelBytes},\n" ++
+  s!"  \"scratch_bytes\": {mp.scratchBytes},\n" ++
+  s!"  \"l2_peak_bytes\": {mp.l2PeakBytes},\n" ++
+  s!"  \"strip_count\": {mp.stripCount},\n" ++
+  s!"  \"strip_height\": {mp.stripHeight},\n" ++
+  s!"  \"strip_axis\": {ane.stripAxis},\n" ++
+  s!"  \"requires_non_nan_inputs\": {if requiresNonNaNInputs then "true" else "false"},\n" ++
   s!"  \"requires_ne_norm_inputs\": {if requiresNeNormInputs then "true" else "false"},\n" ++
   outputsField ++
   "  \"nodes\": [\n" ++
@@ -95,17 +142,19 @@ private def writeDagChainBundle
     (verLabel : ChainVerificationLabel) : IO (Nat × String) := do
   IO.FS.createDirAll dir
   let isSingleRoot := part.stages.size == 1
+  let reqNonNaN := unifiedChainRequiresNonNaNInputs chain
+  let reqNeNorm := unifiedChainRequiresNeNormInputs chain
   let mut totalHwx : Nat := 0
   let mut taskCounts : Array Nat := Array.mkEmpty part.stages.size
   for hi : i in [:part.stages.size] do
     let st := part.stages[i]'hi.2.1
     let vh := stageHwx[i]'(hSz.symm ▸ hi.2.1)
-    let stCompiled := compiledMachineToGraph st.compiled (some st.aneProgram)
     let stReqNeNorm :=
-      (Vane.Spec.extractMultiDagAne? st.slicedProgram).map (·.needsInputNeNorm) |>.getD true
-    let manifestJson := renderGraphManifestJson stCompiled vh stReqNeNorm verLabel
+      reqNeNorm ||
+      ((Vane.Spec.extractMultiDagAne? st.slicedProgram).map (·.needsInputNeNorm) |>.getD true)
+    let manifestJson := renderStageManifestJson st.compiled st.aneProgram vh reqNonNaN stReqNeNorm verLabel
     let stDir := if isSingleRoot then dir else dir / st.name
-    writeBundleFiles stDir vh.hwx manifestJson none
+    writeBundleFiles stDir vh.hwx manifestJson
     totalHwx := totalHwx + vh.hwx.size
     taskCounts := taskCounts.push vh.info.taskStream.taskCount
   let chainJson := renderUnifiedChainJson chain verLabel
@@ -118,15 +167,15 @@ private def writeSpatialTiledBundle
     (progHwx : Array VerifiedHwx) (hSz : progHwx.size = tiled.programs.size)
     (verLabel : ChainVerificationLabel) : IO (Nat × String) := do
   IO.FS.createDirAll dir
+  let reqNonNaN := unifiedChainRequiresNonNaNInputs chain
   let reqNeNorm := unifiedChainRequiresNeNormInputs chain
   let mut totalHwx : Nat := 0
   let mut taskCounts : Array Nat := Array.mkEmpty tiled.programs.size
   for hi : i in [:tiled.programs.size] do
     let p := tiled.programs[i]'hi.2.1
     let vh := progHwx[i]'(hSz.symm ▸ hi.2.1)
-    let pCompiled := compiledMachineToGraph p.compiled (some p.aneProgram)
-    let manifestJson := renderGraphManifestJson pCompiled vh reqNeNorm verLabel
-    writeBundleFiles (dir / p.name) vh.hwx manifestJson none
+    let manifestJson := renderStageManifestJson p.compiled p.aneProgram vh reqNonNaN reqNeNorm verLabel
+    writeBundleFiles (dir / p.name) vh.hwx manifestJson
     totalHwx := totalHwx + vh.hwx.size
     taskCounts := taskCounts.push vh.info.taskStream.taskCount
   let chainJson := renderUnifiedChainJson chain verLabel
@@ -134,21 +183,9 @@ private def writeSpatialTiledBundle
   let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"
   pure (totalHwx, tasksStr)
 
-/-- Sanctioned disk writer for compiled single-op HWX bundles. Accepts only a semantically
-    verified `VerifiedUnifiedChain` certificate (carrying both formal translation validation
-    and `VerifiedHwx` sealing) and writes `program.hwx`, optional `lut.bin`, and `manifest.json`
-    strictly from `uc.stageHwx[0]`. -/
-def writeVerifiedHwxBundle
-    (dir : System.FilePath) (uc : VerifiedUnifiedChain) (manifest : String)
-    (lutBytes? : Option ByteArray := none) : IO Unit := do
-  let some vh := uc.stageHwx[0]?
-    | throw (IO.userError "writeVerifiedHwxBundle: empty VerifiedUnifiedChain")
-  writeBundleFiles dir vh.hwx manifest lutBytes?
-
-/-- Sanctioned disk writer for semantically verified unified chains (single-HWX 1-stage,
-    multi-stage `--partition` DAG, or 2D `--spatial-tile`). Writes all stage/program HWX files,
-    per-stage `manifest.json`, and unified `chain.json` v2 (`"verification": "semantic"` or
-    `"semantic_post_ptq"`). -/
+/-- Sole sanctioned disk writer for semantically verified unified chains (single-HWX 1-stage,
+    multi-stage `--partition` DAG, or 2D `--spatial-tile`). Writes all stage/program HWX files
+    strictly from `chain.stageHwx`, per-stage `manifest.json`, and unified `chain.json` v2. -/
 def writeVerifiedUnifiedChain
     (dir : System.FilePath) (chain : VerifiedUnifiedChain)
     (verLabel : ChainVerificationLabel := .semantic) : IO (Nat × String) :=

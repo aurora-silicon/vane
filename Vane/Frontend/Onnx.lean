@@ -2,7 +2,6 @@ module
 
 import Vane.Binary
 import Vane.Float16
-import Vane.Frontend.SafeTensors
 
 public section
 
@@ -10,7 +9,6 @@ namespace Vane.Frontend.Onnx
 
 open Vane.Binary
 open Vane.Float16
-open Vane.Frontend.SafeTensors
 
 -- ============================================================================
 -- Protobuf Wire Format Constants & Low-Level Decoder / Encoder
@@ -25,20 +23,26 @@ def wireFixed32 : UInt8 := 5
 def maxProtoDepth : Nat := 32
 
 -- ONNX TensorProto.DataType enum values per onnx.proto3.
-def onnxFloat     : Nat := 1
-def onnxUint8     : Nat := 2
-def onnxInt8      : Nat := 3
-def onnxInt32     : Nat := 6
-def onnxInt64     : Nat := 7
-def onnxBool      : Nat := 9
-def onnxFloat16       : Nat := 10
-def onnxDouble        : Nat := 11
-def onnxBFloat16      : Nat := 16
-def onnxFloat8E4M3FN  : Nat := 17
+def onnxFloat16 : Nat := 10
 
 -- ONNX TensorProto.DataLocation enum values per onnx.proto3.
-def onnxDataDefault  : Nat := 0
-def onnxDataExternal : Nat := 1
+def onnxDataDefault : Nat := 0
+
+-- ONNX AttributeProto.AttributeType enum values for unsupported subgraphs.
+private def onnxAttrTypeGraph  : Nat := 5
+private def onnxAttrTypeGraphs : Nat := 10
+
+private def u32ToInt32 (u : UInt32) : Int :=
+  if u >= ((1 : UInt32) <<< 31) then
+    (u.toNat : Int) - ((1 : Nat) <<< 32 : Int)
+  else
+    (u.toNat : Int)
+
+private def u64ToInt64 (u : UInt64) : Int :=
+  if u >= ((1 : UInt64) <<< 63) then
+    (u.toNat : Int) - ((1 : Nat) <<< 64 : Int)
+  else
+    (u.toNat : Int)
 
 /-- Mutable cursor over a protobuf wire byte buffer. -/
 structure ProtoCursor where
@@ -243,276 +247,6 @@ structure OnnxModel where
   deriving BEq, Inhabited
 
 -- ============================================================================
--- ONNX AST Helpers & Tensor Value Extractors
--- ============================================================================
-
-namespace OnnxModel
-
-def defaultOpsetVersion (m : OnnxModel) : Int :=
-  match m.opsetImports.find? fun op => op.domain == "" || op.domain == "ai.onnx" with
-  | some op => op.version
-  | none => 0
-
-end OnnxModel
-
-namespace OnnxNode
-
-def attr? (nd : OnnxNode) (name : String) : Option OnnxAttribute :=
-  nd.attributes.find? fun a => a.name == name
-
-def attrInt (nd : OnnxNode) (name : String) (defaultVal : Int) : Int :=
-  match nd.attr? name with
-  | some a => a.i
-  | none => defaultVal
-
-def attrFloat (nd : OnnxNode) (name : String) (defaultVal : Float) : Float :=
-  match nd.attr? name with
-  | some a => a.f
-  | none => defaultVal
-
-def attrInts? (nd : OnnxNode) (name : String) : Option (Array Int) :=
-  (nd.attr? name).map fun a => a.ints
-
-def attrFloats? (nd : OnnxNode) (name : String) : Option (Array Float) :=
-  (nd.attr? name).map fun a => a.floats
-
-def attrStringChecked (nd : OnnxNode) (name : String) (defaultVal : String) : Except String String :=
-  match nd.attr? name with
-  | some a =>
-    match String.fromUTF8? a.s with
-    | some s => pure s
-    | none => throw s!"attribute '{name}' contains invalid UTF-8 bytes"
-  | none => pure defaultVal
-
-def attrTensor? (nd : OnnxNode) (name : String) : Option OnnxTensor :=
-  match nd.attr? name with
-  | some a => a.t
-  | none => none
-
-end OnnxNode
-
-namespace OnnxTensor
-
-def dimsToNat (t : OnnxTensor) : Except String (Array Nat) := do
-  let mut out : Array Nat := Array.mkEmpty t.dims.size
-  for i in [:t.dims.size] do
-    let d := t.dims[i]!
-    if d < 0 then
-      throw s!"tensor '{t.name}': negative dim[{i}]={d}"
-    out := out.push d.toNat
-  pure out
-
-def numElements (t : OnnxTensor) : Except String Nat := do
-  let ds ← t.dimsToNat
-  shapeProductChecked ds s!"tensor '{t.name}'"
-
-/-- Losslessly decode a `FLOAT8E4M3FN` (OCP FP8 E4M3) `OnnxTensor` directly to finite IEEE-754
-    binary16 bit patterns. Rejects `0x7f`/`0xff` (`NaN`) and external data locations. -/
-def toFp16FromFp8E4M3Fn (t : OnnxTensor) : Except String (Array UInt16) := do
-  if t.dataLocation == onnxDataExternal then
-    throw s!"tensor '{t.name}' uses external data_location=EXTERNAL (provide --safetensors override or embedded weights)"
-  if t.dataType != onnxFloat8E4M3FN then
-    throw s!"tensor '{t.name}': expected FLOAT8E4M3FN (17), got data_type {t.dataType}"
-  let nElems ← t.numElements
-  if t.rawData.size > 0 then
-    if t.rawData.size != nElems then
-      throw s!"tensor '{t.name}' (FLOAT8E4M3FN): raw_data length {t.rawData.size} != expected {nElems}"
-    let mut out : Array UInt16 := Array.mkEmpty nElems
-    for i in [:nElems] do
-      let b ← readU8 t.rawData i
-      if !fp8E4M3FnIsFinite b then
-        throw s!"tensor '{t.name}' (FLOAT8E4M3FN): non-finite value (NaN) at index {i} ({toHex b.toNat})"
-      out := out.push (fp8E4M3FnToF16 b)
-    pure out
-  else
-    -- Per ONNX spec, FLOAT8E4M3FN may be stored in the low 8 bits of int32_data.
-    if t.int32Data.size != nElems then
-      throw s!"tensor '{t.name}' (FLOAT8E4M3FN): int32_data length {t.int32Data.size} != expected {nElems}"
-    let mut out : Array UInt16 := Array.mkEmpty nElems
-    for i in [:nElems] do
-      let b : UInt8 := (int32ToU32 t.int32Data[i]! &&& 0xff).toUInt8
-      if !fp8E4M3FnIsFinite b then
-        throw s!"tensor '{t.name}' (FLOAT8E4M3FN): non-finite value (NaN) at index {i} ({toHex b.toNat})"
-      out := out.push (fp8E4M3FnToF16 b)
-    pure out
-
-/-- Extract finite float64 values from a `FLOAT`, `DOUBLE`, `FLOAT16`, `BFLOAT16`, or `FLOAT8E4M3FN` `OnnxTensor`. -/
-def toFloat64 (t : OnnxTensor) : Except String (Array Float) := do
-  if t.dataLocation == onnxDataExternal then
-    throw s!"tensor '{t.name}' uses external data_location=EXTERNAL (provide --safetensors override or embedded weights)"
-  let nElems ← t.numElements
-  if t.dataType == onnxFloat then
-    if t.rawData.size > 0 then
-      let want := nElems * 4
-      if t.rawData.size != want then
-        throw s!"tensor '{t.name}' (FLOAT): raw_data length {t.rawData.size} != expected {want}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let u ← readU32LE t.rawData (4 * i)
-        let f := f32BitsToFloat u
-        if f.isNaN || f.isInf then
-          throw s!"tensor '{t.name}' (FLOAT): non-finite value at index {i}"
-        out := out.push f
-      pure out
-    else
-      if t.floatData.size != nElems then
-        throw s!"tensor '{t.name}' (FLOAT): float_data length {t.floatData.size} != expected {nElems}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let f := t.floatData[i]!
-        if f.isNaN || f.isInf then
-          throw s!"tensor '{t.name}' (FLOAT): non-finite value at index {i}"
-        out := out.push f
-      pure out
-  else if t.dataType == onnxDouble then
-    if t.rawData.size > 0 then
-      let want := nElems * 8
-      if t.rawData.size != want then
-        throw s!"tensor '{t.name}' (DOUBLE): raw_data length {t.rawData.size} != expected {want}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let u ← readU64LE t.rawData (8 * i)
-        let f := Float.ofBits u
-        if f.isNaN || f.isInf then
-          throw s!"tensor '{t.name}' (DOUBLE): non-finite value at index {i}"
-        out := out.push f
-      pure out
-    else
-      if t.doubleData.size != nElems then
-        throw s!"tensor '{t.name}' (DOUBLE): double_data length {t.doubleData.size} != expected {nElems}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let f := t.doubleData[i]!
-        if f.isNaN || f.isInf then
-          throw s!"tensor '{t.name}' (DOUBLE): non-finite value at index {i}"
-        out := out.push f
-      pure out
-  else if t.dataType == onnxFloat16 then
-    if t.rawData.size > 0 then
-      let want := nElems * 2
-      if t.rawData.size != want then
-        throw s!"tensor '{t.name}' (FLOAT16): raw_data length {t.rawData.size} != expected {want}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let u ← readU16LE t.rawData (2 * i)
-        if !f16IsFinite u then
-          throw s!"tensor '{t.name}' (FLOAT16): non-finite value at index {i} ({toHex u.toNat})"
-        out := out.push (f16ToFloat u)
-      pure out
-    else
-      -- Per ONNX spec, FLOAT16 may be stored in the low 16 bits of int32_data.
-      if t.int32Data.size != nElems then
-        throw s!"tensor '{t.name}' (FLOAT16): int32_data length {t.int32Data.size} != expected {nElems}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let u : UInt16 := (int32ToU32 t.int32Data[i]! &&& 0xffff).toUInt16
-        if !f16IsFinite u then
-          throw s!"tensor '{t.name}' (FLOAT16): non-finite value at index {i} ({toHex u.toNat})"
-        out := out.push (f16ToFloat u)
-      pure out
-  else if t.dataType == onnxBFloat16 then
-    if t.rawData.size > 0 then
-      let want := nElems * 2
-      if t.rawData.size != want then
-        throw s!"tensor '{t.name}' (BFLOAT16): raw_data length {t.rawData.size} != expected {want}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let b ← readU16LE t.rawData (2 * i)
-        let f := bf16ToFloat b
-        if f.isNaN || f.isInf then
-          throw s!"tensor '{t.name}' (BFLOAT16): non-finite value at index {i} ({toHex b.toNat})"
-        out := out.push f
-      pure out
-    else
-      if t.int32Data.size != nElems then
-        throw s!"tensor '{t.name}' (BFLOAT16): int32_data length {t.int32Data.size} != expected {nElems}"
-      let mut out : Array Float := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let b : UInt16 := (int32ToU32 t.int32Data[i]! &&& 0xffff).toUInt16
-        let f := bf16ToFloat b
-        if f.isNaN || f.isInf then
-          throw s!"tensor '{t.name}' (BFLOAT16): non-finite value at index {i} ({toHex b.toNat})"
-        out := out.push f
-      pure out
-  else if t.dataType == onnxFloat8E4M3FN then
-    let f16s ← t.toFp16FromFp8E4M3Fn
-    pure (f16s.map f16ToFloat)
-  else
-    throw s!"tensor '{t.name}': unsupported float data_type {t.dataType}"
-
-/-- Extract integer values from an `INT64`, `INT32`, or `BOOL` `OnnxTensor`. -/
-def toInt64 (t : OnnxTensor) : Except String (Array Int) := do
-  if t.dataLocation == onnxDataExternal then
-    throw s!"tensor '{t.name}' uses external data_location=EXTERNAL"
-  let nElems ← t.numElements
-  if t.dataType == onnxInt64 then
-    if t.rawData.size > 0 then
-      let want := nElems * 8
-      if t.rawData.size != want then
-        throw s!"tensor '{t.name}' (INT64): raw_data length {t.rawData.size} != expected {want}"
-      let mut out : Array Int := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let u ← readU64LE t.rawData (8 * i)
-        out := out.push (u64ToInt64 u)
-      pure out
-    else
-      if t.int64Data.size != nElems then
-        throw s!"tensor '{t.name}' (INT64): int64_data length {t.int64Data.size} != expected {nElems}"
-      pure t.int64Data
-  else if t.dataType == onnxInt32 then
-    if t.rawData.size > 0 then
-      let want := nElems * 4
-      if t.rawData.size != want then
-        throw s!"tensor '{t.name}' (INT32): raw_data length {t.rawData.size} != expected {want}"
-      let mut out : Array Int := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let u ← readU32LE t.rawData (4 * i)
-        out := out.push (u32ToInt32 u)
-      pure out
-    else
-      if t.int32Data.size != nElems then
-        throw s!"tensor '{t.name}' (INT32): int32_data length {t.int32Data.size} != expected {nElems}"
-      pure t.int32Data
-  else if t.dataType == onnxBool then
-    if t.rawData.size > 0 then
-      if t.rawData.size != nElems then
-        throw s!"tensor '{t.name}' (BOOL): raw_data length {t.rawData.size} != expected {nElems}"
-      let mut out : Array Int := Array.mkEmpty nElems
-      for i in [:nElems] do
-        let b ← readU8 t.rawData i
-        out := out.push (if b != 0 then 1 else 0)
-      pure out
-    else
-      if t.int32Data.size != nElems then
-        throw s!"tensor '{t.name}' (BOOL): int32_data length {t.int32Data.size} != expected {nElems}"
-      pure (t.int32Data.map fun v => if v != 0 then 1 else 0)
-  else
-    throw s!"tensor '{t.name}': unsupported integer data_type {t.dataType}"
-
-/-- Extract raw 8-bit code bytes from an `INT8` (`dataType=3`) or `UINT8` (`dataType=2`) `OnnxTensor`. -/
-def toByteCodes (t : OnnxTensor) : Except String ByteArray := do
-  if t.dataLocation == onnxDataExternal then
-    throw s!"tensor '{t.name}' uses external data_location=EXTERNAL"
-  let nElems ← t.numElements
-  if t.dataType != onnxInt8 && t.dataType != onnxUint8 then
-    throw s!"tensor '{t.name}': expected INT8 or UINT8 data_type, got {t.dataType}"
-  if t.rawData.size > 0 then
-    if t.rawData.size != nElems then
-      throw s!"tensor '{t.name}' (byte tensor): raw_data length {t.rawData.size} != expected {nElems}"
-    pure t.rawData
-  else
-    if t.int32Data.size != nElems then
-      throw s!"tensor '{t.name}' (byte tensor): int32_data length {t.int32Data.size} != expected {nElems}"
-    let mut out : Array UInt8 := Array.mkEmpty nElems
-    for i in [:nElems] do
-      let v := t.int32Data[i]!
-      let b : UInt8 := (int32ToU32 v &&& 0xff).toUInt8
-      out := out.push b
-    pure (ByteArray.mk out)
-
-end OnnxTensor
-
--- ============================================================================
 -- Fuel-Bounded ONNX Proto3 Message Decoders (Zero `partial def`, Depth Cap 32)
 -- ============================================================================
 
@@ -704,9 +438,13 @@ private def decodeTensorProto (buf : ByteArray) : Except String OnnxTensor := do
         cur := cur2
       else
         throw s!"TensorProto.double_data: unexpected wire type {wt.toNat}"
+    | 13 => -- external_data (repeated StringStringEntryProto): reject external tensor data
+      throw "TensorProto.external_data: external tensor data is unsupported"
     | 14 => -- data_location
       if wt != wireVarint then throw s!"TensorProto.data_location: unexpected wire type {wt.toNat}"
       let (v, cur2) ← readVarint cur1
+      if v.toNat != onnxDataDefault then
+        throw s!"TensorProto.data_location: unsupported data_location {v.toNat} (only inline DEFAULT=0 is supported)"
       t := { t with dataLocation := v.toNat }
       cur := cur2
     | _ =>
@@ -734,185 +472,182 @@ private def decodeOpsetImport (buf : ByteArray) : Except String OnnxOpsetImport 
       cur ← skipField cur1 wt
   pure op
 
-/-! Mutually recursive fuel-bounded decoders for `GraphProto`, `NodeProto`, and `AttributeProto`
-    so even nested subgraph attributes (`AttributeProto.g` / `graphs`) enforce the exact depth cap `32`
-    with zero `partial def`. -/
-mutual
-
-private def decodeGraphProto (buf : ByteArray) : Nat → Except String OnnxGraph
-  | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded"
-  | d + 1 => do
-    let mut cur : ProtoCursor := { buf := buf, pos := 0 }
-    let mut g : OnnxGraph := {}
-    for _ in [:buf.size] do
-      if cur.done then break
-      let (fn, wt, cur1) ← nextTag cur
-      match fn with
-      | 1 => -- node (repeated NodeProto)
-        if wt != wireBytes then throw s!"GraphProto.node: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let nd ← decodeNodeProto sub d
-        g := { g with nodes := g.nodes.push nd }
-        cur := cur2
-      | 2 => -- name
-        if wt != wireBytes then throw s!"GraphProto.name: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        g := { g with name := s }
-        cur := cur2
-      | 5 => -- initializer (repeated TensorProto)
-        if wt != wireBytes then throw s!"GraphProto.initializer: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let _ ← checkDepth d
-        let t ← decodeTensorProto sub
-        g := { g with initializers := g.initializers.push t }
-        cur := cur2
-      | 11 => -- input (repeated ValueInfoProto)
-        if wt != wireBytes then throw s!"GraphProto.input: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let dNext ← checkDepth d
-        let vi ← decodeValueInfoProto sub dNext
-        g := { g with inputs := g.inputs.push vi }
-        cur := cur2
-      | 12 => -- output (repeated ValueInfoProto)
-        if wt != wireBytes then throw s!"GraphProto.output: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let dNext ← checkDepth d
-        let vi ← decodeValueInfoProto sub dNext
-        g := { g with outputs := g.outputs.push vi }
-        cur := cur2
-      | _ =>
-        cur ← skipField cur1 wt
-    pure g
-
-private def decodeNodeProto (buf : ByteArray) : Nat → Except String OnnxNode
-  | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded"
-  | d + 1 => do
-    let mut cur : ProtoCursor := { buf := buf, pos := 0 }
-    let mut nd : OnnxNode := {}
-    for _ in [:buf.size] do
-      if cur.done then break
-      let (fn, wt, cur1) ← nextTag cur
-      match fn with
-      | 1 => -- input
-        if wt != wireBytes then throw s!"NodeProto.input: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        nd := { nd with inputs := nd.inputs.push s }
-        cur := cur2
-      | 2 => -- output
-        if wt != wireBytes then throw s!"NodeProto.output: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        nd := { nd with outputs := nd.outputs.push s }
-        cur := cur2
-      | 3 => -- name
-        if wt != wireBytes then throw s!"NodeProto.name: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        nd := { nd with name := s }
-        cur := cur2
-      | 4 => -- op_type
-        if wt != wireBytes then throw s!"NodeProto.op_type: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        nd := { nd with opType := s }
-        cur := cur2
-      | 5 => -- attribute
-        if wt != wireBytes then throw s!"NodeProto.attribute: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let attr ← decodeAttributeProto sub d
-        nd := { nd with attributes := nd.attributes.push attr }
-        cur := cur2
-      | 7 => -- domain
-        if wt != wireBytes then throw s!"NodeProto.domain: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        nd := { nd with domain := s }
-        cur := cur2
-      | _ =>
-        cur ← skipField cur1 wt
-    pure nd
-
-private def decodeAttributeProto (buf : ByteArray) : Nat → Except String OnnxAttribute
-  | 0 => throw s!"protobuf recursion depth limit {maxProtoDepth} exceeded"
-  | d + 1 => do
-    let mut cur : ProtoCursor := { buf := buf, pos := 0 }
-    let mut a : OnnxAttribute := {}
-    for _ in [:buf.size] do
-      if cur.done then break
-      let (fn, wt, cur1) ← nextTag cur
-      match fn with
-      | 1 => -- name
-        if wt != wireBytes then throw s!"AttributeProto.name: unexpected wire type {wt.toNat}"
-        let (s, cur2) ← readProtoString cur1
-        a := { a with name := s }
-        cur := cur2
-      | 2 => -- f (float)
-        if wt != wireFixed32 then throw s!"AttributeProto.f: unexpected wire type {wt.toNat}"
+/-! Fuel-bounded decoders for `AttributeProto`, `NodeProto`, and `GraphProto`.
+    Explicitly rejects subgraph attributes (`AttributeProto.g`, `AttributeProto.graphs`,
+    `AttributeProto.type = GRAPH/GRAPHS`), sparse initializers/attributes, and repeated tensor
+    attributes instead of silently discarding them. -/
+private def decodeAttributeProto (buf : ByteArray) (remDepth : Nat) : Except String OnnxAttribute := do
+  let d ← checkDepth remDepth
+  let mut cur : ProtoCursor := { buf := buf, pos := 0 }
+  let mut a : OnnxAttribute := {}
+  for _ in [:buf.size] do
+    if cur.done then break
+    let (fn, wt, cur1) ← nextTag cur
+    match fn with
+    | 1 => -- name
+      if wt != wireBytes then throw s!"AttributeProto.name: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      a := { a with name := s }
+      cur := cur2
+    | 2 => -- f (float)
+      if wt != wireFixed32 then throw s!"AttributeProto.f: unexpected wire type {wt.toNat}"
+      let (f, cur2) ← readFloat32 cur1
+      a := { a with f := f }
+      cur := cur2
+    | 3 => -- i (int64)
+      if wt != wireVarint then throw s!"AttributeProto.i: unexpected wire type {wt.toNat}"
+      let (v, cur2) ← readVarint cur1
+      a := { a with i := u64ToInt64 v }
+      cur := cur2
+    | 4 => -- s (bytes)
+      if wt != wireBytes then throw s!"AttributeProto.s: unexpected wire type {wt.toNat}"
+      let (bs, cur2) ← readProtoBytes cur1
+      a := { a with s := bs }
+      cur := cur2
+    | 5 => -- t (TensorProto)
+      if wt != wireBytes then throw s!"AttributeProto.t: unexpected wire type {wt.toNat}"
+      let (sub, cur2) ← readProtoBytes cur1
+      let _ ← checkDepth d
+      let t ← decodeTensorProto sub
+      a := { a with t := some t }
+      cur := cur2
+    | 6 => -- g (GraphProto): reject instead of silently dropping
+      throw "AttributeProto.g: subgraph attributes are unsupported"
+    | 7 => -- floats (packed or unpacked)
+      if wt == wireFixed32 then
         let (f, cur2) ← readFloat32 cur1
-        a := { a with f := f }
+        a := { a with floats := a.floats.push f }
         cur := cur2
-      | 3 => -- i (int64)
-        if wt != wireVarint then throw s!"AttributeProto.i: unexpected wire type {wt.toNat}"
+      else if wt == wireBytes then
+        let (sub, cur2) ← readProtoBytes cur1
+        let fs ← readPackedFloat32 sub
+        a := { a with floats := a.floats ++ fs }
+        cur := cur2
+      else
+        throw s!"AttributeProto.floats: unexpected wire type {wt.toNat}"
+    | 8 => -- ints (packed or unpacked)
+      if wt == wireVarint then
         let (v, cur2) ← readVarint cur1
-        a := { a with i := u64ToInt64 v }
+        a := { a with ints := a.ints.push (u64ToInt64 v) }
         cur := cur2
-      | 4 => -- s (bytes)
-        if wt != wireBytes then throw s!"AttributeProto.s: unexpected wire type {wt.toNat}"
-        let (bs, cur2) ← readProtoBytes cur1
-        a := { a with s := bs }
-        cur := cur2
-      | 5 => -- t (TensorProto)
-        if wt != wireBytes then throw s!"AttributeProto.t: unexpected wire type {wt.toNat}"
+      else if wt == wireBytes then
         let (sub, cur2) ← readProtoBytes cur1
-        let _ ← checkDepth d
-        let t ← decodeTensorProto sub
-        a := { a with t := some t }
+        let vs ← readPackedInt64 sub
+        a := { a with ints := a.ints ++ vs }
         cur := cur2
-      | 6 => -- g (GraphProto): validate nested depth even when unused
-        if wt != wireBytes then throw s!"AttributeProto.g: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let _ ← decodeGraphProto sub d
-        cur := cur2
-      | 7 => -- floats (packed or unpacked)
-        if wt == wireFixed32 then
-          let (f, cur2) ← readFloat32 cur1
-          a := { a with floats := a.floats.push f }
-          cur := cur2
-        else if wt == wireBytes then
-          let (sub, cur2) ← readProtoBytes cur1
-          let fs ← readPackedFloat32 sub
-          a := { a with floats := a.floats ++ fs }
-          cur := cur2
-        else
-          throw s!"AttributeProto.floats: unexpected wire type {wt.toNat}"
-      | 8 => -- ints (packed or unpacked)
-        if wt == wireVarint then
-          let (v, cur2) ← readVarint cur1
-          a := { a with ints := a.ints.push (u64ToInt64 v) }
-          cur := cur2
-        else if wt == wireBytes then
-          let (sub, cur2) ← readProtoBytes cur1
-          let vs ← readPackedInt64 sub
-          a := { a with ints := a.ints ++ vs }
-          cur := cur2
-        else
-          throw s!"AttributeProto.ints: unexpected wire type {wt.toNat}"
-      | 9 => -- strings
-        if wt != wireBytes then throw s!"AttributeProto.strings: unexpected wire type {wt.toNat}"
-        let (bs, cur2) ← readProtoBytes cur1
-        a := { a with strings := a.strings.push bs }
-        cur := cur2
-      | 11 => -- graphs (repeated GraphProto): validate nested depth
-        if wt != wireBytes then throw s!"AttributeProto.graphs: unexpected wire type {wt.toNat}"
-        let (sub, cur2) ← readProtoBytes cur1
-        let _ ← decodeGraphProto sub d
-        cur := cur2
-      | 20 => -- type
-        if wt != wireVarint then throw s!"AttributeProto.type: unexpected wire type {wt.toNat}"
-        let (v, cur2) ← readVarint cur1
-        a := { a with attrType := v.toNat }
-        cur := cur2
-      | _ =>
-        cur ← skipField cur1 wt
-    pure a
+      else
+        throw s!"AttributeProto.ints: unexpected wire type {wt.toNat}"
+    | 9 => -- strings
+      if wt != wireBytes then throw s!"AttributeProto.strings: unexpected wire type {wt.toNat}"
+      let (bs, cur2) ← readProtoBytes cur1
+      a := { a with strings := a.strings.push bs }
+      cur := cur2
+    | 10 => -- tensors (repeated TensorProto): reject instead of silently dropping
+      throw "AttributeProto.tensors: repeated tensor attributes are unsupported"
+    | 11 => -- graphs (repeated GraphProto): reject instead of silently dropping
+      throw "AttributeProto.graphs: subgraph attributes are unsupported"
+    | 20 => -- type
+      if wt != wireVarint then throw s!"AttributeProto.type: unexpected wire type {wt.toNat}"
+      let (v, cur2) ← readVarint cur1
+      let aty := v.toNat
+      if aty == onnxAttrTypeGraph || aty == onnxAttrTypeGraphs then
+        throw s!"AttributeProto.type: subgraph attribute type {aty} is unsupported"
+      a := { a with attrType := aty }
+      cur := cur2
+    | 22 | 23 => -- sparse_tensor / sparse_tensors
+      throw "AttributeProto.sparse_tensor: sparse tensor attributes are unsupported"
+    | _ =>
+      cur ← skipField cur1 wt
+  pure a
 
-end
+private def decodeNodeProto (buf : ByteArray) (remDepth : Nat) : Except String OnnxNode := do
+  let d ← checkDepth remDepth
+  let mut cur : ProtoCursor := { buf := buf, pos := 0 }
+  let mut nd : OnnxNode := {}
+  for _ in [:buf.size] do
+    if cur.done then break
+    let (fn, wt, cur1) ← nextTag cur
+    match fn with
+    | 1 => -- input
+      if wt != wireBytes then throw s!"NodeProto.input: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      nd := { nd with inputs := nd.inputs.push s }
+      cur := cur2
+    | 2 => -- output
+      if wt != wireBytes then throw s!"NodeProto.output: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      nd := { nd with outputs := nd.outputs.push s }
+      cur := cur2
+    | 3 => -- name
+      if wt != wireBytes then throw s!"NodeProto.name: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      nd := { nd with name := s }
+      cur := cur2
+    | 4 => -- op_type
+      if wt != wireBytes then throw s!"NodeProto.op_type: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      nd := { nd with opType := s }
+      cur := cur2
+    | 5 => -- attribute
+      if wt != wireBytes then throw s!"NodeProto.attribute: unexpected wire type {wt.toNat}"
+      let (sub, cur2) ← readProtoBytes cur1
+      let attr ← decodeAttributeProto sub d
+      nd := { nd with attributes := nd.attributes.push attr }
+      cur := cur2
+    | 7 => -- domain
+      if wt != wireBytes then throw s!"NodeProto.domain: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      nd := { nd with domain := s }
+      cur := cur2
+    | _ =>
+      cur ← skipField cur1 wt
+  pure nd
+
+private def decodeGraphProto (buf : ByteArray) (remDepth : Nat) : Except String OnnxGraph := do
+  let d ← checkDepth remDepth
+  let mut cur : ProtoCursor := { buf := buf, pos := 0 }
+  let mut g : OnnxGraph := {}
+  for _ in [:buf.size] do
+    if cur.done then break
+    let (fn, wt, cur1) ← nextTag cur
+    match fn with
+    | 1 => -- node (repeated NodeProto)
+      if wt != wireBytes then throw s!"GraphProto.node: unexpected wire type {wt.toNat}"
+      let (sub, cur2) ← readProtoBytes cur1
+      let nd ← decodeNodeProto sub d
+      g := { g with nodes := g.nodes.push nd }
+      cur := cur2
+    | 2 => -- name
+      if wt != wireBytes then throw s!"GraphProto.name: unexpected wire type {wt.toNat}"
+      let (s, cur2) ← readProtoString cur1
+      g := { g with name := s }
+      cur := cur2
+    | 5 => -- initializer (repeated TensorProto)
+      if wt != wireBytes then throw s!"GraphProto.initializer: unexpected wire type {wt.toNat}"
+      let (sub, cur2) ← readProtoBytes cur1
+      let _ ← checkDepth d
+      let t ← decodeTensorProto sub
+      g := { g with initializers := g.initializers.push t }
+      cur := cur2
+    | 11 => -- input (repeated ValueInfoProto)
+      if wt != wireBytes then throw s!"GraphProto.input: unexpected wire type {wt.toNat}"
+      let (sub, cur2) ← readProtoBytes cur1
+      let dNext ← checkDepth d
+      let vi ← decodeValueInfoProto sub dNext
+      g := { g with inputs := g.inputs.push vi }
+      cur := cur2
+    | 12 => -- output (repeated ValueInfoProto)
+      if wt != wireBytes then throw s!"GraphProto.output: unexpected wire type {wt.toNat}"
+      let (sub, cur2) ← readProtoBytes cur1
+      let dNext ← checkDepth d
+      let vi ← decodeValueInfoProto sub dNext
+      g := { g with outputs := g.outputs.push vi }
+      cur := cur2
+    | 15 => -- sparse_initializer (repeated SparseTensorProto)
+      throw "GraphProto.sparse_initializer: sparse initializers are unsupported"
+    | _ =>
+      cur ← skipField cur1 wt
+  pure g
 
 /-- Decode a binary ONNX `ModelProto` buffer. -/
 def parseOnnx (data : ByteArray) : Except String OnnxModel := do
@@ -951,13 +686,5 @@ def parseOnnx (data : ByteArray) : Except String OnnxModel := do
   if !m.hasGraph then
     throw "ModelProto: missing graph field"
   pure m
-
-/-- Read and decode a binary `.onnx` file from disk. -/
-def loadOnnx (path : System.FilePath) : IO (Except String OnnxModel) := do
-  let data ← try
-    IO.FS.readBinFile path
-  catch e =>
-    return .error s!"read onnx '{path}': {e}"
-  return parseOnnx data
 
 end Vane.Frontend.Onnx

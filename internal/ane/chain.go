@@ -186,6 +186,7 @@ func (m *ChainManifest) AsTileManifest() (*TileManifest, error) {
 	}
 	tm := &TileManifest{
 		Version:              ChainManifestVersionV2,
+		Verification:         m.Verification,
 		RequiresNonNaNInputs: m.RequiresNonNaNInputs,
 		RequiresNeNormInputs: m.RequiresNeNormInputs,
 		Input:                *m.Input,
@@ -316,8 +317,8 @@ func ValidateChainManifest(m *ChainManifest) error {
 	if m.Version != ChainManifestVersionV2 {
 		return fmt.Errorf("chain manifest version %d unsupported (expected %d)", m.Version, ChainManifestVersionV2)
 	}
-	if m.Verification != "" && m.Verification != ChainVerificationSemantic && m.Verification != ChainVerificationSemanticPostPTQ {
-		return fmt.Errorf("chain manifest invalid verification %q (expected %q or %q)", m.Verification, ChainVerificationSemantic, ChainVerificationSemanticPostPTQ)
+	if m.Verification != ChainVerificationSemantic {
+		return fmt.Errorf("chain manifest invalid verification %q (expected %q)", m.Verification, ChainVerificationSemantic)
 	}
 	if m.Kind != ChainKindDAG && m.Kind != ChainKindSpatialTile {
 		return fmt.Errorf("chain manifest version %d invalid kind %q (expected %q or %q)", m.Version, m.Kind, ChainKindDAG, ChainKindSpatialTile)
@@ -456,10 +457,41 @@ func CheckedSliceRange(offset, size, bufLen int) (int, error) {
 	return offset + size, nil
 }
 
+// ValidateFP16Inputs enforces the manifest's requires_non_nan_inputs and
+// requires_ne_norm_inputs preconditions on runtime FP16 surface buffers.
+// When reqNonNaN is set, any IEEE-754 binary16 NaN bit pattern is rejected.
+// When reqNeNorm is set, both NaN and -0.0 (0x8000) are rejected.
+func ValidateFP16Inputs(inputs [][]byte, reqNonNaN, reqNeNorm bool, label string) error {
+	if !reqNonNaN && !reqNeNorm {
+		return nil
+	}
+	for idx, buf := range inputs {
+		if len(buf)%2 != 0 {
+			return fmt.Errorf("%s[%d] length %d is not a multiple of 2 bytes (fp16)", label, idx, len(buf))
+		}
+		for off := 0; off < len(buf); off += 2 {
+			u := uint16(buf[off]) | uint16(buf[off+1])<<8
+			isNaN := (u&0x7c00) == 0x7c00 && (u&0x03ff) != 0
+			if isNaN {
+				return fmt.Errorf("%s[%d] contains FP16 NaN (0x%04x) at element %d (requires_non_nan_inputs=%t, requires_ne_norm_inputs=%t)",
+					label, idx, u, off/2, reqNonNaN, reqNeNorm)
+			}
+			if reqNeNorm && u == 0x8000 {
+				return fmt.Errorf("%s[%d] contains FP16 -0.0 (0x8000) at element %d (requires_ne_norm_inputs=true)",
+					label, idx, off/2)
+			}
+		}
+	}
+	return nil
+}
+
 func parseStageManifestBytes(path string, raw []byte) (StageManifestMeta, error) {
 	var man stageManifestJSON
 	if err := json.Unmarshal(raw, &man); err != nil {
 		return StageManifestMeta{}, fmt.Errorf("parse stage manifest %q: %w", path, err)
+	}
+	if man.Verification != ChainVerificationSemantic {
+		return StageManifestMeta{}, fmt.Errorf("stage manifest %q invalid verification %q (expected %q)", path, man.Verification, ChainVerificationSemantic)
 	}
 	meta := StageManifestMeta{
 		Verification:         man.Verification,
@@ -666,6 +698,8 @@ func ExecuteChain(
 	prepared := make([]preparedStage, len(manifest.Stages))
 	stageByName := make(map[string]int, len(manifest.Stages))
 	var expectedChip uint32
+	effReqNonNaN := manifest.RequiresNonNaNInputs
+	effReqNeNorm := manifest.RequiresNeNormInputs
 	for i, st := range manifest.Stages {
 		stageByName[st.Name] = i
 		asset, err := loadHWXAsset(manifest.BaseDir, st.HWX)
@@ -682,10 +716,13 @@ func ExecuteChain(
 		var manOuts []StageLogicalOutput
 		if st.Manifest != "" {
 			manPath := resolveRelativePath(manifest.BaseDir, st.Manifest)
-			manOuts, err = LoadStageOutputsManifest(manPath)
+			stMeta, err := LoadStageManifestMeta(manPath)
 			if err != nil {
 				return nil, ChainReport{}, fmt.Errorf("stage %q: %w", st.Name, err)
 			}
+			effReqNonNaN = effReqNonNaN || stMeta.RequiresNonNaNInputs
+			effReqNeNorm = effReqNeNorm || stMeta.RequiresNeNormInputs
+			manOuts = stMeta.Outputs
 		}
 
 		prepared[i] = preparedStage{
@@ -855,6 +892,10 @@ func ExecuteChain(
 		}
 	}
 
+	if err := ValidateFP16Inputs(resolvedInputs, effReqNonNaN, effReqNeNorm, "graph input"); err != nil {
+		return nil, ChainReport{}, err
+	}
+
 	var resolvedAltInputs [][]byte
 	if len(opts.AltInputs) > 0 {
 		resolvedAltInputs = make([][]byte, len(manifest.Inputs))
@@ -864,6 +905,9 @@ func ExecuteChain(
 					g, manifest.Inputs[g].Name, len(opts.AltInputs[g]), requiredGraphInputSize[g])
 			}
 			resolvedAltInputs[g] = opts.AltInputs[g]
+		}
+		if err := ValidateFP16Inputs(resolvedAltInputs, effReqNonNaN, effReqNeNorm, "graph alt-input"); err != nil {
+			return nil, ChainReport{}, err
 		}
 	}
 

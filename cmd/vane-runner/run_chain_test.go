@@ -206,10 +206,10 @@ func buildTestUNetChainFixture(t *testing.T) (chainPath, inPath, altInPath, exp0
 	}
 
 	hwx0 := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {2, 128}})
-	man0 := []byte(`{"outputs":[{"name":"enc","offset":0,"bytes":64},{"name":"skip","offset":64,"bytes":64}]}`)
+	man0 := []byte(`{"verification":"semantic","outputs":[{"name":"enc","offset":0,"bytes":64},{"name":"skip","offset":64,"bytes":64}]}`)
 	hwx1 := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {2, 64}})
 	hwx2 := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {1, 64}, {2, 128}})
-	man2 := []byte(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":64,"bytes":64}]}`)
+	man2 := []byte(`{"verification":"semantic","outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":64,"bytes":64}]}`)
 
 	mustWrite("s0_enc/program.hwx", hwx0)
 	mustWrite("s0_enc/manifest.json", man0)
@@ -538,7 +538,7 @@ func pbVarintField(fieldNum, v uint64) []byte {
 	return out
 }
 
-func makeMinimalOnnxReluModel(c, h, w int) []byte {
+func makeMinimalOnnxTwoNodeReluModel(c, h, w int) []byte {
 	mkShape := func() []byte {
 		var dims []byte
 		for _, d := range []int{1, c, h, w} {
@@ -551,13 +551,18 @@ func makeMinimalOnnxReluModel(c, h, w int) []byte {
 		typeProto := pbBytesField(1, tensorType)
 		return append(pbBytesField(1, []byte(name)), pbBytesField(2, typeProto)...)
 	}
-	node := append(pbBytesField(1, []byte("x")), pbBytesField(2, []byte("y"))...)
-	node = append(node, pbBytesField(3, []byte("relu0"))...)
-	node = append(node, pbBytesField(4, []byte("Relu"))...)
+	node0 := append(pbBytesField(1, []byte("x")), pbBytesField(2, []byte("t0"))...)
+	node0 = append(node0, pbBytesField(3, []byte("relu0"))...)
+	node0 = append(node0, pbBytesField(4, []byte("Relu"))...)
+
+	node1 := append(pbBytesField(1, []byte("t0")), pbBytesField(2, []byte("y"))...)
+	node1 = append(node1, pbBytesField(3, []byte("relu1"))...)
+	node1 = append(node1, pbBytesField(4, []byte("Relu"))...)
 
 	var graph []byte
-	graph = append(graph, pbBytesField(1, node)...)
-	graph = append(graph, pbBytesField(2, []byte("relu_graph"))...)
+	graph = append(graph, pbBytesField(1, node0)...)
+	graph = append(graph, pbBytesField(1, node1)...)
+	graph = append(graph, pbBytesField(2, []byte("relu_relu_graph"))...)
 	graph = append(graph, pbBytesField(11, mkValInfo("x"))...)
 	graph = append(graph, pbBytesField(12, mkValInfo("y"))...)
 
@@ -569,38 +574,17 @@ func makeMinimalOnnxReluModel(c, h, w int) []byte {
 	return model
 }
 
-func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
+func TestRunChainV2EndToEndCompileOnnxWithMockTransport(t *testing.T) {
 	vaneBin := findVaneBin(t)
+	reluModelPath := filepath.Join("..", "..", "tests", "models", "relu_fp16.onnx")
 	tmp := t.TempDir()
 
-	// Build a 2-node Conv3x3(same)+ReLU graph spec (supports single-HWX, --partition 2, and --spatial-tile 2x2).
-	wBytes := make([]byte, 2*4*4*9)
-	for i := 0; i < len(wBytes)/2; i++ {
-		binary.LittleEndian.PutUint16(wBytes[2*i:], fp16.FromFloat64(0.0625))
-	}
-	wPath := filepath.Join(tmp, "w.bin")
-	if err := os.WriteFile(wPath, wBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	specJSON := `{
-		"target": "h17",
-		"inputs": [{"name": "x", "c": 4, "h": 16, "w": 16}],
-		"nodes": [
-			{"id": "c0", "op": "conv3x3", "mode": "dense", "cin": 4, "cout": 4, "stride": 1, "pad": "same", "weights": "w.bin", "inputs": ["x"]},
-			{"id": "r0", "op": "lut", "act": "relu", "inputs": ["c0"]}
-		],
-		"outputs": ["r0"]
-	}`
-	specPath := filepath.Join(tmp, "graph.json")
-	if err := os.WriteFile(specPath, []byte(specJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	inT, _ := ref.NewTensor(1, 4, 16, 16)
+	// Input tensor matching tests/models/relu_fp16.onnx shape [1, 16, 8, 8]
+	inT, _ := ref.NewTensor(1, 16, 8, 8)
 	for i := range inT.Data {
 		inT.Data[i] = fp16.FromFloat64(float64((i%7)+1) * 0.25)
 	}
-	fullRS := ref.AlignUp(16*2, 64)
+	fullRS := ref.AlignUp(8*2, 64)
 	inBytes, err := ref.PackSurface(inT, 0, 0, fullRS, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -616,9 +600,9 @@ func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
 		return out
 	}
 
-	// 1. Single-HWX compile-graph -> emits BOTH root program.hwx/manifest.json AND unified chain.json v2 (kind="dag", 1 stage)
+	// 1. Single-HWX compile-onnx -> emits BOTH root program.hwx/manifest.json AND unified chain.json v2 (kind="dag", 1 stage)
 	singleDir := filepath.Join(tmp, "out_single")
-	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--out-dir", singleDir)
+	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", reluModelPath, "--out-dir", singleDir)
 	for _, f := range []string{"program.hwx", "manifest.json", "chain.json"} {
 		if _, err := os.Stat(filepath.Join(singleDir, f)); err != nil {
 			t.Fatalf("single-HWX missing expected file %s: %v", f, err)
@@ -643,9 +627,13 @@ func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
 		t.Fatalf("unexpected single-HWX ChainReport: %+v", repSingle)
 	}
 
-	// 2. Multi-stage --partition 2 compile-graph -> chain.json v2 (kind="dag", 2 stages) -> run-chain
+	// 2. Multi-stage --partition 2 compile-onnx -> chain.json v2 (kind="dag", 2 stages) -> run-chain
+	twoNodeOnnxPath := filepath.Join(tmp, "relu_abs.onnx")
+	if err := os.WriteFile(twoNodeOnnxPath, makeMinimalOnnxTwoNodeReluModel(16, 8, 8), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	partDir := filepath.Join(tmp, "out_part2")
-	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--partition", "2", "--out-dir", partDir)
+	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", twoNodeOnnxPath, "--partition", "2", "--out-dir", partDir)
 	trPart := newCLIChainTransport(map[string]ane.MockDeviceSpec{
 		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
 	}, copyThrough)
@@ -666,9 +654,9 @@ func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
 		t.Fatalf("unexpected partition ChainReport: %+v", repPart)
 	}
 
-	// 3. 2D --spatial-tile 2x2 compile-graph -> chain.json v2 (kind="spatial_tile") -> run-chain (with & without --pipeline) AND run-tiled compat!
+	// 3. 2D --spatial-tile 2x2 compile-onnx -> chain.json v2 (kind="spatial_tile", border_mode="zero") -> run-chain (with & without --pipeline) AND run-tiled compat!
 	tileDir := filepath.Join(tmp, "out_tile")
-	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--spatial-tile", "2x2", "--out-dir", tileDir)
+	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", reluModelPath, "--spatial-tile", "2x2", "--out-dir", tileDir)
 	tileChainPath := filepath.Join(tileDir, "chain.json")
 	if _, err := os.Stat(tileChainPath); err != nil {
 		t.Fatalf("spatial-tile missing chain.json: %v", err)
@@ -711,67 +699,42 @@ func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
 		t.Fatalf("run-tiled compat on chain.json v2 spatial_tile failed rc=%d stderr=%s", rc, stderr.String())
 	}
 
-	// 4. End-to-end compile-onnx -> chain.json v2 -> run-chain with mock transport
-	onnxPath := filepath.Join(tmp, "relu.onnx")
-	if err := os.WriteFile(onnxPath, makeMinimalOnnxReluModel(4, 16, 16), 0o644); err != nil {
+	// 4. Hardening: run-chain rejects NaN inputs on compiled relu_fp16.onnx (requires_non_nan_inputs=true)
+	nanBytes := append([]byte(nil), inBytes...)
+	binary.LittleEndian.PutUint16(nanBytes[0:], 0x7e00)
+	nanPath := filepath.Join(tmp, "nan.bin")
+	if err := os.WriteFile(nanPath, nanBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	onnxDir := filepath.Join(tmp, "out_onnx")
-	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", onnxPath, "--out-dir", onnxDir)
-	trOnnx := newCLIChainTransport(map[string]ane.MockDeviceSpec{
+	trNaN := newCLIChainTransport(map[string]ane.MockDeviceSpec{
 		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
 	}, copyThrough)
 	stdout.Reset()
 	stderr.Reset()
 	rc = runCLI([]string{
-		"run-chain", "--chain", filepath.Join(onnxDir, "chain.json"),
-		"--input", inPath, "--json",
-	}, trOnnx, &stdout, &stderr)
-	if rc != 0 {
-		t.Fatalf("run-chain on compile-onnx chain.json v2 failed rc=%d stderr=%s", rc, stderr.String())
-	}
-	var repOnnx ane.ChainReport
-	if err := json.Unmarshal(stdout.Bytes(), &repOnnx); err != nil {
-		t.Fatalf("parse compile-onnx ChainReport: %v\nstdout=%s", err, stdout.String())
-	}
-	if repOnnx.Kind != ane.ChainKindDAG || repOnnx.Verification != ane.ChainVerificationSemantic || repOnnx.StageCount != 1 {
-		t.Fatalf("unexpected compile-onnx ChainReport: %+v", repOnnx)
+		"run-chain", "--chain", filepath.Join(singleDir, "chain.json"),
+		"--input", nanPath,
+	}, trNaN, &stdout, &stderr)
+	if rc == 0 || !strings.Contains(stderr.String(), "FP16 NaN") {
+		t.Fatalf("expected run-chain to reject FP16 NaN input, rc=%d stderr=%s", rc, stderr.String())
 	}
 
-	// 5. compile-onnx --quantize int8 stamps honest "verification": "semantic_post_ptq" (NOT "semantic")
-	//    and vane-runner run-chain accepts "semantic_post_ptq" by default.
-	onnxPtqDir := filepath.Join(tmp, "out_onnx_ptq")
-	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", onnxPath, "--quantize", "int8", "--out-dir", onnxPtqDir)
-	ptqChainRaw, err := os.ReadFile(filepath.Join(onnxPtqDir, "chain.json"))
+	// 5. Hardening: run-chain rejects chain manifests without verification="semantic"
+	rawChain, err := os.ReadFile(filepath.Join(singleDir, "chain.json"))
 	if err != nil {
-		t.Fatalf("read ptq chain.json: %v", err)
+		t.Fatal(err)
 	}
-	var ptqChain struct {
-		Verification string `json:"verification"`
-	}
-	if err := json.Unmarshal(ptqChainRaw, &ptqChain); err != nil {
-		t.Fatalf("parse ptq chain.json: %v", err)
-	}
-	if ptqChain.Verification != ane.ChainVerificationSemanticPostPTQ {
-		t.Fatalf("--quantize chain.json verification=%q, want %q", ptqChain.Verification, ane.ChainVerificationSemanticPostPTQ)
-	}
-	trPtq := newCLIChainTransport(map[string]ane.MockDeviceSpec{
-		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
-	}, copyThrough)
-	stdout.Reset()
-	stderr.Reset()
-	rc = runCLI([]string{
-		"run-chain", "--chain", filepath.Join(onnxPtqDir, "chain.json"),
-		"--input", inPath, "--json",
-	}, trPtq, &stdout, &stderr)
-	if rc != 0 {
-		t.Fatalf("run-chain on semantic_post_ptq chain failed rc=%d stderr=%s", rc, stderr.String())
-	}
-	var repPtq ane.ChainReport
-	if err := json.Unmarshal(stdout.Bytes(), &repPtq); err != nil {
-		t.Fatalf("parse ptq ChainReport: %v\nstdout=%s", err, stdout.String())
-	}
-	if repPtq.Verification != ane.ChainVerificationSemanticPostPTQ {
-		t.Fatalf("ptq ChainReport verification=%q, want %q", repPtq.Verification, ane.ChainVerificationSemanticPostPTQ)
+	for _, badVerif := range []string{"", "semantic_post_ptq"} {
+		badChainRaw := strings.Replace(string(rawChain), `"verification": "semantic"`, fmt.Sprintf(`"verification": %q`, badVerif), 1)
+		badChainPath := filepath.Join(singleDir, "chain_bad_"+badVerif+".json")
+		if err := os.WriteFile(badChainPath, []byte(badChainRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		rc = runCLI([]string{"run-chain", "--chain", badChainPath, "--input", inPath}, trSingle, &stdout, &stderr)
+		if rc == 0 || !strings.Contains(stderr.String(), "invalid verification") {
+			t.Fatalf("expected run-chain to reject verification=%q, rc=%d stderr=%s", badVerif, rc, stderr.String())
+		}
 	}
 }

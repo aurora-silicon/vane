@@ -19,9 +19,6 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 
 private def mkWeightsF32 (n : Nat) (seed : Nat := 1) : Array Float :=
   Array.ofFn (n := n) fun i =>
@@ -289,17 +286,6 @@ public def runConvNMTests (parallel : Bool := true) : IO (Array TestResult) := d
     -- Confirm pads exceeding k - 1 are NOT treated as native
     if isNativeConvOp #[1, 4, 10, 10] 3 3 1 1 #[3, 1, 1, 1] 1 8 then
       throw "3x3 with pt=3 >= kh=3 must not be native"
-
-    -- Confirm 1x9 with --quantize int4 decomposes into 3x3 sub-convs and quantizes them
-    let w1x9 := mkWeightsF32 (8 * 4 * 9) 5
-    let gb := pbGraph "c1x9_q" #[pbVI "x" #[1, 4, 8, 12]] #[pbVI "y" #[1, 8, 8, 12]]
-      #[pbF32Tensor "w" #[8, 4, 1, 9] w1x9]
-      #[pbNode "Conv" "c" #["x", "w"] #["y"] #[pbAttrInts "pads" #[0, 4, 0, 4]]]
-    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
-    let coQ ← compileOnnx m { target := .h17, quantize := some .int4 }
-    let _ ← verifyCompiledOnnx coQ
-    if coQ.lowered.summary.quantizedConvCount == 0 then
-      throw "expected decomposed 1x9 --quantize int4 to quantize 3x3 sub-convs"
   ))
 
   -- 7. Negative Vane.Verify tamper tests on native kh x kw HWX binaries

@@ -21,9 +21,6 @@ open Vane.Backend.SyncAndEmit
 open Vane.Backend.SpatialTile
 open Vane.VerifyTile
 open Vane.VerifyTileView
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 
@@ -205,131 +202,12 @@ private def mkSeqConv1x1Relu (target : Target) (c w : Nat) (seed : Nat := 5) : A
     outputNames := #["y"]
   }
 
-/-- Build the exact ONNX U-Net with `DepthToSpace(blocksize=2, mode="DCR")` from `Test/SpatialTile.lean:464`. -/
-private def lowerUnetD2sOnnx (target : Target := .h17) : Except String LowerResult := do
-  let c := 2; let h := 64; let w := 64
-  let wEnc := mkDetF32 (c * c * 9) 0.05
-  let bEnc := mkDetF32 c 0.1
-  let wDown := mkDetF32 ((4 * c) * c * 9) 0.04
-  let bDown := mkDetF32 (4 * c) 0.08
-  let wOut := mkDetF32 (c * c * 9) 0.05
-  let bOut := mkDetF32 c 0.06
-  let gb := pbGraph "unet_d2s"
-    #[pbVI "x" #[1, c, h, w]]
-    #[pbVI "y" #[1, c, h, w]]
-    #[
-      pbF32Tensor "w_enc" #[c, c, 3, 3] wEnc,
-      pbF32Tensor "b_enc" #[c] bEnc,
-      pbF32Tensor "w_down" #[4 * c, c, 3, 3] wDown,
-      pbF32Tensor "b_down" #[4 * c] bDown,
-      pbF32Tensor "w_out" #[c, c, 3, 3] wOut,
-      pbF32Tensor "b_out" #[c] bOut
-    ]
-    #[
-      pbNode "Conv" "enc" #["x", "w_enc", "b_enc"] #["enc_out"]
-        #[pbAttrInts "pads" #[1, 1, 1, 1]],
-      pbNode "Conv" "down" #["enc_out", "w_down", "b_down"] #["down_out"]
-        #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 1, 1]],
-      pbNode "Relu" "down_relu" #["down_out"] #["relu_out"],
-      pbNode "DepthToSpace" "d2s" #["relu_out"] #["up_out"]
-        #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"],
-      pbNode "Add" "skip_add" #["enc_out", "up_out"] #["merged"],
-      pbNode "Conv" "head" #["merged", "w_out", "b_out"] #["y"]
-        #[pbAttrInts "pads" #[1, 1, 1, 1]]
-    ]
-  let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
-  lowerOnnx model { target := target, allowViewOps := true }
-
 public def runVerifyTileViewTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- ==========================================================================
   -- Positive Tests (all seal via `verifyAndSealTiledWithViews` AND bit-exact!)
   -- ==========================================================================
-
-  -- P1: Exact ONNX U-Net with DepthToSpace(2, DCR) from `Test/SpatialTile.lean:464`
-  tasks := tasks.push (fun () => checkOk "verify-tile-view [pos]: ONNX U-Net with DepthToSpace(2) seals & matches monolithic 0-ULP bit-exact" (do
-    let lowered ← lowerUnetD2sOnnx .h17
-    let d : TensorDims := { c := 2, h := 64, w := 64 }
-    let sh : Shape4D := { n := 1, c := 2, h := 64, w := 64 }
-    let inBytes := mkSurfaceBytes d 73
-    let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
-    let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
-    let vt ← compileVerifiedSpatialTiledWithViews lowered.aneProgram (.grid { gridH := 2, gridW := 2 }) .off true
-    if vt.tiled.programs.size != 1 || vt.tiled.tiles.size != 4 then
-      throw s!"unet-d2s: expected 1 program & 4 tiles, got {vt.tiled.programs.size} & {vt.tiled.tiles.size}"
-    let stitched ← simulateTiled vt.tiled inBytes
-    assertBitExactSurface "verify-tile-view/unet-d2s" sh stitched monoOut
-  ))
-
-  -- P2: ONNX SpaceToDepth 2x2 (`s2dW` + `s2dH`) wrapped in Conv3x3 -> SpaceToDepth(2) -> Conv3x3
-  tasks := tasks.push (fun () => checkOk "verify-tile-view [pos]: SpaceToDepth(2x2) pipeline seals & matches monolithic 0-ULP bit-exact" (do
-    let c := 2; let h := 32; let w := 32
-    let inD : TensorDims := { c := c, h := h, w := w }
-    let outSh : Shape4D := { n := 1, c := 4 * c, h := h / 2, w := w / 2 }
-    let inBytes := mkSurfaceBytes inD 97
-    let w1 := mkDetF32 (c * c * 9) 0.06
-    let b1 := mkDetF32 c 0.05
-    let w2 := mkDetF32 ((4 * c) * (4 * c) * 9) 0.03
-    let b2 := mkDetF32 (4 * c) 0.04
-    let gb := pbGraph "s2d_net"
-      #[pbVI "x" #[1, c, h, w]]
-      #[pbVI "y" #[1, 4 * c, h / 2, w / 2]]
-      #[
-        pbF32Tensor "w1" #[c, c, 3, 3] w1,
-        pbF32Tensor "b1" #[c] b1,
-        pbF32Tensor "w2" #[4 * c, 4 * c, 3, 3] w2,
-        pbF32Tensor "b2" #[4 * c] b2
-      ]
-      #[
-        pbNode "Conv" "c1" #["x", "w1", "b1"] #["c1_out"] #[pbAttrInts "pads" #[1, 1, 1, 1]],
-        pbNode "SpaceToDepth" "s2d" #["c1_out"] #["s2d_out"] #[pbAttrInt "blocksize" 2],
-        pbNode "Conv" "c2" #["s2d_out", "w2", "b2"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
-      ]
-    let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
-    let lowered ← lowerOnnx model { target := .h17, allowViewOps := true }
-    let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
-    let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
-    let vt ← compileVerifiedSpatialTiledWithViews lowered.aneProgram (.grid { gridH := 2, gridW := 2 }) .off true
-    let stitched ← simulateTiled vt.tiled inBytes
-    assertBitExactSurface "verify-tile-view/s2d-2x2" outSh stitched monoOut
-  ))
-
-  -- P3: ONNX Nearest Upsample 2x2 (`upsampleW` + `upsampleH`) wrapped in Conv3x3 -> Upsample(2x2) -> Conv3x3
-  tasks := tasks.push (fun () => checkOk "verify-tile-view [pos]: nearest Upsample(2x2) pipeline seals & matches monolithic 0-ULP bit-exact" (do
-    let c := 2; let h := 16; let w := 16
-    let inD : TensorDims := { c := c, h := h, w := w }
-    let outSh : Shape4D := { n := 1, c := c, h := 2 * h, w := 2 * w }
-    let inBytes := mkSurfaceBytes inD 113
-    let w1 := mkDetF32 (c * c * 9) 0.05
-    let b1 := mkDetF32 c 0.07
-    let w2 := mkDetF32 (c * c * 9) 0.04
-    let b2 := mkDetF32 c 0.03
-    let gb := pbGraph "upsample_net"
-      #[pbVI "x" #[1, c, h, w]]
-      #[pbVI "y" #[1, c, 2 * h, 2 * w]]
-      #[
-        pbF32Tensor "w1" #[c, c, 3, 3] w1,
-        pbF32Tensor "b1" #[c] b1,
-        pbF32Tensor "scales" #[4] #[1.0, 1.0, 2.0, 2.0],
-        pbF32Tensor "w2" #[c, c, 3, 3] w2,
-        pbF32Tensor "b2" #[c] b2
-      ]
-      #[
-        pbNode "Conv" "c1" #["x", "w1", "b1"] #["c1_out"] #[pbAttrInts "pads" #[1, 1, 1, 1]],
-        pbNode "Resize" "up" #["c1_out", "", "scales"] #["up_out"]
-          #[pbAttrString "mode" "nearest", pbAttrString "coordinate_transformation_mode" "asymmetric",
-            pbAttrString "nearest_mode" "floor"],
-        pbNode "Conv" "c2" #["up_out", "w2", "b2"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
-      ]
-    let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
-    let lowered ← lowerOnnx model { target := .h17, allowViewOps := true }
-    let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
-    let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
-    let vt ← compileVerifiedSpatialTiledWithViews lowered.aneProgram (.grid { gridH := 2, gridW := 2 }) .off true
-    let stitched ← simulateTiled vt.tiled inBytes
-    assertBitExactSurface "verify-tile-view/upsample-2x2" outSh stitched monoOut
-  ))
 
   -- P4: H-strip (`stripAxis = 2`, `stripCount > 1`) tiled model
   tasks := tasks.push (fun () => checkOk "verify-tile-view [pos]: H-strip (stripAxis=2) tiled model seals & matches monolithic 0-ULP bit-exact" (do
@@ -465,20 +343,6 @@ public def runVerifyTileViewTests (parallel : Bool := true) : IO (Array TestResu
     ]
     expectNodesRejected "misaligned s2dH origin=3, b=2" "axis misalignment"
       (validateTileNodesWithViews env0 fNodes tNodes)
-  ))
-
-  -- N5: Non-trivial crop tamper (shifted `cropY`/`cropX` with in-bounds `outY0`/`outX0` on U-Net D2S)
-  tasks := tasks.push (fun () => checkOk "verify-tile-view [neg]: non-trivial crop tamper (shifted cropY/cropX with in-bounds outY0/outX0) is rejected" (do
-    let lowered ← lowerUnetD2sOnnx .h17
-    let tiled ← compileSpatialTiledAneProgram lowered.aneProgram (.grid { gridH := 2, gridW := 2 }) .off true
-    -- Tile 3 (`tile_1_1`) has `inY0=28, cropY=4, outY0=32, outH=32, p.outH=36`: shift `cropY` to 3 (still in bounds `3+32 <= 36`!)
-    let t3 := tiled.tiles[3]!
-    let badCropY := { tiled with tiles := tiled.tiles.set! 3 { t3 with cropY := t3.cropY - 1 } }
-    expectRejected "shifted cropY with in-bounds outY0" "crop/origin mismatch"
-      (verifyAndSealTiledWithViews lowered.aneProgram badCropY)
-    let badCropX := { tiled with tiles := tiled.tiles.set! 3 { t3 with cropX := t3.cropX - 1 } }
-    expectRejected "shifted cropX with in-bounds outX0" "crop/origin mismatch"
-      (verifyAndSealTiledWithViews lowered.aneProgram badCropX)
   ))
 
   -- N6: Dangling reference to a macro-internal value (`%1` or `%2` inside a 3-node `d2sH` macro)
