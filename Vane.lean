@@ -62,6 +62,7 @@ public import Vane.Frontend.VerifiedOpWave2
 public import Vane.Frontend.VerifiedOpWave3
 public import Vane.Frontend.VerifiedOpWave4
 public import Vane.Frontend.VerifiedOpWave5
+public import Vane.Frontend.VerifiedOpWave6
 public import Vane.Frontend.Lower
 public import Vane.Spec.Machine
 public import Vane.Spec.PeAneDesc
@@ -86,4 +87,5 @@ public import Vane.Spec.FrozenVerifiedOpWave3
 public import Vane.Spec.FrozenVerifiedOpWave4
 public import Vane.Spec.FrozenVerifiedOpWave4Math
 public import Vane.Spec.FrozenVerifiedOpWave5
+public import Vane.Spec.FrozenVerifiedOpWave6
 public import Vane.Proofs

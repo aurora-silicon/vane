@@ -32,9 +32,10 @@ class on single-fault mutation (zero `sorry`, standard axioms only):
 8. `war5104_rejected` — unmodelled `0x5104` register and unordered DRAM WAR without bit 5/22.
 9. `raceXE_neAfterPe_rejected` & `raceXE_peAfterNe_rejected` — cross-engine L2 overwrites
    without bit 5/22, plus weak wait bits 4/20 and `0x4148` wait-bit rejection.
-10. `raceT13_rejected`, `t13fix_accepted`, and `raceT13_h16_src2KindOnly_rejected` —
+10. `raceT13_rejected`, `t13fix_accepted`, and `t13_src2Kind_accepted` —
     PE→PE `src2Stage` over `resStage` without `0x4108` bit 22 / `0x4d04` kind, positive
-    control with `0x4108` bit 22, and H16 `src2Kind`-only rejection vs H17 acceptance.
+    control with `0x4108` bit 22, and positive control with `0x4d04` `depKind ∈ {1, 2}`
+    at `dist = 0` without `0x4108` bit 22 (uniform across both H16 and H17).
 -/
 
 namespace Vane.Proofs.HangZoo
@@ -1330,29 +1331,44 @@ private theorem war5104_l2_ok (w : Bool) : verifyL2LiveIntegrity (mkWar5104Footp
   simp [mkWar5104Footprints, Std.Legacy.Range.forIn_eq_forIn_range', List.range']; rfl
 
 theorem war5104_control_accepted :
-    verifyProgramHazards (mkWar5104Footprints true) .h16 = .ok () ∧
-    verifyProgramHazards (mkWar5104Footprints true) .h17 = .ok () := by
+    verifyProgramHazards (mkWar5104Footprints true) = .ok () := by
   have hHb01 : reachB (buildHBReachTables (mkWar5104Footprints true)).1 0 1 = true :=
     reachB_hb_of_step (by decide) rfl
   have hHb12 : reachB (buildHBReachTables (mkWar5104Footprints true)).1 1 2 = true :=
     reachB_hb_of_step (by decide) rfl
   have hHb02 : reachB (buildHBReachTables (mkWar5104Footprints true)).1 0 2 = true :=
     reachB_hb_of_step2 (b := 1) (by decide) rfl rfl
-  have hBoth : ∀ tgt, verifyProgramHazards (mkWar5104Footprints true) tgt = .ok () := fun tgt => by
-    unfold verifyProgramHazards; dsimp only
-    rw [bind_ok_eq (war5104_l2_ok true)]
-    have hPair : verifyPairwiseHazards (mkWar5104Footprints true)
-        (buildHBReachTables (mkWar5104Footprints true)).1
-        (buildHBReachTables (mkWar5104Footprints true)).2
-        (vLatestEngArrays (mkWar5104Footprints true)).1
-        (vLatestEngArrays (mkWar5104Footprints true)).2 tgt = .ok () := by
-      unfold verifyPairwiseHazards
-      apply checkRange_eq_ok; intro i hi1 hi2
-      have hi : i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi2; omega
-      rcases hi with rfl | rfl
-      · apply checkRange_eq_ok; intro k _ hk1
-        have hk : k = 0 := by omega
-        subst hk; dsimp only
+  unfold verifyProgramHazards; dsimp only
+  rw [bind_ok_eq (war5104_l2_ok true)]
+  have hPair : verifyPairwiseHazards (mkWar5104Footprints true)
+      (buildHBReachTables (mkWar5104Footprints true)).1
+      (buildHBReachTables (mkWar5104Footprints true)).2
+      (vLatestEngArrays (mkWar5104Footprints true)).1
+      (vLatestEngArrays (mkWar5104Footprints true)).2 = .ok () := by
+    unfold verifyPairwiseHazards
+    apply checkRange_eq_ok; intro i hi1 hi2
+    have hi : i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi2; omega
+    rcases hi with rfl | rfl
+    · apply checkRange_eq_ok; intro k _ hk1
+      have hk : k = 0 := by omega
+      subst hk; dsimp only
+      rw [bind_ok_eq (checkRange_eq_ok fun _ _ h => by simp [mkWar5104Footprints] at h)]
+      apply checkRange_eq_ok; intro ia _ hia
+      have hia0 : ia = 0 := by simp [mkWar5104Footprints] at hia; omega
+      subst hia0
+      apply checkRange_eq_ok; intro ib _ hib
+      have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
+      rcases hib' with rfl | rfl
+      · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
+            (vLatestEngArrays (mkWar5104Footprints true)).2[1]! 0 1
+            (mkWar5104Footprints true)[0]!.dramAccesses[0]! (mkWar5104Footprints true)[1]!.dramAccesses[0]! = true := by
+          unfold vDramPairOrdered; dsimp only; rw [hHb01]; rfl
+        rw [hO]; rfl
+      · rfl
+    · apply checkRange_eq_ok; intro k _ hk2
+      have hk : k = 0 ∨ k = 1 := by omega
+      rcases hk with rfl | rfl
+      · dsimp only
         rw [bind_ok_eq (checkRange_eq_ok fun _ _ h => by simp [mkWar5104Footprints] at h)]
         apply checkRange_eq_ok; intro ia _ hia
         have hia0 : ia = 0 := by simp [mkWar5104Footprints] at hia; omega
@@ -1360,132 +1376,113 @@ theorem war5104_control_accepted :
         apply checkRange_eq_ok; intro ib _ hib
         have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
         rcases hib' with rfl | rfl
-        · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
-              (vLatestEngArrays (mkWar5104Footprints true)).2[1]! 0 1
-              (mkWar5104Footprints true)[0]!.dramAccesses[0]! (mkWar5104Footprints true)[1]!.dramAccesses[0]! tgt = true := by
-            unfold vDramPairOrdered; dsimp only; rw [hHb01]; cases tgt <;> rfl
-          rw [hO]; rfl
         · rfl
-      · apply checkRange_eq_ok; intro k _ hk2
-        have hk : k = 0 ∨ k = 1 := by omega
-        rcases hk with rfl | rfl
-        · dsimp only
-          rw [bind_ok_eq (checkRange_eq_ok fun _ _ h => by simp [mkWar5104Footprints] at h)]
-          apply checkRange_eq_ok; intro ia _ hia
-          have hia0 : ia = 0 := by simp [mkWar5104Footprints] at hia; omega
-          subst hia0
-          apply checkRange_eq_ok; intro ib _ hib
+        · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
+              (vLatestEngArrays (mkWar5104Footprints true)).2[2]! 0 2
+              (mkWar5104Footprints true)[0]!.dramAccesses[0]! (mkWar5104Footprints true)[2]!.dramAccesses[1]! = true := by
+            unfold vDramPairOrdered; dsimp only; rw [hHb02]; rfl
+          rw [hO]; rfl
+      · dsimp only
+        rw [bind_ok_eq (checkRange_eq_ok fun _ _ h => by simp [mkWar5104Footprints] at h)]
+        apply checkRange_eq_ok; intro ia _ hia
+        have hia' : ia = 0 ∨ ia = 1 := by simp [mkWar5104Footprints] at hia; omega
+        rcases hia' with rfl | rfl
+        · apply checkRange_eq_ok; intro ib _ hib
           have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
           rcases hib' with rfl | rfl
           · rfl
           · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
-                (vLatestEngArrays (mkWar5104Footprints true)).2[2]! 0 2
-                (mkWar5104Footprints true)[0]!.dramAccesses[0]! (mkWar5104Footprints true)[2]!.dramAccesses[1]! tgt = true := by
-              unfold vDramPairOrdered; dsimp only; rw [hHb02]; cases tgt <;> rfl
+                (vLatestEngArrays (mkWar5104Footprints true)).2[2]! 1 2
+                (mkWar5104Footprints true)[1]!.dramAccesses[0]! (mkWar5104Footprints true)[2]!.dramAccesses[1]! = true := by
+              unfold vDramPairOrdered; dsimp only; rw [hHb12]; rfl
             rw [hO]; rfl
-        · dsimp only
-          rw [bind_ok_eq (checkRange_eq_ok fun _ _ h => by simp [mkWar5104Footprints] at h)]
-          apply checkRange_eq_ok; intro ia _ hia
-          have hia' : ia = 0 ∨ ia = 1 := by simp [mkWar5104Footprints] at hia; omega
-          rcases hia' with rfl | rfl
-          · apply checkRange_eq_ok; intro ib _ hib
-            have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
-            rcases hib' with rfl | rfl
-            · rfl
-            · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
-                  (vLatestEngArrays (mkWar5104Footprints true)).2[2]! 1 2
-                  (mkWar5104Footprints true)[1]!.dramAccesses[0]! (mkWar5104Footprints true)[2]!.dramAccesses[1]! tgt = true := by
-                unfold vDramPairOrdered; dsimp only; rw [hHb12]; cases tgt <;> rfl
-              rw [hO]; rfl
-          · apply checkRange_eq_ok; intro ib _ hib
-            have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
-            rcases hib' with rfl | rfl
-            · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
-                  (vLatestEngArrays (mkWar5104Footprints true)).2[2]! 1 2
-                  (mkWar5104Footprints true)[1]!.dramAccesses[1]! (mkWar5104Footprints true)[2]!.dramAccesses[0]! tgt = true := by
-                unfold vDramPairOrdered; dsimp only; rw [hHb12]; cases tgt <;> rfl
-              rw [hO]; rfl
-            · rfl
-    rw [bind_ok_eq hPair]
-    have hScr : verifyScratchReadIntegrity (mkWar5104Footprints true) = .ok () := by
-      unfold verifyScratchReadIntegrity
-      apply checkRange_eq_ok; intro i _ hi
-      have hi' : i = 0 ∨ i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi; omega
-      rcases hi' with rfl | rfl | rfl
-      · apply checkRange_eq_ok; intro ib _ hib
-        have hib0 : ib = 0 := by simp [mkWar5104Footprints] at hib; omega
-        subst hib0; rfl
-      · apply checkRange_eq_ok; intro ib _ hib
-        have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
-        rcases hib' with rfl | rfl
-        · have hCol : collectPriorScratchWriters (mkWar5104Footprints true)
-              (mkWar5104Footprints true)[1]!.dramAccesses[0]! 0 1 #[] =
-              #[(0, { resource := .scratch, lo := 0, hi := 1024, isWrite := true, port := .resDma, coverage := .dense 0 1024 })] := by
-            rw [collectPriorScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_right (by decide)]
-            rw [collectPriorScratchWriters]; rw [dite_eq_right (by decide)]; rfl
-          dsimp only; rw [hCol]
-          have hCov : intervalsCover (effectiveCoveredIntervals [.dense 0 1024]) 0 1024 = true := by decide
-          rw [ite_eq_left (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide),
-              ite_eq_right (by decide)]
-          change (if (!intervalsCover (effectiveCoveredIntervals [.dense 0 1024]) 0 1024) = true then _ else _) = Except.ok ()
-          rw [hCov, ite_eq_right (by decide), ite_eq_right (by decide)]
-          refine (bind_ok_eq (checkRange_eq_ok fun idx _ hidx => by have h0 : idx = 0 := (by simpa using hidx); subst h0; rfl)).trans ?_
-          simp [Std.Legacy.Range.forIn_eq_forIn_range']; rfl
-        · rfl
-      · apply checkRange_eq_ok; intro ib _ hib
-        have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
-        rcases hib' with rfl | rfl
-        · have hCol : collectPriorScratchWriters (mkWar5104Footprints true)
-              (mkWar5104Footprints true)[2]!.dramAccesses[0]! 0 2 #[] =
-              #[(1, { resource := .scratch, lo := 1024, hi := 2048, isWrite := true, port := .resDma, coverage := .dense 1024 2048 })] := by
-            rw [collectPriorScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_right (by decide)]
-            rw [collectPriorScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
-            rw [collectTaskScratchWriters]; rw [dite_eq_right (by decide)]
-            rw [collectPriorScratchWriters]; rw [dite_eq_right (by decide)]; rfl
-          dsimp only; rw [hCol]
-          have hCov : intervalsCover (effectiveCoveredIntervals [.dense 1024 2048]) 1024 2048 = true := by decide
-          rw [ite_eq_left (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide),
-              ite_eq_right (by decide)]
-          change (if (!intervalsCover (effectiveCoveredIntervals [.dense 1024 2048]) 1024 2048) = true then _ else _) = Except.ok ()
-          rw [hCov, ite_eq_right (by decide), ite_eq_right (by decide)]
-          refine (bind_ok_eq (checkRange_eq_ok fun idx _ hidx => by have h0 : idx = 0 := (by simpa using hidx); subst h0; rfl)).trans ?_
-          simp [Std.Legacy.Range.forIn_eq_forIn_range']; rfl
-        · rfl
-    rw [bind_ok_eq hScr]
-    have hIntra : verifyIntraTaskScratch (mkWar5104Footprints true) = .ok () := by
-      unfold verifyIntraTaskScratch
-      apply checkRange_eq_ok; intro i _ hi
-      have hi' : i = 0 ∨ i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi; omega
-      rcases hi' with rfl | rfl | rfl
-      · apply checkRange_eq_ok; intro i1 _ hi1
-        apply checkRange_eq_ok; intro i2 h12 hi2; simp [mkWar5104Footprints] at hi1 hi2; omega
-      · apply checkRange_eq_ok; intro i1 _ hi1
-        apply checkRange_eq_ok; intro i2 h12 hi2
-        have h10 : i1 = 0 := by simp [mkWar5104Footprints] at hi1 hi2; omega
-        have h21 : i2 = 1 := by simp [mkWar5104Footprints] at hi2; omega
-        subst h10 h21; rfl
-      · apply checkRange_eq_ok; intro i1 _ hi1
-        apply checkRange_eq_ok; intro i2 h12 hi2
-        have h10 : i1 = 0 := by simp [mkWar5104Footprints] at hi1 hi2; omega
-        have h21 : i2 = 1 := by simp [mkWar5104Footprints] at hi2; omega
-        subst h10 h21; rfl
-    rw [bind_ok_eq hIntra]
-    unfold verifyNeMatmulKeepLive
+        · apply checkRange_eq_ok; intro ib _ hib
+          have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
+          rcases hib' with rfl | rfl
+          · have hO : vDramPairOrdered (mkWar5104Footprints true) (buildHBReachTables (mkWar5104Footprints true)).1
+                (vLatestEngArrays (mkWar5104Footprints true)).2[2]! 1 2
+                (mkWar5104Footprints true)[1]!.dramAccesses[1]! (mkWar5104Footprints true)[2]!.dramAccesses[0]! = true := by
+              unfold vDramPairOrdered; dsimp only; rw [hHb12]; rfl
+            rw [hO]; rfl
+          · rfl
+  rw [bind_ok_eq hPair]
+  have hScr : verifyScratchReadIntegrity (mkWar5104Footprints true) = .ok () := by
+    unfold verifyScratchReadIntegrity
     apply checkRange_eq_ok; intro i _ hi
     have hi' : i = 0 ∨ i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi; omega
-    rcases hi' with rfl | rfl | rfl <;> rfl
-  exact ⟨hBoth .h16, hBoth .h17⟩
+    rcases hi' with rfl | rfl | rfl
+    · apply checkRange_eq_ok; intro ib _ hib
+      have hib0 : ib = 0 := by simp [mkWar5104Footprints] at hib; omega
+      subst hib0; rfl
+    · apply checkRange_eq_ok; intro ib _ hib
+      have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
+      rcases hib' with rfl | rfl
+      · have hCol : collectPriorScratchWriters (mkWar5104Footprints true)
+            (mkWar5104Footprints true)[1]!.dramAccesses[0]! 0 1 #[] =
+            #[(0, { resource := .scratch, lo := 0, hi := 1024, isWrite := true, port := .resDma, coverage := .dense 0 1024 })] := by
+          rw [collectPriorScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_right (by decide)]
+          rw [collectPriorScratchWriters]; rw [dite_eq_right (by decide)]; rfl
+        dsimp only; rw [hCol]
+        have hCov : intervalsCover (effectiveCoveredIntervals [.dense 0 1024]) 0 1024 = true := by decide
+        rw [ite_eq_left (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide),
+            ite_eq_right (by decide)]
+        change (if (!intervalsCover (effectiveCoveredIntervals [.dense 0 1024]) 0 1024) = true then _ else _) = Except.ok ()
+        rw [hCov, ite_eq_right (by decide), ite_eq_right (by decide)]
+        refine (bind_ok_eq (checkRange_eq_ok fun idx _ hidx => by have h0 : idx = 0 := (by simpa using hidx); subst h0; rfl)).trans ?_
+        simp [Std.Legacy.Range.forIn_eq_forIn_range']; rfl
+      · rfl
+    · apply checkRange_eq_ok; intro ib _ hib
+      have hib' : ib = 0 ∨ ib = 1 := by simp [mkWar5104Footprints] at hib; omega
+      rcases hib' with rfl | rfl
+      · have hCol : collectPriorScratchWriters (mkWar5104Footprints true)
+            (mkWar5104Footprints true)[2]!.dramAccesses[0]! 0 2 #[] =
+            #[(1, { resource := .scratch, lo := 1024, hi := 2048, isWrite := true, port := .resDma, coverage := .dense 1024 2048 })] := by
+          rw [collectPriorScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_right (by decide)]
+          rw [collectPriorScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_left (by decide)]
+          rw [collectTaskScratchWriters]; rw [dite_eq_right (by decide)]
+          rw [collectPriorScratchWriters]; rw [dite_eq_right (by decide)]; rfl
+        dsimp only; rw [hCol]
+        have hCov : intervalsCover (effectiveCoveredIntervals [.dense 1024 2048]) 1024 2048 = true := by decide
+        rw [ite_eq_left (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide),
+            ite_eq_right (by decide)]
+        change (if (!intervalsCover (effectiveCoveredIntervals [.dense 1024 2048]) 1024 2048) = true then _ else _) = Except.ok ()
+        rw [hCov, ite_eq_right (by decide), ite_eq_right (by decide)]
+        refine (bind_ok_eq (checkRange_eq_ok fun idx _ hidx => by have h0 : idx = 0 := (by simpa using hidx); subst h0; rfl)).trans ?_
+        simp [Std.Legacy.Range.forIn_eq_forIn_range']; rfl
+      · rfl
+  rw [bind_ok_eq hScr]
+  have hIntra : verifyIntraTaskScratch (mkWar5104Footprints true) = .ok () := by
+    unfold verifyIntraTaskScratch
+    apply checkRange_eq_ok; intro i _ hi
+    have hi' : i = 0 ∨ i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi; omega
+    rcases hi' with rfl | rfl | rfl
+    · apply checkRange_eq_ok; intro i1 _ hi1
+      apply checkRange_eq_ok; intro i2 h12 hi2; simp [mkWar5104Footprints] at hi1 hi2; omega
+    · apply checkRange_eq_ok; intro i1 _ hi1
+      apply checkRange_eq_ok; intro i2 h12 hi2
+      have h10 : i1 = 0 := by simp [mkWar5104Footprints] at hi1 hi2; omega
+      have h21 : i2 = 1 := by simp [mkWar5104Footprints] at hi2; omega
+      subst h10 h21; rfl
+    · apply checkRange_eq_ok; intro i1 _ hi1
+      apply checkRange_eq_ok; intro i2 h12 hi2
+      have h10 : i1 = 0 := by simp [mkWar5104Footprints] at hi1 hi2; omega
+      have h21 : i2 = 1 := by simp [mkWar5104Footprints] at hi2; omega
+      subst h10 h21; rfl
+  rw [bind_ok_eq hIntra]
+  unfold verifyNeMatmulKeepLive
+  apply checkRange_eq_ok; intro i _ hi
+  have hi' : i = 0 ∨ i = 1 ∨ i = 2 := by simp [mkWar5104Footprints] at hi; omega
+  rcases hi' with rfl | rfl | rfl <;> rfl
 
 theorem war5104_rejected :
     isError (verifyPeTaskMulti 1 false false hang4114Info war5104RegWitness) = true ∧
-    isError (verifyProgramHazards (mkWar5104Footprints false) .h16) = true ∧
-    isError (verifyProgramHazards (mkWar5104Footprints false) .h17) = true := by
+    isError (verifyProgramHazards (mkWar5104Footprints false)) = true := by
   have hReg : isError (verifyPeTaskMulti 1 false false hang4114Info war5104RegWitness) = true := by
     refine isError_of_ne_ok fun fp hVer => ?_
     have hPe0 : vDecodePeCtrl war5104RegWitness.writes #[peCommonOneSrcValue, peCommonTwoSrcValue] s!"task {war5104RegWitness.taskIndex} (PE)" = .ok (peCommonOneSrcValue, 9, 0) :=
@@ -1499,7 +1496,7 @@ theorem war5104_rejected :
     reachB_hb_of_step (by decide) rfl
   have hHb12f : reachB (buildHBReachTables (mkWar5104Footprints false)).1 1 2 = false :=
     reachB_hb_false_succ (by decide) rfl
-  have hWar : ∀ tgt, isError (verifyProgramHazards (mkWar5104Footprints false) tgt) = true := fun tgt => by
+  have hWar : isError (verifyProgramHazards (mkWar5104Footprints false)) = true := by
     unfold verifyProgramHazards; dsimp only
     rw [bind_ok_eq (war5104_l2_ok false)]
     apply bind_err_eq
@@ -1520,8 +1517,8 @@ theorem war5104_rejected :
       rcases hib' with rfl | rfl
       · have hO : vDramPairOrdered (mkWar5104Footprints false) (buildHBReachTables (mkWar5104Footprints false)).1
             (vLatestEngArrays (mkWar5104Footprints false)).2[1]! 0 1
-            (mkWar5104Footprints false)[0]!.dramAccesses[0]! (mkWar5104Footprints false)[1]!.dramAccesses[0]! tgt = true := by
-          unfold vDramPairOrdered; dsimp only; rw [hHb01f]; cases tgt <;> rfl
+            (mkWar5104Footprints false)[0]!.dramAccesses[0]! (mkWar5104Footprints false)[1]!.dramAccesses[0]! = true := by
+          unfold vDramPairOrdered; dsimp only; rw [hHb01f]; rfl
         rw [hO]; rfl
       · rfl
     · apply checkRange_err_at (k := 1) (by omega) (by decide)
@@ -1538,8 +1535,8 @@ theorem war5104_rejected :
         · rfl
         · have hO : vDramPairOrdered (mkWar5104Footprints false) (buildHBReachTables (mkWar5104Footprints false)).1
               (vLatestEngArrays (mkWar5104Footprints false)).2[2]! 0 2
-              (mkWar5104Footprints false)[0]!.dramAccesses[0]! (mkWar5104Footprints false)[2]!.dramAccesses[1]! tgt = true := by
-            unfold vDramPairOrdered; dsimp only; rw [hHb02f]; cases tgt <;> rfl
+              (mkWar5104Footprints false)[0]!.dramAccesses[0]! (mkWar5104Footprints false)[2]!.dramAccesses[1]! = true := by
+            unfold vDramPairOrdered; dsimp only; rw [hHb02f]; rfl
           rw [hO]; rfl
       · dsimp only
         rw [bind_ok_eq (checkRange_eq_ok fun _ _ h => by simp [mkWar5104Footprints] at h)]
@@ -1549,10 +1546,10 @@ theorem war5104_rejected :
           subst this; rfl
         · have hF : vDramPairOrdered (mkWar5104Footprints false) (buildHBReachTables (mkWar5104Footprints false)).1
               (vLatestEngArrays (mkWar5104Footprints false)).2[2]! 1 2
-              (mkWar5104Footprints false)[1]!.dramAccesses[0]! (mkWar5104Footprints false)[2]!.dramAccesses[1]! tgt = false := by
-            unfold vDramPairOrdered; dsimp only; rw [hHb12f]; cases tgt <;> rfl
+              (mkWar5104Footprints false)[1]!.dramAccesses[0]! (mkWar5104Footprints false)[2]!.dramAccesses[1]! = false := by
+            unfold vDramPairOrdered; dsimp only; rw [hHb12f]; rfl
           rw [hF]; rfl
-  exact ⟨hReg, hWar .h16, hWar .h17⟩
+  exact ⟨hReg, hWar⟩
 
 -- ============================================================================
 -- Class 9: `raceXE` (NE-after-PE & PE-after-NE cross-engine L2 overwrites,
@@ -1581,7 +1578,7 @@ def mkRaceXePeAfterNe (hasWaitNe5 : Bool) : Array VerifiedTaskFootprint := #[
     sync := { src1WaitNe5 := hasWaitNe5 } }
 ]
 
-private theorem twoTaskNoDram_hazOk (fps : Array VerifiedTaskFootprint) (tgt : Target)
+private theorem twoTaskNoDram_hazOk (fps : Array VerifiedTaskFootprint)
     (hSz : fps.size = 2)
     (hL2Int : verifyL2LiveIntegrity fps = .ok ())
     (hNoDram0 : fps[0]!.dramAccesses.size = 0)
@@ -1593,12 +1590,12 @@ private theorem twoTaskNoDram_hazOk (fps : Array VerifiedTaskFootprint) (tgt : T
       let b := fps[1]!.l2Accesses[ib]!
       ((a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi) = true →
       vL2PairOrdered fps (buildHBReachTables fps).1 (buildHBReachTables fps).2
-        (vLatestEngArrays fps).1[1]! (vLatestEngArrays fps).2[1]! 0 1 a b tgt = true) :
-    verifyProgramHazards fps tgt = .ok () := by
+        (vLatestEngArrays fps).1[1]! (vLatestEngArrays fps).2[1]! 0 1 a b = true) :
+    verifyProgramHazards fps = .ok () := by
   unfold verifyProgramHazards; dsimp only
   rw [bind_ok_eq hL2Int]
   have hPair : verifyPairwiseHazards fps (buildHBReachTables fps).1 (buildHBReachTables fps).2
-      (vLatestEngArrays fps).1 (vLatestEngArrays fps).2 tgt = .ok () := by
+      (vLatestEngArrays fps).1 (vLatestEngArrays fps).2 = .ok () := by
     unfold verifyPairwiseHazards
     apply checkRange_eq_ok; intro i hi1 hi2
     have hi : i = 1 := by omega
@@ -1612,7 +1609,7 @@ private theorem twoTaskNoDram_hazOk (fps : Array VerifiedTaskFootprint) (tgt : T
           let b := fps[1]!.l2Accesses[ib]!
           if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
             if !vL2PairOrdered fps (buildHBReachTables fps).1 (buildHBReachTables fps).2
-                (vLatestEngArrays fps).1[1]! (vLatestEngArrays fps).2[1]! 0 1 a b tgt then
+                (vLatestEngArrays fps).1[1]! (vLatestEngArrays fps).2[1]! 0 1 a b then
               let xeTag := if fps[0]!.engine != fps[1]!.engine then " [XE cross-engine]" else ""
               let src2Tag := if fps[1]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then " [src2AheadPE]" else ""
               let stageAheadTag := if b.role == .src1Stage && a.role == .resStage then " [srcStageAhead]" else ""
@@ -1657,36 +1654,33 @@ private theorem xePeAfterNe_l2_ok (w : Bool) : verifyL2LiveIntegrity (mkRaceXePe
   unfold verifyL2LiveIntegrity; simp [mkRaceXePeAfterNe, Std.Legacy.Range.forIn_eq_forIn_range', List.range']; rfl
 
 theorem raceXE_controls_accepted :
-    verifyProgramHazards (mkRaceXeNeAfterPe true) .h16 = .ok () ∧
-    verifyProgramHazards (mkRaceXeNeAfterPe true) .h17 = .ok () ∧
-    verifyProgramHazards (mkRaceXePeAfterNe true) .h16 = .ok () ∧
-    verifyProgramHazards (mkRaceXePeAfterNe true) .h17 = .ok () ∧
+    verifyProgramHazards (mkRaceXeNeAfterPe true) = .ok () ∧
+    verifyProgramHazards (mkRaceXePeAfterNe true) = .ok () ∧
     isOk (vDecodeSrcPortCfg "src1Cfg" 0x00400142 false false true "task 1") = true ∧
     isOk (vDecodeSrcPortCfg "src1Cfg" 0x00000162 false true false "task 1") = true ∧
     isOk (vDecodeResPortCfg 0x0000014a false true "task 1") = true := by
-  have h1 : ∀ tgt, verifyProgramHazards (mkRaceXeNeAfterPe true) tgt = .ok () := fun tgt =>
-    twoTaskNoDram_hazOk _ tgt rfl (xeNeAfterPe_l2_ok true) rfl rfl rfl rfl
+  have h1 : verifyProgramHazards (mkRaceXeNeAfterPe true) = .ok () :=
+    twoTaskNoDram_hazOk _ rfl (xeNeAfterPe_l2_ok true) rfl rfl rfl rfl
       fun ia hia ib hib _ => by
         have ha0 : ia = 0 := by simp [mkRaceXeNeAfterPe] at hia; omega
         have hb0 : ib = 0 := by simp [mkRaceXeNeAfterPe] at hib; omega
         subst ha0 hb0
         rw [(Vane.Proofs.vLatestEngArrays_eq _).2.2.2 1 (by decide)]
-        unfold vL2PairOrdered vSrc1Wait22 vSrc1Wait5; cases tgt <;> rfl
-  have h2 : ∀ tgt, verifyProgramHazards (mkRaceXePeAfterNe true) tgt = .ok () := fun tgt =>
-    twoTaskNoDram_hazOk _ tgt rfl (xePeAfterNe_l2_ok true) rfl rfl rfl rfl
+        unfold vL2PairOrdered vSrc1Wait22 vSrc1Wait5; rfl
+  have h2 : verifyProgramHazards (mkRaceXePeAfterNe true) = .ok () :=
+    twoTaskNoDram_hazOk _ rfl (xePeAfterNe_l2_ok true) rfl rfl rfl rfl
       fun ia hia ib hib _ => by
         have ha0 : ia = 0 := by simp [mkRaceXePeAfterNe] at hia; omega
         have hb0 : ib = 0 := by simp [mkRaceXePeAfterNe] at hib; omega
         subst ha0 hb0
-        unfold vL2PairOrdered vSrc1Wait5; cases tgt <;> rfl
-  exact ⟨h1 .h16, h1 .h17, h2 .h16, h2 .h17, rfl, rfl, rfl⟩
+        unfold vL2PairOrdered vSrc1Wait5; rfl
+  exact ⟨h1, h2, rfl, rfl, rfl⟩
 
 theorem raceXE_neAfterPe_rejected :
-    isError (verifyProgramHazards (mkRaceXeNeAfterPe false) .h16) = true ∧
-    isError (verifyProgramHazards (mkRaceXeNeAfterPe false) .h17) = true ∧
+    isError (verifyProgramHazards (mkRaceXeNeAfterPe false)) = true ∧
     isError (vDecodeSrcPortCfg "src1Cfg" 0x00100142 false false true "task 1") = true ∧
     isError (vDecodeResPortCfg 0x0040014a false true "task 1") = true := by
-  have hErr : ∀ tgt, isError (verifyProgramHazards (mkRaceXeNeAfterPe false) tgt) = true := fun tgt => by
+  have hErr : isError (verifyProgramHazards (mkRaceXeNeAfterPe false)) = true := by
     unfold verifyProgramHazards; dsimp only
     rw [bind_ok_eq (xeNeAfterPe_l2_ok false)]
     apply bind_err_eq
@@ -1696,15 +1690,14 @@ theorem raceXE_neAfterPe_rejected :
     apply bind_err_eq
     apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
     apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    cases tgt <;> rfl
-  exact ⟨hErr .h16, hErr .h17, rfl, rfl⟩
+    rfl
+  exact ⟨hErr, rfl, rfl⟩
 
 theorem raceXE_peAfterNe_rejected :
-    isError (verifyProgramHazards (mkRaceXePeAfterNe false) .h16) = true ∧
-    isError (verifyProgramHazards (mkRaceXePeAfterNe false) .h17) = true ∧
+    isError (verifyProgramHazards (mkRaceXePeAfterNe false)) = true ∧
     isError (vDecodeSrcPortCfg "src1Cfg" 0x00000152 false true false "task 1") = true ∧
     isError (vDecodeResPortCfg 0x0000016a false true "task 1") = true := by
-  have hErr : ∀ tgt, isError (verifyProgramHazards (mkRaceXePeAfterNe false) tgt) = true := fun tgt => by
+  have hErr : isError (verifyProgramHazards (mkRaceXePeAfterNe false)) = true := by
     unfold verifyProgramHazards; dsimp only
     rw [bind_ok_eq (xePeAfterNe_l2_ok false)]
     apply bind_err_eq
@@ -1714,12 +1707,12 @@ theorem raceXE_peAfterNe_rejected :
     apply bind_err_eq
     apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
     apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    cases tgt <;> rfl
-  exact ⟨hErr .h16, hErr .h17, rfl, rfl⟩
+    rfl
+  exact ⟨hErr, rfl, rfl⟩
 
 -- ============================================================================
 -- Class 10: `raceT13` (PE->PE `src2Stage` over `resStage` without `0x4108` bit 22 / `0x4d04` kind,
---            positive `t13fix_accepted`, and H16 `src2Kind`-only rejection)
+--            positive `t13fix_accepted`, and `t13_src2Kind_accepted` for `depKind ∈ {1, 2}`)
 -- ============================================================================
 
 def mkRaceT13 (src2WaitPe22 : Bool) (src2DepKind : Nat) : Array VerifiedTaskFootprint := #[
@@ -1746,55 +1739,45 @@ private theorem t13_l2_ok (w : Bool) (dk : Nat) : verifyL2LiveIntegrity (mkRaceT
   unfold verifyL2LiveIntegrity; simp [mkRaceT13, Std.Legacy.Range.forIn_eq_forIn_range', List.range']; rfl
 
 theorem raceT13_rejected :
-    isError (verifyProgramHazards (mkRaceT13 false 0) .h16) = true ∧
-    isError (verifyProgramHazards (mkRaceT13 false 0) .h17) = true := by
-  have hErr : ∀ tgt, isError (verifyProgramHazards (mkRaceT13 false 0) tgt) = true := fun tgt => by
-    unfold verifyProgramHazards; dsimp only
-    rw [bind_ok_eq (t13_l2_ok false 0)]
-    apply bind_err_eq
-    unfold verifyPairwiseHazards
-    apply checkRange_err_at (k := 1) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    apply bind_err_eq
-    apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    apply checkRange_err_at (k := 1) (by omega) (by decide)
-    · intro ib _ hib; have : ib = 0 := by omega
-      subst this; rfl
-    · cases tgt <;> rfl
-  exact ⟨hErr .h16, hErr .h17⟩
+    isError (verifyProgramHazards (mkRaceT13 false 0)) = true := by
+  unfold verifyProgramHazards; dsimp only
+  rw [bind_ok_eq (t13_l2_ok false 0)]
+  apply bind_err_eq
+  unfold verifyPairwiseHazards
+  apply checkRange_err_at (k := 1) (by omega) (by decide) (fun _ h1 h2 => by omega)
+  apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
+  apply bind_err_eq
+  apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
+  apply checkRange_err_at (k := 1) (by omega) (by decide)
+  · intro ib _ hib; have : ib = 0 := by omega
+    subst this; rfl
+  · rfl
 
 theorem t13fix_accepted :
-    verifyProgramHazards (mkRaceT13 true 0) .h16 = .ok () ∧
-    verifyProgramHazards (mkRaceT13 true 0) .h17 = .ok () := by
-  have hOk : ∀ tgt, verifyProgramHazards (mkRaceT13 true 0) tgt = .ok () := fun tgt =>
-    twoTaskNoDram_hazOk _ tgt rfl (t13_l2_ok true 0) rfl rfl rfl rfl
+    verifyProgramHazards (mkRaceT13 true 0) = .ok () :=
+  twoTaskNoDram_hazOk _ rfl (t13_l2_ok true 0) rfl rfl rfl rfl
+    fun ia hia ib hib hOv => by
+      have ha0 : ia = 0 := by simp [mkRaceT13] at hia; omega
+      have hb' : ib = 0 ∨ ib = 1 := by simp [mkRaceT13] at hib; omega
+      subst ha0
+      rcases hb' with rfl | rfl
+      · simp [mkRaceT13, vIntervalsOverlap] at hOv
+      · rw [(Vane.Proofs.vLatestEngArrays_eq _).2.2.2 1 (by decide)]
+        unfold vL2PairOrdered vSrc2Wait22; rfl
+
+theorem t13_src2Kind_accepted :
+    verifyProgramHazards (mkRaceT13 false 1) = .ok () ∧
+    verifyProgramHazards (mkRaceT13 false 2) = .ok () := by
+  constructor
+  · exact twoTaskNoDram_hazOk _ rfl (t13_l2_ok false 1) rfl rfl rfl rfl
       fun ia hia ib hib hOv => by
         have ha0 : ia = 0 := by simp [mkRaceT13] at hia; omega
         have hb' : ib = 0 ∨ ib = 1 := by simp [mkRaceT13] at hib; omega
         subst ha0
         rcases hb' with rfl | rfl
         · simp [mkRaceT13, vIntervalsOverlap] at hOv
-        · rw [(Vane.Proofs.vLatestEngArrays_eq _).2.2.2 1 (by decide)]
-          unfold vL2PairOrdered vSrc2Wait22; cases tgt <;> rfl
-  exact ⟨hOk .h16, hOk .h17⟩
-
-theorem raceT13_h16_src2KindOnly_rejected :
-    isError (verifyProgramHazards (mkRaceT13 false 2) .h16) = true ∧
-    verifyProgramHazards (mkRaceT13 false 2) .h17 = .ok () := by
-  constructor
-  · unfold verifyProgramHazards; dsimp only
-    rw [bind_ok_eq (t13_l2_ok false 2)]
-    apply bind_err_eq
-    unfold verifyPairwiseHazards
-    apply checkRange_err_at (k := 1) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    apply bind_err_eq
-    apply checkRange_err_at (k := 0) (by omega) (by decide) (fun _ h1 h2 => by omega)
-    apply checkRange_err_at (k := 1) (by omega) (by decide)
-    · intro ib _ hib; have : ib = 0 := by omega
-      subst this; rfl
-    · rfl
-  · exact twoTaskNoDram_hazOk _ .h17 rfl (t13_l2_ok false 2) rfl rfl rfl rfl
+        · unfold vL2PairOrdered vSrc2Kind; rfl
+  · exact twoTaskNoDram_hazOk _ rfl (t13_l2_ok false 2) rfl rfl rfl rfl
       fun ia hia ib hib hOv => by
         have ha0 : ia = 0 := by simp [mkRaceT13] at hia; omega
         have hb' : ib = 0 ∨ ib = 1 := by simp [mkRaceT13] at hib; omega

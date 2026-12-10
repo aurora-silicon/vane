@@ -1458,7 +1458,7 @@ theorem verifyHwxTasksWithFootprints_props
   simp only [hCondHaz, ↓reduceIte] at h6; clear hCondHaz hTotNe0
   obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, hHaz, hExtChk, hRel, hPure⟩ := except_bind_3 h6; clear h6 hRel
   cases hPure
-  refine ⟨hSzMatch.1, ?_, verifyProgramHazards_weaken_h17 _ info.target hHaz⟩
+  refine ⟨hSzMatch.1, ?_, hHaz⟩
   intro i hi p hp
   have hiOk := checkRange_ok_cs hExtChk i (Nat.zero_le i) hi
   rw [hp] at hiOk; dsimp only at hiOk

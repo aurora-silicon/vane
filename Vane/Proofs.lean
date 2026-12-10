@@ -39,4 +39,5 @@ public import Vane.Proofs.UnifiedChain
 public import Vane.Proofs.VerifiedOpWave3
 public import Vane.Proofs.VerifiedOpWave4
 public import Vane.Proofs.VerifiedOpWave5
+public import Vane.Proofs.VerifiedOpWave6
 public import Vane.Proofs.HangZoo

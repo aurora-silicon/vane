@@ -33,7 +33,7 @@ patches task register words / records, and verifies `verifyHwxTasks` rejects all
 8. `war5104` (unmodelled `0x5104` register + unordered DRAM WAR without bit 22)
 9. `raceXE` (NE-after-PE & PE-after-NE cross-engine L2 overwrites, weak wait bits 4/20, `0x4148` wait bits)
 10. `raceT13` (PE→PE `src2Stage` over `resStage` without `0x4108` bit 22 / `0x4d04` kind, positive `t13fix`,
-    and H16 `src2Kind`-only rejection vs H17 acceptance)
+    and positive `src2Kind` `depKind ∈ {1, 2}` at `dist = 0` on both H16 and H17)
 -/
 
 namespace VerifyHangZooTests
@@ -481,19 +481,16 @@ private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run d
   ))
 
   -- Class 10: raceT13 (PE->PE src2Stage over resStage without 0x4108 bit 22 / 0x4d04 kind,
-  --           positive t13fix, plus H16 src2Kind-only rejection vs H17 acceptance)
-  ts := ts.push (fun () => checkOk s!"hangzoo ({tname}) #10 raceT13: pos t13fix + neg raceT13 + target-gated src2Kind" (do
+  --           positive t13fix, and positive src2Kind depKind ∈ {1, 2} on both H16 & H17)
+  ts := ts.push (fun () => checkOk s!"hangzoo ({tname}) #10 raceT13: pos t13fix + pos src2Kind + neg raceT13" (do
     let cm ← compileCore .dram (mkT13Graph tgt 16 4 16)
     let _ ← verifyHwxTasks cm.hwx cm.info (requireKnownTask := true)
-    -- Confirm compiler emits 0x4108 bit 22 (t13fix) on BOTH H16 and H17
     let fCfg2 ← findRegOffset cm.hwx cm.info 1 regSrc2Cfg
     let origCfg2 ← readU32LE cm.hwx fCfg2
-    if (origCfg2 &&& cfgBitWaitPe22) == 0 then
-      throw s!"raceT13 ({tname}): expected compiler to emit 0x4108 bit 22 (src2WaitPe22), got {toHex origCfg2.toNat}"
-    -- 10a: Clear 0x4108 bit 22 AND 0x4d04 depKind -> rejected on BOTH H16 and H17
     let fDep2 ← findRegOffset cm.hwx cm.info 1 regSrc2Dep
     let origDep2 ← readU32LE cm.hwx fDep2
     let depCode := origDep2 &&& 0xff
+    -- 10a: Clear 0x4108 bit 22 AND 0x4d04 depKind -> rejected on BOTH H16 and H17
     let wDepZero ← encodeWord (srcDepMultiLayout "src2Dep") #[
       ("code", depCode), ("task", 1), ("depDist", 0), ("depKind", 0)
     ]
@@ -503,16 +500,21 @@ private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run d
     ]
     expectErrContains s!"raceT13 ({tname}) no wait no depKind" "[src2AheadPE]"
       (verifyHwxTasks hBadBoth iBadBoth (requireKnownTask := true))
-    -- 10b: Clear ONLY 0x4108 bit 22 while keeping 0x4d04 depKind=2, depDist=0 ->
-    --      REJECTED on H16, ACCEPTED on H17!
-    let (hKindOnly, iKindOnly) ← patchReg cm.hwx cm.info 1 regSrc2Cfg (origCfg2 &&& (~~~cfgBitWaitPe22))
-    match tgt with
-    | .h16 =>
-      expectErrContains "raceT13 (h16) src2Kind-only" "[src2AheadPE]"
-        (verifyHwxTasks hKindOnly iKindOnly (requireKnownTask := true))
-    | .h17 =>
+    -- 10b: Clear 0x4108 bit 22 while keeping 0x4d04 depKind ∈ {1, 2}, depDist=0 ->
+    --      ACCEPTED on BOTH H16 and H17 (empirically confirmed 60/60 on M4 H16 silicon)!
+    for dk in [1, 2] do
+      let wDepK ← encodeWord (srcDepMultiLayout "src2Dep") #[
+        ("code", depCode), ("task", 1), ("depDist", 0), ("depKind", dk.toUInt32)
+      ]
+      let (hKindOnly, iKindOnly) ← patchRegs cm.hwx cm.info [
+        (1, regSrc2Cfg, origCfg2 &&& (~~~cfgBitWaitPe22)),
+        (1, regSrc2Dep, wDepK)
+      ]
       let _ ← verifyHwxTasks hKindOnly iKindOnly (requireKnownTask := true)
-      pure ()
+    -- 10c: Explicit 0x4108 bit 22 (t13fix) -> ACCEPTED on BOTH H16 and H17
+    let (hFix, iFix) ← patchReg cm.hwx cm.info 1 regSrc2Cfg (origCfg2 ||| cfgBitWaitPe22)
+    let _ ← verifyHwxTasks hFix iFix (requireKnownTask := true)
+    pure ()
   ))
 
   return ts

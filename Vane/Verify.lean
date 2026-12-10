@@ -4308,12 +4308,9 @@ def vDramRawKind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Boo
   vSrc1DramReadsFromWrite fps[i - 1]! ti &&
   hbEq k (i - 1)
 
-/-- Access-level PE `src2Dma` `depKind` barrier predicate for task pair `(k, i)`.
-    Strictly gated on H17 (`target == .h17`); H16 requires explicit `0x4108` wait bits. -/
-def vSrc2Kind (target : Target) (fps : Array VerifiedTaskFootprint)
-    (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
+/-- Access-level PE `src2Dma` `depKind` barrier predicate for task pair `(k, i)`. -/
+def vSrc2Kind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
   let ti := fps[i]!
-  target == .h17 &&
   fps[i - 1]!.engine == .pe &&
   ti.sync.hasSrc2Dma &&
   (ti.sync.src2DepKind == 1 || ti.sync.src2DepKind == 2) &&
@@ -4351,8 +4348,7 @@ def vSrc2Wait5 (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool)
 /-- Ordering predicate for conflicting L2 access pair `(a, b)` on tasks `(k, i)`. -/
 def vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
-    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access)
-    (target : Target := .h17) : Bool :=
+    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
   let ti := fps[i]!
   let hb := fun x y => reachB hbTbl x y
   let hbEq := fun x y => x == y || hb x y
@@ -4374,7 +4370,7 @@ def vL2PairOrdered
     | some j => hblEq k j
     | none => false
   if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
-    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind target fps hbEq k i ||
+    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i ||
       (b.role == .src2L2 && handoff2)
   else if b.role == .src1Stage && resNeedsR then
     vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k
@@ -4386,8 +4382,7 @@ def vL2PairOrdered
 /-- Ordering predicate for conflicting DRAM access pair `(a, b)` on tasks `(k, i)`. -/
 def vDramPairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl : Array (Array Bool))
-    (latestPe : Option Nat) (k i : Nat) (a b : VerifiedDramAccess)
-    (target : Target := .h17) : Bool :=
+    (latestPe : Option Nat) (k i : Nat) (a b : VerifiedDramAccess) : Bool :=
   let ti := fps[i]!
   let hb := fun x y => reachB hbTbl x y
   let hbEq := fun x y => x == y || hb x y
@@ -4398,7 +4393,7 @@ def vDramPairOrdered
   else if ti.engine == .ne && b.port == .src1Dma then
     a.isWrite && (hb k i || vDramRawKind fps hbEq k i)
   else if ti.engine == .pe && b.port == .src2Dma then
-    vSrc2Kind target fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
+    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else
@@ -4408,8 +4403,7 @@ def vDramPairOrdered
 def verifyPairwiseHazards
     (fps : Array VerifiedTaskFootprint)
     (hbTbl hblTbl : Array (Array Bool))
-    (latestNeArr latestPeArr : Array (Option Nat))
-    (target : Target := .h17) : Except String Unit :=
+    (latestNeArr latestPeArr : Array (Option Nat)) : Except String Unit :=
   checkRange 1 fps.size fun i =>
     let ti := fps[i]!
     let latestNe := latestNeArr[i]!
@@ -4422,7 +4416,7 @@ def verifyPairwiseHazards
         checkRange 0 ti.l2Accesses.size fun ib =>
           let b := ti.l2Accesses[ib]!
           if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b target then
+            if !vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b then
               let xeTag := if tk.engine != ti.engine then " [XE cross-engine]" else ""
               let src2Tag := if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then " [src2AheadPE]" else ""
               let stageAheadTag := if b.role == .src1Stage && a.role == .resStage then " [srcStageAhead]" else ""
@@ -4438,7 +4432,7 @@ def verifyPairwiseHazards
         checkRange 0 ti.dramAccesses.size fun ib =>
           let b := ti.dramAccesses[ib]!
           if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !vDramPairOrdered fps hbTbl latestPe k i a b target then
+            if !vDramPairOrdered fps hbTbl latestPe k i a b then
               let kindTag :=
                 if b.port == .kernel then " [kernelRaw]"
                 else if ti.engine == .ne && b.port == .src1Dma then " [srcReadNE]"
@@ -4673,11 +4667,11 @@ def verifyNeMatmulKeepLive (fps : Array VerifiedTaskFootprint) : Except String U
                       throw s!"S5 neMatmul keepLive: task {i} clears keepLive despite later scratch-kernel reader task {j} reading live bytes from shared scratch writer task {p}"
 
 /-- Verify Clause S5 (whole-program hazard freedom + live L2-resident integrity) across all `N` tasks. -/
-def verifyProgramHazards (fps : Array VerifiedTaskFootprint) (target : Target := .h17) : Except String Unit :=
+def verifyProgramHazards (fps : Array VerifiedTaskFootprint) : Except String Unit :=
   let (hbTbl, hblTbl) := buildHBReachTables fps
   let (latestNeArr, latestPeArr) := vLatestEngArrays fps
   verifyL2LiveIntegrity fps >>= fun () =>
-  verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr target >>= fun () =>
+  verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr >>= fun () =>
   verifyScratchReadIntegrity fps >>= fun () =>
   verifyIntraTaskScratch fps >>= fun () =>
   verifyNeMatmulKeepLive fps
@@ -4783,7 +4777,7 @@ def verifyHwxTasksWithFootprints (hwxBytes : ByteArray) (info : HwxInfo) (requir
   if requireKnownTask && (footprints.size != total || footprints.size != tasks.size) then
     throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
   if footprints.size == tasks.size && footprints.size > 0 then
-    verifyProgramHazards footprints info.target
+    verifyProgramHazards footprints
   checkRange 0 footprints.size fun i =>
     match footprints[i]!.extProducerTask with
     | some p =>
