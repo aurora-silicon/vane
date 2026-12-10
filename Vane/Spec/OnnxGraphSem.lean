@@ -194,8 +194,35 @@ def buildOnnxInputEnv :
       .error s!"evalOnnxGraph: input '{spec.name}' surface has missing active elements"
   | _, _, _ => .error "evalOnnxGraph: input count mismatch"
 
-/-- Evaluate a single ONNX graph node under exact IEEE FP16 semantics.
-    Commit 1 supports `Relu` (default / `ai.onnx` domain, 1 input, 1 output, 0 attributes). -/
+/-- NumPy / ONNX right-aligned positive-dimension broadcast shape inference. -/
+def onnxBroadcastShapeAux : List Nat → List Nat → Option (List Nat)
+  | [], [] => some []
+  | a :: as, b :: bs =>
+    if a == 0 || b == 0 then none
+    else
+      let d? :=
+        if a == b then some a
+        else if a == 1 then some b
+        else if b == 1 then some a
+        else none
+      match d?, onnxBroadcastShapeAux as bs with
+      | some d, some rest => some (d :: rest)
+      | _, _ => none
+  | _, _ => none
+
+/-- Compute the ONNX right-aligned broadcast output shape of `a` and `b` (positive dims only). -/
+def onnxBroadcastShape? (a b : List Nat) : Option (List Nat) :=
+  let rank := max a.length b.length
+  let a' := List.replicate (rank - a.length) 1 ++ a
+  let b' := List.replicate (rank - b.length) 1 ++ b
+  onnxBroadcastShapeAux a' b'
+
+/-- Evaluate a single ONNX graph node under Vane's ANE-exact FP16 semantics:
+    - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`, agreeing bit-for-bit with ANE
+      `neRelu` on all non-NaN inputs).
+    - `Sub`: exact ANE PE FP16 subtraction (`evalCoreBinaryVal .sub`, i.e., `peF16Binary .sub`
+      with NumPy right-aligned broadcasting; agrees within `≤ 1 ULP` of IEEE-754 RNE ORT `Sub`
+      on finite values). -/
 def evalOnnxNode (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
     throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
@@ -218,6 +245,28 @@ def evalOnnxNode (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv :
       data := fun idx => onnxFp16Relu (x.data idx)
     }
     pure ((outName, y) :: env)
+  | "Sub" =>
+    if nd.inputs.size != 2 || nd.outputs.size != 1 then
+      throw s!"evalOnnxNode: Sub expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+    if !nd.attributes.isEmpty then
+      throw s!"evalOnnxNode: Sub expects 0 attributes, got {nd.attributes.size}"
+    let lhsName := nd.inputs[0]!
+    let rhsName := nd.inputs[1]!
+    let outName := nd.outputs[0]!
+    if outName.isEmpty then
+      throw "evalOnnxNode: Sub output name is empty"
+    if (onnxValEnvLookup env outName).isSome then
+      throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+    let some lhs := onnxValEnvLookup env lhsName
+      | throw s!"evalOnnxNode: unknown lhs input tensor '{lhsName}'"
+    let some rhs := onnxValEnvLookup env rhsName
+      | throw s!"evalOnnxNode: unknown rhs input tensor '{rhsName}'"
+    let some outSh := onnxBroadcastShape? lhs.shape rhs.shape
+      | throw s!"evalOnnxNode: Sub incompatible broadcast shapes {lhs.shape} and {rhs.shape}"
+    let outTy : TensorType := { shape := outSh.toArray, dtype := .fp16 }
+    match evalCoreBinaryVal .sub lhs rhs outTy with
+    | some [y] => pure ((outName, y) :: env)
+    | _ => throw s!"evalOnnxNode: Sub unsupported broadcast geometry {lhs.shape} - {rhs.shape} -> {outSh}"
   | other =>
     throw s!"evalOnnxNode: unsupported ONNX op '{other}'"
 

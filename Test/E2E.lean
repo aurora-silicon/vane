@@ -169,6 +169,44 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "initializers")
 
+  tasks := tasks.push (fun () => checkOk "v3 e2e spec: evalOnnxBytes supports Sub (same-shape and right-aligned broadcast) matching peF16Binary .sub" (do
+    let dA : TensorDims := { c := 4, h := 4, w := 8 }
+    let dB : TensorDims := { c := 4, h := 1, w := 1 }
+    let nd := pbNode "Sub" "sub0" #["a", "b"] #["y"] #[]
+    let gSame := pbGraph "test_sub_same" #[pbVITyped "a" #[1, 4, 4, 8] onnxFloat16, pbVITyped "b" #[1, 4, 4, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 4, 8] onnxFloat16] #[] #[nd]
+    let rawSame := pbWrapModel 17 gSame
+    let sA := mkSurfaceFromPattern dA testFp16Values
+    let sB := mkSurfaceFromPattern dA (testFp16Values.reverse)
+    let outsSame ← evalOnnxBytes rawSame { target := .h17 } #[sA, sB]
+    if outsSame.size != 1 then throw "expected 1 output for Sub same-shape"
+    for hCh : ch in [:dA.c] do
+      for hR : r in [:dA.h] do
+        for hCol : col in [:dA.w] do
+          let av := (elem dA sA ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let bv := (elem dA sB ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let gv := (elem dA outsSame[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let want := peF16Binary .sub av bv
+          if gv != want then
+            throw s!"Sub same-shape mismatch at ({ch},{r},{col}): got={repr gv} want={repr want}"
+    let gBcast := pbGraph "test_sub_bcast" #[pbVITyped "a" #[1, 4, 4, 8] onnxFloat16, pbVITyped "b" #[1, 4, 1, 1] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 4, 8] onnxFloat16] #[] #[nd]
+    let rawBcast := pbWrapModel 17 gBcast
+    let sBcast := mkSurfaceFromPattern dB #[0x3c00, 0xbc00, 0x4000, 0x0000]
+    let outsBcast ← evalOnnxBytes rawBcast { target := .h17 } #[sA, sBcast]
+    if outsBcast.size != 1 then throw "expected 1 output for Sub broadcast"
+    for hCh : ch in [:dA.c] do
+      for hR : r in [:dA.h] do
+        for hCol : col in [:dA.w] do
+          let av := (elem dA sA ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let bv := (elem dB sBcast ⟨ch, hCh.2.1⟩ ⟨0, Nat.zero_lt_one⟩ ⟨0, Nat.zero_lt_one⟩).getD 0
+          let gv := (elem dA outsBcast[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let want := peF16Binary .sub av bv
+          if gv != want then
+            throw s!"Sub broadcast mismatch at ({ch},{r},{col}): got={repr gv} want={repr want}"
+    pure ()
+  ))
+
   tasks := tasks.push (fun () => checkErr "v3 e2e neg: empty protobuf fails closed" (do
     compileOnnxBytes ByteArray.empty { target := .h17 }
   ) "onnx buffer is empty")
