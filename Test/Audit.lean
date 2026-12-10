@@ -705,7 +705,19 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave5_nodup, "31258ce11552c39b88b71654141fa3ad4d36d9b8d5985c214fc1fda9ef294464"),
   (`Vane.Proofs.verifiedOnnxOpsWave5_disjoint, "a69073a9e4c095c1725372cc70cb7ffddd86aca3ca0d77119ee6e970c7fcb615"),
   (`Vane.Proofs.verifiedOnnxOpsWave5_complete, "44a9d2fe1aadccd53eec2b5874200fe8a5ce38b14684d41c36b587de08790fb0"),
-  (`Vane.Proofs.wave5_nonvacuous, "dfb6616c4824ccdda7210cbc6bdd0ca3c516f57d56fa639ed474c5b849af28e7")
+  (`Vane.Proofs.wave5_nonvacuous, "dfb6616c4824ccdda7210cbc6bdd0ca3c516f57d56fa639ed474c5b849af28e7"),
+  (`Vane.Proofs.wave6_conv_sound, "2ff61209b52ddda94aaa1b8eae829b38625292cf44db943015c22ea46693fd70"),
+  (`Vane.Proofs.wave6_pool_sound, "746c7377d3249d03ca45d6169356af6ad09e955836610d75142c40f2f44a84d1"),
+  (`Vane.Proofs.wave6_linear_sound, "f46315675f4130400436a1692340258b8fc9e7aff9e7252e46abd7c749d4d153"),
+  (`Vane.Proofs.wave6_batchNorm_sound, "b003ed538114874889b9aa4efe84664019d2514121127f76238909751676808c"),
+  (`Vane.Proofs.wave6_layerRmsNorm_sound, "fc18ae95918f7f3df651ea5ec1f1c5f191d34b5af04f07b4c59f882b41928b09"),
+  (`Vane.Proofs.wave6_instanceGroupNorm_sound, "b9f2c09bc220b157e957bac2ceda3df4a9adb9b026fe990289d17ad70f0e15cb"),
+  (`Vane.Proofs.wave6_gather_sound, "63767c8bef1c6b57bc82d6858752540fa2a849e770f0aab9c78f4e25d0be34cd"),
+  (`Vane.Proofs.wave6_dequantizeLinear_sound, "6e060641d6d8a4f4f99bcf95022dd1e7932db84753c7ca72ddbd62ad48137b1f"),
+  (`Vane.Proofs.verifiedOnnxOpsWave6_nodup, "f3d41206343daaa8234eac54ae969e697988df9dbfd058b78d0d77960869c553"),
+  (`Vane.Proofs.verifiedOnnxOpsWave6_disjoint, "8ebf3517c89a6d84462b2c2eac6da21a33e72a3df39f4654b8141b12c154dc63"),
+  (`Vane.Proofs.verifiedOnnxOpsWave6_complete, "8cefb4265e6c346f56b7bd5452f37077b602319744f42d046dc95c6ff0ae4cef"),
+  (`Vane.Proofs.wave6_nonvacuous, "b79e936c0a0f5b03a44be405bd101a1ebc5bd17aee408cb081a17872ba6d40df")
 ]
 
 structure Report where

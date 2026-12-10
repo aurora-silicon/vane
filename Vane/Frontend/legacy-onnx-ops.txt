@@ -5,27 +5,12 @@
 #      All new ONNX operators MUST go through the proof-gated registries in
 #      Vane/Frontend/VerifiedOp.lean + Vane/Frontend/VerifiedOpWave2.lean +
 #      Vane/Frontend/VerifiedOpWave3.lean + Vane/Frontend/VerifiedOpWave4.lean +
-#      Vane/Frontend/VerifiedOpWave5.lean and their corresponding proof modules.
+#      Vane/Frontend/VerifiedOpWave5.lean + Vane/Frontend/VerifiedOpWave6.lean
+#      and their corresponding proof modules.
 #   2. This file MUST remain strictly sorted, deduplicated, and disjoint from
 #      `verifiedOnnxOps` (Wave 1), `verifiedOnnxOpsWave2` (Wave 2),
-#      `verifiedOnnxOpsWave3` (Wave 3), `verifiedOnnxOpsWave4` (Wave 4), and
-#      `verifiedOnnxOpsWave5` (Wave 5).
+#      `verifiedOnnxOpsWave3` (Wave 3), `verifiedOnnxOpsWave4` (Wave 4),
+#      `verifiedOnnxOpsWave5` (Wave 5), and `verifiedOnnxOpsWave6` (Wave 6).
 #   3. Every entry here MUST correspond to an active dispatch in Vane/Frontend/Lower.lean.
-#      When a legacy operator is migrated and proven, REMOVE it here
-#      so the legacy set monotonically shrinks toward zero.
-AveragePool
-BatchNormalization
-Conv
-ConvTranspose
-DequantizeLinear
-Gather
-Gemm
-GlobalAveragePool
-GlobalMaxPool
-GroupNormalization
-InstanceNormalization
-LayerNormalization
-MatMul
-MaxPool
-RMSNormalization
-SimplifiedLayerNormalization
+#      All 89 supported ONNX operators are now verified across Waves 1-6;
+#      0 legacy operators remain.
