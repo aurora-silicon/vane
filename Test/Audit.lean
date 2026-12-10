@@ -690,7 +690,22 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2"),
   (`Vane.Proofs.wave4_argMaxMin_tensor_bridge, "dc0add5d4b81ca15b2365e4f2f44ec5043c439f3f8b40b6ecbc7fa276fa01d7c"),
   (`Vane.Proofs.wave4_softmax_math, "52f4c12d58d850fe119c3db8205b6e66d9583eb146ec86f173730e8d78a1512f"),
-  (`Vane.Proofs.wave4_logSoftmax_math, "eb70b1b060ed10dc09eac3180527aa70048f13604a9a554f8e198212df933fef")
+  (`Vane.Proofs.wave4_logSoftmax_math, "eb70b1b060ed10dc09eac3180527aa70048f13604a9a554f8e198212df933fef"),
+  (`Vane.Proofs.wave5_constant_sound, "2f9f331290559bd8ffd24bd157ffe6c108b432ba9104e39f99bdf5c066c78962"),
+  (`Vane.Proofs.wave5_view_reshape_family_sound, "039f762dcfb398d1a4134c09df6204d7668bb2a363842cfeea785e5832235b6b"),
+  (`Vane.Proofs.wave5_transpose_sound, "26b0e13598f4da15d2f89707c4406d8ada063de63f6bc687dfe39fd2ea6d450a"),
+  (`Vane.Proofs.wave5_concat_sound, "4cc5d564f57853422eca7aaca83f702cc86be4a6fa047b1d7457097c3ebe52cf"),
+  (`Vane.Proofs.wave5_slice_sound, "a72e5fdcf01f06e81e8532c055b88b0cbcd3a5feef310722424dab3c3224fa08"),
+  (`Vane.Proofs.wave5_split_sound, "9b8129549475e98f4903a234cd1e749f246bf2e2901dd63c970bda9628eb9a6b"),
+  (`Vane.Proofs.wave5_expand_sound, "4e5071925535a61a0624b24e83cdf7a6d61fa94bb35bb9bd7d71668428dd5b90"),
+  (`Vane.Proofs.wave5_tile_sound, "4b624f1b4fe1d5bffc61b68b381f6ccae9596efa9c2d84608c6fe2ddf5e00d11"),
+  (`Vane.Proofs.wave5_pad_sound, "2988389929552034469ccb4c040410d43cdf350e9299d29c68a3f0c0835d19d9"),
+  (`Vane.Proofs.wave5_depth_space_sound, "876f9347cecf2a4b75a53fe546878f5105cdfd61892722e3fb03ee5ea6baf2fc"),
+  (`Vane.Proofs.wave5_resize_upsample_sound, "7a26aedcbbc99ff2db21fd64307b29466f5def82ca931410b489027b73ee712d"),
+  (`Vane.Proofs.verifiedOnnxOpsWave5_nodup, "31258ce11552c39b88b71654141fa3ad4d36d9b8d5985c214fc1fda9ef294464"),
+  (`Vane.Proofs.verifiedOnnxOpsWave5_disjoint, "a69073a9e4c095c1725372cc70cb7ffddd86aca3ca0d77119ee6e970c7fcb615"),
+  (`Vane.Proofs.verifiedOnnxOpsWave5_complete, "44a9d2fe1aadccd53eec2b5874200fe8a5ce38b14684d41c36b587de08790fb0"),
+  (`Vane.Proofs.wave5_nonvacuous, "dfb6616c4824ccdda7210cbc6bdd0ca3c516f57d56fa639ed474c5b849af28e7")
 ]
 
 structure Report where
