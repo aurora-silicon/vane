@@ -1,7 +1,6 @@
 module
 
 public import Test.Harness
-import Vane.Spec.Machine
 
 namespace PadResizeE2ETests
 
@@ -11,6 +10,7 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.View
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec.Machine
 
@@ -291,7 +291,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
       let gb := pbGraph s!"pad_{lbl}"
         #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, c, outSh.h, outSh.w]]
         inits #[pbNode "Pad" "p0" ndInps #["y"] #[pbAttrString "mode" mode]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -320,7 +320,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
       let gb := pbGraph s!"pad10_{mode}"
         #[pbVI "x" #[1, 2, 4, 5]] #[pbVI "y" #[1, 2, 7, 8]] #[]
         #[pbNode "Pad" "p0" #["x"] #["y"] attrs]
-      let m ← parseOnnx (pbWrapModel 10 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 10 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -347,7 +347,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
       let gb := pbGraph s!"pad18_{lbl}"
         #[pbVI "x" #[1, 2, 4, 5]] #[pbVI "y" #[1, 2, outSh.h, outSh.w]]
         inits #[pbNode "Pad" "p0" ndInps #["y"] #[pbAttrString "mode" mode]]
-      let m ← parseOnnx (pbWrapModel 18 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 18 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -373,7 +373,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Pad" "p0" #["x", "pads"] #["p_out"] #[pbAttrString "mode" "reflect"],
         pbNode "Relu" "r0" #["p_out"] #["y"]
       ]
-    let m11 ← parseOnnx (pbWrapModel 17 g11)
+    let m11 ← parseVerifiedOnnx (pbWrapModel 17 g11)
 
     -- Opset 10 constant 0-pad -> Relu
     let g10 := pbGraph "pad_zero_op10"
@@ -382,7 +382,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Pad" "p0" #["x"] #["p_out"] #[pbAttrInts "pads" #[0, 0, 0, 0, 0, 0, 0, 0], pbAttrFloat "value" 3.0],
         pbNode "Relu" "r0" #["p_out"] #["y"]
       ]
-    let m10 ← parseOnnx (pbWrapModel 10 g10)
+    let m10 ← parseVerifiedOnnx (pbWrapModel 10 g10)
 
     -- Opset 18 axes=[1] with [0, 0] pads (zero C-pad elides!) -> Relu
     let g18 := pbGraph "pad_zero_op18_c"
@@ -392,7 +392,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Pad" "p0" #["x", "pads", "", "axes"] #["p_out"] #[pbAttrString "mode" "edge"],
         pbNode "Relu" "r0" #["p_out"] #["y"]
       ]
-    let m18 ← parseOnnx (pbWrapModel 18 g18)
+    let m18 ← parseVerifiedOnnx (pbWrapModel 18 g18)
 
     for (lbl, m) in #[("op11_reflect_1x1", m11), ("op10_const", m10), ("op18_c0", m18)] do
       for tgt in #[Target.h16, Target.h17] do
@@ -428,7 +428,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
       let gb := pbGraph s!"pad_w130_{mode}"
         #[pbVI "x" #[1, 2, 4, 130]] #[pbVI "y" #[1, 2, 6, 135]]
         inits #[pbNode "Pad" "p0" ndInps #["y"] #[pbAttrString "mode" mode]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -443,7 +443,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 4, dim, dim]] #[pbVI "y" #[1, 4, outD, outD]]
         #[pbI64Tensor "pads" #[8] #[0, 0, pad, pad, 0, 0, pad, pad]]
         #[pbNode "Pad" "p0" #["x", "pads"] #["y"] #[pbAttrString "mode" mode]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -458,56 +458,56 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
     let g := pbGraph "pad_n" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[2, 4, 4, 4]]
       #[pbI64Tensor "pads" #[8] #[1, 0, 0, 0, 0, 0, 0, 0]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "only supports spatial")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: non-zero C pad rejected" (do
     let g := pbGraph "pad_c" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 6, 4, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 1, 0, 0, 0, 1, 0, 0]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "only supports spatial")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: opset 18 non-zero C pad via axes=[1] rejected" (do
     let g := pbGraph "pad_ax_c" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 6, 4, 4]]
       #[pbI64Tensor "pads" #[2] #[1, 1], pbI64Tensor "axes" #[1] #[1]]
       #[pbNode "Pad" "p0" #["x", "pads", "", "axes"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 18 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 18 g)) { target := .h17 }
   ) "only supports spatial")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: negative pad rejected" (do
     let g := pbGraph "pad_neg" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 3, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, -1, 0, 0, 0, 0, 0]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "negative pad")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: reflect pad == H rejected" (do
     let g := pbGraph "pad_ref_h" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 4, 0, 0, 0, 0, 0]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "reflect requires pad < dim")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: reflect pad == 1 on dim == 1 rejected" (do
     let g := pbGraph "pad_ref_dim1" #[pbVI "x" #[1, 4, 1, 4]] #[pbVI "y" #[1, 4, 2, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 0, 0]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "reflect requires pad < dim")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: reflect pad > W rejected" (do
     let g := pbGraph "pad_ref_w" #[pbVI "x" #[1, 4, 4, 3]] #[pbVI "y" #[1, 4, 4, 7]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 0, 0, 0, 0, 0, 4]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "reflect requires pad < dim")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: non-finite NaN constant_value (tensor) rejected" (do
     let g := pbGraph "pad_nan_t" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 6]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1], pbF32BitsTensor "cval" #[] #[0x7fc00000]]
       #[pbNode "Pad" "p0" #["x", "pads", "cval"] #["y"] #[pbAttrString "mode" "constant"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "non-finite")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: non-finite +Inf value attr (opset 10) rejected" (do
@@ -517,49 +517,49 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbAttrInts "pads" #[0, 0, 1, 1, 0, 0, 1, 1],
         pbAttrFloatBits "value" 0x7f800000
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 10 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 10 g)) { target := .h17 }
   ) "must be finite")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: fp16-overflow constant_value (100000.0) rejected" (do
     let g := pbGraph "pad_ovf" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 6]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1], pbF32Tensor "cval" #[] #[100000.0]]
       #[pbNode "Pad" "p0" #["x", "pads", "cval"] #["y"] #[pbAttrString "mode" "constant"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "overflows finite fp16")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: unsupported mode 'wrap' rejected" (do
     let g := pbGraph "pad_wrap" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 6]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"] #[pbAttrString "mode" "wrap"]]
-    compileOnnx (← parseOnnx (pbWrapModel 18 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 18 g)) { target := .h17 }
   ) "unsupported mode")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: duplicate opset 18 axes [2, -2] rejected" (do
     let g := pbGraph "pad_dup_ax" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 4]]
       #[pbI64Tensor "pads" #[4] #[1, 0, 1, 0], pbI64Tensor "axes" #[2] #[2, -2]]
       #[pbNode "Pad" "p0" #["x", "pads", "", "axes"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 18 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 18 g)) { target := .h17 }
   ) "duplicate axis")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: wrong pads length (4 without axes) rejected" (do
     let g := pbGraph "pad_len4" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 6]]
       #[pbI64Tensor "pads" #[4] #[1, 1, 1, 1]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "must have length 8")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: non-zero pad rejected when allowViewOps=false" (do
     let g := pbGraph "pad_noview" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 6]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
   ) "allow-view-ops")
 
   tasks := tasks.push (fun () => checkErr "c2c neg Pad: huge output dim > 65535 rejected cleanly" (do
     let g := pbGraph "pad_huge" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 2, 100004, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 100000, 0, 0, 0, 0, 0]]
       #[pbNode "Pad" "p0" #["x", "pads"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "exceed maximum 65535")
 
   -- ==========================================================================
@@ -598,7 +598,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
                 pbAttrString "mode" "linear",
                 pbAttrString "coordinate_transformation_mode" cm
               ]]
-            let m ← parseOnnx (pbWrapModel 17 gb)
+            let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
             for tgt in #[Target.h16, Target.h17] do
               checks := checks.push (fun () => do
                 let co ← compileOnnx m { target := tgt }
@@ -618,7 +618,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
           pbAttrString "mode" "linear",
           pbAttrString "coordinate_transformation_mode" cm
         ]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -646,7 +646,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, c, oh, ow]]
         #[pbF32Tensor "sc" #[4] #[1.0, 1.0, Float.ofNat sh, Float.ofNat sw]]
         #[pbNode "Upsample" "up" #["x", "sc"] #["y"] #[pbAttrString "mode" "linear"]]
-      let m9 ← parseOnnx (pbWrapModel 9 g9)
+      let m9 ← parseVerifiedOnnx (pbWrapModel 9 g9)
       -- Opset 7 attribute
       let g7 := pbGraph s!"ups7_{sh}x{sw}"
         #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, c, oh, ow]] #[]
@@ -654,7 +654,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
           pbAttrString "mode" "linear",
           pbAttrFloats "scales" #[1.0, 1.0, Float.ofNat sh, Float.ofNat sw]
         ]]
-      let m7 ← parseOnnx (pbWrapModel 7 g7)
+      let m7 ← parseVerifiedOnnx (pbWrapModel 7 g7)
       for (lbl, m) in #[(s!"ups9_{sh}x{sw}", m9), (s!"ups7_{sh}x{sw}", m7)] do
         for tgt in #[Target.h16, Target.h17] do
           checks := checks.push (fun () => do
@@ -683,7 +683,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Relu" "r0" #["u"] #["y"]
       ]
     for (lbl, gb) in #[("rs_1x1_sc", g1Sc), ("rs_1x1_sz", g1Sz), ("ups_1x1", g1Up)] do
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt, allowViewOps := false }
@@ -711,7 +711,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
           pbAttrString "mode" "linear",
           pbAttrString "coordinate_transformation_mode" "half_pixel"
         ]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -741,7 +741,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
           #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
           #[pbF32Tensor "sc" #[4] #[1.0, 1.0, sv, 2.0]]
           #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" mode]]
-        match compileOnnx (← parseOnnx (pbWrapModel 17 gR)) { target := .h17 } with
+        match compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gR)) { target := .h17 } with
         | .ok _ => throw s!"Resize({mode}) unexpectedly accepted bad scale {sLbl}"
         | .error _ => pure ()
         -- Upsample opset 7 with scales attribute
@@ -751,7 +751,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
             pbAttrString "mode" mode,
             pbAttrFloats "scales" #[1.0, 1.0, sv, 2.0]
           ]]
-        match compileOnnx (← parseOnnx (pbWrapModel 7 gU)) { target := .h17 } with
+        match compileOnnx (← parseVerifiedOnnx (pbWrapModel 7 gU)) { target := .h17 } with
         | .ok _ => throw s!"Upsample({mode}) unexpectedly accepted bad scale {sLbl}"
         | .error _ => pure ()
 
@@ -768,7 +768,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
           pbNode "Constant" "c_sc" #[] #["sc"] #[pbAttrFloatsBits "value_floats" #[0x3f800000, 0x3f800000, bits, 0x40000000]],
           pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "linear"]
         ]
-      match compileOnnx (← parseOnnx (pbWrapModel 17 gRC)) { target := .h17 } with
+      match compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gRC)) { target := .h17 } with
       | .ok _ => throw s!"Resize(linear) unexpectedly accepted non-finite scale {nfLbl}"
       | .error _ => pure ()
       let gUA := pbGraph s!"ups_nf_{nfLbl}"
@@ -777,7 +777,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
           pbAttrString "mode" "linear",
           pbAttrFloatsBits "scales" #[0x3f800000, 0x3f800000, bits, 0x40000000]
         ]]
-      match compileOnnx (← parseOnnx (pbWrapModel 7 gUA)) { target := .h17 } with
+      match compileOnnx (← parseVerifiedOnnx (pbWrapModel 7 gUA)) { target := .h17 } with
       | .ok _ => throw s!"Upsample(linear) unexpectedly accepted non-finite scale {nfLbl}"
       | .error _ => pure ()
   ))
@@ -786,42 +786,42 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
     let g := pbGraph "rs_lin_3x" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 12, 12]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 3.0, 3.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "linear"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "only supports 2x")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize(linear): non-2x sizes (3x) rejected" (do
     let g := pbGraph "rs_lin_sz3" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 12, 8]]
       #[pbI64Tensor "sz" #[4] #[1, 4, 12, 8]]
       #[pbNode "Resize" "up" #["x", "", "", "sz"] #["y"] #[pbAttrString "mode" "linear"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "only supports 2x")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize(linear): non-multiple sizes (6x8 from 4x4) rejected" (do
     let g := pbGraph "rs_lin_sz6" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 6, 8]]
       #[pbI64Tensor "sz" #[4] #[1, 4, 6, 8]]
       #[pbNode "Resize" "up" #["x", "", "", "sz"] #["y"] #[pbAttrString "mode" "linear"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "integer multiples")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize: both scales and sizes set rejected" (do
     let g := pbGraph "rs_both" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0], pbI64Tensor "sz" #[4] #[1, 4, 8, 8]]
       #[pbNode "Resize" "up" #["x", "", "sc", "sz"] #["y"] #[pbAttrString "mode" "linear"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "cannot specify both")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize: antialias=1 rejected" (do
     let g := pbGraph "rs_aa" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "linear", pbAttrInt "antialias" 1]]
-    compileOnnx (← parseOnnx (pbWrapModel 18 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 18 g)) { target := .h17 }
   ) "antialias")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize(linear): non-empty roi rejected" (do
     let g := pbGraph "rs_lin_roi" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "roi" #[8] (Array.replicate 8 0.0), pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "roi", "sc"] #["y"] #[pbAttrString "mode" "linear"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "non-empty roi")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize(linear): unsupported coordMode 'align_corners' rejected" (do
@@ -831,28 +831,28 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbAttrString "mode" "linear",
         pbAttrString "coordinate_transformation_mode" "align_corners"
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "coordinate_transformation_mode")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize: unsupported mode 'cubic' rejected" (do
     let g := pbGraph "rs_cubic" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "cubic"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "not supported")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize(linear): allowViewOps=false rejected" (do
     let g := pbGraph "rs_lin_noview" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "linear"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
   ) "allow-view-ops")
 
   tasks := tasks.push (fun () => checkErr "c2d neg Resize: huge output dim > 65535 rejected cleanly" (do
     let g := pbGraph "rs_huge_sz" #[pbVI "x" #[1, 2, 1, 4]] #[pbVI "y" #[1, 2, 100000, 4]]
       #[pbI64Tensor "sz" #[4] #[1, 2, 100000, 4]]
       #[pbNode "Resize" "up" #["x", "", "", "sz"] #["y"] #[pbAttrString "mode" "nearest"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "exceed maximum 65535")
 
   -- ==========================================================================
@@ -890,7 +890,7 @@ public def runPadResizeE2ETests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Pad" "refpad" #["up_out", "rpads"] #["pad_out"] #[pbAttrString "mode" "reflect"],
         pbNode "Conv" "c2" #["pad_out", "w2", "b2"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let xVals := mkDyadicF16 (c0 * h * w) 19
     let ref1 := refConv2dFp16 xVals c0 h w w1 c1 3 3 1 1 1 1 none true
     let ref2 := refResizeLinear ref1 c1 h w (2 * h) (2 * w) "half_pixel"

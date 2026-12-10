@@ -289,8 +289,7 @@ func TestEvalGraphQuantizedMultiLayerAndLiveVaneCompile(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("vane compile-graph (%s) failed: %v\n%s", tgt, err, string(out))
 		}
-		valCmd := exec.Command(vaneBin, "validate", "--hwx", filepath.Join(outDir, "program.hwx"),
-			"--sections", outDir, "--check-tasks")
+		valCmd := exec.Command(vaneBin, "validate", "--hwx", filepath.Join(outDir, "program.hwx"), "--check-tasks")
 		if out, err := valCmd.CombinedOutput(); err != nil {
 			t.Fatalf("vane validate (%s) failed: %v\n%s", tgt, err, string(out))
 		}

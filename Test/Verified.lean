@@ -34,6 +34,7 @@ open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -1115,7 +1116,7 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
         #[]
         #[pbNode "MaxPool" "pool10" #["x"] #["y"]
             #[pbAttrInts "kernel_shape" #[10, 10], pbAttrInts "strides" #[2, 2]]])
-    let mPoolW10 ← parseOnnx onnxPoolW10
+    let mPoolW10 ← parseVerifiedOnnx onnxPoolW10
     expectErrorContains "uncond-compileOnnx" "outside the formally verified fp16 DAG subset"
       (compileOnnx mPoolW10 { target := .h16 })
   ))

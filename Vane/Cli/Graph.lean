@@ -25,7 +25,7 @@ open Vane.Backend.SpatialTile
 open Vane.Graph
 open Vane.UnifiedChain
 open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 private def jsonObjField? (j : Json) (key : String) : Option Json :=
@@ -161,28 +161,16 @@ private def parseJsonQuantField (j : Json) (ctx : String) : Except String (Optio
     let pal? ← jsonOptStr qj "palette" s!"{ctx}.quant"
     pure (some { format := fmt, scales? := sc?, zeroPoints? := zp?, palette? := pal? })
 
-private def writeCliSealedOutput (dirStr : String) (sealed : CliSealedChain) :
-    IO (Except String (Nat × String × String)) := do
-  let dir := System.FilePath.mk dirStr
-  try
-    match sealed with
-    | .semantic uc =>
-      let (totalHwx, tasksStr) ← writeVerifiedUnifiedChain dir uc
-      return .ok (totalHwx, tasksStr, "semantic")
-    | .hwxOnly hc =>
-      let (totalHwx, tasksStr) ← writeHwxSealedChain dir hc
-      return .ok (totalHwx, tasksStr, "hwx_only")
-  catch e =>
-    return .error s!"failed to write compiled outputs to '{dirStr}': {e}"
-
-private def writeUnifiedSpatialOutput (dirStr : String) (uc : VerifiedUnifiedChain) :
+private def writeUnifiedChainOutput
+    (dirStr : String) (uc : VerifiedUnifiedChain)
+    (verLabel : ChainVerificationLabel := .semantic) :
     IO (Except String (Nat × String)) := do
   let dir := System.FilePath.mk dirStr
   try
-    let res ← writeVerifiedUnifiedChain dir uc
+    let res ← writeVerifiedUnifiedChain dir uc verLabel
     return .ok res
   catch e =>
-    return .error s!"failed to write spatial-tiled outputs to '{dirStr}': {e}"
+    return .error s!"failed to write compiled outputs to '{dirStr}': {e}"
 
 public def cmdCompileGraph (args : List String) : IO UInt32 := do
   let mut specPath : Option String := none
@@ -844,7 +832,7 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println s!"=== {p.name} ({p.inH}x{p.inW} -> {p.outH}x{p.outW}) MachineIR (L3) ==="
           IO.println p.compiled.machine.pretty
 
-    match ← writeUnifiedSpatialOutput dirStr uc with
+    match ← writeUnifiedChainOutput dirStr uc .semantic with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
@@ -873,21 +861,21 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         IO.println "=== MachineIR (L3) ==="
         IO.println cm.machine.pretty
 
-    let sealed ← match sealCliSingle aneProg cm finalAne with
+    let uc ← match sealUnifiedSingle aneProg cm finalAne with
       | .ok s => pure s
       | .error e =>
-        IO.eprintln s!"error: compiled graph failed verification/sealing: {e}"
+        IO.eprintln s!"error: compiled graph failed semantic verification/sealing: {e}"
         return 1
 
-    match ← writeCliSealedOutput dirStr sealed with
+    match ← writeUnifiedChainOutput dirStr uc .semantic with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, _, verTag) =>
+    | .ok (totalHwx, _) =>
       let stripInfo :=
         if compiled.stripCount > 1 || compiled.stripHeight > 0 then
           s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
         else ""
       IO.println (
-        s!"compiled {cm.info.target.name} graph ({cm.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}, verification={verTag}) " ++
+        s!"compiled {cm.info.target.name} graph ({cm.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}, verification=semantic) " ++
         s!"to {dirStr}: hwx={totalHwx}B kernel={compiled.kernelBytes}B " ++
         s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
       )
@@ -897,10 +885,10 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
     | .ok p => pure p
     | .error e => IO.eprintln s!"error: compile-graph failed: {e}"; return 1
 
-  let sealed ← match sealCliChain aneProg part with
+  let uc ← match sealUnifiedPartitioned aneProg part with
     | .ok s => pure s
     | .error e =>
-      IO.eprintln s!"error: partitioned graph failed verification/sealing: {e}"
+      IO.eprintln s!"error: partitioned graph failed semantic verification/sealing: {e}"
       return 1
 
   if h1 : part.stages.size = 1 then
@@ -915,15 +903,15 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
         IO.println "=== MachineIR (L3) ==="
         IO.println st.compiled.machine.pretty
 
-    match ← writeCliSealedOutput dirStr sealed with
+    match ← writeUnifiedChainOutput dirStr uc .semantic with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, _, verTag) =>
+    | .ok (totalHwx, _) =>
       let stripInfo :=
         if compiled.stripCount > 1 || compiled.stripHeight > 0 then
           s!", strip_count={compiled.stripCount}, strip_height={compiled.stripHeight}"
         else ""
       IO.println (
-        s!"compiled {st.compiled.info.target.name} graph ({st.compiled.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}, verification={verTag}) " ++
+        s!"compiled {st.compiled.info.target.name} graph ({st.compiled.info.taskStream.taskCount} tasks, placement={defaultPlacement.name}{stripInfo}, verification=semantic) " ++
         s!"to {dirStr}: hwx={totalHwx}B kernel={compiled.kernelBytes}B " ++
         s!"scratch={compiled.scratchBytes}B l2_peak={compiled.l2PeakBytes}B"
       )
@@ -938,13 +926,13 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           IO.println s!"=== {st.name} MachineIR (L3) ==="
           IO.println st.compiled.machine.pretty
 
-    match ← writeCliSealedOutput dirStr sealed with
+    match ← writeUnifiedChainOutput dirStr uc .semantic with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, tasksStr, verTag) =>
+    | .ok (totalHwx, tasksStr) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} partitioned graph (mode={partitionMode.name}, {part.stages.size} stages, " ++
-        s!"tasks={tasksStr}, verification={verTag}, total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
+        s!"tasks={tasksStr}, verification=semantic, total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
       )
       return 0
 
@@ -1112,7 +1100,7 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
       | .ok sf => pure (some sf)
       | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let model ← match ← loadOnnx (System.FilePath.mk mPath) with
+  let model ← match ← loadVerifiedOnnx (System.FilePath.mk mPath) with
     | .ok m => pure m
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
@@ -1131,6 +1119,12 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let lowered ← match lowerOnnx model lowerOpts with
     | .ok r => pure r
     | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
+
+  -- Honest verification label: when lossy post-training quantization (`--quantize`) is enabled,
+  -- semantic verification proves `coreGraph_post_ptq ≡ HWX`, not exact FP16 ONNX equivalence.
+  let verLabel : ChainVerificationLabel :=
+    if quantizeFmt.isSome then .semanticPostPtq else .semantic
+  let verTag := verLabel.tag
 
   if spatialTileMode != .off then
     let tiled ← match compileSpatialTiledAneProgram lowered.aneProgram spatialTileMode stripMode allowWStrip with
@@ -1161,13 +1155,13 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
 
     let sm := lowered.summary
     let outS := sm.outputShape
-    match ← writeUnifiedSpatialOutput dirStr uc with
+    match ← writeUnifiedChainOutput dirStr uc verLabel with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok (totalHwx, tasksStr) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} spatial-tiled onnx (grid={tiled.grid.name}, {tiled.tiles.size} tiles, " ++
-        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, verification=semantic, nodes={sm.nodeCount}, " ++
+        s!"{tiled.programs.size} distinct programs, tasks={tasksStr}, verification={verTag}, nodes={sm.nodeCount}, " ++
         s!"out=[{outS.n},{outS.c},{outS.h},{outS.w}], total_hwx={totalHwx}B) to {dirStr} (chain={chainPath})"
       )
       return 0
@@ -1195,15 +1189,15 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     for w in lowered.summary.warnings do
       IO.eprintln w
 
-    let sealed ← match sealCliSingle lowered.aneProgram cm finalAne with
+    let uc ← match sealUnifiedSingle lowered.aneProgram cm finalAne with
       | .ok s => pure s
       | .error e =>
-        IO.eprintln s!"error: compiled onnx failed verification/sealing: {e}"
+        IO.eprintln s!"error: compiled onnx failed semantic verification/sealing: {e}"
         return 1
 
-    match ← writeCliSealedOutput dirStr sealed with
+    match ← writeUnifiedChainOutput dirStr uc verLabel with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, _, verTag) =>
+    | .ok (totalHwx, _) =>
       let sm := lowered.summary
       let outS := sm.outputShape
       let multiOutNote := if sm.outputs.size > 1 then s!", outputs={sm.outputs.size}" else ""
@@ -1220,10 +1214,10 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
     | .ok p => pure p
     | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
 
-  let sealed ← match sealCliChain lowered.aneProgram part with
+  let uc ← match sealUnifiedPartitioned lowered.aneProgram part with
     | .ok s => pure s
     | .error e =>
-      IO.eprintln s!"error: partitioned onnx failed verification/sealing: {e}"
+      IO.eprintln s!"error: partitioned onnx failed semantic verification/sealing: {e}"
       return 1
 
   if let some mode := dumpIrMode then
@@ -1253,9 +1247,9 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
         IO.println "=== MachineIR (L3) ==="
         IO.println st.compiled.machine.pretty
 
-    match ← writeCliSealedOutput dirStr sealed with
+    match ← writeUnifiedChainOutput dirStr uc verLabel with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, _, verTag) =>
+    | .ok (totalHwx, _) =>
       IO.println (
         s!"compiled {st.compiled.info.target.name} onnx ({st.compiled.info.taskStream.taskCount} tasks, nodes={sm.nodeCount}, " ++
         s!"fused_bn={sm.fusedBnCount}, fused_act={sm.fusedActCount}, fused_mm={sm.fusedMatmulCount}, " ++
@@ -1274,9 +1268,9 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
           IO.println s!"=== {st.name} MachineIR (L3) ==="
           IO.println st.compiled.machine.pretty
 
-    match ← writeCliSealedOutput dirStr sealed with
+    match ← writeUnifiedChainOutput dirStr uc verLabel with
     | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (totalHwx, tasksStr, verTag) =>
+    | .ok (totalHwx, tasksStr) =>
       let chainPath := System.FilePath.mk dirStr / "chain.json"
       IO.println (
         s!"compiled {target.name} partitioned onnx (mode={partitionMode.name}, {part.stages.size} stages, " ++

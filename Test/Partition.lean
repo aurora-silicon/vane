@@ -4,7 +4,6 @@ import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 public import Test.Harness
 import Vane.Backend.Partition
-import Vane.Spec.Machine
 
 open Lean (Json)
 open Vane.Binary

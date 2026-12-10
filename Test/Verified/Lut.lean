@@ -26,6 +26,7 @@ open Vane.Backend.ValidateStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -72,7 +73,7 @@ private def checkM1FusionRegression : Except String Unit := do
     #[]
     #[pbNode "Sigmoid" "sig" #["x"] #["s"],
       pbNode "Mul" "mul" #["x", "s"] #["y"]]
-  let mSilu ← parseOnnx (pbWrapModel 17 gOnnxSilu)
+  let mSilu ← parseVerifiedOnnx (pbWrapModel 17 gOnnxSilu)
   let lrSilu ← lowerOnnx mSilu { target := .h16 }
   if lrSilu.coreGraph.nodes.size != 1 then
     throw s!"7a expected 1 fused silu node, got {lrSilu.coreGraph.nodes.size}"
@@ -98,7 +99,7 @@ private def checkM1FusionRegression : Except String Unit := do
       pbF32Tensor "exp" #[] #[-0.5]]
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Pow" "rsqrt0" #["c0", "exp"] #["y"]]
-  let mConvRsqrt ← parseOnnx (pbWrapModel 17 gOnnxConvRsqrt)
+  let mConvRsqrt ← parseVerifiedOnnx (pbWrapModel 17 gOnnxConvRsqrt)
   let coCrStrict ← compileOnnx mConvRsqrt { target := .h16 }
   if coCrStrict.lowered.summary.fusedActCount != 1 || coCrStrict.compiled.taskCount != 1 then
     throw s!"7b compileOnnx conv+bias->rsqrt expected fusedActCount=1 & 1 task, got fusedAct={coCrStrict.lowered.summary.fusedActCount}, tasks={coCrStrict.compiled.taskCount}"
@@ -115,7 +116,7 @@ private def checkM1FusionRegression : Except String Unit := do
       pbF32Tensor "b" #[4] bConv]
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "HardSigmoid" "hs0" #["c0"] #["y"] #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.0]]
-  let mConvHs ← parseOnnx (pbWrapModel 17 gOnnxConvHs)
+  let mConvHs ← parseVerifiedOnnx (pbWrapModel 17 gOnnxConvHs)
   let coHsStrict ← compileOnnx mConvHs { target := .h16 }
   if coHsStrict.lowered.summary.fusedActCount != 1 || coHsStrict.compiled.taskCount != 1 then
     throw s!"7b compileOnnx conv+bias->hardsigmoid expected fusedActCount=1 & 1 task, got fusedAct={coHsStrict.lowered.summary.fusedActCount}, tasks={coHsStrict.compiled.taskCount}"

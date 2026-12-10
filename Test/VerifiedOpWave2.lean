@@ -10,6 +10,7 @@ open Vane.IR
 open Vane.Frontend.Onnx
 open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 
@@ -96,7 +97,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
       let pbAttrs := attrs.map fun a => pbAttrFloat a.name a.f
       let gb := pbGraph s!"w2_{opType}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
         inits #[pbNode opType "n0" inpNames #["y"] pbAttrs]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != 1 || lowered.coreGraph.nodes[0]!.op != cop then
         throw s!"coreGraph op mismatch for {label}: expected {cop.pretty}"
@@ -132,7 +133,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
       let pbAttrs := attrs.map fun a => pbAttrString a.name (String.fromUTF8! a.s)
       let gb := pbGraph s!"w2_{opType}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
         inits #[pbNode opType "n0" inpNames #["y"] pbAttrs]
-      let m ← parseOnnx (pbWrapModel 20 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 20 gb)
       let (hg, _, _) ← decodeOnnxToHighGraph m { target := .h17 }
       if hg.nodes.size != 1 || hg.nodes[0]!.op != hop then
         throw s!"highGraph op mismatch for {label}: expected {hop.pretty}"
@@ -182,7 +183,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
       let pbAttrs := attrs.map fun a => pbAttrFloat a.name a.f
       let gb := pbGraph s!"w2_{opType}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
         #[] #[pbNode opType "n0" #["x"] #["y"] pbAttrs]
-      let m ← parseOnnx (pbWrapModel 18 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 18 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != wantNodes then
         throw s!"expected {wantNodes} core nodes for {label}, got {lowered.coreGraph.nodes.size}"
@@ -220,7 +221,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Dropout" "dr0" #["t0", "ratio", "tm"] #["t1", "unused_mask"],
         pbNode "Relu" "r0" #["t1"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let lowered ← lowerOnnx m { target := .h17, noFuse := true }
     if lowered.coreGraph.nodes.size != 1 || lowered.coreGraph.nodes[0]!.op != .lut .relu then
       throw s!"expected Identity+Dropout to elide leaving only Relu, got {lowered.coreGraph.nodes.size} nodes"
@@ -237,7 +238,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave2 neg: HardSigmoid alpha = -0.2 rejected (e2e)" (do
     let gb := pbGraph "bad_hsig" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "HardSigmoid" "h0" #["x"] #["y"] #[pbAttrFloat "alpha" (-0.2)]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "alpha must be finite and > 0")
 
   tasks := tasks.push (fun () => checkErr "wave2 neg: Clip min > max rejected" (do
@@ -271,7 +272,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave2 neg: Gelu invalid approximate rejected (e2e)" (do
     let gb := pbGraph "bad_gelu" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[pbAttrString "approximate" "approx_bad"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 20 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 20 gb)) {}
   ) "unsupported approximate")
 
   tasks := tasks.push (fun () => checkErr "wave2 neg: Pow unsupported exponent 3.0 rejected" (do
@@ -290,7 +291,7 @@ public def runVerifiedOpWave2Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "bad_dropout" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "r" #[] #[0.5], pbBoolTensor "tm" #[] #[true]]
       #[pbNode "Dropout" "d0" #["x", "r", "tm"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "training_mode=true")
 
   runTasks parallel tasks

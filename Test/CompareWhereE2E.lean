@@ -1,7 +1,6 @@
 module
 
 public import Test.Harness
-import Vane.Spec.Machine
 
 namespace CompareWhereE2ETests
 
@@ -11,6 +10,7 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.View
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec.Machine
 
@@ -209,7 +209,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"cmp_{op}"
         #[pbVI "a" #[1, 2, 2, 6], pbVI "b" #[1, 2, 2, 6]] #[pbVI "y" #[1, 2, 2, 6]] #[]
         #[pbNode op "c0" #["a", "b"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -239,7 +239,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"cmp_bcast_{op}"
         #[pbVI "a" #[1, 2, 1, 4], pbVI "b" #[1, 1, 3, 4]] #[pbVI "y" #[1, 2, 3, 4]] #[]
         #[pbNode op "c0" #["a", "b"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -259,7 +259,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]]
       #[pbF32Tensor "c" #[] #[0.5]]
       #[pbNode "Greater" "c0" #["x", "c"] #["y"]]
-    let mGtSc ← parseOnnx (pbWrapModel 17 gGtSc)
+    let mGtSc ← parseVerifiedOnnx (pbWrapModel 17 gGtSc)
 
     let cChanF := #[-0.5, 1.0]
     let cChan := cChanF.map floatToF16
@@ -269,7 +269,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]]
       #[pbF32Tensor "c" #[1, 2, 1, 1] cChanF]
       #[pbNode "LessOrEqual" "c0" #["c", "x"] #["y"]]
-    let mLeCh ← parseOnnx (pbWrapModel 17 gLeCh)
+    let mLeCh ← parseVerifiedOnnx (pbWrapModel 17 gLeCh)
 
     -- Constant-folded comparisons (const x const -> graph output)
     let cfA := #[-0.0, 1.0, 2.0, -3.0]
@@ -280,7 +280,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "a" #[1, 1, 1, 4] cfA, pbF32Tensor "b" #[1, 1, 1, 4] cfB]
       #[pbNode "Equal" "eq0" #["a", "b"] #["y"]]
-    let mCfEq ← parseOnnx (pbWrapModel 17 gCfEq)
+    let mCfEq ← parseVerifiedOnnx (pbWrapModel 17 gCfEq)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -322,7 +322,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
     let expNot := aVals.map fun u => f16BoolBit (!f16IsNonZero u)
     let gNot := pbGraph "logic_not" #[pbVI "a" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]] #[]
       #[pbNode "Not" "n0" #["a"] #["y"]]
-    let mNot ← parseOnnx (pbWrapModel 17 gNot)
+    let mNot ← parseVerifiedOnnx (pbWrapModel 17 gNot)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
         let co ← compileOnnx mNot { target := tgt }
@@ -344,13 +344,13 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       let gSame := pbGraph s!"logic_{op}"
         #[pbVI "a" #[1, 2, 2, 4], pbVI "b" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]] #[]
         #[pbNode op "l0" #["a", "b"] #["y"]]
-      let mSame ← parseOnnx (pbWrapModel 17 gSame)
+      let mSame ← parseVerifiedOnnx (pbWrapModel 17 gSame)
 
       let expBc := refLogic4D op shBA shBB shBO baVals bbVals
       let gBc := pbGraph s!"logic_bc_{op}"
         #[pbVI "a" #[1, 2, 1, 4], pbVI "b" #[1, 1, 3, 4]] #[pbVI "y" #[1, 2, 3, 4]] #[]
         #[pbNode op "l0" #["a", "b"] #["y"]]
-      let mBc ← parseOnnx (pbWrapModel 17 gBc)
+      let mBc ← parseVerifiedOnnx (pbWrapModel 17 gBc)
 
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
@@ -369,7 +369,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "a" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]]
       #[pbBoolTensor "m" #[1, 1, 1, 4] boolInit]
       #[pbNode "And" "l0" #["a", "m"] #["y"]]
-    let mAndInit ← parseOnnx (pbWrapModel 17 gAndInit)
+    let mAndInit ← parseVerifiedOnnx (pbWrapModel 17 gAndInit)
 
     -- Constant fold: Not(Xor([true, false, true, false], [false, false, true, true])) -> Not([1,0,0,1]) = [0,1,1,0]
     let expCf := #[f16PosZero, f16PosOne, f16PosOne, f16PosZero]
@@ -381,7 +381,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Xor" "x0" #["a", "b"] #["t"],
         pbNode "Not" "n0" #["t"] #["y"]
       ]
-    let mCf ← parseOnnx (pbWrapModel 17 gCf)
+    let mCf ← parseVerifiedOnnx (pbWrapModel 17 gCf)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -413,7 +413,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
     let g1 := pbGraph "where_extreme"
       #[pbVI "c" #[1, 1, 2, 4], pbVI "x" #[1, 1, 2, 4], pbVI "y" #[1, 1, 2, 4]] #[pbVI "z" #[1, 1, 2, 4]] #[]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    let m1 ← parseOnnx (pbWrapModel 17 g1)
+    let m1 ← parseVerifiedOnnx (pbWrapModel 17 g1)
 
     -- 4b. Full 3-way 4D broadcasting: cond[1,2,1,1], X[1,1,3,1], Y[1,1,1,4] -> [1,2,3,4]
     let shC3 : Shape4D := { n := 1, c := 2, h := 1, w := 1 }
@@ -427,7 +427,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
     let g3 := pbGraph "where_3way"
       #[pbVI "c" #[1, 2, 1, 1], pbVI "x" #[1, 1, 3, 1], pbVI "y" #[1, 1, 1, 4]] #[pbVI "z" #[1, 2, 3, 4]] #[]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    let m3 ← parseOnnx (pbWrapModel 17 g3)
+    let m3 ← parseVerifiedOnnx (pbWrapModel 17 g3)
 
     -- 4c. Composed Greater(x, thresh) -> Where(cond, x, fallback)
     let shG : Shape4D := { n := 1, c := 2, h := 2, w := 4 }
@@ -443,7 +443,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Greater" "gt0" #["x", "th"] #["m"],
         pbNode "Where" "w0" #["m", "x", "fb"] #["z"]
       ]
-    let mGate ← parseOnnx (pbWrapModel 17 gGate)
+    let mGate ← parseVerifiedOnnx (pbWrapModel 17 gGate)
 
     -- 4d. Mixed (const cond, const X, runtime Y) — verifies Lean-side const*const folding!
     let cConst := #[true, false]
@@ -455,7 +455,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "y" #[1, 1, 1, 4]] #[pbVI "z" #[1, 2, 3, 4]]
       #[pbBoolTensor "c" #[1, 2, 1, 1] cConst, pbF32Tensor "x" #[1, 1, 3, 1] xConst]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    let mMix ← parseOnnx (pbWrapModel 17 gMix)
+    let mMix ← parseVerifiedOnnx (pbWrapModel 17 gMix)
 
     -- 4e. Full 3-way constant-folded Where
     let gCf := pbGraph "where_cf_3way"
@@ -464,7 +464,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "x" #[1, 1, 3, 1] xConst,
         pbF32Tensor "y" #[1, 1, 1, 4] #[1.0, -4.0, 0.25, 9.0]]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    let mCf ← parseOnnx (pbWrapModel 17 gCf)
+    let mCf ← parseVerifiedOnnx (pbWrapModel 17 gCf)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -539,7 +539,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
               pbAttrInt "keepdims" 1,
               pbAttrInt "select_last_index" selLast
             ]]
-          let m ← parseOnnx (pbWrapModel 17 gb)
+          let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
           for tgt in #[Target.h16, Target.h17] do
             checks := checks.push (fun () => do
               let co ← compileOnnx m { target := tgt }
@@ -554,7 +554,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"{op}_hw1_s{selLast}"
         #[pbVI "x" #[1, 3, 5, 1]] #[pbVI "y" #[1, 3, 1, 1]] #[]
         #[pbNode op "a0" #["x"] #["y"] #[pbAttrInt "axis" 2, pbAttrInt "select_last_index" selLast]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt, allowViewOps := false }
@@ -581,7 +581,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"{op}_w140_s{selLast}"
         #[pbVI "x" #[1, 1, 2, 140]] #[pbVI "y" #[1, 1, 2, 1]] #[]
         #[pbNode op "a0" #["x"] #["y"] #[pbAttrInt "axis" (-1), pbAttrInt "select_last_index" selLast]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -596,12 +596,12 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 1, 1]]
       #[pbF32Tensor "c" #[1, 2, 1, 4] cfVals]
       #[pbNode "ArgMax" "a0" #["c"] #["y"] #[pbAttrInt "axis" 3, pbAttrInt "select_last_index" 0]]
-    let mCfMax0 ← parseOnnx (pbWrapModel 17 gCfMax0)
+    let mCfMax0 ← parseVerifiedOnnx (pbWrapModel 17 gCfMax0)
     let gCfMin1 := pbGraph "argmin_cf"
       #[pbVI "dummy" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 1, 1]]
       #[pbF32Tensor "c" #[1, 2, 1, 4] cfVals]
       #[pbNode "ArgMin" "a0" #["c"] #["y"] #[pbAttrInt "axis" (-1), pbAttrInt "select_last_index" 1]]
-    let mCfMin1 ← parseOnnx (pbWrapModel 17 gCfMin1)
+    let mCfMin1 ← parseVerifiedOnnx (pbWrapModel 17 gCfMin1)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
         let co ← compileOnnx mCfMax0 { target := tgt }
@@ -633,7 +633,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
     for (lbl, toTy) in #[("f16", 10), ("f32", 1)] do
       let gb := pbGraph s!"cast_rt_{lbl}" #[pbVI "x" #[1, 1, 2, 4]] #[pbVI "y" #[1, 1, 2, 4]] #[]
         #[pbNode "Cast" "c0" #["x"] #["y"] #[pbAttrInt "to" toTy]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -645,7 +645,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
     let expBool := xVals.map fun u => f16BoolBit (f16IsNonZero u)
     let gBool := pbGraph "cast_rt_bool" #[pbVI "x" #[1, 1, 2, 4]] #[pbVI "y" #[1, 1, 2, 4]] #[]
       #[pbNode "Cast" "c0" #["x"] #["y"] #[pbAttrInt "to" 9]]
-    let mBool ← parseOnnx (pbWrapModel 17 gBool)
+    let mBool ← parseVerifiedOnnx (pbWrapModel 17 gBool)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
         let co ← compileOnnx mBool { target := tgt }
@@ -657,14 +657,14 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 6]] #[pbVI "y" #[1, 1, 1, 6]]
       #[pbF32Tensor "c" #[1, 1, 1, 6] #[2.9, -2.9, 0.5, -0.5, -0.0, 100.7]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 6]]
-    let mCfI32 ← parseOnnx (pbWrapModel 17 gCfI32)
+    let mCfI32 ← parseVerifiedOnnx (pbWrapModel 17 gCfI32)
     let expCfI32 := #[2.0, -2.0, 0.0, 0.0, 0.0, 100.0].map floatToF16CanonicalZero
 
     let gCfU8 := pbGraph "cast_cf_u8"
       #[pbVI "dummy" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "c" #[1, 1, 1, 4] #[0.0, -0.9, 127.8, 255.9]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 2]]
-    let mCfU8 ← parseOnnx (pbWrapModel 17 gCfU8)
+    let mCfU8 ← parseVerifiedOnnx (pbWrapModel 17 gCfU8)
     let shC4 : Shape4D := { n := 1, c := 1, h := 1, w := 4 }
     let expCfU8 := #[0.0, 0.0, 127.0, 255.0].map floatToF16CanonicalZero
 
@@ -679,7 +679,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Cast" "c0" #["sh_f"] #["sh_i"] #[pbAttrInt "to" 7],
         pbNode "Reshape" "r0" #["x", "sh_i"] #["y"]
       ]
-    let mCfRs ← parseOnnx (pbWrapModel 17 gCfRs)
+    let mCfRs ← parseVerifiedOnnx (pbWrapModel 17 gCfRs)
 
     -- Constant Cast INT32 -> BOOL -> FLOAT16 -> Add with runtime input
     let gCfChain := pbGraph "cast_cf_chain"
@@ -690,7 +690,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Cast" "c1" #["cb"] #["cf"] #[pbAttrInt "to" 10],
         pbNode "Add" "a0" #["x", "cf"] #["y"]
       ]
-    let mCfChain ← parseOnnx (pbWrapModel 17 gCfChain)
+    let mCfChain ← parseVerifiedOnnx (pbWrapModel 17 gCfChain)
     let xCh := #[1.0, 2.0, 3.0, 4.0].map floatToF16CanonicalZero
     let expCh := #[1.0, 3.0, 3.0, 5.0].map floatToF16CanonicalZero
 
@@ -720,39 +720,39 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
     let g := pbGraph "eq_bad_sh"
       #[pbVI "a" #[1, 2, 3, 4], pbVI "b" #[1, 5, 3, 4]] #[pbVI "y" #[1, 5, 3, 4]] #[]
       #[pbNode "Equal" "e0" #["a", "b"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible ONNX broadcast")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg And: incompatible broadcast shapes rejected" (do
     let g := pbGraph "and_bad_sh"
       #[pbVI "a" #[1, 2, 3, 4], pbVI "b" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 3, 4]] #[]
       #[pbNode "And" "a0" #["a", "b"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible ONNX broadcast")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Where: incompatible 3-way broadcast shapes rejected" (do
     let g := pbGraph "where_bad_sh"
       #[pbVI "c" #[1, 2, 1, 1], pbVI "x" #[1, 1, 3, 4], pbVI "y" #[1, 1, 5, 4]] #[pbVI "z" #[1, 2, 5, 4]] #[]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible ONNX broadcast")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Cast: unsupported target type STRING(8) rejected" (do
     let g := pbGraph "cast_str" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Cast" "c0" #["x"] #["y"] #[pbAttrInt "to" 8]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "unsupported Cast target")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Cast: missing 'to' attribute rejected" (do
     let g := pbGraph "cast_no_to" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Cast" "c0" #["x"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "missing required 'to'")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Cast: runtime integer Cast(INT32) rejected" (do
     let g := pbGraph "cast_rt_i32" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Cast" "c0" #["x"] #["y"] #[pbAttrInt "to" 6]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "runtime Cast to integer")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Cast: constant UINT8 out-of-range (-1.5) rejected" (do
@@ -760,7 +760,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 2]] #[pbVI "y" #[1, 1, 1, 2]]
       #[pbF32Tensor "c" #[1, 1, 1, 2] #[1.0, -1.5]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Cast: constant INT8 overflow (200.0) rejected" (do
@@ -768,43 +768,43 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 2]] #[pbVI "y" #[1, 1, 1, 2]]
       #[pbF32Tensor "c" #[1, 1, 1, 2] #[1.0, 200.0]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 3]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMax: keepdims=0 rejected" (do
     let g := pbGraph "argmax_kd0" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 3]] #[]
       #[pbNode "ArgMax" "a0" #["x"] #["y"] #[pbAttrInt "axis" 3, pbAttrInt "keepdims" 0]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "keepdims=0 is not supported")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMin: axis=4 out of range rejected" (do
     let g := pbGraph "argmin_ax4" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 3, 1]] #[]
       #[pbNode "ArgMin" "a0" #["x"] #["y"] #[pbAttrInt "axis" 4]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMax: axis=-5 out of range rejected" (do
     let g := pbGraph "argmax_axm5" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 3, 1]] #[]
       #[pbNode "ArgMax" "a0" #["x"] #["y"] #[pbAttrInt "axis" (-5)]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMax: invalid select_last_index=2 rejected" (do
     let g := pbGraph "argmax_sel2" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 3, 1]] #[]
       #[pbNode "ArgMax" "a0" #["x"] #["y"] #[pbAttrInt "axis" 3, pbAttrInt "select_last_index" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "invalid select_last_index")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMax: axisDim=2049 > 2048 rejected" (do
     let g := pbGraph "argmax_2049" #[pbVI "x" #[1, 1, 1, 2049]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "ArgMax" "a0" #["x"] #["y"] #[pbAttrInt "axis" 3]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "1..2048")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMax: H-axis with W>1 rejected when allowViewOps=false" (do
     let g := pbGraph "argmax_h_noview" #[pbVI "x" #[1, 2, 4, 3]] #[pbVI "y" #[1, 2, 1, 3]] #[]
       #[pbNode "ArgMax" "a0" #["x"] #["y"] #[pbAttrInt "axis" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
   ) "allow-view-ops")
 
   -- ==========================================================================
@@ -822,7 +822,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[2, 4, 8]] #[pbVI "y" #[2, 4, 8]]
       #[pbF32Tensor "a" #[2, 4, 8] aVals, pbF32Tensor "b" #[2, 4, 8] bVals]
       #[pbNode "Greater" "gt0" #["a", "b"] #["y"]]
-    let m3d ← parseOnnx (pbWrapModel 17 g3d)
+    let m3d ← parseVerifiedOnnx (pbWrapModel 17 g3d)
     for tgt in #[Target.h16, Target.h17] do
       for allowV in #[true, false] do
         checks := checks.push (fun () => do
@@ -858,7 +858,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Where" "wh0" #["cond", "shapeA", "shapeB"] #["new_shape"],
         pbNode "Reshape" "rs0" #["x", "new_shape"] #["y"]
       ]
-    let mShapeChain ← parseOnnx (pbWrapModel 17 gShapeChain)
+    let mShapeChain ← parseVerifiedOnnx (pbWrapModel 17 gShapeChain)
 
     -- 2. Exact >2^53 INT64 precision through Where -> Equal and constant-folded ArgMax
     let sh1x2 : Shape4D := { n := 1, c := 1, h := 1, w := 2 }
@@ -874,7 +874,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Where" "wh0" #["c", "xi", "yi"] #["sel"],
         pbNode "Equal" "eq0" #["sel", "ref"] #["y"]
       ]
-    let mWherePrec ← parseOnnx (pbWrapModel 17 gWherePrec)
+    let mWherePrec ← parseVerifiedOnnx (pbWrapModel 17 gWherePrec)
     let expWherePrec := #[f16PosZero, f16PosOne]
 
     let sh1x1 : Shape4D := { n := 1, c := 1, h := 1, w := 1 }
@@ -882,7 +882,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]]
       #[pbI64Tensor "vals" #[1, 1, 1, 3] #[big0, big1, big0]]
       #[pbNode "ArgMax" "am0" #["vals"] #["y"] #[pbAttrInt "axis" 3, pbAttrInt "select_last_index" 0]]
-    let mArgMaxPrec ← parseOnnx (pbWrapModel 17 gArgMaxPrec)
+    let mArgMaxPrec ← parseVerifiedOnnx (pbWrapModel 17 gArgMaxPrec)
     let expArgMaxPrec := #[f16PosOne]
 
     -- 3. SafeTensors U8 / I8 / I16 exact integer decoding in constant-folded Equal/ArgMin
@@ -903,7 +903,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Greater" "g0" #["u8_c", "i8_c"] #["m0"], -- [200 > -2, 10 > 5] = [true, true]
         pbNode "Where" "w0" #["m0", "i16_c", "i8_c"] #["y"] -- [-1000, 1000]
       ]
-    let mSfInt ← parseOnnx (pbWrapModel 17 gSfInt)
+    let mSfInt ← parseVerifiedOnnx (pbWrapModel 17 gSfInt)
     let expSfInt := #[floatToF16 (-1000.0), floatToF16 1000.0]
 
     for tgt in #[Target.h16, Target.h17] do
@@ -927,13 +927,13 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMax: invalid keepdims=2 rejected" (do
     let g := pbGraph "argmax_kd2" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 3, 1]] #[]
       #[pbNode "ArgMax" "a0" #["x"] #["y"] #[pbAttrInt "axis" 3, pbAttrInt "keepdims" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "invalid keepdims")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg ArgMin: invalid keepdims=-1 rejected" (do
     let g := pbGraph "argmin_kdm1" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 3, 1]] #[]
       #[pbNode "ArgMin" "a0" #["x"] #["y"] #[pbAttrInt "axis" 3, pbAttrInt "keepdims" (-1)]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "invalid keepdims")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Equal: zero-dimension constant tensor rejected" (do
@@ -941,7 +941,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "a" #[1, 0, 1, 4] #[], pbF32Tensor "b" #[1, 1, 1, 4] #[1.0, 2.0, 3.0, 4.0]]
       #[pbNode "Equal" "eq0" #["a", "b"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "zero-dimension")
 
   tasks := tasks.push (fun () => checkErr "phaseD neg Where: zero-dimension constant tensor rejected" (do
@@ -953,7 +953,7 @@ public def runCompareWhereE2ETests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "y0" #[1, 1, 1, 4] #[1.0, 2.0, 3.0, 4.0]
       ]
       #[pbNode "Where" "w0" #["c", "x", "y0"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "zero-dimension")
 
   runTasks parallel tasks

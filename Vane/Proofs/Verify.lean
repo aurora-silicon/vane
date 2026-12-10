@@ -230,7 +230,7 @@ private theorem vLatestEngArraysAux_spec
       (congrArg Prod.fst hnextEq) (congrArg Prod.snd hnextEq)
       (hpush hneSz hlastNe hnePre) (hpush hpeSz hlastPe hpePre)
 
-theorem vLatestEngArrays_eq (fps : Array VerifiedTaskFootprint) :
+private theorem vLatestEngArrays_eq (fps : Array VerifiedTaskFootprint) :
     (vLatestEngArrays fps).1.size = fps.size ∧
     (vLatestEngArrays fps).2.size = fps.size ∧
     (∀ i < fps.size, (vLatestEngArrays fps).1[i]! = vLatestEngBefore fps .ne i) ∧

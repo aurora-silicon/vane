@@ -11,8 +11,6 @@ open Vane.Cli
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "validate" :: rest => cmdValidate rest
-  | "sections" :: rest => cmdSections rest
-  | "emit-demo" :: rest => cmdEmitDemo rest
   | "compile-conv1x1" :: rest => cmdCompileConv1x1 rest
   | "compile-linear" :: rest => cmdCompileLinear rest
   | "compile-conv3x3" :: rest => cmdCompileConv3x3 rest

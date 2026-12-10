@@ -1,6 +1,7 @@
 module
 
 public import Vane.Graph
+public import Vane.UnifiedChain
 
 namespace Vane.Cli
 
@@ -15,12 +16,11 @@ open Vane.View
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
+open Vane.UnifiedChain
 
 public def usage : String :=
   "Usage:\n" ++
-  "  vane validate --hwx <path> [--sections <dir>] [--check-tasks]\n" ++
-  "  vane sections --hwx <path> --out-dir <dir>\n" ++
-  "  vane emit-demo --target <h16|h17> --out-dir <dir> [--with-kernel] [--with-scratch]\n" ++
+  "  vane validate --hwx <path> [--check-tasks]\n" ++
   "  vane compile-conv1x1 --target <h16|h17> --h <H> --w <W> --cin <Cin> --cout <Cout>\n" ++
   "                       --weights <path> [--bias <path>] [--relu | --act <name> [act params]]\n" ++
   "                       [--weight-format <fp16|int8|uint8|int4|uint4|pal1|pal2|pal4|pal6|pal8>]\n" ++
@@ -270,9 +270,11 @@ public def loadQuantWeightSpecIO
     })
 
 public def compileVerifiedGraphSpec (spec : GraphSpec) :
-    Except String (AneProgram × CompiledMachineProgram) := do
+    Except String (AneProgram × CompiledMachineProgram × VerifiedUnifiedChain) := do
   let aneProg ← graphSpecToAne spec
-  compileAneProgram aneProg spec.stripMode spec.allowWStrip
+  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode spec.allowWStrip
+  let uc ← sealUnifiedSingle aneProg cm finalAne
+  pure (finalAne, cm, uc)
 
 public def formatBarSlots (slots : Array UInt8) : String :=
   let parts := slots.toList.map fun s => toString s.toNat
@@ -323,25 +325,13 @@ public def renderSurfacesJsonWithBatch (surfaces : Array ValidatedSurface) (batc
 public def renderSurfacesJson (surfaces : Array ValidatedSurface) : String :=
   renderSurfacesJsonWithBatch surfaces 1
 
-public def renderManifestJson (info : HwxInfo) (secs : LoadSections) : String :=
-  "{\n" ++
-  s!"  \"target\": \"{info.target.name}\",\n" ++
-  "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
-  s!"  \"task_count\": {info.taskStream.taskCount},\n" ++
-  s!"  \"record_count\": {info.records},\n" ++
-  s!"  \"relocation_count\": {info.relocCount},\n" ++
-  s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
-  s!"  \"has_scratch\": {if info.scratchSection.isSome then "true" else "false"},\n" ++
-  "  \"surfaces\": [\n" ++
-  renderSurfacesJson info.surfaces ++ "\n" ++
-  "  ]\n" ++
-  "}\n"
+public def renderVerifiedManifestMetaJson
+    (uc : VerifiedUnifiedChain) (verLabel : ChainVerificationLabel := .semantic) : String :=
+  let reqNonNaN := unifiedChainRequiresNonNaNInputs uc
+  let reqNeNorm := unifiedChainRequiresNeNormInputs uc
+  s!"  \"verification\": \"{verLabel.tag}\",\n" ++
+  s!"  \"requires_non_nan_inputs\": {if reqNonNaN then "true" else "false"},\n" ++
+  s!"  \"requires_ne_norm_inputs\": {if reqNeNorm then "true" else "false"},\n"
 
 public def formatNatListJson (xs : Array Nat) : String :=
   "[" ++ String.intercalate ", " (xs.toList.map toString) ++ "]"

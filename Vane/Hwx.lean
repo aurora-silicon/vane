@@ -73,29 +73,6 @@ structure SurfaceSpec where
   allocSize : Option UInt64 := none
   deriving Repr, BEq, Inhabited
 
-namespace SurfaceSpec
-
-/-- Create a tightly packed fp16 surface specification for `(n, channels, height, width)`. -/
-def packed (shortName symbolName : String) (direction : SurfaceDirection)
-    (n channels height width : UInt32) : SurfaceSpec :=
-  let rowStride : UInt64 := width.toUInt64 * 2
-  let planeStride : UInt64 := height.toUInt64 * rowStride
-  let batchStride : UInt64 := channels.toUInt64 * planeStride
-  {
-    shortName := shortName
-    symbolName := symbolName
-    direction := direction
-    n := n
-    channels := channels
-    height := height
-    width := width
-    rowStride := rowStride
-    planeStride := planeStride
-    batchStride := batchStride
-  }
-
-end SurfaceSpec
-
 /-- High-level `__DATA,__bss` scratch specification. -/
 structure ScratchSpec where
   size : UInt64

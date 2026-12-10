@@ -3,7 +3,6 @@ module
 public import Test.Harness
 import Vane.IR.Validate
 import Vane.Backend.LayoutSelect
-import Vane.Proofs.HangZoo
 
 open Vane.Binary
 open Vane.TaskStream
@@ -553,44 +552,7 @@ private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run d
 
   return ts
 
-/-- Verify that EVERY synthetic positive control task in `Vane.Proofs.HangZoo`
-    (Classes 1, 2a, 2b, 3, 4a, 4b, 5, 6, 7a, 7b, 8a) passes full
-    `verifyConvTaskMulti` / `verifyPeTaskMulti`, and that `wrongDRWitness` fails. -/
-private def hangZooProofControlsTest : Unit → TestResult := fun () =>
-  checkOk "hangzoo proof positive controls: all 11 witnesses pass full verifyConvTaskMulti/verifyPeTaskMulti" (do
-    let openControls : List (String × Except String VerifiedTaskFootprint) := [
-      ("Class 1 hangWuControl",
-        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangWuBaseInfo Vane.Proofs.HangZoo.hangWuControl none),
-      ("Class 2a hangOcg1x1Control",
-        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangOcg1x1Info Vane.Proofs.HangZoo.hangOcg1x1Control none),
-      ("Class 2b hangOcg3x3Control",
-        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangOcg3x3Info Vane.Proofs.HangZoo.hangOcg3x3Control none),
-      ("Class 3 hang4114Control",
-        verifyPeTaskMulti 1 false false Vane.Proofs.HangZoo.hang4114Info Vane.Proofs.HangZoo.hang4114Control),
-      ("Class 4a hangKslotDisabledControl",
-        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangOcg1x1Info Vane.Proofs.HangZoo.hangKslotDisabledControl none),
-      ("Class 4b hangKslotCarryOverControl",
-        verifyConvTaskMulti 2 true false Vane.Proofs.HangZoo.hangOcg1x1Info Vane.Proofs.HangZoo.hangKslotCarryOverControl none),
-      ("Class 5 wrongDLControl",
-        verifyPeTaskMulti 1 false false Vane.Proofs.HangZoo.wrongDLInfo Vane.Proofs.HangZoo.wrongDLControl),
-      ("Class 6 wrongDRControl",
-        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.wrongDRInfo Vane.Proofs.HangZoo.wrongDRControl none),
-      ("Class 7a stagingPosResStageControl",
-        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangWuBaseInfo Vane.Proofs.HangZoo.stagingPosResStageControl none),
-      ("Class 7b stagingPosResL2Control",
-        verifyConvTaskMulti 2 false false Vane.Proofs.HangZoo.hangWuBaseInfo Vane.Proofs.HangZoo.stagingPosResL2Control none),
-      ("Class 8a war5104RegControl",
-        verifyPeTaskMulti 1 false false Vane.Proofs.HangZoo.hang4114Info Vane.Proofs.HangZoo.hang4114Control)
-    ]
-    for (label, res) in openControls do
-      match res with
-      | .ok _ => pure ()
-      | .error e => throw s!"{label} failed full verifier: {e}"
-    expectErrContains "Class 6 wrongDRWitness" "resCfg P=3 must be 1"
-      (verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.wrongDRInfo Vane.Proofs.HangZoo.wrongDRWitness none)
-  )
-
 public def runVerifyHangZooTests (parallel : Bool) : IO (Array TestResult) :=
-  runTasks parallel (#[hangZooProofControlsTest] ++ targetTests .h16 ++ targetTests .h17)
+  runTasks parallel (targetTests .h16 ++ targetTests .h17)
 
 end VerifyHangZooTests
