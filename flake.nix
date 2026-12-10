@@ -37,28 +37,14 @@
         fileset = goFileset;
       };
 
-      # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb`, `evidence`,
-      # `pins`, `onnx-seal`, and `cli-gate` against the repository root, so go-tests
-      # needs the Lean sources, every file under Vane/Spec/ (pinned whether Lean or
-      # not), and the spec pin table alongside Go.
-      goTestSrc = fs.toSource {
-        root = ./.;
-        fileset = fs.unions [
-          goFileset
-          (fs.fileFilter (f: f.hasExt "lean") ./.)
-          ./Vane/Spec
-          ./spec-pins.sha256
-        ];
-      };
-
-      # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
-      # under Vane/; evidence and pins read Vane/Spec/, the pinned semantic
-      # vocabulary & ONNX sealing files, and the spec pin table; onnx-seal enforces
-      # the global `import all` gate and the raw ONNX boundary lock (0 legacy ops).
+      # Repo files inspected by vane-audit (--root) and sha256sum -c: Vane/
+      # (including Vane/Spec/ and pinned semantic/ONNX sealing files), Vane.lean,
+      # Main.lean, and spec-pins.sha256.
       tcbSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
           ./Vane
+          ./Vane.lean
           ./Main.lean
           ./spec-pins.sha256
         ];
@@ -171,16 +157,6 @@
         let
           vanePkg = self.packages.${system}.vane;
 
-          leanGuard = pkgs.buildGoModule {
-            pname = "lean-guard";
-            version = "0.1.0";
-            src = goSrc;
-            vendorHash = null;
-            subPackages = [ "cmd/lean-guard" ];
-            env.CGO_ENABLED = "0";
-            doCheck = false;
-          };
-
           goCheck = name: src: script: pkgs.runCommandCC name {
             nativeBuildInputs = [ pkgs.go ];
           } ''
@@ -202,29 +178,29 @@
             touch $out
           '';
 
-          # Kernel-level audit of the compiled proofs, then a source scan for
-          # proof and trust shortcuts, then full kernel replay with leanchecker.
+          # Kernel-level audit of the compiled .olean closure (axioms, pinned
+          # closure hashes, boundary/TCB/ONNX-seal/CLI-emit guards, repo pins,
+          # and dead-code check), built-in self-tests, and full kernel replay
+          # with leanchecker across Vane, Vane.Proofs, and Main.
           proof-audit = pkgs.runCommand "vane-proof-audit" { } ''
             export LEAN_SYSROOT=${pkgs.lean4}
             export LEAN_PATH=${vanePkg}/lib/lean:${pkgs.lean4}/lib/lean
-            ${vanePkg}/bin/vane-audit
-            ${leanGuard}/bin/lean-guard selftest
-            ${leanGuard}/bin/lean-guard forbidden ${leanSrc}
-            ${pkgs.lean4}/bin/leanchecker Vane Vane.Proofs
+            ${vanePkg}/bin/vane-audit --selftest
+            ${vanePkg}/bin/vane-audit --root ${tcbSrc}
+            ${pkgs.lean4}/bin/leanchecker Vane Vane.Proofs Main
             touch $out
           '';
 
-          # The verifier's import closure must stay inside the TCB allowlist, recorded
-          # device evidence must match the current core machine model, every file
-          # under Vane/Spec/ (the evidence ledger included) plus pinned semantic/ONNX
-          # sealing files must match spec-pins.sha256, and onnx-seal enforces the
-          # global `import all` gate and raw ONNX boundary lock (0 legacy ops).
+          # Fast compiled-.olean boundary and repo-pin gate: 5-module Vane.Verify
+          # TCB, import-all gate, Vane.Proofs isolation, 0-legacy ONNX seal, CLI
+          # emit gate, no syntax/macro/elab/bv_decide, EVIDENCE.md, and
+          # spec-pins.sha256 (cross-checked with sha256sum -c).
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
-            ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
-            ${leanGuard}/bin/lean-guard evidence ${tcbSrc}
-            ${leanGuard}/bin/lean-guard pins ${tcbSrc}
-            ${leanGuard}/bin/lean-guard onnx-seal ${tcbSrc}
-            ${leanGuard}/bin/lean-guard cli-gate ${tcbSrc}
+            export LEAN_SYSROOT=${pkgs.lean4}
+            export LEAN_PATH=${vanePkg}/lib/lean:${pkgs.lean4}/lib/lean
+            ${vanePkg}/bin/vane-audit --selftest
+            ${vanePkg}/bin/vane-audit --tcb-and-pins --root ${tcbSrc}
+            (cd ${tcbSrc} && sha256sum -c spec-pins.sha256)
             touch $out
           '';
 
@@ -343,7 +319,7 @@
             echo "[PASS] go-lint: gofmt clean, go vet clean, zero external dependencies"
           '';
 
-          go-tests = goCheck "vane-go-tests" goTestSrc ''
+          go-tests = goCheck "vane-go-tests" goSrc ''
             CGO_ENABLED=1 VANE_BIN=${vanePkg}/bin/vane go test -race -v ./...
           '';
         });

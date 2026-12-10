@@ -56,6 +56,12 @@ def isProofsModule (m : Name) : Bool :=
 def isVaneModule (modName : Lean.Name) : Bool :=
   modName == `Vane || modName.toString.startsWith "Vane."
 
+def isAuditedModule (modName : Lean.Name) : Bool :=
+  isVaneModule modName || modName == `Main
+
+def isProofSubmodule (m : Name) : Bool :=
+  proofsModule.isPrefixOf m && m != proofsModule
+
 def isVaneName (n : Name) : Bool :=
   let u := privateToUserName n
   u == `Vane || u.toString.startsWith "Vane."
@@ -376,19 +382,10 @@ def putConstantInfo (buf : ByteArray) (ci : ConstantInfo) : ByteArray :=
     let buf := putNat buf v.kind.ctorIdx
     putExpr buf v.type
 
-/-- Collect all constant names referenced by an `Expr`, including projection structure names. -/
-def exprRefsAux (acc : Array Name) : Expr → Array Name
-  | .const n _ => acc.push n
-  | .app f a => exprRefsAux (exprRefsAux acc f) a
-  | .lam _ t b _ => exprRefsAux (exprRefsAux acc t) b
-  | .forallE _ t b _ => exprRefsAux (exprRefsAux acc t) b
-  | .letE _ t v b _ => exprRefsAux (exprRefsAux (exprRefsAux acc t) v) b
-  | .mdata _ e => exprRefsAux acc e
-  | .proj s _ e => exprRefsAux (acc.push s) e
-  | _ => acc
-
+/-- Collect all constant names referenced by an `Expr` (including projection structure names)
+using Lean's pointer-cached `Expr.foldConsts` so shared DAG `Expr`s stay O(V+E). -/
 def exprRefs (e : Expr) : Array Name :=
-  exprRefsAux #[] e
+  e.foldConsts #[] fun n acc => acc.push n
 
 /-- Collect all constant names referenced by a `ConstantInfo` payload across all 8 variants. -/
 def constRefs (ci : ConstantInfo) : Array Name :=
@@ -819,14 +816,16 @@ def audit : CoreM Report := do
   let modules := env.header.moduleNames
   unless modules.contains proofsModule do
     throwError "{proofsModule} is not among the loaded modules"
+  unless modules.contains `Main do
+    throwError "Main is not among the loaded modules"
   let mut decls : Array (Name × Name × ConstantInfo) := #[]
   for (n, ci) in env.constants.map₁.toList do
     let some idx := env.getModuleIdxFor? n | continue
     let some m := modules[idx.toNat]? | continue
-    if isVaneModule m then
+    if isAuditedModule m then
       decls := decls.push (m, n, ci)
   decls := decls.qsort fun a b => Name.lt a.2.1 b.2.1
-  -- Phase 1: O(V + E) multi-source DFS across all Vane.* declarations.
+  -- Phase 1: O(V + E) multi-source DFS across all Vane.* + Main declarations.
   let allAxioms := collectAllAxioms env (decls.map fun (_, n, _) => n)
   let badAll := (allAxioms.toArray.filter fun a => !standardAxioms.contains a).qsort Name.lt
   let mut reportedBadAxiom := false
@@ -858,11 +857,12 @@ def audit : CoreM Report := do
         r := { r with errors := r.errors.push s!"{n} ({m}) depends on non-standard axioms {bad.toList}" }
     if let .thmInfo _ := ci then
       if ← isUserTheorem n then
-        r := { r with vaneTheorems := r.vaneTheorems + 1 }
+        if isVaneModule m then
+          r := { r with vaneTheorems := r.vaneTheorems + 1 }
         if isProofsModule m then
           r := { r with proofsTheorems := r.proofsTheorems + 1 }
   if !badAll.isEmpty && !reportedBadAxiom then
-    r := { r with errors := r.errors.push s!"Vane.* constants depend on non-standard axioms {badAll.toList}" }
+    r := { r with errors := r.errors.push s!"Vane.* + Main constants depend on non-standard axioms {badAll.toList}" }
   if r.proofsTheorems < requiredClosureHashes.length then
     let msg := s!"only {r.proofsTheorems} theorems found in {proofsModule}; expected at least {requiredClosureHashes.length}"
     r := { r with errors := r.errors.push msg }
@@ -1234,16 +1234,893 @@ def deadCodeSelfTest : IO (Except String Unit) := do
   ).toIO { fileName := "<dead-code-selftest>", fileMap := default } { env := selfEnv }
   return res
 
+-- ============================================================================
+-- Compiled .olean Structural, Import, TCB, ONNX-Seal & CLI-Emit Guards
+-- ============================================================================
+
+/-- Fold constant names referenced by a `ConstantInfo` payload (including theorem bodies)
+matching `keep`, using pointer-cached `Expr.foldConsts`. -/
+def constWatchedRefs (keep : Name → Bool) (ci : ConstantInfo) : Array Name :=
+  let foldExpr (acc : Array Name) (e : Expr) : Array Name :=
+    e.foldConsts acc fun n a => if keep n then a.push n else a
+  let pushName (acc : Array Name) (n : Name) : Array Name :=
+    if keep n then acc.push n else acc
+  let pushList (acc : Array Name) (ns : List Name) : Array Name :=
+    ns.foldl pushName acc
+  match ci with
+  | .defnInfo di => pushList (foldExpr (foldExpr #[] di.type) di.value) di.all
+  | .opaqueInfo oi => pushList (foldExpr (foldExpr #[] oi.type) oi.value) oi.all
+  | .thmInfo ti => foldExpr (foldExpr #[] ti.type) ti.value
+  | .inductInfo ii => pushList (pushList (foldExpr #[] ii.type) ii.ctors) ii.all
+  | .ctorInfo ci => pushName (foldExpr #[] ci.type) ci.induct
+  | .recInfo ri =>
+    let acc := pushList (foldExpr #[] ri.type) ri.all
+    ri.rules.foldl (fun a r => foldExpr (pushName a r.ctor) r.rhs) acc
+  | .axiomInfo ai => foldExpr #[] ai.type
+  | .quotInfo qi => foldExpr #[] qi.type
+
+/-- Collect all string literal values inside an `Expr` using an explicit worklist and
+`Std.HashSet Expr` visited set (C++ cached hash + pointer-eq fast path) so shared DAG
+`Expr`s are traversed in O(V+E) without recursion or stack blowup. -/
+def exprStrLits (e : Expr) : Array String := Id.run do
+  let mut visited : Std.HashSet Expr := {}
+  let mut stack : Array Expr := #[e]
+  let mut out : Array String := #[]
+  while true do
+    let some cur := stack.back? | break
+    stack := stack.pop
+    if visited.contains cur then
+      continue
+    visited := visited.insert cur
+    match cur with
+    | .lit (.strVal s) => out := out.push s
+    | .app f a => stack := (stack.push a).push f
+    | .lam _ t b _ => stack := (stack.push b).push t
+    | .forallE _ t b _ => stack := (stack.push b).push t
+    | .letE _ t v b _ => stack := ((stack.push b).push v).push t
+    | .mdata _ b => stack := stack.push b
+    | .proj _ _ b => stack := stack.push b
+    | _ => pure ()
+  return out
+
+/-- Extract the domain expressions of top-level `forallE` binders in a function type. -/
+def forallDomains : Expr → List Expr
+  | .forallE _ d b _ => d :: forallDomains b
+  | .mdata _ e => forallDomains e
+  | _ => []
+
+def isConstType (e : Expr) (n : Name) : Bool :=
+  match e.consumeMData with
+  | .const c _ => c == n
+  | _ => false
+
+def isOptOptionByteArray (e : Expr) : Bool :=
+  let e := e.consumeMData
+  let inner :=
+    if e.isAppOfArity ``optParam 2 then e.appFn!.appArg!.consumeMData
+    else e
+  inner.isAppOfArity ``Option 1 && isConstType inner.appArg! ``ByteArray
+
+def nameMatchesPrefix (n pref : Name) : Bool :=
+  n == pref || pref.isPrefixOf n
+
+/-- 5-module verifier TCB plus root `Vane.Verify`. -/
+def tcbAllowlist : List Name := [
+  `Vane.Verify,
+  `Vane.Binary,
+  `Vane.TaskStream,
+  `Vane.Hwx,
+  `Vane.Register,
+  `Vane.Reach
+]
+
+/-- Only non-Spec, non-Proofs modules permitted to directly `import Vane.Frontend.Onnx`. -/
+def onnxDirectImportAllowlist : List Name := [
+  `Vane,
+  `Vane.Frontend.VerifiedOnnxModel,
+  `Vane.Frontend.VerifiedOp,
+  `Vane.Frontend.VerifiedOpWave2
+]
+
+/-- Only non-Spec, non-Proofs modules permitted to reference raw ONNX AST/decoder symbols. -/
+def onnxRawSymbolAllowlist : List Name := [
+  `Vane.Frontend.Onnx,
+  `Vane.Frontend.VerifiedOnnxModel
+]
+
+/-- Raw ONNX protobuf/AST symbol prefixes forbidden outside `onnxRawSymbolAllowlist` + Spec/Proofs. -/
+def onnxRawSymbolPrefixes : List Name := [
+  `Vane.Frontend.Onnx.OnnxModel,
+  `Vane.Frontend.Onnx.OnnxGraph,
+  `Vane.Frontend.Onnx.OnnxNode,
+  `Vane.Frontend.Onnx.loadOnnx,
+  `Vane.Frontend.Onnx.parseOnnx,
+  `Vane.Frontend.Onnx.ProtoCursor
+]
+
+/-- Parser, macro, notation, and elaborator `.olean` environment extensions forbidden in `Vane.*` + `Main`. -/
+def forbiddenOleanExtensions : List Name := [
+  `Lean.Parser.parserExtension,
+  `Lean.Elab.macroAttribute,
+  `Lean.Elab.Term.termElabAttribute,
+  `Lean.Elab.Command.commandElabAttribute,
+  `Lean.Elab.Tactic.tacticElabAttribute
+]
+
+/-- `bv_decide` module prefixes forbidden in `Vane.*` + `Main`. -/
+def forbiddenBvDecidePrefixes : List Name := [
+  `Std.Tactic.BVDecide,
+  `Lean.Elab.Tactic.BVDecide
+]
+
+/-- Sanctioned public writers in `Vane.Cli.Emit`: `(declName, requiredSealedType, allowOptLutByteArray)`. -/
+def cliEmitSanctionedPublic : List (Name × Name × Bool) := [
+  (`Vane.Cli.writeVerifiedHwxBundle,    `Vane.VerifiedHwx.VerifiedHwx,          true),
+  (`Vane.Cli.writeVerifiedDemoBundle,   `Vane.VerifiedHwx.VerifiedDemoHwx,      false),
+  (`Vane.Cli.writeVerifiedUnifiedChain, `Vane.UnifiedChain.VerifiedUnifiedChain, false),
+  (`Vane.Cli.writeHwxSealedChain,       `Vane.UnifiedChain.HwxSealedChain,      false)
+]
+
+def isRawOnnxSymbol (r : Name) : Bool :=
+  let ur := privateToUserName r
+  onnxRawSymbolPrefixes.any fun p => nameMatchesPrefix r p || nameMatchesPrefix ur p
+
+def isForbiddenFsWrite (n : Name) : Bool :=
+  n == `IO.FS.writeBinFile ||
+  n == `IO.FS.writeFile ||
+  n == `IO.FS.withFile ||
+  nameMatchesPrefix n `IO.FS.Handle
+
+def isBoundaryWatchedRef (r : Name) : Bool :=
+  isForbiddenFsWrite r || isRawOnnxSymbol r
+
+/-- Guard 1: `import all` allowed ONLY as a private, non-meta import inside `Vane.Proofs.*`. -/
+def checkImportAllPure (mods : Array (Name × Array Import)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for (m, imps) in mods do
+    if !isAuditedModule m then continue
+    for imp in imps do
+      if !imp.importAll then continue
+      if !isProofSubmodule m then
+        errs := errs.push s!"{m}: forbidden `import all {imp.module}` outside Vane.Proofs.* (closes private mk certificate forgery)"
+      else if imp.isExported || imp.isMeta then
+        errs := errs.push s!"{m}: forbidden exported/meta `import all {imp.module}` inside Vane.Proofs.* (isExported={imp.isExported}, isMeta={imp.isMeta})"
+  return errs
+
+/-- Guard 2: Production modules outside `{Vane, Vane.Proofs, Vane.Proofs.*}` must NEVER import
+`Vane.Proofs`, `Vane.Proofs.*`, or umbrella `Vane` (closes `Vane.Proofs.*` `private import all` +
+`public def` bridge forgery). -/
+def checkProofsIsolationPure (mods : Array (Name × Array Import)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for (m, imps) in mods do
+    if !isAuditedModule m then continue
+    if m == `Vane || isProofsModule m then continue
+    for imp in imps do
+      if isProofsModule imp.module then
+        errs := errs.push s!"{m}: forbidden import of proof module {imp.module} outside Vane.Proofs.* (closes private import all bridge forgery)"
+      else if imp.module == `Vane then
+        errs := errs.push s!"{m}: forbidden import of umbrella module Vane outside Vane.Proofs.* (transitively re-exports Vane.Proofs and Vane.Frontend.Onnx)"
+  return errs
+
+/-- Guard 3: `Vane.Verify`'s real `.olean` transitive import closure must stay strictly inside
+`tcbAllowlist` (`Vane.Verify`, `Vane.Binary`, `Vane.TaskStream`, `Vane.Hwx`, `Vane.Register`, `Vane.Reach`). -/
+def checkTcbClosurePure (mods : Array (Name × Array Import)) : Array String := Id.run do
+  let mut byName : Std.HashMap Name (Array Import) := {}
+  for (m, imps) in mods do
+    byName := byName.insert m imps
+  let some rootImps := byName[`Vane.Verify]?
+    | return #["TCB check failed: Vane.Verify is missing from loaded .olean modules"]
+  if rootImps.isEmpty then
+    return #["TCB check failed: Vane.Verify has no imports; refusing vacuous pass"]
+  let mut errs : Array String := #[]
+  let mut visited : NameHashSet := {}
+  let mut stack : Array (Name × Name) := rootImps.map fun imp => (`Vane.Verify, imp.module)
+  let mut vaneReachCount : Nat := 0
+  while true do
+    let some (parent, cur) := stack.back? | break
+    stack := stack.pop
+    if visited.contains cur then continue
+    visited := visited.insert cur
+    let isRepoMod := isVaneModule cur || cur == `Main || cur == `Test || cur.toString.startsWith "Test."
+    if isRepoMod then
+      if !tcbAllowlist.contains cur then
+        errs := errs.push s!"TCB violation: {parent} imports {cur}, which is outside the verifier TCB allowlist"
+        continue
+      vaneReachCount := vaneReachCount + 1
+      match byName[cur]? with
+      | none =>
+        errs := errs.push s!"TCB check failed: allowlisted module {cur} imported by {parent} is missing from loaded .olean modules"
+      | some subImps =>
+        for imp in subImps do
+          if !visited.contains imp.module then
+            stack := stack.push (cur, imp.module)
+  if errs.isEmpty && vaneReachCount == 0 then
+    errs := errs.push "TCB check failed: Vane.Verify imported zero Vane.* modules; refusing vacuous pass"
+  return errs
+
+/-- Guard 4a: Direct `import Vane.Frontend.Onnx` allowed ONLY in `onnxDirectImportAllowlist`
+(plus `Vane.Spec.*` and `Vane.Proofs.*`). -/
+def checkOnnxImportsPure (mods : Array (Name × Array Import)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for (m, imps) in mods do
+    if !isAuditedModule m || isSpecModule m || isProofsModule m then continue
+    if onnxDirectImportAllowlist.contains m then continue
+    for imp in imps do
+      if imp.module == `Vane.Frontend.Onnx then
+        errs := errs.push s!"{m}: forbidden direct import of Vane.Frontend.Onnx (must use Vane.Frontend.VerifiedOnnxModel)"
+  return errs
+
+/-- Guard 4b: Zero constant references to `Vane.Frontend.Onnx.{OnnxModel, OnnxGraph, OnnxNode,
+loadOnnx, parseOnnx, ProtoCursor}` (exact or prefix, including `OnnxNode.opType`) outside
+`{Vane.Frontend.Onnx, Vane.Frontend.VerifiedOnnxModel, Vane.Spec.*, Vane.Proofs.*}`. -/
+def checkOnnxRefsPure (decls : Array (Name × Name × Array Name)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for (m, declName, refs) in decls do
+    if !isAuditedModule m || isSpecModule m || isProofsModule m then continue
+    if onnxRawSymbolAllowlist.contains m then continue
+    for r in refs do
+      if isRawOnnxSymbol r then
+        errs := errs.push s!"{m}: {privateToUserName declName} references forbidden raw ONNX symbol {r} (must use Vane.Frontend.VerifiedOnnxModel)"
+  return errs
+
+/-- Guard 5: Forbid parser/macro/elab/notation `.olean` extensions and `bv_decide` imports across
+all `Vane.*` and `Main` modules. -/
+def checkForbiddenOleanExtPure (modExts : Array (Name × Array Name))
+    (mods : Array (Name × Array Import)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for (m, exts) in modExts do
+    if !isAuditedModule m then continue
+    for ext in exts do
+      if forbiddenOleanExtensions.contains ext then
+        errs := errs.push s!"{m}: forbidden syntax/macro/elab extension `{ext}` registered in compiled .olean"
+  for (m, imps) in mods do
+    if !isAuditedModule m then continue
+    for imp in imps do
+      if forbiddenBvDecidePrefixes.any fun p => nameMatchesPrefix imp.module p then
+        errs := errs.push s!"{m}: forbidden bv_decide import `{imp.module}`"
+  return errs
+
+/-- Guard 6a: Disk writes (`IO.FS.writeBinFile`, `IO.FS.writeFile`, `IO.FS.withFile`, `IO.FS.Handle.*`)
+across `Vane.*` and `Main` are restricted strictly to `Vane.Cli.Emit`, plus `IO.FS.writeBinFile`
+only in `Vane.Cli.Inspect.{cmdSections, cmdSimHwx}` and `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir`. -/
+def checkCliFsWritesPure (decls : Array (Name × Name × Array Name)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for (m, declName, refs) in decls do
+    if !isAuditedModule m || m == `Vane.Cli.Emit then continue
+    let u := privateToUserName declName
+    for r in refs do
+      if !isForbiddenFsWrite r then continue
+      let allowedWriteBin :=
+        r == `IO.FS.writeBinFile && (
+          (m == `Vane.Cli.Inspect && (u == `Vane.Cli.cmdSections || u == `Vane.Cli.cmdSimHwx)) ||
+          (m == `Vane.Frontend.SafeTensors && u == `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir))
+      if !allowedWriteBin then
+        errs := errs.push s!"{m}: {u} references forbidden disk-write primitive `{r}` outside Vane.Cli.Emit"
+  return errs
+
+/-- Guard 6b: `Vane.Cli.Inspect` must not embed target artifact filenames (`.hwx`, `chain.json`,
+`manifest.json`, `tile_manifest.json`) in any string literal except the single CLI usage message
+`"error: --hwx <program.hwx> is required"` in `cmdSimHwx`. -/
+def checkCliInspectStrLitsPure (strLits : Array (Name × String)) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  let banned := ["chain.json", "tile_manifest.json", "manifest.json", ".hwx"]
+  for (declName, lit) in strLits do
+    let u := privateToUserName declName
+    if u == `Vane.Cli.cmdSimHwx && lit == "error: --hwx <program.hwx> is required" then
+      continue
+    let lower := lit.toLower
+    for b in banned do
+      if (lower.splitOn b).length > 1 then
+        errs := errs.push s!"Vane.Cli.Inspect: {u} contains forbidden target artifact `{b}` in string literal {repr lit}"
+  return errs
+
+/-- Guard 6c: `Vane.Cli.Emit` exported non-private declarations must be EXACTLY the 4 sanctioned
+sealed writers (`cliEmitSanctionedPublic`), each requiring its sealed certificate type and
+rejecting raw `ByteArray` parameters, with zero `export` aliases (`Lean.aliasExtension`). -/
+def checkCliEmitPublicPure (publicDecls : Array (Name × Expr)) (emitHasAliases : Bool) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  if emitHasAliases then
+    errs := errs.push "Vane.Cli.Emit: forbidden `export` alias directive (`Lean.aliasExtension` non-empty)"
+  let mut seen : NameHashSet := {}
+  for (n, ty) in publicDecls do
+    match cliEmitSanctionedPublic.find? fun (nm, _, _) => nm == n with
+    | none =>
+      errs := errs.push s!"Vane.Cli.Emit: unauthorized public declaration `{n}` (only {cliEmitSanctionedPublic.map (·.1)} may be public)"
+    | some (_, reqToken, allowOptLut) =>
+      seen := seen.insert n
+      let domains := forallDomains ty
+      if !domains.any fun d => isConstType d reqToken then
+        errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` must require sealed token `{reqToken}`"
+      let mut optLutCount : Nat := 0
+      for d in domains do
+        if allowOptLut && isOptOptionByteArray d then
+          optLutCount := optLutCount + 1
+          if optLutCount > 1 then
+            errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` accepts multiple optional `ByteArray` parameters"
+        else if (exprRefs d).contains ``ByteArray then
+          errs := errs.push s!"Vane.Cli.Emit: public writer `{n}` must not accept raw unsealed `ByteArray`"
+  for (reqName, _, _) in cliEmitSanctionedPublic do
+    if !seen.contains reqName then
+      errs := errs.push s!"Vane.Cli.Emit: missing required sanctioned public writer `{reqName}`"
+  return errs
+
+structure BoundaryReport where
+  auditedModules : Nat := 0
+  tcbModules : Nat := 0
+  errors : Array String := #[]
+
+def auditBoundaries (env : Environment) : BoundaryReport := Id.run do
+  let envAll := env.setExporting false
+  let modules := envAll.header.moduleNames
+  let modData := envAll.header.moduleData
+  let mut errs : Array String := #[]
+
+  -- Fail closed if required root/boundary modules are missing from the loaded .olean closure.
+  let requiredMods : List Name := [
+    `Main, `Vane, `Vane.Proofs, `Vane.Verify,
+    `Vane.Cli.Emit, `Vane.Cli.Inspect,
+    `Vane.Frontend.Onnx, `Vane.Frontend.VerifiedOnnxModel, `Vane.Frontend.Lower
+  ]
+  for rm in requiredMods do
+    if !modules.contains rm then
+      errs := errs.push s!"required module {rm} is missing from loaded .olean modules"
+
+  let mut mods : Array (Name × Array Import) := #[]
+  let mut modExts : Array (Name × Array Name) := #[]
+  let mut emitHasAliases := false
+  let mut auditedCount : Nat := 0
+  for i in [:modules.size] do
+    let m := modules[i]!
+    let md := modData[i]!
+    mods := mods.push (m, md.imports)
+    if isAuditedModule m then
+      auditedCount := auditedCount + 1
+      let mut nonEmptyExts : Array Name := #[]
+      for (extName, entries) in md.entries do
+        if !entries.isEmpty then
+          nonEmptyExts := nonEmptyExts.push extName
+          if m == `Vane.Cli.Emit && extName == `Lean.aliasExtension then
+            emitHasAliases := true
+      modExts := modExts.push (m, nonEmptyExts)
+
+  let mut declRefs : Array (Name × Name × Array Name) := #[]
+  let mut emitPublic : Array (Name × Expr) := #[]
+  let mut inspectStrLits : Array (Name × String) := #[]
+  for (n, ci) in envAll.constants.map₁.toList do
+    let some idx := envAll.getModuleIdxFor? n | continue
+    let some m := modules[idx.toNat]? | continue
+    if !isAuditedModule m then continue
+    if !isProofSubmodule m && m != proofsModule then
+      let refs := constWatchedRefs isBoundaryWatchedRef ci
+      if !refs.isEmpty then
+        declRefs := declRefs.push (m, n, refs)
+    else
+      -- Proof modules are isolated from production by `checkProofsIsolationPure`;
+      -- still scan non-theorem declarations in `Vane.Proofs.*` for forbidden FS writes.
+      match ci with
+      | .thmInfo _ => pure ()
+      | _ =>
+        let refs := constWatchedRefs isForbiddenFsWrite ci
+        if !refs.isEmpty then
+          declRefs := declRefs.push (m, n, refs)
+    if m == `Vane.Cli.Emit && !isPrivateName n then
+      emitPublic := emitPublic.push (n, ci.type)
+    if m == `Vane.Cli.Inspect then
+      for s in exprStrLits ci.type do
+        inspectStrLits := inspectStrLits.push (n, s)
+      if let some v := ci.value? (allowOpaque := true) then
+        for s in exprStrLits v do
+          inspectStrLits := inspectStrLits.push (n, s)
+
+  errs := errs ++ checkImportAllPure mods
+  errs := errs ++ checkProofsIsolationPure mods
+  errs := errs ++ checkTcbClosurePure mods
+  errs := errs ++ checkOnnxImportsPure mods
+  errs := errs ++ checkOnnxRefsPure declRefs
+  errs := errs ++ checkForbiddenOleanExtPure modExts mods
+  errs := errs ++ checkCliFsWritesPure declRefs
+  errs := errs ++ checkCliInspectStrLitsPure inspectStrLits
+  errs := errs ++ checkCliEmitPublicPure emitPublic emitHasAliases
+  errs := errs.qsort (· < ·)
+  return {
+    auditedModules := auditedCount
+    tcbModules := tcbAllowlist.length - 1
+    errors := errs
+  }
+
+-- ============================================================================
+-- Spec Pins (`spec-pins.sha256`), `EVIDENCE.md`, and Legacy-Lock File Audit
+-- ============================================================================
+
+def pinTablePath : String := "spec-pins.sha256"
+def specDirRel : String := "Vane/Spec"
+def evidenceRel : String := "Vane/Spec/EVIDENCE.md"
+def machineModelRel : String := "Vane/Spec/Machine.lean"
+def legacyOnnxOpsRel : String := "Vane/Frontend/legacy-onnx-ops.txt"
+
+def pinnedVocabFiles : List String := [
+  "Vane/Frontend/Onnx.lean",
+  "Vane/Frontend/VerifiedOnnxModel.lean",
+  "Vane/IR/Graph.lean",
+  "Vane/IR/Semantics.lean",
+  "Vane/IR/Validate.lean",
+  "Vane/Lut.lean"
+]
+
+def isAllowedPinPath (path : String) : Bool :=
+  if path.isEmpty || path.startsWith "/" || path.startsWith "./" ||
+     (path.splitOn "..").length > 1 || (path.splitOn "//").length > 1 ||
+     (path.splitOn "\\").length > 1 then
+    false
+  else
+    path.startsWith (specDirRel ++ "/") || pinnedVocabFiles.contains path
+
+def parseSpecPins (src : String) : Except String (Std.HashMap String String) := do
+  let mut pins : Std.HashMap String String := {}
+  let lines := src.splitOn "\n"
+  let mut lineNo : Nat := 0
+  for rawLine in lines do
+    lineNo := lineNo + 1
+    let line := if rawLine.endsWith "\r" then (rawLine.dropSuffix "\r").toString else rawLine
+    let trimmed := line.trimAscii.toString
+    if trimmed.isEmpty || line.startsWith "#" then
+      continue
+    let parts := line.splitOn "  "
+    if parts.length != 2 then
+      throw s!"{pinTablePath}:{lineNo}: expected `<64 lowercase hex digits>  <path>`"
+    let sum := parts[0]!
+    let path := parts[1]!
+    if !isValidSha256Hex sum || path.isEmpty || (path.toList.any Char.isWhitespace) then
+      throw s!"{pinTablePath}:{lineNo}: expected `<64 lowercase hex digits>  <path>`"
+    if !isAllowedPinPath path then
+      throw s!"{pinTablePath}:{lineNo}: {path} is not under {specDirRel}/ or in the pinned semantic vocabulary"
+    if pins.contains path then
+      throw s!"{pinTablePath}:{lineNo}: {path} is pinned more than once"
+    pins := pins.insert path sum
+  return pins
+
+def verifySpecPinsPure (pinsSrc : String) (onDisk : Array (String × String)) : Array String := Id.run do
+  let pins ← match parseSpecPins pinsSrc with
+    | .ok p => pure p
+    | .error e => return #[e]
+  let mut hasSpecFile := false
+  let mut onDiskMap : Std.HashMap String String := {}
+  for (rel, digest) in onDisk do
+    if rel.startsWith (specDirRel ++ "/") then
+      hasSpecFile := true
+    onDiskMap := onDiskMap.insert rel digest
+  if !hasSpecFile then
+    return #[s!"no files found under {specDirRel}/; refusing vacuous pass"]
+  let mut errs : Array String := #[]
+  for req in pinnedVocabFiles do
+    if !onDiskMap.contains req then
+      errs := errs.push s!"required semantic vocabulary file {req} is missing"
+  for (rel, got) in onDisk do
+    match pins[rel]? with
+    | none =>
+      errs := errs.push s!"{rel} is not pinned in {pinTablePath}"
+    | some want =>
+      if got != want then
+        errs := errs.push s!"{rel} has SHA-256 {got}, but {pinTablePath} pins {want}; update {pinTablePath} in the same change"
+  for (rel, _) in pins.toList do
+    if !onDiskMap.contains rel then
+      errs := errs.push s!"{pinTablePath} pins {rel}, which does not exist"
+  return errs.qsort (· < ·)
+
+def isSeparatorRow (line : String) : Bool :=
+  line.startsWith "|" &&
+  line.toList.all fun c => c == '|' || c == '-' || c == ':' || c == ' '
+
+def trimBackticks (s : String) : String :=
+  let s := if s.startsWith "`" then (s.dropPrefix "`").toString else s
+  if s.endsWith "`" then (s.dropSuffix "`").toString else s
+
+def parseEvidenceRows (src : String) : Except String (Array String) := do
+  let mut rows : Array String := #[]
+  let mut state : Nat := 0 -- 0: before header, 1: expect sep, 2: in rows, 3: after table
+  let mut lineNo : Nat := 0
+  for rawLine in src.splitOn "\n" do
+    lineNo := lineNo + 1
+    let line := (if rawLine.endsWith "\r" then (rawLine.dropSuffix "\r").toString else rawLine).trimAscii.toString
+    let isRow := line.startsWith "|"
+    if state == 0 then
+      if isRow then state := 1
+    else if state == 1 then
+      if !isSeparatorRow line then
+        throw s!"{evidenceRel}:{lineNo}: table header must be followed by a separator row"
+      state := 2
+    else if state == 2 then
+      if !isRow then
+        state := 3
+      else
+        let inner := if line.startsWith "|" then (line.dropPrefix "|").toString else line
+        let inner := if inner.endsWith "|" then (inner.dropSuffix "|").toString else inner
+        let cells := inner.splitOn "|"
+        let firstCell := trimBackticks (cells.headD "").trimAscii.toString
+        rows := rows.push firstCell
+  if state < 2 then
+    throw s!"{evidenceRel}: no evidence table found"
+  return rows
+
+def verifyEvidencePure (evidenceSrc : String) (machineSha256 : String) : Array String := Id.run do
+  let rows ← match parseEvidenceRows evidenceSrc with
+    | .ok rs => pure rs
+    | .error e => return #[e]
+  if rows.isEmpty then
+    return #[s!"{evidenceRel} has no evidence rows; {machineModelRel} must be backed by at least one recorded device run"]
+  let mut errs : Array String := #[]
+  for i in [:rows.size] do
+    let got := rows[i]!
+    if !isValidSha256Hex got then
+      errs := errs.push s!"{evidenceRel} row {i + 1}: {repr got} is not a lowercase hex SHA-256"
+    else if got != machineSha256 then
+      errs := errs.push s!"{evidenceRel} row {i + 1} records {got}, but {machineModelRel} is now {machineSha256}"
+  return errs
+
+structure RepoFilesReport where
+  pinnedFiles : Nat := 0
+  evidenceRows : Nat := 0
+  machineSha256 : String := ""
+  errors : Array String := #[]
+
+def auditRepoFiles (root : System.FilePath) : IO RepoFilesReport := do
+  let mut errs : Array String := #[]
+
+  -- 1. Vane/Frontend/legacy-onnx-ops.txt must not exist.
+  let legacyPath := root / legacyOnnxOpsRel
+  if ← legacyPath.pathExists then
+    errs := errs.push s!"{legacyOnnxOpsRel} must not exist (0-legacy ONNX lock active)"
+
+  -- 2. spec-pins.sha256 check across all files under Vane/Spec/ + pinnedVocabFiles.
+  let pinPath := root / pinTablePath
+  let mut pinnedCount : Nat := 0
+  if !(← pinPath.pathExists) then
+    errs := errs.push s!"missing required {pinTablePath}"
+  else
+    let pinsSrc ← IO.FS.readFile pinPath
+    let specDir := root / specDirRel
+    if !(← specDir.isDir) then
+      errs := errs.push s!"missing required directory {specDirRel}/"
+    else
+      let rootPrefix :=
+        let s := root.toString
+        if s.endsWith "/" then s else s ++ "/"
+      let walked ← specDir.walkDir
+      let mut onDisk : Array (String × String) := #[]
+      for p in walked do
+        if ← p.isDir then continue
+        let rel := match p.toString.dropPrefix? rootPrefix with
+          | some r => r.toString
+          | none => p.toString
+        let bs ← IO.FS.readBinFile p
+        onDisk := onDisk.push (rel, sha256Hex bs)
+      for rel in pinnedVocabFiles do
+        let full := root / rel
+        if (← full.pathExists) && !(← full.isDir) then
+          let bs ← IO.FS.readBinFile full
+          onDisk := onDisk.push (rel, sha256Hex bs)
+      onDisk := onDisk.qsort fun a b => a.1 < b.1
+      pinnedCount := onDisk.size
+      errs := errs ++ verifySpecPinsPure pinsSrc onDisk
+
+  -- 3. Vane/Spec/EVIDENCE.md check against Vane/Spec/Machine.lean SHA-256.
+  let evidencePath := root / evidenceRel
+  let machinePath := root / machineModelRel
+  let mut evRowCount : Nat := 0
+  let mut machineSum : String := ""
+  if !(← evidencePath.pathExists) then
+    errs := errs.push s!"missing required {evidenceRel}"
+  else if !(← machinePath.pathExists) then
+    errs := errs.push s!"missing required {machineModelRel}"
+  else
+    let evSrc ← IO.FS.readFile evidencePath
+    let machineBs ← IO.FS.readBinFile machinePath
+    machineSum := sha256Hex machineBs
+    if let .ok rows := parseEvidenceRows evSrc then
+      evRowCount := rows.size
+    errs := errs ++ verifyEvidencePure evSrc machineSum
+
+  return {
+    pinnedFiles := pinnedCount
+    evidenceRows := evRowCount
+    machineSha256 := machineSum
+    errors := errs
+  }
+
+-- ============================================================================
+-- Built-in Positive & Negative Self-Tests for All Structural & Pin Guards
+-- ============================================================================
+
+private def assertErrContains (label : String) (errs : Array String) (needle : String) : Except String Unit := do
+  if errs.isEmpty then
+    throw s!"selftest `{label}`: expected failure containing {repr needle}, but passed with 0 errors"
+  if !errs.any fun e => (e.splitOn needle).length > 1 then
+    throw s!"selftest `{label}`: expected error containing {repr needle}, got {errs.toList}"
+
+private def assertNoErr (label : String) (errs : Array String) : Except String Unit := do
+  if !errs.isEmpty then
+    throw s!"selftest `{label}`: expected 0 errors, got {errs.toList}"
+
+def boundariesSelfTest : Except String Unit := do
+  let mkImp (m : Name) (all := false) (exp := true) (meta_ := false) : Import :=
+    { module := m, importAll := all, isExported := exp, isMeta := meta_ }
+
+  -- 1. Import-all gate
+  assertNoErr "importAll private in Vane.Proofs.Frontend" <|
+    checkImportAllPure #[(`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := false)])]
+  assertErrContains "importAll in Main"
+    (checkImportAllPure #[(`Main, #[mkImp `Vane.VerifiedHwx (all := true) (exp := false)])])
+    "Main: forbidden `import all Vane.VerifiedHwx`"
+  assertErrContains "importAll in Vane.Cli.Graph"
+    (checkImportAllPure #[(`Vane.Cli.Graph, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := false)])])
+    "Vane.Cli.Graph: forbidden `import all Vane.Frontend.VerifiedOnnxModel`"
+  assertErrContains "importAll in Vane.Proofs root"
+    (checkImportAllPure #[(`Vane.Proofs, #[mkImp `Vane.VerifiedHwx (all := true) (exp := false)])])
+    "Vane.Proofs: forbidden `import all Vane.VerifiedHwx`"
+  assertErrContains "public importAll in Vane.Proofs.Frontend"
+    (checkImportAllPure #[(`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := true)])])
+    "forbidden exported/meta `import all"
+  assertErrContains "meta importAll in Vane.Proofs.Frontend"
+    (checkImportAllPure #[(`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := false) (meta_ := true)])])
+    "forbidden exported/meta `import all"
+
+  -- 2. Vane.Proofs isolation gate
+  assertNoErr "proofs isolation valid" <|
+    checkProofsIsolationPure #[
+      (`Vane, #[mkImp `Vane.Proofs]),
+      (`Vane.Proofs, #[mkImp `Vane.Proofs.Frontend]),
+      (`Vane.Proofs.A, #[mkImp `Vane.Proofs.B]),
+      (`Vane.Cli.Graph, #[mkImp `Vane.Frontend.Lower])
+    ]
+  assertErrContains "Main imports Vane.Proofs"
+    (checkProofsIsolationPure #[(`Main, #[mkImp `Vane.Proofs])])
+    "Main: forbidden import of proof module Vane.Proofs"
+  assertErrContains "Main imports Vane.Proofs.Bridge"
+    (checkProofsIsolationPure #[(`Main, #[mkImp `Vane.Proofs.Bridge])])
+    "Main: forbidden import of proof module Vane.Proofs.Bridge"
+  assertErrContains "Vane.Cli.Graph imports Vane.Proofs.Bridge"
+    (checkProofsIsolationPure #[(`Vane.Cli.Graph, #[mkImp `Vane.Proofs.Bridge])])
+    "Vane.Cli.Graph: forbidden import of proof module Vane.Proofs.Bridge"
+  assertErrContains "Vane.Frontend.Lower imports Vane.Proofs"
+    (checkProofsIsolationPure #[(`Vane.Frontend.Lower, #[mkImp `Vane.Proofs])])
+    "Vane.Frontend.Lower: forbidden import of proof module Vane.Proofs"
+  assertErrContains "Vane.Evil imports Vane.Proofs.Bridge"
+    (checkProofsIsolationPure #[(`Vane.Evil, #[mkImp `Vane.Proofs.Bridge])])
+    "Vane.Evil: forbidden import of proof module Vane.Proofs.Bridge"
+  assertErrContains "Main imports umbrella Vane"
+    (checkProofsIsolationPure #[(`Main, #[mkImp `Vane])])
+    "Main: forbidden import of umbrella module Vane"
+
+  -- 3. TCB gate
+  let validTcbMods : Array (Name × Array Import) := #[
+    (`Vane.Verify, #[mkImp `Vane.Binary, mkImp `Vane.Hwx, mkImp `Vane.Register, mkImp `Vane.TaskStream, mkImp `Vane.Reach, mkImp `Init.Core]),
+    (`Vane.Binary, #[mkImp `Init.Core]),
+    (`Vane.Hwx, #[mkImp `Vane.Binary]),
+    (`Vane.Register, #[mkImp `Vane.Binary]),
+    (`Vane.TaskStream, #[mkImp `Vane.Register]),
+    (`Vane.Reach, #[mkImp `Init.Core])
+  ]
+  assertNoErr "TCB valid" (checkTcbClosurePure validTcbMods)
+  assertErrContains "TCB missing Vane.Verify"
+    (checkTcbClosurePure #[])
+    "Vane.Verify is missing"
+  assertErrContains "TCB empty imports"
+    (checkTcbClosurePure #[(`Vane.Verify, #[])])
+    "has no imports"
+  assertErrContains "TCB direct out-of-TCB import"
+    (checkTcbClosurePure #[(`Vane.Verify, #[mkImp `Vane.Binary, mkImp `Vane.Graph]), (`Vane.Binary, #[])])
+    "Vane.Verify imports Vane.Graph"
+  assertErrContains "TCB transitive out-of-TCB import"
+    (checkTcbClosurePure #[(`Vane.Verify, #[mkImp `Vane.Hwx]), (`Vane.Hwx, #[mkImp `Vane.Conv])])
+    "Vane.Hwx imports Vane.Conv"
+
+  -- 4. Raw ONNX boundary gate
+  assertNoErr "ONNX imports valid" <|
+    checkOnnxImportsPure #[
+      (`Vane, #[mkImp `Vane.Frontend.Onnx]),
+      (`Vane.Frontend.VerifiedOnnxModel, #[mkImp `Vane.Frontend.Onnx]),
+      (`Vane.Frontend.VerifiedOp, #[mkImp `Vane.Frontend.Onnx]),
+      (`Vane.Frontend.VerifiedOpWave2, #[mkImp `Vane.Frontend.Onnx]),
+      (`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.Onnx]),
+      (`Vane.Frontend.Lower, #[mkImp `Vane.Frontend.VerifiedOnnxModel])
+    ]
+  assertErrContains "Lower imports Onnx"
+    (checkOnnxImportsPure #[(`Vane.Frontend.Lower, #[mkImp `Vane.Frontend.Onnx])])
+    "Vane.Frontend.Lower: forbidden direct import of Vane.Frontend.Onnx"
+  assertErrContains "Evil imports Onnx"
+    (checkOnnxImportsPure #[(`Vane.Frontend.Evil, #[mkImp `Vane.Frontend.Onnx])])
+    "Vane.Frontend.Evil: forbidden direct import of Vane.Frontend.Onnx"
+  assertErrContains "VerifiedOpWave3 imports Onnx"
+    (checkOnnxImportsPure #[(`Vane.Frontend.VerifiedOpWave3, #[mkImp `Vane.Frontend.Onnx])])
+    "Vane.Frontend.VerifiedOpWave3: forbidden direct import of Vane.Frontend.Onnx"
+  assertNoErr "ONNX refs valid" <|
+    checkOnnxRefsPure #[
+      (`Vane.Frontend.Onnx, `Vane.Frontend.Onnx.parseOnnx, #[`Vane.Frontend.Onnx.ProtoCursor, `Vane.Frontend.Onnx.OnnxModel]),
+      (`Vane.Frontend.VerifiedOnnxModel, `Vane.Frontend.VerifiedOnnxModel.sealOnnxModel, #[`Vane.Frontend.Onnx.OnnxModel, `Vane.Frontend.Onnx.loadOnnx]),
+      (`Vane.Frontend.Lower, `Vane.Frontend.Lower.lowerOnnx, #[`Vane.Frontend.VerifiedOnnxModel.VerifiedOnnxModel])
+    ]
+  assertErrContains "VerifiedOp references loadOnnx"
+    (checkOnnxRefsPure #[(`Vane.Frontend.VerifiedOp, `Vane.Frontend.VerifiedOp.evil, #[`Vane.Frontend.Onnx.loadOnnx])])
+    "forbidden raw ONNX symbol Vane.Frontend.Onnx.loadOnnx"
+  assertErrContains "VerifiedOp references OnnxModel"
+    (checkOnnxRefsPure #[(`Vane.Frontend.VerifiedOp, `Vane.Frontend.VerifiedOp.evil, #[`Vane.Frontend.Onnx.OnnxModel])])
+    "forbidden raw ONNX symbol Vane.Frontend.Onnx.OnnxModel"
+  assertErrContains "VerifiedOp references ProtoCursor"
+    (checkOnnxRefsPure #[(`Vane.Frontend.VerifiedOp, `Vane.Frontend.VerifiedOp.evil, #[`Vane.Frontend.Onnx.ProtoCursor.done])])
+    "forbidden raw ONNX symbol Vane.Frontend.Onnx.ProtoCursor.done"
+  assertErrContains "Vane.Evil references OnnxNode.opType"
+    (checkOnnxRefsPure #[(`Vane.Evil, `Vane.Evil.sneak, #[`Vane.Frontend.Onnx.OnnxNode.opType])])
+    "forbidden raw ONNX symbol Vane.Frontend.Onnx.OnnxNode.opType"
+
+  -- 5. Forbidden .olean extensions & bv_decide
+  assertErrContains "macroAttribute rejected"
+    (checkForbiddenOleanExtPure #[(`Vane.Evil, #[`Lean.Elab.macroAttribute])] #[])
+    "forbidden syntax/macro/elab extension `Lean.Elab.macroAttribute`"
+  assertErrContains "parserExtension rejected"
+    (checkForbiddenOleanExtPure #[(`Vane.Evil, #[`Lean.Parser.parserExtension])] #[])
+    "forbidden syntax/macro/elab extension `Lean.Parser.parserExtension`"
+  assertErrContains "bv_decide import rejected"
+    (checkForbiddenOleanExtPure #[] #[(`Vane.Evil, #[mkImp `Std.Tactic.BVDecide])])
+    "forbidden bv_decide import `Std.Tactic.BVDecide`"
+
+  -- 6. CLI Emit gate
+  assertNoErr "CLI FS writes valid" <|
+    checkCliFsWritesPure #[
+      (`Vane.Cli.Emit, `Vane.Cli.writeBundleFiles, #[`IO.FS.writeBinFile, `IO.FS.writeFile]),
+      (`Vane.Cli.Inspect, `Vane.Cli.cmdSections, #[`IO.FS.writeBinFile]),
+      (`Vane.Cli.Inspect, `Vane.Cli.cmdSimHwx, #[`IO.FS.writeBinFile]),
+      (`Vane.Frontend.SafeTensors, `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir, #[`IO.FS.writeBinFile]),
+      (`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.readFile])
+    ]
+  assertErrContains "Graph writeFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.writeFile])])
+    "forbidden disk-write primitive `IO.FS.writeFile`"
+  assertErrContains "Main writeBinFile rejected"
+    (checkCliFsWritesPure #[(`Main, `main, #[`IO.FS.writeBinFile])])
+    "forbidden disk-write primitive `IO.FS.writeBinFile`"
+  assertErrContains "Inspect writeFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdSections, #[`IO.FS.writeFile])])
+    "forbidden disk-write primitive `IO.FS.writeFile`"
+  assertErrContains "Inspect unauthorized decl writeBinFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdEvil, #[`IO.FS.writeBinFile])])
+    "forbidden disk-write primitive `IO.FS.writeBinFile`"
+  assertErrContains "Vane.Evil Handle.write rejected"
+    (checkCliFsWritesPure #[(`Vane.Evil, `Vane.Evil.dump, #[`IO.FS.Handle.write])])
+    "forbidden disk-write primitive `IO.FS.Handle.write`"
+  assertNoErr "Inspect strLits valid" <|
+    checkCliInspectStrLitsPure #[
+      (`Vane.Cli.cmdSimHwx, "error: --hwx <program.hwx> is required"),
+      (`Vane.Cli.cmdSections, "generic.bin")
+    ]
+  assertErrContains "Inspect .hwx literal rejected"
+    (checkCliInspectStrLitsPure #[(`Vane.Cli.cmdSections, "program.hwx")])
+    "forbidden target artifact `.hwx`"
+  assertErrContains "Inspect chain.json literal rejected"
+    (checkCliInspectStrLitsPure #[(`Vane.Cli.cmdSections, "chain.json")])
+    "forbidden target artifact `chain.json`"
+
+  let mkArrow (a b : Expr) : Expr := .forallE `_ a b .default
+  let cFilePath := Expr.const `System.FilePath []
+  let cString := Expr.const `String []
+  let cByteArray := Expr.const ``ByteArray []
+  let cIOUnit := Expr.app (Expr.const `IO []) (Expr.const `Unit [])
+  let cOptLut :=
+    Expr.app (Expr.app (Expr.const ``optParam [Level.succ Level.zero])
+      (Expr.app (Expr.const ``Option [Level.zero]) cByteArray))
+      (Expr.app (Expr.const ``Option.none [Level.zero]) cByteArray)
+  let validEmitPublic : Array (Name × Expr) := #[
+    (`Vane.Cli.writeVerifiedHwxBundle,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedHwx []) (mkArrow cString (mkArrow cOptLut cIOUnit)))),
+    (`Vane.Cli.writeVerifiedDemoBundle,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedDemoHwx []) (mkArrow cString cIOUnit))),
+    (`Vane.Cli.writeVerifiedUnifiedChain,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.VerifiedUnifiedChain []) cIOUnit)),
+    (`Vane.Cli.writeHwxSealedChain,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIOUnit))
+  ]
+  assertNoErr "Emit public API valid" (checkCliEmitPublicPure validEmitPublic false)
+  assertErrContains "Emit export alias rejected"
+    (checkCliEmitPublicPure validEmitPublic true)
+    "forbidden `export` alias directive"
+  assertErrContains "Emit unauthorized public writer rejected"
+    (checkCliEmitPublicPure (validEmitPublic.push (`Vane.Cli.writeRawHwx, mkArrow cFilePath (mkArrow cByteArray cIOUnit))) false)
+    "unauthorized public declaration `Vane.Cli.writeRawHwx`"
+  assertErrContains "Emit raw ByteArray param rejected"
+    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) (mkArrow cByteArray cIOUnit)))) false)
+    "must not accept raw unsealed `ByteArray`"
+  assertErrContains "Emit missing sealed token rejected"
+    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
+      mkArrow cFilePath (mkArrow cString cIOUnit))) false)
+    "must require sealed token `Vane.UnifiedChain.HwxSealedChain`"
+
+  -- 7. Spec pins & EVIDENCE.md pure checks
+  let hA := sha256Hex "a".toUTF8
+  let hB := sha256Hex "b".toUTF8
+  let baseOnDisk : Array (String × String) := #[
+    ("Vane/Spec/Machine.lean", hA),
+    ("Vane/Spec/EVIDENCE.md", hB),
+    ("Vane/Frontend/Onnx.lean", hA),
+    ("Vane/Frontend/VerifiedOnnxModel.lean", hA),
+    ("Vane/IR/Graph.lean", hA),
+    ("Vane/IR/Semantics.lean", hA),
+    ("Vane/IR/Validate.lean", hA),
+    ("Vane/Lut.lean", hA)
+  ]
+  let goodPins := String.intercalate "\n" (baseOnDisk.toList.map fun (p, h) => s!"{h}  {p}") ++ "\n"
+  assertNoErr "spec-pins valid" (verifySpecPinsPure goodPins baseOnDisk)
+  assertErrContains "spec-pins tampered file"
+    (verifySpecPinsPure goodPins (baseOnDisk.set! 3 ("Vane/Frontend/VerifiedOnnxModel.lean", hB)))
+    "Vane/Frontend/VerifiedOnnxModel.lean has SHA-256"
+  assertErrContains "spec-pins unpinned spec file"
+    (verifySpecPinsPure goodPins (baseOnDisk.push ("Vane/Spec/New.lean", hA)))
+    "Vane/Spec/New.lean is not pinned"
+  assertErrContains "spec-pins path escape"
+    (verifySpecPinsPure (goodPins ++ s!"{hA}  Vane/Spec/../Verify.lean\n") baseOnDisk)
+    "is not under Vane/Spec/ or in the pinned semantic vocabulary"
+  assertErrContains "spec-pins duplicate"
+    (verifySpecPinsPure (goodPins ++ s!"{hA}  Vane/Lut.lean\n") baseOnDisk)
+    "pinned more than once"
+
+  let evHeader := "| Spec file SHA-256 | Suite |\n| --- | --- |\n"
+  assertNoErr "evidence valid" (verifyEvidencePure (evHeader ++ s!"| `{hA}` | core |\n") hA)
+  assertErrContains "evidence empty rows"
+    (verifyEvidencePure evHeader hA)
+    "has no evidence rows"
+  assertErrContains "evidence stale hash"
+    (verifyEvidencePure (evHeader ++ s!"| `{hB}` | core |\n") hA)
+    s!"records {hB}, but {machineModelRel} is now {hA}"
+  assertErrContains "evidence missing table"
+    (verifyEvidencePure "# No table here\n" hA)
+    "no evidence table found"
+
 end Vane.Audit
 
-public def main : IO UInt32 := do
+private structure AuditCliOpts where
+  root : System.FilePath := "."
+  selftestOnly : Bool := false
+  tcbAndPinsOnly : Bool := false
+
+private def parseAuditCliArgs (args : List String) : Except String AuditCliOpts := do
+  let mut opts : AuditCliOpts := {}
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "--selftest" :: tl =>
+      opts := { opts with selftestOnly := true }
+      rest := tl
+    | "--tcb-and-pins" :: tl =>
+      opts := { opts with tcbAndPinsOnly := true }
+      rest := tl
+    | "--root" :: dir :: tl =>
+      opts := { opts with root := System.FilePath.mk dir }
+      rest := tl
+    | "--root" :: [] =>
+      throw "missing path after --root"
+    | flag :: _ =>
+      throw s!"unknown argument `{flag}` (supported: --root <dir>, --selftest, --tcb-and-pins)"
+    | [] => break
+  return opts
+
+public def main (args : List String) : IO UInt32 := do
+  let opts ← match parseAuditCliArgs args with
+    | .ok o => pure o
+    | .error e =>
+      IO.eprintln s!"[FAIL] vane-audit: {e}"
+      return 2
   if let .error e := Vane.Audit.sha256SelfTest then
     IO.eprintln s!"[FAIL] proof-audit: {e}"
+    return 1
+  if let .error e := Vane.Audit.boundariesSelfTest then
+    IO.eprintln s!"[FAIL] boundaries-selftest: {e}"
     return 1
   initSearchPath (← findSysroot)
   if let .error e := ← Vane.Audit.deadCodeSelfTest then
     IO.eprintln s!"[FAIL] dead-code-selftest: {e}"
     return 1
+  if opts.selftestOnly then
+    IO.println "[PASS] vane-audit selftest: SHA-256, dead-code, import-all, proofs-isolation, TCB, ONNX-seal, CLI-emit, extension, spec-pins, and evidence self-tests verified"
+    return 0
   -- `importModules` defaults to `level := .private` (already loading `.olean.private`
   -- across the transitive closure); `importAll := true` makes full private loading
   -- explicit even if a non-private level is passed later.
@@ -1252,26 +2129,49 @@ public def main : IO UInt32 := do
     { module := `Vane.Proofs, importAll := true },
     { module := `Main, importAll := true }
   ] {}
-  let (r, _) ← (Vane.Audit.audit).toIO
-    { fileName := "<vane-audit>", fileMap := default } { env }
-  for e in r.errors do
-    IO.eprintln s!"[FAIL] proof-audit: {e}"
   let mut failed := false
-  if r.errors.isEmpty then
-    IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified axiom-clean"
-    IO.println s!"       {r.requiredResults} required result(s) present as monomorphic theorems: {Vane.Audit.requiredClosureHashes.map (·.1)}"
-    IO.println s!"       {r.requiredClosures} required result closure(s) SHA-256 verified ({r.uniqueVaneClosureConsts} unique Vane.* constants incl. auxiliaries; stopped only at {Vane.Audit.closureStopList.length} subjects under proof)"
-    IO.println s!"       {r.constants} Vane.* constants checked (no custom axioms, unsafe, implemented_by, or extern); allowed axioms: {Vane.Audit.standardAxioms}"
+
+  if !opts.tcbAndPinsOnly then
+    let (r, _) ← (Vane.Audit.audit).toIO
+      { fileName := "<vane-audit>", fileMap := default } { env }
+    for e in r.errors do
+      IO.eprintln s!"[FAIL] proof-audit: {e}"
+    if r.errors.isEmpty then
+      IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified axiom-clean"
+      IO.println s!"       {r.requiredResults} required result(s) present as monomorphic theorems: {Vane.Audit.requiredClosureHashes.map (·.1)}"
+      IO.println s!"       {r.requiredClosures} required result closure(s) SHA-256 verified ({r.uniqueVaneClosureConsts} unique Vane.* constants incl. auxiliaries; stopped only at {Vane.Audit.closureStopList.length} subjects under proof)"
+      IO.println s!"       {r.constants} Vane.* + Main constants checked (no custom axioms, unsafe, implemented_by, or extern); allowed axioms: {Vane.Audit.standardAxioms}"
+    else
+      IO.eprintln s!"[FAIL] proof-audit: {r.errors.size} problem(s) across {r.constants} Vane.* + Main constants"
+      failed := true
+
+  let br := Vane.Audit.auditBoundaries env
+  for e in br.errors do
+    IO.eprintln s!"[FAIL] boundary-audit: {e}"
+  if br.errors.isEmpty then
+    IO.println s!"[PASS] boundary-audit: {br.auditedModules} Vane.* + Main .olean modules verified (import-all gate, Vane.Proofs isolation, {br.tcbModules}-module TCB, 0-legacy ONNX seal, CLI emit gate, no syntax/macro/elab/bv_decide)"
   else
-    IO.eprintln s!"[FAIL] proof-audit: {r.errors.size} problem(s) across {r.constants} Vane.* constants"
+    IO.eprintln s!"[FAIL] boundary-audit: {br.errors.size} violation(s) across {br.auditedModules} Vane.* + Main .olean modules"
     failed := true
-  let (dc, _) ← (Vane.Audit.auditDeadCode).toIO
-    { fileName := "<vane-audit>", fileMap := default } { env }
-  for e in dc.errors do
-    IO.eprintln s!"[FAIL] dead-code: {e}"
-  if dc.errors.isEmpty then
-    IO.println s!"[PASS] dead-code: {dc.candidatesChecked} candidate decl(s) checked across Vane.* + Main ({dc.reachableNodes} reachable, {dc.allowlistedPinned} pinned-allowlisted, dead-code-bfs {dc.elapsedMs}ms)"
+
+  let rf ← Vane.Audit.auditRepoFiles opts.root
+  for e in rf.errors do
+    IO.eprintln s!"[FAIL] repo-pins: {e}"
+  if rf.errors.isEmpty then
+    IO.println s!"[PASS] repo-pins: {rf.pinnedFiles} file(s) match spec-pins.sha256; {rf.evidenceRows} evidence row(s) match Vane/Spec/Machine.lean (sha256 {rf.machineSha256}); 0 legacy ONNX list"
   else
-    IO.eprintln s!"[FAIL] dead-code: {dc.errors.size} problem(s) across {dc.candidatesChecked} candidate decl(s) (dead-code-bfs {dc.elapsedMs}ms)"
+    IO.eprintln s!"[FAIL] repo-pins: {rf.errors.size} problem(s)"
     failed := true
+
+  if !opts.tcbAndPinsOnly then
+    let (dc, _) ← (Vane.Audit.auditDeadCode).toIO
+      { fileName := "<vane-audit>", fileMap := default } { env }
+    for e in dc.errors do
+      IO.eprintln s!"[FAIL] dead-code: {e}"
+    if dc.errors.isEmpty then
+      IO.println s!"[PASS] dead-code: {dc.candidatesChecked} candidate decl(s) checked across Vane.* + Main ({dc.reachableNodes} reachable, {dc.allowlistedPinned} pinned-allowlisted, dead-code-bfs {dc.elapsedMs}ms)"
+    else
+      IO.eprintln s!"[FAIL] dead-code: {dc.errors.size} problem(s) across {dc.candidatesChecked} candidate decl(s) (dead-code-bfs {dc.elapsedMs}ms)"
+      failed := true
+
   return if failed then 1 else 0
