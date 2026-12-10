@@ -1,7 +1,7 @@
 module
 
-public import Vane.Frontend.VerifiedOpWave4
 public import Vane.Frontend.VerifiedOpWave5
+public import Vane.IR.Passes.Decompose
 public import Vane.Spec.FrozenVerifiedOpWave3
 
 @[expose] public section
@@ -22,7 +22,8 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
 1. **Constant extraction & fail-closed validation (`S_wave5_constant_sound`)**:
    Exact output-name and payload extraction across `value`, `value_float`, `value_int`,
    `value_floats`, and `value_ints`, plus fail-closed rejection of invalid output arity, empty
-   output names, and missing value attributes.
+   output names, nodes carrying more than one value attribute (per ONNX spec), and missing value
+   attributes.
 2. **Shape, element-count conservation, and exact polymorphic CoreIR coordinate/data soundness
    for all `CoreViewLawful` semantics on `UInt16` (including `Vane.Spec.coreFp16Sem`)**:
    - `Reshape`, `Flatten`, `Squeeze`, `Unsqueeze` (`S_wave5_view_reshape_family_sound`):
@@ -35,14 +36,18 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
      `y[perm(inCoords)] = x[inCoords]` through `evalGraphOutputs`;
    - `Concat` (`S_wave5_concat_sound`):
      exact output shape (sum along `axis`, matching non-concat dims), additive element-count
-     conservation, and independent `concatLookup` coordinate soundness through `evalGraphOutputs`;
+     conservation, and `evalConcat` / `concatLookup` coordinate soundness through
+     `evalGraphOutputs` (note: `Concat` and `Slice` connect to `evalConcat`/`evalSlice` semantics,
+     whereas `Transpose`, `Expand`, `Tile`, `Pad`, `DepthToSpace`, `SpaceToDepth`, and nearest
+     `Resize` are proven against independent coordinate/bijection specifications);
    - `Split` (`S_wave5_split_sound`):
      exact positive partition sizes summing to `inShape[axis]`, additive element-count
-     conservation across outputs, independent HighIR-to-CoreIR slice decomposition coordinate
-     soundness (`y_i[coords] = x[coords + prefixSum_i * e_axis]`), and exact left-inverse
-     round-trip `evalConcat axis ys = some x`;
+     conservation across outputs, direct bridge to `Vane.IR.decomposeNode` /
+     `Vane.IR.decomposeSplitSlicesAux` (`HighOp.split` decomposition path emitted by `Lower.lean`),
+     `evalSlice` coordinate soundness (`y_i[coords] = x[coords + prefixSum_i * e_axis]`), and
+     exact left-inverse round-trip `evalConcat axis ys = some x`;
    - `Slice` (`S_wave5_slice_sound`):
-     `validSliceParams`, exact `sliceShape`, positivity, and independent strided coordinate
+     `validSliceParams`, exact `sliceShape`, positivity, and `evalSlice` strided coordinate
      soundness `y[outCoords] = x[beg + outCoords * step]` through `evalGraphOutputs`;
    - `Expand` (`S_wave5_expand_sound`):
      NumPy right-aligned broadcasting rule at every axis, strict topological SSA scoping, and
@@ -55,9 +60,11 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
    - `Pad` (`S_wave5_pad_sound`):
      exact 4D spatial output shape `[1, C, H + pT + pB, W + pL + pR]`, reflect bounds
      (`pT, pB < H`, `pL, pR < W`), finite-FP16 constant fill validation, strict topological SSA
-     scoping, independent 1D axis-2 CoreIR coordinate semantics for all 3 modes (`constant`,
-     `edge`, `reflect`) under `coreFp16Sem`, and exact finite-FP16 scalar constant-fill theorem
-     `evalDagUnaryOp (.peChain (some 0) (some c) none) x = f16CanonZero c`;
+     scoping, H-only reduction `pL = pR = 0 → lowerSpatialPadSteps ... = lowerAxis2PadSteps ...`,
+     independent 1D axis-2 (`lowerAxis2PadSteps`) AND untiled 2D H+W (`lowerSpatialPadSteps`,
+     `h1 ≤ 128 ∧ w1 ≤ 128`, `needsFinalCopyGuard = false`) CoreIR coordinate semantics for all 3
+     modes (`constant`, `edge`, `reflect`) under `coreFp16Sem`, and exact finite-FP16 scalar
+     constant-fill theorem `evalDagUnaryOp (.peChain (some 0) (some c) none) x = f16CanonZero c`;
    - `DepthToSpace` & `SpaceToDepth` (`S_wave5_depth_space_sound`):
      exact output shapes and element-count conservation, strict topological SSA scoping, and
      independent untiled CoreIR multi-step coordinate bijections for both `DepthToSpace` (`DCR`
@@ -66,28 +73,32 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
      exact output shape `[1, C, H * sh, W * sw]` and element-count scaling, strict topological
      SSA scoping, independent untiled CoreIR nearest-neighbor pixel-duplication theorem
      `y[ch, yOut, xOut] = x[ch, yOut / sh, xOut / sw]`, and exact dyadic partition-of-unity
-     invariant (weights non-negative and summing to `16/16 = 1`) for bilinear 2× kernels;
+     invariant (weights non-negative and summing to `16/16 = 1`) for `bilinear2xPhaseSixteenths`;
    - Registry integrity & unconditional concrete tensor-level non-vacuity across all 16 ops
      (`S_verifiedOnnxOpsWave5_nodup`, `S_verifiedOnnxOpsWave5_disjoint`,
      `S_verifiedOnnxOpsWave5_complete`, `S_wave5_nonvacuous`).
 3. **Fail-closed attribute/shape validation soundness**:
-   Explicitly proven for every Wave 5 family (invalid permutation, mismatched element count,
-   `allowzero=1` with `0`, multiple `-1`, duplicate/out-of-bounds/non-unit axes, unsupported pad
-   or resize modes, non-divisible blocksize for `DepthToSpace`/`SpaceToDepth`, incompatible
-   broadcast shapes, negative/zero repeats or steps, invalid reflect bounds, etc.).
+   Proven on concrete counterexamples for every Wave 5 family (invalid permutation, mismatched
+   element count, `allowzero=1` with `0`, multiple `-1`, duplicate/out-of-bounds/non-unit axes,
+   unsupported pad or resize modes, non-divisible blocksize for `DepthToSpace`/`SpaceToDepth`,
+   incompatible broadcast shapes, negative/zero repeats or steps, invalid reflect bounds, etc.),
+   plus universal rejection of `Constant` nodes carrying more than one value attribute.
 
-**Explicitly outside the formal CoreIR coordinate proofs (covered by end-to-end tests in
+**Explicitly outside the formal CoreIR coordinate proofs (covered by unit and parity tests in
 `Test/VerifiedOpWave5.lean` and `Test/PadResizeE2E.lean`):**
-- Large-tensor (`> 128` spatial or `> 16384` channel-spatial) 64B-aligned T-mode tiled branches
-  of `Pad`, `DepthToSpace`, `SpaceToDepth`, and nearest `Resize` (shape/validation invariants are
-  proven unconditionally; multi-step coordinate bijections are proven for the untiled CoreIR
-  pipelines and 1D axis-2 padding);
-- Full end-to-end FP16 depthwise convolution arithmetic inside bilinear 2× `Resize`/`Upsample`
-  (we prove shape/validation soundness and exact dyadic 16ths partition-of-unity of the 2×
-  bilinear filter weights; FP16 accumulation rounding follows ANE PE/MAC semantics rather than
-  IEEE-754 FP32);
-- Virtual 5D GQA `Unsqueeze -> Expand -> Reshape` multi-node alias tracking and SafeTensors
-  override checks inside `decodeOnnxToHighGraph` (verified via planner invariants + E2E tests).
+- Tiled W-axis/H-axis padding (`h1 > 128 || w1 > 128`) and `.lut .copy` guards
+  (`needsFinalCopyGuard = true`) in `Pad`, as well as large-tensor (`> 128` spatial or `> 16384`
+  channel-spatial) 64B-aligned T-mode tiled branches of `DepthToSpace`, `SpaceToDepth`, and
+  nearest `Resize` (shape/validation invariants are proven unconditionally; multi-step coordinate
+  bijections are proven for the untiled CoreIR pipelines);
+- The bilinear 2× lowering builder (`lowerBilinearResize2xSteps`: edge pad, per-phase conv
+  weights, concat, DCR `DepthToSpace`) and its depthwise convolution arithmetic are outside the
+  formal CoreIR soundness proofs (only `planResizeOp` shape planning and `bilinear2xPhaseSixteenths`
+  dyadic partition-of-unity `= 16` are formally proven; hardware execution uses NE convolution with
+  Q15.16 fixed-point accumulation (`Vane/Spec/Machine.lean`));
+- Virtual 5D GQA `Unsqueeze -> Expand -> Reshape` multi-node alias tracking (`planGqa5DReshape`,
+  `planExpandVirt5D`, `lowerGqa5DReshapeSteps`) and SafeTensors override checks inside
+  `decodeOnnxToHighGraph` (covered by unit and parity tests).
 
 Does not import `Vane.Verify` or any backend module; keeps `Vane.Verify` TCB unchanged (5 modules).
 -/
@@ -109,11 +120,11 @@ open Vane.Frontend.VerifiedOpWave5
 -- 1. Wave 5 CoreIR Graph Builders & Independent Coordinate Specifications
 -- ============================================================================
 
-/-- Canonical single-input multi-step CoreIR sub-DAG graph built from a `Wave5CoreStep` sequence
+/-- Canonical single-input multi-step CoreIR sub-DAG graph built from a `TypedCoreStep` sequence
     on input `%0` (`inTy`). Step `k` (`0 ≤ k < steps.size`) reads from `steps[k].inputRefs`
     (`0` = input `%0`, `j + 1` = output of step `j` with `j < k`) and binds output `%(k + 1)`
     with type `steps[k].outTy`. Output is `%steps.size` (`%0` when `steps` is empty). -/
-def mkWave5CoreGraph (target : Target) (inTy : TensorType) (steps : Array Wave5CoreStep) :
+def mkWave5CoreGraph (target : Target) (inTy : TensorType) (steps : Array TypedCoreStep) :
     SSAGraph CoreOp where
   target := target
   inputs := #[(0, "x", inTy)]
@@ -196,9 +207,9 @@ def tileSrcCoords (inShape outCoords : List Nat) : List Nat :=
   (List.range inShape.length).map fun i =>
     outCoords.getD i 0 % inShape.getD i 0
 
-/-- Topological SSA scoping predicate for a 1-input `Wave5CoreStep` sequence:
+/-- Topological SSA scoping predicate for a 1-input `TypedCoreStep` sequence:
     every `inputRefs` entry at step `k` strictly precedes output `k + 1`. -/
-def Wave5StepsScoped (steps : Array Wave5CoreStep) : Prop :=
+def Wave5StepsScoped (steps : Array TypedCoreStep) : Prop :=
   ∀ (k : Nat) (hk : k < steps.size), ∀ r ∈ steps[k].inputRefs.toList, r < 1 + k
 
 /-- Independent 1D axis-2 padding output element specification for a 4D `[1, C, D, W]` FP16 tensor
@@ -221,6 +232,25 @@ def padAxis2SpecElem (x : TensorVal UInt16) (d pBefore : Nat) (mode : PadMode)
         evalDagUnaryOp (.peChain (some f16PosZero) (some constValBits) none) x0
     | .edge => tensorAtCoords? x [0, ch, d - 1, col]
     | .reflect => tensorAtCoords? x [0, ch, d - 2 - (row - (pBefore + d)), col]
+
+/-- Independent 2D spatial padding output element specification for a 4D `[1, C, H, W]` FP16 tensor
+    padded by `(pT, pL, pB, pR)` under `mode ∈ {.constant, .edge, .reflect}`. -/
+def padSpatial2DSpecElem (x : TensorVal UInt16) (h w pT pL : Nat) (mode : PadMode)
+    (constValBits : UInt16) (ch row col : Nat) : Option UInt16 :=
+  match mode with
+  | .constant =>
+    if pT ≤ row ∧ row < pT + h ∧ pL ≤ col ∧ col < pL + w then
+      tensorAtCoords? x [0, ch, row - pT, col - pL]
+    else
+      some (evalDagUnaryOp (.peChain (some f16PosZero) (some constValBits) none) f16PosZero)
+  | .edge =>
+    let srcRow := if row < pT then 0 else if row < pT + h then row - pT else h - 1
+    let srcCol := if col < pL then 0 else if col < pL + w then col - pL else w - 1
+    tensorAtCoords? x [0, ch, srcRow, srcCol]
+  | .reflect =>
+    let srcRow := if row < pT then pT - row else if row < pT + h then row - pT else h - 2 - (row - (pT + h))
+    let srcCol := if col < pL then pL - col else if col < pL + w then col - pL else w - 2 - (col - (pL + w))
+    tensorAtCoords? x [0, ch, srcRow, srcCol]
 
 -- ============================================================================
 -- 2. Proof-Carrying Per-Op Wave 5 Certificate
@@ -341,14 +371,18 @@ inductive VerifiedOpWave5Proof (opType : String) : Prop where
 
 /-- 1. `Constant`: exact output-name and `value` / `value_*` attribute extraction (including
        unnamed `OnnxTensor` backfill to `outName`), plus fail-closed rejection of
-       missing/empty/extra outputs and missing value attributes. -/
+       missing/empty/extra outputs, multiple value attributes, and missing value attributes. -/
 def S_wave5_constant_sound : Prop :=
   (∀ attrs outputs nodeName outName payload,
     extractVerifiedConstant? "Constant" attrs outputs nodeName = .ok (some (outName, payload)) →
     outputs.size = 1 ∧ outName = outputs[0]! ∧ !outName.isEmpty) ∧
+  (∀ attrs outputs nodeName,
+    countConstantValueAttrs attrs > 1 →
+    (extractVerifiedConstant? "Constant" attrs outputs nodeName).isOk = false) ∧
   (∀ (nd : OnnxNode) (t : OnnxTensor) (dims : Array Nat),
     nd.outputs.size = 1 →
     !nd.outputs[0]!.isEmpty →
+    countConstantValueAttrs nd.attributes = 1 →
     nd.attrTensor? "value" = some t →
     let outName := nd.outputs[0]!
     let tNamed := if t.name.isEmpty then { t with name := outName } else t
@@ -371,7 +405,10 @@ def S_wave5_constant_sound : Prop :=
   (extractVerifiedConstant? "Constant" #[] #[] "c0").isOk = false ∧
   (extractVerifiedConstant? "Constant" #[] #[""] "c0").isOk = false ∧
   (extractVerifiedConstant? "Constant" #[] #["a", "b"] "c0").isOk = false ∧
-  (extractVerifiedConstant? "Constant" #[] #["y"] "c0").isOk = false
+  (extractVerifiedConstant? "Constant" #[] #["y"] "c0").isOk = false ∧
+  (extractVerifiedConstant? "Constant"
+    #[{ name := "value_float", attrType := 1, f := 1.0 }, { name := "value_int", attrType := 2, i := 2 }]
+    #["y"] "c0").isOk = false
 
 /-- 2. Reshape-family ops (`Reshape`, `Flatten`, `Squeeze`, `Unsqueeze`):
        exact element-count preservation, input-to-output shape parameter tying, positivity
@@ -497,7 +534,7 @@ def S_wave5_transpose_sound : Prop :=
   (planTransposeOp #[1, 2, 3, 4] (some #[0, 1, 2, 4])).isOk = false ∧
   (planTransposeOp #[1, 2, 3, 4] (some #[-1, 1, 2, 3])).isOk = false
 
-/-- 4. `Concat`: exact axis normalization, additive element-count conservation, independent
+/-- 4. `Concat`: exact axis normalization, additive element-count conservation, `evalConcat` /
        `concatLookup` coordinate semantics across every `CoreViewLawful` semantics on `UInt16`,
        and fail-closed rejections (including 3D mismatched `(H,M)` and unsupported 3D axis). -/
 def S_wave5_concat_sound : Prop :=
@@ -529,8 +566,9 @@ def S_wave5_concat_sound : Prop :=
   (planConcatOp #[#[2, 6, 8], #[3, 4, 8]] (some 2)).isOk = false
 
 /-- 5. `Split`: exact positive partition sizes summing to `inShape[axis]`, element-count
-       conservation, independent HighIR->CoreIR slice decomposition coordinate soundness AND
-       exact left-inverse round-trip `evalConcat axis ys = some x`, plus fail-closed rejections. -/
+       conservation, direct bridge to `Vane.IR.decomposeNode` / `decomposeSplitSlicesAux`
+       (`HighOp.split` lowering path), `evalSlice` coordinate soundness AND exact left-inverse
+       round-trip `evalConcat axis ys = some x`, plus fail-closed rejections. -/
 def S_wave5_split_sound : Prop :=
   (∀ (inShape : Array Nat) (axisAttr : Int) (numOutAttr? : Option Int)
       (explicitSizes? : Option (Array Int)) (numOutputs axis : Nat)
@@ -542,7 +580,7 @@ def S_wave5_split_sound : Prop :=
     sizes.all (· > 0) = true ∧
     sizes.foldl (· + ·) 0 = inShape.getD axis 0 ∧
     outShapes.toList.foldl (fun acc s => acc + shapeProd s.toList) 0 = shapeProd inShape.toList ∧
-    ∀ (sem : OpSemantics CoreOp UInt16), CoreViewLawful sem →
+    (∀ (sem : OpSemantics CoreOp UInt16), CoreViewLawful sem →
       ∀ (target : Target) (x : TensorVal UInt16) (env : Env UInt16),
         x.shape = inShape.toList → env 0 = some x →
         ∃ ys, evalGraphOutputs sem (mkWave5SplitSliceGraph target { shape := inShape, dtype := .fp16 } axis sizes) env = some ys ∧
@@ -556,6 +594,33 @@ def S_wave5_split_sound : Prop :=
                 if i == axis then off + coords.getD i 0 else coords.getD i 0
               tensorAtCoords? y coords = tensorAtCoords? x inCoords) ∧
           evalConcat axis ys = some x) ∧
+    (∀ (target : Target) (nodeName : String),
+      let inTy : TensorType := { shape := inShape, dtype := .fp16 }
+      let spOuts : Array (ValueId × TensorType) :=
+        Array.ofFn (n := sizes.size) fun k => (k.val + 1, { shape := outShapes.getD k.val #[], dtype := .fp16 })
+      let decompNodes := decomposeSplitSlicesAux nodeName 0 inShape axis sizes spOuts 0 0 #[]
+      let specNodes := (mkWave5SplitSliceGraph target inTy axis sizes).nodes
+      decompNodes.size = specNodes.size ∧
+      (∀ k, k < sizes.size →
+        ∃ d s, decompNodes[k]? = some d ∧ specNodes[k]? = some s ∧
+          d.op = s.op ∧ d.inputs = s.inputs ∧ d.outputs = s.outputs) ∧
+      let st0 : DecomposeState := { outNodes := #[], aliases := #[], nextId := sizes.size + 1, elidedCount := 0 }
+      let spNode : IRNode HighOp := { name := nodeName, op := .split axis sizes, inputs := #[0], outputs := spOuts }
+      (numOutputs ≥ 2 →
+        decomposeNode #[(0, "x", inTy)] true st0 spNode =
+          .ok { outNodes := decompNodes, aliases := #[], nextId := sizes.size + 1, elidedCount := 0 } ∧
+        ∀ (sem : OpSemantics CoreOp UInt16), CoreViewLawful sem →
+          ∀ (x : TensorVal UInt16) (env : Env UInt16),
+            x.shape = inShape.toList → env 0 = some x →
+            let decompGraph : SSAGraph CoreOp := {
+              target := target, inputs := #[(0, "x", inTy)], nodes := decompNodes,
+              outputs := Array.ofFn (n := sizes.size) fun k => k.val + 1
+            }
+            evalGraphOutputs sem decompGraph env =
+              evalGraphOutputs sem (mkWave5SplitSliceGraph target inTy axis sizes) env) ∧
+      (numOutputs = 1 →
+        decomposeNode #[(0, "x", inTy)] true st0 spNode =
+          .ok { outNodes := #[], aliases := #[(1, 0)], nextId := 2, elidedCount := 1 }))) ∧
   -- Fail-closed rejections
   (planSplitOp #[1, 4, 2, 2] 1 none none 0).isOk = false ∧
   (planSplitOp #[1, 4, 2, 2] 1 none (some #[2, 0, 2]) 3).isOk = false ∧
@@ -566,7 +631,7 @@ def S_wave5_split_sound : Prop :=
 
 /-- 6. `Slice`: `validSliceParams`, exact `sliceShape`, positivity, exact parameter tying of
        `(beg, en, st)` to `(starts, ends, axes0, steps0)` via `clampSliceBound` (with untouched
-       axes fixed at `(0, inShape[a], 1)`), independent strided coordinate soundness
+       axes fixed at `(0, inShape[a], 1)`), `evalSlice` strided coordinate soundness
        `y[outCoords] = x[beg + outCoords * step]` across every `CoreViewLawful` semantics on
        `UInt16`, and fail-closed rejections. -/
 def S_wave5_slice_sound : Prop :=
@@ -670,10 +735,12 @@ def S_wave5_tile_sound : Prop :=
 
 /-- 9. `Pad`: exact mode parsing (`parsePadMode?`), exact parameter tying of `(pT, pL, pB, pR)`
        to `rawPads`/`rawAxes?`, exact 4D spatial shape, reflect bounds, finite-FP16 constant fill
-       validation, strict topological SSA scoping, independent 1D axis-2 CoreIR coordinate
-       soundness across all 3 modes (`constant`, `edge`, `reflect`) under `coreFp16Sem`, exact
-       finite-FP16 constant fill theorem (`linearAct 0 c = f16CanonZero c`), and fail-closed
-       rejections. -/
+       validation, strict topological SSA scoping, H-only `pL = pR = 0` reduction of
+       `lowerSpatialPadSteps` to `lowerAxis2PadSteps`, independent 1D axis-2 (`lowerAxis2PadSteps`)
+       AND full untiled 2D H+W (`lowerSpatialPadSteps`, `h1 ≤ 128 ∧ w1 ≤ 128`,
+       `needsFinalCopyGuard = false`) CoreIR coordinate soundness across all 3 modes (`constant`,
+       `edge`, `reflect`) under `coreFp16Sem`, exact finite-FP16 constant fill theorem
+       (`linearAct 0 c = f16CanonZero c`), and fail-closed rejections. -/
 def S_wave5_pad_sound : Prop :=
   (∀ (inShape : Array Nat) (modeStr : String) (rawPads : Array Int)
       (rawAxes? : Option (Array Int)) (constVal : Float) (plan : PadPlan),
@@ -708,7 +775,24 @@ def S_wave5_pad_sound : Prop :=
     plan.outShape = #[1, plan.c, plan.h + plan.pT + plan.pB, plan.w + plan.pL + plan.pR] ∧
     plan.h + plan.pT + plan.pB ≤ 65535 ∧ plan.w + plan.pL + plan.pR ≤ 65535 ∧
     (plan.mode = .reflect → plan.pT < plan.h ∧ plan.pB < plan.h ∧ plan.pL < plan.w ∧ plan.pR < plan.w) ∧
-    (plan.mode = .constant → f16IsFinite plan.constValBits = true)) ∧
+    (plan.mode = .constant → f16IsFinite plan.constValBits = true) ∧
+    -- H-only reduction: when pL = pR = 0, lowerSpatialPadSteps coincides identically with lowerAxis2PadSteps
+    (∀ (dtype : DType) (needsGuard : Bool),
+      plan.pL = 0 → plan.pR = 0 →
+      lowerSpatialPadSteps dtype plan needsGuard =
+        lowerAxis2PadSteps dtype plan.c plan.h plan.w plan.pT plan.pB plan.mode plan.constValBits) ∧
+    -- Full untiled 2D H+W lowerSpatialPadSteps CoreIR coordinate soundness (h1 ≤ 128 ∧ w1 ≤ 128, no copy guard)
+    (plan.pT + plan.h + plan.pB ≤ 128 →
+     plan.pL + plan.w + plan.pR ≤ 128 →
+     let steps := lowerSpatialPadSteps .fp16 plan false
+     Wave5StepsScoped steps ∧
+     ∀ (target : Target) (x : TensorVal UInt16) (env : Env UInt16),
+       x.shape = inShape.toList → env 0 = some x →
+       ∃ y, evalCoreFp16Outputs (mkWave5CoreGraph target { shape := inShape, dtype := .fp16 } steps) env = some [y] ∧
+         y.shape = plan.outShape.toList ∧
+         ∀ ch row col, ch < plan.c → row < plan.pT + plan.h + plan.pB → col < plan.pL + plan.w + plan.pR →
+           tensorAtCoords? y [0, ch, row, col] =
+             padSpatial2DSpecElem x plan.h plan.w plan.pT plan.pL plan.mode plan.constValBits ch row col)) ∧
   -- 1D axis-2 padding CoreIR coordinate soundness across all 3 modes under coreFp16Sem
   (∀ (c d w pBefore pAfter : Nat) (mode : PadMode) (constValBits : UInt16),
     c > 0 → d > 0 → w > 0 →

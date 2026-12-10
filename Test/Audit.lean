@@ -691,21 +691,21 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.wave4_argMaxMin_tensor_bridge, "dc0add5d4b81ca15b2365e4f2f44ec5043c439f3f8b40b6ecbc7fa276fa01d7c"),
   (`Vane.Proofs.wave4_softmax_math, "52f4c12d58d850fe119c3db8205b6e66d9583eb146ec86f173730e8d78a1512f"),
   (`Vane.Proofs.wave4_logSoftmax_math, "eb70b1b060ed10dc09eac3180527aa70048f13604a9a554f8e198212df933fef"),
-  (`Vane.Proofs.wave5_constant_sound, "47b15422653267359be37bfc2518d43c0b6e90dd52767af19ea82b8029978e71"),
-  (`Vane.Proofs.wave5_view_reshape_family_sound, "1bce0114d58e9fe5bdc518dbd36311b8b30cab99b77e311875468e512eff5414"),
-  (`Vane.Proofs.wave5_transpose_sound, "8dc72f8d79d39fa106500f466265b0588eb2b776e9d229efdc869b1ff94004f9"),
+  (`Vane.Proofs.wave5_constant_sound, "2f9f331290559bd8ffd24bd157ffe6c108b432ba9104e39f99bdf5c066c78962"),
+  (`Vane.Proofs.wave5_view_reshape_family_sound, "039f762dcfb398d1a4134c09df6204d7668bb2a363842cfeea785e5832235b6b"),
+  (`Vane.Proofs.wave5_transpose_sound, "26b0e13598f4da15d2f89707c4406d8ada063de63f6bc687dfe39fd2ea6d450a"),
   (`Vane.Proofs.wave5_concat_sound, "4cc5d564f57853422eca7aaca83f702cc86be4a6fa047b1d7457097c3ebe52cf"),
-  (`Vane.Proofs.wave5_slice_sound, "c301c663ff4b7ab1695e109bd6c95d4247e405c648eabd25efdda709e9e873e0"),
-  (`Vane.Proofs.wave5_split_sound, "61a05010535841a2beff935a967bccdf3454b296485d486d4e628806b970a72a"),
-  (`Vane.Proofs.wave5_expand_sound, "ec3838ffd4918e67a5020b9b6d09cc4e659e0e99d691d85a17709489dfb822ae"),
-  (`Vane.Proofs.wave5_tile_sound, "36a67c42601243964b79dbc942af7212f7f1a6b3ed21c87cd1ed87fdf706655a"),
-  (`Vane.Proofs.wave5_pad_sound, "91b708573f0cefa9661318eca8457ef0c69a0901865a95b1554e4e5ffcc37b03"),
-  (`Vane.Proofs.wave5_depth_space_sound, "fdbae11ea4ed1faf11ca924134b349bf1adbd55e19a5347931bb29c622c57a58"),
-  (`Vane.Proofs.wave5_resize_upsample_sound, "1c6e00ec716d6662b10fbfb9bce06dba983c5d6cb287440a97be8ed34cabf0cd"),
+  (`Vane.Proofs.wave5_slice_sound, "a72e5fdcf01f06e81e8532c055b88b0cbcd3a5feef310722424dab3c3224fa08"),
+  (`Vane.Proofs.wave5_split_sound, "9b8129549475e98f4903a234cd1e749f246bf2e2901dd63c970bda9628eb9a6b"),
+  (`Vane.Proofs.wave5_expand_sound, "4e5071925535a61a0624b24e83cdf7a6d61fa94bb35bb9bd7d71668428dd5b90"),
+  (`Vane.Proofs.wave5_tile_sound, "4b624f1b4fe1d5bffc61b68b381f6ccae9596efa9c2d84608c6fe2ddf5e00d11"),
+  (`Vane.Proofs.wave5_pad_sound, "2988389929552034469ccb4c040410d43cdf350e9299d29c68a3f0c0835d19d9"),
+  (`Vane.Proofs.wave5_depth_space_sound, "876f9347cecf2a4b75a53fe546878f5105cdfd61892722e3fb03ee5ea6baf2fc"),
+  (`Vane.Proofs.wave5_resize_upsample_sound, "7a26aedcbbc99ff2db21fd64307b29466f5def82ca931410b489027b73ee712d"),
   (`Vane.Proofs.verifiedOnnxOpsWave5_nodup, "31258ce11552c39b88b71654141fa3ad4d36d9b8d5985c214fc1fda9ef294464"),
   (`Vane.Proofs.verifiedOnnxOpsWave5_disjoint, "a69073a9e4c095c1725372cc70cb7ffddd86aca3ca0d77119ee6e970c7fcb615"),
-  (`Vane.Proofs.verifiedOnnxOpsWave5_complete, "bf9698acaeeef61287c1530acb2a4ddf0c65c753b9fc0364b34c08700654da29"),
-  (`Vane.Proofs.wave5_nonvacuous, "d54beb8e11b8078cafa8296bffa4f98d4c86443a1fca6bc2b1666dabd224e791")
+  (`Vane.Proofs.verifiedOnnxOpsWave5_complete, "44a9d2fe1aadccd53eec2b5874200fe8a5ce38b14684d41c36b587de08790fb0"),
+  (`Vane.Proofs.wave5_nonvacuous, "dfb6616c4824ccdda7210cbc6bdd0ca3c516f57d56fa639ed474c5b849af28e7")
 ]
 
 structure Report where

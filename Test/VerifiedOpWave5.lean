@@ -141,6 +141,19 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
   ) "expected 1 non-empty output")
 
+  tasks := tasks.push (fun () => checkErr "wave5 neg Constant: multiple value_* attributes rejected" (do
+    let gb := pbGraph "w5_bad_const_multi" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
+      #[pbNode "Constant" "c0" #[] #["y"] #[pbAttrFloat "value_float" 1.0, pbAttrInt "value_int" 2]]
+    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+  ) "multiple value attributes")
+
+  tasks := tasks.push (fun () => checkErr "wave5 neg Constant: value tensor + value_int both present rejected" (do
+    let gb := pbGraph "w5_bad_const_multi2" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
+      #[pbNode "Constant" "c0" #[] #["y"]
+        #[pbAttrTensor "value" (pbF32Tensor "" #[1] #[1.0]), pbAttrInt "value_int" 2]]
+    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+  ) "multiple value attributes")
+
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: unnamed value tensor preserves output name in diagnostics" (do
     let gb := pbGraph "w5_unnamed_const_nan"
       #[pbVI "x" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]

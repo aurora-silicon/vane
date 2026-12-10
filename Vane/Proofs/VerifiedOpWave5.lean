@@ -29,6 +29,7 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
+open Vane.Frontend.VerifiedOpWave4
 open Vane.Frontend.VerifiedOpWave5
 open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
@@ -252,7 +253,7 @@ private theorem evalNodes_append {Op α : Type} (sem : OpSemantics Op α)
     | some env' => exact ih env'
 
 private theorem evalGraphOutputs_single_step {sem : OpSemantics CoreOp UInt16}
-    {target : Target} {inTy : TensorType} {st : Wave5CoreStep}
+    {target : Target} {inTy : TensorType} {st : TypedCoreStep}
     {x y : TensorVal UInt16} {env : Env UInt16}
     (hxSh : x.shape = inTy.shape.toList) (hEnv0 : env 0 = some x)
     (hRefs : st.inputRefs = #[0])
@@ -455,7 +456,7 @@ private theorem bind_except_ok {α β : Type} {m : Except String α} {f : α →
 -- ============================================================================
 
 theorem wave5_constant_sound : Vane.Spec.S_wave5_constant_sound := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro attrs outputs nodeName outName payload h
     unfold extractVerifiedConstant? isVerifiedConstantOp at h
     simp only [beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
@@ -467,25 +468,36 @@ theorem wave5_constant_sound : Vane.Spec.S_wave5_constant_sound := by
       simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hbad
       have hsz : outputs.size = 1 := hbad.1
       have hne : !outputs[0]!.isEmpty = true := by simp [hbad.2]
-      suffices hEq : outName = outputs[0]! from ⟨hsz, hEq, hEq ▸ hne⟩
-      split at h
-      · rename_i t ht
-        revert h
-        generalize hd : (if t.name.isEmpty then { t with name := outputs[0]! } else t).dimsToNat = r
-        cases r with
-        | error _ => intro h; simp [Bind.bind, Except.bind] at h
-        | ok dims => intro h; simp [Bind.bind, Except.bind, pure, Pure.pure, Except.pure] at h; exact h.1.symm
-      · split at h
-        · simp [pure, Except.pure] at h; exact h.1.symm
+      by_cases hmult : countConstantValueAttrs attrs > 1
+      · simp only [hmult, ↓reduceIte] at h
+        cases h
+      · simp only [hmult, ↓reduceIte] at h
+        suffices hEq : outName = outputs[0]! from ⟨hsz, hEq, hEq ▸ hne⟩
+        split at h
+        · rename_i t ht
+          revert h
+          generalize hd : (if t.name.isEmpty then { t with name := outputs[0]! } else t).dimsToNat = r
+          cases r with
+          | error _ => intro h; simp [Bind.bind, Except.bind] at h
+          | ok dims => intro h; simp [Bind.bind, Except.bind, pure, Pure.pure, Except.pure] at h; exact h.1.symm
         · split at h
           · simp [pure, Except.pure] at h; exact h.1.symm
           · split at h
             · simp [pure, Except.pure] at h; exact h.1.symm
             · split at h
               · simp [pure, Except.pure] at h; exact h.1.symm
-              · cases h
-  · intro nd t dims hsz hne hattr outName tNamed hdims
+              · split at h
+                · simp [pure, Except.pure] at h; exact h.1.symm
+                · cases h
+  · intro attrs outputs nodeName hgt
+    unfold extractVerifiedConstant? isVerifiedConstantOp
+    simp only [beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    by_cases hbad : (outputs.size != 1 || outputs[0]!.isEmpty) = true
+    · simp [hbad, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind, Except.isOk, Except.toBool]
+    · simp [hbad, hgt, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind, Except.isOk, Except.toBool]
+  · intro nd t dims hsz hne hcnt hattr outName tNamed hdims
     have hf : nd.outputs[0]!.isEmpty = false := by simpa using hne
+    have hnotGt : ¬ (countConstantValueAttrs nd.attributes > 1) := by omega
     have htw5 : attrTensorWave5? nd.attributes "value" = some t := by
       unfold attrTensorWave5? attrWave2?
       unfold OnnxNode.attrTensor? OnnxNode.attr? at hattr
@@ -495,26 +507,31 @@ theorem wave5_constant_sound : Vane.Spec.S_wave5_constant_sound := by
     refine ⟨?_, ?_⟩
     · unfold extractVerifiedConstant? isVerifiedConstantOp
       simp only [beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        hsz, bne_self_eq_false, hf, Bool.or_self, htw5, hdims, outName, tNamed,
+        hsz, bne_self_eq_false, hf, Bool.or_self, hnotGt, htw5, hdims, outName, tNamed,
         Bind.bind, Except.bind, pure, Pure.pure, Except.pure]
     · dsimp only [tNamed, outName]
       by_cases he : t.name.isEmpty <;> simp [he]
   · intro v outName nodeName hne
     have hf : outName.isEmpty = false := by simpa using hne
     simp [extractVerifiedConstant?, isVerifiedConstantOp, hf,
+      countConstantValueAttrs, countConstantValueAttrsAux, isConstantValueAttrName,
       attrTensorWave5?, attrWave2?, pure, Except.pure]
   · intro v outName nodeName hne
     have hf : outName.isEmpty = false := by simpa using hne
     simp [extractVerifiedConstant?, isVerifiedConstantOp, hf,
+      countConstantValueAttrs, countConstantValueAttrsAux, isConstantValueAttrName,
       attrTensorWave5?, attrWave2?, pure, Except.pure]
   · intro fs outName nodeName hne
     have hf : outName.isEmpty = false := by simpa using hne
     simp [extractVerifiedConstant?, isVerifiedConstantOp, hf,
+      countConstantValueAttrs, countConstantValueAttrsAux, isConstantValueAttrName,
       attrTensorWave5?, attrFloatsWave5?, attrWave2?, pure, Except.pure]
   · intro is outName nodeName hne
     have hf : outName.isEmpty = false := by simpa using hne
     simp [extractVerifiedConstant?, isVerifiedConstantOp, hf,
+      countConstantValueAttrs, countConstantValueAttrsAux, isConstantValueAttrName,
       attrTensorWave5?, attrFloatsWave5?, attrIntsWave5?, attrWave2?, pure, Except.pure]
+  · decide
   · decide
   · decide
   · decide
@@ -2608,6 +2625,129 @@ theorem wave5_slice_sound : Vane.Spec.S_wave5_slice_sound := by
               by simpa [hxSh] using hySh, fun outCoords hvc => ?_⟩
             simpa [hxSh] using hcoords outCoords (by simpa [hySh, hxSh] using hvc)
 
+private theorem evalNodes_congr_ignore_name {Op α : Type} (sem : OpSemantics Op α) :
+    ∀ (l1 l2 : List (IRNode Op)) (env : Env α) (hlen : l1.length = l2.length),
+      (∀ i (hi : i < l1.length),
+        (l1[i]).op = (l2[i]'(hlen ▸ hi)).op ∧
+        (l1[i]).inputs = (l2[i]'(hlen ▸ hi)).inputs ∧
+        (l1[i]).outputs = (l2[i]'(hlen ▸ hi)).outputs) →
+      evalNodes sem env l1 = evalNodes sem env l2 := by
+  intro l1
+  induction l1 with
+  | nil =>
+    intro l2 env hlen _
+    cases l2 with
+    | nil => rfl
+    | cons _ _ => simp at hlen
+  | cons a as ih =>
+    intro l2 env hlen hEq
+    cases l2 with
+    | nil => simp at hlen
+    | cons b bs =>
+      have h0 := hEq 0 (Nat.zero_lt_succ _)
+      simp only [List.getElem_cons_zero] at h0
+      have hNode : evalNode sem env a = evalNode sem env b := by
+        unfold evalNode; rw [h0.1, h0.2.1, h0.2.2]
+      simp only [evalNodes, hNode]
+      cases evalNode sem env b with
+      | none => rfl
+      | some env' =>
+        exact ih bs env' (Nat.succ.inj hlen) fun i hi => hEq (i + 1) (Nat.succ_lt_succ hi)
+
+private theorem prefixSumsAux_getD_eq_take_foldl (l : List Nat) :
+    ∀ (off j : Nat), j < l.length →
+      (prefixSumsAux l off).getD j 0 = off + (l.take j).foldl (· + ·) 0 := by
+  induction l with
+  | nil => intro _ _ hj; cases hj
+  | cons a as ih =>
+    intro off j hj
+    cases j with
+    | zero => simp [prefixSumsAux]
+    | succ j =>
+      simp only [prefixSumsAux, List.getD_cons_succ, List.take_succ_cons, List.foldl_cons, Nat.zero_add]
+      rw [ih (off + a) j (Nat.lt_of_succ_lt_succ hj)]
+      have hfold : ∀ (init : Nat) (xs : List Nat),
+          xs.foldl (· + ·) init = init + xs.foldl (· + ·) 0 := by
+        intro init xs
+        induction xs generalizing init with
+        | nil => simp
+        | cons b bs ihb => simp only [List.foldl_cons, Nat.zero_add]; rw [ihb, ihb b]; omega
+      rw [hfold a (as.take j)]; omega
+
+private theorem decomposeSplitSlicesAux_spec
+    (nodeName : String) (xId : ValueId) (xShape : Array Nat) (axis : Nat)
+    (sizes : Array Nat) (outputs : Array (ValueId × TensorType)) :
+    ∀ (rem i curStart : Nat) (outNodes : Array (IRNode CoreOp))
+      (hrem : rem = sizes.size - i)
+      (hle : i ≤ sizes.size),
+      curStart = (sizes.toList.take i).foldl (· + ·) 0 →
+      let res := decomposeSplitSlicesAux nodeName xId xShape axis sizes outputs i curStart outNodes
+      ∃ hsz : res.size = outNodes.size + rem,
+        (∀ j (hj : j < outNodes.size), res[j]'(by omega) = outNodes[j]) ∧
+        (∀ j (hj : j < rem),
+          let idx := i + j
+          let off := (prefixSumsAux sizes.toList 0).getD idx 0
+          let sz := sizes[idx]'(by omega)
+          let nd := res[outNodes.size + j]'(by omega)
+          nd.op = .slice ((Array.replicate xShape.size 0).set! axis off)
+            (xShape.set! axis (off + sz)) (Array.replicate xShape.size 1) ∧
+          nd.inputs = #[xId] ∧
+          nd.outputs = #[outputs[idx]!]) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro i curStart outNodes hrem hle _
+    have hnotLt : ¬ (i < sizes.size) := by omega
+    dsimp only
+    unfold decomposeSplitSlicesAux
+    simp only [hnotLt, ↓reduceDIte]
+    exact ⟨by simp, by simp, fun j hj => by omega⟩
+  | succ rem ih =>
+    intro i curStart outNodes hrem hle hcur
+    have hiLt : i < sizes.size := by omega
+    dsimp only
+    unfold decomposeSplitSlicesAux
+    simp only [hiLt, ↓reduceDIte]
+    let sz := sizes[i]
+    let nd0 : IRNode CoreOp := {
+      name := s!"{nodeName}_p{i}"
+      op := .slice ((Array.replicate xShape.size 0).set! axis curStart)
+        (xShape.set! axis (curStart + sz)) (Array.replicate xShape.size 1)
+      inputs := #[xId]
+      outputs := #[outputs[i]!]
+    }
+    have hcurNext : curStart + sz = (sizes.toList.take (i + 1)).foldl (· + ·) 0 := by
+      have hiL : i < sizes.toList.length := by simpa using hiLt
+      rw [List.take_succ_eq_append_getElem hiL, List.foldl_append, List.foldl_cons, List.foldl_nil, hcur]
+      rfl
+    have hrec := ih (i + 1) (curStart + sz) (outNodes.push nd0) (by omega) (by omega) hcurNext
+    rcases hrec with ⟨hsz, hpre, hrest⟩
+    have hszFinal : (decomposeSplitSlicesAux nodeName xId xShape axis sizes outputs (i + 1)
+        (curStart + sz) (outNodes.push nd0)).size = outNodes.size + (rem + 1) := by
+      rw [hsz]; simp; omega
+    refine ⟨hszFinal, ?_, ?_⟩
+    · intro j hj
+      have h1 := hpre j (by simp; omega)
+      rw [h1, Array.getElem_push_lt hj]
+    · intro j hj
+      cases j with
+      | zero =>
+        have h1 := hpre outNodes.size (by simp)
+        have hEqIdx : outNodes.size + 0 = outNodes.size := by omega
+        have hpf : (prefixSumsAux sizes.toList 0).getD (i + 0) 0 = curStart := by
+          have := prefixSumsAux_getD_eq_take_foldl sizes.toList 0 i (by simpa using hiLt)
+          simpa [hcur] using this
+        have hndEq : (decomposeSplitSlicesAux nodeName xId xShape axis sizes outputs (i + 1)
+            (curStart + sz) (outNodes.push nd0))[outNodes.size + 0]'(by omega) = nd0 := by
+          simpa [hEqIdx] using h1.trans (Array.getElem_push_eq (xs := outNodes) (x := nd0))
+        rw [hndEq, hpf]
+        exact ⟨rfl, rfl, rfl⟩
+      | succ j =>
+        have h2 := hrest j (Nat.lt_of_succ_lt_succ hj)
+        have hidxEq : i + (j + 1) = (i + 1) + j := by omega
+        have houtEq : outNodes.size + (j + 1) = (outNodes.push nd0).size + j := by simp; omega
+        simpa [hidxEq, houtEq, sz, nd0] using h2
+
 theorem wave5_split_sound : Vane.Spec.S_wave5_split_sound := by
   refine ⟨?_, by decide, by decide, by decide, by decide, by decide, by decide⟩
   intro inShape axisAttr numOutAttr? explicitSizes? numOutputs axis sizes outShapes hInPos hPlan
@@ -2838,8 +2978,21 @@ theorem wave5_split_sound : Vane.Spec.S_wave5_split_sound := by
                   hfoldSum s rest, Nat.add_mul]
             rw [Array.toList_map, List.toList_toArray, haux szList, hsumEq, getD_array_of_lt haxLt]
             exact (shapeProd_eq_decomp inShape.toList ax (by simpa using haxLt)).symm
-          refine ⟨hnumPos, by simpa using hszLen, by simp [hszLen], haxLt,
-            array_all_pos_of_forall (by simpa using hszPos), by simpa using hsumEq, hProdSum, ?_⟩
+          have hEvalSplitGraph :
+              ∀ (sem : OpSemantics CoreOp UInt16), CoreViewLawful sem →
+                ∀ (target : Target) (x : TensorVal UInt16) (env : Env UInt16),
+                  x.shape = inShape.toList → env 0 = some x →
+                  ∃ ys, evalGraphOutputs sem (mkWave5SplitSliceGraph target { shape := inShape, dtype := .fp16 } ax szList.toArray) env = some ys ∧
+                    ys.length = numOutputs ∧
+                    (∀ k (hk : k < ys.length),
+                      let y := ys[k]
+                      let off := (prefixSumsAux szList.toArray.toList 0).getD k 0
+                      y.shape = ((szList.toArray.map fun sz => inShape.set! ax sz).getD k #[]).toList ∧
+                      ∀ (coords : List Nat), ValidCoords y.shape coords →
+                        let inCoords := (List.range inShape.size).map fun i =>
+                          if i == ax then off + coords.getD i 0 else coords.getD i 0
+                        tensorAtCoords? y coords = tensorAtCoords? x inCoords) ∧
+                    evalConcat ax ys = some x := by {
           intro sem hlaw target x env hxSh hEnv0
           have hPosIn := list_all_pos_of_array hInPos
           let offs := (prefixSumsAux szList 0).toArray
@@ -3271,7 +3424,116 @@ theorem wave5_split_sound : Vane.Spec.S_wave5_split_sound := by
             rw [hval]
             congr 1
             exact Fin.ext (flatIndex_unflatten xSh (hxSh ▸ hPosIn) outIdx.val outIdx.isLt)
-          exact ⟨ys, hGraph, by simp [ys, hszLen], hEachProp, hRoundTrip⟩
+          exact ⟨ys, hGraph, by simp [ys, hszLen], hEachProp, hRoundTrip⟩ }
+          refine ⟨hnumPos, by simpa using hszLen, by simp [hszLen], haxLt,
+            array_all_pos_of_forall (by simpa using hszPos), by simpa using hsumEq, hProdSum, hEvalSplitGraph, ?_⟩
+          · intro target nodeName
+            let inTy : TensorType := { shape := inShape, dtype := .fp16 }
+            let outShapesArr := szList.toArray.map fun sz => inShape.set! ax sz
+            let spOuts : Array (ValueId × TensorType) :=
+              Array.ofFn (n := szList.toArray.size) fun k => (k.val + 1, { shape := outShapesArr.getD k.val #[], dtype := .fp16 })
+            let decompNodes := decomposeSplitSlicesAux nodeName 0 inShape ax szList.toArray spOuts 0 0 #[]
+            let specNodes := (mkWave5SplitSliceGraph target inTy ax szList.toArray).nodes
+            have hAux := decomposeSplitSlicesAux_spec nodeName 0 inShape ax szList.toArray spOuts
+              szList.toArray.size 0 0 #[] (by simp) (Nat.zero_le _) (by simp)
+            rcases hAux with ⟨hDSz, _, hDEach⟩
+            have hDSzEq : decompNodes.size = szList.toArray.size := by simpa [decompNodes] using hDSz
+            have hSpecSz : specNodes.size = szList.toArray.size := by simp [specNodes, mkWave5SplitSliceGraph]
+            have hMatchEach : ∀ k (hk : k < szList.toArray.size),
+                (decompNodes[k]'(by omega)).op = (specNodes[k]'(by omega)).op ∧
+                (decompNodes[k]'(by omega)).inputs = (specNodes[k]'(by omega)).inputs ∧
+                (decompNodes[k]'(by omega)).outputs = (specNodes[k]'(by omega)).outputs := by
+              intro k hk
+              have h1 := hDEach k hk
+              dsimp only at h1
+              have hkL : k < szList.length := by simpa using hk
+              have hoffEq : (prefixSumsAux szList 0).toArray.getD k 0 = (prefixSumsAux szList 0).getD k 0 := by
+                rw [getD_array_of_lt (by simp [prefixSumsAux_len, hkL]), getD_list_of_lt (by rw [prefixSumsAux_len]; exact hkL)]
+                rfl
+              have hOutEq : spOuts[k]! = (k + 1, { shape := inShape.set! ax szList[k], dtype := .fp16 }) := by
+                have hkSp : k < spOuts.size := by simp [spOuts, hkL]
+                rw [getElem!_pos spOuts k hkSp]
+                simp only [spOuts, Array.getElem_ofFn]
+                congr 1; congr 1
+                rw [getD_array_of_lt (by simp [outShapesArr, hkL])]
+                simp [outShapesArr]
+              refine ⟨?_, ?_, ?_⟩
+              · simpa [decompNodes, specNodes, mkWave5SplitSliceGraph, hoffEq] using h1.1
+              · simpa [decompNodes, specNodes, mkWave5SplitSliceGraph] using h1.2.1
+              · simpa [decompNodes, specNodes, mkWave5SplitSliceGraph, hOutEq] using h1.2.2
+            have hNodesExists : ∀ k, k < szList.toArray.size →
+                ∃ d s, decompNodes[k]? = some d ∧ specNodes[k]? = some s ∧
+                  d.op = s.op ∧ d.inputs = s.inputs ∧ d.outputs = s.outputs := by
+              intro k hk
+              have hm := hMatchEach k hk
+              exact ⟨decompNodes[k]'(by omega), specNodes[k]'(by omega),
+                Array.getElem?_eq_getElem (by omega), Array.getElem?_eq_getElem (by omega),
+                hm.1, hm.2.1, hm.2.2⟩
+            let st0 : DecomposeState := { outNodes := #[], aliases := #[], nextId := szList.toArray.size + 1, elidedCount := 0 }
+            let spNode : IRNode HighOp := { name := nodeName, op := .split ax szList.toArray, inputs := #[0], outputs := spOuts }
+            have hDecompSplitCommon :
+                (szList.toArray.size = 1 →
+                  decomposeNode #[(0, "x", inTy)] true st0 spNode =
+                    .ok { outNodes := #[], aliases := #[(1, 0)], nextId := 2, elidedCount := 1 }) ∧
+                (szList.toArray.size ≥ 2 →
+                  decomposeNode #[(0, "x", inTy)] true st0 spNode =
+                    .ok { outNodes := decompNodes, aliases := #[], nextId := szList.toArray.size + 1, elidedCount := 0 }) := by
+              have hSzSp : spOuts.size = szList.toArray.size := by simp [spOuts]
+              have hAxNotGe : (decide (ax ≥ inShape.size)) = false := decide_eq_false (by omega)
+              have hSumFold : szList.toArray.foldl (· + ·) 0 = inShape[ax]! := by
+                rw [getElem!_pos inShape ax haxLt, ← getD_array_of_lt haxLt]
+                simpa using hsumEq
+              have hLookTy : lookupTypeInCore #[(0, "x", { shape := inShape, dtype := .fp16 })] #[] 0 = some { shape := inShape, dtype := .fp16 } := by
+                simp [lookupTypeInCore]
+              have hBase : ∀ (hEq1 : Bool), (szList.toArray.size == 1) = hEq1 →
+                  decomposeNode #[(0, "x", inTy)] true st0 spNode =
+                    if hEq1 then
+                      .ok { outNodes := #[], aliases := #[(spOuts[0]!.1, 0)], nextId := szList.toArray.size + 1, elidedCount := 1 }
+                    else
+                      .ok { outNodes := decompNodes, aliases := #[], nextId := szList.toArray.size + 1, elidedCount := 0 } := by
+                intro hEq1 hh
+                unfold decomposeNode
+                have hMap0 : Array.map (lookupAlias #[]) #[0] = #[0] := by
+                  apply Array.ext (by simp)
+                  intro i hi1 _
+                  have hi0 : i = 0 := by simp at hi1; omega
+                  subst hi0; simp [lookupAlias, lookupAliasAux]
+                have hSz0 : (#[0] : Array ValueId).size = 1 := rfl
+                have hNotLe : ¬ (inShape.size ≤ ax) := by omega
+                simp only [spNode, st0, inTy, hMap0, hSz0,
+                  bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hSzSp,
+                  hSumFold, hh, Bool.not_true, bind, Except.bind, pure, Pure.pure,
+                  Except.pure, decompNodes]
+                cases hEq1 <;> simp [hLookTy, hNotLe]
+              constructor
+              · intro h1
+                have hres := hBase true (by simp [h1])
+                have h0Lt : 0 < spOuts.size := by omega
+                have hSp0 : spOuts[0]!.1 = 1 := by
+                  rw [getElem!_pos spOuts 0 h0Lt]; simp [spOuts]
+                simpa [h1, hSp0] using hres
+              · intro hge2
+                have hne1 : (szList.toArray.size == 1) = false := beq_false_of_ne (by omega)
+                simpa using hBase false hne1
+            refine ⟨hDSzEq.trans hSpecSz.symm, hNodesExists, ?_, ?_⟩
+            · intro hge2
+              have hszGe2 : szList.toArray.size ≥ 2 := by simpa [hszLen] using hge2
+              refine ⟨hDecompSplitCommon.2 hszGe2, fun sem _ x env _ _ => ?_⟩
+              unfold evalGraphOutputs evalGraph
+              have hEvEq : evalNodes sem env decompNodes.toList =
+                  evalNodes sem env specNodes.toList :=
+                evalNodes_congr_ignore_name sem decompNodes.toList specNodes.toList env
+                  (by simp only [Array.length_toList, hDSzEq, hSpecSz])
+                  fun i hi => by
+                    have hiSz : i < szList.toArray.size := by
+                      simp only [Array.length_toList, hDSzEq] at hi; exact hi
+                    exact hMatchEach i hiSz
+              simp only [specNodes, mkWave5SplitSliceGraph, inTy] at hEvEq ⊢
+              rw [hEvEq]
+              rfl
+            · intro heq1
+              have hszEq1 : szList.toArray.size = 1 := by simpa [hszLen] using heq1
+              exact hDecompSplitCommon.1 hszEq1
 
 
 -- ============================================================================
@@ -3465,7 +3727,7 @@ private theorem evalNodes_lowerConcatChain {sem : OpSemantics CoreOp UInt16} (hl
     have hListEq : (List.ofFn (n := ((ax, rep, nextSh) :: rest).length) fun k : Fin ((ax, rep, nextSh) :: rest).length =>
         let st := (lowerConcatChainStepsAux .fp16 base isFirst ((ax, rep, nextSh) :: rest))[k.val]'(by rw [lowerConcatChainStepsAux_len]; exact k.isLt)
         ({ name := st.nodeName "op", op := st.op, inputs := st.inputRefs, outputs := #[(base + k.val + 1, st.outTy)] } : IRNode CoreOp)) =
-        ({ name := (Wave5CoreStep.mk (if isFirst then "" else s!"ax{ax}") (.concat ax) (Array.replicate rep base) { shape := nextSh, dtype := .fp16 }).nodeName "op",
+        ({ name := (TypedCoreStep.mk (if isFirst then "" else s!"ax{ax}") (.concat ax) (Array.replicate rep base) { shape := nextSh, dtype := .fp16 }).nodeName "op",
            op := .concat ax, inputs := Array.replicate rep base,
            outputs := #[(base + 1, { shape := nextSh, dtype := .fp16 })] } : IRNode CoreOp) ::
         (List.ofFn (n := rest.length) fun k : Fin rest.length =>
@@ -4072,7 +4334,7 @@ theorem wave5_expand_sound : Vane.Spec.S_wave5_expand_sound := by
                 have hNodesEq : (mkWave5CoreGraph target { shape := inShape, dtype := .fp16 }
                     ({ suffix := "lift", op := .reshape lifted, inputRefs := #[0], outTy := { shape := lifted, dtype := .fp16 } } ::
                       lowerConcatChainStepsAux .fp16 1 true stepsList).toArray).nodes.toList =
-                    ({ name := (Wave5CoreStep.mk "lift" (.reshape lifted) #[0] { shape := lifted, dtype := .fp16 }).nodeName "op",
+                    ({ name := (TypedCoreStep.mk "lift" (.reshape lifted) #[0] { shape := lifted, dtype := .fp16 }).nodeName "op",
                        op := .reshape lifted, inputs := #[0], outputs := #[(1, { shape := lifted, dtype := .fp16 })] } : IRNode CoreOp) ::
                     (List.ofFn (n := stepsList.length) fun k : Fin stepsList.length =>
                       let st := (lowerConcatChainStepsAux .fp16 1 true stepsList)[k.val]'(by rw [lowerConcatChainStepsAux_len]; exact k.isLt)
@@ -4600,6 +4862,48 @@ private theorem evalDagUnaryOp_linearAct_zero_eq (x cBits : UInt16)
   · simp only [hz, ↓reduceIte]; rfl
   · simp only [hz, Bool.false_eq_true, ↓reduceIte]
 
+private theorem evalDagUnaryOp_linearAct_zero_indep (x y cBits : UInt16) :
+    evalDagUnaryOp (.peChain (some f16PosZero) (some cBits) none) x =
+    evalDagUnaryOp (.peChain (some f16PosZero) (some cBits) none) y := by
+  have hConst0 : PeScalar.const (α := F16Exact) (f16ToF32Bits f16PosZero) = ⟨false, 0, -24⟩ := rfl
+  have hMul0 : ∀ z : UInt16, F16Exact.round11 (PeScalar.mul (F16Exact.ofBits z) ⟨false, 0, -24⟩) =
+      ⟨(F16Exact.ofBits z).neg != false, 0, (F16Exact.ofBits z).exp + (-24)⟩ := fun z => by
+    change F16Exact.round11 ⟨(F16Exact.ofBits z).neg != false, (F16Exact.ofBits z).mag * 0, (F16Exact.ofBits z).exp + (-24)⟩ = _
+    simp [F16Exact.round11]
+  have hAdd0 : ∀ (neg : Bool) (e : Int) (v : F16Exact),
+      F16Exact.round16 (F16Exact.add ⟨neg, 0, e⟩ v) = F16Exact.round16 v := by
+    intro neg e v
+    rcases v with ⟨vneg, vmag, vexp⟩
+    unfold F16Exact.add F16Exact.sigAt
+    simp only [Int.ofNat_zero, Int.zero_mul, Int.neg_zero, ite_self, Int.zero_add]
+    have hLe : min e vexp ≤ vexp := Int.min_le_right e vexp
+    let k := (vexp - min e vexp).toNat
+    have hPowEq : ((vmag : Int) * (2 : Int) ^ k) = ((vmag * 2 ^ k : Nat) : Int) := by
+      simp [Int.natCast_mul, Int.natCast_pow]
+    have hExpEq : min e vexp = vexp - (k : Int) := by
+      have : (k : Int) = vexp - min e vexp := Int.toNat_of_nonneg (Int.sub_nonneg.mpr hLe)
+      omega
+    cases vneg
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hNonNeg : ¬ (((vmag * 2 ^ k : Nat) : Int) < 0) := by omega
+      have hEq1 : ((vmag : Int) * (2 : Int) ^ (vexp - min e vexp).toNat) = ((vmag * 2 ^ k : Nat) : Int) := hPowEq
+      rw [hEq1, hExpEq]
+      simp only [hNonNeg, decide_false, Int.natAbs_natCast]
+      exact round16_scale2 false vmag vexp k
+    · simp only [↓reduceIte]
+      by_cases hm0 : vmag = 0
+      · simp [hm0, F16Exact.round16]
+      · have hPos : 0 < vmag * 2 ^ k := Nat.mul_pos (Nat.pos_of_ne_zero hm0) (Nat.two_pow_pos k)
+        have hNeg : -((vmag * 2 ^ k : Nat) : Int) < 0 := by omega
+        have hEq1 : ((vmag : Int) * (2 : Int) ^ (vexp - min e vexp).toNat) = ((vmag * 2 ^ k : Nat) : Int) := hPowEq
+        rw [hEq1, hExpEq]
+        simp only [hNeg, decide_true, Int.natAbs_neg, Int.natAbs_natCast]
+        exact round16_scale2 true vmag vexp k
+  unfold evalDagUnaryOp peF16Chain chainApply
+  simp only [Option.map_none, Option.map_some, hConst0]
+  dsimp only [PeScalar.roundOut, PeScalar.step, PeScalar.add]
+  rw [hMul0 x, hMul0 y, round16_round11, round16_round11, hAdd0, hAdd0]
+
 private theorem coreFp16Sem_viewLawful : CoreViewLawful coreFp16Sem :=
   coreFp16Sem_viewLaw
 
@@ -4854,14 +5158,14 @@ private theorem evalConcat_axis2_pad {c d w : Nat} (hc : c > 0) (hd : d > 0) (hw
       have hInEq : ((List.range 4).map fun i => if i == 2 then 0 else [0, ch, row, col].getD i 0) = [0, ch, 0, col] := rfl
       rw [hInEq, dite_eq_left (flatIndex_lt_of_validCoords hvcQ), tensorAtCoords_of_valid _ _ hvcQ]
 
-private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : PadMode) (constValBits : UInt16)
+private theorem lowerAxis2PadSteps_sound_sem (c d w pBefore pAfter : Nat) (mode : PadMode) (constValBits : UInt16)
     (hc : c > 0) (hd : d > 0) (hw : w > 0)
     (hrefl : mode = .reflect → pBefore < d ∧ pAfter < d) :
     let steps := lowerAxis2PadSteps .fp16 c d w pBefore pAfter mode constValBits
     Wave5StepsScoped steps ∧
     ∀ (target : Target) (x : TensorVal UInt16) (env : Env UInt16),
       x.shape = [1, c, d, w] → env 0 = some x →
-      ∃ y, evalCoreFp16Outputs (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 } steps) env = some [y] ∧
+      ∃ y, evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 } steps) env = some [y] ∧
         y.shape = [1, c, pBefore + d + pAfter, w] ∧
         ∀ ch row col, ch < c → row < pBefore + d + pAfter → col < w →
           tensorAtCoords? y [0, ch, row, col] =
@@ -4874,8 +5178,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
     have hpA0 : pAfter = 0 := by simp only [Bool.and_eq_true, beq_iff_eq] at hzero; exact hzero.2
     refine ⟨(fun _ hk => by cases hk), fun target x env hxSh hEnv0 => ?_⟩
     refine ⟨x, ?_, by rw [hxSh, hpB0, hpA0]; simp, fun ch row col hch hrow hcol => ?_⟩
-    · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-      simp [evalGraphOutputs, evalGraph, mkWave5CoreGraph,
+    · simp [evalGraphOutputs, evalGraph, mkWave5CoreGraph,
         inputShapesMatch, hEnv0, hxSh, evalNodes, lookupAll]
     · rw [hpB0, hpA0] at hrow
       rw [hpB0]
@@ -4942,8 +5245,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
           apply hApp _ _ _ _ _ (lookupAll_replicate _ 2 cf (by simp [Env.set]) pBefore)
           simp [lookupAll, Env.set, hEnv0]
         refine ⟨y, ?_, by simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
-        · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-          change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
+        · change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
             #[{ suffix := joinSuffix "" "r0", op := .slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
               { suffix := joinSuffix "" "cfill", op := .elemUnary (.linearAct f16PosZero constValBits), inputRefs := #[1], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
               { suffix := "", op := .concat 2, inputRefs := Array.replicate pBefore 2 ++ #[0] ++ Array.replicate pAfter 2, outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := .fp16 } }]) env = some [y]
@@ -5022,8 +5324,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
           apply hApp _ _ _ _ _ (lookupAll_replicate _ 1 cf (by simp [Env.set]) pBefore)
           simp [lookupAll, Env.set, hEnv0]
         refine ⟨y, ?_, by simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
-        · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-          change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, 1, w], dtype := .fp16 }
+        · change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, 1, w], dtype := .fp16 }
             #[{ suffix := joinSuffix "" "cfill", op := .elemUnary (.linearAct f16PosZero constValBits), inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
               { suffix := "", op := .concat 2, inputRefs := Array.replicate pBefore 1 ++ #[0] ++ Array.replicate pAfter 1, outTy := { shape := #[1, c, pBefore + 1 + pAfter, w], dtype := .fp16 } }]) env = some [y]
           have hInM : inputShapesMatch env
@@ -5108,8 +5409,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
               apply hAppLook _ _ _ _ _ (lookupAll_replicate _ 1 tTop (by simp [Env.set]) pBefore)
               simp [lookupAll, Env.set, hEnv0]
             refine ⟨y, ?_, by simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
-            · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-              change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
+            · change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
                 #[{ suffix := joinSuffix "" "top", op := .slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
                   { suffix := joinSuffix "" "bot", op := .slice #[0, 0, d - 1, 0] #[1, c, d, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
                   { suffix := "", op := .concat 2, inputRefs := Array.replicate pBefore 1 ++ #[0] ++ Array.replicate pAfter 2, outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := .fp16 } }]) env = some [y]
@@ -5168,8 +5468,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
               apply hAppLook _ _ _ _ _ (lookupAll_replicate _ 1 tTop (by simp [Env.set]) pBefore)
               simp [lookupAll, Env.set, hEnv0]
             refine ⟨y, ?_, by simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
-            · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-              change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
+            · change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
                 #[{ suffix := joinSuffix "" "top", op := .slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
                   { suffix := "", op := .concat 2, inputRefs := Array.replicate pBefore 1 ++ #[0] ++ #[], outTy := { shape := #[1, c, pBefore + d + 0, w], dtype := .fp16 } }]) env = some [y]
               have hInM : inputShapesMatch env
@@ -5227,8 +5526,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
             apply hAppLook _ _ _ _ _ (by simp [lookupAll, Env.set, hEnv0])
               (lookupAll_replicate _ 1 tBot (by simp [Env.set]) pAfter)
           refine ⟨y, ?_, by simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
-          · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-            change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
+          · change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 }
               #[{ suffix := joinSuffix "" "bot", op := .slice #[0, 0, d - 1, 0] #[1, c, d, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } },
                 { suffix := "", op := .concat 2, inputRefs := #[] ++ #[0] ++ Array.replicate pAfter 1, outTy := { shape := #[1, c, d + pAfter, w], dtype := .fp16 } }]) env = some [y]
             have hInM : inputShapesMatch env
@@ -5252,17 +5550,17 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
         subst hdEq1
         simp only [hd1, ↓reduceIte]
         have hStepEq : (if pAfter > 0 then
-            ((if pBefore > 0 then ((#[] : Array Wave5CoreStep), Array.replicate pBefore 0) else (#[], #[])).fst, Array.replicate pAfter 0)
+            ((if pBefore > 0 then ((#[] : Array TypedCoreStep), Array.replicate pBefore 0) else (#[], #[])).fst, Array.replicate pAfter 0)
           else ((if pBefore > 0 then (#[], Array.replicate pBefore 0) else (#[], #[])).fst, #[])).fst = #[] := by
           by_cases h1 : pBefore > 0 <;> by_cases h2 : pAfter > 0 <;> simp [h1, h2]
-        have hPreEq : (if pBefore > 0 then ((#[] : Array Wave5CoreStep), Array.replicate pBefore 0) else (#[], #[])).snd =
+        have hPreEq : (if pBefore > 0 then ((#[] : Array TypedCoreStep), Array.replicate pBefore 0) else (#[], #[])).snd =
             Array.replicate pBefore 0 := by
           by_cases h : pBefore > 0
           · simp only [h, ↓reduceIte]
           · have h0 : pBefore = 0 := by omega
             subst h0; rfl
         have hPostEq : (if pAfter > 0 then
-            ((if pBefore > 0 then ((#[] : Array Wave5CoreStep), Array.replicate pBefore 0) else (#[], #[])).fst, Array.replicate pAfter 0)
+            ((if pBefore > 0 then ((#[] : Array TypedCoreStep), Array.replicate pBefore 0) else (#[], #[])).fst, Array.replicate pAfter 0)
           else ((if pBefore > 0 then (#[], Array.replicate pBefore 0) else (#[], #[])).fst, #[])).snd =
             Array.replicate pAfter 0 := by
           by_cases h : pAfter > 0
@@ -5296,8 +5594,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
           apply hAppLook _ _ _ _ _ (lookupAll_replicate env 0 x hEnv0 pBefore)
           simp [lookupAll, hEnv0]
         refine ⟨y, ?_, by simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
-        · apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
-          change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, 1, w], dtype := .fp16 }
+        · change evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, 1, w], dtype := .fp16 }
             #[{ suffix := "", op := .concat 2, inputRefs := Array.replicate pBefore 0 ++ #[0] ++ Array.replicate pAfter 0, outTy := { shape := #[1, c, pBefore + 1 + pAfter, w], dtype := .fp16 } }]) env = some [y]
           have hInM : inputShapesMatch env
               (mkWave5CoreGraph target { shape := #[1, c, 1, w], dtype := .fp16 }
@@ -5318,17 +5615,17 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
     | reflect =>
       obtain ⟨hpBLt, hpALt⟩ := hrefl rfl
       dsimp only
-      let bSteps : Array Wave5CoreStep := Array.ofFn (n := pBefore) fun i =>
+      let bSteps : Array TypedCoreStep := Array.ofFn (n := pBefore) fun i =>
         { suffix := joinSuffix "" s!"rfb_{i.val}",
           op := .slice #[0, 0, pBefore - i.val, 0] #[1, c, pBefore - i.val + 1, w] #[1, 1, 1, 1],
           inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } }
-      let aSteps : Array Wave5CoreStep := Array.ofFn (n := pAfter) fun i =>
+      let aSteps : Array TypedCoreStep := Array.ofFn (n := pAfter) fun i =>
         { suffix := joinSuffix "" s!"rfa_{i.val}",
           op := .slice #[0, 0, d - 2 - i.val, 0] #[1, c, d - 2 - i.val + 1, w] #[1, 1, 1, 1],
           inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := .fp16 } }
       let bRefs : Array Nat := Array.ofFn (n := pBefore) fun i => 0 + i.val + 1
       let aRefs : Array Nat := Array.ofFn (n := pAfter) fun i => (0 + pBefore) + i.val + 1
-      let catStep : Wave5CoreStep := {
+      let catStep : TypedCoreStep := {
         suffix := "", op := .concat 2,
         inputRefs := bRefs ++ #[0] ++ aRefs,
         outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := .fp16 }
@@ -5508,8 +5805,7 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
           have h2 : ¬ (pBefore + pAfter < pBefore + pAfter) := by omega
           simp only [h1, h2, ↓reduceDIte]
         simp [g, mkWave5CoreGraph, hst, catStep]
-      have hGraph : evalCoreFp16Outputs g env = some [y] := by
-        apply evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
+      have hGraph : evalGraphOutputs coreFp16Sem g env = some [y] := by
         simp only [evalGraphOutputs, evalGraph]
         have hInM : inputShapesMatch env g.inputs.toList = true := by
           simp [g, mkWave5CoreGraph, inputShapesMatch, hEnv0, hxSh]
@@ -5528,6 +5824,816 @@ private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : Pa
         · simp only [preList, List.length_ofFn, h1, h2, ↓reduceDIte, ↓reduceIte]
         · simp only [preList, postList, List.length_ofFn, h1, h2, ↓reduceDIte, ↓reduceIte, List.getElem_ofFn]
           exact (hRowSliceOk (d - 2 - (row - (pBefore + d))) (by omega)).2.2 ch col hch hcol
+
+private theorem lowerAxis2PadSteps_sound (c d w pBefore pAfter : Nat) (mode : PadMode) (constValBits : UInt16)
+    (hc : c > 0) (hd : d > 0) (hw : w > 0)
+    (hrefl : mode = .reflect → pBefore < d ∧ pAfter < d) :
+    let steps := lowerAxis2PadSteps .fp16 c d w pBefore pAfter mode constValBits
+    Wave5StepsScoped steps ∧
+    ∀ (target : Target) (x : TensorVal UInt16) (env : Env UInt16),
+      x.shape = [1, c, d, w] → env 0 = some x →
+      ∃ y, evalCoreFp16Outputs (mkWave5CoreGraph target { shape := #[1, c, d, w], dtype := .fp16 } steps) env = some [y] ∧
+        y.shape = [1, c, pBefore + d + pAfter, w] ∧
+        ∀ ch row col, ch < c → row < pBefore + d + pAfter → col < w →
+          tensorAtCoords? y [0, ch, row, col] =
+            padAxis2SpecElem x d pBefore mode constValBits ch row col := by
+  have h := lowerAxis2PadSteps_sound_sem c d w pBefore pAfter mode constValBits hc hd hw hrefl
+  exact ⟨h.1, fun target x env hxSh hEnv0 =>
+    let ⟨y, hy, hsh, hat⟩ := h.2 target x env hxSh hEnv0
+    ⟨y, evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs _ _ _ hy, hsh, hat⟩⟩
+
+private theorem evalTranspose_4D_0132 {c h w : Nat} (hc : c > 0) (hh : h > 0) (hw : w > 0)
+    (t : TensorVal UInt16) (htSh : t.shape = [1, c, h, w]) :
+    ∃ y, evalTranspose #[0, 1, 3, 2] t = some y ∧
+      y.shape = [1, c, w, h] ∧
+      ∀ ch x0 y0, ch < c → x0 < w → y0 < h →
+        tensorAtCoords? y [0, ch, x0, y0] = tensorAtCoords? t [0, ch, y0, x0] := by
+  have hpos : ∀ d ∈ t.shape, d > 0 := by
+    rw [htSh]; intro d hd; simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+    rcases hd with rfl | rfl | rfl | rfl <;> omega
+  have hts : transposeShape t.shape #[0, 1, 3, 2] = [1, c, w, h] := by
+    rw [htSh]; rfl
+  have hcheck : (t.shape.all (· > 0)) = true := list_all_pos_of_forall hpos
+  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
+  have hposY : ∀ d ∈ [1, c, w, h], d > 0 := by
+    intro d hd; simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+    rcases hd with rfl | rfl | rfl | rfl <;> omega
+  have hn : 0 < shapeProd t.shape := shapeProd_pos _ hpos
+  let y : TensorVal UInt16 := {
+    shape := [1, c, w, h]
+    data := fun outIdx =>
+      let outCoords := unflatten [1, c, w, h] outIdx.val
+      let inCoords := (List.range 4).map fun a => outCoords.getD (#[0, 1, 3, 2].getD a 0) 0
+      let fIdx := flatIndex t.shape inCoords
+      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hn⟩
+  }
+  have hev : evalTranspose #[0, 1, 3, 2] t = some y := by
+    unfold evalTranspose
+    have hvpB : isValidPerm #[0, 1, 3, 2] = true := by unfold isValidPerm; simp; decide
+    have hlen : t.shape.length = 4 := by rw [htSh]; rfl
+    have hcond : (isValidPerm #[0, 1, 3, 2] && (#[0, 1, 3, 2]).size == t.shape.length && t.shape.all (· > 0)) = true := by
+      simp [hvpB, hlen, hcheck]
+    simp only [hcond, ↓reduceIte, hts, hInv, hn, ↓reduceDIte]
+    apply congrArg some
+    apply tensorVal_ext (by dsimp only [y]; exact hts)
+    intro idx _; dsimp only [y]; rw [hlen]
+  refine ⟨y, hev, rfl, fun ch x0 y0 hch hx0 hy0 => ?_⟩
+  have hvcY := validCoords_4D hch hx0 hy0
+  have hvcT : ValidCoords t.shape [0, ch, y0, x0] := htSh ▸ validCoords_4D hch hy0 hx0
+  rw [tensorAtCoords_of_valid y [0, ch, x0, y0] hvcY]
+  dsimp only [y]
+  rw [unflatten_flatIndex_of_validCoords hposY hvcY]
+  have hInEq : ((List.range 4).map fun a => [0, ch, x0, y0].getD (#[0, 1, 3, 2].getD a 0) 0) = [0, ch, y0, x0] := rfl
+  rw [hInEq, dite_eq_left (flatIndex_lt_of_validCoords hvcT), tensorAtCoords_of_valid t _ hvcT]
+
+private theorem wave5StepsScoped_append_shifted {steps0 subSteps shifted : Array TypedCoreStep} {inRef : Nat}
+    (hSc0 : Wave5StepsScoped steps0) (hScSub : Wave5StepsScoped subSteps)
+    (hInRefLe : inRef ≤ steps0.size)
+    (hShSz : shifted.size = subSteps.size)
+    (hShift : ∀ j (hj : j < subSteps.size),
+      (shifted[j]'(by omega)).inputRefs = subSteps[j].inputRefs.map (fun r => if r == 0 then inRef else steps0.size + r)) :
+    Wave5StepsScoped (steps0 ++ shifted) := by
+  intro k hk r hr
+  by_cases hlt : k < steps0.size
+  · have hEq : (steps0 ++ shifted)[k] = steps0[k] := Array.getElem_append_left hlt
+    rw [hEq] at hr
+    exact hSc0 k hlt r hr
+  · have hge : steps0.size ≤ k := Nat.le_of_not_lt hlt
+    have hj : k - steps0.size < subSteps.size := by simp [hShSz] at hk; omega
+    have hEq : (steps0 ++ shifted)[k] = shifted[k - steps0.size]'(by omega) := Array.getElem_append_right hge
+    rw [hEq, hShift (k - steps0.size) hj, Array.toList_map, List.mem_map] at hr
+    rcases hr with ⟨r0, hr0, rfl⟩
+    have hr0Lt := hScSub (k - steps0.size) hj r0 hr0
+    by_cases hz : r0 = 0
+    · subst hz; simp; omega
+    · simp [beq_false_of_ne hz]; omega
+
+private theorem evalNodes_shifted_steps {sem : OpSemantics CoreOp UInt16}
+    {target : Target} {inTy : TensorType} {base inRef : Nat}
+    {subSteps shifted : Array TypedCoreStep} {env0 : Env UInt16} {x y : TensorVal UInt16}
+    (hScoped : Wave5StepsScoped subSteps)
+    (hInRefLe : inRef ≤ base)
+    (hEnv0 : env0 inRef = some x)
+    (hxSh : x.shape = inTy.shape.toList)
+    (hShSz : shifted.size = subSteps.size)
+    (hShift : ∀ j (hj : j < subSteps.size),
+      (shifted[j]'(by omega)).op = subSteps[j].op ∧
+      (shifted[j]'(by omega)).outTy = subSteps[j].outTy ∧
+      (shifted[j]'(by omega)).inputRefs = subSteps[j].inputRefs.map (fun r => if r == 0 then inRef else base + r))
+    (hSubEval : evalGraphOutputs sem (mkWave5CoreGraph target inTy subSteps) (Env.set Env.empty 0 x) = some [y]) :
+    ∃ env1,
+      evalNodes sem env0 (List.ofFn (n := shifted.size) fun j =>
+        { name := shifted[j.val].nodeName "op", op := shifted[j.val].op,
+          inputs := shifted[j.val].inputRefs, outputs := #[(base + j.val + 1, shifted[j.val].outTy)] }) = some env1 ∧
+      env1 (if subSteps.isEmpty then inRef else base + subSteps.size) = some y := by
+  let gSub := mkWave5CoreGraph target inTy subSteps
+  let envSub0 : Env UInt16 := Env.set Env.empty 0 x
+  have hInM : inputShapesMatch envSub0 gSub.inputs.toList = true := by
+    simp [gSub, mkWave5CoreGraph, inputShapesMatch, envSub0, Env.set, hxSh]
+  change evalGraphOutputs sem gSub envSub0 = some [y] at hSubEval
+  unfold evalGraphOutputs evalGraph at hSubEval
+  simp only [hInM, ↓reduceIte] at hSubEval
+  cases hSubN : evalNodes sem envSub0 gSub.nodes.toList with
+  | none => simp [hSubN] at hSubEval
+  | some envSubF =>
+    simp only [hSubN] at hSubEval
+    have hLookOut : envSubF subSteps.size = some y := by
+      simp only [gSub, mkWave5CoreGraph, lookupAll] at hSubEval
+      cases hval : envSubF subSteps.size with
+      | none => simp [hval] at hSubEval
+      | some v => simp [hval] at hSubEval; exact congrArg some hSubEval
+    let bigNodes : List (IRNode CoreOp) := List.ofFn (n := shifted.size) fun j =>
+      { name := shifted[j.val].nodeName "op", op := shifted[j.val].op,
+        inputs := shifted[j.val].inputRefs, outputs := #[(base + j.val + 1, shifted[j.val].outTy)] }
+    have hInd : ∀ (m : Nat) (hm : m ≤ subSteps.size),
+        ∃ envSubM envBigM,
+          evalNodes sem envSub0 (gSub.nodes.toList.take m) = some envSubM ∧
+          evalNodes sem env0 (bigNodes.take m) = some envBigM ∧
+          ∀ r, r < 1 + m → envBigM (if r == 0 then inRef else base + r) = envSubM r := by
+      intro m hm
+      induction m with
+      | zero =>
+        refine ⟨envSub0, env0, rfl, rfl, fun r hr => ?_⟩
+        have hr0 : r = 0 := by omega
+        subst hr0
+        simp [envSub0, Env.set, hEnv0]
+      | succ m ihm =>
+        obtain ⟨envSubM, envBigM, hESM, hEBM, hInv⟩ := ihm (Nat.le_of_lt hm)
+        have hSubLen : gSub.nodes.toList.length = subSteps.size := by simp [gSub, mkWave5CoreGraph]
+        have hBigLen : bigNodes.length = subSteps.size := by simp [bigNodes, hShSz]
+        rw [List.take_succ_eq_append_getElem (by omega), evalNodes_append, hESM]
+        rw [List.take_succ_eq_append_getElem (by omega), evalNodes_append, hEBM]
+        -- Extract that evaluating node m in gSub must succeed (since full evalNodes succeeded)
+        have hDrop : gSub.nodes.toList = gSub.nodes.toList.take (m + 1) ++ gSub.nodes.toList.drop (m + 1) :=
+          (List.take_append_drop (m + 1) gSub.nodes.toList).symm
+        rw [hDrop, evalNodes_append, List.take_succ_eq_append_getElem (by omega), evalNodes_append, hESM] at hSubN
+        dsimp only at hSubN ⊢
+        let ndSub := gSub.nodes.toList[m]'(by omega)
+        let ndBig := bigNodes[m]'(by omega)
+        have hLookEq : lookupAll envBigM ndBig.inputs.toList = lookupAll envSubM ndSub.inputs.toList := by
+          have hSubInps : ndSub.inputs = subSteps[m].inputRefs := by simp [ndSub, gSub, mkWave5CoreGraph]
+          have hBigInps : ndBig.inputs = subSteps[m].inputRefs.map (fun r => if r == 0 then inRef else base + r) := by
+            have h1 := (hShift m hm).2.2
+            simpa [ndBig, bigNodes] using h1
+          rw [hSubInps, hBigInps, Array.toList_map]
+          have hScM : ∀ r ∈ subSteps[m].inputRefs.toList, r < 1 + m := hScoped m hm
+          clear hSubInps hBigInps hSubN hESM hEBM
+          generalize subSteps[m].inputRefs.toList = rs0 at hScM ⊢
+          induction rs0 with
+          | nil => rfl
+          | cons r rs ihr =>
+            simp only [List.map_cons, lookupAll]
+            rw [hInv r (hScM r (List.mem_cons_self ..))]
+            rw [ihr (fun r' hr' => hScM r' (List.mem_cons_of_mem _ hr'))]
+        have hOpEq : ndBig.op = ndSub.op := by
+          simpa [ndBig, bigNodes, ndSub, gSub, mkWave5CoreGraph] using (hShift m hm).1
+        have hTyEq : (shifted[m]'(by omega)).outTy = subSteps[m].outTy := (hShift m hm).2.1
+        cases hEvSub : evalNode sem envSubM ndSub with
+        | none =>
+          simp only [evalNodes] at hSubN
+          have hEvSub' : evalNode sem envSubM (gSub.nodes.toList[m]'(by omega)) = none := hEvSub
+          rw [hEvSub'] at hSubN
+          cases hSubN
+        | some envSubNext =>
+          -- Unpack evalNode to bind the same output value in envBigM
+          unfold evalNode at hEvSub
+          have hNdSubOut : ndSub.outputs = #[(m + 1, subSteps[m].outTy)] := by simp [ndSub, gSub, mkWave5CoreGraph]
+          have hNdBigOut : ndBig.outputs = #[(base + m + 1, subSteps[m].outTy)] := by
+            simp [ndBig, bigNodes, hTyEq]
+          cases hLk : lookupAll envSubM ndSub.inputs.toList with
+          | none => simp [hLk] at hEvSub
+          | some inVals =>
+            simp only [hLk, hNdSubOut, List.map_cons, List.map_nil] at hEvSub
+            cases hEvOp : sem.evalOp ndSub.op inVals [subSteps[m].outTy] with
+            | none => simp [hEvOp] at hEvSub
+            | some outVals =>
+              simp only [hEvOp] at hEvSub
+              by_cases hShM : shapesMatch [(m + 1, subSteps[m].outTy)] outVals = true
+              · simp only [hShM, ↓reduceIte, Option.some.injEq] at hEvSub
+                cases outVals with
+                | nil => simp [shapesMatch] at hShM
+                | cons ov rest =>
+                  cases rest with
+                  | cons _ _ => simp [shapesMatch] at hShM
+                  | nil =>
+                    have hOvSh : ov.shape = subSteps[m].outTy.shape.toList := by
+                      simpa [shapesMatch] using hShM
+                    have hSubNextEq : envSubNext = Env.set envSubM (m + 1) ov := by
+                      simpa [bindOutputs] using hEvSub.symm
+                    have hSubStep : evalNodes sem envSubM [ndSub] = some (Env.set envSubM (m + 1) ov) :=
+                      evalNodes_cons_step hNdSubOut hLk hEvOp hOvSh
+                    have hBigStep : evalNodes sem envBigM [ndBig] = some (Env.set envBigM (base + m + 1) ov) :=
+                      evalNodes_cons_step hNdBigOut (hLookEq.trans hLk) (hOpEq ▸ hEvOp) hOvSh
+                    refine ⟨Env.set envSubM (m + 1) ov, Env.set envBigM (base + m + 1) ov, hSubStep, hBigStep, fun r hr => ?_⟩
+                    by_cases hrEq : r = m + 1
+                    · subst hrEq; simp [Env.set, Nat.add_assoc]
+                    · have hrLt : r < 1 + m := by omega
+                      by_cases hr0 : r = 0
+                      · subst hr0
+                        have hneB : (inRef == base + m + 1) = false := beq_false_of_ne (by omega)
+                        have hneS : (0 == m + 1) = false := beq_false_of_ne (by omega)
+                        simpa [Env.set, hneB, hneS] using hInv 0 (by omega)
+                      · have hne0 : (r == 0) = false := beq_false_of_ne hr0
+                        have hneB : (base + r == base + m + 1) = false := beq_false_of_ne (by omega)
+                        have hneS : (r == m + 1) = false := beq_false_of_ne hrEq
+                        simpa [Env.set, hne0, hneB, hneS] using hInv r hrLt
+              · simp [hShM] at hEvSub
+    obtain ⟨envSubM, envBigM, hESM, hEBM, hInv⟩ := hInd subSteps.size (Nat.le_refl _)
+    have hTakeSub : gSub.nodes.toList.take subSteps.size = gSub.nodes.toList :=
+      List.take_of_length_le (by simp [gSub, mkWave5CoreGraph])
+    have hTakeBig : bigNodes.take subSteps.size = bigNodes :=
+      List.take_of_length_le (by simp [bigNodes, hShSz])
+    rw [hTakeSub] at hESM
+    rw [hTakeBig] at hEBM
+    have hSubEq : envSubM = envSubF := Option.some.inj (hESM.symm.trans hSubN)
+    subst hSubEq
+    refine ⟨envBigM, hEBM, ?_⟩
+    by_cases hemp : subSteps.isEmpty = true
+    · have hsz0 : subSteps.size = 0 := by simpa [Array.isEmpty] using hemp
+      simp only [hemp, ↓reduceIte]
+      have h0 := hInv 0 (by omega)
+      simpa [hsz0] using h0.trans (hsz0 ▸ hLookOut)
+    · have hszPos : subSteps.size > 0 := by
+        have : subSteps.size ≠ 0 := by simpa [Array.isEmpty] using hemp
+        omega
+      have hne0 : (subSteps.size == 0) = false := beq_false_of_ne (by omega)
+      simp only [hemp, Bool.false_eq_true, ↓reduceIte]
+      have hEnd := hInv subSteps.size (by omega)
+      simpa [hne0] using hEnd.trans hLookOut
+
+private theorem appendAxis2PadSteps_eq_append_shifted
+    (inRef : Nat) (dtype : DType) (c d w pBefore pAfter : Nat)
+    (mode : PadMode) (constValBits : UInt16) (tag : String) (steps0 : Array TypedCoreStep) :
+    let res := appendAxis2PadSteps inRef dtype c d w pBefore pAfter mode constValBits tag steps0
+    let sub := lowerAxis2PadSteps dtype c d w pBefore pAfter mode constValBits
+    ∃ (shifted : Array TypedCoreStep) (hShSz : shifted.size = sub.size),
+      res.2 = steps0 ++ shifted ∧
+      res.1 = (if sub.isEmpty then inRef else steps0.size + sub.size) ∧
+      ∀ j (hj : j < sub.size),
+        (shifted[j]'(by omega)).op = sub[j].op ∧
+        (shifted[j]'(by omega)).outTy = sub[j].outTy ∧
+        (shifted[j]'(by omega)).inputRefs = sub[j].inputRefs.map (fun r => if r == 0 then inRef else steps0.size + r) := by
+  dsimp only
+  unfold lowerAxis2PadSteps appendAxis2PadSteps
+  by_cases hzero : (pBefore == 0 && pAfter == 0) = true
+  · simp only [hzero, ↓reduceIte]
+    exact ⟨#[], rfl, by simp, by simp, fun j hj => by simp at hj⟩
+  · simp only [hzero, Bool.false_eq_true, ↓reduceIte]
+    have hMapRep : ∀ (n v : Nat) (f : Nat → Nat),
+        (Array.replicate n v).map f = Array.replicate n (f v) := by
+      intro n v f
+      apply Array.ext (by simp)
+      intro i hi1 _; simp
+    cases mode with
+    | constant =>
+      by_cases hd1 : d > 1
+      · simp only [hd1, ↓reduceIte, Array.size_push, List.size_toArray, List.length_nil, Nat.zero_add]
+        let s0 : TypedCoreStep := { suffix := joinSuffix tag "r0", op := .slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+        let s1 : TypedCoreStep := { suffix := joinSuffix tag "cfill", op := .elemUnary (.linearAct f16PosZero constValBits), inputRefs := #[steps0.size + 1], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+        let s2 : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := Array.replicate pBefore (steps0.size + 2) ++ #[inRef] ++ Array.replicate pAfter (steps0.size + 2), outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+        refine ⟨#[s0, s1, s2], by simp, ?_, by simp, fun j hj => ?_⟩
+        · apply Array.toList_inj.mp; simp [s0, s1, s2]
+        · rcases j with _ | (_ | (_ | j))
+          · exact ⟨rfl, rfl, by simp [s0]⟩
+          · exact ⟨rfl, rfl, by simp [s1]⟩
+          · exact ⟨rfl, rfl, by simp [s2, Array.map_append, hMapRep]⟩
+          · simp at hj; omega
+      · simp only [hd1, ↓reduceIte, Array.size_push, List.size_toArray, List.length_nil, Nat.zero_add]
+        let s0 : TypedCoreStep := { suffix := joinSuffix tag "cfill", op := .elemUnary (.linearAct f16PosZero constValBits), inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+        let s1 : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := Array.replicate pBefore (steps0.size + 1) ++ #[inRef] ++ Array.replicate pAfter (steps0.size + 1), outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+        refine ⟨#[s0, s1], by simp, ?_, by simp, fun j hj => ?_⟩
+        · apply Array.toList_inj.mp; simp [s0, s1]
+        · rcases j with _ | (_ | j)
+          · exact ⟨rfl, rfl, by simp [s0]⟩
+          · exact ⟨rfl, rfl, by simp [s1, Array.map_append, hMapRep]⟩
+          · simp at hj; omega
+    | edge =>
+      by_cases hd1 : d > 1
+      · by_cases hpB : pBefore > 0
+        · by_cases hpA : pAfter > 0
+          · simp only [hd1, hpB, hpA, ↓reduceIte, Array.size_push, List.size_toArray, List.length_nil, Nat.zero_add]
+            let s0 : TypedCoreStep := { suffix := joinSuffix tag "top", op := .slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+            let s1 : TypedCoreStep := { suffix := joinSuffix tag "bot", op := .slice #[0, 0, d - 1, 0] #[1, c, d, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+            let s2 : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := Array.replicate pBefore (steps0.size + 1) ++ #[inRef] ++ Array.replicate pAfter (steps0.size + 2), outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+            refine ⟨#[s0, s1, s2], by simp, ?_, by simp, fun j hj => ?_⟩
+            · apply Array.toList_inj.mp; simp [s0, s1, s2]
+            · rcases j with _ | (_ | (_ | j))
+              · exact ⟨rfl, rfl, by simp [s0]⟩
+              · exact ⟨rfl, rfl, by simp [s1]⟩
+              · exact ⟨rfl, rfl, by simp [s2, Array.map_append, hMapRep]⟩
+              · simp at hj; omega
+          · simp only [hd1, hpB, hpA, ↓reduceIte, Array.size_push, List.size_toArray, List.length_nil, Nat.zero_add]
+            let s0 : TypedCoreStep := { suffix := joinSuffix tag "top", op := .slice #[0, 0, 0, 0] #[1, c, 1, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+            let s1 : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := Array.replicate pBefore (steps0.size + 1) ++ #[inRef] ++ #[], outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+            refine ⟨#[s0, s1], by simp, ?_, by simp, fun j hj => ?_⟩
+            · apply Array.toList_inj.mp; simp [s0, s1]
+            · rcases j with _ | (_ | j)
+              · exact ⟨rfl, rfl, by simp [s0]⟩
+              · exact ⟨rfl, rfl, by simp [s1, hMapRep]⟩
+              · simp at hj; omega
+        · by_cases hpA : pAfter > 0
+          · simp only [hd1, hpB, hpA, ↓reduceIte, Array.size_push, List.size_toArray, List.length_nil, Nat.zero_add]
+            let s0 : TypedCoreStep := { suffix := joinSuffix tag "bot", op := .slice #[0, 0, d - 1, 0] #[1, c, d, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+            let s1 : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := #[] ++ #[inRef] ++ Array.replicate pAfter (steps0.size + 1), outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+            refine ⟨#[s0, s1], by simp, ?_, by simp, fun j hj => ?_⟩
+            · apply Array.toList_inj.mp; simp [s0, s1]
+            · rcases j with _ | (_ | j)
+              · exact ⟨rfl, rfl, by simp [s0]⟩
+              · exact ⟨rfl, rfl, by simp [s1, Array.map_append, hMapRep]⟩
+              · simp at hj; omega
+          · exfalso
+            have hpB0 : pBefore = 0 := by omega
+            have hpA0 : pAfter = 0 := by omega
+            simp [hpB0, hpA0] at hzero
+      · simp only [hd1, ↓reduceIte]
+        have hPreEq : ∀ (r : Nat) (s0 : Array TypedCoreStep),
+            (if pBefore > 0 then (s0, Array.replicate pBefore r) else (s0, #[])) = (s0, Array.replicate pBefore r) := by
+          intro r s0
+          by_cases hpB : pBefore > 0
+          · simp [hpB]
+          · have hpB0 : pBefore = 0 := by omega
+            subst hpB0; simp
+        have hPostEq : ∀ (r : Nat) (s0 : Array TypedCoreStep),
+            (if pAfter > 0 then (s0, Array.replicate pAfter r) else (s0, #[])) = (s0, Array.replicate pAfter r) := by
+          intro r s0
+          by_cases hpA : pAfter > 0
+          · simp [hpA]
+          · have hpA0 : pAfter = 0 := by omega
+            subst hpA0; simp
+        simp only [hPreEq, hPostEq]
+        let s0 : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := Array.replicate pBefore inRef ++ #[inRef] ++ Array.replicate pAfter inRef, outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+        refine ⟨#[s0], by simp, ?_, by simp, fun j hj => ?_⟩
+        · apply Array.toList_inj.mp; simp [s0]
+        · rcases j with _ | j
+          · exact ⟨rfl, rfl, by simp [s0, Array.map_append, hMapRep]⟩
+          · simp at hj
+    | reflect =>
+      dsimp only
+      let bSteps : Array TypedCoreStep := Array.ofFn (n := pBefore) fun i =>
+        { suffix := joinSuffix tag s!"rfb_{i.val}", op := .slice #[0, 0, pBefore - i.val, 0] #[1, c, pBefore - i.val + 1, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+      let aSteps : Array TypedCoreStep := Array.ofFn (n := pAfter) fun i =>
+        { suffix := joinSuffix tag s!"rfa_{i.val}", op := .slice #[0, 0, d - 2 - i.val, 0] #[1, c, d - 2 - i.val + 1, w] #[1, 1, 1, 1], inputRefs := #[inRef], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+      let bRefs : Array Nat := Array.ofFn (n := pBefore) fun i => steps0.size + i.val + 1
+      let aRefs : Array Nat := Array.ofFn (n := pAfter) fun i => steps0.size + pBefore + i.val + 1
+      let catStep : TypedCoreStep := { suffix := tag, op := .concat 2, inputRefs := bRefs ++ #[inRef] ++ aRefs, outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+      let bSteps0 : Array TypedCoreStep := Array.ofFn (n := pBefore) fun i =>
+        { suffix := joinSuffix "" s!"rfb_{i.val}", op := .slice #[0, 0, pBefore - i.val, 0] #[1, c, pBefore - i.val + 1, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+      let aSteps0 : Array TypedCoreStep := Array.ofFn (n := pAfter) fun i =>
+        { suffix := joinSuffix "" s!"rfa_{i.val}", op := .slice #[0, 0, d - 2 - i.val, 0] #[1, c, d - 2 - i.val + 1, w] #[1, 1, 1, 1], inputRefs := #[0], outTy := { shape := #[1, c, 1, w], dtype := dtype } }
+      let bRefs0 : Array Nat := Array.ofFn (n := pBefore) fun i => (#[] : Array TypedCoreStep).size + i.val + 1
+      let aRefs0 : Array Nat := Array.ofFn (n := pAfter) fun i => (#[] : Array TypedCoreStep).size + pBefore + i.val + 1
+      let catStep0 : TypedCoreStep := { suffix := "", op := .concat 2, inputRefs := bRefs0 ++ #[0] ++ aRefs0, outTy := { shape := #[1, c, pBefore + d + pAfter, w], dtype := dtype } }
+      let shifted := (bSteps ++ aSteps).push catStep
+      let subRefl := (#[] ++ bSteps0 ++ aSteps0).push catStep0
+      have hShEq : (steps0 ++ bSteps ++ aSteps).push catStep = steps0 ++ shifted := by
+        apply Array.toList_inj.mp; simp [shifted]
+      have hShSz : shifted.size = pBefore + pAfter + 1 := by simp [shifted, bSteps, aSteps]; omega
+      have hSubSz : subRefl.size = pBefore + pAfter + 1 := by simp [subRefl, bSteps0, aSteps0]; omega
+      have hMapB : bRefs0.map (fun r => if r == 0 then inRef else steps0.size + r) = bRefs := by
+        apply Array.ext (by simp [bRefs0, bRefs])
+        intro i hi1 _
+        simp only [bRefs0, bRefs, Array.getElem_map, Array.getElem_ofFn, Array.size_empty, Nat.zero_add]
+        have hne : (i + 1 == 0) = false := beq_false_of_ne (by omega)
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]; omega
+      have hMapA : aRefs0.map (fun r => if r == 0 then inRef else steps0.size + r) = aRefs := by
+        apply Array.ext (by simp [aRefs0, aRefs])
+        intro i hi1 _
+        simp only [aRefs0, aRefs, Array.getElem_map, Array.getElem_ofFn, Array.size_empty, Nat.zero_add]
+        have hne : (pBefore + i + 1 == 0) = false := beq_false_of_ne (by omega)
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]; omega
+      have hneEmp : subRefl.isEmpty = false := by simp [Array.isEmpty, hSubSz]
+      change ∃ (sh : Array TypedCoreStep) (hSz : sh.size = subRefl.size),
+        ((steps0 ++ bSteps ++ aSteps).push catStep) = steps0 ++ sh ∧
+        ((steps0 ++ bSteps ++ aSteps).push catStep).size = (if subRefl.isEmpty then inRef else steps0.size + subRefl.size) ∧
+        ∀ j (hj : j < subRefl.size),
+          (sh[j]'(by omega)).op = subRefl[j].op ∧
+          (sh[j]'(by omega)).outTy = subRefl[j].outTy ∧
+          (sh[j]'(by omega)).inputRefs = subRefl[j].inputRefs.map (fun r => if r == 0 then inRef else steps0.size + r)
+      refine ⟨shifted, by omega, hShEq, ?_, fun j hj => ?_⟩
+      · rw [hShEq, Array.size_append, hneEmp]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+      · have hjLt : j < pBefore + pAfter + 1 := by omega
+        by_cases h1 : j < pBefore
+        · have hG1 : shifted[j]'(by omega) = bSteps[j]'(by simp [bSteps]; exact h1) := by
+            simp only [shifted]
+            rw [Array.getElem_push_lt (by simp [bSteps, aSteps]; omega),
+                Array.getElem_append_left (by simp [bSteps]; exact h1)]
+          have hG2 : subRefl[j]'hj = bSteps0[j]'(by simp [bSteps0]; exact h1) := by
+            simp only [subRefl]
+            rw [Array.getElem_push_lt (by simp [bSteps0, aSteps0]; omega),
+                Array.getElem_append_left (by simp [bSteps0]; exact h1),
+                Array.getElem_append_right (by simp)]
+            simp
+          rw [hG1, hG2]; simp [bSteps, bSteps0]
+        · by_cases h2 : j < pBefore + pAfter
+          · have hG1 : shifted[j]'(by omega) = aSteps[j - pBefore]'(by simp [aSteps]; omega) := by
+              simp only [shifted]
+              rw [Array.getElem_push_lt (by simp [bSteps, aSteps]; omega),
+                  Array.getElem_append_right (by simp [bSteps]; omega)]
+              simp [bSteps]
+            have hG2 : subRefl[j]'hj = aSteps0[j - pBefore]'(by simp [aSteps0]; omega) := by
+              simp only [subRefl]
+              rw [Array.getElem_push_lt (by simp [bSteps0, aSteps0]; omega),
+                  Array.getElem_append_right (by simp [bSteps0]; omega)]
+              simp [bSteps0]
+            rw [hG1, hG2]; simp [aSteps, aSteps0]
+          · have hjEq : j = pBefore + pAfter := by omega
+            have hG1 : shifted[j]'(by omega) = catStep := by
+              have hszBA : (bSteps ++ aSteps).size = j := by simp [bSteps, aSteps]; omega
+              have h1 : ((bSteps ++ aSteps).push catStep)[(bSteps ++ aSteps).size]'(by simp) = catStep :=
+                Array.getElem_push_eq
+              simpa [shifted, hszBA] using h1
+            have hG2 : subRefl[j]'hj = catStep0 := by
+              have hszBA : bSteps0.size + aSteps0.size = j := by simp [bSteps0, aSteps0]; omega
+              have h1 : subRefl[(#[] ++ bSteps0 ++ aSteps0).size]'(by simp [subRefl]) = catStep0 :=
+                Array.getElem_push_eq
+              simpa [hszBA] using h1
+            rw [hG1, hG2]
+            refine ⟨rfl, rfl, ?_⟩
+            simp only [catStep, catStep0, Array.map_append]
+            have hMap0 : Array.map (fun r => if (r == 0) = true then inRef else steps0.size + r) #[0] = #[inRef] := by simp
+            rw [hMapB, hMapA, hMap0]
+
+private theorem lowerSpatialPadSteps_hOnly_eq (dtype : DType) (plan : PadPlan) (needsGuard : Bool)
+    (hEl : plan.isElided = (plan.pT == 0 && plan.pB == 0 && plan.pL == 0 && plan.pR == 0))
+    (hpL : plan.pL = 0) (hpR : plan.pR = 0) :
+    lowerSpatialPadSteps dtype plan needsGuard =
+      lowerAxis2PadSteps dtype plan.c plan.h plan.w plan.pT plan.pB plan.mode plan.constValBits := by
+  unfold lowerSpatialPadSteps
+  by_cases hel : plan.isElided = true
+  · simp only [hel, ↓reduceIte]
+    rw [hEl] at hel
+    have hpT : plan.pT = 0 := by
+      simp only [Bool.and_eq_true, beq_iff_eq] at hel; exact hel.1.1.1
+    have hpB : plan.pB = 0 := by
+      simp only [Bool.and_eq_true, beq_iff_eq] at hel; exact hel.1.1.2
+    unfold lowerAxis2PadSteps appendAxis2PadSteps
+    simp [hpT, hpB]
+  · simp only [hel, Bool.false_eq_true, ↓reduceIte]
+    unfold appendSpatialPadSteps lowerAxis2PadSteps
+    simp [Id.run, hpL, hpR, pure, Pure.pure]
+
+private theorem padAxis2_eq_padSpatial2D_wZero {c h w pT pB : Nat} {mode : PadMode} {constValBits : UInt16}
+    (_hc : c > 0) (hh : h > 0) (_hw : w > 0)
+    (x : TensorVal UInt16) (hxSh : x.shape = [1, c, h, w])
+    {ch row col : Nat} (hch : ch < c) (_hrow : row < pT + h + pB) (hcol : col < w) :
+    padAxis2SpecElem x h pT mode constValBits ch row col =
+      padSpatial2DSpecElem x h w pT 0 mode constValBits ch row col := by
+  unfold padAxis2SpecElem padSpatial2DSpecElem
+  cases mode with
+  | constant =>
+    have hvc0 : ValidCoords x.shape [0, ch, 0, col] := hxSh ▸ validCoords_4D hch hh hcol
+    have hx0 := tensorAtCoords_of_valid x [0, ch, 0, col] hvc0
+    by_cases h1 : row < pT
+    · have hnot : ¬ (pT ≤ row ∧ row < pT + h ∧ 0 ≤ col ∧ col < 0 + w) := by omega
+      simp only [h1, ↓reduceIte, hnot, hx0, Option.map_some]
+      exact congrArg some (evalDagUnaryOp_linearAct_zero_indep _ f16PosZero constValBits)
+    · by_cases h2 : row < pT + h
+      · have hcond : pT ≤ row ∧ row < pT + h ∧ 0 ≤ col ∧ col < 0 + w := by omega
+        simp only [h1, h2, hcond, ↓reduceIte, Nat.sub_zero, and_self]
+      · simp only [h1, h2, ↓reduceIte, hx0, Option.map_some, and_false, false_and]
+        exact congrArg some (evalDagUnaryOp_linearAct_zero_indep _ f16PosZero constValBits)
+  | edge =>
+    have hcol0 : ¬ (col < 0) := by omega
+    by_cases h1 : row < pT
+    · simp [h1, hcol0, hcol]
+    · by_cases h2 : row < pT + h
+      · simp [h1, h2, hcol0, hcol]
+      · simp [h1, h2, hcol0, hcol]
+  | reflect =>
+    have hcol0 : ¬ (col < 0) := by omega
+    by_cases h1 : row < pT
+    · simp [h1, hcol0, hcol]
+    · by_cases h2 : row < pT + h
+      · simp [h1, h2, hcol0, hcol]
+      · simp [h1, h2, hcol0, hcol]
+
+private theorem lowerSpatialPadSteps_untiled_sound (plan : PadPlan)
+    (hc : plan.c > 0) (hh : plan.h > 0) (hw : plan.w > 0)
+    (hOutSh : plan.outShape = #[1, plan.c, plan.h + plan.pT + plan.pB, plan.w + plan.pL + plan.pR])
+    (hEl : plan.isElided = (plan.pT == 0 && plan.pB == 0 && plan.pL == 0 && plan.pR == 0))
+    (hrefl : plan.mode = .reflect → plan.pT < plan.h ∧ plan.pB < plan.h ∧ plan.pL < plan.w ∧ plan.pR < plan.w)
+    (hH1 : plan.pT + plan.h + plan.pB ≤ 128)
+    (hW1 : plan.pL + plan.w + plan.pR ≤ 128) :
+    let steps := lowerSpatialPadSteps .fp16 plan false
+    Wave5StepsScoped steps ∧
+    ∀ (target : Target) (x : TensorVal UInt16) (env : Env UInt16),
+      x.shape = [1, plan.c, plan.h, plan.w] → env 0 = some x →
+      ∃ y, evalCoreFp16Outputs (mkWave5CoreGraph target { shape := #[1, plan.c, plan.h, plan.w], dtype := .fp16 } steps) env = some [y] ∧
+        y.shape = plan.outShape.toList ∧
+        ∀ ch row col, ch < plan.c → row < plan.pT + plan.h + plan.pB → col < plan.pL + plan.w + plan.pR →
+          tensorAtCoords? y [0, ch, row, col] =
+            padSpatial2DSpecElem x plan.h plan.w plan.pT plan.pL plan.mode plan.constValBits ch row col := by
+  dsimp only
+  have hOutEq : [1, plan.c, plan.pT + plan.h + plan.pB, plan.pL + plan.w + plan.pR] = plan.outShape.toList := by
+    rw [hOutSh]; simp only [List.cons.injEq, true_and, and_true]; exact ⟨by omega, by omega⟩
+  by_cases hwZero : plan.pL = 0 ∧ plan.pR = 0
+  · rw [lowerSpatialPadSteps_hOnly_eq .fp16 plan false hEl hwZero.1 hwZero.2]
+    have h1D := lowerAxis2PadSteps_sound plan.c plan.h plan.w plan.pT plan.pB plan.mode plan.constValBits
+      hc hh hw (fun hr => let h := hrefl hr; ⟨h.1, h.2.1⟩)
+    refine ⟨h1D.1, fun target x env hxSh hEnv0 => ?_⟩
+    obtain ⟨y, hyEv, hySh, hyAt⟩ := h1D.2 target x env hxSh hEnv0
+    refine ⟨y, hyEv, by rw [← hOutEq, hwZero.1, hwZero.2]; simpa using hySh, fun ch row col hch hrow hcol => ?_⟩
+    have hcolW : col < plan.w := by omega
+    rw [hyAt ch row col hch hrow hcolW, hwZero.1]
+    exact padAxis2_eq_padSpatial2D_wZero (pB := plan.pB) hc hh hw x hxSh hch hrow hcolW
+  · have hnotLR : (plan.pL == 0 && plan.pR == 0) = false := by
+      cases hL : (plan.pL == 0) <;> cases hR : (plan.pR == 0) <;> simp_all
+    have hnotEl : plan.isElided = false := by
+      rw [hEl]; simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne]
+      by_cases hL : plan.pL = 0
+      · right; omega
+      · left; right; exact hL
+    let c := plan.c; let h := plan.h; let w := plan.w
+    let pT := plan.pT; let pL := plan.pL; let pB := plan.pB; let pR := plan.pR
+    let mode := plan.mode; let cBits := plan.constValBits
+    let h1 := pT + h + pB
+    let w1 := pL + w + pR
+    have hh1Pos : h1 > 0 := by omega
+    have hw1Pos : w1 > 0 := by omega
+    have hFast : (decide (h1 > 0) && decide (h1 ≤ 128) && decide (w1 ≤ 128)) = true := by
+      simp [h1, w1, hh1Pos, hH1, hW1, pT, h, pB, pL, w, pR]
+    let resH := appendAxis2PadSteps 0 .fp16 c h w pT pB mode cBits (joinSuffix "" "h") #[]
+    let hRef := resH.1
+    let steps1 := resH.2
+    let tr1Step : TypedCoreStep := {
+      suffix := joinSuffix (joinSuffix "" "w") "tr1"
+      op := .transpose #[0, 1, 3, 2]
+      inputRefs := #[hRef]
+      outTy := { shape := #[1, c, w, h1], dtype := .fp16 }
+    }
+    let stepsTr1 := steps1.push tr1Step
+    let trInRef := stepsTr1.size
+    let resW := appendAxis2PadSteps trInRef .fp16 c w h1 pL pR mode cBits (joinSuffix (joinSuffix "" "w") "pad") stepsTr1
+    let padTrRef := resW.1
+    let steps2 := resW.2
+    let tr2Step : TypedCoreStep := {
+      suffix := ""
+      op := .transpose #[0, 1, 3, 2]
+      inputRefs := #[padTrRef]
+      outTy := { shape := #[1, c, h1, w1], dtype := .fp16 }
+    }
+    let stepsFinal := steps2.push tr2Step
+    have hStepsEq : lowerSpatialPadSteps .fp16 plan false = stepsFinal := by
+      unfold lowerSpatialPadSteps
+      simp only [hnotEl, Bool.false_eq_true, ↓reduceIte]
+      unfold appendSpatialPadSteps
+      simp only [Id.run, hnotLR, Bool.false_eq_true, ↓reduceIte]
+      have hFast' : (decide (plan.pT + plan.h + plan.pB > 0) && decide (plan.pT + plan.h + plan.pB ≤ 128) && decide (plan.pL + plan.w + plan.pR ≤ 128)) = true := hFast
+      simp only [hFast', ↓reduceIte, Bool.not_false, pure, Pure.pure]
+      rfl
+    rw [hStepsEq]
+    -- Stage 1: H-pad via lowerAxis2PadSteps_sound_sem + appendAxis2PadSteps_eq_append_shifted
+    have hSubH := lowerAxis2PadSteps_sound_sem c h w pT pB mode cBits hc hh hw (fun hr => let r := hrefl hr; ⟨r.1, r.2.1⟩)
+    obtain ⟨shiftedH, hShHSz, hSt1Eq, hHRefEq, hShiftH⟩ :=
+      appendAxis2PadSteps_eq_append_shifted 0 .fp16 c h w pT pB mode cBits (joinSuffix "" "h") #[]
+    have hSt1Sh : steps1 = shiftedH := by simpa [steps1, resH] using hSt1Eq
+    have hSc1 : Wave5StepsScoped steps1 := by
+      have h0 : Wave5StepsScoped (#[] ++ shiftedH) :=
+        wave5StepsScoped_append_shifted (fun _ hk => by cases hk) hSubH.1 (Nat.zero_le _) hShHSz (fun j hj => (hShiftH j hj).2.2)
+      simpa [hSt1Sh] using h0
+    have hHRefLe : hRef ≤ steps1.size := by
+      have : hRef = if (lowerAxis2PadSteps .fp16 c h w pT pB mode cBits).isEmpty then 0 else 0 + (lowerAxis2PadSteps .fp16 c h w pT pB mode cBits).size := by
+        simpa [hRef, resH] using hHRefEq
+      rw [this, hSt1Sh, hShHSz]; split <;> omega
+    have hScTr1 : Wave5StepsScoped stepsTr1 := by
+      intro k hk r hr
+      by_cases hlt : k < steps1.size
+      · rw [Array.getElem_push_lt hlt] at hr; exact hSc1 k hlt r hr
+      · have hkEq : k = steps1.size := by simp [stepsTr1] at hk; omega
+        subst hkEq
+        have hget : stepsTr1[steps1.size]'(by simp [stepsTr1]) = tr1Step := Array.getElem_push_eq
+        rw [hget] at hr
+        simp only [tr1Step, List.mem_singleton] at hr
+        omega
+    -- Stage 3: W-pad via lowerAxis2PadSteps_sound_sem + appendAxis2PadSteps_eq_append_shifted
+    have hSubW := lowerAxis2PadSteps_sound_sem c w h1 pL pR mode cBits hc hw hh1Pos (fun hr => let r := hrefl hr; ⟨r.2.2.1, r.2.2.2⟩)
+    obtain ⟨shiftedW, hShWSz, hSt2Eq, hPadTrRefEq, hShiftW⟩ :=
+      appendAxis2PadSteps_eq_append_shifted trInRef .fp16 c w h1 pL pR mode cBits (joinSuffix (joinSuffix "" "w") "pad") stepsTr1
+    have hSt2 : steps2 = stepsTr1 ++ shiftedW := hSt2Eq
+    have hSc2 : Wave5StepsScoped steps2 := by
+      rw [hSt2]
+      exact wave5StepsScoped_append_shifted hScTr1 hSubW.1 (Nat.le_refl _) hShWSz (fun j hj => (hShiftW j hj).2.2)
+    have hPadTrRefLe : padTrRef ≤ steps2.size := by
+      have hsz2 : steps2.size = stepsTr1.size + shiftedW.size := by rw [hSt2, Array.size_append]
+      have hpad2 : padTrRef = if (lowerAxis2PadSteps .fp16 c w h1 pL pR mode cBits).isEmpty then trInRef else stepsTr1.size + (lowerAxis2PadSteps .fp16 c w h1 pL pR mode cBits).size :=
+        hPadTrRefEq
+      rw [hsz2, hpad2, hShWSz]; dsimp only [trInRef]; split <;> omega
+    have hScFinal : Wave5StepsScoped stepsFinal := by
+      intro k hk r hr
+      by_cases hlt : k < steps2.size
+      · rw [Array.getElem_push_lt hlt] at hr; exact hSc2 k hlt r hr
+      · have hkEq : k = steps2.size := by simp [stepsFinal] at hk; omega
+        subst hkEq
+        have hget : stepsFinal[steps2.size]'(by simp [stepsFinal]) = tr2Step := Array.getElem_push_eq
+        rw [hget] at hr
+        simp only [tr2Step, List.mem_singleton] at hr
+        omega
+    refine ⟨hScFinal, fun target x env hxSh hEnv0 => ?_⟩
+    -- Obtain semantic results of all 4 stages
+    obtain ⟨yH, hyHEv, hyHSh, hyHAt⟩ := hSubH.2 target x (Env.set Env.empty 0 x) hxSh (by simp [Env.set])
+    obtain ⟨yT1, hyT1Ev, hyT1Sh, hyT1At⟩ := evalTranspose_4D_0132 hc hh1Pos hw yH hyHSh
+    obtain ⟨yPadT, hyPadTEv, hyPadTSh, hyPadTAt⟩ := hSubW.2 target yT1 (Env.set Env.empty 0 yT1) hyT1Sh (by simp [Env.set])
+    obtain ⟨y, hyEv, hySh, hyAt⟩ := evalTranspose_4D_0132 hc hw1Pos hh1Pos yPadT hyPadTSh
+    -- Execute all 4 stages through evalNodes on mkWave5CoreGraph
+    obtain ⟨env1, hEv1, hEnv1H⟩ := evalNodes_shifted_steps hSubH.1 (Nat.zero_le 0) hEnv0 hxSh hShHSz hShiftH hyHEv
+    have hEnv1H' : env1 hRef = some yH := by simpa [hRef, resH, hHRefEq] using hEnv1H
+    let ndTr1 : IRNode CoreOp := {
+      name := tr1Step.nodeName "op", op := tr1Step.op,
+      inputs := tr1Step.inputRefs, outputs := #[(steps1.size + 1, tr1Step.outTy)]
+    }
+    have hTr1Op : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [yH] [{ shape := #[1, c, w, h1], dtype := .fp16 }] = some [yT1] := by
+      rw [coreFp16Sem_viewLawful.transpose_law _ _ _ _ rfl, hyT1Ev]; rfl
+    let env2 := Env.set env1 (steps1.size + 1) yT1
+    have hEvTr1 : evalNodes coreFp16Sem env1 [ndTr1] = some env2 :=
+      evalNodes_cons_step rfl (by simp [ndTr1, tr1Step, lookupAll, hEnv1H']) hTr1Op hyT1Sh
+    have hEnv2Tr1 : env2 trInRef = some yT1 := by
+      have : trInRef = steps1.size + 1 := by simp [trInRef, stepsTr1]
+      simp [env2, this, Env.set]
+    obtain ⟨env3, hEv3, hEnv3W⟩ := evalNodes_shifted_steps hSubW.1 (Nat.le_refl _) hEnv2Tr1 hyT1Sh hShWSz hShiftW hyPadTEv
+    have hEnv3W' : env3 padTrRef = some yPadT := by simpa [padTrRef, resW, hPadTrRefEq] using hEnv3W
+    let ndTr2 : IRNode CoreOp := {
+      name := tr2Step.nodeName "op", op := tr2Step.op,
+      inputs := tr2Step.inputRefs, outputs := #[(steps2.size + 1, tr2Step.outTy)]
+    }
+    have hTr2Op : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [yPadT] [{ shape := #[1, c, h1, w1], dtype := .fp16 }] = some [y] := by
+      rw [coreFp16Sem_viewLawful.transpose_law _ _ _ _ rfl, hyEv]; rfl
+    let env4 := Env.set env3 (steps2.size + 1) y
+    have hEvTr2 : evalNodes coreFp16Sem env3 [ndTr2] = some env4 :=
+      evalNodes_cons_step rfl (by simp [ndTr2, tr2Step, lookupAll, hEnv3W']) hTr2Op hySh
+    -- Show the node list of mkWave5CoreGraph splits into those exact 4 segments
+    let seg1 : List (IRNode CoreOp) := List.ofFn (n := shiftedH.size) fun j =>
+      { name := shiftedH[j.val].nodeName "op", op := shiftedH[j.val].op,
+        inputs := shiftedH[j.val].inputRefs, outputs := #[(0 + j.val + 1, shiftedH[j.val].outTy)] }
+    let seg3 : List (IRNode CoreOp) := List.ofFn (n := shiftedW.size) fun j =>
+      { name := shiftedW[j.val].nodeName "op", op := shiftedW[j.val].op,
+        inputs := shiftedW[j.val].inputRefs, outputs := #[(stepsTr1.size + j.val + 1, shiftedW[j.val].outTy)] }
+    have hNodesDecomp :
+        (mkWave5CoreGraph target { shape := #[1, c, h, w], dtype := .fp16 } stepsFinal).nodes.toList =
+        seg1 ++ [ndTr1] ++ seg3 ++ [ndTr2] := by
+      have hSzF : stepsFinal.size = shiftedH.size + 1 + shiftedW.size + 1 := by
+        simp only [stepsFinal, Array.size_push, hSt2, Array.size_append, stepsTr1, hSt1Sh]
+      refine List.ext_getElem (by simp [mkWave5CoreGraph, seg1, seg3, hSzF]; omega) fun i hi1 hi2 => ?_
+      have hiF : i < stepsFinal.size := by simpa [mkWave5CoreGraph] using hi1
+      simp only [mkWave5CoreGraph, Array.toList_ofFn, List.getElem_ofFn]
+      by_cases h1i : i < shiftedH.size
+      · have hStepI : stepsFinal[i]'hiF = shiftedH[i]'h1i := by
+          simp only [stepsFinal]
+          rw [Array.getElem_push_lt (by rw [hSt2, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega)]
+          have hStep2I : steps2[i]'(by rw [hSt2, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega) =
+              (stepsTr1 ++ shiftedW)[i]'(by simp [stepsTr1, hSt1Sh]; omega) := by simp only [hSt2]
+          rw [hStep2I, Array.getElem_append_left (by simp [stepsTr1, hSt1Sh]; omega)]
+          simp only [stepsTr1]
+          rw [Array.getElem_push_lt (by rw [hSt1Sh]; exact h1i)]
+          simp only [hSt1Sh]
+        have hRhs : (seg1 ++ [ndTr1] ++ seg3 ++ [ndTr2])[i]'hi2 = seg1[i]'(by simp [seg1]; exact h1i) := by
+          rw [List.getElem_append_left (by simp [seg1, seg3]; omega),
+              List.getElem_append_left (by simp [seg1]; omega),
+              List.getElem_append_left (by simp [seg1]; exact h1i)]
+        rw [hStepI, hRhs]; simp [seg1]
+      · by_cases h2i : i = shiftedH.size
+        · subst h2i
+          have hStepI : stepsFinal[shiftedH.size]'hiF = tr1Step := by
+            simp only [stepsFinal]
+            rw [Array.getElem_push_lt (by rw [hSt2, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega)]
+            have hStep2I : steps2[shiftedH.size]'(by rw [hSt2, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega) =
+                (stepsTr1 ++ shiftedW)[shiftedH.size]'(by simp [stepsTr1, hSt1Sh]; omega) := by simp only [hSt2]
+            rw [hStep2I, Array.getElem_append_left (by simp [stepsTr1, hSt1Sh])]
+            have : stepsTr1[steps1.size]'(by simp [stepsTr1]) = tr1Step := Array.getElem_push_eq
+            simpa [hSt1Sh] using this
+          have hRhs : (seg1 ++ [ndTr1] ++ seg3 ++ [ndTr2])[shiftedH.size]'hi2 = ndTr1 := by
+            rw [List.getElem_append_left (by simp [seg1, seg3]),
+                List.getElem_append_left (by simp [seg1]),
+                List.getElem_append_right (by simp [seg1])]
+            simp [seg1]
+          rw [hStepI, hRhs]; simp [ndTr1, hSt1Sh]
+        · by_cases h3i : i < shiftedH.size + 1 + shiftedW.size
+          · have hjW : i - (shiftedH.size + 1) < shiftedW.size := by omega
+            have hStepI : stepsFinal[i]'hiF = shiftedW[i - (shiftedH.size + 1)]'hjW := by
+              simp only [stepsFinal]
+              rw [Array.getElem_push_lt (by rw [hSt2, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega)]
+              have hStep2I : steps2[i]'(by rw [hSt2, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega) =
+                  (stepsTr1 ++ shiftedW)[i]'(by simp [stepsTr1, hSt1Sh]; omega) := by simp only [hSt2]
+              rw [hStep2I, Array.getElem_append_right (by simp [stepsTr1, hSt1Sh]; omega)]
+              simp [stepsTr1, hSt1Sh]
+            have hRhs : (seg1 ++ [ndTr1] ++ seg3 ++ [ndTr2])[i]'hi2 = seg3[i - (shiftedH.size + 1)]'(by simp [seg3]; exact hjW) := by
+              rw [List.getElem_append_left (by simp [seg1, seg3]; omega),
+                  List.getElem_append_right (by simp [seg1]; omega)]
+              simp [seg1]
+            rw [hStepI, hRhs]
+            simp only [seg3, List.getElem_ofFn]
+            have hIdEq : i + 1 = stepsTr1.size + (i - (shiftedH.size + 1)) + 1 := by
+              simp [stepsTr1, hSt1Sh]; omega
+            rw [hIdEq]
+          · have hiLast : i = shiftedH.size + 1 + shiftedW.size := by omega
+            have hStepI : stepsFinal[i]'hiF = tr2Step := by
+              have hsz2 : steps2.size = i := by
+                dsimp only [steps2, resW]; rw [hSt2Eq, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega
+              have : stepsFinal[steps2.size]'(by simp [stepsFinal]) = tr2Step := Array.getElem_push_eq
+              simpa [hsz2] using this
+            have hRhs : (seg1 ++ [ndTr1] ++ seg3 ++ [ndTr2])[i]'hi2 = ndTr2 := by
+              rw [List.getElem_append_right (by simp [seg1, seg3]; omega)]
+              simp [seg1, seg3, hiLast]
+            rw [hStepI, hRhs]
+            have hIdEq : i + 1 = steps2.size + 1 := by
+              dsimp only [steps2, resW]; rw [hSt2Eq, Array.size_append]; simp [stepsTr1, hSt1Sh]; omega
+            simp [ndTr2, hIdEq]
+    have hGraphSem : evalGraphOutputs coreFp16Sem (mkWave5CoreGraph target { shape := #[1, c, h, w], dtype := .fp16 } stepsFinal) env = some [y] := by
+      have hInM : inputShapesMatch env (mkWave5CoreGraph target { shape := #[1, c, h, w], dtype := .fp16 } stepsFinal).inputs.toList = true := by
+        simp [mkWave5CoreGraph, inputShapesMatch, hEnv0, hxSh, c, h, w]
+      unfold evalGraphOutputs evalGraph
+      simp only [hInM, ↓reduceIte, hNodesDecomp]
+      rw [evalNodes_append, evalNodes_append, evalNodes_append, hEv1]
+      dsimp only
+      rw [hEvTr1]; dsimp only
+      rw [hEv3]; dsimp only
+      rw [hEvTr2]; dsimp only
+      have hOutId : stepsFinal.size = steps2.size + 1 := by simp [stepsFinal]
+      simp [mkWave5CoreGraph, hOutId, lookupAll, env4, Env.set]
+    refine ⟨y, evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs _ _ _ hGraphSem, by rw [hySh, hOutEq], fun ch row col hch hrow hcol => ?_⟩
+    rw [hyAt ch row col hch hrow hcol, hyPadTAt ch col row hch hcol hrow]
+    unfold padAxis2SpecElem padSpatial2DSpecElem
+    have hc' : c > 0 := hc
+    have hh' : h > 0 := hh
+    have hw' : w > 0 := hw
+    have hch' : ch < c := hch
+    have hrow' : row < pT + h + pB := hrow
+    have hcol' : col < pL + w + pR := hcol
+    cases hMode : plan.mode with
+    | constant =>
+      simp only [mode, hMode]
+      by_cases hc1 : col < pL
+      · have hnot : ¬ (plan.pT ≤ row ∧ row < plan.pT + plan.h ∧ plan.pL ≤ col ∧ col < plan.pL + plan.w) := by
+          dsimp only [pL] at hc1; omega
+        have hvcT : ValidCoords yT1.shape [0, ch, 0, row] := hyT1Sh ▸ validCoords_4D hch hw hrow
+        simp only [hc1, ↓reduceIte, hnot, tensorAtCoords_of_valid yT1 _ hvcT, Option.map_some]
+        exact congrArg some (evalDagUnaryOp_linearAct_zero_indep _ f16PosZero cBits)
+      · by_cases hc2 : col < pL + w
+        · simp only [hc1, hc2, ↓reduceIte]
+          have hcolIn : col - pL < w := by omega
+          rw [hyT1At ch (col - pL) row hch hcolIn hrow, hyHAt ch row (col - pL) hch hrow hcolIn]
+          unfold padAxis2SpecElem
+          simp only [mode, hMode]
+          have hvc0 : ValidCoords x.shape [0, ch, 0, col - pL] := hxSh ▸ validCoords_4D hch hh hcolIn
+          by_cases hr1 : row < pT
+          · have hnot : ¬ (plan.pT ≤ row ∧ row < plan.pT + plan.h ∧ plan.pL ≤ col ∧ col < plan.pL + plan.w) := by
+              dsimp only [pT] at hr1; omega
+            simp only [hr1, ↓reduceIte, hnot, tensorAtCoords_of_valid x _ hvc0, Option.map_some]
+            exact congrArg some (evalDagUnaryOp_linearAct_zero_indep _ f16PosZero cBits)
+          · by_cases hr2 : row < pT + h
+            · have hcond : plan.pT ≤ row ∧ row < plan.pT + plan.h ∧ plan.pL ≤ col ∧ col < plan.pL + plan.w := by
+                dsimp only [pT, pL, h, w] at hr1 hr2 hc1 hc2; omega
+              simp only [hr1, hr2, hcond, and_self, ↓reduceIte, pT, pL]
+            · have hnot : ¬ (plan.pT ≤ row ∧ row < plan.pT + plan.h ∧ plan.pL ≤ col ∧ col < plan.pL + plan.w) := by
+                dsimp only [pT, h] at hr2; omega
+              simp only [hr1, hr2, hnot, ↓reduceIte, tensorAtCoords_of_valid x _ hvc0, Option.map_some]
+              exact congrArg some (evalDagUnaryOp_linearAct_zero_indep _ f16PosZero cBits)
+        · have hnot : ¬ (plan.pT ≤ row ∧ row < plan.pT + plan.h ∧ plan.pL ≤ col ∧ col < plan.pL + plan.w) := by
+            dsimp only [pL, w] at hc2; omega
+          have hvcT : ValidCoords yT1.shape [0, ch, 0, row] := hyT1Sh ▸ validCoords_4D hch hw hrow
+          simp only [hc1, hc2, ↓reduceIte, hnot, tensorAtCoords_of_valid yT1 _ hvcT, Option.map_some]
+          exact congrArg some (evalDagUnaryOp_linearAct_zero_indep _ f16PosZero cBits)
+    | edge =>
+      simp only [mode, hMode]
+      have hsrcC : (if col < pL then 0 else if col < pL + w then col - pL else w - 1) < w := by
+        by_cases hc1 : col < pL
+        · simp [hc1, hw']
+        · by_cases hc2 : col < pL + w <;> simp [hc1, hc2] <;> omega
+      have hstep1 :
+          (if col < pL then tensorAtCoords? yT1 [0, ch, 0, row]
+           else if col < pL + w then tensorAtCoords? yT1 [0, ch, col - pL, row]
+           else tensorAtCoords? yT1 [0, ch, w - 1, row]) =
+          tensorAtCoords? yT1 [0, ch, (if col < pL then 0 else if col < pL + w then col - pL else w - 1), row] := by
+        by_cases hc1 : col < pL
+        · simp [hc1]
+        · by_cases hc2 : col < pL + w <;> simp [hc1, hc2]
+      rw [hstep1, hyT1At ch _ row hch hsrcC hrow, hyHAt ch row _ hch hrow hsrcC]
+      unfold padAxis2SpecElem
+      simp only [mode, hMode]
+      by_cases hr1 : row < pT
+      · simp [hr1, pT, pL, w]
+      · by_cases hr2 : row < pT + h <;> simp [hr1, hr2, pT, pL, h, w]
+    | reflect =>
+      simp only [mode, hMode]
+      have href := hrefl hMode
+      have hsrcC : (if col < pL then pL - col else if col < pL + w then col - pL else w - 2 - (col - (pL + w))) < w := by
+        dsimp only [pL, pR, w] at *
+        by_cases hc1 : col < plan.pL
+        · simp [hc1]; omega
+        · by_cases hc2 : col < plan.pL + plan.w <;> simp [hc1, hc2] <;> omega
+      have hstep1 :
+          (if col < pL then tensorAtCoords? yT1 [0, ch, pL - col, row]
+           else if col < pL + w then tensorAtCoords? yT1 [0, ch, col - pL, row]
+           else tensorAtCoords? yT1 [0, ch, w - 2 - (col - (pL + w)), row]) =
+          tensorAtCoords? yT1 [0, ch, (if col < pL then pL - col else if col < pL + w then col - pL else w - 2 - (col - (pL + w))), row] := by
+        by_cases hc1 : col < pL
+        · simp [hc1]
+        · by_cases hc2 : col < pL + w <;> simp [hc1, hc2]
+      rw [hstep1, hyT1At ch _ row hch hsrcC hrow, hyHAt ch row _ hch hrow hsrcC]
+      unfold padAxis2SpecElem
+      simp only [mode, hMode]
+      by_cases hr1 : row < pT
+      · simp [hr1, pT, pL, w]
+      · by_cases hr2 : row < pT + h <;> simp [hr1, hr2, pT, pL, h, w]
 
 private theorem checkNonNegPadsAux_ok :
     ∀ (l : List Int), checkNonNegPadsAux l = .ok () → ∀ p ∈ l, p ≥ 0 := by
@@ -5705,7 +6811,8 @@ private theorem padTail_ok {c h w : Nat} {mode : PadMode} {constVal : Float} {pa
     plan.h + plan.pT + plan.pB ≤ 65535 ∧
     plan.w + plan.pL + plan.pR ≤ 65535 ∧
     (plan.mode = .reflect → plan.pT < plan.h ∧ plan.pB < plan.h ∧ plan.pL < plan.w ∧ plan.pR < plan.w) ∧
-    (plan.mode = .constant → f16IsFinite plan.constValBits = true) := by
+    (plan.mode = .constant → f16IsFinite plan.constValBits = true) ∧
+    plan.isElided = (plan.pT == 0 && plan.pB == 0 && plan.pL == 0 && plan.pR == 0) := by
   obtain ⟨u, hnn, hTail⟩ := bind_except_ok hTail
   cases u
   have hNonNeg : ∀ i (hi : i < 8), pads8.getD i 0 ≥ 0 := by
@@ -5764,7 +6871,7 @@ private theorem padTail_ok {c h w : Nat} {mode : PadMode} {constVal : Float} {pa
         exact ⟨rfl, hNonNeg, hNCZero.1, hNCZero.2.1, hNCZero.2.2.1, hNCZero.2.2.2,
           congrArg Int.toNat (hgetEq 2 (by omega)), congrArg Int.toNat (hgetEq 3 (by omega)),
           congrArg Int.toNat (hgetEq 6 (by omega)), congrArg Int.toNat (hgetEq 7 (by omega)),
-          rfl, rfl, rfl, rfl, hLe65535.1, hLe65535.2, hReflCheck, fun _ => validateFiniteFp16ScalarWave2_isFinite hcbOk⟩
+          rfl, rfl, rfl, rfl, hLe65535.1, hLe65535.2, hReflCheck, fun _ => validateFiniteFp16ScalarWave2_isFinite hcbOk, rfl⟩
       | edge =>
         obtain ⟨cBits, _, hTail2⟩ := bind_except_ok hTail2
         simp only [pure, Except.pure, Except.ok.injEq] at hTail2
@@ -5772,7 +6879,7 @@ private theorem padTail_ok {c h w : Nat} {mode : PadMode} {constVal : Float} {pa
         exact ⟨rfl, hNonNeg, hNCZero.1, hNCZero.2.1, hNCZero.2.2.1, hNCZero.2.2.2,
           congrArg Int.toNat (hgetEq 2 (by omega)), congrArg Int.toNat (hgetEq 3 (by omega)),
           congrArg Int.toNat (hgetEq 6 (by omega)), congrArg Int.toNat (hgetEq 7 (by omega)),
-          rfl, rfl, rfl, rfl, hLe65535.1, hLe65535.2, hReflCheck, fun h => by cases h⟩
+          rfl, rfl, rfl, rfl, hLe65535.1, hLe65535.2, hReflCheck, (fun h => by cases h), rfl⟩
       | reflect =>
         obtain ⟨cBits, _, hTail2⟩ := bind_except_ok hTail2
         simp only [pure, Except.pure, Except.ok.injEq] at hTail2
@@ -5780,7 +6887,7 @@ private theorem padTail_ok {c h w : Nat} {mode : PadMode} {constVal : Float} {pa
         exact ⟨rfl, hNonNeg, hNCZero.1, hNCZero.2.1, hNCZero.2.2.1, hNCZero.2.2.2,
           congrArg Int.toNat (hgetEq 2 (by omega)), congrArg Int.toNat (hgetEq 3 (by omega)),
           congrArg Int.toNat (hgetEq 6 (by omega)), congrArg Int.toNat (hgetEq 7 (by omega)),
-          rfl, rfl, rfl, rfl, hLe65535.1, hLe65535.2, hReflCheck, fun h => by cases h⟩
+          rfl, rfl, rfl, rfl, hLe65535.1, hLe65535.2, hReflCheck, (fun h => by cases h), rfl⟩
 
 theorem wave5_pad_sound : Vane.Spec.S_wave5_pad_sound := by
   refine ⟨?_, ?_, ?_, by decide, by decide, by decide, by decide, by decide, by decide, ?_, by decide⟩
@@ -5812,10 +6919,15 @@ theorem wave5_pad_sound : Vane.Spec.S_wave5_pad_sound := by
           · simp only [h8, ↓reduceIte, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hPlan; cases hPlan
           · simp only [h8, Bool.false_eq_true, ↓reduceIte, pure, Pure.pure, Except.pure, bind, Except.bind] at hPlan
             have hSz8 : rawPads.size = 8 := by simpa [bne] using h8
-            obtain ⟨hModEq, hNN, h0, h1, h4, h5, hpT, hpL, hpB, hpR, hc, hh, hw, hOut, hH, hW, hR, hC⟩ :=
+            obtain ⟨hModEq, hNN, h0, h1, h4, h5, hpT, hpL, hpB, hpR, hc, hh, hw, hOut, hH, hW, hR, hC, hEl⟩ :=
               padTail_ok hPosDims.1 hPosDims.2.1 hPosDims.2.2 hSz8 hPlan
+            have hInPlan : inShape = #[1, plan.c, plan.h, plan.w] := by rw [hc, hh, hw]; exact hInEq
             refine ⟨hModEq ▸ hModeOk, ⟨hSz8, hNN, h0, h1, h4, h5, hpT, hpL, hpB, hpR⟩,
-              by rw [hc, hh, hw]; exact hInEq, by omega, by omega, by omega, hOut, hH, hW, hR, hC⟩
+              hInPlan, by omega, by omega, by omega, hOut, hH, hW, hR, hC,
+              fun dtype ng hpL0 hpR0 => lowerSpatialPadSteps_hOnly_eq dtype plan ng hEl hpL0 hpR0,
+              fun hH1 hW1 => by
+                rw [hInPlan]
+                exact lowerSpatialPadSteps_untiled_sound plan (by omega) (by omega) (by omega) hOut hEl hR hH1 hW1⟩
         | some rawAxes =>
           by_cases hsz : (rawPads.size != 2 * rawAxes.size) = true
           · simp only [hsz, ↓reduceIte, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hPlan; cases hPlan
@@ -5827,9 +6939,14 @@ theorem wave5_pad_sound : Vane.Spec.S_wave5_pad_sound := by
               (Array.replicate 4 false) (Array.replicate 8 (0 : Int)) seen' pads8
               (by omega) (by simp) (by simp) hScat
             rcases hsc with ⟨_, hp8Sz, _, hjs, hunt⟩
-            obtain ⟨hModEq, hNN, h0, h1, h4, h5, hpT, hpL, hpB, hpR, hc, hh, hw, hOut, hH, hW, hR, hC⟩ :=
+            obtain ⟨hModEq, hNN, h0, h1, h4, h5, hpT, hpL, hpB, hpR, hc, hh, hw, hOut, hH, hW, hR, hC, hEl⟩ :=
               padTail_ok hPosDims.1 hPosDims.2.1 hPosDims.2.2 hp8Sz hPlan
-            refine ⟨hModEq ▸ hModeOk, ?_, by rw [hc, hh, hw]; exact hInEq, by omega, by omega, by omega, hOut, hH, hW, hR, hC⟩
+            have hInPlan : inShape = #[1, plan.c, plan.h, plan.w] := by rw [hc, hh, hw]; exact hInEq
+            refine ⟨hModEq ▸ hModeOk, ?_, hInPlan, by omega, by omega, by omega, hOut, hH, hW, hR, hC,
+              fun dtype ng hpL0 hpR0 => lowerSpatialPadSteps_hOnly_eq dtype plan ng hEl hpL0 hpR0,
+              fun hH1 hW1 => by
+                rw [hInPlan]
+                exact lowerSpatialPadSteps_untiled_sound plan (by omega) (by omega) (by omega) hOut hEl hR hH1 hW1⟩
             refine ⟨hPadsSz, ?_, ?_, ?_⟩
             · intro j hj
               have hje := hjs j (Nat.zero_le j) (by omega)
@@ -5886,50 +7003,6 @@ theorem wave5_pad_sound : Vane.Spec.S_wave5_pad_sound := by
 -- ============================================================================
 -- 11. Reusable 4D View Step Lemmas (Transpose / Reshape) for Specs 10 & 11
 -- ============================================================================
-
-private theorem evalTranspose_4D_0132 {c h w : Nat} (hc : c > 0) (hh : h > 0) (hw : w > 0)
-    (t : TensorVal UInt16) (htSh : t.shape = [1, c, h, w]) :
-    ∃ y, evalTranspose #[0, 1, 3, 2] t = some y ∧
-      y.shape = [1, c, w, h] ∧
-      ∀ ch x0 y0, ch < c → x0 < w → y0 < h →
-        tensorAtCoords? y [0, ch, x0, y0] = tensorAtCoords? t [0, ch, y0, x0] := by
-  have hpos : ∀ d ∈ t.shape, d > 0 := by
-    rw [htSh]; intro d hd; simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
-    rcases hd with rfl | rfl | rfl | rfl <;> omega
-  have hts : transposeShape t.shape #[0, 1, 3, 2] = [1, c, w, h] := by
-    rw [htSh]; rfl
-  have hcheck : (t.shape.all (· > 0)) = true := list_all_pos_of_forall hpos
-  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
-  have hposY : ∀ d ∈ [1, c, w, h], d > 0 := by
-    intro d hd; simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
-    rcases hd with rfl | rfl | rfl | rfl <;> omega
-  have hn : 0 < shapeProd t.shape := shapeProd_pos _ hpos
-  let y : TensorVal UInt16 := {
-    shape := [1, c, w, h]
-    data := fun outIdx =>
-      let outCoords := unflatten [1, c, w, h] outIdx.val
-      let inCoords := (List.range 4).map fun a => outCoords.getD (#[0, 1, 3, 2].getD a 0) 0
-      let fIdx := flatIndex t.shape inCoords
-      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hn⟩
-  }
-  have hev : evalTranspose #[0, 1, 3, 2] t = some y := by
-    unfold evalTranspose
-    have hvpB : isValidPerm #[0, 1, 3, 2] = true := by unfold isValidPerm; simp; decide
-    have hlen : t.shape.length = 4 := by rw [htSh]; rfl
-    have hcond : (isValidPerm #[0, 1, 3, 2] && (#[0, 1, 3, 2]).size == t.shape.length && t.shape.all (· > 0)) = true := by
-      simp [hvpB, hlen, hcheck]
-    simp only [hcond, ↓reduceIte, hts, hInv, hn, ↓reduceDIte]
-    apply congrArg some
-    apply tensorVal_ext (by dsimp only [y]; exact hts)
-    intro idx _; dsimp only [y]; rw [hlen]
-  refine ⟨y, hev, rfl, fun ch x0 y0 hch hx0 hy0 => ?_⟩
-  have hvcY := validCoords_4D hch hx0 hy0
-  have hvcT : ValidCoords t.shape [0, ch, y0, x0] := htSh ▸ validCoords_4D hch hy0 hx0
-  rw [tensorAtCoords_of_valid y [0, ch, x0, y0] hvcY]
-  dsimp only [y]
-  rw [unflatten_flatIndex_of_validCoords hposY hvcY]
-  have hInEq : ((List.range 4).map fun a => [0, ch, x0, y0].getD (#[0, 1, 3, 2].getD a 0) 0) = [0, ch, y0, x0] := rfl
-  rw [hInEq, dite_eq_left (flatIndex_lt_of_validCoords hvcT), tensorAtCoords_of_valid t _ hvcT]
 
 private theorem evalTranspose_4D_0213 {a b w : Nat} (ha : a > 0) (hb : b > 0) (hw : w > 0)
     (t : TensorVal UInt16) (htSh : t.shape = [1, a, b, w]) :
@@ -6025,7 +7098,7 @@ private theorem d2s_view_8step {sem : OpSemantics CoreOp UInt16} (hlaw : CoreVie
     let cOut := c / p
     let c1 := b * cOut
     let midRef := reordRef + 5
-    let tail8 : Array Wave5CoreStep := #[
+    let tail8 : Array TypedCoreStep := #[
       { suffix := joinSuffix (joinSuffix "" "w") "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[reordRef], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
       { suffix := joinSuffix (joinSuffix "" "w") "rs1", op := .reshape #[1, b, c1 * w, h], inputRefs := #[reordRef + 1], outTy := { shape := #[1, b, c1 * w, h], dtype := .fp16 } },
       { suffix := joinSuffix (joinSuffix "" "w") "tr2", op := .transpose #[0, 2, 1, 3], inputRefs := #[reordRef + 2], outTy := { shape := #[1, c1 * w, b, h], dtype := .fp16 } },
@@ -6175,9 +7248,9 @@ private theorem d2s_untiled_sound {c h w b : Nat} (mode : DepthToSpaceMode)
   -- Explicit step list produced by lowerDepthToSpaceSteps in the untiled regime
   let slSteps := d2sReordSliceSteps 0 .fp16 c h w b b mode ""
   let chRefs : Array Nat := Array.ofFn (n := p) fun i => 0 + i.val + 1
-  let reordStep : Wave5CoreStep := { suffix := joinSuffix "" "reord", op := .concat 1, inputRefs := chRefs, outTy := { shape := #[1, c, h, w], dtype := .fp16 } }
+  let reordStep : TypedCoreStep := { suffix := joinSuffix "" "reord", op := .concat 1, inputRefs := chRefs, outTy := { shape := #[1, c, h, w], dtype := .fp16 } }
   let reordRef := p + 1
-  let wSteps : Array Wave5CoreStep := #[
+  let wSteps : Array TypedCoreStep := #[
     { suffix := joinSuffix (joinSuffix "" "w") "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[reordRef], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
     { suffix := joinSuffix (joinSuffix "" "w") "rs1", op := .reshape #[1, b, c1 * w, h], inputRefs := #[reordRef + 1], outTy := { shape := #[1, b, c1 * w, h], dtype := .fp16 } },
     { suffix := joinSuffix (joinSuffix "" "w") "tr2", op := .transpose #[0, 2, 1, 3], inputRefs := #[reordRef + 2], outTy := { shape := #[1, c1 * w, b, h], dtype := .fp16 } },
@@ -6185,7 +7258,7 @@ private theorem d2s_untiled_sound {c h w b : Nat} (mode : DepthToSpaceMode)
     { suffix := joinSuffix "" "w_tr3", op := .transpose #[0, 1, 3, 2], inputRefs := #[reordRef + 4], outTy := { shape := #[1, c1, h, w * b], dtype := .fp16 } }
   ]
   let midRef := reordRef + 5
-  let hSteps : Array Wave5CoreStep := #[
+  let hSteps : Array TypedCoreStep := #[
     { suffix := joinSuffix "" "hrs1", op := .reshape #[1, b, cOut * h, w * b], inputRefs := #[midRef], outTy := { shape := #[1, b, cOut * h, w * b], dtype := .fp16 } },
     { suffix := joinSuffix "" "htr", op := .transpose #[0, 2, 1, 3], inputRefs := #[midRef + 1], outTy := { shape := #[1, cOut * h, b, w * b], dtype := .fp16 } },
     { suffix := "", op := .reshape #[1, cOut, h * b, w * b], inputRefs := #[midRef + 2], outTy := { shape := #[1, cOut, h * b, w * b], dtype := .fp16 } }
@@ -6490,7 +7563,7 @@ private theorem d2s_untiled_sound {c h w b : Nat} (mode : DepthToSpaceMode)
       | succ n ihn => intro f v hf; rw [List.ofFn_succ, lookupAll, List.ofFn_succ, hf 0, ihn _ _ (fun i => hf i.succ)]
     simp only [chRefs, Array.toList_ofFn]
     exact hgen p _ _ (fun i => by simpa using hESj i.val i.isLt)
-  let tail8 : Array Wave5CoreStep := #[
+  let tail8 : Array TypedCoreStep := #[
     { suffix := joinSuffix (joinSuffix "" "w") "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[reordRef], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
     { suffix := joinSuffix (joinSuffix "" "w") "rs1", op := .reshape #[1, b, c1 * w, h], inputRefs := #[reordRef + 1], outTy := { shape := #[1, b, c1 * w, h], dtype := .fp16 } },
     { suffix := joinSuffix (joinSuffix "" "w") "tr2", op := .transpose #[0, 2, 1, 3], inputRefs := #[reordRef + 2], outTy := { shape := #[1, c1 * w, b, h], dtype := .fp16 } },
@@ -6592,7 +7665,7 @@ private theorem s2d_untiled_sound {c h w b : Nat}
   have hU1 : (h <= 128 && wOut <= 128) = true := by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hhLe, hwOutLe⟩
   have hU2 : decide (c * wOut <= 16384) = true := decide_eq_true hcwLe
   have hU3 : decide (cMid * hOut <= 16384) = true := decide_eq_true hcmhLe
-  let steps8 : Array Wave5CoreStep := #[
+  let steps8 : Array TypedCoreStep := #[
     { suffix := joinSuffix "w" "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[0], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
     { suffix := joinSuffix "w" "rs1", op := .reshape #[1, c * wOut, b, h], inputRefs := #[1], outTy := { shape := #[1, c * wOut, b, h], dtype := .fp16 } },
     { suffix := joinSuffix "w" "tr2", op := .transpose #[0, 2, 1, 3], inputRefs := #[2], outTy := { shape := #[1, b, c * wOut, h], dtype := .fp16 } },
@@ -6838,7 +7911,7 @@ private theorem nearest_wUpsample_5step {sem : OpSemantics CoreOp UInt16} (hlaw 
     {c h w sw : Nat} (hc : c > 0) (hh : h > 0) (hw : w > 0) (hsw : sw > 1)
     (env : Env UInt16) (x : TensorVal UInt16) (hxSh : x.shape = [1, c, h, w]) (hEnv0 : env 0 = some x) :
     ∃ t5 env5,
-      let wSteps : Array Wave5CoreStep := #[
+      let wSteps : Array TypedCoreStep := #[
         { suffix := joinSuffix "w" "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[0], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
         { suffix := joinSuffix "w" "rs1", op := .reshape #[1, c * w, 1, h], inputRefs := #[1], outTy := { shape := #[1, c * w, 1, h], dtype := .fp16 } },
         { suffix := joinSuffix "w" "cat", op := .concat 2, inputRefs := Array.replicate sw 2, outTy := { shape := #[1, c * w, sw, h], dtype := .fp16 } },
@@ -6912,7 +7985,7 @@ private theorem nearest_hUpsample_3step {sem : OpSemantics CoreOp UInt16} (hlaw 
     {c h curW sh base : Nat} (hc : c > 0) (hh : h > 0) (hcurW : curW > 0) (hsh : sh > 1)
     (env : Env UInt16) (tIn : TensorVal UInt16) (htSh : tIn.shape = [1, c, h, curW]) (hEnvB : env base = some tIn) :
     ∃ y envF,
-      let hSteps : Array Wave5CoreStep := #[
+      let hSteps : Array TypedCoreStep := #[
         { suffix := "hrs1", op := .reshape #[1, c * h, 1, curW], inputRefs := #[base], outTy := { shape := #[1, c * h, 1, curW], dtype := .fp16 } },
         { suffix := "hdup", op := .concat 2, inputRefs := Array.replicate sh (base + 1), outTy := { shape := #[1, c * h, sh, curW], dtype := .fp16 } },
         { suffix := "", op := .reshape #[1, c, sh * h, curW], inputRefs := #[base + 2], outTy := { shape := #[1, c, sh * h, curW], dtype := .fp16 } }
@@ -6996,14 +8069,14 @@ private theorem lowerNearestResizeSteps_untiled_sound {c h w sh sw : Nat} {cm : 
     by_cases hswGt : sw > 1
     · by_cases hshGt : sh > 1
       · -- Both W (5 steps) and H (3 steps) = 8 steps
-        let wSteps : Array Wave5CoreStep := #[
+        let wSteps : Array TypedCoreStep := #[
           { suffix := joinSuffix "w" "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[0], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
           { suffix := joinSuffix "w" "rs1", op := .reshape #[1, c * w, 1, h], inputRefs := #[1], outTy := { shape := #[1, c * w, 1, h], dtype := .fp16 } },
           { suffix := joinSuffix "w" "cat", op := .concat 2, inputRefs := Array.replicate sw 2, outTy := { shape := #[1, c * w, sw, h], dtype := .fp16 } },
           { suffix := joinSuffix "w" "rs2", op := .reshape #[1, c, sw * w, h], inputRefs := #[3], outTy := { shape := #[1, c, sw * w, h], dtype := .fp16 } },
           { suffix := joinSuffix "w" "tr2", op := .transpose #[0, 1, 3, 2], inputRefs := #[4], outTy := { shape := #[1, c, h, sw * w], dtype := .fp16 } }
         ]
-        let hSteps : Array Wave5CoreStep := #[
+        let hSteps : Array TypedCoreStep := #[
           { suffix := "hrs1", op := .reshape #[1, c * h, 1, sw * w], inputRefs := #[5], outTy := { shape := #[1, c * h, 1, sw * w], dtype := .fp16 } },
           { suffix := "hdup", op := .concat 2, inputRefs := Array.replicate sh 6, outTy := { shape := #[1, c * h, sh, sw * w], dtype := .fp16 } },
           { suffix := "", op := .reshape #[1, c, sh * h, sw * w], inputRefs := #[7], outTy := { shape := #[1, c, sh * h, sw * w], dtype := .fp16 } }
@@ -7059,7 +8132,7 @@ private theorem lowerNearestResizeSteps_untiled_sound {c h w sh sw : Nat} {cm : 
         exact ht5At ch (yo / sh) xo hch (Nat.div_lt_of_lt_mul (Nat.mul_comm h sh ▸ hyo)) (Nat.mul_comm w sw ▸ hxo)
       · -- W only (5 steps), sh = 1
         have hsh1 : sh = 1 := by omega
-        let wSteps : Array Wave5CoreStep := #[
+        let wSteps : Array TypedCoreStep := #[
           { suffix := joinSuffix "w" "tr1", op := .transpose #[0, 1, 3, 2], inputRefs := #[0], outTy := { shape := #[1, c, w, h], dtype := .fp16 } },
           { suffix := joinSuffix "w" "rs1", op := .reshape #[1, c * w, 1, h], inputRefs := #[1], outTy := { shape := #[1, c * w, 1, h], dtype := .fp16 } },
           { suffix := joinSuffix "w" "cat", op := .concat 2, inputRefs := Array.replicate sw 2, outTy := { shape := #[1, c * w, sw, h], dtype := .fp16 } },
@@ -7100,7 +8173,7 @@ private theorem lowerNearestResizeSteps_untiled_sound {c h w sh sw : Nat} {cm : 
       have hsw1 : sw = 1 := by omega
       have hshGt : sh > 1 := by
         simp only [Bool.and_eq_true, beq_iff_eq] at hel; omega
-      let hSteps : Array Wave5CoreStep := #[
+      let hSteps : Array TypedCoreStep := #[
         { suffix := "hrs1", op := .reshape #[1, c * h, 1, w], inputRefs := #[0], outTy := { shape := #[1, c * h, 1, w], dtype := .fp16 } },
         { suffix := "hdup", op := .concat 2, inputRefs := Array.replicate sh 1, outTy := { shape := #[1, c * h, sh, w], dtype := .fp16 } },
         { suffix := "", op := .reshape #[1, c, sh * h, w], inputRefs := #[2], outTy := { shape := #[1, c, sh * h, w], dtype := .fp16 } }
@@ -7811,7 +8884,7 @@ theorem wave5_nonvacuous : Vane.Spec.S_wave5_nonvacuous := by
   · have hSp : planSplitOp #[1, 4, 2, 2] 1 none (some #[2, 2]) 2 = .ok (1, #[2, 2], #[#[1, 2, 2, 2], #[1, 2, 2, 2]]) := by
       unfold planSplitOp; simp [bind, Except.bind, pure, Except.pure, Array.setIfInBounds]; rfl
     rw [hSp]
-    have h := (wave5_split_sound.1 #[1, 4, 2, 2] 1 none (some #[2, 2]) 2 1 #[2, 2] #[#[1, 2, 2, 2], #[1, 2, 2, 2]] (by simp) hSp).2.2.2.2.2.2.2
+    have h := (wave5_split_sound.1 #[1, 4, 2, 2] 1 none (some #[2, 2]) 2 1 #[2, 2] #[#[1, 2, 2, 2], #[1, 2, 2, 2]] (by simp) hSp).2.2.2.2.2.2.2.1
       coreFp16Sem coreFp16Sem_viewLawful .h17 nonvacuousWave5Tensor4x2x2 (Env.set Env.empty 0 nonvacuousWave5Tensor4x2x2) rfl (by simp [Env.set])
     obtain ⟨ys, hys, _, _, _⟩ := h; dsimp only; rw [evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs _ _ _ hys]; rfl
   -- 9. Slice (via planSliceOp)

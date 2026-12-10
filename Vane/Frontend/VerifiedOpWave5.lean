@@ -1,6 +1,6 @@
 module
 
-public import Vane.Frontend.VerifiedOpWave2
+public import Vane.Frontend.VerifiedOpWave4
 public import Vane.IR.Semantics
 
 @[expose] public section
@@ -28,21 +28,33 @@ Enforced structurally by `lean-guard legacy-ratchet` and formally by the frozen 
 ## Scope & Honest Framing
 
 - **Formally proven (in `Vane/Spec/FrozenVerifiedOpWave5.lean` + `Vane/Proofs/VerifiedOpWave5.lean`)**:
-  - Attribute/shape planning and fail-closed rejection across all 16 ops (batch=1, positive dims,
-    element-count conservation, valid permutations, partition sums, NumPy right-aligned broadcast,
-    finite-FP16 pad constants, reflect bounds, blocksize divisibility, integer spatial resize scales).
+  - Attribute/shape planning and fail-closed rejection (proven on concrete counterexamples for every
+    Wave 5 family, plus universal rejection of multi-value `Constant` nodes) across all 16 ops
+    (batch=1, positive dims, element-count conservation, valid permutations, partition sums, NumPy
+    right-aligned broadcast, finite-FP16 pad constants, reflect bounds, blocksize divisibility,
+    integer spatial resize scales).
   - Exact polymorphic CoreIR coordinate/data soundness (`evalGraphOutputs`) for `Reshape`, `Flatten`,
-    `Squeeze`, `Unsqueeze`, `Transpose`, `Concat`, `Split` (including left-inverse `evalConcat`),
-    `Slice`, `Expand`, `Tile`, untiled `DepthToSpace` (`DCR` & `CRD`), untiled `SpaceToDepth`,
-    untiled nearest `Resize`/`Upsample`, 1D axis-2 `Pad` (`constant`/`edge`/`reflect` under
-    `coreFp16Sem`), and exact dyadic 16ths partition-of-unity for bilinear 2× `Resize`/`Upsample`.
+    `Squeeze`, `Unsqueeze`, `Transpose`, `Concat` (connecting to `evalConcat`), `Split` (bridging
+    `Vane.IR.decomposeNode` / `decomposeSplitSlicesAux` to `evalSlice` coordinates and left-inverse
+    `evalConcat`), `Slice` (connecting to `evalSlice`), `Expand`, `Tile`, untiled `DepthToSpace`
+    (`DCR` & `CRD`), untiled `SpaceToDepth`, untiled nearest `Resize`/`Upsample`, `Pad` (`pL = pR = 0`
+    reduction of `lowerSpatialPadSteps` to `lowerAxis2PadSteps`, 1D axis-2 `lowerAxis2PadSteps`, and
+    full untiled 2D H+W `lowerSpatialPadSteps` for `h1 ≤ 128 ∧ w1 ≤ 128` with
+    `needsFinalCopyGuard = false` across `constant`/`edge`/`reflect` under `coreFp16Sem`), and exact
+    dyadic 16ths partition-of-unity (`= 16`) for `bilinear2xPhaseSixteenths` plus `planResizeOp`
+    shape planning for bilinear 2× `Resize`/`Upsample`.
 - **Outside formal CoreIR coordinate proofs (covered by `Test/VerifiedOpWave5.lean` & E2E tests)**:
   - Host-side constant folding of compile-time constant tensors inside `Vane/Frontend/Lower.lean`
-    and virtual 5D GQA `Unsqueeze -> Expand -> Reshape` alias tracking.
+    and virtual 5D GQA `Unsqueeze -> Expand -> Reshape` alias tracking (`planGqa5DReshape`,
+    `planExpandVirt5D`, `lowerGqa5DReshapeSteps`; covered by unit and parity tests).
   - Large-tensor (`> 128` spatial or `> 16384` channel-spatial) 64B-aligned T-mode tiled branches
-    of `Pad`, `DepthToSpace`, `SpaceToDepth`, and nearest `Resize`.
-  - FP16 depthwise convolution accumulation inside bilinear 2× `Resize`/`Upsample` (ANE PE/MAC
-    FP16 rounding rather than IEEE-754 FP32).
+    of `Pad` (`h1 > 128 || w1 > 128`), `DepthToSpace`, `SpaceToDepth`, and nearest `Resize`, as well
+    as `.lut .copy` copy-guard steps (`needsFinalCopyGuard = true`) in `Pad`.
+  - The bilinear 2× lowering builder (`lowerBilinearResize2xSteps`: edge pad, per-phase conv weights,
+    concat, DCR `DepthToSpace`) and its depthwise convolution arithmetic (only `planResizeOp` shape
+    planning and `bilinear2xPhaseSixteenths` dyadic partition-of-unity `= 16` are formally proven;
+    hardware execution uses NE convolution with Q15.16 fixed-point accumulation
+    (`Vane/Spec/Machine.lean`)).
   - ONNX edge-case divergences enforced fail-closed by design: zero-sized dimensions (`dim = 0`),
     batch sizes `N != 1`, non-spatial `Pad`, non-integer `Resize`/`Upsample` scale factors, and
     non-2× linear `Resize` are explicitly rejected rather than silently miscompiled.
@@ -56,27 +68,10 @@ open Vane.Tiling
 open Vane.IR
 open Vane.Frontend.Onnx
 open Vane.Frontend.VerifiedOpWave2
+open Vane.Frontend.VerifiedOpWave4
 
 -- ============================================================================
--- 1. Pure Multi-Node CoreIR Step Template (`Wave5CoreStep`)
--- ============================================================================
-
-/-- Pure CoreIR step emitted by Wave 5 structural / view / layout lowerings.
-    `inputRefs` indices follow the Wave 2/3 DAG convention: `0` references the op's primary
-    runtime input tensor `%0`, and `k + 1` references the output of step `k` (`k < curStep`). -/
-structure Wave5CoreStep where
-  suffix : String
-  op : CoreOp
-  inputRefs : Array Nat
-  outTy : TensorType
-  deriving BEq, Inhabited
-
-/-- Format the emitted IR node name preserving exact `{lbl}_...` prefix conventions. -/
-def Wave5CoreStep.nodeName (step : Wave5CoreStep) (lbl : String) : String :=
-  if step.suffix.isEmpty then lbl else s!"{lbl}_{step.suffix}"
-
--- ============================================================================
--- 2. Pure Attribute Helpers for Wave 5
+-- 1. Pure Attribute Helpers for Wave 5
 -- ============================================================================
 
 def attrIntWave5 (attrs : Array OnnxAttribute) (name : String) (defaultVal : Int) : Int :=
@@ -110,9 +105,25 @@ inductive VerifiedConstPayload where
   | inlineI64 (dims : Array Nat) (vals : Array Int)
   deriving BEq, Inhabited
 
+/-- Supported ONNX `Constant` value attribute names (at most one may be present per ONNX spec). -/
+def isConstantValueAttrName (name : String) : Bool :=
+  name == "value" || name == "value_float" || name == "value_int" ||
+  name == "value_floats" || name == "value_ints"
+
+/-- Recursive count of supported `Constant` value attributes in an attribute list. -/
+def countConstantValueAttrsAux : List OnnxAttribute → Nat
+  | [] => 0
+  | a :: rest => (if isConstantValueAttrName a.name then 1 else 0) + countConstantValueAttrsAux rest
+
+/-- Count of supported `Constant` value attributes (`value`, `value_float`, `value_int`,
+    `value_floats`, `value_ints`) carried by a node. -/
+def countConstantValueAttrs (attrs : Array OnnxAttribute) : Nat :=
+  countConstantValueAttrsAux attrs.toList
+
 /-- Pure fail-closed extractor for ONNX `Constant` (`value`, `value_float`, `value_int`,
-    `value_floats`, `value_ints`). Rejects missing/empty/multiple outputs and missing
-    supported value attributes. Returns `.ok none` for non-`Constant` opTypes. -/
+    `value_floats`, `value_ints`). Rejects missing/empty/multiple outputs, nodes carrying
+    more than one value attribute (per ONNX spec), and missing supported value attributes.
+    Returns `.ok none` for non-`Constant` opTypes. -/
 def extractVerifiedConstant? (opType : String) (attrs : Array OnnxAttribute)
     (outputs : Array String) (nodeName : String) :
     Except String (Option (String × VerifiedConstPayload)) :=
@@ -120,6 +131,8 @@ def extractVerifiedConstant? (opType : String) (attrs : Array OnnxAttribute)
   else do
     if outputs.size != 1 || outputs[0]!.isEmpty then
       throw s!"Constant node '{nodeName}': expected 1 non-empty output"
+    if countConstantValueAttrs attrs > 1 then
+      throw s!"Constant node '{nodeName}': multiple value attributes specified"
     let outName := outputs[0]!
     if let some t := attrTensorWave5? attrs "value" then
       let tNamed := if t.name.isEmpty then { t with name := outName } else t
@@ -246,8 +259,8 @@ def planGqa5DReshape (base4DShape shape5D : Array Nat) (rep : Nat)
   else
     pure (.sliceAndConcat outShape nKv lDim dDim rep)
 
-/-- Lower a `GqaReshapePlan` into `Wave5CoreStep`s preserving `{lbl}_kv{hi}` and `{lbl}` naming. -/
-def lowerGqa5DReshapeSteps : GqaReshapePlan → Array Wave5CoreStep
+/-- Lower a `GqaReshapePlan` into `TypedCoreStep`s preserving `{lbl}_kv{hi}` and `{lbl}` naming. -/
+def lowerGqa5DReshapeSteps : GqaReshapePlan → Array TypedCoreStep
   | .elide => #[]
   | .concatOnly outShape rep =>
     #[{
@@ -257,7 +270,7 @@ def lowerGqa5DReshapeSteps : GqaReshapePlan → Array Wave5CoreStep
       outTy := { shape := outShape, dtype := .fp16 }
     }]
   | .sliceAndConcat outShape nKv lDim dDim rep => Id.run do
-    let mut steps : Array Wave5CoreStep := Array.mkEmpty (nKv + 1)
+    let mut steps : Array TypedCoreStep := Array.mkEmpty (nKv + 1)
     let mut catInps : Array Nat := Array.mkEmpty (nKv * rep)
     let headTy : TensorType := { shape := #[1, 1, lDim, dDim], dtype := .fp16 }
     for hi in [:nKv] do
@@ -709,10 +722,10 @@ def planExpandVirt5D (shape5D : Array Nat) (unsqAx : Nat) (rawTarget : Array Int
 /-- Proof-friendly recursive builder for chained per-axis `concat` replication steps
     (shared by `Expand` and `Tile`, preserving `{lbl}` / `{lbl}_ax{ax}` naming). -/
 def lowerConcatChainStepsAux (dtype : DType) (curRef : Nat) (isFirst : Bool) :
-    List (Nat × Nat × Array Nat) → List Wave5CoreStep
+    List (Nat × Nat × Array Nat) → List TypedCoreStep
   | [] => []
   | (ax, rep, nextShape) :: rest =>
-    let st : Wave5CoreStep := {
+    let st : TypedCoreStep := {
       suffix := if isFirst then "" else s!"ax{ax}"
       op := .concat ax
       inputRefs := Array.replicate rep curRef
@@ -720,14 +733,14 @@ def lowerConcatChainStepsAux (dtype : DType) (curRef : Nat) (isFirst : Bool) :
     }
     st :: lowerConcatChainStepsAux dtype (curRef + 1) false rest
 
-/-- Lower a validated `ExpandPlan` into `Wave5CoreStep`s preserving `{lbl}_lift`, `{lbl}`,
+/-- Lower a validated `ExpandPlan` into `TypedCoreStep`s preserving `{lbl}_lift`, `{lbl}`,
     and `{lbl}_ax{ax}` naming bit-for-bit. -/
-def lowerExpandSteps (dtype : DType) (plan : ExpandPlan) : Array Wave5CoreStep :=
+def lowerExpandSteps (dtype : DType) (plan : ExpandPlan) : Array TypedCoreStep :=
   if plan.isElided then #[]
   else
     match plan.liftShape? with
     | some liftedShape =>
-      let liftStep : Wave5CoreStep := {
+      let liftStep : TypedCoreStep := {
         suffix := "lift"
         op := .reshape liftedShape
         inputRefs := #[0]
@@ -777,8 +790,8 @@ def planTileOp (inShape : Array Nat) (rawReps : Array Int) : Except String TileP
       concatSteps := stepsList.toArray
     }
 
-/-- Lower a validated `TilePlan` into `Wave5CoreStep`s preserving `{lbl}` and `{lbl}_ax{ax}` naming. -/
-def lowerTileSteps (dtype : DType) (plan : TilePlan) : Array Wave5CoreStep :=
+/-- Lower a validated `TilePlan` into `TypedCoreStep`s preserving `{lbl}` and `{lbl}_ax{ax}` naming. -/
+def lowerTileSteps (dtype : DType) (plan : TilePlan) : Array TypedCoreStep :=
   if plan.isElided then #[]
   else (lowerConcatChainStepsAux dtype 0 true plan.concatSteps.toList).toArray
 
@@ -894,11 +907,11 @@ def joinSuffix (tag sub : String) : String :=
   else if sub.isEmpty then tag
   else s!"{tag}_{sub}"
 
-/-- Pure 1D axis-2 padding `Wave5CoreStep` builder starting from `inRef` and appending to `steps0`.
+/-- Pure 1D axis-2 padding `TypedCoreStep` builder starting from `inRef` and appending to `steps0`.
     Returns `(outRef, steps')`. Exact step-for-step match to legacy `emitAxis2PadIR`. -/
 def appendAxis2PadSteps (inRef : Nat) (dtype : DType) (c d w pBefore pAfter : Nat)
-    (mode : PadMode) (constValBits : UInt16) (tag : String) (steps0 : Array Wave5CoreStep) :
-    Nat × Array Wave5CoreStep :=
+    (mode : PadMode) (constValBits : UInt16) (tag : String) (steps0 : Array TypedCoreStep) :
+    Nat × Array TypedCoreStep :=
   if pBefore == 0 && pAfter == 0 then
     (inRef, steps0)
   else
@@ -957,7 +970,7 @@ def appendAxis2PadSteps (inRef : Nat) (dtype : DType) (c d w pBefore pAfter : Na
         (steps2, preInps ++ #[inRef] ++ postInps)
       | .reflect =>
         let baseB := steps0.size
-        let bSteps : Array Wave5CoreStep := Array.ofFn (n := pBefore) fun i =>
+        let bSteps : Array TypedCoreStep := Array.ofFn (n := pBefore) fun i =>
           let ry := pBefore - i.val
           {
             suffix := joinSuffix tag s!"rfb_{i.val}"
@@ -967,7 +980,7 @@ def appendAxis2PadSteps (inRef : Nat) (dtype : DType) (c d w pBefore pAfter : Na
           }
         let bRefs : Array Nat := Array.ofFn (n := pBefore) fun i => baseB + i.val + 1
         let baseA := baseB + pBefore
-        let aSteps : Array Wave5CoreStep := Array.ofFn (n := pAfter) fun i =>
+        let aSteps : Array TypedCoreStep := Array.ofFn (n := pAfter) fun i =>
           let ry := d - 2 - i.val
           {
             suffix := joinSuffix tag s!"rfa_{i.val}"
@@ -985,23 +998,52 @@ def appendAxis2PadSteps (inRef : Nat) (dtype : DType) (c d w pBefore pAfter : Na
     }
     (stepsFinal.size, stepsFinal)
 
-/-- Pure standalone 1D axis-2 padding `Wave5CoreStep` builder (from `%0`, empty suffix). -/
+/-- Pure standalone 1D axis-2 padding `TypedCoreStep` builder (from `%0`, empty suffix). -/
 def lowerAxis2PadSteps (dtype : DType) (c d w pBefore pAfter : Nat)
-    (mode : PadMode) (constValBits : UInt16) : Array Wave5CoreStep :=
+    (mode : PadMode) (constValBits : UInt16) : Array TypedCoreStep :=
   (appendAxis2PadSteps 0 dtype c d w pBefore pAfter mode constValBits "" #[]).2
 
-/-- Pure 2D spatial `Pad` `Wave5CoreStep` builder matching legacy `emitSpatialPadIR` bit-for-bit.
+/-- Pure 2D spatial `Pad` `TypedCoreStep` builder matching legacy `emitSpatialPadIR` bit-for-bit.
     `needsFinalCopyGuard` is precomputed by the caller when `nH == 1 && w1 <= 128`. -/
 def appendSpatialPadSteps (inRef : Nat) (dtype : DType) (c h w pT pL pB pR : Nat)
     (mode : PadMode) (constValBits : UInt16) (tagPrefix : String)
-    (needsFinalCopyGuard : Bool) (steps0 : Array Wave5CoreStep) :
-    Nat × Array Wave5CoreStep := Id.run do
+    (needsFinalCopyGuard : Bool) (steps0 : Array TypedCoreStep) :
+    Nat × Array TypedCoreStep := Id.run do
   let h1 := pT + h + pB
   let w1 := pL + w + pR
   let hTag := if pL == 0 && pR == 0 then tagPrefix else joinSuffix tagPrefix "h"
   let (hRef, steps1) := appendAxis2PadSteps inRef dtype c h w pT pB mode constValBits hTag steps0
   if pL == 0 && pR == 0 then
     return (hRef, steps1)
+  if h1 > 0 && h1 <= 128 && w1 <= 128 then
+    let tag := joinSuffix tagPrefix "w"
+    let stepsTr1 := steps1.push {
+      suffix := joinSuffix tag "tr1"
+      op := .transpose #[0, 1, 3, 2]
+      inputRefs := #[hRef]
+      outTy := { shape := #[1, c, w, h1], dtype := dtype }
+    }
+    let trInRef := stepsTr1.size
+    let (padTrRef, steps2) := appendAxis2PadSteps trInRef dtype c w h1 pL pR mode constValBits
+      (joinSuffix tag "pad") stepsTr1
+    let tTy : TensorType := { shape := #[1, c, h1, w1], dtype := dtype }
+    let stepsTr2 := steps2.push {
+      suffix := if !needsFinalCopyGuard then tagPrefix else joinSuffix tag "tr2"
+      op := .transpose #[0, 1, 3, 2]
+      inputRefs := #[padTrRef]
+      outTy := tTy
+    }
+    let tvRef := stepsTr2.size
+    if needsFinalCopyGuard then
+      let stepsGuard := stepsTr2.push {
+        suffix := tagPrefix
+        op := .lut .copy
+        inputRefs := #[tvRef]
+        outTy := tTy
+      }
+      return (stepsGuard.size, stepsGuard)
+    else
+      return (tvRef, stepsTr2)
   let mut steps := steps1
   let hStep := min h1 128
   let nH := ceilDiv h1 hStep
@@ -1116,7 +1158,7 @@ def appendSpatialPadSteps (inRef : Nat) (dtype : DType) (c h w pT pL pB pR : Nat
     return (steps.size, steps)
 
 def lowerSpatialPadSteps (dtype : DType) (plan : PadPlan) (needsFinalCopyGuard : Bool) :
-    Array Wave5CoreStep :=
+    Array TypedCoreStep :=
   if plan.isElided then #[]
   else
     (appendSpatialPadSteps 0 dtype plan.c plan.h plan.w plan.pT plan.pL plan.pB plan.pR
@@ -1188,7 +1230,7 @@ def planDepthToSpaceOp (inShape : Array Nat) (blocksizeAttr? : Option Int) (mode
 
 /-- Pure channel-reorder slice steps for `DepthToSpace` Step 0 (`DCR` or `CRD` -> `(bx, by, cOut)`). -/
 def d2sReordSliceSteps (inRef : Nat) (dtype : DType) (c h w sH sW : Nat)
-    (mode : DepthToSpaceMode) (tagPrefix : String) : Array Wave5CoreStep :=
+    (mode : DepthToSpaceMode) (tagPrefix : String) : Array TypedCoreStep :=
   let p := sH * sW
   let cOut := c / p
   let slChTy : TensorType := { shape := #[1, cOut, h, w], dtype := dtype }
@@ -1210,13 +1252,13 @@ def d2sReordSliceSteps (inRef : Nat) (dtype : DType) (c h w sH sW : Nat)
       outTy := slChTy
     }
 
-/-- Pure rectangular `(sH, sW)` `DepthToSpace` `Wave5CoreStep` builder starting from `inRef`,
+/-- Pure rectangular `(sH, sW)` `DepthToSpace` `TypedCoreStep` builder starting from `inRef`,
     matching legacy `emitRectDepthToSpaceIR` bit-for-bit (including `{lbl}_...` suffixes and
     64B-aligned `<= 128` T-mode tiling). Shared by `DepthToSpace`, bilinear `Resize`, and
     `ConvTranspose`. -/
 def appendRectDepthToSpaceSteps (inRef : Nat) (dtype : DType) (c h w sH sW : Nat)
-    (mode : DepthToSpaceMode) (tagPrefix : String) (steps0 : Array Wave5CoreStep) :
-    Except String (Nat × Array Wave5CoreStep) := do
+    (mode : DepthToSpaceMode) (tagPrefix : String) (steps0 : Array TypedCoreStep) :
+    Except String (Nat × Array TypedCoreStep) := do
   let p := sH * sW
   let cOut := c / p
   let c1 := sH * cOut
@@ -1236,7 +1278,7 @@ def appendRectDepthToSpaceSteps (inRef : Nat) (dtype : DType) (c h w sH sW : Nat
       (s'.size, s')
   let mut steps := steps1
 
-  let appendD2SWBlock := fun (curInRef bh bw : Nat) (tag finalSuf : String) (sts : Array Wave5CoreStep) =>
+  let appendD2SWBlock := fun (curInRef bh bw : Nat) (tag finalSuf : String) (sts : Array TypedCoreStep) =>
     let r1 := sts.size + 1; let r2 := sts.size + 2; let r3 := sts.size + 3
     let r4 := sts.size + 4; let r5 := sts.size + 5
     let sts' := sts
@@ -1313,7 +1355,7 @@ def appendRectDepthToSpaceSteps (inRef : Nat) (dtype : DType) (c h w sH sW : Nat
         }
         pure steps.size
 
-  let appendD2SHBlock := fun (curInRef bh : Nat) (tag finalSuf : String) (sts : Array Wave5CoreStep) =>
+  let appendD2SHBlock := fun (curInRef bh : Nat) (tag finalSuf : String) (sts : Array TypedCoreStep) =>
     let r1 := sts.size + 1; let r2 := sts.size + 2; let r3 := sts.size + 3
     let sts' := sts
       |>.push { suffix := joinSuffix tag "hrs1", op := .reshape #[1, sH, cOut * bh, wOut], inputRefs := #[curInRef], outTy := { shape := #[1, sH, cOut * bh, wOut], dtype := dtype } }
@@ -1354,16 +1396,16 @@ def appendRectDepthToSpaceSteps (inRef : Nat) (dtype : DType) (c h w sH sW : Nat
       pure steps.size
   pure (outRef, steps)
 
-/-- Standalone square `DepthToSpace` `Wave5CoreStep` builder. -/
+/-- Standalone square `DepthToSpace` `TypedCoreStep` builder. -/
 def lowerDepthToSpaceSteps (dtype : DType) (plan : DepthToSpacePlan) :
-    Except String (Array Wave5CoreStep) := do
+    Except String (Array TypedCoreStep) := do
   if plan.isElided then return #[]
   let (_, steps) ← appendRectDepthToSpaceSteps 0 dtype plan.c plan.h plan.w plan.b plan.b plan.mode "" #[]
   pure steps
 
-/-- Standalone rectangular `DepthToSpace` `Wave5CoreStep` builder (used by `ConvTranspose` too). -/
+/-- Standalone rectangular `DepthToSpace` `TypedCoreStep` builder (used by `ConvTranspose` too). -/
 def lowerRectDepthToSpaceSteps (dtype : DType) (c h w sH sW : Nat) (mode : DepthToSpaceMode)
-    (tagPrefix : String := "") : Except String (Array Wave5CoreStep) := do
+    (tagPrefix : String := "") : Except String (Array TypedCoreStep) := do
   let (_, steps) ← appendRectDepthToSpaceSteps 0 dtype c h w sH sW mode tagPrefix #[]
   pure steps
 
@@ -1398,17 +1440,17 @@ def planSpaceToDepthOp (inShape : Array Nat) (blocksizeAttr? : Option Int) :
     isElided := b == 1
   }
 
-/-- Pure `SpaceToDepth` `Wave5CoreStep` builder matching legacy `emitSpaceToDepthIR` bit-for-bit. -/
-def lowerSpaceToDepthSteps (dtype : DType) (plan : SpaceToDepthPlan) : Array Wave5CoreStep := Id.run do
+/-- Pure `SpaceToDepth` `TypedCoreStep` builder matching legacy `emitSpaceToDepthIR` bit-for-bit. -/
+def lowerSpaceToDepthSteps (dtype : DType) (plan : SpaceToDepthPlan) : Array TypedCoreStep := Id.run do
   if plan.isElided then return #[]
   let c := plan.c; let h := plan.h; let w := plan.w; let b := plan.b
   let hOut := h / b
   let wOut := w / b
   let cMid := b * c
   let cOut := b * b * c
-  let mut steps : Array Wave5CoreStep := #[]
+  let mut steps : Array TypedCoreStep := #[]
 
-  let appendS2DWBlock := fun (curInRef bh bw : Nat) (tag : String) (sts0 : Array Wave5CoreStep) => Id.run do
+  let appendS2DWBlock := fun (curInRef bh bw : Nat) (tag : String) (sts0 : Array TypedCoreStep) => Id.run do
     let bwOut := bw / b
     let mut sts := sts0
     sts := sts.push {
@@ -1678,16 +1720,16 @@ def bilinear2xPhaseSixteenths (coordMode : ResizeCoordMode) (sh sw byIdx bxIdx :
   let wx := (bilinear2xAxisQuarters coordMode sw).getD bxIdx #[4]
   wy.toList.flatMap fun qy => wx.toList.map fun qx => qy * qx
 
-/-- Pure nearest-neighbor `Resize`/`Upsample` `Wave5CoreStep` builder matching legacy
+/-- Pure nearest-neighbor `Resize`/`Upsample` `TypedCoreStep` builder matching legacy
     `decodeResizeNodeIR` bit-for-bit (including `{lbl}_...` suffixes and `<= 128` T-mode tiling). -/
 def lowerNearestResizeSteps (dtype : DType) (plan : ResizePlan) :
-    Except String (Array Wave5CoreStep) := do
+    Except String (Array TypedCoreStep) := do
   if plan.isElided then return #[]
   let c := plan.c; let h := plan.h; let w := plan.w
   let sh := plan.sh; let sw := plan.sw
-  let mut steps : Array Wave5CoreStep := #[]
+  let mut steps : Array TypedCoreStep := #[]
 
-  let appendWUpsampleBlock := fun (inRef bh bw : Nat) (tag : String) (sts : Array Wave5CoreStep) =>
+  let appendWUpsampleBlock := fun (inRef bh bw : Nat) (tag : String) (sts : Array TypedCoreStep) =>
     let r1 := sts.size + 1; let r2 := sts.size + 2; let r3 := sts.size + 3
     let r4 := sts.size + 4; let r5 := sts.size + 5
     let sts' := sts
@@ -1758,11 +1800,11 @@ def lowerNearestResizeSteps (dtype : DType) (plan : ResizePlan) :
       |>.push { suffix := "", op := .reshape #[1, c, sh * h, curW], inputRefs := #[u2], outTy := { shape := #[1, c, sh * h, curW], dtype := dtype } }
   pure steps
 
-/-- Pure bilinear 2× `Resize`/`Upsample` `Wave5CoreStep` builder matching legacy
+/-- Pure bilinear 2× `Resize`/`Upsample` `TypedCoreStep` builder matching legacy
     `emitBilinearResize2xIR` bit-for-bit (including `{lbl}_pad`, `{lbl}_w_{by}_{bx}`,
     `{lbl}_p_{by}_{bx}`, `{lbl}_pcat`, and DCR `DepthToSpace` suffixes). -/
 def lowerBilinearResize2xSteps (dtype : DType) (plan : ResizePlan) :
-    Except String (Array Wave5CoreStep) := do
+    Except String (Array TypedCoreStep) := do
   if plan.isElided then return #[]
   let c := plan.c; let h := plan.h; let w := plan.w
   let sh := plan.sh; let sw := plan.sw

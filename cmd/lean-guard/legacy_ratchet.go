@@ -118,7 +118,6 @@ var (
 	ctxVerifiedMapErrorRe         = regexp.MustCompile(`(?:\(\s*←\s*\(\s*(?:lowerVerifiedUnaryOpWithAttrs\?|lowerVerifiedCompositeUnaryCoreOp\?)\s+nd\.opType\s+nd\.attributes\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*"\s*\)|\(\s*(?:lowerVerifiedParamUnaryCoreOp\?\s+nd\.opType\s+nd\.attributes\s+optMin\?\s+optMax\?|lowerVerifiedHighUnaryOp\?\s+nd\.opType\s+nd\.attributes\s+optExp\?|checkVerifiedPassthroughMode\s+nd\.opType\s+\(some\s+tmBs\[0\]!\)|classifyCastTarget\?\s+nd\.attributes|lowerVerifiedCastRuntime\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedReduceOp\?\s+nd\.opType\s+nd\.attributes\s+optAxesInput\?\s+xTy\.shape|lowerVerifiedSoftmaxOp\?\s+nd\.opType\s+nd\.attributes\s+legacySoftmax\s+xTy\.shape|lowerVerifiedLogSoftmaxOp\?\s+nd\.opType\s+nd\.attributes\s+legacySoftmax\s+opts\.allowViewOps\s+xTy\.shape|validateArgExtremumAttrs\?\s+nd\.opType\s+nd\.attributes|lowerVerifiedArgExtremumOp\?\s+nd\.opType\s+nd\.attributes\s+opts\.allowViewOps\s+xTy\.shape)\s*\)\.mapError\s+fun\s+e\s*=>\s*s!"\{ctx\}[^"]*")`)
 	lblWordRe                     = regexp.MustCompile(`\blbl\b`)
 	lblNameFieldRe                = regexp.MustCompile(`^\s*name\s*:=\s*(?:lbl|(?:step|stp)\.nodeName\s+(?:lbl|s!"\{lbl\}\s*")|s!"\{lbl\}\s*")(?:\s*,\s*op\s*:=\s*\.core\s+[A-Za-z_][A-Za-z0-9_']*\s*,\s*inputs\s*:=\s*#\[[^\]\n]*\]\s*,\s*outputs\s*:=\s*#\[[^\]\n]*\])?\s*$`)
-	lblEmitWave5StepsRe           = regexp.MustCompile(`^\s*let\s+\(\s*[A-Za-z_][A-Za-z0-9_']*\s*,\s*nodes'\s*,\s*tyOf'\s*,\s*nextId'\s*\)\s*:=\s*emitWave5StepsIR\s+[A-Za-z_][A-Za-z0-9_']*\s+steps\s+lbl\s+nodes\s+tyOf\s+nextId\s*$`)
 	opTypeParamDeclRe             = regexp.MustCompile(`\(\s*opType\s*:\s*String\s*\)`)
 	emitCompareOpTypeRe           = regexp.MustCompile(`\bemitCompareIR\s+opType\b`)
 	modelWordRe                   = regexp.MustCompile(`\bmodel\b`)
@@ -1412,7 +1411,6 @@ func auditLowerShadowing(allRaw, allMask, allCode []string, allStartInStr []bool
 		"compileOnnx":           true,
 		"nodeNameOrOut":         true,
 		"extractConstantNode":   true,
-		"emitWave5StepsIR":      true,
 	}
 	singlePreLoopLet := map[string]bool{
 		"lookupRuntime":         true,
@@ -1455,7 +1453,6 @@ func auditLowerShadowing(allRaw, allMask, allCode []string, allStartInStr []bool
 		"compileOnnx",
 		"nodeNameOrOut",
 		"extractConstantNode",
-		"emitWave5StepsIR",
 		"lookupRuntime",
 		"materializeFloatConst",
 		"getTy",
@@ -2099,9 +2096,8 @@ func auditPreMatchNodeUses(fnRaw, fnMask, fnCode []string, fnStartInStr []bool, 
 			if trimmed != "let lbl := nodeNameOrOut nd idx" &&
 				rawTrim != `let ctx := s!"node '{lbl}' ({nd.opType})"` &&
 				!isPushedNodeName &&
-				!isEmitTypedCoreStepsCall &&
-				!lblEmitWave5StepsRe.MatchString(fnMask[i]) {
-				return fmt.Errorf("%s: unaudited use of `lbl` outside legacy match arms in decodeOnnxToHighGraph (line +%d): %q — `lbl` may only be bound via `nodeNameOrOut nd idx`, formatted into `ctx`, assigned as a `name := lbl` field inside `nodes := nodes.push {`, passed to pinned `emitTypedCoreSteps`, or passed to `emitWave5StepsIR`",
+				!isEmitTypedCoreStepsCall {
+				return fmt.Errorf("%s: unaudited use of `lbl` outside legacy match arms in decodeOnnxToHighGraph (line +%d): %q — `lbl` may only be bound via `nodeNameOrOut nd idx`, formatted into `ctx`, assigned as a `name := lbl` field inside `nodes := nodes.push {`, or passed to pinned `emitTypedCoreSteps`",
 					rel, i+1, rawTrim)
 			}
 		}

@@ -3,7 +3,6 @@ module
 public import Vane.Frontend.Onnx
 import Vane.Frontend.VerifiedOp
 import Vane.Frontend.VerifiedOpWave3
-import Vane.Frontend.VerifiedOpWave4
 import Vane.Frontend.VerifiedOpWave5
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
@@ -486,30 +485,6 @@ private def computePolyphaseAxisGeometry (dim gridDim : Nat) (minD maxD : Int) :
   let convDim := dim + pt + pb - pk + 1
   (pt, pb, pk, convDim)
 
-/-- Instantiate a pure `Wave5CoreStep` sequence (from `Vane.Frontend.VerifiedOpWave5`) on
-    input SSA value `xVid0` with prefix `lbl`, preserving `{lbl}_...` naming bit-for-bit. -/
-private def emitWave5StepsIR
-    (xVid0 : ValueId) (steps : Array Wave5CoreStep) (lbl : String)
-    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
-    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
-  if steps.isEmpty then
-    return (xVid0, nodes0, tyOf0, nextId0)
-  let mut nodes := nodes0
-  let mut tyOf := tyOf0
-  let baseId := nextId0
-  for k in [:steps.size] do
-    let step := steps[k]!
-    let stepVid := baseId + k
-    let stepInps := step.inputRefs.map fun r => if r == 0 then xVid0 else baseId + (r - 1)
-    nodes := nodes.push {
-      name := step.nodeName lbl
-      op := .core step.op
-      inputs := stepInps
-      outputs := #[(stepVid, step.outTy)]
-    }
-    tyOf := tyOf.push (stepVid, step.outTy)
-  return (baseId + steps.size - 1, nodes, tyOf, baseId + steps.size)
-
 /-- Lower ONNX `ConvTranspose` on 4D `[1, Cin, H, W]` with constant weight `[Cin, Cout/G, kH, kW]`
     and optional constant bias `[Cout]` into verified `CoreOp.conv` + rectangular `DepthToSpace`
     + optional zero-offset `CoreOp.slice`. -/
@@ -730,7 +705,7 @@ private def emitConvTransposeIR
       let d2sSteps ← match lowerRectDepthToSpaceSteps shufInTy.dtype coutPoly hGrid wGrid sh sw d2sMode with
         | .ok sts => pure sts
         | .error e => throw s!"{ctx}: {e}"
-      let (d2sVid, nds', tm', nid') := emitWave5StepsIR shufInVid d2sSteps d2sLbl nodes tyOf nextId
+      let (nds', tm', nid', d2sVid) := emitTypedCoreSteps d2sLbl shufInVid nextId d2sSteps nodes tyOf
       nodes := nds'; tyOf := tm'; nextId := nid'
       if needsFinalCrop then
         let cv := nextId; nextId := nextId + 1
@@ -3079,16 +3054,16 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           let rawTarget ← sc.int64s
           let allowZero := nd.attrInt "allowzero" 0 != 0
           match virt5D.find? fun e => e.1 == inps[0]! with
-          | some (_, base4DVid, base4DShape, shape5D, _, rep) =>
+          | some (_, xVid, base4DShape, shape5D, _, rep) =>
             let gqaPlan ← match planGqa5DReshape base4DShape shape5D rep rawTarget allowZero with
               | .ok p => pure p
               | .error e => throw s!"{ctx}: {e}"
             let steps := lowerGqa5DReshapeSteps gqaPlan
             if steps.isEmpty then
-              valOf := setAssoc valOf out0 base4DVid
+              valOf := setAssoc valOf out0 xVid
               elidedCount := elidedCount + 1
             else
-              let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR base4DVid steps lbl nodes tyOf nextId
+              let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
               nodes := nodes'; tyOf := tyOf'; nextId := nextId'
               valOf := setAssoc valOf out0 outVid
           | none =>
@@ -3297,7 +3272,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             virt5D := virt5D.push (out0, base4DVid, base4DShape, out5D, unsqAx, rep)
             elidedCount := elidedCount + 1
           | none =>
-            let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
             let plan ← match planExpandOp xTy0.shape rawTarget with
               | .ok p => pure p
               | .error e => throw s!"{ctx}: {e}"
@@ -3306,12 +3281,12 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               aliases := setAssoc aliases out0 inps[0]!
               elidedCount := elidedCount + 1
             else
-              let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+              let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
               nodes := nodes'; tyOf := tyOf'; nextId := nextId'
               valOf := setAssoc valOf out0 outVid
         | .tile =>
           if inps.size != 2 then throw s!"{ctx}: Tile requires 2 inputs (input, repeats)"
-          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
           let some rc := lookupAssoc consts inps[1]!
             | throw s!"{ctx}: Tile repeats '{inps[1]!}' must be a constant int64 tensor"
           let rawReps ← rc.int64s
@@ -3323,14 +3298,14 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             aliases := setAssoc aliases out0 inps[0]!
             elidedCount := elidedCount + 1
           else
-            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
         | .pad =>
           if inps.size < 1 then throw s!"{ctx}: Pad missing data input"
           if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
             throw s!"{ctx}: Pad expects at most 4 inputs (data, pads[, constant_value[, axes]]), got {inps.size}"
-          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
           let modeStr ← nd.attrStringChecked "mode" "constant"
           let rawPads ←
             if inps.size >= 2 && !inps[1]!.isEmpty then
@@ -3382,14 +3357,14 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               | .ok _ => false
               | .error _ => true
             let steps := lowerSpatialPadSteps xTy0.dtype plan needsGuard
-            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
       else if let some slKind := parseSpatialLayoutOp? nd.opType then
         match slKind with
         | .depthToSpace =>
           if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
-          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
           let bsAttr? := (nd.attr? "blocksize").map fun a => a.i
           let modeStr ← nd.attrStringChecked "mode" "DCR"
           let plan ← match planDepthToSpaceOp xTy0.shape bsAttr? modeStr with
@@ -3402,12 +3377,12 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             aliases := setAssoc aliases out0 inps[0]!
             elidedCount := elidedCount + 1
           else
-            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
         | .spaceToDepth =>
           if inps.size != 1 then throw s!"{ctx}: SpaceToDepth requires 1 input, got {inps.size}"
-          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
           let bsAttr? := (nd.attr? "blocksize").map fun a => a.i
           let plan ← match planSpaceToDepthOp xTy0.shape bsAttr? with
             | .ok p => pure p
@@ -3417,7 +3392,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             aliases := setAssoc aliases out0 inps[0]!
             elidedCount := elidedCount + 1
           else
-            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
         | .resize | .upsample =>
@@ -3429,7 +3404,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           else
             if inps.size > 2 && !(inps.extract 2 inps.size).all String.isEmpty then
               throw s!"{ctx}: Upsample expects at most 2 inputs (X, scales), got {inps.size}"
-          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
           let hasRoi := !isUpsample && inps.size >= 2 && !inps[1]!.isEmpty
           let scales? : Option (Array Float) ←
             if isUpsample then
@@ -3475,7 +3450,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 match lowerNearestResizeSteps xTy0.dtype plan with
                 | .ok s => pure s
                 | .error e => throw s!"{ctx}: {e}"
-            let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
       else

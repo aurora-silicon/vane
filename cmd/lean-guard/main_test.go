@@ -3593,6 +3593,28 @@ func TestCmdLegacyRatchet(t *testing.T) {
 			wantCode: 1,
 			needle:   "forbidden `instance` declaration/attribute in audited frontend file",
 		},
+		{
+			name: "wave5: legacy emitWave5StepsIR call with lbl rejected (must use pinned emitTypedCoreSteps)",
+			lower: strings.Replace(baseLower,
+				"  else\n    match nd.opType with",
+				"  else\n    let (outVid, nodes', tyOf', nextId') := emitWave5StepsIR xVid0 steps lbl nodes tyOf nextId\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 1,
+			needle:   "unaudited use of `lbl` outside legacy match arms",
+		},
+		{
+			name: "wave5: pinned emitTypedCoreSteps call with lbl passes",
+			lower: strings.Replace(baseLower,
+				"  else\n    match nd.opType with",
+				"  else\n    let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf\n    match nd.opType with", 1),
+			verified: baseVerified,
+			allow:    baseAllow,
+			proofs:   baseProofs,
+			wantCode: 0,
+			needle:   "[PASS] legacy-ratchet:",
+		},
 	}
 
 	for _, tc := range cases {
