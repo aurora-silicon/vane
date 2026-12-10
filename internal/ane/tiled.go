@@ -1,7 +1,6 @@
 package ane
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,8 +14,8 @@ import (
 	"github.com/aurora-silicon/vane/internal/ref"
 )
 
-// TileManifestVersion is the only supported 2D spatial tile manifest schema version.
-const TileManifestVersion = 1
+// TileManifestVersion is the unified v2 spatial tile manifest schema version.
+const TileManifestVersion = ChainManifestVersionV2
 
 const (
 	// TileRowAlign is the required ANE ABI v3 FP16 row-stride alignment in bytes.
@@ -40,13 +39,13 @@ type TileTensorSpec struct {
 
 // TileProgramSpec describes one ABI v3 HWX tile program pre-loaded once on its own fd.
 type TileProgramSpec struct {
-	Name        string `json:"name"`
-	HWX         string `json:"hwx"`
-	SectionsDir string `json:"sections_dir,omitempty"`
-	InH         int    `json:"in_h"`
-	InW         int    `json:"in_w"`
-	OutH        int    `json:"out_h"`
-	OutW        int    `json:"out_w"`
+	Name     string `json:"name"`
+	HWX      string `json:"hwx"`
+	Manifest string `json:"manifest,omitempty"`
+	InH      int    `json:"in_h"`
+	InW      int    `json:"in_w"`
+	OutH     int    `json:"out_h"`
+	OutW     int    `json:"out_w"`
 }
 
 // TileSpec describes one tile execution, its signed input halo window, output crop,
@@ -66,13 +65,15 @@ type TileSpec struct {
 
 // TileManifest describes a 2D spatially tiled ABI v3 HWX execution grid.
 type TileManifest struct {
-	Version    int               `json:"version"`
-	Input      TileTensorSpec    `json:"input"`
-	Output     TileTensorSpec    `json:"output"`
-	BorderMode string            `json:"border_mode,omitempty"`
-	Programs   []TileProgramSpec `json:"programs"`
-	Tiles      []TileSpec        `json:"tiles"`
-	BaseDir    string            `json:"-"`
+	Version              int               `json:"version"`
+	RequiresNonNaNInputs bool              `json:"requires_non_nan_inputs,omitempty"`
+	RequiresNeNormInputs bool              `json:"requires_ne_norm_inputs,omitempty"`
+	Input                TileTensorSpec    `json:"input"`
+	Output               TileTensorSpec    `json:"output"`
+	BorderMode           string            `json:"border_mode,omitempty"`
+	Programs             []TileProgramSpec `json:"programs"`
+	Tiles                []TileSpec        `json:"tiles"`
+	BaseDir              string            `json:"-"`
 }
 
 // TiledExecOptions configures 2D spatially tiled execution and optional reference checking.
@@ -324,32 +325,18 @@ func ValidateTileManifest(m *TileManifest) error {
 	return nil
 }
 
-// ParseTileManifest decodes either a legacy v1 tile manifest JSON or a unified v2
-// chain.json with kind="spatial_tile", records baseDir for resolving relative HWX/sections
-// paths, and validates all fields and tile partition invariants.
+// ParseTileManifest decodes a unified v2 chain.json with kind="spatial_tile",
+// records baseDir for resolving relative HWX paths, and validates all fields and
+// tile partition invariants.
 func ParseTileManifest(data []byte, baseDir string) (*TileManifest, error) {
-	var env struct {
-		Version int `json:"version"`
-	}
-	if err := json.Unmarshal(data, &env); err == nil && env.Version == ChainManifestVersionV2 {
-		cm, err := ParseChainManifest(data, baseDir)
-		if err != nil {
-			return nil, err
-		}
-		if cm.EffectiveKind() != ChainKindSpatialTile {
-			return nil, fmt.Errorf("tile manifest version 2 requires kind %q, got %q", ChainKindSpatialTile, cm.EffectiveKind())
-		}
-		return cm.AsTileManifest()
-	}
-	var m TileManifest
-	if err := strictUnmarshalJSON(data, &m, "parse tile manifest"); err != nil {
+	cm, err := ParseChainManifest(data, baseDir)
+	if err != nil {
 		return nil, err
 	}
-	m.BaseDir = baseDir
-	if err := ValidateTileManifest(&m); err != nil {
-		return nil, err
+	if cm.EffectiveKind() != ChainKindSpatialTile {
+		return nil, fmt.Errorf("tile manifest version %d requires kind %q, got %q", ChainManifestVersionV2, ChainKindSpatialTile, cm.EffectiveKind())
 	}
-	return &m, nil
+	return cm.AsTileManifest()
 }
 
 // LoadTileManifest reads and parses a 2D spatial tile manifest JSON file from disk.
@@ -724,7 +711,7 @@ func ExecuteTiled(
 		resolvedAltInput = opts.AltInput
 	}
 
-	// Phase 1: Host-side HWX/section loading and chip consistency validation before opening any fd.
+	// Phase 1: Host-side HWX loading and chip consistency validation before opening any fd.
 	type preparedProgram struct {
 		spec     TileProgramSpec
 		asset    hwxAsset
@@ -745,7 +732,7 @@ func ExecuteTiled(
 			return nil, TiledReport{}, fmt.Errorf("program %q output layout: %w", ps.Name, err)
 		}
 
-		asset, err := loadHWXAsset(manifest.BaseDir, ps.HWX, ps.SectionsDir)
+		asset, err := loadHWXAsset(manifest.BaseDir, ps.HWX)
 		if err != nil {
 			return nil, TiledReport{}, fmt.Errorf("program %q %w", ps.Name, err)
 		}

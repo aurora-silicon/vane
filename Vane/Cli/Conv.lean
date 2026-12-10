@@ -14,6 +14,7 @@ open Vane.Lut
 open Vane.Conv
 open Vane.Graph
 open Vane.VerifiedHwx
+open Vane.UnifiedChain
 
 private structure CompiledConv1x1 where
   target : Target
@@ -28,6 +29,7 @@ private structure CompiledConv1x1 where
   l2UseBytes : Nat
   kernelBytes : Nat
   verified : VerifiedHwx
+  chain : VerifiedUnifiedChain
 
 private structure CompiledConv3x3 where
   target : Target
@@ -43,6 +45,7 @@ private structure CompiledConv3x3 where
   l2UseBytes : Nat
   kernelBytes : Nat
   verified : VerifiedHwx
+  chain : VerifiedUnifiedChain
 
 private def compileConv1x1Verified
     (target : Target) (shape : Conv1x1Shape) (weights : ByteArray)
@@ -59,8 +62,9 @@ private def compileConv1x1Verified
     stripMode := .off
     outputs := #[if isLinear then "linear" else "conv1x1"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
-  let vh ← sealHwxWithTarget target cm.hwx cm.sections
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
+  let some vh := uc.stageHwx[0]?
+    | throw "compile-conv1x1: internal error: empty sealed chain"
   let lutBytes? : Option ByteArray ← match act with
     | .lut ls => pure (some (← buildLutTable ls).bytes)
     | _ => pure none
@@ -84,6 +88,7 @@ private def compileConv1x1Verified
     l2UseBytes := cm.machine.l2PeakBytes
     kernelBytes := cm.machine.kernelBytes
     verified := vh
+    chain := uc
   }
 
 private def compileConv3x3Verified
@@ -101,8 +106,9 @@ private def compileConv3x3Verified
     stripMode := .off
     outputs := #["conv3x3"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
-  let vh ← sealHwxWithTarget target cm.hwx cm.sections
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
+  let some vh := uc.stageHwx[0]?
+    | throw "compile-conv3x3: internal error: empty sealed chain"
   let lutBytes? : Option ByteArray ← match act with
     | .lut ls => pure (some (← buildLutTable ls).bytes)
     | _ => pure none
@@ -132,27 +138,22 @@ private def compileConv3x3Verified
     l2UseBytes := cm.machine.l2PeakBytes
     kernelBytes := cm.machine.kernelBytes
     verified := vh
+    chain := uc
   }
 
 private def renderConv1x1ManifestJson (compiled : CompiledConv1x1) (opLabel : String := "conv1x1")
     (weightFormat : String := "fp16") : String :=
   let info := compiled.verified.info
-  let secs := compiled.verified.sections
   let sh := compiled.shape
   let t := compiled.tiling
   let lutLine := if compiled.lutBytes.isSome then "  \"lut_file\": \"lut.bin\",\n" else ""
   let wfLine := if weightFormat != "fp16" then s!"  \"weight_format\": \"{escapeJsonString weightFormat}\",\n" else ""
   "{\n" ++
   s!"  \"op\": \"{escapeJsonString opLabel}\",\n" ++
+  renderVerifiedManifestMetaJson compiled.chain ++
   wfLine ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   "  \"shape\": {\n" ++
   s!"    \"h\": {sh.h},\n" ++
   s!"    \"w\": {sh.w},\n" ++
@@ -191,24 +192,18 @@ private def renderConv1x1ManifestJson (compiled : CompiledConv1x1) (opLabel : St
 
 private def renderConv3x3ManifestJson (compiled : CompiledConv3x3) (weightFormat : String := "fp16") : String :=
   let info := compiled.verified.info
-  let secs := compiled.verified.sections
   let sh := compiled.shape
   let t := compiled.tiling
   let lutLine := if compiled.lutBytes.isSome then "  \"lut_file\": \"lut.bin\",\n" else ""
   let wfLine := if weightFormat != "fp16" then s!"  \"weight_format\": \"{escapeJsonString weightFormat}\",\n" else ""
   "{\n" ++
   "  \"op\": \"conv3x3\",\n" ++
+  renderVerifiedManifestMetaJson compiled.chain ++
   wfLine ++
   s!"  \"mode\": \"{sh.mode.name}\",\n" ++
   s!"  \"effective_mode\": \"{sh.effMode.name}\",\n" ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   "  \"shape\": {\n" ++
   s!"    \"h\": {sh.h},\n" ++
   s!"    \"w\": {sh.w},\n" ++
@@ -436,7 +431,7 @@ public def cmdCompileConv1x1 (args : List String) : IO UInt32 := do
   let manifest := renderConv1x1ManifestJson compiled "conv1x1" wfName
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir compiled.verified manifest compiled.lutBytes
+    writeVerifiedHwxBundle dir compiled.chain manifest compiled.lutBytes
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
     return 1
@@ -631,7 +626,7 @@ public def cmdCompileLinear (args : List String) : IO UInt32 := do
   let manifest := renderConv1x1ManifestJson compiled "linear" wfName
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir compiled.verified manifest compiled.lutBytes
+    writeVerifiedHwxBundle dir compiled.chain manifest compiled.lutBytes
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
     return 1
@@ -859,7 +854,7 @@ public def cmdCompileConv3x3 (args : List String) : IO UInt32 := do
   let manifest := renderConv3x3ManifestJson compiled wfName
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir compiled.verified manifest compiled.lutBytes
+    writeVerifiedHwxBundle dir compiled.chain manifest compiled.lutBytes
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{dirStr}': {e}"
     return 1

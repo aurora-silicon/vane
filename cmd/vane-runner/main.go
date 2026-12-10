@@ -66,14 +66,14 @@ func (f optFloatFlag) Ptr() *float64 {
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  vane-runner probe [--abi N] [--device PATH] [--json]")
-	fmt.Fprintln(w, "  vane-runner run --hwx PATH [--sections-dir DIR] [--manifest PATH] [--input PATH]... [--alt-input PATH]... [--output-out PATH]...")
+	fmt.Fprintln(w, "  vane-runner run --hwx PATH [--manifest PATH] [--input PATH]... [--alt-input PATH]... [--output-out PATH]...")
 	fmt.Fprintln(w, "                  [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                  [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
 	fmt.Fprintln(w, "  vane-runner run-chain --chain PATH [--input PATH]... [--alt-input PATH]... [--output-out PATH]...")
 	fmt.Fprintln(w, "                        [--expected PATH]... [--runs N] [--warmup N] [--in-place] [--pipeline] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                        [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
 	fmt.Fprintln(w, "  vane-runner run-tiled --manifest PATH [--input PATH] [--alt-input PATH] [--output-out PATH]")
-	fmt.Fprintln(w, "                        [--expected PATH] [--runs N] [--warmup N] [--in-place] [--atol F] [--rtol F]")
+	fmt.Fprintln(w, "                        [--expected PATH] [--runs N] [--warmup N] [--in-place] [--pipeline] [--atol F] [--rtol F]")
 	fmt.Fprintln(w, "                        [--max-ulp N] [--device PATH] [--json] [--json-out PATH]")
 	fmt.Fprintln(w, "  vane-runner run-anec --anec PATH [--input PATH]... [--alt-input PATH]... [--output-out PATH]")
 	fmt.Fprintln(w, "                       [--expected PATH] [--runs N] [--warmup N] [--atol F] [--rtol F]")
@@ -242,7 +242,6 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	hwxPath := fs.String("hwx", "", "Path to HWX program file")
-	sectionsDir := fs.String("sections-dir", "", "Directory containing the 4 host-built LOAD sections")
 	manifestPath := fs.String("manifest", "", "Optional compiled manifest.json for unpacking packed multi-output HWX surfaces")
 	var inputPaths stringSliceFlag
 	fs.Var(&inputPaths, "input", "Input binary file (repeatable in HWX input surface order)")
@@ -277,14 +276,9 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var sections map[uint32][]byte
-	if *sectionsDir != "" {
-		sections, err = ane.LoadSectionsFromDir(*sectionsDir)
-	} else {
-		sections, err = ane.BuildSectionsFromHWX(hwxBytes)
-	}
+	sections, err := ane.BuildSectionsFromHWX(hwxBytes)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: load/build sections: %v\n", err)
+		fmt.Fprintf(stderr, "error: build sections: %v\n", err)
 		return 1
 	}
 
@@ -304,6 +298,15 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	var manifestOutputs []ane.StageLogicalOutput
+	if *manifestPath != "" {
+		manifestOutputs, err = ane.LoadStageOutputsManifest(*manifestPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+
 	maxULP := common.maxULPPtr()
 
 	fd, caps, err := ane.DiscoverDevice(tr, common.device, expectedChip)
@@ -316,15 +319,6 @@ func cmdRun(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
-	}
-
-	var manifestOutputs []ane.StageLogicalOutput
-	if *manifestPath != "" {
-		manifestOutputs, err = ane.LoadStageOutputsManifest(*manifestPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
 	}
 
 	multiPacked := len(manifestOutputs) > 1

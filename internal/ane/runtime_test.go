@@ -458,14 +458,14 @@ func TestPoisonBytesAndLoadHWXAssetErrors(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if _, err := loadHWXAsset(dir, "missing.hwx", ""); err == nil || !strings.Contains(err.Error(), "read HWX") {
+	if _, err := loadHWXAsset(dir, "missing.hwx"); err == nil || !strings.Contains(err.Error(), "read HWX") {
 		t.Fatalf("expected missing HWX error, got %v", err)
 	}
 	badHWX := filepath.Join(dir, "bad.hwx")
 	if err := os.WriteFile(badHWX, []byte{1, 2, 3}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadHWXAsset(dir, "bad.hwx", ""); err == nil || !strings.Contains(err.Error(), "truncated") {
+	if _, err := loadHWXAsset(dir, "bad.hwx"); err == nil || !strings.Contains(err.Error(), "truncated") {
 		t.Fatalf("expected truncated HWX error, got %v", err)
 	}
 }

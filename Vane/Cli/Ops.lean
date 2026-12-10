@@ -18,10 +18,11 @@ open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.VerifiedHwx
+open Vane.UnifiedChain
 
 private def compilePeVerified
     (target : Target) (peOp : PeOp) (dims zDims : TensorDims) :
-    Except String CompiledPe := do
+    Except String (CompiledPe × VerifiedUnifiedChain) := do
   let (gInputs, nodeInputs, nodeOp) : Array GraphInput × Array String × NodeOp :=
     match peOp with
     | .binary binOp _ _ rev =>
@@ -37,11 +38,11 @@ private def compilePeVerified
     stripMode := .off
     outputs := #["pe"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
   let (tiling, direct, outDims) := match cm.machine.tasks[0]?.map (·.tilePlan) with
     | some (.pe tp) => (tp.tiling, tp.direct, tp.outDims)
     | _ => (default, false, dims)
-  pure {
+  pure ({
     target := target
     op := peOp
     outDims := outDims
@@ -51,11 +52,11 @@ private def compilePeVerified
     hwx := cm.hwx
     info := cm.info
     sections := cm.sections
-  }
+  }, uc)
 
 private def compileNeActVerified
     (target : Target) (act : NeActSpec) (c h w : Nat) :
-    Except String CompiledNeAct := do
+    Except String (CompiledNeAct × VerifiedUnifiedChain) := do
   let dims : TensorDims := { c := c, h := h, w := w }
   let gSpec : GraphSpec := {
     target := target
@@ -65,14 +66,14 @@ private def compileNeActVerified
     stripMode := .off
     outputs := #["lut"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
   let lutPayload? : Option LutPayload ← match act with
     | .lut ls => some <$> buildLutTable ls
     | _ => pure none
   let (tiling, direct) := match cm.machine.tasks[0]?.map (·.tilePlan) with
     | some (.neAct tp _) => (tp.tiling, tp.direct)
     | _ => (default, false)
-  pure {
+  pure ({
     target := target
     act := act
     c := c
@@ -85,9 +86,9 @@ private def compileNeActVerified
     hwx := cm.hwx
     info := cm.info
     sections := cm.sections
-  }
+  }, uc)
 
-private def compilePoolVerified (spec : PoolSpec) : Except String CompiledPool := do
+private def compilePoolVerified (spec : PoolSpec) : Except String (CompiledPool × VerifiedUnifiedChain) := do
   let (backend, gh, gw) ← resolvePoolBackend spec
   let outDims : TensorDims := { c := spec.dims.c, h := gh.out, w := gw.out }
   let gSpec : GraphSpec := {
@@ -101,9 +102,9 @@ private def compilePoolVerified (spec : PoolSpec) : Except String CompiledPool :
     stripMode := .off
     outputs := #["pool"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
   let direct := (cm.machine.tasks[0]?.map fun t => t.tilePlan.direct).getD false
-  pure {
+  pure ({
     spec := spec
     backend := backend
     outDims := outDims
@@ -112,9 +113,9 @@ private def compilePoolVerified (spec : PoolSpec) : Except String CompiledPool :
     hwx := cm.hwx
     info := cm.info
     sections := cm.sections
-  }
+  }, uc)
 
-private def compileReduceVerified (spec : ReduceSpec) : Except String CompiledReduce := do
+private def compileReduceVerified (spec : ReduceSpec) : Except String (CompiledReduce × VerifiedUnifiedChain) := do
   let (backend, outDims) ← resolveReduceBackend spec
   let gSpec : GraphSpec := {
     target := spec.target
@@ -124,9 +125,9 @@ private def compileReduceVerified (spec : ReduceSpec) : Except String CompiledRe
     stripMode := .off
     outputs := #["reduce"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
   let direct := (cm.machine.tasks[0]?.map fun t => t.tilePlan.direct).getD false
-  pure {
+  pure ({
     spec := spec
     backend := backend
     outDims := outDims
@@ -135,11 +136,11 @@ private def compileReduceVerified (spec : ReduceSpec) : Except String CompiledRe
     hwx := cm.hwx
     info := cm.info
     sections := cm.sections
-  }
+  }, uc)
 
 private def compileViewVerified
     (target : Target) (opKind : String) (plan : ViewPlan)
-    (perm? : Option (Array Nat)) (axis? : Option Nat) : Except String CompiledView := do
+    (perm? : Option (Array Nat)) (axis? : Option Nat) : Except String (CompiledView × VerifiedUnifiedChain) := do
   let mut inputs : Array (ValueId × String × TensorType) := #[]
   let mut nodes : Array (IRNode AneOp) := #[]
   let mut nodeMeta : Array AneNodeMeta := #[]
@@ -289,10 +290,11 @@ private def compileViewVerified
     defaultPlacement := .auto
     nodeMeta := nodeMeta
   }
-  let (_, cm) ← compileAneProgram aneProg .off false
+  let (finalAne, cm) ← compileAneProgram aneProg .off false
+  let uc ← sealUnifiedSingle aneProg cm finalAne
   let viewPlans := cm.machine.tasks.filterMap fun t =>
     match t.tilePlan with | .dmaView tp _ _ _ => some tp | _ => none
-  pure {
+  pure ({
     target := target
     plan := plan
     taskPlans := viewPlans
@@ -300,9 +302,9 @@ private def compileViewVerified
     hwx := cm.hwx
     info := cm.info
     sections := cm.sections
-  }
+  }, uc)
 
-private def compileMatmulVerified (target : Target) (spec : MatmulSpec) : Except String CompiledMatmul := do
+private def compileMatmulVerified (target : Target) (spec : MatmulSpec) : Except String (CompiledMatmul × VerifiedUnifiedChain) := do
   validateMatmulSpec spec
   let aDims : TensorDims :=
     if spec.transposeA then { c := spec.b * spec.k, h := 1, w := spec.m }
@@ -321,14 +323,14 @@ private def compileMatmulVerified (target : Target) (spec : MatmulSpec) : Except
     stripMode := .off
     outputs := #["matmul"]
   }
-  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let (_, cm, uc) ← compileVerifiedGraphSpec gSpec
   let firstTiling := match cm.machine.tasks.findSome? fun t =>
       match t.tilePlan with | .neMatmul tp => some tp.tiling | _ => none with
     | some t => t
     | none => default
   let direct := cm.machine.tasks.all fun t =>
     match t.tilePlan with | .neMatmul tp => tp.direct | _ => true
-  pure {
+  pure ({
     target := target
     spec := spec
     tiling := firstTiling
@@ -339,24 +341,18 @@ private def compileMatmulVerified (target : Target) (spec : MatmulSpec) : Except
     hwx := cm.hwx
     info := cm.info
     sections := cm.sections
-  }
+  }, uc)
 
-private def renderPeManifestJson (compiled : CompiledPe) (vh : VerifiedHwx) (peOpLabel : String) : String :=
+private def renderPeManifestJson (compiled : CompiledPe) (vh : VerifiedHwx) (uc : VerifiedUnifiedChain) (peOpLabel : String) : String :=
   let info := vh.info
-  let secs := vh.sections
   let t := compiled.tiling
   let m := peTileM compiled.op.isTwoSource t.k t.tileHeight
   "{\n" ++
   "  \"op\": \"pe\",\n" ++
+  renderVerifiedManifestMetaJson uc ++
   s!"  \"pe_op\": \"{escapeJsonString peOpLabel}\",\n" ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   "  \"tiling\": {\n" ++
   s!"    \"k\": {t.k},\n" ++
   s!"    \"m\": {m},\n" ++
@@ -375,9 +371,8 @@ private def renderPeManifestJson (compiled : CompiledPe) (vh : VerifiedHwx) (peO
   "  ]\n" ++
   "}\n"
 
-private def renderNeActManifestJson (compiled : CompiledNeAct) (vh : VerifiedHwx) : String :=
+private def renderNeActManifestJson (compiled : CompiledNeAct) (vh : VerifiedHwx) (uc : VerifiedUnifiedChain) : String :=
   let info := vh.info
-  let secs := vh.sections
   let t := compiled.tiling
   let lutExtra := match compiled.lutPayload with
     | none => ""
@@ -390,15 +385,10 @@ private def renderNeActManifestJson (compiled : CompiledNeAct) (vh : VerifiedHwx
       shiftLine
   "{\n" ++
   "  \"op\": \"ne_act\",\n" ++
+  renderVerifiedManifestMetaJson uc ++
   s!"  \"act\": \"{escapeJsonString compiled.act.name}\",\n" ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   lutExtra ++
   "  \"tiling\": {\n" ++
   s!"    \"log_ne\": {t.logNE},\n" ++
@@ -421,21 +411,15 @@ private def renderNeActManifestJson (compiled : CompiledNeAct) (vh : VerifiedHwx
   "  ]\n" ++
   "}\n"
 
-private def renderPoolManifestJson (compiled : CompiledPool) (vh : VerifiedHwx) : String :=
+private def renderPoolManifestJson (compiled : CompiledPool) (vh : VerifiedHwx) (uc : VerifiedUnifiedChain) : String :=
   let info := vh.info
-  let secs := vh.sections
   let sp := compiled.spec
   "{\n" ++
   s!"  \"op\": \"{sp.op.opName}\",\n" ++
+  renderVerifiedManifestMetaJson uc ++
   s!"  \"backend\": \"{compiled.backend.name}\",\n" ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   "  \"pool\": {\n" ++
   s!"    \"kh\": {sp.kh}, \"kw\": {sp.kw}, \"sh\": {sp.sh}, \"sw\": {sp.sw},\n" ++
   s!"    \"pad\": \"{escapeJsonString sp.pad.name}\",\n" ++
@@ -453,23 +437,17 @@ private def renderPoolManifestJson (compiled : CompiledPool) (vh : VerifiedHwx) 
   "  ]\n" ++
   "}\n"
 
-private def renderReduceManifestJson (compiled : CompiledReduce) (vh : VerifiedHwx) : String :=
+private def renderReduceManifestJson (compiled : CompiledReduce) (vh : VerifiedHwx) (uc : VerifiedUnifiedChain) : String :=
   let info := vh.info
-  let secs := vh.sections
   let sp := compiled.spec
   "{\n" ++
   "  \"op\": \"reduce\",\n" ++
+  renderVerifiedManifestMetaJson uc ++
   s!"  \"reduce_op\": \"{sp.op.name}\",\n" ++
   s!"  \"axes\": \"{sp.axes.name}\",\n" ++
   s!"  \"backend\": \"{compiled.backend.name}\",\n" ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   s!"  \"eps_f16\": {sp.eps.toNat},\n" ++
   s!"  \"direct\": {if compiled.direct then "true" else "false"},\n" ++
   s!"  \"l2_use_bytes\": {compiled.l2UseBytes},\n" ++
@@ -483,24 +461,18 @@ private def renderReduceManifestJson (compiled : CompiledReduce) (vh : VerifiedH
   "  ]\n" ++
   "}\n"
 
-private def renderViewManifestJson (compiled : CompiledView) (vh : VerifiedHwx) : String :=
+private def renderViewManifestJson (compiled : CompiledView) (vh : VerifiedHwx) (uc : VerifiedUnifiedChain) : String :=
   let info := vh.info
-  let secs := vh.sections
   let pl := compiled.plan
   let outS := pl.outShape
   let copyItems := pl.copies.toList.map fun cp =>
     s!"    \{\"n\": {cp.n}, \"c\": {cp.c}, \"h\": {cp.h}, \"w\": {cp.w}, \"in_off\": {cp.inOff}, \"out_off\": {cp.outOff}, \"transpose_cw\": {if cp.transposeCW then "true" else "false"}}"
   "{\n" ++
   "  \"op\": \"view\",\n" ++
+  renderVerifiedManifestMetaJson uc ++
   s!"  \"view_op\": \"{escapeJsonString pl.opName}\",\n" ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   s!"  \"out_shape\": [{outS.n}, {outS.c}, {outS.h}, {outS.w}],\n" ++
   "  \"copies\": [\n" ++
   String.intercalate ",\n" copyItems ++ "\n" ++
@@ -516,20 +488,14 @@ private def renderViewManifestJson (compiled : CompiledView) (vh : VerifiedHwx) 
   "  ]\n" ++
   "}\n"
 
-private def renderMatmulManifestJson (compiled : CompiledMatmul) (vh : VerifiedHwx) : String :=
+private def renderMatmulManifestJson (compiled : CompiledMatmul) (vh : VerifiedHwx) (uc : VerifiedUnifiedChain) : String :=
   let info := vh.info
-  let secs := vh.sections
   let sp := compiled.spec
   "{\n" ++
   "  \"op\": \"matmul\",\n" ++
+  renderVerifiedManifestMetaJson uc ++
   s!"  \"target\": \"{info.target.name}\",\n" ++
   "  \"hwx\": \"program.hwx\",\n" ++
-  "  \"sections\": {\n" ++
-  "    \"generic\": {\"file\": \"generic.bin\", \"size\": " ++ toString secs.generic.size ++ "},\n" ++
-  "    \"operation\": {\"file\": \"operation.bin\", \"size\": " ++ toString secs.operation.size ++ "},\n" ++
-  "    \"procedure\": {\"file\": \"procedure.bin\", \"size\": " ++ toString secs.procedure.size ++ "},\n" ++
-  "    \"text_properties\": {\"file\": \"text-properties.bin\", \"size\": " ++ toString secs.textProperties.size ++ "}\n" ++
-  "  },\n" ++
   "  \"matmul\": {\n" ++
   s!"    \"b\": {sp.b}, \"m\": {sp.m}, \"k\": {sp.k}, \"n\": {sp.n},\n" ++
   s!"    \"transpose_a\": {if sp.transposeA then "true" else "false"},\n" ++
@@ -705,18 +671,17 @@ public def cmdCompilePe (args : List String) : IO UInt32 := do
     | .ok o => pure o
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compilePeVerified target peOp dims zDims with
+  let (compiled, uc) ← match compilePeVerified target peOp dims zDims with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-pe failed: {e}"; return 1
 
-  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-    | .ok v => pure v
-    | .error e => IO.eprintln s!"error: compile-pe failed: {e}"; return 1
+  let some vh := uc.stageHwx[0]?
+    | do IO.eprintln "error: compile-pe failed: empty sealed chain"; return 1
 
-  let manifest := renderPeManifestJson compiled vh opLow
+  let manifest := renderPeManifestJson compiled vh uc opLow
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir vh manifest
+    writeVerifiedHwxBundle dir uc manifest
   catch e =>
     IO.eprintln s!"error: failed to write PE outputs to '{dirStr}': {e}"
     return 1
@@ -840,18 +805,17 @@ public def cmdCompileLut (args : List String) : IO UInt32 := do
     | .ok dims => pure dims
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileNeActVerified target act c h w with
+  let (compiled, uc) ← match compileNeActVerified target act c h w with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-lut failed: {e}"; return 1
 
-  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-    | .ok v => pure v
-    | .error e => IO.eprintln s!"error: compile-lut failed: {e}"; return 1
+  let some vh := uc.stageHwx[0]?
+    | do IO.eprintln "error: compile-lut failed: empty sealed chain"; return 1
 
-  let manifest := renderNeActManifestJson compiled vh
+  let manifest := renderNeActManifestJson compiled vh uc
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir vh manifest (compiled.lutPayload.map (·.bytes))
+    writeVerifiedHwxBundle dir uc manifest (compiled.lutPayload.map (·.bytes))
   catch e =>
     IO.eprintln s!"error: failed to write LUT outputs to '{dirStr}': {e}"
     return 1
@@ -1002,18 +966,17 @@ public def cmdCompilePool (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compilePoolVerified spec with
+  let (compiled, uc) ← match compilePoolVerified spec with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-pool failed: {e}"; return 1
 
-  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-    | .ok v => pure v
-    | .error e => IO.eprintln s!"error: compile-pool failed: {e}"; return 1
+  let some vh := uc.stageHwx[0]?
+    | do IO.eprintln "error: compile-pool failed: empty sealed chain"; return 1
 
-  let manifest := renderPoolManifestJson compiled vh
+  let manifest := renderPoolManifestJson compiled vh uc
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir vh manifest
+    writeVerifiedHwxBundle dir uc manifest
   catch e =>
     IO.eprintln s!"error: failed to write pool outputs to '{dirStr}': {e}"
     return 1
@@ -1119,18 +1082,17 @@ public def cmdCompileReduce (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileReduceVerified spec with
+  let (compiled, uc) ← match compileReduceVerified spec with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-reduce failed: {e}"; return 1
 
-  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-    | .ok v => pure v
-    | .error e => IO.eprintln s!"error: compile-reduce failed: {e}"; return 1
+  let some vh := uc.stageHwx[0]?
+    | do IO.eprintln "error: compile-reduce failed: empty sealed chain"; return 1
 
-  let manifest := renderReduceManifestJson compiled vh
+  let manifest := renderReduceManifestJson compiled vh uc
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir vh manifest
+    writeVerifiedHwxBundle dir uc manifest
   catch e =>
     IO.eprintln s!"error: failed to write reduce outputs to '{dirStr}': {e}"
     return 1
@@ -1302,18 +1264,17 @@ public def cmdCompileView (args : List String) : IO UInt32 := do
     | .ok p => pure p
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileViewVerified target opRaw.toLower plan perm? axis? with
+  let (compiled, uc) ← match compileViewVerified target opRaw.toLower plan perm? axis? with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-view failed: {e}"; return 1
 
-  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-    | .ok v => pure v
-    | .error e => IO.eprintln s!"error: compile-view failed: {e}"; return 1
+  let some vh := uc.stageHwx[0]?
+    | do IO.eprintln "error: compile-view failed: empty sealed chain"; return 1
 
-  let manifest := renderViewManifestJson compiled vh
+  let manifest := renderViewManifestJson compiled vh uc
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir vh manifest
+    writeVerifiedHwxBundle dir uc manifest
   catch e =>
     IO.eprintln s!"error: failed to write view outputs to '{dirStr}': {e}"
     return 1
@@ -1409,18 +1370,17 @@ public def cmdCompileMatmul (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileMatmulVerified target spec with
+  let (compiled, uc) ← match compileMatmulVerified target spec with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-matmul failed: {e}"; return 1
 
-  let vh ← match sealHwxWithTarget target compiled.hwx compiled.sections with
-    | .ok v => pure v
-    | .error e => IO.eprintln s!"error: compile-matmul failed: {e}"; return 1
+  let some vh := uc.stageHwx[0]?
+    | do IO.eprintln "error: compile-matmul failed: empty sealed chain"; return 1
 
-  let manifest := renderMatmulManifestJson compiled vh
+  let manifest := renderMatmulManifestJson compiled vh uc
   let dir := System.FilePath.mk dirStr
   try
-    writeVerifiedHwxBundle dir vh manifest
+    writeVerifiedHwxBundle dir uc manifest
   catch e =>
     IO.eprintln s!"error: failed to write matmul outputs to '{dirStr}': {e}"
     return 1

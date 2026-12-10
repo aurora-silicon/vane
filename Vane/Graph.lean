@@ -606,10 +606,10 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
     let oNm := outNames[oi]!
     let some ov := lookupAssoc nameToVid oNm
       | throw s!"graph output[{oi}] '{oNm}' not found among graph nodes"
-    -- For single-output graphs where the output aliases a graph input, insert an explicit copy.
-    -- For multi-output graphs (`outNames.size >= 2`), `MemoryPlan` packs all logical outputs into
-    -- the single ABI v3 HWX output surface (handling direct zero-copy or `pack_out` DMA stores).
-    if outNames.size == 1 && spec.inputs.any (fun inp => inp.name == oNm) then
+    -- Whenever an output aliases a graph input (single-output OR multi-output), insert an
+    -- explicit identity copy node so every output is produced by a DAG node and passes
+    -- `extractDagOutputs` / `VerifiedUnifiedChain` semantic translation validation cleanly.
+    if spec.inputs.any (fun inp => inp.name == oNm) then
       let some d := lookupAssoc nameToDims oNm
         | throw s!"graph output[{oi}] '{oNm}' missing dimensions"
       let cv := nextVid; nextVid := nextVid + 1

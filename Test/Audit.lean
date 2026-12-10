@@ -591,25 +591,25 @@ def requiredClosureHashes : List (Name × String) := [
   --               some (yCore.data ⟨Vane.Spec.flatIdx4D (Vane.Spec.coreDagOutDims g2 hCore) ch.val r.val col.val,
   --                 hsh ▸ Vane.Spec.flatIdx4D_lt (Vane.Spec.coreDagOutDims g2 hCore) ch r col⟩)
   (`Vane.Proofs.s_e2e_core_to_hwx_unfolded, "101786744cb530a5d82a8b83ef3e54961621bad3f43aa333dfca4d99bd9f2cfd"),
-  (`Vane.Proofs.concurrent_deadlock_free, "2d0fc9cb46d05f592619f8840ea946486c3910bf513917caa84aea3cdf4b2078"),
-  (`Vane.Proofs.concurrent_race_free, "20a9c5b808c59831194d52c5a0c6e6336f98bf4ac5b616054f0101c929667211"),
-  (`Vane.Proofs.concurrent_trace_serializable, "81682335c48a9712eff884dbf72d96220c193a41e75d2e784411d1ed514f9d25"),
-  (`Vane.Proofs.e2e_core_to_hwx_concurrent_sound, "2db760b9ee34a758bbcfb7d636d619875d7782ab89e74d75fe6dd781a5ee90d0"),
-  (`Vane.Proofs.s_e2e_core_to_hwx_concurrent_unfolded, "79c48deee76f17337e7bd46371a7f52bfb88b59ee1a4e9fb455c15c200210b0a"),
-  (`Vane.Proofs.Sync.computeSynchronization_complete, "2bbf45f6fe55d65d0d069438dc5d74fe47b6a260668739bb1365079734d32c7f"),
-  (`Vane.Proofs.Sync.computeSynchronization_verifyPairwiseHazards, "834565d48ae7d73ee49bb67f56599c33051151060a05958ad6d65226f61cb5e0"),
-  (`Vane.Proofs.runProgramConcurrent_eq_runProgram, "8a6f1b39809103c95b8237284f0b77c69cb4edefc02cfe434bdf9c6648b2ad0b"),
-  (`Vane.Proofs.s_e2e_core_to_hwx_machine_concurrent_unfolded, "1354396f4bcf9b92f2f3300cc8a1a2fb72d9892f55196a396f7dc389bca48b02"),
+  (`Vane.Proofs.concurrent_deadlock_free, "6389edf339bbd8244fb5389383d004697a46b2798614fdcd25dcc6c4182c6ed6"),
+  (`Vane.Proofs.concurrent_race_free, "e96558efe3b20e0bcd355186c8c5fde6a2a775a464f6837a9437352d10446698"),
+  (`Vane.Proofs.concurrent_trace_serializable, "fd29abbfe2af1a6ab5b254a3c49703c74dbe7c5d34c889f0efb24236ad4fc131"),
+  (`Vane.Proofs.e2e_core_to_hwx_concurrent_sound, "af48b5f1bd993ddefba40e2f4f2011055cac2574a6f3d6f0fa1dfdb0230eb857"),
+  (`Vane.Proofs.s_e2e_core_to_hwx_concurrent_unfolded, "d70bbf277edfc370874d58f0e15fcf77650c4ee189b53d20c2cb8a00acea6005"),
+  (`Vane.Proofs.Sync.computeSynchronization_complete, "f5d5f9c44189e97b084add8669b7501d2e3659704097b6aef93dfe4e21d0d8ea"),
+  (`Vane.Proofs.Sync.computeSynchronization_verifyPairwiseHazards, "f389df51e01979dcb26bd284ae73cc605af8de15d1044907c23ce8f701b3dc85"),
+  (`Vane.Proofs.runProgramConcurrent_eq_runProgram, "4ffcbfcf8a7fbcbfa06d4c925ca48ec7e7d669a2f9b87064c49a7b1d4debc870"),
+  (`Vane.Proofs.s_e2e_core_to_hwx_machine_concurrent_unfolded, "c349cfc7a31899f81be178ea66ede6e9522c8583a7caae26685aac6f5135f7d4"),
   (`Vane.Proofs.backend_strip_dag_sound, "b381320905b4ce865d2b04b199fd28aaa67edf63c430670f673feb1691263b8b"),
   (`Vane.Proofs.s_c2_strip_dag_unfolded, "5a42beb2494841f294c141b61ffbffed5ec4f17ff4c5b8f6280ef754dd401fe5"),
-  (`Vane.Proofs.e2e_core_to_hwx_strip_concurrent_sound, "ae93df981d92fea152ca2cb24b5df60dd76be7bee29174fd6efa4905ad1163bb"),
-  (`Vane.Proofs.s_e2e_core_to_hwx_strip_concurrent_unfolded, "5cba5f1ac2f8273de8284420a73592384280ba78b7b8ba9a188179be1ec26149"),
-  (`Vane.Proofs.e2e_strict_verified_concurrent_sound, "cd54f66799149b666d606cddc77dda4bb05abe198834a06d276166f25afe8286"),
-  (`Vane.Proofs.s_e2e_strict_verified_concurrent_unfolded, "21b51654430314f0ddba1f8584d8fe778b287636f71390c2e925bcdae6ab5c9d"),
-  (`Vane.Proofs.e2e_strict_verified_ane_concurrent_sound, "34a3834c4604969b598dd7559a544a27111a2db0156e3b0bf909f6ddac718d8b"),
-  (`Vane.Proofs.s_e2e_strict_verified_ane_concurrent_unfolded, "c6792b7b0cee1c8a34b2a89ad3bbcd95955056d60574d6d91a02afe39671ac78"),
-  (`Vane.Proofs.e2e_strict_verified_core_direct_concurrent_sound, "bcb70ae8762931987fa133dfdf0430208646e62ed3e6b47f09d70a04fa136f49"),
-  (`Vane.Proofs.s_e2e_strict_verified_core_direct_concurrent_unfolded, "d939e3e55d3cb90ad15699f6cb5e4f468183fb6a1dc8ee18dc9349af0b24b9e3"),
+  (`Vane.Proofs.e2e_core_to_hwx_strip_concurrent_sound, "f494f1bb9a5dafc731daff35f600197b8b01f325c6f742e04b0aaa69d80b68f7"),
+  (`Vane.Proofs.s_e2e_core_to_hwx_strip_concurrent_unfolded, "1137adc68286e6361ffe7c167f2466b895987285e92544d9cab88071247f729c"),
+  (`Vane.Proofs.e2e_strict_verified_concurrent_sound, "27360ea754cb45feb6e657a0e6e2b9fc96daccd2794ac793ac39769f4eb8234a"),
+  (`Vane.Proofs.s_e2e_strict_verified_concurrent_unfolded, "6bf37b638d3887fe0f078dd08128740168d8354c8fbf06f3ad52852cefb8f38d"),
+  (`Vane.Proofs.e2e_strict_verified_ane_concurrent_sound, "c1b53010a6e0868cc02239ddf6b63572d5a00e1ed7fc7c434955eeff7815fcc1"),
+  (`Vane.Proofs.s_e2e_strict_verified_ane_concurrent_unfolded, "c5c5072720f13d2ab69d1da95def47f798af1c1e9986b25fa7598aae0e38ed9d"),
+  (`Vane.Proofs.e2e_strict_verified_core_direct_concurrent_sound, "278f701f740d0029de7b3694a1e097a456547490e83516dcec349201f1589611"),
+  (`Vane.Proofs.s_e2e_strict_verified_core_direct_concurrent_unfolded, "2d5956f9c88376664c6c804e0ecd13e3baf6bc98ae96d0396f7535a3008b5013"),
   (`Vane.Proofs.coreFusionAllLawsInhabited, "ffd884c4dcb79bcbb6ed3a673fc9ba2afb3273455e8b1d1c639b6afaad869da8"),
   (`Vane.Proofs.highFusionLawsInhabited, "79585f22e44647409a7131878c63c5725a1b942014d2ec2ab9dfde313270c908"),
   (`Vane.Proofs.fuseConvAddBiasCore_wf, "e51657262f626293418617621e613711bc593534d3deb4b3ba7ae62bb84112f8"),
@@ -626,17 +626,17 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.fuseConvActCore_bitExact_coreFp16Sem, "c7949df2c1f495855e3c192aa853157c93aa24641f19d226272255ae15b61407"),
   (`Vane.Proofs.matmulTranspose4D_bitExact_coreFp16Sem, "356dc4d4e50b3bd754176adddb468f40cc1b2988f788ee6377ecba4e30d6a2a9"),
   (`Vane.Proofs.fuseMatmulTranspose4D_bitExact_coreFp16Sem, "a4dc944b3491e0154463cc48bec6731e3829d7501f76de664dcedd93025e9a8e"),
-  (`Vane.Proofs.e2e_strict_verified_fused_concurrent_sound, "30ed303c91ca8bcd00a22c1bc29978a5a516c7f6c414010ea221c4d36dce6626"),
+  (`Vane.Proofs.e2e_strict_verified_fused_concurrent_sound, "7672cb68dc3316c146ccc0090ceb6d0ff23914a1d6b041db2ff2c61c8347abe8"),
   (`Vane.Proofs.fusion_concrete_firing_witnesses, "05e118a4e9e43548e73cfc25dfb0f9f5629ee0e2cb74409d70cd23604747e9d3"),
   (`Vane.Proofs.evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs, "389f5355a400bf5d38d56188c41a4030598abd9fcc188c67b4ef21640b607aa9"),
-  (`Vane.Proofs.verifyTiled_e2e_concurrent_sound, "901a59543880bc3902e5e49ad6717f10f9b122893d44b8334113f768b2facd8a"),
-  (`Vane.Proofs.s_verifyTiled_e2e_concurrent_unfolded, "2874b3ba1d0002626c144aef06a7232b29b9629512eef50267898104e2bd191b"),
-  (`Vane.Proofs.e2e_core_to_tiled_concurrent_sound, "a1a91c5d08c2fba9afd8dbb73d00f7a11a803d843e517aad763e8a3977e06d08"),
-  (`Vane.Proofs.s_e2e_core_to_tiled_concurrent_unfolded, "bfdc53ac671a126074f662a099968deb4602fcc58a07b24694ec52c5bdd0a7e3"),
-  (`Vane.Proofs.verifyChain_e2e_concurrent_spec, "00f17572ee08c0df38df3c4257d27ab86eb503b3ec235ee668b41a67edae2b6b"),
-  (`Vane.Proofs.verifyChain_e2e_concurrent_sound, "bccd27d676c350b60cc9da69ad8ba4bfb66a2ad68f9fca3d96b289299b7a05c8"),
-  (`Vane.Proofs.e2e_core_to_chain_concurrent_spec, "d20dc47d28d89f024a304a2d976e829ebac3b811b9573af9e759e4a83ba21c2e"),
-  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "83927d7cdde721d2291aff471ef43aafec35c0cd75675bf3198822aa35f3d915"),
+  (`Vane.Proofs.verifyTiled_e2e_concurrent_sound, "051ec93bc76d3acb6c3d3fd8be2fe394a2f53254b37b29db98ca186f6f06ee4b"),
+  (`Vane.Proofs.s_verifyTiled_e2e_concurrent_unfolded, "d380edfcb1320e4101577458ee6188c6f4a2127f6cf210876f47b0807b4794a7"),
+  (`Vane.Proofs.e2e_core_to_tiled_concurrent_sound, "f707f7213f2c56ad88f4a9db2320cbd3b1e5b8d6a5428baec2cf85972e7adea9"),
+  (`Vane.Proofs.s_e2e_core_to_tiled_concurrent_unfolded, "3bc9c52a06465a55a06bcf4f43ae5a762493efda4ef1dca7669496d5317a7578"),
+  (`Vane.Proofs.verifyChain_e2e_concurrent_spec, "4a2def7543f0361164051c80d180e53f11c72e25a98ad557dccb41424d522ef8"),
+  (`Vane.Proofs.verifyChain_e2e_concurrent_sound, "361ae52d04db249c6661e04e13092b628e36bac5620d38c8323c5aea367330a9"),
+  (`Vane.Proofs.e2e_core_to_chain_concurrent_spec, "041de8fcffacc06f024028a9876b28e875f0283b6835d877484daf7ca8ca1d15"),
+  (`Vane.Proofs.e2e_core_to_chain_concurrent_sound, "20aec8a8614e0b74262da41979b123fcef3b2aee907ae0d75c3bdf6c0522ffff"),
   (`Vane.Proofs.lowerVerifiedUnaryOp_coreFp16Sem_sound, "5531e4eb3f5b4f80158ea2fd2c3509761e9743ee010c64b81a0c1129a0b514fa"),
   (`Vane.Proofs.lowerVerifiedUnaryOpWithAttrs?_sound, "ba4ba0d61b5559d072f9f4fe9f4d7ffe7082da30001be8451951367e1160936c"),
   (`Vane.Proofs.lowerVerifiedBinaryOp_coreFp16Sem_sound, "a28ded66bc8cd1101f5a5ceb5d37218e1cfc1b04a85b62cec57b803976756591"),
@@ -648,8 +648,8 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.evalOnnxScalarUnaryFp16_isSome, "8b6bc5ef48236bdab30a651912387c7919c627e24898d8d373781c6cfd3817e3"),
   (`Vane.Proofs.evalOnnxScalarBinaryFp16_isSome, "61e6544c97aa2f4be1c0b5d09623a1fece658cee66f78febf0bdd447ce8b3c25"),
   (`Vane.Proofs.evalOnnxTensor_nonvacuous, "5e4012f53126952b290bf53bde0d8820b06cb58cf809e6aa26938126ff7f83ca"),
-  (`Vane.Proofs.verifyTiledWithViews_e2e_concurrent_sound, "4a675bb8ae963c1a362573d260f9d331c5f0fac8062cb0dc0deb728fa5b61f8e"),
-  (`Vane.Proofs.e2e_core_to_tiledWithViews_concurrent_sound, "9b3595199ed8823d71f5f5e7a2ee9a1bf30c7aef0c1b91944fedde2aadd7ee72"),
+  (`Vane.Proofs.verifyTiledWithViews_e2e_concurrent_sound, "1fd3f8a9380bb78063efdeff84f16a52838cf5f56084e97b80c9250ca3a5e1ae"),
+  (`Vane.Proofs.e2e_core_to_tiledWithViews_concurrent_sound, "676755e5b517d4f842c3f3d0eee05e4960ca12904a75f99e8e89659b42e7721b"),
   (`Vane.Proofs.wave2_paramUnaryCore_sound, "0343606161babe34d32049777eaff0605e2d06742752386977e2c18b2938118b"),
   (`Vane.Proofs.wave2_compositeUnaryCore_sound, "38cb1c64b02f154d7a23380a0cbf9c034c2812bea0108c2b1b9fad93615f511e"),
   (`Vane.Proofs.wave2_highUnary_sound, "5c6ee9d1e9b432b29236ab8d8b7a98e322f7a1e1349e3c7616c9ccb996859491"),
@@ -658,7 +658,7 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave2_disjoint_wave1, "b2231894904d6acddde5910f37114550fcfa1b83cde15bc95c013d4febbc9c65"),
   (`Vane.Proofs.verifiedOnnxOpsWave2_complete, "b36e0eb7c2784cbeea14b8bd06313d853df6454b1759f16f71cda6f5fd874627"),
   (`Vane.Proofs.wave2_nonvacuous, "bcde384cf6692da3a5265a1beb05f657e6e9a7254505eadc74b97ca7e98cec00"),
-  (`Vane.Proofs.unifiedChain_e2e_concurrent_sound, "6e8441de1246d8496263fd74e55d168b49fe014f3af34130bd5fae21a2b9b8ca"),
+  (`Vane.Proofs.unifiedChain_e2e_concurrent_sound, "3003f5bb20a3c51e7b3dcd6d536ed41cca22eb7986daba596f69692bd680de1f"),
   (`Vane.Proofs.wave3_compare_sound, "49f61ad71da081707dd16f8ccb7011d81b30e1af3172e180741ff35f2569ca9d"),
   (`Vane.Proofs.wave3_logic_sound, "e231ee5a9326dc4803c4269adc4ad12dfc77f6c6b7b22e49631ced2fa3b6e1ab"),
   (`Vane.Proofs.wave3_where_sound, "33fffa9b4b0d5366dd6819cef6d2cd4fb03dfdc0d76aa1f51d3d91b60ff5c0b3"),
@@ -1297,6 +1297,13 @@ def isConstType (e : Expr) (n : Name) : Bool :=
   | .const c [] => c == n
   | _ => false
 
+def isOptConstType (e : Expr) (n : Name) : Bool :=
+  let e := e.consumeMData
+  let inner :=
+    if e.isAppOfArity ``optParam 2 then e.appFn!.appArg!.consumeMData
+    else e
+  isConstType inner n
+
 def isOptOptionByteArray (e : Expr) : Bool :=
   let e := e.consumeMData
   let inner :=
@@ -1306,10 +1313,12 @@ def isOptOptionByteArray (e : Expr) : Bool :=
 
 inductive EmitParamSpec where
   | exactConst (name : Name)
+  | optConst (name : Name)
   | optOptionByteArray
 
 def EmitParamSpec.describe : EmitParamSpec → String
   | .exactConst n => toString n
+  | .optConst n => s!"optParam {n}"
   | .optOptionByteArray => "optParam (Option ByteArray)"
 
 inductive EmitReturnSpec where
@@ -1322,6 +1331,7 @@ def EmitReturnSpec.describe : EmitReturnSpec → String
 
 def matchEmitParamSpec (e : Expr) : EmitParamSpec → Bool
   | .exactConst n => isConstType e n
+  | .optConst n => isOptConstType e n
   | .optOptionByteArray => isOptOptionByteArray e
 
 def isIOOf (e : Expr) (p : Expr → Bool) : Bool :=
@@ -1409,28 +1419,16 @@ def cliEmitSanctionedPublic : List CliEmitSpec := [
   { name := `Vane.Cli.writeVerifiedHwxBundle
     params := [
       .exactConst `System.FilePath,
-      .exactConst `Vane.VerifiedHwx.VerifiedHwx,
+      .exactConst `Vane.UnifiedChain.VerifiedUnifiedChain,
       .exactConst `String,
       .optOptionByteArray
-    ]
-    ret := .ioUnit },
-  { name := `Vane.Cli.writeVerifiedDemoBundle
-    params := [
-      .exactConst `System.FilePath,
-      .exactConst `Vane.VerifiedHwx.VerifiedDemoHwx,
-      .exactConst `String
     ]
     ret := .ioUnit },
   { name := `Vane.Cli.writeVerifiedUnifiedChain
     params := [
       .exactConst `System.FilePath,
-      .exactConst `Vane.UnifiedChain.VerifiedUnifiedChain
-    ]
-    ret := .ioNatString },
-  { name := `Vane.Cli.writeHwxSealedChain
-    params := [
-      .exactConst `System.FilePath,
-      .exactConst `Vane.UnifiedChain.HwxSealedChain
+      .exactConst `Vane.UnifiedChain.VerifiedUnifiedChain,
+      .optConst `Vane.UnifiedChain.ChainVerificationLabel
     ]
     ret := .ioNatString }
 ]
@@ -1572,7 +1570,7 @@ def checkForbiddenOleanExtPure
 
 /-- Guard 6a: Disk writes (`IO.FS.writeBinFile`, `IO.FS.writeFile`, `IO.FS.withFile`, `IO.FS.Handle.*`)
 across `Vane.*` and `Main` are restricted strictly to `Vane.Cli.Emit`, plus `IO.FS.writeBinFile`
-only in `Vane.Cli.Inspect.{cmdSections, cmdSimHwx}` and `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir`. -/
+only in `Vane.Cli.Inspect.cmdSimHwx` and `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir`. -/
 def checkCliFsWritesPure (decls : Array (Name × Name × Array Name)) : Array String := Id.run do
   let mut errs : Array String := #[]
   for (m, declName, refs) in decls do
@@ -1582,7 +1580,7 @@ def checkCliFsWritesPure (decls : Array (Name × Name × Array Name)) : Array St
       if !isForbiddenFsWrite r then continue
       let allowedWriteBin :=
         r == `IO.FS.writeBinFile && (
-          (m == `Vane.Cli.Inspect && (u == `Vane.Cli.cmdSections || u == `Vane.Cli.cmdSimHwx)) ||
+          (m == `Vane.Cli.Inspect && u == `Vane.Cli.cmdSimHwx) ||
           (m == `Vane.Frontend.SafeTensors && u == `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir))
       if !allowedWriteBin then
         errs := errs.push s!"{m}: {u} references forbidden disk-write primitive `{r}` outside Vane.Cli.Emit"
@@ -1604,7 +1602,7 @@ def checkCliInspectStrLitsPure (strLits : Array (Name × String)) : Array String
         errs := errs.push s!"Vane.Cli.Inspect: {u} contains forbidden target artifact `{b}` in string literal {repr lit}"
   return errs
 
-/-- Guard 6c: `Vane.Cli.Emit` exported non-private declarations must be EXACTLY the 4 sanctioned
+/-- Guard 6c: `Vane.Cli.Emit` exported non-private declarations must be EXACTLY the 2 sanctioned
 sealed writers (`cliEmitSanctionedPublic`), each pinned to its exact arity, explicit parameter
 types, and exact return type (`IO Unit` or `IO (Nat × String)`), with zero `export` aliases
 (`Lean.aliasExtension`). -/
@@ -2135,7 +2133,6 @@ def boundariesSelfTest : Except String Unit := do
   assertNoErr "CLI FS writes valid" <|
     checkCliFsWritesPure #[
       (`Vane.Cli.Emit, `Vane.Cli.writeBundleFiles, #[`IO.FS.writeBinFile, `IO.FS.writeFile]),
-      (`Vane.Cli.Inspect, `Vane.Cli.cmdSections, #[`IO.FS.writeBinFile]),
       (`Vane.Cli.Inspect, `Vane.Cli.cmdSimHwx, #[`IO.FS.writeBinFile]),
       (`Vane.Frontend.SafeTensors, `Vane.Frontend.SafeTensors.SafeTensorsFile.exportFp16Dir, #[`IO.FS.writeBinFile]),
       (`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.readFile])
@@ -2146,8 +2143,11 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "Main writeBinFile rejected"
     (checkCliFsWritesPure #[(`Main, `main, #[`IO.FS.writeBinFile])])
     "forbidden disk-write primitive `IO.FS.writeBinFile`"
-  assertErrContains "Inspect writeFile rejected"
-    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdSections, #[`IO.FS.writeFile])])
+  assertErrContains "Inspect deleted cmdSections writeBinFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdSections, #[`IO.FS.writeBinFile])])
+    "forbidden disk-write primitive `IO.FS.writeBinFile`"
+  assertErrContains "Inspect cmdSimHwx writeFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdSimHwx, #[`IO.FS.writeFile])])
     "forbidden disk-write primitive `IO.FS.writeFile`"
   assertErrContains "Inspect unauthorized decl writeBinFile rejected"
     (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdEvil, #[`IO.FS.writeBinFile])])
@@ -2164,13 +2164,13 @@ def boundariesSelfTest : Except String Unit := do
   assertNoErr "Inspect strLits valid" <|
     checkCliInspectStrLitsPure #[
       (`Vane.Cli.cmdSimHwx, "error: --hwx <program.hwx> is required"),
-      (`Vane.Cli.cmdSections, "generic.bin")
+      (`Vane.Cli.cmdSimHwx, "sim-hwx: out=")
     ]
   assertErrContains "Inspect .hwx literal rejected"
-    (checkCliInspectStrLitsPure #[(`Vane.Cli.cmdSections, "program.hwx")])
+    (checkCliInspectStrLitsPure #[(`Vane.Cli.cmdSimHwx, "program.hwx")])
     "forbidden target artifact `.hwx`"
   assertErrContains "Inspect chain.json literal rejected"
-    (checkCliInspectStrLitsPure #[(`Vane.Cli.cmdSections, "chain.json")])
+    (checkCliInspectStrLitsPure #[(`Vane.Cli.cmdSimHwx, "chain.json")])
     "forbidden target artifact `chain.json`"
 
   let mkArrow (a b : Expr) : Expr := .forallE `_ a b .default
@@ -2178,6 +2178,8 @@ def boundariesSelfTest : Except String Unit := do
   let cString := Expr.const `String []
   let cNat := Expr.const ``Nat []
   let cByteArray := Expr.const ``ByteArray []
+  let cUnified := Expr.const `Vane.UnifiedChain.VerifiedUnifiedChain []
+  let cVerLabel := Expr.const `Vane.UnifiedChain.ChainVerificationLabel []
   let cIOUnit := Expr.app (Expr.const ``IO []) (Expr.const ``Unit [])
   let cIONatString := Expr.app (Expr.const ``IO [])
     (Expr.app (Expr.app (Expr.const ``Prod [Level.zero, Level.zero]) cNat) cString)
@@ -2185,15 +2187,14 @@ def boundariesSelfTest : Except String Unit := do
     Expr.app (Expr.app (Expr.const ``optParam [Level.succ Level.zero])
       (Expr.app (Expr.const ``Option [Level.zero]) cByteArray))
       (Expr.app (Expr.const ``Option.none [Level.zero]) cByteArray)
+  let cOptVerLabel :=
+    Expr.app (Expr.app (Expr.const ``optParam [Level.succ Level.zero]) cVerLabel)
+      (Expr.const `Vane.UnifiedChain.ChainVerificationLabel.semantic [])
   let validEmitPublic : Array (Name × Expr) := #[
     (`Vane.Cli.writeVerifiedHwxBundle,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedHwx []) (mkArrow cString (mkArrow cOptLut cIOUnit)))),
-    (`Vane.Cli.writeVerifiedDemoBundle,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedDemoHwx []) (mkArrow cString cIOUnit))),
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cString (mkArrow cOptLut cIOUnit)))),
     (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.VerifiedUnifiedChain []) cIONatString)),
-    (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIONatString))
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel cIONatString)))
   ]
   assertNoErr "Emit public API valid" (checkCliEmitPublicPure validEmitPublic false)
   assertErrContains "Emit export alias rejected"
@@ -2202,28 +2203,40 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "Emit unauthorized public writer rejected"
     (checkCliEmitPublicPure (validEmitPublic.push (`Vane.Cli.writeRawHwx, mkArrow cFilePath (mkArrow cByteArray cIOUnit))) false)
     "unauthorized public declaration `Vane.Cli.writeRawHwx`"
+  assertErrContains "Emit re-introduced writeHwxSealedChain rejected"
+    (checkCliEmitPublicPure (validEmitPublic.push (`Vane.Cli.writeHwxSealedChain,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIONatString))) false)
+    "unauthorized public declaration `Vane.Cli.writeHwxSealedChain`"
+  assertErrContains "Emit re-introduced writeVerifiedDemoBundle rejected"
+    (checkCliEmitPublicPure (validEmitPublic.push (`Vane.Cli.writeVerifiedDemoBundle,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedDemoHwx []) (mkArrow cString cIOUnit)))) false)
+    "unauthorized public declaration `Vane.Cli.writeVerifiedDemoBundle`"
+  assertErrContains "Emit downgrading writeVerifiedHwxBundle to VerifiedHwx rejected"
+    (checkCliEmitPublicPure (validEmitPublic.set! 0 (`Vane.Cli.writeVerifiedHwxBundle,
+      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedHwx []) (mkArrow cString (mkArrow cOptLut cIOUnit))))) false)
+    "parameter #2 does not match pinned type `Vane.UnifiedChain.VerifiedUnifiedChain`"
   assertErrContains "Emit extra RawBuf param rejected"
-    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain [])
-        (mkArrow (Expr.const `Vane.Cli.RawBuf []) cIONatString)))) false)
-    "has 3 parameter(s), expected exactly 2"
+    (checkCliEmitPublicPure (validEmitPublic.set! 1 (`Vane.Cli.writeVerifiedUnifiedChain,
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel
+        (mkArrow (Expr.const `Vane.Cli.RawBuf []) cIONatString))))) false)
+    "has 4 parameter(s), expected exactly 3"
   assertErrContains "Emit aliased Array UInt8 param rejected"
-    (checkCliEmitPublicPure (validEmitPublic.set! 1 (`Vane.Cli.writeVerifiedDemoBundle,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.VerifiedHwx.VerifiedDemoHwx [])
-        (mkArrow (Expr.app (Expr.const ``Array [Level.zero]) (Expr.const ``UInt8 [])) cIOUnit)))) false)
+    (checkCliEmitPublicPure (validEmitPublic.set! 0 (`Vane.Cli.writeVerifiedHwxBundle,
+      mkArrow cFilePath (mkArrow cUnified
+        (mkArrow (Expr.app (Expr.const ``Array [Level.zero]) (Expr.const ``UInt8 [])) (mkArrow cOptLut cIOUnit))))) false)
     "parameter #3 does not match pinned type `String`"
   assertErrContains "Emit missing sealed token rejected"
-    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow cString cIONatString))) false)
-    "parameter #2 does not match pinned type `Vane.UnifiedChain.HwxSealedChain`"
+    (checkCliEmitPublicPure (validEmitPublic.set! 1 (`Vane.Cli.writeVerifiedUnifiedChain,
+      mkArrow cFilePath (mkArrow cString (mkArrow cOptVerLabel cIONatString)))) false)
+    "parameter #2 does not match pinned type `Vane.UnifiedChain.VerifiedUnifiedChain`"
   assertErrContains "Emit higher-order return type rejected"
-    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain [])
-        (Expr.app (Expr.const ``IO []) (mkArrow cByteArray cIOUnit))))) false)
+    (checkCliEmitPublicPure (validEmitPublic.set! 1 (`Vane.Cli.writeVerifiedUnifiedChain,
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel
+        (Expr.app (Expr.const ``IO []) (mkArrow cByteArray cIOUnit)))))) false)
     "return type does not match pinned `IO (Nat × String)`"
   assertErrContains "Emit wrong IO Unit return type rejected"
-    (checkCliEmitPublicPure (validEmitPublic.set! 3 (`Vane.Cli.writeHwxSealedChain,
-      mkArrow cFilePath (mkArrow (Expr.const `Vane.UnifiedChain.HwxSealedChain []) cIOUnit))) false)
+    (checkCliEmitPublicPure (validEmitPublic.set! 1 (`Vane.Cli.writeVerifiedUnifiedChain,
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel cIOUnit)))) false)
     "return type does not match pinned `IO (Nat × String)`"
 
   -- 7. On-disk Vane/**/*.lean coverage check

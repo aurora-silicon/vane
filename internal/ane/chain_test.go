@@ -276,39 +276,23 @@ func writeStageFile(t *testing.T, dir, rel string, data []byte) string {
 	return p
 }
 
-func writeSectionsDir(t *testing.T, dir string, hwx []byte) {
-	t.Helper()
-	secs, err := BuildSectionsFromHWX(hwx)
-	if err != nil {
-		t.Fatalf("BuildSectionsFromHWX: %v", err)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for kind, fname := range SectionFilenames {
-		if err := os.WriteFile(filepath.Join(dir, fname), secs[kind], 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestExecuteChainLinearTwoStageCopyAndInPlace(t *testing.T) {
 	dir := t.TempDir()
 	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}})
 	// Put output at surface 0 and input at surface 1 on stage 1 to verify direction-order independence.
 	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 2, size: 64}, {dir: 1, size: 64}})
 	writeStageFile(t, dir, "s0/program.hwx", hwx0)
-	writeSectionsDir(t, filepath.Join(dir, "s0/sections"), hwx0)
 	writeStageFile(t, dir, "s1/program.hwx", hwx1)
 
 	manifestJSON := `{
-		"version": 1,
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
 		"inputs": [{"name": "x", "bytes": 64}],
 		"stages": [
 			{
 				"name": "s0",
 				"hwx": "s0/program.hwx",
-				"sections_dir": "s0/sections",
 				"inputs": [{"from": "input", "index": 0}]
 			},
 			{
@@ -433,37 +417,44 @@ func TestExecuteChainUNetSkipDAGMultiOutput(t *testing.T) {
 	// Stage 0 (s0_enc): 1 input (64B) -> 1 packed output surface (128B: out0=enc [0,64), out1=skip [64,128))
 	// Stage 1 (s1_mid): 1 input (64B from s0_enc:0) -> 1 output surface (64B, no manifest)
 	// Stage 2 (s2_dec): 2 inputs (64B from s1_mid:0, 64B from s0_enc:1 skip) -> 1 packed output surface (128B: y_main [0,64), y_aux [64,128))
-	writeStageFile(t, dir, "s0/program.hwx", buildSyntheticHWX(ChipH16, []syntheticSurface{
+	hwx0 := buildSyntheticHWX(ChipH16, []syntheticSurface{
 		{dir: 1, size: 64},
 		{dir: 2, size: 128},
-	}))
-	writeStageFile(t, dir, "s0/manifest.json", []byte(`{
+	})
+	man0 := []byte(`{
 		"target": "h16",
 		"outputs": [
 			{"name": "enc", "offset": 0, "bytes": 64},
 			{"name": "skip", "offset": 64, "bytes": 64}
 		]
-	}`))
+	}`)
+	writeStageFile(t, dir, "s0/program.hwx", hwx0)
+	writeStageFile(t, dir, "s0/manifest.json", man0)
 
-	writeStageFile(t, dir, "s1/program.hwx", buildSyntheticHWX(ChipH16, []syntheticSurface{
+	hwx1 := buildSyntheticHWX(ChipH16, []syntheticSurface{
 		{dir: 1, size: 64},
 		{dir: 2, size: 64},
-	}))
+	})
+	writeStageFile(t, dir, "s1/program.hwx", hwx1)
 
-	writeStageFile(t, dir, "s2/program.hwx", buildSyntheticHWX(ChipH16, []syntheticSurface{
+	hwx2 := buildSyntheticHWX(ChipH16, []syntheticSurface{
 		{dir: 1, size: 64},
 		{dir: 1, size: 64},
 		{dir: 2, size: 128},
-	}))
-	writeStageFile(t, dir, "s2/manifest.json", []byte(`{
+	})
+	man2 := []byte(`{
 		"outputs": [
 			{"name": "y_main", "offset": 0, "bytes": 64},
 			{"name": "y_aux", "offset": 64, "bytes": 64}
 		]
-	}`))
+	}`)
+	writeStageFile(t, dir, "s2/program.hwx", hwx2)
+	writeStageFile(t, dir, "s2/manifest.json", man2)
 
 	chainJSON := `{
-		"version": 1,
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
 		"inputs": [{"name": "x", "bytes": 64}],
 		"stages": [
 			{
@@ -605,12 +596,16 @@ func TestExecuteChainUNetSkipDAGMultiOutput(t *testing.T) {
 
 func TestExecuteChainWarmupAltInputAndRepeatability(t *testing.T) {
 	dir := t.TempDir()
-	writeStageFile(t, dir, "s0.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}}))
-	writeStageFile(t, dir, "s1.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}}))
+	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}})
+	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}})
+	writeStageFile(t, dir, "s0.hwx", hwx0)
+	writeStageFile(t, dir, "s1.hwx", hwx1)
 
 	manifest := &ChainManifest{
-		Version: 1,
-		Inputs:  []ChainInputSpec{{Name: "x", Bytes: 64}},
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "x", Bytes: 64}},
 		Stages: []ChainStageSpec{
 			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
 			{Name: "s1", HWX: "s1.hwx", Inputs: []ChainStageInputSource{{From: "stage", Stage: "s0", Output: 0}}},
@@ -708,7 +703,8 @@ func TestExecuteChainResourceCleanupOnFailure(t *testing.T) {
 		}))
 	}
 	manifest := &ChainManifest{
-		Version: 1,
+		Version: ChainManifestVersionV2,
+		Kind:    ChainKindDAG,
 		Inputs:  []ChainInputSpec{{Name: "x", Bytes: 64}},
 		Stages: []ChainStageSpec{
 			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
@@ -762,82 +758,82 @@ func TestChainValidationErrors(t *testing.T) {
 	}{
 		{
 			name:    "bad_version_0",
-			raw:     `{"version":0,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":0,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "version",
 		},
 		{
-			name:    "bad_version_2",
-			raw:     `{"version":2,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
-			wantSub: "version",
+			name:    "bad_version_1",
+			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "version 1 unsupported",
 		},
 		{
 			name:    "unknown_field",
-			raw:     `{"version":1,"extra":true,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","extra":true,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "unknown field",
 		},
 		{
 			name:    "trailing_data",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]} {}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]} {}`,
 			wantSub: "trailing",
 		},
 		{
 			name:    "empty_inputs",
-			raw:     `{"version":1,"inputs":[],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "at least 1 input",
 		},
 		{
 			name:    "negative_input_bytes",
-			raw:     `{"version":1,"inputs":[{"name":"x","bytes":-64}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x","bytes":-64}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "non-negative",
 		},
 		{
 			name:    "empty_stages",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "at least 1 stage",
 		},
 		{
 			name:    "empty_outputs",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[]}`,
 			wantSub: "at least 1 output",
 		},
 		{
 			name:    "empty_stage_name",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "missing stage name",
 		},
 		{
 			name:    "duplicate_stage_name",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]},{"name":"s0","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]},{"name":"s0","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "duplicate stage name",
 		},
 		{
 			name:    "self_reference_cycle",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s0","output":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s0","output":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "cannot reference itself",
 		},
 		{
 			name:    "forward_reference",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s1","output":0}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s1"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"s1","output":0}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s1"}]}`,
 			wantSub: "topological order",
 		},
 		{
 			name:    "unknown_stage_in_input",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"nope","output":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"stage","stage":"nope","output":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "unknown stage",
 		},
 		{
 			name:    "unknown_stage_in_output",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"missing"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"missing"}]}`,
 			wantSub: "unknown stage",
 		},
 		{
 			name:    "input_index_out_of_range",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":1}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":1}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "out of range",
 		},
 		{
 			name:    "invalid_from",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"magic","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"magic","index":0}]}],"outputs":[{"stage":"s0"}]}`,
 			wantSub: "invalid from",
 		},
 	}
@@ -1047,6 +1043,9 @@ func TestChainValidationErrors(t *testing.T) {
 	for _, tc := range runtimeCases {
 		t.Run("runtime_"+tc.name, func(t *testing.T) {
 			tr := baseTr()
+			tc.manifest.Version = ChainManifestVersionV2
+			tc.manifest.Kind = ChainKindDAG
+			tc.manifest.Verification = ChainVerificationSemantic
 			_, _, err := ExecuteChain(tr, tc.manifest, tc.inputs, ChainExecOptions{Runs: 1})
 			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("ExecuteChain(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
@@ -1060,8 +1059,10 @@ func TestChainValidationErrors(t *testing.T) {
 	// 4. ErrNoMatchingDevice propagation
 	emptyTr := newChainMockTransport(map[string]MockDeviceSpec{}, nil)
 	_, _, err := ExecuteChain(emptyTr, &ChainManifest{
-		Version: 1,
-		Inputs:  []ChainInputSpec{{Name: "x", Bytes: 64}},
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "x", Bytes: 64}},
 		Stages: []ChainStageSpec{
 			{Name: "s0", HWX: h17_64_64, Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
 		},
@@ -1174,18 +1175,22 @@ func TestExecuteChainLargeInterStageRepeatabilityAltAndNoAliasing(t *testing.T) 
 	// and first-run snapshot exercise parallelCopy across CPU cores under -race.
 	const surfBytes = (2 << 20) + 4096
 
-	writeStageFile(t, dir, "s0.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{
 		{dir: 1, size: surfBytes},
 		{dir: 2, size: surfBytes},
-	}))
-	writeStageFile(t, dir, "s1.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+	})
+	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{
 		{dir: 1, size: surfBytes},
 		{dir: 2, size: surfBytes},
-	}))
+	})
+	writeStageFile(t, dir, "s0.hwx", hwx0)
+	writeStageFile(t, dir, "s1.hwx", hwx1)
 
 	manifest := &ChainManifest{
-		Version: 1,
-		Inputs:  []ChainInputSpec{{Name: "x", Bytes: surfBytes}},
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "x", Bytes: surfBytes}},
 		Stages: []ChainStageSpec{
 			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
 			{Name: "s1", HWX: "s1.hwx", Inputs: []ChainStageInputSource{{From: "stage", Stage: "s0", Output: 0}}},
@@ -1333,16 +1338,6 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 			wantSub: "invalid kind",
 		},
 		{
-			name:    "v2_invalid_verification",
-			raw:     `{"version":2,"kind":"dag","verification":"trust_me","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
-			wantSub: "invalid verification",
-		},
-		{
-			name:    "v2_spatial_tile_hwx_only_rejected",
-			raw:     `{"version":2,"kind":"spatial_tile","verification":"hwx_only","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
-			wantSub: "cannot use verification",
-		},
-		{
 			name:    "v2_dag_mixed_with_spatial_tile_fields",
 			raw:     `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"border_mode":"zero"}`,
 			wantSub: "must not set spatial_tile fields",
@@ -1378,14 +1373,29 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 			wantSub: "must not set spatial_tile fields",
 		},
 		{
-			name:    "v1_mixed_with_spatial_tile_fields",
-			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}],"input":{"c":1,"h":4,"w":4}}`,
-			wantSub: "must not set spatial_tile fields",
+			name:    "v1_dag_rejected",
+			raw:     `{"version":1,"inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "version 1 unsupported",
 		},
 		{
-			name:    "v1_spatial_tile_kind_rejected",
-			raw:     `{"version":1,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
-			wantSub: "version 1 invalid kind",
+			name:    "v1_spatial_tile_rejected",
+			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "version 1 unsupported",
+		},
+		{
+			name:    "v2_dag_misspelled_verification",
+			raw:     `{"version":2,"kind":"dag","verification":"semantc","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_dag_legacy_hwx_only_verification",
+			raw:     `{"version":2,"kind":"dag","verification":"hwx_only","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_spatial_tile_misspelled_verification",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
 		},
 	}
 
@@ -1400,11 +1410,65 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 	}
 }
 
+func TestChainManifestVerificationLabelsAccepted(t *testing.T) {
+	validCases := []struct {
+		name         string
+		raw          string
+		wantKind     string
+		wantVerifTag string
+	}{
+		{
+			name:         "dag_omitted",
+			raw:          `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantKind:     ChainKindDAG,
+			wantVerifTag: "",
+		},
+		{
+			name:         "dag_semantic",
+			raw:          `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantKind:     ChainKindDAG,
+			wantVerifTag: ChainVerificationSemantic,
+		},
+		{
+			name:         "dag_semantic_post_ptq",
+			raw:          `{"version":2,"kind":"dag","verification":"semantic_post_ptq","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantKind:     ChainKindDAG,
+			wantVerifTag: ChainVerificationSemanticPostPTQ,
+		},
+		{
+			name:         "spatial_tile_semantic",
+			raw:          `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantKind:     ChainKindSpatialTile,
+			wantVerifTag: ChainVerificationSemantic,
+		},
+		{
+			name:         "spatial_tile_semantic_post_ptq",
+			raw:          `{"version":2,"kind":"spatial_tile","verification":"semantic_post_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantKind:     ChainKindSpatialTile,
+			wantVerifTag: ChainVerificationSemanticPostPTQ,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := ParseChainManifest([]byte(tc.raw), "/tmp")
+			if err != nil {
+				t.Fatalf("ParseChainManifest(%s) unexpected error: %v", tc.name, err)
+			}
+			if m.EffectiveKind() != tc.wantKind || m.Verification != tc.wantVerifTag {
+				t.Fatalf("ParseChainManifest(%s) = (kind=%q, verification=%q), want (%q, %q)",
+					tc.name, m.EffectiveKind(), m.Verification, tc.wantKind, tc.wantVerifTag)
+			}
+		})
+	}
+}
+
 func TestExecuteUnifiedChainV2SingleStageAndMultiStageDAG(t *testing.T) {
 	dir := t.TempDir()
 	hwx := buildSyntheticHWX(ChipH17, []syntheticSurface{{1, 64}, {2, 64}})
+	manBytes := []byte(`{"outputs":[{"name":"y","offset":0,"bytes":64}]}`)
 	writeStageFile(t, dir, "program.hwx", hwx)
-	writeStageFile(t, dir, "manifest.json", []byte(`{"outputs":[{"name":"y","offset":0,"bytes":64}]}`))
+	writeStageFile(t, dir, "manifest.json", manBytes)
 	singleJSON := `{
 		"version": 2,
 		"kind": "dag",
@@ -1475,10 +1539,11 @@ func TestExecuteUnifiedChainV2SpatialTileAndRunTiledCompat(t *testing.T) {
 	tileRS := ref.AlignUp(tileW*2, 64)
 	tileBytes := uint64(C * tileH * tileRS)
 
-	writeStageFile(t, dir, "prog_0/program.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+	progHwx := buildSyntheticHWX(ChipH17, []syntheticSurface{
 		{dir: 1, size: tileBytes},
 		{dir: 2, size: tileBytes},
-	}))
+	})
+	writeStageFile(t, dir, "prog_0/program.hwx", progHwx)
 
 	chainJSON := fmt.Sprintf(`{
 		"version": 2,

@@ -18,12 +18,8 @@ and one unified `chain.json` v2 manifest format:
 
 Every stage/program HWX and its 4 host-built LOAD sections are also independently sealed via
 `Vane.VerifiedHwx.sealHwxWithTarget` before a `VerifiedUnifiedChain` can be constructed.
-
-For programs strictly outside the `MultiDagAneProgram` semantic fragment (`extractMultiDagAne? prog = none`,
-e.g. unmodeled ops or >3 inputs), `HwxSealedChain` provides an explicitly tagged `"verification": "hwx_only"`
-token carrying a kernel-checked `extractMultiDagAne? prog = none` witness plus per-stage `VerifiedHwx`
-certificates. `sealCliChain` fails closed whenever `extractMultiDagAne? prog = some _`, and
-`sealUnifiedSpatialTiled` is unconditionally fail-closed.
+All CLI compilation paths (`compile-graph`, `compile-onnx`, and single-op `compile-*`) fail closed
+if a `VerifiedUnifiedChain` cannot be constructed (there is no `hwx_only` fallback).
 
 Outside the 5-module TCB (`Vane/Verify.lean` does not import this module).
 -/
@@ -51,7 +47,7 @@ open Vane.Spec
     (`stageIdx := 0`, `name := "stage_0"`, `inputRefs := #[.graphInput 0, ..., .graphInput (k-1)]`,
     with `slicedProgram := prog` and `aneProgram := finalAne`).
     When rendered as a 1-stage root chain in `chain.json` v2, stage 0 references root
-    `"program.hwx"`, `"sections_dir": "."`, and `"manifest": "manifest.json"`. -/
+    `"program.hwx"` and `"manifest": "manifest.json"`. -/
 def wrapSingleStagePartitioned
     (prog : AneProgram) (compiled : CompiledMachineProgram)
     (finalAne : AneProgram := prog) : Except String PartitionedProgram := do
@@ -106,7 +102,7 @@ def wrapSingleStagePartitioned
   }
 
 -- ============================================================================
--- 2. Sealed `VerifiedUnifiedChain` & `HwxSealedChain` Certificates
+-- 2. Sealed `VerifiedUnifiedChain` Certificate
 -- ============================================================================
 
 private def sealStageHwxArray (expectedTarget : Target) (stages : Array CompiledStage) :
@@ -152,6 +148,8 @@ structure VerifiedUnifiedChain where
     (`sealHwxWithTarget`). -/
 def sealUnifiedPartitioned (prog : AneProgram) (part : PartitionedProgram) :
     Except String VerifiedUnifiedChain := do
+  if (extractMultiDagAne? prog).isNone then
+    throw "unified-chain: program is outside the formally verified MultiDagAneProgram fragment (fail-closed)"
   let vc ← verifyAndSealChain prog part
   let sealed ← sealStageHwxArray prog.graph.target vc.part.stages
   if hSz : sealed.size = vc.part.stages.size then
@@ -169,7 +167,7 @@ def sealUnifiedSingle
 
 /-- Seal a 2D spatially tiled program (including all 6 spatial view macros) into a
     `VerifiedUnifiedChain` via `verifyAndSealTiledWithViews` + `sealHwxWithTarget`.
-    Always fails closed: never falls back to `hwx_only`. -/
+    Always fails closed. -/
 def sealUnifiedSpatialTiled (prog : AneProgram) (tiled : SpatialTiledProgram) :
     Except String VerifiedUnifiedChain := do
   let vt ← verifyAndSealTiledWithViews prog tiled
@@ -179,86 +177,63 @@ def sealUnifiedSpatialTiled (prog : AneProgram) (tiled : SpatialTiledProgram) :
   else
     throw "unified-chain: internal error: sealed tile program HWX count mismatch"
 
-/-- Explicitly tagged HWX-only sealed chain permitted ONLY when `extractMultiDagAne? prog = none`
-    (unmodeled ops or >3 inputs). Every stage HWX and its 4 LOAD sections are still independently
-    verified and sealed via `sealHwxWithTarget`. Constructor is private to `Vane.UnifiedChain`. -/
-structure HwxSealedChain where
-  private mk ::
-  prog : AneProgram
-  part : PartitionedProgram
-  unmodeled : extractMultiDagAne? prog = none
-  stageHwx : Array VerifiedHwx
-  hwxSizeEq : stageHwx.size = part.stages.size
-
-/-- Result of fail-closed CLI DAG chain sealing:
-    - `.semantic uc`: full semantic verification (`VerifiedUnifiedChain`, `"verification": "semantic"`).
-    - `.hwxOnly hc`: explicitly tagged HWX-only sealing (`HwxSealedChain`, `"verification": "hwx_only"`),
-      permitted strictly when `extractMultiDagAne? prog = none`. -/
-inductive CliSealedChain where
-  | semantic (chain : VerifiedUnifiedChain)
-  | hwxOnly (chain : HwxSealedChain)
-
-/-- Fail-closed CLI DAG chain sealer:
-    - Whenever `extractMultiDagAne? prog = some _`, MUST pass `sealUnifiedPartitioned`
-      (`VerifyChain` + `sealHwxWithTarget`); NEVER falls back to `hwx_only` on failure.
-    - Only when `extractMultiDagAne? prog = none` (unmodeled ops / >3 inputs) seals every stage
-      HWX + LOAD sections via `sealHwxWithTarget` into an `HwxSealedChain`. -/
-def sealCliChain (prog : AneProgram) (part : PartitionedProgram) :
-    Except String CliSealedChain :=
-  match hExt : extractMultiDagAne? prog with
-  | some _ =>
-    match sealUnifiedPartitioned prog part with
-    | .ok uc => .ok (.semantic uc)
-    | .error e => .error s!"semantic chain verification failed (fail-closed): {e}"
-  | none => do
-    if part.target != prog.graph.target then
-      throw s!"hwx-only chain target mismatch: {part.target.name} != {prog.graph.target.name}"
-    if part.stages.isEmpty then
-      throw "hwx-only chain has 0 stages"
-    let sealed ← sealStageHwxArray prog.graph.target part.stages
-    if hSz : sealed.size = part.stages.size then
-      pure (.hwxOnly (HwxSealedChain.mk prog part hExt sealed hSz))
-    else
-      throw "hwx-only chain: internal error: sealed stage HWX count mismatch"
-
-/-- Fail-closed CLI single-HWX sealer: wraps into a canonical 1-stage `PartitionedProgram` and
-    seals semantically via `sealUnifiedSingle` whenever `extractMultiDagAne? prog = some _`,
-    falling back to `HwxSealedChain` (`hwx_only`) strictly when `extractMultiDagAne? prog = none`. -/
-def sealCliSingle
-    (prog : AneProgram) (compiled : CompiledMachineProgram)
-    (finalAne : AneProgram := prog) : Except String CliSealedChain :=
-  match extractMultiDagAne? prog with
-  | some _ =>
-    match sealUnifiedSingle prog compiled finalAne with
-    | .ok uc => .ok (.semantic uc)
-    | .error e => .error s!"semantic chain verification failed (fail-closed): {e}"
-  | none => do
-    let part ← wrapSingleStagePartitioned prog compiled finalAne
-    sealCliChain prog part
-
 -- ============================================================================
--- 3. Unified `chain.json` v2 Manifest Renderers (RFC 8259 Escaping)
+-- 3. Verification Metadata Helpers
 -- ============================================================================
 
-private def renderDagChainJsonV2 (part : PartitionedProgram) (verification : String) : String :=
+/-- Closed verification label for `chain.json` v2 emitted from a sealed `VerifiedUnifiedChain`:
+    - `.semantic`: exact source semantics (`"semantic"`).
+    - `.semanticPostPtq`: exact semantics of the post-PTQ CoreIR graph after lossy
+      post-training weight quantization (`"semantic_post_ptq"`). -/
+inductive ChainVerificationLabel where
+  | semantic
+  | semanticPostPtq
+  deriving Repr, BEq, DecidableEq
+
+def ChainVerificationLabel.tag : ChainVerificationLabel → String
+  | .semantic => "semantic"
+  | .semanticPostPtq => "semantic_post_ptq"
+
+/-- `true` iff any HWX program executed by `chain` uses sequence W-stripping (`stripAxis = 3`),
+    requiring non-NaN whole-graph inputs. -/
+def unifiedChainRequiresNonNaNInputs (chain : VerifiedUnifiedChain) : Bool :=
+  match chain.kind with
+  | .dag vc => chainHasWStrip vc.part
+  | .spatialTile vt =>
+    vt.tiled.programs.any fun p => p.aneProgram.stripAxis == 3 && p.aneProgram.stripCount > 1
+
+/-- `true` iff `chain` requires `neNorm`-normalized whole-graph inputs (no NaN, no `-0.0`). -/
+def unifiedChainRequiresNeNormInputs (chain : VerifiedUnifiedChain) : Bool :=
+  match chain.kind with
+  | .dag vc => chainNeedsInputNeNorm vc.part
+  | .spatialTile vt =>
+    match extractMultiDagAne? vt.prog with
+    | some desc => desc.needsInputNeNorm
+    | none => true
+
+-- ============================================================================
+-- 4. Unified `chain.json` v2 Manifest Renderers (RFC 8259 Escaping)
+-- ============================================================================
+
+private def renderDagChainJsonV2
+    (part : PartitionedProgram)
+    (verification : String) (reqNonNaN reqNeNorm : Bool) : String :=
   let isSingleRoot := part.stages.size == 1
   let inputItems := part.inputs.toList.map fun inp =>
     "    {\"name\": \"" ++ escapeJsonStr inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
   let stageItems := part.stages.toList.map fun st =>
     let refItems := st.inputRefs.toList.map fun
-      | .graphInput idx =>
-        "        {\"from\": \"input\", \"index\": " ++ toString idx ++ "}"
+      | .graphInput gIdx =>
+        "        {\"from\": \"input\", \"index\": " ++ toString gIdx ++ "}"
       | .stageOutput srcStage srcOut =>
         "        {\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++
         "\", \"output\": " ++ toString srcOut ++ "}"
     let stNm := escapeJsonStr st.name
     let hwxPath := if isSingleRoot then "program.hwx" else stNm ++ "/program.hwx"
-    let secDir := if isSingleRoot then "." else stNm
     let manPath := if isSingleRoot then "manifest.json" else stNm ++ "/manifest.json"
     "    {\n" ++
     "      \"name\": \"" ++ stNm ++ "\",\n" ++
     "      \"hwx\": \"" ++ hwxPath ++ "\",\n" ++
-    "      \"sections_dir\": \"" ++ secDir ++ "\",\n" ++
     "      \"manifest\": \"" ++ manPath ++ "\",\n" ++
     "      \"inputs\": [\n" ++
     String.intercalate ",\n" refItems ++ "\n" ++
@@ -272,6 +247,8 @@ private def renderDagChainJsonV2 (part : PartitionedProgram) (verification : Str
   "  \"version\": 2,\n" ++
   "  \"kind\": \"dag\",\n" ++
   "  \"verification\": \"" ++ escapeJsonStr verification ++ "\",\n" ++
+  "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
+  "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
   "  \"inputs\": [\n" ++
   String.intercalate ",\n" inputItems ++ "\n" ++
   "  ],\n" ++
@@ -283,7 +260,9 @@ private def renderDagChainJsonV2 (part : PartitionedProgram) (verification : Str
   "  ]\n" ++
   "}\n"
 
-private def renderSpatialTileChainJsonV2 (tiled : SpatialTiledProgram) (verification : String) : String :=
+private def renderSpatialTileChainJsonV2
+    (tiled : SpatialTiledProgram)
+    (verification : String) (reqNonNaN reqNeNorm : Bool) : String :=
   let renderSurface (m : TileSurfaceMeta) : String :=
     "{\"name\": \"" ++ escapeJsonStr m.name ++
     "\", \"c\": " ++ toString m.c ++
@@ -293,7 +272,7 @@ private def renderSpatialTileChainJsonV2 (tiled : SpatialTiledProgram) (verifica
   let progItems := tiled.programs.toList.map fun p =>
     "    {\"name\": \"" ++ escapeJsonStr p.name ++
     "\", \"hwx\": \"" ++ escapeJsonStr p.hwxRelPath ++
-    "\", \"sections_dir\": \"" ++ escapeJsonStr p.name ++
+    "\", \"manifest\": \"" ++ escapeJsonStr (p.name ++ "/manifest.json") ++
     "\", \"in_h\": " ++ toString p.inH ++
     ", \"in_w\": " ++ toString p.inW ++
     ", \"out_h\": " ++ toString p.outH ++
@@ -313,6 +292,8 @@ private def renderSpatialTileChainJsonV2 (tiled : SpatialTiledProgram) (verifica
   "  \"version\": 2,\n" ++
   "  \"kind\": \"spatial_tile\",\n" ++
   "  \"verification\": \"" ++ escapeJsonStr verification ++ "\",\n" ++
+  "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
+  "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
   "  \"input\": " ++ renderSurface tiled.input ++ ",\n" ++
   "  \"output\": " ++ renderSurface tiled.output ++ ",\n" ++
   "  \"border_mode\": \"" ++ escapeJsonStr tiled.borderMode ++ "\",\n" ++
@@ -325,15 +306,17 @@ private def renderSpatialTileChainJsonV2 (tiled : SpatialTiledProgram) (verifica
   "}\n"
 
 /-- Render unified `chain.json` v2 for a semantically verified `VerifiedUnifiedChain`
-    (`"verification": "semantic"`, `"kind": "dag"` or `"spatial_tile"`). -/
-def renderUnifiedChainJson (chain : VerifiedUnifiedChain) : String :=
+    (`"verification": "semantic"` or `"semantic_post_ptq"`, `"kind": "dag"` or `"spatial_tile"`),
+    including input precondition flags (`requires_non_nan_inputs`, `requires_ne_norm_inputs`). -/
+def renderUnifiedChainJson
+    (chain : VerifiedUnifiedChain)
+    (verLabel : ChainVerificationLabel := .semantic) : String :=
+  let reqNonNaN := unifiedChainRequiresNonNaNInputs chain
+  let reqNeNorm := unifiedChainRequiresNeNormInputs chain
   match chain.kind with
-  | .dag vc => renderDagChainJsonV2 vc.part "semantic"
-  | .spatialTile vt => renderSpatialTileChainJsonV2 vt.tiled "semantic"
-
-/-- Render unified `chain.json` v2 for an explicitly tagged `HwxSealedChain`
-    (`"verification": "hwx_only"`, `"kind": "dag"`). -/
-def renderHwxSealedChainJson (chain : HwxSealedChain) : String :=
-  renderDagChainJsonV2 chain.part "hwx_only"
+  | .dag vc =>
+    renderDagChainJsonV2 vc.part verLabel.tag reqNonNaN reqNeNorm
+  | .spatialTile vt =>
+    renderSpatialTileChainJsonV2 vt.tiled verLabel.tag reqNonNaN reqNeNorm
 
 end Vane.UnifiedChain

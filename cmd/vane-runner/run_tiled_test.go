@@ -108,13 +108,16 @@ func buildTestTiledFixture(t *testing.T) (manifestPath, inPath, altInPath, expPa
 	tileRS := ref.AlignUp(tileW*2, 64)
 	tileBytes := uint64(C * tileH * tileRS)
 
-	mustWrite("prog/tile.hwx", makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{
+	tileHWX := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{
 		{dir: 1, size: tileBytes},
 		{dir: 2, size: tileBytes},
-	}))
+	})
+	mustWrite("prog/tile.hwx", tileHWX)
 
 	manifestJSON := fmt.Sprintf(`{
-		"version": 1,
+		"version": 2,
+		"kind": "spatial_tile",
+		"verification": "semantic",
 		"input":  {"name": "x", "c": %d, "h": %d, "w": %d},
 		"output": {"name": "y", "c": %d, "h": %d, "w": %d},
 		"border_mode": "edge",
@@ -507,5 +510,36 @@ func TestRunTiledCLIPipelineCopyInPlaceJSONAndHelp(t *testing.T) {
 	if trIP.loadCount != 2 || len(trIP.openFDs) != 0 || trIP.activeMmaps != 0 {
 		t.Fatalf("pipelined --in-place stats/leak: load=%d openFDs=%d mmaps=%d",
 			trIP.loadCount, len(trIP.openFDs), trIP.activeMmaps)
+	}
+}
+
+func TestRunTiledRejectsLegacyV1Unconditionally(t *testing.T) {
+	dir := t.TempDir()
+	const C, fullH, fullW = 1, 4, 4
+	tileRS := ref.AlignUp(fullW*2, 64)
+	tileBytes := uint64(C * fullH * tileRS)
+	hwxPath := filepath.Join(dir, "tile.hwx")
+	if err := os.WriteFile(hwxPath, makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{
+		{dir: 1, size: tileBytes},
+		{dir: 2, size: tileBytes},
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v1Path := filepath.Join(dir, "legacy_v1.json")
+	v1JSON := `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"tile.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`
+	if err := os.WriteFile(v1Path, []byte(v1JSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := newCLITiledTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, makeTiledScaleBiasFn())
+	var stdout, stderr bytes.Buffer
+	rc := runCLI([]string{"run-tiled", "--manifest", v1Path}, tr, &stdout, &stderr)
+	if rc == 0 || !strings.Contains(stderr.String(), "version 1 unsupported") {
+		t.Fatalf("expected run-tiled to reject legacy v1 unconditionally, rc=%d stderr=%s", rc, stderr.String())
+	}
+	if tr.loadCount != 0 {
+		t.Fatalf("legacy v1 rejection must occur before H16_LOAD, got loads=%d", tr.loadCount)
 	}
 }

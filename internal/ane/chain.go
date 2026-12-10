@@ -87,9 +87,7 @@ func parallelCopy(dst, src []byte) {
 }
 
 const (
-	// ChainManifestVersion is the legacy chain manifest v1 schema version (treated as kind "dag").
-	ChainManifestVersion = 1
-	// ChainManifestVersionV2 is the unified single-chain manifest v2 schema version.
+	// ChainManifestVersionV2 is the only supported unified single-chain manifest schema version.
 	ChainManifestVersionV2 = 2
 
 	// ChainKindDAG identifies a 1-stage single-HWX or K-stage partitioned DAG chain.
@@ -99,8 +97,9 @@ const (
 
 	// ChainVerificationSemantic tags chains that passed full formal semantic translation validation.
 	ChainVerificationSemantic = "semantic"
-	// ChainVerificationHwxOnly tags chains outside the semantic fragment that passed HWX/section sealing.
-	ChainVerificationHwxOnly = "hwx_only"
+	// ChainVerificationSemanticPostPTQ tags chains that passed formal semantic translation validation
+	// on the post-PTQ CoreIR graph (after lossy post-training weight quantization).
+	ChainVerificationSemanticPostPTQ = "semantic_post_ptq"
 )
 
 // ChainInputSpec declares one graph-level input tensor for a multi-stage HWX chain.
@@ -120,11 +119,10 @@ type ChainStageInputSource struct {
 
 // ChainStageSpec describes one ABI v3 HWX stage in topological execution order.
 type ChainStageSpec struct {
-	Name        string                  `json:"name"`
-	HWX         string                  `json:"hwx"`
-	SectionsDir string                  `json:"sections_dir,omitempty"`
-	Manifest    string                  `json:"manifest,omitempty"`
-	Inputs      []ChainStageInputSource `json:"inputs"`
+	Name     string                  `json:"name"`
+	HWX      string                  `json:"hwx"`
+	Manifest string                  `json:"manifest,omitempty"`
+	Inputs   []ChainStageInputSource `json:"inputs"`
 }
 
 // ChainOutputSpec selects one logical stage output as a graph-level chain output.
@@ -134,30 +132,29 @@ type ChainOutputSpec struct {
 	Output int    `json:"output,omitempty"`
 }
 
-// ChainManifest describes either a topological DAG of ABI v3 HWX stages (v1, or v2 with
+// ChainManifest describes either a topological DAG of ABI v3 HWX stages (v2 with
 // kind="dag") or a 2D spatially tiled execution grid (v2 with kind="spatial_tile").
 type ChainManifest struct {
-	Version      int               `json:"version"`
-	Kind         string            `json:"kind,omitempty"`
-	Verification string            `json:"verification,omitempty"`
-	Inputs       []ChainInputSpec  `json:"inputs,omitempty"`
-	Stages       []ChainStageSpec  `json:"stages,omitempty"`
-	Outputs      []ChainOutputSpec `json:"outputs,omitempty"`
-	Input        *TileTensorSpec   `json:"input,omitempty"`
-	Output       *TileTensorSpec   `json:"output,omitempty"`
-	BorderMode   string            `json:"border_mode,omitempty"`
-	Programs     []TileProgramSpec `json:"programs,omitempty"`
-	Tiles        []TileSpec        `json:"tiles,omitempty"`
-	BaseDir      string            `json:"-"`
+	Version              int               `json:"version"`
+	Kind                 string            `json:"kind"`
+	Verification         string            `json:"verification,omitempty"`
+	RequiresNonNaNInputs bool              `json:"requires_non_nan_inputs,omitempty"`
+	RequiresNeNormInputs bool              `json:"requires_ne_norm_inputs,omitempty"`
+	Inputs               []ChainInputSpec  `json:"inputs,omitempty"`
+	Stages               []ChainStageSpec  `json:"stages,omitempty"`
+	Outputs              []ChainOutputSpec `json:"outputs,omitempty"`
+	Input                *TileTensorSpec   `json:"input,omitempty"`
+	Output               *TileTensorSpec   `json:"output,omitempty"`
+	BorderMode           string            `json:"border_mode,omitempty"`
+	Programs             []TileProgramSpec `json:"programs,omitempty"`
+	Tiles                []TileSpec        `json:"tiles,omitempty"`
+	BaseDir              string            `json:"-"`
 }
 
-// EffectiveKind returns the normalized chain kind ("dag" for v1 manifests with omitted kind).
+// EffectiveKind returns the chain kind declared by the manifest.
 func (m *ChainManifest) EffectiveKind() string {
 	if m == nil {
 		return ""
-	}
-	if m.Version == ChainManifestVersion && m.Kind == "" {
-		return ChainKindDAG
 	}
 	return m.Kind
 }
@@ -173,7 +170,7 @@ func (m *ChainManifest) OutputCount() int {
 	return len(m.Outputs)
 }
 
-// AsTileManifest converts a spatial_tile ChainManifest into a validated v1 TileManifest view.
+// AsTileManifest converts a spatial_tile ChainManifest into a validated TileManifest view.
 func (m *ChainManifest) AsTileManifest() (*TileManifest, error) {
 	if m == nil {
 		return nil, errors.New("nil ChainManifest")
@@ -188,13 +185,15 @@ func (m *ChainManifest) AsTileManifest() (*TileManifest, error) {
 		return nil, errors.New("spatial_tile chain manifest missing output spec")
 	}
 	tm := &TileManifest{
-		Version:    TileManifestVersion,
-		Input:      *m.Input,
-		Output:     *m.Output,
-		BorderMode: m.BorderMode,
-		Programs:   m.Programs,
-		Tiles:      m.Tiles,
-		BaseDir:    m.BaseDir,
+		Version:              ChainManifestVersionV2,
+		RequiresNonNaNInputs: m.RequiresNonNaNInputs,
+		RequiresNeNormInputs: m.RequiresNeNormInputs,
+		Input:                *m.Input,
+		Output:               *m.Output,
+		BorderMode:           m.BorderMode,
+		Programs:             m.Programs,
+		Tiles:                m.Tiles,
+		BaseDir:              m.BaseDir,
 	}
 	if err := ValidateTileManifest(tm); err != nil {
 		return nil, err
@@ -285,7 +284,18 @@ type stageManifestOutputJSON struct {
 }
 
 type stageManifestJSON struct {
-	Outputs []stageManifestOutputJSON `json:"outputs"`
+	Verification         string                    `json:"verification,omitempty"`
+	RequiresNonNaNInputs bool                      `json:"requires_non_nan_inputs,omitempty"`
+	RequiresNeNormInputs bool                      `json:"requires_ne_norm_inputs,omitempty"`
+	Outputs              []stageManifestOutputJSON `json:"outputs"`
+}
+
+// StageManifestMeta summarizes metadata from a compiled manifest.json.
+type StageManifestMeta struct {
+	Verification         string
+	RequiresNonNaNInputs bool
+	RequiresNeNormInputs bool
+	Outputs              []StageLogicalOutput
 }
 
 func hasSpatialTileFields(m *ChainManifest) bool {
@@ -296,38 +306,26 @@ func hasDAGFields(m *ChainManifest) bool {
 	return m.Inputs != nil || m.Stages != nil || m.Outputs != nil
 }
 
-// ValidateChainManifest enforces schema, uniqueness, bounds, non-mixing of dag/spatial_tile
-// fields, and either topological DAG order or exact 2D spatial tile partition coverage.
+// ValidateChainManifest enforces v2 schema, uniqueness, bounds, non-mixing of
+// dag/spatial_tile fields, and either topological DAG order or exact 2D spatial tile
+// partition coverage.
 func ValidateChainManifest(m *ChainManifest) error {
 	if m == nil {
 		return errors.New("nil ChainManifest")
 	}
-	if m.Verification != "" && m.Verification != ChainVerificationSemantic && m.Verification != ChainVerificationHwxOnly {
-		return fmt.Errorf("chain manifest invalid verification %q (expected %q or %q)", m.Verification, ChainVerificationSemantic, ChainVerificationHwxOnly)
+	if m.Version != ChainManifestVersionV2 {
+		return fmt.Errorf("chain manifest version %d unsupported (expected %d)", m.Version, ChainManifestVersionV2)
+	}
+	if m.Verification != "" && m.Verification != ChainVerificationSemantic && m.Verification != ChainVerificationSemanticPostPTQ {
+		return fmt.Errorf("chain manifest invalid verification %q (expected %q or %q)", m.Verification, ChainVerificationSemantic, ChainVerificationSemanticPostPTQ)
+	}
+	if m.Kind != ChainKindDAG && m.Kind != ChainKindSpatialTile {
+		return fmt.Errorf("chain manifest version %d invalid kind %q (expected %q or %q)", m.Version, m.Kind, ChainKindDAG, ChainKindSpatialTile)
 	}
 
-	var kind string
-	switch m.Version {
-	case ChainManifestVersion:
-		if m.Kind != "" && m.Kind != ChainKindDAG {
-			return fmt.Errorf("chain manifest version %d invalid kind %q (expected omitted or %q)", m.Version, m.Kind, ChainKindDAG)
-		}
-		kind = ChainKindDAG
-	case ChainManifestVersionV2:
-		if m.Kind != ChainKindDAG && m.Kind != ChainKindSpatialTile {
-			return fmt.Errorf("chain manifest version %d invalid kind %q (expected %q or %q)", m.Version, m.Kind, ChainKindDAG, ChainKindSpatialTile)
-		}
-		kind = m.Kind
-	default:
-		return fmt.Errorf("chain manifest version %d unsupported (expected %d or %d)", m.Version, ChainManifestVersion, ChainManifestVersionV2)
-	}
-
-	if kind == ChainKindSpatialTile {
+	if m.Kind == ChainKindSpatialTile {
 		if hasDAGFields(m) {
 			return errors.New("chain manifest kind \"spatial_tile\" must not set dag fields (inputs, stages, outputs)")
-		}
-		if m.Verification == ChainVerificationHwxOnly {
-			return errors.New("chain manifest kind \"spatial_tile\" cannot use verification \"hwx_only\"")
 		}
 		_, err := m.AsTileManifest()
 		return err
@@ -336,6 +334,7 @@ func ValidateChainManifest(m *ChainManifest) error {
 	if hasSpatialTileFields(m) {
 		return errors.New("chain manifest kind \"dag\" must not set spatial_tile fields (input, output, border_mode, programs, tiles)")
 	}
+
 	if len(m.Inputs) == 0 {
 		return errors.New("chain manifest must declare at least 1 input")
 	}
@@ -457,31 +456,29 @@ func CheckedSliceRange(offset, size, bufLen int) (int, error) {
 	return offset + size, nil
 }
 
-// LoadStageOutputsManifest reads a compiled stage or HWX manifest JSON file and
-// validates its logical output slices (64-byte alignment, positive byte size,
-// int overflow, and pairwise non-overlap).
-func LoadStageOutputsManifest(path string) ([]StageLogicalOutput, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read stage manifest %q: %w", path, err)
-	}
+func parseStageManifestBytes(path string, raw []byte) (StageManifestMeta, error) {
 	var man stageManifestJSON
 	if err := json.Unmarshal(raw, &man); err != nil {
-		return nil, fmt.Errorf("parse stage manifest %q: %w", path, err)
+		return StageManifestMeta{}, fmt.Errorf("parse stage manifest %q: %w", path, err)
+	}
+	meta := StageManifestMeta{
+		Verification:         man.Verification,
+		RequiresNonNaNInputs: man.RequiresNonNaNInputs,
+		RequiresNeNormInputs: man.RequiresNeNormInputs,
 	}
 	if len(man.Outputs) == 0 {
-		return nil, nil
+		return meta, nil
 	}
 	outs := make([]StageLogicalOutput, len(man.Outputs))
 	for i, spec := range man.Outputs {
 		if spec.Offset < 0 || spec.Offset%64 != 0 {
-			return nil, fmt.Errorf("stage manifest %q output[%d] (%s) offset %d must be non-negative and 64-byte aligned", path, i, spec.Name, spec.Offset)
+			return StageManifestMeta{}, fmt.Errorf("stage manifest %q output[%d] (%s) offset %d must be non-negative and 64-byte aligned", path, i, spec.Name, spec.Offset)
 		}
 		if spec.Bytes <= 0 {
-			return nil, fmt.Errorf("stage manifest %q output[%d] (%s) bytes %d must be positive", path, i, spec.Name, spec.Bytes)
+			return StageManifestMeta{}, fmt.Errorf("stage manifest %q output[%d] (%s) bytes %d must be positive", path, i, spec.Name, spec.Bytes)
 		}
 		if spec.Offset > math.MaxInt-spec.Bytes {
-			return nil, fmt.Errorf("stage manifest %q output[%d] (%s) range offset=%d bytes=%d overflows int", path, i, spec.Name, spec.Offset, spec.Bytes)
+			return StageManifestMeta{}, fmt.Errorf("stage manifest %q output[%d] (%s) range offset=%d bytes=%d overflows int", path, i, spec.Name, spec.Offset, spec.Bytes)
 		}
 		outs[i] = StageLogicalOutput{
 			Name:   spec.Name,
@@ -493,13 +490,35 @@ func LoadStageOutputsManifest(path string) ([]StageLogicalOutput, error) {
 	for i := range outs {
 		for j := i + 1; j < len(outs); j++ {
 			if outs[i].Offset < outs[j].End && outs[j].Offset < outs[i].End {
-				return nil, fmt.Errorf("stage manifest %q outputs[%d] (%s) [%d,%d) and [%d] (%s) [%d,%d) overlap",
+				return StageManifestMeta{}, fmt.Errorf("stage manifest %q outputs[%d] (%s) [%d,%d) and [%d] (%s) [%d,%d) overlap",
 					path, i, outs[i].Name, outs[i].Offset, outs[i].End,
 					j, outs[j].Name, outs[j].Offset, outs[j].End)
 			}
 		}
 	}
-	return outs, nil
+	meta.Outputs = outs
+	return meta, nil
+}
+
+// LoadStageManifestMeta reads a compiled stage or HWX manifest JSON file and returns
+// its verification tag, input precondition flags, and validated logical output slices.
+func LoadStageManifestMeta(path string) (StageManifestMeta, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return StageManifestMeta{}, fmt.Errorf("read stage manifest %q: %w", path, err)
+	}
+	return parseStageManifestBytes(path, raw)
+}
+
+// LoadStageOutputsManifest reads a compiled stage or HWX manifest JSON file and
+// validates its logical output slices (64-byte alignment, positive byte size,
+// int overflow, and pairwise non-overlap).
+func LoadStageOutputsManifest(path string) ([]StageLogicalOutput, error) {
+	meta, err := LoadStageManifestMeta(path)
+	if err != nil {
+		return nil, err
+	}
+	return meta.Outputs, nil
 }
 
 // ExecuteChain pre-loads every ABI v3 HWX stage on its own /dev/accel file descriptor
@@ -637,8 +656,7 @@ func ExecuteChain(
 		return nil, ChainReport{}, fmt.Errorf("provided %d expected outputs, chain declares %d", len(opts.Expected), len(manifest.Outputs))
 	}
 
-	// Phase 1: Host-side stage asset loading and static chip/manifest validation
-	// before opening any /dev/accel device.
+	// Phase 1: Host-side stage asset loading and static chip/manifest validation before opening any /dev/accel device.
 	type preparedStage struct {
 		spec            ChainStageSpec
 		asset           hwxAsset
@@ -650,7 +668,7 @@ func ExecuteChain(
 	var expectedChip uint32
 	for i, st := range manifest.Stages {
 		stageByName[st.Name] = i
-		asset, err := loadHWXAsset(manifest.BaseDir, st.HWX, st.SectionsDir)
+		asset, err := loadHWXAsset(manifest.BaseDir, st.HWX)
 		if err != nil {
 			return nil, ChainReport{}, fmt.Errorf("stage %q %w", st.Name, err)
 		}

@@ -358,6 +358,7 @@ public def runVerifyRelaxationsTests (parallel : Bool := true) : IO (Array TestR
     let mask := l2BlockMask 0x0 0x2000
     let fp0 := mkSyntheticFp 0 .ne mask #[{ lo := 0x0, hi := 0x2000, isWrite := true, role := .resL2 }]
     let fp1 := mkSyntheticFp 1 .ne 0 #[{ lo := 0x400, hi := 0x1000, isWrite := false, role := .src1L2 }]
+      { src1WaitNe5 := true }
     verifyProgramHazards #[fp0, fp1]
   ))
 

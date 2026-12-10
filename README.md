@@ -65,7 +65,7 @@ vane compile-onnx --target h17 --model model.onnx --out-dir out/
 vane sim-hwx --hwx out/program.hwx --input input0.bin --out sim_out.bin
 
 # Re-verify HWX container, LOAD sections, and whole-program S1–S5 safety
-vane validate --hwx out/program.hwx --sections out/ --check-tasks
+vane validate --hwx out/program.hwx --check-tasks
 ```
 
 ### Run on Linux `accel/ane`
@@ -84,7 +84,7 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 | **Are the theorem statements real, not tautologies?** | Read the frozen top-level contracts in [`Vane/Spec/FrozenUnifiedChain.lean`](Vane/Spec/FrozenUnifiedChain.lean), [`Vane/Spec/FrozenCoreToHwx.lean`](Vane/Spec/FrozenCoreToHwx.lean), [`Vane/Spec/FrozenFusion.lean`](Vane/Spec/FrozenFusion.lean), and [`Vane/Frontend/VerifiedOp.lean`](Vane/Frontend/VerifiedOp.lean). |
 | **Could a PR silently weaken a spec or theorem?** | Every spec &amp; semantic file is SHA-256 pinned in [`spec-pins.sha256`](spec-pins.sha256), and every required theorem's transitive dependency closure is SHA-256 pinned in [`Test/Audit.lean`](Test/Audit.lean). |
 | **Are there hidden `sorry`s, axioms, or `native_decide`?** | [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) checks every `Vane.*` + `Main` `.olean` constant against standard axioms only (`propext`, `Classical.choice`, `Quot.sound`) and rejects forbidden syntax/macro/elab/`bv_decide`/`import all` escapes, while [`flake.nix`](flake.nix) replays every declaration through the independent Lean kernel (`leanchecker Vane Vane.Proofs Main`). |
-| **Could the CLI bypass verification when writing `.hwx`?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole disk writer and only accepts sealed `VerifiedUnifiedChain` / `HwxSealedChain` / `VerifiedHwx` tokens (private `mk`); [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) pins its exact public API and rejects any other disk write or subprocess spawn in `Vane.*` + `Main`. |
+| **Could the CLI bypass verification when writing `.hwx`?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole disk writer and only accepts sealed `VerifiedUnifiedChain` tokens (private `mk`); [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) pins its exact public API and rejects any other disk write or subprocess spawn in `Vane.*` + `Main`. |
 | **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit --tcb-and-pins`) pins its real `.olean` transitive import closure to `Init.*` plus just 5 low-level modules (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and `sha256sum -c spec-pins.sha256` cross-checks all spec pins. |
 | **Does `Machine.lean` actually match real M4/M5 silicon?** | Check [`Vane/Spec/Machine.lean`](Vane/Spec/Machine.lean) + [`Vane/Spec/ConcurrentMachine.lean`](Vane/Spec/ConcurrentMachine.lean) against [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md) (byte-identical `sim-hwx` vs. Linux `accel/ane` runs on M4 `h16` &amp; M5 `h17`, pinned to `Machine.lean`'s SHA-256), or run `vane sim-hwx` + `vane-runner run-chain` on your own hardware. |
 
@@ -133,11 +133,10 @@ vane compile-matmul  --target h17 --b 2 --m 16 --k 32 --n 16 --out-dir out/
 vane compile-graph --spec vec_graph/graph_resolved.json --out-dir out_graph/
 vane compile-onnx  --target h17 --model model.onnx [--safetensors weights.safetensors] [--quantize int8|int4|pal4|pal2] [--partition auto] [--spatial-tile 2x2] --out-dir out_onnx/
 
-# Inspect, simulate, validate & extract sections
+# Inspect, simulate & validate
 vane inspect-safetensors --file weights.safetensors --json
 vane sim-hwx  --hwx out_graph/program.hwx --input vec_graph/input0.bin --out sim_out.bin
-vane validate --hwx out_graph/program.hwx --sections out_graph/ --check-tasks
-vane sections --hwx out_graph/program.hwx --out-dir sections/
+vane validate --hwx out_graph/program.hwx --check-tasks
 ```
 
 ### `vane-runner` (Go Device Runner &amp; Reference Harness)
@@ -155,7 +154,7 @@ vane-runner gen-graph   --spec graph.json --seed 1 --out-dir vec_graph/ --json
 
 # Execute unified chains or single HWX programs (copy or 16 KiB --in-place mmap; --alt-input checks multi-input determinism)
 vane-runner run-chain --chain out_onnx/chain.json --input input0.bin --output-out actual.bin --runs 4
-vane-runner run --hwx out_graph/program.hwx --sections-dir out_graph/ --input vec_graph/input0.bin --alt-input vec_graph_alt/input0.bin --output-out actual.bin --runs 4
+vane-runner run --hwx out_graph/program.hwx --input vec_graph/input0.bin --alt-input vec_graph_alt/input0.bin --output-out actual.bin --runs 4
 
 # Compare strided fp16 outputs against reference
 vane-runner compare-surface --manifest out_graph/manifest.json --actual actual.bin --expected vec_graph/expected_q1516.bin --atol 1e-2 --rtol 1e-2 --json
@@ -185,7 +184,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 | [`Vane/Verify.lean`](Vane/Verify.lean) | Independent 5-module static safety verifier (TCB) for S1–S5 bounds, tiling, and hazard freedom |
 | [`Vane/Frontend/`](Vane/Frontend/) | Lean 4 ONNX/SafeTensors frontend and proof-gated `VerifiedOp` lowering |
 | [`Vane/Proofs/`](Vane/Proofs/) | Kernel-checked soundness proofs (0 `sorry`, standard axioms only, SHA-256 closure-audited) |
-| [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) | Sole authorized disk writer for sealed `VerifiedChain` / `VerifiedHwx` bundles (`cli-gate`) |
+| [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) | Sole authorized disk writer for sealed `VerifiedUnifiedChain` bundles (checked by `vane-audit`) |
 | [`cmd/vane-runner/`](cmd/vane-runner/) | Zero-dependency Go Linux `accel/ane` device runner and independent reference harness |
 | [`Test/Audit.lean`](Test/Audit.lean) | Compiled `.olean` proof, closure-hash, TCB, ONNX-seal, CLI-emit, dead-code, and `spec-pins.sha256` / `EVIDENCE.md` auditor (`vane-audit`) |
 
