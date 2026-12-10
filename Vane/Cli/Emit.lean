@@ -95,14 +95,15 @@ private def writeDagChainBundle
     (verLabel : ChainVerificationLabel) : IO (Nat × String) := do
   IO.FS.createDirAll dir
   let isSingleRoot := part.stages.size == 1
-  let reqNeNorm := unifiedChainRequiresNeNormInputs chain
   let mut totalHwx : Nat := 0
   let mut taskCounts : Array Nat := Array.mkEmpty part.stages.size
   for hi : i in [:part.stages.size] do
     let st := part.stages[i]'hi.2.1
     let vh := stageHwx[i]'(hSz.symm ▸ hi.2.1)
     let stCompiled := compiledMachineToGraph st.compiled (some st.aneProgram)
-    let manifestJson := renderGraphManifestJson stCompiled vh reqNeNorm verLabel
+    let stReqNeNorm :=
+      (Vane.Spec.extractMultiDagAne? st.slicedProgram).map (·.needsInputNeNorm) |>.getD true
+    let manifestJson := renderGraphManifestJson stCompiled vh stReqNeNorm verLabel
     let stDir := if isSingleRoot then dir else dir / st.name
     writeBundleFiles stDir vh.hwx manifestJson none
     totalHwx := totalHwx + vh.hwx.size

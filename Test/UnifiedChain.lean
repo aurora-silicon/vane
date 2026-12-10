@@ -26,13 +26,12 @@ open Vane.Spec
 Tests covering:
 1. Single-HWX (1-stage) wrapping via `wrapSingleStagePartitioned` + `sealUnifiedSingle`
    and unified `chain.json` v2 (`kind: "dag"`, `verification: "semantic"` / `"semantic_post_ptq"`,
-   `hwx_sha256`, `manifest_sha256`, `requires_non_nan_inputs`, `requires_ne_norm_inputs`,
-   root `program.hwx` / `sections_dir: "."` / `manifest.json`).
+   `requires_non_nan_inputs`, `requires_ne_norm_inputs`, root `program.hwx` / `manifest.json`).
 2. Multi-stage `--partition` K-stage DAG sealing via `sealUnifiedPartitioned`
    and unified `chain.json` v2 (`kind: "dag"`, `verification: "semantic"`).
 3. 2D `--spatial-tile` sealing via `sealUnifiedSpatialTiled` (including spatial view macros!)
    and unified `chain.json` v2 (`kind: "spatial_tile"`, `verification: "semantic"`).
-4. Pure Lean FIPS 180-4 SHA-256 self-test + multi-output raw-input passthrough copy insertion.
+4. Multi-output raw-input passthrough copy insertion.
 5. Negative fail-closed tests:
    - Unmodeled 4-input graph MUST fail closed in `sealUnifiedPartitioned` (no `hwx_only` fallback!).
    - Modeled graph with tampered HWX or tampered partition MUST fail closed in `sealUnifiedPartitioned`.

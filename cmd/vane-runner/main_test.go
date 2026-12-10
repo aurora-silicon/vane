@@ -244,7 +244,7 @@ func TestConv1x1EndToEndCLIAndCompare(t *testing.T) {
 				t.Fatalf("unexpected validate output:\n%s", valOut)
 			}
 
-			// 4. Verify Go `BuildSectionsFromHWX` matches Lean `vane sections` byte-for-byte
+			// 4. Verify Go `BuildSectionsFromHWX` builds all 4 non-empty LOAD sections in-memory
 			hwxBytes, err := os.ReadFile(filepath.Join(compDir, "program.hwx"))
 			if err != nil {
 				t.Fatalf("read hwx: %v", err)
