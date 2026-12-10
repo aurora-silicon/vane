@@ -178,20 +178,28 @@ private structure ConcInv (fps : Array VerifiedTaskFootprint) (st : ConcState) :
   rImpC : ∀ t, st.rDone t = true → st.cDone t = true
   cImpS1 : ∀ t, st.cDone t = true → st.s1Done t = true
   cImpS2 : ∀ t, st.cDone t = true → st.s2Done t = true
-  s1Wait : ∀ i, st.s1Done i = true → src1WaitOk fps st i
+  cWait : ∀ i, st.cDone i = true → src1WaitOk fps st i
+  s1Wait : ∀ i, st.s1Done i = true →
+    ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) →
+    src1WaitOk fps st i
+  s1NeComp : ∀ i, st.s1Done i = true →
+    (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧
+     fps[i]!.sync.hasSrc1Dma = true ∧
+     fps[i]!.sync.src1DepKind = 1 ∧
+     fps[i]!.sync.src1DepDist = 0 ∧ 0 < i) → st.rDone (i - 1) = true
   s1Raw : ∀ i, st.s1Done i = true →
-    (fps[i]!.sync.hasSrc1Dma = true ∧
+    (¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true) ∧
+     fps[i]!.sync.hasSrc1Dma = true ∧
      (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
      fps[i]!.sync.src1DepDist = 0 ∧ 0 < i ∧
      vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! = true) → st.rDone (i - 1) = true
-  s1EngNe : ∀ i, st.s1Done i = true → fps[i]!.engine = .ne → latestNeCDone fps st i
   s1EngPe : ∀ i, st.s1Done i = true → fps[i]!.engine = .pe → latestPeCDone fps st i
 
 private theorem concInv_init (fps : Array VerifiedTaskFootprint) : ConcInv fps initConcState :=
   ⟨(fun m hm => by cases m <;> cases hm),
    (fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h),
    (fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h),
-   (fun _ h => by cases h)⟩
+   (fun _ h => by cases h), (fun _ h => by cases h)⟩
 
 private theorem canStartOp_task_lt {fps : Array VerifiedTaskFootprint} {st : ConcState} {m : MicroOp}
     (h : canStartOp fps st m) : m.task < fps.size := by
@@ -220,15 +228,20 @@ private theorem concInv_step {fps : Array VerifiedTaskFootprint} {st st' : ConcS
     (hInv : ConcInv fps st) (hStep : ConcStep fps st m st') : ConcInv fps st' := by
   cases hStep with
   | step hCan =>
-    refine ⟨?_, ?_, ?_, ?_,
-      s1_inv_step (fun s i => src1WaitOk fps s i) hCan hInv.s1Wait (fun _ => src1WaitOk_mono) (fun _ h => h.2.2.1),
-      s1_inv_step (fun s i => (fps[i]!.sync.hasSrc1Dma = true ∧ (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
+    refine ⟨?_, ?_, ?_, ?_, ?_,
+      s1_inv_step (fun s i => ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) →
+          src1WaitOk fps s i)
+        hCan hInv.s1Wait (fun _ h hn => src1WaitOk_mono (h hn)) (fun _ h => h.2.2.1),
+      s1_inv_step (fun s i => (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧
+          fps[i]!.sync.hasSrc1Dma = true ∧ fps[i]!.sync.src1DepKind = 1 ∧
+          fps[i]!.sync.src1DepDist = 0 ∧ 0 < i) → s.rDone (i - 1) = true)
+        hCan hInv.s1NeComp (fun _ h hnc => setMicroOpDone_mono st m (.r _) (h hnc)) (fun _ h => h.2.2.2.2.1),
+      s1_inv_step (fun s i => (¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true) ∧
+          fps[i]!.sync.hasSrc1Dma = true ∧ (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
           fps[i]!.sync.src1DepDist = 0 ∧ 0 < i ∧ vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! = true) → s.rDone (i - 1) = true)
         hCan hInv.s1Raw (fun _ h hraw => setMicroOpDone_mono st m (.r _) (h hraw)) (fun _ h => h.2.2.2.2.2.1),
-      s1_inv_step (fun s i => fps[i]!.engine = .ne → latestNeCDone fps s i) hCan hInv.s1EngNe
-        (fun _ h hne => latestEngDone_mono (op := MicroOp.c) (h hne)) (fun _ h => h.2.2.2.2.2.2.1),
       s1_inv_step (fun s i => fps[i]!.engine = .pe → latestPeCDone fps s i) hCan hInv.s1EngPe
-        (fun _ h hpe => latestEngDone_mono (op := MicroOp.c) (h hpe)) (fun _ h => h.2.2.2.2.2.2.2.1)⟩
+        (fun _ h hpe => latestEngDone_mono (op := MicroOp.c) (h hpe)) (fun _ h => h.2.2.2.2.2.2.1)⟩
     · intro m' hm'
       by_cases heq : m' = m
       · subst heq; exact canStartOp_task_lt hCan
@@ -245,6 +258,13 @@ private theorem concInv_step {fps : Array VerifiedTaskFootprint} {st st' : ConcS
       cases m with
       | c t0 => rcases ite_beq_true_elim hc with rfl | hc'; exact hCan.2.2.2.1; exact hInv.cImpS2 t hc'
       | s1 _ | s2 _ | r _ => exact setMicroOpDone_mono st _ (.s2 t) (hInv.cImpS2 t hc)
+    · intro i hc
+      cases m with
+      | c t0 =>
+        rcases ite_beq_true_elim hc with rfl | hc'
+        · exact src1WaitOk_mono hCan.2.2.2.2.2
+        · exact src1WaitOk_mono (hInv.cWait i hc')
+      | s1 _ | s2 _ | r _ => exact src1WaitOk_mono (hInv.cWait i hc)
 
 private theorem concInv_trace {fps : Array VerifiedTaskFootprint} {st0 st1 : ConcState} {tr : List MicroOp}
     (hInv : ConcInv fps st0) (hTr : ConcTrace fps st0 tr st1) : ConcInv fps st1 := by
@@ -329,15 +349,13 @@ private theorem stepHBL_elim {fps : Array VerifiedTaskFootprint} {j i : Nat}
     (h : stepHBL fps j i = true) :
     j < i ∧ i < fps.size ∧
     (stepHB fps j i = true ∨
-     (fps[i]!.engine = .ne ∧ vLatestEngBefore fps .ne i = some j) ∨
      (fps[i]!.engine = .pe ∧ vLatestEngBefore fps .pe i = some j)) := by
   obtain ⟨hji, hiSz, hBody⟩ := not_and_if_false_elim h
   simp only [Bool.or_eq_true, Bool.and_eq_true] at hBody
   refine ⟨of_decide_eq_true hji, of_decide_eq_true hiSz, ?_⟩
-  rcases hBody with (hHb | ⟨hNe, hLn⟩) | ⟨hPe, hLp⟩
+  rcases hBody with hHb | ⟨hPe, hLp⟩
   · exact Or.inl hHb
-  · exact Or.inr (Or.inl ⟨engine_beq_eq hNe, optNat_beq_eq hLn⟩)
-  · exact Or.inr (Or.inr ⟨engine_beq_eq hPe, optNat_beq_eq hLp⟩)
+  · exact Or.inr ⟨engine_beq_eq hPe, optNat_beq_eq hLp⟩
 
 private theorem stepHB_imp_rDone_of_src1WaitOk {fps : Array VerifiedTaskFootprint} {st : ConcState}
     {j i : Nat} (hStep : stepHB fps j i = true) (hWait : src1WaitOk fps st i) :
@@ -354,51 +372,43 @@ private theorem concInv_hb_of_src1WaitOk {fps : Array VerifiedTaskFootprint} {st
   induction hHB with
   | single hStep => exact stepHB_imp_rDone_of_src1WaitOk hStep hWait
   | tail _ hStep ih =>
-    exact ih (hInv.s1Wait _ (hInv.cImpS1 _ (hInv.rImpC _ (stepHB_imp_rDone_of_src1WaitOk hStep hWait))))
+    exact ih (hInv.cWait _ (hInv.rImpC _ (stepHB_imp_rDone_of_src1WaitOk hStep hWait)))
 
-private theorem concInv_hb_of_s1Done {fps : Array VerifiedTaskFootprint} {st : ConcState}
+private theorem concInv_hb_of_cDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k i : Nat} (hHB : HappensBefore fps k i)
-    (hs1 : st.s1Done i = true) : st.rDone k = true :=
-  concInv_hb_of_src1WaitOk hInv hHB (hInv.s1Wait i hs1)
+    (hc : st.cDone i = true) : st.rDone k = true :=
+  concInv_hb_of_src1WaitOk hInv hHB (hInv.cWait i hc)
 
 private theorem concInv_hbEq_of_rDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k j : Nat} (hEq : HappensBeforeEq fps k j)
     (hr : st.rDone j = true) : st.rDone k = true :=
-  hEq.elim (fun h => h ▸ hr) (fun hHB => concInv_hb_of_s1Done hInv hHB (hInv.cImpS1 j (hInv.rImpC j hr)))
+  hEq.elim (fun h => h ▸ hr) (fun hHB => concInv_hb_of_cDone hInv hHB (hInv.rImpC j hr))
 
 private theorem stepHBL_imp_cDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {j i : Nat} (hStep : stepHBL fps j i = true)
     (hWait : src1WaitOk fps st i)
-    (hNe : fps[i]!.engine = .ne → latestNeCDone fps st i)
     (hPe : fps[i]!.engine = .pe → latestPeCDone fps st i) :
     st.cDone j = true := by
   obtain ⟨_, _, hDisj⟩ := stepHBL_elim hStep
-  rcases hDisj with hHb | ⟨heNe, hLn⟩ | ⟨hePe, hLp⟩
+  rcases hDisj with hHb | ⟨hePe, hLp⟩
   · exact hInv.rImpC j (stepHB_imp_rDone_of_src1WaitOk hHb hWait)
-  · have h := hNe heNe; unfold latestNeCDone at h; rw [hLn] at h; exact h
   · have h := hPe hePe; unfold latestPeCDone at h; rw [hLp] at h; exact h
 
 private theorem concInv_hbl_of_ready {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k i : Nat} (hHBL : HappensBeforeL2 fps k i)
     (hWait : src1WaitOk fps st i)
-    (hNe : fps[i]!.engine = .ne → latestNeCDone fps st i)
     (hPe : fps[i]!.engine = .pe → latestPeCDone fps st i) :
     st.cDone k = true := by
   induction hHBL with
-  | single hStep => exact stepHBL_imp_cDone hInv hStep hWait hNe hPe
+  | single hStep => exact stepHBL_imp_cDone hInv hStep hWait hPe
   | tail _ hStep ih =>
-    have hs1 := hInv.cImpS1 _ (stepHBL_imp_cDone hInv hStep hWait hNe hPe)
-    exact ih (hInv.s1Wait _ hs1) (hInv.s1EngNe _ hs1) (hInv.s1EngPe _ hs1)
-
-private theorem concInv_hbl_of_s1Done {fps : Array VerifiedTaskFootprint} {st : ConcState}
-    (hInv : ConcInv fps st) {k i : Nat} (hHBL : HappensBeforeL2 fps k i)
-    (hs1 : st.s1Done i = true) : st.cDone k = true :=
-  concInv_hbl_of_ready hInv hHBL (hInv.s1Wait i hs1) (hInv.s1EngNe i hs1) (hInv.s1EngPe i hs1)
+    have hc := stepHBL_imp_cDone hInv hStep hWait hPe
+    exact ih (hInv.cWait _ hc) (hInv.s1EngPe _ (hInv.cImpS1 _ hc))
 
 private theorem concInv_hblEq_of_cDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k j : Nat} (hEq : HappensBeforeL2Eq fps k j)
     (hc : st.cDone j = true) : st.cDone k = true :=
-  hEq.elim (fun h => h ▸ hc) (fun hHBL => concInv_hbl_of_s1Done hInv hHBL (hInv.cImpS1 j hc))
+  hEq.elim (fun h => h ▸ hc) (fun hHBL => concInv_hbl_of_ready hInv hHBL (hInv.cWait j hc) (hInv.s1EngPe j (hInv.cImpS1 j hc)))
 
 -- ============================================================================
 -- 4. Deliverable 3.1: Deadlock Freedom & Complete Trace Structure
@@ -468,24 +478,24 @@ theorem concurrent_deadlock_free
       fps.size hEx
     have hAllNeR : allPriorNeRDone fps st i := fun j hj _ => (hPriorDone j hj).2.2.2
     have hLatPeR : latestPeRDone fps st i := latestEng_done_of_prior (fun j hj => (hPriorDone j hj).2.2.2)
-    have hLatNeC : latestNeCDone fps st i := latestEng_done_of_prior (fun j hj => (hPriorDone j hj).2.2.1)
     have hLatPeC : latestPeCDone fps st i := latestEng_done_of_prior (fun j hj => (hPriorDone j hj).2.2.1)
     have hW1 : src1WaitOk fps st i := ⟨fun _ => hAllNeR, fun _ => hLatPeR⟩
     have hW2 : src2WaitOk fps st i := ⟨fun _ => hAllNeR, fun _ => hLatPeR⟩
     cases hs1 : st.s1Done i with
     | false =>
-      exact ⟨.s1 i, hiSz, hs1, hW1, (fun _ => hLatNeC), (fun _ => hLatPeC),
-        (fun hraw => (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.1 Nat.zero_lt_one)).2.2.2),
-        (fun _ => hLatNeC), (fun _ => hLatPeC), fun p _ hpi => (hPriorDone p hpi).2.2.2⟩
+      exact ⟨.s1 i, hiSz, hs1, (fun _ => hW1), (fun _ => hLatPeC),
+        (fun hnc => (hPriorDone (i - 1) (Nat.sub_lt hnc.2.2.2.2.2 Nat.zero_lt_one)).2.2.2),
+        (fun hraw => (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.2.1 Nat.zero_lt_one)).2.2.2),
+        (fun _ => hLatPeC), fun p _ hpi => (hPriorDone p hpi).2.2.2⟩
     | true =>
       cases hs2 : st.s2Done i with
       | false =>
-        exact ⟨.s2 i, hiSz, hs2, hW2, (fun _ => hLatNeC),
+        exact ⟨.s2 i, hiSz, hs2, hW2,
           (fun hraw => (hPriorDone (i - 1) (Nat.sub_lt hraw.2.2.2.2.1 Nat.zero_lt_one)).2.2.2),
           (fun _ => hs1)⟩
       | true =>
         cases hc : st.cDone i with
-        | false => exact ⟨.c i, hiSz, hc, hs1, hs2, (fun _ => hLatNeC), (fun _ => hLatPeC), hW1⟩
+        | false => exact ⟨.c i, hiSz, hc, hs1, hs2, (fun _ => hLatPeC), hW1⟩
         | true =>
           cases hr : st.rDone i with
           | false => exact ⟨.r i, hiSz, hr, hc⟩
@@ -564,7 +574,7 @@ theorem concTrace_hb_all_before_r
     cases hStep with
     | step hCanR =>
       have hInvA := concInv_trace (concInv_init fps) hPre
-      have hRK := concInv_hb_of_s1Done hInvA hHB (hInvA.cImpS1 i hCanR.2.2)
+      have hRK := concInv_hb_of_cDone hInvA hHB hCanR.2.2
       have hMDoneB := setMicroOpDone_mono stA (.r i) m (rDone_imp_all_microOps_done hInvA hRK m hm)
       intro hInSuf
       have hMFalse := ((concTrace_nodup_and_mem hSuf).2.1 m hInSuf).1
@@ -602,55 +612,87 @@ private theorem waitNe5_imp_rDone {fps : Array VerifiedTaskFootprint} {st : Conc
   · exact hWait hw5 k hki hNe
   · exact concInv_hbEq_of_rDone hInv hEq (hWait hw5 j hji hjNe)
 
+private theorem neComputeSrc1_imp_rDone_of_s1 {fps : Array VerifiedTaskFootprint} {st : ConcState}
+    (hInv : ConcInv fps st) {k i : Nat} (hki : k < i)
+    (hBar : NeComputeSrc1Barrier fps k i)
+    (hS1 : canStartS1 fps st i ∨ st.s1Done i = true) :
+    st.rDone k = true := by
+  rcases hBar with ⟨heng, hcomp, hhas, hkind, hdist, hEq⟩
+  have hiPos : 0 < i := Nat.lt_of_le_of_lt (Nat.zero_le k) hki
+  have hrPrev : st.rDone (i - 1) = true :=
+    hS1.elim (fun hCan => hCan.2.2.2.2.1 ⟨heng, hcomp, hhas, hkind, hdist, hiPos⟩)
+             (fun hDone => hInv.s1NeComp i hDone ⟨heng, hcomp, hhas, hkind, hdist, hiPos⟩)
+  exact concInv_hbEq_of_rDone hInv hEq hrPrev
+
 private theorem dramRaw_imp_rDone_of_s1 {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k i : Nat} (hki : k < i)
     (hBar : DramRawBarrier fps k i)
     (hS1 : canStartS1 fps st i ∨ st.s1Done i = true) :
     st.rDone k = true := by
-  rcases hBar with ⟨hhas, hkind, hdist, hraw, hEq⟩
+  rcases hBar with ⟨hnotNeComp, hhas, hkind, hdist, hraw, hEq⟩
   have hiPos : 0 < i := Nat.lt_of_le_of_lt (Nat.zero_le k) hki
   have hrPrev : st.rDone (i - 1) = true :=
-    hS1.elim (fun hCan => hCan.2.2.2.2.2.1 ⟨hhas, hkind, hdist, hiPos, hraw⟩)
-             (fun hDone => hInv.s1Raw i hDone ⟨hhas, hkind, hdist, hiPos, hraw⟩)
+    hS1.elim (fun hCan => hCan.2.2.2.2.2.1 ⟨hnotNeComp, hhas, hkind, hdist, hiPos, hraw⟩)
+             (fun hDone => hInv.s1Raw i hDone ⟨hnotNeComp, hhas, hkind, hdist, hiPos, hraw⟩)
   exact concInv_hbEq_of_rDone hInv hEq hrPrev
 
-private theorem hb_imp_rDone_of_s1_or_c {fps : Array VerifiedTaskFootprint} {st : ConcState}
-    (hInv : ConcInv fps st) {k i : Nat} (hHB : HappensBefore fps k i)
-    (hReady : canStartS1 fps st i ∨ canStartC fps st i ∨ st.s1Done i = true) :
-    st.rDone k = true := by
-  rcases hReady with hS1 | hC | hDone
-  · exact concInv_hb_of_src1WaitOk hInv hHB hS1.2.2.1
-  · exact concInv_hb_of_src1WaitOk hInv hHB hC.2.2.2.2.2.2
-  · exact concInv_hb_of_s1Done hInv hHB hDone
-
-private theorem hbl_imp_cDone_of_s1_or_c {fps : Array VerifiedTaskFootprint} {st : ConcState}
-    (hInv : ConcInv fps st) {k i : Nat} (hHBL : HappensBeforeL2 fps k i)
-    (hReady : canStartS1 fps st i ∨ canStartC fps st i ∨ st.s1Done i = true) :
-    st.cDone k = true := by
-  rcases hReady with hS1 | hC | hDone
-  · exact concInv_hbl_of_ready hInv hHBL hS1.2.2.1 hS1.2.2.2.2.2.2.1 hS1.2.2.2.2.2.2.2.1
-  · exact concInv_hbl_of_ready hInv hHBL hC.2.2.2.2.2.2 hC.2.2.2.2.1 hC.2.2.2.2.2.1
-  · exact concInv_hbl_of_s1Done hInv hHBL hDone
-
-private theorem l2AccessStartOp_ready {fps : Array VerifiedTaskFootprint} {st : ConcState}
+private theorem l2AccessStartOp_s1_of_nonRes {fps : Array VerifiedTaskFootprint} {st : ConcState}
     {i : Nat} {b : VerifiedL2Access}
     (hCan : canStartOp fps st (l2AccessStartOp i b))
-    (hNotPeS2 : ¬ (fps[i]!.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2))) :
-    canStartS1 fps st i ∨ canStartC fps st i ∨ st.s1Done i = true := by
+    (hNotPeS2 : ¬ (fps[i]!.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2)))
+    (hNotRes : b.role ≠ .resStage ∧ b.role ≠ .resL2) :
+    canStartS1 fps st i ∨ st.s1Done i = true := by
   unfold l2AccessStartOp at hCan
   cases hb : b.role with
   | src1Stage | src1L2 => rw [hb] at hCan; exact Or.inl hCan
-  | resStage | resL2 => rw [hb] at hCan; exact Or.inr (Or.inl hCan)
+  | resStage => exact absurd hb hNotRes.1
+  | resL2 => exact absurd hb hNotRes.2
   | src2Stage =>
     rw [hb] at hCan
     cases heng : fps[i]!.engine with
     | pe => exact absurd ⟨heng, Or.inl hb⟩ hNotPeS2
-    | ne => exact Or.inr (Or.inr (hCan.2.2.2.2.2 heng))
+    | ne => exact Or.inr (hCan.2.2.2.2 heng)
   | src2L2 =>
     rw [hb] at hCan
     cases heng : fps[i]!.engine with
     | pe => exact absurd ⟨heng, Or.inr hb⟩ hNotPeS2
-    | ne => exact Or.inr (Or.inr (hCan.2.2.2.2.2 heng))
+    | ne => exact Or.inr (hCan.2.2.2.2 heng)
+
+private theorem l2AccessStartOp_wait_and_pe {fps : Array VerifiedTaskFootprint} {st : ConcState}
+    (hInv : ConcInv fps st) {i : Nat} {b : VerifiedL2Access}
+    (hCan : canStartOp fps st (l2AccessStartOp i b))
+    (hNotPeS2 : ¬ (fps[i]!.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2)))
+    (hNotNeCompNonRes : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧
+      fps[i]!.sync.hasSrc1Dma = true ∧ b.role ≠ .resStage ∧ b.role ≠ .resL2)) :
+    src1WaitOk fps st i ∧ (fps[i]!.engine = .pe → latestPeCDone fps st i) := by
+  unfold l2AccessStartOp at hCan
+  cases hb : b.role with
+  | src1Stage | src1L2 =>
+    rw [hb] at hCan
+    have hNotNC : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) :=
+      fun ⟨h1, h2, h3⟩ => hNotNeCompNonRes ⟨h1, h2, h3, by rw [hb]; decide, by rw [hb]; decide⟩
+    exact ⟨hCan.2.2.1 hNotNC, hCan.2.2.2.2.2.2.1⟩
+  | resStage | resL2 =>
+    rw [hb] at hCan
+    exact ⟨hCan.2.2.2.2.2, hCan.2.2.2.2.1⟩
+  | src2Stage =>
+    rw [hb] at hCan
+    cases heng : fps[i]!.engine with
+    | pe => exact absurd ⟨heng, Or.inl hb⟩ hNotPeS2
+    | ne =>
+      have hNotNC : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) :=
+        fun ⟨h1, h2, h3⟩ => hNotNeCompNonRes ⟨h1, h2, h3, by rw [hb]; decide, by rw [hb]; decide⟩
+      have hs1 := hCan.2.2.2.2 heng
+      exact ⟨hInv.s1Wait i hs1 hNotNC, fun h => by cases h⟩
+  | src2L2 =>
+    rw [hb] at hCan
+    cases heng : fps[i]!.engine with
+    | pe => exact absurd ⟨heng, Or.inr hb⟩ hNotPeS2
+    | ne =>
+      have hNotNC : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) :=
+        fun ⟨h1, h2, h3⟩ => hNotNeCompNonRes ⟨h1, h2, h3, by rw [hb]; decide, by rw [hb]; decide⟩
+      have hs1 := hCan.2.2.2.2 heng
+      exact ⟨hInv.s1Wait i hs1 hNotNC, fun h => by cases h⟩
 
 private theorem dramAccessOp_ready {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {i : Nat} {b : VerifiedDramAccess}
@@ -665,7 +707,31 @@ private theorem dramAccessOp_ready {fps : Array VerifiedTaskFootprint} {st : Con
     rw [hp] at hCan
     cases heng : fps[i]!.engine with
     | pe => exact absurd ⟨heng, hp⟩ hNotPeS2
-    | ne => exact Or.inr (hCan.2.2.2.2.2 heng)
+    | ne => exact Or.inr (hCan.2.2.2.2 heng)
+
+private theorem dramAccessOp_waitOk {fps : Array VerifiedTaskFootprint} {st : ConcState}
+    (hInv : ConcInv fps st) {i : Nat} {b : VerifiedDramAccess}
+    (hCan : canStartOp fps st (dramAccessOp i b))
+    (hNotPeS2 : ¬ (fps[i]!.engine = .pe ∧ b.port = .src2Dma))
+    (hNotNeCompNonRes : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧
+      fps[i]!.sync.hasSrc1Dma = true ∧ b.port ≠ .resDma)) :
+    src1WaitOk fps st i := by
+  unfold dramAccessOp at hCan
+  cases hp : b.port with
+  | resDma => rw [hp] at hCan; exact hInv.cWait i hCan.2.2
+  | src1Dma | kernel | lut =>
+    rw [hp] at hCan
+    have hNotNC : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) :=
+      fun ⟨h1, h2, h3⟩ => hNotNeCompNonRes ⟨h1, h2, h3, by rw [hp]; decide⟩
+    exact hCan.2.2.1 hNotNC
+  | src2Dma =>
+    rw [hp] at hCan
+    cases heng : fps[i]!.engine with
+    | pe => exact absurd ⟨heng, hp⟩ hNotPeS2
+    | ne =>
+      have hNotNC : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) :=
+        fun ⟨h1, h2, h3⟩ => hNotNeCompNonRes ⟨h1, h2, h3, by rw [hp]; decide⟩
+      exact hInv.s1Wait i (hCan.2.2.2.2 heng) hNotNC
 
 private theorem ite_prop_elim {p : Prop} [Decidable p] {A B C : Prop}
     (h : if p then A else B) (hT : p → A → C) (hF : ¬ p → B → C) : C := by
@@ -695,7 +761,7 @@ private theorem peS2_barriers_imp_rDone {fps : Array VerifiedTaskFootprint} {st 
   · exact waitPe22_imp_rDone hInv hW22 hCanS2.2.2.1.2
   · exact waitNe5_imp_rDone hInv hki hW5 hCanS2.2.2.1.1
   · exact concInv_hbEq_of_rDone hInv hEq
-      (hCanS2.2.2.2.2.1 ⟨hPe, hhas, hkind, hdist, Nat.lt_of_le_of_lt (Nat.zero_le k) hki, hPrevPe⟩)
+      (hCanS2.2.2.2.1 ⟨hPe, hhas, hkind, hdist, Nat.lt_of_le_of_lt (Nat.zero_le k) hki, hPrevPe⟩)
 
 /-- Concurrent race-freedom and BAR 3 scratch coherence: whenever `verifyProgramHazards fps = .ok ()`
     and `ExtProducersValid fps`, every reachable concurrent state satisfies `NoL2DataRace`,
@@ -721,39 +787,30 @@ theorem concurrent_race_free
     refine ite_prop_elim hOrd (fun hs2 hOrd => ?_) (fun hs2 hOrd => ?_)
     · have hCanS2 : canStartS2 fps st i := by
         unfold l2AccessStartOp at hCan; rcases hs2.2 with hr | hr <;> (rw [hr] at hCan; exact hCan)
-      rcases hOrd with hW22 | hW5 | hS2k | ⟨_, _, har, hNotRes, hHoDisj, j, hLat, hEq⟩
-      · exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 (Or.inl hW22)) a
-      · exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 (Or.inr (Or.inl hW5))) a
-      · exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 (Or.inr (Or.inr hS2k))) a
-      · have hNotMb : fps[k]!.isMultiBatch = false := by
-          cases hmb : fps[k]!.isMultiBatch with | false => rfl | true => exact absurd (Or.inr ⟨har, hmb⟩) hNotRes
-        unfold l2AccessDone; rw [har, hNotMb]
-        rcases hHoDisj with ⟨hb1, _⟩ | ⟨_, h2⟩
-        · rcases hs2.2 with h | h <;> (rw [hb1] at h; cases h)
-        · exact latestEngCDone_imp_cDone hInv (hCanS2.2.2.2.1 h2) hLat hEq
-    · refine ite_prop_elim hOrd (fun hst hOrd => ?_) (fun _ hOrd => ?_)
-      · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hst.1] at hCan; exact hCan
-        exact rDone_imp_l2AccessDone hInv
-          (hOrd.elim (fun hW5 => waitNe5_imp_rDone hInv hki hW5 hCanS1.2.2.1.1)
-                     (fun hW22 => waitPe22_imp_rDone hInv hW22 hCanS1.2.2.1.2)) a
-      · refine ite_prop_elim hOrd
-          (fun _ hOrd => rDone_imp_l2AccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hOrd (l2AccessStartOp_ready hCan hs2)) a)
-          (fun haRes hOrd => ?_)
-        have hNotRes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
-          cases har : a.role with
-          | resStage => exact absurd (Or.inl har) haRes
-          | resL2 => cases hmb : fps[k]!.isMultiBatch with | false => rfl | true => exact absurd (Or.inr ⟨har, hmb⟩) haRes
-          | src1Stage | src1L2 | src2Stage | src2L2 => rfl
-        unfold l2AccessDone; simp only [hNotRes, Bool.false_eq_true, ↓reduceIte]
-        rcases hOrd with hHbl | ⟨_, _, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, _, hbS1L2, hHoPe, j, hLat, hEq⟩
-        · exact hbl_imp_cDone_of_s1_or_c hInv hHbl (l2AccessStartOp_ready hCan hs2)
-        · rcases hHo2Disj with ⟨hb1, hHo1⟩ | ⟨hb2, hHo2⟩
-          · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hb1] at hCan; exact hCan
-            exact latestEngCDone_imp_cDone hInv (hCanS1.2.2.2.1 hHo1) hLat hEq
-          · have hCanS2 : canStartS2 fps st i := by unfold l2AccessStartOp at hCan; rw [hb2] at hCan; exact hCan
-            exact latestEngCDone_imp_cDone hInv (hCanS2.2.2.2.1 hHo2) hLat hEq
-        · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hbS1L2] at hCan; exact hCan
-          exact latestEngCDone_imp_cDone hInv (hCanS1.2.2.2.2.1 hHoPe) hLat hEq
+      exact rDone_imp_l2AccessDone hInv (peS2_barriers_imp_rDone hInv hki hs2.1 hCanS2 hOrd) a
+    · refine ite_prop_elim hOrd (fun hnc hOrd => ?_) (fun hnc hOrd => ?_)
+      · have hS1Ready := l2AccessStartOp_s1_of_nonRes hCan hs2 ⟨hnc.2.2.2.1, hnc.2.2.2.2⟩
+        refine ite_prop_elim hOrd
+          (fun _ hOrd => rDone_imp_l2AccessDone hInv (neComputeSrc1_imp_rDone_of_s1 hInv hki hOrd.2 hS1Ready) a)
+          (fun _ hOrd => rDone_imp_l2AccessDone hInv (neComputeSrc1_imp_rDone_of_s1 hInv hki hOrd hS1Ready) a)
+      · have ⟨hWaitOk, hPeOk⟩ := l2AccessStartOp_wait_and_pe hInv hCan hs2 hnc
+        refine ite_prop_elim hOrd (fun _ hOrd => ?_) (fun _ hOrd => ?_)
+        · exact rDone_imp_l2AccessDone hInv
+            (hOrd.elim (fun hW5 => waitNe5_imp_rDone hInv hki hW5 hWaitOk.1)
+                       (fun hW22 => waitPe22_imp_rDone hInv hW22 hWaitOk.2)) a
+        · refine ite_prop_elim hOrd
+            (fun _ hOrd => rDone_imp_l2AccessDone hInv (concInv_hb_of_src1WaitOk hInv hOrd hWaitOk) a)
+            (fun haRes hOrd => ?_)
+          have hNotRes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
+            cases har : a.role with
+            | resStage => exact absurd (Or.inl har) haRes
+            | resL2 => cases hmb : fps[k]!.isMultiBatch with | false => rfl | true => exact absurd (Or.inr ⟨har, hmb⟩) haRes
+            | src1Stage | src1L2 | src2Stage | src2L2 => rfl
+          unfold l2AccessDone; simp only [hNotRes, Bool.false_eq_true, ↓reduceIte]
+          rcases hOrd with hHbl | ⟨_, _, _, hbS1L2, hHoPe, j, hLat, hEq⟩
+          · exact concInv_hbl_of_ready hInv hHbl hWaitOk hPeOk
+          · have hCanS1 : canStartS1 fps st i := by unfold l2AccessStartOp at hCan; rw [hbS1L2] at hCan; exact hCan
+            exact latestEngCDone_imp_cDone hInv (hCanS1.2.2.2.1 hHoPe) hLat hEq
   -- 2. NoDramDataRace
   · intro k i hki hiSz a ha b hb hRes hWr hOv hCan
     obtain ⟨ia, hia', ha'⟩ := mem_toList_getElem! ha
@@ -767,22 +824,29 @@ theorem concurrent_race_free
     refine ite_prop_elim hOrd (fun hkern hOrd => ?_) (fun _ hOrd => ?_)
     · obtain ⟨_, p, hp, hEq⟩ := hOrd
       have hCanS1 : canStartS1 fps st i := by unfold dramAccessOp at hCan; rw [hkern] at hCan; exact hCan
-      exact concInv_hbEq_of_rDone hInv hEq (hCanS1.2.2.2.2.2.2.2.2 p hp (hExt i hiSz p hp))
-    · refine ite_prop_elim hOrd (fun hne1 hOrd => ?_) (fun _ hOrd => ?_)
-      · have hCanS1 : canStartS1 fps st i := by unfold dramAccessOp at hCan; rw [hne1.2] at hCan; exact hCan
-        exact hOrd.2.elim (fun hHb => concInv_hb_of_src1WaitOk hInv hHb hCanS1.2.2.1)
-                          (fun hRaw => dramRaw_imp_rDone_of_s1 hInv hki hRaw (Or.inl hCanS1))
-      · refine ite_prop_elim hOrd (fun hpe2 hOrd => ?_) (fun hpe2 hOrd => ?_)
-        · have hCanS2 : canStartS2 fps st i := by unfold dramAccessOp at hCan; rw [hpe2.2] at hCan; exact hCan
-          exact peS2_barriers_imp_rDone hInv hki hpe2.1 hCanS2
-            (hOrd.elim (Or.inr ∘ Or.inr) (fun h => h.elim Or.inl (Or.inr ∘ Or.inl)))
-        · have hS1Ready := dramAccessOp_ready hInv hCan hpe2
-          have hR : canStartS1 fps st i ∨ canStartC fps st i ∨ st.s1Done i = true :=
-            hS1Ready.elim Or.inl (fun h => Or.inr (Or.inr h))
-          exact ite_prop_elim hOrd
-            (fun _ hOrd => hOrd.elim (fun hHb => hb_imp_rDone_of_s1_or_c hInv hHb hR)
-                                     (fun hRaw => dramRaw_imp_rDone_of_s1 hInv hki hRaw hS1Ready))
-            (fun _ hOrd => hb_imp_rDone_of_s1_or_c hInv hOrd hR)
+      exact concInv_hbEq_of_rDone hInv hEq (hCanS1.2.2.2.2.2.2.2 p hp (hExt i hiSz p hp))
+    · refine ite_prop_elim hOrd (fun hneComp1 hOrd => ?_) (fun hneComp1 hOrd => ?_)
+      · have hCanS1 : canStartS1 fps st i := by unfold dramAccessOp at hCan; rw [hneComp1.2.2] at hCan; exact hCan
+        exact neComputeSrc1_imp_rDone_of_s1 hInv hki hOrd.2 (Or.inl hCanS1)
+      · refine ite_prop_elim hOrd (fun hne1 hOrd => ?_) (fun _ hOrd => ?_)
+        · have hCanS1 : canStartS1 fps st i := by unfold dramAccessOp at hCan; rw [hne1.2] at hCan; exact hCan
+          have hNotNC : ¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) :=
+            fun ⟨he, hc, _⟩ => hneComp1 ⟨he, hc, hne1.2⟩
+          exact hOrd.2.elim (fun hHb => concInv_hb_of_src1WaitOk hInv hHb (hCanS1.2.2.1 hNotNC))
+                            (fun hRaw => dramRaw_imp_rDone_of_s1 hInv hki hRaw (Or.inl hCanS1))
+        · refine ite_prop_elim hOrd (fun hpe2 hOrd => ?_) (fun hpe2 hOrd => ?_)
+          · have hCanS2 : canStartS2 fps st i := by unfold dramAccessOp at hCan; rw [hpe2.2] at hCan; exact hCan
+            exact peS2_barriers_imp_rDone hInv hki hpe2.1 hCanS2
+              (hOrd.elim (Or.inr ∘ Or.inr) (fun h => h.elim Or.inl (Or.inr ∘ Or.inl)))
+          · have hS1Ready := dramAccessOp_ready hInv hCan hpe2
+            refine ite_prop_elim hOrd
+              (fun _ hOrd => neComputeSrc1_imp_rDone_of_s1 hInv hki hOrd hS1Ready)
+              (fun hNotNeCompNonRes hOrd => ?_)
+            have hWaitOk := dramAccessOp_waitOk hInv hCan hpe2 hNotNeCompNonRes
+            exact ite_prop_elim hOrd
+              (fun _ hOrd => hOrd.elim (fun hHb => concInv_hb_of_src1WaitOk hInv hHb hWaitOk)
+                                       (fun hRaw => dramRaw_imp_rDone_of_s1 hInv hki hRaw hS1Ready))
+              (fun _ hOrd => concInv_hb_of_src1WaitOk hInv hOrd hWaitOk)
   -- 3. NoStaleScratchRead
   · intro i hiSz b hb hSc hRd
     obtain ⟨ib, hib', hb'⟩ := mem_toList_getElem! hb

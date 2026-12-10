@@ -16,10 +16,14 @@ semantics matching `/spec/facts/multitask-chaining.md` (§7.2–§8) and `Vane.V
    `s2 t` (PE src2 DMA or L2 read; run-ahead allowed on PE), `c t` (NE/PE compute & L2 writes),
    and `r t` (asynchronous DRAM result DMA drain).
 2. Explicit `0x4104` (`src1`) wait bits (`bit 5`, `bit 22`) establish whole-task DRAM-drain
-   ordering; `0x4108` (`src2`) wait bits and `0x4d04` `depKind` gate PE `src2` only;
-   same-engine NE/PE program order orders compute (`C`) only, not asynchronous `DMA_res` (`R`)
-   drain; `0x4d00` `depKind ∈ {1, 2}` at `depDist = 0` orders `src1Dma` RAW only when
-   `vSrc1DramReadsFromWrite fps[i - 1]! fps[i]!` holds.
+   ordering for compute (`C`), result drain (`R`), and non-NE-compute `src1` reads (`S1`);
+   `0x4108` (`src2`) wait bits and `0x4d04` `depKind` gate PE `src2` only;
+   same-engine PE program order (`poPe`) and `handoffPe` (bit 3) order PE compute (`C`) only
+   (NE→NE `poNe` and `handoffNe` (bit 2) do NOT hold tail-first L2 reads on M4/M5 silicon);
+   on NE compute tasks with DRAM `src1Dma`, `0x4104` wait bits and `depKind = 2` / `depDist > 0`
+   do NOT reliably hold `src1Dma` — whole-task `0x4d00` `depKind = 1, depDist = 0` holds `S1`
+   until task `i - 1` finishes `R`; on non-NE-compute tasks, `0x4d00` `depKind ∈ {1, 2}` at
+   `depDist = 0` orders `src1Dma` RAW when `vSrc1DramReadsFromWrite fps[i - 1]! fps[i]!` holds.
 3. Defines `DeadlockFree`, `NoL2DataRace`, `NoDramDataRace`, `NoStaleScratchRead`,
    Mazurkiewicz `MicroOpsConflict` / `TraceEquiv`, `FootprintRespecting`, a concrete
    byte-level `ByteMemState` model (proving non-vacuity), and the frozen end-to-end
@@ -115,12 +119,6 @@ def latestPeRDone (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat)
   | some j => st.rDone j = true
   | none => True
 
-/-- The latest NE task strictly before `i` (if any) has finished compute/L2 phase `C`. -/
-def latestNeCDone (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : Prop :=
-  match vLatestEngBefore fps .ne i with
-  | some j => st.cDone j = true
-  | none => True
-
 /-- The latest PE task strictly before `i` (if any) has finished compute/L2 phase `C`. -/
 def latestPeCDone (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : Prop :=
   match vLatestEngBefore fps .pe i with
@@ -138,29 +136,40 @@ def src2WaitOk (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : 
   (fps[i]!.sync.src2WaitPe22 = true → latestPeRDone fps st i)
 
 /-- Enabling predicate for `s1 i` (source-1 DMA / L2 read / kernel & LUT fetch).
-    `S1` is allowed to run ahead of prior task `R` / `resStage` drain unless `src1WaitOk`
-    or adjacent RAW `0x4d00` `depKind` blocks it. -/
+    - On NE compute tasks with DRAM `src1Dma` (`engine = .ne ∧ isNeCompute ∧ hasSrc1Dma`),
+      `0x4104` wait bits (`src1WaitOk`) and `0x4d00` `depKind = 2` / `depDist > 0` do NOT hold
+      `src1Dma` on M4/M5 silicon; instead `0x4d00` `depKind = 1, depDist = 0` holds `s1 i` until
+      task `i - 1` completes `R` (and transitively any earlier `k` with `hbEq k (i - 1)`).
+    - On all other tasks (PE, NE non-compute DMA, and NE L2 reads), `src1WaitOk` holds `s1 i`,
+      and adjacent RAW `0x4d00` `depKind ∈ {1, 2}` at `depDist = 0` holds `s1 i`.
+    - NE→NE `poNe` and `handoffNe` (bit 2) do not hold tail-first L2 reads on M4/M5 silicon
+      and are excluded; PE→PE `poPe` and `handoffPe` (bit 3) remain. -/
 def canStartS1 (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : Prop :=
   i < fps.size ∧ st.s1Done i = false ∧
-  src1WaitOk fps st i ∧
-  (fps[i]!.sync.src1HandoffNe = true → latestNeCDone fps st i) ∧
+  (¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) →
+    src1WaitOk fps st i) ∧
   (fps[i]!.sync.src1HandoffPe = true → latestPeCDone fps st i) ∧
-  ((fps[i]!.sync.hasSrc1Dma = true ∧
+  ((fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧
+    fps[i]!.sync.hasSrc1Dma = true ∧
+    fps[i]!.sync.src1DepKind = 1 ∧
+    fps[i]!.sync.src1DepDist = 0 ∧
+    0 < i) → st.rDone (i - 1) = true) ∧
+  ((¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true) ∧
+    fps[i]!.sync.hasSrc1Dma = true ∧
     (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
     fps[i]!.sync.src1DepDist = 0 ∧
     0 < i ∧
     vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! = true) → st.rDone (i - 1) = true) ∧
-  (fps[i]!.engine = .ne → latestNeCDone fps st i) ∧
   (fps[i]!.engine = .pe → latestPeCDone fps st i) ∧
   (∀ p, fps[i]!.extProducerTask = some p → p < i → st.rDone p = true)
 
 /-- Enabling predicate for `s2 i` (PE source-2 DMA / L2 read; no-op on NE).
     On PE tasks, `S2` is allowed to run ahead of prior PE `C`/`R` (`src2AheadPE`) and is
-    gated strictly by `0x4108` wait/handoff bits or `0x4d04` `depKind` (never `0x4104`/`0x4d00`). -/
+    gated strictly by `0x4108` wait bits or `0x4d04` `depKind` (never `0x4104`/`0x4d00`
+    or `handoffNe`). -/
 def canStartS2 (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : Prop :=
   i < fps.size ∧ st.s2Done i = false ∧
   src2WaitOk fps st i ∧
-  (fps[i]!.sync.src2HandoffNe = true → latestNeCDone fps st i) ∧
   ((fps[i]!.engine = .pe ∧
     fps[i]!.sync.hasSrc2Dma = true ∧
     (fps[i]!.sync.src2DepKind = 1 ∨ fps[i]!.sync.src2DepKind = 2) ∧
@@ -173,7 +182,6 @@ def canStartS2 (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : 
 def canStartC (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : Prop :=
   i < fps.size ∧ st.cDone i = false ∧
   st.s1Done i = true ∧ st.s2Done i = true ∧
-  (fps[i]!.engine = .ne → latestNeCDone fps st i) ∧
   (fps[i]!.engine = .pe → latestPeCDone fps st i) ∧
   src1WaitOk fps st i
 

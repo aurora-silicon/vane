@@ -715,10 +715,11 @@ def buildSyncFootprints (pre : Array PreparedEmitTask) (syncs : Array TaskSyncIn
     sync := syncs[i.val]!
   }
 
-/-- Required `src1DepKind` (`1` for multi-batch scratch coherence, else `2`) on an NE `src1Dma` read. -/
+/-- Required `src1DepKind` (`1` for NE compute or multi-batch scratch coherence, else `2`) on an NE `src1Dma` read. -/
 def syncDramWantDepKind (pre : Array PreparedEmitTask) (ti : VerifiedTaskFootprint) (i : Nat)
     (b : VerifiedDramAccess) : Nat :=
-  if b.resource == .scratch then
+  if ti.engine == .ne && ti.isNeCompute then 1
+  else if b.resource == .scratch then
     if ti.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi then 1 else 2
   else 2
 
@@ -734,6 +735,8 @@ def syncDramPairSatisfied
     match ti.extProducerTask with
     | some p => hbEq k p
     | none => true
+  else if ti.engine == .ne && ti.isNeCompute && b.port == .src1Dma then
+    ti.sync.src1DepKind == 1 && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
   else if ti.engine == .ne && b.port == .src1Dma then
     let wantDepKind := syncDramWantDepKind pre ti i b
     let depOk :=
@@ -746,6 +749,8 @@ def syncDramPairSatisfied
          vSrc1DramReadsFromWrite fps[i - 1]! ti && hbEq k (i - 1)))
   else if ti.engine == .pe && b.port == .src2Dma then
     vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
+  else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma && b.port != .resDma then
+    ti.sync.src1DepKind == 1 && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else
@@ -896,6 +901,23 @@ def syncStep
                     if tk.engine == .pe then
                       let (s2, ch2) := cascadePeChain syncs k p
                       if ch2 then syncs := s2; changed := true
+              else if ti.engine == .ne && ti.isNeCompute &&
+                      (b.port == .src1Dma || (ti.sync.hasSrc1Dma && b.port != .resDma)) then
+                if syncs[i]!.src1DepKind != 1 || syncs[i]!.src1DepDist != 0 then
+                  syncs := syncs.set! i { syncs[i]! with src1DepKind := 1, src1DepDist := 0 }; changed := true
+                if !hbEq k (i - 1) then
+                  let prev := i - 1
+                  let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
+                  if ch then syncs := syncs.set! prev s'; changed := true
+                  if tk.engine == .pe then
+                    let (s2, ch2) := cascadePeChain syncs k prev
+                    if ch2 then syncs := s2; changed := true
+                else
+                  let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+                  if ch then syncs := syncs.set! i s'; changed := true
+                  if tk.engine == .pe then
+                    let (s2, ch2) := cascadePeChain syncs k i
+                    if ch2 then syncs := s2; changed := true
               else if ti.engine == .ne && b.port == .src1Dma then
                 let wantDepKind := syncDramWantDepKind pre ti i b
                 if vSrc1DramReadsFromWrite fps[i - 1]! ti then
@@ -942,6 +964,24 @@ def syncStep
                 if tk.engine == .pe then
                   let (s2, ch2) := cascadePeChain syncs k i
                   if ch2 then syncs := s2; changed := true
+              else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma &&
+                      b.role != .resStage && b.role != .resL2 then
+                if syncs[i]!.src1DepKind != 1 || syncs[i]!.src1DepDist != 0 then
+                  syncs := syncs.set! i { syncs[i]! with src1DepKind := 1, src1DepDist := 0 }; changed := true
+                if !hbEq k (i - 1) then
+                  let prev := i - 1
+                  let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
+                  if ch then syncs := syncs.set! prev s'; changed := true
+                  if tk.engine == .pe then
+                    let (s2, ch2) := cascadePeChain syncs k prev
+                    if ch2 then syncs := s2; changed := true
+                let resNeedsR := a.role == .resStage || (a.role == .resL2 && tk.isMultiBatch)
+                if b.role == .src1Stage && resNeedsR then
+                  let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+                  if ch then syncs := syncs.set! i s'; changed := true
+                  if tk.engine == .pe then
+                    let (s2, ch2) := cascadePeChain syncs k i
+                    if ch2 then syncs := s2; changed := true
               else
                 let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
                 if ch then syncs := syncs.set! i s'; changed := true
@@ -982,7 +1022,7 @@ def computeSynchronization (pre : Array PreparedEmitTask)
     hasSrc2Dma := pre[i.val]!.hasSrc2Dma
   }
 
-  -- 1. Seed L2 handoff bits (or whole-task wait on PE2 L2 broadcast src1 or multi-batch producer)
+  -- 1. Seed L2 handoff bits (or whole-task wait on NE producers, PE2 L2 broadcast src1, or multi-batch producers)
   for i in [1 : n] do
     if let .l2 _ _ := pre[i]!.src1Storage then
       let isBcastSrc1 : Bool := match pre[i]!.task.tilePlan with
@@ -990,11 +1030,9 @@ def computeSynchronization (pre : Array PreparedEmitTask)
         | _ => false
       if let some prod := pre[i]!.src1L2Producer? then
         let prodEng := pre[prod]!.task.engine
-        if isBcastSrc1 || pre[prod]!.task.isMultiBatch then
+        if isBcastSrc1 || pre[prod]!.task.isMultiBatch || prodEng == .ne then
           if prodEng == .ne then syncs := syncs.set! i { syncs[i]! with src1WaitNe5 := true }
           else syncs := syncs.set! i { syncs[i]! with src1WaitPe22 := true }
-        else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then
-          syncs := syncs.set! i { syncs[i]! with src1HandoffNe := true }
         else if prodEng == .pe && latestEngineBefore pre .pe i == some prod then
           syncs := syncs.set! i { syncs[i]! with src1HandoffPe := true }
 
