@@ -2,7 +2,6 @@ module
 
 public import Test.Harness
 import Test.Verified.Common
-import Vane.IR.Passes.Decompose
 import Vane.Backend.ValidateDag
 
 open Vane.Binary

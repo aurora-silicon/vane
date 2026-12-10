@@ -717,7 +717,13 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.verifiedOnnxOpsWave6_nodup, "f3d41206343daaa8234eac54ae969e697988df9dbfd058b78d0d77960869c553"),
   (`Vane.Proofs.verifiedOnnxOpsWave6_disjoint, "8ebf3517c89a6d84462b2c2eac6da21a33e72a3df39f4654b8141b12c154dc63"),
   (`Vane.Proofs.verifiedOnnxOpsWave6_complete, "8cefb4265e6c346f56b7bd5452f37077b602319744f42d046dc95c6ff0ae4cef"),
-  (`Vane.Proofs.wave6_nonvacuous, "b79e936c0a0f5b03a44be405bd101a1ebc5bd17aee408cb081a17872ba6d40df")
+  (`Vane.Proofs.wave6_nonvacuous, "b79e936c0a0f5b03a44be405bd101a1ebc5bd17aee408cb081a17872ba6d40df"),
+  (`Vane.Proofs.allVerifiedOnnxOps_count, "7e43211054d3a94d13311bdf1ed9a47e74afed4028301ddd966d5ab3b4609250"),
+  (`Vane.Proofs.allVerifiedOnnxOps_nodup, "1d06029794fcd67a75bbc2bb7adaba8df61514c71ba97a3b067b6d2a06f755b3"),
+  (`Vane.Proofs.parseVerifiedOnnxOp_complete, "f27bc7bfe73ef2d5376fc3452b621dca86e89775b8dd0c230b51c781251312f7"),
+  (`Vane.Proofs.parseVerifiedOnnxOp_sound, "1008cc6de62204d17a3369f404aa473990b548c79dc760123787a9be682fa734"),
+  (`Vane.Proofs.verifiedOnnxOp_all_sound, "334c26f0a9894f144142144739b53251fed800037ef8465a62e0e816f826012a"),
+  (`Vane.Proofs.lowerOnnx_type_sealed, "cf790f10e8edc1bac89948b317c9b8eff8afccf07aa538a9a133b7e53ddb9e5a")
 ]
 
 structure Report where

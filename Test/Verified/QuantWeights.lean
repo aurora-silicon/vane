@@ -489,7 +489,7 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
 
   -- 5. compileOnnx with --quantize int8/int4/pal4/pal2 on H16 & H17
   (fun () => checkOk "v2-strict quant positive: compileOnnx with --quantize int8/int4/pal4/pal2 on H16 & H17" (do
-    let model := mkOnnxQuantTestModel
+    let model ← Vane.Frontend.VerifiedOnnxModel.sealOnnxModel mkOnnxQuantTestModel
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       for fmt in #[QuantFormat.int8, QuantFormat.int4, QuantFormat.pal 4, QuantFormat.pal 2] do
@@ -890,7 +890,8 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
         throw s!"{label}: unexpected yCoreZero shape {yCoreZero.shape}"
 
     -- (1) compileOnnx: shared biasShift=15 on both slices & bit-exact match vs evalCoreFp16Outputs
-    let co ← compileOnnx onnxModel { target := .h16 }
+    let sealedOnnxModel ← Vane.Frontend.VerifiedOnnxModel.sealOnnxModel onnxModel
+    let co ← compileOnnx sealedOnnxModel { target := .h16 }
     let some aneOnnx := co.compiled.aneProgram
       | throw "compileOnnx: missing aneProgram"
     let outOnnxZero ← checkSokBiasResult "compileOnnx" aneOnnx co.compiled.hwx co.compiled.info

@@ -2,7 +2,6 @@ module
 
 public import Test.Harness
 import Vane.IR.Passes.DecomposeConv
-import Vane.IR.Semantics
 
 open Vane.Binary
 open Vane.Float16
@@ -21,6 +20,7 @@ open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 -- ===========================================================================
@@ -311,7 +311,7 @@ private def checkMaxAbsErr (got ref : Array Float) (tol : Float) (ctx : String) 
 /-- Build a realistic 3-input 3-output Llama/Qwen-style KV-cache LLM Transformer Decoder Block
     (opset-23 RMSNormalization, Q/K/V/O projections, RoPE, KV-cache Concat, GQA 5D Expand + Tile,
      scaled dot-product attention + additive causal mask, SwiGLU FFN, residual Adds) with SafeTensors. -/
-private def buildKvCacheLlmDecoderModel : Except String (OnnxModel × SafeTensorsFile) := do
+private def buildKvCacheLlmDecoderModel : Except String (VerifiedOnnxModel × SafeTensorsFile) := do
   -- C = 128, n_q = 4, n_kv = 2 (GQA 2:1), D = 64 (D/2 = 32 aligned!), L_new = 8, L_past = 8, L_total = 16, FFN = 256
   let c := 128; let nq := 4; let nkv := 2; let d := 64; let lNew := 8; let lPast := 8; let lTot := 16; let ffn := 256
   let halfD := d / 2
@@ -443,12 +443,12 @@ private def buildKvCacheLlmDecoderModel : Except String (OnnxModel × SafeTensor
       pbNode "Conv" "down_proj" #["ffn_mid", "w_down"] #["ffn_out"],
       pbNode "Add" "res2" #["h1", "ffn_out"] #["y"]
     ]
-  let m ← parseOnnx (pbWrapModel 23 gb)
+  let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
   pure (m, sf)
 
 public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
   -- Spawn shared KV-cache LLM decoder model build concurrently so it does not block other C4 tests.
-  let llmFixture : Task (Except String (OnnxModel × SafeTensorsFile)) :=
+  let llmFixture : Task (Except String (VerifiedOnnxModel × SafeTensorsFile)) :=
     if parallel then Task.spawn (prio := .default) (fun () => buildKvCacheLlmDecoderModel)
     else Task.pure buildKvCacheLlmDecoderModel
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -461,13 +461,13 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 16, 1, 32]] #[pbVI "y" #[1, 16, 1, 32]]
       #[pbF32Tensor "scale" #[32] wScale]
       #[pbNode "RMSNormalization" "rms_w" #["x", "scale"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-    let mW ← parseOnnx (pbWrapModel 23 gW)
+    let mW ← parseVerifiedOnnx (pbWrapModel 23 gW)
     -- 4D axis=1 is exact ONNX opset-23 when H=1, W=1
     let gC := pbGraph "rms_axis_1_hw1"
       #[pbVI "x" #[1, 32, 1, 1]] #[pbVI "y" #[1, 32, 1, 1]]
       #[pbF32Tensor "scale" #[32] cScale]
       #[pbNode "RMSNormalization" "rms_c" #["x", "scale"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-    let mC ← parseOnnx (pbWrapModel 23 gC)
+    let mC ← parseVerifiedOnnx (pbWrapModel 23 gC)
     -- Blocker 3a regression: 1D [32] scale ALREADY in valOf (materialized as Conv bias first!) on [1,32,1,1] (axis=1)
     let wId32 := Array.ofFn (n := 32 * 32) fun i => if i.val / 32 == i.val % 32 then 1.0 else 0.0
     let gSharedC := pbGraph "rms_shared_1d_c"
@@ -477,7 +477,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Conv" "c0" #["x", "w", "shared_sc"] #["h"],
         pbNode "RMSNormalization" "rms_sh_c" #["h", "shared_sc"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]
       ]
-    let mSharedC ← parseOnnx (pbWrapModel 23 gSharedC)
+    let mSharedC ← parseVerifiedOnnx (pbWrapModel 23 gSharedC)
     -- Blocker 3a regression: 1D [32] scale ALREADY in valOf (materialized as Conv bias first!) on [1,32,1,32] (axis=-1)
     let gSharedW := pbGraph "rms_shared_1d_w"
       #[pbVI "x" #[1, 32, 1, 32]] #[pbVI "y" #[1, 32, 1, 32]]
@@ -486,7 +486,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Conv" "c0" #["x", "w", "shared_sc"] #["h"],
         pbNode "RMSNormalization" "rms_sh_w" #["h", "shared_sc"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]
       ]
-    let mSharedW ← parseOnnx (pbWrapModel 23 gSharedW)
+    let mSharedW ← parseVerifiedOnnx (pbWrapModel 23 gSharedW)
     let models := #[mW, mC, mSharedC, mSharedW]
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
@@ -502,7 +502,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 16, 1, 32]] #[pbVI "y" #[1, 16, 1, 32]]
       #[pbF32Tensor "scale" #[7] (Array.replicate 7 1.0)]
       #[pbNode "RMSNormalization" "rms_bad" #["x", "scale"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-    let m ← parseOnnx (pbWrapModel 23 gBad)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gBad)
     compileOnnx m { target := .h17 }
   ) "incompatible with normalized axis")
 
@@ -511,7 +511,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 32, 1, 16]] #[pbVI "y" #[1, 32, 1, 16]]
       #[pbF32Tensor "scale" #[32] (Array.replicate 32 1.0)]
       #[pbNode "RMSNormalization" "rms_w16" #["x", "scale"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-    let m ← parseOnnx (pbWrapModel 23 gBadW)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gBadW)
     compileOnnx m { target := .h17 }
   ) "only supported when H=1 and W=1")
 
@@ -520,7 +520,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 32, 4, 1]] #[pbVI "y" #[1, 32, 4, 1]]
       #[pbF32Tensor "scale" #[32] (Array.replicate 32 1.0)]
       #[pbNode "RMSNormalization" "rms_h4" #["x", "scale"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-    let m ← parseOnnx (pbWrapModel 23 gBadH)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gBadH)
     compileOnnx m { target := .h17 }
   ) "only supported when H=1 and W=1")
 
@@ -531,13 +531,13 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 1, 4, 32]] #[pbVI "y" #[1, 4, 4, 32]]
       #[pbI64Tensor "sh" #[4] #[1, 4, 4, 32]]
       #[pbNode "Expand" "exp" #["x", "sh"] #["y"]]
-    let mExp ← parseOnnx (pbWrapModel 17 gExp)
+    let mExp ← parseVerifiedOnnx (pbWrapModel 17 gExp)
     -- 2b. 4D Tile [1, 2, 4, 32] * [1, 2, 1, 1] -> [1, 4, 4, 32]
     let gTile := pbGraph "gqa_tile4"
       #[pbVI "x" #[1, 2, 4, 32]] #[pbVI "y" #[1, 4, 4, 32]]
       #[pbI64Tensor "reps" #[4] #[1, 2, 1, 1]]
       #[pbNode "Tile" "tl" #["x", "reps"] #["y"]]
-    let mTile ← parseOnnx (pbWrapModel 17 gTile)
+    let mTile ← parseVerifiedOnnx (pbWrapModel 17 gTile)
     -- 2c. 5D GQA Unsqueeze(axis=2)->Expand([1,2,2,4,32])->Reshape([1,4,4,32])
     let g5D := pbGraph "gqa_5d"
       #[pbVI "x" #[1, 2, 4, 32]] #[pbVI "y" #[1, 4, 4, 32]]
@@ -547,7 +547,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Expand" "e" #["x5", "sh5"] #["e5"],
         pbNode "Reshape" "r" #["e5", "sh4"] #["y"]
       ]
-    let m5D ← parseOnnx (pbWrapModel 17 g5D)
+    let m5D ← parseVerifiedOnnx (pbWrapModel 17 g5D)
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       for m in #[mExp, mTile, m5D] do
@@ -682,7 +682,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       if withRelu then
         nds := nds.push (pbNode "Relu" "act" #["c0"] #["y"])
       let gb := pbGraph lbl #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[1, cout, ho, wo]] inits nds
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let co ← compileOnnx m { target := .h17 }
       assertCoreConvsNative co.lowered.coreGraph lbl
       let (gotVals, outSh) ← evalSingleInputCoreF64 co.lowered.coreGraph xVals
@@ -704,7 +704,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           ],
           pbNode "Relu" "act" #["h"] #["y"]
         ]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let co ← compileOnnx m { target := .h17 }
       assertCoreConvsNative co.lowered.coreGraph lbl
       let (gotVals, outSh) ← evalSingleInputCoreF64 co.lowered.coreGraph xVals
@@ -737,13 +737,13 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "BatchNormalization" "bn" #["c_out", "s", "bb", "m", "v"] #["bn_out"] #[pbAttrFloat "epsilon" 1e-5],
         pbNode "Relu" "r" #["bn_out"] #["y"]
       ]
-    let mBn ← parseOnnx (pbWrapModel 17 gBn)
+    let mBn ← parseVerifiedOnnx (pbWrapModel 17 gBn)
     -- Conv1d K=7 s=2
     let g7s2 := pbGraph "conv1d_k7_s2"
       #[pbVI "x" #[1, cin, l]] #[pbVI "y" #[1, cout, 16]]
       #[pbF32Tensor "w" #[cout, cin, 7] w7]
       #[pbNode "Conv" "c" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2], pbAttrInts "pads" #[3, 3]]]
-    let m7s2 ← parseOnnx (pbWrapModel 17 g7s2)
+    let m7s2 ← parseVerifiedOnnx (pbWrapModel 17 g7s2)
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -768,14 +768,14 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
     let w5 := mkNonUniformF32 (cout * cin * 25) 0.03 1
     let w7 := mkNonUniformF32 (cout * cin * 49) 0.02 2
     let b16 := mkNonUniformF32 cout 0.05 3
-    let mkConvM (name : String) (k s p ho wo : Nat) (wts : Array Float) : Except String OnnxModel := do
+    let mkConvM (name : String) (k s p ho wo : Nat) (wts : Array Float) : Except String VerifiedOnnxModel := do
       let gb := pbGraph name #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[1, cout, ho, wo]]
         #[pbF32Tensor "w" #[cout, cin, k, k] wts, pbF32Tensor "b" #[cout] b16]
         #[
           pbNode "Conv" "c" #["x", "w", "b"] #["c0"] #[pbAttrInts "strides" #[s, s], pbAttrInts "pads" #[p, p, p, p]],
           pbNode "Relu" "r" #["c0"] #["y"]
         ]
-      parseOnnx (pbWrapModel 17 gb)
+      parseVerifiedOnnx (pbWrapModel 17 gb)
     let m5s1 ← mkConvM "c5_s1_same" 5 1 2 16 16 w5
     let m5s2 ← mkConvM "c5_s2_same" 5 2 2 8 8 w5
     let m5v  ← mkConvM "c5_s1_valid" 5 1 0 12 12 w5
@@ -810,7 +810,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
   -- 7. HWX end-to-end verification of Grouped Conv (g=2, g=4 on 1x1, 3x3, 5x5 + zero-copy aliasing + int4)
   tasks := tasks.push (fun () => checkOk "c4 grouped conv HWX: group=2 & group=4 (1x1, 3x3, 5x5) zero-copy aliasing & int4 on H16 & H17" (do
     let cin := 32; let cout := 32; let h := 8; let w := 16
-    let mkGrpM (name : String) (k p g : Nat) : Except String OnnxModel := do
+    let mkGrpM (name : String) (k p g : Nat) : Except String VerifiedOnnxModel := do
       let cinPerG := cin / g
       let wts := mkNonUniformF32 (cout * cinPerG * k * k) 0.04 g
       let bs := mkNonUniformF32 cout 0.05 g
@@ -820,7 +820,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbNode "Conv" "gc" #["x", "w", "b"] #["c0"] #[pbAttrInts "pads" #[p, p, p, p], pbAttrInt "group" g],
           pbNode "Relu" "r" #["c0"] #["y"]
         ]
-      parseOnnx (pbWrapModel 17 gb)
+      parseVerifiedOnnx (pbWrapModel 17 gb)
     let m1g2 ← mkGrpM "grp1x1_g2" 1 0 2
     let m1g4 ← mkGrpM "grp1x1_g4" 1 0 4
     let m3g2 ← mkGrpM "grp3x3_g2" 3 1 2
@@ -862,12 +862,12 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, c, 2 * h, 2 * w]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "nearest"]]
-    let mSc ← parseOnnx (pbWrapModel 17 gSc)
+    let mSc ← parseVerifiedOnnx (pbWrapModel 17 gSc)
     let gSz := pbGraph "resize_sizes"
       #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, c, 2 * h, 2 * w]]
       #[pbI64Tensor "sz" #[4] #[1, c, 2 * h, 2 * w]]
       #[pbNode "Resize" "up" #["x", "", "", "sz"] #["y"] #[pbAttrString "mode" "nearest"]]
-    let mSz ← parseOnnx (pbWrapModel 17 gSz)
+    let mSz ← parseVerifiedOnnx (pbWrapModel 17 gSz)
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -930,7 +930,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbExternalTensor "bn_m" #[c], pbExternalTensor "bn_v" #[c]
       ]
       nds
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
       let co ← compileOnnx m { target := tgt, safeTensors := some sf, stripMode := .auto }
       if co.lowered.summary.fusedBnCount != 18 then
@@ -991,7 +991,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Relu" "dec1_r" #["dc1"] #["dec1_out"],
         pbNode "Conv" "dec_out" #["dec1_out", "w_out"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
       let co ← compileOnnx m { target := tgt, safeTensors := some sf }
       if co.compiled.scratchBytes == 0 then
@@ -1030,8 +1030,8 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrString "coordinate_transformation_mode" "pytorch_half_pixel",
         pbAttrString "nearest_mode" "round_prefer_ceil"
       ]]
-    let m1 ← parseOnnx (pbWrapModel 17 g1)
-    let m2 ← parseOnnx (pbWrapModel 17 g2)
+    let m1 ← parseVerifiedOnnx (pbWrapModel 17 g1)
+    let m2 ← parseVerifiedOnnx (pbWrapModel 17 g2)
     let _ ← verifyCompiledOnnx (← compileOnnx m1 { target := .h17 })
     let _ ← verifyCompiledOnnx (← compileOnnx m2 { target := .h17 })
   ))
@@ -1041,7 +1041,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "roi" #[8] (Array.replicate 8 0.0), pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "roi", "sc"] #["y"] #[pbAttrString "mode" "nearest"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "non-empty roi")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B1 neg: Resize non-empty axes rejected" (do
@@ -1049,7 +1049,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "nearest", pbAttrInts "axes" #[2, 3]]]
-    compileOnnx (← parseOnnx (pbWrapModel 18 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 18 g)) { target := .h17 }
   ) "non-empty axes")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B1 neg: Resize exclude_outside=1 rejected" (do
@@ -1057,7 +1057,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "nearest", pbAttrInt "exclude_outside" 1]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "exclude_outside")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B1 neg: Resize keep_aspect_ratio_policy='not_larger' rejected" (do
@@ -1065,7 +1065,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "nearest", pbAttrString "keep_aspect_ratio_policy" "not_larger"]]
-    compileOnnx (← parseOnnx (pbWrapModel 18 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 18 g)) { target := .h17 }
   ) "keep_aspect_ratio_policy")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B1 neg: Resize half_pixel + floor rejected" (do
@@ -1077,7 +1077,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrString "coordinate_transformation_mode" "half_pixel",
         pbAttrString "nearest_mode" "floor"
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "coordinate_transformation_mode")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B1 neg: Resize asymmetric + round_prefer_ceil rejected" (do
@@ -1089,7 +1089,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrString "coordinate_transformation_mode" "asymmetric",
         pbAttrString "nearest_mode" "round_prefer_ceil"
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "coordinate_transformation_mode")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B1 neg: Resize align_corners rejected" (do
@@ -1100,7 +1100,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrString "mode" "nearest",
         pbAttrString "coordinate_transformation_mode" "align_corners"
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "coordinate_transformation_mode")
 
   tasks := tasks.push (fun () => checkErr "c4 reg B2 neg: Resize sw=5 w=64 cleanly rejected at Resize lowering" (do
@@ -1108,7 +1108,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 4, 4, 64]] #[pbVI "y" #[1, 4, 4, 320]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 1.0, 5.0]]
       #[pbNode "Resize" "up" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "nearest"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "cannot be tiled into 64B-aligned <=128 chunks")
 
   tasks := tasks.push (fun () => checkOk "c4 reg B4: planTransposeScratch aliased onto graph output via no-op Reshape inserts neAct .copy & verifies (H16 & H17)" (do
@@ -1121,7 +1121,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Transpose" "tr" #["x"] #["t0"] #[pbAttrInts "perm" #[0, 3, 2, 1]],
         pbNode "Reshape" "rs" #["t0", "sh3"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 g)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 g)
     runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
       let co ← compileOnnx m { target := tgt }
       if co.compiled.scratchBytes == 0 then
@@ -1134,7 +1134,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 8, 1, 4]] #[pbVI "y" #[1, 8, 4]]
       #[pbI64Tensor "ax" #[2] #[2, -2]]
       #[pbNode "Squeeze" "sq" #["x", "ax"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "duplicate axis")
 
   -- 12. Phase C2a: ONNX DepthToSpace (DCR & CRD, b=1,2,3) + SpaceToDepth (b=1,2,3)
@@ -1168,7 +1168,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] attrs]
       let gb := pbGraph nm
         #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, cOut, hOut, wOut]] #[] nds
-      let m ← parseOnnx (pbWrapModel 13 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 13 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -1221,7 +1221,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" b]]
       let gb := pbGraph nm
         #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, cOut, hOut, wOut]] #[] nds
-      let m ← parseOnnx (pbWrapModel 13 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 13 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -1260,7 +1260,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "SpaceToDepth" "s2d" #["x"] #["m"] #[pbAttrInt "blocksize" 2],
         pbNode "DepthToSpace" "d2s" #["m"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]
       ]
-    let mRT ← parseOnnx (pbWrapModel 13 gRT)
+    let mRT ← parseVerifiedOnnx (pbWrapModel 13 gRT)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
         let _ ← verifyCompiledOnnx (← compileOnnx mRT { target := tgt }))
@@ -1281,7 +1281,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Conv" "c1" #["x", "w"] #["h"] #[],
         pbNode "DepthToSpace" "ps" #["h"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "CRD"]
       ]
-    let mPS ← parseOnnx (pbWrapModel 13 gPS)
+    let mPS ← parseVerifiedOnnx (pbWrapModel 13 gPS)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
         let _ ← verifyCompiledOnnx (← compileOnnx mPS { target := tgt }))
@@ -1295,7 +1295,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbNode "Conv" "c1" #["p", "w"] #["q"] #[],
         pbNode "DepthToSpace" "d2s" #["q"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]
       ]
-    let mCam256 ← parseOnnx (pbWrapModel 13 gCam256)
+    let mCam256 ← parseVerifiedOnnx (pbWrapModel 13 gCam256)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
         let _ ← verifyCompiledOnnx (← compileOnnx mCam256 { target := tgt }))
@@ -1304,15 +1304,15 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
     let gS2D512 := pbGraph "s2d_512"
       #[pbVI "x" #[1, 3, 512, 512]] #[pbVI "y" #[1, 12, 256, 256]] #[]
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    let mS2D512 ← parseOnnx (pbWrapModel 13 gS2D512)
+    let mS2D512 ← parseVerifiedOnnx (pbWrapModel 13 gS2D512)
     let gD2S512DCR := pbGraph "d2s_512_dcr"
       #[pbVI "x" #[1, 12, 256, 256]] #[pbVI "y" #[1, 3, 512, 512]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]]
-    let mD2S512DCR ← parseOnnx (pbWrapModel 13 gD2S512DCR)
+    let mD2S512DCR ← parseVerifiedOnnx (pbWrapModel 13 gD2S512DCR)
     let gD2S512CRD := pbGraph "d2s_512_crd"
       #[pbVI "x" #[1, 12, 256, 256]] #[pbVI "y" #[1, 3, 512, 512]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "CRD"]]
-    let mD2S512CRD ← parseOnnx (pbWrapModel 13 gD2S512CRD)
+    let mD2S512CRD ← parseVerifiedOnnx (pbWrapModel 13 gD2S512CRD)
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx mS2D512 { target := tgt }))
       checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx mD2S512DCR { target := tgt }))
@@ -1325,67 +1325,67 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
   tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace missing blocksize rejected" (do
     let g := pbGraph "d2s_no_bs" #[pbVI "x" #[1, 12, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "missing required 'blocksize'")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace blocksize=0 rejected" (do
     let g := pbGraph "d2s_bs0" #[pbVI "x" #[1, 12, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 0]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "blocksize=0 must be >= 1")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace C not divisible by b^2 rejected" (do
     let g := pbGraph "d2s_bad_c" #[pbVI "x" #[1, 10, 4, 4]] #[pbVI "y" #[1, 2, 8, 8]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "not divisible by blocksize^2")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace unknown mode rejected" (do
     let g := pbGraph "d2s_bad_mode" #[pbVI "x" #[1, 12, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "XYZ"]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "unsupported mode")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace non-4D input rejected" (do
     let g := pbGraph "d2s_3d" #[pbVI "x" #[4, 4, 4]] #[pbVI "y" #[1, 8, 8]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "requires 4D [1,C,H,W]")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace N!=1 input rejected" (do
     let g := pbGraph "d2s_n2" #[pbVI "x" #[2, 12, 4, 4]] #[pbVI "y" #[2, 3, 8, 8]] #[]
       #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "batch dimension")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth missing blocksize rejected" (do
     let g := pbGraph "s2d_no_bs" #[pbVI "x" #[1, 3, 8, 8]] #[pbVI "y" #[1, 12, 4, 4]] #[]
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "missing required 'blocksize'")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth blocksize=-1 rejected" (do
     let g := pbGraph "s2d_bs_neg" #[pbVI "x" #[1, 3, 8, 8]] #[pbVI "y" #[1, 12, 4, 4]] #[]
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" (-1)]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "blocksize=-1 must be >= 1")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth H not divisible by b rejected" (do
     let g := pbGraph "s2d_bad_h" #[pbVI "x" #[1, 3, 7, 8]] #[pbVI "y" #[1, 12, 3, 4]] #[]
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "not divisible by blocksize")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth W not divisible by b rejected" (do
     let g := pbGraph "s2d_bad_w" #[pbVI "x" #[1, 3, 8, 9]] #[pbVI "y" #[1, 12, 4, 4]] #[]
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "not divisible by blocksize")
 
   tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth non-4D input rejected" (do
     let g := pbGraph "s2d_3d" #[pbVI "x" #[3, 8, 8]] #[pbVI "y" #[12, 4, 4]] #[]
       #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 13 g)) { target := .h17 }
   ) "requires 4D [1,C,H,W]")
 
   -- 13. Phase C2b: ONNX ConvTranspose (polyphase Conv + DepthToSpace + optional Slice)
@@ -1431,7 +1431,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       ]
       let gb := pbGraph lbl #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[1, cout, ho, wo]] inits
         #[pbNode "ConvTranspose" "ct" ctInps #["y"] attrs]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -1458,7 +1458,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         let gb := pbGraph s!"ct_{ap}" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 3, ho, wo]]
           #[pbF32Tensor "w" #[2, 3, 3, 3] wVals]
           #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrString "auto_pad" ap]]
-        let m ← parseOnnx (pbWrapModel 17 gb)
+        let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
         let co ← compileOnnx m { target := .h17 }
         let _ ← verifyCompiledOnnx co
         let (gotVals, outSh) ← evalSingleInputCoreF64 co.lowered.coreGraph xVals
@@ -1475,7 +1475,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "output_shape" #[8, 8],
           pbAttrInts "pads" #[0, 0, 0, 0]
         ]]
-      let mOSDef ← parseOnnx (pbWrapModel 17 gOSDef)
+      let mOSDef ← parseVerifiedOnnx (pbWrapModel 17 gOSDef)
       let coOSDef ← compileOnnx mOSDef { target := .h17 }
       let _ ← verifyCompiledOnnx coOSDef
       let (gotOSDef, _) ← evalSingleInputCoreF64 coOSDef.lowered.coreGraph xVals
@@ -1488,7 +1488,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "output_shape" #[8, 8],
           pbAttrString "auto_pad" "SAME_UPPER"
         ]]
-      let mOSSU ← parseOnnx (pbWrapModel 17 gOSSU)
+      let mOSSU ← parseVerifiedOnnx (pbWrapModel 17 gOSSU)
       let coOSSU ← compileOnnx mOSSU { target := .h17 }
       let _ ← verifyCompiledOnnx coOSSU
       let (gotOSSU, _) ← evalSingleInputCoreF64 coOSSU.lowered.coreGraph xVals
@@ -1518,7 +1518,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "strides" #[3, 2],
           pbAttrInts "output_shape" #[10, 8]
         ]]
-      let mOnnxOS ← parseOnnx (pbWrapModel 17 gOnnxOS)
+      let mOnnxOS ← parseVerifiedOnnx (pbWrapModel 17 gOnnxOS)
       for tgt in #[Target.h16, Target.h17] do
         let co ← compileOnnx mOnnxOS { target := tgt }
         assertCoreConvsNative co.lowered.coreGraph s!"onnx_test_convtranspose_output_shape ({tgt.name})"
@@ -1540,7 +1540,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "strides" #[3, 2],
           pbAttrInts "output_shape" #[10, 8]
         ]]
-      let mOnnxOSB ← parseOnnx (pbWrapModel 17 gOnnxOSB)
+      let mOnnxOSB ← parseVerifiedOnnx (pbWrapModel 17 gOnnxOSB)
       for tgt in #[Target.h16, Target.h17] do
         let co ← compileOnnx mOnnxOSB { target := tgt }
         assertCoreConvsNative co.lowered.coreGraph s!"onnx_test_convtranspose_output_shape_bias ({tgt.name})"
@@ -1562,7 +1562,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "strides" #[2, 2],
           pbAttrString "auto_pad" "SAME_UPPER"
         ]]
-      let mK1SU ← parseOnnx (pbWrapModel 17 gK1SU)
+      let mK1SU ← parseVerifiedOnnx (pbWrapModel 17 gK1SU)
       for tgt in #[Target.h16, Target.h17] do
         let co ← compileOnnx mK1SU { target := tgt }
         assertCoreConvsNative co.lowered.coreGraph s!"ct_k1_s2_same_upper ({tgt.name})"
@@ -1598,8 +1598,8 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "dilations" #[2, 1],
           pbAttrInts "output_padding" #[1, 0]
         ]]
-      let mDilWithOS ← parseOnnx (pbWrapModel 17 gDilWithOS)
-      let mDilNoOS ← parseOnnx (pbWrapModel 17 gDilNoOS)
+      let mDilWithOS ← parseVerifiedOnnx (pbWrapModel 17 gDilWithOS)
+      let mDilNoOS ← parseVerifiedOnnx (pbWrapModel 17 gDilNoOS)
       for tgt in #[Target.h16, Target.h17] do
         let coWithOS ← compileOnnx mDilWithOS { target := tgt }
         assertCoreConvsNative coWithOS.lowered.coreGraph s!"ct_dilated_op_out_shape ({tgt.name})"
@@ -1636,7 +1636,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           pbAttrInts "output_padding" #[1, 0],
           pbAttrString "auto_pad" "SAME_UPPER"
         ]]
-      let mDilSU ← parseOnnx (pbWrapModel 17 gDilSU)
+      let mDilSU ← parseVerifiedOnnx (pbWrapModel 17 gDilSU)
       for tgt in #[Target.h16, Target.h17] do
         let co ← compileOnnx mDilSU { target := tgt }
         assertCoreConvsNative co.lowered.coreGraph s!"ct_dilated_op_same_upper ({tgt.name})"
@@ -1656,12 +1656,12 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
       #[pbVI "x" #[1, 16, 128, 128]] #[pbVI "y" #[1, 8, 256, 256]]
       #[pbF32Tensor "w" #[16, 8, 2, 2] wVals, pbF32Tensor "b" #[8] bVals]
       #[pbNode "ConvTranspose" "up" #["x", "w", "b"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    let m256 ← parseOnnx (pbWrapModel 17 g256)
+    let m256 ← parseVerifiedOnnx (pbWrapModel 17 g256)
     let g512 := pbGraph "ct_unet_512"
       #[pbVI "x" #[1, 16, 256, 256]] #[pbVI "y" #[1, 8, 512, 512]]
       #[pbF32Tensor "w" #[16, 8, 2, 2] wVals, pbF32Tensor "b" #[8] bVals]
       #[pbNode "ConvTranspose" "up" #["x", "w", "b"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    let m512 ← parseOnnx (pbWrapModel 17 g512)
+    let m512 ← parseVerifiedOnnx (pbWrapModel 17 g512)
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx m256 { target := tgt }))
@@ -1674,61 +1674,61 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
     let g := pbGraph "ct_3d" #[pbVI "x" #[1, 4, 8]] #[pbVI "y" #[1, 4, 16]]
       #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "requires 4D [1,C,H,W]")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose N!=1 input rejected" (do
     let g := pbGraph "ct_n2" #[pbVI "x" #[2, 4, 4, 4]] #[pbVI "y" #[2, 4, 8, 8]]
       #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "batch dimension")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose missing weight rejected" (do
     let g := pbGraph "ct_no_w" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]] #[]
       #[pbNode "ConvTranspose" "ct" #["x"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "requires at least 2 inputs")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose non-constant weight rejected" (do
     let g := pbGraph "ct_dyn_w" #[pbVI "x" #[1, 4, 4, 4], pbVI "w" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 8, 8]] #[]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "must be a constant initializer")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose mismatched Cin vs weight rejected" (do
     let g := pbGraph "ct_bad_cin" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "w" #[6, 4, 2, 2] (Array.replicate 96 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible ConvTranspose weight shape")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose Cin not divisible by group rejected" (do
     let g := pbGraph "ct_bad_grp" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 6, 8, 8]]
       #[pbF32Tensor "w" #[4, 2, 2, 2] (Array.replicate 32 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInt "group" 3]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "not divisible by group")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose invalid output_padding >= stride rejected" (do
     let g := pbGraph "ct_bad_op" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 10, 10]]
       #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_padding" #[2, 0]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "invalid output_padding")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose negative output_padding rejected" (do
     let g := pbGraph "ct_neg_op" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_padding" #[-1, 0]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "invalid output_padding")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose s>=2 rejected when allowViewOps=false" (do
     let g := pbGraph "ct_no_view" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 8, 8]]
       #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
       #[pbNode "ConvTranspose" "ct" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17, allowViewOps := false }
   ) "allow-view-ops")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose oversized inconsistent output_shape=[12,8] rejected" (do
@@ -1738,7 +1738,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrInts "strides" #[3, 2],
         pbAttrInts "output_shape" #[12, 8]
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible with input")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose dilated op=[1,0] oversized output_shape=[7,4] rejected" (do
@@ -1750,7 +1750,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrInts "output_padding" #[1, 0],
         pbAttrInts "output_shape" #[7, 4]
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible with input")
 
   tasks := tasks.push (fun () => checkErr "c2b neg: ConvTranspose double-counted op=[2,0] + output_shape=[12,8] rejected" (do
@@ -1761,7 +1761,7 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
         pbAttrInts "output_padding" #[2, 0],
         pbAttrInts "output_shape" #[12, 8]
       ]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "incompatible with input")
 
   runTasks parallel tasks

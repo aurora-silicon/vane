@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.IR.Passes.CoreFuse
+import Vane.Spec.FrozenVerifiedOpAll
 
 open Vane.Binary
 open Vane.Float16
@@ -20,6 +21,7 @@ open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 -- ============================================================================
@@ -142,7 +144,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "ext_g" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 4, 4]]
       #[pbExternalTensor "w" #[4, 4, 1, 1]]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "EXTERNAL")
 
@@ -172,7 +174,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
 
   for tgt in #[Target.h16, Target.h17] do
     tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): ResNet residual (Conv3x3+BN+Relu+Conv1x1+Add, fused & --no-fuse)" (do
-      let m ← parseOnnx resnetOnnxBytes
+      let m ← parseVerifiedOnnx resnetOnnxBytes
       let co ← compileOnnx m { target := tgt, inputShapes := #[("x", { c := 16, h := 8, w := 8 })] }
       let _ ← verifyCompiledOnnx co
       if co.lowered.summary.fusedBnCount != 1 then throw s!"expected fusedBnCount=1, got {co.lowered.summary.fusedBnCount}"
@@ -203,7 +205,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
 
   for tgt in #[Target.h16, Target.h17] do
     tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Silu-pattern + MaxPool + AvgPool + GAP + Softmax" (do
-      let m ← parseOnnx poolRedSoftBytes
+      let m ← parseVerifiedOnnx poolRedSoftBytes
       let co ← compileOnnx m { target := tgt }
       let _ ← verifyCompiledOnnx co
       if co.lowered.summary.outputShape != { n := 1, c := 8, h := 1, w := 1 } then
@@ -233,7 +235,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
 
   for tgt in #[Target.h16, Target.h17] do
     tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): MLP (Gemm transB=1 + Relu + static MatMul+Add+Sigmoid + Log)" (do
-      let m ← parseOnnx mlpBytes
+      let m ← parseVerifiedOnnx mlpBytes
       let co ← compileOnnx m { target := tgt }
       let _ ← verifyCompiledOnnx co
       if co.lowered.summary.fusedActCount != 2 then
@@ -287,7 +289,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
 
   for tgt in #[Target.h16, Target.h17] do
     tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Multi-Head SDPA 4D (fused Transpose+Div scale & --no-fuse), 3D, and head-stacked" (do
-      let m4 ← parseOnnx sdpa4DBytes
+      let m4 ← parseVerifiedOnnx sdpa4DBytes
       let co4 ← compileOnnx m4 { target := tgt }
       let s4 ← verifyCompiledOnnx co4
       if co4.lowered.summary.fusedMatmulCount != 2 then
@@ -298,13 +300,13 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       if co4NoFuse.lowered.summary.fusedMatmulCount != 0 then
         throw "4D SDPA --no-fuse: expected fusedMatmulCount=0"
 
-      let m3 ← parseOnnx sdpa3DBytes
+      let m3 ← parseVerifiedOnnx sdpa3DBytes
       let co3 ← compileOnnx m3 { target := tgt }
       let _ ← verifyCompiledOnnx co3
       if co3.lowered.summary.fusedMatmulCount != 2 then
         throw s!"3D SDPA: expected fusedMatmulCount=2, got {co3.lowered.summary.fusedMatmulCount}"
 
-      let mSt ← parseOnnx sdpaStackedBytes
+      let mSt ← parseVerifiedOnnx sdpaStackedBytes
       let coSt ← compileOnnx mSt { target := tgt, allowViewOps := false }
       let _ ← verifyCompiledOnnx coSt
       pure ()
@@ -367,7 +369,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Conv" "ffn_dn" #["u1", "w_dn"] #["ffn_out"],
         pbNode "Add" "res2" #["h1", "ffn_out"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let co ← compileOnnx m { target := tgt, safeTensors := some sf }
     let summary ← verifyCompiledOnnx co
     if co.lowered.summary.safeTensorsUsed != 10 then
@@ -399,7 +401,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
 
   for tgt in #[Target.h16, Target.h17] do
     tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Unfused RMSNorm (Pow 2.0, -0.5, 1.0 elision)" (do
-      let m ← parseOnnx rmsNormBytes
+      let m ← parseVerifiedOnnx rmsNormBytes
       let co ← compileOnnx m { target := tgt }
       let _ ← verifyCompiledOnnx co
       if co.lowered.summary.elidedCount != 1 then
@@ -416,7 +418,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Pow" "p1" #["x", "half"] #["h"],
         pbNode "Pow" "p2" #["h", "neg1"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let co ← compileOnnx m { target := .h17 }
     let _ ← verifyCompiledOnnx co
     pure ()
@@ -428,7 +430,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "y" #[1, 8, 4, 8]]
       #[pbF32Tensor "three" #[] #[3.0]]
       #[pbNode "Pow" "pbad" #["x", "three"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "unsupported Pow exponent")
 
@@ -464,7 +466,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
   for tgt in #[Target.h16, Target.h17] do
     tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): U-Net Conv->Split->Conv->Concat (opset 11, 13, 18, default views)" (do
       for (opset, mode) in #[(11, 0), (13, 1), (18, 2)] do
-        let m ← parseOnnx (mkUNetSplitBytes opset mode)
+        let m ← parseVerifiedOnnx (mkUNetSplitBytes opset mode)
         let co ← compileOnnx m { target := tgt } -- allowViewOps := true by default!
         let s ← verifyCompiledOnnx co
         if s.neView < 4 then throw s!"expected >= 4 view tasks (2 split slices + 2 concat copies), got {s.neView}"
@@ -472,7 +474,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     ))
 
   tasks := tasks.push (fun () => checkErr "m7b neg: U-Net Split/Concat rejected when --allow-view-ops=false" (do
-    let m ← parseOnnx (mkUNetSplitBytes 18 2)
+    let m ← parseVerifiedOnnx (mkUNetSplitBytes 18 2)
     lowerOnnx m { allowViewOps := false }
   ) "--allow-view-ops=true")
 
@@ -485,7 +487,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Split" "sp" #["x"] #["s0", "s1"] #[pbAttrInt "axis" 3],
         pbNode "Concat" "cat" #["s0", "s1"] #["y"] #[pbAttrInt "axis" 3]
       ]
-    let m ← parseOnnx (pbWrapModel 18 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 18 gb)
     lowerOnnx m {}
   ) "multiple of 32")
 
@@ -500,7 +502,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
           #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
           #[pbF32Tensor "g" paramSh scaleC, pbF32Tensor "b" paramSh biasC]
           #[pbNode "LayerNormalization" "ln" #["x", "g", "b"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-        let mC ← parseOnnx (pbWrapModel 17 gbC)
+        let mC ← parseVerifiedOnnx (pbWrapModel 17 gbC)
         let coC ← compileOnnx mC { target := tgt }
         let _ ← verifyCompiledOnnx coC
 
@@ -509,7 +511,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 8, 4, 16]] #[pbVI "y" #[1, 8, 4, 16]]
         #[pbF32Tensor "g" #[16] (Array.replicate 16 1.5), pbF32Tensor "b" #[16] (Array.replicate 16 0.25)]
         #[pbNode "LayerNormalization" "ln" #["x", "g", "b"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let mW ← parseOnnx (pbWrapModel 17 gbW)
+      let mW ← parseVerifiedOnnx (pbWrapModel 17 gbW)
       let coW ← compileOnnx mW { target := tgt }
       let _ ← verifyCompiledOnnx coW
 
@@ -518,7 +520,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 8, 4, 16], pbVI "g" #[1, 1, 1, 16], pbVI "b" #[1, 1, 1, 16]]
         #[pbVI "y" #[1, 8, 4, 16]] #[]
         #[pbNode "LayerNormalization" "ln" #["x", "g", "b"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let mWR ← parseOnnx (pbWrapModel 17 gbWR)
+      let mWR ← parseVerifiedOnnx (pbWrapModel 17 gbWR)
       let coWR ← compileOnnx mWR { target := tgt }
       let _ ← verifyCompiledOnnx coWR
       pure ()
@@ -530,7 +532,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       let attrs := if approx.isEmpty then #[] else #[pbAttrString "approximate" approx]
       let gb := pbGraph "gelu_exact" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
         #[pbNode "Gelu" "g0" #["x"] #["y"] attrs]
-      let m ← parseOnnx (pbWrapModel 20 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 20 gb)
       let co ← compileOnnx m { target := .h17 }
       let _ ← verifyCompiledOnnx co
       if !co.lowered.summary.warnings.isEmpty then throw s!"expected 0 warnings for approximate='{approx}'"
@@ -540,7 +542,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
   tasks := tasks.push (fun () => checkErr "m7b neg: standalone Gelu(approximate='tanh') rejected" (do
     let gb := pbGraph "gelu_tanh" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[pbAttrString "approximate" "tanh"]]
-    let m ← parseOnnx (pbWrapModel 20 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 20 gb)
     lowerOnnx m {}
   ) "approximate='tanh' is not supported")
 
@@ -551,14 +553,14 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Conv" "c0" #["x", "w"] #["c0_out"],
         pbNode "Gelu" "g0" #["c0_out"] #["y"] #[pbAttrString "approximate" "tanh"]
       ]
-    let m ← parseOnnx (pbWrapModel 20 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 20 gb)
     lowerOnnx m {}
   ) "approximate='tanh' is not supported")
 
   tasks := tasks.push (fun () => checkErr "m7b neg: Gelu(approximate='bad') rejected" (do
     let gb := pbGraph "gelu_bad" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[pbAttrString "approximate" "bad"]]
-    let m ← parseOnnx (pbWrapModel 20 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 20 gb)
     lowerOnnx m {}
   ) "unsupported approximate")
 
@@ -566,14 +568,14 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
   tasks := tasks.push (fun () => checkErr "m7b neg matmul: inner K mismatch rejected" (do
     let gb := pbGraph "mm_bad_k" #[pbVI "a" #[1, 2, 16, 32], pbVI "b" #[1, 2, 16, 32]] #[pbVI "y" #[1, 2, 16, 32]] #[]
       #[pbNode "MatMul" "mm" #["a", "b"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "inner dimension mismatch")
 
   tasks := tasks.push (fun () => checkErr "m7b neg matmul: M > 2048 rejected" (do
     let gb := pbGraph "mm_big_m" #[pbVI "a" #[1, 1, 2049, 16], pbVI "b" #[1, 1, 16, 16]] #[pbVI "y" #[1, 1, 2049, 16]] #[]
       #[pbNode "MatMul" "mm" #["a", "b"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "M=2049")
 
@@ -583,7 +585,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Transpose" "bt" #["b"] #["b_t"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
         pbNode "MatMul" "mm" #["a", "b_t"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "transposeB requires N=129 <= 128")
 
@@ -598,7 +600,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Transpose" "bt" #["b"] #["b_t"] #[pbAttrInts "perm" #[0, 3, 2, 1]],
         pbNode "MatMul" "mm" #["a", "b_t"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     match lowerOnnx m {} with
     | .ok _ => throw "expected lowerOnnx to reject K-mismatched 4D MatMul"
     | .error e =>
@@ -626,7 +628,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Transpose" "bt" #["b"] #["b_t"] #[pbAttrInts "perm" #[0, 3, 2, 1]],
         pbNode "MatMul" "mm" #["a_t", "b_t"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "heads=1")
 
@@ -635,7 +637,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let w := pbF32Tensor "w" #[8, 4] (mkDetF32 32 0.05)
     let gb := pbGraph "mm_static_3d" #[pbVI "x" #[2, 4, 8]] #[pbVI "y" #[2, 4, 4]] #[w]
       #[pbNode "MatMul" "mm" #["x", "w"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "requires 2D [1,C] or 4D [1,C,H,W]")
 
@@ -644,7 +646,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let badAttr := ((ProtoBuilder.empty.writeString 1 "approximate").writeBytes 4 (ByteArray.mk #[0xff, 0xfe])).writeInt64 20 attrString
     let gb := pbGraph "gelu_bad_utf8" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[badAttr]]
-    let m ← parseOnnx (pbWrapModel 20 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 20 gb)
     lowerOnnx m {}
   ) "invalid UTF-8")
 
@@ -654,7 +656,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "x" #[1, 16, 4, 8]] #[pbVI "y" #[1, 16, 4, 8]]
       #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0), pbF32Tensor "b" #[16] (Array.replicate 16 0.0)]
       #[pbNode "LayerNormalization" "ln" #["x", "g", "b"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "only supported when H=1 and W=1")
 
@@ -663,7 +665,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
       #[pbF32Tensor "g" #[2, 8] (Array.replicate 16 1.0)]
       #[pbNode "LayerNormalization" "ln" #["x", "g"] #["y"] #[pbAttrInt "axis" 1]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "incompatible with normalized suffix")
 
@@ -671,7 +673,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "ln_bad_rt_scale"
       #[pbVI "x" #[1, 8, 4, 16], pbVI "g" #[1, 16, 1, 1]] #[pbVI "y" #[1, 8, 4, 16]] #[]
       #[pbNode "LayerNormalization" "ln" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "incompatible with normalized suffix")
 
@@ -680,7 +682,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "cat3_ax1"
       #[pbVI "a" #[2, 4, 8], pbVI "b" #[2, 4, 8]] #[pbVI "y" #[2, 8, 8]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 1]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "3D Concat axis 1 not supported")
 
@@ -688,7 +690,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "cat3_ax0"
       #[pbVI "a" #[2, 4, 8], pbVI "b" #[2, 4, 8]] #[pbVI "y" #[4, 4, 8]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 0]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "3D Concat axis 0 not supported")
 
@@ -696,7 +698,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "cat3_bad_hm"
       #[pbVI "a" #[2, 6, 8], pbVI "b" #[3, 4, 8]] #[pbVI "y" #[2, 6, 16]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "mismatched (H,M)")
 
@@ -704,7 +706,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gbCat := pbGraph "cat3_ax2"
       #[pbVI "a" #[2, 4, 32], pbVI "b" #[2, 4, 32]] #[pbVI "y" #[2, 4, 64]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]]
-    let mCat ← parseOnnx (pbWrapModel 17 gbCat)
+    let mCat ← parseVerifiedOnnx (pbWrapModel 17 gbCat)
     let coCat ← compileOnnx mCat { target := .h17 }
     let _ ← verifyCompiledOnnx coCat
 
@@ -712,7 +714,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 4, 32]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[32], pbI64Tensor "ax" #[1] #[2]]
       #[pbNode "Slice" "sl" #["x", "st", "en", "ax"] #["y"]]
-    let mSl ← parseOnnx (pbWrapModel 17 gbSl)
+    let mSl ← parseVerifiedOnnx (pbWrapModel 17 gbSl)
     let coSl ← compileOnnx mSl { target := .h17 }
     let _ ← verifyCompiledOnnx coSl
     if coSl.lowered.summary.outputShape != { n := 1, c := 8, h := 1, w := 32 } then
@@ -725,7 +727,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 2, 64]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[2], pbI64Tensor "ax" #[1] #[1]]
       #[pbNode "Slice" "sl" #["x", "st", "en", "ax"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "3D Slice axis 1 not supported")
 
@@ -734,7 +736,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 2, 64]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[2], pbI64Tensor "ax" #[1] #[-2]]
       #[pbNode "Slice" "sl" #["x", "st", "en", "ax"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "3D Slice axis -2 not supported")
 
@@ -743,7 +745,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 4, 32]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[32], pbI64Tensor "ax" #[1] #[3]]
       #[pbNode "Slice" "sl" #["x", "st", "en", "ax"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "out of range [0,2]")
 
@@ -751,7 +753,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "bcast3_bad"
       #[pbVI "a" #[3, 1, 4], pbVI "b" #[1, 3, 4]] #[pbVI "y" #[3, 3, 4]] #[]
       #[pbNode "Add" "add0" #["a", "b"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "incompatible with ANE physical layout")
 
@@ -759,7 +761,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "bcast3_bad2"
       #[pbVI "a" #[2, 3, 4], pbVI "b" #[3, 2, 4]] #[pbVI "y" #[2, 3, 4]] #[]
       #[pbNode "Add" "add0" #["a", "b"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "incompatible ONNX broadcast shapes")
 
@@ -767,7 +769,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "bcast3_ok"
       #[pbVI "a" #[2, 3, 4], pbVI "b" #[1, 1, 4]] #[pbVI "y" #[2, 3, 4]] #[]
       #[pbNode "Add" "add0" #["a", "b"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let co ← compileOnnx m { target := .h17 }
     let _ ← verifyCompiledOnnx co
     pure ()
@@ -777,7 +779,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "flat3_bad"
       #[pbVI "x" #[2, 4, 8]] #[pbVI "y" #[2, 32]] #[]
       #[pbNode "Flatten" "fl" #["x"] #["y"] #[pbAttrInt "axis" 1]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "batch dimension 2 != 1")
 
@@ -788,7 +790,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Flatten" "fl" #["x"] #["f"] #[pbAttrInt "axis" 1],
         pbNode "Add" "a0" #["f", "f"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let co ← compileOnnx m { target := .h17 }
     let _ ← verifyCompiledOnnx co
     pure ()
@@ -798,7 +800,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "out_sh_bad"
       #[pbVI "x" #[1, 8, 4, 4]] #[pbVI "y" #[1, 4, 4, 4]] #[]
       #[pbNode "Relu" "r0" #["x"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "declared output dim[1]=4")
 
@@ -806,7 +808,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "out_rk_bad"
       #[pbVI "x" #[1, 8, 1, 1]] #[pbVI "y" #[1, 8]] #[]
       #[pbNode "Relu" "r0" #["x"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "declared output rank 2")
 
@@ -868,7 +870,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Relu" "r1" #["c_out"] #["r_out"],
         pbNode "Add" "a1" #["r_out", "c_out"] #["y"]
       ]
-    let m1 ← parseOnnx (pbWrapModel 17 gbMcRelu)
+    let m1 ← parseVerifiedOnnx (pbWrapModel 17 gbMcRelu)
     let r1 ← lowerOnnx m1 {}
     if r1.summary.fusedActCount != 0 || r1.aneProgram.graph.nodes.size != 3 then
       throw s!"expected multi-consumer Conv+Relu not fused, got fusedAct={r1.summary.fusedActCount} nodes={r1.aneProgram.graph.nodes.size}"
@@ -883,7 +885,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "BatchNormalization" "bn1" #["c_out", "s", "b", "m", "v"] #["bn_out"],
         pbNode "Add" "a1" #["bn_out", "c_out"] #["y"]
       ]
-    let m2 ← parseOnnx (pbWrapModel 17 gbMcBn)
+    let m2 ← parseVerifiedOnnx (pbWrapModel 17 gbMcBn)
     let r2 ← lowerOnnx m2 {}
     if r2.summary.fusedBnCount != 0 || r2.aneProgram.graph.nodes.size != 3 then
       throw s!"expected multi-consumer Conv+BN not folded, got fusedBn={r2.summary.fusedBnCount} nodes={r2.aneProgram.graph.nodes.size}"
@@ -895,7 +897,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "Conv" "c1" #["x", "w"] #["c_out"],
         pbNode "Relu" "dead_r" #["c_out"] #["dead_y"]
       ]
-    let m3 ← parseOnnx (pbWrapModel 17 gbOut)
+    let m3 ← parseVerifiedOnnx (pbWrapModel 17 gbOut)
     let r3 ← lowerOnnx m3 {}
     if r3.summary.fusedActCount != 0 || r3.aneProgram.graph.nodes.size != 1 then
       throw s!"expected graph-output Conv not fused, got fusedAct={r3.summary.fusedActCount} nodes={r3.aneProgram.graph.nodes.size}"
@@ -913,7 +915,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "MatMul" "mm" #["x", "w"] #["h"],
         pbNode "Add" "add_sp" #["h", "spatial_c"] #["y"]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let r ← lowerOnnx m {}
     let hasBiasConv := r.coreGraph.nodes.any fun nd =>
       match nd.op with | .conv _ _ _ _ _ _ true _ => true | _ => false
@@ -934,7 +936,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
           #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
           #[pbF32Tensor "g" paramSh scale16]
           #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-        let mC ← parseOnnx (pbWrapModel 23 gbC)
+        let mC ← parseVerifiedOnnx (pbWrapModel 23 gbC)
         let coC ← compileOnnx mC { target := tgt }
         let sC ← verifyCompiledOnnx coC
         if sC.peReduce != 1 || sC.neConv < 1 then
@@ -945,7 +947,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 16]] #[pbVI "y" #[1, 16]]
         #[pbF32Tensor "g" #[16] scale16]
         #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-6]]
-      let m2D ← parseOnnx (pbWrapModel 23 gb2D)
+      let m2D ← parseVerifiedOnnx (pbWrapModel 23 gb2D)
       let co2D ← compileOnnx m2D { target := tgt }
       let s2D ← verifyCompiledOnnx co2D
       if s2D.peReduce != 1 || s2D.neConv < 1 then
@@ -956,7 +958,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
         #[pbF32Tensor "g" #[16] scale16]
         #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let mWNonUnif ← parseOnnx (pbWrapModel 23 gbWNonUnif)
+      let mWNonUnif ← parseVerifiedOnnx (pbWrapModel 23 gbWNonUnif)
       let coWNonUnif ← compileOnnx mWNonUnif { target := tgt }
       let sWNonUnif ← verifyCompiledOnnx coWNonUnif
       if sWNonUnif.peReduce != 1 || sWNonUnif.neConv < 1 then
@@ -967,14 +969,14 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 8, 4, 16]] #[pbVI "y" #[1, 8, 4, 16]]
         #[pbF32Tensor "g" #[16] (Array.replicate 16 1.5)]
         #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let mWUnif ← parseOnnx (pbWrapModel 23 gbWUnif)
+      let mWUnif ← parseVerifiedOnnx (pbWrapModel 23 gbWUnif)
       let coWUnif ← compileOnnx mWUnif { target := tgt }
       let _ ← verifyCompiledOnnx coWUnif
 
       let gbWRt := pbGraph "rms_w_rt"
         #[pbVI "x" #[1, 8, 4, 16], pbVI "g" #[1, 1, 1, 16]] #[pbVI "y" #[1, 8, 4, 16]] #[]
         #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let mWRt ← parseOnnx (pbWrapModel 23 gbWRt)
+      let mWRt ← parseVerifiedOnnx (pbWrapModel 23 gbWRt)
       let coWRt ← compileOnnx mWRt { target := tgt }
       let _ ← verifyCompiledOnnx coWRt
 
@@ -983,14 +985,14 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[4, 8, 16]] #[pbVI "y" #[4, 8, 16]]
         #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0)]
         #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let m3D ← parseOnnx (pbWrapModel 23 gb3D)
+      let m3D ← parseVerifiedOnnx (pbWrapModel 23 gb3D)
       let co3D ← compileOnnx m3D { target := tgt }
       let _ ← verifyCompiledOnnx co3D
 
       let gb3DRt := pbGraph "rms_3d_rt"
         #[pbVI "x" #[4, 8, 16], pbVI "g" #[1, 1, 16]] #[pbVI "y" #[4, 8, 16]] #[]
         #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let m3DRt ← parseOnnx (pbWrapModel 23 gb3DRt)
+      let m3DRt ← parseVerifiedOnnx (pbWrapModel 23 gb3DRt)
       let co3DRt ← compileOnnx m3DRt { target := tgt }
       let _ ← verifyCompiledOnnx co3DRt
 
@@ -1003,7 +1005,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
         #[pbExternalTensor "g_ext" #[16]]
         #[pbNode "RMSNormalization" "rn" #["x", "g_ext"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
-      let mExt ← parseOnnx (pbWrapModel 23 gbExt)
+      let mExt ← parseVerifiedOnnx (pbWrapModel 23 gbExt)
       let coExt ← compileOnnx mExt { target := tgt, safeTensors := some sf }
       let _ ← verifyCompiledOnnx coExt
 
@@ -1012,7 +1014,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
         #[pbF32Tensor "g" #[16] scale16]
         #[pbNode "SimplifiedLayerNormalization" "sln" #["x", "g"] #["y", ""] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
-      let mSln1 ← parseOnnx (pbWrapModel 17 gbSln1)
+      let mSln1 ← parseVerifiedOnnx (pbWrapModel 17 gbSln1)
       let coSln1 ← compileOnnx mSln1 { target := tgt }
       let _ ← verifyCompiledOnnx coSln1
 
@@ -1023,7 +1025,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
           pbNode "SimplifiedLayerNormalization" "sln" #["x", "g"] #["y", "inv_rms"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5],
           pbNode "Add" "use_inv" #["y", "inv_rms"] #["out"]
         ]
-      let mSln2 ← parseOnnx (pbWrapModel 17 gbSln2)
+      let mSln2 ← parseVerifiedOnnx (pbWrapModel 17 gbSln2)
       let coSln2 ← compileOnnx mSln2 { target := tgt }
       let sSln2 ← verifyCompiledOnnx coSln2
       if sSln2.peReduce != 1 then
@@ -1034,7 +1036,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
   tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization missing Scale input rejected" (do
     let gb := pbGraph "rms_no_scale" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]] #[]
       #[pbNode "RMSNormalization" "rn" #["x"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "requires 2 inputs")
 
@@ -1042,7 +1044,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_3in" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
       #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0), pbF32Tensor "b" #[8] (Array.replicate 8 0.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g", "b"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "requires 2 inputs")
 
@@ -1050,7 +1052,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_2out" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
       #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y", "inv"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "expects 1 output")
 
@@ -1058,7 +1060,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_c_bad" #[pbVI "x" #[1, 16, 4, 8]] #[pbVI "y" #[1, 16, 4, 8]]
       #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 1]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "H=1 and W=1")
 
@@ -1066,7 +1068,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_sh_bad" #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
       #[pbF32Tensor "g" #[2, 8] (Array.replicate 16 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 1]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "RMSNorm Scale shape")
 
@@ -1074,7 +1076,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_eps_bad" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
       #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" (-1e-5)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "invalid epsilon")
 
@@ -1083,17 +1085,17 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gbWRect := pbGraph "rms_w_rect" #[pbVI "x" #[1, 8, 1, 16]] #[pbVI "y" #[1, 8, 1, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let mWRect ← parseOnnx (pbWrapModel 23 gbWRect)
+    let mWRect ← parseVerifiedOnnx (pbWrapModel 23 gbWRect)
     let _ ← lowerOnnx mWRect {}
     let gbWNoView := pbGraph "rms_w_noview" #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let mWNoView ← parseOnnx (pbWrapModel 23 gbWNoView)
+    let mWNoView ← parseVerifiedOnnx (pbWrapModel 23 gbWNoView)
     let _ ← lowerOnnx mWNoView { allowViewOps := false }
     let gb3DNu := pbGraph "rms_3d_nu" #[pbVI "x" #[2, 8, 16]] #[pbVI "y" #[2, 8, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m3DNu ← parseOnnx (pbWrapModel 23 gb3DNu)
+    let m3DNu ← parseVerifiedOnnx (pbWrapModel 23 gb3DNu)
     let _ ← lowerOnnx m3DNu {}
     for tgt in #[Target.h16, Target.h17] do
       let co1 ← compileOnnx mWRect { target := tgt }
@@ -1109,7 +1111,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "sln_3out" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
       #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
       #[pbNode "SimplifiedLayerNormalization" "sln" #["x", "g"] #["y", "inv", "extra"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "at most 2 outputs")
 
@@ -1117,7 +1119,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_2d_ax0" #[pbVI "x" #[1, 16]] #[pbVI "y" #[1, 16]]
       #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 0]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "expected -1 or 1")
 
@@ -1125,7 +1127,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_4d_ax2" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]]
       #[pbF32Tensor "g" #[1, 1, 4, 1] (Array.replicate 4 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 2]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "axis 2 not supported")
 
@@ -1133,7 +1135,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let gb := pbGraph "rms_eps_ovf" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
       #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1.0e6]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 23 gb)
     lowerOnnx m {}
   ) "overflows finite fp16")
 
@@ -1207,7 +1209,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let wConv := pbF8Raw "w" #[4, 4, 1, 1] wBytes
     let gbConv := pbGraph "fp8_conv" #[pbVI "x" #[1, 4, 4, 8]] #[pbVI "y" #[1, 4, 4, 8]]
       #[wConv] #[pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    let mConv ← parseOnnx (pbWrapModel 19 gbConv)
+    let mConv ← parseVerifiedOnnx (pbWrapModel 19 gbConv)
     let co ← compileOnnx mConv { target := .h16 }
     let _ ← verifyCompiledOnnx co
     pure ()
@@ -1232,6 +1234,44 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     let sf ← parseSafeTensors blob
     sf.toFp16 "nan_fp8"
   ) "non-finite")
+
+  -- 20. Type-sealed 0-legacy VerifiedOnnxModel boundary tests (positive 89-op sweep + negative fail-closed)
+  tasks := tasks.push (fun () => checkOk "onnx-seal pos: all 89 verified ops parse, round-trip opTypeName, and seal cleanly" (do
+    let allOps := Vane.Spec.allVerifiedOnnxOps
+    if allOps.size != 89 then
+      throw s!"expected 89 verified ops, got {allOps.size}"
+    for opStr in allOps do
+      let some op := parseVerifiedOnnxOp? opStr
+        | throw s!"parseVerifiedOnnxOp? returned none for verified op '{opStr}'"
+      if op.opTypeName != opStr then
+        throw s!"opTypeName round-trip mismatch: '{opStr}' -> '{op.opTypeName}'"
+      let gb := pbGraph s!"seal_{opStr}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+        #[pbNode opStr "n0" #["x"] #["y"]]
+      let vm ← parseVerifiedOnnx (pbWrapModel 17 gb)
+      match vm.graph.nodes[0]? with
+      | some nd =>
+        if vm.graph.nodes.size != 1 || nd.op != op then
+          throw s!"sealed node mismatch for '{opStr}'"
+      | none =>
+        throw s!"sealed node missing for '{opStr}'"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "onnx-seal neg: FakeUnsupportedOp rejected fail-closed by parseVerifiedOnnx" (do
+    let gb := pbGraph "fake_op" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+      #[pbNode "FakeUnsupportedOp" "bad0" #["x"] #["y"]]
+    parseVerifiedOnnx (pbWrapModel 17 gb)
+  ) "node 'bad0' (FakeUnsupportedOp): unsupported ONNX operator 'FakeUnsupportedOp'")
+
+  tasks := tasks.push (fun () => checkErr "onnx-seal neg: unnamed unsupported op uses output/index label" (do
+    let gb := pbGraph "fake_unnamed" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+      #[pbNode "BogusOp" "" #["x"] #["y_out"]]
+    parseVerifiedOnnx (pbWrapModel 17 gb)
+  ) "node 'y_out' (BogusOp): unsupported ONNX operator 'BogusOp'")
+
+  tasks := tasks.push (fun () => checkErr "onnx-seal neg: sealOnnxModel rejects model with hasGraph = false" (
+    sealOnnxModel { hasGraph := false }
+  ) "onnx model has no graph")
 
   runTasks parallel tasks
 

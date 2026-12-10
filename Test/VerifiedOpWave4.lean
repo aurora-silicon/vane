@@ -12,6 +12,7 @@ open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
 open Vane.Frontend.VerifiedOpWave4
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 
@@ -154,7 +155,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"w4_{opType}"
         #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 1]] #[]
         #[pbNode opType "n0" #["x"] #["y"] #[pbAttrInts "axes" #[-1], pbAttrInt "keepdims" 1]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != 1 then
         throw s!"expected 1 core node for {opType}, got {lowered.coreGraph.nodes.size}"
@@ -185,7 +186,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 1, 1]]
       #[pbI64Tensor "ax" #[2] #[2, 3]]
       #[pbNode "ReduceSum" "r0" #["x", "ax"] #["y"] #[pbAttrInt "keepdims" 1]]
-    let mAx ← parseOnnx (pbWrapModel 18 gbAx)
+    let mAx ← parseVerifiedOnnx (pbWrapModel 18 gbAx)
     let lowAx ← lowerOnnx mAx { target := .h17, noFuse := true }
     if lowAx.coreGraph.nodes.size != 1 then
       throw s!"expected 1 core node for opset-18 ReduceSum, got {lowAx.coreGraph.nodes.size}"
@@ -200,7 +201,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
     let gbDup := pbGraph "w4_redsum_dup"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 1]] #[]
       #[pbNode "ReduceSum" "r_dup" #["x"] #["y"] #[pbAttrInts "axes" #[3, -1], pbAttrInt "keepdims" 1]]
-    let lowDup ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbDup)) { target := .h17, noFuse := true }
+    let lowDup ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbDup)) { target := .h17, noFuse := true }
     if lowDup.coreGraph.nodes.size != 1 || lowDup.coreGraph.nodes[0]!.op != .reduce .sum #[3] true 0 then
       throw "e2e duplicate axes [3, -1] ReduceSum did not deduplicate to #[3]"
     -- Default empty axes with noop_with_empty_axes=0 reduces 4D #[1, 2, 3] -> #[1, 1, 1, 1]
@@ -212,7 +213,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
     let gbDef := pbGraph "w4_redmean_def_empty"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "ReduceMean" "r_def" #["x"] #["y"] #[pbAttrInt "noop_with_empty_axes" 0]]
-    let mDef ← parseOnnx (pbWrapModel 18 gbDef)
+    let mDef ← parseVerifiedOnnx (pbWrapModel 18 gbDef)
     let lowDef ← lowerOnnx mDef { target := .h17, noFuse := true }
     if lowDef.coreGraph.nodes.size != 1 || lowDef.coreGraph.nodes[0]!.op != .reduce .mean #[1, 2, 3] true 0 then
       throw "e2e default empty axes ReduceMean did not lower to #[1, 2, 3]"
@@ -225,7 +226,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "ReduceSum" "r0" #["x"] #["t"] #[pbAttrInt "noop_with_empty_axes" 1],
         pbNode "Relu" "a0" #["t"] #["y"]
       ]
-    let mNoop ← parseOnnx (pbWrapModel 18 gbNoop)
+    let mNoop ← parseVerifiedOnnx (pbWrapModel 18 gbNoop)
     let lowNoop ← lowerOnnx mNoop { target := .h17, noFuse := true }
     if lowNoop.coreGraph.nodes.size != 1 || lowNoop.coreGraph.nodes[0]!.op != .lut .relu then
       throw s!"expected noop_with_empty_axes ReduceSum to elide, got {lowNoop.coreGraph.nodes.size} nodes"
@@ -237,7 +238,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "ReduceSum" "r_empty" #["x", "empty_ax"] #["t"] #[pbAttrInt "noop_with_empty_axes" 1],
         pbNode "Relu" "a0" #["t"] #["y"]
       ]
-    let mNoopEmptyAx ← parseOnnx (pbWrapModel 18 gbNoopEmptyAx)
+    let mNoopEmptyAx ← parseVerifiedOnnx (pbWrapModel 18 gbNoopEmptyAx)
     let lowNoopEmptyAx ← lowerOnnx mNoopEmptyAx { target := .h17, noFuse := true }
     if lowNoopEmptyAx.coreGraph.nodes.size != 1 || lowNoopEmptyAx.coreGraph.nodes[0]!.op != .lut .relu then
       throw s!"expected opset-18 empty axes tensor noop_with_empty_axes=1 ReduceSum to elide, got {lowNoopEmptyAx.coreGraph.nodes.size} nodes"
@@ -261,7 +262,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"w4_sm_{opset}_{axAttrVal}"
         #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode "Softmax" "s0" #["x"] #["y"] #[pbAttrInt "axis" axAttrVal]]
-      let m ← parseOnnx (pbWrapModel opset gb)
+      let m ← parseVerifiedOnnx (pbWrapModel opset gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       let some ySpec := evalWave4SoftmaxFp16 "Softmax" attrs legacy xVal ty
         | throw s!"evalWave4SoftmaxFp16 returned none (opset={opset}, axis={axAttrVal})"
@@ -303,7 +304,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       let gbDef := pbGraph s!"w4_sm_def_{opset}"
         #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode "Softmax" "sm_def" #["x"] #["y"]]
-      let lowDef ← lowerOnnx (← parseOnnx (pbWrapModel opset gbDef)) { target := .h17, noFuse := true }
+      let lowDef ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel opset gbDef)) { target := .h17, noFuse := true }
       let some ySpecDef := evalWave4SoftmaxFp16 "Softmax" #[] legacy xVal ty
         | throw s!"evalWave4SoftmaxFp16 default-axis failed (opset={opset})"
       let some [yCoreDef] := evalCoreFp16Outputs lowDef.coreGraph env
@@ -328,7 +329,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"w4_lsm_{opset}_{axAttrVal}"
         #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode "LogSoftmax" "ls0" #["x"] #["y"] #[pbAttrInt "axis" axAttrVal]]
-      let m ← parseOnnx (pbWrapModel opset gb)
+      let m ← parseVerifiedOnnx (pbWrapModel opset gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       -- Verify {lbl}_... node naming preserved bit-for-bit
       if lowered.coreGraph.nodes.size != wantSteps then
@@ -379,7 +380,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       let gbDef := pbGraph s!"w4_lsm_def_{opset}"
         #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode "LogSoftmax" "lsm_def" #["x"] #["y"]]
-      let lowDef ← lowerOnnx (← parseOnnx (pbWrapModel opset gbDef)) { target := .h17, noFuse := true }
+      let lowDef ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel opset gbDef)) { target := .h17, noFuse := true }
       let some ySpecDef := evalWave4LogSoftmaxFp16 "LogSoftmax" #[] legacy true xVal ty
         | throw s!"evalWave4LogSoftmaxFp16 default-axis failed (opset={opset})"
       let some [yCoreDef] := evalCoreFp16Outputs lowDef.coreGraph env
@@ -416,7 +417,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
           #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" (outSh.map Int.ofNat)] #[]
           #[pbNode opType "a0" #["x"] #["y"]
             #[pbAttrInt "axis" axAttrVal, pbAttrInt "keepdims" 1, pbAttrInt "select_last_index" selLast]]
-        let m ← parseOnnx (pbWrapModel 17 gb)
+        let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
         let lowered ← lowerOnnx m { target := .h17, noFuse := true }
         -- Verify {lbl}_... node naming preserved bit-for-bit
         if lowered.coreGraph.nodes.size != wantSteps then
@@ -467,7 +468,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
           #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 1]] #[]
           #[pbNode opType "a_tie" #["x"] #["y"]
             #[pbAttrInt "axis" 3, pbAttrInt "keepdims" 1, pbAttrInt "select_last_index" selLast]]
-        let lowTie ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbTie)) { target := .h17, noFuse := true }
+        let lowTie ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbTie)) { target := .h17, noFuse := true }
         let some [yTie] := evalCoreFp16Outputs lowTie.coreGraph envTie
           | throw s!"evalCoreFp16Outputs failed on tie-breaking for {opType} (sel={selLast})"
         let gotWords := tensorValWords yTie
@@ -488,7 +489,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       let gbC1 := pbGraph s!"w4_{opType}_c1_h"
         #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 1, 2]] #[]
         #[pbNode opType "a_c1" #["x"] #["y"] #[pbAttrInt "axis" 2, pbAttrInt "keepdims" 1]]
-      let mC1 ← parseOnnx (pbWrapModel 17 gbC1)
+      let mC1 ← parseVerifiedOnnx (pbWrapModel 17 gbC1)
       let lowC1 ← lowerOnnx mC1 { target := .h17, noFuse := true }
       if lowC1.coreGraph.nodes.size != 11 then
         throw s!"expected 11 lowered core nodes for {opType} C=1 H-swap, got {lowC1.coreGraph.nodes.size}"
@@ -525,7 +526,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
             pbNode "Cast" "c0" #["idx"] #["idx_f"] #[pbAttrInt "to" onnxFloat16],
             pbNode "Add" "add0" #["x", "idx_f"] #["y"]
           ]
-        let mCf ← parseOnnx (pbWrapModel 17 gbCf)
+        let mCf ← parseVerifiedOnnx (pbWrapModel 17 gbCf)
         let lowCf ← lowerOnnx mCf { target := .h17, noFuse := true }
         if lowCf.summary.elidedCount < 2 then
           throw s!"expected constant {opType} + Cast (sel={selLast}) to fold"
@@ -545,7 +546,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
             pbNode "Cast" "c0" #["idx"] #["idx_f"] #[pbAttrInt "to" onnxFloat16],
             pbNode "Add" "add0" #["x", "idx_f"] #["y"]
           ]
-        let mCfI64 ← parseOnnx (pbWrapModel 17 gbCfI64)
+        let mCfI64 ← parseVerifiedOnnx (pbWrapModel 17 gbCfI64)
         let lowCfI64 ← lowerOnnx mCfI64 { target := .h17, noFuse := true }
         if lowCfI64.summary.elidedCount < 2 then
           throw s!"expected INT64 constant {opType} + Cast (sel={selLast}) to fold"
@@ -569,19 +570,19 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave4 neg: ReduceMax axis out of range rejected (e2e)" (do
     let gb := pbGraph "w4_bad_red_ax" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 1]] #[]
       #[pbNode "ReduceMax" "r0" #["x"] #["y"] #[pbAttrInts "axes" #[4]]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "wave4 neg: ReduceSum non-constant runtime axes input rejected (e2e)" (do
     let gb := pbGraph "w4_bad_red_rt_ax" #[pbVI "x" #[1, 2, 2, 2], pbVI "ax" #[1, 1, 1, 1]] #[pbVI "y" #[1, 2, 2, 1]] #[]
       #[pbNode "ReduceSum" "r0" #["x", "ax"] #["y"] #[pbAttrInt "keepdims" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 18 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 18 gb)) {}
   ) "must be a constant int64 tensor")
 
   tasks := tasks.push (fun () => checkErr "wave4 neg: Softmax non-legacy axis=0 rejected (e2e)" (do
     let gb := pbGraph "w4_bad_sm_ax0" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Softmax" "s0" #["x"] #["y"] #[pbAttrInt "axis" 0]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "not in {1,2,3}")
 
   tasks := tasks.push (fun () => checkErr "wave4 neg: Softmax 3D axis=1 rejected (unit)" (do
@@ -595,13 +596,13 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave4 neg: LogSoftmax axis out of range rejected (e2e)" (do
     let gb := pbGraph "w4_bad_lsm_ax" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "LogSoftmax" "ls0" #["x"] #["y"] #[pbAttrInt "axis" 4]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "wave4 neg: LogSoftmax H-axis W>1 with allowViewOps=false rejected (e2e)" (do
     let gb := pbGraph "w4_bad_lsm_noview" #[pbVI "x" #[1, 2, 3, 2]] #[pbVI "y" #[1, 2, 3, 2]] #[]
       #[pbNode "LogSoftmax" "ls0" #["x"] #["y"] #[pbAttrInt "axis" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
   ) "allow-view-ops")
 
   for opType in #["ArgMax", "ArgMin"] do
@@ -628,7 +629,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave4 neg: ArgMin H-axis W>1 with allowViewOps=false rejected (e2e)" (do
     let gb := pbGraph "w4_bad_argmin_noview" #[pbVI "x" #[1, 2, 3, 2]] #[pbVI "y" #[1, 2, 1, 2]] #[]
       #[pbNode "ArgMin" "a0" #["x"] #["y"] #[pbAttrInt "axis" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
   ) "allow-view-ops")
 
   -- 7. Pin pinned PE machine-model (`Vane/Spec/Machine.lean`, `F16Exact`) behavior for exponent-31
@@ -654,7 +655,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
           #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 1]] #[]
           #[pbNode opType "a_inf" #["x"] #["y"]
             #[pbAttrInt "axis" 3, pbAttrInt "keepdims" 1, pbAttrInt "select_last_index" selLast]]
-        let low ← lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { target := .h17, noFuse := true }
+        let low ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { target := .h17, noFuse := true }
         let some [yCore] := evalCoreFp16Outputs low.coreGraph envInf
           | throw s!"evalCoreFp16Outputs failed for {opType}(±Inf, sel={selLast})"
         let some ySpec := evalWave4ArgExtremumFp16 opType attrs true inVal tyInf
@@ -668,7 +669,7 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave4 neg: ReduceSum zero-size input dim [1,0,2,2] rejected (e2e)" (do
     let gb := pbGraph "w4_bad_zero_dim" #[pbVI "x" #[1, 0, 2, 2]] #[pbVI "y" #[1, 0, 2, 1]] #[]
       #[pbNode "ReduceSum" "r_zero" #["x"] #["y"] #[pbAttrInts "axes" #[-1], pbAttrInt "keepdims" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "dynamic/invalid dim[1]")
 
   runTasks parallel tasks

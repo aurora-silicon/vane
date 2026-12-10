@@ -13,6 +13,7 @@ open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
 open Vane.Frontend.VerifiedOpWave4
 open Vane.Frontend.VerifiedOpWave5
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 
@@ -35,7 +36,7 @@ private def evalLoweredSingle (lowered : LowerResult) (inputs : Array (TensorVal
   | some ys => pure ys
   | none => throw "evalCoreFp16Outputs returned none"
 
-private def evalHighPipelineSingle (m : OnnxModel) (inputs : Array (TensorVal UInt16)) :
+private def evalHighPipelineSingle (m : VerifiedOnnxModel) (inputs : Array (TensorVal UInt16)) :
     Except String (List (TensorVal UInt16)) := do
   let (hg, _, _) ← decodeOnnxToHighGraph m { target := .h17, noFuse := true }
   let pipeRes ← runStandardPipeline hg { enableFusion := false, allowViewOps := true }
@@ -111,7 +112,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Slice" "sl0" #["s1", "sl_st", "sl_en", "sl_ax"] #["s2"],
         pbNode "Upsample" "up0" #["s2", "sc"] #["y"] #[pbAttrString "mode" "nearest"]
       ]
-    let m ← parseOnnx (pbWrapModel 10 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 10 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 2, 2, 1] #[floatToF16 0.5, floatToF16 1.0, floatToF16 1.5, floatToF16 2.0]
     let [y] ← evalLoweredSingle low #[xVal] | throw "expected 1 output"
@@ -126,32 +127,32 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: missing value_* attribute rejected" (do
     let gb := pbGraph "w5_bad_const_empty" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "Constant" "c0" #[] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "missing supported value attribute")
 
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: unsupported value_string rejected" (do
     let gb := pbGraph "w5_bad_const_str" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "Constant" "c0" #[] #["y"] #[pbAttrString "value_string" "hello"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "missing supported value attribute")
 
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: wrong output count rejected" (do
     let gb := pbGraph "w5_bad_const_outs" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "Constant" "c0" #[] #["y", "y2"] #[pbAttrFloat "value_float" 1.0]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "expected 1 non-empty output")
 
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: multiple value_* attributes rejected" (do
     let gb := pbGraph "w5_bad_const_multi" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "Constant" "c0" #[] #["y"] #[pbAttrFloat "value_float" 1.0, pbAttrInt "value_int" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "multiple value attributes")
 
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: value tensor + value_int both present rejected" (do
     let gb := pbGraph "w5_bad_const_multi2" #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "Constant" "c0" #[] #["y"]
         #[pbAttrTensor "value" (pbF32Tensor "" #[1] #[1.0]), pbAttrInt "value_int" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "multiple value attributes")
 
   tasks := tasks.push (fun () => checkErr "wave5 neg Constant: unnamed value tensor preserves output name in diagnostics" (do
@@ -162,7 +163,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
           #[pbAttrTensor "value" (pbF32Tensor "" #[1, 1, 1, 1] #[0.0 / 0.0])],
         pbNode "Add" "a0" #["x", "my_unnamed_const"] #["y"]
       ]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "tensor 'my_unnamed_const'")
 
   -- ==========================================================================
@@ -177,7 +178,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Reshape" "r0" #["x", "s1"] #["t0"],
         pbNode "Reshape" "r1" #["t0", "s2"] #["y"] #[pbAttrInt "allowzero" 1]
       ]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xWords := f16Seq 8
     let [y] ← evalLoweredSingle low #[mkF16TensorVal [1, 4, 2, 1] xWords] | throw "expected 1 output"
@@ -219,7 +220,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w5_flatten_rt"
       #[pbVI "x" #[1, 2, 4, 1]] #[pbVI "y" #[1, 8]] #[]
       #[pbNode "Flatten" "fl0" #["x"] #["y"] #[pbAttrInt "axis" (-3)]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xWords := f16Seq 8
     let [y] ← evalLoweredSingle low #[mkF16TensorVal [1, 2, 4, 1] xWords] | throw "expected 1 output"
@@ -252,7 +253,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb11 := pbGraph "w5_sq11"
       #[pbVI "x" #[1, 4, 1, 1]] #[pbVI "y" #[1, 4]] #[]
       #[pbNode "Squeeze" "sq0" #["x"] #["y"] #[pbAttrInts "axes" #[2, 3]]]
-    let m11 ← parseOnnx (pbWrapModel 11 gb11)
+    let m11 ← parseVerifiedOnnx (pbWrapModel 11 gb11)
     let [y11] ← evalHighPipelineSingle m11 #[mkF16TensorVal [1, 4, 1, 1] xWords] | throw "expected 1 output"
     if y11.shape != [1, 4] then throw s!"unexpected Squeeze11 shape {y11.shape}"
     assertWordsEq "Squeeze opset 11 payload" (tensorValWords y11) xWords
@@ -261,7 +262,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 4, 1, 1]] #[pbVI "y" #[1, 4]]
       #[pbI64Tensor "ax" #[2] #[-2, -1]]
       #[pbNode "Squeeze" "sq0" #["x", "ax"] #["y"]]
-    let [y13] ← evalHighPipelineSingle (← parseOnnx (pbWrapModel 13 gb13)) #[mkF16TensorVal [1, 4, 1, 1] xWords] | throw "expected 1 output"
+    let [y13] ← evalHighPipelineSingle (← parseVerifiedOnnx (pbWrapModel 13 gb13)) #[mkF16TensorVal [1, 4, 1, 1] xWords] | throw "expected 1 output"
     if y13.shape != [1, 4] then throw s!"unexpected Squeeze13 shape {y13.shape}"
     assertWordsEq "Squeeze opset 13 neg-axis payload" (tensorValWords y13) xWords
     -- Opset 11 4D->3D Squeeze: [1, 4, 1, 2] -> [1, 4, 2]
@@ -269,7 +270,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb3d := pbGraph "w5_sq_3d"
       #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 4, 2]] #[]
       #[pbNode "Squeeze" "sq0" #["x"] #["y"] #[pbAttrInts "axes" #[2]]]
-    let [y3d] ← evalHighPipelineSingle (← parseOnnx (pbWrapModel 11 gb3d)) #[mkF16TensorVal [1, 4, 1, 2] x8] | throw "expected 1 output"
+    let [y3d] ← evalHighPipelineSingle (← parseVerifiedOnnx (pbWrapModel 11 gb3d)) #[mkF16TensorVal [1, 4, 1, 2] x8] | throw "expected 1 output"
     if y3d.shape != [1, 4, 2] then throw s!"unexpected Squeeze 4D->3D shape {y3d.shape}"
     assertWordsEq "Squeeze 4D->3D payload" (tensorValWords y3d) x8
     pure ()
@@ -279,7 +280,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w5_sq_batch_ne1"
       #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[4, 2]] #[]
       #[pbNode "Squeeze" "sq0" #["x"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 13 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 13 gb)
     decodeOnnxToHighGraph m { target := .h17, noFuse := true }
   ) "batch dimension N=4 != 1")
 
@@ -287,7 +288,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w5_sq_rank1"
       #[pbVI "x" #[1, 4, 1, 1]] #[pbVI "y" #[4]] #[]
       #[pbNode "Squeeze" "sq0" #["x"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 13 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 13 gb)
     decodeOnnxToHighGraph m { target := .h17, noFuse := true }
   ) "not supported")
 
@@ -312,7 +313,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb11 := pbGraph "w5_unsq11"
       #[pbVI "x" #[1, 4]] #[pbVI "y" #[1, 4, 1, 1]] #[]
       #[pbNode "Unsqueeze" "u0" #["x"] #["y"] #[pbAttrInts "axes" #[2, 3]]]
-    let [y11] ← evalHighPipelineSingle (← parseOnnx (pbWrapModel 11 gb11)) #[mkF16TensorVal [1, 4] xWords] | throw "expected 1 output"
+    let [y11] ← evalHighPipelineSingle (← parseVerifiedOnnx (pbWrapModel 11 gb11)) #[mkF16TensorVal [1, 4] xWords] | throw "expected 1 output"
     if y11.shape != [1, 4, 1, 1] then throw s!"unexpected Unsqueeze11 shape {y11.shape}"
     assertWordsEq "Unsqueeze opset 11 payload" (tensorValWords y11) xWords
     -- Opset 13 input with negative axes [-2, -1]: [1, 4] -> [1, 4, 1, 1]
@@ -320,7 +321,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 4]] #[pbVI "y" #[1, 4, 1, 1]]
       #[pbI64Tensor "ax" #[2] #[-2, -1]]
       #[pbNode "Unsqueeze" "u0" #["x", "ax"] #["y"]]
-    let [y13] ← evalHighPipelineSingle (← parseOnnx (pbWrapModel 13 gb13)) #[mkF16TensorVal [1, 4] xWords] | throw "expected 1 output"
+    let [y13] ← evalHighPipelineSingle (← parseVerifiedOnnx (pbWrapModel 13 gb13)) #[mkF16TensorVal [1, 4] xWords] | throw "expected 1 output"
     if y13.shape != [1, 4, 1, 1] then throw s!"unexpected Unsqueeze13 shape {y13.shape}"
     assertWordsEq "Unsqueeze opset 13 neg-axis payload" (tensorValWords y13) xWords
     -- 5D GQA virtual unsqueeze unit check: [1, 2, 4, 8] + axes=[2] -> virt5DGqa [1, 2, 1, 4, 8]
@@ -334,7 +335,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbNode "Unsqueeze" "u_gqa" #["x", "ax"] #["u5"],
         pbNode "Expand" "e_gqa" #["u5", "esh"] #["e5"],
         pbNode "Reshape" "r_gqa" #["e5", "rsh"] #["y"]]
-    let mGqa ← parseOnnx (pbWrapModel 13 gbGqa)
+    let mGqa ← parseVerifiedOnnx (pbWrapModel 13 gbGqa)
     let lowGqa ← lowerOnnx mGqa { target := .h17, noFuse := true }
     let [yGqa] ← evalLoweredSingle lowGqa #[mkF16TensorVal [1, 2, 1, 2] xWords] | throw "expected 1 output"
     if yGqa.shape != [1, 4, 1, 2] then throw s!"unexpected GQA output shape {yGqa.shape}"
@@ -365,7 +366,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w5_tr"
       #[pbVI "x" #[1, 2, 2, 3]] #[pbVI "y" #[1, 2, 3, 2]] #[]
       #[pbNode "Transpose" "tr0" #["x"] #["y"] #[pbAttrInts "perm" #[0, 1, 3, 2]]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xWords := f16Seq 12
     let [y] ← evalLoweredSingle low #[mkF16TensorVal [1, 2, 2, 3] xWords] | throw "expected 1 output"
@@ -378,7 +379,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 3]] #[pbVI "y" #[1, 2, 2, 3]] #[]
       #[pbNode "Transpose" "tr0" #["x"] #["t"] #[pbAttrInts "perm" #[0, 1, 2, 3]],
         pbNode "Relu" "r0" #["t"] #["y"]]
-    let lowId ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbId)) { target := .h17, noFuse := true }
+    let lowId ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbId)) { target := .h17, noFuse := true }
     let [yId] ← evalLoweredSingle lowId #[mkF16TensorVal [1, 2, 2, 3] xWords] | throw "expected 1 output"
     assertWordsEq "Transpose identity payload" (tensorValWords yId) xWords
     -- Default reverse perm (omitted perm) via planTransposeOp + CoreIR evaluation
@@ -419,7 +420,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w5_cat"
       #[pbVI "a" #[1, 1, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 3, 2, 2]] #[]
       #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" (-3)]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let aW := f16Seq 4 1.0
     let bW := f16Seq 8 10.0
@@ -435,7 +436,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gbH := pbGraph "w5_cat_h"
       #[pbVI "a" #[1, 1, 1, 2], pbVI "b" #[1, 1, 1, 2]] #[pbVI "y" #[1, 1, 2, 2]] #[]
       #[pbNode "Concat" "cat_h" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]]
-    let lowH ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbH)) { target := .h17, noFuse := true }
+    let lowH ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbH)) { target := .h17, noFuse := true }
     let [yH] ← evalLoweredSingle lowH #[mkF16TensorVal [1, 1, 1, 2] (f16Seq 2 1.0), mkF16TensorVal [1, 1, 1, 2] (f16Seq 2 3.0)] | throw "expected 1 output"
     assertWordsEq "Concat H-axis payload" (tensorValWords yH) (f16Seq 4 1.0)
     let co ← compileOnnx m { target := .h17, noFuse := true }
@@ -467,7 +468,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb11 := pbGraph "w5_sp11"
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y0" #[1, 1, 2, 2], pbVI "y1" #[1, 3, 2, 2]] #[]
       #[pbNode "Split" "sp0" #["x"] #["y0", "y1"] #[pbAttrInt "axis" (-3), pbAttrInts "split" #[1, 3]]]
-    let low11 ← lowerOnnx (← parseOnnx (pbWrapModel 11 gb11)) { target := .h17, noFuse := true }
+    let low11 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 11 gb11)) { target := .h17, noFuse := true }
     let xW := f16Seq 16
     let [y0, y1] ← evalLoweredSingle low11 #[mkF16TensorVal [1, 4, 2, 2] xW] | throw "expected 2 outputs"
     if y0.shape != [1, 1, 2, 2] || y1.shape != [1, 3, 2, 2] then throw "unexpected Split11 shapes"
@@ -482,7 +483,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 3, 1, 2]] #[pbVI "y0" #[1, 1, 1, 2], pbVI "y1" #[1, 2, 1, 2]]
       #[pbI64Tensor "sp" #[2] #[1, 2]]
       #[pbNode "Split" "sp0" #["x", "sp"] #["y0", "y1"] #[pbAttrInt "axis" 1]]
-    let low13 ← lowerOnnx (← parseOnnx (pbWrapModel 13 gb13)) { target := .h17, noFuse := true }
+    let low13 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 13 gb13)) { target := .h17, noFuse := true }
     let x6 := f16Seq 6 10.0
     let [z0, z1] ← evalLoweredSingle low13 #[mkF16TensorVal [1, 3, 1, 2] x6] | throw "expected 2 outputs"
     assertWordsEq "Split13 out0 payload" (tensorValWords z0) (x6.extract 0 2)
@@ -510,7 +511,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gb9 := pbGraph "w5_sl9"
       #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 2, 1, 2]] #[]
       #[pbNode "Slice" "sl0" #["x"] #["y"] #[pbAttrInts "starts" #[1], pbAttrInts "ends" #[3], pbAttrInts "axes" #[1]]]
-    let m9 ← parseOnnx (pbWrapModel 9 gb9)
+    let m9 ← parseVerifiedOnnx (pbWrapModel 9 gb9)
     let low9 ← lowerOnnx m9 { target := .h17, noFuse := true }
     let xW := f16Seq 8
     let [y9] ← evalLoweredSingle low9 #[mkF16TensorVal [1, 4, 1, 2] xW] | throw "expected 1 output"
@@ -520,7 +521,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 6, 1]] #[pbVI "y" #[1, 1, 2, 1]]
       #[pbI64Tensor "st" #[1] #[-4], pbI64Tensor "en" #[1] #[99], pbI64Tensor "ax" #[1] #[-2], pbI64Tensor "sp" #[1] #[2]]
       #[pbNode "Slice" "sl0" #["x", "st", "en", "ax", "sp"] #["y"]]
-    let m17 ← parseOnnx (pbWrapModel 17 gb17)
+    let m17 ← parseVerifiedOnnx (pbWrapModel 17 gb17)
     let low17 ← lowerOnnx m17 { target := .h17, noFuse := true }
     let x6 := f16Seq 6
     let [y17] ← evalLoweredSingle low17 #[mkF16TensorVal [1, 1, 6, 1] x6] | throw "expected 1 output"
@@ -556,7 +557,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 1, 2]] #[pbVI "y" #[1, 2, 3, 2]]
       #[pbI64Tensor "sh" #[4] #[1, 2, 3, 2]]
       #[pbNode "Expand" "exp_node" #["x", "sh"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     -- Verify internal {lbl}_... prefix naming
     for nd in low.coreGraph.nodes do
@@ -598,7 +599,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 2, 4, 2]]
       #[pbI64Tensor "reps" #[4] #[1, 2, 2, 1]]
       #[pbNode "Tile" "tile_node" #["x", "reps"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     for nd in low.coreGraph.nodes do
       if !nd.name.startsWith "tile_node" then
@@ -613,7 +614,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]]
       #[pbI64Tensor "reps" #[4] #[1, 1, 1, 1]]
       #[pbNode "Tile" "t0" #["x", "reps"] #["t"], pbNode "Relu" "r0" #["t"] #["y"]]
-    let lowEl ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbEl)) { target := .h17, noFuse := true }
+    let lowEl ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbEl)) { target := .h17, noFuse := true }
     if lowEl.coreGraph.nodes.size != 1 then
       throw s!"expected all-ones Tile to elide, got {lowEl.coreGraph.nodes.size} nodes"
     let co ← compileOnnx m { target := .h17, noFuse := true }
@@ -644,7 +645,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1], pbF32Tensor "cv" #[1] #[2.5]]
       #[pbNode "Pad" "pad_c" #["x", "pads", "cv"] #["y"] #[pbAttrString "mode" "constant"]]
-    let mC ← parseOnnx (pbWrapModel 11 gbC)
+    let mC ← parseVerifiedOnnx (pbWrapModel 11 gbC)
     let lowC ← lowerOnnx mC { target := .h17, noFuse := true }
     for nd in lowC.coreGraph.nodes do
       if !nd.name.startsWith "pad_c" then
@@ -662,7 +663,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1]]
       #[pbNode "Pad" "pad_e" #["x", "pads"] #["y"] #[pbAttrString "mode" "edge"]]
-    let lowE ← lowerOnnx (← parseOnnx (pbWrapModel 11 gbE)) { target := .h17, noFuse := true }
+    let lowE ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 11 gbE)) { target := .h17, noFuse := true }
     let [yE] ← evalLoweredSingle lowE #[x22] | throw "expected 1 output"
     let wantE := #[
       1.0, 1.0, 2.0, 2.0,
@@ -676,7 +677,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]]
       #[pbI64Tensor "pads" #[8] #[0, 0, 1, 1, 0, 0, 1, 1]]
       #[pbNode "Pad" "pad_r" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
-    let lowR ← lowerOnnx (← parseOnnx (pbWrapModel 11 gbR)) { target := .h17, noFuse := true }
+    let lowR ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 11 gbR)) { target := .h17, noFuse := true }
     let [yR] ← evalLoweredSingle lowR #[x22] | throw "expected 1 output"
     let wantR := #[
       4.0, 3.0, 4.0, 3.0,
@@ -690,7 +691,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 2]]
       #[pbI64Tensor "pads" #[2] #[1, 1], pbF32Tensor "cv" #[1] #[0.0], pbI64Tensor "axes" #[1] #[2]]
       #[pbNode "Pad" "pad_18" #["x", "pads", "cv", "axes"] #["y"]]
-    let low18 ← lowerOnnx (← parseOnnx (pbWrapModel 18 gb18)) { target := .h17, noFuse := true }
+    let low18 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 18 gb18)) { target := .h17, noFuse := true }
     let [y18] ← evalLoweredSingle low18 #[x22] | throw "expected 1 output"
     assertWordsEq "Pad opset 18 axes=[2]" (tensorValWords y18) (#[0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0].map floatToF16)
     -- 13e. zero-pad elision: Pad([0..0]) -> Relu elides Pad leaving 1 CoreIR node
@@ -698,7 +699,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]]
       #[pbI64Tensor "zpads" #[8] #[0, 0, 0, 0, 0, 0, 0, 0]]
       #[pbNode "Pad" "pad_z" #["x", "zpads"] #["t0"], pbNode "Relu" "r0" #["t0"] #["y"]]
-    let lowEl ← lowerOnnx (← parseOnnx (pbWrapModel 11 gbEl)) { target := .h17, noFuse := true }
+    let lowEl ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 11 gbEl)) { target := .h17, noFuse := true }
     if lowEl.coreGraph.nodes.size != 1 then
       throw s!"expected zero-pad Pad to elide, got {lowEl.coreGraph.nodes.size} nodes"
     let [yEl] ← evalLoweredSingle lowEl #[x22] | throw "expected 1 output"
@@ -711,7 +712,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Constant" "c_val" #[] #["cv"] #[pbAttrFloat "value_float" 3.5],
         pbNode "Pad" "pad_cf" #["x", "cp", "cv"] #["y"] #[pbAttrString "mode" "constant"]
       ]
-    let lowCf ← lowerOnnx (← parseOnnx (pbWrapModel 11 gbCf)) { target := .h17, noFuse := true }
+    let lowCf ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 11 gbCf)) { target := .h17, noFuse := true }
     if lowCf.summary.elidedCount < 2 then
       throw s!"expected >= 2 elided Constant nodes feeding Pad, got {lowCf.summary.elidedCount}"
     let [yCf] ← evalLoweredSingle lowCf #[x22] | throw "expected 1 output"
@@ -756,7 +757,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gbDcr := pbGraph "w5_d2s_dcr"
       #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 1, 2, 4]] #[]
       #[pbNode "DepthToSpace" "d2s_dcr" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]]
-    let mDcr ← parseOnnx (pbWrapModel 17 gbDcr)
+    let mDcr ← parseVerifiedOnnx (pbWrapModel 17 gbDcr)
     let lowDcr ← lowerOnnx mDcr { target := .h17, noFuse := true }
     let [yDcr] ← evalLoweredSingle lowDcr #[xVal] | throw "expected 1 output"
     if yDcr.shape != [1, 1, 2, 4] then throw s!"unexpected DCR shape {yDcr.shape}"
@@ -765,7 +766,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gbCrd := pbGraph "w5_d2s_crd"
       #[pbVI "x" #[1, 8, 1, 1]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "DepthToSpace" "d2s_crd" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "CRD"]]
-    let lowCrd ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbCrd)) { target := .h17, noFuse := true }
+    let lowCrd ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbCrd)) { target := .h17, noFuse := true }
     let [yCrd] ← evalLoweredSingle lowCrd #[mkF16TensorVal [1, 8, 1, 1] xW] | throw "expected 1 output"
     assertWordsEq "DepthToSpace CRD payload" (tensorValWords yCrd) xW
     -- SpaceToDepth(DepthToSpace(DCR, x)) == x exact round-trip!
@@ -775,7 +776,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "DepthToSpace" "d2s0" #["x"] #["mid"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"],
         pbNode "SpaceToDepth" "s2d0" #["mid"] #["z"] #[pbAttrInt "blocksize" 2]
       ]
-    let mRt ← parseOnnx (pbWrapModel 17 gbRt)
+    let mRt ← parseVerifiedOnnx (pbWrapModel 17 gbRt)
     let lowRt ← lowerOnnx mRt { target := .h17, noFuse := true }
     let [zRt] ← evalLoweredSingle lowRt #[xVal] | throw "expected 1 output"
     assertWordsEq "SpaceToDepth ∘ DepthToSpace(DCR) round-trip" (tensorValWords zRt) xW
@@ -787,7 +788,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "SpaceToDepth" "s0" #["t0"] #["t1"] #[pbAttrInt "blocksize" 1],
         pbNode "Relu" "r0" #["t1"] #["y"]
       ]
-    let lowEl ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbEl)) { target := .h17, noFuse := true }
+    let lowEl ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbEl)) { target := .h17, noFuse := true }
     if lowEl.coreGraph.nodes.size != 1 then
       throw s!"expected blocksize=1 D2S+S2D to elide, got {lowEl.coreGraph.nodes.size} nodes"
     let co ← compileOnnx mDcr { target := .h17, noFuse := true }
@@ -835,7 +836,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "rsz_ns" #["x", "", "sc"] #["y"] #[pbAttrString "mode" "nearest"]]
-    let mNs ← parseOnnx (pbWrapModel 17 gbNs)
+    let mNs ← parseVerifiedOnnx (pbWrapModel 17 gbNs)
     let lowNs ← lowerOnnx mNs { target := .h17, noFuse := true }
     let [yNs] ← evalLoweredSingle lowNs #[x22] | throw "expected 1 output"
     assertWordsEq "Resize nearest scales 2x2" (tensorValWords yNs) wantNear
@@ -846,21 +847,21 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbNode "Resize" "rsz_nz" #["x", "", "", "sz"] #["y"]
           #[pbAttrString "mode" "nearest", pbAttrString "coordinate_transformation_mode" "asymmetric",
             pbAttrString "nearest_mode" "floor"]]
-    let lowNz ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbNz)) { target := .h17, noFuse := true }
+    let lowNz ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbNz)) { target := .h17, noFuse := true }
     let [yNz] ← evalLoweredSingle lowNz #[x22] | throw "expected 1 output"
     assertWordsEq "Resize nearest sizes 2x2" (tensorValWords yNz) wantNear
     -- 15c. Upsample opset 7 (scales attr) & opset 9 (scales input)
     let gbUp7 := pbGraph "w5_up7"
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]] #[]
       #[pbNode "Upsample" "up7" #["x"] #["y"] #[pbAttrString "mode" "nearest", pbAttrFloats "scales" #[1.0, 1.0, 2.0, 2.0]]]
-    let lowUp7 ← lowerOnnx (← parseOnnx (pbWrapModel 7 gbUp7)) { target := .h17, noFuse := true }
+    let lowUp7 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 7 gbUp7)) { target := .h17, noFuse := true }
     let [yUp7] ← evalLoweredSingle lowUp7 #[x22] | throw "expected 1 output"
     assertWordsEq "Upsample opset 7 attr scales 2x2" (tensorValWords yUp7) wantNear
     let gbUp9 := pbGraph "w5_up9"
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Upsample" "up9" #["x", "sc"] #["y"] #[pbAttrString "mode" "nearest"]]
-    let lowUp9 ← lowerOnnx (← parseOnnx (pbWrapModel 9 gbUp9)) { target := .h17, noFuse := true }
+    let lowUp9 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 9 gbUp9)) { target := .h17, noFuse := true }
     let [yUp9] ← evalLoweredSingle lowUp9 #[x22] | throw "expected 1 output"
     assertWordsEq "Upsample opset 9 input scales 2x2" (tensorValWords yUp9) wantNear
     -- 15d. Resize linear 2x2 (half_pixel) compiles & verifies cleanly on HWX and computes exact bilinear values!
@@ -869,7 +870,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "rsz_lin" #["x", "", "sc"] #["y"]
           #[pbAttrString "mode" "linear", pbAttrString "coordinate_transformation_mode" "half_pixel"]]
-    let mLin ← parseOnnx (pbWrapModel 17 gbLin)
+    let mLin ← parseVerifiedOnnx (pbWrapModel 17 gbLin)
     let lowLin ← lowerOnnx mLin { target := .h17, noFuse := true }
     let [yLin] ← evalLoweredSingle lowLin #[x22] | throw "expected 1 output"
     -- Row 0 (edge-clamped y=0): [1.0, 1.25, 1.75, 2.0]
@@ -889,7 +890,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "rsz_lin_asym" #["x", "", "sc"] #["y"]
           #[pbAttrString "mode" "linear", pbAttrString "coordinate_transformation_mode" "asymmetric"]]
-    let lowLinAsym ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbLinAsym)) { target := .h17, noFuse := true }
+    let lowLinAsym ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbLinAsym)) { target := .h17, noFuse := true }
     let [yLinAsym] ← evalLoweredSingle lowLinAsym #[x22] | throw "expected 1 output"
     let wantLinAsym := #[
       1.0, 1.5, 2.0, 2.0,
@@ -904,7 +905,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Resize" "rsz_lin_py" #["x", "", "sc"] #["y"]
           #[pbAttrString "mode" "linear", pbAttrString "coordinate_transformation_mode" "pytorch_half_pixel"]]
-    let lowLinPy ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbLinPy)) { target := .h17, noFuse := true }
+    let lowLinPy ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbLinPy)) { target := .h17, noFuse := true }
     let [yLinPy] ← evalLoweredSingle lowLinPy #[x22] | throw "expected 1 output"
     assertWordsEq "Resize linear 2x2 pytorch_half_pixel" (tensorValWords yLinPy) wantLin
     -- 15d4. Upsample opset 9 mode="linear" (asymmetric 2x2)
@@ -912,7 +913,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 4, 4]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "Upsample" "up9_lin" #["x", "sc"] #["y"] #[pbAttrString "mode" "linear"]]
-    let lowUpLin ← lowerOnnx (← parseOnnx (pbWrapModel 9 gbUpLin)) { target := .h17, noFuse := true }
+    let lowUpLin ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 9 gbUpLin)) { target := .h17, noFuse := true }
     let [yUpLin] ← evalLoweredSingle lowUpLin #[x22] | throw "expected 1 output"
     assertWordsEq "Upsample opset 9 linear 2x2" (tensorValWords yUpLin) wantLinAsym
     -- 15e. 1x1 elision
@@ -920,7 +921,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]]
       #[pbF32Tensor "sc" #[4] #[1.0, 1.0, 1.0, 1.0]]
       #[pbNode "Resize" "rsz_el" #["x", "", "sc"] #["t"], pbNode "Relu" "r0" #["t"] #["y"]]
-    let lowEl ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbEl)) { target := .h17, noFuse := true }
+    let lowEl ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbEl)) { target := .h17, noFuse := true }
     if lowEl.coreGraph.nodes.size != 1 then
       throw s!"expected 1x1 Resize to elide, got {lowEl.coreGraph.nodes.size} nodes"
     let coNs ← compileOnnx mNs { target := .h17, noFuse := true }
@@ -935,7 +936,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
     let gbD2sT := pbGraph "w5_d2s_tiled"
       #[pbVI "x" #[1, 4, 2, 80]] #[pbVI "y" #[1, 1, 4, 160]] #[]
       #[pbNode "DepthToSpace" "d2s_t" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]]
-    let mD2sT ← parseOnnx (pbWrapModel 17 gbD2sT)
+    let mD2sT ← parseVerifiedOnnx (pbWrapModel 17 gbD2sT)
     let lowD2sT ← lowerOnnx mD2sT { target := .h17, noFuse := true }
     let xD2sW : Array UInt16 := Array.ofFn (n := 4 * 2 * 80) fun i => floatToF16 (Float.ofNat (i.val % 17 + 1))
     let [yD2sT] ← evalLoweredSingle lowD2sT #[mkF16TensorVal [1, 4, 2, 80] xD2sW] | throw "expected 1 output"
@@ -951,7 +952,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 130, 2]] #[pbVI "y" #[1, 1, 260, 2]]
       #[pbI64Tensor "sz" #[4] #[1, 1, 260, 2]]
       #[pbNode "Resize" "rsz_t" #["x", "", "", "sz"] #["y"] #[pbAttrString "mode" "nearest"]]
-    let mRszT ← parseOnnx (pbWrapModel 17 gbRszT)
+    let mRszT ← parseVerifiedOnnx (pbWrapModel 17 gbRszT)
     let lowRszT ← lowerOnnx mRszT { target := .h17, noFuse := true }
     let xRszW : Array UInt16 := Array.ofFn (n := 130 * 2) fun i => floatToF16 (Float.ofNat (i.val % 19 + 1))
     let [yRszT] ← evalLoweredSingle lowRszT #[mkF16TensorVal [1, 1, 130, 2] xRszW] | throw "expected 1 output"
@@ -1042,7 +1043,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Transpose" "tr0" #["r0"] #["t0"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
         pbNode "Pad" "pad0" #["t0", "pads", "cv"] #["y"] #[pbAttrString "mode" "constant"]
       ]
-    let m1 ← parseOnnx (pbWrapModel 17 gb1)
+    let m1 ← parseVerifiedOnnx (pbWrapModel 17 gb1)
     let low1 ← lowerOnnx m1 { target := .h16, noFuse := true }
     let [y1] ← evalLoweredSingle low1 #[mkF16TensorVal [1, 2, 1, 2] (f16Seq 4)] | throw "expected 1 output"
     let want1 := #[
@@ -1062,7 +1063,7 @@ public def runVerifiedOpWave5Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "DepthToSpace" "d2s0" #["x"] #["mid"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"],
         pbNode "Resize" "rsz0" #["mid", "", "sc"] #["y"] #[pbAttrString "mode" "nearest"]
       ]
-    let m2 ← parseOnnx (pbWrapModel 17 gb2)
+    let m2 ← parseVerifiedOnnx (pbWrapModel 17 gb2)
     let low2 ← lowerOnnx m2 { target := .h16, noFuse := true }
     let [y2] ← evalLoweredSingle low2 #[mkF16TensorVal [1, 4, 1, 2] (f16Seq 8)] | throw "expected 1 output"
     if y2.shape != [1, 1, 4, 8] then throw s!"unexpected h16 D2S+Resize shape {y2.shape}"

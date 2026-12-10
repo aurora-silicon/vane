@@ -38,9 +38,9 @@
       };
 
       # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb`, `evidence`,
-      # `pins` and `legacy-ratchet` against the repository root, so go-tests needs
-      # the Lean sources, every file under Vane/Spec/ (pinned whether Lean or not),
-      # the spec pin table, and the legacy ONNX op ratchet list alongside Go.
+      # `pins`, `onnx-seal`, and `cli-gate` against the repository root, so go-tests
+      # needs the Lean sources, every file under Vane/Spec/ (pinned whether Lean or
+      # not), and the spec pin table alongside Go.
       goTestSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
@@ -48,15 +48,13 @@
           (fs.fileFilter (f: f.hasExt "lean") ./.)
           ./Vane/Spec
           ./spec-pins.sha256
-          ./Vane/Frontend/legacy-onnx-ops.txt
         ];
       };
 
       # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
-      # under Vane/; evidence and pins read Vane/Spec/, the pinned IR semantic
-      # vocabulary files under Vane/IR/, and the spec pin table; legacy-ratchet
-      # checks Vane/Frontend/legacy-onnx-ops.txt against Vane/Frontend/ and
-      # Vane/Proofs/VerifiedOp.lean.
+      # under Vane/; evidence and pins read Vane/Spec/, the pinned semantic
+      # vocabulary & ONNX sealing files, and the spec pin table; onnx-seal enforces
+      # the global `import all` gate and the raw ONNX boundary lock (0 legacy ops).
       tcbSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
@@ -218,13 +216,14 @@
 
           # The verifier's import closure must stay inside the TCB allowlist, recorded
           # device evidence must match the current core machine model, every file
-          # under Vane/Spec/ (the evidence ledger included) must match its pinned SHA-256,
-          # and the legacy ONNX operator dispatch set must stay within the ratchet list.
+          # under Vane/Spec/ (the evidence ledger included) plus pinned semantic/ONNX
+          # sealing files must match spec-pins.sha256, and onnx-seal enforces the
+          # global `import all` gate and raw ONNX boundary lock (0 legacy ops).
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
             ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
             ${leanGuard}/bin/lean-guard evidence ${tcbSrc}
             ${leanGuard}/bin/lean-guard pins ${tcbSrc}
-            ${leanGuard}/bin/lean-guard legacy-ratchet ${tcbSrc}
+            ${leanGuard}/bin/lean-guard onnx-seal ${tcbSrc}
             ${leanGuard}/bin/lean-guard cli-gate ${tcbSrc}
             touch $out
           '';

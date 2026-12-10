@@ -1,10 +1,17 @@
 module
 
-public import Vane.Frontend.Lower
+public import Vane.Spec.FrozenVerifiedOpAll
 import all Vane.View
 import all Vane.Frontend.SafeTensors
+import all Vane.Frontend.Onnx
+import all Vane.Frontend.VerifiedOnnxModel
 import all Vane.Frontend.Lower
-public import Vane.IR.Passes.Decompose
+import Vane.Proofs.VerifiedOp
+import Vane.Proofs.VerifiedOpWave2
+import Vane.Proofs.VerifiedOpWave3
+import Vane.Proofs.VerifiedOpWave4
+import Vane.Proofs.VerifiedOpWave5
+import Vane.Proofs.VerifiedOpWave6
 
 public section
 
@@ -13,7 +20,17 @@ namespace Vane.Proofs
 open Vane.Binary
 open Vane.Tiling
 open Vane.View
+open Vane.Spec
 open Vane.Frontend.SafeTensors
+open Vane.Frontend.Onnx
+open Vane.Frontend.OnnxSem
+open Vane.Frontend.VerifiedOp
+open Vane.Frontend.VerifiedOpWave2
+open Vane.Frontend.VerifiedOpWave3
+open Vane.Frontend.VerifiedOpWave4
+open Vane.Frontend.VerifiedOpWave5
+open Vane.Frontend.VerifiedOpWave6
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 -- ============================================================================
@@ -294,5 +311,412 @@ theorem layerNorm_paramShape_axis3_exact (w : Nat) :
       List.extract_eq_take_drop, List.drop_zero, List.take_succ_cons, List.take_zero,
       List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl | rfl <;> rfl
+
+-- ============================================================================
+-- 22. Type-Sealed 0-Legacy ONNX Frontend (`FrozenVerifiedOpAll`)
+-- ============================================================================
+
+private theorem mem_allVerifiedOnnxOps_iff (s : String) :
+    s ∈ allVerifiedOnnxOps.toList ↔
+      s ∈ verifiedOnnxOps.toList ∨
+      s ∈ verifiedOnnxOpsWave2.toList ∨
+      s ∈ verifiedOnnxOpsWave3.toList ∨
+      s ∈ verifiedOnnxOpsWave4.toList ∨
+      s ∈ verifiedOnnxOpsWave5.toList ∨
+      s ∈ verifiedOnnxOpsWave6.toList := by
+  simp only [allVerifiedOnnxOps, Array.toList_append, List.mem_append, or_assoc]
+
+private theorem verifiedOnnxOpsWave6_disjoint_wave5 :
+    ∀ opType ∈ verifiedOnnxOpsWave6.toList, opType ∉ verifiedOnnxOpsWave5.toList := by
+  decide
+
+private theorem nodup_append_of_disjoint {α : Type} {l₁ l₂ : List α}
+    (h1 : l₁.Nodup) (h2 : l₂.Nodup) (hd : ∀ x ∈ l₂, x ∉ l₁) : (l₁ ++ l₂).Nodup :=
+  List.nodup_append.mpr ⟨h1, h2, fun _ ha b hb hab => hd b hb (hab ▸ ha)⟩
+
+/-- 1. The combined Wave 1–6 registry contains exactly 89 verified ONNX operators. -/
+theorem allVerifiedOnnxOps_count : S_allVerifiedOnnxOps_count := rfl
+
+/-- 2. The combined Wave 1–6 registry has zero duplicates across or within waves. -/
+theorem allVerifiedOnnxOps_nodup : S_allVerifiedOnnxOps_nodup := by
+  simp only [S_allVerifiedOnnxOps_nodup, allVerifiedOnnxOps, Array.toList_append]
+  have h12 : (verifiedOnnxOps.toList ++ verifiedOnnxOpsWave2.toList).Nodup :=
+    nodup_append_of_disjoint verifiedOnnxOps_nodup verifiedOnnxOpsWave2_nodup
+      verifiedOnnxOpsWave2_disjoint_wave1
+  have h123 : ((verifiedOnnxOps.toList ++ verifiedOnnxOpsWave2.toList) ++ verifiedOnnxOpsWave3.toList).Nodup :=
+    nodup_append_of_disjoint h12 verifiedOnnxOpsWave3_nodup fun x hx hm => by
+      have ⟨h1, h2⟩ := verifiedOnnxOpsWave3_disjoint x hx
+      rcases List.mem_append.mp hm with m1 | m2
+      · exact h1 m1
+      · exact h2 m2
+  have h1234 : (((verifiedOnnxOps.toList ++ verifiedOnnxOpsWave2.toList) ++ verifiedOnnxOpsWave3.toList) ++
+      verifiedOnnxOpsWave4.toList).Nodup :=
+    nodup_append_of_disjoint h123 verifiedOnnxOpsWave4_nodup fun x hx hm => by
+      have ⟨h1, h2, h3⟩ := verifiedOnnxOpsWave4_disjoint x hx
+      rcases List.mem_append.mp hm with m12 | m3
+      · rcases List.mem_append.mp m12 with m1 | m2
+        · exact h1 m1
+        · exact h2 m2
+      · exact h3 m3
+  have h12345 : ((((verifiedOnnxOps.toList ++ verifiedOnnxOpsWave2.toList) ++ verifiedOnnxOpsWave3.toList) ++
+      verifiedOnnxOpsWave4.toList) ++ verifiedOnnxOpsWave5.toList).Nodup :=
+    nodup_append_of_disjoint h1234 verifiedOnnxOpsWave5_nodup fun x hx hm => by
+      have ⟨h1, h2, h3, h4⟩ := verifiedOnnxOpsWave5_disjoint x hx
+      rcases List.mem_append.mp hm with m123 | m4
+      · rcases List.mem_append.mp m123 with m12 | m3
+        · rcases List.mem_append.mp m12 with m1 | m2
+          · exact h1 m1
+          · exact h2 m2
+        · exact h3 m3
+      · exact h4 m4
+  exact nodup_append_of_disjoint h12345 verifiedOnnxOpsWave6_nodup fun x hx hm => by
+    have ⟨h1, h2, h3, h4⟩ := verifiedOnnxOpsWave6_disjoint x hx
+    have h5 := verifiedOnnxOpsWave6_disjoint_wave5 x hx
+    rcases List.mem_append.mp hm with m1234 | m5
+    · rcases List.mem_append.mp m1234 with m123 | m4
+      · rcases List.mem_append.mp m123 with m12 | m3
+        · rcases List.mem_append.mp m12 with m1 | m2
+          · exact h1 m1
+          · exact h2 m2
+        · exact h3 m3
+      · exact h4 m4
+    · exact h5 m5
+
+private theorem verifiedOpAnyWaveProof_of_mem (s : String) (h : s ∈ allVerifiedOnnxOps.toList) :
+    VerifiedOpAnyWaveProof s := by
+  rcases (mem_allVerifiedOnnxOps_iff s).mp h with h1 | h2 | h3 | h4 | h5 | h6
+  · exact .wave1 (verifiedOnnxOps_all_sound s h1)
+  · exact .wave2 (verifiedOnnxOpsWave2_complete.2 s h2).2
+  · exact .wave3 (verifiedOnnxOpsWave3_complete.2 s h3).2
+  · exact .wave4 (verifiedOnnxOpsWave4_complete.2 s h4).2
+  · exact .wave5 (verifiedOnnxOpsWave5_complete.2 s h5).2.2
+  · exact .wave6 (verifiedOnnxOpsWave6_complete.2 s h6).2
+
+private theorem verifiedOnnxOp_opTypeName_mem (op : VerifiedOnnxOp) :
+    op.opTypeName ∈ allVerifiedOnnxOps.toList := by
+  cases op with
+  | wave1Unary k => cases k <;> decide
+  | swish => decide
+  | wave1Binary k => cases k <;> decide
+  | paramUnary k => cases k <;> decide
+  | compositeUnary k => cases k <;> decide
+  | highUnary k => cases k <;> decide
+  | passthrough k => cases k <;> decide
+  | compare k => cases k <;> decide
+  | logic k => cases k <;> decide
+  | whereOp => decide
+  | prelu => decide
+  | cast => decide
+  | reduce k => cases k <;> decide
+  | softmax => decide
+  | logSoftmax => decide
+  | argExtremum k => cases k <;> decide
+  | constant => decide
+  | viewCore k => cases k <;> decide
+  | partition k => cases k <;> decide
+  | repPad k => cases k <;> decide
+  | spatialLayout k => cases k <;> decide
+  | conv k => cases k <;> decide
+  | pool k => cases k <;> decide
+  | linear k => cases k <;> decide
+  | norm k => cases k <;> decide
+  | gather => decide
+  | dequantizeLinear => decide
+
+/-- 5. Every constructor inhabitant of `VerifiedOnnxOp` carries a Wave 1–6 soundness proof. -/
+theorem verifiedOnnxOp_all_sound : S_verifiedOnnxOp_all_sound :=
+  fun op => verifiedOpAnyWaveProof_of_mem op.opTypeName (verifiedOnnxOp_opTypeName_mem op)
+
+private theorem parseOnnxUnaryOp_name {s : String} {u : OnnxScalarUnaryOp}
+    (hne : s ≠ "Swish") (h : parseOnnxUnaryOp? s = some u) :
+    (VerifiedOnnxOp.wave1Unary u).opTypeName = s := by
+  unfold parseOnnxUnaryOp? at h
+  split at h <;> cases h
+  all_goals first | rfl | exact absurd rfl hne
+
+private theorem parseOnnxBinaryOp_name {s : String} {b : OnnxScalarBinaryOp}
+    (h : parseOnnxBinaryOp? s = some b) : (VerifiedOnnxOp.wave1Binary b).opTypeName = s := by
+  unfold parseOnnxBinaryOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseParamUnaryCoreOp_name {s : String} {p : ParamUnaryCoreKind}
+    (h : parseParamUnaryCoreOp? s = some p) : (VerifiedOnnxOp.paramUnary p).opTypeName = s := by
+  unfold parseParamUnaryCoreOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseCompositeUnaryCoreOp_name {s : String} {c : CompositeUnaryCoreKind}
+    (h : parseCompositeUnaryCoreOp? s = some c) : (VerifiedOnnxOp.compositeUnary c).opTypeName = s := by
+  unfold parseCompositeUnaryCoreOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseHighUnaryOp_name {s : String} {k : HighUnaryOpKind}
+    (h : parseHighUnaryOp? s = some k) : (VerifiedOnnxOp.highUnary k).opTypeName = s := by
+  unfold parseHighUnaryOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parsePassthroughOp_name {s : String} {pt : PassthroughOpKind}
+    (h : parsePassthroughOp? s = some pt) : (VerifiedOnnxOp.passthrough pt).opTypeName = s := by
+  unfold parsePassthroughOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseCompareOp_name {s : String} {cmp : CompareOpKind}
+    (h : parseCompareOp? s = some cmp) : (VerifiedOnnxOp.compare cmp).opTypeName = s := by
+  unfold parseCompareOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseLogicOp_name {s : String} {lg : LogicOpKind}
+    (h : parseLogicOp? s = some lg) : (VerifiedOnnxOp.logic lg).opTypeName = s := by
+  unfold parseLogicOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseReduceOp_name {s : String} {r : Vane.Pool.ReduceOp} {k : VerifiedReduceOpKind}
+    (hr : parseReduceOp? s = some r)
+    (hm : (match r with
+      | .l1 => some (VerifiedOnnxOp.reduce .l1)
+      | .l2 => some (.reduce .l2)
+      | .max => some (.reduce .max)
+      | .mean => some (.reduce .mean)
+      | .min => some (.reduce .min)
+      | .sum => some (.reduce .sum)
+      | .sumSquare => some (.reduce .sumSquare)
+      | _ => none) = some (.reduce k)) :
+    (VerifiedOnnxOp.reduce k).opTypeName = s := by
+  unfold parseReduceOp? at hr
+  split at hr <;> cases hr <;> cases hm <;> rfl
+
+private theorem parseArgExtremumOp_name {s : String} {ae : ArgExtremumKind}
+    (h : parseArgExtremumOp? s = some ae) : (VerifiedOnnxOp.argExtremum ae).opTypeName = s := by
+  unfold parseArgExtremumOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseViewCoreOp_name {s : String} {vc : ViewCoreOpKind}
+    (h : parseViewCoreOp? s = some vc) : (VerifiedOnnxOp.viewCore vc).opTypeName = s := by
+  unfold parseViewCoreOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parsePartitionOp_name {s : String} {pt : PartitionOpKind}
+    (h : parsePartitionOp? s = some pt) : (VerifiedOnnxOp.partition pt).opTypeName = s := by
+  unfold parsePartitionOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseRepPadOp_name {s : String} {rp : RepPadOpKind}
+    (h : parseRepPadOp? s = some rp) : (VerifiedOnnxOp.repPad rp).opTypeName = s := by
+  unfold parseRepPadOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseSpatialLayoutOp_name {s : String} {sl : SpatialLayoutOpKind}
+    (h : parseSpatialLayoutOp? s = some sl) : (VerifiedOnnxOp.spatialLayout sl).opTypeName = s := by
+  unfold parseSpatialLayoutOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseConvOp_name {s : String} {cv : ConvOpKind}
+    (h : parseConvOp? s = some cv) : (VerifiedOnnxOp.conv cv).opTypeName = s := by
+  unfold parseConvOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parsePoolOp_name {s : String} {pl : PoolOpKind}
+    (h : parsePoolOp? s = some pl) : (VerifiedOnnxOp.pool pl).opTypeName = s := by
+  unfold parsePoolOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseLinearOp_name {s : String} {ln : LinearOpKind}
+    (h : parseLinearOp? s = some ln) : (VerifiedOnnxOp.linear ln).opTypeName = s := by
+  unfold parseLinearOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseNormOp_name {s : String} {nm : NormOpKind}
+    (h : parseNormOp? s = some nm) : (VerifiedOnnxOp.norm nm).opTypeName = s := by
+  unfold parseNormOp? at h; split at h <;> cases h <;> rfl
+
+private theorem parseVerifiedOnnxOp_eq_some_name (s : String) (op : VerifiedOnnxOp)
+    (h : parseVerifiedOnnxOp? s = some op) : op.opTypeName = s := by
+  unfold parseVerifiedOnnxOp? at h
+  by_cases hSw : s = "Swish"
+  · subst hSw; simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at h; subst h; rfl
+  rw [show (s == "Swish") = false from beq_false_of_ne hSw, ite_eq_right Bool.false_ne_true] at h
+  cases hu : parseOnnxUnaryOp? s with
+  | some u => rw [hu] at h; cases h; exact parseOnnxUnaryOp_name hSw hu
+  | none =>
+    rw [hu] at h; dsimp only at h
+    cases hb : parseOnnxBinaryOp? s with
+    | some b => rw [hb] at h; cases h; exact parseOnnxBinaryOp_name hb
+    | none =>
+      rw [hb] at h; dsimp only at h
+      cases hp : parseParamUnaryCoreOp? s with
+      | some p => rw [hp] at h; cases h; exact parseParamUnaryCoreOp_name hp
+      | none =>
+        rw [hp] at h; dsimp only at h
+        cases hc : parseCompositeUnaryCoreOp? s with
+        | some c => rw [hc] at h; cases h; exact parseCompositeUnaryCoreOp_name hc
+        | none =>
+          rw [hc] at h; dsimp only at h
+          cases hh : parseHighUnaryOp? s with
+          | some k => rw [hh] at h; cases h; exact parseHighUnaryOp_name hh
+          | none =>
+            rw [hh] at h; dsimp only at h
+            cases hpt : parsePassthroughOp? s with
+            | some pt => rw [hpt] at h; cases h; exact parsePassthroughOp_name hpt
+            | none =>
+              rw [hpt] at h; dsimp only at h
+              cases hcmp : parseCompareOp? s with
+              | some cmp => rw [hcmp] at h; cases h; exact parseCompareOp_name hcmp
+              | none =>
+                rw [hcmp] at h; dsimp only at h
+                cases hlg : parseLogicOp? s with
+                | some lg => rw [hlg] at h; cases h; exact parseLogicOp_name hlg
+                | none =>
+                  rw [hlg] at h; dsimp only at h
+                  cases hwh : isVerifiedWhereOp s with
+                  | true =>
+                    rw [hwh, ite_eq_left rfl] at h; cases h
+                    unfold isVerifiedWhereOp at hwh; exact (beq_iff_eq.mp hwh).symm
+                  | false =>
+                    rw [hwh, ite_eq_right Bool.false_ne_true] at h
+                    cases hpr : isVerifiedPReluOp s with
+                    | true =>
+                      rw [hpr, ite_eq_left rfl] at h; cases h
+                      unfold isVerifiedPReluOp at hpr; exact (beq_iff_eq.mp hpr).symm
+                    | false =>
+                      rw [hpr, ite_eq_right Bool.false_ne_true] at h
+                      cases hca : isVerifiedCastOp s with
+                      | true =>
+                        rw [hca, ite_eq_left rfl] at h; cases h
+                        unfold isVerifiedCastOp at hca; exact (beq_iff_eq.mp hca).symm
+                      | false =>
+                        rw [hca, ite_eq_right Bool.false_ne_true] at h
+                        cases hr : parseReduceOp? s with
+                        | some r =>
+                          rw [hr] at h; dsimp only at h
+                          cases r <;> cases h <;> exact parseReduceOp_name hr rfl
+                        | none =>
+                          rw [hr] at h; dsimp only at h
+                          cases hsm : isVerifiedSoftmaxOp s with
+                          | true =>
+                            rw [hsm, ite_eq_left rfl] at h; cases h
+                            unfold isVerifiedSoftmaxOp at hsm; exact (beq_iff_eq.mp hsm).symm
+                          | false =>
+                            rw [hsm, ite_eq_right Bool.false_ne_true] at h
+                            cases hls : isVerifiedLogSoftmaxOp s with
+                            | true =>
+                              rw [hls, ite_eq_left rfl] at h; cases h
+                              unfold isVerifiedLogSoftmaxOp at hls; exact (beq_iff_eq.mp hls).symm
+                            | false =>
+                              rw [hls, ite_eq_right Bool.false_ne_true] at h
+                              cases hae : parseArgExtremumOp? s with
+                              | some ae => rw [hae] at h; cases h; exact parseArgExtremumOp_name hae
+                              | none =>
+                                rw [hae] at h; dsimp only at h
+                                cases hco : isVerifiedConstantOp s with
+                                | true =>
+                                  rw [hco, ite_eq_left rfl] at h; cases h
+                                  unfold isVerifiedConstantOp at hco; exact (beq_iff_eq.mp hco).symm
+                                | false =>
+                                  rw [hco, ite_eq_right Bool.false_ne_true] at h
+                                  cases hvc : parseViewCoreOp? s with
+                                  | some vc => rw [hvc] at h; cases h; exact parseViewCoreOp_name hvc
+                                  | none =>
+                                    rw [hvc] at h; dsimp only at h
+                                    cases hpa : parsePartitionOp? s with
+                                    | some pa => rw [hpa] at h; cases h; exact parsePartitionOp_name hpa
+                                    | none =>
+                                      rw [hpa] at h; dsimp only at h
+                                      cases hrp : parseRepPadOp? s with
+                                      | some rp => rw [hrp] at h; cases h; exact parseRepPadOp_name hrp
+                                      | none =>
+                                        rw [hrp] at h; dsimp only at h
+                                        cases hsl : parseSpatialLayoutOp? s with
+                                        | some sl => rw [hsl] at h; cases h; exact parseSpatialLayoutOp_name hsl
+                                        | none =>
+                                          rw [hsl] at h; dsimp only at h
+                                          cases hcv : parseConvOp? s with
+                                          | some cv => rw [hcv] at h; cases h; exact parseConvOp_name hcv
+                                          | none =>
+                                            rw [hcv] at h; dsimp only at h
+                                            cases hpl : parsePoolOp? s with
+                                            | some pl => rw [hpl] at h; cases h; exact parsePoolOp_name hpl
+                                            | none =>
+                                              rw [hpl] at h; dsimp only at h
+                                              cases hln : parseLinearOp? s with
+                                              | some ln => rw [hln] at h; cases h; exact parseLinearOp_name hln
+                                              | none =>
+                                                rw [hln] at h; dsimp only at h
+                                                cases hnm : parseNormOp? s with
+                                                | some nm => rw [hnm] at h; cases h; exact parseNormOp_name hnm
+                                                | none =>
+                                                  rw [hnm] at h; dsimp only at h
+                                                  cases hga : isVerifiedGatherOp s with
+                                                  | true =>
+                                                    rw [hga, ite_eq_left rfl] at h; cases h
+                                                    unfold isVerifiedGatherOp at hga; exact (beq_iff_eq.mp hga).symm
+                                                  | false =>
+                                                    rw [hga, ite_eq_right Bool.false_ne_true] at h
+                                                    cases hdq : isVerifiedDequantizeLinearOp s with
+                                                    | true =>
+                                                      rw [hdq, ite_eq_left rfl] at h; cases h
+                                                      unfold isVerifiedDequantizeLinearOp at hdq; exact (beq_iff_eq.mp hdq).symm
+                                                    | false =>
+                                                      rw [hdq, ite_eq_right Bool.false_ne_true] at h; cases h
+
+private theorem parseVerifiedOnnxOp_wave1_isSome :
+    ∀ s ∈ verifiedOnnxOps.toList, (parseVerifiedOnnxOp? s).isSome = true := by decide
+
+private theorem parseVerifiedOnnxOp_wave2_isSome :
+    ∀ s ∈ verifiedOnnxOpsWave2.toList, (parseVerifiedOnnxOp? s).isSome = true := by decide
+
+private theorem parseVerifiedOnnxOp_wave3_isSome :
+    ∀ s ∈ verifiedOnnxOpsWave3.toList, (parseVerifiedOnnxOp? s).isSome = true := by decide
+
+private theorem parseVerifiedOnnxOp_wave4_isSome :
+    ∀ s ∈ verifiedOnnxOpsWave4.toList, (parseVerifiedOnnxOp? s).isSome = true := by decide
+
+private theorem parseVerifiedOnnxOp_wave5_isSome :
+    ∀ s ∈ verifiedOnnxOpsWave5.toList, (parseVerifiedOnnxOp? s).isSome = true := by decide
+
+private theorem parseVerifiedOnnxOp_wave6_isSome :
+    ∀ s ∈ verifiedOnnxOpsWave6.toList, (parseVerifiedOnnxOp? s).isSome = true := by decide
+
+/-- 3. `parseVerifiedOnnxOp?` accepts a string iff it belongs to the 89-op verified registry. -/
+theorem parseVerifiedOnnxOp_complete : S_parseVerifiedOnnxOp_complete := by
+  intro s
+  constructor
+  · intro h
+    cases hp : parseVerifiedOnnxOp? s with
+    | none => rw [hp] at h; cases h
+    | some op =>
+      have hEq := parseVerifiedOnnxOp_eq_some_name s op hp
+      exact hEq ▸ verifiedOnnxOp_opTypeName_mem op
+  · intro hs
+    rcases (mem_allVerifiedOnnxOps_iff s).mp hs with h1 | h2 | h3 | h4 | h5 | h6
+    · exact parseVerifiedOnnxOp_wave1_isSome s h1
+    · exact parseVerifiedOnnxOp_wave2_isSome s h2
+    · exact parseVerifiedOnnxOp_wave3_isSome s h3
+    · exact parseVerifiedOnnxOp_wave4_isSome s h4
+    · exact parseVerifiedOnnxOp_wave5_isSome s h5
+    · exact parseVerifiedOnnxOp_wave6_isSome s h6
+
+/-- 4. Every accepted string parses to a `VerifiedOnnxOp` whose `opTypeName` equals `s`
+       and carries a kernel-checked Wave 1–6 soundness proof. -/
+theorem parseVerifiedOnnxOp_sound : S_parseVerifiedOnnxOp_sound := by
+  intro s op h
+  have hEq := parseVerifiedOnnxOp_eq_some_name s op h
+  exact ⟨hEq, hEq ▸ verifiedOnnxOp_all_sound op⟩
+
+/-- 6. Lean-kernel type-sealing lock pinning `decodeOnnxToHighGraph`, `lowerOnnx`, and
+       `compileOnnx` to `VerifiedOnnxModel`. -/
+theorem lowerOnnx_type_sealed : S_lowerOnnx_type_sealed :=
+  ⟨⟨_, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl⟩,
+   fun _ nd _ => verifiedOnnxOp_all_sound nd.op,
+   fun _ _ _ nd _ => verifiedOnnxOp_all_sound nd.op,
+   fun _ _ _ nd _ => verifiedOnnxOp_all_sound nd.op⟩
+
+-- Bridge lemmas showing `VerifiedOnnxModel` / `VerifiedOnnxNode` helpers agree bit-for-bit
+-- with the unsealed `OnnxModel` / `OnnxNode` helpers in `Vane/Frontend/Onnx.lean`.
+
+theorem verifiedOnnxModel_defaultOpsetVersion_eq (m : OnnxModel) (vm : VerifiedOnnxModel)
+    (h : vm.opsetImports = m.opsetImports) :
+    vm.defaultOpsetVersion = m.defaultOpsetVersion := by
+  unfold VerifiedOnnxModel.defaultOpsetVersion OnnxModel.defaultOpsetVersion
+  rw [h]
+  rfl
+
+theorem verifiedOnnxNode_attrHelpers_eq (nd : OnnxNode) (vnd : VerifiedOnnxNode)
+    (h : vnd.attributes = nd.attributes) (name : String) (dInt : Int) (dStr : String) :
+    vnd.attr? name = nd.attr? name ∧
+    vnd.attrInt name dInt = nd.attrInt name dInt ∧
+    vnd.attrInts? name = nd.attrInts? name ∧
+    vnd.attrFloats? name = nd.attrFloats? name ∧
+    vnd.attrStringChecked name dStr = nd.attrStringChecked name dStr := by
+  unfold VerifiedOnnxNode.attrInt OnnxNode.attrInt
+    VerifiedOnnxNode.attrInts? OnnxNode.attrInts?
+    VerifiedOnnxNode.attrFloats? OnnxNode.attrFloats?
+    VerifiedOnnxNode.attrStringChecked OnnxNode.attrStringChecked
+  unfold VerifiedOnnxNode.attr? OnnxNode.attr?
+  rw [h]
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 end Vane.Proofs

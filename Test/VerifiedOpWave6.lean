@@ -13,6 +13,7 @@ open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
 open Vane.Frontend.VerifiedOpWave4
 open Vane.Frontend.VerifiedOpWave6
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 
@@ -100,7 +101,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "w" #[2, 2, 1, 1] #[1.0, 0.0, 1.0, 1.0],
         pbF32Tensor "b" #[2] #[0.5, -1.0]]
       #[pbNode "Conv" "c0" #["x", "w", "b"] #["y"] #[pbAttrInts "kernel_shape" #[1, 1]]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 2, 1, 2] #[floatToF16 1.0, floatToF16 2.0, floatToF16 3.0, floatToF16 4.0]
     let env : Env UInt16 := fun v => if v == 0 then some xVal else none
@@ -115,7 +116,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 1, 2]] #[pbVI "y" #[1, 2, 1, 2]]
       #[pbF32Tensor "w" #[2, 2, 1, 1] #[2.0, -1.0, 0.0, 0.5]]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    let mNb ← parseOnnx (pbWrapModel 17 gbNb)
+    let mNb ← parseVerifiedOnnx (pbWrapModel 17 gbNb)
     let lowNb ← lowerOnnx mNb { target := .h17, noFuse := true }
     let some [yNb] := evalCoreFp16Outputs lowNb.coreGraph env
       | throw "evalCoreFp16Outputs failed for Conv 1x1 no-bias"
@@ -131,7 +132,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         #[pbF32Tensor "w" #[2, 2, 3, 3] (mkDetF32 36 0.1)]
         #[pbNode "Conv" "c0" #["x", "w"] #["y"]
           #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrString "auto_pad" ap]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let low ← lowerOnnx m { target := .h17 }
       if low.coreGraph.outputs.size != 1 then throw s!"Conv {ap}: expected 1 output"
       let co ← compileOnnx m { target := .h17 }
@@ -141,7 +142,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[pbF32Tensor "w" #[4, 2, 1, 1] (Array.replicate 8 1.0)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInt "group" 2]]
-    let mGrp ← parseOnnx (pbWrapModel 17 gbGrp)
+    let mGrp ← parseVerifiedOnnx (pbWrapModel 17 gbGrp)
     let lowGrp ← lowerOnnx mGrp { target := .h17, noFuse := true }
     let xGrp := mkF16TensorVal [1, 4, 2, 2]
       #[floatToF16 1, floatToF16 1, floatToF16 1, floatToF16 1,
@@ -159,14 +160,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 4, 4]]
       #[pbF32Tensor "w" #[4, 1, 3, 3] (mkDetF32 36 0.1)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInt "group" 4, pbAttrInts "pads" #[1, 1, 1, 1]]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbDw)) { target := .h17 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbDw)) { target := .h17 })
     -- 4. Dilated 2x2 Conv (dilations=[2,2] -> eff 3x3) concrete payload check:
     --    X = [1, 1, 3, 3] = [1..9], W = [1, 1, 2, 2] = [1, 1, 1, 1] -> picks corners 1+3+7+9 = 20.0
     let gbDil := pbGraph "w6_conv_dil"
       #[pbVI "x" #[1, 1, 3, 3]] #[pbVI "y" #[1, 1, 1, 1]]
       #[pbF32Tensor "w" #[1, 1, 2, 2] #[1.0, 1.0, 1.0, 1.0]]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInts "dilations" #[2, 2]]]
-    let mDil ← parseOnnx (pbWrapModel 17 gbDil)
+    let mDil ← parseVerifiedOnnx (pbWrapModel 17 gbDil)
     let lowDil ← lowerOnnx mDil { target := .h17, noFuse := true }
     let xDil := mkF16TensorVal [1, 1, 3, 3] (Array.ofFn (n := 9) fun i => floatToF16 (Float.ofNat (i.val + 1)))
     let some [yDil] := evalCoreFp16Outputs lowDil.coreGraph (fun v => if v == 0 then some xDil else none)
@@ -178,7 +179,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 4]] #[pbVI "y" #[1, 2, 4]]
       #[pbF32Tensor "w" #[2, 2, 3] (mkDetF32 12 0.1)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInts "pads" #[1, 1]]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gb1d)) { target := .h17 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb1d)) { target := .h17 })
     pure ()
   ))
 
@@ -186,28 +187,28 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_conv_bad_g" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "w" #[2, 2, 1, 1] (Array.replicate 4 1.0)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInt "group" 0]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "invalid group")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg Conv: mismatched weight channels rejected" (do
     let gb := pbGraph "w6_conv_bad_ch" #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "w" #[2, 3, 1, 1] (Array.replicate 6 1.0)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "incompatible Conv channels")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg Conv: invalid dilations=[0,1] rejected" (do
     let gb := pbGraph "w6_conv_bad_dil" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 2, 4, 4]]
       #[pbF32Tensor "w" #[2, 2, 1, 1] (Array.replicate 4 1.0)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInts "dilations" #[0, 1]]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "dilations must be 2 positive")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg Conv: unknown auto_pad rejected" (do
     let gb := pbGraph "w6_conv_bad_ap" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 2, 4, 4]]
       #[pbF32Tensor "w" #[2, 2, 1, 1] (Array.replicate 4 1.0)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrString "auto_pad" "BOGUS"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "unsupported auto_pad")
 
   -- ==========================================================================
@@ -221,7 +222,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "w" #[1, 1, 2, 2] #[1.0, 2.0, 3.0, 4.0],
         pbF32Tensor "b" #[1] #[0.5]]
       #[pbNode "ConvTranspose" "ct0" #["x", "w", "b"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, allowViewOps := true, noFuse := true }
     let xVal := mkF16TensorVal [1, 1, 2, 2] #[floatToF16 1, floatToF16 2, floatToF16 3, floatToF16 4]
     let some [yCore] := evalCoreFp16Outputs low.coreGraph (fun v => if v == 0 then some xVal else none)
@@ -239,14 +240,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "w" #[2, 2, 3, 3] (mkDetF32 36 0.1)]
       #[pbNode "ConvTranspose" "ct0" #["x", "w"] #["y"]
         #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInts "output_padding" #[1, 1]]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbOp)) { target := .h17, allowViewOps := true })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbOp)) { target := .h17, allowViewOps := true })
     -- 3. output_shape=[4, 4] + group=2
     let gbOs := pbGraph "w6_ct_os_g2"
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 4, 4]]
       #[pbF32Tensor "w" #[4, 2, 3, 3] (mkDetF32 72 0.1)]
       #[pbNode "ConvTranspose" "ct0" #["x", "w"] #["y"]
         #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_shape" #[4, 4], pbAttrInt "group" 2]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbOs)) { target := .h17, allowViewOps := true })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbOs)) { target := .h17, allowViewOps := true })
     pure ()
   ))
 
@@ -255,7 +256,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "w" #[2, 2, 2, 2] (Array.replicate 16 1.0)]
       #[pbNode "ConvTranspose" "ct0" #["x", "w"] #["y"]
         #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_padding" #[2, 0]]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
   ) "invalid output_padding")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg ConvTranspose: incompatible output_shape rejected" (do
@@ -263,14 +264,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "w" #[2, 2, 2, 2] (Array.replicate 16 1.0)]
       #[pbNode "ConvTranspose" "ct0" #["x", "w"] #["y"]
         #[pbAttrInts "strides" #[2, 2], pbAttrInts "output_shape" #[10, 10]]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
   ) "incompatible with input")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg ConvTranspose: stride > 1 without allowViewOps rejected" (do
     let gb := pbGraph "w6_ct_no_view" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 4, 4]]
       #[pbF32Tensor "w" #[2, 2, 2, 2] (Array.replicate 16 1.0)]
       #[pbNode "ConvTranspose" "ct0" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
   ) "allow-view-ops=true")
 
   -- ==========================================================================
@@ -283,7 +284,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let env4 : Env UInt16 := fun v => if v == 0 then some x4 else none
     let gbMax := pbGraph "w6_maxpool" #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "MaxPool" "mp0" #["x"] #["y"] #[pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2]]]
-    let mMax ← parseOnnx (pbWrapModel 17 gbMax)
+    let mMax ← parseVerifiedOnnx (pbWrapModel 17 gbMax)
     let lowMax ← lowerOnnx mMax { target := .h17, noFuse := true }
     let some [yMax] := evalCoreFp16Outputs lowMax.coreGraph env4
       | throw "evalCoreFp16Outputs failed for MaxPool"
@@ -292,7 +293,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     -- AveragePool 2x2 s=2 with pads=[0,0,0,0] -> 2.5
     let gbAvg := pbGraph "w6_avgpool" #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 1, 1]] #[]
       #[pbNode "AveragePool" "ap0" #["x"] #["y"] #[pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2]]]
-    let mAvg ← parseOnnx (pbWrapModel 17 gbAvg)
+    let mAvg ← parseVerifiedOnnx (pbWrapModel 17 gbAvg)
     let lowAvg ← lowerOnnx mAvg { target := .h17, noFuse := true }
     let some [yAvg] := evalCoreFp16Outputs lowAvg.coreGraph env4
       | throw "evalCoreFp16Outputs failed for AveragePool"
@@ -308,21 +309,21 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbNode "AveragePool" "ap0" #["x"] #["y"]
         #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[1, 1],
           pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "count_include_pad" 0]]
-    let lowCip0 ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbCip0)) { target := .h17, noFuse := true }
+    let lowCip0 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbCip0)) { target := .h17, noFuse := true }
     let some [yCip0] := evalCoreFp16Outputs lowCip0.coreGraph envAll4 | throw "eval avg cip0 failed"
     assertCloseF16 "AveragePool count_include_pad=0" (tensorValWords yCip0) #[4.0, 4.0, 4.0, 4.0] 0.05
     let gbCip1 := pbGraph "w6_avg_cip1" #[pbVI "x" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]] #[]
       #[pbNode "AveragePool" "ap0" #["x"] #["y"]
         #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[1, 1],
           pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "count_include_pad" 1]]
-    let lowCip1 ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbCip1)) { target := .h17, noFuse := true }
+    let lowCip1 ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbCip1)) { target := .h17, noFuse := true }
     let some [yCip1] := evalCoreFp16Outputs lowCip1.coreGraph envAll4 | throw "eval avg cip1 failed"
     assertCloseF16 "AveragePool count_include_pad=1" (tensorValWords yCip1) #[1.777, 1.777, 1.777, 1.777] 0.05
     -- MaxPool with auto_pad=SAME_UPPER
     let gbSu := pbGraph "w6_max_su" #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "MaxPool" "mp0" #["x"] #["y"]
         #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrString "auto_pad" "SAME_UPPER"]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbSu)) { target := .h17 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbSu)) { target := .h17 })
     pure ()
   ))
 
@@ -330,13 +331,13 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_mp_ceil" #[pbVI "x" #[1, 1, 4, 4]] #[pbVI "y" #[1, 1, 2, 2]] #[]
       #[pbNode "MaxPool" "mp0" #["x"] #["y"]
         #[pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2], pbAttrInt "ceil_mode" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "ceil_mode != 0")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg AveragePool: invalid kernel_shape=[0,2] rejected" (do
     let gb := pbGraph "w6_ap_badk" #[pbVI "x" #[1, 1, 4, 4]] #[pbVI "y" #[1, 1, 2, 2]] #[]
       #[pbNode "AveragePool" "ap0" #["x"] #["y"] #[pbAttrInts "kernel_shape" #[0, 2]]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "kernel_shape attribute must be 2 positive")
 
   -- ==========================================================================
@@ -346,7 +347,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     tasks := tasks.push (fun () => checkOk s!"wave6 {opType}: concrete FP16 bit parity + HWX verify" (do
       let gb := pbGraph s!"w6_{opType}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 1, 1]] #[]
         #[pbNode opType "gp0" #["x"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let low ← lowerOnnx m { target := .h17, noFuse := true }
       let xVal := mkF16TensorVal [1, 2, 2, 2]
         #[floatToF16 1, floatToF16 2, floatToF16 3, floatToF16 4,
@@ -366,13 +367,13 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "wave6 neg GlobalAveragePool: 3D rank rejected" (do
     let gb := pbGraph "w6_gap_3d" #[pbVI "x" #[1, 2, 4]] #[pbVI "y" #[1, 2, 1]] #[]
       #[pbNode "GlobalAveragePool" "gp0" #["x"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "requires 4D")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg GlobalMaxPool: 2D rank rejected" (do
     let gb := pbGraph "w6_gmp_2d" #[pbVI "x" #[1, 4]] #[pbVI "y" #[1, 4]] #[]
       #[pbNode "GlobalMaxPool" "gp0" #["x"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "requires 4D")
 
   -- ==========================================================================
@@ -388,7 +389,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "c" #[2] #[10.0, 20.0]]
       #[pbNode "Gemm" "g0" #["x", "w", "c"] #["y"]
         #[pbAttrInt "transB" 1, pbAttrFloat "alpha" 2.0, pbAttrFloat "beta" 0.5]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 2] #[floatToF16 1.0, floatToF16 2.0]
     let env : Env UInt16 := fun v => if v == 0 then some xVal else none
@@ -404,7 +405,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "c" #[1] #[1.0]]
       #[pbNode "Gemm" "g0" #["x", "w", "c"] #["y"]
         #[pbAttrInt "transB" 0, pbAttrFloat "alpha" 1.0, pbAttrFloat "beta" 3.0]]
-    let m0 ← parseOnnx (pbWrapModel 17 gb0)
+    let m0 ← parseVerifiedOnnx (pbWrapModel 17 gb0)
     let low0 ← lowerOnnx m0 { target := .h17, noFuse := true }
     let some [y0] := evalCoreFp16Outputs low0.coreGraph env | throw "eval Gemm transB=0 failed"
     assertCloseF16 "Gemm transB=0 broadcast C" (tensorValWords y0) #[10.0, 13.0] 0.05
@@ -413,7 +414,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[2, 2] #[1.0, 2.0, 3.0, 4.0]]
       #[pbNode "Gemm" "g0" #["x", "w"] #["y"] #[pbAttrInt "transB" 0]]
-    let lowNb ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbNb)) { target := .h17, noFuse := true }
+    let lowNb ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbNb)) { target := .h17, noFuse := true }
     let some [yNb] := evalCoreFp16Outputs lowNb.coreGraph env | throw "eval Gemm no-C failed"
     assertCloseF16 "Gemm no-C" (tensorValWords yNb) #[7.0, 10.0] 0.05
     pure ()
@@ -423,14 +424,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_gemm_ta" #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[2, 2] #[1, 0, 0, 1]]
       #[pbNode "Gemm" "g0" #["x", "w"] #["y"] #[pbAttrInt "transA" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "transA=1 is not supported")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg Gemm: K mismatch rejected" (do
     let gb := pbGraph "w6_gemm_badk" #[pbVI "x" #[1, 3]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[2, 4] (Array.replicate 8 1.0)]
       #[pbNode "Gemm" "g0" #["x", "w"] #["y"] #[pbAttrInt "transB" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "incompatible with Cin=3")
 
   -- ==========================================================================
@@ -442,7 +443,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[2, 2] #[2.0, -1.0, 0.5, 3.0]]
       #[pbNode "MatMul" "m0" #["x", "w"] #["y"]]
-    let m2 ← parseOnnx (pbWrapModel 17 gb2)
+    let m2 ← parseVerifiedOnnx (pbWrapModel 17 gb2)
     let low2 ← lowerOnnx m2 { target := .h17, noFuse := true }
     let x2 := mkF16TensorVal [1, 2] #[floatToF16 2.0, floatToF16 4.0]
     let some [y2] := evalCoreFp16Outputs low2.coreGraph (fun v => if v == 0 then some x2 else none)
@@ -454,7 +455,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb3 := pbGraph "w6_mm_3d"
       #[pbVI "a" #[2, 2, 2], pbVI "b" #[2, 2, 2]] #[pbVI "y" #[2, 2, 2]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    let m3 ← parseOnnx (pbWrapModel 17 gb3)
+    let m3 ← parseVerifiedOnnx (pbWrapModel 17 gb3)
     let low3 ← lowerOnnx m3 { target := .h17, noFuse := true }
     let a3 := mkF16TensorVal [2, 2, 2] #[floatToF16 1, floatToF16 2, floatToF16 3, floatToF16 4,
                                           floatToF16 2, floatToF16 0, floatToF16 0, floatToF16 2]
@@ -468,7 +469,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb4 := pbGraph "w6_mm_4d"
       #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gb4)) { target := .h17 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb4)) { target := .h17 })
     pure ()
   ))
 
@@ -476,13 +477,13 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_mm_badk" #[pbVI "x" #[1, 3]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[4, 2] (Array.replicate 8 1.0)]
       #[pbNode "MatMul" "m0" #["x", "w"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "incompatible with Cin=3")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg MatMul: dynamic rank mismatch rejected" (do
     let gb := pbGraph "w6_mm_badrank" #[pbVI "a" #[2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[2, 2, 2]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "dynamic MatMul requires matching")
 
   -- ==========================================================================
@@ -498,7 +499,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "mn" #[2] #[1.0, 2.0],
         pbF32Tensor "vr" #[2] #[3.0, 15.0]]
       #[pbNode "BatchNormalization" "bn0" #["x", "sc", "b", "mn", "vr"] #["y"] #[pbAttrFloat "epsilon" 1.0]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 2, 1, 2] #[floatToF16 3.0, floatToF16 5.0, floatToF16 6.0, floatToF16 10.0]
     let some [yCore] := evalCoreFp16Outputs low.coreGraph (fun v => if v == 0 then some xVal else none)
@@ -511,7 +512,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[2] #[1.0, 2.0], pbF32Tensor "b" #[2] #[0.0, 1.0],
         pbF32Tensor "mn" #[2] #[0.0, 0.0], pbF32Tensor "vr" #[2] #[1.0, 4.0]]
       #[pbNode "BatchNormalization" "bn0" #["x", "sc", "b", "mn", "vr"] #["y"] #[pbAttrFloat "epsilon" 0.0]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gb3)) { target := .h17 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb3)) { target := .h17 })
     pure ()
   ))
 
@@ -520,7 +521,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[2] #[1, 1], pbF32Tensor "b" #[2] #[0, 0],
         pbF32Tensor "mn" #[2] #[0, 0], pbF32Tensor "vr" #[2] #[1, 1]]
       #[pbNode "BatchNormalization" "bn0" #["x", "sc", "b", "mn", "vr"] #["y"] #[pbAttrInt "training_mode" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "training_mode != 0")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg BatchNormalization: mismatched param shape rejected" (do
@@ -528,7 +529,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[3] #[1, 1, 1], pbF32Tensor "b" #[2] #[0, 0],
         pbF32Tensor "mn" #[2] #[0, 0], pbF32Tensor "vr" #[2] #[1, 1]]
       #[pbNode "BatchNormalization" "bn0" #["x", "sc", "b", "mn", "vr"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "scale")
 
   -- ==========================================================================
@@ -542,7 +543,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[4] #[3.0, 3.0, 3.0, 3.0],
         pbF32Tensor "b" #[4] #[1.0, 1.0, 1.0, 1.0]]
       #[pbNode "LayerNormalization" "ln0" #["x", "sc", "b"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 4.0]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 1, 1, 4] #[floatToF16 1, floatToF16 3, floatToF16 5, floatToF16 7]
     let env : Env UInt16 := fun v => if v == 0 then some xVal else none
@@ -555,7 +556,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "sc" #[4] #[3.0, 3.0, 3.0, 3.0]]
       #[pbNode "LayerNormalization" "ln0" #["x", "sc"] #["y"] #[pbAttrInt "axis" 3, pbAttrFloat "epsilon" 4.0]]
-    let lowNb ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbNb)) { target := .h17, noFuse := true }
+    let lowNb ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbNb)) { target := .h17, noFuse := true }
     let some [yNb] := evalCoreFp16Outputs lowNb.coreGraph env | throw "eval LN no-bias failed"
     assertCloseF16 "LayerNormalization no-bias" (tensorValWords yNb) #[-3.0, -1.0, 1.0, 3.0] 0.15
     pure ()
@@ -565,7 +566,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_ln_badax" #[pbVI "x" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]]
       #[pbF32Tensor "sc" #[4] #[1, 1, 1, 1]]
       #[pbNode "LayerNormalization" "ln0" #["x", "sc"] #["y"] #[pbAttrInt "axis" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "axis")
 
   -- ==========================================================================
@@ -578,7 +579,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
         #[pbF32Tensor "sc" #[4] #[4.0, 4.0, 4.0, 4.0]]
         #[pbNode opType "rn0" #["x", "sc"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 7.0]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let low ← lowerOnnx m { target := .h17, noFuse := true }
       let xVal := mkF16TensorVal [1, 1, 1, 4] #[floatToF16 3, floatToF16 (-3), floatToF16 3, floatToF16 (-3)]
       let some [yCore] := evalCoreFp16Outputs low.coreGraph (fun v => if v == 0 then some xVal else none)
@@ -592,14 +593,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_rms_badsc" #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "sc" #[3] #[1, 1, 1]]
       #[pbNode "RMSNormalization" "rn0" #["x", "sc"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "incompatible with normalized axis")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg SimplifiedLayerNormalization: negative epsilon rejected" (do
     let gb := pbGraph "w6_sln_badeps" #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "sc" #[4] #[1, 1, 1, 1]]
       #[pbNode "SimplifiedLayerNormalization" "rn0" #["x", "sc"] #["y"] #[pbAttrFloat "epsilon" (-1.0)]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "invalid epsilon")
 
   -- ==========================================================================
@@ -613,7 +614,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "sc" #[2] #[3.0, 1.0], pbF32Tensor "b" #[2] #[1.0, 0.0]]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" 4.0]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let low ← lowerOnnx m { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 2, 2, 2]
       #[floatToF16 1, floatToF16 3, floatToF16 5, floatToF16 7,
@@ -639,28 +640,28 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_in_rank" #[pbVI "x" #[1, 2, 4]] #[pbVI "y" #[1, 2, 4]]
       #[pbF32Tensor "sc" #[2] #[1, 1], pbF32Tensor "b" #[2] #[0, 0]]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "requires 4D")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg InstanceNormalization: mismatched scale shape rejected" (do
     let gb := pbGraph "w6_in_badsc" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "sc" #[3] #[1, 1, 1], pbF32Tensor "b" #[2] #[0, 0]]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "scale shape")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg InstanceNormalization: mismatched B shape rejected" (do
     let gb := pbGraph "w6_in_badb" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "sc" #[2] #[1, 1], pbF32Tensor "b" #[3] #[0, 0, 0]]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "B shape")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg InstanceNormalization: negative epsilon rejected" (do
     let gb := pbGraph "w6_in_badeps" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "sc" #[2] #[1, 1], pbF32Tensor "b" #[2] #[0, 0]]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" (-1.0)]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "must be finite and >= 0")
 
   tasks := tasks.push (fun () => checkOk "wave6 GroupNormalization: opset-18 [G] & opset-21 [C] + G=C + concrete payload + HWX" (do
@@ -673,7 +674,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[4] #[3.0, 3.0, 1.0, 1.0], pbF32Tensor "b" #[4] #[1.0, 1.0, 2.0, 2.0]]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"]
         #[pbAttrInt "num_groups" 2, pbAttrFloat "epsilon" 4.0]]
-    let m21 ← parseOnnx (pbWrapModel 21 gb21)
+    let m21 ← parseVerifiedOnnx (pbWrapModel 21 gb21)
     let low21 ← lowerOnnx m21 { target := .h17, allowViewOps := true, noFuse := true }
     let xVal := mkF16TensorVal [1, 4, 1, 2]
       #[floatToF16 1, floatToF16 3, floatToF16 5, floatToF16 7,
@@ -689,7 +690,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "sc" #[2] #[3.0, 1.0], pbF32Tensor "b" #[2] #[1.0, 2.0]]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"]
         #[pbAttrInt "num_groups" 2, pbAttrFloat "epsilon" 4.0]]
-    let m18 ← parseOnnx (pbWrapModel 18 gb18)
+    let m18 ← parseVerifiedOnnx (pbWrapModel 18 gb18)
     let low18 ← lowerOnnx m18 { target := .h17, allowViewOps := true, noFuse := true }
     let some [y18] := evalCoreFp16Outputs low18.coreGraph env
       | throw "evalCoreFp16Outputs failed for GroupNormalization [G]"
@@ -699,7 +700,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "sc" #[2] #[1.0, 1.0], pbF32Tensor "b" #[2] #[0.0, 0.0]]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 21 gbGC)) { target := .h17, allowViewOps := false })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 21 gbGC)) { target := .h17, allowViewOps := false })
     pure ()
   ))
 
@@ -707,14 +708,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_gn_badg" #[pbVI "x" #[1, 6, 2, 2]] #[pbVI "y" #[1, 6, 2, 2]]
       #[pbF32Tensor "sc" #[6] (Array.replicate 6 1.0), pbF32Tensor "b" #[6] (Array.replicate 6 0.0)]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 4]]
-    lowerOnnx (← parseOnnx (pbWrapModel 21 gb)) { allowViewOps := true }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 21 gb)) { allowViewOps := true }
   ) "must be divisible by num_groups")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg GroupNormalization: G != C with allowViewOps=false rejected" (do
     let gb := pbGraph "w6_gn_noview" #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[pbF32Tensor "sc" #[4] (Array.replicate 4 1.0), pbF32Tensor "b" #[4] (Array.replicate 4 0.0)]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 21 gb)) { allowViewOps := false }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 21 gb)) { allowViewOps := false }
   ) "allow-view-ops=true")
 
   -- ==========================================================================
@@ -728,7 +729,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "d" #[1, 1, 2, 3] #[10, 20, 30, 40, 50, 60],
         pbI64Tensor "idx" #[2] #[-1, 0]]
       #[pbNode "Gather" "g0" #["d", "idx"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let lowCf ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbCf)) { target := .h17 }
+    let lowCf ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbCf)) { target := .h17 }
     if lowCf.summary.elidedCount < 1 then throw "expected constant Gather to be folded"
     let dummy4 := mkF16TensorVal [1, 1, 2, 2] (Array.replicate 4 f16PosZero)
     let some [yCf] := evalCoreFp16Outputs lowCf.coreGraph (fun v => if v == 0 then some dummy4 else none)
@@ -739,7 +740,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 3, 1, 2]]
       #[pbI64Tensor "idx" #[3] #[-1, 0, 1]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    let mRt ← parseOnnx (pbWrapModel 17 gbRt)
+    let mRt ← parseVerifiedOnnx (pbWrapModel 17 gbRt)
     let lowRt ← lowerOnnx mRt { target := .h17, allowViewOps := true, noFuse := true }
     let xRt := mkF16TensorVal [1, 4, 1, 2]
       #[floatToF16 1, floatToF16 2, floatToF16 3, floatToF16 4,
@@ -758,7 +759,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbI64Tensor "idx" #[1] #[0]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["t"] #[pbAttrInt "axis" 0],
         pbNode "Relu" "r0" #["t"] #["y"]]
-    let lowId ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbId)) { target := .h17, allowViewOps := false }
+    let lowId ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbId)) { target := .h17, allowViewOps := false }
     if lowId.coreGraph.nodes.size != 1 then
       throw s!"expected identity Gather axis=0 to elide, got {lowId.coreGraph.nodes.size} nodes"
     pure ()
@@ -768,21 +769,21 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w6_gather_badax" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbI64Tensor "idx" #[1] #[0]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 4]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg Gather: out-of-range index rejected" (do
     let gb := pbGraph "w6_gather_badidx" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]]
       #[pbI64Tensor "idx" #[1] #[2]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := true }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg Gather: non-trivial runtime Gather without allowViewOps rejected" (do
     let gb := pbGraph "w6_gather_noview" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]]
       #[pbI64Tensor "idx" #[1] #[1]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
   ) "allow-view-ops=true")
 
   -- ==========================================================================
@@ -800,7 +801,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbInt8Tensor "zp" #[2] #[0, 2]]
       #[pbNode "DequantizeLinear" "dq0" #["qw", "sc", "zp"] #["w"] #[pbAttrInt "axis" 0],
         pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    let mI8 ← parseOnnx (pbWrapModel 17 gbI8)
+    let mI8 ← parseVerifiedOnnx (pbWrapModel 17 gbI8)
     let lowI8 ← lowerOnnx mI8 { target := .h17, noFuse := true }
     let xVal := mkF16TensorVal [1, 2, 1, 2] #[floatToF16 2, floatToF16 4, floatToF16 1, floatToF16 3]
     let env : Env UInt16 := fun v => if v == 0 then some xVal else none
@@ -818,7 +819,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbUint8Tensor "zp" #[] #[128]]
       #[pbNode "DequantizeLinear" "dq0" #["qw", "sc", "zp"] #["w"],
         pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    let mU8 ← parseOnnx (pbWrapModel 17 gbU8)
+    let mU8 ← parseVerifiedOnnx (pbWrapModel 17 gbU8)
     let lowU8 ← lowerOnnx mU8 { target := .h17, noFuse := true }
     let some [yU8] := evalCoreFp16Outputs lowU8.coreGraph env
       | throw "evalCoreFp16Outputs failed for DequantizeLinear UINT8 per-tensor + Conv"
@@ -832,7 +833,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbF32Tensor "qw" #[2, 2, 1, 1] #[1, 0, 0, 1], pbF32Tensor "sc" #[] #[1.0]]
       #[pbNode "DequantizeLinear" "dq0" #["qw", "sc"] #["w"],
         pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "unsupported dataType")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg DequantizeLinear: unit plan rejects FLOAT dataType" (do
@@ -846,7 +847,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbUint8Tensor "zp" #[] #[0]]
       #[pbNode "DequantizeLinear" "dq0" #["qw", "sc", "zp"] #["w"],
         pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "x_zero_point dataType")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg DequantizeLinear: scale shape mismatch rejected" (do
@@ -855,7 +856,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "sc" #[3] #[1.0, 1.0, 1.0]]
       #[pbNode "DequantizeLinear" "dq0" #["qw", "sc"] #["w"] #[pbAttrInt "axis" 0],
         pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "!= expected [2]")
 
   tasks := tasks.push (fun () => checkErr "wave6 neg DequantizeLinear: block_size != 0 rejected" (do
@@ -863,7 +864,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbInt8Tensor "qw" #[2, 2, 1, 1] #[1, 0, 0, 1], pbF32Tensor "sc" #[] #[1.0]]
       #[pbNode "DequantizeLinear" "dq0" #["qw", "sc"] #["w"] #[pbAttrInt "block_size" 32],
         pbNode "Conv" "c0" #["x", "w"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "block_size=32 is not supported")
 
   -- ==========================================================================
@@ -912,14 +913,14 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     -- Also verify full lowerOnnx rejects [2,3,4]x[2,5,6] and [1,4,8,16]x[1,4,8,8]
     let gb3 := pbGraph "w6_mm3_badk" #[pbVI "a" #[2, 3, 4], pbVI "b" #[2, 5, 6]] #[pbVI "y" #[2, 3, 6]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    match lowerOnnx (← parseOnnx (pbWrapModel 17 gb3)) {} with
+    match lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb3)) {} with
     | .ok _ => throw "lowerOnnx expected to reject 3D [2,3,4]x[2,5,6]"
     | .error e =>
       if (e.splitOn "inner dimension mismatch").length < 2 then
         throw s!"3D [2,3,4]x[2,5,6] unexpected error: {e}"
     let gb4 := pbGraph "w6_mm4_badk" #[pbVI "a" #[1, 4, 8, 16], pbVI "b" #[1, 4, 8, 8]] #[pbVI "y" #[1, 4, 8, 8]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    match lowerOnnx (← parseOnnx (pbWrapModel 17 gb4)) {} with
+    match lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb4)) {} with
     | .ok _ => throw "lowerOnnx expected to reject 4D [1,4,8,16]x[1,4,8,8]"
     | .error e =>
       if (e.splitOn "inner dimension mismatch").length < 2 then
@@ -953,7 +954,7 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "w" #[2, 2, 1, 1] #[1, 0, 1, 1], pbF32Tensor "b" #[2] #[0.5, -0.5]]
       #[pbNode "Conv" "c0" #["x", "w", "b"] #["y"]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbConv)) { target := .h16 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbConv)) { target := .h16 })
     -- 2. MaxPool, AveragePool, GlobalAveragePool, GlobalMaxPool on .h16
     for (op, attrs, outSh) in #[
         ("MaxPool", #[pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2]], #[1, 2, 1, 1]),
@@ -963,38 +964,38 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
       ] do
       let gbP := pbGraph s!"w6_h16_{op}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" outSh] #[]
         #[pbNode op "p0" #["x"] #["y"] attrs]
-      let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbP)) { target := .h16 })
+      let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbP)) { target := .h16 })
     -- 3. Gemm on .h16
     let gbGemm := pbGraph "w6_h16_gemm"
       #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[2, 2] #[1, 2, 3, 4], pbF32Tensor "c" #[2] #[0.5, 1.0]]
       #[pbNode "Gemm" "g0" #["x", "w", "c"] #["y"] #[pbAttrInt "transB" 1]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbGemm)) { target := .h16 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbGemm)) { target := .h16 })
     -- 4. MatMul (static 2D + dynamic 3D & 4D) on .h16
     let gbMmS := pbGraph "w6_h16_mms" #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
       #[pbF32Tensor "w" #[2, 2] #[1, 0, 0, 1]]
       #[pbNode "MatMul" "m0" #["x", "w"] #["y"]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbMmS)) { target := .h16 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbMmS)) { target := .h16 })
     let gbMm3 := pbGraph "w6_h16_mm3" #[pbVI "a" #[2, 2, 2], pbVI "b" #[2, 2, 2]] #[pbVI "y" #[2, 2, 2]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbMm3)) { target := .h16 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbMm3)) { target := .h16 })
     let gbMm4 := pbGraph "w6_h16_mm4" #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbMm4)) { target := .h16 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbMm4)) { target := .h16 })
     -- 5. Gather (runtime axis=1) on .h16
     let gbG := pbGraph "w6_h16_gather" #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 3, 1, 2]]
       #[pbI64Tensor "idx" #[3] #[-1, 0, 1]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbG)) { target := .h16, allowViewOps := true })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbG)) { target := .h16, allowViewOps := true })
     -- 6. SpatialNorm (InstanceNormalization & GroupNormalization) on .h16
     let gbIn := pbGraph "w6_h16_in" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "sc" #[2] #[1.0, 2.0], pbF32Tensor "b" #[2] #[0.0, 0.5]]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" 1e-5]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbIn)) { target := .h16 })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbIn)) { target := .h16 })
     let gbGn := pbGraph "w6_h16_gn" #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[pbF32Tensor "sc" #[4] #[1, 1, 1, 1], pbF32Tensor "b" #[4] #[0, 0, 0, 0]]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2, pbAttrFloat "epsilon" 1e-5]]
-    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 21 gbGn)) { target := .h16, allowViewOps := true })
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseVerifiedOnnx (pbWrapModel 21 gbGn)) { target := .h16, allowViewOps := true })
     pure ()
   ))
 

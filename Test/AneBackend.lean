@@ -22,6 +22,7 @@ open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 -- ============================================================================
@@ -39,7 +40,7 @@ open Vane.Backend.MemoryPlan
 open Vane.Backend.SyncAndEmit
 
 private def compileOnnxBytes (bytes : ByteArray) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
-  compileOnnx (← parseOnnx bytes) opts
+  compileOnnx (← parseVerifiedOnnx bytes) opts
 
 private def mkFp16Weights (n : Nat) (val : UInt16 := 0x3400) : ByteArray :=
   u16ArrayToBytes (Array.replicate n val)
