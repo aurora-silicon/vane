@@ -2,7 +2,6 @@ module
 
 public import Test.Harness
 import Test.Verified.Common
-import Vane.IR.Passes.Decompose
 import Vane.Spec.MachineMicroOp
 import Vane.Backend.ValidateDag
 
@@ -24,6 +23,7 @@ open Vane.Backend.ValidateDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -180,7 +180,7 @@ private def checkVerifiedReductionsPositive (parallel : Bool) : Except String Un
     checks := checks.push fun () => do
       let gOnnx := pbGraph tag #[pbVI "x" #[1, 4, 7, 7]] #[pbVI "y" #[1, 4, 1, 1]] #[]
         #[pbNode opName "gp" #["x"] #["y"] attrs]
-      let m ← parseOnnx (pbWrapModel 17 gOnnx)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gOnnx)
       let co ← compileOnnx m { target := .h16 }
       if hCore : MultiCoreDagGraph co.lowered.coreGraph then
         let env ← mkCoreEnv co.lowered.coreGraph 1405

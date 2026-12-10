@@ -11,6 +11,7 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 
@@ -94,7 +95,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"w3_{opType}"
         #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode opType "n0" #["a", "b"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != wantNodes then
         throw s!"expected {wantNodes} core nodes for {opType}, got {lowered.coreGraph.nodes.size}"
@@ -123,7 +124,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       let gbB := pbGraph s!"w3_{opType}_bc"
         #[pbVI "a" #[1, 2, 1, 2], pbVI "b" #[1, 1, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode opType "n0" #["a", "b"] #["y"]]
-      let mB ← parseOnnx (pbWrapModel 17 gbB)
+      let mB ← parseVerifiedOnnx (pbWrapModel 17 gbB)
       let loweredB ← lowerOnnx mB { target := .h17, noFuse := true }
       let some [yCoreB] := evalCoreFp16Outputs loweredB.coreGraph envB
         | throw s!"broadcast evalCoreFp16Outputs failed for {opType}"
@@ -145,7 +146,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       throw s!"unexpected Not arity/steps: ({ar}, {steps.size})"
     let gb := pbGraph "w3_Not" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Not" "n0" #["x"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let lowered ← lowerOnnx m { target := .h17, noFuse := true }
     if lowered.coreGraph.nodes.size != 3 then
       throw s!"expected 3 core nodes for Not, got {lowered.coreGraph.nodes.size}"
@@ -174,7 +175,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"w3_{opType}"
         #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode opType "n0" #["a", "b"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != wantNodes then
         throw s!"expected {wantNodes} core nodes for {opType}, got {lowered.coreGraph.nodes.size}"
@@ -204,7 +205,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w3_Where"
       #[pbVI "c" #[1, 2, 2, 2], pbVI "x" #[1, 2, 2, 2], pbVI "y" #[1, 2, 2, 2]] #[pbVI "z" #[1, 2, 2, 2]] #[]
       #[pbNode "Where" "n0" #["c", "x", "y"] #["z"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let lowered ← lowerOnnx m { target := .h17, noFuse := true }
     if lowered.coreGraph.nodes.size != 6 then
       throw s!"expected 6 core nodes for Where, got {lowered.coreGraph.nodes.size}"
@@ -235,7 +236,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w3_PRelu"
       #[pbVI "x" #[1, 2, 2, 2], pbVI "s" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "PRelu" "n0" #["x", "s"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let lowered ← lowerOnnx m { target := .h17, noFuse := true }
     if lowered.coreGraph.nodes.size != 5 then
       throw s!"expected 5 core nodes for PRelu, got {lowered.coreGraph.nodes.size}"
@@ -278,7 +279,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
         pbNode "Cast" "c1" #["t0"] #["t1"] #[pbAttrInt "to" 10],
         pbNode "Relu" "r0" #["t1"] #["y"]
       ]
-    let mPass ← parseOnnx (pbWrapModel 17 gbPass)
+    let mPass ← parseVerifiedOnnx (pbWrapModel 17 gbPass)
     let lowPass ← lowerOnnx mPass { target := .h17, noFuse := true }
     if lowPass.coreGraph.nodes.size != 1 || lowPass.coreGraph.nodes[0]!.op != .lut .relu then
       throw s!"expected Cast(FLOAT)+Cast(FLOAT16) to elide, got {lowPass.coreGraph.nodes.size} nodes"
@@ -286,7 +287,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
     let gbBool := pbGraph "w3_cast_bool"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Cast" "c0" #["x"] #["y"] #[pbAttrInt "to" 9]]
-    let mBool ← parseOnnx (pbWrapModel 17 gbBool)
+    let mBool ← parseVerifiedOnnx (pbWrapModel 17 gbBool)
     let lowBool ← lowerOnnx mBool { target := .h17, noFuse := true }
     if lowBool.coreGraph.nodes.size != 2 then
       throw s!"expected 2 core nodes for Cast(BOOL), got {lowBool.coreGraph.nodes.size}"
@@ -306,7 +307,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "c" #[1, 1, 1, 4] #[-2.9, -0.1, 0.9, 3.7]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 6]]
-    let mConst ← parseOnnx (pbWrapModel 17 gbConst)
+    let mConst ← parseVerifiedOnnx (pbWrapModel 17 gbConst)
     let lowConst ← lowerOnnx mConst { target := .h17 }
     if lowConst.summary.elidedCount < 1 then
       throw "expected constant Cast(INT32) to be folded"
@@ -323,7 +324,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbBoolTensor "a" #[1, 1, 1, 4] #[true, false, true, false],
         pbBoolTensor "b" #[1, 1, 1, 4] #[true, true, false, false]]
       #[pbNode "And" "a0" #["a", "b"] #["t"], pbNode "Not" "n0" #["t"] #["y"]]
-    let mLogicCf ← parseOnnx (pbWrapModel 17 gbLogicCf)
+    let mLogicCf ← parseVerifiedOnnx (pbWrapModel 17 gbLogicCf)
     let lowLogicCf ← lowerOnnx mLogicCf { target := .h17 }
     if lowLogicCf.summary.elidedCount < 2 then
       throw "expected constant And+Not to be folded"
@@ -354,7 +355,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       let gb := pbGraph s!"w3_edge_{opType}"
         #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode opType "n0" #["a", "b"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       let ty8 : TensorType := { shape := #[1, 2, 2, 2], dtype := .fp16 }
       let aVal := mkF16TensorVal [1, 2, 2, 2] cmpEdgeFiniteA
@@ -373,7 +374,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       let gbNf := pbGraph s!"w3_nf_{opType}"
         #[pbVI "a" #[1, 1, 2, 2], pbVI "b" #[1, 1, 2, 2]] #[pbVI "y" #[1, 1, 2, 2]] #[]
         #[pbNode opType "n0" #["a", "b"] #["y"]]
-      let mNf ← parseOnnx (pbWrapModel 17 gbNf)
+      let mNf ← parseVerifiedOnnx (pbWrapModel 17 gbNf)
       let lowNf ← lowerOnnx mNf { target := .h17, noFuse := true }
       let ty4 : TensorType := { shape := #[1, 1, 2, 2], dtype := .fp16 }
       let aNf := mkF16TensorVal [1, 1, 2, 2] cmpEdgeNonFinA
@@ -409,7 +410,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
         pbF32Tensor "x" #[1, 1, 1, 1] #[100000.0],
         pbF32Tensor "y" #[1, 1, 1, 1] #[1.0]]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    let lowCf ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbCf)) { target := .h17 }
+    let lowCf ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbCf)) { target := .h17 }
     if lowCf.summary.elidedCount < 1 then
       throw "expected constant Where(false, 100000.0, 1.0) to be folded"
     let dVal := mkF16TensorVal [1, 1, 1, 1] #[f16PosZero]
@@ -421,7 +422,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
     let gbRt := pbGraph "w3_where_rt_inf"
       #[pbVI "c" #[1, 1, 1, 1], pbVI "x" #[1, 1, 1, 1], pbVI "y" #[1, 1, 1, 1]] #[pbVI "z" #[1, 1, 1, 1]] #[]
       #[pbNode "Where" "w0" #["c", "x", "y"] #["z"]]
-    let lowRt ← lowerOnnx (← parseOnnx (pbWrapModel 17 gbRt)) { target := .h17, noFuse := true }
+    let lowRt ← lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gbRt)) { target := .h17, noFuse := true }
     let mut fEnv : Array (ValueId × Float) := #[(0, 0.0), (1, posInfF), (2, 1.0)]
     let lookupF (env : Array (ValueId × Float)) (vid : ValueId) : Except String Float :=
       match env.find? (·.1 == vid) with
@@ -481,7 +482,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]]
       #[pbF32Tensor "c" #[1, 1, 1, 1] #[300.0]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 2]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "out of range [0, 255]")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: const Cast -129 -> INT8 rejected fail-closed" (do
@@ -489,7 +490,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]]
       #[pbF32Tensor "c" #[1, 1, 1, 1] #[-129.0]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 3]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "out of range [-128, 127]")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: const Cast NaN -> INT32 rejected fail-closed" (do
@@ -497,7 +498,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]]
       #[pbF32Tensor "c" #[1, 1, 1, 1] #[0.0 / 0.0]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 6]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "non-finite value")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: const Cast 2^63 -> INT64 rejected fail-closed" (do
@@ -505,7 +506,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "dummy" #[1, 1, 1, 1]] #[pbVI "y" #[1, 1, 1, 1]]
       #[pbF32Tensor "c" #[1, 1, 1, 1] #[9223372036854775808.0]]
       #[pbNode "Cast" "c0" #["c"] #["y"] #[pbAttrInt "to" 7]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "out of range [-9223372036854775808, 9223372036854775807]")
   tasks := tasks.push (fun () => checkErr "wave3 neg: Cast missing 'to' attribute rejected (unit)" (do
     lowerVerifiedCastRuntime? "Cast" #[]
@@ -528,7 +529,7 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
     let gb := pbGraph "w3_bad_prelu"
       #[pbVI "x" #[1, 2, 1, 2], pbVI "s" #[1, 2, 3, 2]] #[pbVI "y" #[1, 2, 3, 2]] #[]
       #[pbNode "PRelu" "p0" #["x", "s"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "not unidirectionally broadcastable")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: PRelu constant X + runtime slope rejected (e2e)" (do
@@ -536,41 +537,41 @@ public def runVerifiedOpWave3Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbVI "s" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "x" #[1, 2, 2, 2] (Array.replicate 8 1.0)]
       #[pbNode "PRelu" "p0" #["x", "s"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "constant X and runtime slope")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: Equal wrong input count rejected (e2e)" (do
     let gb := pbGraph "w3_bad_eq" #[pbVI "a" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Equal" "e0" #["a"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "expected 2 inputs")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: Not wrong input count rejected (e2e)" (do
     let gb := pbGraph "w3_bad_not"
       #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Not" "n0" #["a", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "expected 1 input")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: Where wrong input count rejected (e2e)" (do
     let gb := pbGraph "w3_bad_where"
       #[pbVI "c" #[1, 2, 2, 2], pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Where" "w0" #["c", "x"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "Where requires 3 inputs")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: Compare incompatible broadcast rejected (e2e)" (do
     let gb := pbGraph "w3_bad_gt_bc"
       #[pbVI "a" #[1, 2, 3, 2], pbVI "b" #[1, 4, 3, 2]] #[pbVI "y" #[1, 4, 3, 2]] #[]
       #[pbNode "Greater" "g0" #["a", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "incompatible ONNX broadcast")
 
   tasks := tasks.push (fun () => checkErr "wave3 neg: Logic And incompatible broadcast rejected (e2e)" (do
     let gb := pbGraph "w3_bad_and_bc"
       #[pbVI "a" #[1, 2, 3, 2], pbVI "b" #[1, 2, 5, 2]] #[pbVI "y" #[1, 2, 5, 2]] #[]
       #[pbNode "And" "a0" #["a", "b"] #["y"]]
-    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+    lowerOnnx (← parseVerifiedOnnx (pbWrapModel 17 gb)) {}
   ) "incompatible ONNX broadcast")
 
   runTasks parallel tasks

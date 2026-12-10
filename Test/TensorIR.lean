@@ -21,6 +21,7 @@ open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 -- ============================================================================
@@ -36,10 +37,10 @@ private def pbByteTensor (name : String) (dtype : Int) (dims : Array Int) (bytes
   (((ProtoBuilder.empty.writeString 8 name).writeInt64 2 dtype).writePackedInt64 1 dims).writeBytes 9 bytes
 
 private def lowerOnnxBytes (bytes : ByteArray) (opts : LowerOptions := {}) : Except String LowerResult := do
-  lowerOnnx (← parseOnnx bytes) opts
+  lowerOnnx (← parseVerifiedOnnx bytes) opts
 
 private def compileOnnxBytes (bytes : ByteArray) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
-  compileOnnx (← parseOnnx bytes) opts
+  compileOnnx (← parseVerifiedOnnx bytes) opts
 
 private def mkTestIntTensor (sh : List Nat) (f : Nat → Int) : TensorVal Int :=
   { shape := sh, data := fun idx => f idx.val }

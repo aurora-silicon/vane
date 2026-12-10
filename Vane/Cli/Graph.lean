@@ -25,7 +25,7 @@ open Vane.Backend.SpatialTile
 open Vane.Graph
 open Vane.UnifiedChain
 open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 
 private def jsonObjField? (j : Json) (key : String) : Option Json :=
@@ -1100,7 +1100,7 @@ public def cmdCompileOnnx (args : List String) : IO UInt32 := do
       | .ok sf => pure (some sf)
       | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let model ← match ← loadOnnx (System.FilePath.mk mPath) with
+  let model ← match ← loadVerifiedOnnx (System.FilePath.mk mPath) with
     | .ok m => pure m
     | .error e => IO.eprintln s!"error: {e}"; return 1
 

@@ -23,6 +23,7 @@ open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -381,7 +382,7 @@ private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
           pbNode "Sqrt" "sqt" #["var"] #["std"],
           pbNode "Div" "norm" #["x", "std"] #["xn"],
           pbNode "Mul" "scale" #["xn", "gamma"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gRms)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gRms)
       let co ← tagErr s!"{tgt.name}/onnx-rmsnorm" (compileOnnx m { target := tgt })
       verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-rmsnorm" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3301
 
@@ -402,7 +403,7 @@ private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
           pbNode "Add" "msk" #["scaled", "mask"] #["masked"],
           pbNode "Softmax" "sm" #["masked"] #["attn"] #[pbAttrInt "axis" (-1)],
           pbNode "MatMul" "av" #["attn", "v"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gSdpa)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gSdpa)
       let co ← tagErr s!"{tgt.name}/onnx-causal-sdpa" (compileOnnx m { target := tgt })
       verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-causal-sdpa" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3302
 
@@ -418,7 +419,7 @@ private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
         #[pbNode "Mul" "m0" #["x", "cos"] #["xc"],
           pbNode "Mul" "m1" #["y", "sin"] #["ys"],
           pbNode "Add" "a0" #["xc", "ys"] #["out"]]
-      let m ← parseOnnx (pbWrapModel 17 gRope)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gRope)
       let co ← tagErr s!"{tgt.name}/onnx-rope" (compileOnnx m { target := tgt })
       verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-rope" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3303
   runChecks parallel checks

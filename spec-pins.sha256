@@ -1,8 +1,10 @@
 # SHA-256 of every file under Vane/Spec/ (the Lean files and the evidence ledger)
-# plus the pinned semantic vocabulary and LUT specification files
-# (Vane/IR/{Graph,Semantics,Validate}.lean and Vane/Lut.lean),
-# checked by `lean-guard pins`. Any change must update its line here in the same change.
-# Regenerate with: sha256sum Vane/Spec/* Vane/IR/Graph.lean Vane/IR/Semantics.lean Vane/IR/Validate.lean Vane/Lut.lean
+# plus the pinned semantic vocabulary, LUT, and ONNX sealing specification files
+# (Vane/IR/{Graph,Semantics,Validate}.lean, Vane/Lut.lean, Vane/Frontend/{Onnx,VerifiedOnnxModel}.lean),
+# checked by `vane-audit --tcb-and-pins` and `sha256sum -c spec-pins.sha256`. Any change must update its line here in the same change.
+# Regenerate with: sha256sum Vane/Spec/* Vane/IR/Graph.lean Vane/IR/Semantics.lean Vane/IR/Validate.lean Vane/Lut.lean Vane/Frontend/Onnx.lean Vane/Frontend/VerifiedOnnxModel.lean
+c44341a8bd2818da0da8195026de22e48bfe8a222e56f3a10676b4c5ec57a309  Vane/Frontend/Onnx.lean
+9b10fb11904c2503d858bcf7cced04a63bde22b4264ee7569d3882cac7fed5e8  Vane/Frontend/VerifiedOnnxModel.lean
 55dd218b133e38e9d4269e5abba9ac4c7ef3459a29859bf6eb500cf2c5ec590a  Vane/IR/Graph.lean
 1f6494cebdfb8719eaaa5adbd947199c802959775fea70cecf1a67c1b9b4a8e8  Vane/IR/Semantics.lean
 a08b68fc87383096b02eef790bec6e7252f4511db518c52cd528916a33e93cf6  Vane/IR/Validate.lean
@@ -33,3 +35,4 @@ aca06c3a4bc2e239b815f08637acec0e6c4d082c973b5db0fd432a39a0176599  Vane/Spec/Froz
 1db5a0654d84c6f2c8b6a49833ed5a40a1252d526b026ee7c716ef79c8d64cb6  Vane/Spec/FrozenVerifiedOpWave4Math.lean
 9c95def3bf077ce79f2590fadeecc9925d366ca4c163b5baa86ce665e701add4  Vane/Spec/FrozenVerifiedOpWave5.lean
 598f12a71fac4f908cdab43eebfcb5869a7edc468f90a5c10ded1e3934cb407a  Vane/Spec/FrozenVerifiedOpWave6.lean
+7551c5d735390033531b6bebb5d98a17c2c44c5e3a23a31fc9f71e7dde70082d  Vane/Spec/FrozenVerifiedOpAll.lean

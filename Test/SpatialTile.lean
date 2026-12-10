@@ -4,7 +4,6 @@ import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 public import Test.Harness
 import Vane.Backend.SpatialTile
-import Vane.Spec.Machine
 
 open Lean (Json)
 open Vane.Binary
@@ -22,6 +21,7 @@ open Vane.Backend.SyncAndEmit
 open Vane.Backend.SpatialTile
 open Vane.Graph
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -455,7 +455,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
           pbNode "Conv" "head" #["merged", "w_out", "b_out"] #["y"]
             #[pbAttrInts "pads" #[1, 1, 1, 1]]
         ]
-      let model ← parseOnnx (pbWrapModel 17 gb)
+      let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx model { target := .h17, allowViewOps := true }
 
       let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
@@ -692,7 +692,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
       #[pbVI "y" #[1, 2, 8, 8]]
       #[pbF32Tensor "c_hw" #[1, 2, 8, 8] (mkDetF32 (2 * 8 * 8) 0.1)]
       #[pbNode "Add" "add_c" #["x", "c_hw"] #["y"]]
-    let scModel ← parseOnnx (pbWrapModel 17 spatialConstGb)
+    let scModel ← parseVerifiedOnnx (pbWrapModel 17 spatialConstGb)
     let scLowered ← lowerOnnx scModel { target := .h17, allowViewOps := true }
     expectReject "spatial-const-broadcast" scLowered.aneProgram
 
@@ -701,7 +701,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
       #[pbVI "y" #[1, 2, 8, 8]]
       #[pbF32Tensor "c_ch" #[1, 2, 1, 1] #[0.25, -0.5]]
       #[pbNode "Add" "add_ch" #["x", "c_ch"] #["y"]]
-    let ccModel ← parseOnnx (pbWrapModel 17 chanConstGb)
+    let ccModel ← parseVerifiedOnnx (pbWrapModel 17 chanConstGb)
     let ccLowered ← lowerOnnx ccModel { target := .h17, allowViewOps := true }
     let tiledCC ← compileSpatialTiledAneProgram ccLowered.aneProgram grid2x2 .off true
     let inCC := mkSurfaceBytes { c := 2, h := 8, w := 8 } 127

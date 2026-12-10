@@ -9,6 +9,7 @@ open Vane.IR
 open Vane.Frontend.Onnx
 open Vane.Frontend.OnnxSem
 open Vane.Frontend.VerifiedOp
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 
@@ -87,7 +88,7 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
       let gb := pbGraph s!"vop_{r.opType}"
         #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode r.opType "n0" #["x"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != 1 then
         throw s!"expected 1 core node for {r.opType}, got {lowered.coreGraph.nodes.size}"
@@ -116,7 +117,7 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
       let gb := pbGraph s!"vop_{r.opType}"
         #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 1, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
         #[pbNode r.opType "n0" #["a", "b"] #["y"]]
-      let m ← parseOnnx (pbWrapModel 17 gb)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
       let lowered ← lowerOnnx m { target := .h17, noFuse := true }
       if lowered.coreGraph.nodes.size != 1 then
         throw s!"expected 1 core node for {r.opType}, got {lowered.coreGraph.nodes.size}"
@@ -142,14 +143,14 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
   tasks := tasks.push (fun () => checkErr "verified-op neg: unary Relu with 2 inputs rejected" (do
     let gb := pbGraph "bad_relu" #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Relu" "r0" #["a", "b"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "expected 1 input")
 
   tasks := tasks.push (fun () => checkErr "verified-op neg: binary Add with 1 input rejected" (do
     let gb := pbGraph "bad_add" #[pbVI "a" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Add" "a0" #["a"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "expected 2 inputs")
 
@@ -164,7 +165,7 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
     let gb := pbGraph "swish_alpha_one"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrFloat "alpha" 1.0]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let (hg, _, _) ← decodeOnnxToHighGraph m {}
     if hg.nodes.size != 1 || hg.nodes[0]!.op != .core (.lut (.lut .silu)) then
       throw "expected decodeOnnxToHighGraph Swish(alpha=1.0) to emit 1 silu node"
@@ -191,7 +192,7 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
     let gb := pbGraph "swish_bad_alpha"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrFloat "alpha" 2.0]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     decodeOnnxToHighGraph m {}
   ) "alpha=1.0")
 
@@ -199,7 +200,7 @@ public def runVerifiedOpTests (parallel : Bool := true) : IO (Array TestResult) 
     let gb := pbGraph "swish_int_alpha"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrInt "alpha" 1]]
-    let m ← parseOnnx (pbWrapModel 17 gb)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
     decodeOnnxToHighGraph m {}
   ) "alpha=1.0")
 

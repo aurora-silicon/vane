@@ -1,7 +1,6 @@
 module
 
 public import Test.Harness
-import Vane.Spec.Machine
 
 namespace NormActGatherE2ETests
 
@@ -11,6 +10,7 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.View
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec.Machine
 
@@ -304,7 +304,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
     -- 1a. Standalone Identity(x)
     let gId := pbGraph "id_rt" #[pbVI "x" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]] #[]
       #[pbNode "Identity" "id0" #["x"] #["y"]]
-    let mId ← parseOnnx (pbWrapModel 17 gId)
+    let mId ← parseVerifiedOnnx (pbWrapModel 17 gId)
 
     -- 1b. Constant -> Identity -> Add(x, c_id)
     let cAdd := Array.replicate 16 1.5
@@ -316,7 +316,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbNode "Identity" "id_c" #["c"] #["c_id"],
         pbNode "Add" "add0" #["x", "c_id"] #["y"]
       ]
-    let mIdConst ← parseOnnx (pbWrapModel 17 gIdConst)
+    let mIdConst ← parseVerifiedOnnx (pbWrapModel 17 gIdConst)
 
     -- 1c. Constant -> Identity -> graph output
     let cOut := #[1.0, -2.5, 0.25, 4.0]
@@ -326,14 +326,14 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "dummy" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 4]]
       #[pbF32Tensor "c" #[1, 1, 1, 4] cOut]
       #[pbNode "Identity" "id0" #["c"] #["y"]]
-    let mIdConstOut ← parseOnnx (pbWrapModel 17 gIdConstOut)
+    let mIdConstOut ← parseVerifiedOnnx (pbWrapModel 17 gIdConstOut)
 
     -- 1d. Dropout(x, ratio=0.5, training_mode=false) -> (y, unused_mask)
     let gDrop := pbGraph "dropout_infer"
       #[pbVI "x" #[1, 2, 2, 4]] #[pbVI "y" #[1, 2, 2, 4]]
       #[pbF32Tensor "ratio" #[] #[0.5], pbBoolTensor "tm" #[] #[false]]
       #[pbNode "Dropout" "dr0" #["x", "ratio", "tm"] #["y", "unused_mask"]]
-    let mDrop ← parseOnnx (pbWrapModel 17 gDrop)
+    let mDrop ← parseVerifiedOnnx (pbWrapModel 17 gDrop)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -384,7 +384,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
     let exp := refGlobalMaxPool sh xVals
     let g := pbGraph "gmaxpool" #[pbVI "x" #[1, 4, 3, 5]] #[pbVI "y" #[1, 4, 1, 1]] #[]
       #[pbNode "GlobalMaxPool" "gmp0" #["x"] #["y"]]
-    let m ← parseOnnx (pbWrapModel 17 g)
+    let m ← parseVerifiedOnnx (pbWrapModel 17 g)
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -408,7 +408,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 3, 4]] #[pbVI "y" #[1, 4, 3, 4]]
       #[pbF32Tensor "sc" #[4] scale, pbF32Tensor "b" #[4] bias]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" eps]]
-    let m1 ← parseOnnx (pbWrapModel 17 g1)
+    let m1 ← parseVerifiedOnnx (pbWrapModel 17 g1)
 
     let eps2 := 0.05
     let exp2 := refInstanceNorm sh xVals scale bias eps2
@@ -416,7 +416,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 3, 4]] #[pbVI "y" #[1, 4, 3, 4]]
       #[pbF32Tensor "sc" #[1, 4, 1, 1] scale, pbF32Tensor "b" #[1, 4, 1, 1] bias]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" eps2]]
-    let m2 ← parseOnnx (pbWrapModel 17 g2)
+    let m2 ← parseVerifiedOnnx (pbWrapModel 17 g2)
 
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
@@ -447,7 +447,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 8, 2, 3]] #[pbVI "y" #[1, 8, 2, 3]]
       #[pbF32Tensor "sc" #[8] sc8, pbF32Tensor "b" #[8] b8]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2, pbAttrFloat "epsilon" eps]]
-    let m8Op21 ← parseOnnx (pbWrapModel 21 g8Op21)
+    let m8Op21 ← parseVerifiedOnnx (pbWrapModel 21 g8Op21)
 
     let sc2 := #[1.5, -0.75]
     let b2 := #[0.25, -0.5]
@@ -456,7 +456,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 8, 2, 3]] #[pbVI "y" #[1, 8, 2, 3]]
       #[pbF32Tensor "sc" #[2] sc2, pbF32Tensor "b" #[2] b2]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2, pbAttrFloat "epsilon" eps]]
-    let m8Op18 ← parseOnnx (pbWrapModel 18 g8Op18)
+    let m8Op18 ← parseVerifiedOnnx (pbWrapModel 18 g8Op18)
 
     -- 4b. G=1 on [1, 4, 2, 3]: opset 21 per-channel [4] & opset 18 per-group [1]
     let sh4 : Shape4D := { n := 1, c := 4, h := 2, w := 3 }
@@ -468,7 +468,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 3]] #[pbVI "y" #[1, 4, 2, 3]]
       #[pbF32Tensor "sc" #[4] sc4, pbF32Tensor "b" #[4] b4]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 1, pbAttrFloat "epsilon" eps]]
-    let mG1Op21 ← parseOnnx (pbWrapModel 21 gG1Op21)
+    let mG1Op21 ← parseVerifiedOnnx (pbWrapModel 21 gG1Op21)
 
     let sc1 := #[1.25]
     let b1 := #[-0.5]
@@ -477,7 +477,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 3]] #[pbVI "y" #[1, 4, 2, 3]]
       #[pbF32Tensor "sc" #[1] sc1, pbF32Tensor "b" #[1] b1]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 1, pbAttrFloat "epsilon" eps]]
-    let mG1Op18 ← parseOnnx (pbWrapModel 18 gG1Op18)
+    let mG1Op18 ← parseVerifiedOnnx (pbWrapModel 18 gG1Op18)
 
     -- 4c. G=C=4 on [1, 4, 2, 3] (zero-reshape path, works with allowViewOps=false!)
     let expGC := refGroupNorm sh4 x4 4 sc4 b4 eps true
@@ -485,7 +485,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 3]] #[pbVI "y" #[1, 4, 2, 3]]
       #[pbF32Tensor "sc" #[4] sc4, pbF32Tensor "b" #[4] b4]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 4, pbAttrFloat "epsilon" eps]]
-    let mGC ← parseOnnx (pbWrapModel 21 gGC)
+    let mGC ← parseVerifiedOnnx (pbWrapModel 21 gGC)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -519,7 +519,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       let g := pbGraph s!"logsm_{lbl}"
         #[pbVI "x" #[1, 4, 2, 5]] #[pbVI "y" #[1, 4, 2, 5]] #[]
         #[pbNode "LogSoftmax" "ls0" #["x"] #["y"] #[pbAttrInt "axis" axAttr]]
-      let m ← parseOnnx (pbWrapModel 17 g)
+      let m ← parseVerifiedOnnx (pbWrapModel 17 g)
       for tgt in #[Target.h16, Target.h17] do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
@@ -547,7 +547,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       x * max 0.0 (min 1.0 (x / 6.0 + 0.5))
     let gHsw := pbGraph "act_hsw" #[pbVI "x" #[1, 2, 2, 6]] #[pbVI "y" #[1, 2, 2, 6]] #[]
       #[pbNode "HardSwish" "a0" #["x"] #["y"]]
-    let mHsw ← parseOnnx (pbWrapModel 17 gHsw)
+    let mHsw ← parseVerifiedOnnx (pbWrapModel 17 gHsw)
 
     -- Mish
     let expMish := xVals.map fun u =>
@@ -556,7 +556,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       x * Float.tanh sp
     let gMish := pbGraph "act_mish" #[pbVI "x" #[1, 2, 2, 6]] #[pbVI "y" #[1, 2, 2, 6]] #[]
       #[pbNode "Mish" "a0" #["x"] #["y"]]
-    let mMish ← parseOnnx (pbWrapModel 18 gMish)
+    let mMish ← parseVerifiedOnnx (pbWrapModel 18 gMish)
 
     -- Selu (default ONNX alpha/gamma)
     let seluA := 1.6732632423543772
@@ -566,18 +566,18 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       seluG * (if x >= 0.0 then x else seluA * expm1 x)
     let gSelu := pbGraph "act_selu" #[pbVI "x" #[1, 2, 2, 6]] #[pbVI "y" #[1, 2, 2, 6]] #[]
       #[pbNode "Selu" "a0" #["x"] #["y"]]
-    let mSelu ← parseOnnx (pbWrapModel 17 gSelu)
+    let mSelu ← parseVerifiedOnnx (pbWrapModel 17 gSelu)
 
     -- Celu (alpha = 1.0, 0.5, 2.0)
     let celuCases : Array (String × Float) := #[("a1", 1.0), ("a05", 0.5), ("a2", 2.0)]
-    let mut celuModels : Array (String × OnnxModel × Array Float) := #[]
+    let mut celuModels : Array (String × VerifiedOnnxModel × Array Float) := #[]
     for (cLbl, alpha) in celuCases do
       let expC := xVals.map fun u =>
         let x := f16ToFloat u
         if x >= 0.0 then x else alpha * expm1 (x / alpha)
       let gC := pbGraph s!"act_celu_{cLbl}" #[pbVI "x" #[1, 2, 2, 6]] #[pbVI "y" #[1, 2, 2, 6]] #[]
         #[pbNode "Celu" "a0" #["x"] #["y"] #[pbAttrFloat "alpha" alpha]]
-      let mC ← parseOnnx (pbWrapModel 17 gC)
+      let mC ← parseVerifiedOnnx (pbWrapModel 17 gC)
       celuModels := celuModels.push (cLbl, mC, expC)
 
     -- Softsign
@@ -586,7 +586,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       x / (1.0 + Float.abs x)
     let gSs := pbGraph "act_softsign" #[pbVI "x" #[1, 2, 2, 6]] #[pbVI "y" #[1, 2, 2, 6]] #[]
       #[pbNode "Softsign" "a0" #["x"] #["y"]]
-    let mSs ← parseOnnx (pbWrapModel 17 gSs)
+    let mSs ← parseVerifiedOnnx (pbWrapModel 17 gSs)
 
     -- Constant-folded HardSwish -> Softsign chain
     let shCf : Shape4D := { n := 1, c := 1, h := 1, w := 4 }
@@ -601,7 +601,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbNode "HardSwish" "h0" #["c"] #["t"],
         pbNode "Softsign" "s0" #["t"] #["y"]
       ]
-    let mCf ← parseOnnx (pbWrapModel 17 gCf)
+    let mCf ← parseVerifiedOnnx (pbWrapModel 17 gCf)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -648,13 +648,13 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 3, 2, 4]] #[pbVI "y" #[1, 3, 2, 4]]
       #[pbF32Tensor "s" #[3, 1, 1] slopes]
       #[pbNode "PRelu" "p0" #["x", "s"] #["y"]]
-    let mPConst ← parseOnnx (pbWrapModel 17 gPConst)
+    let mPConst ← parseVerifiedOnnx (pbWrapModel 17 gPConst)
 
     let shS : Shape4D := { n := 1, c := 3, h := 1, w := 1 }
     let gPRt := pbGraph "prelu_rt_ch"
       #[pbVI "x" #[1, 3, 2, 4], pbVI "s" #[1, 3, 1, 1]] #[pbVI "y" #[1, 3, 2, 4]] #[]
       #[pbNode "PRelu" "p0" #["x", "s"] #["y"]]
-    let mPRt ← parseOnnx (pbWrapModel 17 gPRt)
+    let mPRt ← parseVerifiedOnnx (pbWrapModel 17 gPRt)
 
     -- 6b. Shrink: exact boundary x = +-lambd, +-lambd +- 1 ULP, +-0.0, with bias=0.0 and bias=0.25
     let shS2 : Shape4D := { n := 1, c := 1, h := 2, w := 6 }
@@ -675,11 +675,11 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
 
     let gSh0 := pbGraph "shrink_b0" #[pbVI "x" #[1, 1, 2, 6]] #[pbVI "y" #[1, 1, 2, 6]] #[]
       #[pbNode "Shrink" "sh0" #["x"] #["y"] #[pbAttrFloat "lambd" 0.5, pbAttrFloat "bias" 0.0]]
-    let mSh0 ← parseOnnx (pbWrapModel 17 gSh0)
+    let mSh0 ← parseVerifiedOnnx (pbWrapModel 17 gSh0)
 
     let gShB := pbGraph "shrink_b025" #[pbVI "x" #[1, 1, 2, 6]] #[pbVI "y" #[1, 1, 2, 6]] #[]
       #[pbNode "Shrink" "sh0" #["x"] #["y"] #[pbAttrFloat "lambd" 0.5, pbAttrFloat "bias" 0.25]]
-    let mShB ← parseOnnx (pbWrapModel 17 gShB)
+    let mShB ← parseVerifiedOnnx (pbWrapModel 17 gShB)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -716,7 +716,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 5, 4, 6]] #[pbVI "y" #[1, 7, 4, 6]]
       #[pbI64Tensor "idx" #[7] idxC]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    let mC ← parseOnnx (pbWrapModel 17 gC)
+    let mC ← parseVerifiedOnnx (pbWrapModel 17 gC)
 
     -- 7b. Axis 2 (H): [3, -4, 1, 2, 1] -> [3, 0, 1, 2, 1]
     let idxH : Array Int := #[3, -4, 1, 2, 1]
@@ -726,7 +726,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 5, 4, 6]] #[pbVI "y" #[1, 5, 5, 6]]
       #[pbI64Tensor "idx" #[5] idxH]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 2]]
-    let mH ← parseOnnx (pbWrapModel 17 gH)
+    let mH ← parseVerifiedOnnx (pbWrapModel 17 gH)
 
     -- 7c. Axis 3 (W): [5, 1, 2, 3, -6, 2, 5] -> unaligned W gather with wOut=7 > H=4!
     let idxW : Array Int := #[5, 1, 2, 3, -6, 2, 5]
@@ -736,14 +736,14 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 5, 4, 6]] #[pbVI "y" #[1, 5, 4, 7]]
       #[pbI64Tensor "idx" #[7] idxW]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let mW ← parseOnnx (pbWrapModel 17 gW)
+    let mW ← parseVerifiedOnnx (pbWrapModel 17 gW)
 
     -- 7d. Axis 0 (batch) with single index [-1] -> identity elision
     let gN := pbGraph "gather_n"
       #[pbVI "x" #[1, 5, 4, 6]] #[pbVI "y" #[1, 5, 4, 6]]
       #[pbI64Tensor "idx" #[1] #[-1]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 0]]
-    let mN ← parseOnnx (pbWrapModel 17 gN)
+    let mN ← parseVerifiedOnnx (pbWrapModel 17 gN)
 
     -- 7e. Constant-folded INT64 shape Gather -> Reshape (preserves `.inlineI64`!)
     --     input [1, 2, 3, 4] -> Reshape to gathered [1, 3, 2, 4] (W=4 preserved across 64B row stride!)
@@ -760,7 +760,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbNode "Gather" "g_sh" #["pool", "sel"] #["target_sh"] #[pbAttrInt "axis" 0],
         pbNode "Reshape" "rs0" #["x", "target_sh"] #["y"]
       ]
-    let mShapeGather ← parseOnnx (pbWrapModel 17 gShapeGather)
+    let mShapeGather ← parseVerifiedOnnx (pbWrapModel 17 gShapeGather)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -808,7 +808,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbAttrInts "dilations" #[2, 2],
         pbAttrString "auto_pad" "SAME_UPPER"
       ]]
-    let mConvSame ← parseOnnx (pbWrapModel 17 gConvSame)
+    let mConvSame ← parseVerifiedOnnx (pbWrapModel 17 gConvSame)
 
     let (expValid, hoV, woV) := refDilatedConv2d 2 6 7 3 3 3 1 1 2 2 0 0 0 0 1 xIn2 wDense (some bDense)
     let shOutV : Shape4D := { n := 1, c := 3, h := hoV, w := woV }
@@ -819,7 +819,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbAttrInts "dilations" #[2, 2],
         pbAttrString "auto_pad" "VALID"
       ]]
-    let mConvValid ← parseOnnx (pbWrapModel 17 gConvValid)
+    let mConvValid ← parseVerifiedOnnx (pbWrapModel 17 gConvValid)
 
     -- 8b. Depthwise Dilated Conv2d: [1, 4, 6, 6], W [4, 1, 3, 3], group=4, d=[2, 2], SAME_UPPER
     let shDw : Shape4D := { n := 1, c := 4, h := 6, w := 6 }
@@ -838,7 +838,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbAttrInt "group" 4,
         pbAttrString "auto_pad" "SAME_UPPER"
       ]]
-    let mConvDw ← parseOnnx (pbWrapModel 17 gConvDw)
+    let mConvDw ← parseVerifiedOnnx (pbWrapModel 17 gConvDw)
 
     -- 8c. Dilated Conv1d: [1, 2, 9], W [3, 2, 3], d=[2] -> 1x5 effective (SAME_UPPER & VALID)
     --     Note: 3D logical [1, C, L] maps to physical ANE [1, C, 1, L]
@@ -857,7 +857,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbAttrInts "dilations" #[2],
         pbAttrString "auto_pad" "SAME_UPPER"
       ]]
-    let m1dSame ← parseOnnx (pbWrapModel 17 g1dSame)
+    let m1dSame ← parseVerifiedOnnx (pbWrapModel 17 g1dSame)
 
     let (exp1dValid, _, wo1V) := refDilatedConv2d 2 1 9 3 1 3 1 1 1 2 0 0 0 0 1 xIn1d w1d (some b1d)
     let shOut1dV : Shape4D := { n := 1, c := 3, h := 1, w := wo1V }
@@ -868,7 +868,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbAttrInts "dilations" #[2],
         pbAttrString "auto_pad" "VALID"
       ]]
-    let m1dValid ← parseOnnx (pbWrapModel 17 g1dValid)
+    let m1dValid ← parseVerifiedOnnx (pbWrapModel 17 g1dValid)
 
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push (fun () => do
@@ -898,7 +898,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbF32Tensor "r" #[] #[0.5], pbBoolTensor "tm" #[] #[true]]
       #[pbNode "Dropout" "d0" #["x", "r", "tm"] #["y"]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "training_mode=true")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Dropout: consumed 2nd mask output rejected" (do
@@ -908,7 +908,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
         pbNode "Dropout" "d0" #["x"] #["t", "mask"],
         pbNode "Add" "a0" #["t", "mask"] #["y"]
       ]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "mask output")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg GroupNorm: num_groups not dividing C rejected" (do
@@ -916,7 +916,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 8, 2, 2]] #[pbVI "y" #[1, 8, 2, 2]]
       #[pbF32Tensor "sc" #[8] (Array.replicate 8 1.0), pbF32Tensor "b" #[8] (Array.replicate 8 0.0)]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 3]]
-    compileOnnx (← parseOnnx (pbWrapModel 21 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 21 g)) { target := .h17 }
   ) "divisible")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg GroupNorm: num_groups <= 0 rejected" (do
@@ -924,7 +924,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[pbF32Tensor "sc" #[4] (Array.replicate 4 1.0), pbF32Tensor "b" #[4] (Array.replicate 4 0.0)]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 0]]
-    compileOnnx (← parseOnnx (pbWrapModel 21 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 21 g)) { target := .h17 }
   ) "num_groups")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg GroupNorm: mismatched scale/B shapes rejected" (do
@@ -932,7 +932,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 8, 2, 2]] #[pbVI "y" #[1, 8, 2, 2]]
       #[pbF32Tensor "sc" #[8] (Array.replicate 8 1.0), pbF32Tensor "b" #[2] (Array.replicate 2 0.0)]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 21 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 21 g)) { target := .h17 }
   ) "mismatched")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg GroupNorm: invalid scale/B length rejected" (do
@@ -940,7 +940,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 8, 2, 2]] #[pbVI "y" #[1, 8, 2, 2]]
       #[pbF32Tensor "sc" #[4] (Array.replicate 4 1.0), pbF32Tensor "b" #[4] (Array.replicate 4 0.0)]
       #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2]]
-    compileOnnx (← parseOnnx (pbWrapModel 21 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 21 g)) { target := .h17 }
   ) "incompatible")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg InstanceNorm: negative epsilon rejected" (do
@@ -948,21 +948,21 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[pbF32Tensor "sc" #[4] (Array.replicate 4 1.0), pbF32Tensor "b" #[4] (Array.replicate 4 0.0)]
       #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" (-1e-5)]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "epsilon")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Celu: alpha <= 0 rejected" (do
     let g := pbGraph "celu_a0"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Celu" "c0" #["x"] #["y"] #[pbAttrFloat "alpha" 0.0]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "alpha must be finite and > 0")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Shrink: lambd < 0 rejected" (do
     let g := pbGraph "shrink_neg_lam"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Shrink" "s0" #["x"] #["y"] #[pbAttrFloat "lambd" (-0.25)]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "lambd must be finite and >= 0")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Gather: out-of-bounds index rejected" (do
@@ -970,7 +970,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
       #[pbI64Tensor "idx" #[2] #[0, 4]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "out of range")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Gather: batch-axis 0 with len != 1 rejected" (do
@@ -978,14 +978,14 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[2, 4, 2, 2]]
       #[pbI64Tensor "idx" #[2] #[0, 0]]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 0]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "batch axis 0")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Gather: dynamic runtime indices rejected" (do
     let g := pbGraph "gather_dyn"
       #[pbVI "x" #[1, 4, 2, 2], pbVI "idx" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 2, 2]] #[]
       #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "constant integer tensor")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Conv: non-positive dilations rejected" (do
@@ -993,7 +993,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
       #[pbVI "x" #[1, 2, 4, 4]] #[pbVI "y" #[1, 2, 4, 4]]
       #[pbF32Tensor "w" #[2, 2, 3, 3] (Array.replicate 36 0.25)]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"] #[pbAttrInts "dilations" #[0, 2]]]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "dilations must be 2 positive ints")
 
   tasks := tasks.push (fun () => checkErr "phaseE neg Conv: quantized dilated weight rejected" (do
@@ -1010,7 +1010,7 @@ public def runNormActGatherE2ETests (parallel : Bool := true) : IO (Array TestRe
           pbAttrString "auto_pad" "SAME_UPPER"
         ]
       ]
-    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
+    compileOnnx (← parseVerifiedOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "quantized dilated weights")
 
   runTasks parallel tasks

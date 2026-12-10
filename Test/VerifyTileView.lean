@@ -22,6 +22,7 @@ open Vane.Backend.SpatialTile
 open Vane.VerifyTile
 open Vane.VerifyTileView
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -236,7 +237,7 @@ private def lowerUnetD2sOnnx (target : Target := .h17) : Except String LowerResu
       pbNode "Conv" "head" #["merged", "w_out", "b_out"] #["y"]
         #[pbAttrInts "pads" #[1, 1, 1, 1]]
     ]
-  let model ← parseOnnx (pbWrapModel 17 gb)
+  let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
   lowerOnnx model { target := target, allowViewOps := true }
 
 public def runVerifyTileViewTests (parallel : Bool := true) : IO (Array TestResult) := do
@@ -285,7 +286,7 @@ public def runVerifyTileViewTests (parallel : Bool := true) : IO (Array TestResu
         pbNode "SpaceToDepth" "s2d" #["c1_out"] #["s2d_out"] #[pbAttrInt "blocksize" 2],
         pbNode "Conv" "c2" #["s2d_out", "w2", "b2"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
       ]
-    let model ← parseOnnx (pbWrapModel 17 gb)
+    let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let lowered ← lowerOnnx model { target := .h17, allowViewOps := true }
     let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
     let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
@@ -321,7 +322,7 @@ public def runVerifyTileViewTests (parallel : Bool := true) : IO (Array TestResu
             pbAttrString "nearest_mode" "floor"],
         pbNode "Conv" "c2" #["up_out", "w2", "b2"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
       ]
-    let model ← parseOnnx (pbWrapModel 17 gb)
+    let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
     let lowered ← lowerOnnx model { target := .h17, allowViewOps := true }
     let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
     let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!

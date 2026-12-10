@@ -340,7 +340,7 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
   --    int4+gelu, int8+sigmoid, pal4+exp fuse into 1 NE task; int8+exp stays 2 tasks and still passes strict-verified!
   (fun () => checkOk "v2-strict phase-b e2e fusion: fuseConvActCore + compileOnnx --quantize --strict-verified fuse legal LUTs into 1 task and keep int8+exp as 2 tasks" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
-    let model := mkSingleConvGeluOnnx
+    let model ← Vane.Frontend.VerifiedOnnxModel.sealOnnxModel mkSingleConvGeluOnnx
     for tgt in #[Target.h16, Target.h17] do
       -- CoreFuse: int4+gelu -> 1 task
       checks := checks.push fun () => do

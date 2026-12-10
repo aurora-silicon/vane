@@ -13,6 +13,7 @@ open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -303,7 +304,7 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       pbNode "BatchNormalization" "bn0" #["c0", "scale", "bn_b", "mean", "var"] #["bn_out"]
         #[pbAttrFloat "epsilon" 1e-5],
       pbNode "Relu" "relu0" #["bn_out"] #["y"]]
-  let mBnRelu ← parseOnnx (pbWrapModel 17 gBnRelu)
+  let mBnRelu ← parseVerifiedOnnx (pbWrapModel 17 gBnRelu)
   let tagErr {α : Type} (tag : String) (e : Except String α) : Except String α :=
     match e with | .ok v => .ok v | .error msg => .error s!"[{tag}] {msg}"
   let coBnStrict ← tagErr "C1-strict" (compileOnnx mBnRelu { target := .h16 })
@@ -338,7 +339,7 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w"] #["c0"],
       pbNode "Add" "add0" #["c0", "b4d"] #["c1"],
       pbNode "Gelu" "gelu0" #["c1"] #["y"]]
-  let mAddGelu ← parseOnnx (pbWrapModel 20 gAddGelu)
+  let mAddGelu ← parseVerifiedOnnx (pbWrapModel 20 gAddGelu)
   let coAgStrict ← tagErr "C2-strict" (compileOnnx mAddGelu { target := .h16 })
   if coAgStrict.compiled.taskCount != 1 then
     throw s!"C2 Conv+Add([1,C,1,1])+Gelu: expected 1 task, got {coAgStrict.compiled.taskCount}"
@@ -360,7 +361,7 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Sigmoid" "sig0" #["c0"] #["s0"],
       pbNode "Mul" "mul0" #["c0", "s0"] #["y"]]
-  let mConvSilu ← parseOnnx (pbWrapModel 17 gConvSilu)
+  let mConvSilu ← parseVerifiedOnnx (pbWrapModel 17 gConvSilu)
   let coCsStrict ← tagErr "C3-strict" (compileOnnx mConvSilu { target := .h16 })
   if coCsStrict.compiled.taskCount != 1 then
     throw s!"C3 Conv+x*Sigmoid(x): expected 1 task, got {coCsStrict.compiled.taskCount}"
@@ -380,7 +381,7 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
     #[pbNode "Transpose" "tr_k" #["k"] #["kt"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
       pbNode "MatMul" "mm0" #["q", "kt"] #["scores"],
       pbNode "Div" "div0" #["scores", "scale"] #["y"]]
-  let mSdpa ← parseOnnx (pbWrapModel 17 gSdpa)
+  let mSdpa ← parseVerifiedOnnx (pbWrapModel 17 gSdpa)
   let coSdpaStrict ← tagErr "C4-strict" (compileOnnx mSdpa { target := .h16 })
   if coSdpaStrict.lowered.coreGraph.nodes.size != 1 then
     throw s!"C4 SDPA Q@K^T/sqrt(d): expected 1 core node, got nodes={coSdpaStrict.lowered.coreGraph.nodes.size}"
@@ -443,7 +444,7 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       pbF32Tensor "b" #[4] bConv]
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Gelu" "gelu0" #["c0"] #["y"]]
-  let mConvGelu ← parseOnnx (pbWrapModel 20 gConvGelu)
+  let mConvGelu ← parseVerifiedOnnx (pbWrapModel 20 gConvGelu)
   let coCgStrict ← tagErr "C5a-strict" (compileOnnx mConvGelu { target := .h16 })
   let coCgNoFuse ← tagErr "C5a-strict-nofuse" (compileOnnx mConvGelu { target := .h16, noFuse := true })
   if coCgStrict.compiled.taskCount != 1 || coCgNoFuse.compiled.taskCount <= 1 then
@@ -469,7 +470,7 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Gelu" "gelu0" #["c0"] #["g0"],
       pbNode "HardSigmoid" "hs0" #["g0"] #["y"] #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.0]]
-  let mConvGeluHs ← parseOnnx (pbWrapModel 20 gConvGeluHs)
+  let mConvGeluHs ← parseVerifiedOnnx (pbWrapModel 20 gConvGeluHs)
   let coCghStrict ← tagErr "C5b-strict" (compileOnnx mConvGeluHs { target := .h16 })
   let coCghNoFuse ← tagErr "C5b-strict-nofuse" (compileOnnx mConvGeluHs { target := .h16, noFuse := true })
   if coCghStrict.compiled.taskCount != 2 || coCghNoFuse.compiled.taskCount != 3 then

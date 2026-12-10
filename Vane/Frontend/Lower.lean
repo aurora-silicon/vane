@@ -1,10 +1,7 @@
 module
 
-public import Vane.Frontend.Onnx
+public import Vane.Frontend.VerifiedOnnxModel
 import Vane.Frontend.VerifiedOp
-import Vane.Frontend.VerifiedOpWave3
-import Vane.Frontend.VerifiedOpWave5
-import Vane.Frontend.VerifiedOpWave6
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 public import Vane.Frontend.SafeTensors
@@ -27,7 +24,7 @@ open Vane.View
 open Vane.Matmul
 open Vane.Graph
 open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.VerifiedOp
 open Vane.Frontend.VerifiedOpWave2
 open Vane.Frontend.VerifiedOpWave3
@@ -329,10 +326,17 @@ private def validateFiniteFp16ScalarLower (v : Float) (ctx : String) : Except St
     throw s!"{ctx}: scalar {v} overflows finite fp16 range"
   pure h
 
-private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
+private def nodeNameOrOut (nd : VerifiedOnnxNode) (idx : Nat) : String :=
   if !nd.name.isEmpty then nd.name
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
-  else s!"{nd.opType.toLower}_{idx}"
+  else s!"{nd.op.opTypeName.toLower}_{idx}"
+
+private def requireVerifiedNodeOut (nd : VerifiedOnnxNode) (aliases : Array (String × String))
+    (ctx : String) : Except String (Array String × String) := do
+  if nd.outputs.isEmpty || nd.outputs[0]!.isEmpty then
+    throw s!"{ctx}: missing output tensor name"
+  let inps := nd.inputs.map fun s => if s.isEmpty then "" else resolveAliasStr aliases s
+  pure (inps, nd.outputs[0]!)
 
 -- Callers must pass non-empty `steps` (`steps.size > 0`, since `outVid := baseId + steps.size - 1`).
 private def emitTypedCoreSteps (lbl : String) (xVid baseId : ValueId)
@@ -1438,12 +1442,10 @@ private def materializeFoldedConstOutputIR
   tyOf := tyOf.push (cVid, cTy) |>.push (vOut, outTy)
   pure (vOut, nodes, tyOf, nextId, sfUsed, sfCounted)
 
-/-- Decode an `OnnxModel` + optional `SafeTensorsFile` mechanically into a typed
+/-- Decode a sealed `VerifiedOnnxModel` + optional `SafeTensorsFile` mechanically into a typed
     `SSAGraph HighOp` (zero lookahead fusion or composite op decomposition!). -/
-def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
+def decodeOnnxToHighGraph (model : VerifiedOnnxModel) (opts : LowerOptions := {}) :
     Except String (SSAGraph HighOp × Nat × Nat) := do
-  if !model.hasGraph then
-    throw "onnx model has no graph"
   let g := model.graph
   if g.outputs.isEmpty then
     throw s!"graph '{g.name}': expected at least 1 output, got 0"
@@ -1567,13 +1569,16 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
     let ty ← getTy tyM vid ctx
     pure (vid, ty)
 
-  for idx in [:g.nodes.size] do
-    let nd := g.nodes[idx]!
+  let mut idx : Nat := 0
+  for nd in g.nodes do
+    let opName := nd.op.opTypeName
     let lbl := nodeNameOrOut nd idx
-    let ctx := s!"node '{lbl}' ({nd.opType})"
+    idx := idx + 1
+    let ctx := s!"node '{lbl}' ({opName})"
 
-    if isVerifiedConstantOp nd.opType then
-      let some (outName, payload) ← match extractVerifiedConstant? nd.opType nd.attributes nd.outputs nd.name with
+    match nd.op with
+    | .constant =>
+      let some (outName, payload) ← match extractVerifiedConstant? opName nd.attributes nd.outputs nd.name with
           | .ok r => pure r
           | .error e => throw s!"{ctx}: {e}"
         | throw s!"{ctx}: internal error: verified Constant returned none"
@@ -1591,9 +1596,9 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       | none =>
         consts := setAssoc consts cs.name cs
       elidedCount := elidedCount + 1
-    else if isVerifiedPassthroughOp nd.opType then
-      match parsePassthroughOp? nd.opType with
-      | some .identity =>
+    | .passthrough pKind =>
+      match pKind with
+      | .identity =>
         if nd.inputs.size != 1 || nd.inputs[0]!.isEmpty || nd.outputs.size != 1 || nd.outputs[0]!.isEmpty then
           throw s!"{ctx}: Identity requires 1 non-empty input and 1 non-empty output"
         let src := resolveAliasStr aliases nd.inputs[0]!
@@ -1603,7 +1608,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           throw s!"{ctx}: Identity unknown input '{nd.inputs[0]!}'"
         aliases := setAssoc aliases nd.outputs[0]! src
         elidedCount := elidedCount + 1
-      | some .dropout =>
+      | .dropout =>
         if nd.inputs.size < 1 || nd.inputs[0]!.isEmpty || nd.outputs.size < 1 || nd.outputs[0]!.isEmpty then
           throw s!"{ctx}: Dropout requires at least 1 non-empty input and 1 non-empty output"
         if nd.inputs.size > 3 && !(nd.inputs.extract 3 nd.inputs.size).all String.isEmpty then
@@ -1622,7 +1627,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let tmBs ← tmCs.toBoolMask
             if tmBs.size != 1 then
               throw s!"{ctx}: Dropout training_mode '{nd.inputs[2]!}' must be a scalar bool, got {tmBs.size} elements"
-            let _ ← (checkVerifiedPassthroughMode nd.opType (some tmBs[0]!)).mapError fun e => s!"{ctx}: {e}"
+            let _ ← (checkVerifiedPassthroughMode opName (some tmBs[0]!)).mapError fun e => s!"{ctx}: {e}"
           | none =>
             throw s!"{ctx}: Dropout non-constant training_mode '{nd.inputs[2]!}' is not supported (inference mode only)"
         if nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty then
@@ -1633,15 +1638,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             throw s!"{ctx}: Dropout mask output '{maskName}' is consumed, which is not supported (inference mode only)"
         aliases := setAssoc aliases nd.outputs[0]! src
         elidedCount := elidedCount + 1
-      | none =>
-        throw s!"{ctx}: internal error: unexpected passthrough op"
-    else
-      if nd.outputs.isEmpty || nd.outputs[0]!.isEmpty then
-        throw s!"{ctx}: missing output tensor name"
-      let inps := nd.inputs.map fun s => if s.isEmpty then "" else resolveAliasStr aliases s
-      let out0 := nd.outputs[0]!
-
-      if let some cop := (← (lowerVerifiedUnaryOpWithAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}") then
+    | .wave1Unary _ | .swish =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let some cop ← (lowerVerifiedUnaryOpWithAttrs? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified unary op returned none"
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
         let outVid := nextId; nextId := nextId + 1
@@ -1650,7 +1650,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-      else if let some bop := lowerVerifiedBinaryOp? nd.opType then
+    | .wave1Binary _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let some bop := lowerVerifiedBinaryOp? opName
+          | throw s!"{ctx}: internal error: verified binary op returned none"
         if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
         let resolveOperand := fun (nm : String) (valM : Array (String × ValueId))
             (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId)
@@ -1683,7 +1686,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, outTy)
         valOf := setAssoc valOf out0 outVid
-      else if let some pKind := parseParamUnaryCoreOp? nd.opType then
+    | .paramUnary pKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         let (xVid, xTy, optMin?, optMax?) ← match pKind with
           | .clip =>
             if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
@@ -1715,7 +1719,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             if inps.size != 1 then throw s!"{ctx}: expected 1 input"
             let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
             pure (xv, xt, none, none)
-        let some cop ← (lowerVerifiedParamUnaryCoreOp? nd.opType nd.attributes optMin? optMax?).mapError fun e => s!"{ctx}: {e}"
+        let some cop ← (lowerVerifiedParamUnaryCoreOp? opName nd.attributes optMin? optMax?).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified param unary op returned none"
         let outVid := nextId; nextId := nextId + 1
         nodes := nodes.push {
@@ -1723,7 +1727,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-      else if let some hKind := parseHighUnaryOp? nd.opType then
+    | .highUnary hKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         let (xVid, xTy, optExp?) ← match hKind with
           | .gelu =>
             if inps.size != 1 then throw s!"{ctx}: expected 1 input"
@@ -1738,7 +1743,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               throw s!"{ctx}: Pow exponent '{inps[1]!}' must be scalar, got shape {expCs.dims.toList}"
             let expVals ← expCs.float64s
             pure (xv, xt, some expVals[0]!)
-        let some hop ← (lowerVerifiedHighUnaryOp? nd.opType nd.attributes optExp?).mapError fun e => s!"{ctx}: {e}"
+        let some hop ← (lowerVerifiedHighUnaryOp? opName nd.attributes optExp?).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified high unary op returned none"
         let outVid := nextId; nextId := nextId + 1
         nodes := nodes.push {
@@ -1749,15 +1754,18 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-      else if let some steps := (← (lowerVerifiedCompositeUnaryCoreOp? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}") then
-        if inps.size != 1 then throw s!"{ctx}: {nd.opType} expects 1 input, got {inps.size}"
+    | .compositeUnary _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let some steps ← (lowerVerifiedCompositeUnaryCoreOp? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified composite unary op returned none"
+        if inps.size != 1 then throw s!"{ctx}: {opName} expects 1 input, got {inps.size}"
         match lookupAssoc consts inps[0]! with
         | some cs =>
           if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
             sfUsed := sfUsed + 1
             sfCounted := sfCounted.push inps[0]!
           let vals ← cs.numericFloat64s
-          let some outVals := evalCompositeUnaryConstF64? nd.opType nd.attributes vals
+          let some outVals := evalCompositeUnaryConstF64? opName nd.attributes vals
             | throw s!"{ctx}: internal error: verified composite unary const-fold returned none"
           consts := setAssoc consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
           elidedCount := elidedCount + 1
@@ -1777,7 +1785,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf.push (stepVid, xTy)
           nextId := baseId + steps.size
           valOf := setAssoc valOf out0 (baseId + steps.size - 1)
-      else if let some cmpKind := parseCompareOp? nd.opType then
+    | .compare cmpKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
         let aConst? := lookupAssoc consts inps[0]!
         let bConst? := lookupAssoc consts inps[1]!
@@ -1849,7 +1858,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           match logicalToShape4D outShape "Compare" with
           | .ok _ => pure ()
           | .error e => throw s!"{ctx}: {e}"
-          let some steps := lowerVerifiedCompareOp? nd.opType
+          let some steps := lowerVerifiedCompareOp? opName
             | throw s!"{ctx}: internal error: verified compare op returned none"
           let outTy : TensorType := { shape := outShape, dtype := .fp16 }
           let baseId := nextId
@@ -1867,7 +1876,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf.push (stepVid, outTy)
           nextId := baseId + steps.size
           valOf := setAssoc valOf out0 (baseId + steps.size - 1)
-      else if let some logicKind := parseLogicOp? nd.opType then
+    | .logic logicKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         match logicKind with
         | .not =>
           if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
@@ -1881,7 +1891,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             elidedCount := elidedCount + 1
           | none =>
             let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-            let some (_, steps) := lowerVerifiedLogicOp? nd.opType
+            let some (_, steps) := lowerVerifiedLogicOp? opName
               | throw s!"{ctx}: internal error: verified logic op returned none"
             let outTy : TensorType := { shape := xTy.shape, dtype := .fp16 }
             let baseId := nextId
@@ -1926,7 +1936,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             | .error e => throw s!"{ctx}: {e}"
             let outTy : TensorType := { shape := outShape, dtype := .fp16 }
             if aTy0.shape == outShape && bTy0.shape == outShape then
-              let some (_, steps) := lowerVerifiedLogicOp? nd.opType
+              let some (_, steps) := lowerVerifiedLogicOp? opName
                 | throw s!"{ctx}: internal error: verified logic op returned none"
               let baseId := nextId
               for k in [:steps.size] do
@@ -2082,7 +2092,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               tyOf := tyOf.push (stepVid, outTy)
             nextId := baseId + cSteps.size
             valOf := setAssoc valOf out0 (baseId + cSteps.size - 1)
-      else if isVerifiedWhereOp nd.opType then
+    | .whereOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 3 then throw s!"{ctx}: Where requires 3 inputs (condition, X, Y), got {inps.size}"
         let cConst? := lookupAssoc consts inps[0]!
         let xConst? := lookupAssoc consts inps[1]!
@@ -2145,7 +2156,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let (cVid, _) ← lookupRuntime valOf tyOf inps[0]! ctx
             let (xVid, _) ← lookupRuntime valOf tyOf inps[1]! ctx
             let (yVid, _) ← lookupRuntime valOf tyOf inps[2]! ctx
-            let some steps := lowerVerifiedWhereOp? nd.opType
+            let some steps := lowerVerifiedWhereOp? opName
               | throw s!"{ctx}: internal error: verified Where returned none"
             let baseId := nextId
             for k in [:steps.size] do
@@ -2368,7 +2379,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             }
             tyOf := tyOf.push (outVid, outTy)
             valOf := setAssoc valOf out0 outVid
-      else if isVerifiedPReluOp nd.opType then
+    | .prelu =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 2 || inps[0]!.isEmpty || inps[1]!.isEmpty then
           throw s!"{ctx}: PRelu requires 2 inputs (X, slope), got {inps.size}"
         let xConst? := lookupAssoc consts inps[0]!
@@ -2421,7 +2433,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           match logicalToShape4D outShape "PRelu" with
           | .ok _ => pure ()
           | .error e => throw s!"{ctx}: {e}"
-          let some steps := lowerVerifiedPReluOp? nd.opType
+          let some steps := lowerVerifiedPReluOp? opName
             | throw s!"{ctx}: internal error: verified PRelu returned none"
           let baseId := nextId
           for k in [:steps.size] do
@@ -2438,7 +2450,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf.push (stepVid, xTy)
           nextId := baseId + steps.size
           valOf := setAssoc valOf out0 (baseId + steps.size - 1)
-      else if isVerifiedCastOp nd.opType then
+    | .cast =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 1 then throw s!"{ctx}: Cast requires 1 input, got {inps.size}"
         let tgt ← (classifyCastTarget? nd.attributes).mapError fun e => s!"{ctx}: {e}"
         match lookupAssoc consts inps[0]! with
@@ -2451,7 +2464,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           consts := setAssoc consts out0 folded
           elidedCount := elidedCount + 1
         | none =>
-          let some steps ← (lowerVerifiedCastRuntime? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          let some steps ← (lowerVerifiedCastRuntime? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
             | throw s!"{ctx}: internal error: verified Cast returned none"
           let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
           if steps.isEmpty then
@@ -2473,7 +2486,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               tyOf := tyOf.push (stepVid, outTy)
             nextId := baseId + steps.size
             valOf := setAssoc valOf out0 (baseId + steps.size - 1)
-      else if (parseReduceOp? nd.opType).isSome then
+    | .reduce _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
         let optAxesInput? ← match nd.attrInts? "axes" with
@@ -2484,7 +2498,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
                 | throw s!"{ctx}: axes input '{inps[1]!}' must be a constant int64 tensor"
               pure (some (← ac.int64s))
             else pure none
-        let some plan ← (lowerVerifiedReduceOp? nd.opType nd.attributes optAxesInput? xTy.shape).mapError fun e => s!"{ctx}: {e}"
+        let some plan ← (lowerVerifiedReduceOp? opName nd.attributes optAxesInput? xTy.shape).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified reduce op returned none"
         match plan with
         | .noop _ =>
@@ -2497,10 +2511,11 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           }
           tyOf := tyOf.push (outVid, outTy)
           valOf := setAssoc valOf out0 outVid
-      else if isVerifiedSoftmaxOp nd.opType then
+    | .softmax =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some hop ← (lowerVerifiedSoftmaxOp? nd.opType nd.attributes legacySoftmax xTy.shape).mapError fun e => s!"{ctx}: {e}"
+        let some hop ← (lowerVerifiedSoftmaxOp? opName nd.attributes legacySoftmax xTy.shape).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified Softmax returned none"
         let outVid := nextId; nextId := nextId + 1
         nodes := nodes.push {
@@ -2511,19 +2526,21 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-      else if isVerifiedLogSoftmaxOp nd.opType then
+    | .logSoftmax =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 1 then throw s!"{ctx}: LogSoftmax expects 1 input, got {inps.size}"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some steps ← (lowerVerifiedLogSoftmaxOp? nd.opType nd.attributes legacySoftmax opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
+        let some steps ← (lowerVerifiedLogSoftmaxOp? opName nd.attributes legacySoftmax opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified LogSoftmax returned none"
         let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
         nodes := nodes'
         tyOf := tyOf'
         nextId := nextId'
         valOf := setAssoc valOf out0 outVid
-      else if (parseArgExtremumOp? nd.opType).isSome then
+    | .argExtremum _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
-        let some va ← (validateArgExtremumAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}"
+        let some va ← (validateArgExtremumAttrs? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
         match lookupAssoc consts inps[0]! with
         | some cs =>
@@ -2531,10 +2548,10 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
           let rank := cs.dims.size
           if rank == 0 then
-            throw s!"{ctx}: {nd.opType} requires rank >= 1 input, got scalar"
+            throw s!"{ctx}: {opName} requires rank >= 1 input, got scalar"
           let axInt := if va.axisRaw < 0 then va.axisRaw + (rank : Int) else va.axisRaw
           if axInt < 0 || axInt >= (rank : Int) then
-            throw s!"{ctx}: {nd.opType} axis {va.axisRaw} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
+            throw s!"{ctx}: {opName} axis {va.axisRaw} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
           let isMax := va.kind == .argMax
           let (outShape, outInts) ← match ← cs.exactInt64s? with
             | some ints =>
@@ -2556,14 +2573,15 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           elidedCount := elidedCount + 1
         | none =>
           let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-          let some steps ← (lowerVerifiedArgExtremumOp? nd.opType nd.attributes opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          let some steps ← (lowerVerifiedArgExtremumOp? opName nd.attributes opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
             | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
           let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
           nodes := nodes'
           tyOf := tyOf'
           nextId := nextId'
           valOf := setAssoc valOf out0 outVid
-      else if let some vcKind := parseViewCoreOp? nd.opType then
+    | .viewCore vcKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         match vcKind with
         | .reshape =>
           if inps.size != 2 then throw s!"{ctx}: Reshape requires 2 inputs (data, shape)"
@@ -2686,7 +2704,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           }
           tyOf := tyOf.push (outVid, outTy)
           valOf := setAssoc valOf out0 outVid
-      else if let some ptKind := parsePartitionOp? nd.opType then
+    | .partition ptKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         match ptKind with
         | .concat =>
           if inps.size < 2 then throw s!"{ctx}: Concat requires at least 2 inputs, got {inps.size}"
@@ -2775,7 +2794,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           }
           tyOf := tyOf.push (outVid, outTy)
           valOf := setAssoc valOf out0 outVid
-      else if let some rpKind := parseRepPadOp? nd.opType then
+    | .repPad rpKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         match rpKind with
         | .expand =>
           if inps.size != 2 then throw s!"{ctx}: Expand requires 2 inputs (input, shape)"
@@ -2878,7 +2898,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
-      else if let some slKind := parseSpatialLayoutOp? nd.opType then
+    | .spatialLayout slKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         match slKind with
         | .depthToSpace =>
           if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
@@ -2915,7 +2936,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             valOf := setAssoc valOf out0 outVid
         | .resize | .upsample =>
           let isUpsample := slKind == .upsample
-          if inps.size < 1 then throw s!"{ctx}: {nd.opType} missing data input"
+          if inps.size < 1 then throw s!"{ctx}: {opName} missing data input"
           if !isUpsample then
             if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
               throw s!"{ctx}: Resize expects at most 4 inputs (X, roi, scales, sizes), got {inps.size}"
@@ -2958,7 +2979,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           else
             if !opts.allowViewOps then
               let mName := if plan.mode == .linear then "linear" else "nearest"
-              throw s!"{ctx}: {nd.opType} mode='{mName}' with scales=({plan.sh},{plan.sw}) requires --allow-view-ops=true"
+              throw s!"{ctx}: {opName} mode='{mName}' with scales=({plan.sh},{plan.sw}) requires --allow-view-ops=true"
             let steps ← match plan.mode with
               | .linear =>
                 match lowerBilinearResize2xSteps xTy0.dtype plan with
@@ -2971,7 +2992,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
             nodes := nodes'; tyOf := tyOf'; nextId := nextId'
             valOf := setAssoc valOf out0 outVid
-      else if let some convOp := parseConvOp? nd.opType then
+    | .conv convOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         -- Proof-gated Wave 6 convolution lowering (`Conv`, `ConvTranspose`):
         -- 2D standard `Conv` plan/shape + core step (`buildConv2dCoreWave6Steps`) and
         -- `ConvTranspose` plan/pad/polyphase-axis geometry validated by `Vane.Proofs.wave6_conv_sound`.
@@ -3058,7 +3080,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           tyOf := tyOf'
           nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
           valOf := setAssoc valOf out0 outVid
-      else if let some poolOp := parsePoolOp? nd.opType then
+    | .pool poolOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         -- Proof-gated Wave 6 pooling lowering (`MaxPool`, `AveragePool`, `GlobalAveragePool`,
         -- `GlobalMaxPool`): plan/shape + emitted step (`buildLocalPoolWave6Steps`,
         -- `buildGlobalPoolWave6Steps`) validated by `Vane.Proofs.wave6_pool_sound`.
@@ -3087,7 +3110,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           tyOf := tyOf'
           nextId := nid'
           valOf := setAssoc valOf out0 outVid
-      else if let some linOp := parseLinearOp? nd.opType then
+    | .linear linOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         -- Proof-gated Wave 6 linear lowering (`Gemm`, `MatMul`):
         -- plan/shape + core emitted steps (`buildGemmCoreWave6Steps`,
         -- `buildStaticMatMulCoreWave6Steps`, `buildDynamicMatMulWave6Steps`) validated by
@@ -3135,7 +3159,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf'
             nextId := nid'
             valOf := setAssoc valOf out0 outVid
-      else if let some normOp := parseNormOp? nd.opType then
+    | .norm normOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         -- Proof-gated Wave 6 normalization lowering (`BatchNormalization`, `LayerNormalization`,
         -- `RMSNormalization`, `SimplifiedLayerNormalization`, `InstanceNormalization`,
         -- `GroupNormalization`):
@@ -3334,7 +3359,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           tyOf := tyOf'
           nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
           valOf := setAssoc valOf out0 outVid
-      else if isVerifiedGatherOp nd.opType then
+    | .gather =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         -- Proof-gated Wave 6 `Gather` lowering (constant folding + verified runtime 4D gather):
         -- output shape, contiguous-run coalescing, and direct axis-run step builder
         -- (`buildAxisGatherRunsWave6Steps`, incl. full-axis passthrough & repeated-slice reuse)
@@ -3380,7 +3406,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf'
             nextId := nid'
             valOf := setAssoc valOf out0 outVid
-      else if isVerifiedDequantizeLinearOp nd.opType then
+    | .dequantizeLinear =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         -- Proof-gated Wave 6 `DequantizeLinear` lowering:
         -- plan/shape/zero-point expansion + 2-node step emission (`dequantizeLinearStepsWave6`)
         -- validated by `Vane.Proofs.wave6_dequantizeLinear_sound`.
@@ -3394,10 +3421,6 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         tyOf := tyOf'
         nextId := nid'
         valOf := setAssoc valOf out0 outVid
-      else
-      match nd.opType with
-      | other =>
-        throw s!"{ctx}: unsupported ONNX operator '{other}'"
 
   let mut outVids : Array ValueId := Array.mkEmpty g.outputs.size
   for oi in [:g.outputs.size] do
@@ -3444,8 +3467,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
 -- End-to-End ONNX -> L1 TensorIR -> L2 AneIR -> L3 MachineIR -> L4 SyncAndEmit
 -- ============================================================================
 
-/-- Lower an `OnnxModel` through L1 (`TensorIR`) → L2 (`AneIR`) into a verified `LowerResult`. -/
-def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do
+/-- Lower a sealed `VerifiedOnnxModel` through L1 (`TensorIR`) → L2 (`AneIR`) into a verified `LowerResult`. -/
+def lowerOnnx (model : VerifiedOnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do
   let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts
   let pipeCfg : PassConfig := {
     enableFusion := !opts.noFuse
@@ -3508,10 +3531,10 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     aneProgram := aneProg
   }
 
-/-- Lower an `OnnxModel` directly through L1 (`TensorIR`) → L2 (`AneIR` + SOK + rolling cascades) →
+/-- Lower a sealed `VerifiedOnnxModel` directly through L1 (`TensorIR`) → L2 (`AneIR` + SOK + rolling cascades) →
     L3 (`MachineIR` + `MemoryPlan`) → L4 (`SyncAndEmit`) into a verified HWX + 4 LOAD sections.
     Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
-def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
+def compileOnnx (model : VerifiedOnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
   let lowered ← lowerOnnx model opts
   let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode opts.allowWStrip
   let compiled := compiledMachineToGraph cm (some finalAne)
