@@ -284,7 +284,7 @@ theorem verifyNeViewTaskMulti_footprint
       rw [NeViewDstPort.extent, hIsL2, hB, hR]; exact Nat.le_refl _
     | false =>
       have hTgtNe := (hResDmaEx (beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hL))).2.1
-      cases hDir : ports.2.2 with
+      cases hDir : ports.2.2.1 with
       | true =>
         rw [hDirB hL hDir]
         have hDir1 : dirU = 1 := beq_iff_eq.mp (hDirectEq.symm.trans hDir)

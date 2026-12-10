@@ -1080,11 +1080,11 @@ theorem std_pair_footprint_mk {info : HwxInfo} {ws : Array DecodedWrite} {t task
     {isFirst isLast hpNe hpPe isNeRes expDir exactDir checkDirFloor resIsL2 direct : Bool}
     {taskLabel prefixMsg l2R1 l2RR dirLbl stgDet : String} {minAH? : Option Nat}
     {chkS1 chkSR : UInt8 → ValidatedSurface → Except String Unit}
-    {cIn hIn wIn fullH fullW cOut hOut wOut th expRow rowA rowB stageRowsIn expDrow directBytes : Nat}
+    {cIn hIn wIn fullH fullW cOut hOut wOut th expRow rowA rowB stageRowsIn expDrow directBytes resP : Nat}
     {src1Cfg : DecodedSrcPortCfg} {src1DmaTgt? resDmaTgt? : Option (UInt8 × BarTarget × Nat)}
     {src1L2Acc resL2Acc : VerifiedL2Access} {d0 d1 d2 : Array VerifiedDramAccess} {sy0 sy1 : TaskSyncInfo}
     {src dst : MemRegion} {srcStage? dstStage? : Option L2Range} {fp : VerifiedTaskFootprint}
-    (hPorts : vDecodeStdPortCfgs ws isFirst isLast hpNe hpPe taskLabel prefixMsg = .ok (src1Cfg, resIsL2, direct))
+    (hPorts : vDecodeStdPortCfgs ws isFirst isLast hpNe hpPe taskLabel prefixMsg = .ok (src1Cfg, resIsL2, direct, resP))
     (hSrc : decodeSrcMemPort info ws regSrc1Cfg "src1Cfg" regSrc1Base regSrc1ChanStride regSrc1RowStride
       regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride cIn hIn wIn "source port" = .ok src)
     (hDst : decodeResMemPort info ws cOut hOut wOut "result port" = .ok dst)

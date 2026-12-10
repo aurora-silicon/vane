@@ -45,6 +45,7 @@ Every commit in a pull request needs a `Signed-off-by: Name <email>` trailer (`g
 
 ## Repo specifics
 
+- **Prove universal (`∀`) properties, test concrete cases:** Reserve `Vane/Proofs/` for universally quantified theorems; test concrete regression witnesses (hangs, tamper cases, edge inputs) in `vane-test` instead of writing Lean kernel proofs of ground evaluations.
 - **No backwards compatibility for internal formats:** Vane has no stable ABI yet — when a unified abstraction lands (`VerifiedUnifiedChain`, `VerifiedOnnxModel`, `chain.json` v2), **delete** superseded formats/paths/flags instead of carrying shims.
 - **Enforce Lean invariants in Lean, never by regex-parsing `.lean` files:** Module, import, sealing, and TCB checks belong in Lean's type system (`private mk`, closed inductives) and compiled `.olean` inspection (`Test/Audit.lean` via `Lean.EnvironmentHeader` + `Expr` traversal).
 - **Seal production, not execution:** `vane` must never *produce* unverified code; `cmd/vane-runner` stays a thin, simple executor (no runner-side security theater).

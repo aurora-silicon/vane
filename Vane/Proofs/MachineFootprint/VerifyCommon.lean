@@ -332,8 +332,8 @@ private theorem ex_ite1 {α : Type} {c : Bool} {msg : String} {k : Unit → Exce
 
 /-- Elimination lemma for `Vane.Verify.vDecodeResPortCfg`. -/
 theorem vDecodeResPortCfg_ok {word : UInt32} {isFirst isLast : Bool} {prefixMsg : String}
-    {resIsL2 direct : Bool}
-    (h : vDecodeResPortCfg word isFirst isLast prefixMsg = .ok (resIsL2, direct)) :
+    {resIsL2 direct : Bool} {resP : Nat}
+    (h : vDecodeResPortCfg word isFirst isLast prefixMsg = .ok (resIsL2, direct, resP)) :
     ∃ mode directU,
       decodeFieldChecked resCfgMultiLayout word "mode" = .ok mode ∧
       decodeFieldChecked resCfgMultiLayout word "direct" = .ok directU ∧
@@ -380,9 +380,9 @@ theorem vDecodeSrcPortCfg_ok
 /-- Elimination lemma for `Vane.Verify.vDecodeStdPortCfgs`. -/
 theorem vDecodeStdPortCfgs_ok {ws : Array DecodedWrite}
     {isFirst isLast hasPriorNe hasPriorPe : Bool} {taskLabel prefixMsg : String}
-    {src1Cfg : DecodedSrcPortCfg} {resIsL2 direct : Bool}
+    {src1Cfg : DecodedSrcPortCfg} {resIsL2 direct : Bool} {resP : Nat}
     (h : vDecodeStdPortCfgs ws isFirst isLast hasPriorNe hasPriorPe taskLabel prefixMsg =
-          .ok (src1Cfg, resIsL2, direct)) :
+          .ok (src1Cfg, resIsL2, direct, resP)) :
     ∃ wSrc1Cfg m1V wResCfg mResV dirU,
       ws.find? (fun w => w.byteAddr == regSrc1Cfg) = some wSrc1Cfg ∧
       decodeFieldChecked (portCfgMultiLayout "src1Cfg") wSrc1Cfg.value "mode" = .ok m1V ∧
@@ -392,7 +392,7 @@ theorem vDecodeStdPortCfgs_ok {ws : Array DecodedWrite}
       decodeFieldChecked resCfgMultiLayout wResCfg.value "direct" = .ok dirU ∧
       resIsL2 = (mResV == portModeL2) ∧ direct = (dirU == 1) := by
   unfold vDecodeStdPortCfgs at h
-  obtain ⟨wS1, s1, ⟨⟩, wR, ⟨rL2, dir⟩, hS1W, hS1, _, hRW, hR, hP⟩ := ProofHelpers.except_bind_5 h
+  obtain ⟨wS1, s1, ⟨⟩, wR, ⟨rL2, dir, rP⟩, hS1W, hS1, _, hRW, hR, hP⟩ := ProofHelpers.except_bind_5 h
   cases hP
   obtain ⟨m1V, hm1V, hS1L2⟩ := vDecodeSrcPortCfg_ok hS1
   obtain ⟨mResV, dirU, hmResV, hDirU, hRL2, hDir⟩ := vDecodeResPortCfg_ok hR
