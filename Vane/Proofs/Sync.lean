@@ -259,31 +259,19 @@ private theorem latestEng_transGen_step {R : Nat → Nat → Prop}
   · subst hEq; exact hStep k hpEq hpi hpSz hpEng
   · exact Relation.TransGen.trans (hPrev p (Nat.lt_of_le_of_ne hkp hEq) hpi hpSz hpEng) (hStep p hpEq hpi hpSz hpEng)
 
-private theorem eng_l2_programOrder_chain (fps : Array VerifiedTaskFootprint) (eng : Engine) :
+/-- PE L2 program-order chain: for ANY two PE tasks `k < j < fps.size`, `HBL fps k j` holds unconditionally! -/
+theorem pe_l2_programOrder_chain (fps : Array VerifiedTaskFootprint) :
     ∀ j k, k < j → j < fps.size →
-      fps[k]!.engine = eng → fps[j]!.engine = eng → HBL fps k j := by
+      fps[k]!.engine = .pe → fps[j]!.engine = .pe → HBL fps k j := by
   intro j
   induction j using Nat.strongRecOn with
   | ind j ih =>
     intro k hkj hjSz hkEng hjEng
-    refine latestEng_transGen_step fps eng hkj hjSz hkEng (fun p hpEq hpj _ _ => ?_)
+    refine latestEng_transGen_step fps .pe hkj hjSz hkEng (fun p hpEq hpj _ _ => ?_)
       (fun p hkp hpj hpSz hpEng => ih p hpj k hkp hpSz hkEng hpEng)
     apply Relation.TransGen.single; unfold stepHBL
     rw [not_lt_and_lt_eq_false hpj hjSz]; simp only [Bool.false_eq_true, ↓reduceIte]
-    cases eng <;>
-      simp only [hjEng, hpEq, engine_beq_self, beq_self_eq_true, Bool.and_self, Bool.or_true, Bool.true_or]
-
-/-- PE L2 program-order chain: for ANY two PE tasks `k < j < fps.size`, `HBL fps k j` holds unconditionally! -/
-theorem pe_l2_programOrder_chain (fps : Array VerifiedTaskFootprint) :
-    ∀ j k, k < j → j < fps.size →
-      fps[k]!.engine = .pe → fps[j]!.engine = .pe → HBL fps k j :=
-  eng_l2_programOrder_chain fps .pe
-
-/-- NE L2 program-order chain: for ANY two NE tasks `k < j < fps.size`, `HBL fps k j` holds unconditionally! -/
-theorem ne_l2_programOrder_chain (fps : Array VerifiedTaskFootprint) :
-    ∀ j k, k < j → j < fps.size →
-      fps[k]!.engine = .ne → fps[j]!.engine = .ne → HBL fps k j :=
-  eng_l2_programOrder_chain fps .ne
+    simp only [hjEng, hpEq, engine_beq_self, beq_self_eq_true, Bool.and_self, Bool.or_true]
 
 /-- Setting `0x4104` `src1WaitNe5` establishes a direct whole-task `HB` edge
     from EVERY earlier NE task `k < i`. -/
@@ -476,8 +464,7 @@ theorem cleanupFootprints_preserves_stepHBL (fps : Array VerifiedTaskFootprint) 
   by_cases hlt : j < i ∧ i < fps.size
   · rw [not_lt_and_lt_eq_false hlt.1 hlt.2]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [cleanupFootprints_getElem! fps i hlt.2,
-        cleanupFootprints_vLatestEngBefore, cleanupFootprints_vLatestEngBefore]
+    rw [cleanupFootprints_getElem! fps i hlt.2, cleanupFootprints_vLatestEngBefore]
   · rw [not_lt_and_lt_eq_true hlt]; rfl
 
 /-- `cleanupRedundantHandoffs` preserves `HB` and `HBL` relations identically! -/
@@ -542,11 +529,13 @@ theorem syncDramWantDepKind_one_or_two
     let dk := syncDramWantDepKind pre ti i b
     dk = 1 ∨ dk = 2 := by
   unfold syncDramWantDepKind
-  cases (b.resource == .scratch)
-  · exact Or.inr rfl
-  · cases (ti.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi)
+  cases (ti.engine == .ne && ti.isNeCompute)
+  · cases (b.resource == .scratch)
     · exact Or.inr rfl
-    · exact Or.inl rfl
+    · cases (ti.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi)
+      · exact Or.inr rfl
+      · exact Or.inl rfl
+  · exact Or.inl rfl
 
 /-- Real `syncDramPairSatisfied` (checked inside `computeSynchronization`) implies
     `Vane.Verify.vDramPairOrdered = true` under the exact footprint port invariants:
@@ -574,23 +563,53 @@ theorem syncDramPairSatisfied_implies_vDramPairOrdered
     | some _ => rw [hExt] at hSat; exact hSat
   | false =>
     rw [bool_ite_f]; rw [hK, bool_ite_f] at hSat
-    cases hNeS1 : (fps[i]!.engine == .ne && b.port == .src1Dma) with
+    cases hNeComp : (fps[i]!.engine == .ne && fps[i]!.isNeCompute && b.port == .src1Dma) with
     | true =>
-      rw [bool_ite_t]; rw [hNeS1, bool_ite_t] at hSat
-      have hNS := (Bool.and_eq_true _ _).mp hNeS1
-      obtain ⟨hAW, hDma⟩ := hNeSrc1 (engine_beq_eq hNS.1) (dramPort_beq_eq hNS.2)
-      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hSat
-      rw [hAW, Bool.true_and, Bool.or_eq_true]
-      rcases hSat.2 with hHb | ⟨⟨⟨hDkEq, hDist0⟩, hRaw⟩, hHbEq⟩
-      · exact Or.inl hHb
-      · right
-        have hDk12 : (fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) = true := by
-          rw [hDkEq]; rcases syncDramWantDepKind_one_or_two pre fps[i]! i b with h1 | h1 <;> (rw [h1]; rfl)
-        unfold vDramRawKind; dsimp only; rw [hDma, hDk12, hDist0, hRaw]
-        simp only [beq_self_eq_true, Bool.true_and, Bool.and_true, Bool.or_eq_true, beq_iff_eq]; exact hHbEq
+      rw [bool_ite_t]; rw [hNeComp, bool_ite_t] at hSat
+      have hNC := (Bool.and_eq_true _ _).mp hNeComp
+      have hNC1 := (Bool.and_eq_true _ _).mp hNC.1
+      obtain ⟨hAW, hDma⟩ := hNeSrc1 (engine_beq_eq hNC1.1) (dramPort_beq_eq hNC.2)
+      unfold vNeComputeSrc1Barrier; dsimp only
+      rw [hAW, hNC1.1, hNC1.2, hDma]
+      simpa only [Bool.true_and] using hSat
     | false =>
-      rw [bool_ite_f]; rw [hNeS1, bool_ite_f] at hSat
-      exact hSat
+      rw [bool_ite_f]; rw [hNeComp, bool_ite_f] at hSat
+      cases hNeS1 : (fps[i]!.engine == .ne && b.port == .src1Dma) with
+      | true =>
+        rw [bool_ite_t]; rw [hNeS1, bool_ite_t] at hSat
+        have hNS := (Bool.and_eq_true _ _).mp hNeS1
+        have hNotComp : (fps[i]!.engine == .ne && fps[i]!.isNeCompute) = false := by
+          cases hC : fps[i]!.isNeCompute with
+          | false => rw [Bool.and_false]
+          | true => rw [hNS.1, hC, hNS.2] at hNeComp; cases hNeComp
+        obtain ⟨hAW, hDma⟩ := hNeSrc1 (engine_beq_eq hNS.1) (dramPort_beq_eq hNS.2)
+        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hSat
+        rw [hAW, Bool.true_and, Bool.or_eq_true]
+        rcases hSat.2 with hHb | ⟨⟨⟨hDkEq, hDist0⟩, hRaw⟩, hHbEq⟩
+        · exact Or.inl hHb
+        · right
+          have hDk12 : (fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) = true := by
+            rw [hDkEq]; rcases syncDramWantDepKind_one_or_two pre fps[i]! i b with h1 | h1 <;> (rw [h1]; rfl)
+          unfold vDramRawKind; dsimp only; rw [hNotComp, hDma, hDk12, hDist0, hRaw]
+          simp only [Bool.not_false, beq_self_eq_true, Bool.true_and, Bool.and_true, Bool.or_eq_true, beq_iff_eq]; exact hHbEq
+      | false =>
+        rw [bool_ite_f]; rw [hNeS1, bool_ite_f] at hSat
+        cases hPeS2 : (fps[i]!.engine == .pe && b.port == .src2Dma) with
+        | true => rw [bool_ite_t]; rw [hPeS2, bool_ite_t] at hSat; exact hSat
+        | false =>
+          rw [bool_ite_f]; rw [hPeS2, bool_ite_f] at hSat
+          cases hNeNonRes : (fps[i]!.engine == .ne && fps[i]!.isNeCompute && fps[i]!.sync.hasSrc1Dma && b.port != .resDma) with
+          | true =>
+            rw [bool_ite_t]; rw [hNeNonRes, bool_ite_t] at hSat
+            have hNN := (Bool.and_eq_true _ _).mp hNeNonRes
+            have hNN1 := (Bool.and_eq_true _ _).mp hNN.1
+            have hNN2 := (Bool.and_eq_true _ _).mp hNN1.1
+            unfold vNeComputeSrc1Barrier; dsimp only
+            rw [hNN2.1, hNN2.2, hNN1.2]
+            simpa only [Bool.true_and] using hSat
+          | false =>
+            rw [bool_ite_f]; rw [hNeNonRes, bool_ite_f] at hSat
+            exact hSat
 
 /-- Real `syncL2PairSatisfied` (checked inside `computeSynchronization`) is definitionally
     identical to `Vane.Verify.vL2PairOrdered`! -/
@@ -732,6 +751,7 @@ theorem syncStateConverged_s1_s2_dram_war_waw_hb
   simpa only [show (DramAccessPort.resDma == DramAccessPort.kernel) = false from rfl,
     show (DramAccessPort.resDma == DramAccessPort.src1Dma) = false from rfl,
     show (DramAccessPort.resDma == DramAccessPort.src2Dma) = false from rfl,
+    show (DramAccessPort.resDma != DramAccessPort.resDma) = false from rfl,
     Bool.and_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] using hOrd
 
 /-- S3/S4 L2 race-freedom directly from `syncStateConverged`: EVERY conflicting L2 access pair
@@ -804,6 +824,7 @@ theorem syncStateConverged_s3_s4_l2_slot_reuse_hbl
     show (L2AccessRole.resL2 == L2AccessRole.src2L2) = false from rfl,
     show (L2AccessRole.resL2 == L2AccessRole.src1Stage) = false from rfl,
     show (L2AccessRole.resL2 == L2AccessRole.src1L2) = false from rfl,
+    show (L2AccessRole.resL2 != L2AccessRole.resL2) = false from rfl,
     Bool.or_self, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.or_false] at hOrd
   cases hARes : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.role == L2AccessRole.resStage ||
       ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.role == L2AccessRole.resL2 &&
@@ -1154,10 +1175,11 @@ private theorem forIn_id_fixpoint_converges {β : Type}
 -- `SyncPreValid`, `SyncLoopInv`, `SyncStepMono`, and `syncProgressMeasure`
 -- ----------------------------------------------------------------------------
 
-/-- Target `src1DepKind` (`1` for multi-batch scratch coherence, else `2`) on a task `i` DRAM read `b`,
+/-- Target `src1DepKind` (`1` for NE compute or multi-batch scratch coherence, else `2`) on a task `i` DRAM read `b`,
     determined purely from `pre` (matching `syncDramWantDepKind`). -/
 def preDramWantDepKind (pre : Array PreparedEmitTask) (i : Nat) (b : VerifiedDramAccess) : Nat :=
-  if b.resource == .scratch then
+  if pre[i]!.task.engine == .ne && pre[i]!.task.isNeCompute then 1
+  else if b.resource == .scratch then
     if pre[i]!.task.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi then 1 else 2
   else 2
 
@@ -1203,11 +1225,13 @@ structure SyncPreValid (pre : Array PreparedEmitTask) (_donations : Array Buffer
         pre[i]!.task.engine = .pe
 
 /-- Canonical target `src1DepKind` for task `i` (used in the monotone progress measure):
-    the `preDramWantDepKind` of the first `.src1Dma` access of `pre[i]!`, or `0` if none. -/
+    `1` for NE compute tasks, else the `preDramWantDepKind` of the first `.src1Dma` access of `pre[i]!`, or `0` if none. -/
 def taskWantDepKind (pre : Array PreparedEmitTask) (i : Nat) : Nat :=
-  match pre[i]!.dramAccesses.find? (fun b => b.port == .src1Dma) with
-  | some b => preDramWantDepKind pre i b
-  | none => 0
+  if pre[i]!.task.engine == .ne && pre[i]!.task.isNeCompute then 1
+  else
+    match pre[i]!.dramAccesses.find? (fun b => b.port == .src1Dma) with
+    | some b => preDramWantDepKind pre i b
+    | none => 0
 
 /-- Per-task `src1DepKind` / `src1DepDist` progress measure in `[0, 2]`:
     `0` when `src1DepKind ≠ wantDk`, `1` when `src1DepKind = wantDk ∧ src1DepDist ≠ 0`,
@@ -1299,20 +1323,26 @@ private theorem preDramWantDepKind_eq_taskWantDepKind
     (i : Nat) (hi : i < pre.size) (hNe : pre[i]!.task.engine = .ne)
     (b : VerifiedDramAccess) (hbMem : b ∈ pre[i]!.dramAccesses.toList) (hbPort : b.port = .src1Dma) :
     preDramWantDepKind pre i b = taskWantDepKind pre i := by
-  unfold taskWantDepKind
-  cases hFind : pre[i]!.dramAccesses.find? (fun x => x.port == .src1Dma) with
-  | none =>
-    have hL : pre[i]!.dramAccesses.toList.find? (fun x => x.port == .src1Dma) = none := by
-      rw [Array.find?_toList]; exact hFind
-    have hAll := List.find?_eq_none.mp hL b hbMem
-    rw [hbPort] at hAll
-    exact absurd (rfl : (DramAccessPort.src1Dma == DramAccessPort.src1Dma) = true) (by exact hAll)
-  | some b0 =>
-    have hL : pre[i]!.dramAccesses.toList.find? (fun x => x.port == .src1Dma) = some b0 := by
-      rw [Array.find?_toList]; exact hFind
-    have hb0Port : b0.port = .src1Dma :=
-      dramPort_beq_eq (List.find?_some (p := fun x : VerifiedDramAccess => x.port == .src1Dma) hL)
-    exact hValid.neSrc1WantDepKindConsistent i hi hNe b b0 hbMem (List.mem_of_find?_eq_some hL) hbPort hb0Port
+  unfold taskWantDepKind preDramWantDepKind
+  cases hComp : (pre[i]!.task.engine == .ne && pre[i]!.task.isNeCompute) with
+  | true => rfl
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    cases hFind : pre[i]!.dramAccesses.find? (fun x => x.port == .src1Dma) with
+    | none =>
+      have hL : pre[i]!.dramAccesses.toList.find? (fun x => x.port == .src1Dma) = none := by
+        rw [Array.find?_toList]; exact hFind
+      have hAll := List.find?_eq_none.mp hL b hbMem
+      rw [hbPort] at hAll
+      exact absurd (rfl : (DramAccessPort.src1Dma == DramAccessPort.src1Dma) = true) (by exact hAll)
+    | some b0 =>
+      have hL : pre[i]!.dramAccesses.toList.find? (fun x => x.port == .src1Dma) = some b0 := by
+        rw [Array.find?_toList]; exact hFind
+      have hb0Port : b0.port = .src1Dma :=
+        dramPort_beq_eq (List.find?_some (p := fun x : VerifiedDramAccess => x.port == .src1Dma) hL)
+      have hEq := hValid.neSrc1WantDepKindConsistent i hi hNe b b0 hbMem (List.mem_of_find?_eq_some hL) hbPort hb0Port
+      unfold preDramWantDepKind at hEq
+      simpa only [hComp, Bool.false_eq_true, ↓reduceIte] using hEq
 
 /-- Loop invariant maintained from Phase 2 through every `syncStep` iteration and cleanup
     in `computeSynchronization`. -/
@@ -1944,6 +1974,16 @@ private def syncDramPairStep
           if k < p then applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k p fps[k]!.engine st
           else st
         | none => st
+      else if fps[i]!.engine == .ne && fps[i]!.isNeCompute &&
+              (b.port == .src1Dma || (fps[i]!.sync.hasSrc1Dma && b.port != .resDma)) then
+        let st1 :=
+          if st.1[i]!.src1DepKind != 1 || st.1[i]!.src1DepDist != 0 then
+            (st.1.set! i { st.1[i]! with src1DepKind := 1, src1DepDist := 0 }, true)
+          else st
+        if !hbEq k (i - 1) then
+          applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k (i - 1) fps[k]!.engine st1
+        else
+          applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine st1
       else if fps[i]!.engine == .ne && b.port == .src1Dma then
         let wantDepKind := syncDramWantDepKind pre fps[i]! i b
         if vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! then
@@ -1974,10 +2014,25 @@ private def syncL2PairStep
     (hbTbl hblTbl : Array (Array Bool)) (latestNeArr latestPeArr : Array (Option Nat))
     (i k : Nat) (a b : VerifiedL2Access) (st : Array TaskSyncInfo × Bool) :
     Array TaskSyncInfo × Bool :=
+  let hbEq := fun x y => x == y || reachB hbTbl x y
   if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
     if !syncL2PairSatisfied fps hbTbl hblTbl latestNeArr[i]! latestPeArr[i]! k i a b then
       if fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
         applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc2Wait k i fps[k]!.engine st
+      else if fps[i]!.engine == .ne && fps[i]!.isNeCompute && fps[i]!.sync.hasSrc1Dma &&
+              b.role != .resStage && b.role != .resL2 then
+        let st1 :=
+          if st.1[i]!.src1DepKind != 1 || st.1[i]!.src1DepDist != 0 then
+            (st.1.set! i { st.1[i]! with src1DepKind := 1, src1DepDist := 0 }, true)
+          else st
+        let st2 :=
+          if !hbEq k (i - 1) then
+            applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k (i - 1) fps[k]!.engine st1
+          else st1
+        let resNeedsR := a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)
+        if b.role == .src1Stage && resNeedsR then
+          applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine st2
+        else st2
       else
         applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine st
     else st
@@ -2054,6 +2109,24 @@ private theorem kernelProducer_of_fps_mem
     (barResource_beq_eq hConf.1.1) hConf.1.2 hConf.2 (dramPort_beq_eq hK)
   exact ⟨hAW, p, by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt]; exact hpEq, hkp, hpLt⟩
 
+private theorem setNeCompDep_monoStep (pre : Array PreparedEmitTask) (i : Nat) (hiLt : i < pre.size)
+    (hiNe : pre[i]!.task.engine = .ne) (hiComp : pre[i]!.task.isNeCompute = true) :
+    MonoStep pre (fun st =>
+      if st.1[i]!.src1DepKind != 1 || st.1[i]!.src1DepDist != 0 then
+        (st.1.set! i { st.1[i]! with src1DepKind := 1, src1DepDist := 0 }, true)
+      else st) :=
+  setNeDep_monoStep pre i hiLt hiNe 1 0
+    (fun s => s.src1DepKind != 1 || s.src1DepDist != 0) fun s hCond => by
+      have hWant1 : taskWantDepKind pre i = 1 := by
+        unfold taskWantDepKind; rw [hiNe, hiComp]; rfl
+      unfold syncDepMeasure; rw [hWant1]
+      simp only [Bool.or_eq_true, bne_iff_ne] at hCond
+      simp only [beq_self_eq_true, ↓reduceIte]
+      by_cases h1 : s.src1DepKind = 1
+      · have h2 : s.src1DepDist ≠ 0 := hCond.elim (fun hne => absurd h1 hne) id
+        rw [beq_iff_eq.mpr h1, beq_eq_false_iff_ne.mpr h2]; exact Nat.le_refl 2
+      · rw [beq_eq_false_iff_ne.mpr h1]; exact Nat.le_succ 1
+
 private theorem syncDramPairStep_monoStep
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
     (initSyncs : Array TaskSyncInfo) (hValid : SyncPreValid pre donations)
@@ -2066,14 +2139,23 @@ private theorem syncDramPairStep_monoStep
   intro fps
   unfold syncDramPairStep; dsimp only
   refine monoStep_if_id _ fun hConf =>
-    monoStep_if_id _ fun _ => monoStep_ite _ (fun hK => ?_) (fun _ => monoStep_ite _ (fun hNeS1 => ?_) fun _ =>
-      monoStep_ite _ (fun _ => applySrcWait_monoStep true pre initSyncs k i hiLt fps[k]!.engine)
-                     (fun _ => applySrcWait_monoStep false pre initSyncs k i hiLt fps[k]!.engine))
+    monoStep_if_id _ fun _ => monoStep_ite _ (fun hK => ?_) (fun _ =>
+      monoStep_ite _ (fun hNeComp => ?_) (fun _ =>
+        monoStep_ite _ (fun hNeS1 => ?_) fun _ =>
+          monoStep_ite _ (fun _ => applySrcWait_monoStep true pre initSyncs k i hiLt fps[k]!.engine)
+                         (fun _ => applySrcWait_monoStep false pre initSyncs k i hiLt fps[k]!.engine)))
   · obtain ⟨_, p, hpEq, _, hpLt⟩ := kernelProducer_of_fps_mem hValid hki hiLt haMem hbMem hConf hK
     rw [hpEq]
     by_cases hkp : k < p
     · simp only [hkp, ↓reduceIte]; exact applySrcWait_monoStep false pre initSyncs k p (Nat.lt_trans hpLt hiLt) fps[k]!.engine
     · simp only [hkp, ↓reduceIte]; exact monoStep_id pre
+  · simp only [Bool.and_eq_true] at hNeComp
+    have hiNe : pre[i]!.task.engine = .ne := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hNeComp; exact engine_beq_eq hNeComp.1.1
+    have hiComp : pre[i]!.task.isNeCompute = true := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hNeComp; exact hNeComp.1.2
+    have hDep0 := setNeCompDep_monoStep pre i hiLt hiNe hiComp
+    cases (!(k == i - 1 || reachB (buildHBReachTables fps).1 k (i - 1))) with
+    | true => exact syncMono_comp hDep0 (applySrcWait_monoStep false pre initSyncs k (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hiLt) fps[k]!.engine)
+    | false => exact syncMono_comp hDep0 (applySrcWait_monoStep false pre initSyncs k i hiLt fps[k]!.engine)
   · simp only [Bool.and_eq_true] at hNeS1
     have hiNe : pre[i]!.task.engine = .ne := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hNeS1; exact engine_beq_eq hNeS1.1
     have hbPre : b ∈ pre[i]!.dramAccesses.toList := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hbMem; exact hbMem
@@ -2120,6 +2202,7 @@ private theorem syncDramPairStep_progress
   let hbTbl := (buildHBReachTables fps).1
   let latestPeArr := (vLatestEngArrays fps).2
   have hkLt : k < pre.size := Nat.lt_trans hki hiLt
+  have hiSync : fps[i]!.sync = initSyncs[i]! := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt]
   unfold syncDramPairStep; dsimp only
   have hUnsat' : syncDramPairSatisfied pre fps hbTbl latestPeArr[i]! k i a b = false := hUnsat
   rw [hConf, hUnsat', Bool.not_false, bool_ite_t, bool_ite_t]
@@ -2135,64 +2218,129 @@ private theorem syncDramPairStep_progress
     exact src1Wait_or_cascade_progress pre initSyncs hInv k p hkp (Nat.lt_trans hpLt hiLt) hUnsat'.2
   | false =>
     rw [bool_ite_f]; rw [hK, bool_ite_f] at hUnsat'
-    cases hNeS1 : (fps[i]!.engine == .ne && b.port == .src1Dma) with
+    cases hNeComp : (fps[i]!.engine == .ne && fps[i]!.isNeCompute &&
+        (b.port == .src1Dma || (fps[i]!.sync.hasSrc1Dma && b.port != .resDma))) with
     | true =>
-      rw [bool_ite_t]; rw [hNeS1, bool_ite_t] at hUnsat'
-      let wantDepKind := syncDramWantDepKind pre fps[i]! i b
-      have hiSync : fps[i]!.sync = initSyncs[i]! := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt]
-      have mkDepOk : fps[i]!.sync.src1DepKind = wantDepKind →
-          (if (b.resource == .scratch && a.isWrite && !b.isWrite) = true then
-            fps[i]!.sync.src1DepKind == wantDepKind else true) = true := fun hDk => by
-        cases (b.resource == .scratch && a.isWrite && !b.isWrite)
-        · rfl
-        · exact beq_iff_eq.mpr hDk
-      cases hRaw : vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! with
+      rw [bool_ite_t]
+      have hNC := (Bool.and_eq_true _ _).mp hNeComp
+      have hNC1 := (Bool.and_eq_true _ _).mp hNC.1
+      have hSatFalse : (fps[i]!.sync.src1DepKind == 1 && fps[i]!.sync.src1DepDist == 0 &&
+          (k == i - 1 || reachB hbTbl k (i - 1))) = false := by
+        cases hS1 : (b.port == .src1Dma) with
+        | true =>
+          rw [show (fps[i]!.engine == .ne && fps[i]!.isNeCompute && b.port == .src1Dma) = true by
+            rw [hNC1.1, hNC1.2, hS1]; rfl, bool_ite_t] at hUnsat'
+          exact hUnsat'
+        | false =>
+          have hS1' : (fps[i]!.sync.hasSrc1Dma && b.port != .resDma) = true := by
+            rw [hS1, Bool.false_or] at hNC; exact hNC.2
+          have hNotPe : (fps[i]!.engine == .pe) = false := by rw [engine_beq_eq hNC1.1]; rfl
+          rw [show (fps[i]!.engine == .ne && fps[i]!.isNeCompute && b.port == .src1Dma) = false by rw [hS1, Bool.and_false],
+              bool_ite_f,
+              show (fps[i]!.engine == .ne && b.port == .src1Dma) = false by rw [hS1, Bool.and_false],
+              bool_ite_f,
+              show (fps[i]!.engine == .pe && b.port == .src2Dma) = false by rw [hNotPe, Bool.false_and],
+              bool_ite_f,
+              show (fps[i]!.engine == .ne && fps[i]!.isNeCompute && fps[i]!.sync.hasSrc1Dma && b.port != .resDma) = true by
+                have h2 := (Bool.and_eq_true _ _).mp hS1'
+                rw [hNC1.1, hNC1.2, h2.1, h2.2]; rfl,
+              bool_ite_t] at hUnsat'
+          exact hUnsat'
+      cases hDepNeed : (initSyncs[i]!.src1DepKind != 1 || initSyncs[i]!.src1DepDist != 0) with
       | true =>
-        rw [bool_ite_t]; rw [hRaw] at hUnsat'
-        cases hDepNeed : (initSyncs[i]!.src1DepKind != wantDepKind || initSyncs[i]!.src1DepDist != 0) with
-        | true =>
-          rw [bool_ite_t]
-          cases (!(k == i - 1 || reachB hbTbl k (i - 1))) with
-          | false => rfl
-          | true => exact applyWaitAndCascade_snd_true pre hbTbl latestPeArr syncSetSrc1Wait k (i - 1) fps[k]!.engine _
-        | false =>
-          rw [bool_ite_f]
-          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDepNeed
-          have hDkEq : fps[i]!.sync.src1DepKind = wantDepKind := by rw [hiSync]; exact hDepNeed.1
-          rw [mkDepOk hDkEq, beq_iff_eq.mpr hDkEq,
-              show (fps[i]!.sync.src1DepDist == 0) = true from beq_iff_eq.mpr (hiSync ▸ hDepNeed.2)] at hUnsat'
-          simp only [Bool.true_and, Bool.or_eq_false_iff] at hUnsat'
-          have hReachF : reachB (buildHBReachTables fps).1 k (i - 1) = false := hUnsat'.2.2
-          have hNotHb : (!(k == i - 1 || reachB (buildHBReachTables fps).1 k (i - 1))) = true := by
-            rw [hUnsat'.2.1, hReachF]; rfl
-          rw [hNotHb, bool_ite_t]
-          exact src1Wait_or_cascade_progress pre initSyncs hInv k (i - 1)
-            (Nat.lt_of_le_of_ne (Nat.le_sub_one_of_lt hki) (beq_eq_false_iff_ne.mp hUnsat'.2.1))
-            (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hiLt) hReachF
+        rw [bool_ite_t]
+        cases (!(k == i - 1 || reachB hbTbl k (i - 1))) with
+        | true => exact applyWaitAndCascade_snd_true pre hbTbl latestPeArr syncSetSrc1Wait k (i - 1) fps[k]!.engine _
+        | false => exact applyWaitAndCascade_snd_true pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine _
       | false =>
-        rw [bool_ite_f]; rw [hRaw] at hUnsat'
-        cases hDepNeed : (initSyncs[i]!.src1DepKind != wantDepKind) with
-        | true =>
-          rw [bool_ite_t]
-          exact applyWaitAndCascade_snd_true pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine _
-        | false =>
-          rw [bool_ite_f]
-          rw [mkDepOk (by rw [hiSync]; exact bne_eq_false_iff_eq.mp hDepNeed)] at hUnsat'
-          simp only [Bool.true_and, Bool.or_eq_false_iff, Bool.and_false, Bool.false_and] at hUnsat'
-          exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'.1
+        rw [bool_ite_f]
+        simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDepNeed
+        rw [show (fps[i]!.sync.src1DepKind == 1) = true from beq_iff_eq.mpr (hiSync ▸ hDepNeed.1),
+            show (fps[i]!.sync.src1DepDist == 0) = true from beq_iff_eq.mpr (hiSync ▸ hDepNeed.2),
+            Bool.true_and, Bool.true_and] at hSatFalse
+        simp only [Bool.or_eq_false_iff] at hSatFalse
+        have hNotHb : (!(k == i - 1 || reachB hbTbl k (i - 1))) = true := by
+          rw [hSatFalse.1, hSatFalse.2]; rfl
+        rw [hNotHb, bool_ite_t]
+        exact src1Wait_or_cascade_progress pre initSyncs hInv k (i - 1)
+          (Nat.lt_of_le_of_ne (Nat.le_sub_one_of_lt hki) (beq_eq_false_iff_ne.mp hSatFalse.1))
+          (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hiLt) hSatFalse.2
     | false =>
-      rw [bool_ite_f]; rw [hNeS1, bool_ite_f] at hUnsat'
-      cases hPeS2 : (fps[i]!.engine == .pe && b.port == .src2Dma) with
+      rw [bool_ite_f]
+      have hNeCompS1F : (fps[i]!.engine == .ne && fps[i]!.isNeCompute && b.port == .src1Dma) = false := by
+        cases h1 : (fps[i]!.engine == .ne && fps[i]!.isNeCompute) with
+        | false => rw [Bool.false_and]
+        | true => cases h2 : (b.port == .src1Dma) with
+          | false => rfl
+          | true => rw [h1, h2] at hNeComp; cases hNeComp
+      rw [hNeCompS1F, bool_ite_f] at hUnsat'
+      cases hNeS1 : (fps[i]!.engine == .ne && b.port == .src1Dma) with
       | true =>
-        rw [bool_ite_t]; rw [hPeS2, bool_ite_t] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
-        exact vSrcWait_or_cascade_progress true pre initSyncs hInv k i hki hiLt hUnsat'.2 hUnsat'.1.2
+        rw [bool_ite_t]; rw [hNeS1, bool_ite_t] at hUnsat'
+        let wantDepKind := syncDramWantDepKind pre fps[i]! i b
+        have mkDepOk : fps[i]!.sync.src1DepKind = wantDepKind →
+            (if (b.resource == .scratch && a.isWrite && !b.isWrite) = true then
+              fps[i]!.sync.src1DepKind == wantDepKind else true) = true := fun hDk => by
+          cases (b.resource == .scratch && a.isWrite && !b.isWrite)
+          · rfl
+          · exact beq_iff_eq.mpr hDk
+        cases hRaw : vSrc1DramReadsFromWrite fps[i - 1]! fps[i]! with
+        | true =>
+          rw [bool_ite_t]; rw [hRaw] at hUnsat'
+          cases hDepNeed : (initSyncs[i]!.src1DepKind != wantDepKind || initSyncs[i]!.src1DepDist != 0) with
+          | true =>
+            rw [bool_ite_t]
+            cases (!(k == i - 1 || reachB hbTbl k (i - 1))) with
+            | false => rfl
+            | true => exact applyWaitAndCascade_snd_true pre hbTbl latestPeArr syncSetSrc1Wait k (i - 1) fps[k]!.engine _
+          | false =>
+            rw [bool_ite_f]
+            simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDepNeed
+            have hDkEq : fps[i]!.sync.src1DepKind = wantDepKind := by rw [hiSync]; exact hDepNeed.1
+            rw [mkDepOk hDkEq, beq_iff_eq.mpr hDkEq,
+                show (fps[i]!.sync.src1DepDist == 0) = true from beq_iff_eq.mpr (hiSync ▸ hDepNeed.2)] at hUnsat'
+            simp only [Bool.true_and, Bool.or_eq_false_iff] at hUnsat'
+            have hReachF : reachB (buildHBReachTables fps).1 k (i - 1) = false := hUnsat'.2.2
+            have hNotHb : (!(k == i - 1 || reachB (buildHBReachTables fps).1 k (i - 1))) = true := by
+              rw [hUnsat'.2.1, hReachF]; rfl
+            rw [hNotHb, bool_ite_t]
+            exact src1Wait_or_cascade_progress pre initSyncs hInv k (i - 1)
+              (Nat.lt_of_le_of_ne (Nat.le_sub_one_of_lt hki) (beq_eq_false_iff_ne.mp hUnsat'.2.1))
+              (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hiLt) hReachF
+        | false =>
+          rw [bool_ite_f]; rw [hRaw] at hUnsat'
+          cases hDepNeed : (initSyncs[i]!.src1DepKind != wantDepKind) with
+          | true =>
+            rw [bool_ite_t]
+            exact applyWaitAndCascade_snd_true pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine _
+          | false =>
+            rw [bool_ite_f]
+            rw [mkDepOk (by rw [hiSync]; exact bne_eq_false_iff_eq.mp hDepNeed)] at hUnsat'
+            simp only [Bool.true_and, Bool.or_eq_false_iff, Bool.and_false, Bool.false_and] at hUnsat'
+            exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'.1
       | false =>
-        rw [bool_ite_f]; rw [hPeS2, bool_ite_f] at hUnsat'
-        have hNotHb : reachB hbTbl k i = false := by
-          cases hWr : (a.isWrite && !b.isWrite) with
-          | true => rw [hWr] at hUnsat'; exact (Bool.or_eq_false_iff.mp hUnsat').1
-          | false => rw [hWr] at hUnsat'; exact hUnsat'
-        exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hNotHb
+        rw [bool_ite_f]; rw [hNeS1, bool_ite_f] at hUnsat'
+        cases hPeS2 : (fps[i]!.engine == .pe && b.port == .src2Dma) with
+        | true =>
+          rw [bool_ite_t]; rw [hPeS2, bool_ite_t] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
+          exact vSrcWait_or_cascade_progress true pre initSyncs hInv k i hki hiLt hUnsat'.2 hUnsat'.1.2
+        | false =>
+          rw [bool_ite_f]; rw [hPeS2, bool_ite_f] at hUnsat'
+          have hNeNonResF : (fps[i]!.engine == .ne && fps[i]!.isNeCompute && fps[i]!.sync.hasSrc1Dma && b.port != .resDma) = false := by
+            cases h1 : (fps[i]!.engine == .ne && fps[i]!.isNeCompute) with
+            | false => rw [Bool.false_and, Bool.false_and]
+            | true => cases h2 : (fps[i]!.sync.hasSrc1Dma && b.port != .resDma) with
+              | false =>
+                cases h3 : fps[i]!.sync.hasSrc1Dma with
+                | false => rw [Bool.and_false, Bool.false_and]
+                | true => rw [h3, Bool.true_and] at h2; rw [h2, Bool.and_false]
+              | true => rw [h1, h2, Bool.or_true] at hNeComp; cases hNeComp
+          rw [hNeNonResF, bool_ite_f] at hUnsat'
+          have hNotHb : reachB hbTbl k i = false := by
+            cases hWr : (a.isWrite && !b.isWrite) with
+            | true => rw [hWr] at hUnsat'; exact (Bool.or_eq_false_iff.mp hUnsat').1
+            | false => rw [hWr] at hUnsat'; exact hUnsat'
+          exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hNotHb
 
 private theorem syncL2PairStep_progress
     (pre : Array PreparedEmitTask) (initSyncs : Array TaskSyncInfo)
@@ -2209,33 +2357,98 @@ private theorem syncL2PairStep_progress
     let lats := vLatestEngArrays fps
     (syncL2PairStep pre fps tbls.1 tbls.2 lats.1 lats.2 i k a b (initSyncs, false)).2 = true := by
   intro fps tbls lats
-  unfold syncL2PairStep
+  have hiSync : fps[i]!.sync = initSyncs[i]! := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt]
+  unfold syncL2PairStep; dsimp only
   have hUnsat' : syncL2PairSatisfied fps tbls.1 tbls.2 lats.1[i]! lats.2[i]! k i a b = false := hUnsat
   rw [hConf, hUnsat', Bool.not_false, bool_ite_t, bool_ite_t]
   unfold syncL2PairSatisfied vL2PairOrdered at hUnsat'; dsimp only at hUnsat'
   cases hPeS2 : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) with
   | true =>
     rw [bool_ite_t]; rw [hPeS2, bool_ite_t] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
-    exact vSrcWait_or_cascade_progress true pre initSyncs hInv k i hki hiLt hUnsat'.1.1.2 hUnsat'.1.1.1
+    exact vSrcWait_or_cascade_progress true pre initSyncs hInv k i hki hiLt hUnsat'.1.2 hUnsat'.1.1
   | false =>
     rw [bool_ite_f]; rw [hPeS2, bool_ite_f] at hUnsat'
-    cases hStg : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
+    cases hNeCompL2 : (fps[i]!.engine == .ne && fps[i]!.isNeCompute && fps[i]!.sync.hasSrc1Dma &&
+        b.role != .resStage && b.role != .resL2) with
     | true =>
-      rw [hStg, bool_ite_t] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
-      exact vSrcWait_or_cascade_progress false pre initSyncs hInv k i hki hiLt hUnsat'.1 hUnsat'.2
-    | false =>
-      rw [hStg, bool_ite_f] at hUnsat'
-      cases hARes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
+      rw [bool_ite_t]; rw [hNeCompL2, bool_ite_t] at hUnsat'
+      have hNC := (Bool.and_eq_true _ _).mp hNeCompL2
+      have hNC1 := (Bool.and_eq_true _ _).mp hNC.1
+      have hNC2 := (Bool.and_eq_true _ _).mp hNC1.1
+      have hNC3 := (Bool.and_eq_true _ _).mp hNC2.1
+      have hBarEq : vNeComputeSrc1Barrier fps (fun x y => x == y || reachB tbls.1 x y) k i =
+          (fps[i]!.sync.src1DepKind == 1 && fps[i]!.sync.src1DepDist == 0 && (k == i - 1 || reachB tbls.1 k (i - 1))) := by
+        unfold vNeComputeSrc1Barrier; dsimp only; rw [hNC3.1, hNC3.2, hNC2.2]; simp only [Bool.true_and]
+      rw [hBarEq] at hUnsat'
+      clear hBarEq
+      cases hDepNeed : (initSyncs[i]!.src1DepKind != 1 || initSyncs[i]!.src1DepDist != 0) with
       | true =>
-        rw [hARes, bool_ite_t] at hUnsat'
-        exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'
-      | false =>
-        rw [hARes, bool_ite_f] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
-        have hNotHb : reachB tbls.1 k i = false := by
-          cases hR : reachB tbls.1 k i with
+        rw [bool_ite_t]
+        have hS2 : (if (!(k == i - 1 || reachB tbls.1 k (i - 1))) = true then
+            applyWaitAndCascade pre tbls.1 lats.2 syncSetSrc1Wait k (i - 1) fps[k]!.engine
+              (initSyncs.set! i { initSyncs[i]! with src1DepKind := 1, src1DepDist := 0 }, true)
+            else (initSyncs.set! i { initSyncs[i]! with src1DepKind := 1, src1DepDist := 0 }, true)).2 = true := by
+          cases (!(k == i - 1 || reachB tbls.1 k (i - 1))) with
           | false => rfl
-          | true => rw [buildHBReachTables_hb_imp_hbl fps k i hR] at hUnsat'; cases hUnsat'.1.1
-        exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hNotHb
+          | true => exact applyWaitAndCascade_snd_true pre tbls.1 lats.2 syncSetSrc1Wait k (i - 1) fps[k]!.engine _
+        cases (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
+        | false => exact hS2
+        | true =>
+          have hPair : ∀ p : Array TaskSyncInfo × Bool, p.2 = true →
+              (applyWaitAndCascade pre tbls.1 lats.2 syncSetSrc1Wait k i fps[k]!.engine p).2 = true := by
+            intro ⟨s, b0⟩ hb0; subst hb0
+            exact applyWaitAndCascade_snd_true pre tbls.1 lats.2 syncSetSrc1Wait k i fps[k]!.engine s
+          exact hPair _ hS2
+      | false =>
+        rw [bool_ite_f]
+        simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDepNeed
+        rw [show (fps[i]!.sync.src1DepKind == 1) = true from beq_iff_eq.mpr (hiSync ▸ hDepNeed.1),
+            show (fps[i]!.sync.src1DepDist == 0) = true from beq_iff_eq.mpr (hiSync ▸ hDepNeed.2),
+            Bool.true_and, Bool.true_and] at hUnsat'
+        by_cases hHbPrev : (k == i - 1 || reachB tbls.1 k (i - 1)) = true
+        · simp only [hHbPrev, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hUnsat' ⊢
+          by_cases hStg : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true
+          · simp only [hStg, ↓reduceIte, Bool.and_true] at hUnsat' ⊢
+            simp only [Bool.or_eq_false_iff] at hUnsat'
+            exact vSrcWait_or_cascade_progress false pre initSyncs hInv k i hki hiLt hUnsat'.1 hUnsat'.2
+          · have hStgF : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = false :=
+              Bool.eq_false_iff.mpr hStg
+            simp only [hStgF, Bool.false_eq_true, ↓reduceIte] at hUnsat'; cases hUnsat'
+        · have hHbPrevF : (k == i - 1 || reachB tbls.1 k (i - 1)) = false := Bool.eq_false_iff.mpr hHbPrev
+          simp only [hHbPrevF, Bool.not_false, ↓reduceIte]
+          simp only [Bool.or_eq_false_iff] at hHbPrevF
+          have hS2 : (applyWaitAndCascade pre tbls.1 lats.2 syncSetSrc1Wait k (i - 1) fps[k]!.engine
+              (initSyncs, false)).2 = true :=
+            src1Wait_or_cascade_progress pre initSyncs hInv k (i - 1)
+              (Nat.lt_of_le_of_ne (Nat.le_sub_one_of_lt hki) (beq_eq_false_iff_ne.mp hHbPrevF.1))
+              (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hiLt) hHbPrevF.2
+          cases (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
+          | false => exact hS2
+          | true =>
+            have hPair : ∀ p : Array TaskSyncInfo × Bool, p.2 = true →
+                (applyWaitAndCascade pre tbls.1 lats.2 syncSetSrc1Wait k i fps[k]!.engine p).2 = true := by
+              intro ⟨s, b0⟩ hb0; subst hb0
+              exact applyWaitAndCascade_snd_true pre tbls.1 lats.2 syncSetSrc1Wait k i fps[k]!.engine s
+            exact hPair _ hS2
+    | false =>
+      rw [bool_ite_f]; rw [hNeCompL2, bool_ite_f] at hUnsat'
+      cases hStg : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
+      | true =>
+        rw [hStg, bool_ite_t] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
+        exact vSrcWait_or_cascade_progress false pre initSyncs hInv k i hki hiLt hUnsat'.1 hUnsat'.2
+      | false =>
+        rw [hStg, bool_ite_f] at hUnsat'
+        cases hARes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
+        | true =>
+          rw [hARes, bool_ite_t] at hUnsat'
+          exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'
+        | false =>
+          rw [hARes, bool_ite_f] at hUnsat'; simp only [Bool.or_eq_false_iff] at hUnsat'
+          have hNotHb : reachB tbls.1 k i = false := by
+            cases hR : reachB tbls.1 k i with
+            | false => rfl
+            | true => rw [buildHBReachTables_hb_imp_hbl fps k i hR] at hUnsat'; cases hUnsat'.1
+          exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hNotHb
 
 private theorem syncDonationStep_progress
     (pre : Array PreparedEmitTask) (initSyncs : Array TaskSyncInfo)
@@ -2298,6 +2511,56 @@ private def runCasYield
       else ForInStep.yield (s0, ch0)
     else ForInStep.yield (s0, ch0)
 
+private def runCas
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (s0 : Array TaskSyncInfo) (ch0 : Bool) (k target : Nat) (eng : Engine) (p : TaskSyncInfo × Bool) :
+    Array TaskSyncInfo × Bool :=
+  if p.2 = true then
+    if (eng == .pe) = true then
+      if (casc (s0.set! target p.1) k target).2 = true then ((casc (s0.set! target p.1) k target).1, true)
+      else (s0.set! target p.1, true)
+    else (s0.set! target p.1, true)
+  else
+    if (eng == .pe) = true then
+      if (casc s0 k target).2 = true then ((casc s0 k target).1, true)
+      else (s0, ch0)
+    else (s0, ch0)
+
+private theorem runCas_cont
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (f : Array TaskSyncInfo → Bool → ForInStep (Array TaskSyncInfo × Bool))
+    (s0 : Array TaskSyncInfo) (ch0 : Bool) (k target : Nat) (eng : Engine) (p : TaskSyncInfo × Bool) :
+    (if p.2 = true then
+      if (eng == .pe) = true then
+        if (casc (s0.set! target p.1) k target).2 = true then f (casc (s0.set! target p.1) k target).1 true
+        else f (s0.set! target p.1) true
+      else f (s0.set! target p.1) true
+    else
+      if (eng == .pe) = true then
+        if (casc s0 k target).2 = true then f (casc s0 k target).1 true
+        else f s0 ch0
+      else f s0 ch0) =
+    let r := runCas casc s0 ch0 k target eng p
+    f r.1 r.2 := by
+  unfold runCas; cases p.2 <;> cases (eng == .pe) <;> simp only [Bool.false_eq_true, ↓reduceIte]
+  · cases (casc s0 k target).2 <;> rfl
+  · cases (casc (s0.set! target p.1) k target).2 <;> rfl
+
+private theorem syncStep_cascade_abstract_val
+    (pre : Array PreparedEmitTask) (hbTbl : Array (Array Bool))
+    (latestPeArr : Array (Option Nat))
+    (casc : Array TaskSyncInfo → Nat → Nat → Array TaskSyncInfo × Bool)
+    (hCasc : ∀ s0 k target, casc s0 k target =
+      let c := cascadePeChainLoop (fun a b => a == b || reachB hbTbl a b) latestPeArr k s0 false latestPeArr[target]! (List.range' 0 pre.size 1)
+      (c.1, c.2.1))
+    (setter : TaskSyncInfo → Engine → TaskSyncInfo × Bool)
+    (s0 : Array TaskSyncInfo) (ch0 : Bool) (k target : Nat) (eng : Engine) :
+    runCas casc s0 ch0 k target eng (setter s0[target]! eng) =
+    applyWaitAndCascade pre hbTbl latestPeArr setter k target eng (s0, ch0) := by
+  unfold runCas applyWaitAndCascade
+  dsimp only
+  cases (setter s0[target]! eng).2 <;> cases (eng == .pe) <;> simp only [Bool.false_eq_true, ↓reduceIte, hCasc]
+
 private theorem syncStep_cascade_abstract
     (pre : Array PreparedEmitTask) (hbTbl : Array (Array Bool))
     (latestPeArr : Array (Option Nat))
@@ -2341,6 +2604,8 @@ private theorem syncStep_eq_loop
     rfl
   have hCasL := fun setter s0 ch0 k target eng =>
     syncStep_cascade_abstract pre hbTbl latestPeArr casc hCasc setter s0 ch0 k target eng
+  have hCasV := fun setter s0 ch0 k target eng =>
+    syncStep_cascade_abstract_val pre hbTbl latestPeArr casc hCasc setter s0 ch0 k target eng
   unfold syncStep syncStepLoop
   dsimp only [Id.run, bind, pure]
   refine forIn_range_id_eq_foldl rfl fun i st => congrArg ForInStep.yield ?_
@@ -2367,18 +2632,68 @@ private theorem syncStep_eq_loop
           · rw [ite_eq_left hkp, ite_eq_left hkp]; exact hCasL syncSetSrc1Wait st3.1 st3.2 k p _
           · rw [ite_eq_right hkp, ite_eq_right hkp]
       · refine ite_yield_both (fun _ => ?_) (fun _ => ?_)
+        · cases (st3.1[i]!.src1DepKind != 1 || st3.1[i]!.src1DepDist != 0) <;>
+            simp only [Bool.false_eq_true, ↓reduceIte] <;>
+            exact ite_yield_both
+              (fun _ => hCasL syncSetSrc1Wait _ _ k (i - 1) _)
+              (fun _ => hCasL syncSetSrc1Wait _ _ k i _)
         · refine ite_yield_both (fun _ => ?_) (fun _ => ?_)
-          · cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre fps[i]! i b || st3.1[i]!.src1DepDist != 0) <;>
-              exact ite_yield_id fun _ => hCasL syncSetSrc1Wait _ _ k (i - 1) _
-          · cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre fps[i]! i b) <;>
-              exact hCasL syncSetSrc1Wait _ _ k i _
-        · exact ite_yield_both
-            (fun _ => hCasL syncSetSrc2Wait st3.1 st3.2 k i _)
-            (fun _ => hCasL syncSetSrc1Wait st3.1 st3.2 k i _)
-    · unfold syncL2PairStep
-      exact ite_yield_id fun _ => ite_yield_id fun _ => ite_yield_both
+          · refine ite_yield_both (fun _ => ?_) (fun _ => ?_)
+            · cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre fps[i]! i b || st3.1[i]!.src1DepDist != 0) <;>
+                exact ite_yield_id fun _ => hCasL syncSetSrc1Wait _ _ k (i - 1) _
+            · cases (st3.1[i]!.src1DepKind != syncDramWantDepKind pre fps[i]! i b) <;>
+                exact hCasL syncSetSrc1Wait _ _ k i _
+          · exact ite_yield_both
+              (fun _ => hCasL syncSetSrc2Wait st3.1 st3.2 k i _)
+              (fun _ => hCasL syncSetSrc1Wait st3.1 st3.2 k i _)
+    · unfold syncL2PairStep; dsimp only
+      refine ite_yield_id fun _ => ite_yield_id fun _ => ite_yield_both
         (fun _ => hCasL syncSetSrc2Wait st3.1 st3.2 k i _)
-        (fun _ => hCasL syncSetSrc1Wait st3.1 st3.2 k i _)
+        (fun _ => ite_yield_both (fun _ => ?_) (fun _ => hCasL syncSetSrc1Wait st3.1 st3.2 k i _))
+      let tailF : Array TaskSyncInfo → Bool → ForInStep (Array TaskSyncInfo × Bool) := fun s ch =>
+        if (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true then
+          runCasYield casc s ch k i fps[k]!.engine (syncSetSrc1Wait s[i]! fps[k]!.engine)
+        else ForInStep.yield (s, ch)
+      have hTailEq : ∀ st2 : Array TaskSyncInfo × Bool,
+          tailF st2.1 st2.2 =
+          ForInStep.yield (
+            if (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true then
+              applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine st2
+            else st2) := fun st2 =>
+        ite_yield_id fun _ => hCasL syncSetSrc1Wait st2.1 st2.2 k i _
+      have hStep2 : ∀ st1 : Array TaskSyncInfo × Bool,
+          (if (!(k == i - 1 || reachB hbTbl k (i - 1))) = true then
+            let p := syncSetSrc1Wait st1.1[i - 1]! fps[k]!.engine
+            if p.2 = true then
+              if (fps[k]!.engine == .pe) = true then
+                if (casc (st1.1.set! (i - 1) p.1) k (i - 1)).2 = true then tailF (casc (st1.1.set! (i - 1) p.1) k (i - 1)).1 true
+                else tailF (st1.1.set! (i - 1) p.1) true
+              else tailF (st1.1.set! (i - 1) p.1) true
+            else
+              if (fps[k]!.engine == .pe) = true then
+                if (casc st1.1 k (i - 1)).2 = true then tailF (casc st1.1 k (i - 1)).1 true
+                else tailF st1.1 st1.2
+              else tailF st1.1 st1.2
+          else tailF st1.1 st1.2) =
+          ForInStep.yield (
+            let st2 := if (!(k == i - 1 || reachB hbTbl k (i - 1))) = true then
+              applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k (i - 1) fps[k]!.engine st1
+            else st1
+            if (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true then
+              applyWaitAndCascade pre hbTbl latestPeArr syncSetSrc1Wait k i fps[k]!.engine st2
+            else st2) := fun st1 => by
+        cases (!(k == i - 1 || reachB hbTbl k (i - 1))) with
+        | false => dsimp only [Bool.false_eq_true, ↓reduceIte]; exact hTailEq st1
+        | true =>
+          dsimp only [↓reduceIte]
+          rw [runCas_cont casc tailF st1.1 st1.2 k (i - 1) fps[k]!.engine (syncSetSrc1Wait st1.1[i - 1]! fps[k]!.engine)]
+          dsimp only
+          rw [hCasV syncSetSrc1Wait st1.1 st1.2 k (i - 1) fps[k]!.engine]
+          exact hTailEq _
+      cases (st3.1[i]!.src1DepKind != 1 || st3.1[i]!.src1DepDist != 0) <;>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+      · exact hStep2 st3
+      · exact hStep2 (st3.1.set! i { st3.1[i]! with src1DepKind := 1, src1DepDist := 0 }, true)
   · unfold syncDonationStep
     exact ite_yield_id fun _ => ite_yield_id fun _ => hCasL syncSetSrc1Wait st1.1 st1.2 d.lastReadTask i _
 
@@ -2430,12 +2745,29 @@ private theorem syncStep_core
   have hL2Mono := fun i (_ : 1 ≤ i) (hiLt : i < pre.size) k (_ : k < i) =>
     foldl2_syncMono pre fps[k]!.l2Accesses.toList fps[i]!.l2Accesses.toList
       (syncL2PairStep pre fps tbls.1 tbls.2 lats.1 lats.2 i k) fun a _ b _ => by
-        unfold syncL2PairStep
-        exact monoStep_if_id _ fun _ =>
+        unfold syncL2PairStep; dsimp only
+        refine monoStep_if_id _ fun _ =>
           monoStep_if_id _ fun _ =>
             monoStep_ite _
               (fun _ => applySrcWait_monoStep true pre initSyncs k i hiLt fps[k]!.engine)
-              (fun _ => applySrcWait_monoStep false pre initSyncs k i hiLt fps[k]!.engine)
+              (fun _ => monoStep_ite _ (fun hNeComp => ?_)
+                (fun _ => applySrcWait_monoStep false pre initSyncs k i hiLt fps[k]!.engine))
+        simp only [Bool.and_eq_true] at hNeComp
+        have hiNe : pre[i]!.task.engine = .ne := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hNeComp; exact engine_beq_eq hNeComp.1.1.1.1
+        have hiComp : pre[i]!.task.isNeCompute = true := by rw [buildSyncFootprints_getElem! pre initSyncs i hiLt] at hNeComp; exact hNeComp.1.1.1.2
+        have hDep0 := setNeCompDep_monoStep pre i hiLt hiNe hiComp
+        have hS2 : MonoStep pre (fun st =>
+            let st1 := if st.1[i]!.src1DepKind != 1 || st.1[i]!.src1DepDist != 0 then
+              (st.1.set! i { st.1[i]! with src1DepKind := 1, src1DepDist := 0 }, true) else st
+            if !(k == i - 1 || reachB tbls.1 k (i - 1)) then
+              applyWaitAndCascade pre tbls.1 lats.2 syncSetSrc1Wait k (i - 1) fps[k]!.engine st1
+            else st1) := by
+          cases (!(k == i - 1 || reachB tbls.1 k (i - 1))) with
+          | true => exact syncMono_comp hDep0 (applySrcWait_monoStep false pre initSyncs k (i - 1) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hiLt) fps[k]!.engine)
+          | false => exact hDep0
+        cases (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
+        | true => exact syncMono_comp hS2 (applySrcWait_monoStep false pre initSyncs k i hiLt fps[k]!.engine)
+        | false => exact hS2
   have hDPMono := fun i (hiLt : i < pre.size) k => by
     show MonoStep pre (syncDonationPairStep pre donations fps tbls.1 lats.2 i k)
     unfold syncDonationPairStep
@@ -2636,56 +2968,47 @@ private theorem hbl_reach_of_latest_and_wait (fps : Array VerifiedTaskFootprint)
 private theorem cleanupFootprints_preserves_syncL2PairSatisfied
     (fps : Array VerifiedTaskFootprint)
     (k i : Nat) (hki : k < i) (hi : i < fps.size)
-    (hNoS2 : fps[i]!.sync.src2HandoffNe = false)
+    (_hNoS2 : fps[i]!.sync.src2HandoffNe = false)
     (a b : VerifiedL2Access)
     (hPair : syncL2PairSatisfied fps (buildHBReachTables fps).1 (buildHBReachTables fps).2
       (vLatestEngArrays fps).1[i]! (vLatestEngArrays fps).2[i]! k i a b = true) :
     syncL2PairSatisfied (cleanupFootprints fps) (buildHBReachTables fps).1 (buildHBReachTables fps).2
       (vLatestEngArrays fps).1[i]! (vLatestEngArrays fps).2[i]! k i a b = true := by
-  unfold syncL2PairSatisfied vL2PairOrdered vSrc2Wait5 vSrc1Wait5 at hPair ⊢
+  unfold syncL2PairSatisfied vL2PairOrdered vSrc2Wait5 vSrc1Wait5 vSrc1Wait22 vSrc2Wait22 vNeComputeSrc1Barrier at hPair ⊢
   dsimp only at hPair ⊢
   let hbEq := fun x y => x == y || reachB (buildHBReachTables fps).1 x y
   rw [cleanupFootprints_vSrcWait5 fps (hbEq k) TaskSyncInfo.src2WaitNe5 (fun _ => rfl) k i hki hi,
       cleanupFootprints_vSrc2Kind fps hbEq k i hi,
       cleanupFootprints_vSrcWait5 fps (hbEq k) TaskSyncInfo.src1WaitNe5 (fun _ => rfl) k i hki hi,
       cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (Nat.lt_trans hki hi)]
-  cases hB1 : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) with
-  | true =>
-    rw [bool_ite_t]; rw [hB1, bool_ite_t] at hPair
-    rcases (Bool.or_eq_true _ _).mp hPair with hRest | hHo2
-    · exact (Bool.or_eq_true _ _).mpr (Or.inl hRest)
-    · simp only [Bool.and_eq_true, Bool.or_eq_true] at hHo2
-      rw [l2Role_beq_eq hHo2.1, hNoS2] at hHo2
-      rcases hHo2.2.1.2 with h1 | h2
-      · cases h1.1
-      · cases h2.2
-  | false =>
-    rw [bool_ite_f]; rw [hB1, bool_ite_f] at hPair
-    cases hB2 : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
-    | true => rw [hB2] at hPair; exact hPair
-    | false =>
-      rw [bool_ite_f]; rw [hB2, bool_ite_f] at hPair
-      cases hB3 : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
-      | true => rw [hB3] at hPair; exact hPair
-      | false =>
-        rw [bool_ite_f]; rw [hB3, bool_ite_f] at hPair
-        simp only [Bool.or_eq_true] at hPair ⊢
-        rcases hPair with (hHbl | hHo2) | hHo3
-        · exact Or.inl (Or.inl hHbl)
-        · cases hW5 : fps[i]!.sync.src1WaitNe5 with
-          | false =>
-            exact Or.inl (Or.inr (by simpa only [cleanupRedundantHandoffs, hW5, Bool.not_false, Bool.and_true, hNoS2, Bool.false_and] using hHo2))
-          | true =>
-            exact Or.inl (Or.inl (hbl_reach_of_latest_and_wait fps .ne k i hi (vLatestEngArrays fps).1[i]!
-              ((Bool.and_eq_true _ _).mp hHo2).2 ((vLatestEngArrays_spec_local fps).2.2.1 i hi)
-              (fun j hji _ hjNe => waitNe5_implies_hbl_all_prior_ne fps j i hji hi hjNe hW5)))
-        · cases hW22 : fps[i]!.sync.src1WaitPe22 with
-          | false =>
-            exact Or.inr (by simpa only [cleanupRedundantHandoffs, hW22, Bool.not_false, Bool.and_true] using hHo3)
-          | true =>
-            exact Or.inl (Or.inl (hbl_reach_of_latest_and_wait fps .pe k i hi (vLatestEngArrays fps).2[i]!
-              ((Bool.and_eq_true _ _).mp hHo3).2 ((vLatestEngArrays_spec_local fps).2.2.2 i hi)
-              (fun j hji _ hjPe => waitPe22_implies_hbl_all_prior_pe fps j i hji hi hjPe hW22)))
+  dsimp only [cleanupRedundantHandoffs]
+  by_cases hB1 : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) = true
+  · simp only [hB1, ↓reduceIte] at hPair ⊢; exact hPair
+  · have hB1F := Bool.eq_false_iff.mpr hB1
+    simp only [hB1F, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
+    by_cases hNC : (fps[i]!.engine == .ne && fps[i]!.isNeCompute && fps[i]!.sync.hasSrc1Dma &&
+        b.role != .resStage && b.role != .resL2) = true
+    · simp only [hNC, ↓reduceIte] at hPair ⊢; exact hPair
+    · have hNCF := Bool.eq_false_iff.mpr hNC
+      simp only [hNCF, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
+      by_cases hB2 : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true
+      · simp only [hB2, ↓reduceIte] at hPair ⊢; exact hPair
+      · have hB2F := Bool.eq_false_iff.mpr hB2
+        simp only [hB2F, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
+        by_cases hB3 : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = true
+        · simp only [hB3, ↓reduceIte] at hPair ⊢; exact hPair
+        · have hB3F := Bool.eq_false_iff.mpr hB3
+          simp only [hB3F, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
+          simp only [Bool.or_eq_true] at hPair ⊢
+          rcases hPair with hHbl | hHo3
+          · exact Or.inl hHbl
+          · cases hW22 : fps[i]!.sync.src1WaitPe22 with
+            | false =>
+              exact Or.inr (by simpa only [hW22, Bool.not_false, Bool.and_true] using hHo3)
+            | true =>
+              exact Or.inl (hbl_reach_of_latest_and_wait fps .pe k i hi (vLatestEngArrays fps).2[i]!
+                ((Bool.and_eq_true _ _).mp hHo3).2 ((vLatestEngArrays_spec_local fps).2.2.2 i hi)
+                (fun j hji _ hjPe => waitPe22_implies_hbl_all_prior_pe fps j i hji hi hjPe hW22))
 
 private theorem syncAllLt_imp {p q : Nat → Bool} {n : Nat}
     (hp : syncAllLt p n = true) (h : ∀ i < n, p i = true → q i = true) :
@@ -2994,11 +3317,9 @@ private def syncPhase1Step (pre : Array PreparedEmitTask) (i : Nat) (syncs : Arr
     match pre[i]!.src1L2Producer? with
     | some prod =>
       let prodEng := pre[prod]!.task.engine
-      if isBcastSrc1 || pre[prod]!.task.isMultiBatch then
+      if isBcastSrc1 || pre[prod]!.task.isMultiBatch || prodEng == .ne then
         if prodEng == .ne then syncs.set! i { syncs[i]! with src1WaitNe5 := true }
         else syncs.set! i { syncs[i]! with src1WaitPe22 := true }
-      else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then
-        syncs.set! i { syncs[i]! with src1HandoffNe := true }
       else if prodEng == .pe && latestEngineBefore pre .pe i == some prod then
         syncs.set! i { syncs[i]! with src1HandoffPe := true }
       else syncs
@@ -3016,11 +3337,10 @@ private theorem syncPhase1Step_preserves_baseInv (pre : Array PreparedEmitTask) 
     | none => exact hB
     | some prod =>
       dsimp only
-      cases ((match pre[i]!.task.tilePlan with | .pe pp => pp.hwSrc2?.isSome && pp.hwSrc1 != pp.outDims | _ => false) || pre[prod]!.task.isMultiBatch)
-      · cases (pre[prod]!.task.engine == .ne && latestEngineBefore pre .ne i == some prod)
-        · cases (pre[prod]!.task.engine == .pe && latestEngineBefore pre .pe i == some prod)
-          · exact hB
-          · exact syncBaseInv_set! hB hi rfl rfl rfl
+      cases ((match pre[i]!.task.tilePlan with | .pe pp => pp.hwSrc2?.isSome && pp.hwSrc1 != pp.outDims | _ => false) ||
+          pre[prod]!.task.isMultiBatch || pre[prod]!.task.engine == .ne)
+      · cases (pre[prod]!.task.engine == .pe && latestEngineBefore pre .pe i == some prod)
+        · exact hB
         · exact syncBaseInv_set! hB hi rfl rfl rfl
       · cases (pre[prod]!.task.engine == .ne) <;> exact syncBaseInv_set! hB hi rfl rfl rfl
 
@@ -3101,7 +3421,7 @@ theorem computeSynchronization_complete_with_inv
           cases pre[i]!.task.tilePlan <;>
             exact ite_yield_both
               (fun _ => ite_yield_both (fun _ => rfl) (fun _ => rfl))
-              (fun _ => ite_yield_both (fun _ => rfl) (fun _ => ite_yield_both (fun _ => rfl) (fun _ => rfl)))
+              (fun _ => ite_yield_both (fun _ => rfl) (fun _ => rfl))
     · cases (pre[i]!.task.engine == .pe) with
       | false => rfl
       | true =>
@@ -3231,11 +3551,19 @@ theorem computeSynchronization_verifyPairwiseHazards
         have hFpsEng : fps[i]!.engine = .ne := by rw [buildSyncFootprints_getElem! pre _ i hiPre]; exact hEng
         change (if (b.port == .kernel) = true then _ else _) = true at hSat
         rw [hPort1, hFpsEng, hResB, hScRaw.1.2, hScRaw.2,
-            show (DramAccessPort.src1Dma == DramAccessPort.kernel) = false from rfl, bool_ite_f,
-            show (Engine.ne == Engine.ne && DramAccessPort.src1Dma == DramAccessPort.src1Dma) = true from rfl, bool_ite_t,
-            show (BarResource.scratch == BarResource.scratch && true && !false) = true from rfl, bool_ite_t] at hSat
-        rw [beq_iff_eq.mp ((Bool.and_eq_true _ _).mp hSat).1]
-        exact syncDramWantDepKind_one_or_two pre fps[i]! i b
+            show (DramAccessPort.src1Dma == DramAccessPort.kernel) = false from rfl, bool_ite_f] at hSat
+        cases hComp : fps[i]!.isNeCompute with
+        | true =>
+          rw [hComp, show (Engine.ne == Engine.ne && true && DramAccessPort.src1Dma == DramAccessPort.src1Dma) = true from rfl,
+              bool_ite_t] at hSat
+          exact Or.inl (beq_iff_eq.mp ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hSat).1).1)
+        | false =>
+          rw [hComp, show (Engine.ne == Engine.ne && false && DramAccessPort.src1Dma == DramAccessPort.src1Dma) = false from rfl,
+              bool_ite_f,
+              show (Engine.ne == Engine.ne && DramAccessPort.src1Dma == DramAccessPort.src1Dma) = true from rfl, bool_ite_t,
+              show (BarResource.scratch == BarResource.scratch && true && !false) = true from rfl, bool_ite_t] at hSat
+          rw [beq_iff_eq.mp ((Bool.and_eq_true _ _).mp hSat).1]
+          exact syncDramWantDepKind_one_or_two pre fps[i]! i b
     have hCk2 := hCkDep .src2Dma fps[i]!.sync.src2DepKind fun hPort2 => by
       have hPe := hValid.src2OnlyOnPe i hiPre b hbMem hPort2
       rw [buildSyncFootprints_getElem! pre _ i hiPre]

@@ -4180,13 +4180,14 @@ def stepHB (fps : Array VerifiedTaskFootprint) (j i : Nat) : Bool :=
     let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
     w5 || wPe
 
-/-- Direct L2-only happens-before edge `stepHBL(j, i)` (`j < i`), strictly forward. -/
+/-- Direct L2-only happens-before edge `stepHBL(j, i)` (`j < i`), strictly forward.
+    Note: NE→NE same-engine `poNe` does not hold tail-first L2 reads on M4/M5 silicon,
+    so only whole-task `stepHB` and PE→PE `poPe` are included here. -/
 def stepHBL (fps : Array VerifiedTaskFootprint) (j i : Nat) : Bool :=
   if !(j < i && i < fps.size) then
     false
   else
     stepHB fps j i ||
-      (fps[i]!.engine == .ne && vLatestEngBefore fps .ne i == some j) ||
       (fps[i]!.engine == .pe && vLatestEngBefore fps .pe i == some j)
 
 /-- Tail-recursive O(N) helper for `vLatestEngArrays`. -/
@@ -4216,7 +4217,7 @@ def vLatestEngArrays (fps : Array VerifiedTaskFootprint) : Array (Option Nat) ×
     by precomputing the direct-edge boolean matrices in O(N^2) time before running `reachTable`. -/
 def buildHBReachTables (fps : Array VerifiedTaskFootprint) : Array (Array Bool) × Array (Array Bool) :=
   let n := fps.size
-  let (latestNeArr, latestPeArr) := vLatestEngArrays fps
+  let (_, latestPeArr) := vLatestEngArrays fps
   let hbMat : Array (Array Bool) := Array.ofFn (n := n) fun iFin =>
     let i := iFin.val
     let ti := fps[i]!
@@ -4230,12 +4231,11 @@ def buildHBReachTables (fps : Array VerifiedTaskFootprint) : Array (Array Bool) 
   let hblMat : Array (Array Bool) := Array.ofFn (n := n) fun iFin =>
     let i := iFin.val
     let ti := fps[i]!
-    let latestNe := latestNeArr[i]!
     let latestPe := latestPeArr[i]!
     let hbRow := hbMat[i]!
     Array.ofFn (n := i) fun jFin =>
       let j := jFin.val
-      hbRow[j]! || (ti.engine == .ne && latestNe == some j) || (ti.engine == .pe && latestPe == some j)
+      hbRow[j]! || (ti.engine == .pe && latestPe == some j)
   let hbStep := fun j i => if j < i && i < n then (hbMat[i]!)[j]! else false
   let hblStep := fun j i => if j < i && i < n then (hblMat[i]!)[j]! else false
   (reachTable hbStep n, reachTable hblStep n)
@@ -4299,9 +4299,21 @@ def verifyL2LiveIntegrity (fps : Array VerifiedTaskFootprint) : Except String Un
       if gotMask != expMask then
         throw s!"S2 header[7] liveL2Mask mismatch on task {i}: got {toHex gotMask.toNat}, expected {toHex expMask.toNat}"
 
-/-- Access-level `src1Dma` `depKind` RAW barrier predicate for task pair `(k, i)`. -/
+/-- Access-level NE-compute `src1Dma` whole-task `0x4d00 depKind = 1, depDist = 0` barrier
+    predicate for task pair `(k, i)`. Required on M4/M5 silicon because `0x4104` wait bits
+    and `depKind = 2` / `depDist > 0` do not reliably hold an NE compute task's `src1Dma`. -/
+def vNeComputeSrc1Barrier (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
+  let ti := fps[i]!
+  ti.engine == .ne && ti.isNeCompute &&
+  ti.sync.hasSrc1Dma &&
+  ti.sync.src1DepKind == 1 &&
+  ti.sync.src1DepDist == 0 &&
+  hbEq k (i - 1)
+
+/-- Access-level `src1Dma` `depKind` RAW barrier predicate for non-NE-compute task pair `(k, i)`. -/
 def vDramRawKind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
   let ti := fps[i]!
+  !(ti.engine == .ne && ti.isNeCompute) &&
   ti.sync.hasSrc1Dma &&
   (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
   ti.sync.src1DepDist == 0 &&
@@ -4345,23 +4357,19 @@ def vSrc2Wait5 (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool)
   ti.sync.src2WaitNe5 &&
   (tk.engine == .ne || anyLt (fun j => fps[j]!.engine == .ne && hbEq k j) i)
 
-/-- Ordering predicate for conflicting L2 access pair `(a, b)` on tasks `(k, i)`. -/
+/-- Ordering predicate for conflicting L2 access pair `(a, b)` on tasks `(k, i)`.
+    Note: `handoffNe` (bit 2) and NE→NE `poNe` do not hold tail-first L2 reads on M4/M5 silicon,
+    so NE L2 producers require explicit `0x4104`/`0x4108` bit 5 (`stepHB`); NE compute `src1Dma`
+    staging additionally requires `vNeComputeSrc1Barrier` (`0x4d00 depKind=1, depDist=0`). -/
 def vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
-    (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
+    (_latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
   let ti := fps[i]!
   let hb := fun x y => reachB hbTbl x y
   let hbEq := fun x y => x == y || hb x y
   let hbl := fun x y => reachB hblTbl x y
   let hblEq := fun x y => x == y || hbl x y
   let resNeedsR : Bool := a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)
-  let handoff2 : Bool :=
-    a.isWrite && a.role == .resL2 && !resNeedsR &&
-    ((b.role == .src1L2 && ti.sync.src1HandoffNe) ||
-     (b.role == .src2L2 && ti.sync.src2HandoffNe)) &&
-    match latestNe with
-    | some j => hblEq k j
-    | none => false
   let handoff3 : Bool :=
     a.isWrite && a.role == .resL2 && !resNeedsR &&
     b.role == .src1L2 &&
@@ -4370,14 +4378,20 @@ def vL2PairOrdered
     | some j => hblEq k j
     | none => false
   if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
-    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i ||
-      (b.role == .src2L2 && handoff2)
+    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i
+  else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma &&
+          b.role != .resStage && b.role != .resL2 then
+    if b.role == .src1Stage && resNeedsR then
+      (vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k) &&
+        vNeComputeSrc1Barrier fps hbEq k i
+    else
+      vNeComputeSrc1Barrier fps hbEq k i
   else if b.role == .src1Stage && resNeedsR then
     vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k
   else if resNeedsR then
     hb k i
   else
-    hbl k i || handoff2 || handoff3
+    hbl k i || handoff3
 
 /-- Ordering predicate for conflicting DRAM access pair `(a, b)` on tasks `(k, i)`. -/
 def vDramPairOrdered
@@ -4390,10 +4404,14 @@ def vDramPairOrdered
     a.isWrite && match ti.extProducerTask with
       | some p => hbEq k p
       | none => false
+  else if ti.engine == .ne && ti.isNeCompute && b.port == .src1Dma then
+    a.isWrite && vNeComputeSrc1Barrier fps hbEq k i
   else if ti.engine == .ne && b.port == .src1Dma then
     a.isWrite && (hb k i || vDramRawKind fps hbEq k i)
   else if ti.engine == .pe && b.port == .src2Dma then
     vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
+  else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma && b.port != .resDma then
+    vNeComputeSrc1Barrier fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else

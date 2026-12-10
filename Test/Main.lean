@@ -26,6 +26,7 @@ import Test.Verified
 import Test.DirectResStageFootprint
 import Test.PhaseConvEdgePad
 import Test.VerifyHardening
+import Test.VerifyOrderingHardening
 import Test.VerifyLutQuantHardening
 import Test.MultiBatchL2Sync
 import Test.VerifyS5Hardening
@@ -97,6 +98,8 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "VerifiedTests.runVerifiedTests" (fun () => VerifiedTests.runVerifiedTests parallel),
     timedSuite "DirectResStageFootprintTests.runDirectResStageFootprintTests" (fun () => DirectResStageFootprintTests.runDirectResStageFootprintTests parallel),
     timedSuite "VerifyHardeningTests.runVerifyHardeningTests" (fun () => VerifyHardeningTests.runVerifyHardeningTests parallel),
+    timedSuite "VerifyOrderingHardeningTests.runVerifyOrderingHardeningTests"
+      (fun () => VerifyOrderingHardeningTests.runVerifyOrderingHardeningTests parallel),
     timedSuite "VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests" (fun () => VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests parallel),
     timedSuite "VerifyS5HardeningTests.runVerifyS5HardeningTests" (fun () => VerifyS5HardeningTests.runVerifyS5HardeningTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),

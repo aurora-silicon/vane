@@ -827,13 +827,16 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     let fT1Res ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 1 regResBaseLo
     let slot1Off ← readU32LE base3DramConv.hwx fT1Res
     let fT1Src ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 1 regSrc1BaseLo
+    let fT1S1L2 ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 1 regSrc1Base
+    let s1L2 ← readU32LE base3DramConv.hwx fT1S1L2
     let fT1Dep ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 1 regSrc1Dep
     let origCode := (← readU32LE base3DramConv.hwx fT1Dep) &&& 0xff
     let wNoDep ← mkSrcDepWord "src1Dep" origCode 1 0 0
     let h1 ← putU32LE base3DramConv.hwx fT1Src slot1Off
-    let h2 ← putU32LE h1 fT1Dep wNoDep
-    let badInfo ← validateHwx h2
-    let _ ← verifyHwxTasks h2 badInfo (requireKnownTask := true)
+    let h2 ← putU32LE h1 fT1S1L2 (s1L2 + 0x40000)
+    let h3 ← putU32LE h2 fT1Dep wNoDep
+    let badInfo ← validateHwx h3
+    let _ ← verifyHwxTasks h3 badInfo (requireKnownTask := true)
     pure ()
   ) "scratch coherence")
 
@@ -1023,12 +1026,13 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     let wC2Cfg ← readU32LE basePePeNe.hwx (← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 2 regSrc1Cfg)
     let wC2Dep ← readU32LE basePePeNe.hwx (← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 2 regSrc1Dep)
     let dkC2 ← decodeFieldChecked (srcDepMultiLayout "src1Dep") wC2Dep "depKind"
+    let ddC2 ← decodeFieldChecked (srcDepMultiLayout "src1Dep") wC2Dep "depDist"
     if (wP1Cfg &&& cfgBitWaitPe22) == 0 then
       throw s!"expected intermediate PE task 1 0x4104 bit 22 set, got {toHex wP1Cfg.toNat}"
     if (wC2Cfg &&& cfgBitWaitPe22) == 0 then
       throw s!"expected NE skip-reader task 2 0x4104 bit 22 set, got {toHex wC2Cfg.toNat}"
-    if dkC2 != 2 then
-      throw s!"expected NE skip-reader task 2 0x4d00 depKind=2, got {dkC2}"
+    if dkC2 != 1 || ddC2 != 0 then
+      throw s!"expected NE compute skip-reader task 2 0x4d00 depKind=1, depDist=0, got ({dkC2}, {ddC2})"
     pure ()
   ))
 

@@ -511,12 +511,27 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     tamperM5aTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc2Dep badDep
   ) "[multiBatchRaw]")
 
-  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE non-compute src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
+    let gRelu ← Vane.Graph.compileGraph {
+      target := .h16, defaultPlacement := .dram
+      inputs := #[{ name := "x", shape := { c := 8, h := 6, w := 32 } }]
+      nodes := #[
+        { id := "mu", inputs := #["x"], op := .reduce .mean { reduceW := true } },
+        { id := "act", inputs := #["mu"], op := .lut .relu }
+      ]
+    }
+    let fDep ← findM5aTaskRegOffset gRelu.hwx gRelu.info 1 regSrc1Dep
+    let origDep ← readU32LE gRelu.hwx fDep
+    let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
+    tamperM5aTaskReg gRelu.hwx gRelu.info 1 regSrc1Dep badDep
+  ) "[multiBatchRaw]")
+
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE compute src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected (S5)" (do
     let fDep ← findM5aTaskRegOffset baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep
     let origDep ← readU32LE baseRedToNeDram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
     tamperM5aTaskReg baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep badDep
-  ) "[multiBatchRaw]")
+  ) "S5")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
     let fDep ← findM5aTaskRegOffset baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep

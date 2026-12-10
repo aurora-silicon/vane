@@ -1324,7 +1324,7 @@ def mkWar5104Footprints (hasWaitPe22 : Bool) : Array VerifiedTaskFootprint := #[
       { resource := .scratch, lo := 0, hi := 1024, isWrite := true,
         port := .resDma, coverage := .dense 0 1024 }
     ]
-    sync := { src1WaitNe5 := true, src1WaitPe22 := hasWaitPe22, src1DepKind := 2, src1DepDist := 0, hasSrc1Dma := true } }
+    sync := { src1WaitNe5 := true, src1WaitPe22 := hasWaitPe22, src1DepKind := 1, src1DepDist := 0, hasSrc1Dma := true } }
 ]
 
 private theorem war5104_l2_ok (w : Bool) : verifyL2LiveIntegrity (mkWar5104Footprints w) = .ok () := by
