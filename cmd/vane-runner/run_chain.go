@@ -11,7 +11,7 @@ import (
 func cmdRunChain(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run-chain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	chainPath := fs.String("chain", "", "Path to unified chain manifest JSON (v1 DAG or v2 DAG / spatial_tile)")
+	chainPath := fs.String("chain", "", "Path to unified v2 chain manifest JSON (kind=\"dag\" or kind=\"spatial_tile\")")
 	pipeline := fs.Bool("pipeline", false, "Overlap CPU tile extract/stitch with ANE execution via double-buffered program slots (when kind is spatial_tile and >= 2 tiles)")
 	var inputPaths stringSliceFlag
 	fs.Var(&inputPaths, "input", "Input binary file (repeatable in chain manifest inputs order)")

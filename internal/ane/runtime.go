@@ -121,8 +121,8 @@ type hwxAsset struct {
 }
 
 // loadHWXAsset reads an HWX file relative to baseDir, checks its target chip family,
-// and loads LOAD sections from sectionsDirRel or derives them from the HWX bytes.
-func loadHWXAsset(baseDir, hwxRel, sectionsDirRel string) (hwxAsset, error) {
+// and derives the 4 host-built LOAD sections directly in memory from the HWX bytes.
+func loadHWXAsset(baseDir, hwxRel string) (hwxAsset, error) {
 	hwxPath := resolveRelativePath(baseDir, hwxRel)
 	hwxBytes, err := os.ReadFile(hwxPath)
 	if err != nil {
@@ -132,15 +132,9 @@ func loadHWXAsset(baseDir, hwxRel, sectionsDirRel string) (hwxAsset, error) {
 	if err != nil {
 		return hwxAsset{}, fmt.Errorf("(%s): %w", hwxPath, err)
 	}
-	var sections map[uint32][]byte
-	if sectionsDirRel != "" {
-		secDir := resolveRelativePath(baseDir, sectionsDirRel)
-		sections, err = LoadSectionsFromDir(secDir)
-	} else {
-		sections, err = BuildSectionsFromHWX(hwxBytes)
-	}
+	sections, err := BuildSectionsFromHWX(hwxBytes)
 	if err != nil {
-		return hwxAsset{}, fmt.Errorf("load/build sections: %w", err)
+		return hwxAsset{}, fmt.Errorf("build sections: %w", err)
 	}
 	return hwxAsset{
 		hwxBytes:     hwxBytes,

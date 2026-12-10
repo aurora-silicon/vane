@@ -23,17 +23,6 @@ structure VerifiedHwx where
   sections : LoadSections
   summary : TaskVerifySummary
 
-/-- Distinct sealed token for synthetic `emit-demo` containers whose tasks are not required
-    to match a compiled compute/DMA task kind (`requireKnownTask := false`).
-    Statically separated from `VerifiedHwx` at the type level so a demo container can never
-    be passed to compiled bundle emission. -/
-structure VerifiedDemoHwx where
-  private mk ::
-  hwx : ByteArray
-  info : HwxInfo
-  sections : LoadSections
-  summary : TaskVerifySummary
-
 /-- Seal a compiled HWX binary and its four LOAD sections into a `VerifiedHwx` token. -/
 def sealHwx (hwx : ByteArray) (sections : LoadSections) : Except String VerifiedHwx := do
   let info ← validateHwx hwx
@@ -50,18 +39,5 @@ def sealHwxWithTarget
   if vh.info.target != expectedTarget then
     throw s!"verified HWX target mismatch: expected {expectedTarget.name}, got {vh.info.target.name}"
   pure vh
-
-/-- Seal a synthetic demo HWX binary and its four LOAD sections into a `VerifiedDemoHwx` token,
-    enforcing container validity, `expectedTarget`, relaxed task validation
-    (`requireKnownTask := false`), and LOAD section validity. -/
-def sealDemoHwx
-    (expectedTarget : Target) (hwx : ByteArray) (sections : LoadSections) :
-    Except String VerifiedDemoHwx := do
-  let info ← validateHwx hwx
-  if info.target != expectedTarget then
-    throw s!"verified demo HWX target mismatch: expected {expectedTarget.name}, got {info.target.name}"
-  let summary ← verifyHwxTasksSummary hwx info (requireKnownTask := false)
-  validateSectionsWithInfo info sections
-  pure { hwx, info, sections, summary }
 
 end Vane.VerifiedHwx

@@ -1087,7 +1087,7 @@ func selftestGuards() error {
 	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean") + vocabPins
 	goodRows := header + "| `" + sumOf(model) + "` | core |\n"
 	twoRows := goodRows + "| `" + sumOf(model) + "` | chain |\n"
-	cliGateValidEmit := "module\npublic section\nprivate def writeBundleFiles (dir : System.FilePath) (hwx : ByteArray) : IO Unit := IO.FS.writeBinFile dir hwx\ndef writeVerifiedHwxBundle (dir : System.FilePath) (vh : VerifiedHwx) (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := pure ()\ndef writeVerifiedDemoBundle (dir : System.FilePath) (vd : VerifiedDemoHwx) (manifest : String) : IO Unit := pure ()\ndef writeVerifiedUnifiedChain (dir : System.FilePath) (chain : VerifiedUnifiedChain) : IO (Nat × String) := pure (0, \"[]\")\ndef writeHwxSealedChain (dir : System.FilePath) (chain : HwxSealedChain) : IO (Nat × String) := pure (0, \"[]\")\n"
+	cliGateValidEmit := "module\npublic section\nprivate def writeBundleFiles (dir : System.FilePath) (hwx : ByteArray) : IO Unit := IO.FS.writeBinFile dir hwx\ndef writeVerifiedHwxBundle (dir : System.FilePath) (uc : VerifiedUnifiedChain) (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := pure ()\ndef writeVerifiedUnifiedChain (dir : System.FilePath) (chain : VerifiedUnifiedChain) : IO (Nat × String) := pure (0, \"[]\")\n"
 	cliGateValidInspect := "module\npublic def cmdSections : IO Unit := IO.FS.writeBinFile (dir / \"generic.bin\") bs\npublic def cmdSimHwx : IO Unit := do\n  IO.eprintln \"error: --hwx <program.hwx> is required\"\n  IO.FS.writeBinFile path out\n"
 	cliGateValidMain := "module\npublic def main : IO UInt32 := pure 0\n"
 	cliGateValidGraph := "module\npublic def cmdCompileGraph : IO UInt32 := pure 0\n"
@@ -1874,10 +1874,8 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 
 var (
 	cliEmitSanctionedPublic = map[string]string{
-		"writeVerifiedHwxBundle":    "VerifiedHwx",
-		"writeVerifiedDemoBundle":   "VerifiedDemoHwx",
+		"writeVerifiedHwxBundle":    "VerifiedUnifiedChain",
 		"writeVerifiedUnifiedChain": "VerifiedUnifiedChain",
-		"writeHwxSealedChain":       "HwxSealedChain",
 	}
 	cliDeclHeadRe             = regexp.MustCompile(`^(def|abbrev|opaque)\s+(«[^»]+»|[A-Za-z_][A-Za-z0-9_'?!.]*)`)
 	cliEmitLutParamRe         = regexp.MustCompile(`\(\s*lutBytes\?\s*:\s*Option\s+ByteArray(?:\s*:=\s*none)?\s*\)`)
@@ -2153,7 +2151,7 @@ func inspectEmitPublicWriters(stripped, rel string) []string {
 		reqToken, ok := cliEmitSanctionedPublic[declName]
 		if !ok {
 			errs = append(errs, fmt.Sprintf("%s:%d: unauthorized public declaration `%s` in Vane/Cli/Emit.lean (only %s may be public)",
-				rel, i+1, declName, "writeVerifiedHwxBundle, writeVerifiedDemoBundle, writeVerifiedUnifiedChain, writeHwxSealedChain"))
+				rel, i+1, declName, "writeVerifiedHwxBundle, writeVerifiedUnifiedChain"))
 			continue
 		}
 		seenPublic[declName] = true

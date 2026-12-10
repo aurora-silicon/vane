@@ -39,10 +39,34 @@ open Vane.Frontend.Lower
 /-- Every supported target, in a fixed order, for cross-target smoke matrix tests. -/
 def allTargets : List Target := [.h16, .h17]
 
+/-- Construct a task with a standard 9-word zeroed header (word 8 low 2 bits = 0). -/
+def taskMk9 (records : Array RegRecord) (header : Array UInt32 := Array.replicate 9 0)
+    (leadingZeroBlocks : Nat := 0) : Vane.TaskStream.Task :=
+  { header := header, records := records, leadingZeroBlocks := leadingZeroBlocks }
+
 /-- Construct a task with a 10-word header (word 8 low 2 bits forced to 3). -/
 def taskMk10 (records : Array RegRecord) (header : Array UInt32 := (Array.replicate 10 0).set! 8 3)
     (leadingZeroBlocks : Nat := 0) : Vane.TaskStream.Task :=
   { header := header, records := records, leadingZeroBlocks := leadingZeroBlocks }
+
+/-- Create a tightly packed fp16 surface specification for `(n, channels, height, width)`. -/
+def surfaceSpecPacked (shortName symbolName : String) (direction : SurfaceDirection)
+    (n channels height width : UInt32) : SurfaceSpec :=
+  let rowStride : UInt64 := width.toUInt64 * 2
+  let planeStride : UInt64 := height.toUInt64 * rowStride
+  let batchStride : UInt64 := channels.toUInt64 * planeStride
+  {
+    shortName := shortName
+    symbolName := symbolName
+    direction := direction
+    n := n
+    channels := channels
+    height := height
+    width := width
+    rowStride := rowStride
+    planeStride := planeStride
+    batchStride := batchStride
+  }
 
 /-- Write a single byte at `off` into `bs`. -/
 def putU8 (bs : ByteArray) (off : Nat) (v : UInt8) : Except String ByteArray := do

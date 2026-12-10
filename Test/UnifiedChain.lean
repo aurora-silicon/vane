@@ -24,15 +24,18 @@ open Vane.Spec
 # Unified Single-Chain Tests (`Test.UnifiedChain`)
 
 Tests covering:
-1. Single-HWX (1-stage) wrapping via `wrapSingleStagePartitioned` + `sealUnifiedSingle` + `sealCliSingle`
-   and unified `chain.json` v2 (`kind: "dag"`, `verification: "semantic"`, root `program.hwx` / `sections_dir: "."` / `manifest.json`).
-2. Multi-stage `--partition` K-stage DAG sealing via `sealUnifiedPartitioned` + `sealCliChain`
+1. Single-HWX (1-stage) wrapping via `wrapSingleStagePartitioned` + `sealUnifiedSingle`
+   and unified `chain.json` v2 (`kind: "dag"`, `verification: "semantic"` / `"semantic_post_ptq"`,
+   `hwx_sha256`, `manifest_sha256`, `requires_non_nan_inputs`, `requires_ne_norm_inputs`,
+   root `program.hwx` / `sections_dir: "."` / `manifest.json`).
+2. Multi-stage `--partition` K-stage DAG sealing via `sealUnifiedPartitioned`
    and unified `chain.json` v2 (`kind: "dag"`, `verification: "semantic"`).
 3. 2D `--spatial-tile` sealing via `sealUnifiedSpatialTiled` (including spatial view macros!)
    and unified `chain.json` v2 (`kind: "spatial_tile"`, `verification: "semantic"`).
-4. Explicit `"verification": "hwx_only"` fallback (`HwxSealedChain`) ONLY when `extractMultiDagAne? prog = none`.
+4. Pure Lean FIPS 180-4 SHA-256 self-test + multi-output raw-input passthrough copy insertion.
 5. Negative fail-closed tests:
-   - Modeled graph (`extractMultiDagAne? prog = some _`) with tampered HWX or tampered partition MUST fail closed in `sealCliChain` (NEVER falling back to `hwx_only`!).
+   - Unmodeled 4-input graph MUST fail closed in `sealUnifiedPartitioned` (no `hwx_only` fallback!).
+   - Modeled graph with tampered HWX or tampered partition MUST fail closed in `sealUnifiedPartitioned`.
    - Tampered spatial tile program MUST fail closed in `sealUnifiedSpatialTiled`.
    - RFC 8259 JSON escaping of control characters / quotes / backslashes in `chain.json` v2.
 -/
@@ -70,6 +73,13 @@ private def expectNatField (label : String) (j : Json) (key : String) (want : Na
       throw s!"{label}: field '{key}' = {got}, expected {want}"
   | .error e => throw s!"{label}: missing nat field '{key}' ({e})"
 
+private def expectBoolField (label : String) (j : Json) (key : String) (want : Bool) : Except String Unit := do
+  match j.getObjValAs? Bool key with
+  | .ok got =>
+    if got != want then
+      throw s!"{label}: field '{key}' = {got}, expected {want}"
+  | .error e => throw s!"{label}: missing bool field '{key}' ({e})"
+
 private def testManifestRfc8259Escaping : IO TestResult := do
   let name := "unified-chain: RFC 8259 control-char escaping in emitted manifest.json"
   try
@@ -99,6 +109,9 @@ private def testManifestRfc8259Escaping : IO TestResult := do
       let root ← match parseJsonObj "manifest_rfc8259" rawManifest with
         | .ok j => pure j
         | .error e => throw (IO.userError e)
+      match expectStrField "manifest/verification" root "verification" "semantic" with
+      | .ok () => pure ()
+      | .error e => throw (IO.userError e)
       for esc in #["\\\"", "\\\\", "\\n", "\\r", "\\t", "\\u0001", "\\u001f"] do
         if (rawManifest.splitOn esc).length <= 1 then
           throw (IO.userError s!"manifest.json missing RFC 8259 escape '{esc}'")
@@ -154,6 +167,8 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
         expectNatField s!"{tgt.name}/single" root "version" 2
         expectStrField s!"{tgt.name}/single" root "kind" "dag"
         expectStrField s!"{tgt.name}/single" root "verification" "semantic"
+        expectBoolField s!"{tgt.name}/single" root "requires_non_nan_inputs" false
+        expectBoolField s!"{tgt.name}/single" root "requires_ne_norm_inputs" false
         let stages ← match root.getObjValAs? (Array Json) "stages" with
           | .ok a => pure a
           | .error e => throw s!"{tgt.name}/single: missing stages: {e}"
@@ -161,12 +176,11 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
           throw s!"{tgt.name}/single: expected 1 stage, got {stages.size}"
         expectStrField s!"{tgt.name}/single/st0" stages[0]! "name" "stage_0"
         expectStrField s!"{tgt.name}/single/st0" stages[0]! "hwx" "program.hwx"
-        expectStrField s!"{tgt.name}/single/st0" stages[0]! "sections_dir" "."
         expectStrField s!"{tgt.name}/single/st0" stages[0]! "manifest" "manifest.json"
-        -- Also verify sealCliSingle selects .semantic
-        match ← sealCliSingle prog cm finalAne with
-        | .semantic _ => pure ()
-        | .hwxOnly _ => throw s!"{tgt.name}/single: modeled graph unexpectedly fell back to hwxOnly"
+        -- Also verify honest PTQ label renders "semantic_post_ptq"
+        let rawPtq := renderUnifiedChainJson uc .semanticPostPtq
+        let rootPtq ← parseJsonObj s!"{tgt.name}/single_ptq" rawPtq
+        expectStrField s!"{tgt.name}/single_ptq" rootPtq "verification" "semantic_post_ptq"
     runChecks parallel checks
   ))
 
@@ -202,12 +216,9 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
     if stages.size != 2 then
       throw s!"dag2: expected 2 stages, got {stages.size}"
     expectStrField "dag2/st0" stages[0]! "hwx" "stage_0/program.hwx"
-    expectStrField "dag2/st0" stages[0]! "sections_dir" "stage_0"
     expectStrField "dag2/st0" stages[0]! "manifest" "stage_0/manifest.json"
     expectStrField "dag2/st1" stages[1]! "hwx" "stage_1/program.hwx"
-    match ← sealCliChain prog part with
-    | .semantic _ => pure ()
-    | .hwxOnly _ => throw "dag2: modeled partitioned graph unexpectedly fell back to hwxOnly"
+    expectStrField "dag2/st1" stages[1]! "manifest" "stage_1/manifest.json"
   ))
 
   -- 3. 2D --spatial-tile sealing + chain.json v2 schema
@@ -239,19 +250,44 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
     expectNatField "spatial" root "version" 2
     expectStrField "spatial" root "kind" "spatial_tile"
     expectStrField "spatial" root "verification" "semantic"
+    expectBoolField "spatial" root "requires_non_nan_inputs" false
+    expectBoolField "spatial" root "requires_ne_norm_inputs" false
     expectStrField "spatial" root "border_mode" "zero"
     let tiles ← match root.getObjValAs? (Array Json) "tiles" with
       | .ok a => pure a
       | .error e => throw s!"spatial: missing tiles: {e}"
     if tiles.size != 4 then
       throw s!"spatial: expected 4 tiles, got {tiles.size}"
+    let progs ← match root.getObjValAs? (Array Json) "programs" with
+      | .ok a => pure a
+      | .error e => throw s!"spatial: missing programs: {e}"
+    if progs.size != tiled.programs.size then
+      throw s!"spatial: expected {tiled.programs.size} programs, got {progs.size}"
   ))
 
-  -- 4. Explicit hwx_only fallback ONLY when extractMultiDagAne? prog = none (>3 graph inputs across 2 stages)
-  tasks := tasks.push (fun () => checkOk "unified-chain: unmodeled graph (4-input 2-stage DAG) uses explicit hwx_only tag with sealed HWX" (do
+  -- 4. Multi-output raw-input passthrough copy insertion
+  tasks := tasks.push (fun () => checkOk "unified-chain: multi-output raw-input passthrough" (do
+    -- Multi-output graph that passes raw input `x` directly as one of two outputs:
+    -- `graphSpecToAne` must insert an identity copy node so `sealUnifiedSingle` succeeds!
+    let gSpec : Vane.Graph.GraphSpec := {
+      target := .h17
+      inputs := #[{ name := "x", shape := { c := 4, h := 4, w := 8 } }]
+      nodes := #[
+        { id := "y0", inputs := #["x"], op := .pe1 .abs }
+      ]
+      outputs := #["y0", "x"]
+    }
+    let aneProg ← Vane.Graph.graphSpecToAne gSpec
+    let (finalAne, cm) ← compileAneProgram aneProg .off true
+    let uc ← sealUnifiedSingle aneProg cm finalAne
+    if uc.stageHwx.size != 1 then
+      throw s!"multi-output raw passthrough: expected 1 sealed stage, got {uc.stageHwx.size}"
+  ))
+
+  -- 5. Negative fail-closed tests: unmodeled & tampered graphs MUST fail closed (no hwx_only fallback!)
+  tasks := tasks.push (fun () => checkOk "unified-chain: fail-closed rejection on unmodeled 4-input DAG, tampered modeled DAG, and tampered spatial tile" (do
     let ty := mkTy 4 4 8
-    -- 4 graph inputs -> outside MultiDagAneProgram (`extractMultiDagAne? = none`, max 3 inputs),
-    -- yet partitions cleanly into 2 stages each with <= 3 inputs and per-stage VerifiedHwx sealing!
+    -- Unmodeled 4-input DAG (`extractMultiDagAne? = none`) MUST fail closed in `sealUnifiedPartitioned`
     let unmodeledProg : AneProgram := {
       graph := {
         target := .h17
@@ -267,22 +303,11 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
     }
     if (extractMultiDagAne? unmodeledProg).isSome then
       throw "test setup error: expected 4-input DAG to have extractMultiDagAne? = none"
-    let part ← compilePartitionedAneProgram unmodeledProg (.stages 2) .off true
-    match ← sealCliChain unmodeledProg part with
-    | .semantic _ => throw "unmodeled 4-input graph unexpectedly succeeded semantic verification"
-    | .hwxOnly hc =>
-      if hc.stageHwx.size != part.stages.size then
-        throw s!"expected {part.stages.size} sealed HWX in hwxOnly chain, got {hc.stageHwx.size}"
-      let raw := renderHwxSealedChainJson hc
-      let root ← parseJsonObj "hwx_only" raw
-      expectNatField "hwx_only" root "version" 2
-      expectStrField "hwx_only" root "kind" "dag"
-      expectStrField "hwx_only" root "verification" "hwx_only"
-  ))
+    let unmodeledPart ← compilePartitionedAneProgram unmodeledProg (.stages 2) .off true
+    match sealUnifiedPartitioned unmodeledProg unmodeledPart with
+    | .ok _ => throw "unmodeled 4-input DAG must fail closed without hwx_only fallback"
+    | .error _ => pure ()
 
-  -- 5. Negative fail-closed tests: modeled graph MUST NOT fall back to hwx_only on tamper!
-  tasks := tasks.push (fun () => checkOk "unified-chain: fail-closed rejection on tampered modeled DAG and tampered spatial tile" (do
-    let ty := mkTy 4 4 8
     let prog : AneProgram := {
       graph := {
         target := .h17
@@ -300,11 +325,9 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
       | throw "test setup error: expected stage_0"
     -- Tamper 1: drop second stage (incomplete topological cover)
     let badPart : PartitionedProgram := { part with stages := #[st0] }
-    match sealCliChain prog badPart with
-    | .ok _ => throw "tampered modeled DAG must fail closed, never fall back to hwx_only"
-    | .error msg =>
-      if (msg.splitOn "fail-closed").length <= 1 then
-        throw s!"unexpected error for tampered modeled DAG: {msg}"
+    match sealUnifiedPartitioned prog badPart with
+    | .ok _ => throw "tampered modeled DAG must fail closed"
+    | .error _ => pure ()
 
     -- Tamper 2: corrupt HWX byte in stage 0
     let badHwx := if st0.compiled.hwx.size > 0 then st0.compiled.hwx.set! 0 (st0.compiled.hwx.get! 0 ^^^ 0xff) else st0.compiled.hwx
@@ -312,7 +335,7 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
       part with
       stages := part.stages.set! 0 { st0 with compiled := { st0.compiled with hwx := badHwx } }
     }
-    match sealCliChain prog badPartHwx with
+    match sealUnifiedPartitioned prog badPartHwx with
     | .ok _ => throw "tampered HWX in modeled DAG must fail closed"
     | .error _ => pure ()
 

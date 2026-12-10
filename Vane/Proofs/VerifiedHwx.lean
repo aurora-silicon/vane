@@ -10,20 +10,18 @@ import Vane.Proofs.ProofHelpers
 public section
 
 /-!
-# Sealed `VerifiedHwx` & `VerifiedDemoHwx` Soundness & Completeness Proofs
+# Sealed `VerifiedHwx` Soundness & Completeness Proofs
 
-Proves kernel-clean, axiom-free soundness and completeness of the sealed HWX tokens in
+Proves kernel-clean, axiom-free soundness and completeness of the sealed HWX token in
 `Vane.VerifiedHwx`:
 1. `sealHwx_sound`: any `.ok vh` returned by `sealHwx` preserves the exact bytes and
    LOAD sections and satisfies `validateHwx`, strict `verifyHwxTasksSummary ... true`,
    and `validateSectionsWithInfo`.
 2. `sealHwxWithTarget_sound`: additionally guarantees `vh.info.target = expectedTarget`.
-3. `sealDemoHwx_sound`: analogous soundness theorem for `sealDemoHwx` with
-   `requireKnownTask := false` and `vd.info.target = expectedTarget`.
-4. `sealHwx_of_valid` / `sealHwxWithTarget_of_valid` / `sealDemoHwx_of_valid`:
+3. `sealHwx_of_valid` / `sealHwxWithTarget_of_valid`:
    completeness theorems showing the sealers succeed whenever their verification
    obligations hold.
-5. `emitProgram_validated`, `syncAndEmit_sealHwxWithTarget`,
+4. `emitProgram_validated`, `syncAndEmit_sealHwxWithTarget`,
    `compileAneProgram_sealHwxWithTarget`, and `sealHwxWithTarget_concrete_pe_witness`:
    every program emitted by the verified backend (`syncAndEmit` / `compileAneProgram`),
    including the concrete H16 PE `abs` program `witnessPeAneProg`, unconditionally seals
@@ -82,25 +80,6 @@ theorem sealHwxWithTarget_sound
   obtain ⟨hHwx, hSecs, hVal, hVer, hSecVal⟩ := sealHwx_sound hSeal
   exact ⟨hHwx, hSecs, target_eq_of_bne_false hNe, hVal, hVer, hSecVal⟩
 
-/-- Any `VerifiedDemoHwx` produced by `sealDemoHwx expectedTarget hwx secs` preserves `hwx`
-    and `secs`, matches `expectedTarget`, and satisfies `validateHwx`,
-    `verifyHwxTasksSummary ... false`, and `validateSectionsWithInfo`. -/
-theorem sealDemoHwx_sound
-    {expectedTarget : Target} {hwx : ByteArray} {secs : LoadSections} {vd : VerifiedDemoHwx}
-    (h : sealDemoHwx expectedTarget hwx secs = .ok vd) :
-    vd.hwx = hwx ∧
-    vd.sections = secs ∧
-    vd.info.target = expectedTarget ∧
-    validateHwx hwx = .ok vd.info ∧
-    verifyHwxTasksSummary hwx vd.info false = .ok vd.summary ∧
-    validateSectionsWithInfo vd.info secs = .ok () := by
-  unfold sealDemoHwx at h
-  obtain ⟨info, hVal, hAfterVal⟩ := except_bind_ok h
-  obtain ⟨hNe, hAfterTgt⟩ := except_ite_throw_ok hAfterVal
-  obtain ⟨summary, ⟨⟩, hVer, hSecVal, hPure⟩ := except_bind_2 hAfterTgt
-  cases hPure
-  exact ⟨rfl, rfl, target_eq_of_bne_false hNe, hVal, hVer, hSecVal⟩
-
 /-- Completeness of `sealHwx`: any `(hwx, secs)` passing container, strict task, and
     LOAD-section validation seals into a `VerifiedHwx` token. -/
 theorem sealHwx_of_valid
@@ -132,23 +111,6 @@ theorem sealHwxWithTarget_of_valid
   have hEq : vh.info.target = expectedTarget := hInfo ▸ hTgt
   rw [hEq, target_bne_self]
   rfl
-
-/-- Completeness of `sealDemoHwx`: any validated demo `(hwx, secs)` matching `expectedTarget`
-    seals into a `VerifiedDemoHwx` token. -/
-theorem sealDemoHwx_of_valid
-    {expectedTarget : Target} {hwx : ByteArray} {info : HwxInfo}
-    {secs : LoadSections} {summary : TaskVerifySummary}
-    (hVal : validateHwx hwx = .ok info)
-    (hVer : verifyHwxTasksSummary hwx info false = .ok summary)
-    (hSec : validateSectionsWithInfo info secs = .ok ())
-    (hTgt : info.target = expectedTarget) :
-    ∃ vd, sealDemoHwx expectedTarget hwx secs = .ok vd ∧
-      vd.hwx = hwx ∧ vd.info = info ∧ vd.sections = secs ∧ vd.summary = summary := by
-  refine ⟨⟨hwx, info, secs, summary⟩, ?_, rfl, rfl, rfl, rfl⟩
-  unfold sealDemoHwx
-  refine except_bind_eq_ok hVal ?_
-  rw [hTgt, target_bne_self]
-  exact except_bind_eq_ok hVer (except_bind_eq_ok hSec rfl)
 
 /-- Every `.ok ep` emitted by `emitProgram` has already passed `validateHwx` and
     `validateSectionsWithInfo`. -/

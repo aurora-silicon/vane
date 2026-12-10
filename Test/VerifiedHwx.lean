@@ -15,6 +15,7 @@ open Vane.Lut
 open Vane.Conv
 open Vane.Backend.SyncAndEmit
 open Vane.VerifiedHwx
+open Vane.UnifiedChain
 open Vane.Cli
 
 namespace VerifiedHwxTests
@@ -32,8 +33,8 @@ private def expectReject {α : Type} (label : String) (res : Except String α) (
       throw s!"{label}: error '{e}' did not contain '{needle}'"
 
 private def buildSyntheticDemo (target : Target) : Except String (ByteArray × LoadSections) := do
-  let sIn := SurfaceSpec.packed "in0" "input_0" .input 1 16 8 8
-  let sOut := SurfaceSpec.packed "out0" "output_0" .output 1 16 8 8
+  let sIn := surfaceSpecPacked "in0" "input_0" .input 1 16 8 8
+  let sOut := surfaceSpecPacked "out0" "output_0" .output 1 16 8 8
   let recs : Array RegRecord := #[
     .sequential 0x0000 (some 6) #[0x00000001, 0x00000002],
     .sequential 0x1040 (some 7) #[0x00000010, 0x00000020],
@@ -43,7 +44,7 @@ private def buildSyntheticDemo (target : Target) : Except String (ByteArray × L
     target := target
     surfaces := #[sIn, sOut]
     constants := zeroBytes 32
-    taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+    taskStream := { prologue := 1, tasks := #[taskMk9 recs] }
     ident := some "vane"
   }
   let hwx ← emitHwx prog
@@ -147,34 +148,18 @@ private def testPositiveCompiledAndDemo : Except String Unit := do
   if vh2.summary.total != 1 || vh2.summary.neConv != 1 then
     throw s!"sealHwxWithTarget (H17 conv1x1): unexpected summary total={vh2.summary.total}, neConv={vh2.summary.neConv}"
 
-  -- 3. Synthetic demo HWX containers on both H16 and H17
-  for tgt in allTargets do
-    let (demoHwx, demoSecs) ← buildSyntheticDemo tgt
-    let vd ← sealDemoHwx tgt demoHwx demoSecs
-    if vd.hwx != demoHwx then
-      throw s!"sealDemoHwx ({tgt.name}): vd.hwx mismatch"
-    if vd.info.target != tgt then
-      throw s!"sealDemoHwx ({tgt.name}): expected target {tgt.name}, got {vd.info.target.name}"
-    if vd.sections != demoSecs then
-      throw s!"sealDemoHwx ({tgt.name}): vd.sections mismatch"
-    if vd.summary.total != 0 then
-      throw s!"sealDemoHwx ({tgt.name}): expected summary.total=0, got {vd.summary.total}"
-
 private def testNegativeCorruptMagicAndTruncated : Except String Unit := do
   let peH16 ← compilePe .h16 .abs { c := 8, h := 4, w := 4 }
   let badMagic ← putU8 peH16.hwx 0 ((peH16.hwx.get! 0) ^^^ 0xff)
   expectReject "sealHwx corrupt magic" (sealHwx badMagic peH16.sections) "bad HWX magic"
   expectReject "sealHwxWithTarget corrupt magic" (sealHwxWithTarget .h16 badMagic peH16.sections) "bad HWX magic"
-  expectReject "sealDemoHwx corrupt magic" (sealDemoHwx .h16 badMagic peH16.sections) "bad HWX magic"
 
   let trunc16 := peH16.hwx.extract 0 16
   expectReject "sealHwx truncated 16B" (sealHwx trunc16 peH16.sections) "out of range [32"
   expectReject "sealHwxWithTarget empty" (sealHwxWithTarget .h16 ByteArray.empty peH16.sections) "out of range [32"
-  expectReject "sealDemoHwx truncated 16B" (sealDemoHwx .h16 trunc16 peH16.sections) "out of range [32"
 
   let trunc64 := peH16.hwx.extract 0 64
   expectReject "sealHwx truncated 64B" (sealHwx trunc64 peH16.sections) "exceeds file size"
-  expectReject "sealDemoHwx truncated 64B" (sealDemoHwx .h16 trunc64 peH16.sections) "exceeds file size"
 
 private def testNegativeCrossChipTargetMismatch : Except String Unit := do
   let peH16 ← compilePe .h16 .abs { c := 8, h := 4, w := 4 }
@@ -207,30 +192,10 @@ private def testNegativeDemoSeparation : Except String Unit := do
   let (demoH16, secsH16) ← buildSyntheticDemo .h16
   let (demoH17, secsH17) ← buildSyntheticDemo .h17
 
-  -- Demo container MUST be rejected by compiled sealers
+  -- Synthetic demo containers MUST be rejected by compiled sealers
   expectReject "sealHwx rejects H16 demo" (sealHwx demoH16 secsH16) "unrecognized task kind"
   expectReject "sealHwxWithTarget rejects H16 demo" (sealHwxWithTarget .h16 demoH16 secsH16) "unrecognized task kind"
   expectReject "sealHwxWithTarget rejects H17 demo" (sealHwxWithTarget .h17 demoH17 secsH17) "unrecognized task kind"
-
-  -- Demo sealer accepts matching target, rejects wrong target
-  let _ ← sealDemoHwx .h16 demoH16 secsH16
-  let _ ← sealDemoHwx .h17 demoH17 secsH17
-  expectReject "sealDemoHwx rejects H16 demo as H17"
-    (sealDemoHwx .h17 demoH16 secsH16)
-    "verified demo HWX target mismatch: expected h17, got h16"
-  expectReject "sealDemoHwx rejects H17 demo as H16"
-    (sealDemoHwx .h16 demoH17 secsH17)
-    "verified demo HWX target mismatch: expected h16, got h17"
-
-  -- Demo sealer rejects corrupted sections
-  let badGen := { secsH16 with generic := ← putU8 secsH16.generic 0 0x42 }
-  expectReject "sealDemoHwx corrupt generic" (sealDemoHwx .h16 demoH16 badGen) "GENERIC magic"
-  let badOp := { secsH16 with operation := ← putU8 secsH16.operation 0 0 }
-  expectReject "sealDemoHwx corrupt operation" (sealDemoHwx .h16 demoH16 badOp) "OPERATION record count"
-  let badProc := { secsH16 with procedure := ← putU8 secsH16.procedure 0 0x42 }
-  expectReject "sealDemoHwx corrupt procedure" (sealDemoHwx .h16 demoH16 badProc) "PROCEDURE section"
-  let badTProp := { secsH16 with textProperties := ← putU8 secsH16.textProperties 0 0x42 }
-  expectReject "sealDemoHwx corrupt textProperties" (sealDemoHwx .h16 demoH16 badTProp) "TEXT_PROPERTIES section"
 
 private def testNegativeS1ToS5TaskTamper : Except String Unit := do
   let peH16 ← compilePe .h16 .abs { c := 8, h := 4, w := 4 }
@@ -284,60 +249,48 @@ private def assertTextEq (path : System.FilePath) (expected : String) (label : S
 private def testDiskBundleWriters : IO TestResult := do
   let name := "verified_hwx_disk_bundle_writers"
   try
-    let peH16 ← match compilePe .h16 .abs { c := 8, h := 4, w := 4 } with
-      | .ok c => pure c
-      | .error e => return { name := name, passed := false, detail := s!"compilePe failed: {e}" }
-    let vh ← match sealHwxWithTarget .h16 peH16.hwx peH16.sections with
-      | .ok v => pure v
-      | .error e => return { name := name, passed := false, detail := s!"sealHwxWithTarget failed: {e}" }
+    let ty : Vane.IR.TensorType := { shape := #[1, 8, 4, 4], dtype := .fp16 }
+    let prog : Vane.Ane.AneProgram := {
+      graph := {
+        target := .h16
+        inputs := #[(0, "x", ty)]
+        nodes := #[{ name := "pe", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] }]
+        outputs := #[1]
+      }
+      outputNames := #["y"]
+    }
+    let (finalAne, cm) ← match compileAneProgram prog .off false with
+      | .ok r => pure r
+      | .error e => return { name := name, passed := false, detail := s!"compileAneProgram failed: {e}" }
+    let uc ← match sealUnifiedSingle prog cm finalAne with
+      | .ok u => pure u
+      | .error e => return { name := name, passed := false, detail := s!"sealUnifiedSingle failed: {e}" }
+    let some vh := uc.stageHwx[0]?
+      | return { name := name, passed := false, detail := "empty VerifiedUnifiedChain" }
     let lutPayload ← match buildLutTable .relu6 with
       | .ok lp => pure lp
       | .error e => return { name := name, passed := false, detail := s!"buildLutTable failed: {e}" }
-    let (demoH17, demoSecs) ← match buildSyntheticDemo .h17 with
-      | .ok d => pure d
-      | .error e => return { name := name, passed := false, detail := s!"buildSyntheticDemo failed: {e}" }
-    let vd ← match sealDemoHwx .h17 demoH17 demoSecs with
-      | .ok v => pure v
-      | .error e => return { name := name, passed := false, detail := s!"sealDemoHwx failed: {e}" }
 
     let tmpDir ← IO.FS.createTempDir
     try
-      -- 1. writeVerifiedHwxBundle with optional lut.bin
+      -- 1. writeVerifiedHwxBundle with optional lut.bin (no on-disk LOAD section files!)
       let compiledDir := tmpDir / "compiled_with_lut"
       let compiledManifest := "{\"op\":\"pe\",\"target\":\"h16\"}\n"
-      writeVerifiedHwxBundle compiledDir vh compiledManifest (some lutPayload.bytes)
+      writeVerifiedHwxBundle compiledDir uc compiledManifest (some lutPayload.bytes)
       assertBinEq (compiledDir / "program.hwx") vh.hwx "compiled/program.hwx"
-      assertBinEq (compiledDir / "generic.bin") vh.sections.generic "compiled/generic.bin"
-      assertBinEq (compiledDir / "operation.bin") vh.sections.operation "compiled/operation.bin"
-      assertBinEq (compiledDir / "procedure.bin") vh.sections.procedure "compiled/procedure.bin"
-      assertBinEq (compiledDir / "text-properties.bin") vh.sections.textProperties "compiled/text-properties.bin"
       assertBinEq (compiledDir / "lut.bin") lutPayload.bytes "compiled/lut.bin"
       assertTextEq (compiledDir / "manifest.json") compiledManifest "compiled/manifest.json"
+      for secFile in #["generic.bin", "operation.bin", "procedure.bin", "text-properties.bin"] do
+        if ← (compiledDir / secFile).pathExists then
+          throw (IO.userError s!"compiled: unexpected on-disk section file '{secFile}'")
 
       -- 2. writeVerifiedHwxBundle without lut.bin
       let noLutDir := tmpDir / "compiled_no_lut"
-      writeVerifiedHwxBundle noLutDir vh compiledManifest none
+      writeVerifiedHwxBundle noLutDir uc compiledManifest none
       assertBinEq (noLutDir / "program.hwx") vh.hwx "compiled_no_lut/program.hwx"
-      assertBinEq (noLutDir / "generic.bin") vh.sections.generic "compiled_no_lut/generic.bin"
-      assertBinEq (noLutDir / "operation.bin") vh.sections.operation "compiled_no_lut/operation.bin"
-      assertBinEq (noLutDir / "procedure.bin") vh.sections.procedure "compiled_no_lut/procedure.bin"
-      assertBinEq (noLutDir / "text-properties.bin") vh.sections.textProperties "compiled_no_lut/text-properties.bin"
       assertTextEq (noLutDir / "manifest.json") compiledManifest "compiled_no_lut/manifest.json"
       if ← (noLutDir / "lut.bin").pathExists then
         throw (IO.userError "compiled_no_lut: unexpected lut.bin written when lutBytes? = none")
-
-      -- 3. writeVerifiedDemoBundle
-      let demoDir := tmpDir / "demo_h17"
-      let demoManifest := "{\"target\":\"h17\",\"hwx\":\"program.hwx\"}\n"
-      writeVerifiedDemoBundle demoDir vd demoManifest
-      assertBinEq (demoDir / "program.hwx") vd.hwx "demo/program.hwx"
-      assertBinEq (demoDir / "generic.bin") vd.sections.generic "demo/generic.bin"
-      assertBinEq (demoDir / "operation.bin") vd.sections.operation "demo/operation.bin"
-      assertBinEq (demoDir / "procedure.bin") vd.sections.procedure "demo/procedure.bin"
-      assertBinEq (demoDir / "text-properties.bin") vd.sections.textProperties "demo/text-properties.bin"
-      assertTextEq (demoDir / "manifest.json") demoManifest "demo/manifest.json"
-      if ← (demoDir / "lut.bin").pathExists then
-        throw (IO.userError "demo: unexpected lut.bin written by writeVerifiedDemoBundle")
     finally
       IO.FS.removeDirAll tmpDir
 
