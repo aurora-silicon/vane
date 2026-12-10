@@ -82,17 +82,6 @@ func readFileList(paths []string, kind string, allowEmpty bool) ([][]byte, error
 	return out, nil
 }
 
-func readOptionalFile(path, kind string) ([]byte, error) {
-	if path == "" {
-		return nil, nil
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read %s %q: %w", kind, path, err)
-	}
-	return b, nil
-}
-
 func writeFileWithDir(path string, data []byte, kind string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create %s dir: %w", kind, err)
@@ -136,28 +125,6 @@ func printRefComparison(w io.Writer, idx int, c *ref.ComparisonResult) {
 	}
 	fmt.Fprintf(w, "reference: passed=%t max_abs=%.6g max_rel=%.6g rmse=%.6g max_ulp=%d exact=%d/%d\n",
 		c.Passed, c.MaxAbsErr, c.MaxRelErr, c.RMSE, c.MaxULPErr, c.ExactFP16Count, c.TotalElements)
-}
-
-func printSingleRunReport(w io.Writer, report ane.RunReport) {
-	fmt.Fprintf(w, "device=%s abi=v%d chip=H%d mode=%s runs=%d",
-		report.Device, report.ABIVersion, report.ChipFamily, report.Mode, report.Runs)
-	if report.Warmup > 0 {
-		fmt.Fprintf(w, " warmup=%d", report.Warmup)
-	}
-	fmt.Fprintf(w, " min_ms=%.3f median_ms=%.3f p95_ms=%.3f mean_ms=%.3f sha256=%s",
-		report.MinMS, report.MedianMS, report.P95MS, report.MeanMS, report.OutputSHA256)
-	if report.AltOutputSHA256 != "" {
-		fmt.Fprintf(w, " alt_sha256=%s", report.AltOutputSHA256)
-	}
-	fmt.Fprintln(w)
-	if len(report.Outputs) > 1 {
-		for oi, o := range report.Outputs {
-			fmt.Fprintf(w, "output[%d] (%s): offset=%d size=%d sha256=%s\n", oi, o.Name, o.Offset, o.OutputSize, o.OutputSHA256)
-			printRefComparison(w, oi, o.Comparison)
-		}
-	} else {
-		printRefComparison(w, -1, report.Comparison)
-	}
 }
 
 func handleDeviceErr(stderr io.Writer, err error) int {

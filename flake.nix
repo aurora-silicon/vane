@@ -52,6 +52,8 @@
           ./flake.nix
           ./cmd/vane-runner
           ./internal/ane
+          ./internal/fp16
+          ./internal/ref
           ./tests/models
           ./spec-pins.sha256
         ];

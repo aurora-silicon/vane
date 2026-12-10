@@ -150,9 +150,15 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "FLOAT16")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e neg: ONNX subgraph attribute (AttributeProto.g) fails closed" (do
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: ONNX subgraph attribute (AttributeProto.g field 6) fails closed" (do
     let subG := pbGraph "sub" #[pbVITyped "a" #[1, 4, 4, 4] onnxFloat16] #[pbVITyped "b" #[1, 4, 4, 4] onnxFloat16] #[] #[]
-    let gAttr := ((ProtoBuilder.empty.writeString 1 "body").writeInt64 20 5).writeMessage 5 subG
+    let gAttr := (ProtoBuilder.empty.writeString 1 "body").writeMessage 6 subG
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[gAttr]
+    compileOnnxBytes raw { target := .h17 }
+  ) "subgraph")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: ONNX subgraph attribute type (AttributeProto.type=GRAPH) fails closed" (do
+    let gAttr := (ProtoBuilder.empty.writeString 1 "body").writeInt64 20 5
     let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[gAttr]
     compileOnnxBytes raw { target := .h17 }
   ) "subgraph")

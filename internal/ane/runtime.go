@@ -143,65 +143,6 @@ func loadHWXAsset(baseDir, hwxRel string) (hwxAsset, error) {
 	}, nil
 }
 
-// boPool tracks ABI v1/v2 BO handles and their mmaps on a single fd, guaranteeing
-// strict LIFO Munmap-before-BoFree teardown across normal and error exits.
-type boEntry struct {
-	handle uint32
-	mapped []byte
-}
-
-type boPool struct {
-	tr      Transport
-	fd      int
-	entries []boEntry
-}
-
-func newBOPool(tr Transport, fd int) *boPool {
-	return &boPool{tr: tr, fd: fd}
-}
-
-func (p *boPool) AllocAndMap(size uint64, label string) (handle uint32, mapped []byte, idx int, err error) {
-	if size > uint64(math.MaxInt) {
-		return 0, nil, -1, fmt.Errorf("BO_INIT %s (%d bytes): size overflows int", label, size)
-	}
-	bo, err := p.tr.BoInit(p.fd, size)
-	if err != nil {
-		return 0, nil, -1, fmt.Errorf("BO_INIT %s (%d bytes): %w", label, size, err)
-	}
-	idx = len(p.entries)
-	p.entries = append(p.entries, boEntry{handle: bo.Handle})
-	mm, err := p.tr.Mmap(p.fd, int64(bo.Offset), int(size), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-	if err != nil {
-		return 0, nil, -1, fmt.Errorf("mmap %s (%d bytes): %w", label, size, err)
-	}
-	p.entries[idx].mapped = mm
-	return bo.Handle, mm, idx, nil
-}
-
-func (p *boPool) Unmap(idx int, label string) error {
-	if idx < 0 || idx >= len(p.entries) || p.entries[idx].mapped == nil {
-		return nil
-	}
-	if err := p.tr.Munmap(p.entries[idx].mapped); err != nil {
-		return fmt.Errorf("munmap %s: %w", label, err)
-	}
-	p.entries[idx].mapped = nil
-	return nil
-}
-
-func (p *boPool) Close() {
-	for i := len(p.entries) - 1; i >= 0; i-- {
-		if p.entries[i].mapped != nil {
-			_ = p.tr.Munmap(p.entries[i].mapped)
-			p.entries[i].mapped = nil
-		}
-	}
-	for i := len(p.entries) - 1; i >= 0; i-- {
-		_ = p.tr.BoFree(p.fd, p.entries[i].handle)
-	}
-	p.entries = nil
-}
-
 // classifySurfaces validates surface sizes and directions on a loaded ABI v3 program,
 // returning input and output surface indices.
 func classifySurfaces(loaded LoadedProgram, label string) (inIndices, outIndices []int, err error) {

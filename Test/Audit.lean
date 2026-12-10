@@ -1544,6 +1544,8 @@ def pinnedDirs : List String := [
   "Vane/Spec",
   "cmd/vane-runner",
   "internal/ane",
+  "internal/fp16",
+  "internal/ref",
   "tests/models"
 ]
 
@@ -2086,6 +2088,8 @@ def boundariesSelfTest : Except String Unit := do
       ("Vane/Spec/EVIDENCE.md", hB),
       ("cmd/vane-runner/main.go", hA),
       ("internal/ane/chain.go", hA),
+      ("internal/fp16/fp16.go", hA),
+      ("internal/ref/ref.go", hA),
       ("tests/models/relu_fp16.onnx", hA)] ++
     (pinnedFixedFiles.toArray.map fun p => (p, hA))
   let goodPins := String.intercalate "\n" (baseOnDisk.toList.map fun (p, h) => s!"{h}  {p}") ++ "\n"

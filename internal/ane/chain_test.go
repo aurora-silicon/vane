@@ -1856,9 +1856,9 @@ func TestExecuteChainFP16PreconditionEnforcement(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("ExecuteChain(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
 			}
-			if tr.execCount != 0 || len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
-				t.Fatalf("ExecuteChain(%s) must reject invalid FP16 input before exec and without leaking resources (execs=%d openFDs=%d mmaps=%d)",
-					tc.name, tr.execCount, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+			if tr.OpenCalls != 0 || tr.LoadCalls != 0 || tr.execCount != 0 || len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+				t.Fatalf("ExecuteChain(%s) must reject invalid FP16 input before opening/loading/execing device (opens=%d loads=%d execs=%d openFDs=%d mmaps=%d)",
+					tc.name, tr.OpenCalls, tr.LoadCalls, tr.execCount, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
 			}
 		})
 	}

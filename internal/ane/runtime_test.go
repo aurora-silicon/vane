@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 	"unsafe"
 
@@ -142,132 +140,9 @@ func (r *recordingTransport) Munmap(b []byte) error {
 	return r.MockTransport.Munmap(b)
 }
 
-func (r *recordingTransport) BoFree(fd int, handle uint32) error {
-	r.events = append(r.events, "bofree:"+string(rune('0'+int(handle))))
-	return r.MockTransport.BoFree(fd, handle)
-}
-
 func (r *recordingTransport) Close(fd int) error {
 	r.events = append(r.events, "close:"+string(rune('0'+fd-100)))
 	return r.MockTransport.Close(fd)
-}
-
-func TestBOPoolLIFOTeardownAndPartialFailure(t *testing.T) {
-	t.Run("normal_lifo_munmap_before_bofree", func(t *testing.T) {
-		tr := newRecordingTransport(MockDeviceSpec{ABIVersion: ABIV1, ChipFamily: ChipH13})
-		fd, err := tr.Open("/dev/accel/accel0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tr.MockTransport.Close(fd)
-
-		pool := newBOPool(tr, fd)
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo1"); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, idx2, err := pool.AllocAndMap(PageSize16K, "bo2"); err != nil {
-			t.Fatal(err)
-		} else if err := pool.Unmap(idx2, "bo2"); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo3"); err != nil {
-			t.Fatal(err)
-		}
-
-		// Clear event from explicit Unmap(bo2) and verify pool.Close() order.
-		if !reflect.DeepEqual(tr.events, []string{"munmap:2"}) {
-			t.Fatalf("unexpected pre-close events: %v", tr.events)
-		}
-		tr.events = nil
-		pool.Close()
-		// Double Close must be a safe no-op.
-		pool.Close()
-
-		want := []string{"munmap:3", "munmap:1", "bofree:3", "bofree:2", "bofree:1"}
-		if !reflect.DeepEqual(tr.events, want) {
-			t.Fatalf("boPool.Close events = %v, want %v", tr.events, want)
-		}
-		if tr.ActiveBOCount() != 0 || tr.ActiveMappedBOCount() != 0 {
-			t.Fatalf("leaked BOs=%d or maps=%d", tr.ActiveBOCount(), tr.ActiveMappedBOCount())
-		}
-	})
-
-	t.Run("partial_boinit_failure", func(t *testing.T) {
-		tr := newRecordingTransport(MockDeviceSpec{ABIVersion: ABIV2, ChipFamily: ChipH14})
-		tr.BoInitFailAt = 3
-		fd, err := tr.Open("/dev/accel/accel0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tr.MockTransport.Close(fd)
-
-		pool := newBOPool(tr, fd)
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo1"); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo2"); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo3"); !errors.Is(err, syscall.ENOMEM) {
-			t.Fatalf("expected ENOMEM on 3rd BoInit, got %v", err)
-		}
-		pool.Close()
-
-		want := []string{"munmap:2", "munmap:1", "bofree:2", "bofree:1"}
-		if !reflect.DeepEqual(tr.events, want) {
-			t.Fatalf("partial BoInit failure events = %v, want %v", tr.events, want)
-		}
-		if tr.ActiveBOCount() != 0 || tr.ActiveMappedBOCount() != 0 {
-			t.Fatalf("leaked BOs=%d or maps=%d", tr.ActiveBOCount(), tr.ActiveMappedBOCount())
-		}
-	})
-
-	t.Run("partial_mmap_failure", func(t *testing.T) {
-		tr := newRecordingTransport(MockDeviceSpec{ABIVersion: ABIV1, ChipFamily: ChipH13})
-		tr.MmapFailAt = 2
-		fd, err := tr.Open("/dev/accel/accel0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tr.MockTransport.Close(fd)
-
-		pool := newBOPool(tr, fd)
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo1"); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, err := pool.AllocAndMap(PageSize16K, "bo2"); !errors.Is(err, syscall.ENOMEM) {
-			t.Fatalf("expected ENOMEM on 2nd Mmap, got %v", err)
-		}
-		pool.Close()
-
-		// bo2 was allocated (handle 2) but never mapped, so only bo1 is unmapped,
-		// then both bo2 and bo1 are freed in LIFO order.
-		want := []string{"munmap:1", "bofree:2", "bofree:1"}
-		if !reflect.DeepEqual(tr.events, want) {
-			t.Fatalf("partial Mmap failure events = %v, want %v", tr.events, want)
-		}
-		if tr.ActiveBOCount() != 0 || tr.ActiveMappedBOCount() != 0 {
-			t.Fatalf("leaked BOs=%d or maps=%d", tr.ActiveBOCount(), tr.ActiveMappedBOCount())
-		}
-	})
-
-	t.Run("overflow_size_rejected", func(t *testing.T) {
-		tr := newRecordingTransport(MockDeviceSpec{ABIVersion: ABIV1, ChipFamily: ChipH13})
-		fd, err := tr.Open("/dev/accel/accel0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tr.MockTransport.Close(fd)
-
-		pool := newBOPool(tr, fd)
-		defer pool.Close()
-		if _, _, _, err := pool.AllocAndMap(^uint64(0), "huge"); err == nil || !strings.Contains(err.Error(), "overflows int") {
-			t.Fatalf("expected overflow error, got %v", err)
-		}
-		if tr.TotalAllocatedBOs != 0 {
-			t.Fatalf("expected 0 BO allocations on overflow, got %d", tr.TotalAllocatedBOs)
-		}
-	})
 }
 
 func TestSurfaceProgramPoolLIFOAndOverflow(t *testing.T) {

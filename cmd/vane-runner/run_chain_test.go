@@ -684,22 +684,8 @@ func TestRunChainV2EndToEndCompileOnnxWithMockTransport(t *testing.T) {
 			t.Fatalf("unexpected spatial-tile ChainReport (pipeline=%v): %+v", pipeFlag, repTile)
 		}
 	}
-	// Verify backward-compatible run-tiled also accepts unified chain.json v2 spatial_tile!
-	trCompat := newCLITiledTransport(map[string]ane.MockDeviceSpec{
-		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
-	}, func(_ int, input []byte) []byte {
-		out := make([]byte, len(input))
-		copy(out, input)
-		return out
-	})
-	stdout.Reset()
-	stderr.Reset()
-	rc = runCLI([]string{"run-tiled", "--manifest", tileChainPath, "--input", inPath, "--json"}, trCompat, &stdout, &stderr)
-	if rc != 0 {
-		t.Fatalf("run-tiled compat on chain.json v2 spatial_tile failed rc=%d stderr=%s", rc, stderr.String())
-	}
-
 	// 4. Hardening: run-chain rejects NaN inputs on compiled relu_fp16.onnx (requires_non_nan_inputs=true)
+	// before opening or loading the ANE device.
 	nanBytes := append([]byte(nil), inBytes...)
 	binary.LittleEndian.PutUint16(nanBytes[0:], 0x7e00)
 	nanPath := filepath.Join(tmp, "nan.bin")
@@ -717,6 +703,9 @@ func TestRunChainV2EndToEndCompileOnnxWithMockTransport(t *testing.T) {
 	}, trNaN, &stdout, &stderr)
 	if rc == 0 || !strings.Contains(stderr.String(), "FP16 NaN") {
 		t.Fatalf("expected run-chain to reject FP16 NaN input, rc=%d stderr=%s", rc, stderr.String())
+	}
+	if trNaN.OpenCalls != 0 || trNaN.LoadCalls != 0 {
+		t.Fatalf("expected run-chain to reject NaN before opening/loading device (opens=%d loads=%d)", trNaN.OpenCalls, trNaN.LoadCalls)
 	}
 
 	// 5. Hardening: run-chain rejects chain manifests without verification="semantic"

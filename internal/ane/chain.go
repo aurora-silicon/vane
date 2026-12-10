@@ -732,6 +732,19 @@ func ExecuteChain(
 		}
 	}
 
+	// Validate explicit graph inputs/alt-inputs against FP16 preconditions BEFORE opening
+	// any /dev/accel device or loading any HWX program onto the ANE.
+	if len(inputs) > 0 {
+		if err := ValidateFP16Inputs(inputs, effReqNonNaN, effReqNeNorm, "graph input"); err != nil {
+			return nil, ChainReport{}, err
+		}
+	}
+	if len(opts.AltInputs) > 0 {
+		if err := ValidateFP16Inputs(opts.AltInputs, effReqNonNaN, effReqNeNorm, "graph alt-input"); err != nil {
+			return nil, ChainReport{}, err
+		}
+	}
+
 	// Phase 2: Open one /dev/accel fd per stage and pre-load all HWX programs up front.
 	// Defer pool.Close() so all Munmap calls execute in LIFO order before any Close call.
 	pool := newSurfaceProgramPool(tr)
