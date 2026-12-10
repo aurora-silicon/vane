@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Vane.IR.Validate
 import Vane.Backend.LayoutSelect
+import Vane.Proofs.HangZoo
 
 open Vane.Binary
 open Vane.TaskStream
@@ -216,6 +217,18 @@ private def mkConv3x3Graph (target : Target) (cin cout h w : Nat) : SSAGraph Cor
   outputs := #[2]
 }
 
+private def mkDwConv3x3Graph (target : Target) (c h w : Nat) : SSAGraph CoreOp := {
+  target := target
+  inputs := #[(0, "x", mkTy c h w)]
+  nodes := #[
+    { name := "w", op := .const (.fp16 (mkF16Weights (c * 9))),
+      inputs := #[], outputs := #[(1, { shape := #[c, 1, 3, 3], dtype := .fp16 })] },
+    { name := "c0", op := .conv 3 3 1 1 #[1, 1, 1, 1] c false .none,
+      inputs := #[0, 1], outputs := #[(2, mkTy c h w)] }
+  ]
+  outputs := #[2]
+}
+
 private def mkPeAbsGraph (target : Target) (c h w : Nat) : SSAGraph CoreOp := {
   target := target
   inputs := #[(0, "x", mkTy c h w)]
@@ -383,18 +396,39 @@ private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run d
     expectErrContains "wrongDL" "[DL]" (verifyHwxTasks hBad iBad (requireKnownTask := true))
   ))
 
-  -- Class 6: wrongDR ([DR] NE direct multi-round F=4, OCG=3, Cout=213, P=3 guard + resCfg P=3)
-  ts := ts.push (fun () => checkOk s!"hangzoo ({tname}) #6 wrongDR: pos + neg [DR] guard & resCfg P=3" (do
-    -- Direct [DR] guard positive & negative
+  -- Class 6: wrongDR ([DR] NE direct multi-round guard + multi-round compiled conv resCfg P=3)
+  ts := ts.push (fun () => checkOk s!"hangzoo ({tname}) #6 wrongDR: pos + neg [DR] guard & multi-round resCfg P=3" (do
+    -- Direct [DR] guard positive & negative (canonical H17 3x3 F=4, OCG=3, Cout=213)
     let _ ← vCheckNeDirectMultiRound false true 4 3 213 1 "task 0"
     let _ ← vCheckNeDirectMultiRound false true 4 3 213 2 "task 0"
     expectErrContains "wrongDR guard" "[DR]" (vCheckNeDirectMultiRound false true 4 3 213 3 "task 0")
-    -- Real compiled conv HWX: patch resCfg P=3
-    let cout := match tgt with | .h17 => 213 | .h16 => 64
-    let cm ← compileCore .dram (mkConv3x3Graph tgt 4 cout 6 16)
+    -- Real compiled multi-round direct conv HWX on BOTH H16 and H17:
+    -- H17: dense 3x3 Cout=213 (F=4, OCG=3 -> round=128 < 213);
+    -- H16: depthwise 3x3 C=32 (F=4, effOcg=0 -> round=16 < 32).
+    let g := match tgt with
+      | .h17 => mkConv3x3Graph .h17 4 213 6 16
+      | .h16 => mkDwConv3x3Graph .h16 32 6 16
+    let cm ← compileCore .dram g
     let _ ← verifyHwxTasks cm.hwx cm.info (requireKnownTask := true)
+    let text ← readSlice cm.hwx cm.info.textSection.offset.toNat cm.info.textSection.size.toNat
+    let tasks ← decodeTaskStream cm.info.target text
+    let some t0 := tasks[0]? | throw "wrongDR: missing task 0"
+    let some wCom := t0.writes.find? (·.byteAddr == regNeCommon) | throw "wrongDR: missing regNeCommon"
+    let some wTile := t0.writes.find? (·.byteAddr == regNeTile) | throw "wrongDR: missing regNeTile"
+    let some wCout := t0.writes.find? (·.byteAddr == regCout) | throw "wrongDR: missing regCout"
+    let f := ((wCom.value >>> 19) &&& 0x7).toNat
+    let effOcg := if (t0.writes.find? (·.byteAddr == regDwGroups)).isSome then 0 else (wTile.value &&& 0x7).toNat
+    let cout := wCout.value.toNat
+    let roundCh := (1 : Nat) <<< (f + effOcg)
     let fResCfg ← findRegOffset cm.hwx cm.info 0 regResCfg
     let origResCfg ← readU32LE cm.hwx fResCfg
+    let isDirect := (origResCfg &&& ((1 : UInt32) <<< 3)) != 0
+    if !isDirect || cout <= roundCh then
+      throw s!"wrongDR ({tname}): expected compiled multi-round direct conv (direct={isDirect}, Cout={cout}, round={roundCh})"
+    let _ ← vCheckNeDirectMultiRound false true f effOcg cout 1 "task 0"
+    let _ ← vCheckNeDirectMultiRound false true f effOcg cout 2 "task 0"
+    expectErrContains s!"wrongDR ({tname}) compiled [DR]" "[DR]"
+      (vCheckNeDirectMultiRound false true f effOcg cout 3 "task 0")
     let badResCfg := (origResCfg &&& (~~~((0xf : UInt32) <<< 8))) ||| ((3 : UInt32) <<< 8)
     let (hBad, iBad) ← patchReg cm.hwx cm.info 0 regResCfg badResCfg
     expectErrContains "wrongDR P=3" "resCfg P=3 must be 1" (verifyHwxTasks hBad iBad (requireKnownTask := true))
@@ -519,7 +553,44 @@ private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run d
 
   return ts
 
+/-- Verify that EVERY synthetic positive control task in `Vane.Proofs.HangZoo`
+    (Classes 1, 2a, 2b, 3, 4a, 4b, 5, 6, 7a, 7b, 8a) passes full
+    `verifyConvTaskMulti` / `verifyPeTaskMulti`, and that `wrongDRWitness` fails. -/
+private def hangZooProofControlsTest : Unit → TestResult := fun () =>
+  checkOk "hangzoo proof positive controls: all 11 witnesses pass full verifyConvTaskMulti/verifyPeTaskMulti" (do
+    let openControls : List (String × Except String VerifiedTaskFootprint) := [
+      ("Class 1 hangWuControl",
+        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangWuBaseInfo Vane.Proofs.HangZoo.hangWuControl none),
+      ("Class 2a hangOcg1x1Control",
+        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangOcg1x1Info Vane.Proofs.HangZoo.hangOcg1x1Control none),
+      ("Class 2b hangOcg3x3Control",
+        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangOcg3x3Info Vane.Proofs.HangZoo.hangOcg3x3Control none),
+      ("Class 3 hang4114Control",
+        verifyPeTaskMulti 1 false false Vane.Proofs.HangZoo.hang4114Info Vane.Proofs.HangZoo.hang4114Control),
+      ("Class 4a hangKslotDisabledControl",
+        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangOcg1x1Info Vane.Proofs.HangZoo.hangKslotDisabledControl none),
+      ("Class 4b hangKslotCarryOverControl",
+        verifyConvTaskMulti 2 true false Vane.Proofs.HangZoo.hangOcg1x1Info Vane.Proofs.HangZoo.hangKslotCarryOverControl none),
+      ("Class 5 wrongDLControl",
+        verifyPeTaskMulti 1 false false Vane.Proofs.HangZoo.wrongDLInfo Vane.Proofs.HangZoo.wrongDLControl),
+      ("Class 6 wrongDRControl",
+        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.wrongDRInfo Vane.Proofs.HangZoo.wrongDRControl none),
+      ("Class 7a stagingPosResStageControl",
+        verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.hangWuBaseInfo Vane.Proofs.HangZoo.stagingPosResStageControl none),
+      ("Class 7b stagingPosResL2Control",
+        verifyConvTaskMulti 2 false false Vane.Proofs.HangZoo.hangWuBaseInfo Vane.Proofs.HangZoo.stagingPosResL2Control none),
+      ("Class 8a war5104RegControl",
+        verifyPeTaskMulti 1 false false Vane.Proofs.HangZoo.hang4114Info Vane.Proofs.HangZoo.hang4114Control)
+    ]
+    for (label, res) in openControls do
+      match res with
+      | .ok _ => pure ()
+      | .error e => throw s!"{label} failed full verifier: {e}"
+    expectErrContains "Class 6 wrongDRWitness" "resCfg P=3 must be 1"
+      (verifyConvTaskMulti 1 false false Vane.Proofs.HangZoo.wrongDRInfo Vane.Proofs.HangZoo.wrongDRWitness none)
+  )
+
 public def runVerifyHangZooTests (parallel : Bool) : IO (Array TestResult) :=
-  runTasks parallel (targetTests .h16 ++ targetTests .h17)
+  runTasks parallel (#[hangZooProofControlsTest] ++ targetTests .h16 ++ targetTests .h17)
 
 end VerifyHangZooTests

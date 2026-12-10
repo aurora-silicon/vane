@@ -194,22 +194,25 @@ def hzKernelStageWord (taskId : Nat) (isLast : Bool) : UInt32 :=
 def hzChunkSlotWord (taskId : Nat) (enabled : Bool) : UInt32 :=
   (if enabled then (1 : UInt32) else 0) ||| ((1 : UInt32) <<< 5) ||| (taskId.toUInt32 <<< 16)
 
-/-- Structurally recursive kernel chunk write builder (for `s = 0..15`, active on `0..activeSlots-1`). -/
-def mkConvChunkList (taskId activeSlots : Nat) (sz : UInt32) (writeDisabled : Bool) :
+/-- Structurally recursive kernel chunk write builder (for `s = 0..15`, active on `0..activeSlots-1`),
+    distributing `cout % activeSlots` remainder output channels across slots `0 .. (cout % activeSlots - 1)`. -/
+def mkConvChunkList (taskId activeSlots cout cin kh kw : Nat) (writeDisabled : Bool) :
     Nat → Nat → List DecodedWrite
   | 0, _ => []
   | rem + 1, off =>
     let s := 15 - rem
     if s < activeSlots then
+      let perSlotOuts := cout / activeSlots + if s < cout % activeSlots then 1 else 0
+      let sz : UInt32 := (alignUp (2 * perSlotOuts * cin * kh * kw) 64).toUInt32
       mkW (regChunkSlot s) (hzChunkSlotWord taskId true) ::
       mkW (regChunkOffset s) off.toUInt32 ::
       mkW (regChunkSize s) sz ::
-      mkConvChunkList taskId activeSlots sz writeDisabled rem (off + sz.toNat)
+      mkConvChunkList taskId activeSlots cout cin kh kw writeDisabled rem (off + sz.toNat)
     else if writeDisabled then
       mkW (regChunkSlot s) (hzChunkSlotWord taskId false) ::
-      mkConvChunkList taskId activeSlots sz writeDisabled rem off
+      mkConvChunkList taskId activeSlots cout cin kh kw writeDisabled rem off
     else
-      mkConvChunkList taskId activeSlots sz writeDisabled rem off
+      mkConvChunkList taskId activeSlots cout cin kh kw writeDisabled rem off
 
 /-- Build a clean, fast-reducing fp16 dense NE conv `DecodedTask` (stride 1, `w ≤ 128`). -/
 def mkValidConvTask
@@ -236,10 +239,8 @@ def mkValidConvTask
   let resDmaRow : UInt32 := (alignUp (2 * outW) 64).toUInt32
   let resDmaPlane : UInt32 := (outH * alignUp (2 * outW) 64).toUInt32
   let activeSlots : Nat := if f == 0 then 1 else 16
-  let perSlotOuts : Nat := cout / activeSlots
-  let slotSz : UInt32 := (alignUp (2 * perSlotOuts * cin * kh * kw) 64).toUInt32
   let chunkWrites : Array DecodedWrite :=
-    (mkConvChunkList taskId activeSlots slotSz (!isFirst || writeDisabledSlots) 16 0).toArray
+    (mkConvChunkList taskId activeSlots cout cin kh kw (!isFirst || writeDisabledSlots) 16 0).toArray
   let resL2Writes : Array DecodedWrite :=
     if resIsL2 then
       let resChs := 2 * alignUp outW 8
