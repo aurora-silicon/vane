@@ -1382,6 +1382,21 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "version 1 unsupported",
 		},
+		{
+			name:    "v2_dag_misspelled_verification",
+			raw:     `{"version":2,"kind":"dag","verification":"semantc","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_dag_legacy_hwx_only_verification",
+			raw:     `{"version":2,"kind":"dag","verification":"hwx_only","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "v2_spatial_tile_misspelled_verification",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantSub: "invalid verification",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1390,6 +1405,59 @@ func TestUnifiedChainV2ValidationRejectsBadVersionKindAndMixedFields(t *testing.
 				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
 			} else if !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestChainManifestVerificationLabelsAccepted(t *testing.T) {
+	validCases := []struct {
+		name         string
+		raw          string
+		wantKind     string
+		wantVerifTag string
+	}{
+		{
+			name:         "dag_omitted",
+			raw:          `{"version":2,"kind":"dag","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantKind:     ChainKindDAG,
+			wantVerifTag: "",
+		},
+		{
+			name:         "dag_semantic",
+			raw:          `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantKind:     ChainKindDAG,
+			wantVerifTag: ChainVerificationSemantic,
+		},
+		{
+			name:         "dag_semantic_post_ptq",
+			raw:          `{"version":2,"kind":"dag","verification":"semantic_post_ptq","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantKind:     ChainKindDAG,
+			wantVerifTag: ChainVerificationSemanticPostPTQ,
+		},
+		{
+			name:         "spatial_tile_semantic",
+			raw:          `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantKind:     ChainKindSpatialTile,
+			wantVerifTag: ChainVerificationSemantic,
+		},
+		{
+			name:         "spatial_tile_semantic_post_ptq",
+			raw:          `{"version":2,"kind":"spatial_tile","verification":"semantic_post_ptq","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			wantKind:     ChainKindSpatialTile,
+			wantVerifTag: ChainVerificationSemanticPostPTQ,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := ParseChainManifest([]byte(tc.raw), "/tmp")
+			if err != nil {
+				t.Fatalf("ParseChainManifest(%s) unexpected error: %v", tc.name, err)
+			}
+			if m.EffectiveKind() != tc.wantKind || m.Verification != tc.wantVerifTag {
+				t.Fatalf("ParseChainManifest(%s) = (kind=%q, verification=%q), want (%q, %q)",
+					tc.name, m.EffectiveKind(), m.Verification, tc.wantKind, tc.wantVerifTag)
 			}
 		})
 	}

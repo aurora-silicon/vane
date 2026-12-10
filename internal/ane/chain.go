@@ -316,6 +316,9 @@ func ValidateChainManifest(m *ChainManifest) error {
 	if m.Version != ChainManifestVersionV2 {
 		return fmt.Errorf("chain manifest version %d unsupported (expected %d)", m.Version, ChainManifestVersionV2)
 	}
+	if m.Verification != "" && m.Verification != ChainVerificationSemantic && m.Verification != ChainVerificationSemanticPostPTQ {
+		return fmt.Errorf("chain manifest invalid verification %q (expected %q or %q)", m.Verification, ChainVerificationSemantic, ChainVerificationSemanticPostPTQ)
+	}
 	if m.Kind != ChainKindDAG && m.Kind != ChainKindSpatialTile {
 		return fmt.Errorf("chain manifest version %d invalid kind %q (expected %q or %q)", m.Version, m.Kind, ChainKindDAG, ChainKindSpatialTile)
 	}
