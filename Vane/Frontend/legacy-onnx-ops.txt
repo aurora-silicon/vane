@@ -4,27 +4,13 @@
 #   1. Do NOT add new ONNX operators to this file or to Vane/Frontend/Lower.lean.
 #      All new ONNX operators MUST go through the proof-gated registries in
 #      Vane/Frontend/VerifiedOp.lean + Vane/Frontend/VerifiedOpWave2.lean +
-#      Vane/Frontend/VerifiedOpWave3.lean + Vane/Frontend/VerifiedOpWave4.lean
+#      Vane/Frontend/VerifiedOpWave3.lean + Vane/Frontend/VerifiedOpWave4.lean +
+#      Vane/Frontend/VerifiedOpWave5.lean + Vane/Frontend/VerifiedOpWave6.lean
 #      and their corresponding proof modules.
 #   2. This file MUST remain strictly sorted, deduplicated, and disjoint from
 #      `verifiedOnnxOps` (Wave 1), `verifiedOnnxOpsWave2` (Wave 2),
-#      `verifiedOnnxOpsWave3` (Wave 3), and `verifiedOnnxOpsWave4` (Wave 4).
+#      `verifiedOnnxOpsWave3` (Wave 3), `verifiedOnnxOpsWave4` (Wave 4),
+#      `verifiedOnnxOpsWave5` (Wave 5), and `verifiedOnnxOpsWave6` (Wave 6).
 #   3. Every entry here MUST correspond to an active dispatch in Vane/Frontend/Lower.lean.
-#      When a legacy operator is migrated and proven, REMOVE it here
-#      so the legacy set monotonically shrinks toward zero.
-Concat
-Constant
-DepthToSpace
-Expand
-Flatten
-Pad
-Reshape
-Resize
-Slice
-SpaceToDepth
-Split
-Squeeze
-Tile
-Transpose
-Unsqueeze
-Upsample
+#      All 89 supported ONNX operators are now verified across Waves 1-6;
+#      0 legacy operators remain.
