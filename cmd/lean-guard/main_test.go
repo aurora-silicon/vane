@@ -3917,10 +3917,8 @@ func TestCmdCliGate(t *testing.T) {
 		"module",
 		"public section",
 		"private def writeBundleFiles (dir : System.FilePath) (hwx : ByteArray) : IO Unit := IO.FS.writeBinFile dir hwx",
-		"def writeVerifiedHwxBundle (dir : System.FilePath) (vh : VerifiedHwx) (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := pure ()",
-		"def writeVerifiedDemoBundle (dir : System.FilePath) (vd : VerifiedDemoHwx) (manifest : String) : IO Unit := pure ()",
+		"def writeVerifiedHwxBundle (dir : System.FilePath) (uc : VerifiedUnifiedChain) (manifest : String) (lutBytes? : Option ByteArray := none) : IO Unit := pure ()",
 		"def writeVerifiedUnifiedChain (dir : System.FilePath) (chain : VerifiedUnifiedChain) : IO (Nat × String) := pure (0, \"[]\")",
-		"def writeHwxSealedChain (dir : System.FilePath) (chain : HwxSealedChain) : IO (Nat × String) := pure (0, \"[]\")",
 		"end",
 	}, "\n") + "\n"
 	validInspect := strings.Join([]string{
@@ -4055,14 +4053,24 @@ func TestCmdCliGate(t *testing.T) {
 			needle:   "must not accept raw unsealed `ByteArray`",
 		},
 		{
-			name: "Emit.lean removing sealed token param from writeHwxSealedChain fails",
+			name: "Emit.lean re-introducing writeHwxSealedChain fallback fails",
 			files: map[string]string{
 				"Main.lean":             validMain,
-				"Vane/Cli/Emit.lean":    strings.Replace(validEmit, "(chain : HwxSealedChain)", "(raw : String)", 1),
+				"Vane/Cli/Emit.lean":    validEmit + "def writeHwxSealedChain (dir : System.FilePath) (chain : HwxSealedChain) : IO (Nat × String) := pure (0, \"[]\")\n",
 				"Vane/Cli/Inspect.lean": validInspect,
 			},
 			wantCode: 1,
-			needle:   "must require sealed token `HwxSealedChain`",
+			needle:   "unauthorized public declaration `writeHwxSealedChain`",
+		},
+		{
+			name: "Emit.lean downgrading writeVerifiedHwxBundle from VerifiedUnifiedChain to VerifiedHwx fails",
+			files: map[string]string{
+				"Main.lean":             validMain,
+				"Vane/Cli/Emit.lean":    strings.Replace(validEmit, "(uc : VerifiedUnifiedChain)", "(vh : VerifiedHwx)", 1),
+				"Vane/Cli/Inspect.lean": validInspect,
+			},
+			wantCode: 1,
+			needle:   "must require sealed token `VerifiedUnifiedChain`",
 		},
 		{
 			name: "Emit.lean indented public def fails",

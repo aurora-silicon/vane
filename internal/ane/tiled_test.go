@@ -207,7 +207,9 @@ func assertPaddingZeroed(t *testing.T, buf []byte, c, h, w, rowStride int) {
 
 func TestTileManifestValidation(t *testing.T) {
 	validBase := `{
-		"version": 1,
+		"version": 2,
+		"kind": "spatial_tile",
+		"verification": "semantic",
 		"input": {"name": "x", "c": 3, "h": 16, "w": 16},
 		"output": {"name": "y", "c": 3, "h": 16, "w": 16},
 		"border_mode": "edge",
@@ -220,7 +222,11 @@ func TestTileManifestValidation(t *testing.T) {
 		]
 	}`
 	if _, err := ParseTileManifest([]byte(validBase), "."); err != nil {
-		t.Fatalf("expected valid manifest to parse, got %v", err)
+		t.Fatalf("expected valid v2 spatial_tile manifest to parse, got %v", err)
+	}
+	legacyV1 := `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`
+	if _, err := ParseTileManifest([]byte(legacyV1), "."); err == nil || !strings.Contains(err.Error(), "version 1 unsupported") {
+		t.Fatalf("expected legacy v1 tile manifest to be rejected unconditionally, got %v", err)
 	}
 
 	errCases := []struct {
@@ -240,92 +246,92 @@ func TestTileManifestValidation(t *testing.T) {
 		},
 		{
 			name:    "unknown_field",
-			raw:     `{"version":1,"mystery":42,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","mystery":42,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "unknown field",
 		},
 		{
 			name:    "trailing_json",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]} {}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]} {}`,
 			wantSub: "trailing",
 		},
 		{
 			name:    "bad_input_dim",
-			raw:     `{"version":1,"input":{"c":0,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":0,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "dimensions must be >= 1",
 		},
 		{
 			name:    "bad_output_row_stride_unaligned",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4,"row_stride":48},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4,"row_stride":48},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "64-byte aligned",
 		},
 		{
 			name:    "bad_input_row_stride_too_small",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":40,"row_stride":64},"output":{"c":1,"h":4,"w":40},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":40,"out_h":4,"out_w":40}],"tiles":[{"program":"p","out_h":4,"out_w":40}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":40,"row_stride":64},"output":{"c":1,"h":4,"w":40},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":40,"out_h":4,"out_w":40}],"tiles":[{"program":"p","out_h":4,"out_w":40}]}`,
 			wantSub: "row_stride 64 < w*2 (80)",
 		},
 		{
 			name:    "bad_border_mode",
-			raw:     `{"version":1,"border_mode":"reflect","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","border_mode":"reflect","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "invalid border_mode",
 		},
 		{
 			name:    "empty_programs",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "at least 1 program",
 		},
 		{
 			name:    "empty_tiles",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[]}`,
 			wantSub: "at least 1 tile",
 		},
 		{
 			name:    "missing_program_name",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"","out_h":4,"out_w":4}]}`,
 			wantSub: "missing program name",
 		},
 		{
 			name:    "duplicate_program_name",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4},{"name":"p","hwx":"b.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4},{"name":"p","hwx":"b.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "duplicate program name",
 		},
 		{
 			name:    "missing_program_hwx",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}]}`,
 			wantSub: "missing hwx path",
 		},
 		{
 			name:    "unknown_program_ref",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"ghost","out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"ghost","out_h":4,"out_w":4}]}`,
 			wantSub: "unknown program",
 		},
 		{
 			name:    "crop_oob_y",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "exceeds program \"p\" out_h=4",
 		},
 		{
 			name:    "crop_oob_x",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":0,"crop_x":2,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":0,"crop_x":2,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "exceeds program \"p\" out_w=4",
 		},
 		{
 			name:    "negative_crop",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":-1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","crop_y":-1,"crop_x":0,"out_y0":0,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "must be non-negative",
 		},
 		{
 			name:    "out_oob",
-			raw:     `{"version":1,"input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_y0":1,"out_x0":0,"out_h":4,"out_w":4}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_y0":1,"out_x0":0,"out_h":4,"out_w":4}]}`,
 			wantSub: "exceeds output.h=4",
 		},
 		{
 			name:    "output_gap",
-			raw:     `{"version":1,"input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":8,"out_h":4,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":4,"out_w":8},{"program":"p","out_y0":5,"out_x0":0,"out_h":3,"out_w":8}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":8,"out_h":4,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":4,"out_w":8},{"program":"p","out_y0":5,"out_x0":0,"out_h":3,"out_w":8}]}`,
 			wantSub: "gap detected",
 		},
 		{
 			name:    "output_overlap",
-			raw:     `{"version":1,"input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":5,"in_w":8,"out_h":5,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":5,"out_w":8},{"program":"p","out_y0":3,"out_x0":0,"out_h":5,"out_w":8}]}`,
+			raw:     `{"version":2,"kind":"spatial_tile","input":{"c":1,"h":8,"w":8},"output":{"c":1,"h":8,"w":8},"programs":[{"name":"p","hwx":"a.hwx","in_h":5,"in_w":8,"out_h":5,"out_w":8}],"tiles":[{"program":"p","out_y0":0,"out_x0":0,"out_h":5,"out_w":8},{"program":"p","out_y0":3,"out_x0":0,"out_h":5,"out_w":8}]}`,
 			wantSub: "overlap",
 		},
 	}
@@ -346,7 +352,7 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "w_times_2_overflow",
 			m: &TileManifest{
-				Version: 1,
+				Version: TileManifestVersion,
 				Input:   TileTensorSpec{C: 1, H: 1, W: math.MaxInt/2 + 1},
 				Output:  TileTensorSpec{C: 1, H: 1, W: 1},
 				Programs: []TileProgramSpec{
@@ -358,7 +364,7 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "plane_stride_overflow",
 			m: &TileManifest{
-				Version: 1,
+				Version: TileManifestVersion,
 				Input:   TileTensorSpec{C: 1, H: math.MaxInt/64 + 1, W: 1},
 				Output:  TileTensorSpec{C: 1, H: 1, W: 1},
 				Programs: []TileProgramSpec{
@@ -370,7 +376,7 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "surface_bytes_overflow",
 			m: &TileManifest{
-				Version: 1,
+				Version: TileManifestVersion,
 				Input:   TileTensorSpec{C: math.MaxInt/64 + 1, H: 1, W: 1},
 				Output:  TileTensorSpec{C: 1, H: 1, W: 1},
 				Programs: []TileProgramSpec{
@@ -382,7 +388,7 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "in_y0_plus_in_h_overflow",
 			m: &TileManifest{
-				Version: 1,
+				Version: TileManifestVersion,
 				Input:   TileTensorSpec{C: 1, H: 4, W: 4},
 				Output:  TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{
@@ -394,7 +400,7 @@ func TestTileManifestValidation(t *testing.T) {
 		{
 			name: "in_x0_plus_in_w_overflow",
 			m: &TileManifest{
-				Version: 1,
+				Version: TileManifestVersion,
 				Input:   TileTensorSpec{C: 1, H: 4, W: 4},
 				Output:  TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{
@@ -722,17 +728,18 @@ func TestExecuteTiledSharedSingleProgram2x2CopyAndInPlace(t *testing.T) {
 		{dir: 2, size: uint64(tileBytes)},
 	})
 	writeStageFile(t, dir, "tile.hwx", hwxBytes)
-	writeSectionsDir(t, filepath.Join(dir, "tile_secs"), hwxBytes)
 
 	for _, borderMode := range []string{TileBorderZero, TileBorderEdge} {
 		t.Run("border_"+borderMode, func(t *testing.T) {
 			manifestJSON := fmt.Sprintf(`{
-				"version": 1,
+				"version": 2,
+				"kind": "spatial_tile",
+				"verification": "semantic",
 				"input":  {"name": "x", "c": %d, "h": %d, "w": %d},
 				"output": {"name": "y", "c": %d, "h": %d, "w": %d},
 				"border_mode": %q,
 				"programs": [
-					{"name": "box3x3", "hwx": "tile.hwx", "sections_dir": "tile_secs", "in_h": %d, "in_w": %d, "out_h": %d, "out_w": %d}
+					{"name": "box3x3", "hwx": "tile.hwx", "in_h": %d, "in_w": %d, "out_h": %d, "out_w": %d}
 				],
 				"tiles": [
 					{"name": "tl", "program": "box3x3", "in_y0": -1, "in_x0": -1, "crop_y": 1, "crop_x": 1, "out_y0": 0, "out_x0": 0, "out_h": 6, "out_w": 6},
@@ -870,7 +877,7 @@ func TestExecuteTiledMultiProgramAltInputExpectedAndRepeatability(t *testing.T) 
 	}))
 
 	manifest := &TileManifest{
-		Version: 1,
+		Version: TileManifestVersion,
 		Input:   TileTensorSpec{Name: "x", C: 1, H: 4, W: 12},
 		Output:  TileTensorSpec{Name: "y", C: 1, H: 4, W: 12},
 		Programs: []TileProgramSpec{
@@ -1026,7 +1033,7 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 	}))
 
 	twoProgManifest := &TileManifest{
-		Version: 1,
+		Version: TileManifestVersion,
 		Input:   TileTensorSpec{C: 1, H: 4, W: 8},
 		Output:  TileTensorSpec{C: 1, H: 4, W: 8},
 		Programs: []TileProgramSpec{
@@ -1104,7 +1111,7 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 		{
 			name: "mixed_chips",
 			m: &TileManifest{
-				Version: 1,
+				Version: TileManifestVersion,
 				Input:   TileTensorSpec{C: 1, H: 4, W: 8},
 				Output:  TileTensorSpec{C: 1, H: 4, W: 8},
 				Programs: []TileProgramSpec{
@@ -1121,7 +1128,7 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 		{
 			name: "wrong_surface_count",
 			m: &TileManifest{
-				Version:  1,
+				Version:  TileManifestVersion,
 				Input:    TileTensorSpec{C: 1, H: 4, W: 4},
 				Output:   TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{{Name: "p0", HWX: h17TwoIn, InH: 4, InW: 4, OutH: 4, OutW: 4}},
@@ -1132,7 +1139,7 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 		{
 			name: "input_surface_size_mismatch",
 			m: &TileManifest{
-				Version:  1,
+				Version:  TileManifestVersion,
 				Input:    TileTensorSpec{C: 1, H: 4, W: 4},
 				Output:   TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{{Name: "p0", HWX: h17BadInSz, InH: 4, InW: 4, OutH: 4, OutW: 4}},
@@ -1143,7 +1150,7 @@ func TestExecuteTiledResourceCleanupAndRuntimeErrors(t *testing.T) {
 		{
 			name: "output_surface_size_mismatch",
 			m: &TileManifest{
-				Version:  1,
+				Version:  TileManifestVersion,
 				Input:    TileTensorSpec{C: 1, H: 4, W: 4},
 				Output:   TileTensorSpec{C: 1, H: 4, W: 4},
 				Programs: []TileProgramSpec{{Name: "p0", HWX: h17BadOutSz, InH: 4, InW: 4, OutH: 4, OutW: 4}},
@@ -1338,7 +1345,7 @@ func TestExecuteTiledLargeMultiChannelWarmupAltAndNoAliasing(t *testing.T) {
 	}))
 
 	manifest := &TileManifest{
-		Version:    1,
+		Version:    TileManifestVersion,
 		Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
 		Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
 		BorderMode: TileBorderEdge,
@@ -1683,7 +1690,7 @@ func TestExecuteTiledPipelineSingleTileFallback(t *testing.T) {
 	}))
 
 	manifest := &TileManifest{
-		Version: 1,
+		Version: TileManifestVersion,
 		Input:   TileTensorSpec{Name: "x", C: C, H: H, W: W},
 		Output:  TileTensorSpec{Name: "y", C: C, H: H, W: W},
 		Programs: []TileProgramSpec{
@@ -1771,7 +1778,7 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		}))
 
 		manifest := &TileManifest{
-			Version:    1,
+			Version:    TileManifestVersion,
 			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
 			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
 			BorderMode: TileBorderEdge,
@@ -1895,7 +1902,7 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 			}
 		}
 		manifest := &TileManifest{
-			Version:    1,
+			Version:    TileManifestVersion,
 			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
 			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
 			BorderMode: TileBorderZero,
@@ -1993,7 +2000,7 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		}))
 
 		manifest := &TileManifest{
-			Version:    1,
+			Version:    TileManifestVersion,
 			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
 			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
 			BorderMode: TileBorderEdge,
@@ -2127,7 +2134,7 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 		}))
 
 		manifest := &TileManifest{
-			Version:    1,
+			Version:    TileManifestVersion,
 			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
 			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
 			BorderMode: TileBorderEdge,
@@ -2244,7 +2251,7 @@ func TestExecuteTiledPipelineRaceStressAndCorrectness(t *testing.T) {
 			{dir: 2, size: uint64(tileBytes)},
 		}))
 		manifest := &TileManifest{
-			Version:    1,
+			Version:    TileManifestVersion,
 			Input:      TileTensorSpec{Name: "x", C: C, H: fullH, W: fullW},
 			Output:     TileTensorSpec{Name: "y", C: C, H: fullH, W: fullW},
 			BorderMode: TileBorderEdge,
@@ -2343,7 +2350,7 @@ func TestExecuteTiledPipelineErrorInjectionAndCleanup(t *testing.T) {
 	// 1 shared program, 3 tiles -> allocates 2 double-buffered slots and exercises
 	// pre-loop extract, bg stitch + bg extract, exec, and post-loop stitch.
 	manifest := &TileManifest{
-		Version: 1,
+		Version: TileManifestVersion,
 		Input:   TileTensorSpec{C: C, H: fullH, W: fullW},
 		Output:  TileTensorSpec{C: C, H: fullH, W: fullW},
 		Programs: []TileProgramSpec{

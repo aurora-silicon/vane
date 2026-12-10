@@ -806,8 +806,8 @@ public def runAneBackendTests (parallel : Bool := true) : IO (Array TestResult) 
       validateSectionsWithInfo cm.info cm.sections)
   ))
 
-  -- 20. Round 3 Minor #1: All-passthrough multi-output graph (nodes = #[], outputs = #["x", "y"]) rejected fail-closed by verified compileGraph, while normalized copy outputs compile & verify via pack_out
-  tasksAfter := tasksAfter.push (fun () => checkOk "c2 reg R3-M1: all-passthrough multi-output (outputs=[x, y]) rejected fail-closed; copy multi-output compiles & verifies on H16 & H17" (do
+  -- 20. Round 3 Minor #1: All-passthrough multi-output graph (nodes = #[], outputs = #["x", "y"]) inserts explicit identity copy nodes and compiles/verifies via pack_out alongside explicit copy multi-output
+  tasksAfter := tasksAfter.push (fun () => checkOk "c2 reg R3-M1: all-passthrough multi-output (outputs=[x, y]) inserts copy nodes & verifies on H16 & H17" (do
     runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
       let rawSpec : Vane.Graph.GraphSpec := {
         target := tgt
@@ -818,9 +818,11 @@ public def runAneBackendTests (parallel : Bool := true) : IO (Array TestResult) 
         nodes := #[]
         outputs := #["x", "y"]
       }
-      match Vane.Graph.compileGraph rawSpec with
-      | .ok _ => throw s!"{tgt.name}: expected raw all-passthrough multi-output to be rejected fail-closed"
-      | .error _ => pure ()
+      let gRaw ← Vane.Graph.compileGraph rawSpec
+      if gRaw.taskCount != 4 || gRaw.info.surfaces.size != 3 then
+        throw s!"{tgt.name}: expected 4 tasks (2 out_copy + 2 pack_out) & 3 ABI v3 surfaces for raw passthrough, got tasks={gRaw.taskCount} surfs={gRaw.info.surfaces.size}"
+      let _ ← verifyHwxTasksSummary gRaw.hwx gRaw.info (requireKnownTask := true)
+      validateSectionsWithInfo gRaw.info gRaw.sections
       let spec : Vane.Graph.GraphSpec := {
         target := tgt
         inputs := #[

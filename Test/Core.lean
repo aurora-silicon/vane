@@ -30,9 +30,9 @@ private def roundTrip (prog : HwxProgram) : Except String (ByteArray × HwxInfo 
 
 -- Helper: build baseline H16 linear program (2 inputs, 1 output, seq + bitmask records)
 private def h16LinearProg : HwxProgram :=
-  let in0 := SurfaceSpec.packed "in0" "tensor_in_0" .input 1 8 4 4
-  let in1 := SurfaceSpec.packed "in1" "tensor_in_1" .input 1 8 4 4
-  let out0 := SurfaceSpec.packed "out0" "tensor_out_0" .output 1 8 4 4
+  let in0 := surfaceSpecPacked "in0" "tensor_in_0" .input 1 8 4 4
+  let in1 := surfaceSpecPacked "in1" "tensor_in_1" .input 1 8 4 4
+  let out0 := surfaceSpecPacked "out0" "tensor_out_0" .output 1 8 4 4
   let recs : Array RegRecord := #[
     .sequential 0x0000 (some 6) #[0x1, 0x2],
     .sequential 0x1040 (some 7) #[0x3, 0x4],
@@ -45,14 +45,14 @@ private def h16LinearProg : HwxProgram :=
     target := .h16
     surfaces := #[in0, in1, out0]
     constants := zeroBytes 32
-    taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+    taskStream := { prologue := 1, tasks := #[taskMk9 recs] }
     ident := some "vane"
   }
 
 -- Helper: build H16 kernel-table program with relocations
 private def h16KernelProg : Except String HwxProgram := do
-  let in0 := SurfaceSpec.packed "x" "input_x" .input 1 16 4 4
-  let out0 := SurfaceSpec.packed "y" "output_y" .output 1 16 4 4
+  let in0 := surfaceSpecPacked "x" "input_x" .input 1 16 4 4
+  let out0 := surfaceSpecPacked "y" "output_y" .output 1 16 4 4
   let mut kernel := zeroBytes 512
   kernel ← putU32LE kernel 0 0x11223344
   kernel ← putU32LE kernel 128 0x55667788
@@ -62,7 +62,7 @@ private def h16KernelProg : Except String HwxProgram := do
     -- Kernel is at BAR slot 8 (2 surfaces => slots 6, 7; kernel => slot 8)
     .sequential 0x1340 (some 8) #[0x00000080, 0x00000004]
   ]
-  let stream : TaskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+  let stream : TaskStream := { prologue := 1, tasks := #[taskMk9 recs] }
   let enc ← encodeTaskStream .h16 stream
   let some (_, _, _, off0) := enc.payloadSites.find? (fun (t, r, p, _) => t == 0 && r == 2 && p == 0)
     | throw "missing payload site 0"
@@ -80,10 +80,10 @@ private def h16KernelProg : Except String HwxProgram := do
 
 -- Helper: build H17 scratch-backed multi-task program with 10-word task header and __KERN_0
 private def h17ScratchMultiTaskProg : Except String HwxProgram := do
-  let in0 := SurfaceSpec.packed "a" "input_a" .input 1 8 8 8
-  let out0 := SurfaceSpec.packed "b" "output_b" .output 1 8 8 8
+  let in0 := surfaceSpecPacked "a" "input_a" .input 1 8 8 8
+  let out0 := surfaceSpecPacked "b" "output_b" .output 1 8 8 8
   let kernel := zeroBytes 256
-  let t0 := Task.mk9 #[
+  let t0 := taskMk9 #[
     .sequential 0x0000 (some 6) #[0x1, 0x2],
     .sequential 0x1240 (some 3) #[0x40] -- scratch BAR slot 3
   ]
@@ -163,14 +163,14 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
 
   -- 2b. H17 linear program with prologue 1 and BAR table at slot 5 (+0x60)
   tasks := tasks.push (fun () => checkOk "pos: H17 linear prologue=1 barTableSlot=5" (do
-    let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
-    let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 4 4 4
+    let in0 := surfaceSpecPacked "in0" "input_0" .input 1 4 4 4
+    let out0 := surfaceSpecPacked "out0" "output_0" .output 1 4 4 4
     let prog : HwxProgram := {
       target := .h17
       surfaces := #[in0, out0]
       taskStream := {
         prologue := 1
-        tasks := #[Task.mk9 #[
+        tasks := #[taskMk9 #[
           .sequential 0x0000 (some 5) #[0x1],
           .sequential 0x1040 (some 6) #[0x2]
         ]]
@@ -237,7 +237,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
       surfaces := #[sIn, sOut]
       taskStream := {
         prologue := 1
-        tasks := #[Task.mk9 #[
+        tasks := #[taskMk9 #[
           .sequential 0x0016 (some 6) #[0x1],
           .sequential 0x164b (some 7) #[0x2]
         ]]
@@ -251,8 +251,8 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
 
   -- 6. Canonical ascending BAR slot ordering in OPERATION regardless of encounter order
   tasks := tasks.push (fun () => checkOk "pos: OPERATION BAR bindings sorted ascending" (do
-    let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 8 4 4
-    let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 8 4 4
+    let in0 := surfaceSpecPacked "in0" "input_0" .input 1 8 4 4
+    let out0 := surfaceSpecPacked "out0" "output_0" .output 1 8 4 4
     let recs : Array RegRecord := #[
       .sequential 0x1340 (some 8) #[0x00000010],
       .sequential 0x0000 (some 6) #[0x00000001],
@@ -265,7 +265,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
       constants := zeroBytes 16
       kernel := some (zeroBytes 128)
       scratch := some { size := 0x4000, usable := 0x2000 }
-      taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+      taskStream := { prologue := 1, tasks := #[taskMk9 recs] }
     }
     let (_, _, secs) ← roundTrip prog
     let refCount ← readU32LE secs.operation 0x0c
@@ -338,8 +338,8 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "overlapping")
 
   tasks := tasks.push (fun () => checkErr "neg: 0 output surfaces" (do
-    let s0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
-    let s1 := SurfaceSpec.packed "in1" "input_1" .input 1 4 4 4
+    let s0 := surfaceSpecPacked "in0" "input_0" .input 1 4 4 4
+    let s1 := surfaceSpecPacked "in1" "input_1" .input 1 4 4 4
     let prog : HwxProgram := { h16LinearProg with surfaces := #[s0, s1] }
     emitHwx prog
   ) "output")

@@ -65,7 +65,7 @@ vane compile-onnx --target h17 --model model.onnx --out-dir out/
 vane sim-hwx --hwx out/program.hwx --input input0.bin --out sim_out.bin
 
 # Re-verify HWX container, LOAD sections, and whole-program S1–S5 safety
-vane validate --hwx out/program.hwx --sections out/ --check-tasks
+vane validate --hwx out/program.hwx --check-tasks
 ```
 
 ### Run on Linux `accel/ane`
@@ -133,11 +133,10 @@ vane compile-matmul  --target h17 --b 2 --m 16 --k 32 --n 16 --out-dir out/
 vane compile-graph --spec vec_graph/graph_resolved.json --out-dir out_graph/
 vane compile-onnx  --target h17 --model model.onnx [--safetensors weights.safetensors] [--quantize int8|int4|pal4|pal2] [--partition auto] [--spatial-tile 2x2] --out-dir out_onnx/
 
-# Inspect, simulate, validate & extract sections
+# Inspect, simulate & validate
 vane inspect-safetensors --file weights.safetensors --json
 vane sim-hwx  --hwx out_graph/program.hwx --input vec_graph/input0.bin --out sim_out.bin
-vane validate --hwx out_graph/program.hwx --sections out_graph/ --check-tasks
-vane sections --hwx out_graph/program.hwx --out-dir sections/
+vane validate --hwx out_graph/program.hwx --check-tasks
 ```
 
 ### `vane-runner` (Go Device Runner &amp; Reference Harness)
@@ -155,7 +154,7 @@ vane-runner gen-graph   --spec graph.json --seed 1 --out-dir vec_graph/ --json
 
 # Execute unified chains or single HWX programs (copy or 16 KiB --in-place mmap; --alt-input checks multi-input determinism)
 vane-runner run-chain --chain out_onnx/chain.json --input input0.bin --output-out actual.bin --runs 4
-vane-runner run --hwx out_graph/program.hwx --sections-dir out_graph/ --input vec_graph/input0.bin --alt-input vec_graph_alt/input0.bin --output-out actual.bin --runs 4
+vane-runner run --hwx out_graph/program.hwx --input vec_graph/input0.bin --alt-input vec_graph_alt/input0.bin --output-out actual.bin --runs 4
 
 # Compare strided fp16 outputs against reference
 vane-runner compare-surface --manifest out_graph/manifest.json --actual actual.bin --expected vec_graph/expected_q1516.bin --atol 1e-2 --rtol 1e-2 --json

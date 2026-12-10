@@ -205,14 +205,22 @@ func buildTestUNetChainFixture(t *testing.T) (chainPath, inPath, altInPath, exp0
 		return p
 	}
 
-	mustWrite("s0_enc/program.hwx", makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {2, 128}}))
-	mustWrite("s0_enc/manifest.json", []byte(`{"outputs":[{"name":"enc","offset":0,"bytes":64},{"name":"skip","offset":64,"bytes":64}]}`))
-	mustWrite("s1_mid/program.hwx", makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {2, 64}}))
-	mustWrite("s2_dec/program.hwx", makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {1, 64}, {2, 128}}))
-	mustWrite("s2_dec/manifest.json", []byte(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":64,"bytes":64}]}`))
+	hwx0 := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {2, 128}})
+	man0 := []byte(`{"outputs":[{"name":"enc","offset":0,"bytes":64},{"name":"skip","offset":64,"bytes":64}]}`)
+	hwx1 := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {2, 64}})
+	hwx2 := makeCLISyntheticHWX(ane.ChipH17, []cliTestSurface{{1, 64}, {1, 64}, {2, 128}})
+	man2 := []byte(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":64,"bytes":64}]}`)
+
+	mustWrite("s0_enc/program.hwx", hwx0)
+	mustWrite("s0_enc/manifest.json", man0)
+	mustWrite("s1_mid/program.hwx", hwx1)
+	mustWrite("s2_dec/program.hwx", hwx2)
+	mustWrite("s2_dec/manifest.json", man2)
 
 	chainJSON := `{
-		"version": 1,
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
 		"inputs": [{"name": "x", "bytes": 64}],
 		"stages": [
 			{
@@ -611,7 +619,7 @@ func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
 	// 1. Single-HWX compile-graph -> emits BOTH root program.hwx/manifest.json AND unified chain.json v2 (kind="dag", 1 stage)
 	singleDir := filepath.Join(tmp, "out_single")
 	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--out-dir", singleDir)
-	for _, f := range []string{"program.hwx", "manifest.json", "chain.json", "generic.bin"} {
+	for _, f := range []string{"program.hwx", "manifest.json", "chain.json"} {
 		if _, err := os.Stat(filepath.Join(singleDir, f)); err != nil {
 			t.Fatalf("single-HWX missing expected file %s: %v", f, err)
 		}
@@ -728,5 +736,42 @@ func TestRunChainV2EndToEndCompileGraphAndOnnxWithMockTransport(t *testing.T) {
 	}
 	if repOnnx.Kind != ane.ChainKindDAG || repOnnx.Verification != ane.ChainVerificationSemantic || repOnnx.StageCount != 1 {
 		t.Fatalf("unexpected compile-onnx ChainReport: %+v", repOnnx)
+	}
+
+	// 5. compile-onnx --quantize int8 stamps honest "verification": "semantic_post_ptq" (NOT "semantic")
+	//    and vane-runner run-chain accepts "semantic_post_ptq" by default.
+	onnxPtqDir := filepath.Join(tmp, "out_onnx_ptq")
+	runVane(t, vaneBin, "compile-onnx", "--target", "h17", "--model", onnxPath, "--quantize", "int8", "--out-dir", onnxPtqDir)
+	ptqChainRaw, err := os.ReadFile(filepath.Join(onnxPtqDir, "chain.json"))
+	if err != nil {
+		t.Fatalf("read ptq chain.json: %v", err)
+	}
+	var ptqChain struct {
+		Verification string `json:"verification"`
+	}
+	if err := json.Unmarshal(ptqChainRaw, &ptqChain); err != nil {
+		t.Fatalf("parse ptq chain.json: %v", err)
+	}
+	if ptqChain.Verification != ane.ChainVerificationSemanticPostPTQ {
+		t.Fatalf("--quantize chain.json verification=%q, want %q", ptqChain.Verification, ane.ChainVerificationSemanticPostPTQ)
+	}
+	trPtq := newCLIChainTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, copyThrough)
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{
+		"run-chain", "--chain", filepath.Join(onnxPtqDir, "chain.json"),
+		"--input", inPath, "--json",
+	}, trPtq, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run-chain on semantic_post_ptq chain failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var repPtq ane.ChainReport
+	if err := json.Unmarshal(stdout.Bytes(), &repPtq); err != nil {
+		t.Fatalf("parse ptq ChainReport: %v\nstdout=%s", err, stdout.String())
+	}
+	if repPtq.Verification != ane.ChainVerificationSemanticPostPTQ {
+		t.Fatalf("ptq ChainReport verification=%q, want %q", repPtq.Verification, ane.ChainVerificationSemanticPostPTQ)
 	}
 }

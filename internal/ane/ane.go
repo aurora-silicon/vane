@@ -128,14 +128,6 @@ var (
 	IoctlH16Exec = drmIOC(iocWrite, CmdH16Exec, unsafe.Sizeof(H16ExecArgs{}))
 )
 
-// SectionFilenames maps section kind 1..4 to canonical on-disk filenames.
-var SectionFilenames = map[uint32]string{
-	SectionGeneric:        "generic.bin",
-	SectionOperation:      "operation.bin",
-	SectionProcedure:      "procedure.bin",
-	SectionTextProperties: "text-properties.bin",
-}
-
 // ErrNoMatchingDevice indicates no matching accel/ane device is present (exit code 4).
 var ErrNoMatchingDevice = errors.New("no matching accel/ane device found")
 
@@ -487,19 +479,6 @@ func BuildSectionsFromHWX(hwx []byte) (map[uint32][]byte, error) {
 		SectionProcedure:      proc,
 		SectionTextProperties: tprop,
 	}, nil
-}
-
-// LoadSectionsFromDir reads the 4 host-built LOAD sections from a directory.
-func LoadSectionsFromDir(dir string) (map[uint32][]byte, error) {
-	out := make(map[uint32][]byte, 4)
-	for kind, fname := range SectionFilenames {
-		b, err := os.ReadFile(filepath.Join(dir, fname))
-		if err != nil {
-			return nil, fmt.Errorf("read section %s: %w", fname, err)
-		}
-		out[kind] = b
-	}
-	return out, nil
 }
 
 // ---------------------------------------------------------------------------
