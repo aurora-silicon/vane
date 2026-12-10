@@ -1,55 +1,67 @@
 module
 
-public import Vane.Frontend.VerifiedOpWave6
+public import Vane.Frontend.VerifiedOp
+public import Vane.Frontend.VerifiedOpWave3
 public import Vane.Frontend.VerifiedOpWave4
-public import Vane.Spec.FrozenVerifiedOpWave3
+public import Vane.Frontend.VerifiedOpWave6
 
 @[expose] public section
 
 /-!
 # Frozen Specifications for Proof-Gated ONNX Lowering — Wave 6 (`FrozenVerifiedOpWave6`)
 
-Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpWave6`, the FINAL
-16 ONNX ops bringing total verified ops to 89/89 once Waves 4+5+6 merge):
+Spec-owned frozen definitions and statement signatures for `VerifiedOpWave6`, covering 16 ONNX
+operators in `verifiedOnnxOpsWave6` (moving the repository from 57 to 73 verified ONNX operators,
+with 16 remaining legacy operators):
 
 1. **Convolution (2)**: `Conv`, `ConvTranspose`
    - Exact spatial output shape, effective dilated kernel, `VALID`/`SAME_UPPER`/`SAME_LOWER`/
      `NOTSET` padding equations, group divisibility, `ConvTranspose` output-dim equations,
      polyphase axis geometry invariants (`pk ≥ 1`, `pt < pk`, `convDim ≥ gridDim`, H16 2×2
-     overhang guard, active tap bounds), bit-exact `evalCoreFp16Outputs` soundness for 2D `Conv`
-     against `evalCoreConvVal`, and fail-closed rejection of invalid attributes/shapes;
+     overhang guard, active tap bounds), emitted-step one-node `coreFp16Sem.evalOp` graph
+     evaluation for 2D standard `Conv` (`buildConv2dCoreWave6Steps`), and fail-closed rejection
+     of invalid attributes/shapes;
 2. **Spatial & Global Pooling (4)**: `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool`, `MaxPool`
-   - Exact output shapes matching `resolvePoolBackend` and `[1, C, 1, 1]`, bit-exact
-     `evalCoreFp16Outputs` soundness against independent ANE-exact FP16 semantics, and fail-closed
-     rejection of `ceil_mode != 0`, unsupported `dilations`, invalid `kernel_shape`/`strides`/
-     `pads`/`auto_pad`, and non-4D inputs;
+   - Exact output shapes matching `resolvePoolBackend` and `[1, C, 1, 1]`;
+   - Emitted-step one-node `coreFp16Sem.evalOp` graph evaluation + exact parameter/shape/pad
+     soundness for `MaxPool` / `AveragePool` (`buildLocalPoolWave6Steps`);
+   - Independent FP16 tensor semantics (`evalWave6GlobalPoolFp16`) vs. emitted-step graph
+     evaluation (`buildGlobalPoolWave6Steps`) for `GlobalAveragePool` / `GlobalMaxPool`;
+   - Fail-closed rejection of `ceil_mode != 0`, unsupported `dilations`, invalid `kernel_shape`/
+     `strides`/`pads`/`auto_pad`, and non-4D inputs;
 3. **Linear Algebra (2)**: `Gemm`, `MatMul`
    - Exact weight shape `[Cout, Cin, 1, 1]` and output shape equations for `Gemm` (`transB = 0/1`,
-     optional bias), static-weight `MatMul`, and dynamic 3D/4D `MatMul`, bit-exact
-     `evalCoreFp16Outputs` soundness against `evalCoreConvVal` / `evalCoreMatmulVal`, and
-     fail-closed rejection of `transA != 0`, inner-K/rank/spatial/bias mismatches;
+     optional bias), static-weight `MatMul`, and dynamic 3D/4D `MatMul`;
+   - Emitted-step one-node `coreFp16Sem.evalOp` graph evaluation + exact parameter/shape soundness
+     for `buildGemmCoreWave6Steps`, `buildStaticMatMulCoreWave6Steps`, and
+     `buildDynamicMatMulWave6Steps`;
+   - Fail-closed rejection of `transA != 0`, inner-K mismatches (including 3D and standard 4D
+     dynamic `MatMul`), leading batch/head mismatches, and rank/spatial/bias mismatches;
 4. **Normalization (6)**: `BatchNormalization`, `LayerNormalization`, `RMSNormalization`,
    `SimplifiedLayerNormalization`, `InstanceNormalization`, `GroupNormalization`
-   - Direct `Vane.IR.decomposeNode` equivalence for `BatchNormalization` (affine 1×1 conv folding),
-     `LayerNormalization` (6-node mean/var/rsqrt prefix + `decomposeLayerNormTail`), and
-     `RMSNormalization` / `SimplifiedLayerNormalization` (`rsqrtMeanSquare` + scale tail);
-   - Bit-exact `evalCoreFp16Outputs` soundness of the 6- or 7-step 4D spatial normalization CoreIR
-     DAG (`spatialNormCoreTemplates`) shared by `InstanceNormalization` and `GroupNormalization`;
+   - HighIR→CoreIR structural pinning via `Vane.IR.decomposeNode` for fixed 4D `BatchNormalization`
+     (affine 1×1 conv folding) and fixed 4D W-axis runtime-scale no-bias `LayerNormalization` /
+     `RMSNormalization` / `SimplifiedLayerNormalization` (structural pinning, not full semantic
+     equivalence);
+   - Independent FP16 spatial-norm composition semantics (`evalWave6SpatialNormFp16`) vs. the
+     actual 6- or 7-step emitted CoreIR DAG (`buildSpatialNormCoreWave6Steps`) shared by
+     `InstanceNormalization` and `GroupNormalization`;
    - Exact `GroupNormalization` element-count preservation `shapeProd [1, G, (C/G)*H, W] =
-     shapeProd [1, C, H, W]` justifying reshape round-trips, plus fail-closed rejection of invalid
-     `training_mode`, `epsilon < 0`/non-finite/overflowing, `num_groups` non-divisibility,
-     `allowViewOps = false`, invalid axes, scale/bias shape mismatches, and extra outputs;
+     shapeProd [1, C, H, W]`, plus fail-closed rejection of invalid `training_mode`,
+     `epsilon < 0`/non-finite/overflowing, `num_groups` non-divisibility, `allowViewOps = false`,
+     invalid axes, scale/bias shape mismatches, and extra outputs;
 5. **Indexed Gathering (1)**: `Gather`
    - Exact ONNX output shape length & element-product formula, non-circular inductive proof that
      `expandRunsList (coalesceContiguousRunsList idxs) = idxs` with strictly positive in-bounds
-     runs, bit-exact `evalCoreFp16Outputs` soundness for identity, single-run `CoreOp.slice`, and
-     multi-run `CoreOp.slice` + `CoreOp.concat` against independent 4D mathematical `Gather`
-     semantics, and fail-closed rejection of out-of-range axis/indices, empty indices, and
-     `allowViewOps = false`;
+     runs;
+   - Independent 4D coordinate/math semantics (`evalWave6Gather4DFp16`) vs. the actual production
+     step builder `buildAxisGatherRunsWave6Steps` — proving BOTH full-axis `[0, dim)` passthrough
+     (no redundant slice) AND deduplication/reuse of repeated `(start, len)` slice SSA IDs;
+   - Fail-closed rejection of out-of-range axis/indices, empty indices, and `allowViewOps = false`;
 6. **Quantized Dequantization (1)**: `DequantizeLinear`
    - Exact INT8/UINT8 format mapping, per-tensor vs axis-0 per-channel scale validation,
-     zero-point expansion & all-zero INT8 elision invariants, exact 2-node CoreIR lowering
-     (`_qconst` + `dequantize`), and fail-closed rejection of `block_size != 0`, scalar `x`,
+     zero-point expansion & all-zero INT8 elision invariants, exact 2-node step structure
+     (`dequantizeLinearStepsWave6`), and fail-closed rejection of `block_size != 0`, scalar `x`,
      unsupported dtypes, non-zero per-channel axis, and scale/zero_point shape/dtype mismatches.
 
 ## Scope & Honest Framing
@@ -57,30 +69,40 @@ Spec-owned frozen definitions and statement signatures for Phase 3 (`VerifiedOpW
 **What is formally proven (kernel-checked, zero `sorry`, standard axioms `[propext, Classical.choice, Quot.sound]`):**
 1. Exact output shapes, padding/stride/dilation/group/polyphase/gather-run arithmetic invariants,
    and fail-closed attribute & shape validation across all 16 Wave 6 operators;
-2. Bit-exact ANE-hardware FP16 `evalCoreFp16Outputs` soundness against independent tensor semantics
-   for 2D `Conv`, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool`, `Gemm` (CoreIR
-   1×1 conv stage), static `MatMul` (CoreIR 1×1 conv stage), dynamic `MatMul` (`CoreOp.matmul`),
-   the 6/7-step spatial normalization DAG of `InstanceNormalization` / `GroupNormalization`, and
-   runtime 4D `Gather` (identity, single-run slice, and multi-run slice+concat);
-3. Direct structural equivalence with `Vane.IR.decomposeNode` for `BatchNormalization`,
-   `LayerNormalization`, `RMSNormalization`, and `SimplifiedLayerNormalization`;
-4. Registry integrity (`Nodup`, mutual disjointness across Waves 1/2/3/4/6, exact 1-family partition,
-   per-op proof certificates `VerifiedOpWave6Proof`, and concrete non-vacuity across all 16 ops
-   modulo Lean kernel opacity of `Float` predicates and LUT table `extractNeActOp?`).
+2. **Independent FP16 coordinate/math semantics** matched bit-for-bit by the actual emitted step
+   builders for `GlobalAveragePool` / `GlobalMaxPool` (`buildGlobalPoolWave6Steps`), the 6/7-step
+   spatial normalization core of `InstanceNormalization` / `GroupNormalization`
+   (`buildSpatialNormCoreWave6Steps`), and direct runtime 4D `Gather`
+   (`buildAxisGatherRunsWave6Steps`, including full-axis passthrough and repeated-slice reuse);
+3. **Emitted-step one-node `coreFp16Sem.evalOp` graph evaluation + exact parameter/shape/pad/geometry
+   soundness** for standard 2D `Conv` (`buildConv2dCoreWave6Steps`), `MaxPool` / `AveragePool`
+   (`buildLocalPoolWave6Steps`), `Gemm` core `1×1` conv (`buildGemmCoreWave6Steps`), static `MatMul`
+   core `1×1` conv (`buildStaticMatMulCoreWave6Steps`), and dynamic `MatMul`
+   (`buildDynamicMatMulWave6Steps`);
+4. **HighIR→CoreIR structural pinning** (`Vane.IR.decomposeNode`) for fixed 4D `BatchNormalization`
+   and fixed 4D W-axis runtime-scale no-bias `LayerNormalization` / `RMSNormalization` /
+   `SimplifiedLayerNormalization`;
+5. Registry integrity (`Nodup`, mutual disjointness across Waves 1/2/3/4/6, exact 1-family partition,
+   per-op proof certificates `VerifiedOpWave6Proof`, and concrete/conditional non-vacuity across all
+   16 ops).
 
-**What is outside this formal boundary (host-side preprocessing & hardware FP16 arithmetic):**
-- Host-side FP64 constant folding (e.g., constant-data `Gather`), FP64 weight transposition /
-  alpha-beta scaling (`Gemm`, static `MatMul`), dilated weight zero-expansion (`Conv` with
-  `dilations > 1`), polyphase weight/bias repacking & rectangular `DepthToSpace` view tiling
-  (`ConvTranspose`), and `QuantWeightSpec.materializeExactScales` (`DequantizeLinear`) execute on
-  host FP64/bytes prior to FP16 hardware lowering and are covered by concrete runtime/E2E tests in
-  `Test/VerifiedOpWave6.lean` rather than bit-exact FP64 proofs;
+**What is outside this semantic proof scope (plan/shape-validated or host-side only):**
+- `ConvTranspose` (host-side FP64 polyphase weight/bias packing & rectangular `DepthToSpace` view
+  tiling; only plan/pad/polyphase-axis geometry is formally proved);
+- `DequantizeLinear` (host-side `QuantWeightSpec.materializeExactScales`; only plan/shape/ZP/2-step
+  structure is formally proved);
+- `Conv1d` 3D↔4D reshape wrapper and dilated `Conv` host-side FP64 weight zero-expansion;
+- `GroupNormalization` (`G < C`) 4D group reshape wrapper and `InstanceNormalization` /
+  `GroupNormalization` per-channel affine tails (`emitChannelAffineWave6Steps`);
+- Unaligned axis-3 tiled `H <-> W` transpose `Gather` (`emitGatherAxis3TiledWave6Steps`) and
+  host-side constant-data `Gather` folding;
+- Host-side FP64 packing (`Gemm` weight transposition & `alpha`/`beta` scaling, static `MatMul`
+  weight transposition, `BatchNormalization` `computeBNAffineF64`, 3D BN reshape wrapper);
+- Head-stacked 4D (`H_a = H_b = 1`) dynamic `MatMul` (validated downstream by `LayoutSelect` after
+  `CoreFuse` transpose folding);
 - Hardware execution uses ANE FP16 arithmetic (`Vane.Spec.coreFp16Sem`, PE 24-bit accumulation, NE
   Q15.16 conv/reduce accumulation, 128-byte LUT approximations for `rsqrt`, and extended-binade
-  exponent-31 handling) rather than strict IEEE-754 FP32 ONNX reference arithmetic;
-- `ConvTranspose` spatial upsampling (`strides > 1`) and unaligned axis-3 `Gather` emit composed
-  verified `CoreOp` view ops (`slice`/`concat`/`reshape`/`transpose`) checked by `Vane.IR.Validate`
-  and `Vane.Verify` downstream.
+  exponent-31 handling) rather than strict IEEE-754 FP32 ONNX reference arithmetic.
 
 Does not import `Vane.Verify` or any backend module; keeps `Vane.Verify` TCB unchanged (5 modules).
 -/
@@ -104,10 +126,29 @@ open Vane.Frontend.VerifiedOpWave4
 open Vane.Frontend.VerifiedOpWave6
 
 -- ============================================================================
--- 1. Independent Mathematical Specs & CoreIR Graph Builders for Wave 6
+-- 1. Production Step-Builder Graph Bridge & Wave 6 Semantic Specifications
 -- ============================================================================
 
-/-- Independent ANE-exact FP16 semantics for 2D `Conv` (`dh = dw = 1`) via `evalCoreConvVal`. -/
+/-- Convert a CoreIR `Wave6NodeStep` into an `IRNode CoreOp` using base label `lbl`, matching
+    `Lower.lean`'s `emitWave6NodeSteps` on CoreIR steps. -/
+def wave6StepToCoreNode? (lbl : String) (st : Wave6NodeStep) : Option (IRNode CoreOp) :=
+  match st.op with
+  | .core cop => some { name := st.nodeName lbl, op := cop, inputs := st.inputs, outputs := st.outputs }
+  | _ => none
+
+/-- Build an `SSAGraph CoreOp` directly from the production `(outVid, steps, _)` output of a
+    `VerifiedOpWave6` step builder (`build*Wave6Steps`). -/
+def mkWave6StepsGraph (target : Target) (inputs : Array (ValueId × String × TensorType))
+    (steps : Array Wave6NodeStep) (outVid : ValueId) : SSAGraph CoreOp :=
+  {
+    target := target
+    inputs := inputs
+    nodes := steps.filterMap (wave6StepToCoreNode? "op")
+    outputs := #[outVid]
+  }
+
+/-- One-node `coreFp16Sem.evalOp` (`evalCoreConvVal`) reference for standard 2D `Conv`
+    (`isConv1d = false`, `dh = dw = 1`). -/
 def evalWave6Conv2dFp16 (plan : ConvPlan) (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
     (outTy : TensorType) : Option (TensorVal UInt16) :=
   if plan.isConv1d || plan.dh != 1 || plan.dw != 1 || plan.hasBias != b?.isSome then none
@@ -116,7 +157,8 @@ def evalWave6Conv2dFp16 (plan : ConvPlan) (x w : TensorVal UInt16) (b? : Option 
     | some [y] => some y
     | _ => none
 
-/-- Independent ANE-exact FP16 semantics for local 2D pooling (`MaxPool`, `AveragePool`). -/
+/-- One-node `coreFp16Sem.evalOp` (`evalCorePoolVal`) reference for local 2D pooling
+    (`MaxPool`, `AveragePool`). -/
 def evalWave6LocalPoolFp16 (plan : LocalPoolPlan) (x : TensorVal UInt16) (outTy : TensorType) :
     Option (TensorVal UInt16) :=
   match evalCorePoolVal plan.kind plan.kh plan.kw plan.sh plan.sw plan.padMode plan.excludePad
@@ -124,7 +166,7 @@ def evalWave6LocalPoolFp16 (plan : LocalPoolPlan) (x : TensorVal UInt16) (outTy 
   | some [y] => some y
   | _ => none
 
-/-- Independent ANE-exact FP16 semantics for global 2D spatial pooling (`GlobalAveragePool`,
+/-- Independent FP16 tensor semantics for global 2D spatial pooling (`GlobalAveragePool`,
     `GlobalMaxPool`) on 4D `[1, C, H, W]` -> `[1, C, 1, 1]`. -/
 def evalWave6GlobalPoolFp16 (isMax : Bool) (x : TensorVal UInt16) (outTy : TensorType) :
     Option (TensorVal UInt16) :=
@@ -143,7 +185,8 @@ def evalWave6GlobalPoolFp16 (isMax : Bool) (x : TensorVal UInt16) (outTy : Tenso
       else none
     | _, _ => none
 
-/-- Independent ANE-exact FP16 semantics for `Gemm` CoreIR `1×1` dense conv stage. -/
+/-- One-node `coreFp16Sem.evalOp` (`evalCoreConvVal`) reference for `Gemm`'s CoreIR `1×1` dense
+    conv stage (after host-side weight transposition and `alpha`/`beta` packing). -/
 def evalWave6GemmCoreFp16 (plan : GemmPlan) (x w : TensorVal UInt16)
     (b? : Option (TensorVal UInt16)) (outTy : TensorType) : Option (TensorVal UInt16) :=
   if plan.hasBias != b?.isSome then none
@@ -151,41 +194,30 @@ def evalWave6GemmCoreFp16 (plan : GemmPlan) (x w : TensorVal UInt16)
     | some [y] => some y
     | _ => none
 
-/-- Independent ANE-exact FP16 semantics for static-weight `MatMul` CoreIR `1×1` conv stage. -/
+/-- One-node `coreFp16Sem.evalOp` (`evalCoreConvVal`) reference for static-weight `MatMul`'s
+    CoreIR `1×1` conv stage (after host-side weight transposition). -/
 def evalWave6StaticMatMulCoreFp16 (x w : TensorVal UInt16) (outTy : TensorType) :
     Option (TensorVal UInt16) :=
   match evalCoreConvVal 1 1 1 1 #[0, 0, 0, 0] 1 .none x w none outTy with
-  | some [y] => some y
-  | _ => none
+    | some [y] => some y
+    | _ => none
 
-/-- Independent ANE-exact FP16 semantics for dynamic `MatMul(A, B)` (`CoreOp.matmul`). -/
+/-- One-node `coreFp16Sem.evalOp` (`evalCoreMatmulVal`) reference for dynamic `MatMul(A, B)`. -/
 def evalWave6DynamicMatMulFp16 (a b : TensorVal UInt16) (outTy : TensorType) :
     Option (TensorVal UInt16) :=
   match evalCoreMatmulVal false false f16PosOne a b outTy with
-  | some [y] => some y
-  | _ => none
+    | some [y] => some y
+    | _ => none
 
-/-- Canonical 6- or 7-node CoreIR graph for 4D spatial normalization (`InstanceNormalization` /
-    `GroupNormalization`) built from `spatialNormCoreTemplates epsBits`. -/
+/-- CoreIR graph for 4D spatial normalization (`InstanceNormalization` / `GroupNormalization`)
+    built directly from the production step builder `buildSpatialNormCoreWave6Steps`. -/
 def mkWave6SpatialNormGraph (target : Target) (xTy : TensorType) (epsBits : UInt16) :
     SSAGraph CoreOp :=
-  let steps := spatialNormCoreTemplates epsBits
-  let redTy : TensorType := { shape := #[1, xTy.shape.getD 1 1, 1, 1], dtype := .fp16 }
-  {
-    target := target
-    inputs := #[(0, "x", xTy)]
-    nodes := Array.ofFn (n := steps.size) fun k =>
-      let (st, isRed) := steps[k.val]
-      {
-        name := st.nodeName "op"
-        op := st.op
-        inputs := st.inputRefs
-        outputs := #[(k.val + 1, if isRed then redTy else xTy)]
-      }
-    outputs := #[steps.size]
-  }
+  let (outVid, steps, _) := buildSpatialNormCoreWave6Steps 0
+    (xTy.shape.getD 1 1) (xTy.shape.getD 2 1) (xTy.shape.getD 3 1) epsBits "" 1
+  mkWave6StepsGraph target #[(0, "x", xTy)] steps outVid
 
-/-- Independent ANE-exact FP16 tensor semantics for 4D spatial normalization over `[H, W]`
+/-- Independent FP16 tensor composition semantics for 4D spatial normalization over `[H, W]`
     (`mean`, `diff = x - mean`, `sq = diff * diff`, `var`, optional `+ epsBits`,
     `invStd = rsqrt(0)`, `norm = diff * invStd`) on `[1, C, H, W]`. -/
 def evalWave6SpatialNormFp16 (x : TensorVal UInt16) (epsBits : UInt16) (outTy : TensorType) :
@@ -255,68 +287,21 @@ def evalWave6Gather4DFp16 (axis : Nat) (normIdx : List Nat) (x : TensorVal UInt1
         }
       else none
 
-/-- Canonical CoreIR graph for direct runtime 4D `Gather` along `axis ∈ {1, 2, 3}` from coalesced
-    contiguous runs `runs`:
-    - `[(0, axisDim)]` -> 0-node identity elision;
-    - `[(start, len)]` -> 1-node `CoreOp.slice`;
-    - `≥ 2` runs -> `runs.length` `CoreOp.slice` nodes followed by 1 `CoreOp.concat axis` node. -/
+/-- CoreIR graph for direct runtime 4D `Gather` along `axis ∈ {1, 2, 3}` built directly from the
+    production step builder `buildAxisGatherRunsWave6Steps` (preserving both full-axis `[0, dim)`
+    passthrough and repeated `(start, len)` slice SSA reuse). -/
 def mkWave6GatherGraph (target : Target) (xTy : TensorType) (axis : Nat)
-    (runs : List (Nat × Nat)) (outLen : Nat) : SSAGraph CoreOp :=
-  let axisDim := xTy.shape.getD axis 0
-  match runs with
-  | [(0, len)] =>
-    if len == axisDim then
-      { target := target, inputs := #[(0, "x", xTy)], nodes := #[], outputs := #[0] }
-    else
-      let beg := (#[0, 0, 0, 0] : Array Nat).set! axis 0
-      let en := xTy.shape.set! axis len
-      let outTy : TensorType := { shape := xTy.shape.set! axis len, dtype := xTy.dtype }
-      {
-        target := target
-        inputs := #[(0, "x", xTy)]
-        nodes := #[{ name := "op", op := .slice beg en #[1, 1, 1, 1], inputs := #[0], outputs := #[(1, outTy)] }]
-        outputs := #[1]
-      }
-  | [(start, len)] =>
-    let beg := (#[0, 0, 0, 0] : Array Nat).set! axis start
-    let en := xTy.shape.set! axis (start + len)
-    let outTy : TensorType := { shape := xTy.shape.set! axis len, dtype := xTy.dtype }
-    {
-      target := target
-      inputs := #[(0, "x", xTy)]
-      nodes := #[{ name := "op", op := .slice beg en #[1, 1, 1, 1], inputs := #[0], outputs := #[(1, outTy)] }]
-      outputs := #[1]
-    }
-  | _ =>
-    let runsArr := runs.toArray
-    let sliceNodes : Array (IRNode CoreOp) := Array.ofFn (n := runsArr.size) fun i =>
-      let (start, len) := runsArr[i.val]
-      let beg := (#[0, 0, 0, 0] : Array Nat).set! axis start
-      let en := xTy.shape.set! axis (start + len)
-      let slTy : TensorType := { shape := xTy.shape.set! axis len, dtype := xTy.dtype }
-      { name := s!"op_sl{i.val}", op := .slice beg en #[1, 1, 1, 1], inputs := #[0], outputs := #[(i.val + 1, slTy)] }
-    let catInps : Array ValueId := Array.ofFn (n := runsArr.size) fun i => i.val + 1
-    let outTy : TensorType := { shape := xTy.shape.set! axis outLen, dtype := xTy.dtype }
-    let catNode : IRNode CoreOp := {
-      name := "op"
-      op := .concat axis
-      inputs := catInps
-      outputs := #[(runsArr.size + 1, outTy)]
-    }
-    {
-      target := target
-      inputs := #[(0, "x", xTy)]
-      nodes := sliceNodes.push catNode
-      outputs := #[runsArr.size + 1]
-    }
+    (runs : Array (Nat × Nat)) (outLen : Nat) : SSAGraph CoreOp :=
+  let (outVid, steps, _) := buildAxisGatherRunsWave6Steps 0 xTy.shape xTy.dtype axis runs outLen "" 1
+  mkWave6StepsGraph target #[(0, "x", xTy)] steps outVid
 
 -- ============================================================================
 -- 2. Proof-Carrying Per-Op Wave 6 Certificate
 -- ============================================================================
 
-/-- Unified proof-carrying soundness certificate witnessing that `opType` belongs to one of the
-    6 Wave 6 verified lowering families with kernel-checked mathematical, structural, and
-    CoreIR/HighIR soundness proofs. -/
+/-- Unified proof-carrying certificate witnessing that `opType` belongs to one of the
+    6 Wave 6 lowering families with kernel-checked planning, structural, and
+    CoreIR/HighIR proofs. -/
 inductive VerifiedOpWave6Proof (opType : String) : Prop where
   | conv
       (hParse : parseConvOp? opType = some .conv)
@@ -343,11 +328,13 @@ inductive VerifiedOpWave6Proof (opType : String) : Prop where
         planLocalPoolWave6 target k attrs xShape = .ok plan →
         plan.kind = k ∧ plan.outShape.size = 4 ∧
         plan.coreOp = .pool k plan.kh plan.kw plan.sh plan.sw plan.padMode plan.excludePad ∧
-        ∀ t x y xTy outTy env,
+        ∀ t x y xTy env,
+          let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+          let (outVid, steps, _) := buildLocalPoolWave6Steps plan 0 1
           evalWave6LocalPoolFp16 plan x outTy = some y →
           x.shape = xTy.shape.toList →
           env 0 = some x →
-          evalCoreFp16Outputs (mkWave3CoreGraph t #[xTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }] outTy) env = some [y])
+          evalCoreFp16Outputs (mkWave6StepsGraph t #[(0, "x", xTy)] steps outVid) env = some [y])
   | globalPool (isMax : Bool)
       (hParse : parsePoolOp? opType = some (if isMax then .globalMaxPool else .globalAveragePool))
       (hSound : ∀ xShape plan,
@@ -355,11 +342,13 @@ inductive VerifiedOpWave6Proof (opType : String) : Prop where
         plan.redOp = (if isMax then .max else .mean) ∧
         plan.outShape = #[1, xShape.getD 1 0, 1, 1] ∧
         plan.coreOp = .reduce plan.redOp #[2, 3] true 0 ∧
-        ∀ target x y xTy outTy env,
+        ∀ target x y xTy env,
+          let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+          let (outVid, steps, _) := buildGlobalPoolWave6Steps plan 0 1
           evalWave6GlobalPoolFp16 isMax x outTy = some y →
           x.shape = xTy.shape.toList →
           env 0 = some x →
-          evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }] outTy) env = some [y])
+          evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy)] steps outVid) env = some [y])
   | gemm
       (hParse : parseLinearOp? opType = some .gemm)
       (hSound : ∀ attrs xShape wShape bElems? plan,
@@ -378,11 +367,13 @@ inductive VerifiedOpWave6Proof (opType : String) : Prop where
         (∀ aShape bShape plan,
           planDynamicMatMulWave6 aShape bShape = .ok plan →
           plan.coreOp = .matmul false false f16PosOne ∧
-          ∀ target a b y aTy bTy outTy env,
+          ∀ target a b y aTy bTy env,
+            let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+            let (outVid, steps, _) := buildDynamicMatMulWave6Steps plan 0 1 2
             evalWave6DynamicMatMulFp16 a b outTy = some y →
             a.shape = aTy.shape.toList → b.shape = bTy.shape.toList →
             env 0 = some a → env 1 = some b →
-            evalCoreFp16Outputs (mkWave3CoreGraph target #[aTy, bTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }] outTy) env = some [y]))
+            evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "a", aTy), (1, "b", bTy)] steps outVid) env = some [y]))
   | batchNorm
       (hParse : parseNormOp? opType = some .batchNorm)
       (hSound : ∀ attrs xShape nInps plan,
@@ -450,10 +441,13 @@ inductive VerifiedOpWave6Proof (opType : String) : Prop where
 -- ============================================================================
 
 /-- 1. Convolution (`Conv` & `ConvTranspose`):
-       - Exact `Conv` spatial output/padding/dilation/group/bias equations + bit-exact 2D `Conv`
-         `evalCoreFp16Outputs` soundness (no-bias and with-bias);
-       - Exact `ConvTranspose` geometry equations + `computePolyphaseAxisGeometryWave6` bounds
-         (including H16 `2×2` overhang guard and active tap bounds `0 ≤ d + pt < pk`);
+       - Exact `Conv` spatial output/padding/dilation/group/bias equations + emitted-step one-node
+         `coreFp16Sem.evalOp` graph evaluation of `buildConv2dCoreWave6Steps` for standard 2D `Conv`
+         (no-bias and with-bias); `Conv1d` reshape wrapper and dilated `Conv` host-side weight
+         expansion are outside semantic proof scope;
+       - Exact `ConvTranspose` plan/padding/output-dim equations + `computePolyphaseAxisGeometryWave6`
+         bounds (including H16 `2×2` overhang guard and active tap bounds `0 ≤ d + pt < pk`);
+         host-side polyphase packing and `DepthToSpace` view tiling are outside semantic proof scope;
        - Fail-closed rejection of invalid `group`, `dilations`, `strides`, `pads`, `auto_pad`,
          `kernel_shape`, `output_padding`, `output_shape`, and ranks. -/
 def S_wave6_conv_sound : Prop :=
@@ -473,7 +467,7 @@ def S_wave6_conv_sound : Prop :=
       h + pads[0]! + pads[2]! ≥ kh ∧ w + pads[1]! + pads[3]! ≥ kw ∧
       ho = (h + pads[0]! + pads[2]! - kh) / sh + 1 ∧
       wo = (w + pads[1]! + pads[3]! - kw) / sw + 1)) ∧
-  -- Conv plan + bit-exact 2D CoreIR soundness
+  -- Conv plan + emitted-step one-node coreFp16Sem.evalOp graph evaluation (`buildConv2dCoreWave6Steps`)
   (∀ attrs xShape wShape bShape? plan,
     planConvWave6 attrs xShape wShape bShape? = .ok plan →
     plan.group ≥ 1 ∧ plan.cin % plan.group = 0 ∧ plan.cout % plan.group = 0 ∧
@@ -490,18 +484,22 @@ def S_wave6_conv_sound : Prop :=
     (plan.isConv1d = false → xShape = #[1, plan.cin, plan.h, plan.w] ∧ wShape = #[plan.cout, plan.cinPerG, plan.kh0, plan.kw0]) ∧
     (∃ apRaw rawPads, attrStringCheckedWave2 attrs "auto_pad" "NOTSET" = .ok apRaw ∧
       computeConcreteConvPadsWave6 plan.h plan.w plan.effKH plan.effKW plan.sh plan.sw (normalizeAutoPadWave6 apRaw) rawPads = .ok (plan.pads, plan.ho, plan.wo)) ∧
-    (∀ target x w y xTy wTy outTy env,
+    (∀ target x w y xTy wTy env,
       plan.hasBias = false →
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildConv2dCoreWave6Steps plan 0 1 none 2
       evalWave6Conv2dFp16 plan x w none outTy = some y →
       x.shape = xTy.shape.toList → w.shape = wTy.shape.toList →
       env 0 = some x → env 1 = some w →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy, wTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }] outTy) env = some [y]) ∧
-    (∀ target x w b y xTy wTy bTy outTy env,
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy), (1, "w", wTy)] steps outVid) env = some [y]) ∧
+    (∀ target x w b y xTy wTy bTy env,
       plan.hasBias = true →
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildConv2dCoreWave6Steps plan 0 1 (some 2) 3
       evalWave6Conv2dFp16 plan x w (some b) outTy = some y →
       x.shape = xTy.shape.toList → w.shape = wTy.shape.toList → b.shape = bTy.shape.toList →
       env 0 = some x → env 1 = some w → env 2 = some b →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy, wTy, bTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1, 2] }] outTy) env = some [y])) ∧
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy), (1, "w", wTy), (2, "b", bTy)] steps outVid) env = some [y])) ∧
   -- ConvTranspose padding & output-dim equations
   (∀ h w kh kw sh sw dh dw opH opW autoPad rawPads? outShape? pads ho wo,
     computeConvTransposePadsWave6 h w kh kw sh sw dh dw opH opW autoPad rawPads? outShape? = .ok (pads, ho, wo) →
@@ -552,8 +550,11 @@ def S_wave6_conv_sound : Prop :=
     { name := "strides", attrType := 7, ints := #[2, 2] }] #[1, 4, 4, 4] #[4, 4, 3, 3] none true).isOk = false
 
 /-- 2. Spatial & Global Pooling (`MaxPool`, `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool`):
-       bit-exact `evalCoreFp16Outputs` soundness, exact output shapes, `count_include_pad`
-       handling, and fail-closed rejection of invalid attributes & ranks. -/
+       - Local pooling: exact parameter/shape/pad/`count_include_pad` soundness + emitted-step
+         one-node `coreFp16Sem.evalOp` graph evaluation (`buildLocalPoolWave6Steps`);
+       - Global pooling: independent FP16 spatial-reduction semantics (`evalWave6GlobalPoolFp16`)
+         matched bit-for-bit by emitted-step graph evaluation (`buildGlobalPoolWave6Steps`);
+       - Fail-closed rejection of invalid attributes & ranks. -/
 def S_wave6_pool_sound : Prop :=
   (∀ target k attrs xShape plan,
     planLocalPoolWave6 target k attrs xShape = .ok plan →
@@ -568,21 +569,25 @@ def S_wave6_pool_sound : Prop :=
         pad := plan.padMode, excludePad := plan.excludePad
       } : PoolSpec) = .ok (be, gh, gw) ∧
       plan.outShape = #[1, c, gh.out, gw.out]) ∧
-    ∀ t x y xTy outTy env,
+    ∀ t x y xTy env,
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildLocalPoolWave6Steps plan 0 1
       evalWave6LocalPoolFp16 plan x outTy = some y →
       x.shape = xTy.shape.toList →
       env 0 = some x →
-      evalCoreFp16Outputs (mkWave3CoreGraph t #[xTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }] outTy) env = some [y]) ∧
+      evalCoreFp16Outputs (mkWave6StepsGraph t #[(0, "x", xTy)] steps outVid) env = some [y]) ∧
   (∀ isMax xShape plan,
     planGlobalPoolWave6 isMax xShape = .ok plan →
     plan.redOp = (if isMax then .max else .mean) ∧
     plan.outShape = #[1, xShape.getD 1 0, 1, 1] ∧
     plan.coreOp = .reduce plan.redOp #[2, 3] true 0 ∧
-    ∀ target x y xTy outTy env,
+    ∀ target x y xTy env,
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildGlobalPoolWave6Steps plan 0 1
       evalWave6GlobalPoolFp16 isMax x outTy = some y →
       x.shape = xTy.shape.toList →
       env 0 = some x →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }] outTy) env = some [y]) ∧
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy)] steps outVid) env = some [y]) ∧
   -- Fail-closed rejections
   (planLocalPoolWave6 .h17 .max #[] #[1, 4, 4, 4]).isOk = false ∧
   (planLocalPoolWave6 .h17 .max #[{ name := "kernel_shape", attrType := 7, ints := #[2, 2] },
@@ -594,9 +599,13 @@ def S_wave6_pool_sound : Prop :=
   (planGlobalPoolWave6 true #[2, 4, 4, 4]).isOk = false
 
 /-- 3. Linear Algebra (`Gemm`, static `MatMul`, dynamic `MatMul`):
-       exact weight/output shape invariants, bit-exact `evalCoreFp16Outputs` soundness across
-       `CoreOp.conv 1×1` and `CoreOp.matmul`, and fail-closed rejection of `transA != 0`,
-       inner-K/rank/bias mismatches. -/
+       exact weight/output shape invariants + emitted-step one-node `coreFp16Sem.evalOp` graph
+       evaluation (`buildGemmCoreWave6Steps`, `buildStaticMatMulCoreWave6Steps`,
+       `buildDynamicMatMulWave6Steps`), plus fail-closed rejection of `transA != 0`, inner-K
+       mismatches (including 3D and standard 4D dynamic `MatMul`), leading batch/head mismatches,
+       and rank/bias mismatches. Host-side FP64 weight packing (`Gemm` alpha/beta/transpose, static
+       `MatMul` transpose) and head-stacked 4D (`H_a = H_b = 1`) dynamic `MatMul` are outside
+       semantic proof scope. -/
 def S_wave6_linear_sound : Prop :=
   (∀ attrs xShape wShape bElems? plan,
     planGemmWave6 attrs xShape wShape bElems? = .ok plan →
@@ -608,18 +617,22 @@ def S_wave6_linear_sound : Prop :=
     (plan.transB = true → wShape = #[plan.cout, plan.cin]) ∧
     (plan.transB = false → wShape = #[plan.cin, plan.cout]) ∧
     (xShape = #[1, plan.cin] ∨ xShape = #[1, plan.cin, 1, 1]) ∧
-    (∀ target x w y xTy wTy outTy env,
+    (∀ target x w y xTy wTy env,
       plan.hasBias = false →
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildGemmCoreWave6Steps plan 0 1 none 2
       evalWave6GemmCoreFp16 plan x w none outTy = some y →
       x.shape = xTy.shape.toList → w.shape = wTy.shape.toList →
       env 0 = some x → env 1 = some w →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy, wTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }] outTy) env = some [y]) ∧
-    (∀ target x w b y xTy wTy bTy outTy env,
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy), (1, "w", wTy)] steps outVid) env = some [y]) ∧
+    (∀ target x w b y xTy wTy bTy env,
       plan.hasBias = true →
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildGemmCoreWave6Steps plan 0 1 (some 2) 3
       evalWave6GemmCoreFp16 plan x w (some b) outTy = some y →
       x.shape = xTy.shape.toList → w.shape = wTy.shape.toList → b.shape = bTy.shape.toList →
       env 0 = some x → env 1 = some w → env 2 = some b →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy, wTy, bTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1, 2] }] outTy) env = some [y])) ∧
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy), (1, "w", wTy), (2, "b", bTy)] steps outVid) env = some [y])) ∧
   (∀ xShape wShape plan,
     planStaticMatMulWave6 xShape wShape = .ok plan →
     plan.cin > 0 ∧ plan.cout > 0 ∧ plan.wShape = #[plan.cout, plan.cin, 1, 1] ∧
@@ -627,25 +640,30 @@ def S_wave6_linear_sound : Prop :=
     wShape = #[plan.cin, plan.cout] ∧
     ((xShape = #[1, plan.cin] ∧ plan.outShape = #[1, plan.cout]) ∨
       (∃ h w, h > 0 ∧ w > 0 ∧ xShape = #[1, plan.cin, h, w] ∧ plan.outShape = #[1, plan.cout, h, w])) ∧
-    ∀ target x w y xTy wTy outTy env,
+    ∀ target x w y xTy wTy env,
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildStaticMatMulCoreWave6Steps plan 0 1 2
       evalWave6StaticMatMulCoreFp16 x w outTy = some y →
       x.shape = xTy.shape.toList → w.shape = wTy.shape.toList →
       env 0 = some x → env 1 = some w →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[xTy, wTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }] outTy) env = some [y]) ∧
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "x", xTy), (1, "w", wTy)] steps outVid) env = some [y]) ∧
   (∀ aShape bShape plan,
     planDynamicMatMulWave6 aShape bShape = .ok plan →
     plan.coreOp = .matmul false false f16PosOne ∧
-    ((∃ ha ma ka hb kb nb, ha > 0 ∧ ma > 0 ∧ ka > 0 ∧ hb > 0 ∧ kb > 0 ∧ nb > 0 ∧
-      aShape = #[ha, ma, ka] ∧ bShape = #[hb, kb, nb] ∧ plan.outShape = #[ha, ma, nb]) ∨
-     (∃ ca ha wa cb hb wb, ca > 0 ∧ ha > 0 ∧ wa > 0 ∧ cb > 0 ∧ hb > 0 ∧ wb > 0 ∧
-      aShape = #[1, ca, ha, wa] ∧ bShape = #[1, cb, hb, wb] ∧
-      plan.outShape = (if ha > 1 || hb > 1 then #[1, ca, ha, wb] else #[1, ca, 1, wb]))) ∧
-    ∀ target a b y aTy bTy outTy env,
+    ((∃ ha ma ka nb, ha > 0 ∧ ma > 0 ∧ ka > 0 ∧ nb > 0 ∧
+      aShape = #[ha, ma, ka] ∧ bShape = #[ha, ka, nb] ∧ plan.outShape = #[ha, ma, nb]) ∨
+     (∃ ca ha wa wb, ca > 0 ∧ ha > 0 ∧ wa > 0 ∧ wb > 0 ∧ (ha > 1 ∨ wa > 1) ∧
+      aShape = #[1, ca, ha, wa] ∧ bShape = #[1, ca, wa, wb] ∧ plan.outShape = #[1, ca, ha, wb]) ∨
+     (∃ ca wa cb wb, ca > 0 ∧ wa > 0 ∧ cb > 0 ∧ wb > 0 ∧
+      aShape = #[1, ca, 1, wa] ∧ bShape = #[1, cb, 1, wb] ∧ plan.outShape = #[1, ca, 1, wb])) ∧
+    ∀ target a b y aTy bTy env,
+      let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let (outVid, steps, _) := buildDynamicMatMulWave6Steps plan 0 1 2
       evalWave6DynamicMatMulFp16 a b outTy = some y →
       a.shape = aTy.shape.toList → b.shape = bTy.shape.toList →
       env 0 = some a → env 1 = some b →
-      evalCoreFp16Outputs (mkWave3CoreGraph target #[aTy, bTy] #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }] outTy) env = some [y]) ∧
-  -- Fail-closed rejections
+      evalCoreFp16Outputs (mkWave6StepsGraph target #[(0, "a", aTy), (1, "b", bTy)] steps outVid) env = some [y]) ∧
+  -- Fail-closed rejections (incl. 3D/4D dynamic MatMul inner-K & batch/head mismatches)
   (planGemmWave6 #[{ name := "transA", attrType := 2, i := 1 }] #[1, 4] #[4, 8] none).isOk = false ∧
   (planGemmWave6 #[] #[1, 4] #[6, 8] none).isOk = false ∧
   (planGemmWave6 #[{ name := "transB", attrType := 2, i := 1 }] #[1, 4] #[8, 6] none).isOk = false ∧
@@ -653,18 +671,24 @@ def S_wave6_linear_sound : Prop :=
   (planGemmWave6 #[] #[1, 4] #[4, 8] (some 5)).isOk = false ∧
   (planStaticMatMulWave6 #[2, 4, 8] #[8, 4]).isOk = false ∧
   (planStaticMatMulWave6 #[1, 4] #[6, 8]).isOk = false ∧
-  (planDynamicMatMulWave6 #[1, 4] #[4, 8]).isOk = false
+  (planDynamicMatMulWave6 #[1, 4] #[4, 8]).isOk = false ∧
+  (planDynamicMatMulWave6 #[2, 3, 4] #[2, 5, 6]).isOk = false ∧
+  (planDynamicMatMulWave6 #[2, 3, 4] #[3, 4, 6]).isOk = false ∧
+  (planDynamicMatMulWave6 #[1, 4, 8, 16] #[1, 4, 8, 8]).isOk = false ∧
+  (planDynamicMatMulWave6 #[1, 4, 8, 16] #[1, 2, 16, 8]).isOk = false ∧
+  (planDynamicMatMulWave6 #[2, 4, 8, 16] #[1, 4, 16, 8]).isOk = false
 
 /-- 4. `BatchNormalization`:
-       exact shape planning (4D/3D/2D), direct `Vane.IR.decomposeNode` equivalence producing the
-       3-node affine `1×1` conv folding sequence, and fail-closed rejection of `training_mode != 0`,
-       negative epsilon, missing inputs, and invalid ranks. -/
+       exact shape planning (4D/3D/2D), HighIR→CoreIR structural pinning of `Vane.IR.decomposeNode`
+       on fixed 4D `BatchNormalization` (pinning the 3-node affine `1×1` conv decomposition
+       structure, not full FP64 `computeBNAffineF64` semantic equivalence), and fail-closed
+       rejection of `training_mode != 0`, negative epsilon, missing inputs, and invalid ranks. -/
 def S_wave6_batchNorm_sound : Prop :=
   (∀ attrs xShape nInps plan,
     planBatchNormWave6 attrs xShape nInps = .ok plan →
     nInps ≥ 5 ∧ plan.channels > 0 ∧ plan.highOp = .batchNorm plan.eps ∧ plan.outShape = xShape ∧
     (plan.is3D = true → xShape.size = 3 ∧ plan.x4Shape = #[1, plan.channels, 1, xShape.getD 2 0])) ∧
-  -- Direct Vane.IR.decomposeNode equivalence for 4D BatchNormalization
+  -- HighIR→CoreIR structural pinning of Vane.IR.decomposeNode for fixed 4D BatchNormalization
   (∀ (c h w : Nat) (eps : Float) (scale bVec mean variance factor biasF64 : Array Float),
     let xTy : TensorType := { shape := #[1, c, h, w], dtype := .fp16 }
     let pTy : TensorType := { shape := #[c], dtype := .f32 }
@@ -700,9 +724,10 @@ def S_wave6_batchNorm_sound : Prop :=
 
 /-- 5. `LayerNormalization`, `RMSNormalization`, `SimplifiedLayerNormalization`:
        agreement with `Vane.IR.resolveLayerNormConfig`, `Vane.IR.resolveRmsNormAxis`, and
-       `Vane.IR.isValidRmsNormScaleShape`, direct `Vane.IR.decomposeNode` equivalence for
-       `HighOp.layerNorm` and `HighOp.rmsNorm`, and fail-closed rejection of invalid axes,
-       negative epsilon, incompatible scale shapes, and excess outputs. -/
+       `Vane.IR.isValidRmsNormScaleShape`; HighIR→CoreIR structural pinning of `Vane.IR.decomposeNode`
+       for the fixed 4D W-axis runtime-scale no-bias configuration of `HighOp.layerNorm` and
+       `HighOp.rmsNorm` (structural pinning, not full semantic equivalence); and fail-closed
+       rejection of invalid axes, negative epsilon, incompatible scale shapes, and excess outputs. -/
 def S_wave6_layerRmsNorm_sound : Prop :=
   (∀ attrs xShape nInps hasBias plan,
     planLayerNormWave6 attrs xShape nInps hasBias = .ok plan →
@@ -720,7 +745,7 @@ def S_wave6_layerRmsNorm_sound : Prop :=
     plan.redShape = xShape.set! plan.axNat 1 ∧
     plan.highOp = .rmsNorm plan.axis plan.eps true ∧
     (isSimp = false → plan.hasInvStdOut = false)) ∧
-  -- Direct Vane.IR.decomposeNode equivalence for runtime-scale 4D W-axis RMSNorm
+  -- Structural pinning of Vane.IR.decomposeNode for fixed 4D W-axis runtime-scale RMSNorm
   (∀ (c h w : Nat) (eps : Float) (epsBits : UInt16),
     let xTy : TensorType := { shape := #[1, c, h, w], dtype := .fp16 }
     let scTy : TensorType := { shape := #[1, 1, 1, w], dtype := .fp16 }
@@ -740,7 +765,7 @@ def S_wave6_layerRmsNorm_sound : Prop :=
       ]
       aliases := #[], nextId := 5, elidedCount := 0
     }) ∧
-  -- Direct Vane.IR.decomposeNode equivalence for runtime-scale 4D W-axis LayerNorm (no bias)
+  -- Structural pinning of Vane.IR.decomposeNode for fixed 4D W-axis runtime-scale no-bias LayerNorm
   (∀ (c h w : Nat) (eps : Float) (epsBits : UInt16),
     let xTy : TensorType := { shape := #[1, c, h, w], dtype := .fp16 }
     let scTy : TensorType := { shape := #[1, 1, 1, w], dtype := .fp16 }
@@ -776,11 +801,14 @@ def S_wave6_layerRmsNorm_sound : Prop :=
   (planRmsNormWave6 true #[] #[1, 4, 1, 8] #[8] #[true, true, true]).isOk = false
 
 /-- 6. `InstanceNormalization` & `GroupNormalization`:
-       bit-exact `evalCoreFp16Outputs` soundness of the 6- and 7-step spatial normalization DAG
-       (`spatialNormCoreTemplates`), exact `GroupNormalization` reshape element-count preservation
-       `shapeProd [1, G, (C/G)*H, W] = shapeProd [1, C, H, W]`, and fail-closed rejections. -/
+       bit-exact `evalCoreFp16Outputs` soundness of the actual 6- and 7-step spatial normalization
+       CoreIR DAG (`buildSpatialNormCoreWave6Steps` via `mkWave6SpatialNormGraph`) against
+       independent `evalWave6SpatialNormFp16`, exact `GroupNormalization` reshape element-count
+       preservation `shapeProd [1, G, (C/G)*H, W] = shapeProd [1, C, H, W]`, and fail-closed
+       rejections. The `GroupNormalization` (`G < C`) reshape wrapper and per-channel affine tails
+       are outside semantic proof scope. -/
 def S_wave6_instanceGroupNorm_sound : Prop :=
-  -- Bit-exact 6/7-step spatial normalization CoreIR DAG soundness
+  -- Bit-exact 6/7-step spatial normalization CoreIR DAG soundness (`buildSpatialNormCoreWave6Steps`)
   (∀ (target : Target) (epsBits : UInt16) (x y : TensorVal UInt16) (outTy : TensorType)
      (env : Env UInt16),
     evalWave6SpatialNormFp16 x epsBits outTy = some y →
@@ -814,9 +842,12 @@ def S_wave6_instanceGroupNorm_sound : Prop :=
 /-- 7. `Gather`:
        exact ONNX output shape length & element-product formula, non-circular inductive proof of
        `expandRunsList (coalesceContiguousRunsList idxs) = idxs` with strictly positive in-bounds
-       runs, bit-exact `evalCoreFp16Outputs` soundness of `mkWave6GatherGraph` (identity, single
-       `slice`, and multi-run `slice` + `concat`) against independent `evalWave6Gather4DFp16`, and
-       fail-closed rejection of invalid axes/indices/ranks/`allowViewOps`. -/
+       runs, bit-exact `evalCoreFp16Outputs` soundness of the ACTUAL production step builder
+       `buildAxisGatherRunsWave6Steps` (via `mkWave6GatherGraph`, covering full-axis `[0, dim)`
+       passthrough AND repeated `(start, len)` slice SSA reuse!) against independent
+       `evalWave6Gather4DFp16`, and fail-closed rejection of invalid axes/indices/ranks/
+       `allowViewOps`. Unaligned axis-3 tiled `Gather` and host-side constant-data folding are
+       outside semantic proof scope. -/
 def S_wave6_gather_sound : Prop :=
   -- Exact Gather output shape length & product
   (∀ (dataShape idxShape : Array Nat) (axis : Nat),
@@ -837,16 +868,17 @@ def S_wave6_gather_sound : Prop :=
     expandRunsList plan.runs.toList = plan.normIdx.toList ∧
     (∀ p ∈ plan.runs.toList, 0 < p.2 ∧ p.1 + p.2 ≤ plan.axisDim) ∧
     plan.outShape = xShape.set! plan.axis plan.normIdx.size) ∧
-  -- Bit-exact runtime 4D CoreIR Gather soundness (identity, 1-run slice, multi-run slice+concat)
+  -- Bit-exact runtime 4D CoreIR Gather soundness of `buildAxisGatherRunsWave6Steps`
+  -- (full-axis passthrough + repeated-slice deduplication + single-run slice + multi-run concat)
   (∀ (target : Target) (x y : TensorVal UInt16) (xTy : TensorType) (axis : Nat)
-     (runs : List (Nat × Nat)) (env : Env UInt16),
+     (runs : Array (Nat × Nat)) (env : Env UInt16),
     axis < 4 →
-    runs ≠ [] →
+    runs.toList ≠ [] →
     x.shape = xTy.shape.toList →
-    (∀ p ∈ runs, 0 < p.2 ∧ p.1 + p.2 ≤ x.shape.getD axis 0) →
-    evalWave6Gather4DFp16 axis (expandRunsList runs) x = some y →
+    (∀ p ∈ runs.toList, 0 < p.2 ∧ p.1 + p.2 ≤ x.shape.getD axis 0) →
+    evalWave6Gather4DFp16 axis (expandRunsList runs.toList) x = some y →
     env 0 = some x →
-    evalCoreFp16Outputs (mkWave6GatherGraph target xTy axis runs (expandRunsList runs).length) env = some [y]) ∧
+    evalCoreFp16Outputs (mkWave6GatherGraph target xTy axis runs (expandRunsList runs.toList).length) env = some [y]) ∧
   -- Fail-closed rejections
   (normalizeGatherAxisWave6 4 4).isOk = false ∧
   (normalizeGatherAxisWave6 (-5) 4).isOk = false ∧
@@ -857,7 +889,8 @@ def S_wave6_gather_sound : Prop :=
 
 /-- 8. `DequantizeLinear`:
        exact INT8/UINT8 plan invariants, zero-point expansion & all-zero INT8 elision invariants,
-       exact 2-node CoreIR lowering (`_qconst` + `dequantize`), and fail-closed rejections. -/
+       exact 2-node CoreIR lowering (`dequantizeLinearStepsWave6`), and fail-closed rejections.
+       Host-side `QuantWeightSpec.materializeExactScales` is outside semantic proof scope. -/
 def S_wave6_dequantizeLinear_sound : Prop :=
   (∀ attrs xDims xDt sDims sLen zpInfo? plan,
     planDequantizeLinearWave6 attrs xDims xDt sDims sLen zpInfo? = .ok plan →
@@ -918,12 +951,18 @@ def S_verifiedOnnxOpsWave6_complete : Prop :=
      (if isVerifiedDequantizeLinearOp opType then 1 else 0)) = 1 ∧
     VerifiedOpWave6Proof opType)
 
-/-- 12. Concrete non-vacuity across ALL 16 Wave 6 ops, wiring each planner directly into
-        `evalCoreFp16Outputs` where applicable. Conjunctions involving runtime `Float`
-        comparisons (`BatchNormalization`, `LayerNormalization`, `RMSNormalization`,
-        `SimplifiedLayerNormalization`, `InstanceNormalization`, `GroupNormalization`) or
-        `extractNeActOp?` (`rsqrt` LUT) state explicit finite/non-negative/`some` hypotheses
-        because Lean's kernel treats `Float` arithmetic and LUT construction as opaque. -/
+/-- 12. Concrete and conditional non-vacuity across all 16 Wave 6 ops:
+        - Unconditional concrete planner + emitted-step `evalCoreFp16Outputs` witnesses for
+          `Conv`, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool`, `Gemm`,
+          static/dynamic `MatMul`, and `Gather` (wiring each planner directly into its production
+          `build*Wave6Steps` builder and `mkWave6StepsGraph`);
+        - Unconditional planner-`.ok` witnesses for `ConvTranspose` and `DequantizeLinear`;
+        - **Conditional non-vacuity** (explicit finite/non-negative `Float` and LUT
+          `extractNeActOp?` hypotheses, because Lean's kernel treats `Float` arithmetic and LUT
+          construction as opaque; discharged on concrete production inputs in
+          `Test/VerifiedOpWave6.lean`) for the 6 `Float`/LUT-parameterized normalization ops
+          (`BatchNormalization`, `LayerNormalization`, `RMSNormalization`,
+          `SimplifiedLayerNormalization`, `InstanceNormalization`, `GroupNormalization`). -/
 def S_wave6_nonvacuous : Prop :=
   let ty1 : TensorType := { shape := #[1, 2, 2, 2], dtype := .fp16 }
   let tyW1x1 : TensorType := { shape := #[2, 2, 1, 1], dtype := .fp16 }
@@ -935,43 +974,35 @@ def S_wave6_nonvacuous : Prop :=
   let env2 := Env.set (Env.set Env.empty 0 vX) 1 vW
   let env2D := Env.set (Env.set Env.empty 0 v2D) 1 vW
   let envMM := Env.set (Env.set Env.empty 0 vX) 1 vX
-  -- 1. Conv & ConvTranspose
+  -- 1. Conv (emitted step builder) & ConvTranspose (planner-ok)
   (∃ plan, planConvWave6 #[] #[1, 2, 2, 2] #[2, 2, 1, 1] none = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1, tyW1x1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }]
-      { shape := plan.outShape, dtype := .fp16 }) env2).isSome = true) ∧
+    let (outVid, steps, _) := buildConv2dCoreWave6Steps plan 0 1 none 2
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty1), (1, "w", tyW1x1)] steps outVid) env2).isSome = true) ∧
   (planConvTransposeWave6 #[{ name := "strides", attrType := 7, ints := #[2, 2] }] #[1, 2, 2, 2] #[2, 2, 2, 2] none true).isOk = true ∧
-  -- 2. MaxPool, AveragePool, GlobalAveragePool, GlobalMaxPool
+  -- 2. MaxPool, AveragePool, GlobalAveragePool, GlobalMaxPool (emitted step builders)
   (∃ plan, planLocalPoolWave6 .h17 .max #[{ name := "kernel_shape", attrType := 7, ints := #[2, 2] }] #[1, 2, 2, 2] = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }]
-      { shape := plan.outShape, dtype := .fp16 }) env1).isSome = true) ∧
+    let (outVid, steps, _) := buildLocalPoolWave6Steps plan 0 1
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty1)] steps outVid) env1).isSome = true) ∧
   (∃ plan, planLocalPoolWave6 .h17 .avg #[{ name := "kernel_shape", attrType := 7, ints := #[2, 2] }] #[1, 2, 2, 2] = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }]
-      { shape := plan.outShape, dtype := .fp16 }) env1).isSome = true) ∧
+    let (outVid, steps, _) := buildLocalPoolWave6Steps plan 0 1
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty1)] steps outVid) env1).isSome = true) ∧
   (∃ plan, planGlobalPoolWave6 false #[1, 2, 2, 2] = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }]
-      { shape := plan.outShape, dtype := .fp16 }) env1).isSome = true) ∧
+    let (outVid, steps, _) := buildGlobalPoolWave6Steps plan 0 1
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty1)] steps outVid) env1).isSome = true) ∧
   (∃ plan, planGlobalPoolWave6 true #[1, 2, 2, 2] = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0] }]
-      { shape := plan.outShape, dtype := .fp16 }) env1).isSome = true) ∧
-  -- 3. Gemm & MatMul (static + dynamic)
+    let (outVid, steps, _) := buildGlobalPoolWave6Steps plan 0 1
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty1)] steps outVid) env1).isSome = true) ∧
+  -- 3. Gemm & MatMul (static + dynamic, emitted step builders)
   (∃ plan, planGemmWave6 #[] #[1, 2] #[2, 2] none = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty2D, tyW1x1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }]
-      { shape := plan.outShape, dtype := .fp16 }) env2D).isSome = true) ∧
+    let (outVid, steps, _) := buildGemmCoreWave6Steps plan 0 1 none 2
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty2D), (1, "w", tyW1x1)] steps outVid) env2D).isSome = true) ∧
   (∃ plan, planStaticMatMulWave6 #[1, 2, 2, 2] #[2, 2] = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1, tyW1x1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }]
-      { shape := plan.outShape, dtype := .fp16 }) env2).isSome = true) ∧
+    let (outVid, steps, _) := buildStaticMatMulCoreWave6Steps plan 0 1 2
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "x", ty1), (1, "w", tyW1x1)] steps outVid) env2).isSome = true) ∧
   (∃ plan, planDynamicMatMulWave6 #[1, 2, 2, 2] #[1, 2, 2, 2] = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave3CoreGraph .h17 #[ty1, ty1]
-      #[{ suffix := "", op := plan.coreOp, inputRefs := #[0, 1] }]
-      { shape := plan.outShape, dtype := .fp16 }) envMM).isSome = true) ∧
-  -- 4. Normalization (all 6 planners wired directly, with explicit Float/LUT kernel guards)
+    let (outVid, steps, _) := buildDynamicMatMulWave6Steps plan 0 1 2
+    (evalCoreFp16Outputs (mkWave6StepsGraph .h17 #[(0, "a", ty1), (1, "b", ty1)] steps outVid) envMM).isSome = true) ∧
+  -- 4. Normalization (conditional non-vacuity under explicit Float/LUT kernel guards)
   (∀ eps, (eps.isNaN || eps.isInf || eps < 0.0) = false →
     (planBatchNormWave6 #[{ name := "epsilon", attrType := 1, f := eps }] #[1, 2, 2, 2] 5).isOk = true) ∧
   (∀ eps epsBits, (eps.isNaN || eps.isInf || eps < 0.0) = false →
@@ -992,10 +1023,10 @@ def S_wave6_nonvacuous : Prop :=
     validateFiniteFp16ScalarWave2 eps "GroupNormalization epsilon" = .ok epsBits →
     (planGroupNormWave6 #[{ name := "num_groups", attrType := 2, i := 2 },
       { name := "epsilon", attrType := 1, f := eps }] #[1, 4, 2, 2] #[4] #[4] true).isOk = true) ∧
-  -- 5. Gather
+  -- 5. Gather (emitted step builder `buildAxisGatherRunsWave6Steps`)
   (∃ plan, planRuntimeGatherWave6 #[{ name := "axis", attrType := 2, i := 1 }] #[1, 2, 2, 2] #[2] #[1, 0] true = .ok plan ∧
-    (evalCoreFp16Outputs (mkWave6GatherGraph .h17 ty1 plan.axis plan.runs.toList plan.normIdx.size) env1).isSome = true) ∧
-  -- 6. DequantizeLinear
+    (evalCoreFp16Outputs (mkWave6GatherGraph .h17 ty1 plan.axis plan.runs plan.normIdx.size) env1).isSome = true) ∧
+  -- 6. DequantizeLinear (planner-ok)
   (planDequantizeLinearWave6 #[] #[2, 2, 1, 1] onnxInt8 #[] 1 none).isOk = true
 
 end Vane.Spec

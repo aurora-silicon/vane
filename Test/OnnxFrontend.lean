@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Vane.IR.Passes.CoreFuse
 
 open Vane.Binary
 open Vane.Float16
@@ -586,7 +587,9 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     lowerOnnx m {}
   ) "transposeB requires N=129 <= 128")
 
-  -- Review regression #1: 4D MatMul must reject folded Transpose with [0,3,2,1] perm
+  -- Review regression #1: 4D MatMul must reject folded Transpose with [0,3,2,1] perm.
+  -- Wave 6 `planDynamicMatMulWave6` now catches the inner-K mismatch at ONNX decode time;
+  -- we also exercise `Vane.IR.coreFuse` directly to keep the CoreIR transpose-perm guard covered.
   tasks := tasks.push (fun () => checkErr "m7b neg matmul: 4D MatMul rejects folded [0,3,2,1] Transpose perm on RHS" (do
     let gb := pbGraph "mm_4d_bad_perm"
       #[pbVI "a" #[1, 4, 16, 4], pbVI "b" #[1, 4, 1, 4]]
@@ -596,7 +599,21 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
         pbNode "MatMul" "mm" #["a", "b_t"] #["y"]
       ]
     let m ← parseOnnx (pbWrapModel 17 gb)
-    lowerOnnx m {}
+    match lowerOnnx m {} with
+    | .ok _ => throw "expected lowerOnnx to reject K-mismatched 4D MatMul"
+    | .error e =>
+      if (e.splitOn "4D MatMul inner dimension mismatch").length < 2 then
+        throw s!"unexpected lowerOnnx error: {e}"
+    let coreG : Vane.IR.SSAGraph Vane.IR.CoreOp := {
+      target := .h17
+      inputs := #[(0, "a", { shape := #[1, 4, 16, 4] }), (1, "b", { shape := #[1, 4, 1, 4] })]
+      nodes := #[
+        { name := "bt", op := .transpose #[0, 3, 2, 1], inputs := #[1], outputs := #[(2, { shape := #[1, 4, 1, 4] })] },
+        { name := "mm", op := .matmul false false 0x3c00, inputs := #[0, 2], outputs := #[(3, { shape := #[1, 4, 16, 4] })] }
+      ]
+      outputs := #[3]
+    }
+    Vane.IR.coreFuse coreG
   ) "4D MatMul RHS folded Transpose perm")
 
   -- Review regression #2: head-stacked MatMul (trA && trB) forces heads=1 (rejects A.C != B.W)

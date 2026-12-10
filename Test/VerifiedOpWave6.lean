@@ -866,6 +866,138 @@ public def runVerifiedOpWave6Tests (parallel : Bool := true) : IO (Array TestRes
     lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
   ) "block_size=32 is not supported")
 
+  -- ==========================================================================
+  -- 14. Runtime discharge of conditional non-vacuity hypotheses, DynamicMatMul
+  --     inner-K / batch-head rejections, Gather dedup + full-axis passthrough,
+  --     and H16 target lowering/compilation coverage
+  -- ==========================================================================
+  tasks := tasks.push (fun () => checkOk "wave6 non-vacuity hypotheses hold on real production inputs (rsqrt LUT, eps=1e-5, norm planners)" (do
+    if (extractNeActOp? (.lut (.rsqrt 0.0))).isNone then
+      throw "expected extractNeActOp? (.lut (.rsqrt 0.0)) = some _"
+    match validateFiniteFp16ScalarWave2 1e-5 "epsilon" with
+    | .error e => throw s!"expected validateFiniteFp16ScalarWave2 1e-5 to succeed, got {e}"
+    | .ok _ => pure ()
+    let epsAttr : Array OnnxAttribute := #[{ name := "epsilon", attrType := 1, f := 1e-5 }]
+    match planBatchNormWave6 epsAttr #[1, 2, 2, 2] 5 with
+    | .error e => throw s!"planBatchNormWave6 (eps=1e-5) failed: {e}"
+    | .ok _ => pure ()
+    match planInstanceNormWave6 epsAttr #[1, 2, 2, 2] #[2] #[2] with
+    | .error e => throw s!"planInstanceNormWave6 (eps=1e-5) failed: {e}"
+    | .ok _ => pure ()
+    match planLayerNormWave6 epsAttr #[1, 2, 2, 2] 2 false with
+    | .error e => throw s!"planLayerNormWave6 (eps=1e-5) failed: {e}"
+    | .ok _ => pure ()
+    match planRmsNormWave6 false epsAttr #[1, 2, 2, 2] #[2] #[true] with
+    | .error e => throw s!"planRmsNormWave6 (eps=1e-5) failed: {e}"
+    | .ok _ => pure ()
+    match planGroupNormWave6 (#[{ name := "num_groups", attrType := 2, i := 2 }] ++ epsAttr) #[1, 4, 2, 2] #[4] #[4] true with
+    | .error e => throw s!"planGroupNormWave6 (eps=1e-5) failed: {e}"
+    | .ok _ => pure ()
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "wave6 neg DynamicMatMul: planDynamicMatMulWave6 rejects inner-K and batch/head mismatches" (do
+    for (label, aSh, bSh, needle) in #[
+        ("3D K mismatch [2,3,4]x[2,5,6]", #[2, 3, 4], #[2, 5, 6], "inner dimension mismatch"),
+        ("3D batch mismatch [2,3,4]x[3,4,6]", #[2, 3, 4], #[3, 4, 6], "head/batch count mismatch"),
+        ("4D K mismatch [1,4,8,16]x[1,4,8,8]", #[1, 4, 8, 16], #[1, 4, 8, 8], "inner dimension mismatch"),
+        ("4D head mismatch [1,4,8,16]x[1,2,16,8]", #[1, 4, 8, 16], #[1, 2, 16, 8], "head count mismatch"),
+        ("4D batch N!=1 [2,4,8,16]x[1,4,16,8]", #[2, 4, 8, 16], #[1, 4, 16, 8], "dynamic MatMul requires matching")
+      ] do
+      match planDynamicMatMulWave6 aSh bSh with
+      | .ok p => throw s!"{label}: expected rejection, got .ok {p.outShape.toList}"
+      | .error e =>
+        if (e.splitOn needle).length < 2 then
+          throw s!"{label}: expected error containing '{needle}', got '{e}'"
+    -- Also verify full lowerOnnx rejects [2,3,4]x[2,5,6] and [1,4,8,16]x[1,4,8,8]
+    let gb3 := pbGraph "w6_mm3_badk" #[pbVI "a" #[2, 3, 4], pbVI "b" #[2, 5, 6]] #[pbVI "y" #[2, 3, 6]] #[]
+      #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
+    match lowerOnnx (← parseOnnx (pbWrapModel 17 gb3)) {} with
+    | .ok _ => throw "lowerOnnx expected to reject 3D [2,3,4]x[2,5,6]"
+    | .error e =>
+      if (e.splitOn "inner dimension mismatch").length < 2 then
+        throw s!"3D [2,3,4]x[2,5,6] unexpected error: {e}"
+    let gb4 := pbGraph "w6_mm4_badk" #[pbVI "a" #[1, 4, 8, 16], pbVI "b" #[1, 4, 8, 8]] #[pbVI "y" #[1, 4, 8, 8]] #[]
+      #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
+    match lowerOnnx (← parseOnnx (pbWrapModel 17 gb4)) {} with
+    | .ok _ => throw "lowerOnnx expected to reject 4D [1,4,8,16]x[1,4,8,8]"
+    | .error e =>
+      if (e.splitOn "inner dimension mismatch").length < 2 then
+        throw s!"4D [1,4,8,16]x[1,4,8,8] unexpected error: {e}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "wave6 Gather: buildAxisGatherRunsWave6Steps deduplicates repeated runs & passes through full-axis runs" (do
+    let ty : TensorType := { shape := #[1, 3, 1, 2], dtype := .fp16 }
+    let xVal := mkF16TensorVal [1, 3, 1, 2]
+      #[floatToF16 1, floatToF16 2, floatToF16 3, floatToF16 4, floatToF16 5, floatToF16 6]
+    let env : Env UInt16 := fun v => if v == 0 then some xVal else none
+    -- Runs: [(0, 3), (1, 1), (0, 3), (1, 1)] -> 0 slices for (0,3), 1 deduplicated slice for (1,1), 1 concat = 2 steps!
+    let runs : Array (Nat × Nat) := #[(0, 3), (1, 1), (0, 3), (1, 1)]
+    let (_, steps, _) := buildAxisGatherRunsWave6Steps 0 ty.shape ty.dtype 1 runs 8 "" 1
+    if steps.size != 2 then
+      throw s!"expected 2 steps (1 deduplicated slice + 1 concat), got {steps.size}"
+    let g := mkWave6GatherGraph .h17 ty 1 runs 8
+    let some [yGot] := evalCoreFp16Outputs g env
+      | throw "evalCoreFp16Outputs failed for deduplicated+passthrough Gather"
+    let some ySpec := evalWave6Gather4DFp16 1 (expandRunsList runs.toList) xVal
+      | throw "evalWave6Gather4DFp16 failed"
+    if yGot.shape != ySpec.shape || tensorValWords yGot != tensorValWords ySpec then
+      throw "deduplicated+passthrough Gather bit mismatch vs independent spec"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "wave6 H16 target: Conv, Pool, Gemm, MatMul, Gather, SpatialNorm compile & verify on .h16" (do
+    -- 1. Conv 2D on .h16
+    let gbConv := pbGraph "w6_h16_conv"
+      #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
+      #[pbF32Tensor "w" #[2, 2, 1, 1] #[1, 0, 1, 1], pbF32Tensor "b" #[2] #[0.5, -0.5]]
+      #[pbNode "Conv" "c0" #["x", "w", "b"] #["y"]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbConv)) { target := .h16 })
+    -- 2. MaxPool, AveragePool, GlobalAveragePool, GlobalMaxPool on .h16
+    for (op, attrs, outSh) in #[
+        ("MaxPool", #[pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2]], #[1, 2, 1, 1]),
+        ("AveragePool", #[pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2]], #[1, 2, 1, 1]),
+        ("GlobalAveragePool", #[], #[1, 2, 1, 1]),
+        ("GlobalMaxPool", #[], #[1, 2, 1, 1])
+      ] do
+      let gbP := pbGraph s!"w6_h16_{op}" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" outSh] #[]
+        #[pbNode op "p0" #["x"] #["y"] attrs]
+      let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbP)) { target := .h16 })
+    -- 3. Gemm on .h16
+    let gbGemm := pbGraph "w6_h16_gemm"
+      #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
+      #[pbF32Tensor "w" #[2, 2] #[1, 2, 3, 4], pbF32Tensor "c" #[2] #[0.5, 1.0]]
+      #[pbNode "Gemm" "g0" #["x", "w", "c"] #["y"] #[pbAttrInt "transB" 1]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbGemm)) { target := .h16 })
+    -- 4. MatMul (static 2D + dynamic 3D & 4D) on .h16
+    let gbMmS := pbGraph "w6_h16_mms" #[pbVI "x" #[1, 2]] #[pbVI "y" #[1, 2]]
+      #[pbF32Tensor "w" #[2, 2] #[1, 0, 0, 1]]
+      #[pbNode "MatMul" "m0" #["x", "w"] #["y"]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbMmS)) { target := .h16 })
+    let gbMm3 := pbGraph "w6_h16_mm3" #[pbVI "a" #[2, 2, 2], pbVI "b" #[2, 2, 2]] #[pbVI "y" #[2, 2, 2]] #[]
+      #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbMm3)) { target := .h16 })
+    let gbMm4 := pbGraph "w6_h16_mm4" #[pbVI "a" #[1, 2, 2, 2], pbVI "b" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]] #[]
+      #[pbNode "MatMul" "m0" #["a", "b"] #["y"]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbMm4)) { target := .h16 })
+    -- 5. Gather (runtime axis=1) on .h16
+    let gbG := pbGraph "w6_h16_gather" #[pbVI "x" #[1, 4, 1, 2]] #[pbVI "y" #[1, 3, 1, 2]]
+      #[pbI64Tensor "idx" #[3] #[-1, 0, 1]]
+      #[pbNode "Gather" "g0" #["x", "idx"] #["y"] #[pbAttrInt "axis" 1]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbG)) { target := .h16, allowViewOps := true })
+    -- 6. SpatialNorm (InstanceNormalization & GroupNormalization) on .h16
+    let gbIn := pbGraph "w6_h16_in" #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 2, 2, 2]]
+      #[pbF32Tensor "sc" #[2] #[1.0, 2.0], pbF32Tensor "b" #[2] #[0.0, 0.5]]
+      #[pbNode "InstanceNormalization" "in0" #["x", "sc", "b"] #["y"] #[pbAttrFloat "epsilon" 1e-5]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 17 gbIn)) { target := .h16 })
+    let gbGn := pbGraph "w6_h16_gn" #[pbVI "x" #[1, 4, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
+      #[pbF32Tensor "sc" #[4] #[1, 1, 1, 1], pbF32Tensor "b" #[4] #[0, 0, 0, 0]]
+      #[pbNode "GroupNormalization" "gn0" #["x", "sc", "b"] #["y"] #[pbAttrInt "num_groups" 2, pbAttrFloat "epsilon" 1e-5]]
+    let _ ← verifyCompiledOnnx (← compileOnnx (← parseOnnx (pbWrapModel 21 gbGn)) { target := .h16, allowViewOps := true })
+    pure ()
+  ))
+
   runTasks parallel tasks
 
 end VerifiedOpWave6Tests

@@ -1,18 +1,19 @@
 module
 
-public import Vane.Spec.FrozenVerifiedOpWave4
+public import Vane.Spec.FrozenVerifiedOpWave4Math
 import Vane.Proofs.CoreToHwx.ConstBinary
 import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 import all Vane.Pool
+import all Vane.Spec.Machine
 
 public section
 
 /-!
 # Machine-Checked Bit-Exact FP16 Soundness of Proof-Gated ONNX Lowering — Wave 4 (`VerifiedOpWave4`)
 
-Proves all 13 frozen Wave 4 specifications from `Vane/Spec/FrozenVerifiedOpWave4.lean`, typed
-directly `: Vane.Spec.S_...`:
+Proves all 16 frozen Wave 4 specifications from `Vane/Spec/FrozenVerifiedOpWave4.lean` (Specs 1–13)
+and `Vane/Spec/FrozenVerifiedOpWave4Math.lean` (Specs 14–16), typed directly `: Vane.Spec.S_...`:
 1. `wave4_reduce_sound : Vane.Spec.S_wave4_reduce_sound` (`ReduceL1`, `ReduceL2`, `ReduceMax`, `ReduceMean`, `ReduceMin`, `ReduceSum`, `ReduceSumSquare`);
 2. `wave4_softmax_sound : Vane.Spec.S_wave4_softmax_sound` (`Softmax`, both `wave4HighFp16Sem` and decomposed 5/6-step CoreIR);
 3. `wave4_logSoftmax_sound : Vane.Spec.S_wave4_logSoftmax_sound` (`LogSoftmax`, size-1 exact-zero, 6-step direct, 8-step C↔H transpose-wrapped);
@@ -25,7 +26,10 @@ directly `: Vane.Spec.S_...`:
 10. `wave4_argMaxMin_math : Vane.Spec.S_wave4_argMaxMin_math` (independent finite-FP16 candidate gadget & full-slice PE/NE reducer correctness);
 11. `wave4_size1_zero_math : Vane.Spec.S_wave4_size1_zero_math` (size-1 exact-zero correctness for `LogSoftmax`/`ArgMax`/`ArgMin`);
 12. `wave4_softmax_decompose_eq : Vane.Spec.S_wave4_softmax_decompose_eq` (exact equivalence with `Vane/IR/Passes/Decompose.lean`);
-13. `wave4_reduce_axes_shape_math : Vane.Spec.S_wave4_reduce_axes_shape_math` (independent rank, deduplication, bounds & `keepdims=1` shape invariants).
+13. `wave4_reduce_axes_shape_math : Vane.Spec.S_wave4_reduce_axes_shape_math` (independent rank, deduplication, bounds & `keepdims=1` shape invariants);
+14. `wave4_argMaxMin_tensor_bridge : Vane.Spec.S_wave4_argMaxMin_tensor_bridge` (end-to-end 4D tensor-to-slice bridge across all 4 axes including C↔H transposes);
+15. `wave4_softmax_math : Vane.Spec.S_wave4_softmax_math` (independent finite-FP16 max-shift, PE `invSum`, PE `mul`, and Softmax `[0, 1]` range bounds);
+16. `wave4_logSoftmax_math : Vane.Spec.S_wave4_logSoftmax_math` (independent finite-FP16 PE/NE `sum ≥ 1`, `ln(2)` scaling, and LogSoftmax `≤ 0` upper bounds).
 
 Also provides explicit named per-op soundness witnesses `verifiedOpWave4Proof_<Op>` for every op
 in `verifiedOnnxOpsWave4` (enforced 1-to-1 by `lean-guard legacy-ratchet`).
@@ -3963,7 +3967,2588 @@ theorem wave4_reduce_axes_shape_math : Vane.Spec.S_wave4_reduce_axes_shape_math 
               have hEmpty : (#[] : Array Nat).contains j = false := by simp
               simpa only [hEmpty, Bool.false_eq_true, ↓reduceIte] using hGet j hj
 
-/-- Bundle witnessing all 13 frozen specifications in `Vane.Spec.FrozenVerifiedOpWave4`. -/
+-- ============================================================================
+-- 7. Frozen Spec 14: 4D ArgMax / ArgMin Tensor-to-Slice Bridge
+-- ============================================================================
+
+private theorem w4_unflatten_4D (c h w : Nat) (ch : Fin c) (r : Fin h) (col : Fin w) :
+    unflatten [1, c, h, w] (flatIdx4D { c := c, h := h, w := w } ch.val r.val col.val) =
+      [0, ch.val, r.val, col.val] := by
+  have hWPos : 0 < w := Nat.lt_of_le_of_lt (Nat.zero_le _) col.isLt
+  have hHPos : 0 < h := Nat.lt_of_le_of_lt (Nat.zero_le _) r.isLt
+  have hHwPos : 0 < h * w := Nat.mul_pos hHPos hWPos
+  have hLt : ch.val * (h * w) + r.val * w + col.val < c * (h * w) := by
+    have h0 := flatIdx4D_lt { c := c, h := h, w := w } ch r col
+    rw [shapeProd_dimsToShape4D] at h0; exact h0
+  have hrw : r.val * w + col.val < h * w := by
+    have h1 : (r.val + 1) * w ≤ h * w := Nat.mul_le_mul_right w r.isLt
+    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+  have hAssoc : ch.val * (h * w) + r.val * w + col.val =
+      ch.val * (h * w) + (r.val * w + col.val) := Nat.add_assoc ..
+  have hDiv1 : (ch.val * (h * w) + r.val * w + col.val) / (h * w) = ch.val := by
+    rw [hAssoc, Nat.mul_comm ch.val (h * w), Nat.mul_add_div hHwPos, Nat.div_eq_of_lt hrw, Nat.add_zero]
+  have hMod1 : (ch.val * (h * w) + r.val * w + col.val) % (h * w) = r.val * w + col.val := by
+    rw [hAssoc, Nat.mul_comm ch.val (h * w), Nat.mul_add_mod, Nat.mod_eq_of_lt hrw]
+  have hDiv2 : (r.val * w + col.val) / w = r.val := by
+    rw [Nat.mul_comm r.val w, Nat.mul_add_div hWPos, Nat.div_eq_of_lt col.isLt, Nat.add_zero]
+  have hMod2 : (r.val * w + col.val) % w = col.val := by
+    rw [Nat.mul_comm r.val w, Nat.mul_add_mod, Nat.mod_eq_of_lt col.isLt]
+  simp only [unflatten, shapeProd, Nat.mul_one, flatIdx4D]
+  rw [Nat.div_eq_of_lt hLt, Nat.mod_eq_of_lt hLt, hDiv1, hMod1, hDiv2, hMod2]
+  simp
+
+private theorem w4_flatIndex_4D (c h w ch r col : Nat) :
+    flatIndex [1, c, h, w] [0, ch, r, col] =
+      flatIdx4D { c := c, h := h, w := w } ch r col := by
+  simp [flatIndex, shapeProd, flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero,
+    Nat.add_assoc]
+
+private theorem w4_isValidPerm_0213 : isValidPerm #[0, 2, 1, 3] = true := by
+  simp [isValidPerm]; decide
+
+private theorem w4_invPerm_0213 : invPerm #[0, 2, 1, 3] = #[0, 2, 1, 3] := by
+  simp [invPerm]; decide
+
+private theorem w4_evalTranspose_0213_shape {a b d : Nat} {t t' : TensorVal UInt16}
+    (hsh : t.shape = [1, a, b, d])
+    (htr : evalTranspose #[0, 2, 1, 3] t = some t') :
+    t'.shape = [1, b, a, d] := by
+  unfold evalTranspose at htr
+  split at htr
+  · dsimp only at htr
+    split at htr
+    · cases htr; change transposeShape t.shape #[0, 2, 1, 3] = [1, b, a, d]; rw [hsh]; rfl
+    · cases htr
+  · cases htr
+
+private theorem w4_evalTranspose_0213 {a b d : Nat} {t t' : TensorVal UInt16}
+    (ha : 0 < a) (hb : 0 < b) (hd : 0 < d)
+    (hsh : t.shape = [1, a, b, d])
+    (htr : evalTranspose #[0, 2, 1, 3] t = some t') :
+    t'.shape = [1, b, a, d] ∧
+    ∀ (bi : Fin b) (ai : Fin a) (di : Fin d),
+      t'.data ⟨flatIdx4D { c := b, h := a, w := d } bi.val ai.val di.val,
+        by rw [w4_evalTranspose_0213_shape hsh htr]; exact flatIdx4D_lt { c := b, h := a, w := d } bi ai di⟩ =
+      t.data ⟨flatIdx4D { c := a, h := b, w := d } ai.val bi.val di.val,
+        by rw [hsh]; exact flatIdx4D_lt { c := a, h := b, w := d } ai bi di⟩ := by
+  have hOutSh' : t'.shape = [1, b, a, d] := w4_evalTranspose_0213_shape hsh htr
+  unfold evalTranspose at htr
+  have hPosAll : t.shape.all (· > 0) = true := by rw [hsh]; simp [ha, hb, hd]
+  have hLen : t.shape.length = 4 := by rw [hsh]; rfl
+  have hCond : (isValidPerm #[0, 2, 1, 3] && (#[0, 2, 1, 3] : Array Nat).size == t.shape.length &&
+      t.shape.all (· > 0)) = true := by
+    rw [w4_isValidPerm_0213, hLen, hPosAll]; rfl
+  simp only [hCond, ↓reduceIte] at htr
+  have hnPos : 0 < shapeProd t.shape := by
+    rw [hsh, shapeProd_dimsToShape4D { c := a, h := b, w := d }]
+    exact Nat.mul_pos ha (Nat.mul_pos hb hd)
+  simp only [hnPos, ↓reduceDIte] at htr
+  cases htr
+  have hOutSh : transposeShape t.shape #[0, 2, 1, 3] = [1, b, a, d] := by
+    rw [hsh]; rfl
+  refine ⟨hOutSh, fun bi ai di => ?_⟩
+  dsimp only
+  have hUnf : unflatten (transposeShape t.shape #[0, 2, 1, 3])
+      (flatIdx4D { c := b, h := a, w := d } bi.val ai.val di.val) = [0, bi.val, ai.val, di.val] := by
+    rw [hOutSh]; exact w4_unflatten_4D b a d bi ai di
+  have hInC : (List.range t.shape.length).map (fun ax =>
+      (unflatten (transposeShape t.shape #[0, 2, 1, 3])
+        (flatIdx4D { c := b, h := a, w := d } bi.val ai.val di.val)).getD
+        ((invPerm #[0, 2, 1, 3]).getD ax 0) 0) = [0, ai.val, bi.val, di.val] := by
+    rw [hLen, w4_invPerm_0213, hUnf]; rfl
+  have hFIdx : flatIndex t.shape
+      ((List.range t.shape.length).map fun ax =>
+        (unflatten (transposeShape t.shape #[0, 2, 1, 3])
+          (flatIdx4D { c := b, h := a, w := d } bi.val ai.val di.val)).getD
+          ((invPerm #[0, 2, 1, 3]).getD ax 0) 0) =
+      flatIdx4D { c := a, h := b, w := d } ai.val bi.val di.val := by
+    rw [hInC, hsh]; exact w4_flatIndex_4D a b d ai.val bi.val di.val
+  have hLtIn : flatIdx4D { c := a, h := b, w := d } ai.val bi.val di.val < shapeProd t.shape := by
+    rw [hsh]; exact flatIdx4D_lt { c := a, h := b, w := d } ai bi di
+  have hLtF : flatIndex t.shape
+      ((List.range t.shape.length).map fun ax =>
+        (unflatten (transposeShape t.shape #[0, 2, 1, 3])
+          (flatIdx4D { c := b, h := a, w := d } bi.val ai.val di.val)).getD
+          ((invPerm #[0, 2, 1, 3]).getD ax 0) 0) < shapeProd t.shape := by
+    rw [hFIdx]; exact hLtIn
+  simp only [hLtF, ↓reduceDIte]
+  congr 1
+  exact Fin.ext hFIdx
+
+private theorem w4_peReduceCell_ext_sH_1_1 (isMax : Bool) (n cnt : Nat) (f : Nat → Nat → Nat → UInt16) :
+    evalPeReduceCell n 1 1 (peReduceKindOf (if isMax then .max else .min) cnt 0) f =
+    evalPeReduceCell 1 1 n (peReduceKindOf (if isMax then .max else .min) cnt 0)
+      (fun _ _ x => f x 0 0) := by
+  have hRed : (peReduceKindOf (if isMax then .max else .min) cnt 0).reducer =
+      if isMax then 2 else 3 := by cases isMax <;> rfl
+  have hCond : ((peReduceKindOf (if isMax then .max else .min) cnt 0).reducer == 2 ||
+      (peReduceKindOf (if isMax then .max else .min) cnt 0).reducer == 3) = true := by
+    rw [hRed]; cases isMax <;> rfl
+  unfold evalPeReduceCell
+  rw [hCond]
+  simp only [↓reduceIte, List.range_succ, List.range_zero, List.nil_append,
+    List.foldl_cons, List.foldl_nil]
+
+private theorem w4_evalFp16Unary_4D_shape {fn : UInt16 → UInt16} {c h w : Nat}
+    {x y : TensorVal UInt16}
+    (heval : evalFp16UnaryTensorWith fn x { shape := #[1, c, h, w], dtype := .fp16 } = some y) :
+    y.shape = [1, c, h, w] := by
+  unfold evalFp16UnaryTensorWith at heval
+  simp only [show (DType.fp16 != DType.fp16) = false from rfl, Bool.false_eq_true, ↓reduceIte] at heval
+  split at heval
+  · cases heval
+  · split at heval
+    · cases heval; rfl
+    · cases heval
+
+private theorem w4_evalFp16Unary_4D {fn : UInt16 → UInt16} {c h w : Nat}
+    {x y : TensorVal UInt16}
+    (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
+    (hx : x.shape = [1, c, h, w])
+    (heval : evalFp16UnaryTensorWith fn x { shape := #[1, c, h, w], dtype := .fp16 } = some y) :
+    y.shape = [1, c, h, w] ∧
+    ∀ (ci : Fin c) (ri : Fin h) (wi : Fin w),
+      y.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+        by rw [w4_evalFp16Unary_4D_shape heval]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩ =
+      fn (x.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+        by rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩) := by
+  unfold evalFp16UnaryTensorWith at heval
+  simp only [show (DType.fp16 != DType.fp16) = false from rfl, Bool.false_eq_true, ↓reduceIte] at heval
+  have hLog : logicalToDims? [1, c, h, w] = some { c := c, h := h, w := w } :=
+    logicalToDims_of_4D (d := { c := c, h := h, w := w }) ⟨hc, hh, hw⟩
+  split at heval
+  · rename_i hNone
+    change logicalToDims? [1, c, h, w] = none at hNone
+    rw [hLog] at hNone; cases hNone
+  · rename_i outD hOut
+    have hdEq : outD = { c := c, h := h, w := w } := by
+      have h1 : logicalToDims? [1, c, h, w] = some outD := hOut
+      rw [hLog] at h1; cases h1; rfl
+    subst hdEq
+    split at heval
+    · cases heval
+      refine ⟨rfl, fun ci ri wi => ?_⟩
+      exact tensorToTensorValLogical_data_flatIdx4D [1, c, h, w] { c := c, h := h, w := w } hOut _ ci ri wi
+    · rename_i hNe; exact absurd hx hNe
+
+private theorem w4_evalFp16Binary_4D {fn : UInt16 → UInt16 → UInt16}
+    {c h w c1 h1 w1 c2 h2 w2 : Nat}
+    {a b y : TensorVal UInt16}
+    (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
+    (ha : a.shape = [1, c1, h1, w1]) (hb : b.shape = [1, c2, h2, w2])
+    (h1c : c1 = c ∨ c1 = 1) (h1h : h1 = h ∨ h1 = 1) (h1w : w1 = w ∨ w1 = 1)
+    (h2c : c2 = c ∨ c2 = 1) (h2h : h2 = h ∨ h2 = 1) (h2w : w2 = w ∨ w2 = 1)
+    (heval : evalFp16BinaryTensorWith fn a b { shape := #[1, c, h, w], dtype := .fp16 } = some y) :
+    y.shape = [1, c, h, w] ∧
+    ∀ (ci : Fin c) (ri : Fin h) (wi : Fin w),
+      ∃ (h1lt : flatIdx4D { c := c1, h := h1, w := w1 }
+          (if c1 == 1 then 0 else ci.val) (if h1 == 1 then 0 else ri.val) (if w1 == 1 then 0 else wi.val) < shapeProd a.shape)
+        (h2lt : flatIdx4D { c := c2, h := h2, w := w2 }
+          (if c2 == 1 then 0 else ci.val) (if h2 == 1 then 0 else ri.val) (if w2 == 1 then 0 else wi.val) < shapeProd b.shape)
+        (hylt : flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val < shapeProd y.shape),
+        y.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hylt⟩ =
+          fn (a.data ⟨flatIdx4D { c := c1, h := h1, w := w1 }
+                (if c1 == 1 then 0 else ci.val) (if h1 == 1 then 0 else ri.val) (if w1 == 1 then 0 else wi.val), h1lt⟩)
+             (b.data ⟨flatIdx4D { c := c2, h := h2, w := w2 }
+                (if c2 == 1 then 0 else ci.val) (if h2 == 1 then 0 else ri.val) (if w2 == 1 then 0 else wi.val), h2lt⟩) := by
+  unfold evalFp16BinaryTensorWith at heval
+  simp only [show (DType.fp16 != DType.fp16) = false from rfl, Bool.false_eq_true, ↓reduceIte] at heval
+  have hLenA : a.shape.length = 4 := by rw [ha]; rfl
+  have hLenB : b.shape.length = 4 := by rw [hb]; rfl
+  have hLog : logicalToDims? [1, c, h, w] = some { c := c, h := h, w := w } :=
+    logicalToDims_of_4D (d := { c := c, h := h, w := w }) ⟨hc, hh, hw⟩
+  have hc1Pos : 0 < c1 := by rcases h1c with rfl | rfl <;> omega
+  have hh1Pos : 0 < h1 := by rcases h1h with rfl | rfl <;> omega
+  have hw1Pos : 0 < w1 := by rcases h1w with rfl | rfl <;> omega
+  have hc2Pos : 0 < c2 := by rcases h2c with rfl | rfl <;> omega
+  have hh2Pos : 0 < h2 := by rcases h2h with rfl | rfl <;> omega
+  have hw2Pos : 0 < w2 := by rcases h2w with rfl | rfl <;> omega
+  have hAlA : alignToLogical? a.shape [1, c, h, w] = some { c := c1, h := h1, w := w1 } := by
+    rw [ha]; unfold alignToLogical?
+    have hAll : ([1, c1, h1, w1] : List Nat).all (· > 0) = true := by simp [hc1Pos, hh1Pos, hw1Pos]
+    have hCond : (c > 0 && h > 0 && w > 0 &&
+        (c1 == c || c1 == 1) && (h1 == h || h1 == 1) && (w1 == w || w1 == 1)) = true := by
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq]
+      exact ⟨⟨⟨⟨⟨hc, hh⟩, hw⟩, h1c⟩, h1h⟩, h1w⟩
+    simp [hAll, hCond]
+  have hAlB : alignToLogical? b.shape [1, c, h, w] = some { c := c2, h := h2, w := w2 } := by
+    rw [hb]; unfold alignToLogical?
+    have hAll : ([1, c2, h2, w2] : List Nat).all (· > 0) = true := by simp [hc2Pos, hh2Pos, hw2Pos]
+    have hCond : (c > 0 && h > 0 && w > 0 &&
+        (c2 == c || c2 == 1) && (h2 == h || h2 == 1) && (w2 == w || w2 == 1)) = true := by
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq]
+      exact ⟨⟨⟨⟨⟨hc, hh⟩, hw⟩, h2c⟩, h2h⟩, h2w⟩
+    simp [hAll, hCond]
+  rw [hLenA, hLenB] at heval
+  simp only [Nat.max_self, List.length_cons, List.length_nil, bne_self_eq_false,
+    Bool.false_eq_true, ↓reduceIte] at heval
+  split at heval
+  · rename_i hNone; rw [hLog] at hNone; cases hNone
+  · rename_i outD hOut
+    have hdEq : outD = { c := c, h := h, w := w } := by
+      rw [hLog] at hOut; cases hOut; rfl
+    subst hdEq
+    rw [hAlA, hAlB] at heval
+    dsimp only at heval
+    split at heval
+    · split at heval
+      · cases heval
+        refine ⟨rfl, fun ci ri wi => ?_⟩
+        have hylt : flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val < shapeProd [1, c, h, w] :=
+          flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+        have h1lt : flatIdx4D { c := c1, h := h1, w := w1 }
+            (if c1 == 1 then 0 else ci.val) (if h1 == 1 then 0 else ri.val) (if w1 == 1 then 0 else wi.val) <
+            shapeProd a.shape := by
+          rw [ha]
+          exact flatIdx4D_lt { c := c1, h := h1, w := w1 }
+            ⟨if c1 == 1 then 0 else ci.val, by have := ci.isLt; by_cases h' : c1 = 1 <;> rcases h1c with rfl | rfl <;> simp [h'] <;> omega⟩
+            ⟨if h1 == 1 then 0 else ri.val, by have := ri.isLt; by_cases h' : h1 = 1 <;> rcases h1h with rfl | rfl <;> simp [h'] <;> omega⟩
+            ⟨if w1 == 1 then 0 else wi.val, by have := wi.isLt; by_cases h' : w1 = 1 <;> rcases h1w with rfl | rfl <;> simp [h'] <;> omega⟩
+        have h2lt : flatIdx4D { c := c2, h := h2, w := w2 }
+            (if c2 == 1 then 0 else ci.val) (if h2 == 1 then 0 else ri.val) (if w2 == 1 then 0 else wi.val) <
+            shapeProd b.shape := by
+          rw [hb]
+          exact flatIdx4D_lt { c := c2, h := h2, w := w2 }
+            ⟨if c2 == 1 then 0 else ci.val, by have := ci.isLt; by_cases h' : c2 = 1 <;> rcases h2c with rfl | rfl <;> simp [h'] <;> omega⟩
+            ⟨if h2 == 1 then 0 else ri.val, by have := ri.isLt; by_cases h' : h2 = 1 <;> rcases h2h with rfl | rfl <;> simp [h'] <;> omega⟩
+            ⟨if w2 == 1 then 0 else wi.val, by have := wi.isLt; by_cases h' : w2 = 1 <;> rcases h2w with rfl | rfl <;> simp [h'] <;> omega⟩
+        refine ⟨h1lt, h2lt, hylt, ?_⟩
+        rw [tensorToTensorValLogical_data_flatIdx4D [1, c, h, w] { c := c, h := h, w := w } hOut _ ci ri wi]
+        rfl
+      · cases heval
+    · cases heval
+
+private theorem w4_ite_some_none_eq {α : Type} {p : Prop} [Decidable p] {a b : α}
+    (h : (if p then some a else none) = some b) : a = b := by
+  by_cases hp : p
+  · simp only [hp, ↓reduceIte, Option.some.injEq] at h; exact h
+  · simp only [hp, ↓reduceIte] at h; cases h
+
+private theorem w4_evalFp16Reduce_4D_axis (isMax : Bool) {c h w workAxis : Nat}
+    {x y : TensorVal UInt16}
+    (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
+    (hAx : workAxis = 1 ∨ workAxis = 2 ∨ workAxis = 3)
+    (hx : x.shape = [1, c, h, w])
+    (hred : evalFp16ReduceTensorWith (if isMax then .max else .min) #[workAxis] x
+      { shape := (#[1, c, h, w] : Array Nat).set! workAxis 1, dtype := .fp16 } = some y) :
+    let oc := if workAxis == 1 then 1 else c
+    let oh := if workAxis == 2 then 1 else h
+    let ow := if workAxis == 3 then 1 else w
+    y.shape = [1, oc, oh, ow] ∧
+    (workAxis = 2 → w = 1) ∧
+    ∀ (ch : Fin oc) (r : Fin oh) (col : Fin ow),
+      ∃ hylt : flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val < shapeProd y.shape,
+        y.data ⟨flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val, hylt⟩ =
+          if workAxis == 1 && w > 1 then
+            evalWave4NeSliceExt isMax (wave4Slice4D c h w workAxis ch.val r.val col.val x)
+          else
+            evalWave4PeSliceExt isMax (wave4Slice4D c h w workAxis ch.val r.val col.val x) := by
+  intro oc oh ow
+  have hSetSh : ((#[1, c, h, w] : Array Nat).set! workAxis 1).toList = [1, oc, oh, ow] := by
+    rcases hAx with rfl | rfl | rfl <;> rfl
+  have hocPos : 0 < oc := by rcases hAx with rfl | rfl | rfl <;> dsimp [oc] <;> omega
+  have hohPos : 0 < oh := by rcases hAx with rfl | rfl | rfl <;> dsimp [oh] <;> omega
+  have howPos : 0 < ow := by rcases hAx with rfl | rfl | rfl <;> dsimp [ow] <;> omega
+  have hLogIn : logicalToDims? x.shape = some { c := c, h := h, w := w } := by
+    rw [hx]; exact logicalToDims_of_4D (d := { c := c, h := h, w := w }) ⟨hc, hh, hw⟩
+  have hLogOut : logicalToDims? ((#[1, c, h, w] : Array Nat).set! workAxis 1).toList =
+      some { c := oc, h := oh, w := ow } := by
+    rw [hSetSh]; exact logicalToDims_of_4D (d := { c := oc, h := oh, w := ow }) ⟨hocPos, hohPos, howPos⟩
+  unfold evalFp16ReduceTensorWith at hred
+  simp only [show (DType.fp16 != DType.fp16) = false from rfl, Bool.false_eq_true, ↓reduceIte] at hred
+  split at hred
+  · rename_i inD outD rc rh rw hIn hOut hParse
+    have hinEq : inD = { c := c, h := h, w := w } := by rw [hLogIn] at hIn; cases hIn; rfl
+    have houtEq : outD = { c := oc, h := oh, w := ow } := by rw [hLogOut] at hOut; cases hOut; rfl
+    subst hinEq; subst houtEq
+    have hParseVal : rc = (workAxis == 1) ∧ rh = (workAxis == 2) ∧ rw = (workAxis == 3) := by
+      rcases hAx with rfl | rfl | rfl <;> (
+        rw [hx] at hParse
+        simp [parseCoreReduceAxesLogical?, parseCoreReduceAxes?] at hParse
+        obtain ⟨rfl, rfl, rfl⟩ := hParse
+        exact ⟨rfl, rfl, rfl⟩)
+    obtain ⟨rfl, rfl, rfl⟩ := hParseVal
+    split at hred
+    · simp only [Option.map_eq_some_iff] at hred
+      obtain ⟨outT, hCore, rfl⟩ := hred
+      have hySh : (tensorToTensorValLogical ((#[1, c, h, w] : Array Nat).set! workAxis 1).toList
+          { c := oc, h := oh, w := ow } hOut outT).shape = [1, oc, oh, ow] := hSetSh
+      rcases hAx with rfl | rfl | rfl
+      · -- workAxis = 1 (C-axis)
+        refine ⟨hySh, (fun h => by cases h), fun ch r col => ?_⟩
+        have hylt : flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val <
+            shapeProd (tensorToTensorValLogical ((#[1, c, h, w] : Array Nat).set! 1 1).toList
+              { c := oc, h := oh, w := ow } hOut outT).shape := by
+          rw [hySh]; exact flatIdx4D_lt { c := oc, h := oh, w := ow } ch r col
+        refine ⟨hylt, ?_⟩
+        have hData := tensorToTensorValLogical_data_flatIdx4D _ { c := oc, h := oh, w := ow } hOut outT ch r col
+        dsimp only at hData ⊢
+        rw [hData]
+        unfold evalCoreReduceTensor? at hCore
+        dsimp only at hCore
+        simp only [oc, oh, ow, show (1 == 1) = true from rfl, show (1 == 2) = false from rfl,
+          show (1 == 3) = false from rfl, ↓reduceIte, bne_self_eq_false, Bool.false_eq_true,
+          Bool.not_false, Bool.true_and, Bool.false_or, Bool.or_false] at hCore
+        by_cases hw1 : w = 1
+        · -- W = 1 -> PE path
+          have hwGt : decide (w > 1) = false := by simp [hw1]
+          simp only [hw1, show (1 == 1) = true from rfl, ↓reduceIte] at hCore
+          have hOutEq := w4_ite_some_none_eq hCore
+          subst hOutEq
+          simp only [beq_self_eq_true, hwGt, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+          unfold peReduceEvalTensor peReduceAxes
+          dsimp only
+          have hwCell : ∀ (f : Nat → Nat → Nat → UInt16),
+              evalPeReduceCell c 1 w (peReduceKindOf (if isMax then ReduceOp.max else ReduceOp.min) (c * 1 * 1) 0) f =
+              evalPeReduceCell c 1 1 (peReduceKindOf (if isMax then ReduceOp.max else ReduceOp.min) (c * 1 * 1) 0) f := by
+            rw [hw1]; intro; rfl
+          rw [hwCell, w4_peReduceCell_ext_sH_1_1 isMax c (c * 1 * 1)]
+          unfold evalWave4PeSliceExt
+          have hLenSl : (wave4Slice4D c h w 1 ch.val r.val col.val x).length = c := by
+            simp [wave4Slice4D]
+          rw [hLenSl]
+          have hC1 : c * 1 * 1 = c := by omega
+          rw [hC1]
+          congr 1
+          funext _ _ i
+          by_cases hi : i < c
+          · have hInBnd : i < c ∧ r.val < h ∧ 0 < w := ⟨hi, r.isLt, by omega⟩
+            simp only [hInBnd]
+            have hSl : (wave4Slice4D c h w 1 ch.val r.val col.val x).getD i 0x0000 =
+                x.data ⟨flatIdx4D { c := c, h := h, w := w } i r.val 0,
+                  by rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ⟨i, hi⟩ r ⟨0, by omega⟩⟩ := by
+              have hiSl : i < (wave4Slice4D c h w 1 ch.val r.val col.val x).length := by rw [hLenSl]; exact hi
+              rw [w4_list_getD_eq_getElem _ _ _ hiSl]
+              simp only [wave4Slice4D, List.getElem_map, List.getElem_range]
+              have hCol0 : col.val = 0 := by have : col.val < w := col.isLt; omega
+              have hLtX : flatIdx4D { c := c, h := h, w := w } i r.val col.val < shapeProd x.shape := by
+                rw [hx, hCol0]; exact flatIdx4D_lt { c := c, h := h, w := w } ⟨i, hi⟩ r ⟨0, by omega⟩
+              simp only [hLtX, ↓reduceDIte]
+              congr 1; apply Fin.ext; simp [flatIdx4D, hCol0]
+            rw [hSl]; rfl
+          · have hNotBnd : ¬(i < c ∧ r.val < h ∧ 0 < w) := fun hm => hi hm.1
+            simp only [hNotBnd, ↓reduceDIte]
+            have hOutSl : (wave4Slice4D c h w 1 ch.val r.val col.val x).getD i 0x0000 = 0x0000 := by
+              rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [hLenSl]; omega)]; rfl
+            rw [hOutSl]
+        · -- W > 1 -> NE channel path
+          have hwGt : w > 1 := by omega
+          have hwNe1 : (w == 1) = false := by simp [hw1]
+          simp only [hwNe1, Bool.false_eq_true, ↓reduceIte, decide_eq_true hwGt] at hCore
+          have hCore' : (if c ≤ 65535 then
+              some (fun (_ : Fin 1) (r : Fin h) (col : Fin w) =>
+                evalNeChannelReducePixel c (if isMax then NeChannelReduceKind.max else NeChannelReduceKind.min)
+                  (fun ch y x_1 =>
+                    if hc' : ch < c ∧ y < h ∧ x_1 < w then
+                      tensorValToTensorLogical { c := c, h := h, w := w } x hIn ⟨ch, hc'.1⟩ ⟨y, hc'.2.1⟩ ⟨x_1, hc'.2.2⟩
+                    else 0) r.val col.val)
+              else none) = some outT := by
+            cases isMax <;> simpa [ReduceOp.isNeChannelSupported] using hCore
+          by_cases hcLe : c ≤ 65535
+          · simp only [hcLe, ↓reduceIte] at hCore'
+            cases hCore'
+            simp only [beq_self_eq_true, decide_eq_true hwGt, Bool.and_true, ↓reduceIte]
+            unfold evalWave4NeSliceExt
+            have hLenSl : (wave4Slice4D c h w 1 ch.val r.val col.val x).length = c := by
+              simp [wave4Slice4D]
+            rw [hLenSl]
+            have hReadEq : ∀ i < c,
+                (if hc' : i < c ∧ r.val < h ∧ col.val < w then
+                  tensorValToTensorLogical { c := c, h := h, w := w } x hIn ⟨i, hc'.1⟩ ⟨r.val, hc'.2.1⟩ ⟨col.val, hc'.2.2⟩
+                else 0x0000) =
+                (wave4Slice4D c h w 1 ch.val r.val col.val x).getD i 0x0000 := by
+              intro i hi
+              have hBnd : i < c ∧ r.val < h ∧ col.val < w := ⟨hi, r.isLt, col.isLt⟩
+              simp only [hBnd]
+              have hiSl : i < (wave4Slice4D c h w 1 ch.val r.val col.val x).length := by rw [hLenSl]; exact hi
+              rw [w4_list_getD_eq_getElem _ _ _ hiSl]
+              simp only [wave4Slice4D, List.getElem_map, List.getElem_range]
+              have hLtX : flatIdx4D { c := c, h := h, w := w } i r.val col.val < shapeProd x.shape := by
+                rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ⟨i, hi⟩ r col
+              simp only [hLtX, ↓reduceDIte]
+              rfl
+            have hFoldCongr : ∀ (f1 f2 : Nat → UInt16), (∀ i < c, f1 i = f2 i) →
+                evalNeChannelReducePixel c (if isMax then .max else .min) (fun i _ _ => f1 i) 0 0 =
+                evalNeChannelReducePixel c (if isMax then .max else .min) (fun i _ _ => f2 i) 0 0 := by
+              intro f1 f2 hfeq
+              have hgen : ∀ (comb : UInt16 → UInt16 → UInt16) (m : Nat), m ≤ c → ∀ init,
+                  (List.range m).foldl (fun acc ch => let v := neNorm (f1 ch); match acc with | none => some v | some cur => some (comb cur v)) init =
+                  (List.range m).foldl (fun acc ch => let v := neNorm (f2 ch); match acc with | none => some v | some cur => some (comb cur v)) init := by
+                intro comb m hm
+                induction m with
+                | zero => intro init; rfl
+                | succ k ih =>
+                  intro init
+                  rw [List.range_succ, List.foldl_append, List.foldl_append, ih (by omega)]
+                  simp only [List.foldl_cons, List.foldl_nil, hfeq k (by omega)]
+              cases isMax
+              · unfold evalNeChannelReducePixel
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                congr 1
+                exact hgen (fun cur v => if f16Ord v ≤ f16Ord cur then v else cur) c (Nat.le_refl _) none
+              · unfold evalNeChannelReducePixel
+                simp only [↓reduceIte]
+                congr 1
+                exact hgen (fun cur v => if f16Ord v ≥ f16Ord cur then v else cur) c (Nat.le_refl _) none
+            exact hFoldCongr _ _ hReadEq
+          · simp only [hcLe, ↓reduceIte] at hCore'; cases hCore'
+      · -- workAxis = 2 (H-axis): only succeeds when w = 1
+        unfold evalCoreReduceTensor? at hCore
+        dsimp only at hCore
+        simp only [oc, oh, ow, show (2 == 1) = false from rfl, show (2 == 2) = true from rfl,
+          show (2 == 3) = false from rfl, ↓reduceIte, bne_self_eq_false, Bool.false_eq_true,
+          Bool.false_or, Bool.or_false, Bool.false_and] at hCore
+        by_cases hw1 : w = 1
+        · simp only [hw1, show (1 == 1) = true from rfl, ↓reduceIte] at hCore
+          have hOutEq := w4_ite_some_none_eq hCore
+          refine ⟨hySh, (fun _ => hw1), fun ch r col => ?_⟩
+          have hylt : flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val <
+              shapeProd (tensorToTensorValLogical ((#[1, c, h, w] : Array Nat).set! 2 1).toList
+                { c := oc, h := oh, w := ow } hOut outT).shape := by
+            rw [hySh]; exact flatIdx4D_lt { c := oc, h := oh, w := ow } ch r col
+          refine ⟨hylt, ?_⟩
+          have hData := tensorToTensorValLogical_data_flatIdx4D _ { c := oc, h := oh, w := ow } hOut outT ch r col
+          dsimp only at hData ⊢
+          rw [hData, ← hOutEq]
+          simp only [show (2 == 1) = false from rfl, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+          unfold peReduceEvalTensor peReduceAxes
+          dsimp only
+          have hwCell : ∀ (f : Nat → Nat → Nat → UInt16),
+              evalPeReduceCell h 1 w (peReduceKindOf (if isMax then ReduceOp.max else ReduceOp.min) (1 * h * 1) 0) f =
+              evalPeReduceCell h 1 1 (peReduceKindOf (if isMax then ReduceOp.max else ReduceOp.min) (1 * h * 1) 0) f := by
+            rw [hw1]; intro; rfl
+          rw [hwCell, w4_peReduceCell_ext_sH_1_1 isMax h (1 * h * 1)]
+          unfold evalWave4PeSliceExt
+          have hLenSl : (wave4Slice4D c h w 2 ch.val r.val col.val x).length = h := by
+            simp [wave4Slice4D]
+          rw [hLenSl]
+          have hH1 : 1 * h * 1 = h := by omega
+          rw [hH1]
+          congr 1
+          funext _ _ i
+          by_cases hi : i < h
+          · have hBnd : ch.val < c ∧ i < h ∧ 0 < w := ⟨ch.isLt, hi, by omega⟩
+            simp only [hBnd, and_self, ↓reduceDIte]
+            have hiSl : i < (wave4Slice4D c h w 2 ch.val r.val col.val x).length := by rw [hLenSl]; exact hi
+            rw [w4_list_getD_eq_getElem _ _ _ hiSl]
+            simp only [wave4Slice4D, List.getElem_map, List.getElem_range]
+            have hCol0 : col.val = 0 := by have : col.val < w := col.isLt; omega
+            have hLtX : flatIdx4D { c := c, h := h, w := w } ch.val i col.val < shapeProd x.shape := by
+              rw [hx, hCol0]; exact flatIdx4D_lt { c := c, h := h, w := w } ch ⟨i, hi⟩ ⟨0, by omega⟩
+            simp only [hLtX, ↓reduceDIte]
+            unfold tensorValToTensorLogical
+            congr 1; apply Fin.ext; simp [flatIdx4D, hCol0]
+          · have hNotBnd : ¬(ch.val < c ∧ i < h ∧ 0 < w) := fun hm => hi hm.2.1
+            simp only [hNotBnd, ↓reduceDIte]
+            have hOutSl : (wave4Slice4D c h w 2 ch.val r.val col.val x).getD i 0x0000 = 0x0000 := by
+              rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [hLenSl]; omega)]; rfl
+            rw [hOutSl]
+        · have hwNe1 : (w == 1) = false := by simp [hw1]
+          simp only [hwNe1, Bool.false_eq_true, ↓reduceIte] at hCore
+          cases hCore
+      · -- workAxis = 3 (W-axis): always PE path
+        unfold evalCoreReduceTensor? at hCore
+        dsimp only at hCore
+        simp only [oc, oh, ow, show (3 == 1) = false from rfl, show (3 == 2) = false from rfl,
+          show (3 == 3) = true from rfl, ↓reduceIte, bne_self_eq_false, Bool.false_eq_true,
+          Bool.or_false, Bool.true_or] at hCore
+        have hOutEq := w4_ite_some_none_eq hCore
+        refine ⟨hySh, (fun h => by cases h), fun ch r col => ?_⟩
+        have hylt : flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val <
+            shapeProd (tensorToTensorValLogical ((#[1, c, h, w] : Array Nat).set! 3 1).toList
+              { c := oc, h := oh, w := ow } hOut outT).shape := by
+          rw [hySh]; exact flatIdx4D_lt { c := oc, h := oh, w := ow } ch r col
+        refine ⟨hylt, ?_⟩
+        have hData := tensorToTensorValLogical_data_flatIdx4D _ { c := oc, h := oh, w := ow } hOut outT ch r col
+        dsimp only at hData ⊢
+        rw [hData, ← hOutEq]
+        simp only [show (3 == 1) = false from rfl, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+        unfold peReduceEvalTensor peReduceAxes
+        dsimp only
+        have hAx1 : (if c == 1 then
+            ({ sN := 1, sC := h, sH := 1, sD := 1, axN := .none, axC := .logH, axH := .none, axD := .none, outC := 1, outH := h } : PeReduceAxisMap)
+          else
+            { sN := h, sC := c, sH := 1, sD := 1, axN := .logH, axC := .logC, axH := .none, axD := .none, outC := c, outH := h }).sH = 1 ∧
+          (if c == 1 then
+            ({ sN := 1, sC := h, sH := 1, sD := 1, axN := .none, axC := .logH, axH := .none, axD := .none, outC := 1, outH := h } : PeReduceAxisMap)
+          else
+            { sN := h, sC := c, sH := 1, sD := 1, axN := .logH, axC := .logC, axH := .none, axD := .none, outC := c, outH := h }).sD = 1 := by
+          split <;> exact ⟨rfl, rfl⟩
+        rw [hAx1.1, hAx1.2]
+        unfold evalWave4PeSliceExt
+        have hLenSl : (wave4Slice4D c h w 3 ch.val r.val col.val x).length = w := by
+          simp [wave4Slice4D]
+        rw [hLenSl]
+        have hW1 : 1 * 1 * w = w := by omega
+        rw [hW1]
+        congr 1
+        funext _ _ i
+        by_cases hi : i < w
+        · have hBnd : ch.val < c ∧ r.val < h ∧ i < w := ⟨ch.isLt, r.isLt, hi⟩
+          simp only [hBnd, and_self, ↓reduceDIte]
+          have hiSl : i < (wave4Slice4D c h w 3 ch.val r.val col.val x).length := by rw [hLenSl]; exact hi
+          rw [w4_list_getD_eq_getElem _ _ _ hiSl]
+          simp only [wave4Slice4D, List.getElem_map, List.getElem_range]
+          have hLtX : flatIdx4D { c := c, h := h, w := w } ch.val r.val i < shapeProd x.shape := by
+            rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ch r ⟨i, hi⟩
+          simp only [hLtX, ↓reduceDIte]
+          rfl
+        · have hNotBnd : ¬(ch.val < c ∧ r.val < h ∧ i < w) := fun hm => hi hm.2.2
+          simp only [hNotBnd, ↓reduceDIte]
+          have hOutSl : (wave4Slice4D c h w 3 ch.val r.val col.val x).getD i 0x0000 = 0x0000 := by
+            rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [hLenSl]; omega)]; rfl
+          rw [hOutSl]
+    · cases hred
+  · cases hred
+
+private theorem w4_argExtremumBody_4D_bridge (kind : ArgExtremumKind) (selectLast : Bool)
+    {c h w workAxis axisDim : Nat} {x y : TensorVal UInt16}
+    (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
+    (hAx : workAxis = 1 ∨ workAxis = 2 ∨ workAxis = 3)
+    (hDim : axisDim = (#[1, c, h, w] : Array Nat).getD workAxis 0)
+    (hDimLe : axisDim ≤ 2048)
+    (hx : x.shape = [1, c, h, w])
+    (hFin : ∀ i : Fin (shapeProd x.shape), f16IsFinite (x.data i) = true)
+    (hBody : evalWave4ArgExtremumBodyFp16 kind selectLast workAxis axisDim x
+      { shape := #[1, c, h, w], dtype := .fp16 } = some y) :
+    let oc := if workAxis == 1 then 1 else c
+    let oh := if workAxis == 2 then 1 else h
+    let ow := if workAxis == 3 then 1 else w
+    y.shape = [1, oc, oh, ow] ∧
+    ∀ (ch : Fin oc) (r : Fin oh) (col : Fin ow),
+      ∃ (hlt : flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val < shapeProd y.shape)
+        (bestIdx : Nat),
+        IsMathArgExtremumIdx (kind == .argMax) selectLast
+          (wave4Slice4D c h w workAxis ch.val r.val col.val x) bestIdx ∧
+        y.data ⟨flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val, hlt⟩ =
+          natToF16Exact bestIdx := by
+  intro oc oh ow
+  unfold evalWave4ArgExtremumBodyFp16 at hBody
+  simp only [show (DType.fp16 != DType.fp16) = false from rfl, hx, bne_self_eq_false,
+    Bool.or_self, Bool.false_eq_true, ↓reduceIte, bind, Option.bind] at hBody
+  cases hExt : evalFp16ReduceTensorWith (if kind == .argMax then .max else .min) #[workAxis] x
+      { shape := (#[1, c, h, w] : Array Nat).set! workAxis 1, dtype := .fp16 } with
+  | none => rw [hExt] at hBody; cases hBody
+  | some ext =>
+    rw [hExt] at hBody; dsimp only at hBody
+    cases hDiff : evalFp16BinaryTensorWith (peF16Binary .sub) x ext { shape := #[1, c, h, w], dtype := .fp16 } with
+    | none => rw [hDiff] at hBody; cases hBody
+    | some diff =>
+      rw [hDiff] at hBody; dsimp only at hBody
+      cases hSgn : evalFp16UnaryTensorWith (NeActOpDesc.eval .sign) diff { shape := #[1, c, h, w], dtype := .fp16 } with
+      | none => rw [hSgn] at hBody; cases hBody
+      | some sgn =>
+        rw [hSgn] at hBody; dsimp only at hBody
+        cases hNeq : evalFp16UnaryTensorWith (peF16Unary .abs) sgn { shape := #[1, c, h, w], dtype := .fp16 } with
+        | none => rw [hNeq] at hBody; cases hBody
+        | some neq =>
+          rw [hNeq] at hBody; dsimp only at hBody
+          cases hMask : evalFp16UnaryTensorWith evalWave3OneMinusScalarFp16 neq { shape := #[1, c, h, w], dtype := .fp16 } with
+          | none => rw [hMask] at hBody; cases hBody
+          | some mask =>
+            rw [hMask] at hBody; dsimp only at hBody
+            have hSz4 : (#[1, c, h, w] : Array Nat).size = 4 := rfl
+            rw [hSz4] at hBody
+            split at hBody
+            · cases hBody
+            · cases hSel : evalFp16BinaryTensorWith (peF16Binary .mul) mask
+                (evalWave4ArgIndexRamp 4 workAxis axisDim) { shape := #[1, c, h, w], dtype := .fp16 } with
+              | none => rw [hSel] at hBody; cases hBody
+              | some sel =>
+                rw [hSel] at hBody; dsimp only at hBody
+                cases hPen : evalFp16UnaryTensorWith
+                    (evalDagUnaryOp (.peChain none none (some (if selectLast then f16NegOne else natToF16Exact axisDim))))
+                    neq { shape := #[1, c, h, w], dtype := .fp16 } with
+                | none => rw [hPen] at hBody; cases hBody
+                | some pen =>
+                  rw [hPen] at hBody; dsimp only at hBody
+                  cases hCand : evalFp16BinaryTensorWith (peF16Binary .add) sel pen
+                      { shape := #[1, c, h, w], dtype := .fp16 } with
+                  | none => rw [hCand] at hBody; cases hBody
+                  | some cand =>
+                    rw [hCand] at hBody; dsimp only at hBody
+                    obtain ⟨hExtSh, _, hExtAt⟩ :=
+                      w4_evalFp16Reduce_4D_axis (kind == .argMax) hc hh hw hAx hx hExt
+                    have hocEq : oc = c ∨ oc = 1 := by rcases hAx with rfl | rfl | rfl <;> dsimp [oc] <;> simp
+                    have hohEq : oh = h ∨ oh = 1 := by rcases hAx with rfl | rfl | rfl <;> dsimp [oh] <;> simp
+                    have howEq : ow = w ∨ ow = 1 := by rcases hAx with rfl | rfl | rfl <;> dsimp [ow] <;> simp
+                    obtain ⟨hDiffSh, hDiffAt⟩ := w4_evalFp16Binary_4D hc hh hw hx hExtSh
+                      (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) hocEq hohEq howEq hDiff
+                    obtain ⟨hSgnSh, hSgnAt⟩ := w4_evalFp16Unary_4D hc hh hw hDiffSh hSgn
+                    obtain ⟨hNeqSh, hNeqAt⟩ := w4_evalFp16Unary_4D hc hh hw hSgnSh hNeq
+                    obtain ⟨hMaskSh, hMaskAt⟩ := w4_evalFp16Unary_4D hc hh hw hNeqSh hMask
+                    let ic := if workAxis == 1 then axisDim else 1
+                    let ih := if workAxis == 2 then axisDim else 1
+                    let iw := if workAxis == 3 then axisDim else 1
+                    have hIdxSh : (evalWave4ArgIndexRamp 4 workAxis axisDim).shape = [1, ic, ih, iw] := by
+                      rcases hAx with rfl | rfl | rfl <;> rfl
+                    have hicEq : ic = c ∨ ic = 1 := by rcases hAx with rfl | rfl | rfl <;> simp [ic, hDim]
+                    have hihEq : ih = h ∨ ih = 1 := by rcases hAx with rfl | rfl | rfl <;> simp [ih, hDim]
+                    have hiwEq : iw = w ∨ iw = 1 := by rcases hAx with rfl | rfl | rfl <;> simp [iw, hDim]
+                    obtain ⟨hSelSh, hSelAt⟩ := w4_evalFp16Binary_4D hc hh hw hMaskSh hIdxSh
+                      (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) hicEq hihEq hiwEq hSel
+                    obtain ⟨hPenSh, hPenAt⟩ := w4_evalFp16Unary_4D hc hh hw hNeqSh hPen
+                    obtain ⟨hCandSh, hCandAt⟩ := w4_evalFp16Binary_4D hc hh hw hSelSh hPenSh
+                      (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) hCand
+                    obtain ⟨hySh, _, hyAt⟩ :=
+                      w4_evalFp16Reduce_4D_axis selectLast hc hh hw hAx hCandSh hBody
+                    refine ⟨hySh, fun ch r col => ?_⟩
+                    obtain ⟨hylt, hyEq⟩ := hyAt ch r col
+                    let sl := wave4Slice4D c h w workAxis ch.val r.val col.val x
+                    have hslLen : sl.length = axisDim := by
+                      rcases hAx with rfl | rfl | rfl <;> simp [sl, wave4Slice4D, hDim]
+                    have hslPos : 1 ≤ sl.length := by
+                      rw [hslLen]; rcases hAx with rfl | rfl | rfl <;> simp [hDim] <;> omega
+                    have hslFin : ∀ v ∈ sl, f16IsFinite v = true := by
+                      intro v hv
+                      rcases hAx with rfl | rfl | rfl
+                      · simp only [sl, wave4Slice4D, List.mem_map, List.mem_range] at hv
+                        obtain ⟨i, hi, rfl⟩ := hv
+                        have hLtX : flatIdx4D { c := c, h := h, w := w } i r.val col.val < shapeProd x.shape := by
+                          rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ⟨i, hi⟩ r col
+                        simp only [hLtX, ↓reduceDIte]; exact hFin _
+                      · simp only [sl, wave4Slice4D, List.mem_map, List.mem_range] at hv
+                        obtain ⟨i, hi, rfl⟩ := hv
+                        have hLtX : flatIdx4D { c := c, h := h, w := w } ch.val i col.val < shapeProd x.shape := by
+                          rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ch ⟨i, hi⟩ col
+                        simp only [hLtX, ↓reduceDIte]; exact hFin _
+                      · simp only [sl, wave4Slice4D, List.mem_map, List.mem_range] at hv
+                        obtain ⟨i, hi, rfl⟩ := hv
+                        have hLtX : flatIdx4D { c := c, h := h, w := w } ch.val r.val i < shapeProd x.shape := by
+                          rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ch r ⟨i, hi⟩
+                        simp only [hLtX, ↓reduceDIte]; exact hFin _
+                    obtain ⟨bestIdx, hBest, hPeEq, hNeEq⟩ :=
+                      wave4_argMaxMin_math.2 (kind == .argMax) selectLast sl hslPos (by omega) hslFin
+                    refine ⟨hylt, bestIdx, hBest, ?_⟩
+                    let extVal :=
+                      if workAxis == 1 && w > 1 then evalWave4NeSliceExt (kind == .argMax) sl
+                      else evalWave4PeSliceExt (kind == .argMax) sl
+                    have hCandSlEq : wave4Slice4D c h w workAxis ch.val r.val col.val cand =
+                        (List.range sl.length).map fun i =>
+                          evalWave4ArgCandidateFp16 selectLast sl.length (sl.getD i 0x0000) extVal i := by
+                      apply List.ext_getElem
+                      · rcases hAx with rfl | rfl | rfl <;> simp [wave4Slice4D, sl]
+                      · intro i hi1 hi2
+                        have hiAx : i < axisDim := by
+                          rcases hAx with rfl | rfl | rfl <;> simp [wave4Slice4D, hDim] at hi1 ⊢ <;> omega
+                        have hiSl : i < sl.length := by rw [hslLen]; exact hiAx
+                        let ci : Fin c := ⟨if workAxis == 1 then i else ch.val, by
+                          rcases hAx with rfl | rfl | rfl
+                          · simp [hDim] at hiAx ⊢; exact hiAx
+                          · exact ch.isLt
+                          · exact ch.isLt⟩
+                        let ri : Fin h := ⟨if workAxis == 2 then i else r.val, by
+                          rcases hAx with rfl | rfl | rfl
+                          · exact r.isLt
+                          · simp [hDim] at hiAx ⊢; exact hiAx
+                          · exact r.isLt⟩
+                        let wi : Fin w := ⟨if workAxis == 3 then i else col.val, by
+                          rcases hAx with rfl | rfl | rfl
+                          · exact col.isLt
+                          · exact col.isLt
+                          · simp [hDim] at hiAx ⊢; exact hiAx⟩
+                        have hCandElem : (wave4Slice4D c h w workAxis ch.val r.val col.val cand)[i] =
+                            cand.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+                              by rw [hCandSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩ := by
+                          rcases hAx with rfl | rfl | rfl
+                          · have hLtC : flatIdx4D { c := c, h := h, w := w } i r.val col.val < shapeProd cand.shape := by
+                              rw [hCandSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                            simp only [wave4Slice4D, List.getElem_map, List.getElem_range, hLtC, ↓reduceDIte]; rfl
+                          · have hLtC : flatIdx4D { c := c, h := h, w := w } ch.val i col.val < shapeProd cand.shape := by
+                              rw [hCandSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                            simp only [wave4Slice4D, List.getElem_map, List.getElem_range, hLtC, ↓reduceDIte]; rfl
+                          · have hLtC : flatIdx4D { c := c, h := h, w := w } ch.val r.val i < shapeProd cand.shape := by
+                              rw [hCandSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                            simp only [wave4Slice4D, List.getElem_map, List.getElem_range, hLtC, ↓reduceDIte]; rfl
+                        have hXElem : sl.getD i 0x0000 =
+                            x.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+                              by rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩ := by
+                          rw [w4_list_getD_eq_getElem _ _ _ hiSl]
+                          rcases hAx with rfl | rfl | rfl
+                          · have hLtX : flatIdx4D { c := c, h := h, w := w } i r.val col.val < shapeProd x.shape := by
+                              rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                            simp only [sl, wave4Slice4D, List.getElem_map, List.getElem_range, hLtX, ↓reduceDIte]; rfl
+                          · have hLtX : flatIdx4D { c := c, h := h, w := w } ch.val i col.val < shapeProd x.shape := by
+                              rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                            simp only [sl, wave4Slice4D, List.getElem_map, List.getElem_range, hLtX, ↓reduceDIte]; rfl
+                          · have hLtX : flatIdx4D { c := c, h := h, w := w } ch.val r.val i < shapeProd x.shape := by
+                              rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                            simp only [sl, wave4Slice4D, List.getElem_map, List.getElem_range, hLtX, ↓reduceDIte]; rfl
+                        rw [hCandElem]
+                        simp only [List.getElem_map, List.getElem_range, hslLen, hXElem]
+                        have hSelfBcast :
+                            flatIdx4D { c := c, h := h, w := w }
+                              (if c == 1 then 0 else ci.val) (if h == 1 then 0 else ri.val) (if w == 1 then 0 else wi.val) =
+                            flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val := by
+                          have h1 : (if c == 1 then 0 else ci.val) = ci.val := by
+                            by_cases h1 : c = 1
+                            · have := ci.isLt; simp [h1]; omega
+                            · simp [h1]
+                          have h2 : (if h == 1 then 0 else ri.val) = ri.val := by
+                            by_cases h2 : h = 1
+                            · have := ri.isLt; simp [h2]; omega
+                            · simp [h2]
+                          have h3 : (if w == 1 then 0 else wi.val) = wi.val := by
+                            by_cases h3 : w = 1
+                            · have := wi.isLt; simp [h3]; omega
+                            · simp [h3]
+                          rw [h1, h2, h3]
+                        obtain ⟨hSlt, hPlt, hClt, hCeq⟩ := hCandAt ci ri wi
+                        have hClt0 : flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val < shapeProd cand.shape := by
+                          rw [hCandSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                        have hCeq' : cand.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hClt0⟩ =
+                            peF16Binary .add
+                              (sel.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+                                by rw [hSelSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩)
+                              (pen.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+                                by rw [hPenSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩) := by
+                          rw [show (⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hClt0⟩ : Fin (shapeProd cand.shape)) =
+                              ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hClt⟩ from Fin.ext rfl]
+                          rw [hCeq]
+                          congr 1 <;> (congr 1; exact Fin.ext hSelfBcast)
+                        rw [hCeq', hPenAt ci ri wi]
+                        obtain ⟨hMlt, hIlt, hSlt', hSeq⟩ := hSelAt ci ri wi
+                        have hSlt0 : flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val < shapeProd sel.shape := by
+                          rw [hSelSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                        have hSeq' : sel.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hSlt0⟩ =
+                            peF16Binary .mul
+                              (mask.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+                                by rw [hMaskSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩)
+                              ((evalWave4ArgIndexRamp 4 workAxis axisDim).data ⟨flatIdx4D { c := ic, h := ih, w := iw }
+                                (if ic == 1 then 0 else ci.val) (if ih == 1 then 0 else ri.val) (if iw == 1 then 0 else wi.val), hIlt⟩) := by
+                          rw [show (⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hSlt0⟩ : Fin (shapeProd sel.shape)) =
+                              ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hSlt'⟩ from Fin.ext rfl]
+                          rw [hSeq]
+                          congr 1; congr 1; exact Fin.ext hSelfBcast
+                        rw [hSeq', hMaskAt ci ri wi, hNeqAt ci ri wi, hSgnAt ci ri wi]
+                        have hIdxValEq : (evalWave4ArgIndexRamp 4 workAxis axisDim).data
+                            ⟨flatIdx4D { c := ic, h := ih, w := iw }
+                              (if ic == 1 then 0 else ci.val) (if ih == 1 then 0 else ri.val) (if iw == 1 then 0 else wi.val), hIlt⟩ =
+                            natToF16Exact i := by
+                          have hFlatI : flatIdx4D { c := ic, h := ih, w := iw }
+                              (if ic == 1 then 0 else ci.val) (if ih == 1 then 0 else ri.val) (if iw == 1 then 0 else wi.val) = i := by
+                            rcases hAx with rfl | rfl | rfl <;>
+                            · simp only [ic, ih, iw, flatIdx4D, ci, ri, wi]
+                              by_cases h1 : axisDim = 1
+                              · have hi0 : i = 0 := by omega
+                                simp [h1, hi0]
+                              · simp [h1]
+                          dsimp only [evalWave4ArgIndexRamp]
+                          rw [hFlatI]
+                          simp [Array.getD, hiAx]
+                        rw [hIdxValEq]
+                        obtain ⟨hXlt', hElt', hDlt', hDeq⟩ := hDiffAt ci ri wi
+                        have hExtAtEq : ext.data ⟨flatIdx4D { c := oc, h := oh, w := ow }
+                            (if oc == 1 then 0 else ci.val) (if oh == 1 then 0 else ri.val) (if ow == 1 then 0 else wi.val), hElt'⟩ =
+                            extVal := by
+                          obtain ⟨hElt0, hEeq0⟩ := hExtAt ch r col
+                          have hFlatE : flatIdx4D { c := oc, h := oh, w := ow }
+                              (if oc == 1 then 0 else ci.val) (if oh == 1 then 0 else ri.val) (if ow == 1 then 0 else wi.val) =
+                              flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val := by
+                            have hcE : (if oc == 1 then 0 else ci.val) = ch.val := by
+                              rcases hAx with rfl | rfl | rfl
+                              · have hlt := ch.isLt; simp only [oc, beq_self_eq_true, ↓reduceIte] at hlt ⊢; omega
+                              · by_cases h1 : c = 1
+                                · have hlt := ch.isLt; simp only [oc, show (2 == 1) = false from rfl, Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true] at hlt ⊢; omega
+                                · simp [oc, ci, h1]
+                              · by_cases h1 : c = 1
+                                · have hlt := ch.isLt; simp only [oc, show (3 == 1) = false from rfl, Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true] at hlt ⊢; omega
+                                · simp [oc, ci, h1]
+                            have hrE : (if oh == 1 then 0 else ri.val) = r.val := by
+                              rcases hAx with rfl | rfl | rfl
+                              · by_cases h1 : h = 1
+                                · have hlt := r.isLt; simp only [oh, show (1 == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true] at hlt ⊢; omega
+                                · simp [oh, ri, h1]
+                              · have hlt := r.isLt; simp only [oh, beq_self_eq_true, ↓reduceIte] at hlt ⊢; omega
+                              · by_cases h1 : h = 1
+                                · have hlt := r.isLt; simp only [oh, show (3 == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true] at hlt ⊢; omega
+                                · simp [oh, ri, h1]
+                            have hwE : (if ow == 1 then 0 else wi.val) = col.val := by
+                              rcases hAx with rfl | rfl | rfl
+                              · by_cases h1 : w = 1
+                                · have hlt := col.isLt; simp only [ow, show (1 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true] at hlt ⊢; omega
+                                · simp [ow, wi, h1]
+                              · by_cases h1 : w = 1
+                                · have hlt := col.isLt; simp only [ow, show (2 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true] at hlt ⊢; omega
+                                · simp [ow, wi, h1]
+                              · have hlt := col.isLt; simp only [ow, beq_self_eq_true, ↓reduceIte] at hlt ⊢; omega
+                            rw [hcE, hrE, hwE]
+                          have hFinEq : (⟨flatIdx4D { c := oc, h := oh, w := ow }
+                              (if oc == 1 then 0 else ci.val) (if oh == 1 then 0 else ri.val) (if ow == 1 then 0 else wi.val), hElt'⟩ :
+                              Fin (shapeProd ext.shape)) =
+                              ⟨flatIdx4D { c := oc, h := oh, w := ow } ch.val r.val col.val, hElt0⟩ :=
+                            Fin.ext hFlatE
+                          rw [hFinEq, hEeq0]
+                        have hDlt0 : flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val < shapeProd diff.shape := by
+                          rw [hDiffSh]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi
+                        have hDeq' : diff.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hDlt0⟩ =
+                            peF16Binary .sub
+                              (x.data ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val,
+                                by rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ci ri wi⟩)
+                              extVal := by
+                          rw [show (⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hDlt0⟩ : Fin (shapeProd diff.shape)) =
+                              ⟨flatIdx4D { c := c, h := h, w := w } ci.val ri.val wi.val, hDlt'⟩ from Fin.ext rfl]
+                          rw [hDeq, hExtAtEq]
+                          congr 1; congr 1; exact Fin.ext hSelfBcast
+                        rw [hDeq']
+                        rfl
+                    rw [hyEq, hCandSlEq]
+                    by_cases hNeCond : (workAxis == 1 && w > 1) = true
+                    · simp only [hNeCond, ↓reduceIte, extVal] at hNeEq ⊢
+                      exact hNeEq
+                    · simp only [hNeCond, Bool.false_eq_true, ↓reduceIte, extVal] at hPeEq ⊢
+                      exact hPeEq
+
+/-- Frozen Spec 14: End-to-end 4D tensor-to-slice mathematical bridge for `ArgMax` and `ArgMin`
+    across ALL 4D axes (`0, 1, 2, 3`), connecting `evalWave4ArgExtremumFp16` (size-1 exact-zero,
+    direct PE/NE paths, and 11/12-step C↔H transpose-wrapped H-axis paths) to per-slice
+    `IsMathArgExtremumIdx` + `natToF16Exact bestIdx`. -/
+theorem wave4_argMaxMin_tensor_bridge : Vane.Spec.S_wave4_argMaxMin_tensor_bridge := by
+  intro opType attrs allowViewOps c h w x y inTy hc hh hw hx hFin hEval
+  unfold evalWave4ArgExtremumFp16 at hEval
+  simp only [inTy, show (DType.fp16 != DType.fp16) = false from rfl, hx, bne_self_eq_false,
+    Bool.or_self, Bool.false_eq_true, ↓reduceIte, bind, Option.bind] at hEval
+  cases hVa : (validateArgExtremumAttrs? opType attrs) with
+  | error e => rw [hVa] at hEval; cases hEval
+  | ok optVa =>
+    cases optVa with
+    | none => rw [hVa] at hEval; cases hEval
+    | some va =>
+      rw [hVa] at hEval
+      dsimp only [Except.toOption, Option.join] at hEval
+      have hSz4 : (#[1, c, h, w] : Array Nat).size = 4 := rfl
+      rw [hSz4] at hEval
+      let axInt : Int := if va.axisRaw < 0 then va.axisRaw + 4 else va.axisRaw
+      have hAxCond : ¬(axInt < 0 || axInt >= 4) = true := by
+        intro hBad
+        change (if (axInt < 0 || axInt >= 4) = true then none else _) = some y at hEval
+        simp only [hBad, ↓reduceIte] at hEval; cases hEval
+      have hAxGe0 : 0 ≤ axInt := Int.not_lt.mp fun hlt => hAxCond (by simp [hlt])
+      have hAxLt4 : axInt < 4 := Int.lt_of_not_ge fun hge => hAxCond (by simp [hge])
+      have hAxBadFalse : (axInt < 0 || axInt >= 4) = false := by
+        cases hb : (axInt < 0 || axInt >= 4) with | false => rfl | true => exact absurd hb hAxCond
+      change (if (axInt < 0 || axInt >= 4) = true then none else _) = some y at hEval
+      simp only [hAxBadFalse, Bool.false_eq_true, ↓reduceIte] at hEval
+      let axis := axInt.toNat
+      have hAxisLt4 : axis < 4 := by omega
+      let axisDim := (#[1, c, h, w] : Array Nat).getD axis 0
+      have hDimOk : (axisDim == 0 || axisDim > 2048) = false := by
+        cases hb : (axisDim == 0 || axisDim > 2048) with
+        | false => rfl
+        | true =>
+          change (if (axisDim == 0 || axisDim > 2048) = true then none else _) = some y at hEval
+          simp only [hb, ↓reduceIte] at hEval; cases hEval
+      have hDimLe : axisDim ≤ 2048 := by
+        have hNotGt : ¬(axisDim > 2048) := fun hgt => by
+          have : (axisDim == 0 || axisDim > 2048) = true := by simp [hgt]
+          rw [hDimOk] at this; cases this
+        omega
+      change (if (axisDim == 0 || axisDim > 2048) = true then none else _) = some y at hEval
+      simp only [hDimOk, Bool.false_eq_true, ↓reduceIte] at hEval
+      refine ⟨va, rfl, hAxGe0, hAxLt4, ?_⟩
+      by_cases hDim1 : axisDim = 1
+      · change (if (axisDim == 1) = true then _ else _) = some y at hEval
+        simp only [hDim1, beq_self_eq_true, ↓reduceIte] at hEval
+        obtain ⟨hySh, hyAt⟩ := w4_evalFp16Unary_4D hc hh hw hx hEval
+        have hAxisDimEq : (if axis == 1 then 1 else c) = c ∧
+            (if axis == 2 then 1 else h) = h ∧
+            (if axis == 3 then 1 else w) = w := by
+          have : axis = 0 ∨ axis = 1 ∨ axis = 2 ∨ axis = 3 := by omega
+          rcases this with h0 | h1 | h2 | h3
+          · simp [h0]
+          · simp [h1]; simpa [axisDim, h1] using hDim1.symm
+          · simp [h2]; simpa [axisDim, h2] using hDim1.symm
+          · simp [h3]; simpa [axisDim, h3] using hDim1.symm
+        rw [hAxisDimEq.1, hAxisDimEq.2.1, hAxisDimEq.2.2]
+        refine ⟨hySh, fun ch r col => ?_⟩
+        have hylt : flatIdx4D { c := c, h := h, w := w } ch.val r.val col.val < shapeProd y.shape := by
+          rw [hySh]; exact flatIdx4D_lt { c := c, h := h, w := w } ch r col
+        have hSlLen1 : (wave4Slice4D c h w axis ch.val r.val col.val x).length = 1 := by
+          have : axis = 0 ∨ axis = 1 ∨ axis = 2 ∨ axis = 3 := by omega
+          rcases this with h0 | h1 | h2 | h3
+          · simp [wave4Slice4D, h0]
+          · simp [wave4Slice4D, h1]; simpa [axisDim, h1] using hDim1
+          · simp [wave4Slice4D, h2]; simpa [axisDim, h2] using hDim1
+          · simp [wave4Slice4D, h3]; simpa [axisDim, h3] using hDim1
+        have hSlLen1' : (wave4Slice4D c h w (if va.axisRaw < 0 then va.axisRaw + 4 else va.axisRaw).toNat ch.val r.val col.val x).length = 1 :=
+          hSlLen1
+        refine ⟨hylt, 0, ?_, ?_⟩
+        · refine ⟨by omega, fun j hj => ?_, fun _ j _ hlt => by omega, fun _ j hj hgt => by omega⟩
+          have hj0 : j = 0 := by omega
+          subst hj0
+          rw [w4_f16FiniteCmp_eq_compare_val24, w4_cmp_int_eq rfl]
+          cases (va.kind == .argMax) <;> simp
+        · rw [hyAt ch r col]
+          exact wave4_size1_zero_math _ (hFin _)
+      · have hDimNe1 : (axisDim == 1) = false := by simp [hDim1]
+        change (if (axisDim == 1) = true then _ else _) = some y at hEval
+        simp only [hDimNe1, Bool.false_eq_true, ↓reduceIte] at hEval
+        have hAx123 : axis = 1 ∨ axis = 2 ∨ axis = 3 := by
+          have : axis = 0 ∨ axis = 1 ∨ axis = 2 ∨ axis = 3 := by omega
+          rcases this with h0 | h123
+          · exfalso; apply hDim1; dsimp only [axisDim]; rw [h0]; rfl
+          · exact h123
+        have hNeedEq : (4 == 4 && axis == 2 && (#[1, c, h, w] : Array Nat).getD 3 0 > 1) = (axis == 2 && w > 1) := rfl
+        change (let needSwapCH := (4 == 4 && axis == 2 && (#[1, c, h, w] : Array Nat).getD 3 0 > 1);
+          if needSwapCH && !allowViewOps then none else if !needSwapCH then _ else _) = some y at hEval
+        dsimp only at hEval
+        rw [hNeedEq] at hEval
+        by_cases hSwap : (axis == 2 && w > 1) = true
+        · have hAx2 : axis = 2 := by
+            have := (Bool.and_eq_true _ _).mp hSwap
+            exact of_decide_eq_true this.1
+          have hwGt1 : w > 1 := by
+            have := (Bool.and_eq_true _ _).mp hSwap
+            exact of_decide_eq_true this.2
+          simp only [hSwap, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hEval
+          cases hView : allowViewOps with
+          | false => rw [hView] at hEval; simp at hEval
+          | true =>
+            rw [hView] at hEval
+            simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte] at hEval
+            cases hTr : evalTranspose #[0, 2, 1, 3] x with
+            | none => rw [hTr] at hEval; cases hEval
+            | some xTr =>
+              rw [hTr] at hEval; dsimp only at hEval
+              obtain ⟨hxTrSh, hxTrAt⟩ := w4_evalTranspose_0213 hc hh hw hx hTr
+              have hxTrFin : ∀ i : Fin (shapeProd xTr.shape), f16IsFinite (xTr.data i) = true := by
+                intro i
+                have hSzEq : shapeProd xTr.shape = h * (c * w) := by
+                  rw [hxTrSh, shapeProd_dimsToShape4D { c := h, h := c, w := w }]
+                have hiLt : i.val < h * (c * w) := hSzEq ▸ i.isLt
+                have hCwPos : 0 < c * w := Nat.mul_pos hc hw
+                let ri : Fin h := ⟨i.val / (c * w), Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+                let rem := i.val % (c * w)
+                have hRemLt : rem < c * w := Nat.mod_lt _ hCwPos
+                let ci : Fin c := ⟨rem / w, Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+                let wi : Fin w := ⟨rem % w, Nat.mod_lt _ hw⟩
+                have hIdxEq : flatIdx4D { c := h, h := c, w := w } ri.val ci.val wi.val = i.val := by
+                  simp only [flatIdx4D, ri, ci, wi, rem]
+                  have h1 := Nat.div_add_mod (i.val % (c * w)) w
+                  have h2 := Nat.div_add_mod i.val (c * w)
+                  rw [Nat.mul_comm (i.val / (c * w)), Nat.mul_comm ((i.val % (c * w)) / w)]
+                  omega
+                have hFinEq : i = ⟨flatIdx4D { c := h, h := c, w := w } ri.val ci.val wi.val,
+                    by rw [hxTrSh]; exact flatIdx4D_lt { c := h, h := c, w := w } ri ci wi⟩ :=
+                  Fin.ext hIdxEq.symm
+                rw [hFinEq, hxTrAt ri ci wi]
+                exact hFin _
+              change (Option.bind (evalWave4ArgExtremumBodyFp16 va.kind va.selectLast 1 axisDim xTr
+                  { shape := #[1, h, c, w], dtype := .fp16 })
+                  (fun resTr => if c > 1 then evalTranspose #[0, 2, 1, 3] resTr else some resTr)) = some y at hEval
+              cases hRes : evalWave4ArgExtremumBodyFp16 va.kind va.selectLast 1 axisDim xTr
+                  { shape := #[1, h, c, w], dtype := .fp16 } with
+              | none => rw [hRes] at hEval; cases hEval
+              | some resTr =>
+                rw [hRes] at hEval; dsimp only [Option.bind] at hEval
+                have hDimH : axisDim = (#[1, h, c, w] : Array Nat).getD 1 0 := by
+                  simp [axisDim, hAx2]
+                obtain ⟨hResSh, hResAt⟩ :=
+                  w4_argExtremumBody_4D_bridge va.kind va.selectLast hh hc hw (Or.inl rfl)
+                    hDimH hDimLe hxTrSh hxTrFin hRes
+                have hSliceEq : ∀ (ch : Fin c) (r : Fin 1) (col : Fin w),
+                    wave4Slice4D h c w 1 0 ch.val col.val xTr =
+                    wave4Slice4D c h w 2 ch.val r.val col.val x := by
+                  intro ch r col
+                  apply List.ext_getElem
+                  · simp [wave4Slice4D]
+                  · intro i hi1 hi2
+                    have hiH : i < h := by simp [wave4Slice4D] at hi1; exact hi1
+                    simp only [wave4Slice4D, List.getElem_map, List.getElem_range]
+                    have hLt1 : flatIdx4D { c := h, h := c, w := w } i ch.val col.val < shapeProd xTr.shape := by
+                      rw [hxTrSh]; exact flatIdx4D_lt { c := h, h := c, w := w } ⟨i, hiH⟩ ch col
+                    have hLt2 : flatIdx4D { c := c, h := h, w := w } ch.val i col.val < shapeProd x.shape := by
+                      rw [hx]; exact flatIdx4D_lt { c := c, h := h, w := w } ch ⟨i, hiH⟩ col
+                    simp only [hLt1, hLt2, ↓reduceDIte]
+                    exact hxTrAt ⟨i, hiH⟩ ch col
+                have hAxDim2 : (if axis == 1 then 1 else c) = c ∧
+                    (if axis == 2 then 1 else h) = 1 ∧
+                    (if axis == 3 then 1 else w) = w := by
+                  simp [hAx2]
+                rw [hAxDim2.1, hAxDim2.2.1, hAxDim2.2.2]
+                by_cases hcGt1 : c > 1
+                · simp only [hcGt1, ↓reduceIte] at hEval
+                  obtain ⟨hySh, hyAt⟩ := w4_evalTranspose_0213 Nat.zero_lt_one hc hw hResSh hEval
+                  refine ⟨hySh, fun ch r col => ?_⟩
+                  have hr0 : r.val = 0 := by omega
+                  have hylt : flatIdx4D { c := c, h := 1, w := w } ch.val r.val col.val < shapeProd y.shape := by
+                    rw [hySh]; exact flatIdx4D_lt { c := c, h := 1, w := w } ch r col
+                  obtain ⟨hResLt, bestIdx, hBest, hResEq⟩ := hResAt ⟨0, Nat.zero_lt_one⟩ ch col
+                  rw [hSliceEq ch r col] at hBest
+                  have hBest' : IsMathArgExtremumIdx (va.kind == .argMax) va.selectLast
+                      (wave4Slice4D c h w (if va.axisRaw < 0 then va.axisRaw + 4 else va.axisRaw).toNat ch.val r.val col.val x)
+                      bestIdx := by
+                    rw [show (if va.axisRaw < 0 then va.axisRaw + 4 else va.axisRaw).toNat = 2 from hAx2]
+                    exact hBest
+                  refine ⟨hylt, bestIdx, hBest', ?_⟩
+                  have hFinEq : (⟨flatIdx4D { c := c, h := 1, w := w } ch.val r.val col.val, hylt⟩ : Fin (shapeProd y.shape)) =
+                      ⟨flatIdx4D { c := c, h := 1, w := w } ch.val 0 col.val,
+                        by rw [hySh]; exact flatIdx4D_lt { c := c, h := 1, w := w } ch ⟨0, Nat.zero_lt_one⟩ col⟩ :=
+                    Fin.ext (by simp)
+                  rw [hFinEq, hyAt ch ⟨0, Nat.zero_lt_one⟩ col]
+                  exact hResEq
+                · have hc1 : c = 1 := by omega
+                  simp only [hcGt1, ↓reduceIte] at hEval
+                  cases hEval
+                  refine ⟨by simpa [hc1] using hResSh, fun ch r col => ?_⟩
+                  have hch0 : ch.val = 0 := by omega
+                  have hylt : flatIdx4D { c := c, h := 1, w := w } ch.val r.val col.val < shapeProd y.shape := by
+                    have hResSh' : y.shape = [1, 1, 1, w] := by simpa [hc1] using hResSh
+                    rw [hResSh']
+                    have hIdx : flatIdx4D { c := c, h := 1, w := w } ch.val r.val col.val = col.val := by
+                      simp [flatIdx4D, hch0]
+                    rw [hIdx]; simp [shapeProd]
+                  obtain ⟨hResLt, bestIdx, hBest, hResEq⟩ := hResAt ⟨0, Nat.zero_lt_one⟩ ch col
+                  rw [hSliceEq ch r col] at hBest
+                  have hBest' : IsMathArgExtremumIdx (va.kind == .argMax) va.selectLast
+                      (wave4Slice4D c h w (if va.axisRaw < 0 then va.axisRaw + 4 else va.axisRaw).toNat ch.val r.val col.val x)
+                      bestIdx := by
+                    rw [show (if va.axisRaw < 0 then va.axisRaw + 4 else va.axisRaw).toNat = 2 from hAx2]
+                    exact hBest
+                  refine ⟨hylt, bestIdx, hBest', ?_⟩
+                  have hFinEq : (⟨flatIdx4D { c := c, h := 1, w := w } ch.val r.val col.val, hylt⟩ : Fin (shapeProd y.shape)) =
+                      ⟨flatIdx4D { c := 1, h := c, w := w } 0 ch.val col.val, hResLt⟩ :=
+                    Fin.ext (by simp [flatIdx4D, hch0])
+                  rw [hFinEq]
+                  exact hResEq
+        · have hSwapFalse : (axis == 2 && w > 1) = false := by
+            cases hb : (axis == 2 && w > 1) with | false => rfl | true => exact absurd hb hSwap
+          simp only [hSwapFalse, Bool.false_and, Bool.false_eq_true, Bool.not_false, ↓reduceIte] at hEval
+          exact w4_argExtremumBody_4D_bridge va.kind va.selectLast hc hh hw hAx123 rfl hDimLe hx hFin hEval
+
+-- ============================================================================
+-- 8. Frozen Specs 15 & 16: Independent Softmax & LogSoftmax Finite-FP16 Math
+-- ============================================================================
+
+private def W4NonNeg (v : F16Exact) : Prop :=
+  v.mag = 0 ∨ v.neg = false
+
+private def W4GeOne (v : F16Exact) : Prop :=
+  v.neg = false ∧ 0 < v.mag ∧ (0 : Int) ≤ v.exp + (Nat.log2 v.mag : Int)
+
+private def W4LeOne (v : F16Exact) : Prop :=
+  v.mag = 0 ∨ (v.neg = false ∧
+    (v.exp + (Nat.log2 v.mag : Int) < 0 ∨
+     (v.exp + (Nat.log2 v.mag : Int) = 0 ∧ v.mag = 2 ^ Nat.log2 v.mag)))
+
+private theorem w4_toUInt16_toNat (n : Nat) : n.toUInt16.toNat = n % 65536 := by
+  simp [Nat.toUInt16]
+
+private theorem w4_u16_and_8000_eq_zero_of_lt {n : Nat} (hn : n < 32768) :
+    (n.toUInt16 &&& 0x8000) == 0 := by
+  have hBne := w4_u16_and_8000_bne_iff n.toUInt16
+  rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)] at hBne
+  have hFalse : (n.toUInt16 &&& 0x8000 != 0) = false := by
+    rw [hBne]; simp; omega
+  simpa [bne] using hFalse
+
+private theorem w4_scaleRna_pos {m : Nat} {s : Int} (hm : 0 < m)
+    (hBnd : 0 ≤ (Nat.log2 m : Int) + s) :
+    2 ^ ((Nat.log2 m : Int) + s).toNat ≤ scaleRna m s := by
+  have hLogLo : 2 ^ Nat.log2 m ≤ m := Nat.log2_self_le (by omega)
+  unfold scaleRna
+  by_cases hs : 0 ≤ s
+  · simp only [hs, ↓reduceIte]
+    have hExp : Nat.log2 m + s.toNat = ((Nat.log2 m : Int) + s).toNat := by omega
+    rw [← hExp, Nat.pow_add]
+    exact Nat.mul_le_mul_right (2 ^ s.toNat) hLogLo
+  · simp only [hs, ↓reduceIte]
+    have hSplit : Nat.log2 m = ((Nat.log2 m : Int) + s).toNat + (-s).toNat := by omega
+    rw [hSplit, Nat.pow_add] at hLogLo
+    have hPowPos : 0 < 2 ^ (-s).toNat := Nat.two_pow_pos _
+    exact (Nat.le_div_iff_mul_le hPowPos).mpr (by omega)
+
+private theorem w4_scaleRna_le_2048 {m : Nat} (_hm : 0 < m) :
+    scaleRna m (10 - (Nat.log2 m : Int)) ≤ 2048 := by
+  have hLogHi : m < 2 ^ (Nat.log2 m + 1) := Nat.lt_log2_self
+  unfold scaleRna
+  by_cases hs : (0 : Int) ≤ 10 - (Nat.log2 m : Int)
+  · simp only [hs, ↓reduceIte]
+    have hExp : (Nat.log2 m + 1) + (10 - (Nat.log2 m : Int)).toNat = 11 := by omega
+    have h1 : m * 2 ^ (10 - (Nat.log2 m : Int)).toNat <
+        2 ^ (Nat.log2 m + 1) * 2 ^ (10 - (Nat.log2 m : Int)).toNat :=
+      Nat.mul_lt_mul_of_pos_right hLogHi (Nat.two_pow_pos _)
+    rw [← Nat.pow_add, hExp] at h1
+    omega
+  · simp only [hs, ↓reduceIte]
+    let k := (-(10 - (Nat.log2 m : Int))).toNat
+    have hPowPos : 0 < 2 ^ k := Nat.two_pow_pos k
+    have hExp : Nat.log2 m + 1 = 11 + k := by omega
+    rw [hExp, Nat.pow_add] at hLogHi
+    have hHalf : 2 ^ k / 2 < 2 ^ k := by omega
+    have hSum : m + 2 ^ k / 2 < (2048 + 1) * 2 ^ k := by
+      have : 2 ^ 11 = 2048 := rfl
+      omega
+    have hDiv : (m + 2 ^ k / 2) / 2 ^ k < 2049 :=
+      Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+    exact Nat.le_of_lt_succ hDiv
+
+private theorem w4_scaleRna_pow2_eq (l : Nat) :
+    scaleRna (2 ^ l) (10 - (l : Int)) = 1024 := by
+  unfold scaleRna
+  by_cases hs : (0 : Int) ≤ 10 - (l : Int)
+  · simp only [hs, ↓reduceIte, ← Nat.pow_add]
+    have h10 : l + (10 - (l : Int)).toNat = 10 := by omega
+    rw [h10]
+  · simp only [hs, ↓reduceIte]
+    let k := (-(10 - (l : Int))).toNat
+    have hSplit : l = 10 + k := by omega
+    have hPowPos : 0 < 2 ^ k := Nat.two_pow_pos k
+    have hHalf : 2 ^ k / 2 < 2 ^ k := by omega
+    change (2 ^ l + 2 ^ k / 2) / 2 ^ k = 1024
+    rw [hSplit, Nat.pow_add, Nat.mul_comm (2 ^ 10) (2 ^ k), Nat.mul_add_div hPowPos,
+      Nat.div_eq_of_lt hHalf, Nat.add_zero]
+
+private theorem w4_scaleRna_ge_1024 {m : Nat} (hm : 0 < m) :
+    1024 ≤ scaleRna m (10 - (Nat.log2 m : Int)) := by
+  have h := w4_scaleRna_pos hm (s := 10 - (Nat.log2 m : Int)) (by omega)
+  have h10 : ((Nat.log2 m : Int) + (10 - (Nat.log2 m : Int))).toNat = 10 := by omega
+  rw [h10] at h; exact h
+
+private theorem w4_scaleRna_subnorm_le_1024 {n : Nat} {s : Int} (hn : n ≤ 2047) (hs : s < 0) :
+    scaleRna n s ≤ 1024 := by
+  unfold scaleRna
+  have hNotGe : ¬(0 ≤ s) := by omega
+  simp only [hNotGe, ↓reduceIte]
+  let k := (-s).toNat
+  have hk1 : 1 ≤ k := by omega
+  have hPowGe2 : 2 ≤ 2 ^ k := by
+    have : 2 ^ 1 ≤ 2 ^ k := Nat.pow_le_pow_right (by omega) hk1; omega
+  change (n + 2 ^ k / 2) / 2 ^ k ≤ 1024
+  exact Nat.div_le_of_le_mul (by omega)
+
+private theorem w4_round16_nonNeg {v : F16Exact} (hv : W4NonNeg v) :
+    f16IsNonNegOrPosInf (F16Exact.round16 v) = true := by
+  unfold F16Exact.round16
+  by_cases hm0 : v.mag = 0
+  · simp [hm0, f16IsNonNegOrPosInf]
+  · have hNeg : v.neg = false := by rcases hv with h | h; exact absurd h hm0; exact h
+    have hmPos : 0 < v.mag := by omega
+    have hGe := w4_scaleRna_ge_1024 hmPos
+    have hLe := w4_scaleRna_le_2048 hmPos
+    simp only [beq_iff_eq, hm0, ↓reduceIte, hNeg, Bool.false_eq_true, Nat.zero_add]
+    generalize hN1 : scaleRna v.mag (10 - (Nat.log2 v.mag : Int)) = n1 at hGe hLe ⊢
+    generalize hE0 : (Nat.log2 v.mag : Int) + v.exp = e0
+    by_cases hn : n1 = 2048
+    · simp only [hn, ↓reduceIte]
+      by_cases he16 : e0 + 1 ≥ 16
+      · simp only [he16, ↓reduceIte]; decide
+      · simp only [he16, ↓reduceIte]
+        by_cases he14 : e0 + 1 ≥ -14
+        · simp only [he14, ↓reduceIte]
+          have hValLt : (e0 + 1 + 15).toNat * 1024 + (1024 - 1024) ≤ 0x7c00 := by omega
+          unfold f16IsNonNegOrPosInf
+          have hToNat : ((e0 + 1 + 15).toNat * 1024 + (1024 - 1024)).toUInt16.toNat =
+              (e0 + 1 + 15).toNat * 1024 + (1024 - 1024) := by
+            rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+          have hSign := w4_u16_and_8000_eq_zero_of_lt (n := (e0 + 1 + 15).toNat * 1024 + (1024 - 1024)) (by omega)
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨hSign, by rw [hToNat]; exact hValLt⟩
+        · simp only [he14, ↓reduceIte]
+          have hn2Le := w4_scaleRna_subnorm_le_1024 (n := 1024) (s := e0 + 1 + 14) (by omega) (by omega)
+          by_cases hn2 : scaleRna 1024 (e0 + 1 + 14) = 0
+          · simp only [hn2, ↓reduceIte]; decide
+          · simp only [hn2, ↓reduceIte]
+            unfold f16IsNonNegOrPosInf
+            have hToNat : (scaleRna 1024 (e0 + 1 + 14)).toUInt16.toNat = scaleRna 1024 (e0 + 1 + 14) := by
+              rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+            have hSign := w4_u16_and_8000_eq_zero_of_lt (n := scaleRna 1024 (e0 + 1 + 14)) (by omega)
+            simp only [Bool.and_eq_true, decide_eq_true_eq]
+            exact ⟨hSign, by rw [hToNat]; omega⟩
+    · simp only [hn, ↓reduceIte]
+      by_cases he16 : e0 ≥ 16
+      · simp only [he16, ↓reduceIte]; decide
+      · simp only [he16, ↓reduceIte]
+        by_cases he14 : e0 ≥ -14
+        · simp only [he14, ↓reduceIte]
+          have hValLt : (e0 + 15).toNat * 1024 + (n1 - 1024) ≤ 0x7bff := by omega
+          unfold f16IsNonNegOrPosInf
+          have hToNat : ((e0 + 15).toNat * 1024 + (n1 - 1024)).toUInt16.toNat =
+              (e0 + 15).toNat * 1024 + (n1 - 1024) := by
+            rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+          have hSign := w4_u16_and_8000_eq_zero_of_lt (n := (e0 + 15).toNat * 1024 + (n1 - 1024)) (by omega)
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨hSign, by rw [hToNat]; omega⟩
+        · simp only [he14, ↓reduceIte]
+          have hn2Le := w4_scaleRna_subnorm_le_1024 (n := n1) (s := e0 + 14) (by omega) (by omega)
+          by_cases hn2 : scaleRna n1 (e0 + 14) = 0
+          · simp only [hn2, ↓reduceIte]; decide
+          · simp only [hn2, ↓reduceIte]
+            unfold f16IsNonNegOrPosInf
+            have hToNat : (scaleRna n1 (e0 + 14)).toUInt16.toNat = scaleRna n1 (e0 + 14) := by
+              rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+            have hSign := w4_u16_and_8000_eq_zero_of_lt (n := scaleRna n1 (e0 + 14)) (by omega)
+            simp only [Bool.and_eq_true, decide_eq_true_eq]
+            exact ⟨hSign, by rw [hToNat]; omega⟩
+
+private theorem w4_round16_nonPos {v : F16Exact} (hv : v.mag = 0 ∨ v.neg = true) :
+    f16IsNonPosOrNegInf (F16Exact.round16 v) = true := by
+  by_cases hm0 : v.mag = 0
+  · simp [F16Exact.round16, hm0, f16IsNonPosOrNegInf, f16PosZero]
+  · have hNeg : v.neg = true := by rcases hv with h | h; exact absurd h hm0; exact h
+    have hPos := w4_round16_nonNeg (v := { v with neg := false }) (Or.inr rfl)
+    unfold f16IsNonNegOrPosInf at hPos
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hPos
+    have hRoundRel : F16Exact.round16 v = 0x0000 ∨
+        (F16Exact.round16 v).toNat = 0x8000 + (F16Exact.round16 { v with neg := false }).toNat := by
+      have hmPos : 0 < v.mag := by omega
+      have hGe := w4_scaleRna_ge_1024 hmPos
+      have hLe := w4_scaleRna_le_2048 hmPos
+      unfold F16Exact.round16
+      simp only [beq_iff_eq, hm0, ↓reduceIte, hNeg, Bool.false_eq_true, Nat.zero_add]
+      generalize hN1 : scaleRna v.mag (10 - (Nat.log2 v.mag : Int)) = n1 at hGe hLe ⊢
+      generalize hE0 : (Nat.log2 v.mag : Int) + v.exp = e0
+      by_cases hn : n1 = 2048
+      · simp only [hn, ↓reduceIte]
+        by_cases he16 : e0 + 1 ≥ 16
+        · simp only [he16, ↓reduceIte]; right; decide
+        · simp only [he16, ↓reduceIte]
+          by_cases he14 : e0 + 1 ≥ -14
+          · simp only [he14, ↓reduceIte]; right
+            rw [w4_toUInt16_toNat, w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+          · simp only [he14, ↓reduceIte]
+            have hn2Le := w4_scaleRna_subnorm_le_1024 (n := 1024) (s := e0 + 1 + 14) (by omega) (by omega)
+            by_cases hn2 : scaleRna 1024 (e0 + 1 + 14) = 0
+            · simp only [hn2, ↓reduceIte, true_or]
+            · simp only [hn2, ↓reduceIte]; right
+              rw [w4_toUInt16_toNat, w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+      · simp only [hn, ↓reduceIte]
+        by_cases he16 : e0 ≥ 16
+        · simp only [he16, ↓reduceIte]; right; decide
+        · simp only [he16, ↓reduceIte]
+          by_cases he14 : e0 ≥ -14
+          · simp only [he14, ↓reduceIte]; right
+            rw [w4_toUInt16_toNat, w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+          · simp only [he14, ↓reduceIte]
+            have hn2Le := w4_scaleRna_subnorm_le_1024 (n := n1) (s := e0 + 14) (by omega) (by omega)
+            by_cases hn2 : scaleRna n1 (e0 + 14) = 0
+            · simp only [hn2, ↓reduceIte, true_or]
+            · simp only [hn2, ↓reduceIte]; right
+              rw [w4_toUInt16_toNat, w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    rcases hRoundRel with h0 | hOff
+    · rw [h0]; rfl
+    · unfold f16IsNonPosOrNegInf
+      have hSign : ((F16Exact.round16 v &&& 0x8000) != 0) = true := by
+        rw [w4_u16_and_8000_bne_iff, hOff]; simp
+      have hMod : (F16Exact.round16 v).toNat % 32768 ≤ 31744 := by
+        rw [hOff]
+        have hLe := hPos.2
+        have : (0x8000 + (F16Exact.round16 { v with neg := false }).toNat) % 32768 =
+            (F16Exact.round16 { v with neg := false }).toNat := by omega
+        omega
+      simp [hSign, hMod]
+
+private theorem w4_round16_geOne {v : F16Exact} (hv : W4GeOne v) :
+    f16GeOneOrPosInf (F16Exact.round16 v) = true := by
+  obtain ⟨hNeg, hmPos, hGe0⟩ := hv
+  have hNN := w4_round16_nonNeg (Or.inr hNeg)
+  unfold f16IsNonNegOrPosInf at hNN
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hNN
+  unfold f16GeOneOrPosInf
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+  refine ⟨⟨hNN.1, ?_⟩, hNN.2⟩
+  unfold F16Exact.round16
+  have hmNe0 : v.mag ≠ 0 := by omega
+  have hGe := w4_scaleRna_ge_1024 hmPos
+  have hLe := w4_scaleRna_le_2048 hmPos
+  simp only [beq_iff_eq, hmNe0, ↓reduceIte, hNeg, Bool.false_eq_true, Nat.zero_add]
+  generalize hN1 : scaleRna v.mag (10 - (Nat.log2 v.mag : Int)) = n1 at hGe hLe ⊢
+  generalize hE0 : (Nat.log2 v.mag : Int) + v.exp = e0
+  have he0 : 0 ≤ e0 := by omega
+  by_cases hn : n1 = 2048
+  · simp only [hn, ↓reduceIte]
+    by_cases he16 : e0 + 1 ≥ 16
+    · simp only [he16, ↓reduceIte]; decide
+    · have he14 : e0 + 1 ≥ -14 := by omega
+      simp only [he16, he14, ↓reduceIte]
+      rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+  · simp only [hn, ↓reduceIte]
+    by_cases he16 : e0 ≥ 16
+    · simp only [he16, ↓reduceIte]; decide
+    · have he14 : e0 ≥ -14 := by omega
+      simp only [he16, he14, ↓reduceIte]
+      rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+
+private theorem w4_round16_leOne {v : F16Exact} (hv : W4LeOne v) :
+    f16InUnitInterval (F16Exact.round16 v) = true := by
+  by_cases hm0 : v.mag = 0
+  · simp [F16Exact.round16, hm0, f16InUnitInterval]
+  · have hPos : v.neg = false ∧
+        (v.exp + (Nat.log2 v.mag : Int) < 0 ∨
+         (v.exp + (Nat.log2 v.mag : Int) = 0 ∧ v.mag = 2 ^ Nat.log2 v.mag)) := by
+      rcases hv with h | h; exact absurd h hm0; exact h
+    obtain ⟨hNeg, hTop⟩ := hPos
+    have hNN := w4_round16_nonNeg (Or.inr hNeg)
+    unfold f16IsNonNegOrPosInf at hNN
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hNN
+    unfold f16InUnitInterval
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+    refine ⟨hNN.1, ?_⟩
+    have hmPos : 0 < v.mag := by omega
+    have hGe := w4_scaleRna_ge_1024 hmPos
+    have hLe := w4_scaleRna_le_2048 hmPos
+    unfold F16Exact.round16
+    simp only [beq_iff_eq, hm0, ↓reduceIte, hNeg, Bool.false_eq_true, Nat.zero_add]
+    rcases hTop with hLt0 | ⟨hEq0, hPow⟩
+    · generalize hN1 : scaleRna v.mag (10 - (Nat.log2 v.mag : Int)) = n1 at hGe hLe ⊢
+      generalize hE0 : (Nat.log2 v.mag : Int) + v.exp = e0
+      have he0Lt : e0 < 0 := by omega
+      by_cases hn : n1 = 2048
+      · have hNot16 : ¬(e0 + 1 ≥ 16) := by omega
+        simp only [hn, hNot16, ↓reduceIte]
+        by_cases he14 : e0 + 1 ≥ -14
+        · simp only [he14, ↓reduceIte]
+          rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+        · simp only [he14, ↓reduceIte]
+          have hn2Le := w4_scaleRna_subnorm_le_1024 (n := 1024) (s := e0 + 1 + 14) (by omega) (by omega)
+          by_cases hn2 : scaleRna 1024 (e0 + 1 + 14) = 0
+          · simp only [hn2, ↓reduceIte]; decide
+          · simp only [hn2, ↓reduceIte]
+            rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+      · have hNot16 : ¬(e0 ≥ 16) := by omega
+        simp only [hn, hNot16, ↓reduceIte]
+        by_cases he14 : e0 ≥ -14
+        · simp only [he14, ↓reduceIte]
+          rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+        · simp only [he14, ↓reduceIte]
+          have hn2Le := w4_scaleRna_subnorm_le_1024 (n := n1) (s := e0 + 14) (by omega) (by omega)
+          by_cases hn2 : scaleRna n1 (e0 + 14) = 0
+          · simp only [hn2, ↓reduceIte]; decide
+          · simp only [hn2, ↓reduceIte]
+            rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+    · have hn1Eq : scaleRna v.mag (10 - (Nat.log2 v.mag : Int)) = 1024 := by
+        have h1 : scaleRna v.mag (10 - (Nat.log2 v.mag : Int)) =
+            scaleRna (2 ^ Nat.log2 v.mag) (10 - (Nat.log2 v.mag : Int)) := by
+          exact congrArg (fun x => scaleRna x (10 - (Nat.log2 v.mag : Int))) hPow
+        rw [h1, w4_scaleRna_pow2_eq]
+      have he0Eq : (Nat.log2 v.mag : Int) + v.exp = 0 := by omega
+      simp [hn1Eq, he0Eq]
+
+private theorem w4_ofBits_nonNeg {u : UInt16} (hu : f16IsNonNegOrPosInf u = true) :
+    W4NonNeg (F16Exact.ofBits u) := by
+  unfold f16IsNonNegOrPosInf at hu
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hu
+  have hShr : (u >>> 15 == 1) = false := by
+    rw [w4_u16_shr15_eq_one_iff u]; simp; omega
+  unfold F16Exact.ofBits
+  simp only [hShr]
+  split <;> exact Or.inr rfl
+
+private theorem w4_ofBits_nonPos {u : UInt16} (hu : f16IsNonPosOrNegInf u = true) :
+    (F16Exact.ofBits u).mag = 0 ∨ (F16Exact.ofBits u).neg = true := by
+  unfold f16IsNonPosOrNegInf at hu
+  simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hu
+  rcases hu with rfl | ⟨hSign, _⟩
+  · exact Or.inl rfl
+  · rw [w4_u16_and_8000_bne_iff u] at hSign
+    have hGe : 32768 ≤ u.toNat := of_decide_eq_true hSign
+    have hShr : (u >>> 15 == 1) = true := by
+      rw [w4_u16_shr15_eq_one_iff u]; exact decide_eq_true hGe
+    unfold F16Exact.ofBits
+    simp only [hShr]
+    split <;> exact Or.inr rfl
+
+private theorem w4_u16_exp_frac_of_lt32768 {u : UInt16} (hu : u.toNat < 32768) :
+    ((u >>> 10) &&& 0x1f).toNat = u.toNat / 1024 ∧ (u &&& 0x3ff).toNat = u.toNat % 1024 := by
+  constructor
+  · rw [UInt16.toNat_and, UInt16.toNat_shiftRight]
+    have hLt32 : u.toNat / 1024 < 32 := by omega
+    change (u.toNat >>> 10) &&& 31 = u.toNat / 1024
+    rw [Nat.shiftRight_eq_div_pow, show (2 : Nat) ^ 10 = 1024 from rfl]
+    have hMod : (u.toNat / 1024) &&& (2 ^ 5 - 1) = (u.toNat / 1024) % 2 ^ 5 :=
+      Nat.and_two_pow_sub_one_eq_mod _ 5
+    rw [show (31 : Nat) = 2 ^ 5 - 1 from rfl, hMod]
+    exact Nat.mod_eq_of_lt hLt32
+  · rw [UInt16.toNat_and]
+    exact Nat.and_two_pow_sub_one_eq_mod u.toNat 10
+
+private theorem w4_ofBits_leOne {u : UInt16} (hu : f16InUnitInterval u = true) :
+    W4LeOne (F16Exact.ofBits u) := by
+  unfold f16InUnitInterval at hu
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hu
+  have hShr : (u >>> 15 == 1) = false := by
+    rw [w4_u16_shr15_eq_one_iff u]; simp; omega
+  obtain ⟨hExp, hFrac⟩ := w4_u16_exp_frac_of_lt32768 (by omega : u.toNat < 32768)
+  unfold F16Exact.ofBits
+  simp only [hShr, hExp, hFrac]
+  by_cases hE0 : u.toNat / 1024 = 0
+  · simp only [hE0, beq_self_eq_true, ↓reduceIte]
+    by_cases hF0 : u.toNat % 1024 = 0
+    · exact Or.inl hF0
+    · right; refine ⟨rfl, Or.inl ?_⟩
+      have hLogLt : Nat.log2 (u.toNat % 1024) < 10 :=
+        (Nat.log2_lt (by omega)).mpr (by omega : u.toNat % 1024 < 2 ^ 10)
+      dsimp only; omega
+  · simp only [beq_iff_eq, hE0, ↓reduceIte]
+    have hLog10 : Nat.log2 (1024 + u.toNat % 1024) = 10 := by
+      have h1 := (Nat.le_log2 (by omega)).mpr (by omega : 2 ^ 10 ≤ 1024 + u.toNat % 1024)
+      have h2 := (Nat.log2_lt (by omega)).mpr (by omega : 1024 + u.toNat % 1024 < 2 ^ 11)
+      omega
+    right; refine ⟨rfl, ?_⟩
+    dsimp only
+    rw [hLog10]
+    by_cases hE15 : u.toNat / 1024 = 15
+    · right
+      have hF0 : u.toNat % 1024 = 0 := by omega
+      refine ⟨by omega, by simp [hF0]⟩
+    · left; omega
+
+private theorem w4_ofBits_geOne {u : UInt16} (hu : f16GeOneOrPosInf u = true) :
+    W4GeOne (F16Exact.ofBits u) := by
+  unfold f16GeOneOrPosInf at hu
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hu
+  have hShr : (u >>> 15 == 1) = false := by
+    rw [w4_u16_shr15_eq_one_iff u]; simp; omega
+  obtain ⟨hExp, hFrac⟩ := w4_u16_exp_frac_of_lt32768 (by omega : u.toNat < 32768)
+  have hExpGe15 : 15 ≤ u.toNat / 1024 := by omega
+  have hLog10 : Nat.log2 (1024 + u.toNat % 1024) = 10 := by
+    have h1 := (Nat.le_log2 (by omega)).mpr (by omega : 2 ^ 10 ≤ 1024 + u.toNat % 1024)
+    have h2 := (Nat.log2_lt (by omega)).mpr (by omega : 1024 + u.toNat % 1024 < 2 ^ 11)
+    omega
+  unfold F16Exact.ofBits
+  simp only [hShr, hExp, hFrac, show (u.toNat / 1024 == 0) = false by simp; omega,
+    Bool.false_eq_true, ↓reduceIte]
+  refine ⟨rfl, by dsimp only; omega, ?_⟩
+  dsimp only; rw [hLog10]; omega
+
+private theorem w4_peRed_add_nonNeg {a b : F16Exact} (ha : W4NonNeg a) (hb : W4NonNeg b) :
+    W4NonNeg (F16Exact.add a b) := by
+  unfold F16Exact.add
+  have hsa : 0 ≤ a.sigAt (min a.exp b.exp) := by
+    unfold F16Exact.sigAt
+    rcases ha with hm0 | hneg
+    · simp [hm0]
+    · simp only [hneg, Bool.false_eq_true, ↓reduceIte]
+      exact Int.natCast_nonneg _
+  have hsb : 0 ≤ b.sigAt (min a.exp b.exp) := by
+    unfold F16Exact.sigAt
+    rcases hb with hm0 | hneg
+    · simp [hm0]
+    · simp only [hneg, Bool.false_eq_true, ↓reduceIte]
+      exact Int.natCast_nonneg _
+  right
+  dsimp only
+  simp only [decide_eq_false_iff_not, Int.not_lt]
+  omega
+
+private theorem w4_geOne_sigAt_ge_pow {v : F16Exact} {e : Int} (hv : W4GeOne v) (he : e ≤ v.exp) :
+    0 ≤ -e → (2 ^ (-e).toNat : Int) ≤ v.sigAt e := by
+  intro hNegE
+  obtain ⟨hNeg, hmPos, hGe0⟩ := hv
+  unfold F16Exact.sigAt
+  simp only [hNeg, Bool.false_eq_true, ↓reduceIte]
+  have hLogLo : 2 ^ Nat.log2 v.mag ≤ v.mag := Nat.log2_self_le (by omega)
+  have hExpLe : (-e).toNat ≤ Nat.log2 v.mag + (v.exp - e).toNat := by omega
+  have h1 : 2 ^ (-e).toNat ≤ 2 ^ (Nat.log2 v.mag + (v.exp - e).toNat) :=
+    Nat.pow_le_pow_right (by omega) hExpLe
+  rw [Nat.pow_add] at h1
+  have h2 : 2 ^ Nat.log2 v.mag * 2 ^ (v.exp - e).toNat ≤ v.mag * 2 ^ (v.exp - e).toNat :=
+    Nat.mul_le_mul_right _ hLogLo
+  exact Int.ofNat_le.mpr (Nat.le_trans h1 h2)
+
+private theorem w4_peRed_add_geOne_left {a b : F16Exact} (ha : W4GeOne a) (hb : W4NonNeg b) :
+    W4GeOne (F16Exact.add a b) := by
+  unfold F16Exact.add
+  let e := min a.exp b.exp
+  have haSigEq : a.sigAt e = ((a.mag * 2 ^ (a.exp - e).toNat : Nat) : Int) := by
+    unfold F16Exact.sigAt; simp [ha.1]
+  have haSigPos : 0 < a.sigAt e := by
+    rw [haSigEq]
+    have h1 : 0 < a.mag * 2 ^ (a.exp - e).toNat := Nat.mul_pos ha.2.1 (Nat.two_pow_pos (a.exp - e).toNat)
+    omega
+  have hbSigNonNeg : 0 ≤ b.sigAt e := by
+    unfold F16Exact.sigAt
+    rcases hb with hm0 | hneg
+    · simp [hm0]
+    · simp only [hneg, Bool.false_eq_true, ↓reduceIte]
+      exact Int.natCast_nonneg _
+  have hNotLt : decide (a.sigAt e + b.sigAt e < 0) = false := by simp; omega
+  have hNatAbsGe : a.mag * 2 ^ (a.exp - e).toNat ≤ (a.sigAt e + b.sigAt e).natAbs := by omega
+  refine ⟨hNotLt, (show 0 < (a.sigAt e + b.sigAt e).natAbs by omega), ?_⟩
+  dsimp only
+  by_cases heNonNeg : 0 ≤ e
+  · change (0 : Int) ≤ e + (Nat.log2 (a.sigAt e + b.sigAt e).natAbs : Int); omega
+  · have hPowA : 2 ^ (-e).toNat ≤ a.mag * 2 ^ (a.exp - e).toNat := by
+      have h1 := w4_geOne_sigAt_ge_pow ha (Int.min_le_left a.exp b.exp) (by omega)
+      rw [haSigEq] at h1
+      exact Int.ofNat_le.mp h1
+    have hPowSum : 2 ^ (-e).toNat ≤ (a.sigAt e + b.sigAt e).natAbs := Nat.le_trans hPowA hNatAbsGe
+    have hLogGe : (-e).toNat ≤ Nat.log2 (a.sigAt e + b.sigAt e).natAbs :=
+      (Nat.le_log2 (by omega)).mpr hPowSum
+    change (0 : Int) ≤ e + (Nat.log2 (a.sigAt e + b.sigAt e).natAbs : Int); omega
+
+private theorem w4_peRed_add_geOne_right {a b : F16Exact} (ha : W4NonNeg a) (hb : W4GeOne b) :
+    W4GeOne (F16Exact.add a b) := by
+  have hComm : F16Exact.add a b = F16Exact.add b a := by
+    unfold F16Exact.add
+    dsimp only
+    rw [Int.min_comm, Int.add_comm]
+  rw [hComm]
+  exact w4_peRed_add_geOne_left hb ha
+
+private theorem w4_round11Unbounded_nonNeg {v : F16Exact} (hv : W4NonNeg v) :
+    W4NonNeg (F16Exact.round11Unbounded v) := by
+  unfold F16Exact.round11Unbounded
+  by_cases hm0 : v.mag = 0
+  · simp [hm0, W4NonNeg]
+  · have hNeg : v.neg = false := by rcases hv with h | h; exact absurd h hm0; exact h
+    simp only [beq_iff_eq, hm0, ↓reduceIte, hNeg]
+    split <;> exact Or.inr rfl
+
+private theorem w4_round11Unbounded_geOne {v : F16Exact} (hv : W4GeOne v) :
+    W4GeOne (F16Exact.round11Unbounded v) := by
+  obtain ⟨hNeg, hmPos, hGe0⟩ := hv
+  unfold F16Exact.round11Unbounded
+  simp only [beq_iff_eq, show v.mag ≠ 0 by omega, ↓reduceIte, hNeg]
+  have hGe := w4_scaleRna_ge_1024 hmPos
+  have hLe := w4_scaleRna_le_2048 hmPos
+  let n := scaleRna v.mag (10 - (Nat.log2 v.mag : Int))
+  by_cases hn : n = 2048
+  · simp only [n, hn, ↓reduceIte]
+    refine ⟨rfl, by dsimp only; omega, ?_⟩
+    dsimp only
+    have : Nat.log2 1024 = 10 := by decide
+    rw [this]; omega
+  · simp only [n, hn, ↓reduceIte]
+    refine ⟨rfl, by dsimp only; omega, ?_⟩
+    dsimp only
+    have hLog10 : Nat.log2 n = 10 := by
+      have h1 := (Nat.le_log2 (by omega)).mpr (by omega : 2 ^ 10 ≤ n)
+      have h2 := (Nat.log2_lt (by omega)).mpr (by omega : n < 2 ^ 11)
+      omega
+    rw [hLog10]; omega
+
+private theorem w4_round24_nonNeg {v : F16Exact} (hv : W4NonNeg v) :
+    W4NonNeg (F16Exact.round24 v) := by
+  unfold F16Exact.round24
+  by_cases hm0 : v.mag = 0
+  · simp [hm0, W4NonNeg]
+  · have hNeg : v.neg = false := by rcases hv with h | h; exact absurd h hm0; exact h
+    simp only [beq_iff_eq, hm0, ↓reduceIte]
+    by_cases hl : Nat.log2 v.mag < 24
+    · simp only [hl, ↓reduceIte]; exact Or.inr hNeg
+    · simp only [hl, ↓reduceIte]; split <;> exact Or.inr hNeg
+
+private theorem w4_round24_geOne {v : F16Exact} (hv : W4GeOne v) :
+    W4GeOne (F16Exact.round24 v) := by
+  obtain ⟨hNeg, hmPos, hGe0⟩ := hv
+  unfold F16Exact.round24
+  simp only [beq_iff_eq, show v.mag ≠ 0 by omega, ↓reduceIte]
+  by_cases hl : Nat.log2 v.mag < 24
+  · simp only [hl, ↓reduceIte]; exact ⟨hNeg, hmPos, hGe0⟩
+  · simp only [hl, ↓reduceIte]
+    have hGe := w4_scaleRna_pos hmPos (s := 23 - (Nat.log2 v.mag : Int)) (by omega)
+    have h23 : ((Nat.log2 v.mag : Int) + (23 - (Nat.log2 v.mag : Int))).toNat = 23 := by omega
+    rw [h23] at hGe
+    have hLogHi : v.mag < 2 ^ (Nat.log2 v.mag + 1) := Nat.lt_log2_self
+    have hLe : scaleRna v.mag (23 - (Nat.log2 v.mag : Int)) ≤ 16777216 := by
+      unfold scaleRna
+      have hNegS : ¬((0 : Int) ≤ 23 - (Nat.log2 v.mag : Int)) := by omega
+      simp only [hNegS, ↓reduceIte]
+      let k := (-(23 - (Nat.log2 v.mag : Int))).toNat
+      have hk : Nat.log2 v.mag + 1 = 24 + k := by omega
+      rw [hk, Nat.pow_add] at hLogHi
+      have hPowPos : 0 < 2 ^ k := Nat.two_pow_pos k
+      have hHalf : 2 ^ k / 2 < 2 ^ k := by omega
+      have hSum : v.mag + 2 ^ k / 2 < (16777216 + 1) * 2 ^ k := by
+        have : 2 ^ 24 = 16777216 := rfl
+        omega
+      have hDiv : (v.mag + 2 ^ k / 2) / 2 ^ k < 16777217 :=
+        Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+      exact Nat.le_of_lt_succ hDiv
+    let n := scaleRna v.mag (23 - (Nat.log2 v.mag : Int))
+    by_cases hn : n = 16777216
+    · simp only [n, hn, ↓reduceIte]
+      refine ⟨hNeg, by dsimp only; omega, ?_⟩
+      dsimp only
+      have : Nat.log2 8388608 = 23 := by decide
+      rw [this]; omega
+    · simp only [n, hn, ↓reduceIte]
+      refine ⟨hNeg, by dsimp only; omega, ?_⟩
+      dsimp only
+      have hLog23 : Nat.log2 n = 23 := by
+        have h1 := (Nat.le_log2 (by omega)).mpr (by omega : 2 ^ 23 ≤ n)
+        have h2 := (Nat.log2_lt (by omega)).mpr (by omega : n < 2 ^ 24)
+        omega
+      rw [hLog23]; omega
+
+private theorem w4_peRedAdd11_nonNeg {a b : F16Exact} (ha : W4NonNeg a) (hb : W4NonNeg b) :
+    W4NonNeg (peRedAdd11 a b) :=
+  w4_round11Unbounded_nonNeg (w4_peRed_add_nonNeg ha hb)
+
+private theorem w4_peRedAdd11_geOne_left {a b : F16Exact} (ha : W4GeOne a) (hb : W4NonNeg b) :
+    W4GeOne (peRedAdd11 a b) :=
+  w4_round11Unbounded_geOne (w4_peRed_add_geOne_left ha hb)
+
+private theorem w4_peRedAdd11_geOne_right {a b : F16Exact} (ha : W4NonNeg a) (hb : W4GeOne b) :
+    W4GeOne (peRedAdd11 a b) :=
+  w4_round11Unbounded_geOne (w4_peRed_add_geOne_right ha hb)
+
+private theorem w4_peRedAdd24_nonNeg {a b : F16Exact} (ha : W4NonNeg a) (hb : W4NonNeg b) :
+    W4NonNeg (peRedAdd24 a b) :=
+  w4_round24_nonNeg (w4_peRed_add_nonNeg ha hb)
+
+private theorem w4_peRedAdd24_geOne_left {a b : F16Exact} (ha : W4GeOne a) (hb : W4NonNeg b) :
+    W4GeOne (peRedAdd24 a b) :=
+  w4_round24_geOne (w4_peRed_add_geOne_left ha hb)
+
+private theorem w4_peRedAdd24_geOne_right {a b : F16Exact} (ha : W4NonNeg a) (hb : W4GeOne b) :
+    W4GeOne (peRedAdd24 a b) :=
+  w4_round24_geOne (w4_peRed_add_geOne_right ha hb)
+
+set_option maxRecDepth 4096 in
+private theorem w4_peRedInvDeltaHex_size : peRedInvDeltaHex.toUTF8.size = 512 := by
+  simp only [String.toUTF8_eq_toByteArray, String.size_toByteArray]
+  unfold peRedInvDeltaHex; decide
+
+set_option maxRecDepth 4096 in
+private theorem w4_peRedInvDeltaHex_b0 :
+    peRedInvDeltaHex.toUTF8[0]'(by rw [w4_peRedInvDeltaHex_size]; omega) = 48 := by
+  simp only [String.toUTF8_eq_toByteArray]
+  unfold peRedInvDeltaHex; decide
+
+set_option maxRecDepth 4096 in
+private theorem w4_peRedInvDeltaHex_b1 :
+    peRedInvDeltaHex.toUTF8[1]'(by rw [w4_peRedInvDeltaHex_size]; omega) = 48 := by
+  simp only [String.toUTF8_eq_toByteArray]
+  unfold peRedInvDeltaHex; decide
+
+/-- Algebraic proof (zero 1024-entry table reduction!) that every entry of `peRedInvTable`
+    lies in `[0x0000, 0x3c00]`: at `f = 0` delta code is `0` (`0x3c00`), and for `1 ≤ f < 1024`
+    `peRedExactInvBase f ≤ 0x3bfe` so `adj ≤ base + 1 ≤ 0x3bff < 0x3c00`. -/
+private theorem w4_peRedInvTable_unit_at (f : Nat) (hf : f < 1024) :
+    f16InUnitInterval (peRedInvTable.getD f 0x3c00) = true := by
+  have hAt : peRedInvTable.getD f 0x3c00 =
+      (let bs := peRedInvDeltaHex.toUTF8
+       let byteIdx := f / 4
+       let hi := if h : 2 * byteIdx < bs.size then peRedHexNibble bs[2 * byteIdx] else 0
+       let lo := if h : 2 * byteIdx + 1 < bs.size then peRedHexNibble bs[2 * byteIdx + 1] else 0
+       let byteVal := (hi <<< 4) ||| lo
+       let code := (byteVal >>> ((f % 4) * 2)) &&& 3
+       let base := (peRedExactInvBase f).toNat
+       (if code == 1 then base + 1 else if code == 2 then base - 1 else base).toUInt16) := by
+    unfold peRedInvTable peRedDecodeDeltaTable
+    simp [Array.getD, hf]
+  rw [hAt]
+  by_cases hf0 : f = 0
+  · subst hf0
+    have hSz0 : 2 * (0 / 4) < peRedInvDeltaHex.toUTF8.size := by rw [w4_peRedInvDeltaHex_size]; omega
+    have hSz1 : 2 * (0 / 4) + 1 < peRedInvDeltaHex.toUTF8.size := by rw [w4_peRedInvDeltaHex_size]; omega
+    dsimp only
+    simp only [hSz0, hSz1, ↓reduceDIte]
+    have hb0 : peRedInvDeltaHex.toUTF8[2 * (0 / 4)] = 48 := w4_peRedInvDeltaHex_b0
+    have hb1 : peRedInvDeltaHex.toUTF8[2 * (0 / 4) + 1] = 48 := w4_peRedInvDeltaHex_b1
+    rw [hb0, hb1]
+    decide
+  · have hBaseLe : (peRedExactInvBase f).toNat ≤ 0x3bfe := by
+      unfold peRedExactInvBase
+      simp only [beq_iff_eq, hf0, ↓reduceIte]
+      have hmLt : (4194304 + (1024 + f)) / (2 * (1024 + f)) < 2047 :=
+        Nat.div_lt_of_lt_mul (by omega)
+      have hNotGe : ¬((4194304 + (1024 + f)) / (2 * (1024 + f)) ≥ 2048) := by omega
+      simp only [hNotGe, ↓reduceIte]
+      rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega
+    let bs := peRedInvDeltaHex.toUTF8
+    let byteIdx := f / 4
+    let hi := if h : 2 * byteIdx < bs.size then peRedHexNibble bs[2 * byteIdx] else 0
+    let lo := if h : 2 * byteIdx + 1 < bs.size then peRedHexNibble bs[2 * byteIdx + 1] else 0
+    let byteVal := (hi <<< 4) ||| lo
+    let code := (byteVal >>> ((f % 4) * 2)) &&& 3
+    let base := (peRedExactInvBase f).toNat
+    let adj := if code == 1 then base + 1 else if code == 2 then base - 1 else base
+    have hAdjLe : adj ≤ 0x3bff := by
+      dsimp only [adj]
+      split
+      · omega
+      · split <;> omega
+    unfold f16InUnitInterval
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    have hToNat : adj.toUInt16.toNat = adj := by rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+    exact ⟨w4_u16_and_8000_eq_zero_of_lt (n := adj) (by omega), by rw [hToNat]; omega⟩
+
+private theorem w4_evalPeRedPostOp_inv_unit {acc : F16Exact} (hAcc : W4GeOne acc) :
+    f16InUnitInterval (evalPeRedPostOp 1 acc) = true := by
+  unfold evalPeRedPostOp peRedNorm11
+  have hR := w4_round11Unbounded_geOne hAcc
+  obtain ⟨hNeg, hmPos, hGe0⟩ := hR
+  simp only [beq_iff_eq, show (F16Exact.round11Unbounded acc).mag ≠ 0 by omega, ↓reduceIte, hNeg]
+  let r := F16Exact.round11Unbounded acc
+  let l := Nat.log2 r.mag
+  let m := if l < 10 then r.mag <<< (10 - l) else r.mag
+  have hR11 : r.mag = 1024 ∨ (1024 ≤ r.mag ∧ r.mag < 2048) := by
+    change (F16Exact.round11Unbounded acc).mag = 1024 ∨
+      (1024 ≤ (F16Exact.round11Unbounded acc).mag ∧ (F16Exact.round11Unbounded acc).mag < 2048)
+    have hGe := w4_scaleRna_ge_1024 hAcc.2.1
+    have hLe := w4_scaleRna_le_2048 hAcc.2.1
+    have hAccMagNe : acc.mag ≠ 0 := by have := hAcc.2.1; omega
+    unfold F16Exact.round11Unbounded
+    simp only [beq_iff_eq, hAccMagNe, ↓reduceIte]
+    generalize hN : scaleRna acc.mag (10 - (Nat.log2 acc.mag : Int)) = n at hGe hLe ⊢
+    by_cases hn : n = 2048
+    · simp only [hn, ↓reduceIte]; exact Or.inl trivial
+    · simp only [hn, ↓reduceIte]; exact Or.inr ⟨hGe, by omega⟩
+  have hl10 : l = 10 := by
+    have hLo : 2 ^ 10 ≤ r.mag := by rcases hR11 with h | ⟨h1, _⟩ <;> omega
+    have hHi : r.mag < 2 ^ 11 := by rcases hR11 with h | ⟨_, h2⟩ <;> omega
+    have h1 := (Nat.le_log2 (by omega)).mpr hLo
+    have h2 := (Nat.log2_lt (by omega)).mpr hHi
+    omega
+  have hmEq : m = r.mag := by dsimp only [m]; rw [hl10]; simp
+  have hfLt : m - 1024 < 1024 := by rw [hmEq]; rcases hR11 with h | ⟨h1, h2⟩ <;> omega
+  have hBaseUnit := w4_peRedInvTable_unit_at (m - 1024) hfLt
+  have hBaseLeOne := w4_ofBits_leOne hBaseUnit
+  apply w4_round16_leOne
+  rcases hBaseLeOne with hm0 | ⟨_, hBTop⟩
+  · exact Or.inl hm0
+  · right
+    refine ⟨rfl, ?_⟩
+    have hGe0' : (0 : Int) ≤ r.exp + (l : Int) := hGe0
+    rcases hBTop with hLt | ⟨hEq, hPow⟩
+    · left; change (F16Exact.ofBits (peRedInvTable.getD (m - 1024) 0x3c00)).exp - (r.exp + (l : Int)) +
+        (Nat.log2 (F16Exact.ofBits (peRedInvTable.getD (m - 1024) 0x3c00)).mag : Int) < 0
+      omega
+    · by_cases he0 : r.exp + (l : Int) = 0
+      · right
+        change (F16Exact.ofBits (peRedInvTable.getD (m - 1024) 0x3c00)).exp - (r.exp + (l : Int)) +
+            (Nat.log2 (F16Exact.ofBits (peRedInvTable.getD (m - 1024) 0x3c00)).mag : Int) = 0 ∧ _
+        exact ⟨by omega, hPow⟩
+      · left
+        change (F16Exact.ofBits (peRedInvTable.getD (m - 1024) 0x3c00)).exp - (r.exp + (l : Int)) +
+          (Nat.log2 (F16Exact.ofBits (peRedInvTable.getD (m - 1024) 0x3c00)).mag : Int) < 0
+        omega
+
+private theorem w4_stripFold_geOne (n : Nat) (base b0 : Nat) (blockVal : Nat → F16Exact)
+    (hb0Lt : b0 < 4) (hOff0 : ¬(base + b0 * 8 ≥ n))
+    (hNN : ∀ b, W4NonNeg (blockVal b)) (hGe0 : W4GeOne (blockVal b0)) :
+    W4GeOne ((List.range 4).foldl (fun sv b =>
+      let off := base + b * 8
+      if off >= n then sv
+      else
+        let bv := blockVal b
+        if b == 0 then bv else peRedAdd11 sv bv) ⟨false, 0, 0⟩) := by
+  have hZeroNN : W4NonNeg ⟨false, 0, 0⟩ := Or.inl rfl
+  have hBeforeNN : ∀ (bs : List Nat) (sv : F16Exact), W4NonNeg sv →
+      W4NonNeg (bs.foldl (fun sv b =>
+        let off := base + b * 8
+        if off >= n then sv
+        else if b == 0 then blockVal b else peRedAdd11 sv (blockVal b)) sv) := by
+    intro bs
+    induction bs with
+    | nil => intro sv hsv; exact hsv
+    | cons b rest ih =>
+      intro sv hsv
+      dsimp only [List.foldl_cons]
+      apply ih
+      split
+      · exact hsv
+      · split
+        · exact hNN b
+        · exact w4_peRedAdd11_nonNeg hsv (hNN b)
+  have hAfterGe : ∀ (bs : List Nat) (sv : F16Exact), (∀ b ∈ bs, b ≠ 0) → W4GeOne sv →
+      W4GeOne (bs.foldl (fun sv b =>
+        let off := base + b * 8
+        if off >= n then sv
+        else if b == 0 then blockVal b else peRedAdd11 sv (blockVal b)) sv) := by
+    intro bs
+    induction bs with
+    | nil => intro sv _ hsv; exact hsv
+    | cons b rest ih =>
+      intro sv hNe0 hsv
+      dsimp only [List.foldl_cons]
+      apply ih _ (fun b' hb' => hNe0 b' (List.mem_cons_of_mem b hb'))
+      have hbNe0 : (b == 0) = false := by simp [hNe0 b List.mem_cons_self]
+      split
+      · exact hsv
+      · simp only [hbNe0, Bool.false_eq_true, ↓reduceIte]
+        exact w4_peRedAdd11_geOne_left hsv (hNN b)
+  have hRange4 : List.range 4 = [0, 1, 2, 3] := rfl
+  rw [hRange4]
+  have : b0 = 0 ∨ b0 = 1 ∨ b0 = 2 ∨ b0 = 3 := by omega
+  rcases this with rfl | rfl | rfl | rfl
+  · simp only [List.foldl_cons, hOff0, ↓reduceIte, beq_self_eq_true]
+    exact hAfterGe [1, 2, 3] _ (by intro b hb; simp at hb; omega) hGe0
+  · simp only [List.foldl_cons]
+    have hnn0 := hBeforeNN [0] ⟨false, 0, 0⟩ hZeroNN
+    simp only [List.foldl_cons, List.foldl_nil] at hnn0
+    simp only [hOff0, ↓reduceIte, show (1 == 0) = false from rfl, Bool.false_eq_true]
+    exact hAfterGe [2, 3] _ (by intro b hb; simp at hb; omega) (w4_peRedAdd11_geOne_right hnn0 hGe0)
+  · simp only [List.foldl_cons]
+    have hnn1 := hBeforeNN [0, 1] ⟨false, 0, 0⟩ hZeroNN
+    simp only [List.foldl_cons, List.foldl_nil] at hnn1
+    simp only [hOff0, ↓reduceIte, show (2 == 0) = false from rfl, Bool.false_eq_true]
+    exact hAfterGe [3] _ (by intro b hb; simp at hb; omega) (w4_peRedAdd11_geOne_right hnn1 hGe0)
+  · simp only [List.foldl_cons, List.foldl_nil]
+    have hnn2 := hBeforeNN [0, 1, 2] ⟨false, 0, 0⟩ hZeroNN
+    simp only [List.foldl_cons, List.foldl_nil] at hnn2
+    simp only [hOff0, ↓reduceIte, show (3 == 0) = false from rfl, Bool.false_eq_true]
+    exact w4_peRedAdd11_geOne_right hnn2 hGe0
+
+private def w4PeReduce8 (f : Nat → F16Exact) : F16Exact :=
+  let g0 := peRedAdd11 (peRedAdd11 (f 0) (f 1)) (f 2)
+  let g1 := peRedAdd11 (peRedAdd11 (f 3) (f 4)) (f 5)
+  let g2 := peRedAdd11 (f 6) (f 7)
+  peRedAdd11 (peRedAdd11 g0 g1) g2
+
+private def w4PeReduceStrip (ex : List UInt16) (s : Nat) : F16Exact :=
+  let base := s * 32
+  (List.range 4).foldl (fun sv b =>
+    let off := base + b * 8
+    if off >= ex.length then sv
+    else
+      let bv := w4PeReduce8 fun lane =>
+        let x := off + lane
+        if x < ex.length then F16Exact.ofBits (ex.getD x 0x0000) else ⟨false, 0, 0⟩
+      if b == 0 then bv else peRedAdd11 sv bv
+  ) ⟨false, 0, 0⟩
+
+private def w4PeSliceAcc (ex : List UInt16) : F16Exact :=
+  let numStrips := (ex.length + 31) / 32
+  let (evenAcc, oddAcc) := (List.range numStrips).foldl (fun (eAcc, oAcc) s =>
+    let sv := w4PeReduceStrip ex s
+    if s % 2 == 0 then (peRedAdd24 eAcc sv, oAcc)
+    else (eAcc, peRedAdd24 oAcc sv)
+  ) (⟨false, 0, 0⟩, ⟨false, 0, 0⟩)
+  peRedAdd24 ⟨false, 0, 0⟩ (peRedAdd24 evenAcc oddAcc)
+
+private theorem w4_peSliceSum_acc_geOne (ex : List UInt16)
+    (hUnit : ∀ e ∈ ex, f16InUnitInterval e = true)
+    (hHasOne : f16PosOne ∈ ex) :
+    W4GeOne (w4PeSliceAcc ex) := by
+  have hZeroNN : W4NonNeg ⟨false, 0, 0⟩ := Or.inl rfl
+  have hElemNN : ∀ x : Nat, W4NonNeg (if x < ex.length then F16Exact.ofBits (ex.getD x 0x0000) else ⟨false, 0, 0⟩) := by
+    intro x
+    split
+    · next hx =>
+      have hMem : ex.getD x 0x0000 ∈ ex := by
+        rw [w4_list_getD_eq_getElem _ _ _ hx]; exact List.getElem_mem hx
+      have hU := hUnit _ hMem
+      apply w4_ofBits_nonNeg
+      unfold f16InUnitInterval at hU; unfold f16IsNonNegOrPosInf
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hU ⊢
+      exact ⟨hU.1, by omega⟩
+    · exact hZeroNN
+  have hRed8NN : ∀ f : Nat → F16Exact, (∀ l, W4NonNeg (f l)) → W4NonNeg (w4PeReduce8 f) := fun f hf =>
+    w4_peRedAdd11_nonNeg
+      (w4_peRedAdd11_nonNeg (w4_peRedAdd11_nonNeg (w4_peRedAdd11_nonNeg (hf 0) (hf 1)) (hf 2))
+        (w4_peRedAdd11_nonNeg (w4_peRedAdd11_nonNeg (hf 3) (hf 4)) (hf 5)))
+      (w4_peRedAdd11_nonNeg (hf 6) (hf 7))
+  have hRed8Ge1 : ∀ (f : Nat → F16Exact) (l0 : Nat), l0 < 8 →
+      (∀ l, W4NonNeg (f l)) → W4GeOne (f l0) → W4GeOne (w4PeReduce8 f) := by
+    intro f l0 hl0 hf h1
+    have h012 : W4NonNeg (peRedAdd11 (peRedAdd11 (f 0) (f 1)) (f 2)) :=
+      w4_peRedAdd11_nonNeg (w4_peRedAdd11_nonNeg (hf 0) (hf 1)) (hf 2)
+    have h345 : W4NonNeg (peRedAdd11 (peRedAdd11 (f 3) (f 4)) (f 5)) :=
+      w4_peRedAdd11_nonNeg (w4_peRedAdd11_nonNeg (hf 3) (hf 4)) (hf 5)
+    have h67 : W4NonNeg (peRedAdd11 (f 6) (f 7)) := w4_peRedAdd11_nonNeg (hf 6) (hf 7)
+    have : l0 = 0 ∨ l0 = 1 ∨ l0 = 2 ∨ l0 = 3 ∨ l0 = 4 ∨ l0 = 5 ∨ l0 = 6 ∨ l0 = 7 := by omega
+    rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    · exact w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left h1 (hf 1)) (hf 2)) h345) h67
+    · exact w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_right (hf 0) h1) (hf 2)) h345) h67
+    · exact w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_right (w4_peRedAdd11_nonNeg (hf 0) (hf 1)) h1) h345) h67
+    · exact w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_right h012 (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_left h1 (hf 4)) (hf 5))) h67
+    · exact w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_right h012 (w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_right (hf 3) h1) (hf 5))) h67
+    · exact w4_peRedAdd11_geOne_left (w4_peRedAdd11_geOne_right h012 (w4_peRedAdd11_geOne_right (w4_peRedAdd11_nonNeg (hf 3) (hf 4)) h1)) h67
+    · exact w4_peRedAdd11_geOne_right (w4_peRedAdd11_nonNeg h012 h345) (w4_peRedAdd11_geOne_left h1 (hf 7))
+    · exact w4_peRedAdd11_geOne_right (w4_peRedAdd11_nonNeg h012 h345) (w4_peRedAdd11_geOne_right (hf 6) h1)
+  have hStripNN : ∀ s : Nat, W4NonNeg (w4PeReduceStrip ex s) := by
+    intro s
+    unfold w4PeReduceStrip
+    have hFold : ∀ (bs : List Nat) (sv : F16Exact), W4NonNeg sv →
+        W4NonNeg (bs.foldl (fun sv b =>
+          let off := s * 32 + b * 8
+          if off >= ex.length then sv
+          else
+            let bv := w4PeReduce8 fun lane =>
+              let x := off + lane
+              if x < ex.length then F16Exact.ofBits (ex.getD x 0x0000) else ⟨false, 0, 0⟩
+            if b == 0 then bv else peRedAdd11 sv bv) sv) := by
+      intro bs
+      induction bs with
+      | nil => intro sv hsv; exact hsv
+      | cons b rest ih =>
+        intro sv hsv
+        dsimp only [List.foldl_cons]
+        apply ih
+        split
+        · exact hsv
+        · have hbv : W4NonNeg (w4PeReduce8 fun lane =>
+              let x := s * 32 + b * 8 + lane
+              if x < ex.length then F16Exact.ofBits (ex.getD x 0x0000) else ⟨false, 0, 0⟩) :=
+            hRed8NN _ (fun lane => hElemNN (s * 32 + b * 8 + lane))
+          split
+          · exact hbv
+          · exact w4_peRedAdd11_nonNeg hsv hbv
+    exact hFold (List.range 4) ⟨false, 0, 0⟩ hZeroNN
+  obtain ⟨i0, hi0Lt, hi0Eq⟩ := List.mem_iff_getElem.mp hHasOne
+  let s0 := i0 / 32
+  let b0 := (i0 % 32) / 8
+  let l0 := i0 % 8
+  have hs0Lt : s0 < (ex.length + 31) / 32 := by omega
+  have hl0Lt : l0 < 8 := by omega
+  have hi0Decomp : s0 * 32 + b0 * 8 + l0 = i0 := by omega
+  have hOneGe : W4GeOne (F16Exact.ofBits f16PosOne) := w4_ofBits_geOne (by decide)
+  have hBv0Ge : W4GeOne (w4PeReduce8 fun lane =>
+      let x := s0 * 32 + b0 * 8 + lane
+      if x < ex.length then F16Exact.ofBits (ex.getD x 0x0000) else ⟨false, 0, 0⟩) := by
+    apply hRed8Ge1 _ l0 hl0Lt (fun _ => hElemNN _)
+    simp only [hi0Decomp, hi0Lt, ↓reduceIte, w4_list_getD_eq_getElem _ _ _ hi0Lt, hi0Eq]
+    exact hOneGe
+  have hStrip0Ge : W4GeOne (w4PeReduceStrip ex s0) := by
+    unfold w4PeReduceStrip
+    exact w4_stripFold_geOne ex.length (s0 * 32) b0
+      (fun b => w4PeReduce8 fun lane =>
+        let x := s0 * 32 + b * 8 + lane
+        if x < ex.length then F16Exact.ofBits (ex.getD x 0x0000) else ⟨false, 0, 0⟩)
+      (by omega) (by omega) (fun _ => hRed8NN _ (fun _ => hElemNN _)) hBv0Ge
+  have hFoldStrips : ∀ m : Nat,
+      let p := (List.range m).foldl (fun (eAcc, oAcc) s =>
+        let sv := w4PeReduceStrip ex s
+        if s % 2 == 0 then (peRedAdd24 eAcc sv, oAcc)
+        else (eAcc, peRedAdd24 oAcc sv)) (⟨false, 0, 0⟩, ⟨false, 0, 0⟩)
+      W4NonNeg p.1 ∧ W4NonNeg p.2 ∧ (s0 < m → W4GeOne p.1 ∨ W4GeOne p.2) := by
+    intro m
+    induction m with
+    | zero => exact ⟨hZeroNN, hZeroNN, fun h => by omega⟩
+    | succ k ih =>
+      dsimp only at ih ⊢
+      rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      obtain ⟨h1NN, h2NN, hGe⟩ := ih
+      by_cases hkEven : (k % 2 == 0) = true
+      · simp only [hkEven, ↓reduceIte]
+        refine ⟨w4_peRedAdd24_nonNeg h1NN (hStripNN k), h2NN, fun hLt => ?_⟩
+        by_cases hks : k = s0
+        · subst hks; exact Or.inl (w4_peRedAdd24_geOne_right h1NN hStrip0Ge)
+        · rcases hGe (by omega) with h1 | h2
+          · exact Or.inl (w4_peRedAdd24_geOne_left h1 (hStripNN k))
+          · exact Or.inr h2
+      · have hkOdd : (k % 2 == 0) = false := by
+          cases hb : (k % 2 == 0) with | false => rfl | true => exact absurd hb hkEven
+        simp only [hkOdd, Bool.false_eq_true, ↓reduceIte]
+        refine ⟨h1NN, w4_peRedAdd24_nonNeg h2NN (hStripNN k), fun hLt => ?_⟩
+        by_cases hks : k = s0
+        · subst hks; exact Or.inr (w4_peRedAdd24_geOne_right h2NN hStrip0Ge)
+        · rcases hGe (by omega) with h1 | h2
+          · exact Or.inl h1
+          · exact Or.inr (w4_peRedAdd24_geOne_left h2 (hStripNN k))
+  unfold w4PeSliceAcc
+  obtain ⟨hE, hO, hGe⟩ := hFoldStrips ((ex.length + 31) / 32)
+  dsimp only
+  rcases hGe hs0Lt with hE1 | hO1
+  · exact w4_peRedAdd24_geOne_right hZeroNN (w4_peRedAdd24_geOne_left hE1 hO)
+  · exact w4_peRedAdd24_geOne_right hZeroNN (w4_peRedAdd24_geOne_right hE hO1)
+
+private theorem w4_evalWave4PeSliceSum_geOne (ex : List UInt16)
+    (hUnit : ∀ e ∈ ex, f16InUnitInterval e = true) (hHasOne : f16PosOne ∈ ex) :
+    f16GeOneOrPosInf (evalWave4PeSliceSum ex) = true := by
+  have hAcc := w4_peSliceSum_acc_geOne ex hUnit hHasOne
+  unfold evalWave4PeSliceSum evalPeReduceCell
+  dsimp only [peReduceKindOf, ReduceOp.usesScale, ReduceOp.usesEps]
+  simp only [show (0 == 2 || 0 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
+    show (0 == 0x1c) = false from rfl, show (0 == 0x01) = false from rfl,
+    List.range_succ, List.range_zero, List.nil_append, List.foldl_cons, List.foldl_nil]
+  exact w4_round16_geOne hAcc
+
+private theorem w4_evalWave4PeSliceInvSum_unit (ex : List UInt16)
+    (hUnit : ∀ e ∈ ex, f16InUnitInterval e = true) (hHasOne : f16PosOne ∈ ex) :
+    f16InUnitInterval (evalWave4PeSliceInvSum ex) = true := by
+  have hAcc := w4_peSliceSum_acc_geOne ex hUnit hHasOne
+  unfold evalWave4PeSliceInvSum evalPeReduceCell
+  dsimp only [peReduceKindOf, ReduceOp.usesScale, ReduceOp.usesEps]
+  simp only [show (0 == 2 || 0 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
+    show (0 == 0x1c) = false from rfl, show (0 == 0x01) = false from rfl,
+    List.range_succ, List.range_zero, List.nil_append, List.foldl_cons, List.foldl_nil]
+  exact w4_evalPeRedPostOp_inv_unit hAcc
+
+private def W4MacNonNeg (a : MacAcc) : Prop :=
+  a.negInf = false ∧ (a.posInf = true ∨ 0 ≤ a.val)
+
+private def W4MacGeOne (a : MacAcc) : Prop :=
+  a.negInf = false ∧ (a.posInf = true ∨ 65536 ≤ a.val)
+
+private theorem w4_macProd_tail_nonNeg (m : Nat) (expSum : Int) :
+    W4MacNonNeg (
+      if expSum < -16 then { val := 0, posInf := false, negInf := false }
+      else
+        let q : Nat :=
+          if expSum ≥ 4 then m <<< (expSum - 4).toNat
+          else
+            let shift := (4 - expSum).toNat
+            (m + ((1 : Nat) <<< (shift - 1))) >>> shift
+        if q ≥ q15OverflowLimit then { val := 0, posInf := true, negInf := false }
+        else { val := (q : Int), posInf := false, negInf := false }) := by
+  by_cases hE : expSum < -16
+  · simp only [hE, ↓reduceIte]; exact ⟨rfl, Or.inr (Int.le_refl 0)⟩
+  · simp only [hE, ↓reduceIte]
+    by_cases hOv : (if expSum ≥ 4 then m <<< (expSum - 4).toNat
+        else (m + ((1 : Nat) <<< ((4 - expSum).toNat - 1))) >>> (4 - expSum).toNat) ≥ q15OverflowLimit
+    · simp only [hOv, ↓reduceIte]; exact ⟨rfl, Or.inl rfl⟩
+    · simp only [hOv, ↓reduceIte]; exact ⟨rfl, Or.inr (Int.natCast_nonneg _)⟩
+
+private theorem w4_macProd_unit_nonNeg (u : UInt16) (hu : f16InUnitInterval u = true) :
+    W4MacNonNeg (macProd u 0x3c00) := by
+  unfold f16InUnitInterval at hu
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hu
+  have hShrU : u >>> 15 = 0 := by
+    apply UInt16.toNat_inj.mp; rw [w4_u16_shr15_toNat]
+    have hLe : u.toNat ≤ 0x3c00 := hu.2
+    change u.toNat / 32768 = 0
+    omega
+  unfold macProd
+  by_cases hz : ((u &&& 0x7fff) == 0 || ((0x3c00 : UInt16) &&& 0x7fff) == 0) = true
+  · simp only [hz, ↓reduceIte]; exact ⟨rfl, Or.inr (Int.le_refl 0)⟩
+  · simp only [hz, ↓reduceIte, hShrU, show ((0x3c00 : UInt16) >>> 15) = 0 from rfl, bne_self_eq_false,
+      Bool.false_eq_true]
+    exact w4_macProd_tail_nonNeg _ _
+
+private theorem w4_macAdd_nonNeg {a b : MacAcc} (ha : W4MacNonNeg a) (hb : W4MacNonNeg b) :
+    W4MacNonNeg (macAdd a b) := by
+  unfold macAdd
+  simp only [ha.1, hb.1, Bool.or_self, Bool.or_false]
+  by_cases hPos : (a.posInf || b.posInf) = true
+  · simp only [hPos, ↓reduceIte]; exact ⟨rfl, Or.inl rfl⟩
+  · have hPosF : (a.posInf || b.posInf) = false := by
+      cases hb : (a.posInf || b.posInf) with | false => rfl | true => exact absurd hb hPos
+    simp only [hPosF, Bool.false_eq_true, ↓reduceIte]
+    have ha0 : 0 ≤ a.val := by
+      rcases ha.2 with h | h
+      · exfalso; apply hPos; simp [h]
+      · exact h
+    have hb0 : 0 ≤ b.val := by
+      rcases hb.2 with h | h
+      · exfalso; apply hPos; simp [h]
+      · exact h
+    by_cases hOv : a.val + b.val > q15MaxVal
+    · simp only [hOv, ↓reduceIte]; exact ⟨rfl, Or.inl rfl⟩
+    · have hNotMin : ¬(a.val + b.val < q15MinVal) := by unfold q15MinVal; omega
+      simp only [hOv, hNotMin, ↓reduceIte]
+      exact ⟨rfl, Or.inr (show 0 ≤ a.val + b.val by omega)⟩
+
+private theorem w4_macAdd_geOne_left {a b : MacAcc} (ha : W4MacGeOne a) (hb : W4MacNonNeg b) :
+    W4MacGeOne (macAdd a b) := by
+  unfold macAdd
+  simp only [ha.1, hb.1, Bool.or_self, Bool.or_false]
+  by_cases hPos : (a.posInf || b.posInf) = true
+  · simp only [hPos, ↓reduceIte]; exact ⟨rfl, Or.inl rfl⟩
+  · have hPosF : (a.posInf || b.posInf) = false := by
+      cases hb : (a.posInf || b.posInf) with | false => rfl | true => exact absurd hb hPos
+    simp only [hPosF, Bool.false_eq_true, ↓reduceIte]
+    have ha1 : 65536 ≤ a.val := by
+      rcases ha.2 with h | h
+      · exfalso; apply hPos; simp [h]
+      · exact h
+    have hb0 : 0 ≤ b.val := by
+      rcases hb.2 with h | h
+      · exfalso; apply hPos; simp [h]
+      · exact h
+    by_cases hOv : a.val + b.val > q15MaxVal
+    · simp only [hOv, ↓reduceIte]; exact ⟨rfl, Or.inl rfl⟩
+    · have hNotMin : ¬(a.val + b.val < q15MinVal) := by unfold q15MinVal; omega
+      simp only [hOv, hNotMin, ↓reduceIte]
+      exact ⟨rfl, Or.inr (show 65536 ≤ a.val + b.val by omega)⟩
+
+private theorem w4_macAdd_geOne_right {a b : MacAcc} (ha : W4MacNonNeg a) (hb : W4MacGeOne b) :
+    W4MacGeOne (macAdd a b) := by
+  have hComm : macAdd a b = macAdd b a := by
+    unfold macAdd; dsimp only; rw [Bool.or_comm a.posInf, Bool.or_comm a.negInf, Int.add_comm]
+  rw [hComm]
+  exact w4_macAdd_geOne_left hb ha
+
+private theorem w4_q15ToFp16_geOne {a : MacAcc} (ha : W4MacGeOne a) :
+    f16GeOneOrPosInf (q15ToFp16 a) = true := by
+  unfold q15ToFp16
+  rw [ha.1]
+  simp only [Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+  rcases ha.2 with hPos | hGe
+  · rw [hPos]; simp only [↓reduceIte]; decide
+  · by_cases hP : a.posInf = true
+    · rw [hP]; simp only [↓reduceIte]; decide
+    · have hPF : a.posInf = false := by
+        cases hb : a.posInf with | false => rfl | true => exact absurd hb hP
+      simp only [hPF, Bool.false_eq_true, ↓reduceIte]
+      have hNe0 : (a.val == 0) = false := by simp; omega
+      have hNotNeg : ¬(a.val < 0) := by omega
+      have hMAbs : 65536 ≤ a.val.natAbs := by omega
+      have hNotLt4 : ¬(a.val.natAbs < 4) := by omega
+      have hkGe16 : 16 ≤ Nat.log2 a.val.natAbs :=
+        (Nat.le_log2 (by omega)).mpr (by omega : 2 ^ 16 ≤ a.val.natAbs)
+      have hkGt10 : ¬(Nat.log2 a.val.natAbs ≤ 10) := by omega
+      simp only [hNe0, Bool.false_eq_true, ↓reduceIte, hNotNeg, hNotLt4, hkGt10]
+      let k := Nat.log2 a.val.natAbs
+      let s := k - 10
+      let rounded := (a.val.natAbs + 1 <<< (s - 1)) >>> s
+      have hRndGe : 1024 ≤ rounded := by
+        have hLogLo : 2 ^ k ≤ a.val.natAbs := Nat.log2_self_le (by omega)
+        have hSplit : k = 10 + s := by omega
+        rw [hSplit, Nat.pow_add] at hLogLo
+        change 1024 ≤ (a.val.natAbs + 1 <<< (s - 1)) >>> s
+        rw [Nat.shiftRight_eq_div_pow]
+        have hLe : 1024 * 2 ^ s ≤ a.val.natAbs + 1 <<< (s - 1) := by
+          exact Nat.le_trans hLogLo (Nat.le_add_right _ _)
+        exact (Nat.le_div_iff_mul_le (Nat.two_pow_pos s)).mpr hLe
+      have hRndLe : rounded ≤ 2048 := by
+        have hLogHi : a.val.natAbs < 2 ^ (k + 1) := Nat.lt_log2_self
+        have hSplit : k + 1 = 11 + s := by omega
+        rw [hSplit, Nat.pow_add] at hLogHi
+        have hHalf : 2 ^ (s - 1) < 2 ^ s := Nat.pow_lt_pow_right (by omega) (by omega)
+        change (a.val.natAbs + 1 <<< (s - 1)) >>> s ≤ 2048
+        rw [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq, Nat.one_mul]
+        have hSum : a.val.natAbs + 2 ^ (s - 1) < (2048 + 1) * 2 ^ s := by
+          have : 2 ^ 11 = 2048 := rfl
+          omega
+        have hDiv : (a.val.natAbs + 2 ^ (s - 1)) / 2 ^ s < 2049 :=
+          Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+        exact Nat.le_of_lt_succ hDiv
+      dsimp only [rounded, s, k] at hRndGe hRndLe
+      generalize hRDef : (a.val.natAbs + 1 <<< (Nat.log2 a.val.natAbs - 10 - 1)) >>> (Nat.log2 a.val.natAbs - 10) = rVal at hRndGe hRndLe ⊢
+      by_cases hR2048 : rVal = 2048
+      · simp only [hR2048, beq_self_eq_true, ↓reduceIte]
+        by_cases hOv : k - 1 + 1 ≥ 31
+        · simp only [k, hOv, ↓reduceIte]; decide
+        · simp only [k, hOv, ↓reduceIte]
+          unfold f16GeOneOrPosInf
+          have hToNat : ((0x0000 : UInt16) ||| ((k - 1 + 1).toUInt16 <<< 10) ||| (1024 - 1024).toUInt16).toNat =
+              (k - 1 + 1) * 1024 := by
+            have hZero : (1024 - 1024 : Nat).toUInt16 = 0 := rfl
+            rw [hZero, UInt16.zero_or, UInt16.or_zero, UInt16.toNat_shiftLeft, w4_toUInt16_toNat,
+              show (10 : UInt16).toNat % 16 = 10 from rfl, Nat.shiftLeft_eq,
+              show (2 : Nat) ^ 10 = 1024 from rfl, show (2 : Nat) ^ 16 = 65536 from rfl,
+              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+          have hSign := w4_u16_and_8000_eq_zero_of_lt (n := (k - 1 + 1) * 1024) (by omega)
+          have hWordEq : ((0x0000 : UInt16) ||| ((k - 1 + 1).toUInt16 <<< 10) ||| (1024 - 1024).toUInt16) =
+              ((k - 1 + 1) * 1024).toUInt16 := by
+            apply UInt16.toNat_inj.mp; rw [hToNat, w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          rw [hWordEq]
+          exact ⟨⟨hSign, by rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega⟩,
+                 by rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega⟩
+      · simp only [beq_iff_eq, hR2048, ↓reduceIte]
+        by_cases hOv : k - 1 ≥ 31
+        · simp only [k, hOv, ↓reduceIte]; decide
+        · simp only [k, hOv, ↓reduceIte]
+          unfold f16GeOneOrPosInf
+          have hToNat : ((0x0000 : UInt16) ||| ((k - 1).toUInt16 <<< 10) ||| (rVal - 1024).toUInt16).toNat =
+              (k - 1) * 1024 + (rVal - 1024) := by
+            rw [UInt16.zero_or, UInt16.toNat_or, UInt16.toNat_shiftLeft, w4_toUInt16_toNat,
+              w4_toUInt16_toNat, show (10 : UInt16).toNat % 16 = 10 from rfl, Nat.shiftLeft_eq,
+              show (2 : Nat) ^ 10 = 1024 from rfl, show (2 : Nat) ^ 16 = 65536 from rfl,
+              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+            have hDisj := nat_shl_or_disjoint (a := k - 1) (b := rVal - 1024) (k := 10) (by omega)
+            rw [Nat.shiftLeft_eq, show (2 : Nat) ^ 10 = 1024 from rfl] at hDisj
+            exact hDisj
+          have hSign := w4_u16_and_8000_eq_zero_of_lt (n := (k - 1) * 1024 + (rVal - 1024)) (by omega)
+          have hWordEq : ((0x0000 : UInt16) ||| ((k - 1).toUInt16 <<< 10) ||| (rVal - 1024).toUInt16) =
+              ((k - 1) * 1024 + (rVal - 1024)).toUInt16 := by
+            apply UInt16.toNat_inj.mp; rw [hToNat, w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          rw [hWordEq]
+          exact ⟨⟨hSign, by rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega⟩,
+                 by rw [w4_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]; omega⟩
+
+private theorem w4_evalWave4NeSliceSum_geOne (ex : List UInt16)
+    (hUnit : ∀ e ∈ ex, f16InUnitInterval e = true) (hHasOne : f16PosOne ∈ ex) :
+    f16GeOneOrPosInf (evalWave4NeSliceSum ex) = true := by
+  unfold evalWave4NeSliceSum evalNeChannelReducePixel
+  dsimp only
+  obtain ⟨i0, hi0Lt, hi0Eq⟩ := List.mem_iff_getElem.mp hHasOne
+  have hMacOne : W4MacGeOne (macProd f16PosOne 0x3c00) := ⟨rfl, Or.inr (by decide)⟩
+  have hFold : ∀ m ≤ ex.length,
+      let acc := (List.range m).foldl (fun accCh ch => macAdd accCh (macProd (ex.getD ch 0x0000) 0x3c00))
+        { val := 0, posInf := false, negInf := false }
+      W4MacNonNeg acc ∧ (i0 < m → W4MacGeOne acc) := by
+    intro m hm
+    induction m with
+    | zero => exact ⟨⟨rfl, Or.inr (Int.le_refl 0)⟩, fun h => by omega⟩
+    | succ k ih =>
+      dsimp only at ih ⊢
+      rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      obtain ⟨hNN, hGe⟩ := ih (by omega)
+      have hkMem : ex.getD k 0x0000 ∈ ex := by
+        rw [w4_list_getD_eq_getElem _ _ _ (by omega)]; exact List.getElem_mem (by omega)
+      have hkNN := w4_macProd_unit_nonNeg _ (hUnit _ hkMem)
+      refine ⟨w4_macAdd_nonNeg hNN hkNN, fun hLt => ?_⟩
+      by_cases hki : k = i0
+      · subst hki
+        rw [w4_list_getD_eq_getElem _ _ _ hi0Lt, hi0Eq]
+        exact w4_macAdd_geOne_right hNN hMacOne
+      · exact w4_macAdd_geOne_left (hGe (by omega)) hkNN
+  have hAccGe : W4MacGeOne ((List.range ex.length).foldl
+      (fun accCh ch => macAdd accCh (macProd (ex.getD ch 0x0000) 0x3c00))
+      { val := 0, posInf := false, negInf := false }) :=
+    (hFold ex.length (Nat.le_refl _)).2 hi0Lt
+  have hQ15 := w4_q15ToFp16_geOne hAccGe
+  generalize hS : q15ToFp16 ((List.range ex.length).foldl
+      (fun accCh ch => macAdd accCh (macProd (ex.getD ch 0x0000) 0x3c00))
+      { val := 0, posInf := false, negInf := false }) = s at hQ15 ⊢
+  unfold nePoolScaleMul
+  by_cases hInf : ((s &&& 0x7c00) == 0x7c00) = true
+  · simp only [hInf, ↓reduceIte]
+    unfold f16GeOneOrPosInf at hQ15
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hQ15
+    have hSInf : s = 0x7c00 := by
+      apply UInt16.toNat_inj.mp
+      have h1 : (s &&& 0x7c00).toNat = 31744 := by
+        have hEq := beq_iff_eq.mp hInf
+        rw [hEq]; rfl
+      have hLe : s.toNat ≤ 31744 := hQ15.2
+      have hAndLe : (s &&& 0x7c00).toNat ≤ s.toNat := by
+        rw [UInt16.toNat_and]; exact Nat.and_le_left
+      change s.toNat = 31744
+      omega
+    rw [hSInf]; decide
+  · have hInfF : ((s &&& 0x7c00) == 0x7c00) = false := by
+      cases hb : ((s &&& 0x7c00) == 0x7c00) with | false => rfl | true => exact absurd hb hInf
+    simp only [hInfF, Bool.false_eq_true, ↓reduceIte]
+    have hsGe := w4_ofBits_geOne hQ15
+    apply w4_round16_geOne
+    obtain ⟨hsNeg, hsPos, hsExp⟩ := hsGe
+    have hOneBits : F16Exact.ofBits 0x3c00 = ⟨false, 1024, -10⟩ := rfl
+    change W4GeOne ⟨(F16Exact.ofBits s).neg != (F16Exact.ofBits 0x3c00).neg,
+      (F16Exact.ofBits s).mag * (F16Exact.ofBits 0x3c00).mag,
+      (F16Exact.ofBits s).exp + (F16Exact.ofBits 0x3c00).exp⟩
+    rw [hOneBits]
+    refine ⟨by simp [hsNeg], by dsimp only; omega, ?_⟩
+    dsimp only
+    have hLogMul : Nat.log2 ((F16Exact.ofBits s).mag * 1024) = Nat.log2 (F16Exact.ofBits s).mag + 10 := by
+      have hLo : 2 ^ (Nat.log2 (F16Exact.ofBits s).mag + 10) ≤ (F16Exact.ofBits s).mag * 1024 := by
+        rw [Nat.pow_add]; exact Nat.mul_le_mul_right 1024 (Nat.log2_self_le (by omega))
+      have hHi : (F16Exact.ofBits s).mag * 1024 < 2 ^ (Nat.log2 (F16Exact.ofBits s).mag + 10 + 1) := by
+        have h1 : Nat.log2 (F16Exact.ofBits s).mag + 10 + 1 = (Nat.log2 (F16Exact.ofBits s).mag + 1) + 10 := by omega
+        rw [h1, Nat.pow_add]
+        exact Nat.mul_lt_mul_of_pos_right Nat.lt_log2_self (by omega)
+      have h1 := (Nat.le_log2 (by omega)).mpr hLo
+      have h2 := (Nat.log2_lt (by omega)).mpr hHi
+      omega
+    rw [hLogMul]; omega
+
+private theorem w4_peF16Binary_sub_le_zero (x m : UInt16)
+    (_hx : f16IsFinite x = true) (_hm : f16IsFinite m = true)
+    (hle : f16FiniteCmp x m ≠ .gt) :
+    f16IsNonPosOrNegInf (peF16Binary .sub x m) = true ∧
+    (f16FiniteCmp x m = .eq → peF16Binary .sub x m = f16PosZero) := by
+  have hCmp := w4_f16FiniteCmp_eq_compare_val24 x m
+  have hValLe : w4Val24 x ≤ w4Val24 m := by
+    rw [hCmp] at hle
+    exact Int.not_lt.mp fun hgt => hle (w4_cmp_int_gt hgt)
+  have hInnerEq :
+      F16Exact.round16 (F16Exact.add (F16Exact.ofBits x) { F16Exact.ofBits m with neg := !(F16Exact.ofBits m).neg }) =
+      F16Exact.round16 ⟨decide (w4Val24 x - w4Val24 m < 0), (w4Val24 x - w4Val24 m).natAbs, -24⟩ := by
+    have hNegExp : ({ F16Exact.ofBits m with neg := !(F16Exact.ofBits m).neg } : F16Exact).exp = (F16Exact.ofBits m).exp := rfl
+    have hExpLe : (-24 : Int) ≤ min (F16Exact.ofBits x).exp ({ F16Exact.ofBits m with neg := !(F16Exact.ofBits m).neg } : F16Exact).exp := by
+      rw [hNegExp]; exact Int.le_min.mpr ⟨w4_f16Exact_ofBits_exp_ge_neg24 x, w4_f16Exact_ofBits_exp_ge_neg24 m⟩
+    rw [w4_round16_add_at _ _ hExpLe]
+    have hNegSig : ({ F16Exact.ofBits m with neg := !(F16Exact.ofBits m).neg } : F16Exact).sigAt (-24) = -((F16Exact.ofBits m).sigAt (-24)) := by
+      unfold F16Exact.sigAt; cases (F16Exact.ofBits m).neg <;> simp
+    rw [hNegSig]
+    change F16Exact.round16 ⟨decide (w4Val24 x + -w4Val24 m < 0), (w4Val24 x + -w4Val24 m).natAbs, -24⟩ = _
+    congr 2 <;> omega
+  have hSubExpand : peF16Binary .sub x m =
+      F16Exact.round16 (F16Exact.ofBits
+        (F16Exact.round16 ⟨decide (w4Val24 x - w4Val24 m < 0), (w4Val24 x - w4Val24 m).natAbs, -24⟩)) := by
+    change F16Exact.round16 (F16Exact.ofBits (F16Exact.round16
+      (F16Exact.add (F16Exact.ofBits x) { F16Exact.ofBits m with neg := !(F16Exact.ofBits m).neg }))) = _
+    rw [hInnerEq]
+  rw [hSubExpand]
+  refine ⟨?_, ?_⟩
+  · apply w4_round16_nonPos
+    apply w4_ofBits_nonPos
+    apply w4_round16_nonPos
+    by_cases heq : w4Val24 x = w4Val24 m
+    · left; dsimp only; omega
+    · right; dsimp only; simp; omega
+  · intro hEq
+    rw [hCmp] at hEq
+    have hV : w4Val24 x = w4Val24 m := by
+      rcases Int.lt_trichotomy (w4Val24 x) (w4Val24 m) with hlt | heq | hgt
+      · rw [w4_cmp_int_lt hlt] at hEq; cases hEq
+      · exact heq
+      · rw [w4_cmp_int_gt hgt] at hEq; cases hEq
+    rw [hV, Int.sub_self]; rfl
+
+private theorem w4_peF16Binary_mul_unit (a b : UInt16)
+    (ha : f16InUnitInterval a = true) (hb : f16InUnitInterval b = true) :
+    f16InUnitInterval (peF16Binary .mul a b) = true := by
+  have haL := w4_ofBits_leOne ha
+  have hbL := w4_ofBits_leOne hb
+  change f16InUnitInterval (F16Exact.round16 (F16Exact.ofBits (F16Exact.round16
+    ⟨(F16Exact.ofBits a).neg != (F16Exact.ofBits b).neg,
+     (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag,
+     (F16Exact.ofBits a).exp + (F16Exact.ofBits b).exp⟩))) = true
+  apply w4_round16_leOne
+  apply w4_ofBits_leOne
+  apply w4_round16_leOne
+  by_cases ha0 : (F16Exact.ofBits a).mag = 0
+  · exact Or.inl (by dsimp only; simp [ha0])
+  · by_cases hb0 : (F16Exact.ofBits b).mag = 0
+    · exact Or.inl (by dsimp only; simp [hb0])
+    · have haP : (F16Exact.ofBits a).neg = false ∧
+          ((F16Exact.ofBits a).exp + (Nat.log2 (F16Exact.ofBits a).mag : Int) < 0 ∨
+           ((F16Exact.ofBits a).exp + (Nat.log2 (F16Exact.ofBits a).mag : Int) = 0 ∧
+            (F16Exact.ofBits a).mag = 2 ^ Nat.log2 (F16Exact.ofBits a).mag)) := by
+        rcases haL with h | h; exact absurd h ha0; exact h
+      have hbP : (F16Exact.ofBits b).neg = false ∧
+          ((F16Exact.ofBits b).exp + (Nat.log2 (F16Exact.ofBits b).mag : Int) < 0 ∨
+           ((F16Exact.ofBits b).exp + (Nat.log2 (F16Exact.ofBits b).mag : Int) = 0 ∧
+            (F16Exact.ofBits b).mag = 2 ^ Nat.log2 (F16Exact.ofBits b).mag)) := by
+        rcases hbL with h | h; exact absurd h hb0; exact h
+      obtain ⟨haNeg, haTop⟩ := haP
+      obtain ⟨hbNeg, hbTop⟩ := hbP
+      right
+      refine ⟨by dsimp only; simp [haNeg, hbNeg], ?_⟩
+      dsimp only
+      have hProdNe0 : (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag ≠ 0 := Nat.mul_ne_zero ha0 hb0
+      have hLaHi : (F16Exact.ofBits a).mag < 2 ^ (Nat.log2 (F16Exact.ofBits a).mag + 1) := Nat.lt_log2_self
+      have hLbHi : (F16Exact.ofBits b).mag < 2 ^ (Nat.log2 (F16Exact.ofBits b).mag + 1) := Nat.lt_log2_self
+      rcases haTop with haLt | ⟨haEq, haPow⟩
+      · rcases hbTop with hbLt | ⟨hbEq, hbPow⟩
+        · left
+          have hProdHi : (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag <
+              2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 2) := by
+            have h1 := Nat.mul_lt_mul'' hLaHi hLbHi
+            rw [← Nat.pow_add] at h1
+            have h2 : Nat.log2 (F16Exact.ofBits a).mag + 1 + (Nat.log2 (F16Exact.ofBits b).mag + 1) =
+                Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 2 := by omega
+            rwa [h2] at h1
+          have hLogLe : Nat.log2 ((F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag) ≤
+              Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 1 := by
+            have := (Nat.log2_lt hProdNe0).mpr hProdHi
+            omega
+          omega
+        · left
+          have hProdHi : (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag <
+              2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 1) := by
+            calc (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag
+                = (F16Exact.ofBits a).mag * 2 ^ Nat.log2 (F16Exact.ofBits b).mag :=
+                  congrArg ((F16Exact.ofBits a).mag * ·) hbPow
+              _ < 2 ^ (Nat.log2 (F16Exact.ofBits a).mag + 1) * 2 ^ Nat.log2 (F16Exact.ofBits b).mag :=
+                  Nat.mul_lt_mul_of_pos_right hLaHi (Nat.two_pow_pos _)
+              _ = 2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 1) := by
+                  rw [← Nat.pow_add]; congr 1; omega
+          have hLogLe : Nat.log2 ((F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag) ≤
+              Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag := by
+            have := (Nat.log2_lt hProdNe0).mpr hProdHi
+            omega
+          omega
+      · rcases hbTop with hbLt | ⟨hbEq, hbPow⟩
+        · left
+          have hProdHi : (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag <
+              2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 1) := by
+            calc (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag
+                = 2 ^ Nat.log2 (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag :=
+                  congrArg (· * (F16Exact.ofBits b).mag) haPow
+              _ < 2 ^ Nat.log2 (F16Exact.ofBits a).mag * 2 ^ (Nat.log2 (F16Exact.ofBits b).mag + 1) :=
+                  Nat.mul_lt_mul_of_pos_left hLbHi (Nat.two_pow_pos _)
+              _ = 2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag + 1) := by
+                  rw [← Nat.pow_add, Nat.add_assoc]
+          have hLogLe : Nat.log2 ((F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag) ≤
+              Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag := by
+            have := (Nat.log2_lt hProdNe0).mpr hProdHi
+            omega
+          omega
+        · right
+          have hProdEq : (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag =
+              2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag) := by
+            calc (F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag
+                = 2 ^ Nat.log2 (F16Exact.ofBits a).mag * 2 ^ Nat.log2 (F16Exact.ofBits b).mag :=
+                  Eq.trans (congrArg (· * (F16Exact.ofBits b).mag) haPow)
+                    (congrArg (2 ^ Nat.log2 (F16Exact.ofBits a).mag * ·) hbPow)
+              _ = 2 ^ (Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag) := by
+                  rw [← Nat.pow_add]
+          have hLogEq : Nat.log2 ((F16Exact.ofBits a).mag * (F16Exact.ofBits b).mag) =
+              Nat.log2 (F16Exact.ofBits a).mag + Nat.log2 (F16Exact.ofBits b).mag := by
+            rw [hProdEq, Nat.log2_two_pow]
+          rw [hLogEq]
+          exact ⟨by omega, hProdEq⟩
+
+private theorem w4_round11_nonNeg {v : F16Exact} (hv : W4NonNeg v) :
+    W4NonNeg (F16Exact.round11 v) := by
+  unfold F16Exact.round11
+  by_cases hm0 : v.mag = 0
+  · simp [hm0, W4NonNeg]
+  · have hNeg : v.neg = false := by rcases hv with h | h; exact absurd h hm0; exact h
+    simp only [beq_iff_eq, hm0, ↓reduceIte, hNeg]
+    split <;> exact Or.inr rfl
+
+private theorem w4_peChain_ln2_nonNeg (u : UInt16) (hu : f16IsNonNegOrPosInf u = true) :
+    f16IsNonNegOrPosInf (evalDagUnaryOp (.peChain none none (some f16Ln2)) u) = true := by
+  have hUNN := w4_ofBits_nonNeg hu
+  have hLn2Reg : F16Exact.ofReg (f16ToF32Bits f16Ln2) = F16Exact.ofBits f16Ln2 := by decide
+  change f16IsNonNegOrPosInf (F16Exact.round16 (F16Exact.ofBits (F16Exact.round16
+    (F16Exact.round11 ⟨(F16Exact.ofBits u).neg != (F16Exact.ofReg (f16ToF32Bits f16Ln2)).neg,
+      (F16Exact.ofBits u).mag * (F16Exact.ofReg (f16ToF32Bits f16Ln2)).mag,
+      (F16Exact.ofBits u).exp + (F16Exact.ofReg (f16ToF32Bits f16Ln2)).exp⟩)))) = true
+  rw [hLn2Reg]
+  apply w4_round16_nonNeg
+  apply w4_ofBits_nonNeg
+  apply w4_round16_nonNeg
+  apply w4_round11_nonNeg
+  have hLn2NN : W4NonNeg (F16Exact.ofBits f16Ln2) := w4_ofBits_nonNeg (by decide)
+  rcases hUNN with hm0 | hNeg
+  · exact Or.inl (by dsimp only; simp [hm0])
+  · rcases hLn2NN with hm0 | hLNeg
+    · exact Or.inl (by dsimp only; simp [hm0])
+    · exact Or.inr (by dsimp only; simp [hNeg, hLNeg])
+
+private theorem w4_peF16Binary_sub_nonPos_nonNeg (a b : UInt16)
+    (ha : f16IsNonPosOrNegInf a = true) (hb : f16IsNonNegOrPosInf b = true) :
+    f16IsNonPosOrNegInf (peF16Binary .sub a b) = true := by
+  have haNP := w4_ofBits_nonPos ha
+  have hbNN := w4_ofBits_nonNeg hb
+  change f16IsNonPosOrNegInf (F16Exact.round16 (F16Exact.ofBits (F16Exact.round16
+    (F16Exact.add (F16Exact.ofBits a) { F16Exact.ofBits b with neg := !(F16Exact.ofBits b).neg })))) = true
+  apply w4_round16_nonPos
+  apply w4_ofBits_nonPos
+  apply w4_round16_nonPos
+  unfold F16Exact.add
+  let nb : F16Exact := { F16Exact.ofBits b with neg := !(F16Exact.ofBits b).neg }
+  let e := min (F16Exact.ofBits a).exp nb.exp
+  have hsa : (F16Exact.ofBits a).sigAt e ≤ 0 := by
+    unfold F16Exact.sigAt
+    rcases haNP with hm0 | hneg
+    · simp [hm0]
+    · simp only [hneg, ↓reduceIte]
+      have : (0 : Int) ≤ ((F16Exact.ofBits a).mag : Int) * (2 : Int) ^ ((F16Exact.ofBits a).exp - e).toNat :=
+        Int.mul_nonneg (Int.natCast_nonneg _) (Int.pow_nonneg (by omega))
+      omega
+  have hsb : nb.sigAt e ≤ 0 := by
+    unfold F16Exact.sigAt
+    rcases hbNN with hm0 | hneg
+    · simp [nb, hm0]
+    · simp only [nb, hneg, Bool.not_false, ↓reduceIte]
+      have : (0 : Int) ≤ ((F16Exact.ofBits b).mag : Int) * (2 : Int) ^ ((F16Exact.ofBits b).exp - e).toNat :=
+        Int.mul_nonneg (Int.natCast_nonneg _) (Int.pow_nonneg (by omega))
+      omega
+  dsimp only
+  by_cases hs0 : (F16Exact.ofBits a).sigAt e + nb.sigAt e = 0
+  · left; change ((F16Exact.ofBits a).sigAt e + nb.sigAt e).natAbs = 0; rw [hs0]; rfl
+  · right; change decide ((F16Exact.ofBits a).sigAt e + nb.sigAt e < 0) = true; simp; omega
+
+private theorem w4_maxShift_slice_props (xs : List UInt16) (m : UInt16)
+    (hFin : ∀ v ∈ xs, f16IsFinite v = true)
+    (hmFin : f16IsFinite m = true)
+    (hk : ∃ k < xs.length, w4Val24 m = w4Val24 (xs.getD k 0x0000))
+    (hDom : ∀ j < xs.length, w4Val24 (xs.getD j 0x0000) ≤ w4Val24 m) :
+    let shifted := xs.map fun v => peF16Binary .sub v m
+    (∀ s ∈ shifted, f16IsNonPosOrNegInf s = true) ∧ f16PosZero ∈ shifted := by
+  intro shifted
+  refine ⟨?_, ?_⟩
+  · intro s hs
+    obtain ⟨v, hvMem, rfl⟩ := List.mem_map.mp hs
+    obtain ⟨j, hjLt, rfl⟩ := List.mem_iff_getElem.mp hvMem
+    have hdj := hDom j hjLt
+    rw [w4_list_getD_eq_getElem _ _ _ hjLt] at hdj
+    have hNotGt : f16FiniteCmp xs[j] m ≠ .gt := by
+      rw [w4_f16FiniteCmp_eq_compare_val24]
+      intro hgt
+      rcases Int.lt_trichotomy (w4Val24 xs[j]) (w4Val24 m) with h1 | h2 | h3
+      · rw [w4_cmp_int_lt h1] at hgt; cases hgt
+      · rw [w4_cmp_int_eq h2] at hgt; cases hgt
+      · omega
+    exact (w4_peF16Binary_sub_le_zero xs[j] m (hFin _ (List.getElem_mem hjLt)) hmFin hNotGt).1
+  · obtain ⟨k, hkLt, hkVal⟩ := hk
+    rw [w4_list_getD_eq_getElem _ _ _ hkLt] at hkVal
+    have hEq : f16FiniteCmp xs[k] m = .eq := by
+      rw [w4_f16FiniteCmp_eq_compare_val24, hkVal, w4_cmp_int_eq rfl]
+    have hSub0 := (w4_peF16Binary_sub_le_zero xs[k] m (hFin _ (List.getElem_mem hkLt)) hmFin (by rw [hEq]; decide)).2 hEq
+    rw [← hSub0]
+    exact List.mem_map.mpr ⟨xs[k], List.getElem_mem hkLt, rfl⟩
+
+/-- Frozen Spec 15: Independent finite-FP16 mathematical properties of `Softmax`
+    (unconditional max-shift, PE `invSum`, PE `mul` closure, and end-to-end `[0.0, 1.0]` range
+    over both PE `invSum` and NE channel-sum + `inverse` LUT paths). -/
+theorem wave4_softmax_math : Vane.Spec.S_wave4_softmax_math := by
+  refine ⟨w4_peF16Binary_sub_le_zero, fun ex _ hU h1 => w4_evalWave4PeSliceInvSum_unit ex hU h1,
+    w4_peF16Binary_mul_unit, ?_⟩
+  intro expAct invAct xs ⟨hExp0, hExpBnd, hInvBnd⟩ hLen hFin
+  constructor
+  · obtain ⟨k, hkLt, hExtEq, hmFin, hDom⟩ := w4_peSliceExt_spec true xs hLen hFin
+    have hkVal : w4Val24 (evalWave4PeSliceExt true xs) = w4Val24 (xs.getD k 0x0000) := by
+      rw [hExtEq]
+      have hkMem : xs.getD k 0x0000 ∈ xs := by
+        rw [w4_list_getD_eq_getElem _ _ _ hkLt]; exact List.getElem_mem hkLt
+      exact (w4_f16CanonZero_props _ (hFin _ hkMem)).2
+    obtain ⟨hShNP, hSh0⟩ := w4_maxShift_slice_props xs (evalWave4PeSliceExt true xs) hFin hmFin ⟨k, hkLt, hkVal⟩ hDom
+    have hExUnit : ∀ e ∈ (xs.map fun v => peF16Binary .sub v (evalWave4PeSliceExt true xs)).map expAct.eval,
+        f16InUnitInterval e = true := by
+      intro e he
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.mp he
+      exact hExpBnd s (hShNP s hs)
+    have hExOne : f16PosOne ∈ (xs.map fun v => peF16Binary .sub v (evalWave4PeSliceExt true xs)).map expAct.eval :=
+      List.mem_map.mpr ⟨f16PosZero, hSh0, hExp0⟩
+    have hInvUnit := w4_evalWave4PeSliceInvSum_unit _ hExUnit hExOne
+    refine ⟨hSh0, hExOne, fun y hy => ?_⟩
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp hy
+    exact w4_peF16Binary_mul_unit e _ (hExUnit e he) hInvUnit
+  · obtain ⟨k, hkLt, hExtEq, hmFin, hDom⟩ := w4_neSliceExt_spec true xs hLen hFin
+    have hkVal : w4Val24 (evalWave4NeSliceExt true xs) = w4Val24 (xs.getD k 0x0000) := by
+      rw [hExtEq]
+      have hkMem : xs.getD k 0x0000 ∈ xs := by
+        rw [w4_list_getD_eq_getElem _ _ _ hkLt]; exact List.getElem_mem hkLt
+      exact (w4_neNorm_props _ (hFin _ hkMem)).2
+    obtain ⟨hShNP, hSh0⟩ := w4_maxShift_slice_props xs (evalWave4NeSliceExt true xs) hFin hmFin ⟨k, hkLt, hkVal⟩ hDom
+    have hExUnit : ∀ e ∈ (xs.map fun v => peF16Binary .sub v (evalWave4NeSliceExt true xs)).map expAct.eval,
+        f16InUnitInterval e = true := by
+      intro e he
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.mp he
+      exact hExpBnd s (hShNP s hs)
+    have hExOne : f16PosOne ∈ (xs.map fun v => peF16Binary .sub v (evalWave4NeSliceExt true xs)).map expAct.eval :=
+      List.mem_map.mpr ⟨f16PosZero, hSh0, hExp0⟩
+    have hSumGe1 := w4_evalWave4NeSliceSum_geOne _ hExUnit hExOne
+    have hInvUnit := hInvBnd _ hSumGe1
+    refine ⟨hSh0, hExOne, hSumGe1, fun y hy => ?_⟩
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp hy
+    exact w4_peF16Binary_mul_unit e _ (hExUnit e he) hInvUnit
+
+/-- Frozen Spec 16: Independent finite-FP16 mathematical properties of `LogSoftmax`
+    (unconditional PE & NE `sum ≥ 1`, `ln(2)` scaling, subtraction non-positivity, and end-to-end
+    `≤ 0.0` upper bound over both PE and NE paths). -/
+theorem wave4_logSoftmax_math : Vane.Spec.S_wave4_logSoftmax_math := by
+  refine ⟨fun ex _ hU h1 => ⟨w4_evalWave4PeSliceSum_geOne ex hU h1, w4_evalWave4NeSliceSum_geOne ex hU h1⟩,
+    ⟨by decide, w4_peChain_ln2_nonNeg, w4_peF16Binary_sub_nonPos_nonNeg⟩, ?_⟩
+  intro expAct log2Act xs ⟨hExp0, hExpBnd, _, hLog2Bnd⟩ hLen hFin
+  constructor
+  · obtain ⟨k, hkLt, hExtEq, hmFin, hDom⟩ := w4_peSliceExt_spec true xs hLen hFin
+    have hkVal : w4Val24 (evalWave4PeSliceExt true xs) = w4Val24 (xs.getD k 0x0000) := by
+      rw [hExtEq]
+      have hkMem : xs.getD k 0x0000 ∈ xs := by
+        rw [w4_list_getD_eq_getElem _ _ _ hkLt]; exact List.getElem_mem hkLt
+      exact (w4_f16CanonZero_props _ (hFin _ hkMem)).2
+    obtain ⟨hShNP, hSh0⟩ := w4_maxShift_slice_props xs (evalWave4PeSliceExt true xs) hFin hmFin ⟨k, hkLt, hkVal⟩ hDom
+    have hExUnit : ∀ e ∈ (xs.map fun v => peF16Binary .sub v (evalWave4PeSliceExt true xs)).map expAct.eval,
+        f16InUnitInterval e = true := by
+      intro e he
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.mp he
+      exact hExpBnd s (hShNP s hs)
+    have hExOne : f16PosOne ∈ (xs.map fun v => peF16Binary .sub v (evalWave4PeSliceExt true xs)).map expAct.eval :=
+      List.mem_map.mpr ⟨f16PosZero, hSh0, hExp0⟩
+    have hSumGe1 := w4_evalWave4PeSliceSum_geOne _ hExUnit hExOne
+    have hLsNN : f16IsNonNegOrPosInf (evalWave4LogScalarFp16 log2Act (evalWave4PeSliceSum _)) = true :=
+      w4_peChain_ln2_nonNeg _ (hLog2Bnd _ hSumGe1)
+    refine ⟨hSumGe1, hLsNN, fun y hy => ?_⟩
+    obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hy
+    exact w4_peF16Binary_sub_nonPos_nonNeg s _ (hShNP s hs) hLsNN
+  · obtain ⟨k, hkLt, hExtEq, hmFin, hDom⟩ := w4_neSliceExt_spec true xs hLen hFin
+    have hkVal : w4Val24 (evalWave4NeSliceExt true xs) = w4Val24 (xs.getD k 0x0000) := by
+      rw [hExtEq]
+      have hkMem : xs.getD k 0x0000 ∈ xs := by
+        rw [w4_list_getD_eq_getElem _ _ _ hkLt]; exact List.getElem_mem hkLt
+      exact (w4_neNorm_props _ (hFin _ hkMem)).2
+    obtain ⟨hShNP, hSh0⟩ := w4_maxShift_slice_props xs (evalWave4NeSliceExt true xs) hFin hmFin ⟨k, hkLt, hkVal⟩ hDom
+    have hExUnit : ∀ e ∈ (xs.map fun v => peF16Binary .sub v (evalWave4NeSliceExt true xs)).map expAct.eval,
+        f16InUnitInterval e = true := by
+      intro e he
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.mp he
+      exact hExpBnd s (hShNP s hs)
+    have hExOne : f16PosOne ∈ (xs.map fun v => peF16Binary .sub v (evalWave4NeSliceExt true xs)).map expAct.eval :=
+      List.mem_map.mpr ⟨f16PosZero, hSh0, hExp0⟩
+    have hSumGe1 := w4_evalWave4NeSliceSum_geOne _ hExUnit hExOne
+    have hLsNN : f16IsNonNegOrPosInf (evalWave4LogScalarFp16 log2Act (evalWave4NeSliceSum _)) = true :=
+      w4_peChain_ln2_nonNeg _ (hLog2Bnd _ hSumGe1)
+    refine ⟨hSumGe1, hLsNN, fun y hy => ?_⟩
+    obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hy
+    exact w4_peF16Binary_sub_nonPos_nonNeg s _ (hShNP s hs) hLsNN
+
+/-- Bundle witnessing all 16 frozen specifications in `Vane.Spec.FrozenVerifiedOpWave4` (Specs 1–13)
+    and `Vane.Spec.FrozenVerifiedOpWave4Math` (Specs 14–16). -/
 theorem verifiedOpWave4_frozen_bundle :
     S_wave4_reduce_sound ∧
     S_wave4_softmax_sound ∧
@@ -3977,7 +6562,10 @@ theorem verifiedOpWave4_frozen_bundle :
     S_wave4_argMaxMin_math ∧
     S_wave4_size1_zero_math ∧
     S_wave4_softmax_decompose_eq ∧
-    S_wave4_reduce_axes_shape_math :=
+    S_wave4_reduce_axes_shape_math ∧
+    S_wave4_argMaxMin_tensor_bridge ∧
+    S_wave4_softmax_math ∧
+    S_wave4_logSoftmax_math :=
   ⟨wave4_reduce_sound,
    wave4_softmax_sound,
    wave4_logSoftmax_sound,
@@ -3990,6 +6578,9 @@ theorem verifiedOpWave4_frozen_bundle :
    wave4_argMaxMin_math,
    wave4_size1_zero_math,
    wave4_softmax_decompose_eq,
-   wave4_reduce_axes_shape_math⟩
+   wave4_reduce_axes_shape_math,
+   wave4_argMaxMin_tensor_bridge,
+   wave4_softmax_math,
+   wave4_logSoftmax_math⟩
 
 end Vane.Proofs

@@ -1,7 +1,7 @@
 module
 
 public import Test.Harness
-import Vane.Spec.FrozenVerifiedOpWave4
+import Vane.Spec.FrozenVerifiedOpWave4Math
 
 open Vane.Float16
 open Vane.TaskStream
@@ -24,9 +24,36 @@ private def mkF16TensorVal (shape : List Nat) (words : Array UInt16) : TensorVal
 private def tensorValWords (t : TensorVal UInt16) : Array UInt16 :=
   Array.ofFn (n := shapeProd t.shape) fun i => t.data i
 
+private def absF (x : Float) : Float :=
+  if x < 0.0 then -x else x
+
+private def checkFloatSliceApprox (label : String) (got : Array UInt16)
+    (idxs : Array Nat) (refVals : Array Float) (tol : Float) : Except String Unit := do
+  for j in [:idxs.size] do
+    let g := f16ToFloat got[idxs[j]!]!
+    let r := refVals[j]!
+    if absF (g - r) > tol then
+      throw s!"{label}[{idxs[j]!}]: got {g}, want {r} (tol={tol})"
+
+private def softmaxRef (xs : Array Float) : Array Float :=
+  let m := xs.foldl (fun a b => if b > a then b else a) xs[0]!
+  let ex := xs.map fun x => Float.exp (x - m)
+  let s := ex.foldl (· + ·) 0.0
+  ex.map (· / s)
+
+private def logSoftmaxRef (xs : Array Float) : Array Float :=
+  let m := xs.foldl (fun a b => if b > a then b else a) xs[0]!
+  let ex := xs.map fun x => Float.exp (x - m)
+  let ls := Float.log (ex.foldl (· + ·) 0.0)
+  xs.map fun x => (x - m) - ls
+
 private def sample8 : Array UInt16 := #[
   floatToF16 (-2.0), floatToF16 0.5, floatToF16 1.5, floatToF16 (-0.5),
   floatToF16 3.0,    floatToF16 1.0, floatToF16 3.0, floatToF16 (-2.0)
+]
+
+private def sample8F64 : Array Float := #[
+  -2.0, 0.5, 1.5, -0.5, 3.0, 1.0, 3.0, -2.0
 ]
 
 private def pbI64Tensor (name : String) (dims : Array Int) (vals : Array Int) : ProtoBuilder :=
@@ -72,12 +99,53 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
     pure ()
   ))
 
-  -- 2. Family 1 (all 7 Reduce* ops): bit-exact CoreIR parity + opset-18 axes input + noop + HWX verify.
-  let reduceOps : Array String := #[
-    "ReduceL1", "ReduceL2", "ReduceMax", "ReduceMean", "ReduceMin", "ReduceSum", "ReduceSumSquare"
+  -- 1b. Exhaustive 65,536-word verification of `Wave4SoftmaxLutBounds` and `Wave4LogSoftmaxLutBounds`
+  --     against Vane's actual compiled `.exp`, `.inverse`, and `.log2` ANE LUTs.
+  tasks := tasks.push (fun () => checkOk "wave4: exhaustive 65536-word verification of exp/inverse/log2 ANE LUT bounds" (do
+    let some expAct := extractNeActOp? (.lut .exp)
+      | throw "extractNeActOp? (.lut .exp) returned none"
+    let some invAct := extractNeActOp? (.lut .inverse)
+      | throw "extractNeActOp? (.lut .inverse) returned none"
+    let some log2Act := extractNeActOp? (.lut .log2)
+      | throw "extractNeActOp? (.lut .log2) returned none"
+    if expAct.eval f16PosZero != f16PosOne then
+      throw s!"exp(+0.0) = {expAct.eval f16PosZero} != 1.0 (0x3c00)"
+    if log2Act.eval f16PosOne != f16PosZero then
+      throw s!"log2(1.0) = {log2Act.eval f16PosOne} != +0.0 (0x0000)"
+    if evalWave4LogScalarFp16 log2Act f16PosOne != f16PosZero then
+      throw s!"log(1.0) = {evalWave4LogScalarFp16 log2Act f16PosOne} != +0.0 (0x0000)"
+    for i in [:65536] do
+      let u := i.toUInt16
+      if f16IsNonPosOrNegInf u then
+        let ev := expAct.eval u
+        if !f16InUnitInterval ev then
+          throw s!"exp({u}) = {ev} outside [0.0, 1.0]"
+      if f16GeOneOrPosInf u then
+        let iv := invAct.eval u
+        if !f16InUnitInterval iv then
+          throw s!"inverse({u}) = {iv} outside [0.0, 1.0]"
+        let l2 := log2Act.eval u
+        if !f16IsNonNegOrPosInf l2 then
+          throw s!"log2({u}) = {l2} negative"
+        let lg := evalWave4LogScalarFp16 log2Act u
+        if !f16IsNonNegOrPosInf lg then
+          throw s!"log({u}) = {lg} negative"
+    pure ()
+  ))
+
+  -- 2. Family 1 (all 7 Reduce* ops): concrete expected FP16 values + bit-exact CoreIR parity + HWX verify.
+  let reduceOpsWithExpected : Array (String × Array UInt16) := #[
+    ("ReduceL1",        #[0x4100, 0x4000, 0x4400, 0x4500]), -- [2.5, 2.0, 4.0, 5.0]
+    ("ReduceL2",        #[0x4020, 0x3e53, 0x4253, 0x4336]), -- [2.0625, 1.581055, 3.162109, 3.605469]
+    ("ReduceMax",       #[0x3800, 0x3e00, 0x4200, 0x4200]), -- [0.5, 1.5, 3.0, 3.0]
+    ("ReduceMean",      #[0xba00, 0x3800, 0x4000, 0x3800]), -- [-0.75, 0.5, 2.0, 0.5]
+    ("ReduceMin",       #[0xc000, 0xb800, 0x3c00, 0xc000]), -- [-2.0, -0.5, 1.0, -2.0]
+    ("ReduceSum",       #[0xbe00, 0x3c00, 0x4400, 0x3c00]), -- [-1.5, 1.0, 4.0, 1.0]
+    ("ReduceSumSquare", #[0x4440, 0x4100, 0x4900, 0x4a80])  -- [4.25, 2.5, 10.0, 13.0]
   ]
-  for opType in reduceOps do
-    tasks := tasks.push (fun () => checkOk s!"wave4 reduce e2e + bit-exact + HWX verify: {opType}" (do
+  let reduceOps : Array String := reduceOpsWithExpected.map Prod.fst
+  for (opType, wantWords) in reduceOpsWithExpected do
+    tasks := tasks.push (fun () => checkOk s!"wave4 reduce e2e + concrete values + bit-exact + HWX verify: {opType}" (do
       let axAttr : Array OnnxAttribute := #[{ name := "axes", attrType := 7, ints := #[-1] }]
       let some (.reduce cop outTy) ← lowerVerifiedReduceOp? opType axAttr none #[1, 2, 2, 2]
         | throw s!"lowerVerifiedReduceOp? returned unexpected result for {opType}"
@@ -103,6 +171,8 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       if yCore.shape != ySpec.shape || tensorValWords yCore != tensorValWords ySpec ||
          yTpl.shape != ySpec.shape || tensorValWords yTpl != tensorValWords ySpec then
         throw s!"CoreIR FP16 bit mismatch for {opType}"
+      if tensorValWords yCore != wantWords then
+        throw s!"concrete expected values mismatch for {opType}: got {(tensorValWords yCore).toList}, want {wantWords.toList}"
       let co ← compileOnnx m { target := .h17, noFuse := true }
       let _ ← verifyCompiledOnnx co
       pure ()
@@ -201,6 +271,21 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         | throw s!"mkWave4CoreGraph failed for Softmax (opset={opset}, axis={axAttrVal})"
       if tensorValWords yCore != tensorValWords ySpec || tensorValWords yTpl != tensorValWords ySpec then
         throw s!"Softmax CoreIR FP16 bit mismatch (opset={opset}, axis={axAttrVal})"
+      let yWords := tensorValWords yCore
+      for w in yWords do
+        if !f16InUnitInterval w then
+          throw s!"Softmax output {w} outside [0.0, 1.0] (opset={opset}, axis={axAttrVal})"
+      -- Concrete float64 reference & row-sum ≈ 1.0 assertions
+      let slices : Array (Array Nat) :=
+        if opset == 17 && axAttrVal == -1 then #[#[0, 1], #[2, 3], #[4, 5], #[6, 7]]
+        else if opset == 17 && axAttrVal == 1 then #[#[0, 4], #[1, 5], #[2, 6], #[3, 7]]
+        else #[#[0, 1, 2, 3, 4, 5, 6, 7]]
+      for sl in slices do
+        let rowIn := sl.map fun i => sample8F64[i]!
+        checkFloatSliceApprox s!"Softmax(opset={opset},axis={axAttrVal})" yWords sl (softmaxRef rowIn) 0.01
+        let rowSum := sl.foldl (fun acc i => acc + f16ToFloat yWords[i]!) 0.0
+        if absF (rowSum - 1.0) > 0.02 then
+          throw s!"Softmax row sum {rowSum} != 1.0 (opset={opset}, axis={axAttrVal}, slice={sl.toList})"
       let co ← compileOnnx m { target := .h17, noFuse := true }
       let _ ← verifyCompiledOnnx co
     -- Verify opset < 13 (default axis = 1 -> 5-step reducing C,H,W) vs opset >= 13 (default axis = -1 -> 5-step reducing W)
@@ -260,10 +345,25 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         | throw s!"mkWave4CoreGraph failed for LogSoftmax (opset={opset}, axis={axAttrVal})"
       if tensorValWords yCore != tensorValWords ySpec || tensorValWords yTpl != tensorValWords ySpec then
         throw s!"LogSoftmax CoreIR FP16 bit mismatch (opset={opset}, axis={axAttrVal})"
+      let yWords := tensorValWords yCore
+      for w in yWords do
+        if !f16IsNonPosOrNegInf w then
+          throw s!"LogSoftmax output {w} > 0.0 (opset={opset}, axis={axAttrVal})"
       if !legacy && axAttrVal == 0 then
         let wantZeros := Array.replicate (shapeProd ty.shape.toList) f16PosZero
-        if tensorValWords yCore != wantZeros then
-          throw s!"LogSoftmax non-legacy size-1 axis=0 expected all f16PosZero words, got {(tensorValWords yCore).toList}"
+        if yWords != wantZeros then
+          throw s!"LogSoftmax non-legacy size-1 axis=0 expected all f16PosZero words, got {yWords.toList}"
+      else
+        let slices : Array (Array Nat) :=
+          if opset == 17 && axAttrVal == -1 then #[#[0, 1], #[2, 3], #[4, 5], #[6, 7]]
+          else if opset == 17 && axAttrVal == 2 then #[#[0, 2], #[1, 3], #[4, 6], #[5, 7]]
+          else #[#[0, 1, 2, 3], #[4, 5, 6, 7]]
+        for sl in slices do
+          let rowIn := sl.map fun i => sample8F64[i]!
+          checkFloatSliceApprox s!"LogSoftmax(opset={opset},axis={axAttrVal})" yWords sl (logSoftmaxRef rowIn) 0.02
+          let expSum := sl.foldl (fun acc i => acc + Float.exp (f16ToFloat yWords[i]!)) 0.0
+          if absF (expSum - 1.0) > 0.02 then
+            throw s!"LogSoftmax sum(exp(y))={expSum} != 1.0 (opset={opset}, axis={axAttrVal}, slice={sl.toList})"
       let co ← compileOnnx m { target := .h17, noFuse := true }
       let _ ← verifyCompiledOnnx co
     -- Verify opset < 13 (default axis = 1 -> reduces #[1,2,3]) vs opset >= 13 (default axis = -1 -> reduces #[3])
@@ -333,6 +433,19 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
           | throw s!"mkWave4CoreGraph failed for {opType}"
         if tensorValWords yCore != tensorValWords ySpec || tensorValWords yTpl != tensorValWords ySpec then
           throw s!"{opType} CoreIR FP16 bit mismatch (axis={axAttrVal}, sel={selLast})"
+        -- Concrete expected index assertions on sample8 (incl. 12-step H-axis C↔H transpose paths)
+        let wantIdxs : Array Nat :=
+          if axAttrVal == 0 then Array.replicate 8 0
+          else if axAttrVal == 3 then
+            if opType == "ArgMax" then #[1, 0, 0, 0] else #[0, 1, 1, 1]
+          else -- axAttrVal == 2 (12-step H-axis C↔H transpose on [1, 2, 2, 2])
+            if opType == "ArgMax" then
+              if selLast == 0 then #[1, 0, 0, 0] else #[1, 0, 1, 0]
+            else
+              if selLast == 0 then #[0, 1, 0, 1] else #[0, 1, 1, 1]
+        let wantWords := wantIdxs.map natToF16Exact
+        if tensorValWords yCore != wantWords then
+          throw s!"{opType} concrete index mismatch (axis={axAttrVal}, sel={selLast}): got {(tensorValWords yCore).toList}, want {wantWords.toList}"
         let co ← compileOnnx m { target := .h17, noFuse := true }
         let _ ← verifyCompiledOnnx co
       -- Runtime tie-breaking: [1, 1, 1, 4] with tied max=3.0 at idx 1,2 and tied min=-2.0 at idx 0,3
@@ -393,6 +506,9 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
         | throw s!"mkWave4CoreGraph failed for {opType} C=1 H-swap"
       if tensorValWords yCoreC1 != tensorValWords ySpecC1 || tensorValWords yTplC1 != tensorValWords ySpecC1 then
         throw s!"{opType} C=1 H-swap CoreIR bit mismatch"
+      let wantC1Idxs : Array Nat := if opType == "ArgMax" then #[1, 0] else #[0, 1]
+      if tensorValWords yCoreC1 != wantC1Idxs.map natToF16Exact then
+        throw s!"{opType} 11-step C=1 H-swap concrete index mismatch: got {(tensorValWords yCoreC1).toList}, want {(wantC1Idxs.map natToF16Exact).toList}"
       let coC1 ← compileOnnx mC1 { target := .h17, noFuse := true }
       let _ ← verifyCompiledOnnx coC1
       -- Constant folding: verify concrete folded INT64 payload value for BOTH select_last_index = 0 and 1,
@@ -514,6 +630,46 @@ public def runVerifiedOpWave4Tests (parallel : Bool := true) : IO (Array TestRes
       #[pbNode "ArgMin" "a0" #["x"] #["y"] #[pbAttrInt "axis" 2]]
     lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { allowViewOps := false }
   ) "allow-view-ops")
+
+  -- 7. Pin pinned PE machine-model (`Vane/Spec/Machine.lean`, `F16Exact`) behavior for exponent-31
+  --    words (`0x7c00` / `0xfc00`) in `ArgMax(+Inf)` / `ArgMin(-Inf)`: `F16Exact.ofBits` decodes
+  --    exponent-31 patterns as the finite extended dyadic binade `±(1 + frac/1024) * 2^16`, so
+  --    `0x7c00 - 0x7c00 = 0x0000` (giving the winning index) while NaN patterns such as `0x7e00`
+  --    decode as `1.5 * 2^16 > 0x7c00` (outside the finite-input theorem scope and unspecified).
+  --    End-to-end ANE silicon behavior on exponent-31 inputs for these ArgMax/ArgMin lowering
+  --    paths has not been measured on device.
+  tasks := tasks.push (fun () => checkOk "wave4: pin F16Exact machine-model behavior for ArgMax(+Inf) / ArgMin(-Inf)" (do
+    let tyInf : TensorType := { shape := #[1, 1, 1, 4], dtype := .fp16 }
+    let posInfVal := mkF16TensorVal [1, 1, 1, 4] #[0x3c00, 0x7c00, 0x4000, 0x7c00] -- [1.0, +Inf, 2.0, +Inf]
+    let negInfVal := mkF16TensorVal [1, 1, 1, 4] #[0x3c00, 0xfc00, 0xc000, 0xfc00] -- [1.0, -Inf, -2.0, -Inf]
+    for (opType, inVal) in #[("ArgMax", posInfVal), ("ArgMin", negInfVal)] do
+      let envInf : Env UInt16 := fun v => if v == 0 then some inVal else none
+      for (selLast, wantWord) in #[(0, natToF16Exact 1), (1, natToF16Exact 3)] do
+        let attrs : Array OnnxAttribute := #[
+          { name := "axis", attrType := 2, i := 3 },
+          { name := "keepdims", attrType := 2, i := 1 },
+          { name := "select_last_index", attrType := 2, i := selLast }
+        ]
+        let gb := pbGraph s!"w4_{opType}_inf_{selLast}"
+          #[pbVI "x" #[1, 1, 1, 4]] #[pbVI "y" #[1, 1, 1, 1]] #[]
+          #[pbNode opType "a_inf" #["x"] #["y"]
+            #[pbAttrInt "axis" 3, pbAttrInt "keepdims" 1, pbAttrInt "select_last_index" selLast]]
+        let low ← lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) { target := .h17, noFuse := true }
+        let some [yCore] := evalCoreFp16Outputs low.coreGraph envInf
+          | throw s!"evalCoreFp16Outputs failed for {opType}(±Inf, sel={selLast})"
+        let some ySpec := evalWave4ArgExtremumFp16 opType attrs true inVal tyInf
+          | throw s!"evalWave4ArgExtremumFp16 failed for {opType}(±Inf, sel={selLast})"
+        if tensorValWords yCore != #[wantWord] || tensorValWords ySpec != #[wantWord] then
+          throw s!"{opType}(±Inf, sel={selLast}) F16Exact pin mismatch: core={(tensorValWords yCore).toList}, spec={(tensorValWords ySpec).toList}, want=[{wantWord}]"
+    pure ()
+  ))
+
+  -- 8. Dedicated e2e negative test for zero-size input dimension (`[1, 0, 2, 2]`) on Reduce*.
+  tasks := tasks.push (fun () => checkErr "wave4 neg: ReduceSum zero-size input dim [1,0,2,2] rejected (e2e)" (do
+    let gb := pbGraph "w4_bad_zero_dim" #[pbVI "x" #[1, 0, 2, 2]] #[pbVI "y" #[1, 0, 2, 1]] #[]
+      #[pbNode "ReduceSum" "r_zero" #["x"] #["y"] #[pbAttrInts "axes" #[-1], pbAttrInt "keepdims" 1]]
+    lowerOnnx (← parseOnnx (pbWrapModel 17 gb)) {}
+  ) "dynamic/invalid dim[1]")
 
   runTasks parallel tasks
 

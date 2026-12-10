@@ -8,8 +8,9 @@ public import Vane.IR.Passes.Decompose
 /-!
 # Proof-Gated Verified ONNX Operator Lowering Registry — Wave 6 (`VerifiedOpWave6`)
 
-Final Wave 6 verified ONNX lowering registry migrating the remaining 16 compute, pooling, linear
-algebra, normalization, gather, and dequantization ONNX operators into proof-gated lowering:
+Wave 6 verified ONNX lowering registry migrating 16 compute, pooling, linear algebra,
+normalization, gather, and dequantization ONNX operators into proof-gated lowering
+(moving the repository from 57 to 73 verified ONNX operators, with 16 remaining legacy operators):
 
 1. Convolution (2): `Conv`, `ConvTranspose`
 2. Spatial & Global Pooling (4): `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool`, `MaxPool`
@@ -66,6 +67,12 @@ def Wave6NodeStep.nodeName (st : Wave6NodeStep) (lbl : String) : String :=
   match st.exactName? with
   | some nm => nm
   | none => if st.suffix.isEmpty then lbl else s!"{lbl}_{st.suffix}"
+
+/-- Join two optional IR node tag segments with `"_"`, omitting empty segments. -/
+def joinWave6Tag (pfx suf : String) : String :=
+  if pfx.isEmpty then suf
+  else if suf.isEmpty then pfx
+  else s!"{pfx}_{suf}"
 
 -- ============================================================================
 -- 1. Family 1: Convolution (`Conv`, `ConvTranspose`)
@@ -318,6 +325,21 @@ def planConvWave6
                         sh := sh, sw := sw, group := group, pads := pads, ho := ho, wo := wo,
                         hasBias := hasBias, outShape := outShape, coreOp := cop
                       }
+
+/-- Build the core `CoreOp.conv` node step for a validated `ConvPlan` given ready 4D SSA inputs
+    `xVid`, `wVid`, optional `bVid?`, and output SSA ID `outVid`. Used directly by `Lower.lean`
+    for standard 2D `Conv` (`suffix := ""`) and as the core step inside 1D/dilated wrappers. -/
+def buildConv2dCoreWave6Steps
+    (plan : ConvPlan) (xVid wVid : ValueId) (bVid? : Option ValueId) (outVid : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let convInps := match bVid? with | some bv => #[xVid, wVid, bv] | none => #[xVid, wVid]
+  let convOutTy : TensorType := { shape := #[1, plan.cout, plan.ho, plan.wo], dtype := .fp16 }
+  (outVid, #[{
+    suffix := if plan.isConv1d then "conv" else ""
+    op := .core plan.coreOp
+    inputs := convInps
+    outputs := #[(outVid, convOutTy)]
+  }], outVid + 1)
 
 /-- Compute concrete ONNX `ConvTranspose` pads `[pT, pL, pB, pR]` and output spatial dims `(ho, wo)`. -/
 def computeConvTransposePadsWave6
@@ -700,6 +722,17 @@ def planLocalPoolWave6
   | _ =>
     .error s!"{kind.opName} requires 4D [1,C,H,W] input, got rank {xShape.size} ({xShape.toList})"
 
+/-- Build the single CoreIR `CoreOp.pool` node step for a validated `LocalPoolPlan`. -/
+def buildLocalPoolWave6Steps (plan : LocalPoolPlan) (xVid outVid : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+  (outVid, #[{
+    suffix := ""
+    op := .core plan.coreOp
+    inputs := #[xVid]
+    outputs := #[(outVid, outTy)]
+  }], outVid + 1)
+
 /-- Validated lowering plan for global spatial pooling (`GlobalAveragePool`, `GlobalMaxPool`). -/
 structure GlobalPoolPlan where
   redOp : ReduceOp
@@ -722,6 +755,17 @@ def planGlobalPoolWave6 (isMax : Bool) (xShape : Array Nat) : Except String Glob
       }
   | _ =>
     .error s!"GlobalPool requires 4D [1,C,H,W] input, got rank {xShape.size} ({xShape.toList})"
+
+/-- Build the single CoreIR `CoreOp.reduce` node step for a validated `GlobalPoolPlan`. -/
+def buildGlobalPoolWave6Steps (plan : GlobalPoolPlan) (xVid outVid : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+  (outVid, #[{
+    suffix := ""
+    op := .core plan.coreOp
+    inputs := #[xVid]
+    outputs := #[(outVid, outTy)]
+  }], outVid + 1)
 
 -- ============================================================================
 -- 3. Family 3: Linear Algebra (`Gemm`, `MatMul`)
@@ -814,6 +858,20 @@ def planGemmWave6
               }
     | _ => .error s!"weight must be 2D, got shape {wShape.toList}"
 
+/-- Build the CoreIR `1×1` dense `CoreOp.conv` node step for a validated `GemmPlan` given input
+    `xVid`, packed weight `wVid`, optional packed bias `bVid?`, and output SSA ID `outVid`. -/
+def buildGemmCoreWave6Steps
+    (plan : GemmPlan) (xVid wVid : ValueId) (bVid? : Option ValueId) (outVid : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let convInps := match bVid? with | some bv => #[xVid, wVid, bv] | none => #[xVid, wVid]
+  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+  (outVid, #[{
+    suffix := ""
+    op := .core plan.coreOp
+    inputs := convInps
+    outputs := #[(outVid, outTy)]
+  }], outVid + 1)
+
 /-- Validated lowering plan for static-weight `MatMul(X, const W)` -> `1×1` `CoreOp.conv`. -/
 structure StaticMatMulPlan where
   cin : Nat
@@ -853,32 +911,67 @@ def planStaticMatMulWave6 (xShape wShape : Array Nat) : Except String StaticMatM
         }
     | _ => .error s!"static MatMul weight must be 2D, got shape {wShape.toList}"
 
+/-- Build the CoreIR `1×1` `CoreOp.conv` node step for a validated `StaticMatMulPlan` given input
+    `xVid`, packed weight `wVid`, and output SSA ID `outVid`. -/
+def buildStaticMatMulCoreWave6Steps
+    (plan : StaticMatMulPlan) (xVid wVid outVid : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+  (outVid, #[{
+    suffix := ""
+    op := .core plan.coreOp
+    inputs := #[xVid, wVid]
+    outputs := #[(outVid, outTy)]
+  }], outVid + 1)
+
 /-- Validated lowering plan for dynamic `MatMul(A, B)` -> `CoreOp.matmul false false 1.0`. -/
 structure DynamicMatMulPlan where
   outShape : Array Nat
   coreOp : CoreOp
   deriving BEq, Inhabited
 
-/-- Compute output shape and `CoreOp.matmul` for dynamic `MatMul(A, B)` on 3D `[H, M, K]` or
-    4D `[1, H, M, K]` / head-stacked `[1, H*M, 1, K]`. Note: inner-K compatibility after
-    preceding `Transpose` fusion is enforced by `CoreFuse` / `LayoutSelect`. -/
+/-- Compute output shape and `CoreOp.matmul` for dynamic `MatMul(A, B)` on 3D `[B, M, K] × [B, K, N]`,
+    4D batched `[1, H, M, K] × [1, H, K, N]` (`M > 1 ∨ K > 1`), or head-stacked 4D
+    `[1, H*M, 1, K] × [1, H*K, 1, N]` (`H_a = H_b = 1`, validated downstream by `LayoutSelect`
+    after `CoreFuse` transpose folding). Enforces leading batch/head equality and inner-K
+    equality fail-closed for all 3D and standard 4D batched shapes. -/
 def planDynamicMatMulWave6 (aShape bShape : Array Nat) : Except String DynamicMatMulPlan :=
   match aShape.toList, bShape.toList with
   | [ha, ma, ka], [hb, kb, nb] =>
     if ha == 0 || ma == 0 || ka == 0 || hb == 0 || kb == 0 || nb == 0 then
       .error s!"MatMul 3D dims must all be > 0 (A={aShape.toList}, B={bShape.toList})"
+    else if ha != hb then
+      .error s!"3D MatMul head/batch count mismatch ({ha} != {hb})"
+    else if ka != kb then
+      .error s!"3D MatMul inner dimension mismatch A.K={ka} != B.K={kb}"
     else
       .ok { outShape := #[ha, ma, nb], coreOp := .matmul false false f16PosOne }
   | [1, ca, ha, wa], [1, cb, hb, wb] =>
     if ca == 0 || ha == 0 || wa == 0 || cb == 0 || hb == 0 || wb == 0 then
       .error s!"MatMul 4D dims must all be > 0 (A={aShape.toList}, B={bShape.toList})"
+    else if ha > 1 || hb > 1 then
+      if ca != cb then
+        .error s!"4D MatMul head count mismatch ({ca} != {cb})"
+      else if wa != hb then
+        .error s!"4D MatMul inner dimension mismatch A.K={wa} != B.K={hb}"
+      else
+        .ok { outShape := #[1, ca, ha, wb], coreOp := .matmul false false f16PosOne }
     else
-      let outShape :=
-        if ha > 1 || hb > 1 then #[1, ca, ha, wb]
-        else #[1, ca, 1, wb]
-      .ok { outShape := outShape, coreOp := .matmul false false f16PosOne }
+      .ok { outShape := #[1, ca, 1, wb], coreOp := .matmul false false f16PosOne }
   | _, _ =>
     .error s!"dynamic MatMul requires matching 3D [H,M,K] or 4D [1,C,H,W] inputs, got A={aShape.toList} B={bShape.toList}"
+
+/-- Build the single CoreIR `CoreOp.matmul` node step for a validated `DynamicMatMulPlan`. -/
+def buildDynamicMatMulWave6Steps
+    (plan : DynamicMatMulPlan) (aVid bVid outVid : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+  (outVid, #[{
+    suffix := ""
+    op := .core plan.coreOp
+    inputs := #[aVid, bVid]
+    outputs := #[(outVid, outTy)]
+  }], outVid + 1)
 
 -- ============================================================================
 -- 4. Family 4: Normalization (`BatchNormalization`, `LayerNormalization`,
@@ -1100,6 +1193,27 @@ def spatialNormCoreTemplates (epsBits : UInt16) : Array (CoreOpTemplate × Bool)
     ({ suffix := "invstd", op := .lut (.lut (.rsqrt 0.0)),      inputRefs := #[5] },    true),
     ({ suffix := "norm",   op := .elemBinary .mul,              inputRefs := #[2, 6] }, false)
   ]
+
+/-- Build the verified 6- or 7-node CoreIR spatial normalization DAG (`mean`, `diff`, `sq`,
+    `var`, optional `vareps`, `invstd`, `norm`) for 4D `[1, C, H, W]` from
+    `spatialNormCoreTemplates epsBits`. Used directly by both `Lower.lean` and the frozen spec. -/
+def buildSpatialNormCoreWave6Steps
+    (xVid : ValueId) (c h w : Nat) (epsBits : UInt16) (tagPrefix : String) (nextId0 : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let xTy : TensorType := { shape := #[1, c, h, w], dtype := .fp16 }
+  let redTy : TensorType := { shape := #[1, c, 1, 1], dtype := .fp16 }
+  let tmpls := spatialNormCoreTemplates epsBits
+  let steps : Array Wave6NodeStep := Array.ofFn (n := tmpls.size) fun k =>
+    let (st, isRed) := tmpls[k.val]
+    let outVid := nextId0 + k.val
+    let inVids := st.inputRefs.map fun r => if r == 0 then xVid else nextId0 + (r - 1)
+    {
+      suffix := joinWave6Tag tagPrefix st.suffix
+      op := .core st.op
+      inputs := inVids
+      outputs := #[(outVid, if isRed then redTy else xTy)]
+    }
+  (nextId0 + tmpls.size - 1, steps, nextId0 + tmpls.size)
 
 /-- Validated lowering plan for ONNX `InstanceNormalization` on 4D `[1, C, H, W]`. -/
 structure InstanceNormPlan where
@@ -1327,6 +1441,65 @@ def planRuntimeGatherWave6
   | _ =>
     .error s!"runtime Gather requires 4D [1,C,H,W] input, got {xShape.toList}"
 
+/-- Structural recursion helper for `buildAxisGatherRunsWave6Steps`:
+    processes coalesced `(start, len)` runs starting at index `ri`, preserving both production
+    optimizations:
+    1. Full-axis run `(0, axisDim)` passes `inVid` directly without emitting a redundant slice;
+    2. Repeated identical `(start, len)` runs reuse the previously emitted slice SSA ID. -/
+def buildAxisGatherRunsAux
+    (inVid : ValueId) (inShape : Array Nat) (dtype : DType) (axis : Nat)
+    (singleRun : Bool) (tagPrefix : String) :
+    Nat → List (Nat × Nat) → Array Wave6NodeStep → List ((Nat × Nat) × ValueId) →
+    Array ValueId → ValueId →
+    Array Wave6NodeStep × List ((Nat × Nat) × ValueId) × Array ValueId × ValueId
+  | _, [], steps, cache, catInps, nextId =>
+    (steps, cache, catInps, nextId)
+  | ri, (start, len) :: rest, steps, cache, catInps, nextId =>
+    if start == 0 && len == inShape.getD axis 0 then
+      buildAxisGatherRunsAux inVid inShape dtype axis singleRun tagPrefix
+        (ri + 1) rest steps cache (catInps.push inVid) nextId
+    else
+      match cache.find? (fun e => e.1 == (start, len)) with
+      | some (_, existingVid) =>
+        buildAxisGatherRunsAux inVid inShape dtype axis singleRun tagPrefix
+          (ri + 1) rest steps cache (catInps.push existingVid) nextId
+      | none =>
+        let sv := nextId
+        let beg := (#[0, 0, 0, 0] : Array Nat).set! axis start
+        let en := inShape.set! axis (start + len)
+        let slTy : TensorType := { shape := inShape.set! axis len, dtype := dtype }
+        let step : Wave6NodeStep := {
+          suffix := if singleRun then tagPrefix else joinWave6Tag tagPrefix s!"sl{ri}"
+          op := .core (.slice beg en #[1, 1, 1, 1])
+          inputs := #[inVid]
+          outputs := #[(sv, slTy)]
+        }
+        buildAxisGatherRunsAux inVid inShape dtype axis singleRun tagPrefix
+          (ri + 1) rest (steps.push step) (((start, len), sv) :: cache) (catInps.push sv) (nextId + 1)
+
+/-- Build the contiguous-run `CoreOp.slice` (+ `CoreOp.concat` when `runs.size >= 2`) steps along
+    `axis ∈ {1, 2, 3}` with full-axis passthrough and repeated-slice deduplication. Used directly
+    by both `Lower.lean` and the frozen spec. -/
+def buildAxisGatherRunsWave6Steps
+    (inVid : ValueId) (inShape : Array Nat) (dtype : DType) (axis : Nat)
+    (runs : Array (Nat × Nat)) (outLen : Nat) (tagPrefix : String) (nextId0 : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId :=
+  let (steps, _, catInps, nextId) :=
+    buildAxisGatherRunsAux inVid inShape dtype axis (runs.size == 1) tagPrefix
+      0 runs.toList #[] [] (Array.mkEmpty runs.size) nextId0
+  if catInps.size == 1 then
+    (catInps[0]!, steps, nextId)
+  else
+    let outVid := nextId
+    let outTy : TensorType := { shape := inShape.set! axis outLen, dtype := dtype }
+    let catStep : Wave6NodeStep := {
+      suffix := tagPrefix
+      op := .core (.concat axis)
+      inputs := catInps
+      outputs := #[(outVid, outTy)]
+    }
+    (outVid, steps.push catStep, nextId + 1)
+
 -- ============================================================================
 -- 6. Family 6: Quantized Dequantization (`DequantizeLinear`)
 -- ============================================================================
@@ -1445,7 +1618,7 @@ def dequantizeLinearStepsWave6
   ]
 
 -- ============================================================================
--- 7. Canonical Sorted Wave 6 Registry List (Final 16 ONNX Ops)
+-- 7. Canonical Sorted Wave 6 Registry List (16 ONNX Ops)
 -- ============================================================================
 
 /-- Strictly sorted canonical list of all 16 Wave 6 ONNX `op_type`s dispatched through the

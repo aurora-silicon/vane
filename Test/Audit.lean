@@ -688,18 +688,21 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.wave4_size1_zero_math, "9ba6f7470b5f00cdc18a27abce758b7d2abc61ae05dcb77a2a5f2004361f9d10"),
   (`Vane.Proofs.wave4_softmax_decompose_eq, "01aeea03bbab4ebf370b7c9f14ad773c8cf96d123224168fc5c60285729cff26"),
   (`Vane.Proofs.wave4_reduce_axes_shape_math, "449ee94ddf2a41477d9511204b84109d3c7f8cbb5f1726dbfd328bfb1f7620c2"),
-  (`Vane.Proofs.wave6_conv_sound, "40bc4c376d02a9e8acd6f8f0171756fa0fb883840e532bd3e6c83b0a388af4e6"),
-  (`Vane.Proofs.wave6_pool_sound, "358deb4042471990621a5de4f140113086c87d1a755f74f38b1c821dcd3033c2"),
-  (`Vane.Proofs.wave6_linear_sound, "e0a923878041137b122f7e6788221b1110c31c51c345a9c11f66a91292a4fcab"),
+  (`Vane.Proofs.wave4_argMaxMin_tensor_bridge, "dc0add5d4b81ca15b2365e4f2f44ec5043c439f3f8b40b6ecbc7fa276fa01d7c"),
+  (`Vane.Proofs.wave4_softmax_math, "52f4c12d58d850fe119c3db8205b6e66d9583eb146ec86f173730e8d78a1512f"),
+  (`Vane.Proofs.wave4_logSoftmax_math, "eb70b1b060ed10dc09eac3180527aa70048f13604a9a554f8e198212df933fef"),
+  (`Vane.Proofs.wave6_conv_sound, "2ff61209b52ddda94aaa1b8eae829b38625292cf44db943015c22ea46693fd70"),
+  (`Vane.Proofs.wave6_pool_sound, "746c7377d3249d03ca45d6169356af6ad09e955836610d75142c40f2f44a84d1"),
+  (`Vane.Proofs.wave6_linear_sound, "f46315675f4130400436a1692340258b8fc9e7aff9e7252e46abd7c749d4d153"),
   (`Vane.Proofs.wave6_batchNorm_sound, "b003ed538114874889b9aa4efe84664019d2514121127f76238909751676808c"),
   (`Vane.Proofs.wave6_layerRmsNorm_sound, "fc18ae95918f7f3df651ea5ec1f1c5f191d34b5af04f07b4c59f882b41928b09"),
-  (`Vane.Proofs.wave6_instanceGroupNorm_sound, "17cabccf0637c2c7450f9463e13dcd654cdbc58a5987a866d6562d45dbf98617"),
-  (`Vane.Proofs.wave6_gather_sound, "fbe491bd2bb845baccbc0fbb4984fb68e25ebeb2f90415c0834e9906cb9eae1a"),
+  (`Vane.Proofs.wave6_instanceGroupNorm_sound, "b9f2c09bc220b157e957bac2ceda3df4a9adb9b026fe990289d17ad70f0e15cb"),
+  (`Vane.Proofs.wave6_gather_sound, "63767c8bef1c6b57bc82d6858752540fa2a849e770f0aab9c78f4e25d0be34cd"),
   (`Vane.Proofs.wave6_dequantizeLinear_sound, "6e060641d6d8a4f4f99bcf95022dd1e7932db84753c7ca72ddbd62ad48137b1f"),
   (`Vane.Proofs.verifiedOnnxOpsWave6_nodup, "f3d41206343daaa8234eac54ae969e697988df9dbfd058b78d0d77960869c553"),
   (`Vane.Proofs.verifiedOnnxOpsWave6_disjoint, "8ebf3517c89a6d84462b2c2eac6da21a33e72a3df39f4654b8141b12c154dc63"),
-  (`Vane.Proofs.verifiedOnnxOpsWave6_complete, "d3f0adb1d32dc0d8ebaa3d3d75af58266c030ddb090c3c30ab99522f7b53eccb"),
-  (`Vane.Proofs.wave6_nonvacuous, "117388fb3ad61180e68efd49698df5b9d519cbfe531c9837e36709a65f7404a3")
+  (`Vane.Proofs.verifiedOnnxOpsWave6_complete, "8cefb4265e6c346f56b7bd5452f37077b602319744f42d046dc95c6ff0ae4cef"),
+  (`Vane.Proofs.wave6_nonvacuous, "b79e936c0a0f5b03a44be405bd101a1ebc5bd17aee408cb081a17872ba6d40df")
 ]
 
 structure Report where

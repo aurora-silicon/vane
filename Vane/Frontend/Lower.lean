@@ -410,14 +410,31 @@ private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
   else s!"{nd.opType.toLower}_{idx}"
 
-private def joinWave6Tag (pfx suf : String) : String :=
-  if pfx.isEmpty then suf
-  else if suf.isEmpty then pfx
-  else s!"{pfx}_{suf}"
+-- Callers must pass non-empty `steps` (`steps.size > 0`, since `outVid := baseId + steps.size - 1`).
+private def emitTypedCoreSteps (lbl : String) (xVid baseId : ValueId)
+    (steps : Array TypedCoreStep)
+    (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) :
+    Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId × ValueId :=
+  let (nodes', tyOf') := (List.range steps.size).foldl (fun (accN, accT) k =>
+    let step := steps[k]!
+    let stepVid := baseId + k
+    let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+    (accN.push { name := step.nodeName lbl, op := .core step.op, inputs := stepInps, outputs := #[(stepVid, step.outTy)] },
+     accT.push (stepVid, step.outTy))
+  ) (nodes, tyOf)
+  (nodes', tyOf', baseId + steps.size, baseId + steps.size - 1)
+
+private def emitWave6NodeSteps (lbl : String) (steps : Array Wave6NodeStep)
+    (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) :
+    Array (IRNode HighOp) × Array (ValueId × TensorType) :=
+  steps.foldl (fun (accN, accT) step =>
+    (accN.push { name := step.nodeName lbl, op := step.op, inputs := step.inputs, outputs := step.outputs },
+     step.outputs.foldl (fun t p => t.push p) accT)
+  ) (nodes, tyOf)
 
 /-- Lower rectangular `DepthToSpace` (`blocksize = (sH, sW)`, `mode ∈ {"DCR", "CRD"}`) on
     4D `[1, C, H, W]` (`C % (sH * sW) == 0`) into pure `Wave6NodeStep`s with 64B-aligned
-    `<= 128` T-mode tiling. Shared by Wave 5 `DepthToSpace` and Wave 6 `ConvTranspose`. -/
+    `<= 128` T-mode tiling. Shared by `DepthToSpace` and Wave 6 `ConvTranspose`. -/
 private def emitRectDepthToSpaceSteps
     (xVid0 : ValueId) (xTy0 : TensorType) (c h w sH sW : Nat) (mode tagPrefix : String)
     (nextId0 : ValueId) :
@@ -607,17 +624,7 @@ private def emitRectDepthToSpaceIR
   let (outVid, steps, nextId) ← match emitRectDepthToSpaceSteps xVid0 xTy0 c h w sH sW mode "" nextId0 with
     | .ok r => pure r
     | .error e => throw s!"{ctx}: {e}"
-  let mut nodes := nodes0
-  let mut tyOf := tyOf0
-  for step in steps do
-    nodes := nodes.push {
-      name := step.nodeName lbl
-      op := step.op
-      inputs := step.inputs
-      outputs := step.outputs
-    }
-    for p in step.outputs do
-      tyOf := tyOf.push p
+  let (nodes, tyOf) := emitWave6NodeSteps lbl steps nodes0 tyOf0
   pure (outVid, nodes, tyOf, nextId)
 
 /-- Lower ONNX `DepthToSpace` (`blocksize = b >= 2`, `mode ∈ {"DCR", "CRD"}`) on 4D `[1, C, H, W]`
@@ -629,8 +636,9 @@ private def emitDepthToSpaceIR
     Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) :=
   emitRectDepthToSpaceIR xVid0 xTy0 c h w b b mode lbl ctx nodes0 tyOf0 nextId0
 
-/-- Lower verified ONNX `ConvTranspose` via `planConvTransposeWave6` + `computePolyphaseAxisGeometryWave6`
-    + `emitRectDepthToSpaceSteps` into `Wave6NodeStep`s (zero `nd`/`ctx`/`lbl` dependence). -/
+/-- Lower Wave 6 ONNX `ConvTranspose` via `planConvTransposeWave6` + `computePolyphaseAxisGeometryWave6`
+    + `emitRectDepthToSpaceSteps` into `Wave6NodeStep`s (zero `nd`/`ctx`/`lbl` dependence).
+    Plan/pad/polyphase-axis geometry is proved; host-side packing & tiling are outside semantic proof scope. -/
 private def buildConvTransposeWave6Steps
     (attrs : Array OnnxAttribute) (inps : Array String) (allowViewOps : Bool)
     (consts : Array (String × RawConst)) (xVid0 : ValueId) (xTy0 : TensorType)
@@ -1844,26 +1852,6 @@ private def findBypassedReshape4D
       | _ => pure ()
   return none
 
-/-- Emit the verified 6/7-op `spatialNormCoreTemplates` sequence for 4D `[1, C, H, W]` spatial norm. -/
-private def emitSpatialNormWave6Steps
-    (xVid : ValueId) (c h w : Nat) (epsBits : UInt16) (tagPrefix : String) (nextId0 : ValueId) :
-    ValueId × Array Wave6NodeStep × ValueId := Id.run do
-  let xTy : TensorType := { shape := #[1, c, h, w], dtype := .fp16 }
-  let redTy : TensorType := { shape := #[1, c, 1, 1], dtype := .fp16 }
-  let tmpls := spatialNormCoreTemplates epsBits
-  let mut steps : Array Wave6NodeStep := Array.mkEmpty tmpls.size
-  for k in [:tmpls.size] do
-    let (st, isRed) := tmpls[k]!
-    let outVid := nextId0 + k
-    let inVids := st.inputRefs.map fun r => if r == 0 then xVid else nextId0 + (r - 1)
-    steps := steps.push {
-      suffix := joinWave6Tag tagPrefix st.suffix
-      op := .core st.op
-      inputs := inVids
-      outputs := #[(outVid, if isRed then redTy else xTy)]
-    }
-  return (nextId0 + tmpls.size - 1, steps, nextId0 + tmpls.size)
-
 /-- Inspect the logical shape of a normalization parameter (`scale` or `B`) from `consts` or runtime `valOf`. -/
 private def lookupParamShapeWave6
     (consts : Array (String × RawConst)) (valOf : Array (String × ValueId))
@@ -1961,8 +1949,10 @@ private def emitChannelAffineWave6Steps
     curVid := bv
   pure (curVid, steps, nextId, sfUsed, sfCounted)
 
-/-- Lower verified ONNX `InstanceNormalization` or `GroupNormalization` via `planInstanceNormWave6` /
-    `planGroupNormWave6` into pure `Wave6NodeStep`s (zero `nd`/`ctx`/`lbl` dependence). -/
+/-- Lower Wave 6 ONNX `InstanceNormalization` or `GroupNormalization` via `planInstanceNormWave6` /
+    `planGroupNormWave6` + `buildSpatialNormCoreWave6Steps` into pure `Wave6NodeStep`s
+    (zero `nd`/`ctx`/`lbl` dependence). Spatial norm core is proved; `G < C` reshape wrapper and
+    per-channel affine tails are outside semantic proof scope. -/
 private def buildInstanceOrGroupNormWave6Steps
     (isGroup : Bool) (attrs : Array OnnxAttribute) (inps : Array String) (outputs : Array String)
     (allowViewOps : Bool) (xVid : ValueId) (xTy : TensorType)
@@ -1977,14 +1967,14 @@ private def buildInstanceOrGroupNormWave6Steps
   let bDims ← lookupParamShapeWave6 consts valOf tyOf inps[2]! "B"
   if !isGroup then
     let plan ← planInstanceNormWave6 attrs xTy.shape scDims bDims
-    let (normVid, spSteps, nid1) := emitSpatialNormWave6Steps xVid plan.c plan.h plan.w plan.epsBits "" nextId0
+    let (normVid, spSteps, nid1) := buildSpatialNormCoreWave6Steps xVid plan.c plan.h plan.w plan.epsBits "" nextId0
     let (outVid, affSteps, nid2, sfU, sfC) ← emitChannelAffineWave6Steps normVid plan.c plan.h plan.w
       inps[1]! inps[2]! "" consts valOf tyOf nid1 sfUsed0 sfCounted0
     pure (outVid, spSteps ++ affSteps, nid2, sfU, sfC)
   else
     let plan ← planGroupNormWave6 attrs xTy.shape scDims bDims allowViewOps
     if plan.degenerateToIN then
-      let (normVid, spSteps, nid1) := emitSpatialNormWave6Steps xVid plan.c plan.h plan.w plan.epsBits "" nextId0
+      let (normVid, spSteps, nid1) := buildSpatialNormCoreWave6Steps xVid plan.c plan.h plan.w plan.epsBits "" nextId0
       let (outVid, affSteps, nid2, sfU, sfC) ← emitChannelAffineWave6Steps normVid plan.c plan.h plan.w
         inps[1]! inps[2]! "" consts valOf tyOf nid1 sfUsed0 sfCounted0
       pure (outVid, spSteps ++ affSteps, nid2, sfU, sfC)
@@ -1995,7 +1985,7 @@ private def buildInstanceOrGroupNormWave6Steps
       let mut steps : Array Wave6NodeStep := #[{
         suffix := "grp_in", op := .core (.reshape plan.groupShape), inputs := #[xVid], outputs := #[(xGVid, gTy)]
       }]
-      let (normGVid, spSteps, nid2) := emitSpatialNormWave6Steps xGVid plan.numGroups plan.gh plan.w plan.epsBits "gn" (xGVid + 1)
+      let (normGVid, spSteps, nid2) := buildSpatialNormCoreWave6Steps xGVid plan.numGroups plan.gh plan.w plan.epsBits "gn" (xGVid + 1)
       steps := steps ++ spSteps
       if !plan.isPerChannel then
         let (affGVid, affSteps, nid3, sfU, sfC) ← emitChannelAffineWave6Steps normGVid plan.numGroups plan.gh plan.w
@@ -2015,51 +2005,6 @@ private def buildInstanceOrGroupNormWave6Steps
           inps[1]! inps[2]! "" consts valOf tyOf (normCVid + 1) sfUsed0 sfCounted0
         pure (outVid, steps ++ affSteps, nid4, sfU, sfC)
 
-
-/-- Emit contiguous-run `CoreOp.slice` (+ `CoreOp.concat` when `runs.size >= 2`) along `axis ∈ {1, 2, 3}`
-    as pure `Wave6NodeStep`s, deduplicating identical `(start, len)` slices. -/
-private def emitAxisGatherRunsWave6Steps
-    (inVid : ValueId) (inShape : Array Nat) (dtype : DType) (axis : Nat)
-    (runs : Array (Nat × Nat)) (outLen : Nat) (tagPrefix : String) (nextId0 : ValueId) :
-    ValueId × Array Wave6NodeStep × ValueId := Id.run do
-  let mut steps : Array Wave6NodeStep := #[]
-  let mut nextId := nextId0
-  let mut sliceCache : Array ((Nat × Nat) × ValueId) := #[]
-  let mut catInps : Array ValueId := Array.mkEmpty runs.size
-  for ri in [:runs.size] do
-    let run := runs[ri]!
-    let (start, len) := run
-    if start == 0 && len == inShape[axis]! then
-      catInps := catInps.push inVid
-    else
-      match sliceCache.find? (fun e => e.1 == run) with
-      | some (_, existingVid) =>
-        catInps := catInps.push existingVid
-      | none =>
-        let sv := nextId; nextId := nextId + 1
-        let beg := (#[0, 0, 0, 0] : Array Nat).set! axis start
-        let en := inShape.set! axis (start + len)
-        let slTy : TensorType := { shape := inShape.set! axis len, dtype := dtype }
-        steps := steps.push {
-          suffix := if runs.size == 1 then tagPrefix else joinWave6Tag tagPrefix s!"sl{ri}"
-          op := .core (.slice beg en #[1, 1, 1, 1])
-          inputs := #[inVid]
-          outputs := #[(sv, slTy)]
-        }
-        sliceCache := sliceCache.push (run, sv)
-        catInps := catInps.push sv
-  if catInps.size == 1 then
-    return (catInps[0]!, steps, nextId)
-  else
-    let outVid := nextId; nextId := nextId + 1
-    let outTy : TensorType := { shape := inShape.set! axis outLen, dtype := dtype }
-    steps := steps.push {
-      suffix := tagPrefix
-      op := .core (.concat axis)
-      inputs := catInps
-      outputs := #[(outVid, outTy)]
-    }
-    return (outVid, steps, nextId)
 
 /-- Lower arbitrary unaligned 4D Gather along axis 3 (`W`) via `<= 128`-tiled `H <-> W` transpose,
     axis-2 contiguous-run `slice` + `concat`, and inverse `H <-> W` transpose into `Wave6NodeStep`s. -/
@@ -2128,7 +2073,7 @@ private def emitGatherAxis3TiledWave6Steps
         outputs := #[(cv, cTy)]
       }
       trInV := cv
-    let (gTrV, gSteps, nid2) := emitAxisGatherRunsWave6Steps trInV #[1, c, w, bh] xTy0.dtype 2
+    let (gTrV, gSteps, nid2) := buildAxisGatherRunsWave6Steps trInV #[1, c, w, bh] xTy0.dtype 2
       runs wOut s!"{tag}_g" nextId
     steps := steps ++ gSteps; nextId := nid2
     let mut bandOutV : ValueId := gTrV
@@ -2246,8 +2191,9 @@ private def buildGatherConstWave6
       pure (RawConstPayload.inlineF64 out)
   pure { name := out0, dims := outShape, payload := outPayload }
 
-/-- Lower verified runtime 4D `Gather` via `planRuntimeGatherWave6` into `Wave6NodeStep`s
-    (`none` output `ValueId` signals zero-cost identity alias elision). -/
+/-- Lower Wave 6 runtime 4D `Gather` via `planRuntimeGatherWave6` into `Wave6NodeStep`s
+    (`none` output `ValueId` signals zero-cost identity alias elision). Direct `buildAxisGatherRunsWave6Steps`
+    is proved; unaligned axis-3 tiled `Gather` (`emitGatherAxis3TiledWave6Steps`) is outside semantic proof scope. -/
 private def buildGatherRuntimeWave6Steps
     (attrs : Array OnnxAttribute) (xVid : ValueId) (xTy : TensorType)
     (idxDims : Array Nat) (rawIdx : Array Int) (allowViewOps : Bool) (nextId0 : ValueId) :
@@ -2256,18 +2202,19 @@ private def buildGatherRuntimeWave6Steps
   if plan.isIdentityElide then
     return (none, #[], nextId0)
   if plan.axis == 1 || plan.axis == 2 then
-    let (outVid, steps, nid') := emitAxisGatherRunsWave6Steps xVid xTy.shape xTy.dtype plan.axis
+    let (outVid, steps, nid') := buildAxisGatherRunsWave6Steps xVid xTy.shape xTy.dtype plan.axis
       plan.runs plan.normIdx.size "" nextId0
     pure (some outVid, steps, nid')
   else
     let (outVid, steps, nid') :=
       if plan.directWAligned then
-        emitAxisGatherRunsWave6Steps xVid xTy.shape xTy.dtype 3 plan.runs plan.normIdx.size "" nextId0
+        buildAxisGatherRunsWave6Steps xVid xTy.shape xTy.dtype 3 plan.runs plan.normIdx.size "" nextId0
       else
         emitGatherAxis3TiledWave6Steps xVid xTy plan.runs plan.normIdx.size nextId0
     pure (some outVid, steps, nid')
 
-/-- Pack verified `Gemm` weights/bias and emit `Wave6NodeStep`s via `planGemmWave6`. -/
+/-- Pack Wave 6 `Gemm` weights/bias (host-side FP64) and emit `Wave6NodeStep`s via `planGemmWave6`
+    + `buildGemmCoreWave6Steps`. -/
 private def buildGemmWave6Steps
     (attrs : Array OnnxAttribute) (inps : Array String) (xVid : ValueId) (xTy : TensorType)
     (consts : Array (String × RawConst)) (nextId0 : ValueId)
@@ -2308,7 +2255,7 @@ private def buildGemmWave6Steps
   let wVid := nextId; nextId := nextId + 1
   let wTy : TensorType := { shape := #[plan.cout, plan.cin, 1, 1], dtype := .f32 }
   steps := steps.push { suffix := "w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)] }
-  let mut convInps : Array ValueId := #[xVid, wVid]
+  let mut bVid? : Option ValueId := none
   if let some cRaw := cRaw? then
     let bF64 : Array Float :=
       if cRaw.size == 1 then Array.replicate plan.cout (plan.beta * cRaw[0]!)
@@ -2316,13 +2263,12 @@ private def buildGemmWave6Steps
     let bVid := nextId; nextId := nextId + 1
     let bTy : TensorType := { shape := #[plan.cout], dtype := .f32 }
     steps := steps.push { suffix := "b", op := .core (.const (.f32 bF64)), inputs := #[], outputs := #[(bVid, bTy)] }
-    convInps := convInps.push bVid
-  let outVid := nextId; nextId := nextId + 1
-  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
-  steps := steps.push { suffix := "", op := .core plan.coreOp, inputs := convInps, outputs := #[(outVid, outTy)] }
-  pure (outVid, steps, nextId, sfUsed, sfCounted)
+    bVid? := some bVid
+  let (outVid, coreSteps, nextId') := buildGemmCoreWave6Steps plan xVid wVid bVid? nextId
+  pure (outVid, steps ++ coreSteps, nextId', sfUsed, sfCounted)
 
-/-- Pack verified static-weight `MatMul` and emit `Wave6NodeStep`s via `planStaticMatMulWave6`. -/
+/-- Pack Wave 6 static-weight `MatMul` (host-side FP64) and emit `Wave6NodeStep`s via
+    `planStaticMatMulWave6` + `buildStaticMatMulCoreWave6Steps`. -/
 private def buildStaticMatMulWave6Steps
     (xVid : ValueId) (xTy : TensorType) (bc : RawConst) (wName : String)
     (nextId0 : ValueId) (sfUsed0 : Nat) (sfCounted0 : Array String) :
@@ -2340,17 +2286,14 @@ private def buildStaticMatMulWave6Steps
         arr := arr.set! (o * plan.cin + c) bRaw[c * plan.cout + o]!
     return arr
   let wVid := nextId0
-  let outVid := nextId0 + 1
   let wTy : TensorType := { shape := #[plan.cout, plan.cin, 1, 1], dtype := .f32 }
-  let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
-  let steps : Array Wave6NodeStep := #[
-    { suffix := "w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)] },
-    { suffix := "", op := .core plan.coreOp, inputs := #[xVid, wVid], outputs := #[(outVid, outTy)] }
-  ]
-  pure (outVid, steps, nextId0 + 2, sfUsed, sfCounted)
+  let (outVid, coreSteps, nextId') := buildStaticMatMulCoreWave6Steps plan xVid wVid (nextId0 + 1)
+  let steps : Array Wave6NodeStep :=
+    #[{ suffix := "w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)] }] ++ coreSteps
+  pure (outVid, steps, nextId', sfUsed, sfCounted)
 
-/-- Lower verified `DequantizeLinear` via `planDequantizeLinearWave6` + `expandZeroPointsWave6`
-    + `dequantizeLinearStepsWave6`. -/
+/-- Lower Wave 6 `DequantizeLinear` via `planDequantizeLinearWave6` + `expandZeroPointsWave6`
+    + `dequantizeLinearStepsWave6` (host-side `materializeExactScales` is outside semantic proof scope). -/
 private def buildDequantizeLinearWave6Steps
     (attrs : Array OnnxAttribute) (inps : Array String) (consts : Array (String × RawConst))
     (nextId0 : ValueId) : Except String (ValueId × Array Wave6NodeStep × ValueId) := do
@@ -2408,7 +2351,9 @@ private def expandDilatedConvWeightWave6 (plan : ConvPlan) (wRaw : Array Float) 
             arr := arr.set! dstIdx wRaw[srcIdx]!
     return arr
 
-/-- Build the `Wave6NodeStep`s for verified `Conv` (1D/2D, standard or dilated, optional bias). -/
+/-- Build the `Wave6NodeStep`s for Wave 6 `Conv` (1D/2D, standard or dilated, optional bias).
+    Standard 2D core step (`buildConv2dCoreWave6Steps`) is proved; 1D reshape wrapper and dilated
+    weight expansion are outside semantic proof scope. -/
 private def buildConvEmitWave6Steps
     (plan : ConvPlan) (xVid0 : ValueId) (xDType : DType)
     (wVid0? : Option (ValueId × DType)) (wExp? : Option (Array Float))
@@ -2441,15 +2386,9 @@ private def buildConvEmitWave6Steps
           |>.push { suffix := "w4d", op := .core (.reshape w4Ty.shape), inputs := #[wVid0], outputs := #[(w4Vid, w4Ty)] }
         pure (x4Vid, w4Vid)
       else pure (xVid0, wVid0)
-  let convInps := match bVid? with | some bv => #[xVid, wVid, bv] | none => #[xVid, wVid]
-  let convOutVid := nextId; nextId := nextId + 1
-  let convOutTy : TensorType := { shape := #[1, plan.cout, plan.ho, plan.wo], dtype := .fp16 }
-  steps := steps.push {
-    suffix := if plan.isConv1d then "conv" else ""
-    op := .core plan.coreOp
-    inputs := convInps
-    outputs := #[(convOutVid, convOutTy)]
-  }
+  let (convOutVid, coreSteps, nextId1) := buildConv2dCoreWave6Steps plan xVid wVid bVid? nextId
+  steps := steps ++ coreSteps
+  nextId := nextId1
   if plan.isConv1d then
     let out3Vid := nextId; nextId := nextId + 1
     let out3Ty : TensorType := { shape := plan.outShape, dtype := .fp16 }
@@ -3650,20 +3589,11 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
         let some steps ← (lowerVerifiedLogSoftmaxOp? nd.opType nd.attributes legacySoftmax opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
           | throw s!"{ctx}: internal error: verified LogSoftmax returned none"
-        let baseId := nextId
-        for k in [:steps.size] do
-          let step := steps[k]!
-          let stepVid := baseId + k
-          let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
-          nodes := nodes.push {
-            name := step.nodeName lbl
-            op := .core step.op
-            inputs := stepInps
-            outputs := #[(stepVid, step.outTy)]
-          }
-          tyOf := tyOf.push (stepVid, step.outTy)
-        nextId := baseId + steps.size
-        valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+        let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+        nodes := nodes'
+        tyOf := tyOf'
+        nextId := nextId'
+        valOf := setAssoc valOf out0 outVid
       else if (parseArgExtremumOp? nd.opType).isSome then
         if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
         let some va ← (validateArgExtremumAttrs? nd.opType nd.attributes).mapError fun e => s!"{ctx}: {e}"
@@ -3701,23 +3631,17 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
           let some steps ← (lowerVerifiedArgExtremumOp? nd.opType nd.attributes opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
             | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
-          let baseId := nextId
-          for k in [:steps.size] do
-            let step := steps[k]!
-            let stepVid := baseId + k
-            let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
-            nodes := nodes.push {
-              name := step.nodeName lbl
-              op := .core step.op
-              inputs := stepInps
-              outputs := #[(stepVid, step.outTy)]
-            }
-            tyOf := tyOf.push (stepVid, step.outTy)
-          nextId := baseId + steps.size
-          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+          let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nextId'
+          valOf := setAssoc valOf out0 outVid
       else if let some convOp := parseConvOp? nd.opType then
         -- Proof-gated Wave 6 convolution lowering (`Conv`, `ConvTranspose`):
-        -- validated by `Vane.Proofs.wave6_conv_sound`.
+        -- 2D standard `Conv` plan/shape + core step (`buildConv2dCoreWave6Steps`) and
+        -- `ConvTranspose` plan/pad/polyphase-axis geometry validated by `Vane.Proofs.wave6_conv_sound`.
+        -- Outside semantic proof scope: `Conv1d` reshape wrapper, dilated `Conv` host-side FP64
+        -- weight expansion, and `ConvTranspose` host-side polyphase packing / `DepthToSpace` tiling.
         match convOp with
         | .conv =>
           if inps.size < 2 then throw s!"{ctx}: expected at least 2 inputs (X, W)"
@@ -3756,15 +3680,9 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let (outVid, steps, nid') ← match buildConvEmitWave6Steps plan xVid0 xTy0.dtype none (some wExp) bVid? nextId with
               | .ok r => pure r
               | .error e => throw s!"{ctx}: {e}"
-            for step in steps do
-              nodes := nodes.push {
-                name := step.nodeName lbl
-                op := step.op
-                inputs := step.inputs
-                outputs := step.outputs
-              }
-              for p in step.outputs do
-                tyOf := tyOf.push p
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
             nextId := nid'
             valOf := setAssoc valOf out0 outVid
           else
@@ -3787,15 +3705,9 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let (outVid, steps, nid') ← match buildConvEmitWave6Steps plan xVid0 xTy0.dtype (some (wVid0, wTy0.dtype)) none bVid? nextId with
               | .ok r => pure r
               | .error e => throw s!"{ctx}: {e}"
-            for step in steps do
-              nodes := nodes.push {
-                name := step.nodeName lbl
-                op := step.op
-                inputs := step.inputs
-                outputs := step.outputs
-              }
-              for p in step.outputs do
-                tyOf := tyOf.push p
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
             nextId := nid'
             valOf := setAssoc valOf out0 outVid
         | .convTranspose =>
@@ -3806,20 +3718,15 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             match buildConvTransposeWave6Steps nd.attributes inps opts.allowViewOps consts xVid0 xTy0 nextId sfUsed sfCounted with
             | .ok r => pure r
             | .error e => throw s!"{ctx}: {e}"
-          for step in steps do
-            nodes := nodes.push {
-              name := step.nodeName lbl
-              op := step.op
-              inputs := step.inputs
-              outputs := step.outputs
-            }
-            for p in step.outputs do
-              tyOf := tyOf.push p
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
           nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
           valOf := setAssoc valOf out0 outVid
       else if let some poolOp := parsePoolOp? nd.opType then
         -- Proof-gated Wave 6 pooling lowering (`MaxPool`, `AveragePool`, `GlobalAveragePool`,
-        -- `GlobalMaxPool`): validated by `Vane.Proofs.wave6_pool_sound`.
+        -- `GlobalMaxPool`): plan/shape + emitted step (`buildLocalPoolWave6Steps`,
+        -- `buildGlobalPoolWave6Steps`) validated by `Vane.Proofs.wave6_pool_sound`.
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
         match poolOp with
@@ -3828,34 +3735,30 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           let plan ← match planLocalPoolWave6 opts.target kind nd.attributes xTy.shape with
             | .ok p => pure p
             | .error e => throw s!"{ctx}: {e}"
-          let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
-          nodes := nodes.push {
-            name := lbl
-            op := .core plan.coreOp
-            inputs := #[xVid]
-            outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
+          let (outVid, steps, nid') := buildLocalPoolWave6Steps plan xVid nextId
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'
           valOf := setAssoc valOf out0 outVid
         | .globalAveragePool | .globalMaxPool =>
           let isMax : Bool := match poolOp with | .globalMaxPool => true | _ => false
           let plan ← match planGlobalPoolWave6 isMax xTy.shape with
             | .ok p => pure p
             | .error e => throw s!"{ctx}: {e}"
-          let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
-          nodes := nodes.push {
-            name := lbl
-            op := .core plan.coreOp
-            inputs := #[xVid]
-            outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
+          let (outVid, steps, nid') := buildGlobalPoolWave6Steps plan xVid nextId
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'
           valOf := setAssoc valOf out0 outVid
       else if let some linOp := parseLinearOp? nd.opType then
         -- Proof-gated Wave 6 linear lowering (`Gemm`, `MatMul`):
-        -- validated by `Vane.Proofs.wave6_linear_sound`.
+        -- plan/shape + core emitted steps (`buildGemmCoreWave6Steps`,
+        -- `buildStaticMatMulCoreWave6Steps`, `buildDynamicMatMulWave6Steps`) validated by
+        -- `Vane.Proofs.wave6_linear_sound`.
+        -- Outside semantic proof scope: host-side FP64 weight transposition / alpha-beta packing
+        -- for `Gemm` and static-weight `MatMul`, and head-stacked 4D (`H_a = H_b = 1`) dynamic `MatMul`.
         match linOp with
         | .gemm =>
           if inps.size < 2 then throw s!"{ctx}: expected at least 2 inputs"
@@ -3864,15 +3767,9 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             match buildGemmWave6Steps nd.attributes inps xVid xTy consts nextId sfUsed sfCounted with
             | .ok r => pure r
             | .error e => throw s!"{ctx}: {e}"
-          for step in steps do
-            nodes := nodes.push {
-              name := step.nodeName lbl
-              op := step.op
-              inputs := step.inputs
-              outputs := step.outputs
-            }
-            for p in step.outputs do
-              tyOf := tyOf.push p
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
           nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
           valOf := setAssoc valOf out0 outVid
         | .matMul =>
@@ -3884,15 +3781,9 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
               match buildStaticMatMulWave6Steps xVid xTy bc inps[1]! nextId sfUsed sfCounted with
               | .ok r => pure r
               | .error e => throw s!"{ctx}: {e}"
-            for step in steps do
-              nodes := nodes.push {
-                name := step.nodeName lbl
-                op := step.op
-                inputs := step.inputs
-                outputs := step.outputs
-              }
-              for p in step.outputs do
-                tyOf := tyOf.push p
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
             nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
             valOf := setAssoc valOf out0 outVid
           | none =>
@@ -3903,21 +3794,23 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             let plan ← match planDynamicMatMulWave6 aTy.shape bTy.shape with
               | .ok p => pure p
               | .error e => throw s!"{ctx}: {e}"
-            let outVid := nextId; nextId := nextId + 1
-            let outTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
-            nodes := nodes.push {
-              name := lbl
-              op := .core plan.coreOp
-              inputs := #[aVid, bVid]
-              outputs := #[(outVid, outTy)]
-            }
-            tyOf := tyOf.push (outVid, outTy)
+            let (outVid, steps, nid') := buildDynamicMatMulWave6Steps plan aVid bVid nextId
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
+            nextId := nid'
             valOf := setAssoc valOf out0 outVid
       else if let some normOp := parseNormOp? nd.opType then
         -- Proof-gated Wave 6 normalization lowering (`BatchNormalization`, `LayerNormalization`,
         -- `RMSNormalization`, `SimplifiedLayerNormalization`, `InstanceNormalization`,
-        -- `GroupNormalization`): validated by `Vane.Proofs.wave6_batchNorm_sound`,
-        -- `wave6_layerRmsNorm_sound`, and `wave6_instanceGroupNorm_sound`.
+        -- `GroupNormalization`):
+        -- plans/shapes + fixed 4D `decomposeNode` structural pinning validated by
+        -- `Vane.Proofs.wave6_batchNorm_sound` and `wave6_layerRmsNorm_sound`; 6/7-step spatial
+        -- norm core (`buildSpatialNormCoreWave6Steps`) + `GroupNormalization` reshape element-count
+        -- preservation validated by `Vane.Proofs.wave6_instanceGroupNorm_sound`.
+        -- Outside semantic proof scope: `GroupNormalization` (`G < C`) reshape wrapper,
+        -- `InstanceNormalization`/`GroupNormalization` per-channel affine tails, `BatchNormalization`
+        -- host-side `computeBNAffineF64`, and 3D BN reshape wrapper.
         match normOp with
         | .batchNorm =>
           if inps.size < 5 then throw s!"{ctx}: expected 5 inputs (X, scale, B, mean, var)"
@@ -4101,20 +3994,18 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             match buildInstanceOrGroupNormWave6Steps isGroup nd.attributes inps nd.outputs opts.allowViewOps xVid xTy consts valOf tyOf nextId sfUsed sfCounted with
             | .ok r => pure r
             | .error e => throw s!"{ctx}: {e}"
-          for step in steps do
-            nodes := nodes.push {
-              name := step.nodeName lbl
-              op := step.op
-              inputs := step.inputs
-              outputs := step.outputs
-            }
-            for p in step.outputs do
-              tyOf := tyOf.push p
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
           nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
           valOf := setAssoc valOf out0 outVid
       else if isVerifiedGatherOp nd.opType then
         -- Proof-gated Wave 6 `Gather` lowering (constant folding + verified runtime 4D gather):
-        -- validated by `Vane.Proofs.wave6_gather_sound`.
+        -- output shape, contiguous-run coalescing, and direct axis-run step builder
+        -- (`buildAxisGatherRunsWave6Steps`, incl. full-axis passthrough & repeated-slice reuse)
+        -- validated against independent 4D `Gather` semantics by `Vane.Proofs.wave6_gather_sound`.
+        -- Outside semantic proof scope: host-side constant-data folding and unaligned axis-3 tiled
+        -- H<->W transpose `Gather` (`emitGatherAxis3TiledWave6Steps`).
         if inps.size != 2 || inps[0]!.isEmpty || inps[1]!.isEmpty then
           throw s!"{ctx}: Gather requires 2 non-empty inputs (data, indices), got {inps.size}"
         let some idxCs := lookupAssoc consts inps[1]!
@@ -4149,33 +4040,23 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             aliases := setAssoc aliases out0 inps[0]!
             elidedCount := elidedCount + 1
           | some outVid =>
-            for step in steps do
-              nodes := nodes.push {
-                name := step.nodeName lbl
-                op := step.op
-                inputs := step.inputs
-                outputs := step.outputs
-              }
-              for p in step.outputs do
-                tyOf := tyOf.push p
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
             nextId := nid'
             valOf := setAssoc valOf out0 outVid
       else if isVerifiedDequantizeLinearOp nd.opType then
         -- Proof-gated Wave 6 `DequantizeLinear` lowering:
+        -- plan/shape/zero-point expansion + 2-node step emission (`dequantizeLinearStepsWave6`)
         -- validated by `Vane.Proofs.wave6_dequantizeLinear_sound`.
+        -- Outside semantic proof scope: host-side `QuantWeightSpec.materializeExactScales`.
         let (outVid, steps, nid') ←
           match buildDequantizeLinearWave6Steps nd.attributes inps consts nextId with
           | .ok r => pure r
           | .error e => throw s!"{ctx}: {e}"
-        for step in steps do
-          nodes := nodes.push {
-            name := step.nodeName lbl
-            op := step.op
-            inputs := step.inputs
-            outputs := step.outputs
-          }
-          for p in step.outputs do
-            tyOf := tyOf.push p
+        let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+        nodes := nodes'
+        tyOf := tyOf'
         nextId := nid'
         valOf := setAssoc valOf out0 outVid
       else
