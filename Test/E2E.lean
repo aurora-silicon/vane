@@ -298,6 +298,57 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ))
 
+  tasks := tasks.push (fun () => checkOk "v3 e2e spec: evalOnnxBytes supports FP16 initializers (raw_data & int32_data) and Conv (dense 3x3 + bias + SAME_UPPER + depthwise)" (do
+    let dIn : TensorDims := { c := 2, h := 4, w := 4 }
+    let dOut : TensorDims := { c := 2, h := 4, w := 4 }
+    -- Weight [2, 2, 3, 3] with center taps = 1.0 (identity channels) and others = 0.0
+    let mut wWords : Array UInt16 := Array.replicate (2 * 2 * 9) 0x0000
+    wWords := wWords.set! ((0 * 2 + 0) * 9 + 4) 0x3c00
+    wWords := wWords.set! ((1 * 2 + 1) * 9 + 4) 0x3c00
+    let bWords : Array UInt16 := #[0x3c00, 0xbc00] -- +1.0, -1.0
+    let wInit := ((((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat16).writePackedInt64 1 #[2, 2, 3, 3]).writeBytes 9 (u16ArrayToBytes wWords))
+    -- Encode bias using int32_data (field 5) to exercise the int32_data path too
+    let bInit := ((((ProtoBuilder.empty.writeString 8 "b").writeInt64 2 onnxFloat16).writePackedInt64 1 #[2]).writePackedInt32 5 (bWords.map fun u => (u.toNat : Int)))
+    let attrPads := pbAttrInts "pads" #[1, 1, 1, 1]
+    let attrK := pbAttrInts "kernel_shape" #[3, 3]
+    let attrS := pbAttrInts "strides" #[1, 1]
+    let attrD := pbAttrInts "dilations" #[1, 1]
+    let nd := pbNode "Conv" "conv0" #["x", "w", "b"] #["y"] #[attrPads, attrK, attrS, attrD]
+    let g := pbGraph "test_conv_spec" #[pbVITyped "x" #[1, 2, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 2, 4, 4] onnxFloat16] #[wInit, bInit] #[nd]
+    let raw := pbWrapModel 17 g
+    let sX := mkSurfaceFromPattern dIn #[0x0000, 0x3c00, 0x4000, 0xbc00]
+    let outs ← evalOnnxBytes raw { target := .h17 } #[sX]
+    if outs.size != 1 then throw "expected 1 output for Conv spec"
+    -- Identity 3x3 + bias [+1, -1]: check exact values
+    for hCh : ch in [:dOut.c] do
+      for hR : r in [:dOut.h] do
+        for hCol : col in [:dOut.w] do
+          let xv := (elem dIn sX ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let gv := (elem dOut outs[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩).getD 0
+          let bv := bWords.getD ch 0
+          let want := q15ToFp16 (macAdd (macProd bv 0x3c00) (macProd xv 0x3c00))
+          if gv != want then
+            throw s!"Conv spec mismatch at ({ch},{r},{col}): got={repr gv} want={repr want}"
+    -- Also test auto_pad="SAME_UPPER" without explicit pads
+    let attrSame := pbAttrString "auto_pad" "SAME_UPPER"
+    let ndSame := pbNode "Conv" "conv_same" #["x", "w", "b"] #["y"] #[attrSame]
+    let gSame := pbGraph "test_conv_same" #[pbVITyped "x" #[1, 2, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 2, 4, 4] onnxFloat16] #[wInit, bInit] #[ndSame]
+    let outsSame ← evalOnnxBytes (pbWrapModel 17 gSame) { target := .h17 } #[sX]
+    if outsSame != outs then throw "Conv auto_pad=SAME_UPPER differed from pads=[1,1,1,1]"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: Conv with dilations=[2,2] fails closed in evalOnnxBytes" (do
+    let wInit := ((((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat16).writePackedInt64 1 #[2, 2, 3, 3]).writeBytes 9 (u16ArrayToBytes (Array.replicate 36 0x3c00)))
+    let nd := pbNode "Conv" "conv0" #["x", "w"] #["y"] #[pbAttrInts "dilations" #[2, 2]]
+    let g := pbGraph "test_conv_dil" #[pbVITyped "x" #[1, 2, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 2, 4, 4] onnxFloat16] #[wInit] #[nd]
+    let sX := mkSurfaceFromPattern { c := 2, h := 4, w := 4 } #[0x3c00]
+    evalOnnxBytes (pbWrapModel 17 g) { target := .h17 } #[sX]
+  ) "dilations")
+
   tasks := tasks.push (fun () => checkErr "v3 e2e neg: empty protobuf fails closed" (do
     compileOnnxBytes ByteArray.empty { target := .h17 }
   ) "onnx buffer is empty")

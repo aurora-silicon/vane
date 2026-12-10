@@ -139,6 +139,8 @@ def resolveOnnxOutputs (mp : OnnxLowerMap) : List OnnxValueInfo → Except Strin
 /-- Lower a decoded static-shape FP16 `OnnxModel` into a validated `SSAGraph CoreOp`. -/
 def lowerOnnxToCore (model : OnnxModel) (target : Target) : Except String (SSAGraph CoreOp) := do
   let g := model.graph
+  if !g.initializers.isEmpty then
+    throw s!"lowerOnnxToCore: ONNX initializers not yet lowered (found {g.initializers.size})"
   let inSpecs ← extractOnnxInputSpecs g
   if g.outputs.isEmpty then
     throw "lowerOnnxToCore: ONNX graph has 0 outputs"

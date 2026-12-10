@@ -2657,7 +2657,8 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   obtain ⟨aneProg, hLowerAne, h4⟩ := except_bind_ok h3
   have hLowerUnf := hLowerOnnx
   unfold lowerOnnxToCore at hLowerUnf
-  obtain ⟨inSpecs, hInSpecs, hL1⟩ := except_bind_ok hLowerUnf
+  obtain ⟨hInitsEmpty, hL0⟩ := except_ite_throw_ok hLowerUnf
+  obtain ⟨inSpecs, hInSpecs, hL1⟩ := except_bind_ok hL0
   obtain ⟨hOutsNonEmpty, hL2⟩ := except_ite_throw_ok hL1
   obtain ⟨⟨nvF, mpF, coreNodes⟩, hNodesLower, hL3⟩ := except_bind_ok hL2
   obtain ⟨coreOutputs, hOutsResolve, hL4⟩ := except_bind_ok hL3
@@ -2868,9 +2869,19 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
+    have hInitListEmpty : model.graph.initializers.toList = [] := by
+      cases hL : model.graph.initializers.toList with
+      | nil => rfl
+      | cons x xs =>
+        have hSz : model.graph.initializers.size = xs.length + 1 := by
+          rw [← Array.length_toList, hL]; rfl
+        simp [Array.isEmpty, hSz] at hInitsEmpty
+    have hInitOk : extractOnnxInitSpecs model.graph = .ok #[] := by
+      unfold extractOnnxInitSpecs
+      rw [hInitListEmpty]; rfl
     unfold evalOnnxBytes evalOnnxGraph
-    simp only [bind, Except.bind, hParse, hInSpecs, hOutsNonEmpty, Bool.false_eq_true, ↓reduceIte,
-      hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
+    simp only [bind, Except.bind, hParse, hInitOk, hInSpecs, hOutsNonEmpty, Bool.false_eq_true, ↓reduceIte,
+      hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure, buildOnnxInitEnv]
 
   have hCoreInSurfs : multiCoreInputSurfaces g2 hCore env0 = some inputs := by
     have hG2In : g2.inputs = g0Def.inputs := by rw [hG2EqDce]; rfl
