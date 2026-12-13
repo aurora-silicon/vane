@@ -98,7 +98,8 @@ def chooseConvTaskPlan
     (target : Target) (sh : ConvSpec)
     (extraLutBytes : Nat) (hasBiasInKernel : Bool)
     (srcIsL2 resIsL2 : Bool) (occupied : List Range)
-    (quantParams? : Option QuantChunkParams := none) : Except String ConvTaskPlan := do
+    (quantParams? : Option QuantChunkParams := none)
+    (sparseNzPrefix? : Option (Array Nat) := none) : Except String ConvTaskPlan := do
   validateConvShape sh
   let eff := sh.effMode
   let wo := sh.outWq
@@ -125,7 +126,13 @@ def chooseConvTaskPlan
                     }
                     let chunkOk := match quantParams? with
                       | some qp => (checkConvQuantChunks64K sh probe qp).isOk
-                      | none => (checkConvDenseChunks64K sh probe extraLutBytes hasBiasInKernel).isOk
+                      | none =>
+                        if sh.isSparse then
+                          match sparseNzPrefix? with
+                          | some nzPfx => (checkConvSparseChunks64K sh probe nzPfx 0 extraLutBytes hasBiasInKernel).isOk
+                          | none => true
+                        else
+                          (checkConvDenseChunks64K sh probe extraLutBytes hasBiasInKernel).isOk
                     let ocgOk := (validateConvOcgSafety target sh probe).isOk
                     let covOk := (validateConvCoverageSafety target sh probe).isOk
                     if chunkOk && ocgOk && covOk then
@@ -1166,7 +1173,12 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           let qp? := match weight with
             | .quant q => some (quantChunkParamsFor q cs.cout bias.isSome lp?.isSome)
             | .fp16 _ => none
-          let cp ← chooseConvTaskPlan g.target cs extraLut biasInKernel srcIsL2 resIsL2 liveRanges qp?
+          let sparseNzPrefix? ← match weight with
+            | .fp16 wBytes =>
+              if cs.isSparse then some <$> fp16WeightNonZeroPrefix wBytes cs.cout cs.cinW cs.taps
+              else pure none
+            | .quant _ => pure none
+          let cp ← chooseConvTaskPlan g.target cs extraLut biasInKernel srcIsL2 resIsL2 liveRanges qp? sparseNzPrefix?
           pure (.neConv cp lp? biasInKernel)
         | .neAct kind _ _ => do
           let inSh ← getSh pt.inputs[0]! pt.name

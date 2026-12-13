@@ -92,6 +92,77 @@ private def chooseConvDenseOutputSlices
         (validateConvCoverageSafety target sh probe).isOk)
     s!"SOK conv{fullSh.kh}x{fullSh.kw} split: even Cout=1 exceeds 64 KiB kernel chunk cap for Cin={fullSh.cin}"
 
+/-- Compute SOK channel slices for a sparse `3x3 s=(2,2)` dense fp16 conv using exact
+    weight-data-dependent per-group chunk sizes (`<= 64 KiB`) and single-round coverage (`<= 256`). -/
+private def chooseConvSparseOutputSlices
+    (target : Target) (fullSh : ConvSpec) (wBytes : ByteArray)
+    (extraLutBytes : Nat) (hasEffBias : Bool) : Except String (Array Nat) := do
+  let cout := fullSh.cout
+  let nzPrefix ← fp16WeightNonZeroPrefix wBytes cout fullSh.cinW fullSh.taps
+  let sliceFits (c0 dc : Nat) : Bool :=
+    let sh : ConvSpec := { fullSh with cout := dc }
+    convSingleTaskFits target sh fun probe =>
+      (checkConvSparseChunks64K sh probe nzPrefix c0 extraLutBytes (hasEffBias && dc > 1)).isOk &&
+      (validateConvCoverageSafety target sh probe).isOk
+  if sliceFits 0 cout then
+    return #[cout]
+  if cout <= 1 then
+    throw s!"SOK sparse conv3x3 s=2 split: even Cout=1 exceeds 64 KiB kernel chunk cap for Cin={fullSh.cin}"
+  let partitionFits (slices : Array Nat) : Bool := Id.run do
+    let starts := prefixStarts slices.toList
+    for si in [:slices.size] do
+      if !sliceFits starts[si]! slices[si]! then
+        return false
+    return true
+  -- Binary-search the largest worst-case (all-nonzero) slice width `bestDcWorst ∈ [1, min cout 256]`
+  -- to establish a guaranteed-safe upper bound `hiSlices` in O(log 256) checks.
+  let worstFits (dc : Nat) : Bool :=
+    let sh : ConvSpec := { fullSh with cout := dc }
+    let nzPerCh := fullSh.cinW * fullSh.taps
+    convSingleTaskFits target sh fun probe =>
+      (checkConvSparseChunks64KWith sh probe (fun _ n => n * nzPerCh) extraLutBytes (hasEffBias && dc > 1)).isOk &&
+      (validateConvCoverageSafety target sh probe).isOk
+  let mut bestDcWorst : Nat := 0
+  let mut lo : Nat := 1
+  let mut hi : Nat := min cout 256
+  for _ in [:10] do
+    if lo > hi then break
+    let mid := (lo + hi) / 2
+    if worstFits mid then
+      bestDcWorst := mid
+      lo := mid + 1
+    else
+      if mid == 0 then break
+      hi := mid - 1
+  let loSlices := max 2 (ceilDiv cout 256)
+  let hiSlices := if bestDcWorst > 0 then max loSlices (ceilDiv cout bestDcWorst) else cout
+  if hiSlices - loSlices <= 32 then
+    for k in [loSlices : hiSlices + 1] do
+      let slices := (balancedSlices cout k).toArray
+      if partitionFits slices then
+        return slices
+  else
+    let mut bestK : Option Nat := none
+    let mut sLo := loSlices
+    let mut sHi := hiSlices
+    for _ in [:20] do
+      if sLo > sHi then break
+      let mid := (sLo + sHi) / 2
+      let slices := (balancedSlices cout mid).toArray
+      if partitionFits slices then
+        bestK := some mid
+        if mid == 0 then break
+        sHi := mid - 1
+      else
+        sLo := mid + 1
+    if let some k := bestK then
+      return (balancedSlices cout k).toArray
+    if bestDcWorst > 0 then
+      let fallback := (balancedSlices cout hiSlices).toArray
+      if partitionFits fallback then
+        return fallback
+  throw s!"SOK sparse conv3x3 s=2 split: even Cout=1 exceeds 64 KiB kernel chunk cap for Cin={fullSh.cin}"
+
 /-- Compute SOK channel slices for a quantized `3x3` dense stride-1 conv when single-task chunks exceed 64 KiB. -/
 private def chooseConv3x3OutputSlicesQuant
     (target : Target) (h w cin cout : Nat) (q : QuantWeightSpec) (hasBias : Bool)
@@ -171,13 +242,11 @@ private def planSokSlices?
           let (extraLutBytes, hasEffBias) ← fp16ConvLutBudget act bias
           chooseConv1x1OutputSlices target inSh.h inSh.w cin cout extraLutBytes hasEffBias
       pure (slices, .same, true)
-    else if kh == 3 && kw == 3 && sh == 2 && sw == 2 then
-      return none
     else
       -- For non-1x1 convs, output surfaces require `cout == s.channels`, so aliasable is false when writing directly to an output surface
       let aliasable := !isGraphOut
       match weight with
-      | .fp16 _ =>
+      | .fp16 wBytes =>
         let fullSh : ConvSpec :=
           if kh == 3 && kw == 3 && sh == sw then
             { kernelSize := 3, mode := .dense, h := inSh.h, w := inSh.w,
@@ -187,7 +256,11 @@ private def planSokSlices?
               cin := cin, cout := cout, stride := max sh sw, pad := pad,
               kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw }
         let (extraLutBytes, hasEffBias) ← fp16ConvLutBudget act bias
-        let slices ← chooseConvDenseOutputSlices target fullSh extraLutBytes hasEffBias
+        let slices ←
+          if fullSh.isSparse then
+            chooseConvSparseOutputSlices target fullSh wBytes extraLutBytes hasEffBias
+          else
+            chooseConvDenseOutputSlices target fullSh extraLutBytes hasEffBias
         pure (slices, pad, aliasable)
       | .quant q =>
         if kh == 3 && kw == 3 && sh == 1 && sw == 1 then
@@ -265,10 +338,11 @@ private def emitSokSplit
   pure { nodes, nodeMeta, shMap, nextVid, nextWgId }
 
 /-- Pure SSA SOK (Split-Output-Channels) pass on `AneProgram` (`SSAGraph AneOp`).
-    Splits any wide-`Cout` `neConv` node (1x1 fp16/quant, or 3x3 dense stride-1 fp16/quant)
-    into parallel channel slices (each assigned a globally fresh `weightGroupId`) + an
-    `AneOp.dmaView` `concat(axis=1)` join node (`aliasable := true` for 1x1 so L3 `MemoryPlan`
-    lowers it with zero copies!). -/
+    Splits any wide-`Cout` or >64 KiB-chunk `neConv` node (1x1 fp16/quant, general dense fp16
+    including 3x3 dense stride-2 sparse, and 3x3 dense stride-1 quant) into parallel channel
+    slices (each assigned a globally fresh `weightGroupId`) + an `AneOp.dmaView` `concat(axis=1)`
+    join node (`aliasable := true` for 1x1 and non-output non-1x1 so L3 `MemoryPlan` lowers it
+    with zero copies!). -/
 def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
   let g := prog.graph
   let mut st : SokEmitState := {

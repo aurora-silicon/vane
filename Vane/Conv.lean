@@ -318,6 +318,68 @@ def packConvKernelChunks
     lutPayload := lutPayload?
   }
 
+/-- Count non-zero fp16 weights (`(w &&& 0x7fff) != 0`) per output channel as a prefix-sum array
+    of length `cout + 1`, where `pfx[o + 1] - pfx[o]` is the exact non-zero count for channel `o`. -/
+def fp16WeightNonZeroPrefix (weights : ByteArray) (cout cinW taps : Nat) : Except String (Array Nat) := do
+  let elemsPerOut := cinW * taps
+  let expectedBytes := 2 * cout * elemsPerOut
+  if weights.size != expectedBytes then
+    throw s!"weights byte size {weights.size} != expected {expectedBytes} (2 * Cout={cout} * CinW={cinW} * taps={taps})"
+  let mut pfx : Array Nat := Array.mkEmpty (cout + 1)
+  pfx := pfx.push 0
+  let mut total : Nat := 0
+  for o in [:cout] do
+    let base := 2 * o * elemsPerOut
+    for k in [:elemsPerOut] do
+      let off := base + 2 * k
+      let lo := weights.get! off
+      let hi := weights.get! (off + 1)
+      let w := lo.toUInt16 ||| (hi.toUInt16 <<< 8)
+      if isNonZeroFp16 w then
+        total := total + 1
+    pfx := pfx.push total
+  pure pfx
+
+/-- Exact 64B-aligned `__KERN_0` sparse chunk byte size for output group `g` matching
+    `packConvKernelChunks` byte-for-byte, parameterized by per-block non-zero weight count
+    `blockNz o0 n`. Returns `0` when group `g` has no output blocks. -/
+def convSparseGroupChunkBytesWith
+    (sh : ConvSpec) (t : Tiling) (blockNz : Nat → Nat → Nat)
+    (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) (g : Nat) : Nat :=
+  let blocks := groupOutputBlocksConv sh t g
+  if blocks.isEmpty then 0
+  else
+    let phaseTaps := sh.phaseTaps
+    let raw := blocks.foldl (fun acc (o0, n) =>
+      let bBytes := if hasBiasInKernel then 2 * n else 0
+      let ev := alignUp n 2
+      let numVecs := alignUp (sh.cinW * phaseTaps * ev) 16 / 16
+      let nz := blockNz o0 n
+      let bodyBytes := 2 * (numVecs + nz)
+      acc + bBytes + 3 + bodyBytes) extraChunkBytes
+    alignUp raw dmaLineBytes
+
+/-- Check sparse (`3x3 s=(2,2)`) per-group kernel chunk size cap (`<= 64 KiB`) against
+    `blockNz o0 n` counts, matching `packConvKernelChunks` byte-for-byte. -/
+def checkConvSparseChunks64KWith
+    (sh : ConvSpec) (t : Tiling) (blockNz : Nat → Nat → Nat)
+    (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) : Except String Unit := do
+  if !sh.isSparse then return ()
+  let groups := (1 : Nat) <<< t.f
+  for g in [:groups] do
+    let chunkBytes := convSparseGroupChunkBytesWith sh t blockNz extraChunkBytes hasBiasInKernel g
+    if chunkBytes > maxKernelChunkBytes then
+      throw s!"illegal tiling: sparse group {g} weight chunk {chunkBytes}B exceeds {maxKernelChunkBytes}B (64 KiB)"
+
+/-- Check exact sparse (`3x3 s=(2,2)`) per-group kernel chunk size cap (`<= 64 KiB`) for
+    slice `[c0, c0 + sh.cout)` using precomputed non-zero weight prefix sums `nzPrefix`. -/
+def checkConvSparseChunks64K
+    (sh : ConvSpec) (t : Tiling) (nzPrefix : Array Nat) (c0 : Nat := 0)
+    (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) : Except String Unit :=
+  checkConvSparseChunks64KWith sh t
+    (fun o0 n => nzPrefix.getD (c0 + o0 + n) 0 - nzPrefix.getD (c0 + o0) 0)
+    extraChunkBytes hasBiasInKernel
+
 -- ============================================================================
 -- Large-Channel Output-Split 1x1 Convolution Slice Choosers
 -- ============================================================================

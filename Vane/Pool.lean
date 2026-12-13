@@ -355,8 +355,8 @@ def resolvePoolBackend (spec : PoolSpec) : Except String (PoolBackend × PoolAxi
     return (.peReduceGlobal, gh, gw)
   if spec.kh <= 5 && spec.kw <= 5 then
     return (.pePool, gh, gw)
-  if spec.kh > 15 || spec.kw > 15 then
-    throw s!"pool kernel ({spec.kh}x{spec.kw}) exceeds weightless NE maximum 15x15 (and is not a global valid pool)"
+  if spec.kh > 15 || spec.kw > 8 then
+    throw s!"pool kernel ({spec.kh}x{spec.kw}) exceeds weightless NE maximum 15x8 (and is not a global valid pool)"
   if spec.op == .avg && spec.excludePad && !zeroPad then
     throw s!"weightless NE avg_pool ({spec.kh}x{spec.kw}) does not support exclude_pad=true with non-zero padding"
   if spec.op == .max && spec.sh == 1 && spec.sw == 1 && max spec.kh spec.kw >= 9 then

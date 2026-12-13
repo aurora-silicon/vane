@@ -781,6 +781,156 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
           throw "mobilenetv2_compact: expected non-zero logits")
   ))
 
+  tasks := tasks.push (fun () => checkOk "v3 e2e m5c1: 3x3 s=2 SOK-split dense convs (256->512 dense & adversarial sparse 0-ULP, ResNet-18/50 full shapes)" (do
+    let mkConvOnnx (name : String) (cin cout h w kh kw sh sw : Nat) (pads : Array Int)
+        (wWords : Array UInt16) (bWords : Array UInt16) : ByteArray :=
+      let pt := pads[0]!.toNat; let pl := pads[1]!.toNat; let pb := pads[2]!.toNat; let pr := pads[3]!.toNat
+      let ho := (h + pt + pb - kh) / sh + 1
+      let wo := (w + pl + pr - kw) / sw + 1
+      let attrs := #[
+        pbAttrInts "kernel_shape" #[kh, kw],
+        pbAttrInts "strides" #[sh, sw],
+        pbAttrInts "pads" pads
+      ]
+      pbWrapModel 17 (pbGraph name
+        #[pbVITyped "x" #[1, cin, h, w] onnxFloat16]
+        #[pbVITyped "y" #[1, cout, ho, wo] onnxFloat16]
+        #[pbTensorFp16Raw "w" #[cout, cin, kh, kw] wWords,
+          pbTensorFp16Raw "b" #[cout] bWords]
+        #[pbNode "Conv" "conv0" #["x", "w", "b"] #["y"] attrs])
+
+    let b512 : Array UInt16 := Array.ofFn (n := 512) fun i => if i.val % 2 == 0 then 0x2c00 else 0xac00
+    let b256 : Array UInt16 := Array.ofFn (n := 256) fun i => if i.val % 2 == 0 then 0x2c00 else 0xac00
+    -- Non-sparse (100% nonzero) weights for 256->512 3x3
+    let w512Dense : Array UInt16 := Array.ofFn (n := 512 * 256 * 9) fun i =>
+      if i.val % 5 == 0 then 0x2800
+      else if i.val % 5 == 1 then 0xa800
+      else if i.val % 5 == 2 then 0x2400
+      else if i.val % 5 == 3 then 0xa400
+      else 0x2000
+    -- Adversarial alternating zero/nonzero (50% sparse, worst-case per-vector mask overhead per nonzero)
+    let w512Alt50 : Array UInt16 := Array.ofFn (n := 512 * 256 * 9) fun i =>
+      if i.val % 2 == 0 then (if i.val % 4 == 0 then 0x2800 else 0xa800) else 0x0000
+    -- Adversarial 7/8 alternating nonzero (forces 3 slices despite sparse zeros)
+    let w512Alt78 : Array UInt16 := Array.ofFn (n := 512 * 256 * 9) fun i =>
+      if i.val % 8 == 7 then 0x0000 else if i.val % 3 == 0 then 0x2400 else 0xa400
+
+    let xCompact := mkSurfaceFromPattern { c := 256, h := 2, w := 4 }
+      #[0x3800, 0xb800, 0x3400, 0xb400, 0x3000, 0xb000, 0x0000]
+
+    -- 1. 0-ULP reference parity (evalOnnxBytes == runProgram) on compact 2x4->1x2 (exact 256->512 SOK slices) for all 3 weight patterns
+    checkOnnx0Ulp "conv3x3_s2_256x512_dense_2x4"
+      (mkConvOnnx "c33s2_dense_2x4" 256 512 2 4 3 3 2 2 #[1, 1, 1, 1] w512Dense b512)
+      #[xCompact] { c := 512, h := 1, w := 2 }
+      (checkSummary := fun s => do
+        if s.neConv != 3 then throw s!"conv3x3_s2_256x512_dense_2x4: expected 3 neConv slices, got {repr s}")
+    checkOnnx0Ulp "conv3x3_s2_256x512_alt50_2x4"
+      (mkConvOnnx "c33s2_alt50_2x4" 256 512 2 4 3 3 2 2 #[1, 1, 1, 1] w512Alt50 b512)
+      #[xCompact] { c := 512, h := 1, w := 2 }
+      (checkSummary := fun s => do
+        if s.neConv != 2 then throw s!"conv3x3_s2_256x512_alt50_2x4: expected 2 neConv slices, got {repr s}")
+    checkOnnx0Ulp "conv3x3_s2_256x512_alt78_2x4"
+      (mkConvOnnx "c33s2_alt78_2x4" 256 512 2 4 3 3 2 2 #[1, 1, 1, 1] w512Alt78 b512)
+      #[xCompact] { c := 512, h := 1, w := 2 }
+      (checkSummary := fun s => do
+        if s.neConv != 3 then throw s!"conv3x3_s2_256x512_alt78_2x4: expected 3 neConv slices, got {repr s}")
+
+    -- 2. Exact ResNet-18 layer4.0.conv1 (256->512, 14x14->7x7, dense & alt50) and
+    --    ResNet-50 layer3.0.conv2 (256->256, 28x28->14x14) & layer4.0.conv2 (512->512, 14x14->7x7) compile + verify on H16 & H17
+    let rawRn18Dense := mkConvOnnx "rn18_l4_conv1_dense" 256 512 14 14 3 3 2 2 #[1, 1, 1, 1] w512Dense b512
+    let rawRn18Alt50 := mkConvOnnx "rn18_l4_conv1_alt50" 256 512 14 14 3 3 2 2 #[1, 1, 1, 1] w512Alt50 b512
+    let w256x256 : Array UInt16 := Array.ofFn (n := 256 * 256 * 9) fun i => if i.val % 2 == 0 then 0x2800 else 0xa800
+    let rawRn50L3 := mkConvOnnx "rn50_l3_conv2" 256 256 28 28 3 3 2 2 #[1, 1, 1, 1] w256x256 b256
+    let w512x512 : Array UInt16 := Array.ofFn (n := 512 * 512 * 9) fun i => if i.val % 2 == 0 then 0x2400 else 0xa400
+    let rawRn50L4 := mkConvOnnx "rn50_l4_conv2" 512 512 14 14 3 3 2 2 #[1, 1, 1, 1] w512x512 b512
+    for tgt in #[Target.h16, Target.h17] do
+      for (lbl, raw, expConv) in #[
+        ("rn18_l4_conv1_dense", rawRn18Dense, 3),
+        ("rn18_l4_conv1_alt50", rawRn18Alt50, 2),
+        ("rn50_l3_conv2", rawRn50L3, 2),
+        ("rn50_l4_conv2", rawRn50L4, 6)
+      ] do
+        let ch ← compileOnnxBytes raw { target := tgt }
+        let some vh := ch.stageHwx[0]? | throw s!"{lbl}/{tgt.name}: missing stageHwx[0]"
+        let s ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        if s.neConv != expConv then
+          throw s!"{lbl}/{tgt.name}: expected {expConv} neConv slices, got {repr s}"
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m5c1: 1x1 s=2 dense convs (64->128 single, 256->512 SOK-split, and ResNet-18 layer4.0 residual 3x3s2+1x1s2->Add) 0-ULP on H16 & H17" (do
+    let mkConv1x1S2 (name : String) (cin cout h w : Nat) (wWords : Array UInt16) (bWords : Array UInt16) : ByteArray :=
+      let ho := (h - 1) / 2 + 1
+      let wo := (w - 1) / 2 + 1
+      let attrs := #[pbAttrInts "kernel_shape" #[1, 1], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 0, 0]]
+      pbWrapModel 17 (pbGraph name
+        #[pbVITyped "x" #[1, cin, h, w] onnxFloat16]
+        #[pbVITyped "y" #[1, cout, ho, wo] onnxFloat16]
+        #[pbTensorFp16Raw "w" #[cout, cin, 1, 1] wWords, pbTensorFp16Raw "b" #[cout] bWords]
+        #[pbNode "Conv" "conv0" #["x", "w", "b"] #["y"] attrs])
+
+    -- 1. Single 1x1 s=2 64->128 (8x8->4x4 0-ULP + exact 56x56->28x28 compile & verify)
+    let w64x128 : Array UInt16 := Array.ofFn (n := 128 * 64) fun i =>
+      if i.val % 3 == 0 then 0x2c00 else if i.val % 3 == 1 then 0xac00 else 0x2800
+    let b128 : Array UInt16 := Array.ofFn (n := 128) fun i => if i.val % 2 == 0 then 0x2800 else 0xa800
+    let x64 := mkSurfaceFromPattern { c := 64, h := 8, w := 8 } #[0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400]
+    checkOnnx0Ulp "conv1x1_s2_64x128_8x8"
+      (mkConv1x1S2 "c11s2_64x128_8x8" 64 128 8 8 w64x128 b128)
+      #[x64] { c := 128, h := 4, w := 4 }
+      (checkSummary := fun s => do
+        if s.neConv != 1 || s.total != 1 then throw s!"conv1x1_s2_64x128_8x8: expected 1 neConv, got {repr s}")
+    let raw64x128Full := mkConv1x1S2 "c11s2_64x128_56x56" 64 128 56 56 w64x128 b128
+    for tgt in #[Target.h16, Target.h17] do
+      let ch ← compileOnnxBytes raw64x128Full { target := tgt }
+      let some vh := ch.stageHwx[0]? | throw s!"c11s2_64x128_56x56/{tgt.name}: missing stageHwx[0]"
+      let s ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      if s.neConv != 1 || s.total != 1 then
+        throw s!"c11s2_64x128_56x56/{tgt.name}: expected 1 neConv, got {repr s}"
+
+    -- 2. SOK-split 1x1 s=2 256->512 (2x4->1x2 0-ULP + exact ResNet-18 layer4.0.downsample.0 14x14->7x7 cross-target)
+    let w256x512_1x1 : Array UInt16 := Array.ofFn (n := 512 * 256) fun i =>
+      if i.val % 4 == 0 then 0x2800 else if i.val % 4 == 1 then 0xa800 else if i.val % 4 == 2 then 0x2400 else 0xa400
+    let b512 : Array UInt16 := Array.ofFn (n := 512) fun i => if i.val % 2 == 0 then 0x2800 else 0xa800
+    let x256Small := mkSurfaceFromPattern { c := 256, h := 2, w := 4 } #[0x3800, 0xb800, 0x3400, 0xb400, 0x3000]
+    checkOnnx0Ulp "conv1x1_s2_256x512_2x4"
+      (mkConv1x1S2 "c11s2_256x512_2x4" 256 512 2 4 w256x512_1x1 b512)
+      #[x256Small] { c := 512, h := 1, w := 2 }
+      (checkSummary := fun s => do
+        if s.neConv != 2 then throw s!"conv1x1_s2_256x512_2x4: expected 2 neConv slices, got {repr s}")
+    let x256Full := mkSurfaceFromPattern { c := 256, h := 14, w := 14 } #[0x3800, 0xb800, 0x3400, 0xb400, 0x3000]
+    let outFull : TensorDims := { c := 512, h := 7, w := 7 }
+    checkOnnxCrossTarget "rn18_l4_downsample_14x14"
+      (mkConv1x1S2 "rn18_l4_ds" 256 512 14 14 w256x512_1x1 b512)
+      #[x256Full] outFull
+      (checkSummary := fun tgt s => do
+        if s.neConv != 2 then throw s!"rn18_l4_ds/{tgt.name}: expected 2 neConv slices, got {repr s}")
+      (checkOutput := fun outSurf => do
+        let mut nz : Nat := 0
+        for hCh : ch in [:outFull.c] do
+          for hR : r in [:outFull.h] do
+            for hCol : col in [:outFull.w] do
+              if let some v := elem outFull outSurf ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩ then
+                if (v &&& 0x7fff) != 0 then nz := nz + 1
+        if nz == 0 then throw "rn18_l4_ds: expected non-zero output")
+
+    -- 3. ResNet-18 layer4.0 downsample residual pattern: (Conv 3x3 s=2 256->512) + (Conv 1x1 s=2 256->512) -> Add (Pattern 1A zero-copy SOK, 0-ULP)
+    let w256x512_3x3 : Array UInt16 := Array.ofFn (n := 512 * 256 * 9) fun i =>
+      if i.val % 3 == 0 then 0x2400 else if i.val % 3 == 1 then 0xa400 else 0x2000
+    let rawRes := pbWrapModel 17 (pbGraph "rn18_l4_residual"
+      #[pbVITyped "x" #[1, 256, 2, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 512, 1, 2] onnxFloat16]
+      #[pbTensorFp16Raw "w3" #[512, 256, 3, 3] w256x512_3x3, pbTensorFp16Raw "b3" #[512] b512,
+        pbTensorFp16Raw "w1" #[512, 256, 1, 1] w256x512_1x1, pbTensorFp16Raw "b1" #[512] b512]
+      #[pbNode "Conv" "conv3" #["x", "w3", "b3"] #["h3"]
+          #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]],
+        pbNode "Conv" "conv1" #["x", "w1", "b1"] #["h1"]
+          #[pbAttrInts "kernel_shape" #[1, 1], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 0, 0]],
+        pbNode "Add" "add0" #["h3", "h1"] #["y"] #[]])
+    checkOnnx0Ulp "rn18_l4_residual_3x3s2_plus_1x1s2_2x4" rawRes #[x256Small] { c := 512, h := 1, w := 2 }
+      (checkSummary := fun s => do
+        if s.neConv != 5 || s.peOp != 1 then
+          throw s!"rn18_l4_residual: expected 5 neConv (3+2 SOK) + 1 peOp, got {repr s}")
+  ))
+
   runTasks parallel tasks
 
 end E2ETests
