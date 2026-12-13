@@ -23,7 +23,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 "$python" "$here/prepare.py" "$out"
 mv -- "$out/k512/"emitters-*.bin "$out/k96/"
 "$vane" compile-matmul --target h17 --b 1 --m 12 --k 96 --n 4096 --scale .03125 --out-dir "$out/k96/program"
-"$vane" validate --hwx "$out/k96/program/program.hwx" --sections "$out/k96/program" --check-tasks
+"$vane" validate --hwx "$out/k96/program/program.hwx" --check-tasks
 
 for shader in courtyard solve solve-paired; do
     glslangValidator --target-env vulkan1.2 -o "$out/$shader.spv" "$here/$shader.comp"

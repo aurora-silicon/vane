@@ -4,16 +4,20 @@
 #include "ane_accel.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <fcntl.h>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <poll.h>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -78,6 +82,274 @@ void check_ane_abi(int fd, bool fenced)
         throw std::runtime_error("fenced mode requires accel/ane ABI 3.2");
 }
 
+uint32_t read_le32(const std::vector<char>& buf, size_t off)
+{
+    uint32_t v{};
+    std::memcpy(&v, buf.data() + off, sizeof(v));
+    return v;
+}
+
+uint64_t read_le64(const std::vector<char>& buf, size_t off)
+{
+    uint64_t v{};
+    std::memcpy(&v, buf.data() + off, sizeof(v));
+    return v;
+}
+
+void write_le32(std::vector<char>& buf, size_t off, uint32_t v)
+{
+    std::memcpy(buf.data() + off, &v, sizeof(v));
+}
+
+void write_le64(std::vector<char>& buf, size_t off, uint64_t v)
+{
+    std::memcpy(buf.data() + off, &v, sizeof(v));
+}
+
+std::string_view read_fixed_ascii(const std::vector<char>& buf, size_t off, size_t len)
+{
+    size_t n = 0;
+    while (n < len && buf[off + n] != '\0')
+        ++n;
+    return {buf.data() + off, n};
+}
+
+// Derive the four host-built H16/H17 LOAD sections from HWX bytes, matching
+// internal/ane.BuildSectionsFromHWX in vane-runner.
+std::array<std::vector<char>, 4> build_sections_from_hwx(const std::vector<char>& hwx)
+{
+    constexpr uint32_t max_surfaces = 4;
+    constexpr uint32_t resource_kernel = 1007;
+    constexpr size_t prologue_bytes = 16;
+    constexpr size_t task_align = 16;
+
+    if (hwx.size() < 32)
+        throw std::runtime_error("HWX too small");
+    const uint32_t magic = read_le32(hwx, 0x00);
+    const uint32_t cpu_type = read_le32(hwx, 0x04);
+    const uint32_t cpu_subtype = read_le32(hwx, 0x08);
+    const uint32_t file_type = read_le32(hwx, 0x0c);
+    const uint32_t ncmds = read_le32(hwx, 0x10);
+    const uint32_t sizeofcmds = read_le32(hwx, 0x14);
+    const uint32_t flags = read_le32(hwx, 0x18);
+    const uint32_t reserved = read_le32(hwx, 0x1c);
+    if (magic != 0xbeeffaceu || cpu_type != 0x80u || file_type != 2u || flags != 0x200000u || reserved != 0u)
+        throw std::runtime_error("invalid HWX file header");
+    if (cpu_subtype != 7u && cpu_subtype != 9u)
+        throw std::runtime_error("unsupported HWX CPU subtype");
+    const size_t cmd_end = 32 + static_cast<size_t>(sizeofcmds);
+    if (cmd_end > hwx.size())
+        throw std::runtime_error("HWX load commands exceed file length");
+
+    struct TextSec { uint64_t size; uint32_t offset; };
+    struct ScratchSec { uint64_t addr; uint64_t size; };
+    struct SurfaceSec { uint32_t direction; uint64_t addr; uint64_t vmsize; };
+
+    std::optional<TextSec> text_sec;
+    std::optional<uint64_t> kernel_addr;
+    std::optional<ScratchSec> scratch;
+    std::vector<SurfaceSec> surfaces;
+    size_t prog_desc_off = 0, prog_desc_len = 0;
+
+    size_t cursor = 32;
+    for (uint32_t ci = 0; ci < ncmds; ++ci) {
+        if (cursor + 8 > cmd_end)
+            throw std::runtime_error("truncated HWX load command");
+        const uint32_t cmd = read_le32(hwx, cursor);
+        const size_t cmdsize = read_le32(hwx, cursor + 4);
+        if (cmdsize < 8 || cursor + cmdsize > cmd_end)
+            throw std::runtime_error("invalid HWX cmdsize");
+        if (cmd == 0x19u) {
+            if (cmdsize < 72)
+                throw std::runtime_error("LC_SEGMENT_64 too small");
+            const auto segname = read_fixed_ascii(hwx, cursor + 8, 16);
+            const uint64_t vmsize = read_le64(hwx, cursor + 0x20);
+            const uint32_t initprot = read_le32(hwx, cursor + 0x3c);
+            const uint32_t nsects = read_le32(hwx, cursor + 0x40);
+            if (cmdsize != 72 + static_cast<size_t>(nsects) * 80)
+                throw std::runtime_error("segment cmdsize mismatch");
+            for (uint32_t si = 0; si < nsects; ++si) {
+                const size_t soff = cursor + 72 + static_cast<size_t>(si) * 80;
+                const auto sectname = read_fixed_ascii(hwx, soff, 16);
+                const uint64_t saddr = read_le64(hwx, soff + 0x20);
+                const uint64_t ssize = read_le64(hwx, soff + 0x28);
+                const uint32_t sfileoff = read_le32(hwx, soff + 0x30);
+                if (segname == "__TEXT" && sectname == "__text")
+                    text_sec = TextSec{ssize, sfileoff};
+                else if (segname == "__KERN_0" && sectname == "__kern_0")
+                    kernel_addr = saddr;
+                else if (segname == "__DATA" && sectname == "__bss")
+                    scratch = ScratchSec{saddr, ssize};
+                else if (segname == "__FVMLIB")
+                    surfaces.push_back({initprot, saddr, vmsize});
+            }
+        } else if (cmd == 4u) {
+            if (cmdsize < 12)
+                throw std::runtime_error("descriptor command too small");
+            if (read_le32(hwx, cursor + 8) == 4u) {
+                prog_desc_off = cursor;
+                prog_desc_len = cmdsize;
+            }
+        }
+        cursor += cmdsize;
+    }
+
+    if (!text_sec || prog_desc_len == 0)
+        throw std::runtime_error("HWX missing __TEXT,__text or program descriptor");
+    const size_t text_off = text_sec->offset;
+    const size_t text_len = static_cast<size_t>(text_sec->size);
+    if (text_off > hwx.size() || text_len > hwx.size() - text_off)
+        throw std::runtime_error("__TEXT,__text extends past end of file");
+
+    size_t stream_off = prologue_bytes;
+    uint32_t task_count = 0;
+    std::unordered_set<uint32_t> bar_seen;
+    std::vector<uint32_t> bar_slots;
+    while (stream_off < text_len) {
+        if (stream_off + task_align > text_len)
+            throw std::runtime_error("truncated task stream");
+        const uint32_t w0 = read_le32(hwx, text_off + stream_off);
+        const size_t words = (w0 >> 16) & 0x7ffu;
+        if (words == 0) {
+            stream_off += task_align;
+            continue;
+        }
+        const size_t task_end = stream_off + 4 * words;
+        if (task_end > text_len)
+            throw std::runtime_error("task extends past __text");
+        const uint32_t w8 = read_le32(hwx, text_off + stream_off + 32);
+        const size_t hdr_words = ((w8 & 3u) == 3u) ? 10 : 9;
+        size_t rec = stream_off + 4 * hdr_words;
+        while (rec < task_end) {
+            const uint32_t h = read_le32(hwx, text_off + rec);
+            rec += 4;
+            size_t count = 0;
+            if (((h >> 31) & 1u) == 1u) {
+                const auto mask = static_cast<uint16_t>((h >> 15) & 0xffffu);
+                count = 1u + static_cast<size_t>(std::popcount(mask));
+            } else {
+                count = static_cast<size_t>((h >> 15) & 0x3fu) + 1u;
+                if (((h >> 29) & 1u) == 1u) {
+                    const uint32_t slot = (h >> 23) & 0x3fu;
+                    if (bar_seen.insert(slot).second)
+                        bar_slots.push_back(slot);
+                }
+            }
+            rec += 4 * count;
+        }
+        ++task_count;
+        stream_off = task_end < text_len ? ((task_end + task_align - 1) & ~(task_align - 1)) : task_end;
+    }
+
+    if (surfaces.size() < 2 || surfaces.size() > max_surfaces)
+        throw std::runtime_error("ABI v3 requires 2..4 surfaces");
+    uint32_t in_count = 0, out_count = 0;
+    for (const auto& s : surfaces) {
+        if (s.direction == 1u)
+            ++in_count;
+        else if (s.direction == 2u)
+            ++out_count;
+        else
+            throw std::runtime_error("invalid surface direction");
+    }
+    if (in_count < 1 || out_count != 1)
+        throw std::runtime_error("ABI v3 requires >=1 input and 1 output surface");
+
+    uint32_t next_in = 5;
+    std::vector<uint32_t> surf_ids(surfaces.size());
+    for (size_t i = 0; i < surfaces.size(); ++i)
+        surf_ids[i] = surfaces[i].direction == 2u ? 4u : next_in++;
+    uint32_t scratch_id = 0;
+    if (scratch) {
+        scratch_id = next_in;
+        if (scratch_id > 0x3cu)
+            throw std::runtime_error("scratch buffer ID out of range");
+    }
+    for (uint32_t id : surf_ids)
+        if (id > 0x3cu)
+            throw std::runtime_error("surface buffer ID out of range");
+
+    const size_t entries = surfaces.size() + (scratch ? 1u : 0u);
+    std::vector<char> gen(0x208 + entries * 0x30, 0);
+    write_le32(gen, 0x000, 1);
+    write_le32(gen, 0x004, 0x10);
+    write_le32(gen, 0x204, static_cast<uint32_t>(entries));
+    for (size_t i = 0; i < surfaces.size(); ++i) {
+        const size_t base = 0x208 + i * 0x30;
+        write_le32(gen, base + 0x00, 1);
+        write_le32(gen, base + 0x04, surf_ids[i]);
+        write_le32(gen, base + 0x08, surfaces[i].direction - 1);
+        write_le32(gen, base + 0x10, surfaces[i].direction);
+        write_le64(gen, base + 0x20, surfaces[i].vmsize);
+        write_le32(gen, base + 0x28, 0xffffu);
+    }
+    if (scratch) {
+        const size_t base = 0x208 + surfaces.size() * 0x30;
+        write_le32(gen, base + 0x00, 1);
+        write_le32(gen, base + 0x04, scratch_id);
+        write_le32(gen, base + 0x08, 0);
+        write_le32(gen, base + 0x10, 1);
+        write_le64(gen, base + 0x20, scratch->size);
+        write_le32(gen, base + 0x28, 0xffffu);
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> bindings;
+    bool has_kernel_binding = false;
+    for (uint32_t slot : bar_slots) {
+        const size_t off = 0x10 * static_cast<size_t>(slot + 1);
+        if (off + 8 > prog_desc_len)
+            throw std::runtime_error("BAR slot out of program descriptor range");
+        const uint64_t vm_base = read_le64(hwx, prog_desc_off + off);
+        if (vm_base == 0)
+            continue;
+        std::optional<uint32_t> tag;
+        for (size_t i = 0; i < surfaces.size(); ++i) {
+            if (surfaces[i].addr == vm_base) {
+                tag = surf_ids[i];
+                break;
+            }
+        }
+        if (!tag && scratch && scratch->addr == vm_base)
+            tag = scratch_id;
+        if (!tag && kernel_addr && *kernel_addr == vm_base) {
+            tag = resource_kernel;
+            has_kernel_binding = true;
+        }
+        if (!tag)
+            throw std::runtime_error("BAR slot VM base does not match any resource");
+        bindings.emplace_back(slot, *tag);
+    }
+    if (bindings.empty())
+        throw std::runtime_error("task stream references no non-zero BAR slots");
+    if (kernel_addr && !has_kernel_binding)
+        throw std::runtime_error("HWX has __KERN_0 but no kernel BAR binding");
+    std::sort(bindings.begin(), bindings.end());
+
+    std::vector<char> op(0x410, 0);
+    write_le32(op, 0x00, 1);
+    write_le32(op, 0x0c, static_cast<uint32_t>(bindings.size()));
+    for (size_t j = 0; j < bindings.size(); ++j) {
+        write_le32(op, 0x10 + 8 * j, bindings[j].first);
+        write_le32(op, 0x14 + 8 * j, bindings[j].second);
+    }
+
+    std::vector<char> proc(0x38, 0);
+    write_le32(proc, 0x00, 1);
+    write_le32(proc, 0x04, 0);
+    write_le64(proc, 0x08, 0x18);
+    write_le64(proc, 0x10, 0x20);
+    constexpr std::array<uint32_t, 8> proc_words{1, 3, 0, 0, 1, 0, 0xffffffffu, 4};
+    for (size_t i = 0; i < proc_words.size(); ++i)
+        write_le32(proc, 0x18 + 4 * i, proc_words[i]);
+
+    std::vector<char> tprop(0x28, 0);
+    write_le32(tprop, 0x00, 1);
+    write_le32(tprop, 0x0c, task_count);
+    write_le64(tprop, 0x20, text_sec->size);
+
+    return {std::move(gen), std::move(op), std::move(proc), std::move(tprop)};
+}
+
 class NeuralSolver {
     Fd file;
     std::array<Mapping, 3> mappings;
@@ -91,14 +363,12 @@ public:
         check_ane_abi(file.value, fenced);
 
         const auto hwx = read_bytes(program / "program.hwx");
-        const std::array filenames{"generic.bin", "operation.bin", "procedure.bin", "text-properties.bin"};
         const std::array<uint32_t, 4> kinds{DRM_ANE_H16_SECTION_GENERIC, DRM_ANE_H16_SECTION_OPERATION,
                                            DRM_ANE_H16_SECTION_PROCEDURE,
                                            DRM_ANE_H16_SECTION_TEXT_PROPERTIES};
-        std::array<std::vector<char>, 4> data;
+        const auto data = build_sections_from_hwx(hwx);
         std::array<drm_ane_h16_section, 4> sections{};
         for (unsigned i = 0; i < sections.size(); ++i) {
-            data[i] = read_bytes(program / filenames[i]);
             sections[i] = {kinds[i], static_cast<uint32_t>(data[i].size()),
                            reinterpret_cast<uintptr_t>(data[i].data())};
         }
