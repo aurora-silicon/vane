@@ -330,6 +330,10 @@ private def decodeTypeProto (buf : ByteArray) (remDepth : Nat) (vi : OnnxValueIn
       let dNext ← checkDepth remDepth
       out ← decodeTypeTensorProto sub dNext out
       cur := cur2
+    | 4 => throw "TypeProto.sequence_type is not supported"
+    | 5 => throw "TypeProto.map_type is not supported"
+    | 8 => throw "TypeProto.sparse_tensor_type is not supported"
+    | 9 => throw "TypeProto.optional_type is not supported"
     | _ =>
       cur ← skipField cur1 wt
   pure out
@@ -380,6 +384,8 @@ private def decodeTensorProto (buf : ByteArray) : Except String OnnxTensor := do
       let (v, cur2) ← readVarint cur1
       t := { t with dataType := v.toNat }
       cur := cur2
+    | 3 => -- segment (TensorProto.Segment): fail closed instead of silently ignoring
+      throw "TensorProto.segment: segmented tensors are unsupported"
     | 4 => -- float_data (packed or unpacked)
       if wt == wireFixed32 then
         let (f, cur2) ← readFloat32 cur1
@@ -404,6 +410,8 @@ private def decodeTensorProto (buf : ByteArray) : Except String OnnxTensor := do
         cur := cur2
       else
         throw s!"TensorProto.int32_data: unexpected wire type {wt.toNat}"
+    | 6 => -- string_data (repeated bytes): fail closed
+      throw "TensorProto.string_data: string tensors are unsupported"
     | 7 => -- int64_data (packed or unpacked)
       if wt == wireVarint then
         let (v, cur2) ← readVarint cur1
@@ -438,6 +446,8 @@ private def decodeTensorProto (buf : ByteArray) : Except String OnnxTensor := do
         cur := cur2
       else
         throw s!"TensorProto.double_data: unexpected wire type {wt.toNat}"
+    | 11 => -- uint64_data (packed or unpacked): fail closed
+      throw "TensorProto.uint64_data: uint64 tensor data is unsupported"
     | 13 => -- external_data (repeated StringStringEntryProto): reject external tensor data
       throw "TensorProto.external_data: external tensor data is unsupported"
     | 14 => -- data_location
@@ -681,6 +691,8 @@ def parseOnnx (data : ByteArray) : Except String OnnxModel := do
       let op ← decodeOpsetImport sub
       m := { m with opsetImports := m.opsetImports.push op }
       cur := cur2
+    | 20 => -- functions (repeated FunctionProto): fail closed
+      throw "ModelProto.functions: model-local ONNX functions are unsupported"
     | _ =>
       cur ← skipField cur1 wt
   if !m.hasGraph then
