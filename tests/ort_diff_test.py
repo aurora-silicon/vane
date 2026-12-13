@@ -5,13 +5,15 @@ Cross-checks Vane's compiled + formally verified HWX execution (`vane compile-on
 -> `vane sim-hwx`, which is proved bit-equal to `Vane.Spec.evalOnnxBytes` by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`) against ONNX Runtime
 (`CPUExecutionProvider`) on the declared valid FP16 input domain for every
-supported Milestone 2 operator and real pinned model:
+supported v3 operator and real pinned model:
   - Relu (0 ULP bit-exact on all non-NaN FP16 values incl. -0.0, subnormals, +-Inf)
-  - Sub (same-shape & NumPy broadcast, <= 1 ULP vs IEEE-754 RNE ORT on finite inputs)
+  - Clip (ReLU6 & general bounds, 0 ULP bit-exact on all non-NaN FP16 values)
+  - Sub / Add (same-shape & NumPy broadcast, <= 1 ULP vs IEEE-754 RNE ORT on finite inputs)
   - Conv (dense 1x1, dense 3x3, depthwise 3x3, bias/no-bias, NOTSET/VALID/
-          SAME_UPPER/SAME_LOWER, strides (1,1)/(2,2)/(1,2), plus Conv->Relu->Sub)
-  - Real pinned models: tests/models/relu_fp16.onnx (0 ULP) and
-    tests/models/dncnn20_fp16.onnx (multi-seed FP16 parity vs ORT)
+          SAME_UPPER/SAME_LOWER, strides (1,1)/(2,2)/(1,2), plus Conv->Relu->Sub & Conv+ReLU6)
+  - GlobalAveragePool (small spatial & multi-chunk C > 384), Flatten, Gemm
+  - Real pinned models: tests/models/relu_fp16.onnx (0 ULP),
+    tests/models/dncnn20_fp16.onnx, and tests/models/mobilenetv2_compact_fp16.onnx
 """
 
 from __future__ import annotations
@@ -348,7 +350,7 @@ def verify_case(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ORT differential tests for Vane Milestone 2")
+    ap = argparse.ArgumentParser(description="ORT differential tests for Vane v3")
     ap.add_argument("--vane", required=True, help="Path to vane CLI binary")
     ap.add_argument("--repo-root", default=".", help="Repository root containing tests/models/")
     ap.add_argument("--seed", type=int, default=20261213, help="Base PRNG seed")

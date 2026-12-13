@@ -126,8 +126,6 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--allow-w-strip" :: tl =>
       allowWStrip := true; rest := tl
-    | "--strict-verified" :: tl =>
-      rest := tl
     | "--out-dir" :: tl =>
       match requireArgVal "--out-dir" tl with
       | .ok (v, tl') => outDir? := some v; rest := tl'

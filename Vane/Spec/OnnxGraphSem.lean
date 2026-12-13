@@ -18,16 +18,27 @@ end-to-end ONNX → HWX soundness theorem `Vane.Spec.S_compileOnnxBytes_e2e_soun
 Supported operators & features (added one op at a time via Lane A spec commits):
 - Static self-contained FP16 initializers (`raw_data` or `int32_data`, default data location).
 - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`: `NaN → NaN`, `-0.0`/negative → `+0.0`).
-- `Add` / `Sub`: exact ANE PE FP16 elementwise addition/subtraction (`evalCoreBinaryVal .add/.sub` /
-  `peF16Binary .add/.sub` with NumPy right-aligned broadcasting).
+- `Clip`: exact IEEE-754 binary16 `Clip(X, min, max)` with rank-0 FP16 scalar bounds (`onnxFp16Clip`).
+- `Sub` / `Add`: exact ANE PE FP16 elementwise subtraction/addition (`evalCoreBinaryVal .sub/.add` /
+  `peF16Binary .sub/.add` with NumPy right-aligned broadcasting).
 - `Conv`: exact ANE NE Q15.16 FP16 2D convolution (`evalCoreConvVal`, dense & depthwise,
   optional bias, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding, `dilations = [1, 1]`).
+- `GlobalAveragePool`: exact ANE PE FP16 spatial mean reduction `[1, C, H, W] → [1, C, 1, 1]`
+  (`evalCoreReduceVal .mean #[2, 3] true 0`).
+- `MaxPool` / `AveragePool`: exact ANE FP16 2D spatial pooling (`evalCorePoolVal`,
+  `1 ≤ kh ≤ 15, 1 ≤ kw ≤ 8`, `sh, sw ∈ {1, 2}`, `dilations = [1, 1]`, `ceil_mode = 0`,
+  `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding, `storage_order = 0` for `MaxPool`,
+  `count_include_pad ∈ {0, 1}` for `AveragePool`).
+- `Flatten`: exact zero-cost view reshape `[1, C, 1, 1] → [1, C]` (`axis ∈ {0, 1, -4, -3}`).
+- `Gemm`: exact ANE NE Q15.16 FP16 linear projection `Y = A * B^T (+ C)` (`alpha = 1.0`,
+  `beta = 1.0`, `transA = 0`, `transB = 1`).
 -/
 
 namespace Vane.Spec
 
 open Vane.TaskStream
 open Vane.Pe
+open Vane.Pool
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
@@ -599,6 +610,193 @@ def evalOnnxPeBinary (opName : String) (bop : ElemBinaryOp) (env : OnnxValEnv) (
   | some [y] => pure ((outName, y) :: env)
   | _ => throw s!"evalOnnxNode: {opName} unsupported broadcast geometry {lhs.shape} and {rhs.shape} -> {outSh}"
 
+/-- Parsed attributes for an ONNX 2D `MaxPool` or `AveragePool` node. -/
+structure OnnxPoolAttrs where
+  autoPad : String := "NOTSET"
+  hasAutoPad : Bool := false
+  kernelShape? : Option (Nat × Nat) := none
+  strides? : Option (Nat × Nat) := none
+  pads? : Option (Nat × Nat × Nat × Nat) := none
+  dilations? : Option (Nat × Nat) := none
+  hasCeilMode : Bool := false
+  hasStorageOrder : Bool := false
+  countIncludePad : Nat := 0
+  hasCountIncludePad : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate all attributes of an ONNX 2D `MaxPool` or `AveragePool` node (rejecting
+    unknown, duplicate, out-of-range, or unsupported attribute values). -/
+def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
+    List OnnxAttribute → OnnxPoolAttrs → Except String OnnxPoolAttrs
+  | [], acc => .ok acc
+  | a :: rest, acc =>
+    match a.name with
+    | "auto_pad" =>
+      if acc.hasAutoPad then .error s!"{opName}: duplicate 'auto_pad' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error s!"{opName}: 'auto_pad' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error s!"{opName}: 'auto_pad' is not valid UTF-8"
+        | some s =>
+          if s != "NOTSET" && s != "VALID" && s != "SAME_UPPER" && s != "SAME_LOWER" then
+            .error s!"{opName}: unsupported auto_pad '{s}'"
+          else
+            parseOnnxPoolAttrsAux opName kind rest { acc with autoPad := s, hasAutoPad := true }
+    | "kernel_shape" =>
+      if acc.kernelShape?.isSome then .error s!"{opName}: duplicate 'kernel_shape' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error s!"{opName}: 'kernel_shape' must have INTS type"
+      else match a.ints.toList with
+        | [kh, kw] =>
+          if kh <= 0 || kw <= 0 then .error s!"{opName}: non-positive kernel_shape [{kh}, {kw}]"
+          else if kh > 15 || kw > 8 then
+            .error s!"{opName}: kernel_shape [{kh}, {kw}] exceeds supported bounds (1..15 x 1..8)"
+          else
+            parseOnnxPoolAttrsAux opName kind rest { acc with kernelShape? := some (kh.toNat, kw.toNat) }
+        | _ => .error s!"{opName}: 2D kernel_shape expected 2 ints, got {a.ints.size}"
+    | "strides" =>
+      if acc.strides?.isSome then .error s!"{opName}: duplicate 'strides' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error s!"{opName}: 'strides' must have INTS type"
+      else match a.ints.toList with
+        | [sh, sw] =>
+          if (sh != 1 && sh != 2) || (sw != 1 && sw != 2) then
+            .error s!"{opName}: unsupported strides [{sh}, {sw}] (only 1 or 2 supported)"
+          else
+            parseOnnxPoolAttrsAux opName kind rest { acc with strides? := some (sh.toNat, sw.toNat) }
+        | _ => .error s!"{opName}: 2D strides expected 2 ints, got {a.ints.size}"
+    | "pads" =>
+      if acc.pads?.isSome then .error s!"{opName}: duplicate 'pads' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error s!"{opName}: 'pads' must have INTS type"
+      else match a.ints.toList with
+        | [pt, pl, pb, pr] =>
+          if pt < 0 || pl < 0 || pb < 0 || pr < 0 then
+            .error s!"{opName}: negative pads [{pt}, {pl}, {pb}, {pr}]"
+          else
+            parseOnnxPoolAttrsAux opName kind rest { acc with pads? := some (pt.toNat, pl.toNat, pb.toNat, pr.toNat) }
+        | _ => .error s!"{opName}: 2D pads expected 4 ints, got {a.ints.size}"
+    | "dilations" =>
+      if acc.dilations?.isSome then .error s!"{opName}: duplicate 'dilations' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error s!"{opName}: 'dilations' must have INTS type"
+      else match a.ints.toList with
+        | [dy, dx] =>
+          if dy != 1 || dx != 1 then
+            .error s!"{opName}: unsupported dilations [{dy}, {dx}] (only [1, 1] supported)"
+          else
+            parseOnnxPoolAttrsAux opName kind rest { acc with dilations? := some (1, 1) }
+        | _ => .error s!"{opName}: 2D dilations expected 2 ints, got {a.ints.size}"
+    | "ceil_mode" =>
+      if acc.hasCeilMode then .error s!"{opName}: duplicate 'ceil_mode' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error s!"{opName}: 'ceil_mode' must have INT type"
+      else if a.i != 0 then .error s!"{opName}: unsupported ceil_mode={a.i} (only 0 supported)"
+      else parseOnnxPoolAttrsAux opName kind rest { acc with hasCeilMode := true }
+    | "storage_order" =>
+      match kind with
+      | .max =>
+        if acc.hasStorageOrder then .error s!"{opName}: duplicate 'storage_order' attribute"
+        else if a.attrType != 0 && a.attrType != 2 then .error s!"{opName}: 'storage_order' must have INT type"
+        else if a.i != 0 then .error s!"{opName}: unsupported storage_order={a.i} (only 0 supported)"
+        else parseOnnxPoolAttrsAux opName kind rest { acc with hasStorageOrder := true }
+      | .avg => .error s!"{opName}: unsupported attribute 'storage_order'"
+    | "count_include_pad" =>
+      match kind with
+      | .avg =>
+        if acc.hasCountIncludePad then .error s!"{opName}: duplicate 'count_include_pad' attribute"
+        else if a.attrType != 0 && a.attrType != 2 then .error s!"{opName}: 'count_include_pad' must have INT type"
+        else if a.i != 0 && a.i != 1 then
+          .error s!"{opName}: unsupported count_include_pad={a.i} (expected 0 or 1)"
+        else
+          parseOnnxPoolAttrsAux opName kind rest { acc with countIncludePad := a.i.toNat, hasCountIncludePad := true }
+      | .max => .error s!"{opName}: unsupported attribute 'count_include_pad'"
+    | other => .error s!"{opName}: unsupported attribute '{other}'"
+
+/-- Parse ONNX 2D `MaxPool` or `AveragePool` attributes into a validated `OnnxPoolAttrs`. -/
+def parseOnnxPoolAttrs (opName : String) (kind : PoolKind) (attrs : List OnnxAttribute) :
+    Except String OnnxPoolAttrs :=
+  parseOnnxPoolAttrsAux opName kind attrs {}
+
+/-- Resolved static geometry and backend-validated parameters for a 2D ONNX pooling node. -/
+structure ResolvedOnnxPool where
+  kh : Nat
+  kw : Nat
+  sh : Nat
+  sw : Nat
+  pad : PoolPad
+  excludePad : Bool
+  outShape : List Nat
+  deriving Repr, BEq, Inhabited
+
+/-- Resolve and validate 2D ONNX `MaxPool` / `AveragePool` geometry (including `auto_pad`
+    expansion, ONNX `[pt, pl, pb, pr]` → `PoolPad.custom pt pb pl pr` reordering, and
+    `resolvePoolBackend` legality). -/
+def resolveOnnxPool (opName : String) (kind : PoolKind) (attrs : OnnxPoolAttrs) (xSh : List Nat) :
+    Except String ResolvedOnnxPool := do
+  match xSh with
+  | [1, c, hin, win] =>
+    if c == 0 || hin == 0 || win == 0 then
+      throw s!"{opName}: non-positive input dimensions {xSh}"
+    let some (kh, kw) := attrs.kernelShape?
+      | throw s!"{opName}: missing required 'kernel_shape' attribute"
+    if kh == 0 || kw == 0 || kh > 15 || kw > 8 then
+      throw s!"{opName}: kernel_shape [{kh}, {kw}] exceeds supported bounds (1..15 x 1..8)"
+    let (sh, sw) := attrs.strides?.getD (1, 1)
+    if (sh != 1 && sh != 2) || (sw != 1 && sw != 2) then
+      throw s!"{opName}: unsupported strides [{sh}, {sw}] (only 1 or 2 supported)"
+    let pad ←
+      if attrs.autoPad == "NOTSET" then
+        let (pt, pl, pb, pr) := attrs.pads?.getD (0, 0, 0, 0)
+        pure (PoolPad.custom pt pb pl pr)
+      else if attrs.pads?.isSome then
+        throw s!"{opName}: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
+      else if attrs.autoPad == "VALID" then
+        pure PoolPad.valid
+      else if attrs.autoPad == "SAME_UPPER" then
+        pure PoolPad.same
+      else if attrs.autoPad == "SAME_LOWER" then
+        let oh := (hin + sh - 1) / sh
+        let ow := (win + sw - 1) / sw
+        let padH := ((oh - 1) * sh + kh) - hin
+        let padW := ((ow - 1) * sw + kw) - win
+        let pb := padH / 2
+        let pr := padW / 2
+        pure (PoolPad.custom (padH - pb) pb (padW - pr) pr)
+      else
+        throw s!"{opName}: unsupported auto_pad '{attrs.autoPad}'"
+    let excl : Bool := match kind with
+      | .max => true
+      | .avg => attrs.countIncludePad == 0
+    let some inD := logicalToDims? xSh
+      | throw s!"{opName}: unsupported input shape {xSh}"
+    let pspec : PoolSpec := {
+      target := .h16, op := kind, dims := inD,
+      kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
+    }
+    let (_, gh, gw) ← resolvePoolBackend pspec
+    let outSh := [1, c, gh.out, gw.out]
+    let some _ := logicalToDims? outSh
+      | throw s!"{opName}: unsupported output shape {outSh}"
+    pure { kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl, outShape := outSh }
+  | _ =>
+    throw s!"{opName}: expects 4D [1, C, H, W] input, got {xSh}"
+
+/-- Evaluate one 2D spatial pooling ONNX node (`MaxPool` or `AveragePool`) under Vane's
+    hardware-exact ANE FP16 semantics (`evalCorePoolVal`). -/
+def evalOnnxPool (opName : String) (kind : PoolKind) (env : OnnxValEnv) (nd : OnnxNode) :
+    Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: {opName} expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw s!"evalOnnxNode: {opName} output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown {opName} input tensor '{inName}'"
+  let attrs ← parseOnnxPoolAttrs opName kind nd.attributes.toList
+  let rp ← resolveOnnxPool opName kind attrs x.shape
+  let outTy : TensorType := { shape := rp.outShape.toArray, dtype := .fp16 }
+  match evalCorePoolVal kind rp.kh rp.kw rp.sh rp.sw rp.pad rp.excludePad x outTy with
+  | some [y] => pure ((outName, y) :: env)
+  | _ => throw s!"evalOnnxNode: {opName} evaluation failed for shape {x.shape} -> {rp.outShape}"
+
 /-- Evaluate a single ONNX graph node under Vane's ANE-exact FP16 semantics:
     - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`, agreeing bit-for-bit with ANE
       `neRelu` on all non-NaN inputs).
@@ -611,6 +809,9 @@ def evalOnnxPeBinary (opName : String) (bop : ElemBinaryOp) (env : OnnxValEnv) (
       optional bias, `dilations = [1, 1]`; cross-checked against ORT FP16 `Conv`).
     - `GlobalAveragePool`: exact ANE PE FP16 spatial mean reduction `[1, C, H, W] → [1, C, 1, 1]`
       (`evalCoreReduceVal .mean #[2, 3] true 0`; cross-checked against ORT FP16 `GlobalAveragePool`).
+    - `MaxPool` / `AveragePool`: exact ANE FP16 2D spatial pooling (`evalCorePoolVal`,
+      `1 ≤ kh ≤ 15, 1 ≤ kw ≤ 8`, `sh, sw ∈ {1, 2}`, `dilations = [1, 1]`, `ceil_mode = 0`,
+      `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding; cross-checked against ORT FP16).
     - `Flatten`: exact zero-cost view reshape `[1, C, 1, 1] → [1, C]` with `axis ∈ {0, 1, -4, -3}`
       (`evalReshape #[1, C]`; bit-exact with ORT FP16 `Flatten`).
     - `Gemm`: exact ANE NE Q15.16 FP16 linear projection `Y = A * B^T (+ C)` with `alpha=1.0`,
@@ -797,6 +998,8 @@ def evalOnnxNode (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv :
         | _ => throw s!"evalOnnxNode: Gemm evaluation failed for A=[1, {cin}] B=[{cout}, {cin}]"
     | _, _ =>
       throw s!"evalOnnxNode: Gemm expects A=[1, Cin] and B=[Cout, Cin], got A={a.shape} B={b.shape}"
+  | "MaxPool" => evalOnnxPool "MaxPool" .max env nd
+  | "AveragePool" => evalOnnxPool "AveragePool" .avg env nd
   | other =>
     throw s!"evalOnnxNode: unsupported ONNX op '{other}'"
 
