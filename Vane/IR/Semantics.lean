@@ -1,4 +1,8 @@
-import Vane.IR.Validate
+module
+
+public import Vane.IR.Graph
+
+@[expose] public section
 
 namespace Vane.IR
 

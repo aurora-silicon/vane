@@ -1,12 +1,42 @@
-import Vane.Proofs.WordLayout
-import Vane.Proofs.Binary
-import Vane.Proofs.Alloc
-import Vane.Proofs.Conv
-import Vane.Proofs.DmaView
-import Vane.Proofs.Layouts
-import Vane.Proofs.Verify
-import Vane.Proofs.TilingBridge
-import Vane.Proofs.Frontend
-import Vane.Proofs.Quant
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
+module
+
+public import Vane.Proofs.WordLayout
+public import Vane.Proofs.Binary
+public import Vane.Proofs.Alloc
+public import Vane.Proofs.Conv
+public import Vane.Proofs.DmaView
+public import Vane.Proofs.Layouts
+public import Vane.Proofs.Verify
+public import Vane.Proofs.VerifiedHwx
+public import Vane.Proofs.TilingBridge
+public import Vane.Proofs.Quant
+public import Vane.Proofs.CoreIR
+public import Vane.Proofs.ViewSimplify
+public import Vane.Proofs.BackendPass
+public import Vane.Proofs.MemoryPlan
+public import Vane.Proofs.Sync
+public import Vane.Proofs.Emit
+public import Vane.Proofs.BackendComposition
+public import Vane.Proofs.Frontend
+public import Vane.Proofs.DecomposeConv
+public import Vane.Proofs.CoreFuse
+public import Vane.Proofs.BackendPe
+public import Vane.Proofs.BackendNeAct
+public import Vane.Proofs.BackendDag
+public import Vane.Proofs.CoreToHwx
+public import Vane.Proofs.ConcurrentSync
+public import Vane.Proofs.MachineFootprint
+public import Vane.Proofs.DonatedConcurrent
+public import Vane.Proofs.BackendWStripDag
+public import Vane.Proofs.BackendStripDag
+public import Vane.Proofs.Fusion
+public import Vane.Proofs.VerifyTile
+public import Vane.Proofs.VerifyChain
+public import Vane.Proofs.VerifiedOp
+public import Vane.Proofs.VerifyTileView
+public import Vane.Proofs.VerifiedOpWave2
+public import Vane.Proofs.UnifiedChain
+public import Vane.Proofs.VerifiedOpWave3
+public import Vane.Proofs.VerifiedOpWave4
+public import Vane.Proofs.VerifiedOpWave5
+public import Vane.Proofs.VerifiedOpWave6

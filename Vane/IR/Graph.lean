@@ -1,4 +1,8 @@
-import Vane.IR.Ops
+module
+
+public import Vane.IR.Ops
+
+@[expose] public section
 
 namespace Vane.IR
 

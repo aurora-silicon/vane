@@ -1,4 +1,9 @@
-import Vane.IR.Semantics
+module
+
+public import Vane.IR.Semantics
+public import Vane.IR.Validate
+
+@[expose] public section
 
 namespace Vane.IR
 
@@ -51,6 +56,30 @@ def applyRewrites {Op : Type} (fuel : Nat) (rules : List (RewriteRule Op))
     match applyFirstRule rules g with
     | some g' => applyRewrites fuel' rules g'
     | none => g
+
+/-- Pure, structurally total, fuel-bounded fixed-point peephole rewrite engine that also returns
+    the exact count of rewrite steps applied. -/
+def applyRewritesCounted {Op : Type} (fuel : Nat) (rules : List (RewriteRule Op))
+    (g : SSAGraph Op) : SSAGraph Op × Nat :=
+  match fuel with
+  | 0 => (g, 0)
+  | fuel' + 1 =>
+    match applyFirstRule rules g with
+    | some g' =>
+      let (gFinal, cnt) := applyRewritesCounted fuel' rules g'
+      (gFinal, cnt + 1)
+    | none => (g, 0)
+
+/-- Rewrite a node at index `idx` in-place with `newOp` and `newInputs` (optionally updating
+    its debug name), preserving its output `ValueId`s and `TensorType`s. -/
+def rewriteNodeInPlace {Op : Type} (g : SSAGraph Op) (idx : Nat)
+    (newOp : Op) (newInputs : Array ValueId) (newName? : Option String := none) : SSAGraph Op :=
+  { g with
+    nodes := g.nodes.modify idx fun nd =>
+      { nd with
+        name := newName?.getD nd.name
+        op := newOp
+        inputs := newInputs } }
 
 /-- Sequential composition of total graph passes. -/
 def runPasses {Op : Type} (passes : List (SSAGraph Op → SSAGraph Op))

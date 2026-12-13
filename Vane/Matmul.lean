@@ -1,14 +1,9 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Program
-import Vane.Verify
-import Vane.View
+module
+
+public import Vane.Float16
+public import Vane.View
+
+@[expose] public section
 
 namespace Vane.Matmul
 
@@ -152,7 +147,7 @@ def tryMatmulPlanCandidate
     let srcSz := if srcIsL2 then 0 else k * chs
     let resSz :=
       if resIsL2 then 0
-      else if direct then ((1 : Nat) <<< f) * 512
+      else if direct then neDirectResBytes f 0 0 0
       else m * chs
     let placed? : Option (Nat × Nat × Nat) :=
       if srcIsL2 && resIsL2 then
@@ -221,6 +216,28 @@ def chooseMatmulTaskPlan
     | none =>
       .error s!"no legal {target.name} dynamic matmul tiling fits 2 MiB L2 for (M={m}, K={k}, N={n})"
 
+/-- Encode `neCommon` (`0x003c`) for dynamic runtime-kernel `neMatmul`. -/
+def encodeMatmulCommonWord (n shPref shMax f : Nat) (isDyn : Bool) : Except String UInt32 := do
+  encodeWord neMatmulCommonLayout #[
+    ("lo2", if alignUp n 8 <= 64 then 1 else 0),
+    ("shPref", ← natToU32Checked shPref "shPref"),
+    ("shMin", ← natToU32Checked shPref "shMin"),
+    ("shMax", ← natToU32Checked shMax "shMax"),
+    ("F", ← natToU32Checked f "F"),
+    ("dynKern", if isDyn then 1 else 0)
+  ]
+
+/-- Encode `kernelStage` (`0x5500`) for dynamic runtime-kernel `neMatmul`. -/
+def encodeMatmulKernelStageWord (target : Target) (isLast isDyn : Bool) (taskId : Nat) : Except String UInt32 := do
+  encodeWord kernelStageDynLayout #[
+    ("sparse", 0),
+    ("kernEn", 1),
+    ("isLast", if isLast then 1 else 0),
+    ("kernCfg", 1),
+    ("h17Dyn", if target.profile.dynKernelStageBit && isDyn then 1 else 0),
+    ("stage", ← natToU32Checked (taskId + 1) "kernelStage.stage")
+  ]
+
 /-- Lower one dynamic runtime-kernel NE `MatMul` task (`1 <= m <= 16`, full matrix rows `totalM >= m`)
     into a multi-task `TaskDesc`. -/
 def buildMatmulTaskMulti
@@ -270,25 +287,11 @@ def buildMatmulTaskMulti
     ("kw", 1), ("kh", 1), ("sx", 1), ("sy", 1), ("pl", 0), ("pt", 0), ("hx", 1), ("vy", 1)
   ]
   let wTH ← encodeWord (dim16Layout "TH") #[("val", 1)]
-  let wNeCommon ← encodeWord neMatmulCommonLayout #[
-    ("lo2", if alignUp n 8 <= 64 then 1 else 0),
-    ("shPref", ← natToU32Checked t.shPref "shPref"),
-    ("shMin", ← natToU32Checked t.shPref "shMin"),
-    ("shMax", ← natToU32Checked t.shMax "shMax"),
-    ("F", ← natToU32Checked t.f "F"),
-    ("dynKern", if isDyn then 1 else 0)
-  ]
+  let wNeCommon ← encodeMatmulCommonWord n t.shPref t.shMax t.f isDyn
   let wNeTile ← encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 0)]
   let wNeCfg ← encodeWord (neMatmulCfgLayout target) #[("dynKern", 1)]
   let wNeScale ← encodeWord neScaleLayout #[("val", scaleBits.toUInt32)]
-  let wKernStage ← encodeWord kernelStageDynLayout #[
-    ("sparse", 0),
-    ("kernEn", 1),
-    ("isLast", if isLast then 1 else 0),
-    ("kernCfg", 1),
-    ("h17Dyn", if target.profile.dynKernelStageBit && isDyn then 1 else 0),
-    ("stage", ← natToU32Checked (taskId + 1) "kernelStage.stage")
-  ]
+  let wKernStage ← encodeMatmulKernelStageWord target isLast isDyn taskId
   let wSrc1Cfg ← encodeWord (portCfgMultiLayout "src1Cfg") #[
     ("mode", if src1IsL2 then portModeL2 else portModeDma),
     ("handoffNe", if !isFirst && src1IsL2 && sync.src1HandoffNe then 1 else 0),
@@ -500,128 +503,6 @@ def buildMatmulTaskMulti
     plainWrites := plain
     barWrites := barRecs
     kernelRelocs := #[]
-  }
-
-/-- Compile a standalone dynamic runtime-kernel `MatMul` program into a statically verified
-    HWX container and its 4 Linux LOAD sections.
-    Supports optional `transposeA` and/or `transposeB` (lowering via T-mode `neView` into
-    `BAR 3` scratch) and arbitrary finite fp16 post-accumulation `scaleBits`. -/
-def compileMatmul (target : Target) (spec : MatmulSpec) : Except String CompiledMatmul := do
-  validateMatmulSpec spec
-
-  let aSlot : UInt8 := barSlotFirstSurface
-  let bSlot : UInt8 := barSlotFirstSurface + 1
-  let ySlot : UInt8 := barSlotFirstSurface + 2
-
-  let numSlices : Nat := ceilDiv spec.m 16
-  let totalTasks : Nat :=
-    numSlices + (if spec.transposeA then 1 else 0) + (if spec.transposeB then 1 else 0)
-  if totalTasks > 255 then
-    throw s!"matmul: expanded task count {totalTasks} exceeds 8-bit kernelStage limit 255"
-
-  let mut tasks : Array TaskDesc := Array.mkEmpty totalTasks
-  let mut scratchCursor : Nat := 0
-  let mut peakL2 : Nat := 0
-
-  let mut kernSlot : UInt8 := aSlot
-  let mut kernOff : Nat := 0
-  let mut kernIsScratch : Bool := false
-  let mut kernProd? : Option Nat := none
-
-  if spec.transposeA then
-    let (cpA, szA) ← planMatmulScratchTranspose spec.b spec.k spec.m
-    let vpA ← chooseViewTaskPlan target cpA []
-    peakL2 := max peakL2 vpA.l2TaskPeak
-    let tid := tasks.size
-    let syncA : TaskSyncInfo := { src1WaitNe5 := tid > 0, hasSrc1Dma := true }
-    let tdA ← buildViewTaskMulti target { cpA with outOff := scratchCursor } vpA tid totalTasks aSlot barSlotScratch true syncA 0
-    tasks := tasks.push tdA
-    kernSlot := barSlotScratch
-    kernOff := scratchCursor
-    kernIsScratch := true
-    kernProd? := some tid
-    scratchCursor := scratchCursor + szA
-
-  let mut src1Loc : MatmulPortLoc := .surface bSlot 0
-  let mut src1DepKind : Nat := 0
-  if spec.transposeB then
-    let (cpB, szB) ← planMatmulScratchTranspose spec.b spec.n spec.k
-    let vpB ← chooseViewTaskPlan target cpB []
-    peakL2 := max peakL2 vpB.l2TaskPeak
-    let tid := tasks.size
-    let syncB : TaskSyncInfo := { src1WaitNe5 := tid > 0, hasSrc1Dma := true }
-    let tdB ← buildViewTaskMulti target { cpB with outOff := scratchCursor } vpB tid totalTasks bSlot barSlotScratch true syncB 0
-    tasks := tasks.push tdB
-    src1Loc := .dram scratchCursor
-    src1DepKind := if spec.b > 1 then 1 else 2
-    scratchCursor := scratchCursor + szB
-
-  let chunkSize := matmulChunkSize spec.k
-  let rowBN := alignUp (2 * spec.n) dmaLineBytes
-  let mut firstPlan? : Option MatmulTaskPlan := none
-  for si in [:numSlices] do
-    let m0 := si * 16
-    let mi := min 16 (spec.m - m0)
-    let mp ← chooseMatmulTaskPlan target mi spec.k spec.n false false []
-    if firstPlan?.isNone then
-      firstPlan? := some mp
-    peakL2 := max peakL2 mp.l2TaskPeak
-    let mmTid := tasks.size
-    -- Every slice anchors srcReadNE via depDist = 0 + HB(bProdTid, mmTid - 1),
-    -- which holds across all slices because src1WaitNe5 = true on every slice task.
-    let syncMM : TaskSyncInfo := {
-      src1WaitNe5 := mmTid > 0
-      src1DepKind := src1DepKind
-      src1DepDist := 0
-      hasSrc1Dma := true
-    }
-    let sliceKernOff := kernOff + m0 * chunkSize
-    let sliceResOff := m0 * rowBN
-    let kernKeepLive := kernIsScratch && (si + 1 < numSlices)
-    let tdMM ← buildMatmulTaskMulti target spec.b mi spec.k spec.n spec.scaleBits mp
-      mmTid totalTasks kernSlot sliceKernOff kernIsScratch kernProd? src1Loc (.surface ySlot sliceResOff)
-      syncMM 0 kernKeepLive spec.m
-    tasks := tasks.push tdMM
-  let firstPlan := firstPlan?.get!
-
-  let (aC, aW) := if spec.transposeA then (spec.k, spec.m) else (spec.m, spec.k)
-  let (bC, bW) := if spec.transposeB then (spec.n, spec.k) else (spec.k, spec.n)
-  let sA ← makeFp16Surface target "a" "input_a" .input aC 1 aW spec.b
-  let sB ← makeFp16Surface target "b" "input_b" .input bC 1 bW spec.b
-  let sY ← makeFp16Surface target "y" "output_y" .output spec.m 1 spec.n spec.b
-
-  let scratchSpec? : Option ScratchSpec ←
-    if scratchCursor == 0 then pure none
-    else
-      let szU64 ← natToU64Checked scratchCursor "matmul scratch size"
-      let usU32 ← natToU32Checked scratchCursor "matmul scratch usable"
-      pure (some { size := szU64, usable := usU32 })
-
-  let emitted ← emitProgram {
-    target := target
-    surfaces := #[sA, sB, sY]
-    tasks := tasks
-    kernel := none
-    scratch := scratchSpec?
-    constants := zeroBytes textConstBytes
-    ident := some "vane"
-  }
-
-  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
-  if summary.neMatmul != numSlices || summary.total != totalTasks then
-    throw s!"internal error: verifier checked {summary.neMatmul} matmul / {summary.total} total tasks != {numSlices}/{totalTasks}"
-
-  pure {
-    target := target
-    spec := spec
-    taskCount := totalTasks
-    tiling := firstPlan.tiling
-    direct := firstPlan.direct
-    l2PeakBytes := peakL2
-    scratchBytes := scratchCursor
-    hwx := emitted.hwx
-    info := emitted.info
-    sections := emitted.sections
   }
 
 end Vane.Matmul

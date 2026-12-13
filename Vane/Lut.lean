@@ -1,12 +1,11 @@
-import Vane.Binary
+module
+
+public import Vane.Program
 import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
 import Vane.Tiling
-import Vane.Program
 import Vane.Verify
+
+public section
 
 namespace Vane.Lut
 
@@ -446,8 +445,8 @@ def neActIsDirect (target : Target) (w : Nat) (t : NeActTiling) : Bool :=
   target.profile.directThreshold t.fat t.shMax >= min 32 w
 
 /-- Direct-mode L2 output ring buffer reservation in bytes for standalone NE activation (`ocg = 0`). -/
-def neActDirectResBytes (f fat : Nat) : Nat :=
-  ((1 : Nat) <<< (f + fat)) * 512
+def neActDirectResBytes (f fat wu : Nat) : Nat :=
+  ((1 : Nat) <<< (f + fat + wu)) * 512
 
 /-- L2 SRAM layout for a standalone NE activation task. -/
 structure NeActL2Layout where
@@ -465,14 +464,14 @@ structure NeActL2Layout where
 
 def computeNeActL2 (target : Target) (c _h w : Nat) (t : NeActTiling) : NeActL2Layout :=
   let stripW := t.stripWidth
-  let row := 2 * min (alignUp w 8) stripW
+  let row := 2 * min (alignUp w 8) (max stripW 32)
   let u := c * row
   let size1 := t.tileHeight * u
   let direct := neActIsDirect target w t
   let resBase := alignUp size1 dmaLineBytes
   let drow := 2 * min (alignUp w 8) (max stripW 32)
   let du := c * drow
-  let resL2 := if direct then neActDirectResBytes t.f t.fat else t.tileHeight * du
+  let resL2 := if direct then neActDirectResBytes t.f t.fat t.wu else t.tileHeight * du
   {
     stripW := stripW
     row := row
@@ -550,12 +549,12 @@ def chooseNeActTiling (target : Target) (c h w : Nat) : Except String NeActTilin
       tileHeight := 1
     }
     let stripW := probe.stripWidth
-    let row := 2 * min (alignUp w 8) stripW
+    let row := 2 * min (alignUp w 8) (max stripW 32)
     let u := c * row
     let direct := neActIsDirect target w probe
     let drow := 2 * min (alignUp w 8) (max stripW 32)
     let du := c * drow
-    let directRes := neActDirectResBytes probe.f probe.fat
+    let directRes := neActDirectResBytes probe.f probe.fat probe.wu
     let thUpper : Nat :=
       if direct then
         if directRes >= l2CapacityBytes || u == 0 then 0

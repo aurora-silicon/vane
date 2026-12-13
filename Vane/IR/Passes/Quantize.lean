@@ -1,5 +1,9 @@
-import Vane.IR.Rewrite
+module
+
+public import Vane.IR.Graph
 import Vane.IR.Passes.DCE
+
+public section
 
 namespace Vane.IR
 
@@ -22,18 +26,40 @@ def dequantizeSpecToFp16 (q : QuantWeightSpec) (cout inner : Nat) : Except Strin
   let mut out := ByteArray.emptyWithCapacity (2 * total)
   if q.format.isPalette then
     for i in [:total] do
-      let idx := q.codes.data[i]!.toNat
+      let idx := (q.codes.get! i).toNat
       let h := q.palette.getD idx 0
       out := pushU16LE out h
   else
-    let pexp := computePexp q.scales
-    let mut effScales : Array Float := Array.mkEmpty cout
-    for o in [:cout] do
-      let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
-      let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
-      if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
-        throw s!"dequantize: scale[{o}]={rawS} with pexp={pexp} is not finite positive fp16"
-      effScales := effScales.push (ldexp (f16ToFloat h) (-(pexp : Int)))
+    let effScales : Array Float ←
+      if !q.storedScales.isEmpty then
+        let mut arr : Array Float := Array.mkEmpty cout
+        for o in [:cout] do
+          let h := if q.storedScales.size == 1 then q.storedScales[0]! else q.storedScales[o]!
+          if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+            throw s!"dequantize: storedScale[{o}] ({toHex h.toNat}) is not finite positive fp16"
+          arr := arr.push (ldexp (f16ToFloat h) (-(q.scalePexp : Int)))
+        pure arr
+      else
+        let pexp := computePexp q.scales
+        let mut nativeOk := true
+        let mut nativeArr : Array Float := Array.mkEmpty cout
+        for o in [:cout] do
+          let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
+          let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
+          if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+            nativeOk := false
+          else
+            nativeArr := nativeArr.push (ldexp (f16ToFloat h) (-(pexp : Int)))
+        if nativeOk then
+          pure nativeArr
+        else
+          let mut fallbackArr : Array Float := Array.mkEmpty cout
+          for o in [:cout] do
+            let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
+            if rawS.isNaN || rawS.isInf || rawS <= 0.0 then
+              throw s!"dequantize: scale[{o}]={rawS} must be finite and strictly positive"
+            fallbackArr := fallbackArr.push rawS
+          pure fallbackArr
     for o in [:cout] do
       let s := effScales[o]!
       let zpInt : Int := match q.zeroPoints with
@@ -44,7 +70,7 @@ def dequantizeSpecToFp16 (q : QuantWeightSpec) (cout inner : Nat) : Except Strin
           else if z >= 128 then (z : Int) - 256 else (z : Int)
       let rowBase := o * inner
       for j in [:inner] do
-        let rawByte := q.codes.data[rowBase + j]!.toNat
+        let rawByte := (q.codes.get! (rowBase + j)).toNat
         let codeInt : Int :=
           match q.format with
           | .int8 => if rawByte >= 128 then (rawByte : Int) - 256 else (rawByte : Int)
@@ -74,7 +100,8 @@ private def roundClampInt (x : Float) (lo hi : Int) : Int :=
   if rounded < lo then lo else if rounded > hi then hi else rounded
 
 /-- Per-channel symmetric signed `int8` post-training quantizer (`[-127, 127]`, zero-point free). -/
-def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) : Except String QuantWeightSpec := do
+def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) :
+    Except String QuantWeightSpec := do
   if cout == 0 || inner == 0 then
     throw s!"quantize int8: invalid dims cout={cout}, inner={inner}"
   if vals.size != cout * inner then
@@ -107,11 +134,15 @@ def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
+  let spec := match spec.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
 /-- Per-channel symmetric signed `int4` post-training quantizer (`[-7, 7]`, low nibble `0..15`). -/
-def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) : Except String QuantWeightSpec := do
+def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) :
+    Except String QuantWeightSpec := do
   if cout == 0 || inner == 0 then
     throw s!"quantize int4: invalid dims cout={cout}, inner={inner}"
   if vals.size != cout * inner then
@@ -144,6 +175,9 @@ def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
+  let spec := match spec.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
@@ -253,19 +287,24 @@ def isQuantCapableConv : CoreOp → Bool
     groups == 1 && sh == 1 && sw == 1 && ((kh == 1 && kw == 1) || (kh == 3 && kw == 3))
   | _ => false
 
-/-- Return `true` iff a `CoreOp.conv` can natively absorb quantized weights without splitting its activation. -/
-def isQuantCapableConvWithAct : CoreOp → Bool
+/-- Return `true` iff a `CoreOp.conv` can natively absorb quantized weights of format `fmt`
+    without splitting its fused activation. -/
+def isQuantCapableConvWithAct (fmt : QuantFormat) : CoreOp → Bool
   | .conv kh kw sh sw _ groups _ act =>
     groups == 1 && sh == 1 && sw == 1 && ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
-    (act == .none || act == .relu)
+    match act with
+    | .none | .relu => true
+    | .lut lspec => quantFormatSupportsLut fmt lspec
   | _ => false
 
 /-- Run the C1 Quantize / QDQ pass on `SSAGraph CoreOp`:
     1. For explicit `dequantize(const (.quant spec))` feeding a quant-capable `conv` that has a fused
-       `.lut` activation, unfuses the `.lut` so native M8A quantization remains legal.
+       `.lut` activation unsupported by `spec.format` (e.g. shifted LUT, or pre-scaled LUT on integer),
+       unfuses the `.lut` onto a separate `CoreOp.lut` node while keeping supported LUTs fused.
     2. When `ptqFormat? = some fmt` (`--quantize <int8|int4|pal4|pal2>`), quantizes fp16/f32 `const`
        weights of every dense stride-1 `conv` into `dequantize(const (.quant spec))` using `Vane.Quant`,
-       un-fusing any `.lut` epilogue onto a separate `CoreOp.lut` node (keeping `.none` and `.relu` fused). -/
+       keeping `.none`, `.relu`, and `quantFormatSupportsLut fmt`-supported `.lut` epilogues fused
+       and splitting unsupported `.lut` epilogues onto a separate `CoreOp.lut` node. -/
 def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
     Except String (SSAGraph CoreOp × Nat) := do
   -- Index constant and dequantize producers by ValueId
@@ -303,20 +342,23 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
               quantCount := quantCount + 1
               match act with
               | .lut lspec =>
-                -- Unfuse LUT onto separate CoreOp.lut node so quantized conv stays M8A-legal.
-                let convOutId := nextId
-                nextId := nextId + 1
-                outNodes := outNodes.push {
-                  nd with
-                  op := .conv kh kw sh sw pads groups hasBias .none
-                  outputs := #[(convOutId, outTy)]
-                }
-                outNodes := outNodes.push {
-                  name := s!"{nd.name}_lut"
-                  op := .lut (.lut lspec)
-                  inputs := #[convOutId]
-                  outputs := #[(outId, outTy)]
-                }
+                if quantFormatSupportsLut qSpec.format lspec then
+                  outNodes := outNodes.push nd
+                else
+                  -- Unfuse unsupported LUT onto separate CoreOp.lut node so quantized conv stays M8A-legal.
+                  let convOutId := nextId
+                  nextId := nextId + 1
+                  outNodes := outNodes.push {
+                    nd with
+                    op := .conv kh kw sh sw pads groups hasBias .none
+                    outputs := #[(convOutId, outTy)]
+                  }
+                  outNodes := outNodes.push {
+                    name := s!"{nd.name}_lut"
+                    op := .lut (.lut lspec)
+                    inputs := #[convOutId]
+                    outputs := #[(outId, outTy)]
+                  }
               | _ =>
                 outNodes := outNodes.push nd
             else
@@ -337,11 +379,12 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
                 let qId := nextId
                 let dqId := nextId + 1
                 nextId := nextId + 2
-                let qTy : TensorType := { shape := wTy.shape, dtype := DType.ofQuantFormat fmt }
+                let qPay : ConstPayload := .quant qSpec
+                let qTy : TensorType := { shape := wTy.shape, dtype := qPay.dtype }
                 let dqTy : TensorType := { shape := wTy.shape, dtype := .fp16 }
                 outNodes := outNodes.push {
                   name := s!"{nd.name}_qweight"
-                  op := .const (.quant qSpec)
+                  op := .const qPay
                   inputs := #[]
                   outputs := #[(qId, qTy)]
                 }
@@ -355,20 +398,23 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
                 quantCount := quantCount + 1
                 match act with
                 | .lut lspec =>
-                  let convOutId := nextId
-                  nextId := nextId + 1
-                  outNodes := outNodes.push {
-                    nd with
-                    op := .conv kh kw sh sw pads groups hasBias .none
-                    inputs := newInps
-                    outputs := #[(convOutId, outTy)]
-                  }
-                  outNodes := outNodes.push {
-                    name := s!"{nd.name}_lut"
-                    op := .lut (.lut lspec)
-                    inputs := #[convOutId]
-                    outputs := #[(outId, outTy)]
-                  }
+                  if quantFormatSupportsLut fmt lspec then
+                    outNodes := outNodes.push { nd with inputs := newInps }
+                  else
+                    let convOutId := nextId
+                    nextId := nextId + 1
+                    outNodes := outNodes.push {
+                      nd with
+                      op := .conv kh kw sh sw pads groups hasBias .none
+                      inputs := newInps
+                      outputs := #[(convOutId, outTy)]
+                    }
+                    outNodes := outNodes.push {
+                      name := s!"{nd.name}_lut"
+                      op := .lut (.lut lspec)
+                      inputs := #[convOutId]
+                      outputs := #[(outId, outTy)]
+                    }
                 | _ =>
                   outNodes := outNodes.push { nd with inputs := newInps }
               else

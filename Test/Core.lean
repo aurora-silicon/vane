@@ -1,4 +1,6 @@
-import Test.Harness
+module
+
+public import Test.Harness
 
 open Vane.Binary
 open Vane.Float16
@@ -13,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -30,9 +30,9 @@ private def roundTrip (prog : HwxProgram) : Except String (ByteArray × HwxInfo 
 
 -- Helper: build baseline H16 linear program (2 inputs, 1 output, seq + bitmask records)
 private def h16LinearProg : HwxProgram :=
-  let in0 := SurfaceSpec.packed "in0" "tensor_in_0" .input 1 8 4 4
-  let in1 := SurfaceSpec.packed "in1" "tensor_in_1" .input 1 8 4 4
-  let out0 := SurfaceSpec.packed "out0" "tensor_out_0" .output 1 8 4 4
+  let in0 := surfaceSpecPacked "in0" "tensor_in_0" .input 1 8 4 4
+  let in1 := surfaceSpecPacked "in1" "tensor_in_1" .input 1 8 4 4
+  let out0 := surfaceSpecPacked "out0" "tensor_out_0" .output 1 8 4 4
   let recs : Array RegRecord := #[
     .sequential 0x0000 (some 6) #[0x1, 0x2],
     .sequential 0x1040 (some 7) #[0x3, 0x4],
@@ -45,14 +45,14 @@ private def h16LinearProg : HwxProgram :=
     target := .h16
     surfaces := #[in0, in1, out0]
     constants := zeroBytes 32
-    taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+    taskStream := { prologue := 1, tasks := #[taskMk9 recs] }
     ident := some "vane"
   }
 
 -- Helper: build H16 kernel-table program with relocations
 private def h16KernelProg : Except String HwxProgram := do
-  let in0 := SurfaceSpec.packed "x" "input_x" .input 1 16 4 4
-  let out0 := SurfaceSpec.packed "y" "output_y" .output 1 16 4 4
+  let in0 := surfaceSpecPacked "x" "input_x" .input 1 16 4 4
+  let out0 := surfaceSpecPacked "y" "output_y" .output 1 16 4 4
   let mut kernel := zeroBytes 512
   kernel ← putU32LE kernel 0 0x11223344
   kernel ← putU32LE kernel 128 0x55667788
@@ -62,7 +62,7 @@ private def h16KernelProg : Except String HwxProgram := do
     -- Kernel is at BAR slot 8 (2 surfaces => slots 6, 7; kernel => slot 8)
     .sequential 0x1340 (some 8) #[0x00000080, 0x00000004]
   ]
-  let stream : TaskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+  let stream : TaskStream := { prologue := 1, tasks := #[taskMk9 recs] }
   let enc ← encodeTaskStream .h16 stream
   let some (_, _, _, off0) := enc.payloadSites.find? (fun (t, r, p, _) => t == 0 && r == 2 && p == 0)
     | throw "missing payload site 0"
@@ -80,14 +80,14 @@ private def h16KernelProg : Except String HwxProgram := do
 
 -- Helper: build H17 scratch-backed multi-task program with 10-word task header and __KERN_0
 private def h17ScratchMultiTaskProg : Except String HwxProgram := do
-  let in0 := SurfaceSpec.packed "a" "input_a" .input 1 8 8 8
-  let out0 := SurfaceSpec.packed "b" "output_b" .output 1 8 8 8
+  let in0 := surfaceSpecPacked "a" "input_a" .input 1 8 8 8
+  let out0 := surfaceSpecPacked "b" "output_b" .output 1 8 8 8
   let kernel := zeroBytes 256
-  let t0 := Task.mk9 #[
+  let t0 := taskMk9 #[
     .sequential 0x0000 (some 6) #[0x1, 0x2],
     .sequential 0x1240 (some 3) #[0x40] -- scratch BAR slot 3
   ]
-  let t1 := Task.mk10 #[
+  let t1 := taskMk10 #[
     .sequential 0x1340 (some 8) #[0x20], -- kernel BAR slot 8
     .bitmask 0x1440 0x0005 #[0x10, 0x20, 0x30],
     .sequential 0x1540 (some 7) #[0x99] -- output BAR slot 7
@@ -132,7 +132,7 @@ private def inRows3x3Brute (sh : Conv3x3Shape) (th : Nat) : Nat := Id.run do
     if r > best then best := r
   return best
 
-def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================
@@ -163,14 +163,14 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
 
   -- 2b. H17 linear program with prologue 1 and BAR table at slot 5 (+0x60)
   tasks := tasks.push (fun () => checkOk "pos: H17 linear prologue=1 barTableSlot=5" (do
-    let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
-    let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 4 4 4
+    let in0 := surfaceSpecPacked "in0" "input_0" .input 1 4 4 4
+    let out0 := surfaceSpecPacked "out0" "output_0" .output 1 4 4 4
     let prog : HwxProgram := {
       target := .h17
       surfaces := #[in0, out0]
       taskStream := {
         prologue := 1
-        tasks := #[Task.mk9 #[
+        tasks := #[taskMk9 #[
           .sequential 0x0000 (some 5) #[0x1],
           .sequential 0x1040 (some 6) #[0x2]
         ]]
@@ -237,7 +237,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
       surfaces := #[sIn, sOut]
       taskStream := {
         prologue := 1
-        tasks := #[Task.mk9 #[
+        tasks := #[taskMk9 #[
           .sequential 0x0016 (some 6) #[0x1],
           .sequential 0x164b (some 7) #[0x2]
         ]]
@@ -251,8 +251,8 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
 
   -- 6. Canonical ascending BAR slot ordering in OPERATION regardless of encounter order
   tasks := tasks.push (fun () => checkOk "pos: OPERATION BAR bindings sorted ascending" (do
-    let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 8 4 4
-    let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 8 4 4
+    let in0 := surfaceSpecPacked "in0" "input_0" .input 1 8 4 4
+    let out0 := surfaceSpecPacked "out0" "output_0" .output 1 8 4 4
     let recs : Array RegRecord := #[
       .sequential 0x1340 (some 8) #[0x00000010],
       .sequential 0x0000 (some 6) #[0x00000001],
@@ -265,7 +265,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
       constants := zeroBytes 16
       kernel := some (zeroBytes 128)
       scratch := some { size := 0x4000, usable := 0x2000 }
-      taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+      taskStream := { prologue := 1, tasks := #[taskMk9 recs] }
     }
     let (_, _, secs) ← roundTrip prog
     let refCount ← readU32LE secs.operation 0x0c
@@ -338,8 +338,8 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "overlapping")
 
   tasks := tasks.push (fun () => checkErr "neg: 0 output surfaces" (do
-    let s0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
-    let s1 := SurfaceSpec.packed "in1" "input_1" .input 1 4 4 4
+    let s0 := surfaceSpecPacked "in0" "input_0" .input 1 4 4 4
+    let s1 := surfaceSpecPacked "in1" "input_1" .input 1 4 4 4
     let prog : HwxProgram := { h16LinearProg with surfaces := #[s0, s1] }
     emitHwx prog
   ) "output")
@@ -480,7 +480,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let wResStg ← encodeWord resCfgLayout #[("mode", 2), ("direct", 0), ("P", 1)]
     if wResStg != 0x00500172 then throw s!"resCfg(staged)={toHex wResStg.toNat}"
 
-    let wOp ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 0)]
+    let wOp ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 0), ("edgePad", 0)]
     if wOp != 0x00113c10 then throw s!"neOp={toHex wOp.toNat}"
 
     let hdr ← encodeTaskHeader9 0 64 4
@@ -790,7 +790,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
       let compiled ← compileConv1x1 target sh ws bs? relu tOverride
       let info ← validateHwx compiled.hwx
       validateSectionsWithInfo info compiled.sections
-      let nVerified ← verifyHwxTasks compiled.hwx info (requireConvTask := true)
+      let nVerified ← verifyConvHwxTasks compiled.hwx info (requireConvTask := true)
       if nVerified != 1 then throw "expected 1 verified conv task"
 
       -- Verify target-specific prologue, __const size/alignment, and surface section sizing
@@ -1226,7 +1226,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let tDw1 ← chooseConv3x3Tiling .h17 shDw1
     let wDw1 := mkTaggedWeights3x3 1 1
     let bDw1 := mkTaggedBias 1
-    let pkDw1 ← packConv3x3KernelChunks .h17 shDw1 tDw1 wDw1 (some bDw1)
+    let pkDw1 ← packConvKernelChunks .h17 shDw1.toConvSpec tDw1 wDw1 (some bDw1)
     if pkDw1.biasInKernel then throw "depthwise C=1 must use scalarBias, not biasInKernel"
     if pkDw1.scalarBiasBits != (← readU16LE bDw1 0) then throw "depthwise C=1 scalarBiasBits mismatch"
     for tp in [:9] do
@@ -1239,7 +1239,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let tDw24 ← chooseConv3x3Tiling .h17 shDw24
     let wDw24 := mkTaggedWeights3x3 24 1
     let bDw24 := mkTaggedBias 24
-    let pkDw24 ← packConv3x3KernelChunks .h17 shDw24 tDw24 wDw24 (some bDw24)
+    let pkDw24 ← packConvKernelChunks .h17 shDw24.toConvSpec tDw24 wDw24 (some bDw24)
     if !pkDw24.biasInKernel then throw "depthwise C=24 must embed bias in kernel"
     if pkDw24.slots.size != 16 then throw s!"depthwise C=24 expected 16 slots, got {pkDw24.slots.size}"
     for g in [:16] do
@@ -1263,7 +1263,7 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let tS2 : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 1, shPref := 0, shMax := 4, tileHeight := 5 }
     let wS2 := mkTaggedWeights3x3 5 3 (withZeros := true)
     let bS2 := mkTaggedBias 5
-    let pkS2 ← packConv3x3KernelChunks .h17 shS2 tS2 wS2 (some bS2)
+    let pkS2 ← packConvKernelChunks .h17 shS2.toConvSpec tS2 wS2 (some bS2)
     if !pkS2.biasInKernel then throw "dense Cout=5 stride-2 must embed bias in kernel"
     let groups := (1 : Nat) <<< tS2.f
     for g in [:groups] do
@@ -1300,8 +1300,8 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let shRep : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 4, cout := 4, stride := 2, pad := .same }
     let tRep : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 4 }
     let wRep := mkTaggedWeights3x3 4 4 (withZeros := true)
-    let pk17 ← packConv3x3KernelChunks .h17 shRep tRep wRep none
-    let pk16 ← packConv3x3KernelChunks .h16 shRep tRep wRep none
+    let pk17 ← packConvKernelChunks .h17 shRep.toConvSpec tRep wRep none
+    let pk16 ← packConvKernelChunks .h16 shRep.toConvSpec tRep wRep none
     if pk17.slots.map (·.slot) != #[0, 4, 8, 12] then throw "H17 3x3 slots mismatch"
     if pk16.slots.size != 16 then throw s!"H16 3x3 expected 16 replicated slots, got {pk16.slots.size}"
     for g in [:4] do
@@ -1430,20 +1430,20 @@ def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- Per-chunk 64 KiB cap negative tests (3x3 and 1x1)
-  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects single-task (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
     let sh460 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 460, cout := 128, stride := 1, pad := .same }
-    compileConv3x3 .h17 sh460 (mkTaggedWeights3x3 128 460) none false
+    chooseConvTiling .h17 sh460.toConvSpec
   ) "no legal")
 
-  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects single-task (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
     let sh256x256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 256, cout := 256, stride := 1, pad := .same }
-    compileConv3x3 .h17 sh256x256 (mkTaggedWeights3x3 256 256) (some (mkTaggedBias 256)) false
+    chooseConvTiling .h17 sh256x256.toConvSpec 0 true
   ) "no legal")
 
   tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=4900, Cout=1, s=1, same) (> 64 KiB chunk)" (do
     let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }
     compileConv3x3 .h17 sh4900 (mkTaggedWeights3x3 1 4900) none false
-  ) "no legal")
+  ) "64 KiB")
 
   tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects Rule 13 (> 64 KiB dense chunk)" (do
     let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }

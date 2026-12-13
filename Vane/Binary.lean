@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Vane.Binary
 
 /-- Maximum representable 64-bit unsigned integer as a `Nat`. -/
@@ -104,20 +108,6 @@ def encodeFixedAscii (s : String) (width : Nat) (label : String) : Except String
   if bytes.size >= width then
     throw s!"{label}: string '{s}' ({bytes.size} bytes) exceeds fixed NUL-terminated slot width {width}"
   pure (pushZeros bytes (width - bytes.size))
-
-/-- Write a single byte at `off` into `bs`. -/
-def putU8 (bs : ByteArray) (off : Nat) (v : UInt8) : Except String ByteArray := do
-  if off >= bs.size then
-    throw s!"putU8 out of bounds: offset {off} >= size {bs.size}"
-  pure (bs.set! off v)
-
-/-- Write a little-endian `UInt16` at `off` into `bs`. -/
-def putU16LE (bs : ByteArray) (off : Nat) (v : UInt16) : Except String ByteArray := do
-  if off + 2 > bs.size then
-    throw s!"putU16LE out of bounds: offset {off}, size {bs.size}"
-  let bs := bs.set! off (v &&& 0xff).toUInt8
-  let bs := bs.set! (off + 1) ((v >>> 8) &&& 0xff).toUInt8
-  pure bs
 
 /-- Write a little-endian `UInt32` at `off` into `bs`. -/
 def putU32LE (bs : ByteArray) (off : Nat) (v : UInt32) : Except String ByteArray := do

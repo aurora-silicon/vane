@@ -1,5 +1,10 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.Quantize
+module
+
+public import Vane.IR.Passes.Quantize
+import Vane.IR.Semantics
+public import Vane.IR.Passes.DCE
+
+public section
 
 namespace Vane.IR
 
@@ -89,7 +94,7 @@ private def evalScalarBinary (op : ElemBinaryOp) (a b : Float) : Option Float :=
 /-- Check whether every consumer of `deqId` is a quant-capable `conv` (as its weight input 1)
     and `deqId` is not a graph output. -/
 private def allConsumersQuantCapableConv {Op : Type} [HasCoreOps Op]
-    (g : SSAGraph Op) (deqId : ValueId) : Bool :=
+    (g : SSAGraph Op) (fmt : QuantFormat) (deqId : ValueId) : Bool :=
   if g.outputs.contains deqId then
     false
   else
@@ -100,7 +105,7 @@ private def allConsumersQuantCapableConv {Op : Type} [HasCoreOps Op]
       consumers.all fun nd =>
         match HasCoreOps.asCore? nd.op with
         | some coreOp =>
-          isQuantCapableConvWithAct coreOp &&
+          isQuantCapableConvWithAct fmt coreOp &&
           nd.inputs.size >= 2 &&
           nd.inputs[1]! == deqId &&
           nd.inputs[0]! != deqId &&
@@ -196,8 +201,8 @@ def constFold {Op : Type} [HasCoreOps Op] (g : SSAGraph Op) : Except String (SSA
         else outNodes := outNodes.push nd
       | _, _ => outNodes := outNodes.push nd
 
-    | some (.dequantize _), [qId], [(outId, outTy)] =>
-      if allConsumersQuantCapableConv g outId then
+    | some (.dequantize fmt), [qId], [(outId, outTy)] =>
+      if allConsumersQuantCapableConv g fmt outId then
         outNodes := outNodes.push nd
       else
         match lookupConst constMap qId with

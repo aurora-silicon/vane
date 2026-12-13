@@ -1,5 +1,8 @@
-import Vane.Binary
-import Vane.TaskStream
+module
+
+public import Vane.TaskStream
+
+@[expose] public section
 
 namespace Vane.Tiling
 
@@ -31,11 +34,12 @@ def parse? : String → Option Conv3x3Mode
 
 end Conv3x3Mode
 
-/-- Padding mode for single-task and stripped fp16 3x3 convolution (`same`, `valid`, or `strip pt pb`). -/
+/-- Padding mode for single-task and stripped fp16 convolution (`same`, `valid`, `strip pt pb`, or `explicit pt pl pb pr`). -/
 inductive PadMode where
   | same
   | valid
   | strip (padTop padBottom : Nat)
+  | explicit (padTop padLeft padBottom padRight : Nat)
   deriving Repr, BEq, DecidableEq, Inhabited
 
 namespace PadMode
@@ -44,6 +48,7 @@ def name : PadMode → String
   | .same => "same"
   | .valid => "valid"
   | .strip pt pb => s!"strip({pt},{pb})"
+  | .explicit pt pl pb pr => s!"explicit({pt},{pl},{pb},{pr})"
 
 def parse? : String → Option PadMode
   | "same" => some .same
@@ -71,7 +76,7 @@ structure Conv3x3Shape where
   pad : PadMode
   deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- Unified specification for a single-task fp16 NE convolution (`kernelSize in {1, 3}`). -/
+/-- Unified specification for a single-task fp16 NE convolution (`1 ≤ kh ≤ 16`, `1 ≤ kw ≤ 8`). -/
 structure ConvSpec where
   kernelSize : Nat
   mode : Conv3x3Mode := .dense
@@ -81,6 +86,13 @@ structure ConvSpec where
   cout : Nat
   stride : Nat := 1
   pad : PadMode := .same
+  kh? : Option Nat := none
+  kw? : Option Nat := none
+  sy? : Option Nat := none
+  sx? : Option Nat := none
+  hx : Nat := 1
+  vy : Nat := 1
+  edgePad : Bool := false
   deriving Repr, BEq, DecidableEq, Inhabited
 
 def Conv1x1Shape.toConvSpec (sh : Conv1x1Shape) : ConvSpec := {
@@ -166,91 +178,141 @@ def groupOutputCount (cout f ocg g : Nat) : Nat :=
 
 namespace ConvSpec
 
-/-- Effective hardware mode: 1x1 and single-channel depthwise (`C == 1`) run as dense. -/
-def effMode (sh : ConvSpec) : Conv3x3Mode :=
-  if sh.kernelSize == 1 || sh.mode == .dense || sh.cin == 1 then .dense else .depthwise
+/-- Effective kernel height `kh`. -/
+def kh (sh : ConvSpec) : Nat :=
+  sh.kh?.getD sh.kernelSize
 
-/-- Whether stride-2 zero-skipping sparse kernel encoding is used. -/
+/-- Effective kernel width `kw`. -/
+def kw (sh : ConvSpec) : Nat :=
+  sh.kw?.getD sh.kernelSize
+
+/-- Effective vertical stride `sy`. -/
+def sy (sh : ConvSpec) : Nat :=
+  sh.sy?.getD sh.stride
+
+/-- Effective horizontal stride `sx`. -/
+def sx (sh : ConvSpec) : Nat :=
+  sh.sx?.getD sh.stride
+
+/-- True iff this is a stride-`(1,1)` `1×1` pointwise convolution. -/
+def is1x1 (sh : ConvSpec) : Bool :=
+  sh.kh == 1 && sh.kw == 1 && sh.sy == 1 && sh.sx == 1
+
+/-- Phase-rounded vertical kernel extent `rkH = alignUp kh sy`. -/
+def rkH (sh : ConvSpec) : Nat :=
+  alignUp sh.kh sh.sy
+
+/-- Phase-rounded horizontal kernel extent `rkW = alignUp kw sx`. -/
+def rkW (sh : ConvSpec) : Nat :=
+  alignUp sh.kw sh.sx
+
+/-- Total phase-grouped tap slots per input channel `alignUp kh sy * alignUp kw sx`. -/
+def phaseTaps (sh : ConvSpec) : Nat :=
+  sh.rkH * sh.rkW
+
+/-- Effective hardware mode: `1x1 s=(1,1)` and single-channel depthwise (`C == 1`) run as dense. -/
+def effMode (sh : ConvSpec) : Conv3x3Mode :=
+  if sh.is1x1 || sh.mode == .dense || sh.cin == 1 then .dense else .depthwise
+
+/-- Number of phase-conv spatial upsample phases `hx * vy`. -/
+def phases (sh : ConvSpec) : Nat :=
+  sh.hx * sh.vy
+
+/-- True iff this is a phase-conv (`hx * vy > 1`). -/
+def isPhaseConv (sh : ConvSpec) : Bool :=
+  sh.hx > 1 || sh.vy > 1
+
+/-- Whether stride-2 zero-skipping sparse kernel encoding is used (`3×3 s=(2,2)` with `hx = vy = 1` and `edgePad = false`). -/
 def isSparse (sh : ConvSpec) : Bool :=
-  sh.kernelSize == 3 && sh.stride == 2
+  !sh.isPhaseConv && !sh.edgePad && sh.kh == 3 && sh.kw == 3 && sh.sx == 2 && sh.sy == 2
 
 /-- Input channels per output kernel (`1` for true depthwise, `Cin` for dense). -/
 def cinW (sh : ConvSpec) : Nat :=
   if sh.effMode == .depthwise then 1 else sh.cin
 
-/-- Spatial taps per input channel (`1` for 1x1, `9` for 3x3). -/
+/-- Spatial taps per input channel (`kh * kw`). -/
 def taps (sh : ConvSpec) : Nat :=
-  sh.kernelSize * sh.kernelSize
+  sh.kh * sh.kw
 
-/-- Output spatial height `Ho`. -/
-def outH (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then sh.h
-  else if sh.stride == 0 then 0
+/-- Query spatial height `Hq` (`regHout`). -/
+def outHq (sh : ConvSpec) : Nat :=
+  if sh.is1x1 then sh.h
+  else if sh.sy == 0 then 0
   else
     match sh.pad with
-    | .same => ceilDiv sh.h sh.stride
-    | .valid => if sh.h < 3 then 0 else (sh.h - 3) / sh.stride + 1
+    | .same => ceilDiv sh.h sh.sy
+    | .valid => if sh.h < sh.kh then 0 else (sh.h - sh.kh) / sh.sy + 1
     | .strip pt pb =>
-      if sh.stride != 1 || pt > 1 || pb > 1 || sh.h + pt + pb < 3 then 0
+      if sh.kh != 3 || sh.kw != 3 || sh.sy != 1 || sh.sx != 1 || pt > 1 || pb > 1 || sh.h + pt + pb < 3 then 0
       else sh.h + pt + pb - 2
+    | .explicit pt _ pb _ =>
+      if sh.h + pt + pb < sh.kh then 0 else (sh.h + pt + pb - sh.kh) / sh.sy + 1
 
-/-- Output spatial width `Wo`. -/
+/-- Query spatial width `Wq` (`regWout`). -/
+def outWq (sh : ConvSpec) : Nat :=
+  if sh.is1x1 then sh.w
+  else if sh.sx == 0 then 0
+  else
+    match sh.pad with
+    | .same => ceilDiv sh.w sh.sx
+    | .valid => if sh.w < sh.kw then 0 else (sh.w - sh.kw) / sh.sx + 1
+    | .strip _ _ => if sh.kh != 3 || sh.kw != 3 || sh.sy != 1 || sh.sx != 1 then 0 else sh.w
+    | .explicit _ pl _ pr =>
+      if sh.w + pl + pr < sh.kw then 0 else (sh.w + pl + pr - sh.kw) / sh.sx + 1
+
+/-- Actual output tensor spatial height `Ho = Hq * vy`. -/
+def outH (sh : ConvSpec) : Nat :=
+  sh.outHq * sh.vy
+
+/-- Actual output tensor spatial width `Wo = Wq * hx`. -/
 def outW (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then sh.w
-  else if sh.stride == 0 then 0
-  else
-    match sh.pad with
-    | .same => ceilDiv sh.w sh.stride
-    | .valid => if sh.w < 3 then 0 else (sh.w - 3) / sh.stride + 1
-    | .strip _ _ => if sh.stride != 1 then 0 else sh.w
+  sh.outWq * sh.hx
 
-/-- Top padding `pt` (`0` for 1x1 and `valid`, floor of half total padding for 3x3 `same`, explicit `pt` for `strip`). -/
+/-- Top padding `pt` (`0` for `1x1 s=(1,1)` and `valid`, floor of half total padding for `same`, explicit `pt` for `strip`/`explicit`). -/
 def padTop (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then 0
+  if sh.is1x1 then 0
   else
     match sh.pad with
     | .valid => 0
     | .same =>
-      let ho := sh.outH
-      if ho == 0 then 0 else ((ho - 1) * sh.stride + 3 - sh.h) / 2
+      let ho := sh.outHq
+      if ho == 0 then 0 else ((ho - 1) * sh.sy + sh.kh - sh.h) / 2
     | .strip pt _ => pt
+    | .explicit pt _ _ _ => pt
 
-/-- Left padding `pl` (`0` for 1x1 and `valid`, floor of half total padding for 3x3 `same`, `1` for `strip`). -/
+/-- Left padding `pl` (`0` for `1x1 s=(1,1)` and `valid`, floor of half total padding for `same`, `1` for `strip`, explicit `pl` for `explicit`). -/
 def padLeft (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then 0
+  if sh.is1x1 then 0
   else
     match sh.pad with
     | .valid => 0
     | .same =>
-      let wo := sh.outW
-      if wo == 0 then 0 else ((wo - 1) * sh.stride + 3 - sh.w) / 2
+      let wo := sh.outWq
+      if wo == 0 then 0 else ((wo - 1) * sh.sx + sh.kw - sh.w) / 2
     | .strip _ _ => 1
-
-/-- Phase-rounded kernel extent `rk` (`1` for 1x1, `align_up(3, stride)` for 3x3). -/
-def rk (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then 1 else alignUp 3 sh.stride
+    | .explicit _ pl _ _ => pl
 
 /-- Cropped input width `cropW`. -/
 def cropW (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then sh.w
+  if sh.is1x1 then sh.w
   else
-    let wo := sh.outW
-    if wo == 0 then 0 else min sh.w ((wo - 1) * sh.stride + sh.rk - sh.padLeft)
+    let wo := sh.outWq
+    if wo == 0 then 0 else min sh.w ((wo - 1) * sh.sx + sh.rkW - sh.padLeft)
 
 /-- Cropped input height `cropH`. -/
 def cropH (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 then sh.h
+  if sh.is1x1 then sh.h
   else
-    let ho := sh.outH
-    if ho == 0 then 0 else min sh.h ((ho - 1) * sh.stride + sh.rk - sh.padTop)
+    let ho := sh.outHq
+    if ho == 0 then 0 else min sh.h ((ho - 1) * sh.sy + sh.rkH - sh.padTop)
 
-/-- Register `0x0004` (`Win`) value: `W` for 1x1 or `s = 1`, `cropW` for 3x3 `s = 2`. -/
+/-- Register `0x0004` (`Win`) value: `W` when `sx = 1` or `edgePad`, `cropW` otherwise. -/
 def winReg (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 || sh.stride == 1 then sh.w else sh.cropW
+  if sh.sx == 1 || sh.edgePad then sh.w else sh.cropW
 
-/-- Register `0x0008` (`Hin`) value: `H` for 1x1 or `s = 1`, `cropH` for 3x3 `s = 2`. -/
+/-- Register `0x0008` (`Hin`) value: `H` when `sy = 1` or `edgePad`, `cropH` otherwise. -/
 def hinReg (sh : ConvSpec) : Nat :=
-  if sh.kernelSize == 1 || sh.stride == 1 then sh.h else sh.cropH
+  if sh.sy == 1 || sh.edgePad then sh.h else sh.cropH
 
 end ConvSpec
 
@@ -315,18 +377,45 @@ def inRows3x3Raw (h s pt ho th : Nat) : Nat :=
         let rLast := tileInRows3x3 h s pt ho th (nTiles - 1)
         max (max r0 r1) rLast
 
-/-- Source strip width `srcPx` in pixels for 1x1 or 3x3 conv. Never narrow below this formula. -/
+/-- Input rows read by output row tile `tileIdx` (`0 <= tileIdx < ceil(Ho / th)`) for general `kh × kw` conv. -/
+def tileInRowsConv (h kh sy pt ho th tileIdx : Nat) : Nat :=
+  let rk := alignUp kh sy
+  let y0 := tileIdx * th
+  let y1 := min ho (y0 + th)
+  if y1 <= y0 then 0
+  else
+    let hi := min h ((y1 - 1) * sy + rk - pt)
+    let lo := y0 * sy - pt
+    hi - lo
+
+/-- Maximum input rows buffered per row tile for general `kh × kw` conv.
+    Checks exact critical tiles `0 .. min (nTiles - 1) (pt + 1)` and `nTiles - 1`. -/
+def inRowsConvRaw (h kh sy pt ho th : Nat) : Nat := Id.run do
+  if th == 0 || ho == 0 then
+    return 0
+  let nTiles := ceilDiv ho th
+  let limit := min nTiles (pt + 2)
+  let mut best := 0
+  for i in [:limit] do
+    let r := tileInRowsConv h kh sy pt ho th i
+    if r > best then best := r
+  if nTiles > limit then
+    let rLast := tileInRowsConv h kh sy pt ho th (nTiles - 1)
+    if rLast > best then best := rLast
+  return best
+
+/-- Source strip width `srcPx` in pixels for general `kh × kw` conv. Never narrow below this formula. -/
 def srcPxConv (sh : ConvSpec) (t : Tiling) : Nat :=
   let stripW := stripWidth t
-  if sh.kernelSize == 1 then
+  if sh.is1x1 then
     min (alignUp sh.w 8) (max stripW 32)
   else
-    let ti := sh.stride * stripW
+    let ti := sh.sx * stripW
     let r := alignUp sh.winReg 8
-    let halo : Int := if sh.padLeft > 0 then 8 else 0
+    let halo : Int := if sh.padLeft > 0 then ((alignUp (sh.padLeft + sh.kw) 8 : Nat) : Int) else 0
     let flr : Int := if ti > 8 then ((min ti 32 : Nat) : Int) else 24
     let lookahead : Int := halo + min ((r : Int) - 2 * ((max ti 16 : Nat) : Int)) 32
-    let extra : Nat := (max flr lookahead).toNat
+    let extra : Nat := max (max flr lookahead).toNat (alignUp sh.kw 8)
     min r (ti + extra)
 
 /-- Bytes per channel row in L2 source staging (`chs = 2 * srcPx`). -/
@@ -337,18 +426,21 @@ def chsBytesConv (sh : ConvSpec) (t : Tiling) : Nat :=
 def srcRowStrideConv (sh : ConvSpec) (t : Tiling) : Nat :=
   sh.cin * chsBytesConv sh t + 16 * t.srcSkew
 
-/-- Maximum input rows buffered in L2 per output row tile of height `th`. -/
+/-- Maximum input rows buffered in L2 per query row tile of height `th`. -/
 def inRowsConv (sh : ConvSpec) (th : Nat) : Nat :=
-  if sh.kernelSize == 1 then min th sh.h
-  else inRows3x3Raw sh.h sh.stride sh.padTop sh.outH th
+  if sh.is1x1 then min th sh.h
+  else if sh.kh == 3 && sh.kw == 3 && sh.sy == sh.sx && sh.padTop <= 1 then
+    inRows3x3Raw sh.h sh.sy sh.padTop sh.outHq th
+  else
+    inRowsConvRaw sh.h sh.kh sh.sy sh.padTop sh.outHq th
 
-/-- Whether result staging operates in direct mode (`!staged`), evaluated on `Wo`. -/
+/-- Whether result staging operates in direct mode (`!staged`), evaluated on `Wo = Wq * hx`. -/
 def isDirectConv (target : Target) (sh : ConvSpec) (t : Tiling) : Bool :=
   target.profile.directThreshold t.fat t.shMax >= min 32 sh.outW
 
-/-- Bytes per channel row in L2 result staging (`dchs = 2 * min(align_up(Wo, 8), max(T, 32))`). -/
+/-- Bytes per channel row in L2 result staging (`dchs = 2 * min(align_up(Wo, 8), max(T * hx, 32))`). -/
 def dchsBytesConv (sh : ConvSpec) (t : Tiling) : Nat :=
-  2 * min (alignUp sh.outW 8) (max (stripWidth t) 32)
+  2 * min (alignUp sh.outW 8) (max (stripWidth t * sh.hx) 32)
 
 /-- Result row stride in L2 SRAM (staged mode): `Cout * dchs + 16 * resSkew`. -/
 def resRowStrideConv (sh : ConvSpec) (t : Tiling) : Nat :=
@@ -362,12 +454,17 @@ def srcL2BytesConv (sh : ConvSpec) (t : Tiling) : Nat :=
 def resBaseBytesConv (sh : ConvSpec) (t : Tiling) : Nat :=
   alignUp (srcL2BytesConv sh t) 64
 
+/-- Hardware-proven direct-mode NE L2 result ring-buffer footprint in bytes:
+    `2^(F + fat + WU + effOcg) * 512`. -/
+def neDirectResBytes (f fat wu effOcg : Nat) : Nat :=
+  ((1 : Nat) <<< (f + fat + wu + effOcg)) * 512
+
 /-- Bytes of L2 SRAM occupied by result staging. -/
 def resL2BytesConv (target : Target) (sh : ConvSpec) (t : Tiling) : Nat :=
   if isDirectConv target sh t then
-    ((1 : Nat) <<< (t.f + effOcgConv sh t + t.fat)) * 512
+    neDirectResBytes t.f t.fat t.wu (effOcgConv sh t) * sh.phases
   else
-    min t.tileHeight sh.outH * resRowStrideConv sh t
+    min t.tileHeight sh.outHq * sh.vy * resRowStrideConv sh t
 
 /-- Total L2 SRAM footprint (`alignUp srcL2Bytes 64 + resL2Bytes`). -/
 def l2UseBytesConv (target : Target) (sh : ConvSpec) (t : Tiling) : Nat :=
@@ -409,8 +506,8 @@ def coverMin (w stripW fat : Nat) : Nat :=
 
 /-- Validate basic NE conv shape bounds and kernel/mode/padding constraints. -/
 def validateConvShape (sh : ConvSpec) : Except String Unit := do
-  if sh.kernelSize != 1 && sh.kernelSize != 3 then
-    throw s!"invalid kernelSize={sh.kernelSize}: must be 1 or 3"
+  if sh.kh == 0 || sh.kh > 16 || sh.kw == 0 || sh.kw > 8 then
+    throw s!"invalid kernel dims ({sh.kh}x{sh.kw}): requires 1 <= kh <= 16 and 1 <= kw <= 8"
   if sh.h == 0 || sh.h > 65535 then
     throw s!"invalid H={sh.h}: must be in 1..65535"
   if sh.w == 0 || sh.w > 65535 then
@@ -419,50 +516,85 @@ def validateConvShape (sh : ConvSpec) : Except String Unit := do
     throw s!"invalid Cin={sh.cin}: must be in 1..{maxU32Nat}"
   if sh.cout == 0 || sh.cout > maxU32Nat then
     throw s!"invalid Cout={sh.cout}: must be in 1..{maxU32Nat}"
-  if sh.kernelSize == 1 then
-    if sh.mode != .dense || sh.stride != 1 || sh.pad != .same then
-      throw s!"invalid 1x1 conv spec: requires dense mode, stride=1, pad=same"
+  if (sh.sx != 1 && sh.sx != 2) || (sh.sy != 1 && sh.sy != 2) then
+    throw s!"invalid strides (sy={sh.sy}, sx={sh.sx}): must be 1 or 2"
+  if (sh.hx != 1 && sh.hx != 2) || (sh.vy != 1 && sh.vy != 2) then
+    throw s!"invalid phase-conv upsample factors (hx={sh.hx}, vy={sh.vy}): must be 1 or 2"
+  if sh.is1x1 then
+    if sh.mode != .dense || (sh.pad != .same && sh.pad != .valid && sh.pad != .explicit 0 0 0 0) then
+      throw s!"invalid 1x1 conv spec: requires dense mode, stride=(1,1), zero padding"
   else
-    if sh.stride != 1 && sh.stride != 2 then
-      throw s!"invalid stride={sh.stride}: must be 1 or 2"
     if sh.mode == .depthwise && sh.cin != sh.cout then
       throw s!"invalid depthwise shape: Cin={sh.cin} != Cout={sh.cout}"
     match sh.pad with
     | .valid =>
-      if sh.h < 3 || sh.w < 3 then
-        throw s!"invalid valid-padded 3x3 shape ({sh.h}x{sh.w}): requires H >= 3 and W >= 3"
+      if sh.h < sh.kh || sh.w < sh.kw then
+        throw s!"invalid valid-padded {sh.kh}x{sh.kw} shape ({sh.h}x{sh.w}): requires H >= {sh.kh} and W >= {sh.kw}"
     | .strip pt pb =>
-      if sh.stride != 1 then
-        throw s!"invalid strip-padded 3x3 stride={sh.stride}: requires stride=1"
+      if sh.kh != 3 || sh.kw != 3 || sh.sy != 1 || sh.sx != 1 then
+        throw s!"invalid strip-padded conv ({sh.kh}x{sh.kw}, stride={sh.sy}x{sh.sx}): requires 3x3 and requires stride=1"
       if pt > 1 || pb > 1 then
         throw s!"invalid strip padding (pt={pt}, pb={pb}): requires pt <= 1 and pb <= 1"
       if sh.h + pt + pb < 3 then
         throw s!"invalid strip-padded 3x3 height H={sh.h} with (pt={pt}, pb={pb}): requires H + pt + pb >= 3"
+    | .explicit pt pl pb pr =>
+      if pt >= sh.kh || pl >= sh.kw || pb >= sh.kh || pr >= sh.kw then
+        throw s!"invalid explicit padding ({pt},{pl},{pb},{pr}) for {sh.kh}x{sh.kw}: requires pt,pb < {sh.kh} and pl,pr < {sh.kw}"
+      if sh.h + pt + pb < sh.kh || sh.w + pl + pr < sh.kw then
+        throw s!"invalid explicit-padded {sh.kh}x{sh.kw} shape ({sh.h}x{sh.w}) with pads=({pt},{pl},{pb},{pr}): padded dims < kernel dims"
     | .same => pure ()
-    if sh.outH == 0 || sh.outW == 0 then
-      throw s!"invalid 3x3 output shape ({sh.outH}x{sh.outW}): Ho and Wo must be >= 1"
+    if sh.outHq == 0 || sh.outWq == 0 then
+      throw s!"invalid {sh.kh}x{sh.kw} output shape ({sh.outHq}x{sh.outWq}): Hq and Wq must be >= 1"
+    if sh.padTop >= sh.kh || sh.padLeft >= sh.kw then
+      throw s!"invalid padding (pt={sh.padTop}, pl={sh.padLeft}) for {sh.kh}x{sh.kw}: requires pt < {sh.kh} and pl < {sh.kw}"
+    if sh.kh == 2 && sh.padTop == 0 && (sh.outHq - 1) * sh.sy + 2 > sh.h then
+      throw s!"illegal kh=2 conv with pt=0 and bottom overhang ((Hq-1)*sy+2 > H={sh.h}): forbidden on H16"
+    if sh.kw == 2 && sh.padLeft == 0 && (sh.outWq - 1) * sh.sx + 2 > sh.w then
+      throw s!"illegal kw=2 conv with pl=0 and right overhang ((Wq-1)*sx+2 > W={sh.w}): forbidden on H16"
+  if sh.outH > 65535 || sh.outW > 65535 then
+    throw s!"invalid output shape ({sh.outH}x{sh.outW}): Ho and Wo must be <= 65535"
   pure ()
 
-/-- Check stride-1 dense per-group kernel chunk size cap (`<= 64 KiB`), accounting for
+/-- Compute the 64B-aligned `__KERN_0` dense chunk byte size for output group `g`. -/
+def convDenseGroupChunkBytes
+    (sh : ConvSpec) (t : Tiling)
+    (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) (g : Nat) : Nat :=
+  let wordsPerOut := sh.cinW * sh.phaseTaps + (if hasBiasInKernel then 1 else 0)
+  let blocks := groupOutputBlocksConv sh t g
+  let groupOuts : Nat := blocks.foldl (fun (acc : Nat) (_, n) => acc + n) 0
+  alignUp (extraChunkBytes + 2 * groupOuts * sh.phases * wordsPerOut) 64
+
+/-- Total recursive helper checking every group `g ∈ [g0, groups)` against `maxKernelChunkBytes`. -/
+def checkConvDenseChunks64KLoop
+    (sh : ConvSpec) (t : Tiling)
+    (extraChunkBytes : Nat) (hasBiasInKernel : Bool)
+    (groups g : Nat) : Except String Unit :=
+  if g < groups then
+    let blocks := groupOutputBlocksConv sh t g
+    let groupOuts : Nat := blocks.foldl (fun (acc : Nat) (_, n) => acc + n) 0
+    if groupOuts > 0 then
+      let chunkBytes := convDenseGroupChunkBytes sh t extraChunkBytes hasBiasInKernel g
+      if chunkBytes > maxKernelChunkBytes then
+        .error s!"illegal tiling: group {g} weight chunk {chunkBytes}B exceeds {maxKernelChunkBytes}B (64 KiB)"
+      else
+        checkConvDenseChunks64KLoop sh t extraChunkBytes hasBiasInKernel groups (g + 1)
+    else
+      checkConvDenseChunks64KLoop sh t extraChunkBytes hasBiasInKernel groups (g + 1)
+  else
+    .ok ()
+termination_by groups - g
+
+/-- Check dense (non-sparse) per-group kernel chunk size cap (`<= 64 KiB`), accounting for
     optional prepended LUT overhead (`extraChunkBytes`) and kernel bias words. -/
 def checkConvDenseChunks64K
     (sh : ConvSpec)
     (t : Tiling)
     (extraChunkBytes : Nat := 0)
-    (hasBiasInKernel : Bool := false) : Except String Unit := do
-  if sh.stride == 1 then
-    let cinW := sh.cinW
-    let taps := sh.taps
-    let wordsPerOut := cinW * taps + (if hasBiasInKernel then 1 else 0)
-    let groups := (1 : Nat) <<< t.f
-    for g in [:groups] do
-      let blocks := groupOutputBlocksConv sh t g
-      let groupOuts := blocks.foldl (fun acc (_, n) => acc + n) 0
-      if groupOuts > 0 then
-        let chunkBytes := alignUp (extraChunkBytes + 2 * groupOuts * wordsPerOut) 64
-        if chunkBytes > maxKernelChunkBytes then
-          throw s!"illegal tiling: group {g} weight chunk {chunkBytes}B exceeds {maxKernelChunkBytes}B (64 KiB)"
-  pure ()
+    (hasBiasInKernel : Bool := false) : Except String Unit :=
+  if !sh.isSparse then
+    checkConvDenseChunks64KLoop sh t extraChunkBytes hasBiasInKernel ((1 : Nat) <<< t.f) 0
+  else
+    .ok ()
 
 /-- Hardware `ocg` safety bounds for single-task NE conv. -/
 def validateConvOcgSafety (target : Target) (sh : ConvSpec) (t : Tiling) : Except String Unit :=
@@ -473,12 +605,14 @@ def validateConvOcgSafety (target : Target) (sh : ConvSpec) (t : Tiling) : Excep
     else .ok ()
   | .dense =>
     let maxOcg :=
-      if sh.kernelSize == 3 && sh.stride == 1 then
+      if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then
         target.profile.dense3x3Stride1MaxOcg
       else
         4
     if t.ocg > maxOcg then
       .error s!"illegal tiling: {target.name} ocg={t.ocg} exceeds maximum {maxOcg}"
+    else if sh.isPhaseConv && ((1 : Nat) <<< t.ocg) * sh.phases > 16 then
+      .error s!"illegal tiling: phase-conv lanes (1 << {t.ocg}) * {sh.phases} exceeds hardware cap 16"
     else .ok ()
 
 /-- Hardware output channel coverage bounds for single-task NE conv. -/
@@ -487,21 +621,24 @@ def validateConvCoverageSafety (target : Target) (sh : ConvSpec) (t : Tiling) : 
   | .depthwise => .ok ()
   | .dense =>
     let prof := target.profile
-    if sh.kernelSize == 1 then
+    let singleCap := (1 : Nat) <<< (t.f + t.ocg)
+    if sh.is1x1 then
       let maxCout := prof.conv1x1MaxCout t.f t.ocg
       if sh.cout > maxCout then
         .error s!"illegal tiling: Cout={sh.cout} exceeds {prof.name} coverage {maxCout} (F={t.f}, ocg={t.ocg})"
+      else if sh.isPhaseConv && sh.cout > singleCap then
+        .error s!"illegal tiling: phase-conv Cout={sh.cout} exceeds single-round coverage {singleCap} (F={t.f}, ocg={t.ocg})"
       else .ok ()
     else
-      let singleCap := (1 : Nat) <<< (t.f + t.ocg)
-      if sh.stride == 2 then
-        if sh.cout > singleCap then
-          .error s!"illegal tiling: stride-2 dense Cout={sh.cout} exceeds single-round coverage {singleCap} (F={t.f}, ocg={t.ocg})"
-        else .ok ()
-      else
-        let multiRoundOk := prof.dense3x3Stride1MultiRoundF4Ocg3 && t.f == 4 && t.ocg == 3
+      if sh.sx == 1 && sh.sy == 1 then
+        let multiRoundOk :=
+          !sh.isPhaseConv && sh.kh == 3 && sh.kw == 3 && prof.dense3x3Stride1MultiRoundF4Ocg3 && t.f == 4 && t.ocg == 3
         if sh.cout > singleCap && !multiRoundOk then
           .error s!"illegal tiling: {prof.name} stride-1 dense Cout={sh.cout} exceeds coverage {singleCap} (F={t.f}, ocg={t.ocg})"
+        else .ok ()
+      else
+        if sh.cout > singleCap then
+          .error s!"illegal tiling: strided dense Cout={sh.cout} exceeds single-round coverage {singleCap} (F={t.f}, ocg={t.ocg})"
         else .ok ()
 
 /-- Hard silicon safety validator for single-task fp16 NE convolutions (1x1 and 3x3).
@@ -540,8 +677,8 @@ def validateConvSafety
 /-- Conservative chooser policy constraints layered on top of `validateConvSafety`. -/
 def validateConvChooserPolicy (sh : ConvSpec) (t : Tiling) : Except String Unit := do
   let eff := sh.effMode
-  let ho := sh.outH
-  let wo := sh.outW
+  let ho := sh.outHq
+  let wo := sh.outWq
 
   -- Group bound (no empty groups beyond ceil_log2(Cout); depthwise C >= 16 fixes F = 4)
   let maxF := min 4 (ceilLog2 sh.cout)
@@ -550,15 +687,15 @@ def validateConvChooserPolicy (sh : ConvSpec) (t : Tiling) : Except String Unit 
   if eff == .depthwise && sh.cout >= 16 && t.f != 4 then
     throw s!"chooser policy: depthwise with C={sh.cout} >= 16 requires F=4, got F={t.f}"
 
-  -- Width cover rule on output width Wo
+  -- Width cover rule on query width Wq
   let stripW := stripWidth t
   let cMin := coverMin wo stripW t.fat
   if cMin > t.shMax then
-    throw s!"chooser policy: coverMin(Wo={wo}, T={stripW}, fat={t.fat})={cMin} > shMax={t.shMax}"
+    throw s!"chooser policy: coverMin(Wq={wo}, T={stripW}, fat={t.fat})={cMin} > shMax={t.shMax}"
 
-  -- Tile height bounded by output height Ho
+  -- Tile height bounded by query height Hq
   if t.tileHeight > ho then
-    throw s!"chooser policy: tileHeight={t.tileHeight} exceeds Ho={ho}"
+    throw s!"chooser policy: tileHeight={t.tileHeight} exceeds Hq={ho}"
 
   pure ()
 
@@ -582,39 +719,46 @@ def chooseConvOcg? (target : Target) (sh : ConvSpec) (f : Nat) : Option Nat :=
     let prof := target.profile
     let need := ceilDiv sh.cout ((1 : Nat) <<< f)
     let ocg1 := ceilLog2 need
-    if sh.kernelSize == 1 then
-      if ocg1 <= 4 then
+    let phaseMaxOcg :=
+      if sh.phases >= 4 then 2
+      else if sh.phases >= 2 then 3
+      else 4
+    if sh.is1x1 then
+      let cap := min 4 phaseMaxOcg
+      if ocg1 <= cap then
         some ocg1
-      else if sh.cout <= prof.conv1x1MaxCout f 4 then
-        some 4
+      else if !sh.isPhaseConv && sh.cout <= prof.conv1x1MaxCout f cap then
+        some cap
       else
         none
-    else if sh.stride == 1 then
-      if ocg1 <= prof.dense3x3Stride1MaxOcg then
+    else if sh.sx == 1 && sh.sy == 1 then
+      let cap := min prof.dense3x3Stride1MaxOcg phaseMaxOcg
+      if ocg1 <= cap then
         some ocg1
-      else if prof.dense3x3Stride1MultiRoundF4Ocg3 && f == 4 then
+      else if !sh.isPhaseConv && sh.kh == 3 && sh.kw == 3 && prof.dense3x3Stride1MultiRoundF4Ocg3 && f == 4 && cap >= 3 then
         some 3
       else
         none
     else
-      if ocg1 <= 4 then some ocg1 else none
+      let cap := min 4 phaseMaxOcg
+      if ocg1 <= cap then some ocg1 else none
 
-/-- Compute maximal legal `tileHeight` in O(1) for a candidate conv tiling configuration. -/
+/-- Compute maximal legal `tileHeight` in O(1) (with O(log Hq) fallback for large `pt`) for a candidate conv tiling configuration. -/
 def maxTileHeightConv (target : Target) (sh : ConvSpec) (probe : Tiling) : Nat := Id.run do
-  let ho := sh.outH
+  let ho := sh.outHq
   if ho == 0 then
     return 0
   let srcRow := srcRowStrideConv sh probe
   let direct := isDirectConv target sh probe
 
-  if sh.kernelSize == 1 then
+  if sh.is1x1 then
     let thBound1 : Nat :=
       if direct then
-        let resBytes := ((1 : Nat) <<< (probe.f + effOcgConv sh probe + probe.fat)) * 512
+        let resBytes := neDirectResBytes probe.f probe.fat probe.wu (effOcgConv sh probe) * sh.phases
         if resBytes >= l2CapacityBytes || srcRow == 0 then 0
         else min ho ((l2CapacityBytes - resBytes) / srcRow)
       else
-        let perRow := srcRow + resRowStrideConv sh probe
+        let perRow := srcRow + sh.vy * resRowStrideConv sh probe
         if perRow == 0 then 0
         else min ho (l2CapacityBytes / perRow)
     for dec in [:4] do
@@ -626,26 +770,26 @@ def maxTileHeightConv (target : Target) (sh : ConvSpec) (probe : Tiling) : Nat :
             return th
     return 0
 
-  -- 3x3 O(1) maximal tile height:
-  -- Step 1: test th = Ho directly
+  -- General kh x kw maximal tile height:
+  -- Step 1: test th = Hq directly
   let fullCand : Tiling := { probe with tileHeight := ho }
   if l2UseBytesConv target sh fullCand <= l2CapacityBytes then
     return ho
 
-  -- Step 2: compute exact tight upper bound thBound using inRows(th) >= (th - 1) * s + rk - pt
-  let s := sh.stride
-  let rk := sh.rk
+  -- Step 2: compute tight upper bound thBound using inRows(th) >= (th - 1) * sy + rkH - pt
+  let s := sh.sy
+  let rk := sh.rkH
   let pt := sh.padTop
   let thBound : Nat :=
     if direct then
-      let resBytes := ((1 : Nat) <<< (probe.f + effOcgConv sh probe + probe.fat)) * 512
+      let resBytes := neDirectResBytes probe.f probe.fat probe.wu (effOcgConv sh probe) * sh.phases
       if resBytes >= l2CapacityBytes || srcRow == 0 then 0
       else
         let maxInRows := (l2CapacityBytes - resBytes) / srcRow
         if maxInRows + pt < rk then 0
         else min ho ((maxInRows + pt - rk) / s + 1)
     else
-      let resRow := resRowStrideConv sh probe
+      let resRow := sh.vy * resRowStrideConv sh probe
       let fixedSrc := (rk - pt - s) * srcRow
       let perTh := s * srcRow + resRow
       if fixedSrc >= l2CapacityBytes || perTh == 0 then 0
@@ -654,7 +798,7 @@ def maxTileHeightConv (target : Target) (sh : ConvSpec) (probe : Tiling) : Nat :
   if thBound == 0 then
     return 0
 
-  -- Step 3: refine over at most {thBound, thBound - 1, thBound - 2, thBound - 3}
+  -- Step 3: refine over {thBound, thBound - 1, thBound - 2, thBound - 3}
   for dec in [:4] do
     if thBound > dec then
       let th := thBound - dec
@@ -662,6 +806,23 @@ def maxTileHeightConv (target : Target) (sh : ConvSpec) (probe : Tiling) : Nat :
         let cand : Tiling := { probe with tileHeight := th }
         if l2UseBytesConv target sh cand <= l2CapacityBytes then
           return th
+
+  -- Step 4: binary search fallback on [1, thBound - 4] when pt > 3 widens the gap
+  if thBound > 4 then
+    let mut lo : Nat := 1
+    let mut hi : Nat := thBound - 4
+    let mut best : Nat := 0
+    for _ in [:20] do
+      if lo > hi then break
+      let mid := (lo + hi) / 2
+      let cand : Tiling := { probe with tileHeight := mid }
+      if l2UseBytesConv target sh cand <= l2CapacityBytes then
+        best := mid
+        lo := mid + 1
+      else
+        if mid == 0 then break
+        hi := mid - 1
+    return best
   return 0
 
 /-- Return the first `some y` produced by `f` over `xs`. -/
@@ -688,7 +849,7 @@ def chooseConvTiling
     (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) : Except String Tiling :=
   validateConvShape sh >>= fun () =>
   let eff := sh.effMode
-  let wo := sh.outW
+  let wo := sh.outWq
   let maxF := min 4 (ceilLog2 sh.cout)
   let fCandidates : List Nat :=
     if eff == .depthwise && sh.cout >= 16 then
@@ -740,54 +901,27 @@ def chooseConvTiling
   match chosen? with
   | some cand => .ok cand
   | none =>
-    .error s!"no legal {target.name} tiling found for {sh.kernelSize}x{sh.kernelSize} {sh.mode.name} conv shape (H={sh.h}, W={sh.w}, Cin={sh.cin}, Cout={sh.cout}, s={sh.stride}, pad={sh.pad.name})"
+    .error s!"no legal {target.name} tiling found for {sh.kh}x{sh.kw} {sh.mode.name} conv shape (H={sh.h}, W={sh.w}, Cin={sh.cin}, Cout={sh.cout}, s={sh.sy}x{sh.sx}, pad={sh.pad.name})"
 
 -- ============================================================================
 -- Compatibility wrappers for Conv1x1Shape and Conv3x3Shape callers
 -- ============================================================================
 
-def srcPx (sh : Conv1x1Shape) (t : Tiling) : Nat := srcPxConv sh.toConvSpec t
-def chsBytes (sh : Conv1x1Shape) (t : Tiling) : Nat := chsBytesConv sh.toConvSpec t
-def dchsBytes (sh : Conv1x1Shape) (t : Tiling) : Nat := dchsBytesConv sh.toConvSpec t
-def srcRowStride (sh : Conv1x1Shape) (t : Tiling) : Nat := srcRowStrideConv sh.toConvSpec t
-def resRowStride (sh : Conv1x1Shape) (t : Tiling) : Nat := resRowStrideConv sh.toConvSpec t
-def isDirect (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Bool := isDirectConv target sh.toConvSpec t
-def srcL2Bytes (sh : Conv1x1Shape) (t : Tiling) : Nat := srcL2BytesConv sh.toConvSpec t
-def resL2Bytes (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Nat := resL2BytesConv target sh.toConvSpec t
 def l2UseBytes (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Nat := l2UseBytesConv target sh.toConvSpec t
-def validateShape (sh : Conv1x1Shape) : Except String Unit := validateConvShape sh.toConvSpec
-def validateTiling (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Except String Unit := validateConvTiling target sh.toConvSpec t
 def chooseTiling (target : Target) (sh : Conv1x1Shape) : Except String Tiling := chooseConvTiling target sh.toConvSpec
 
 namespace Conv3x3Shape
 def effMode (sh : Conv3x3Shape) : Conv3x3Mode := sh.toConvSpec.effMode
-def isSparse (sh : Conv3x3Shape) : Bool := sh.toConvSpec.isSparse
 def outH (sh : Conv3x3Shape) : Nat := sh.toConvSpec.outH
 def outW (sh : Conv3x3Shape) : Nat := sh.toConvSpec.outW
 def padTop (sh : Conv3x3Shape) : Nat := sh.toConvSpec.padTop
 def padLeft (sh : Conv3x3Shape) : Nat := sh.toConvSpec.padLeft
-def rk (sh : Conv3x3Shape) : Nat := sh.toConvSpec.rk
 def cropW (sh : Conv3x3Shape) : Nat := sh.toConvSpec.cropW
 def cropH (sh : Conv3x3Shape) : Nat := sh.toConvSpec.cropH
-def winReg (sh : Conv3x3Shape) : Nat := sh.toConvSpec.winReg
-def hinReg (sh : Conv3x3Shape) : Nat := sh.toConvSpec.hinReg
 end Conv3x3Shape
 
 def effOcg (sh : Conv3x3Shape) (t : Tiling) : Nat := effOcgConv sh.toConvSpec t
-def groupOutputBlocks3x3 (sh : Conv3x3Shape) (t : Tiling) (g : Nat) : Array (Nat × Nat) := groupOutputBlocksConv sh.toConvSpec t g
-def maxBlockSlots3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := maxBlockSlotsConv sh.toConvSpec t
-def srcPx3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := srcPxConv sh.toConvSpec t
-def chsBytes3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := chsBytesConv sh.toConvSpec t
-def srcRowStride3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := srcRowStrideConv sh.toConvSpec t
-def inRows3x3 (sh : Conv3x3Shape) (th : Nat) : Nat := inRowsConv sh.toConvSpec th
-def isDirect3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Bool := isDirectConv target sh.toConvSpec t
-def dchsBytes3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := dchsBytesConv sh.toConvSpec t
-def resRowStride3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := resRowStrideConv sh.toConvSpec t
-def srcL2Bytes3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := srcL2BytesConv sh.toConvSpec t
-def resL2Bytes3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Nat := resL2BytesConv target sh.toConvSpec t
 def l2UseBytes3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Nat := l2UseBytesConv target sh.toConvSpec t
-def validateConv3x3Shape (sh : Conv3x3Shape) : Except String Unit := validateConvShape sh.toConvSpec
-def validateConv3x3Tiling (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Except String Unit := validateConvTiling target sh.toConvSpec t
 def chooseConv3x3Tiling (target : Target) (sh : Conv3x3Shape) : Except String Tiling := chooseConvTiling target sh.toConvSpec
 
 end Vane.Tiling

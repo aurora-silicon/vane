@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 namespace Vane.Float16
 
 /-- IEEE-754 binary16 special bit patterns. -/
@@ -10,14 +14,6 @@ def f16NegInf : UInt16 := 0xfc00
 def f16QNaN : UInt16 := 0x7e00
 def f16MinSubnormal : UInt16 := 0x0001
 def f16NegMinSubnormal : UInt16 := 0x8001
-
-/-- Return `true` iff `h` is an IEEE-754 binary16 NaN. -/
-def f16IsNaN (h : UInt16) : Bool :=
-  (h &&& 0x7c00) == 0x7c00 && (h &&& 0x03ff) != 0
-
-/-- Return `true` iff `h` is `+inf` or `-inf`. -/
-def f16IsInf (h : UInt16) : Bool :=
-  (h &&& 0x7fff) == 0x7c00
 
 /-- Return `true` iff `h` is finite (neither NaN nor Inf). -/
 def f16IsFinite (h : UInt16) : Bool :=
@@ -111,6 +107,37 @@ def f32BitsToFloat (u : UInt32) : Float :=
 /-- Exact lossless widening of bfloat16 bits to IEEE-754 binary64 `Float`. -/
 def bf16ToFloat (b : UInt16) : Float :=
   f32BitsToFloat (b.toUInt32 <<< 16)
+
+/-- Return `true` iff OCP/IEEE FP8 E4M3FN byte `b` is finite (`0x7f` and `0xff` are NaN; no Inf). -/
+def fp8E4M3FnIsFinite (b : UInt8) : Bool :=
+  (b &&& 0x7f) != 0x7f
+
+/-- Exact lossless widening of an OCP/IEEE FP8 E4M3FN byte (`1 sign, 4 exp bias 7, 3 mantissa`,
+    `0x7f`/`0xff` NaN, no infinities, max finite `±448.0`) to IEEE-754 binary16 bits. -/
+def fp8E4M3FnToF16 (b : UInt8) : UInt16 :=
+  let sign16 : UInt16 := ((b.toUInt16 >>> 7) &&& 1) <<< 15
+  let exp : Nat := ((b >>> 3) &&& 0x0f).toNat
+  let mant : Nat := (b &&& 0x07).toNat
+  if exp == 0x0f && mant == 0x07 then
+    f16QNaN
+  else if exp == 0 then
+    -- Zero (`±0.0`) or subnormal (`mant * 2^-9`, all exact normal numbers in binary16).
+    match mant with
+    | 0 => sign16
+    | 1 => sign16 ||| ((6 : UInt16) <<< 10)
+    | 2 => sign16 ||| ((7 : UInt16) <<< 10)
+    | 3 => sign16 ||| ((7 : UInt16) <<< 10) ||| 0x0200
+    | 4 => sign16 ||| ((8 : UInt16) <<< 10)
+    | 5 => sign16 ||| ((8 : UInt16) <<< 10) ||| 0x0100
+    | 6 => sign16 ||| ((8 : UInt16) <<< 10) ||| 0x0200
+    | _ => sign16 ||| ((8 : UInt16) <<< 10) ||| 0x0300
+  else
+    let e16 : UInt16 := (exp + 8).toUInt16
+    sign16 ||| (e16 <<< 10) ||| (mant.toUInt16 <<< 7)
+
+/-- Exact lossless widening of an OCP/IEEE FP8 E4M3FN byte to IEEE-754 binary64 `Float`. -/
+def fp8E4M3FnToFloat (b : UInt8) : Float :=
+  f16ToFloat (fp8E4M3FnToF16 b)
 
 /-- Convert an IEEE-754 binary64 `Float` to IEEE-754 binary32 bits (round-to-nearest-even). -/
 def floatToF32Bits (f : Float) : UInt32 :=
@@ -240,28 +267,6 @@ def rna16 (f : Float) : UInt16 :=
   else
     let h := floatToF16Rounded f true
     if h == f16NegZero then f16PosZero else h
-
-/-- Next smaller IEEE-754 binary16 bit pattern strictly below `b` (saturating at `-inf`). -/
-def prevF16 (b : UInt16) : UInt16 :=
-  if (b &&& 0x7fff) == 0 then
-    f16NegMinSubnormal
-  else if (b &&& 0x8000) == 0 then
-    b - 1
-  else if b >= f16NegInf then
-    f16NegInf
-  else
-    b + 1
-
-/-- Next larger IEEE-754 binary16 bit pattern strictly above `b` (saturating at `+inf`). -/
-def nextF16 (b : UInt16) : UInt16 :=
-  if (b &&& 0x7fff) == 0 then
-    f16MinSubnormal
-  else if (b &&& 0x8000) != 0 then
-    b - 1
-  else if b >= f16PosInf then
-    f16PosInf
-  else
-    b + 1
 
 /-- Negate an IEEE-754 binary16 value, canonicalizing zero to `+0.0`. -/
 def negF16CanonicalZero (b : UInt16) : UInt16 :=

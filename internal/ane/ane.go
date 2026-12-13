@@ -4,9 +4,7 @@ package ane
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -129,14 +127,6 @@ var (
 	IoctlH16Load = drmIOC(iocRW, CmdH16Load, unsafe.Sizeof(H16LoadArgs{}))
 	IoctlH16Exec = drmIOC(iocWrite, CmdH16Exec, unsafe.Sizeof(H16ExecArgs{}))
 )
-
-// SectionFilenames maps section kind 1..4 to canonical on-disk filenames.
-var SectionFilenames = map[uint32]string{
-	SectionGeneric:        "generic.bin",
-	SectionOperation:      "operation.bin",
-	SectionProcedure:      "procedure.bin",
-	SectionTextProperties: "text-properties.bin",
-}
 
 // ErrNoMatchingDevice indicates no matching accel/ane device is present (exit code 4).
 var ErrNoMatchingDevice = errors.New("no matching accel/ane device found")
@@ -340,6 +330,25 @@ func BuildSectionsFromHWX(hwx []byte) (map[uint32][]byte, error) {
 		}
 	}
 
+	// Strict ABI v3 surface validation: 2..4 total surfaces, >=1 input, exactly 1 output.
+	if len(surfaces) < 2 || len(surfaces) > MaxSurfaces {
+		return nil, fmt.Errorf("ABI v3 requires 2..%d surfaces, got %d", MaxSurfaces, len(surfaces))
+	}
+	var inCount, outCount uint32
+	for _, s := range surfaces {
+		switch s.direction {
+		case 1:
+			inCount++
+		case 2:
+			outCount++
+		default:
+			return nil, fmt.Errorf("invalid surface direction %d (expected 1=input or 2=output)", s.direction)
+		}
+	}
+	if inCount < 1 || outCount != 1 {
+		return nil, fmt.Errorf("ABI v3 requires >=1 input surface and exactly 1 output surface (got %d inputs, %d outputs)", inCount, outCount)
+	}
+
 	// Assign buffer IDs: output = 4, inputs = 5, 6, ..., scratch = next
 	nextIn := uint32(5)
 	surfIDs := make([]uint32, len(surfaces))
@@ -354,6 +363,14 @@ func BuildSectionsFromHWX(hwx []byte) (map[uint32][]byte, error) {
 	var scratchID uint32
 	if scratch != nil {
 		scratchID = nextIn
+		if scratchID > 0x3c {
+			return nil, fmt.Errorf("scratch buffer ID 0x%x exceeds 0x3c", scratchID)
+		}
+	}
+	for _, id := range surfIDs {
+		if id > 0x3c {
+			return nil, fmt.Errorf("surface buffer ID 0x%x exceeds 0x3c", id)
+		}
 	}
 
 	// 1. GENERIC
@@ -464,19 +481,6 @@ func BuildSectionsFromHWX(hwx []byte) (map[uint32][]byte, error) {
 	}, nil
 }
 
-// LoadSectionsFromDir reads the 4 host-built LOAD sections from a directory.
-func LoadSectionsFromDir(dir string) (map[uint32][]byte, error) {
-	out := make(map[uint32][]byte, 4)
-	for kind, fname := range SectionFilenames {
-		b, err := os.ReadFile(filepath.Join(dir, fname))
-		if err != nil {
-			return nil, fmt.Errorf("read section %s: %w", fname, err)
-		}
-		out[kind] = b
-	}
-	return out, nil
-}
-
 // ---------------------------------------------------------------------------
 // Transport interface & Linux accel/ane implementation
 // ---------------------------------------------------------------------------
@@ -523,6 +527,9 @@ type Transport interface {
 	BoInit(fd int, size uint64) (BoInitArgs, error)
 	BoFree(fd int, handle uint32) error
 	Submit(fd int, args SubmitArgs) error
+	ProgLoad(fd int, args ProgLoadV2, sections []SectionV2, genericBinds []GenericBindV2) (ProgLoadV2, error)
+	ProcCreate(fd int, args ProcCreateV2) (ProcCreateV2, error)
+	ExecV2(fd int, args ExecV2, ios []ExecIOV2) error
 	H16Load(fd int, hwx []byte, sections [4]struct {
 		Kind uint32
 		Data []byte
@@ -813,10 +820,20 @@ type ExecOptions struct {
 	Warmup    int
 	InPlace   bool
 	AltInputs [][]byte // Optional alternate input surfaces used on odd runs (run 2, 4, ...) when Runs > 1.
-	Expected  []byte
+	Expected  []byte   // Optional expected output fp16 binary for direct byte comparison.
 	Atol      float64
 	Rtol      float64
 	MaxULP    *int
+}
+
+// OutputReport summarizes one logical output slice unpacked from a packed ABI v3 output surface.
+type OutputReport struct {
+	Name            string                `json:"name,omitempty"`
+	Offset          uint64                `json:"offset"`
+	OutputSize      uint64                `json:"output_size"`
+	OutputSHA256    string                `json:"output_sha256"`
+	AltOutputSHA256 string                `json:"alt_output_sha256,omitempty"`
+	Comparison      *ref.ComparisonResult `json:"comparison,omitempty"`
 }
 
 // RunReport summarizes device execution, repeatability, latency, and optional comparison.
@@ -833,6 +850,8 @@ type RunReport struct {
 	OutputSize        uint64                `json:"output_size"`
 	OutputSHA256      string                `json:"output_sha256"`
 	AltOutputSHA256   string                `json:"alt_output_sha256,omitempty"`
+	AltOutputBytes    []byte                `json:"-"`
+	Outputs           []OutputReport        `json:"outputs,omitempty"`
 	LatenciesMS       []float64             `json:"latencies_ms"`
 	MinMS             float64               `json:"min_ms"`
 	MedianMS          float64               `json:"median_ms"`
@@ -875,13 +894,9 @@ func ComputeLatencyStats(latencies []float64) (minMS, medianMS, p95MS, meanMS fl
 	return minMS, medianMS, p95MS, meanMS
 }
 
-// ExecuteProgram executes a loaded program opts.Warmup warmup runs followed by opts.Runs timed runs
-// in copy or in-place mmap mode. Copy mode poisons the output buffer with 0xff before every run.
-// Repeatability is checked across ALL (Warmup + Runs) executions, while LatenciesMS and summary stats
-// (MinMS, MedianMS, P95MS, MeanMS) are computed strictly over the opts.Runs timed runs.
-// When opts.AltInputs is non-empty and opts.Runs > 1, even runs (r=0,2,4,...) execute
-// inputs and odd runs (r=1,3,5,...) execute opts.AltInputs, checking independent
-// determinism for both input sets.
+// ExecuteProgram executes a loaded ABI v3 program (1..3 inputs, exactly 1 output surface)
+// opts.Warmup warmup runs followed by opts.Runs timed runs in copy or in-place mmap mode.
+// Copy mode poisons the output buffer with 0xff before every run.
 func ExecuteProgram(
 	tr Transport,
 	fd int,
@@ -890,38 +905,24 @@ func ExecuteProgram(
 	inputs [][]byte,
 	opts ExecOptions,
 ) ([]byte, RunReport, error) {
-	runs := opts.Runs
-	if runs <= 0 {
-		runs = 1
+	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
-	warmup := opts.Warmup
-	if warmup < 0 {
-		return nil, RunReport{}, fmt.Errorf("--warmup must be >= 0, got %d", warmup)
-	}
-	totalRuns := warmup + runs
 
-	var inIndices []int
-	outIdx := -1
-	for i, d := range loaded.SurfaceDirections {
-		switch d {
-		case 1:
-			inIndices = append(inIndices, i)
-		case 2:
-			if outIdx != -1 {
-				return nil, RunReport{}, errors.New("expected exactly 1 output surface, found multiple")
-			}
-			outIdx = i
-		}
+	inIndices, outIndices, err := classifySurfaces(loaded, "")
+	if err != nil {
+		return nil, RunReport{}, err
 	}
-	if outIdx < 0 {
-		return nil, RunReport{}, errors.New("program has no output surface")
+	if len(outIndices) != 1 {
+		return nil, RunReport{}, fmt.Errorf("ABI v3 program must have exactly 1 output surface, got %d", len(outIndices))
 	}
-	outSize := int(loaded.SurfaceSizes[outIdx])
+	outIdx := outIndices[0]
 
 	resolvedInputs := make([][]byte, len(inIndices))
 	if len(inputs) == 0 {
 		for k, sIdx := range inIndices {
-			resolvedInputs[k] = make([]byte, loaded.SurfaceSizes[sIdx])
+			resolvedInputs[k] = make([]byte, int(loaded.SurfaceSizes[sIdx]))
 		}
 	} else {
 		if len(inputs) != len(inIndices) {
@@ -954,142 +955,57 @@ func ExecuteProgram(
 		}
 	}
 
-	latencies := make([]float64, 0, runs)
-	var firstOutput []byte
-	var firstAltOutput []byte
+	pool := newSurfaceProgramPool(tr)
+	defer pool.Close()
 
-	recordOutput := func(r int, isAlt bool, outBytes []byte) error {
-		if isAlt {
-			if firstAltOutput == nil {
-				firstAltOutput = outBytes
-			} else if !bytes.Equal(outBytes, firstAltOutput) {
-				s1 := sha256.Sum256(firstAltOutput)
-				s2 := sha256.Sum256(outBytes)
-				return fmt.Errorf("non-deterministic alt-input output on run %d: sha256 %s != run 2 sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
-			return nil
+	mode := execModeString(opts.InPlace)
+	if opts.InPlace {
+		if err := pool.CheckInPlacePageSize(); err != nil {
+			return nil, RunReport{}, err
 		}
-		if firstOutput == nil {
-			firstOutput = outBytes
-		} else if !bytes.Equal(outBytes, firstOutput) {
-			s1 := sha256.Sum256(firstOutput)
-			s2 := sha256.Sum256(outBytes)
-			return fmt.Errorf("non-deterministic output on run %d: sha256 %s != run 1 sha256 %s",
-				r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-		}
-		return nil
+	}
+	surfaceViews, err := pool.PrepareSurfaces(fd, loaded, opts.InPlace, "")
+	if err != nil {
+		return nil, RunReport{}, err
 	}
 
-	if opts.InPlace {
-		psize := tr.PageSize()
-		if psize != PageSize16K {
-			return nil, RunReport{}, fmt.Errorf("--in-place requires 16 KiB host page size (%d), got %d", PageSize16K, psize)
-		}
-		mappings := make([][]byte, loaded.SurfaceCount)
-		defer func() {
-			for _, mm := range mappings {
-				if mm != nil {
-					_ = tr.Munmap(mm)
-				}
-			}
-		}()
-		for i := 0; i < loaded.SurfaceCount; i++ {
-			mapLen := ref.AlignUp(int(loaded.SurfaceSizes[i]), PageSize16K)
-			prot := syscall.PROT_READ
-			if loaded.SurfaceDirections[i] == 1 {
-				prot = syscall.PROT_READ | syscall.PROT_WRITE
-			}
-			mm, err := tr.Mmap(fd, MmapOffset(i), mapLen, prot, syscall.MAP_SHARED)
-			if err != nil {
-				return nil, RunReport{}, fmt.Errorf("mmap surface %d: %w", i, err)
-			}
-			mappings[i] = mm
-		}
+	latencies := make([]float64, 0, runs)
+	tracker := newSingleRepeatabilityTracker()
+	outSize := int(loaded.SurfaceSizes[outIdx])
 
-		for r := 0; r < totalRuns; r++ {
-			isAlt := resolvedAltInputs != nil && (r%2 == 1)
-			curInputs := resolvedInputs
-			if isAlt {
-				curInputs = resolvedAltInputs
-			}
-			for k, sIdx := range inIndices {
-				copy(mappings[sIdx][:len(curInputs[k])], curInputs[k])
-			}
-			t0 := time.Now()
-			err := tr.H16Exec(fd, nil, loaded.SurfaceCount, true)
-			dt := float64(time.Since(t0).Nanoseconds()) / 1e6
-			if err != nil {
-				return nil, RunReport{}, fmt.Errorf("DRM_IOCTL_ANE_H16_EXEC (in-place run %d): %w", r+1, err)
-			}
-			if r >= warmup {
-				latencies = append(latencies, dt)
-			}
-
-			outBytes := make([]byte, outSize)
-			copy(outBytes, mappings[outIdx][:outSize])
-			if err := recordOutput(r, isAlt, outBytes); err != nil {
-				return nil, RunReport{}, err
-			}
+	for r := 0; r < totalRuns; r++ {
+		isAlt := resolvedAltInputs != nil && (r%2 == 1)
+		curInputs := resolvedInputs
+		if isAlt {
+			curInputs = resolvedAltInputs
 		}
-	} else {
-		// Copy mode: allocate per-surface byte buffers and poison output with 0xff before every run.
-		surfBufs := make([][]byte, loaded.SurfaceCount)
-		for i := 0; i < loaded.SurfaceCount; i++ {
-			surfBufs[i] = make([]byte, int(loaded.SurfaceSizes[i]))
+		for k, sIdx := range inIndices {
+			copy(surfaceViews[sIdx], curInputs[k])
 		}
-
-		for r := 0; r < totalRuns; r++ {
-			isAlt := resolvedAltInputs != nil && (r%2 == 1)
-			curInputs := resolvedInputs
-			if isAlt {
-				curInputs = resolvedAltInputs
-			}
-			for k, sIdx := range inIndices {
-				copy(surfBufs[sIdx], curInputs[k])
-			}
-			for j := range surfBufs[outIdx] {
-				surfBufs[outIdx][j] = 0xff
-			}
-			t0 := time.Now()
-			err := tr.H16Exec(fd, surfBufs, loaded.SurfaceCount, false)
-			dt := float64(time.Since(t0).Nanoseconds()) / 1e6
-			if err != nil {
-				return nil, RunReport{}, fmt.Errorf("DRM_IOCTL_ANE_H16_EXEC (copy run %d): %w", r+1, err)
-			}
-			if r >= warmup {
-				latencies = append(latencies, dt)
-			}
-
-			outBytes := make([]byte, outSize)
-			copy(outBytes, surfBufs[outIdx])
-			if err := recordOutput(r, isAlt, outBytes); err != nil {
-				return nil, RunReport{}, err
-			}
+		if !opts.InPlace {
+			poisonBytes(surfaceViews[outIdx])
+		}
+		t0 := time.Now()
+		err := execH16(tr, fd, surfaceViews, loaded.SurfaceCount, opts.InPlace)
+		dt := float64(time.Since(t0).Nanoseconds()) / 1e6
+		if err != nil {
+			return nil, RunReport{}, fmt.Errorf("DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", mode, r+1, err)
+		}
+		if r >= warmup {
+			latencies = append(latencies, dt)
+		}
+		if err := tracker.RecordOne(r, isAlt, surfaceViews[outIdx]); err != nil {
+			return nil, RunReport{}, err
 		}
 	}
 
 	minMS, medianMS, p95MS, meanMS := ComputeLatencyStats(latencies)
-
-	sum := sha256.Sum256(firstOutput)
-	var altSHA string
-	if firstAltOutput != nil {
-		as := sha256.Sum256(firstAltOutput)
-		altSHA = hex.EncodeToString(as[:])
-	}
-	var compPtr *ref.ComparisonResult
-	if opts.Expected != nil {
-		comp, err := ref.CompareFP16Bytes(firstOutput, opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("reference comparison failed: %w", err)
-		}
-		compPtr = &comp
+	outSHA, altSHA := tracker.Digests(0)
+	compPtr, err := tracker.CompareOne(opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
 
-	mode := "copy"
-	if opts.InPlace {
-		mode = "in-place"
-	}
 	report := RunReport{
 		Device:            caps.Path,
 		ABIVersion:        caps.ABIVersion,
@@ -1101,8 +1017,9 @@ func ExecuteProgram(
 		SurfaceSizes:      loaded.SurfaceSizes,
 		SurfaceDirections: loaded.SurfaceDirections,
 		OutputSize:        uint64(outSize),
-		OutputSHA256:      hex.EncodeToString(sum[:]),
+		OutputSHA256:      outSHA,
 		AltOutputSHA256:   altSHA,
+		AltOutputBytes:    tracker.Alt(),
 		LatenciesMS:       latencies,
 		MinMS:             minMS,
 		MedianMS:          medianMS,
@@ -1111,5 +1028,5 @@ func ExecuteProgram(
 		Repeatable:        true,
 		Comparison:        compPtr,
 	}
-	return firstOutput, report, nil
+	return tracker.Primary(), report, nil
 }

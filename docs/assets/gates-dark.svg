@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 256" width="860" height="256" role="img" aria-label="Hardened Against AI Slop — Review Intent, Merge Without Fear">
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="858" height="254" rx="12" fill="#111419" stroke="#262c36" stroke-width="1.2" />
+
+  <!-- Card Header -->
+  <rect x="18" y="15" width="26" height="20" rx="5" fill="#1c2128" stroke="#2d333b" stroke-width="1" />
+  <text x="31" y="29" text-anchor="middle" fill="#c9d1d9" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="11" font-weight="700">02</text>
+  <text x="54" y="29.5" fill="#f0f6fc" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="14" font-weight="700">Hardened Against AI Slop — Review Intent, Merge Without Fear</text>
+
+  <rect x="668" y="15" width="174" height="20" rx="10" fill="#0d2922" stroke="#10b981" stroke-width="1" />
+  <text x="755" y="28.5" text-anchor="middle" fill="#34d399" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10" font-weight="700">4 HARD GATES · ENFORCED</text>
+
+  <!-- Card 1 (Top-Left) -->
+  <rect x="18" y="48" width="406" height="90" rx="8" fill="#161b22" stroke="#2d333b" stroke-width="1" />
+  <text x="32" y="70" fill="#f0f6fc" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">1. No Unverified CLI / Disk Bypass</text>
+  <rect x="350" y="57" width="62" height="17" rx="8.5" fill="#0d2922" stroke="#10b981" stroke-width="0.9" />
+  <text x="381" y="69" text-anchor="middle" fill="#34d399" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
+  <text x="32" y="90" fill="#8b949e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Blocks emitting unsealed .hwx or manifests outside the sealed chain.</text>
+  <rect x="32" y="102" width="378" height="25" rx="5" fill="#0d1117" stroke="#262c36" stroke-width="1" />
+  <text x="42" y="118.5" fill="#f0f6fc" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">private VerifiedChain.mk + Emit.lean + lean-guard cli-gate</text>
+
+  <!-- Card 2 (Top-Right) -->
+  <rect x="436" y="48" width="406" height="90" rx="8" fill="#161b22" stroke="#2d333b" stroke-width="1" />
+  <text x="450" y="70" fill="#f0f6fc" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">2. No Silent Spec / Proof Weakening</text>
+  <rect x="768" y="57" width="62" height="17" rx="8.5" fill="#0d2922" stroke="#10b981" stroke-width="0.9" />
+  <text x="799" y="69" text-anchor="middle" fill="#34d399" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
+  <text x="450" y="90" fill="#8b949e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Blocks editing frozen specs, weakening theorems, or widening the TCB.</text>
+  <rect x="450" y="102" width="378" height="25" rx="5" fill="#0d1117" stroke="#262c36" stroke-width="1" />
+  <text x="460" y="118.5" fill="#f0f6fc" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">spec-pins.sha256 + vane-audit closures + leanchecker</text>
+
+  <!-- Card 3 (Bottom-Left) -->
+  <rect x="18" y="150" width="406" height="90" rx="8" fill="#161b22" stroke="#2d333b" stroke-width="1" />
+  <text x="32" y="172" fill="#f0f6fc" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">3. No Unverified ONNX Ops</text>
+  <rect x="350" y="159" width="62" height="17" rx="8.5" fill="#0d2922" stroke="#10b981" stroke-width="0.9" />
+  <text x="381" y="171" text-anchor="middle" fill="#34d399" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
+  <text x="32" y="192" fill="#8b949e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Every supported ONNX op lowers through a proof-gated VerifiedOp entry.</text>
+  <rect x="32" y="204" width="378" height="25" rx="5" fill="#0d1117" stroke="#262c36" stroke-width="1" />
+  <text x="42" y="220.5" fill="#f0f6fc" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">VerifiedOp + OnnxSem soundness + zero legacy dispatch</text>
+
+  <!-- Card 4 (Bottom-Right) -->
+  <rect x="436" y="150" width="406" height="90" rx="8" fill="#161b22" stroke="#2d333b" stroke-width="1" />
+  <text x="450" y="172" fill="#f0f6fc" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">4. Machine Spec Anchored to Silicon</text>
+  <rect x="758" y="159" width="72" height="17" rx="8.5" fill="#0d2922" stroke="#10b981" stroke-width="0.9" />
+  <text x="794" y="171" text-anchor="middle" fill="#34d399" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">H16 · H17</text>
+  <text x="450" y="192" fill="#8b949e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Bit-exact simulator matches Linux accel/ane across M4 &amp; M5 Air.</text>
+  <rect x="450" y="204" width="378" height="25" rx="5" fill="#0d1117" stroke="#262c36" stroke-width="1" />
+  <text x="460" y="220.5" fill="#f0f6fc" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">vane-runner run-chain · EVIDENCE.md pinned to Machine.lean</text>
+</svg>

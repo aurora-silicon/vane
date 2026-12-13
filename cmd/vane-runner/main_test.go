@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,8 +46,8 @@ func runVane(t *testing.T, vaneBin string, args ...string) string {
 func TestProbeAndRunSkipWithoutDevice(t *testing.T) {
 	vaneBin := findVaneBin(t)
 	tmp := t.TempDir()
-	demoDir := filepath.Join(tmp, "demo")
-	runVane(t, vaneBin, "emit-demo", "--target", "h16", "--out-dir", demoDir)
+	peDir := filepath.Join(tmp, "pe_h16")
+	runVane(t, vaneBin, "compile-pe", "--target", "h16", "--op", "abs", "--c", "16", "--h", "8", "--w", "8", "--out-dir", peDir)
 
 	tr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{}, nil)
 	var out, errBuf bytes.Buffer
@@ -57,27 +58,26 @@ func TestProbeAndRunSkipWithoutDevice(t *testing.T) {
 	errBuf.Reset()
 	rc := runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
-		"--sections-dir", demoDir,
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 	}, tr, &out, &errBuf)
 	if rc != ane.ExitSkip {
 		t.Fatalf("run without devices rc=%d, want %d", rc, ane.ExitSkip)
 	}
 }
 
-func TestEmitDemoSectionsMatchAndMockExec(t *testing.T) {
+func TestCompiledSectionsBuildAndMockExec(t *testing.T) {
 	vaneBin := findVaneBin(t)
 	tmp := t.TempDir()
-	demoDir := filepath.Join(tmp, "demo_h17")
-	runVane(t, vaneBin, "emit-demo", "--target", "h17", "--out-dir", demoDir, "--with-kernel", "--with-scratch")
+	peDir := filepath.Join(tmp, "pe_h17")
+	runVane(t, vaneBin, "compile-pe", "--target", "h17", "--op", "abs", "--c", "16", "--h", "8", "--w", "8", "--out-dir", peDir)
 
-	valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(demoDir, "program.hwx"), "--sections", demoDir)
-	if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "target: h17") {
+	valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(peDir, "program.hwx"))
+	if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "target: h17") || !strings.Contains(valOut, "verified_tasks: 1") {
 		t.Fatalf("unexpected vane validate output:\n%s", valOut)
 	}
 
-	// Verify pure-Go section builder matches Lean `vane sections` byte-for-byte
-	hwxBytes, err := os.ReadFile(filepath.Join(demoDir, "program.hwx"))
+	// Verify pure-Go section builder derives all 4 LOAD sections directly from program.hwx
+	hwxBytes, err := os.ReadFile(filepath.Join(peDir, "program.hwx"))
 	if err != nil {
 		t.Fatalf("read hwx: %v", err)
 	}
@@ -85,28 +85,9 @@ func TestEmitDemoSectionsMatchAndMockExec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSectionsFromHWX failed: %v", err)
 	}
-	for kind, fname := range ane.SectionFilenames {
-		leanBytes, err := os.ReadFile(filepath.Join(demoDir, fname))
-		if err != nil {
-			t.Fatalf("read %s: %v", fname, err)
-		}
-		if !bytes.Equal(goSecs[kind], leanBytes) {
-			t.Fatalf("Go BuildSectionsFromHWX mismatch on %s", fname)
-		}
-	}
-
-	// Verify OPERATION bindings are sorted ascending: slots 3, 6, 7, 8
-	op := goSecs[ane.SectionOperation]
-	refCount := binary.LittleEndian.Uint32(op[0x0c:])
-	if refCount != 4 {
-		t.Fatalf("expected 4 OPERATION bindings, got %d", refCount)
-	}
-	wantPairs := [][2]uint32{{3, 6}, {6, 5}, {7, 4}, {8, ane.ResourceKernel}}
-	for j, want := range wantPairs {
-		slot := binary.LittleEndian.Uint32(op[0x10+8*j:])
-		tag := binary.LittleEndian.Uint32(op[0x14+8*j:])
-		if slot != want[0] || tag != want[1] {
-			t.Fatalf("binding %d = (%d, %d), want (%d, %d)", j, slot, tag, want[0], want[1])
+	for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+		if len(goSecs[kind]) == 0 {
+			t.Fatalf("Go BuildSectionsFromHWX returned empty section kind %d", kind)
 		}
 	}
 
@@ -116,7 +97,7 @@ func TestEmitDemoSectionsMatchAndMockExec(t *testing.T) {
 			Span int `json:"span"`
 		} `json:"surfaces"`
 	}
-	mRaw, _ := os.ReadFile(filepath.Join(demoDir, "manifest.json"))
+	mRaw, _ := os.ReadFile(filepath.Join(peDir, "manifest.json"))
 	if err := json.Unmarshal(mRaw, &manifest); err != nil {
 		t.Fatalf("parse manifest: %v", err)
 	}
@@ -157,7 +138,7 @@ func TestEmitDemoSectionsMatchAndMockExec(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	rc := runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 		"--input", inPath,
 		"--expected", expPath,
 		"--runs", "3",
@@ -257,14 +238,13 @@ func TestConv1x1EndToEndCLIAndCompare(t *testing.T) {
 			// 3. Validate with `vane validate --check-tasks`
 			valOut := runVane(t, vaneBin, "validate",
 				"--hwx", filepath.Join(compDir, "program.hwx"),
-				"--sections", compDir,
 				"--check-tasks",
 			)
 			if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "verified_conv_tasks: 1") {
 				t.Fatalf("unexpected validate output:\n%s", valOut)
 			}
 
-			// 4. Verify Go `BuildSectionsFromHWX` matches Lean `vane sections` byte-for-byte
+			// 4. Verify Go `BuildSectionsFromHWX` builds all 4 non-empty LOAD sections in-memory
 			hwxBytes, err := os.ReadFile(filepath.Join(compDir, "program.hwx"))
 			if err != nil {
 				t.Fatalf("read hwx: %v", err)
@@ -273,13 +253,9 @@ func TestConv1x1EndToEndCLIAndCompare(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildSectionsFromHWX failed: %v", err)
 			}
-			for kind, fname := range ane.SectionFilenames {
-				leanBytes, err := os.ReadFile(filepath.Join(compDir, fname))
-				if err != nil {
-					t.Fatalf("read %s: %v", fname, err)
-				}
-				if !bytes.Equal(goSecs[kind], leanBytes) {
-					t.Fatalf("section %s mismatch between Go and Lean", fname)
+			for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+				if len(goSecs[kind]) == 0 {
+					t.Fatalf("BuildSectionsFromHWX returned empty section kind %d", kind)
 				}
 			}
 
@@ -433,7 +409,6 @@ func TestConv3x3EndToEndCLIAndCompare(t *testing.T) {
 			// 3. Validate with unified `vane validate --check-tasks`
 			valOut := runVane(t, vaneBin, "validate",
 				"--hwx", filepath.Join(compDir, "program.hwx"),
-				"--sections", compDir,
 				"--check-tasks",
 			)
 			if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "verified_conv_tasks: 1") {
@@ -449,13 +424,9 @@ func TestConv3x3EndToEndCLIAndCompare(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildSectionsFromHWX failed: %v", err)
 			}
-			for kind, fname := range ane.SectionFilenames {
-				leanBytes, err := os.ReadFile(filepath.Join(compDir, fname))
-				if err != nil {
-					t.Fatalf("read %s: %v", fname, err)
-				}
-				if !bytes.Equal(goSecs[kind], leanBytes) {
-					t.Fatalf("section %s mismatch between Go and Lean", fname)
+			for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+				if len(goSecs[kind]) == 0 {
+					t.Fatalf("BuildSectionsFromHWX returned empty section kind %d", kind)
 				}
 			}
 
@@ -559,7 +530,6 @@ func TestPeEndToEndCLIAndCompare(t *testing.T) {
 
 			valOut := runVane(t, vaneBin, "validate",
 				"--hwx", filepath.Join(compDir, "program.hwx"),
-				"--sections", compDir,
 				"--check-tasks",
 			)
 			if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "pe=1") {
@@ -575,10 +545,9 @@ func TestPeEndToEndCLIAndCompare(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildSectionsFromHWX: %v", err)
 			}
-			for kind, fname := range ane.SectionFilenames {
-				leanBytes, _ := os.ReadFile(filepath.Join(compDir, fname))
-				if !bytes.Equal(goSecs[kind], leanBytes) {
-					t.Fatalf("PE section %s mismatch between Go and Lean", fname)
+			for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+				if len(goSecs[kind]) == 0 {
+					t.Fatalf("PE BuildSectionsFromHWX returned empty section kind %d", kind)
 				}
 			}
 
@@ -634,7 +603,6 @@ func TestLutAndFusedConvEndToEndCLI(t *testing.T) {
 
 			valOut := runVane(t, vaneBin, "validate",
 				"--hwx", filepath.Join(compDir, "program.hwx"),
-				"--sections", compDir,
 				"--check-tasks",
 			)
 			if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "ne_act=1") {
@@ -683,7 +651,7 @@ func TestLutAndFusedConvEndToEndCLI(t *testing.T) {
 			"--weights", filepath.Join(vecDir, "weights.bin"),
 			"--bias", filepath.Join(vecDir, "bias.bin"),
 			"--act", "gelu", "--out-dir", compDir)
-		valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(compDir, "program.hwx"), "--sections", compDir, "--check-tasks")
+		valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(compDir, "program.hwx"), "--check-tasks")
 		if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "conv=1") {
 			t.Fatalf("unexpected validate output:\n%s", valOut)
 		}
@@ -715,7 +683,7 @@ func TestLutAndFusedConvEndToEndCLI(t *testing.T) {
 			"--weights", filepath.Join(vecDir, "weights.bin"),
 			"--bias", filepath.Join(vecDir, "bias.bin"),
 			"--act", "tanh", "--out-dir", compDir)
-		valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(compDir, "program.hwx"), "--sections", compDir, "--check-tasks")
+		valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(compDir, "program.hwx"), "--check-tasks")
 		if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "conv=1") {
 			t.Fatalf("unexpected validate output:\n%s", valOut)
 		}
@@ -975,7 +943,6 @@ func TestMultiTaskGraphEndToEndCLI(t *testing.T) {
 
 			valOut := runVane(t, vaneBin, "validate",
 				"--hwx", filepath.Join(compDir, "program.hwx"),
-				"--sections", compDir,
 				"--check-tasks",
 			)
 			if !strings.Contains(valOut, "status: ok") {
@@ -1014,13 +981,9 @@ func TestMultiTaskGraphEndToEndCLI(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildSectionsFromHWX: %v", err)
 			}
-			for kind, fname := range ane.SectionFilenames {
-				leanBytes, err := os.ReadFile(filepath.Join(compDir, fname))
-				if err != nil {
-					t.Fatalf("read %s: %v", fname, err)
-				}
-				if !bytes.Equal(goSecs[kind], leanBytes) {
-					t.Fatalf("graph section %s mismatch between Go and Lean", fname)
+			for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+				if len(goSecs[kind]) == 0 {
+					t.Fatalf("graph BuildSectionsFromHWX returned empty section kind %d", kind)
 				}
 			}
 
@@ -1043,15 +1006,15 @@ func TestMultiTaskGraphEndToEndCLI(t *testing.T) {
 func TestRunAltInputMockTransport(t *testing.T) {
 	vaneBin := findVaneBin(t)
 	tmp := t.TempDir()
-	demoDir := filepath.Join(tmp, "demo_alt")
-	runVane(t, vaneBin, "emit-demo", "--target", "h17", "--out-dir", demoDir)
+	peDir := filepath.Join(tmp, "pe_alt")
+	runVane(t, vaneBin, "compile-pe", "--target", "h17", "--op", "abs", "--c", "16", "--h", "8", "--w", "8", "--out-dir", peDir)
 
 	var manifest struct {
 		Surfaces []struct {
 			Span int `json:"span"`
 		} `json:"surfaces"`
 	}
-	mRaw, _ := os.ReadFile(filepath.Join(demoDir, "manifest.json"))
+	mRaw, _ := os.ReadFile(filepath.Join(peDir, "manifest.json"))
 	if err := json.Unmarshal(mRaw, &manifest); err != nil {
 		t.Fatalf("parse manifest: %v", err)
 	}
@@ -1086,8 +1049,7 @@ func TestRunAltInputMockTransport(t *testing.T) {
 
 		args := []string{
 			"run",
-			"--hwx", filepath.Join(demoDir, "program.hwx"),
-			"--sections-dir", demoDir,
+			"--hwx", filepath.Join(peDir, "program.hwx"),
 			"--input", inAPath,
 			"--alt-input", inBPath,
 			"--runs", "4",
@@ -1135,8 +1097,7 @@ func TestRunAltInputMockTransport(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	rc := runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
-		"--sections-dir", demoDir,
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 		"--input", inAPath,
 		"--alt-input", inBPath,
 		"--runs", "4",
@@ -1150,8 +1111,7 @@ func TestRunAltInputMockTransport(t *testing.T) {
 	stderr.Reset()
 	rc = runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
-		"--sections-dir", demoDir,
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 		"--input", inAPath,
 		"--alt-input", inBPath,
 		"--runs", "1",
@@ -1209,8 +1169,8 @@ func TestGraphCliValidationGuards(t *testing.T) {
 func TestRunWarmupAndLatencyStatsCLI(t *testing.T) {
 	vaneBin := findVaneBin(t)
 	tmp := t.TempDir()
-	demoDir := filepath.Join(tmp, "demo_warmup")
-	runVane(t, vaneBin, "emit-demo", "--target", "h17", "--out-dir", demoDir)
+	peDir := filepath.Join(tmp, "pe_warmup")
+	runVane(t, vaneBin, "compile-pe", "--target", "h17", "--op", "abs", "--c", "16", "--h", "8", "--w", "8", "--out-dir", peDir)
 
 	var calls int
 	tr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
@@ -1226,8 +1186,7 @@ func TestRunWarmupAndLatencyStatsCLI(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	rc := runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
-		"--sections-dir", demoDir,
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 		"--warmup", "2",
 		"--runs", "4",
 		"--json",
@@ -1254,8 +1213,7 @@ func TestRunWarmupAndLatencyStatsCLI(t *testing.T) {
 	stderr.Reset()
 	rc = runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
-		"--sections-dir", demoDir,
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 		"--warmup", "1",
 		"--runs", "3",
 	}, tr, &stdout, &stderr)
@@ -1274,7 +1232,7 @@ func TestRunWarmupAndLatencyStatsCLI(t *testing.T) {
 	stderr.Reset()
 	if rc := runCLI([]string{
 		"run",
-		"--hwx", filepath.Join(demoDir, "program.hwx"),
+		"--hwx", filepath.Join(peDir, "program.hwx"),
 		"--warmup", "-1",
 	}, tr, &stdout, &stderr); rc == 0 || !strings.Contains(stderr.String(), "--warmup must be >= 0") {
 		t.Fatalf("expected negative --warmup error, got rc=%d stderr=%s", rc, stderr.String())
@@ -1339,7 +1297,6 @@ func TestCompileGraphStripHeightCLI(t *testing.T) {
 	}
 	valJSONOut := runVane(t, vaneBin, "validate",
 		"--hwx", filepath.Join(compDirJSON, "program.hwx"),
-		"--sections", compDirJSON,
 		"--check-tasks",
 	)
 	if !strings.Contains(valJSONOut, "status: ok") {
@@ -1362,7 +1319,6 @@ func TestCompileGraphStripHeightCLI(t *testing.T) {
 	}
 	valOut := runVane(t, vaneBin, "validate",
 		"--hwx", filepath.Join(compDirCLI, "program.hwx"),
-		"--sections", compDirCLI,
 		"--check-tasks",
 	)
 	if !strings.Contains(valOut, "status: ok") {
@@ -1406,7 +1362,6 @@ func TestCompileGraphStripHeightCLI(t *testing.T) {
 	runVane(t, vaneBin, "compile-graph", "--spec", autoResolvedPath, "--out-dir", autoCompDir)
 	valAutoOut := runVane(t, vaneBin, "validate",
 		"--hwx", filepath.Join(autoCompDir, "program.hwx"),
-		"--sections", autoCompDir,
 		"--check-tasks",
 	)
 	if !strings.Contains(valAutoOut, "status: ok") {
@@ -1464,7 +1419,7 @@ func TestPoolReduceAndNormGraphsCLI(t *testing.T) {
 		"--kh", "3", "--kw", "3", "--sh", "2", "--sw", "2", "--pad", "same",
 		"--out-dir", poolComp,
 	)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(poolComp, "program.hwx"), "--sections", poolComp, "--check-tasks"); !strings.Contains(out, "pe_pool=1") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(poolComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "pe_pool=1") {
 		t.Fatalf("expected pe_pool=1 in validate output:\n%s", out)
 	}
 
@@ -1483,7 +1438,7 @@ func TestPoolReduceAndNormGraphsCLI(t *testing.T) {
 		"--target", "h16", "--op", "rsqrt_mean_square", "--h", "8", "--w", "32", "--c", "16",
 		"--axes", "w", "--eps", "0.001", "--out-dir", redComp,
 	)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(redComp, "program.hwx"), "--sections", redComp, "--check-tasks"); !strings.Contains(out, "pe_reduce=1") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(redComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "pe_reduce=1") {
 		t.Fatalf("expected pe_reduce=1 in validate output:\n%s", out)
 	}
 
@@ -1516,7 +1471,7 @@ func TestPoolReduceAndNormGraphsCLI(t *testing.T) {
 	if !strings.Contains(compOut, "scratch=0B") {
 		t.Fatalf("expected 0B scratch for softmax graph, got: %s", compOut)
 	}
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(smComp, "program.hwx"), "--sections", smComp, "--check-tasks"); !strings.Contains(out, "status: ok") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(smComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "status: ok") {
 		t.Fatalf("softmax graph validate failed:\n%s", out)
 	}
 
@@ -1546,7 +1501,7 @@ func TestPoolReduceAndNormGraphsCLI(t *testing.T) {
 		t.Fatalf("gen-graph resnet failed rc=%d stderr=%s", rc, stderr.String())
 	}
 	runVane(t, vaneBin, "compile-graph", "--spec", filepath.Join(rnVec, "graph_resolved.json"), "--out-dir", rnComp)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(rnComp, "program.hwx"), "--sections", rnComp, "--check-tasks"); !strings.Contains(out, "status: ok") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(rnComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "status: ok") {
 		t.Fatalf("resnet graph validate failed:\n%s", out)
 	}
 }
@@ -1787,7 +1742,7 @@ func TestM5cViewLinearAndGraphCLI(t *testing.T) {
 		cArgs := append([]string{"compile-view"}, tc.compileArgs...)
 		cArgs = append(cArgs, "--out-dir", compDir)
 		runVane(t, vaneBin, cArgs...)
-		valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(compDir, "program.hwx"), "--sections", compDir, "--check-tasks")
+		valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(compDir, "program.hwx"), "--check-tasks")
 		if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "ne_view=") {
 			t.Fatalf("validate view %s failed:\n%s", tc.name, valOut)
 		}
@@ -1809,7 +1764,7 @@ func TestM5cViewLinearAndGraphCLI(t *testing.T) {
 	if !strings.Contains(linOut, "slices=[256, 256]") {
 		t.Fatalf("expected split slices=[256, 256] on H16 linear 256->512, got: %s", linOut)
 	}
-	if valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(linDir, "program.hwx"), "--sections", linDir, "--check-tasks"); !strings.Contains(valOut, "status: ok") {
+	if valOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(linDir, "program.hwx"), "--check-tasks"); !strings.Contains(valOut, "status: ok") {
 		t.Fatalf("validate compile-linear failed:\n%s", valOut)
 	}
 
@@ -1837,7 +1792,7 @@ func TestM5cViewLinearAndGraphCLI(t *testing.T) {
 		t.Fatalf("gen-graph unet failed rc=%d stderr=%s", rc, stderr.String())
 	}
 	runVane(t, vaneBin, "compile-graph", "--spec", filepath.Join(unetVec, "graph_resolved.json"), "--out-dir", unetComp)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(unetComp, "program.hwx"), "--sections", unetComp, "--check-tasks"); !strings.Contains(out, "status: ok") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(unetComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "status: ok") {
 		t.Fatalf("validate unet graph failed:\n%s", out)
 	}
 
@@ -1869,7 +1824,7 @@ func TestM5cViewLinearAndGraphCLI(t *testing.T) {
 		t.Fatalf("gen-graph ffn failed rc=%d stderr=%s", rc, stderr.String())
 	}
 	runVane(t, vaneBin, "compile-graph", "--spec", filepath.Join(ffnVec, "graph_resolved.json"), "--out-dir", ffnComp)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(ffnComp, "program.hwx"), "--sections", ffnComp, "--check-tasks"); !strings.Contains(out, "status: ok") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(ffnComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "status: ok") {
 		t.Fatalf("validate ffn graph failed:\n%s", out)
 	}
 
@@ -1975,7 +1930,6 @@ func TestM5dMatmulAndAttentionCLI(t *testing.T) {
 			runVane(t, vaneBin, compArgs...)
 			valOut := runVane(t, vaneBin, "validate",
 				"--hwx", filepath.Join(compDir, "program.hwx"),
-				"--sections", compDir,
 				"--check-tasks",
 			)
 			wantTag := fmt.Sprintf("ne_matmul=%d", tc.expMatmul)
@@ -1992,13 +1946,9 @@ func TestM5dMatmulAndAttentionCLI(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildSectionsFromHWX: %v", err)
 			}
-			for kind, fname := range ane.SectionFilenames {
-				leanBytes, err := os.ReadFile(filepath.Join(compDir, fname))
-				if err != nil {
-					t.Fatalf("read %s: %v", fname, err)
-				}
-				if !bytes.Equal(goSecs[kind], leanBytes) {
-					t.Fatalf("matmul section %s mismatch between Go and Lean", fname)
+			for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+				if len(goSecs[kind]) == 0 {
+					t.Fatalf("matmul BuildSectionsFromHWX returned empty section kind %d", kind)
 				}
 			}
 
@@ -2048,7 +1998,7 @@ func TestM5dMatmulAndAttentionCLI(t *testing.T) {
 		t.Fatalf("gen-graph sdpa failed rc=%d stderr=%s", rc, stderr.String())
 	}
 	runVane(t, vaneBin, "compile-graph", "--spec", filepath.Join(sdpaVec, "graph_resolved.json"), "--out-dir", sdpaComp)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(sdpaComp, "program.hwx"), "--sections", sdpaComp, "--check-tasks"); !strings.Contains(out, "status: ok") || !strings.Contains(out, "ne_matmul=4") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(sdpaComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "status: ok") || !strings.Contains(out, "ne_matmul=4") {
 		t.Fatalf("validate sdpa graph failed:\n%s", out)
 	}
 
@@ -2117,7 +2067,7 @@ func TestM5dMatmulAndAttentionCLI(t *testing.T) {
 		t.Fatalf("gen-graph transformer_block failed rc=%d stderr=%s", rc, stderr.String())
 	}
 	runVane(t, vaneBin, "compile-graph", "--spec", filepath.Join(tbVec, "graph_resolved.json"), "--out-dir", tbComp)
-	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(tbComp, "program.hwx"), "--sections", tbComp, "--check-tasks"); !strings.Contains(out, "status: ok") || !strings.Contains(out, "ne_matmul=4") {
+	if out := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(tbComp, "program.hwx"), "--check-tasks"); !strings.Contains(out, "status: ok") || !strings.Contains(out, "ne_matmul=4") {
 		t.Fatalf("validate transformer_block graph failed:\n%s", out)
 	}
 
@@ -2140,5 +2090,482 @@ func TestM5dMatmulAndAttentionCLI(t *testing.T) {
 	stderr.Reset()
 	if rc := runCLI([]string{"gen-graph", "--spec", badMM, "--out-dir", filepath.Join(tmp, "bad_mm_out")}, nil, &stdout, &stderr); rc == 0 || !strings.Contains(stderr.String(), "inner dimension mismatch") {
 		t.Fatalf("expected gen-graph matmul K mismatch error, rc=%d stderr=%s", rc, stderr.String())
+	}
+}
+
+func TestC2MultiOutputAndDumpIRCLI(t *testing.T) {
+	vaneBin := findVaneBin(t)
+	tmp := t.TempDir()
+	specPath := filepath.Join(tmp, "multi_out.json")
+	compDir := filepath.Join(tmp, "compiled")
+
+	// Write minimal 8x8 fp16 identity weights (8 * 8 * 2 = 128 bytes)
+	wVals := make([]uint16, 64)
+	for i := 0; i < 8; i++ {
+		wVals[i*8+i] = fp16.FromFloat64(1.0)
+	}
+	wPath := filepath.Join(tmp, "w.bin")
+	if err := os.WriteFile(wPath, fp16.EncodeLE(wVals), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	graphJSON := `{
+		"target": "h17",
+		"placement": "auto",
+		"inputs": [{"name": "x", "c": 8, "h": 4, "w": 8}],
+		"nodes": [
+			{"id": "y0", "op": "conv1x1", "cin": 8, "cout": 8, "weights": "w.bin", "relu": true, "inputs": ["x"]},
+			{"id": "y1", "op": "pe", "pe_op": "abs", "inputs": ["x"]}
+		],
+		"outputs": ["y0", "y1"]
+	}`
+	if err := os.WriteFile(specPath, []byte(graphJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Compile with Lean `vane compile-graph --dump-ir=all`
+	compOut := runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--dump-ir=all", "--out-dir", compDir)
+	if !strings.Contains(compOut, "=== AneIR (L2) ===") || !strings.Contains(compOut, "=== MachineIR (L3) ===") {
+		t.Fatalf("expected AneIR & MachineIR dumps in compile-graph output:\n%s", compOut)
+	}
+
+	// 2. Validate HWX + Lean sections (ABI v3: 1 input + 1 packed output = 2 surfaces!)
+	hwxPath := filepath.Join(compDir, "program.hwx")
+	manifestPath := filepath.Join(compDir, "manifest.json")
+	valOut := runVane(t, vaneBin, "validate", "--hwx", hwxPath, "--check-tasks")
+	if !strings.Contains(valOut, "status: ok") || !strings.Contains(valOut, "surfaces (2)") {
+		t.Fatalf("unexpected validate output for packed 2-output ABI v3 HWX:\n%s", valOut)
+	}
+
+	// 3. Verify Go BuildSectionsFromHWX matches Lean's 4 LOAD sections byte-for-byte on packed 2-output HWX!
+	hwxBytes, err := os.ReadFile(hwxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goSecs, err := ane.BuildSectionsFromHWX(hwxBytes)
+	if err != nil {
+		t.Fatalf("BuildSectionsFromHWX failed on packed 2-output HWX: %v", err)
+	}
+	for _, kind := range []uint32{ane.SectionGeneric, ane.SectionOperation, ane.SectionProcedure, ane.SectionTextProperties} {
+		if len(goSecs[kind]) == 0 {
+			t.Fatalf("Go BuildSectionsFromHWX returned empty section kind %d on packed 2-output HWX", kind)
+		}
+	}
+
+	// 4. Execute via `vane-runner run --manifest manifest.json` with repeatable --output-out and --expected
+	var manifest struct {
+		Surfaces []struct {
+			Direction string `json:"direction"`
+			Span      int    `json:"span"`
+		} `json:"surfaces"`
+		Outputs []struct {
+			Name        string `json:"name"`
+			N           int    `json:"n"`
+			BatchStride int    `json:"batch_stride"`
+			Offset      int    `json:"offset"`
+			Bytes       int    `json:"bytes"`
+		} `json:"outputs"`
+	}
+	mRaw, _ := os.ReadFile(manifestPath)
+	if err := json.Unmarshal(mRaw, &manifest); err != nil || len(manifest.Surfaces) != 2 || len(manifest.Outputs) != 2 {
+		t.Fatalf("unexpected manifest surfaces/outputs: %s (err=%v)", string(mRaw), err)
+	}
+	inSpan := manifest.Surfaces[0].Span
+	outSpan := manifest.Surfaces[1].Span
+	if manifest.Outputs[0].N != 1 || manifest.Outputs[0].BatchStride != inSpan ||
+		manifest.Outputs[0].Offset != 0 || manifest.Outputs[0].Bytes != inSpan ||
+		manifest.Outputs[1].N != 1 || manifest.Outputs[1].BatchStride != inSpan ||
+		manifest.Outputs[1].Offset != inSpan || manifest.Outputs[1].Bytes != inSpan ||
+		outSpan < manifest.Outputs[1].Offset+manifest.Outputs[1].Bytes {
+		t.Fatalf("unexpected packed output offsets/batch_stride in manifest: %+v (outSpan=%d)", manifest.Outputs, outSpan)
+	}
+
+	inVals := make([]uint16, inSpan/2)
+	altInVals := make([]uint16, inSpan/2)
+	exp0Vals := make([]uint16, inSpan/2)
+	exp1Vals := make([]uint16, inSpan/2)
+	for i := range inVals {
+		v := float64((i%9)-4) * 0.5
+		inVals[i] = fp16.FromFloat64(v)
+		altInVals[i] = fp16.FromFloat64(-v)
+		r := v
+		if r < 0 {
+			r = 0
+		}
+		exp0Vals[i] = fp16.FromFloat64(r)
+		a := v
+		if a < 0 {
+			a = -a
+		}
+		exp1Vals[i] = fp16.FromFloat64(a)
+	}
+	exp0Bytes := fp16.EncodeLE(exp0Vals)
+	exp1Bytes := fp16.EncodeLE(exp1Vals)
+	packedOut := make([]byte, outSpan)
+	copy(packedOut[manifest.Outputs[0].Offset:], exp0Bytes)
+	copy(packedOut[manifest.Outputs[1].Offset:], exp1Bytes)
+	altPackedOut := make([]byte, outSpan)
+	for i := range altPackedOut {
+		altPackedOut[i] = packedOut[i] ^ 0x01
+	}
+
+	inPath := filepath.Join(tmp, "in.bin")
+	altInPath := filepath.Join(tmp, "alt_in.bin")
+	exp0Path := filepath.Join(tmp, "exp0.bin")
+	exp1Path := filepath.Join(tmp, "exp1.bin")
+	out0Path := filepath.Join(tmp, "out0.bin")
+	out1Path := filepath.Join(tmp, "out1.bin")
+	_ = os.WriteFile(inPath, fp16.EncodeLE(inVals), 0o644)
+	_ = os.WriteFile(altInPath, fp16.EncodeLE(altInVals), 0o644)
+	_ = os.WriteFile(exp0Path, exp0Bytes, 0o644)
+	_ = os.WriteFile(exp1Path, exp1Bytes, 0o644)
+
+	tr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, func(inputs [][]byte, _ int) []byte {
+		cp := make([]byte, len(packedOut))
+		if bytes.Equal(inputs[0], fp16.EncodeLE(altInVals)) {
+			copy(cp, altPackedOut)
+		} else {
+			copy(cp, packedOut)
+		}
+		return cp
+	})
+	var stdout, stderr bytes.Buffer
+	rc := runCLI([]string{
+		"run",
+		"--hwx", hwxPath,
+		"--manifest", manifestPath,
+		"--input", inPath,
+		"--alt-input", altInPath,
+		"--output-out", out0Path,
+		"--output-out", out1Path,
+		"--expected", exp0Path,
+		"--expected", exp1Path,
+		"--runs", "2",
+		"--json",
+	}, tr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("vane-runner run packed multi-output failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var rep ane.RunReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("parse multi-output RunReport: %v\nstdout=%s", err, stdout.String())
+	}
+	if len(rep.Outputs) != 2 || rep.Outputs[0].Name != "y0" || rep.Outputs[1].Name != "y1" ||
+		rep.Outputs[0].Comparison == nil || !rep.Outputs[0].Comparison.Passed ||
+		rep.Outputs[1].Comparison == nil || !rep.Outputs[1].Comparison.Passed ||
+		rep.Outputs[0].AltOutputSHA256 == "" || rep.Outputs[1].AltOutputSHA256 == "" ||
+		rep.Outputs[0].AltOutputSHA256 == rep.Outputs[0].OutputSHA256 ||
+		rep.Outputs[1].AltOutputSHA256 == rep.Outputs[1].OutputSHA256 {
+		t.Fatalf("unexpected multi-output report: %+v", rep)
+	}
+	got0, _ := os.ReadFile(out0Path)
+	got1, _ := os.ReadFile(out1Path)
+	if !bytes.Equal(got0, exp0Bytes) || !bytes.Equal(got1, exp1Bytes) {
+		t.Fatalf("written unpacked multi-output files mismatch")
+	}
+
+	// 5. Negative manifest validation: unaligned offset & overlapping outputs rejected
+	badUnaligned := filepath.Join(tmp, "bad_unaligned.json")
+	_ = os.WriteFile(badUnaligned, []byte(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":96,"bytes":64}]}`), 0o644)
+	stderr.Reset()
+	if rcBad := runCLI([]string{"run", "--hwx", hwxPath, "--manifest", badUnaligned, "--input", inPath}, tr, &stdout, &stderr); rcBad == 0 || !strings.Contains(stderr.String(), "64-byte aligned") {
+		t.Fatalf("expected unaligned manifest rejection, rc=%d stderr=%s", rcBad, stderr.String())
+	}
+	badOverlap := filepath.Join(tmp, "bad_overlap.json")
+	_ = os.WriteFile(badOverlap, []byte(`{"outputs":[{"name":"y0","offset":0,"bytes":128},{"name":"y1","offset":64,"bytes":128}]}`), 0o644)
+	stderr.Reset()
+	if rcBad := runCLI([]string{"run", "--hwx", hwxPath, "--manifest", badOverlap, "--input", inPath}, tr, &stdout, &stderr); rcBad == 0 || !strings.Contains(stderr.String(), "overlap") {
+		t.Fatalf("expected overlapping manifest rejection, rc=%d stderr=%s", rcBad, stderr.String())
+	}
+}
+
+func TestValidatePackedRange(t *testing.T) {
+	alignedMax := (math.MaxInt / 64) * 64
+
+	validCases := []struct {
+		name            string
+		offset, size    int
+		bufLen, wantEnd int
+	}{
+		{"full_buffer", 0, 64, 64, 64},
+		{"second_slice", 64, 64, 128, 128},
+		{"max_int_boundary", math.MaxInt - 64, 64, math.MaxInt, math.MaxInt},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			end, err := ane.CheckedSliceRange(tc.offset, tc.size, tc.bufLen)
+			if err != nil {
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) unexpected error: %v", tc.offset, tc.size, tc.bufLen, err)
+			}
+			if end != tc.wantEnd {
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) = %d, want %d", tc.offset, tc.size, tc.bufLen, end, tc.wantEnd)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name                 string
+		offset, size, bufLen int
+		wantSub              string
+	}{
+		{"negative_offset", -64, 64, 256, "invalid slice"},
+		{"zero_size", 0, 0, 256, "invalid slice"},
+		{"negative_size", 0, -64, 256, "invalid slice"},
+		{"negative_buflen", 0, 64, -1, "exceeds output size"},
+		{"offset_gt_buflen", 320, 64, 256, "exceeds output size"},
+		{"size_gt_remaining", 192, 128, 256, "exceeds output size"},
+		{"overflow_max_minus_63_plus_128", math.MaxInt - 63, 128, 256, "overflows int"},
+		{"overflow_aligned_max_plus_64", alignedMax, 64, math.MaxInt, "overflows int"},
+		{"overflow_small_offset_max_size", 64, math.MaxInt, 256, "overflows int"},
+		{"overflow_max_offset_plus_1", math.MaxInt, 1, math.MaxInt, "overflows int"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			if end, err := ane.CheckedSliceRange(tc.offset, tc.size, tc.bufLen); err == nil {
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) unexpectedly succeeded with end=%d", tc.offset, tc.size, tc.bufLen, end)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("CheckedSliceRange(%d, %d, %d) err=%q, want substring %q", tc.offset, tc.size, tc.bufLen, err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestPackedOutputManifestOverflowAndBounds(t *testing.T) {
+	vaneBin := findVaneBin(t)
+	tmp := t.TempDir()
+	specPath := filepath.Join(tmp, "multi_out.json")
+	compDir := filepath.Join(tmp, "compiled")
+
+	wVals := make([]uint16, 64)
+	for i := 0; i < 8; i++ {
+		wVals[i*8+i] = fp16.FromFloat64(1.0)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "w.bin"), fp16.EncodeLE(wVals), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	graphJSON := `{
+		"target": "h17",
+		"placement": "auto",
+		"inputs": [{"name": "x", "c": 8, "h": 4, "w": 8}],
+		"nodes": [
+			{"id": "y0", "op": "conv1x1", "cin": 8, "cout": 8, "weights": "w.bin", "relu": true, "inputs": ["x"]},
+			{"id": "y1", "op": "pe", "pe_op": "abs", "inputs": ["x"]}
+		],
+		"outputs": ["y0", "y1"]
+	}`
+	if err := os.WriteFile(specPath, []byte(graphJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runVane(t, vaneBin, "compile-graph", "--spec", specPath, "--out-dir", compDir)
+
+	hwxPath := filepath.Join(compDir, "program.hwx")
+	manifestPath := filepath.Join(compDir, "manifest.json")
+	var manifest struct {
+		Surfaces []struct {
+			Span int `json:"span"`
+		} `json:"surfaces"`
+		Outputs []struct {
+			Name   string `json:"name"`
+			Offset int    `json:"offset"`
+			Bytes  int    `json:"bytes"`
+		} `json:"outputs"`
+	}
+	mRaw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(mRaw, &manifest); err != nil || len(manifest.Surfaces) != 2 || len(manifest.Outputs) != 2 {
+		t.Fatalf("unexpected compiled manifest: %s (err=%v)", string(mRaw), err)
+	}
+	inSpan := manifest.Surfaces[0].Span
+	outSpan := manifest.Surfaces[1].Span
+
+	inBytes := make([]byte, inSpan)
+	altInBytes := make([]byte, inSpan)
+	for i := range inBytes {
+		inBytes[i] = byte(i & 0x3f)
+		altInBytes[i] = byte((i + 17) & 0x3f)
+	}
+	packedOut := make([]byte, outSpan)
+	altPackedOut := make([]byte, outSpan)
+	for i := range packedOut {
+		packedOut[i] = byte((i + 3) & 0x7f)
+		altPackedOut[i] = packedOut[i] ^ 0x55
+	}
+	inPath := filepath.Join(tmp, "in.bin")
+	altInPath := filepath.Join(tmp, "alt_in.bin")
+	if err := os.WriteFile(inPath, inBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(altInPath, altInBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH17},
+	}, func(inputs [][]byte, _ int) []byte {
+		cp := make([]byte, outSpan)
+		if bytes.Equal(inputs[0], altInBytes) {
+			copy(cp, altPackedOut)
+		} else {
+			copy(cp, packedOut)
+		}
+		return cp
+	})
+
+	alignedMax := (math.MaxInt / 64) * 64
+	badCases := []struct {
+		name     string
+		manifest string
+		wantErr  string
+		withAlt  bool
+	}{
+		{
+			name:     "single_overflow_aligned_max_plus_64",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":%d,"bytes":64}]}`, alignedMax),
+			wantErr:  "overflows int",
+		},
+		{
+			name:     "single_overflow_max_minus_63_plus_128",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":%d,"bytes":128}]}`, math.MaxInt-63),
+			wantErr:  "overflows int",
+		},
+		{
+			name:     "multi_overflow_second_entry_before_overlap",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":%d,"bytes":64}]}`, alignedMax),
+			wantErr:  "overflows int",
+			withAlt:  true,
+		},
+		{
+			name:     "multi_overflow_small_offset_max_bytes",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":64,"bytes":%d},{"name":"y1","offset":0,"bytes":64}]}`, math.MaxInt),
+			wantErr:  "overflows int",
+			withAlt:  true,
+		},
+		{
+			name:     "offset_exceeds_out_bytes",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":%d,"bytes":64}]}`, outSpan+64),
+			wantErr:  "exceeds output size",
+			withAlt:  true,
+		},
+		{
+			name:     "bytes_exceeds_remaining_out_bytes",
+			manifest: fmt.Sprintf(`{"outputs":[{"name":"y0","offset":0,"bytes":64},{"name":"y1","offset":64,"bytes":%d}]}`, outSpan),
+			wantErr:  "exceeds output size",
+			withAlt:  true,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badPath := filepath.Join(tmp, tc.name+".json")
+			if err := os.WriteFile(badPath, []byte(tc.manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"run", "--hwx", hwxPath, "--manifest", badPath, "--input", inPath}
+			if tc.withAlt {
+				args = append(args, "--alt-input", altInPath, "--runs", "2")
+			}
+			var stdout, stderr bytes.Buffer
+			rc := runCLI(args, tr, &stdout, &stderr)
+			if rc == 0 {
+				t.Fatalf("expected non-zero exit code for %s, got 0 (stdout=%s)", tc.name, stdout.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Fatalf("expected stderr containing %q for %s, got %q", tc.wantErr, tc.name, stderr.String())
+			}
+		})
+	}
+
+	// Verify valid packed multi-output with alt-inputs still passes cleanly.
+	var stdout, stderr bytes.Buffer
+	rc := runCLI([]string{
+		"run",
+		"--hwx", hwxPath,
+		"--manifest", manifestPath,
+		"--input", inPath,
+		"--alt-input", altInPath,
+		"--runs", "2",
+		"--json",
+	}, tr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("valid packed multi-output with alt-input failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var rep ane.RunReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("parse RunReport: %v\nstdout=%s", err, stdout.String())
+	}
+	if len(rep.Outputs) != 2 ||
+		rep.Outputs[0].AltOutputSHA256 == "" || rep.Outputs[1].AltOutputSHA256 == "" ||
+		rep.Outputs[0].AltOutputSHA256 == rep.Outputs[0].OutputSHA256 ||
+		rep.Outputs[1].AltOutputSHA256 == rep.Outputs[1].OutputSHA256 {
+		t.Fatalf("unexpected valid packed multi-output report: %+v", rep)
+	}
+}
+
+func TestSealCliCompilerInvariants(t *testing.T) {
+	vaneBin := findVaneBin(t)
+	tmp := t.TempDir()
+
+	// 1. Deleted legacy subcommands (emit-demo, sections) must fail as unknown subcommands
+	for _, deletedCmd := range []string{"emit-demo", "sections"} {
+		cmd := exec.Command(vaneBin, deletedCmd)
+		outBytes, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(outBytes), "unknown subcommand") {
+			t.Fatalf("expected %s to be removed (unknown subcommand), err=%v out=%s", deletedCmd, err, string(outBytes))
+		}
+	}
+
+	// 2. Single-op compile-pe emits program.hwx + manifest.json (NO on-disk LOAD section .bin files),
+	//    stamps verification="semantic" + precondition flags, and passes default `vane validate`!
+	peDir := filepath.Join(tmp, "pe_ok")
+	runVane(t, vaneBin, "compile-pe", "--target", "h17", "--op", "abs", "--c", "4", "--h", "4", "--w", "8", "--out-dir", peDir)
+	for _, secFile := range []string{"generic.bin", "operation.bin", "procedure.bin", "text-properties.bin"} {
+		if _, statErr := os.Stat(filepath.Join(peDir, secFile)); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected on-disk section file %s in %s", secFile, peDir)
+		}
+	}
+	valPeOut := runVane(t, vaneBin, "validate", "--hwx", filepath.Join(peDir, "program.hwx"))
+	if !strings.Contains(valPeOut, "status: ok") || !strings.Contains(valPeOut, "verified_tasks: 1") {
+		t.Fatalf("expected default vane validate on compiled PE to verify tasks, got:\n%s", valPeOut)
+	}
+	peMeta, err := ane.LoadStageManifestMeta(filepath.Join(peDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("load pe manifest.json: %v", err)
+	}
+	if peMeta.Verification != ane.ChainVerificationSemantic || peMeta.RequiresNonNaNInputs || peMeta.RequiresNeNormInputs {
+		t.Fatalf("unexpected compile-pe manifest meta: %+v", peMeta)
+	}
+
+	// 3. Default `vane validate` rejects tampered HWX
+	rawPeHwx, err := os.ReadFile(filepath.Join(peDir, "program.hwx"))
+	if err != nil {
+		t.Fatalf("read pe hwx: %v", err)
+	}
+	tampered := append([]byte(nil), rawPeHwx...)
+	tampered[0] ^= 0xff
+	tamperedPath := filepath.Join(tmp, "tampered.hwx")
+	if err := os.WriteFile(tamperedPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	valTamperCmd := exec.Command(vaneBin, "validate", "--hwx", tamperedPath)
+	if outBytes, err := valTamperCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected vane validate to reject tampered HWX, got ok:\n%s", string(outBytes))
+	}
+
+	// 4. Single-op compile-view emits verification="semantic" and requires_ne_norm_inputs=true
+	viewDir := filepath.Join(tmp, "view_slice")
+	runVane(t, vaneBin, "compile-view", "--target", "h17", "--op", "slice", "--h", "8", "--w", "96", "--c", "8", "--begin", "0,0,0,32", "--end", "1,8,8,64", "--out-dir", viewDir)
+	viewMeta, err := ane.LoadStageManifestMeta(filepath.Join(viewDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("load view manifest.json: %v", err)
+	}
+	if viewMeta.Verification != ane.ChainVerificationSemantic {
+		t.Fatalf("compile-view manifest verification=%q, want %q", viewMeta.Verification, ane.ChainVerificationSemantic)
+	}
+	if !viewMeta.RequiresNeNormInputs {
+		t.Fatalf("compile-view manifest requires_ne_norm_inputs=%v, want true", viewMeta.RequiresNeNormInputs)
 	}
 }

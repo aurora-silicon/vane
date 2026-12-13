@@ -37,21 +37,17 @@
         fileset = goFileset;
       };
 
-      # cmd/lean-guard's TestRepoRootChecks runs `forbidden` and `tcb` against
-      # the repository root, so go-tests needs the Lean sources alongside Go.
-      goTestSrc = fs.toSource {
-        root = ./.;
-        fileset = fs.unions [
-          goFileset
-          (fs.fileFilter (f: f.hasExt "lean") ./.)
-        ];
-      };
-
-      # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
-      # under Vane/.
+      # Repo files inspected by vane-audit (--root) and sha256sum -c: Vane/
+      # (including Vane/Spec/ and pinned semantic/ONNX sealing files), Vane.lean,
+      # Main.lean, and spec-pins.sha256.
       tcbSrc = fs.toSource {
         root = ./.;
-        fileset = ./Vane;
+        fileset = fs.unions [
+          ./Vane
+          ./Vane.lean
+          ./Main.lean
+          ./spec-pins.sha256
+        ];
       };
     in
     {
@@ -161,16 +157,6 @@
         let
           vanePkg = self.packages.${system}.vane;
 
-          leanGuard = pkgs.buildGoModule {
-            pname = "lean-guard";
-            version = "0.1.0";
-            src = goSrc;
-            vendorHash = null;
-            subPackages = [ "cmd/lean-guard" ];
-            env.CGO_ENABLED = "0";
-            doCheck = false;
-          };
-
           goCheck = name: src: script: pkgs.runCommandCC name {
             nativeBuildInputs = [ pkgs.go ];
           } ''
@@ -192,21 +178,124 @@
             touch $out
           '';
 
-          # Kernel-level audit of the compiled proofs, then a source scan for
-          # proof and trust shortcuts, then full kernel replay with leanchecker.
+          # Kernel-level audit of the compiled .olean closure (axioms, pinned
+          # closure hashes, boundary/TCB/ONNX-seal/CLI-emit guards, repo pins,
+          # and dead-code check), built-in self-tests, and full kernel replay
+          # with leanchecker across Vane, Vane.Proofs, and Main.
           proof-audit = pkgs.runCommand "vane-proof-audit" { } ''
             export LEAN_SYSROOT=${pkgs.lean4}
             export LEAN_PATH=${vanePkg}/lib/lean:${pkgs.lean4}/lib/lean
-            ${vanePkg}/bin/vane-audit
-            ${leanGuard}/bin/lean-guard selftest
-            ${leanGuard}/bin/lean-guard forbidden ${leanSrc}
-            ${pkgs.lean4}/bin/leanchecker Vane Vane.Proofs
+            ${vanePkg}/bin/vane-audit --selftest
+            ${vanePkg}/bin/vane-audit --root ${tcbSrc}
+            ${pkgs.lean4}/bin/leanchecker Vane Vane.Proofs Main
             touch $out
           '';
 
-          # The verifier's import closure must stay inside the TCB allowlist.
+          # Fast compiled-.olean boundary and repo-pin gate: 5-module Vane.Verify
+          # TCB, import-all gate, Vane.Proofs isolation, 0-legacy ONNX seal, CLI
+          # emit gate, no syntax/macro/elab/bv_decide, EVIDENCE.md, and
+          # spec-pins.sha256 (cross-checked with sha256sum -c).
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
-            ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
+            export LEAN_SYSROOT=${pkgs.lean4}
+            export LEAN_PATH=${vanePkg}/lib/lean:${pkgs.lean4}/lib/lean
+            ${vanePkg}/bin/vane-audit --selftest
+            ${vanePkg}/bin/vane-audit --tcb-and-pins --root ${tcbSrc}
+            (cd ${tcbSrc} && sha256sum -c spec-pins.sha256)
+            touch $out
+          '';
+
+          # Keep Lean imports minimal across all three root groups (reusing the
+          # prebuilt .olean closure from vanePkg without rebuilding) and ensure
+          # every .lean file in the repo is covered by the compiled .olean set.
+          lake-shake = pkgs.runCommand "vane-lake-shake" {
+            nativeBuildInputs = [ pkgs.lean4 ];
+          } ''
+            cp -r ${leanSrc} work
+            chmod -R u+w work
+            mkdir -p work/.lake/build/lib
+            ln -s ${vanePkg}/lib/lean work/.lake/build/lib/lean
+            cd work
+            export HOME="$TMPDIR"
+            libs="$(awk '
+              function flush() { if (sec == "lib") print (val != "" ? val : "<unnamed>"); val = "" }
+              /^[[:space:]]*\[/ {
+                flush()
+                sec = ($0 ~ /^[[:space:]]*\[\[lean_lib\]\]([[:space:]]*(#.*)?)?$/) ? "lib" : ""
+                next
+              }
+              sec == "lib" && /^[[:space:]]*name[[:space:]]*=/ {
+                val = $0
+                sub(/^[^=]*=[[:space:]]*["\047]/, "", val)
+                sub(/["\047][[:space:]]*(#.*)?$/, "", val)
+              }
+              END { flush() }
+            ' lakefile.toml | LC_ALL=C sort | paste -sd' ' -)"
+            if [ "$libs" != "Test Vane" ]; then
+              echo "lake-shake: unexpected [[lean_lib]] targets in lakefile.toml: '$libs' (expected 'Test Vane')" >&2
+              exit 1
+            fi
+            exe_roots="$(awk '
+              function flush() {
+                if (sec == "exe") print (root != "" ? root : (name != "" ? name : "<unnamed>"))
+                name = ""; root = ""
+              }
+              /^[[:space:]]*\[/ {
+                flush()
+                sec = ($0 ~ /^[[:space:]]*\[\[lean_exe\]\]([[:space:]]*(#.*)?)?$/) ? "exe" : ""
+                next
+              }
+              sec == "exe" && /^[[:space:]]*root[[:space:]]*=/ {
+                root = $0
+                sub(/^[^=]*=[[:space:]]*["\047]/, "", root)
+                sub(/["\047][[:space:]]*(#.*)?$/, "", root)
+              }
+              sec == "exe" && /^[[:space:]]*name[[:space:]]*=/ {
+                name = $0
+                sub(/^[^=]*=[[:space:]]*["\047]/, "", name)
+                sub(/["\047][[:space:]]*(#.*)?$/, "", name)
+              }
+              END { flush() }
+            ' lakefile.toml | LC_ALL=C sort | paste -sd' ' -)"
+            if [ "$exe_roots" != "Main Test.Audit Test.Main" ]; then
+              echo "lake-shake: unexpected [[lean_exe]] roots in lakefile.toml: '$exe_roots' (expected 'Main Test.Audit Test.Main')" >&2
+              exit 1
+            fi
+            if grep -rnE --exclude-dir=.lake --include='*.lean' 'shake:[[:space:]]*keep' . >&2; then
+              echo "lake-shake: forbidden shake bypass annotation (shake: keep)" >&2
+              exit 1
+            fi
+            # lake shake unconditionally preserves `import all` lines; restrict
+            # them strictly to private imports inside Vane/Proofs/.
+            if grep -rnE --exclude-dir=.lake --include='*.lean' '^[[:space:]]*(public|meta)[[:space:]].*\bimport[[:space:]]+all\b' . >&2; then
+              echo "lake-shake: forbidden public/meta import all (import all must be a private import inside Vane/Proofs/)" >&2
+              exit 1
+            fi
+            if grep -rnE --exclude-dir=.lake --include='*.lean' '^[[:space:]]*(private[[:space:]]+)?import[[:space:]]+all\b' . | grep -v '^\./Vane/Proofs/' >&2; then
+              echo "lake-shake: forbidden import all outside Vane/Proofs/" >&2
+              exit 1
+            fi
+            missing=0
+            while IFS= read -r f; do
+              rel="''${f#./}"
+              olean=".lake/build/lib/lean/''${rel%.lean}.olean"
+              if [ ! -f "$olean" ]; then
+                echo "lake-shake: orphaned Lean file not covered by build targets: $rel" >&2
+                missing=1
+              fi
+            done < <(find . -path './.lake' -prune -o -name '*.lean' -print | sort)
+            if [ "$missing" -ne 0 ]; then
+              exit 1
+            fi
+            # --force is required because .lake/build/lib/lean is a read-only
+            # Nix store symlink, and safe ONLY because vanePkg and lake-shake
+            # are built from the identical leanSrc derivation input.
+            rc=0
+            lake shake --force Vane Vane.Proofs Main || rc=1
+            lake shake --force Test.Main || rc=1
+            lake shake --force Test.Audit || rc=1
+            if [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
             touch $out
           '';
 
@@ -230,7 +319,7 @@
             echo "[PASS] go-lint: gofmt clean, go vet clean, zero external dependencies"
           '';
 
-          go-tests = goCheck "vane-go-tests" goTestSrc ''
+          go-tests = goCheck "vane-go-tests" goSrc ''
             CGO_ENABLED=1 VANE_BIN=${vanePkg}/bin/vane go test -race -v ./...
           '';
         });

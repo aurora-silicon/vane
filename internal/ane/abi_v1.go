@@ -1,18 +1,12 @@
 package ane
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/bits"
-	"syscall"
 	"time"
 	"unsafe"
-
-	"github.com/aurora-silicon/vane/internal/ref"
 )
 
 // Linux accel/ane ABI v1 (H13) constants matching uapi/drm/ane_accel.h and .anec format.
@@ -114,21 +108,6 @@ func (h AnecHeader) SrcSlot(idx int) int {
 type AnecProgram struct {
 	Header  AnecHeader
 	Payload []byte
-}
-
-func alignUpU64(n, align uint64) (uint64, bool) {
-	if align == 0 {
-		return n, true
-	}
-	rem := n % align
-	if rem == 0 {
-		return n, true
-	}
-	add := align - rem
-	if n > ^uint64(0)-add {
-		return 0, false
-	}
-	return n + add, true
 }
 
 func validateAnecHeaderAndPayload(h AnecHeader, payloadLen int) error {
@@ -271,15 +250,10 @@ func ExecuteAnec(
 	if opts.InPlace {
 		return nil, RunReport{}, errors.New("--in-place is not supported for ABI v1 execution (BOs are always mmap-backed)")
 	}
-	runs := opts.Runs
-	if runs <= 0 {
-		runs = 1
+	runs, warmup, totalRuns, err := normalizeRunCounts(opts.Runs, opts.Warmup)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
-	warmup := opts.Warmup
-	if warmup < 0 {
-		return nil, RunReport{}, fmt.Errorf("--warmup must be >= 0, got %d", warmup)
-	}
-	totalRuns := warmup + runs
 
 	dstCount := int(prog.Header.DstCount)
 	srcCount := int(prog.Header.SrcCount)
@@ -324,19 +298,8 @@ func ExecuteAnec(
 		}
 	}
 
-	type allocBO struct {
-		handle uint32
-		mapped []byte
-	}
-	var allocated []allocBO
-	defer func() {
-		for i := len(allocated) - 1; i >= 0; i-- {
-			if allocated[i].mapped != nil {
-				_ = tr.Munmap(allocated[i].mapped)
-			}
-			_ = tr.BoFree(fd, allocated[i].handle)
-		}
-	}()
+	pool := newBOPool(tr, fd)
+	defer pool.Close()
 
 	var handles [TileCount]uint32
 	var tileMaps [TileCount][]byte
@@ -346,18 +309,11 @@ func ExecuteAnec(
 			continue
 		}
 		boSize := prog.Header.TileBytes(bdx)
-		bo, err := tr.BoInit(fd, boSize)
+		handle, mm, _, err := pool.AllocAndMap(boSize, fmt.Sprintf("tile[%d]", bdx))
 		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("BO_INIT tile[%d] (%d bytes): %w", bdx, boSize, err)
+			return nil, RunReport{}, err
 		}
-		idx := len(allocated)
-		allocated = append(allocated, allocBO{handle: bo.Handle})
-		mm, err := tr.Mmap(fd, int64(bo.Offset), int(boSize), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("mmap tile[%d] (%d bytes): %w", bdx, boSize, err)
-		}
-		allocated[idx].mapped = mm
-		handles[bdx] = bo.Handle
+		handles[bdx] = handle
 		tileMaps[bdx] = mm
 	}
 
@@ -365,17 +321,10 @@ func ExecuteAnec(
 	if !ok {
 		return nil, RunReport{}, errors.New("bootstrap BO size overflow")
 	}
-	btspBO, err := tr.BoInit(fd, btspSize)
+	btspHandle, btspMap, _, err := pool.AllocAndMap(btspSize, "btsp")
 	if err != nil {
-		return nil, RunReport{}, fmt.Errorf("BO_INIT btsp (%d bytes): %w", btspSize, err)
+		return nil, RunReport{}, err
 	}
-	btspIdx := len(allocated)
-	allocated = append(allocated, allocBO{handle: btspBO.Handle})
-	btspMap, err := tr.Mmap(fd, int64(btspBO.Offset), int(btspSize), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-	if err != nil {
-		return nil, RunReport{}, fmt.Errorf("mmap btsp (%d bytes): %w", btspSize, err)
-	}
-	allocated[btspIdx].mapped = btspMap
 
 	// Populate command+weights tile[0] and bootstrap TD0 with FifoNID.
 	clear(tileMaps[0])
@@ -391,7 +340,7 @@ func ExecuteAnec(
 		TDCount:    prog.Header.TDCount,
 		TDSize:     prog.Header.TDSize,
 		Handles:    handles,
-		BtspHandle: btspBO.Handle,
+		BtspHandle: btspHandle,
 		Pad:        0,
 	}
 
@@ -399,31 +348,7 @@ func ExecuteAnec(
 	outSize := int(prog.Header.TileBytes(outSlot))
 
 	latencies := make([]float64, 0, runs)
-	var firstOutput []byte
-	var firstAltOutput []byte
-
-	recordOutput := func(r int, isAlt bool, outBytes []byte) error {
-		if isAlt {
-			if firstAltOutput == nil {
-				firstAltOutput = outBytes
-			} else if !bytes.Equal(outBytes, firstAltOutput) {
-				s1 := sha256.Sum256(firstAltOutput)
-				s2 := sha256.Sum256(outBytes)
-				return fmt.Errorf("non-deterministic alt-input output on run %d: sha256 %s != run 2 sha256 %s",
-					r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-			}
-			return nil
-		}
-		if firstOutput == nil {
-			firstOutput = outBytes
-		} else if !bytes.Equal(outBytes, firstOutput) {
-			s1 := sha256.Sum256(firstOutput)
-			s2 := sha256.Sum256(outBytes)
-			return fmt.Errorf("non-deterministic output on run %d: sha256 %s != run 1 sha256 %s",
-				r+1, hex.EncodeToString(s2[:]), hex.EncodeToString(s1[:]))
-		}
-		return nil
-	}
+	tracker := newSingleRepeatabilityTracker()
 
 	for r := 0; r < totalRuns; r++ {
 		isAlt := resolvedAltInputs != nil && (r%2 == 1)
@@ -437,10 +362,7 @@ func ExecuteAnec(
 			copy(tileMaps[slot], curInputs[k])
 		}
 		for i := 0; i < dstCount; i++ {
-			dstMap := tileMaps[prog.Header.DstSlot(i)]
-			for j := range dstMap {
-				dstMap[j] = 0xff
-			}
+			poisonBytes(tileMaps[prog.Header.DstSlot(i)])
 		}
 
 		t0 := time.Now()
@@ -453,28 +375,16 @@ func ExecuteAnec(
 			latencies = append(latencies, dt)
 		}
 
-		outBytes := make([]byte, outSize)
-		copy(outBytes, tileMaps[outSlot][:outSize])
-		if err := recordOutput(r, isAlt, outBytes); err != nil {
+		if err := tracker.RecordOne(r, isAlt, tileMaps[outSlot][:outSize]); err != nil {
 			return nil, RunReport{}, err
 		}
 	}
 
 	minMS, medianMS, p95MS, meanMS := ComputeLatencyStats(latencies)
-	sum := sha256.Sum256(firstOutput)
-	var altSHA string
-	if firstAltOutput != nil {
-		as := sha256.Sum256(firstAltOutput)
-		altSHA = hex.EncodeToString(as[:])
-	}
-
-	var compPtr *ref.ComparisonResult
-	if opts.Expected != nil {
-		comp, err := ref.CompareFP16Bytes(firstOutput, opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
-		if err != nil {
-			return nil, RunReport{}, fmt.Errorf("reference comparison failed: %w", err)
-		}
-		compPtr = &comp
+	outSHA, altSHA := tracker.Digests(0)
+	compPtr, err := tracker.CompareOne(opts.Expected, opts.Atol, opts.Rtol, opts.MaxULP)
+	if err != nil {
+		return nil, RunReport{}, err
 	}
 
 	surfSizes := make([]uint64, 0, dstCount+srcCount)
@@ -499,7 +409,7 @@ func ExecuteAnec(
 		SurfaceSizes:      surfSizes,
 		SurfaceDirections: surfDirs,
 		OutputSize:        uint64(outSize),
-		OutputSHA256:      hex.EncodeToString(sum[:]),
+		OutputSHA256:      outSHA,
 		AltOutputSHA256:   altSHA,
 		LatenciesMS:       latencies,
 		MinMS:             minMS,
@@ -509,5 +419,5 @@ func ExecuteAnec(
 		Repeatable:        true,
 		Comparison:        compPtr,
 	}
-	return firstOutput, report, nil
+	return tracker.Primary(), report, nil
 }

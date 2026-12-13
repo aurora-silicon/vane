@@ -1,23 +1,16 @@
-import Lean.Data.Json
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Tiling
-import Vane.Quant
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.Graph
-import Vane.Frontend.SafeTensors
-import Vane.Frontend.Onnx
-import Vane.IR.ToGraph
+module
+
+public import Vane.Frontend.VerifiedOnnxModel
+import Vane.Frontend.VerifiedOp
+import Vane.Backend.LayoutSelect
+import Vane.IR.Pipeline
+public import Vane.Frontend.SafeTensors
+public import Vane.Graph
+
+public section
 
 namespace Vane.Frontend.Lower
 
-open Lean (Json)
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -31,9 +24,18 @@ open Vane.View
 open Vane.Matmul
 open Vane.Graph
 open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
+open Vane.Frontend.VerifiedOnnxModel
+open Vane.Frontend.VerifiedOp
+open Vane.Frontend.VerifiedOpWave2
+open Vane.Frontend.VerifiedOpWave3
+open Vane.Frontend.VerifiedOpWave4
+open Vane.Frontend.VerifiedOpWave5
+open Vane.Frontend.VerifiedOpWave6
 open Vane.IR
-open Vane.IR.ToGraph
+open Vane.Ane
+open Vane.Machine
+open Vane.Backend.LayoutSelect
+open Vane.Backend.SyncAndEmit
 
 -- Re-export pure classifiers & helpers used by existing proofs and tests
 export Vane.IR (
@@ -41,24 +43,6 @@ export Vane.IR (
   GeluApprox classifyGeluApprox
   isValidLayerNormParamShape
 )
-export Vane.IR.ToGraph (
-  broadcastOnnxShapes packHeadRow unpackHeadRow matmul4DShape matmulStackedShape
-)
-
-/-- Compute the ONNX 2D output shape `(d0, d1)` of `Flatten(dims, axis=ax0)`. -/
-def computeFlattenShape (dims : Array Nat) (ax0 : Int) : Except String (Nat × Nat) := do
-  let rank := dims.size
-  let axInt := if ax0 < 0 then ax0 + (rank : Int) else ax0
-  if axInt < 0 || axInt > (rank : Int) then
-    throw s!"Flatten axis {ax0} out of range [{-(rank : Int)},{rank}]"
-  let ax := axInt.toNat
-  let mut d0 : Nat := 1
-  for i in [:ax] do
-    d0 := d0 * dims[i]!
-  let mut d1 : Nat := 1
-  for i in [ax:rank] do
-    d1 := d1 * dims[i]!
-  pure (d0, d1)
 
 /-- Compute default ONNX `Split` partition sizes for `dim` across `numOutputs` outputs
     (equal chunks when divisible, otherwise opset-18 `ceilDiv dim numOutputs` chunks with positive remainder). -/
@@ -94,6 +78,8 @@ structure LowerOptions where
   allowViewOps : Bool := true
   /-- Optional post-training weight quantization format (`int8`, `int4`, `pal4`, `pal2`). -/
   quantize : Option QuantFormat := none
+  /-- Opt-in to sequence W-stripping (`stripAxis = 3`, requiring non-NaN inputs). -/
+  allowWStrip : Bool := false
   deriving BEq, Inhabited
 
 /-- Summary statistics and diagnostics produced by `lowerOnnx`. -/
@@ -103,6 +89,8 @@ structure LowerSummary where
   inputs : Array GraphInput
   output : String
   outputShape : Shape4D
+  outputs : Array String := #[]
+  outputShapes : Array Shape4D := #[]
   onnxNodeCount : Nat
   nodeCount : Nat
   fusedBnCount : Nat
@@ -116,18 +104,21 @@ structure LowerSummary where
   warnings : Array String
   deriving Repr, BEq
 
-/-- Result of pure Lean 4 ONNX lowering: `HighOp`/`CoreOp` SSA graphs, in-memory `GraphSpec`, and `LowerSummary`. -/
+/-- Result of pure Lean 4 ONNX lowering: `HighOp`/`CoreOp` SSA graphs, L2 `AneProgram`,
+    and `LowerSummary`. -/
 structure LowerResult where
-  spec : GraphSpec
   summary : LowerSummary
   highGraph : SSAGraph HighOp
   coreGraph : SSAGraph CoreOp
+  aneProgram : AneProgram
   deriving BEq
 
-/-- Result of full end-to-end ONNX compilation (`lowerOnnx` + `compileGraph`). -/
+/-- Result of full end-to-end ONNX compilation (L1 `TensorIR` → L2 `AneIR` → L3 `MachineIR` → L4 `SyncAndEmit`). -/
 structure CompiledOnnx where
   lowered : LowerResult
   compiled : CompiledGraph
+  aneProgram : AneProgram
+  machineProgram : MachineProgram
 
 /-- Parse a CLI `--input-shape` override of the form `NAME=C,H,W` or `NAME=1,C,H,W`. -/
 def parseInputShapeOverride (raw : String) : Except String (String × TensorDims) := do
@@ -198,6 +189,117 @@ private def RawConst.isScalar (c : RawConst) : Except String Bool := do
   let n ← shapeProductChecked c.dims s!"constant '{c.name}'"
   pure (n == 1)
 
+private def onnxInt16Type : Nat := 5
+
+private def RawConst.exactInt64s? (c : RawConst) : Except String (Option (Array Int)) := do
+  match c.payload with
+  | .inlineI64 vals => pure (some vals)
+  | .inlineF64 _ => pure none
+  | .safetensors sf =>
+    match sf.find? c.name with
+    | some info =>
+      if info.dtype == "I64" || info.dtype == "I32" then
+        some <$> sf.toInt64 c.name
+      else if info.dtype == "BOOL" then
+        let raw ← sf.rawBytes c.name
+        let n ← shapeProductChecked info.shape s!"safetensors '{c.name}'"
+        if raw.size != n then
+          throw s!"safetensors '{c.name}' (BOOL): byte length {raw.size} != {n}"
+        let mut out : Array Int := Array.mkEmpty n
+        for i in [:n] do
+          let b ← readU8 raw i
+          out := out.push (if b != 0 then 1 else 0)
+        pure (some out)
+      else if info.dtype == "U8" then
+        let raw ← sf.rawBytes c.name
+        let n ← shapeProductChecked info.shape s!"safetensors '{c.name}'"
+        if raw.size != n then
+          throw s!"safetensors '{c.name}' (U8): byte length {raw.size} != {n}"
+        let mut out : Array Int := Array.mkEmpty n
+        for i in [:n] do
+          let b ← readU8 raw i
+          out := out.push (b.toNat : Int)
+        pure (some out)
+      else if info.dtype == "I8" then
+        let raw ← sf.rawBytes c.name
+        let n ← shapeProductChecked info.shape s!"safetensors '{c.name}'"
+        if raw.size != n then
+          throw s!"safetensors '{c.name}' (I8): byte length {raw.size} != {n}"
+        let mut out : Array Int := Array.mkEmpty n
+        for i in [:n] do
+          let b ← readU8 raw i
+          let v : Int := if b.toNat >= 128 then (b.toNat : Int) - 256 else (b.toNat : Int)
+          out := out.push v
+        pure (some out)
+      else if info.dtype == "I16" then
+        let raw ← sf.rawBytes c.name
+        let n ← shapeProductChecked info.shape s!"safetensors '{c.name}'"
+        let want := n * 2
+        if raw.size != want then
+          throw s!"safetensors '{c.name}' (I16): byte length {raw.size} != {want}"
+        let mut out : Array Int := Array.mkEmpty n
+        for i in [:n] do
+          let u ← readU16LE raw (2 * i)
+          let v : Int := if u.toNat >= 32768 then (u.toNat : Int) - 65536 else (u.toNat : Int)
+          out := out.push v
+        pure (some out)
+      else
+        pure none
+    | none => throw s!"safetensors: constant '{c.name}' not found"
+  | .onnx t =>
+    if t.dataLocation == onnxDataExternal then
+      throw s!"tensor '{t.name}' uses external data_location=EXTERNAL"
+    if t.dataType == onnxInt64 || t.dataType == onnxInt32 || t.dataType == onnxBool then
+      some <$> t.toInt64
+    else if t.dataType == onnxUint8 then
+      let bs ← t.toByteCodes
+      pure (some (bs.data.map fun b => (b.toNat : Int)))
+    else if t.dataType == onnxInt8 then
+      let bs ← t.toByteCodes
+      pure (some (bs.data.map fun b =>
+        if b.toNat >= 128 then (b.toNat : Int) - 256 else (b.toNat : Int)))
+    else if t.dataType == onnxInt16Type then
+      let nElems ← t.numElements
+      if t.rawData.size > 0 then
+        let want := nElems * 2
+        if t.rawData.size != want then
+          throw s!"tensor '{t.name}' (INT16): raw_data length {t.rawData.size} != expected {want}"
+        let mut out : Array Int := Array.mkEmpty nElems
+        for i in [:nElems] do
+          let u ← readU16LE t.rawData (2 * i)
+          let v : Int := if u.toNat >= 32768 then (u.toNat : Int) - 65536 else (u.toNat : Int)
+          out := out.push v
+        pure (some out)
+      else
+        if t.int32Data.size != nElems then
+          throw s!"tensor '{t.name}' (INT16): int32_data length {t.int32Data.size} != expected {nElems}"
+        let mut out : Array Int := Array.mkEmpty nElems
+        for i in [:nElems] do
+          let u : Nat := (int32ToU32 t.int32Data[i]! &&& 0xffff).toNat
+          let v : Int := if u >= 32768 then (u : Int) - 65536 else (u : Int)
+          out := out.push v
+        pure (some out)
+    else
+      pure none
+
+private def RawConst.numericFloat64s (c : RawConst) : Except String (Array Float) := do
+  match ← c.exactInt64s? with
+  | some ints => pure (ints.map Float.ofInt)
+  | none =>
+    let vals ← c.float64s
+    for i in [:vals.size] do
+      let v := vals[i]!
+      if v.isNaN || v.isInf then
+        throw s!"constant '{c.name}': non-finite value at index {i}"
+    pure vals
+
+private def RawConst.toBoolMask (c : RawConst) : Except String (Array Bool) := do
+  match ← c.exactInt64s? with
+  | some ints => pure (ints.map (· != 0))
+  | none =>
+    let vals ← c.numericFloat64s
+    pure (vals.map (· != 0.0))
+
 private def lookupAssoc {α : Type} (arr : Array (String × α)) (key : String) : Option α :=
   (arr.find? fun p => p.1 == key).map Prod.snd
 
@@ -216,24 +318,6 @@ private def resolveAliasStr (aliases : Array (String × String)) (name : String)
     | none => return cur
   return cur
 
-private def extractConstantNode (nd : OnnxNode) : Except String RawConst := do
-  if nd.outputs.size != 1 || nd.outputs[0]!.isEmpty then
-    throw s!"Constant node '{nd.name}': expected 1 non-empty output"
-  let outName := nd.outputs[0]!
-  if let some t := nd.attrTensor? "value" then
-    let tNamed := if t.name.isEmpty then { t with name := outName } else t
-    let dims ← tNamed.dimsToNat
-    return { name := outName, dims := dims, payload := .onnx tNamed }
-  if let some a := nd.attr? "value_float" then
-    return { name := outName, dims := #[], payload := .inlineF64 #[a.f] }
-  if let some a := nd.attr? "value_int" then
-    return { name := outName, dims := #[], payload := .inlineI64 #[a.i] }
-  if let some fs := nd.attrFloats? "value_floats" then
-    return { name := outName, dims := #[fs.size], payload := .inlineF64 fs }
-  if let some is := nd.attrInts? "value_ints" then
-    return { name := outName, dims := #[is.size], payload := .inlineI64 is }
-  throw s!"Constant node '{nd.name}': missing supported value attribute"
-
 private def validateFiniteFp16ScalarLower (v : Float) (ctx : String) : Except String UInt16 := do
   if v.isNaN || v.isInf then
     throw s!"{ctx}: scalar {v} must be finite"
@@ -242,118 +326,1129 @@ private def validateFiniteFp16ScalarLower (v : Float) (ctx : String) : Except St
     throw s!"{ctx}: scalar {v} overflows finite fp16 range"
   pure h
 
-private def readOptionalScalarParam
-    (nd : OnnxNode) (inps : Array String) (consts : Array (String × RawConst))
-    (inputIdx : Nat) (attrName ctx : String) : Except String (Option Float) := do
-  if h : inputIdx < inps.size then
-    let nm := inps[inputIdx]
-    if !nm.isEmpty then
-      let some cs := lookupAssoc consts nm
-        | throw s!"{ctx}: input '{nm}' ({attrName}) must be a constant scalar"
-      let vals ← cs.float64s
-      if vals.size != 1 then
-        throw s!"{ctx}: {attrName} must be scalar, got {vals.size} elements"
-      return some vals[0]!
-  match nd.attr? attrName with
-  | some a => pure (some a.f)
-  | none => pure none
-
-private def computeConcreteConvPads
-    (h w kh kw sh sw : Nat) (autoPad : String) (rawPads : Array Int) (ctx : String) :
-    Except String (Array Nat × Nat × Nat) := do
-  match autoPad with
-  | "VALID" =>
-    if h < kh || w < kw then
-      throw s!"{ctx}: Conv VALID requires H>={kh} and W>={kw}, got ({h},{w})"
-    pure (#[0, 0, 0, 0], (h - kh) / sh + 1, (w - kw) / sw + 1)
-  | "SAME_UPPER" =>
-    let ho := ceilDiv h sh
-    let wo := ceilDiv w sw
-    let padH := if (ho - 1) * sh + kh > h then (ho - 1) * sh + kh - h else 0
-    let padW := if (wo - 1) * sw + kw > w then (wo - 1) * sw + kw - w else 0
-    let pt := padH / 2
-    let pl := padW / 2
-    pure (#[pt, pl, padH - pt, padW - pl], ho, wo)
-  | "SAME_LOWER" =>
-    let ho := ceilDiv h sh
-    let wo := ceilDiv w sw
-    let padH := if (ho - 1) * sh + kh > h then (ho - 1) * sh + kh - h else 0
-    let padW := if (wo - 1) * sw + kw > w then (wo - 1) * sw + kw - w else 0
-    let pt := (padH + 1) / 2
-    let pl := (padW + 1) / 2
-    pure (#[pt, pl, padH - pt, padW - pl], ho, wo)
-  | "" | "NOTSET" =>
-    if rawPads.size != 4 then
-      throw s!"{ctx}: Conv pads must have length 4, got {rawPads.size}"
-    for p in rawPads do
-      if p < 0 then
-        throw s!"{ctx}: Conv negative pad {p}"
-    let pt := rawPads[0]!.toNat; let pl := rawPads[1]!.toNat
-    let pb := rawPads[2]!.toNat; let pr := rawPads[3]!.toNat
-    if h + pt + pb < kh || w + pl + pr < kw then
-      throw s!"{ctx}: Conv padded spatial dims ({h + pt + pb},{w + pl + pr}) < kernel ({kh},{kw})"
-    pure (#[pt, pl, pb, pr], (h + pt + pb - kh) / sh + 1, (w + pl + pr - kw) / sw + 1)
-  | other =>
-    throw s!"{ctx}: unsupported auto_pad '{other}'"
-
-private def resolveReshapeShapeIR (inDims : Array Nat) (raw : Array Int) (allowZero : Bool) (ctx : String) :
-    Except String (Array Nat) := do
-  if raw.isEmpty then
-    throw s!"{ctx}: empty Reshape target shape"
-  let total := inDims.foldl (· * ·) 1
-  let mut resolved : Array Nat := Array.replicate raw.size 0
-  let mut negIdx : Option Nat := none
-  let mut knownProd : Nat := 1
-  for i in [:raw.size] do
-    let d0 := raw[i]!
-    if d0 == -1 then
-      if negIdx.isSome then
-        throw s!"{ctx}: Reshape target {raw.toList} has multiple -1 dimensions"
-      negIdx := some i
-    else
-      let d ←
-        if d0 == 0 && !allowZero then
-          if h : i < inDims.size then pure inDims[i]
-          else throw s!"{ctx}: Reshape dim 0 at index {i} out of range for input rank {inDims.size}"
-        else if d0 <= 0 then
-          throw s!"{ctx}: Reshape target {raw.toList} has non-positive dim[{i}]={d0}"
-        else
-          pure d0.toNat
-      resolved := resolved.set! i d
-      let nextProd := knownProd * d
-      if nextProd > maxU64Nat then
-        throw s!"{ctx}: Reshape element count overflow"
-      knownProd := nextProd
-  if let some ni := negIdx then
-    if knownProd == 0 || total % knownProd != 0 then
-      throw s!"{ctx}: cannot infer -1 in Reshape target {raw.toList} for input size {total}"
-    resolved := resolved.set! ni (total / knownProd)
-  else if knownProd != total then
-    throw s!"{ctx}: Reshape target {resolved.toList} element count {knownProd} != input element count {total}"
-  if resolved.size == 4 then
-    if resolved[0]! != 1 then
-      throw s!"{ctx}: Reshape output batch dimension N must be 1, got {resolved[0]!}"
-  else if resolved.size == 2 then
-    if resolved[0]! != 1 then
-      throw s!"{ctx}: 2D Reshape output batch dimension N must be 1, got {resolved[0]!}"
-  else if resolved.size != 3 then
-    throw s!"{ctx}: Reshape target rank {resolved.size} not supported (expected 4D [1,C,H,W], 3D [H,M,K], or 2D [1,C])"
-  pure resolved
-
-private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
+private def nodeNameOrOut (nd : VerifiedOnnxNode) (idx : Nat) : String :=
   if !nd.name.isEmpty then nd.name
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
-  else s!"{nd.opType.toLower}_{idx}"
+  else s!"{nd.op.opTypeName.toLower}_{idx}"
 
-/-- Decode an `OnnxModel` + optional `SafeTensorsFile` mechanically into a typed
+private def requireVerifiedNodeOut (nd : VerifiedOnnxNode) (aliases : Array (String × String))
+    (ctx : String) : Except String (Array String × String) := do
+  if nd.outputs.isEmpty || nd.outputs[0]!.isEmpty then
+    throw s!"{ctx}: missing output tensor name"
+  let inps := nd.inputs.map fun s => if s.isEmpty then "" else resolveAliasStr aliases s
+  pure (inps, nd.outputs[0]!)
+
+-- Callers must pass non-empty `steps` (`steps.size > 0`, since `outVid := baseId + steps.size - 1`).
+private def emitTypedCoreSteps (lbl : String) (xVid baseId : ValueId)
+    (steps : Array TypedCoreStep)
+    (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) :
+    Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId × ValueId :=
+  let (nodes', tyOf') := (List.range steps.size).foldl (fun (accN, accT) k =>
+    let step := steps[k]!
+    let stepVid := baseId + k
+    let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+    (accN.push { name := step.nodeName lbl, op := .core step.op, inputs := stepInps, outputs := #[(stepVid, step.outTy)] },
+     accT.push (stepVid, step.outTy))
+  ) (nodes, tyOf)
+  (nodes', tyOf', baseId + steps.size, baseId + steps.size - 1)
+
+private def emitWave6NodeSteps (lbl : String) (steps : Array Wave6NodeStep)
+    (nodes : Array (IRNode HighOp)) (tyOf : Array (ValueId × TensorType)) :
+    Array (IRNode HighOp) × Array (ValueId × TensorType) :=
+  steps.foldl (fun (accN, accT) step =>
+    (accN.push { name := step.nodeName lbl, op := step.op, inputs := step.inputs, outputs := step.outputs },
+     step.outputs.foldl (fun t p => t.push p) accT)
+  ) (nodes, tyOf)
+
+/-- Lower Wave 6 ONNX `ConvTranspose` via `planConvTransposeWave6` + `computePolyphaseAxisGeometryWave6`
+    + `lowerRectDepthToSpaceSteps` into `Wave6NodeStep`s (zero `nd`/`ctx`/`lbl` dependence).
+    Plan/pad/polyphase-axis geometry is proved; host-side packing & tiling are outside semantic proof scope. -/
+private def buildConvTransposeWave6Steps
+    (attrs : Array OnnxAttribute) (inps : Array String) (allowViewOps : Bool)
+    (consts : Array (String × RawConst)) (xVid0 : ValueId) (xTy0 : TensorType)
+    (nextId0 : ValueId) (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array Wave6NodeStep × ValueId × Nat × Array String) := do
+  if inps.size < 2 then
+    throw "ConvTranspose requires at least 2 inputs (X, W)"
+  if inps.size > 3 && !(inps.extract 3 inps.size).all String.isEmpty then
+    throw s!"ConvTranspose expects at most 3 inputs (X, W[, B]), got {inps.size}"
+  if inps[1]!.isEmpty then
+    throw "ConvTranspose missing weight input"
+  let some wc := lookupAssoc consts inps[1]!
+    | throw s!"ConvTranspose weight '{inps[1]!}' must be a constant initializer"
+  let hasBiasInp := inps.size >= 3 && !inps[2]!.isEmpty
+  let bConst? : Option RawConst ←
+    if hasBiasInp then
+      let some bc := lookupAssoc consts inps[2]!
+        | throw s!"ConvTranspose bias '{inps[2]!}' must be a constant initializer"
+      pure (some bc)
+    else
+      pure none
+  let plan ← planConvTransposeWave6 attrs xTy0.shape wc.dims (bConst?.map (·.dims)) allowViewOps
+  let mut sfUsed := sfUsed0
+  let mut sfCounted := sfCounted0
+  let wRaw ← wc.float64s
+  if wc.isFromSafeTensors && !sfCounted.contains inps[1]! then
+    sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+  if wRaw.size != plan.cin * plan.coutPerG * plan.kh * plan.kw then
+    throw s!"ConvTranspose weight element count {wRaw.size} != {plan.cin * plan.coutPerG * plan.kh * plan.kw}"
+  let bRaw? : Option (Array Float) ← match bConst? with
+    | some bc =>
+      let bs ← bc.float64s
+      if bc.isFromSafeTensors && !sfCounted.contains inps[2]! then
+        sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+      if bs.size != plan.cout then
+        throw s!"ConvTranspose bias length {bs.size} != Cout={plan.cout}"
+      pure (some bs)
+    | none => pure none
+
+  let pt := plan.pads[0]!; let pl := plan.pads[1]!
+  let mut yTaps : Array (Nat × Nat × Int) := #[]
+  for byIdx in [:plan.sh] do
+    for ky in [:plan.kh] do
+      let numH : Int := (byIdx : Int) + (pt : Int) - (ky : Int) * (plan.dh : Int)
+      if numH % (plan.sh : Int) == 0 then
+        yTaps := yTaps.push (byIdx, ky, numH / (plan.sh : Int))
+  let mut xTaps : Array (Nat × Nat × Int) := #[]
+  for bxIdx in [:plan.sw] do
+    for kx in [:plan.kw] do
+      let numW : Int := (bxIdx : Int) + (pl : Int) - (kx : Int) * (plan.dw : Int)
+      if numW % (plan.sw : Int) == 0 then
+        xTaps := xTaps.push (bxIdx, kx, numW / (plan.sw : Int))
+
+  let mut minDy : Int := if yTaps.isEmpty then 0 else yTaps[0]!.2.2
+  let mut maxDy : Int := minDy
+  for (_, _, dy) in yTaps do
+    if dy < minDy then minDy := dy
+    if dy > maxDy then maxDy := dy
+  let mut minDx : Int := if xTaps.isEmpty then 0 else xTaps[0]!.2.2
+  let mut maxDx : Int := minDx
+  for (_, _, dx) in xTaps do
+    if dx < minDx then minDx := dx
+    if dx > maxDx then maxDx := dx
+
+  let hGrid := ceilDiv plan.ho plan.sh
+  let wGrid := ceilDiv plan.wo plan.sw
+  let (convPt, convPb, pkH, convH) := computePolyphaseAxisGeometryWave6 plan.h hGrid minDy maxDy
+  let (convPl, convPr, pkW, convW) := computePolyphaseAxisGeometryWave6 plan.w wGrid minDx maxDx
+
+  let needsShuffle := plan.sh > 1 || plan.sw > 1
+  let useCrd := plan.group > 1 && needsShuffle
+  let phases := plan.sh * plan.sw
+  let coutPoly := plan.cout * phases
+
+  let wPoly : Array Float := Id.run do
+    let mut arr := Array.replicate (coutPoly * plan.cinPerG * pkH * pkW) 0.0
+    for gi in [:plan.group] do
+      for icg in [:plan.cinPerG] do
+        let ic := gi * plan.cinPerG + icg
+        for ocg in [:plan.coutPerG] do
+          let oc := gi * plan.coutPerG + ocg
+          for (byIdx, ky, dy) in yTaps do
+            let pky := (dy + (convPt : Int)).toNat
+            for (bxIdx, kx, dx) in xTaps do
+              let pkx := (dx + (convPl : Int)).toNat
+              let ocPoly :=
+                if useCrd then (oc * plan.sh + byIdx) * plan.sw + bxIdx
+                else (byIdx * plan.sw + bxIdx) * plan.cout + oc
+              let srcIdx := ((ic * plan.coutPerG + ocg) * plan.kh + ky) * plan.kw + kx
+              let dstIdx := ((ocPoly * plan.cinPerG + icg) * pkH + pky) * pkW + pkx
+              arr := arr.set! dstIdx wRaw[srcIdx]!
+    return arr
+
+  let mut steps : Array Wave6NodeStep := #[]
+  let mut nextId := nextId0
+  let wVid := nextId; nextId := nextId + 1
+  let wTy : TensorType := { shape := #[coutPoly, plan.cinPerG, pkH, pkW], dtype := .f32 }
+  steps := steps.push {
+    suffix := "w", op := .core (.const (.f32 wPoly)), inputs := #[], outputs := #[(wVid, wTy)]
+  }
+  let mut convInps : Array ValueId := #[xVid0, wVid]
+  let mut hasBias := false
+  if let some bRaw := bRaw? then
+    let bPoly : Array Float := Id.run do
+      let mut arr := Array.replicate coutPoly 0.0
+      for oc in [:plan.cout] do
+        let bv := bRaw[oc]!
+        for byIdx in [:plan.sh] do
+          for bxIdx in [:plan.sw] do
+            let ocPoly :=
+              if useCrd then (oc * plan.sh + byIdx) * plan.sw + bxIdx
+              else (byIdx * plan.sw + bxIdx) * plan.cout + oc
+            arr := arr.set! ocPoly bv
+      return arr
+    let bVid := nextId; nextId := nextId + 1
+    let bTy : TensorType := { shape := #[coutPoly], dtype := .f32 }
+    steps := steps.push {
+      suffix := "b", op := .core (.const (.f32 bPoly)), inputs := #[], outputs := #[(bVid, bTy)]
+    }
+    convInps := convInps.push bVid
+    hasBias := true
+
+  let needsFinalCrop :=
+    if needsShuffle then hGrid * plan.sh != plan.ho || wGrid * plan.sw != plan.wo
+    else convH != plan.ho || convW != plan.wo
+  let convOutVid := nextId; nextId := nextId + 1
+  let convOutTy : TensorType := { shape := #[1, coutPoly, convH, convW], dtype := .fp16 }
+  steps := steps.push {
+    suffix := if !needsShuffle && !needsFinalCrop then "" else "conv"
+    op := .core (.conv pkH pkW 1 1 #[convPt, convPl, convPb, convPr] plan.group hasBias .none)
+    inputs := convInps
+    outputs := #[(convOutVid, convOutTy)]
+  }
+
+  let finalVid ←
+    if needsShuffle then
+      let (shufInVid, shufInTy) ←
+        if convH > hGrid || convW > wGrid then
+          let pv := nextId; nextId := nextId + 1
+          let pTy : TensorType := { shape := #[1, coutPoly, hGrid, wGrid], dtype := .fp16 }
+          steps := steps.push {
+            suffix := "presl"
+            op := .core (.slice #[0, 0, 0, 0] #[1, coutPoly, hGrid, wGrid] #[1, 1, 1, 1])
+            inputs := #[convOutVid]
+            outputs := #[(pv, pTy)]
+          }
+          pure (pv, pTy)
+        else
+          pure (convOutVid, convOutTy)
+      let d2sMode := if useCrd then DepthToSpaceMode.crd else DepthToSpaceMode.dcr
+      let d2sTag := if needsFinalCrop then "d2s" else ""
+      let d2sTyped ← lowerRectDepthToSpaceSteps shufInTy.dtype coutPoly hGrid wGrid plan.sh plan.sw d2sMode d2sTag
+      let d2sBase := nextId
+      for k in [:d2sTyped.size] do
+        let st := d2sTyped[k]!
+        let stepVid := d2sBase + k
+        let stepInps := st.inputRefs.map fun r => if r == 0 then shufInVid else d2sBase + (r - 1)
+        steps := steps.push {
+          suffix := st.suffix
+          op := .core st.op
+          inputs := stepInps
+          outputs := #[(stepVid, st.outTy)]
+        }
+      let d2sVid := if d2sTyped.isEmpty then shufInVid else d2sBase + d2sTyped.size - 1
+      nextId := d2sBase + d2sTyped.size
+      if needsFinalCrop then
+        let cv := nextId; nextId := nextId + 1
+        let cTy : TensorType := { shape := #[1, plan.cout, plan.ho, plan.wo], dtype := .fp16 }
+        steps := steps.push {
+          suffix := ""
+          op := .core (.slice #[0, 0, 0, 0] #[1, plan.cout, plan.ho, plan.wo] #[1, 1, 1, 1])
+          inputs := #[d2sVid]
+          outputs := #[(cv, cTy)]
+        }
+        pure cv
+      else
+        pure d2sVid
+    else if needsFinalCrop then
+      let cv := nextId; nextId := nextId + 1
+      let cTy : TensorType := { shape := #[1, plan.cout, plan.ho, plan.wo], dtype := .fp16 }
+      steps := steps.push {
+        suffix := ""
+        op := .core (.slice #[0, 0, 0, 0] #[1, plan.cout, plan.ho, plan.wo] #[1, 1, 1, 1])
+        inputs := #[convOutVid]
+        outputs := #[(cv, cTy)]
+      }
+      pure cv
+    else
+      pure convOutVid
+  pure (finalVid, steps, nextId, sfUsed, sfCounted)
+
+-- ============================================================================
+-- Phase D Helpers: Comparisons, Logical Ops, Where, ArgMax/ArgMin, Cast
+-- ============================================================================
+
+private def validateFiniteFp16ArrayLower (vals : Array Float) (ctx : String) : Except String Unit := do
+  for i in [:vals.size] do
+    let _ ← validateFiniteFp16ScalarLower vals[i]! s!"{ctx}[{i}]"
+
+private def canonZeroFloats (vals : Array Float) : Array Float :=
+  vals.map fun v => if v == 0.0 then 0.0 else v
+
+/-- Compute row-major flat index into a tensor of logical `shape` (right-aligned with leading `1`s)
+    corresponding to output multi-index `outCoords`. -/
+private def broadcastFlatIndex (shape outCoords : Array Nat) : Nat := Id.run do
+  let outRank := outCoords.size
+  let inRank := shape.size
+  let offset := outRank - inRank
+  let mut idx : Nat := 0
+  for j in [:inRank] do
+    let d := shape[j]!
+    let c := if d == 1 then 0 else outCoords[offset + j]!
+    idx := idx * d + c
+  return idx
+
+/-- Unflatten row-major flat index `flat` into coordinates for `shape`. -/
+private def unflattenCoords (shape : Array Nat) (flat : Nat) : Array Nat := Id.run do
+  let rank := shape.size
+  let mut coords := Array.replicate rank 0
+  let mut rem := flat
+  for step in [:rank] do
+    let ax := rank - 1 - step
+    let d := shape[ax]!
+    coords := coords.set! ax (rem % d)
+    rem := rem / d
+  return coords
+
+/-- Constant-fold a broadcast binary operation `f` over two constant arrays with ONNX shapes `shA`, `shB`. -/
+private def evalConstBinary {α β : Type} [Inhabited α]
+    (shA shB : Array Nat) (valsA valsB : Array α) (f : α → α → β) (ctx : String) :
+    Except String (Array Nat × Array β) := do
+  let nA ← shapeProductChecked shA s!"{ctx} LHS"
+  let nB ← shapeProductChecked shB s!"{ctx} RHS"
+  if nA == 0 || nB == 0 then
+    throw s!"{ctx}: zero-dimension constant tensor is not supported (shapes {shA.toList}, {shB.toList})"
+  if valsA.size != nA then
+    throw s!"{ctx}: constant LHS element count {valsA.size} != shape product {nA}"
+  if valsB.size != nB then
+    throw s!"{ctx}: constant RHS element count {valsB.size} != shape product {nB}"
+  let outShape ← match broadcastShapes shA shB with
+    | .ok s => pure s
+    | .error e => throw s!"{ctx}: {e}"
+  let total ← shapeProductChecked outShape s!"{ctx} output"
+  let mut out : Array β := Array.mkEmpty total
+  for flat in [:total] do
+    let coords := unflattenCoords outShape flat
+    let iA := broadcastFlatIndex shA coords
+    let iB := broadcastFlatIndex shB coords
+    out := out.push (f valsA[iA]! valsB[iB]!)
+  pure (outShape, out)
+
+/-- Constant-fold 3-way broadcast `Where(cond, X, Y)` with exact value selection. -/
+private def evalConstWhere {α : Type} [Inhabited α]
+    (shC shX shY : Array Nat) (conds : Array Bool) (valsX valsY : Array α) (ctx : String) :
+    Except String (Array Nat × Array α) := do
+  let nC ← shapeProductChecked shC s!"{ctx} condition"
+  let nX ← shapeProductChecked shX s!"{ctx} X"
+  let nY ← shapeProductChecked shY s!"{ctx} Y"
+  if nC == 0 || nX == 0 || nY == 0 then
+    throw s!"{ctx}: zero-dimension constant tensor is not supported (shapes {shC.toList}, {shX.toList}, {shY.toList})"
+  if conds.size != nC then
+    throw s!"{ctx}: Where condition element count {conds.size} != shape product {nC}"
+  if valsX.size != nX then
+    throw s!"{ctx}: Where X element count {valsX.size} != shape product {nX}"
+  if valsY.size != nY then
+    throw s!"{ctx}: Where Y element count {valsY.size} != shape product {nY}"
+  let shCX ← match broadcastShapes shC shX with
+    | .ok s => pure s
+    | .error e => throw s!"{ctx}: {e}"
+  let outShape ← match broadcastShapes shCX shY with
+    | .ok s => pure s
+    | .error e => throw s!"{ctx}: {e}"
+  let total ← shapeProductChecked outShape s!"{ctx} output"
+  let mut out : Array α := Array.mkEmpty total
+  for flat in [:total] do
+    let coords := unflattenCoords outShape flat
+    let iC := broadcastFlatIndex shC coords
+    let iX := broadcastFlatIndex shX coords
+    let iY := broadcastFlatIndex shY coords
+    out := out.push (if conds[iC]! then valsX[iX]! else valsY[iY]!)
+  pure (outShape, out)
+
+/-- Constant-fold `ArgMax` / `ArgMin` along normalized `axis` (`keepdims=1`). -/
+private def evalConstArgExtremum {α : Type} [Inhabited α]
+    (vals : Array α) (dims : Array Nat) (axis : Nat) (better : α → α → Bool) (ctx : String) :
+    Except String (Array Nat × Array Int) := do
+  let total ← shapeProductChecked dims s!"{ctx} input"
+  if total == 0 then
+    throw s!"{ctx}: zero-dimension constant tensor is not supported (shape {dims.toList})"
+  if vals.size != total then
+    throw s!"{ctx}: constant input element count {vals.size} != shape product {total}"
+  let axisDim := dims[axis]!
+  if axisDim == 0 || axisDim > 2048 then
+    throw s!"{ctx}: axis {axis} dimension {axisDim} must be in 1..2048"
+  let outShape := dims.set! axis 1
+  let outTotal ← shapeProductChecked outShape s!"{ctx} output"
+  let mut out : Array Int := Array.mkEmpty outTotal
+  for flat in [:outTotal] do
+    let baseCoords := unflattenCoords outShape flat
+    let mut bestIdx : Nat := 0
+    let mut bestVal : α := default
+    for k in [:axisDim] do
+      let inCoords := baseCoords.set! axis k
+      let mut inFlat : Nat := 0
+      for j in [:dims.size] do
+        inFlat := inFlat * dims[j]! + inCoords[j]!
+      let v := vals[inFlat]!
+      if k == 0 then
+        bestVal := v
+        bestIdx := 0
+      else if better v bestVal then
+        bestVal := v
+        bestIdx := k
+    out := out.push (bestIdx : Int)
+  pure (outShape, out)
+
+private def isIntCastType (toType : Nat) : Bool :=
+  toType == 2 || toType == 3 || toType == 5 || toType == 6 || toType == 7
+
+/-- Constant-fold ONNX `Cast(c, to=toType)` with exact truncation toward zero + range checking for integer targets. -/
+private def evalConstCast (c : RawConst) (outName : String) (toType : Nat) (ctx : String) :
+    Except String RawConst := do
+  if toType == onnxFloat16 then
+    let vals ← c.numericFloat64s
+    let mut out : Array Float := Array.mkEmpty vals.size
+    for i in [:vals.size] do
+      let h ← validateFiniteFp16ScalarLower vals[i]! s!"{ctx}[{i}]"
+      out := out.push (f16ToFloat h)
+    pure { name := outName, dims := c.dims, payload := .inlineF64 out }
+  else if toType == onnxFloat then
+    let vals ← c.numericFloat64s
+    let mut out : Array Float := Array.mkEmpty vals.size
+    for i in [:vals.size] do
+      let v := vals[i]!
+      if v.isNaN || v.isInf then
+        throw s!"{ctx}: Cast to FLOAT requires finite value at index {i}"
+      let f32 := f32BitsToFloat (floatToF32Bits v)
+      if f32.isNaN || f32.isInf then
+        throw s!"{ctx}: Cast to FLOAT overflows float32 at index {i} ({v})"
+      out := out.push f32
+    pure { name := outName, dims := c.dims, payload := .inlineF64 out }
+  else if toType == onnxBool then
+    let bs ← c.toBoolMask
+    let out := bs.map fun b => if b then 1.0 else 0.0
+    pure { name := outName, dims := c.dims, payload := .inlineF64 out }
+  else if isIntCastType toType then
+    let (minV, maxV, typeLabel) : Int × Int × String :=
+      if toType == onnxUint8 then (0, 255, "UINT8")
+      else if toType == onnxInt8 then (-128, 127, "INT8")
+      else if toType == onnxInt16Type then (-32768, 32767, "INT16")
+      else if toType == onnxInt32 then (-2147483648, 2147483647, "INT32")
+      else (-9223372036854775808, 9223372036854775807, "INT64")
+    match ← c.exactInt64s? with
+    | some ints =>
+      for i in [:ints.size] do
+        let iv := ints[i]!
+        if iv < minV || iv > maxV then
+          throw s!"{ctx}: Cast to {typeLabel} value {iv} at index {i} out of range [{minV}, {maxV}]"
+      pure { name := outName, dims := c.dims, payload := .inlineI64 ints }
+    | none =>
+      let vals ← c.numericFloat64s
+      let mut out : Array Int := Array.mkEmpty vals.size
+      for i in [:vals.size] do
+        let v := vals[i]!
+        if v.isNaN || v.isInf then
+          throw s!"{ctx}: Cast to {typeLabel} requires finite value at index {i}"
+        let t := if v >= 0.0 then Float.floor v else -(Float.floor (-v))
+        let iv : Int ←
+          if toType == onnxInt64 then
+            if t < -9223372036854775808.0 || t >= 9223372036854775808.0 then
+              throw s!"{ctx}: Cast to INT64 value {v} at index {i} out of range [{minV}, {maxV}]"
+            if t >= 0.0 then
+              pure (t.toUInt64.toNat : Int)
+            else if t == -9223372036854775808.0 then
+              pure (-9223372036854775808)
+            else
+              pure (-(((-t).toUInt64.toNat) : Int))
+          else
+            if t < Float.ofInt minV || t > Float.ofInt maxV then
+              throw s!"{ctx}: Cast to {typeLabel} value {v} at index {i} out of range [{minV}, {maxV}]"
+            let iv0 : Int :=
+              if t >= 0.0 then (t.toUInt64.toNat : Int)
+              else -(((-t).toUInt64.toNat) : Int)
+            if iv0 < minV || iv0 > maxV then
+              throw s!"{ctx}: Cast to {typeLabel} value {v} at index {i} out of range [{minV}, {maxV}]"
+            pure iv0
+        out := out.push iv
+      pure { name := outName, dims := c.dims, payload := .inlineI64 out }
+  else
+    throw s!"{ctx}: unsupported Cast target data_type {toType}"
+
+-- ============================================================================
+-- Phase E Helpers: InstanceNorm, GroupNorm, LogSoftmax, Activations, Gather
+-- ============================================================================
+
+/-- Bypass round-trip 4D->3D->4D reshape for 3D `BatchNormalization` so `HighFuse` folds Conv1d+BN1d in f64. -/
+private def findBypassedReshape4D
+    (nds : Array (IRNode HighOp)) (tyM : Array (ValueId × TensorType))
+    (xVid0 : ValueId) (x4Shape : Array Nat) : Option (ValueId × TensorType) := Id.run do
+  for prevNd in nds do
+    if prevNd.outputs.size == 1 && prevNd.outputs[0]!.1 == xVid0 then
+      match prevNd.op with
+      | .core (.reshape _) =>
+        if prevNd.inputs.size == 1 then
+          let origVid := prevNd.inputs[0]!
+          match tyM.find? (fun p => p.1 == origVid) with
+          | some (_, origTy) =>
+            if origTy.shape == x4Shape then
+              return some (origVid, origTy)
+          | none => pure ()
+      | _ => pure ()
+  return none
+
+/-- Inspect the logical shape of a normalization parameter (`scale` or `B`) from `consts` or runtime `valOf`. -/
+private def lookupParamShapeWave6
+    (consts : Array (String × RawConst)) (valOf : Array (String × ValueId))
+    (tyOf : Array (ValueId × TensorType)) (nm paramLbl : String) : Except String (Array Nat) := do
+  match lookupAssoc consts nm with
+  | some cs => pure cs.dims
+  | none =>
+    let some vid := lookupAssoc valOf nm
+      | throw s!"({paramLbl}): unknown runtime tensor '{nm}' (missing producer or constant)"
+    let some (_, ty) := tyOf.find? (fun p => p.1 == vid)
+      | throw s!"({paramLbl}): internal error: missing type for SSA value %{vid}"
+    pure ty.shape
+
+/-- Apply per-channel affine `y = x * scale + B` on `[1, C, H, W]` as pure `Wave6NodeStep`s. -/
+private def emitChannelAffineWave6Steps
+    (xVid : ValueId) (c h w : Nat) (scaleNm biasNm tagPrefix : String)
+    (consts : Array (String × RawConst)) (valOf : Array (String × ValueId))
+    (tyOf : Array (ValueId × TensorType)) (nextId0 : ValueId)
+    (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array Wave6NodeStep × ValueId × Nat × Array String) := do
+  let xTy : TensorType := { shape := #[1, c, h, w], dtype := .fp16 }
+  let param4D : Array Nat := #[1, c, 1, 1]
+  let mut steps : Array Wave6NodeStep := #[]
+  let mut nextId := nextId0
+  let mut sfUsed := sfUsed0
+  let mut sfCounted := sfCounted0
+  let resolveParam (nm tag : String) (stps : Array Wave6NodeStep) (nid : ValueId)
+      (sfU : Nat) (sfC : Array String) :
+      Except String (ValueId × Option UInt16 × Array Wave6NodeStep × ValueId × Nat × Array String) := do
+    match lookupAssoc consts nm with
+    | some cs =>
+      if !isValidChannelParamShapeWave6 cs.dims c then
+        throw s!"{tag} '{nm}' shape {cs.dims.toList} incompatible with C={c} (expected [{c}] or [1,{c},1,1])"
+      let vals := canonZeroFloats (← cs.numericFloat64s)
+      if vals.size != c then
+        throw s!"{tag} '{nm}' element count {vals.size} != C={c}"
+      validateFiniteFp16ArrayLower vals tag
+      let (sfU', sfC') :=
+        if cs.isFromSafeTensors && !sfC.contains nm then (sfU + 1, sfC.push nm) else (sfU, sfC)
+      let b0 := floatToF16CanonicalZero vals[0]!
+      let unif? := if vals.all (fun v => floatToF16CanonicalZero v == b0) then some b0 else none
+      let vid := nid
+      let ty : TensorType := { shape := param4D, dtype := .f32 }
+      let stps' := stps.push {
+        suffix := joinWave6Tag tagPrefix s!"{tag}_c"
+        op := .core (.const (.f32 vals))
+        inputs := #[]
+        outputs := #[(vid, ty)]
+      }
+      pure (vid, unif?, stps', nid + 1, sfU', sfC')
+    | none =>
+      let some vid := lookupAssoc valOf nm
+        | throw s!"unknown runtime tensor '{nm}' (missing producer or constant)"
+      let some (_, ty) := tyOf.find? (fun p => p.1 == vid)
+        | throw s!"internal error: missing type for SSA value %{vid}"
+      if !isValidChannelParamShapeWave6 ty.shape c then
+        throw s!"runtime {tag} '{nm}' shape {ty.shape.toList} incompatible with C={c} (expected [{c}] or [1,{c},1,1])"
+      if ty.shape == param4D then
+        pure (vid, none, stps, nid, sfU, sfC)
+      else
+        let rVid := nid
+        let rTy : TensorType := { shape := param4D, dtype := ty.dtype }
+        let stps' := stps.push {
+          suffix := joinWave6Tag tagPrefix s!"{tag}_rs"
+          op := .core (.reshape param4D)
+          inputs := #[vid]
+          outputs := #[(rVid, rTy)]
+        }
+        pure (rVid, none, stps', nid + 1, sfU, sfC)
+  let (scVid, scUnif?, stps1, nid1, sfU1, sfC1) ← resolveParam scaleNm "scale" steps nextId sfUsed sfCounted
+  let (bVid, bUnif?, stps2, nid2, sfU2, sfC2) ← resolveParam biasNm "B" stps1 nid1 sfU1 sfC1
+  steps := stps2; nextId := nid2; sfUsed := sfU2; sfCounted := sfC2
+  let skipScale := scUnif? == some f16PosOne
+  let skipBias := bUnif? == some f16PosZero
+  if skipScale && skipBias then
+    return (xVid, steps, nextId, sfUsed, sfCounted)
+  let mut curVid := xVid
+  if !skipScale then
+    let sv := nextId; nextId := nextId + 1
+    steps := steps.push {
+      suffix := if skipBias then tagPrefix else joinWave6Tag tagPrefix "scale"
+      op := .core (.elemBinary .mul)
+      inputs := #[curVid, scVid]
+      outputs := #[(sv, xTy)]
+    }
+    curVid := sv
+  if !skipBias then
+    let bv := nextId; nextId := nextId + 1
+    steps := steps.push {
+      suffix := tagPrefix
+      op := .core (.elemBinary .add)
+      inputs := #[curVid, bVid]
+      outputs := #[(bv, xTy)]
+    }
+    curVid := bv
+  pure (curVid, steps, nextId, sfUsed, sfCounted)
+
+/-- Lower Wave 6 ONNX `InstanceNormalization` or `GroupNormalization` via `planInstanceNormWave6` /
+    `planGroupNormWave6` + `buildSpatialNormCoreWave6Steps` into pure `Wave6NodeStep`s
+    (zero `nd`/`ctx`/`lbl` dependence). Spatial norm core is proved; `G < C` reshape wrapper and
+    per-channel affine tails are outside semantic proof scope. -/
+private def buildInstanceOrGroupNormWave6Steps
+    (isGroup : Bool) (attrs : Array OnnxAttribute) (inps : Array String) (outputs : Array String)
+    (allowViewOps : Bool) (xVid : ValueId) (xTy : TensorType)
+    (consts : Array (String × RawConst)) (valOf : Array (String × ValueId))
+    (tyOf : Array (ValueId × TensorType)) (nextId0 : ValueId)
+    (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array Wave6NodeStep × ValueId × Nat × Array String) := do
+  let opName := if isGroup then "GroupNormalization" else "InstanceNormalization"
+  if outputs.size > 1 && !(outputs.extract 1 outputs.size).all String.isEmpty then
+    throw s!"{opName} expects 1 output, got {outputs.size}"
+  let scDims ← lookupParamShapeWave6 consts valOf tyOf inps[1]! "scale"
+  let bDims ← lookupParamShapeWave6 consts valOf tyOf inps[2]! "B"
+  if !isGroup then
+    let plan ← planInstanceNormWave6 attrs xTy.shape scDims bDims
+    let (normVid, spSteps, nid1) := buildSpatialNormCoreWave6Steps xVid plan.c plan.h plan.w plan.epsBits "" nextId0
+    let (outVid, affSteps, nid2, sfU, sfC) ← emitChannelAffineWave6Steps normVid plan.c plan.h plan.w
+      inps[1]! inps[2]! "" consts valOf tyOf nid1 sfUsed0 sfCounted0
+    pure (outVid, spSteps ++ affSteps, nid2, sfU, sfC)
+  else
+    let plan ← planGroupNormWave6 attrs xTy.shape scDims bDims allowViewOps
+    if plan.degenerateToIN then
+      let (normVid, spSteps, nid1) := buildSpatialNormCoreWave6Steps xVid plan.c plan.h plan.w plan.epsBits "" nextId0
+      let (outVid, affSteps, nid2, sfU, sfC) ← emitChannelAffineWave6Steps normVid plan.c plan.h plan.w
+        inps[1]! inps[2]! "" consts valOf tyOf nid1 sfUsed0 sfCounted0
+      pure (outVid, spSteps ++ affSteps, nid2, sfU, sfC)
+    else
+      let gTy : TensorType := { shape := plan.groupShape, dtype := .fp16 }
+      let cTy : TensorType := { shape := plan.outShape, dtype := .fp16 }
+      let xGVid := nextId0
+      let mut steps : Array Wave6NodeStep := #[{
+        suffix := "grp_in", op := .core (.reshape plan.groupShape), inputs := #[xVid], outputs := #[(xGVid, gTy)]
+      }]
+      let (normGVid, spSteps, nid2) := buildSpatialNormCoreWave6Steps xGVid plan.numGroups plan.gh plan.w plan.epsBits "gn" (xGVid + 1)
+      steps := steps ++ spSteps
+      if !plan.isPerChannel then
+        let (affGVid, affSteps, nid3, sfU, sfC) ← emitChannelAffineWave6Steps normGVid plan.numGroups plan.gh plan.w
+          inps[1]! inps[2]! "aff" consts valOf tyOf nid2 sfUsed0 sfCounted0
+        steps := steps ++ affSteps
+        let outVid := nid3
+        steps := steps.push {
+          suffix := "", op := .core (.reshape cTy.shape), inputs := #[affGVid], outputs := #[(outVid, cTy)]
+        }
+        pure (outVid, steps, outVid + 1, sfU, sfC)
+      else
+        let normCVid := nid2
+        steps := steps.push {
+          suffix := "grp_out", op := .core (.reshape cTy.shape), inputs := #[normGVid], outputs := #[(normCVid, cTy)]
+        }
+        let (outVid, affSteps, nid4, sfU, sfC) ← emitChannelAffineWave6Steps normCVid plan.c plan.h plan.w
+          inps[1]! inps[2]! "" consts valOf tyOf (normCVid + 1) sfUsed0 sfCounted0
+        pure (outVid, steps ++ affSteps, nid4, sfU, sfC)
+
+
+/-- Lower arbitrary unaligned 4D Gather along axis 3 (`W`) via `<= 128`-tiled `H <-> W` transpose,
+    axis-2 contiguous-run `slice` + `concat`, and inverse `H <-> W` transpose into `Wave6NodeStep`s. -/
+private def emitGatherAxis3TiledWave6Steps
+    (xVid0 : ValueId) (xTy0 : TensorType) (runs : Array (Nat × Nat)) (wOut : Nat) (nextId0 : ValueId) :
+    ValueId × Array Wave6NodeStep × ValueId := Id.run do
+  let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+  let mut steps : Array Wave6NodeStep := #[]
+  let mut nextId := nextId0
+  let hStep := min h 128
+  let nH := ceilDiv h hStep
+  let mut hBandVids : Array ValueId := Array.mkEmpty nH
+  for hi in [:nH] do
+    let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
+    let tag := if nH == 1 then "w" else s!"hb{hi}"
+    let mut bandInV := xVid0
+    if nH > 1 then
+      let sv := nextId; nextId := nextId + 1
+      let slTy : TensorType := { shape := #[1, c, bh, w], dtype := xTy0.dtype }
+      steps := steps.push {
+        suffix := s!"{tag}_hsl"
+        op := .core (.slice #[0, 0, y0, 0] #[1, c, y1, w] #[1, 1, 1, 1])
+        inputs := #[xVid0]
+        outputs := #[(sv, slTy)]
+      }
+      bandInV := sv
+    let mut trInV : ValueId := bandInV
+    if w <= 128 then
+      let tv := nextId; nextId := nextId + 1
+      let tTy : TensorType := { shape := #[1, c, w, bh], dtype := xTy0.dtype }
+      steps := steps.push {
+        suffix := s!"{tag}_tr1"
+        op := .core (.transpose #[0, 1, 3, 2])
+        inputs := #[bandInV]
+        outputs := #[(tv, tTy)]
+      }
+      trInV := tv
+    else
+      let nWIn := ceilDiv w 128
+      let mut inChunks : Array ValueId := Array.mkEmpty nWIn
+      for wi in [:nWIn] do
+        let x0 := wi * 128; let x1 := min w (x0 + 128); let bw := x1 - x0
+        let sv := nextId; nextId := nextId + 1
+        let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
+        steps := steps.push {
+          suffix := s!"{tag}_wsl_{wi}"
+          op := .core (.slice #[0, 0, 0, x0] #[1, c, bh, x1] #[1, 1, 1, 1])
+          inputs := #[bandInV]
+          outputs := #[(sv, slTy)]
+        }
+        let tv := nextId; nextId := nextId + 1
+        let tTy : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
+        steps := steps.push {
+          suffix := s!"{tag}_tr1_{wi}"
+          op := .core (.transpose #[0, 1, 3, 2])
+          inputs := #[sv]
+          outputs := #[(tv, tTy)]
+        }
+        inChunks := inChunks.push tv
+      let cv := nextId; nextId := nextId + 1
+      let cTy : TensorType := { shape := #[1, c, w, bh], dtype := xTy0.dtype }
+      steps := steps.push {
+        suffix := s!"{tag}_in_cat"
+        op := .core (.concat 2)
+        inputs := inChunks
+        outputs := #[(cv, cTy)]
+      }
+      trInV := cv
+    let (gTrV, gSteps, nid2) := buildAxisGatherRunsWave6Steps trInV #[1, c, w, bh] xTy0.dtype 2
+      runs wOut s!"{tag}_g" nextId
+    steps := steps ++ gSteps; nextId := nid2
+    let mut bandOutV : ValueId := gTrV
+    if bh == 1 && wOut == 1 then
+      bandOutV := gTrV
+    else if wOut <= 128 then
+      let needsGuard := nH == 1 &&
+        match planTranspose { n := 1, c := c, h := wOut, w := bh } #[0, 1, 3, 2] with
+        | .ok _ => false
+        | .error _ => true
+      let tv := nextId; nextId := nextId + 1
+      let tTy : TensorType := { shape := #[1, c, bh, wOut], dtype := xTy0.dtype }
+      steps := steps.push {
+        suffix := if nH == 1 && !needsGuard then "" else s!"{tag}_tr2"
+        op := .core (.transpose #[0, 1, 3, 2])
+        inputs := #[gTrV]
+        outputs := #[(tv, tTy)]
+      }
+      if needsGuard then
+        let cv := nextId; nextId := nextId + 1
+        steps := steps.push {
+          suffix := ""
+          op := .core (.lut .copy)
+          inputs := #[tv]
+          outputs := #[(cv, tTy)]
+        }
+        bandOutV := cv
+      else
+        bandOutV := tv
+    else
+      let nWOut := ceilDiv wOut 128
+      let mut outChunks : Array ValueId := Array.mkEmpty nWOut
+      for wi in [:nWOut] do
+        let x0 := wi * 128; let x1 := min wOut (x0 + 128); let bwOut := x1 - x0
+        let sv := nextId; nextId := nextId + 1
+        let slTy : TensorType := { shape := #[1, c, bwOut, bh], dtype := xTy0.dtype }
+        steps := steps.push {
+          suffix := s!"{tag}_osl_{wi}"
+          op := .core (.slice #[0, 0, x0, 0] #[1, c, x1, bh] #[1, 1, 1, 1])
+          inputs := #[gTrV]
+          outputs := #[(sv, slTy)]
+        }
+        let tv := nextId; nextId := nextId + 1
+        let tTy : TensorType := { shape := #[1, c, bh, bwOut], dtype := xTy0.dtype }
+        steps := steps.push {
+          suffix := s!"{tag}_tr2_{wi}"
+          op := .core (.transpose #[0, 1, 3, 2])
+          inputs := #[sv]
+          outputs := #[(tv, tTy)]
+        }
+        outChunks := outChunks.push tv
+      let cv := nextId; nextId := nextId + 1
+      let cTy : TensorType := { shape := #[1, c, bh, wOut], dtype := xTy0.dtype }
+      steps := steps.push {
+        suffix := if nH == 1 then "" else s!"{tag}_wcat"
+        op := .core (.concat 3)
+        inputs := outChunks
+        outputs := #[(cv, cTy)]
+      }
+      bandOutV := cv
+    hBandVids := hBandVids.push bandOutV
+  if hBandVids.size == 1 then
+    return (hBandVids[0]!, steps, nextId)
+  else
+    let fv := nextId; nextId := nextId + 1
+    let fTy : TensorType := { shape := #[1, c, h, wOut], dtype := xTy0.dtype }
+    steps := steps.push {
+      suffix := ""
+      op := .core (.concat 2)
+      inputs := hBandVids
+      outputs := #[(fv, fTy)]
+    }
+    return (fv, steps, nextId)
+
+/-- Constant-fold ONNX `Gather(dataCs, rawIdx)` using verified axis/index/output-shape helpers. -/
+private def buildGatherConstWave6
+    (attrs : Array OnnxAttribute) (out0 : String) (dataCs : RawConst)
+    (idxDims : Array Nat) (rawIdx : Array Int) : Except String RawConst := do
+  let rank := dataCs.dims.size
+  let axis0 := attrIntWave6 attrs "axis" 0
+  let axis ← normalizeGatherAxisWave6 axis0 rank
+  let dataTotal ← shapeProductChecked dataCs.dims "Gather data"
+  if dataTotal == 0 then
+    throw s!"Gather zero-dimension constant data is not supported (shape {dataCs.dims.toList})"
+  let axisDim := dataCs.dims[axis]!
+  let normIdx ← normalizeGatherIndicesWave6 rawIdx axisDim axis
+  let outShape := computeGatherOutShapeWave6 dataCs.dims idxDims axis
+  let idxTotal := normIdx.size
+  let mut outerSize : Nat := 1
+  for i in [:axis] do outerSize := outerSize * dataCs.dims[i]!
+  let mut innerSize : Nat := 1
+  for i in [axis + 1:rank] do innerSize := innerSize * dataCs.dims[i]!
+  let outTotal := outerSize * idxTotal * innerSize
+  let outPayload ← match ← dataCs.exactInt64s? with
+    | some dataInts =>
+      if dataInts.size != dataTotal then
+        throw s!"Gather constant data element count {dataInts.size} != shape product {dataTotal}"
+      let mut out : Array Int := Array.mkEmpty outTotal
+      for o in [:outerSize] do
+        for j in [:idxTotal] do
+          let base := (o * axisDim + normIdx[j]!) * innerSize
+          for i in [:innerSize] do
+            out := out.push dataInts[base + i]!
+      pure (RawConstPayload.inlineI64 out)
+    | none =>
+      let dataFs ← dataCs.numericFloat64s
+      if dataFs.size != dataTotal then
+        throw s!"Gather constant data element count {dataFs.size} != shape product {dataTotal}"
+      let mut out : Array Float := Array.mkEmpty outTotal
+      for o in [:outerSize] do
+        for j in [:idxTotal] do
+          let base := (o * axisDim + normIdx[j]!) * innerSize
+          for i in [:innerSize] do
+            out := out.push dataFs[base + i]!
+      pure (RawConstPayload.inlineF64 out)
+  pure { name := out0, dims := outShape, payload := outPayload }
+
+/-- Lower Wave 6 runtime 4D `Gather` via `planRuntimeGatherWave6` into `Wave6NodeStep`s
+    (`none` output `ValueId` signals zero-cost identity alias elision). Direct `buildAxisGatherRunsWave6Steps`
+    is proved; unaligned axis-3 tiled `Gather` (`emitGatherAxis3TiledWave6Steps`) is outside semantic proof scope. -/
+private def buildGatherRuntimeWave6Steps
+    (attrs : Array OnnxAttribute) (xVid : ValueId) (xTy : TensorType)
+    (idxDims : Array Nat) (rawIdx : Array Int) (allowViewOps : Bool) (nextId0 : ValueId) :
+    Except String (Option ValueId × Array Wave6NodeStep × ValueId) := do
+  let plan ← planRuntimeGatherWave6 attrs xTy.shape idxDims rawIdx allowViewOps
+  if plan.isIdentityElide then
+    return (none, #[], nextId0)
+  if plan.axis == 1 || plan.axis == 2 then
+    let (outVid, steps, nid') := buildAxisGatherRunsWave6Steps xVid xTy.shape xTy.dtype plan.axis
+      plan.runs plan.normIdx.size "" nextId0
+    pure (some outVid, steps, nid')
+  else
+    let (outVid, steps, nid') :=
+      if plan.directWAligned then
+        buildAxisGatherRunsWave6Steps xVid xTy.shape xTy.dtype 3 plan.runs plan.normIdx.size "" nextId0
+      else
+        emitGatherAxis3TiledWave6Steps xVid xTy plan.runs plan.normIdx.size nextId0
+    pure (some outVid, steps, nid')
+
+/-- Pack Wave 6 `Gemm` weights/bias (host-side FP64) and emit `Wave6NodeStep`s via `planGemmWave6`
+    + `buildGemmCoreWave6Steps`. -/
+private def buildGemmWave6Steps
+    (attrs : Array OnnxAttribute) (inps : Array String) (xVid : ValueId) (xTy : TensorType)
+    (consts : Array (String × RawConst)) (nextId0 : ValueId)
+    (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array Wave6NodeStep × ValueId × Nat × Array String) := do
+  if inps.size < 2 then throw "expected at least 2 inputs"
+  let some bc := lookupAssoc consts inps[1]!
+    | throw s!"weight input '{inps[1]!}' must be a constant initializer"
+  let hasBiasInp := inps.size >= 3 && !inps[2]!.isEmpty
+  let mut sfUsed := sfUsed0
+  let mut sfCounted := sfCounted0
+  let bRaw ← bc.float64s
+  if bc.isFromSafeTensors && !sfCounted.contains inps[1]! then
+    sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+  let cRaw? : Option (Array Float) ←
+    if hasBiasInp then
+      let some cc := lookupAssoc consts inps[2]!
+        | throw s!"bias input '{inps[2]!}' must be a constant initializer"
+      let cr ← cc.float64s
+      if cc.isFromSafeTensors && !sfCounted.contains inps[2]! then
+        sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+      pure (some cr)
+    else
+      pure none
+  let plan ← planGemmWave6 attrs xTy.shape bc.dims (cRaw?.map (·.size))
+  let wF64 : Array Float :=
+    if plan.transB then
+      bRaw.map fun v => plan.alpha * v
+    else
+      Id.run do
+        let mut wArr : Array Float := Array.replicate (plan.cout * plan.cin) 0.0
+        for c in [:plan.cin] do
+          for o in [:plan.cout] do
+            wArr := wArr.set! (o * plan.cin + c) (plan.alpha * bRaw[c * plan.cout + o]!)
+        return wArr
+  let mut steps : Array Wave6NodeStep := #[]
+  let mut nextId := nextId0
+  let wVid := nextId; nextId := nextId + 1
+  let wTy : TensorType := { shape := #[plan.cout, plan.cin, 1, 1], dtype := .f32 }
+  steps := steps.push { suffix := "w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)] }
+  let mut bVid? : Option ValueId := none
+  if let some cRaw := cRaw? then
+    let bF64 : Array Float :=
+      if cRaw.size == 1 then Array.replicate plan.cout (plan.beta * cRaw[0]!)
+      else cRaw.map fun v => plan.beta * v
+    let bVid := nextId; nextId := nextId + 1
+    let bTy : TensorType := { shape := #[plan.cout], dtype := .f32 }
+    steps := steps.push { suffix := "b", op := .core (.const (.f32 bF64)), inputs := #[], outputs := #[(bVid, bTy)] }
+    bVid? := some bVid
+  let (outVid, coreSteps, nextId') := buildGemmCoreWave6Steps plan xVid wVid bVid? nextId
+  pure (outVid, steps ++ coreSteps, nextId', sfUsed, sfCounted)
+
+/-- Pack Wave 6 static-weight `MatMul` (host-side FP64) and emit `Wave6NodeStep`s via
+    `planStaticMatMulWave6` + `buildStaticMatMulCoreWave6Steps`. -/
+private def buildStaticMatMulWave6Steps
+    (xVid : ValueId) (xTy : TensorType) (bc : RawConst) (wName : String)
+    (nextId0 : ValueId) (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array Wave6NodeStep × ValueId × Nat × Array String) := do
+  let plan ← planStaticMatMulWave6 xTy.shape bc.dims
+  let bRaw ← bc.float64s
+  let (sfUsed, sfCounted) :=
+    if bc.isFromSafeTensors && !sfCounted0.contains wName then
+      (sfUsed0 + 1, sfCounted0.push wName)
+    else (sfUsed0, sfCounted0)
+  let wF64 : Array Float := Id.run do
+    let mut arr : Array Float := Array.replicate (plan.cout * plan.cin) 0.0
+    for c in [:plan.cin] do
+      for o in [:plan.cout] do
+        arr := arr.set! (o * plan.cin + c) bRaw[c * plan.cout + o]!
+    return arr
+  let wVid := nextId0
+  let wTy : TensorType := { shape := #[plan.cout, plan.cin, 1, 1], dtype := .f32 }
+  let (outVid, coreSteps, nextId') := buildStaticMatMulCoreWave6Steps plan xVid wVid (nextId0 + 1)
+  let steps : Array Wave6NodeStep :=
+    #[{ suffix := "w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)] }] ++ coreSteps
+  pure (outVid, steps, nextId', sfUsed, sfCounted)
+
+/-- Lower Wave 6 `DequantizeLinear` via `planDequantizeLinearWave6` + `expandZeroPointsWave6`
+    + `dequantizeLinearStepsWave6` (host-side `materializeExactScales` is outside semantic proof scope). -/
+private def buildDequantizeLinearWave6Steps
+    (attrs : Array OnnxAttribute) (inps : Array String) (consts : Array (String × RawConst))
+    (nextId0 : ValueId) : Except String (ValueId × Array Wave6NodeStep × ValueId) := do
+  if inps.size < 2 then
+    throw "DequantizeLinear requires at least 2 inputs (x, x_scale[, x_zero_point])"
+  let some xCs := lookupAssoc consts inps[0]!
+    | throw s!"DequantizeLinear x '{inps[0]!}' must be a constant quantized initializer"
+  let some sCs := lookupAssoc consts inps[1]!
+    | throw s!"DequantizeLinear x_scale '{inps[1]!}' must be a constant initializer"
+  let xTensor ← match xCs.payload with
+    | .onnx t => pure t
+    | _ => throw s!"DequantizeLinear x '{inps[0]!}' must be an ONNX INT8/UINT8 initializer"
+  let scales ← sCs.float64s
+  let hasZp := inps.size >= 3 && !inps[2]!.isEmpty
+  let zpTensor? : Option (OnnxTensor × Array Nat) ←
+    if hasZp then
+      let some zCs := lookupAssoc consts inps[2]!
+        | throw s!"DequantizeLinear x_zero_point '{inps[2]!}' must be a constant initializer"
+      match zCs.payload with
+      | .onnx zt => pure (some (zt, zCs.dims))
+      | _ => throw "DequantizeLinear zero_point must be an ONNX byte initializer"
+    else pure none
+  let zpInfo? := zpTensor?.map fun (zt, dims) => (zt.dataType, dims, dims.foldl (· * ·) 1)
+  let plan ← planDequantizeLinearWave6 attrs xCs.dims xTensor.dataType sCs.dims scales.size zpInfo?
+  let codesBytes ← xTensor.toByteCodes
+  let zps? ← match zpTensor? with
+    | none => pure none
+    | some (zt, _) =>
+      let zb ← zt.toByteCodes
+      expandZeroPointsWave6 plan.fmt zb.data plan.cout
+  let qSpec0 : QuantWeightSpec := {
+    format := plan.fmt, codes := codesBytes, scales := scales, zeroPoints := zps?, palette := #[]
+  }
+  let qSpec := match qSpec0.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => qSpec0
+  let steps := dequantizeLinearStepsWave6 plan qSpec nextId0
+  pure (nextId0 + 1, steps, nextId0 + 2)
+
+/-- Zero-expand a constant float weight `[Cout, Cin/G, kH0, kW0]` by dilations `(dh, dw)` into
+    `[Cout, Cin/G, effKH, effKW]` for verified dilated `Conv`. -/
+private def expandDilatedConvWeightWave6 (plan : ConvPlan) (wRaw : Array Float) :
+    Except String (Array Float) := do
+  let expected := plan.cout * plan.cinPerG * plan.kh0 * plan.kw0
+  if wRaw.size != expected then
+    throw s!"dilated Conv weight element count {wRaw.size} != {expected}"
+  return Id.run do
+    let mut arr := Array.replicate (plan.cout * plan.cinPerG * plan.effKH * plan.effKW) 0.0
+    for oc in [:plan.cout] do
+      for ic in [:plan.cinPerG] do
+        for ky in [:plan.kh0] do
+          for kx in [:plan.kw0] do
+            let srcIdx := ((oc * plan.cinPerG + ic) * plan.kh0 + ky) * plan.kw0 + kx
+            let dstIdx := ((oc * plan.cinPerG + ic) * plan.effKH + ky * plan.dh) * plan.effKW + kx * plan.dw
+            arr := arr.set! dstIdx wRaw[srcIdx]!
+    return arr
+
+/-- Build the `Wave6NodeStep`s for Wave 6 `Conv` (1D/2D, standard or dilated, optional bias).
+    Standard 2D core step (`buildConv2dCoreWave6Steps`) is proved; 1D reshape wrapper and dilated
+    weight expansion are outside semantic proof scope. -/
+private def buildConvEmitWave6Steps
+    (plan : ConvPlan) (xVid0 : ValueId) (xDType : DType)
+    (wVid0? : Option (ValueId × DType)) (wExp? : Option (Array Float))
+    (bVid? : Option ValueId) (nextId0 : ValueId) :
+    Except String (ValueId × Array Wave6NodeStep × ValueId) := do
+  let mut steps : Array Wave6NodeStep := #[]
+  let mut nextId := nextId0
+  let (xVid, wVid) ←
+    if plan.dh > 1 || plan.dw > 1 then
+      let some wExp := wExp? | throw "internal error: missing expanded dilated Conv weight"
+      let wExpVid := nextId; nextId := nextId + 1
+      let wExpTy : TensorType := { shape := #[plan.cout, plan.cinPerG, plan.effKH, plan.effKW], dtype := .f32 }
+      steps := steps.push { suffix := "wdil", op := .core (.const (.f32 wExp)), inputs := #[], outputs := #[(wExpVid, wExpTy)] }
+      let xUse ←
+        if plan.isConv1d then
+          let x4Vid := nextId; nextId := nextId + 1
+          let x4Ty : TensorType := { shape := #[1, plan.cin, 1, plan.w], dtype := xDType }
+          steps := steps.push { suffix := "in4d", op := .core (.reshape x4Ty.shape), inputs := #[xVid0], outputs := #[(x4Vid, x4Ty)] }
+          pure x4Vid
+        else pure xVid0
+      pure (xUse, wExpVid)
+    else
+      let some (wVid0, wDt) := wVid0? | throw "internal error: missing Conv weight SSA value"
+      if plan.isConv1d then
+        let x4Vid := nextId; let w4Vid := nextId + 1; nextId := nextId + 2
+        let x4Ty : TensorType := { shape := #[1, plan.cin, 1, plan.w], dtype := xDType }
+        let w4Ty : TensorType := { shape := #[plan.cout, plan.cinPerG, 1, plan.effKW], dtype := wDt }
+        steps := steps
+          |>.push { suffix := "in4d", op := .core (.reshape x4Ty.shape), inputs := #[xVid0], outputs := #[(x4Vid, x4Ty)] }
+          |>.push { suffix := "w4d", op := .core (.reshape w4Ty.shape), inputs := #[wVid0], outputs := #[(w4Vid, w4Ty)] }
+        pure (x4Vid, w4Vid)
+      else pure (xVid0, wVid0)
+  let (convOutVid, coreSteps, nextId1) := buildConv2dCoreWave6Steps plan xVid wVid bVid? nextId
+  steps := steps ++ coreSteps
+  nextId := nextId1
+  if plan.isConv1d then
+    let out3Vid := nextId; nextId := nextId + 1
+    let out3Ty : TensorType := { shape := plan.outShape, dtype := .fp16 }
+    steps := steps.push { suffix := "", op := .core (.reshape out3Ty.shape), inputs := #[convOutVid], outputs := #[(out3Vid, out3Ty)] }
+    pure (out3Vid, steps, nextId)
+  else
+    pure (convOutVid, steps, nextId)
+
+/-- Materialize a constant-folded graph output into a verified runtime SSA value anchored to `ssaInputs[0]`. -/
+private def materializeFoldedConstOutputIR
+    (graphOutputName : String) (oi : Nat) (cs : RawConst)
+    (in0Vid : ValueId) (in0Ty : TensorType)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId)
+    (sfUsed0 : Nat) (sfCounted0 : Array String) :
+    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId × Nat × Array String) := do
+  let oCtx := s!"graph output[{oi}] '{graphOutputName}'"
+  let _ ← logicalToShape4D cs.dims oCtx
+  let vals := canonZeroFloats (← cs.numericFloat64s)
+  validateFiniteFp16ArrayLower vals oCtx
+  let (sfUsed, sfCounted) :=
+    if cs.isFromSafeTensors && !sfCounted0.contains graphOutputName then
+      (sfUsed0 + 1, sfCounted0.push graphOutputName)
+    else (sfUsed0, sfCounted0)
+  let mut nodes := nodes0
+  let mut tyOf := tyOf0
+  let mut nextId := nextId0
+  let outTy : TensorType := { shape := cs.dims, dtype := .fp16 }
+  let unifBit? : Option UInt16 :=
+    if vals.isEmpty then none
+    else
+      let b0 := floatToF16CanonicalZero vals[0]!
+      if vals.all (fun v => floatToF16CanonicalZero v == b0) then some b0 else none
+  match unifBit? with
+  | some ub =>
+    if cs.dims == in0Ty.shape then
+      let vOut := nextId; nextId := nextId + 1
+      nodes := nodes.push {
+        name := s!"{graphOutputName}_const_out"
+        op := .core (.elemUnary (.linearAct f16PosZero ub))
+        inputs := #[in0Vid]
+        outputs := #[(vOut, outTy)]
+      }
+      tyOf := tyOf.push (vOut, outTy)
+      return (vOut, nodes, tyOf, nextId, sfUsed, sfCounted)
+  | none => pure ()
+  let (base1Vid, base1Shape) ←
+    if in0Ty.numElems == 1 then
+      pure (in0Vid, in0Ty.shape)
+    else if in0Ty.shape.size == 4 then
+      let rv := nextId; nextId := nextId + 1
+      let rSh := #[1, 1, 1, 1]
+      let rTy : TensorType := { shape := rSh, dtype := .fp16 }
+      nodes := nodes.push {
+        name := s!"{graphOutputName}_anchor"
+        op := .core (.reduce .max #[1, 2, 3] true 0)
+        inputs := #[in0Vid]
+        outputs := #[(rv, rTy)]
+      }
+      tyOf := tyOf.push (rv, rTy)
+      pure (rv, rSh)
+    else if in0Ty.shape.size == 2 then
+      let rv := nextId; nextId := nextId + 1
+      let rSh := #[1, 1]
+      let rTy : TensorType := { shape := rSh, dtype := .fp16 }
+      nodes := nodes.push {
+        name := s!"{graphOutputName}_anchor"
+        op := .core (.reduce .max #[1] true 0)
+        inputs := #[in0Vid]
+        outputs := #[(rv, rTy)]
+      }
+      tyOf := tyOf.push (rv, rTy)
+      pure (rv, rSh)
+    else if in0Ty.shape.size == 3 then
+      let h := in0Ty.shape[0]!
+      let m := in0Ty.shape[1]!
+      let k := in0Ty.shape[2]!
+      let r4v := nextId; let rv := nextId + 1; nextId := nextId + 2
+      let r4Sh := #[1, h * m, 1, k]
+      let r4Ty : TensorType := { shape := r4Sh, dtype := .fp16 }
+      let rSh := #[1, 1, 1, 1]
+      let rTy : TensorType := { shape := rSh, dtype := .fp16 }
+      nodes := nodes
+        |>.push {
+          name := s!"{graphOutputName}_anchor_4d"
+          op := .core (.reshape r4Sh)
+          inputs := #[in0Vid]
+          outputs := #[(r4v, r4Ty)]
+        }
+        |>.push {
+          name := s!"{graphOutputName}_anchor"
+          op := .core (.reduce .max #[1, 2, 3] true 0)
+          inputs := #[r4v]
+          outputs := #[(rv, rTy)]
+        }
+      tyOf := tyOf.push (r4v, r4Ty) |>.push (rv, rTy)
+      pure (rv, rSh)
+    else
+      throw s!"{oCtx}: unsupported anchor input rank {in0Ty.shape.size} ({in0Ty.shape.toList})"
+  let z0Vid := nextId; nextId := nextId + 1
+  let z0Ty : TensorType := { shape := base1Shape, dtype := .fp16 }
+  nodes := nodes.push {
+    name := s!"{graphOutputName}_zero"
+    op := .core (.elemUnary (.linearAct f16PosZero f16PosZero))
+    inputs := #[base1Vid]
+    outputs := #[(z0Vid, z0Ty)]
+  }
+  tyOf := tyOf.push (z0Vid, z0Ty)
+  let zero1Vid ←
+    if base1Shape.size == cs.dims.size then
+      pure z0Vid
+    else
+      let lv := nextId; nextId := nextId + 1
+      let lTy : TensorType := { shape := Array.replicate cs.dims.size 1, dtype := .fp16 }
+      nodes := nodes.push {
+        name := s!"{graphOutputName}_zero_rs"
+        op := .core (.reshape lTy.shape)
+        inputs := #[z0Vid]
+        outputs := #[(lv, lTy)]
+      }
+      tyOf := tyOf.push (lv, lTy)
+      pure lv
+  let cVid := nextId; let vOut := nextId + 1; nextId := nextId + 2
+  let cTy : TensorType := { shape := cs.dims, dtype := .f32 }
+  nodes := nodes
+    |>.push { name := s!"{graphOutputName}_c", op := .core (.const (.f32 vals)), inputs := #[], outputs := #[(cVid, cTy)] }
+    |>.push { name := s!"{graphOutputName}_out", op := .core (.elemBinary .add), inputs := #[zero1Vid, cVid], outputs := #[(vOut, outTy)] }
+  tyOf := tyOf.push (cVid, cTy) |>.push (vOut, outTy)
+  pure (vOut, nodes, tyOf, nextId, sfUsed, sfCounted)
+
+/-- Decode a sealed `VerifiedOnnxModel` + optional `SafeTensorsFile` mechanically into a typed
     `SSAGraph HighOp` (zero lookahead fusion or composite op decomposition!). -/
-def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
+def decodeOnnxToHighGraph (model : VerifiedOnnxModel) (opts : LowerOptions := {}) :
     Except String (SSAGraph HighOp × Nat × Nat) := do
-  if !model.hasGraph then
-    throw "onnx model has no graph"
   let g := model.graph
-  if g.outputs.size != 1 then
-    throw s!"graph '{g.name}': expected exactly 1 output, got {g.outputs.size}"
+  if g.outputs.isEmpty then
+    throw s!"graph '{g.name}': expected at least 1 output, got 0"
 
   -- 1. Collect initializers & SafeTensors overrides into a raw constant table.
   let mut consts : Array (String × RawConst) := #[]
@@ -433,6 +1528,8 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
   let opset := model.defaultOpsetVersion
   let legacySoftmax := opset > 0 && opset < 13
   let mut aliases : Array (String × String) := #[]
+  -- Virtual 5D GQA tensors: `(name, base4DVid, base4DShape, shape5D, unsqAxis, repeatFactor)`
+  let mut virt5D : Array (String × ValueId × Array Nat × Array Nat × Nat × Nat) := #[]
   let mut nodes : Array (IRNode HighOp) := #[]
   let mut elidedCount : Nat := 0
 
@@ -472,13 +1569,23 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
     let ty ← getTy tyM vid ctx
     pure (vid, ty)
 
-  for idx in [:g.nodes.size] do
-    let nd := g.nodes[idx]!
+  let mut idx : Nat := 0
+  for nd in g.nodes do
+    let opName := nd.op.opTypeName
     let lbl := nodeNameOrOut nd idx
-    let ctx := s!"node '{lbl}' ({nd.opType})"
+    idx := idx + 1
+    let ctx := s!"node '{lbl}' ({opName})"
 
-    if nd.opType == "Constant" then
-      let cs ← extractConstantNode nd
+    match nd.op with
+    | .constant =>
+      let some (outName, payload) ← match extractVerifiedConstant? opName nd.attributes nd.outputs nd.name with
+          | .ok r => pure r
+          | .error e => throw s!"{ctx}: {e}"
+        | throw s!"{ctx}: internal error: verified Constant returned none"
+      let cs : RawConst := match payload with
+        | .onnxTensor t dims => { name := outName, dims := dims, payload := .onnx t }
+        | .inlineF64 dims vals => { name := outName, dims := dims, payload := .inlineF64 vals }
+        | .inlineI64 dims vals => { name := outName, dims := dims, payload := .inlineI64 vals }
       match lookupAssoc consts cs.name with
       | some existing =>
         if existing.isFromSafeTensors then
@@ -489,347 +1596,65 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
       | none =>
         consts := setAssoc consts cs.name cs
       elidedCount := elidedCount + 1
-    else if nd.opType == "Identity" then
-      if nd.inputs.size < 1 || nd.outputs.size < 1 then
-        throw s!"{ctx}: expected 1 input and 1 output"
-      aliases := setAssoc aliases nd.outputs[0]! (resolveAliasStr aliases nd.inputs[0]!)
-      elidedCount := elidedCount + 1
-    else if nd.opType == "Dropout" then
-      if nd.inputs.size < 1 || nd.outputs.size < 1 then
-        throw s!"{ctx}: expected at least 1 input and 1 output"
-      aliases := setAssoc aliases nd.outputs[0]! (resolveAliasStr aliases nd.inputs[0]!)
-      elidedCount := elidedCount + 1
-    else
-      if nd.outputs.isEmpty || nd.outputs[0]!.isEmpty then
-        throw s!"{ctx}: missing output tensor name"
-      let inps := nd.inputs.map fun s => if s.isEmpty then "" else resolveAliasStr aliases s
-      let out0 := nd.outputs[0]!
-
-      match nd.opType with
-      | "DequantizeLinear" =>
-        -- ONNX DequantizeLinear(x, x_scale, x_zero_point?) -> const(.quant spec) + CoreOp.dequantize
-        if inps.size < 2 then
-          throw s!"{ctx}: DequantizeLinear requires at least 2 inputs (x, x_scale[, x_zero_point])"
-        let blockSize := nd.attrInt "block_size" 0
-        if blockSize != 0 then
-          throw s!"{ctx}: DequantizeLinear block_size={blockSize} is not supported (only block_size=0)"
-        let some xCs := lookupAssoc consts inps[0]!
-          | throw s!"{ctx}: DequantizeLinear x '{inps[0]!}' must be a constant quantized initializer"
-        let some sCs := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: DequantizeLinear x_scale '{inps[1]!}' must be a constant initializer"
-        if xCs.dims.isEmpty then
-          throw s!"{ctx}: DequantizeLinear x must have rank >= 1"
-        let (fmt, xDataType, codesBytes) ← match xCs.payload with
-          | .onnx t =>
-            let fmt ←
-              if t.dataType == onnxInt8 then pure QuantFormat.int8
-              else if t.dataType == onnxUint8 then pure QuantFormat.uint8
-              else throw s!"{ctx}: DequantizeLinear x '{inps[0]!}' unsupported dataType {t.dataType} (expected INT8 or UINT8)"
-            let bs ← t.toByteCodes
-            pure (fmt, t.dataType, bs)
-          | _ => throw s!"{ctx}: DequantizeLinear x '{inps[0]!}' must be an ONNX INT8/UINT8 initializer"
-        let scales ← sCs.float64s
-        let cout := xCs.dims[0]!
-        let isScalarScale := sCs.dims.isEmpty || sCs.dims == #[1]
-        if isScalarScale then
-          if scales.size != 1 then
-            throw s!"{ctx}: DequantizeLinear scalar x_scale length {scales.size} != 1"
-        else
-          if sCs.dims.size != 1 then
-            throw s!"{ctx}: DequantizeLinear x_scale shape {sCs.dims.toList} must be scalar []/[1] or 1D [{cout}]"
-          let axisAttr := nd.attrInt "axis" 1
-          let axisNorm := if axisAttr < 0 then axisAttr + (xCs.dims.size : Int) else axisAttr
-          if axisNorm < 0 || axisNorm >= (xCs.dims.size : Int) then
-            throw s!"{ctx}: DequantizeLinear axis={axisAttr} out of range for rank {xCs.dims.size}"
-          if axisNorm != 0 then
-            throw s!"{ctx}: DequantizeLinear per-channel axis={axisAttr} (normalized {axisNorm}) is not supported (only axis=0 per-output-channel is supported)"
-          if sCs.dims[0]! != cout || scales.size != cout then
-            throw s!"{ctx}: DequantizeLinear x_scale shape {sCs.dims.toList} (len={scales.size}) != expected [{cout}] along axis=0"
-        let zps? ←
-          if inps.size >= 3 && !inps[2]!.isEmpty then
-            let some zCs := lookupAssoc consts inps[2]!
-              | throw s!"{ctx}: DequantizeLinear x_zero_point '{inps[2]!}' must be a constant initializer"
-            match zCs.payload with
-            | .onnx zt =>
-              if zt.dataType != xDataType then
-                throw s!"{ctx}: DequantizeLinear x_zero_point dataType {zt.dataType} != x dataType {xDataType}"
-              if zCs.dims != sCs.dims then
-                throw s!"{ctx}: DequantizeLinear x_zero_point shape {zCs.dims.toList} != x_scale shape {sCs.dims.toList}"
-              let zb ← zt.toByteCodes
-              if zb.size > 1 then
-                let axisAttr := nd.attrInt "axis" 1
-                let axisNorm := if axisAttr < 0 then axisAttr + (xCs.dims.size : Int) else axisAttr
-                if axisNorm != 0 then
-                  throw s!"{ctx}: DequantizeLinear per-channel axis={axisAttr} (normalized {axisNorm}) is not supported (only axis=0 per-output-channel is supported)"
-              let expanded : Array UInt8 ←
-                if zb.size == 1 then pure (Array.replicate cout zb.data[0]!)
-                else if zb.size == cout then pure zb.data
-                else throw s!"{ctx}: DequantizeLinear zero_point length {zb.size} != 1 or Cout={cout}"
-              if fmt == .int8 && expanded.all (· == 0) then pure none
-              else pure (some expanded)
-            | _ => throw s!"{ctx}: DequantizeLinear zero_point must be an ONNX byte initializer"
-          else pure none
-        let qSpec : QuantWeightSpec := {
-          format := fmt
-          codes := codesBytes
-          scales := scales
-          zeroPoints := zps?
-          palette := #[]
-        }
-        let qVid := nextId
-        let dqVid := nextId + 1
-        nextId := nextId + 2
-        let qTy : TensorType := { shape := xCs.dims, dtype := DType.ofQuantFormat fmt }
-        let dqTy : TensorType := { shape := xCs.dims, dtype := .fp16 }
-        nodes := nodes.push {
-          name := s!"{lbl}_qconst"
-          op := .core (.const (.quant qSpec))
-          inputs := #[]
-          outputs := #[(qVid, qTy)]
-        }
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.dequantize fmt)
-          inputs := #[qVid]
-          outputs := #[(dqVid, dqTy)]
-        }
-        tyOf := tyOf.push (qVid, qTy) |>.push (dqVid, dqTy)
-        valOf := setAssoc valOf out0 dqVid
-
-      | "Conv" =>
-        if inps.size < 2 then throw s!"{ctx}: expected at least 2 inputs (X, W)"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy.shape.size != 4 then
-          throw s!"{ctx}: Conv requires 4D [1,C,H,W] input, got rank {xTy.shape.size} ({xTy.shape.toList})"
-        let cin := xTy.shape[1]!; let h := xTy.shape[2]!; let w := xTy.shape[3]!
-
-        -- Weight may already be an SSA value (e.g. from DequantizeLinear) or a raw constant
-        let (wVid, wTy) ← match lookupAssoc valOf inps[1]! with
-          | some existingW =>
-            let wt ← getTy tyOf existingW ctx
-            pure (existingW, wt)
+    | .passthrough pKind =>
+      match pKind with
+      | .identity =>
+        if nd.inputs.size != 1 || nd.inputs[0]!.isEmpty || nd.outputs.size != 1 || nd.outputs[0]!.isEmpty then
+          throw s!"{ctx}: Identity requires 1 non-empty input and 1 non-empty output"
+        let src := resolveAliasStr aliases nd.inputs[0]!
+        let isKnown := (lookupAssoc valOf src).isSome || (lookupAssoc consts src).isSome ||
+          (virt5D.find? fun e => e.1 == src).isSome
+        if !isKnown then
+          throw s!"{ctx}: Identity unknown input '{nd.inputs[0]!}'"
+        aliases := setAssoc aliases nd.outputs[0]! src
+        elidedCount := elidedCount + 1
+      | .dropout =>
+        if nd.inputs.size < 1 || nd.inputs[0]!.isEmpty || nd.outputs.size < 1 || nd.outputs[0]!.isEmpty then
+          throw s!"{ctx}: Dropout requires at least 1 non-empty input and 1 non-empty output"
+        if nd.inputs.size > 3 && !(nd.inputs.extract 3 nd.inputs.size).all String.isEmpty then
+          throw s!"{ctx}: Dropout expects at most 3 inputs (data[, ratio[, training_mode]]), got {nd.inputs.size}"
+        if nd.outputs.size > 2 && !(nd.outputs.extract 2 nd.outputs.size).all String.isEmpty then
+          throw s!"{ctx}: Dropout expects at most 2 outputs (output[, mask]), got {nd.outputs.size}"
+        let src := resolveAliasStr aliases nd.inputs[0]!
+        let isKnown := (lookupAssoc valOf src).isSome || (lookupAssoc consts src).isSome ||
+          (virt5D.find? fun e => e.1 == src).isSome
+        if !isKnown then
+          throw s!"{ctx}: Dropout unknown input '{nd.inputs[0]!}'"
+        if nd.inputs.size >= 3 && !nd.inputs[2]!.isEmpty then
+          let tmName := resolveAliasStr aliases nd.inputs[2]!
+          match lookupAssoc consts tmName with
+          | some tmCs =>
+            let tmBs ← tmCs.toBoolMask
+            if tmBs.size != 1 then
+              throw s!"{ctx}: Dropout training_mode '{nd.inputs[2]!}' must be a scalar bool, got {tmBs.size} elements"
+            let _ ← (checkVerifiedPassthroughMode opName (some tmBs[0]!)).mapError fun e => s!"{ctx}: {e}"
           | none =>
-            let (wv, vm, tm, nds, nid, sfc, sfs) ←
-              materializeFloatConst inps[1]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
-            valOf := vm; tyOf := tm; nodes := nds; nextId := nid; sfUsed := sfc; sfCounted := sfs
-            let wt ← getTy tyOf wv ctx
-            pure (wv, wt)
-
-        if wTy.shape.size != 4 then
-          throw s!"{ctx}: weight must be 4D [Cout,Cin/G,kH,kW], got shape {wTy.shape.toList}"
-        let cout := wTy.shape[0]!; let cinPerG := wTy.shape[1]!
-        let kh := wTy.shape[2]!; let kw := wTy.shape[3]!
-        let groupInt := nd.attrInt "group" 1
-        if groupInt <= 0 then throw s!"{ctx}: invalid group={groupInt}"
-        let group := groupInt.toNat
-        if cin % group != 0 || cout % group != 0 || cin / group != cinPerG then
-          throw s!"{ctx}: incompatible Conv channels cin={cin} cout={cout} group={group} weight_cin_per_g={cinPerG}"
-        if let some dils := nd.attrInts? "dilations" then
-          if dils.size != 2 || dils[0]! != 1 || dils[1]! != 1 then
-            throw s!"{ctx}: unsupported dilations {dils.toList} (only [1,1] is supported)"
-        let (sh, sw) ← match nd.attrInts? "strides" with
-          | some st =>
-            if st.size != 2 || st[0]! <= 0 || st[1]! <= 0 then
-              throw s!"{ctx}: strides must be 2 positive ints, got {st.toList}"
-            pure (st[0]!.toNat, st[1]!.toNat)
-          | none => pure (1, 1)
-        let autoPad := (← nd.attrStringChecked "auto_pad" "NOTSET").toUpper
-        let rawPads ← match nd.attrInts? "pads" with
-          | some ps =>
-            if ps.size != 4 then throw s!"{ctx}: pads must have length 4, got {ps.toList}"
-            pure ps
-          | none => pure #[0, 0, 0, 0]
-        let (pads, ho, wo) ← computeConcreteConvPads h w kh kw sh sw autoPad rawPads ctx
-
-        let mut convInps : Array ValueId := #[xVid, wVid]
-        let mut hasBias := false
-        if inps.size >= 3 && !inps[2]!.isEmpty then
-          let (bVid, vm, tm, nds, nid, sfc, sfs) ←
-            materializeFloatConst inps[2]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
-          valOf := vm; tyOf := tm; nodes := nds; nextId := nid; sfUsed := sfc; sfCounted := sfs
-          let bTy ← getTy tyOf bVid ctx
-          if bTy.shape.size != 1 || bTy.shape[0]! != cout then
-            throw s!"{ctx}: bias '{inps[2]!}' must have shape [{cout}], got {bTy.shape.toList}"
-          convInps := convInps.push bVid
-          hasBias := true
-
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := #[1, cout, ho, wo], dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.conv kh kw sh sw pads group hasBias .none)
-          inputs := convInps
-          outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "BatchNormalization" =>
-        if inps.size < 5 then throw s!"{ctx}: expected 5 inputs (X, scale, B, mean, var)"
-        if nd.attrInt "training_mode" 0 != 0 then
-          throw s!"{ctx}: BatchNormalization training_mode != 0 is not supported (inference mode only)"
+            throw s!"{ctx}: Dropout non-constant training_mode '{nd.inputs[2]!}' is not supported (inference mode only)"
+        if nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty then
+          let maskName := nd.outputs[1]!
+          let consumedByNode := g.nodes.any fun dnd => dnd.inputs.contains maskName
+          let consumedByOut := g.outputs.any fun o => o.name == maskName
+          if consumedByNode || consumedByOut then
+            throw s!"{ctx}: Dropout mask output '{maskName}' is consumed, which is not supported (inference mode only)"
+        aliases := setAssoc aliases nd.outputs[0]! src
+        elidedCount := elidedCount + 1
+    | .wave1Unary _ | .swish =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let some cop ← (lowerVerifiedUnaryOpWithAttrs? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified unary op returned none"
+        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let mut bnInps : Array ValueId := #[xVid]
-        for slot in [1:5] do
-          let (cv, vm, tm, nds, nid, sfc, sfs) ←
-            materializeFloatConst inps[slot]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
-          valOf := vm; tyOf := tm; nodes := nds; nextId := nid; sfUsed := sfc; sfCounted := sfs
-          bnInps := bnInps.push cv
-        let eps := nd.attrFloat "epsilon" 1e-5
         let outVid := nextId; nextId := nextId + 1
         nodes := nodes.push {
-          name := lbl
-          op := .batchNorm eps
-          inputs := bnInps
-          outputs := #[(outVid, xTy)]
+          name := lbl, op := .core cop, inputs := #[xVid], outputs := #[(outVid, xTy)]
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-
-      | "Gemm" =>
-        if inps.size < 2 then throw s!"{ctx}: expected at least 2 inputs"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy.shape.size != 2 && xTy.shape.size != 4 then
-          throw s!"{ctx}: Gemm requires 2D [1,Cin] or 4D [1,Cin,1,1] input, got rank {xTy.shape.size} ({xTy.shape.toList})"
-        let xSh4 ← logicalToShape4D xTy.shape ctx
-        let cin := xSh4.c
-        if xSh4.h != 1 || xSh4.w != 1 then
-          throw s!"{ctx}: Gemm requires 2D input [1, Cin] (normalized [1, Cin, 1, 1]), got [1, {cin}, {xSh4.h}, {xSh4.w}]"
-        let some bc := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: weight input '{inps[1]!}' must be a constant initializer"
-        if bc.dims.size != 2 then
-          throw s!"{ctx}: weight '{inps[1]!}' must be 2D, got shape {bc.dims.toList}"
-        let bRaw ← bc.float64s
-        if bc.isFromSafeTensors && !sfCounted.contains inps[1]! then
-          sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
-        let transA := nd.attrInt "transA" 0
-        let transB := nd.attrInt "transB" 0
-        let alpha := nd.attrFloat "alpha" 1.0
-        let beta := nd.attrFloat "beta" 1.0
-        if transA != 0 then throw s!"{ctx}: transA={transA} is not supported (expected 0)"
-        let (cout, wF64) ←
-          if transB != 0 then
-            let co := bc.dims[0]!
-            if bc.dims[1]! != cin then
-              throw s!"{ctx}: weight shape [{bc.dims[0]!},{bc.dims[1]!}] (transB=1) incompatible with Cin={cin}"
-            pure (co, bRaw.map fun v => alpha * v)
-          else
-            if bc.dims[0]! != cin then
-              throw s!"{ctx}: weight shape [{bc.dims[0]!},{bc.dims[1]!}] (transB=0) incompatible with Cin={cin}"
-            let co := bc.dims[1]!
-            let mut wArr : Array Float := Array.replicate (co * cin) 0.0
-            for c in [:cin] do
-              for o in [:co] do
-                wArr := wArr.set! (o * cin + c) (alpha * bRaw[c * co + o]!)
-            pure (co, wArr)
-        let wVid := nextId; nextId := nextId + 1
-        let wTy : TensorType := { shape := #[cout, cin, 1, 1], dtype := .f32 }
-        nodes := nodes.push {
-          name := s!"{lbl}_w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)]
-        }
-        tyOf := tyOf.push (wVid, wTy)
-        let mut convInps : Array ValueId := #[xVid, wVid]
-        let mut hasBias := false
-        if inps.size >= 3 && !inps[2]!.isEmpty then
-          let some cc := lookupAssoc consts inps[2]!
-            | throw s!"{ctx}: bias input '{inps[2]!}' must be a constant initializer"
-          let cRaw ← cc.float64s
-          if cc.isFromSafeTensors && !sfCounted.contains inps[2]! then
-            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
-          let bF64 ←
-            if cRaw.size == 1 then pure (Array.replicate cout (beta * cRaw[0]!))
-            else if cRaw.size == cout then pure (cRaw.map fun v => beta * v)
-            else throw s!"{ctx}: bias length {cRaw.size} incompatible with Cout={cout}"
-          let bVid := nextId; nextId := nextId + 1
-          let bTy : TensorType := { shape := #[cout], dtype := .f32 }
-          nodes := nodes.push {
-            name := s!"{lbl}_b", op := .core (.const (.f32 bF64)), inputs := #[], outputs := #[(bVid, bTy)]
-          }
-          tyOf := tyOf.push (bVid, bTy)
-          convInps := convInps.push bVid
-          hasBias := true
-        let outVid := nextId; nextId := nextId + 1
-        let outShape := if xTy.shape.size == 2 then #[1, cout] else #[1, cout, 1, 1]
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.conv 1 1 1 1 #[0, 0, 0, 0] 1 hasBias .none)
-          inputs := convInps
-          outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "MatMul" =>
+    | .wave1Binary _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let some bop := lowerVerifiedBinaryOp? opName
+          | throw s!"{ctx}: internal error: verified binary op returned none"
         if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
-        match lookupAssoc consts inps[1]! with
-        | some bc =>
-          -- Static-weight MatMul(A, const B) -> 1x1 conv with transposed weight constant [Cout, Cin, 1, 1]
-          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-          if xTy.shape.size != 2 && xTy.shape.size != 4 then
-            throw s!"{ctx}: static-weight MatMul requires 2D [1,C] or 4D [1,C,H,W] input, got rank {xTy.shape.size} ({xTy.shape.toList})"
-          let cin := xTy.shape[1]!
-          if bc.dims.size != 2 then
-            throw s!"{ctx}: static MatMul weight '{inps[1]!}' must be 2D, got shape {bc.dims.toList}"
-          if bc.dims[0]! != cin then
-            throw s!"{ctx}: weight shape [{bc.dims[0]!},{bc.dims[1]!}] incompatible with Cin={cin}"
-          let cout := bc.dims[1]!
-          let bRaw ← bc.float64s
-          if bc.isFromSafeTensors && !sfCounted.contains inps[1]! then
-            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
-          let mut wF64 : Array Float := Array.replicate (cout * cin) 0.0
-          for c in [:cin] do
-            for o in [:cout] do
-              wF64 := wF64.set! (o * cin + c) bRaw[c * cout + o]!
-          let wVid := nextId; nextId := nextId + 1
-          let wTy : TensorType := { shape := #[cout, cin, 1, 1], dtype := .f32 }
-          nodes := nodes.push {
-            name := s!"{lbl}_w", op := .core (.const (.f32 wF64)), inputs := #[], outputs := #[(wVid, wTy)]
-          }
-          tyOf := tyOf.push (wVid, wTy)
-          let outVid := nextId; nextId := nextId + 1
-          let outShape := if xTy.shape.size == 2 then #[1, cout] else #[1, cout, xTy.shape[2]!, xTy.shape[3]!]
-          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-          nodes := nodes.push {
-            name := lbl
-            op := .core (.conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none)
-            inputs := #[xVid, wVid]
-            outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
-          valOf := setAssoc valOf out0 outVid
-        | none =>
-          -- Dynamic MatMul(A, B) -> CoreOp.matmul (transpose & scale fusions happen in CoreFuse!)
-          if (lookupAssoc consts inps[0]!).isSome then
-            throw s!"{ctx}: constant LHS with dynamic RHS in MatMul is not supported"
-          let (aVid, aTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-          let (bVid, bTy) ← lookupRuntime valOf tyOf inps[1]! ctx
-          let outShape : Array Nat :=
-            if aTy.shape.size == 3 && bTy.shape.size == 3 then
-              #[aTy.shape[0]!, aTy.shape[1]!, bTy.shape[2]!]
-            else if aTy.shape.size == 4 && bTy.shape.size == 4 &&
-                    (aTy.shape[2]! > 1 || bTy.shape[2]! > 1) then
-              #[1, aTy.shape[1]!, aTy.shape[2]!, bTy.shape[3]!]
-            else if aTy.shape.size == 4 && bTy.shape.size == 4 then
-              #[1, aTy.shape[1]!, 1, bTy.shape[3]!]
-            else
-              aTy.shape
-          let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-          nodes := nodes.push {
-            name := lbl
-            op := .core (.matmul false false f16PosOne)
-            inputs := #[aVid, bVid]
-            outputs := #[(outVid, outTy)]
-          }
-          tyOf := tyOf.push (outVid, outTy)
-          valOf := setAssoc valOf out0 outVid
-
-      | "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" =>
-        if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
-        let bop : ElemBinaryOp := match nd.opType with
-          | "Add" => .add | "Sub" => .sub | "Mul" => .mul
-          | "Div" => .div | "Max" => .max | _ => .min
         let resolveOperand := fun (nm : String) (valM : Array (String × ValueId))
             (tyM : Array (ValueId × TensorType)) (nds : Array (IRNode HighOp)) (nid : ValueId)
             (sfc : Nat) (sfs : Array String) => do
@@ -848,7 +1673,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         let (bVid, bTy, vm2, tm2, nds2, nid2, sfc2, sfs2) ←
           resolveOperand inps[1]! valOf tyOf nodes nextId sfUsed sfCounted
         valOf := vm2; tyOf := tm2; nodes := nds2; nextId := nid2; sfUsed := sfc2; sfCounted := sfs2
-        let outShape ← match broadcastOnnxShapes aTy.shape bTy.shape with
+        let outShape ← match broadcastShapes aTy.shape bTy.shape with
           | .ok s => pure s
           | .error e => throw s!"{ctx}: {e}"
         let outVid := nextId; nextId := nextId + 1
@@ -861,559 +1686,1789 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         }
         tyOf := tyOf.push (outVid, outTy)
         valOf := setAssoc valOf out0 outVid
-
-      | "Pow" =>
-        if inps.size != 2 then throw s!"{ctx}: Pow requires 2 inputs (X, exponent)"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some expCs := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: Pow exponent '{inps[1]!}' must be a constant scalar"
-        if !(← expCs.isScalar) then
-          throw s!"{ctx}: Pow exponent '{inps[1]!}' must be scalar, got shape {expCs.dims.toList}"
-        let expVals ← expCs.float64s
-        let powKind ← classifyPowExponent expVals[0]! ctx
+    | .paramUnary pKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let (xVid, xTy, optMin?, optMax?) ← match pKind with
+          | .clip =>
+            if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let lo? ←
+              if h1 : 1 < inps.size then
+                let nm := inps[1]
+                if !nm.isEmpty then
+                  let some cs := lookupAssoc consts nm
+                    | throw s!"{ctx}: input '{nm}' (min) must be a constant scalar"
+                  let vals ← cs.float64s
+                  if vals.size != 1 then throw s!"{ctx}: min must be scalar, got {vals.size} elements"
+                  pure (some vals[0]!)
+                else pure none
+              else pure none
+            let hi? ←
+              if h2 : 2 < inps.size then
+                let nm := inps[2]
+                if !nm.isEmpty then
+                  let some cs := lookupAssoc consts nm
+                    | throw s!"{ctx}: input '{nm}' (max) must be a constant scalar"
+                  let vals ← cs.float64s
+                  if vals.size != 1 then throw s!"{ctx}: max must be scalar, got {vals.size} elements"
+                  pure (some vals[0]!)
+                else pure none
+              else pure none
+            pure (xv, xt, lo?, hi?)
+          | _ =>
+            if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            pure (xv, xt, none, none)
+        let some cop ← (lowerVerifiedParamUnaryCoreOp? opName nd.attributes optMin? optMax?).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified param unary op returned none"
+        let outVid := nextId; nextId := nextId + 1
+        nodes := nodes.push {
+          name := lbl, op := .core cop, inputs := #[xVid], outputs := #[(outVid, xTy)]
+        }
+        tyOf := tyOf.push (outVid, xTy)
+        valOf := setAssoc valOf out0 outVid
+    | .highUnary hKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let (xVid, xTy, optExp?) ← match hKind with
+          | .gelu =>
+            if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            pure (xv, xt, none)
+          | .pow =>
+            if inps.size != 2 then throw s!"{ctx}: Pow requires 2 inputs (X, exponent)"
+            let (xv, xt) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let some expCs := lookupAssoc consts inps[1]!
+              | throw s!"{ctx}: Pow exponent '{inps[1]!}' must be a constant scalar"
+            if !(← expCs.isScalar) then
+              throw s!"{ctx}: Pow exponent '{inps[1]!}' must be scalar, got shape {expCs.dims.toList}"
+            let expVals ← expCs.float64s
+            pure (xv, xt, some expVals[0]!)
+        let some hop ← (lowerVerifiedHighUnaryOp? opName nd.attributes optExp?).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified high unary op returned none"
         let outVid := nextId; nextId := nextId + 1
         nodes := nodes.push {
           name := lbl
-          op := .pow powKind
+          op := hop
           inputs := #[xVid]
           outputs := #[(outVid, xTy)]
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-
-      | "Abs" | "Neg" | "Log" | "Softplus" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let uop : ElemUnaryOp := match nd.opType with
-          | "Abs" => .abs | "Neg" => .neg | "Log" => .log | _ => .softplus
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl
-          op := .core (.elemUnary uop)
-          inputs := #[xVid]
-          outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Gelu" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let approxStr ← nd.attrStringChecked "approximate" ""
-        let approx ← match classifyGeluApprox approxStr with
-          | .ok a => pure a
+    | .compositeUnary _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        let some steps ← (lowerVerifiedCompositeUnaryCoreOp? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified composite unary op returned none"
+        if inps.size != 1 then throw s!"{ctx}: {opName} expects 1 input, got {inps.size}"
+        match lookupAssoc consts inps[0]! with
+        | some cs =>
+          if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1
+            sfCounted := sfCounted.push inps[0]!
+          let vals ← cs.numericFloat64s
+          let some outVals := evalCompositeUnaryConstF64? opName nd.attributes vals
+            | throw s!"{ctx}: internal error: verified composite unary const-fold returned none"
+          consts := setAssoc consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
+          elidedCount := elidedCount + 1
+        | none =>
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let baseId := nextId
+          for k in [:steps.size] do
+            let step := steps[k]!
+            let stepVid := baseId + k
+            let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+            nodes := nodes.push {
+              name := step.nodeName lbl
+              op := .core step.op
+              inputs := stepInps
+              outputs := #[(stepVid, xTy)]
+            }
+            tyOf := tyOf.push (stepVid, xTy)
+          nextId := baseId + steps.size
+          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+    | .compare cmpKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
+        let aConst? := lookupAssoc consts inps[0]!
+        let bConst? := lookupAssoc consts inps[1]!
+        match aConst?, bConst? with
+        | some aCs, some bCs =>
+          if aCs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          if bCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+          let aInt? ← aCs.exactInt64s?
+          let bInt? ← bCs.exactInt64s?
+          let (outShape, outVals) ← match aInt?, bInt? with
+            | some aIs, some bIs =>
+              match evalConstBinary aCs.dims bCs.dims aIs bIs (evalCompareIntConst cmpKind) "Compare" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            | _, _ =>
+              let aFs ← aCs.numericFloat64s
+              let bFs ← bCs.numericFloat64s
+              match evalConstBinary aCs.dims bCs.dims aFs bFs (evalCompareFloatConst cmpKind) "Compare" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+          consts := setAssoc consts out0 { name := out0, dims := outShape, payload := .inlineF64 outVals }
+          elidedCount := elidedCount + 1
+        | _, _ =>
+          let (aVid, aTy) ← match aConst? with
+            | some cs =>
+              let vals := canonZeroFloats (← cs.numericFloat64s)
+              match validateFiniteFp16ArrayLower vals "Compare lhs" with
+              | .ok _ => pure ()
+              | .error e => throw s!"{ctx}: {e}"
+              if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+                sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+              let vid := nextId; nextId := nextId + 1
+              let ty : TensorType := { shape := cs.dims, dtype := .f32 }
+              nodes := nodes.push {
+                name := s!"{lbl}_lhs_c"
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(vid, ty)]
+              }
+              tyOf := tyOf.push (vid, ty)
+              pure (vid, ty)
+            | none =>
+              lookupRuntime valOf tyOf inps[0]! ctx
+          let (bVid, bTy) ← match bConst? with
+            | some cs =>
+              let vals := canonZeroFloats (← cs.numericFloat64s)
+              match validateFiniteFp16ArrayLower vals "Compare rhs" with
+              | .ok _ => pure ()
+              | .error e => throw s!"{ctx}: {e}"
+              if cs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+                sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+              let vid := nextId; nextId := nextId + 1
+              let ty : TensorType := { shape := cs.dims, dtype := .f32 }
+              nodes := nodes.push {
+                name := s!"{lbl}_rhs_c"
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(vid, ty)]
+              }
+              tyOf := tyOf.push (vid, ty)
+              pure (vid, ty)
+            | none =>
+              lookupRuntime valOf tyOf inps[1]! ctx
+          let outShape ← match broadcastShapes aTy.shape bTy.shape with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          match logicalToShape4D outShape "Compare" with
+          | .ok _ => pure ()
           | .error e => throw s!"{ctx}: {e}"
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl
-          op := .gelu approx
-          inputs := #[xVid]
-          outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Relu" | "Sigmoid" | "Tanh" | "Exp" | "Erf" | "Sqrt" | "Sign" | "Silu" | "Swish" | "Reciprocal" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let act : NeActSpec := match nd.opType with
-          | "Relu" => .relu | "Sigmoid" => .lut .sigmoid | "Tanh" => .lut .tanh
-          | "Exp" => .lut .exp | "Erf" => .lut .erf | "Sqrt" => .lut .sqrt
-          | "Sign" => .lut .sign | "Silu" | "Swish" => .lut .silu | _ => .lut .inverse
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut act), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Elu" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let alpha := nd.attrFloat "alpha" 1.0
-        let _ ← validateFiniteFp16ScalarLower alpha ctx
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut (.elu alpha))), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "LeakyRelu" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let alpha := nd.attrFloat "alpha" 0.01
-        let _ ← validateFiniteFp16ScalarLower alpha ctx
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut (.leakyRelu alpha))), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "HardSigmoid" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let alpha := nd.attrFloat "alpha" 0.2
-        let beta := nd.attrFloat "beta" 0.5
-        if alpha.isNaN || alpha.isInf || alpha <= 0.0 then
-          throw s!"{ctx}: HardSigmoid alpha must be finite and > 0 (got {alpha})"
-        let _ ← validateFiniteFp16ScalarLower alpha ctx
-        let _ ← validateFiniteFp16ScalarLower beta ctx
-        let preBits ← validateFiniteFp16ScalarLower (alpha / 0.2) ctx
-        if (preBits &&& 0x7fff) == 0 then
-          throw s!"{ctx}: HardSigmoid alpha ({alpha}) underflows pre-LUT scale to 0"
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut (.hardSigmoid alpha beta))), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Clip" =>
+          let some steps := lowerVerifiedCompareOp? opName
+            | throw s!"{ctx}: internal error: verified compare op returned none"
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          let baseId := nextId
+          for k in [:steps.size] do
+            let step := steps[k]!
+            let stepVid := baseId + k
+            let stepInps := step.inputRefs.map fun r =>
+              if r == 0 then aVid else if r == 1 then bVid else baseId + (r - 2)
+            nodes := nodes.push {
+              name := step.nodeName lbl
+              op := .core step.op
+              inputs := stepInps
+              outputs := #[(stepVid, outTy)]
+            }
+            tyOf := tyOf.push (stepVid, outTy)
+          nextId := baseId + steps.size
+          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+    | .logic logicKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        match logicKind with
+        | .not =>
+          if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
+          match lookupAssoc consts inps[0]! with
+          | some cs =>
+            if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+              sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+            let bs ← cs.toBoolMask
+            let outVals := bs.map fun b => if b then 0.0 else 1.0
+            consts := setAssoc consts out0 { name := out0, dims := cs.dims, payload := .inlineF64 outVals }
+            elidedCount := elidedCount + 1
+          | none =>
+            let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let some (_, steps) := lowerVerifiedLogicOp? opName
+              | throw s!"{ctx}: internal error: verified logic op returned none"
+            let outTy : TensorType := { shape := xTy.shape, dtype := .fp16 }
+            let baseId := nextId
+            for k in [:steps.size] do
+              let step := steps[k]!
+              let stepVid := baseId + k
+              let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+              nodes := nodes.push {
+                name := step.nodeName lbl
+                op := .core step.op
+                inputs := stepInps
+                outputs := #[(stepVid, outTy)]
+              }
+              tyOf := tyOf.push (stepVid, outTy)
+            nextId := baseId + steps.size
+            valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+        | .and | .or | .xor =>
+          if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
+          let aConst? := lookupAssoc consts inps[0]!
+          let bConst? := lookupAssoc consts inps[1]!
+          match aConst?, bConst? with
+          | some aCs, some bCs =>
+            if aCs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+              sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+            if bCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+              sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+            let aBs ← aCs.toBoolMask
+            let bBs ← bCs.toBoolMask
+            let (outShape, outVals) ← match evalConstBinary aCs.dims bCs.dims aBs bBs (evalLogicBinaryConst logicKind) "Logic" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            consts := setAssoc consts out0 { name := out0, dims := outShape, payload := .inlineF64 outVals }
+            elidedCount := elidedCount + 1
+          | none, none =>
+            let (aVid0, aTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let (bVid0, bTy0) ← lookupRuntime valOf tyOf inps[1]! ctx
+            let outShape ← match broadcastShapes aTy0.shape bTy0.shape with
+              | .ok s => pure s
+              | .error e => throw s!"{ctx}: {e}"
+            match logicalToShape4D outShape "Logic" with
+            | .ok _ => pure ()
+            | .error e => throw s!"{ctx}: {e}"
+            let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+            if aTy0.shape == outShape && bTy0.shape == outShape then
+              let some (_, steps) := lowerVerifiedLogicOp? opName
+                | throw s!"{ctx}: internal error: verified logic op returned none"
+              let baseId := nextId
+              for k in [:steps.size] do
+                let step := steps[k]!
+                let stepVid := baseId + k
+                let stepInps := step.inputRefs.map fun r =>
+                  if r == 0 then aVid0 else if r == 1 then bVid0 else baseId + (r - 2)
+                nodes := nodes.push {
+                  name := step.nodeName lbl
+                  op := .core step.op
+                  inputs := stepInps
+                  outputs := #[(stepVid, outTy)]
+                }
+                tyOf := tyOf.push (stepVid, outTy)
+              nextId := baseId + steps.size
+              valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+            else
+              let aBase := nextId
+              let aFp16Ty : TensorType := { shape := aTy0.shape, dtype := .fp16 }
+              for k in [:isNonZeroCoreTemplates.size] do
+                let stp := isNonZeroCoreTemplates[k]!
+                let sv := aBase + k
+                let sInps := stp.inputRefs.map fun r => if r == 0 then aVid0 else aBase + (r - 1)
+                nodes := nodes.push {
+                  name := stp.nodeName s!"{lbl}_lhs_bool"
+                  op := .core stp.op
+                  inputs := sInps
+                  outputs := #[(sv, aFp16Ty)]
+                }
+                tyOf := tyOf.push (sv, aFp16Ty)
+              let aVid := aBase + isNonZeroCoreTemplates.size - 1
+              nextId := aBase + isNonZeroCoreTemplates.size
+              let bBase := nextId
+              let bFp16Ty : TensorType := { shape := bTy0.shape, dtype := .fp16 }
+              for k in [:isNonZeroCoreTemplates.size] do
+                let stp := isNonZeroCoreTemplates[k]!
+                let sv := bBase + k
+                let sInps := stp.inputRefs.map fun r => if r == 0 then bVid0 else bBase + (r - 1)
+                nodes := nodes.push {
+                  name := stp.nodeName s!"{lbl}_rhs_bool"
+                  op := .core stp.op
+                  inputs := sInps
+                  outputs := #[(sv, bFp16Ty)]
+                }
+                tyOf := tyOf.push (sv, bFp16Ty)
+              let bVid := bBase + isNonZeroCoreTemplates.size - 1
+              nextId := bBase + isNonZeroCoreTemplates.size
+              let some cSteps := logicBinaryCombineTemplates logicKind
+                | throw s!"{ctx}: internal error: missing logic binary combine templates"
+              let baseId := nextId
+              for k in [:cSteps.size] do
+                let step := cSteps[k]!
+                let stepVid := baseId + k
+                let stepInps := step.inputRefs.map fun r =>
+                  if r == 0 then aVid else if r == 1 then bVid else baseId + (r - 2)
+                nodes := nodes.push {
+                  name := step.nodeName lbl
+                  op := .core step.op
+                  inputs := stepInps
+                  outputs := #[(stepVid, outTy)]
+                }
+                tyOf := tyOf.push (stepVid, outTy)
+              nextId := baseId + cSteps.size
+              valOf := setAssoc valOf out0 (baseId + cSteps.size - 1)
+          | _, _ =>
+            let (aVid, aTy) ← match aConst? with
+              | some cs =>
+                let bs ← cs.toBoolMask
+                let vals := bs.map fun b => if b then 1.0 else 0.0
+                if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+                let vid := nextId; nextId := nextId + 1
+                let ty : TensorType := { shape := cs.dims, dtype := .f32 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_lhs_c"
+                  op := .core (.const (.f32 vals))
+                  inputs := #[]
+                  outputs := #[(vid, ty)]
+                }
+                tyOf := tyOf.push (vid, ty)
+                pure (vid, ty)
+              | none =>
+                let (rawVid, rawTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+                let aBase := nextId
+                let aFp16Ty : TensorType := { shape := rawTy.shape, dtype := .fp16 }
+                for k in [:isNonZeroCoreTemplates.size] do
+                  let stp := isNonZeroCoreTemplates[k]!
+                  let sv := aBase + k
+                  let sInps := stp.inputRefs.map fun r => if r == 0 then rawVid else aBase + (r - 1)
+                  nodes := nodes.push {
+                    name := stp.nodeName s!"{lbl}_lhs_bool"
+                    op := .core stp.op
+                    inputs := sInps
+                    outputs := #[(sv, aFp16Ty)]
+                  }
+                  tyOf := tyOf.push (sv, aFp16Ty)
+                nextId := aBase + isNonZeroCoreTemplates.size
+                pure (aBase + isNonZeroCoreTemplates.size - 1, aFp16Ty)
+            let (bVid, bTy) ← match bConst? with
+              | some cs =>
+                let bs ← cs.toBoolMask
+                let vals := bs.map fun b => if b then 1.0 else 0.0
+                if cs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+                let vid := nextId; nextId := nextId + 1
+                let ty : TensorType := { shape := cs.dims, dtype := .f32 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_rhs_c"
+                  op := .core (.const (.f32 vals))
+                  inputs := #[]
+                  outputs := #[(vid, ty)]
+                }
+                tyOf := tyOf.push (vid, ty)
+                pure (vid, ty)
+              | none =>
+                let (rawVid, rawTy) ← lookupRuntime valOf tyOf inps[1]! ctx
+                let bBase := nextId
+                let bFp16Ty : TensorType := { shape := rawTy.shape, dtype := .fp16 }
+                for k in [:isNonZeroCoreTemplates.size] do
+                  let stp := isNonZeroCoreTemplates[k]!
+                  let sv := bBase + k
+                  let sInps := stp.inputRefs.map fun r => if r == 0 then rawVid else bBase + (r - 1)
+                  nodes := nodes.push {
+                    name := stp.nodeName s!"{lbl}_rhs_bool"
+                    op := .core stp.op
+                    inputs := sInps
+                    outputs := #[(sv, bFp16Ty)]
+                  }
+                  tyOf := tyOf.push (sv, bFp16Ty)
+                nextId := bBase + isNonZeroCoreTemplates.size
+                pure (bBase + isNonZeroCoreTemplates.size - 1, bFp16Ty)
+            let outShape ← match broadcastShapes aTy.shape bTy.shape with
+              | .ok s => pure s
+              | .error e => throw s!"{ctx}: {e}"
+            match logicalToShape4D outShape "Logic" with
+            | .ok _ => pure ()
+            | .error e => throw s!"{ctx}: {e}"
+            let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+            let some cSteps := logicBinaryCombineTemplates logicKind
+              | throw s!"{ctx}: internal error: missing logic binary combine templates"
+            let baseId := nextId
+            for k in [:cSteps.size] do
+              let step := cSteps[k]!
+              let stepVid := baseId + k
+              let stepInps := step.inputRefs.map fun r =>
+                if r == 0 then aVid else if r == 1 then bVid else baseId + (r - 2)
+              nodes := nodes.push {
+                name := step.nodeName lbl
+                op := .core step.op
+                inputs := stepInps
+                outputs := #[(stepVid, outTy)]
+              }
+              tyOf := tyOf.push (stepVid, outTy)
+            nextId := baseId + cSteps.size
+            valOf := setAssoc valOf out0 (baseId + cSteps.size - 1)
+    | .whereOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        if inps.size != 3 then throw s!"{ctx}: Where requires 3 inputs (condition, X, Y), got {inps.size}"
+        let cConst? := lookupAssoc consts inps[0]!
+        let xConst? := lookupAssoc consts inps[1]!
+        let yConst? := lookupAssoc consts inps[2]!
+        match cConst?, xConst?, yConst? with
+        | some cCs, some xCs, some yCs =>
+          if cCs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          if xCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+          if yCs.isFromSafeTensors && !sfCounted.contains inps[2]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+          let cBs ← cCs.toBoolMask
+          let xInt? ← xCs.exactInt64s?
+          let yInt? ← yCs.exactInt64s?
+          let (outShape, outPayload) ← match xInt?, yInt? with
+            | some xIs, some yIs =>
+              match evalConstWhere cCs.dims xCs.dims yCs.dims cBs xIs yIs "Where" with
+              | .ok (sh, outInts) => pure (sh, RawConstPayload.inlineI64 outInts)
+              | .error e => throw s!"{ctx}: {e}"
+            | _, _ =>
+              let xFs ← xCs.numericFloat64s
+              let yFs ← yCs.numericFloat64s
+              match evalConstWhere cCs.dims xCs.dims yCs.dims cBs xFs yFs "Where" with
+              | .ok (sh, outVals) => pure (sh, RawConstPayload.inlineF64 outVals)
+              | .error e => throw s!"{ctx}: {e}"
+          consts := setAssoc consts out0 { name := out0, dims := outShape, payload := outPayload }
+          elidedCount := elidedCount + 1
+        | _, _, _ =>
+          let shC ← match cConst? with
+            | some cs => pure cs.dims
+            | none =>
+              let (_, ty) ← lookupRuntime valOf tyOf inps[0]! ctx
+              pure ty.shape
+          let shX ← match xConst? with
+            | some cs => pure cs.dims
+            | none =>
+              let (_, ty) ← lookupRuntime valOf tyOf inps[1]! ctx
+              pure ty.shape
+          let shY ← match yConst? with
+            | some cs => pure cs.dims
+            | none =>
+              let (_, ty) ← lookupRuntime valOf tyOf inps[2]! ctx
+              pure ty.shape
+          let shCX ← match broadcastShapes shC shX with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          let shCY ← match broadcastShapes shC shY with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          let outShape ← match broadcastShapes shCX shCY with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          match logicalToShape4D outShape "Where" with
+          | .ok _ => pure ()
+          | .error e => throw s!"{ctx}: {e}"
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          if cConst?.isNone && xConst?.isNone && yConst?.isNone &&
+             shC == outShape && shX == outShape && shY == outShape then
+            let (cVid, _) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let (xVid, _) ← lookupRuntime valOf tyOf inps[1]! ctx
+            let (yVid, _) ← lookupRuntime valOf tyOf inps[2]! ctx
+            let some steps := lowerVerifiedWhereOp? opName
+              | throw s!"{ctx}: internal error: verified Where returned none"
+            let baseId := nextId
+            for k in [:steps.size] do
+              let step := steps[k]!
+              let stepVid := baseId + k
+              let stepInps := step.inputRefs.map fun r =>
+                if r == 0 then cVid else if r == 1 then xVid else if r == 2 then yVid else baseId + (r - 3)
+              nodes := nodes.push {
+                name := step.nodeName lbl
+                op := .core step.op
+                inputs := stepInps
+                outputs := #[(stepVid, outTy)]
+              }
+              tyOf := tyOf.push (stepVid, outTy)
+            nextId := baseId + steps.size
+            valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+          else
+            let (mRt?, notMRt?, mConst?, notMConst?) ← match cConst? with
+              | some cCs =>
+                if cCs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+                let bs ← cCs.toBoolMask
+                let mFs := bs.map fun b => if b then 1.0 else 0.0
+                let nmFs := bs.map fun b => if b then 0.0 else 1.0
+                pure (none, none, some mFs, some nmFs)
+              | none =>
+                let (cVid, cTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+                let cBase := nextId
+                let cFp16Ty : TensorType := { shape := cTy.shape, dtype := .fp16 }
+                for k in [:isNonZeroCoreTemplates.size] do
+                  let stp := isNonZeroCoreTemplates[k]!
+                  let sv := cBase + k
+                  let sInps := stp.inputRefs.map fun r => if r == 0 then cVid else cBase + (r - 1)
+                  nodes := nodes.push {
+                    name := stp.nodeName s!"{lbl}_cond"
+                    op := .core stp.op
+                    inputs := sInps
+                    outputs := #[(sv, cFp16Ty)]
+                  }
+                  tyOf := tyOf.push (sv, cFp16Ty)
+                let mVid := cBase + isNonZeroCoreTemplates.size - 1
+                let nmVid := cBase + isNonZeroCoreTemplates.size
+                nodes := nodes.push {
+                  name := s!"{lbl}_notc"
+                  op := .core (.elemUnary (.scalarRSub f16PosOne))
+                  inputs := #[mVid]
+                  outputs := #[(nmVid, cFp16Ty)]
+                }
+                tyOf := tyOf.push (nmVid, cFp16Ty)
+                nextId := nmVid + 1
+                pure (some mVid, some nmVid, none, none)
+            let t1Vid ← match mConst?, xConst? with
+              | some mFs, some vCs =>
+                let vFs := canonZeroFloats (← vCs.numericFloat64s)
+                match validateFiniteFp16ArrayLower vFs "Where t" with
+                | .ok _ => pure ()
+                | .error e => throw s!"{ctx}: {e}"
+                if vCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+                let (bSh, bFs0) ← match evalConstBinary shC vCs.dims mFs vFs (· * ·) "Where t" with
+                  | .ok r => pure r
+                  | .error e => throw s!"{ctx}: {e}"
+                let bFs := canonZeroFloats bFs0
+                let bVid := nextId; nextId := nextId + 1
+                let bTy : TensorType := { shape := bSh, dtype := .f32 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_c"
+                  op := .core (.const (.f32 bFs))
+                  inputs := #[]
+                  outputs := #[(bVid, bTy)]
+                }
+                tyOf := tyOf.push (bVid, bTy)
+                pure bVid
+              | some mFs, none =>
+                let (vVid, _) ← lookupRuntime valOf tyOf inps[1]! ctx
+                let mCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
+                let mCTy : TensorType := { shape := shC, dtype := .f32 }
+                let outBTy : TensorType := { shape := shCX, dtype := .fp16 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mc"
+                  op := .core (.const (.f32 mFs))
+                  inputs := #[]
+                  outputs := #[(mCVid, mCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mCVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
+                tyOf := tyOf.push (mCVid, mCTy) |>.push (outBVid, outBTy)
+                pure outBVid
+              | none, some vCs =>
+                let some mVid := mRt?
+                  | throw s!"{ctx}: internal error missing runtime mask"
+                let vFs := canonZeroFloats (← vCs.numericFloat64s)
+                match validateFiniteFp16ArrayLower vFs "Where t" with
+                | .ok _ => pure ()
+                | .error e => throw s!"{ctx}: {e}"
+                if vCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+                let vCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
+                let vCTy : TensorType := { shape := vCs.dims, dtype := .f32 }
+                let outBTy : TensorType := { shape := shCX, dtype := .fp16 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_vc"
+                  op := .core (.const (.f32 vFs))
+                  inputs := #[]
+                  outputs := #[(vCVid, vCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vCVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
+                tyOf := tyOf.push (vCVid, vCTy) |>.push (outBVid, outBTy)
+                pure outBVid
+              | none, none =>
+                let some mVid := mRt?
+                  | throw s!"{ctx}: internal error missing runtime mask"
+                let (vVid, _) ← lookupRuntime valOf tyOf inps[1]! ctx
+                let outBVid := nextId; nextId := nextId + 1
+                let outBTy : TensorType := { shape := shCX, dtype := .fp16 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_t_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
+                tyOf := tyOf.push (outBVid, outBTy)
+                pure outBVid
+            let t2Vid ← match notMConst?, yConst? with
+              | some mFs, some vCs =>
+                let vFs := canonZeroFloats (← vCs.numericFloat64s)
+                match validateFiniteFp16ArrayLower vFs "Where f" with
+                | .ok _ => pure ()
+                | .error e => throw s!"{ctx}: {e}"
+                if vCs.isFromSafeTensors && !sfCounted.contains inps[2]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+                let (bSh, bFs0) ← match evalConstBinary shC vCs.dims mFs vFs (· * ·) "Where f" with
+                  | .ok r => pure r
+                  | .error e => throw s!"{ctx}: {e}"
+                let bFs := canonZeroFloats bFs0
+                let bVid := nextId; nextId := nextId + 1
+                let bTy : TensorType := { shape := bSh, dtype := .f32 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_c"
+                  op := .core (.const (.f32 bFs))
+                  inputs := #[]
+                  outputs := #[(bVid, bTy)]
+                }
+                tyOf := tyOf.push (bVid, bTy)
+                pure bVid
+              | some mFs, none =>
+                let (vVid, _) ← lookupRuntime valOf tyOf inps[2]! ctx
+                let mCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
+                let mCTy : TensorType := { shape := shC, dtype := .f32 }
+                let outBTy : TensorType := { shape := shCY, dtype := .fp16 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mc"
+                  op := .core (.const (.f32 mFs))
+                  inputs := #[]
+                  outputs := #[(mCVid, mCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mCVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
+                tyOf := tyOf.push (mCVid, mCTy) |>.push (outBVid, outBTy)
+                pure outBVid
+              | none, some vCs =>
+                let some mVid := notMRt?
+                  | throw s!"{ctx}: internal error missing runtime mask"
+                let vFs := canonZeroFloats (← vCs.numericFloat64s)
+                match validateFiniteFp16ArrayLower vFs "Where f" with
+                | .ok _ => pure ()
+                | .error e => throw s!"{ctx}: {e}"
+                if vCs.isFromSafeTensors && !sfCounted.contains inps[2]! then
+                  sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+                let vCVid := nextId; let outBVid := nextId + 1; nextId := nextId + 2
+                let vCTy : TensorType := { shape := vCs.dims, dtype := .f32 }
+                let outBTy : TensorType := { shape := shCY, dtype := .fp16 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_vc"
+                  op := .core (.const (.f32 vFs))
+                  inputs := #[]
+                  outputs := #[(vCVid, vCTy)]
+                }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vCVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
+                tyOf := tyOf.push (vCVid, vCTy) |>.push (outBVid, outBTy)
+                pure outBVid
+              | none, none =>
+                let some mVid := notMRt?
+                  | throw s!"{ctx}: internal error missing runtime mask"
+                let (vVid, _) ← lookupRuntime valOf tyOf inps[2]! ctx
+                let outBVid := nextId; nextId := nextId + 1
+                let outBTy : TensorType := { shape := shCY, dtype := .fp16 }
+                nodes := nodes.push {
+                  name := s!"{lbl}_f_mul"
+                  op := .core (.elemBinary .mul)
+                  inputs := #[mVid, vVid]
+                  outputs := #[(outBVid, outBTy)]
+                }
+                tyOf := tyOf.push (outBVid, outBTy)
+                pure outBVid
+            let outVid := nextId; nextId := nextId + 1
+            nodes := nodes.push {
+              name := lbl
+              op := .core (.elemBinary .add)
+              inputs := #[t1Vid, t2Vid]
+              outputs := #[(outVid, outTy)]
+            }
+            tyOf := tyOf.push (outVid, outTy)
+            valOf := setAssoc valOf out0 outVid
+    | .prelu =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        if inps.size != 2 || inps[0]!.isEmpty || inps[1]!.isEmpty then
+          throw s!"{ctx}: PRelu requires 2 inputs (X, slope), got {inps.size}"
+        let xConst? := lookupAssoc consts inps[0]!
+        let sConst? := lookupAssoc consts inps[1]!
+        match xConst?, sConst? with
+        | some xCs, some sCs =>
+          if xCs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          if sCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+          let xFs ← xCs.numericFloat64s
+          let sFs ← sCs.numericFloat64s
+          let (outShape, outVals) ← match evalConstBinary xCs.dims sCs.dims xFs sFs (fun x s => if x >= 0.0 then x else s * x) "PRelu" with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          if outShape != xCs.dims then
+            throw s!"{ctx}: PRelu slope shape {sCs.dims.toList} is not unidirectionally broadcastable to X shape {xCs.dims.toList}"
+          consts := setAssoc consts out0 { name := out0, dims := outShape, payload := .inlineF64 outVals }
+          elidedCount := elidedCount + 1
+        | some _, none =>
+          throw s!"{ctx}: PRelu with constant X and runtime slope is not supported"
+        | none, _ =>
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (sVid, sShape) ← match sConst? with
+            | some sCs =>
+              let vals := canonZeroFloats (← sCs.numericFloat64s)
+              match validateFiniteFp16ArrayLower vals "PRelu slope" with
+              | .ok _ => pure ()
+              | .error e => throw s!"{ctx}: {e}"
+              if sCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+                sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+              let sv := nextId; nextId := nextId + 1
+              let sTy : TensorType := { shape := sCs.dims, dtype := .f32 }
+              nodes := nodes.push {
+                name := s!"{lbl}_slope_c"
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(sv, sTy)]
+              }
+              tyOf := tyOf.push (sv, sTy)
+              pure (sv, sCs.dims)
+            | none =>
+              let (sv, sTy) ← lookupRuntime valOf tyOf inps[1]! ctx
+              pure (sv, sTy.shape)
+          let outShape ← match broadcastShapes xTy.shape sShape with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          if outShape != xTy.shape then
+            throw s!"{ctx}: PRelu slope shape {sShape.toList} is not unidirectionally broadcastable to X shape {xTy.shape.toList}"
+          match logicalToShape4D outShape "PRelu" with
+          | .ok _ => pure ()
+          | .error e => throw s!"{ctx}: {e}"
+          let some steps := lowerVerifiedPReluOp? opName
+            | throw s!"{ctx}: internal error: verified PRelu returned none"
+          let baseId := nextId
+          for k in [:steps.size] do
+            let step := steps[k]!
+            let stepVid := baseId + k
+            let stepInps := step.inputRefs.map fun r =>
+              if r == 0 then xVid else if r == 1 then sVid else baseId + (r - 2)
+            nodes := nodes.push {
+              name := step.nodeName lbl
+              op := .core step.op
+              inputs := stepInps
+              outputs := #[(stepVid, xTy)]
+            }
+            tyOf := tyOf.push (stepVid, xTy)
+          nextId := baseId + steps.size
+          valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+    | .cast =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        if inps.size != 1 then throw s!"{ctx}: Cast requires 1 input, got {inps.size}"
+        let tgt ← (classifyCastTarget? nd.attributes).mapError fun e => s!"{ctx}: {e}"
+        match lookupAssoc consts inps[0]! with
+        | some cs =>
+          if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          let folded ← match evalConstCast cs out0 tgt.toOnnxType "Cast" with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          consts := setAssoc consts out0 folded
+          elidedCount := elidedCount + 1
+        | none =>
+          let some steps ← (lowerVerifiedCastRuntime? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
+            | throw s!"{ctx}: internal error: verified Cast returned none"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let outTy : TensorType := { shape := xTy.shape, dtype := .fp16 }
+            let baseId := nextId
+            for k in [:steps.size] do
+              let step := steps[k]!
+              let stepVid := baseId + k
+              let stepInps := step.inputRefs.map fun r => if r == 0 then xVid else baseId + (r - 1)
+              nodes := nodes.push {
+                name := step.nodeName lbl
+                op := .core step.op
+                inputs := stepInps
+                outputs := #[(stepVid, outTy)]
+              }
+              tyOf := tyOf.push (stepVid, outTy)
+            nextId := baseId + steps.size
+            valOf := setAssoc valOf out0 (baseId + steps.size - 1)
+    | .reduce _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some lo ← readOptionalScalarParam nd inps consts 1 "min" ctx
-          | throw s!"{ctx}: Clip requires both constant min and max bounds"
-        let some hi ← readOptionalScalarParam nd inps consts 2 "max" ctx
-          | throw s!"{ctx}: Clip requires both constant min and max bounds"
-        let _ ← validateFiniteFp16ScalarLower lo ctx
-        let _ ← validateFiniteFp16ScalarLower hi ctx
-        if lo > hi then throw s!"{ctx}: Clip requires min <= max (got min={lo}, max={hi})"
-        let lspec := if lo == 0.0 && hi == 6.0 then LutSpec.relu6 else LutSpec.clip lo hi
-        let outVid := nextId; nextId := nextId + 1
-        nodes := nodes.push {
-          name := lbl, op := .core (.lut (.lut lspec)), inputs := #[xVid], outputs := #[(outVid, xTy)]
-        }
-        tyOf := tyOf.push (outVid, xTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "MaxPool" | "AveragePool" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy.shape.size != 4 then
-          throw s!"{ctx}: {nd.opType} requires 4D [1,C,H,W] input, got rank {xTy.shape.size} ({xTy.shape.toList})"
-        let some kShape := nd.attrInts? "kernel_shape"
-          | throw s!"{ctx}: missing kernel_shape attribute"
-        if kShape.size != 2 || kShape[0]! <= 0 || kShape[1]! <= 0 then
-          throw s!"{ctx}: kernel_shape attribute must be 2 positive ints, got {kShape.toList}"
-        let kh := kShape[0]!.toNat; let kw := kShape[1]!.toNat
-        if nd.attrInt "ceil_mode" 0 != 0 then throw s!"{ctx}: ceil_mode != 0 is not supported"
-        if let some dils := nd.attrInts? "dilations" then
-          if dils.size != 2 || dils[0]! != 1 || dils[1]! != 1 then
-            throw s!"{ctx}: unsupported dilations {dils.toList} (only [1,1] is supported)"
-        let (sh, sw) ← match nd.attrInts? "strides" with
-          | some st =>
-            if st.size != 2 || st[0]! <= 0 || st[1]! <= 0 then
-              throw s!"{ctx}: pool strides must be 2 positive ints, got {st.toList}"
-            pure (st[0]!.toNat, st[1]!.toNat)
-          | none => pure (1, 1)
-        let autoPad := (← nd.attrStringChecked "auto_pad" "NOTSET").toUpper
-        let pads ← match nd.attrInts? "pads" with
-          | some ps =>
-            if ps.size != 4 then throw s!"{ctx}: pads must have length 4, got {ps.toList}"
-            for p in ps do if p < 0 then throw s!"{ctx}: negative pool pad {p}"
-            pure ps
-          | none => pure #[0, 0, 0, 0]
-        let h := xTy.shape[2]!; let w := xTy.shape[3]!
-        let padMode : PoolPad ← match autoPad with
-          | "VALID" => pure .valid
-          | "SAME_UPPER" => pure .same
-          | "SAME_LOWER" =>
-            let ohTmp := ceilDiv h sh
-            let padH := if (ohTmp - 1) * sh + kh > h then (ohTmp - 1) * sh + kh - h else 0
-            let owTmp := ceilDiv w sw
-            let padW := if (owTmp - 1) * sw + kw > w then (owTmp - 1) * sw + kw - w else 0
-            let pt := (padH + 1) / 2; let pb := padH - pt
-            let pl := (padW + 1) / 2; let pr := padW - pl
-            if pt == 0 && pb == 0 && pl == 0 && pr == 0 then pure .valid else pure (.custom pt pb pl pr)
-          | "" | "NOTSET" =>
-            let pt := pads[0]!.toNat; let pl := pads[1]!.toNat
-            let pb := pads[2]!.toNat; let pr := pads[3]!.toNat
-            if pt == 0 && pb == 0 && pl == 0 && pr == 0 then pure .valid else pure (.custom pt pb pl pr)
-          | other => throw s!"{ctx}: unsupported auto_pad '{other}'"
-        let kind : PoolKind := if nd.opType == "MaxPool" then .max else .avg
-        let excl := if nd.opType == "AveragePool" then nd.attrInt "count_include_pad" 0 == 0 else true
-        let pspec : PoolSpec := {
-          target := opts.target, op := kind
-          dims := { c := xTy.shape[1]!, h := h, w := w }
-          kh := kh, kw := kw, sh := sh, sw := sw, pad := padMode, excludePad := excl
-        }
-        let (_, gh, gw) ← resolvePoolBackend pspec
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := #[1, xTy.shape[1]!, gh.out, gw.out], dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.pool kind kh kw sh sw padMode excl)
-          inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "GlobalAveragePool" =>
-        if inps.size != 1 then throw s!"{ctx}: expected 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if xTy.shape.size != 4 then
-          throw s!"{ctx}: GlobalAveragePool requires 4D [1,C,H,W] input, got rank {xTy.shape.size} ({xTy.shape.toList})"
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := #[1, xTy.shape[1]!, 1, 1], dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.reduce .mean #[2, 3] true 0)
-          inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "ReduceMean" | "ReduceSum" | "ReduceMax" | "ReduceMin" | "ReduceL1" | "ReduceL2" | "ReduceSumSquare" =>
-        if inps.size < 1 then throw s!"{ctx}: expected at least 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        if nd.attrInt "keepdims" 1 == 0 then
-          throw s!"{ctx}: keepdims=0 is not supported (Vane reduce preserves 4D rank with keepdims=1)"
-        let rawAxes ← match nd.attrInts? "axes" with
-          | some ax => pure ax
+        let optAxesInput? ← match nd.attrInts? "axes" with
+          | some _ => pure none
           | none =>
             if inps.size >= 2 && !inps[1]!.isEmpty then
               let some ac := lookupAssoc consts inps[1]!
                 | throw s!"{ctx}: axes input '{inps[1]!}' must be a constant int64 tensor"
-              ac.int64s
-            else pure #[]
-        if rawAxes.isEmpty && nd.attrInt "noop_with_empty_axes" 0 != 0 then
+              pure (some (← ac.int64s))
+            else pure none
+        let some plan ← (lowerVerifiedReduceOp? opName nd.attributes optAxesInput? xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified reduce op returned none"
+        match plan with
+        | .noop _ =>
           aliases := setAssoc aliases out0 inps[0]!
           elidedCount := elidedCount + 1
-        else
-          let rank := xTy.shape.size
-          let effRaw :=
-            if rawAxes.isEmpty then
-              if rank == 3 then #[0, 1, 2]
-              else if rank == 2 then #[1]
-              else #[1, 2, 3]
-            else rawAxes
-          let mut axes : Array Nat := #[]
-          let mut outShape := xTy.shape
-          for ax0 in effRaw do
-            let ax := if ax0 < 0 then ax0 + (rank : Int) else ax0
-            if ax < 0 || ax >= (rank : Int) then
-              throw s!"{ctx}: reduce axis {ax0} out of range for rank {rank}"
-            let aNat := ax.toNat
-            if !axes.contains aNat then
-              axes := axes.push aNat
-              outShape := outShape.set! aNat 1
-          let redOp : ReduceOp := match nd.opType with
-            | "ReduceMean" => .mean | "ReduceSum" => .sum | "ReduceMax" => .max
-            | "ReduceMin" => .min | "ReduceL1" => .l1 | "ReduceL2" => .l2 | _ => .sumSquare
+        | .reduce cop outTy =>
           let outVid := nextId; nextId := nextId + 1
-          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
           nodes := nodes.push {
-            name := lbl, op := .core (.reduce redOp axes true 0)
-            inputs := #[xVid], outputs := #[(outVid, outTy)]
+            name := lbl, op := .core cop, inputs := #[xVid], outputs := #[(outVid, outTy)]
           }
           tyOf := tyOf.push (outVid, outTy)
           valOf := setAssoc valOf out0 outVid
-
-      | "Softmax" =>
+    | .softmax =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let axis := if legacySoftmax then nd.attrInt "axis" 1 else nd.attrInt "axis" (-1)
+        let some hop ← (lowerVerifiedSoftmaxOp? opName nd.attributes legacySoftmax xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified Softmax returned none"
         let outVid := nextId; nextId := nextId + 1
         nodes := nodes.push {
-          name := lbl, op := .softmax axis legacySoftmax, inputs := #[xVid], outputs := #[(outVid, xTy)]
+          name := lbl
+          op := hop
+          inputs := #[xVid]
+          outputs := #[(outVid, xTy)]
         }
         tyOf := tyOf.push (outVid, xTy)
         valOf := setAssoc valOf out0 outVid
-
-      | "LayerNormalization" =>
-        if inps.size < 2 then throw s!"{ctx}: LayerNormalization requires at least 2 inputs (X, Scale[, B])"
+    | .logSoftmax =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        if inps.size != 1 then throw s!"{ctx}: LogSoftmax expects 1 input, got {inps.size}"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let axis := nd.attrInt "axis" (-1)
-        let eps := nd.attrFloat "epsilon" 1e-5
-        let mut lnInps : Array ValueId := #[xVid]
-        let (scVid, vm1, tm1, nds1, nid1, sfc1, sfs1) ←
-          match lookupAssoc valOf inps[1]! with
-          | some sv => pure (sv, valOf, tyOf, nodes, nextId, sfUsed, sfCounted)
-          | none => materializeFloatConst inps[1]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
-        valOf := vm1; tyOf := tm1; nodes := nds1; nextId := nid1; sfUsed := sfc1; sfCounted := sfs1
-        lnInps := lnInps.push scVid
-        let mut hasBias := false
-        if inps.size >= 3 && !inps[2]!.isEmpty then
-          let (bVid, vm2, tm2, nds2, nid2, sfc2, sfs2) ←
-            match lookupAssoc valOf inps[2]! with
-            | some bv => pure (bv, valOf, tyOf, nodes, nextId, sfUsed, sfCounted)
-            | none => materializeFloatConst inps[2]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
-          valOf := vm2; tyOf := tm2; nodes := nds2; nextId := nid2; sfUsed := sfc2; sfCounted := sfs2
-          lnInps := lnInps.push bVid
-          hasBias := true
-
-        let yVid := nextId; nextId := nextId + 1
-        let mut lnOuts : Array (ValueId × TensorType) := #[(yVid, xTy)]
-        tyOf := tyOf.push (yVid, xTy)
-        valOf := setAssoc valOf out0 yVid
-        -- Optional Mean and InvStdDev outputs
-        let rank := xTy.shape.size
-        let ax := if axis < 0 then axis + (rank : Int) else axis
-        let redShape : Array Nat :=
-          if ax >= 0 && ax < (rank : Int) then
-            Array.ofFn (n := rank) fun i => if i.val >= ax.toNat then 1 else xTy.shape[i.val]!
-          else xTy.shape
-        let redTy : TensorType := { shape := redShape, dtype := .fp16 }
-        let hasMean := nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty
-        let hasInvStd := nd.outputs.size >= 3 && !nd.outputs[2]!.isEmpty
-        if hasMean || hasInvStd then
-          let mVid := nextId; nextId := nextId + 1
-          lnOuts := lnOuts.push (mVid, redTy)
-          tyOf := tyOf.push (mVid, redTy)
-          if hasMean then
-            valOf := setAssoc valOf nd.outputs[1]! mVid
-        if hasInvStd then
-          let isVid := nextId; nextId := nextId + 1
-          lnOuts := lnOuts.push (isVid, redTy)
-          tyOf := tyOf.push (isVid, redTy)
-          valOf := setAssoc valOf nd.outputs[2]! isVid
-        nodes := nodes.push {
-          name := lbl
-          op := .layerNorm axis eps true hasBias
-          inputs := lnInps
-          outputs := lnOuts
-        }
-
-      | "Split" =>
-        if inps.size < 1 then throw s!"{ctx}: Split missing data input"
-        if nd.outputs.isEmpty then throw s!"{ctx}: Split requires at least 1 output"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        if rank != 4 && rank != 3 then
-          throw s!"{ctx}: Split requires 4D or 3D input, got rank {rank}"
-        let ax0 := nd.attrInt "axis" 0
-        let axNorm := if ax0 < 0 then ax0 + (rank : Int) else ax0
-        let axis : Nat ←
-          if rank == 3 then
-            if axNorm == 2 then pure 2
-            else throw s!"{ctx}: 3D Split axis {ax0} not supported (expected -1 or 2)"
-          else
-            if axNorm == 1 || axNorm == 2 || axNorm == 3 then pure axNorm.toNat
-            else throw s!"{ctx}: Split axis {ax0} must be in \{1,2,3}"
-        let dim := xTy.shape[axis]!
-        if let some numOutAttr := nd.attr? "num_outputs" then
-          if numOutAttr.i <= 0 || numOutAttr.i.toNat != nd.outputs.size then
-            throw s!"{ctx}: Split num_outputs={numOutAttr.i} != node outputs count {nd.outputs.size}"
-        let sizesList : List Nat ←
-          if inps.size >= 2 && !inps[1]!.isEmpty then
-            let some sc := lookupAssoc consts inps[1]!
-              | throw s!"{ctx}: Split sizes input '{inps[1]!}' must be a constant int64 tensor"
-            let raw ← sc.int64s
-            let mut ls : List Nat := []
-            for v in raw do
-              if v <= 0 then throw s!"{ctx}: Split size {v} must be >= 1"
-              ls := ls ++ [v.toNat]
-            pure ls
-          else if let some raw := nd.attrInts? "split" then
-            let mut ls : List Nat := []
-            for v in raw do
-              if v <= 0 then throw s!"{ctx}: Split size {v} must be >= 1"
-              ls := ls ++ [v.toNat]
-            pure ls
-          else
-            match computeDefaultSplitSizes dim nd.outputs.size with
-            | .ok ls => pure ls
+        let some steps ← (lowerVerifiedLogSoftmaxOp? opName nd.attributes legacySoftmax opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified LogSoftmax returned none"
+        let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+        nodes := nodes'
+        tyOf := tyOf'
+        nextId := nextId'
+        valOf := setAssoc valOf out0 outVid
+    | .argExtremum _ =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        if inps.size != 1 then throw s!"{ctx}: expected 1 input, got {inps.size}"
+        let some va ← (validateArgExtremumAttrs? opName nd.attributes).mapError fun e => s!"{ctx}: {e}"
+          | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
+        match lookupAssoc consts inps[0]! with
+        | some cs =>
+          if cs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          let rank := cs.dims.size
+          if rank == 0 then
+            throw s!"{ctx}: {opName} requires rank >= 1 input, got scalar"
+          let axInt := if va.axisRaw < 0 then va.axisRaw + (rank : Int) else va.axisRaw
+          if axInt < 0 || axInt >= (rank : Int) then
+            throw s!"{ctx}: {opName} axis {va.axisRaw} out of range [{-(rank : Int)}, {rank - 1}] for rank {rank}"
+          let isMax := va.kind == .argMax
+          let (outShape, outInts) ← match ← cs.exactInt64s? with
+            | some ints =>
+              let better (v best : Int) : Bool :=
+                if isMax then (if va.selectLast then v >= best else v > best)
+                else (if va.selectLast then v <= best else v < best)
+              match evalConstArgExtremum ints cs.dims axInt.toNat better "ArgExtremum" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            | none =>
+              let vals ← cs.numericFloat64s
+              let better (v best : Float) : Bool :=
+                if isMax then (if va.selectLast then v >= best else v > best)
+                else (if va.selectLast then v <= best else v < best)
+              match evalConstArgExtremum vals cs.dims axInt.toNat better "ArgExtremum" with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+          consts := setAssoc consts out0 { name := out0, dims := outShape, payload := .inlineI64 outInts }
+          elidedCount := elidedCount + 1
+        | none =>
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let some steps ← (lowerVerifiedArgExtremumOp? opName nd.attributes opts.allowViewOps xTy.shape).mapError fun e => s!"{ctx}: {e}"
+            | throw s!"{ctx}: internal error: verified ArgMax/ArgMin returned none"
+          let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nextId'
+          valOf := setAssoc valOf out0 outVid
+    | .viewCore vcKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        match vcKind with
+        | .reshape =>
+          if inps.size != 2 then throw s!"{ctx}: Reshape requires 2 inputs (data, shape)"
+          let some sc := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Reshape target shape '{inps[1]!}' must be a constant int64 tensor"
+          let rawTarget ← sc.int64s
+          let allowZero := nd.attrInt "allowzero" 0 != 0
+          match virt5D.find? fun e => e.1 == inps[0]! with
+          | some (_, xVid, base4DShape, shape5D, _, rep) =>
+            let gqaPlan ← match planGqa5DReshape base4DShape shape5D rep rawTarget allowZero with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let steps := lowerGqa5DReshapeSteps gqaPlan
+            if steps.isEmpty then
+              valOf := setAssoc valOf out0 xVid
+              elidedCount := elidedCount + 1
+            else
+              let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+              nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+              valOf := setAssoc valOf out0 outVid
+          | none =>
+            let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let outShape ← match planReshapeShape xTy.shape rawTarget allowZero with
+              | .ok s => pure s
+              | .error e => throw s!"{ctx}: {e}"
+            let outVid := nextId; nextId := nextId + 1
+            let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+            nodes := nodes.push {
+              name := lbl
+              op := .core (.reshape outShape)
+              inputs := #[xVid]
+              outputs := #[(outVid, outTy)]
+            }
+            tyOf := tyOf.push (outVid, outTy)
+            valOf := setAssoc valOf out0 outVid
+        | .flatten =>
+          if inps.size != 1 then throw s!"{ctx}: Flatten requires 1 input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let ax0 := nd.attrInt "axis" 1
+          let outShape ← match planFlattenShape xTy.shape ax0 with
+            | .ok s => pure s
             | .error e => throw s!"{ctx}: {e}"
-        let sizes := sizesList.toArray
-        if sizes.size != nd.outputs.size then
-          throw s!"{ctx}: Split sizes length {sizes.size} != outputs count {nd.outputs.size}"
-        let total := sizes.foldl (· + ·) 0
-        if total != dim then
-          throw s!"{ctx}: Split sum(sizes)={total} != axis {axis} dim {dim}"
-        let mut spOuts : Array (ValueId × TensorType) := Array.mkEmpty sizes.size
-        for i in [:sizes.size] do
-          let oVid := nextId; nextId := nextId + 1
-          let oTy : TensorType := { shape := xTy.shape.set! axis sizes[i]!, dtype := .fp16 }
-          spOuts := spOuts.push (oVid, oTy)
-          tyOf := tyOf.push (oVid, oTy)
-          if !nd.outputs[i]!.isEmpty then
-            valOf := setAssoc valOf nd.outputs[i]! oVid
-        nodes := nodes.push {
-          name := lbl, op := .split axis sizes, inputs := #[xVid], outputs := spOuts
-        }
-
-      | "Transpose" =>
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.reshape outShape)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+        | .squeeze =>
+          if inps.size < 1 then throw s!"{ctx}: Squeeze missing data input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let rawAxes ← match nd.attrInts? "axes" with
+            | some ax => pure ax
+            | none =>
+              if inps.size >= 2 && !inps[1]!.isEmpty then
+                let some ac := lookupAssoc consts inps[1]!
+                  | throw s!"{ctx}: Squeeze axes '{inps[1]!}' must be a constant int64 tensor"
+                ac.int64s
+              else pure #[]
+          let outShape ← match planSqueezeShape xTy.shape rawAxes with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := xTy.dtype }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.reshape outShape)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+        | .unsqueeze =>
+          if inps.size < 1 then throw s!"{ctx}: Unsqueeze missing data input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let rawAxes ← match nd.attrInts? "axes" with
+            | some ax => pure ax
+            | none =>
+              if inps.size >= 2 && !inps[1]!.isEmpty then
+                let some ac := lookupAssoc consts inps[1]!
+                  | throw s!"{ctx}: Unsqueeze axes '{inps[1]!}' must be a constant int64 tensor"
+                ac.int64s
+              else
+                throw s!"{ctx}: Unsqueeze missing axes attribute/input"
+          let unsqPlan ← match planUnsqueezeShape xTy.shape rawAxes with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          match unsqPlan with
+          | .virt5DGqa outShape =>
+            virt5D := virt5D.push (out0, xVid, xTy.shape, outShape, 2, 1)
+            elidedCount := elidedCount + 1
+          | .reshape outShape =>
+            let outVid := nextId; nextId := nextId + 1
+            let outTy : TensorType := { shape := outShape, dtype := xTy.dtype }
+            nodes := nodes.push {
+              name := lbl
+              op := .core (.reshape outShape)
+              inputs := #[xVid]
+              outputs := #[(outVid, outTy)]
+            }
+            tyOf := tyOf.push (outVid, outTy)
+            valOf := setAssoc valOf out0 outVid
+        | .transpose =>
+          if inps.size != 1 then throw s!"{ctx}: expected 1 input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (perm, outShape) ← match planTransposeOp xTy.shape (nd.attrInts? "perm") with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.transpose perm)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+    | .partition ptKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        match ptKind with
+        | .concat =>
+          if inps.size < 2 then throw s!"{ctx}: Concat requires at least 2 inputs, got {inps.size}"
+          let mut cInps : Array ValueId := Array.mkEmpty inps.size
+          let mut cShapes : Array (Array Nat) := Array.mkEmpty inps.size
+          for nm in inps do
+            let (v, ty) ← lookupRuntime valOf tyOf nm ctx
+            cInps := cInps.push v
+            cShapes := cShapes.push ty.shape
+          let axAttr? := (nd.attr? "axis").map fun a => a.i
+          let (axis, outShape) ← match planConcatOp cShapes axAttr? with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.concat axis)
+            inputs := cInps
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+        | .split =>
+          if inps.size < 1 then throw s!"{ctx}: Split missing data input"
+          if nd.outputs.isEmpty then throw s!"{ctx}: Split requires at least 1 output"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let ax0 := nd.attrInt "axis" 0
+          let numOutAttr? := (nd.attr? "num_outputs").map fun a => a.i
+          let explicitSizes? : Option (Array Int) ←
+            if inps.size >= 2 && !inps[1]!.isEmpty then
+              let some sc := lookupAssoc consts inps[1]!
+                | throw s!"{ctx}: Split sizes input '{inps[1]!}' must be a constant int64 tensor"
+              some <$> sc.int64s
+            else
+              pure (nd.attrInts? "split")
+          let (axis, sizes, outShapes) ← match planSplitOp xTy.shape ax0 numOutAttr? explicitSizes? nd.outputs.size with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let mut spOuts : Array (ValueId × TensorType) := Array.mkEmpty sizes.size
+          for i in [:sizes.size] do
+            let oVid := nextId; nextId := nextId + 1
+            let oTy : TensorType := { shape := outShapes[i]!, dtype := .fp16 }
+            spOuts := spOuts.push (oVid, oTy)
+            tyOf := tyOf.push (oVid, oTy)
+            if !nd.outputs[i]!.isEmpty then
+              valOf := setAssoc valOf nd.outputs[i]! oVid
+          nodes := nodes.push {
+            name := lbl
+            op := .split axis sizes
+            inputs := #[xVid]
+            outputs := spOuts
+          }
+        | .slice =>
+          if inps.size < 1 then throw s!"{ctx}: Slice missing data input"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (starts, ends, axes0, steps0) ←
+            if inps.size >= 3 then
+              let readI64 := fun (slot : Nat) (label : String) => do
+                let nm := inps[slot]!
+                let some cs := lookupAssoc consts nm
+                  | throw s!"{ctx}: Slice {label} '{nm}' must be a constant int64 tensor"
+                cs.int64s
+              let st ← readI64 1 "starts"
+              let en ← readI64 2 "ends"
+              let ax ← if inps.size >= 4 && !inps[3]!.isEmpty then readI64 3 "axes" else pure #[]
+              let sp ← if inps.size >= 5 && !inps[4]!.isEmpty then readI64 4 "steps" else pure #[]
+              pure (st, en, ax, sp)
+            else
+              let some st := nd.attrInts? "starts"
+                | throw s!"{ctx}: Slice missing starts"
+              let some en := nd.attrInts? "ends"
+                | throw s!"{ctx}: Slice missing ends"
+              let ax := (nd.attrInts? "axes").getD #[]
+              pure (st, en, ax, #[])
+          let (beg, en, st, outShape) ← match planSliceOp xTy.shape starts ends axes0 steps0 with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let outVid := nextId; nextId := nextId + 1
+          let outTy : TensorType := { shape := outShape, dtype := .fp16 }
+          nodes := nodes.push {
+            name := lbl
+            op := .core (.slice beg en st)
+            inputs := #[xVid]
+            outputs := #[(outVid, outTy)]
+          }
+          tyOf := tyOf.push (outVid, outTy)
+          valOf := setAssoc valOf out0 outVid
+    | .repPad rpKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        match rpKind with
+        | .expand =>
+          if inps.size != 2 then throw s!"{ctx}: Expand requires 2 inputs (input, shape)"
+          let some sc := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Expand target shape '{inps[1]!}' must be a constant int64 tensor"
+          let rawTarget ← sc.int64s
+          match virt5D.find? fun e => e.1 == inps[0]! with
+          | some (_, base4DVid, base4DShape, shape5D, unsqAx, _) =>
+            let (out5D, rep) ← match planExpandVirt5D shape5D unsqAx rawTarget with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            virt5D := virt5D.push (out0, base4DVid, base4DShape, out5D, unsqAx, rep)
+            elidedCount := elidedCount + 1
+          | none =>
+            let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let plan ← match planExpandOp xTy0.shape rawTarget with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let steps := lowerExpandSteps xTy0.dtype plan
+            if steps.isEmpty then
+              aliases := setAssoc aliases out0 inps[0]!
+              elidedCount := elidedCount + 1
+            else
+              let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+              nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+              valOf := setAssoc valOf out0 outVid
+        | .tile =>
+          if inps.size != 2 then throw s!"{ctx}: Tile requires 2 inputs (input, repeats)"
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let some rc := lookupAssoc consts inps[1]!
+            | throw s!"{ctx}: Tile repeats '{inps[1]!}' must be a constant int64 tensor"
+          let rawReps ← rc.int64s
+          let plan ← match planTileOp xTy0.shape rawReps with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let steps := lowerTileSteps xTy0.dtype plan
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+        | .pad =>
+          if inps.size < 1 then throw s!"{ctx}: Pad missing data input"
+          if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
+            throw s!"{ctx}: Pad expects at most 4 inputs (data, pads[, constant_value[, axes]]), got {inps.size}"
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let modeStr ← nd.attrStringChecked "mode" "constant"
+          let rawPads ←
+            if inps.size >= 2 && !inps[1]!.isEmpty then
+              let some pc := lookupAssoc consts inps[1]!
+                | throw s!"{ctx}: Pad pads '{inps[1]!}' must be a constant int64 tensor"
+              if pc.dims.size != 1 then
+                throw s!"{ctx}: Pad pads '{inps[1]!}' must be 1D, got shape {pc.dims.toList}"
+              pc.int64s
+            else if let some ps := nd.attrInts? "pads" then
+              pure ps
+            else
+              throw s!"{ctx}: Pad missing constant 'pads' input/attribute"
+          let rawAxes? : Option (Array Int) ←
+            if inps.size >= 4 && !inps[3]!.isEmpty then
+              let some ac := lookupAssoc consts inps[3]!
+                | throw s!"{ctx}: Pad axes '{inps[3]!}' must be a constant int64 tensor"
+              if ac.dims.size != 1 then
+                throw s!"{ctx}: Pad axes '{inps[3]!}' must be 1D, got shape {ac.dims.toList}"
+              some <$> ac.int64s
+            else
+              pure none
+          let constVal : Float ←
+            if inps.size >= 3 && !inps[2]!.isEmpty then
+              let some vc := lookupAssoc consts inps[2]!
+                | throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be a constant scalar"
+              if !(← vc.isScalar) then
+                throw s!"{ctx}: Pad constant_value '{inps[2]!}' must be scalar, got shape {vc.dims.toList}"
+              let vs ← vc.float64s
+              if vs.size != 1 then
+                throw s!"{ctx}: Pad constant_value must have 1 element, got {vs.size}"
+              pure vs[0]!
+            else if let some a := nd.attr? "value" then
+              pure a.f
+            else
+              pure 0.0
+          let plan ← match planPadOp xTy0.shape modeStr rawPads rawAxes? constVal with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          if plan.isElided then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            if !opts.allowViewOps then
+              throw s!"{ctx}: non-zero Pad [{plan.pT},{plan.pL},{plan.pB},{plan.pR}] requires --allow-view-ops=true"
+            let h1 := plan.pT + plan.h + plan.pB
+            let w1 := plan.pL + plan.w + plan.pR
+            let needsGuard := (h1 <= 128) && (w1 <= 128) &&
+              match planTranspose { n := 1, c := plan.c, h := w1, w := h1 } #[0, 1, 3, 2] with
+              | .ok _ => false
+              | .error _ => true
+            let steps := lowerSpatialPadSteps xTy0.dtype plan needsGuard
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+    | .spatialLayout slKind =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        match slKind with
+        | .depthToSpace =>
+          if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let bsAttr? := (nd.attr? "blocksize").map fun a => a.i
+          let modeStr ← nd.attrStringChecked "mode" "DCR"
+          let plan ← match planDepthToSpaceOp xTy0.shape bsAttr? modeStr with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let steps ← match lowerDepthToSpaceSteps xTy0.dtype plan with
+            | .ok s => pure s
+            | .error e => throw s!"{ctx}: {e}"
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+        | .spaceToDepth =>
+          if inps.size != 1 then throw s!"{ctx}: SpaceToDepth requires 1 input, got {inps.size}"
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let bsAttr? := (nd.attr? "blocksize").map fun a => a.i
+          let plan ← match planSpaceToDepthOp xTy0.shape bsAttr? with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let steps := lowerSpaceToDepthSteps xTy0.dtype plan
+          if steps.isEmpty then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+        | .resize | .upsample =>
+          let isUpsample := slKind == .upsample
+          if inps.size < 1 then throw s!"{ctx}: {opName} missing data input"
+          if !isUpsample then
+            if inps.size > 4 && !(inps.extract 4 inps.size).all String.isEmpty then
+              throw s!"{ctx}: Resize expects at most 4 inputs (X, roi, scales, sizes), got {inps.size}"
+          else
+            if inps.size > 2 && !(inps.extract 2 inps.size).all String.isEmpty then
+              throw s!"{ctx}: Upsample expects at most 2 inputs (X, scales), got {inps.size}"
+          let (xVid, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let hasRoi := !isUpsample && inps.size >= 2 && !inps[1]!.isEmpty
+          let scales? : Option (Array Float) ←
+            if isUpsample then
+              if inps.size >= 2 && !inps[1]!.isEmpty then
+                let some cs := lookupAssoc consts inps[1]!
+                  | throw s!"{ctx}: Upsample scales must be constant"
+                if cs.dims.size != 1 then
+                  throw s!"{ctx}: Upsample scales '{inps[1]!}' must be 1D, got shape {cs.dims.toList}"
+                some <$> cs.float64s
+              else pure (nd.attrFloats? "scales")
+            else
+              if inps.size >= 3 && !inps[2]!.isEmpty then
+                let some scCs := lookupAssoc consts inps[2]!
+                  | throw s!"{ctx}: Resize scales '{inps[2]!}' must be a constant float tensor"
+                if scCs.dims.size != 1 then
+                  throw s!"{ctx}: Resize scales '{inps[2]!}' must be 1D, got shape {scCs.dims.toList}"
+                some <$> scCs.float64s
+              else pure none
+          let sizes? : Option (Array Int) ←
+            if !isUpsample && inps.size >= 4 && !inps[3]!.isEmpty then
+              let some szCs := lookupAssoc consts inps[3]!
+                | throw s!"{ctx}: Resize sizes '{inps[3]!}' must be a constant int64 tensor"
+              if szCs.dims.size != 1 then
+                throw s!"{ctx}: Resize sizes '{inps[3]!}' must be 1D, got shape {szCs.dims.toList}"
+              some <$> szCs.int64s
+            else pure none
+          let plan ← match planResizeOp isUpsample xTy0.shape nd.attributes hasRoi scales? sizes? with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          if plan.isElided then
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          else
+            if !opts.allowViewOps then
+              let mName := if plan.mode == .linear then "linear" else "nearest"
+              throw s!"{ctx}: {opName} mode='{mName}' with scales=({plan.sh},{plan.sw}) requires --allow-view-ops=true"
+            let steps ← match plan.mode with
+              | .linear =>
+                match lowerBilinearResize2xSteps xTy0.dtype plan with
+                | .ok s => pure s
+                | .error e => throw s!"{ctx}: {e}"
+              | .nearest =>
+                match lowerNearestResizeSteps xTy0.dtype plan with
+                | .ok s => pure s
+                | .error e => throw s!"{ctx}: {e}"
+            let (nodes', tyOf', nextId', outVid) := emitTypedCoreSteps lbl xVid nextId steps nodes tyOf
+            nodes := nodes'; tyOf := tyOf'; nextId := nextId'
+            valOf := setAssoc valOf out0 outVid
+    | .conv convOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        -- Proof-gated Wave 6 convolution lowering (`Conv`, `ConvTranspose`):
+        -- 2D standard `Conv` plan/shape + core step (`buildConv2dCoreWave6Steps`) and
+        -- `ConvTranspose` plan/pad/polyphase-axis geometry validated by `Vane.Proofs.wave6_conv_sound`.
+        -- Outside semantic proof scope: `Conv1d` reshape wrapper, dilated `Conv` host-side FP64
+        -- weight expansion, and `ConvTranspose` host-side polyphase packing / `DepthToSpace` tiling.
+        match convOp with
+        | .conv =>
+          if inps.size < 2 then throw s!"{ctx}: expected at least 2 inputs (X, W)"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          if xTy0.shape.size != 4 && xTy0.shape.size != 3 then
+            throw s!"{ctx}: Conv requires 4D [1,C,H,W] or 3D [1,C,L] input, got rank {xTy0.shape.size} ({xTy0.shape.toList})"
+          if xTy0.shape[0]! != 1 then
+            throw s!"{ctx}: Conv batch dimension N={xTy0.shape[0]!} != 1"
+          let (dh, dw) ← match parseConvDilationsWave6 (xTy0.shape.size == 3) nd.attributes with
+            | .ok d => pure d
+            | .error e => throw s!"{ctx}: {e}"
+          let hasBiasInp := inps.size >= 3 && !inps[2]!.isEmpty
+          if dh > 1 || dw > 1 then
+            let some wc := lookupAssoc consts inps[1]!
+              | throw s!"{ctx}: dilated Conv (dilations=[{dh},{dw}]) requires a constant float weight initializer (runtime or quantized dilated weights are not supported)"
+            let wRaw ← match wc.float64s with
+              | .ok vs => pure vs
+              | .error e => throw s!"{ctx}: dilated Conv weight '{inps[1]!}' must be a constant float tensor ({e})"
+            if wc.isFromSafeTensors && !sfCounted.contains inps[1]! then
+              sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+            let (bVid?, bShape?) ←
+              if hasBiasInp then
+                let (bv, vmB, tmB, ndsB, nidB, sfcB, sfsB) ←
+                  materializeFloatConst inps[2]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+                valOf := vmB; tyOf := tmB; nodes := ndsB; nextId := nidB; sfUsed := sfcB; sfCounted := sfsB
+                let bTy ← getTy tyOf bv ctx
+                pure (some bv, some bTy.shape)
+              else
+                pure (none, none)
+            let plan ← match planConvWave6 nd.attributes xTy0.shape wc.dims bShape? with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let wExp ← match expandDilatedConvWeightWave6 plan wRaw with
+              | .ok we => pure we
+              | .error e => throw s!"{ctx}: {e}"
+            let (outVid, steps, nid') ← match buildConvEmitWave6Steps plan xVid0 xTy0.dtype none (some wExp) bVid? nextId with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
+            nextId := nid'
+            valOf := setAssoc valOf out0 outVid
+          else
+            let (wVid0, vmW, tmW, ndsW, nidW, sfcW, sfsW) ←
+              materializeFloatConst inps[1]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+            valOf := vmW; tyOf := tmW; nodes := ndsW; nextId := nidW; sfUsed := sfcW; sfCounted := sfsW
+            let wTy0 ← getTy tyOf wVid0 ctx
+            let (bVid?, bShape?) ←
+              if hasBiasInp then
+                let (bv, vmB, tmB, ndsB, nidB, sfcB, sfsB) ←
+                  materializeFloatConst inps[2]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+                valOf := vmB; tyOf := tmB; nodes := ndsB; nextId := nidB; sfUsed := sfcB; sfCounted := sfsB
+                let bTy ← getTy tyOf bv ctx
+                pure (some bv, some bTy.shape)
+              else
+                pure (none, none)
+            let plan ← match planConvWave6 nd.attributes xTy0.shape wTy0.shape bShape? with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let (outVid, steps, nid') ← match buildConvEmitWave6Steps plan xVid0 xTy0.dtype (some (wVid0, wTy0.dtype)) none bVid? nextId with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
+            nextId := nid'
+            valOf := setAssoc valOf out0 outVid
+        | .convTranspose =>
+          if inps.size < 2 then
+            throw s!"{ctx}: ConvTranspose requires at least 2 inputs (X, W)"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (outVid, steps, nid', sfc', sfs') ←
+            match buildConvTransposeWave6Steps nd.attributes inps opts.allowViewOps consts xVid0 xTy0 nextId sfUsed sfCounted with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
+          valOf := setAssoc valOf out0 outVid
+    | .pool poolOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        -- Proof-gated Wave 6 pooling lowering (`MaxPool`, `AveragePool`, `GlobalAveragePool`,
+        -- `GlobalMaxPool`): plan/shape + emitted step (`buildLocalPoolWave6Steps`,
+        -- `buildGlobalPoolWave6Steps`) validated by `Vane.Proofs.wave6_pool_sound`.
         if inps.size != 1 then throw s!"{ctx}: expected 1 input"
         let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        let defaultPerm : Array Int := Array.ofFn (n := rank) fun i => ((rank - 1 - i.val) : Int)
-        let perm64 := (nd.attrInts? "perm").getD defaultPerm
-        if perm64.size != rank then
-          throw s!"{ctx}: perm must have length {rank}, got {perm64.toList}"
-        let mut perm : Array Nat := Array.mkEmpty rank
-        let mut seen : Array Bool := Array.replicate rank false
-        for p in perm64 do
-          if p < 0 || p >= (rank : Int) || seen[p.toNat]! then
-            throw s!"{ctx}: invalid permutation {perm64.toList}"
-          seen := seen.set! p.toNat true
-          perm := perm.push p.toNat
-        let outShape := perm.map fun a => xTy.shape[a]!
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.transpose perm), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Concat" =>
-        if inps.size < 2 then throw s!"{ctx}: Concat requires at least 2 inputs, got {inps.size}"
-        let some axAttr := nd.attr? "axis"
-          | throw s!"{ctx}: Concat missing required axis attribute"
-        let mut cInps : Array ValueId := Array.mkEmpty inps.size
-        let mut cTys : Array TensorType := Array.mkEmpty inps.size
-        for nm in inps do
-          let (v, ty) ← lookupRuntime valOf tyOf nm ctx
-          cInps := cInps.push v
-          cTys := cTys.push ty
-        let rank := cTys[0]!.shape.size
-        for i in [1:cTys.size] do
-          if cTys[i]!.shape.size != rank then
-            throw s!"{ctx}: Concat input[{i}] rank {cTys[i]!.shape.size} != input[0] rank {rank}"
-        if rank != 4 && rank != 3 && rank != 2 then
-          throw s!"{ctx}: Concat requires 4D, 3D, or 2D inputs, got rank {rank}"
-        let axInt := if axAttr.i < 0 then axAttr.i + (rank : Int) else axAttr.i
-        if axInt < 0 || axInt >= (rank : Int) then
-          throw s!"{ctx}: Concat axis {axAttr.i} out of range for rank {rank}"
-        let axis := axInt.toNat
-        if rank == 3 && axis != 2 then
-          throw s!"{ctx}: 3D Concat axis {axAttr.i} not supported (only last axis 2/-1 is supported on 3D [H,M,K])"
-        let mut sumDim : Nat := 0
-        for ty in cTys do sumDim := sumDim + ty.shape[axis]!
-        let outShape := cTys[0]!.shape.set! axis sumDim
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.concat axis), inputs := cInps, outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Reshape" =>
-        if inps.size != 2 then throw s!"{ctx}: Reshape requires 2 inputs (data, shape)"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let some sc := lookupAssoc consts inps[1]!
-          | throw s!"{ctx}: Reshape target shape '{inps[1]!}' must be a constant int64 tensor"
-        let rawTarget ← sc.int64s
-        let allowZero := nd.attrInt "allowzero" 0 != 0
-        let outShape ← resolveReshapeShapeIR xTy.shape rawTarget allowZero ctx
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.reshape outShape), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Flatten" =>
-        if inps.size != 1 then throw s!"{ctx}: Flatten requires 1 input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let ax0 := nd.attrInt "axis" 1
-        let (d0, d1) ← match computeFlattenShape xTy.shape ax0 with
-          | .ok p => pure p
-          | .error e => throw s!"{ctx}: {e}"
-        if d0 != 1 then
-          throw s!"{ctx}: Flatten on {xTy.shape.toList} with axis={ax0} produces batch dimension {d0} != 1 (only [1, C] output is supported)"
-        let outShape := #[1, d1]
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.reshape outShape), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
-        valOf := setAssoc valOf out0 outVid
-
-      | "Slice" =>
-        if inps.size < 1 then throw s!"{ctx}: Slice missing data input"
-        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
-        let rank := xTy.shape.size
-        if rank != 4 && rank != 3 && rank != 2 then
-          throw s!"{ctx}: Slice requires 4D, 3D, or 2D input, got rank {rank}"
-        let (starts, ends, axes0, steps0) ←
-          if inps.size >= 3 then
-            let readI64 := fun (slot : Nat) (label : String) => do
-              let nm := inps[slot]!
-              let some cs := lookupAssoc consts nm
-                | throw s!"{ctx}: Slice {label} '{nm}' must be a constant int64 tensor"
-              cs.int64s
-            let st ← readI64 1 "starts"
-            let en ← readI64 2 "ends"
-            let ax ← if inps.size >= 4 && !inps[3]!.isEmpty then readI64 3 "axes" else pure #[]
-            let sp ← if inps.size >= 5 && !inps[4]!.isEmpty then readI64 4 "steps" else pure #[]
-            pure (st, en, ax, sp)
+        match poolOp with
+        | .maxPool | .averagePool =>
+          let kind : PoolKind := match poolOp with | .maxPool => .max | _ => .avg
+          let plan ← match planLocalPoolWave6 opts.target kind nd.attributes xTy.shape with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let (outVid, steps, nid') := buildLocalPoolWave6Steps plan xVid nextId
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'
+          valOf := setAssoc valOf out0 outVid
+        | .globalAveragePool | .globalMaxPool =>
+          let isMax : Bool := match poolOp with | .globalMaxPool => true | _ => false
+          let plan ← match planGlobalPoolWave6 isMax xTy.shape with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let (outVid, steps, nid') := buildGlobalPoolWave6Steps plan xVid nextId
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'
+          valOf := setAssoc valOf out0 outVid
+    | .linear linOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        -- Proof-gated Wave 6 linear lowering (`Gemm`, `MatMul`):
+        -- plan/shape + core emitted steps (`buildGemmCoreWave6Steps`,
+        -- `buildStaticMatMulCoreWave6Steps`, `buildDynamicMatMulWave6Steps`) validated by
+        -- `Vane.Proofs.wave6_linear_sound`.
+        -- Outside semantic proof scope: host-side FP64 weight transposition / alpha-beta packing
+        -- for `Gemm` and static-weight `MatMul`, and head-stacked 4D (`H_a = H_b = 1`) dynamic `MatMul`.
+        match linOp with
+        | .gemm =>
+          if inps.size < 2 then throw s!"{ctx}: expected at least 2 inputs"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (outVid, steps, nid', sfc', sfs') ←
+            match buildGemmWave6Steps nd.attributes inps xVid xTy consts nextId sfUsed sfCounted with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
+          valOf := setAssoc valOf out0 outVid
+        | .matMul =>
+          if inps.size != 2 then throw s!"{ctx}: expected 2 inputs, got {inps.size}"
+          match lookupAssoc consts inps[1]! with
+          | some bc =>
+            let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let (outVid, steps, nid', sfc', sfs') ←
+              match buildStaticMatMulWave6Steps xVid xTy bc inps[1]! nextId sfUsed sfCounted with
+              | .ok r => pure r
+              | .error e => throw s!"{ctx}: {e}"
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
+            nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
+            valOf := setAssoc valOf out0 outVid
+          | none =>
+            if (lookupAssoc consts inps[0]!).isSome then
+              throw s!"{ctx}: constant LHS with dynamic RHS in MatMul is not supported"
+            let (aVid, aTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+            let (bVid, bTy) ← lookupRuntime valOf tyOf inps[1]! ctx
+            let plan ← match planDynamicMatMulWave6 aTy.shape bTy.shape with
+              | .ok p => pure p
+              | .error e => throw s!"{ctx}: {e}"
+            let (outVid, steps, nid') := buildDynamicMatMulWave6Steps plan aVid bVid nextId
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
+            nextId := nid'
+            valOf := setAssoc valOf out0 outVid
+    | .norm normOp =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        -- Proof-gated Wave 6 normalization lowering (`BatchNormalization`, `LayerNormalization`,
+        -- `RMSNormalization`, `SimplifiedLayerNormalization`, `InstanceNormalization`,
+        -- `GroupNormalization`):
+        -- plans/shapes + fixed 4D `decomposeNode` structural pinning validated by
+        -- `Vane.Proofs.wave6_batchNorm_sound` and `wave6_layerRmsNorm_sound`; 6/7-step spatial
+        -- norm core (`buildSpatialNormCoreWave6Steps`) + `GroupNormalization` reshape element-count
+        -- preservation validated by `Vane.Proofs.wave6_instanceGroupNorm_sound`.
+        -- Outside semantic proof scope: `GroupNormalization` (`G < C`) reshape wrapper,
+        -- `InstanceNormalization`/`GroupNormalization` per-channel affine tails, `BatchNormalization`
+        -- host-side `computeBNAffineF64`, and 3D BN reshape wrapper.
+        match normOp with
+        | .batchNorm =>
+          if inps.size < 5 then throw s!"{ctx}: expected 5 inputs (X, scale, B, mean, var)"
+          let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let plan ← match planBatchNormWave6 nd.attributes xTy0.shape inps.size with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let (xVid, xTy) ←
+            if plan.is3D then
+              match findBypassedReshape4D nodes tyOf xVid0 plan.x4Shape with
+              | some pair => pure pair
+              | none =>
+                let x4Vid := nextId; nextId := nextId + 1
+                let x4Ty : TensorType := { shape := plan.x4Shape, dtype := xTy0.dtype }
+                nodes := nodes.push {
+                  name := s!"{lbl}_in4d"
+                  op := .core (.reshape x4Ty.shape)
+                  inputs := #[xVid0]
+                  outputs := #[(x4Vid, x4Ty)]
+                }
+                tyOf := tyOf.push (x4Vid, x4Ty)
+                pure (x4Vid, x4Ty)
+            else
+              pure (xVid0, xTy0)
+          let mut bnInps : Array ValueId := #[xVid]
+          for slot in [1:5] do
+            let slotName := inps[slot]!
+            let (cv, vm, tm, nds, nid, sfc, sfs) ←
+              materializeFloatConst slotName consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+            valOf := vm; tyOf := tm; nodes := nds; nextId := nid; sfUsed := sfc; sfCounted := sfs
+            bnInps := bnInps.push cv
+          let bnOutVid := nextId; nextId := nextId + 1
+          if plan.is3D then
+            nodes := nodes.push {
+              name := s!"{lbl}_bn"
+              op := plan.highOp
+              inputs := bnInps
+              outputs := #[(bnOutVid, xTy)]
+            }
+            tyOf := tyOf.push (bnOutVid, xTy)
+            let out3Vid := nextId; nextId := nextId + 1
+            nodes := nodes.push {
+              name := lbl
+              op := .core (.reshape xTy0.shape)
+              inputs := #[bnOutVid]
+              outputs := #[(out3Vid, xTy0)]
+            }
+            tyOf := tyOf.push (out3Vid, xTy0)
+            valOf := setAssoc valOf out0 out3Vid
           else
-            let some st := nd.attrInts? "starts" | throw s!"{ctx}: Slice missing starts"
-            let some en := nd.attrInts? "ends" | throw s!"{ctx}: Slice missing ends"
-            let ax := (nd.attrInts? "axes").getD #[]
-            pure (st, en, ax, #[])
-        if starts.size != ends.size || starts.isEmpty then
-          throw s!"{ctx}: Slice starts ({starts.size}) and ends ({ends.size}) length mismatch"
-        let axes : Array Int ←
-          if axes0.isEmpty then pure (Array.ofFn (n := starts.size) fun i => (i.val : Int))
-          else if axes0.size != starts.size then throw s!"{ctx}: Slice axes length {axes0.size} != starts length {starts.size}"
-          else pure axes0
-        let steps : Array Int ←
-          if steps0.isEmpty then pure (Array.replicate starts.size (1 : Int))
-          else if steps0.size != starts.size then throw s!"{ctx}: Slice steps length {steps0.size} != starts length {starts.size}"
-          else pure steps0
-
-        let mut beg := Array.replicate rank 0
-        let mut en := xTy.shape
-        let mut st := Array.replicate rank 1
-        let mut seen := Array.replicate rank false
-        for i in [:starts.size] do
-          let axRaw := axes[i]!
-          let axInt := if axRaw < 0 then axRaw + (rank : Int) else axRaw
-          if axInt < 0 || axInt >= (rank : Int) then
-            throw s!"{ctx}: Slice axis {axRaw} out of range [0,{rank - 1}] for rank-{rank} input"
-          let onnxAx := axInt.toNat
-          if seen[onnxAx]! then throw s!"{ctx}: Slice duplicate axis {onnxAx}"
-          seen := seen.set! onnxAx true
-          if rank == 3 && onnxAx != 2 then
-            throw s!"{ctx}: 3D Slice axis {axRaw} not supported (only last axis 2/-1 is supported on 3D [H,M,K])"
-          let stInt := steps[i]!
-          if stInt <= 0 then throw s!"{ctx}: Slice step {stInt} must be > 0"
-          let dim : Int := (xTy.shape[onnxAx]! : Int)
-          let mut s := starts[i]!
-          let mut e := ends[i]!
-          if s < 0 then s := s + dim
-          if e < 0 then e := e + dim
-          if s < 0 then s := 0 else if s > dim then s := dim
-          if e < 0 then e := 0 else if e > dim then e := dim
-          if e <= s then throw s!"{ctx}: Slice on axis {onnxAx} produces empty range [{s},{e})"
-          beg := beg.set! onnxAx s.toNat
-          en := en.set! onnxAx e.toNat
-          st := st.set! onnxAx stInt.toNat
-        let outShape := (sliceShape xTy.shape.toList beg en st).toArray
-        let outVid := nextId; nextId := nextId + 1
-        let outTy : TensorType := { shape := outShape, dtype := .fp16 }
-        nodes := nodes.push {
-          name := lbl, op := .core (.slice beg en st), inputs := #[xVid], outputs := #[(outVid, outTy)]
-        }
-        tyOf := tyOf.push (outVid, outTy)
+            nodes := nodes.push {
+              name := lbl
+              op := plan.highOp
+              inputs := bnInps
+              outputs := #[(bnOutVid, xTy)]
+            }
+            tyOf := tyOf.push (bnOutVid, xTy)
+            valOf := setAssoc valOf out0 bnOutVid
+        | .layerNorm =>
+          if inps.size < 2 then throw s!"{ctx}: LayerNormalization requires at least 2 inputs (X, Scale[, B])"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let hasBias := inps.size >= 3 && !inps[2]!.isEmpty
+          let plan ← match planLayerNormWave6 nd.attributes xTy.shape inps.size hasBias with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let mut lnInps : Array ValueId := #[xVid]
+          let (scVid, vm1, tm1, nds1, nid1, sfc1, sfs1) ←
+            match lookupAssoc valOf inps[1]! with
+            | some sv => pure (sv, valOf, tyOf, nodes, nextId, sfUsed, sfCounted)
+            | none =>
+              materializeFloatConst inps[1]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+          valOf := vm1; tyOf := tm1; nodes := nds1; nextId := nid1; sfUsed := sfc1; sfCounted := sfs1
+          lnInps := lnInps.push scVid
+          if hasBias then
+            let (bVid, vm2, tm2, nds2, nid2, sfc2, sfs2) ←
+              match lookupAssoc valOf inps[2]! with
+              | some bv => pure (bv, valOf, tyOf, nodes, nextId, sfUsed, sfCounted)
+              | none =>
+                materializeFloatConst inps[2]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+            valOf := vm2; tyOf := tm2; nodes := nds2; nextId := nid2; sfUsed := sfc2; sfCounted := sfs2
+            lnInps := lnInps.push bVid
+          let yVid := nextId; nextId := nextId + 1
+          let mut lnOuts : Array (ValueId × TensorType) := #[(yVid, xTy)]
+          tyOf := tyOf.push (yVid, xTy)
+          valOf := setAssoc valOf out0 yVid
+          let redTy : TensorType := { shape := plan.redShape, dtype := .fp16 }
+          let hasMean := nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty
+          let hasInvStd := nd.outputs.size >= 3 && !nd.outputs[2]!.isEmpty
+          if hasMean || hasInvStd then
+            let mVid := nextId; nextId := nextId + 1
+            lnOuts := lnOuts.push (mVid, redTy)
+            tyOf := tyOf.push (mVid, redTy)
+            if hasMean then
+              valOf := setAssoc valOf nd.outputs[1]! mVid
+          if hasInvStd then
+            let isVid := nextId; nextId := nextId + 1
+            lnOuts := lnOuts.push (isVid, redTy)
+            tyOf := tyOf.push (isVid, redTy)
+            valOf := setAssoc valOf nd.outputs[2]! isVid
+          nodes := nodes.push {
+            name := lbl
+            op := plan.highOp
+            inputs := lnInps
+            outputs := lnOuts
+          }
+        | .rmsNorm | .simplifiedLayerNorm =>
+          let isSimp : Bool := match normOp with | .simplifiedLayerNorm => true | _ => false
+          let opName := if isSimp then "SimplifiedLayerNormalization" else "RMSNormalization"
+          if inps.size != 2 || inps[1]!.isEmpty then
+            throw s!"{ctx}: {opName} requires 2 inputs (X, Scale)"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let scName := inps[1]!
+          let scShape ← match lookupAssoc valOf scName with
+            | some sv =>
+              let svTy ← getTy tyOf sv ctx
+              pure svTy.shape
+            | none =>
+              let some cs := lookupAssoc consts scName
+                | throw s!"{ctx}: unknown scale '{scName}'"
+              pure cs.dims
+          let nonEmptyOuts := nd.outputs.map fun s => !s.isEmpty
+          let plan ← match planRmsNormWave6 isSimp nd.attributes xTy.shape scShape nonEmptyOuts with
+            | .ok p => pure p
+            | .error e => throw s!"{ctx}: {e}"
+          let scVid ← match lookupAssoc valOf scName with
+            | some sv =>
+              let svTy ← getTy tyOf sv ctx
+              if svTy.numElems > 1 && svTy.shape != plan.scaleCanonShape then
+                let rsVid := nextId; nextId := nextId + 1
+                let rsTy : TensorType := { shape := plan.scaleCanonShape, dtype := svTy.dtype }
+                nodes := nodes.push {
+                  name := s!"{lbl}_scale_canon"
+                  op := .core (.reshape plan.scaleCanonShape)
+                  inputs := #[sv]
+                  outputs := #[(rsVid, rsTy)]
+                }
+                tyOf := tyOf.push (rsVid, rsTy)
+                pure rsVid
+              else
+                pure sv
+            | none =>
+              let some cs := lookupAssoc consts scName
+                | throw s!"{ctx}: unknown scale '{scName}'"
+              let vals ← cs.float64s
+              if cs.isFromSafeTensors && !sfCounted.contains scName then
+                sfUsed := sfUsed + 1; sfCounted := sfCounted.push scName
+              let scShapeOut : Array Nat := if vals.size == 1 then #[] else plan.scaleCanonShape
+              let sv := nextId; nextId := nextId + 1
+              let scTy : TensorType := { shape := scShapeOut, dtype := .f32 }
+              nodes := nodes.push {
+                name := scName
+                op := .core (.const (.f32 vals))
+                inputs := #[]
+                outputs := #[(sv, scTy)]
+              }
+              tyOf := tyOf.push (sv, scTy)
+              pure sv
+          let yVid := nextId; nextId := nextId + 1
+          let mut rnOuts : Array (ValueId × TensorType) := #[(yVid, xTy)]
+          tyOf := tyOf.push (yVid, xTy)
+          valOf := setAssoc valOf out0 yVid
+          if plan.hasInvStdOut then
+            let redTy : TensorType := { shape := plan.redShape, dtype := xTy.dtype }
+            let isVid := nextId; nextId := nextId + 1
+            rnOuts := rnOuts.push (isVid, redTy)
+            tyOf := tyOf.push (isVid, redTy)
+            valOf := setAssoc valOf nd.outputs[1]! isVid
+          nodes := nodes.push {
+            name := lbl
+            op := plan.highOp
+            inputs := #[xVid, scVid]
+            outputs := rnOuts
+          }
+        | .instanceNorm | .groupNorm =>
+          let isGroup : Bool := match normOp with | .groupNorm => true | _ => false
+          let opName := if isGroup then "GroupNormalization" else "InstanceNormalization"
+          if inps.size != 3 || inps[0]!.isEmpty || inps[1]!.isEmpty || inps[2]!.isEmpty then
+            throw s!"{ctx}: {opName} requires 3 non-empty inputs (X, scale, B), got {inps.size}"
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (outVid, steps, nid', sfc', sfs') ←
+            match buildInstanceOrGroupNormWave6Steps isGroup nd.attributes inps nd.outputs opts.allowViewOps xVid xTy consts valOf tyOf nextId sfUsed sfCounted with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+          nodes := nodes'
+          tyOf := tyOf'
+          nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
+          valOf := setAssoc valOf out0 outVid
+    | .gather =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        -- Proof-gated Wave 6 `Gather` lowering (constant folding + verified runtime 4D gather):
+        -- output shape, contiguous-run coalescing, and direct axis-run step builder
+        -- (`buildAxisGatherRunsWave6Steps`, incl. full-axis passthrough & repeated-slice reuse)
+        -- validated against independent 4D `Gather` semantics by `Vane.Proofs.wave6_gather_sound`.
+        -- Outside semantic proof scope: host-side constant-data folding and unaligned axis-3 tiled
+        -- H<->W transpose `Gather` (`emitGatherAxis3TiledWave6Steps`).
+        if inps.size != 2 || inps[0]!.isEmpty || inps[1]!.isEmpty then
+          throw s!"{ctx}: Gather requires 2 non-empty inputs (data, indices), got {inps.size}"
+        let some idxCs := lookupAssoc consts inps[1]!
+          | throw s!"{ctx}: Gather indices '{inps[1]!}' must be a constant integer tensor (dynamic Gather indices are not supported)"
+        if idxCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+          sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+        let rawIdx ← idxCs.int64s
+        let idxTotal ← match shapeProductChecked idxCs.dims "Gather indices" with
+          | .ok n => pure n
+          | .error e => throw s!"{ctx}: {e}"
+        if idxTotal == 0 then
+          throw s!"{ctx}: Gather indices must be non-empty (got shape {idxCs.dims.toList})"
+        if rawIdx.size != idxTotal then
+          throw s!"{ctx}: Gather indices element count {rawIdx.size} != shape product {idxTotal}"
+        match lookupAssoc consts inps[0]! with
+        | some dataCs =>
+          if dataCs.isFromSafeTensors && !sfCounted.contains inps[0]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[0]!
+          let folded ← match buildGatherConstWave6 nd.attributes out0 dataCs idxCs.dims rawIdx with
+            | .ok c => pure c
+            | .error e => throw s!"{ctx}: {e}"
+          consts := setAssoc consts out0 folded
+          elidedCount := elidedCount + 1
+        | none =>
+          let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+          let (outVid?, steps, nid') ←
+            match buildGatherRuntimeWave6Steps nd.attributes xVid xTy idxCs.dims rawIdx opts.allowViewOps nextId with
+            | .ok r => pure r
+            | .error e => throw s!"{ctx}: {e}"
+          match outVid? with
+          | none =>
+            aliases := setAssoc aliases out0 inps[0]!
+            elidedCount := elidedCount + 1
+          | some outVid =>
+            let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+            nodes := nodes'
+            tyOf := tyOf'
+            nextId := nid'
+            valOf := setAssoc valOf out0 outVid
+    | .dequantizeLinear =>
+        let (inps, out0) ← requireVerifiedNodeOut nd aliases ctx
+        -- Proof-gated Wave 6 `DequantizeLinear` lowering:
+        -- plan/shape/zero-point expansion + 2-node step emission (`dequantizeLinearStepsWave6`)
+        -- validated by `Vane.Proofs.wave6_dequantizeLinear_sound`.
+        -- Outside semantic proof scope: host-side `QuantWeightSpec.materializeExactScales`.
+        let (outVid, steps, nid') ←
+          match buildDequantizeLinearWave6Steps nd.attributes inps consts nextId with
+          | .ok r => pure r
+          | .error e => throw s!"{ctx}: {e}"
+        let (nodes', tyOf') := emitWave6NodeSteps lbl steps nodes tyOf
+        nodes := nodes'
+        tyOf := tyOf'
+        nextId := nid'
         valOf := setAssoc valOf out0 outVid
 
-      | other =>
-        throw s!"{ctx}: unsupported ONNX operator '{other}'"
+  let mut outVids : Array ValueId := Array.mkEmpty g.outputs.size
+  for oi in [:g.outputs.size] do
+    let graphOutputName := resolveAliasStr aliases g.outputs[oi]!.name
+    let ov ← match lookupAssoc valOf graphOutputName with
+      | some v => pure v
+      | none =>
+        match lookupAssoc consts graphOutputName with
+        | some cs =>
+          let (in0Vid, _, in0Ty) := ssaInputs[0]!
+          let (vOut, nds', tm', nid', sfc', sfs') ← materializeFoldedConstOutputIR
+            graphOutputName oi cs in0Vid in0Ty nodes tyOf nextId sfUsed sfCounted
+          nodes := nds'; tyOf := tm'; nextId := nid'; sfUsed := sfc'; sfCounted := sfs'
+          pure vOut
+        | none =>
+          throw s!"graph output[{oi}]: unknown runtime tensor '{graphOutputName}' (missing producer or constant)"
+    outVids := outVids.push ov
 
-  let graphOutputName := resolveAliasStr aliases g.outputs[0]!.name
-  let (outVid, _) ← lookupRuntime valOf tyOf graphOutputName "graph output"
+  if nodes.isEmpty then
+    let mut copiedOuts : Array ValueId := Array.mkEmpty outVids.size
+    for oi in [:outVids.size] do
+      let srcVid := outVids[oi]!
+      let srcTy ← getTy tyOf srcVid s!"graph output[{oi}]"
+      let dstVid := nextId; nextId := nextId + 1
+      nodes := nodes.push {
+        name := s!"{g.outputs[oi]!.name}_copy"
+        op := .core (.lut .copy)
+        inputs := #[srcVid]
+        outputs := #[(dstVid, srcTy)]
+      }
+      tyOf := tyOf.push (dstVid, srcTy)
+      copiedOuts := copiedOuts.push dstVid
+    outVids := copiedOuts
 
   let highGraph : SSAGraph HighOp := {
     target := opts.target
     inputs := ssaInputs
     nodes := nodes
-    outputs := #[outVid]
+    outputs := outVids
   }
   pure (highGraph, elidedCount, sfUsed)
 
 -- ============================================================================
--- End-to-End ONNX -> HighOp -> CoreOp -> GraphSpec Lowering
+-- End-to-End ONNX -> L1 TensorIR -> L2 AneIR -> L3 MachineIR -> L4 SyncAndEmit
 -- ============================================================================
 
-/-- Lower a decoded `OnnxModel` through `SSAGraph HighOp` → `runStandardPipeline` → `SSAGraph CoreOp`
-    → `Vane.Graph.GraphSpec` and `LowerSummary`. -/
-def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do
+/-- Lower a sealed `VerifiedOnnxModel` through L1 (`TensorIR`) → L2 (`AneIR`) into a verified `LowerResult`. -/
+def lowerOnnx (model : VerifiedOnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do
   let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts
   let pipeCfg : PassConfig := {
     enableFusion := !opts.noFuse
@@ -1421,242 +3476,73 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     quantize := opts.quantize
   }
   let pipeRes ← runStandardPipeline highGraph pipeCfg
-  let bridged ← coreGraphToGraphSpec pipeRes.coreGraph opts.placement opts.stripMode opts.allowViewOps
+  let outNames := model.graph.outputs.map fun o => o.name
+  let aneProg ← Vane.Backend.LayoutSelect.lowerCoreToAne pipeRes.coreGraph {
+    placement := opts.placement
+    allowViewOps := opts.allowViewOps
+    outputNames := outNames
+  }
 
-  -- Validate lowered output ONNX shape against declared static output dimensions (if any).
-  let declOut := model.graph.outputs[0]!
-  let outLogical := bridged.outputLogicalShape
-  if declOut.hasShape && !declOut.dims.isEmpty then
-    if outLogical.size != declOut.dims.size then
-      throw s!"graph output '{declOut.name}': lowered ONNX shape {outLogical.toList} (rank {outLogical.size}) != declared output rank {declOut.dims.size}"
-    for i in [:declOut.dims.size] do
-      let d := declOut.dims[i]!
-      if d.hasValue && d.value > 0 then
-        if outLogical[i]! != d.value.toNat then
-          throw s!"graph output '{declOut.name}': lowered ONNX shape {outLogical.toList} != declared output dim[{i}]={d.value}"
+  -- Validate lowered output ONNX shapes against declared static output dimensions for ALL outputs.
+  let mut outShapes4D : Array Shape4D := Array.mkEmpty model.graph.outputs.size
+  for oi in [:model.graph.outputs.size] do
+    let declOut := model.graph.outputs[oi]!
+    let outLogical := aneProg.outputLogicalShapes[oi]!
+    if declOut.hasShape && !declOut.dims.isEmpty then
+      if outLogical.size != declOut.dims.size then
+        throw s!"graph output '{declOut.name}': lowered ONNX shape {outLogical.toList} (rank {outLogical.size}) != declared output rank {declOut.dims.size}"
+      for i in [:declOut.dims.size] do
+        let d := declOut.dims[i]!
+        if d.hasValue && d.value > 0 then
+          if outLogical[i]! != d.value.toNat then
+            throw s!"graph output '{declOut.name}': lowered ONNX shape {outLogical.toList} != declared output dim[{i}]={d.value}"
+    let oSh4 ← logicalToShape4D outLogical s!"graph output '{declOut.name}'"
+    outShapes4D := outShapes4D.push oSh4
+
+  let gInputs : Array GraphInput := aneProg.graph.inputs.map fun (_, nm, ty) =>
+    let sh := (tensorTypeToShape4D ty nm).toOption.getD { n := 1, c := 1, h := 1, w := 1 }
+    { name := nm, shape := shape4DToDims sh }
 
   let summary : LowerSummary := {
     target := opts.target
     placement := opts.placement
-    inputs := bridged.spec.inputs
-    output := bridged.outputId
-    outputShape := bridged.outputShape
+    inputs := gInputs
+    output := outNames[0]!
+    outputShape := outShapes4D[0]!
+    outputs := outNames
+    outputShapes := outShapes4D
     onnxNodeCount := model.graph.nodes.size
-    nodeCount := bridged.spec.nodes.size
+    nodeCount := aneProg.graph.nodes.size
     fusedBnCount := pipeRes.stats.fusedBnCount
     fusedActCount := pipeRes.stats.fusedActCount
     fusedMatmulCount := pipeRes.stats.fusedMatmulCount
     elidedCount := decodeElided + pipeRes.stats.elidedCount
-    weightCount := bridged.weightCount
-    weightBytes := bridged.weightBytes
+    weightCount := aneProg.weightCount
+    weightBytes := aneProg.weightBytes
     safeTensorsUsed := sfUsed
     quantizedConvCount := pipeRes.stats.quantizedConvCount
     warnings := #[]
   }
 
   pure {
-    spec := bridged.spec
     summary := summary
     highGraph := pipeRes.highGraph
     coreGraph := pipeRes.coreGraph
+    aneProgram := aneProg
   }
 
-/-- Lower an `OnnxModel` in memory and compile it directly into a verified HWX + 4 LOAD sections. -/
-def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
+/-- Lower a sealed `VerifiedOnnxModel` directly through L1 (`TensorIR`) → L2 (`AneIR` + SOK + rolling cascades) →
+    L3 (`MachineIR` + `MemoryPlan`) → L4 (`SyncAndEmit`) into a verified HWX + 4 LOAD sections.
+    Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
+def compileOnnx (model : VerifiedOnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
   let lowered ← lowerOnnx model opts
-  let compiled ← compileGraph lowered.spec
-  pure { lowered := lowered, compiled := compiled }
-
--- ============================================================================
--- Optional `graph.json` + fp16 Weight `.bin` Exporter (`--emit-graph-dir`)
--- ============================================================================
-
-private def floatToJson (f : Float) : Json :=
-  Lean.toJson f
-
-private def lutSpecToJson (spec : LutSpec) : Json :=
-  match spec with
-  | .clip lo hi =>
-    Json.mkObj [("name", Json.str "clip"), ("lo", floatToJson lo), ("hi", floatToJson hi)]
-  | .leakyRelu alpha =>
-    Json.mkObj [("name", Json.str "leaky_relu"), ("alpha", floatToJson alpha)]
-  | .threshold a =>
-    Json.mkObj [("name", Json.str "threshold"), ("scalar", floatToJson a)]
-  | .thresholdedRelu a =>
-    Json.mkObj [("name", Json.str "thresholded_relu"), ("alpha", floatToJson a)]
-  | .hardSigmoid alpha beta =>
-    Json.mkObj [("name", Json.str "hard_sigmoid"), ("alpha", floatToJson alpha), ("beta", floatToJson beta)]
-  | .clampMax v =>
-    Json.mkObj [("name", Json.str "clamp_max"), ("scalar", floatToJson v)]
-  | .clampMin v =>
-    Json.mkObj [("name", Json.str "clamp_min"), ("scalar", floatToJson v)]
-  | .elu alpha =>
-    Json.mkObj [("name", Json.str "elu"), ("alpha", floatToJson alpha)]
-  | .scaledTanh alpha beta =>
-    Json.mkObj [("name", Json.str "scaled_tanh"), ("alpha", floatToJson alpha), ("beta", floatToJson beta)]
-  | .rsqrt eps =>
-    if eps == 0.0 then Json.str "rsqrt"
-    else Json.mkObj [("name", Json.str "rsqrt"), ("eps", floatToJson eps)]
-  | other => Json.str other.name
-
-private def neActSpecToJson : NeActSpec → Json
-  | .relu => Json.str "relu"
-  | .copy => Json.str "copy"
-  | .lut s => lutSpecToJson s
-
-private def convActFields (act : ConvActivation) : List (String × Json) :=
-  match act with
-  | .none => []
-  | .relu => [("relu", Json.bool true)]
-  | .lut s => [("act", lutSpecToJson s)]
-
-/-- Write a lowered `LowerResult` to `outDir` as `graph.json` + little-endian fp16 weight `.bin` files
-    compatible with both `vane compile-graph` and `vane-runner gen-graph`. -/
-def emitGraphDir (outDir : System.FilePath) (res : LowerResult) : IO (Except String Unit) := do
-  try
-    IO.FS.createDirAll outDir
-  catch e =>
-    return .error s!"create graph dir '{outDir}': {e}"
-
-  let spec := res.spec
-  let mut nodeJsons : Array Json := Array.mkEmpty spec.nodes.size
-
-  for nd in spec.nodes do
-    let baseFields : List (String × Json) := [
-      ("id", Json.str nd.id),
-      ("inputs", Json.arr (nd.inputs.map Json.str))
-    ]
-    let placeFields : List (String × Json) := match nd.outPlacement with
-      | some p => [("out_placement", Json.str p.name)]
-      | none => []
-
-    let opFields : List (String × Json) ← match nd.op with
-      | .conv1x1 cin cout weights bias? act quant? | .linear cin cout weights bias? act quant? =>
-        if quant?.isSome then
-          return .error s!"emitGraphDir: quantized node '{nd.id}' is not supported by fp16 graph export"
-        let opNm := match nd.op with | .linear .. => "linear" | _ => "conv1x1"
-        let wFile := s!"{nd.id}_weights.bin"
-        try IO.FS.writeBinFile (outDir / wFile) weights
-        catch e => return .error s!"write '{wFile}': {e}"
-        let bFields ← match bias? with
-          | some bb =>
-            let bFile := s!"{nd.id}_bias.bin"
-            try IO.FS.writeBinFile (outDir / bFile) bb
-            catch e => return .error s!"write '{bFile}': {e}"
-            pure [("bias", Json.str bFile)]
-          | none => pure []
-        pure ([
-          ("op", Json.str opNm),
-          ("cin", Json.num cin),
-          ("cout", Json.num cout),
-          ("weights", Json.str wFile)
-        ] ++ bFields ++ convActFields act)
-      | .conv3x3 mode cin cout stride pad weights bias? act quant? =>
-        if quant?.isSome then
-          return .error s!"emitGraphDir: quantized node '{nd.id}' is not supported by fp16 graph export"
-        let wFile := s!"{nd.id}_weights.bin"
-        try IO.FS.writeBinFile (outDir / wFile) weights
-        catch e => return .error s!"write '{wFile}': {e}"
-        let bFields ← match bias? with
-          | some bb =>
-            let bFile := s!"{nd.id}_bias.bin"
-            try IO.FS.writeBinFile (outDir / bFile) bb
-            catch e => return .error s!"write '{bFile}': {e}"
-            pure [("bias", Json.str bFile)]
-          | none => pure []
-        pure ([
-          ("op", Json.str "conv3x3"),
-          ("mode", Json.str mode.name),
-          ("cin", Json.num cin),
-          ("cout", Json.num cout),
-          ("stride", Json.num stride),
-          ("pad", Json.str pad.name),
-          ("weights", Json.str wFile)
-        ] ++ bFields ++ convActFields act)
-      | .pe1 op =>
-        match op with
-        | .abs => pure [("op", Json.str "pe"), ("pe_op", Json.str "abs")]
-        | .square => pure [("op", Json.str "pe"), ("pe_op", Json.str "square")]
-        | .chain none (some b) none =>
-          pure [("op", Json.str "pe"), ("pe_op", Json.str "sadd"), ("scalar", floatToJson (f16ToFloat b))]
-        | .chain none none (some sc) =>
-          pure [("op", Json.str "pe"), ("pe_op", Json.str "smul"), ("scalar", floatToJson (f16ToFloat sc))]
-        | .chain ins b sc =>
-          let f1 := match ins with | some v => [("in_scale", floatToJson (f16ToFloat v))] | none => []
-          let f2 := match b with | some v => [("bias", floatToJson (f16ToFloat v))] | none => []
-          let f3 := match sc with | some v => [("scale", floatToJson (f16ToFloat v))] | none => []
-          pure ([("op", Json.str "pe"), ("pe_op", Json.str "chain")] ++ f1 ++ f2 ++ f3)
-        | .binary _ _ _ _ => pure [("op", Json.str "pe"), ("pe_op", Json.str op.opName)]
-      | .pe2 binOp rev =>
-        let peNm := if rev && binOp == .sub then "rsub" else binOp.name
-        pure [("op", Json.str "pe"), ("pe_op", Json.str peNm)]
-      | .lut act =>
-        pure [("op", Json.str "lut"), ("act", neActSpecToJson act)]
-      | .pool kind kh kw sh sw pad excl =>
-        let (padStr, customFields) := match pad with
-          | .valid => ("valid", [])
-          | .same => ("same", [])
-          | .custom pt pb pl pr =>
-            ("custom", [("pt", Json.num pt), ("pb", Json.num pb), ("pl", Json.num pl), ("pr", Json.num pr)])
-        let exclFields := if kind == .avg then [("exclude_pad", Json.bool excl)] else []
-        pure ([
-          ("op", Json.str kind.opName),
-          ("kh", Json.num kh), ("kw", Json.num kw),
-          ("sh", Json.num sh), ("sw", Json.num sw),
-          ("pad", Json.str padStr)
-        ] ++ customFields ++ exclFields)
-      | .reduce op axes eps =>
-        let epsFields := if eps != 0 then [("eps", floatToJson (f16ToFloat eps))] else []
-        pure ([
-          ("op", Json.str "reduce"),
-          ("reduce_op", Json.str op.name),
-          ("axes", Json.str axes.name)
-        ] ++ epsFields)
-      | .transpose perm =>
-        pure [("op", Json.str "transpose"), ("perm", Json.arr (perm.map fun (v : Nat) => Json.num v))]
-      | .slice beg en step =>
-        pure [
-          ("op", Json.str "slice"),
-          ("begin", Json.arr (beg.map fun (v : Nat) => Json.num v)),
-          ("end", Json.arr (en.map fun (v : Nat) => Json.num v)),
-          ("step", Json.arr (step.map fun (v : Nat) => Json.num v))
-        ]
-      | .concat axis =>
-        pure [("op", Json.str "concat"), ("axis", Json.num axis)]
-      | .reshape dims =>
-        pure [("op", Json.str "reshape"), ("out_shape", Json.arr #[Json.num 1, Json.num dims.c, Json.num dims.h, Json.num dims.w])]
-      | .matmul heads trA trB scaleBits =>
-        pure [
-          ("op", Json.str "matmul"),
-          ("heads", Json.num heads),
-          ("transpose_a", Json.bool trA),
-          ("transpose_b", Json.bool trB),
-          ("scale", floatToJson (f16ToFloat scaleBits))
-        ]
-
-    nodeJsons := nodeJsons.push (Json.mkObj (baseFields ++ opFields ++ placeFields))
-
-  let inputJsons : Array Json := spec.inputs.map fun gi =>
-    let snFields := if gi.shortName.isEmpty then [] else [("short_name", Json.str gi.shortName)]
-    Json.mkObj ([
-      ("name", Json.str gi.name),
-      ("c", Json.num gi.shape.c),
-      ("h", Json.num gi.shape.h),
-      ("w", Json.num gi.shape.w)
-    ] ++ snFields)
-
-  let rootJson := Json.mkObj [
-    ("target", Json.str spec.target.name),
-    ("placement", Json.str spec.defaultPlacement.name),
-    ("inputs", Json.arr inputJsons),
-    ("nodes", Json.arr nodeJsons),
-    ("output", Json.str res.summary.output)
-  ]
-
-  try
-    IO.FS.writeFile (outDir / "graph.json") (rootJson.pretty ++ "\n")
-  catch e =>
-    return .error s!"write graph.json: {e}"
-  return .ok ()
+  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode opts.allowWStrip
+  let compiled := compiledMachineToGraph cm (some finalAne)
+  pure {
+    lowered := lowered
+    compiled := compiled
+    aneProgram := finalAne
+    machineProgram := cm.machine
+  }
 
 end Vane.Frontend.Lower

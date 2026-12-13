@@ -1,11 +1,9 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Quant
-import Vane.Conv
-import Vane.Lut
-import Vane.Pool
-import Vane.Pe
+module
+
+public import Vane.Conv
+public import Vane.Pool
+
+@[expose] public section
 
 namespace Vane.IR
 
@@ -55,14 +53,6 @@ def ofQuantFormat : QuantFormat → DType
   | .uint4 => .u4
   | .pal b => .pal b
 
-def toQuantFormat? : DType → Option QuantFormat
-  | .i8 => some .int8
-  | .u8 => some .uint8
-  | .i4 => some .int4
-  | .u4 => some .uint4
-  | .pal b => some (.pal b)
-  | _ => none
-
 end DType
 
 /-- Pure rank-N logical tensor type in L1 `TensorIR` (no ANE-specific layout tags). -/
@@ -72,8 +62,6 @@ structure TensorType where
   deriving Repr, BEq, DecidableEq, Inhabited
 
 namespace TensorType
-
-def rank (t : TensorType) : Nat := t.shape.size
 
 def numElems (t : TensorType) : Nat :=
   t.shape.foldl (· * ·) 1

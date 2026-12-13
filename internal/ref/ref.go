@@ -17,20 +17,38 @@ type Tensor struct {
 	Data       []uint16
 }
 
+func checkedShapeElems(n, c, h, w int) (int, bool) {
+	elems, ok := mulInt(n, c)
+	if ok {
+		elems, ok = mulInt(elems, h)
+	}
+	if ok {
+		elems, ok = mulInt(elems, w)
+	}
+	return elems, ok
+}
+
 // NewTensor allocates a zero-initialized NCHW binary16 tensor.
 func NewTensor(n, c, h, w int) (Tensor, error) {
 	if n <= 0 || c <= 0 || h <= 0 || w <= 0 {
 		return Tensor{}, fmt.Errorf("invalid tensor dimensions (%d, %d, %d, %d): all must be > 0", n, c, h, w)
 	}
-	return Tensor{N: n, C: c, H: h, W: w, Data: make([]uint16, n*c*h*w)}, nil
+	elems, ok := checkedShapeElems(n, c, h, w)
+	if !ok {
+		return Tensor{}, fmt.Errorf("tensor shape (%d, %d, %d, %d) overflows int", n, c, h, w)
+	}
+	return Tensor{N: n, C: c, H: h, W: w, Data: make([]uint16, elems)}, nil
 }
 
-// Validate checks that Tensor dimensions are positive and Data length matches N*C*H*W.
+// Validate checks that Tensor dimensions are positive, do not overflow int, and Data length matches N*C*H*W.
 func (t Tensor) Validate() error {
 	if t.N <= 0 || t.C <= 0 || t.H <= 0 || t.W <= 0 {
 		return fmt.Errorf("invalid tensor shape (%d, %d, %d, %d)", t.N, t.C, t.H, t.W)
 	}
-	want := t.N * t.C * t.H * t.W
+	want, ok := checkedShapeElems(t.N, t.C, t.H, t.W)
+	if !ok {
+		return fmt.Errorf("tensor shape (%d, %d, %d, %d) overflows int", t.N, t.C, t.H, t.W)
+	}
 	if len(t.Data) != want {
 		return fmt.Errorf("tensor data length %d != N*C*H*W (%d)", len(t.Data), want)
 	}
@@ -54,37 +72,44 @@ func AlignUp(n, align int) int {
 	return n + (align - rem)
 }
 
+func resolveSurfaceStrides(n, c, h, w, batchStride, planeStride, rowStride int) (bs, ps, rs, span int, err error) {
+	minRow := w * 2
+	rs = minRow
+	if rowStride != 0 {
+		rs = rowStride
+	}
+	if rs < minRow {
+		return 0, 0, 0, 0, fmt.Errorf("row_stride %d < width*2 (%d)", rs, minRow)
+	}
+	minPlane := h * rs
+	ps = minPlane
+	if planeStride != 0 {
+		ps = planeStride
+	}
+	if ps < minPlane {
+		return 0, 0, 0, 0, fmt.Errorf("plane_stride %d < height*row_stride (%d)", ps, minPlane)
+	}
+	minBatch := c * ps
+	bs = minBatch
+	if batchStride != 0 {
+		bs = batchStride
+	}
+	if bs < minBatch {
+		return 0, 0, 0, 0, fmt.Errorf("batch_stride %d < channels*plane_stride (%d)", bs, minBatch)
+	}
+	return bs, ps, rs, n * bs, nil
+}
+
 // PackSurface packs an (N, C, H, W) fp16 tensor into a strided little-endian byte surface.
 // Passing 0 for a stride or totalSize selects the minimum tight value.
 func PackSurface(t Tensor, batchStride, planeStride, rowStride, totalSize int) ([]byte, error) {
 	if err := t.Validate(); err != nil {
 		return nil, err
 	}
-	minRow := t.W * 2
-	rs := minRow
-	if rowStride != 0 {
-		rs = rowStride
+	bs, ps, rs, span, err := resolveSurfaceStrides(t.N, t.C, t.H, t.W, batchStride, planeStride, rowStride)
+	if err != nil {
+		return nil, err
 	}
-	if rs < minRow {
-		return nil, fmt.Errorf("row_stride %d < width*2 (%d)", rs, minRow)
-	}
-	minPlane := t.H * rs
-	ps := minPlane
-	if planeStride != 0 {
-		ps = planeStride
-	}
-	if ps < minPlane {
-		return nil, fmt.Errorf("plane_stride %d < height*row_stride (%d)", ps, minPlane)
-	}
-	minBatch := t.C * ps
-	bs := minBatch
-	if batchStride != 0 {
-		bs = batchStride
-	}
-	if bs < minBatch {
-		return nil, fmt.Errorf("batch_stride %d < channels*plane_stride (%d)", bs, minBatch)
-	}
-	span := t.N * bs
 	size := span
 	if totalSize != 0 {
 		size = totalSize
@@ -117,31 +142,10 @@ func UnpackSurface(data []byte, n, c, h, w, batchStride, planeStride, rowStride 
 	if err != nil {
 		return Tensor{}, err
 	}
-	minRow := w * 2
-	rs := minRow
-	if rowStride != 0 {
-		rs = rowStride
+	bs, ps, rs, span, err := resolveSurfaceStrides(n, c, h, w, batchStride, planeStride, rowStride)
+	if err != nil {
+		return Tensor{}, err
 	}
-	if rs < minRow {
-		return Tensor{}, fmt.Errorf("row_stride %d < width*2 (%d)", rs, minRow)
-	}
-	minPlane := h * rs
-	ps := minPlane
-	if planeStride != 0 {
-		ps = planeStride
-	}
-	if ps < minPlane {
-		return Tensor{}, fmt.Errorf("plane_stride %d < height*row_stride (%d)", ps, minPlane)
-	}
-	minBatch := c * ps
-	bs := minBatch
-	if batchStride != 0 {
-		bs = batchStride
-	}
-	if bs < minBatch {
-		return Tensor{}, fmt.Errorf("batch_stride %d < channels*plane_stride (%d)", bs, minBatch)
-	}
-	span := n * bs
 	if len(data) < span {
 		return Tensor{}, fmt.Errorf("buffer size %d < required span %d", len(data), span)
 	}
@@ -178,43 +182,56 @@ func Relu(x Tensor) (Tensor, error) {
 	return out, nil
 }
 
-// Conv2d1x1 computes a 1x1 convolution with float64 accumulation and IEEE-754 fp16 rounding.
-// weight has shape (cout, x.C) in row-major order; bias is optional with length cout.
-func Conv2d1x1(x Tensor, weight []uint16, cout int, bias []uint16, relu bool) (Tensor, error) {
+func fp16SliceToF64(src []uint16) []float64 {
+	if src == nil {
+		return nil
+	}
+	out := make([]float64, len(src))
+	for i, v := range src {
+		out[i] = fp16.ToFloat64(v)
+	}
+	return out
+}
+
+func reluPost(relu bool) func(float64) (float64, error) {
+	if !relu {
+		return nil
+	}
+	return func(v float64) (float64, error) {
+		if v < 0 {
+			return 0, nil
+		}
+		return v, nil
+	}
+}
+
+func validateConv1x1Params(x Tensor, weight []uint16, cout int, bias []uint16) error {
 	if err := x.Validate(); err != nil {
-		return Tensor{}, err
+		return err
 	}
 	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
+		return fmt.Errorf("cout must be > 0, got %d", cout)
 	}
-	if len(weight) != cout*x.C {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*cin (%d)", len(weight), cout*x.C)
+	wantW, ok := mulInt(cout, x.C)
+	if !ok {
+		return fmt.Errorf("weight length cout*cin (%d*%d) overflows int", cout, x.C)
+	}
+	if len(weight) != wantW {
+		return fmt.Errorf("weight length %d != cout*cin (%d)", len(weight), wantW)
 	}
 	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
+		return fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
 	}
+	return nil
+}
 
+func conv1x1F64Core(x Tensor, wf []float64, cout int, bf []float64, post func(float64) (float64, error)) (Tensor, error) {
 	out, err := NewTensor(x.N, cout, x.H, x.W)
 	if err != nil {
 		return Tensor{}, err
 	}
-	wf := make([]float64, len(weight))
-	for i, w := range weight {
-		wf[i] = fp16.ToFloat64(w)
-	}
-	var bf []float64
-	if bias != nil {
-		bf = make([]float64, cout)
-		for o, b := range bias {
-			bf[o] = fp16.ToFloat64(b)
-		}
-	}
-
 	hw := x.H * x.W
-	xf := make([]float64, len(x.Data))
-	for i, v := range x.Data {
-		xf[i] = fp16.ToFloat64(v)
-	}
+	xf := fp16SliceToF64(x.Data)
 
 	for n := 0; n < x.N; n++ {
 		xBaseN := n * x.C * hw
@@ -231,14 +248,26 @@ func Conv2d1x1(x Tensor, weight []uint16, cout int, bias []uint16, relu bool) (T
 				for c := 0; c < x.C; c++ {
 					acc += xf[xBaseN+c*hw+p] * wRow[c]
 				}
-				if relu && acc < 0 {
-					acc = 0
+				if post != nil {
+					acc, err = post(acc)
+					if err != nil {
+						return Tensor{}, err
+					}
 				}
 				out.Data[yBaseO+p] = fp16.FromFloat64(acc)
 			}
 		}
 	}
 	return out, nil
+}
+
+// Conv2d1x1 computes a 1x1 convolution with float64 accumulation and IEEE-754 fp16 rounding.
+// weight has shape (cout, x.C) in row-major order; bias is optional with length cout.
+func Conv2d1x1(x Tensor, weight []uint16, cout int, bias []uint16, relu bool) (Tensor, error) {
+	if err := validateConv1x1Params(x, weight, cout, bias); err != nil {
+		return Tensor{}, err
+	}
+	return conv1x1F64Core(x, fp16SliceToF64(weight), cout, fp16SliceToF64(bias), reluPost(relu))
 }
 
 // roundToQ1516 rounds v onto the signed 32-bit Q15.16 grid (LSB = 2^-16, ties away from zero).
@@ -372,31 +401,11 @@ func (a *q1516Acc) finalize(relu bool) uint16 {
 	return res
 }
 
-// Conv2d1x1Q1516 evaluates the exact Q15.16 fixed-point NE 1x1 convolution arithmetic model:
-//   - 32-bit signed Q15.16 accumulator (LSB = 2^-16)
-//   - Each product x*w rounds to 2^-16 (ties away from zero), flushing to 0 when unbiased exp sum < -16
-//   - Optional bias joins on the 2^-16 grid
-//   - Non-finite (exp == 31) operands and overflows trigger sticky +-inf (+inf + -inf -> +0)
-//   - Optional ReLU clamps negatives to +0; final output rounds to fp16 ties-away-from-zero with no -0.0.
-func Conv2d1x1Q1516(x Tensor, weight []uint16, cout int, bias []uint16, relu bool) (Tensor, error) {
-	if err := x.Validate(); err != nil {
-		return Tensor{}, err
-	}
-	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
-	}
-	if len(weight) != cout*x.C {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*cin (%d)", len(weight), cout*x.C)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
-	}
-
+func conv1x1Q1516Core(x Tensor, weight []uint16, cout int, bias []uint16, finalize func(*q1516Acc) (uint16, error)) (Tensor, error) {
 	out, err := NewTensor(x.N, cout, x.H, x.W)
 	if err != nil {
 		return Tensor{}, err
 	}
-
 	hw := x.H * x.W
 	for n := 0; n < x.N; n++ {
 		xBaseN := n * x.C * hw
@@ -412,7 +421,168 @@ func Conv2d1x1Q1516(x Tensor, weight []uint16, cout int, bias []uint16, relu boo
 				if bias != nil {
 					acc.addBias(bias[o])
 				}
-				out.Data[yBaseO+p] = acc.finalize(relu)
+				y, err := finalize(&acc)
+				if err != nil {
+					return Tensor{}, err
+				}
+				out.Data[yBaseO+p] = y
+			}
+		}
+	}
+	return out, nil
+}
+
+// Conv2d1x1Q1516 evaluates the exact Q15.16 fixed-point NE 1x1 convolution arithmetic model:
+//   - 32-bit signed Q15.16 accumulator (LSB = 2^-16)
+//   - Each product x*w rounds to 2^-16 (ties away from zero), flushing to 0 when unbiased exp sum < -16
+//   - Optional bias joins on the 2^-16 grid
+//   - Non-finite (exp == 31) operands and overflows trigger sticky +-inf (+inf + -inf -> +0)
+//   - Optional ReLU clamps negatives to +0; final output rounds to fp16 ties-away-from-zero with no -0.0.
+func Conv2d1x1Q1516(x Tensor, weight []uint16, cout int, bias []uint16, relu bool) (Tensor, error) {
+	if err := validateConv1x1Params(x, weight, cout, bias); err != nil {
+		return Tensor{}, err
+	}
+	return conv1x1Q1516Core(x, weight, cout, bias, func(acc *q1516Acc) (uint16, error) {
+		return acc.finalize(relu), nil
+	})
+}
+
+func validateConv3x3Params(x Tensor, weight []uint16, cout int, bias []uint16, groups int) error {
+	if err := x.Validate(); err != nil {
+		return err
+	}
+	if cout <= 0 {
+		return fmt.Errorf("cout must be > 0, got %d", cout)
+	}
+	if groups <= 0 {
+		return fmt.Errorf("groups must be > 0, got %d", groups)
+	}
+	if x.C%groups != 0 || cout%groups != 0 {
+		return fmt.Errorf("Cin=%d and Cout=%d must be divisible by groups=%d", x.C, cout, groups)
+	}
+	cinPerG := x.C / groups
+	wantW, ok := mulInt(cout, cinPerG)
+	if ok {
+		wantW, ok = mulInt(wantW, 9)
+	}
+	if !ok {
+		return fmt.Errorf("weight length cout*(cin/groups)*9 overflows int")
+	}
+	if len(weight) != wantW {
+		return fmt.Errorf("weight length %d != cout*(cin/groups)*9 (%d)", len(weight), wantW)
+	}
+	if bias != nil && len(bias) != cout {
+		return fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
+	}
+	return nil
+}
+
+func conv3x3F64Core(
+	x Tensor, wf []float64, cout int, bf []float64,
+	strideH, strideW, padTop, padLeft, hout, wout, groups int,
+	post func(float64) (float64, error),
+) (Tensor, error) {
+	out, err := NewTensor(x.N, cout, hout, wout)
+	if err != nil {
+		return Tensor{}, err
+	}
+	cinPerG := x.C / groups
+	coutPerG := cout / groups
+	xf := fp16SliceToF64(x.Data)
+
+	for n := 0; n < x.N; n++ {
+		for g := 0; g < groups; g++ {
+			cinStart := g * cinPerG
+			coutStart := g * coutPerG
+			for og := 0; og < coutPerG; og++ {
+				o := coutStart + og
+				bVal := 0.0
+				if bf != nil {
+					bVal = bf[o]
+				}
+				for oh := 0; oh < hout; oh++ {
+					for ow := 0; ow < wout; ow++ {
+						acc := bVal
+						for cg := 0; cg < cinPerG; cg++ {
+							c := cinStart + cg
+							wBase := (o*cinPerG + cg) * 9
+							for kh := 0; kh < 3; kh++ {
+								ih := oh*strideH + kh - padTop
+								if ih < 0 || ih >= x.H {
+									continue
+								}
+								for kw := 0; kw < 3; kw++ {
+									iw := ow*strideW + kw - padLeft
+									if iw < 0 || iw >= x.W {
+										continue
+									}
+									acc += xf[x.Index(n, c, ih, iw)] * wf[wBase+kh*3+kw]
+								}
+							}
+						}
+						if post != nil {
+							acc, err = post(acc)
+							if err != nil {
+								return Tensor{}, err
+							}
+						}
+						out.Data[out.Index(n, o, oh, ow)] = fp16.FromFloat64(acc)
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func conv3x3Q1516Core(
+	x Tensor, weight []uint16, cout int, bias []uint16,
+	stride, padTop, padLeft, hout, wout, groups int,
+	finalize func(*q1516Acc) (uint16, error),
+) (Tensor, error) {
+	out, err := NewTensor(x.N, cout, hout, wout)
+	if err != nil {
+		return Tensor{}, err
+	}
+	cinPerG := x.C / groups
+	coutPerG := cout / groups
+
+	for n := 0; n < x.N; n++ {
+		for g := 0; g < groups; g++ {
+			cinStart := g * cinPerG
+			coutStart := g * coutPerG
+			for og := 0; og < coutPerG; og++ {
+				o := coutStart + og
+				for oh := 0; oh < hout; oh++ {
+					for ow := 0; ow < wout; ow++ {
+						var acc q1516Acc
+						for cg := 0; cg < cinPerG; cg++ {
+							c := cinStart + cg
+							wBase := (o*cinPerG + cg) * 9
+							for kh := 0; kh < 3; kh++ {
+								ih := oh*stride + kh - padTop
+								if ih < 0 || ih >= x.H {
+									continue
+								}
+								for kw := 0; kw < 3; kw++ {
+									iw := ow*stride + kw - padLeft
+									if iw < 0 || iw >= x.W {
+										continue
+									}
+									acc.addProduct(x.Data[x.Index(n, c, ih, iw)], weight[wBase+kh*3+kw])
+								}
+							}
+						}
+						if bias != nil {
+							acc.addBias(bias[o])
+						}
+						y, err := finalize(&acc)
+						if err != nil {
+							return Tensor{}, err
+						}
+						out.Data[out.Index(n, o, oh, ow)] = y
+					}
+				}
 			}
 		}
 	}
@@ -422,31 +592,14 @@ func Conv2d1x1Q1516(x Tensor, weight []uint16, cout int, bias []uint16, relu boo
 // Conv2d3x3 computes a dense, grouped, or depthwise 3x3 convolution in float64 -> fp16.
 // weight has shape (cout, x.C/groups, 3, 3) in row-major order.
 func Conv2d3x3(x Tensor, weight []uint16, cout int, bias []uint16, strideH, strideW, padH, padW, groups int, relu bool) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv3x3Params(x, weight, cout, bias, groups); err != nil {
 		return Tensor{}, err
-	}
-	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
 	}
 	if strideH <= 0 || strideW <= 0 {
 		return Tensor{}, fmt.Errorf("strides must be > 0, got (%d, %d)", strideH, strideW)
 	}
 	if padH < 0 || padW < 0 {
 		return Tensor{}, fmt.Errorf("padding must be >= 0, got (%d, %d)", padH, padW)
-	}
-	if groups <= 0 {
-		return Tensor{}, fmt.Errorf("groups must be > 0, got %d", groups)
-	}
-	if x.C%groups != 0 || cout%groups != 0 {
-		return Tensor{}, fmt.Errorf("Cin=%d and Cout=%d must be divisible by groups=%d", x.C, cout, groups)
-	}
-	cinPerG := x.C / groups
-	coutPerG := cout / groups
-	if len(weight) != cout*cinPerG*9 {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*(cin/groups)*9 (%d)", len(weight), cout*cinPerG*9)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
 	}
 	hp := x.H + 2*padH
 	wp := x.W + 2*padW
@@ -455,54 +608,7 @@ func Conv2d3x3(x Tensor, weight []uint16, cout int, bias []uint16, strideH, stri
 	}
 	hout := (hp-3)/strideH + 1
 	wout := (wp-3)/strideW + 1
-
-	out, err := NewTensor(x.N, cout, hout, wout)
-	if err != nil {
-		return Tensor{}, err
-	}
-
-	for n := 0; n < x.N; n++ {
-		for g := 0; g < groups; g++ {
-			cinStart := g * cinPerG
-			coutStart := g * coutPerG
-			for og := 0; og < coutPerG; og++ {
-				o := coutStart + og
-				bVal := 0.0
-				if bias != nil {
-					bVal = fp16.ToFloat64(bias[o])
-				}
-				for oh := 0; oh < hout; oh++ {
-					for ow := 0; ow < wout; ow++ {
-						acc := bVal
-						for cg := 0; cg < cinPerG; cg++ {
-							c := cinStart + cg
-							wBase := (o*cinPerG + cg) * 9
-							for kh := 0; kh < 3; kh++ {
-								ih := oh*strideH + kh - padH
-								if ih < 0 || ih >= x.H {
-									continue
-								}
-								for kw := 0; kw < 3; kw++ {
-									iw := ow*strideW + kw - padW
-									if iw < 0 || iw >= x.W {
-										continue
-									}
-									xv := fp16.ToFloat64(x.Data[x.Index(n, c, ih, iw)])
-									wv := fp16.ToFloat64(weight[wBase+kh*3+kw])
-									acc += xv * wv
-								}
-							}
-						}
-						if relu && acc < 0 {
-							acc = 0
-						}
-						out.Data[out.Index(n, o, oh, ow)] = fp16.FromFloat64(acc)
-					}
-				}
-			}
-		}
-	}
-	return out, nil
+	return conv3x3F64Core(x, fp16SliceToF64(weight), cout, fp16SliceToF64(bias), strideH, strideW, padH, padW, hout, wout, groups, reluPost(relu))
 }
 
 // Conv3x3Geometry computes output spatial dimensions (ho, wo) and top/left padding
@@ -538,149 +644,29 @@ func Conv3x3Geometry(h, w, stride int, pad string) (ho, wo, padTop, padLeft int,
 // with asymmetric same/valid padding and stride in {1, 2}.
 // weight has shape (cout, x.C/groups, 3, 3) in row-major order.
 func Conv2d3x3Pad(x Tensor, weight []uint16, cout int, bias []uint16, stride int, pad string, groups int, relu bool) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv3x3Params(x, weight, cout, bias, groups); err != nil {
 		return Tensor{}, err
-	}
-	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
-	}
-	if groups <= 0 {
-		return Tensor{}, fmt.Errorf("groups must be > 0, got %d", groups)
-	}
-	if x.C%groups != 0 || cout%groups != 0 {
-		return Tensor{}, fmt.Errorf("Cin=%d and Cout=%d must be divisible by groups=%d", x.C, cout, groups)
-	}
-	cinPerG := x.C / groups
-	coutPerG := cout / groups
-	if len(weight) != cout*cinPerG*9 {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*(cin/groups)*9 (%d)", len(weight), cout*cinPerG*9)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
 	}
 	hout, wout, padTop, padLeft, err := Conv3x3Geometry(x.H, x.W, stride, pad)
 	if err != nil {
 		return Tensor{}, err
 	}
-
-	out, err := NewTensor(x.N, cout, hout, wout)
-	if err != nil {
-		return Tensor{}, err
-	}
-
-	for n := 0; n < x.N; n++ {
-		for g := 0; g < groups; g++ {
-			cinStart := g * cinPerG
-			coutStart := g * coutPerG
-			for og := 0; og < coutPerG; og++ {
-				o := coutStart + og
-				bVal := 0.0
-				if bias != nil {
-					bVal = fp16.ToFloat64(bias[o])
-				}
-				for oh := 0; oh < hout; oh++ {
-					for ow := 0; ow < wout; ow++ {
-						acc := bVal
-						for cg := 0; cg < cinPerG; cg++ {
-							c := cinStart + cg
-							wBase := (o*cinPerG + cg) * 9
-							for kh := 0; kh < 3; kh++ {
-								ih := oh*stride + kh - padTop
-								if ih < 0 || ih >= x.H {
-									continue
-								}
-								for kw := 0; kw < 3; kw++ {
-									iw := ow*stride + kw - padLeft
-									if iw < 0 || iw >= x.W {
-										continue
-									}
-									xv := fp16.ToFloat64(x.Data[x.Index(n, c, ih, iw)])
-									wv := fp16.ToFloat64(weight[wBase+kh*3+kw])
-									acc += xv * wv
-								}
-							}
-						}
-						if relu && acc < 0 {
-							acc = 0
-						}
-						out.Data[out.Index(n, o, oh, ow)] = fp16.FromFloat64(acc)
-					}
-				}
-			}
-		}
-	}
-	return out, nil
+	return conv3x3F64Core(x, fp16SliceToF64(weight), cout, fp16SliceToF64(bias), stride, stride, padTop, padLeft, hout, wout, groups, reluPost(relu))
 }
 
 // Conv2d3x3Q1516 evaluates the exact Q15.16 fixed-point NE 3x3 convolution arithmetic model
 // for dense, grouped, or depthwise convolutions with same/valid padding and stride in {1, 2}.
 func Conv2d3x3Q1516(x Tensor, weight []uint16, cout int, bias []uint16, stride int, pad string, groups int, relu bool) (Tensor, error) {
-	if err := x.Validate(); err != nil {
+	if err := validateConv3x3Params(x, weight, cout, bias, groups); err != nil {
 		return Tensor{}, err
-	}
-	if cout <= 0 {
-		return Tensor{}, fmt.Errorf("cout must be > 0, got %d", cout)
-	}
-	if groups <= 0 {
-		return Tensor{}, fmt.Errorf("groups must be > 0, got %d", groups)
-	}
-	if x.C%groups != 0 || cout%groups != 0 {
-		return Tensor{}, fmt.Errorf("Cin=%d and Cout=%d must be divisible by groups=%d", x.C, cout, groups)
-	}
-	cinPerG := x.C / groups
-	coutPerG := cout / groups
-	if len(weight) != cout*cinPerG*9 {
-		return Tensor{}, fmt.Errorf("weight length %d != cout*(cin/groups)*9 (%d)", len(weight), cout*cinPerG*9)
-	}
-	if bias != nil && len(bias) != cout {
-		return Tensor{}, fmt.Errorf("bias length %d != cout (%d)", len(bias), cout)
 	}
 	hout, wout, padTop, padLeft, err := Conv3x3Geometry(x.H, x.W, stride, pad)
 	if err != nil {
 		return Tensor{}, err
 	}
-
-	out, err := NewTensor(x.N, cout, hout, wout)
-	if err != nil {
-		return Tensor{}, err
-	}
-
-	for n := 0; n < x.N; n++ {
-		for g := 0; g < groups; g++ {
-			cinStart := g * cinPerG
-			coutStart := g * coutPerG
-			for og := 0; og < coutPerG; og++ {
-				o := coutStart + og
-				for oh := 0; oh < hout; oh++ {
-					for ow := 0; ow < wout; ow++ {
-						var acc q1516Acc
-						for cg := 0; cg < cinPerG; cg++ {
-							c := cinStart + cg
-							wBase := (o*cinPerG + cg) * 9
-							for kh := 0; kh < 3; kh++ {
-								ih := oh*stride + kh - padTop
-								if ih < 0 || ih >= x.H {
-									continue
-								}
-								for kw := 0; kw < 3; kw++ {
-									iw := ow*stride + kw - padLeft
-									if iw < 0 || iw >= x.W {
-										continue
-									}
-									acc.addProduct(x.Data[x.Index(n, c, ih, iw)], weight[wBase+kh*3+kw])
-								}
-							}
-						}
-						if bias != nil {
-							acc.addBias(bias[o])
-						}
-						out.Data[out.Index(n, o, oh, ow)] = acc.finalize(relu)
-					}
-				}
-			}
-		}
-	}
-	return out, nil
+	return conv3x3Q1516Core(x, weight, cout, bias, stride, padTop, padLeft, hout, wout, groups, func(acc *q1516Acc) (uint16, error) {
+		return acc.finalize(relu), nil
+	})
 }
 
 // Elementwise evaluates a two-source elementwise op (add, sub, mul, max, min) in float64 -> fp16.

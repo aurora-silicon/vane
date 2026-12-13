@@ -212,33 +212,71 @@ func RNA16(x float64) uint16 {
 	return h
 }
 
-// RNA16Step models H17 1-source PE chain intermediate rounding:
-// identical to RNA16 for |x| < 65520, and preserves the extended exponent-31
-// binade [65520, 131072) with 11-bit ties-away rounding (step 64) before saturating
-// to +-inf at >= 131040 (halfway to 131072).
-func RNA16Step(x float64) float64 {
-	if math.IsNaN(x) {
-		return 0.0
-	}
-	if math.IsInf(x, 0) {
+// round11 rounds x to an 11-bit significand (10 fraction bits plus the leading bit) at
+// x's own exponent, ties away from zero, with no lower exponent bound. The result is
+// exact in float64 for every finite x whose 11-bit grid lies above 2^-1074, which covers
+// every product, sum or quotient of fp16 operands.
+func round11(x float64) float64 {
+	if x == 0 || math.IsNaN(x) || math.IsInf(x, 0) {
 		return x
 	}
-	mag := math.Abs(x)
-	if mag < 65520.0 {
-		return ToFloat64(RNA16(x))
+	m, e := math.Frexp(x) // x = m * 2^e, 0.5 <= |m| < 1
+	return math.Ldexp(math.Round(math.Ldexp(m, 11)), e-11)
+}
+
+// RNA16PE rounds a float64 to binary16 the way the Planar Engine (PE) writes results.
+// Every PE operation rounds its result to an 11-bit significand at the result's own
+// exponent, ties away from zero, however small; only the output writeback converts that
+// value to fp16 (RNA16: subnormal grid of 2^-24, ties away; overflow, -0 and NaN as
+// RNA16). Device probes of 2026-11-29 on H16 and H17. For normal results this equals
+// RNA16; for subnormal ones it rounds twice. For example the exact square of 0x1784 is
+// 56.4846 * 2^-24; the first step gives 56.5 * 2^-24 and the second 57 * 2^-24 (0x0039),
+// where RNA16 gives 56 * 2^-24 (0x0038).
+//
+// RNA16PE is for PE results only: other engines have not been probed and use RNA16.
+func RNA16PE(x float64) uint16 {
+	if math.IsNaN(x) {
+		return PosZero
 	}
-	sign := 1.0
-	if x < 0 {
-		sign = -1.0
+	return RNA16(round11(x))
+}
+
+// PEChainTop stands for the largest magnitude a PE 1-source chain holds. The device bound
+// itself is not observable: probes only show that it is at least 2^64. 2^128 is a stand-in
+// for that unobservable bound, comfortably above anything finite constants can reach.
+const PEChainTop = 0x1p128
+
+// ValConstPE decodes the fp16 word of a PE 1-source chain constant (in-scale, bias or
+// scale). Finite words have their binary16 value. A word with exponent 31, an infinity or
+// any NaN pattern, acts as +PEChainTop or -PEChainTop by its sign bit alone (device probes
+// of 2026-11-29, H16 and H17). This is for constants only: an input word with exponent 31
+// is read by ValInH17.
+func ValConstPE(h uint16) float64 {
+	if IsFinite(h) {
+		return ToFloat64(h)
 	}
-	if mag < 65536.0 {
-		return sign * 65536.0
+	if (h & 0x8000) != 0 {
+		return -PEChainTop
 	}
-	q := math.Floor(mag/64.0 + 0.5)
-	if q >= 2048.0 {
-		return math.Inf(int(sign))
+	return PEChainTop
+}
+
+// RNA16Step models the rounding of every PE 1-source chain step:
+//
+//	step(x) = clamp(round11(x), -PEChainTop, PEChainTop)
+//
+// The result is rounded to an 11-bit significand at its own exponent, ties away from
+// zero, and carried to the next step at that precision. There is no exponent bound at
+// either end: below 2^-14 and above the fp16 range intermediates keep 11 bits, so a later
+// step can scale a huge intermediate back into range. There is no infinity or NaN inside
+// a chain either; only a non-finite constant (ValConstPE) can bring a step to the clamp.
+// Device probes of 2026-11-29, H16 and H17. Only the final writeback of a chain
+// (RNA16PE) overflows to infinity, at 65520 and above.
+func RNA16Step(x float64) float64 {
+	if x == 0 || math.IsNaN(x) {
+		return 0.0
 	}
-	return sign * q * 64.0
+	return math.Max(-PEChainTop, math.Min(PEChainTop, round11(x)))
 }
 
 // PrevF16 returns the next smaller IEEE-754 binary16 bit pattern strictly below b,

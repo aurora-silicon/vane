@@ -1,8 +1,10 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
+module
+
+public import Vane.Float16
+public import Vane.Tiling
+public import Vane.Lut
+
+@[expose] public section
 
 namespace Vane.Quant
 
@@ -11,6 +13,7 @@ open Vane.Float16
 open Vane.TaskStream
 open Vane.Register
 open Vane.Tiling
+open Vane.Lut
 
 /-- Packed chunk slot metadata in `__KERN_0`. -/
 structure KernelChunkSlot where
@@ -86,11 +89,20 @@ def isPalette : QuantFormat → Bool
   | .pal _ => true
   | _ => false
 
-/-- 64-byte-padded decode/palette table byte size at offset 0 of each kernel chunk. -/
-def tableBytes (f : QuantFormat) : Nat :=
-  quantTableBytes f.wKind f.wWidth
-
 end QuantFormat
+
+/-- Return `true` iff native quantized/palettized weight format `fmt` supports fusing
+    the 128-byte NE LUT `lspec` on-chip:
+    - Palette (`pal1`/`pal2`/`pal4`/`pal6`/`pal8`): any unshifted LUT (`inputShiftBits == none`),
+      including pre-scaled ops such as `exp` and `scaled_tanh`.
+    - Scaled integer (`int8`/`uint8`/`int4`/`uint4`): any unscaled, unshifted LUT
+      (`preScaleBits == 0x3c00 && inputShiftBits == none`). -/
+def quantFormatSupportsLut (fmt : QuantFormat) (lspec : LutSpec) : Bool :=
+  match buildLutTable lspec with
+  | .error _ => false
+  | .ok lp =>
+    lp.inputShiftBits.isNone &&
+    (fmt.isPalette || lp.preScaleBits == f16PosOne)
 
 /-- Static quantized or palettized weight specification for `conv1x1`, `linear`, or dense `conv3x3`. -/
 structure QuantWeightSpec where
@@ -103,6 +115,13 @@ structure QuantWeightSpec where
   zeroPoints : Option (Array UInt8) := none
   /-- Exact `2^bits` finite IEEE fp16 entries for `pal`, empty otherwise. -/
   palette : Array UInt16 := #[]
+  /-- Exact hardware power-of-two scale exponent `pexp ∈ [0, 30]` (`0` for `pal*`). -/
+  scalePexp : Nat := 0
+  /-- Exact hardware fp16 scales (`#[]` for `pal*`, length `1` for per-tensor or `Cout` for per-channel). -/
+  storedScales : Array UInt16 := #[]
+  /-- Optional forced global `biasShift ∈ [0, 15]` (used by SOK channel splits to preserve exact
+      global `biasShift` across all output-channel slices). -/
+  forcedBiasShift? : Option Nat := none
   deriving BEq, Inhabited
 
 /-- Lightweight chunk-sizing parameters for quantized tiling and 64 KiB chunk validation. -/
@@ -112,9 +131,11 @@ structure QuantChunkParams where
   perLaneScale : Bool
   biasInKernel : Bool
   hasZeroPoint : Bool
+  hasLut : Bool := false
   deriving Repr, BEq, Inhabited
 
-/-- Result of packing quantized weights, optional scales/bias/zero-points, and decode/palette tables into `__KERN_0`. -/
+/-- Result of packing quantized weights, optional scales/bias/zero-points, decode/palette tables,
+    and optional fused 128-byte LUT into `__KERN_0`. -/
 structure PackedQuantKernel where
   bytes : ByteArray
   slots : Array KernelChunkSlot
@@ -125,6 +146,7 @@ structure PackedQuantKernel where
   tensorScaleFp16 : UInt16
   scalePexp : Nat
   biasShift : Nat
+  lutPayload : Option LutPayload := none
   deriving BEq
 
 /-- Canonical 16-byte signed 4-bit two's-complement decode table for `int4`. -/
@@ -201,22 +223,172 @@ def computePexp (scales : Array Float) : Nat := Id.run do
       return e
   return maxQuantScalePexp
 
-/-- Choose the smallest `s ∈ [0, 15]` such that `max_o(|bias[o] / scale[o]|) / 2^s < 32768`.
-    Returns `0` when `biases` or `scales` is empty. -/
-def computeBiasShift (scales : Array Float) (biases : Array Float) : Nat := Id.run do
-  if biases.isEmpty || scales.isEmpty then
-    return 0
-  let mut maxRatio : Float := 0.0
-  for o in [:biases.size] do
-    let s := if scales.size == 1 then scales[0]! else scales[o]!
-    if s > 0.0 then
-      let ratio := Float.abs (biases[o]! / s)
-      if ratio > maxRatio then
-        maxRatio := ratio
-  for shift in [:maxQuantBiasShift + 1] do
-    if ldexp maxRatio (-(shift : Int)) < 32768.0 then
-      return shift
-  return maxQuantBiasShift
+-- ============================================================================
+-- Pure Zero-`Float` Exact Bias Folding & Hardware Scale Materialization
+-- ============================================================================
+
+/-- Check exact integer inequality `|bias / (scale * 2^-scalePexp)| / 2^shift < 32768` (zero `Float`). -/
+def biasRatioBelow32768 (b s : UInt16) (scalePexp shift : Nat) : Bool :=
+  if (b &&& 0x7fff) == 0 then true
+  else
+    let bExpRaw := ((b >>> 10) &&& 0x1f).toNat
+    let bFrac := (b &&& 0x3ff).toNat
+    let bMant := if bExpRaw == 0 then bFrac else 1024 + bFrac
+    let bExp : Int := if bExpRaw == 0 then -24 else (bExpRaw : Int) - 25
+    let sExpRaw := ((s >>> 10) &&& 0x1f).toNat
+    let sFrac := (s &&& 0x3ff).toNat
+    let sMant := if sExpRaw == 0 then sFrac else 1024 + sFrac
+    let sExp : Int := if sExpRaw == 0 then -24 else (sExpRaw : Int) - 25
+    let k : Int := bExp - sExp + (scalePexp : Int) - (shift : Int) - 15
+    if k ≥ 0 then
+      (bMant <<< k.toNat) < sMant
+    else
+      bMant < (sMant <<< (-k).toNat)
+
+/-- Check whether `shift` suffices for every channel's bias/scale ratio to stay strictly below `32768`. -/
+def biasShiftAllBelow32768 (storedScales : Array UInt16) (scalePexp shift : Nat)
+    (biasWords : Array UInt16) : Bool :=
+  (Array.ofFn (n := biasWords.size) fun o =>
+    let s := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD o.val 0x3c00
+    biasRatioBelow32768 biasWords[o] s scalePexp shift).all id
+
+/-- Recursive search for the smallest `shift ∈ [cur, maxQuantBiasShift]` with all ratios `< 32768`. -/
+def computeBiasShiftExactAux (storedScales : Array UInt16) (scalePexp : Nat)
+    (biasWords : Array UInt16) (cur : Nat) : Nat :=
+  if cur ≥ maxQuantBiasShift then
+    maxQuantBiasShift
+  else if biasShiftAllBelow32768 storedScales scalePexp cur biasWords then
+    cur
+  else
+    computeBiasShiftExactAux storedScales scalePexp biasWords (cur + 1)
+termination_by maxQuantBiasShift - cur
+
+/-- Pure zero-`Float` exact `biasShift` selector: smallest `shift ∈ [0, 15]` such that
+    `|bias[o] / (storedScale[o] * 2^-scalePexp)| / 2^shift < 32768` for every output channel `o`. -/
+def computeBiasShiftExact (storedScales : Array UInt16) (scalePexp : Nat)
+    (biasWords : Array UInt16) : Nat :=
+  if biasWords.isEmpty || storedScales.isEmpty then 0
+  else computeBiasShiftExactAux storedScales scalePexp biasWords 0
+
+/-- Pure zero-`Float` exact rational division `(b / (s * 2^-scalePexp)) / 2^biasShift` rounded to
+    IEEE-754 binary16 round-to-nearest-even (with canonical `+0.0`). Returns `none` on overflow
+    to `±Inf` or invalid non-positive `s`. -/
+def divExactToF16Rne (b s : UInt16) (scalePexp biasShift : Nat) : Option UInt16 :=
+  if !f16IsFinite b || !f16IsFinite s || s == 0 || (s &&& 0x8000) != 0 then
+    none
+  else if (b &&& 0x7fff) == 0 then
+    some 0x0000
+  else
+    let bNeg := (b >>> 15) != 0
+    let bExpRaw := ((b >>> 10) &&& 0x1f).toNat
+    let bFrac := (b &&& 0x3ff).toNat
+    let num : Nat := if bExpRaw == 0 then bFrac else 1024 + bFrac
+    let bExp : Int := if bExpRaw == 0 then -24 else (bExpRaw : Int) - 25
+    let sExpRaw := ((s >>> 10) &&& 0x1f).toNat
+    let sFrac := (s &&& 0x3ff).toNat
+    let den : Nat := if sExpRaw == 0 then sFrac else 1024 + sFrac
+    let sExp : Int := if sExpRaw == 0 then -24 else (sExpRaw : Int) - 25
+    let e0 : Int := bExp - sExp + (scalePexp : Int) - (biasShift : Int)
+    let lb := Nat.log2 num
+    let ls := Nat.log2 den
+    let eRatio : Int :=
+      if lb ≥ ls then
+        let d := lb - ls
+        if num ≥ (den <<< d) then (d : Int) else (d : Int) - 1
+      else
+        let d := ls - lb
+        if (num <<< d) ≥ den then -(d : Int) else -(d : Int) - 1
+    let eFloor : Int := e0 + eRatio
+    if eFloor < -25 then
+      some 0x0000
+    else if eFloor > 16 then
+      none
+    else
+      let eGrid : Int := if eFloor ≥ -14 then eFloor - 10 else -24
+      let p : Int := e0 - eGrid
+      let (bigN, bigD) : Nat × Nat :=
+        if p ≥ 0 then (num <<< p.toNat, den) else (num, den <<< (-p).toNat)
+      let q0 := bigN / bigD
+      let rem := bigN % bigD
+      let twoRem := 2 * rem
+      let q :=
+        if twoRem > bigD then q0 + 1
+        else if twoRem < bigD then q0
+        else if q0 % 2 == 1 then q0 + 1 else q0
+      let signBit : UInt16 := if bNeg then 0x8000 else 0x0000
+      if eFloor < -14 then
+        if q == 0 then some 0x0000
+        else if q ≥ 1024 then some (signBit ||| 0x0400)
+        else some (signBit ||| q.toUInt16)
+      else
+        let (eOut, mOut) := if q ≥ 2048 then (eFloor + 1, 1024) else (eFloor, q)
+        if eOut ≥ 16 then none
+        else some (signBit ||| (((eOut + 15).toNat.toUInt16) <<< 10) ||| (mOut - 1024).toUInt16)
+
+/-- Pure zero-`Float` exact bias folder for scaled-integer NE convolutions: computes `biasShift`
+    (or uses `forcedShift?` if provided) and folds every fp16 bias word via exact rational RNE
+    division `(bias[o] / (storedScale[o] * 2^-scalePexp)) / 2^biasShift`. -/
+def foldQuantBiasesExact
+    (storedScales : Array UInt16)
+    (scalePexp : Nat)
+    (biasWords : Array UInt16)
+    (forcedShift? : Option Nat := none) : Except String (Nat × Array UInt16) :=
+  let cout := biasWords.size
+  if storedScales.size != 1 && storedScales.size != cout then
+    .error s!"foldQuantBiasesExact: storedScales length {storedScales.size} != 1 or Cout={cout}"
+  else if scalePexp > maxQuantScalePexp then
+    .error s!"foldQuantBiasesExact: scalePexp {scalePexp} exceeds {maxQuantScalePexp}"
+  else if !storedScales.all (fun s => f16IsFinite s && s != 0 && (s &&& 0x8000) == 0) then
+    .error "foldQuantBiasesExact: storedScale is not finite positive fp16"
+  else if !biasWords.all f16IsFinite then
+    .error "foldQuantBiasesExact: bias word is not finite fp16"
+  else
+    let bShiftRes : Except String Nat := match forcedShift? with
+      | some fs =>
+        if fs > maxQuantBiasShift then
+          .error s!"foldQuantBiasesExact: forcedBiasShift {fs} exceeds {maxQuantBiasShift}"
+        else .ok fs
+      | none => .ok (computeBiasShiftExact storedScales scalePexp biasWords)
+    match bShiftRes with
+    | .error e => .error e
+    | .ok bShift =>
+      let opts := Array.ofFn (n := cout) fun o =>
+        let s := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD o.val 0x3c00
+        divExactToF16Rne biasWords[o] s scalePexp bShift
+      if opts.all Option.isSome then
+        .ok (bShift, opts.map (·.getD 0x0000))
+      else
+        .error s!"foldQuantBiasesExact: folded bias overflows finite fp16 (pexp={scalePexp}, shift={bShift})"
+
+/-- Populate exact hardware `(scalePexp, storedScales)` on a `QuantWeightSpec` from `q.scales`
+    when `q.storedScales` is empty (leaves already-materialized specs and palette specs intact). -/
+def QuantWeightSpec.materializeExactScales (q : QuantWeightSpec) : Except String QuantWeightSpec := do
+  if !q.format.isInteger then
+    pure { q with scalePexp := 0, storedScales := #[], forcedBiasShift? := none }
+  else if !q.storedScales.isEmpty then
+    if q.scalePexp > maxQuantScalePexp then
+      throw s!"quantized scalePexp {q.scalePexp} exceeds {maxQuantScalePexp}"
+    for i in [:q.storedScales.size] do
+      let h := q.storedScales[i]!
+      if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+        throw s!"quantized storedScale[{i}] ({toHex h.toNat}) is not finite positive fp16"
+    pure q
+  else
+    if q.scales.isEmpty then
+      throw s!"quantized format '{q.format.name}' has empty scales and empty storedScales"
+    for i in [:q.scales.size] do
+      let s := q.scales[i]!
+      if s.isNaN || s.isInf || s <= 0.0 then
+        throw s!"quantized scale[{i}] = {s} must be finite and strictly positive"
+    let pexp := computePexp q.scales
+    let mut stored : Array UInt16 := Array.mkEmpty q.scales.size
+    for i in [:q.scales.size] do
+      let rawS := q.scales[i]!
+      let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
+      if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+        throw s!"quantized scale[{i}]={rawS} with pexp={pexp} does not represent a finite positive fp16 ({toHex h.toNat})"
+      stored := stored.push h
+    pure { q with scalePexp := pexp, storedScales := stored }
 
 -- ============================================================================
 -- Validation, slicing, and quantized tiling helpers
@@ -232,12 +404,32 @@ def validateQuantWeightSpec (q : QuantWeightSpec) (cout cin taps : Nat) : Except
   if q.format.isInteger then
     if !q.palette.isEmpty then
       throw s!"quantized integer format '{q.format.name}' must not specify a palette table"
-    if q.scales.size != 1 && q.scales.size != cout then
-      throw s!"quantized format '{q.format.name}' scales length {q.scales.size} must be 1 (per-tensor) or Cout={cout} (per-channel)"
-    for i in [:q.scales.size] do
-      let s := q.scales[i]!
-      if s.isNaN || s.isInf || s <= 0.0 then
-        throw s!"quantized scale[{i}] = {s} must be finite and strictly positive"
+    if !q.storedScales.isEmpty then
+      if q.scalePexp > maxQuantScalePexp then
+        throw s!"quantized scalePexp {q.scalePexp} exceeds {maxQuantScalePexp}"
+      if q.storedScales.size != 1 && q.storedScales.size != cout then
+        throw s!"quantized format '{q.format.name}' storedScales length {q.storedScales.size} must be 1 (per-tensor) or Cout={cout} (per-channel)"
+      for i in [:q.storedScales.size] do
+        let h := q.storedScales[i]!
+        if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+          throw s!"quantized storedScale[{i}] ({toHex h.toNat}) must be finite and strictly positive fp16"
+      if !q.scales.isEmpty then
+        if q.scales.size != 1 && q.scales.size != cout then
+          throw s!"quantized format '{q.format.name}' scales length {q.scales.size} must be 1 (per-tensor) or Cout={cout} (per-channel)"
+        for i in [:q.scales.size] do
+          let s := q.scales[i]!
+          if s.isNaN || s.isInf || s <= 0.0 then
+            throw s!"quantized scale[{i}] = {s} must be finite and strictly positive"
+    else
+      if q.scales.size != 1 && q.scales.size != cout then
+        throw s!"quantized format '{q.format.name}' scales length {q.scales.size} must be 1 (per-tensor) or Cout={cout} (per-channel)"
+      for i in [:q.scales.size] do
+        let s := q.scales[i]!
+        if s.isNaN || s.isInf || s <= 0.0 then
+          throw s!"quantized scale[{i}] = {s} must be finite and strictly positive"
+    if let some fbs := q.forcedBiasShift? then
+      if fbs > maxQuantBiasShift then
+        throw s!"quantized forcedBiasShift {fbs} exceeds {maxQuantBiasShift}"
     if let some zps := q.zeroPoints then
       if zps.size != cout then
         throw s!"quantized zero-points length {zps.size} != Cout={cout}"
@@ -256,12 +448,12 @@ def validateQuantWeightSpec (q : QuantWeightSpec) (cout cin taps : Nat) : Except
     match q.format with
     | .int4 =>
       for i in [:q.codes.size] do
-        let c := q.codes.data[i]!.toNat
+        let c := (q.codes.get! i).toNat
         if c > 15 && c < 248 then
           throw s!"int4 code[{i}] byte {c} outside nibble/signed [-8, 7] range"
     | .uint4 =>
       for i in [:q.codes.size] do
-        let c := q.codes.data[i]!.toNat
+        let c := (q.codes.get! i).toNat
         if c > 15 then
           throw s!"uint4 code[{i}] = {c} exceeds range [0, 15]"
     | _ => pure ()
@@ -279,19 +471,23 @@ def validateQuantWeightSpec (q : QuantWeightSpec) (cout cin taps : Nat) : Except
       if !f16IsFinite h then
         throw s!"palette[{i}] ({toHex h.toNat}) is not a finite IEEE fp16 value"
     for i in [:q.codes.size] do
-      let c := q.codes.data[i]!.toNat
+      let c := (q.codes.get! i).toNat
       if c >= expEntries then
         throw s!"palette '{q.format.name}' code[{i}] = {c} >= table size {expEntries}"
   pure ()
 
 /-- Compute `QuantChunkParams` for a quantized conv slice with output channel count `coutSlice`. -/
-def quantChunkParamsFor (q : QuantWeightSpec) (coutSlice : Nat) (hasBias : Bool) : QuantChunkParams := {
-  wKind := q.format.wKind
-  wWidth := q.format.wWidth
-  perLaneScale := q.format.isInteger && q.scales.size > 1 && coutSlice > 1
-  biasInKernel := hasBias
-  hasZeroPoint := q.zeroPoints.isSome
-}
+def quantChunkParamsFor (q : QuantWeightSpec) (coutSlice : Nat) (hasBias : Bool)
+    (hasLut : Bool := false) : QuantChunkParams :=
+  let nScales := if !q.storedScales.isEmpty then q.storedScales.size else q.scales.size
+  {
+    wKind := q.format.wKind
+    wWidth := q.format.wWidth
+    perLaneScale := q.format.isInteger && nScales > 1 && coutSlice > 1
+    biasInKernel := hasBias
+    hasZeroPoint := q.zeroPoints.isSome
+    hasLut := hasLut
+  }
 
 /-- Slice a `QuantWeightSpec` along output channels `[c0, c0 + dc)` for wide-`Cout` output splitting. -/
 def sliceQuantWeightSpec (q : QuantWeightSpec) (c0 dc cin taps : Nat) : Except String QuantWeightSpec := do
@@ -308,6 +504,13 @@ def sliceQuantWeightSpec (q : QuantWeightSpec) (c0 dc cin taps : Nat) : Except S
       pure (q.scales.extract c0 (c0 + dc))
     else
       pure q.scales
+  let slicedStoredScales ←
+    if q.storedScales.size > 1 then
+      if c0 + dc > q.storedScales.size then
+        throw s!"sliceQuantWeightSpec: storedScales range [{c0}, {c0 + dc}) exceeds storedScales size {q.storedScales.size}"
+      pure (q.storedScales.extract c0 (c0 + dc))
+    else
+      pure q.storedScales
   let slicedZps ← match q.zeroPoints with
     | none => pure none
     | some zps =>
@@ -320,6 +523,9 @@ def sliceQuantWeightSpec (q : QuantWeightSpec) (c0 dc cin taps : Nat) : Except S
     scales := slicedScales
     zeroPoints := slicedZps
     palette := q.palette
+    scalePexp := q.scalePexp
+    storedScales := slicedStoredScales
+    forcedBiasShift? := q.forcedBiasShift?
   }
 
 /-- Check per-group 64 KiB chunk size cap for a dense quantized convolution. -/
@@ -332,7 +538,7 @@ def checkConvQuantChunks64K
     let blocks := groupOutputBlocksConv sh t g
     if !blocks.isEmpty then
       let chunkBytes := expectedQuantChunkSize qp.wKind qp.wWidth cinW taps
-        qp.perLaneScale qp.biasInKernel qp.hasZeroPoint blocks
+        qp.perLaneScale qp.biasInKernel qp.hasZeroPoint blocks qp.hasLut
       if chunkBytes > maxKernelChunkBytes then
         throw s!"illegal quantized tiling: group {g} chunk {chunkBytes}B exceeds {maxKernelChunkBytes}B (64 KiB)"
   pure ()
@@ -493,13 +699,15 @@ def encodeQuantBlock
       let ci := rem / taps
       let o := o0 + k
       if o < cout then
-        codes.data.getD ((o * cin + ci) * taps + tp) 0
+        let codeIdx := (o * cin + ci) * taps + tp
+        if codeIdx < codes.size then codes.get! codeIdx else 0
       else
         0
   let packedCodes := packBitsLSB wWidth codeArr
   scaleBytes ++ biasBytes ++ zpBytes ++ packedCodes
 
-/-- Build a single 64-byte-aligned quantized kernel chunk for one active NE group's blocks. -/
+/-- Build a single 64-byte-aligned quantized kernel chunk for one active NE group's blocks,
+    optionally prepending the 128-byte fused LUT table before the decode/palette table and blocks. -/
 def packQuantChunk
     (format : QuantFormat)
     (palette : Array UInt16)
@@ -509,34 +717,50 @@ def packQuantChunk
     (foldedBiases : Array UInt16)
     (zeroPoints : Option (Array UInt8))
     (perLaneScale biasInKernel hasZeroPoint : Bool)
-    (blocks : Array (Nat × Nat)) : ByteArray :=
+    (blocks : Array (Nat × Nat))
+    (lutBytes? : Option ByteArray := none) : ByteArray :=
+  let init := match lutBytes? with
+    | some lb => lb ++ encodeQuantTable format palette
+    | none => encodeQuantTable format palette
   let raw := blocks.foldl
     (fun acc (o0, n) =>
       acc ++ encodeQuantBlock format.wWidth codes cout cin taps
         storedScales foldedBiases zeroPoints perLaneScale biasInKernel hasZeroPoint o0 n)
-    (encodeQuantTable format palette)
+    init
   padToAlign raw 64
 
-/-- Pack quantized/palettized weights and optional fp16 bias into `__KERN_0` chunk slots
-    for dense `conv1x1`, `linear`, or stride-1 dense `conv3x3`. -/
+/-- Pack quantized/palettized weights, optional fp16 bias, and optional fused 128-byte LUT into
+    `__KERN_0` chunk slots for dense `conv1x1`, `linear`, or stride-1 dense `conv3x3`. -/
 def packQuantKernel
     (target : Target)
     (sh : ConvSpec)
     (tiling : Tiling)
     (q : QuantWeightSpec)
-    (bias : Option ByteArray) : Except String PackedQuantKernel := do
+    (bias : Option ByteArray)
+    (lutPayload? : Option LutPayload := none) : Except String PackedQuantKernel := do
   validateConvShape sh
   if sh.effMode != .dense || sh.stride != 1 then
     throw s!"packQuantKernel: quantized weights require dense stride-1 convolution (got mode={sh.mode.name}, stride={sh.stride})"
   let taps := sh.taps
   validateQuantWeightSpec q sh.cout sh.cin taps
 
+  if let some lp := lutPayload? then
+    if lp.bytes.size != lutTableBytes then
+      throw s!"packQuantKernel: fused LUT table byte size {lp.bytes.size} != expected {lutTableBytes}"
+    if lp.inputShiftBits.isSome then
+      throw s!"packQuantKernel: shifted fused LUT is not supported with {q.format.name} weights"
+    if q.format.isInteger && lp.preScaleBits != f16PosOne then
+      throw s!"packQuantKernel: pre-scaled fused LUT (neScale={toHex lp.preScaleBits.toNat}) is not supported with {q.format.name} weights"
+    if q.format.isPalette && (!f16IsFinite lp.preScaleBits || lp.preScaleBits == 0x8000) then
+      throw s!"packQuantKernel: palette fused LUT pre-scale ({toHex lp.preScaleBits.toNat}) must be finite normalized fp16"
+
   if let some b := bias then
     let expectedBiasBytes := 2 * sh.cout
     if b.size != expectedBiasBytes then
       throw s!"bias byte size {b.size} != expected {expectedBiasBytes} (2 * Cout={sh.cout})"
 
-  let perLaneScale := q.format.isInteger && q.scales.size > 1 && sh.cout > 1
+  let nScales := if !q.storedScales.isEmpty then q.storedScales.size else q.scales.size
+  let perLaneScale := q.format.isInteger && nScales > 1 && sh.cout > 1
   let hasZeroPoint := q.zeroPoints.isSome
   let biasInKernel := bias.isSome
   let qp : QuantChunkParams := {
@@ -545,50 +769,52 @@ def packQuantKernel
     perLaneScale := perLaneScale
     biasInKernel := biasInKernel
     hasZeroPoint := hasZeroPoint
+    hasLut := lutPayload?.isSome
   }
   validateConvSafetyQuant target sh tiling qp
 
-  -- Compute scale exponent `pexp`, stored fp16 scales, and effective float64 scales
-  let (scalePexp, tensorScaleFp16, storedScales, effScales) ←
+  -- Resolve exact hardware `(scalePexp, tensorScaleFp16, storedScales)` (reusing pre-materialized
+  -- `q.storedScales` directly when present for 100% bit-exact agreement with zero-`Float` spec)
+  let (scalePexp, tensorScaleFp16, storedScales) ←
     if q.format.isInteger then
-      let pexp := computePexp q.scales
-      let mut stored : Array UInt16 := Array.mkEmpty sh.cout
-      let mut eff : Array Float := Array.mkEmpty sh.cout
-      for o in [:sh.cout] do
-        let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
-        let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
-        if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
-          throw s!"quantized scale[{o}]={rawS} with pexp={pexp} does not represent a finite positive fp16 ({toHex h.toNat})"
-        stored := stored.push h
-        eff := eff.push (ldexp (f16ToFloat h) (-(pexp : Int)))
-      let tScale : UInt16 := if perLaneScale then 0 else stored[0]!
-      pure (pexp, tScale, stored, eff)
+      if !q.storedScales.isEmpty then
+        let mut stored : Array UInt16 := Array.mkEmpty sh.cout
+        for o in [:sh.cout] do
+          let h := if q.storedScales.size == 1 then q.storedScales[0]! else q.storedScales[o]!
+          if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+            throw s!"quantized storedScale[{o}] ({toHex h.toNat}) is not a finite positive fp16"
+          stored := stored.push h
+        let tScale : UInt16 := if perLaneScale then 0 else stored[0]!
+        pure (q.scalePexp, tScale, stored)
+      else
+        let pexp := computePexp q.scales
+        let mut stored : Array UInt16 := Array.mkEmpty sh.cout
+        for o in [:sh.cout] do
+          let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
+          let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
+          if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+            throw s!"quantized scale[{o}]={rawS} with pexp={pexp} does not represent a finite positive fp16 ({toHex h.toNat})"
+          stored := stored.push h
+        let tScale : UInt16 := if perLaneScale then 0 else stored[0]!
+        pure (pexp, tScale, stored)
     else
-      pure (0, f16PosOne, #[], #[])
+      let palScale : UInt16 := match lutPayload? with
+        | some lp => lp.preScaleBits
+        | none => f16PosOne
+      pure (0, palScale, #[])
 
-  -- Compute bias shift & folded kernel biases (unified `biasInKernel = 1` whenever bias is present)
+  -- Compute bias shift & folded kernel biases via exact zero-`Float` rational folding
   let (biasShift, foldedBiases) ← match bias with
     | none => pure (0, #[])
     | some bBytes =>
-      let mut bFloats : Array Float := Array.mkEmpty sh.cout
       let mut rawH : Array UInt16 := Array.mkEmpty sh.cout
       for o in [:sh.cout] do
         let h ← readU16LE bBytes (2 * o)
         if !f16IsFinite h then
           throw s!"bias[{o}] ({toHex h.toNat}) is not a finite fp16 value"
         rawH := rawH.push h
-        bFloats := bFloats.push (f16ToFloat h)
       if q.format.isInteger then
-        let bShift := computeBiasShift effScales bFloats
-        let mut folded : Array UInt16 := Array.mkEmpty sh.cout
-        for o in [:sh.cout] do
-          let sEff := effScales[o]!
-          let ratio := bFloats[o]! / sEff
-          let h := floatToF16CanonicalZero (ldexp ratio (-(bShift : Int)))
-          if !f16IsFinite h then
-            throw s!"folded bias[{o}] (bias={bFloats[o]!}, scale={sEff}, shift={bShift}) overflows finite fp16"
-          folded := folded.push h
-        pure (bShift, folded)
+        foldQuantBiasesExact storedScales scalePexp rawH q.forcedBiasShift?
       else
         pure (0, rawH)
 
@@ -597,6 +823,7 @@ def packQuantKernel
   if rep == 0 || groups * rep > 16 then
     throw s!"invalid chunk replication geometry: groups={groups}, rep={rep}"
 
+  let lutBytes? := lutPayload?.map (·.bytes)
   let mut slotChunks : Array (Nat × ByteArray) := Array.mkEmpty 16
   let mut totalKernelBytes : Nat := 0
 
@@ -604,7 +831,7 @@ def packQuantKernel
     let blocks := groupOutputBlocksConv sh tiling g
     if !blocks.isEmpty then
       let chunk := packQuantChunk q.format q.palette q.codes sh.cout sh.cin taps
-        storedScales foldedBiases q.zeroPoints perLaneScale biasInKernel hasZeroPoint blocks
+        storedScales foldedBiases q.zeroPoints perLaneScale biasInKernel hasZeroPoint blocks lutBytes?
       if chunk.size > maxKernelChunkBytes then
         throw s!"quantized {sh.kernelSize}x{sh.kernelSize} group {g} chunk size {chunk.size}B exceeds maximum {maxKernelChunkBytes}B (64 KiB)"
       if target.profile.replicateKernelChunkSlots then
@@ -641,6 +868,7 @@ def packQuantKernel
     tensorScaleFp16 := tensorScaleFp16
     scalePexp := scalePexp
     biasShift := biasShift
+    lutPayload := lutPayload?
   }
 
 end Vane.Quant

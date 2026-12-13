@@ -1,4 +1,8 @@
-import Vane.Binary
+module
+
+public import Vane.Binary
+
+@[expose] public section
 
 namespace Vane.TaskStream
 
@@ -146,13 +150,6 @@ def parse? (s : String) : Option Target :=
     | "h17" => some .h17
     | _ => none
 
-/-- Every supported target, in a fixed order. Tests iterate this list, so a new
-    constructor is exercised by CI once it is added here. -/
-def all : List Target := [.h16, .h17]
-
-theorem mem_all (t : Target) : t ∈ all := by
-  cases t <;> simp [all]
-
 end Target
 
 /-- Byte size of the task-stream opening prologue frame. -/
@@ -211,20 +208,6 @@ structure Task where
   /-- Optional number of 16-byte zero blocks emitted immediately before this task. -/
   leadingZeroBlocks : Nat := 0
   deriving Repr, BEq, Inhabited
-
-namespace Task
-
-/-- Construct a task with a standard 9-word zeroed header (word 8 low 2 bits = 0). -/
-def mk9 (records : Array RegRecord) (header : Array UInt32 := Array.replicate 9 0)
-    (leadingZeroBlocks : Nat := 0) : Task :=
-  { header := header, records := records, leadingZeroBlocks := leadingZeroBlocks }
-
-/-- Construct a task with a 10-word header (word 8 low 2 bits forced to 3). -/
-def mk10 (records : Array RegRecord) (header : Array UInt32 := (Array.replicate 10 0).set! 8 3)
-    (leadingZeroBlocks : Nat := 0) : Task :=
-  { header := header, records := records, leadingZeroBlocks := leadingZeroBlocks }
-
-end Task
 
 /-- High-level task stream representation for `__TEXT,__text`. -/
 structure TaskStream where

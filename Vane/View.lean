@@ -1,12 +1,11 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Program
-import Vane.Verify
+module
+
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.Program
+public import Vane.Verify
+
+public section
 
 namespace Vane.View
 
@@ -578,7 +577,7 @@ def viewResRowStride (cp : ViewCopy) (t : Tiling) : Nat :=
 /-- Result L2 footprint in bytes (direct or staged mode). -/
 def viewResL2Bytes (target : Target) (cp : ViewCopy) (t : Tiling) : Nat :=
   if viewIsDirect target cp t then
-    ((1 : Nat) <<< (t.f + t.ocg + t.fat)) * 512
+    neDirectResBytes t.f t.fat t.wu t.ocg
   else
     min t.tileHeight cp.h * viewResRowStride cp t
 
@@ -701,11 +700,6 @@ def chooseViewTaskPlan
                 if let some plan := tryCandidate probe then
                   return plan
   throw s!"no legal {target.name} NE view tiling fits 2 MiB L2 for (N={cp.n}, C={cp.c}, H={cp.h}, D={cp.d}, W={cp.w}, transposeCW={cp.transposeCW})"
-
-/-- Choose a legal standalone `Tiling` for `ViewCopy` within 2 MiB L2 SRAM. -/
-def chooseViewTiling (target : Target) (cp : ViewCopy) : Except String Tiling := do
-  let tp ← chooseViewTaskPlan target cp []
-  pure tp.tiling
 
 /-- Lower one `ViewCopy` task into a multi-task `TaskDesc` with explicit width-checked registers
     strictly within `ane_hx_dma_modelled`. -/
@@ -888,70 +882,6 @@ def buildViewTaskMulti
     plainWrites := plain
     barWrites := barRecs
     kernelRelocs := #[]
-  }
-
-/-- Compile a standalone `ViewPlan` (`transpose`, `slice`, `concat`, `split`, `reshape`) into
-    a statically verified HWX container and its 4 Linux LOAD sections. -/
-def compileView (target : Target) (plan : ViewPlan) : Except String CompiledView := do
-  if plan.inShapes.isEmpty || plan.inShapes.size > 3 then
-    throw s!"compileView ({plan.opName}): input surface count {plan.inShapes.size} must be in 1..3"
-  if plan.copies.isEmpty || plan.copies.size > 256 then
-    throw s!"compileView ({plan.opName}): task count {plan.copies.size} must be in 1..256"
-
-  let nTasks := plan.copies.size
-  let outBarSlot : UInt8 := barSlotFirstSurface + plan.inShapes.size.toUInt8
-
-  let mut taskPlans : Array ViewTaskPlan := Array.mkEmpty nTasks
-  let mut taskDescs : Array TaskDesc := Array.mkEmpty nTasks
-  let mut peakL2 : Nat := 0
-
-  for i in [:nTasks] do
-    let cp := plan.copies[i]!
-    if cp.inBuf >= plan.inShapes.size then
-      throw s!"compileView ({plan.opName}): copy[{i}] inBuf={cp.inBuf} >= {plan.inShapes.size}"
-    let vp ← chooseViewTaskPlan target cp []
-    peakL2 := max peakL2 vp.l2TaskPeak
-    taskPlans := taskPlans.push vp
-    let inBarSlot : UInt8 := barSlotFirstSurface + cp.inBuf.toUInt8
-    -- On multi-task views (concat), waitNe5 orders both L2 srcStageAhead and any interleaved H/W DRAM writes.
-    let sync : TaskSyncInfo := {
-      src1WaitNe5 := i > 0
-      hasSrc1Dma := true
-    }
-    let td ← buildViewTaskMulti target cp vp i nTasks inBarSlot outBarSlot false sync 0
-    taskDescs := taskDescs.push td
-
-  let mut surfaces : Array SurfaceSpec := Array.mkEmpty (plan.inShapes.size + 1)
-  for i in [:plan.inShapes.size] do
-    let s := plan.inShapes[i]!
-    let sn := if plan.inShapes.size == 1 then "x" else s!"in{i}"
-    let sym := if plan.inShapes.size == 1 then "input_x" else s!"input_{i}"
-    surfaces := surfaces.push (← makeFp16Surface target sn sym .input s.c s.h s.w s.n)
-  surfaces := surfaces.push (← makeFp16Surface target "y" "output_y" .output
-    plan.outShape.c plan.outShape.h plan.outShape.w plan.outShape.n)
-
-  let emitted ← emitProgram {
-    target := target
-    surfaces := surfaces
-    tasks := taskDescs
-    kernel := none
-    scratch := none
-    constants := zeroBytes textConstBytes
-    ident := some "vane"
-  }
-
-  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
-  if summary.neView != nTasks || summary.total != nTasks then
-    throw s!"internal error: verifier checked {summary.neView}/{summary.total} NE view tasks != {nTasks}"
-
-  pure {
-    target := target
-    plan := plan
-    taskPlans := taskPlans
-    l2PeakBytes := peakL2
-    hwx := emitted.hwx
-    info := emitted.info
-    sections := emitted.sections
   }
 
 end Vane.View

@@ -1,14 +1,13 @@
-import Vane.Binary
+module
+
+public import Vane.Alloc
+public import Vane.Pe
+public import Vane.Program
+public import Vane.Verify
 import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Alloc
 import Vane.Tiling
-import Vane.Program
-import Vane.Verify
-import Vane.Pe
+
+public section
 
 namespace Vane.Pool
 
@@ -106,11 +105,6 @@ def name : PoolBackend → String
   | .pePool => "pe_pool"
   | .nePool => "ne_pool"
   | .peReduceGlobal => "pe_reduce"
-
-def engine : PoolBackend → Engine
-  | .pePool => .pe
-  | .nePool => .ne
-  | .peReduceGlobal => .pe
 
 end PoolBackend
 
@@ -245,10 +239,6 @@ namespace ReduceBackend
 def name : ReduceBackend → String
   | .peReduce => "pe_reduce"
   | .neChannelReduce => "ne_channel_reduce"
-
-def engine : ReduceBackend → Engine
-  | .peReduce => .pe
-  | .neChannelReduce => .ne
 
 end ReduceBackend
 
@@ -583,10 +573,6 @@ def choosePePoolTilingForL2
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} PE pool tiling fits available L2 budget (C={c}, out={gh.out}x{gw.out})"
 
-/-- Standalone O(1) tile chooser for `pePool`. -/
-def choosePePoolTiling (target : Target) (c : Nat) (gh gw : PoolAxisGeom) : Except String PePoolPlan :=
-  choosePePoolTilingForL2 target c gh gw false false []
-
 /-- Budget-aware O(1) tile chooser for `peReduce` respecting `occupied` live L2 ranges. -/
 def choosePeReduceTilingForL2
     (target : Target) (w : Nat) (ax : PeReduceAxisMap)
@@ -594,10 +580,19 @@ def choosePeReduceTilingForL2
   let wAligned := alignUp w 8
   let resSz := if resIsL2 then 0 else 2048
   if srcIsL2 then
-    let k := min 9 (max 5 (ceilLog2 wAligned))
+    -- Force k = 9 (zero L2 cost since srcSz = 0) so m = min (9 - k) (ceilLog2 th) = 0;
+    -- m > 0 packs 2^m rows into the 11-bit PE tree and diverges from 24-bit sH accumulation.
+    -- Silicon's PE reduction partial-sum SRAM holds 384 channels (`0..383`); multi-pass
+    -- reductions (`sH > 1 || sD > 1 || w > 512`) corrupt channels `>= 384`.
+    -- Multi-tile (`w > 512`) with `th > 1` accumulates strip-major inside each tile rather
+    -- than row-major, so cap `th := 1` whenever `w > 512`.
+    let k := 9
+    if ax.sC > 384 && (ax.sH > 1 || ax.sD > 1 || w > 512) then
+      throw s!"no legal {target.name} PE reduce L2 tiling: multi-pass sC={ax.sC} > 384 (sH={ax.sH}, sD={ax.sD}, W={w}, k={k})"
+    let th := if w <= 512 then ax.sH else 1
     match placeTwoTemps occupied 0 resSz true resIsL2 with
     | some (_, rb, pk) =>
-      return { k := k, tileHeight := ax.sH, direct := !resIsL2, srcStageBase := 0, resStageBase := rb, l2TaskPeak := pk }
+      return { k := k, tileHeight := th, direct := !resIsL2, srcStageBase := 0, resStageBase := rb, l2TaskPeak := pk }
     | none =>
       throw s!"no legal {target.name} PE reduce L2 result staging fits available L2 budget"
 
@@ -605,6 +600,8 @@ def choosePeReduceTilingForL2
   for step in [:5] do
     let k := 9 - step
     let stripW := (1 : Nat) <<< k
+    if ax.sC > 384 && (ax.sH > 1 || ax.sD > 1 || w > stripW) then
+      continue
     let px := min wAligned (max stripW 32)
     let row := 2 * px
     let u := ax.sC * ax.sD * row
@@ -612,13 +609,15 @@ def choosePeReduceTilingForL2
       let srcSz := alignUp (th * u) dmaLineBytes
       placeTwoTemps occupied srcSz resSz false resIsL2
 
+    -- Cap maxTh to 1 whenever k < 9 (guarantees m = 0) or w > 512 (keeps multi-tile row-major).
+    let maxTh := if k == 9 && w <= 512 then ax.sH else 1
     let found? : Option (Nat × Nat × Nat × Nat) := Id.run do
-      if let some (sb, rb, pk) := tryTh ax.sH then
-        return some (ax.sH, sb, rb, pk)
-      if ax.sH <= 1 then
+      if let some (sb, rb, pk) := tryTh maxTh then
+        return some (maxTh, sb, rb, pk)
+      if maxTh <= 1 then
         return none
       let mut lo := 1
-      let mut hi := ax.sH - 1
+      let mut hi := maxTh - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
       while lo <= hi do
         let mid := (lo + hi) / 2
@@ -650,16 +649,12 @@ def choosePeReduceTilingForL2
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} PE reduce tiling fits available L2 budget (sC={ax.sC}, sH={ax.sH}, sD={ax.sD}, W={w})"
 
-/-- Standalone O(1) tile chooser for `peReduce`. -/
-def choosePeReduceTiling (target : Target) (w : Nat) (ax : PeReduceAxisMap) : Except String PeReducePlan :=
-  choosePeReduceTilingForL2 target w ax false false []
-
 /-- Budget-aware O(1) tile chooser for weightless `nePool` respecting `occupied` live L2 ranges. -/
 def chooseNePoolTilingForL2
     (target : Target) (c : Nat) (gh gw : PoolAxisGeom)
     (srcIsL2 resIsL2 : Bool) (occupied : List Range) : Except String NeWeightlessPlan := do
   let owAligned := alignUp gw.out 8
-  let resSz := if resIsL2 then 0 else ((1 : Nat) <<< 4) * 512
+  let resSz := if resIsL2 then 0 else neDirectResBytes 4 0 0 0
   let mut best? : Option (NeWeightlessPlan × Nat × Nat × Nat) := none
 
   for shP in [:3] do
@@ -711,16 +706,12 @@ def chooseNePoolTilingForL2
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} NE pool tiling fits available L2 budget (C={c}, out={gh.out}x{gw.out})"
 
-/-- Standalone O(1) tile chooser for weightless `nePool`. -/
-def chooseNePoolTiling (target : Target) (c : Nat) (gh gw : PoolAxisGeom) : Except String NeWeightlessPlan :=
-  chooseNePoolTilingForL2 target c gh gw false false []
-
 /-- Budget-aware O(1) tile chooser for weightless `neChannelReduce` respecting `occupied` live L2 ranges. -/
 def chooseNeChannelReduceTilingForL2
     (target : Target) (dims : TensorDims)
     (srcIsL2 resIsL2 : Bool) (occupied : List Range) : Except String NeWeightlessPlan := do
   let wAligned := alignUp dims.w 8
-  let resSz := if resIsL2 then 0 else ((1 : Nat) <<< 4) * 512
+  let resSz := if resIsL2 then 0 else neDirectResBytes 4 0 0 0
   let mut best? : Option (NeWeightlessPlan × Nat × Nat × Nat) := none
 
   for shP in [:3] do
@@ -771,10 +762,6 @@ def chooseNeChannelReduceTilingForL2
   match best? with
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} NE channel reduce tiling fits available L2 budget (dims={repr dims})"
-
-/-- Standalone O(1) tile chooser for weightless `neChannelReduce`. -/
-def chooseNeChannelReduceTiling (target : Target) (dims : TensorDims) : Except String NeWeightlessPlan :=
-  chooseNeChannelReduceTilingForL2 target dims false false []
 
 -- ============================================================================
 -- Multi-Task Builders (shared by single-task compilers & Vane/Graph.lean)
@@ -1472,99 +1459,5 @@ structure CompiledReduce where
   hwx : ByteArray
   info : HwxInfo
   sections : LoadSections
-
-/-- Compile a single-task 2D pooling operation into a statically verified HWX binary
-    and its 4 host-built Linux LOAD sections. -/
-def compilePool (spec : PoolSpec) : Except String CompiledPool := do
-  let (backend, gh, gw) ← resolvePoolBackend spec
-  let outDims : TensorDims := { c := spec.dims.c, h := gh.out, w := gw.out }
-  let noSync : TaskSyncInfo := { hasSrc1Dma := true }
-  let (taskDesc, direct, l2Peak) ← match backend with
-    | .pePool =>
-      let plan ← choosePePoolTiling spec.target spec.dims.c gh gw
-      let td ← buildPePoolTaskMulti spec.target spec.op spec.excludePad spec.dims gh gw plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, plan.direct, plan.l2TaskPeak)
-    | .nePool =>
-      let plan ← chooseNePoolTiling spec.target spec.dims.c gh gw
-      let td ← buildNePoolTaskMulti spec.target spec.op spec.dims gh gw plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, plan.direct, plan.l2TaskPeak)
-    | .peReduceGlobal =>
-      let redOp : ReduceOp := match spec.op with | .max => .max | .avg => .mean
-      let axes : ReduceAxes := { reduceH := true, reduceW := true }
-      let ax := peReduceAxes spec.dims.c spec.dims.h false true
-      let plan ← choosePeReduceTiling spec.target spec.dims.w ax
-      let td ← buildPeReduceTaskMulti spec.target redOp axes 0 spec.dims plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, true, plan.l2TaskPeak)
-
-  let sX ← makeFp16Surface spec.target "x" "input_x" .input spec.dims.c spec.dims.h spec.dims.w
-  let sY ← makeFp16Surface spec.target "y" "output_y" .output outDims.c outDims.h outDims.w
-  let emitted ← emitProgram {
-    target := spec.target
-    surfaces := #[sX, sY]
-    tasks := #[taskDesc]
-    kernel := none
-    scratch := none
-    constants := zeroBytes textConstBytes
-    ident := some "vane"
-  }
-  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
-  if summary.total != 1 then
-    throw s!"internal error: verifier checked {summary.total} tasks != 1"
-  pure {
-    spec := spec
-    backend := backend
-    outDims := outDims
-    direct := direct
-    l2UseBytes := l2Peak
-    hwx := emitted.hwx
-    info := emitted.info
-    sections := emitted.sections
-  }
-
-/-- Compile a single-task tensor reduction operation into a statically verified HWX binary
-    and its 4 host-built Linux LOAD sections. -/
-def compileReduce (spec : ReduceSpec) : Except String CompiledReduce := do
-  let (backend, outDims) ← resolveReduceBackend spec
-  let noSync : TaskSyncInfo := { hasSrc1Dma := true }
-  let (taskDesc, direct, l2Peak) ← match backend with
-    | .peReduce =>
-      let ax := peReduceAxes spec.dims.c spec.dims.h spec.axes.reduceC spec.axes.reduceH
-      let plan ← choosePeReduceTiling spec.target spec.dims.w ax
-      let td ← buildPeReduceTaskMulti spec.target spec.op spec.axes spec.eps spec.dims plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, true, plan.l2TaskPeak)
-    | .neChannelReduce =>
-      let plan ← chooseNeChannelReduceTiling spec.target spec.dims
-      let td ← buildNeChannelReduceTaskMulti spec.target spec.op spec.dims plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, plan.direct, plan.l2TaskPeak)
-
-  let sX ← makeFp16Surface spec.target "x" "input_x" .input spec.dims.c spec.dims.h spec.dims.w
-  let sY ← makeFp16Surface spec.target "y" "output_y" .output outDims.c outDims.h outDims.w
-  let emitted ← emitProgram {
-    target := spec.target
-    surfaces := #[sX, sY]
-    tasks := #[taskDesc]
-    kernel := none
-    scratch := none
-    constants := zeroBytes textConstBytes
-    ident := some "vane"
-  }
-  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
-  if summary.total != 1 then
-    throw s!"internal error: verifier checked {summary.total} tasks != 1"
-  pure {
-    spec := spec
-    backend := backend
-    outDims := outDims
-    direct := direct
-    l2UseBytes := l2Peak
-    hwx := emitted.hwx
-    info := emitted.info
-    sections := emitted.sections
-  }
 
 end Vane.Pool
