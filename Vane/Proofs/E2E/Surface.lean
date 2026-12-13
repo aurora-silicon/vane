@@ -6,6 +6,7 @@ import all Vane.VerifyChain
 import all Vane.VerifyTileView
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.BackendDag.Core
+import Vane.Proofs.BackendNeAct
 public import Vane.Spec.FrozenVerifyChain
 public import Vane.Spec.FrozenVerifyTile
 public import Vane.Spec.OnnxGraphSem
@@ -172,6 +173,11 @@ theorem isF16NaN_evalNePoolPixel (hin win kh kw sy sx pt pl : Nat) (kind : NePoo
     (readIn : Nat → Nat → Nat → UInt16) (ch oy ox : Nat) :
     isF16NaN (evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox) = false :=
   isF16NaN_false_of_neNorm (Vane.Proofs.neNorm_evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
+
+theorem isF16NaN_lutTable_eval (t : LutTable) (preScale : UInt16)
+    (inputShift? : Option UInt16) (u : UInt16) (fromConv : Bool := false) :
+    isF16NaN (t.eval preScale inputShift? u fromConv) = false :=
+  isF16NaN_false_of_neNorm (Vane.Proofs.neNorm_lutTable_eval t preScale inputShift? u fromConv)
 
 -- ============================================================================
 -- 2. Surface Indexing, `surfaceOf`, and Canonical Padding Lemmas

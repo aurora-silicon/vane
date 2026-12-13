@@ -1242,13 +1242,14 @@ theorem onnxCoreVidEq_preserve_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap
       simp only [hNe, Bool.false_eq_true, ↓reduceIte]
       rw [hMidPresLo v hv]; exact hC
 
-theorem onnxCoreVidEq_out_step {nextVid : Nat} {mp : OnnxLowerMap}
-    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+theorem onnxCoreVidEq_out_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
+    {envOnnx : OnnxValEnv} {envMid : Env CoreQuantScalar}
     {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hNvLe : nextVid ≤ nvMid)
     (hYEq : yCore = yOnnx) :
-    OnnxCoreVidEq ((outName, nextVid, outShape, isC) :: mp)
-      ((outName, yOnnx) :: envOnnx) (Env.set envCore nextVid (liftFp16Tensor yCore)) nextVid := by
+    OnnxCoreVidEq ((outName, nvMid, outShape, isC) :: mp)
+      ((outName, yOnnx) :: envOnnx) (Env.set envMid nvMid (liftFp16Tensor yCore)) nvMid := by
   intro nm sh isC' hLu1
   unfold lookupLowerMap at hLu1
   by_cases hEq : (outName == nm) = true
@@ -1259,8 +1260,17 @@ theorem onnxCoreVidEq_out_step {nextVid : Nat} {mp : OnnxLowerMap}
     · simp [Env.set, hYEq]
   · have hF : (outName == nm) = false := Bool.eq_false_iff.mpr hEq
     rw [hF] at hLu1; simp only [Bool.false_eq_true, ↓reduceIte] at hLu1
-    have hLt := (hRel.2.1 nm nextVid sh isC' hLu1).1
-    exact absurd hLt (Nat.lt_irrefl _)
+    have hLt := (hRel.2.1 nm nvMid sh isC' hLu1).1
+    exact absurd hLt (Nat.not_lt_of_ge hNvLe)
+
+theorem onnxCoreVidEq_out_step {nextVid : Nat} {mp : OnnxLowerMap}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hYEq : yCore = yOnnx) :
+    OnnxCoreVidEq ((outName, nextVid, outShape, isC) :: mp)
+      ((outName, yOnnx) :: envOnnx) (Env.set envCore nextVid (liftFp16Tensor yCore)) nextVid :=
+  onnxCoreVidEq_out_step_mid isC hRel (Nat.le_refl _) hYEq
 
 private theorem onnxCoreVidEq_step_all {nextVid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
@@ -1524,6 +1534,43 @@ theorem buildOnnxInitEnv_initEnvMatch
 -- Shared Step Composition Helpers
 -- ============================================================================
 
+theorem onnxCoreVidEq_input_eq_mid {nextVid nvMid : Nat} {mp mp' : OnnxLowerMap}
+    {envOnnx envOnnx' : OnnxValEnv} {envCore envMid envCore' : Env CoreQuantScalar}
+    {outName inName : String} {inVid : ValueId} {inShape outShape : List Nat} {inIsC : Bool}
+    {tvO tvC yOnnx yCore : TensorVal UInt16}
+    (hNotDup : (lookupLowerMap mp outName).isSome = false)
+    (hLu : lookupLowerMap mp inName = some (inVid, inShape, inIsC))
+    (hInLt : inVid < nextVid)
+    (hNvLe : nextVid ≤ nvMid)
+    (hMidPresLo : ∀ v, v < nextVid → envMid v = envCore v)
+    (hOnnxIn : onnxValEnvLookup envOnnx inName = some tvO)
+    (hCoreIn : envCore inVid = some (liftFp16Tensor tvC))
+    (hCorePres : ∀ v, v < nvMid + 1 →
+      envCore' v = (Env.set envMid nvMid (liftFp16Tensor yCore)) v)
+    (hMapPres : ∀ nm vid sh isC,
+      lookupLowerMap ((outName, nvMid, outShape, false) :: mp) nm = some (vid, sh, isC) →
+      lookupLowerMap mp' nm = some (vid, sh, isC) ∧
+      onnxValEnvLookup envOnnx' nm = onnxValEnvLookup ((outName, yOnnx) :: envOnnx) nm)
+    (hX : OnnxCoreVidEq mp' envOnnx' envCore' inVid) :
+    tvO = tvC := by
+  have hF := outNe_of_notDup hNotDup hLu
+  have hM1 : lookupLowerMap ((outName, nvMid, outShape, false) :: mp) inName =
+      some (inVid, inShape, inIsC) := by
+    unfold lookupLowerMap; simp [hF, hLu]
+  obtain ⟨hM', hO'⟩ := hMapPres inName inVid inShape inIsC hM1
+  obtain ⟨tv', hO'', hC''⟩ := hX inName inShape inIsC hM'
+  have hCPres : envCore' inVid = envCore inVid := by
+    have hInLtMid : inVid < nvMid := Nat.lt_of_lt_of_le hInLt hNvLe
+    rw [hCorePres inVid (Nat.lt_succ_of_lt hInLtMid)]
+    simp only [Env.set]
+    have hNe : (inVid == nvMid) = false := beq_false_of_ne (Nat.ne_of_lt hInLtMid)
+    simp [hNe, hMidPresLo inVid hInLt]
+  have hO1 : onnxValEnvLookup ((outName, yOnnx) :: envOnnx) inName = some tvO := by
+    unfold onnxValEnvLookup; simp [hF, hOnnxIn]
+  have hOEq : tvO = tv' := Option.some.inj (hO1.symm.trans (hO'.symm.trans hO''))
+  have hCEq : tvC = tv' := liftFp16Tensor_inj (Option.some.inj (hCoreIn.symm.trans (hCPres.symm.trans hC'')))
+  exact hOEq.trans hCEq.symm
+
 theorem onnxCoreVidEq_input_eq {nextVid : Nat} {mp mp' : OnnxLowerMap}
     {envOnnx envOnnx' : OnnxValEnv} {envCore envCore' : Env CoreQuantScalar}
     {outName inName : String} {inVid : ValueId} {inShape outShape : List Nat} {inIsC : Bool}
@@ -1540,23 +1587,39 @@ theorem onnxCoreVidEq_input_eq {nextVid : Nat} {mp mp' : OnnxLowerMap}
       lookupLowerMap mp' nm = some (vid, sh, isC) ∧
       onnxValEnvLookup envOnnx' nm = onnxValEnvLookup ((outName, yOnnx) :: envOnnx) nm)
     (hX : OnnxCoreVidEq mp' envOnnx' envCore' inVid) :
-    tvO = tvC := by
-  have hF := outNe_of_notDup hNotDup hLu
-  have hM1 : lookupLowerMap ((outName, nextVid, outShape, false) :: mp) inName =
-      some (inVid, inShape, inIsC) := by
-    unfold lookupLowerMap; simp [hF, hLu]
-  obtain ⟨hM', hO'⟩ := hMapPres inName inVid inShape inIsC hM1
-  obtain ⟨tv', hO'', hC''⟩ := hX inName inShape inIsC hM'
-  have hCPres : envCore' inVid = envCore inVid := by
-    rw [hCorePres inVid (Nat.lt_succ_of_lt hInLt)]
-    simp only [Env.set]
-    have hNe : (inVid == nextVid) = false := beq_false_of_ne (Nat.ne_of_lt hInLt)
-    simp [hNe]
-  have hO1 : onnxValEnvLookup ((outName, yOnnx) :: envOnnx) inName = some tvO := by
-    unfold onnxValEnvLookup; simp [hF, hOnnxIn]
-  have hOEq : tvO = tv' := Option.some.inj (hO1.symm.trans (hO'.symm.trans hO''))
-  have hCEq : tvC = tv' := liftFp16Tensor_inj (Option.some.inj (hCoreIn.symm.trans (hCPres.symm.trans hC'')))
-  exact hOEq.trans hCEq.symm
+    tvO = tvC :=
+  onnxCoreVidEq_input_eq_mid hNotDup hLu hInLt (Nat.le_refl _) (fun _ _ => rfl)
+    hOnnxIn hCoreIn hCorePres hMapPres hX
+
+theorem alignToLogical_self_of_logicalToDims {sh : List Nat} {d : TensorDims}
+    (h : logicalToDims? sh = some d) :
+    alignToLogical? sh sh = some d ∧ bcastCompatible d d d = true := by
+  have hBcast : bcastCompatible d d d = true := by
+    unfold bcastCompatible; simp
+  refine ⟨?_, hBcast⟩
+  unfold logicalToDims? at h
+  split at h
+  · split at h
+    · rename_i hPos
+      cases h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPos
+      unfold alignToLogical?
+      simp [hPos.1.1, hPos.1.2, hPos.2]
+    · cases h
+  · split at h
+    · rename_i hPos
+      cases h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPos
+      unfold alignToLogical?
+      simp [hPos.1.1, hPos.1.2, hPos.2]
+    · cases h
+  · split at h
+    · rename_i hPos
+      cases h
+      unfold alignToLogical?
+      simp [hPos]
+    · cases h
+  · cases h
 
 theorem resolveOnnxPool_props {opName : String} {kind : PoolKind}
     {attrs : OnnxPoolAttrs} {c hin win : Nat} {rp : ResolvedOnnxPool}
@@ -1938,19 +2001,6 @@ theorem parseOnnxPoolAttrsAux_false_imp_true {opName : String} {kind : PoolKind}
         obtain ⟨h3, h⟩ := except_ite_err_ok h; simp only [h3, Bool.false_eq_true, ↓reduceIte]
         exact ih h
     · split at h <;> first | contradiction | cases h
-
-theorem evalOnnxPool_parseAttrs_eq_of_withCeil {opName : String} {kind : PoolKind}
-    {attrs : List OnnxAttribute} {a : OnnxPoolAttrs}
-    (h : parseOnnxPoolAttrsWithCeil opName kind attrs = .ok a) :
-    (match parseOnnxPoolAttrs opName kind attrs with
-     | Except.ok a' => Except.ok a'
-     | Except.error _ => parseOnnxPoolAttrsWithCeil opName kind attrs) = Except.ok a := by
-  cases h0 : parseOnnxPoolAttrs opName kind attrs with
-  | error _ => exact h
-  | ok a' =>
-    have h1 : parseOnnxPoolAttrsWithCeil opName kind attrs = .ok a' :=
-      parseOnnxPoolAttrsAux_false_imp_true h0
-    exact congrArg Except.ok (Except.ok.inj (h1.symm.trans h))
 
 theorem parseOnnxConcatAxis_eq_one {attrs : List OnnxAttribute} {ax : Nat}
     (h : parseOnnxConcatAxis attrs = .ok ax) : ax = 1 := by

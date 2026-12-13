@@ -12,8 +12,9 @@ public section
 # ONNX → CoreIR Node Simulation & Input/Output Bridges (`Vane.Proofs.E2E.Sim`)
 
 Proves `lowerOnnxNodes_sim` by dispatching to clean per-op simulation lemmas
-(`lowerRelu_sim`, `lowerClip_sim`, `lowerOnnxPeBinary_sim`, `lowerConv_sim`,
-`lowerGlobalAveragePool_sim`, `lowerPool_sim`, `lowerFlatten_sim`, `lowerGemm_sim`) built on
+(`lowerRelu_sim`, `lowerClip_sim`, `lowerSigmoid_sim`, `lowerHardSigmoid_sim`, `lowerHardSwish_sim`,
+`lowerOnnxPeBinary_sim`, `lowerConv_sim`, `lowerGlobalAveragePool_sim`, `lowerPool_sim`,
+`lowerFlatten_sim`, `lowerGemm_sim`, `lowerConcat_sim`) built on
 the shared `lowerOnnxNodes_sim_compose` step combinator, plus
 `resolveOnnxOutputs_sim` and input/surface alignment helpers used by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`.
@@ -684,7 +685,8 @@ private theorem lowerPool_sim
       cases h0 : parseOnnxPoolAttrs _ _ nd.attributes.toList with
       | error _ => simp only [hAttrs, hResOnnx, hOutSh0, hEvalPoolO]
       | ok a' =>
-        have hEq : a' = attrs := Except.ok.inj ((parseOnnxPoolAttrsAux_false_imp_true h0).symm.trans hAttrs)
+        have hEq : a' = attrs :=
+          Except.ok.inj ((parseOnnxPoolAttrsAux_false_imp_true h0).symm.trans hAttrs)
         subst hEq
         simp only [hResOnnx, hOutSh0, hEvalPoolO])
   let coreNdDef : IRNode CoreOp := {
@@ -1097,6 +1099,313 @@ private theorem lowerConcat_sim
       (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
       (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
 
+private theorem lowerGeneralLut_sim
+    {inits : List OnnxInitSpec} {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
+    {acc coreNds coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (lspec : Lut.LutSpec) (tbl : Machine.LutTable) (preScale : UInt16)
+    (inVid : ValueId) (inShape : List Nat) (dIn : TensorDims)
+    (hAct : extractNeActOp? (.lut lspec) = some (.generalLut tbl preScale none))
+    (hDIn : logicalToDims? inShape = some dIn)
+    (hLu : lookupLowerMap mp nd.inputs[0]! = some (inVid, inShape, false))
+    (hNotDup : (lookupLowerMap mp nd.outputs[0]!).isSome = false)
+    (hEvalOnnxFn : ∀ tvInO yOnnx,
+      onnxValEnvLookup envOnnx nd.inputs[0]! = some tvInO →
+      tvInO.shape = inShape →
+      evalCoreLutVal (.lut lspec) tvInO { shape := inShape.toArray, dtype := .fp16 } = some [yOnnx] →
+      evalOnnxNode envOnnx nd = .ok ((nd.outputs[0]!, yOnnx) :: envOnnx))
+    (hEqTuple : (nv1, mp1, coreNds) = (nextVid + 1, (nd.outputs[0]!, nextVid, inShape, false) :: mp, [{
+      name := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+      op := .lut (.lut lspec)
+      inputs := #[inVid]
+      outputs := #[(nextVid, { shape := inShape.toArray, dtype := .fp16 })]
+    }]))
+    (hTail : lowerOnnxNodes inits nv1 mp1 rest (coreNds.reverse ++ acc) = .ok (nextVid', mp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (ih : ∀ nextVid mp acc envOnnx envCore,
+      lowerOnnxNodes inits nextVid mp rest acc = .ok (nextVid', mp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesSimResult rest nextVid nextVid' mp mp' acc coreNodes envOnnx envCore) :
+    LowerNodesSimResult (nd :: rest) nextVid nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  rcases Prod.mk.inj hEqTuple with ⟨rfl, hTuple2⟩
+  rcases Prod.mk.inj hTuple2 with ⟨rfl, rfl⟩
+  obtain ⟨_, tvInO, tvInC, hOnnxIn, hCoreIn, hTvOSh, hTvCSh, _⟩ :=
+    hRel.2.1 nd.inputs[0]! inVid inShape false hLu
+  let actOp : NeActOpDesc := .generalLut tbl preScale none
+  let outName := nd.outputs[0]!
+  let yOnnx : TensorVal UInt16 := tensorToTensorValLogical inShape dIn hDIn
+    (fun ch r col => actOp.eval (tensorValToTensorLogical dIn tvInO (hTvOSh ▸ hDIn) ch r col))
+  let yCore : TensorVal UInt16 := tensorToTensorValLogical inShape dIn hDIn
+    (fun ch r col => actOp.eval (tensorValToTensorLogical dIn tvInC (hTvCSh ▸ hDIn) ch r col))
+  have hEvalO : evalCoreLutVal (.lut lspec) tvInO { shape := inShape.toArray, dtype := .fp16 } = some [yOnnx] :=
+    evalCoreLutVal_any (.lut lspec) actOp hAct inShape dIn hDIn tvInO hTvOSh
+  have hEvalC : coreFp16EvalCompute (.lut (.lut lspec)) [tvInC] [{ shape := inShape.toArray, dtype := .fp16 }] = some [yCore] :=
+    evalCoreLutVal_any (.lut lspec) actOp hAct inShape dIn hDIn tvInC hTvCSh
+  have hNotDupOnnx : (onnxValEnvLookup envOnnx outName).isSome = false := by
+    rw [← hRel.1 outName]; exact hNotDup
+  let coreNdDef : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .lut (.lut lspec)
+    inputs := #[inVid]
+    outputs := #[(nextVid, { shape := inShape.toArray, dtype := .fp16 })]
+  }
+  have hEvalCoreStep : evalNodes coreFp16QuantSem envCore [coreNdDef] =
+      some (Env.set envCore nextVid (liftFp16Tensor yCore)) := by
+    have hNd := evalSingleOutputNode_coreFp16QuantSem envCore coreNdDef [liftFp16Tensor tvInC] nextVid _ yCore rfl
+      (by simp [coreNdDef, lookupAll, hCoreIn])
+      (by simp [coreNdDef, coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute,
+            unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, hEvalC])
+      (by simp [yCore, tensorToTensorValLogical])
+    simp [evalNodes, hNd]
+  have hRel1 := lowerEnvRel_step_mid (envMid := envCore) (outName := outName) (yOnnx := yOnnx) (yCore := yCore)
+    false hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl) rfl rfl
+    (fun _ => by change (logicalToDims? inShape).isSome = true; rw [hDIn]; rfl)
+  exact lowerOnnxNodes_sim_compose (emitted := [coreNdDef]) (envMid := envCore)
+    hRel hNotDup (Nat.le_refl _) (fun _ _ => rfl) (hEvalOnnxFn tvInO yOnnx hOnnxIn hTvOSh hEvalO) hEvalCoreStep
+    (fun hNN => by
+      obtain ⟨hEqIn, _⟩ := allNonNaNAndEq_val_eq hNN hLu hOnnxIn hCoreIn
+      refine ⟨by subst hEqIn; rfl, fun idx => ?_⟩
+      dsimp only [yOnnx, tensorToTensorValLogical, actOp, NeActOpDesc.eval]
+      exact isF16NaN_lutTable_eval tbl preScale none _ false)
+    (ih (nextVid + 1) _ _ _ _ hTail hRel1 (initEnvMatch_cons hInit hNotDupOnnx))
+    (fun _ _ _ _ _ => ⟨
+      (fun cNd hcNd _ _ hOpBin => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpBin),
+      (fun cNd hcNd hOpRed => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpRed),
+      (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
+      (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
+
+private theorem lowerSigmoid_sim
+    {inits : List OnnxInitSpec} {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
+    {acc coreNds coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hOp : nd.opType = "Sigmoid")
+    (hStep : lowerSigmoid nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hTail : lowerOnnxNodes inits nv1 mp1 rest (coreNds.reverse ++ acc) = .ok (nextVid', mp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (ih : ∀ nextVid mp acc envOnnx envCore,
+      lowerOnnxNodes inits nextVid mp rest acc = .ok (nextVid', mp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesSimResult rest nextVid nextVid' mp mp' acc coreNodes envOnnx envCore) :
+    LowerNodesSimResult (nd :: rest) nextVid nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  unfold lowerSigmoid at hStep
+  obtain ⟨hArity, hS1⟩ := except_ite_throw_ok hStep
+  obtain ⟨hAttrs, hS2⟩ := except_ite_throw_ok hS1
+  obtain ⟨⟨⟩, hFresh, hS3⟩ := except_bind_ok hS2
+  obtain ⟨hOutNonEmpty, hNotDup⟩ := checkOutFresh_ok hFresh
+  obtain ⟨⟨inVid, inShape⟩, hInAct, hS4⟩ := except_bind_ok hS3
+  obtain ⟨dIn, hValSh, hS5⟩ := except_bind_ok hS4
+  obtain ⟨⟨⟩, hLutOk, hS6⟩ := except_bind_ok hS5
+  cases hS6
+  obtain ⟨hDIn, _⟩ := validateOnnxActShape_ok hValSh
+  obtain ⟨tbl, preScale, hEx⟩ := checkUnshiftedGeneralLut_ok hLutOk
+  exact lowerGeneralLut_sim .sigmoid tbl preScale inVid inShape dIn hEx hDIn
+    (lookupActivation_ok hInAct) hNotDup
+    (fun tvInO yOnnx hOnnxIn hTvOSh hEvalO => by
+      unfold evalOnnxNode
+      simp only [hDomOk, hOp, Bool.false_eq_true, ↓reduceIte]
+      unfold evalOnnxSigmoid
+      have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+        rw [← hRel.1 nd.outputs[0]!]; exact hNotDup
+      simp only [bind, Except.bind, hArity, hAttrs, hOutNonEmpty, hNotDupOnnx,
+        Bool.false_eq_true, ↓reduceIte, hOnnxIn, hTvOSh, hValSh, hEvalO, pure, Except.pure])
+    rfl hTail hRel hInit ih
+
+private theorem lowerHardSigmoid_sim
+    {inits : List OnnxInitSpec} {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
+    {acc coreNds coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hOp : nd.opType = "HardSigmoid")
+    (hStep : lowerHardSigmoid nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hTail : lowerOnnxNodes inits nv1 mp1 rest (coreNds.reverse ++ acc) = .ok (nextVid', mp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (ih : ∀ nextVid mp acc envOnnx envCore,
+      lowerOnnxNodes inits nextVid mp rest acc = .ok (nextVid', mp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesSimResult rest nextVid nextVid' mp mp' acc coreNodes envOnnx envCore) :
+    LowerNodesSimResult (nd :: rest) nextVid nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  unfold lowerHardSigmoid at hStep
+  obtain ⟨hArity, hS1⟩ := except_ite_throw_ok hStep
+  obtain ⟨hs, hHsAttrs, hS2⟩ := except_bind_ok hS1
+  obtain ⟨⟨⟩, hFresh, hS3⟩ := except_bind_ok hS2
+  obtain ⟨hOutNonEmpty, hNotDup⟩ := checkOutFresh_ok hFresh
+  obtain ⟨⟨inVid, inShape⟩, hInAct, hS4⟩ := except_bind_ok hS3
+  obtain ⟨dIn, hValSh, hS5⟩ := except_bind_ok hS4
+  obtain ⟨⟨⟩, hLutOk, hS6⟩ := except_bind_ok hS5
+  cases hS6
+  obtain ⟨hDIn, _⟩ := validateOnnxActShape_ok hValSh
+  obtain ⟨tbl, preScale, hEx⟩ := checkUnshiftedGeneralLut_ok hLutOk
+  exact lowerGeneralLut_sim (.hardSigmoid hs.alpha 0.5) tbl preScale inVid inShape dIn hEx hDIn
+    (lookupActivation_ok hInAct) hNotDup
+    (fun tvInO yOnnx hOnnxIn hTvOSh hEvalO => by
+      unfold evalOnnxNode
+      simp only [hDomOk, hOp, Bool.false_eq_true, ↓reduceIte]
+      unfold evalOnnxHardSigmoid
+      have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+        rw [← hRel.1 nd.outputs[0]!]; exact hNotDup
+      simp only [bind, Except.bind, hArity, hHsAttrs, hOutNonEmpty, hNotDupOnnx,
+        Bool.false_eq_true, ↓reduceIte, hOnnxIn, hTvOSh, hValSh, hEvalO, pure, Except.pure])
+    rfl hTail hRel hInit ih
+
+private theorem lowerHardSwish_sim
+    {inits : List OnnxInitSpec} {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
+    {acc coreNds coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hOp : nd.opType = "HardSwish")
+    (hStep : lowerHardSwish nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hTail : lowerOnnxNodes inits nv1 mp1 rest (coreNds.reverse ++ acc) = .ok (nextVid', mp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (ih : ∀ nextVid mp acc envOnnx envCore,
+      lowerOnnxNodes inits nextVid mp rest acc = .ok (nextVid', mp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesSimResult rest nextVid nextVid' mp mp' acc coreNodes envOnnx envCore) :
+    LowerNodesSimResult (nd :: rest) nextVid nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  unfold lowerHardSwish at hStep
+  obtain ⟨hArity, hS1⟩ := except_ite_throw_ok hStep
+  obtain ⟨hAttrs, hS2⟩ := except_ite_throw_ok hS1
+  obtain ⟨⟨⟩, hFresh, hS3⟩ := except_bind_ok hS2
+  obtain ⟨hOutNonEmpty, hNotDup⟩ := checkOutFresh_ok hFresh
+  obtain ⟨⟨inVid, inShape⟩, hInAct, hS4⟩ := except_bind_ok hS3
+  obtain ⟨dIn, hValSh, hS5⟩ := except_bind_ok hS4
+  obtain ⟨⟨⟩, hLutOk, hS6⟩ := except_bind_ok hS5
+  cases hS6
+  obtain ⟨hDIn, _⟩ := validateOnnxActShape_ok hValSh
+  obtain ⟨tbl, preScale, hEx⟩ := checkUnshiftedGeneralLut_ok hLutOk
+  have hLu := lookupActivation_ok hInAct
+  obtain ⟨hInLt, tvInO, tvInC, hOnnxIn, hCoreIn, hTvOSh, hTvCSh, _⟩ :=
+    hRel.2.1 nd.inputs[0]! inVid inShape false hLu
+  obtain ⟨hAlignSelf, hBcSelf⟩ := alignToLogical_self_of_logicalToDims hDIn
+  let actOp : NeActOpDesc := .generalLut tbl preScale none
+  let lspec : Lut.LutSpec := .hardSigmoid hardSwishAlpha 0.5
+  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
+  let hOnnx : TensorVal UInt16 := tensorToTensorValLogical inShape dIn hDIn
+    (fun ch r col => actOp.eval (tensorValToTensorLogical dIn tvInO (hTvOSh ▸ hDIn) ch r col))
+  let hCore : TensorVal UInt16 := tensorToTensorValLogical inShape dIn hDIn
+    (fun ch r col => actOp.eval (tensorValToTensorLogical dIn tvInC (hTvCSh ▸ hDIn) ch r col))
+  have hEvalHO : evalCoreLutVal (.lut lspec) tvInO outTy = some [hOnnx] :=
+    evalCoreLutVal_any (.lut lspec) actOp hEx inShape dIn hDIn tvInO hTvOSh
+  have hEvalHC : coreFp16EvalCompute (.lut (.lut lspec)) [tvInC] [outTy] = some [hCore] :=
+    evalCoreLutVal_any (.lut lspec) actOp hEx inShape dIn hDIn tvInC hTvCSh
+  have hHOnnxSh : hOnnx.shape = inShape := rfl
+  have hHCoreSh : hCore.shape = inShape := rfl
+  obtain ⟨yOnnx, hEvalMulO, hYOnnxSh, hYOnnxNN⟩ :=
+    evalCoreBinaryVal_pe_exists .mul (Or.inr (Or.inr rfl)) tvInO hOnnx inShape dIn dIn dIn hDIn
+      (hTvOSh.symm ▸ hAlignSelf) (hHOnnxSh.symm ▸ hAlignSelf)
+      (by rw [hTvOSh, hHOnnxSh]; exact Nat.max_self _) hBcSelf
+  obtain ⟨yCore, hEvalMulC, hYCoreSh, _⟩ :=
+    evalCoreBinaryVal_pe_exists .mul (Or.inr (Or.inr rfl)) tvInC hCore inShape dIn dIn dIn hDIn
+      (hTvCSh.symm ▸ hAlignSelf) (hHCoreSh.symm ▸ hAlignSelf)
+      (by rw [hTvCSh, hHCoreSh]; exact Nat.max_self _) hBcSelf
+  let outName := nd.outputs[0]!
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let hNode : IRNode CoreOp := {
+    name := s!"{baseName}_hsig"
+    op := .lut (.lut lspec)
+    inputs := #[inVid]
+    outputs := #[(nextVid, outTy)]
+  }
+  let mulNode : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .mul
+    inputs := #[inVid, nextVid]
+    outputs := #[(nextVid + 1, outTy)]
+  }
+  let envMid : Env CoreQuantScalar := Env.set envCore nextVid (liftFp16Tensor hCore)
+  have hMidPresLo : ∀ v, v < nextVid → envMid v = envCore v := fun v hv => by
+    simp only [envMid, Env.set]
+    have hNe : (v == nextVid) = false := beq_false_of_ne (Nat.ne_of_lt hv)
+    simp [hNe]
+  have hMidPresHi : ∀ v, nextVid + 1 ≤ v → envMid v = envCore v := fun v hv => by
+    simp only [envMid, Env.set]
+    have hNe : (v == nextVid) = false := beq_false_of_ne (by omega)
+    simp [hNe]
+  have hNotDupOnnx : (onnxValEnvLookup envOnnx outName).isSome = false := by
+    rw [← hRel.1 outName]; exact hNotDup
+  have hEvalNd : evalOnnxNode envOnnx nd = .ok ((outName, yOnnx) :: envOnnx) := by
+    unfold evalOnnxNode
+    simp only [hDomOk, hOp, Bool.false_eq_true, ↓reduceIte]
+    unfold evalOnnxHardSwish
+    simp only [bind, Except.bind, hArity, hAttrs, outName, hOutNonEmpty, hNotDupOnnx,
+      Bool.false_eq_true, ↓reduceIte, hOnnxIn, hTvOSh, hValSh, pure, Except.pure]
+    change (match evalCoreLutVal (.lut lspec) tvInO outTy with
+      | some [h] =>
+        match evalCoreBinaryVal .mul tvInO h outTy with
+        | some [y] => Except.ok ((outName, y) :: envOnnx)
+        | _ => _
+      | _ => _) = Except.ok ((outName, yOnnx) :: envOnnx)
+    rw [hEvalHO]
+    dsimp only [outTy]
+    rw [hEvalMulO]
+  have hEvalCoreStep : evalNodes coreFp16QuantSem envCore [hNode, mulNode] =
+      some (Env.set envMid (nextVid + 1) (liftFp16Tensor yCore)) := by
+    have hNd1 := evalSingleOutputNode_coreFp16QuantSem envCore hNode [liftFp16Tensor tvInC] nextVid outTy hCore rfl
+      (by simp [hNode, lookupAll, hCoreIn])
+      (by simp [hNode, coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute,
+            unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, hEvalHC])
+      (by simp [outTy, hHCoreSh])
+    have hEnvMidIn : envMid inVid = some (liftFp16Tensor tvInC) := by
+      rw [hMidPresLo inVid hInLt]; exact hCoreIn
+    have hEnvMidH : envMid nextVid = some (liftFp16Tensor hCore) := by
+      simp [envMid, Env.set]
+    have hNd2 := evalSingleOutputNode_coreFp16QuantSem envMid mulNode
+      [liftFp16Tensor tvInC, liftFp16Tensor hCore] (nextVid + 1) outTy yCore rfl
+      (by simp [mulNode, lookupAll, hEnvMidIn, hEnvMidH])
+      (by simp [mulNode, outTy, coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute,
+            unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, coreFp16EvalCompute, hEvalMulC])
+      (by simpa [outTy] using hYCoreSh)
+    simp [evalNodes, hNd1, envMid, hNd2]
+  have hYEqOfInputEq : tvInO = tvInC → yCore = yOnnx := by
+    intro hE; subst hE
+    have hHEq : hCore = hOnnx := rfl
+    rw [hHEq] at hEvalMulC
+    have hS := Option.some.inj (hEvalMulC.symm.trans hEvalMulO)
+    cases hS; rfl
+  have hRel1 := lowerEnvRel_step_mid (envMid := envMid) (outName := outName) false
+    hRel (Nat.le_succ _) hMidPresLo hMidPresHi hYOnnxSh hYCoreSh (fun _ => by rw [hDIn]; rfl)
+  exact lowerOnnxNodes_sim_compose (emitted := [hNode, mulNode]) (envMid := envMid) (nvMid := nextVid + 1)
+    hRel hNotDup (Nat.le_succ _) hMidPresLo hEvalNd hEvalCoreStep
+    (fun hNN => ⟨hYEqOfInputEq (allNonNaNAndEq_val_eq hNN hLu hOnnxIn hCoreIn).1, hYOnnxNN⟩)
+    (ih (nextVid + 2) _ _ _ _ hTail hRel1 (initEnvMatch_cons hInit hNotDupOnnx))
+    (fun _ _ hCorePres hMapPres hVidPres => ⟨
+      (fun cNd hcNd _ _ hOpBin x z out outTy' hInEq hOutEq hX _ => by
+        rcases List.mem_cons.mp hcNd with rfl | hcNd1
+        · cases hOpBin
+        · simp only [List.mem_singleton] at hcNd1; subst hcNd1
+          have hInList := congrArg Array.toList hInEq
+          have hOutList := congrArg Array.toList hOutEq
+          simp only [mulNode, List.cons.injEq, Prod.mk.injEq, and_true] at hInList hOutList
+          rcases hInList with ⟨rfl, rfl⟩; rcases hOutList with ⟨rfl, _⟩
+          have hIE := onnxCoreVidEq_input_eq_mid hNotDup hLu hInLt (Nat.le_succ _) hMidPresLo
+            hOnnxIn hCoreIn hCorePres hMapPres hX
+          exact hVidPres (nextVid + 1) (Nat.lt_succ_self _)
+            (onnxCoreVidEq_out_step_mid false hRel (Nat.le_succ _) (hYEqOfInputEq hIE))),
+      (fun cNd hcNd hOpRed => by
+        rcases List.mem_cons.mp hcNd with rfl | hcNd1
+        · cases hOpRed
+        · simp only [List.mem_singleton] at hcNd1; subst hcNd1; cases hOpRed),
+      (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by
+        rcases List.mem_cons.mp hcNd with rfl | hcNd1
+        · cases hOpPool
+        · simp only [List.mem_singleton] at hcNd1; subst hcNd1; cases hOpPool),
+      (fun cNd hcNd _ hOpR => by
+        rcases List.mem_cons.mp hcNd with rfl | hcNd1
+        · cases hOpR
+        · simp only [List.mem_singleton] at hcNd1; subst hcNd1; cases hOpR)⟩)
+
 theorem lowerOnnxNodes_sim
     (inits : List OnnxInitSpec) (nodes : List OnnxNode)
     (nextVid nextVid' : Nat) (mp mp' : OnnxLowerMap)
@@ -1127,6 +1436,12 @@ theorem lowerOnnxNodes_sim
         exact lowerRelu_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr
         exact lowerClip_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerSigmoid_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerHardSigmoid_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerHardSwish_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr
         exact lowerOnnxPeBinary_sim (Or.inl rfl)
           (by unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte])

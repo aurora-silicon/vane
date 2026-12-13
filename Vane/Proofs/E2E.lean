@@ -6,7 +6,6 @@ import Vane.Proofs.E2E.Supported
 import Vane.Proofs.E2E.ValidateBridge
 import Vane.Proofs.E2E.Sim
 import Vane.Proofs.CoreIR
-import Vane.Proofs.CoreFuse
 import Vane.Proofs.Fusion
 import Vane.Proofs.UnifiedChain
 import all Vane.Proofs.VerifyChain
@@ -28,7 +27,7 @@ by composing:
 1. `Vane.Proofs.E2E.Surface`: scalar FP16 `neNorm`/`isF16NaN` lemmas and canonical 64B-row-stride
    padding preservation for `unpackOutputSurface` and `scatterTileOutput`.
 2. `Vane.Proofs.E2E.Supported`: supported CoreIR op invariants, shape-matching, DCE/viewSimplify,
-   and `fuseConvActCore` preservation.
+   and `fuseConvActBitExactCore` preservation.
 3. `Vane.Proofs.E2E.ValidateBridge`: `validateCoreToAne` no-`neNorm` output bridge and
    `needsInputNeNorm` agreement.
 4. `Vane.Proofs.E2E.SimHelpers` + `Vane.Proofs.E2E.Sim`: `lowerOnnxNodes_sim` and ONNX/CoreIR
@@ -54,6 +53,41 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Proofs.ProofHelpers
+
+private theorem applyRewrites_fuseConvActBitExact_quant_sem
+    (fuel : Nat) (g : SSAGraph CoreOp) (hwf : WellFormed g) :
+    WellFormed (applyRewrites fuel [ruleFuseConvActBitExact] g) ∧
+    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+      evalGraphOutputs coreFp16QuantSem (applyRewrites fuel [ruleFuseConvActBitExact] g)
+        (liftFp16Env env) = some qOuts := by
+  induction fuel generalizing g with
+  | zero => exact ⟨hwf, fun _ _ h => h⟩
+  | succ k ih =>
+    unfold applyRewrites applyFirstRule
+    cases hApp : ruleFuseConvActBitExact.apply g with
+    | none => exact ⟨hwf, fun _ _ h => h⟩
+    | some g1 =>
+      have hwf1 : WellFormed g1 := ruleFuseConvActBitExact_preservesWF g g1 hwf hApp
+      have hStep : ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+          evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+          evalGraphOutputs coreFp16QuantSem g1 (liftFp16Env env) = some qOuts :=
+        ruleFuseConvActBitExact_apply_some hApp fun _ hidx _ hjLt hjSz _ _ _ _ _
+            _ _ _ _ _ _ _ _ hIOp hIIn hIOut hBitAct hna hJOp hJOut hTyEq hLegal hg1 => by
+          rw [hg1]
+          exact Vane.Proofs.convAct_rewriteInPlace_bitExact_quant_sem hwf hidx hjLt hjSz
+            hIOp hIIn hIOut hna hBitAct hJOp (hTyEq ▸ hJOut) hLegal
+      obtain ⟨hwf2, hSem2⟩ := ih g1 hwf1
+      exact ⟨hwf2, fun env outs hout => hSem2 env outs (hStep env outs hout)⟩
+
+private theorem fuseConvActBitExactCore_bitExact_coreFp16QuantSem
+    (g : SSAGraph CoreOp) (hwf : WellFormed g) :
+    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+      evalGraphOutputs coreFp16QuantSem (fuseConvActBitExactCore g).1 (liftFp16Env env) = some qOuts := by
+  rw [fuseConvActBitExactCore_fst]
+  obtain ⟨hwf1, hSem1⟩ := applyRewrites_fuseConvActBitExact_quant_sem (g.nodes.size + 1) g hwf
+  exact fun env outs hout => evalGraph_dce coreFp16QuantSem _ hwf1 (liftFp16Env env) outs (hSem1 env outs hout)
 
 private theorem safeUnifiedChain_of_multiDag
     (uc : VerifiedUnifiedChain) (hProg : MultiDagAneProgram (unifiedChainProg uc)) :
@@ -266,23 +300,11 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     · obtain ⟨_, hInInp, hInNd⟩ := hReshNodes.2 nd (by simpa [g0Def] using hMem) c0 c1 h w hOp inId hIns
       exact ⟨fun inp hM => hInInp inp (by simpa [g0Def] using hM),
         fun pnd hM => hInNd pnd (by simpa [g0Def] using hM)⟩
-  have hBit0 : GraphBitExactConvActs g0Def := by
-    intro idx hidx neAct _ _ _ _ _ _ _ _ _ hOp _ _ _ _
-    have hMem : g0Def.nodes[idx] ∈ g0Def.nodes.toList := Array.mem_toList_iff.mpr (Array.getElem_mem hidx)
-    cases hG0Sup _ hMem with
-    | lut neAct' hNeSup hLut =>
-      rw [hLut] at hOp; cases hOp
-      rcases hNeSup with rfl | ⟨lspec, desc, rfl, hEx, hDesc⟩
-      · rfl
-      · unfold isBitExactConvAct
-        rw [hEx]
-        rcases hDesc with rfl | ⟨lo, hi, rfl⟩ <;> rfl
-    | elemBinary _ _ hEq _ | const _ hEq _ | conv _ _ _ _ _ _ _ _ _ hEq
-    | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq =>
-      rw [hEq] at hOp; cases hOp
-  let g1 : SSAGraph CoreOp := (fuseConvActCore g0Def).1
-  have hwf1 : WellFormed g1 := wellFormed_fuseConvActCore g0Def hwf0
-  obtain ⟨hG1Sup, hG1Sub, hG1Reshape4D, hG1In, hG1Out⟩ := fuseConvActCore_preserves_sup_sub g0Def hG0Sup hG0Reshape4D
+  generalize hg1Eq : (fuseConvActBitExactCore g0Def).1 = g1 at hLowerAne
+  have hwf1 : WellFormed g1 := by rw [← hg1Eq]; exact wellFormed_fuseConvActBitExactCore g0Def hwf0
+  obtain ⟨hG1Sup, hG1Sub, hG1Reshape4D, hG1In, hG1Out⟩ := by
+    have h := fuseConvActBitExactCore_preserves_sup_sub g0Def hG0Sup hG0Reshape4D
+    rwa [hg1Eq] at h
   have hDceSublist : ∀ nd ∈ (dce g1).nodes.toList, nd ∈ g1.nodes.toList := fun nd hMem =>
     dceNodes_sublist g1.nodes.toList g1.outputs.toList nd (by simpa [dce] using hMem)
   have hDceSup : SupportedCoreNodes isConstVidG0 (dce g1).nodes.toList := fun nd hMem =>
@@ -480,7 +502,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
           · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpR; cases hOpR
           · exact hReshPres nd hInNew c hOpR x out outTy hInEq hOutEq hX)
       intro v hv
-      exact hOutP v (by rw [hG2Out]; simpa [g0Def] using hv)
+      exact hOutP v (by rw [hG2Out]; exact hv)
 
   obtain ⟨ysCore, onnxOutSurfsList, hEvalCoreVals, hCollectOnnxOuts, hOutSurfsLen, hOutSurfsAt⟩ :=
     resolveOnnxOutputs_sim model.graph.outputs.toList coreOutputs nvF mpF envOnnxFinal envCoreFinal
@@ -507,7 +529,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     | none => rw [hev0] at hEvalCoreG0; cases hEvalCoreG0
     | some qOuts =>
       simp only [hev0, Option.bind_some] at hEvalCoreG0
-      rw [fuseConvActCore_bitExact_coreFp16QuantSem g0Def hwf0 hBit0 env0 qOuts hev0]
+      rw [← hg1Eq, fuseConvActBitExactCore_bitExact_coreFp16QuantSem g0Def hwf0 env0 qOuts hev0]
       exact hEvalCoreG0
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by

@@ -5,7 +5,6 @@ import all Vane.Proofs.CoreToHwx
 import all Vane.Proofs.VerifyChain
 import all Vane.UnifiedChain
 import Vane.Proofs.ProofHelpers
-public import Vane.Backend.LayoutSelect
 import Vane.Proofs.E2E.Surface
 
 public section
@@ -447,9 +446,10 @@ private theorem extractCoreDagNode_conv {isConstVid : ValueId → Prop}
               rcases hAct with rfl | rfl | ⟨lspec, desc, rfl, hEx, hDesc⟩
               · exact ⟨.none, rfl, rfl⟩
               · exact ⟨.relu, rfl, rfl⟩
-              · rcases hDesc with rfl | ⟨lo, hi, rfl⟩
+              · rcases hDesc with rfl | ⟨lo, hi, rfl⟩ | ⟨tbl, preScale, rfl⟩
                 · exact ⟨.lut .relu6, by simp [extractConvAct?, hEx], rfl⟩
                 · exact ⟨.lut (.clip lo hi), by simp [extractConvAct?, hEx], rfl⟩
+                · exact ⟨.lut (.generalLut tbl preScale none), by simp [extractConvAct?, hEx], rfl⟩
             obtain ⟨cAct, hCAct, hShiftNone⟩ := hConvActShift
             simp only [hLuW, hCAct] at h
             cases hPair : convShapePairOk inLog outTy.shape.toList kh kw sh sw pads groups with

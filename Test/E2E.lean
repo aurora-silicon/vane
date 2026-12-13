@@ -198,8 +198,8 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ))
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Sigmoid) fails closed" (do
-    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Sigmoid"
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Erf) fails closed" (do
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Erf"
     compileOnnxBytes raw { target := .h17 }
   ) "unsupported ONNX op")
 
@@ -1251,7 +1251,8 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "incompatible broadcast shapes")
 
   tasks := tasks.push (fun () => checkOk "v3 e2e m6c2a: Concat (2-way axis=1, 4-way Inception-style axis=1, negative axis=-3) 0-ULP on h16 & h17" (do
-    -- 1. 2-way Concat (axis=1) feeding Relu so zero-copy aliasing is exercised end-to-end
+    -- 1. 2-way Concat (axis=1) feeding Relu (uses materialized neView because inputs are direct graph
+    --    inputs; concat_4way_inception below exercises zero-copy aliasing)
     let rawCat2 := pbWrapModel 17 (pbGraph "concat_2way_ax1"
       #[pbVITyped "a" #[1, 2, 4, 4] onnxFloat16, pbVITyped "b" #[1, 3, 4, 4] onnxFloat16]
       #[pbVITyped "y" #[1, 5, 4, 4] onnxFloat16] #[]
@@ -1398,6 +1399,232 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
         pbAttrInts "pads" #[0, 0, 0, 0], pbAttrInt "ceil_mode" 1, pbAttrInt "count_include_pad" 1]
     compileOnnxBytes raw { target := .h17 }
   ) "requires count_include_pad=0")
+
+  -- ── M6 C2b: Concat hardening ────────────────────────────────────────────────
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2b: Concat(x, x) duplicate input 0-ULP on h16 & h17" (do
+    let raw := pbWrapModel 17 (pbGraph "concat_dup_input"
+      #[pbVITyped "x" #[1, 2, 3, 3] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 3] onnxFloat16] #[]
+      #[pbNode "Concat" "cat_dup" #["x", "x"] #["y"] #[pbAttrInt "axis" 1]])
+    let x := mkSurfaceFromPattern { c := 2, h := 3, w := 3 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x0000]
+    checkOnnx0Ulp "concat_dup_input" raw #[x] { c := 4, h := 3, w := 3 }
+      (expectNonNaN := some true)
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Concat on constant initializer fails closed" (do
+    let cInit := pbTensorFp16Raw "c" #[1, 2, 2, 2] (Array.replicate 8 0x3c00)
+    let raw := pbWrapModel 17 (pbGraph "concat_const_in"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[cInit]
+      #[pbNode "Concat" "cat0" #["a", "c"] #["y"] #[pbAttrInt "axis" 1]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "on constant initializer")
+
+  -- ── M6 C2b: Sigmoid (4D, 2D, fused Conv+Sigmoid, negatives) ────────────────
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2b: Sigmoid (4D, 2D [1,8], fused Conv+Sigmoid) 0-ULP on h16 & h17" (do
+    -- 1. Standalone 4D Sigmoid (covers normal, subnormal, +-0, +-max, +-Inf)
+    let rawSig4D := mkReluTestOnnx #[1, 4, 2, 4] "Sigmoid"
+    let x4D := mkSurfaceFromPattern { c := 4, h := 2, w := 4 } testFp16Values
+    checkOnnx0Ulp "sigmoid_4d" rawSig4D #[x4D] { c := 4, h := 2, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.total != 1 then throw s!"sigmoid_4d: expected 1 neAct, got {repr s}")
+
+    -- 2. Standalone 2D [1, 8] Sigmoid
+    let rawSig2D := mkReluTestOnnx #[1, 8] "Sigmoid"
+    let x2D := mkSurfaceFromPattern { c := 8, h := 1, w := 1 } testFp16Values
+    checkOnnx0Ulp "sigmoid_2d" rawSig2D #[x2D] { c := 8, h := 1, w := 1 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.total != 1 then throw s!"sigmoid_2d: expected 1 neAct, got {repr s}")
+
+    -- 3. Fused Conv + Sigmoid (isBitExactConvAct = true -> single neConv task!)
+    let wWords : Array UInt16 := Array.ofFn (n := 4 * 4) fun i =>
+      match i.val % 4 with | 0 => 0x3800 | 1 => 0xb800 | 2 => 0x3400 | _ => 0xb400
+    let bWords : Array UInt16 := #[0x3800, 0xb800, 0x0000, 0x3400]
+    let rawConvSig := pbWrapModel 17 (pbGraph "conv_sigmoid_fused"
+      #[pbVITyped "x" #[1, 4, 3, 3] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 3] onnxFloat16]
+      #[pbTensorFp16Raw "w" #[4, 4, 1, 1] wWords, pbTensorFp16Raw "b" #[4] bWords]
+      #[pbNode "Conv" "c0" #["x", "w", "b"] #["h"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Sigmoid" "s0" #["h"] #["y"] #[]])
+    let xConv := mkSurfaceFromPattern { c := 4, h := 3, w := 3 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0xc000, 0x0000]
+    checkOnnx0Ulp "conv_sigmoid_fused" rawConvSig #[xConv] { c := 4, h := 3, w := 3 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neConv != 1 || s.neAct != 0 || s.total != 1 then
+          throw s!"conv_sigmoid_fused: expected fused 1 neConv (neAct=0, total=1), got {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid unknown attribute fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 2, 2] "Sigmoid" #[pbAttrInt "bogus" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "expects 0 attributes")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid 3D input fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 4] "Sigmoid"
+    compileOnnxBytes raw { target := .h17 }
+  ) "expected 4D [1, C, H, W] or 2D [1, C]")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid on constant initializer fails closed" (do
+    let cInit := pbTensorFp16Raw "c" #[1, 4, 2, 2] (Array.replicate 16 0x3c00)
+    let raw := pbWrapModel 17 (pbGraph "sig_const"
+      #[pbVITyped "x" #[1, 4, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[cInit]
+      #[pbNode "Sigmoid" "s0" #["c"] #["y"] #[]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "on constant initializer")
+
+  -- ── M6 C2b: HardSigmoid (4D default, 4D alpha=1/6, 2D, fused vs unfused Conv+HSig, negatives) ─
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2b: HardSigmoid (4D default, 4D MobileNetV3 1/6, 2D, fused Conv+HSig(0.2), unfused Conv+HSig(1/6)) 0-ULP on h16 & h17" (do
+    let x4D := mkSurfaceFromPattern { c := 4, h := 2, w := 4 } testFp16Values
+    let x2D := mkSurfaceFromPattern { c := 8, h := 1, w := 1 } testFp16Values
+
+    -- 1. 4D default (alpha=0.2, beta=0.5 omitted)
+    let rawHsDef := mkReluTestOnnx #[1, 4, 2, 4] "HardSigmoid"
+    checkOnnx0Ulp "hardsigmoid_4d_default" rawHsDef #[x4D] { c := 4, h := 2, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.total != 1 then throw s!"hardsigmoid_4d_default: expected 1 neAct, got {repr s}")
+
+    -- 2. 4D MobileNetV3 (alpha=1/6, beta omitted -> defaults to 0.5)
+    let rawHsM3 := mkReluTestOnnx #[1, 4, 2, 4] "HardSigmoid" #[pbAttrFloat "alpha" (1.0 / 6.0)]
+    checkOnnx0Ulp "hardsigmoid_4d_mbv3" rawHsM3 #[x4D] { c := 4, h := 2, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.total != 1 then throw s!"hardsigmoid_4d_mbv3: expected 1 neAct, got {repr s}")
+
+    -- 3. 2D [1, 8] HardSigmoid
+    let rawHs2D := mkReluTestOnnx #[1, 8] "HardSigmoid" #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.5]
+    checkOnnx0Ulp "hardsigmoid_2d" rawHs2D #[x2D] { c := 8, h := 1, w := 1 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.total != 1 then throw s!"hardsigmoid_2d: expected 1 neAct, got {repr s}")
+
+    let wWords : Array UInt16 := Array.ofFn (n := 4 * 4) fun i =>
+      match i.val % 4 with | 0 => 0x3800 | 1 => 0xb800 | 2 => 0x3400 | _ => 0xb400
+    let bWords : Array UInt16 := #[0x3800, 0xb800, 0x0000, 0x3400]
+    let xConv := mkSurfaceFromPattern { c := 4, h := 3, w := 3 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0xc000, 0x0000]
+
+    -- 4. Fused Conv + HardSigmoid(0.2, 0.5) (preScale = 1.0 >= 1.0 -> isBitExactConvAct = true -> fused!)
+    let rawConvHsFused := pbWrapModel 17 (pbGraph "conv_hsig_02_fused"
+      #[pbVITyped "x" #[1, 4, 3, 3] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 3] onnxFloat16]
+      #[pbTensorFp16Raw "w" #[4, 4, 1, 1] wWords, pbTensorFp16Raw "b" #[4] bWords]
+      #[pbNode "Conv" "c0" #["x", "w", "b"] #["h"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "HardSigmoid" "hs0" #["h"] #["y"] #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.5]])
+    checkOnnx0Ulp "conv_hsig_02_fused" rawConvHsFused #[xConv] { c := 4, h := 3, w := 3 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neConv != 1 || s.neAct != 0 || s.total != 1 then
+          throw s!"conv_hsig_02_fused: expected fused 1 neConv (neAct=0, total=1), got {repr s}")
+
+    -- 5. Unfused Conv + HardSigmoid(1/6, 0.5) (preScale = f16(5/6) = 0x3aab < 1.0 -> isBitExactConvAct = false -> unfused & 0 ULP!)
+    let rawConvHsUnfused := pbWrapModel 17 (pbGraph "conv_hsig_1_6_unfused"
+      #[pbVITyped "x" #[1, 4, 3, 3] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 3] onnxFloat16]
+      #[pbTensorFp16Raw "w" #[4, 4, 1, 1] wWords, pbTensorFp16Raw "b" #[4] bWords]
+      #[pbNode "Conv" "c0" #["x", "w", "b"] #["h"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "HardSigmoid" "hs0" #["h"] #["y"] #[pbAttrFloat "alpha" (1.0 / 6.0), pbAttrFloat "beta" 0.5]])
+    checkOnnx0Ulp "conv_hsig_1_6_unfused" rawConvHsUnfused #[xConv] { c := 4, h := 3, w := 3 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neConv != 1 || s.neAct != 1 || s.total != 2 then
+          throw s!"conv_hsig_1_6_unfused: expected unfused 1 neConv + 1 neAct (total=2), got {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: HardSigmoid beta != 0.5 fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 2, 2] "HardSigmoid" #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.25]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported beta")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: HardSigmoid alpha <= 0 fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 2, 2] "HardSigmoid" #[pbAttrFloat "alpha" (-0.2)]
+    compileOnnxBytes raw { target := .h17 }
+  ) "must be finite and > 0")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: HardSigmoid alpha = NaN fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 2, 2] "HardSigmoid" #[pbAttrFloat "alpha" (0.0 / 0.0)]
+    compileOnnxBytes raw { target := .h17 }
+  ) "must be finite and > 0")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: HardSigmoid unknown attribute fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 2, 2] "HardSigmoid" #[pbAttrInt "bogus" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported attribute")
+
+  -- ── M6 C2b: HardSwish (4D, 2D, Conv+HardSwish, compact MobileNetV3 SE block, negatives) ───
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2b: HardSwish (4D, 2D [1,8], Conv+HardSwish, MobileNetV3 SE block) 0-ULP on h16 & h17" (do
+    let x4D := mkSurfaceFromPattern { c := 4, h := 2, w := 4 } testFp16Values
+    let x2D := mkSurfaceFromPattern { c := 8, h := 1, w := 1 } testFp16Values
+
+    -- 1. Standalone 4D HardSwish (neAct + peOp)
+    let rawHsw4D := mkReluTestOnnx #[1, 4, 2, 4] "HardSwish"
+    checkOnnx0Ulp "hardswish_4d" rawHsw4D #[x4D] { c := 4, h := 2, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.peOp != 1 || s.total != 2 then
+          throw s!"hardswish_4d: expected 1 neAct + 1 peOp (total=2), got {repr s}")
+
+    -- 2. Standalone 2D [1, 8] HardSwish
+    let rawHsw2D := mkReluTestOnnx #[1, 8] "HardSwish"
+    checkOnnx0Ulp "hardswish_2d" rawHsw2D #[x2D] { c := 8, h := 1, w := 1 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 || s.peOp != 1 || s.total != 2 then
+          throw s!"hardswish_2d: expected 1 neAct + 1 peOp (total=2), got {repr s}")
+
+    -- 3. Conv + HardSwish (neConv + neAct + peOp = 3)
+    let mkW (n : Nat) (seed : Nat) : Array UInt16 := Array.ofFn (n := n) fun i =>
+      match (i.val + seed) % 4 with
+      | 0 => 0x3800 | 1 => 0xb800 | 2 => 0x3400 | _ => 0xb400
+    let b4 : Array UInt16 := #[0x3400, 0xb400, 0x0000, 0x3800]
+    let rawConvHsw := pbWrapModel 17 (pbGraph "conv_hardswish"
+      #[pbVITyped "x" #[1, 4, 3, 3] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 3] onnxFloat16]
+      #[pbTensorFp16Raw "w" #[4, 4, 1, 1] (mkW 16 1), pbTensorFp16Raw "b" #[4] b4]
+      #[pbNode "Conv" "c0" #["x", "w", "b"] #["h"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "HardSwish" "hs0" #["h"] #["y"] #[]])
+    let xConv := mkSurfaceFromPattern { c := 4, h := 3, w := 3 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0xc000, 0x0000]
+    checkOnnx0Ulp "conv_hardswish" rawConvHsw #[xConv] { c := 4, h := 3, w := 3 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neConv != 1 || s.neAct != 1 || s.peOp != 1 || s.total != 3 then
+          throw s!"conv_hardswish: expected 1 neConv + 1 neAct + 1 peOp (total=3), got {repr s}")
+
+    -- 4. Compact MobileNetV3 SE block on [1, 4, 4, 4]:
+    --    GAP -> Conv1x1+Relu (fused!) -> Conv1x1+HardSigmoid(1/6) (unfused!) -> Mul([1,4,1,1]*[1,4,4,4]) -> HardSwish
+    let rawSe := pbWrapModel 17 (pbGraph "mbv3_se_block"
+      #[pbVITyped "x" #[1, 4, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 4, 4] onnxFloat16]
+      #[pbTensorFp16Raw "w1" #[2, 4, 1, 1] (mkW 8 1),
+        pbTensorFp16Raw "b1" #[2] #[0x3400, 0xb400],
+        pbTensorFp16Raw "w2" #[4, 2, 1, 1] (mkW 8 3),
+        pbTensorFp16Raw "b2" #[4] b4]
+      #[pbNode "GlobalAveragePool" "gap" #["x"] #["g"] #[],
+        pbNode "Conv" "se1" #["g", "w1", "b1"] #["s1"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Relu" "se_relu" #["s1"] #["r1"] #[],
+        pbNode "Conv" "se2" #["r1", "w2", "b2"] #["s2"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "HardSigmoid" "se_hsig" #["s2"] #["gate"] #[pbAttrFloat "alpha" (1.0 / 6.0)],
+        pbNode "Mul" "se_scale" #["x", "gate"] #["scaled"] #[],
+        pbNode "HardSwish" "out_hsw" #["scaled"] #["y"] #[]])
+    let xSe := mkSurfaceFromPattern { c := 4, h := 4, w := 4 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0xb800, 0x4200, 0x0000]
+    checkOnnx0Ulp "mbv3_se_block" rawSe #[xSe] { c := 4, h := 4, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.peReduce != 1 || s.neConv != 2 || s.neAct != 2 || s.peOp != 2 || s.total != 7 then
+          throw s!"mbv3_se_block: expected 1 peReduce + 2 neConv + 2 neAct + 2 peOp (total=7), got {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: HardSwish unknown attribute fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 2, 2] "HardSwish" #[pbAttrInt "bogus" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "expects 0 attributes")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: HardSwish 3D input fails closed" (do
+    let raw := mkReluTestOnnx #[1, 4, 4] "HardSwish"
+    compileOnnxBytes raw { target := .h17 }
+  ) "expected 4D [1, C, H, W] or 2D [1, C]")
 
   runTasks parallel tasks
 
