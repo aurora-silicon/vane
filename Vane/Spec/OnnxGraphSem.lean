@@ -15,20 +15,29 @@ Defines the ground-truth static-shape FP16 ONNX graph semantics (`evalOnnxBytes`
 `neNorm` input domain predicates (`InputsNonNaN`, `InputsNeNorm`) for the single unbroken
 end-to-end ONNX → HWX soundness theorem `Vane.Spec.S_compileOnnxBytes_e2e_sound`.
 
-Supported operators & features (added one op at a time via Lane A spec commits):
+Supported operators & features (added via Lane A spec commits):
 - Static self-contained FP16 initializers (`raw_data` or `int32_data`, default data location).
 - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`: `NaN → NaN`, `-0.0`/negative → `+0.0`).
 - `Clip`: exact IEEE-754 binary16 `Clip(X, min, max)` with rank-0 FP16 scalar bounds (`onnxFp16Clip`).
-- `Sub` / `Add`: exact ANE PE FP16 elementwise subtraction/addition (`evalCoreBinaryVal .sub/.add` /
-  `peF16Binary .sub/.add` with NumPy right-aligned broadcasting).
+- `Sigmoid`: exact ANE NE LUT FP16 sigmoid (`evalCoreLutVal (.lut .sigmoid)` on 4D `[1, C, H, W]` or
+  2D `[1, C]`).
+- `HardSigmoid`: exact ANE NE LUT FP16 hard-sigmoid (`evalCoreLutVal (.lut (.hardSigmoid alpha 0.5))`,
+  finite `alpha > 0` with non-zero FP16 `alpha / 0.2`, `beta = 0.5`, on 4D `[1, C, H, W]` or 2D `[1, C]`).
+- `HardSwish`: exact 2-step composition `h = HardSigmoid(x; alpha = 1/6, beta = 0.5)` followed by
+  `Mul(x, h)` (`evalCoreLutVal` + `evalCoreBinaryVal .mul` on 4D `[1, C, H, W]` or 2D `[1, C]`).
+- `Sub` / `Add` / `Mul`: exact ANE PE FP16 elementwise subtraction/addition/multiplication
+  (`evalCoreBinaryVal .sub/.add/.mul` / `peF16Binary` with NumPy right-aligned broadcasting).
 - `Conv`: exact ANE NE Q15.16 FP16 2D convolution (`evalCoreConvVal`, dense & depthwise,
   optional bias, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding, `dilations = [1, 1]`).
 - `GlobalAveragePool`: exact ANE PE FP16 spatial mean reduction `[1, C, H, W] → [1, C, 1, 1]`
   (`evalCoreReduceVal .mean #[2, 3] true 0`).
 - `MaxPool` / `AveragePool`: exact ANE FP16 2D spatial pooling (`evalCorePoolVal`,
-  `1 ≤ kh ≤ 15, 1 ≤ kw ≤ 8`, `sh, sw ∈ {1, 2}`, `dilations = [1, 1]`, `ceil_mode = 0`,
-  `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding, `storage_order = 0` for `MaxPool`,
-  `count_include_pad ∈ {0, 1}` for `AveragePool`).
+  `1 ≤ kh ≤ 15, 1 ≤ kw ≤ 8`, `sh, sw ∈ {1, 2}`, `dilations = [1, 1]`, `ceil_mode ∈ {0, 1}`,
+  `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding with `ceil_mode = 1` restricted to `NOTSET`,
+  `storage_order = 0` for `MaxPool`, `count_include_pad ∈ {0, 1}` for `AveragePool` with
+  `count_include_pad = 0` required whenever `ceil_mode = 1` adds extra trailing padding).
+- `Concat`: exact 4D channel-axis concatenation (`Vane.IR.evalConcat 1`, `axis ∈ {1, -3}`,
+  `≥ 2` inputs `[1, Ci, H, W]` with identical `H, W ≥ 1` and `1 ≤ Σ Ci ≤ 65535`).
 - `Flatten`: exact zero-cost view reshape `[1, C, 1, 1] → [1, C]` (`axis ∈ {0, 1, -4, -3}`).
 - `Gemm`: exact ANE NE Q15.16 FP16 linear projection `Y = A * B^T (+ C)` (`alpha = 1.0`,
   `beta = 1.0`, `transA = 0`, `transB = 1`).
@@ -585,7 +594,8 @@ def resolveOnnxConv (attrs : OnnxConvAttrs) (xSh wSh : List Nat) (bSh? : Option 
   | _, _ =>
     throw s!"Conv: expected 4D batch-1 input [1,C,H,W] and 4D weight [Cout,Cin/g,Kh,Kw], got x={xSh} w={wSh}"
 
-/-- Evaluate one binary PE FP16 ONNX node (`Add` or `Sub`) with NumPy right-aligned broadcasting. -/
+/-- Evaluate one binary PE FP16 ONNX node (`Add`, `Sub`, or `Mul`) with NumPy right-aligned
+    broadcasting. -/
 def evalOnnxPeBinary (opName : String) (bop : ElemBinaryOp) (env : OnnxValEnv) (nd : OnnxNode) :
     Except String OnnxValEnv := do
   if nd.inputs.size != 2 || nd.outputs.size != 1 then
@@ -610,6 +620,210 @@ def evalOnnxPeBinary (opName : String) (bop : ElemBinaryOp) (env : OnnxValEnv) (
   | some [y] => pure ((outName, y) :: env)
   | _ => throw s!"evalOnnxNode: {opName} unsupported broadcast geometry {lhs.shape} and {rhs.shape} -> {outSh}"
 
+/-- Exact `alpha = 1/6` constant used by ONNX `HardSwish(x) = x * HardSigmoid(x; alpha=1/6, beta=0.5)`.
+    Produces the exact same `preScale = 0x3aab` (`f16(5/6)`) and `inputShift? = none` in
+    `Vane.Lut.buildLutTable` as PyTorch's float32 `1/6` (`0x3e2aaaab`). -/
+def hardSwishAlpha : Float := 1.0 / 6.0
+
+/-- Evaluate a single-input ANE NE LUT activation (`Sigmoid`, `HardSigmoid`, etc.) on an FP16
+    tensor via `coreFp16EvalCompute (.lut act)`. -/
+def evalCoreLutVal (act : Lut.NeActSpec) (x : TensorVal UInt16) (outTy : TensorType) :
+    Option (List (TensorVal UInt16)) :=
+  coreFp16EvalCompute (.lut act) [x] [outTy]
+
+/-- Validate that `sh` is a supported 4D `[1, C, H, W]` or 2D `[1, C]` activation tensor
+    shape with `TensorDims` bounds in `1..65535`. -/
+def validateOnnxActShape (opName : String) (sh : List Nat) : Except String TensorDims := do
+  if sh.length != 4 && sh.length != 2 then
+    throw s!"{opName}: expected 4D [1, C, H, W] or 2D [1, C] input, got {sh}"
+  let some d := logicalToDims? sh
+    | throw s!"{opName}: unsupported input shape {sh} (expected [1, C, H, W] or [1, C])"
+  validateTensorDims d opName
+  pure d
+
+/-- Evaluate one ONNX `Sigmoid` node under Vane's ANE-exact NE LUT FP16 semantics. -/
+def evalOnnxSigmoid (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Sigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Sigmoid expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Sigmoid output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Sigmoid input tensor '{inName}'"
+  let _ ← validateOnnxActShape "Sigmoid" x.shape
+  let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
+  match evalCoreLutVal (.lut .sigmoid) x outTy with
+  | some [y] => pure ((outName, y) :: env)
+  | _ => throw s!"evalOnnxNode: Sigmoid evaluation failed for shape {x.shape}"
+
+/-- Parsed attributes for an ONNX `HardSigmoid` node. -/
+structure OnnxHardSigmoidAttrs where
+  alpha : Float := 0.2
+  hasAlpha : Bool := false
+  beta : Float := 0.5
+  hasBeta : Bool := false
+  deriving BEq, Inhabited
+
+/-- Parse raw ONNX `HardSigmoid` attributes (optional FLOAT `alpha`, optional FLOAT `beta`). -/
+def parseOnnxHardSigmoidAttrsAux (attrs : List OnnxAttribute) (acc : OnnxHardSigmoidAttrs) :
+    Except String OnnxHardSigmoidAttrs :=
+  match attrs with
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "alpha" =>
+      if acc.hasAlpha then .error "HardSigmoid: duplicate 'alpha' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "HardSigmoid: 'alpha' must have FLOAT type"
+      else parseOnnxHardSigmoidAttrsAux rest { acc with alpha := a.f, hasAlpha := true }
+    | "beta" =>
+      if acc.hasBeta then .error "HardSigmoid: duplicate 'beta' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "HardSigmoid: 'beta' must have FLOAT type"
+      else parseOnnxHardSigmoidAttrsAux rest { acc with beta := a.f, hasBeta := true }
+    | other => .error s!"HardSigmoid: unsupported attribute '{other}'"
+
+/-- Parse and validate ONNX `HardSigmoid` attributes, enforcing finite `alpha > 0`,
+    `beta == 0.5`, and a valid ANE LUT descriptor (`f16(alpha / 0.2) ≠ 0`). -/
+def parseOnnxHardSigmoidAttrs (attrs : List OnnxAttribute) : Except String OnnxHardSigmoidAttrs := do
+  let hs ← parseOnnxHardSigmoidAttrsAux attrs {}
+  if hs.alpha.isNaN || hs.alpha.isInf || hs.alpha <= 0.0 then
+    throw s!"HardSigmoid: alpha ({hs.alpha}) must be finite and > 0"
+  if hs.beta != 0.5 then
+    throw s!"HardSigmoid: unsupported beta={hs.beta} (only 0.5 supported)"
+  if (extractNeActOp? (.lut (.hardSigmoid hs.alpha 0.5))).isNone then
+    throw s!"HardSigmoid: unsupported alpha={hs.alpha} (pre-LUT scale underflows or overflows FP16)"
+  pure { hs with beta := 0.5 }
+
+/-- Evaluate one ONNX `HardSigmoid` node under Vane's ANE-exact NE LUT FP16 semantics. -/
+def evalOnnxHardSigmoid (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: HardSigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let hs ← parseOnnxHardSigmoidAttrs nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: HardSigmoid output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown HardSigmoid input tensor '{inName}'"
+  let _ ← validateOnnxActShape "HardSigmoid" x.shape
+  let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
+  match evalCoreLutVal (.lut (.hardSigmoid hs.alpha 0.5)) x outTy with
+  | some [y] => pure ((outName, y) :: env)
+  | _ => throw s!"evalOnnxNode: HardSigmoid evaluation failed for shape {x.shape}"
+
+/-- Evaluate one ONNX `HardSwish` node as the exact 2-step composition
+    `h = HardSigmoid(x; alpha = 1/6, beta = 0.5)` followed by `y = Mul(x, h)`. -/
+def evalOnnxHardSwish (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: HardSwish expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: HardSwish expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: HardSwish output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown HardSwish input tensor '{inName}'"
+  let _ ← validateOnnxActShape "HardSwish" x.shape
+  let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
+  match evalCoreLutVal (.lut (.hardSigmoid hardSwishAlpha 0.5)) x outTy with
+  | some [h] =>
+    match evalCoreBinaryVal .mul x h outTy with
+    | some [y] => pure ((outName, y) :: env)
+    | _ => throw s!"evalOnnxNode: HardSwish mul step failed for shape {x.shape}"
+  | _ => throw s!"evalOnnxNode: HardSwish hardSigmoid step failed for shape {x.shape}"
+
+/-- Parse raw ONNX `Concat` attributes (required INT `axis`). -/
+def parseOnnxConcatAxisAux (axis? : Option Int) : List OnnxAttribute → Except String Int
+  | [] =>
+    match axis? with
+    | some ax => .ok ax
+    | none => .error "Concat: missing required 'axis' attribute"
+  | a :: rest =>
+    if a.name == "axis" then
+      if axis?.isSome then .error "Concat: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Concat: 'axis' must have INT type"
+      else parseOnnxConcatAxisAux (some a.i) rest
+    else
+      .error s!"Concat: unsupported attribute '{a.name}'"
+
+/-- Parse and validate ONNX `Concat` `axis` attribute (channel axis `1` or `-3` for 4D tensors). -/
+def parseOnnxConcatAxis (attrs : List OnnxAttribute) : Except String Nat := do
+  let ax ← parseOnnxConcatAxisAux none attrs
+  if ax != 1 && ax != -3 then
+    throw s!"Concat: unsupported axis={ax} (only channel axis 1 or -3 supported)"
+  pure 1
+
+/-- Validate a list of 4D `[1, Ci, H, W]` input shapes for channel-axis `Concat`, accumulating
+    the total channel count `Σ Ci`. -/
+def resolveOnnxConcatShapesAux (h w accC : Nat) : List (List Nat) → Except String Nat
+  | [] => .ok accC
+  | sh :: rest =>
+    match sh with
+    | [1, ci, hi, wi] =>
+      if ci == 0 then
+        .error s!"Concat: non-positive channel dim in input shape {sh}"
+      else if hi != h || wi != w then
+        .error s!"Concat: spatial shape mismatch {sh} vs expected [1, *, {h}, {w}]"
+      else
+        resolveOnnxConcatShapesAux h w (accC + ci) rest
+    | _ =>
+      .error s!"Concat: expected 4D [1, C, H, W] input, got {sh}"
+
+/-- Resolve and validate 4D channel-axis `Concat` output shape `[1, Σ Ci, H, W]` for `≥ 2`
+    inputs, verifying `H, W ≥ 1`, each `Ci ≥ 1`, and `validateTensorDims` on `[1, Σ Ci, H, W]`. -/
+def resolveOnnxConcat (inShapes : List (List Nat)) : Except String (List Nat) := do
+  match inShapes with
+  | sh0 :: sh1 :: rest =>
+    match sh0 with
+    | [1, c0, h, w] =>
+      if c0 == 0 || h == 0 || w == 0 then
+        throw s!"Concat: non-positive input shape {sh0}"
+      let totalC ← resolveOnnxConcatShapesAux h w c0 (sh1 :: rest)
+      let outSh := [1, totalC, h, w]
+      let some outD := logicalToDims? outSh
+        | throw s!"Concat: unsupported output shape {outSh}"
+      validateTensorDims outD "Concat"
+      pure outSh
+    | _ =>
+      throw s!"Concat: expected 4D [1, C, H, W] input, got {sh0}"
+  | _ =>
+    throw s!"Concat: expects at least 2 inputs, got {inShapes.length}"
+
+/-- Look up a list of ONNX tensor names in `env`. -/
+def lookupOnnxInputs (opName : String) (env : OnnxValEnv) :
+    List String → Except String (List (TensorVal UInt16))
+  | [] => .ok []
+  | name :: rest => do
+    let some t := onnxValEnvLookup env name
+      | throw s!"evalOnnxNode: unknown {opName} input tensor '{name}'"
+    let tail ← lookupOnnxInputs opName env rest
+    pure (t :: tail)
+
+/-- Evaluate one 4D channel-axis ONNX `Concat` node via `Vane.IR.evalConcat 1`. -/
+def evalOnnxConcat (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size < 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Concat expects >= 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let axis ← parseOnnxConcatAxis nd.attributes.toList
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Concat output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let ts ← lookupOnnxInputs "Concat" env nd.inputs.toList
+  let _ ← resolveOnnxConcat (ts.map (·.shape))
+  match evalConcat axis ts with
+  | some y => pure ((outName, y) :: env)
+  | none => throw s!"evalOnnxNode: Concat evaluation failed for shapes {ts.map (·.shape)}"
+
 /-- Parsed attributes for an ONNX 2D `MaxPool` or `AveragePool` node. -/
 structure OnnxPoolAttrs where
   autoPad : String := "NOTSET"
@@ -618,6 +832,7 @@ structure OnnxPoolAttrs where
   strides? : Option (Nat × Nat) := none
   pads? : Option (Nat × Nat × Nat × Nat) := none
   dilations? : Option (Nat × Nat) := none
+  ceilMode : Nat := 0
   hasCeilMode : Bool := false
   hasStorageOrder : Bool := false
   countIncludePad : Nat := 0
@@ -625,8 +840,9 @@ structure OnnxPoolAttrs where
   deriving Repr, BEq, Inhabited
 
 /-- Parse and validate all attributes of an ONNX 2D `MaxPool` or `AveragePool` node (rejecting
-    unknown, duplicate, out-of-range, or unsupported attribute values). -/
-def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
+    unknown, duplicate, out-of-range, or unsupported attribute values). When `allowCeil` is
+    `true`, `ceil_mode ∈ {0, 1}` is accepted; otherwise only `ceil_mode = 0` is accepted. -/
+def parseOnnxPoolAttrsAux (allowCeil : Bool) (opName : String) (kind : PoolKind) :
     List OnnxAttribute → OnnxPoolAttrs → Except String OnnxPoolAttrs
   | [], acc => .ok acc
   | a :: rest, acc =>
@@ -640,7 +856,7 @@ def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
           if s != "NOTSET" && s != "VALID" && s != "SAME_UPPER" && s != "SAME_LOWER" then
             .error s!"{opName}: unsupported auto_pad '{s}'"
           else
-            parseOnnxPoolAttrsAux opName kind rest { acc with autoPad := s, hasAutoPad := true }
+            parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with autoPad := s, hasAutoPad := true }
     | "kernel_shape" =>
       if acc.kernelShape?.isSome then .error s!"{opName}: duplicate 'kernel_shape' attribute"
       else if a.attrType != 0 && a.attrType != 7 then .error s!"{opName}: 'kernel_shape' must have INTS type"
@@ -650,7 +866,7 @@ def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
           else if kh > 15 || kw > 8 then
             .error s!"{opName}: kernel_shape [{kh}, {kw}] exceeds supported bounds (1..15 x 1..8)"
           else
-            parseOnnxPoolAttrsAux opName kind rest { acc with kernelShape? := some (kh.toNat, kw.toNat) }
+            parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with kernelShape? := some (kh.toNat, kw.toNat) }
         | _ => .error s!"{opName}: 2D kernel_shape expected 2 ints, got {a.ints.size}"
     | "strides" =>
       if acc.strides?.isSome then .error s!"{opName}: duplicate 'strides' attribute"
@@ -660,7 +876,7 @@ def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
           if (sh != 1 && sh != 2) || (sw != 1 && sw != 2) then
             .error s!"{opName}: unsupported strides [{sh}, {sw}] (only 1 or 2 supported)"
           else
-            parseOnnxPoolAttrsAux opName kind rest { acc with strides? := some (sh.toNat, sw.toNat) }
+            parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with strides? := some (sh.toNat, sw.toNat) }
         | _ => .error s!"{opName}: 2D strides expected 2 ints, got {a.ints.size}"
     | "pads" =>
       if acc.pads?.isSome then .error s!"{opName}: duplicate 'pads' attribute"
@@ -670,7 +886,7 @@ def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
           if pt < 0 || pl < 0 || pb < 0 || pr < 0 then
             .error s!"{opName}: negative pads [{pt}, {pl}, {pb}, {pr}]"
           else
-            parseOnnxPoolAttrsAux opName kind rest { acc with pads? := some (pt.toNat, pl.toNat, pb.toNat, pr.toNat) }
+            parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with pads? := some (pt.toNat, pl.toNat, pb.toNat, pr.toNat) }
         | _ => .error s!"{opName}: 2D pads expected 4 ints, got {a.ints.size}"
     | "dilations" =>
       if acc.dilations?.isSome then .error s!"{opName}: duplicate 'dilations' attribute"
@@ -680,20 +896,27 @@ def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
           if dy != 1 || dx != 1 then
             .error s!"{opName}: unsupported dilations [{dy}, {dx}] (only [1, 1] supported)"
           else
-            parseOnnxPoolAttrsAux opName kind rest { acc with dilations? := some (1, 1) }
+            parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with dilations? := some (1, 1) }
         | _ => .error s!"{opName}: 2D dilations expected 2 ints, got {a.ints.size}"
     | "ceil_mode" =>
       if acc.hasCeilMode then .error s!"{opName}: duplicate 'ceil_mode' attribute"
       else if a.attrType != 0 && a.attrType != 2 then .error s!"{opName}: 'ceil_mode' must have INT type"
-      else if a.i != 0 then .error s!"{opName}: unsupported ceil_mode={a.i} (only 0 supported)"
-      else parseOnnxPoolAttrsAux opName kind rest { acc with hasCeilMode := true }
+      else if allowCeil then
+        if a.i != 0 && a.i != 1 then
+          .error s!"{opName}: unsupported ceil_mode={a.i} (expected 0 or 1)"
+        else
+          parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with ceilMode := a.i.toNat, hasCeilMode := true }
+      else if a.i != 0 then
+        .error s!"{opName}: unsupported ceil_mode={a.i} (only 0 supported)"
+      else
+        parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with ceilMode := 0, hasCeilMode := true }
     | "storage_order" =>
       match kind with
       | .max =>
         if acc.hasStorageOrder then .error s!"{opName}: duplicate 'storage_order' attribute"
         else if a.attrType != 0 && a.attrType != 2 then .error s!"{opName}: 'storage_order' must have INT type"
         else if a.i != 0 then .error s!"{opName}: unsupported storage_order={a.i} (only 0 supported)"
-        else parseOnnxPoolAttrsAux opName kind rest { acc with hasStorageOrder := true }
+        else parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with hasStorageOrder := true }
       | .avg => .error s!"{opName}: unsupported attribute 'storage_order'"
     | "count_include_pad" =>
       match kind with
@@ -703,14 +926,59 @@ def parseOnnxPoolAttrsAux (opName : String) (kind : PoolKind) :
         else if a.i != 0 && a.i != 1 then
           .error s!"{opName}: unsupported count_include_pad={a.i} (expected 0 or 1)"
         else
-          parseOnnxPoolAttrsAux opName kind rest { acc with countIncludePad := a.i.toNat, hasCountIncludePad := true }
+          parseOnnxPoolAttrsAux allowCeil opName kind rest { acc with countIncludePad := a.i.toNat, hasCountIncludePad := true }
       | .max => .error s!"{opName}: unsupported attribute 'count_include_pad'"
     | other => .error s!"{opName}: unsupported attribute '{other}'"
 
-/-- Parse ONNX 2D `MaxPool` or `AveragePool` attributes into a validated `OnnxPoolAttrs`. -/
+/-- Parse ONNX 2D `MaxPool` or `AveragePool` attributes (`ceil_mode = 0` only). -/
 def parseOnnxPoolAttrs (opName : String) (kind : PoolKind) (attrs : List OnnxAttribute) :
     Except String OnnxPoolAttrs :=
-  parseOnnxPoolAttrsAux opName kind attrs {}
+  parseOnnxPoolAttrsAux false opName kind attrs {}
+
+/-- Parse ONNX 2D `MaxPool` or `AveragePool` attributes with `ceil_mode ∈ {0, 1}`. -/
+def parseOnnxPoolAttrsWithCeil (opName : String) (kind : PoolKind) (attrs : List OnnxAttribute) :
+    Except String OnnxPoolAttrs :=
+  parseOnnxPoolAttrsAux true opName kind attrs {}
+
+/-- Compute the effective trailing pad for one axis under ONNX `ceil_mode = 1` with ONNX's
+    trailing-window clamp (`(oRaw - 1) * s >= inp + pBefore`). -/
+def resolveOnnxPoolCeilAxis (opName axisLabel : String) (inp k s pBefore pAfter : Nat) :
+    Except String Nat := do
+  if inp + pBefore + pAfter < k then
+    throw s!"{opName}: ceil_mode=1 {axisLabel} padded input ({inp}+{pBefore}+{pAfter}) < kernel ({k})"
+  let num := inp + pBefore + pAfter - k
+  let rem := num % s
+  let oRaw := num / s + 1 + (if rem > 0 then 1 else 0)
+  let o := if oRaw > 1 && (oRaw - 1) * s >= inp + pBefore then oRaw - 1 else oRaw
+  let pAfterEff := max pAfter ((o - 1) * s + k - inp - pBefore)
+  if pAfterEff >= k then
+    throw s!"{opName}: ceil_mode=1 {axisLabel} effective trailing pad {pAfterEff} >= kernel ({k})"
+  pure pAfterEff
+
+/-- Resolve `PoolPad` for `auto_pad = "NOTSET"` under `ceil_mode ∈ {0, 1}`, enforcing
+    `count_include_pad = 0` for `AveragePool` whenever `ceil_mode = 1` adds extra trailing pad. -/
+def resolveOnnxPoolNotsetPad (opName : String) (kind : PoolKind) (attrs : OnnxPoolAttrs)
+    (hin win kh kw sh sw : Nat) : Except String PoolPad := do
+  let (pt, pl, pb, pr) := attrs.pads?.getD (0, 0, 0, 0)
+  if attrs.ceilMode == 0 then
+    pure (PoolPad.custom pt pb pl pr)
+  else if attrs.ceilMode == 1 then
+    let pbEff ← resolveOnnxPoolCeilAxis opName "H" hin kh sh pt pb
+    let prEff ← resolveOnnxPoolCeilAxis opName "W" win kw sw pl pr
+    if kind == .avg && (pbEff > pb || prEff > pr) && attrs.countIncludePad != 0 then
+      throw s!"{opName}: ceil_mode=1 with extra trailing pad requires count_include_pad=0"
+    pure (PoolPad.custom pt pbEff pl prEff)
+  else
+    throw s!"{opName}: unsupported ceil_mode={attrs.ceilMode} (expected 0 or 1)"
+
+/-- Reject `ceil_mode != 0` when combined with non-`NOTSET` `auto_pad` modes (`VALID`,
+    `SAME_UPPER`, `SAME_LOWER`) per ONNX specification. -/
+def resolveOnnxPoolNoCeil (opName autoPad : String) (ceilMode : Nat) (pad : PoolPad) :
+    Except String PoolPad :=
+  if ceilMode != 0 then
+    .error s!"{opName}: ceil_mode={ceilMode} cannot be combined with auto_pad='{autoPad}'"
+  else
+    .ok pad
 
 /-- Resolved static geometry and backend-validated parameters for a 2D ONNX pooling node. -/
 structure ResolvedOnnxPool where
@@ -724,8 +992,8 @@ structure ResolvedOnnxPool where
   deriving Repr, BEq, Inhabited
 
 /-- Resolve and validate 2D ONNX `MaxPool` / `AveragePool` geometry (including `auto_pad`
-    expansion, ONNX `[pt, pl, pb, pr]` → `PoolPad.custom pt pb pl pr` reordering, and
-    `resolvePoolBackend` legality). -/
+    expansion, `ceil_mode ∈ {0, 1}` trailing-pad expansion, ONNX `[pt, pl, pb, pr]` →
+    `PoolPad.custom pt pb pl pr` reordering, and `resolvePoolBackend` legality). -/
 def resolveOnnxPool (opName : String) (kind : PoolKind) (attrs : OnnxPoolAttrs) (xSh : List Nat) :
     Except String ResolvedOnnxPool := do
   match xSh with
@@ -741,14 +1009,13 @@ def resolveOnnxPool (opName : String) (kind : PoolKind) (attrs : OnnxPoolAttrs) 
       throw s!"{opName}: unsupported strides [{sh}, {sw}] (only 1 or 2 supported)"
     let pad ←
       if attrs.autoPad == "NOTSET" then
-        let (pt, pl, pb, pr) := attrs.pads?.getD (0, 0, 0, 0)
-        pure (PoolPad.custom pt pb pl pr)
+        resolveOnnxPoolNotsetPad opName kind attrs hin win kh kw sh sw
       else if attrs.pads?.isSome then
         throw s!"{opName}: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
       else if attrs.autoPad == "VALID" then
-        pure PoolPad.valid
+        resolveOnnxPoolNoCeil opName attrs.autoPad attrs.ceilMode PoolPad.valid
       else if attrs.autoPad == "SAME_UPPER" then
-        pure PoolPad.same
+        resolveOnnxPoolNoCeil opName attrs.autoPad attrs.ceilMode PoolPad.same
       else if attrs.autoPad == "SAME_LOWER" then
         let oh := (hin + sh - 1) / sh
         let ow := (win + sw - 1) / sw
@@ -756,7 +1023,8 @@ def resolveOnnxPool (opName : String) (kind : PoolKind) (attrs : OnnxPoolAttrs) 
         let padW := ((ow - 1) * sw + kw) - win
         let pb := padH / 2
         let pr := padW / 2
-        pure (PoolPad.custom (padH - pb) pb (padW - pr) pr)
+        resolveOnnxPoolNoCeil opName attrs.autoPad attrs.ceilMode
+          (PoolPad.custom (padH - pb) pb (padW - pr) pr)
       else
         throw s!"{opName}: unsupported auto_pad '{attrs.autoPad}'"
     let excl : Bool := match kind with
@@ -777,7 +1045,7 @@ def resolveOnnxPool (opName : String) (kind : PoolKind) (attrs : OnnxPoolAttrs) 
     throw s!"{opName}: expects 4D [1, C, H, W] input, got {xSh}"
 
 /-- Evaluate one 2D spatial pooling ONNX node (`MaxPool` or `AveragePool`) under Vane's
-    hardware-exact ANE FP16 semantics (`evalCorePoolVal`). -/
+    hardware-exact ANE FP16 semantics (`evalCorePoolVal`), supporting `ceil_mode ∈ {0, 1}`. -/
 def evalOnnxPool (opName : String) (kind : PoolKind) (env : OnnxValEnv) (nd : OnnxNode) :
     Except String OnnxValEnv := do
   if nd.inputs.size != 1 || nd.outputs.size != 1 then
@@ -790,7 +1058,10 @@ def evalOnnxPool (opName : String) (kind : PoolKind) (env : OnnxValEnv) (nd : On
     throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
   let some x := onnxValEnvLookup env inName
     | throw s!"evalOnnxNode: unknown {opName} input tensor '{inName}'"
-  let attrs ← parseOnnxPoolAttrs opName kind nd.attributes.toList
+  let attrs ←
+    match parseOnnxPoolAttrs opName kind nd.attributes.toList with
+    | .ok a => .ok a
+    | .error _ => parseOnnxPoolAttrsWithCeil opName kind nd.attributes.toList
   let rp ← resolveOnnxPool opName kind attrs x.shape
   let outTy : TensorType := { shape := rp.outShape.toArray, dtype := .fp16 }
   match evalCorePoolVal kind rp.kh rp.kw rp.sh rp.sw rp.pad rp.excludePad x outTy with
@@ -802,16 +1073,25 @@ def evalOnnxPool (opName : String) (kind : PoolKind) (env : OnnxValEnv) (nd : On
       `neRelu` on all non-NaN inputs).
     - `Clip`: exact IEEE-754 binary16 `Clip(X, min, max)` with rank-0 FP16 scalar bounds
       (`onnxFp16Clip`, agreeing bit-for-bit with ANE `relu6` / `clip` on all non-NaN inputs).
-    - `Add` / `Sub`: exact ANE PE FP16 elementwise addition/subtraction (`evalCoreBinaryVal`,
-      i.e., `peF16Binary` with NumPy right-aligned broadcasting; agrees within `≤ 1 ULP` of
-      IEEE-754 RNE ORT on finite values).
+    - `Sigmoid`: exact ANE NE LUT FP16 sigmoid (`evalCoreLutVal (.lut .sigmoid)` on 4D `[1, C, H, W]`
+      or 2D `[1, C]`).
+    - `HardSigmoid`: exact ANE NE LUT FP16 hard-sigmoid (`evalCoreLutVal (.lut (.hardSigmoid alpha 0.5))`,
+      finite `alpha > 0` with non-zero FP16 `alpha / 0.2`, `beta = 0.5`, on 4D `[1, C, H, W]` or
+      2D `[1, C]`).
+    - `HardSwish`: exact 2-step composition `h = HardSigmoid(x; alpha = 1/6, beta = 0.5)` followed
+      by `Mul(x, h)` (`evalCoreLutVal` + `evalCoreBinaryVal .mul` on 4D `[1, C, H, W]` or 2D `[1, C]`).
+    - `Sub` / `Add` / `Mul`: exact ANE PE FP16 elementwise subtraction/addition/multiplication
+      (`evalCoreBinaryVal`, i.e., `peF16Binary` with NumPy right-aligned broadcasting; agrees within
+      `≤ 1 ULP` of IEEE-754 RNE ORT on finite values).
     - `Conv`: exact ANE NE Q15.16 FP16 2D convolution (`evalCoreConvVal`, dense & depthwise,
       optional bias, `dilations = [1, 1]`; cross-checked against ORT FP16 `Conv`).
     - `GlobalAveragePool`: exact ANE PE FP16 spatial mean reduction `[1, C, H, W] → [1, C, 1, 1]`
       (`evalCoreReduceVal .mean #[2, 3] true 0`; cross-checked against ORT FP16 `GlobalAveragePool`).
     - `MaxPool` / `AveragePool`: exact ANE FP16 2D spatial pooling (`evalCorePoolVal`,
-      `1 ≤ kh ≤ 15, 1 ≤ kw ≤ 8`, `sh, sw ∈ {1, 2}`, `dilations = [1, 1]`, `ceil_mode = 0`,
+      `1 ≤ kh ≤ 15, 1 ≤ kw ≤ 8`, `sh, sw ∈ {1, 2}`, `dilations = [1, 1]`, `ceil_mode ∈ {0, 1}`,
       `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding; cross-checked against ORT FP16).
+    - `Concat`: exact 4D channel-axis concatenation (`Vane.IR.evalConcat 1`, `axis ∈ {1, -3}`,
+      `≥ 2` inputs `[1, Ci, H, W]` with identical `H, W ≥ 1` and `1 ≤ Σ Ci ≤ 65535`).
     - `Flatten`: exact zero-cost view reshape `[1, C, 1, 1] → [1, C]` with `axis ∈ {0, 1, -4, -3}`
       (`evalReshape #[1, C]`; bit-exact with ORT FP16 `Flatten`).
     - `Gemm`: exact ANE NE Q15.16 FP16 linear projection `Y = A * B^T (+ C)` with `alpha=1.0`,
@@ -872,6 +1152,11 @@ def evalOnnxNode (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv :
       throw s!"evalOnnxNode: Clip min/max must be rank-0 FP16 scalars, got {minTv.shape} and {maxTv.shape}"
   | "Sub" => evalOnnxPeBinary "Sub" .sub env nd
   | "Add" => evalOnnxPeBinary "Add" .add env nd
+  | "Mul" => evalOnnxPeBinary "Mul" .mul env nd
+  | "Sigmoid" => evalOnnxSigmoid env nd
+  | "HardSigmoid" => evalOnnxHardSigmoid env nd
+  | "HardSwish" => evalOnnxHardSwish env nd
+  | "Concat" => evalOnnxConcat env nd
   | "Conv" =>
     if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
       throw s!"evalOnnxNode: Conv expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
