@@ -3328,58 +3328,45 @@ theorem verifyChain_e2e_concurrent_sound
 theorem verifyChain_e2e_concurrent_spec : Vane.Spec.S_verifyChain_e2e_concurrent :=
   verifyChain_e2e_concurrent_sound
 
-private def dagNormedAfter (normed : List ValueId) : List DagAneNode → List ValueId
-  | [] => normed
-  | nd :: rest =>
-    match nd with
-    | .reshape inId outId inD outD false =>
-      if inD == outD then
-        let normed' := if normed.contains inId then outId :: normed else normed
-        dagNormedAfter normed' rest
-      else
-        dagNormedAfter (outId :: normed) rest
-    | .transpose inId outId _ _ perm =>
-      if perm == #[0, 1, 2, 3] then
-        let normed' := if normed.contains inId then outId :: normed else normed
-        dagNormedAfter normed' rest
-      else
-        dagNormedAfter (outId :: normed) rest
-    | _ => dagNormedAfter (nd.outId :: normed) rest
+private def dagNormedAfterStep (normed : List ValueId) (nd : DagAneNode) : List ValueId :=
+  match nd with
+  | .reshape inId outId inD outD false =>
+    if inD == outD then
+      if normed.contains inId then outId :: normed else normed
+    else
+      outId :: normed
+  | .transpose inId outId _ _ perm =>
+    if perm == #[0, 1, 2, 3] then
+      if normed.contains inId then outId :: normed else normed
+    else
+      outId :: normed
+  | _ => nd.outId :: normed
+
+private def dagNormedAfter (normed : List ValueId) (nodes : List DagAneNode) : List ValueId :=
+  nodes.foldl dagNormedAfterStep normed
+
+private theorem dagNormedAfterStep_sub (normed : List ValueId) (nd : DagAneNode) :
+    ∀ v ∈ normed, v ∈ dagNormedAfterStep normed nd := by
+  intro v hv
+  unfold dagNormedAfterStep
+  split
+  · split
+    · split
+      · exact List.mem_cons_of_mem _ hv
+      · exact hv
+    · exact List.mem_cons_of_mem _ hv
+  · split
+    · split
+      · exact List.mem_cons_of_mem _ hv
+      · exact hv
+    · exact List.mem_cons_of_mem _ hv
+  · exact List.mem_cons_of_mem _ hv
 
 private theorem dagNormedAfter_sub (normed : List ValueId) (nodes : List DagAneNode) :
     ∀ v ∈ normed, v ∈ dagNormedAfter normed nodes := by
   induction nodes generalizing normed with
   | nil => intro v hv; exact hv
-  | cons nd rest ih =>
-    intro v hv
-    cases nd with
-    | reshape inId outId inD outD applyNorm =>
-      cases applyNorm with
-      | true => exact ih _ v (List.mem_cons_of_mem _ hv)
-      | false =>
-        unfold dagNormedAfter
-        by_cases hEq : inD == outD
-        · simp only [hEq, ↓reduceIte]
-          by_cases hC : normed.contains inId
-          · simp only [hC, ↓reduceIte]; exact ih _ v (List.mem_cons_of_mem _ hv)
-          · simp only [hC, Bool.false_eq_true, ↓reduceIte]; exact ih _ v hv
-        · simp only [hEq, Bool.false_eq_true, ↓reduceIte]
-          exact ih _ v (List.mem_cons_of_mem _ hv)
-    | transpose inId outId inD outD perm =>
-      unfold dagNormedAfter
-      by_cases hEq : perm == #[0, 1, 2, 3]
-      · simp only [hEq, ↓reduceIte]
-        by_cases hC : normed.contains inId
-        · simp only [hC, ↓reduceIte]; exact ih _ v (List.mem_cons_of_mem _ hv)
-        · simp only [hC, Bool.false_eq_true, ↓reduceIte]; exact ih _ v hv
-      · simp only [hEq, Bool.false_eq_true, ↓reduceIte]
-        exact ih _ v (List.mem_cons_of_mem _ hv)
-    | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-    | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
-    | cSlice _ _ _ _ _ | cConcat _ _ _ _ | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _
-    | matmulTr _ _ _ _ _ | neMatmul _ _ _ _ _ _ _ _ _ _ | matmulJoin _ _ _ _ _ _
-    | constAnchor _ _ _ | slice4D _ _ _ _ _ _ _ _ _ | hwConcat _ _ _ _ _ =>
-      exact ih _ v (List.mem_cons_of_mem _ hv)
+  | cons nd rest ih => intro v hv; exact ih _ v (dagNormedAfterStep_sub normed nd v hv)
 
 private theorem dagOutputsUncondNorm_step (m normed stOuts outIds : List ValueId)
     (stNodes rest : List DagAneNode)
@@ -3408,7 +3395,8 @@ private theorem dagOutputsUncondNorm_step (m normed stOuts outIds : List ValueId
       | true => exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU
       | false =>
         unfold dagOutputsUncondNorm at hU
-        rw [List.cons_append, dagNormFreeAux, dagNormedAfter]
+        rw [List.cons_append, dagNormFreeAux]
+        simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
         by_cases hEq : (inD == outD) = true
         · simp only [hEq, ↓reduceIte] at hU ⊢
           by_cases hCm : m.contains inId = true
@@ -3429,7 +3417,8 @@ private theorem dagOutputsUncondNorm_step (m normed stOuts outIds : List ValueId
           exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
     | transpose inId outId inD outD perm =>
       unfold dagOutputsUncondNorm at hU
-      rw [List.cons_append, dagNormFreeAux, dagNormedAfter]
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
       by_cases hEq : (perm == #[0, 1, 2, 3]) = true
       · simp only [hEq, ↓reduceIte] at hU ⊢
         by_cases hCm : m.contains inId = true
@@ -3525,7 +3514,8 @@ private theorem dagNodesValid_normed_step
       | false =>
         have hInMem : normed.contains inId = true := by
           simpa [List.contains_eq_mem] using hCov inId inD hNdV.2.2.2.2.1
-        rw [List.cons_append, dagNormFreeAux, dagNormedAfter]
+        rw [List.cons_append, dagNormFreeAux]
+        simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
         by_cases hEq : (inD == outD) = true
         · simp only [hEq, hInMem, ↓reduceIte]
           exact ih hRestV hCovCons
@@ -3535,7 +3525,8 @@ private theorem dagNodesValid_normed_step
     | transpose inId outId inD outD perm =>
       have hInMem : normed.contains inId = true := by
         simpa [List.contains_eq_mem] using hCov inId inD hNdV.2.2.2.2.1
-      rw [List.cons_append, dagNormFreeAux, dagNormedAfter]
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
       by_cases hEq : (perm == #[0, 1, 2, 3]) = true
       · simp only [hEq, hInMem, ↓reduceIte]
         exact ih hRestV hCovCons
@@ -3589,31 +3580,8 @@ private theorem list_drop_eq_extract_append_drop {α : Type} (a : Array α) {lo 
       congr 1; omega
 
 private theorem dagNormedAfter_append (normed : List ValueId) (l1 l2 : List DagAneNode) :
-    dagNormedAfter normed (l1 ++ l2) = dagNormedAfter (dagNormedAfter normed l1) l2 := by
-  induction l1 generalizing normed with
-  | nil => rfl
-  | cons nd rest ih =>
-    rw [List.cons_append]
-    cases nd with
-    | reshape inId outId inD outD applyNorm =>
-      cases applyNorm with
-      | true => exact ih _
-      | false =>
-        by_cases hEq : (inD == outD) = true
-        · rw [dagNormedAfter, dagNormedAfter]; simp only [hEq, ↓reduceIte]; exact ih _
-        · have hF : (inD == outD) = false := Bool.eq_false_iff.mpr hEq
-          rw [dagNormedAfter, dagNormedAfter]; simp only [hF, Bool.false_eq_true, ↓reduceIte]; exact ih _
-    | transpose inId outId inD outD perm =>
-      by_cases hEq : (perm == #[0, 1, 2, 3]) = true
-      · rw [dagNormedAfter, dagNormedAfter]; simp only [hEq, ↓reduceIte]; exact ih _
-      · have hF : (perm == #[0, 1, 2, 3]) = false := Bool.eq_false_iff.mpr hEq
-        rw [dagNormedAfter, dagNormedAfter]; simp only [hF, Bool.false_eq_true, ↓reduceIte]; exact ih _
-    | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-    | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
-    | cSlice _ _ _ _ _ | cConcat _ _ _ _ | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _
-    | matmulTr _ _ _ _ _ | neMatmul _ _ _ _ _ _ _ _ _ _ | matmulJoin _ _ _ _ _ _
-    | constAnchor _ _ _ | slice4D _ _ _ _ _ _ _ _ _ | hwConcat _ _ _ _ _ =>
-      exact ih _
+    dagNormedAfter normed (l1 ++ l2) = dagNormedAfter (dagNormedAfter normed l1) l2 :=
+  List.foldl_append
 
 private theorem lookupShape_dagInputShapeEnv_mem (inps : List DagAneInput)
     {v : ValueId} {d : TensorDims} (h : lookupShape (dagInputShapeEnv inps) v = some d) :
