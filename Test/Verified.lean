@@ -12,8 +12,7 @@ public import Test.Verified.Logical2D3D
 public import Test.Verified.QuantWeights
 public import Test.Verified.QuantLut
 import Vane.Backend.LayoutSelect
-import Vane.Backend.ValidateStripDag
-import Vane.Backend.ValidateWStripDag
+import Vane.Frontend.Lower
 
 open Vane.Binary
 open Vane.Float16
@@ -33,8 +32,6 @@ open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
@@ -1108,7 +1105,7 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
     }
     expectErrorContains "uncond-compileGraph" "outside the formally verified fp16 DAG subset"
       (compileGraph gSpecMeanBigC)
-    -- 4) compileOnnx with default LowerOptions (no strict flag)
+    -- 4) compileOnnxBytes rejects unsupported ONNX ops unconditionally
     let onnxPoolW10 := pbWrapModel 17
       (pbGraph "pool_w10_uncond"
         #[pbVI "x" #[1, 4, 12, 12]]
@@ -1116,9 +1113,8 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
         #[]
         #[pbNode "MaxPool" "pool10" #["x"] #["y"]
             #[pbAttrInts "kernel_shape" #[10, 10], pbAttrInts "strides" #[2, 2]]])
-    let mPoolW10 ← parseVerifiedOnnx onnxPoolW10
-    expectErrorContains "uncond-compileOnnx" "outside the formally verified fp16 DAG subset"
-      (compileOnnx mPoolW10 { target := .h16 })
+    expectErrorContains "uncond-compileOnnx" "FLOAT16"
+      (compileOnnxBytes onnxPoolW10 { target := .h16 })
   ))
 
   tasks := tasks ++ lutStrictTasks parallel

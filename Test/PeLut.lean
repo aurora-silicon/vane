@@ -17,9 +17,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]

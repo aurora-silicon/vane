@@ -166,7 +166,7 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
         expectNatField s!"{tgt.name}/single" root "version" 2
         expectStrField s!"{tgt.name}/single" root "kind" "dag"
         expectStrField s!"{tgt.name}/single" root "verification" "semantic"
-        expectBoolField s!"{tgt.name}/single" root "requires_non_nan_inputs" false
+        expectBoolField s!"{tgt.name}/single" root "requires_non_nan_inputs" true
         expectBoolField s!"{tgt.name}/single" root "requires_ne_norm_inputs" false
         let stages ← match root.getObjValAs? (Array Json) "stages" with
           | .ok a => pure a
@@ -249,7 +249,7 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
     expectNatField "spatial" root "version" 2
     expectStrField "spatial" root "kind" "spatial_tile"
     expectStrField "spatial" root "verification" "semantic"
-    expectBoolField "spatial" root "requires_non_nan_inputs" false
+    expectBoolField "spatial" root "requires_non_nan_inputs" true
     expectBoolField "spatial" root "requires_ne_norm_inputs" false
     expectStrField "spatial" root "border_mode" "zero"
     let tiles ← match root.getObjValAs? (Array Json) "tiles" with
