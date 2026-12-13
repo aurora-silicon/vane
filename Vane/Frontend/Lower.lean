@@ -2,6 +2,7 @@ module
 
 public import Vane.Spec.OnnxGraphSem
 public import Vane.UnifiedChain
+import Vane.IR.Passes.CoreFuse
 import Vane.IR.Passes.ViewSimplify
 import Vane.Backend.LayoutSelect
 
@@ -10,14 +11,15 @@ public section
 /-!
 # Verified ONNX Frontend Lowering (`Vane.Frontend.Lower`)
 
-Minimal, clean verified ONNX → CoreIR → `dce` → `viewSimplify` → `lowerCoreToAne` →
-`VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), supporting static FP16
-initializers, `Relu`, `Sub`, and `Conv`.
+Minimal, clean verified ONNX → CoreIR → `fuseConvActCore` → `dce` → `viewSimplify` →
+`lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), supporting
+static FP16 initializers, `Relu`, `Sub`, and `Conv`.
 
-No unproved IR pass runs inside `compileOnnxBytes`: only `dce` and `viewSimplify`
-(both already composed into `e2e_core_to_chain_concurrent_sound` and
-`e2e_core_to_tiledWithViews_concurrent_sound`). Soundness of `compileOnnxBytes` against
-`Vane.Spec.evalOnnxBytes` is proved end-to-end in `Vane/Proofs/E2E.lean`.
+No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActCore` is proved bit-exact
+(`0 ULP`) in `Vane/Proofs/Fusion.lean`, and `dce`/`viewSimplify` are already composed into
+`e2e_core_to_chain_concurrent_sound` and `e2e_core_to_tiledWithViews_concurrent_sound`.
+Soundness of `compileOnnxBytes` against `Vane.Spec.evalOnnxBytes` is proved end-to-end in
+`Vane/Proofs/E2E.lean`.
 -/
 
 namespace Vane.Frontend.Lower
@@ -231,14 +233,15 @@ def compileOnnxViewFuel : Nat := 4
     `VerifiedUnifiedChain` certificate.
 
     Pipeline (zero unproved passes):
-    `parseOnnx` → `lowerOnnxToCore` → `dce` → `viewSimplify` → `lowerCoreToAne` →
+    `parseOnnx` → `lowerOnnxToCore` → `fuseConvActCore` → `dce` → `viewSimplify` → `lowerCoreToAne` →
     (`sealUnifiedSingle` | `sealUnifiedPartitioned` | `sealUnifiedSpatialTiled`). -/
 def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
     Except String VerifiedUnifiedChain := do
   checkSpatialTilePartitionConflict opts.spatialTileMode (opts.partitionMode != .off)
   let model ← parseOnnx rawOnnx
   let g0 ← lowerOnnxToCore model opts.target
-  let g2 := viewSimplify (dce g0) compileOnnxViewFuel
+  let g1 := (fuseConvActCore g0).1
+  let g2 := viewSimplify (dce g1) compileOnnxViewFuel
   let aneProg ← lowerCoreToAne g2 {
     placement := opts.placement
     allowViewOps := true

@@ -5018,7 +5018,7 @@ private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
     simp only [hx, hb] at hopJ ⊢; obtain ⟨wId, hwId, hEnvW⟩ := lookupAll_get1 hluJ
     exact hDisp xF w (some bF) ⟨wId, by rw [← Array.getElem?_toList]; exact hwId, hEnvW⟩ hopJ
 
-private theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
+theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
     (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
     ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
       evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →

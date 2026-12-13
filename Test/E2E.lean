@@ -460,8 +460,13 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
       throw "dncnn20: expected requires_non_nan_inputs=true on h16 & h17"
     let some vh16 := chain16.stageHwx[0]? | throw "dncnn20/h16: missing stageHwx[0]"
     let some vh17 := chain17.stageHwx[0]? | throw "dncnn20/h17: missing stageHwx[0]"
-    let _ ← verifyHwxTasksSummary vh16.hwx vh16.info (requireKnownTask := true)
-    let _ ← verifyHwxTasksSummary vh17.hwx vh17.info (requireKnownTask := true)
+    let s16 ← verifyHwxTasksSummary vh16.hwx vh16.info (requireKnownTask := true)
+    let s17 ← verifyHwxTasksSummary vh17.hwx vh17.info (requireKnownTask := true)
+    -- Conv+ReLU fusion collapses 20 Conv + 19 Relu + 1 Sub (40 tasks) into 20 Conv + 0 NeAct + 1 PE (21 tasks).
+    if s16.total != 21 || s16.neConv != 20 || s16.neAct != 0 || s16.peOp != 1 then
+      throw s!"dncnn20/h16: expected 21 fused tasks (20 neConv, 0 neAct, 1 peOp), got {repr s16}"
+    if s17.total != 21 || s17.neConv != 20 || s17.neAct != 0 || s17.peOp != 1 then
+      throw s!"dncnn20/h17: expected 21 fused tasks (20 neConv, 0 neAct, 1 peOp), got {repr s17}"
     let got16 ← runProgram vh16.hwx vh16.info #[sX]
     let got17 ← runProgram vh17.hwx vh17.info #[sX]
     if got16.size != 1 || got17.size != 1 then

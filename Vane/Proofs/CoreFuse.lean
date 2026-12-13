@@ -1,6 +1,7 @@
 module
 
 public import Vane.Spec.FrozenCoreFuse
+public import Vane.IR.Passes.DCE
 import all Vane.IR.Passes.CoreFuse
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ProofHelpers
@@ -272,7 +273,9 @@ theorem ruleFuseSilu_preservesSem {α : Type} (sem : OpSemantics CoreOp α)
 -- 4. `ruleFuseConvAct` & `fuseConvActCore` Soundness + WF Preservation
 -- ============================================================================
 
-private theorem ruleFuseConvAct_apply_some {g g' : SSAGraph CoreOp} {P : Prop}
+theorem neActToConvAct_relu : neActToConvAct .relu = some .relu := by rfl
+
+theorem ruleFuseConvAct_apply_some {g g' : SSAGraph CoreOp} {P : Prop}
     (happ : ruleFuseConvAct.apply g = some g')
     (k : ∀ (idx : Nat) (hidx : idx < g.nodes.size) (j : Nat) (_ : j < idx) (hjSz : j < g.nodes.size)
       (neAct : NeActSpec) (convAct : ConvActivation) (inId actOutId : ValueId) (actOutTy : TensorType)
@@ -358,7 +361,7 @@ private theorem dce_applyRewrites_single_sem {α : Type} (sem : OpSemantics Core
   have hrew := evalGraph_applyRewrites sem (g.nodes.size + 1) [r] (fun _ h => List.mem_singleton.mp h ▸ ⟨hw, hs⟩)
   fun env outs hout => evalGraph_dce sem _ (hrew.1 g hwf) env outs (hrew.2 g hwf env outs hout)
 
-private theorem fuseConvActCore_fst (g : SSAGraph CoreOp) :
+theorem fuseConvActCore_fst (g : SSAGraph CoreOp) :
     (fuseConvActCore g).1 = dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g) := by
   unfold fuseConvActCore; dsimp only; rw [applyRewritesCounted_fst]
 

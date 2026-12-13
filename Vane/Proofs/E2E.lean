@@ -2,6 +2,8 @@ module
 
 public import Vane.Spec.FrozenE2E
 import Vane.Proofs.CoreIR
+import Vane.Proofs.CoreFuse
+import Vane.Proofs.Fusion
 import Vane.Proofs.BackendDag.Core
 import Vane.Proofs.UnifiedChain
 import all Vane.Proofs.VerifyChain
@@ -699,16 +701,17 @@ private def SupportedCoreNode (isConstVid : ValueId → Prop) (nd : IRNode CoreO
     ∀ x z, nd.inputs = #[x, z] → ¬ isConstVid x ∧ ¬ isConstVid z) ∨
   (∃ bytes, nd.op = CoreOp.const (.fp16 bytes) ∧
     ∀ outId outTy, nd.outputs = #[(outId, outTy)] → isConstVid outId) ∨
-  (∃ kh kw sh sw pads groups hasBias,
-    nd.op = CoreOp.conv kh kw sh sw pads groups hasBias .none)
+  (∃ kh kw sh sw pads groups hasBias act,
+    (act = .none ∨ act = .relu) ∧
+    nd.op = CoreOp.conv kh kw sh sw pads groups hasBias act)
 
 private def SupportedCoreNodes (isConstVid : ValueId → Prop) (nodes : List (IRNode CoreOp)) : Prop :=
   ∀ nd ∈ nodes, SupportedCoreNode isConstVid nd
 
 private def SupportedDagNode (gNodes : List (IRNode CoreOp)) (dNd : DagAneNode) : Prop :=
   (∃ inId outId d, dNd = DagAneNode.unary inId outId d (.neAct .relu)) ∨
-  (∃ inId outId inD outD kh kw sy sx pt pl isDw w b? hx vy ep,
-    dNd = DagAneNode.neConv inId outId inD outD kh kw sy sx pt pl isDw w b? .none hx vy ep) ∨
+  (∃ inId outId inD outD kh kw sy sx pt pl isDw w b? act hx vy ep,
+    dNd = DagAneNode.neConv inId outId inD outD kh kw sy sx pt pl isDw w b? act hx vy ep) ∨
   (∃ xId zId outId xD zD outD,
     dNd = DagAneNode.binary xId zId outId xD zD outD .sub false ∧
     ∃ nd ∈ gNodes, nd.op = .elemBinary .sub ∧ nd.inputs = #[xId, zId] ∧
@@ -833,7 +836,7 @@ private theorem lowerOnnxNode_supported {isConstVid : ValueId → Prop}
             obtain ⟨attrs, _, h8⟩ := except_bind_ok hTail
             obtain ⟨rc, _, h9⟩ := except_bind_ok h8
             cases h9
-            exact ⟨Or.inr (Or.inr (Or.inr ⟨rc.kh, rc.kw, rc.sy, rc.sx, rc.pads, rc.groups, bInfo?.isSome, rfl⟩)),
+            exact ⟨Or.inr (Or.inr (Or.inr ⟨rc.kh, rc.kw, rc.sy, rc.sx, rc.pads, rc.groups, bInfo?.isSome, .none, Or.inl rfl, rfl⟩)),
               hExtInv _ _, rfl⟩
           cases hBN : (if (nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty) = true then some nd.inputs[2]! else none) with
           | none =>
@@ -923,19 +926,19 @@ private theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
     rcases hr with rfl | rfl | rfl | rfl | rfl
     · unfold ruleTransposeId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
-        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
+        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
     · unfold ruleTransposeCompose; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
-        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
+        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
     · unfold ruleReshapeId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
-        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
+        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
     · unfold ruleReshapeCompose; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
-        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
+        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
     · unfold ruleSliceId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
-        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
+        rcases hSup nd hmem with hEq | ⟨hEq, _⟩ | ⟨_, hEq, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hEq⟩ <;> rw [hEq] <;> rfl
   have hStepNone : applyFirstRule viewSimplifyRules g = none :=
     applyFirstRule_none_of_all viewSimplifyRules g hNoRule
   have hApp : ∀ k, applyRewrites k viewSimplifyRules g = g := fun k => by
@@ -945,6 +948,88 @@ private theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
   unfold viewSimplify
   dsimp only
   rw [hApp]
+
+private theorem ruleFuseConvAct_preserves_sup_sub {isConstVid : ValueId → Prop}
+    {g0Nodes : List (IRNode CoreOp)} {g g' : SSAGraph CoreOp}
+    (hSup : SupportedCoreNodes isConstVid g.nodes.toList)
+    (hSub : ∀ nd ∈ g.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g0Nodes)
+    (happ : ruleFuseConvAct.apply g = some g') :
+    SupportedCoreNodes isConstVid g'.nodes.toList ∧
+    (∀ nd ∈ g'.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g0Nodes) ∧
+    g'.inputs = g.inputs ∧ g'.outputs = g.outputs := by
+  exact ruleFuseConvAct_apply_some happ fun idx hidx j _ hjSz neAct convAct _ _ _
+      kh kw sh sw pads groups hasBias _ hIOp _ _ hna _ _ _ hg' => by
+    subst hg'
+    have hActRelu : convAct = .relu := by
+      have hMemI : g.nodes[idx] ∈ g.nodes.toList := Array.mem_toList_iff.mpr (Array.getElem_mem hidx)
+      rcases hSup _ hMemI with hRelu | ⟨hS, _⟩ | ⟨_, hC, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hCv⟩
+      · rw [hRelu] at hIOp; cases hIOp
+        exact (Option.some.inj (hna.symm.trans neActToConvAct_relu))
+      · rw [hS] at hIOp; cases hIOp
+      · rw [hC] at hIOp; cases hIOp
+      · rw [hCv] at hIOp; cases hIOp
+    have hMemNode : ∀ nd ∈ (rewriteNodeInPlace g idx
+        (.conv kh kw sh sw pads groups hasBias convAct) (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name)).nodes.toList,
+        nd ∈ g.nodes.toList ∨ nd.op = .conv kh kw sh sw pads groups hasBias convAct := by
+      intro nd hMem
+      obtain ⟨k, hk, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hMem)
+      have hkG : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
+      have hGet : (rewriteNodeInPlace g idx (.conv kh kw sh sw pads groups hasBias convAct)
+          (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name)).nodes[k]'hk =
+          if idx = k then
+            { g.nodes[k]'hkG with
+              name := (some (g.nodes[j]'hjSz).name).getD (g.nodes[k]'hkG).name
+              op := .conv kh kw sh sw pads groups hasBias convAct
+              inputs := (g.nodes[j]'hjSz).inputs }
+          else g.nodes[k]'hkG := by
+        simp [rewriteNodeInPlace, Array.getElem_modify]
+      by_cases hEq : idx = k
+      · right; rw [hGet, ite_eq_left hEq]
+      · left; rw [hGet, ite_eq_right hEq]; exact Array.mem_toList_iff.mpr (Array.getElem_mem hkG)
+    refine ⟨fun nd hMem => ?_, fun nd hMem hOpSub => ?_, rfl, rfl⟩
+    · rcases hMemNode nd hMem with hOld | hNew
+      · exact hSup nd hOld
+      · exact Or.inr (Or.inr (Or.inr ⟨kh, kw, sh, sw, pads, groups, hasBias, convAct, Or.inr hActRelu, hNew⟩))
+    · rcases hMemNode nd hMem with hOld | hNew
+      · exact hSub nd hOld hOpSub
+      · rw [hNew] at hOpSub; cases hOpSub
+
+private theorem applyRewrites_fuseConvAct_preserves_sup_sub {isConstVid : ValueId → Prop}
+    {g0Nodes : List (IRNode CoreOp)} (fuel : Nat) (g : SSAGraph CoreOp)
+    (hSup : SupportedCoreNodes isConstVid g.nodes.toList)
+    (hSub : ∀ nd ∈ g.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g0Nodes) :
+    let g' := applyRewrites fuel [ruleFuseConvAct] g
+    SupportedCoreNodes isConstVid g'.nodes.toList ∧
+    (∀ nd ∈ g'.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g0Nodes) ∧
+    g'.inputs = g.inputs ∧ g'.outputs = g.outputs := by
+  induction fuel generalizing g with
+  | zero => exact ⟨hSup, hSub, rfl, rfl⟩
+  | succ k ih =>
+    unfold applyRewrites applyFirstRule
+    cases hApp : ruleFuseConvAct.apply g with
+    | none => exact ⟨hSup, hSub, rfl, rfl⟩
+    | some g1 =>
+      obtain ⟨hSup1, hSub1, hIn1, hOut1⟩ := ruleFuseConvAct_preserves_sup_sub hSup hSub hApp
+      obtain ⟨hSup2, hSub2, hIn2, hOut2⟩ := ih g1 hSup1 hSub1
+      exact ⟨hSup2, hSub2, hIn2.trans hIn1, hOut2.trans hOut1⟩
+
+private theorem fuseConvActCore_preserves_sup_sub {isConstVid : ValueId → Prop}
+    (g : SSAGraph CoreOp)
+    (hSup : SupportedCoreNodes isConstVid g.nodes.toList) :
+    let g1 := (fuseConvActCore g).1
+    SupportedCoreNodes isConstVid g1.nodes.toList ∧
+    (∀ nd ∈ g1.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g.nodes.toList) ∧
+    g1.inputs = g.inputs ∧ g1.outputs = g.outputs := by
+  dsimp only
+  rw [fuseConvActCore_fst g]
+  obtain ⟨hSupR, hSubR, hInR, hOutR⟩ :=
+    applyRewrites_fuseConvAct_preserves_sup_sub (g0Nodes := g.nodes.toList)
+      (g.nodes.size + 1) g hSup (fun _ h _ => h)
+  have hDceSub : ∀ nd ∈ (dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g)).nodes.toList,
+      nd ∈ (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g).nodes.toList := fun nd hMem =>
+    dceNodes_sublist _ _ nd (by simpa [dce] using hMem)
+  exact ⟨fun nd hMem => hSupR nd (hDceSub nd hMem),
+    fun nd hMem hOp => hSubR nd (hDceSub nd hMem) hOp, hInR, hOutR⟩
 
 private def CEnvConstInv (isConstVid : ValueId → Prop) (cEnv : CoreConstEnv) : Prop :=
   ∀ v p, lookupCoreConst cEnv v = some p → isConstVid v
@@ -975,8 +1060,8 @@ private theorem extractCoreDagNode_of_supported {isConstVid : ValueId → Prop}
        dNd.outId = outId ∧
        env' = (outId, outLog, outD) :: env ∧
        ((∃ inId, dNd = DagAneNode.unary inId outId outD (.neAct .relu)) ∨
-        (∃ inId inD kh kw sy sx pt pl isDw w b? hx vy ep,
-          dNd = DagAneNode.neConv inId outId inD outD kh kw sy sx pt pl isDw w b? .none hx vy ep) ∨
+        (∃ inId inD kh kw sy sx pt pl isDw w b? act hx vy ep,
+          dNd = DagAneNode.neConv inId outId inD outD kh kw sy sx pt pl isDw w b? act hx vy ep) ∨
         (∃ xId zId xD zD,
           dNd = DagAneNode.binary xId zId outId xD zD outD .sub false ∧
           nd.op = .elemBinary .sub ∧
@@ -999,7 +1084,7 @@ private theorem extractCoreDagNode_of_supported {isConstVid : ValueId → Prop}
       | true => rw [hDup] at h; cases h
       | false =>
         rw [hDup] at h
-        rcases hSup with hRelu | ⟨hSub, hSubNotC⟩ | ⟨bytes, hConst, hConstOut⟩ | ⟨kh, kw, sh, sw, pads, groups, hasBias, hConv⟩
+        rcases hSup with hRelu | ⟨hSub, hSubNotC⟩ | ⟨bytes, hConst, hConstOut⟩ | ⟨kh, kw, sh, sw, pads, groups, hasBias, act, hAct, hConv⟩
         · rw [hRelu] at h; dsimp only at h
           cases hDt : (outTy.dtype != DType.fp16) with
           | true => rw [hDt] at h; cases h
@@ -1112,44 +1197,45 @@ private theorem extractCoreDagNode_of_supported {isConstVid : ValueId → Prop}
                   | none => simp [hLuW, hQNil, lookupCoreQuant] at h
                   | some pW =>
                     rcases pW with ⟨wShape, wWords⟩
-                    simp only [hLuW, extractConvAct?] at h
-                    cases hPair : convShapePairOk inLog outTy.shape.toList kh kw sh sw pads groups with
-                    | false => simp [hPair] at h
-                    | true =>
-                      simp only [hPair, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                      cases hGeom : checkCoreConvGeom? inD outD kh kw sh sw pads groups with
-                      | none => simp [hGeom] at h
-                      | some g =>
-                        rcases g with ⟨pt, pl, isDw⟩
-                        simp only [hGeom] at h
-                        cases hWSh : (wShape != [outD.c, if isDw then 1 else inD.c, kh, kw]) with
-                        | true => simp [hWSh] at h
-                        | false =>
-                          simp only [hWSh, Bool.false_eq_true, ↓reduceIte] at h
-                          cases bId? with
-                          | none =>
-                            simp only [effectiveConvBias?, ConvActDesc.inputShift?, Option.isSome_some, ↓reduceIte] at h
-                            cases h
-                            exact ⟨rfl, hCEnv, hQNil, Or.inr ⟨
-                              DagAneNode.neConv (resolveAlias [] xId) outId inD outD kh kw sh sw pt pl isDw wWords none .none,
-                              outId, outTy.shape.toList, outD, rfl, rfl, rfl,
-                              Or.inr (Or.inl ⟨resolveAlias [] xId, inD, kh, kw, sh, sw, pt, pl, isDw, wWords, none, 1, 1, false, rfl⟩)⟩⟩
-                          | some bId =>
-                            cases hLuB : lookupCoreConst cEnv bId with
-                            | none => simp [hLuB] at h
-                            | some pB =>
-                              rcases pB with ⟨bShape, bWords⟩
-                              simp only [hLuB] at h
-                              cases hBSh : (bShape != [outD.c]) with
-                              | true => simp [hBSh] at h
-                              | false =>
-                                simp only [hBSh, Bool.false_eq_true, ↓reduceIte,
-                                  effectiveConvBias?, ConvActDesc.inputShift?, Option.isSome_some] at h
-                                cases h
-                                exact ⟨rfl, hCEnv, hQNil, Or.inr ⟨
-                                  DagAneNode.neConv (resolveAlias [] xId) outId inD outD kh kw sh sw pt pl isDw wWords (some bWords) .none,
-                                  outId, outTy.shape.toList, outD, rfl, rfl, rfl,
-                                  Or.inr (Or.inl ⟨resolveAlias [] xId, inD, kh, kw, sh, sw, pt, pl, isDw, wWords, some bWords, 1, 1, false, rfl⟩)⟩⟩
+                    rcases hAct with rfl | rfl <;> (
+                      simp only [hLuW, extractConvAct?] at h
+                      cases hPair : convShapePairOk inLog outTy.shape.toList kh kw sh sw pads groups with
+                      | false => simp [hPair] at h
+                      | true =>
+                        simp only [hPair, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                        cases hGeom : checkCoreConvGeom? inD outD kh kw sh sw pads groups with
+                        | none => simp [hGeom] at h
+                        | some g =>
+                          rcases g with ⟨pt, pl, isDw⟩
+                          simp only [hGeom] at h
+                          cases hWSh : (wShape != [outD.c, if isDw then 1 else inD.c, kh, kw]) with
+                          | true => simp [hWSh] at h
+                          | false =>
+                            simp only [hWSh, Bool.false_eq_true, ↓reduceIte] at h
+                            cases bId? with
+                            | none =>
+                              simp only [effectiveConvBias?, ConvActDesc.inputShift?, Option.isSome_some, ↓reduceIte] at h
+                              cases h
+                              exact ⟨rfl, hCEnv, hQNil, Or.inr ⟨
+                                DagAneNode.neConv (resolveAlias [] xId) outId inD outD kh kw sh sw pt pl isDw wWords none _,
+                                outId, outTy.shape.toList, outD, rfl, rfl, rfl,
+                                Or.inr (Or.inl ⟨resolveAlias [] xId, inD, kh, kw, sh, sw, pt, pl, isDw, wWords, none, _, 1, 1, false, rfl⟩)⟩⟩
+                            | some bId =>
+                              cases hLuB : lookupCoreConst cEnv bId with
+                              | none => simp [hLuB] at h
+                              | some pB =>
+                                rcases pB with ⟨bShape, bWords⟩
+                                simp only [hLuB] at h
+                                cases hBSh : (bShape != [outD.c]) with
+                                | true => simp [hBSh] at h
+                                | false =>
+                                  simp only [hBSh, Bool.false_eq_true, ↓reduceIte,
+                                    effectiveConvBias?, ConvActDesc.inputShift?, Option.isSome_some] at h
+                                  cases h
+                                  exact ⟨rfl, hCEnv, hQNil, Or.inr ⟨
+                                    DagAneNode.neConv (resolveAlias [] xId) outId inD outD kh kw sh sw pt pl isDw wWords (some bWords) _,
+                                    outId, outTy.shape.toList, outD, rfl, rfl, rfl,
+                                    Or.inr (Or.inl ⟨resolveAlias [] xId, inD, kh, kw, sh, sw, pt, pl, isDw, wWords, some bWords, _, 1, 1, false, rfl⟩)⟩⟩)
 
 private theorem extractCoreDagNodes_supported {isConstVid : ValueId → Prop}
     {allowLogical : Bool} {env envF : CoreShapeEnv} {cEnv cEnvF : CoreConstEnv}
@@ -1204,10 +1290,10 @@ private theorem extractCoreDagNodes_supported {isConstVid : ValueId → Prop}
         · refine ⟨hARest, fun x hx => ?_, fun v hNone hSome => ?_⟩
           · rcases List.mem_append.mp hx with hL | hR
             · simp only [List.mem_singleton] at hL; subst hL
-              rcases hDKind with ⟨inId, rfl⟩ | ⟨inId, inD, kh, kw, sy, sx, pt, pl, isDw, w, b?, hx', vy', ep', rfl⟩ |
+              rcases hDKind with ⟨inId, rfl⟩ | ⟨inId, inD, kh, kw, sy, sx, pt, pl, isDw, w, b?, act, hx', vy', ep', rfl⟩ |
                   ⟨xId, zId, xD, zD, rfl, hOpSub, hIns, outTy, hOuts⟩
               · exact Or.inl ⟨inId, outId, outD, rfl⟩
-              · exact Or.inr (Or.inl ⟨inId, outId, inD, outD, kh, kw, sy, sx, pt, pl, isDw, w, b?, hx', vy', ep', rfl⟩)
+              · exact Or.inr (Or.inl ⟨inId, outId, inD, outD, kh, kw, sy, sx, pt, pl, isDw, w, b?, act, hx', vy', ep', rfl⟩)
               · exact Or.inr (Or.inr ⟨xId, zId, outId, xD, zD, outD, rfl, nd, List.mem_cons_self, hOpSub, hIns, outTy, hOuts⟩)
             · rcases hSupRest x hR with hU | hC | ⟨xId, zId, oId, xD, zD, oD, hEq, nd', hMem', hOp', hIns', hOuts'⟩
               · exact Or.inl hU
@@ -1238,7 +1324,7 @@ private theorem resolveCoreOutputs_supported_emptyAlias
     unfold isOversizedTransposeProducer
     rw [List.any_eq_false]
     intro nd hMem
-    rcases hSup nd hMem with ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, rfl, _⟩ <;> simp
+    rcases hSup nd hMem with ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, rfl, _⟩ <;> simp
   have hAliasNil : ∀ v, resolveAlias [] v = v := fun _ => rfl
   induction outVids generalizing nextId copyNodes outs with
   | nil =>
@@ -1452,7 +1538,7 @@ private theorem closeIdentitySlices_supported
   | nil => rfl
   | cons cNd rest ih =>
     rcases hSup cNd List.mem_cons_self with
-      ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, rfl, _⟩ <;>
+      ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, rfl, _⟩ <;>
     exact ih rel (fun x hx => hSup x (List.mem_cons_of_mem _ hx))
 
 private theorem matchInputs_mem_right
@@ -1542,7 +1628,7 @@ private theorem validateDagNodes_preserves_subP
           obtain ⟨hMemC, hPred⟩ := List.mem_filter.mp hMemFilt
           rcases hCSup cNd hMemC with
             ⟨cIn, cOut', cD, rfl⟩ |
-            ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
+            ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
             ⟨_, _, _, _, _, _, rfl, _⟩
           · unfold matchesCoreUnary at hPred
             simp only [Bool.and_eq_true] at hPred
@@ -1570,7 +1656,7 @@ private theorem validateDagNodes_preserves_subP
             obtain ⟨hMemC, hPred⟩ := List.mem_filter.mp hMemFilt
             rcases hCSup cNd hMemC with
               ⟨_, _, _, rfl⟩ |
-              ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
+              ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
               ⟨cX, cZ, cOut', cXD, cZD, cOutD, rfl, nd, hNdMem, hNdOp, hNdIn, outTy, hNdOut⟩
             · simp [matchesCoreBinary] at hPred
             · simp [matchesCoreBinary] at hPred
@@ -1591,7 +1677,7 @@ private theorem validateDagNodes_preserves_subP
         rw [hFilterEmpty _ (fun cNd hc => by
           rcases hCSup cNd hc with
             ⟨_, _, _, rfl⟩ |
-            ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
+            ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
             ⟨_, _, _, _, _, _, rfl, _⟩ <;> rfl)] at hFind
         cases hFind
     apply ih (fun x hx => hANotNe x (List.mem_cons_of_mem _ hx)) _ _ hRest
@@ -1638,7 +1724,7 @@ private theorem validateCoreToAne_noNeNorm_outputs
     {g2 : SSAGraph CoreOp} {opts : LayoutSelectOptions} {aneProg : AneProgram}
     {g0Nodes : List (IRNode CoreOp)} {P : ValueId → Prop}
     (hSup : SupportedCoreNodes isConstVid g2.nodes.toList)
-    (hSublist : ∀ nd ∈ g2.nodes.toList, nd ∈ g0Nodes)
+    (hSubSublist : ∀ nd ∈ g2.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g0Nodes)
     (hLower : lowerCoreToAne g2 opts = .ok aneProg)
     (hNoNe : aneProgHasNeNormOp aneProg = false)
     (hInP : ∀ inp ∈ g2.inputs.toList, P inp.1)
@@ -1697,7 +1783,7 @@ private theorem validateCoreToAne_noNeNorm_outputs
                         rcases hCSup2 cNd hc with hU | hC | ⟨xId, zId, oId, xD, zD, oD, hEq, nd, hMem, hOp, hIns, hOuts⟩
                         · exact Or.inl hU
                         · exact Or.inr (Or.inl hC)
-                        · exact Or.inr (Or.inr ⟨xId, zId, oId, xD, zD, oD, hEq, nd, hSublist nd hMem, hOp, hIns, hOuts⟩)
+                        · exact Or.inr (Or.inr ⟨xId, zId, oId, xD, zD, oD, hEq, nd, hSubSublist nd hMem hOp, hOp, hIns, hOuts⟩)
                       cases hOuts : resolveCoreOutputs
                           (dagInputLogicalShapeEnv (in0 :: restInps) (sh0 :: restShs)) envF []
                           cNodes nsF g2.outputs.toList with
@@ -1786,7 +1872,7 @@ private theorem dagNormFreeAux_supported {gNodes : List (IRNode CoreOp)}
         dagNormFreeAux (nd.outId :: normed) outIds rest := by
       rcases hSup nd List.mem_cons_self with
         ⟨_, _, _, rfl⟩ |
-        ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
+        ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ |
         ⟨_, _, _, _, _, _, rfl, _⟩ <;> rfl
     rw [hStep]
     apply ih (nd.outId :: normed) (fun x hx => hSup x (List.mem_cons_of_mem _ hx))
@@ -3797,16 +3883,31 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     simpa [g0Def] using lowerOnnxNodes_supported hInitAccSup hMapInit
       (fun v hv hC => by rw [hResInitNext] at hv; exact Nat.not_lt.mpr hv hC.2)
       hNodesLower
-  have hDceSublist : ∀ nd ∈ (dce g0Def).nodes.toList, nd ∈ g0Def.nodes.toList := fun nd hMem =>
-    dceNodes_sublist g0Def.nodes.toList g0Def.outputs.toList nd (by simpa [dce] using hMem)
-  have hDceSup : SupportedCoreNodes isConstVid (dce g0Def).nodes.toList := fun nd hMem =>
-    hG0Sup nd (hDceSublist nd hMem)
-  let g2 : SSAGraph CoreOp := viewSimplify (dce g0Def) compileOnnxViewFuel
-  have hG2EqDce : g2 = dce (dce g0Def) := viewSimplify_eq_dce_of_supported (dce g0Def) compileOnnxViewFuel hDceSup
-  have hG2Sublist : ∀ nd ∈ g2.nodes.toList, nd ∈ g0Def.nodes.toList := by
+  have hBit0 : GraphBitExactConvActs g0Def := by
+    intro idx hidx neAct _ _ _ _ _ _ _ _ _ hOp _ _ _ _
+    have hMem : g0Def.nodes[idx] ∈ g0Def.nodes.toList := Array.mem_toList_iff.mpr (Array.getElem_mem hidx)
+    rcases hG0Sup _ hMem with hRelu | ⟨hSub, _⟩ | ⟨_, hC, _⟩ | ⟨_, _, _, _, _, _, _, _, _, hConv⟩
+    · rw [hRelu] at hOp; cases hOp; rfl
+    · rw [hSub] at hOp; cases hOp
+    · rw [hC] at hOp; cases hOp
+    · rw [hConv] at hOp; cases hOp
+  let g1 : SSAGraph CoreOp := (fuseConvActCore g0Def).1
+  have hwf1 : WellFormed g1 := wellFormed_fuseConvActCore g0Def hwf0
+  obtain ⟨hG1Sup, hG1Sub, hG1In, hG1Out⟩ := fuseConvActCore_preserves_sup_sub g0Def hG0Sup
+  have hDceSublist : ∀ nd ∈ (dce g1).nodes.toList, nd ∈ g1.nodes.toList := fun nd hMem =>
+    dceNodes_sublist g1.nodes.toList g1.outputs.toList nd (by simpa [dce] using hMem)
+  have hDceSup : SupportedCoreNodes isConstVid (dce g1).nodes.toList := fun nd hMem =>
+    hG1Sup nd (hDceSublist nd hMem)
+  let g2 : SSAGraph CoreOp := viewSimplify (dce g1) compileOnnxViewFuel
+  have hG2EqDce : g2 = dce (dce g1) := viewSimplify_eq_dce_of_supported (dce g1) compileOnnxViewFuel hDceSup
+  have hG2Sublist1 : ∀ nd ∈ g2.nodes.toList, nd ∈ g1.nodes.toList := by
     rw [hG2EqDce]
-    exact fun nd hMem => hDceSublist nd (dceNodes_sublist (dce g0Def).nodes.toList (dce g0Def).outputs.toList nd (by simpa [dce] using hMem))
-  have hG2Sup : SupportedCoreNodes isConstVid g2.nodes.toList := fun nd hMem => hG0Sup nd (hG2Sublist nd hMem)
+    exact fun nd hMem => hDceSublist nd (dceNodes_sublist (dce g1).nodes.toList (dce g1).outputs.toList nd (by simpa [dce] using hMem))
+  have hG2SubSublist : ∀ nd ∈ g2.nodes.toList, nd.op = .elemBinary .sub → nd ∈ g0Def.nodes.toList :=
+    fun nd hMem hOp => hG1Sub nd (hG2Sublist1 nd hMem) hOp
+  have hG2Sup : SupportedCoreNodes isConstVid g2.nodes.toList := fun nd hMem => hG1Sup nd (hG2Sublist1 nd hMem)
+  have hG2In : g2.inputs = g0Def.inputs := by rw [hG2EqDce]; exact hG1In
+  have hG2Out : g2.outputs = g0Def.outputs := by rw [hG2EqDce]; exact hG1Out
   have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 _ aneProg hLowerAne
   obtain ⟨hDag, _, _, _, _⟩ := lowerCoreToAne_multi_sound g2 _ aneProg hCore hLowerAne
   have hCoreNoNeNorm : (multiCoreDagDesc g2 hCore).needsInputNeNorm = false :=
@@ -3958,11 +4059,9 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       obtain ⟨tv, hO, hC, _⟩ := hNNAll nm v sh isC hLu
       exact ⟨tv, hO, hC⟩
     · have hNoNe : aneProgHasNeNormOp aneProg = false := Bool.eq_false_iff.mpr hHasNe
-      have hG2In : g2.inputs = g0Def.inputs := by rw [hG2EqDce]; rfl
-      have hG2Out : g2.outputs = g0Def.outputs := by rw [hG2EqDce]; rfl
       have hOutP := validateCoreToAne_noNeNorm_outputs
         (P := OnnxCoreVidEq mpF envOnnxFinal envCoreFinal)
-        hG2Sup hG2Sublist hLowerAne hNoNe
+        hG2Sup hG2SubSublist hLowerAne hNoNe
         (fun inp hInp => by
           rw [hG2In, hG0InList, List.mem_map] at hInp
           rcases hInp with ⟨p, hpMem, rfl⟩
@@ -4000,13 +4099,21 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     simp only [g0Def, hEvalAll, hEvalCoreVals]
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
+  have hEvalCoreG1 : evalCoreFp16Outputs g1 env0 = some ysCore := by
+    unfold evalCoreFp16Outputs at hEvalCoreG0 ⊢
+    cases hev0 : evalGraphOutputs coreFp16QuantSem g0Def (liftFp16Env env0) with
+    | none => rw [hev0] at hEvalCoreG0; cases hEvalCoreG0
+    | some qOuts =>
+      simp only [hev0, Option.bind_some] at hEvalCoreG0
+      rw [fuseConvActCore_bitExact_coreFp16QuantSem g0Def hwf0 hBit0 env0 qOuts hev0]
+      exact hEvalCoreG0
+
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
     unfold evalOnnxBytes evalOnnxGraph
     simp only [bind, Except.bind, hParse, hOpsetOk, hInitSpecs, hInSpecs, hOutsNonEmpty, Bool.false_eq_true, ↓reduceIte,
       hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
 
   have hCoreInSurfs : multiCoreInputSurfaces g2 hCore env0 = some inputs := by
-    have hG2In : g2.inputs = g0Def.inputs := by rw [hG2EqDce]; rfl
     have hCoreExt := extractMultiCoreDag_eq_some_desc hCore
     have hDescIn : (multiCoreDagDesc g2 hCore).inputs.toList =
         inSpecs.toList.zipIdx.map (fun p => ({ id := 0 + p.2, dims := p.1.dims } : DagAneInput)) ∧
@@ -4047,7 +4154,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   rcases hBranch with ⟨vc, hKind, hVcProg⟩ | ⟨tiled, vt, hKind, hSealVt, hVtProg, hVtTiled⟩
   · -- Branch 1: `.dag vc`
     obtain ⟨hCore', stageSummaries, stageFps, hStageVer, hCoreChainRun⟩ :=
-      e2e_core_to_chain_concurrent_sound g0Def compileOnnxViewFuel _ aneProg vc hwf0 hLowerAne hVcProg
+      e2e_core_to_chain_concurrent_sound g1 compileOnnxViewFuel _ aneProg vc hwf1 hLowerAne hVcProg
     have hCoreEq : hCore' = hCore := Subsingleton.elim _ _
     rw [hCoreEq] at hCoreChainRun
     have hEnvNonNaNCond : chainHasWStrip vc.part = true → EnvNonNaN env0 := fun hW =>
@@ -4059,7 +4166,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       rw [hCoreNoNeNorm, Bool.false_or] at hFlag
       exact hEnv0NeNorm (hNeNorm (by simpa [unifiedChainRequiresNeNormInputs, hKind] using hFlag))
     obtain ⟨inSurfs, outSurfs, hInSurfsEq, hRunAll, hLenYs, hOutSz, hElems⟩ :=
-      hCoreChainRun env0 ysCore hEnvNonNaNCond hEnvNeNormCond hEvalCoreG0
+      hCoreChainRun env0 ysCore hEnvNonNaNCond hEnvNeNormCond hEvalCoreG1
     rw [hCoreInSurfs, Option.some.injEq] at hInSurfsEq
     subst hInSurfsEq
     have hStepEq : unifiedChainStepCount chain = vc.part.stages.size := by
@@ -4116,8 +4223,8 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     simpa [runUnifiedChainConcurrent, hKind] using hRunChain
   · -- Branch 2: `.spatialTile vt`
     obtain ⟨hCore', hDag', hInSz', hOutSzA, hDimsA, tileFps, hProgFps, hTiledSem⟩ :=
-      e2e_core_to_tiledWithViews_concurrent_sound g0Def compileOnnxViewFuel _ aneProg tiled vt
-        hwf0 hLowerAne hSealVt
+      e2e_core_to_tiledWithViews_concurrent_sound g1 compileOnnxViewFuel _ aneProg tiled vt
+        hwf1 hLowerAne hSealVt
     have hCoreEq : hCore' = hCore := Subsingleton.elim _ _
     have hDagEq : hDag' = hDag := Subsingleton.elim _ _
     rw [hDagEq] at hInSz' hOutSzA hDimsA hTiledSem
@@ -4180,7 +4287,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       hTiledSem env0 ysCore
         (fun hC => by rw [hCoreNoNeNorm] at hC; cases hC)
         hTiledEnvNonNaN
-        hEvalCoreG0 (fun ti => tileTraces ⟨ti.val, hVtTiled.symm ▸ ti.isLt⟩) hTileTr
+        hEvalCoreG1 (fun ti => tileTraces ⟨ti.val, hVtTiled.symm ▸ ti.isLt⟩) hTileTr
     rw [hCoreInSurfs, Option.some.injEq] at hInSing
     have hInputsEq : inputs = #[fullInSurf] := hInSing
     have hRunUc : runUnifiedChainConcurrentOnnx chain inputs stepTraces = .ok outSurfs := by
