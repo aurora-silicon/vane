@@ -30,7 +30,7 @@ open Vane.Proofs.ProofHelpers
 -- ============================================================================
 
 @[expose] def IsSupportedPeBin (bop : ElemBinaryOp) : Prop :=
-  bop = .sub ∨ bop = .add
+  bop = .sub ∨ bop = .add ∨ bop = .mul
 
 @[expose] def IsSupportedNeAct (neAct : Lut.NeActSpec) : Prop :=
   (neAct = .relu) ∨
@@ -779,6 +779,22 @@ private theorem lowerPool_supported {acc : List (IRNode CoreOp)}
     (.pool kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad resolved.excludePad rfl)
     (fun _ _ _ h => by cases h)
 
+private theorem lowerConcat_supported {acc : List (IRNode CoreOp)}
+    {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
+    {nd : OnnxNode} {coreNds : List (IRNode CoreOp)}
+    (hInv : LowerSupInv acc nextVid mp)
+    (h : lowerConcat nextVid mp nd = .ok (nextVid', mp', coreNds)) :
+    LowerSupInv (coreNds.reverse ++ acc) nextVid' mp' := by
+  unfold lowerConcat at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨_, _, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
+  obtain ⟨inInfos, _, h4⟩ := except_bind_ok h3
+  obtain ⟨outShape, _, h5⟩ := except_bind_ok h4
+  cases h5
+  exact lowerSupInv_step_nonConst hInv (fun _ h => by cases h) rfl (.concatC rfl)
+    (fun _ _ _ h => by cases h)
+
 theorem lowerOnnxNode_supported {acc : List (IRNode CoreOp)}
     {inits : List OnnxInitSpec} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
     {nd : OnnxNode} {coreNds : List (IRNode CoreOp)}
@@ -794,13 +810,15 @@ theorem lowerOnnxNode_supported {acc : List (IRNode CoreOp)}
     · exact lowerRelu_supported hInv h1
     · exact lowerClip_supported hInv h1
     · exact lowerOnnxPeBinary_supported (Or.inl rfl) hInv h1
-    · exact lowerOnnxPeBinary_supported (Or.inr rfl) hInv h1
+    · exact lowerOnnxPeBinary_supported (Or.inr (Or.inl rfl)) hInv h1
+    · exact lowerOnnxPeBinary_supported (Or.inr (Or.inr rfl)) hInv h1
     · exact lowerConv_supported hInv h1
     · exact lowerGlobalAveragePool_supported hInv h1
     · exact lowerPool_supported hInv h1
     · exact lowerPool_supported hInv h1
     · exact lowerFlatten_supported hInv h1
     · exact lowerGemm_supported hInv h1
+    · exact lowerConcat_supported hInv h1
     · cases h1
 
 theorem lowerOnnxNodes_supported
@@ -1401,6 +1419,27 @@ private theorem lowerPool_shapeMatches
     #[inVid]
     (fun _ hC => by cases hC) (fun _ _ _ _ hC => by cases hC)
 
+private theorem lowerConcat_shapeMatches
+    {inputs : List (ValueId × String × TensorType)}
+    {acc : List (IRNode CoreOp)} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
+    {nd : OnnxNode} {coreNds : List (IRNode CoreOp)}
+    (hInv : MapShapeMatchesGraph inputs acc nextVid mp)
+    (hReshAcc : ReshapeInputsFromMap inputs acc nextVid)
+    (h : lowerConcat nextVid mp nd = .ok (nextVid', mp', coreNds)) :
+    MapShapeMatchesGraph inputs (coreNds.reverse ++ acc) nextVid' mp' ∧
+    ReshapeInputsFromMap inputs (coreNds.reverse ++ acc) nextVid' := by
+  unfold lowerConcat at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨_, _, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
+  obtain ⟨inInfos, _, h4⟩ := except_bind_ok h3
+  obtain ⟨outShape, _, h5⟩ := except_bind_ok h4
+  cases h5
+  exact mapShapeMatches_step_single hInv hReshAcc nd.outputs[0]! outShape
+    (if nd.name.isEmpty then nd.outputs[0]! else nd.name)
+    (.concat 1) (inInfos.map Prod.fst).toArray
+    (fun _ hC => by cases hC) (fun _ _ _ _ hC => by cases hC)
+
 theorem lowerOnnxNode_shapeMatches
     {inits : List OnnxInitSpec} {inputs : List (ValueId × String × TensorType)}
     {acc : List (IRNode CoreOp)} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
@@ -1420,12 +1459,14 @@ theorem lowerOnnxNode_shapeMatches
     · exact lowerClip_shapeMatches hInv hReshAcc h1
     · exact lowerOnnxPeBinary_shapeMatches hInv hReshAcc h1
     · exact lowerOnnxPeBinary_shapeMatches hInv hReshAcc h1
+    · exact lowerOnnxPeBinary_shapeMatches hInv hReshAcc h1
     · exact lowerConv_shapeMatches hInv hReshAcc h1
     · exact lowerGlobalAveragePool_shapeMatches hInv hReshAcc h1
     · exact lowerPool_shapeMatches hInv hReshAcc h1
     · exact lowerPool_shapeMatches hInv hReshAcc h1
     · exact lowerFlatten_shapeMatches hInv hReshAcc h1
     · exact lowerGemm_shapeMatches hInv hReshAcc h1
+    · exact lowerConcat_shapeMatches hInv hReshAcc h1
     · cases h1
 
 theorem lowerOnnxNodes_shapeMatches

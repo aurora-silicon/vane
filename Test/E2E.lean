@@ -1082,9 +1082,9 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
         if s.peReduce != 1 || s.total != 1 then throw s!"avgpool_7x7_global_pereduce: expected 1 peReduce, got {repr s}")
   ))
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool ceil_mode=1 fails closed" (do
-    let raw := mkPoolOnnx "MaxPool" "mp_ceil" #[1, 8, 8, 8] #[1, 8, 4, 4]
-      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInt "ceil_mode" 1]
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: MaxPool ceil_mode=2 fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_ceil2" #[1, 4, 4, 4] #[1, 4, 2, 2]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInt "ceil_mode" 2]
     compileOnnxBytes raw { target := .h17 }
   ) "ceil_mode")
 
@@ -1186,6 +1186,218 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
         if s.pePool != 1 || s.peReduce != 1 || s.neConv != 4 || s.peOp != 1 || s.neAct != 1 || s.neView != 0 then
           throw s!"compact_resnet_stem_block: unexpected summary {repr s}")
   ))
+
+  -- ==========================================================================
+  -- M6 Commit C2a: Mul, Concat(axis ∈ {1, -3}), and Pool ceil_mode ∈ {0, 1}
+  -- ==========================================================================
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2a: Mul (4D elemwise, 4D SE broadcast both directions, 2D [1,C]) 0-ULP on h16 & h17" (do
+    let mkMulOnnx (name : String) (aDims bDims yDims : Array Int)
+        (attrs : Array ProtoBuilder := #[]) : ByteArray :=
+      pbWrapModel 17 (pbGraph name
+        #[pbVITyped "a" aDims onnxFloat16, pbVITyped "b" bDims onnxFloat16]
+        #[pbVITyped "y" yDims onnxFloat16] #[]
+        #[pbNode "Mul" "mul0" #["a", "b"] #["y"] attrs])
+    let patA : Array UInt16 := #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x0000, 0x8000, 0x4200, 0xb800, 0x0001]
+    let patB : Array UInt16 := #[0x3800, 0x4000, 0xbc00, 0x3400, 0x4200, 0xc000, 0x0400, 0x3c00, 0x8000]
+    let checkPeMulSummary : TaskVerifySummary → Except String Unit := fun s => do
+      if s.peOp != 1 || s.total != 1 then throw s!"mul: expected 1 peOp, got {repr s}"
+
+    -- 1. 4D elementwise [1, 4, 4, 4] * [1, 4, 4, 4]
+    let a4 := mkSurfaceFromPattern { c := 4, h := 4, w := 4 } patA
+    let b4 := mkSurfaceFromPattern { c := 4, h := 4, w := 4 } patB
+    checkOnnx0Ulp "mul_4d_elemwise" (mkMulOnnx "mul_4d" #[1, 4, 4, 4] #[1, 4, 4, 4] #[1, 4, 4, 4])
+      #[a4, b4] { c := 4, h := 4, w := 4 } (expectNonNaN := some false) (checkSummary := checkPeMulSummary)
+
+    -- 2. 4D SE broadcast [1, 4, 1, 1] * [1, 4, 4, 4]
+    let scale := mkSurfaceFromPattern { c := 4, h := 1, w := 1 } #[0x3800, 0x4000, 0xbc00, 0x3400]
+    checkOnnx0Ulp "mul_4d_bcast_1c11_lhs" (mkMulOnnx "mul_bcast_l" #[1, 4, 1, 1] #[1, 4, 4, 4] #[1, 4, 4, 4])
+      #[scale, b4] { c := 4, h := 4, w := 4 } (expectNonNaN := some false) (checkSummary := checkPeMulSummary)
+
+    -- 3. 4D reverse SE broadcast [1, 4, 4, 4] * [1, 4, 1, 1]
+    checkOnnx0Ulp "mul_4d_bcast_1c11_rhs" (mkMulOnnx "mul_bcast_r" #[1, 4, 4, 4] #[1, 4, 1, 1] #[1, 4, 4, 4])
+      #[a4, scale] { c := 4, h := 4, w := 4 } (expectNonNaN := some false) (checkSummary := checkPeMulSummary)
+
+    -- 4. 2D elementwise [1, 8] * [1, 8]
+    let a2 := mkSurfaceFromPattern { c := 8, h := 1, w := 1 } patA
+    let b2 := mkSurfaceFromPattern { c := 8, h := 1, w := 1 } patB
+    checkOnnx0Ulp "mul_2d_1c" (mkMulOnnx "mul_2d" #[1, 8] #[1, 8] #[1, 8])
+      #[a2, b2] { c := 8, h := 1, w := 1 } (expectNonNaN := some false) (checkSummary := checkPeMulSummary)
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul unknown attribute fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "mul_attr"
+      #[pbVITyped "a" #[1, 4, 2, 2] onnxFloat16, pbVITyped "b" #[1, 4, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[]
+      #[pbNode "Mul" "mul0" #["a", "b"] #["y"] #[pbAttrInt "bogus" 1]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "expects 0 attributes")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul on constant initializer fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "mul_init"
+      #[pbVITyped "a" #[1, 4, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16]
+      #[pbTensorFp16Raw "k" #[1, 4, 1, 1] #[0x3c00, 0x3c00, 0x3c00, 0x3c00]]
+      #[pbNode "Mul" "mul0" #["a", "k"] #["y"] #[]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "constant initializer")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul invalid broadcast fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "mul_bad_bcast"
+      #[pbVITyped "a" #[1, 4, 3, 2] onnxFloat16, pbVITyped "b" #[1, 4, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 2] onnxFloat16] #[]
+      #[pbNode "Mul" "mul0" #["a", "b"] #["y"] #[]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "incompatible broadcast shapes")
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2a: Concat (2-way axis=1, 4-way Inception-style axis=1, negative axis=-3) 0-ULP on h16 & h17" (do
+    -- 1. 2-way Concat (axis=1) feeding Relu so zero-copy aliasing is exercised end-to-end
+    let rawCat2 := pbWrapModel 17 (pbGraph "concat_2way_ax1"
+      #[pbVITyped "a" #[1, 2, 4, 4] onnxFloat16, pbVITyped "b" #[1, 3, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 5, 4, 4] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["c"] #[pbAttrInt "axis" 1],
+        pbNode "Relu" "r0" #["c"] #["y"] #[]])
+    let xA := mkSurfaceFromPattern { c := 2, h := 4, w := 4 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x0000]
+    let xB := mkSurfaceFromPattern { c := 3, h := 4, w := 4 } #[0x4200, 0xb800, 0x3400, 0xc000, 0x3c00]
+    checkOnnx0Ulp "concat_2way_ax1_relu" rawCat2 #[xA, xB] { c := 5, h := 4, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neAct != 1 then throw s!"concat_2way_ax1_relu: expected 1 neAct, got {repr s}")
+
+    -- 2. 4-way GoogLeNet Inception-style Concat (axis=1) from 4 branches of a single input
+    --    (exercises zero-copy cConcat with 4 distinct channel widths: 2 + 3 + 2 + 1 = 8)
+    let mkW (n : Nat) (seed : Nat) : Array UInt16 := Array.ofFn (n := n) fun i =>
+      match (i.val + seed) % 4 with
+      | 0 => 0x3400 | 1 => 0xb400 | 2 => 0x3000 | _ => 0xb000
+    let rawIncep := pbWrapModel 17 (pbGraph "concat_4way_inception"
+      #[pbVITyped "x" #[1, 4, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[1, 8, 4, 4] onnxFloat16]
+      #[pbTensorFp16Raw "w1" #[2, 4, 1, 1] (mkW 8 1),
+        pbTensorFp16Raw "w2" #[3, 4, 1, 1] (mkW 12 2),
+        pbTensorFp16Raw "w3" #[2, 4, 1, 1] (mkW 8 3),
+        pbTensorFp16Raw "w4" #[1, 4, 1, 1] (mkW 4 4)]
+      #[pbNode "Conv" "b1" #["x", "w1"] #["o1"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Conv" "b2" #["x", "w2"] #["o2"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Conv" "b3" #["x", "w3"] #["o3"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Conv" "b4" #["x", "w4"] #["o4"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Concat" "cat4" #["o1", "o2", "o3", "o4"] #["y"] #[pbAttrInt "axis" 1]])
+    let xIncep := mkSurfaceFromPattern { c := 4, h := 4, w := 4 } #[0x3c00, 0xbc00, 0x3800, 0x4000, 0xb800]
+    checkOnnx0Ulp "concat_4way_inception" rawIncep #[xIncep] { c := 8, h := 4, w := 4 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.neConv != 4 || s.neView != 0 || s.total != 4 then
+          throw s!"concat_4way_inception: expected 4 zero-copy neConv (neView=0, total=4), got {repr s}")
+
+    -- 3. Negative axis = -3 (equivalent to channel axis 1 on 4D tensors)
+    let rawCatNeg := pbWrapModel 17 (pbGraph "concat_neg3"
+      #[pbVITyped "a" #[1, 2, 3, 3] onnxFloat16, pbVITyped "b" #[1, 2, 3, 3] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 3, 3] onnxFloat16] #[]
+      #[pbNode "Concat" "cat_neg" #["a", "b"] #["y"] #[pbAttrInt "axis" (-3)]])
+    let xN1 := mkSurfaceFromPattern { c := 2, h := 3, w := 3 } #[0x3c00, 0x4000, 0xbc00, 0x3800]
+    let xN2 := mkSurfaceFromPattern { c := 2, h := 3, w := 3 } #[0x4200, 0xb800, 0x3400, 0x0000]
+    checkOnnx0Ulp "concat_axis_neg3" rawCatNeg #[xN1, xN2] { c := 4, h := 3, w := 3 }
+      (expectNonNaN := some true)
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat missing axis fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_no_axis"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "missing required 'axis'")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=0 fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_ax0"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[2, 2, 2, 2] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 0]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported axis")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=2 fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_ax2"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 2, 4, 2] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported axis")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=-1 fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_axm1"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 2, 2, 4] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" (-1)]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported axis")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat 1 input fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_1in"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 2, 2, 2] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a"] #["y"] #[pbAttrInt "axis" 1]])
+    compileOnnxBytes raw { target := .h17 }
+  ) ">= 2 inputs")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat H/W mismatch fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_hw_mismatch"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 3, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 1]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "spatial shape mismatch")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat unknown attribute fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_bad_attr"
+      #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[]
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 1, pbAttrInt "bogus" 0]])
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported attribute")
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m6c2a: MaxPool & AveragePool ceil_mode=1 (even dim ceil!=floor, trailing-window clamp, AveragePool count_include_pad=0) 0-ULP on h16 & h17" (do
+    let poolPat : Array UInt16 := #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4400, 0xb800, 0x4200, 0x0000, 0xc000]
+    let checkPePoolSummary : TaskVerifySummary → Except String Unit := fun s => do
+      if s.pePool != 1 || s.total != 1 then throw s!"pool_ceil: expected 1 pePool, got {repr s}"
+
+    -- 1. MaxPool k=3, s=2, p=0, ceil_mode=1 on 4x4 -> 2x2 (floor would give 1x1!)
+    let x44 := mkSurfaceFromPattern { c := 4, h := 4, w := 4 } poolPat
+    let rawMpCeil44 := mkPoolOnnx "MaxPool" "mp_ceil_4x4" #[1, 4, 4, 4] #[1, 4, 2, 2]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[0, 0, 0, 0], pbAttrInt "ceil_mode" 1]
+    checkOnnx0Ulp "maxpool_ceil1_4x4_to_2x2" rawMpCeil44 #[x44] { c := 4, h := 2, w := 2 }
+      (expectNonNaN := some false) (checkSummary := checkPePoolSummary)
+
+    -- 2. MaxPool trailing-window clamp: inp=2, k=3, s=2, p=[0,0,2,2], ceil_mode=1 -> clamped to 1x1
+    --    (oRaw = ceil((2+0+2-3)/2)+1 = 2, but (2-1)*2 = 2 >= inp+pBefore = 2, so ONNX clamps o=1!)
+    let x22 := mkSurfaceFromPattern { c := 4, h := 2, w := 2 } poolPat
+    let rawMpClamp := mkPoolOnnx "MaxPool" "mp_ceil_clamp" #[1, 4, 2, 2] #[1, 4, 1, 1]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[0, 0, 2, 2], pbAttrInt "ceil_mode" 1]
+    checkOnnx0Ulp "maxpool_ceil1_clamp_2x2_to_1x1" rawMpClamp #[x22] { c := 4, h := 1, w := 1 }
+      (expectNonNaN := some false) (checkSummary := checkPePoolSummary)
+
+    -- 3. AveragePool k=3, s=2, p=0, ceil_mode=1, count_include_pad=0 on 4x4 -> 2x2 (pePool, 0 ULP)
+    let rawApCeil44 := mkPoolOnnx "AveragePool" "ap_ceil_4x4" #[1, 4, 4, 4] #[1, 4, 2, 2]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[0, 0, 0, 0], pbAttrInt "ceil_mode" 1, pbAttrInt "count_include_pad" 0]
+    checkOnnx0Ulp "avgpool_ceil1_excl_4x4_to_2x2" rawApCeil44 #[x44] { c := 4, h := 2, w := 2 }
+      (expectNonNaN := some false) (checkSummary := checkPePoolSummary)
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: MaxPool ceil_mode=1 + auto_pad=SAME_UPPER fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_ceil_same" #[1, 4, 4, 4] #[1, 4, 2, 2]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrString "auto_pad" "SAME_UPPER", pbAttrInt "ceil_mode" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "cannot be combined with auto_pad")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: AveragePool ceil_mode=1 + count_include_pad=1 with extra trailing pad fails closed" (do
+    let raw := mkPoolOnnx "AveragePool" "ap_ceil_incl" #[1, 4, 4, 4] #[1, 4, 2, 2]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[0, 0, 0, 0], pbAttrInt "ceil_mode" 1, pbAttrInt "count_include_pad" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "requires count_include_pad=0")
 
   runTasks parallel tasks
 

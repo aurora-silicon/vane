@@ -344,7 +344,7 @@ private theorem extractCoreDagNode_elemBinary {isConstVid : ValueId → Prop}
                 simp only [hLuX, hLuZ] at h
                 split at h
                 · cases h
-                · rcases hBop with rfl | rfl <;> (
+                · rcases hBop with rfl | rfl | rfl <;> (
                     simp only [coreBinaryToPeBinOp?] at h
                     cases h
                     exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,

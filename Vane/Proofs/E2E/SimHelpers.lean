@@ -137,8 +137,8 @@ theorem evalCoreBinaryVal_pe_exists
   have hProdR := shapeProd_of_alignToLogical hAlignR
   have hRankB : (max lhs.shape.length rhs.shape.length != outSh.length) = false := by
     simp [hRank]
-  let peOp : BinaryOp := match bop with | .sub => .sub | _ => .add
-  rcases hBop with rfl | rfl <;> (
+  let peOp : BinaryOp := match bop with | .sub => .sub | .add => .add | _ => .mul
+  rcases hBop with rfl | rfl | rfl <;> (
     let outT : Tensor UInt16 outD := fun ch r col =>
       peF16Binary peOp
         ((tensorValToTensorAligned lhsD lhs hProdL).bget hBxL ch r col)
@@ -1822,5 +1822,414 @@ theorem lowerOnnxNodes_sim_compose
     rcases List.mem_append.mp hcNd with hInE | hInR
     · exact hReshEmit cNd hInE c' hOpR x out outTy hInEq hOutEq hX
     · exact hReshRest cNd hInR c' hOpR x out outTy hInEq hOutEq hX
+
+-- ============================================================================
+-- Pool `ceil_mode` & 4D Channel-Axis `Concat` Simulation Helpers
+-- ============================================================================
+
+private theorem except_ite_err_ok {α : Type} {c : Bool} {msg : String} {k : Except String α} {a : α}
+    (h : (if c = true then Except.error msg else k) = Except.ok a) :
+    c = false ∧ k = Except.ok a := by
+  cases c
+  · exact ⟨rfl, h⟩
+  · cases h
+
+theorem parseOnnxPoolAttrsAux_false_imp_true {opName : String} {kind : PoolKind}
+    {attrs : List OnnxAttribute} {acc a : OnnxPoolAttrs}
+    (h : parseOnnxPoolAttrsAux false opName kind attrs acc = .ok a) :
+    parseOnnxPoolAttrsAux true opName kind attrs acc = .ok a := by
+  induction attrs generalizing acc with
+  | nil => exact h
+  | cons hd tl ih =>
+    unfold parseOnnxPoolAttrsAux at h ⊢
+    generalize hd.name = nm at h ⊢
+    split
+    · obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      cases h3 : String.fromUTF8? hd.s with
+      | none => simp [h3] at h
+      | some s =>
+        simp only [h3] at h ⊢
+        obtain ⟨h4, h⟩ := except_ite_err_ok h; simp only [h4, Bool.false_eq_true, ↓reduceIte]
+        exact ih h
+    · obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      cases h3 : hd.ints.toList with
+      | nil => simp [h3] at h
+      | cons kh r1 =>
+        cases r1 with
+        | nil => simp [h3] at h
+        | cons kw r2 =>
+          cases r2 with
+          | cons _ _ => simp [h3] at h
+          | nil =>
+            simp only [h3] at h ⊢
+            obtain ⟨h4, h⟩ := except_ite_err_ok h; simp only [h4, Bool.false_eq_true, ↓reduceIte]
+            obtain ⟨h5, h⟩ := except_ite_err_ok h; simp only [h5, Bool.false_eq_true, ↓reduceIte]
+            exact ih h
+    · obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      cases h3 : hd.ints.toList with
+      | nil => simp [h3] at h
+      | cons sh r1 =>
+        cases r1 with
+        | nil => simp [h3] at h
+        | cons sw r2 =>
+          cases r2 with
+          | cons _ _ => simp [h3] at h
+          | nil =>
+            simp only [h3] at h ⊢
+            obtain ⟨h4, h⟩ := except_ite_err_ok h; simp only [h4, Bool.false_eq_true, ↓reduceIte]
+            exact ih h
+    · obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      cases h3 : hd.ints.toList with
+      | nil => simp [h3] at h
+      | cons pt r1 =>
+        cases r1 with
+        | nil => simp [h3] at h
+        | cons pl r2 =>
+          cases r2 with
+          | nil => simp [h3] at h
+          | cons pb r3 =>
+            cases r3 with
+            | nil => simp [h3] at h
+            | cons pr r4 =>
+              cases r4 with
+              | cons _ _ => simp [h3] at h
+              | nil =>
+                simp only [h3] at h ⊢
+                obtain ⟨h4, h⟩ := except_ite_err_ok h; simp only [h4, Bool.false_eq_true, ↓reduceIte]
+                exact ih h
+    · obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      cases h3 : hd.ints.toList with
+      | nil => simp [h3] at h
+      | cons dy r1 =>
+        cases r1 with
+        | nil => simp [h3] at h
+        | cons dx r2 =>
+          cases r2 with
+          | cons _ _ => simp [h3] at h
+          | nil =>
+            simp only [h3] at h ⊢
+            obtain ⟨h4, h⟩ := except_ite_err_ok h; simp only [h4, Bool.false_eq_true, ↓reduceIte]
+            exact ih h
+    · -- ceil_mode
+      obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      simp only [Bool.false_eq_true, ↓reduceIte] at h
+      obtain ⟨h3, h⟩ := except_ite_err_ok h
+      have hZero : hd.i = 0 := by simpa [bne_eq_false_iff_eq] using h3
+      simp only [↓reduceIte, hZero, bne_self_eq_false, Bool.false_and, Bool.false_eq_true, Int.toNat_zero]
+      exact ih h
+    · cases kind
+      · dsimp only at h ⊢
+        obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+        obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+        obtain ⟨h3, h⟩ := except_ite_err_ok h; simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        exact ih h
+      · cases h
+    · cases kind
+      · cases h
+      · dsimp only at h ⊢
+        obtain ⟨h1, h⟩ := except_ite_err_ok h; simp only [h1, Bool.false_eq_true, ↓reduceIte]
+        obtain ⟨h2, h⟩ := except_ite_err_ok h; simp only [h2, Bool.false_eq_true, ↓reduceIte]
+        obtain ⟨h3, h⟩ := except_ite_err_ok h; simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        exact ih h
+    · split at h <;> first | contradiction | cases h
+
+theorem evalOnnxPool_parseAttrs_eq_of_withCeil {opName : String} {kind : PoolKind}
+    {attrs : List OnnxAttribute} {a : OnnxPoolAttrs}
+    (h : parseOnnxPoolAttrsWithCeil opName kind attrs = .ok a) :
+    (match parseOnnxPoolAttrs opName kind attrs with
+     | Except.ok a' => Except.ok a'
+     | Except.error _ => parseOnnxPoolAttrsWithCeil opName kind attrs) = Except.ok a := by
+  cases h0 : parseOnnxPoolAttrs opName kind attrs with
+  | error _ => exact h
+  | ok a' =>
+    have h1 : parseOnnxPoolAttrsWithCeil opName kind attrs = .ok a' :=
+      parseOnnxPoolAttrsAux_false_imp_true h0
+    exact congrArg Except.ok (Except.ok.inj (h1.symm.trans h))
+
+theorem parseOnnxConcatAxis_eq_one {attrs : List OnnxAttribute} {ax : Nat}
+    (h : parseOnnxConcatAxis attrs = .ok ax) : ax = 1 := by
+  unfold parseOnnxConcatAxis at h
+  obtain ⟨_, _, h1⟩ := except_bind_ok h
+  obtain ⟨_, h2⟩ := except_ite_throw_ok h1
+  exact (Except.ok.inj h2).symm
+
+theorem lookupActivations_sim {opName : String} {nextVid : Nat} {mp : OnnxLowerMap}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    {names : List String} {inInfos : List (ValueId × List Nat)}
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hLu : lookupActivations opName mp names = .ok inInfos) :
+    ∃ tsO tsC : List (TensorVal UInt16),
+      lookupOnnxInputs opName envOnnx names = .ok tsO ∧
+      lookupAll envCore (inInfos.map Prod.fst) = some (tsC.map liftFp16Tensor) ∧
+      tsO.map (·.shape) = inInfos.map Prod.snd ∧
+      tsC.map (·.shape) = inInfos.map Prod.snd ∧
+      (AllNonNaNAndEq mp envOnnx envCore →
+        tsO = tsC ∧ ∀ t ∈ tsO, ∀ idx, isF16NaN (t.data idx) = false) := by
+  induction names generalizing inInfos with
+  | nil =>
+    unfold lookupActivations at hLu
+    cases hLu
+    exact ⟨[], [], rfl, rfl, rfl, rfl, fun _ => ⟨rfl, fun _ hm => by cases hm⟩⟩
+  | cons name rest ih =>
+    unfold lookupActivations at hLu
+    obtain ⟨⟨vid, sh⟩, hAct, h1⟩ := except_bind_ok hLu
+    obtain ⟨tail, hTail, h2⟩ := except_bind_ok h1
+    cases h2
+    have hMap := lookupActivation_ok hAct
+    obtain ⟨_, tvO, tvC, hOnnx, hCore, hShO, hShC, _⟩ := hRel.2.1 name vid sh false hMap
+    obtain ⟨tsO, tsC, hOnnxT, hCoreT, hShOT, hShCT, hNNT⟩ := ih hTail
+    refine ⟨tvO :: tsO, tvC :: tsC, ?_, ?_, ?_, ?_, ?_⟩
+    · unfold lookupOnnxInputs
+      simp only [hOnnx, bind, Except.bind, hOnnxT, pure, Except.pure]
+    · simp only [List.map_cons, lookupAll, hCore, hCoreT]
+    · simp only [List.map_cons, hShO, hShOT]
+    · simp only [List.map_cons, hShC, hShCT]
+    · intro hNN
+      obtain ⟨hEq0, hNN0⟩ := allNonNaNAndEq_val_eq hNN hMap hOnnx hCore
+      obtain ⟨hEqT, hNNRest⟩ := hNNT hNN
+      refine ⟨by rw [hEq0, hEqT], ?_⟩
+      intro t ht
+      rcases List.mem_cons.mp ht with rfl | hMem
+      · exact hNN0 rfl
+      · exact hNNRest t hMem
+
+private theorem resolveOnnxConcatShapesAux_props {h0 w0 accC totalC : Nat} {shs : List (List Nat)}
+    (h : resolveOnnxConcatShapesAux h0 w0 accC shs = .ok totalC) :
+    totalC = shs.foldl (fun acc sh => acc + sh.getD 1 0) accC ∧
+    ∀ sh ∈ shs, ∃ ci, sh = [1, ci, h0, w0] ∧ 0 < ci := by
+  induction shs generalizing accC with
+  | nil =>
+    unfold resolveOnnxConcatShapesAux at h
+    cases h
+    exact ⟨rfl, fun _ hm => by cases hm⟩
+  | cons sh rest ih =>
+    unfold resolveOnnxConcatShapesAux at h
+    split at h
+    · rename_i ci hi wi
+      split at h
+      · cases h
+      · split at h
+        · cases h
+        · rename_i hCiNe hHwOk
+          have hCiPos : 0 < ci := by
+            have hNe : ci ≠ 0 := by simpa using hCiNe
+            exact Nat.pos_of_ne_zero hNe
+          have hHwEq : hi = h0 ∧ wi = w0 := by
+            simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hHwOk
+            exact hHwOk
+          rcases hHwEq with ⟨rfl, rfl⟩
+          obtain ⟨hTot, hAll⟩ := ih h
+          refine ⟨?_, ?_⟩
+          · simpa [List.foldl, List.getD] using hTot
+          · intro s hs
+            rcases List.mem_cons.mp hs with rfl | hMem
+            · exact ⟨ci, rfl, hCiPos⟩
+            · exact hAll s hMem
+    · cases h
+
+theorem concatLookup_mem {α : Type} {axis coord : Nat} {ts : List (TensorVal α)}
+    {srcT : TensorVal α} {localAx : Nat}
+    (h : concatLookup axis ts coord = some (srcT, localAx)) :
+    srcT ∈ ts := by
+  induction ts generalizing coord with
+  | nil => cases h
+  | cons t rest ih =>
+    unfold concatLookup at h
+    dsimp only at h
+    split at h
+    · cases h; exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (ih h)
+
+theorem concatLookup_map_liftFp16Tensor (axis coord : Nat) (ts : List (TensorVal UInt16)) :
+    concatLookup axis (ts.map liftFp16Tensor) coord =
+      (concatLookup axis ts coord).map (fun p => (liftFp16Tensor p.1, p.2)) := by
+  induction ts generalizing coord with
+  | nil => rfl
+  | cons t rest ih =>
+    simp only [List.map_cons, concatLookup, liftFp16Tensor]
+    split
+    · rfl
+    · exact ih _
+
+theorem evalConcat_1_exists_4d {ts : List (TensorVal UInt16)} {outSh : List Nat}
+    (hRes : resolveOnnxConcat (ts.map (·.shape)) = .ok outSh) :
+    (logicalToDims? outSh).isSome = true ∧
+    ∃ y : TensorVal UInt16,
+      evalConcat 1 ts = some y ∧
+      y.shape = outSh ∧
+      ((∀ t ∈ ts, ∀ idx, isF16NaN (t.data idx) = false) →
+        ∀ idx, isF16NaN (y.data idx) = false) := by
+  cases ts with
+  | nil => unfold resolveOnnxConcat at hRes; cases hRes
+  | cons t0 tail =>
+    cases tail with
+    | nil => unfold resolveOnnxConcat at hRes; cases hRes
+    | cons t1 rest =>
+      unfold resolveOnnxConcat at hRes
+      simp only [List.map_cons] at hRes
+      split at hRes
+      · rename_i c0 h0 w0 hSh0
+        obtain ⟨hPos0F, h1⟩ := except_ite_throw_ok hRes
+        have hPos0 : 0 < c0 ∧ 0 < h0 ∧ 0 < w0 := by
+          simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPos0F
+          exact ⟨Nat.pos_of_ne_zero hPos0F.1.1, Nat.pos_of_ne_zero hPos0F.1.2,
+            Nat.pos_of_ne_zero hPos0F.2⟩
+        obtain ⟨totalC, hAux, h2⟩ := except_bind_ok h1
+        cases hOutD : logicalToDims? [1, totalC, h0, w0] with
+        | none => simp [hOutD] at h2
+        | some outD =>
+          simp only [hOutD] at h2
+          obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
+          cases h3
+          obtain ⟨hTotEq, hTailShs⟩ := resolveOnnxConcatShapesAux_props hAux
+          have hAll4D : ∀ t ∈ (t0 :: t1 :: rest), ∃ ci, t.shape = [1, ci, h0, w0] ∧ 0 < ci := by
+            intro t ht
+            rcases List.mem_cons.mp ht with rfl | hMem
+            · exact ⟨c0, hSh0, hPos0.1⟩
+            · exact hTailShs t.shape (List.mem_map.mpr ⟨t, hMem, rfl⟩)
+          have hT0AllPos : t0.shape.all (· > 0) = true := by
+            rw [hSh0]; simp [hPos0.1, hPos0.2.1, hPos0.2.2]
+          have hCompat : (t0 :: t1 :: rest).all (fun t =>
+              t.shape.length == t0.shape.length &&
+              t.shape.all (· > 0) &&
+              (List.range t0.shape.length).all fun i =>
+                i == 1 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
+            rw [List.all_eq_true]
+            intro t ht
+            obtain ⟨ci, hTSh, hCiPos⟩ := hAll4D t ht
+            rw [hSh0, hTSh]
+            simp [hCiPos, hPos0.2.1, hPos0.2.2, List.range, List.range.loop]
+          have hSumEq : (t0 :: t1 :: rest).foldl (fun acc t => acc + t.shape.getD 1 0) 0 = totalC := by
+            rw [hTotEq]
+            have h0Get : t0.shape.getD 1 0 = c0 := by rw [hSh0]; rfl
+            simp only [List.foldl_cons, h0Get, Nat.zero_add, List.foldl_map]
+          have hOutShapeEq : (List.range t0.shape.length).map
+              (fun i => if i == 1 then totalC else t0.shape.getD i 0) = [1, totalC, h0, w0] := by
+            rw [hSh0]
+            simp [List.range, List.range.loop, List.getD]
+          have hN0Pos : 0 < shapeProd t0.shape := by
+            rw [hSh0]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
+            exact Nat.mul_pos hPos0.1 (Nat.mul_pos hPos0.2.1 hPos0.2.2)
+          refine ⟨by rw [hOutD]; rfl, ?_⟩
+          unfold evalConcat
+          dsimp only
+          have hLen4 : t0.shape.length = 4 := by rw [hSh0]; rfl
+          have hAxLt : decide (1 ≥ t0.shape.length) = false := by rw [hLen4]; decide
+          simp only [hAxLt, hT0AllPos, Bool.not_true, Bool.or_self, Bool.false_eq_true,
+            ↓reduceIte, hCompat, dite_eq_left hN0Pos]
+          refine ⟨_, rfl, ?_, ?_⟩
+          · dsimp only
+            rw [hSumEq, hOutShapeEq]
+          · intro hAllNN outIdx
+            dsimp only
+            cases hLu : concatLookup 1 (t0 :: t1 :: rest)
+                ((unflatten ((List.range t0.shape.length).map fun i =>
+                  if i == 1 then (t0 :: t1 :: rest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
+                  else t0.shape.getD i 0) outIdx.val).getD 1 0) with
+            | none => exact hAllNN t0 List.mem_cons_self ⟨0, hN0Pos⟩
+            | some p =>
+              rcases p with ⟨srcT, localAx⟩
+              dsimp only
+              split
+              · exact hAllNN srcT (concatLookup_mem hLu) _
+              · exact hAllNN t0 List.mem_cons_self ⟨0, hN0Pos⟩
+      · cases hRes
+
+private theorem tensorVal_mk_eq {α : Type} {sh1 sh2 : List Nat}
+    {d1 : Fin (shapeProd sh1) → α} {d2 : Fin (shapeProd sh2) → α}
+    (hSh : sh1 = sh2)
+    (hData : ∀ (i : Nat) (h1 : i < shapeProd sh1) (h2 : i < shapeProd sh2),
+      d1 ⟨i, h1⟩ = d2 ⟨i, h2⟩) :
+    TensorVal.mk sh1 d1 = TensorVal.mk sh2 d2 := by
+  subst hSh; congr 1; funext ⟨i, hi⟩; exact hData i hi hi
+
+theorem evalConcat_liftFp16Tensor {ax : Nat} {ts : List (TensorVal UInt16)} {y : TensorVal UInt16}
+    (h : evalConcat ax ts = some y) :
+    evalConcat ax (ts.map liftFp16Tensor) = some (liftFp16Tensor y) := by
+  cases ts with
+  | nil => unfold evalConcat at h; cases h
+  | cons t0 rest =>
+    unfold evalConcat at h ⊢
+    simp only [List.map_cons]
+    dsimp only at h ⊢
+    have hSh0 : (liftFp16Tensor t0).shape = t0.shape := rfl
+    have hCompatEq : (liftFp16Tensor t0 :: rest.map liftFp16Tensor).all (fun t =>
+        t.shape.length == (liftFp16Tensor t0).shape.length &&
+        t.shape.all (· > 0) &&
+        (List.range (liftFp16Tensor t0).shape.length).all fun i =>
+          i == ax || t.shape.getD i 0 == (liftFp16Tensor t0).shape.getD i 0) =
+      (t0 :: rest).all (fun t =>
+        t.shape.length == t0.shape.length &&
+        t.shape.all (· > 0) &&
+        (List.range t0.shape.length).all fun i =>
+          i == ax || t.shape.getD i 0 == t0.shape.getD i 0) := by
+      change ((t0 :: rest).map liftFp16Tensor).all _ = _
+      rw [List.all_map]
+      rfl
+    have hSumEq : (liftFp16Tensor t0 :: rest.map liftFp16Tensor).foldl
+        (fun acc t => acc + t.shape.getD ax 0) 0 =
+      (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0 := by
+      change ((t0 :: rest).map liftFp16Tensor).foldl _ 0 = _
+      rw [List.foldl_map]
+      rfl
+    split at h
+    · cases h
+    · rename_i hCond1
+      have hCond1' : (ax ≥ (liftFp16Tensor t0).shape.length || !(liftFp16Tensor t0).shape.all (· > 0)) = false := by
+        simpa [hSh0] using Bool.eq_false_iff.mpr hCond1
+      simp only [hCond1', Bool.false_eq_true, ↓reduceIte]
+      split at h
+      · cases h
+      · rename_i hCond2
+        have hCond2' : (!(liftFp16Tensor t0 :: rest.map liftFp16Tensor).all fun t =>
+            t.shape.length == (liftFp16Tensor t0).shape.length &&
+            t.shape.all (· > 0) &&
+            (List.range (liftFp16Tensor t0).shape.length).all fun i =>
+              i == ax || t.shape.getD i 0 == (liftFp16Tensor t0).shape.getD i 0) = false := by
+          rw [hCompatEq]; exact Bool.eq_false_iff.mpr hCond2
+        simp only [hCond2', Bool.false_eq_true, ↓reduceIte]
+        split at h
+        · rename_i hn0
+          have hn0' : 0 < shapeProd (liftFp16Tensor t0).shape := by simpa [hSh0] using hn0
+          rw [dite_eq_left hn0']
+          cases h
+          congr 1
+          have hOutShEq :
+              (List.range (liftFp16Tensor t0).shape.length).map (fun i =>
+                if i == ax then (liftFp16Tensor t0 :: rest.map liftFp16Tensor).foldl
+                  (fun acc t => acc + t.shape.getD ax 0) 0
+                else (liftFp16Tensor t0).shape.getD i 0) =
+              (List.range t0.shape.length).map (fun i =>
+                if i == ax then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0
+                else t0.shape.getD i 0) := by
+            simp only [hSh0, hSumEq]
+          apply tensorVal_mk_eq hOutShEq
+          intro i _ _
+          dsimp only
+          simp only [hSumEq, hSh0]
+          have hLu := concatLookup_map_liftFp16Tensor ax
+            ((unflatten ((List.range t0.shape.length).map fun k =>
+              if k == ax then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0
+              else t0.shape.getD k 0) i).getD ax 0)
+            (t0 :: rest)
+          simp only [List.map_cons] at hLu
+          rw [hLu]
+          cases concatLookup ax (t0 :: rest)
+              ((unflatten ((List.range t0.shape.length).map fun k =>
+                if k == ax then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0
+                else t0.shape.getD k 0) i).getD ax 0) with
+          | none => rfl
+          | some p =>
+            rcases p with ⟨srcT, localAx⟩
+            simp only [Option.map_some]
+            dsimp only [liftFp16Tensor]
+            split <;> (rename_i hlt; simp only [hlt, ↓reduceDIte])
+        · cases h
 
 end Vane.Proofs.E2E

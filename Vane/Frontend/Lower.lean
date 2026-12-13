@@ -13,8 +13,8 @@ public section
 
 Minimal, clean verified ONNX → CoreIR → `fuseConvActCore` → `dce` → `viewSimplify` →
 `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), supporting
-static FP16 initializers, `Relu`, `Clip`, `Sub`, `Add`, `Conv`, `GlobalAveragePool`,
-`MaxPool`, `AveragePool`, `Flatten`, and `Gemm`.
+static FP16 initializers, `Relu`, `Clip`, `Sub`, `Add`, `Mul`, `Conv`, `GlobalAveragePool`,
+`MaxPool`, `AveragePool` (with `ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, and `Concat` (`axis ∈ {1, -3}`).
 
 No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActCore` is proved bit-exact
 (`0 ULP`) in `Vane/Proofs/Fusion.lean`, and `dce`/`viewSimplify` are already composed into
@@ -88,6 +88,15 @@ def lookupActivation (opName : String) (mp : OnnxLowerMap) (name : String) :
   if isConst then
     throw s!"lowerOnnxToCore: {opName} on constant initializer '{name}' is unsupported"
   pure (vid, shape)
+
+/-- Look up a list of non-constant activation tensors in `mp`. -/
+def lookupActivations (opName : String) (mp : OnnxLowerMap) :
+    List String → Except String (List (ValueId × List Nat))
+  | [] => .ok []
+  | name :: rest => do
+    let info ← lookupActivation opName mp name
+    let tail ← lookupActivations opName mp rest
+    pure (info :: tail)
 
 /-- Look up a static FP16 constant initializer tensor in `mp`. -/
 def lookupConstTensor (opName : String) (mp : OnnxLowerMap) (name : String) :
@@ -184,7 +193,7 @@ decreasing_by
   simp only [maxMultiPassPeReduceChannels]
   omega
 
-/-- Lower a single binary PE FP16 ONNX node (`Add` or `Sub`) into a CoreIR `.elemBinary` node. -/
+/-- Lower a single binary PE FP16 ONNX node (`Add`, `Sub`, or `Mul`) into a CoreIR `.elemBinary` node. -/
 def lowerOnnxPeBinary (opName : String) (bop : ElemBinaryOp)
     (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
@@ -225,6 +234,32 @@ def lowerSub (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
 def lowerAdd (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
   lowerOnnxPeBinary "Add" .add nextVid mp nd
+
+/-- Lower an ONNX `Mul` node into a CoreIR `.elemBinary .mul` node. -/
+def lowerMul (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
+  lowerOnnxPeBinary "Mul" .mul nextVid mp nd
+
+/-- Lower a 4D channel-axis ONNX `Concat` node (`axis ∈ {1, -3}`, `≥ 2` inputs) into a single
+    CoreIR `.concat 1` node. -/
+def lowerConcat (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size < 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Concat expects >= 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let _ ← parseOnnxConcatAxis nd.attributes.toList
+  let outName := nd.outputs[0]!
+  checkOutFresh "Concat" mp outName
+  let inInfos ← lookupActivations "Concat" mp nd.inputs.toList
+  let outShape ← resolveOnnxConcat (inInfos.map Prod.snd)
+  let outVid := nextVid
+  let outTy : TensorType := { shape := outShape.toArray, dtype := .fp16 }
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .concat 1
+    inputs := (inInfos.map Prod.fst).toArray
+    outputs := #[(outVid, outTy)]
+  }
+  pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
 
 /-- Lower an ONNX `Relu` node into a CoreIR `.lut .relu` node. -/
 def lowerRelu (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
@@ -432,7 +467,7 @@ def lowerPool (kind : PoolKind) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNo
   checkOutFresh opName mp outName
   let (inVid, inShape) ← lookupActivation opName mp nd.inputs[0]!
   let (c, h, w) ← expectShape1CHW opName inShape
-  let attrs ← parseOnnxPoolAttrs opName kind nd.attributes.toList
+  let attrs ← parseOnnxPoolAttrsWithCeil opName kind nd.attributes.toList
   let resolved ← resolveOnnxPool opName kind attrs inShape
   let inD : TensorDims := { c := c, h := h, w := w }
   let pspec : PoolSpec := {
@@ -464,12 +499,14 @@ def lowerOnnxNode (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap
   | "Clip" => lowerClip inits nextVid mp nd
   | "Sub" => lowerSub nextVid mp nd
   | "Add" => lowerAdd nextVid mp nd
+  | "Mul" => lowerMul nextVid mp nd
   | "Conv" => lowerConv nextVid mp nd
   | "GlobalAveragePool" => lowerGlobalAveragePool nextVid mp nd
   | "MaxPool" => lowerPool .max nextVid mp nd
   | "AveragePool" => lowerPool .avg nextVid mp nd
   | "Flatten" => lowerFlatten nextVid mp nd
   | "Gemm" => lowerGemm inits nextVid mp nd
+  | "Concat" => lowerConcat nextVid mp nd
   | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
 
 /-- Lower a topological list of ONNX nodes into CoreIR nodes. -/
