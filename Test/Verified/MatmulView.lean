@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Test.Verified.Common
 import Vane.Backend.ValidateDag
+import Vane.IR.Passes.Decompose
 
 open Vane.Binary
 open Vane.Float16
@@ -19,8 +20,6 @@ open Vane.Ane
 open Vane.Backend.ValidateDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 

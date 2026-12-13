@@ -17,9 +17,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 -- ===========================================================================
 -- Milestone 5B Tests: Pooling, Reductions, L2 PE2 Broadcast, Verifier Tampers
@@ -42,7 +39,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
       for (op, dims, kh, kw, sh, sw, pad, excl) in cases do
         let c ← compilePool { target := tgt, op := op, dims := dims, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl }
         if c.backend != .pePool then
-          throw s!"expected pePool backend, got {c.backend.name}"
+          throw s!"expected pePool backend, got {repr c.backend}"
         let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
         if s.pePool != 1 then
           throw s!"expected 1 pePool task, got {repr s}"
@@ -113,7 +110,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
       for (op, dims, kh, kw, sh, sw, pad, excl) in cases do
         let c ← compilePool { target := tgt, op := op, dims := dims, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl }
         if c.backend != .nePool then
-          throw s!"expected nePool backend, got {c.backend.name}"
+          throw s!"expected nePool backend, got {repr c.backend}"
         if c.info.kernelSection.isSome then
           throw "weightless nePool must have zero __KERN_0"
         let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
@@ -122,7 +119,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
       -- Global pool fast-path: 8x8 valid on 8x8 input lowers to peReduce [H, W]
       let gap ← compilePool { target := tgt, op := .avg, dims := { c := 32, h := 8, w := 8 }, kh := 8, kw := 8, sh := 1, sw := 1, pad := .valid }
       if gap.backend != .peReduceGlobal || gap.outDims != { c := 32, h := 1, w := 1 } then
-        throw s!"expected peReduceGlobal 32x1x1, got {gap.backend.name} {repr gap.outDims}"
+        throw s!"expected peReduceGlobal 32x1x1, got {repr gap.backend} {repr gap.outDims}"
       let sGap ← verifyHwxTasksSummary gap.hwx gap.info (requireKnownTask := true)
       if sGap.peReduce != 1 then
         throw s!"expected 1 peReduce task for global avg_pool, got {repr sGap}"

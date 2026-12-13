@@ -17,9 +17,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 -- ===========================================================================
 -- Milestone 5D Tests: Dynamic MatMul, Multi-Head SDPA, Full Transformer Block,

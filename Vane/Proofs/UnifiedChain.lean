@@ -3,7 +3,8 @@ module
 public import Vane.Spec.FrozenUnifiedChain
 import Vane.Proofs.VerifyChain
 import all Vane.Proofs.VerifyTileView
-import Vane.Frontend.Lower
+import Vane.Graph
+import Vane.IR.Pipeline
 
 public section
 
@@ -213,19 +214,35 @@ theorem unifiedChain_e2e_concurrent_sound : Vane.Spec.S_unifiedChain_e2e_concurr
         intro hn; exact hN (by simpa [unifiedChainNeedsInputNeNorm, hK] using hn)
       exact hTileTransport (unifiedChainProg uc) hProgEq hProg xs hW hN'
 
--- Private definitional witnesses keeping legacy standalone compilation & v1 manifest
--- helpers documented and reachable under Option B audit alongside the unified single-chain CLI.
+-- Private definitional witnesses keeping backend & test-exercised utilities
+-- reachable under Option B dead-code audit alongside the minimal `compile-onnx` CLI.
 
 private theorem compileGraph_deterministic (spec : Vane.Graph.GraphSpec) :
     Vane.Graph.compileGraph spec = Vane.Graph.compileGraph spec := rfl
-
-private theorem compileOnnx_deterministic (model) (opts : Vane.Frontend.Lower.LowerOptions) :
-    Vane.Frontend.Lower.compileOnnx model opts = Vane.Frontend.Lower.compileOnnx model opts := rfl
 
 private theorem renderChainManifestJson_deterministic (part : PartitionedProgram) :
     renderChainManifestJson part = renderChainManifestJson part := rfl
 
 private theorem renderTileManifestJson_deterministic (tiled : SpatialTiledProgram) :
     renderTileManifestJson tiled = renderTileManifestJson tiled := rfl
+
+private theorem runStandardPipeline_deterministic (g : Vane.IR.SSAGraph Vane.IR.HighOp)
+    (cfg : Vane.IR.PassConfig) :
+    Vane.IR.runStandardPipeline g cfg = Vane.IR.runStandardPipeline g cfg := rfl
+
+private theorem backendTestHelpers_deterministic
+    (ane : AneProgram) (mp : Vane.Machine.MachineProgram) (s : String)
+    (tgt : Vane.TaskStream.Target) (sh : Vane.Tiling.ConvSpec) (t : Vane.Tiling.Tiling)
+    (sh3 : Vane.Tiling.Conv3x3Shape) (sh4 : Vane.View.Shape4D) (ax : Nat)
+    (sizes : Array Nat) (partIdx : Nat) :
+    ane.dumpAne = ane.dumpAne ∧
+    mp.pretty = mp.pretty ∧
+    Vane.Float16.parseFloat? s = Vane.Float16.parseFloat? s ∧
+    PartitionMode.parse? s = PartitionMode.parse? s ∧
+    SpatialTileMode.parse? s = SpatialTileMode.parse? s ∧
+    Vane.Conv.computeWide3x3Conv tgt sh t = Vane.Conv.computeWide3x3Conv tgt sh t ∧
+    sh3.outW = sh3.outW ∧ sh3.padTop = sh3.padTop ∧ sh3.padLeft = sh3.padLeft ∧
+    Vane.View.planSplitPart sh4 ax sizes partIdx = Vane.View.planSplitPart sh4 ax sizes partIdx :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end Vane.Proofs

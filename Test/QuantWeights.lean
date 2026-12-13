@@ -17,9 +17,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 -- ===========================================================================
 -- Milestone 8A Tests: Native NE Weight Quantization (int8, uint8, int4, uint4, pal*)

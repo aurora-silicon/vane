@@ -222,13 +222,15 @@ def viewStrides (x y : Array Nat) : Option (Array Nat) := Id.run do
   let mut xi : Nat := 0
   let mut yi : Nat := 0
 
-  while xi < xNon1.size && yi < yNon1.size do
+  for _ in [:xNon1.size + yNon1.size] do
+    if !(xi < xNon1.size && yi < yNon1.size) then break
     let mut xEnd := xi
     let mut yEnd := yi
     let mut px := xNon1[xi]!.2.1
     let mut py := yNon1[yi]!.2
 
-    while px != py do
+    for _ in [:xNon1.size + yNon1.size] do
+      if px == py then break
       if px < py then
         xEnd := xEnd + 1
         if xEnd >= xNon1.size then
@@ -243,6 +245,8 @@ def viewStrides (x y : Array Nat) : Option (Array Nat) := Id.run do
         if yEnd >= yNon1.size then
           return none
         py := py * yNon1[yEnd]!.2
+    if px != py then
+      return none
 
     let mut curSt := xNon1[xEnd]!.2.2
     let yGroupLen := yEnd - yi + 1
@@ -634,7 +638,8 @@ def chooseViewTaskPlan
           let mut lo : Nat := 1
           let mut hi : Nat := cp.h - 1
           let mut best : Option (Nat × Nat × Nat × Nat × Bool) := none
-          while lo <= hi do
+          for _ in [:64] do
+            if !(lo <= hi) then break
             let mid := (lo + hi) / 2
             match viewStageBasesForTh target cp probe occupied mid with
             | some (sb, rb, pk, dir) =>

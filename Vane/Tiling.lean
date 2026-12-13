@@ -27,11 +27,6 @@ def name : Conv3x3Mode → String
   | .dense => "dense"
   | .depthwise => "depthwise"
 
-def parse? : String → Option Conv3x3Mode
-  | "dense" => some .dense
-  | "depthwise" => some .depthwise
-  | _ => none
-
 end Conv3x3Mode
 
 /-- Padding mode for single-task and stripped fp16 convolution (`same`, `valid`, `strip pt pb`, or `explicit pt pl pb pr`). -/
@@ -49,11 +44,6 @@ def name : PadMode → String
   | .valid => "valid"
   | .strip pt pb => s!"strip({pt},{pb})"
   | .explicit pt pl pb pr => s!"explicit({pt},{pl},{pb},{pr})"
-
-def parse? : String → Option PadMode
-  | "same" => some .same
-  | "valid" => some .valid
-  | _ => none
 
 end PadMode
 
@@ -332,7 +322,8 @@ def groupOutputBlocksConv (sh : ConvSpec) (t : Tiling) (g : Nat) : Array (Nat ×
     Id.run do
       let mut blocks : Array (Nat × Nat) := #[]
       let mut o := g
-      while o < sh.cout do
+      for _ in [:sh.cout] do
+        if !(o < sh.cout) then break
         blocks := blocks.push (o, 1)
         o := o + 16
       return blocks
@@ -916,11 +907,8 @@ def outH (sh : Conv3x3Shape) : Nat := sh.toConvSpec.outH
 def outW (sh : Conv3x3Shape) : Nat := sh.toConvSpec.outW
 def padTop (sh : Conv3x3Shape) : Nat := sh.toConvSpec.padTop
 def padLeft (sh : Conv3x3Shape) : Nat := sh.toConvSpec.padLeft
-def cropW (sh : Conv3x3Shape) : Nat := sh.toConvSpec.cropW
-def cropH (sh : Conv3x3Shape) : Nat := sh.toConvSpec.cropH
 end Conv3x3Shape
 
-def effOcg (sh : Conv3x3Shape) (t : Tiling) : Nat := effOcgConv sh.toConvSpec t
 def l2UseBytes3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Nat := l2UseBytesConv target sh.toConvSpec t
 def chooseConv3x3Tiling (target : Target) (sh : Conv3x3Shape) : Except String Tiling := chooseConvTiling target sh.toConvSpec
 

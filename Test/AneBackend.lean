@@ -20,10 +20,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 
 -- ============================================================================
 -- Milestone C2: AneIR, Rolling L2 Cascades, MachineIR, Selective Spill & Multi-I/O
@@ -39,62 +35,11 @@ open Vane.Backend.Cascade
 open Vane.Backend.MemoryPlan
 open Vane.Backend.SyncAndEmit
 
-private def compileOnnxBytes (bytes : ByteArray) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
-  compileOnnx (← parseVerifiedOnnx bytes) opts
-
 private def mkFp16Weights (n : Nat) (val : UInt16 := 0x3400) : ByteArray :=
   u16ArrayToBytes (Array.replicate n val)
 
 public def runAneBackendTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
-
-  -- 1. Multi-output ONNX models (homogeneous & heterogeneous shapes) packed into single ABI v3 HWX output surface (H16 & H17)
-  tasks := tasks.push (fun () => checkOk "c2 multi-output onnx: 1-in 2-out (homogeneous & heterogeneous) pack into single ABI v3 output surface (H16 & H17)" (do
-    let w1 := Array.replicate (16 * 16 * 1 * 1) 0.125
-    let w2 := Array.replicate (8 * 16 * 3 * 3) 0.0625
-    -- 1a. Homogeneous (H=8, W=8): [1,16,8,8] + [1,8,8,8] -> packed [1,24,8,8]
-    let gHomo := pbGraph "multi_out_onnx_homo"
-      #[pbVI "x" #[1, 16, 8, 8]]
-      #[pbVI "y0" #[1, 16, 8, 8], pbVI "y1" #[1, 8, 8, 8]]
-      #[pbF32Tensor "w1" #[16, 16, 1, 1] w1, pbF32Tensor "w2" #[8, 16, 3, 3] w2]
-      #[pbNode "Conv" "conv1" #["x", "w1"] #["c1"],
-        pbNode "Relu" "relu0" #["c1"] #["y0"],
-        pbNode "Conv" "conv2" #["x", "w2"] #["y1"] #[pbAttrInts "pads" #[1, 1, 1, 1]]]
-    let mHomo := pbWrapModel 17 gHomo
-    -- 1b. Heterogeneous (H,W): [1,16,8,8] + [1,8,3,3] (stride-2 valid conv3x3) -> packed [1,cPack,hPack,32]
-    let gHetero := pbGraph "multi_out_onnx_hetero"
-      #[pbVI "x" #[1, 16, 8, 8]]
-      #[pbVI "y0" #[1, 16, 8, 8], pbVI "y1" #[1, 8, 3, 3]]
-      #[pbF32Tensor "w1" #[16, 16, 1, 1] w1, pbF32Tensor "w2" #[8, 16, 3, 3] w2]
-      #[pbNode "Conv" "conv1" #["x", "w1"] #["c1"],
-        pbNode "Relu" "relu0" #["c1"] #["y0"],
-        pbNode "Conv" "conv2" #["x", "w2"] #["y1"] #[pbAttrInts "pads" #[0, 0, 0, 0], pbAttrInts "strides" #[2, 2]]]
-    let mHetero := pbWrapModel 17 gHetero
-    let cases : Array (String × ByteArray × Target) := #[
-      ("homo", mHomo, .h16), ("homo", mHomo, .h17),
-      ("hetero", mHetero, .h16), ("hetero", mHetero, .h17)
-    ]
-    runChecks parallel (cases.map fun (tag, mBytes, tgt) => fun () => do
-      let co ← compileOnnxBytes mBytes { target := tgt }
-      if co.lowered.summary.outputs.size != 2 then
-        throw s!"{tag}/{tgt.name}: expected 2 lowered outputs, got {co.lowered.summary.outputs.size}"
-      if co.machineProgram.outputs.size != 2 then
-        throw s!"{tag}/{tgt.name}: expected 2 logical OutputSlots, got {co.machineProgram.outputs.size}"
-      if co.machineProgram.outputSurfaces.size != 1 then
-        throw s!"{tag}/{tgt.name}: expected 1 ABI v3 HWX output surface, got {co.machineProgram.outputSurfaces.size}"
-      let outSurfs := co.compiled.info.surfaces.filter fun s => s.direction == .output
-      if outSurfs.size != 1 || co.compiled.info.surfaces.size != 2 then
-        throw s!"{tag}/{tgt.name}: expected 1 HWX output surface & 2 total surfaces, got out={outSurfs.size} total={co.compiled.info.surfaces.size}"
-      let sl0 := co.machineProgram.outputs[0]!
-      let sl1 := co.machineProgram.outputs[1]!
-      if sl0.byteOffset != 0 || sl1.byteOffset < sl0.byteSize || sl1.byteOffset % 64 != 0 ||
-          sl1.byteOffset + sl1.byteSize > outSurfs[0]!.span.toNat then
-        throw s!"{tag}/{tgt.name}: invalid packed output layout {repr sl0} / {repr sl1} vs span {outSurfs[0]!.span}"
-      let summary ← verifyHwxTasksSummary co.compiled.hwx co.compiled.info (requireKnownTask := true)
-      if summary.total != co.compiled.taskCount then
-        throw s!"{tag}/{tgt.name}: verified task count mismatch"
-      validateSectionsWithInfo co.compiled.info co.compiled.sections)
-  ))
 
   -- 2. Multi-output GraphSpec: 2-in 2-out + 3-in 3-out KV-cache-style block (4 ABI v3 surfaces!) + negative 4-input rejection
   tasks := tasks.push (fun () => checkOk "c2 multi-output graph: 2-in 2-out & 3-in 3-out KV-cache GraphSpecs verify on H16 & H17" (do

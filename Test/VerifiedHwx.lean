@@ -267,30 +267,20 @@ private def testDiskBundleWriters : IO TestResult := do
       | .error e => return { name := name, passed := false, detail := s!"sealUnifiedSingle failed: {e}" }
     let some vh := uc.stageHwx[0]?
       | return { name := name, passed := false, detail := "empty VerifiedUnifiedChain" }
-    let lutPayload ← match buildLutTable .relu6 with
-      | .ok lp => pure lp
-      | .error e => return { name := name, passed := false, detail := s!"buildLutTable failed: {e}" }
 
     let tmpDir ← IO.FS.createTempDir
     try
-      -- 1. writeVerifiedHwxBundle with optional lut.bin (no on-disk LOAD section files!)
-      let compiledDir := tmpDir / "compiled_with_lut"
-      let compiledManifest := "{\"op\":\"pe\",\"target\":\"h16\"}\n"
-      writeVerifiedHwxBundle compiledDir uc compiledManifest (some lutPayload.bytes)
+      -- Sole sanctioned writer: writeVerifiedUnifiedChain (no on-disk LOAD section files!)
+      let compiledDir := tmpDir / "compiled_chain"
+      let _ ← writeVerifiedUnifiedChain compiledDir uc
       assertBinEq (compiledDir / "program.hwx") vh.hwx "compiled/program.hwx"
-      assertBinEq (compiledDir / "lut.bin") lutPayload.bytes "compiled/lut.bin"
-      assertTextEq (compiledDir / "manifest.json") compiledManifest "compiled/manifest.json"
+      if !(← (compiledDir / "chain.json").pathExists) then
+        throw (IO.userError "compiled: missing chain.json")
+      if !(← (compiledDir / "manifest.json").pathExists) then
+        throw (IO.userError "compiled: missing manifest.json")
       for secFile in #["generic.bin", "operation.bin", "procedure.bin", "text-properties.bin"] do
         if ← (compiledDir / secFile).pathExists then
           throw (IO.userError s!"compiled: unexpected on-disk section file '{secFile}'")
-
-      -- 2. writeVerifiedHwxBundle without lut.bin
-      let noLutDir := tmpDir / "compiled_no_lut"
-      writeVerifiedHwxBundle noLutDir uc compiledManifest none
-      assertBinEq (noLutDir / "program.hwx") vh.hwx "compiled_no_lut/program.hwx"
-      assertTextEq (noLutDir / "manifest.json") compiledManifest "compiled_no_lut/manifest.json"
-      if ← (noLutDir / "lut.bin").pathExists then
-        throw (IO.userError "compiled_no_lut: unexpected lut.bin written when lutBytes? = none")
     finally
       IO.FS.removeDirAll tmpDir
 
