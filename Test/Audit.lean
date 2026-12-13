@@ -37,7 +37,7 @@ It also checks:
    constant declared in ANY `Vane.*` module — including compiler-generated
    auxiliaries (recursive helpers, pattern-match auxiliaries), typeclass
    instances, verifier decoders, inductive types, constructors, and recursors —
-   stopping recursion ONLY at the explicit 8-entry `closureStopList` of
+   stopping recursion ONLY at the explicit `closureStopList` of
    production functions under proof, and checks the canonical framed SHA-256
    digest against the pinned value.
 -/
@@ -491,7 +491,7 @@ typeclass instances, verifier decoders, inductives, constructors, and recursors)
 def requiredClosureHashes : List (Name × String) := [
   -- Single unbroken top-level ONNX -> HWX soundness theorem:
   --   Vane.Proofs.E2E.compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound
-  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "9deb027a3bd5c62704ba885a0e5b8b7d1519a5daaa5d2c64dc05d7e23320a1b6")
+  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "48f5adb7a23e6645fcb0447e057f157616234e6dd4d515305e22603dec9180c0")
 ]
 
 structure Report where
@@ -1301,12 +1301,12 @@ def checkOnnxImportsPure (mods : Array (Name × Array Import)) : Array String :=
     if onnxDirectImportAllowlist.contains m then continue
     for imp in imps do
       if imp.module == `Vane.Frontend.Onnx then
-        errs := errs.push s!"{m}: forbidden direct import of Vane.Frontend.Onnx (must use Vane.Frontend.VerifiedOnnxModel)"
+        errs := errs.push s!"{m}: forbidden direct import of Vane.Frontend.Onnx (must use Vane.Frontend.Lower)"
   return errs
 
 /-- Guard 4b: Zero constant references to `Vane.Frontend.Onnx.{OnnxModel, OnnxGraph, OnnxNode,
-loadOnnx, parseOnnx, ProtoCursor}` (exact or prefix, including `OnnxNode.opType`) outside
-`{Vane.Frontend.Onnx, Vane.Frontend.VerifiedOnnxModel, Vane.Spec.*, Vane.Proofs.*}`. -/
+parseOnnx, ProtoCursor}` (exact or prefix, including `OnnxNode.opType`) outside
+`{Vane.Frontend.Onnx, Vane.Frontend.Lower, Vane.Spec.*, Vane.Proofs.*}`. -/
 def checkOnnxRefsPure (decls : Array (Name × Name × Array Name)) : Array String := Id.run do
   let mut errs : Array String := #[]
   for (m, declName, refs) in decls do
@@ -1314,7 +1314,7 @@ def checkOnnxRefsPure (decls : Array (Name × Name × Array Name)) : Array Strin
     if onnxRawSymbolAllowlist.contains m then continue
     for r in refs do
       if isRawOnnxSymbol r then
-        errs := errs.push s!"{m}: {privateToUserName declName} references forbidden raw ONNX symbol {r} (must use Vane.Frontend.VerifiedOnnxModel)"
+        errs := errs.push s!"{m}: {privateToUserName declName} references forbidden raw ONNX symbol {r} (must use Vane.Frontend.Lower)"
   return errs
 
 /-- Guard 5: Forbid parser/macro/elab/notation `.olean` extensions, direct or transitive
@@ -1378,9 +1378,9 @@ def checkCliInspectStrLitsPure (strLits : Array (Name × String)) : Array String
         errs := errs.push s!"Vane.Cli.Inspect: {u} contains forbidden target artifact `{b}` in string literal {repr lit}"
   return errs
 
-/-- Guard 6c: `Vane.Cli.Emit` exported non-private declarations must be EXACTLY the 2 sanctioned
-sealed writers (`cliEmitSanctionedPublic`), each pinned to its exact arity, explicit parameter
-types, and exact return type (`IO Unit` or `IO (Nat × String)`), with zero `export` aliases
+/-- Guard 6c: `Vane.Cli.Emit` exported non-private declarations must be EXACTLY the sanctioned
+sealed writer (`cliEmitSanctionedPublic`), pinned to its exact arity, explicit parameter
+types, and exact return type (`IO Unit`), with zero `export` aliases
 (`Lean.aliasExtension`). -/
 def checkCliEmitPublicPure (publicDecls : Array (Name × Expr)) (emitHasAliases : Bool) : Array String := Id.run do
   let mut errs : Array String := #[]
@@ -1827,47 +1827,47 @@ def boundariesSelfTest : Except String Unit := do
     { module := m, importAll := all, isExported := exp, isMeta := meta_ }
 
   -- 1. Import-all gate
-  assertNoErr "importAll private in Vane.Proofs.Frontend" <|
-    checkImportAllPure #[(`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := false)])]
+  assertNoErr "importAll private in Vane.Proofs.E2E" <|
+    checkImportAllPure #[(`Vane.Proofs.E2E, #[mkImp `Vane.Frontend.Lower (all := true) (exp := false)])]
   assertErrContains "importAll in Main"
-    (checkImportAllPure #[(`Main, #[mkImp `Vane.VerifiedHwx (all := true) (exp := false)])])
-    "Main: forbidden `import all Vane.VerifiedHwx`"
-  assertErrContains "importAll in Vane.Cli.Graph"
-    (checkImportAllPure #[(`Vane.Cli.Graph, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := false)])])
-    "Vane.Cli.Graph: forbidden `import all Vane.Frontend.VerifiedOnnxModel`"
+    (checkImportAllPure #[(`Main, #[mkImp `Vane.UnifiedChain (all := true) (exp := false)])])
+    "Main: forbidden `import all Vane.UnifiedChain`"
+  assertErrContains "importAll in Vane.Cli.Inspect"
+    (checkImportAllPure #[(`Vane.Cli.Inspect, #[mkImp `Vane.Frontend.Lower (all := true) (exp := false)])])
+    "Vane.Cli.Inspect: forbidden `import all Vane.Frontend.Lower`"
   assertErrContains "importAll in Vane.Proofs root"
-    (checkImportAllPure #[(`Vane.Proofs, #[mkImp `Vane.VerifiedHwx (all := true) (exp := false)])])
-    "Vane.Proofs: forbidden `import all Vane.VerifiedHwx`"
-  assertErrContains "public importAll in Vane.Proofs.Frontend"
-    (checkImportAllPure #[(`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := true)])])
+    (checkImportAllPure #[(`Vane.Proofs, #[mkImp `Vane.UnifiedChain (all := true) (exp := false)])])
+    "Vane.Proofs: forbidden `import all Vane.UnifiedChain`"
+  assertErrContains "public importAll in Vane.Proofs.E2E"
+    (checkImportAllPure #[(`Vane.Proofs.E2E, #[mkImp `Vane.Frontend.Lower (all := true) (exp := true)])])
     "forbidden exported/meta `import all"
-  assertErrContains "meta importAll in Vane.Proofs.Frontend"
-    (checkImportAllPure #[(`Vane.Proofs.Frontend, #[mkImp `Vane.Frontend.VerifiedOnnxModel (all := true) (exp := false) (meta_ := true)])])
+  assertErrContains "meta importAll in Vane.Proofs.E2E"
+    (checkImportAllPure #[(`Vane.Proofs.E2E, #[mkImp `Vane.Frontend.Lower (all := true) (exp := false) (meta_ := true)])])
     "forbidden exported/meta `import all"
 
   -- 2. Vane.Proofs isolation gate
   assertNoErr "proofs isolation valid" <|
     checkProofsIsolationPure #[
       (`Vane, #[mkImp `Vane.Proofs]),
-      (`Vane.Proofs, #[mkImp `Vane.Proofs.Frontend]),
+      (`Vane.Proofs, #[mkImp `Vane.Proofs.E2E]),
       (`Vane.Proofs.A, #[mkImp `Vane.Proofs.B]),
-      (`Vane.Cli.Graph, #[mkImp `Vane.Frontend.Lower])
+      (`Vane.Cli.Inspect, #[mkImp `Vane.Frontend.Lower])
     ]
   assertErrContains "Main imports Vane.Proofs"
     (checkProofsIsolationPure #[(`Main, #[mkImp `Vane.Proofs])])
     "Main: forbidden import of proof module Vane.Proofs"
-  assertErrContains "Main imports Vane.Proofs.Bridge"
-    (checkProofsIsolationPure #[(`Main, #[mkImp `Vane.Proofs.Bridge])])
-    "Main: forbidden import of proof module Vane.Proofs.Bridge"
-  assertErrContains "Vane.Cli.Graph imports Vane.Proofs.Bridge"
-    (checkProofsIsolationPure #[(`Vane.Cli.Graph, #[mkImp `Vane.Proofs.Bridge])])
-    "Vane.Cli.Graph: forbidden import of proof module Vane.Proofs.Bridge"
+  assertErrContains "Main imports Vane.Proofs.E2E"
+    (checkProofsIsolationPure #[(`Main, #[mkImp `Vane.Proofs.E2E])])
+    "Main: forbidden import of proof module Vane.Proofs.E2E"
+  assertErrContains "Vane.Cli.Inspect imports Vane.Proofs.E2E"
+    (checkProofsIsolationPure #[(`Vane.Cli.Inspect, #[mkImp `Vane.Proofs.E2E])])
+    "Vane.Cli.Inspect: forbidden import of proof module Vane.Proofs.E2E"
   assertErrContains "Vane.Frontend.Lower imports Vane.Proofs"
     (checkProofsIsolationPure #[(`Vane.Frontend.Lower, #[mkImp `Vane.Proofs])])
     "Vane.Frontend.Lower: forbidden import of proof module Vane.Proofs"
-  assertErrContains "Vane.Evil imports Vane.Proofs.Bridge"
-    (checkProofsIsolationPure #[(`Vane.Evil, #[mkImp `Vane.Proofs.Bridge])])
-    "Vane.Evil: forbidden import of proof module Vane.Proofs.Bridge"
+  assertErrContains "Vane.Evil imports Vane.Proofs.E2E"
+    (checkProofsIsolationPure #[(`Vane.Evil, #[mkImp `Vane.Proofs.E2E])])
+    "Vane.Evil: forbidden import of proof module Vane.Proofs.E2E"
   assertErrContains "Main imports umbrella Vane"
     (checkProofsIsolationPure #[(`Main, #[mkImp `Vane])])
     "Main: forbidden import of umbrella module Vane"
@@ -1975,16 +1975,16 @@ def boundariesSelfTest : Except String Unit := do
     checkCliFsWritesPure #[
       (`Vane.Cli.Emit, `Vane.Cli.writeBundleFiles, #[`IO.FS.writeBinFile, `IO.FS.writeFile]),
       (`Vane.Cli.Inspect, `Vane.Cli.cmdSimHwx, #[`IO.FS.writeBinFile]),
-      (`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.readFile])
+      (`Vane.Cli.Other, `Vane.Cli.cmdOther, #[`IO.FS.readFile])
     ]
-  assertErrContains "Graph writeFile rejected"
-    (checkCliFsWritesPure #[(`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.writeFile])])
+  assertErrContains "Other CLI writeFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Other, `Vane.Cli.cmdOther, #[`IO.FS.writeFile])])
     "forbidden disk-write primitive `IO.FS.writeFile`"
   assertErrContains "Main writeBinFile rejected"
     (checkCliFsWritesPure #[(`Main, `main, #[`IO.FS.writeBinFile])])
     "forbidden disk-write primitive `IO.FS.writeBinFile`"
-  assertErrContains "Inspect deleted cmdSections writeBinFile rejected"
-    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdSections, #[`IO.FS.writeBinFile])])
+  assertErrContains "Inspect non-simHwx writeBinFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdOther, #[`IO.FS.writeBinFile])])
     "forbidden disk-write primitive `IO.FS.writeBinFile`"
   assertErrContains "Inspect cmdSimHwx writeFile rejected"
     (checkCliFsWritesPure #[(`Vane.Cli.Inspect, `Vane.Cli.cmdSimHwx, #[`IO.FS.writeFile])])
@@ -1998,8 +1998,8 @@ def boundariesSelfTest : Except String Unit := do
   assertErrContains "Vane.Evil IO.Process.output rejected"
     (checkCliFsWritesPure #[(`Vane.Evil, `Vane.Evil.shell, #[`IO.Process.output])])
     "forbidden disk-write primitive `IO.Process.output`"
-  assertErrContains "Vane.Cli.Graph createTempFile rejected"
-    (checkCliFsWritesPure #[(`Vane.Cli.Graph, `Vane.Cli.cmdCompileGraph, #[`IO.FS.createTempFile])])
+  assertErrContains "Vane.Cli.Other createTempFile rejected"
+    (checkCliFsWritesPure #[(`Vane.Cli.Other, `Vane.Cli.cmdOther, #[`IO.FS.createTempFile])])
     "forbidden disk-write primitive `IO.FS.createTempFile`"
   assertNoErr "Inspect strLits valid" <|
     checkCliInspectStrLitsPure #[

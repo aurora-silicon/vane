@@ -202,7 +202,7 @@
             touch $out
           '';
 
-          # Fast compiled-.olean boundary and repo-pin gate: 5-module Vane.Verify
+          # Fast compiled-.olean boundary and repo-pin gate: 6-module Vane.Verify
           # TCB, import-all gate, Vane.Proofs isolation, 0-legacy ONNX seal, CLI
           # emit gate, no syntax/macro/elab/bv_decide, EVIDENCE.md, and
           # spec-pins.sha256 (cross-checked with sha256sum -c).
