@@ -708,10 +708,6 @@ func ExecuteTiled(
 		resolvedInput = input
 	}
 
-	if err := ValidateFP16Inputs([][]byte{resolvedInput}, manifest.RequiresNonNaNInputs, manifest.RequiresNeNormInputs, "tile input"); err != nil {
-		return nil, TiledReport{}, err
-	}
-
 	var resolvedAltInput []byte
 	if opts.AltInput != nil {
 		if runs < 2 {
@@ -721,12 +717,9 @@ func ExecuteTiled(
 			return nil, TiledReport{}, fmt.Errorf("alt-input size mismatch: got %d, expected %d", len(opts.AltInput), fullInBytes)
 		}
 		resolvedAltInput = opts.AltInput
-		if err := ValidateFP16Inputs([][]byte{resolvedAltInput}, manifest.RequiresNonNaNInputs, manifest.RequiresNeNormInputs, "tile alt-input"); err != nil {
-			return nil, TiledReport{}, err
-		}
 	}
 
-	// Phase 1: Host-side HWX loading and chip consistency validation before opening any fd.
+	// Phase 1: Host-side HWX/manifest loading and chip consistency validation before opening any fd.
 	type preparedProgram struct {
 		spec     TileProgramSpec
 		asset    hwxAsset
@@ -736,6 +729,8 @@ func ExecuteTiled(
 	prepared := make([]preparedProgram, len(manifest.Programs))
 	progByName := make(map[string]int, len(manifest.Programs))
 	var expectedChip uint32
+	effReqNonNaN := manifest.RequiresNonNaNInputs
+	effReqNeNorm := manifest.RequiresNeNormInputs
 	for i, ps := range manifest.Programs {
 		progByName[ps.Name] = i
 		_, _, inBytes, err := checkedSurfaceLayout(manifest.Input.C, ps.InH, ps.InW, 0)
@@ -758,11 +753,33 @@ func ExecuteTiled(
 				ps.Name, asset.expectedChip, expectedChip, manifest.Programs[0].Name)
 		}
 
+		if ps.Manifest != "" {
+			manPath := resolveRelativePath(manifest.BaseDir, ps.Manifest)
+			progMeta, err := LoadStageManifestMeta(manPath)
+			if err != nil {
+				return nil, TiledReport{}, fmt.Errorf("program %q: %w", ps.Name, err)
+			}
+			effReqNonNaN = effReqNonNaN || progMeta.RequiresNonNaNInputs
+			effReqNeNorm = effReqNeNorm || progMeta.RequiresNeNormInputs
+		}
+
 		prepared[i] = preparedProgram{
 			spec:     ps,
 			asset:    asset,
 			inBytes:  inBytes,
 			outBytes: outBytes,
+		}
+	}
+
+	// Validate full-frame primary/alt inputs against effective FP16 preconditions
+	// (OR across chain.json and every tile program's manifest.json) BEFORE opening
+	// any /dev/accel device or loading any HWX program onto the ANE.
+	if err := ValidateFP16Inputs([][]byte{resolvedInput}, effReqNonNaN, effReqNeNorm, "tile input"); err != nil {
+		return nil, TiledReport{}, err
+	}
+	if resolvedAltInput != nil {
+		if err := ValidateFP16Inputs([][]byte{resolvedAltInput}, effReqNonNaN, effReqNeNorm, "tile alt-input"); err != nil {
+			return nil, TiledReport{}, err
 		}
 	}
 

@@ -244,6 +244,12 @@ def sealUnifiedSingle
   let part ← wrapSingleStagePartitioned prog compiled finalAne
   sealUnifiedPartitioned prog part
 
+/-- `true` iff `s` is a safe single path component for on-disk bundle subdirectories
+    (non-empty, not `.` or `..`, and contains no path separators or NUL). -/
+private def isSafeBundleComponent (s : String) : Bool :=
+  !s.isEmpty && s != "." && s != ".." &&
+  !(s.any fun c => c == '/' || c == '\\' || c.toNat == 0)
+
 /-- Seal a 2D spatially tiled program (including all 6 spatial view macros) into a
     `VerifiedUnifiedChain` via `verifyAndSealTiledWithViews` + `sealHwxWithTarget`.
     Always fails closed. -/
@@ -252,16 +258,20 @@ def sealUnifiedSpatialTiled (prog : AneProgram) (tiled : SpatialTiledProgram) :
   match verifyAndSealTiledWithViews prog tiled with
   | .error e => .error e
   | .ok vt =>
-    match sealTileProgHwxArrayAux vt.prog.graph.target vt.tiled.programs 0 (Nat.zero_le _)
-        (Array.mkEmpty vt.tiled.programs.size) (by simp) (fun j hj _ => by simp at hj) with
-    | .error e => .error e
-    | .ok ⟨sealed, hProp⟩ =>
-      .ok (VerifiedUnifiedChain.mk (.spatialTile vt) sealed hProp.1
-        (fun i hi => by
-          have hLt : i < vt.tiled.programs.size := hProp.1 ▸ hi
-          simp only [unifiedChainKindSlotHwx?, Array.getElem?_eq_getElem hLt, Option.map_some]
-          exact congrArg some (hProp.2 i hi hLt).1.symm)
-        (fun i hi => (hProp.2 i hi (hProp.1 ▸ hi)).2))
+    if !(vt.tiled.programs.all fun p =>
+        isSafeBundleComponent p.name && p.hwxRelPath == p.name ++ "/program.hwx") then
+      .error "unified-chain: spatial tile program has unsafe name or mismatched hwxRelPath"
+    else
+      match sealTileProgHwxArrayAux vt.prog.graph.target vt.tiled.programs 0 (Nat.zero_le _)
+          (Array.mkEmpty vt.tiled.programs.size) (by simp) (fun j hj _ => by simp at hj) with
+      | .error e => .error e
+      | .ok ⟨sealed, hProp⟩ =>
+        .ok (VerifiedUnifiedChain.mk (.spatialTile vt) sealed hProp.1
+          (fun i hi => by
+            have hLt : i < vt.tiled.programs.size := hProp.1 ▸ hi
+            simp only [unifiedChainKindSlotHwx?, Array.getElem?_eq_getElem hLt, Option.map_some]
+            exact congrArg some (hProp.2 i hi hLt).1.symm)
+          (fun i hi => (hProp.2 i hi (hProp.1 ▸ hi)).2))
 
 -- ============================================================================
 -- 3. Verification Metadata Helpers
@@ -307,15 +317,39 @@ def unifiedChainRequiresNeNormInputs (chain : VerifiedUnifiedChain) : Bool :=
     | none => true
 
 -- ============================================================================
--- 4. Unified `chain.json` v2 Manifest Renderers (RFC 8259 Escaping)
+-- 4. Unified `chain.json` v2 Manifest Renderers (Pinned RFC 8259 Escaping)
 -- ============================================================================
+
+private def hexDigitLower (n : Nat) : Char :=
+  let d := n % 16
+  if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
+
+/-- Pinned RFC 8259 JSON string escaper local to `Vane.UnifiedChain` so `chain.json`
+    emission never delegates to unpinned backend modules. -/
+private def escapeJsonStrLocal (s : String) : String :=
+  s.foldl (fun acc c =>
+    match c with
+    | '"' => acc ++ "\\\""
+    | '\\' => acc ++ "\\\\"
+    | '\n' => acc ++ "\\n"
+    | '\r' => acc ++ "\\r"
+    | '\t' => acc ++ "\\t"
+    | _ =>
+      let code := c.toNat
+      if code < 0x20 then
+        let hi := hexDigitLower (code / 16)
+        let lo := hexDigitLower (code % 16)
+        ((acc ++ "\\u00").push hi).push lo
+      else
+        acc.push c
+  ) ""
 
 private def renderDagChainJsonV2
     (part : PartitionedProgram)
     (verification : String) (reqNonNaN reqNeNorm : Bool) : String :=
   let isSingleRoot := part.stages.size == 1
   let inputItems := part.inputs.toList.map fun inp =>
-    "    {\"name\": \"" ++ escapeJsonStr inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
+    "    {\"name\": \"" ++ escapeJsonStrLocal inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
   let stageItems := part.stages.toList.map fun st =>
     let refItems := st.inputRefs.toList.map fun
       | .graphInput gIdx =>
@@ -323,7 +357,7 @@ private def renderDagChainJsonV2
       | .stageOutput srcStage srcOut =>
         "        {\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++
         "\", \"output\": " ++ toString srcOut ++ "}"
-    let stNm := escapeJsonStr st.name
+    let stNm := escapeJsonStrLocal st.name
     let hwxPath := if isSingleRoot then "program.hwx" else stNm ++ "/program.hwx"
     let manPath := if isSingleRoot then "manifest.json" else stNm ++ "/manifest.json"
     "    {\n" ++
@@ -335,13 +369,13 @@ private def renderDagChainJsonV2
     "      ]\n" ++
     "    }"
   let outputItems := part.outputs.toList.map fun o =>
-    "    {\"name\": \"" ++ escapeJsonStr o.name ++
-    "\", \"stage\": \"" ++ escapeJsonStr o.stageName ++
+    "    {\"name\": \"" ++ escapeJsonStrLocal o.name ++
+    "\", \"stage\": \"" ++ escapeJsonStrLocal o.stageName ++
     "\", \"output\": " ++ toString o.outputIdx ++ "}"
   "{\n" ++
   "  \"version\": 2,\n" ++
   "  \"kind\": \"dag\",\n" ++
-  "  \"verification\": \"" ++ escapeJsonStr verification ++ "\",\n" ++
+  "  \"verification\": \"" ++ escapeJsonStrLocal verification ++ "\",\n" ++
   "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
   "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
   "  \"inputs\": [\n" ++
@@ -359,22 +393,22 @@ private def renderSpatialTileChainJsonV2
     (tiled : SpatialTiledProgram)
     (verification : String) (reqNonNaN reqNeNorm : Bool) : String :=
   let renderSurface (m : TileSurfaceMeta) : String :=
-    "{\"name\": \"" ++ escapeJsonStr m.name ++
+    "{\"name\": \"" ++ escapeJsonStrLocal m.name ++
     "\", \"c\": " ++ toString m.c ++
     ", \"h\": " ++ toString m.h ++
     ", \"w\": " ++ toString m.w ++
     ", \"row_stride\": " ++ toString m.rowStride ++ "}"
   let progItems := tiled.programs.toList.map fun p =>
-    "    {\"name\": \"" ++ escapeJsonStr p.name ++
-    "\", \"hwx\": \"" ++ escapeJsonStr p.hwxRelPath ++
-    "\", \"manifest\": \"" ++ escapeJsonStr (p.name ++ "/manifest.json") ++
+    "    {\"name\": \"" ++ escapeJsonStrLocal p.name ++
+    "\", \"hwx\": \"" ++ escapeJsonStrLocal (p.name ++ "/program.hwx") ++
+    "\", \"manifest\": \"" ++ escapeJsonStrLocal (p.name ++ "/manifest.json") ++
     "\", \"in_h\": " ++ toString p.inH ++
     ", \"in_w\": " ++ toString p.inW ++
     ", \"out_h\": " ++ toString p.outH ++
     ", \"out_w\": " ++ toString p.outW ++ "}"
   let tileItems := tiled.tiles.toList.map fun t =>
-    "    {\"name\": \"" ++ escapeJsonStr t.name ++
-    "\", \"program\": \"" ++ escapeJsonStr t.programName ++
+    "    {\"name\": \"" ++ escapeJsonStrLocal t.name ++
+    "\", \"program\": \"" ++ escapeJsonStrLocal t.programName ++
     "\", \"in_y0\": " ++ toString t.inY0 ++
     ", \"in_x0\": " ++ toString t.inX0 ++
     ", \"crop_y\": " ++ toString t.cropY ++
@@ -386,12 +420,12 @@ private def renderSpatialTileChainJsonV2
   "{\n" ++
   "  \"version\": 2,\n" ++
   "  \"kind\": \"spatial_tile\",\n" ++
-  "  \"verification\": \"" ++ escapeJsonStr verification ++ "\",\n" ++
+  "  \"verification\": \"" ++ escapeJsonStrLocal verification ++ "\",\n" ++
   "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
   "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
   "  \"input\": " ++ renderSurface tiled.input ++ ",\n" ++
   "  \"output\": " ++ renderSurface tiled.output ++ ",\n" ++
-  "  \"border_mode\": \"" ++ escapeJsonStr tiled.borderMode ++ "\",\n" ++
+  "  \"border_mode\": \"" ++ escapeJsonStrLocal tiled.borderMode ++ "\",\n" ++
   "  \"programs\": [\n" ++
   String.intercalate ",\n" progItems ++ "\n" ++
   "  ],\n" ++

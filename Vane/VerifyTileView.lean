@@ -513,18 +513,23 @@ def validateTileNodesWithViews (env : List (ValueId × TileValState)) :
 -- 3. Manifest & Output-Surface Hardening Checks
 -- ============================================================================
 
-/-- Validate that every compiled tile program has a non-empty unique `name` and a non-empty
-    unique `hwxRelPath` (matching `internal/ane/tiled.go` `ValidateTileManifest`). -/
+/-- Validate that every compiled tile program has a safe, non-empty unique `name` and a
+    matching canonical `hwxRelPath` (`"<name>/program.hwx"`). -/
 def validateUniqueProgramMeta (seenNames seenPaths : List String) :
     List CompiledTileProgram → Except String Unit
   | [] => .ok ()
   | p :: rest => do
     if p.name.isEmpty then
       throw s!"verify-tile-view: program[{p.programIdx}] has empty name"
+    if p.name == "." || p.name == ".." ||
+       (p.name.any fun c => c == '/' || c == '\\' || c.toNat == 0) then
+      throw s!"verify-tile-view: program[{p.programIdx}] has unsafe program name '{p.name}'"
     if seenNames.contains p.name then
       throw s!"verify-tile-view: duplicate program name '{p.name}'"
     if p.hwxRelPath.isEmpty then
       throw s!"verify-tile-view: program '{p.name}' has empty hwxRelPath"
+    if p.hwxRelPath != p.name ++ "/program.hwx" then
+      throw s!"verify-tile-view: program '{p.name}' hwxRelPath '{p.hwxRelPath}' != expected '{p.name}/program.hwx'"
     if seenPaths.contains p.hwxRelPath then
       throw s!"verify-tile-view: duplicate hwxRelPath '{p.hwxRelPath}'"
     validateUniqueProgramMeta (p.name :: seenNames) (p.hwxRelPath :: seenPaths) rest

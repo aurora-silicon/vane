@@ -55,6 +55,7 @@
           ./internal/fp16
           ./internal/ref
           ./tests/models
+          ./tests/ort_diff_test.py
           ./spec-pins.sha256
         ];
       };
@@ -331,6 +332,15 @@
 
           go-tests = goCheck "vane-go-tests" goSrc ''
             CGO_ENABLED=1 VANE_BIN=${vanePkg}/bin/vane go test -race -v ./...
+          '';
+
+          ort-diff = pkgs.runCommand "vane-ort-diff" {
+            nativeBuildInputs = [
+              (pkgs.python3.withPackages (ps: [ ps.onnxruntime ps.numpy ]))
+            ];
+          } ''
+            python3 ${tcbSrc}/tests/ort_diff_test.py --vane ${vanePkg}/bin/vane --repo-root ${tcbSrc}
+            touch $out
           '';
         });
     };

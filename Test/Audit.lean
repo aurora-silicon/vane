@@ -491,7 +491,7 @@ typeclass instances, verifier decoders, inductives, constructors, and recursors)
 def requiredClosureHashes : List (Name × String) := [
   -- Single unbroken top-level ONNX -> HWX soundness theorem:
   --   Vane.Proofs.E2E.compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound
-  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "7d658e1c249d64116694c7cbd31b4ecf71fcdb8b43ae8507eb2327d3b8ec4a16")
+  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "de441e45b26a2c4bd5e05a4430c649d3942f7a060de7ed8e9b54638c8aedbcf0")
 ]
 
 structure Report where
@@ -1554,6 +1554,7 @@ def pinnedFixedFiles : List String := [
   "Main.lean",
   "Vane/Cli/Emit.lean",
   "Vane/Cli/Inspect.lean",
+  "Vane/Sections.lean",
   "Vane/UnifiedChain.lean",
   "Vane/Frontend/Onnx.lean",
   "Vane/Verify.lean",
@@ -1567,6 +1568,7 @@ def pinnedFixedFiles : List String := [
   "Vane/IR/Validate.lean",
   "Vane/Lut.lean",
   "Test/Audit.lean",
+  "tests/ort_diff_test.py",
   "lakefile.toml",
   "flake.nix"
 ]

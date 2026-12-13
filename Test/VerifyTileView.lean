@@ -276,6 +276,14 @@ public def runVerifyTileViewTests (parallel : Bool := true) : IO (Array TestResu
     let emptyPathTiled := { tiled with programs := tiled.programs.set! 0 { p0 with hwxRelPath := "" } }
     expectRejected "empty hwxRelPath" "empty hwxRelPath"
       (verifyAndSealTiledWithViews prog emptyPathTiled)
+    -- Mismatched hwxRelPath
+    let mismatchPathTiled := { tiled with programs := tiled.programs.set! 0 { p0 with hwxRelPath := "other/program.hwx" } }
+    expectRejected "mismatched hwxRelPath" "!= expected"
+      (verifyAndSealTiledWithViews prog mismatchPathTiled)
+    -- Path-traversal program name
+    let badNameTiled := { tiled with programs := tiled.programs.set! 0 { p0 with name := "../evil", hwxRelPath := "../evil/program.hwx" } }
+    expectRejected "unsafe program name" "unsafe program name"
+      (verifyAndSealTiledWithViews prog badNameTiled)
   ))
 
   -- N2: Tampered output surface span (`outputSurfaces[0].batchStride`)

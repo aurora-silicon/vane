@@ -2798,3 +2798,124 @@ func TestExecuteTiledHardeningRejectsUnverifiedEdgeAndBadFP16Inputs(t *testing.T
 		})
 	}
 }
+
+func TestExecuteTiledHardeningValidatesPerProgramManifest(t *testing.T) {
+	dir := t.TempDir()
+	const C, fullH, fullW = 1, 4, 4
+	_, _, surfBytes, _ := checkedSurfaceLayout(C, fullH, fullW, 0)
+	hwxPath := writeStageFile(t, dir, "p0/program.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(surfBytes)},
+		{dir: 2, size: uint64(surfBytes)},
+	}))
+	_ = hwxPath
+
+	badVerMan := writeStageFile(t, dir, "bad_ver.json", []byte(`{"verification": "hwx_only"}`))
+	reqNonNaNMan := writeStageFile(t, dir, "req_non_nan.json", []byte(`{"verification": "semantic", "requires_non_nan_inputs": true}`))
+	reqNeNormMan := writeStageFile(t, dir, "req_ne_norm.json", []byte(`{"verification": "semantic", "requires_ne_norm_inputs": true}`))
+	goodMan := writeStageFile(t, dir, "good.json", []byte(`{"verification": "semantic", "requires_non_nan_inputs": false, "requires_ne_norm_inputs": false}`))
+
+	mkManifest := func(manRel string) *TileManifest {
+		return &TileManifest{
+			Version:              TileManifestVersion,
+			Verification:         ChainVerificationSemantic,
+			BorderMode:           TileBorderZero,
+			RequiresNonNaNInputs: false,
+			RequiresNeNormInputs: false,
+			Input:                TileTensorSpec{C: C, H: fullH, W: fullW},
+			Output:               TileTensorSpec{C: C, H: fullH, W: fullW},
+			Programs: []TileProgramSpec{
+				{Name: "p0", HWX: "p0/program.hwx", Manifest: manRel, InH: fullH, InW: fullW, OutH: fullH, OutW: fullW},
+			},
+			Tiles: []TileSpec{
+				{Name: "t0", Program: "p0", InY0: 0, InX0: 0, OutY0: 0, OutX0: 0, OutH: fullH, OutW: fullW},
+			},
+			BaseDir: dir,
+		}
+	}
+
+	cleanIn := packTestTensor(t, C, fullH, fullW, 0, func(_, y, x int) uint16 {
+		return fp16.FromFloat64(float64(y*4 + x + 1))
+	})
+	nanIn := append([]byte(nil), cleanIn...)
+	binary.LittleEndian.PutUint16(nanIn[0:], 0x7e00) // quiet NaN
+	negZeroIn := append([]byte(nil), cleanIn...)
+	binary.LittleEndian.PutUint16(negZeroIn[2:], 0x8000) // -0.0
+
+	cases := []struct {
+		name     string
+		manPath  string
+		input    []byte
+		altInput []byte
+		wantSub  string
+	}{
+		{
+			name:    "missing_program_manifest",
+			manPath: "does_not_exist.json",
+			input:   cleanIn,
+			wantSub: "read stage manifest",
+		},
+		{
+			name:    "unverified_program_manifest",
+			manPath: badVerMan,
+			input:   cleanIn,
+			wantSub: "invalid verification",
+		},
+		{
+			name:    "program_manifest_escalates_non_nan_primary",
+			manPath: reqNonNaNMan,
+			input:   nanIn,
+			wantSub: "FP16 NaN",
+		},
+		{
+			name:     "program_manifest_escalates_non_nan_alt",
+			manPath:  reqNonNaNMan,
+			input:    cleanIn,
+			altInput: nanIn,
+			wantSub:  "tile alt-input[0] contains FP16 NaN",
+		},
+		{
+			name:    "program_manifest_escalates_ne_norm_primary",
+			manPath: reqNeNormMan,
+			input:   negZeroIn,
+			wantSub: "FP16 -0.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newTiledMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, nil)
+			opts := TiledExecOptions{Runs: 1}
+			if tc.altInput != nil {
+				opts.Runs = 2
+				opts.AltInput = tc.altInput
+			}
+			_, _, err := ExecuteTiled(tr, mkManifest(tc.manPath), tc.input, opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("ExecuteTiled(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if tr.openCount != 0 || tr.loadCount != 0 {
+				t.Fatalf("ExecuteTiled(%s) must reject before device open/load (opens=%d loads=%d)", tc.name, tr.openCount, tr.loadCount)
+			}
+		})
+	}
+
+	// Positive check: valid semantic per-program manifest executes cleanly.
+	t.Run("valid_program_manifest_passes", func(t *testing.T) {
+		tr := newTiledMockTransport(map[string]MockDeviceSpec{
+			"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+		}, func(_ int, in []byte, _ int) []byte {
+			out := make([]byte, len(in))
+			copy(out, in)
+			return out
+		})
+		out, _, err := ExecuteTiled(tr, mkManifest(goodMan), cleanIn, TiledExecOptions{Runs: 1})
+		if err != nil {
+			t.Fatalf("ExecuteTiled(valid_program_manifest_passes) unexpected err: %v", err)
+		}
+		if !bytes.Equal(out, cleanIn) {
+			t.Fatalf("ExecuteTiled(valid_program_manifest_passes) output mismatch")
+		}
+	})
+}
