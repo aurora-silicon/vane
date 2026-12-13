@@ -1053,7 +1053,8 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
   tasks := tasks.push (fun () => checkOk "v2-strict unconditional fail-closed: lowerCoreToAne, compileAneProgram, compileGraph, and compileOnnx all reject unverified inputs with default options" (do
     let inTy := mkTy 4 12 12
     let outTy := mkTy 4 2 2
-    -- MaxPool 10x10 stride=2 is lowered by LayoutSelect/Graph/ONNX, but kw=10 > 8 is outside the formally verified NE pool subset
+    -- MaxPool 10x10 stride=2 has kw=10 > 8 and is rejected immediately by resolvePoolBackend (15x8 cap);
+    -- neChannelReduce .mean with C=16385 > 16384 passes lowering & Vane.Verify and is rejected by finalizeAneCompile
     let gPoolW10 : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", inTy)]
@@ -1065,15 +1066,6 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
       }]
       outputs := #[1]
     }
-    -- 1) lowerCoreToAne with default opts
-    expectErrorContains "uncond-lowerCoreToAne" "outside the formally verified fp16 DAG subset"
-      (Vane.Backend.LayoutSelect.lowerCoreToAne gPoolW10)
-    -- 2) compileAneProgram with default args on raw unvalidated AneProgram
-    --    (kw=10 > 8 is now also rejected directly by Vane.Verify before finalizeAneCompile,
-    --     and neChannelReduce .mean with C=16385 > 16384 passes Vane.Verify and is rejected by finalizeAneCompile)
-    let anePoolW10 ← Vane.Backend.LayoutSelect.lowerCoreToAneRaw gPoolW10 {}
-    expectErrorContains "uncond-compileAneProgram-verify" "NE pool kernel (10x10) must be in 1..15 x 1..8"
-      (compileAneProgram anePoolW10 .off false)
     let gMeanBigC : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", mkTy 16385 1 16)]
@@ -1085,6 +1077,12 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
       }]
       outputs := #[1]
     }
+    -- 1) lowerCoreToAne with default opts
+    expectErrorContains "uncond-lowerCoreToAne-pool10" "exceeds weightless NE maximum 15x8"
+      (Vane.Backend.LayoutSelect.lowerCoreToAne gPoolW10)
+    expectErrorContains "uncond-lowerCoreToAne" "outside the formally verified fp16 DAG subset"
+      (Vane.Backend.LayoutSelect.lowerCoreToAne gMeanBigC)
+    -- 2) compileAneProgram with default args on raw unvalidated AneProgram
     let aneMeanBigC ← Vane.Backend.LayoutSelect.lowerCoreToAneRaw gMeanBigC {}
     expectErrorContains "uncond-compileAneProgram" "outside the formally verified fp16 DAG subset"
       (compileAneProgram aneMeanBigC .off false)
@@ -1095,7 +1093,7 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
       nodes := #[{ id := "pool10", inputs := #["x"], op := .pool .max 10 10 2 2 .valid true }]
       outputs := #["pool10"]
     }
-    expectErrorContains "uncond-compileGraph-verify" "NE pool kernel (10x10) must be in 1..15 x 1..8"
+    expectErrorContains "uncond-compileGraph-pool10" "exceeds weightless NE maximum 15x8"
       (compileGraph gSpecPoolW10)
     let gSpecMeanBigC : GraphSpec := {
       target := .h16

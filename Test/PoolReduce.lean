@@ -268,12 +268,16 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     pure ()
   ) "reduce operation is not supported")
 
+  tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects NE pool kw > 8 (non-global)" (do
+    compilePool { target := .h17, op := .max, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 9, sh := 2, sw := 2, pad := .same }
+  ) "15x8")
+
   tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects NE stride-1 max_pool k=9" (do
-    compilePool { target := .h17, op := .max, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 9, sh := 1, sw := 1, pad := .same }
+    compilePool { target := .h17, op := .max, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 7, sh := 1, sw := 1, pad := .same }
   ) "stride-1 max_pool")
 
   tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects NE stride-1 avg_pool odd k=9" (do
-    compilePool { target := .h17, op := .avg, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 9, sh := 1, sw := 1, pad := .same, excludePad := false }
+    compilePool { target := .h17, op := .avg, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 7, sh := 1, sw := 1, pad := .same, excludePad := false }
   ) "stride-1 avg_pool")
 
   tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects reduce over H alone when W > 1" (do
