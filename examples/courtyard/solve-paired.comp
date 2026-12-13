@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) readonly buffer Light { uint lights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Transfer { uint transport[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Probe { uint bank[]; };
+layout(push_constant) uniform Layout { uint terms; float scale; } program;
+
+void main()
+{
+    const uint pairs = 2048;
+    const uint rows = 12;
+    uint pair = gl_GlobalInvocationID.x;
+    vec2 totals[rows];
+    for (uint row = 0; row < rows; ++row)
+        totals[row] = vec2(0.0);
+
+    // Both fixture ranks are even. Reuse each packed light word across its
+    // two terms while accumulating in the original order and precision.
+    uint packed_terms = program.terms / 2;
+    for (uint packed_term = 0; packed_term < packed_terms; ++packed_term) {
+        uint base = (packed_term * 2) * pairs + pair;
+        vec2 weight_even = unpackHalf2x16(transport[base]);
+        vec2 weight_odd = unpackHalf2x16(transport[base + pairs]);
+        for (uint row = 0; row < rows; ++row) {
+            vec2 light = unpackHalf2x16(lights[row * packed_terms + packed_term]);
+            vec2 even_total = fma(weight_even, vec2(light.x), totals[row]);
+            totals[row] = fma(weight_odd, vec2(light.y), even_total);
+        }
+    }
+
+    for (uint row = 0; row < rows; ++row)
+        bank[row * pairs + pair] = packHalf2x16(totals[row] * program.scale);
+}

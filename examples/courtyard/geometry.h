@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: MIT */
+#define PROBE_SIDE 64
+#define PROBE_COUNT (PROBE_SIDE * PROBE_SIDE)
+#define LIGHT_COUNT 512
+#define KEY_COUNT 4
+#define LIGHT_ROWS (3 * KEY_COUNT)
+#define LIGHT_BYTES (2 * LIGHT_ROWS * LIGHT_COUNT)
+#define PAGE_BYTES (2 * LIGHT_ROWS * PROBE_COUNT)
+#define MATRIX_BYTES (2 * LIGHT_COUNT * PROBE_COUNT)
+#define WIDTH 768
+#define HEIGHT 480
+#define TICKS 96
+#define EPOCHS 3
+#define PERIOD 32

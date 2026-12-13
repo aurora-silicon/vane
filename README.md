@@ -176,6 +176,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 
 </details>
 
+## Examples
+
+- [Courtyard relighting](examples/courtyard/README.md) compares Vulkan and H17 producers for a shared lighting workload.
+
 ## Repository Map
 
 | Path | Role |
