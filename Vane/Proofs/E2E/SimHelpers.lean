@@ -17,6 +17,7 @@ namespace Vane.Proofs.E2E
 
 open Vane.Pe
 open Vane.IR
+open Vane.Pool
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
@@ -1146,7 +1147,7 @@ theorem allNonNaNAndEq_val_eq {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
 
 theorem lowerEnvRel_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore envMid : Env CoreQuantScalar}
-    {outName : String} {outShape : List Nat} (isC : Bool := false) {yOnnx yCore : TensorVal UInt16}
+    {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
     (hNvLe : nextVid ≤ nvMid)
     (hMidPresLo : ∀ v, v < nextVid → envMid v = envCore v)
@@ -1186,7 +1187,7 @@ theorem lowerEnvRel_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
 
 theorem allNonNaNAndEq_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore envMid : Env CoreQuantScalar}
-    {outName : String} {outShape : List Nat} (isC : Bool := false) {yOnnx yCore : TensorVal UInt16}
+    {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
     (hNN : AllNonNaNAndEq mp envOnnx envCore)
     (hNvLe : nextVid ≤ nvMid)
@@ -1216,7 +1217,7 @@ theorem allNonNaNAndEq_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
 
 theorem onnxCoreVidEq_preserve_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore envMid : Env CoreQuantScalar}
-    {outName : String} {outShape : List Nat} (isC : Bool := false) {yOnnx yCore : TensorVal UInt16}
+    {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     {v : ValueId}
     (hNvLe : nextVid ≤ nvMid)
     (hMidPresLo : ∀ u, u < nextVid → envMid u = envCore u)
@@ -1243,7 +1244,7 @@ theorem onnxCoreVidEq_preserve_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap
 
 theorem onnxCoreVidEq_out_step {nextVid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
-    {outName : String} {outShape : List Nat} (isC : Bool := false) {yOnnx yCore : TensorVal UInt16}
+    {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
     (hYEq : yCore = yOnnx) :
     OnnxCoreVidEq ((outName, nextVid, outShape, isC) :: mp)
@@ -1374,7 +1375,7 @@ theorem registerOnnxInitializers_sim
     res.1 = nextVid + inits.length ∧
     ∃ (initNodes : List (IRNode CoreOp)) (envCore' : Env CoreQuantScalar),
       res.2.2.reverse = acc.reverse ++ initNodes ∧
-      (∀ nd ∈ initNodes, ¬ IsPurePeCoreOp nd.op) ∧
+      (∀ nd ∈ initNodes, ∃ bytes, nd.op = .const (.fp16 bytes)) ∧
       evalNodes coreFp16QuantSem envCore initNodes = some envCore' ∧
       LowerEnvRel res.1 res.2.1 (buildOnnxInitEnv inits envOnnx) envCore' ∧
       (∀ v, v < res.1 → OnnxCoreVidEq res.2.1 (buildOnnxInitEnv inits envOnnx) envCore' v) ∧
@@ -1414,10 +1415,10 @@ theorem registerOnnxInitializers_sim
     refine ⟨by unfold registerOnnxInitializers; rw [hNxtRest]; simp; omega,
       coreNd :: restNodes, envCore', ?_, ?_, ?_, hRel', hEq', ?_⟩
     · simpa [registerOnnxInitializers, List.reverse_cons, List.append_assoc] using hRevEq
-    · intro x hx hPe
+    · intro x hx
       rcases List.mem_cons.mp hx with rfl | hM
-      · rcases hPe with ⟨_, _, h⟩ | h | ⟨_, h⟩ <;> cases h
-      · exact hNoSubRest x hM hPe
+      · exact ⟨spec.fp16Bytes, rfl⟩
+      · exact hNoSubRest x hM
     · unfold evalNodes; rw [hEval0]; exact hEvalRest
     · intro hNN
       exact hNNRest (allNonNaNAndEq_step_mid true hRel hNN (Nat.le_refl _) (fun _ _ => rfl) rfl
@@ -1557,7 +1558,150 @@ theorem onnxCoreVidEq_input_eq {nextVid : Nat} {mp mp' : OnnxLowerMap}
   have hCEq : tvC = tv' := liftFp16Tensor_inj (Option.some.inj (hCoreIn.symm.trans (hCPres.symm.trans hC'')))
   exact hOEq.trans hCEq.symm
 
-/-- Unified 11-conjunct simulation conclusion for `lowerOnnxNodes_sim`. -/
+theorem resolveOnnxPool_props {opName : String} {kind : PoolKind}
+    {attrs : OnnxPoolAttrs} {c hin win : Nat} {rp : ResolvedOnnxPool}
+    (h : resolveOnnxPool opName kind attrs [1, c, hin, win] = .ok rp) :
+    0 < c ∧ 0 < hin ∧ 0 < win ∧
+    ∃ (backend : PoolBackend) (gh gw : PoolAxisGeom),
+      resolvePoolBackend {
+        target := .h16, op := kind, dims := { c := c, h := hin, w := win },
+        kh := rp.kh, kw := rp.kw, sh := rp.sh, sw := rp.sw,
+        pad := rp.pad, excludePad := rp.excludePad
+      } = .ok (backend, gh, gw) ∧
+      rp.outShape = [1, c, gh.out, gw.out] ∧
+      0 < gh.out ∧ 0 < gw.out ∧
+      (logicalToDims? rp.outShape).isSome = true := by
+  unfold resolveOnnxPool at h
+  dsimp only at h
+  obtain ⟨hPosF, h1⟩ := except_ite_throw_ok h
+  have hPos : 0 < c ∧ 0 < hin ∧ 0 < win := by
+    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
+    exact ⟨Nat.pos_of_ne_zero hPosF.1.1, Nat.pos_of_ne_zero hPosF.1.2, Nat.pos_of_ne_zero hPosF.2⟩
+  cases hK : attrs.kernelShape? with
+  | none => simp [hK] at h1
+  | some kwPair =>
+    rcases kwPair with ⟨kh, kw⟩
+    simp only [hK] at h1
+    obtain ⟨_, h2⟩ := except_ite_throw_ok h1
+    obtain ⟨_, h3⟩ := except_ite_throw_ok h2
+    have hInD : logicalToDims? [1, c, hin, win] = some { c := c, h := hin, w := win } := by
+      simp [logicalToDims?, hPos.1, hPos.2.1, hPos.2.2]
+    have hDone : ∀ (excl : Bool) (pad : PoolPad) (backend : PoolBackend) (gh gw : PoolAxisGeom) (outD : TensorDims),
+        resolvePoolBackend {
+          target := .h16, op := kind, dims := { c := c, h := hin, w := win },
+          kh := kh, kw := kw,
+          sh := (attrs.strides?.getD (1, 1)).1, sw := (attrs.strides?.getD (1, 1)).2,
+          pad := pad, excludePad := excl
+        } = .ok (backend, gh, gw) →
+        ResolvedOnnxPool.mk kh kw
+          (attrs.strides?.getD (1, 1)).1 (attrs.strides?.getD (1, 1)).2
+          pad excl [1, c, gh.out, gw.out] = rp →
+        logicalToDims? [1, c, gh.out, gw.out] = some outD →
+        0 < c ∧ 0 < hin ∧ 0 < win ∧
+        ∃ backend gh gw,
+          resolvePoolBackend {
+            target := .h16, op := kind, dims := { c := c, h := hin, w := win },
+            kh := rp.kh, kw := rp.kw, sh := rp.sh, sw := rp.sw, pad := rp.pad, excludePad := rp.excludePad
+          } = .ok (backend, gh, gw) ∧
+          rp.outShape = [1, c, gh.out, gw.out] ∧
+          0 < gh.out ∧ 0 < gw.out ∧
+          (logicalToDims? rp.outShape).isSome = true := by
+      intro excl pad backend gh gw outD hRes hRpEq hOutD
+      rw [← hRpEq]
+      have hOutPos : 0 < gh.out ∧ 0 < gw.out := by
+        unfold logicalToDims? at hOutD
+        by_cases hOk : (c > 0 && gh.out > 0 && gw.out > 0) = true
+        · simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+          exact ⟨hOk.1.2, hOk.2⟩
+        · have hF : (c > 0 && gh.out > 0 && gw.out > 0) = false := Bool.eq_false_iff.mpr hOk
+          simp [hF] at hOutD
+      exact ⟨hPos.1, hPos.2.1, hPos.2.2, backend, gh, gw, hRes, rfl, hOutPos.1, hOutPos.2, by simp [hOutD]⟩
+    split at h3
+    · obtain ⟨pad, _, h4⟩ := except_bind_ok h3
+      simp only [hInD] at h4
+      obtain ⟨⟨backend, gh, gw⟩, hRes, h5⟩ := except_bind_ok h4
+      cases hOutD : logicalToDims? [1, c, gh.out, gw.out] with
+      | none => simp [hOutD] at h5
+      | some outD => simp only [hOutD] at h5; exact hDone _ pad backend gh gw outD hRes (Except.ok.inj h5) hOutD
+    · split at h3
+      · cases h3
+      · split at h3
+        · obtain ⟨pad, _, h4⟩ := except_bind_ok h3
+          simp only [hInD] at h4
+          obtain ⟨⟨backend, gh, gw⟩, hRes, h5⟩ := except_bind_ok h4
+          cases hOutD : logicalToDims? [1, c, gh.out, gw.out] with
+          | none => simp [hOutD] at h5
+          | some outD => simp only [hOutD] at h5; exact hDone _ pad backend gh gw outD hRes (Except.ok.inj h5) hOutD
+        · split at h3
+          · obtain ⟨pad, _, h4⟩ := except_bind_ok h3
+            simp only [hInD] at h4
+            obtain ⟨⟨backend, gh, gw⟩, hRes, h5⟩ := except_bind_ok h4
+            cases hOutD : logicalToDims? [1, c, gh.out, gw.out] with
+            | none => simp [hOutD] at h5
+            | some outD => simp only [hOutD] at h5; exact hDone _ pad backend gh gw outD hRes (Except.ok.inj h5) hOutD
+          · split at h3
+            · obtain ⟨pad, _, h4⟩ := except_bind_ok h3
+              simp only [hInD] at h4
+              obtain ⟨⟨backend, gh, gw⟩, hRes, h5⟩ := except_bind_ok h4
+              cases hOutD : logicalToDims? [1, c, gh.out, gw.out] with
+              | none => simp [hOutD] at h5
+              | some outD => simp only [hOutD] at h5; exact hDone _ pad backend gh gw outD hRes (Except.ok.inj h5) hOutD
+            · cases h3
+
+theorem evalCorePoolVal_exists
+    (kind : PoolKind) (kh kw sh sw : Nat) (pad : PoolPad) (excl : Bool)
+    (tv : TensorVal UInt16) (c hin win : Nat)
+    (backend : PoolBackend) (gh gw : PoolAxisGeom)
+    (hSh : tv.shape = [1, c, hin, win])
+    (hPos : 0 < c ∧ 0 < hin ∧ 0 < win)
+    (hOutPos : 0 < gh.out ∧ 0 < gw.out)
+    (hRes : resolvePoolBackend {
+        target := .h16, op := kind, dims := { c := c, h := hin, w := win },
+        kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
+      } = .ok (backend, gh, gw))
+    (hGuard : poolBackendGuardOk kind { c := c, h := hin, w := win } kh kw excl backend gh gw = true) :
+    ∃ y : TensorVal UInt16,
+      evalCorePoolVal kind kh kw sh sw pad excl tv
+        { shape := #[1, c, gh.out, gw.out], dtype := .fp16 } = some [y] ∧
+      y.shape = [1, c, gh.out, gw.out] ∧
+      ∀ idx, isF16NaN (y.data idx) = false := by
+  have hParseIn : parseDims4DList? tv.shape = some { c := c, h := hin, w := win } := by
+    rw [hSh]; simp [parseDims4DList?, hPos.1, hPos.2.1, hPos.2.2]
+  have hParseOut : parseDims4D? #[1, c, gh.out, gw.out] = some { c := c, h := gh.out, w := gw.out } := by
+    simp [parseDims4D?, hPos.1, hOutPos.1, hOutPos.2]
+  unfold evalCorePoolVal
+  have hDtF : (DType.fp16 != DType.fp16) = false := rfl
+  simp only [hDtF, Bool.false_eq_true, ↓reduceIte, hParseIn, hParseOut]
+  simp only [hSh, ↓reduceDIte, hRes]
+  have hDimsMatch : (c == c && gh.out == gh.out && gw.out == gw.out) = true := by simp
+  simp only [hDimsMatch, ↓reduceIte]
+  unfold poolBackendGuardOk at hGuard
+  cases backend with
+  | pePool =>
+    dsimp only at hGuard ⊢
+    simp only [hGuard, ↓reduceIte]
+    refine ⟨_, rfl, rfl, fun idx => ?_⟩
+    dsimp only [tensorToTensorVal]
+    exact isF16NaN_evalPePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _
+  | nePool =>
+    cases kind <;> (
+      dsimp only at hGuard ⊢
+      simp only [hGuard, ↓reduceIte]
+      refine ⟨_, rfl, rfl, fun idx => ?_⟩
+      dsimp only [tensorToTensorVal]
+      exact isF16NaN_evalNePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _)
+  | peReduceGlobal =>
+    dsimp only at hGuard ⊢
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hGuard
+    have hCond : (decide (c ≤ 65535) && decide (hin ≤ 65535) && decide (win ≤ 65535) &&
+        c == c && gh.out == 1 && gw.out == 1) = true := by
+      simp [hGuard.1.1.1.1, hGuard.1.1.1.2, hGuard.1.1.2, hGuard.1.2, hGuard.2]
+    simp only [hCond, ↓reduceIte]
+    refine ⟨_, rfl, rfl, fun idx => ?_⟩
+    dsimp only [tensorToTensorVal, peReduceEvalTensor]
+    exact isF16NaN_evalPeReduceCell _ _ _ _ _
+
+/-- Unified 12-conjunct simulation conclusion for `lowerOnnxNodes_sim`. -/
 abbrev LowerNodesSimResult (nodes : List OnnxNode)
     (nextVid nextVid' : Nat) (mp mp' : OnnxLowerMap)
     (acc coreNodes : List (IRNode CoreOp))
@@ -1579,6 +1723,10 @@ abbrev LowerNodesSimResult (nodes : List OnnxNode)
       OnnxCoreVidEq mp' envOnnx' envCore' z →
       OnnxCoreVidEq mp' envOnnx' envCore' out) ∧
     (∀ coreNd ∈ newNodes, coreNd.op = .reduce .mean #[2, 3] true 0 →
+      ∀ x out outTy, coreNd.inputs = #[x] → coreNd.outputs = #[(out, outTy)] →
+      OnnxCoreVidEq mp' envOnnx' envCore' x →
+      OnnxCoreVidEq mp' envOnnx' envCore' out) ∧
+    (∀ coreNd ∈ newNodes, ∀ kind kh kw sh sw pad excl, coreNd.op = .pool kind kh kw sh sw pad excl →
       ∀ x out outTy, coreNd.inputs = #[x] → coreNd.outputs = #[(out, outTy)] →
       OnnxCoreVidEq mp' envOnnx' envCore' x →
       OnnxCoreVidEq mp' envOnnx' envCore' out) ∧
@@ -1624,12 +1772,16 @@ theorem lowerOnnxNodes_sim_compose
         ∀ x out outTy, cNd.inputs = #[x] → cNd.outputs = #[(out, outTy)] →
         OnnxCoreVidEq mp' envOnnx' envCore' x →
         OnnxCoreVidEq mp' envOnnx' envCore' out) ∧
+      (∀ cNd ∈ emitted, ∀ kind kh kw sh sw pad excl, cNd.op = .pool kind kh kw sh sw pad excl →
+        ∀ x out outTy, cNd.inputs = #[x] → cNd.outputs = #[(out, outTy)] →
+        OnnxCoreVidEq mp' envOnnx' envCore' x →
+        OnnxCoreVidEq mp' envOnnx' envCore' out) ∧
       ReshapePreserves (OnnxCoreVidEq mp' envOnnx' envCore') emitted) :
     LowerNodesSimResult (nd :: rest) nextVid nextVid' mp mp' acc coreNodes envOnnx envCore := by
   obtain ⟨envOnnx', envCore', restNew, hEqAcc, hEvalRest, hCoreRest, hRel',
-    hNNRest, hCorePres, hMapPres, hVidPres, hSubRest, hRedRest, hReshRest⟩ := hTailSim
-  obtain ⟨hSubEmit, hRedEmit, hReshEmit⟩ := hEmittedPres envOnnx' envCore' hCorePres hMapPres hVidPres
-  refine ⟨envOnnx', envCore', emitted ++ restNew, ?_, ?_, ?_, hRel', ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    hNNRest, hCorePres, hMapPres, hVidPres, hSubRest, hRedRest, hPoolRest, hReshRest⟩ := hTailSim
+  obtain ⟨hSubEmit, hRedEmit, hPoolEmit, hReshEmit⟩ := hEmittedPres envOnnx' envCore' hCorePres hMapPres hVidPres
+  refine ⟨envOnnx', envCore', emitted ++ restNew, ?_, ?_, ?_, hRel', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
   · unfold evalOnnxNodes
     simp only [bind, Except.bind, hEvalNd]
@@ -1662,6 +1814,10 @@ theorem lowerOnnxNodes_sim_compose
     rcases List.mem_append.mp hcNd with hInE | hInR
     · exact hRedEmit cNd hInE hOpRed x out outTy hInEq hOutEq hX
     · exact hRedRest cNd hInR hOpRed x out outTy hInEq hOutEq hX
+  · intro cNd hcNd kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX
+    rcases List.mem_append.mp hcNd with hInE | hInR
+    · exact hPoolEmit cNd hInE kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX
+    · exact hPoolRest cNd hInR kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX
   · intro cNd hcNd c' hOpR x out outTy hInEq hOutEq hX
     rcases List.mem_append.mp hcNd with hInE | hInR
     · exact hReshEmit cNd hInE c' hOpR x out outTy hInEq hOutEq hX

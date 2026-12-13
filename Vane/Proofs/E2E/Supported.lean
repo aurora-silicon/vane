@@ -18,6 +18,7 @@ namespace Vane.Proofs.E2E
 
 open Vane.Pe
 open Vane.IR
+open Vane.Pool
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
@@ -91,10 +92,17 @@ theorem resolveOnnxClip_props {loWord hiWord : UInt16}
       | clampMax _ | clampMin _ | generalLut _ _ _ =>
         cases h3
 
+/-- CoreIR operations that lower exclusively to pure-PE or layout-only tasks (no NE norm/act/conv
+    or `.nePool`). For `requires_non_nan_inputs = false`, `.nePool` exclusion is enforced on the
+    lowered ANE program via `aneProgHasNeNormOp` / `NotNeActOrConv`. -/
 @[expose] def IsPurePeCoreOp (op : CoreOp) : Prop :=
   (∃ bop, IsSupportedPeBin bop ∧ op = CoreOp.elemBinary bop) ∨
   op = CoreOp.reduce .mean #[2, 3] true 0 ∨
-  (∃ c, op = CoreOp.reshape #[1, c])
+  (∃ c, op = CoreOp.reshape #[1, c]) ∨
+  (∃ kind kh kw sh sw pad excl inD gh gw,
+    op = CoreOp.pool kind kh kw sh sw pad excl ∧
+    (resolvePoolBackend { target := .h16, op := kind, dims := inD, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } = .ok (.pePool, gh, gw) ∨
+     resolvePoolBackend { target := .h16, op := kind, dims := inD, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } = .ok (.peReduceGlobal, gh, gw)))
 
 /-- Inductive predicate characterizing the CoreIR node shapes produced by verified ONNX lowering
     and preserved by `fuseConvActCore` / `dce` / `viewSimplify`. -/
@@ -110,6 +118,8 @@ inductive SupportedCoreNode (isConstVid : ValueId → Prop) (nd : IRNode CoreOp)
       (act : Conv.ConvActivation) (hAct : IsSupportedConvAct act)
       (hOp : nd.op = CoreOp.conv kh kw sh sw pads groups hasBias act)
   | reduceMeanHW (hOp : nd.op = CoreOp.reduce .mean #[2, 3] true 0)
+  | pool (kind : PoolKind) (kh kw sh sw : Nat) (pad : PoolPad) (excl : Bool)
+      (hOp : nd.op = CoreOp.pool kind kh kw sh sw pad excl)
   | reshape1C (c : Nat) (hOp : nd.op = CoreOp.reshape #[1, c])
   | sliceC (c0 c1 h w : Nat) (hLt : c0 < c1)
       (hOp : nd.op = CoreOp.slice #[0, c0, 0, 0] #[1, c1, h, w] #[1, 1, 1, 1])
@@ -184,9 +194,25 @@ inductive SupportedDagNode (gNodes : List (IRNode CoreOp)) : DagAneNode → Prop
   | peReduce (rIn origIn outId : ValueId) (inD outD : TensorDims) (rKind : PeReduceKind)
       (hAlias : ∀ P, ReshapePreserves P gNodes → (P rIn → P origIn))
       (nd : IRNode CoreOp) (hNdMem : nd ∈ gNodes)
-      (hNdOp : nd.op = .reduce .mean #[2, 3] true 0) (hNdIn : nd.inputs = #[origIn])
+      (hNdOp : nd.op = .reduce .mean #[2, 3] true 0 ∨
+        ∃ kind kh kw sh sw pad excl gh gw,
+          nd.op = .pool kind kh kw sh sw pad excl ∧
+          resolvePoolBackend { target := .h16, op := kind, dims := inD, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } = .ok (.peReduceGlobal, gh, gw))
+      (hNdIn : nd.inputs = #[origIn])
       (outTy : TensorType) (hNdOut : nd.outputs = #[(outId, outTy)]) :
       SupportedDagNode gNodes (DagAneNode.peReduce rIn outId inD outD false true rKind)
+  | pePool (rIn origIn outId : ValueId) (inD outD : TensorDims)
+      (kh kw sy sx pt pl : Nat) (pKind : PePoolKind)
+      (kind : PoolKind) (sh sw : Nat) (pad : PoolPad) (excl : Bool) (gh gw : PoolAxisGeom)
+      (hRes : resolvePoolBackend { target := .h16, op := kind, dims := inD, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } = .ok (.pePool, gh, gw))
+      (hAlias : ∀ P, ReshapePreserves P gNodes → (P rIn → P origIn))
+      (nd : IRNode CoreOp) (hNdMem : nd ∈ gNodes)
+      (hNdOp : nd.op = .pool kind kh kw sh sw pad excl) (hNdIn : nd.inputs = #[origIn])
+      (outTy : TensorType) (hNdOut : nd.outputs = #[(outId, outTy)]) :
+      SupportedDagNode gNodes (DagAneNode.pePool rIn outId inD outD kh kw sy sx pt pl pKind)
+  | nePool (inId outId : ValueId) (inD outD : TensorDims)
+      (kh kw sy sx pt pl : Nat) (nKind : NePoolKind) :
+      SupportedDagNode gNodes (DagAneNode.nePool inId outId inD outD kh kw sy sx pt pl nKind)
   | cSlice (inId outId : ValueId) (inD outD : TensorDims) (cStart : Nat)
       (hStrict : cStart ≠ 0 ∨ outD ≠ inD) :
       SupportedDagNode gNodes (DagAneNode.cSlice inId outId inD outD cStart)
@@ -319,21 +345,31 @@ theorem isConstVidOfNodes_cons_nonConst {acc : List (IRNode CoreOp)} {nd : IRNod
   · rintro ⟨cnd, hMem, hOp, hOut⟩
     exact ⟨cnd, List.mem_cons_of_mem _ hMem, hOp, hOut⟩
 
-theorem supportedCoreNode_iff_const {P Q : ValueId → Prop} {nd : IRNode CoreOp}
-    (hIff : ∀ v, P v ↔ Q v) (h : SupportedCoreNode P nd) : SupportedCoreNode Q nd := by
+theorem supportedCoreNode_mono_const {P Q : ValueId → Prop} {nd : IRNode CoreOp}
+    (hPos : ∀ v, P v → Q v)
+    (hNeg : ∀ bop x z, nd.op = CoreOp.elemBinary bop → nd.inputs = #[x, z] →
+      (Q x → P x) ∧ (Q z → P z))
+    (h : SupportedCoreNode P nd) : SupportedCoreNode Q nd := by
   cases h with
   | lut neAct hAct hOp => exact .lut neAct hAct hOp
   | elemBinary bop hBop hOp hIns =>
     exact .elemBinary bop hBop hOp fun x z hI =>
-      ⟨fun hQ => (hIns x z hI).1 ((hIff x).mpr hQ), fun hQ => (hIns x z hI).2 ((hIff z).mpr hQ)⟩
+      let ⟨hx, hz⟩ := hNeg bop x z hOp hI
+      ⟨fun hQ => (hIns x z hI).1 (hx hQ), fun hQ => (hIns x z hI).2 (hz hQ)⟩
   | const bytes hOp hOut =>
-    exact .const bytes hOp fun o t hO => (hIff o).mp (hOut o t hO)
+    exact .const bytes hOp fun o t hO => hPos o (hOut o t hO)
   | conv kh kw sh sw pads groups hasBias act hAct hOp =>
     exact .conv kh kw sh sw pads groups hasBias act hAct hOp
   | reduceMeanHW hOp => exact .reduceMeanHW hOp
+  | pool kind kh kw sh sw pad excl hOp => exact .pool kind kh kw sh sw pad excl hOp
   | reshape1C c hOp => exact .reshape1C c hOp
   | sliceC c0 c1 h w hLt hOp => exact .sliceC c0 c1 h w hLt hOp
   | concatC hOp => exact .concatC hOp
+
+theorem supportedCoreNode_iff_const {P Q : ValueId → Prop} {nd : IRNode CoreOp}
+    (hIff : ∀ v, P v ↔ Q v) (h : SupportedCoreNode P nd) : SupportedCoreNode Q nd :=
+  supportedCoreNode_mono_const (fun v => (hIff v).mp)
+    (fun _ x z _ _ => ⟨(hIff x).mpr, (hIff z).mpr⟩) h
 
 theorem buildGapSplitChunks_props
     (baseName : String) (inVid : ValueId) (c h w c0 nextVid : Nat)
@@ -688,23 +724,12 @@ private theorem lowerGemm_supported {acc : List (IRNode CoreOp)}
       · rcases List.mem_cons.mp hMem1 with rfl | hOld
         · exact .const bSpec.fp16Bytes rfl fun oId oTy hO =>
             ⟨w4DNode, List.mem_cons_of_mem _ List.mem_cons_self, ⟨bSpec.fp16Bytes, rfl⟩, oTy, hO⟩
-        · cases hInv.1 n hOld with
-          | lut neAct hAct hOp => exact .lut neAct hAct hOp
-          | elemBinary bop hBop hOpB hIns =>
-            refine .elemBinary bop hBop hOpB fun x z hI => ?_
-            obtain ⟨hxLt, hzLt⟩ := hInv.2.2.1 n hOld bop x z hOpB hI
-            exact ⟨fun hC => (hIns x z hI).1 (hConstMem _ x hxLt (fun _ h => by cases h) hC),
-                   fun hC => (hIns x z hI).2 (hConstMem _ z hzLt (fun _ h => by cases h) hC)⟩
-          | const b hOpC hOutC =>
-            refine .const b hOpC fun oId oTy hO => ?_
-            obtain ⟨cnd, hM, hOp', hO'⟩ := hOutC oId oTy hO
-            exact ⟨cnd, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hM), hOp', hO'⟩
-          | conv kh kw sh sw pads groups hasBias act hAct hOp =>
-            exact .conv kh kw sh sw pads groups hasBias act hAct hOp
-          | reduceMeanHW hOp => exact .reduceMeanHW hOp
-          | reshape1C c hOp => exact .reshape1C c hOp
-          | sliceC c0 c1 h w hLt hOp => exact .sliceC c0 c1 h w hLt hOp
-          | concatC hOp => exact .concatC hOp
+        · exact supportedCoreNode_mono_const
+            (fun _ ⟨cnd, hM, hOp', hO'⟩ => ⟨cnd, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hM), hOp', hO'⟩)
+            (fun bop x z hOpB hI =>
+              let ⟨hxLt, hzLt⟩ := hInv.2.2.1 n hOld bop x z hOpB hI
+              ⟨hConstMem _ x hxLt (fun _ h => by cases h), hConstMem _ z hzLt (fun _ h => by cases h)⟩)
+            (hInv.1 n hOld)
     · unfold lookupLowerMap at hLu
       by_cases hEq : (nd.outputs[0]! == nm) = true
       · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
@@ -734,6 +759,26 @@ private theorem lowerGemm_supported {acc : List (IRNode CoreOp)}
           rw [← hVid]; exact Nat.lt_succ_of_lt (Nat.lt_succ_self _)
         · exact Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.2.2 n hOld v oTy hO))
 
+private theorem lowerPool_supported {acc : List (IRNode CoreOp)}
+    {kind : PoolKind} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
+    {nd : OnnxNode} {coreNds : List (IRNode CoreOp)}
+    (hInv : LowerSupInv acc nextVid mp)
+    (h : lowerPool kind nextVid mp nd = .ok (nextVid', mp', coreNds)) :
+    LowerSupInv (coreNds.reverse ++ acc) nextVid' mp' := by
+  unfold lowerPool at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨⟨⟩, _, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨inVid, inShape⟩, _, h3⟩ := except_bind_ok h2
+  obtain ⟨⟨c, h', w'⟩, _, h4⟩ := except_bind_ok h3
+  obtain ⟨attrs, _, h5⟩ := except_bind_ok h4
+  obtain ⟨resolved, _, h6⟩ := except_bind_ok h5
+  obtain ⟨⟨backend, gh, gw⟩, _, h7⟩ := except_bind_ok h6
+  obtain ⟨_, h8⟩ := except_ite_throw_ok h7
+  cases h8
+  exact lowerSupInv_step_nonConst hInv (fun _ h => by cases h) rfl
+    (.pool kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad resolved.excludePad rfl)
+    (fun _ _ _ h => by cases h)
+
 theorem lowerOnnxNode_supported {acc : List (IRNode CoreOp)}
     {inits : List OnnxInitSpec} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
     {nd : OnnxNode} {coreNds : List (IRNode CoreOp)}
@@ -752,6 +797,8 @@ theorem lowerOnnxNode_supported {acc : List (IRNode CoreOp)}
     · exact lowerOnnxPeBinary_supported (Or.inr rfl) hInv h1
     · exact lowerConv_supported hInv h1
     · exact lowerGlobalAveragePool_supported hInv h1
+    · exact lowerPool_supported hInv h1
+    · exact lowerPool_supported hInv h1
     · exact lowerFlatten_supported hInv h1
     · exact lowerGemm_supported hInv h1
     · cases h1
@@ -1329,6 +1376,31 @@ private theorem lowerGemm_shapeMatches
               exact absurd hOut.1 (Nat.ne_of_lt hInLt)
             · exact hInAcc pnd hPndOld outTy hOut
 
+private theorem lowerPool_shapeMatches
+    {kind : PoolKind} {inputs : List (ValueId × String × TensorType)}
+    {acc : List (IRNode CoreOp)} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
+    {nd : OnnxNode} {coreNds : List (IRNode CoreOp)}
+    (hInv : MapShapeMatchesGraph inputs acc nextVid mp)
+    (hReshAcc : ReshapeInputsFromMap inputs acc nextVid)
+    (h : lowerPool kind nextVid mp nd = .ok (nextVid', mp', coreNds)) :
+    MapShapeMatchesGraph inputs (coreNds.reverse ++ acc) nextVid' mp' ∧
+    ReshapeInputsFromMap inputs (coreNds.reverse ++ acc) nextVid' := by
+  unfold lowerPool at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨⟨⟩, _, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨inVid, inShape⟩, _, h3⟩ := except_bind_ok h2
+  obtain ⟨⟨c, h', w'⟩, _, h4⟩ := except_bind_ok h3
+  obtain ⟨attrs, _, h5⟩ := except_bind_ok h4
+  obtain ⟨resolved, _, h6⟩ := except_bind_ok h5
+  obtain ⟨⟨backend, gh, gw⟩, _, h7⟩ := except_bind_ok h6
+  obtain ⟨_, h8⟩ := except_ite_throw_ok h7
+  cases h8
+  exact mapShapeMatches_step_single hInv hReshAcc nd.outputs[0]! resolved.outShape
+    (if nd.name.isEmpty then nd.outputs[0]! else nd.name)
+    (.pool kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad resolved.excludePad)
+    #[inVid]
+    (fun _ hC => by cases hC) (fun _ _ _ _ hC => by cases hC)
+
 theorem lowerOnnxNode_shapeMatches
     {inits : List OnnxInitSpec} {inputs : List (ValueId × String × TensorType)}
     {acc : List (IRNode CoreOp)} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
@@ -1350,6 +1422,8 @@ theorem lowerOnnxNode_shapeMatches
     · exact lowerOnnxPeBinary_shapeMatches hInv hReshAcc h1
     · exact lowerConv_shapeMatches hInv hReshAcc h1
     · exact lowerGlobalAveragePool_shapeMatches hInv hReshAcc h1
+    · exact lowerPool_shapeMatches hInv hReshAcc h1
+    · exact lowerPool_shapeMatches hInv hReshAcc h1
     · exact lowerFlatten_shapeMatches hInv hReshAcc h1
     · exact lowerGemm_shapeMatches hInv hReshAcc h1
     · cases h1
@@ -1458,14 +1532,14 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
         cases hSup nd hmem with
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
-        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | reshape1C _ hEq
-        | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
+        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
+        | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
     · unfold ruleTransposeCompose; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
         cases hSup nd hmem with
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
-        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | reshape1C _ hEq
-        | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
+        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
+        | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
     · unfold ruleReshapeId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
         cases hSup nd hmem with
@@ -1506,7 +1580,7 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
                         simp at hList
                     simp [hNe]
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
-        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq
+        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
         | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
     · unfold ruleReshapeCompose; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun idx nd hmem => by
@@ -1559,10 +1633,10 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
                           rw [hSh2] at hSh4
                           simp at hSh4
                     | lut _ _ hPEq | elemBinary _ _ hPEq _ | const _ hPEq _
-                    | conv _ _ _ _ _ _ _ _ _ hPEq | reduceMeanHW hPEq
+                    | conv _ _ _ _ _ _ _ _ _ hPEq | reduceMeanHW hPEq | pool _ _ _ _ _ _ _ hPEq
                     | sliceC _ _ _ _ _ hPEq | concatC hPEq => rw [hPEq]
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
-        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq
+        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
         | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
     · unfold ruleSliceId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
@@ -1615,7 +1689,7 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
                         · exact absurd hEL hC1
                     simp [hCondFalse]
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
-        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq
+        | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
         | reshape1C _ hEq | concatC hEq => rw [hEq]; rfl
   have hStepNone : applyFirstRule viewSimplifyRules g = none :=
     applyFirstRule_none_of_all viewSimplifyRules g hNoRule
@@ -1650,7 +1724,7 @@ theorem ruleFuseConvAct_preserves_sup_sub {isConstVid : ValueId → Prop}
         · have hConvEq : convAct = .lut lspec := Option.some.inj (hna.symm.trans (neActToConvAct_lut lspec))
           exact Or.inr (Or.inr ⟨lspec, desc, hConvEq, hEx, hDesc⟩)
       | elemBinary _ _ hEq _ | const _ hEq _ | conv _ _ _ _ _ _ _ _ _ hEq
-      | reduceMeanHW hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq =>
+      | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq =>
         rw [hEq] at hIOp; cases hIOp
     have hMemNode : ∀ nd ∈ (rewriteNodeInPlace g idx
         (.conv kh kw sh sw pads groups hasBias convAct) (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name)).nodes.toList,
@@ -1681,7 +1755,7 @@ theorem ruleFuseConvAct_preserves_sup_sub {isConstVid : ValueId → Prop}
       · exact .conv kh kw sh sw pads groups hasBias convAct hActSup hNew
     · rcases (hMemNode nd hMem).1 with hOld | hNew
       · exact hSub nd hOld hPeOp
-      · rcases hPeOp with ⟨_, _, hOp⟩ | hOp | ⟨_, hOp⟩ <;> (rw [hNew] at hOp; cases hOp)
+      · rcases hPeOp with ⟨_, _, hOp⟩ | hOp | ⟨_, hOp⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hOp, _⟩ <;> (rw [hNew] at hOp; cases hOp)
     · refine ⟨fun nd hMem c hOpR => ?_, fun nd hMem c0 c1 h w hOpS inId hIns => ?_⟩
       · have hNdOld : nd ∈ g.nodes.toList := by
           rcases (hMemNode nd hMem).1 with hOld | hNew
@@ -1795,23 +1869,12 @@ theorem registerOnnxInitializers_lowerSupInv
     · rcases List.mem_cons.mp hn with rfl | hOld
       · exact .const spec.fp16Bytes rfl fun oId oTy hO =>
           ⟨coreNd, List.mem_cons_self, ⟨spec.fp16Bytes, rfl⟩, oTy, hO⟩
-      · cases hInv.1 n hOld with
-        | lut neAct hAct hOp => exact .lut neAct hAct hOp
-        | elemBinary bop hBop hOpB hIns =>
-          refine .elemBinary bop hBop hOpB fun x z hI => ?_
-          obtain ⟨hxLt, hzLt⟩ := hInv.2.2.1 n hOld bop x z hOpB hI
-          exact ⟨fun hC => (hIns x z hI).1 (hConstMem x hxLt hC),
-                 fun hC => (hIns x z hI).2 (hConstMem z hzLt hC)⟩
-        | const b hOpC hOutC =>
-          refine .const b hOpC fun oId oTy hO => ?_
-          obtain ⟨cnd, hM, hOp', hO'⟩ := hOutC oId oTy hO
-          exact ⟨cnd, List.mem_cons_of_mem _ hM, hOp', hO'⟩
-        | conv kh kw sh sw pads groups hasBias act hAct hOp =>
-          exact .conv kh kw sh sw pads groups hasBias act hAct hOp
-        | reduceMeanHW hOp => exact .reduceMeanHW hOp
-        | reshape1C c hOp => exact .reshape1C c hOp
-        | sliceC c0 c1 h w hLt hOp => exact .sliceC c0 c1 h w hLt hOp
-        | concatC hOp => exact .concatC hOp
+      · exact supportedCoreNode_mono_const
+          (fun _ ⟨cnd, hM, hOp', hO'⟩ => ⟨cnd, List.mem_cons_of_mem _ hM, hOp', hO'⟩)
+          (fun bop x z hOpB hI =>
+            let ⟨hxLt, hzLt⟩ := hInv.2.2.1 n hOld bop x z hOpB hI
+            ⟨hConstMem x hxLt, hConstMem z hzLt⟩)
+          (hInv.1 n hOld)
     · unfold lookupLowerMap at hLu
       by_cases hEq : (spec.name == nm) = true
       · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu

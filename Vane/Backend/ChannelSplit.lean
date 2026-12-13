@@ -136,32 +136,14 @@ private def chooseConvSparseOutputSlices
       hi := mid - 1
   let loSlices := max 2 (ceilDiv cout 256)
   let hiSlices := if bestDcWorst > 0 then max loSlices (ceilDiv cout bestDcWorst) else cout
-  if hiSlices - loSlices <= 32 then
-    for k in [loSlices : hiSlices + 1] do
-      let slices := (balancedSlices cout k).toArray
-      if partitionFits slices then
-        return slices
-  else
-    let mut bestK : Option Nat := none
-    let mut sLo := loSlices
-    let mut sHi := hiSlices
-    for _ in [:20] do
-      if sLo > sHi then break
-      let mid := (sLo + sHi) / 2
-      let slices := (balancedSlices cout mid).toArray
-      if partitionFits slices then
-        bestK := some mid
-        if mid == 0 then break
-        sHi := mid - 1
-      else
-        sLo := mid + 1
-    if let some k := bestK then
-      return (balancedSlices cout k).toArray
-    if bestDcWorst > 0 then
-      let fallback := (balancedSlices cout hiSlices).toArray
-      if partitionFits fallback then
-        return fallback
-  throw s!"SOK sparse conv3x3 s=2 split: even Cout=1 exceeds 64 KiB kernel chunk cap for Cin={fullSh.cin}"
+  let maxSlices := min hiSlices 255
+  for k in [loSlices : maxSlices + 1] do
+    let slices := (balancedSlices cout k).toArray
+    if partitionFits slices then
+      return slices
+  if loSlices > 255 || maxSlices < hiSlices then
+    throw s!"SOK sparse conv3x3 s=2 split: no balanced partition with <= 255 slices fits 64 KiB kernel chunk / coverage cap for Cout={cout}, Cin={fullSh.cin} (loSlices={loSlices}, hiSlices={hiSlices})"
+  throw s!"SOK sparse conv3x3 s=2 split: even Cout=1 exceeds 64 KiB kernel chunk / coverage cap for Cin={fullSh.cin}"
 
 /-- Compute SOK channel slices for a quantized `3x3` dense stride-1 conv when single-task chunks exceed 64 KiB. -/
 private def chooseConv3x3OutputSlicesQuant

@@ -5,6 +5,7 @@ import all Vane.Proofs.VerifyTileView
 import all Vane.VerifyChain
 import all Vane.VerifyTileView
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.BackendDag.Core
 public import Vane.Spec.FrozenVerifyChain
 public import Vane.Spec.FrozenVerifyTile
 public import Vane.Spec.OnnxGraphSem
@@ -161,6 +162,16 @@ theorem isF16NaN_evalPeReduceCell (sH sD w : Nat) (kind : PeReduceKind)
     (readIn : Nat → Nat → Nat → UInt16) :
     isF16NaN (evalPeReduceCell sH sD w kind readIn) = false :=
   isF16NaN_false_of_neNorm (neNorm_evalPeReduceCell sH sD w kind readIn)
+
+theorem isF16NaN_evalPePoolPixel (hin win kh kw sy sx pt pl : Nat) (kind : PePoolKind)
+    (readIn : Nat → Nat → Nat → UInt16) (ch oy ox : Nat) :
+    isF16NaN (evalPePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox) = false :=
+  isF16NaN_false_of_neNorm (Vane.Proofs.neNorm_evalPePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
+
+theorem isF16NaN_evalNePoolPixel (hin win kh kw sy sx pt pl : Nat) (kind : NePoolKind)
+    (readIn : Nat → Nat → Nat → UInt16) (ch oy ox : Nat) :
+    isF16NaN (evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox) = false :=
+  isF16NaN_false_of_neNorm (Vane.Proofs.neNorm_evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
 
 -- ============================================================================
 -- 2. Surface Indexing, `surfaceOf`, and Canonical Padding Lemmas

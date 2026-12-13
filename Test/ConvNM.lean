@@ -498,8 +498,8 @@ public def runConvNMTests (parallel : Bool := true) : IO (Array TestResult) := d
         let (_, cm) ← compileAneProgram aneProg .off
         let info ← validateHwx cm.hwx
         let s ← verifyHwxTasksSummary cm.hwx info (requireKnownTask := true)
-        if s.neConv != 4 then
-          throw s!"{tgt.name} Pattern 1A 3x3s2->1x1: expected 4 neConv tasks (3 SOK + 1 consumer), got {repr s}")
+        if s.neConv != 4 || s.neView != 0 then
+          throw s!"{tgt.name} Pattern 1A 3x3s2->1x1: expected 4 neConv tasks (3 SOK + 1 consumer) and 0 neView, got {repr s}")
     runChecks parallel checks
   ))
 

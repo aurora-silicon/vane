@@ -130,7 +130,8 @@ def chooseConvTaskPlan
                         if sh.isSparse then
                           match sparseNzPrefix? with
                           | some nzPfx => (checkConvSparseChunks64K sh probe nzPfx 0 extraLutBytes hasBiasInKernel).isOk
-                          | none => true
+                          | none =>
+                            (checkConvSparseChunks64KWith sh probe (fun _ n => n * (sh.cinW * sh.taps)) extraLutBytes hasBiasInKernel).isOk
                         else
                           (checkConvDenseChunks64K sh probe extraLutBytes hasBiasInKernel).isOk
                     let ocgOk := (validateConvOcgSafety target sh probe).isOk
@@ -1115,6 +1116,22 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | _ => pure none
     taskLutPayloads := taskLutPayloads.push lp?
 
+  -- Precompute sparse 3x3 s=2 non-zero weight prefix sums once so L2 spill retries do not rescan weights.
+  let mut taskSparseNzPrefixes : Array (Option (Array Nat)) := Array.mkEmpty n
+  for ti in [:n] do
+    let pfx? ← match prepTasks[ti]!.op with
+      | .neConv kh kw sh sw _ mode cin cout (.fp16 wBytes) _ _ _ _ _ hx vy edgePad =>
+        if !(hx > 1 || vy > 1) && !edgePad && kh == 3 && kw == 3 && sh == 2 && sw == 2 then
+          match mode.toConv3x3Mode? with
+          | some cm =>
+            let cinW := if cm == .depthwise && cin != 1 then 1 else cin
+            some <$> fp16WeightNonZeroPrefix wBytes cout cinW 9
+          | none => pure none
+        else
+          pure none
+      | _ => pure none
+    taskSparseNzPrefixes := taskSparseNzPrefixes.push pfx?
+
   -- Helper: try planning all `n` tasks against a candidate `placedL2`
   let tryPlanAll (placedL2 : List PlacedBuf) : Except (Nat × String) (Array MachineTilePlan × Nat) := do
     let mut plans : Array MachineTilePlan := Array.mkEmpty n
@@ -1173,11 +1190,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           let qp? := match weight with
             | .quant q => some (quantChunkParamsFor q cs.cout bias.isSome lp?.isSome)
             | .fp16 _ => none
-          let sparseNzPrefix? ← match weight with
-            | .fp16 wBytes =>
-              if cs.isSparse then some <$> fp16WeightNonZeroPrefix wBytes cs.cout cs.cinW cs.taps
-              else pure none
-            | .quant _ => pure none
+          let sparseNzPrefix? := taskSparseNzPrefixes[t]!
           let cp ← chooseConvTaskPlan g.target cs extraLut biasInKernel srcIsL2 resIsL2 liveRanges qp? sparseNzPrefix?
           pure (.neConv cp lp? biasInKernel)
         | .neAct kind _ _ => do

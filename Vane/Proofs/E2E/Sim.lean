@@ -13,7 +13,7 @@ public section
 
 Proves `lowerOnnxNodes_sim` by dispatching to clean per-op simulation lemmas
 (`lowerRelu_sim`, `lowerClip_sim`, `lowerOnnxPeBinary_sim`, `lowerConv_sim`,
-`lowerGlobalAveragePool_sim`, `lowerFlatten_sim`, `lowerGemm_sim`) built on
+`lowerGlobalAveragePool_sim`, `lowerPool_sim`, `lowerFlatten_sim`, `lowerGemm_sim`) built on
 the shared `lowerOnnxNodes_sim_compose` step combinator, plus
 `resolveOnnxOutputs_sim` and input/surface alignment helpers used by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`.
@@ -23,6 +23,7 @@ namespace Vane.Proofs.E2E
 
 open Vane.Pe
 open Vane.IR
+open Vane.Pool
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
@@ -166,6 +167,7 @@ private theorem lowerOnnxPeBinary_sim
                 exact hVidPres nextVid (Nat.lt_succ_self _)
                   (onnxCoreVidEq_out_step false hRel (hYEqOfInputEq hLE hRE))),
               (fun cNd hcNd hOpRed => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpRed),
+              (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
               (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
 
 private theorem lowerLut_sim
@@ -248,6 +250,7 @@ private theorem lowerLut_sim
     (fun _ _ _ _ _ => ⟨
       (fun cNd hcNd _ _ hOpBin => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpBin),
       (fun cNd hcNd hOpRed => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpRed),
+      (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
       (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
 
 private theorem lowerRelu_sim
@@ -448,6 +451,7 @@ private theorem lowerConv_sim
     (fun _ _ _ _ _ => ⟨
       (fun cNd hcNd _ _ hOpBin => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpBin),
       (fun cNd hcNd hOpRed => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpRed),
+      (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
       (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
 
 private theorem lowerGlobalAveragePool_sim
@@ -566,6 +570,12 @@ private theorem lowerGlobalAveragePool_sim
               rw [hF] at hLu1; simp only [Bool.false_eq_true, ↓reduceIte] at hLu1
               exact absurd (hRel.2.1 nm out sh isC hLu1).1 (Nat.not_lt.mpr hOutGe)
           · simp only [List.mem_singleton] at hInCc; subst hInCc; cases hOpRed),
+        (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by
+          rcases List.mem_append.mp hcNd with hInCh | hInCc
+          · rcases (hChunkProps cNd hInCh).2.2.2.1 with ⟨_, _, _, _, hS, _⟩ | hR
+            · rw [hS] at hOpPool; cases hOpPool
+            · rw [hR] at hOpPool; cases hOpPool
+          · simp only [List.mem_singleton] at hInCc; subst hInCc; cases hOpPool),
         (fun cNd hcNd c' hOpR => by
           rcases List.mem_append.mp hcNd with hInCh | hInCc
           · exact absurd hOpR ((hChunkProps cNd hInCh).2.2.1 c')
@@ -605,7 +615,111 @@ private theorem lowerGlobalAveragePool_sim
           have hIE := onnxCoreVidEq_input_eq hNotDup hLu' hInLt hOnnxIn hCoreIn hCorePres hMapPres hX
           exact hVidPres nextVid (Nat.lt_succ_self _)
             (onnxCoreVidEq_out_step false hRel (hYEqOfInputEq hIE))),
+        (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
         (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
+
+private theorem lowerPool_sim
+    {inits : List OnnxInitSpec} {kind : PoolKind} {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
+    {acc coreNds coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hEvalHead : evalOnnxNode envOnnx nd =
+      evalOnnxPool (match kind with | .max => "MaxPool" | .avg => "AveragePool") kind envOnnx nd)
+    (hStep : lowerPool kind nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hTail : lowerOnnxNodes inits nv1 mp1 rest (coreNds.reverse ++ acc) = .ok (nextVid', mp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (ih : ∀ nextVid mp acc envOnnx envCore,
+      lowerOnnxNodes inits nextVid mp rest acc = .ok (nextVid', mp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesSimResult rest nextVid nextVid' mp mp' acc coreNodes envOnnx envCore) :
+    LowerNodesSimResult (nd :: rest) nextVid nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  let opName := match kind with | .max => "MaxPool" | .avg => "AveragePool"
+  unfold lowerPool at hStep
+  obtain ⟨hArity, hS2⟩ := except_ite_throw_ok hStep
+  obtain ⟨⟨⟩, hFresh, hS3⟩ := except_bind_ok hS2
+  obtain ⟨hOutNonEmpty, hNotDup⟩ := checkOutFresh_ok hFresh
+  obtain ⟨⟨inVid, inShape⟩, hInAct, hS4⟩ := except_bind_ok hS3
+  obtain ⟨⟨c, h', w'⟩, hShOk, hS5⟩ := except_bind_ok hS4
+  obtain ⟨attrs, hAttrs, hS6⟩ := except_bind_ok hS5
+  obtain ⟨resolved, hResOnnx, hS7⟩ := except_bind_ok hS6
+  obtain ⟨⟨backend, gh, gw⟩, hResBack, hS8⟩ := except_bind_ok hS7
+  obtain ⟨hGuardOr, hS9⟩ := except_ite_throw_ok hS8
+  cases hS9
+  have hInShEq : inShape = [1, c, h', w'] := expectShape1CHW_ok hShOk
+  subst hInShEq
+  obtain ⟨hCPos, hHPos, hWPos, backend0, gh0, gw0, hRes0, hOutSh0, hGhPos, hGwPos, hOutDimsSome⟩ :=
+    resolveOnnxPool_props hResOnnx
+  have hBackEq : (backend, gh, gw) = (backend0, gh0, gw0) :=
+    Except.ok.inj (hResBack.symm.trans hRes0)
+  rcases Prod.mk.inj hBackEq with ⟨rfl, hGhwEq⟩
+  rcases Prod.mk.inj hGhwEq with ⟨rfl, rfl⟩
+  have hGuard : poolBackendGuardOk kind { c := c, h := h', w := w' }
+      resolved.kh resolved.kw resolved.excludePad backend gh gw = true := by
+    simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hGuardOr
+    exact hGuardOr.2
+  have hLu' : lookupLowerMap mp nd.inputs[0]! = some (inVid, [1, c, h', w'], false) :=
+    lookupActivation_ok hInAct
+  obtain ⟨hInLt, tvInO, tvInC, hOnnxIn, hCoreIn, hShInO, hShInC, _⟩ :=
+    hRel.2.1 nd.inputs[0]! inVid [1, c, h', w'] false hLu'
+  obtain ⟨yOnnx, hEvalPoolO, hYOnnxSh, hYOnnxNN⟩ :=
+    evalCorePoolVal_exists kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad
+      resolved.excludePad tvInO c h' w' backend gh gw hShInO
+      ⟨hCPos, hHPos, hWPos⟩ ⟨hGhPos, hGwPos⟩ hResBack hGuard
+  obtain ⟨yCore, hEvalPoolC, hYCoreSh, _⟩ :=
+    evalCorePoolVal_exists kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad
+      resolved.excludePad tvInC c h' w' backend gh gw hShInC
+      ⟨hCPos, hHPos, hWPos⟩ ⟨hGhPos, hGwPos⟩ hResBack hGuard
+  let outName := nd.outputs[0]!
+  have hNotDupOnnx : (onnxValEnvLookup envOnnx outName).isSome = false := by
+    rw [← hRel.1 outName]; exact hNotDup
+  have hEvalNd : evalOnnxNode envOnnx nd = .ok ((outName, yOnnx) :: envOnnx) := by
+    rw [hEvalHead]
+    unfold evalOnnxPool
+    cases kind <;> (
+      dsimp only [opName] at hAttrs hResOnnx
+      simp only [bind, Except.bind, hArity, hOutNonEmpty, outName, hNotDupOnnx,
+        Bool.false_eq_true, ↓reduceIte, hOnnxIn, hShInO, hAttrs, hResOnnx,
+        hOutSh0, hEvalPoolO, pure, Except.pure])
+  let coreNdDef : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .pool kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad resolved.excludePad
+    inputs := #[inVid]
+    outputs := #[(nextVid, { shape := resolved.outShape.toArray, dtype := .fp16 })]
+  }
+  have hEvalCoreStep : evalNodes coreFp16QuantSem envCore [coreNdDef] =
+      some (Env.set envCore nextVid (liftFp16Tensor yCore)) := by
+    have hNd := evalSingleOutputNode_coreFp16QuantSem envCore coreNdDef [liftFp16Tensor tvInC] nextVid _ yCore rfl
+      (by simp [coreNdDef, lookupAll, hCoreIn])
+      (by simp [coreNdDef, hOutSh0, coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute,
+            unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, coreFp16EvalCompute, hEvalPoolC])
+      (by simpa [hOutSh0] using hYCoreSh)
+    simp [evalNodes, hNd]
+  have hYEqOfInputEq : tvInO = tvInC → yCore = yOnnx := by
+    intro hE; subst hE
+    have hS := Option.some.inj (hEvalPoolC.symm.trans hEvalPoolO)
+    cases hS; rfl
+  have hRel1 := lowerEnvRel_step_mid (envMid := envCore) (outName := outName) false
+    hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl)
+    (hYOnnxSh.trans hOutSh0.symm) (hYCoreSh.trans hOutSh0.symm) (fun _ => hOutDimsSome)
+  exact lowerOnnxNodes_sim_compose (emitted := [coreNdDef]) (envMid := envCore)
+    hRel hNotDup (Nat.le_refl _) (fun _ _ => rfl) hEvalNd hEvalCoreStep
+    (fun hNN => ⟨hYEqOfInputEq (allNonNaNAndEq_val_eq hNN hLu' hOnnxIn hCoreIn).1, hYOnnxNN⟩)
+    (ih (nextVid + 1) _ _ _ _ hTail hRel1 (initEnvMatch_cons hInit hNotDupOnnx))
+    (fun _ _ hCorePres hMapPres hVidPres => ⟨
+      (fun cNd hcNd _ _ hOpBin => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpBin),
+      (fun cNd hcNd hOpRed => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpRed),
+      (fun cNd hcNd _ _ _ _ _ _ _ _ x out outTy hInEq hOutEq hX => by
+        simp only [List.mem_singleton] at hcNd; subst hcNd
+        have hInList := congrArg Array.toList hInEq
+        have hOutList := congrArg Array.toList hOutEq
+        simp only [coreNdDef, List.cons.injEq, Prod.mk.injEq, and_true] at hInList hOutList
+        subst hInList; rcases hOutList with ⟨rfl, _⟩
+        have hIE := onnxCoreVidEq_input_eq hNotDup hLu' hInLt hOnnxIn hCoreIn hCorePres hMapPres hX
+        exact hVidPres nextVid (Nat.lt_succ_self _)
+          (onnxCoreVidEq_out_step false hRel (hYEqOfInputEq hIE))),
+      (fun cNd hcNd _ hOpR => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpR)⟩)
 
 private theorem lowerFlatten_sim
     {inits : List OnnxInitSpec} {nd : OnnxNode} {rest : List OnnxNode}
@@ -685,6 +799,7 @@ private theorem lowerFlatten_sim
     (fun _ _ hCorePres hMapPres hVidPres => ⟨
       (fun cNd hcNd _ _ hOpBin => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpBin),
       (fun cNd hcNd hOpRed => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpRed),
+      (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by simp only [List.mem_singleton] at hcNd; subst hcNd; cases hOpPool),
       (fun cNd hcNd _ _ x out outTy hInEq hOutEq hX => by
         simp only [List.mem_singleton] at hcNd; subst hcNd
         have hInList := congrArg Array.toList hInEq
@@ -894,6 +1009,10 @@ private theorem lowerGemm_sim
           rcases List.mem_cons.mp hcNd with rfl | hM1
           · cases hOpRed
           · simp only [List.mem_singleton] at hM1; subst hM1; cases hOpRed),
+        (fun cNd hcNd _ _ _ _ _ _ _ hOpPool => by
+          rcases List.mem_cons.mp hcNd with rfl | hM1
+          · cases hOpPool
+          · simp only [List.mem_singleton] at hM1; subst hM1; cases hOpPool),
         (fun cNd hcNd _ hOpR => by
           rcases List.mem_cons.mp hcNd with rfl | hM1
           · cases hOpR
@@ -914,7 +1033,7 @@ theorem lowerOnnxNodes_sim
     cases hLower
     refine ⟨envOnnx, envCore, [], by simp, rfl, rfl, hRel, id,
       fun _ _ => rfl, fun _ _ _ _ h => ⟨h, rfl⟩, fun _ _ h => h,
-      (fun _ hm => by cases hm), (fun _ hm => by cases hm), (fun _ hm => by cases hm)⟩
+      (fun _ hm => by cases hm), (fun _ hm => by cases hm), (fun _ hm => by cases hm), (fun _ hm => by cases hm)⟩
   | cons nd rest ih =>
     unfold lowerOnnxNodes at hLower
     obtain ⟨⟨nv1, mp1, coreNds⟩, hStep, hTail⟩ := except_bind_ok hLower
@@ -941,6 +1060,14 @@ theorem lowerOnnxNodes_sim
         exact lowerConv_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr
         exact lowerGlobalAveragePool_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerPool_sim (kind := .max)
+          (by unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte])
+          hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerPool_sim (kind := .avg)
+          (by unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte])
+          hS1 hTail hRel hInit ih
       · rename_i hStr
         exact lowerFlatten_sim hDomOk (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr

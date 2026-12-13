@@ -375,7 +375,9 @@ def checkConvSparseChunks64KWith
     slice `[c0, c0 + sh.cout)` using precomputed non-zero weight prefix sums `nzPrefix`. -/
 def checkConvSparseChunks64K
     (sh : ConvSpec) (t : Tiling) (nzPrefix : Array Nat) (c0 : Nat := 0)
-    (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) : Except String Unit :=
+    (extraChunkBytes : Nat := 0) (hasBiasInKernel : Bool := false) : Except String Unit := do
+  if sh.isSparse && c0 + sh.cout + 1 > nzPrefix.size then
+    throw s!"illegal tiling: sparse nzPrefix length {nzPrefix.size} < required {c0 + sh.cout + 1}"
   checkConvSparseChunks64KWith sh t
     (fun o0 n => nzPrefix.getD (c0 + o0 + n) 0 - nzPrefix.getD (c0 + o0) 0)
     extraChunkBytes hasBiasInKernel
