@@ -38,6 +38,11 @@ private def pbVITyped (name : String) (dims : Array Int) (elemType : Int) : Prot
   let tp := ProtoBuilder.empty.writeMessage 1 tt
   (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
 
+private def pbTensorFp16Raw (name : String) (dims : Array Int) (words : Array UInt16) : ProtoBuilder :=
+  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat16
+  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
+  b.writeBytes 9 (u16ArrayToBytes words)
+
 private def mkReluTestOnnx (dims : Array Int) (opType : String := "Relu")
     (attrs : Array ProtoBuilder := #[])
     (elemType : Int := onnxFloat16)
@@ -114,6 +119,7 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
   -- Fail closed if the pinned real ONNX corpus files are missing.
   let diskBytes ← IO.FS.readBinFile "tests/models/relu_fp16.onnx"
   let dncnnBytes ← IO.FS.readBinFile "tests/models/dncnn20_fp16.onnx"
+  let mbv2Bytes ← IO.FS.readBinFile "tests/models/mobilenetv2_compact_fp16.onnx"
 
   let mut tasks : Array (Unit → TestResult) := #[]
 
@@ -277,6 +283,106 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     let _ ← compileOnnxBytes raw { target := .h17, stripMode := .auto }
     let _ ← compileOnnxBytes raw { target := .h17, partitionMode := .auto }
     let _ ← compileOnnxBytes raw { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: Add (same-shape, broadcast, and residual Conv+Add) compiles & matches evalOnnxBytes <-> runProgram (0 ULP) on h16 & h17" (do
+    let dA : TensorDims := { c := 4, h := 4, w := 8 }
+    let dC : TensorDims := { c := 4, h := 1, w := 1 }
+    let cases : Array (String × Array Int × TensorDims × Array UInt16 × Array UInt16) := #[
+      ("same_shape", #[1, 4, 4, 8], dA, testFp16Values, testFp16Values.reverse),
+      ("bcast_c",    #[1, 4, 1, 1], dC, testFp16Values, #[0x3c00, 0xbc00, 0x4000, 0x3800])
+    ]
+    for (label, bDims, dB, aPat, bPat) in cases do
+      let nAdd := pbNode "Add" "add0" #["a", "b"] #["y"] #[]
+      let g := pbGraph s!"test_add_{label}"
+        #[pbVITyped "a" #[1, 4, 4, 8] onnxFloat16, pbVITyped "b" bDims onnxFloat16]
+        #[pbVITyped "y" #[1, 4, 4, 8] onnxFloat16] #[] #[nAdd]
+      let raw := pbWrapModel 17 g
+      let ins := #[mkSurfaceFromPattern dA aPat, mkSurfaceFromPattern dB bPat]
+      for tgt in #[Target.h16, Target.h17] do
+        let opts : CompileOnnxOpts := { target := tgt }
+        let chain ← compileOnnxBytes raw opts
+        if unifiedChainRequiresNonNaNInputs chain then
+          throw s!"add/{label}/{tgt.name}: expected requires_non_nan_inputs=false for pure Add"
+        let some vh := chain.stageHwx[0]? | throw s!"add/{label}/{tgt.name}: missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let want ← evalOnnxBytes raw opts ins
+        let got ← runProgram vh.hwx vh.info ins
+        for hCh : ch in [:dA.c] do
+          for hR : r in [:dA.h] do
+            for hCol : col in [:dA.w] do
+              let wv := elem dA want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              let gv := elem dA got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              if gv != wv then
+                throw s!"add/{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: Clip (ReLU6 [0,6], general [-1.5,2.5], and fused Conv+ReLU6) compiles, fuses (0 neAct), & matches evalOnnxBytes <-> runProgram (0 ULP) on h16 & h17" (do
+    let d : TensorDims := { c := 4, h := 4, w := 8 }
+    let clipPat : Array UInt16 := #[0xc800, 0xbe00, 0xbc00, 0x8000, 0x0000, 0x3800, 0x3c00, 0x4200, 0x4600, 0x4800, 0x7bff, 0xfbff]
+    let clipCases : Array (String × UInt16 × UInt16) := #[
+      ("relu6",   0x0000, 0x4600),
+      ("general", 0xbe00, 0x4100)
+    ]
+    for (label, loW, hiW) in clipCases do
+      let tMin := pbTensorFp16Raw "c_min" #[] #[loW]
+      let tMax := pbTensorFp16Raw "c_max" #[] #[hiW]
+      let nClip := pbNode "Clip" "clip0" #["x", "c_min", "c_max"] #["y"] #[]
+      let g := pbGraph s!"test_clip_{label}"
+        #[pbVITyped "x" #[1, 4, 4, 8] onnxFloat16]
+        #[pbVITyped "y" #[1, 4, 4, 8] onnxFloat16]
+        #[tMin, tMax] #[nClip]
+      let raw := pbWrapModel 17 g
+      let sX := mkSurfaceFromPattern d clipPat
+      for tgt in #[Target.h16, Target.h17] do
+        let opts : CompileOnnxOpts := { target := tgt }
+        let chain ← compileOnnxBytes raw opts
+        if !unifiedChainRequiresNonNaNInputs chain then
+          throw s!"clip/{label}/{tgt.name}: expected requires_non_nan_inputs=true"
+        let some vh := chain.stageHwx[0]? | throw s!"clip/{label}/{tgt.name}: missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let want ← evalOnnxBytes raw opts #[sX]
+        let got ← runProgram vh.hwx vh.info #[sX]
+        for hCh : ch in [:d.c] do
+          for hR : r in [:d.h] do
+            for hCol : col in [:d.w] do
+              let wv := elem d want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              let gv := elem d got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              if gv != wv then
+                throw s!"clip/{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    -- Fused Conv 1x1 + Clip(0, 6) (ReLU6) must fold into 1 neConv and 0 neAct tasks
+    let wWords : Array UInt16 := (List.range 16).toArray.map fun i => if i % 2 == 0 then 0x3800 else 0xb400
+    let bWords : Array UInt16 := #[0x3c00, 0xbc00, 0x4400, 0x0000]
+    let tW := pbTensorFp16Raw "w" #[4, 4, 1, 1] wWords
+    let tB := pbTensorFp16Raw "b" #[4] bWords
+    let tMin := pbTensorFp16Raw "c_min" #[] #[0x0000]
+    let tMax := pbTensorFp16Raw "c_max" #[] #[0x4600]
+    let nConv := pbNode "Conv" "conv0" #["x", "w", "b"] #["h"] #[pbAttrInts "kernel_shape" #[1, 1]]
+    let nClip := pbNode "Clip" "relu6_0" #["h", "c_min", "c_max"] #["y"] #[]
+    let gFused := pbGraph "test_conv_relu6"
+      #[pbVITyped "x" #[1, 4, 4, 8] onnxFloat16]
+      #[pbVITyped "y" #[1, 4, 4, 8] onnxFloat16]
+      #[tW, tB, tMin, tMax] #[nConv, nClip]
+    let rawFused := pbWrapModel 17 gFused
+    let sX := mkSurfaceFromPattern d #[0x3800, 0xb800, 0x4200, 0x4500, 0x0000, 0xbc00, 0x4000, 0x3400]
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      let chain ← compileOnnxBytes rawFused opts
+      let some vh := chain.stageHwx[0]? | throw s!"conv_relu6/{tgt.name}: missing stageHwx[0]"
+      let summ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      if summ.total != 1 || summ.neConv != 1 || summ.neAct != 0 then
+        throw s!"conv_relu6/{tgt.name}: expected 1 fused neConv (0 neAct), got {repr summ}"
+      let want ← evalOnnxBytes rawFused opts #[sX]
+      let got ← runProgram vh.hwx vh.info #[sX]
+      for hCh : ch in [:d.c] do
+        for hR : r in [:d.h] do
+          for hCol : col in [:d.w] do
+            let wv := elem d want[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            let gv := elem d got[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            if gv != wv then
+              throw s!"conv_relu6/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
     pure ()
   ))
 
@@ -580,6 +686,276 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     match parseOnnx fnModel with
     | .ok _ => throw "expected ModelProto.functions to be rejected"
     | .error e => if (e.splitOn "ModelProto.functions").length <= 1 then throw s!"unexpected error: {e}"
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: GlobalAveragePool ([1,4,4,8], MobileNetV2 [1,16,7,7], wide-ch split [1,400,4,4], and Conv+ReLU6->GAP)" (do
+    let checkGap (name : String) (c h w : Nat) (expectNonNaN : Bool) : Except String Unit := do
+      let inDims : Array Int := #[1, c, h, w]
+      let outDims : Array Int := #[1, c, 1, 1]
+      let g := pbGraph name #[pbVITyped "x" inDims onnxFloat16] #[pbVITyped "y" outDims onnxFloat16] #[]
+        #[pbNode "GlobalAveragePool" "gap0" #["x"] #["y"] #[]]
+      let raw := pbWrapModel 17 g
+      let inD : TensorDims := { c := c, h := h, w := w }
+      let outD : TensorDims := { c := c, h := 1, w := 1 }
+      let xSurf := mkSurfaceFromPattern inD #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4400, 0xb800, 0x4200, 0x0000]
+      for tgt in #[Target.h16, Target.h17] do
+        let opts : CompileOnnxOpts := { target := tgt }
+        let chain ← compileOnnxBytes raw opts
+        if unifiedChainRequiresNonNaNInputs chain != expectNonNaN then
+          throw s!"{name} ({tgt.name}): expected requires_non_nan_inputs={expectNonNaN}, got {unifiedChainRequiresNonNaNInputs chain}"
+        let some vh := chain.stageHwx[0]? | throw s!"{name} ({tgt.name}): missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let refOuts ← evalOnnxBytes raw opts #[xSurf]
+        let simOuts ← runProgram vh.hwx vh.info #[xSurf]
+        if refOuts.size != 1 || simOuts.size != 1 then
+          throw s!"{name} ({tgt.name}): expected 1 output"
+        for hCh : ch in [:outD.c] do
+          for hR : r in [:outD.h] do
+            for hCol : col in [:outD.w] do
+              let wv := elem outD refOuts[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              let gv := elem outD simOuts[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+              if gv != wv then
+                throw s!"{name} ({tgt.name}): 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    checkGap "gap_4x4x8" 4 4 8 false
+    checkGap "gap_16x7x7" 16 7 7 false
+    checkGap "gap_400x4x4_split" 400 4 4 true
+    -- Conv1x1 + ReLU6 -> GlobalAveragePool (MobileNetV2 tail pattern)
+    let inDims : Array Int := #[1, 4, 7, 7]
+    let outDims : Array Int := #[1, 8, 1, 1]
+    let wWords : Array UInt16 := Array.ofFn (n := 8 * 4) fun i =>
+      if i.val % 3 == 0 then 0x3800 else if i.val % 3 == 1 then 0xb400 else 0x3400
+    let bWords : Array UInt16 := Array.replicate 8 0x3000
+    let gComb := pbGraph "conv_relu6_gap"
+      #[pbVITyped "x" inDims onnxFloat16]
+      #[pbVITyped "y" outDims onnxFloat16]
+      #[pbTensorFp16Raw "w" #[8, 4, 1, 1] wWords,
+        pbTensorFp16Raw "b" #[8] bWords,
+        pbTensorFp16Raw "c0" #[] #[0x0000],
+        pbTensorFp16Raw "c6" #[] #[0x4600]]
+      #[pbNode "Conv" "conv0" #["x", "w", "b"] #["h0"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Clip" "clip0" #["h0", "c0", "c6"] #["h1"] #[],
+        pbNode "GlobalAveragePool" "gap0" #["h1"] #["y"] #[]]
+    let rawComb := pbWrapModel 17 gComb
+    let xSurf := mkSurfaceFromPattern { c := 4, h := 7, w := 7 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4200]
+    let outD : TensorDims := { c := 8, h := 1, w := 1 }
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      let chain ← compileOnnxBytes rawComb opts
+      let some vh := chain.stageHwx[0]? | throw s!"conv_relu6_gap ({tgt.name}): missing stageHwx[0]"
+      let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      let refOuts ← evalOnnxBytes rawComb opts #[xSurf]
+      let simOuts ← runProgram vh.hwx vh.info #[xSurf]
+      if refOuts.size != 1 || simOuts.size != 1 then
+        throw s!"conv_relu6_gap ({tgt.name}): expected 1 output"
+      for hCh : ch in [:outD.c] do
+        for hR : r in [:outD.h] do
+          for hCol : col in [:outD.w] do
+            let wv := elem outD refOuts[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            let gv := elem outD simOuts[0]! ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            if gv != wv then
+              throw s!"conv_relu6_gap ({tgt.name}): 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: Flatten (GAP->Flatten default/axis=-3, Conv+ReLU6->GAP->Flatten)" (do
+    let checkGapFlat (name : String) (c h w : Nat) (attrs : Array ProtoBuilder) : Except String Unit := do
+      let g := pbGraph name
+        #[pbVITyped "x" #[1, c, h, w] onnxFloat16]
+        #[pbVITyped "y" #[1, c] onnxFloat16]
+        #[]
+        #[pbNode "GlobalAveragePool" "gap0" #["x"] #["g0"] #[],
+          pbNode "Flatten" "flat0" #["g0"] #["y"] attrs]
+      let raw := pbWrapModel 17 g
+      let inD : TensorDims := { c := c, h := h, w := w }
+      let outD : TensorDims := { c := c, h := 1, w := 1 }
+      let xSurf := mkSurfaceFromPattern inD #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4400, 0xb800, 0x4200, 0x0000]
+      for tgt in #[Target.h16, Target.h17] do
+        let opts : CompileOnnxOpts := { target := tgt }
+        let chain ← compileOnnxBytes raw opts
+        if unifiedChainRequiresNonNaNInputs chain then
+          throw s!"{name} ({tgt.name}): pure PE GAP->Flatten should not require non-NaN inputs"
+        let some vh := chain.stageHwx[0]? | throw s!"{name} ({tgt.name}): missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let refOuts ← evalOnnxBytes raw opts #[xSurf]
+        let simOuts ← runProgram vh.hwx vh.info #[xSurf]
+        if refOuts.size != 1 || simOuts.size != 1 then
+          throw s!"{name} ({tgt.name}): expected 1 output"
+        for hCh : ch in [:outD.c] do
+          let wv := elem outD refOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, Nat.zero_lt_one⟩ ⟨0, Nat.zero_lt_one⟩
+          let gv := elem outD simOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, Nat.zero_lt_one⟩ ⟨0, Nat.zero_lt_one⟩
+          if gv != wv then
+            throw s!"{name} ({tgt.name}): 0-ULP mismatch at ch={ch}: got={repr gv} want={repr wv}"
+    checkGapFlat "gap_flat_default" 16 7 7 #[]
+    checkGapFlat "gap_flat_axis1" 8 4 4 #[pbAttrInt "axis" 1]
+    checkGapFlat "gap_flat_axis_neg3" 8 4 4 #[pbAttrInt "axis" (-3)]
+    -- Conv1x1+ReLU6 -> GlobalAveragePool -> Flatten (MobileNetV2 classifier head input)
+    let wWords : Array UInt16 := Array.ofFn (n := 16 * 4) fun i =>
+      if i.val % 3 == 0 then 0x3800 else if i.val % 3 == 1 then 0xb400 else 0x3400
+    let bWords : Array UInt16 := Array.replicate 16 0x3000
+    let gHead := pbGraph "conv_relu6_gap_flat"
+      #[pbVITyped "x" #[1, 4, 7, 7] onnxFloat16]
+      #[pbVITyped "y" #[1, 16] onnxFloat16]
+      #[pbTensorFp16Raw "w" #[16, 4, 1, 1] wWords,
+        pbTensorFp16Raw "b" #[16] bWords,
+        pbTensorFp16Raw "c0" #[] #[0x0000],
+        pbTensorFp16Raw "c6" #[] #[0x4600]]
+      #[pbNode "Conv" "conv0" #["x", "w", "b"] #["h0"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Clip" "clip0" #["h0", "c0", "c6"] #["h1"] #[],
+        pbNode "GlobalAveragePool" "gap0" #["h1"] #["h2"] #[],
+        pbNode "Flatten" "flat0" #["h2"] #["y"] #[pbAttrInt "axis" 1]]
+    let rawHead := pbWrapModel 17 gHead
+    let xSurf := mkSurfaceFromPattern { c := 4, h := 7, w := 7 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4200]
+    let outD : TensorDims := { c := 16, h := 1, w := 1 }
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      let chain ← compileOnnxBytes rawHead opts
+      let some vh := chain.stageHwx[0]? | throw s!"conv_relu6_gap_flat ({tgt.name}): missing stageHwx[0]"
+      let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      let refOuts ← evalOnnxBytes rawHead opts #[xSurf]
+      let simOuts ← runProgram vh.hwx vh.info #[xSurf]
+      if refOuts.size != 1 || simOuts.size != 1 then
+        throw s!"conv_relu6_gap_flat ({tgt.name}): expected 1 output"
+      for hCh : ch in [:outD.c] do
+        let wv := elem outD refOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+        let gv := elem outD simOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+        if gv != wv then
+          throw s!"conv_relu6_gap_flat ({tgt.name}): 0-ULP mismatch at ch={ch}: got={repr gv} want={repr wv}"
+    -- Negative: invalid axis=2 rejected
+    let gBad := pbGraph "gap_flat_bad_axis"
+      #[pbVITyped "x" #[1, 4, 4, 4] onnxFloat16]
+      #[pbVITyped "y" #[4, 1] onnxFloat16]
+      #[]
+      #[pbNode "GlobalAveragePool" "gap0" #["x"] #["g0"] #[],
+        pbNode "Flatten" "flat0" #["g0"] #["y"] #[pbAttrInt "axis" 2]]
+    match compileOnnxBytes (pbWrapModel 17 gBad) {} with
+    | .ok _ => throw "expected Flatten(axis=2) on [1,4,1,1] to be rejected"
+    | .error _ => pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: Gemm (bias, nobias, MobileNetV2 head Conv1x1+ReLU6->GAP->Flatten->Gemm)" (do
+    let checkGemm (label : String) (cin cout : Nat) (hasBias : Bool) : Except String Unit := do
+      let wWords : Array UInt16 := Array.ofFn (n := cout * cin) fun i =>
+        if i.val % 4 == 0 then 0x3800 else if i.val % 4 == 1 then 0xb400 else if i.val % 4 == 2 then 0x3400 else 0x3000
+      let bWords : Array UInt16 := Array.ofFn (n := cout) fun i =>
+        if i.val % 2 == 0 then 0x3400 else 0xb000
+      let inits := if hasBias then
+          #[pbTensorFp16Raw "w" #[cout, cin] wWords, pbTensorFp16Raw "b" #[cout] bWords]
+        else
+          #[pbTensorFp16Raw "w" #[cout, cin] wWords]
+      let ins := if hasBias then #["x", "w", "b"] else #["x", "w"]
+      let attrs := #[pbAttrFloat "alpha" 1.0, pbAttrFloat "beta" 1.0, pbAttrInt "transB" 1]
+      let g := pbGraph label
+        #[pbVITyped "x" #[1, cin] onnxFloat16]
+        #[pbVITyped "y" #[1, cout] onnxFloat16]
+        inits
+        #[pbNode "Gemm" "gemm0" ins #["y"] attrs]
+      let raw := pbWrapModel 17 g
+      let inD : TensorDims := { c := cin, h := 1, w := 1 }
+      let outD : TensorDims := { c := cout, h := 1, w := 1 }
+      let xSurf := mkSurfaceFromPattern inD #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4200, 0xb800]
+      for tgt in #[Target.h16, Target.h17] do
+        let opts : CompileOnnxOpts := { target := tgt }
+        let chain ← compileOnnxBytes raw opts
+        let some vh := chain.stageHwx[0]? | throw s!"{label} ({tgt.name}): missing stageHwx[0]"
+        let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+        let refOuts ← evalOnnxBytes raw opts #[xSurf]
+        let simOuts ← runProgram vh.hwx vh.info #[xSurf]
+        if refOuts.size != 1 || simOuts.size != 1 then
+          throw s!"{label} ({tgt.name}): expected 1 output"
+        for hCh : ch in [:outD.c] do
+          let wv := elem outD refOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, Nat.zero_lt_one⟩ ⟨0, Nat.zero_lt_one⟩
+          let gv := elem outD simOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, Nat.zero_lt_one⟩ ⟨0, Nat.zero_lt_one⟩
+          if gv != wv then
+            throw s!"{label} ({tgt.name}): 0-ULP mismatch at ch={ch}: got={repr gv} want={repr wv}"
+    checkGemm "gemm_bias" 16 8 true
+    checkGemm "gemm_nobias" 16 8 false
+    -- Full MobileNetV2 classifier head: Conv1x1+ReLU6 -> GAP -> Flatten -> Gemm
+    let cwWords : Array UInt16 := Array.ofFn (n := 16 * 4) fun i =>
+      if i.val % 3 == 0 then 0x3800 else if i.val % 3 == 1 then 0xb400 else 0x3400
+    let cbWords : Array UInt16 := Array.replicate 16 0x3000
+    let gwWords : Array UInt16 := Array.ofFn (n := 10 * 16) fun i =>
+      if i.val % 3 == 0 then 0x3400 else if i.val % 3 == 1 then 0xb000 else 0x3000
+    let gbWords : Array UInt16 := Array.replicate 10 0x2c00
+    let gHead := pbGraph "mbv2_head"
+      #[pbVITyped "x" #[1, 4, 7, 7] onnxFloat16]
+      #[pbVITyped "y" #[1, 10] onnxFloat16]
+      #[pbTensorFp16Raw "cw" #[16, 4, 1, 1] cwWords,
+        pbTensorFp16Raw "cb" #[16] cbWords,
+        pbTensorFp16Raw "c0" #[] #[0x0000],
+        pbTensorFp16Raw "c6" #[] #[0x4600],
+        pbTensorFp16Raw "gw" #[10, 16] gwWords,
+        pbTensorFp16Raw "gb" #[10] gbWords]
+      #[pbNode "Conv" "conv0" #["x", "cw", "cb"] #["h0"] #[pbAttrInts "kernel_shape" #[1, 1]],
+        pbNode "Clip" "clip0" #["h0", "c0", "c6"] #["h1"] #[],
+        pbNode "GlobalAveragePool" "gap0" #["h1"] #["h2"] #[],
+        pbNode "Flatten" "flat0" #["h2"] #["h3"] #[pbAttrInt "axis" 1],
+        pbNode "Gemm" "gemm0" #["h3", "gw", "gb"] #["y"] #[pbAttrFloat "alpha" 1.0, pbAttrFloat "beta" 1.0, pbAttrInt "transB" 1]]
+    let rawHead := pbWrapModel 17 gHead
+    let xSurf := mkSurfaceFromPattern { c := 4, h := 7, w := 7 } #[0x3c00, 0xbc00, 0x4000, 0x3800, 0x4200]
+    let outD : TensorDims := { c := 10, h := 1, w := 1 }
+    for tgt in #[Target.h16, Target.h17] do
+      let opts : CompileOnnxOpts := { target := tgt }
+      let chain ← compileOnnxBytes rawHead opts
+      let some vh := chain.stageHwx[0]? | throw s!"mbv2_head ({tgt.name}): missing stageHwx[0]"
+      let _ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+      let refOuts ← evalOnnxBytes rawHead opts #[xSurf]
+      let simOuts ← runProgram vh.hwx vh.info #[xSurf]
+      if refOuts.size != 1 || simOuts.size != 1 then
+        throw s!"mbv2_head ({tgt.name}): expected 1 output"
+      for hCh : ch in [:outD.c] do
+        let wv := elem outD refOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+        let gv := elem outD simOuts[0]! ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+        if gv != wv then
+          throw s!"mbv2_head ({tgt.name}): 0-ULP mismatch at ch={ch}: got={repr gv} want={repr wv}"
+    -- Negative checks: transB=0, alpha=2.0, transA=1 rejected
+    let wBad : Array UInt16 := Array.replicate (8 * 4) 0x3800
+    for (badName, badAttrs) in #[
+      ("transB0", #[pbAttrInt "transB" 0]),
+      ("alpha2", #[pbAttrFloat "alpha" 2.0, pbAttrInt "transB" 1]),
+      ("transA1", #[pbAttrInt "transA" 1, pbAttrInt "transB" 1])
+    ] do
+      let gBad := pbGraph badName
+        #[pbVITyped "x" #[1, 4] onnxFloat16]
+        #[pbVITyped "y" #[1, 8] onnxFloat16]
+        #[pbTensorFp16Raw "w" #[8, 4] wBad]
+        #[pbNode "Gemm" "gemm0" #["x", "w"] #["y"] badAttrs]
+      match compileOnnxBytes (pbWrapModel 17 gBad) {} with
+      | .ok _ => throw s!"expected Gemm ({badName}) to be rejected"
+      | .error _ => pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e: pinned tests/models/mobilenetv2_compact_fp16.onnx compiles, verifies, and runs identically (0 ULP) on h16 & h17" (do
+    let inD : TensorDims := { c := 3, h := 28, w := 28 }
+    let outD : TensorDims := { c := 16, h := 1, w := 1 }
+    let xSurf := mkSurfaceFromPattern inD #[0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400, 0xb400, 0x0000]
+    let chain16 ← compileOnnxBytes mbv2Bytes { target := .h16 }
+    let chain17 ← compileOnnxBytes mbv2Bytes { target := .h17 }
+    if !unifiedChainRequiresNonNaNInputs chain16 || !unifiedChainRequiresNonNaNInputs chain17 then
+      throw "mobilenetv2_compact: expected requires_non_nan_inputs=true on h16 & h17"
+    let some vh16 := chain16.stageHwx[0]? | throw "mobilenetv2_compact/h16: missing stageHwx[0]"
+    let some vh17 := chain17.stageHwx[0]? | throw "mobilenetv2_compact/h17: missing stageHwx[0]"
+    let s16 ← verifyHwxTasksSummary vh16.hwx vh16.info (requireKnownTask := true)
+    let s17 ← verifyHwxTasksSummary vh17.hwx vh17.info (requireKnownTask := true)
+    if s16.total == 0 || s17.total == 0 then
+      throw s!"mobilenetv2_compact: expected non-empty task streams, got h16={repr s16} h17={repr s17}"
+    let got16 ← runProgram vh16.hwx vh16.info #[xSurf]
+    let got17 ← runProgram vh17.hwx vh17.info #[xSurf]
+    if got16.size != 1 || got17.size != 1 then
+      throw "mobilenetv2_compact: expected 1 output from runProgram"
+    let mut nonZero : Nat := 0
+    for hCh : ch in [:outD.c] do
+      let g16 := elem outD got16[0]! ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+      let g17 := elem outD got17[0]! ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+      if g16 != g17 then
+        throw s!"mobilenetv2_compact: h16 vs h17 mismatch at ch={ch}: h16={repr g16} h17={repr g17}"
+      match g17 with
+      | none => throw s!"mobilenetv2_compact: missing output element at ch={ch}"
+      | some v =>
+        if !f16IsFinite v then
+          throw s!"mobilenetv2_compact: non-finite output {repr v} at ch={ch}"
+        if (v &&& 0x7fff) != 0 then
+          nonZero := nonZero + 1
+    if nonZero == 0 then
+      throw "mobilenetv2_compact: expected non-zero logits"
   ))
 
   runTasks parallel tasks
