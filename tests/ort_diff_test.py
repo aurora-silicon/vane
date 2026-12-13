@@ -12,8 +12,13 @@ supported v3 operator and real pinned model:
   - Conv (dense 1x1, dense 3x3, depthwise 3x3, bias/no-bias, NOTSET/VALID/
           SAME_UPPER/SAME_LOWER, strides (1,1)/(2,2)/(1,2), plus Conv->Relu->Sub & Conv+ReLU6)
   - GlobalAveragePool (small spatial & multi-chunk C > 384), Flatten, Gemm
+  - MaxPool (pePool 3x3s2p1 all-negative & -0.0, asymmetric pads [1,0,0,1],
+             SAME_UPPER/SAME_LOWER, nePool 6x6s2p1 all-negative, 7x7 global valid)
+  - AveragePool (pePool 3x3s2p1 count_include_pad=0 & 1, nePool 6x6s2p1
+                 count_include_pad=1, 7x7 global valid)
   - Real pinned models: tests/models/relu_fp16.onnx (0 ULP),
-    tests/models/dncnn20_fp16.onnx, and tests/models/mobilenetv2_compact_fp16.onnx
+    tests/models/dncnn20_fp16.onnx, tests/models/mobilenetv2_compact_fp16.onnx,
+    and tests/models/resnet18_compact_fp16.onnx
 """
 
 from __future__ import annotations
@@ -285,6 +290,7 @@ def verify_case(
     max_ulp_limit: Optional[int] = None,
     max_abs_limit: Optional[float] = None,
     rmse_limit: Optional[float] = None,
+    check_top1: bool = False,
     expect_non_nan_flag: Optional[bool] = None,
     targets: Sequence[str] = ("h16", "h17"),
 ) -> str:
@@ -345,7 +351,14 @@ def verify_case(
                     raise AssertionError(f"{label}/{tgt}: max_abs={max_abs:.6g} > limit {max_abs_limit} (rmse={rmse:.6g}, ulp={ulp})")
                 if rmse_limit is not None and rmse > rmse_limit:
                     raise AssertionError(f"{label}/{tgt}: rmse={rmse:.6g} > limit {rmse_limit} (max_abs={max_abs:.6g})")
-                summary = f"max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}"
+                if check_top1:
+                    ort_top1 = int(np.argmax(ort_y))
+                    vane_top1 = int(np.argmax(vane_y))
+                    if ort_top1 != vane_top1:
+                        raise AssertionError(f"{label}/{tgt}: top-1 mismatch vane={vane_top1} != ort={ort_top1}")
+                    summary = f"max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}, top1={vane_top1}"
+                else:
+                    summary = f"max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}"
         return summary
 
 
@@ -829,7 +842,213 @@ def main() -> int:
     record("MobileNetV2 head: Conv1x1+ReLU6->GAP->Flatten->Gemm [1,8,7,7]->[1,10]", info)
 
     # ------------------------------------------------------------------
-    # 4. Real Pinned Models: relu_fp16.onnx & dncnn20_fp16.onnx
+    # 3c. MaxPool & AveragePool (Milestone 5)
+    # ------------------------------------------------------------------
+    # MaxPool 3x3 s=2 p=1 all-negative + -0.0 (verifies border exclusion & -0.0 -> +0.0 canon)
+    mp_neg_x = rng.uniform(-6.0, -0.25, size=(1, 16, 14, 14)).astype("<f2")
+    mp_neg_bits = mp_neg_x.view(np.uint16).copy()
+    mp_neg_bits[0, 0, 0, 0] = 0x8000  # -0.0 at corner
+    mp_neg_bits[0, 1, 2, 2] = 0x8000  # -0.0 in interior
+    mp_neg_x = mp_neg_bits.view("<f2")
+    m_mp33 = _pb_model(
+        "mp33_s2_p1_neg",
+        [("x", [1, 16, 14, 14])],
+        [("y", [1, 16, 7, 7])],
+        [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [3, 3]),
+            _pb_attr_ints("strides", [2, 2]),
+            _pb_attr_ints("pads", [1, 1, 1, 1]),
+        ])],
+    )
+    info = verify_case(
+        "MaxPool 3x3 s2 p1 all-negative + -0.0 [1,16,14,14]->[1,16,7,7]",
+        vane_bin,
+        m_mp33,
+        None,
+        [("x", mp_neg_x)],
+        [1, 16, 7, 7],
+        bit_exact=True,
+        expect_non_nan_flag=False,
+    )
+    record("MaxPool 3x3 s2 p1 all-negative + -0.0 [1,16,14,14]->[1,16,7,7]", info)
+
+    # MaxPool asymmetric pads = [1, 0, 0, 1] (explicitly verifies ONNX [pt, pl, pb, pr] swap vs ORT)
+    mp_asym_x = rng.uniform(-4.0, 4.0, size=(1, 8, 5, 6)).astype("<f2")
+    m_mp_asym = _pb_model(
+        "mp33_asym_pads",
+        [("x", [1, 8, 5, 6])],
+        [("y", [1, 8, 4, 5])],
+        [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [3, 3]),
+            _pb_attr_ints("strides", [1, 1]),
+            _pb_attr_ints("pads", [1, 0, 0, 1]),
+        ])],
+    )
+    info = verify_case(
+        "MaxPool 3x3 s1 asym pads=[1,0,0,1] [1,8,5,6]->[1,8,4,5]",
+        vane_bin,
+        m_mp_asym,
+        None,
+        [("x", mp_asym_x)],
+        [1, 8, 4, 5],
+        bit_exact=True,
+        expect_non_nan_flag=False,
+    )
+    record("MaxPool 3x3 s1 asym pads=[1,0,0,1] [1,8,5,6]->[1,8,4,5]", info)
+
+    # MaxPool auto_pad = SAME_UPPER & SAME_LOWER
+    mp_same_x = rng.uniform(-4.0, 4.0, size=(1, 8, 6, 7)).astype("<f2")
+    for auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+        m_mp_same = _pb_model(
+            f"mp33_{auto_pad.lower()}",
+            [("x", [1, 8, 6, 7])],
+            [("y", [1, 8, 3, 4])],
+            [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+                _pb_attr_ints("kernel_shape", [3, 3]),
+                _pb_attr_ints("strides", [2, 2]),
+                _pb_attr_str("auto_pad", auto_pad),
+            ])],
+        )
+        info = verify_case(
+            f"MaxPool 3x3 s2 auto_pad={auto_pad} [1,8,6,7]->[1,8,3,4]",
+            vane_bin,
+            m_mp_same,
+            None,
+            [("x", mp_same_x)],
+            [1, 8, 3, 4],
+            bit_exact=True,
+            expect_non_nan_flag=False,
+        )
+        record(f"MaxPool 3x3 s2 auto_pad={auto_pad} [1,8,6,7]->[1,8,3,4]", info)
+
+    # MaxPool nePool 6x6 s2 p1 all-negative
+    mp66_x = rng.uniform(-6.0, -0.25, size=(1, 8, 12, 12)).astype("<f2")
+    m_mp66 = _pb_model(
+        "mp66_s2_p1_ne_allneg",
+        [("x", [1, 8, 12, 12])],
+        [("y", [1, 8, 5, 5])],
+        [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [6, 6]),
+            _pb_attr_ints("strides", [2, 2]),
+            _pb_attr_ints("pads", [1, 1, 1, 1]),
+        ])],
+    )
+    info = verify_case(
+        "MaxPool nePool 6x6 s2 p1 all-negative [1,8,12,12]->[1,8,5,5]",
+        vane_bin,
+        m_mp66,
+        None,
+        [("x", mp66_x)],
+        [1, 8, 5, 5],
+        bit_exact=True,
+        expect_non_nan_flag=True,
+    )
+    record("MaxPool nePool 6x6 s2 p1 all-negative [1,8,12,12]->[1,8,5,5]", info)
+
+    # MaxPool 7x7 global valid (.peReduceGlobal)
+    mp77_x = rng.uniform(-4.0, 4.0, size=(1, 8, 7, 7)).astype("<f2")
+    m_mp77 = _pb_model(
+        "mp77_global_valid",
+        [("x", [1, 8, 7, 7])],
+        [("y", [1, 8, 1, 1])],
+        [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [7, 7]),
+            _pb_attr_ints("strides", [1, 1]),
+            _pb_attr_ints("pads", [0, 0, 0, 0]),
+        ])],
+    )
+    info = verify_case(
+        "MaxPool 7x7 global valid [1,8,7,7]->[1,8,1,1]",
+        vane_bin,
+        m_mp77,
+        None,
+        [("x", mp77_x)],
+        [1, 8, 1, 1],
+        bit_exact=True,
+        expect_non_nan_flag=False,
+    )
+    record("MaxPool 7x7 global valid [1,8,7,7]->[1,8,1,1]", info)
+
+    # AveragePool 3x3 s2 p1 (count_include_pad = 0 & 1)
+    ap33_x = rng.uniform(-2.0, 2.0, size=(1, 16, 14, 14)).astype("<f2")
+    for cip in (0, 1):
+        m_ap33 = _pb_model(
+            f"ap33_s2_p1_cip{cip}",
+            [("x", [1, 16, 14, 14])],
+            [("y", [1, 16, 7, 7])],
+            [_pb_node("AveragePool", "ap0", ["x"], ["y"], [
+                _pb_attr_ints("kernel_shape", [3, 3]),
+                _pb_attr_ints("strides", [2, 2]),
+                _pb_attr_ints("pads", [1, 1, 1, 1]),
+                _pb_attr_int("count_include_pad", cip),
+            ])],
+        )
+        info = verify_case(
+            f"AveragePool 3x3 s2 p1 count_include_pad={cip} [1,16,14,14]->[1,16,7,7]",
+            vane_bin,
+            m_ap33,
+            None,
+            [("x", ap33_x)],
+            [1, 16, 7, 7],
+            max_abs_limit=1e-2,
+            rmse_limit=3e-3,
+            expect_non_nan_flag=False,
+        )
+        record(f"AveragePool 3x3 s2 p1 count_include_pad={cip} [1,16,14,14]->[1,16,7,7]", info)
+
+    # AveragePool nePool 6x6 s2 p1 (count_include_pad = 1)
+    ap66_x = rng.uniform(-2.0, 2.0, size=(1, 8, 12, 12)).astype("<f2")
+    m_ap66 = _pb_model(
+        "ap66_s2_p1_ne_cip1",
+        [("x", [1, 8, 12, 12])],
+        [("y", [1, 8, 5, 5])],
+        [_pb_node("AveragePool", "ap0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [6, 6]),
+            _pb_attr_ints("strides", [2, 2]),
+            _pb_attr_ints("pads", [1, 1, 1, 1]),
+            _pb_attr_int("count_include_pad", 1),
+        ])],
+    )
+    info = verify_case(
+        "AveragePool nePool 6x6 s2 p1 count_include_pad=1 [1,8,12,12]->[1,8,5,5]",
+        vane_bin,
+        m_ap66,
+        None,
+        [("x", ap66_x)],
+        [1, 8, 5, 5],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        expect_non_nan_flag=True,
+    )
+    record("AveragePool nePool 6x6 s2 p1 count_include_pad=1 [1,8,12,12]->[1,8,5,5]", info)
+
+    # AveragePool 7x7 global valid (.peReduceGlobal)
+    ap77_x = rng.uniform(-2.0, 2.0, size=(1, 8, 7, 7)).astype("<f2")
+    m_ap77 = _pb_model(
+        "ap77_global_valid",
+        [("x", [1, 8, 7, 7])],
+        [("y", [1, 8, 1, 1])],
+        [_pb_node("AveragePool", "ap0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [7, 7]),
+            _pb_attr_ints("strides", [1, 1]),
+            _pb_attr_ints("pads", [0, 0, 0, 0]),
+        ])],
+    )
+    info = verify_case(
+        "AveragePool 7x7 global valid [1,8,7,7]->[1,8,1,1]",
+        vane_bin,
+        m_ap77,
+        None,
+        [("x", ap77_x)],
+        [1, 8, 1, 1],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        expect_non_nan_flag=False,
+    )
+    record("AveragePool 7x7 global valid [1,8,7,7]->[1,8,1,1]", info)
+
+    # ------------------------------------------------------------------
+    # 4. Real Pinned Models: relu, dncnn20, mobilenetv2_compact, resnet18_compact
     # ------------------------------------------------------------------
     relu_model = repo_root / "tests" / "models" / "relu_fp16.onnx"
     relu_x = rng.uniform(-10.0, 10.0, size=(1, 16, 8, 8)).astype("<f2")
@@ -879,6 +1098,23 @@ def main() -> int:
             expect_non_nan_flag=True,
         )
         record(f"Pinned tests/models/mobilenetv2_compact_fp16.onnx (seed {s_idx})", info)
+
+    rn18_model = repo_root / "tests" / "models" / "resnet18_compact_fp16.onnx"
+    for s_idx in range(2):
+        rx = rng.uniform(-1.0, 1.0, size=(1, 3, 224, 224)).astype("<f2")
+        info = verify_case(
+            f"Pinned tests/models/resnet18_compact_fp16.onnx (seed {s_idx})",
+            vane_bin,
+            None,
+            rn18_model,
+            [("x", rx)],
+            [1, 16],
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+            check_top1=True,
+            expect_non_nan_flag=True,
+        )
+        record(f"Pinned tests/models/resnet18_compact_fp16.onnx (seed {s_idx})", info)
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
     return 0
