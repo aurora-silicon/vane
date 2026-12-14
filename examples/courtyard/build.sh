@@ -22,7 +22,67 @@ trap 'rm -rf -- "$scratch"' EXIT
 "$scratch/fixture" "$out/k512"
 "$python" "$here/prepare.py" "$out"
 mv -- "$out/k512/"emitters-*.bin "$out/k96/"
-"$vane" compile-matmul --target h17 --b 1 --m 12 --k 96 --n 4096 --scale .03125 --out-dir "$out/k96/program"
+"$python" - "$scratch/matmul.onnx" <<'PY'
+import struct, sys
+
+def varint(v: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def field_varint(num: int, v: int) -> bytes:
+    return varint((num << 3) | 0) + varint(v)
+
+def field_bytes(num: int, data: bytes) -> bytes:
+    return varint((num << 3) | 2) + varint(len(data)) + data
+
+def field_str(num: int, s: str) -> bytes:
+    return field_bytes(num, s.encode("utf-8"))
+
+def field_f32(num: int, v: float) -> bytes:
+    return varint((num << 3) | 5) + struct.pack("<f", v)
+
+def value_info(name: str, dims: list[int]) -> bytes:
+    shape = b"".join(field_bytes(1, field_varint(1, d)) for d in dims)
+    tensor_type = field_varint(1, 10) + field_bytes(2, shape)  # FLOAT16 = 10
+    type_proto = field_bytes(1, tensor_type)
+    return field_str(1, name) + field_bytes(2, type_proto)
+
+def attr_float(name: str, v: float) -> bytes:
+    return field_str(1, name) + field_f32(2, v) + field_varint(20, 1)
+
+def attr_int(name: str, v: int) -> bytes:
+    return field_str(1, name) + field_varint(3, v) + field_varint(20, 2)
+
+node = (
+    field_str(1, "a")
+    + field_str(1, "b")
+    + field_str(2, "matmul")
+    + field_str(3, "gemm0")
+    + field_str(4, "Gemm")
+    + field_bytes(5, attr_float("alpha", 0.03125))
+    + field_bytes(5, attr_int("transA", 0))
+    + field_bytes(5, attr_int("transB", 0))
+)
+graph = (
+    field_bytes(1, node)
+    + field_str(2, "courtyard_matmul")
+    + field_bytes(11, value_info("a", [12, 96]))
+    + field_bytes(11, value_info("b", [96, 4096]))
+    + field_bytes(12, value_info("matmul", [12, 4096]))
+)
+opset = field_str(1, "") + field_varint(2, 13)
+model = field_varint(1, 7) + field_bytes(7, graph) + field_bytes(8, opset)
+with open(sys.argv[1], "wb") as f:
+    f.write(model)
+PY
+"$vane" compile-onnx --target h17 --model "$scratch/matmul.onnx" --out-dir "$out/k96/program"
 "$vane" validate --hwx "$out/k96/program/program.hwx" --check-tasks
 
 for shader in courtyard solve solve-paired; do

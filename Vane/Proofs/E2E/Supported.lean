@@ -153,6 +153,9 @@ inductive SupportedCoreNode (isConstVid : ValueId → Prop) (nd : IRNode CoreOp)
   | sliceC (c0 c1 h w : Nat) (hLt : c0 < c1)
       (hOp : nd.op = CoreOp.slice #[0, c0, 0, 0] #[1, c1, h, w] #[1, 1, 1, 1])
   | concatC (hOp : nd.op = CoreOp.concat 1)
+  | matmul (scaleBits : UInt16) (m n : Nat)
+      (hOp : nd.op = CoreOp.matmul false false scaleBits)
+      (hOutSh : ∀ outId outTy, nd.outputs = #[(outId, outTy)] → outTy.shape = #[1, m, n])
 
 @[expose] def SupportedCoreNodes (isConstVid : ValueId → Prop) (nodes : List (IRNode CoreOp)) : Prop :=
   ∀ nd ∈ nodes, SupportedCoreNode isConstVid nd
@@ -247,6 +250,10 @@ inductive SupportedDagNode (gNodes : List (IRNode CoreOp)) : DagAneNode → Prop
       SupportedDagNode gNodes (DagAneNode.cSlice inId outId inD outD cStart)
   | cConcat (inIds : List ValueId) (outId : ValueId) (inDs : List TensorDims) (outD : TensorDims) :
       SupportedDagNode gNodes (DagAneNode.cConcat inIds outId inDs outD)
+  | neMatmul (aId bId outId : ValueId) (heads m k n m0 totalM : Nat) (scaleBits : UInt16) :
+      SupportedDagNode gNodes (DagAneNode.neMatmul aId bId outId heads m k n m0 totalM scaleBits)
+  | matmulJoin (inIds : List ValueId) (outId : ValueId) (heads totalM n : Nat) (sliceMs : List Nat) :
+      SupportedDagNode gNodes (DagAneNode.matmulJoin inIds outId heads totalM n sliceMs)
 
 @[expose] def isConstVidOfNodes (nodes : List (IRNode CoreOp)) (v : ValueId) : Prop :=
   ∃ cnd ∈ nodes, (∃ bytes, cnd.op = CoreOp.const (.fp16 bytes)) ∧
@@ -394,6 +401,7 @@ theorem supportedCoreNode_mono_const {P Q : ValueId → Prop} {nd : IRNode CoreO
   | reshape1C c hOp => exact .reshape1C c hOp
   | sliceC c0 c1 h w hLt hOp => exact .sliceC c0 c1 h w hLt hOp
   | concatC hOp => exact .concatC hOp
+  | matmul scaleBits m n hOp hOutSh => exact .matmul scaleBits m n hOp hOutSh
 
 theorem supportedCoreNode_iff_const {P Q : ValueId → Prop} {nd : IRNode CoreOp}
     (hIff : ∀ v, P v ↔ Q v) (h : SupportedCoreNode P nd) : SupportedCoreNode Q nd :=
@@ -452,10 +460,10 @@ decreasing_by
 
 theorem lowerSupInv_step_nonConst
     {acc : List (IRNode CoreOp)} {nextVid : Nat} {mp : OnnxLowerMap}
-    {outName : String} {outShape : List Nat} {coreNd : IRNode CoreOp}
+    {outName : String} {outShape : List Nat} {outTy : TensorType} {coreNd : IRNode CoreOp}
     (hInv : LowerSupInv acc nextVid mp)
     (hNonC : ∀ bytes, coreNd.op ≠ CoreOp.const (.fp16 bytes))
-    (hOut : coreNd.outputs = #[(nextVid, { shape := outShape.toArray, dtype := .fp16 })])
+    (hOut : coreNd.outputs = #[(nextVid, outTy)])
     (hSupNd : SupportedCoreNode (isConstVidOfNodes acc) coreNd)
     (hBinIn : ∀ bop x z, coreNd.op = CoreOp.elemBinary bop → coreNd.inputs = #[x, z] →
       x < nextVid ∧ z < nextVid) :
@@ -840,78 +848,105 @@ private theorem lowerGemm_supported {acc : List (IRNode CoreOp)}
     LowerSupInv (coreNds.reverse ++ acc) nextVid' mp' := by
   unfold lowerGemm at h
   obtain ⟨_, h1⟩ := except_ite_throw_ok h
-  obtain ⟨⟨⟩, _, h2⟩ := except_bind_ok h1
-  obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
-  obtain ⟨⟨aVid, aShape⟩, _, h4⟩ := except_bind_ok h3
-  cases hInitB : lookupOnnxInitSpec inits nd.inputs[1]! with
-  | none => simp [hInitB] at h4
-  | some bSpec =>
-    simp only [hInitB] at h4
-    obtain ⟨cInfo?, _, h5⟩ := except_bind_ok h4
-    obtain ⟨cin, _, h6⟩ := except_bind_ok h5
-    obtain ⟨⟨cout, cinB⟩, _, h7⟩ := except_bind_ok h6
-    obtain ⟨_, h8⟩ := except_ite_throw_ok h7
-    obtain ⟨_, h9⟩ := except_ite_throw_ok h8
-    obtain ⟨⟨⟩, _, h10⟩ := except_bind_ok h9
-    cases h10
-    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append]
-    let w4DNode : IRNode CoreOp := {
-      name := if nd.name.isEmpty then s!"{nd.outputs[0]!}_w4d" else s!"{nd.name}_w4d"
-      op := .const (.fp16 bSpec.fp16Bytes)
-      inputs := #[]
-      outputs := #[(nextVid, { shape := #[cout, cin, 1, 1], dtype := .fp16 })]
-    }
-    have hConstMem : ∀ (cnd0 : IRNode CoreOp) v, v < nextVid →
-        (∀ b, cnd0.op ≠ .const b) →
-        isConstVidOfNodes (cnd0 :: w4DNode :: acc) v → isConstVidOfNodes acc v := by
-      intro cnd0 v hv hNotC ⟨cnd, hMem, ⟨b, hOpC⟩, oTy, hO⟩
-      rcases List.mem_cons.mp hMem with rfl | hMem1
-      · exact absurd hOpC (hNotC (.fp16 b))
-      · rcases List.mem_cons.mp hMem1 with rfl | hOld
-        · have hVid : nextVid = v := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
-          exact absurd (hVid ▸ hv) (Nat.lt_irrefl _)
-        · exact ⟨cnd, hOld, ⟨b, hOpC⟩, oTy, hO⟩
-    refine ⟨fun n hn => ?_, fun nm vid sh isC hLu => ?_,
-      fun n hn bop x z hOpB hIns => ?_, fun n hn v oTy hO => ?_⟩
-    · rcases List.mem_cons.mp hn with rfl | hMem1
-      · exact .conv 1 1 1 1 #[0, 0, 0, 0] 1 cInfo?.isSome .none (Or.inl rfl) rfl
-      · rcases List.mem_cons.mp hMem1 with rfl | hOld
-        · exact .const bSpec.fp16Bytes rfl fun oId oTy hO =>
-            ⟨w4DNode, List.mem_cons_of_mem _ List.mem_cons_self, ⟨bSpec.fp16Bytes, rfl⟩, oTy, hO⟩
-        · exact supportedCoreNode_mono_const
-            (fun _ ⟨cnd, hM, hOp', hO'⟩ => ⟨cnd, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hM), hOp', hO'⟩)
-            (fun bop x z hOpB hI =>
-              let ⟨hxLt, hzLt⟩ := hInv.2.2.1 n hOld bop x z hOpB hI
-              ⟨hConstMem _ x hxLt (fun _ h => by cases h), hConstMem _ z hzLt (fun _ h => by cases h)⟩)
-            (hInv.1 n hOld)
-    · unfold lookupLowerMap at hLu
-      by_cases hEq : (nd.outputs[0]! == nm) = true
-      · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
-        rcases hLu with ⟨rfl, rfl, rfl⟩
-        refine ⟨Nat.lt_succ_self _, fun _ ⟨cnd, hMem, ⟨b, hOpC⟩, oTy, hO⟩ => ?_⟩
+  cases hAttrs : parseOnnxGemmAttrs nd.attributes.toList with
+  | ok u =>
+    cases u
+    simp only [hAttrs] at h1
+    obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h1
+    obtain ⟨⟨aVid, aShape⟩, _, h4⟩ := except_bind_ok h3
+    cases hInitB : lookupOnnxInitSpec inits nd.inputs[1]! with
+    | none => simp [hInitB] at h4
+    | some bSpec =>
+      simp only [hInitB] at h4
+      obtain ⟨cInfo?, _, h5⟩ := except_bind_ok h4
+      obtain ⟨cin, _, h6⟩ := except_bind_ok h5
+      obtain ⟨⟨cout, cinB⟩, _, h7⟩ := except_bind_ok h6
+      obtain ⟨_, h8⟩ := except_ite_throw_ok h7
+      obtain ⟨_, h9⟩ := except_ite_throw_ok h8
+      obtain ⟨⟨⟩, _, h10⟩ := except_bind_ok h9
+      cases h10
+      simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append]
+      let w4DNode : IRNode CoreOp := {
+        name := if nd.name.isEmpty then s!"{nd.outputs[0]!}_w4d" else s!"{nd.name}_w4d"
+        op := .const (.fp16 bSpec.fp16Bytes)
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[cout, cin, 1, 1], dtype := .fp16 })]
+      }
+      have hConstMem : ∀ (cnd0 : IRNode CoreOp) v, v < nextVid →
+          (∀ b, cnd0.op ≠ .const b) →
+          isConstVidOfNodes (cnd0 :: w4DNode :: acc) v → isConstVidOfNodes acc v := by
+        intro cnd0 v hv hNotC ⟨cnd, hMem, ⟨b, hOpC⟩, oTy, hO⟩
         rcases List.mem_cons.mp hMem with rfl | hMem1
-        · cases hOpC
+        · exact absurd hOpC (hNotC (.fp16 b))
         · rcases List.mem_cons.mp hMem1 with rfl | hOld
-          · have hVid : nextVid = nextVid + 1 := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
-            exact absurd hVid.symm (Nat.succ_ne_self nextVid)
-          · exact absurd (hInv.2.2.2 cnd hOld (nextVid + 1) oTy hO) (Nat.not_lt.mpr (Nat.le_succ _))
-      · have hF : (nd.outputs[0]! == nm) = false := Bool.eq_false_iff.mpr hEq
-        rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
-        obtain ⟨hLt, hNC⟩ := hInv.2.1 nm vid sh isC hLu
-        exact ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hLt), fun hFalse hC => hNC hFalse (hConstMem _ vid hLt (fun _ h => by cases h) hC)⟩
-    · rcases List.mem_cons.mp hn with rfl | hMem1
-      · cases hOpB
-      · rcases List.mem_cons.mp hMem1 with rfl | hOld
+          · have hVid : nextVid = v := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
+            exact absurd (hVid ▸ hv) (Nat.lt_irrefl _)
+          · exact ⟨cnd, hOld, ⟨b, hOpC⟩, oTy, hO⟩
+      refine ⟨fun n hn => ?_, fun nm vid sh isC hLu => ?_,
+        fun n hn bop x z hOpB hIns => ?_, fun n hn v oTy hO => ?_⟩
+      · rcases List.mem_cons.mp hn with rfl | hMem1
+        · exact .conv 1 1 1 1 #[0, 0, 0, 0] 1 cInfo?.isSome .none (Or.inl rfl) rfl
+        · rcases List.mem_cons.mp hMem1 with rfl | hOld
+          · exact .const bSpec.fp16Bytes rfl fun oId oTy hO =>
+              ⟨w4DNode, List.mem_cons_of_mem _ List.mem_cons_self, ⟨bSpec.fp16Bytes, rfl⟩, oTy, hO⟩
+          · exact supportedCoreNode_mono_const
+              (fun _ ⟨cnd, hM, hOp', hO'⟩ => ⟨cnd, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hM), hOp', hO'⟩)
+              (fun bop x z hOpB hI =>
+                let ⟨hxLt, hzLt⟩ := hInv.2.2.1 n hOld bop x z hOpB hI
+                ⟨hConstMem _ x hxLt (fun _ h => by cases h), hConstMem _ z hzLt (fun _ h => by cases h)⟩)
+              (hInv.1 n hOld)
+      · unfold lookupLowerMap at hLu
+        by_cases hEq : (nd.outputs[0]! == nm) = true
+        · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
+          rcases hLu with ⟨rfl, rfl, rfl⟩
+          refine ⟨Nat.lt_succ_self _, fun _ ⟨cnd, hMem, ⟨b, hOpC⟩, oTy, hO⟩ => ?_⟩
+          rcases List.mem_cons.mp hMem with rfl | hMem1
+          · cases hOpC
+          · rcases List.mem_cons.mp hMem1 with rfl | hOld
+            · have hVid : nextVid = nextVid + 1 := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
+              exact absurd hVid.symm (Nat.succ_ne_self nextVid)
+            · exact absurd (hInv.2.2.2 cnd hOld (nextVid + 1) oTy hO) (Nat.not_lt.mpr (Nat.le_succ _))
+        · have hF : (nd.outputs[0]! == nm) = false := Bool.eq_false_iff.mpr hEq
+          rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
+          obtain ⟨hLt, hNC⟩ := hInv.2.1 nm vid sh isC hLu
+          exact ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hLt), fun hFalse hC => hNC hFalse (hConstMem _ vid hLt (fun _ h => by cases h) hC)⟩
+      · rcases List.mem_cons.mp hn with rfl | hMem1
         · cases hOpB
-        · obtain ⟨hx, hz⟩ := hInv.2.2.1 n hOld bop x z hOpB hIns
-          exact ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hx), Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hz)⟩
-    · rcases List.mem_cons.mp hn with rfl | hMem1
-      · have hVid : nextVid + 1 = v := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
-        rw [← hVid]; exact Nat.lt_succ_self _
-      · rcases List.mem_cons.mp hMem1 with rfl | hOld
-        · have hVid : nextVid = v := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
-          rw [← hVid]; exact Nat.lt_succ_of_lt (Nat.lt_succ_self _)
-        · exact Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.2.2 n hOld v oTy hO))
+        · rcases List.mem_cons.mp hMem1 with rfl | hOld
+          · cases hOpB
+          · obtain ⟨hx, hz⟩ := hInv.2.2.1 n hOld bop x z hOpB hIns
+            exact ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hx), Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hz)⟩
+      · rcases List.mem_cons.mp hn with rfl | hMem1
+        · have hVid : nextVid + 1 = v := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
+          rw [← hVid]; exact Nat.lt_succ_self _
+        · rcases List.mem_cons.mp hMem1 with rfl | hOld
+          · have hVid : nextVid = v := (Prod.mk.inj (List.cons.inj (congrArg Array.toList hO)).1).1
+            rw [← hVid]; exact Nat.lt_succ_of_lt (Nat.lt_succ_self _)
+          · exact Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.2.2 n hOld v oTy hO))
+  | error err =>
+    simp only [hAttrs] at h1
+    cases hMode : parseOnnxGemmMode nd.attributes.toList with
+    | error _ => simp [hMode] at h1
+    | ok mode =>
+      cases mode with
+      | staticMatVec => simp [hMode] at h1
+      | dynamicMatMul scaleBits =>
+        simp only [hMode] at h1
+        obtain ⟨_, h2⟩ := except_ite_throw_ok h1
+        obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
+        obtain ⟨⟨aVid, aShape⟩, _, h4⟩ := except_bind_ok h3
+        obtain ⟨⟨bVid, bShape⟩, _, h5⟩ := except_bind_ok h4
+        split at h5
+        · rename_i m k kB n _ _
+          obtain ⟨_, h6⟩ := except_ite_throw_ok h5
+          cases h6
+          exact lowerSupInv_step_nonConst hInv (fun _ hC => by cases hC) rfl
+            (.matmul scaleBits m n rfl fun oId oTy hO => by
+              have hL := congrArg Array.toList hO
+              simp only [List.cons.injEq, Prod.mk.injEq, and_true] at hL
+              rw [← hL.2])
+            (fun _ _ _ hO => by cases hO)
+        · cases h5
 
 private theorem lowerPool_supported {acc : List (IRNode CoreOp)}
     {kind : PoolKind} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
@@ -1003,12 +1038,19 @@ theorem lowerOnnxNodes_supported
 -- Shape Matching & Reshape/Slice 4D Invariants
 -- ============================================================================
 
+private theorem onnxShapeToCoreShape_of_len4 {sh : List Nat} (h : sh.length = 4) :
+    onnxShapeToCoreShape sh = sh := by
+  match sh with
+  | [_, _, _, _] => rfl
+  | [] | [_] | [_, _] | [_, _, _] | _ :: _ :: _ :: _ :: _ :: _ => simp at h
+
 @[expose] def MapShapeMatchesGraph (inputs : List (ValueId × String × TensorType))
     (nodes : List (IRNode CoreOp)) (nextVid : Nat) (mp : OnnxLowerMap) : Prop :=
   (∀ nm vid sh isC, lookupLowerMap mp nm = some (vid, sh, isC) →
     vid < nextVid ∧
-    (∀ inp ∈ inputs, inp.1 = vid → inp.2.2.shape.toList = sh) ∧
-    (∀ nd ∈ nodes, ∀ outTy, (vid, outTy) ∈ nd.outputs.toList → outTy.shape.toList = sh)) ∧
+    (sh.length = 4 →
+      (∀ inp ∈ inputs, inp.1 = vid → inp.2.2.shape.toList = sh) ∧
+      (∀ nd ∈ nodes, ∀ outTy, (vid, outTy) ∈ nd.outputs.toList → outTy.shape.toList = sh))) ∧
   (∀ inp ∈ inputs, inp.1 < nextVid) ∧
   (∀ nd ∈ nodes, ∀ v outTy, (v, outTy) ∈ nd.outputs.toList → v < nextVid)
 
@@ -1036,24 +1078,25 @@ theorem registerOnnxInputs_shapeMatches
   | nil =>
     simpa [registerOnnxInputs, MapShapeMatchesGraph, List.mem_reverse] using hInv
   | cons sp rest ih =>
-    let newInp : ValueId × String × TensorType := (nextVid, sp.name, { shape := sp.shape.toArray, dtype := .fp16 })
+    let newInp : ValueId × String × TensorType :=
+      (nextVid, sp.name, { shape := (onnxShapeToCoreShape sp.shape).toArray, dtype := .fp16 })
     have hInv1 : MapShapeMatchesGraph (newInp :: acc) [] (nextVid + 1) ((sp.name, nextVid, sp.shape, false) :: mp) := by
       refine ⟨fun nm vid sh isC hLu => ?_, fun inp hInp => ?_, fun _ hm => by cases hm⟩
       · unfold lookupLowerMap at hLu
         by_cases hEq : (sp.name == nm) = true
         · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
           rcases hLu with ⟨rfl, rfl, rfl⟩
-          refine ⟨Nat.lt_succ_self _, fun inp hInp hV => ?_, fun _ hm => by cases hm⟩
+          refine ⟨Nat.lt_succ_self _, fun hLen4 => ⟨fun inp hInp hV => ?_, fun _ hm => by cases hm⟩⟩
           rcases List.mem_cons.mp hInp with rfl | hOld
-          · simp [newInp]
+          · simp [newInp, onnxShapeToCoreShape_of_len4 hLen4]
           · exact absurd (hV ▸ hInv.2.1 inp hOld) (Nat.lt_irrefl _)
         · have hF : (sp.name == nm) = false := Bool.eq_false_iff.mpr hEq
           rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
-          obtain ⟨hLt, hInEq, _⟩ := hInv.1 nm vid sh isC hLu
-          refine ⟨Nat.lt_succ_of_lt hLt, fun inp hInp hV => ?_, fun _ hm => by cases hm⟩
+          obtain ⟨hLt, hSh4⟩ := hInv.1 nm vid sh isC hLu
+          refine ⟨Nat.lt_succ_of_lt hLt, fun hLen4 => ⟨fun inp hInp hV => ?_, fun _ hm => by cases hm⟩⟩
           rcases List.mem_cons.mp hInp with rfl | hOld
           · exact absurd hV (Nat.ne_of_gt hLt)
-          · exact hInEq inp hOld hV
+          · exact (hSh4 hLen4).1 inp hOld hV
       · rcases List.mem_cons.mp hInp with rfl | hOld
         · exact Nat.lt_succ_self _
         · exact Nat.lt_succ_of_lt (hInv.2.1 inp hOld)
@@ -1082,20 +1125,20 @@ theorem registerOnnxInitializers_shapeMatches
         by_cases hEq : (sp.name == nm) = true
         · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
           rcases hLu with ⟨rfl, rfl, rfl⟩
-          refine ⟨Nat.lt_succ_self _, fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.lt_irrefl _),
-            fun nd hNd outTy hOut => ?_⟩
+          refine ⟨Nat.lt_succ_self _, fun _ => ⟨fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.lt_irrefl _),
+            fun nd hNd outTy hOut => ?_⟩⟩
           rcases List.mem_cons.mp hNd with rfl | hOld
           · simp only [coreNd, List.mem_singleton, Prod.mk.injEq] at hOut
             rcases hOut with ⟨_, rfl⟩; simp
           · exact absurd (hInv.2.2 nd hOld nextVid outTy hOut) (Nat.lt_irrefl _)
         · have hF : (sp.name == nm) = false := Bool.eq_false_iff.mpr hEq
           rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
-          obtain ⟨hLt, hInEq, hNdEq⟩ := hInv.1 nm vid sh isC hLu
-          refine ⟨Nat.lt_succ_of_lt hLt, hInEq, fun nd hNd outTy hOut => ?_⟩
+          obtain ⟨hLt, hSh4⟩ := hInv.1 nm vid sh isC hLu
+          refine ⟨Nat.lt_succ_of_lt hLt, fun hLen4 => ⟨(hSh4 hLen4).1, fun nd hNd outTy hOut => ?_⟩⟩
           rcases List.mem_cons.mp hNd with rfl | hOld
           · simp only [coreNd, List.mem_singleton, Prod.mk.injEq] at hOut
             exact absurd hOut.1 (Nat.ne_of_lt hLt)
-          · exact hNdEq nd hOld outTy hOut
+          · exact (hSh4 hLen4).2 nd hOld outTy hOut
       · rcases List.mem_cons.mp hNd with rfl | hOld
         · simp only [coreNd, List.mem_singleton, Prod.mk.injEq] at hOut
           rw [← hOut.1]; exact Nat.lt_succ_self _
@@ -1107,14 +1150,16 @@ theorem registerOnnxInitializers_shapeMatches
       · exact hNoResh nd hOld
     simpa [registerOnnxInitializers] using ih (nextVid + 1) ((sp.name, nextVid, sp.shape, true) :: mp) (coreNd :: acc) hInv1 hNoResh1
 
-private theorem mapShapeMatches_step_single
+private theorem mapShapeMatches_step_single_core
     {inputs : List (ValueId × String × TensorType)}
     {acc : List (IRNode CoreOp)} {nextVid : Nat} {mp : OnnxLowerMap}
     (hInv : MapShapeMatchesGraph inputs acc nextVid mp)
     (hReshAcc : ReshapeInputsFromMap inputs acc nextVid)
-    (outName : String) (outShape : List Nat) (nodeName : String) (op : CoreOp) (ins : Array ValueId)
+    (outName : String) (outShape coreOutShape : List Nat)
+    (hCoreSh4 : outShape.length = 4 → coreOutShape = outShape)
+    (nodeName : String) (op : CoreOp) (ins : Array ValueId)
     (hOpResh : ∀ c, op = .reshape #[1, c] →
-      outShape = [1, c] ∧
+      coreOutShape = [1, c] ∧
       ∀ inId, ins = #[inId] →
         inId < nextVid ∧
         (∀ inp ∈ inputs, inp.1 = inId → inp.2.2.shape.toList = [1, c, 1, 1]) ∧
@@ -1122,7 +1167,7 @@ private theorem mapShapeMatches_step_single
     (hNotSl : ∀ c0 c1 h w, op ≠ .slice #[0, c0, 0, 0] #[1, c1, h, w] #[1, 1, 1, 1]) :
     let coreNd : IRNode CoreOp := {
       name := nodeName, op := op, inputs := ins
-      outputs := #[(nextVid, { shape := outShape.toArray, dtype := .fp16 })]
+      outputs := #[(nextVid, { shape := coreOutShape.toArray, dtype := .fp16 })]
     }
     MapShapeMatchesGraph inputs ([coreNd].reverse ++ acc) (nextVid + 1) ((outName, nextVid, outShape, false) :: mp) ∧
     ReshapeInputsFromMap inputs ([coreNd].reverse ++ acc) (nextVid + 1) := by
@@ -1133,20 +1178,20 @@ private theorem mapShapeMatches_step_single
     by_cases hEq : (outName == nm) = true
     · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
       rcases hLu with ⟨rfl, rfl, rfl⟩
-      refine ⟨Nat.lt_succ_self _, fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.lt_irrefl _),
-        fun n hN outTy hOut => ?_⟩
+      refine ⟨Nat.lt_succ_self _, fun hLen4 => ⟨fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.lt_irrefl _),
+        fun n hN outTy hOut => ?_⟩⟩
       rcases List.mem_cons.mp hN with rfl | hOld
       · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-        rcases hOut with ⟨_, rfl⟩; simp
+        rcases hOut with ⟨_, rfl⟩; simp [hCoreSh4 hLen4]
       · exact absurd (hInv.2.2 n hOld nextVid outTy hOut) (Nat.lt_irrefl _)
     · have hF : (outName == nm) = false := Bool.eq_false_iff.mpr hEq
       rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
-      obtain ⟨hLt, hInEq, hNdEq⟩ := hInv.1 nm vid sh isC hLu
-      refine ⟨Nat.lt_succ_of_lt hLt, hInEq, fun n hN outTy hOut => ?_⟩
+      obtain ⟨hLt, hSh4⟩ := hInv.1 nm vid sh isC hLu
+      refine ⟨Nat.lt_succ_of_lt hLt, fun hLen4 => ⟨(hSh4 hLen4).1, fun n hN outTy hOut => ?_⟩⟩
       rcases List.mem_cons.mp hN with rfl | hOld
       · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
         exact absurd hOut.1 (Nat.ne_of_lt hLt)
-      · exact hNdEq n hOld outTy hOut
+      · exact (hSh4 hLen4).2 n hOld outTy hOut
   · rcases List.mem_cons.mp hN with rfl | hOld
     · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
       rw [← hOut.1]; exact Nat.lt_succ_self _
@@ -1182,6 +1227,28 @@ private theorem mapShapeMatches_step_single
         exact absurd hOut.1 (Nat.ne_of_lt hInLt)
       · exact hInAcc pnd hPndOld outTy hOut
 
+private theorem mapShapeMatches_step_single
+    {inputs : List (ValueId × String × TensorType)}
+    {acc : List (IRNode CoreOp)} {nextVid : Nat} {mp : OnnxLowerMap}
+    (hInv : MapShapeMatchesGraph inputs acc nextVid mp)
+    (hReshAcc : ReshapeInputsFromMap inputs acc nextVid)
+    (outName : String) (outShape : List Nat) (nodeName : String) (op : CoreOp) (ins : Array ValueId)
+    (hOpResh : ∀ c, op = .reshape #[1, c] →
+      outShape = [1, c] ∧
+      ∀ inId, ins = #[inId] →
+        inId < nextVid ∧
+        (∀ inp ∈ inputs, inp.1 = inId → inp.2.2.shape.toList = [1, c, 1, 1]) ∧
+        (∀ pnd ∈ acc, ∀ outTy, (inId, outTy) ∈ pnd.outputs.toList → outTy.shape.toList = [1, c, 1, 1]))
+    (hNotSl : ∀ c0 c1 h w, op ≠ .slice #[0, c0, 0, 0] #[1, c1, h, w] #[1, 1, 1, 1]) :
+    let coreNd : IRNode CoreOp := {
+      name := nodeName, op := op, inputs := ins
+      outputs := #[(nextVid, { shape := outShape.toArray, dtype := .fp16 })]
+    }
+    MapShapeMatchesGraph inputs ([coreNd].reverse ++ acc) (nextVid + 1) ((outName, nextVid, outShape, false) :: mp) ∧
+    ReshapeInputsFromMap inputs ([coreNd].reverse ++ acc) (nextVid + 1) :=
+  mapShapeMatches_step_single_core hInv hReshAcc outName outShape outShape (fun _ => rfl)
+    nodeName op ins hOpResh hNotSl
+
 private theorem lowerRelu_shapeMatches
     {inputs : List (ValueId × String × TensorType)}
     {acc : List (IRNode CoreOp)} {nextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
@@ -1197,7 +1264,8 @@ private theorem lowerRelu_shapeMatches
   obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
   obtain ⟨⟨inVid, inShape⟩, _, h4⟩ := except_bind_ok h3
   cases h4
-  exact mapShapeMatches_step_single hInv hReshAcc nd.outputs[0]! inShape
+  exact mapShapeMatches_step_single_core hInv hReshAcc nd.outputs[0]! inShape (onnxShapeToCoreShape inShape)
+    onnxShapeToCoreShape_of_len4
     (if nd.name.isEmpty then nd.outputs[0]! else nd.name) (.lut .relu) #[inVid]
     (fun _ hC => by cases hC) (fun _ _ _ _ hC => by cases hC)
 
@@ -1226,7 +1294,8 @@ private theorem lowerClip_shapeMatches
       obtain ⟨_, h5⟩ := except_ite_throw_ok h4
       obtain ⟨⟨actSpec, lo, hi⟩, _, h6⟩ := except_bind_ok h5
       cases h6
-      exact mapShapeMatches_step_single hInv hReshAcc nd.outputs[0]! inShape
+      exact mapShapeMatches_step_single_core hInv hReshAcc nd.outputs[0]! inShape (onnxShapeToCoreShape inShape)
+        onnxShapeToCoreShape_of_len4
         (if nd.name.isEmpty then nd.outputs[0]! else nd.name) (.lut actSpec) #[inVid]
         (fun _ hC => by cases hC) (fun _ _ _ _ hC => by cases hC)
 
@@ -1297,8 +1366,8 @@ private theorem lowerHardSwish_shapeMatches
     by_cases hEq : (nd.outputs[0]! == nm) = true
     · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
       rcases hLu with ⟨rfl, rfl, rfl⟩
-      refine ⟨Nat.lt_succ_self _, fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.not_lt.mpr (Nat.le_succ _)),
-        fun n hN outTy hOut => ?_⟩
+      refine ⟨Nat.lt_succ_self _, fun _ => ⟨fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.not_lt.mpr (Nat.le_succ _)),
+        fun n hN outTy hOut => ?_⟩⟩
       rcases List.mem_cons.mp hN with rfl | hN1
       · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
         rcases hOut with ⟨_, rfl⟩; simp
@@ -1308,15 +1377,15 @@ private theorem lowerHardSwish_shapeMatches
         · exact absurd (hInv.2.2 n hOld (nextVid + 1) outTy hOut) (Nat.not_lt.mpr (Nat.le_succ _))
     · have hF : (nd.outputs[0]! == nm) = false := Bool.eq_false_iff.mpr hEq
       rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
-      obtain ⟨hLt, hInEq, hNdEq⟩ := hInv.1 nm vid sh isC hLu
-      refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hLt), hInEq, fun n hN outTy hOut => ?_⟩
+      obtain ⟨hLt, hSh4⟩ := hInv.1 nm vid sh isC hLu
+      refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hLt), fun hLen4 => ⟨(hSh4 hLen4).1, fun n hN outTy hOut => ?_⟩⟩
       rcases List.mem_cons.mp hN with rfl | hN1
       · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
         exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hLt))
       · rcases List.mem_cons.mp hN1 with rfl | hOld
         · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
           exact absurd hOut.1 (Nat.ne_of_lt hLt)
-        · exact hNdEq n hOld outTy hOut
+        · exact (hSh4 hLen4).2 n hOld outTy hOut
   · rcases List.mem_cons.mp hN with rfl | hN1
     · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
       rw [hOut.1]; exact Nat.lt_succ_self _
@@ -1470,14 +1539,15 @@ private theorem lowerGlobalAveragePool_shapeMatches
         simp only [concatNode, List.mem_singleton, Prod.mk.injEq] at hOut
         rcases hOut with ⟨rfl, _⟩
         exact ⟨hNvLe', Nat.lt_succ_self _⟩
-    obtain ⟨hInLt, hInInp, hInAcc⟩ := hInv.1 _ _ _ _ hLu'
+    obtain ⟨hInLt, hInSh4⟩ := hInv.1 _ _ _ _ hLu'
+    obtain ⟨hInInp, hInAcc⟩ := hInSh4 rfl
     refine ⟨⟨fun nm vid sh isC hLu1 => ?_, fun inp hInp => Nat.lt_of_lt_of_le (hInv.2.1 inp hInp) (Nat.le_succ_of_le hNvLe'), fun n hN v outTy hOut => ?_⟩, ?_, ?_⟩
     · unfold lookupLowerMap at hLu1
       by_cases hEq : (nd.outputs[0]! == nm) = true
       · rw [hEq] at hLu1; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu1
         rcases hLu1 with ⟨rfl, rfl, rfl⟩
-        refine ⟨Nat.lt_succ_self _, fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.not_lt.mpr hNvLe'),
-          fun n hN outTy hOut => ?_⟩
+        refine ⟨Nat.lt_succ_self _, fun _ => ⟨fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.not_lt.mpr hNvLe'),
+          fun n hN outTy hOut => ?_⟩⟩
         rcases List.mem_append.mp hN with hInNew | hOld
         · have hn' : n ∈ res.2.1 ++ [concatNode] := List.mem_reverse.mp hInNew
           rcases List.mem_append.mp hn' with hInC | hInCc
@@ -1490,12 +1560,12 @@ private theorem lowerGlobalAveragePool_shapeMatches
           exact absurd hOldLt (Nat.not_lt.mpr hNvLe')
       · have hF : (nd.outputs[0]! == nm) = false := Bool.eq_false_iff.mpr hEq
         rw [hF] at hLu1; simp only [Bool.false_eq_true, ↓reduceIte] at hLu1
-        obtain ⟨hLt, hInEq, hNdEq⟩ := hInv.1 nm vid sh isC hLu1
-        refine ⟨Nat.lt_of_lt_of_le hLt (Nat.le_succ_of_le hNvLe'), hInEq, fun n hN outTy hOut => ?_⟩
+        obtain ⟨hLt, hSh4⟩ := hInv.1 nm vid sh isC hLu1
+        refine ⟨Nat.lt_of_lt_of_le hLt (Nat.le_succ_of_le hNvLe'), fun hLen4 => ⟨(hSh4 hLen4).1, fun n hN outTy hOut => ?_⟩⟩
         rcases List.mem_append.mp hN with hInNew | hOld
         · have hLo := (hNewOutGe n hInNew vid outTy hOut).1
           exact absurd hLt (Nat.not_lt.mpr hLo)
-        · exact hNdEq n hOld outTy hOut
+        · exact (hSh4 hLen4).2 n hOld outTy hOut
     · rcases List.mem_append.mp hN with hInNew | hOld
       · exact (hNewOutGe n hInNew v outTy hOut).2
       · exact Nat.lt_of_lt_of_le (hInv.2.2 n hOld v outTy hOut) (Nat.le_succ_of_le hNvLe')
@@ -1570,7 +1640,8 @@ private theorem lowerFlatten_shapeMatches
   cases h7
   have hLu' : lookupLowerMap mp nd.inputs[0]! = some (inVid, [1, c, 1, 1], false) :=
     expectShape1C11_ok hShOk ▸ lookupActivation_ok hInAct
-  obtain ⟨hInLt, hInInp, hInAcc⟩ := hInv.1 _ _ _ _ hLu'
+  obtain ⟨hInLt, hInSh4⟩ := hInv.1 _ _ _ _ hLu'
+  obtain ⟨hInInp, hInAcc⟩ := hInSh4 rfl
   apply mapShapeMatches_step_single hInv hReshAcc nd.outputs[0]! [1, c]
     (if nd.name.isEmpty then nd.outputs[0]! else nd.name) (.reshape #[1, c]) #[inVid]
   · intro c' hEqR
@@ -1596,85 +1667,103 @@ private theorem lowerGemm_shapeMatches
     ReshapeInputsFromMap inputs (coreNds.reverse ++ acc) nextVid' := by
   unfold lowerGemm at h
   obtain ⟨_, h1⟩ := except_ite_throw_ok h
-  obtain ⟨⟨⟩, _, h2⟩ := except_bind_ok h1
-  obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
-  obtain ⟨⟨aVid, aShape⟩, _, h4⟩ := except_bind_ok h3
-  cases hInitB : lookupOnnxInitSpec inits nd.inputs[1]! with
-  | none => simp [hInitB] at h4
-  | some bSpec =>
-    simp only [hInitB] at h4
-    obtain ⟨cInfo?, _, h5⟩ := except_bind_ok h4
-    obtain ⟨cin, _, h6⟩ := except_bind_ok h5
-    obtain ⟨⟨cout, cinB⟩, _, h7⟩ := except_bind_ok h6
-    obtain ⟨_, h8⟩ := except_ite_throw_ok h7
-    obtain ⟨_, h9⟩ := except_ite_throw_ok h8
-    obtain ⟨⟨⟩, _, h10⟩ := except_bind_ok h9
-    cases h10
-    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append]
-    refine ⟨⟨fun nm vid sh isC hLu => ?_,
-      fun inp hInp => Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.1 inp hInp)),
-      fun n hN v outTy hOut => ?_⟩, ?_, ?_⟩
-    · unfold lookupLowerMap at hLu
-      by_cases hEq : (nd.outputs[0]! == nm) = true
-      · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
-        rcases hLu with ⟨rfl, rfl, rfl⟩
-        refine ⟨Nat.lt_succ_self _, fun inp hInp hV => absurd (hV ▸ hInv.2.1 inp hInp) (Nat.not_lt.mpr (Nat.le_succ _)),
-          fun n hN outTy hOut => ?_⟩
-        rcases List.mem_cons.mp hN with rfl | hN1
+  cases hAttrs : parseOnnxGemmAttrs nd.attributes.toList with
+  | ok u =>
+    cases u
+    simp only [hAttrs] at h1
+    obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h1
+    obtain ⟨⟨aVid, aShape⟩, _, h4⟩ := except_bind_ok h3
+    cases hInitB : lookupOnnxInitSpec inits nd.inputs[1]! with
+    | none => simp [hInitB] at h4
+    | some bSpec =>
+      simp only [hInitB] at h4
+      obtain ⟨cInfo?, _, h5⟩ := except_bind_ok h4
+      obtain ⟨cin, _, h6⟩ := except_bind_ok h5
+      obtain ⟨⟨cout, cinB⟩, _, h7⟩ := except_bind_ok h6
+      obtain ⟨_, h8⟩ := except_ite_throw_ok h7
+      obtain ⟨_, h9⟩ := except_ite_throw_ok h8
+      obtain ⟨⟨⟩, _, h10⟩ := except_bind_ok h9
+      cases h10
+      simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append]
+      refine ⟨⟨fun nm vid sh isC hLu => ?_,
+        fun inp hInp => Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.1 inp hInp)),
+        fun n hN v outTy hOut => ?_⟩, ?_, ?_⟩
+      · unfold lookupLowerMap at hLu
+        by_cases hEq : (nd.outputs[0]! == nm) = true
+        · rw [hEq] at hLu; simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hLu
+          rcases hLu with ⟨rfl, rfl, rfl⟩
+          refine ⟨Nat.lt_succ_self _, fun hLen4 => by simp at hLen4⟩
+        · have hF : (nd.outputs[0]! == nm) = false := Bool.eq_false_iff.mpr hEq
+          rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
+          obtain ⟨hLt, hSh4⟩ := hInv.1 nm vid sh isC hLu
+          refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hLt), fun hLen4 => ⟨(hSh4 hLen4).1, fun n hN outTy hOut => ?_⟩⟩
+          rcases List.mem_cons.mp hN with rfl | hN1
+          · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
+            exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hLt))
+          · rcases List.mem_cons.mp hN1 with rfl | hOld
+            · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
+              exact absurd hOut.1 (Nat.ne_of_lt hLt)
+            · exact (hSh4 hLen4).2 n hOld outTy hOut
+      · rcases List.mem_cons.mp hN with rfl | hN1
         · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-          rcases hOut with ⟨_, rfl⟩; simp
+          rw [hOut.1]; exact Nat.lt_succ_self _
         · rcases List.mem_cons.mp hN1 with rfl | hOld
           · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-            exact absurd hOut.1 (Nat.succ_ne_self nextVid)
-          · exact absurd (hInv.2.2 n hOld (nextVid + 1) outTy hOut) (Nat.not_lt.mpr (Nat.le_succ _))
-      · have hF : (nd.outputs[0]! == nm) = false := Bool.eq_false_iff.mpr hEq
-        rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
-        obtain ⟨hLt, hInEq, hNdEq⟩ := hInv.1 nm vid sh isC hLu
-        refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hLt), hInEq, fun n hN outTy hOut => ?_⟩
+            rw [hOut.1]; exact Nat.lt_succ_of_lt (Nat.lt_succ_self _)
+          · exact Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.2 n hOld v outTy hOut))
+      · intro n hN c hOpC
         rcases List.mem_cons.mp hN with rfl | hN1
-        · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-          exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hLt))
-        · rcases List.mem_cons.mp hN1 with rfl | hOld
-          · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-            exact absurd hOut.1 (Nat.ne_of_lt hLt)
-          · exact hNdEq n hOld outTy hOut
-    · rcases List.mem_cons.mp hN with rfl | hN1
-      · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-        rw [hOut.1]; exact Nat.lt_succ_self _
-      · rcases List.mem_cons.mp hN1 with rfl | hOld
-        · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-          rw [hOut.1]; exact Nat.lt_succ_of_lt (Nat.lt_succ_self _)
-        · exact Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (hInv.2.2 n hOld v outTy hOut))
-    · intro n hN c hOpC
-      rcases List.mem_cons.mp hN with rfl | hN1
-      · cases hOpC
-      · rcases List.mem_cons.mp hN1 with rfl | hOld
         · cases hOpC
-        · obtain ⟨hO, hI⟩ := hReshAcc.1 n hOld c hOpC
-          refine ⟨hO, fun inId hIns => ?_⟩
-          obtain ⟨hInLt, hInInp, hInAcc⟩ := hI inId hIns
-          refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hInLt), hInInp, fun pnd hPnd outTy hOut => ?_⟩
-          rcases List.mem_cons.mp hPnd with rfl | hPnd1
-          · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-            exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hInLt))
-          · rcases List.mem_cons.mp hPnd1 with rfl | hPndOld
+        · rcases List.mem_cons.mp hN1 with rfl | hOld
+          · cases hOpC
+          · obtain ⟨hO, hI⟩ := hReshAcc.1 n hOld c hOpC
+            refine ⟨hO, fun inId hIns => ?_⟩
+            obtain ⟨hInLt, hInInp, hInAcc⟩ := hI inId hIns
+            refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hInLt), hInInp, fun pnd hPnd outTy hOut => ?_⟩
+            rcases List.mem_cons.mp hPnd with rfl | hPnd1
             · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-              exact absurd hOut.1 (Nat.ne_of_lt hInLt)
-            · exact hInAcc pnd hPndOld outTy hOut
-    · intro n hN sc0 sc1 sh sw hOpS inId hIns
-      rcases List.mem_cons.mp hN with rfl | hN1
-      · cases hOpS
-      · rcases List.mem_cons.mp hN1 with rfl | hOld
+              exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hInLt))
+            · rcases List.mem_cons.mp hPnd1 with rfl | hPndOld
+              · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
+                exact absurd hOut.1 (Nat.ne_of_lt hInLt)
+              · exact hInAcc pnd hPndOld outTy hOut
+      · intro n hN sc0 sc1 sh sw hOpS inId hIns
+        rcases List.mem_cons.mp hN with rfl | hN1
         · cases hOpS
-        · obtain ⟨hInLt, hInInp, hInAcc⟩ := hReshAcc.2 n hOld sc0 sc1 sh sw hOpS inId hIns
-          refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hInLt), hInInp, fun pnd hPnd outTy hOut => ?_⟩
-          rcases List.mem_cons.mp hPnd with rfl | hPnd1
-          · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-            exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hInLt))
-          · rcases List.mem_cons.mp hPnd1 with rfl | hPndOld
+        · rcases List.mem_cons.mp hN1 with rfl | hOld
+          · cases hOpS
+          · obtain ⟨hInLt, hInInp, hInAcc⟩ := hReshAcc.2 n hOld sc0 sc1 sh sw hOpS inId hIns
+            refine ⟨Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hInLt), hInInp, fun pnd hPnd outTy hOut => ?_⟩
+            rcases List.mem_cons.mp hPnd with rfl | hPnd1
             · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
-              exact absurd hOut.1 (Nat.ne_of_lt hInLt)
-            · exact hInAcc pnd hPndOld outTy hOut
+              exact absurd hOut.1 (Nat.ne_of_lt (Nat.lt_succ_of_lt hInLt))
+            · rcases List.mem_cons.mp hPnd1 with rfl | hPndOld
+              · simp only [List.mem_singleton, Prod.mk.injEq] at hOut
+                exact absurd hOut.1 (Nat.ne_of_lt hInLt)
+              · exact hInAcc pnd hPndOld outTy hOut
+  | error err =>
+    simp only [hAttrs] at h1
+    cases hMode : parseOnnxGemmMode nd.attributes.toList with
+    | error _ => simp [hMode] at h1
+    | ok mode =>
+      cases mode with
+      | staticMatVec => simp [hMode] at h1
+      | dynamicMatMul scaleBits =>
+        simp only [hMode] at h1
+        obtain ⟨_, h2⟩ := except_ite_throw_ok h1
+        obtain ⟨⟨⟩, _, h3⟩ := except_bind_ok h2
+        obtain ⟨⟨aVid, aShape⟩, _, h4⟩ := except_bind_ok h3
+        obtain ⟨⟨bVid, bShape⟩, _, h5⟩ := except_bind_ok h4
+        split at h5
+        · rename_i m k kB n _ _
+          obtain ⟨_, h6⟩ := except_ite_throw_ok h5
+          cases h6
+          exact mapShapeMatches_step_single_core hInv hReshAcc nd.outputs[0]! [m, n] [1, m, n]
+            (fun hLen4 => by simp at hLen4)
+            (if nd.name.isEmpty then nd.outputs[0]! else nd.name)
+            (.matmul false false scaleBits) #[aVid, bVid]
+            (fun _ hC => by cases hC) (fun _ _ _ _ hC => by cases hC)
+        · cases h5
 
 private theorem lowerPool_shapeMatches
     {kind : PoolKind} {inputs : List (ValueId × String × TensorType)}
@@ -1859,13 +1948,13 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
         cases hSup nd hmem with
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
         | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
-        | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
+        | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq | matmul _ _ _ hEq _ => rw [hEq]; rfl
     · unfold ruleTransposeCompose; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
         cases hSup nd hmem with
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
         | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
-        | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
+        | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq | matmul _ _ _ hEq _ => rw [hEq]; rfl
     · unfold ruleReshapeId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
         cases hSup nd hmem with
@@ -1907,7 +1996,7 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
                     simp [hNe]
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
         | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
-        | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
+        | sliceC _ _ _ _ _ hEq | concatC hEq | matmul _ _ _ hEq _ => rw [hEq]; rfl
     · unfold ruleReshapeCompose; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun idx nd hmem => by
         cases hSup nd hmem with
@@ -1960,10 +2049,10 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
                           simp at hSh4
                     | lut _ _ hPEq | elemBinary _ _ hPEq _ | const _ hPEq _
                     | conv _ _ _ _ _ _ _ _ _ hPEq | reduceMeanHW hPEq | pool _ _ _ _ _ _ _ hPEq
-                    | sliceC _ _ _ _ _ hPEq | concatC hPEq => rw [hPEq]
+                    | sliceC _ _ _ _ _ hPEq | concatC hPEq | matmul _ _ _ hPEq _ => rw [hPEq]
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
         | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
-        | sliceC _ _ _ _ _ hEq | concatC hEq => rw [hEq]; rfl
+        | sliceC _ _ _ _ _ hEq | concatC hEq | matmul _ _ _ hEq _ => rw [hEq]; rfl
     · unfold ruleSliceId; dsimp only
       exact findFirstNodeMatch_none_of_all _ 0 g.nodes.toList fun _ nd hmem => by
         cases hSup nd hmem with
@@ -2016,7 +2105,7 @@ theorem viewSimplify_eq_dce_of_supported {isConstVid : ValueId → Prop}
                     simp [hCondFalse]
         | lut _ _ hEq | elemBinary _ _ hEq _ | const _ hEq _
         | conv _ _ _ _ _ _ _ _ _ hEq | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq
-        | reshape1C _ hEq | concatC hEq => rw [hEq]; rfl
+        | reshape1C _ hEq | concatC hEq | matmul _ _ _ hEq _ => rw [hEq]; rfl
   have hStepNone : applyFirstRule viewSimplifyRules g = none :=
     applyFirstRule_none_of_all viewSimplifyRules g hNoRule
   have hApp : ∀ k, applyRewrites k viewSimplifyRules g = g := fun k => by
@@ -2119,7 +2208,8 @@ theorem ruleFuseConvActBitExact_preserves_sup_sub {isConstVid : ValueId → Prop
         · have hConvEq : convAct = .lut lspec := Option.some.inj (hna.symm.trans (neActToConvAct_lut lspec))
           exact Or.inr (Or.inr ⟨lspec, desc, hConvEq, hEx, hDesc⟩)
       | elemBinary _ _ hEq _ | const _ hEq _ | conv _ _ _ _ _ _ _ _ _ hEq
-      | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq =>
+      | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq
+      | matmul _ _ _ hEq _ =>
         rw [hEq] at hIOp; cases hIOp
     have hMemNode : ∀ nd ∈ (rewriteNodeInPlace g idx
         (.conv kh kw sh sw pads groups hasBias convAct) (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name)).nodes.toList,

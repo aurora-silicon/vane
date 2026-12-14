@@ -158,13 +158,25 @@ abbrev ExtractCoreDagNodePost (isConstVid : ValueId → Prop)
       aEnv' = (outId, rIn) :: aEnv ∧
       (lookupLogicalShape env outId).isNone = true ∧
       rIn ≠ outId) ∨
-   ∃ dNd outId outLog outD,
-     cNodes = [dNd] ∧
-     dNd.outId = outId ∧
+   ∃ outId outLog outD,
+     (∀ dNd ∈ cNodes, SupportedDagNode g.nodes.toList dNd) ∧
+     (∃ dNd ∈ cNodes, dNd.outId = outId) ∧
      env' = (outId, outLog, outD) :: env ∧
      aEnv' = aEnv ∧
-     (lookupLogicalShape env outId).isNone = true ∧
-     SupportedDagNode g.nodes.toList dNd)
+     (lookupLogicalShape env outId).isNone = true)
+
+private theorem post_single {gNodes : List (IRNode CoreOp)} {env : CoreShapeEnv} {aEnv : CoreAliasEnv}
+    (dNd : DagAneNode) (outId : ValueId) (outLog : List Nat) (outD : TensorDims)
+    (hId : dNd.outId = outId) (hOutNone : (lookupLogicalShape env outId).isNone = true)
+    (hSup : SupportedDagNode gNodes dNd) :
+    ∃ outId' outLog' outD',
+      (∀ d ∈ [dNd], SupportedDagNode gNodes d) ∧
+      (∃ d ∈ [dNd], d.outId = outId') ∧
+      (outId, outLog, outD) :: env = (outId', outLog', outD') :: env ∧
+      aEnv = aEnv ∧
+      (lookupLogicalShape env outId').isNone = true :=
+  ⟨outId, outLog, outD, fun d hd => by simp only [List.mem_singleton] at hd; subst hd; exact hSup,
+    ⟨dNd, List.mem_singleton_self _, hId⟩, rfl, rfl, hOutNone⟩
 
 private theorem array_eq_singleton_of_toList {α : Type} {xs : Array α} {a : α}
     (h : xs.toList = [a]) : xs = #[a] := by
@@ -277,9 +289,9 @@ private theorem extractCoreDagNode_lut {isConstVid : ValueId → Prop}
                 rw [hEqSh] at h; cases h
                 exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                   aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                  Or.inr (Or.inr ⟨DagAneNode.unary (resolveAlias aEnv inId) outId outD (.neAct actOp),
-                    outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                    .unaryNeAct (resolveAlias aEnv inId) outId outD actOp⟩)⟩
+                  Or.inr (Or.inr (post_single (DagAneNode.unary (resolveAlias aEnv inId) outId outD (.neAct actOp))
+                    outId outTy.shape.toList outD rfl hOutNone
+                    (.unaryNeAct (resolveAlias aEnv inId) outId outD actOp)))⟩
 
 private theorem extractCoreDagNode_elemBinary {isConstVid : ValueId → Prop}
     {g : SSAGraph CoreOp}
@@ -348,12 +360,12 @@ private theorem extractCoreDagNode_elemBinary {isConstVid : ValueId → Prop}
                     cases h
                     exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                       aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                      Or.inr (Or.inr ⟨DagAneNode.binary (resolveAlias aEnv xId) (resolveAlias aEnv zId) outId xD zD outD _ false,
-                        outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                        .binary (resolveAlias aEnv xId) (resolveAlias aEnv zId) xId zId outId xD zD outD _ _
+                      Or.inr (Or.inr (post_single (DagAneNode.binary (resolveAlias aEnv xId) (resolveAlias aEnv zId) outId xD zD outD _ false)
+                        outId outTy.shape.toList outD rfl hOutNone
+                        (.binary (resolveAlias aEnv xId) (resolveAlias aEnv zId) xId zId outId xD zD outD _ _
                           (by simp [IsSupportedPeBin]) rfl
                           (fun P hP => ⟨hAliasFwd xId P hP, hAliasFwd zId P hP⟩)
-                          nd hNdMem hBin hInArr outTy hOutArr⟩)⟩)
+                          nd hNdMem hBin hInArr outTy hOutArr)))⟩)
 
 private theorem extractCoreDagNode_const {isConstVid : ValueId → Prop}
     {g : SSAGraph CoreOp}
@@ -471,10 +483,10 @@ private theorem extractCoreDagNode_conv {isConstVid : ValueId → Prop}
                     cases h
                     exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                       aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                      Or.inr (Or.inr ⟨
-                        DagAneNode.neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords none cAct,
-                        outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                        .neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords none cAct 1 1 false⟩)⟩
+                      Or.inr (Or.inr (post_single
+                        (DagAneNode.neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords none cAct)
+                        outId outTy.shape.toList outD rfl hOutNone
+                        (.neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords none cAct 1 1 false)))⟩
                   | some bId =>
                     cases hLuB : lookupCoreConst cEnv bId with
                     | none => simp [hLuB] at h
@@ -489,10 +501,10 @@ private theorem extractCoreDagNode_conv {isConstVid : ValueId → Prop}
                         cases h
                         exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                           aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                          Or.inr (Or.inr ⟨
-                            DagAneNode.neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords (some bWords) cAct,
-                            outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                            .neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords (some bWords) cAct 1 1 false⟩)⟩
+                          Or.inr (Or.inr (post_single
+                            (DagAneNode.neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords (some bWords) cAct)
+                            outId outTy.shape.toList outD rfl hOutNone
+                            (.neConv (resolveAlias aEnv xId) outId inD outD kh kw sh sw pt pl isDw wWords (some bWords) cAct 1 1 false)))⟩
 
 private theorem extractCoreDagNode_reduceMeanHW {isConstVid : ValueId → Prop}
     {g : SSAGraph CoreOp}
@@ -553,12 +565,12 @@ private theorem extractCoreDagNode_reduceMeanHW {isConstVid : ValueId → Prop}
                   · cases h
                     exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                       aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                      Or.inr (Or.inr ⟨
-                        DagAneNode.peReduce (resolveAlias aEnv inId) outId inD outD false true _,
-                        outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                        .peReduce (resolveAlias aEnv inId) inId outId inD outD _
+                      Or.inr (Or.inr (post_single
+                        (DagAneNode.peReduce (resolveAlias aEnv inId) outId inD outD false true _)
+                        outId outTy.shape.toList outD rfl hOutNone
+                        (.peReduce (resolveAlias aEnv inId) inId outId inD outD _
                           (fun P hP => hAliasFwd inId P hP)
-                          nd hNdMem (Or.inl hRed) hInArr outTy hOutArr⟩)⟩
+                          nd hNdMem (Or.inl hRed) hInArr outTy hOutArr)))⟩
                   · cases h
 
 private theorem extractCoreDagNode_pool {isConstVid : ValueId → Prop}
@@ -631,30 +643,30 @@ private theorem extractCoreDagNode_pool {isConstVid : ValueId → Prop}
                       cases hEq
                       exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                         aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                        Or.inr (Or.inr ⟨_, outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                          .pePool (resolveAlias aEnv inId) inId outId inDims outD
+                        Or.inr (Or.inr (post_single _ outId outTy.shape.toList outD rfl hOutNone
+                          (.pePool (resolveAlias aEnv inId) inId outId inDims outD
                             kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore _
                             kind sh sw pad excl gh gw hRes
                             (fun P hP => hAliasFwd inId P hP)
-                            nd hNdMem hPool hInArr outTy hOutArr⟩)⟩
+                            nd hNdMem hPool hInArr outTy hOutArr)))⟩
                     | nePool =>
                       have hEq := hOptIte h
                       cases hEq
                       exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                         aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                        Or.inr (Or.inr ⟨_, outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                          .nePool (resolveAlias aEnv inId) outId inDims outD
-                            kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore _⟩)⟩
+                        Or.inr (Or.inr (post_single _ outId outTy.shape.toList outD rfl hOutNone
+                          (.nePool (resolveAlias aEnv inId) outId inDims outD
+                            kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore _)))⟩
                     | peReduceGlobal =>
                       have hEq := hOptIte h
                       cases hEq
                       exact ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                         aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                        Or.inr (Or.inr ⟨_, outId, outTy.shape.toList, outD, rfl, rfl, rfl, rfl, hOutNone,
-                          .peReduce (resolveAlias aEnv inId) inId outId inDims outD _
+                        Or.inr (Or.inr (post_single _ outId outTy.shape.toList outD rfl hOutNone
+                          (.peReduce (resolveAlias aEnv inId) inId outId inDims outD _
                             (fun P hP => hAliasFwd inId P hP)
                             nd hNdMem (Or.inr ⟨kind, kh, kw, sh, sw, pad, excl, gh, gw, hPool, hRes⟩)
-                            hInArr outTy hOutArr⟩)⟩
+                            hInArr outTy hOutArr)))⟩
                   · cases h
 
 private theorem extractCoreDagNode_reshape1C {isConstVid : ValueId → Prop}
@@ -898,9 +910,9 @@ private theorem extractCoreDagNode_sliceC {isConstVid : ValueId → Prop}
                   · exact Or.inl hZ
                 exact ⟨hOL1 ▸ envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                   aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                  Or.inr (Or.inr ⟨DagAneNode.cSlice (resolveAlias aEnv inId) outId inDims outD c0,
-                    outId, [1, cO, hO, wO], outD, rfl, rfl, rfl, rfl, hOutNone,
-                    .cSlice (resolveAlias aEnv inId) outId inDims outD c0 hStrictOut⟩)⟩
+                  Or.inr (Or.inr (post_single (DagAneNode.cSlice (resolveAlias aEnv inId) outId inDims outD c0)
+                    outId [1, cO, hO, wO] outD rfl hOutNone
+                    (.cSlice (resolveAlias aEnv inId) outId inDims outD c0 hStrictOut)))⟩
               · cases h
             · split at h
               · exact False.elim (hNot13 _ _ _ (by assumption))
@@ -954,9 +966,9 @@ private theorem extractCoreDagNode_concatC {isConstVid : ValueId → Prop}
             · cases h
               exact ⟨hOL1 ▸ envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                 aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                Or.inr (Or.inr ⟨DagAneNode.cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD,
-                  outId, [1, d1], outD, rfl, rfl, rfl, rfl, hOutNone,
-                  .cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD⟩)⟩
+                Or.inr (Or.inr (post_single (DagAneNode.cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD)
+                  outId [1, d1] outD rfl hOutNone
+                  (.cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD)))⟩
             · cases h
           · simp only [hOL1] at h
             split at h
@@ -966,9 +978,9 @@ private theorem extractCoreDagNode_concatC {isConstVid : ValueId → Prop}
               · cases h
                 exact ⟨hOL1 ▸ envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
                   aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
-                  Or.inr (Or.inr ⟨DagAneNode.cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD,
-                    outId, [1, d1, d2, d3], outD, rfl, rfl, rfl, rfl, hOutNone,
-                    .cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD⟩)⟩
+                  Or.inr (Or.inr (post_single (DagAneNode.cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD)
+                    outId [1, d1, d2, d3] outD rfl hOutNone
+                    (.cConcat (nd.inputs.toList.map (resolveAlias aEnv)) outId (inPairs.map Prod.snd) outD)))⟩
               · cases h
           · simp [hOL1] at h
           · split at h
@@ -976,6 +988,130 @@ private theorem extractCoreDagNode_concatC {isConstVid : ValueId → Prop}
             · rename_i hO mO kO hEq; exact False.elim (hN3 hO mO kO hEq)
             · rename_i d1 hEq; exact False.elim (hN2 d1 hEq)
             · cases h
+
+private theorem parseCoreMatmulModeLogical_3d_is4D_false
+    {trA trB : Bool} {scaleBits : UInt16} {aLog bLog : List Nat} {hO mO nO : Nat}
+    {aDims bDims outDims : TensorDims} {is4D : Bool} {heads m k n : Nat}
+    (h : parseCoreMatmulModeLogical? trA trB scaleBits aLog bLog [hO, mO, nO] aDims bDims outDims =
+      some (is4D, heads, m, k, n)) :
+    is4D = false := by
+  have hIfSome : ∀ (c : Bool) {α : Type} (x y : α),
+      (if c = true then some x else none) = some y → x = y := by
+    intro c _ x y hEq; cases c <;> cases hEq <;> rfl
+  unfold parseCoreMatmulModeLogical? at h
+  split at h
+  · cases h
+  · dsimp only at h
+    generalize hOut : ([hO, mO, nO] : List Nat) = outSh at h
+    split at h
+    · have hEq := hIfSome _ _ _ h
+      cases hEq
+      rfl
+    · cases hOut
+    · cases h
+
+private theorem buildMatmulSliceNodes_supported
+    {gNodes : List (IRNode CoreOp)} (curA curB : ValueId) (heads totalM k n : Nat)
+    (scaleBits : UInt16) (si rem : Nat) (nextId : ValueId) :
+    ∀ dNd ∈ (buildMatmulSliceNodes curA curB heads totalM k n scaleBits si rem nextId).1,
+      SupportedDagNode gNodes dNd := by
+  induction rem generalizing si nextId with
+  | zero => intro _ hm; cases hm
+  | succ r ih =>
+    intro dNd hMem
+    unfold buildMatmulSliceNodes at hMem
+    rcases List.mem_cons.mp hMem with rfl | hRest
+    · exact .neMatmul curA curB nextId heads (min 16 (totalM - si * 16)) k n (si * 16) totalM scaleBits
+    · exact ih (si + 1) (nextId + 1) dNd hRest
+
+private theorem extractCoreDagNode_matmul {isConstVid : ValueId → Prop}
+    {g : SSAGraph CoreOp}
+    {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState} {ns ns' : ValueId}
+    {nd : IRNode CoreOp} {cNodes : List DagAneNode}
+    {outId : ValueId} {outTy : TensorType}
+    {scaleBits : UInt16} {m0 n0 : Nat}
+    (hNdMem : nd ∈ g.nodes.toList)
+    (hOut : nd.outputs.toList = [(outId, outTy)])
+    (hOutArr : nd.outputs = #[(outId, outTy)])
+    (hDup : ((lookupLogicalShape env outId).isSome || (lookupCoreConst cEnv outId).isSome ||
+        (lookupCoreQuant mat.qEnv outId).isSome) = false)
+    (hOutNone : (lookupLogicalShape env outId).isNone = true)
+    (hMatmul : nd.op = CoreOp.matmul false false scaleBits)
+    (hOutSh : ∀ oId oTy, nd.outputs = #[(oId, oTy)] → oTy.shape = #[1, m0, n0])
+    (hEnvG : EnvMatchesGraph g env)
+    (hAliasInv : AliasEnvInv env aEnv)
+    (hAliasFwd : AliasForwardOf g.nodes.toList aEnv)
+    (hCEnv : CEnvConstInv isConstVid cEnv)
+    (hQNil : mat.qEnv = [])
+    (h : extractCoreDagNode true env cEnv aEnv mat ns nd =
+      some (cNodes, env', cEnv', aEnv', mat', ns')) :
+    ExtractCoreDagNodePost isConstVid g env env' cEnv' aEnv aEnv' mat' cNodes := by
+  have hOutTySh : outTy.shape.toList = [1, m0, n0] := by
+    rw [hOutSh outId outTy hOutArr]
+  unfold extractCoreDagNode at h
+  rw [hOut] at h; dsimp only at h
+  rw [hDup, hMatmul] at h; dsimp only at h
+  cases hDt : (outTy.dtype != DType.fp16) with
+  | true => simp [hDt] at h
+  | false =>
+    simp only [hDt, Bool.false_eq_true, ↓reduceIte] at h
+    cases hDims : logicalToDims? outTy.shape.toList with
+    | none => simp [hDims] at h
+    | some outD =>
+      simp only [hDims] at h
+      cases hIn : nd.inputs.toList with
+      | nil => rw [hIn] at h; cases h
+      | cons aId ins1 =>
+        cases ins1 with
+        | nil => rw [hIn] at h; cases h
+        | cons bId ins2 =>
+          cases ins2 with
+          | cons _ _ => rw [hIn] at h; cases h
+          | nil =>
+            rw [hIn] at h; dsimp only at h
+            cases hLuA : lookupLogicalShape env aId with
+            | none => simp [hLuA] at h
+            | some pA =>
+              cases hLuB : lookupLogicalShape env bId with
+              | none => simp [hLuA, hLuB] at h
+              | some pB =>
+                rcases pA with ⟨aLog, aDims⟩
+                rcases pB with ⟨bLog, bDims⟩
+                simp only [hLuA, hLuB] at h
+                cases hMode : parseCoreMatmulModeLogical? false false scaleBits aLog bLog outTy.shape.toList aDims bDims outD with
+                | none => simp [hMode] at h
+                | some mode =>
+                  rcases mode with ⟨is4D, heads, m, k, n⟩
+                  have hIs4D : is4D = false :=
+                    parseCoreMatmulModeLogical_3d_is4D_false (hOutTySh ▸ hMode)
+                  subst hIs4D
+                  simp only [hMode] at h
+                  cases h
+                  refine ⟨envMatchesGraph_extend hEnvG hNdMem hOutArr hDims,
+                    aliasEnvInv_extend_env hAliasInv hOutNone, hAliasFwd, hCEnv, hQNil,
+                    Or.inr (Or.inr ⟨outId, outTy.shape.toList, outD, ?_, ?_, rfl, rfl, hOutNone⟩)⟩
+                  · unfold buildCoreMatmulDagNodes
+                    simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.append_nil]
+                    by_cases hm : m ≤ 16
+                    · simp only [hm, ↓reduceIte]
+                      intro dNd hd
+                      simp only [List.mem_singleton] at hd; subst hd
+                      exact .neMatmul (resolveAlias aEnv aId) (resolveAlias aEnv bId) outId heads m k n 0 m scaleBits
+                    · simp only [hm, ↓reduceIte]
+                      intro dNd hd
+                      rcases List.mem_append.mp hd with hSl | hJoin
+                      · exact buildMatmulSliceNodes_supported (resolveAlias aEnv aId) (resolveAlias aEnv bId)
+                          heads m k n scaleBits 0 _ ns dNd hSl
+                      · simp only [List.mem_singleton] at hJoin; subst hJoin
+                        exact .matmulJoin _ outId heads m n _
+                  · unfold buildCoreMatmulDagNodes
+                    simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.append_nil]
+                    by_cases hm : m ≤ 16
+                    · simp only [hm, ↓reduceIte]
+                      exact ⟨_, List.mem_singleton_self _, rfl⟩
+                    · simp only [hm, ↓reduceIte]
+                      exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), rfl⟩
 
 theorem extractCoreDagNode_of_supported {isConstVid : ValueId → Prop}
     {g : SSAGraph CoreOp}
@@ -1039,6 +1175,9 @@ theorem extractCoreDagNode_of_supported {isConstVid : ValueId → Prop}
         | concatC hConcat =>
           exact extractCoreDagNode_concatC hNdMem hOut hOutArr hDup hOutNone hConcat
             hEnvG hAliasInv hAliasFwd hCEnv hQNil h
+        | matmul scaleBits m0 n0 hMatmul hOutSh =>
+          exact extractCoreDagNode_matmul hNdMem hOut hOutArr hDup hOutNone hMatmul hOutSh
+            hEnvG hAliasInv hAliasFwd hCEnv hQNil h
 
 theorem extractCoreDagNodes_supported {isConstVid : ValueId → Prop}
     {g : SSAGraph CoreOp}
@@ -1092,7 +1231,7 @@ theorem extractCoreDagNodes_supported {isConstVid : ValueId → Prop}
             hEnvG1 hAliasInv1 hAliasFwd1 hCEnv1 hQ1 h2
         rcases hStep with ⟨rfl, rfl, rfl⟩ |
             ⟨rfl, outId, outLog, outD, rIn, rfl, rfl, hOutNone, hRInNe⟩ |
-            ⟨dNd, outId, outLog, outD, rfl, hDId, rfl, rfl, hOutNone, hDSup⟩
+            ⟨outId, outLog, outD, hAllSup, hHasOut, rfl, rfl, hOutNone⟩
         · refine ⟨hAliasInvF, hAliasFwdF, by simpa using hSupRest, hMonoRest, fun w hFix hNone hSome => ?_⟩
           obtain ⟨dNd', hMem, hId⟩ := hOutRest w hFix hNone hSome
           exact ⟨dNd', by simpa using hMem, hId⟩
@@ -1124,7 +1263,7 @@ theorem extractCoreDagNodes_supported {isConstVid : ValueId → Prop}
             exact ⟨dNd', by simpa using hMem, hId⟩
         · refine ⟨hAliasInvF, hAliasFwdF, fun x hx => ?_, fun v hv => ?_, fun w hFix hNone hSome => ?_⟩
           · rcases List.mem_append.mp hx with hL | hR
-            · simp only [List.mem_singleton] at hL; subst hL; exact hDSup
+            · exact hAllSup x hL
             · exact hSupRest x hR
           · have hv1 : (lookupLogicalShape ((outId, outLog, outD) :: env) v).isSome = true := by
               unfold lookupLogicalShape
@@ -1134,7 +1273,9 @@ theorem extractCoreDagNodes_supported {isConstVid : ValueId → Prop}
                 simp [hF, hv]
             exact hMonoRest v hv1
           · by_cases hEq : outId = w
-            · subst hEq; exact ⟨dNd, by simp, hDId⟩
+            · subst hEq
+              obtain ⟨dNd, hMem1, hDId⟩ := hHasOut
+              exact ⟨dNd, List.mem_append_left _ hMem1, hDId⟩
             · have hNone1 : (lookupLogicalShape ((outId, outLog, outD) :: env) w).isNone = true := by
                 unfold lookupLogicalShape
                 have hNe : (outId == w) = false := beq_false_of_ne hEq
@@ -1159,7 +1300,7 @@ theorem resolveCoreOutputs_supported
     rw [List.any_eq_false]
     intro nd hMem
     cases hSup nd hMem with
-    | unaryNeAct | neConv | binary | peReduce | pePool | nePool | cSlice | cConcat => simp
+    | unaryNeAct | neConv | binary | peReduce | pePool | nePool | cSlice | cConcat | neMatmul | matmulJoin => simp
   induction outVids generalizing nextId copyNodes outs with
   | nil =>
     unfold resolveCoreOutputs at h; cases h
@@ -1199,7 +1340,11 @@ def NotNeActOrConv (dNd : DagAneNode) : Prop :=
   (∀ inIds outId inDs outD,
     dNd ≠ DagAneNode.cConcat inIds outId inDs outD) ∧
   (∀ inId outId inD outD kh kw sy sx pt pl nKind,
-    dNd ≠ DagAneNode.nePool inId outId inD outD kh kw sy sx pt pl nKind)
+    dNd ≠ DagAneNode.nePool inId outId inD outD kh kw sy sx pt pl nKind) ∧
+  (∀ aId bId outId heads m k n m0 totalM scaleBits,
+    dNd ≠ DagAneNode.neMatmul aId bId outId heads m k n m0 totalM scaleBits) ∧
+  (∀ inIds outId heads totalM n sliceMs,
+    dNd ≠ DagAneNode.matmulJoin inIds outId heads totalM n sliceMs)
 
 theorem extractDagNode_pe_not_ne
     {sEnv sEnv' : List (ValueId × TensorDims)} {nd : IRNode AneOp} {dNd : DagAneNode}
@@ -1213,7 +1358,11 @@ theorem extractDagNode_pe_not_ne
       (∃ inId outId inD outD cStart, dNd = DagAneNode.cSlice inId outId inD outD cStart) ∨
       (∃ inIds outId inDs outD, dNd = DagAneNode.cConcat inIds outId inDs outD) ∨
       (∃ inId outId inD outD kh kw sy sx pt pl nKind,
-        dNd = DagAneNode.nePool inId outId inD outD kh kw sy sx pt pl nKind)), False := by
+        dNd = DagAneNode.nePool inId outId inD outD kh kw sy sx pt pl nKind) ∨
+      (∃ aId bId outId heads m k n m0 totalM scaleBits,
+        dNd = DagAneNode.neMatmul aId bId outId heads m k n m0 totalM scaleBits) ∨
+      (∃ inIds outId heads totalM n sliceMs,
+        dNd = DagAneNode.matmulJoin inIds outId heads totalM n sliceMs)), False := by
     intro hBad
     unfold extractDagNode at hEx
     cases hO : nd.outputs.toList with
@@ -1256,15 +1405,15 @@ theorem extractDagNode_pe_not_ne
                         cases uOp with
                         | abs =>
                           cases hEx
-                          rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ <;> cases hEq
+                          rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, hEq⟩ <;> cases hEq
                         | square =>
                           cases hEx
-                          rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ <;> cases hEq
+                          rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, hEq⟩ <;> cases hEq
                         | chain inSc bi sc =>
                           by_cases hc : (inSc.isSome || bi.isSome || sc.isSome) = true
                           · simp only [hc, ↓reduceIte] at hEx
                             cases hEx
-                            rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ <;> cases hEq
+                            rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, hEq⟩ <;> cases hEq
                           · simp [hc] at hEx
                         | binary _ _ _ _ => cases hEx
               | binary bOp rev =>
@@ -1290,7 +1439,7 @@ theorem extractDagNode_pe_not_ne
                           | true =>
                             simp only [hBc, ↓reduceIte] at hEx
                             cases hEx
-                            rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ <;> cases hEq
+                            rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, hEq⟩ <;> cases hEq
               | pool op kh kw sh sw pad excl =>
                 cases hI : nd.inputs.toList with
                 | nil => rw [hI] at hEx; cases hEx
@@ -1315,7 +1464,7 @@ theorem extractDagNode_pe_not_ne
                             outDims.c == inDims.c && outDims.h == gh.out && outDims.w == gw.out) = true
                       · simp only [hCond, ↓reduceIte] at hEx
                         cases hEx
-                        rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ <;> cases hEq
+                        rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, hEq⟩ <;> cases hEq
                       · simp [hCond] at hEx
               | reduce op axes eps =>
                 cases hI : nd.inputs.toList with
@@ -1340,7 +1489,7 @@ theorem extractDagNode_pe_not_ne
                             outDims.w == 1) = true
                       · rw [ite_eq_left hCond] at hEx
                         cases hEx
-                        rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ <;> cases hEq
+                        rcases hBad with ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, hEq⟩ | ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, _, _, _, _, hEq⟩ | ⟨_, _, _, _, _, _, hEq⟩ <;> cases hEq
                       · rw [ite_eq_right hCond] at hEx; cases hEx
   exact ⟨fun inId outId d act hEq => hElim (Or.inl ⟨inId, outId, d, act, hEq⟩),
     fun inId outId inD outD kh kw sy sx pt pl isDw w b? act hx vy ep hEq =>
@@ -1350,7 +1499,11 @@ theorem extractDagNode_pe_not_ne
     fun inIds outId inDs outD hEq =>
       hElim (Or.inr (Or.inr (Or.inr (Or.inl ⟨inIds, outId, inDs, outD, hEq⟩)))),
     fun inId outId inD outD kh kw sy sx pt pl nKind hEq =>
-      hElim (Or.inr (Or.inr (Or.inr (Or.inr ⟨inId, outId, inD, outD, kh, kw, sy, sx, pt, pl, nKind, hEq⟩))))⟩
+      hElim (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨inId, outId, inD, outD, kh, kw, sy, sx, pt, pl, nKind, hEq⟩))))),
+    fun aId bId outId heads m k n m0 totalM scaleBits hEq =>
+      hElim (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨aId, bId, outId, heads, m, k, n, m0, totalM, scaleBits, hEq⟩)))))),
+    fun inIds outId heads totalM n sliceMs hEq =>
+      hElim (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨inIds, outId, heads, totalM, n, sliceMs, hEq⟩))))))⟩
 
 theorem extractDagNodes_allPe_not_ne
     {sEnv sEnvF : List (ValueId × TensorDims)}
@@ -1404,7 +1557,7 @@ theorem closeIdentitySlices_supported
             exact False.elim (hD rfl)
       simp only [hNotId, Bool.false_eq_true, ↓reduceIte]
       exact ih rel (fun x hx => hSup x (List.mem_cons_of_mem _ hx))
-    | unaryNeAct | neConv | binary | peReduce | pePool | nePool | cConcat =>
+    | unaryNeAct | neConv | binary | peReduce | pePool | nePool | cConcat | neMatmul | matmulJoin =>
       exact ih rel (fun x hx => hSup x (List.mem_cons_of_mem _ hx))
 
 theorem matchInputs_mem_right
@@ -1507,7 +1660,7 @@ theorem validateDagNodes_preserves_subP
             cases aOp with
             | neAct act => exact False.elim ((hANotNe _ List.mem_cons_self).1 aIn aOut aD act rfl)
             | _ => cases hB
-          | neConv | binary | peReduce | pePool | nePool | cSlice | cConcat =>
+          | neConv | binary | peReduce | pePool | nePool | cSlice | cConcat | neMatmul | matmulJoin =>
             simp [matchesCoreUnary] at hPred
       | neConv aIn aOut aInD aOutD aKh aKw aSy aSx aPt aPl aIsDw aW aB? aAct aHx aVy aEp =>
         exact False.elim ((hANotNe _ List.mem_cons_self).2.1
@@ -1517,8 +1670,14 @@ theorem validateDagNodes_preserves_subP
       | cConcat aInIds aOut aInDs aOutD =>
         exact False.elim ((hANotNe _ List.mem_cons_self).2.2.2.1 aInIds aOut aInDs aOutD rfl)
       | nePool aIn aOut aInD aOutD aKh aKw aSy aSx aPt aPl aKind =>
-        exact False.elim ((hANotNe _ List.mem_cons_self).2.2.2.2
+        exact False.elim ((hANotNe _ List.mem_cons_self).2.2.2.2.1
           aIn aOut aInD aOutD aKh aKw aSy aSx aPt aPl aKind rfl)
+      | neMatmul aA aB aOut aH aM aK aN aM0 aTot aSc =>
+        exact False.elim ((hANotNe _ List.mem_cons_self).2.2.2.2.2.1
+          aA aB aOut aH aM aK aN aM0 aTot aSc rfl)
+      | matmulJoin aIns aOut aH aTot aN aMs =>
+        exact False.elim ((hANotNe _ List.mem_cons_self).2.2.2.2.2.2
+          aIns aOut aH aTot aN aMs rfl)
       | binary aX aZ aOut aXD aZD aOutD aOp aRev =>
         dsimp only at hFind
         split at hFind
@@ -1545,7 +1704,7 @@ theorem validateDagNodes_preserves_subP
               have hPZ : P cZ := hPzEq.2 ▸ hRelP pz hPzMem
               obtain ⟨hFX, hFZ⟩ := hAliasFn P hReshapeP
               exact hSubP nd hNdMem bop hBop hNdOp origX origZ cOut' outTy hNdIn hNdOut (hFX hPX) (hFZ hPZ)
-            | unaryNeAct | neConv | peReduce | pePool | nePool | cSlice | cConcat =>
+            | unaryNeAct | neConv | peReduce | pePool | nePool | cSlice | cConcat | neMatmul | matmulJoin =>
               simp [matchesCoreBinary] at hPred
       | peReduce aIn aOut aInD aOutD aRc aRh aKind =>
         dsimp only at hFind
@@ -1569,7 +1728,7 @@ theorem validateDagNodes_preserves_subP
             rcases hNdOp with hOpRed | ⟨kind, kh, kw, sh, sw, pad, excl, _, _, hOpPool, _⟩
             · exact hRedP nd hNdMem hOpRed origIn cOut' outTy hNdIn hNdOut (hAliasFn P hReshapeP hPX)
             · exact hPoolP nd hNdMem kind kh kw sh sw pad excl hOpPool origIn cOut' outTy hNdIn hNdOut (hAliasFn P hReshapeP hPX)
-          | unaryNeAct | neConv | binary | pePool | nePool | cSlice | cConcat =>
+          | unaryNeAct | neConv | binary | pePool | nePool | cSlice | cConcat | neMatmul | matmulJoin =>
             simp [matchesCorePeReduce] at hPred
       | pePool aIn aOut aInD aOutD aKh aKw aSy aSx aPt aPl aKind =>
         dsimp only at hFind
@@ -1592,13 +1751,13 @@ theorem validateDagNodes_preserves_subP
             simp only [Bool.and_eq_true, beq_iff_eq] at hPxEq
             have hPX : P cIn := hPxEq.2 ▸ hRelP px hPxMem
             exact hPoolP nd hNdMem kind cKh cKw sh sw pad excl hNdOp origIn cOut' outTy hNdIn hNdOut (hAliasFn P hReshapeP hPX)
-          | unaryNeAct | neConv | binary | peReduce | nePool | cSlice | cConcat =>
+          | unaryNeAct | neConv | binary | peReduce | nePool | cSlice | cConcat | neMatmul | matmulJoin =>
             simp [matchesCorePePool] at hPred
       | _ =>
         dsimp only at hFind
         rw [hFilterEmpty _ (fun cNd hc => by
           cases hCSup cNd hc with
-          | unaryNeAct | neConv | binary | peReduce | pePool | nePool | cSlice | cConcat => rfl)] at hFind
+          | unaryNeAct | neConv | binary | peReduce | pePool | nePool | cSlice | cConcat | neMatmul | matmulJoin => rfl)] at hFind
         cases hFind
     apply ih (fun x hx => hANotNe x (List.mem_cons_of_mem _ hx)) _ _ hRest
     intro p hp
@@ -1749,6 +1908,10 @@ theorem validateCoreToAne_noNeNorm_outputs
                           exact .cSlice inId outId inD outD cStart hStrict
                         | cConcat inIds outId inDs outD =>
                           exact .cConcat inIds outId inDs outD
+                        | neMatmul aId bId outId heads m k n m0 totalM scaleBits =>
+                          exact .neMatmul aId bId outId heads m k n m0 totalM scaleBits
+                        | matmulJoin inIds outId heads totalM n sliceMs =>
+                          exact .matmulJoin inIds outId heads totalM n sliceMs
                       cases hOuts : resolveCoreOutputs
                           (dagInputLogicalShapeEnv (in0 :: restInps) (sh0 :: restShs)) envF aEnvF
                           cNodes nsF g2.outputs.toList with

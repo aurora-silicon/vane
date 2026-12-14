@@ -6,6 +6,7 @@ import Vane.Proofs.Emit
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.CoreToHwx.Extract
 import Vane.Proofs.E2E.Surface
+import Vane.Proofs.BackendDag.Matmul
 
 public section
 
@@ -24,6 +25,282 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs.ProofHelpers
 
+/-- Lift an ONNX `TensorVal UInt16` to its canonical CoreIR shape via `onnxShapeToCoreShape`
+    (wrapping 2D `[M, K]` with `M ≥ 2, K ≥ 1` as `[1, M, K]` while preserving flat data order). -/
+@[expose] def liftOnnxToCoreTensorVal (tv : TensorVal UInt16) : TensorVal UInt16 where
+  shape := onnxShapeToCoreShape tv.shape
+  data := fun idx => tv.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt (shapeProd_onnxShapeToCoreShape tv.shape)⟩
+
+theorem liftOnnxToCoreTensorVal_shape (tv : TensorVal UInt16) :
+    (liftOnnxToCoreTensorVal tv).shape = onnxShapeToCoreShape tv.shape := rfl
+
+private theorem tensorVal_mk_eq_lift {α : Type} {s1 s2 : List Nat}
+    (hs : s1 = s2) (d1 : Fin (shapeProd s1) → α) (d2 : Fin (shapeProd s2) → α)
+    (hd : ∀ (i : Fin (shapeProd s1)), d1 i = d2 ⟨i.val, hs ▸ i.isLt⟩) :
+    (⟨s1, d1⟩ : TensorVal α) = ⟨s2, d2⟩ := by
+  subst hs
+  congr 1
+  funext i
+  exact hd i
+
+theorem liftOnnxToCoreTensorVal_eq_self (tv : TensorVal UInt16)
+    (h : onnxShapeToCoreShape tv.shape = tv.shape) :
+    liftOnnxToCoreTensorVal tv = tv := by
+  cases tv with
+  | mk sh data =>
+    exact tensorVal_mk_eq_lift h _ _ (fun _ => rfl)
+
+theorem liftOnnxToCoreTensorVal_of_logicalToDims {tv : TensorVal UInt16} {d : TensorDims}
+    (h : logicalToDims? tv.shape = some d) :
+    liftOnnxToCoreTensorVal tv = tv :=
+  liftOnnxToCoreTensorVal_eq_self tv (onnxShapeToCoreShape_of_logicalToDims? h)
+
+theorem alignToLogical_onnxShapeToCoreShape {sh outSh : List Nat} {outD d : TensorDims}
+    (hOut : logicalToDims? outSh = some outD)
+    (hAlign : alignToLogical? sh outSh = some d) :
+    alignToLogical? (onnxShapeToCoreShape sh) outSh = some d ∧
+    (onnxShapeToCoreShape sh).length ≤ outSh.length := by
+  cases hSh : sh with
+  | nil => simp [onnxShapeToCoreShape, hSh] at hAlign ⊢; exact hAlign
+  | cons a r1 =>
+    cases r1 with
+    | nil =>
+      rw [hSh] at hAlign
+      have hLen : [a].length ≤ outSh.length := by
+        unfold alignToLogical? at hAlign
+        split at hAlign
+        · cases hAlign
+        · rename_i hCond
+          simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Nat.not_lt] at hCond
+          exact hCond.2
+      simpa [onnxShapeToCoreShape] using And.intro hAlign hLen
+    | cons b r2 =>
+      cases r2 with
+      | cons c r3 =>
+        rw [hSh] at hAlign
+        have hLen : (a :: b :: c :: r3).length ≤ outSh.length := by
+          unfold alignToLogical? at hAlign
+          split at hAlign
+          · cases hAlign
+          · rename_i hCond
+            simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Nat.not_lt] at hCond
+            exact hCond.2
+        simpa [onnxShapeToCoreShape] using And.intro hAlign hLen
+      | nil =>
+        rw [hSh] at hAlign
+        by_cases hLift : (a >= 2 && b >= 1) = true
+        · have hLiftProps : 2 ≤ a ∧ 1 ≤ b := by
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hLift; exact hLift
+          have hCore : onnxShapeToCoreShape [a, b] = [1, a, b] := by
+            simp [onnxShapeToCoreShape, hLift]
+          rw [hCore]
+          unfold logicalToDims? at hOut
+          split at hOut
+          · rename_i cO hO wO
+            have hOutLen : ([1, cO, hO, wO] : List Nat).length = 4 := rfl
+            refine ⟨?_, by simp⟩
+            unfold alignToLogical? at hAlign ⊢
+            simp only [List.all_cons, List.all_nil, Bool.and_true,
+              List.length_cons, List.length_nil] at hAlign ⊢
+            have hPos2 : (a > 0 && b > 0) = true := by
+              simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+            simp only [hPos2, Bool.not_true, Bool.false_or, Nat.not_lt.mpr (by omega : 2 ≤ 4),
+              Nat.not_lt.mpr (by omega : 3 ≤ 4), decide_false, Bool.false_eq_true, ↓reduceIte] at hAlign ⊢
+            simpa [List.replicate] using hAlign
+          · rename_i hO mO kO
+            refine ⟨?_, by simp⟩
+            unfold alignToLogical? at hAlign ⊢
+            simp only [List.all_cons, List.all_nil, Bool.and_true,
+              List.length_cons, List.length_nil] at hAlign ⊢
+            have hPos2 : (a > 0 && b > 0) = true := by
+              simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+            simp only [hPos2, Bool.not_true, Bool.false_or, Nat.not_lt.mpr (by omega : 2 ≤ 3),
+              Nat.not_lt.mpr (by omega : 3 ≤ 3), decide_false, Bool.false_eq_true, ↓reduceIte] at hAlign ⊢
+            simpa [List.replicate] using hAlign
+          · rename_i cO
+            unfold alignToLogical? at hAlign
+            simp only [List.all_cons, List.all_nil, Bool.and_true, List.length_cons, List.length_nil] at hAlign
+            split at hAlign
+            · cases hAlign
+            · simp only [Nat.sub_self, List.replicate_zero, List.nil_append] at hAlign
+              split at hAlign
+              · rename_i hEq; cases hEq
+              · rename_i hEq; cases hEq
+              · rename_i cX _ hEq _
+                injection hEq with h1 _
+                omega
+              · cases hAlign
+          · cases hOut
+        · have hF : (a >= 2 && b >= 1) = false := Bool.eq_false_iff.mpr hLift
+          have hCore : onnxShapeToCoreShape [a, b] = [a, b] := by
+            simp [onnxShapeToCoreShape, hF]
+          rw [hCore]
+          have hLen : [a, b].length ≤ outSh.length := by
+            unfold alignToLogical? at hAlign
+            split at hAlign
+            · cases hAlign
+            · rename_i hCond
+              simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Nat.not_lt] at hCond
+              exact hCond.2
+          exact ⟨hAlign, hLen⟩
+
+theorem evalCoreBinaryVal_liftOnnxToCore
+    (bop : ElemBinaryOp) (hBop : IsSupportedPeBin bop)
+    (lhs rhs : TensorVal UInt16) (outSh : List Nat) (outD lhsD rhsD : TensorDims)
+    (hOutD : logicalToDims? outSh = some outD)
+    (hAlignL : alignToLogical? lhs.shape outSh = some lhsD)
+    (hAlignR : alignToLogical? rhs.shape outSh = some rhsD)
+    (hRank : max lhs.shape.length rhs.shape.length = outSh.length)
+    (hBc : bcastCompatible lhsD rhsD outD = true) :
+    evalCoreBinaryVal bop (liftOnnxToCoreTensorVal lhs) (liftOnnxToCoreTensorVal rhs)
+      { shape := outSh.toArray, dtype := .fp16 } =
+    evalCoreBinaryVal bop lhs rhs { shape := outSh.toArray, dtype := .fp16 } := by
+  have hLPos := alignToLogical_pos hAlignL
+  have hRPos := alignToLogical_pos hAlignR
+  obtain ⟨hOutBcast, hBxL, hBxR⟩ := bcastCompatible_props hLPos hRPos hBc
+  have hProdL := shapeProd_of_alignToLogical hAlignL
+  have hProdR := shapeProd_of_alignToLogical hAlignR
+  obtain ⟨hAlignL', hLenL'⟩ := alignToLogical_onnxShapeToCoreShape hOutD hAlignL
+  obtain ⟨hAlignR', hLenR'⟩ := alignToLogical_onnxShapeToCoreShape hOutD hAlignR
+  have hProdL' := shapeProd_of_alignToLogical hAlignL'
+  have hProdR' := shapeProd_of_alignToLogical hAlignR'
+  have hLenGeL : lhs.shape.length ≤ (onnxShapeToCoreShape lhs.shape).length := by
+    unfold onnxShapeToCoreShape; split
+    · split <;> simp [*]
+    · exact Nat.le_refl _
+  have hLenGeR : rhs.shape.length ≤ (onnxShapeToCoreShape rhs.shape).length := by
+    unfold onnxShapeToCoreShape; split
+    · split <;> simp [*]
+    · exact Nat.le_refl _
+  have hRank' : max (onnxShapeToCoreShape lhs.shape).length (onnxShapeToCoreShape rhs.shape).length = outSh.length := by
+    omega
+  have hRankB : (max lhs.shape.length rhs.shape.length != outSh.length) = false := by simp [hRank]
+  have hRankB' : (max (liftOnnxToCoreTensorVal lhs).shape.length (liftOnnxToCoreTensorVal rhs).shape.length != outSh.length) = false := by
+    simp [liftOnnxToCoreTensorVal_shape, hRank']
+  have hAlignL'' : alignToLogical? (liftOnnxToCoreTensorVal lhs).shape outSh = some lhsD := hAlignL'
+  have hAlignR'' : alignToLogical? (liftOnnxToCoreTensorVal rhs).shape outSh = some rhsD := hAlignR'
+  have hProdL'' : shapeProd (liftOnnxToCoreTensorVal lhs).shape = lhsD.c * (lhsD.h * lhsD.w) := hProdL'
+  have hProdR'' : shapeProd (liftOnnxToCoreTensorVal rhs).shape = rhsD.c * (rhsD.h * rhsD.w) := hProdR'
+  have hFp : (DType.fp16 != DType.fp16) = false := rfl
+  have hTenL : tensorValToTensorAligned lhsD (liftOnnxToCoreTensorVal lhs) hProdL'' =
+      tensorValToTensorAligned lhsD lhs hProdL := by
+    funext ch r col; rfl
+  have hTenR : tensorValToTensorAligned rhsD (liftOnnxToCoreTensorVal rhs) hProdR'' =
+      tensorValToTensorAligned rhsD rhs hProdR := by
+    funext ch r col; rfl
+  have hEvalSide : ∀ (a b : TensorVal UInt16)
+      (hAL : alignToLogical? a.shape outSh = some lhsD)
+      (hAR : alignToLogical? b.shape outSh = some rhsD)
+      (hRB : (max a.shape.length b.shape.length != outSh.length) = false)
+      (hPL : shapeProd a.shape = lhsD.c * (lhsD.h * lhsD.w))
+      (hPR : shapeProd b.shape = rhsD.c * (rhsD.h * rhsD.w))
+      (peBin : PeBinOp),
+      coreBinaryToPeBinOp? bop = some peBin →
+      evalCoreBinaryVal bop a b { shape := outSh.toArray, dtype := .fp16 } =
+        some [tensorToTensorValLogical outSh outD hOutD fun ch r col =>
+          peF16Binary (peBinOpToMachine peBin)
+            ((tensorValToTensorAligned lhsD a hPL).bget hBxL ch r col)
+            ((tensorValToTensorAligned rhsD b hPR).bget hBxR ch r col)] := by
+    intro a b hAL hAR hRB hPL hPR peBin hPe
+    unfold evalCoreBinaryVal
+    simp only [hFp, Bool.false_eq_true, ↓reduceIte, List.toList_toArray, hRB, hAL, hAR]
+    split
+    · rename_i hOutN; rw [hOutD] at hOutN; cases hOutN
+    · rename_i outD' hOut'
+      have hEq := Option.some.inj (hOut'.symm.trans hOutD)
+      subst hEq
+      rw [dite_eq_left ⟨hPL, hPR, hOutBcast⟩, dite_eq_left ⟨hBxL, hBxR⟩, hPe]
+  rcases hBop with rfl | rfl | rfl
+  · rw [hEvalSide _ _ hAlignL'' hAlignR'' hRankB' hProdL'' hProdR'' .sub rfl,
+        hEvalSide _ _ hAlignL hAlignR hRankB hProdL hProdR .sub rfl, hTenL, hTenR]
+  · rw [hEvalSide _ _ hAlignL'' hAlignR'' hRankB' hProdL'' hProdR'' .add rfl,
+        hEvalSide _ _ hAlignL hAlignR hRankB hProdL hProdR .add rfl, hTenL, hTenR]
+  · rw [hEvalSide _ _ hAlignL'' hAlignR'' hRankB' hProdL'' hProdR'' .mul rfl,
+        hEvalSide _ _ hAlignL hAlignR hRankB hProdL hProdR .mul rfl, hTenL, hTenR]
+
+theorem parseOnnxGemmMode_dynamicMatMul_scale_ok {attrs : List OnnxAttribute} {scaleBits : UInt16}
+    (h : parseOnnxGemmMode attrs = .ok (.dynamicMatMul scaleBits)) :
+    Float16.f16IsFinite scaleBits = true ∧ (scaleBits &&& 0x7fff != 0) = true := by
+  unfold parseOnnxGemmMode at h
+  obtain ⟨g, _, h1⟩ := except_bind_ok h
+  obtain ⟨_, h2⟩ := except_ite_throw_ok h1
+  obtain ⟨_, h3⟩ := except_ite_throw_ok h2
+  split at h3
+  · obtain ⟨_, h4⟩ := except_ite_throw_ok h3; cases h4
+  · split at h3
+    · cases hA : onnxAlphaToF16Exact? g.alpha with
+      | none => simp [hA] at h3
+      | some sb =>
+        simp only [hA] at h3
+        have hEq : sb = scaleBits := by
+          injection (Except.ok.inj h3)
+        subst hEq
+        unfold onnxAlphaToF16Exact? at hA
+        dsimp only at hA
+        split at hA
+        · rename_i hCond
+          have hSb := Option.some.inj hA
+          subst hSb
+          simp only [Bool.and_eq_true] at hCond
+          exact ⟨hCond.1.1, hCond.1.2⟩
+        · cases hA
+    · cases h3
+
+theorem evalCoreMatmulVal_exists_2d
+    (scaleBits : UInt16) (a b : TensorVal UInt16) (m k n : Nat)
+    (hASh : a.shape = [1, m, k]) (hBSh : b.shape = [1, k, n])
+    (hM : 2 ≤ m ∧ m ≤ 2048) (hK : 2 ≤ k ∧ k ≤ 32768) (hN : 1 ≤ n ∧ n ≤ 65535)
+    (hFin : Float16.f16IsFinite scaleBits = true)
+    (hNz : (scaleBits &&& 0x7fff != 0) = true) :
+    ∃ y : TensorVal UInt16,
+      evalCoreMatmulVal false false scaleBits a b { shape := #[1, m, n], dtype := .fp16 } = some [y] ∧
+      y.shape = [1, m, n] ∧
+      ∀ idx, isF16NaN (y.data idx) = false := by
+  have hAD : logicalToDims? a.shape = some { c := 1 * m, h := 1, w := k } := by
+    rw [hASh]; unfold logicalToDims?; simp [show 0 < m by omega, show 0 < k by omega]
+  have hBD : logicalToDims? b.shape = some { c := 1 * k, h := 1, w := n } := by
+    rw [hBSh]; unfold logicalToDims?; simp [show 0 < k by omega, show 0 < n by omega]
+  have hOutD : logicalToDims? [1, m, n] = some { c := 1 * m, h := 1, w := n } := by
+    unfold logicalToDims?; simp [show 0 < m by omega, show 0 < n by omega]
+  have hAlignK : Vane.Binary.alignUp (2 * k) 64 ≤ 0x10000 := by
+    unfold Vane.Binary.alignUp
+    simp only [show (64 == 0) = false by rfl, Bool.false_eq_true, ↓reduceIte]
+    split
+    · omega
+    · rename_i hRem
+      simp only [beq_iff_eq] at hRem
+      omega
+  have hZeroF : ((scaleBits &&& 0x7fff) == 0) = false := by
+    simpa [bne] using hNz
+  have hMode : parseCoreMatmulModeLogical? false false scaleBits a.shape b.shape [1, m, n]
+      { c := 1 * m, h := 1, w := k } { c := 1 * k, h := 1, w := n } { c := 1 * m, h := 1, w := n } =
+      some (false, 1, m, k, n) := by
+    rw [hASh, hBSh]
+    unfold parseCoreMatmulModeLogical?
+    have hBeqDims : ∀ d : TensorDims, (d == d) = true := fun ⟨c, h, w⟩ => by
+      simp only [BEq.beq, instBEqTensorDims.beq, Bool.and_self, decide_true]
+    simp only [hFin, Bool.not_true, hZeroF, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+      beq_self_eq_true, hBeqDims, Bool.not_false, Bool.true_or, Bool.and_true,
+      decide_true, show 1 > 0 by omega, show 1 ≤ 65535 by omega,
+      show m > 0 by omega, show m ≤ 2048 by omega, show k > 0 by omega,
+      show k ≤ 65535 by omega, show n > 0 by omega, show n ≤ 65535 by omega, hAlignK]
+  unfold evalCoreMatmulVal
+  have hFp : (DType.fp16 != DType.fp16) = false := rfl
+  simp only [hFp, Bool.false_eq_true, ↓reduceIte, List.toList_toArray]
+  split
+  · rename_i aD' bD' outD' hA' hB' hOut'
+    have hAEq : aD' = { c := 1 * m, h := 1, w := k } := Option.some.inj (hA'.symm.trans hAD)
+    have hBEq : bD' = { c := 1 * k, h := 1, w := n } := Option.some.inj (hB'.symm.trans hBD)
+    have hOEq : outD' = { c := 1 * m, h := 1, w := n } := Option.some.inj (hOut'.symm.trans hOutD)
+    subst hAEq; subst hBEq; subst hOEq
+    rw [hMode]
+    refine ⟨_, rfl, rfl, fun idx => ?_⟩
+    dsimp only [tensorToTensorValLogical]
+    exact isF16NaN_false_of_neNorm (Vane.Proofs.neNorm_evalNeMatmulCell k scaleBits _ _)
+  · rename_i hContra
+    exact False.elim (hContra { c := 1 * m, h := 1, w := k } { c := 1 * k, h := 1, w := n }
+      { c := 1 * m, h := 1, w := n } hAD hBD hOutD)
+
 @[expose] def LowerEnvRel (nextVid : Nat) (mp : OnnxLowerMap)
     (envOnnx : OnnxValEnv) (envCore : Env CoreQuantScalar) : Prop :=
   (∀ name, (lookupLowerMap mp name).isSome = (onnxValEnvLookup envOnnx name).isSome) ∧
@@ -33,17 +310,18 @@ open Vane.Proofs.ProofHelpers
       onnxValEnvLookup envOnnx name = some tvOnnx ∧
       envCore vid = some (liftFp16Tensor tvCore) ∧
       tvOnnx.shape = sh ∧
-      tvCore.shape = sh ∧
-      (isC = false → (logicalToDims? sh).isSome = true)) ∧
+      tvCore.shape = (if isC then sh else onnxShapeToCoreShape sh) ∧
+      (isC = false → (onnxShapeToDims? sh).isSome = true)) ∧
   (∀ v, nextVid ≤ v → envCore v = none)
 
-/-- Pointwise exact agreement between `envOnnx` and `envCore` at a CoreIR `ValueId`. -/
+/-- Pointwise exact agreement between `envOnnx` and `envCore` at a CoreIR `ValueId`
+    (modulo canonical 2D `[M, K] → [1, M, K]` activation lifting). -/
 @[expose] def OnnxCoreVidEq (mp : OnnxLowerMap) (envOnnx : OnnxValEnv)
     (envCore : Env CoreQuantScalar) (vid : ValueId) : Prop :=
   ∀ name sh isC, lookupLowerMap mp name = some (vid, sh, isC) →
     ∃ tv : TensorVal UInt16,
       onnxValEnvLookup envOnnx name = some tv ∧
-      envCore vid = some (liftFp16Tensor tv)
+      envCore vid = some (liftFp16Tensor (if isC then tv else liftOnnxToCoreTensorVal tv))
 
 /-- Whole-environment exact agreement + non-NaN closure on non-const activations
     (used when `InputsNonNaN` holds). -/
@@ -52,7 +330,7 @@ open Vane.Proofs.ProofHelpers
   ∀ name vid sh isC, lookupLowerMap mp name = some (vid, sh, isC) →
     ∃ tv : TensorVal UInt16,
       onnxValEnvLookup envOnnx name = some tv ∧
-      envCore vid = some (liftFp16Tensor tv) ∧
+      envCore vid = some (liftFp16Tensor (if isC then tv else liftOnnxToCoreTensorVal tv)) ∧
       (isC = false → ∀ idx, isF16NaN (tv.data idx) = false)
 
 theorem evalNodes_append {Op Val : Type} (sem : OpSemantics Op Val)
@@ -1132,18 +1410,38 @@ theorem liftFp16Tensor_inj {a b : TensorVal UInt16}
   rw [unliftFp16Tensor_liftFp16Tensor, unliftFp16Tensor_liftFp16Tensor] at hUn
   exact Option.some.inj hUn
 
-theorem allNonNaNAndEq_val_eq {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
+theorem allNonNaNAndEq_val_eq_lift {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
     {envCore : Env CoreQuantScalar} {nm : String} {vid : ValueId}
     {sh : List Nat} {isC : Bool} {tvO tvC : TensorVal UInt16}
     (hNN : AllNonNaNAndEq mp envOnnx envCore)
     (hLu : lookupLowerMap mp nm = some (vid, sh, isC))
     (hO : onnxValEnvLookup envOnnx nm = some tvO)
     (hC : envCore vid = some (liftFp16Tensor tvC)) :
-    tvO = tvC ∧ (isC = false → ∀ idx, isF16NaN (tvO.data idx) = false) := by
+    tvC = (if isC then tvO else liftOnnxToCoreTensorVal tvO) ∧
+    (isC = false → ∀ idx, isF16NaN (tvO.data idx) = false) := by
   obtain ⟨tvEq, hOEq, hCEq, hNNFn⟩ := hNN nm vid sh isC hLu
   have h1 : tvO = tvEq := Option.some.inj (hO.symm.trans hOEq)
-  have h2 : tvC = tvEq := liftFp16Tensor_inj (Option.some.inj (hC.symm.trans hCEq))
-  exact ⟨h1.trans h2.symm, h1 ▸ hNNFn⟩
+  have h2 : tvC = (if isC then tvEq else liftOnnxToCoreTensorVal tvEq) :=
+    liftFp16Tensor_inj (Option.some.inj (hC.symm.trans hCEq))
+  subst h1
+  exact ⟨h2, hNNFn⟩
+
+theorem allNonNaNAndEq_val_eq {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
+    {envCore : Env CoreQuantScalar} {nm : String} {vid : ValueId}
+    {sh : List Nat} {isC : Bool} {tvO tvC : TensorVal UInt16}
+    (hNN : AllNonNaNAndEq mp envOnnx envCore)
+    (hLu : lookupLowerMap mp nm = some (vid, sh, isC))
+    (hO : onnxValEnvLookup envOnnx nm = some tvO)
+    (hC : envCore vid = some (liftFp16Tensor tvC))
+    (hNoLift : isC = true ∨ onnxShapeToCoreShape tvO.shape = tvO.shape := by first | exact Or.inl rfl | exact Or.inr (by simp [onnxShapeToCoreShape, *])) :
+    tvO = tvC ∧ (isC = false → ∀ idx, isF16NaN (tvO.data idx) = false) := by
+  obtain ⟨hEqL, hNNFn⟩ := allNonNaNAndEq_val_eq_lift hNN hLu hO hC
+  refine ⟨?_, hNNFn⟩
+  rcases hNoLift with rfl | hSh
+  · simpa using hEqL.symm
+  · cases isC
+    · simpa [liftOnnxToCoreTensorVal_eq_self tvO hSh] using hEqL.symm
+    · simpa using hEqL.symm
 
 theorem lowerEnvRel_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore envMid : Env CoreQuantScalar}
@@ -1153,8 +1451,8 @@ theorem lowerEnvRel_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     (hMidPresLo : ∀ v, v < nextVid → envMid v = envCore v)
     (hMidPresHi : ∀ v, nvMid ≤ v → envMid v = envCore v)
     (hYOnnxSh : yOnnx.shape = outShape)
-    (hYCoreSh : yCore.shape = outShape)
-    (hOutDims : isC = false → (logicalToDims? outShape).isSome = true) :
+    (hYCoreSh : yCore.shape = if isC then outShape else onnxShapeToCoreShape outShape)
+    (hOutDims : isC = false → (onnxShapeToDims? outShape).isSome = true) :
     LowerEnvRel (nvMid + 1) ((outName, nvMid, outShape, isC) :: mp)
       ((outName, yOnnx) :: envOnnx) (Env.set envMid nvMid (liftFp16Tensor yCore)) := by
   refine ⟨fun nm => ?_, fun nm vid sh isC' hLu1 => ?_, fun v hv => ?_⟩
@@ -1192,7 +1490,7 @@ theorem allNonNaNAndEq_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     (hNN : AllNonNaNAndEq mp envOnnx envCore)
     (hNvLe : nextVid ≤ nvMid)
     (hMidPresLo : ∀ v, v < nextVid → envMid v = envCore v)
-    (hYEq : yCore = yOnnx)
+    (hYEq : yCore = if isC then yOnnx else liftOnnxToCoreTensorVal yOnnx)
     (hYNN : isC = false → ∀ idx, isF16NaN (yOnnx.data idx) = false) :
     AllNonNaNAndEq ((outName, nvMid, outShape, isC) :: mp)
       ((outName, yOnnx) :: envOnnx) (Env.set envMid nvMid (liftFp16Tensor yCore)) := by
@@ -1247,7 +1545,7 @@ theorem onnxCoreVidEq_out_step_mid {nextVid nvMid : Nat} {mp : OnnxLowerMap}
     {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
     (hNvLe : nextVid ≤ nvMid)
-    (hYEq : yCore = yOnnx) :
+    (hYEq : yCore = if isC then yOnnx else liftOnnxToCoreTensorVal yOnnx) :
     OnnxCoreVidEq ((outName, nvMid, outShape, isC) :: mp)
       ((outName, yOnnx) :: envOnnx) (Env.set envMid nvMid (liftFp16Tensor yCore)) nvMid := by
   intro nm sh isC' hLu1
@@ -1267,33 +1565,32 @@ theorem onnxCoreVidEq_out_step {nextVid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
     {outName : String} {outShape : List Nat} (isC : Bool) {yOnnx yCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
-    (hYEq : yCore = yOnnx) :
+    (hYEq : yCore = if isC then yOnnx else liftOnnxToCoreTensorVal yOnnx) :
     OnnxCoreVidEq ((outName, nextVid, outShape, isC) :: mp)
       ((outName, yOnnx) :: envOnnx) (Env.set envCore nextVid (liftFp16Tensor yCore)) nextVid :=
   onnxCoreVidEq_out_step_mid isC hRel (Nat.le_refl _) hYEq
 
 private theorem onnxCoreVidEq_step_all {nextVid : Nat} {mp : OnnxLowerMap}
     {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
-    {outName : String} {outShape : List Nat} (isC : Bool) {tv : TensorVal UInt16}
+    {outName : String} {outShape : List Nat} (isC : Bool) {tvOnnx tvCore : TensorVal UInt16}
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
-    (hEqPrev : ∀ v, v < nextVid → OnnxCoreVidEq mp envOnnx envCore v) :
+    (hEqPrev : ∀ v, v < nextVid → OnnxCoreVidEq mp envOnnx envCore v)
+    (hYEq : tvCore = if isC then tvOnnx else liftOnnxToCoreTensorVal tvOnnx) :
     ∀ v, v < nextVid + 1 →
       OnnxCoreVidEq ((outName, nextVid, outShape, isC) :: mp)
-        ((outName, tv) :: envOnnx) (Env.set envCore nextVid (liftFp16Tensor tv)) v := by
+        ((outName, tvOnnx) :: envOnnx) (Env.set envCore nextVid (liftFp16Tensor tvCore)) v := by
   intro v hv
   by_cases hLt : v < nextVid
   · exact onnxCoreVidEq_preserve_step_mid isC (Nat.le_refl _) (fun _ _ => rfl) hLt (hEqPrev v hLt)
   · have hEq : v = nextVid := by omega
     subst hEq
-    exact onnxCoreVidEq_out_step isC hRel rfl
+    exact onnxCoreVidEq_out_step isC hRel hYEq
 
 theorem registerOnnxInputs_rel
     (specs : List OnnxInputSpec) (surfs : List (Machine.Surface UInt16))
     (nextVid : Nat) (mp : OnnxLowerMap) (accIn : List (ValueId × String × TensorType))
     (envOnnx : OnnxValEnv) (envCore : Env CoreQuantScalar)
     (hLen : surfs.length = specs.length)
-    (hLog : ∀ (i : Fin specs.length),
-      logicalToDims? (specs[i]'i.isLt).shape = some (specs[i]'i.isLt).dims)
     (hSurfs : ∀ (i : Fin specs.length),
       ∃ t : Tensor UInt16 (specs[i]'i.isLt).dims,
         surfs[i.val]'(hLen.symm ▸ i.isLt) = surfaceOf (specs[i]'i.isLt).dims t)
@@ -1314,8 +1611,10 @@ theorem registerOnnxInputs_rel
         ∃ t : Tensor UInt16 (specs[i]'i.isLt).dims,
           surfs[i.val]'(hLen.symm ▸ i.isLt) = surfaceOf (specs[i]'i.isLt).dims t ∧
           envCore' (nextVid + i.val) =
-            some (liftFp16Tensor (tensorToTensorValLogical (specs[i]'i.isLt).shape
-              (specs[i]'i.isLt).dims (hLog i) t))) := by
+            some (liftFp16Tensor (tensorToTensorValLogical (onnxShapeToCoreShape (specs[i]'i.isLt).shape)
+              (specs[i]'i.isLt).dims
+              ((onnxShapeToDims?_eq_logicalToDims?_core (specs[i]'i.isLt).shape).symm.trans (specs[i]'i.isLt).shapeValid)
+              t))) := by
   induction specs generalizing surfs nextVid mp accIn envOnnx envCore with
   | nil =>
     cases surfs with
@@ -1326,25 +1625,43 @@ theorem registerOnnxInputs_rel
     cases surfs with
     | nil => simp at hLen
     | cons surf srest =>
-      have hLog0 : logicalToDims? spec.shape = some spec.dims := hLog ⟨0, Nat.zero_lt_succ _⟩
-      have hLog' : ∀ (i : Fin rest.length),
-          logicalToDims? (rest[i]'i.isLt).shape = some (rest[i]'i.isLt).dims :=
-        fun i => hLog ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
+      have hCore0 : logicalToDims? (onnxShapeToCoreShape spec.shape) = some spec.dims :=
+        (onnxShapeToDims?_eq_logicalToDims?_core spec.shape).symm.trans spec.shapeValid
       obtain ⟨t0, hSurf0⟩ := hSurfs ⟨0, Nat.zero_lt_succ _⟩
       dsimp only [List.getElem_cons_zero] at hSurf0
       have hPresent : surfaceAllActivePresent spec.dims surf = true := by
         rw [hSurf0]; exact surfaceAllActivePresent_surfaceOf spec.dims t0
       have hRead : surfaceReadTensor spec.dims surf = t0 := by
         rw [hSurf0]; exact surfaceReadTensor_surfaceOf spec.dims t0
-      let tv0 : TensorVal UInt16 := tensorToTensorValLogical spec.shape spec.dims hLog0 t0
-      let envOnnx1 : OnnxValEnv := (spec.name, tv0) :: envOnnx
-      let envCore1 : Env CoreQuantScalar := Env.set envCore nextVid (liftFp16Tensor tv0)
+      let tvCore0 : TensorVal UInt16 := tensorToTensorValLogical (onnxShapeToCoreShape spec.shape) spec.dims hCore0 t0
+      let tvOnnx0 : TensorVal UInt16 :=
+        if hlog : logicalToDims? spec.shape = some spec.dims then
+          tensorToTensorValLogical spec.shape spec.dims hlog t0
+        else
+          { shape := spec.shape
+            data := fun idx =>
+              tvCore0.data ⟨idx.val,
+                Nat.lt_of_lt_of_eq idx.isLt (shapeProd_onnxShapeToCoreShape spec.shape).symm⟩ }
+      have hTvOnnx0Sh : tvOnnx0.shape = spec.shape := by
+        dsimp only [tvOnnx0]; split <;> rfl
+      have hLift0 : tvCore0 = liftOnnxToCoreTensorVal tvOnnx0 := by
+        dsimp only [tvOnnx0]
+        split
+        · rename_i hlog
+          rw [liftOnnxToCoreTensorVal_of_logicalToDims (by simpa [tensorToTensorValLogical] using hlog)]
+          have hSame : onnxShapeToCoreShape spec.shape = spec.shape :=
+            onnxShapeToCoreShape_of_logicalToDims? hlog
+          exact tensorVal_mk_eq_lift hSame _ _ (fun _ => rfl)
+        · dsimp only [liftOnnxToCoreTensorVal, tvCore0]
+          rfl
+      let envOnnx1 : OnnxValEnv := (spec.name, tvOnnx0) :: envOnnx
+      let envCore1 : Env CoreQuantScalar := Env.set envCore nextVid (liftFp16Tensor tvCore0)
       let mp1 : OnnxLowerMap := (spec.name, nextVid, spec.shape, false) :: mp
       have hRel1 : LowerEnvRel (nextVid + 1) mp1 envOnnx1 envCore1 :=
         lowerEnvRel_step_mid false hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl)
-          rfl rfl (fun _ => by rw [hLog0]; rfl)
+          hTvOnnx0Sh rfl (fun _ => by rw [spec.shapeValid]; rfl)
       have hEq1 : ∀ v, v < nextVid + 1 → OnnxCoreVidEq mp1 envOnnx1 envCore1 v :=
-        onnxCoreVidEq_step_all false hRel hEqPrev
+        onnxCoreVidEq_step_all false hRel hEqPrev hLift0
       have hLen' : srest.length = rest.length := by simpa using hLen
       have hSurfs' : ∀ (i : Fin rest.length),
           ∃ t : Tensor UInt16 (rest[i]'i.isLt).dims,
@@ -1352,23 +1669,46 @@ theorem registerOnnxInputs_rel
         fun i => hSurfs ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
       obtain ⟨envOnnx', envCore', hBuildRest, hRel', hEqRest, hNNRest, hPres', hAtRest⟩ :=
         ih srest (nextVid + 1) mp1
-          ((nextVid, spec.name, { shape := spec.shape.toArray, dtype := .fp16 }) :: accIn)
-          envOnnx1 envCore1 hLen' hLog' hSurfs' hRel1 hEq1
+          ((nextVid, spec.name, { shape := (onnxShapeToCoreShape spec.shape).toArray, dtype := .fp16 }) :: accIn)
+          envOnnx1 envCore1 hLen' hSurfs' hRel1 hEq1
       refine ⟨envOnnx', envCore', ?_, hRel', hEqRest, fun hNN => ?_, fun v hv => ?_, fun i => ?_⟩
       · unfold buildOnnxInputEnv
-        simp only [hPresent, ↓reduceIte, hRead]
-        first
-        | exact hBuildRest
-        | (simp [hLog0]; exact hBuildRest)
-        | (split <;> first
-          | (rename_i hN; exfalso; rw [hLog0] at hN; cases hN; done)
-          | (rename_i d2 hD2
-             have hEqD : d2 = spec.dims := Option.some.inj (hD2.symm.trans hLog0)
-             subst hEqD
-             first | exact hBuildRest | (simp; exact hBuildRest)))
+        simp only [hPresent, ↓reduceIte]
+        have hTvEq : (if hlog : logicalToDims? spec.shape = some spec.dims then
+            tensorToTensorValLogical spec.shape spec.dims hlog (surfaceReadTensor spec.dims surf)
+          else
+            { shape := spec.shape
+              data := fun idx =>
+                (tensorToTensorValLogical (onnxShapeToCoreShape spec.shape) spec.dims
+                  ((onnxShapeToDims?_eq_logicalToDims?_core spec.shape).symm.trans spec.shapeValid)
+                  (surfaceReadTensor spec.dims surf)).data
+                  ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt (shapeProd_onnxShapeToCoreShape spec.shape).symm⟩ }) =
+          tvOnnx0 := by
+          rw [hRead]
+        rw [hTvEq]
+        exact hBuildRest
       · exact hNNRest
-          ⟨allNonNaNAndEq_step_mid false hRel hNN.1 (Nat.le_refl _) (fun _ _ => rfl) rfl
-             (fun _ _ => hNN.2 ⟨0, Nat.zero_lt_succ _⟩ t0 hSurf0 _ _ _),
+          ⟨allNonNaNAndEq_step_mid false hRel hNN.1 (Nat.le_refl _) (fun _ _ => rfl) hLift0
+             (fun _ idx => by
+               by_cases hlog : logicalToDims? spec.shape = some spec.dims
+               · have hData : tvOnnx0 = tensorToTensorValLogical spec.shape spec.dims hlog t0 := by
+                   simp [tvOnnx0, hlog]
+                 rcases idx with ⟨k, hk⟩
+                 have hEqVal : tvOnnx0.data ⟨k, hk⟩ =
+                     (tensorToTensorValLogical spec.shape spec.dims hlog t0).data ⟨k, hData ▸ hk⟩ := by
+                   generalize hTv : tvOnnx0 = tv at hData hk ⊢; subst hData; rfl
+                 rw [hEqVal]
+                 exact hNN.2 ⟨0, Nat.zero_lt_succ _⟩ t0 hSurf0 _ _ _
+               · have hData : tvOnnx0 = { shape := spec.shape, data := fun i => tvCore0.data ⟨i.val,
+                     Nat.lt_of_lt_of_eq i.isLt (shapeProd_onnxShapeToCoreShape spec.shape).symm⟩ } := by
+                   simp [tvOnnx0, hlog]
+                 rcases idx with ⟨k, hk⟩
+                 have hk' : k < shapeProd spec.shape := hTvOnnx0Sh ▸ hk
+                 have hEqVal : tvOnnx0.data ⟨k, hk⟩ =
+                     tvCore0.data ⟨k, Nat.lt_of_lt_of_eq hk' (shapeProd_onnxShapeToCoreShape spec.shape).symm⟩ := by
+                   generalize hTv : tvOnnx0 = tv at hData hk ⊢; subst hData; rfl
+                 rw [hEqVal]
+                 exact hNN.2 ⟨0, Nat.zero_lt_succ _⟩ t0 hSurf0 _ _ _),
            fun i t hSt => hNN.2 ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩ t hSt⟩
       · rw [hPres' v (Nat.lt_succ_of_lt hv)]
         simp only [envCore1, Env.set]
@@ -1433,7 +1773,7 @@ theorem registerOnnxInitializers_sim
       lowerEnvRel_step_mid true hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl)
         rfl rfl (fun hF => by cases hF)
     have hEq1 : ∀ v, v < nextVid + 1 → OnnxCoreVidEq mp1 envOnnx1 envCore1 v :=
-      onnxCoreVidEq_step_all true hRel hEqPrev
+      onnxCoreVidEq_step_all true hRel hEqPrev rfl
     obtain ⟨hNxtRest, restNodes, envCore', hRevEq, hNoSubRest, hEvalRest, hRel', hEq', hNNRest⟩ :=
       ih (nextVid + 1) mp1 (coreNd :: acc) envOnnx1 envCore1 hRel1 hEq1
     refine ⟨by unfold registerOnnxInitializers; rw [hNxtRest]; simp; omega,
@@ -1566,7 +1906,7 @@ theorem onnxCoreVidEq_input_eq_mid {nextVid nvMid : Nat} {mp mp' : OnnxLowerMap}
       lookupLowerMap mp' nm = some (vid, sh, isC) ∧
       onnxValEnvLookup envOnnx' nm = onnxValEnvLookup ((outName, yOnnx) :: envOnnx) nm)
     (hX : OnnxCoreVidEq mp' envOnnx' envCore' inVid) :
-    tvO = tvC := by
+    tvC = (if inIsC then tvO else liftOnnxToCoreTensorVal tvO) := by
   have hF := outNe_of_notDup hNotDup hLu
   have hM1 : lookupLowerMap ((outName, nvMid, outShape, false) :: mp) inName =
       some (inVid, inShape, inIsC) := by
@@ -1582,8 +1922,9 @@ theorem onnxCoreVidEq_input_eq_mid {nextVid nvMid : Nat} {mp mp' : OnnxLowerMap}
   have hO1 : onnxValEnvLookup ((outName, yOnnx) :: envOnnx) inName = some tvO := by
     unfold onnxValEnvLookup; simp [hF, hOnnxIn]
   have hOEq : tvO = tv' := Option.some.inj (hO1.symm.trans (hO'.symm.trans hO''))
-  have hCEq : tvC = tv' := liftFp16Tensor_inj (Option.some.inj (hCoreIn.symm.trans (hCPres.symm.trans hC'')))
-  exact hOEq.trans hCEq.symm
+  have hCEq : tvC = (if inIsC then tv' else liftOnnxToCoreTensorVal tv') :=
+    liftFp16Tensor_inj (Option.some.inj (hCoreIn.symm.trans (hCPres.symm.trans hC'')))
+  exact hOEq ▸ hCEq
 
 theorem onnxCoreVidEq_input_eq {nextVid : Nat} {mp mp' : OnnxLowerMap}
     {envOnnx envOnnx' : OnnxValEnv} {envCore envCore' : Env CoreQuantScalar}
@@ -1601,7 +1942,7 @@ theorem onnxCoreVidEq_input_eq {nextVid : Nat} {mp mp' : OnnxLowerMap}
       lookupLowerMap mp' nm = some (vid, sh, isC) ∧
       onnxValEnvLookup envOnnx' nm = onnxValEnvLookup ((outName, yOnnx) :: envOnnx) nm)
     (hX : OnnxCoreVidEq mp' envOnnx' envCore' inVid) :
-    tvO = tvC :=
+    tvC = (if inIsC then tvO else liftOnnxToCoreTensorVal tvO) :=
   onnxCoreVidEq_input_eq_mid hNotDup hLu hInLt (Nat.le_refl _) (fun _ _ => rfl)
     hOnnxIn hCoreIn hCorePres hMapPres hX
 
@@ -1825,7 +2166,7 @@ theorem lowerOnnxNodes_sim_compose
     (hEvalCoreStep : evalNodes coreFp16QuantSem envCore emitted =
       some (Env.set envMid nvMid (liftFp16Tensor yCore)))
     (hStepNN : AllNonNaNAndEq mp envOnnx envCore →
-      yCore = yOnnx ∧ ∀ idx, isF16NaN (yOnnx.data idx) = false)
+      yCore = liftOnnxToCoreTensorVal yOnnx ∧ ∀ idx, isF16NaN (yOnnx.data idx) = false)
     (hTailSim : LowerNodesSimResult rest (nvMid + 1) nextVid'
       ((outName, nvMid, outShape, false) :: mp) mp'
       (emitted.reverse ++ acc) coreNodes
@@ -2032,9 +2373,9 @@ theorem lookupActivations_sim {opName : String} {nextVid : Nat} {mp : OnnxLowerM
       lookupOnnxInputs opName envOnnx names = .ok tsO ∧
       lookupAll envCore (inInfos.map Prod.fst) = some (tsC.map liftFp16Tensor) ∧
       tsO.map (·.shape) = inInfos.map Prod.snd ∧
-      tsC.map (·.shape) = inInfos.map Prod.snd ∧
+      tsC.map (·.shape) = (inInfos.map Prod.snd).map onnxShapeToCoreShape ∧
       (AllNonNaNAndEq mp envOnnx envCore →
-        tsO = tsC ∧ ∀ t ∈ tsO, ∀ idx, isF16NaN (t.data idx) = false) := by
+        tsC = tsO.map liftOnnxToCoreTensorVal ∧ ∀ t ∈ tsO, ∀ idx, isF16NaN (t.data idx) = false) := by
   induction names generalizing inInfos with
   | nil =>
     unfold lookupActivations at hLu
@@ -2053,11 +2394,11 @@ theorem lookupActivations_sim {opName : String} {nextVid : Nat} {mp : OnnxLowerM
       simp only [hOnnx, bind, Except.bind, hOnnxT, pure, Except.pure]
     · simp only [List.map_cons, lookupAll, hCore, hCoreT]
     · simp only [List.map_cons, hShO, hShOT]
-    · simp only [List.map_cons, hShC, hShCT]
+    · simp only [List.map_cons, hShC, Bool.false_eq_true, ↓reduceIte, hShCT]
     · intro hNN
-      obtain ⟨hEq0, hNN0⟩ := allNonNaNAndEq_val_eq hNN hMap hOnnx hCore
+      obtain ⟨hEq0, hNN0⟩ := allNonNaNAndEq_val_eq_lift hNN hMap hOnnx hCore
       obtain ⟨hEqT, hNNRest⟩ := hNNT hNN
-      refine ⟨by rw [hEq0, hEqT], ?_⟩
+      refine ⟨by simp [hEq0, hEqT], ?_⟩
       intro t ht
       rcases List.mem_cons.mp ht with rfl | hMem
       · exact hNN0 rfl

@@ -56,7 +56,7 @@ def registerOnnxInputs :
     (Nat × OnnxLowerMap × List (ValueId × String × TensorType))
   | [], nextVid, mp, acc => (nextVid, mp, acc.reverse)
   | spec :: rest, nextVid, mp, acc =>
-    let ty : TensorType := { shape := spec.shape.toArray, dtype := .fp16 }
+    let ty : TensorType := { shape := (onnxShapeToCoreShape spec.shape).toArray, dtype := .fp16 }
     registerOnnxInputs rest (nextVid + 1) ((spec.name, nextVid, spec.shape, false) :: mp)
       ((nextVid, spec.name, ty) :: acc)
 
@@ -276,7 +276,7 @@ def lowerRelu (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
   checkOutFresh "Relu" mp outName
   let (inVid, inShape) ← lookupActivation "Relu" mp nd.inputs[0]!
   let outVid := nextVid
-  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
+  let outTy : TensorType := { shape := (onnxShapeToCoreShape inShape).toArray, dtype := .fp16 }
   let coreNode : IRNode CoreOp := {
     name := if nd.name.isEmpty then outName else nd.name
     op := .lut .relu
@@ -307,7 +307,7 @@ def lowerClip (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (n
   let hiWord := (f16BytesToWords maxSpec.fp16Bytes).getD 0 0x0000
   let (actSpec, _, _) ← resolveOnnxClip loWord hiWord
   let outVid := nextVid
-  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
+  let outTy : TensorType := { shape := (onnxShapeToCoreShape inShape).toArray, dtype := .fp16 }
   let coreNode : IRNode CoreOp := {
     name := if nd.name.isEmpty then outName else nd.name
     op := .lut actSpec
@@ -486,43 +486,76 @@ def lowerFlatten (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
   }
   pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
 
-/-- Lower an ONNX `Gemm` node into a 4D constant weight node plus a 1x1 CoreIR `.conv` node. -/
+/-- Lower an ONNX `Gemm` node:
+    - Static matvec (`transB=1, alpha=1, beta=1`, `A=[1,Cin]` activation, `B=[Cout,Cin]` initializer,
+      optional `C=[Cout]` initializer) into a 4D constant weight node plus a 1x1 CoreIR `.conv` node.
+    - Dynamic 2D matmul (`transA=0, transB=0, beta=1`, finite non-zero FP16-exact `alpha`, `C` omitted,
+      both `A=[M,K]` and `B=[K,N]` activations with `2 ≤ M ≤ 2048, 2 ≤ K ≤ 32768, 1 ≤ N ≤ 65535`)
+      into a CoreIR `.matmul false false scaleBits` node on CoreIR `[1, M, K] × [1, K, N] → [1, M, N]`. -/
 def lowerGemm (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
   if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
     throw s!"lowerOnnxToCore: Gemm expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
-  parseOnnxGemmAttrs nd.attributes.toList
-  let outName := nd.outputs[0]!
-  checkOutFresh "Gemm" mp outName
-  let (aVid, aShape) ← lookupActivation "Gemm" mp nd.inputs[0]!
-  let bName := nd.inputs[1]!
-  let some bSpec := lookupOnnxInitSpec inits bName
-    | throw s!"lowerOnnxToCore: Gemm weight B '{bName}' must be a static FP16 initializer"
-  let cInfo? ← lookupOptionalConstInit "Gemm" mp (optionalInputName nd)
-  let cin ← expectShape1C "Gemm" aShape
-  let (cout, cinB) ← expectShape2D "Gemm" bSpec.shape
-  if cinB != cin then
-    throw s!"lowerOnnxToCore: Gemm inner dim mismatch A=[1, {cin}] vs B=[{cout}, {cinB}]"
-  if cin == 0 || cin > 65535 || cout == 0 || cout > 65535 then
-    throw s!"lowerOnnxToCore: Gemm dims out of range cin={cin} cout={cout}"
-  checkGemmBiasShape cInfo? cout
-  let wVid4D := nextVid
-  let outVid := nextVid + 1
-  let w4DNode : IRNode CoreOp := {
-    name := if nd.name.isEmpty then s!"{outName}_w4d" else s!"{nd.name}_w4d"
-    op := .const (.fp16 bSpec.fp16Bytes)
-    inputs := #[]
-    outputs := #[(wVid4D, { shape := #[cout, cin, 1, 1], dtype := .fp16 })]
-  }
-  let convNode : IRNode CoreOp := {
-    name := if nd.name.isEmpty then outName else nd.name
-    op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 cInfo?.isSome .none
-    inputs := match cInfo? with
-      | none => #[aVid, wVid4D]
-      | some (cVid, _) => #[aVid, wVid4D, cVid]
-    outputs := #[(outVid, { shape := #[1, cout], dtype := .fp16 })]
-  }
-  pure (nextVid + 2, (outName, outVid, [1, cout], false) :: mp, [w4DNode, convNode])
+  match parseOnnxGemmAttrs nd.attributes.toList with
+  | .ok () =>
+    let outName := nd.outputs[0]!
+    checkOutFresh "Gemm" mp outName
+    let (aVid, aShape) ← lookupActivation "Gemm" mp nd.inputs[0]!
+    let bName := nd.inputs[1]!
+    let some bSpec := lookupOnnxInitSpec inits bName
+      | throw s!"lowerOnnxToCore: Gemm weight B '{bName}' must be a static FP16 initializer"
+    let cInfo? ← lookupOptionalConstInit "Gemm" mp (optionalInputName nd)
+    let cin ← expectShape1C "Gemm" aShape
+    let (cout, cinB) ← expectShape2D "Gemm" bSpec.shape
+    if cinB != cin then
+      throw s!"lowerOnnxToCore: Gemm inner dim mismatch A=[1, {cin}] vs B=[{cout}, {cinB}]"
+    if cin == 0 || cin > 65535 || cout == 0 || cout > 65535 then
+      throw s!"lowerOnnxToCore: Gemm dims out of range cin={cin} cout={cout}"
+    checkGemmBiasShape cInfo? cout
+    let wVid4D := nextVid
+    let outVid := nextVid + 1
+    let w4DNode : IRNode CoreOp := {
+      name := if nd.name.isEmpty then s!"{outName}_w4d" else s!"{nd.name}_w4d"
+      op := .const (.fp16 bSpec.fp16Bytes)
+      inputs := #[]
+      outputs := #[(wVid4D, { shape := #[cout, cin, 1, 1], dtype := .fp16 })]
+    }
+    let convNode : IRNode CoreOp := {
+      name := if nd.name.isEmpty then outName else nd.name
+      op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 cInfo?.isSome .none
+      inputs := match cInfo? with
+        | none => #[aVid, wVid4D]
+        | some (cVid, _) => #[aVid, wVid4D, cVid]
+      outputs := #[(outVid, { shape := #[1, cout], dtype := .fp16 })]
+    }
+    pure (nextVid + 2, (outName, outVid, [1, cout], false) :: mp, [w4DNode, convNode])
+  | .error _ =>
+    match parseOnnxGemmMode nd.attributes.toList with
+    | .ok (.dynamicMatMul scaleBits) =>
+      if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then
+        throw "lowerOnnxToCore: dynamic 2D Gemm does not support bias input C"
+      let outName := nd.outputs[0]!
+      checkOutFresh "Gemm" mp outName
+      let (aVid, aShape) ← lookupActivation "Gemm" mp nd.inputs[0]!
+      let (bVid, bShape) ← lookupActivation "Gemm" mp nd.inputs[1]!
+      match aShape, bShape with
+      | [m, k], [kB, n] =>
+        if !(k == kB && 2 ≤ m && m ≤ 2048 && 2 ≤ k && k ≤ 32768 && 1 ≤ n && n ≤ 65535) then
+          throw s!"lowerOnnxToCore: dynamic 2D Gemm unsupported dims A=[{m}, {k}] B=[{kB}, {n}] (expected k=kB, 2<=M<=2048, 2<=K<=32768, 1<=N<=65535)"
+        let outVid := nextVid
+        let coreNode : IRNode CoreOp := {
+          name := if nd.name.isEmpty then outName else nd.name
+          op := .matmul false false scaleBits
+          inputs := #[aVid, bVid]
+          outputs := #[(outVid, { shape := #[1, m, n], dtype := .fp16 })]
+        }
+        pure (nextVid + 1, (outName, outVid, [m, n], false) :: mp, [coreNode])
+      | _, _ =>
+        throw s!"lowerOnnxToCore: dynamic 2D Gemm expects 2D inputs A=[M, K] and B=[K, N], got A={aShape} B={bShape}"
+    | .ok .staticMatVec =>
+      throw "lowerOnnxToCore: Gemm internal attribute mode mismatch"
+    | .error msg =>
+      throw s!"lowerOnnxToCore: {msg}"
 
 /-- Explicit backend-legality guard matching `evalCorePoolVal` and `extractCoreDagNode`
     so `lowerPool` carries the exact per-backend preconditions without unfolding `Vane.Pool`. -/

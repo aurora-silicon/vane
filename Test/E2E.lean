@@ -1652,6 +1652,148 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "expected 4D [1, C, H, W] or 2D [1, C]")
 
+  -- ── Dynamic 2D Gemm -> CoreOp.matmul (0-ULP positive, courtyard compile/validate, negatives) ─
+  let mkDynGemmOnnx (m k n : Nat) (attrs : Array ProtoBuilder := #[])
+      (extraInputs : Array ProtoBuilder := #[])
+      (nodeInputs : Array String := #["a", "b"])
+      (inits : Array ProtoBuilder := #[])
+      (outName : String := "y") : ByteArray :=
+    let ins := #[pbVITyped "a" #[Int.ofNat m, Int.ofNat k] onnxFloat16,
+                 pbVITyped "b" #[Int.ofNat k, Int.ofNat n] onnxFloat16] ++ extraInputs
+    let outs := #[pbVITyped outName #[Int.ofNat m, Int.ofNat n] onnxFloat16]
+    let nd := pbNode "Gemm" "gemm0" nodeInputs #[outName] attrs
+    pbWrapModel 13 (pbGraph "dyn_gemm" ins outs inits #[nd])
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e dyn-gemm: 2D dynamic Gemm (single-slice, multi-slice M>16, Gemm->Relu, N=1) 0-ULP on h16 & h17" (do
+    let valsA : Array UInt16 := #[0x3800, 0xb800, 0x3400, 0xb400, 0x3c00, 0xbc00, 0x0000, 0x8000, 0x3000, 0xb000, 0x3a00, 0xba00]
+    let valsB : Array UInt16 := #[0x3400, 0x3800, 0xb400, 0x3c00, 0xb800, 0x0000, 0x3000, 0xbc00, 0x3600, 0xb600, 0x8000]
+
+    -- 1a. [4, 8] @ [8, 16] with alpha = 1.0
+    let a48 := mkSurfaceFromPattern { c := 4, h := 1, w := 8 } valsA
+    let b816 := mkSurfaceFromPattern { c := 8, h := 1, w := 16 } valsB
+    let raw48_1 := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transA" 0, pbAttrInt "transB" 0]
+    checkOnnx0Ulp "dyn_gemm_4x8x16_a1" raw48_1 #[a48, b816] { c := 4, h := 1, w := 16 }
+      (checkSummary := fun s => do
+        if s.neMatmul != 1 || s.total != 1 then
+          throw s!"dyn_gemm_4x8x16_a1: expected 1 neMatmul (total=1), got {repr s}")
+
+    -- 1b. [4, 8] @ [8, 16] with alpha = 0.03125
+    let raw48_s := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 0.03125, pbAttrInt "transA" 0, pbAttrInt "transB" 0]
+    checkOnnx0Ulp "dyn_gemm_4x8x16_a003125" raw48_s #[a48, b816] { c := 4, h := 1, w := 16 }
+      (checkSummary := fun s => do
+        if s.neMatmul != 1 || s.total != 1 then
+          throw s!"dyn_gemm_4x8x16_a003125: expected 1 neMatmul (total=1), got {repr s}")
+
+    -- 2. [20, 8] @ [8, 16] with alpha = 0.5 (multi-slice M > 16: 16 + 4)
+    let a208 := mkSurfaceFromPattern { c := 20, h := 1, w := 8 } valsA
+    let raw208 := mkDynGemmOnnx 20 8 16 #[pbAttrFloat "alpha" 0.5, pbAttrInt "transA" 0, pbAttrInt "transB" 0]
+    checkOnnx0Ulp "dyn_gemm_20x8x16_a05" raw208 #[a208, b816] { c := 20, h := 1, w := 16 }
+      (checkSummary := fun s => do
+        if s.neMatmul != 2 || s.total != 2 then
+          throw s!"dyn_gemm_20x8x16_a05: expected 2 neMatmul (total=2), got {repr s}")
+
+    -- 3. [4, 8] @ [8, 16] -> Relu (Gemm -> Relu)
+    let rawGemmRelu := pbWrapModel 13 (pbGraph "dyn_gemm_relu"
+      #[pbVITyped "a" #[4, 8] onnxFloat16, pbVITyped "b" #[8, 16] onnxFloat16]
+      #[pbVITyped "y" #[4, 16] onnxFloat16]
+      #[]
+      #[pbNode "Gemm" "g0" #["a", "b"] #["h"] #[pbAttrFloat "alpha" 0.03125, pbAttrInt "transA" 0, pbAttrInt "transB" 0],
+        pbNode "Relu" "r0" #["h"] #["y"] #[]])
+    checkOnnx0Ulp "dyn_gemm_4x8x16_relu" rawGemmRelu #[a48, b816] { c := 4, h := 1, w := 16 }
+      (checkSummary := fun s => do
+        if s.neMatmul != 1 || s.neAct != 1 || s.total != 2 then
+          throw s!"dyn_gemm_4x8x16_relu: expected 1 neMatmul + 1 neAct (total=2), got {repr s}")
+
+    -- 4. [3, 4] @ [4, 1] with alpha = 1.0 (N = 1 edge case)
+    let a34 := mkSurfaceFromPattern { c := 3, h := 1, w := 4 } valsA
+    let b41 := mkSurfaceFromPattern { c := 4, h := 1, w := 1 } valsB
+    let raw341 := mkDynGemmOnnx 3 4 1 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transA" 0, pbAttrInt "transB" 0]
+    checkOnnx0Ulp "dyn_gemm_3x4x1_a1" raw341 #[a34, b41] { c := 3, h := 1, w := 1 }
+      (checkSummary := fun s => do
+        if s.neMatmul != 1 || s.total != 1 then
+          throw s!"dyn_gemm_3x4x1_a1: expected 1 neMatmul (total=1), got {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e dyn-gemm: courtyard [12,96]@[96,4096] alpha=0.03125 compiles & validates on h17" (do
+    let rawCourtyard := mkDynGemmOnnx 12 96 4096
+      #[pbAttrFloat "alpha" 0.03125, pbAttrInt "transA" 0, pbAttrInt "transB" 0]
+      (outName := "matmul")
+    let chain ← compileOnnxBytes rawCourtyard { target := .h17 }
+    if chain.stageHwx.size != 1 then
+      throw s!"courtyard: expected 1 stage HWX, got {chain.stageHwx.size}"
+    let some vh := chain.stageHwx[0]?
+      | throw "courtyard: missing stageHwx[0]"
+    let summ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
+    if summ.neMatmul != 1 || summ.total != 1 then
+      throw s!"courtyard: expected 1 neMatmul task (total=1), got {repr summ}"
+    let surfs := vh.info.surfaces
+    if surfs.size != 3 then
+      throw s!"courtyard: expected 3 surfaces, got {surfs.size}"
+    let sizes := surfs.map (fun s => s.sect.size)
+    let dirs := surfs.map (fun s => s.direction)
+    if sizes != #[2304, 786432, 98304] then
+      throw s!"courtyard: expected surface sizes #[2304, 786432, 98304], got {repr sizes}"
+    if dirs != #[.input, .input, .output] then
+      throw s!"courtyard: expected surface dirs #[input, input, output], got {repr dirs}"
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: M=1 fails closed" (do
+    let raw := mkDynGemmOnnx 1 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported dims")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: K=1 fails closed" (do
+    let raw := mkDynGemmOnnx 4 1 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported dims")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: alpha=0.0 fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 0.0, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported alpha")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: alpha=-0.0 fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" (-0.0), pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported alpha")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: non-FP16-exact alpha=0.1 fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 0.1, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported alpha")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: transA=1 fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transA" 1, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported transA")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: transB=1 with dynamic B fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transB" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "must be a static FP16 initializer")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: beta=0.0 fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrFloat "beta" 0.0, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported beta")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: bias C present fails closed" (do
+    let raw := mkDynGemmOnnx 4 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transB" 0]
+      (extraInputs := #[pbVITyped "c" #[4, 16] onnxFloat16])
+      (nodeInputs := #["a", "b", "c"])
+    compileOnnxBytes raw { target := .h17 }
+  ) "does not support bias input C")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: M=2049 fails closed" (do
+    let raw := mkDynGemmOnnx 2049 8 16 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported dims")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e dyn-gemm neg: K=32769 fails closed" (do
+    let raw := mkDynGemmOnnx 4 32769 4 #[pbAttrFloat "alpha" 1.0, pbAttrInt "transB" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported dims")
+
   runTasks parallel tasks
 
 end E2ETests

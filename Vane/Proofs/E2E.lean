@@ -326,32 +326,9 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 _ aneProg hLowerAne
   have hG0InList : g0Def.inputs.toList =
       inSpecs.toList.zipIdx.map fun p =>
-        (0 + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType)) := by
+        (0 + p.2, p.1.name, ({ shape := (onnxShapeToCoreShape p.1.shape).toArray, dtype := .fp16 } : TensorType)) := by
     simp only [g0Def, resIn]
     simpa using registerOnnxInputs_inputs_list inSpecs.toList 0 [] []
-  have hInSpecsLogExists : ∀ (i : Fin inSpecs.toList.length),
-      ∃ d : TensorDims, logicalToDims? (inSpecs.toList[i]'i.isLt).shape = some d := by
-    have hCoreExt := extractMultiCoreDag_eq_some_desc hCore
-    unfold extractMultiCoreDag? at hCoreExt
-    split at hCoreExt
-    · cases hCoreExt
-    · rw [hG2In, hG0InList] at hCoreExt
-      cases hExt : extractDagInputsLogical (inSpecs.toList.zipIdx.map fun p =>
-          (0 + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) with
-      | none => rw [hExt] at hCoreExt; cases hCoreExt
-      | some p => exact extractDagInputsLogical_some_logical inSpecs.toList 0 hExt
-  have hInSpecsLog : ∀ (i : Fin inSpecs.toList.length),
-      logicalToDims? (inSpecs.toList[i]'i.isLt).shape = some (inSpecs.toList[i]'i.isLt).dims := by
-    intro i
-    obtain ⟨d, hD⟩ := hInSpecsLogExists i
-    rcases hSp : inSpecs.toList[i]'i.isLt with ⟨_, sh, dims, hV⟩
-    rw [hSp] at hD
-    dsimp only at hD ⊢
-    have hEq : d = dims := by
-      have hV' := hV
-      simp [hD] at hV'
-      exact hV'
-    exact hEq ▸ hD
   obtain ⟨hDag, _, _, _, _⟩ := lowerCoreToAne_multi_sound g2 _ aneProg hCore hLowerAne
   have hCoreNeedsEq : (multiCoreDagDesc g2 hCore).needsInputNeNorm =
       (multiDagAneDesc aneProg hDag).needsInputNeNorm :=
@@ -408,7 +385,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     intro _ _ _ _ h; cases h
   obtain ⟨envOnnx0, envCore0Q, hBuildEnv, hRel0, hEq0, hNN0, _, hCore0At⟩ :=
     registerOnnxInputs_rel inSpecs.toList inputs.toList 0 [] [] [] (fun _ => none)
-      (by simpa using hInSz) hInSpecsLog hSurfsList hRelInit (fun _ hv => by cases hv)
+      (by simpa using hInSz) hSurfsList hRelInit (fun _ hv => by cases hv)
   let env0 : Env UInt16 := fun v => (envCore0Q v).bind unliftFp16Tensor?
   have hEnv0Lift : liftFp16Env env0 = envCore0Q := by
     funext v
@@ -537,8 +514,10 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       rw [hG0InList]
       exact inputShapesMatch_of_specs inSpecs.toList envCore0Q 0 fun i => by
         obtain ⟨t, _, hCv⟩ := hCore0At i
-        exact ⟨tensorToTensorValLogical (inSpecs.toList[i]'i.isLt).shape
-          (inSpecs.toList[i]'i.isLt).dims (hInSpecsLog i) t, hCv, rfl⟩
+        exact ⟨tensorToTensorValLogical (onnxShapeToCoreShape (inSpecs.toList[i]'i.isLt).shape)
+          (inSpecs.toList[i]'i.isLt).dims
+          ((onnxShapeToDims?_eq_logicalToDims?_core (inSpecs.toList[i]'i.isLt).shape).symm.trans
+            (inSpecs.toList[i]'i.isLt).shapeValid) t, hCv, rfl⟩
     simp only [hInMatch, ↓reduceIte]
     have hEvalAll : evalNodes coreFp16QuantSem envCore0Q g0Def.nodes.toList = some envCoreFinal := by
       simp only [g0Def, hCoreNodesSplit, evalNodes_append, hEvalInitNodes, Option.bind_some, hEvalCoreNodes]
@@ -563,11 +542,11 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     have hCoreExt := extractMultiCoreDag_eq_some_desc hCore
     have hDescIn : (multiCoreDagDesc g2 hCore).inputs.toList =
         inSpecs.toList.zipIdx.map (fun p => ({ id := 0 + p.2, dims := p.1.dims } : DagAneInput)) ∧
-        (multiCoreDagDesc g2 hCore).inputShapes.toList = inSpecs.toList.map (·.shape) := by
+        (multiCoreDagDesc g2 hCore).inputShapes.toList = inSpecs.toList.map (fun s => onnxShapeToCoreShape s.shape) := by
       unfold extractMultiCoreDag? at hCoreExt
       split at hCoreExt
       · cases hCoreExt
-      · rw [hG2In, hG0InList, extractDagInputsLogical_of_specs inSpecs.toList 0 hInSpecsLog] at hCoreExt
+      · rw [hG2In, hG0InList, extractDagInputsLogical_of_specs inSpecs.toList 0] at hCoreExt
         cases hSpecsList : inSpecs.toList with
         | nil => simp [hSpecsList] at hCoreExt
         | cons sp0 spRest =>
@@ -589,7 +568,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     dsimp only
     rw [hDescIn.1, hDescIn.2]
     have hListEq := coreInputSurfacesLogicalList_eq inSpecs.toList inputs.toList env0 0
-      (by simpa using hInSz) hInSpecsLog (fun i => by
+      (by simpa using hInSz) (fun i => by
         obtain ⟨t, hS, hCv⟩ := hCore0At i
         refine ⟨t, hS, ?_⟩
         simp only [env0, hCv, Option.bind_some, unliftFp16Tensor_liftFp16Tensor])
