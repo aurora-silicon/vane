@@ -8,17 +8,22 @@ Cross-checks Vane's compiled + formally verified HWX execution (`vane compile-on
 supported v3 operator and real pinned model:
   - Relu (0 ULP bit-exact on all non-NaN FP16 values incl. -0.0, subnormals, +-Inf)
   - Clip (ReLU6 & general bounds, 0 ULP bit-exact on all non-NaN FP16 values)
-  - Sub / Add (same-shape & NumPy broadcast, <= 1 ULP vs IEEE-754 RNE ORT on finite inputs)
+  - Sub / Add / Mul (same-shape, 4D/2D, & NumPy broadcast incl. SE [1,C,1,1]*[1,C,H,W],
+                     <= 1 ULP vs IEEE-754 RNE ORT on finite inputs)
+  - Sigmoid, HardSigmoid (alpha=0.2 & 1/6), HardSwish (4D, 2D, and fused/unfused Conv+Act)
+  - Concat (2-way & 4-way axis=1, axis=-3, and duplicate Concat(x, x); 0 ULP bit-exact)
   - Conv (dense 1x1, dense 3x3, depthwise 3x3, bias/no-bias, NOTSET/VALID/
           SAME_UPPER/SAME_LOWER, strides (1,1)/(2,2)/(1,2), plus Conv->Relu->Sub & Conv+ReLU6)
   - GlobalAveragePool (small spatial & multi-chunk C > 384), Flatten, Gemm
   - MaxPool (pePool 3x3s2p1 all-negative & -0.0, asymmetric pads [1,0,0,1],
-             SAME_UPPER/SAME_LOWER, nePool 6x6s2p1 all-negative, 7x7 global valid)
+             SAME_UPPER/SAME_LOWER, nePool 6x6s2p1 all-negative, 7x7 global valid,
+             ceil_mode=1 even-dim ceil!=floor & trailing-window clamp)
   - AveragePool (pePool 3x3s2p1 count_include_pad=0 & 1, nePool 6x6s2p1
-                 count_include_pad=1, 7x7 global valid)
+                 count_include_pad=1, 7x7 global valid, ceil_mode=1 count_include_pad=0)
   - Real pinned models: tests/models/relu_fp16.onnx (0 ULP),
     tests/models/dncnn20_fp16.onnx, tests/models/mobilenetv2_compact_fp16.onnx,
-    and tests/models/resnet18_compact_fp16.onnx
+    tests/models/resnet18_compact_fp16.onnx, tests/models/mobilenet_v3_compact_fp16.onnx,
+    and tests/models/inception_compact_fp16.onnx
 """
 
 from __future__ import annotations
@@ -1048,7 +1053,339 @@ def main() -> int:
     record("AveragePool 7x7 global valid [1,8,7,7]->[1,8,1,1]", info)
 
     # ------------------------------------------------------------------
-    # 4. Real Pinned Models: relu, dncnn20, mobilenetv2_compact, resnet18_compact
+    # 3d. Milestone 6: Mul, Sigmoid, HardSigmoid, HardSwish, Concat, Pool ceil_mode=1
+    # ------------------------------------------------------------------
+    # Mul: 4D elemwise, SE broadcast [1,C,1,1]*[1,C,H,W], reverse broadcast, and 2D [1,C]*[1,C]
+    mul_cases = [
+        ("4D elemwise [1,4,4,8]*[1,4,4,8]", [1, 4, 4, 8], [1, 4, 4, 8], [1, 4, 4, 8]),
+        ("SE bcast [1,8,1,1]*[1,8,6,8]", [1, 8, 1, 1], [1, 8, 6, 8], [1, 8, 6, 8]),
+        ("reverse SE bcast [1,8,6,8]*[1,8,1,1]", [1, 8, 6, 8], [1, 8, 1, 1], [1, 8, 6, 8]),
+        ("2D elemwise [1,16]*[1,16]", [1, 16], [1, 16], [1, 16]),
+    ]
+    for desc, a_sh, b_sh, y_sh in mul_cases:
+        a = rng.uniform(-4.0, 4.0, size=a_sh).astype("<f2")
+        b = rng.uniform(-4.0, 4.0, size=b_sh).astype("<f2")
+        m_mul = _pb_model(
+            "mul_rand",
+            [("a", a_sh), ("b", b_sh)],
+            [("y", y_sh)],
+            [_pb_node("Mul", "m0", ["a", "b"], ["y"])],
+        )
+        info = verify_case(
+            f"Mul {desc}",
+            vane_bin,
+            m_mul,
+            None,
+            [("a", a), ("b", b)],
+            y_sh,
+            max_ulp_limit=1,
+            expect_non_nan_flag=False,
+        )
+        record(f"Mul {desc}", info)
+
+    # Sigmoid: 4D, 2D [1,C], and fused Conv + Sigmoid
+    for sig_desc, sig_sh in [
+        ("4D [1,4,4,8]", [1, 4, 4, 8]),
+        ("2D [1,16]", [1, 16]),
+    ]:
+        sx = rng.uniform(-6.0, 6.0, size=sig_sh).astype("<f2")
+        m_sig = _pb_model(
+            "sigmoid_rand",
+            [("x", sig_sh)],
+            [("y", sig_sh)],
+            [_pb_node("Sigmoid", "sig0", ["x"], ["y"])],
+        )
+        info = verify_case(
+            f"Sigmoid {sig_desc}",
+            vane_bin,
+            m_sig,
+            None,
+            [("x", sx)],
+            sig_sh,
+            max_abs_limit=5e-3,
+            rmse_limit=1.5e-3,
+            expect_non_nan_flag=True,
+        )
+        record(f"Sigmoid {sig_desc}", info)
+
+    act_cx = rng.uniform(-1.0, 1.0, size=(1, 4, 6, 6)).astype("<f2")
+    act_cw = rng.uniform(-0.4, 0.4, size=(6, 4, 3, 3)).astype("<f2")
+    act_cb = rng.uniform(-0.2, 0.2, size=(6,)).astype("<f2")
+    act_cattrs = [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_ints("pads", [1, 1, 1, 1])]
+
+    m_conv_sig = _pb_model(
+        "conv_sigmoid_fused",
+        [("x", [1, 4, 6, 6])],
+        [("y", [1, 6, 6, 6])],
+        [
+            _pb_node("Conv", "c0", ["x", "w", "b"], ["h0"], act_cattrs),
+            _pb_node("Sigmoid", "sig0", ["h0"], ["y"]),
+        ],
+        initializers=[("w", act_cw), ("b", act_cb)],
+    )
+    info = verify_case(
+        "Conv + Sigmoid (fused) [1,4,6,6]->[1,6,6,6]",
+        vane_bin,
+        m_conv_sig,
+        None,
+        [("x", act_cx)],
+        [1, 6, 6, 6],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        expect_non_nan_flag=True,
+    )
+    record("Conv + Sigmoid (fused) [1,4,6,6]->[1,6,6,6]", info)
+
+    # HardSigmoid: 4D default (0.2, 0.5), 4D MV3 (1/6, beta omitted), 2D [1,C],
+    #              fused Conv + HardSigmoid(0.2), and unfused Conv + HardSigmoid(1/6)
+    hsig_cases = [
+        ("4D default (alpha=0.2, beta=0.5) [1,4,4,8]", [1, 4, 4, 8], [
+            _pb_attr_float("alpha", 0.2), _pb_attr_float("beta", 0.5),
+        ]),
+        ("4D MV3 (alpha=1/6, beta omitted) [1,4,4,8]", [1, 4, 4, 8], [
+            _pb_attr_float("alpha", 1.0 / 6.0),
+        ]),
+        ("2D MV3 (alpha=1/6, beta omitted) [1,16]", [1, 16], [
+            _pb_attr_float("alpha", 1.0 / 6.0),
+        ]),
+    ]
+    for hs_desc, hs_sh, hs_attrs in hsig_cases:
+        hx = rng.uniform(-5.0, 5.0, size=hs_sh).astype("<f2")
+        m_hs = _pb_model(
+            "hardsigmoid_rand",
+            [("x", hs_sh)],
+            [("y", hs_sh)],
+            [_pb_node("HardSigmoid", "hs0", ["x"], ["y"], hs_attrs)],
+        )
+        info = verify_case(
+            f"HardSigmoid {hs_desc}",
+            vane_bin,
+            m_hs,
+            None,
+            [("x", hx)],
+            hs_sh,
+            max_abs_limit=5e-3,
+            rmse_limit=1.5e-3,
+            expect_non_nan_flag=True,
+        )
+        record(f"HardSigmoid {hs_desc}", info)
+
+    for chs_desc, chs_attrs in [
+        ("Conv + HardSigmoid(0.2) (fused)", [_pb_attr_float("alpha", 0.2), _pb_attr_float("beta", 0.5)]),
+        ("Conv + HardSigmoid(1/6) (unfused)", [_pb_attr_float("alpha", 1.0 / 6.0)]),
+    ]:
+        m_chs = _pb_model(
+            "conv_hardsigmoid",
+            [("x", [1, 4, 6, 6])],
+            [("y", [1, 6, 6, 6])],
+            [
+                _pb_node("Conv", "c0", ["x", "w", "b"], ["h0"], act_cattrs),
+                _pb_node("HardSigmoid", "hs0", ["h0"], ["y"], chs_attrs),
+            ],
+            initializers=[("w", act_cw), ("b", act_cb)],
+        )
+        info = verify_case(
+            f"{chs_desc} [1,4,6,6]->[1,6,6,6]",
+            vane_bin,
+            m_chs,
+            None,
+            [("x", act_cx)],
+            [1, 6, 6, 6],
+            max_abs_limit=1e-2,
+            rmse_limit=3e-3,
+            expect_non_nan_flag=True,
+        )
+        record(f"{chs_desc} [1,4,6,6]->[1,6,6,6]", info)
+
+    # HardSwish: 4D, 2D [1,C], and Conv + HardSwish
+    for hsw_desc, hsw_sh in [
+        ("4D [1,4,6,8]", [1, 4, 6, 8]),
+        ("2D [1,16]", [1, 16]),
+    ]:
+        hsw_x = rng.uniform(-5.0, 5.0, size=hsw_sh).astype("<f2")
+        m_hsw = _pb_model(
+            "hardswish_rand",
+            [("x", hsw_sh)],
+            [("y", hsw_sh)],
+            [_pb_node("HardSwish", "hsw0", ["x"], ["y"])],
+        )
+        info = verify_case(
+            f"HardSwish {hsw_desc}",
+            vane_bin,
+            m_hsw,
+            None,
+            [("x", hsw_x)],
+            hsw_sh,
+            max_abs_limit=1e-2,
+            rmse_limit=3e-3,
+            expect_non_nan_flag=True,
+        )
+        record(f"HardSwish {hsw_desc}", info)
+
+    m_conv_hsw = _pb_model(
+        "conv_hardswish",
+        [("x", [1, 4, 6, 6])],
+        [("y", [1, 6, 6, 6])],
+        [
+            _pb_node("Conv", "c0", ["x", "w", "b"], ["h0"], act_cattrs),
+            _pb_node("HardSwish", "hsw0", ["h0"], ["y"]),
+        ],
+        initializers=[("w", act_cw), ("b", act_cb)],
+    )
+    info = verify_case(
+        "Conv + HardSwish [1,4,6,6]->[1,6,6,6]",
+        vane_bin,
+        m_conv_hsw,
+        None,
+        [("x", act_cx)],
+        [1, 6, 6, 6],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        expect_non_nan_flag=True,
+    )
+    record("Conv + HardSwish [1,4,6,6]->[1,6,6,6]", info)
+
+    # Concat: 2-way axis=1, axis=-3, duplicate Concat(x, x), and 4-way Inception axis=1
+    concat_specs = [
+        ("2-way axis=1 [1,4,6,8]+[1,6,6,8]", [("a", [1, 4, 6, 8]), ("b", [1, 6, 6, 8])], ["a", "b"], 1, [1, 10, 6, 8]),
+        ("axis=-3 [1,4,5,7]+[1,3,5,7]", [("a", [1, 4, 5, 7]), ("b", [1, 3, 5, 7])], ["a", "b"], -3, [1, 7, 5, 7]),
+        ("duplicate Concat(x, x) [1,4,4,6]->[1,8,4,6]", [("x", [1, 4, 4, 6])], ["x", "x"], 1, [1, 8, 4, 6]),
+    ]
+    for cc_desc, cc_inputs, cc_nd_ins, cc_axis, cc_out_sh in concat_specs:
+        cc_feeds = [(nm, rng.uniform(-8.0, 8.0, size=sh).astype("<f2")) for nm, sh in cc_inputs]
+        m_cc = _pb_model(
+            "concat_rand",
+            cc_inputs,
+            [("y", cc_out_sh)],
+            [_pb_node("Concat", "cat0", cc_nd_ins, ["y"], [_pb_attr_int("axis", cc_axis)])],
+        )
+        info = verify_case(
+            f"Concat {cc_desc}",
+            vane_bin,
+            m_cc,
+            None,
+            cc_feeds,
+            cc_out_sh,
+            bit_exact=True,
+        )
+        record(f"Concat {cc_desc}", info)
+
+    # 4-way Inception Concat(axis=1): 1 graph input split into 4 Conv1x1+Relu branches -> Concat(axis=1)
+    inc4_x = rng.uniform(-1.0, 1.0, size=(1, 8, 4, 6)).astype("<f2")
+    inc4_chs = [4, 6, 3, 5]
+    inc4_nodes = []
+    inc4_inits = []
+    inc4_outs = []
+    for bi, oc in enumerate(inc4_chs):
+        bw = rng.uniform(-0.4, 0.4, size=(oc, 8, 1, 1)).astype("<f2")
+        bb = rng.uniform(-0.1, 0.1, size=(oc,)).astype("<f2")
+        inc4_inits += [(f"bw{bi}", bw), (f"bb{bi}", bb)]
+        inc4_nodes += [
+            _pb_node("Conv", f"bc{bi}", ["x", f"bw{bi}", f"bb{bi}"], [f"bh{bi}"], [_pb_attr_ints("kernel_shape", [1, 1])]),
+            _pb_node("Relu", f"br{bi}", [f"bh{bi}"], [f"bo{bi}"]),
+        ]
+        inc4_outs.append(f"bo{bi}")
+    inc4_nodes.append(_pb_node("Concat", "inc_cat", inc4_outs, ["y"], [_pb_attr_int("axis", 1)]))
+    m_inc4 = _pb_model(
+        "concat_4way_inception",
+        [("x", [1, 8, 4, 6])],
+        [("y", [1, sum(inc4_chs), 4, 6])],
+        inc4_nodes,
+        initializers=inc4_inits,
+    )
+    info = verify_case(
+        "Concat 4-way Inception axis=1 [4,6,3,5]->18",
+        vane_bin,
+        m_inc4,
+        None,
+        [("x", inc4_x)],
+        [1, sum(inc4_chs), 4, 6],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        expect_non_nan_flag=True,
+    )
+    record("Concat 4-way Inception axis=1 [4,6,3,5]->18", info)
+
+    # MaxPool & AveragePool ceil_mode=1: even-dim ceil!=floor, trailing-window clamp,
+    # and AveragePool ceil_mode=1 count_include_pad=0
+    mp_ceil_x = rng.uniform(-6.0, 4.0, size=(1, 8, 8, 8)).astype("<f2")
+    m_mp_ceil = _pb_model(
+        "mp33_s2_p0_ceil1",
+        [("x", [1, 8, 8, 8])],
+        [("y", [1, 8, 4, 4])],
+        [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [3, 3]),
+            _pb_attr_ints("strides", [2, 2]),
+            _pb_attr_ints("pads", [0, 0, 0, 0]),
+            _pb_attr_int("ceil_mode", 1),
+        ])],
+    )
+    info = verify_case(
+        "MaxPool 3x3 s2 p0 ceil_mode=1 (ceil!=floor) [1,8,8,8]->[1,8,4,4]",
+        vane_bin,
+        m_mp_ceil,
+        None,
+        [("x", mp_ceil_x)],
+        [1, 8, 4, 4],
+        bit_exact=True,
+        expect_non_nan_flag=False,
+    )
+    record("MaxPool 3x3 s2 p0 ceil_mode=1 (ceil!=floor) [1,8,8,8]->[1,8,4,4]", info)
+
+    # Trailing-window clamp: H=5, k=2, s=2, pads=[1,1,1,1] => oRaw=4, (4-1)*2=6 >= 5+1=6 => clamped to o=3
+    mp_clamp_x = rng.uniform(-6.0, 4.0, size=(1, 8, 5, 5)).astype("<f2")
+    m_mp_clamp = _pb_model(
+        "mp22_s2_p1_ceil1_clamp",
+        [("x", [1, 8, 5, 5])],
+        [("y", [1, 8, 3, 3])],
+        [_pb_node("MaxPool", "mp0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [2, 2]),
+            _pb_attr_ints("strides", [2, 2]),
+            _pb_attr_ints("pads", [1, 1, 1, 1]),
+            _pb_attr_int("ceil_mode", 1),
+        ])],
+    )
+    info = verify_case(
+        "MaxPool 2x2 s2 p1 ceil_mode=1 (trailing-window clamp) [1,8,5,5]->[1,8,3,3]",
+        vane_bin,
+        m_mp_clamp,
+        None,
+        [("x", mp_clamp_x)],
+        [1, 8, 3, 3],
+        bit_exact=True,
+        expect_non_nan_flag=False,
+    )
+    record("MaxPool 2x2 s2 p1 ceil_mode=1 (trailing-window clamp) [1,8,5,5]->[1,8,3,3]", info)
+
+    ap_ceil_x = rng.uniform(-2.0, 2.0, size=(1, 8, 8, 8)).astype("<f2")
+    m_ap_ceil = _pb_model(
+        "ap33_s2_p0_ceil1_cip0",
+        [("x", [1, 8, 8, 8])],
+        [("y", [1, 8, 4, 4])],
+        [_pb_node("AveragePool", "ap0", ["x"], ["y"], [
+            _pb_attr_ints("kernel_shape", [3, 3]),
+            _pb_attr_ints("strides", [2, 2]),
+            _pb_attr_ints("pads", [0, 0, 0, 0]),
+            _pb_attr_int("ceil_mode", 1),
+            _pb_attr_int("count_include_pad", 0),
+        ])],
+    )
+    info = verify_case(
+        "AveragePool 3x3 s2 p0 ceil_mode=1 count_include_pad=0 [1,8,8,8]->[1,8,4,4]",
+        vane_bin,
+        m_ap_ceil,
+        None,
+        [("x", ap_ceil_x)],
+        [1, 8, 4, 4],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        expect_non_nan_flag=False,
+    )
+    record("AveragePool 3x3 s2 p0 ceil_mode=1 count_include_pad=0 [1,8,8,8]->[1,8,4,4]", info)
+
+    # ------------------------------------------------------------------
+    # 4. Real Pinned Models: relu, dncnn20, mobilenetv2_compact, resnet18_compact,
+    #    mobilenet_v3_compact, inception_compact
     # ------------------------------------------------------------------
     relu_model = repo_root / "tests" / "models" / "relu_fp16.onnx"
     relu_x = rng.uniform(-10.0, 10.0, size=(1, 16, 8, 8)).astype("<f2")
@@ -1115,6 +1452,40 @@ def main() -> int:
             expect_non_nan_flag=True,
         )
         record(f"Pinned tests/models/resnet18_compact_fp16.onnx (seed {s_idx})", info)
+
+    mv3_model = repo_root / "tests" / "models" / "mobilenet_v3_compact_fp16.onnx"
+    for s_idx in range(3):
+        vx = rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)).astype("<f2")
+        info = verify_case(
+            f"Pinned tests/models/mobilenet_v3_compact_fp16.onnx (seed {s_idx})",
+            vane_bin,
+            None,
+            mv3_model,
+            [("x", vx)],
+            [1, 10],
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+            check_top1=True,
+            expect_non_nan_flag=True,
+        )
+        record(f"Pinned tests/models/mobilenet_v3_compact_fp16.onnx (seed {s_idx})", info)
+
+    inc_model = repo_root / "tests" / "models" / "inception_compact_fp16.onnx"
+    for s_idx in range(3):
+        ix = rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)).astype("<f2")
+        info = verify_case(
+            f"Pinned tests/models/inception_compact_fp16.onnx (seed {s_idx})",
+            vane_bin,
+            None,
+            inc_model,
+            [("x", ix)],
+            [1, 10],
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+            check_top1=True,
+            expect_non_nan_flag=True,
+        )
+        record(f"Pinned tests/models/inception_compact_fp16.onnx (seed {s_idx})", info)
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
     return 0
