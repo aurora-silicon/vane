@@ -25,6 +25,7 @@
         (fs.fileFilter (f: f.hasExt "go") ./.)
         ./cmd
         ./internal
+        ./tests/models
       ];
 
       leanSrc = fs.toSource {
@@ -37,15 +38,24 @@
         fileset = goFileset;
       };
 
-      # Repo files inspected by vane-audit (--root) and sha256sum -c: Vane/
-      # (including Vane/Spec/ and pinned semantic/ONNX sealing files), Vane.lean,
-      # Main.lean, and spec-pins.sha256.
+      # Repo files inspected by vane-audit (--root) and sha256sum -c:
+      # specs, 6-module TCB, pinned CLI/serializer/parser, governance files,
+      # Go runner sources, pinned real ONNX models, and spec-pins.sha256.
       tcbSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
           ./Vane
           ./Vane.lean
           ./Main.lean
+          ./Test/Audit.lean
+          ./lakefile.toml
+          ./flake.nix
+          ./cmd/vane-runner
+          ./internal/ane
+          ./internal/fp16
+          ./internal/ref
+          ./tests/models
+          ./tests/ort_diff_test.py
           ./spec-pins.sha256
         ];
       };
@@ -174,6 +184,7 @@
         in
         {
           lean-tests = pkgs.runCommand "vane-lean-tests" { } ''
+            cd ${tcbSrc}
             ${vanePkg}/bin/vane-test
             touch $out
           '';
@@ -191,7 +202,7 @@
             touch $out
           '';
 
-          # Fast compiled-.olean boundary and repo-pin gate: 5-module Vane.Verify
+          # Fast compiled-.olean boundary and repo-pin gate: 6-module Vane.Verify
           # TCB, import-all gate, Vane.Proofs isolation, 0-legacy ONNX seal, CLI
           # emit gate, no syntax/macro/elab/bv_decide, EVIDENCE.md, and
           # spec-pins.sha256 (cross-checked with sha256sum -c).
@@ -321,6 +332,15 @@
 
           go-tests = goCheck "vane-go-tests" goSrc ''
             CGO_ENABLED=1 VANE_BIN=${vanePkg}/bin/vane go test -race -v ./...
+          '';
+
+          ort-diff = pkgs.runCommand "vane-ort-diff" {
+            nativeBuildInputs = [
+              (pkgs.python3.withPackages (ps: [ ps.onnxruntime ps.numpy ]))
+            ];
+          } ''
+            python3 ${tcbSrc}/tests/ort_diff_test.py --vane ${vanePkg}/bin/vane --repo-root ${tcbSrc}
+            touch $out
           '';
         });
     };

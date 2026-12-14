@@ -3328,6 +3328,466 @@ theorem verifyChain_e2e_concurrent_sound
 theorem verifyChain_e2e_concurrent_spec : Vane.Spec.S_verifyChain_e2e_concurrent :=
   verifyChain_e2e_concurrent_sound
 
+private def dagNormedAfterStep (normed : List ValueId) (nd : DagAneNode) : List ValueId :=
+  match nd with
+  | .reshape inId outId inD outD false =>
+    if inD == outD then
+      if normed.contains inId then outId :: normed else normed
+    else
+      outId :: normed
+  | .transpose inId outId _ _ perm =>
+    if perm == #[0, 1, 2, 3] then
+      if normed.contains inId then outId :: normed else normed
+    else
+      outId :: normed
+  | _ => nd.outId :: normed
+
+private def dagNormedAfter (normed : List ValueId) (nodes : List DagAneNode) : List ValueId :=
+  nodes.foldl dagNormedAfterStep normed
+
+private theorem dagNormedAfterStep_sub (normed : List ValueId) (nd : DagAneNode) :
+    ∀ v ∈ normed, v ∈ dagNormedAfterStep normed nd := by
+  intro v hv
+  unfold dagNormedAfterStep
+  split
+  · split
+    · split
+      · exact List.mem_cons_of_mem _ hv
+      · exact hv
+    · exact List.mem_cons_of_mem _ hv
+  · split
+    · split
+      · exact List.mem_cons_of_mem _ hv
+      · exact hv
+    · exact List.mem_cons_of_mem _ hv
+  · exact List.mem_cons_of_mem _ hv
+
+private theorem dagNormedAfter_sub (normed : List ValueId) (nodes : List DagAneNode) :
+    ∀ v ∈ normed, v ∈ dagNormedAfter normed nodes := by
+  induction nodes generalizing normed with
+  | nil => intro v hv; exact hv
+  | cons nd rest ih => intro v hv; exact ih _ v (dagNormedAfterStep_sub normed nd v hv)
+
+private theorem dagOutputsUncondNorm_step (m normed stOuts outIds : List ValueId)
+    (stNodes rest : List DagAneNode)
+    (hSub : ∀ v ∈ m, v ∈ normed)
+    (hU : dagOutputsUncondNorm m stOuts stNodes = true) :
+    dagNormFreeAux normed outIds (stNodes ++ rest) =
+      dagNormFreeAux (dagNormedAfter normed stNodes) outIds rest ∧
+    ∀ o ∈ stOuts, o ∈ dagNormedAfter normed stNodes := by
+  induction stNodes generalizing m normed with
+  | nil =>
+    unfold dagOutputsUncondNorm at hU
+    refine ⟨rfl, fun o ho => ?_⟩
+    have hCm := List.all_eq_true.mp hU o ho
+    exact hSub o (by simpa [List.contains_eq_mem] using hCm)
+  | cons nd tl ih =>
+    have hConsSub : ∀ (x : ValueId), ∀ v ∈ x :: m, v ∈ x :: normed := fun x v hv =>
+      (List.mem_cons.mp hv).elim (fun h => h ▸ List.mem_cons_self) (fun h => List.mem_cons_of_mem _ (hSub v h))
+    have hInNorm : ∀ v, m.contains v = true → normed.contains v = true := fun v hv => by
+      simp only [List.contains_eq_mem, decide_eq_true_eq] at hv ⊢
+      exact hSub v hv
+    have hAllNorm : ∀ vs : List ValueId, vs.all (m.contains ·) = true → vs.all (normed.contains ·) = true :=
+      fun vs hvs => List.all_eq_true.mpr fun v hv => hInNorm v (List.all_eq_true.mp hvs v hv)
+    cases nd with
+    | reshape inId outId inD outD applyNorm =>
+      cases applyNorm with
+      | true => exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU
+      | false =>
+        unfold dagOutputsUncondNorm at hU
+        rw [List.cons_append, dagNormFreeAux]
+        simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
+        by_cases hEq : (inD == outD) = true
+        · simp only [hEq, ↓reduceIte] at hU ⊢
+          by_cases hCm : m.contains inId = true
+          · have hCn := hInNorm inId hCm
+            simp only [hCm, hCn, ↓reduceIte] at hU ⊢
+            exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU
+          · have hCmF : m.contains inId = false := Bool.eq_false_iff.mpr hCm
+            simp only [hCmF, Bool.false_eq_true, ↓reduceIte] at hU
+            by_cases hCn : normed.contains inId = true
+            · simp only [hCn, ↓reduceIte]
+              exact ih m (outId :: normed) (fun v hv => List.mem_cons_of_mem _ (hSub v hv)) hU
+            · have hCnF : normed.contains inId = false := Bool.eq_false_iff.mpr hCn
+              simp only [hCnF, Bool.false_eq_true, ↓reduceIte]
+              exact ih m normed hSub hU
+        · have hEqF : (inD == outD) = false := Bool.eq_false_iff.mpr hEq
+          simp only [hEqF, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hU ⊢
+          simp only [hInNorm inId hU.1, Bool.true_and]
+          exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | transpose inId outId inD outD perm =>
+      unfold dagOutputsUncondNorm at hU
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
+      by_cases hEq : (perm == #[0, 1, 2, 3]) = true
+      · simp only [hEq, ↓reduceIte] at hU ⊢
+        by_cases hCm : m.contains inId = true
+        · have hCn := hInNorm inId hCm
+          simp only [hCm, hCn, ↓reduceIte] at hU ⊢
+          exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU
+        · have hCmF : m.contains inId = false := Bool.eq_false_iff.mpr hCm
+          simp only [hCmF, Bool.false_eq_true, ↓reduceIte] at hU
+          by_cases hCn : normed.contains inId = true
+          · simp only [hCn, ↓reduceIte]
+            exact ih m (outId :: normed) (fun v hv => List.mem_cons_of_mem _ (hSub v hv)) hU
+          · have hCnF : normed.contains inId = false := Bool.eq_false_iff.mpr hCn
+            simp only [hCnF, Bool.false_eq_true, ↓reduceIte]
+            exact ih m normed hSub hU
+      · have hEqF : (perm == #[0, 1, 2, 3]) = false := Bool.eq_false_iff.mpr hEq
+        simp only [hEqF, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hU ⊢
+        simp only [hInNorm inId hU.1, Bool.true_and]
+        exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | cSlice inId outId inD outD cStart =>
+      unfold dagOutputsUncondNorm at hU
+      simp only [Bool.and_eq_true] at hU
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hInNorm inId hU.1, Bool.true_and]
+      exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | cConcat inIds outId inD outD =>
+      unfold dagOutputsUncondNorm at hU
+      simp only [Bool.and_eq_true] at hU
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hAllNorm inIds hU.1, Bool.true_and]
+      exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | slice4D inId outId inD outD c0 h0 w0 cS hS =>
+      unfold dagOutputsUncondNorm at hU
+      simp only [Bool.and_eq_true] at hU
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hInNorm inId hU.1, Bool.true_and]
+      exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | hwConcat inIds outId inD outD ax =>
+      unfold dagOutputsUncondNorm at hU
+      simp only [Bool.and_eq_true] at hU
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hAllNorm inIds hU.1, Bool.true_and]
+      exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | matmulJoin inIds outId heads totalM n sliceMs =>
+      unfold dagOutputsUncondNorm at hU
+      simp only [Bool.and_eq_true] at hU
+      exact ih (outId :: m) (outId :: normed) (hConsSub outId) hU.2
+    | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
+    | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _ | matmulTr _ _ _ _ _
+    | neMatmul _ _ _ _ _ _ _ _ _ _ | constAnchor _ _ _ =>
+      exact ih (_ :: m) (_ :: normed) (hConsSub _) hU
+
+private theorem dagNodesValid_normed_step
+    {sEnv sEnvF : List (ValueId × TensorDims)}
+    {normed outIds : List ValueId} {stNodes rest : List DagAneNode}
+    (hV : DagNodesValid sEnv stNodes sEnvF)
+    (hCov : ∀ v d, lookupShape sEnv v = some d → v ∈ normed) :
+    dagNormFreeAux normed outIds (stNodes ++ rest) =
+      dagNormFreeAux (dagNormedAfter normed stNodes) outIds rest ∧
+    ∀ v d, lookupShape sEnvF v = some d → v ∈ dagNormedAfter normed stNodes := by
+  induction stNodes generalizing sEnv normed with
+  | nil =>
+    cases hV
+    exact ⟨rfl, hCov⟩
+  | cons nd tl ih =>
+    rcases hV with ⟨hNdV, hRestV⟩
+    have hCovCons : ∀ v d, lookupShape ((nd.outId, nd.outDims) :: sEnv) v = some d → v ∈ nd.outId :: normed := by
+      intro v d hLu
+      unfold lookupShape at hLu
+      by_cases hEq : (nd.outId == v) = true
+      · exact (beq_iff_eq.mp hEq) ▸ List.mem_cons_self
+      · have hF : (nd.outId == v) = false := Bool.eq_false_iff.mpr hEq
+        rw [hF] at hLu; simp only [Bool.false_eq_true, ↓reduceIte] at hLu
+        exact List.mem_cons_of_mem _ (hCov v d hLu)
+    have hZipAll : ∀ {inIds : List ValueId} {inDs : List TensorDims},
+        inIds.length = inDs.length →
+        (∀ p ∈ inIds.zip inDs, lookupShape sEnv p.1 = some p.2) →
+        inIds.all (normed.contains ·) = true := by
+      intro inIds inDs hLen hAll
+      refine List.all_eq_true.mpr fun v hv => ?_
+      obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hv
+      have hkD : k < inDs.length := hLen ▸ hk
+      have hMemZip : (inIds[k]'hk, inDs[k]'hkD) ∈ inIds.zip inDs := by
+        have hZipLt : k < (inIds.zip inDs).length := by simp only [List.length_zip]; omega
+        have hGet : (inIds.zip inDs)[k]'hZipLt = (inIds[k]'hk, inDs[k]'hkD) := List.getElem_zip
+        exact hGet ▸ List.getElem_mem hZipLt
+      have hVIn := hCov _ _ (hAll _ hMemZip)
+      simpa [List.contains_eq_mem] using hVIn
+    cases nd with
+    | reshape inId outId inD outD applyNorm =>
+      cases applyNorm with
+      | true => exact ih hRestV hCovCons
+      | false =>
+        have hInMem : normed.contains inId = true := by
+          simpa [List.contains_eq_mem] using hCov inId inD hNdV.2.2.2.2.1
+        rw [List.cons_append, dagNormFreeAux]
+        simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
+        by_cases hEq : (inD == outD) = true
+        · simp only [hEq, hInMem, ↓reduceIte]
+          exact ih hRestV hCovCons
+        · have hF : (inD == outD) = false := Bool.eq_false_iff.mpr hEq
+          simp only [hF, hInMem, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+          exact ih hRestV hCovCons
+    | transpose inId outId inD outD perm =>
+      have hInMem : normed.contains inId = true := by
+        simpa [List.contains_eq_mem] using hCov inId inD hNdV.2.2.2.2.1
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [dagNormedAfter, List.foldl_cons, dagNormedAfterStep]
+      by_cases hEq : (perm == #[0, 1, 2, 3]) = true
+      · simp only [hEq, hInMem, ↓reduceIte]
+        exact ih hRestV hCovCons
+      · have hF : (perm == #[0, 1, 2, 3]) = false := Bool.eq_false_iff.mpr hEq
+        simp only [hF, hInMem, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+        exact ih hRestV hCovCons
+    | cSlice inId outId inD outD cStart =>
+      have hInMem : normed.contains inId = true := by
+        simpa [List.contains_eq_mem] using hCov inId inD hNdV.2.2.2.2.1
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hInMem, Bool.true_and]
+      exact ih hRestV hCovCons
+    | cConcat inIds outId inDs outD =>
+      have hAllMem : inIds.all (normed.contains ·) = true :=
+        hZipAll hNdV.2.2.2.2.2.1 (fun p hp => (hNdV.2.2.2.2.2.2.1 p hp).1)
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hAllMem, Bool.true_and]
+      exact ih hRestV hCovCons
+    | slice4D inId outId inD outD c0 h0 w0 cS hS =>
+      have hInMem : normed.contains inId = true := by
+        simpa [List.contains_eq_mem] using hCov inId inD hNdV.2.2.2.2.1
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hInMem, Bool.true_and]
+      exact ih hRestV hCovCons
+    | hwConcat inIds outId inDs outD ax =>
+      have hAllMem : inIds.all (normed.contains ·) = true :=
+        hZipAll hNdV.2.2.2.2.2.2.1 (fun p hp => (hNdV.2.2.2.2.2.2.2.1 p hp).1)
+      rw [List.cons_append, dagNormFreeAux]
+      simp only [hAllMem, Bool.true_and]
+      exact ih hRestV hCovCons
+    | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
+    | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _ | matmulTr _ _ _ _ _
+    | neMatmul _ _ _ _ _ _ _ _ _ _ | matmulJoin _ _ _ _ _ _ | constAnchor _ _ _ =>
+      exact ih hRestV hCovCons
+
+private theorem list_drop_eq_extract_append_drop {α : Type} (a : Array α) {lo hi : Nat}
+    (hLoHi : lo ≤ hi) (hHiLe : hi ≤ a.size) :
+    a.toList.drop lo = (a.extract lo hi).toList ++ a.toList.drop hi := by
+  have hExtLen : (a.extract lo hi).toList.length = hi - lo := by
+    simp only [Array.length_toList, Array.size_extract]; omega
+  apply List.ext_getElem
+  · simp only [List.length_drop, List.length_append, hExtLen, Array.length_toList]; omega
+  · intro idx h1 h2
+    simp only [List.getElem_drop, Array.getElem_toList]
+    by_cases hlt : idx < hi - lo
+    · rw [List.getElem_append_left (by omega)]
+      simp only [Array.getElem_toList, Array.getElem_extract]
+    · rw [List.getElem_append_right (by omega)]
+      simp only [hExtLen, List.getElem_drop, Array.getElem_toList]
+      congr 1; omega
+
+private theorem dagNormedAfter_append (normed : List ValueId) (l1 l2 : List DagAneNode) :
+    dagNormedAfter normed (l1 ++ l2) = dagNormedAfter (dagNormedAfter normed l1) l2 :=
+  List.foldl_append
+
+private theorem lookupShape_dagInputShapeEnv_mem (inps : List DagAneInput)
+    {v : ValueId} {d : TensorDims} (h : lookupShape (dagInputShapeEnv inps) v = some d) :
+    ∃ inp ∈ inps, inp.id = v := by
+  induction inps with
+  | nil => unfold dagInputShapeEnv lookupShape at h; cases h
+  | cons hd tl ih =>
+    unfold dagInputShapeEnv lookupShape at h
+    by_cases hEq : (hd.id == v) = true
+    · exact ⟨hd, List.mem_cons_self, beq_iff_eq.mp hEq⟩
+    · have hF : (hd.id == v) = false := Bool.eq_false_iff.mpr hEq
+      rw [hF] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      obtain ⟨inp, hMem, hId⟩ := ih h
+      exact ⟨inp, List.mem_cons_of_mem _ hMem, hId⟩
+
+/-- Any sealed `VerifiedChain` whose whole-graph `MultiDagAneDesc` requires `neNorm`-normalized raw
+    inputs (`needsInputNeNorm = true`) also has `chainNeedsInputNeNorm vc.part = true`. -/
+theorem verifiedChain_needsInputNeNorm_implies_chainNeedsInputNeNorm
+    (vc : VerifiedChain) (hProg : MultiDagAneProgram vc.prog) :
+    (multiDagAneDesc vc.prog hProg).needsInputNeNorm = true →
+    chainNeedsInputNeNorm vc.part = true := by
+  intro hNeed
+  cases hChain : chainNeedsInputNeNorm vc.part with
+  | true => rfl
+  | false =>
+    exfalso
+    let fullDesc := multiDagAneDesc vc.prog hProg
+    have hFullExt : extractMultiDagAne? vc.prog = some fullDesc := (Option.some_get hProg).symm
+    have hFacts := validatePartitionedChain_elim vc.valid hFullExt
+    obtain ⟨_, fullDNodes, _, fullOuts, _, hFullNds, hFullOuts, _, hFullNdsArr, hFullOutsArr⟩ :=
+      extractMultiDagAne_components hFullExt
+    have hFullNdLen : fullDNodes.length = vc.prog.graph.nodes.toList.length :=
+      (extractDagNodes_getElem hFullNds).1
+    have hFullNodesSz : fullDesc.nodes.size = vc.prog.graph.nodes.size := by
+      rw [hFullNdsArr, List.size_toArray, hFullNdLen, Array.length_toList]
+    have hStageInd : ∀ (i : Nat), (hiLe : i ≤ vc.part.stages.size) →
+        let cutIdx := if hLt : i < vc.part.stages.size then (vc.part.stages[i]'hLt).startIdx else fullDesc.nodes.size
+        let pref := fullDesc.nodes.toList.take cutIdx
+        let normed := dagNormedAfter [] pref
+        dagNormFreeAux [] (fullDesc.outputs.toList.map (·.id)) fullDesc.nodes.toList =
+          dagNormFreeAux normed (fullDesc.outputs.toList.map (·.id)) (fullDesc.nodes.toList.drop cutIdx) ∧
+        ∀ (s : Nat) (hs : s < i) (hsP : s < vc.part.stages.size) (oi : Nat) (hoi : oi < (vc.part.stages[s]'hsP).outputs.size),
+          ((vc.part.stages[s]'hsP).outputs[oi]'hoi).vid ∈ normed := by
+      intro i
+      induction i with
+      | zero =>
+        intro _
+        have h0Lt : 0 < vc.part.stages.size := by have := hFacts.stagesNonEmpty; omega
+        have hCut0 : (if hLt : 0 < vc.part.stages.size then (vc.part.stages[0]'hLt).startIdx else fullDesc.nodes.size) = 0 := by
+          simp only [h0Lt, ↓reduceDIte]; exact hFacts.startZero
+        show dagNormFreeAux [] (fullDesc.outputs.toList.map (·.id)) fullDesc.nodes.toList =
+          dagNormFreeAux (dagNormedAfter [] (fullDesc.nodes.toList.take _)) (fullDesc.outputs.toList.map (·.id)) (fullDesc.nodes.toList.drop _) ∧ _
+        rw [hCut0]
+        exact ⟨by simp [dagNormedAfter], fun _ hs => absurd hs (Nat.not_lt_zero _)⟩
+      | succ k ih =>
+        intro hkSuccLe
+        have hkLt : k < vc.part.stages.size := by omega
+        obtain ⟨hFreeK, hOutK⟩ := ih (Nat.le_of_succ_le hkSuccLe)
+        simp only [hkLt, ↓reduceDIte] at hFreeK hOutK
+        let st := vc.part.stages[k]'hkLt
+        have hStFacts := hFacts.stagesOk k hkLt
+        obtain ⟨stDesc, hStExt, hStNodesEq⟩ := hStFacts.stDesc
+        have hCutNext : (if hLt : k + 1 < vc.part.stages.size then (vc.part.stages[k + 1]'hLt).startIdx else fullDesc.nodes.size) =
+            st.endIdx := by
+          by_cases hNext : k + 1 < vc.part.stages.size
+          · simp only [hNext, ↓reduceDIte]; exact (hStFacts.contiguous hNext).symm
+          · simp only [hNext, ↓reduceDIte]
+            have hkLast : k = vc.part.stages.size - 1 := by omega
+            have hEnd := hFacts.endFull
+            have hStEq : st = vc.part.stages[vc.part.stages.size - 1]'(by omega) := by
+              simp only [st, hkLast]
+            rw [hStEq]
+            exact hFullNodesSz.trans hEnd.symm
+        show dagNormFreeAux [] (fullDesc.outputs.toList.map (·.id)) fullDesc.nodes.toList =
+          dagNormFreeAux (dagNormedAfter [] (fullDesc.nodes.toList.take _)) (fullDesc.outputs.toList.map (·.id)) (fullDesc.nodes.toList.drop _) ∧ _
+        rw [hCutNext]
+        have hTakeSplit : fullDesc.nodes.toList.take st.endIdx =
+            fullDesc.nodes.toList.take st.startIdx ++ stDesc.nodes.toList := by
+          rw [hStNodesEq]
+          exact list_take_add_extract fullDesc.nodes (Nat.le_of_lt hStFacts.startLtEnd)
+            (hFullNodesSz.symm ▸ hStFacts.endLeNodes)
+        have hNormedNext : dagNormedAfter [] (fullDesc.nodes.toList.take st.endIdx) =
+            dagNormedAfter (dagNormedAfter [] (fullDesc.nodes.toList.take st.startIdx)) stDesc.nodes.toList := by
+          rw [hTakeSplit, dagNormedAfter_append]
+        have hDropSplit : fullDesc.nodes.toList.drop st.startIdx =
+            stDesc.nodes.toList ++ fullDesc.nodes.toList.drop st.endIdx := by
+          rw [hStNodesEq]
+          exact list_drop_eq_extract_append_drop fullDesc.nodes (Nat.le_of_lt hStFacts.startLtEnd)
+            (hFullNodesSz.symm ▸ hStFacts.endLeNodes)
+        rw [hDropSplit] at hFreeK
+        obtain ⟨hStOutSz, hStOutDims⟩ := stage_outputs_dims_match hkLt hFullExt hStFacts hStExt
+        have hStepBoth :
+            dagNormFreeAux (dagNormedAfter [] (fullDesc.nodes.toList.take st.startIdx))
+              (fullDesc.outputs.toList.map (·.id))
+              (stDesc.nodes.toList ++ fullDesc.nodes.toList.drop st.endIdx) =
+            dagNormFreeAux (dagNormedAfter (dagNormedAfter [] (fullDesc.nodes.toList.take st.startIdx)) stDesc.nodes.toList)
+              (fullDesc.outputs.toList.map (·.id))
+              (fullDesc.nodes.toList.drop st.endIdx) ∧
+            ∀ (oi : Nat) (hoi : oi < st.outputs.size),
+              (st.outputs[oi]'hoi).vid ∈
+                dagNormedAfter (dagNormedAfter [] (fullDesc.nodes.toList.take st.startIdx)) stDesc.nodes.toList := by
+          have hStFalse := array_any_false_elim hChain hkLt
+          simp only [Bool.and_eq_false_iff] at hStFalse
+          rcases hStFalse with hNoG | hUncond
+          · have hStValid := extractMultiDagAne_valid hStExt
+            rcases hStValid with ⟨_, _, _, _, _, _, stEnvF, hStNodesV, hStOutProps⟩
+            obtain ⟨stInps, _, _, _, hStInps, _, _, hStInpsArr, _, _⟩ :=
+              extractMultiDagAne_components hStExt
+            obtain ⟨hStInLen, hStInAt⟩ := extractDagInputs_getElem hStInps
+            have hInRefProps := validateStageInputRefsAux_elim hStFacts.inRefsOk
+            have hCov : ∀ v d, lookupShape (dagInputShapeEnv stDesc.inputs.toList) v = some d →
+                v ∈ dagNormedAfter [] (fullDesc.nodes.toList.take st.startIdx) := by
+              intro v d hLu
+              obtain ⟨inp, hInpMem, hInpId⟩ := lookupShape_dagInputShapeEnv_mem stDesc.inputs.toList hLu
+              obtain ⟨j, hjLt, hInpAt⟩ := List.getElem_of_mem hInpMem
+              have hjRaw : j < st.slicedProgram.graph.inputs.toList.length := by
+                have hLenEq : stDesc.inputs.toList.length = st.slicedProgram.graph.inputs.toList.length := by
+                  simpa [hStInpsArr] using hStInLen
+                omega
+              have hjRawArr : j < st.slicedProgram.graph.inputs.size := by simpa using hjRaw
+              have hjRef : j < st.inputRefs.size := hStFacts.inSizeEq ▸ hjRawArr
+              have hVId : v = (st.slicedProgram.graph.inputs[j]'hjRawArr).1 := by
+                have hAt := (hStInAt j hjRaw).1
+                have hGetEq : stDesc.inputs.toList[j]'hjLt = stInps[j]'(hStInLen.symm ▸ hjRaw) := by
+                  simp [hStInpsArr]
+                rw [← hInpId, ← hInpAt, hGetEq, hAt]
+                rfl
+              have hRefJ := hInRefProps j hjRef hjRawArr
+              cases hRef : st.inputRefs[j]'hjRef with
+              | graphInput gi =>
+                have hHasG : stageHasGraphInput st = true := by
+                  unfold stageHasGraphInput
+                  exact array_any_true_of_elem hjRef (by simp [hRef])
+                rw [hHasG] at hNoG; cases hNoG
+              | stageOutput srcStage srcOut =>
+                rw [hRef] at hRefJ
+                obtain ⟨hSrcLt, hSrcSz, hSrcOutLt, hVidEq, _⟩ := hRefJ
+                rw [hVId, hVidEq]
+                exact hOutK srcStage hSrcLt hSrcSz srcOut hSrcOutLt
+            obtain ⟨hStepFree, hStepEnv⟩ := dagNodesValid_normed_step hStNodesV hCov
+            refine ⟨hStepFree, fun oi hoi => ?_⟩
+            have hoiD : oi < stDesc.outputs.size := hStOutSz ▸ hoi
+            have hOutIdEq := (hStOutDims oi hoiD).1
+            have hOutShape := (hStOutProps (stDesc.outputs[oi]'hoiD) (Array.getElem_mem_toList hoiD)).2
+            rw [← hOutIdEq]
+            exact hStepEnv _ _ hOutShape
+          · rw [hStExt] at hUncond; dsimp only at hUncond
+            have hUncondT : dagOutputsUncondNorm [] (stDesc.outputs.toList.map (·.id)) stDesc.nodes.toList = true := by
+              cases hU : dagOutputsUncondNorm [] (stDesc.outputs.toList.map (·.id)) stDesc.nodes.toList with
+              | true => rfl
+              | false => rw [hU] at hUncond; cases hUncond
+            obtain ⟨hStepFree, hStepOuts⟩ :=
+              dagOutputsUncondNorm_step [] (dagNormedAfter [] (fullDesc.nodes.toList.take st.startIdx))
+                (stDesc.outputs.toList.map (·.id)) (fullDesc.outputs.toList.map (·.id))
+                stDesc.nodes.toList (fullDesc.nodes.toList.drop st.endIdx)
+                (fun _ h => by cases h) hUncondT
+            refine ⟨hStepFree, fun oi hoi => ?_⟩
+            have hoiD : oi < stDesc.outputs.size := hStOutSz ▸ hoi
+            have hOutIdEq := (hStOutDims oi hoiD).1
+            have hMemMap : (stDesc.outputs[oi]'hoiD).id ∈ stDesc.outputs.toList.map (·.id) :=
+              List.mem_map.mpr ⟨stDesc.outputs[oi]'hoiD, Array.getElem_mem_toList hoiD, rfl⟩
+            rw [← hOutIdEq]
+            exact hStepOuts _ hMemMap
+        rw [hNormedNext]
+        refine ⟨hFreeK.trans hStepBoth.1, fun s hs hsP oi hoi => ?_⟩
+        by_cases hsk : s < k
+        · exact dagNormedAfter_sub _ _ _ (hOutK s hsk hsP oi hoi)
+        · have hsEq : s = k := by omega
+          subst hsEq
+          exact hStepBoth.2 oi hoi
+    obtain ⟨hFreeEnd, hOutEnd⟩ := hStageInd vc.part.stages.size (Nat.le_refl _)
+    simp only [Nat.lt_irrefl, ↓reduceDIte] at hFreeEnd hOutEnd
+    have hDropNil : fullDesc.nodes.toList.drop fullDesc.nodes.size = [] :=
+      List.drop_eq_nil_of_le (by simp)
+    rw [hDropNil] at hFreeEnd
+    change dagNormFreeAux [] (fullDesc.outputs.toList.map (·.id)) fullDesc.nodes.toList =
+      (fullDesc.outputs.toList.map (·.id)).all
+        (fun id => (dagNormedAfter [] (fullDesc.nodes.toList.take fullDesc.nodes.size)).contains id) at hFreeEnd
+    obtain ⟨hFullOutLen, hFullOutAt⟩ := extractDagOutputs_getElem hFullOuts
+    have hAllIn : (fullDesc.outputs.toList.map (·.id)).all
+        (fun id => (dagNormedAfter [] (fullDesc.nodes.toList.take fullDesc.nodes.size)).contains id) = true := by
+      refine List.all_eq_true.mpr fun v hv => ?_
+      simp only [List.contains_eq_mem, decide_eq_true_eq]
+      rw [List.mem_map] at hv
+      rcases hv with ⟨outD, hOutMem, rfl⟩
+      obtain ⟨goi, hGoiLt, hOutAt⟩ := List.getElem_of_mem hOutMem
+      have hGoiRaw : goi < vc.prog.graph.outputs.toList.length := by
+        have hLenEq : fullDesc.outputs.toList.length = vc.prog.graph.outputs.toList.length := by
+          simpa [hFullOutsArr] using hFullOutLen
+        omega
+      have hGoiRawArr : goi < vc.prog.graph.outputs.size := by simpa using hGoiRaw
+      have hGoiPart : goi < vc.part.outputs.size := hFacts.outSizeEq.symm ▸ hGoiRawArr
+      have hIdEq : outD.id = vc.prog.graph.outputs[goi]'hGoiRawArr := by
+        have hGetEq : fullDesc.outputs.toList[goi]'hGoiLt = fullOuts[goi]'(hFullOutLen.symm ▸ hGoiRaw) := by
+          simp [hFullOutsArr]
+        rw [← hOutAt, hGetEq, hFullOutAt goi hGoiRaw]
+        rfl
+      obtain ⟨hSrcSz, hSrcOutLt, hVidEq⟩ := hFacts.chainOutsOk goi hGoiRawArr hGoiPart
+      rw [hIdEq, ← hVidEq]
+      exact hOutEnd _ hSrcSz hSrcSz _ hSrcOutLt
+    rw [hAllIn] at hFreeEnd
+    have hNeedFalse : fullDesc.needsInputNeNorm = false := by
+      unfold MultiDagAneDesc.needsInputNeNorm dagNeedsInputNeNorm
+      rw [hFreeEnd]; rfl
+    exact absurd (hNeedFalse.symm.trans hNeed) (by decide)
+
 /-- Direct corollary for `compileVerifiedPartitionedAneProgramWithMaxTasks`: any `vc` returned by
     `compileVerifiedPartitionedAneProgramWithMaxTasks prog mode stripMode allowW maxTasks? = .ok vc`
     executes bit-for-bit identically to `multiDagAneSem prog hProg xs` across all valid concurrent traces. -/

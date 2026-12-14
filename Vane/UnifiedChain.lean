@@ -105,24 +105,6 @@ def wrapSingleStagePartitioned
 -- 2. Sealed `VerifiedUnifiedChain` Certificate
 -- ============================================================================
 
-private def sealStageHwxArray (expectedTarget : Target) (stages : Array CompiledStage) :
-    Except String (Array VerifiedHwx) := do
-  let mut out : Array VerifiedHwx := Array.mkEmpty stages.size
-  for st in stages do
-    match sealHwxWithTarget expectedTarget st.compiled.hwx st.compiled.sections with
-    | .ok vh => out := out.push vh
-    | .error e => throw s!"stage '{st.name}' failed HWX/section sealing: {e}"
-  pure out
-
-private def sealTileProgHwxArray (expectedTarget : Target) (progs : Array CompiledTileProgram) :
-    Except String (Array VerifiedHwx) := do
-  let mut out : Array VerifiedHwx := Array.mkEmpty progs.size
-  for p in progs do
-    match sealHwxWithTarget expectedTarget p.compiled.hwx p.compiled.sections with
-    | .ok vh => out := out.push vh
-    | .error e => throw s!"tile program '{p.name}' failed HWX/section sealing: {e}"
-  pure out
-
 /-- Sealed semantic payload of a `VerifiedUnifiedChain`:
     - `.dag vc`: 1-stage single-HWX or K-stage `--partition` DAG (`Vane.VerifyChain.VerifiedChain`).
     - `.spatialTile vt`: T-step 2D spatial tile chain including view macros
@@ -131,10 +113,95 @@ inductive UnifiedChainKind where
   | dag (vc : VerifiedChain)
   | spatialTile (vt : VerifiedTiledWithViews)
 
+/-- Expected target of `kind`. -/
+def UnifiedChainKind.target : UnifiedChainKind → Target
+  | .dag vc => vc.prog.graph.target
+  | .spatialTile vt => vt.prog.graph.target
+
+/-- Expected compiled HWX bytes for program/stage slot `i` of `kind`. -/
+def unifiedChainKindSlotHwx? (kind : UnifiedChainKind) (i : Nat) : Option ByteArray :=
+  match kind with
+  | .dag vc => (vc.part.stages[i]?).map fun st => st.compiled.hwx
+  | .spatialTile vt => (vt.tiled.programs[i]?).map fun p => p.compiled.hwx
+
+private def sealStageHwxArrayAux
+    (expectedTarget : Target) (stages : Array CompiledStage)
+    (idx : Nat) (hIdx : idx ≤ stages.size) (acc : Array VerifiedHwx)
+    (hLen : acc.size = idx)
+    (hInv : ∀ (j : Nat) (hj : j < acc.size) (hjs : j < stages.size),
+      acc[j].hwx = stages[j].compiled.hwx ∧
+      sealHwxWithTarget expectedTarget acc[j].hwx acc[j].sections = .ok acc[j]) :
+    Except String { arr : Array VerifiedHwx //
+      arr.size = stages.size ∧
+      ∀ (j : Nat) (hj : j < arr.size) (hjs : j < stages.size),
+        arr[j].hwx = stages[j].compiled.hwx ∧
+        sealHwxWithTarget expectedTarget arr[j].hwx arr[j].sections = .ok arr[j] } :=
+  if hLt : idx < stages.size then
+    let st := stages[idx]
+    match hSeal : sealHwxWithTarget expectedTarget st.compiled.hwx st.compiled.sections with
+    | .error e => .error s!"stage '{st.name}' failed HWX/section sealing: {e}"
+    | .ok vh =>
+      have hPres := sealHwxWithTarget_hwx_sections hSeal
+      sealStageHwxArrayAux expectedTarget stages (idx + 1) (by omega) (acc.push vh)
+        (by simp [hLen])
+        (fun j hj hjs => by
+          rw [Array.size_push] at hj
+          by_cases hLast : j = acc.size
+          · subst hLast
+            simp only [Array.getElem_push_eq]
+            refine ⟨by simpa [hLen, st] using hPres.1, ?_⟩
+            rw [hPres.1, hPres.2]
+            exact hSeal
+          · have hj' : j < acc.size := by omega
+            simp only [Array.getElem_push_lt hj']
+            exact hInv j hj' hjs)
+  else
+    .ok ⟨acc, by omega, hInv⟩
+termination_by stages.size - idx
+
+private def sealTileProgHwxArrayAux
+    (expectedTarget : Target) (progs : Array CompiledTileProgram)
+    (idx : Nat) (hIdx : idx ≤ progs.size) (acc : Array VerifiedHwx)
+    (hLen : acc.size = idx)
+    (hInv : ∀ (j : Nat) (hj : j < acc.size) (hjp : j < progs.size),
+      acc[j].hwx = progs[j].compiled.hwx ∧
+      sealHwxWithTarget expectedTarget acc[j].hwx acc[j].sections = .ok acc[j]) :
+    Except String { arr : Array VerifiedHwx //
+      arr.size = progs.size ∧
+      ∀ (j : Nat) (hj : j < arr.size) (hjp : j < progs.size),
+        arr[j].hwx = progs[j].compiled.hwx ∧
+        sealHwxWithTarget expectedTarget arr[j].hwx arr[j].sections = .ok arr[j] } :=
+  if hLt : idx < progs.size then
+    let p := progs[idx]
+    match hSeal : sealHwxWithTarget expectedTarget p.compiled.hwx p.compiled.sections with
+    | .error e => .error s!"tile program '{p.name}' failed HWX/section sealing: {e}"
+    | .ok vh =>
+      have hPres := sealHwxWithTarget_hwx_sections hSeal
+      sealTileProgHwxArrayAux expectedTarget progs (idx + 1) (by omega) (acc.push vh)
+        (by simp [hLen])
+        (fun j hj hjp => by
+          rw [Array.size_push] at hj
+          by_cases hLast : j = acc.size
+          · subst hLast
+            simp only [Array.getElem_push_eq]
+            refine ⟨by simpa [hLen, p] using hPres.1, ?_⟩
+            rw [hPres.1, hPres.2]
+            exact hSeal
+          · have hj' : j < acc.size := by omega
+            simp only [Array.getElem_push_lt hj']
+            exact hInv j hj' hjp)
+  else
+    .ok ⟨acc, by omega, hInv⟩
+termination_by progs.size - idx
+
 /-- Sealed proof-carrying certificate unifying single-HWX (1-stage), `--partition` (K-stage DAG),
     and `--spatial-tile` (T-step 2D spatial tile) under a single verified chain IR.
     Its constructor `mk` is private so a `VerifiedUnifiedChain` can ONLY be constructed through
-    `sealUnifiedSingle`, `sealUnifiedPartitioned`, or `sealUnifiedSpatialTiled`. -/
+    `sealUnifiedSingle`, `sealUnifiedPartitioned`, or `sealUnifiedSpatialTiled`.
+
+    In addition to `hwxSizeEq`, `stageHwxEq` ties every `stageHwx[i].hwx` byte-for-byte to
+    `unifiedChainKindSlotHwx? kind i` (so emitted HWX bytes cannot diverge from the verified
+    `kind`), and `stageHwxSealed` witnesses that every `stageHwx[i]` passed `sealHwxWithTarget`. -/
 structure VerifiedUnifiedChain where
   private mk ::
   kind : UnifiedChainKind
@@ -142,20 +209,32 @@ structure VerifiedUnifiedChain where
   hwxSizeEq : match kind with
     | .dag vc => stageHwx.size = vc.part.stages.size
     | .spatialTile vt => stageHwx.size = vt.tiled.programs.size
+  stageHwxEq : ∀ (i : Nat) (hi : i < stageHwx.size),
+    unifiedChainKindSlotHwx? kind i = some stageHwx[i].hwx
+  stageHwxSealed : ∀ (i : Nat) (hi : i < stageHwx.size),
+    sealHwxWithTarget kind.target stageHwx[i].hwx stageHwx[i].sections = .ok stageHwx[i]
 
 /-- Seal a partitioned DAG (`1` stage or `K >= 2` stages) into a `VerifiedUnifiedChain` by passing
     full semantic translation validation (`verifyAndSealChain`) AND per-stage HWX/section sealing
     (`sealHwxWithTarget`). -/
 def sealUnifiedPartitioned (prog : AneProgram) (part : PartitionedProgram) :
-    Except String VerifiedUnifiedChain := do
+    Except String VerifiedUnifiedChain :=
   if (extractMultiDagAne? prog).isNone then
-    throw "unified-chain: program is outside the formally verified MultiDagAneProgram fragment (fail-closed)"
-  let vc ← verifyAndSealChain prog part
-  let sealed ← sealStageHwxArray prog.graph.target vc.part.stages
-  if hSz : sealed.size = vc.part.stages.size then
-    pure (VerifiedUnifiedChain.mk (.dag vc) sealed hSz)
+    .error "unified-chain: program is outside the formally verified MultiDagAneProgram fragment (fail-closed)"
   else
-    throw "unified-chain: internal error: sealed stage HWX count mismatch"
+    match hVc : verifyAndSealChain prog part with
+    | .error e => .error e
+    | .ok vc =>
+      match sealStageHwxArrayAux vc.prog.graph.target vc.part.stages 0 (Nat.zero_le _)
+          (Array.mkEmpty vc.part.stages.size) (by simp) (fun j hj _ => by simp at hj) with
+      | .error e => .error e
+      | .ok ⟨sealed, hProp⟩ =>
+        .ok (VerifiedUnifiedChain.mk (.dag vc) sealed hProp.1
+          (fun i hi => by
+            have hLt : i < vc.part.stages.size := hProp.1 ▸ hi
+            simp only [unifiedChainKindSlotHwx?, Array.getElem?_eq_getElem hLt, Option.map_some]
+            exact congrArg some (hProp.2 i hi hLt).1.symm)
+          (fun i hi => (hProp.2 i hi (hProp.1 ▸ hi)).2))
 
 /-- Wrap a single compiled `AneProgram` into a canonical 1-stage `PartitionedProgram` and seal it
     into a `VerifiedUnifiedChain` via `verifyAndSealChain` + `sealHwxWithTarget`. -/
@@ -165,17 +244,34 @@ def sealUnifiedSingle
   let part ← wrapSingleStagePartitioned prog compiled finalAne
   sealUnifiedPartitioned prog part
 
+/-- `true` iff `s` is a safe single path component for on-disk bundle subdirectories
+    (non-empty, not `.` or `..`, and contains no path separators or NUL). -/
+private def isSafeBundleComponent (s : String) : Bool :=
+  !s.isEmpty && s != "." && s != ".." &&
+  !(s.any fun c => c == '/' || c == '\\' || c.toNat == 0)
+
 /-- Seal a 2D spatially tiled program (including all 6 spatial view macros) into a
     `VerifiedUnifiedChain` via `verifyAndSealTiledWithViews` + `sealHwxWithTarget`.
     Always fails closed. -/
 def sealUnifiedSpatialTiled (prog : AneProgram) (tiled : SpatialTiledProgram) :
-    Except String VerifiedUnifiedChain := do
-  let vt ← verifyAndSealTiledWithViews prog tiled
-  let sealed ← sealTileProgHwxArray prog.graph.target vt.tiled.programs
-  if hSz : sealed.size = vt.tiled.programs.size then
-    pure (VerifiedUnifiedChain.mk (.spatialTile vt) sealed hSz)
-  else
-    throw "unified-chain: internal error: sealed tile program HWX count mismatch"
+    Except String VerifiedUnifiedChain :=
+  match verifyAndSealTiledWithViews prog tiled with
+  | .error e => .error e
+  | .ok vt =>
+    if !(vt.tiled.programs.all fun p =>
+        isSafeBundleComponent p.name && p.hwxRelPath == p.name ++ "/program.hwx") then
+      .error "unified-chain: spatial tile program has unsafe name or mismatched hwxRelPath"
+    else
+      match sealTileProgHwxArrayAux vt.prog.graph.target vt.tiled.programs 0 (Nat.zero_le _)
+          (Array.mkEmpty vt.tiled.programs.size) (by simp) (fun j hj _ => by simp at hj) with
+      | .error e => .error e
+      | .ok ⟨sealed, hProp⟩ =>
+        .ok (VerifiedUnifiedChain.mk (.spatialTile vt) sealed hProp.1
+          (fun i hi => by
+            have hLt : i < vt.tiled.programs.size := hProp.1 ▸ hi
+            simp only [unifiedChainKindSlotHwx?, Array.getElem?_eq_getElem hLt, Option.map_some]
+            exact congrArg some (hProp.2 i hi hLt).1.symm)
+          (fun i hi => (hProp.2 i hi (hProp.1 ▸ hi)).2))
 
 -- ============================================================================
 -- 3. Verification Metadata Helpers
@@ -194,12 +290,21 @@ def ChainVerificationLabel.tag : ChainVerificationLabel → String
   | .semantic => "semantic"
   | .semanticPostPtq => "semantic_post_ptq"
 
-/-- `true` iff any HWX program executed by `chain` uses sequence W-stripping (`stripAxis = 3`),
-    requiring non-NaN whole-graph inputs. -/
+/-- `true` iff `prog` executes at least one Neural Engine op that applies hardware `neNorm`
+    (mapping `NaN → ±Inf`), requiring non-NaN inputs to match IEEE-754 ONNX semantics. -/
+def aneProgHasNeNormOp (prog : AneProgram) : Bool :=
+  prog.graph.nodes.any fun nd =>
+    match nd.op with
+    | .neAct .. | .neConv .. | .neMatmul .. | .dmaView .. => true
+    | .pe .. => false
+
+/-- `true` iff any HWX program executed by `chain` requires non-NaN whole-graph inputs
+    (either due to sequence W-stripping `stripAxis = 3` or due to an NE op applying `neNorm`). -/
 def unifiedChainRequiresNonNaNInputs (chain : VerifiedUnifiedChain) : Bool :=
   match chain.kind with
-  | .dag vc => chainHasWStrip vc.part
+  | .dag vc => chainHasWStrip vc.part || aneProgHasNeNormOp vc.prog
   | .spatialTile vt =>
+    aneProgHasNeNormOp vt.prog ||
     vt.tiled.programs.any fun p => p.aneProgram.stripAxis == 3 && p.aneProgram.stripCount > 1
 
 /-- `true` iff `chain` requires `neNorm`-normalized whole-graph inputs (no NaN, no `-0.0`). -/
@@ -212,15 +317,39 @@ def unifiedChainRequiresNeNormInputs (chain : VerifiedUnifiedChain) : Bool :=
     | none => true
 
 -- ============================================================================
--- 4. Unified `chain.json` v2 Manifest Renderers (RFC 8259 Escaping)
+-- 4. Unified `chain.json` v2 Manifest Renderers (Pinned RFC 8259 Escaping)
 -- ============================================================================
+
+private def hexDigitLower (n : Nat) : Char :=
+  let d := n % 16
+  if d < 10 then Char.ofNat (48 + d) else Char.ofNat (87 + d)
+
+/-- Pinned RFC 8259 JSON string escaper local to `Vane.UnifiedChain` so `chain.json`
+    emission never delegates to unpinned backend modules. -/
+private def escapeJsonStrLocal (s : String) : String :=
+  s.foldl (fun acc c =>
+    match c with
+    | '"' => acc ++ "\\\""
+    | '\\' => acc ++ "\\\\"
+    | '\n' => acc ++ "\\n"
+    | '\r' => acc ++ "\\r"
+    | '\t' => acc ++ "\\t"
+    | _ =>
+      let code := c.toNat
+      if code < 0x20 then
+        let hi := hexDigitLower (code / 16)
+        let lo := hexDigitLower (code % 16)
+        ((acc ++ "\\u00").push hi).push lo
+      else
+        acc.push c
+  ) ""
 
 private def renderDagChainJsonV2
     (part : PartitionedProgram)
     (verification : String) (reqNonNaN reqNeNorm : Bool) : String :=
   let isSingleRoot := part.stages.size == 1
   let inputItems := part.inputs.toList.map fun inp =>
-    "    {\"name\": \"" ++ escapeJsonStr inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
+    "    {\"name\": \"" ++ escapeJsonStrLocal inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
   let stageItems := part.stages.toList.map fun st =>
     let refItems := st.inputRefs.toList.map fun
       | .graphInput gIdx =>
@@ -228,7 +357,7 @@ private def renderDagChainJsonV2
       | .stageOutput srcStage srcOut =>
         "        {\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++
         "\", \"output\": " ++ toString srcOut ++ "}"
-    let stNm := escapeJsonStr st.name
+    let stNm := escapeJsonStrLocal st.name
     let hwxPath := if isSingleRoot then "program.hwx" else stNm ++ "/program.hwx"
     let manPath := if isSingleRoot then "manifest.json" else stNm ++ "/manifest.json"
     "    {\n" ++
@@ -240,13 +369,13 @@ private def renderDagChainJsonV2
     "      ]\n" ++
     "    }"
   let outputItems := part.outputs.toList.map fun o =>
-    "    {\"name\": \"" ++ escapeJsonStr o.name ++
-    "\", \"stage\": \"" ++ escapeJsonStr o.stageName ++
+    "    {\"name\": \"" ++ escapeJsonStrLocal o.name ++
+    "\", \"stage\": \"" ++ escapeJsonStrLocal o.stageName ++
     "\", \"output\": " ++ toString o.outputIdx ++ "}"
   "{\n" ++
   "  \"version\": 2,\n" ++
   "  \"kind\": \"dag\",\n" ++
-  "  \"verification\": \"" ++ escapeJsonStr verification ++ "\",\n" ++
+  "  \"verification\": \"" ++ escapeJsonStrLocal verification ++ "\",\n" ++
   "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
   "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
   "  \"inputs\": [\n" ++
@@ -264,22 +393,22 @@ private def renderSpatialTileChainJsonV2
     (tiled : SpatialTiledProgram)
     (verification : String) (reqNonNaN reqNeNorm : Bool) : String :=
   let renderSurface (m : TileSurfaceMeta) : String :=
-    "{\"name\": \"" ++ escapeJsonStr m.name ++
+    "{\"name\": \"" ++ escapeJsonStrLocal m.name ++
     "\", \"c\": " ++ toString m.c ++
     ", \"h\": " ++ toString m.h ++
     ", \"w\": " ++ toString m.w ++
     ", \"row_stride\": " ++ toString m.rowStride ++ "}"
   let progItems := tiled.programs.toList.map fun p =>
-    "    {\"name\": \"" ++ escapeJsonStr p.name ++
-    "\", \"hwx\": \"" ++ escapeJsonStr p.hwxRelPath ++
-    "\", \"manifest\": \"" ++ escapeJsonStr (p.name ++ "/manifest.json") ++
+    "    {\"name\": \"" ++ escapeJsonStrLocal p.name ++
+    "\", \"hwx\": \"" ++ escapeJsonStrLocal (p.name ++ "/program.hwx") ++
+    "\", \"manifest\": \"" ++ escapeJsonStrLocal (p.name ++ "/manifest.json") ++
     "\", \"in_h\": " ++ toString p.inH ++
     ", \"in_w\": " ++ toString p.inW ++
     ", \"out_h\": " ++ toString p.outH ++
     ", \"out_w\": " ++ toString p.outW ++ "}"
   let tileItems := tiled.tiles.toList.map fun t =>
-    "    {\"name\": \"" ++ escapeJsonStr t.name ++
-    "\", \"program\": \"" ++ escapeJsonStr t.programName ++
+    "    {\"name\": \"" ++ escapeJsonStrLocal t.name ++
+    "\", \"program\": \"" ++ escapeJsonStrLocal t.programName ++
     "\", \"in_y0\": " ++ toString t.inY0 ++
     ", \"in_x0\": " ++ toString t.inX0 ++
     ", \"crop_y\": " ++ toString t.cropY ++
@@ -291,12 +420,12 @@ private def renderSpatialTileChainJsonV2
   "{\n" ++
   "  \"version\": 2,\n" ++
   "  \"kind\": \"spatial_tile\",\n" ++
-  "  \"verification\": \"" ++ escapeJsonStr verification ++ "\",\n" ++
+  "  \"verification\": \"" ++ escapeJsonStrLocal verification ++ "\",\n" ++
   "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
   "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
   "  \"input\": " ++ renderSurface tiled.input ++ ",\n" ++
   "  \"output\": " ++ renderSurface tiled.output ++ ",\n" ++
-  "  \"border_mode\": \"" ++ escapeJsonStr tiled.borderMode ++ "\",\n" ++
+  "  \"border_mode\": \"" ++ escapeJsonStrLocal tiled.borderMode ++ "\",\n" ++
   "  \"programs\": [\n" ++
   String.intercalate ",\n" progItems ++ "\n" ++
   "  ],\n" ++

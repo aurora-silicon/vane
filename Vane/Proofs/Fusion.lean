@@ -4935,17 +4935,25 @@ private theorem lookupAll_get1 {α : Type} {env : Env α} {ids : List ValueId} {
     subst hEq2; injection hEq1 with _ htl; injection htl with hwEq; subst hwEq
     exact ⟨wId, rfl, hw⟩
 
-private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
-    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) (happ : ruleFuseConvAct.apply g = some g') :
+theorem convAct_rewriteInPlace_bitExact_quant_sem {g : SSAGraph CoreOp}
+    (hwf : WellFormed g) {idx : Nat} (hidx : idx < g.nodes.size)
+    {j : Nat} (hjLt : j < idx) (hjSz : j < g.nodes.size)
+    {neAct : NeActSpec} {convAct : ConvActivation} {inId actOutId : ValueId} {actOutTy : TensorType}
+    {kh kw sh sw : Nat} {pads : Array Nat} {groups : Nat} {hasBias : Bool}
+    (hIOp : (g.nodes[idx]'hidx).op = .lut neAct)
+    (hIIn : (g.nodes[idx]'hidx).inputs.toList = [inId])
+    (hIOut : (g.nodes[idx]'hidx).outputs.toList = [(actOutId, actOutTy)])
+    (hna : neActToConvAct neAct = some convAct)
+    (hBitAct : isBitExactConvAct neAct = true)
+    (hJOp : (g.nodes[j]'hjSz).op = .conv kh kw sh sw pads groups hasBias .none)
+    (hJOut : (g.nodes[j]'hjSz).outputs.toList = [(inId, actOutTy)])
+    (hLegal : isConvActQuantLegalCore g (g.nodes[j]'hjSz) convAct = true) :
     ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
       evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
-      evalGraphOutputs coreFp16QuantSem g' (liftFp16Env env) = some qOuts := by
-  obtain ⟨idx, hidx, j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
-    kh, kw, sh, sw, pads, groups, hasBias, hIOp, hIIn, hIOut, hna, _, hfp, hJOp, hJOut, hLegal, hgEq⟩ := ruleFuseConvAct_elim happ
-  rw [hgEq]
-  have hBitAct : isBitExactConvAct neAct = true :=
-    hBit idx hidx neAct inId (g.nodes[j]'hjSz) kh kw sh sw pads groups hasBias hIOp hIIn (by rw [hna]; exact Option.some_ne_none _) hfp hJOp
-  clear happ hBit hfp
+      evalGraphOutputs coreFp16QuantSem
+        (rewriteNodeInPlace g idx (.conv kh kw sh sw pads groups hasBias convAct)
+          (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name))
+        (liftFp16Env env) = some qOuts := by
   intro env qOuts hqOuts
   refine rewriteNodeInPlace_preservesSem_at coreFp16QuantSem hwf hidx (.conv kh kw sh sw pads groups hasBias convAct)
     (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name) (liftFp16Env env) (fun envIdx envAfter _ hevPre hevI => ?_) qOuts hqOuts
@@ -5018,7 +5026,19 @@ private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
     simp only [hx, hb] at hopJ ⊢; obtain ⟨wId, hwId, hEnvW⟩ := lookupAll_get1 hluJ
     exact hDisp xF w (some bF) ⟨wId, by rw [← Array.getElem?_toList]; exact hwId, hEnvW⟩ hopJ
 
-private theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
+private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
+    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) (happ : ruleFuseConvAct.apply g = some g') :
+    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+      evalGraphOutputs coreFp16QuantSem g' (liftFp16Env env) = some qOuts := by
+  obtain ⟨idx, hidx, j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
+    kh, kw, sh, sw, pads, groups, hasBias, hIOp, hIIn, hIOut, hna, _, hfp, hJOp, hJOut, hLegal, hgEq⟩ := ruleFuseConvAct_elim happ
+  rw [hgEq]
+  have hBitAct : isBitExactConvAct neAct = true :=
+    hBit idx hidx neAct inId (g.nodes[j]'hjSz) kh kw sh sw pads groups hasBias hIOp hIIn (by rw [hna]; exact Option.some_ne_none _) hfp hJOp
+  exact convAct_rewriteInPlace_bitExact_quant_sem hwf hidx hjLt hjSz hIOp hIIn hIOut hna hBitAct hJOp hJOut hLegal
+
+theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
     (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
     ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
       evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →

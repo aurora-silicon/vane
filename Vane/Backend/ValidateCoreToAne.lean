@@ -427,8 +427,8 @@ def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) :
     match extractMultiDagAne? ane with
     | none => .error "validateCoreToAne: lowered AneProgram is not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
     | some adesc =>
-      if !cdesc.needsInputNeNorm && adesc.needsInputNeNorm then
-        .error "validateCoreToAne: lowered AneProgram unexpectedly requires neNorm-normalized raw inputs"
+      if cdesc.needsInputNeNorm != adesc.needsInputNeNorm then
+        .error "validateCoreToAne: CoreIR and lowered AneProgram disagree on needsInputNeNorm"
       else
         matchInputs adesc.inputs.toList cdesc.inputs.toList >>= fun rel0 =>
         let rel0' := closeIdentitySlices cdesc.nodes.toList rel0

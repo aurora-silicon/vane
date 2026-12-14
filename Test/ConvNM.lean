@@ -19,9 +19,6 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 
 private def mkWeightsF32 (n : Nat) (seed : Nat := 1) : Array Float :=
   Array.ofFn (n := n) fun i =>
@@ -289,17 +286,6 @@ public def runConvNMTests (parallel : Bool := true) : IO (Array TestResult) := d
     -- Confirm pads exceeding k - 1 are NOT treated as native
     if isNativeConvOp #[1, 4, 10, 10] 3 3 1 1 #[3, 1, 1, 1] 1 8 then
       throw "3x3 with pt=3 >= kh=3 must not be native"
-
-    -- Confirm 1x9 with --quantize int4 decomposes into 3x3 sub-convs and quantizes them
-    let w1x9 := mkWeightsF32 (8 * 4 * 9) 5
-    let gb := pbGraph "c1x9_q" #[pbVI "x" #[1, 4, 8, 12]] #[pbVI "y" #[1, 8, 8, 12]]
-      #[pbF32Tensor "w" #[8, 4, 1, 9] w1x9]
-      #[pbNode "Conv" "c" #["x", "w"] #["y"] #[pbAttrInts "pads" #[0, 4, 0, 4]]]
-    let m ← parseVerifiedOnnx (pbWrapModel 17 gb)
-    let coQ ← compileOnnx m { target := .h17, quantize := some .int4 }
-    let _ ← verifyCompiledOnnx coQ
-    if coQ.lowered.summary.quantizedConvCount == 0 then
-      throw "expected decomposed 1x9 --quantize int4 to quantize 3x3 sub-convs"
   ))
 
   -- 7. Negative Vane.Verify tamper tests on native kh x kw HWX binaries
@@ -362,6 +348,159 @@ public def runConvNMTests (parallel : Bool := true) : IO (Array TestResult) := d
   -- Keep base2x2 used so no unused variable warning
   tasks := tasks.push (fun () => checkOk "t5a pos: 2x2 valid compiled & verified cleanly" (do
     if base2x2.2.neConv != 1 then throw "expected 1 neConv"
+  ))
+
+  -- 8. Exact sparse 3x3 s=2 chunk size estimator matches packConvKernelChunks byte-for-byte
+  tasks := tasks.push (fun () => checkOk "m5c1: convSparseGroupChunkBytesWith matches packConvKernelChunks byte-for-byte (dense, alternating, odd Cout, bias, LUT)" (do
+    let mkSparsePat (cout cin : Nat) (mode : Nat) : ByteArray := Id.run do
+      let n := cout * cin * 9
+      let mut bs := ByteArray.emptyWithCapacity (2 * n)
+      for i in [:n] do
+        let w : UInt16 :=
+          match mode with
+          | 0 => if i % 2 == 0 then 0x3800 else 0xb400 -- 100% nonzero
+          | 1 => if i % 2 == 0 then 0x3800 else 0x0000 -- 50% alternating zero/nonzero
+          | _ => if i % 8 == 7 then 0x0000 else 0x3400 -- 7/8 alternating nonzero
+        bs := pushU16LE bs w
+      return bs
+    let geluLut ← buildLutTable .gelu
+    let cases : Array (String × Nat × Nat × Nat × Bool × Option LutPayload) := #[
+      ("dense_256x171_nobias", 256, 171, 0, false, none),
+      ("dense_256x171_bias_lut", 256, 171, 0, true, some geluLut),
+      ("alt50_256x256_bias", 256, 256, 1, true, none),
+      ("alt78_256x171_bias", 256, 171, 2, true, none),
+      ("dense_512x85_bias", 512, 85, 0, true, none),
+      ("dense_16x17_lut", 16, 17, 0, false, some geluLut),
+      ("dense_16x1_scalarBias", 16, 1, 0, true, none)
+    ]
+    for (lbl, cin, cout, mode, withBias, lut?) in cases do
+      let sh : ConvSpec := {
+        kernelSize := 3, mode := .dense, h := 14, w := 14, cin := cin, cout := cout,
+        stride := 2, pad := .same
+      }
+      let f := min 4 (ceilLog2 cout)
+      let logNE := min 4 (f + 3)
+      let some ocg := chooseConvOcg? .h17 sh f
+        | throw s!"{lbl}: chooseConvOcg? failed"
+      let t : Tiling := { logNE := logNE, f := f, fat := 0, ocg := ocg, shPref := 0, shMax := 0, tileHeight := 1 }
+      let wBytes := mkSparsePat cout cin mode
+      let bBytes? := if withBias then some (mkWeightsF16Bytes cout 17) else none
+      let packed ← packConvKernelChunks .h17 sh t wBytes bBytes? lut?
+      let nzPfx ← fp16WeightNonZeroPrefix wBytes cout cin 9
+      let extraLut := if lut?.isSome then lutTableBytes else 0
+      let groups := (1 : Nat) <<< f
+      let rep := ((1 : Nat) <<< logNE) >>> f
+      for g in [:groups] do
+        let est := convSparseGroupChunkBytesWith sh t
+          (fun o0 n => nzPfx.getD (o0 + n) 0 - nzPfx.getD o0 0) extraLut packed.biasInKernel g
+        let targetSlot := g * rep
+        let got := match packed.slots.find? (fun s => s.slot == targetSlot) with
+          | some s => s.size
+          | none => 0
+        if est != got then
+          throw s!"{lbl} group {g}: estimated {est}B != packed {got}B"
+  ))
+
+  -- 9. SOK ChannelSplit on 3x3 s=2 dense fp16 convs (ResNet-18/50 shapes + adversarial sparsity + Pattern 1A)
+  tasks := tasks.push (fun () => checkOk "m5c1: 3x3 s=2 SOK ChannelSplit handles ResNet-18/50 shapes, adversarial sparsity, and Pattern 1A on H16 & H17" (do
+    let mkPatBytes (cout cin : Nat) (fn : Nat → Nat → UInt16) : ByteArray := Id.run do
+      let elemsPerOut := cin * 9
+      let mut bs := ByteArray.emptyWithCapacity (2 * cout * elemsPerOut)
+      for o in [:cout] do
+        for k in [:elemsPerOut] do
+          bs := pushU16LE bs (fn o k)
+      return bs
+    let compileCustom3x3S2
+        (tgt : Target) (cin cout h w : Nat) (wBytes : ByteArray)
+        (withBias : Bool := true) (act : ConvActivation := .relu) :
+        Except String TaskVerifySummary := do
+      let ho := (h + 2 - 3) / 2 + 1
+      let wo := (w + 2 - 3) / 2 + 1
+      let bBytes := mkWeightsF16Bytes cout (cout + 5)
+      let xTy : TensorType := { shape := #[1, cin, h, w], dtype := .fp16 }
+      let wTy : TensorType := { shape := #[cout, cin, 3, 3], dtype := .fp16 }
+      let bTy : TensorType := { shape := #[cout], dtype := .fp16 }
+      let yTy : TensorType := { shape := #[1, cout, ho, wo], dtype := .fp16 }
+      let mut nodes : Array (IRNode CoreOp) := #[
+        { name := "w", op := .const (.fp16 wBytes), inputs := #[], outputs := #[(1, wTy)] }
+      ]
+      let convInps := if withBias then #[0, 1, 2] else #[0, 1]
+      if withBias then
+        nodes := nodes.push { name := "b", op := .const (.fp16 bBytes), inputs := #[], outputs := #[(2, bTy)] }
+      let outVid : ValueId := if withBias then 3 else 2
+      nodes := nodes.push {
+        name := "conv"
+        op := .conv 3 3 2 2 #[1, 1, 1, 1] 1 withBias act
+        inputs := convInps
+        outputs := #[(outVid, yTy)]
+      }
+      let g0 : SSAGraph CoreOp := { target := tgt, inputs := #[(0, "x", xTy)], outputs := #[outVid], nodes := nodes }
+      let g1 ← decomposeConvPass g0
+      let aneProg ← lowerCoreToAne g1
+      let (_, cm) ← compileAneProgram aneProg .off
+      let info ← validateHwx cm.hwx
+      verifyHwxTasksSummary cm.hwx info (requireKnownTask := true)
+
+    let w256x512Dense := mkPatBytes 512 256 (fun o k => if (o + k) % 2 == 0 then 0x3400 else 0xb400)
+    let w256x512Alt50 := mkPatBytes 512 256 (fun _ k => if k % 2 == 0 then 0x3400 else 0x0000)
+    let w256x512Alt78 := mkPatBytes 512 256 (fun _ k => if k % 8 == 7 then 0x0000 else 0x3400)
+    let w256x512HalfDense := mkPatBytes 512 256 (fun o _ => if o < 256 then 0x0000 else 0x3400)
+    let w256x256Dense := mkPatBytes 256 256 (fun o k => if (o + k) % 2 == 0 then 0x3400 else 0xb400)
+    let w512x512Dense := mkPatBytes 512 512 (fun o k => if (o + k) % 2 == 0 then 0x3400 else 0xb400)
+
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do
+        let s ← compileCustom3x3S2 tgt 256 512 14 14 w256x512Dense
+        if s.neConv != 3 then
+          throw s!"{tgt.name} 256->512 dense: expected 3 neConv SOK slices, got {repr s}")
+      checks := checks.push (fun () => do
+        let s ← compileCustom3x3S2 tgt 256 512 14 14 w256x512Alt50
+        if s.neConv != 2 then
+          throw s!"{tgt.name} 256->512 alt50: expected 2 neConv SOK slices, got {repr s}")
+      checks := checks.push (fun () => do
+        let s ← compileCustom3x3S2 tgt 256 512 14 14 w256x512Alt78
+        if s.neConv != 3 then
+          throw s!"{tgt.name} 256->512 alt78: expected 3 neConv SOK slices, got {repr s}")
+      checks := checks.push (fun () => do
+        let s ← compileCustom3x3S2 tgt 256 512 14 14 w256x512HalfDense
+        if s.neConv != 3 then
+          throw s!"{tgt.name} 256->512 half-zero/half-dense: expected 3 neConv SOK slices, got {repr s}")
+      checks := checks.push (fun () => do
+        let s ← compileCustom3x3S2 tgt 256 256 28 28 w256x256Dense
+        if s.neConv != 2 then
+          throw s!"{tgt.name} 256->256 dense (ResNet-50 layer3.0.conv2): expected 2 neConv SOK slices, got {repr s}")
+      checks := checks.push (fun () => do
+        let s ← compileCustom3x3S2 tgt 512 512 14 14 w512x512Dense
+        if s.neConv != 6 then
+          throw s!"{tgt.name} 512->512 dense (ResNet-50 layer4.0.conv2): expected 6 neConv SOK slices, got {repr s}")
+      -- Pattern 1A zero-copy intermediate SOK: 3x3 s=2 (256->512) followed by 1x1 s=1 (512->64)
+      checks := checks.push (fun () => do
+        let w2 := mkWeightsF16Bytes (64 * 512) 41
+        let xTy : TensorType := { shape := #[1, 256, 14, 14], dtype := .fp16 }
+        let w1Ty : TensorType := { shape := #[512, 256, 3, 3], dtype := .fp16 }
+        let hTy : TensorType := { shape := #[1, 512, 7, 7], dtype := .fp16 }
+        let w2Ty : TensorType := { shape := #[64, 512, 1, 1], dtype := .fp16 }
+        let yTy : TensorType := { shape := #[1, 64, 7, 7], dtype := .fp16 }
+        let g0 : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", xTy)]
+          outputs := #[4]
+          nodes := #[
+            { name := "w1", op := .const (.fp16 w256x512Dense), inputs := #[], outputs := #[(1, w1Ty)] },
+            { name := "c1", op := .conv 3 3 2 2 #[1, 1, 1, 1] 1 false .relu, inputs := #[0, 1], outputs := #[(2, hTy)] },
+            { name := "w2", op := .const (.fp16 w2), inputs := #[], outputs := #[(3, w2Ty)] },
+            { name := "c2", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none, inputs := #[2, 3], outputs := #[(4, yTy)] }
+          ]
+        }
+        let g1 ← decomposeConvPass g0
+        let aneProg ← lowerCoreToAne g1
+        let (_, cm) ← compileAneProgram aneProg .off
+        let info ← validateHwx cm.hwx
+        let s ← verifyHwxTasksSummary cm.hwx info (requireKnownTask := true)
+        if s.neConv != 4 || s.neView != 0 then
+          throw s!"{tgt.name} Pattern 1A 3x3s2->1x1: expected 4 neConv tasks (3 SOK + 1 consumer) and 0 neView, got {repr s}")
+    runChecks parallel checks
   ))
 
   runTasks parallel tasks

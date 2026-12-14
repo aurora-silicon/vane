@@ -17,7 +17,7 @@
   <text x="381" y="69" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
   <text x="32" y="90" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Blocks emitting unsealed .hwx or manifests outside the sealed chain.</text>
   <rect x="32" y="102" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="42" y="118.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">private VerifiedChain.mk + Emit.lean + lean-guard cli-gate</text>
+  <text x="42" y="118.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">private VerifiedUnifiedChain.mk + Emit.lean + vane-audit</text>
 
   <!-- Card 2 (Top-Right) -->
   <rect x="436" y="48" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
@@ -26,16 +26,16 @@
   <text x="799" y="69" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
   <text x="450" y="90" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Blocks editing frozen specs, weakening theorems, or widening the TCB.</text>
   <rect x="450" y="102" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="460" y="118.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">spec-pins.sha256 + vane-audit closures + leanchecker</text>
+  <text x="460" y="118.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">spec-pins.sha256 + 1 E2E closure hash + leanchecker</text>
 
   <!-- Card 3 (Bottom-Left) -->
   <rect x="18" y="150" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
   <text x="32" y="172" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">3. No Unverified ONNX Ops</text>
   <rect x="350" y="159" width="62" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
   <text x="381" y="171" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
-  <text x="32" y="192" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Every supported ONNX op lowers through a proof-gated VerifiedOp entry.</text>
+  <text x="32" y="192" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Every ONNX op proves into one unbroken E2E soundness theorem.</text>
   <rect x="32" y="204" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="42" y="220.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">VerifiedOp + OnnxSem soundness + zero legacy dispatch</text>
+  <text x="42" y="220.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">compileOnnxBytes_e2e_sound + OnnxGraphSem + ort-diff</text>
 
   <!-- Card 4 (Bottom-Right) -->
   <rect x="436" y="150" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />

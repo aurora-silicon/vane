@@ -13,8 +13,9 @@
     <a href="#architecture--verification">Architecture</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#how-to-tell-this-is-real">How to Verify</a> ·
-    <a href="#supported-operators">Operators</a> ·
+    <a href="#supported-operators--models">Operators &amp; Models</a> ·
     <a href="#cli-reference">CLI</a> ·
+    <a href="VerifyRoadmap.md">v3 Roadmap</a> ·
     <a href="ROADMAP.md">Roadmap</a>
   </p>
 </div>
@@ -25,9 +26,9 @@ In the age of AI slop, it is easy to ship a compiler that *looks* fast on one de
 
 **`vane` proves you don't have to pick between speed, reliability, and cutting-edge hardware:**
 
-- **No bad results** — every op, fusion, tiling, and schedule passes a closed Lean 4 proof chain (zero `sorry`, standard axioms only) tied byte-for-byte (`0 ULP`) to real M4 (`h16`) &amp; M5 (`h17`) silicon. If it cannot be proved, it fails closed at compile time.
-- **No hangs** — a frozen 5-module static safety verifier checks every bitfield, tile geometry, 2 MiB L2 SRAM footprint, DMA extent, and S1–S5 multi-task hazard before a single task ever touches `accel/ane`.
-- **No ceiling on hardware utilization** — direct bare-metal HWX emission with L1 fusion, rolling 2 MiB L2 strips, 2D spatial tiling, SOK channel splits, native `int8`/`int4`/`pal1`–`pal8` quantization, and a zero-dependency Go Linux runner. No opaque runtime tax, no watered-down subset.
+- **No bad results** — every op, bit-exact fusion, tiling, and schedule passes a single unbroken Lean 4 end-to-end proof (`compileOnnxBytes_e2e_sound`, zero `sorry`, standard axioms only) from raw static-shape FP16 `.onnx` bytes to sealed `.hwx` bundles, tied byte-for-byte (`0 ULP`) to real M4 (`h16`) &amp; M5 (`h17`) silicon. If it cannot be proved, it fails closed at compile time.
+- **No hangs** — a frozen 6-module static safety verifier (`Vane.Verify` + `Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`) checks every bitfield, tile geometry, 2 MiB L2 SRAM footprint, DMA extent, and S1–S5 multi-task hazard before a single task ever touches `accel/ane`.
+- **No ceiling on hardware utilization** — direct bare-metal HWX emission with bit-exact L1 `Conv+Act` fusion, rolling 2 MiB L2 strips, 2D spatial tiling, SOK channel splits (including stride-2 3×3), and a minimal zero-dependency Go Linux ABI v3 runner. No opaque runtime tax, no unverified fallback paths.
 
 ## Architecture &amp; Verification
 
@@ -48,18 +49,18 @@ In the age of AI slop, it is easy to ship a compiler that *looks* fast on one de
 
 ## Quick Start
 
-### Build & Verify (Nix)
+### Build &amp; Verify (Nix)
 
 ```bash
-nix flake check                            # Lean tests, proof/axiom audit, leanchecker, TCB/pins/evidence/frontend/cli-gate, Go lint & tests
+nix flake check                            # Lean tests, proof/axiom audit, leanchecker, TCB/pins/evidence/cli-gate, lake-shake, Go lint & tests, ORT diff
 nix build .#vane .#vane-runner-arm64       # Lean compiler + static Linux arm64 device runner
 ```
 
-### Compile, Simulate & Validate
+### Compile, Simulate &amp; Validate
 
 ```bash
-# Compile an ONNX model directly in Lean 4 (with optional SafeTensors weights / --quantize)
-vane compile-onnx --target h17 --model model.onnx --out-dir out/
+# Compile a self-contained static-shape FP16 ONNX model directly in Lean 4
+vane compile-onnx --target h17 --model tests/models/dncnn20_fp16.onnx --out-dir out/
 
 # Simulate bit-exactly against Vane/Spec/Machine.lean
 vane sim-hwx --hwx out/program.hwx --input input0.bin --out sim_out.bin
@@ -81,34 +82,44 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 
 | Skeptical Question | Where to Look |
 | --- | --- |
-| **Are the theorem statements real, not tautologies?** | Read the frozen top-level contracts in [`Vane/Spec/FrozenUnifiedChain.lean`](Vane/Spec/FrozenUnifiedChain.lean), [`Vane/Spec/FrozenCoreToHwx.lean`](Vane/Spec/FrozenCoreToHwx.lean), [`Vane/Spec/FrozenFusion.lean`](Vane/Spec/FrozenFusion.lean), and [`Vane/Frontend/VerifiedOp.lean`](Vane/Frontend/VerifiedOp.lean). |
-| **Could a PR silently weaken a spec or theorem?** | Every spec &amp; semantic file is SHA-256 pinned in [`spec-pins.sha256`](spec-pins.sha256), and every required theorem's transitive dependency closure is SHA-256 pinned in [`Test/Audit.lean`](Test/Audit.lean). |
-| **Are there hidden `sorry`s, axioms, or `native_decide`?** | [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) checks every `Vane.*` + `Main` `.olean` constant against standard axioms only (`propext`, `Classical.choice`, `Quot.sound`) and rejects forbidden syntax/macro/elab/`bv_decide`/`import all` escapes, while [`flake.nix`](flake.nix) replays every declaration through the independent Lean kernel (`leanchecker Vane Vane.Proofs Main`). |
-| **Could the CLI bypass verification when writing `.hwx`?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole disk writer and only accepts sealed `VerifiedUnifiedChain` tokens (private `mk`); [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) pins its exact public API and rejects any other disk write or subprocess spawn in `Vane.*` + `Main`. |
-| **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit --tcb-and-pins`) pins its real `.olean` transitive import closure to `Init.*` plus just 5 low-level modules (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and `sha256sum -c spec-pins.sha256` cross-checks all spec pins. |
+| **Are the theorem statements real, not tautologies?** | Read the frozen top-level end-to-end contract in [`Vane/Spec/FrozenE2E.lean`](Vane/Spec/FrozenE2E.lean) (`S_compileOnnxBytes_e2e_sound`), whole-graph FP16 ONNX semantics in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean) (`evalOnnxBytes`), and the unbroken proof in [`Vane/Proofs/E2E.lean`](Vane/Proofs/E2E.lean) (`compileOnnxBytes_e2e_sound`), layered over [`Vane/Spec/FrozenUnifiedChain.lean`](Vane/Spec/FrozenUnifiedChain.lean). |
+| **Could a PR silently weaken a spec or theorem?** | 66 spec, TCB, CLI, governance, Go runner, ORT-diff, and ONNX fixture files are SHA-256 pinned in [`spec-pins.sha256`](spec-pins.sha256), and [`Test/Audit.lean`](Test/Audit.lean) pins the single transitive closure SHA-256 digest of `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (stopping only at `compileOnnxBytes`). [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`) differentially tests `evalOnnxBytes` / `sim-hwx` against ONNX Runtime. |
+| **Are there hidden `sorry`s, axioms, or `native_decide`?** | [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`) checks every `Vane.*` + `Main` `.olean` constant against standard axioms only (`propext`, `Classical.choice`, `Quot.sound`), rejects `axiom`, `opaque`/`partial`, `unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, syntax/macro/elab/`bv_decide`, and unauthorized `import all` / `Lean.Loop.forIn`, while [`flake.nix`](flake.nix) replays every declaration through the independent Lean kernel (`leanchecker Vane Vane.Proofs Main`). |
+| **Could the CLI bypass verification when writing `.hwx`?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole compiler disk writer and exports only `writeVerifiedUnifiedChain`, accepting sealed `VerifiedUnifiedChain` tokens (`private mk`, carrying proof `stageHwxEq` that `unifiedChainKindSlotHwx? kind i = some stageHwx[i].hwx`); [`Test/Audit.lean`](Test/Audit.lean) pins its exact public API and rejects any other disk write or subprocess spawn in `Vane.*` + `Main` (except `sim-hwx`'s raw output write in [`Vane/Cli/Inspect.lean`](Vane/Cli/Inspect.lean)). |
+| **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit --tcb-and-pins`) pins its real `.olean` transitive import closure to `Init.*` plus the frozen 6-module verifier TCB (`Vane.Verify` plus 5 low-level modules: `Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and `sha256sum -c spec-pins.sha256` cross-checks all 66 pins. |
 | **Does `Machine.lean` actually match real M4/M5 silicon?** | Check [`Vane/Spec/Machine.lean`](Vane/Spec/Machine.lean) + [`Vane/Spec/ConcurrentMachine.lean`](Vane/Spec/ConcurrentMachine.lean) against [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md) (byte-identical `sim-hwx` vs. Linux `accel/ane` runs on M4 `h16` &amp; M5 `h17`, pinned to `Machine.lean`'s SHA-256), or run `vane sim-hwx` + `vane-runner run-chain` on your own hardware. |
 
 <details>
-<summary><strong>Semantic boundaries &amp; fusion tiers</strong></summary>
+<summary><strong>Semantic boundaries &amp; bit-exact fusion</strong></summary>
 
-- **Fail-closed verification:** Every compilation path (`compile-onnx`, `compile-graph`, and single-op `compile-*`) runs unconditional translation validation (`validateCoreToAne` + `finalizeAneCompile`). When raw graph inputs feed views (`reshape`, `transpose`, `slice4D`, `hwConcat`) or `cSlice`/`cConcat`/`pack_out`, soundness holds bit-exactly under `EnvNeNorm` / `MultiDagInputsNeNorm` (all fp16 values except `-0.0` and `NaN`).
-- **Quantized ONNX boundary (`--quantize <int8|int4|pal4|pal2>`):** The 0-ULP formal guarantee is relative to the post-quantization CoreIR graph (`evalCoreFp16Outputs`); float weight quantization and k-means palette fitting happen in the frontend before the verified boundary.
-- **Hardware division &amp; transcendentals:** Runtime/constant `CoreOp.elemBinary .div` is verified 0-ULP against Vane's inverse-LUT model `peF16Binary .mul a (invLut b)` in `Vane/Spec/CoreFp16Sem.lean` (vs. exact fp16 reciprocal for `elemUnary (.scalarDiv c)`). Composite `log` (`log2(x) * ln2`) and `softplus` (`log2(exp(x) + 1) * ln2`) match ANE LUT saturation behavior (`±45440` on non-positive/overflow inputs).
-- **L1 fusion tiers:** Bit-exact L1 fusions (`Conv + Act` with `isBitExactConvAct`, bounded 4D `MatMul + Transpose [0, 1, 3, 2]`) compose end-to-end pre-fusion (`S_e2e_strict_verified_fused_concurrent`). Value-changing/NaN-sensitive L1 fusions (`Conv + BatchNorm`, `Conv + Add(bias)`, `SiLU`, `MatMul + scalar Mul/Div`, shifted-LUT `Conv + Act`, 3D `MatMul + Transpose [0, 2, 1]`) preserve `WellFormed` and satisfy exact rational (`Rat`) algebraic soundness (backed by kernel-checked firing witnesses). Pass `--no-fuse` to disable all L1 fusions.
-- **Buffer donation:** Formally verified (`runProgramConcurrentDonated`) and validated byte-identically on distinct Linux ABI v3 surfaces (ABI v3 does not yet expose physical input/output BO aliasing).
+- **Single unbroken E2E pipeline:** `vane compile-onnx` compiles self-contained static-shape FP16 `.onnx` bytes via `compileOnnxBytes`, running only passes composed into `compileOnnxBytes_e2e_sound`: `fuseConvActBitExactCore` → `dce` → `viewSimplify` → `lowerCoreToAne` → `VerifiedUnifiedChain`.
+- **Explicit FP16 / ANE `neNorm` domain:** `compileOnnxBytes_e2e_sound` makes `InputsNonNaN` and `InputsNeNorm` (no `NaN` / no `-0.0`) explicit conditional preconditions keyed on `requires_non_nan_inputs` and `requires_ne_norm_inputs` in `chain.json`. `vane-runner` enforces those flags on runtime inputs and requires `verification == "semantic"`.
+- **Bit-exact L1 `Conv+Act` fusion:** `fuseConvActBitExactCore` fuses `Conv + Act` only when `isBitExactConvAct` holds (`Conv + Relu`/`Clip`/`Sigmoid`/`HardSigmoid(alpha ≥ 0.2, 0.5)`), preserving `0 ULP` equivalence end-to-end; non-bit-exact pairs (such as `Conv + HardSigmoid(1/6, 0.5)` inside `HardSwish`) stay unfused at `0 ULP`.
+- **Offline preprocessing boundary:** Lossy or host-`Float64` preprocessing (`FP32 → FP16` weight casting, `BatchNorm` folding into `Conv`) lives outside `vane` before the verified FP16 ONNX boundary, and [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`) validates `evalOnnxBytes` and `sim-hwx` against ONNX Runtime.
 
 </details>
 
-## Supported Operators
+## Supported Operators &amp; Models
 
-| Category | Supported on M4 (`h16`) &amp; M5 (`h17`) |
+### End-to-End Verified `compile-onnx` Operators (15 ONNX Ops)
+
+All 15 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`:
+
+| Category | End-to-End Verified in `vane compile-onnx` |
 | --- | --- |
-| **Convolutions &amp; Linear** | `kh×kw` dense &amp; depthwise fp16 conv (stride 1/2, same/valid), 2D `Linear`/`Gemm`, all 9 native quantized &amp; palettized formats (`int8`, `uint8`, `int4`, `uint4`, `pal1`–`pal8`) with per-tensor/per-channel scales, zero points, exact `biasShift`, and fused ReLU or 128-byte LUT |
-| **Elementwise (PE)** | 1-source unary/scalar/chain ops (`abs`, `square`, `linear`, `sadd`–`sdiv`, composite `log`/`softplus`), 2-source 2D/3D/4D broadcasted binary ops (`add`, `sub`, `rsub`, `mul`, `max`, `min`, `div`), materialized 4D constants (including `W > 128`) |
-| **Activations (NE LUT)** | All 25 standalone &amp; fused NE activations: `copy`, `relu`, and 23 mathematically generated 128-byte LUTs (`gelu`, `silu`, `sigmoid`, `tanh`, `scaled_tanh`, `erf`, `elu`, `exp`, `exp2`, `log2`, `sqrt`, `rsqrt`, `inverse`, `relu6`, `clip`, …) |
-| **Pooling, Reduction &amp; Norm** | 4D PE/NE `max`/`avg` pooling, 2D/3D/4D PE/NE reductions (`sum`, `mean`, `max`, `min`, `l1`, `sum_square`, `l2`, `inv_sum`, `rsqrt_sum_square`, `rsqrt_mean_square`), `Softmax`, `LayerNorm`, `RMSNorm` |
-| **Views &amp; Attention** | 2D/3D/4D `reshape` (zero-copy no-op elision), `transpose`, `slice`, `concat`, `split`, native 3D `[H, M, K]` &amp; batched 4D `matmul`, multi-head SDPA, full Transformer blocks |
-| **Large-Graph Scaling** | Spatial H-strip &amp; W-strip splitting (2 MiB rolling L2), SOK channel splitting (`Cout > 512`), multi-output packed surfaces, `--partition` DAG chaining, `--spatial-tile` 2D windowed tiling |
+| **Activations** | `Relu`, `Clip` (ReLU6 `[0, 6]` &amp; general finite FP16 bounds), `Sigmoid`, `HardSigmoid` (`alpha > 0`, `beta = 0.5`), `HardSwish` |
+| **Elementwise (PE)** | `Sub`, `Add`, `Mul` (same-shape &amp; NumPy right-aligned broadcasting) |
+| **Convolutions &amp; Linear** | `Conv` (1×1 / 3×3 / general `kh×kw` dense &amp; depthwise, optional bias, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding, stride 1/2 incl. stride-2 SOK channel splits, plus bit-exact `Conv+Act` fusion), `Gemm` (static matvec `transB=1` with optional bias &amp; 2D dynamic `M×K @ K×N` with `transB=0`, exact finite non-zero FP16 `alpha`, incl. multi-slice `M > 16`) |
+| **Pooling &amp; Structure** | `GlobalAveragePool` (incl. wide-channel `C > 384` split), `MaxPool`, `AveragePool` (incl. `ceil_mode ∈ {0, 1}` &amp; `count_include_pad`), `Concat` (`axis ∈ {1, -3}`), `Flatten` (`[1, C, 1, 1] → [1, C]`) |
+| **Large-Graph Scaling** | `--placement auto\|l2\|dram`, `--strip-height off\|auto\|N` (2 MiB rolling L2 H-strips), `--allow-w-strip` (W-strips), `--partition off\|auto\|N` (DAG chaining), `--spatial-tile off\|GyxGx` (2D windowed tiling), and automatic SOK channel splits |
+
+### Verified End-to-End ONNX Models &amp; Examples
+
+- **Pinned CI fixtures ([`tests/models/`](tests/models/)):** `relu_fp16.onnx`, `dncnn20_fp16.onnx`, `mobilenetv2_compact_fp16.onnx`, `resnet18_compact_fp16.onnx`, `mobilenet_v3_compact_fp16.onnx`, and `inception_compact_fp16.onnx` — verified `0 ULP` across `evalOnnxBytes`, `sim-hwx`, `ort-diff`, and live M5 Air (`h17`) silicon (`relu_fp16` and `dncnn20_fp16` also verified on M4 Air `h16`).
+- **Pretrained ImageNet-1K CNNs (out-of-git, BN-folded FP16):** MobileNetV2-1.0, ResNet-18, ResNet-50, MobileNetV3-Small, MobileNetV3-Large, GoogLeNet, and SqueezeNet 1.1 — all 7/7 verified `0 ULP` (`0/1,000` active FP16 diffs, `0/64,000` byte diffs vs. `vane sim-hwx`, clean `journalctl -k`) on live M5 Air (`h17`) in [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md).
+- **2D Dynamic `Gemm` workload ([`examples/courtyard`](examples/courtyard/README.md)):** `[12, 96] @ [96, 4096]` (`alpha = 0.03125`) compiled via `vane compile-onnx` and verified `0 ULP` on live M5 Air (`h17`).
+
+> **Additional backend primitives (queued for future E2E milestones):** The underlying verified `CoreIR ↔ HWX` backend, `Vane/Spec/Machine.lean`, and 6-module safety verifier also implement and silicon-verify additional primitives — including `Softmax`, `LayerNorm`, `RMSNorm`, native quantized/palettized weights (`int8`, `uint8`, `int4`, `uint4`, `pal1`–`pal8`), 23 NE LUT activations (`gelu`, `silu`, `tanh`, `erf`, `exp`, `sqrt`, `rsqrt`, …), general views (`transpose`, `slice`, `split`), batched 3D/4D `matmul`, multi-head SDPA, and Transformer blocks. These are **not** yet exposed through `vane compile-onnx` and are queued for future Lane A → Lane B E2E milestones in [`VerifyRoadmap.md`](VerifyRoadmap.md).
 
 ## CLI Reference
 
@@ -118,49 +129,37 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 ### `vane` (Lean 4 Compiler, Verifier &amp; Simulator)
 
 ```bash
-# Single-op compilers (fp16 or --weight-format int8|uint8|int4|uint4|pal1..pal8)
-vane compile-conv1x1 --target h17 --h 16 --w 32 --cin 64 --cout 64 --weights w.bin --bias b.bin --act gelu --out-dir out/
-vane compile-conv3x3 --target h17 --mode dense --h 16 --w 32 --cin 64 --cout 64 --stride 1 --pad same --weights w.bin --bias b.bin --act silu --out-dir out/
-vane compile-linear  --target h17 --m 16 --k 64 --n 64 --weights w.bin --bias b.bin --out-dir out/
-vane compile-pe      --target h17 --op add --h 8 --w 16 --c 4 --z-h 1 --z-w 1 --z-c 4 --out-dir out/
-vane compile-lut     --target h17 --act tanh --h 16 --w 32 --c 8 --out-dir out/
-vane compile-pool    --target h17 --op max --h 16 --w 16 --c 8 --kh 2 --kw 2 --sh 2 --sw 2 --pad valid --out-dir out/
-vane compile-reduce  --target h17 --op sum --h 8 --w 16 --c 4 --axes w --out-dir out/
-vane compile-view    --target h17 --op transpose --h 8 --w 16 --c 4 --perm 0,1,3,2 --out-dir out/
-vane compile-matmul  --target h17 --b 2 --m 16 --k 32 --n 16 --out-dir out/
+# Compile a self-contained static-shape FP16 ONNX model to a sealed chain bundle
+vane compile-onnx --target <h16|h17> --model <path> [--placement auto|l2|dram] \
+                  [--strip-height <off|auto|N>] [--partition <off|auto|N>] \
+                  [--spatial-tile <off|GyxGx>] [--allow-w-strip] --out-dir <dir>
 
-# Graph & ONNX compilation (unconditionally fail-closed verified)
-vane compile-graph --spec vec_graph/graph_resolved.json --out-dir out_graph/
-vane compile-onnx  --target h17 --model model.onnx [--safetensors weights.safetensors] [--quantize int8|int4|pal4|pal2] [--partition auto] [--spatial-tile 2x2] --out-dir out_onnx/
+# Re-verify HWX container, LOAD sections, and whole-program S1–S5 safety
+vane validate --hwx <path> [--check-tasks]
 
-# Inspect, simulate & validate
-vane inspect-safetensors --file weights.safetensors --json
-vane sim-hwx  --hwx out_graph/program.hwx --input vec_graph/input0.bin --out sim_out.bin
-vane validate --hwx out_graph/program.hwx --check-tasks
+# Simulate a compiled HWX program bit-exactly against Vane/Spec/Machine.lean
+vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>
 ```
 
-### `vane-runner` (Go Device Runner &amp; Reference Harness)
+### `vane-runner` (Minimal Go Linux `accel/ane` ABI v3 Device Runner)
 
 ```bash
 # Probe Linux accel/ane ABI v3 devices
-vane-runner probe --json
+vane-runner probe [--abi N] [--device PATH] [--json]
 
-# Generate deterministic test vectors & Q15.16 / float64 references
-vane-runner gen-conv1x1 --h 16 --w 32 --cin 64 --cout 64 --bias --act gelu --seed 1 --out-dir vec1x1/
-vane-runner gen-conv3x3 --mode dense --h 16 --w 32 --cin 64 --cout 64 --stride 1 --pad same --bias --act silu --seed 1 --out-dir vec3x3/
-vane-runner gen-pe      --op add --h 8 --w 16 --c 4 --z-h 1 --z-w 1 --z-c 4 --seed 1 --out-dir vec_pe/
-vane-runner gen-lut     --act tanh --h 16 --w 32 --c 8 --lut-bin out_lut/lut.bin --seed 1 --out-dir vec_lut/
-vane-runner gen-graph   --spec graph.json --seed 1 --out-dir vec_graph/ --json
+# Execute a semantically verified chain.json (v2) on Linux accel/ane ABI v3
+# (--in-place uses 16 KiB aligned mmap; --alt-input checks multi-input determinism)
+vane-runner run-chain --chain out/chain.json --input input0.bin [--alt-input input0_alt.bin] \
+                      [--output-out actual.bin] [--expected sim_out.bin] [--runs 4] [--warmup 1] \
+                      [--in-place] [--pipeline] [--atol 1e-3] [--rtol 1e-3] [--max-ulp 0] \
+                      [--device PATH] [--json] [--json-out report.json]
 
-# Execute unified chains or single HWX programs (copy or 16 KiB --in-place mmap; --alt-input checks multi-input determinism)
-vane-runner run-chain --chain out_onnx/chain.json --input input0.bin --output-out actual.bin --runs 4
-vane-runner run --hwx out_graph/program.hwx --input vec_graph/input0.bin --alt-input vec_graph_alt/input0.bin --output-out actual.bin --runs 4
-
-# Compare strided fp16 outputs against reference
-vane-runner compare-surface --manifest out_graph/manifest.json --actual actual.bin --expected vec_graph/expected_q1516.bin --atol 1e-2 --rtol 1e-2 --json
+# Compare strided FP16 surface outputs against a reference surface using manifest.json
+vane-runner compare-surface --manifest out/manifest.json --actual actual.bin --expected sim_out.bin \
+                            [--atol 1e-3] [--rtol 1e-3] [--max-ulp 0] [--json]
 ```
 
-### Building Without Nix (Lean 4 + Go 1.22+)
+### Building Without Nix (Lean 4 + Go 1.22+ + Python `onnxruntime`/`numpy`)
 
 ```bash
 lake build && lake exe vane-test
@@ -171,6 +170,7 @@ sha256sum -c spec-pins.sha256
 LEAN_PATH=.lake/build/lib/lean leanchecker Vane Vane.Proofs Main
 lake shake Vane Vane.Proofs Main && lake shake Test.Main && lake shake Test.Audit
 go test -race -v ./...
+python3 tests/ort_diff_test.py --vane .lake/build/bin/vane --repo-root .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 ```
 
@@ -178,18 +178,20 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 
 ## Examples
 
-- [Courtyard relighting](examples/courtyard/README.md) compares Vulkan and H17 producers for a shared lighting workload.
+- [Courtyard relighting](examples/courtyard/README.md) compares Vulkan and H17 producers for a shared lighting workload compiled via `vane compile-onnx` (2D dynamic `Gemm` `[12, 96] @ [96, 4096]`).
 
 ## Repository Map
 
 | Path | Role |
 | --- | --- |
-| [`Vane/Spec/`](Vane/Spec/) | Frozen bit-exact machine semantics (`Machine.lean`, `ConcurrentMachine.lean`), frozen theorem statements, and hardware [`EVIDENCE.md`](Vane/Spec/EVIDENCE.md) |
-| [`Vane/Verify.lean`](Vane/Verify.lean) | Independent 5-module static safety verifier (TCB) for S1–S5 bounds, tiling, and hazard freedom |
-| [`Vane/Frontend/`](Vane/Frontend/) | Lean 4 ONNX/SafeTensors frontend and proof-gated `VerifiedOp` lowering |
-| [`Vane/Proofs/`](Vane/Proofs/) | Kernel-checked soundness proofs (0 `sorry`, standard axioms only, SHA-256 closure-audited) |
+| [`Vane/Spec/`](Vane/Spec/) | Frozen bit-exact machine semantics (`Machine.lean`, `ConcurrentMachine.lean`), whole-graph FP16 ONNX semantics (`OnnxGraphSem.lean`), frozen top-level theorem (`FrozenE2E.lean`), and hardware [`EVIDENCE.md`](Vane/Spec/EVIDENCE.md) |
+| [`Vane/Verify.lean`](Vane/Verify.lean) | Independent 6-module static safety verifier TCB (`Verify`, `Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`) for S1–S5 bounds, tiling, and hazard freedom |
+| [`Vane/Frontend/`](Vane/Frontend/) | Self-contained Lean 4 ONNX protobuf parser (`Onnx.lean`) and E2E-verified lowering (`Lower.lean`) |
+| [`Vane/Proofs/`](Vane/Proofs/) | Kernel-checked soundness proofs including unbroken `compileOnnxBytes_e2e_sound` (`E2E.lean`), 0 `sorry`, standard axioms only |
 | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) | Sole authorized disk writer for sealed `VerifiedUnifiedChain` bundles (checked by `vane-audit`) |
-| [`cmd/vane-runner/`](cmd/vane-runner/) | Zero-dependency Go Linux `accel/ane` device runner and independent reference harness |
-| [`Test/Audit.lean`](Test/Audit.lean) | Compiled `.olean` proof, closure-hash, TCB, ONNX-seal, CLI-emit, dead-code, and `spec-pins.sha256` / `EVIDENCE.md` auditor (`vane-audit`) |
+| [`cmd/vane-runner/`](cmd/vane-runner/) | Minimal zero-dependency Go Linux `accel/ane` ABI v3 device runner (`probe`, `run-chain`, `compare-surface`) |
+| [`tests/models/`](tests/models/) &amp; [`tests/ort_diff_test.py`](tests/ort_diff_test.py) | 6 pinned FP16 ONNX fixtures and ONNX Runtime differential test suite (`ort-diff`) |
+| [`spec-pins.sha256`](spec-pins.sha256) | SHA-256 pin table locking 66 spec, TCB, CLI, governance, runner, ORT-diff, and model fixture files |
+| [`Test/Audit.lean`](Test/Audit.lean) | Compiled `.olean` auditor (`vane-audit`): single `compileOnnxBytes_e2e_sound` closure hash, boundary/TCB/ONNX-seal/CLI-emit/loop guards, `spec-pins.sha256` + `EVIDENCE.md`, and dead-code check |
 
-See [ROADMAP.md](ROADMAP.md) for milestone history and upcoming work, and [AGENTS.md](AGENTS.md) for contributor & CI guidelines. Licensed under [MIT](LICENSE).
+See [VerifyRoadmap.md](VerifyRoadmap.md) for the v3 end-to-end verification architecture and completed milestones, [ROADMAP.md](ROADMAP.md) for broader project history and upcoming work, and [AGENTS.md](AGENTS.md) for contributor &amp; CI guidelines. Licensed under [MIT](LICENSE).

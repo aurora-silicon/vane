@@ -17,9 +17,6 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Onnx
-open Vane.Frontend.Lower
 
 /-- Build a 6-layer camera-denoise-shaped CNN (`3 -> 32 -> 32 -> 32 -> 32 -> 32 -> 3`,
     five 3x3 stride-1 conv+ReLU layers followed by a 1x1 projection) for spatial H-strip tests. -/

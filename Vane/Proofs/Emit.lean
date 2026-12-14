@@ -560,6 +560,11 @@ theorem peReduceAxes_element_conservation (c h : Nat) (reduceC reduceH : Bool) :
     · simp only [peReduceAxes, hlt, ↓reduceIte, Nat.mul_one, Nat.mul_comm]
     · simp only [peReduceAxes, hlt, ↓reduceIte, Nat.one_mul, Nat.mul_one]
 
+/-- Exact `(sH, sD)` values of `peReduceAxes c h false true` (HW global reduction). -/
+theorem peReduceAxes_false_true (c h : Nat) :
+    (peReduceAxes c h false true).sH = h ∧ (peReduceAxes c h false true).sD = 1 :=
+  ⟨rfl, rfl⟩
+
 -- ============================================================================
 -- 4D. Engine Family 4: `dmaView` → Verifier Soundness
 -- ============================================================================

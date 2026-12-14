@@ -66,6 +66,7 @@ type TileSpec struct {
 // TileManifest describes a 2D spatially tiled ABI v3 HWX execution grid.
 type TileManifest struct {
 	Version              int               `json:"version"`
+	Verification         string            `json:"verification,omitempty"`
 	RequiresNonNaNInputs bool              `json:"requires_non_nan_inputs,omitempty"`
 	RequiresNeNormInputs bool              `json:"requires_ne_norm_inputs,omitempty"`
 	Input                TileTensorSpec    `json:"input"`
@@ -205,14 +206,21 @@ func ValidateTileManifest(m *TileManifest) error {
 	if m.Version != TileManifestVersion {
 		return fmt.Errorf("tile manifest version %d unsupported (expected %d)", m.Version, TileManifestVersion)
 	}
+	if m.Verification != ChainVerificationSemantic {
+		return fmt.Errorf("tile manifest invalid verification %q (expected %q)", m.Verification, ChainVerificationSemantic)
+	}
 	if _, _, _, err := checkedSurfaceLayout(m.Input.C, m.Input.H, m.Input.W, m.Input.RowStride); err != nil {
 		return fmt.Errorf("tile manifest input: %w", err)
 	}
 	if _, _, _, err := checkedSurfaceLayout(m.Output.C, m.Output.H, m.Output.W, m.Output.RowStride); err != nil {
 		return fmt.Errorf("tile manifest output: %w", err)
 	}
-	if _, err := normalizeBorderMode(m.BorderMode); err != nil {
+	bm, err := normalizeBorderMode(m.BorderMode)
+	if err != nil {
 		return fmt.Errorf("tile manifest: %w", err)
+	}
+	if bm != TileBorderZero {
+		return fmt.Errorf("tile manifest: border_mode %q is unverified on verified spatial tiles (only %q is supported)", bm, TileBorderZero)
 	}
 	if len(m.Programs) == 0 {
 		return errors.New("tile manifest must declare at least 1 program")
@@ -711,7 +719,7 @@ func ExecuteTiled(
 		resolvedAltInput = opts.AltInput
 	}
 
-	// Phase 1: Host-side HWX loading and chip consistency validation before opening any fd.
+	// Phase 1: Host-side HWX/manifest loading and chip consistency validation before opening any fd.
 	type preparedProgram struct {
 		spec     TileProgramSpec
 		asset    hwxAsset
@@ -721,6 +729,8 @@ func ExecuteTiled(
 	prepared := make([]preparedProgram, len(manifest.Programs))
 	progByName := make(map[string]int, len(manifest.Programs))
 	var expectedChip uint32
+	effReqNonNaN := manifest.RequiresNonNaNInputs
+	effReqNeNorm := manifest.RequiresNeNormInputs
 	for i, ps := range manifest.Programs {
 		progByName[ps.Name] = i
 		_, _, inBytes, err := checkedSurfaceLayout(manifest.Input.C, ps.InH, ps.InW, 0)
@@ -743,11 +753,33 @@ func ExecuteTiled(
 				ps.Name, asset.expectedChip, expectedChip, manifest.Programs[0].Name)
 		}
 
+		if ps.Manifest != "" {
+			manPath := resolveRelativePath(manifest.BaseDir, ps.Manifest)
+			progMeta, err := LoadStageManifestMeta(manPath)
+			if err != nil {
+				return nil, TiledReport{}, fmt.Errorf("program %q: %w", ps.Name, err)
+			}
+			effReqNonNaN = effReqNonNaN || progMeta.RequiresNonNaNInputs
+			effReqNeNorm = effReqNeNorm || progMeta.RequiresNeNormInputs
+		}
+
 		prepared[i] = preparedProgram{
 			spec:     ps,
 			asset:    asset,
 			inBytes:  inBytes,
 			outBytes: outBytes,
+		}
+	}
+
+	// Validate full-frame primary/alt inputs against effective FP16 preconditions
+	// (OR across chain.json and every tile program's manifest.json) BEFORE opening
+	// any /dev/accel device or loading any HWX program onto the ANE.
+	if err := ValidateFP16Inputs([][]byte{resolvedInput}, effReqNonNaN, effReqNeNorm, "tile input"); err != nil {
+		return nil, TiledReport{}, err
+	}
+	if resolvedAltInput != nil {
+		if err := ValidateFP16Inputs([][]byte{resolvedAltInput}, effReqNonNaN, effReqNeNorm, "tile alt-input"); err != nil {
+			return nil, TiledReport{}, err
 		}
 	}
 

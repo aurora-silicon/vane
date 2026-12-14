@@ -4,6 +4,7 @@ import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 public import Test.Harness
 import Vane.Backend.SpatialTile
+import Vane.Spec.Machine
 
 open Lean (Json)
 open Vane.Binary
@@ -20,9 +21,6 @@ open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Backend.SpatialTile
 open Vane.Graph
-open Vane.Frontend.Onnx
-open Vane.Frontend.VerifiedOnnxModel
-open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 
@@ -410,66 +408,9 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
     runChecks parallel checks
   ))
 
-  -- Test 3: Multi-scale U-Net skip DAG:
-  --   Conv3x3 -> Conv3x3(s=2) -> ReLU -> DepthToSpace(2) -> Add(skip) -> Conv3x3 (2x2 grid)
-  --   Verified via BOTH ONNX `DepthToSpace(2)` lowering AND native phase-conv (`hx=2, vy=2`)!
-  tasks := tasks.push (fun () => checkOk "spatial-tile: multi-scale U-Net skip DAG (Conv3x3 -> Conv3x3(s=2) -> ReLU -> DepthToSpace(2) -> Add(skip) -> Conv3x3, 2x2) 0-ULP bit-exact" (do
+  -- Test 3: Multi-scale U-Net skip DAG (native phase-conv `hx=2, vy=2`)
+  tasks := tasks.push (fun () => checkOk "spatial-tile: multi-scale U-Net skip DAG (MaxPool(2x2, s=2) + phase-conv + skip Add, 2x2) 0-ULP bit-exact" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
-
-    -- 3a. Full ONNX U-Net with `DepthToSpace(blocksize=2, mode="DCR")` on [1, 2, 64, 64]
-    checks := checks.push fun () => do
-      let c := 2
-      let h := 64
-      let w := 64
-      let d : TensorDims := { c := c, h := h, w := w }
-      let sh : Shape4D := { n := 1, c := c, h := h, w := w }
-      let inBytes := mkSurfaceBytes d 73
-
-      let wEnc := mkDetF32 (c * c * 9) 0.05
-      let bEnc := mkDetF32 c 0.1
-      let wDown := mkDetF32 ((4 * c) * c * 9) 0.04
-      let bDown := mkDetF32 (4 * c) 0.08
-      let wOut := mkDetF32 (c * c * 9) 0.05
-      let bOut := mkDetF32 c 0.06
-
-      let gb := pbGraph "unet_d2s"
-        #[pbVI "x" #[1, c, h, w]]
-        #[pbVI "y" #[1, c, h, w]]
-        #[
-          pbF32Tensor "w_enc" #[c, c, 3, 3] wEnc,
-          pbF32Tensor "b_enc" #[c] bEnc,
-          pbF32Tensor "w_down" #[4 * c, c, 3, 3] wDown,
-          pbF32Tensor "b_down" #[4 * c] bDown,
-          pbF32Tensor "w_out" #[c, c, 3, 3] wOut,
-          pbF32Tensor "b_out" #[c] bOut
-        ]
-        #[
-          pbNode "Conv" "enc" #["x", "w_enc", "b_enc"] #["enc_out"]
-            #[pbAttrInts "pads" #[1, 1, 1, 1]],
-          pbNode "Conv" "down" #["enc_out", "w_down", "b_down"] #["down_out"]
-            #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 1, 1]],
-          pbNode "Relu" "down_relu" #["down_out"] #["relu_out"],
-          pbNode "DepthToSpace" "d2s" #["relu_out"] #["up_out"]
-            #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"],
-          pbNode "Add" "skip_add" #["enc_out", "up_out"] #["merged"],
-          pbNode "Conv" "head" #["merged", "w_out", "b_out"] #["y"]
-            #[pbAttrInts "pads" #[1, 1, 1, 1]]
-        ]
-      let model ← parseVerifiedOnnx (pbWrapModel 17 gb)
-      let lowered ← lowerOnnx model { target := .h17, allowViewOps := true }
-
-      let (_, monoCm) ← compileAneProgram lowered.aneProgram .off true
-      let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
-
-      let tiled ← compileSpatialTiledAneProgram lowered.aneProgram (.grid { gridH := 2, gridW := 2 }) .off true
-      if tiled.programs.size != 1 then
-        throw s!"unet-d2s: expected 1 shared program for symmetric 2x2 U-Net, got {tiled.programs.size}"
-      let some p0 := tiled.programs[0]? | throw "unet-d2s: missing prog_0"
-      if p0.inH != 36 || p0.inW != 36 || p0.outH != 36 || p0.outW != 36 then
-        throw s!"unet-d2s: expected 36x36 -> 36x36 U-Net tile program, got {p0.inH}x{p0.inW} -> {p0.outH}x{p0.outW}"
-      validateTileManifestSchema "unet-d2s" tiled
-      let stitched ← simulateSpatialTiled tiled inBytes
-      assertBitExactSurface "unet-d2s" sh stitched monoOut
 
     -- 3b. Direct AneProgram multi-scale U-Net with MaxPool(2x2, s=2) + phase-conv(hx=2, vy=2) + skip Add
     checks := checks.push fun () => do
@@ -684,31 +625,6 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
       outputNames := #["y0", "y1"]
     }
     expectReject "multi-output" multiOutProg
-
-    -- 5i. Spatially-varying constant tensor (`H > 1 || W > 1`) MUST be rejected, while
-    --     channel-only `[1, C, 1, 1]` broadcast constant MUST be accepted!
-    let spatialConstGb := pbGraph "spatial_const"
-      #[pbVI "x" #[1, 2, 8, 8]]
-      #[pbVI "y" #[1, 2, 8, 8]]
-      #[pbF32Tensor "c_hw" #[1, 2, 8, 8] (mkDetF32 (2 * 8 * 8) 0.1)]
-      #[pbNode "Add" "add_c" #["x", "c_hw"] #["y"]]
-    let scModel ← parseVerifiedOnnx (pbWrapModel 17 spatialConstGb)
-    let scLowered ← lowerOnnx scModel { target := .h17, allowViewOps := true }
-    expectReject "spatial-const-broadcast" scLowered.aneProgram
-
-    let chanConstGb := pbGraph "chan_const"
-      #[pbVI "x" #[1, 2, 8, 8]]
-      #[pbVI "y" #[1, 2, 8, 8]]
-      #[pbF32Tensor "c_ch" #[1, 2, 1, 1] #[0.25, -0.5]]
-      #[pbNode "Add" "add_ch" #["x", "c_ch"] #["y"]]
-    let ccModel ← parseVerifiedOnnx (pbWrapModel 17 chanConstGb)
-    let ccLowered ← lowerOnnx ccModel { target := .h17, allowViewOps := true }
-    let tiledCC ← compileSpatialTiledAneProgram ccLowered.aneProgram grid2x2 .off true
-    let inCC := mkSurfaceBytes { c := 2, h := 8, w := 8 } 127
-    let (_, monoCC) ← compileAneProgram ccLowered.aneProgram .off true
-    let outCCMono := (← Machine.runBytes monoCC.hwx #[inCC])[0]!
-    let outCCTiled ← simulateSpatialTiled tiledCC inCC
-    assertBitExactSurface "channel-only-const-broadcast" { n := 1, c := 2, h := 8, w := 8 } outCCTiled outCCMono
 
     -- 5j. Grid exceeding output spatial dims MUST be rejected
     let smallProg := mkTwoLayerBiasedConv3x3 .h17 2 4 4

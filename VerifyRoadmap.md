@@ -1,0 +1,166 @@
+# Vane v3 Verification Roadmap (`wip/v3`)
+
+## 1. Goal & Threat Model
+
+**Goal:** Build a **single, unbroken, uncheatable end-to-end formal verification chain** from raw `.onnx` bytes to sealed `.hwx` bundles on Apple Neural Engine (`h16` / `h17`)—keeping the existing silicon-grounded `CoreIR ↔ HWX` backend intact—so that coding agents can drive lowering and optimization **hands-off** without human correctness review.
+
+**Threat Model (Lazy Clankers, Not Malicious Hackers):**
+We do not assume agents are trying to zero-day Lean's C++ kernel or escape Nix's sandbox. We assume agents are **lazy** and will take the shortest path to a green CI:
+
+1. Dropping `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`, `partial`, `@[implemented_by]`, `@[extern]`, or `@[csimp]` when a proof gets hard.
+2. Weakening a theorem statement, making `HardwareExecutes` uninhabited (vacuous progress), or mutating an unpinned transitive spec helper.
+3. Proving a helper function instead of the exact function `Main.lean` executes, or decoupling `stageHwx` written to disk from the `kind` proved in Lean.
+4. Routing around verification via an unverified CLI/serializer/runner path (or `import all` forging private constructors).
+5. Making `compileOnnxBytes` return `.error "unsupported"` on hard cases so soundness holds vacuously.
+6. Modifying a spec, audit, build, or runner file to match buggy code.
+
+**Core Design Principle:**
+Stop playing whack-a-mole across disconnected verified islands with ~110 intermediate closure hashes. Enforce **zero seams from Commit 1**:
+- **One** unbroken top-level theorem over the exact entrypoint `Main.lean` calls, proving **both progress and bit-exact correctness**.
+- **One** transitive closure hash on that single top-level theorem (stopping **only** at `compileOnnxBytes`) plus SHA-256 pinning of the spec, I/O, serializer, governance, and runner boundary.
+- **Keep** `Test/Audit.lean`'s real structural guards (`import all`, `Vane.Proofs` isolation, 6-module TCB closure, CLI write gate, dead-code check) while dropping the ~110 disconnected island hashes.
+- **Real `.onnx` models** in CI that must compile to `.ok`, match ONNX Runtime (ORT) against `evalOnnxBytes` on the declared valid input domain, and match `0 ULP` on `sim-hwx` and live M4/M5 silicon.
+
+---
+
+## 2. The Single Unbroken Top-Level Theorem
+
+From Commit 1 onward, **every commit on `wip/v3` must preserve one unbroken top-level theorem** in `Vane/Spec/FrozenE2E.lean` (proved in `Vane/Proofs/E2E.lean`), modeled directly on `S_unifiedChain_e2e_concurrent` (`Vane/Spec/FrozenUnifiedChain.lean`):
+
+```lean
+theorem compileOnnxBytes_e2e_sound
+    (rawOnnx : ByteArray) (opts : CompileOnnxOpts) (chain : VerifiedUnifiedChain) :
+    compileOnnxBytes rawOnnx opts = .ok chain →
+      SafeUnifiedChain chain ∧
+      ∀ inputs stepTraces,
+        ValidOnnxInputs rawOnnx opts inputs →
+        (unifiedChainRequiresNonNaNInputs chain = true → InputsNonNaN inputs) →
+        (unifiedChainRequiresNeNormInputs chain = true → InputsNeNorm inputs) →
+        ValidCompleteSchedule chain stepTraces →
+        ∃ outSurfs,
+          runUnifiedChainConcurrentOnnx chain inputs stepTraces = .ok outSurfs ∧
+          evalOnnxBytes rawOnnx opts inputs = .ok outSurfs
+```
+
+Key properties (closing vacuity, FP16/ANE `neNorm`, and `opts` loopholes):
+- **Progress + correctness (non-vacuous):** Over every valid input and every complete hardware schedule `ValidCompleteSchedule chain stepTraces` (as in `S_unifiedChain_e2e_concurrent`), execution **succeeds** (`∃ outSurfs, runUnifiedChainConcurrentOnnx ... = .ok outSurfs`) AND equals `evalOnnxBytes rawOnnx opts inputs`.
+- **Byte-tied `SafeUnifiedChain`:** Every stage/program HWX passes `validateHwx`, `verifyHwxTasksWithFootprints`, and `sealHwxWithTarget`, AND `VerifiedUnifiedChain` carries a proof (`stageHwxEq`) that `unifiedChainKindSlotHwx? kind i = some stageHwx[i].hwx` (so emitted HWX bytes cannot diverge from the verified `kind`).
+- **Explicit FP16 / ANE `neNorm` domain (resolving `Relu(NaN)` on Commit 1):** `CoreOp.lut .relu` executes `neRelu` (`neNorm` maps `-0.0 → +0.0` and `NaN → ±Inf`), whereas IEEE ONNX `Relu(NaN) = NaN`. Commit 1 makes `InputsNonNaN` / `InputsNeNorm` explicit conditional preconditions in `compileOnnxBytes_e2e_sound`, enforces those flags at runtime in `vane-runner`, and grounds `ORT ↔ evalOnnxBytes` differential tests on that exact declared domain (no silent `NaN` lie).
+- **`opts` visible to `evalOnnxBytes`:** `CompileOnnxOpts` is passed to `evalOnnxBytes` (and Commit 1 restricts `CompileOnnxOpts` to self-contained `.onnx` bytes with no external SafeTensors or shape overrides until explicitly modeled in `evalOnnxBytes`).
+
+### Strict `0 ULP` FP16 Boundary (Decided Up Front)
+- `evalOnnxBytes` defines **exact FP16 semantics** over static-shape FP16 ONNX models (FP16 inputs/weights + explicit quantized `dequantize` payloads; `Int64` shape tensors are pure integer math and allowed in Lean).
+- `Vane/Frontend/Onnx.lean` must explicitly **reject** unsupported protobuf features that would otherwise be silently dropped (specifically `AttributeProto.g` / `graphs` subgraph attributes and unsupported external-data / non-FP16 initializers).
+- Lossy or host-`Float64` preprocessing (`FP32 → FP16` weight casting, `BatchNorm` folding into `Conv` weights, post-training quantization) lives **outside** `vane` in an explicit ONNX→FP16-ONNX preprocessing step checked numerically against ORT.
+- Inside `compileOnnxBytes`, **no unproved pass may run** (no host-`Float64` `constFold`, no lossy `highFuse`/`coreFuse`, no `quantizePass`). Commit 1 ran only `dce` and `viewSimplify`; Milestones 3 and 6 composed bit-exact `fuseConvActBitExactCore` into `compileOnnxBytes_e2e_sound`. Any future optimization enters `compileOnnxBytes` only when composed into `compileOnnxBytes_e2e_sound`.
+
+---
+
+## 3. What Stays Intact vs. What Gets Cut in Commit 1
+
+### Kept Intact (Do Not Rewrite)
+- **`CoreIR ↔ HWX` backend & proofs:**
+  - `Vane/IR/{Graph,Ops,Semantics,Validate}.lean` and proved `0 ULP` IR passes (`DCE`, `ViewSimplify`, bit-exact `Fusion`).
+  - `Vane/Backend/*`, `Vane/VerifyChain.lean`, `Vane/VerifyTileView.lean`, `Vane/VerifiedHwx.lean`, `Vane/UnifiedChain.lean` (plus adding the `stageHwx` byte-equality proof in `VerifiedUnifiedChain`).
+  - `Vane/Proofs/{CoreIR,ViewSimplify,Fusion,CoreToHwx,BackendDag,BackendStripDag,BackendWStripDag,ConcurrentSync,DonatedConcurrent,MachineFootprint,VerifyChain,VerifyTileView,UnifiedChain}*`.
+- **Silicon-grounded hardware TCB (6 modules in `tcbAllowlist`):**
+  - `Vane/Spec/Machine.lean`, `Vane/Spec/ConcurrentMachine.lean`, `Vane/Spec/MachineMicroOp.lean`, `Vane/Spec/EVIDENCE.md`.
+  - Static safety verifier closure: `Vane/Verify.lean`, `Vane/Binary.lean`, `Vane/TaskStream.lean`, `Vane/Hwx.lean`, `Vane/Register.lean`, `Vane/Reach.lean`.
+  - `Test/VerifyHangZoo.lean` and the Go device runner (`vane-runner`).
+- **Protobuf decoder:** `Vane/Frontend/Onnx.lean` (hardened to reject subgraph attributes & external data; pinned in `spec-pins.sha256`).
+- **Non-theater structural guards in `Test/Audit.lean`:**
+  - `checkImportAllPure` (prevents `import all` forging `VerifiedUnifiedChain.mk`).
+  - `checkProofsIsolationPure`, `checkTcbClosurePure`, `checkForbiddenOleanExtPure` (blocks syntax/macro/elab/`bv_decide`), `checkCliFsWritesPure`, `checkCliEmitPublicPure`, `verifyEvidencePure`, `checkAllVaneFilesLoadedPure`, `auditDeadCode`.
+
+### Cut / Stripped in Commit 1 (Remove Theater & Disconnected Islands)
+- Disconnected per-op frontend islands: `Vane/Frontend/VerifiedOp*.lean` (Waves 1–6), `Vane/Frontend/VerifiedOnnxModel.lean`, `Vane/Proofs/VerifiedOp*.lean`, `Vane/Spec/FrozenVerifiedOp*.lean`.
+- Old unproved 3,548-line imperative `Vane/Frontend/Lower.lean` (replaced by a tiny clean `Lower.lean` for `Relu` proved directly against `OnnxGraphSem.lean`).
+- Legacy CLI compile subcommands (`Vane/Cli/Conv.lean`, `Vane/Cli/Ops.lean`, non-ONNX paths in `Vane/Cli/Graph.lean`) and public `writeVerifiedHwxBundle` in `Vane/Cli/Emit.lean`. Extract minimal pinned `compile-onnx`, `validate`, and `sim-hwx` entrypoints directly into `Main.lean` + `Vane/Cli/Emit.lean` (with JSON serialization either inlined in `Emit.lean` or pinned).
+- Intermediate closure-hash theater in `Test/Audit.lean`: drop the ~110 disconnected island hashes in `requiredClosureHashes`, keeping **one** top-level transitive closure hash for `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (stopping recursion **only** at `compileOnnxBytes`) so every transitive spec/TCB/IR/semantic dependency is cryptographically locked!
+- Update `Vane.lean`, `Vane/Proofs.lean`, `Vane/Proofs/UnifiedChain.lean`, `Test/Audit.lean` (`requiredMods`, `isAllowedPinPath`), and prune legacy ONNX test suites in `Test/Main.lean` (`ModelsE2E`, `OnnxFrontend`, `VerifiedOp*`, etc.) so `lake build` (`-DwarningAsError=true`), `lake-shake`, `vane-test`, and `auditDeadCode` stay 100% green on Commit 1.
+
+---
+
+## 4. The Uncheatable Trust Cage (Enforced from Commit 1)
+
+Every lazy shortcut is closed by a minimal mechanical check in `nix flake check`:
+
+| Lazy Cheat | Mechanical Defense (Commit 1) |
+| :--- | :--- |
+| `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide` | `Test/Audit.lean` (standard axioms `propext`, `Classical.choice`, `Quot.sound` only) + `leanchecker Vane Vane.Proofs Main`. |
+| `unsafe`, `partial` (`.opaqueInfo`), `@[implemented_by]`, `@[extern]`, `@[csimp]` in executable code | `Test/Audit.lean` audits every constant in **`Vane.*` + `Main`** (not `Init.*`) for all five. For `Lean.Loop.forIn` (`while` loops), allowlist only the existing frozen 6-module TCB + `Vane/Float16.lean` loops and ban `Lean.Loop.forIn` + `.opaqueInfo` everywhere else in `compileOnnxBytes`'s cone. |
+| `import all` forging private constructors (`VerifiedUnifiedChain.mk`) | Keep `checkImportAllPure` in `Test/Audit.lean` + `flake.nix`. |
+| `stageHwx` / `chain.json` / `manifest.json` / CLI arg tampering | `VerifiedUnifiedChain` proves `unifiedChainKindSlotHwx? kind i = some stageHwx[i].hwx` (`stageHwxEq`); remove `writeVerifiedHwxBundle`; pin `Main.lean`, `Vane/Cli/Emit.lean`, and all JSON/arg-parsing modules they import. |
+| `vane-runner` bypassing verification or preconditions | Harden Go `vane-runner` (`internal/ane/chain.go`, `tiled.go`, `cmd/vane-runner/main.go`): require `verification == "semantic"` (reject `""`), enforce `requires_non_nan_inputs` / `requires_ne_norm_inputs` on inputs at runtime, and reject unverified `"edge"` border mode on verified spatial tiles. |
+| Weakening `compileOnnxBytes_e2e_sound` or mutating any transitive spec helper | **Single transitive closure hash** on `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (stopping **only** at `compileOnnxBytes`) in `Test/Audit.lean` — automatically covers `OnnxGraphSem`, `FrozenE2E`, `FrozenUnifiedChain`, `Machine`, `ConcurrentMachine`, `MachineMicroOp`, `CoreFp16Sem`, `Verify` (all 6 modules), `UnifiedChain`, `Float16`, `Lut`, `IR/{Ops,Graph,Semantics,Validate}`, etc. |
+| Editing audit, CI, runner, or pinned files in Lane B | Pin in `spec-pins.sha256` (checked over repo root in `flake.nix`, extending `tcbSrc` or a dedicated check): `Main.lean`, `Vane/Cli/Emit.lean` (+ any imported arg/JSON modules), `Vane/Frontend/Onnx.lean`, `Vane/Spec/*`, the 6-module `Vane/Verify` TCB, `Test/Audit.lean`, `lakefile.toml`, `flake.nix`, and `cmd/vane-runner` + `internal/ane`. |
+| Mis-specifying a new ONNX op in `OnnxGraphSem.lean` | Lane A spec edits are human-reviewed **and** CI executes randomized differential tests comparing `evalOnnxBytes` directly against **ONNX Runtime (ORT)** on the declared valid input domain for every op in `OnnxGraphSem.lean`. |
+| Vacuity (`compileOnnxBytes _ := .error ...`) | Frozen corpus of real `.onnx` models in CI (`tests/models/`, also pinned in `spec-pins.sha256`) that **must** compile to `.ok`, match `evalOnnxBytes` vs ORT, match `0 ULP` vs `sim-hwx`, and pass live M4/M5 silicon runs (`0 ULP` + clean `journalctl -k`). |
+| Hardware-model gap (`Machine.lean` / `Vane.Verify` missing a silicon constraint) | Live M4 (`h16`) & M5 (`h17`) runner checks `0 ULP` vs `sim-hwx` and clean `journalctl -k` on every milestone/profiled model; any mismatch adds a new row to `Vane/Spec/EVIDENCE.md` and a regression to `Test/VerifyHangZoo.lean`. |
+
+---
+
+## 5. Two Strict PR Lanes (After Commit 1)
+
+1. **Lane A — Spec / Governance PR (human-reviewed, tiny):**
+   - Extends `Vane/Spec/OnnxGraphSem.lean` with **one** ONNX op (or updates a silicon rule in `Machine.lean` / `Vane/Verify.lean` + `EVIDENCE.md`, or updates `Test/Audit.lean` / `flake.nix` / `vane-runner`).
+   - Updates `spec-pins.sha256` (and the 1 top-level closure hash if the spec changed).
+   - Adds a randomized **ORT differential test** verifying `evalOnnxBytes` agrees with ONNX Runtime on the declared input domain for that op.
+   - Contains **no** lowering or backend optimization changes.
+2. **Lane B — Implementation / Optimization PR (hands-off clanker):**
+   - **Zero diffs allowed** to any file in `spec-pins.sha256` (enforced mechanically by CI).
+   - Implements lowering for an already-specified op, or adds/improves an IR/backend optimization.
+   - Must keep `compileOnnxBytes_e2e_sound` (with its unchanged top-level closure hash), `vane-audit`, `leanchecker`, `lake-shake`, Go tests, and all pinned `.onnx` corpus tests green (plus live M4/M5 `0 ULP` + latency measurement for optimization PRs).
+
+---
+
+## 6. Milestone Status on `wip/v3`
+
+### Milestone 0 — Roadmap & Adversarial Review — **Completed** (`aef7c8b`)
+- Committed `VerifyRoadmap.md` on `wip/v3` and hardened the trust-cage design via adversarial review before cutting code.
+
+### Milestone 1 — Uncheatable Single-Op End-to-End Slice (`Relu`) — **Completed** (`d72ccc3`)
+- Added `unifiedChainKindSlotHwx? kind i = some stageHwx[i].hwx` (`stageHwxEq`) byte-equality proof in `Vane/UnifiedChain.lean`, hardened `Vane/Frontend/Onnx.lean` against unsupported protobuf features, and stripped `vane-runner` to a minimal ABI v3 runner (`probe`, `run-chain`, `compare-surface`) enforcing `verification == "semantic"` and FP16 input precondition flags.
+- Added `Vane/Spec/OnnxGraphSem.lean`, `Vane/Spec/FrozenE2E.lean`, `Vane/Frontend/Lower.lean`, and `Vane/Proofs/E2E.lean` proving `compileOnnxBytes_e2e_sound` for `Relu`.
+- Removed disconnected `VerifiedOp*` islands, legacy CLI compile commands, and `writeVerifiedHwxBundle`; simplified `Test/Audit.lean` to the single transitive closure hash on `compileOnnxBytes_e2e_sound` plus all structural, `@[csimp]`, `.opaqueInfo`, and `Lean.Loop.forIn` guards.
+- Pinned `tests/models/relu_fp16.onnx` and verified `0 ULP` across `evalOnnxBytes`, `sim-hwx`, live M4 (`h16`), and live M5 (`h17`).
+
+### Milestone 2 — First Real End-to-End Model (`DnCNN-20`) — **Completed** (`a7b5958`)
+- Extended `OnnxGraphSem.lean` and `Lower.lean` with FP16 initializers, `Sub` (elementwise & NumPy right-aligned broadcasting), and `Conv` (dense/depthwise, optional bias, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding, strides) unbroken into `compileOnnxBytes_e2e_sound`.
+- Pinned `tests/models/dncnn20_fp16.onnx` (20× `Conv 3×3` + 19× `Relu` + `Sub`, 40 tasks) and verified `0 ULP` parity across `sim-hwx`, live M4 (`h16`), and live M5 (`h17`) with clean `journalctl -k`.
+- Added randomized ONNX Runtime differential test suite (`tests/ort_diff_test.py`) wired into `flake.nix` (`checks.ort-diff`) and pinned in `spec-pins.sha256`.
+
+### Milestone 3 — Hands-Off Lane B Optimization (`Conv + Relu` Fusion) — **Completed** (`64c7b10`)
+- Pure Lane B commit (**0 diffs** to any file in `spec-pins.sha256`) composing verified `Conv+Relu` fusion into `compileOnnxBytes` and threading its soundness proof through `compileOnnxBytes_e2e_sound` with an unchanged closure SHA-256.
+- Collapsed `tests/models/dncnn20_fp16.onnx` from 40 ANE tasks to 21 tasks (20 fused NE `conv+relu` + 1 PE `sub`), verified `0 ULP` on live M4 (`h16`) and M5 (`h17`) with clean `dmesg`.
+
+### Milestone 4 — MobileNetV2 Ops & Pretrained ImageNet Verification — **Completed** (`1779da7`)
+- Added `Add` (elementwise & broadcast), `Clip` (ReLU6 `[0, 6]` & general finite bounds with fused `Conv+ReLU6`), `GlobalAveragePool` (single-pass and wide-channel `C > 384` slice/reduce/concat split), `Flatten`, and static `Gemm` (`transB=1`, optional bias).
+- Pinned `tests/models/mobilenetv2_compact_fp16.onnx` (`C = 400` wide-channel GAP) and verified `0 ULP` vs. `sim-hwx` on live M5 Air (`h17`) alongside pretrained ImageNet-1K MobileNetV2-1.0 FP16 (median 0.64 ms, `0/1,000` active diffs after `peRedMul24` calibration in `Vane/Spec/Machine.lean`).
+
+### Milestone 5 — ResNet-18 / ResNet-50 Ops (`MaxPool`, `AveragePool`, Stride-2 SOK) — **Completed** (`3fa1980`..`40a7c38`)
+- Modularized `Vane/Proofs/E2E/` (`Surface`, `Supported`, `ValidateBridge`, `SimHelpers`, `Sim`, `E2E.lean`) and `Vane/Frontend/Lower.lean`, enabled 3×3 stride-2 SOK conv splitting, and added `MaxPool` & `AveragePool` E2E.
+- Pinned `tests/models/resnet18_compact_fp16.onnx` and verified `0 ULP` on live M5 Air (`h17`) across the compact fixture (median 0.145 ms), pretrained ImageNet-1K ResNet-18 (median 1.40 ms, `0/1,000` diffs), and pretrained ResNet-50 (median 4.93–4.97 ms, `0/1,000` diffs after `peRedMul24`).
+
+### Milestone 6 — MobileNetV3 / GoogLeNet / SqueezeNet Ops & Bit-Exact `Conv+Act` Fusion — **Completed** (`cc2dbc2`..`962d4f9`)
+- Added `Mul` (elementwise & broadcast), `Sigmoid`, `HardSigmoid`, `HardSwish`, `Concat` (`axis ∈ {1, -3}`), `MaxPool`/`AveragePool` `ceil_mode ∈ {0, 1}`, and generalized bit-exact `Conv+Act` fusion (`fuseConvActBitExactCore`), bringing `compile-onnx` to 15 E2E-verified ONNX ops.
+- Pinned `tests/models/mobilenet_v3_compact_fp16.onnx` and `tests/models/inception_compact_fp16.onnx` and extended `tests/ort_diff_test.py`.
+- Verified `0 ULP` (`0/1,000` active FP16 diffs, `0/64,000` byte diffs vs. `sim-hwx`, clean `journalctl -k`) on live M5 Air (`h17`) across both compact fixtures and all 7 pretrained ImageNet-1K CNNs (`MobileNetV2-1.0`, `ResNet-18`, `ResNet-50`, `MobileNetV3-Small`, `MobileNetV3-Large`, `GoogLeNet`, `SqueezeNet 1.1`; 15/15 runs in `Vane/Spec/EVIDENCE.md`).
+
+### General 2D Dynamic `Gemm` & `examples/courtyard` Migration — **Completed** (`819c4bf`..`defe447`)
+- Added 2D matrix surface lifting and general 2D dynamic `Gemm` (`[M, K] @ [K, N]`, `transA=0, transB=0`, exact finite non-zero FP16 `alpha`, including multi-slice `M > 16`) lowered to `CoreOp.matmul` with unbroken E2E proof.
+- Migrated `examples/courtyard` (`[12, 96] @ [96, 4096]`, `alpha = 0.03125`) onto `vane compile-onnx` with zero regression; added ORT differential tests and verified 10/10 probes (297,888 FP16 elements / 595,776 bytes) at `0 ULP` on live M5 Air (`h17`).
+
+### Future Milestones — Real-Model-Driven Op Expansion (Upcoming)
+- Pick the next concrete target model (e.g., U-Net / camera-denoise, quantized ONNX `DequantizeLinear`, or SDPA / Transformer blocks using `Softmax`, `LayerNorm`, `RMSNorm`, `MatMul`, `Transpose`, `Reshape`), list only the ops it actually needs, and repeat Lane A → Lane B one op at a time without breaking `compileOnnxBytes_e2e_sound` or adding speculative ops.
+
+---
+
+## 7. Adversarial Review Checklist (For Every `wip/v3` PR)
+
+1. **No parser/CLI/serializer/runner bypass:** Are `Main.lean`, `Vane/Cli/Emit.lean` (+ any arg/JSON helpers it calls), `Vane/Frontend/Onnx.lean`, and `vane-runner` pinned in `spec-pins.sha256`? Does `VerifiedUnifiedChain` prove `unifiedChainKindSlotHwx? kind i = some stageHwx[i].hwx` (`stageHwxEq`)? Does `vane-runner` enforce `verification == "semantic"` and `requires_non_nan_inputs` / `requires_ne_norm_inputs`?
+2. **No Lean codegen divergence:** Does `Test/Audit.lean` check `Vane.*` + `Main` for `unsafe`, `.opaqueInfo` (`partial`), `@[implemented_by]`, `@[extern]`, `@[csimp]`, standard axioms only, and `Lean.Loop.forIn` restricted to the frozen 6-module TCB + `Float16`?
+3. **No `import all` or private-constructor forgery:** Is `checkImportAllPure` still active across all production code?
+4. **No vacuity or hidden hypotheses:** Does `compileOnnxBytes_e2e_sound` prove **progress (`∃ outSurfs`) + correctness** over valid complete hardware schedules, with `Relu`/`neNorm` domains honestly stated and checked by ORT differential tests and pinned `tests/models/*.onnx`?
+5. **No unpinned transitive spec/governance mutation:** Does `Test/Audit.lean` check the **1** transitive closure hash of `compileOnnxBytes_e2e_sound` (stopping only at `compileOnnxBytes`), and are `Test/Audit.lean`, `flake.nix`, `lakefile.toml`, and `tests/models/` pinned in `spec-pins.sha256`?
+6. **No silent `CoreIR ↔ HWX` weakening:** Does `SafeUnifiedChain` still route through the exact 6-module `Vane/Verify.lean` TCB (`Verify`, `Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and does `runUnifiedChainConcurrent` still cover concurrent execution?

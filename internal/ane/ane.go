@@ -518,18 +518,12 @@ type LoadedProgram struct {
 	SurfaceDirections []uint32
 }
 
-// Transport abstracts OS-level accel/ane operations for offline mock testing.
+// Transport abstracts OS-level accel/ane ABI v3 operations for offline mock testing.
 type Transport interface {
 	ListDevices() ([]string, error)
 	Open(path string) (int, error)
 	Close(fd int) error
 	GetCaps(fd int) (GetCapsArgs, error)
-	BoInit(fd int, size uint64) (BoInitArgs, error)
-	BoFree(fd int, handle uint32) error
-	Submit(fd int, args SubmitArgs) error
-	ProgLoad(fd int, args ProgLoadV2, sections []SectionV2, genericBinds []GenericBindV2) (ProgLoadV2, error)
-	ProcCreate(fd int, args ProcCreateV2) (ProcCreateV2, error)
-	ExecV2(fd int, args ExecV2, ios []ExecIOV2) error
 	H16Load(fd int, hwx []byte, sections [4]struct {
 		Kind uint32
 		Data []byte
