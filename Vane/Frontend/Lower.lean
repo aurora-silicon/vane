@@ -2,23 +2,27 @@ module
 
 public import Vane.Spec.OnnxGraphSem
 public import Vane.UnifiedChain
-import Vane.IR.Passes.CoreFuse
-import Vane.IR.Passes.ViewSimplify
-import Vane.Backend.LayoutSelect
+public import Vane.IR.Rewrite
+import Vane.Spec.FrozenFusion
 
 public section
 
 /-!
 # Verified ONNX Frontend Lowering (`Vane.Frontend.Lower`)
 
-Minimal, clean verified ONNX → CoreIR → `fuseConvActCore` → `dce` → `viewSimplify` →
+Minimal, clean verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), supporting
-static FP16 initializers, `Relu`, `Clip`, `Sub`, `Add`, `Conv`, `GlobalAveragePool`,
-`MaxPool`, `AveragePool`, `Flatten`, and `Gemm`.
+static FP16 initializers and 15 ONNX operators:
+`Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Sub`, `Add`, `Mul`, `Conv`,
+`GlobalAveragePool`, `MaxPool`, `AveragePool` (`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, and
+`Concat` (`axis ∈ {1, -3}`).
 
-No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActCore` is proved bit-exact
-(`0 ULP`) in `Vane/Proofs/Fusion.lean`, and `dce`/`viewSimplify` are already composed into
-`e2e_core_to_chain_concurrent_sound` and `e2e_core_to_tiledWithViews_concurrent_sound`.
+No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActBitExactCore` gates `Conv + Act`
+fusion on `isBitExactConvAct` (so `Conv + Relu`/`Clip`/`Sigmoid`/`HardSigmoid(alpha ≥ 0.2, 0.5)`
+fuse bit-exactly at `0 ULP` while `Conv + HardSigmoid(1/6, 0.5)` stays unfused and `0 ULP`,
+proved in `Vane/Proofs/Fusion.lean` and `Vane/Proofs/E2E.lean`), and `dce`/`viewSimplify` are
+composed into `e2e_core_to_chain_concurrent_sound` and
+`e2e_core_to_tiledWithViews_concurrent_sound`.
 Soundness of `compileOnnxBytes` against `Vane.Spec.evalOnnxBytes` is proved end-to-end in
 `Vane/Proofs/E2E.lean`.
 -/
@@ -88,6 +92,15 @@ def lookupActivation (opName : String) (mp : OnnxLowerMap) (name : String) :
   if isConst then
     throw s!"lowerOnnxToCore: {opName} on constant initializer '{name}' is unsupported"
   pure (vid, shape)
+
+/-- Look up a list of non-constant activation tensors in `mp`. -/
+def lookupActivations (opName : String) (mp : OnnxLowerMap) :
+    List String → Except String (List (ValueId × List Nat))
+  | [] => .ok []
+  | name :: rest => do
+    let info ← lookupActivation opName mp name
+    let tail ← lookupActivations opName mp rest
+    pure (info :: tail)
 
 /-- Look up a static FP16 constant initializer tensor in `mp`. -/
 def lookupConstTensor (opName : String) (mp : OnnxLowerMap) (name : String) :
@@ -184,7 +197,7 @@ decreasing_by
   simp only [maxMultiPassPeReduceChannels]
   omega
 
-/-- Lower a single binary PE FP16 ONNX node (`Add` or `Sub`) into a CoreIR `.elemBinary` node. -/
+/-- Lower a single binary PE FP16 ONNX node (`Add`, `Sub`, or `Mul`) into a CoreIR `.elemBinary` node. -/
 def lowerOnnxPeBinary (opName : String) (bop : ElemBinaryOp)
     (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
@@ -225,6 +238,32 @@ def lowerSub (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
 def lowerAdd (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
   lowerOnnxPeBinary "Add" .add nextVid mp nd
+
+/-- Lower an ONNX `Mul` node into a CoreIR `.elemBinary .mul` node. -/
+def lowerMul (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
+  lowerOnnxPeBinary "Mul" .mul nextVid mp nd
+
+/-- Lower a 4D channel-axis ONNX `Concat` node (`axis ∈ {1, -3}`, `≥ 2` inputs) into a single
+    CoreIR `.concat 1` node. -/
+def lowerConcat (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size < 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Concat expects >= 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let _ ← parseOnnxConcatAxis nd.attributes.toList
+  let outName := nd.outputs[0]!
+  checkOutFresh "Concat" mp outName
+  let inInfos ← lookupActivations "Concat" mp nd.inputs.toList
+  let outShape ← resolveOnnxConcat (inInfos.map Prod.snd)
+  let outVid := nextVid
+  let outTy : TensorType := { shape := outShape.toArray, dtype := .fp16 }
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .concat 1
+    inputs := (inInfos.map Prod.fst).toArray
+    outputs := #[(outVid, outTy)]
+  }
+  pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
 
 /-- Lower an ONNX `Relu` node into a CoreIR `.lut .relu` node. -/
 def lowerRelu (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
@@ -276,6 +315,90 @@ def lowerClip (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (n
     outputs := #[(outVid, outTy)]
   }
   pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
+
+/-- Verify at lowering time that `lspec` builds an unshifted general ANE LUT descriptor
+    (`.generalLut _ _ none`), keeping the proof kernel independent of opaque `Float` reduction. -/
+def checkUnshiftedGeneralLut (opName : String) (lspec : Lut.LutSpec) : Except String Unit :=
+  match extractNeActOp? (.lut lspec) with
+  | some (.generalLut _ _ none) => pure ()
+  | _ => throw s!"lowerOnnxToCore: {opName} failed to build unshifted ANE LUT descriptor"
+
+/-- Lower an ONNX `Sigmoid` node (4D `[1, C, H, W]` or 2D `[1, C]`) into a CoreIR
+    `.lut (.lut .sigmoid)` node. -/
+def lowerSigmoid (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Sigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Sigmoid expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Sigmoid" mp outName
+  let (inVid, inShape) ← lookupActivation "Sigmoid" mp nd.inputs[0]!
+  let _ ← validateOnnxActShape "Sigmoid" inShape
+  checkUnshiftedGeneralLut "Sigmoid" .sigmoid
+  let outVid := nextVid
+  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .lut (.lut .sigmoid)
+    inputs := #[inVid]
+    outputs := #[(outVid, outTy)]
+  }
+  pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
+
+/-- Lower an ONNX `HardSigmoid` node (`alpha > 0` finite with valid LUT, `beta = 0.5`,
+    4D `[1, C, H, W]` or 2D `[1, C]`) into a CoreIR `.lut (.lut (.hardSigmoid alpha 0.5))` node. -/
+def lowerHardSigmoid (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: HardSigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let hs ← parseOnnxHardSigmoidAttrs nd.attributes.toList
+  let outName := nd.outputs[0]!
+  checkOutFresh "HardSigmoid" mp outName
+  let (inVid, inShape) ← lookupActivation "HardSigmoid" mp nd.inputs[0]!
+  let _ ← validateOnnxActShape "HardSigmoid" inShape
+  checkUnshiftedGeneralLut "HardSigmoid" (.hardSigmoid hs.alpha 0.5)
+  let outVid := nextVid
+  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .lut (.lut (.hardSigmoid hs.alpha 0.5))
+    inputs := #[inVid]
+    outputs := #[(outVid, outTy)]
+  }
+  pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
+
+/-- Lower an ONNX `HardSwish` node (4D `[1, C, H, W]` or 2D `[1, C]`) into the exact 2-node
+    CoreIR composition `h := HardSigmoid(1/6, 0.5)(x)` (with fresh internal `ValueId` not
+    registered in `mp`) followed by `y := Mul(x, h)`. -/
+def lowerHardSwish (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: HardSwish expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: HardSwish expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "HardSwish" mp outName
+  let (inVid, inShape) ← lookupActivation "HardSwish" mp nd.inputs[0]!
+  let _ ← validateOnnxActShape "HardSwish" inShape
+  checkUnshiftedGeneralLut "HardSwish" (.hardSigmoid hardSwishAlpha 0.5)
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let hVid := nextVid
+  let outVid := nextVid + 1
+  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
+  let hNode : IRNode CoreOp := {
+    name := s!"{baseName}_hsig"
+    op := .lut (.lut (.hardSigmoid hardSwishAlpha 0.5))
+    inputs := #[inVid]
+    outputs := #[(hVid, outTy)]
+  }
+  let mulNode : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .mul
+    inputs := #[inVid, hVid]
+    outputs := #[(outVid, outTy)]
+  }
+  pure (nextVid + 2, (outName, outVid, inShape, false) :: mp, [hNode, mulNode])
 
 /-- Lower an ONNX `Conv` node into a CoreIR `.conv` node. -/
 def lowerConv (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
@@ -432,7 +555,7 @@ def lowerPool (kind : PoolKind) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNo
   checkOutFresh opName mp outName
   let (inVid, inShape) ← lookupActivation opName mp nd.inputs[0]!
   let (c, h, w) ← expectShape1CHW opName inShape
-  let attrs ← parseOnnxPoolAttrs opName kind nd.attributes.toList
+  let attrs ← parseOnnxPoolAttrsWithCeil opName kind nd.attributes.toList
   let resolved ← resolveOnnxPool opName kind attrs inShape
   let inD : TensorDims := { c := c, h := h, w := w }
   let pspec : PoolSpec := {
@@ -462,14 +585,19 @@ def lowerOnnxNode (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap
   match nd.opType with
   | "Relu" => lowerRelu nextVid mp nd
   | "Clip" => lowerClip inits nextVid mp nd
+  | "Sigmoid" => lowerSigmoid nextVid mp nd
+  | "HardSigmoid" => lowerHardSigmoid nextVid mp nd
+  | "HardSwish" => lowerHardSwish nextVid mp nd
   | "Sub" => lowerSub nextVid mp nd
   | "Add" => lowerAdd nextVid mp nd
+  | "Mul" => lowerMul nextVid mp nd
   | "Conv" => lowerConv nextVid mp nd
   | "GlobalAveragePool" => lowerGlobalAveragePool nextVid mp nd
   | "MaxPool" => lowerPool .max nextVid mp nd
   | "AveragePool" => lowerPool .avg nextVid mp nd
   | "Flatten" => lowerFlatten nextVid mp nd
   | "Gemm" => lowerGemm inits nextVid mp nd
+  | "Concat" => lowerConcat nextVid mp nd
   | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
 
 /-- Lower a topological list of ONNX nodes into CoreIR nodes. -/
@@ -515,6 +643,42 @@ def lowerOnnxToCore (model : OnnxModel) (target : Target) : Except String (SSAGr
   validateGraph coreGraph
   pure coreGraph
 
+/-- Bit-exact `Conv + Act` fusion rule: identical to `ruleFuseConvAct`, additionally gating on
+    `isBitExactConvAct neAct` so only activations whose fused NE Conv+LUT execution is guaranteed
+    0-ULP bit-exact (`Relu`, `Clip`, `Sigmoid`, and `HardSigmoid` with `|preScale| ≥ 1.0`, i.e.,
+    `alpha ≥ 0.2`) fuse, while `Conv + HardSigmoid(1/6, 0.5)` (`preScale = f16(5/6) = 0x3aab < 1.0`)
+    and tiny `alpha < 7.63e-6` remain unfused and 0-ULP bit-exact. -/
+def ruleFuseConvActBitExact : RewriteRule CoreOp where
+  name := "core.fuse_conv_act_bit_exact"
+  apply g :=
+    findFirstNodeMatch (fun idx nd =>
+      match nd.op, nd.inputs.toList, nd.outputs.toList with
+      | .lut neAct, [inId], [(_, actOutTy)] =>
+        if isBitExactConvAct neAct then
+          match neActToConvAct neAct with
+          | some convAct =>
+            if g.consumerCount inId == 1 then
+              match findSoleProducerBefore g.nodes.toList idx inId with
+              | some convNd =>
+                match convNd.op, convNd.outputs.toList with
+                | .conv kh kw sh sw pads groups hasBias .none, [(_, convOutTy)] =>
+                  if convOutTy == actOutTy && isConvActQuantLegalCore g convNd convAct then
+                    some (rewriteNodeInPlace g idx
+                      (.conv kh kw sh sw pads groups hasBias convAct)
+                      convNd.inputs (some convNd.name))
+                  else none
+                | _, _ => none
+              | none => none
+            else none
+          | none => none
+        else none
+      | _, _, _ => none) 0 g.nodes.toList
+
+/-- Fuse single-consumer bit-exact `Conv + Act` pairs (`isBitExactConvAct`), followed by `dce`. -/
+def fuseConvActBitExactCore (g : SSAGraph CoreOp) : SSAGraph CoreOp × Nat :=
+  let (g', fused) := applyRewritesCounted (g.nodes.size + 1) [ruleFuseConvActBitExact] g
+  (dce g', fused)
+
 /-- View-simplification fuel fixed for `compileOnnxBytes`. -/
 def compileOnnxViewFuel : Nat := 4
 
@@ -522,14 +686,15 @@ def compileOnnxViewFuel : Nat := 4
     `VerifiedUnifiedChain` certificate.
 
     Pipeline (zero unproved passes):
-    `parseOnnx` → `lowerOnnxToCore` → `fuseConvActCore` → `dce` → `viewSimplify` → `lowerCoreToAne` →
+    `parseOnnx` → `lowerOnnxToCore` → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
+    `lowerCoreToAne` →
     (`sealUnifiedSingle` | `sealUnifiedPartitioned` | `sealUnifiedSpatialTiled`). -/
 def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
     Except String VerifiedUnifiedChain := do
   checkSpatialTilePartitionConflict opts.spatialTileMode (opts.partitionMode != .off)
   let model ← parseOnnx rawOnnx
   let g0 ← lowerOnnxToCore model opts.target
-  let g1 := (fuseConvActCore g0).1
+  let g1 := (fuseConvActBitExactCore g0).1
   let g2 := viewSimplify (dce g1) compileOnnxViewFuel
   let aneProg ← lowerCoreToAne g2 {
     placement := opts.placement
