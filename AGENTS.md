@@ -20,15 +20,16 @@ nix build .#vane .#vane-runner .#vane-runner-arm64
 `nix flake check` runs:
 
 - `lean-tests`: `vane-test`, including the cross-target smoke matrix over `Target.all`.
-- `proof-audit`: `vane-audit --selftest` runs built-in positive/negative self-tests; `vane-audit` loads the compiled `.olean`s and checks that every `Vane.*` + `Main` constant uses only `propext`, `Classical.choice` and `Quot.sound`, declares no `axiom`, `unsafe`, `implemented_by` or `extern`, verifies all named `requiredResults` and pinned `requiredClosureHashes` over spec and semantic-vocabulary definitions, enforces all compiled `.olean` boundary guards (import-all gate, `Vane.Proofs` isolation, 6-module verifier TCB, 0-legacy ONNX seal, CLI emit gate, no syntax/macro/elab/`bv_decide`), verifies `spec-pins.sha256` and `Vane/Spec/EVIDENCE.md`, runs the production-reachability dead-code check, and confirms `Vane.Proofs` has at least `requiredClosureHashes.length` user-declared theorems; `leanchecker Vane Vane.Proofs Main` replays every declaration through the independent Lean kernel.
-- `tcb-check`: runs `vane-audit --selftest`, `vane-audit --tcb-and-pins` (keeping the `.olean` import closure of `Vane.Verify` inside the 6-module verifier TCB `Vane.Verify`, `Vane.Binary`, `Vane.TaskStream`, `Vane.Hwx`, `Vane.Register` and `Vane.Reach`, enforcing the import-all gate, `Vane.Proofs` isolation, 0-legacy ONNX seal, CLI emit gate, `Vane/Spec/EVIDENCE.md` against `Vane/Spec/Machine.lean`, and every file under `Vane/Spec/`, `Vane/Lut.lean`, `Vane/IR/{Graph,Semantics,Validate}.lean`, and `Vane/Frontend/Onnx.lean` against `spec-pins.sha256`), and cross-checks `sha256sum -c spec-pins.sha256`.
+- `proof-audit`: `vane-audit --selftest` runs built-in positive/negative self-tests; `vane-audit` loads the compiled `.olean`s and checks that every `Vane.*` + `Main` constant uses only `propext`, `Classical.choice` and `Quot.sound`, declares no `axiom`, `opaque`/`partial`, `unsafe`, `@[implemented_by]`, `@[extern]` or `@[csimp]`, verifies the single unbroken top-level `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` theorem and its pinned transitive closure SHA-256 hash in `requiredClosureHashes` (stopping only at `Vane.Frontend.Lower.compileOnnxBytes`), enforces all compiled `.olean` boundary guards (import-all gate, `Vane.Proofs` isolation, 6-module verifier TCB: `Vane.Verify` + 5 low-level modules [reported by `boundary-audit` as `5-module TCB`, counting the 5 submodules beneath `Vane.Verify`], 0-legacy ONNX seal, CLI emit gate, `compileOnnxBytes` `Lean.Loop.forIn` allowlist, no syntax/macro/elab/`bv_decide`), verifies all 66 files in `spec-pins.sha256` and `Vane/Spec/EVIDENCE.md`, runs the production-reachability dead-code check, and confirms `Vane.Proofs` has at least `requiredClosureHashes.length` user-declared theorems; `leanchecker Vane Vane.Proofs Main` replays every declaration through the independent Lean kernel.
+- `tcb-check`: runs `vane-audit --selftest`, `vane-audit --tcb-and-pins` (keeping the `.olean` import closure of `Vane.Verify` inside the 6-module verifier TCB `Vane.Verify`, `Vane.Binary`, `Vane.TaskStream`, `Vane.Hwx`, `Vane.Register` and `Vane.Reach`, enforcing the import-all gate, `Vane.Proofs` isolation, 0-legacy ONNX seal, CLI emit gate, `compileOnnxBytes` `Lean.Loop.forIn` allowlist, `Vane/Spec/EVIDENCE.md` against `Vane/Spec/Machine.lean`, and all 66 files pinned in `spec-pins.sha256` covering `Vane/Spec/`, the 6-module verifier TCB, `Vane/IR/{Graph,Semantics,Validate}.lean`, `Vane/Lut.lean`, `Vane/Sections.lean`, `Vane/UnifiedChain.lean`, `Vane/Frontend/Onnx.lean`, `Main.lean`, `Vane/Cli/{Emit,Inspect}.lean`, `Test/Audit.lean`, `flake.nix`, `lakefile.toml`, the Go runner under `cmd/vane-runner/` + `internal/{ane,fp16,ref}/`, `tests/ort_diff_test.py`, and `tests/models/`), and cross-checks `sha256sum -c spec-pins.sha256`.
 - `lake-shake`: verifies every `.lean` file in the repository is covered by the compiled `.olean` closure, runs `lake shake --force` across all three root groups (`Vane Vane.Proofs Main`, `Test.Main`, `Test.Audit`) with zero unused or overly wide imports, rejects any `shake: keep` annotation in `*.lean` files, and restricts `import all` strictly to private imports inside `Vane/Proofs/` (since `lake shake` preserves `import all` lines).
 - `go-lint`: `gofmt`, `go vet`, and no `require` in `go.mod` / no `go.sum`.
 - `go-tests`: `go test -race -v ./...` against the built `vane`.
+- `ort-diff`: runs `tests/ort_diff_test.py` against the built `vane` binary and ONNX Runtime (`onnxruntime` + `numpy`) across randomized single-op differential cases and all 6 pinned `tests/models/*.onnx` fixtures.
 
 Lean warnings are errors (`moreLeanArgs` in `lakefile.toml`).
 
-Without Nix (Lean 4 + Go 1.22+):
+Without Nix (Lean 4 + Go 1.22+ + Python `onnxruntime`/`numpy`):
 
 ```sh
 lake build && lake exe vane-test
@@ -39,6 +40,7 @@ sha256sum -c spec-pins.sha256
 LEAN_PATH=.lake/build/lib/lean leanchecker Vane Vane.Proofs Main
 lake shake Vane Vane.Proofs Main && lake shake Test.Main && lake shake Test.Audit
 gofmt -l . && go vet ./... && go test -race -v ./...
+python3 tests/ort_diff_test.py --vane .lake/build/bin/vane --repo-root .
 ```
 
 Every commit in a pull request needs a `Signed-off-by: Name <email>` trailer (`git commit -s`); the `dco` CI job checks it.
@@ -50,7 +52,7 @@ Every commit in a pull request needs a `Signed-off-by: Name <email>` trailer (`g
 - **Enforce Lean invariants in Lean, never by regex-parsing `.lean` files:** Module, import, sealing, and TCB checks belong in Lean's type system (`private mk`, closed inductives) and compiled `.olean` inspection (`Test/Audit.lean` via `Lean.EnvironmentHeader` + `Expr` traversal).
 - **Seal production, not execution:** `vane` must never *produce* unverified code; `cmd/vane-runner` stays a thin, simple executor (no runner-side security theater).
 - `Vane/Verify.lean` is the independent static safety verifier (TCB); keep it independent from lowering/codegen/quantization/frontend modules (`Vane/Conv.lean`, `Vane/Graph.lean`, `Vane/Program.lean`, `Vane/Quant.lean`, `Vane/Frontend/`).
-- All ONNX and SafeTensors compilation and lowering (`vane compile-onnx`, `vane inspect-safetensors`) lives in Lean 4 (`Vane/Frontend/`); `cmd/vane-runner` is strictly the device runner and numerical reference/vector harness.
-- `Vane/Proofs.lean` must remain kernel-clean with zero `sorry`, `admit`, `axiom`, `native_decide`, or `implemented_by` shortcuts.
+- All self-contained FP16 ONNX parsing and E2E-verified lowering (`vane compile-onnx`) lives in Lean 4 (`Vane/Frontend/`); `cmd/vane-runner` is strictly the minimal Linux `accel/ane` ABI v3 device runner (`probe`, `run-chain`, `compare-surface`).
+- `Vane/Proofs.lean` must remain kernel-clean with zero `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`, `partial`, `@[implemented_by]`, `@[extern]`, or `@[csimp]` shortcuts.
 - Every new verifier rejection rule must ship with both a positive test and a dedicated negative tamper test in the `Test/` suite modules (dispatched by `Test/Main.lean`).
 - Changes touching HWX emission, register lowering, tiling/legality, `Vane/Verify.lean`, or `cmd/vane-runner` require on-device Linux `accel/ane` verification (with clean `dmesg`) at the PR head SHA.
