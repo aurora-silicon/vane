@@ -1,7 +1,6 @@
 module
 
 public import Vane.Graph
-import Vane.Backend.MemoryPlan
 import Vane.Frontend.Onnx
 
 public section
@@ -853,16 +852,7 @@ def compilePool (spec : PoolSpec) : Except String CompiledPool := do
     }]
     defaultPlacement := .auto, stripMode := .off, outputs := #["y"]
   }
-  let cm ←
-    if backend == .nePool && spec.kw > 8 then
-      -- `DagAneDesc.extractDagNode?` models `nePool` for `kw <= 8`; larger `nePool` windows
-      -- (`10x10`, `15x15`) still go through live `graphSpecToAne -> planMemory -> syncAndEmit` + `Vane.Verify`.
-      let aneProg ← graphSpecToAne gSpec
-      let mp ← Vane.Backend.MemoryPlan.planMemory aneProg
-      syncAndEmit mp
-    else
-      let (_, cm) ← compileVerifiedGraphSpec gSpec
-      pure cm
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
   let direct := (cm.machine.tasks[0]?.map fun t => t.tilePlan.direct).getD false
   pure {
     spec := spec, backend := backend, outDims := outDims, direct := direct

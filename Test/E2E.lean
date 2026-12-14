@@ -79,6 +79,11 @@ private def checkOnnx0Ulp (label : String) (rawOnnx : ByteArray)
     (expectNonNaN : Option Bool := none)
     (checkSummary : TaskVerifySummary → Except String Unit := fun _ => pure ()) :
     Except String Unit := do
+  -- `evalOnnxBytes` is target-independent, so compute reference outputs once.
+  let wantSurfs ← evalOnnxBytes rawOnnx { target := .h16 } inSurfs
+  if wantSurfs.size != 1 then
+    throw s!"{label}: expected 1 output surface from evalOnnxBytes, got {wantSurfs.size}"
+  let want := wantSurfs[0]!
   for tgt in #[Target.h16, Target.h17] do
     let opts : CompileOnnxOpts := { target := tgt }
     let chain ← compileOnnxBytes rawOnnx opts
@@ -92,13 +97,9 @@ private def checkOnnx0Ulp (label : String) (rawOnnx : ByteArray)
       | throw s!"{label}/{tgt.name}: missing stageHwx[0]"
     let summ ← verifyHwxTasksSummary vh.hwx vh.info (requireKnownTask := true)
     checkSummary summ
-    let wantSurfs ← evalOnnxBytes rawOnnx opts inSurfs
-    if wantSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output surface from evalOnnxBytes, got {wantSurfs.size}"
     let gotSurfs ← runProgram vh.hwx vh.info inSurfs
     if gotSurfs.size != 1 then
       throw s!"{label}/{tgt.name}: expected 1 output surface from runProgram, got {gotSurfs.size}"
-    let want := wantSurfs[0]!
     let got := gotSurfs[0]!
     for hCh : ch in [:outD.c] do
       for hR : r in [:outD.h] do
@@ -927,8 +928,289 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
         pbNode "Add" "add0" #["h3", "h1"] #["y"] #[]])
     checkOnnx0Ulp "rn18_l4_residual_3x3s2_plus_1x1s2_2x4" rawRes #[x256Small] { c := 512, h := 1, w := 2 }
       (checkSummary := fun s => do
-        if s.neConv != 5 || s.peOp != 1 then
-          throw s!"rn18_l4_residual: expected 5 neConv (3+2 SOK) + 1 peOp, got {repr s}")
+        if s.neConv != 5 || s.peOp != 1 || s.neView != 0 then
+          throw s!"rn18_l4_residual: expected 5 neConv (3+2 SOK) + 1 peOp + 0 neView, got {repr s}")
+  ))
+
+  -- Milestone 5 C3+C4: ONNX MaxPool & AveragePool E2E positive, negative, and ResNet stem+block tests
+  let mkPoolOnnx (opType name : String) (inDims outDims : Array Int) (attrs : Array ProtoBuilder)
+      (outs : Array String := #["y"]) : ByteArray :=
+    let outVIs := outs.map fun o => pbVITyped o outDims onnxFloat16
+    pbWrapModel 17 (pbGraph name
+      #[pbVITyped "x" inDims onnxFloat16]
+      outVIs
+      #[]
+      #[pbNode opType "pool0" #["x"] outs attrs])
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m5c3: MaxPool positive (pePool 3x3s2p1 all-neg, -0.0 & NaN, asymmetric pads, SAME_UPPER/SAME_LOWER, nePool 6x6s2p1 all-neg, peReduceGlobal 7x7) 0-ULP on h16 & h17" (do
+    -- 1a. MaxPool 3x3 s=2 p=1 [1,16,14,14]->[1,16,7,7] with strictly all-negative inputs (verifies border exclusion, NOT 0.0!)
+    let rawMp33 := mkPoolOnnx "MaxPool" "mp33_s2_p1" #[1, 16, 14, 14] #[1, 16, 7, 7]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]]
+    let xAllNeg := mkSurfaceFromPattern { c := 16, h := 14, w := 14 }
+      #[0xc000, 0xbc00, 0xc200, 0xb800, 0xc400, 0xc600, 0xb400] -- all strictly negative (-2, -1, -3, -0.5, -4, -6, -0.25)
+    checkOnnx0Ulp "maxpool_3x3_s2_p1_allneg" rawMp33 #[xAllNeg] { c := 16, h := 7, w := 7 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"maxpool_3x3_s2_p1_allneg: expected 1 pePool, got {repr s}")
+    -- Explicitly assert border output cells (0,0) and (6,6) are strictly negative (not 0.0 from padding!)
+    let wantAllNeg ← evalOnnxBytes rawMp33 { target := .h17 } #[xAllNeg]
+    let corners : Array (Fin 7 × Fin 7) := #[
+      (⟨0, by decide⟩, ⟨0, by decide⟩),
+      (⟨0, by decide⟩, ⟨6, by decide⟩),
+      (⟨6, by decide⟩, ⟨0, by decide⟩),
+      (⟨6, by decide⟩, ⟨6, by decide⟩)
+    ]
+    for (r, col) in corners do
+      let v := (elem { c := 16, h := 7, w := 7 } wantAllNeg[0]! ⟨0, by decide⟩ r col).getD 0
+      if (v &&& 0x8000) == 0 || (v &&& 0x7fff) == 0 then
+        throw s!"maxpool_3x3_s2_p1_allneg: expected strictly negative border output at ({r.val},{col.val}), got {repr v}"
+
+    -- 1b. MaxPool 3x3 s=2 p=1 [1,16,14,14]->[1,16,7,7] with all-negative + -0.0 values (canonicalizes -0.0 -> +0.0)
+    let xNegAndNegZero := mkSurfaceFromPattern { c := 16, h := 14, w := 14 }
+      #[0x8000, 0xc000, 0xbc00, 0xc200, 0xb800, 0x8000, 0xc400]
+    checkOnnx0Ulp "maxpool_3x3_s2_p1_negzero" rawMp33 #[xNegAndNegZero] { c := 16, h := 7, w := 7 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"maxpool_3x3_s2_p1_negzero: expected 1 pePool, got {repr s}")
+    let wantNegZero ← evalOnnxBytes rawMp33 { target := .h17 } #[xNegAndNegZero]
+    let corner00 := (elem { c := 16, h := 7, w := 7 } wantNegZero[0]! ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨0, by decide⟩).getD 0xffff
+    if corner00 != 0x0000 then
+      throw s!"maxpool_3x3_s2_p1_negzero: expected -0.0 -> +0.0 (0x0000) at (0,0,0), got {repr corner00}"
+
+    -- 2a. Asymmetric pads = [1, 0, 0, 1] (pt=1, pl=0, pb=0, pr=1 -> PoolPad.custom 1 0 0 1) on [1, 8, 5, 6] -> [1, 8, 4, 5]
+    let rawMpAsym := mkPoolOnnx "MaxPool" "mp33_asym_pads" #[1, 8, 5, 6] #[1, 8, 4, 5]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[1, 1], pbAttrInts "pads" #[1, 0, 0, 1]]
+    let xAsym := mkSurfaceFromPattern { c := 8, h := 5, w := 6 }
+      #[0xc200, 0x3c00, 0xbc00, 0x4000, 0x8000, 0x3800, 0xc000, 0x4200, 0xb800]
+    checkOnnx0Ulp "maxpool_3x3_asym_pads_1_0_0_1" rawMpAsym #[xAsym] { c := 8, h := 4, w := 5 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"maxpool_3x3_asym_pads: expected 1 pePool, got {repr s}")
+
+    -- 2b. auto_pad = "SAME_UPPER" & "SAME_LOWER" on [1, 8, 6, 7] with 3x3 s=2 -> [1, 8, 3, 4]
+    let xSame := mkSurfaceFromPattern { c := 8, h := 6, w := 7 }
+      #[0xc400, 0xbc00, 0x3800, 0xc000, 0x4000, 0x8000, 0x3c00, 0xc200, 0x4200, 0xb400, 0x3400]
+    let rawMpSameUpper := mkPoolOnnx "MaxPool" "mp33_same_upper" #[1, 8, 6, 7] #[1, 8, 3, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrString "auto_pad" "SAME_UPPER"]
+    let rawMpSameLower := mkPoolOnnx "MaxPool" "mp33_same_lower" #[1, 8, 6, 7] #[1, 8, 3, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrString "auto_pad" "SAME_LOWER"]
+    checkOnnx0Ulp "maxpool_3x3_s2_same_upper" rawMpSameUpper #[xSame] { c := 8, h := 3, w := 4 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"maxpool_3x3_s2_same_upper: expected 1 pePool, got {repr s}")
+    checkOnnx0Ulp "maxpool_3x3_s2_same_lower" rawMpSameLower #[xSame] { c := 8, h := 3, w := 4 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"maxpool_3x3_s2_same_lower: expected 1 pePool, got {repr s}")
+
+    -- 3. NE-backed MaxPool 6x6 s=2 p=1 [1, 8, 12, 12] -> [1, 8, 5, 5] with all-negative inputs (requires_non_nan_inputs = true)
+    let rawMp66 := mkPoolOnnx "MaxPool" "mp66_s2_p1" #[1, 8, 12, 12] #[1, 8, 5, 5]
+      #[pbAttrInts "kernel_shape" #[6, 6], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]]
+    let xNeNeg := mkSurfaceFromPattern { c := 8, h := 12, w := 12 }
+      #[0xc000, 0xbc00, 0xc200, 0xb800, 0xc400, 0xb400, 0xc600]
+    checkOnnx0Ulp "maxpool_6x6_s2_p1_ne_allneg" rawMp66 #[xNeNeg] { c := 8, h := 5, w := 5 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.nePool != 1 || s.total != 1 then throw s!"maxpool_6x6_s2_p1_ne_allneg: expected 1 nePool, got {repr s}")
+
+    -- 4. Global-sized MaxPool 7x7 valid [1, 8, 7, 7] -> [1, 8, 1, 1] (.peReduceGlobal path, requires_non_nan_inputs = false)
+    let rawMp77Global := mkPoolOnnx "MaxPool" "mp77_global" #[1, 8, 7, 7] #[1, 8, 1, 1]
+      #[pbAttrInts "kernel_shape" #[7, 7], pbAttrInts "strides" #[1, 1], pbAttrInts "pads" #[0, 0, 0, 0]]
+    let x77 := mkSurfaceFromPattern { c := 8, h := 7, w := 7 }
+      #[0xc000, 0xbc00, 0x8000, 0x3800, 0xc200, 0x3c00, 0xb800]
+    checkOnnx0Ulp "maxpool_7x7_global_pereduce" rawMp77Global #[x77] { c := 8, h := 1, w := 1 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.peReduce != 1 || s.total != 1 then throw s!"maxpool_7x7_global_pereduce: expected 1 peReduce, got {repr s}")
+
+    -- 5. Pure-PE MaxPool 3x3 s=2 p=1 with NaN input (0x7e00), empirically verifying NaN-preserving pure-PE path
+    let xNan := mkSurfaceFromPattern { c := 16, h := 14, w := 14 }
+      #[0x7e00, 0xc000, 0x3c00, 0xbc00, 0x4000, 0x8000, 0x3800]
+    checkOnnx0Ulp "maxpool_3x3_s2_p1_nan" rawMp33 #[xNan] { c := 16, h := 7, w := 7 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"maxpool_3x3_s2_p1_nan: expected 1 pePool, got {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m5c3: AveragePool positive (pePool 3x3s2p1 count_include_pad=0 & 1, nePool 6x6s2p1 count_include_pad=1, peReduceGlobal 7x7) 0-ULP on h16 & h17" (do
+    let xAvg := mkSurfaceFromPattern { c := 16, h := 14, w := 14 }
+      #[0x3c00, 0x4000, 0xbc00, 0x3800, 0x4200, 0x8000, 0xb800]
+    -- 1a. AveragePool 3x3 s=2 p=1 count_include_pad = 0 (default)
+    let rawAp33Excl := mkPoolOnnx "AveragePool" "ap33_s2_p1_excl" #[1, 16, 14, 14] #[1, 16, 7, 7]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "count_include_pad" 0]
+    checkOnnx0Ulp "avgpool_3x3_s2_p1_excl" rawAp33Excl #[xAvg] { c := 16, h := 7, w := 7 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"avgpool_3x3_s2_p1_excl: expected 1 pePool, got {repr s}")
+
+    -- 1b. AveragePool 3x3 s=2 p=1 count_include_pad = 1
+    let rawAp33Incl := mkPoolOnnx "AveragePool" "ap33_s2_p1_incl" #[1, 16, 14, 14] #[1, 16, 7, 7]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "count_include_pad" 1]
+    checkOnnx0Ulp "avgpool_3x3_s2_p1_incl" rawAp33Incl #[xAvg] { c := 16, h := 7, w := 7 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.total != 1 then throw s!"avgpool_3x3_s2_p1_incl: expected 1 pePool, got {repr s}")
+
+    -- Confirm corner pixel (0,0,0) actually differs between count_include_pad=0 and count_include_pad=1
+    let wExcl ← evalOnnxBytes rawAp33Excl { target := .h17 } #[xAvg]
+    let wIncl ← evalOnnxBytes rawAp33Incl { target := .h17 } #[xAvg]
+    let cExcl := elem { c := 16, h := 7, w := 7 } wExcl[0]! ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+    let cIncl := elem { c := 16, h := 7, w := 7 } wIncl[0]! ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨0, by decide⟩
+    if cExcl == cIncl then
+      throw s!"avgpool_3x3_s2_p1: expected corner (0,0,0) to differ between count_include_pad=0 and 1, both={repr cExcl}"
+
+    -- 2. NE-backed AveragePool 6x6 s=2 p=1 [1, 8, 12, 12] -> [1, 8, 5, 5] with count_include_pad = 1
+    let xNeAvg := mkSurfaceFromPattern { c := 8, h := 12, w := 12 }
+      #[0x3c00, 0x3800, 0x4000, 0xbc00, 0x3400, 0x4200, 0xb800]
+    let rawAp66Incl := mkPoolOnnx "AveragePool" "ap66_s2_p1_incl" #[1, 8, 12, 12] #[1, 8, 5, 5]
+      #[pbAttrInts "kernel_shape" #[6, 6], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "count_include_pad" 1]
+    checkOnnx0Ulp "avgpool_6x6_s2_p1_ne_incl" rawAp66Incl #[xNeAvg] { c := 8, h := 5, w := 5 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.nePool != 1 || s.total != 1 then throw s!"avgpool_6x6_s2_p1_ne_incl: expected 1 nePool, got {repr s}")
+
+    -- 3. Global-sized AveragePool 7x7 valid [1, 8, 7, 7] -> [1, 8, 1, 1] (.peReduceGlobal path, requires_non_nan_inputs = false)
+    let rawAp77Global := mkPoolOnnx "AveragePool" "ap77_global" #[1, 8, 7, 7] #[1, 8, 1, 1]
+      #[pbAttrInts "kernel_shape" #[7, 7], pbAttrInts "strides" #[1, 1], pbAttrInts "pads" #[0, 0, 0, 0]]
+    let xAp77 := mkSurfaceFromPattern { c := 8, h := 7, w := 7 }
+      #[0x3c00, 0x3800, 0xbc00, 0x4000, 0x8000, 0x3400, 0xb800]
+    checkOnnx0Ulp "avgpool_7x7_global_pereduce" rawAp77Global #[xAp77] { c := 8, h := 1, w := 1 }
+      (expectNonNaN := some false)
+      (checkSummary := fun s => do
+        if s.peReduce != 1 || s.total != 1 then throw s!"avgpool_7x7_global_pereduce: expected 1 peReduce, got {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool ceil_mode=1 fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_ceil" #[1, 8, 8, 8] #[1, 8, 4, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInt "ceil_mode" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "ceil_mode")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool dilations=[2,2] fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_dil" #[1, 8, 8, 8] #[1, 8, 4, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[1, 1], pbAttrInts "dilations" #[2, 2]]
+    compileOnnxBytes raw { target := .h17 }
+  ) "dilations")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: 2-output MaxPool (Indices) fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_indices" #[1, 8, 8, 8] #[1, 8, 4, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]]
+      (outs := #["y", "indices"])
+    compileOnnxBytes raw { target := .h17 }
+  ) "1 input and 1 output")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool kw=9 exceeds bounds fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_kw9" #[1, 8, 12, 12] #[1, 8, 10, 4]
+      #[pbAttrInts "kernel_shape" #[3, 9], pbAttrInts "strides" #[1, 1]]
+    compileOnnxBytes raw { target := .h17 }
+  ) "kernel_shape")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool strides=[3,3] fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_s3" #[1, 8, 12, 12] #[1, 8, 4, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[3, 3]]
+    compileOnnxBytes raw { target := .h17 }
+  ) "strides")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: AveragePool 6x6 padded with count_include_pad=0 fails closed" (do
+    let raw := mkPoolOnnx "AveragePool" "ap66_excl_pad" #[1, 8, 12, 12] #[1, 8, 5, 5]
+      #[pbAttrInts "kernel_shape" #[6, 6], pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[1, 1, 1, 1], pbAttrInt "count_include_pad" 0]
+    compileOnnxBytes raw { target := .h17 }
+  ) "exclude_pad=true")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool storage_order=1 fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_storage" #[1, 8, 8, 8] #[1, 8, 4, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInt "storage_order" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "storage_order")
+
+  tasks := tasks.push (fun () => checkErr "v3 e2e m5c3 neg: MaxPool unknown attribute fails closed" (do
+    let raw := mkPoolOnnx "MaxPool" "mp_unknown" #[1, 8, 8, 8] #[1, 8, 4, 4]
+      #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInt "bogus_attr" 1]
+    compileOnnxBytes raw { target := .h17 }
+  ) "unsupported attribute")
+
+  let mkCompactResNetOnnx (name : String) (hw c fc : Nat) : ByteArray :=
+    let mkW (n : Nat) (seed : Nat) : Array UInt16 := Array.ofFn (n := n) fun i =>
+      match (i.val + seed) % 6 with
+      | 0 => 0x2c00 -- +0.0625
+      | 1 => 0xac00 -- -0.0625
+      | 2 => 0x3000 -- +0.125
+      | 3 => 0xb000 -- -0.125
+      | 4 => 0x2800 -- +0.03125
+      | _ => 0xa800 -- -0.03125
+    let mkB (n : Nat) (seed : Nat) : Array UInt16 := Array.ofFn (n := n) fun i =>
+      if (i.val + seed) % 2 == 0 then 0x2800 else 0xa800
+    let ci : Int := Int.ofNat c
+    let fci : Int := Int.ofNat fc
+    let hwi : Int := Int.ofNat hw
+    let inits : Array ProtoBuilder := #[
+      pbTensorFp16Raw "w_stem" #[ci, 3, 7, 7] (mkW (c * 3 * 49) 1),
+      pbTensorFp16Raw "b_stem" #[ci] (mkB c 2),
+      pbTensorFp16Raw "w_c1" #[ci, ci, 3, 3] (mkW (c * c * 9) 3),
+      pbTensorFp16Raw "b_c1" #[ci] (mkB c 4),
+      pbTensorFp16Raw "w_c2" #[ci, ci, 3, 3] (mkW (c * c * 9) 5),
+      pbTensorFp16Raw "b_c2" #[ci] (mkB c 6),
+      pbTensorFp16Raw "w_fc" #[fci, ci] (mkW (fc * c) 7),
+      pbTensorFp16Raw "b_fc" #[fci] (mkB fc 8)
+    ]
+    let nodes : Array ProtoBuilder := #[
+      -- Stem: 7x7 s=2 p=3 Conv + Relu ([1,3,hw,hw] -> [1,c,hw/2,hw/2])
+      pbNode "Conv" "stem_conv" #["x", "w_stem", "b_stem"] #["stem_c"]
+        #[pbAttrInts "kernel_shape" #[7, 7], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[3, 3, 3, 3]],
+      pbNode "Relu" "stem_relu" #["stem_c"] #["stem_r"] #[],
+      -- Stem MaxPool: 3x3 s=2 p=1 ([1,c,hw/2,hw/2] -> [1,c,hw/4,hw/4])
+      pbNode "MaxPool" "stem_pool" #["stem_r"] #["p0"]
+        #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]],
+      -- BasicBlock: Conv3x3+Relu -> Conv3x3 -> Add(skip) -> Relu ([1,c,hw/4,hw/4] -> [1,c,hw/4,hw/4])
+      pbNode "Conv" "bb_conv1" #["p0", "w_c1", "b_c1"] #["bb_c1"]
+        #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[1, 1], pbAttrInts "pads" #[1, 1, 1, 1]],
+      pbNode "Relu" "bb_relu1" #["bb_c1"] #["bb_r1"] #[],
+      pbNode "Conv" "bb_conv2" #["bb_r1", "w_c2", "b_c2"] #["bb_c2"]
+        #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "strides" #[1, 1], pbAttrInts "pads" #[1, 1, 1, 1]],
+      pbNode "Add" "bb_add" #["bb_c2", "p0"] #["bb_a"] #[],
+      pbNode "Relu" "bb_relu2" #["bb_a"] #["bb_out"] #[],
+      -- Head: GAP -> Flatten -> Gemm ([1,c,hw/4,hw/4] -> [1,c,1,1] -> [1,c] -> [1,fc])
+      pbNode "GlobalAveragePool" "gap" #["bb_out"] #["gap_out"] #[],
+      pbNode "Flatten" "flat" #["gap_out"] #["flat_out"] #[pbAttrInt "axis" 1],
+      pbNode "Gemm" "fc" #["flat_out", "w_fc", "b_fc"] #["logits"] #[pbAttrInt "transB" 1]
+    ]
+    pbWrapModel 17 (pbGraph name
+      #[pbVITyped "x" #[1, 3, hwi, hwi] onnxFloat16]
+      #[pbVITyped "logits" #[1, fci] onnxFloat16]
+      inits nodes)
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m5c3: compact ResNet stem+block chain (7x7s2p3 Conv+Relu -> 3x3s2p1 MaxPool -> BasicBlock -> GAP -> Flatten -> Gemm) 0-ULP on h16 & h17" (do
+    let rawResNet := mkCompactResNetOnnx "compact_resnet_stem_block" 8 2 4
+    let xImg := mkSurfaceFromPattern { c := 3, h := 8, w := 8 }
+      #[0x3c00, 0xbc00, 0x3800, 0xb800, 0x4000, 0xc000, 0x3400, 0xb400, 0x0000]
+    checkOnnx0Ulp "compact_resnet_stem_block" rawResNet #[xImg] { c := 4, h := 1, w := 1 }
+      (expectNonNaN := some true)
+      (checkSummary := fun s => do
+        if s.pePool != 1 || s.peReduce != 1 || s.neConv != 4 || s.peOp != 1 || s.neAct != 1 || s.neView != 0 then
+          throw s!"compact_resnet_stem_block: unexpected summary {repr s}")
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v3 e2e m5c3: compact ResNet stem+block chain 16x16 (c=8, fc=10) cross-target h16 == h17" (do
+    let rawResNet := mkCompactResNetOnnx "compact_resnet_stem_block_16x16" 16 8 10
+    let xImg := mkSurfaceFromPattern { c := 3, h := 16, w := 16 }
+      #[0x3c00, 0xbc00, 0x3800, 0xb800, 0x4000, 0xc000, 0x3400, 0xb400, 0x0000]
+    let outD : TensorDims := { c := 10, h := 1, w := 1 }
+    checkOnnxCrossTarget "compact_resnet_stem_block_16x16" rawResNet #[xImg] outD
+      (expectNonNaN := some true)
+      (checkSummary := fun tgt s => do
+        if s.pePool != 1 || s.peReduce != 1 || s.neConv != 4 || s.peOp != 1 || s.neAct != 1 || s.neView != 0 then
+          throw s!"compact_resnet_stem_block_16x16/{tgt.name}: unexpected summary {repr s}")
+      (checkOutput := fun outSurf => do
+        let mut nz : Nat := 0
+        for hCh : ch in [:outD.c] do
+          if let some v := elem outD outSurf ⟨ch, hCh.2.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩ then
+            if (v &&& 0x7fff) != 0 then nz := nz + 1
+        if nz == 0 then
+          throw "compact_resnet_stem_block_16x16: expected non-zero output")
   ))
 
   runTasks parallel tasks

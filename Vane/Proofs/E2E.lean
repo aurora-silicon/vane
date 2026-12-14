@@ -278,7 +278,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         rw [hEx]
         rcases hDesc with rfl | ⟨lo, hi, rfl⟩ <;> rfl
     | elemBinary _ _ hEq _ | const _ hEq _ | conv _ _ _ _ _ _ _ _ _ hEq
-    | reduceMeanHW hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq =>
+    | reduceMeanHW hEq | pool _ _ _ _ _ _ _ hEq | reshape1C _ hEq | sliceC _ _ _ _ _ hEq | concatC hEq =>
       rw [hEq] at hOp; cases hOp
   let g1 : SSAGraph CoreOp := (fuseConvActCore g0Def).1
   have hwf1 : WellFormed g1 := wellFormed_fuseConvActCore g0Def hwf0
@@ -408,7 +408,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     simpa using extractOnnxInitSpecsAux_nodup hAux
 
   obtain ⟨envOnnxFinal, envCoreFinal, newNodes, hNodesEq, hEvalOnnxNodes, hEvalCoreNodes, hRelFinal,
-    hNNNodes, _, _, hVidPres, hSubPres, hRedPres, hReshPres⟩ :=
+    hNNNodes, _, _, hVidPres, hSubPres, hRedPres, hPoolPres, hReshPres⟩ :=
     lowerOnnxNodes_sim initSpecs.toList model.graph.nodes.toList resInit.1 nvF resInit.2.1 mpF resInit.2.2 coreNodes
       (buildOnnxInitEnv initSpecs.toList envOnnx0) envCore1Q hNodesLower hRel1
       (buildOnnxInitEnv_initEnvMatch initSpecs.toList envOnnx0 hInitNodup)
@@ -459,19 +459,25 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
           have hMemSplit : nd ∈ initNodes ++ newNodes := by
             simpa [g0Def, hCoreNodesSplit] using hNdMem
           rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · exact absurd (Or.inl ⟨bop, hBop, hOpBin⟩) (hNoSubInit nd hInInit)
+          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpBin; cases hOpBin
           · exact hSubPres nd hInNew bop hBop hOpBin x z out outTy hInEq hOutEq hX hZ)
         (fun nd hNdMem hOpRed x out outTy hInEq hOutEq hX => by
           have hMemSplit : nd ∈ initNodes ++ newNodes := by
             simpa [g0Def, hCoreNodesSplit] using hNdMem
           rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · exact absurd (Or.inr (Or.inl hOpRed)) (hNoSubInit nd hInInit)
+          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpRed; cases hOpRed
           · exact hRedPres nd hInNew hOpRed x out outTy hInEq hOutEq hX)
+        (fun nd hNdMem kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX => by
+          have hMemSplit : nd ∈ initNodes ++ newNodes := by
+            simpa [g0Def, hCoreNodesSplit] using hNdMem
+          rcases List.mem_append.mp hMemSplit with hInInit | hInNew
+          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpPool; cases hOpPool
+          · exact hPoolPres nd hInNew kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX)
         (fun nd hNdMem c hOpR x out outTy hInEq hOutEq hX => by
           have hMemSplit : nd ∈ initNodes ++ newNodes := by
             simpa [g0Def, hCoreNodesSplit] using hNdMem
           rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · exact absurd (Or.inr (Or.inr ⟨c, hOpR⟩)) (hNoSubInit nd hInInit)
+          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpR; cases hOpR
           · exact hReshPres nd hInNew c hOpR x out outTy hInEq hOutEq hX)
       intro v hv
       exact hOutP v (by rw [hG2Out]; simpa [g0Def] using hv)

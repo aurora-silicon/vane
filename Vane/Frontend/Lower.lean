@@ -14,7 +14,7 @@ public section
 Minimal, clean verified ONNX → CoreIR → `fuseConvActCore` → `dce` → `viewSimplify` →
 `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), supporting
 static FP16 initializers, `Relu`, `Clip`, `Sub`, `Add`, `Conv`, `GlobalAveragePool`,
-`Flatten`, and `Gemm`.
+`MaxPool`, `AveragePool`, `Flatten`, and `Gemm`.
 
 No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActCore` is proved bit-exact
 (`0 ULP`) in `Vane/Proofs/Fusion.lean`, and `dce`/`viewSimplify` are already composed into
@@ -26,6 +26,7 @@ Soundness of `compileOnnxBytes` against `Vane.Spec.evalOnnxBytes` is proved end-
 namespace Vane.Frontend.Lower
 
 open Vane.TaskStream
+open Vane.Pe
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.LayoutSelect
@@ -34,6 +35,7 @@ open Vane.Backend.Partition
 open Vane.Backend.SpatialTile
 open Vane.UnifiedChain
 open Vane.Frontend.Onnx
+open Vane.Pool
 open Vane.Spec
 
 /-- Association-list map from ONNX tensor name to `(CoreIR ValueId, static logical shape, isConst)`. -/
@@ -399,6 +401,59 @@ def lowerGemm (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (n
   }
   pure (nextVid + 2, (outName, outVid, [1, cout], false) :: mp, [w4DNode, convNode])
 
+/-- Explicit backend-legality guard matching `evalCorePoolVal` and `extractCoreDagNode`
+    so `lowerPool` carries the exact per-backend preconditions without unfolding `Vane.Pool`. -/
+def poolBackendGuardOk (kind : PoolKind) (inD : TensorDims) (kh kw : Nat) (excl : Bool)
+    (backend : PoolBackend) (gh gw : PoolAxisGeom) : Bool :=
+  match backend with
+  | .pePool =>
+    1 <= kh && kh <= 5 && 1 <= kw && kw <= 5 &&
+    (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+    gh.padBefore < kh && gw.padBefore < kw
+  | .nePool =>
+    let avgPadOk : Bool := match kind with
+      | .max => true
+      | .avg => !excl || (gh.padBefore == 0 && gh.padAfter == 0 &&
+                          gw.padBefore == 0 && gw.padAfter == 0)
+    1 <= kh && kh <= 15 && 1 <= kw && kw <= 8 &&
+    (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+    gh.padBefore < kh && gw.padBefore < kw && avgPadOk
+  | .peReduceGlobal =>
+    inD.c <= 65535 && inD.h <= 65535 && inD.w <= 65535 &&
+    gh.out == 1 && gw.out == 1
+
+/-- Lower an ONNX `MaxPool` or `AveragePool` node into a single CoreIR `.pool` node. -/
+def lowerPool (kind : PoolKind) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  let opName := match kind with | .max => "MaxPool" | .avg => "AveragePool"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: {opName} expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh opName mp outName
+  let (inVid, inShape) ← lookupActivation opName mp nd.inputs[0]!
+  let (c, h, w) ← expectShape1CHW opName inShape
+  let attrs ← parseOnnxPoolAttrs opName kind nd.attributes.toList
+  let resolved ← resolveOnnxPool opName kind attrs inShape
+  let inD : TensorDims := { c := c, h := h, w := w }
+  let pspec : PoolSpec := {
+    target := .h16, op := kind, dims := inD,
+    kh := resolved.kh, kw := resolved.kw, sh := resolved.sh, sw := resolved.sw,
+    pad := resolved.pad, excludePad := resolved.excludePad
+  }
+  let (backend, gh, gw) ← resolvePoolBackend pspec
+  if resolved.outShape != [1, c, gh.out, gw.out] ||
+     !poolBackendGuardOk kind inD resolved.kh resolved.kw resolved.excludePad backend gh gw then
+    throw s!"lowerOnnxToCore: {opName} unsupported pool backend geometry for shape {inShape} -> {resolved.outShape}"
+  let outVid := nextVid
+  let outTy : TensorType := { shape := resolved.outShape.toArray, dtype := .fp16 }
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .pool kind resolved.kh resolved.kw resolved.sh resolved.sw resolved.pad resolved.excludePad
+    inputs := #[inVid]
+    outputs := #[(outVid, outTy)]
+  }
+  pure (nextVid + 1, (outName, outVid, resolved.outShape, false) :: mp, [coreNode])
+
 /-- Lower a single ONNX node into one or more CoreIR nodes, updating the symbol map and next `ValueId`. -/
 def lowerOnnxNode (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
@@ -411,6 +466,8 @@ def lowerOnnxNode (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap
   | "Add" => lowerAdd nextVid mp nd
   | "Conv" => lowerConv nextVid mp nd
   | "GlobalAveragePool" => lowerGlobalAveragePool nextVid mp nd
+  | "MaxPool" => lowerPool .max nextVid mp nd
+  | "AveragePool" => lowerPool .avg nextVid mp nd
   | "Flatten" => lowerFlatten nextVid mp nd
   | "Gemm" => lowerGemm inits nextVid mp nd
   | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
