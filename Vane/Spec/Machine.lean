@@ -494,9 +494,13 @@ def peRedAdd11 (a b : F16Exact) : F16Exact :=
 def peRedAdd24 (a b : F16Exact) : F16Exact :=
   F16Exact.round24 (F16Exact.add a b)
 
-/-- 11-bit unbounded RNA multiplication for PE reduction `square` pre-op and post-scale. -/
+/-- 11-bit unbounded RNA multiplication for PE reduction `square` pre-op. -/
 def peRedMul11 (a b : F16Exact) : F16Exact :=
   F16Exact.round11Unbounded (PeScalar.mul a b)
+
+/-- 24-bit RNA multiplication for PE reduction post-accumulator `regPeRedScale`. -/
+def peRedMul24 (a b : F16Exact) : F16Exact :=
+  F16Exact.round24 (PeScalar.mul a b)
 
 /-- Normalize `v` to 11-bit unbounded RNA `(neg, frac, msbExp)` representing
     `(-1)^neg * (1 + frac/1024) * 2^msbExp` with `0 ≤ frac < 1024`, or `none` if zero. -/
@@ -3377,7 +3381,7 @@ def evalPeReduceCell (sH sD w : Nat) (kind : PeReduceKind)
         ) accH
       ) zero
     let acc1 := match kind.scale? with
-      | some sc => peRedMul11 acc0 sc
+      | some sc => peRedMul24 acc0 sc
       | none => acc0
     let acc2 := match kind.eps? with
       | some ep => peRedAdd24 acc1 ep
