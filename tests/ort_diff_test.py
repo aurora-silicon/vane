@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -71,11 +72,11 @@ def _pb_value_info_fp16(name: str, shape: Sequence[int]) -> bytes:
 
 
 def _pb_tensor_fp16(name: str, arr: np.ndarray) -> bytes:
-    arr16 = np.ascontiguousarray(arr, dtype="<f2")
+    arr16 = np.asarray(arr, dtype="<f2")
     parts = [_field_varint(1, int(d)) for d in arr16.shape]
     parts.append(_field_varint(2, ONNX_FLOAT16))
     parts.append(_field_str(8, name))
-    parts.append(_field_bytes(9, arr16.tobytes()))
+    parts.append(_field_bytes(9, arr16.tobytes(order="C")))
     return b"".join(parts)
 
 
@@ -92,6 +93,15 @@ def _pb_attr_int(name: str, val: int) -> bytes:
         _field_str(1, name)
         + _field_varint(3, val)
         + _field_varint(20, 2)  # INT
+    )
+
+
+def _pb_attr_float(name: str, val: float) -> bytes:
+    return (
+        _field_str(1, name)
+        + _encode_varint((2 << 3) | 5)
+        + struct.pack("<f", float(val))
+        + _field_varint(20, 1)  # FLOAT
     )
 
 
@@ -151,9 +161,10 @@ def _logical_to_chw(shape: Sequence[int]) -> Tuple[int, int, int]:
         assert sh[0] == 1, f"expected batch N=1, got {sh}"
         return sh[1], sh[2], sh[3]
     if len(sh) == 3:
-        return sh[0], sh[1], sh[2]
+        return sh[0] * sh[1], 1, sh[2]
     if len(sh) == 2:
-        return 1, sh[0], sh[1]
+        assert sh[0] == 1, f"expected batch N=1 for 2D logical tensor, got {sh}"
+        return sh[1], 1, 1
     if len(sh) == 1:
         return 1, 1, sh[0]
     raise ValueError(f"unsupported shape rank: {sh}")
@@ -418,6 +429,34 @@ def main() -> int:
         )
         record(f"Sub {desc}", info)
 
+    # Add: same-shape & broadcasting (≤ 1 ULP vs ORT)
+    add_cases = [
+        ("same-shape [1,4,4,8]", [1, 4, 4, 8], [1, 4, 4, 8], [1, 4, 4, 8]),
+        ("bcast channel [1,4,4,8]+[1,4,1,1]", [1, 4, 4, 8], [1, 4, 1, 1], [1, 4, 4, 8]),
+        ("bcast spatial [1,4,4,8]+[1,1,4,8]", [1, 4, 4, 8], [1, 1, 4, 8], [1, 4, 4, 8]),
+        ("bcast scalar [1,4,4,8]+[1,1,1,1]", [1, 4, 4, 8], [1, 1, 1, 1], [1, 4, 4, 8]),
+    ]
+    for desc, a_sh, b_sh, y_sh in add_cases:
+        a = rng.uniform(-16.0, 16.0, size=a_sh).astype("<f2")
+        b = rng.uniform(-16.0, 16.0, size=b_sh).astype("<f2")
+        m = _pb_model(
+            "add_rand",
+            [("a", a_sh), ("b", b_sh)],
+            [("y", y_sh)],
+            [_pb_node("Add", "a0", ["a", "b"], ["y"])],
+        )
+        info = verify_case(
+            f"Add {desc}",
+            vane_bin,
+            m,
+            None,
+            [("a", a), ("b", b)],
+            y_sh,
+            max_ulp_limit=1,
+            expect_non_nan_flag=False,
+        )
+        record(f"Add {desc}", info)
+
     # Sub(x, Relu(y)) composition
     sh = [1, 4, 6, 8]
     a = rng.uniform(-8.0, 8.0, size=sh).astype("<f2")
@@ -530,6 +569,264 @@ def main() -> int:
     record("Residual Conv->Relu->Conv->Sub", info)
 
     # ------------------------------------------------------------------
+    # 3b. Clip (ReLU6 [0, 6] & general bounds) + MobileNetV2 Inverted Residual Block
+    # ------------------------------------------------------------------
+    for clip_desc, lo_val, hi_val in [
+        ("ReLU6 [0, 6]", 0.0, 6.0),
+        ("general [-1.5, 2.5]", -1.5, 2.5),
+    ]:
+        cx = rng.uniform(-10.0, 10.0, size=(1, 4, 4, 8)).astype("<f2")
+        cbits = cx.view(np.uint16).copy()
+        cbits.reshape(-1)[: len(edge_bits)] = edge_bits
+        cx = cbits.view("<f2")
+        c_min = np.array(lo_val, dtype="<f2")
+        c_max = np.array(hi_val, dtype="<f2")
+        m_clip = _pb_model(
+            "clip_rand",
+            [("x", [1, 4, 4, 8])],
+            [("y", [1, 4, 4, 8])],
+            [_pb_node("Clip", "clip0", ["x", "c_min", "c_max"], ["y"])],
+            initializers=[("c_min", c_min), ("c_max", c_max)],
+        )
+        info = verify_case(
+            f"Clip {clip_desc}",
+            vane_bin,
+            m_clip,
+            None,
+            [("x", cx)],
+            [1, 4, 4, 8],
+            bit_exact=True,
+            expect_non_nan_flag=True,
+        )
+        record(f"Clip {clip_desc}", info)
+
+    # MobileNetV2-style inverted residual block:
+    # Conv1x1(4->16) -> Clip(0,6) -> DWConv3x3(16) -> Clip(0,6) -> Conv1x1(16->4) -> Add(x, .)
+    ir_sh = [1, 4, 8, 8]
+    ir_x = rng.uniform(-1.0, 1.0, size=ir_sh).astype("<f2")
+    ir_w1 = rng.uniform(-0.3, 0.3, size=(16, 4, 1, 1)).astype("<f2")
+    ir_b1 = rng.uniform(-0.1, 0.1, size=(16,)).astype("<f2")
+    ir_w2 = rng.uniform(-0.3, 0.3, size=(16, 1, 3, 3)).astype("<f2")
+    ir_b2 = rng.uniform(-0.1, 0.1, size=(16,)).astype("<f2")
+    ir_w3 = rng.uniform(-0.2, 0.2, size=(4, 16, 1, 1)).astype("<f2")
+    ir_b3 = rng.uniform(-0.1, 0.1, size=(4,)).astype("<f2")
+    m_ir = _pb_model(
+        "mobilenetv2_invres",
+        [("x", ir_sh)],
+        [("y", ir_sh)],
+        [
+            _pb_node("Conv", "pw1", ["x", "w1", "b1"], ["h1"], [_pb_attr_ints("kernel_shape", [1, 1])]),
+            _pb_node("Clip", "r6_1", ["h1", "c0", "c6"], ["h2"]),
+            _pb_node("Conv", "dw", ["h2", "w2", "b2"], ["h3"], [
+                _pb_attr_ints("kernel_shape", [3, 3]),
+                _pb_attr_ints("pads", [1, 1, 1, 1]),
+                _pb_attr_int("group", 16),
+            ]),
+            _pb_node("Clip", "r6_2", ["h3", "c0", "c6"], ["h4"]),
+            _pb_node("Conv", "pw2", ["h4", "w3", "b3"], ["h5"], [_pb_attr_ints("kernel_shape", [1, 1])]),
+            _pb_node("Add", "res", ["x", "h5"], ["y"]),
+        ],
+        initializers=[
+            ("w1", ir_w1), ("b1", ir_b1),
+            ("w2", ir_w2), ("b2", ir_b2),
+            ("w3", ir_w3), ("b3", ir_b3),
+            ("c0", np.array(0.0, dtype="<f2")),
+            ("c6", np.array(6.0, dtype="<f2")),
+        ],
+    )
+    info = verify_case(
+        "MobileNetV2 InvRes (PW1x1+ReLU6->DW3x3+ReLU6->PW1x1->Add)",
+        vane_bin,
+        m_ir,
+        None,
+        [("x", ir_x)],
+        ir_sh,
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        expect_non_nan_flag=True,
+    )
+    record("MobileNetV2 InvRes (PW1x1+ReLU6->DW3x3+ReLU6->PW1x1->Add)", info)
+
+    # GlobalAveragePool (small 4x8, MobileNetV2 7x7, wide-channel >384 split, and Conv1x1+ReLU6->GAP)
+    for gap_desc, gap_sh, gap_non_nan in [
+        ("4x4x8", [1, 4, 4, 8], False),
+        ("16x7x7 (MobileNetV2)", [1, 16, 7, 7], False),
+        ("400x4x4 (wide-channel >384 split)", [1, 400, 4, 4], True),
+    ]:
+        gx = rng.uniform(-2.0, 2.0, size=gap_sh).astype("<f2")
+        out_sh = [1, gap_sh[1], 1, 1]
+        m_gap = _pb_model(
+            f"gap_{gap_sh[1]}x{gap_sh[2]}x{gap_sh[3]}",
+            [("x", gap_sh)],
+            [("y", out_sh)],
+            [_pb_node("GlobalAveragePool", "gap0", ["x"], ["y"])],
+        )
+        info = verify_case(
+            f"GlobalAveragePool {gap_desc}",
+            vane_bin,
+            m_gap,
+            None,
+            [("x", gx)],
+            out_sh,
+            max_abs_limit=1e-2,
+            rmse_limit=3e-3,
+            expect_non_nan_flag=gap_non_nan,
+        )
+        record(f"GlobalAveragePool {gap_desc}", info)
+
+    # Conv1x1 + ReLU6 -> GlobalAveragePool (MobileNetV2 tail)
+    cg_x = rng.uniform(-1.0, 1.0, size=(1, 8, 7, 7)).astype("<f2")
+    cg_w = rng.uniform(-0.3, 0.3, size=(16, 8, 1, 1)).astype("<f2")
+    cg_b = rng.uniform(-0.1, 0.1, size=(16,)).astype("<f2")
+    m_cg = _pb_model(
+        "conv_relu6_gap",
+        [("x", [1, 8, 7, 7])],
+        [("y", [1, 16, 1, 1])],
+        [
+            _pb_node("Conv", "c0", ["x", "w", "b"], ["h0"], [_pb_attr_ints("kernel_shape", [1, 1])]),
+            _pb_node("Clip", "r6", ["h0", "c_min", "c_max"], ["h1"]),
+            _pb_node("GlobalAveragePool", "gap", ["h1"], ["y"]),
+        ],
+        initializers=[
+            ("w", cg_w), ("b", cg_b),
+            ("c_min", np.array(0.0, dtype="<f2")),
+            ("c_max", np.array(6.0, dtype="<f2")),
+        ],
+    )
+    info = verify_case(
+        "Conv1x1+ReLU6->GlobalAveragePool [1,8,7,7]->[1,16,1,1]",
+        vane_bin,
+        m_cg,
+        None,
+        [("x", cg_x)],
+        [1, 16, 1, 1],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        expect_non_nan_flag=True,
+    )
+    record("Conv1x1+ReLU6->GlobalAveragePool [1,8,7,7]->[1,16,1,1]", info)
+
+    # Flatten (GAP -> Flatten default & axis=-3, and Conv1x1+ReLU6 -> GAP -> Flatten)
+    for fl_desc, fl_sh, fl_attrs in [
+        ("GAP->Flatten [1,16,7,7]->[1,16] (default axis=1)", [1, 16, 7, 7], []),
+        ("GAP->Flatten [1,8,4,4]->[1,8] (axis=-3)", [1, 8, 4, 4], [_pb_attr_int("axis", -3)]),
+    ]:
+        fx = rng.uniform(-2.0, 2.0, size=fl_sh).astype("<f2")
+        out_sh = [1, fl_sh[1]]
+        m_fl = _pb_model(
+            "gap_flatten",
+            [("x", fl_sh)],
+            [("y", out_sh)],
+            [
+                _pb_node("GlobalAveragePool", "gap0", ["x"], ["g0"]),
+                _pb_node("Flatten", "flat0", ["g0"], ["y"], fl_attrs),
+            ],
+        )
+        info = verify_case(
+            fl_desc,
+            vane_bin,
+            m_fl,
+            None,
+            [("x", fx)],
+            out_sh,
+            max_abs_limit=1e-2,
+            rmse_limit=3e-3,
+            expect_non_nan_flag=False,
+        )
+        record(fl_desc, info)
+
+    m_cgf = _pb_model(
+        "conv_relu6_gap_flat",
+        [("x", [1, 8, 7, 7])],
+        [("y", [1, 16])],
+        [
+            _pb_node("Conv", "c0", ["x", "w", "b"], ["h0"], [_pb_attr_ints("kernel_shape", [1, 1])]),
+            _pb_node("Clip", "r6", ["h0", "c_min", "c_max"], ["h1"]),
+            _pb_node("GlobalAveragePool", "gap", ["h1"], ["h2"]),
+            _pb_node("Flatten", "flat", ["h2"], ["y"], [_pb_attr_int("axis", 1)]),
+        ],
+        initializers=[
+            ("w", cg_w), ("b", cg_b),
+            ("c_min", np.array(0.0, dtype="<f2")),
+            ("c_max", np.array(6.0, dtype="<f2")),
+        ],
+    )
+    info = verify_case(
+        "Conv1x1+ReLU6->GlobalAveragePool->Flatten [1,8,7,7]->[1,16]",
+        vane_bin,
+        m_cgf,
+        None,
+        [("x", cg_x)],
+        [1, 16],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        expect_non_nan_flag=True,
+    )
+    record("Conv1x1+ReLU6->GlobalAveragePool->Flatten [1,8,7,7]->[1,16]", info)
+
+    # Gemm (bias, nobias, and full MobileNetV2 head Conv1x1+ReLU6->GAP->Flatten->Gemm)
+    gx = rng.uniform(-1.0, 1.0, size=[1, 16]).astype("<f2")
+    gw = rng.uniform(-0.5, 0.5, size=[10, 16]).astype("<f2")
+    gb = rng.uniform(-0.25, 0.25, size=[10]).astype("<f2")
+    gemm_attrs = [_pb_attr_float("alpha", 1.0), _pb_attr_float("beta", 1.0), _pb_attr_int("transB", 1)]
+    for g_desc, g_has_bias in [
+        ("Gemm [1,16]->[1,10] (transB=1, bias)", True),
+        ("Gemm [1,16]->[1,10] (transB=1, nobias)", False),
+    ]:
+        g_inits = [("w", gw), ("b", gb)] if g_has_bias else [("w", gw)]
+        g_ins = ["x", "w", "b"] if g_has_bias else ["x", "w"]
+        m_gm = _pb_model(
+            "gemm_test",
+            [("x", [1, 16])],
+            [("y", [1, 10])],
+            [_pb_node("Gemm", "g0", g_ins, ["y"], gemm_attrs)],
+            initializers=g_inits,
+        )
+        info = verify_case(
+            g_desc,
+            vane_bin,
+            m_gm,
+            None,
+            [("x", gx)],
+            [1, 10],
+            max_abs_limit=1.5e-2,
+            rmse_limit=4e-3,
+            expect_non_nan_flag=True,
+        )
+        record(g_desc, info)
+
+    m_head = _pb_model(
+        "mbv2_head",
+        [("x", [1, 8, 7, 7])],
+        [("y", [1, 10])],
+        [
+            _pb_node("Conv", "c0", ["x", "cw", "cb"], ["h0"], [_pb_attr_ints("kernel_shape", [1, 1])]),
+            _pb_node("Clip", "r6", ["h0", "c_min", "c_max"], ["h1"]),
+            _pb_node("GlobalAveragePool", "gap", ["h1"], ["h2"]),
+            _pb_node("Flatten", "flat", ["h2"], ["h3"], [_pb_attr_int("axis", 1)]),
+            _pb_node("Gemm", "fc", ["h3", "gw", "gb"], ["y"], gemm_attrs),
+        ],
+        initializers=[
+            ("cw", cg_w), ("cb", cg_b),
+            ("c_min", np.array(0.0, dtype="<f2")),
+            ("c_max", np.array(6.0, dtype="<f2")),
+            ("gw", gw), ("gb", gb),
+        ],
+    )
+    info = verify_case(
+        "MobileNetV2 head: Conv1x1+ReLU6->GAP->Flatten->Gemm [1,8,7,7]->[1,10]",
+        vane_bin,
+        m_head,
+        None,
+        [("x", cg_x)],
+        [1, 10],
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
+        expect_non_nan_flag=True,
+    )
+    record("MobileNetV2 head: Conv1x1+ReLU6->GAP->Flatten->Gemm [1,8,7,7]->[1,10]", info)
+
+    # ------------------------------------------------------------------
     # 4. Real Pinned Models: relu_fp16.onnx & dncnn20_fp16.onnx
     # ------------------------------------------------------------------
     relu_model = repo_root / "tests" / "models" / "relu_fp16.onnx"
@@ -564,6 +861,22 @@ def main() -> int:
             expect_non_nan_flag=True,
         )
         record(f"Pinned tests/models/dncnn20_fp16.onnx (seed {s_idx})", info)
+
+    mbv2_model = repo_root / "tests" / "models" / "mobilenetv2_compact_fp16.onnx"
+    for s_idx in range(3):
+        mx = rng.uniform(-1.0, 1.0, size=(1, 3, 28, 28)).astype("<f2")
+        info = verify_case(
+            f"Pinned tests/models/mobilenetv2_compact_fp16.onnx (seed {s_idx})",
+            vane_bin,
+            None,
+            mbv2_model,
+            [("x", mx)],
+            [1, 16],
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+            expect_non_nan_flag=True,
+        )
+        record(f"Pinned tests/models/mobilenetv2_compact_fp16.onnx (seed {s_idx})", info)
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
     return 0

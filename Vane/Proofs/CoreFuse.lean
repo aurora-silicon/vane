@@ -275,6 +275,8 @@ theorem ruleFuseSilu_preservesSem {α : Type} (sem : OpSemantics CoreOp α)
 
 theorem neActToConvAct_relu : neActToConvAct .relu = some .relu := by rfl
 
+theorem neActToConvAct_lut (lspec : LutSpec) : neActToConvAct (.lut lspec) = some (.lut lspec) := by rfl
+
 theorem ruleFuseConvAct_apply_some {g g' : SSAGraph CoreOp} {P : Prop}
     (happ : ruleFuseConvAct.apply g = some g')
     (k : ∀ (idx : Nat) (hidx : idx < g.nodes.size) (j : Nat) (_ : j < idx) (hjSz : j < g.nodes.size)
