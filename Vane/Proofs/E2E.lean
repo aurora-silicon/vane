@@ -2,11 +2,11 @@ module
 
 public import Vane.Spec.FrozenE2E
 import Vane.Proofs.E2E.Surface
-import Vane.Proofs.E2E.Supported
+import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.ValidateBridge
 import Vane.Proofs.E2E.Sim
 import Vane.Proofs.CoreIR
-import Vane.Proofs.Fusion
+import Vane.Proofs.ViewSimplify
 import Vane.Proofs.UnifiedChain
 import all Vane.Proofs.VerifyChain
 import all Vane.Proofs.VerifyTileView
@@ -26,15 +26,16 @@ Proves `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxByte
 by composing:
 1. `Vane.Proofs.E2E.Surface`: scalar FP16 `neNorm`/`isF16NaN` lemmas and canonical 64B-row-stride
    padding preservation for `unpackOutputSurface` and `scatterTileOutput`.
-2. `Vane.Proofs.E2E.Supported`: supported CoreIR op invariants, shape-matching, DCE/viewSimplify,
-   and `fuseConvActBitExactCore` preservation.
-3. `Vane.Proofs.E2E.ValidateBridge`: `validateCoreToAne` no-`neNorm` output bridge and
-   `needsInputNeNorm` agreement.
+2. `Vane.Proofs.E2E.OnnxCoreSem`: NaN-exact ONNX CoreIR semantics (`onnxCoreQuantSem`) with
+   unconditional `CoreViewLawful`, `dce`, `viewSimplify`, and `fuseConvActBitExactCore` soundness
+   across all 13 `CoreOp`s.
+3. `Vane.Proofs.E2E.ValidateBridge`: generic all-13-`CoreOp` / all-18-`DagAneNode`
+   `validateCoreToAne_noNeNorm_onnxCore_eq` bridge and `needsInputNeNorm` agreement.
 4. `Vane.Proofs.E2E.SimHelpers` + `Vane.Proofs.E2E.Sim`: `lowerOnnxNodes_sim` and ONNX/CoreIR
    input/output surface simulation.
-5. `e2e_core_to_chain_concurrent_sound` (for `.dag` single-HWX & `--partition` chains),
-   `e2e_core_to_tiledWithViews_concurrent_sound` (for `.spatialTile` chains), and
-   `unifiedChain_e2e_concurrent_sound`.
+5. `e2e_core_to_chain_concurrent_sound_aux` (for `.dag` single-HWX & `--partition` chains),
+   `lowerCoreToAne_multi_sound` + `validateSpatialTiledWithViews_e2e_concurrent_sound`
+   (for `.spatialTile` chains), and `unifiedChain_e2e_concurrent_sound`.
 -/
 
 namespace Vane.Proofs.E2E
@@ -53,41 +54,6 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Proofs.ProofHelpers
-
-private theorem applyRewrites_fuseConvActBitExact_quant_sem
-    (fuel : Nat) (g : SSAGraph CoreOp) (hwf : WellFormed g) :
-    WellFormed (applyRewrites fuel [ruleFuseConvActBitExact] g) ∧
-    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
-      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
-      evalGraphOutputs coreFp16QuantSem (applyRewrites fuel [ruleFuseConvActBitExact] g)
-        (liftFp16Env env) = some qOuts := by
-  induction fuel generalizing g with
-  | zero => exact ⟨hwf, fun _ _ h => h⟩
-  | succ k ih =>
-    unfold applyRewrites applyFirstRule
-    cases hApp : ruleFuseConvActBitExact.apply g with
-    | none => exact ⟨hwf, fun _ _ h => h⟩
-    | some g1 =>
-      have hwf1 : WellFormed g1 := ruleFuseConvActBitExact_preservesWF g g1 hwf hApp
-      have hStep : ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
-          evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
-          evalGraphOutputs coreFp16QuantSem g1 (liftFp16Env env) = some qOuts :=
-        ruleFuseConvActBitExact_apply_some hApp fun _ hidx _ hjLt hjSz _ _ _ _ _
-            _ _ _ _ _ _ _ _ hIOp hIIn hIOut hBitAct hna hJOp hJOut hTyEq hLegal hg1 => by
-          rw [hg1]
-          exact Vane.Proofs.convAct_rewriteInPlace_bitExact_quant_sem hwf hidx hjLt hjSz
-            hIOp hIIn hIOut hna hBitAct hJOp (hTyEq ▸ hJOut) hLegal
-      obtain ⟨hwf2, hSem2⟩ := ih g1 hwf1
-      exact ⟨hwf2, fun env outs hout => hSem2 env outs (hStep env outs hout)⟩
-
-private theorem fuseConvActBitExactCore_bitExact_coreFp16QuantSem
-    (g : SSAGraph CoreOp) (hwf : WellFormed g) :
-    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
-      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
-      evalGraphOutputs coreFp16QuantSem (fuseConvActBitExactCore g).1 (liftFp16Env env) = some qOuts := by
-  rw [fuseConvActBitExactCore_fst]
-  obtain ⟨hwf1, hSem1⟩ := applyRewrites_fuseConvActBitExact_quant_sem (g.nodes.size + 1) g hwf
-  exact fun env outs hout => evalGraph_dce coreFp16QuantSem _ hwf1 (liftFp16Env env) outs (hSem1 env outs hout)
 
 private theorem safeUnifiedChain_of_multiDag
     (uc : VerifiedUnifiedChain) (hProg : MultiDagAneProgram (unifiedChainProg uc)) :
@@ -270,59 +236,15 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     outputs := coreOutputs.toArray
   }
   have hwf0 : WellFormed g0Def := validateGraph_ok_implies_wellFormed g0Def hValG0
-  let isConstVidG0 : ValueId → Prop := isConstVidOfNodes g0Def.nodes.toList
-  have hG0Sup : SupportedCoreNodes isConstVidG0 g0Def.nodes.toList := by
-    have hInSupInv : LowerSupInv [] resIn.1 resIn.2.1 :=
-      registerOnnxInputs_lowerSupInv inSpecs.toList 0 [] []
-        ⟨(fun _ hm => by cases hm), (fun _ _ _ _ h => by cases h),
-         (fun _ hm => by cases hm), (fun _ hm => by cases hm)⟩
-    have hInitSupInv : LowerSupInv resInit.2.2 resInit.1 resInit.2.1 :=
-      registerOnnxInitializers_lowerSupInv initSpecs.toList resIn.1 resIn.2.1 [] hInSupInv
-    simpa [g0Def, isConstVidG0] using lowerOnnxNodes_supported hInitSupInv hNodesLower
-  have hG0Reshape4D : ReshapeInputsExact4D g0Def := by
-    have hInShape : MapShapeMatchesGraph resIn.2.2 [] resIn.1 resIn.2.1 :=
-      registerOnnxInputs_shapeMatches inSpecs.toList 0 [] []
-        ⟨(fun _ _ _ _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h)⟩
-    obtain ⟨hInitShape, hInitNoResh⟩ :=
-      registerOnnxInitializers_shapeMatches initSpecs.toList resIn.2.2 resIn.1 resIn.2.1 []
-        hInShape (fun _ h => by cases h)
-    have hReshNodes :=
-      lowerOnnxNodes_shapeMatches hInitShape
-        ⟨fun nd hMem c hOp => absurd hOp ((hInitNoResh nd hMem).1 c),
-         fun nd hMem c0 c1 h w hOp => absurd hOp ((hInitNoResh nd hMem).2 c0 c1 h w)⟩
-        hNodesLower
-    refine ⟨fun nd hMem c hOp => ?_, fun nd hMem c0 c1 h w hOp inId hIns => ?_⟩
-    · obtain ⟨hO, hI⟩ := hReshNodes.1 nd (by simpa [g0Def] using hMem) c hOp
-      refine ⟨hO, fun inId hIns => ?_⟩
-      obtain ⟨_, hInInp, hInNd⟩ := hI inId hIns
-      exact ⟨fun inp hM => hInInp inp (by simpa [g0Def] using hM),
-        fun pnd hM => hInNd pnd (by simpa [g0Def] using hM)⟩
-    · obtain ⟨_, hInInp, hInNd⟩ := hReshNodes.2 nd (by simpa [g0Def] using hMem) c0 c1 h w hOp inId hIns
-      exact ⟨fun inp hM => hInInp inp (by simpa [g0Def] using hM),
-        fun pnd hM => hInNd pnd (by simpa [g0Def] using hM)⟩
   generalize hg1Eq : (fuseConvActBitExactCore g0Def).1 = g1 at hLowerAne
   have hwf1 : WellFormed g1 := by rw [← hg1Eq]; exact wellFormed_fuseConvActBitExactCore g0Def hwf0
-  obtain ⟨hG1Sup, hG1Sub, hG1Reshape4D, hG1In, hG1Out⟩ := by
-    have h := fuseConvActBitExactCore_preserves_sup_sub g0Def hG0Sup hG0Reshape4D
-    rwa [hg1Eq] at h
-  have hDceSublist : ∀ nd ∈ (dce g1).nodes.toList, nd ∈ g1.nodes.toList := fun nd hMem =>
-    dceNodes_sublist g1.nodes.toList g1.outputs.toList nd (by simpa [dce] using hMem)
-  have hDceSup : SupportedCoreNodes isConstVidG0 (dce g1).nodes.toList := fun nd hMem =>
-    hG1Sup nd (hDceSublist nd hMem)
-  have hDceReshape4D : ReshapeInputsExact4D (dce g1) :=
-    reshapeInputsExact4D_of_sublist hG1Reshape4D rfl hDceSublist
+  have hwfDce : WellFormed (dce g1) := Vane.Proofs.wellFormed_dce g1 hwf1
   let g2 : SSAGraph CoreOp := viewSimplify (dce g1) compileOnnxViewFuel
-  have hG2EqDce : g2 = dce (dce g1) := viewSimplify_eq_dce_of_supported (dce g1) compileOnnxViewFuel hDceSup hDceReshape4D
-  have hG2Sublist1 : ∀ nd ∈ g2.nodes.toList, nd ∈ g1.nodes.toList := by
-    rw [hG2EqDce]
-    exact fun nd hMem => hDceSublist nd (dceNodes_sublist (dce g1).nodes.toList (dce g1).outputs.toList nd (by simpa [dce] using hMem))
-  have hG2SubSublist : ∀ nd ∈ g2.nodes.toList, IsPurePeCoreOp nd.op → nd ∈ g0Def.nodes.toList :=
-    fun nd hMem hPeOp => hG1Sub nd (hG2Sublist1 nd hMem) hPeOp
-  have hG2Sup : SupportedCoreNodes isConstVidG0 g2.nodes.toList := fun nd hMem => hG1Sup nd (hG2Sublist1 nd hMem)
-  have hG2In : g2.inputs = g0Def.inputs := by rw [hG2EqDce]; exact hG1In
-  have hG2Out : g2.outputs = g0Def.outputs := by rw [hG2EqDce]; exact hG1Out
-  have hG2Reshape4D : ReshapeInputsExact4D g2 :=
-    reshapeInputsExact4D_of_sublist hG1Reshape4D (hG2In.trans hG1In.symm) hG2Sublist1
+  have hwf2 : WellFormed g2 :=
+    (Vane.Proofs.evalGraph_viewSimplify coreFp16QuantSem coreFp16QuantSem_viewLaw compileOnnxViewFuel).1 (dce g1) hwfDce
+  have hG2In : g2.inputs = g0Def.inputs :=
+    (viewSimplify_inputs (dce g1) compileOnnxViewFuel).trans
+      (by rw [← hg1Eq]; exact fuseConvActBitExactCore_inputs g0Def)
   have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 _ aneProg hLowerAne
   have hG0InList : g0Def.inputs.toList =
       inSpecs.toList.zipIdx.map fun p =>
@@ -383,9 +305,9 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   have hRelInit : LowerEnvRel 0 [] [] (fun _ => none) := by
     refine ⟨fun _ => rfl, ?_, fun _ _ => rfl⟩
     intro _ _ _ _ h; cases h
-  obtain ⟨envOnnx0, envCore0Q, hBuildEnv, hRel0, hEq0, hNN0, _, hCore0At⟩ :=
+  obtain ⟨envOnnx0, envCore0Q, hBuildEnv, hRel0, hNN0, _, hCore0At⟩ :=
     registerOnnxInputs_rel inSpecs.toList inputs.toList 0 [] [] [] (fun _ => none)
-      (by simpa using hInSz) hSurfsList hRelInit (fun _ hv => by cases hv)
+      (by simpa using hInSz) hSurfsList hRelInit
   let env0 : Env UInt16 := fun v => (envCore0Q v).bind unliftFp16Tensor?
   have hEnv0Lift : liftFp16Env env0 = envCore0Q := by
     funext v
@@ -424,8 +346,8 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   have hEnv0NeNorm : InputsNeNorm inputs → EnvNeNorm env0 :=
     hEnv0Prop (fun u => neNorm u = u)
 
-  obtain ⟨hResInitNext, initNodes, envCore1Q, hInitRev, hNoSubInit, hEvalInitNodes, hRel1, hEq1, hNNInit⟩ :=
-    registerOnnxInitializers_sim initSpecs.toList resIn.1 resIn.2.1 [] envOnnx0 envCore0Q hRel0 hEq0
+  obtain ⟨_, initNodes, envCore1Q, hInitRev, _, hEvalInitOnnx, hEvalInitCore, hRel1, hNNInit⟩ :=
+    registerOnnxInitializers_sim initSpecs.toList resIn.1 resIn.2.1 [] envOnnx0 envCore0Q hRel0
   simp only [List.reverse_nil, List.nil_append] at hInitRev
 
   have hInitNodup : (initSpecs.toList.map (·.name)).Nodup := by
@@ -434,20 +356,52 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     cases hPure
     simpa using extractOnnxInitSpecsAux_nodup hAux
 
-  obtain ⟨envOnnxFinal, envCoreFinal, newNodes, hNodesEq, hEvalOnnxNodes, hEvalCoreNodes, hRelFinal,
-    hNNNodes, _, _, hVidPres, hSubPres, hRedPres, hPoolPres, hReshPres⟩ :=
+  obtain ⟨envOnnxFinal, envCoreFinal, newNodes, hNodesEq, hEvalOnnxNodes, hEvalCoreOnnxNodes,
+    hRelFinal, hNNNodes⟩ :=
     lowerOnnxNodes_sim initSpecs.toList model.graph.nodes.toList resInit.1 nvF resInit.2.1 mpF resInit.2.2 coreNodes
       (buildOnnxInitEnv initSpecs.toList envOnnx0) envCore1Q hNodesLower hRel1
       (buildOnnxInitEnv_initEnvMatch initSpecs.toList envOnnx0 hInitNodup)
   have hCoreNodesSplit : coreNodes = initNodes ++ newNodes := by
     rw [hNodesEq, hInitRev]
 
-  have hOutsVidEq : ∀ v ∈ coreOutputs, OnnxCoreVidEq mpF envOnnxFinal envCoreFinal v := by
+  obtain ⟨ysCore, onnxOutSurfsList, hEvalCoreVals, hCollectOnnxOuts, hOutSurfsLen, hOutSurfsAt⟩ :=
+    resolveOnnxOutputs_sim model.graph.outputs.toList coreOutputs nvF mpF envOnnxFinal envCoreFinal
+      hOutsResolve hRelFinal
+
+  have hInMatch : inputShapesMatch envCore0Q g0Def.inputs.toList = true := by
+    rw [hG0InList]
+    exact inputShapesMatch_of_specs inSpecs.toList envCore0Q 0 fun i => by
+      obtain ⟨t, _, hCv⟩ := hCore0At i
+      exact ⟨tensorToTensorValLogical (onnxShapeToCoreShape (inSpecs.toList[i]'i.isLt).shape)
+        (inSpecs.toList[i]'i.isLt).dims
+        ((onnxShapeToDims?_eq_logicalToDims?_core (inSpecs.toList[i]'i.isLt).shape).symm.trans
+          (inSpecs.toList[i]'i.isLt).shapeValid) t, hCv, rfl⟩
+
+  have hEvalOnnxG0 : evalGraphOutputs onnxCoreQuantSem g0Def (liftFp16Env env0) =
+      some (ysCore.map liftFp16Tensor) := by
+    unfold evalGraphOutputs evalGraph
+    rw [hEnv0Lift]
+    simp only [hInMatch, ↓reduceIte]
+    have hEvalAll : evalNodes onnxCoreQuantSem envCore0Q g0Def.nodes.toList = some envCoreFinal := by
+      simp only [g0Def, hCoreNodesSplit, evalNodes_append, hEvalInitOnnx, Option.bind_some, hEvalCoreOnnxNodes]
+    simp only [g0Def, hEvalAll, hEvalCoreVals]
+
+  have hEvalOnnxG2 : evalGraphOutputs onnxCoreQuantSem g2 (liftFp16Env env0) =
+      some (ysCore.map liftFp16Tensor) := by
+    have hG1 : evalGraphOutputs onnxCoreQuantSem g1 (liftFp16Env env0) = some (ysCore.map liftFp16Tensor) := by
+      rw [← hg1Eq]
+      exact fuseConvActBitExactCore_bitExact_onnxCoreQuantSem g0Def hwf0 env0 _ hEvalOnnxG0
+    have hDce : evalGraphOutputs onnxCoreQuantSem (dce g1) (liftFp16Env env0) =
+        some (ysCore.map liftFp16Tensor) :=
+      Vane.Proofs.evalGraph_dce onnxCoreQuantSem g1 hwf1 (liftFp16Env env0) _ hG1
+    exact (Vane.Proofs.evalGraph_viewSimplify onnxCoreQuantSem onnxCoreQuantSem_viewLaw compileOnnxViewFuel).2
+      (dce g1) hwfDce (liftFp16Env env0) _ hDce
+
+  have hEvalCoreG2Q : evalGraphOutputs coreFp16QuantSem g2 (liftFp16Env env0) =
+      some (ysCore.map liftFp16Tensor) := by
     by_cases hHasNe : aneProgHasNeNormOp aneProg = true
     · have hInNonNaN : InputsNonNaN inputs := hNonNaN (hNeReqNonNaN hHasNe)
-      have hNNAll : AllNonNaNAndEq mpF envOnnxFinal envCoreFinal := by
-        apply hNNNodes
-        apply hNNInit
+      have hAllNN0 : AllNonNaN resIn.2.1 envOnnx0 := by
         apply hNN0
         refine ⟨(fun _ _ _ _ h => by cases h), fun i t hSt ch r col => ?_⟩
         apply surfaceOf_getElem_some_prop (fun u => isF16NaN u = false) _ t
@@ -457,81 +411,32 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         have hSArr : inputs[i.val]'hInLt = surfaceOf (inSpecs.toList[i]'i.isLt).dims t := by
           simpa [Array.getElem_toList] using hSt
         have hJLt : j.val < (inputs[i.val]'hInLt).size := by rw [hSArr]; exact j.isLt
-        have hAt := hInNonNaN ⟨i.val, hInLt⟩ ⟨j.val, hJLt⟩ u
-        apply hAt
-        simpa [hSArr] using hju
-      intro v _ nm sh isC hLu
-      obtain ⟨tv, hO, hC, _⟩ := hNNAll nm v sh isC hLu
-      exact ⟨tv, hO, hC⟩
+        exact hInNonNaN ⟨i.val, hInLt⟩ ⟨j.val, hJLt⟩ u (by simpa [hSArr] using hju)
+      have hEvalCoreNodes := (hNNNodes (hNNInit hAllNN0)).1
+      have hG0 : evalGraphOutputs coreFp16QuantSem g0Def (liftFp16Env env0) =
+          some (ysCore.map liftFp16Tensor) := by
+        unfold evalGraphOutputs evalGraph
+        rw [hEnv0Lift]
+        simp only [hInMatch, ↓reduceIte]
+        have hEvalAll : evalNodes coreFp16QuantSem envCore0Q g0Def.nodes.toList = some envCoreFinal := by
+          simp only [g0Def, hCoreNodesSplit, evalNodes_append, hEvalInitCore, Option.bind_some, hEvalCoreNodes]
+        simp only [g0Def, hEvalAll, hEvalCoreVals]
+      have hG1 : evalGraphOutputs coreFp16QuantSem g1 (liftFp16Env env0) = some (ysCore.map liftFp16Tensor) := by
+        rw [← hg1Eq]
+        exact fuseConvActBitExactCore_bitExact_coreFp16QuantSem g0Def hwf0 env0 _ hG0
+      have hDce : evalGraphOutputs coreFp16QuantSem (dce g1) (liftFp16Env env0) =
+          some (ysCore.map liftFp16Tensor) :=
+        Vane.Proofs.evalGraph_dce coreFp16QuantSem g1 hwf1 (liftFp16Env env0) _ hG1
+      exact (Vane.Proofs.evalGraph_viewSimplify coreFp16QuantSem coreFp16QuantSem_viewLaw compileOnnxViewFuel).2
+        (dce g1) hwfDce (liftFp16Env env0) _ hDce
     · have hNoNe : aneProgHasNeNormOp aneProg = false := Bool.eq_false_iff.mpr hHasNe
-      have hOutP := validateCoreToAne_noNeNorm_outputs
-        (P := OnnxCoreVidEq mpF envOnnxFinal envCoreFinal)
-        hG2Sup hG2Reshape4D hG2SubSublist hLowerAne hNoNe
-        (fun inp hInp => by
-          rw [hG2In, hG0InList, List.mem_map] at hInp
-          rcases hInp with ⟨p, hpMem, rfl⟩
-          have hpLt : p.2 < inSpecs.toList.length := by
-            have := List.mem_zipIdx hpMem
-            omega
-          have hLtInit : 0 + p.2 < resInit.1 := by
-            rw [hResInitNext, hResInNext]; omega
-          exact hVidPres (0 + p.2) hLtInit (hEq1 (0 + p.2) hLtInit))
-        (fun nd hNdMem bop hBop hOpBin x z out outTy hInEq hOutEq hX hZ => by
-          have hMemSplit : nd ∈ initNodes ++ newNodes := by
-            simpa [g0Def, hCoreNodesSplit] using hNdMem
-          rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpBin; cases hOpBin
-          · exact hSubPres nd hInNew bop hBop hOpBin x z out outTy hInEq hOutEq hX hZ)
-        (fun nd hNdMem hOpRed x out outTy hInEq hOutEq hX => by
-          have hMemSplit : nd ∈ initNodes ++ newNodes := by
-            simpa [g0Def, hCoreNodesSplit] using hNdMem
-          rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpRed; cases hOpRed
-          · exact hRedPres nd hInNew hOpRed x out outTy hInEq hOutEq hX)
-        (fun nd hNdMem kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX => by
-          have hMemSplit : nd ∈ initNodes ++ newNodes := by
-            simpa [g0Def, hCoreNodesSplit] using hNdMem
-          rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpPool; cases hOpPool
-          · exact hPoolPres nd hInNew kind kh kw sh sw pad excl hOpPool x out outTy hInEq hOutEq hX)
-        (fun nd hNdMem c hOpR x out outTy hInEq hOutEq hX => by
-          have hMemSplit : nd ∈ initNodes ++ newNodes := by
-            simpa [g0Def, hCoreNodesSplit] using hNdMem
-          rcases List.mem_append.mp hMemSplit with hInInit | hInNew
-          · rcases hNoSubInit nd hInInit with ⟨_, hC⟩; rw [hC] at hOpR; cases hOpR
-          · exact hReshPres nd hInNew c hOpR x out outTy hInEq hOutEq hX)
-      intro v hv
-      exact hOutP v (by rw [hG2Out]; exact hv)
+      exact validateCoreToAne_noNeNorm_onnxCore_eq hwf2
+        (lowerCoreToAne_validated g2 _ aneProg hLowerAne) hNoNe env0 hEvalOnnxG2
 
-  obtain ⟨ysCore, onnxOutSurfsList, hEvalCoreVals, hCollectOnnxOuts, hOutSurfsLen, hOutSurfsAt⟩ :=
-    resolveOnnxOutputs_sim model.graph.outputs.toList coreOutputs nvF mpF envOnnxFinal envCoreFinal
-      hOutsResolve hRelFinal hOutsVidEq
-
-  have hEvalCoreG0 : evalCoreFp16Outputs g0Def env0 = some ysCore := by
-    unfold evalCoreFp16Outputs evalGraphOutputs evalGraph
-    rw [hEnv0Lift]
-    have hInMatch : inputShapesMatch envCore0Q g0Def.inputs.toList = true := by
-      rw [hG0InList]
-      exact inputShapesMatch_of_specs inSpecs.toList envCore0Q 0 fun i => by
-        obtain ⟨t, _, hCv⟩ := hCore0At i
-        exact ⟨tensorToTensorValLogical (onnxShapeToCoreShape (inSpecs.toList[i]'i.isLt).shape)
-          (inSpecs.toList[i]'i.isLt).dims
-          ((onnxShapeToDims?_eq_logicalToDims?_core (inSpecs.toList[i]'i.isLt).shape).symm.trans
-            (inSpecs.toList[i]'i.isLt).shapeValid) t, hCv, rfl⟩
-    simp only [hInMatch, ↓reduceIte]
-    have hEvalAll : evalNodes coreFp16QuantSem envCore0Q g0Def.nodes.toList = some envCoreFinal := by
-      simp only [g0Def, hCoreNodesSplit, evalNodes_append, hEvalInitNodes, Option.bind_some, hEvalCoreNodes]
-    simp only [g0Def, hEvalAll, hEvalCoreVals]
+  have hEvalCoreG2 : evalCoreFp16Outputs g2 env0 = some ysCore := by
+    unfold evalCoreFp16Outputs
+    rw [hEvalCoreG2Q]
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
-
-  have hEvalCoreG1 : evalCoreFp16Outputs g1 env0 = some ysCore := by
-    unfold evalCoreFp16Outputs at hEvalCoreG0 ⊢
-    cases hev0 : evalGraphOutputs coreFp16QuantSem g0Def (liftFp16Env env0) with
-    | none => rw [hev0] at hEvalCoreG0; cases hEvalCoreG0
-    | some qOuts =>
-      simp only [hev0, Option.bind_some] at hEvalCoreG0
-      rw [← hg1Eq, fuseConvActBitExactCore_bitExact_coreFp16QuantSem g0Def hwf0 env0 qOuts hev0]
-      exact hEvalCoreG0
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
     unfold evalOnnxBytes evalOnnxGraph
@@ -579,7 +484,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   rcases hBranch with ⟨vc, hKind, hVcProg⟩ | ⟨tiled, vt, hKind, hSealVt, hVtProg, hVtTiled⟩
   · -- Branch 1: `.dag vc`
     obtain ⟨hCore', stageSummaries, stageFps, hStageVer, hCoreChainRun⟩ :=
-      e2e_core_to_chain_concurrent_sound g1 compileOnnxViewFuel _ aneProg vc hwf1 hLowerAne hVcProg
+      e2e_core_to_chain_concurrent_sound_aux g2 _ vc (hVcProg.symm ▸ hLowerAne)
     have hCoreEq : hCore' = hCore := Subsingleton.elim _ _
     rw [hCoreEq] at hCoreChainRun
     have hEnvNonNaNCond : chainHasWStrip vc.part = true → EnvNonNaN env0 := fun hW =>
@@ -601,7 +506,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         · exact hCh
       exact hEnv0NeNorm (hNeNorm (by simpa [unifiedChainRequiresNeNormInputs, hKind] using hChainNeed))
     obtain ⟨inSurfs, outSurfs, hInSurfsEq, hRunAll, hLenYs, hOutSz, hElems⟩ :=
-      hCoreChainRun env0 ysCore hEnvNonNaNCond hEnvNeNormCond hEvalCoreG1
+      hCoreChainRun env0 ysCore hEnvNonNaNCond hEnvNeNormCond hEvalCoreG2
     rw [hCoreInSurfs, Option.some.injEq] at hInSurfsEq
     subst hInSurfsEq
     have hStepEq : unifiedChainStepCount chain = vc.part.stages.size := by
@@ -636,13 +541,16 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     rw [hUcExt]
     simpa [runUnifiedChainConcurrent, hKind] using hRunChain
   · -- Branch 2: `.spatialTile vt`
-    obtain ⟨hCore', hDag', hInSz', hOutSzA, hDimsA, tileFps, hProgFps, hTiledSem⟩ :=
-      e2e_core_to_tiledWithViews_concurrent_sound g1 compileOnnxViewFuel _ aneProg tiled vt
-        hwf1 hLowerAne hSealVt
-    have hCoreEq : hCore' = hCore := Subsingleton.elim _ _
-    have hDagEq : hDag' = hDag := Subsingleton.elim _ _
-    rw [hDagEq] at hInSz' hOutSzA hDimsA hTiledSem
-    rw [hCoreEq] at hOutSzA hDimsA hTiledSem
+    have hValidTiled : validateSpatialTiledWithViews aneProg tiled = .ok () := by
+      rw [← hVtProg, ← hVtTiled]; exact vt.valid
+    obtain ⟨hDagL, hOutSzA, hDimsA, hNormImpl, hLowerSem⟩ :=
+      lowerCoreToAne_multi_sound g2 _ aneProg hCore hLowerAne
+    obtain ⟨hDagT, hInSz', tileFps, hProgFps, hTiledSem⟩ :=
+      validateSpatialTiledWithViews_e2e_concurrent_sound hValidTiled
+    have hDagLEq : hDagL = hDag := Subsingleton.elim _ _
+    have hDagTEq : hDagT = hDag := Subsingleton.elim _ _
+    rw [hDagLEq] at hOutSzA hDimsA hNormImpl hLowerSem
+    rw [hDagTEq] at hInSz' hTiledSem
     have hStepEq : unifiedChainStepCount chain = vt.tiled.tiles.size := by
       simp [unifiedChainStepCount, hKind]
     have hTrSz' : stepTraces.size = vt.tiled.tiles.size := hTrSz.trans hStepEq
@@ -697,16 +605,47 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hpMem)
         exact Array.any_eq_true.mpr ⟨i, hi, by simp [hAx, hCnt]⟩
       simp [unifiedChainRequiresNonNaNInputs, hKind, hAny]
-    obtain ⟨fullInSurf, outSurfs, hOutSz, hLenYs, hInSing, hRunTiled, hElems⟩ :=
-      hTiledSem env0 ysCore
-        (fun hC => by
-          have hAneNeed : (multiDagAneDesc aneProg hDag).needsInputNeNorm = true := hCoreNeedsEq ▸ hC
-          apply hEnv0NeNorm
-          apply hNeNorm
-          simp only [unifiedChainRequiresNeNormInputs, hKind, hVtProg, extractMultiDagAne_eq_some_desc hDag]
-          exact hAneNeed)
-        hTiledEnvNonNaN
-        hEvalCoreG1 (fun ti => tileTraces ⟨ti.val, hVtTiled.symm ▸ ti.isLt⟩) hTileTr
+    have hTiledEnvNeNorm : (multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env0 := by
+      intro hC
+      have hAneNeed : (multiDagAneDesc aneProg hDag).needsInputNeNorm = true := hCoreNeedsEq ▸ hC
+      apply hEnv0NeNorm
+      apply hNeNorm
+      simp only [unifiedChainRequiresNeNormInputs, hKind, hVtProg, extractMultiDagAne_eq_some_desc hDag]
+      exact hAneNeed
+    obtain ⟨xs, hLenYs, hInSurfsLower, hXsNonNaN, hXsNorm, hCoreOutEq⟩ :=
+      hLowerSem env0 ysCore hTiledEnvNeNorm hEvalCoreG2
+    let fullInSurf := surfaceOf ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims
+      (xs ⟨0, hInSz'.symm ▸ Nat.zero_lt_one⟩)
+    have hInSing : multiCoreInputSurfaces g2 hCore env0 = some #[fullInSurf] := by
+      rw [hInSurfsLower, inputSurfaces_singleton _ xs hInSz']
+    obtain ⟨outSurfs, hOutSurfsSz, hRunTiled, hOutElem⟩ :=
+      hTiledSem xs (fun hN => hXsNorm (hTiledEnvNeNorm (hNormImpl hN)))
+        (fun hW => hXsNonNaN (hTiledEnvNonNaN hW))
+        (fun ti => tileTraces ⟨ti.val, hVtTiled.symm ▸ ti.isLt⟩) hTileTr
+    have hOutSz : outSurfs.size = (multiCoreDagOuts g2 hCore).size := hOutSurfsSz.trans hOutSzA
+    have hElems : ∀ i : Fin (multiCoreDagOuts g2 hCore).size,
+        ∃ hsh : logicalToDims? (ysCore[i.val]'(hLenYs.symm ▸ i.isLt)).shape =
+            some ((multiCoreDagOuts g2 hCore)[i.val]'i.isLt).dims,
+          ∀ ch r col,
+            elem ((multiCoreDagOuts g2 hCore)[i.val]'i.isLt).dims
+              (outSurfs[i.val]'(hOutSz.symm ▸ i.isLt)) ch r col =
+            some (tensorValToTensorLogical ((multiCoreDagOuts g2 hCore)[i.val]'i.isLt).dims
+              (ysCore[i.val]'(hLenYs.symm ▸ i.isLt)) hsh ch r col) := by
+      intro oi
+      obtain ⟨hsh, hPixCore⟩ := hCoreOutEq oi
+      refine ⟨hsh, fun ch r col => ?_⟩
+      have hElem := hOutElem ⟨oi.val, hOutSzA.symm ▸ oi.isLt⟩
+        ⟨ch.val, (hDimsA oi).symm ▸ ch.isLt⟩
+        ⟨r.val, (hDimsA oi).symm ▸ r.isLt⟩
+        ⟨col.val, (hDimsA oi).symm ▸ col.isLt⟩
+      rw [hPixCore ch r col] at hElem
+      have hCastElem : ∀ (d1 d2 : TensorDims) (heq : d1 = d2) (s : Machine.Surface UInt16)
+          (c' r' w' : Nat) (hc1 : c' < d1.c) (hr1 : r' < d1.h) (hw1 : w' < d1.w)
+          (hc2 : c' < d2.c) (hr2 : r' < d2.h) (hw2 : w' < d2.w),
+          elem d1 s ⟨c', hc1⟩ ⟨r', hr1⟩ ⟨w', hw1⟩ = elem d2 s ⟨c', hc2⟩ ⟨r', hr2⟩ ⟨w', hw2⟩ := by
+        intro d1 d2 heq; subst heq; intros; rfl
+      exact (hCastElem _ _ (hDimsA oi) (outSurfs[oi.val]'(hOutSz.symm ▸ oi.isLt))
+        ch.val r.val col.val _ _ _ ch.isLt r.isLt col.isLt).symm.trans hElem
     rw [hCoreInSurfs, Option.some.injEq] at hInSing
     have hInputsEq : inputs = #[fullInSurf] := hInSing
     have hRunUc : runUnifiedChainConcurrentOnnx chain inputs stepTraces = .ok outSurfs := by
@@ -722,7 +661,6 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       simp only [hKind, hInSz', hTrSz', ↓reduceDIte, hInputsEq]
       have hGet0 : (#[fullInSurf] : Array (Machine.Surface UInt16))[0]? = some fullInSurf := rfl
       rw [hGet0]
-      unfold multiDagAneOuts at hRunTiled
       exact runTiledConcurrent_cast _ _ hVtTiled fullInSurf stepTraces hTrSz'
         (hVtTiled ▸ hTrSz') outSurfs hRunTiled
     obtain ⟨hPadSz, hPadAt⟩ :=
