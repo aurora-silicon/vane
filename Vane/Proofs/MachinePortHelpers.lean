@@ -1304,30 +1304,29 @@ theorem evalPeReduceCell_read_congr
   cases (kind.reducer == 2 || kind.reducer == 3)
   · rw [ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true]
     dsimp only
-    apply congrArg (fun acc0 =>
-      let acc1 := match kind.scale? with | some sc => peRedMul11 acc0 sc | none => acc0
-      let acc2 := match kind.eps? with | some e => peRedAdd24 acc1 e | none => acc1
-      evalPeRedPostOp kind.postOp acc2)
+    apply congrArg (evalPeRedPostOp kind.postOp)
+    refine (fun (g : F16Exact → F16Exact → F16Exact) {a b : F16Exact} (h : a = b) =>
+      show (match kind.eps? with | some ep => g a ep | none => a) =
+           (match kind.eps? with | some ep => g b ep | none => b) by rw [h]) _ ?_
+    refine (fun (f : F16Exact → F16Exact → F16Exact) {a b : F16Exact} (h : a = b) =>
+      show (match kind.scale? with | some sc => f a sc | none => a) =
+           (match kind.scale? with | some sc => f b sc | none => b) by rw [h]) _ ?_
     refine list_foldl_congr fun _ h hh => list_foldl_congr fun accD d hd =>
       congrArg (peRedAdd24 accD) <| congrArg (fun p : F16Exact × F16Exact => peRedAdd24 p.1 p.2) <|
       list_foldl_congr fun p s _ =>
       congrArg (fun sv => if (s % 2 == 0) = true then (peRedAdd24 p.1 sv, p.2) else (p.1, peRedAdd24 p.2 sv)) <|
       list_foldl_congr fun sv b _ => ?_
-    have hPreEq : ∀ x,
-        (if x < w then
-          let v := F16Exact.ofBits (r1 h d x)
-          if (kind.preOp == 0x1c) = true then { v with neg := false }
-          else if (kind.preOp == 0x01) = true then peRedMul11 v v else v
-        else ⟨false, 0, 0⟩) =
-        (if x < w then
-          let v := F16Exact.ofBits (r2 h d x)
-          if (kind.preOp == 0x1c) = true then { v with neg := false }
-          else if (kind.preOp == 0x01) = true then peRedMul11 v v else v
-        else ⟨false, 0, 0⟩) := fun x => by
-      by_cases hx : x < w
-      · simp only [hx, ↓reduceIte, heq h (List.mem_range.mp hh) d (List.mem_range.mp hd) x hx]
-      · simp only [hx, ↓reduceIte]
-    by_cases hoff : s * 32 + b * 8 ≥ w <;> simp only [hoff, ↓reduceIte, hPreEq]
+    by_cases hoff : s * 32 + b * 8 ≥ w
+    · simp only [hoff, ↓reduceIte]
+    · simp only [hoff, ↓reduceIte]
+      have hAdd : ∀ {a₁ a₂ b₁ b₂ : F16Exact}, a₁ = a₂ → b₁ = b₂ → peRedAdd11 a₁ b₁ = peRedAdd11 a₂ b₂ :=
+        fun ha hb => by rw [ha, hb]
+      refine congrArg (fun bv => if (b == 0) = true then bv else peRedAdd11 sv bv) ?_
+      repeat (any_goals apply hAdd)
+      all_goals
+        split
+        · rename_i hx; rw [heq h (List.mem_range.mp hh) d (List.mem_range.mp hd) _ hx]
+        · rfl
   · rw [ite_eq_left rfl, ite_eq_left rfl]
     dsimp only; congr 1
     exact list_foldl_congr fun _ h hh => list_foldl_congr fun _ d hd =>

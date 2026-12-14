@@ -494,9 +494,27 @@ def peRedAdd11 (a b : F16Exact) : F16Exact :=
 def peRedAdd24 (a b : F16Exact) : F16Exact :=
   F16Exact.round24 (F16Exact.add a b)
 
-/-- 11-bit unbounded RNA multiplication for PE reduction `square` pre-op and post-scale. -/
+/-- 11-bit unbounded RNA multiplication for PE reduction `square` pre-op. -/
 def peRedMul11 (a b : F16Exact) : F16Exact :=
   F16Exact.round11Unbounded (PeScalar.mul a b)
+
+/-- 24-bit RNA multiplication for PE reduction post-accumulator `regPeRedScale`. -/
+def peRedMul24 (a b : F16Exact) : F16Exact :=
+  F16Exact.round24 (PeScalar.mul a b)
+
+/-- Truncate (RTZ) an exact positive/signed dyadic value to 11-bit unbounded significand. -/
+def F16Exact.trunc11Unbounded (v : F16Exact) : F16Exact :=
+  if v.mag == 0 then ⟨false, 0, 0⟩
+  else
+    let l := Nat.log2 v.mag
+    if l < 11 then v
+    else ⟨v.neg, v.mag >>> (l - 10), v.exp + (l : Int) - 10⟩
+
+/-- H17 PE reduce `regPeEps` (`0x450c`, op `0x2010`) addition: rounds post-scale
+accumulator to 11-bit unbounded RNA, truncates FP32 `eps` to 11-bit unbounded RTZ
+(preserving full 8-bit FP32 exponent), and adds in 11-bit unbounded RNA. -/
+def peRedAddEps11 (acc ep : F16Exact) : F16Exact :=
+  peRedAdd11 (F16Exact.round11Unbounded acc) (F16Exact.trunc11Unbounded ep)
 
 /-- Normalize `v` to 11-bit unbounded RNA `(neg, frac, msbExp)` representing
     `(-1)^neg * (1 + frac/1024) * 2^msbExp` with `0 ≤ frac < 1024`, or `none` if zero. -/
@@ -3377,10 +3395,10 @@ def evalPeReduceCell (sH sD w : Nat) (kind : PeReduceKind)
         ) accH
       ) zero
     let acc1 := match kind.scale? with
-      | some sc => peRedMul11 acc0 sc
+      | some sc => peRedMul24 acc0 sc
       | none => acc0
     let acc2 := match kind.eps? with
-      | some ep => peRedAdd24 acc1 ep
+      | some ep => peRedAddEps11 acc1 ep
       | none => acc1
     evalPeRedPostOp kind.postOp acc2
 
