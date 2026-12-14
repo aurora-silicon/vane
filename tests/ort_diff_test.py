@@ -15,6 +15,8 @@ supported v3 operator and real pinned model:
   - Conv (dense 1x1, dense 3x3, depthwise 3x3, bias/no-bias, NOTSET/VALID/
           SAME_UPPER/SAME_LOWER, strides (1,1)/(2,2)/(1,2), plus Conv->Relu->Sub & Conv+ReLU6)
   - GlobalAveragePool (small spatial & multi-chunk C > 384), Flatten, Gemm
+    (static-weight transB=1 & 2D dynamic transA=0, transB=0, C omitted incl. courtyard
+    [12,96]@[96,4096], multi-slice M>16, Gemm->Relu, and N=1)
   - MaxPool (pePool 3x3s2p1 all-negative & -0.0, asymmetric pads [1,0,0,1],
              SAME_UPPER/SAME_LOWER, nePool 6x6s2p1 all-negative, 7x7 global valid,
              ceil_mode=1 even-dim ceil!=floor & trailing-window clamp)
@@ -175,8 +177,10 @@ def _logical_to_chw(shape: Sequence[int]) -> Tuple[int, int, int]:
     if len(sh) == 3:
         return sh[0] * sh[1], 1, sh[2]
     if len(sh) == 2:
-        assert sh[0] == 1, f"expected batch N=1 for 2D logical tensor, got {sh}"
-        return sh[1], 1, 1
+        if sh[0] == 1:
+            return sh[1], 1, 1
+        assert sh[0] >= 2 and sh[1] >= 1, f"expected valid 2D matrix shape, got {sh}"
+        return sh[0], 1, sh[1]
     if len(sh) == 1:
         return 1, 1, sh[0]
     raise ValueError(f"unsupported shape rank: {sh}")
@@ -1486,6 +1490,79 @@ def main() -> int:
             expect_non_nan_flag=True,
         )
         record(f"Pinned tests/models/inception_compact_fp16.onnx (seed {s_idx})", info)
+
+    # ------------------------------------------------------------------
+    # 5. 2D Dynamic Gemm (transA=0, transB=0, C omitted, two dynamic FP16 inputs)
+    # ------------------------------------------------------------------
+    dyn_gemm_specs = [
+        ("[4,8]@[8,16] alpha=1.0", 4, 8, 16, 1.0),
+        ("[4,8]@[8,16] alpha=0.03125", 4, 8, 16, 0.03125),
+        ("[12,96]@[96,4096] alpha=0.03125 (courtyard)", 12, 96, 4096, 0.03125),
+        ("[20,16]@[16,32] alpha=0.25 (2 slices 16+4)", 20, 16, 32, 0.25),
+        ("[33,32]@[32,64] alpha=1.0 (3 slices 16+16+1)", 33, 32, 64, 1.0),
+        ("[3,4]@[4,1] alpha=1.0 (N=1)", 3, 4, 1, 1.0),
+    ]
+    for dg_desc, m_dim, k_dim, n_dim, alpha in dyn_gemm_specs:
+        dg_a = rng.uniform(-1.0, 1.0, size=[m_dim, k_dim]).astype("<f2")
+        dg_b = rng.uniform(-0.5, 0.5, size=[k_dim, n_dim]).astype("<f2")
+        dg_attrs = [
+            _pb_attr_float("alpha", alpha),
+            _pb_attr_int("transA", 0),
+            _pb_attr_int("transB", 0),
+        ]
+        m_dg = _pb_model(
+            f"dyn_gemm_{m_dim}x{k_dim}x{n_dim}",
+            [("a", [m_dim, k_dim]), ("b", [k_dim, n_dim])],
+            [("y", [m_dim, n_dim])],
+            [_pb_node("Gemm", "g0", ["a", "b"], ["y"], dg_attrs)],
+        )
+        info = verify_case(
+            f"2D Dynamic Gemm {dg_desc}",
+            vane_bin,
+            m_dg,
+            None,
+            [("a", dg_a), ("b", dg_b)],
+            [m_dim, n_dim],
+            max_abs_limit=1.5e-2,
+            rmse_limit=4e-3,
+            expect_non_nan_flag=True,
+        )
+        record(f"2D Dynamic Gemm {dg_desc}", info)
+
+    # 2D Dynamic Gemm -> Relu: [4,8]@[8,16] (alpha=0.03125)
+    dgr_a = rng.uniform(-1.0, 1.0, size=[4, 8]).astype("<f2")
+    dgr_b = rng.uniform(-0.5, 0.5, size=[8, 16]).astype("<f2")
+    m_dgr = _pb_model(
+        "dyn_gemm_relu_4x8x16",
+        [("a", [4, 8]), ("b", [8, 16])],
+        [("y", [4, 16])],
+        [
+            _pb_node(
+                "Gemm",
+                "g0",
+                ["a", "b"],
+                ["h"],
+                [
+                    _pb_attr_float("alpha", 0.03125),
+                    _pb_attr_int("transA", 0),
+                    _pb_attr_int("transB", 0),
+                ],
+            ),
+            _pb_node("Relu", "r0", ["h"], ["y"]),
+        ],
+    )
+    info = verify_case(
+        "2D Dynamic Gemm->Relu [4,8]@[8,16] alpha=0.03125",
+        vane_bin,
+        m_dgr,
+        None,
+        [("a", dgr_a), ("b", dgr_b)],
+        [4, 16],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        expect_non_nan_flag=True,
+    )
+    record("2D Dynamic Gemm->Relu [4,8]@[8,16] alpha=0.03125", info)
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
     return 0
