@@ -1292,6 +1292,8 @@ theorem registerOnnxInputs_rel
     (nextVid : Nat) (mp : OnnxLowerMap) (accIn : List (ValueId × String × TensorType))
     (envOnnx : OnnxValEnv) (envCore : Env CoreQuantScalar)
     (hLen : surfs.length = specs.length)
+    (hLog : ∀ (i : Fin specs.length),
+      logicalToDims? (specs[i]'i.isLt).shape = some (specs[i]'i.isLt).dims)
     (hSurfs : ∀ (i : Fin specs.length),
       ∃ t : Tensor UInt16 (specs[i]'i.isLt).dims,
         surfs[i.val]'(hLen.symm ▸ i.isLt) = surfaceOf (specs[i]'i.isLt).dims t)
@@ -1313,7 +1315,7 @@ theorem registerOnnxInputs_rel
           surfs[i.val]'(hLen.symm ▸ i.isLt) = surfaceOf (specs[i]'i.isLt).dims t ∧
           envCore' (nextVid + i.val) =
             some (liftFp16Tensor (tensorToTensorValLogical (specs[i]'i.isLt).shape
-              (specs[i]'i.isLt).dims (specs[i]'i.isLt).shapeValid t))) := by
+              (specs[i]'i.isLt).dims (hLog i) t))) := by
   induction specs generalizing surfs nextVid mp accIn envOnnx envCore with
   | nil =>
     cases surfs with
@@ -1324,19 +1326,23 @@ theorem registerOnnxInputs_rel
     cases surfs with
     | nil => simp at hLen
     | cons surf srest =>
+      have hLog0 : logicalToDims? spec.shape = some spec.dims := hLog ⟨0, Nat.zero_lt_succ _⟩
+      have hLog' : ∀ (i : Fin rest.length),
+          logicalToDims? (rest[i]'i.isLt).shape = some (rest[i]'i.isLt).dims :=
+        fun i => hLog ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
       obtain ⟨t0, hSurf0⟩ := hSurfs ⟨0, Nat.zero_lt_succ _⟩
       dsimp only [List.getElem_cons_zero] at hSurf0
       have hPresent : surfaceAllActivePresent spec.dims surf = true := by
         rw [hSurf0]; exact surfaceAllActivePresent_surfaceOf spec.dims t0
       have hRead : surfaceReadTensor spec.dims surf = t0 := by
         rw [hSurf0]; exact surfaceReadTensor_surfaceOf spec.dims t0
-      let tv0 : TensorVal UInt16 := tensorToTensorValLogical spec.shape spec.dims spec.shapeValid t0
+      let tv0 : TensorVal UInt16 := tensorToTensorValLogical spec.shape spec.dims hLog0 t0
       let envOnnx1 : OnnxValEnv := (spec.name, tv0) :: envOnnx
       let envCore1 : Env CoreQuantScalar := Env.set envCore nextVid (liftFp16Tensor tv0)
       let mp1 : OnnxLowerMap := (spec.name, nextVid, spec.shape, false) :: mp
       have hRel1 : LowerEnvRel (nextVid + 1) mp1 envOnnx1 envCore1 :=
         lowerEnvRel_step_mid false hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl)
-          rfl rfl (fun _ => by rw [spec.shapeValid]; rfl)
+          rfl rfl (fun _ => by rw [hLog0]; rfl)
       have hEq1 : ∀ v, v < nextVid + 1 → OnnxCoreVidEq mp1 envOnnx1 envCore1 v :=
         onnxCoreVidEq_step_all false hRel hEqPrev
       have hLen' : srest.length = rest.length := by simpa using hLen
@@ -1347,11 +1353,19 @@ theorem registerOnnxInputs_rel
       obtain ⟨envOnnx', envCore', hBuildRest, hRel', hEqRest, hNNRest, hPres', hAtRest⟩ :=
         ih srest (nextVid + 1) mp1
           ((nextVid, spec.name, { shape := spec.shape.toArray, dtype := .fp16 }) :: accIn)
-          envOnnx1 envCore1 hLen' hSurfs' hRel1 hEq1
+          envOnnx1 envCore1 hLen' hLog' hSurfs' hRel1 hEq1
       refine ⟨envOnnx', envCore', ?_, hRel', hEqRest, fun hNN => ?_, fun v hv => ?_, fun i => ?_⟩
       · unfold buildOnnxInputEnv
         simp only [hPresent, ↓reduceIte, hRead]
-        exact hBuildRest
+        first
+        | exact hBuildRest
+        | (simp [hLog0]; exact hBuildRest)
+        | (split <;> first
+          | (rename_i hN; exfalso; rw [hLog0] at hN; cases hN; done)
+          | (rename_i d2 hD2
+             have hEqD : d2 = spec.dims := Option.some.inj (hD2.symm.trans hLog0)
+             subst hEqD
+             first | exact hBuildRest | (simp; exact hBuildRest)))
       · exact hNNRest
           ⟨allNonNaNAndEq_step_mid false hRel hNN.1 (Nat.le_refl _) (fun _ _ => rfl) rfl
              (fun _ _ => hNN.2 ⟨0, Nat.zero_lt_succ _⟩ t0 hSurf0 _ _ _),

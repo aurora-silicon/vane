@@ -1519,13 +1519,16 @@ theorem resolveOnnxOutputs_sim
       · unfold lookupAll
         rw [hCore, hEvTail]; rfl
       · unfold collectOnnxOutputs
-        simp only [bind, Except.bind, hOnnx, hTvSh, hChk]
+        have hChk' : checkOnnxOutputInfo vi tv.shape = .ok () := hTvSh.symm ▸ hChk
+        simp only [bind, Except.bind, hOnnx, hChk']
         split
-        · rename_i hN; rw [hD'] at hN; cases hN
-        · rename_i d2 hD2
-          have hEqD : d2 = d := Option.some.inj (hD2.symm.trans hD')
-          subst hEqD
-          simp only [hColTail, pure, Except.pure]
+        all_goals
+          first
+          | (rename_i hN; exfalso; rw [hD'] at hN; cases hN; done)
+          | (rename_i d2 hD2
+             have hEqD : d2 = d := Option.some.inj (hD2.symm.trans hD')
+             subst hEqD
+             simp only [hColTail, pure, Except.pure])
       · cases i with
         | zero => exact ⟨d, hD', rfl⟩
         | succ i' => exact hAtTail i' (Nat.lt_of_succ_lt_succ hi)
@@ -1598,11 +1601,13 @@ theorem coreInputSurfacesLogicalList_eq
     (specs : List OnnxInputSpec) (surfs : List (Machine.Surface UInt16))
     (env : Env UInt16) (base : Nat)
     (hLen : surfs.length = specs.length)
+    (hLog : ∀ (i : Fin specs.length),
+      logicalToDims? (specs[i]'i.isLt).shape = some (specs[i]'i.isLt).dims)
     (hAt : ∀ (i : Fin specs.length),
       ∃ t : Tensor UInt16 (specs[i]'i.isLt).dims,
         surfs[i.val]'(hLen.symm ▸ i.isLt) = surfaceOf (specs[i]'i.isLt).dims t ∧
         env (base + i.val) = some (tensorToTensorValLogical (specs[i]'i.isLt).shape
-          (specs[i]'i.isLt).dims (specs[i]'i.isLt).shapeValid t)) :
+          (specs[i]'i.isLt).dims (hLog i) t)) :
     coreInputSurfacesLogicalList
       (specs.zipIdx.map fun p => ({ id := base + p.2, dims := p.1.dims } : DagAneInput))
       (specs.map (·.shape))
@@ -1616,6 +1621,10 @@ theorem coreInputSurfacesLogicalList_eq
     cases surfs with
     | nil => simp at hLen
     | cons surf srest =>
+      have hLog0 : logicalToDims? s.shape = some s.dims := hLog ⟨0, Nat.zero_lt_succ _⟩
+      have hLog' : ∀ (i : Fin rest.length),
+          logicalToDims? (rest[i]'i.isLt).shape = some (rest[i]'i.isLt).dims :=
+        fun i => hLog ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
       obtain ⟨t0, hSurf0, hEnv0⟩ := hAt ⟨0, Nat.zero_lt_succ _⟩
       dsimp only [List.getElem_cons_zero] at hSurf0 hEnv0
       rw [Nat.add_zero] at hEnv0
@@ -1623,14 +1632,14 @@ theorem coreInputSurfacesLogicalList_eq
       unfold coreInputSurfacesLogicalList
       have hHead : coreInputSurfaceLogical? { id := base, dims := s.dims } s.shape env = some surf := by
         unfold coreInputSurfaceLogical?
-        have hEnv0' : env base = some (tensorToTensorValLogical s.shape s.dims s.shapeValid t0) := hEnv0
+        have hEnv0' : env base = some (tensorToTensorValLogical s.shape s.dims hLog0 t0) := hEnv0
         rw [hEnv0']
-        simp only [tensorToTensorValLogical, s.shapeValid, ↓reduceDIte]
+        simp only [tensorToTensorValLogical, hLog0, ↓reduceDIte]
         have hT0 : tensorValToTensorLogical s.dims
-            (tensorToTensorValLogical s.shape s.dims s.shapeValid t0) s.shapeValid = t0 :=
-          tensorValToTensorLogical_tensorToTensorValLogical s.shape s.dims s.shapeValid t0
+            (tensorToTensorValLogical s.shape s.dims hLog0 t0) hLog0 = t0 :=
+          tensorValToTensorLogical_tensorToTensorValLogical s.shape s.dims hLog0 t0
         change some (surfaceOf s.dims
-          (tensorValToTensorLogical s.dims (tensorToTensorValLogical s.shape s.dims s.shapeValid t0) s.shapeValid)) = some surf
+          (tensorValToTensorLogical s.dims (tensorToTensorValLogical s.shape s.dims hLog0 t0) hLog0)) = some surf
         have hSurf0' : surf = surfaceOf s.dims t0 := hSurf0
         rw [hT0, hSurf0']
       rw [hHead]
@@ -1644,14 +1653,16 @@ theorem coreInputSurfacesLogicalList_eq
         have : base + (p.2 + 1) = (base + 1) + p.2 := by omega
         rw [this]
       rw [hMapEq]
-      have hRest := ih srest (base + 1) (by simpa using hLen) (fun i => by
+      have hRest := ih srest (base + 1) (by simpa using hLen) hLog' (fun i => by
         obtain ⟨tk, hSk, hEk⟩ := hAt ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
         refine ⟨tk, hSk, ?_⟩
         have : (base + 1) + i.val = base + (i.val + 1) := by omega
         rw [this]; exact hEk)
       rw [hRest]
 
-theorem extractDagInputsLogical_of_specs (specs : List OnnxInputSpec) (base : Nat) :
+theorem extractDagInputsLogical_of_specs (specs : List OnnxInputSpec) (base : Nat)
+    (hLog : ∀ (i : Fin specs.length),
+      logicalToDims? (specs[i]'i.isLt).shape = some (specs[i]'i.isLt).dims) :
     extractDagInputsLogical (specs.zipIdx.map fun p =>
       (base + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) =
       some (specs.zipIdx.map fun p => ({ id := base + p.2, dims := p.1.dims } : DagAneInput),
@@ -1659,9 +1670,13 @@ theorem extractDagInputsLogical_of_specs (specs : List OnnxInputSpec) (base : Na
   induction specs generalizing base with
   | nil => rfl
   | cons s rest ih =>
+    have hLog0 : logicalToDims? s.shape = some s.dims := hLog ⟨0, Nat.zero_lt_succ _⟩
+    have hLog' : ∀ (i : Fin rest.length),
+        logicalToDims? (rest[i]'i.isLt).shape = some (rest[i]'i.isLt).dims :=
+      fun i => hLog ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
     simp only [List.zipIdx_cons, List.map_cons, Nat.add_zero]
     unfold extractDagInputsLogical
-    simp only [s.shapeValid]
+    simp only [hLog0]
     rw [List.zipIdx_succ, List.map_map]
     have hMap1 : (rest.zipIdx.map ((fun p : OnnxInputSpec × Nat =>
         (base + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) ∘
@@ -1671,7 +1686,7 @@ theorem extractDagInputsLogical_of_specs (specs : List OnnxInputSpec) (base : Na
       apply List.map_congr_left; intro p _; simp only [Function.comp_apply]
       have : base + (p.2 + 1) = (base + 1) + p.2 := by omega
       rw [this]
-    rw [hMap1, ih (base + 1)]
+    rw [hMap1, ih (base + 1) hLog']
     have hNotAny : ((rest.zipIdx.map fun p => ({ id := base + 1 + p.2, dims := p.1.dims } : DagAneInput)).any
         fun inp => inp.id == base) = false := by
       rw [List.any_eq_false]
@@ -1689,5 +1704,45 @@ theorem extractDagInputsLogical_of_specs (specs : List OnnxInputSpec) (base : Na
     apply List.map_congr_left; intro p _; simp only [Function.comp_apply]
     have : (base + 1) + p.2 = base + (p.2 + 1) := by omega
     rw [this]
+
+theorem extractDagInputsLogical_some_logical
+    (specs : List OnnxInputSpec) (base : Nat) {inps : List DagAneInput} {shs : List (List Nat)}
+    (hExt : extractDagInputsLogical (specs.zipIdx.map fun p =>
+      (base + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) =
+      some (inps, shs)) :
+    ∀ (i : Fin specs.length), ∃ d : TensorDims, logicalToDims? (specs[i]'i.isLt).shape = some d := by
+  induction specs generalizing base inps shs with
+  | nil => intro i; exact Fin.elim0 i
+  | cons s rest ih =>
+    simp only [List.zipIdx_cons, List.map_cons, Nat.add_zero] at hExt
+    unfold extractDagInputsLogical at hExt
+    have hFp : (DType.fp16 != DType.fp16) = false := rfl
+    rw [hFp] at hExt
+    simp only [Bool.false_eq_true, ↓reduceIte] at hExt
+    rw [List.zipIdx_succ, List.map_map] at hExt
+    have hMap1 : (rest.zipIdx.map ((fun p : OnnxInputSpec × Nat =>
+        (base + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) ∘
+        fun p => (p.1, p.2 + 1))) =
+        rest.zipIdx.map (fun p =>
+          ((base + 1) + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) := by
+      apply List.map_congr_left; intro p _; simp only [Function.comp_apply]
+      have : base + (p.2 + 1) = (base + 1) + p.2 := by omega
+      rw [this]
+    rw [hMap1] at hExt
+    cases hL0 : logicalToDims? s.shape with
+    | none => simp [hL0] at hExt
+    | some d0 =>
+      rw [hL0] at hExt
+      cases hRest : extractDagInputsLogical (rest.zipIdx.map fun p =>
+          ((base + 1) + p.2, p.1.name, ({ shape := p.1.shape.toArray, dtype := .fp16 } : TensorType))) with
+      | none => simp [hRest] at hExt
+      | some pRest =>
+        rcases pRest with ⟨inpsR, shsR⟩
+        intro i
+        cases i with
+        | mk k hk =>
+          cases k with
+          | zero => exact ⟨d0, hL0⟩
+          | succ k' => exact ih (base + 1) hRest ⟨k', Nat.lt_of_succ_lt_succ hk⟩
 
 end Vane.Proofs.E2E
