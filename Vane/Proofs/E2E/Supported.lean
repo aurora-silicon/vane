@@ -134,7 +134,7 @@ theorem resolveOnnxClip_props {loWord hiWord : UInt16}
      resolvePoolBackend { target := .h16, op := kind, dims := inD, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } = .ok (.peReduceGlobal, gh, gw)))
 
 /-- Inductive predicate characterizing the CoreIR node shapes produced by verified ONNX lowering
-    and preserved by `fuseConvActCore` / `dce` / `viewSimplify`. -/
+    and preserved by `fuseConvActBitExactCore` / `dce` / `viewSimplify`. -/
 inductive SupportedCoreNode (isConstVid : ValueId → Prop) (nd : IRNode CoreOp) : Prop where
   | lut (neAct : Lut.NeActSpec) (hAct : IsSupportedNeAct neAct)
       (hOp : nd.op = CoreOp.lut neAct)
