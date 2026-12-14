@@ -40,7 +40,9 @@ Supported operators & features (added via Lane A spec commits):
   `≥ 2` inputs `[1, Ci, H, W]` with identical `H, W ≥ 1` and `1 ≤ Σ Ci ≤ 65535`).
 - `Flatten`: exact zero-cost view reshape `[1, C, 1, 1] → [1, C]` (`axis ∈ {0, 1, -4, -3}`).
 - `Gemm`: exact ANE NE Q15.16 FP16 linear projection `Y = A * B^T (+ C)` (`alpha = 1.0`,
-  `beta = 1.0`, `transA = 0`, `transB = 1`).
+  `beta = 1.0`, `transA = 0`, `transB = 1`, `A:[1, Cin]`, `B:[Cout, Cin]`, optional `C:[Cout]`)
+  and general 2D dynamic matmul `Y = alpha * (A * B)` (`transA = 0`, `transB = 0`, `beta = 1.0`,
+  no `C`, exact finite non-zero FP16 `alpha`, `2 ≤ M ≤ 2048, 2 ≤ K ≤ 32768, 1 ≤ N ≤ 65535`).
 -/
 
 namespace Vane.Spec
@@ -136,12 +138,55 @@ def InputsNeNorm (inputs : Array (Machine.Surface UInt16)) : Prop :=
 -- 3. Static-Shape FP16 ONNX Graph Validation & Surface <-> Tensor Bridges
 -- ============================================================================
 
+/-- Lift a general 2D matrix shape `[M, K]` (`M ≥ 2, K ≥ 1`) to the canonical single-head 3D
+    CoreIR shape `[1, M, K]`, leaving all other shapes (including `[1, C]`, 3D `[H, M, K]`,
+    and 4D `[1, C, H, W]`) unchanged. -/
+def onnxShapeToCoreShape : List Nat → List Nat
+  | [m, k] => if m >= 2 && k >= 1 then [1, m, k] else [m, k]
+  | sh => sh
+
+/-- Map a supported static ONNX tensor shape to its canonical physical 4D `TensorDims`, checking
+    `logicalToDims?` first and falling back to `logicalToDims? (onnxShapeToCoreShape sh)` for
+    general 2D matrices `[M, K]` (`M ≥ 2, K ≥ 1`). -/
+def onnxShapeToDims? (sh : List Nat) : Option TensorDims :=
+  match logicalToDims? sh with
+  | some d => some d
+  | none => logicalToDims? (onnxShapeToCoreShape sh)
+
+@[simp] theorem onnxShapeToDims?_of_logicalToDims? {sh : List Nat} {d : TensorDims}
+    (h : logicalToDims? sh = some d) : onnxShapeToDims? sh = some d := by
+  simp [onnxShapeToDims?, h]
+
+theorem shapeProd_onnxShapeToCoreShape (sh : List Nat) :
+    shapeProd (onnxShapeToCoreShape sh) = shapeProd sh := by
+  unfold onnxShapeToCoreShape
+  split
+  · split <;> simp [shapeProd]
+  · rfl
+
+theorem onnxShapeToCoreShape_of_logicalToDims? {sh : List Nat} {d : TensorDims}
+    (h : logicalToDims? sh = some d) : onnxShapeToCoreShape sh = sh := by
+  unfold logicalToDims? at h
+  split at h
+  · rfl
+  · rfl
+  · simp [onnxShapeToCoreShape]
+  · cases h
+
+theorem onnxShapeToDims?_eq_logicalToDims?_core (sh : List Nat) :
+    onnxShapeToDims? sh = logicalToDims? (onnxShapeToCoreShape sh) := by
+  unfold onnxShapeToDims?
+  cases h : logicalToDims? sh with
+  | none => rfl
+  | some d =>
+    rw [onnxShapeToCoreShape_of_logicalToDims? h, h]
+
 /-- Validated static FP16 ONNX graph input descriptor. -/
 structure OnnxInputSpec where
   name : String
   shape : List Nat
   dims : TensorDims
-  shapeValid : logicalToDims? shape = some dims
+  shapeValid : onnxShapeToDims? shape = some dims
 
 /-- Parse a static strictly-positive ONNX `TensorShapeProto` dimension list. -/
 def parseStaticOnnxShape : List OnnxDim → Except String (List Nat)
@@ -165,7 +210,7 @@ def parseOnnxInputSpec (vi : OnnxValueInfo) : Except String OnnxInputSpec := do
   if !vi.hasShape then
     throw s!"ONNX input '{vi.name}' is missing static shape"
   let sh ← parseStaticOnnxShape vi.dims.toList
-  match hsh : logicalToDims? sh with
+  match hsh : onnxShapeToDims? sh with
   | some d => pure { name := vi.name, shape := sh, dims := d, shapeValid := hsh }
   | none => throw s!"ONNX input '{vi.name}' has unsupported static shape {sh}"
 
@@ -348,7 +393,19 @@ def buildOnnxInputEnv :
   | spec :: specs, surf :: surfs, acc =>
     if surfaceAllActivePresent spec.dims surf then
       let t := surfaceReadTensor spec.dims surf
-      let tv := tensorToTensorValLogical spec.shape spec.dims spec.shapeValid t
+      let tv : TensorVal UInt16 :=
+        if hlog : logicalToDims? spec.shape = some spec.dims then
+          tensorToTensorValLogical spec.shape spec.dims hlog t
+        else
+          have hcore : logicalToDims? (onnxShapeToCoreShape spec.shape) = some spec.dims :=
+            (onnxShapeToDims?_eq_logicalToDims?_core spec.shape).symm.trans spec.shapeValid
+          let tvCore := tensorToTensorValLogical (onnxShapeToCoreShape spec.shape) spec.dims hcore t
+          {
+            shape := spec.shape
+            data := fun idx =>
+              tvCore.data ⟨idx.val,
+                Nat.lt_of_lt_of_eq idx.isLt (shapeProd_onnxShapeToCoreShape spec.shape).symm⟩
+          }
       buildOnnxInputEnv specs surfs ((spec.name, tv) :: acc)
     else
       .error s!"evalOnnxGraph: input '{spec.name}' surface has missing active elements"
@@ -525,6 +582,46 @@ def parseOnnxGemmAttrs (attrs : List OnnxAttribute) : Except String Unit := do
   if g.transB != 1 then
     throw s!"Gemm: unsupported transB={g.transB} (only 1 supported)"
   pure ()
+
+/-- Convert an ONNX `Gemm` `alpha` attribute to an exact finite non-zero IEEE-754 binary16 word,
+    returning `none` for zero, `-0.0`, `NaN`, `±Inf`, overflow/underflow, or any value that does
+    not round-trip bit-exactly between IEEE-754 binary32 and binary16. -/
+def onnxAlphaToF16Exact? (alpha : Float) : Option UInt16 :=
+  let h := Float16.floatToF16 alpha
+  if Float16.f16IsFinite h && (h &&& 0x7fff) != 0 &&
+     Float16.floatToF32Bits alpha == Float16.f16ToF32Bits h then
+    some h
+  else
+    none
+
+/-- Supported ONNX `Gemm` execution modes:
+    - `staticMatVec`: `[1, Cin] × [Cout, Cin]^T (+ [Cout])` with `alpha=1.0, beta=1.0, transA=0, transB=1`
+    - `dynamicMatMul scaleBits`: general 2D `[M, K] × [K, N]` with `transA=0, transB=0, beta=1.0`,
+      no bias `C`, and exact finite non-zero FP16 `alpha` (`scaleBits`). -/
+inductive OnnxGemmMode where
+  | staticMatVec
+  | dynamicMatMul (scaleBits : UInt16)
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Parse and validate ONNX `Gemm` attributes into a supported `OnnxGemmMode`.
+    Fail-closed on unknown/duplicate attributes or unsupported attribute combinations. -/
+def parseOnnxGemmMode (attrs : List OnnxAttribute) : Except String OnnxGemmMode := do
+  let g ← parseOnnxGemmAttrsAux attrs {}
+  if g.transA != 0 then
+    throw s!"Gemm: unsupported transA={g.transA} (only 0 supported)"
+  if g.beta != 1.0 then
+    throw s!"Gemm: unsupported beta={g.beta} (only 1.0 supported)"
+  if g.transB == 1 then
+    if g.alpha != 1.0 then
+      throw s!"Gemm: unsupported alpha={g.alpha} for transB=1 (only 1.0 supported)"
+    pure .staticMatVec
+  else if g.transB == 0 then
+    match onnxAlphaToF16Exact? g.alpha with
+    | some scaleBits => pure (.dynamicMatMul scaleBits)
+    | none =>
+      throw s!"Gemm: unsupported alpha={g.alpha} for dynamic 2D Gemm (must be exact finite non-zero FP16)"
+  else
+    throw s!"Gemm: unsupported transB={g.transB} (only 0 or 1 supported)"
 
 /-- Resolved static geometry for a 2D ONNX `Conv` node. -/
 structure ResolvedOnnxConv where
@@ -1096,7 +1193,9 @@ def evalOnnxPool (opName : String) (kind : PoolKind) (env : OnnxValEnv) (nd : On
       (`evalReshape #[1, C]`; bit-exact with ORT FP16 `Flatten`).
     - `Gemm`: exact ANE NE Q15.16 FP16 linear projection `Y = A * B^T (+ C)` with `alpha=1.0`,
       `beta=1.0`, `transA=0`, `transB=1`, `A:[1, Cin]`, `B:[Cout, Cin]`, optional `C:[Cout]`
-      (`evalCoreConvVal` 1×1 dense 2D→2D; cross-checked against ORT FP16 `Gemm`). -/
+      (`evalCoreConvVal` 1×1 dense 2D→2D), or general 2D dynamic matmul `Y = alpha * (A * B)`
+      with `transA=0`, `transB=0`, `beta=1.0`, no bias `C`, exact finite non-zero FP16 `alpha`,
+      and `2 ≤ M ≤ 2048, 2 ≤ K ≤ 32768, 1 ≤ N ≤ 65535` (`evalCoreMatmulVal` via `[1, M, K] × [1, K, N]`). -/
 def evalOnnxNode (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
     throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
@@ -1236,53 +1335,111 @@ def evalOnnxNode (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv :
   | "Gemm" =>
     if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
       throw s!"evalOnnxNode: Gemm expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
-    parseOnnxGemmAttrs nd.attributes.toList
-    let aName := nd.inputs[0]!
-    let bName := nd.inputs[1]!
-    let cName? : Option String :=
-      if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
-    let outName := nd.outputs[0]!
-    if outName.isEmpty then
-      throw "evalOnnxNode: Gemm output name is empty"
-    if (onnxValEnvLookup env outName).isSome then
-      throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
-    let some a := onnxValEnvLookup env aName
-      | throw s!"evalOnnxNode: unknown Gemm input A '{aName}'"
-    let some b := onnxValEnvLookup env bName
-      | throw s!"evalOnnxNode: unknown Gemm input B '{bName}'"
-    let c? ← match cName? with
-      | none => pure none
-      | some cn =>
-        match onnxValEnvLookup env cn with
-        | some c => pure (some c)
-        | none => throw s!"evalOnnxNode: unknown Gemm bias C '{cn}'"
-    match hASh : a.shape, hBSh : b.shape with
-    | [1, cin], [cout, cinB] =>
-      if hCinEq : (cinB != cin) then
-        throw s!"evalOnnxNode: Gemm inner dim mismatch A=[1, {cin}] vs B=[{cout}, {cinB}]"
-      else
-        if cin == 0 || cin > 65535 || cout == 0 || cout > 65535 then
-          throw s!"evalOnnxNode: Gemm dims out of range cin={cin} cout={cout}"
-        match c? with
-        | none => pure ()
-        | some c =>
-          if c.shape != [cout] then
-            throw s!"evalOnnxNode: Gemm bias shape {c.shape} != [{cout}]"
+    match parseOnnxGemmAttrs nd.attributes.toList with
+    | .ok () =>
+      let aName := nd.inputs[0]!
+      let bName := nd.inputs[1]!
+      let cName? : Option String :=
+        if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+      let outName := nd.outputs[0]!
+      if outName.isEmpty then
+        throw "evalOnnxNode: Gemm output name is empty"
+      if (onnxValEnvLookup env outName).isSome then
+        throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+      let some a := onnxValEnvLookup env aName
+        | throw s!"evalOnnxNode: unknown Gemm input A '{aName}'"
+      let some b := onnxValEnvLookup env bName
+        | throw s!"evalOnnxNode: unknown Gemm input B '{bName}'"
+      let c? ← match cName? with
+        | none => pure none
+        | some cn =>
+          match onnxValEnvLookup env cn with
+          | some c => pure (some c)
+          | none => throw s!"evalOnnxNode: unknown Gemm bias C '{cn}'"
+      match hASh : a.shape, hBSh : b.shape with
+      | [1, cin], [cout, cinB] =>
+        if hCinEq : (cinB != cin) then
+          throw s!"evalOnnxNode: Gemm inner dim mismatch A=[1, {cin}] vs B=[{cout}, {cinB}]"
+        else
+          if cin == 0 || cin > 65535 || cout == 0 || cout > 65535 then
+            throw s!"evalOnnxNode: Gemm dims out of range cin={cin} cout={cout}"
+          match c? with
+          | none => pure ()
+          | some c =>
+            if c.shape != [cout] then
+              throw s!"evalOnnxNode: Gemm bias shape {c.shape} != [{cout}]"
+            else
+              pure ()
+          have hProd : shapeProd [cout, cin, 1, 1] = shapeProd b.shape := by
+            have hCin : cinB = cin := by simpa [bne_eq_false_iff_eq] using hCinEq
+            rw [hBSh, hCin]; simp [shapeProd]
+          let w4D : TensorVal UInt16 := {
+            shape := [cout, cin, 1, 1]
+            data := fun idx => b.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProd⟩
+          }
+          let outTy : TensorType := { shape := #[1, cout], dtype := .fp16 }
+          match evalCoreConvVal 1 1 1 1 #[0, 0, 0, 0] 1 .none a w4D c? outTy with
+          | some [y] => pure ((outName, y) :: env)
+          | _ => throw s!"evalOnnxNode: Gemm evaluation failed for A=[1, {cin}] B=[{cout}, {cin}]"
+      | _, _ =>
+        throw s!"evalOnnxNode: Gemm expects A=[1, Cin] and B=[Cout, Cin], got A={a.shape} B={b.shape}"
+    | .error _ =>
+      match parseOnnxGemmMode nd.attributes.toList with
+      | .ok (.dynamicMatMul scaleBits) =>
+        if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then
+          throw "evalOnnxNode: dynamic 2D Gemm does not support bias input C"
+        let aName := nd.inputs[0]!
+        let bName := nd.inputs[1]!
+        let outName := nd.outputs[0]!
+        if outName.isEmpty then
+          throw "evalOnnxNode: Gemm output name is empty"
+        if (onnxValEnvLookup env outName).isSome then
+          throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+        let some a := onnxValEnvLookup env aName
+          | throw s!"evalOnnxNode: unknown Gemm input A '{aName}'"
+        let some b := onnxValEnvLookup env bName
+          | throw s!"evalOnnxNode: unknown Gemm input B '{bName}'"
+        match hASh : a.shape, hBSh : b.shape with
+        | [m, k], [kB, n] =>
+          if hGuard : k == kB && 2 ≤ m && m ≤ 2048 && 2 ≤ k && k ≤ 32768 && 1 ≤ n && n ≤ 65535 then
+            have hKeq : k = kB := by
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hGuard
+              exact hGuard.1.1.1.1.1.1
+            have hProdA : shapeProd [1, m, k] = shapeProd a.shape := by
+              rw [hASh]; simp [shapeProd]
+            have hProdB : shapeProd [1, k, n] = shapeProd b.shape := by
+              rw [hBSh, ← hKeq]; simp [shapeProd]
+            let a3 : TensorVal UInt16 := {
+              shape := [1, m, k]
+              data := fun idx => a.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProdA⟩
+            }
+            let b3 : TensorVal UInt16 := {
+              shape := [1, k, n]
+              data := fun idx => b.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProdB⟩
+            }
+            let outTy : TensorType := { shape := #[1, m, n], dtype := .fp16 }
+            match evalCoreMatmulVal false false scaleBits a3 b3 outTy with
+            | some [y3] =>
+              if hYSh : y3.shape = [1, m, n] then
+                have hProdY : shapeProd [m, n] = shapeProd y3.shape := by
+                  rw [hYSh]; simp [shapeProd]
+                let y : TensorVal UInt16 := {
+                  shape := [m, n]
+                  data := fun idx => y3.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProdY⟩
+                }
+                pure ((outName, y) :: env)
+              else
+                throw s!"evalOnnxNode: dynamic 2D Gemm output shape mismatch {y3.shape} != [1, {m}, {n}]"
+            | _ =>
+              throw s!"evalOnnxNode: dynamic 2D Gemm evaluation failed for A=[{m}, {k}] B=[{k}, {n}]"
           else
-            pure ()
-        have hProd : shapeProd [cout, cin, 1, 1] = shapeProd b.shape := by
-          have hCin : cinB = cin := by simpa [bne_eq_false_iff_eq] using hCinEq
-          rw [hBSh, hCin]; simp [shapeProd]
-        let w4D : TensorVal UInt16 := {
-          shape := [cout, cin, 1, 1]
-          data := fun idx => b.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProd⟩
-        }
-        let outTy : TensorType := { shape := #[1, cout], dtype := .fp16 }
-        match evalCoreConvVal 1 1 1 1 #[0, 0, 0, 0] 1 .none a w4D c? outTy with
-        | some [y] => pure ((outName, y) :: env)
-        | _ => throw s!"evalOnnxNode: Gemm evaluation failed for A=[1, {cin}] B=[{cout}, {cin}]"
-    | _, _ =>
-      throw s!"evalOnnxNode: Gemm expects A=[1, Cin] and B=[Cout, Cin], got A={a.shape} B={b.shape}"
+            throw s!"evalOnnxNode: dynamic 2D Gemm unsupported dims A=[{m}, {k}] B=[{kB}, {n}] (expected k=kB, 2<=M<=2048, 2<=K<=32768, 1<=N<=65535)"
+        | _, _ =>
+          throw s!"evalOnnxNode: dynamic 2D Gemm expects 2D inputs A=[M, K] and B=[K, N], got A={a.shape} B={b.shape}"
+      | .ok .staticMatVec =>
+        throw "evalOnnxNode: Gemm internal attribute mode mismatch"
+      | .error e =>
+        throw s!"evalOnnxNode: {e}"
   | "MaxPool" => evalOnnxPool "MaxPool" .max env nd
   | "AveragePool" => evalOnnxPool "AveragePool" .avg env nd
   | other =>
@@ -1304,11 +1461,23 @@ def collectOnnxOutputs (env : OnnxValEnv) :
       | throw s!"evalOnnxGraph: missing output tensor '{vi.name}'"
     checkOnnxOutputInfo vi y.shape
     match hsh : logicalToDims? y.shape with
-    | none => throw s!"evalOnnxGraph: output '{vi.name}' has unsupported shape {y.shape}"
     | some d =>
       let surf := surfaceOf d (tensorValToTensorLogical d y hsh)
       let tail ← collectOnnxOutputs env rest
       pure (surf :: tail)
+    | none =>
+      match hcore : logicalToDims? (onnxShapeToCoreShape y.shape) with
+      | some d =>
+        let yCore : TensorVal UInt16 := {
+          shape := onnxShapeToCoreShape y.shape
+          data := fun idx =>
+            y.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt (shapeProd_onnxShapeToCoreShape y.shape)⟩
+        }
+        let surf := surfaceOf d (tensorValToTensorLogical d yCore hcore)
+        let tail ← collectOnnxOutputs env rest
+        pure (surf :: tail)
+      | none =>
+        throw s!"evalOnnxGraph: output '{vi.name}' has unsupported shape {y.shape}"
 
 /-- Whole-graph FP16 ONNX semantics on a decoded `OnnxGraph`. -/
 def evalOnnxGraph (g : OnnxGraph) (inputs : Array (Machine.Surface UInt16)) :
