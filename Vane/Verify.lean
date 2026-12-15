@@ -515,6 +515,8 @@ structure VerifiedL2Access where
   hi : Nat
   isWrite : Bool
   role : L2AccessRole
+  /-- Exact last-element byte end for strided/cropped L2 reads (`0` means use `hi`). -/
+  readEnd : Nat := 0
   deriving Repr, BEq, Inhabited
 
 /-- Resolved DRAM resource identity behind a BAR slot. -/
@@ -1035,11 +1037,14 @@ private def vVerifyDmaStridesAndBounds
     | none =>
       if c == 1 then pure (h * rowStride)
       else throw s!"{prefixMsg}: missing required register {planeName} ({toHex planeAddr}) for C={c} > 1"
-  let extent := if c == 0 || h == 0 then 0 else (c - 1) * planeStride + h * rowStride
+  let rowBytes := alignUp (2 * w) vDmaLineBytes
+  let extent := if c == 0 || h == 0 then 0 else (c - 1) * planeStride + (h - 1) * rowStride + rowBytes
   if extent == 0 || baseOff + extent > cap then
     throw s!"{prefixMsg}: {dirLabel} range [{toHex baseOff}, {toHex (baseOff + extent)}) exceeds {targetLabel} capacity {cap}"
-  if isSurface && c > 1 && planeStride > 0 && (baseOff % planeStride) + h * rowStride > planeStride then
-    throw s!"{prefixMsg}: {dirLabel} {targetLabel} plane bleed: (baseOff % planeStride) ({toHex (baseOff % planeStride)}) + H * rowStride ({h * rowStride}) > planeStride ({planeStride})"
+  if isSurface && rowStride > rowBytes && (baseOff % rowStride) + rowBytes > rowStride then
+    throw s!"{prefixMsg}: {dirLabel} {targetLabel} row bleed: (baseOff % rowStride) ({toHex (baseOff % rowStride)}) + rowBytes ({rowBytes}) > rowStride ({rowStride})"
+  if isSurface && c > 1 && planeStride > 0 && (baseOff % planeStride) + (h - 1) * rowStride + rowBytes > planeStride then
+    throw s!"{prefixMsg}: {dirLabel} {targetLabel} plane bleed: (baseOff % planeStride) ({toHex (baseOff % planeStride)}) + (H-1)*rowStride + rowBytes ({(h - 1) * rowStride + rowBytes}) > planeStride ({planeStride})"
   let cov := classifyStridedWriteCoverage 1 1 c h w baseOff 0 0 planeStride rowStride
   pure (extent, cov)
 
@@ -1572,7 +1577,10 @@ def vVerifySrcL2Port
       if gotRow < minRow || gotRow % 16 != 0 then
         throw s!"{prefixMsg}: L2 {rowName} {gotRow} invalid (must be >= {minRow} and multiple of 16)"
       let l2Bytes := alignUp (h * gotRow) vDmaLineBytes
-      pure { lo := l2Base, hi := l2Base + l2Bytes, isWrite := false, role := roleL2 }
+      let exactReadBytes :=
+        if c == 0 || h == 0 then 0
+        else alignUp ((h - 1) * gotRow + (c - 1) * gotChs + 2 * w) vDmaLineBytes
+      pure { lo := l2Base, hi := l2Base + l2Bytes, isWrite := false, role := roleL2, readEnd := l2Base + exactReadBytes }
   else
     let wRowA ← requireDecodedWrite writes rowAAddr rowAName
     let wRowB ← requireDecodedWrite writes rowBAddr rowBName
@@ -1881,9 +1889,12 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: bound input surface dims ({sfh}x{sfw}) outside 1..65535"
       if (kw == 1 || (kw == 3 && sx == 1)) && hinReg > sfh then
         throw s!"{prefixMsg}: Hin={hinReg} exceeds bound input surface height {sfh}"
+      if (kw == 1 || (kw == 3 && sx == 1)) && winReg > sfw then
+        throw s!"{prefixMsg}: Win={winReg} exceeds bound input surface width {sfw}"
   let (fullH, fullW) := match src1DmaTarget? with
     | some (_, .surface s, _) =>
-      (if kw == 1 || (kw == 3 && sx == 1) then hinReg else s.height.toNat, s.width.toNat)
+      (if kw == 1 || (kw == 3 && sx == 1) then hinReg else s.height.toNat,
+       if kw == 1 || (kw == 3 && sx == 1) then winReg else s.width.toNat)
     | _ => (hinReg, winReg)
 
   let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
@@ -4273,8 +4284,9 @@ def verifyL2LiveIntegrity (fps : Array VerifiedTaskFootprint) : Except String Un
         | none =>
           throw s!"S5 L2 integrity: task {i} {b.role.name} [{toHex b.lo}, {toHex b.hi}) has no prior L2 producer"
         | some (p, a) =>
-          if a.role != .resL2 || a.lo > b.lo || b.hi > a.hi then
-            throw s!"S5 L2 integrity: task {i} {b.role.name} [{toHex b.lo}, {toHex b.hi}) was overwritten while live by task {p} {a.role.name} [{toHex a.lo}, {toHex a.hi})"
+          let bEnd := if b.readEnd > 0 then b.readEnd else b.hi
+          if a.role != .resL2 || a.lo > b.lo || bEnd > a.hi then
+            throw s!"S5 L2 integrity: task {i} {b.role.name} [{toHex b.lo}, {toHex bEnd}) was overwritten while live by task {p} {a.role.name} [{toHex a.lo}, {toHex a.hi})"
           for idx in [:resL2Spans.size] do
             let (rp, rlo, rhi, rlast?) := resL2Spans[idx]!
             if rp == p && rlo == a.lo && rhi == a.hi then

@@ -66,11 +66,14 @@ private def myVerifyDmaStridesAndBounds
     | none =>
       if c == 1 then pure (h * rowStride)
       else throw s!"{prefixMsg}: missing required register {planeName} ({toHex planeAddr}) for C={c} > 1"
-  let extent := if c == 0 || h == 0 then 0 else (c - 1) * planeStride + h * rowStride
+  let rowBytes := alignUp (2 * w) 64
+  let extent := if c == 0 || h == 0 then 0 else (c - 1) * planeStride + (h - 1) * rowStride + rowBytes
   if extent == 0 || baseOff + extent > cap then
     throw s!"{prefixMsg}: {dirLabel} range [{toHex baseOff}, {toHex (baseOff + extent)}) exceeds {targetLabel} capacity {cap}"
-  if isSurface && c > 1 && planeStride > 0 && (baseOff % planeStride) + h * rowStride > planeStride then
-    throw s!"{prefixMsg}: {dirLabel} {targetLabel} plane bleed: (baseOff % planeStride) ({toHex (baseOff % planeStride)}) + H * rowStride ({h * rowStride}) > planeStride ({planeStride})"
+  if isSurface && rowStride > rowBytes && (baseOff % rowStride) + rowBytes > rowStride then
+    throw s!"{prefixMsg}: {dirLabel} {targetLabel} row bleed: (baseOff % rowStride) ({toHex (baseOff % rowStride)}) + rowBytes ({rowBytes}) > rowStride ({rowStride})"
+  if isSurface && c > 1 && planeStride > 0 && (baseOff % planeStride) + (h - 1) * rowStride + rowBytes > planeStride then
+    throw s!"{prefixMsg}: {dirLabel} {targetLabel} plane bleed: (baseOff % planeStride) ({toHex (baseOff % planeStride)}) + (H-1)*rowStride + rowBytes ({(h - 1) * rowStride + rowBytes}) > planeStride ({planeStride})"
   let cov := classifyStridedWriteCoverage 1 1 c h w baseOff 0 0 planeStride rowStride
   pure (extent, cov)
 
@@ -104,16 +107,16 @@ private theorem myVerifyDmaStridesAndBounds_extent_ge
   dsimp -zeta only at hVer
   extract_lets -underBinder +onlyGivenNames jpRow at hVer
   have hRowStep : ∃ rs : Nat,
-      rs % 64 = 0 ∧ 2 * w + (h - 1) * p.rowStride ≤ hV * rs ∧ jpRow rs = .ok (ext, cov) := by
+      rs % 64 = 0 ∧ 2 * w + (h - 1) * p.rowStride ≤ (hV - 1) * rs + alignUp (2 * wV) 64 ∧ jpRow rs = .ok (ext, cov) := by
     cases hRow : ws.find? (fun x => x.byteAddr == rowAddr) with
     | some wr =>
       rw [hRow] at hRowSpec hVer
       obtain ⟨rs, hRsEq, hVer1⟩ := ex_bind_mf (ex_throw_ite hVer).2
       cases hRsEq
-      have h1 : 2 * w + (h - 1) * p.rowStride ≤ h * p.rowStride :=
-        (ProofHelpers.add_pred_mul hh0) ▸ Nat.add_le_add_right hRowGe _
-      exact ⟨wr.value.toNat, hRowSpec ▸ hRowDvd,
-        hRowSpec ▸ Nat.le_trans h1 (Nat.mul_le_mul_right _ hhLe), hVer1⟩
+      have h1 : 2 * w ≤ alignUp (2 * wV) 64 := Nat.le_trans (Nat.mul_le_mul_left 2 hwLe) (alignUp_ge (2 * wV) 64)
+      have h2 : (h - 1) * wr.value.toNat ≤ (hV - 1) * wr.value.toNat := Nat.mul_le_mul_right _ (Nat.sub_le_sub_right hhLe 1)
+      refine ⟨wr.value.toNat, hRowSpec ▸ hRowDvd, ?_, hVer1⟩
+      rw [hRowSpec]; omega
     | none =>
       rw [hRow] at hRowSpec hVer
       rcases hRowSpec with ⟨hh1, _⟩
@@ -125,8 +128,8 @@ private theorem myVerifyDmaStridesAndBounds_extent_ge
         cases hRsEq
         have hhV : hV = 1 := beq_iff_eq.mp hhV1
         refine ⟨alignUp (2 * wV) 64, alignUp_dvd_64 _, ?_, hVer1⟩
-        rw [hh1, hhV, Nat.sub_self, Nat.zero_mul, Nat.add_zero, Nat.one_mul]
-        exact Nat.le_trans (Nat.mul_le_mul_left 2 hwLe) (alignUp_ge (2 * wV) 64)
+        have h1 : 2 * w ≤ alignUp (2 * wV) 64 := Nat.le_trans (Nat.mul_le_mul_left 2 hwLe) (alignUp_ge (2 * wV) 64)
+        rw [hh1, hhV]; simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero, Nat.zero_add]; exact h1
       | false =>
         rw [ite_bf hhV1] at hVer; cases hVer
   obtain ⟨rs, hRs64, hRowBound, hVer1⟩ := hRowStep
@@ -156,20 +159,23 @@ private theorem myVerifyDmaStridesAndBounds_extent_ge
         rw [ite_bf hcV1] at hVer1; cases hVer1
   obtain ⟨ps, hPs64, hPlaneBound, hVer2⟩ := hPlaneStep
   dsimp -zeta only [jpPlane] at hVer2; clear hVer1 jpPlane
-  have hVer3 := ex_ite1 (ex_ite1 hVer2); clear hVer2
+  have hVer3 := ex_ite1 (ex_ite1 (ex_ite1 hVer2)); clear hVer2
   simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hVer3
-  have hExtEq : ext = (cV - 1) * ps + hV * rs := by
+  have hExtEq : ext = (cV - 1) * ps + (hV - 1) * rs + alignUp (2 * wV) 64 := by
     have h0 : (cV == 0 || hV == 0) = false := Bool.or_eq_false_iff.mpr
       ⟨beq_eq_false_iff_ne.mpr (Nat.ne_of_gt (Nat.lt_of_lt_of_le hc0 hcLe)),
        beq_eq_false_iff_ne.mpr (Nat.ne_of_gt (Nat.lt_of_lt_of_le hh0 hhLe))⟩
     rw [h0] at hVer3; exact hVer3.1.symm
   have hRawLe : 2 * w + (h - 1) * p.rowStride + (c - 1) * p.chanStride ≤
-      (cV - 1) * ps + hV * rs :=
-    Nat.add_comm ((cV - 1) * ps) (hV * rs) ▸ Nat.add_le_add hRowBound hPlaneBound
-  have hDvd : ((cV - 1) * ps + hV * rs) % 64 = 0 :=
+      (cV - 1) * ps + (hV - 1) * rs + alignUp (2 * wV) 64 := by
+    have hSum := Nat.add_le_add hRowBound hPlaneBound
+    omega
+  have hDvd : ((cV - 1) * ps + (hV - 1) * rs + alignUp (2 * wV) 64) % 64 = 0 :=
     ProofHelpers.add_mod_zero_of_both
-      (ProofHelpers.mul_mod_zero_of_right hPs64)
-      (ProofHelpers.mul_mod_zero_of_right hRs64)
+      (ProofHelpers.add_mod_zero_of_both
+        (ProofHelpers.mul_mod_zero_of_right hPs64)
+        (ProofHelpers.mul_mod_zero_of_right hRs64))
+      (alignUp_dvd_64 _)
   rw [MemPort.extent, hLay, hExtEq]
   exact alignUp_le_of_le_dvd hRawLe hDvd
 
@@ -931,7 +937,7 @@ theorem vVerifySrcL2Port_mem_cov
     obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ := hL2Ex hModeL2
     rw [hfB] at hfB'; cases hfB'; rw [hfC] at hfC'; cases hfC'; rw [hfR] at hfR'; cases hfR'
     rw [hAccEq]
-    refine ⟨fun _ => ⟨hTouchL2 _ _, hB ▸ Nat.le_refl _, ?_⟩, fun r hr => ?_⟩
+    refine ⟨fun _ => ⟨by simpa [l2OpTouches] using hTouchL2 wB.value.toNat (wB.value.toNat + alignUp (h * wR.value.toNat) 64), hB ▸ Nat.le_refl _, ?_⟩, fun r hr => ?_⟩
     · rw [MemPort.extent, hLay, hB, hR]; exact Nat.le_refl _
     · rw [hStgNone hTgtL2] at hr; cases hr
   | false =>

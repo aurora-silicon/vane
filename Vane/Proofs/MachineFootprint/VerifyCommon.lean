@@ -596,7 +596,10 @@ theorem vVerifySrcL2Port_ok
         (exactL2 = true → wRow.value.toNat = c * (2 * alignUp w 8)) ∧
         acc = { lo := wBase.value.toNat
                 hi := wBase.value.toNat + alignUp (h * wRow.value.toNat) 64
-                isWrite := false, role := roleL2 }) ∧
+                isWrite := false, role := roleL2
+                readEnd := if exactL2 then 0 else wBase.value.toNat +
+                  (if c == 0 || h == 0 then 0
+                   else alignUp ((h - 1) * wRow.value.toNat + (c - 1) * wChs.value.toNat + 2 * w) 64) }) ∧
       (isL2 = false →
         acc = { lo := wBase.value.toNat
                 hi := wBase.value.toNat + (if alignStage64 then alignUp (stageRows * wRow.value.toNat) 64 else stageRows * wRow.value.toNat)
