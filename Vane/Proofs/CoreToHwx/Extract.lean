@@ -865,7 +865,7 @@ private theorem unary_synth_to_out_ok {synthBase nextSynthId inV : ValueId} {j n
       logicalToDims_of_4D hPos, houtLog, hj, by rw [setSynth_lt _ _ _ (Nat.lt_of_lt_of_le hOutLt hBaseLe)]; exact envSet_self ..,
       fun ch r col => by rw [tensorValToTensorLogical_tensorToTensorValLogical, tensorValToTensorLogical_tensorToTensorVal (hPos := hPos)]⟩
 
-private def deqWeightAt (cin kh kw : Nat) (qWeights : QuantConvWeights) (i : Nat) : CoreQuantScalar :=
+@[expose] def deqWeightAt (cin kh kw : Nat) (qWeights : QuantConvWeights) (i : Nat) : CoreQuantScalar :=
   match (generalizing := false) qWeights with
   | .pal wWidth pal codes => let code := codes.getD i 0; .deqPal wWidth code (pal.getD code.toNat 0x0000)
   | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
@@ -3295,7 +3295,7 @@ private theorem evalCoreConvQuantOutTensor_int_eq {kh kw pt pl scalePexp : Nat} 
       · intro oc hoc1 hoc2; rw [Array.size_ofFn] at hoc1; have hBaseLt := hBaseLtOf oc hoc1
         simp only [Array.getElem_ofFn, hBaseLt, ↓reduceDIte, hWData ⟨_, hBaseLt⟩, hStrideNe0, Bool.false_eq_true, ↓reduceIte, hBaseDiv, hzp, Option.map_some, Array.getD, hoc2]; rfl
 
-private theorem evalCoreConvQuantOutTensor_eq_evalNeConvQuantTensor {kh kw pt pl : Nat} {act : ConvActDesc} {inD outD : TensorDims}
+theorem evalCoreConvQuantOutTensor_eq_evalNeConvQuantTensor {kh kw pt pl : Nat} {act : ConvActDesc} {inD outD : TensorDims}
     {tx : Tensor UInt16 inD} {w : TensorVal CoreQuantScalar} {qWeights : QuantConvWeights} {bWords? : Option (Array UInt16)}
     (hPos : 0 < outD.c ∧ 0 < inD.c ∧ 0 < kh ∧ 0 < kw) (hQW : qWeights.Valid outD.c inD.c (kh * kw))
     (hWSh : w.shape = [outD.c, inD.c, kh, kw])
@@ -3331,7 +3331,7 @@ private theorem evalCoreConvQuantOutTensor_eq_evalNeConvQuantTensor {kh kw pt pl
     have hlt : (ch.val * inD.c + ci) * (kh * kw) + tp < shapeProd w.shape := by rw [hWSh]; exact conv_weight_idx_lt ch.isLt hci htp
     simp only [hlt, ↓reduceDIte, hWData ⟨_, hlt⟩]
 
-private theorem extractQuantConvWeights?_valid {q : Vane.Quant.QuantWeightSpec} {cout cin taps : Nat} {qw : QuantConvWeights}
+theorem extractQuantConvWeights?_valid {q : Vane.Quant.QuantWeightSpec} {cout cin taps : Nat} {qw : QuantConvWeights}
     (h : extractQuantConvWeights? q cout cin taps = some qw) : qw.Valid cout cin taps := by
   unfold extractQuantConvWeights? at h; obtain ⟨hV, h⟩ := option_ite_none_some h
   have hFmtV : q.format.isValid = true := eq_true_of_not_eq_false (bor_l hV)
