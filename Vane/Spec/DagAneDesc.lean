@@ -327,11 +327,199 @@ def DagNodeOp.Valid : DagNodeOp → Prop
   | .peChain inScale bias scale => (inScale.isSome || bias.isSome || scale.isSome) = true
   | .neAct op => op.Valid
 
-/-- Spec-owned descriptor of one graph input in a `DagAneDesc`. -/
+/-- Spec-owned descriptor of one graph input in a `DagAneDesc`.
+    `staticData? = none` for runtime inputs; `staticData? = some words` for bundled static constants
+    packed into the stage's single physical constant input surface (`constants.bin`). -/
 structure DagAneInput where
   id : ValueId
   dims : TensorDims
+  staticData? : Option (Array UInt16) := none
   deriving Repr, BEq, DecidableEq
+
+/-- `true` iff `inp` is a bundled static constant input. -/
+def DagAneInput.isStatic (inp : DagAneInput) : Bool :=
+  inp.staticData?.isSome
+
+/-- Filter runtime (non-static) inputs in order. -/
+def runtimeDagInputs (inps : Array DagAneInput) : Array DagAneInput :=
+  inps.filter (!·.isStatic)
+
+/-- Filter bundled static constant inputs in order. -/
+def staticDagInputs (inps : Array DagAneInput) : Array DagAneInput :=
+  inps.filter (·.isStatic)
+
+/-- Unpacked physical input surface count (1 per runtime input + 1 if static constants exist). -/
+def rawPhysicalInputCount (inps : Array DagAneInput) : Nat :=
+  (runtimeDagInputs inps).size + (if (staticDagInputs inps).isEmpty then 0 else 1)
+
+/-- Number of physical HWX input surfaces required by `inps` (all static constants pack into 1;
+    when runtime inputs exceed the remaining slots `avail = 3 - hasStatic`, excess runtime inputs
+    pack into 1 shared runtime packed surface so the total is always `<= 3`). -/
+def physicalInputCount (inps : Array DagAneInput) : Nat :=
+  let rtCount := (runtimeDagInputs inps).size
+  let hasStatic := !(staticDagInputs inps).isEmpty
+  let avail := if hasStatic then 2 else 3
+  if rtCount == 0 then (if hasStatic then 1 else 0)
+  else min rtCount avail + (if hasStatic then 1 else 0)
+
+/-- `true` iff `ws? = some ws` and every fp16 word in `ws` is a fixed point of `neNorm`. -/
+def staticWordsNeNorm : Option (Array UInt16) → Bool
+  | none => false
+  | some ws => ws.all (fun w => neNorm w == w)
+
+/-- `ValueId`s of static constant inputs whose payload words are all `neNorm`-invariant. -/
+def staticNormedIds (inps : List DagAneInput) : List ValueId :=
+  (inps.filter fun inp => staticWordsNeNorm inp.staticData?).map (·.id)
+
+/-- Physical HWX input surface slot placement for one logical input of a stage/program. -/
+structure PackedInputSlot where
+  inputIdx : Nat
+  physSurfIdx : Nat
+  byteOff : Nat
+  deriving Repr, BEq, DecidableEq
+
+/-- Required byte alignment for a static constant tensor packed into a shared HWX surface
+    (matching `Vane/Verify.lean` plane-bleed check: `surfPlane d` when `d.c > 1`, else `64`). -/
+def staticSlotAlign (d : TensorDims) : Nat :=
+  if d.c > 1 then surfPlane d else 64
+
+/-- Insert one static input into a list sorted by descending `staticSlotAlign`. -/
+def insertStaticByAlign (x : DagAneInput) : List DagAneInput → List DagAneInput
+  | [] => [x]
+  | y :: ys =>
+    if staticSlotAlign x.dims >= staticSlotAlign y.dims then x :: y :: ys
+    else y :: insertStaticByAlign x ys
+
+/-- Sort static inputs by descending `staticSlotAlign` to minimize alignment padding. -/
+def sortStaticByAlign : List DagAneInput → List DagAneInput
+  | [] => []
+  | x :: xs => insertStaticByAlign x (sortStaticByAlign xs)
+
+/-- Sequentially place sorted static inputs starting at `curOff`, returning `(placed, totalBytes)`. -/
+def layoutStaticSlotsAux (curOff : Nat) : List DagAneInput → List (DagAneInput × Nat) × Nat
+  | [] => ([], alignUp curOff 64)
+  | inp :: rest =>
+    let off := alignUp curOff (staticSlotAlign inp.dims)
+    let (restSlots, total) := layoutStaticSlotsAux (off + surfSpan inp.dims) rest
+    ((inp, off) :: restSlots, total)
+
+/-- Deterministic packed layout for all static constant inputs of a stage/program. -/
+def layoutStaticSlots (staticInps : List DagAneInput) : List (DagAneInput × Nat) × Nat :=
+  layoutStaticSlotsAux 0 (sortStaticByAlign staticInps)
+
+/-- Physical HWX surface dimensions `[1, cPack, hPack, 32]` covering `totalBytes` (multiple of 64). -/
+def packedConstSurfDims (totalBytes : Nat) : TensorDims :=
+  let totalLines := max 1 (alignUp totalBytes 64 / 64)
+  if totalLines <= 65535 then
+    { c := totalLines, h := 1, w := 32 }
+  else
+    let hp := (totalLines + 65534) / 65535
+    { c := (totalLines + hp - 1) / hp, h := hp, w := 32 }
+
+/-- Convert flat row-major fp16 words into a 3D `Tensor UInt16 d`. -/
+def wordsToTensor (d : TensorDims) (words : Array UInt16) : Tensor UInt16 d :=
+  fun ch r col => words.getD (ch.val * (d.h * d.w) + r.val * d.w + col.val) 0x0000
+
+/-- Read the fp16 word at even byte offset `byteOff` if it lies inside `inp` placed at `slotOff`. -/
+def staticSlotWordAt (inp : DagAneInput) (slotOff byteOff : Nat) : Option UInt16 :=
+  match inp.staticData? with
+  | none => none
+  | some ws =>
+    let span := surfSpan inp.dims
+    if slotOff <= byteOff && byteOff < slotOff + span then
+      let rel := byteOff - slotOff
+      let plane := surfPlane inp.dims
+      let row := surfRow inp.dims
+      let ch := rel / plane
+      let rem1 := rel % plane
+      let r := rem1 / row
+      let rem2 := rem1 % row
+      let col := rem2 / 2
+      if ch < inp.dims.c && r < inp.dims.h && col < inp.dims.w then
+        some (ws.getD (ch * (inp.dims.h * inp.dims.w) + r * inp.dims.w + col) 0x0000)
+      else some 0x0000
+    else none
+
+/-- Read the fp16 word at even byte offset `byteOff` across a packed list of static constant slots. -/
+def staticSlotsWordAt : List (DagAneInput × Nat) → Nat → UInt16
+  | [], _ => 0x0000
+  | (inp, off) :: rest, byteOff =>
+    match staticSlotWordAt inp off byteOff with
+    | some w => w
+    | none => staticSlotsWordAt rest byteOff
+
+/-- Encode all static constant inputs of a stage into the exact little-endian fp16 `ByteArray`
+    for its single physical constant HWX input surface (zero-padded to `surfSpan (packedConstSurfDims totalBytes)`). -/
+def encodeStaticConstSurfaceBytes (staticInps : List DagAneInput) : ByteArray :=
+  let (slots, totalBytes) := layoutStaticSlots staticInps
+  let dims := packedConstSurfDims totalBytes
+  let nBytes := surfSpan dims
+  ByteArray.mk (Array.ofFn (n := nBytes) fun i =>
+    let w := staticSlotsWordAt slots ((i.val / 2) * 2)
+    if i.val % 2 == 0 then (w &&& 0xff).toUInt8 else ((w >>> 8) &&& 0xff).toUInt8)
+
+/-- Decode a little-endian fp16 `ByteArray` into a total `Machine.Surface UInt16` of length `bytes.size / 2`. -/
+def decodeBytesToSurface (bytes : ByteArray) : Machine.Surface UInt16 :=
+  Array.ofFn (n := bytes.size / 2) fun i =>
+    let lo := bytes[2 * i.val]'(by omega)
+    let hi := bytes[2 * i.val + 1]'(by omega)
+    some (lo.toUInt16 ||| (hi.toUInt16 <<< 8))
+
+/-- Encode all static constant inputs of a stage into their packed `Machine.Surface UInt16`. -/
+def packStaticConstSurface (staticInps : List DagAneInput) : Machine.Surface UInt16 :=
+  decodeBytesToSurface (encodeStaticConstSurfaceBytes staticInps)
+
+/-- Zero-initialized `Machine.Surface UInt16` covering `physBytes` bytes (`physBytes / 2` fp16 words). -/
+def zeroSurface (physBytes : Nat) : Machine.Surface UInt16 :=
+  Array.replicate (physBytes / 2) (some 0x0000)
+
+/-- Blit `src` into `dst` starting at fp16 word offset `wordOff` (`byteOff / 2`), preserving
+    `dst.size` and leaving all words outside `[wordOff, wordOff + src.size)` untouched. -/
+def writeSurfaceSlice (dst : Machine.Surface UInt16) (wordOff : Nat)
+    (src : Machine.Surface UInt16) : Machine.Surface UInt16 :=
+  Array.ofFn (n := dst.size) fun i =>
+    if wordOff ≤ i.val ∧ i.val < wordOff + src.size then
+      src.getD (i.val - wordOff) none
+    else
+      dst[i]
+
+/-- Sequentially blit `(byteOff, surf)` slots into `dst`. -/
+def blitSurfaceSlots (dst : Machine.Surface UInt16) :
+    List (Nat × Machine.Surface UInt16) → Machine.Surface UInt16
+  | [] => dst
+  | (byteOff, src) :: rest =>
+    blitSurfaceSlots (writeSurfaceSlice dst (byteOff / 2) src) rest
+
+/-- Look up the byte offset of static input `vid` in a `layoutStaticSlots` placement list. -/
+def lookupStaticSlotOff : List (DagAneInput × Nat) → ValueId → Option Nat
+  | [], _ => none
+  | (inp, off) :: rest, vid => if inp.id == vid then some off else lookupStaticSlotOff rest vid
+
+/-- Canonical `PackedInputSlot` assignment for every logical input in `inps`
+    (runtime inputs at `(i, 0)`, static constant inputs packed into surface `runtimeDagInputs.size`). -/
+def packedInputSlotsOf (inps : Array DagAneInput) : Array PackedInputSlot :=
+  let rtCount := (runtimeDagInputs inps).size
+  let (slots, _) := layoutStaticSlots (staticDagInputs inps).toList
+  Array.ofFn (n := inps.size) fun i =>
+    let inp := inps[i]
+    if inp.isStatic then
+      { inputIdx := i.val, physSurfIdx := rtCount,
+        byteOff := (lookupStaticSlotOff slots inp.id).getD 0 }
+    else
+      { inputIdx := i.val, physSurfIdx := i.val, byteOff := 0 }
+
+/-- Specification predicate asserting that physical HWX input surfaces `physSurfs` match all
+    runtime inputs `rtInputs` at `(i, 0)` and (when non-empty) all static constant inputs packed
+    into surface `rtCount`. -/
+def PackedInputsMatch (inps : Array DagAneInput)
+    (rtInputs : (i : Fin (runtimeDagInputs inps).size) → Tensor UInt16 (runtimeDagInputs inps)[i].dims)
+    (physSurfs : Array (Machine.Surface UInt16)) : Prop :=
+  physSurfs.size = physicalInputCount inps ∧
+  (∀ i : Fin (runtimeDagInputs inps).size,
+    physSurfs[i.val]? = some (surfaceOf (runtimeDagInputs inps)[i].dims (rtInputs i))) ∧
+  (¬(staticDagInputs inps).isEmpty →
+    physSurfs[(runtimeDagInputs inps).size]? =
+      some (packStaticConstSurface (staticDagInputs inps).toList))
 
 /-- Spec-owned zero-`Float` quantized/palettized weight descriptor for `DagAneNode.neConvQuant`. -/
 inductive QuantConvWeights where
@@ -599,6 +787,163 @@ def DagAneNode.outDims : DagAneNode → TensorDims
   | .slice4D _ _ _ outDims _ _ _ _ _ => outDims
   | .hwConcat _ _ _ outDims _ => outDims
 
+/-- Consumer shape-sensitivity tier for runtime input `vid` on a single `DagAneNode`:
+    - `2`: `pePool` / `peReduce` (prioritized first for dedicated physical surfaces)
+    - `1`: `neConv` / `neConvQuant` / `nePool` / `neChannelReduce` / `neMatmul` operand B (`bId`)
+    - `0`: `pe` unary/binary, `neAct`, `neMatmul` operand A (`aId`), views/slices/concats (directly packable). -/
+def dagNodeInputTier (vid : ValueId) : DagAneNode → Nat
+  | .pePool inId .. => if inId == vid then 2 else 0
+  | .peReduce inId .. => if inId == vid then 2 else 0
+  | .neConv inId .. => if inId == vid then 1 else 0
+  | .neConvQuant inId .. => if inId == vid then 1 else 0
+  | .nePool inId .. => if inId == vid then 1 else 0
+  | .neChannelReduce inId .. => if inId == vid then 1 else 0
+  | .neMatmul _ bId .. => if bId == vid then 1 else 0
+  | _ => 0
+
+/-- Maximum consumer shape-sensitivity tier of logical runtime input `vid` across `nodes`. -/
+def classifyRuntimeInputTier (vid : ValueId) (nodes : List DagAneNode) : Nat :=
+  nodes.foldl (fun acc nd => max acc (dagNodeInputTier vid nd)) 0
+
+/-- Placement of one packed logical runtime input inside the shared packed runtime HWX input surface. -/
+structure PackedRuntimeSlot where
+  rtIdx : Nat
+  inp : DagAneInput
+  byteOff : Nat
+  needsUnpack : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Canonical deterministic runtime input packing plan for a `MultiDagAneDesc` / `MultiCoreDagDesc`.
+    - Fast path (`rtInps.length ≤ avail`, where `avail = if hasStatic then 2 else 3`):
+      `isPacked = false`, 1:1 dedicated surfaces `0 .. rtCount - 1`, optional static surface at `rtCount`.
+    - Packed path (`rtInps.length > avail`):
+      `isPacked = true`, `avail - 1` dedicated surfaces `0 .. avail - 2` (prioritizing highest consumer
+      tier, then largest `surfSpan`, then lowest `rtIdx`, ordered by ascending `rtIdx`), 1 packed runtime
+      surface at `avail - 1` (slots sorted by descending `staticSlotAlign`, descending `surfSpan`, ascending
+      `rtIdx`, zero-padded to `packedConstSurfDims`), and optional static surface at `avail`. -/
+structure RuntimeInputPackPlan where
+  isPacked : Bool
+  dedicatedRtIdxs : List Nat
+  packedSlots : List PackedRuntimeSlot
+  packedSurfDims : TensorDims
+  packedPhysIdx : Nat
+  staticPhysIdx : Nat
+  unpackedInputIds : List ValueId
+  deriving Repr, BEq, DecidableEq
+
+def insertDedicatedCand (x : Nat × DagAneInput × Nat) :
+    List (Nat × DagAneInput × Nat) → List (Nat × DagAneInput × Nat)
+  | [] => [x]
+  | y :: ys =>
+    let (xi, xinp, xt) := x
+    let (yi, yinp, yt) := y
+    let xSpan := surfSpan xinp.dims
+    let ySpan := surfSpan yinp.dims
+    if xt > yt || (xt == yt && (xSpan > ySpan || (xSpan == ySpan && xi <= yi))) then
+      x :: y :: ys
+    else
+      y :: insertDedicatedCand x ys
+
+def sortDedicatedCands : List (Nat × DagAneInput × Nat) → List (Nat × DagAneInput × Nat)
+  | [] => []
+  | x :: xs => insertDedicatedCand x (sortDedicatedCands xs)
+
+def insertNatAsc (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys => if x <= y then x :: y :: ys else y :: insertNatAsc x ys
+
+def sortNatAsc : List Nat → List Nat
+  | [] => []
+  | x :: xs => insertNatAsc x (sortNatAsc xs)
+
+def insertPackedCand (x : Nat × DagAneInput × Bool) :
+    List (Nat × DagAneInput × Bool) → List (Nat × DagAneInput × Bool)
+  | [] => [x]
+  | y :: ys =>
+    let (xi, xinp, _) := x
+    let (yi, yinp, _) := y
+    let xAl := staticSlotAlign xinp.dims
+    let yAl := staticSlotAlign yinp.dims
+    let xSpan := surfSpan xinp.dims
+    let ySpan := surfSpan yinp.dims
+    if xAl > yAl || (xAl == yAl && (xSpan > ySpan || (xSpan == ySpan && xi <= yi))) then
+      x :: y :: ys
+    else
+      y :: insertPackedCand x ys
+
+def sortPackedCands : List (Nat × DagAneInput × Bool) → List (Nat × DagAneInput × Bool)
+  | [] => []
+  | x :: xs => insertPackedCand x (sortPackedCands xs)
+
+def layoutPackedRuntimeSlotsAux (curOff : Nat) :
+    List (Nat × DagAneInput × Bool) → List PackedRuntimeSlot × Nat
+  | [] => ([], alignUp curOff 64)
+  | (rtIdx, inp, needsUnpack) :: rest =>
+    let off := alignUp curOff (staticSlotAlign inp.dims)
+    let (restSlots, total) := layoutPackedRuntimeSlotsAux (off + surfSpan inp.dims) rest
+    ({ rtIdx := rtIdx, inp := inp, byteOff := off, needsUnpack := needsUnpack } :: restSlots, total)
+
+/-- Compute the canonical `RuntimeInputPackPlan` from separated runtime inputs, static flag, and nodes. -/
+def packRuntimeInputPlanList (rtInps : List DagAneInput) (hasStatic : Bool)
+    (nodes : List DagAneNode) : RuntimeInputPackPlan :=
+  let rtCount := rtInps.length
+  let avail := if hasStatic then 2 else 3
+  if rtCount <= avail then
+    { isPacked := false
+      dedicatedRtIdxs := List.range rtCount
+      packedSlots := []
+      packedSurfDims := { c := 1, h := 1, w := 32 }
+      packedPhysIdx := rtCount
+      staticPhysIdx := rtCount
+      unpackedInputIds := [] }
+  else
+    let numDed := avail - 1
+    let indexed : List (Nat × DagAneInput × Nat) :=
+      (List.zipIdx rtInps).map fun (inp, idx) =>
+        (idx, inp, classifyRuntimeInputTier inp.id nodes)
+    let ranked := sortDedicatedCands indexed
+    let dedIdxs := sortNatAsc ((ranked.take numDed).map Prod.fst)
+    let packCands : List (Nat × DagAneInput × Bool) :=
+      (ranked.drop numDed).map fun (idx, inp, tier) => (idx, inp, tier > 0)
+    let sortedPack := sortPackedCands packCands
+    let (slots, totalBytes) := layoutPackedRuntimeSlotsAux 0 sortedPack
+    let unpackedIds := (slots.filter (·.needsUnpack)).map (·.inp.id)
+    { isPacked := true
+      dedicatedRtIdxs := dedIdxs
+      packedSlots := slots
+      packedSurfDims := packedConstSurfDims totalBytes
+      packedPhysIdx := numDed
+      staticPhysIdx := numDed + 1
+      unpackedInputIds := unpackedIds }
+
+/-- Compute the canonical `RuntimeInputPackPlan` for `inps` and `nodes`. -/
+def packRuntimeInputPlan (inps : List DagAneInput) (nodes : List DagAneNode) :
+    RuntimeInputPackPlan :=
+  let rtInps := inps.filter (!·.isStatic)
+  let hasStatic := !(inps.filter (·.isStatic)).isEmpty
+  packRuntimeInputPlanList rtInps hasStatic nodes
+
+/-- Pack the runtime input surfaces assigned to `plan.packedSlots` into one zero-padded
+    `Machine.Surface UInt16` of size `surfSpan plan.packedSurfDims / 2`. -/
+def packRuntimeInputSurface (plan : RuntimeInputPackPlan)
+    (rtSurfs : Array (Machine.Surface UInt16)) : Machine.Surface UInt16 :=
+  let physBytes := surfSpan plan.packedSurfDims
+  blitSurfaceSlots (zeroSurface physBytes)
+    (plan.packedSlots.map fun sl => (sl.byteOff, rtSurfs.getD sl.rtIdx #[]))
+
+/-- Assemble physical HWX input surfaces from logical runtime surfaces `rtSurfs` and optional
+    bundled static constant inputs according to `plan`. -/
+def packPhysicalInputSurfaces (plan : RuntimeInputPackPlan)
+    (staticInps : List DagAneInput)
+    (rtSurfs : Array (Machine.Surface UInt16)) : Array (Machine.Surface UInt16) :=
+  let ded : Array (Machine.Surface UInt16) :=
+    if !plan.isPacked then rtSurfs
+    else (plan.dedicatedRtIdxs.map fun idx => rtSurfs.getD idx #[]).toArray
+  let withPacked :=
+    if plan.isPacked then ded.push (packRuntimeInputSurface plan rtSurfs) else ded
+  if staticInps.isEmpty then withPacked
+  else withPacked.push (packStaticConstSurface staticInps)
+
 /-- Input `ValueId`s read by a `DagAneNode`. -/
 def DagAneNode.inIds : DagAneNode → List ValueId
   | .unary inId _ _ _ => [inId]
@@ -809,9 +1154,26 @@ def DagNodesValid : List (ValueId × TensorDims) → List DagAneNode → List (V
   | env, nd :: rest, envOut =>
     nd.Valid env ∧ DagNodesValid ((nd.outId, nd.outDims) :: env) rest envOut
 
+/-- `true` iff all runtime (`staticData? = none`) inputs precede all static inputs in `inps`. -/
+def runtimeBeforeStaticAux (seenStatic : Bool) : List DagAneInput → Bool
+  | [] => true
+  | inp :: rest =>
+    if inp.isStatic then runtimeBeforeStaticAux true rest
+    else !seenStatic && runtimeBeforeStaticAux false rest
+
+/-- `true` iff every runtime input appears before every bundled static constant input. -/
+def runtimeBeforeStatic (inps : List DagAneInput) : Bool :=
+  runtimeBeforeStaticAux false inps
+
+/-- Decidable duplicate-free check on a list of `ValueId`s. -/
+def hasNoDupIds : List ValueId → Bool
+  | [] => true
+  | v :: vs => !vs.contains v && hasNoDupIds vs
+
 /-- Complete well-formedness invariant guaranteed by `extractDagAne?`. -/
 def DagAneDesc.Valid (desc : DagAneDesc) : Prop :=
-  desc.inputs.size ≥ 1 ∧ desc.inputs.size ≤ 3 ∧
+  physicalInputCount desc.inputs ≥ 1 ∧
+  (physicalInputCount desc.inputs ≤ 3 ∧ runtimeBeforeStatic desc.inputs.toList = true) ∧
   desc.nodes.size ≥ 1 ∧
   (desc.inputs.toList.map (·.id)).Nodup ∧
   (∀ inp ∈ desc.inputs.toList, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w) ∧
@@ -874,7 +1236,31 @@ def neConvGeomOk (inDims outDims : TensorDims) (cMode : Conv3x3Mode)
   wBytes.size == 2 * (cout * phases * cinW * (kh * kw)) &&
   biasOk
 
-/-- Extract distinct positive-4D fp16 graph inputs in graph-input order. -/
+/-- Look up static constant words bound to `v` in `staticConsts`. -/
+def lookupStaticConstWords (sc : List (ValueId × Array UInt16)) (v : ValueId) : Option (Array UInt16) :=
+  match sc with
+  | [] => none
+  | (k, ws) :: rest => if k == v then some ws else lookupStaticConstWords rest v
+
+/-- Extract distinct positive-4D fp16 graph inputs in graph-input order, attaching `staticData?`
+    from `staticConsts` and verifying exact element count (`ws.size == d.c * (d.h * d.w)`). -/
+def extractDagInputsWithStatic (sc : List (ValueId × Array UInt16)) :
+    List (ValueId × String × TensorType) → Option (List DagAneInput)
+  | [] => some []
+  | (id, _, ty) :: rest =>
+    if ty.dtype != .fp16 then none
+    else match parseDims4D? ty.shape, extractDagInputsWithStatic sc rest with
+    | some d, some inps =>
+      if inps.any (fun inp => inp.id == id) then none
+      else match lookupStaticConstWords sc id with
+        | none => some ({ id := id, dims := d, staticData? := none } :: inps)
+        | some ws =>
+          if ws.size == d.c * (d.h * d.w) then
+            some ({ id := id, dims := d, staticData? := some ws } :: inps)
+          else none
+    | _, _ => none
+
+/-- Extract distinct positive-4D fp16 runtime graph inputs in graph-input order. -/
 def extractDagInputs : List (ValueId × String × TensorType) → Option (List DagAneInput)
   | [] => some []
   | (id, _, ty) :: rest =>
@@ -1379,36 +1765,44 @@ def dagNodesAllCovered (normed : List ValueId) : List DagAneNode → Bool
 
 /-- `true` iff a raw graph input can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
     `cSlice`/`cConcat`, or unnormalized output `pack_out`, requiring `neNorm`-normalized raw
-    graph inputs (`EnvNeNorm` / `MultiDagInputsNeNorm`) for bit-exact hardware execution. -/
-def dagNeedsInputNeNorm (nodes : List DagAneNode) (outIds : List ValueId) : Bool :=
-  !dagNormFreeAux [] outIds nodes
+    graph inputs (`EnvNeNorm` / `MultiDagInputsNeNorm`) for bit-exact hardware execution.
+    `initNormed` seeds values already known to be `neNorm`-invariant (e.g. bundled static constants
+    whose words satisfy `neNorm w == w`). -/
+def dagNeedsInputNeNorm (nodes : List DagAneNode) (outIds : List ValueId)
+    (initNormed : List ValueId := []) : Bool :=
+  !dagNormFreeAux initNormed outIds nodes
 
 /-- Spec-owned decidable extractor for multi-task (`N ≥ 1`) PE + NE Act `AneProgram` DAGs
-    (`1..3` input surfaces, `1` output surface, no donations, positive 4D `[1, C, H, W]` shapes,
-    fresh SSA outputs, and no raw-input views/slices/concats). -/
+    (`1..3` physical input surfaces, `1` output surface, no donations, positive 4D `[1, C, H, W]`
+    shapes, fresh SSA outputs, and no raw-input views/slices/concats). -/
 def extractDagAne? (prog : AneProgram) : Option DagAneDesc :=
   if !prog.donations.isEmpty then none
-  else if prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 || prog.graph.inputs.size > 3 then none
+  else if prog.graph.nodes.size < 1 || !hasNoDupIds (prog.staticConsts.toList.map Prod.fst) then none
   else match prog.graph.outputs.toList with
     | [outId] =>
-      match extractDagInputs prog.graph.inputs.toList with
+      match extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
       | none => none
       | some inps =>
-        let env0 := dagInputShapeEnv inps
-        match extractDagNodes env0 prog.graph.nodes.toList with
-        | none => none
-        | some (dNodes, envFinal) =>
-          if dagNeedsInputNeNorm dNodes [outId] then none
-          else if (lookupShape env0 outId).isSome then none
-          else match lookupShape envFinal outId with
-            | none => none
-            | some outDims =>
-              some {
-                inputs := inps.toArray
-                nodes := dNodes.toArray
-                outId := outId
-                outDims := outDims
-              }
+        let inpsArr := inps.toArray
+        let rawPhysIn := rawPhysicalInputCount inpsArr
+        if (staticDagInputs inpsArr).size != prog.staticConsts.size ||
+           !runtimeBeforeStatic inps || rawPhysIn < 1 || rawPhysIn > 3 then none
+        else
+          let env0 := dagInputShapeEnv inps
+          match extractDagNodes env0 prog.graph.nodes.toList with
+          | none => none
+          | some (dNodes, envFinal) =>
+            if dagNeedsInputNeNorm dNodes [outId] (staticNormedIds inps) then none
+            else if (lookupShape env0 outId).isSome then none
+            else match lookupShape envFinal outId with
+              | none => none
+              | some outDims =>
+                some {
+                  inputs := inpsArr
+                  nodes := dNodes.toArray
+                  outId := outId
+                  outDims := outDims
+                }
     | _ => none
 
 /-- Spec-owned descriptor of one graph output in a `MultiDagAneDesc`. -/
@@ -1425,11 +1819,30 @@ structure MultiDagAneDesc where
   outputs : Array DagAneOutput
   deriving Repr, BEq, DecidableEq
 
-/-- `true` iff a raw graph input in `desc` can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
-    `cSlice`/`cConcat`, or unnormalized output `pack_out`, requiring `MultiDagInputsNeNorm`.
-    False for every graph whose views/slices/concats consume already-normalized values. -/
+/-- Runtime (non-static) inputs of a `DagAneDesc`. -/
+def DagAneDesc.runtimeInputs (desc : DagAneDesc) : Array DagAneInput :=
+  runtimeDagInputs desc.inputs
+
+/-- Bundled static constant inputs of a `DagAneDesc`. -/
+def DagAneDesc.staticInputs (desc : DagAneDesc) : Array DagAneInput :=
+  staticDagInputs desc.inputs
+
+/-- Runtime (non-static) inputs of a `MultiDagAneDesc`. -/
+def MultiDagAneDesc.runtimeInputs (desc : MultiDagAneDesc) : Array DagAneInput :=
+  runtimeDagInputs desc.inputs
+
+/-- Bundled static constant inputs of a `MultiDagAneDesc`. -/
+def MultiDagAneDesc.staticInputs (desc : MultiDagAneDesc) : Array DagAneInput :=
+  staticDagInputs desc.inputs
+
+/-- `true` iff a raw runtime graph input in `desc` can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
+    `cSlice`/`cConcat`, an unnormalized output `pack_out`, or a packed runtime input requiring `unpack_in`,
+    requiring `MultiDagInputsNeNorm`.
+    Static constant inputs whose payload words are `neNorm`-invariant do NOT trigger this flag. -/
 def MultiDagAneDesc.needsInputNeNorm (desc : MultiDagAneDesc) : Bool :=
   dagNeedsInputNeNorm desc.nodes.toList (desc.outputs.toList.map (·.id))
+    (staticNormedIds desc.inputs.toList) ||
+  !(packRuntimeInputPlan desc.inputs.toList desc.nodes.toList).unpackedInputIds.isEmpty
 
 /-- Extract graph outputs against initial and final shape environments, requiring every output
     to be produced by a graph node (not directly a graph input) and bound in `envFinal`. -/
@@ -1443,16 +1856,21 @@ def extractDagOutputs (env0 envFinal : List (ValueId × TensorDims)) :
       | _, _ => none
 
 /-- Spec-owned decidable extractor for multi-output (`K ≥ 1`) multi-task (`N ≥ 1`) modelled
-    `AneProgram` DAGs (`1..3` input surfaces, `≥ 1` outputs, any `prog.donations`, positive 4D
+    `AneProgram` DAGs (`1..3` physical input surfaces, `≥ 1` outputs, any `prog.donations`, positive 4D
     `[1, C, H, W]` shapes, fresh SSA outputs). Accepts raw inputs feeding views/slices/concats
     (tracked via `MultiDagAneDesc.needsInputNeNorm`). -/
 def extractMultiDagAne? (prog : AneProgram) : Option MultiDagAneDesc :=
-  if prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 ||
-     prog.graph.inputs.size > 3 || prog.graph.outputs.size < 1 then none
-  else match extractDagInputs prog.graph.inputs.toList with
+  if prog.graph.nodes.size < 1 || prog.graph.outputs.size < 1 ||
+     !hasNoDupIds (prog.staticConsts.toList.map Prod.fst) then none
+  else match extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
     | none => none
     | some inps =>
-      let env0 := dagInputShapeEnv inps
+      let inpsArr := inps.toArray
+      let physIn := physicalInputCount inpsArr
+      if (staticDagInputs inpsArr).size != prog.staticConsts.size ||
+         !runtimeBeforeStatic inps || physIn < 1 || physIn > 3 then none
+      else
+        let env0 := dagInputShapeEnv inps
         match extractDagNodes env0 prog.graph.nodes.toList with
         | none => none
         | some (dNodes, envFinal) =>
@@ -1460,7 +1878,7 @@ def extractMultiDagAne? (prog : AneProgram) : Option MultiDagAneDesc :=
             | none => none
             | some outs =>
               some {
-                inputs := inps.toArray
+                inputs := inpsArr
                 nodes := dNodes.toArray
                 outputs := outs.toArray
               }
@@ -1499,7 +1917,8 @@ def elemAt (d : TensorDims) (byteOff : Nat) (s : Machine.Surface UInt16)
 
 /-- Complete well-formedness invariant guaranteed by `extractMultiDagAne?`. -/
 def MultiDagAneDesc.Valid (desc : MultiDagAneDesc) : Prop :=
-  desc.inputs.size ≥ 1 ∧ desc.inputs.size ≤ 3 ∧
+  physicalInputCount desc.inputs ≥ 1 ∧
+  (physicalInputCount desc.inputs ≤ 3 ∧ runtimeBeforeStatic desc.inputs.toList = true) ∧
   desc.nodes.size ≥ 1 ∧
   desc.outputs.size ≥ 1 ∧
   (desc.inputs.toList.map (·.id)).Nodup ∧
@@ -1525,14 +1944,64 @@ def dagAneDesc (prog : AneProgram) (h : DagAneProgram prog) : DagAneDesc :=
 -- Pure DAG Evaluator (Independent of HWX, L2, and BAR 3)
 -- ============================================================================
 
-/-- Dependent tuple of input tensors indexed by graph-input position. -/
-def DagAneDesc.Inputs (desc : DagAneDesc) : Type :=
-  (i : Fin desc.inputs.size) → Tensor UInt16 desc.inputs[i].dims
+theorem filter_not_static_getElem_of_false :
+    ∀ (l : List DagAneInput) (i : Nat) (hi : i < l.length),
+      l[i].isStatic = false →
+      ∃ hlt : ((l.take i).filter (!·.isStatic)).length < (l.filter (!·.isStatic)).length,
+        (l.filter (!·.isStatic))[((l.take i).filter (!·.isStatic)).length]'hlt = l[i]
+  | [], _, hi, _ => absurd hi (Nat.not_lt_zero _)
+  | x :: xs, 0, _, hx => by
+    have hx' : x.isStatic = false := hx
+    refine ⟨by simp [List.filter, hx'], by simp [List.filter, hx']⟩
+  | x :: xs, j + 1, hi, hx => by
+    have hj : j < xs.length := Nat.lt_of_succ_lt_succ hi
+    have hxj : xs[j].isStatic = false := hx
+    obtain ⟨hlt, heq⟩ := filter_not_static_getElem_of_false xs j hj hxj
+    cases hxs : x.isStatic with
+    | true =>
+      refine ⟨by simpa [List.take, List.filter, hxs] using hlt, ?_⟩
+      simpa [List.take, List.filter, hxs] using heq
+    | false =>
+      refine ⟨by simpa [List.take, List.filter, hxs] using Nat.succ_lt_succ hlt, ?_⟩
+      simpa [List.take, List.filter, hxs] using heq
 
-/-- Encode DAG input tensors into HWX input surfaces in graph-input order. -/
+/-- Resolve the fp16 tensor for logical input `i` of `inps` (from `wordsToTensor` if static,
+    or from the corresponding runtime input in `xs` if non-static). -/
+def dagInputTensor (inps : Array DagAneInput)
+    (xs : (i : Fin (runtimeDagInputs inps).size) → Tensor UInt16 (runtimeDagInputs inps)[i].dims)
+    (i : Fin inps.size) : Tensor UInt16 inps[i].dims :=
+  match hSt : inps[i].staticData? with
+  | some ws => wordsToTensor inps[i].dims ws
+  | none =>
+    have hNotSt : inps.toList[i.val].isStatic = false := by
+      have hSt' : inps.toList[i.val].staticData? = none := hSt
+      rw [DagAneInput.isStatic, hSt']
+      rfl
+    have hEx := filter_not_static_getElem_of_false inps.toList i.val i.isLt hNotSt
+    have hSizeEq : (runtimeDagInputs inps).size = (inps.toList.filter (!·.isStatic)).length := by
+      rw [runtimeDagInputs, ← Array.length_toList, Array.toList_filter]
+    have hLt : ((inps.toList.take i.val).filter (!·.isStatic)).length < (runtimeDagInputs inps).size :=
+      hSizeEq ▸ hEx.1
+    have hElemEq : (runtimeDagInputs inps)[((inps.toList.take i.val).filter (!·.isStatic)).length]'hLt = inps[i] := by
+      have h1 : (runtimeDagInputs inps)[((inps.toList.take i.val).filter (!·.isStatic)).length]'hLt =
+          (inps.toList.filter (!·.isStatic))[((inps.toList.take i.val).filter (!·.isStatic)).length]'hEx.1 := by
+        rw [← Array.getElem_toList]
+        simp only [runtimeDagInputs, Array.toList_filter]
+      rw [h1, hEx.2]
+      rfl
+    hElemEq ▸ xs ⟨((inps.toList.take i.val).filter (!·.isStatic)).length, hLt⟩
+
+/-- Dependent tuple of runtime input tensors indexed by runtime graph-input position. -/
+def DagAneDesc.Inputs (desc : DagAneDesc) : Type :=
+  (i : Fin desc.runtimeInputs.size) → Tensor UInt16 desc.runtimeInputs[i].dims
+
+/-- Encode DAG runtime and bundled static constant inputs into physical HWX input surfaces. -/
 def DagAneDesc.inputSurfaces (desc : DagAneDesc) (xs : desc.Inputs) :
     Array (Machine.Surface UInt16) :=
-  Array.ofFn fun i : Fin desc.inputs.size => surfaceOf desc.inputs[i].dims (xs i)
+  let rt := Array.ofFn fun i : Fin desc.runtimeInputs.size =>
+    surfaceOf desc.runtimeInputs[i].dims (xs i)
+  if desc.staticInputs.isEmpty then rt
+  else rt.push (packStaticConstSurface desc.staticInputs.toList)
 
 /-- Value environment mapping `ValueId`s to shaped fp16 tensors during pure DAG evaluation. -/
 abbrev DagVal := Sigma (Tensor UInt16)
@@ -1544,10 +2013,10 @@ def lookupDagVal (env : DagEnv) (v : ValueId) : Option DagVal :=
   | [] => none
   | (k, val) :: rest => if k == v then some val else lookupDagVal rest v
 
-/-- Initialize the pure DAG value environment from graph inputs. -/
+/-- Initialize the pure DAG value environment from runtime graph inputs and bundled static constants. -/
 def initDagEnv (desc : DagAneDesc) (xs : desc.Inputs) : DagEnv :=
   List.ofFn fun i : Fin desc.inputs.size =>
-    (desc.inputs[i].id, ⟨desc.inputs[i].dims, xs i⟩)
+    (desc.inputs[i].id, ⟨desc.inputs[i].dims, dagInputTensor desc.inputs xs i⟩)
 
 /-- Pure mathematical scalar semantics of a unary `DagNodeOp` on an fp16 bit pattern. -/
 def evalDagUnaryOp : DagNodeOp → UInt16 → UInt16
@@ -1959,29 +2428,28 @@ private theorem parseDims4D_pos_dag {sh : Array Nat} {d : TensorDims}
     · cases h
   · cases h
 
-private theorem extractDagInputs_props :
+private theorem extractDagInputsWithStatic_props {sc : List (ValueId × Array UInt16)} :
     ∀ {raw : List (ValueId × String × TensorType)} {inps : List DagAneInput},
-      extractDagInputs raw = some inps →
+      extractDagInputsWithStatic sc raw = some inps →
       inps.length = raw.length ∧
       (inps.map (·.id)).Nodup ∧
       (∀ inp ∈ inps, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w)
   | [], _, h => by cases h; exact ⟨rfl, List.nodup_nil, by intro _ hmem; cases hmem⟩
   | (id, nm, ty) :: rest, inps, h => by
-    unfold extractDagInputs at h
+    unfold extractDagInputsWithStatic at h
     split at h
     · cases h
     · cases hd : parseDims4D? ty.shape with
       | none => simp [hd] at h
       | some d =>
-        cases hr : extractDagInputs rest with
+        cases hr : extractDagInputsWithStatic sc rest with
         | none => simp [hd, hr] at h
         | some inps' =>
           simp only [hd, hr] at h
           split at h
           · cases h
           · rename_i hnot
-            cases h
-            have ⟨hlen, hnd, hpos⟩ := extractDagInputs_props hr
+            have ⟨hlen, hnd, hpos⟩ := extractDagInputsWithStatic_props hr
             have hnotMem : id ∉ inps'.map (·.id) := by
               intro hmem
               rw [List.mem_map] at hmem
@@ -1989,11 +2457,25 @@ private theorem extractDagInputs_props :
               apply hnot
               rw [List.any_eq_true]
               exact ⟨inp, hinp, beq_iff_eq.mpr hid⟩
-            refine ⟨by simp [hlen], List.nodup_cons.mpr ⟨hnotMem, hnd⟩, ?_⟩
-            intro inp hmem
-            rcases List.mem_cons.mp hmem with rfl | hmem'
-            · exact parseDims4D_pos_dag hd
-            · exact hpos inp hmem'
+            cases hsc : lookupStaticConstWords sc id with
+            | none =>
+              simp only [hsc, Option.some.injEq] at h
+              subst h
+              refine ⟨by simp [hlen], List.nodup_cons.mpr ⟨hnotMem, hnd⟩, ?_⟩
+              intro inp hmem
+              rcases List.mem_cons.mp hmem with rfl | hmem'
+              · exact parseDims4D_pos_dag hd
+              · exact hpos inp hmem'
+            | some ws =>
+              simp only [hsc] at h
+              split at h
+              · cases h
+                refine ⟨by simp [hlen], List.nodup_cons.mpr ⟨hnotMem, hnd⟩, ?_⟩
+                intro inp hmem
+                rcases List.mem_cons.mp hmem with rfl | hmem'
+                · exact parseDims4D_pos_dag hd
+                · exact hpos inp hmem'
+              · cases h
 
 private theorem lookupShape_pos_of_all {env : List (ValueId × TensorDims)}
     (hall : ∀ p ∈ env, 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w)
@@ -3037,42 +3519,58 @@ theorem extractDagAne_valid {prog : AneProgram} {desc : DagAneDesc}
   · split at h
     · cases h
     · rename_i hsz
-      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hsz
-      rcases hsz with ⟨⟨hNodesGe, hInsGe⟩, hInsLe⟩
+      simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Nat.not_lt] at hsz
+      rcases hsz with ⟨hNodesGe, _⟩
       split at h
       · rename_i outId _
-        cases hi : extractDagInputs prog.graph.inputs.toList with
+        cases hi : extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
         | none => simp [hi] at h
         | some inps =>
           simp only [hi] at h
-          cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
-          | none => simp [hn] at h
-          | some pair =>
-            rcases pair with ⟨dNodes, envFinal⟩
-            simp only [hn] at h
-            split at h
-            · cases h
-            · split at h
+          split at h
+          · cases h
+          · rename_i hPhys
+            simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, decide_eq_true_eq,
+              not_or, Nat.not_lt] at hPhys
+            rcases hPhys with ⟨⟨⟨_, hOrdF⟩, hPhysGe⟩, hPhysLe⟩
+            have hOrd : runtimeBeforeStatic inps = true := by
+              cases ho : runtimeBeforeStatic inps with
+              | true => rfl
+              | false => exact absurd ho hOrdF
+            cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
+            | none => simp [hn] at h
+            | some pair =>
+              rcases pair with ⟨dNodes, envFinal⟩
+              simp only [hn] at h
+              split at h
               · cases h
-              · rename_i hnotIn0
-                have hnotIn0' : lookupShape (dagInputShapeEnv inps) outId = none := by
-                  cases hl : lookupShape (dagInputShapeEnv inps) outId with
-                  | none => rfl
-                  | some _ => simp [hl] at hnotIn0
-                cases ho : lookupShape envFinal outId with
-                | none => simp [ho] at h
-                | some outDims =>
-                  simp only [ho, Option.some.injEq] at h
-                  subst h
-                  have ⟨hInLen, hInNd, hInPos⟩ := extractDagInputs_props hi
-                  have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
-                  have hInSz : inps.toArray.size = prog.graph.inputs.size := by
-                    simpa [Array.length_toList] using hInLen
-                  have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
-                    simpa [Array.length_toList] using hNdLen
-                  refine ⟨by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-                    by simpa using hInNd, by simpa using hInPos,
-                    envFinal, by simpa using hNdV, by simpa using hnotIn0', ho⟩
+              · split at h
+                · cases h
+                · rename_i hnotIn0
+                  have hnotIn0' : lookupShape (dagInputShapeEnv inps) outId = none := by
+                    cases hl : lookupShape (dagInputShapeEnv inps) outId with
+                    | none => rfl
+                    | some _ => simp [hl] at hnotIn0
+                  cases ho : lookupShape envFinal outId with
+                  | none => simp [ho] at h
+                  | some outDims =>
+                    simp only [ho, Option.some.injEq] at h
+                    subst h
+                    have ⟨_, hInNd, hInPos⟩ := extractDagInputsWithStatic_props hi
+                    have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
+                    have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
+                      simpa [Array.length_toList] using hNdLen
+                    have hPhysEq : physicalInputCount inps.toArray = rawPhysicalInputCount inps.toArray := by
+                      unfold physicalInputCount rawPhysicalInputCount
+                      unfold rawPhysicalInputCount at hPhysGe hPhysLe
+                      cases hStE : (staticDagInputs inps.toArray).isEmpty <;>
+                      · simp only [hStE, Bool.false_eq_true, ↓reduceIte] at hPhysGe hPhysLe
+                        simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+                        by_cases h0 : (runtimeDagInputs inps.toArray).size = 0 <;> simp [h0] <;> omega
+                    refine ⟨by dsimp only; omega, ⟨by dsimp only; omega, by simpa using hOrd⟩,
+                      by dsimp only; omega,
+                      by simpa using hInNd, by simpa using hInPos,
+                      envFinal, by simpa using hNdV, by simpa using hnotIn0', ho⟩
       · cases h
 
 theorem dagAneDesc_valid (prog : AneProgram) (h : DagAneProgram prog) :
@@ -3111,7 +3609,8 @@ theorem initDagEnv_shapesMatch (desc : DagAneDesc) (xs : desc.Inputs) :
     EnvShapesMatch (dagInputShapeEnv desc.inputs.toList) (initDagEnv desc xs) := by
   intro v d hl
   rw [array_toList_eq_ofFn desc.inputs] at hl
-  exact lookupDagVal_ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) xs v d hl
+  exact lookupDagVal_ofFn (fun i : Fin desc.inputs.size => desc.inputs[i])
+    (fun i => dagInputTensor desc.inputs xs i) v d hl
 
 private theorem lookupDagConcatInputs_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv}
     {hOut wOut : Nat} (hm : EnvShapesMatch sEnv vEnv) :
@@ -3787,58 +4286,74 @@ theorem extractMultiDagAne_valid {prog : AneProgram} {desc : MultiDagAneDesc}
   split at h
   · cases h
   · rename_i hsz
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hsz
-    rcases hsz with ⟨⟨⟨hNodesGe, hInsGe⟩, hInsLe⟩, hOutsGe⟩
-    cases hi : extractDagInputs prog.graph.inputs.toList with
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Nat.not_lt] at hsz
+    rcases hsz with ⟨⟨hNodesGe, hOutsGe⟩, _⟩
+    cases hi : extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
     | none => simp [hi] at h
     | some inps =>
       simp only [hi] at h
-      cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
-      | none => simp [hn] at h
-      | some pair =>
-        rcases pair with ⟨dNodes, envFinal⟩
-        simp only [hn] at h
-        cases ho : extractDagOutputs (dagInputShapeEnv inps) envFinal prog.graph.outputs.toList with
-        | none => simp [ho] at h
-        | some outs =>
-          simp only [ho, Option.some.injEq] at h
-          subst h
-          have ⟨hInLen, hInNd, hInPos⟩ := extractDagInputs_props hi
-          have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
-          have ⟨hOutLen, hOutProps⟩ := extractDagOutputs_props ho
-          have hInSz : inps.toArray.size = prog.graph.inputs.size := by
-            simpa [Array.length_toList] using hInLen
-          have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
-            simpa [Array.length_toList] using hNdLen
-          have hOutSz : outs.toArray.size = prog.graph.outputs.size := by
-            simpa [Array.length_toList] using hOutLen
-          refine ⟨by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-            by dsimp only; omega, by simpa using hInNd, by simpa using hInPos,
-            envFinal, by simpa using hNdV, by simpa using hOutProps⟩
+      split at h
+      · cases h
+      · rename_i hPhys
+        simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, decide_eq_true_eq,
+          not_or, Nat.not_lt] at hPhys
+        rcases hPhys with ⟨⟨⟨_, hOrdF⟩, hPhysGe⟩, hPhysLe⟩
+        have hOrd : runtimeBeforeStatic inps = true := by
+          cases ho : runtimeBeforeStatic inps with
+          | true => rfl
+          | false => exact absurd ho hOrdF
+        cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
+        | none => simp [hn] at h
+        | some pair =>
+          rcases pair with ⟨dNodes, envFinal⟩
+          simp only [hn] at h
+          cases ho : extractDagOutputs (dagInputShapeEnv inps) envFinal prog.graph.outputs.toList with
+          | none => simp [ho] at h
+          | some outs =>
+            simp only [ho, Option.some.injEq] at h
+            subst h
+            have ⟨_, hInNd, hInPos⟩ := extractDagInputsWithStatic_props hi
+            have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
+            have ⟨hOutLen, hOutProps⟩ := extractDagOutputs_props ho
+            have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
+              simpa [Array.length_toList] using hNdLen
+            have hOutSz : outs.toArray.size = prog.graph.outputs.size := by
+              simpa [Array.length_toList] using hOutLen
+            refine ⟨by dsimp only; omega, ⟨by dsimp only; omega, by simpa using hOrd⟩,
+              by dsimp only; omega, by dsimp only; omega,
+              by simpa using hInNd, by simpa using hInPos,
+              envFinal, by simpa using hNdV, by simpa using hOutProps⟩
 
 theorem multiDagAneDesc_valid (prog : AneProgram) (h : MultiDagAneProgram prog) :
     (multiDagAneDesc prog h).Valid :=
   extractMultiDagAne_valid (Option.some_get h).symm
 
-/-- Dependent tuple of input tensors indexed by graph-input position for `MultiDagAneDesc`. -/
+/-- Dependent tuple of runtime input tensors indexed by runtime graph-input position for `MultiDagAneDesc`. -/
 def MultiDagAneDesc.Inputs (desc : MultiDagAneDesc) : Type :=
-  (i : Fin desc.inputs.size) → Tensor UInt16 desc.inputs[i].dims
+  (i : Fin desc.runtimeInputs.size) → Tensor UInt16 desc.runtimeInputs[i].dims
 
-/-- Encode multi-output DAG input tensors into HWX input surfaces in graph-input order. -/
+/-- Encode multi-output DAG runtime input tensors into runtime input surfaces (no static surface). -/
 def MultiDagAneDesc.inputSurfaces (desc : MultiDagAneDesc) (xs : desc.Inputs) :
     Array (Machine.Surface UInt16) :=
-  Array.ofFn fun i : Fin desc.inputs.size => surfaceOf desc.inputs[i].dims (xs i)
+  Array.ofFn fun i : Fin desc.runtimeInputs.size => surfaceOf desc.runtimeInputs[i].dims (xs i)
 
-/-- Initialize the pure DAG value environment from graph inputs of a `MultiDagAneDesc`. -/
+/-- Encode multi-output DAG runtime and bundled static constant inputs into physical HWX input surfaces. -/
+def MultiDagAneDesc.hwxInputSurfaces (desc : MultiDagAneDesc) (xs : desc.Inputs) :
+    Array (Machine.Surface UInt16) :=
+  let plan := packRuntimeInputPlan desc.inputs.toList desc.nodes.toList
+  packPhysicalInputSurfaces plan desc.staticInputs.toList (desc.inputSurfaces xs)
+
+/-- Initialize the pure DAG value environment from runtime graph inputs and bundled static constants. -/
 def initMultiDagEnv (desc : MultiDagAneDesc) (xs : desc.Inputs) : DagEnv :=
   List.ofFn fun i : Fin desc.inputs.size =>
-    (desc.inputs[i].id, ⟨desc.inputs[i].dims, xs i⟩)
+    (desc.inputs[i].id, ⟨desc.inputs[i].dims, dagInputTensor desc.inputs xs i⟩)
 
 private theorem initMultiDagEnv_shapesMatch (desc : MultiDagAneDesc) (xs : desc.Inputs) :
     EnvShapesMatch (dagInputShapeEnv desc.inputs.toList) (initMultiDagEnv desc xs) := by
   intro v d hl
   rw [array_toList_eq_ofFn] at hl
-  exact lookupDagVal_ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) xs v d hl
+  exact lookupDagVal_ofFn (fun i : Fin desc.inputs.size => desc.inputs[i])
+    (fun i => dagInputTensor desc.inputs xs i) v d hl
 
 /-- Pure mathematical evaluation of output `oi` of a `MultiDagAneDesc`. -/
 def MultiDagAneDesc.evalTensor (desc : MultiDagAneDesc) (xs : desc.Inputs)
@@ -3870,14 +4385,19 @@ def MultiDagAneDesc.eval (desc : MultiDagAneDesc) (hv : desc.Valid) (xs : desc.I
 def multiDagAneOuts (prog : AneProgram) (h : MultiDagAneProgram prog) : Array DagAneOutput :=
   (multiDagAneDesc prog h).outputs
 
-/-- Input tensors (in graph-input order) for a `MultiDagAneProgram`. -/
+/-- Input tensors (in runtime graph-input order) for a `MultiDagAneProgram`. -/
 def MultiDagAneInputs (prog : AneProgram) (h : MultiDagAneProgram prog) : Type :=
   (multiDagAneDesc prog h).Inputs
 
-/-- Input surfaces (in HWX input-surface order) for a `MultiDagAneProgram`. -/
+/-- Runtime input surfaces (for chain / external-input callers) for a `MultiDagAneProgram`. -/
 def multiDagAneInputSurfaces (prog : AneProgram) (h : MultiDagAneProgram prog)
     (xs : MultiDagAneInputs prog h) : Array (Machine.Surface UInt16) :=
   (multiDagAneDesc prog h).inputSurfaces xs
+
+/-- Physical HWX input surfaces (including packed static constant surface when present) for a `MultiDagAneProgram`. -/
+def multiDagAneHwxInputSurfaces (prog : AneProgram) (h : MultiDagAneProgram prog)
+    (xs : MultiDagAneInputs prog h) : Array (Machine.Surface UInt16) :=
+  (multiDagAneDesc prog h).hwxInputSurfaces xs
 
 /-- Exact pure mathematical fp16 semantics of a `MultiDagAneProgram` at output `oi` and
     coordinate `(ch, r, col)`. -/

@@ -49,7 +49,7 @@ private theorem tileProgIdx_lt_of_validateOneTileWithViews
 private theorem verifiedTiledWithViews_tile_progIdx_lt (vt : VerifiedTiledWithViews)
     (ti : Fin vt.tiled.tiles.size) :
     (vt.tiled.tiles[ti]'ti.isLt).programIdx < vt.tiled.programs.size := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, hEachTile⟩ :=
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, hEachTile⟩ :=
     validateSpatialTiledWithViews_extract vt.valid
   exact tileProgIdx_lt_of_validateOneTileWithViews (hEachTile ti.val ti.isLt)
 
@@ -70,13 +70,13 @@ private theorem array_any_stripAxis3_of_exists
 private theorem multiDagAneInputSurfaces_getElem?_zero
     {prog : AneProgram} {hProg : MultiDagAneProgram prog}
     (xs : MultiDagAneInputs prog hProg)
-    (hInSz : (multiDagAneDesc prog hProg).inputs.size = 1) :
+    (hInSz : (multiDagAneDesc prog hProg).runtimeInputs.size = 1) :
     (multiDagAneInputSurfaces prog hProg xs)[0]? =
-      some (surfaceOf ((multiDagAneDesc prog hProg).inputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims
+      some (surfaceOf ((multiDagAneDesc prog hProg).runtimeInputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims
         (xs ⟨0, hInSz.symm ▸ Nat.zero_lt_one⟩)) := by
   unfold multiDagAneInputSurfaces MultiDagAneDesc.inputSurfaces
-  have hPos : 0 < (Array.ofFn (n := (multiDagAneDesc prog hProg).inputs.size) fun ii =>
-      surfaceOf ((multiDagAneDesc prog hProg).inputs[ii]'ii.isLt).dims (xs ii)).size := by
+  have hPos : 0 < (Array.ofFn (n := (multiDagAneDesc prog hProg).runtimeInputs.size) fun ii =>
+      surfaceOf ((multiDagAneDesc prog hProg).runtimeInputs[ii]'ii.isLt).dims (xs ii)).size := by
     rw [Array.size_ofFn]; omega
   rw [Array.getElem?_eq_getElem hPos]
   simp
@@ -192,23 +192,36 @@ theorem unifiedChain_e2e_concurrent_sound : Vane.Spec.S_unifiedChain_e2e_concurr
           exact ⟨hIdxAll s, stEnd, hCT, hDone⟩
         have hWEx : (∃ p ∈ vt.tiled.programs.toList,
               p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-            ∀ (ii : Fin (multiDagAneDesc vt.prog hP).inputs.size)
-              (ch : Fin ((multiDagAneDesc vt.prog hP).inputs[ii]'ii.isLt).dims.c)
-              (r : Fin ((multiDagAneDesc vt.prog hP).inputs[ii]'ii.isLt).dims.h)
-              (col : Fin ((multiDagAneDesc vt.prog hP).inputs[ii]'ii.isLt).dims.w),
+            ∀ (ii : Fin (multiDagAneDesc vt.prog hP).runtimeInputs.size)
+              (ch : Fin ((multiDagAneDesc vt.prog hP).runtimeInputs[ii]'ii.isLt).dims.c)
+              (r : Fin ((multiDagAneDesc vt.prog hP).runtimeInputs[ii]'ii.isLt).dims.h)
+              (col : Fin ((multiDagAneDesc vt.prog hP).runtimeInputs[ii]'ii.isLt).dims.w),
               isF16NaN (xs' ii ch r col) = false := by
           intro hEx
           have hAny : unifiedChainHasWStrip uc = true := by
             simp only [unifiedChainHasWStrip, hK]
             exact array_any_stripAxis3_of_exists hEx
           exact hW' hAny
+        obtain ⟨fullDescV, _, hFullExtV, hFullNoStV, _, _, _, _, _, _, _⟩ :=
+          validateSpatialTiledWithViews_extract vt.valid
+        have hFullDescEq : multiDagAneDesc vt.prog hP = fullDescV := by
+          simp [multiDagAneDesc, hFullExtV]
+        have hNoSt : (multiDagAneDesc vt.prog hP).staticInputs.isEmpty = true :=
+          hFullDescEq ▸ hFullNoStV
+        have hRtEq : (multiDagAneDesc vt.prog hP).runtimeInputs = (multiDagAneDesc vt.prog hP).inputs :=
+          runtimeDagInputs_eq_of_static_empty hNoSt
+        have hInSzFull : (multiDagAneDesc vt.prog hP).inputs.size = 1 := by
+          rw [← hRtEq]; exact hInSz
+        have hInD0 : ((multiDagAneDesc vt.prog hP).runtimeInputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims =
+            ((multiDagAneDesc vt.prog hP).inputs[0]'(hInSzFull.symm ▸ Nat.zero_lt_one)).dims :=
+          congrArg DagAneInput.dims (array_getElem_congr_vt hRtEq _ _)
         obtain ⟨outSurfs, hOutSz, hRunTiled, hElems⟩ :=
           hTileRun xs' hN' hWEx tileTraces hTileTr
         refine ⟨outSurfs, hOutSz, ?_, hElems⟩
         unfold runUnifiedChainConcurrent
-        simp only [hK, hInSz, hTrSz', ↓reduceDIte]
+        simp only [hK, hInSzFull, hTrSz', ↓reduceDIte]
         rw [multiDagAneInputSurfaces_getElem?_zero xs' hInSz]
-        exact hRunTiled
+        exact hInD0 ▸ hRunTiled
       have hN' : (multiDagAneDesc (unifiedChainProg uc) hProg).needsInputNeNorm = true →
           MultiDagInputsNeNorm (unifiedChainProg uc) hProg xs := by
         intro hn; exact hN (by simpa [unifiedChainNeedsInputNeNorm, hK] using hn)

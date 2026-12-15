@@ -1144,10 +1144,10 @@ private theorem extractCoreConstBinary?_qEnv_eq {bop : ElemBinaryOp} {outId xId 
       | none =>
         intro h2; have h3 := opt_guard_f h2; clear h2; revert h3
         cases coreBinaryToPeBinOp? bop with
-        | some _ => intro h3; rw [← (Prod.mk.inj (Prod.mk.inj (Option.some.inj h3)).2).1]; cases lookupMatConst mat.matCache cId cDims <;> rfl
+        | some _ => intro h3; rw [← (Prod.mk.inj (Prod.mk.inj (Option.some.inj h3)).2).1]; exact bindStaticConst_qEnv mat cId cDims cWords nextSynthId
         | none => cases extractNeActOp? (.lut .inverse) with
           | none => intro h3; cases h3
-          | some _ => intro h3; rw [← (Prod.mk.inj (Prod.mk.inj (Option.some.inj h3)).2).1]; cases lookupMatConst mat.matCache cId cDims <;> rfl
+          | some _ => intro h3; rw [← (Prod.mk.inj (Prod.mk.inj (Option.some.inj h3)).2).1]; exact bindStaticConst_qEnv mat cId cDims cWords nextSynthId
 
 private theorem alignToLogical_of_bne_false {l outLog : List Nat} {d0 : TensorDims} (h : (alignToLogical? l outLog != some d0) = false) :
     alignToLogical? l outLog = some d0 := by
@@ -2066,6 +2066,8 @@ private theorem extractCoreSlice_3d {ctx : StepCtx} {res : CoreExtractResult}
           some ([DagAneNode.slice4D (resolveAlias ctx.aEnv inId) outId inDims outDims 0 0 b2 1 1], (outId, [hOut, mOut, kOut], outDims) :: ctx.sEnv, ctx.constEnv, ctx.aEnv, ctx.mat, ctx.nextSynthId)
         else if b1 == 0 && e1 == mIn && b2 == 0 && e2 == kIn then
           some ([DagAneNode.cSlice (resolveAlias ctx.aEnv inId) outId inDims outDims (b0 * mIn)], (outId, [hOut, mOut, kOut], outDims) :: ctx.sEnv, ctx.constEnv, ctx.aEnv, ctx.mat, ctx.nextSynthId)
+        else if hIn == 1 && hOut == 1 && b0 == 0 && e0 == 1 && b2 == 0 && e2 == kIn then
+          some ([DagAneNode.cSlice (resolveAlias ctx.aEnv inId) outId inDims outDims b1], (outId, [hOut, mOut, kOut], outDims) :: ctx.sEnv, ctx.constEnv, ctx.aEnv, ctx.mat, ctx.nextSynthId)
         else none
       else none) = some res) : StepPost ctx outId slVal res := by
   subst hInD3 hOutD3
@@ -2112,19 +2114,36 @@ private theorem extractCoreSlice_3d {ctx : StepCtx} {res : CoreExtractResult}
       rw [hPix3 ch r col, ← hRPix]; congr 1 <;> apply Fin.ext
       · dsimp only; rw [hb00, hb10, Nat.zero_add, Nat.zero_add, Nat.zero_add, Nat.mul_one, hRec]
       · dsimp only; rw [Nat.zero_add, Nat.mul_one, Nat.lt_one_iff.mp r.isLt]
-    · clear hext2; obtain ⟨hHSl, hE⟩ := option_ite_some_none hext3; clear hext3; cases hE
-      obtain ⟨hb10, he1In, hb20, he2In⟩ := band4 hHSl; clear hHSl
-      have hb10 := beq_iff_eq.mp hb10; have hb20 := beq_iff_eq.mp hb20
-      have hmEq : mOut = mIn := by rw [hmOEq, beq_iff_eq.mp he1In, hb10, Nat.sub_zero]
-      have hkEq : kOut = kIn := by rw [hkOEq, beq_iff_eq.mp he2In, hb20, Nat.sub_zero]
-      refine finishSliceCSlice hrxLog htyLog hPre hOutLt hfreshS hfreshC htyShRaw houtPos hRInSh hrxEnv rfl hkEq
-        (by dsimp only; rw [hmEq, hhOEq, ← Nat.add_mul, Nat.add_sub_cancel' (Nat.le_of_lt hb0e)]; exact Nat.mul_le_mul_right mIn he0L) fun ch r col => ?_
-      have hRec : (b0 + ch.val / mOut) * mIn + ch.val % mOut = b0 * mIn + ch.val := by
-        rw [Nat.add_mul, Nat.add_assoc, ← hmEq, Nat.mul_comm (ch.val / mOut) mOut, Nat.div_add_mod]
-      rw [hPix3 ch r col, ← hRPix]; congr 1 <;> apply Fin.ext
-      · dsimp only; rw [hb10, Nat.zero_add, hRec]
-      · exact (Nat.lt_one_iff.mp r.isLt).symm
-      · dsimp only; rw [hb20, Nat.zero_add]
+    · clear hext2; rcases option_ite_elim hext3 with ⟨hHSl, hE⟩ | ⟨_, hext4⟩
+      · cases hE
+        obtain ⟨hb10, he1In, hb20, he2In⟩ := band4 hHSl; clear hHSl
+        have hb10 := beq_iff_eq.mp hb10; have hb20 := beq_iff_eq.mp hb20
+        have hmEq : mOut = mIn := by rw [hmOEq, beq_iff_eq.mp he1In, hb10, Nat.sub_zero]
+        have hkEq : kOut = kIn := by rw [hkOEq, beq_iff_eq.mp he2In, hb20, Nat.sub_zero]
+        refine finishSliceCSlice hrxLog htyLog hPre hOutLt hfreshS hfreshC htyShRaw houtPos hRInSh hrxEnv rfl hkEq
+          (by dsimp only; rw [hmEq, hhOEq, ← Nat.add_mul, Nat.add_sub_cancel' (Nat.le_of_lt hb0e)]; exact Nat.mul_le_mul_right mIn he0L) fun ch r col => ?_
+        have hRec : (b0 + ch.val / mOut) * mIn + ch.val % mOut = b0 * mIn + ch.val := by
+          rw [Nat.add_mul, Nat.add_assoc, ← hmEq, Nat.mul_comm (ch.val / mOut) mOut, Nat.div_add_mod]
+        rw [hPix3 ch r col, ← hRPix]; congr 1 <;> apply Fin.ext
+        · dsimp only; rw [hb10, Nat.zero_add, hRec]
+        · exact (Nat.lt_one_iff.mp r.isLt).symm
+        · dsimp only; rw [hb20, Nat.zero_add]
+      · clear hext3; obtain ⟨hMSl, hE⟩ := option_ite_some_none hext4; clear hext4; cases hE
+        obtain ⟨h3, _, hb20, he2In⟩ := band4 hMSl
+        obtain ⟨hhIn1, hhOut1, hb00⟩ := band3 h3; clear hMSl h3
+        have hhIn1 := beq_iff_eq.mp hhIn1; have hhOut1 := beq_iff_eq.mp hhOut1
+        have hb00 := beq_iff_eq.mp hb00; have hb20 := beq_iff_eq.mp hb20
+        have hkEq : kOut = kIn := by rw [hkOEq, beq_iff_eq.mp he2In, hb20, Nat.sub_zero]
+        refine finishSliceCSlice hrxLog htyLog hPre hOutLt hfreshS hfreshC htyShRaw houtPos hRInSh hrxEnv rfl hkEq
+          (by dsimp only; rw [hhIn1, hhOut1, Nat.one_mul, Nat.one_mul, hmOEq,
+                Nat.add_sub_cancel' (Nat.le_of_lt (of_decide_eq_true hb1e))]
+              exact of_decide_eq_true he1L) fun ch r col => ?_
+        have hchLt : ch.val < mOut := by simpa only [hhOut1, Nat.one_mul] using ch.isLt
+        rw [hPix3 ch r col, ← hRPix]; congr 1 <;> apply Fin.ext
+        · dsimp only
+          rw [hb00, Nat.div_eq_of_lt hchLt, Nat.mod_eq_of_lt hchLt, Nat.zero_add, Nat.zero_mul, Nat.zero_add]
+        · exact (Nat.lt_one_iff.mp r.isLt).symm
+        · dsimp only; rw [hb20, Nat.zero_add]
 
 private theorem extractCoreSlice_2d {ctx : StepCtx} {res : CoreExtractResult}
     {slVal : TensorVal UInt16} {cIn cOut c0 c1 sC : Nat}
@@ -2288,6 +2307,173 @@ private theorem evalConcat_pixel_eq {axis : Nat} {v0 : TensorVal UInt16} {vsRest
     rw [hv0Len]; exact hInCoords
   simp only [hUnf, hAx, hCL, hMap, hFlt, ↓reduceDIte]
 
+private theorem resolveCoreConcatInputs_inputs_fp16
+    {allowLogical : Bool} {sEnv : CoreShapeEnv} {constEnv : CoreConstEnv} {aEnv : CoreAliasEnv} :
+    ∀ {ins : List ValueId} {mat mat' : CoreMatState} {nid nid' : ValueId}
+      {rIns : List ValueId} {inPairs : List (List Nat × TensorDims)},
+      resolveCoreConcatInputs allowLogical sEnv constEnv aEnv mat nid ins =
+        some (rIns, inPairs, mat', nid') →
+      ∀ v ∈ ins, (lookupLogicalShape sEnv v).isSome = true ∨ (lookupCoreConst constEnv v).isSome = true := by
+  intro ins; induction ins with
+  | nil => intro _ _ _ _ _ _ _ _ hv; cases hv
+  | cons iv rest ih =>
+    intro mat mat' nid nid' rIns inPairs hRes v hv
+    dsimp only [resolveCoreConcatInputs] at hRes
+    cases hls : lookupLogicalShape sEnv iv with
+    | some p =>
+      rw [hls] at hRes; dsimp only at hRes
+      cases hTail : resolveCoreConcatInputs allowLogical sEnv constEnv aEnv mat nid rest with
+      | none => rw [hTail] at hRes; cases hRes
+      | some t =>
+        rcases List.mem_cons.mp hv with rfl | hInRest
+        · exact Or.inl (isSome_of_eq_some hls)
+        · exact ih hTail v hInRest
+    | none =>
+      rw [hls] at hRes; dsimp only at hRes
+      cases hlc : lookupCoreConst constEnv iv with
+      | none => rw [hlc] at hRes; cases hRes
+      | some cp =>
+        rcases cp with ⟨cSh, cWords⟩; rw [hlc] at hRes; dsimp only at hRes
+        cases hcd : (if allowLogical then logicalToDims? cSh else parseDims4DList? cSh) with
+        | none => rw [hcd] at hRes; cases hRes
+        | some cDims =>
+          rw [hcd] at hRes; dsimp only at hRes
+          obtain ⟨_, hRes1⟩ := option_ite_some_none hRes
+          cases hTail : resolveCoreConcatInputs allowLogical sEnv constEnv aEnv
+              (bindStaticConst mat iv cDims cWords nid).2.1
+              (bindStaticConst mat iv cDims cWords nid).2.2 rest with
+          | none => rw [hTail] at hRes1; cases hRes1
+          | some t =>
+            rcases List.mem_cons.mp hv with rfl | hInRest
+            · exact Or.inr (isSome_of_eq_some hlc)
+            · exact ih hTail v hInRest
+
+private theorem resolveCoreConcatInputs_step
+    {allowLogical : Bool} {synthBase : ValueId} {sEnv : CoreShapeEnv} {constEnv : CoreConstEnv}
+    {aEnv : CoreAliasEnv} {cEnv : Env UInt16}
+    (hShapeLt : ∀ p ∈ sEnv, p.1 < synthBase)
+    (hTyped : CoreEnvTyped sEnv cEnv)
+    (hConstTyped : CoreConstEnvTyped constEnv cEnv)
+    (hAlias : CoreAliasEnvValid sEnv aEnv cEnv) :
+    ∀ {ins : List ValueId} {mat mat' : CoreMatState} {nid nid' : ValueId}
+      {rIns : List ValueId} {inPairs : List (List Nat × TensorDims)} {cEnvExt : Env UInt16},
+      synthBase ≤ nid →
+      CoreMatStateValid synthBase nid sEnv constEnv cEnvExt mat →
+      (∀ v < synthBase, cEnvExt v = cEnv v) →
+      resolveCoreConcatInputs allowLogical sEnv constEnv aEnv mat nid ins =
+        some (rIns, inPairs, mat', nid') →
+      ∃ (cEnvExt' : Env UInt16) (vals : List (TensorVal UInt16)) (ts : List ((d : TensorDims) × Tensor UInt16 d)),
+        nid ≤ nid' ∧
+        mat'.qEnv = mat.qEnv ∧
+        (∀ v < nid, cEnvExt' v = cEnvExt v) ∧
+        CoreMatStateValid synthBase nid' sEnv constEnv cEnvExt' mat' ∧
+        lookupAll cEnv ins = some vals ∧
+        CoreConcatInputs cEnvExt' rIns (inPairs.map Prod.snd) ts ∧
+        ConcatValsMatch vals inPairs ts ∧
+        vals.length = inPairs.length ∧
+        (∀ (i : Nat) (hi1 : i < vals.length) (hi2 : i < inPairs.length), vals[i].shape = inPairs[i].1) ∧
+        (∀ v ∈ rIns, v < nid' ∧ (v < synthBase → (lookupLogicalShape sEnv v).isSome = true)) := by
+  intro ins; induction ins with
+  | nil =>
+    intro mat mat' nid nid' rIns inPairs cEnvExt _ hMatValid _ hRes
+    cases hRes
+    exact ⟨cEnvExt, [], [], Nat.le_refl _, rfl, (fun _ _ => rfl), hMatValid, rfl, trivial, trivial,
+      rfl, (fun _ h _ => by cases h), (fun _ hm => by cases hm)⟩
+  | cons iv rest ih =>
+    intro mat mat' nid nid' rIns inPairs cEnvExt hBaseLe hMatValid hExtAgree hRes
+    dsimp only [resolveCoreConcatInputs] at hRes
+    cases hls : lookupLogicalShape sEnv iv with
+    | some p =>
+      rcases p with ⟨logSh0, d0⟩
+      rw [hls] at hRes; dsimp only at hRes
+      cases hTail : resolveCoreConcatInputs allowLogical sEnv constEnv aEnv mat nid rest with
+      | none => rw [hTail] at hRes; cases hRes
+      | some resRest =>
+        rcases resRest with ⟨rRest, pRest, matR, nidR⟩
+        rw [hTail] at hRes
+        rcases Prod.mk.inj (Option.some.inj hRes) with ⟨rfl, hEq1⟩
+        rcases Prod.mk.inj hEq1 with ⟨rfl, hEq2⟩
+        rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
+        obtain ⟨cEnvExt', valsRest, tsRest, hNidLe, hQEq, hAgree', hMatValid', hLuRest, hCciRest,
+          hMatchRest, hLenRest, hShRest, hInBndRest⟩ := ih hBaseLe hMatValid hExtAgree hTail
+        obtain ⟨txVal, hTxEnv, hTxSh, hTxLog⟩ := hTyped iv logSh0 d0 hls
+        obtain ⟨rLogSh, hRInSh, hRInFn⟩ := hAlias.2 iv logSh0 d0 hls
+        obtain ⟨rxVal, hRxLog, hRxEnv, hRPix⟩ := hRInFn txVal hTxLog hTxEnv
+        have hRInLt : resolveAlias aEnv iv < synthBase := lookupLogicalShape_lt hShapeLt hRInSh
+        have hRxExt' : cEnvExt' (resolveAlias aEnv iv) = some rxVal :=
+          (hAgree' _ (Nat.lt_of_lt_of_le hRInLt hBaseLe)).trans ((hExtAgree _ hRInLt).trans hRxEnv)
+        refine ⟨cEnvExt', txVal :: valsRest, ⟨d0, tensorValToTensorLogical d0 rxVal hRxLog⟩ :: tsRest,
+          hNidLe, hQEq, hAgree', hMatValid',
+          by dsimp only [lookupAll]; rw [hTxEnv, hLuRest],
+          ⟨rfl, ⟨rxVal, hRxLog, hRxExt', fun _ _ _ => rfl⟩, hCciRest⟩,
+          ⟨rfl, hTxSh, ⟨hTxLog, fun ch r col => hRPix ch r col⟩, hMatchRest⟩,
+          congrArg Nat.succ hLenRest,
+          fun i hi1 hi2 => by
+            cases i with
+            | zero => exact hTxSh
+            | succ k => exact hShRest k (Nat.lt_of_succ_lt_succ hi1) (Nat.lt_of_succ_lt_succ hi2),
+          fun v hv => (List.mem_cons.mp hv).elim
+            (fun hEq => hEq ▸ ⟨Nat.lt_of_lt_of_le hRInLt (Nat.le_trans hBaseLe hNidLe),
+              fun _ => isSome_of_eq_some hRInSh⟩)
+            (hInBndRest v)⟩
+    | none =>
+      rw [hls] at hRes; dsimp only at hRes
+      cases hlc : lookupCoreConst constEnv iv with
+      | none => rw [hlc] at hRes; cases hRes
+      | some cp =>
+        rcases cp with ⟨cSh, cWords⟩; rw [hlc] at hRes; dsimp only at hRes
+        cases hcd : (if allowLogical then logicalToDims? cSh else parseDims4DList? cSh) with
+        | none => rw [hcd] at hRes; cases hRes
+        | some cDims =>
+          rw [hcd] at hRes; dsimp only at hRes
+          obtain ⟨hCond, hRes1⟩ := option_ite_some_none hRes
+          have hCWordsSz : cWords.size = cDims.c * (cDims.h * cDims.w) := beq_iff_eq.mp (band_l hCond)
+          have hCLog : logicalToDims? cSh = some cDims := by
+            cases allowLogical
+            · exact outDims?_to_logicalToDims (allowLogical := false) (sh := cSh.toArray) hcd
+            · exact hcd
+          have hCPos := logicalToDims_pos hCLog
+          obtain ⟨_, tcVal, hTcEnv, hTcSh, hTcData⟩ := hConstTyped iv cSh cWords hlc
+          have hMatStep := bindStaticConst_step hBaseLe hlc hCPos hCWordsSz hMatValid
+          have hQBind := bindStaticConst_qEnv mat iv cDims cWords nid
+          generalize hBT : bindStaticConst mat iv cDims cWords nid = bindRes at hRes1 hMatStep hQBind
+          rcases bindRes with ⟨constVid, mat1, nid1⟩; dsimp only at hRes1 hMatStep hQBind
+          obtain ⟨cEnvMat, hNid1Ge, hCvLo, hCvLt, hMatAgree, hMatValid1,
+            ⟨tMat, hMatLog, hMatEnv, hMatPix⟩⟩ := hMatStep
+          cases hTail : resolveCoreConcatInputs allowLogical sEnv constEnv aEnv mat1 nid1 rest with
+          | none => rw [hTail] at hRes1; cases hRes1
+          | some resRest =>
+            rcases resRest with ⟨rRest, pRest, matR, nidR⟩
+            rw [hTail] at hRes1
+            rcases Prod.mk.inj (Option.some.inj hRes1) with ⟨rfl, hEq1⟩
+            rcases Prod.mk.inj hEq1 with ⟨rfl, hEq2⟩
+            rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
+            have hAgreeMatBase : ∀ v < synthBase, cEnvMat v = cEnv v :=
+              fun v hv => (hMatAgree v (Nat.lt_of_lt_of_le hv hBaseLe)).trans (hExtAgree v hv)
+            obtain ⟨cEnvExt', valsRest, tsRest, hNid2Ge, hQEqRest, hAgree2, hMatValid2, hLuRest,
+              hCciRest, hMatchRest, hLenRest, hShRest, hInBndRest⟩ :=
+              ih (Nat.le_trans hBaseLe hNid1Ge) hMatValid1 hAgreeMatBase hTail
+            have hMatEnv' : cEnvExt' constVid = some tMat := (hAgree2 constVid hCvLt).trans hMatEnv
+            have hTcLog : logicalToDims? tcVal.shape = some cDims := hTcSh.symm ▸ hCLog
+            refine ⟨cEnvExt', tcVal :: valsRest, ⟨cDims, tensorValToTensorLogical cDims tMat hMatLog⟩ :: tsRest,
+              Nat.le_trans hNid1Ge hNid2Ge, hQEqRest.trans hQBind,
+              (fun v hv => (hAgree2 v (Nat.lt_of_lt_of_le hv hNid1Ge)).trans (hMatAgree v hv)),
+              hMatValid2,
+              by dsimp only [lookupAll]; rw [hTcEnv, hLuRest],
+              ⟨rfl, ⟨tMat, hMatLog, hMatEnv', fun _ _ _ => rfl⟩, hCciRest⟩,
+              ⟨rfl, hTcSh, ⟨hTcLog, fun ch r col => by
+                rw [hMatPix ch r col]
+                exact (hTcData ⟨flatIdx4D cDims ch.val r.val col.val, _⟩).symm⟩, hMatchRest⟩,
+              congrArg Nat.succ hLenRest,
+              fun i hi1 hi2 => by
+                cases i with
+                | zero => exact hTcSh
+                | succ k => exact hShRest k (Nat.lt_of_succ_lt_succ hi1) (Nat.lt_of_succ_lt_succ hi2),
+              fun v hv => (List.mem_cons.mp hv).elim
+                (fun hEq => hEq ▸ ⟨Nat.lt_of_lt_of_le hCvLt hNid2Ge,
+                  fun hlt => absurd hlt (Nat.not_lt_of_ge hCvLo)⟩)
+                (hInBndRest v)⟩
+
 private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
     {axis : Nat}
     (hPre : StepPre ctx)
@@ -2304,18 +2490,20 @@ private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
   by_cases hSzLt2 : (Array.mk ins).size < 2
   · rw [ite_t hSzLt2] at hext1; cases hext1
   · rw [ite_f hSzLt2] at hext1; clear hSzLt2; revert hext1
-    cases hInDs : lookupLogicalShapeList ctx.sEnv ins with
+    cases hResIn : resolveCoreConcatInputs allowLogical ctx.sEnv ctx.constEnv ctx.aEnv ctx.mat ctx.nextSynthId ins with
     | none => intro hext1; cases hext1
-    | some inPairs =>
+    | some rTuple =>
+      rcases rTuple with ⟨rIns, inPairs, mat', nid'⟩
       intro hext1
       let inDims := inPairs.map Prod.snd
       have htyLog : logicalToDims? tyVal.shape = some outDims := htyShRaw ▸ houtLog
-      have hPresS := envSet_pres_shape (cEnv := ctx.cEnv) (tyVal := tyVal) hfreshS
-      obtain ⟨_, vals, ts, hLuVals, hCci, hMatch, hLenV, hShV⟩ :=
-        lookupLogicalShapeList_base hPre.envTyped hInDs
-      obtain ⟨hCciR, hMemInR⟩ := coreConcatInputs_resolveAlias hPre.aliasValid hInDs hCci
+      have hPresShape := lookupLogicalShape_cons_pres (outLog := outTy.shape.toList) (outDims := outDims) hfreshS
+      obtain ⟨cEnvExt', vals, ts, hNidLe, hQEnv', hAgreeExt', hMatValid', hLuVals, hCci', hMatch,
+        hLenV, hShV, hInBnd⟩ :=
+        resolveCoreConcatInputs_step hPre.shapeLt hPre.envTyped hPre.constTyped hPre.aliasValid
+          hPre.baseLe hPre.matValid hPre.extAgree hResIn
       have hValsEq : inVals = vals := Option.some.inj (hlu.symm.trans hLuVals)
-      subst hValsEq; clear hlu hLuVals hCci hInDs
+      subst hValsEq; clear hlu hLuVals hResIn
       change (evalConcat axis inVals).map (fun r => [r]) = some [tyVal] at hopEval
       simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hopEval
       rcases hopEval with ⟨catVal, hEvCat, rfl⟩
@@ -2323,22 +2511,51 @@ private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
       | nil => rw [hInValsCons] at hEvCat; cases hEvCat
       | cons v0 vsRest =>
         rw [hInValsCons] at hEvCat
-        have hCciRSet : CoreConcatInputs (Env.set ctx.cEnv outId catVal)
-            (ins.map (resolveAlias ctx.aEnv)) inDims ts :=
-          coreConcatInputs_of_agree hCciR fun v hv => by
-            have hsome := hMemInR v hv
+        let envF : Env UInt16 := Env.set cEnvExt' outId catVal
+        have hAgreeF : ∀ v < ctx.synthBase, envF v = Env.set ctx.cEnv outId catVal v := fun v hv => by
+          dsimp only [envF]; unfold Env.set
+          by_cases heq : (v == outId) = true
+          · simp only [heq, ↓reduceIte]
+          · simp only [heq, Bool.false_eq_true, ↓reduceIte,
+              hAgreeExt' v (Nat.lt_of_lt_of_le hv hPre.baseLe), hPre.extAgree v hv]
+        have hPresSynF : ∀ v, ctx.synthBase ≤ v → v < ctx.nextSynthId → envF v = ctx.cEnvExt v :=
+          fun v hlo hhi =>
+            (envSet_ne cEnvExt' (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo)) catVal).trans (hAgreeExt' v hhi)
+        have hPresSynNid' : ∀ v, ctx.synthBase ≤ v → v < nid' → envF v = cEnvExt' v :=
+          fun v hlo _ => envSet_ne cEnvExt' (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo)) catVal
+        have hMatF : CoreMatStateValid ctx.synthBase nid'
+            ((outId, outTy.shape.toList, outDims) :: ctx.sEnv) ctx.constEnv envF mat' :=
+          coreMatStateValid_mono (Nat.le_refl _) hPresShape (fun _ _ _ h => h) hPresSynNid' hMatValid'
+        have hCciF : CoreConcatInputs envF rIns inDims ts :=
+          coreConcatInputs_of_agree hCci' fun v hv => by
+            apply envSet_ne; intro hEq; subst hEq
+            have hSome := (hInBnd v hv).2 hOutLt
+            rw [hfreshS] at hSome; cases hSome
+        have hInBndF : ∀ v ∈ rIns, v < nid' ∧
+            (v < ctx.synthBase → (lookupLogicalShape ((outId, outTy.shape.toList, outDims) :: ctx.sEnv) v).isSome = true) :=
+          fun v hv => ⟨(hInBnd v hv).1, fun hlt => by
+            have hs := (hInBnd v hv).2 hlt
             cases hlv : lookupLogicalShape ctx.sEnv v with
-            | none => rw [hlv] at hsome; cases hsome
-            | some entry => exact hPresS v entry.1 entry.2 hlv
+            | none => rw [hlv] at hs; cases hs
+            | some e => exact isSome_of_eq_some (hPresShape v e.1 e.2 hlv)⟩
+        have finishConcat : ∀ (cn : DagAneNode), cn.outId = outId → cn.inIds = rIns →
+            CoreNodeSatisfied envF cn →
+            StepPost ctx outId catVal ([cn], (outId, outTy.shape.toList, outDims) :: ctx.sEnv, ctx.constEnv, ctx.aEnv, mat', nid') :=
+          fun cn hCnOut hCnIn hSat =>
+            finishShapeExt hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog hQEnv' hNidLe
+              hAgreeF hPresSynF hMatF
+              (forall_mem_singleton ⟨hSat, hCnOut ▸ Nat.lt_of_lt_of_le hOutLt (Nat.le_trans hPre.baseLe hNidLe),
+                fun _ => by rw [hCnOut]; exact lookupLogicalShape_head_isSome ..,
+                fun v hv => hInBndF v (hCnIn ▸ hv)⟩)
         have hv0ShOf : ∀ k, (∀ p ∈ inPairs, p.1.length = k) → v0.shape.length = k := fun k hAll => by
           have h0 : 0 < inVals.length := by rw [hInValsCons]; exact Nat.zero_lt_succ _
           have h0p : 0 < inPairs.length := hLenV ▸ h0
           have hsh0 := hShV 0 h0 h0p
           simp only [hInValsCons, List.getElem_cons_zero] at hsh0
           rw [hsh0]; exact hAll _ (List.getElem_mem h0p)
-        clear hPresS hCciR hLenV hShV
+        clear hCci' hLenV hShV hAgreeExt' hMatValid' hInBnd hPresShape
         rcases outTy with ⟨⟨outShL⟩, outDt⟩
-        dsimp only at hext1 htyShRaw houtLog
+        dsimp only at hext1 htyShRaw houtLog finishConcat
         rcases logicalToDims_cases houtLog with
           ⟨cO, hO, wO, rfl, hOutD4, _, _, _⟩ | ⟨a0, a1, a2, rfl, hOutD3, _, _, _⟩ | ⟨a1, rfl, hOutD2, _⟩
         · have htySh4 : catVal.shape = [1, outDims.c, outDims.h, outDims.w] := by rw [htyShRaw, hOutD4]
@@ -2354,9 +2571,8 @@ private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
             have hAllHW : ∀ d ∈ inDims, d.h = outDims.h ∧ d.w = outDims.w := fun d hd =>
               have h := List.all_eq_true.mp (band_l hCatCond) d hd
               ⟨beq_iff_eq.mp (band_l h), beq_iff_eq.mp (band_r h)⟩
-            refine finishSingle (.cConcat (ins.map (resolveAlias ctx.aEnv)) outId inDims outDims)
-              hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog rfl
-              ⟨catVal, htyLog, ts, envSet_self .., hCciRSet, fun ch r col => ?_⟩ (fun v hv => hMemInR v hv)
+            refine finishConcat (.cConcat rIns outId inDims outDims) rfl rfl
+              ⟨catVal, htyLog, ts, envSet_self .., hCciF, fun ch r col => ?_⟩
             obtain ⟨srcT, localAx, hFlt, hCL, hEqPix⟩ :=
               concatValsMatch_4d_c hMatch outDims.h outDims.w ch.val r col
                 (fun p hp => ⟨hAll4 p hp, hAllHW p.2 (List.mem_map.mpr ⟨p, hp, rfl⟩)⟩)
@@ -2382,9 +2598,8 @@ private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
               · rw [h3] at hCompat; rw [show ((3 : Nat) == 2) = false from rfl, ite_bf] at hCompat
                 have h := List.all_eq_true.mp (band_l hCompat) p.2 hd
                 exact ⟨hAll4 p hp, beq_iff_eq.mp (band_l h), (fun h2 => by rw [h3] at h2; cases h2), fun _ => beq_iff_eq.mp (band_r h)⟩
-            refine finishSingle (.hwConcat (ins.map (resolveAlias ctx.aEnv)) outId inDims outDims axis)
-              hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog rfl
-              ⟨catVal, htyLog, ts, envSet_self .., hCciRSet, fun ch r col => ?_⟩ (fun v hv => hMemInR v hv)
+            refine finishConcat (.hwConcat rIns outId inDims outDims axis) rfl rfl
+              ⟨catVal, htyLog, ts, envSet_self .., hCciF, fun ch r col => ?_⟩
             have hCoordLt : (if axis == 2 then r.val else col.val) < hwConcatSumAxis axis (inPairs.map Prod.snd) := by
               rw [show inPairs.map Prod.snd = inDims from rfl, hSumEq]
               rcases hHwAx with rfl | rfl; exact r.isLt; exact col.isLt
@@ -2396,31 +2611,60 @@ private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
                  hv0Len rfl (hInValsCons ▸ hCL) hFlt rfl]
                exact hEqPix)
         · have hBody3 := match_concat_3d hext1; clear hext1
-          obtain ⟨hC, hE⟩ := option_ite_some_none hBody3; clear hBody3; cases hE
-          have hSum3 : hwConcatSumAxis 3 inDims = a2 := beq_iff_eq.mp (band_r hC)
-          have hAll3B := List.all_eq_true.mp (band_r (band_l (band_l hC)))
-          have hAx2 : axis = 2 := beq_iff_eq.mp (band_l (band_l (band_l hC)))
-          subst hAx2 hOutD3
-          have hAll3Spec : ∀ p ∈ inPairs, ∃ kI, p.1 = [a0, a1, kI] ∧ p.2 = { c := a0 * a1, h := 1, w := kI } := by
-            intro p hp; have hpm := hAll3B p hp
-            rcases hp1 : p.1 with _ | ⟨hI, _ | ⟨mI, _ | ⟨kI, _ | _⟩⟩⟩ <;> try (rw [hp1] at hpm; cases hpm)
-            rw [hp1] at hpm
-            have hpEq : [hI, mI, kI] = [a0, a1, kI] := by rw [beq_iff_eq.mp (band_l hpm), beq_iff_eq.mp (band_r hpm)]
-            have hpl := concatValsMatch_logical hMatch p hp; rw [hp1, hpEq] at hpl
-            exact ⟨kI, hpEq, (logicalToDims_3d_inv hpl).1⟩
-          have hv0Len : v0.shape.length = 3 := hv0ShOf 3 fun p hp => by
-            obtain ⟨kI, hp1, _⟩ := hAll3Spec p hp; rw [hp1]; rfl
-          refine finishSingle (.hwConcat (ins.map (resolveAlias ctx.aEnv)) outId inDims _ 3)
-            hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog rfl
-            ⟨catVal, htyLog, ts, envSet_self .., hCciRSet, fun ch r col => ?_⟩ (fun v hv => hMemInR v hv)
-          have hrEq : r = ⟨0, Nat.zero_lt_one⟩ := Fin.ext (Nat.lt_one_iff.mp r.isLt); subst hrEq
-          obtain ⟨srcT, localAx, hFlt, hCL, hEqPix⟩ :=
-            concatValsMatch_3d_w hMatch a0 a1 a2 ch ⟨0, Nat.zero_lt_one⟩ col col.val
-              hAll3Spec (by rw [show inPairs.map Prod.snd = inDims from rfl, hSum3]; exact col.isLt)
-          rw [evalConcat_pixel_eq [ch.val / a1, ch.val % a1, col.val] hEvCat
-            (by rw [htyShRaw]; exact unflatten_flatIdx4D_3d a0 a1 a2 ch col)
-            hv0Len rfl (hInValsCons ▸ hCL) hFlt rfl, hEqPix]
-          rfl
+          rcases option_ite_elim hBody3 with ⟨hC, hE⟩ | ⟨_, hBody3b⟩
+          · cases hE
+            have hSum3 : hwConcatSumAxis 3 inDims = a2 := beq_iff_eq.mp (band_r hC)
+            have hAll3B := List.all_eq_true.mp (band_r (band_l (band_l hC)))
+            have hAx2 : axis = 2 := beq_iff_eq.mp (band_l (band_l (band_l hC)))
+            subst hAx2 hOutD3
+            have hAll3Spec : ∀ p ∈ inPairs, ∃ kI, p.1 = [a0, a1, kI] ∧ p.2 = { c := a0 * a1, h := 1, w := kI } := by
+              intro p hp; have hpm := hAll3B p hp
+              rcases hp1 : p.1 with _ | ⟨hI, _ | ⟨mI, _ | ⟨kI, _ | _⟩⟩⟩ <;> try (rw [hp1] at hpm; cases hpm)
+              rw [hp1] at hpm
+              have hpEq : [hI, mI, kI] = [a0, a1, kI] := by rw [beq_iff_eq.mp (band_l hpm), beq_iff_eq.mp (band_r hpm)]
+              have hpl := concatValsMatch_logical hMatch p hp; rw [hp1, hpEq] at hpl
+              exact ⟨kI, hpEq, (logicalToDims_3d_inv hpl).1⟩
+            have hv0Len : v0.shape.length = 3 := hv0ShOf 3 fun p hp => by
+              obtain ⟨kI, hp1, _⟩ := hAll3Spec p hp; rw [hp1]; rfl
+            refine finishConcat (.hwConcat rIns outId inDims _ 3) rfl rfl
+              ⟨catVal, htyLog, ts, envSet_self .., hCciF, fun ch r col => ?_⟩
+            have hrEq : r = ⟨0, Nat.zero_lt_one⟩ := Fin.ext (Nat.lt_one_iff.mp r.isLt); subst hrEq
+            obtain ⟨srcT, localAx, hFlt, hCL, hEqPix⟩ :=
+              concatValsMatch_3d_w hMatch a0 a1 a2 ch ⟨0, Nat.zero_lt_one⟩ col col.val
+                hAll3Spec (by rw [show inPairs.map Prod.snd = inDims from rfl, hSum3]; exact col.isLt)
+            rw [evalConcat_pixel_eq [ch.val / a1, ch.val % a1, col.val] hEvCat
+              (by rw [htyShRaw]; exact unflatten_flatIdx4D_3d a0 a1 a2 ch col)
+              hv0Len rfl (hInValsCons ▸ hCL) hFlt rfl, hEqPix]
+            rfl
+          · clear hBody3
+            obtain ⟨hC1, hE⟩ := option_ite_some_none hBody3b; clear hBody3b; cases hE
+            have hSum1 : cConcatSumC inDims = a1 := beq_iff_eq.mp (band_r hC1)
+            have hAll1B := List.all_eq_true.mp (band_r (band_l hC1))
+            have hA01 : a0 = 1 := beq_iff_eq.mp (band_r (band_l (band_l hC1)))
+            have hAx1 : axis = 1 := beq_iff_eq.mp (band_l (band_l (band_l hC1)))
+            subst hAx1 hA01 hOutD3
+            have hAll1Spec : ∀ p ∈ inPairs, ∃ mI, p.1 = [1, mI, a2] ∧ p.2 = { c := mI, h := 1, w := a2 } := by
+              intro p hp; have hpm := hAll1B p hp
+              rcases hp1 : p.1 with _ | ⟨hI, _ | ⟨mI, _ | ⟨kI, _ | _⟩⟩⟩ <;> try (rw [hp1] at hpm; cases hpm)
+              rw [hp1] at hpm
+              have hpEq : [hI, mI, kI] = [1, mI, a2] := by rw [beq_iff_eq.mp (band_l hpm), beq_iff_eq.mp (band_r hpm)]
+              have hpl := concatValsMatch_logical hMatch p hp; rw [hp1, hpEq] at hpl
+              have hd := (logicalToDims_3d_inv hpl).1
+              rw [Nat.one_mul] at hd
+              exact ⟨mI, hpEq, hd⟩
+            have hv0Len : v0.shape.length = 3 := hv0ShOf 3 fun p hp => by
+              obtain ⟨mI, hp1, _⟩ := hAll1Spec p hp; rw [hp1]; rfl
+            refine finishConcat (.cConcat rIns outId inDims _) rfl rfl
+              ⟨catVal, htyLog, ts, envSet_self .., hCciF, fun ch r col => ?_⟩
+            have hrEq : r = ⟨0, Nat.zero_lt_one⟩ := Fin.ext (Nat.lt_one_iff.mp r.isLt); subst hrEq
+            have hchLt : ch.val < a1 := by simpa only [Nat.one_mul] using ch.isLt
+            obtain ⟨srcT, localAx, hFlt, hCL, hEqPix⟩ :=
+              concatValsMatch_3d_h1_m hMatch a2 ch.val ⟨0, Nat.zero_lt_one⟩ col
+                hAll1Spec (by rw [show inPairs.map Prod.snd = inDims from rfl, hSum1]; exact hchLt)
+            rw [evalConcat_pixel_eq [0, ch.val, col.val] hEvCat
+              (by rw [htyShRaw]; have hu := unflatten_flatIdx4D_3d 1 a1 a2 ch col
+                  rw [Nat.div_eq_of_lt hchLt, Nat.mod_eq_of_lt hchLt] at hu; exact hu)
+              hv0Len rfl (hInValsCons ▸ hCL) hFlt rfl, hEqPix]
         · obtain ⟨hCond2, hext2'⟩ := option_ite_some_none hext1; clear hext1; cases hext2'
           have hSum2 : cConcatSumC inDims = a1 := beq_iff_eq.mp (band_r hCond2)
           have hAll2 : ∀ p ∈ inPairs, p.1.length = 2 := fun p hp =>
@@ -2428,9 +2672,8 @@ private theorem extractCoreConcat_step {ctx : StepCtx} {res : CoreExtractResult}
           have hAx1 : axis = 1 := beq_iff_eq.mp (band_l (band_l hCond2))
           subst hAx1 hOutD2
           have hv0Len : v0.shape.length = 2 := hv0ShOf 2 hAll2
-          refine finishSingle (.cConcat (ins.map (resolveAlias ctx.aEnv)) outId inDims _)
-            hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog rfl
-            ⟨catVal, htyLog, ts, envSet_self .., hCciRSet, fun ch r col => ?_⟩ (fun v hv => hMemInR v hv)
+          refine finishConcat (.cConcat rIns outId inDims _) rfl rfl
+            ⟨catVal, htyLog, ts, envSet_self .., hCciF, fun ch r col => ?_⟩
           have hrEq : r = ⟨0, Nat.zero_lt_one⟩ := Fin.ext (Nat.lt_one_iff.mp r.isLt)
           have hcolEq : col = ⟨0, Nat.zero_lt_one⟩ := Fin.ext (Nat.lt_one_iff.mp col.isLt)
           subst hrEq hcolEq
@@ -2821,9 +3064,9 @@ private theorem extractCoreDagNode_inputs_fp16 {res : CoreExtractResult}
     by_cases hLt : (Array.mk ins).size < 2
     · rw [ite_t hLt] at hext1; cases hext1
     · rw [ite_f hLt] at hext1; revert hext1
-      cases hll : lookupLogicalShapeList sEnv ins with
+      cases hll : resolveCoreConcatInputs allowLogical sEnv constEnv aEnv mat nextSynthId ins with
       | none => intro hext1; cases hext1
-      | some _ => intro _; exact ⟨hfQ, fun v hv => Or.inl (lookupLogicalShapeList_mem hll v hv)⟩
+      | some _ => intro _; exact ⟨hfQ, resolveCoreConcatInputs_inputs_fp16 hll⟩
   | matmul _ _ _ =>
     clear hNotQConst hNotDeq hNotQConv
     dsimp -zeta only [extractCoreDagNode] at hext
@@ -3441,16 +3684,17 @@ theorem evalCoreNodes_quant_satisfies :
         (∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) →
           unliftFp16Env qEnvFinal v = unliftFp16Env qEnv v) ∧
         (∀ v, synthBase ≤ v → v < nextSynthId → cEnvExtFinal v = cEnvExt v) ∧
+        CoreMatStateValid synthBase nextSynthIdFinal sEnvFinal constEnvFinal cEnvExtFinal matFinal ∧
         (∀ cn ∈ cNodes, CoreNodeSatisfied cEnvExtFinal cn ∧ cn.outId < nextSynthIdFinal ∧
           ∀ v ∈ cn.inIds, v < nextSynthIdFinal) := by
   intro allowLogical synthBase nextSynthId nextSynthIdFinal sEnv sEnvFinal
     constEnv constEnvFinal aEnv aEnvFinal mat matFinal rawNodes
   induction rawNodes generalizing nextSynthId sEnv constEnv aEnv mat with
   | nil =>
-    intro cNodes qEnv qEnvFinal cEnvExt _ _ hShapeLt _ htyped _ _ hAliasValid _ hExtAgree hext hev
+    intro cNodes qEnv qEnvFinal cEnvExt _ _ hShapeLt _ htyped _ _ hAliasValid hMatValid hExtAgree hext hev
     cases hext; cases hev
     exact ⟨cEnvExt, Nat.le_refl _, hShapeLt, htyped, hAliasValid, hExtAgree,
-      (fun _ _ _ _ => rfl), (fun _ _ _ => rfl), (fun _ hm => by cases hm)⟩
+      (fun _ _ _ _ => rfl), (fun _ _ _ => rfl), hMatValid, (fun _ hm => by cases hm)⟩
   | cons nd rest ih =>
     intro cNodes qEnv qEnvFinal cEnvExt hBaseLe hNdsLt hShapeLt hall htyped hctyped hqtyped
       hAliasValid hMatValid hExtAgree hext hev
@@ -3482,13 +3726,14 @@ theorem evalCoreNodes_quant_satisfies :
               rfl (hNdsLt nd (List.mem_cons_self ..))
               ⟨hBaseLe, hShapeLt, hall, htyped, hctyped, hAliasValid, hMatValid, hExtAgree⟩
               hqtyped h1 hev1
-          obtain ⟨cEnvExtFinal, hNextLe2, hShapeLtF, htypedF, hAliasF, hAgreeFinal, hPresS2, hPresSynth2, hSatRest⟩ :=
+          obtain ⟨cEnvExtFinal, hNextLe2, hShapeLtF, htypedF, hAliasF, hAgreeFinal, hPresS2, hPresSynth2, hMatValidF, hSatRest⟩ :=
             ih (Nat.le_trans hBaseLe hNextLe1) (fun m hm => hNdsLt m (List.mem_cons_of_mem _ hm))
               hShapeLt' hall' htyped' hctyped' hqtyped' hAliasValid' hMatValid' hAgree' h2 hev
           refine ⟨cEnvExtFinal, Nat.le_trans hNextLe1 hNextLe2, hShapeLtF, htypedF, hAliasF,
             hAgreeFinal,
             (fun v logSh d hlv => (hPresS2 v logSh d (hPresShape1 v logSh d hlv)).trans (hPresS1 v logSh d hlv)),
             (fun v hlo hhi => (hPresSynth2 v hlo (Nat.lt_of_lt_of_le hhi hNextLe1)).trans (hPresSynth1 v hlo hhi)),
+            hMatValidF,
             ?_⟩
           intro cn0 hm
           rcases List.mem_append.mp hm with hm1 | hm2

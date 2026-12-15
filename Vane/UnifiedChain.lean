@@ -82,7 +82,10 @@ def wrapSingleStagePartitioned
       stageName := "stage_0"
       outputIdx := oi
     }
-  let inRefs := (Array.range g.inputs.size).map StageInputRef.graphInput
+  let rtCount := (runtimeGraphInputs prog).size
+  let baseRefs ← packStageRuntimeInputRefs prog ((Array.range rtCount).map StageInputLeafRef.graphInput)
+  let cb := compiled.machine.staticConstBytes
+  let inRefs := if cb.isEmpty then baseRefs else baseRefs.push (.staticConst 0 cb.size)
   let st : CompiledStage := {
     stageIdx := 0
     name := "stage_0"
@@ -99,6 +102,7 @@ def wrapSingleStagePartitioned
     inputs := chainInputs
     stages := #[st]
     outputs := chainOuts
+    constantsBlob := cb
   }
 
 -- ============================================================================
@@ -350,6 +354,18 @@ private def renderDagChainJsonV2
   let isSingleRoot := part.stages.size == 1
   let inputItems := part.inputs.toList.map fun inp =>
     "    {\"name\": \"" ++ escapeJsonStrLocal inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
+  let renderPackedSlot (sl : StageInputSlot) : String :=
+    match sl.src with
+    | .graphInput gi =>
+      "{\"from\": \"input\", \"index\": " ++ toString gi ++
+      ", \"dst_offset\": " ++ toString sl.offsetBytes ++
+      ", \"bytes\": " ++ toString sl.byteSize ++ "}"
+    | .stageOutput srcStage srcOut =>
+      let outField := if srcOut == 0 then "" else ", \"output\": " ++ toString srcOut
+      "{\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++ "\"" ++
+      outField ++
+      ", \"dst_offset\": " ++ toString sl.offsetBytes ++
+      ", \"bytes\": " ++ toString sl.byteSize ++ "}"
   let stageItems := part.stages.toList.map fun st =>
     let refItems := st.inputRefs.toList.map fun
       | .graphInput gIdx =>
@@ -357,6 +373,12 @@ private def renderDagChainJsonV2
       | .stageOutput srcStage srcOut =>
         "        {\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++
         "\", \"output\": " ++ toString srcOut ++ "}"
+      | .staticConst off sz =>
+        "        {\"from\": \"const\", \"offset\": " ++ toString off ++
+        ", \"bytes\": " ++ toString sz ++ "}"
+      | .packed _ slots =>
+        "        {\"from\": \"packed\", \"slots\": [" ++
+        String.intercalate ", " (slots.toList.map renderPackedSlot) ++ "]}"
     let stNm := escapeJsonStrLocal st.name
     let hwxPath := if isSingleRoot then "program.hwx" else stNm ++ "/program.hwx"
     let manPath := if isSingleRoot then "manifest.json" else stNm ++ "/manifest.json"
@@ -372,12 +394,18 @@ private def renderDagChainJsonV2
     "    {\"name\": \"" ++ escapeJsonStrLocal o.name ++
     "\", \"stage\": \"" ++ escapeJsonStrLocal o.stageName ++
     "\", \"output\": " ++ toString o.outputIdx ++ "}"
+  let constFields :=
+    if part.constantsBlob.isEmpty then ""
+    else
+      "  \"constants\": \"constants.bin\",\n" ++
+      "  \"constants_bytes\": " ++ toString part.constantsBlob.size ++ ",\n"
   "{\n" ++
   "  \"version\": 2,\n" ++
   "  \"kind\": \"dag\",\n" ++
   "  \"verification\": \"" ++ escapeJsonStrLocal verification ++ "\",\n" ++
   "  \"requires_non_nan_inputs\": " ++ (if reqNonNaN then "true" else "false") ++ ",\n" ++
   "  \"requires_ne_norm_inputs\": " ++ (if reqNeNorm then "true" else "false") ++ ",\n" ++
+  constFields ++
   "  \"inputs\": [\n" ++
   String.intercalate ",\n" inputItems ++ "\n" ++
   "  ],\n" ++

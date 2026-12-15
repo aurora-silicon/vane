@@ -34,7 +34,7 @@ open Vane.Spec
 def isRelated (rel : List (ValueId × ValueId)) (a c : ValueId) : Bool :=
   rel.any (fun p => p.1 == a && p.2 == c)
 
-/-- Match `AneProgram` inputs against CoreIR inputs in order, verifying equal count and 3D dims. -/
+/-- Match `AneProgram` runtime inputs against CoreIR inputs in order, verifying equal count and 3D dims. -/
 def matchInputs : List DagAneInput → List DagAneInput → Except String (List (ValueId × ValueId))
   | [], [] => .ok []
   | a :: as, c :: cs =>
@@ -43,6 +43,19 @@ def matchInputs : List DagAneInput → List DagAneInput → Except String (List 
     else
       matchInputs as cs >>= fun rest => .ok ((a.id, c.id) :: rest)
   | _, _ => .error "validateCoreToAne: input count mismatch between CoreIR and AneProgram"
+
+/-- Match each `AneProgram` static constant input against all CoreIR static constant inputs with
+    identical 3D dims and exact FP16 payload words (`staticData?`). -/
+def matchStaticInputs (cStatics : List DagAneInput) :
+    List DagAneInput → Except String (List (ValueId × ValueId))
+  | [] => .ok []
+  | a :: rest =>
+    let hits := (cStatics.filter fun c =>
+      c.dims == a.dims && c.staticData? == a.staticData?).map fun c => (a.id, c.id)
+    if hits.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR static constant for ane=%{a.id} dims={repr a.dims}"
+    else
+      matchStaticInputs cStatics rest >>= fun tail => .ok (hits ++ tail)
 
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` unary node under relation `rel`. -/
 def matchesCoreUnary (rel : List (ValueId × ValueId)) (aIn : ValueId)
@@ -427,10 +440,28 @@ def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) :
     match extractMultiDagAne? ane with
     | none => .error "validateCoreToAne: lowered AneProgram is not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
     | some adesc =>
-      if cdesc.needsInputNeNorm != adesc.needsInputNeNorm then
+      let cPlan := packRuntimeInputPlanList cdesc.inputs.toList (!cdesc.staticInputs.isEmpty) cdesc.nodes.toList
+      let aPlan := packRuntimeInputPlan adesc.inputs.toList adesc.nodes.toList
+      let planShape (p : RuntimeInputPackPlan) :=
+        (p.isPacked, p.dedicatedRtIdxs,
+         p.packedSlots.map (fun s => (s.rtIdx, s.inp.dims, s.byteOff, s.needsUnpack)),
+         p.packedSurfDims, p.packedPhysIdx, p.staticPhysIdx)
+      let cDagNorm := dagNeedsInputNeNorm cdesc.nodes.toList (cdesc.outputs.toList.map (·.id))
+        (staticNormedIds cdesc.staticInputs.toList)
+      let aDagNorm := dagNeedsInputNeNorm adesc.nodes.toList (adesc.outputs.toList.map (·.id))
+        (staticNormedIds adesc.inputs.toList)
+      if cdesc.needsInputNeNorm != adesc.needsInputNeNorm || cDagNorm != aDagNorm then
         .error "validateCoreToAne: CoreIR and lowered AneProgram disagree on needsInputNeNorm"
+      else if cdesc.staticInputs.map (fun x => (x.dims, x.staticData?)) !=
+              adesc.staticInputs.map (fun x => (x.dims, x.staticData?)) then
+        .error "validateCoreToAne: static constant layout mismatch between CoreIR and AneProgram"
       else
-        matchInputs adesc.inputs.toList cdesc.inputs.toList >>= fun rel0 =>
+        matchInputs adesc.runtimeInputs.toList cdesc.inputs.toList >>= fun relRt =>
+        if planShape cPlan != planShape aPlan then
+          .error "validateCoreToAne: runtime input packing plan mismatch between CoreIR and AneProgram"
+        else
+        matchStaticInputs cdesc.staticInputs.toList adesc.staticInputs.toList >>= fun relSt =>
+        let rel0 := relSt ++ relRt
         let rel0' := closeIdentitySlices cdesc.nodes.toList rel0
         validateDagNodes cdesc.nodes.toList rel0' adesc.nodes.toList >>= fun relFinal =>
         checkOutputsRelated relFinal 0 adesc.outputs.toList cdesc.outputs.toList

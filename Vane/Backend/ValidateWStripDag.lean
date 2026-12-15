@@ -211,6 +211,10 @@ def validateWStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : H
     else
       .ok ()
   | some desc => do
+    guardOk desc.staticInputs.isEmpty
+      "W-strip DAG validator: bundled static constant inputs are not supported in W-strip mode"
+    guardOk (desc.inputs.size <= 3)
+      "W-strip DAG validator: packed runtime inputs (> 3) are not supported in W-strip mode"
     guardOk (aneOut.stripAxis == 3)
       s!"W-strip DAG validator: expected stripAxis=3, got {aneOut.stripAxis}"
     let sCount := aneOut.stripCount

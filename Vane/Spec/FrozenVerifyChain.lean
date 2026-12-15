@@ -73,9 +73,57 @@ def unpackStageOutputs (st : CompiledStage) (yHwx : Machine.Surface UInt16) :
     unpackOutputSurface (shape4DToDims st.outputs[oi].shape)
       (stagePackedOutOffset st.outputs oi.val) yHwx
 
-/-- Resolve one stage's runtime input surfaces from whole-graph inputs and earlier unpacked
-    stage outputs according to `refs`. -/
+/-- Resolve one non-nested leaf input reference (`graphInput` or `stageOutput`) to its standalone
+    64B-row-aligned `Machine.Surface UInt16`. -/
+def resolveStageInputLeaf
+    (graphInputs : Array (Machine.Surface UInt16))
+    (prevStageOuts : Array (Array (Machine.Surface UInt16)))
+    (src : StageInputLeafRef) : Except String (Machine.Surface UInt16) :=
+  match src with
+  | .graphInput gi =>
+    match graphInputs[gi]? with
+    | some surf => .ok surf
+    | none => .error s!"runChain: missing graph input {gi}"
+  | .stageOutput srcStage srcOut =>
+    match prevStageOuts[srcStage]?.bind (·[srcOut]?) with
+    | some surf => .ok surf
+    | none => .error s!"runChain: missing stage_{srcStage} output {srcOut}"
+
+/-- Blit packed runtime input slots into a zero-filled physical surface of `physBytes` bytes,
+    verifying 64B alignment, monotonic non-overlap, exact slot byte size, and bounds. -/
+def resolvePackedInputSlots
+    (graphInputs : Array (Machine.Surface UInt16))
+    (prevStageOuts : Array (Array (Machine.Surface UInt16)))
+    (physBytes : Nat)
+    (slots : Array StageInputSlot) : Except String (Machine.Surface UInt16) :=
+  if physBytes == 0 || physBytes % 64 != 0 || slots.isEmpty then
+    .error s!"runChain: invalid packed input surface (physBytes={physBytes}, slots={slots.size})"
+  else
+    let rec go (k : Nat) (prevEnd : Nat) (acc : Machine.Surface UInt16) :
+        Except String (Machine.Surface UInt16) :=
+      if h : k < slots.size then
+        let sl := slots[k]
+        if sl.offsetBytes % 64 != 0 || prevEnd > sl.offsetBytes ||
+           sl.offsetBytes + sl.byteSize > physBytes then
+          .error s!"runChain: packed slot[{k}] [{sl.offsetBytes}, {sl.offsetBytes + sl.byteSize}) invalid for physBytes={physBytes} (prevEnd={prevEnd})"
+        else
+          match resolveStageInputLeaf graphInputs prevStageOuts sl.src with
+          | .error e => .error e
+          | .ok srcSurf =>
+            if srcSurf.size * 2 != sl.byteSize then
+              .error s!"runChain: packed slot[{k}] source bytes {srcSurf.size * 2} != expected {sl.byteSize}"
+            else
+              go (k + 1) (sl.offsetBytes + sl.byteSize)
+                (writeSurfaceSlice acc (sl.offsetBytes / 2) srcSurf)
+      else .ok acc
+    termination_by slots.size - k
+    go 0 0 (zeroSurface physBytes)
+
+/-- Resolve one stage's physical input surfaces from whole-graph runtime inputs, earlier unpacked
+    stage outputs, packed runtime input slots, and bundled static constant slices in `constantsBlob`
+    according to `refs`. -/
 def resolveStageInputs
+    (constantsBlob : ByteArray)
     (graphInputs : Array (Machine.Surface UInt16))
     (prevStageOuts : Array (Array (Machine.Surface UInt16)))
     (refs : Array StageInputRef) : Except String (Array (Machine.Surface UInt16)) :=
@@ -91,6 +139,15 @@ def resolveStageInputs
         match prevStageOuts[srcStage]?.bind (·[srcOut]?) with
         | some surf => go (j + 1) (acc.push surf)
         | none => .error s!"runChain: missing stage_{srcStage} output {srcOut}"
+      | .staticConst off bytes =>
+        if off + bytes <= constantsBlob.size then
+          go (j + 1) (acc.push (decodeBytesToSurface (constantsBlob.extract off (off + bytes))))
+        else
+          .error s!"runChain: static constant slice [{off}, {off + bytes}) out of bounds ({constantsBlob.size})"
+      | .packed physBytes slots =>
+        match resolvePackedInputSlots graphInputs prevStageOuts physBytes slots with
+        | .ok surf => go (j + 1) (acc.push surf)
+        | .error e => .error e
     else .ok acc
   termination_by refs.size - j
   go 0 (Array.mkEmpty refs.size)
@@ -100,6 +157,7 @@ def resolveStageInputs
     running each stage `i` under `runProgramConcurrent` on its concurrent trace `stageTraces[i]`,
     and unpacking its packed output surface into standalone 64B-aligned surfaces for downstream stages. -/
 def runChainStagesConcurrent
+    (constantsBlob : ByteArray)
     (stages : Array CompiledStage)
     (graphInputs : Array (Machine.Surface UInt16))
     (stageTraces : Array (List MicroOp))
@@ -111,7 +169,7 @@ def runChainStagesConcurrent
     match stageTraces[i]? with
     | none => .error s!"runChain: missing concurrent trace for stage {i}"
     | some tr =>
-      match resolveStageInputs graphInputs prevStageOuts st.inputRefs with
+      match resolveStageInputs constantsBlob graphInputs prevStageOuts st.inputRefs with
       | .error e => .error e
       | .ok stageInSurfs =>
         match validateHwx st.compiled.hwx with
@@ -123,7 +181,7 @@ def runChainStagesConcurrent
             match hwOuts.toList with
             | [yHwx] =>
               let unpacked := unpackStageOutputs st yHwx
-              runChainStagesConcurrent stages graphInputs stageTraces (i + 1)
+              runChainStagesConcurrent constantsBlob stages graphInputs stageTraces (i + 1)
                 (prevStageOuts.push unpacked)
             | _ => .error s!"runChain: stage {i} expected 1 HWX output surface, got {hwOuts.size}"
   else .ok prevStageOuts
@@ -155,7 +213,7 @@ def runChainConcurrent
     (stageTraces : Array (List MicroOp)) : Except String (Array (Machine.Surface UInt16)) := do
   if stageTraces.size != part.stages.size then
     .error s!"runChain: expected {part.stages.size} stage traces, got {stageTraces.size}"
-  let stageOuts ← runChainStagesConcurrent part.stages graphInputs stageTraces 0 #[]
+  let stageOuts ← runChainStagesConcurrent part.constantsBlob part.stages graphInputs stageTraces 0 #[]
   collectChainOutputs stageOuts part.outputs
 
 -- ============================================================================

@@ -11,6 +11,7 @@ open Vane.TaskStream
 open Vane.Pe
 open Vane.Lut
 open Vane.Conv
+open Vane.View
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
@@ -284,27 +285,30 @@ public def runUnifiedChainTests (parallel : Bool := true) : IO (Array TestResult
   ))
 
   -- 5. Negative fail-closed tests: unmodeled & tampered graphs MUST fail closed (no hwx_only fallback!)
-  tasks := tasks.push (fun () => checkOk "unified-chain: fail-closed rejection on unmodeled 4-input DAG, tampered modeled DAG, and tampered spatial tile" (do
+  tasks := tasks.push (fun () => checkOk "unified-chain: fail-closed rejection on unmodeled whole-graph DAG, tampered modeled DAG, and tampered spatial tile" (do
     let ty := mkTy 4 4 8
-    -- Unmodeled 4-input DAG (`extractMultiDagAne? = none`) MUST fail closed in `sealUnifiedPartitioned`
+    -- Whole graph places static const before runtime input (`runtimeBeforeStatic = false`, so
+    -- `extractMultiDagAne? = none`), while each sliced stage is individually strict-verified.
+    -- `sealUnifiedPartitioned` MUST fail closed on the whole graph without any hwx_only fallback!
+    let tyC := mkTy 4 1 1
     let unmodeledProg : AneProgram := {
       graph := {
         target := .h17
-        inputs := #[(0, "a", ty), (1, "b", ty), (2, "c", ty), (3, "d", ty)]
+        inputs := #[(100, "gamma", tyC), (0, "x", ty)]
         nodes := #[
-          { name := "n0", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(4, ty)] },
-          { name := "n1", op := .pe (.binary .add false) none, inputs := #[4, 2], outputs := #[(5, ty)] },
-          { name := "n2", op := .pe (.binary .add false) none, inputs := #[5, 3], outputs := #[(6, ty)] }
+          { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "n1", op := .pe (.binary .mul false) none, inputs := #[1, 100], outputs := #[(2, ty)] }
         ]
-        outputs := #[6]
+        outputs := #[2]
       }
       outputNames := #["y"]
+      staticConsts := #[(100, #[0x3c00, 0x3c00, 0x3c00, 0x3c00])]
     }
     if (extractMultiDagAne? unmodeledProg).isSome then
-      throw "test setup error: expected 4-input DAG to have extractMultiDagAne? = none"
+      throw "test setup error: expected static-before-runtime DAG to have extractMultiDagAne? = none"
     let unmodeledPart ← compilePartitionedAneProgram unmodeledProg (.stages 2) .off true
     match sealUnifiedPartitioned unmodeledProg unmodeledPart with
-    | .ok _ => throw "unmodeled 4-input DAG must fail closed without hwx_only fallback"
+    | .ok _ => throw "unmodeled whole-graph DAG must fail closed without hwx_only fallback"
     | .error _ => pure ()
 
     let prog : AneProgram := {

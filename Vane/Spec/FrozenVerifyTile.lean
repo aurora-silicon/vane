@@ -148,7 +148,7 @@ def runTiledConcurrent
     across all valid complete per-tile concurrent hardware traces. -/
 def S_verifyTiled_e2e_concurrent : Prop :=
   ∀ (vt : VerifiedTiled) (hProg : MultiDagAneProgram vt.prog),
-    ∃ (hInSz : (multiDagAneDesc vt.prog hProg).inputs.size = 1)
+    ∃ (hInSz : (multiDagAneDesc vt.prog hProg).runtimeInputs.size = 1)
       (tileFps : Fin vt.tiled.programs.size → Array VerifiedTaskFootprint),
       (∀ pi : Fin vt.tiled.programs.size,
         ∃ summary,
@@ -159,23 +159,23 @@ def S_verifyTiled_e2e_concurrent : Prop :=
             (vt.tiled.programs[pi]'pi.isLt).compiled.info true = .ok (summary, tileFps pi)) ∧
       ∀ (xs : MultiDagAneInputs vt.prog hProg),
         ((multiDagAneDesc vt.prog hProg).needsInputNeNorm = true →
-          ∀ (ii : Fin (multiDagAneDesc vt.prog hProg).inputs.size)
-            (ch : Fin ((multiDagAneDesc vt.prog hProg).inputs[ii]'ii.isLt).dims.c)
-            (r : Fin ((multiDagAneDesc vt.prog hProg).inputs[ii]'ii.isLt).dims.h)
-            (col : Fin ((multiDagAneDesc vt.prog hProg).inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin (multiDagAneDesc vt.prog hProg).runtimeInputs.size)
+            (ch : Fin ((multiDagAneDesc vt.prog hProg).runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin ((multiDagAneDesc vt.prog hProg).runtimeInputs[ii]'ii.isLt).dims.h)
+            (col : Fin ((multiDagAneDesc vt.prog hProg).runtimeInputs[ii]'ii.isLt).dims.w),
             neNorm (xs ii ch r col) = xs ii ch r col) →
         ((∃ p ∈ vt.tiled.programs.toList, p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-          ∀ (ii : Fin (multiDagAneDesc vt.prog hProg).inputs.size)
-            (ch : Fin ((multiDagAneDesc vt.prog hProg).inputs[ii]'ii.isLt).dims.c)
-            (r : Fin ((multiDagAneDesc vt.prog hProg).inputs[ii]'ii.isLt).dims.h)
-            (col : Fin ((multiDagAneDesc vt.prog hProg).inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin (multiDagAneDesc vt.prog hProg).runtimeInputs.size)
+            (ch : Fin ((multiDagAneDesc vt.prog hProg).runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin ((multiDagAneDesc vt.prog hProg).runtimeInputs[ii]'ii.isLt).dims.h)
+            (col : Fin ((multiDagAneDesc vt.prog hProg).runtimeInputs[ii]'ii.isLt).dims.w),
             isF16NaN (xs ii ch r col) = false) →
         ∀ (tileTraces : Fin vt.tiled.tiles.size → List MicroOp),
           (∀ ti : Fin vt.tiled.tiles.size,
             ∃ (hIdx : (vt.tiled.tiles[ti]'ti.isLt).programIdx < vt.tiled.programs.size) (stEnd : ConcState),
               ConcTrace (tileFps ⟨(vt.tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩) initConcState (tileTraces ti) stEnd ∧
               allDone (tileFps ⟨(vt.tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩).size stEnd) →
-          let fullInD := ((multiDagAneDesc vt.prog hProg).inputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims
+          let fullInD := ((multiDagAneDesc vt.prog hProg).runtimeInputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims
           let fullInSurf := surfaceOf fullInD (xs ⟨0, hInSz.symm ▸ Nat.zero_lt_one⟩)
           ∃ (outSurfs : Array (Machine.Surface UInt16))
             (hOutSz : outSurfs.size = (multiDagAneOuts vt.prog hProg).size),

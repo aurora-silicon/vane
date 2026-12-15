@@ -53,8 +53,8 @@ private def verifyOnnxCompiledBitExact (label : String)
     let env ← mkCoreEnv gCore seed desc.needsInputNeNorm
     let some [yCore] := evalGraphOutputsMemo gCore env
       | throw s!"{label}: evalGraphOutputsMemo failed"
-    let some inSurfs := multiCoreInputSurfaces gCore hCore env
-      | throw s!"{label}: multiCoreInputSurfaces failed"
+    let some inSurfs := multiCoreHwxInputSurfaces gCore hCore env
+      | throw s!"{label}: multiCoreHwxInputSurfaces failed"
     let outSurfs ← Machine.runProgram hwx info inSurfs
     if outSurfs.size != 1 then
       throw s!"{label}: expected 1 output surface, got {outSurfs.size}"

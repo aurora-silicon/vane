@@ -1215,15 +1215,81 @@ private theorem lookup_ofFn_sync {n : Nat} (k : Fin n → ValueId)
       · exact Or.inl hNone
       · exact Or.inr ⟨i.succ, hki, h1, h2, h3⟩
 
+private theorem all_not_static_of_static_empty {inps : Array DagAneInput}
+    (hNoSt : (staticDagInputs inps).isEmpty = true) (i : Fin inps.size) :
+    (inps[i]'i.isLt).staticData? = none := by
+  have hRtEq : runtimeDagInputs inps = inps := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hMem : inps[i]'i.isLt ∈ (runtimeDagInputs inps).toList := by
+    rw [hRtEq]; exact Array.getElem_mem_toList i.isLt
+  have hF : (!(inps[i]'i.isLt).isStatic) = true := by
+    rw [runtimeDagInputs, Array.toList_filter] at hMem
+    exact (List.mem_filter.mp hMem).2
+  cases hsd : (inps[i]'i.isLt).staticData? with
+  | none => rfl
+  | some _ => simp only [DagAneInput.isStatic, hsd] at hF; cases hF
+
+private theorem dagInputTensor_of_static_empty_eq (desc : MultiDagAneDesc)
+    (hNoSt : desc.staticInputs.isEmpty = true) (xs : desc.Inputs) (i : Fin desc.inputs.size)
+    (hRtSz : desc.runtimeInputs.size = desc.inputs.size)
+    (hElemEq : desc.runtimeInputs[i.val]'(hRtSz.symm ▸ i.isLt) = desc.inputs[i]'i.isLt) :
+    dagInputTensor desc.inputs xs i = congrArg DagAneInput.dims hElemEq ▸ xs ⟨i.val, hRtSz.symm ▸ i.isLt⟩ := by
+  have hNone := all_not_static_of_static_empty hNoSt i
+  have hRtEq : desc.runtimeInputs = desc.inputs := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hRtList : (runtimeDagInputs desc.inputs).toList = desc.inputs.toList := congrArg Array.toList hRtEq
+  have hAllRt : ∀ x ∈ desc.inputs.toList, (!x.isStatic) = true := fun x hx => by
+    have hMem : x ∈ (runtimeDagInputs desc.inputs).toList := hRtList.symm ▸ hx
+    rw [runtimeDagInputs, Array.toList_filter] at hMem
+    exact (List.mem_filter.mp hMem).2
+  have hTakeFilter : ((desc.inputs.toList.take i.val).filter (!·.isStatic)).length = i.val := by
+    rw [List.filter_eq_self.mpr (fun x hx => hAllRt x (List.mem_of_mem_take hx)),
+      List.length_take, Array.length_toList, Nat.min_eq_left (Nat.le_of_lt i.isLt)]
+  unfold dagInputTensor
+  split
+  · rename_i ws hWs; rw [hNone] at hWs; cases hWs
+  · rename_i hN
+    dsimp only
+    have hAux : ∀ (k : Nat) (hk : k < (runtimeDagInputs desc.inputs).size)
+        (he1 : (runtimeDagInputs desc.inputs)[k]'hk = desc.inputs[i]'i.isLt)
+        (hd2 : (desc.runtimeInputs[i.val]'(hRtSz.symm ▸ i.isLt)).dims = (desc.inputs[i]'i.isLt).dims),
+        k = i.val →
+        he1 ▸ xs ⟨k, hk⟩ = hd2 ▸ xs ⟨i.val, hRtSz.symm ▸ i.isLt⟩ := by
+      intro k hk he1 hd2 hkEq; subst hkEq
+      have h : ∀ (x y : DagAneInput) (he : x = y) (hd : x.dims = y.dims) (t : Tensor UInt16 x.dims),
+          he ▸ t = hd ▸ t := fun x y he _ _ => by cases he; rfl
+      exact h _ _ he1 hd2 (xs ⟨i.val, hk⟩)
+    exact hAux _ _ _ _ hTakeFilter
+
+private theorem dagInputTensor_neNorm_of_static_empty (desc : MultiDagAneDesc)
+    (hNoSt : desc.staticInputs.isEmpty = true) (xs : desc.Inputs) (i : Fin desc.inputs.size)
+    (ch : Fin (desc.inputs[i]'i.isLt).dims.c) (r : Fin (desc.inputs[i]'i.isLt).dims.h)
+    (col : Fin (desc.inputs[i]'i.isLt).dims.w) :
+    dagInputTensor desc.inputs (fun j c' r' col' => neNorm (xs j c' r' col')) i ch r col =
+      neNorm (dagInputTensor desc.inputs xs i ch r col) := by
+  have hRtEq : desc.runtimeInputs = desc.inputs := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hRtSz : desc.runtimeInputs.size = desc.inputs.size := congrArg Array.size hRtEq
+  have hElemEq : desc.runtimeInputs[i.val]'(hRtSz.symm ▸ i.isLt) = desc.inputs[i]'i.isLt := by
+    have hG := congrArg (fun a : Array DagAneInput => a[i.val]?) hRtEq
+    rw [Array.getElem?_eq_getElem (hRtSz.symm ▸ i.isLt), Array.getElem?_eq_getElem i.isLt] at hG
+    exact Option.some.inj hG
+  let xsNorm : desc.Inputs := fun j c' r' col' => neNorm (xs j c' r' col')
+  change dagInputTensor desc.inputs xsNorm i ch r col = neNorm (dagInputTensor desc.inputs xs i ch r col)
+  rw [dagInputTensor_of_static_empty_eq desc hNoSt xsNorm i hRtSz hElemEq,
+    dagInputTensor_of_static_empty_eq desc hNoSt xs i hRtSz hElemEq]
+  have hCast : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1)
+      (c' : Fin d2.c) (r' : Fin d2.h) (col' : Fin d2.w),
+      (hd ▸ fun a b c => neNorm (t a b c)) c' r' col' = neNorm ((hd ▸ t) c' r' col') := by
+    intro d1 d2 hd t c' r' col'; subst hd; rfl
+  exact hCast (congrArg DagAneInput.dims hElemEq) _ ch r col
+
 private theorem lookup_initMultiDagEnv_sync (desc : MultiDagAneDesc) (xs : desc.Inputs)
     (val2 : Fin desc.inputs.size → DagVal) {v : ValueId} {d : TensorDims} {t : Tensor UInt16 d}
     (hl : lookupDagVal (initMultiDagEnv desc xs) v = some ⟨d, t⟩) :
     ∃ i : Fin desc.inputs.size,
-      (⟨(desc.inputs[i]'i.isLt).dims, xs i⟩ : DagVal) = ⟨d, t⟩ ∧
+      (⟨(desc.inputs[i]'i.isLt).dims, dagInputTensor desc.inputs xs i⟩ : DagVal) = ⟨d, t⟩ ∧
       lookupDagVal (List.ofFn fun j : Fin desc.inputs.size => ((desc.inputs[j]'j.isLt).id, val2 j)) v = some (val2 i) ∧
       lookupShape (List.ofFn fun j : Fin desc.inputs.size => ((desc.inputs[j]'j.isLt).id, (desc.inputs[j]'j.isLt).dims)) v = some (desc.inputs[i]'i.isLt).dims := by
   rcases lookup_ofFn_sync (fun i : Fin desc.inputs.size => (desc.inputs[i]'i.isLt).id)
-      (fun i => ⟨(desc.inputs[i]'i.isLt).dims, xs i⟩) val2 (fun i => (desc.inputs[i]'i.isLt).dims) v with
+      (fun i => ⟨(desc.inputs[i]'i.isLt).dims, dagInputTensor desc.inputs xs i⟩) val2 (fun i => (desc.inputs[i]'i.isLt).dims) v with
       ⟨hN, _, _⟩ | ⟨i, _, h1, h2, h3⟩
   · rw [initMultiDagEnv, hN] at hl; cases hl
   · rw [initMultiDagEnv, h1, Option.some.injEq] at hl; exact ⟨i, hl, h2, h3⟩
@@ -1241,6 +1307,7 @@ private theorem validateWStripLoop_sound
     {desc : MultiDagAneDesc} {inPairs : List (ValidatedSurface × DagAneInput)}
     {lastUse : ValueId → Nat} {wFull stripW sCount totalTasks : Nat}
     {xs : desc.Inputs} {envFinal : List (ValueId × TensorDims)} {vEnvNormOut : DagEnv}
+    (hNoSt : desc.staticInputs.isEmpty = true)
     (hStripWPos : 0 < stripW) (hStripW32 : stripW % 32 = 0)
     (hSCountEq : sCount = ceilDiv wFull stripW)
     (hAllInsH : ∀ inp ∈ desc.inputs.toList, inp.dims.h = 1 ∧ inp.dims.w = wFull)
@@ -1286,7 +1353,7 @@ private theorem validateWStripLoop_sound
       fun i => hAllInsH (desc.inputs[i]'i.isLt) (Array.getElem_mem_toList i.isLt)
     let stripVal : Fin desc.inputs.size → DagVal := fun i =>
       ⟨{ (desc.inputs[i]'i.isLt).dims with w := w1 - w0 },
-        sliceTensorW (desc.inputs[i]'i.isLt).dims (xsNorm i) w0 w1 ((hInHW i).2.symm ▸ hw1Le)⟩
+        sliceTensorW (desc.inputs[i]'i.isLt).dims (dagInputTensor desc.inputs xsNorm i) w0 w1 ((hInHW i).2.symm ▸ hw1Le)⟩
     let vEnvStrip0 : DagEnv := List.ofFn fun i : Fin desc.inputs.size => ((desc.inputs[i]'i.isLt).id, stripVal i)
     have hDomStrip0 : ∀ k, (lookupDagVal vEnvStrip0 k).isSome =
         (lookupShape (stripShapeEnvW (w1 - w0) (dagInputShapeEnv desc.inputs.toList)) k).isSome := fun k => by
@@ -1296,7 +1363,9 @@ private theorem validateWStripLoop_sound
         rw [h1, h3] <;> rfl
     have hSliceNorm : ∀ v d t, lookupDagVal (initMultiDagEnv desc xs) v = some ⟨d, t⟩ → (hdw : d.w = wFull) →
         lookupDagVal vEnvStrip0 v = some ⟨{ d with w := w1 - w0 }, fun ch r dx => neNorm (sliceTensorW d t w0 w1 (hdw.symm ▸ hw1Le) ch r dx)⟩ := by
-      intro v d t hl _; obtain ⟨_, hEq, h2, _⟩ := lookup_initMultiDagEnv_sync desc xs stripVal hl; cases hEq; exact h2
+      intro v d t hl _; obtain ⟨i, hEq, h2, _⟩ := lookup_initMultiDagEnv_sync desc xs stripVal hl; cases hEq
+      rw [h2]; dsimp only [stripVal]; congr 1; congr 1; funext ch r dx
+      exact dagInputTensor_neNorm_of_static_empty desc hNoSt xs i ch r _
     obtain ⟨stAfterSlice, tsSlice, hSplitSlice, hAfterSliceId, hRunSlice, hInSlice, hOutSlice, hInvAfterSlice⟩ :=
       validateWSliceTasks_sound (hwx := hwx) (totalTasks := totalTasks) hw01 hw1Le hSliceNorm hInM
         (⟨⟨hOutM.choose, hOutM.choose_spec.1⟩, fun _ _ _ _ hm => by cases hm⟩ : LiveStateMatch out0 vEnvStrip0 [] st) hSliceVal
@@ -1330,7 +1399,7 @@ private theorem validateWStripLoop_sound
       refine ⟨y', hy', fun j tj hLu ch r col hCond =>
         hCells' j tj hLu ch r col (Or.inr ⟨j.isLt, by rw [hMinNext] at hCond; exact hCond.elim id And.right⟩)⟩
     obtain ⟨stFinal, hRunRest, hOutFinal⟩ :=
-      validateWStripLoop_sound hStripWPos hStripW32 hSCountEq hAllInsH hAllOutsH hEligAll
+      validateWStripLoop_sound hNoSt hStripWPos hStripW32 hSCountEq hAllInsH hAllOutsH hEligAll
         hNodesV hEvNorm rem (s + 1) afterStitchId remTasks stAfterStitch hRemNext hInNext hOutNext hRestLoop
     refine ⟨stFinal, ?_, hOutFinal⟩
     rw [show tasks = tsSlice ++ (tsNodes ++ (tsStitch ++ remTasks)) by rw [hSplitSlice, hSplitNodes, hSplitStitch],
@@ -1345,9 +1414,40 @@ private theorem validateWStripLoop_sound
 -- 8. Top-Level W-Strip Soundness Theorems
 -- ============================================================================
 
+private theorem castInputs_of_static_empty {desc : MultiDagAneDesc}
+    (hNoSt : desc.staticInputs.isEmpty = true) (xs : desc.Inputs) :
+    ∃ (xs' : (i : Fin desc.inputs.size) → Tensor UInt16 (desc.inputs[i]'i.isLt).dims),
+      (∀ i, dagInputTensor desc.inputs xs i = xs' i) ∧
+      desc.inputSurfaces xs = Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) ∧
+      initMultiDagEnv desc xs = List.ofFn (fun i : Fin desc.inputs.size => ((desc.inputs[i]'i.isLt).id, ⟨(desc.inputs[i]'i.isLt).dims, xs' i⟩)) := by
+  have hRtEq : desc.runtimeInputs = desc.inputs := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hRtSz : desc.runtimeInputs.size = desc.inputs.size := congrArg Array.size hRtEq
+  have hElemEq : ∀ (i : Fin desc.inputs.size),
+      desc.runtimeInputs[i.val]'(hRtSz.symm ▸ i.isLt) = desc.inputs[i]'i.isLt := fun i => by
+    have hG := congrArg (fun a : Array DagAneInput => a[i.val]?) hRtEq
+    rw [Array.getElem?_eq_getElem (hRtSz.symm ▸ i.isLt), Array.getElem?_eq_getElem i.isLt] at hG
+    exact Option.some.inj hG
+  let xs' : (i : Fin desc.inputs.size) → Tensor UInt16 (desc.inputs[i]'i.isLt).dims := fun i =>
+    congrArg DagAneInput.dims (hElemEq i) ▸ xs ⟨i.val, hRtSz.symm ▸ i.isLt⟩
+  have hDagEq : ∀ i : Fin desc.inputs.size, dagInputTensor desc.inputs xs i = xs' i := fun i =>
+    dagInputTensor_of_static_empty_eq desc hNoSt xs i hRtSz (hElemEq i)
+  have hSurfEq : desc.inputSurfaces xs = Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) := by
+    unfold MultiDagAneDesc.inputSurfaces
+    apply Array.ext (by simp only [Array.size_ofFn, hRtSz])
+    intro j hj1 hj2
+    rw [Array.size_ofFn] at hj2
+    simp only [Array.getElem_ofFn, xs']
+    have hCastS : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1),
+        surfaceOf d1 t = surfaceOf d2 (hd ▸ t) := fun hd _ => by subst hd; rfl
+    exact hCastS (congrArg DagAneInput.dims (hElemEq ⟨j, hj2⟩)) (xs ⟨j, hRtSz.symm ▸ hj2⟩)
+  refine ⟨xs', hDagEq, hSurfEq, ?_⟩
+  unfold initMultiDagEnv
+  exact congrArg List.ofFn (funext fun i => by rw [hDagEq i])
+
 private theorem wStrip_init_inputs_match
     {info : HwxInfo} {desc : MultiDagAneDesc} {xs : desc.Inputs} {wFull : Nat}
     {outs0 : Array (ValidatedSurface × Machine.Surface UInt16)}
+    (hNoSt : desc.staticInputs.isEmpty = true)
     (hInSz : (info.surfaces.filter (·.direction == .input)).size = desc.inputs.size)
     (hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup)
     (hIdNd : (desc.inputs.toList.map (·.id)).Nodup)
@@ -1357,30 +1457,59 @@ private theorem wStrip_init_inputs_match
       ((info.surfaces.filter (·.direction == .input)).toList.zip desc.inputs.toList)
       { inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
         outputs := outs0, l2 := #[], scratch := #[] } := by
-  intro s ⟨vIn, dIn⟩ hm
-  obtain ⟨i, hd, hid, hValLu, hReadBuf⟩ := init_inputSurf_lookup (xs := xs) hInSz hInNdList hIdNd hm
+  obtain ⟨xs', _, hSurfEq, hInitEq⟩ := castInputs_of_static_empty hNoSt xs
+  rw [hSurfEq, hInitEq]
+  intro s inp hm
+  obtain ⟨vIn, dIn, stIn⟩ := inp
+  have hStNone : stIn = none := by
+    have hMem : ({ id := vIn, dims := dIn, staticData? := stIn } : DagAneInput) ∈ desc.inputs.toList :=
+      (List.of_mem_zip hm).2
+    obtain ⟨idx, hIdxLt, hEq⟩ := List.mem_iff_getElem.mp hMem
+    have hN := all_not_static_of_static_empty hNoSt ⟨idx, hIdxLt⟩
+    have hAt : desc.inputs[idx]'hIdxLt = ({ id := vIn, dims := dIn, staticData? := stIn } : DagAneInput) := hEq
+    exact (congrArg DagAneInput.staticData? hAt).symm.trans hN
+  subst hStNone
+  obtain ⟨i, hd, hid, hValLu, hReadBuf⟩ := init_inputSurf_lookup (xs := xs') hInSz hInNdList hIdNd hm
   have hPosI := hInPos (desc.inputs[i]'i.isLt) (Array.getElem_mem_toList i.isLt)
   have hHWI := hAllInsH (desc.inputs[i]'i.isLt) (Array.getElem_mem_toList i.isLt)
-  have hInpEq : ({ id := vIn, dims := dIn } : DagAneInput) = desc.inputs[i]'i.isLt := by
-    cases hDi : desc.inputs[i]'i.isLt; simp only [hDi] at hd hid; rw [hd, hid]
+  have hInpEq : ({ id := vIn, dims := dIn, staticData? := none } : DagAneInput) = desc.inputs[i]'i.isLt := by
+    have hN := all_not_static_of_static_empty hNoSt i
+    cases hDi : desc.inputs[i]'i.isLt; simp only [hDi] at hd hid hN; rw [hd, hid, hN]
   rw [hInpEq]
-  exact ⟨hPosI.1, hHWI.1, hHWI.2, xs i, hValLu, hReadBuf⟩
+  exact ⟨hPosI.1, hHWI.1, hHWI.2, xs' i, hValLu, hReadBuf⟩
 
 private theorem wStrip_init_norm_rel
     {desc : MultiDagAneDesc} {xs : desc.Inputs}
-    (hNonNaN : ∀ (ii : Fin desc.inputs.size)
-      (ch : Fin (desc.inputs[ii]'ii.isLt).dims.c) (r : Fin (desc.inputs[ii]'ii.isLt).dims.h)
-      (col : Fin (desc.inputs[ii]'ii.isLt).dims.w), isF16NaN (xs ii ch r col) = false) :
+    (hNoSt : desc.staticInputs.isEmpty = true)
+    (hNonNaN : ∀ (ii : Fin desc.runtimeInputs.size)
+      (ch : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.c) (r : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.h)
+      (col : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.w), isF16NaN (xs ii ch r col) = false) :
     WEnvNormRel (dagInputShapeEnv desc.inputs.toList)
       (initMultiDagEnv desc xs)
       (initMultiDagEnv desc (fun i ch r col => neNorm (xs i ch r col))) := by
+  have hRtEq : desc.runtimeInputs = desc.inputs := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hRtSz : desc.runtimeInputs.size = desc.inputs.size := congrArg Array.size hRtEq
   intro v d t1 hl
   rw [dagInputShapeEnv_toList_ofFn]
   obtain ⟨i, hEq, h2, h3⟩ := lookup_initMultiDagEnv_sync desc xs
-    (fun i => ⟨(desc.inputs[i]'i.isLt).dims, fun ch r col => neNorm (xs i ch r col)⟩) hl
+    (fun i => ⟨(desc.inputs[i]'i.isLt).dims, dagInputTensor desc.inputs (fun j c' r' col' => neNorm (xs j c' r' col')) i⟩) hl
   cases hEq
-  exact ⟨_, h2, (fun hContra => by rw [h3] at hContra; cases hContra),
-    fun ch r col => Or.inr ⟨hNonNaN i ch r col, rfl⟩⟩
+  refine ⟨_, h2, (fun hContra => by rw [h3] at hContra; cases hContra), fun ch r col => Or.inr ⟨?_, ?_⟩⟩
+  · have hElemEq : desc.runtimeInputs[i.val]'(hRtSz.symm ▸ i.isLt) = desc.inputs[i]'i.isLt := by
+      have hG := congrArg (fun a : Array DagAneInput => a[i.val]?) hRtEq
+      rw [Array.getElem?_eq_getElem (hRtSz.symm ▸ i.isLt), Array.getElem?_eq_getElem i.isLt] at hG
+      exact Option.some.inj hG
+    rw [dagInputTensor_of_static_empty_eq desc hNoSt xs i hRtSz hElemEq]
+    have hCast : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1)
+        (c' : Fin d2.c) (r' : Fin d2.h) (col' : Fin d2.w),
+        (hd ▸ t) c' r' col' = t ⟨c'.val, hd.symm ▸ c'.isLt⟩ ⟨r'.val, hd.symm ▸ r'.isLt⟩ ⟨col'.val, hd.symm ▸ col'.isLt⟩ := by
+      intro _ _ hd _ _ _ _; subst hd; rfl
+    rw [hCast (congrArg DagAneInput.dims hElemEq)]
+    exact hNonNaN ⟨i.val, hRtSz.symm ▸ i.isLt⟩
+      ⟨ch.val, (congrArg DagAneInput.dims hElemEq).symm ▸ ch.isLt⟩
+      ⟨r.val, (congrArg DagAneInput.dims hElemEq).symm ▸ r.isLt⟩
+      ⟨col.val, (congrArg DagAneInput.dims hElemEq).symm ▸ col.isLt⟩
+  · exact dagInputTensor_neNorm_of_static_empty desc hNoSt xs i ch r col
 
 private theorem ex_bind_ite_ws {ε α β : Type} {c : Prop} [Decidable c]
     {x y : Except ε α} {f : α → Except ε β} {b : β}
@@ -1397,17 +1526,23 @@ theorem validateWStripDagHwx_sound
     (hDesc : extractMultiDagAne? aneIn = some desc)
     (hVal : validateWStripDagHwx aneIn aneOut hwx info strict = .ok ())
     (xs : desc.Inputs)
-    (hNonNaN : ∀ (ii : Fin desc.inputs.size)
-      (ch : Fin desc.inputs[ii].dims.c) (r : Fin desc.inputs[ii].dims.h) (col : Fin desc.inputs[ii].dims.w),
+    (hNonNaN : ∀ (ii : Fin desc.runtimeInputs.size)
+      (ch : Fin desc.runtimeInputs[ii].dims.c) (r : Fin desc.runtimeInputs[ii].dims.h) (col : Fin desc.runtimeInputs[ii].dims.w),
       isF16NaN (xs ii ch r col) = false) :
-    ∃ y, Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
+    ∃ y, Machine.runProgram hwx info (desc.hwxInputSurfaces xs) = .ok #[y] ∧
       ∀ (oi : Fin desc.outputs.size)
         (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h)
         (col : Fin desc.outputs[oi].dims.w),
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) y ch r col =
           some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
   unfold validateWStripDagHwx at hVal; rw [hDesc] at hVal
-  refine ebind5 hVal fun _ _ _ _ out0Spec _ _ hStripWOk _ _ hVal1 => ?_; clear hVal
+  refine ebind hVal fun _ hNoStB hVal0a => ?_; clear hVal
+  refine ebind hVal0a fun _ hInLe3B hVal0 => ?_; clear hVal0a
+  have hNoSt : desc.staticInputs.isEmpty = true := guardOk_ok_dag hNoStB
+  have hInLe3 : desc.inputs.size ≤ 3 := of_decide_eq_true (guardOk_ok_dag hInLe3B)
+  rw [hwxInputSurfaces_eq_inputSurfaces_of_static_empty desc hNoSt
+    (Nat.le_trans (Array.size_filter_le ..) hInLe3) xs]
+  refine ebind5 hVal0 fun _ _ _ _ out0Spec _ _ hStripWOk _ _ hVal1 => ?_; clear hVal0
   have hStripWOk := guardOk_ok_dag hStripWOk
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hStripWOk
   refine ebind5 hVal1 fun _ _ _ _ _ _ hSCountB hInsLoop hOutsLoop hNodesLoop hVal2 => ?_; clear hVal1
@@ -1433,21 +1568,21 @@ theorem validateWStripDagHwx_sound
   }
   rcases extractMultiDagAne_valid hDesc with ⟨_, _, _, _, hIdNd, hInPos, envFinal, hNodesV, hOutsSpec⟩
   obtain ⟨vEnvRawOut, hEvRaw, hShapesRaw⟩ := evalDagNodes_valid (initMultiDagEnv_shapesMatch desc xs) hNodesV
-  obtain ⟨vEnvNormOut, hEvNorm, hRelFinal⟩ := evalDagNodes_wStrip_neNorm hEligAll (wStrip_init_norm_rel hNonNaN) hEvRaw
+  obtain ⟨vEnvNormOut, hEvNorm, hRelFinal⟩ := evalDagNodes_wStrip_neNorm hEligAll (wStrip_init_norm_rel hNoSt hNonNaN) hEvRaw
   obtain ⟨stFinal, hRunAll, ⟨y, hyEq, hAllCols⟩⟩ :=
-    validateWStripLoop_sound hStripWOk.1 hStripWOk.2 hSCountEq hAllInsH hAllOutsH hEligAll
+    validateWStripLoop_sound hNoSt hStripWOk.1 hStripWOk.2 hSCountEq hAllInsH hAllOutsH hEligAll
       hNodesV hEvNorm aneOut.stripCount 0 0 tasks.toList st0 (Nat.sub_zero _).symm
-      (wStrip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hAllInsH)
+      (wStrip_init_inputs_match hNoSt hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hAllInsH)
       ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutsEq, Array.map_singleton],
         fun _ _ _ _ _ _ hCond => by
           rcases hCond with h | ⟨h, _⟩
           · rw [Nat.zero_mul, Nat.min_zero] at h; exact absurd h (Nat.not_lt_zero _)
           · exact absurd h (Nat.not_lt_zero _)⟩ hLoop
   rw [Nat.min_eq_left (hSCountEq ▸ StripHelpers.ceilDiv_mul_ge hStripWOk.1)] at hAllCols
+  obtain ⟨xs', _, hSurfEq, _⟩ := castInputs_of_static_empty hNoSt xs
   refine ⟨y, runProgram_of_tasks hSlice hDecode (of_decide_eq_true (guardOk_ok_dag hTGe)) hInNdB hOutNdB
-      (by simp only [MultiDagAneDesc.inputSurfaces, Array.size_ofFn, hInSz])
-      (all_inputSurf_size_eq (xs := xs) hInSz
-        (fun s inp hm => beq_iff_eq.mp (guardOk_ok_dag (forIn_list_except_unit hSpanLoop (s, inp) hm)))) hRunAll hyEq, fun oi ch r col => ?_⟩
+      (by rw [hSurfEq, Array.size_ofFn, hInSz])
+      (by rw [hSurfEq]; exact all_inputSurf_size_eq (xs := xs') hInSz (fun s inp hm => beq_iff_eq.mp (guardOk_ok_dag (forIn_list_except_unit hSpanLoop (s, inp) hm)))) hRunAll hyEq, fun oi ch r col => ?_⟩
   rcases hOutsSpec (desc.outputs[oi]'oi.isLt) (Array.getElem_mem_toList oi.isLt) with ⟨hOutNone0, hOutShape⟩
   obtain ⟨tRaw, htRawLu⟩ := hShapesRaw (desc.outputs[oi]'oi.isLt).id (desc.outputs[oi]'oi.isLt).dims hOutShape
   obtain ⟨tNorm, htNormLu, htEqOfNone, _⟩ := hRelFinal (desc.outputs[oi]'oi.isLt).id (desc.outputs[oi]'oi.isLt).dims tRaw htRawLu

@@ -24,19 +24,6 @@ End-to-end anti-vacuity, boundary, negative, and 0-ULP numerical parity tests fo
 
 namespace E2ETests
 
-private def pbVITyped (name : String) (dims : Array Int) (elemType : Int) : ProtoBuilder := Id.run do
-  let mut sh := ProtoBuilder.empty
-  for d in dims do
-    sh := sh.writeMessage 1 (ProtoBuilder.empty.writeInt64 1 d)
-  let tt := (ProtoBuilder.empty.writeInt64 1 elemType).writeMessage 2 sh
-  let tp := ProtoBuilder.empty.writeMessage 1 tt
-  (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
-
-private def pbTensorFp16Raw (name : String) (dims : Array Int) (words : Array UInt16) : ProtoBuilder :=
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat16
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 (u16ArrayToBytes words)
-
 private def mkReluTestOnnx (dims : Array Int) (opType : String := "Relu")
     (attrs : Array ProtoBuilder := #[])
     (elemType : Int := onnxFloat16)
@@ -1259,14 +1246,15 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "expects 0 attributes")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul on constant initializer fails closed" (do
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul on two constant initializers fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "mul_init"
       #[pbVITyped "a" #[1, 4, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16]
-      #[pbTensorFp16Raw "k" #[1, 4, 1, 1] #[0x3c00, 0x3c00, 0x3c00, 0x3c00]]
-      #[pbNode "Mul" "mul0" #["a", "k"] #["y"] #[]])
+      #[pbTensorFp16Raw "k1" #[1, 4, 1, 1] #[0x3c00, 0x3c00, 0x3c00, 0x3c00],
+        pbTensorFp16Raw "k2" #[1, 4, 1, 1] #[0x4000, 0x4000, 0x4000, 0x4000]]
+      #[pbNode "Mul" "mul0" #["k1", "k2"] #["y"] #[]])
     compileOnnxBytes raw { target := .h17 }
-  ) "constant initializer")
+  ) "two constant initializers")
 
   tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul invalid broadcast fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "mul_bad_bcast"
@@ -1334,37 +1322,37 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "missing required 'axis'")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=0 fails closed" (do
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=0 non-unit batch fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "cat_ax0"
       #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[2, 2, 2, 2] onnxFloat16] #[]
       #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 0]])
     compileOnnxBytes raw { target := .h17 }
-  ) "unsupported axis")
+  ) "unsupported output shape")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=2 fails closed" (do
-    let raw := pbWrapModel 17 (pbGraph "cat_ax2"
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=4 out of range fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_ax4"
       #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 2, 4, 2] onnxFloat16] #[]
-      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]])
+      #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 4]])
     compileOnnxBytes raw { target := .h17 }
-  ) "unsupported axis")
+  ) "out of range")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=-1 fails closed" (do
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat axis=-1 unaligned W fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "cat_axm1"
       #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16, pbVITyped "b" #[1, 2, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 2, 2, 4] onnxFloat16] #[]
       #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" (-1)]])
     compileOnnxBytes raw { target := .h17 }
-  ) "unsupported axis")
+  ) "not a multiple of 32")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat 1 input fails closed" (do
-    let raw := pbWrapModel 17 (pbGraph "cat_1in"
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat 0 inputs fails closed" (do
+    let raw := pbWrapModel 17 (pbGraph "cat_0in"
       #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 2, 2, 2] onnxFloat16] #[]
-      #[pbNode "Concat" "cat0" #["a"] #["y"] #[pbAttrInt "axis" 1]])
+      #[pbNode "Concat" "cat0" #[] #["y"] #[pbAttrInt "axis" 1]])
     compileOnnxBytes raw { target := .h17 }
-  ) ">= 2 inputs")
+  ) ">= 1 input")
 
   tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat H/W mismatch fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "cat_hw_mismatch"
@@ -1372,7 +1360,7 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
       #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[]
       #[pbNode "Concat" "cat0" #["a", "b"] #["y"] #[pbAttrInt "axis" 1]])
     compileOnnxBytes raw { target := .h17 }
-  ) "spatial shape mismatch")
+  ) "incompatible input shapes")
 
   tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Concat unknown attribute fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "cat_bad_attr"
@@ -1437,14 +1425,14 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
       (expectNonNaN := some true)
   ))
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Concat on constant initializer fails closed" (do
-    let cInit := pbTensorFp16Raw "c" #[1, 2, 2, 2] (Array.replicate 8 0x3c00)
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Concat on NaN constant initializer fails closed" (do
+    let cInit := pbTensorFp16Raw "c" #[1, 2, 2, 2] (Array.replicate 8 0x7e00)
     let raw := pbWrapModel 17 (pbGraph "concat_const_in"
       #[pbVITyped "a" #[1, 2, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[cInit]
       #[pbNode "Concat" "cat0" #["a", "c"] #["y"] #[pbAttrInt "axis" 1]])
     compileOnnxBytes raw { target := .h17 }
-  ) "on constant initializer")
+  ) "contains NaN")
 
   -- ── M6 C2b: Sigmoid (4D, 2D, fused Conv+Sigmoid, negatives) ────────────────
   tasks := tasks.push (fun () => checkOk "v3 e2e m6c2b: Sigmoid (4D, 2D [1,8], fused Conv+Sigmoid) 0-ULP on h16 & h17" (do

@@ -97,6 +97,30 @@ private def simulatePartitionedChain (part : PartitionedProgram) (graphInBytes :
         let some bs := outs[srcOut]?
           | throw s!"sim chain: stage '{st.name}' missing stage_{srcStage} output {srcOut}"
         stInBytes := stInBytes.push bs
+      | .staticConst off sz =>
+        if off + sz > part.constantsBlob.size then
+          throw s!"sim chain: stage '{st.name}' staticConst [{off}, {off + sz}) out of bounds ({part.constantsBlob.size})"
+        stInBytes := stInBytes.push (part.constantsBlob.extract off (off + sz))
+      | .packed physBytes slots =>
+        let mut buf := ByteArray.mk (Array.replicate physBytes 0)
+        for sl in slots do
+          let srcBytes ← match sl.src with
+            | .graphInput gIdx =>
+              let some bs := graphInBytes[gIdx]?
+                | throw s!"sim chain: stage '{st.name}' packed slot missing graph input {gIdx}"
+              pure bs
+            | .stageOutput srcStage srcOut =>
+              let some outs := stageOuts[srcStage]?
+                | throw s!"sim chain: stage '{st.name}' packed slot missing source stage {srcStage}"
+              let some bs := outs[srcOut]?
+                | throw s!"sim chain: stage '{st.name}' packed slot missing stage_{srcStage} output {srcOut}"
+              pure bs
+          if srcBytes.size != sl.byteSize then
+            throw s!"sim chain: stage '{st.name}' packed slot size {srcBytes.size} != {sl.byteSize}"
+          if sl.offsetBytes + sl.byteSize > physBytes then
+            throw s!"sim chain: stage '{st.name}' packed slot OOB ({sl.offsetBytes}+{sl.byteSize} > {physBytes})"
+          buf := ByteArray.copySlice srcBytes 0 buf sl.offsetBytes sl.byteSize false
+        stInBytes := stInBytes.push buf
 
     let hwOuts ← Machine.runBytes st.compiled.hwx stInBytes
     if hwOuts.size != 1 then
@@ -237,6 +261,54 @@ private def validateChainJsonSchema (label : String) (part : PartitionedProgram)
         let consInSpan := inS.batchStride.toNat * inS.n.toNat
         if prodSlot.byteSize != consInSpan then
           throw s!"{label}: stage[{si}].inputs[{ri}] consumer span {consInSpan}B != stage_{srcS} output[{srcO}] {prodSlot.byteSize}B"
+      | .staticConst off sz =>
+        if fromStr != "const" then
+          throw s!"{label}: stage[{si}].inputs[{ri}] expected from=const, got {fromStr}"
+        let jOff ← match jr.getObjValAs? Nat "offset" with
+          | .ok n => pure n | .error e => throw s!"{label}: stage[{si}].inputs[{ri}] offset ({e})"
+        let jSz ← match jr.getObjValAs? Nat "bytes" with
+          | .ok n => pure n | .error e => throw s!"{label}: stage[{si}].inputs[{ri}] bytes ({e})"
+        if jOff != off || jSz != sz then
+          throw s!"{label}: stage[{si}].inputs[{ri}] const ref mismatch ({jOff}/{jSz} vs {off}/{sz})"
+      | .packed physBytes slots =>
+        if fromStr != "packed" then
+          throw s!"{label}: stage[{si}].inputs[{ri}] expected from=packed, got {fromStr}"
+        let inS := st.compiled.machine.inputSurfaces[ri]!
+        let hwInSpan := inS.batchStride.toNat * inS.n.toNat
+        if hwInSpan != physBytes then
+          throw s!"{label}: stage[{si}].inputs[{ri}] packed HWX span {hwInSpan}B != {physBytes}B"
+        let jSlots ← match jr.getObjValAs? (Array Json) "slots" with
+          | .ok arr => pure arr | .error e => throw s!"{label}: stage[{si}].inputs[{ri}] slots ({e})"
+        if jSlots.size != slots.size then
+          throw s!"{label}: stage[{si}].inputs[{ri}] packed slots count {jSlots.size} != {slots.size}"
+        for sj in [:jSlots.size] do
+          let jsSl := jSlots[sj]!
+          let sl := slots[sj]!
+          let slFrom ← match jsSl.getObjValAs? String "from" with
+            | .ok s => pure s | .error e => throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] from ({e})"
+          let slOff ← match jsSl.getObjValAs? Nat "dst_offset" with
+            | .ok n => pure n | .error e => throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] dst_offset ({e})"
+          let slBytes ← match jsSl.getObjValAs? Nat "bytes" with
+            | .ok n => pure n | .error e => throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] bytes ({e})"
+          if slOff != sl.offsetBytes || slBytes != sl.byteSize then
+            throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] off/bytes mismatch"
+          match sl.src with
+          | .graphInput gIdx =>
+            if slFrom != "input" then
+              throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] expected from=input"
+            let idx ← match jsSl.getObjValAs? Nat "index" with
+              | .ok n => pure n | .error e => throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] index ({e})"
+            if idx != gIdx || slBytes != part.inputs[gIdx]!.bytes then
+              throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] graphInput mismatch"
+          | .stageOutput srcS srcO =>
+            if slFrom != "stage" then
+              throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] expected from=stage"
+            let srcName ← match jsSl.getObjValAs? String "stage" with
+              | .ok s => pure s | .error e => throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] stage ({e})"
+            let outIdx := match jsSl.getObjValAs? Nat "output" with
+              | .ok n => n | .error _ => 0
+            if srcName != s!"stage_{srcS}" || outIdx != srcO then
+              throw s!"{label}: stage[{si}].inputs[{ri}].slots[{sj}] stageOutput mismatch"
 
   let jOutputs ← match j.getObjValAs? (Array Json) "outputs" with
     | .ok arr => pure arr | .error e => throw s!"{label}: missing outputs ({e})"
@@ -366,6 +438,11 @@ public def runPartitionTests (parallel : Bool := true) : IO (Array TestResult) :
           st.inputRefs.any fun
             | .stageOutput srcS _ => srcS + 1 < st.stageIdx
             | .graphInput _ => false
+            | .staticConst _ _ => false
+            | .packed _ slots => slots.any fun sl =>
+              match sl.src with
+              | .stageOutput srcS _ => srcS + 1 < st.stageIdx
+              | .graphInput _ => false
         if !hasLongSkip then
           throw "unet-3: expected long-range skip routing directly from an earlier non-adjacent stage"
       let partOuts ← simulatePartitionedChain part #[inBytes]

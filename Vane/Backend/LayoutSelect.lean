@@ -203,11 +203,6 @@ private def planTransposeScratch (x : Shape4D) (perm : Array Nat) : Except Strin
     }
     pure ({ opName := "transpose", inShapes := #[x], outShape := y, copies := #[cp] }, reqScratch)
 
-private def f16WordsToBytes (words : Array UInt16) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity (2 * words.size)
-  for w in words do out := pushU16LE out w
-  return out
-
 -- ============================================================================
 -- Layout Selection State Monad & Emission Helpers
 -- ============================================================================
@@ -218,6 +213,9 @@ private structure LayoutState where
   graphOutputs : Array ValueId
   usedNames : Array String := #[]
   aneInputs : Array (ValueId × String × TensorType) := #[]
+  staticInputDecls : Array (ValueId × String × TensorType) := #[]
+  staticConsts : Array (ValueId × Array UInt16) := #[]
+  staticCache : Array (ValueId × Shape4D × ValueId) := #[]
   valMap : Array (ValueId × ValueId) := #[]
   logTyMap : Array (ValueId × TensorType) := #[]
   sh4Map : Array (ValueId × Shape4D) := #[]
@@ -229,8 +227,6 @@ private structure LayoutState where
   weightCount : Nat := 0
   weightBytes : Nat := 0
   nextWgId : Nat := 1
-  anchor1x1Vid? : Option ValueId := none
-  matConstCache : Array (ValueId × Shape4D × ValueId) := #[]
 
 private abbrev LayoutM := StateT LayoutState (Except String)
 
@@ -305,95 +301,25 @@ private def lookupConst (v : ValueId) : LayoutM (Option (TensorType × ConstPayl
 private def lookupDeq (v : ValueId) : LayoutM (Option (ValueId × QuantFormat × ValueId)) :=
   return (← get).deqMap.find? (·.1 == v)
 
-/-- Obtain or create a `[1, 1, 1, 1]` intermediate anchor tensor sliced from input 0 (for constant materialization). -/
-private def ensureAnchor1x1 : LayoutM ValueId := do
-  let st ← get
-  match st.anchor1x1Vid? with
-  | some av => pure av
-  | none =>
-    let in0Vid := st.aneInputs[0]!.1
-    let in0Sh := (st.sh4Map.find? (·.1 == in0Vid)).map Prod.snd |>.getD { n := 1, c := 1, h := 1, w := 1 }
-    let vp ← planSlice in0Sh #[0, 0, 0, 0] #[1, 1, 1, 1] #[1, 1, 1, 1]
-    let aNm ← freshName "const_anchor"
-    let av ← emitPlanView aNm in0Sh vp "const_anchor" in0Vid (aliasable := false)
-    modify fun s => { s with anchor1x1Vid? := some av }
-    pure av
-
-/-- Emit a `neConv 1x1` with zero weights and fp16 bias producing `[1, cout, 1, 1]` from `ancVid`. -/
-private def emitConstGen1x1 (ancVid : ValueId) (baseLabel : String) (cout : Nat)
-    (biasWords : Array UInt16) : LayoutM (ValueId × Shape4D) := do
-  let wZero := zeroBytes (2 * cout)
-  let bBytes := f16WordsToBytes biasWords
-  recordWeights 2 (wZero.size + bBytes.size)
-  let wg ← allocWgId
-  let nm ← freshName s!"{baseLabel}_c"
-  let outSh : Shape4D := { n := 1, c := cout, h := 1, w := 1 }
-  let vid ← pushAneNode nm
-    (.neConv 1 1 1 1 .same .dense 1 cout (.fp16 wZero) (some bBytes) .none none wg "const_gen")
-    #[ancVid] outSh
-  pure (vid, outSh)
-
-/-- Materialize an fp16 constant chunk `[1, cc, hc, wc]` (`wc <= 128`) as a verified runtime `AneOp` value. -/
-private def materializeConstChunk (ancVid : ValueId) (baseLabel : String) (cc hc wc : Nat)
-    (words : Array UInt16) : LayoutM ValueId := do
-  let ch := cc * hc
-  let total := ch * wc
-  if words.size != total then
-    throw s!"{baseLabel}: constant element count {words.size} != {cc}*{hc}*{wc}"
-  if hc == 1 && wc == 1 then
-    return (← emitConstGen1x1 ancVid baseLabel cc words).1
-  else if wc == 1 then
-    let (v0, flatSh) ← emitConstGen1x1 ancVid baseLabel ch words
-    let nm1 ← freshName s!"{baseLabel}_rs"
-    let vp ← planReshape flatSh { n := 1, c := cc, h := hc, w := 1 }
-    emitPlanView nm1 flatSh vp "reshape" v0
-  else
-    -- `wc ∈ 2..128`: pack `[cc, hc, wc]` into `[wc, cc*hc]` so `transpose [0,3,2,1]` produces `[1, 1, cc*hc, wc]`!
-    let packed := Vane.Spec.packMatConstWords ch wc words
-    let (v0, flatSh) ← emitConstGen1x1 ancVid baseLabel total packed
-    let preTrSh : Shape4D := { n := 1, c := wc, h := ch, w := 1 }
-    let mut curV := v0
-    if ch > 1 then
-      let nm1 ← freshName s!"{baseLabel}_rs1"
-      curV ← emitPlanView nm1 flatSh (← planReshape flatSh preTrSh) "reshape" curV
-    let nm2 ← freshName s!"{baseLabel}_tr"
-    let postTrSh : Shape4D := { n := 1, c := 1, h := ch, w := wc }
-    curV ← emitPlanView nm2 preTrSh (← planTranspose preTrSh #[0, 3, 2, 1]) "transpose" curV
-    if cc > 1 then
-      let nm3 ← freshName s!"{baseLabel}_rs2"
-      curV ← emitPlanView nm3 postTrSh (← planReshape postTrSh { n := 1, c := cc, h := hc, w := wc }) "reshape" curV
-    pure curV
-
-/-- Materialize any fp16 constant tensor of 4D shape `[1, Cc, Hc, Wc]` (cached per `(coreVid, sh)`). -/
-private def materializeConst4D (cVid : ValueId) (cSh : Shape4D) (words : Array UInt16)
+/-- Bind an arbitrary 4D FP16 static constant tensor `[1, Cc, Hc, Wc]` into the bundled static
+    constant input surface (`constants.bin`), deduplicated by `(coreVid, cSh)`.
+    Emits ZERO compute/copy tasks and imposes ZERO quantization or `q15BiasRoundtripOk` loss. -/
+private def bindStaticConst4D (cVid : ValueId) (cSh : Shape4D) (words : Array UInt16)
     (baseLabel : String) : LayoutM ValueId := do
-  match (← get).matConstCache.find? fun e => e.1 == cVid && e.2.1 == cSh with
+  let expected := cSh.c * (cSh.h * cSh.w)
+  if words.size != expected then
+    throw s!"{baseLabel}: constant element count {words.size} != {cSh.c}*{cSh.h}*{cSh.w}"
+  match (← get).staticCache.find? fun e => e.1 == cVid && e.2.1 == cSh with
   | some (_, _, existingAVid) => pure existingAVid
   | none =>
-    let ancVid ← ensureAnchor1x1
-    let av ←
-      if cSh.w <= 128 then
-        materializeConstChunk ancVid baseLabel cSh.c cSh.h cSh.w words
-      else
-        -- Split W into 128-element chunks (multiples of 32 for 64B-aligned W-concat)
-        let numChunks := ceilDiv cSh.w 128
-        let mut chunkVids : Array ValueId := Array.mkEmpty numChunks
-        let mut chunkShapes : Array Shape4D := Array.mkEmpty numChunks
-        for ci in [:numChunks] do
-          let w0 := ci * 128
-          let cw := min 128 (cSh.w - w0)
-          let mut subWords : Array UInt16 := Array.mkEmpty (cSh.c * cSh.h * cw)
-          for chIdx in [:cSh.c * cSh.h] do
-            let rowBase := chIdx * cSh.w + w0
-            for wi in [:cw] do subWords := subWords.push words[rowBase + wi]!
-          let cv ← materializeConstChunk ancVid s!"{baseLabel}_p{ci}" cSh.c cSh.h cw subWords
-          chunkVids := chunkVids.push cv
-          chunkShapes := chunkShapes.push { cSh with w := cw }
-        let catNm ← freshName s!"{baseLabel}_cat"
-        let vpCat ← planConcat chunkShapes 3
-        let desc := dmaViewSpecFromConcat chunkShapes 3 vpCat.outShape (aliasable := false)
-        pushAneNode catNm (.dmaView desc "const_cat") chunkVids cSh
-    modify fun s => { s with matConstCache := s.matConstCache.push (cVid, cSh, av) }
+    let av ← allocVid
+    let nm ← freshName baseLabel
+    modify fun s => { s with
+      staticInputDecls := s.staticInputDecls.push (av, nm, shape4DToTensorType cSh)
+      staticConsts := s.staticConsts.push (av, words)
+      sh4Map := s.sh4Map.push (av, cSh)
+      staticCache := s.staticCache.push (cVid, cSh, av)
+    }
     pure av
 
 -- ============================================================================
@@ -686,9 +612,11 @@ private def lowerElemBinaryConst (bop : ElemBinaryOp) (baseName ctx : String)
       if cTy.shape.size < outLog.size then Array.replicate (outLog.size - cTy.shape.size) 1 ++ cTy.shape
       else cTy.shape
     let cSh4 ← logicalToShape4D cAligned ctx
-    -- General cached constant tensor materialization (RoPE cos/sin, causal mask, W-axis RMSNorm scale, ...)
+    -- General bundled static constant input binding (pos_embed, LayerNorm γ/β, RoPE cos/sin, causal mask, ...)
     let _ ← if constOnLeft then resolveBroadcast cAligned xTy.shape ctx else resolveBroadcast xTy.shape cAligned ctx
-    let cAVid ← materializeConst4D cVid cSh4 cWords s!"{baseName}_const"
+    if !constOnLeft && bop == .div && !cWords.all (fun w => Vane.Spec.Machine.neNorm w == w) then
+      throw s!"{ctx}: constant divisor for div must be neNorm-invariant (no -0.0 or NaN)"
+    let cAVid ← bindStaticConst4D cVid cSh4 cWords s!"{baseName}_const"
     let (lhsAVid, rhsAVid, rhsSh4) := if constOnLeft then (cAVid, xAVid, xSh4) else (xAVid, cAVid, cSh4)
     let v ← emitBinaryPeOrDiv bop baseName lhsAVid rhsAVid rhsSh4 outSh4
     registerVal outVid v { shape := outLog, dtype := outTy.dtype }
@@ -875,15 +803,18 @@ private def lowerSlice (nd : IRNode CoreOp) (baseName ctx : String)
     let (beg4, en4, st4) ←
       if rank == 4 then pure (beg, en, st)
       else if rank == 3 then
-        let m0 := xTy.shape[1]!; let k0 := xTy.shape[2]!
-        if beg[0]! == 0 && en[0]! == xTy.shape[0]! && st[0]! == 1 &&
+        let h0 := xTy.shape[0]!; let m0 := xTy.shape[1]!; let k0 := xTy.shape[2]!
+        if beg[0]! == 0 && en[0]! == h0 && st[0]! == 1 &&
            beg[1]! == 0 && en[1]! == m0 && st[1]! == 1 then
           pure (#[0, 0, 0, beg[2]!], #[1, inSh4.c, 1, en[2]!], #[1, 1, 1, st[2]!])
         else if beg[1]! == 0 && en[1]! == m0 && st[1]! == 1 &&
                 beg[2]! == 0 && en[2]! == k0 && st[2]! == 1 && st[0]! == 1 then
           pure (#[0, beg[0]! * m0, 0, 0], #[1, en[0]! * m0, 1, k0], #[1, 1, 1, 1])
+        else if h0 == 1 && beg[0]! == 0 && en[0]! == 1 && st[0]! == 1 &&
+                st[1]! == 1 && beg[2]! == 0 && en[2]! == k0 && st[2]! == 1 then
+          pure (#[0, beg[1]!, 0, 0], #[1, en[1]!, 1, k0], #[1, 1, 1, 1])
         else
-          throw s!"{ctx}: 3D Slice only supports slicing along axis 0 or last axis 2/-1 on 3D [H,M,K]"
+          throw s!"{ctx}: 3D Slice only supports slicing along axis 0, axis 1 (when H=1), or last axis 2/-1 on 3D [H,M,K]"
       else if rank == 2 then
         pure (#[beg[0]!, beg[1]!, 0, 0], #[en[0]!, en[1]!, 1, 1], #[st[0]!, st[1]!, 1, 1])
       else
@@ -906,8 +837,18 @@ private def lowerConcat (nd : IRNode CoreOp) (baseName ctx : String) (axis : Nat
   let mut inTys : Array TensorType := Array.mkEmpty nd.inputs.size
   let mut inSh4s : Array Shape4D := Array.mkEmpty nd.inputs.size
   for inpVid in nd.inputs do
-    let (av, ty, sh4) ← lookupValWithShape inpVid ctx
-    inAVids := inAVids.push av; inTys := inTys.push ty; inSh4s := inSh4s.push sh4
+    match ← lookupConst inpVid with
+    | some (cTy, cPay) =>
+      let cBytes ← cPay.toFp16Bytes s!"{baseName}_const"
+      let cWords := Vane.Spec.f16BytesToWords cBytes
+      let sh4 ← logicalToShape4D cTy.shape ctx
+      if !cWords.all (fun w => Vane.Spec.Machine.neNorm w == w) then
+        throw s!"{ctx}: constant operand %{inpVid} in Concat must be neNorm-invariant (no -0.0 or NaN)"
+      let av ← bindStaticConst4D inpVid sh4 cWords s!"{baseName}_const"
+      inAVids := inAVids.push av; inTys := inTys.push cTy; inSh4s := inSh4s.push sh4
+    | none =>
+      let (av, ty, sh4) ← lookupValWithShape inpVid ctx
+      inAVids := inAVids.push av; inTys := inTys.push ty; inSh4s := inSh4s.push sh4
   let rank := inTys[0]!.shape.size
   for i in [1:inTys.size] do
     if inTys[i]!.shape.size != rank then
@@ -920,8 +861,16 @@ private def lowerConcat (nd : IRNode CoreOp) (baseName ctx : String) (axis : Nat
           if inTys[i]!.shape[0]! != h0 || inTys[i]!.shape[1]! != m0 then
             throw s!"{ctx}: 3D Concat input[{i}] shape {inTys[i]!.shape.toList} has mismatched (H,M) != ({h0},{m0})"
         pure 3
+      else if axis == 1 then
+        let h0 := inTys[0]!.shape[0]!; let k0 := inTys[0]!.shape[2]!
+        if h0 != 1 then
+          throw s!"{ctx}: 3D Concat axis 1 not supported when H={h0} != 1 (only H=1 [1,M,K] supports axis 1)"
+        for i in [1:inTys.size] do
+          if inTys[i]!.shape[0]! != 1 || inTys[i]!.shape[2]! != k0 then
+            throw s!"{ctx}: 3D Concat axis 1 input[{i}] shape {inTys[i]!.shape.toList} has mismatched (H,K) != (1,{k0})"
+        pure 1
       else
-        throw s!"{ctx}: 3D Concat axis {axis} not supported (only last axis 2/-1 is supported on 3D [H,M,K])"
+        throw s!"{ctx}: 3D Concat axis {axis} not supported (only axis 1 when H=1 or last axis 2/-1 is supported on 3D [H,M,K])"
     else if rank == 2 then
       if axis != 1 then throw s!"{ctx}: 2D Concat axis {axis} not supported (expected axis 1 or -1)"
       pure 1
@@ -964,15 +913,15 @@ private def pruneDeadAneNodes (rawGraph : SSAGraph AneOp) (nodeMeta : Array AneN
     - Absorbs `CoreOp.const` and `CoreOp.dequantize(const (.quant spec))` into `AneOp.neConv`.
     - Canonicalizes `Linear` → `neConv 1x1`, batched 3D/4D/head-stacked `MatMul` → `neMatmul`.
     - Inserts `dmaView` ONLY when a layout/transpose cannot be satisfied zero-copy.
-    - Preserves ALL graph inputs (`1..3`) and MULTIPLE graph outputs (`1..3`, `in + out <= 4`).
+    - Preserves ALL graph inputs (up to `maxStageInputs = 16`; `MemoryPlan` packs `> avail`
+      runtime inputs into 1 physical surface alongside optional bundled static constants) and
+      MULTIPLE graph outputs (packed into 1 ABI v3 output surface).
     Wrapped by `lowerCoreToAne`, which runs `finalizeLowerCoreToAne` (Option A validator). -/
 def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   validateGraph g
   if g.inputs.isEmpty then throw "LayoutSelect: graph has no runtime inputs"
   if g.outputs.isEmpty then throw "LayoutSelect: graph has no outputs"
-  if g.inputs.size > 3 then
-    throw s!"LayoutSelect: graph has {g.inputs.size} runtime inputs (Vane supports 1..3 inputs)"
 
   let initState : LayoutState := {
     target := g.target, allowViewOps := opts.allowViewOps, graphOutputs := g.outputs
@@ -1057,11 +1006,23 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     -- Prune any dead AneOp nodes (e.g. from unused splits/branches) via generic DCE on `SSAGraph AneOp`
     let st ← get
     let rawGraph : SSAGraph AneOp := {
-      target := g.target, inputs := st.aneInputs, nodes := st.aneNodes, outputs := aneOutputs
+      target := g.target, inputs := st.aneInputs ++ st.staticInputDecls,
+      nodes := st.aneNodes, outputs := aneOutputs
     }
     let (prunedNodes, prunedMeta) := pruneDeadAneNodes rawGraph st.nodeMeta st.nextId
+    let mut usedIds : Array ValueId := aneOutputs
+    for nd in prunedNodes do
+      for iv in nd.inputs do
+        if !usedIds.contains iv then usedIds := usedIds.push iv
+    let liveStaticDecls := st.staticInputDecls.filter fun (v, _, _) => usedIds.contains v
+    let liveStaticConsts := st.staticConsts.filter fun (v, _) => usedIds.contains v
     pure ({
-      graph := { rawGraph with nodes := prunedNodes }
+      graph := {
+        target := g.target
+        inputs := st.aneInputs ++ liveStaticDecls
+        nodes := prunedNodes
+        outputs := aneOutputs
+      }
       outputNames := outNames
       defaultPlacement := opts.placement
       nodeMeta := prunedMeta
@@ -1069,6 +1030,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
       weightCount := st.weightCount
       weightBytes := st.weightBytes
       outputLogicalShapes := outLogShapes
+      staticConsts := liveStaticConsts
     } : AneProgram) : LayoutM AneProgram).run initState
   pure prog
 

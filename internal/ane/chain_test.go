@@ -1863,3 +1863,664 @@ func TestExecuteChainFP16PreconditionEnforcement(t *testing.T) {
 		})
 	}
 }
+
+func TestExecuteChainStaticConstantsCopyAndInPlace(t *testing.T) {
+	dir := t.TempDir()
+	// Stage 0: 2 input surfaces (64B runtime + 64B static const) -> 64B output
+	// Stage 1: 2 input surfaces (64B from stage 0 + 128B static const surface with exact 128B slice) -> 64B output
+	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 1, size: 64},
+		{dir: 2, size: 64},
+	})
+	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 1, size: 128},
+		{dir: 2, size: 64},
+	})
+	writeStageFile(t, dir, "s0/program.hwx", hwx0)
+	writeStageFile(t, dir, "s1/program.hwx", hwx1)
+
+	constBlob := make([]byte, 192)
+	for i := 0; i < 64; i++ {
+		constBlob[i] = byte(0x10 + i)     // stage 0 const slice [0, 64)
+		constBlob[64+i] = byte(0x80 + i)  // stage 1 const slice first half [64, 128)
+		constBlob[128+i] = byte(0x40 + i) // stage 1 const slice second half [128, 192)
+	}
+	writeStageFile(t, dir, "constants.bin", constBlob)
+
+	manifestJSON := `{
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
+		"inputs": [{"name": "x", "bytes": 64}],
+		"constants": "constants.bin",
+		"constants_bytes": 192,
+		"stages": [
+			{
+				"name": "s0",
+				"hwx": "s0/program.hwx",
+				"inputs": [
+					{"from": "input", "index": 0},
+					{"from": "const", "offset": 0, "bytes": 64}
+				]
+			},
+			{
+				"name": "s1",
+				"hwx": "s1/program.hwx",
+				"inputs": [
+					{"from": "stage", "stage": "s0", "output": 0},
+					{"from": "const", "offset": 64, "bytes": 128}
+				]
+			}
+		],
+		"outputs": [{"name": "y", "stage": "s1", "output": 0}]
+	}`
+	manifestPath := writeStageFile(t, dir, "chain.json", []byte(manifestJSON))
+	manifest, err := LoadChainManifest(manifestPath)
+	if err != nil {
+		t.Fatalf("LoadChainManifest: %v", err)
+	}
+
+	inData := make([]byte, 64)
+	wantOut := make([]byte, 64)
+	for i := range inData {
+		inData[i] = byte(i + 3)
+		wantOut[i] = inData[i] + constBlob[i] + constBlob[64+i] + constBlob[128+i]
+	}
+
+	compute := func(stageIdx int, inputs [][]byte, _ int) []byte {
+		if len(inputs) != 2 {
+			t.Fatalf("stage %d expected 2 inputs, got %d", stageIdx, len(inputs))
+		}
+		out := make([]byte, 64)
+		if stageIdx == 1 {
+			if len(inputs[1]) != 128 {
+				t.Fatalf("stage 1 const surface expected 128 bytes, got %d", len(inputs[1]))
+			}
+			for i := 0; i < 64; i++ {
+				out[i] = inputs[0][i] + inputs[1][i] + inputs[1][64+i]
+			}
+			return out
+		}
+		for i := 0; i < 64; i++ {
+			out[i] = inputs[0][i] + inputs[1][i]
+		}
+		return out
+	}
+
+	for _, inPlace := range []bool{false, true} {
+		mode := "copy"
+		if inPlace {
+			mode = "in-place"
+		}
+		t.Run(mode, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, compute)
+			outs, rep, err := ExecuteChain(tr, manifest, [][]byte{inData}, ChainExecOptions{
+				Warmup:  1,
+				Runs:    3,
+				InPlace: inPlace,
+			})
+			if err != nil {
+				t.Fatalf("ExecuteChain (%s) with constants failed: %v", mode, err)
+			}
+			if len(outs) != 1 || !bytes.Equal(outs[0], wantOut) {
+				t.Fatalf("ExecuteChain (%s) output mismatch", mode)
+			}
+			if !rep.Repeatable || rep.StageCount != 2 || len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+				t.Fatalf("unexpected report/resources (%s): rep=%+v openFDs=%d mmaps=%d",
+					mode, rep, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+			}
+		})
+	}
+}
+
+func TestChainConstantsValidationErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantSub string
+	}{
+		{
+			name:    "constants_without_bytes",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"constants.bin","stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "positive constants_bytes",
+		},
+		{
+			name:    "constants_bytes_without_path",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants_bytes":64,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "requires constants path",
+		},
+		{
+			name:    "negative_constants_bytes",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"constants.bin","constants_bytes":-64,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "non-negative",
+		},
+		{
+			name:    "const_input_without_constants_file",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"const","offset":0,"bytes":64}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "requires top-level constants file",
+		},
+		{
+			name:    "const_input_unaligned_offset",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"constants.bin","constants_bytes":128,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"const","offset":32,"bytes":64}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "64-byte aligned",
+		},
+		{
+			name:    "const_input_out_of_bounds",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"constants.bin","constants_bytes":64,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"const","offset":64,"bytes":64}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "out of constants_bytes",
+		},
+		{
+			name:    "const_input_forbids_index",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"constants.bin","constants_bytes":64,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"const","index":1,"offset":0,"bytes":64}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set index",
+		},
+		{
+			name:    "input_forbids_offset",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0,"offset":64}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set stage, output, offset, bytes, or slots",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseChainManifest([]byte(tc.raw), t.TempDir()); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("ParseChainManifest(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+		})
+	}
+
+	// Missing constants.bin or size mismatch must fail before opening /dev/accel.
+	dir := t.TempDir()
+	hwx := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 1, size: 64}, {dir: 2, size: 64}})
+	writeStageFile(t, dir, "s0.hwx", hwx)
+	manifest := &ChainManifest{
+		Version:        ChainManifestVersionV2,
+		Kind:           ChainKindDAG,
+		Verification:   ChainVerificationSemantic,
+		Inputs:         []ChainInputSpec{{Name: "x", Bytes: 64}},
+		Constants:      "constants.bin",
+		ConstantsBytes: 128,
+		Stages: []ChainStageSpec{{
+			Name: "s0",
+			HWX:  "s0.hwx",
+			Inputs: []ChainStageInputSource{
+				{From: "input", Index: 0},
+				{From: "const", Offset: 0, Bytes: 64},
+			},
+		}},
+		Outputs: []ChainOutputSpec{{Name: "y", Stage: "s0", Output: 0}},
+		BaseDir: dir,
+	}
+
+	tr := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, nil)
+	if _, _, err := ExecuteChain(tr, manifest, [][]byte{make([]byte, 64)}, ChainExecOptions{Runs: 1}); err == nil || !strings.Contains(err.Error(), "read chain constants") {
+		t.Fatalf("expected missing constants.bin error, got %v", err)
+	}
+	if tr.OpenCalls != 0 {
+		t.Fatalf("missing constants.bin opened device %d times", tr.OpenCalls)
+	}
+
+	writeStageFile(t, dir, "constants.bin", make([]byte, 64)) // shorter than constants_bytes=128
+	if _, _, err := ExecuteChain(tr, manifest, [][]byte{make([]byte, 64)}, ChainExecOptions{Runs: 1}); err == nil || !strings.Contains(err.Error(), "size 64 != manifest constants_bytes 128") {
+		t.Fatalf("expected constants.bin size mismatch error, got %v", err)
+	}
+	if tr.OpenCalls != 0 {
+		t.Fatalf("size-mismatched constants.bin opened device %d times", tr.OpenCalls)
+	}
+
+	// Const slice larger than HWX surface size must fail closed with zero fd leaks.
+	writeStageFile(t, dir, "constants.bin", make([]byte, 128))
+	manifest.Stages[0].Inputs[1].Bytes = 128 // HWX surface 1 is only 64B
+	if _, _, err := ExecuteChain(tr, manifest, [][]byte{make([]byte, 64)}, ChainExecOptions{Runs: 1}); err == nil || !strings.Contains(err.Error(), "const slice bytes 128 != HWX surface size 64") {
+		t.Fatalf("expected const slice > surface size error, got %v", err)
+	}
+	if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+		t.Fatalf("resource leak after const slice > surface size error: openFDs=%d mmaps=%d", len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+	}
+
+	// Const slice smaller than HWX surface size must also fail closed (no silent zero-fill) with zero fd leaks.
+	hwx128 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 1, size: 128}, {dir: 2, size: 64}})
+	writeStageFile(t, dir, "s0_128.hwx", hwx128)
+	manifest.Stages[0].HWX = "s0_128.hwx"
+	manifest.Stages[0].Inputs[1].Bytes = 64 // HWX surface 1 is 128B
+	if _, _, err := ExecuteChain(tr, manifest, [][]byte{make([]byte, 64)}, ChainExecOptions{Runs: 1}); err == nil || !strings.Contains(err.Error(), "const slice bytes 64 != HWX surface size 128") {
+		t.Fatalf("expected const slice < surface size error, got %v", err)
+	}
+	if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+		t.Fatalf("resource leak after const slice < surface size error: openFDs=%d mmaps=%d", len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+	}
+}
+
+func TestExecuteChainPackedRuntimeInputs(t *testing.T) {
+	dir := t.TempDir()
+	// Stage 0: 1 input (64B) -> 192B packed output with 2 slots:
+	//   output[0] at [0..64), gap [64..128), output[1] at [128..192).
+	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 2, size: 192},
+	})
+	// Stage 1: 3 physical inputs:
+	//   surf 0 (dedicated 128B): graph input 1
+	//   surf 1 (packed 320B): s0 output[1] @ 0 (64B), zero gap @ 64..128,
+	//                         graph input 2 @ 128 (64B), graph input 3 @ 192 (64B),
+	//                         zero tail @ 256..320
+	//   surf 2 (const 64B): constants.bin [0..64)
+	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 128},
+		{dir: 1, size: 320},
+		{dir: 1, size: 64},
+		{dir: 2, size: 64},
+	})
+	writeStageFile(t, dir, "s0.hwx", hwx0)
+	writeStageFile(t, dir, "s1.hwx", hwx1)
+	writeStageFile(t, dir, "s0_manifest.json", []byte(`{
+		"verification": "semantic",
+		"outputs": [
+			{"name": "skip0", "offset": 0, "bytes": 64},
+			{"name": "skip1", "offset": 128, "bytes": 64}
+		]
+	}`))
+	constData := make([]byte, 64)
+	fillPatternBytes(constData, 0x5c)
+	writeStageFile(t, dir, "constants.bin", constData)
+
+	rawManifest := `{
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
+		"inputs": [
+			{"name": "x0", "bytes": 64},
+			{"name": "x1", "bytes": 128},
+			{"name": "x2", "bytes": 64},
+			{"name": "x3", "bytes": 64}
+		],
+		"constants": "constants.bin",
+		"constants_bytes": 64,
+		"stages": [
+			{
+				"name": "s0",
+				"hwx": "s0.hwx",
+				"manifest": "s0_manifest.json",
+				"inputs": [{"from": "input", "index": 0}]
+			},
+			{
+				"name": "s1",
+				"hwx": "s1.hwx",
+				"inputs": [
+					{"from": "input", "index": 1},
+					{
+						"from": "packed",
+						"slots": [
+							{"from": "stage", "stage": "s0", "output": 1, "dst_offset": 0, "bytes": 64},
+							{"from": "input", "index": 2, "dst_offset": 128, "bytes": 64},
+							{"from": "input", "index": 3, "dst_offset": 192, "bytes": 64}
+						]
+					},
+					{"from": "const", "offset": 0, "bytes": 64}
+				]
+			}
+		],
+		"outputs": [{"name": "y", "stage": "s1", "output": 0}]
+	}`
+	manifest, err := ParseChainManifest([]byte(rawManifest), dir)
+	if err != nil {
+		t.Fatalf("ParseChainManifest packed failed: %v", err)
+	}
+
+	makeInputs := func(seed byte) [][]byte {
+		x0 := make([]byte, 64)
+		x1 := make([]byte, 128)
+		x2 := make([]byte, 64)
+		x3 := make([]byte, 64)
+		fillPatternBytes(x0, seed+1)
+		fillPatternBytes(x1, seed+2)
+		fillPatternBytes(x2, seed+3)
+		fillPatternBytes(x3, seed+4)
+		return [][]byte{x0, x1, x2, x3}
+	}
+	inPrimary := makeInputs(0x10)
+	inAlt := makeInputs(0x70)
+
+	expectedOut := func(ins [][]byte) []byte {
+		s0Out1 := make([]byte, 64)
+		for i := 0; i < 64; i++ {
+			s0Out1[i] = ins[0][i] ^ 0x33
+		}
+		out := make([]byte, 64)
+		for i := 0; i < 64; i++ {
+			out[i] = ins[1][i] ^ ins[1][i+64] ^ s0Out1[i] ^ ins[2][i] ^ ins[3][i] ^ constData[i]
+		}
+		return out
+	}
+	wantPrimary := expectedOut(inPrimary)
+	wantAlt := expectedOut(inAlt)
+	wantPrimarySHA := sha256.Sum256(wantPrimary)
+	wantAltSHA := sha256.Sum256(wantAlt)
+
+	compute := func(stageIdx int, inputs [][]byte, _ int) []byte {
+		if stageIdx == 0 {
+			out := make([]byte, 192)
+			for i := 0; i < 64; i++ {
+				out[i] = inputs[0][i] ^ 0x11
+				out[64+i] = 0xee // non-zero gap in stage 0 output
+				out[128+i] = inputs[0][i] ^ 0x33
+			}
+			return out
+		}
+		if len(inputs) != 3 || len(inputs[0]) != 128 || len(inputs[1]) != 320 || len(inputs[2]) != 64 {
+			t.Errorf("unexpected stage 1 input sizes: count=%d", len(inputs))
+			return make([]byte, 64)
+		}
+		// Packed input surface alignment gap [64..128) and tail padding [256..320) must be zero.
+		for i := 64; i < 128; i++ {
+			if inputs[1][i] != 0 {
+				t.Errorf("packed surface gap byte[%d]=0x%02x, want 0x00", i, inputs[1][i])
+				break
+			}
+		}
+		for i := 256; i < 320; i++ {
+			if inputs[1][i] != 0 {
+				t.Errorf("packed surface tail byte[%d]=0x%02x, want 0x00", i, inputs[1][i])
+				break
+			}
+		}
+		out := make([]byte, 64)
+		for i := 0; i < 64; i++ {
+			out[i] = inputs[0][i] ^ inputs[0][i+64] ^ inputs[1][i] ^ inputs[1][128+i] ^ inputs[1][192+i] ^ inputs[2][i]
+		}
+		return out
+	}
+
+	for _, inPlace := range []bool{false, true} {
+		mode := "copy"
+		if inPlace {
+			mode = "in-place"
+		}
+		t.Run(mode, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, compute)
+			outs, rep, err := ExecuteChain(tr, manifest, inPrimary, ChainExecOptions{
+				Warmup:    1,
+				Runs:      4,
+				InPlace:   inPlace,
+				AltInputs: inAlt,
+			})
+			if err != nil {
+				t.Fatalf("ExecuteChain (%s) packed failed: %v", mode, err)
+			}
+			if len(outs) != 1 || !bytes.Equal(outs[0], wantPrimary) {
+				t.Fatalf("ExecuteChain (%s) packed primary output mismatch", mode)
+			}
+			if !rep.Repeatable || rep.StageCount != 2 || len(rep.LatenciesMS) != 4 {
+				t.Fatalf("unexpected report (%s): %+v", mode, rep)
+			}
+			if rep.Outputs[0].OutputSHA256 != hex.EncodeToString(wantPrimarySHA[:]) {
+				t.Fatalf("primary SHA mismatch (%s): got %s, want %x", mode, rep.Outputs[0].OutputSHA256, wantPrimarySHA)
+			}
+			if rep.Outputs[0].AltOutputSHA256 != hex.EncodeToString(wantAltSHA[:]) {
+				t.Fatalf("alt SHA mismatch (%s): got %s, want %x", mode, rep.Outputs[0].AltOutputSHA256, wantAltSHA)
+			}
+			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+				t.Fatalf("resource lifecycle violation (%s): openFDs=%d activeMmaps=%d closedBeforeUnmap=%d",
+					mode, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+			}
+		})
+	}
+}
+
+func TestChainPackedInputsValidationErrors(t *testing.T) {
+	alignedMax := (math.MaxInt / 64) * 64
+	parseCases := []struct {
+		name    string
+		raw     string
+		wantSub string
+	}{
+		{
+			name:    "packed_empty_slots",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "at least 1 slot",
+		},
+		{
+			name:    "packed_forbids_index",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","index":1,"slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set index, stage, output, offset, or bytes",
+		},
+		{
+			name:    "packed_forbids_stage",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","stage":"s0","slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set index, stage, output, offset, or bytes",
+		},
+		{
+			name:    "packed_forbids_offset",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","offset":64,"slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set index, stage, output, offset, or bytes",
+		},
+		{
+			name:    "packed_forbids_bytes",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","bytes":64,"slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set index, stage, output, offset, or bytes",
+		},
+		{
+			name:    "input_forbids_slots",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0,"slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set stage, output, offset, bytes, or slots",
+		},
+		{
+			name:    "stage_forbids_slots",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"stage","stage":"s0","slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s1"}]}`,
+			wantSub: "must not set index, offset, bytes, or slots",
+		},
+		{
+			name:    "const_forbids_slots",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"c.bin","constants_bytes":64,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"const","offset":0,"bytes":64,"slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set index, stage, output, or slots",
+		},
+		{
+			name:    "packed_slot_nested_packed",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"packed","dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid from",
+		},
+		{
+			name:    "packed_slot_const_forbidden",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"constants":"c.bin","constants_bytes":64,"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"const","dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "invalid from",
+		},
+		{
+			name:    "packed_slot_unknown_field",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64,"bogus":1}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "unknown field",
+		},
+		{
+			name:    "packed_slot_negative_dst_offset",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":-64,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "64-byte aligned",
+		},
+		{
+			name:    "packed_slot_unaligned_dst_offset",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":32,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "64-byte aligned",
+		},
+		{
+			name:    "packed_slot_zero_bytes",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":0,"bytes":0}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "positive",
+		},
+		{
+			name:    "packed_slot_overflow",
+			raw:     fmt.Sprintf(`{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":%d,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`, alignedMax),
+			wantSub: "overflows int",
+		},
+		{
+			name:    "packed_slot_overlap",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"},{"name":"y"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":0,"bytes":128},{"from":"input","index":1,"dst_offset":64,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "overlaps or precedes",
+		},
+		{
+			name:    "packed_slot_non_monotonic",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"},{"name":"y"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":128,"bytes":64},{"from":"input","index":1,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "overlaps or precedes",
+		},
+		{
+			name:    "packed_slot_input_oob_index",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":2,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "out of range",
+		},
+		{
+			name:    "packed_slot_input_forbids_stage",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"stage":"s0","dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "must not set stage or output",
+		},
+		{
+			name:    "packed_slot_stage_self_cycle",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"stage","stage":"s0","dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s0"}]}`,
+			wantSub: "cannot reference itself",
+		},
+		{
+			name:    "packed_slot_stage_forward_ref",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"stage","stage":"s1","dst_offset":0,"bytes":64}]}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"input","index":0}]}],"outputs":[{"stage":"s1"}]}`,
+			wantSub: "topological order",
+		},
+		{
+			name:    "packed_slot_stage_forbids_index",
+			raw:     `{"version":2,"kind":"dag","verification":"semantic","inputs":[{"name":"x"}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"input","index":0}]},{"name":"s1","hwx":"b.hwx","inputs":[{"from":"packed","slots":[{"from":"stage","stage":"s0","index":1,"dst_offset":0,"bytes":64}]}]}],"outputs":[{"stage":"s1"}]}`,
+			wantSub: "must not set index",
+		},
+		{
+			name:    "spatial_tile_forbids_packed_stages",
+			raw:     `{"version":2,"kind":"spatial_tile","verification":"semantic","input":{"c":1,"h":4,"w":4},"output":{"c":1,"h":4,"w":4},"programs":[{"name":"p","hwx":"a.hwx","in_h":4,"in_w":4,"out_h":4,"out_w":4}],"tiles":[{"program":"p","out_h":4,"out_w":4}],"stages":[{"name":"s0","hwx":"a.hwx","inputs":[{"from":"packed","slots":[{"from":"input","index":0,"dst_offset":0,"bytes":64}]}]}]}`,
+			wantSub: "must not set dag fields",
+		},
+	}
+
+	for _, tc := range parseCases {
+		t.Run("parse_"+tc.name, func(t *testing.T) {
+			if _, err := ParseChainManifest([]byte(tc.raw), t.TempDir()); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("ParseChainManifest(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+		})
+	}
+
+	// Runtime validation errors for packed slots (must fail closed with zero FD/mmap leaks).
+	dir := t.TempDir()
+	h64_64 := writeStageFile(t, dir, "h64_64.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}}))
+	h128_64 := writeStageFile(t, dir, "h128_64.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 128}, {dir: 2, size: 64}}))
+
+	runtimeCases := []struct {
+		name     string
+		manifest *ChainManifest
+		inputs   [][]byte
+		wantSub  string
+	}{
+		{
+			name: "slot_oob_physical_surface",
+			manifest: &ChainManifest{
+				Version:      ChainManifestVersionV2,
+				Kind:         ChainKindDAG,
+				Verification: ChainVerificationSemantic,
+				Inputs:       []ChainInputSpec{{Name: "x0", Bytes: 64}, {Name: "x1", Bytes: 64}},
+				Stages: []ChainStageSpec{{
+					Name: "s0",
+					HWX:  h128_64,
+					Inputs: []ChainStageInputSource{{
+						From: "packed",
+						Slots: []ChainPackedInputSlot{
+							{From: "input", Index: 0, DstOffset: 0, Bytes: 64},
+							{From: "input", Index: 1, DstOffset: 128, Bytes: 64},
+						},
+					}},
+				}},
+				Outputs: []ChainOutputSpec{{Name: "y", Stage: "s0", Output: 0}},
+			},
+			inputs:  [][]byte{make([]byte, 64), make([]byte, 64)},
+			wantSub: "exceeds output size 128",
+		},
+		{
+			name: "slot_graph_input_bytes_mismatch",
+			manifest: &ChainManifest{
+				Version:      ChainManifestVersionV2,
+				Kind:         ChainKindDAG,
+				Verification: ChainVerificationSemantic,
+				Inputs:       []ChainInputSpec{{Name: "x0", Bytes: 128}},
+				Stages: []ChainStageSpec{{
+					Name: "s0",
+					HWX:  h128_64,
+					Inputs: []ChainStageInputSource{{
+						From:  "packed",
+						Slots: []ChainPackedInputSlot{{From: "input", Index: 0, DstOffset: 0, Bytes: 64}},
+					}},
+				}},
+				Outputs: []ChainOutputSpec{{Name: "y", Stage: "s0", Output: 0}},
+			},
+			inputs:  [][]byte{make([]byte, 128)},
+			wantSub: "declares 128 bytes",
+		},
+		{
+			name: "slot_stage_output_bytes_mismatch",
+			manifest: &ChainManifest{
+				Version:      ChainManifestVersionV2,
+				Kind:         ChainKindDAG,
+				Verification: ChainVerificationSemantic,
+				Inputs:       []ChainInputSpec{{Name: "x0", Bytes: 64}},
+				Stages: []ChainStageSpec{
+					{Name: "s0", HWX: h64_64, Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
+					{
+						Name: "s1",
+						HWX:  h128_64,
+						Inputs: []ChainStageInputSource{{
+							From:  "packed",
+							Slots: []ChainPackedInputSlot{{From: "stage", Stage: "s0", Output: 0, DstOffset: 0, Bytes: 128}},
+						}},
+					},
+				},
+				Outputs: []ChainOutputSpec{{Name: "y", Stage: "s1", Output: 0}},
+			},
+			inputs:  [][]byte{make([]byte, 64)},
+			wantSub: "bytes 128 != stage \"s0\" output[0] slice size 64",
+		},
+		{
+			name: "slot_stage_output_index_oob",
+			manifest: &ChainManifest{
+				Version:      ChainManifestVersionV2,
+				Kind:         ChainKindDAG,
+				Verification: ChainVerificationSemantic,
+				Inputs:       []ChainInputSpec{{Name: "x0", Bytes: 64}},
+				Stages: []ChainStageSpec{
+					{Name: "s0", HWX: h64_64, Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
+					{
+						Name: "s1",
+						HWX:  h128_64,
+						Inputs: []ChainStageInputSource{{
+							From:  "packed",
+							Slots: []ChainPackedInputSlot{{From: "stage", Stage: "s0", Output: 1, DstOffset: 0, Bytes: 64}},
+						}},
+					},
+				},
+				Outputs: []ChainOutputSpec{{Name: "y", Stage: "s1", Output: 0}},
+			},
+			inputs:  [][]byte{make([]byte, 64)},
+			wantSub: "has only 1 logical output",
+		},
+	}
+
+	for _, tc := range runtimeCases {
+		t.Run("runtime_"+tc.name, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, nil)
+			_, _, err := ExecuteChain(tr, tc.manifest, tc.inputs, ChainExecOptions{Runs: 1})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("ExecuteChain(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+				t.Fatalf("ExecuteChain(%s) leaked fds=%d mmaps=%d", tc.name, len(tr.MockTransport.openFDs), len(tr.activeMmaps))
+			}
+		})
+	}
+}

@@ -108,13 +108,29 @@ type ChainInputSpec struct {
 	Bytes int    `json:"bytes,omitempty"`
 }
 
+// ChainPackedInputSlot describes one logical runtime input packed at a 64B-aligned byte
+// offset inside a stage's shared packed physical input surface.
+type ChainPackedInputSlot struct {
+	From      string `json:"from"`
+	Index     int    `json:"index,omitempty"`
+	Stage     string `json:"stage,omitempty"`
+	Output    int    `json:"output,omitempty"`
+	DstOffset int    `json:"dst_offset"`
+	Bytes     int    `json:"bytes"`
+}
+
 // ChainStageInputSource binds one stage input surface to either a graph-level input
-// ("input") or an earlier stage's logical output ("stage").
+// ("input"), an earlier stage's logical output ("stage"), a static constant slice
+// ("const") from the chain's bundled constants.bin file, or a packed physical input
+// surface combining multiple logical runtime inputs ("packed").
 type ChainStageInputSource struct {
-	From   string `json:"from"`
-	Index  int    `json:"index,omitempty"`
-	Stage  string `json:"stage,omitempty"`
-	Output int    `json:"output,omitempty"`
+	From   string                 `json:"from"`
+	Index  int                    `json:"index,omitempty"`
+	Stage  string                 `json:"stage,omitempty"`
+	Output int                    `json:"output,omitempty"`
+	Offset int                    `json:"offset,omitempty"`
+	Bytes  int                    `json:"bytes,omitempty"`
+	Slots  []ChainPackedInputSlot `json:"slots,omitempty"`
 }
 
 // ChainStageSpec describes one ABI v3 HWX stage in topological execution order.
@@ -141,6 +157,8 @@ type ChainManifest struct {
 	RequiresNonNaNInputs bool              `json:"requires_non_nan_inputs,omitempty"`
 	RequiresNeNormInputs bool              `json:"requires_ne_norm_inputs,omitempty"`
 	Inputs               []ChainInputSpec  `json:"inputs,omitempty"`
+	Constants            string            `json:"constants,omitempty"`
+	ConstantsBytes       int               `json:"constants_bytes,omitempty"`
 	Stages               []ChainStageSpec  `json:"stages,omitempty"`
 	Outputs              []ChainOutputSpec `json:"outputs,omitempty"`
 	Input                *TileTensorSpec   `json:"input,omitempty"`
@@ -304,7 +322,66 @@ func hasSpatialTileFields(m *ChainManifest) bool {
 }
 
 func hasDAGFields(m *ChainManifest) bool {
-	return m.Inputs != nil || m.Stages != nil || m.Outputs != nil
+	return m.Inputs != nil || m.Stages != nil || m.Outputs != nil || m.Constants != "" || m.ConstantsBytes != 0
+}
+
+type stageInputLeafRef struct {
+	from   string
+	index  int
+	stage  string
+	output int
+}
+
+// validateStageInputLeafRef validates a leaf runtime source reference ("input" or "stage"),
+// shared between direct stage inputs and packed-input slots.
+func validateStageInputLeafRef(
+	ctx string,
+	ref stageInputLeafRef,
+	extraForbidden bool,
+	isTopLevel bool,
+	numGraphInputs int,
+	curStageIdx int,
+	stageIdx map[string]int,
+) error {
+	switch ref.from {
+	case "input":
+		if ref.stage != "" || ref.output != 0 || extraForbidden {
+			if isTopLevel {
+				return fmt.Errorf("%s with from=\"input\" must not set stage, output, offset, bytes, or slots", ctx)
+			}
+			return fmt.Errorf("%s with from=\"input\" must not set stage or output", ctx)
+		}
+		if ref.index < 0 || ref.index >= numGraphInputs {
+			return fmt.Errorf("%s input index %d out of range [0, %d)", ctx, ref.index, numGraphInputs)
+		}
+		return nil
+	case "stage":
+		if ref.stage == "" {
+			return fmt.Errorf("%s missing source stage name", ctx)
+		}
+		if ref.index != 0 || extraForbidden {
+			if isTopLevel {
+				return fmt.Errorf("%s with from=\"stage\" must not set index, offset, bytes, or slots", ctx)
+			}
+			return fmt.Errorf("%s with from=\"stage\" must not set index", ctx)
+		}
+		if ref.output < 0 {
+			return fmt.Errorf("%s output index %d must be non-negative", ctx, ref.output)
+		}
+		refIdx, exists := stageIdx[ref.stage]
+		if !exists {
+			return fmt.Errorf("%s references unknown stage %q", ctx, ref.stage)
+		}
+		if refIdx == curStageIdx {
+			return fmt.Errorf("%s cannot reference itself (cycle)", ctx)
+		}
+		if refIdx > curStageIdx {
+			return fmt.Errorf("%s references later stage %q (topological order required)", ctx, ref.stage)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s invalid from %q (expected \"input\" or \"stage\")", ctx, ref.from)
+	}
 }
 
 // ValidateChainManifest enforces v2 schema, uniqueness, bounds, non-mixing of
@@ -344,6 +421,15 @@ func ValidateChainManifest(m *ChainManifest) error {
 			return fmt.Errorf("chain manifest inputs[%d] (%s) bytes %d must be non-negative", i, inp.Name, inp.Bytes)
 		}
 	}
+	if m.ConstantsBytes < 0 {
+		return fmt.Errorf("chain manifest constants_bytes %d must be non-negative", m.ConstantsBytes)
+	}
+	if m.Constants != "" && m.ConstantsBytes <= 0 {
+		return fmt.Errorf("chain manifest constants %q requires positive constants_bytes, got %d", m.Constants, m.ConstantsBytes)
+	}
+	if m.Constants == "" && m.ConstantsBytes != 0 {
+		return fmt.Errorf("chain manifest constants_bytes %d requires constants path", m.ConstantsBytes)
+	}
 	if len(m.Stages) == 0 {
 		return errors.New("chain manifest must declare at least 1 stage")
 	}
@@ -370,36 +456,60 @@ func ValidateChainManifest(m *ChainManifest) error {
 			return fmt.Errorf("chain manifest stage %q must declare at least 1 input", st.Name)
 		}
 		for k, src := range st.Inputs {
+			inCtx := fmt.Sprintf("chain manifest stage %q inputs[%d]", st.Name, k)
 			switch src.From {
-			case "input":
-				if src.Stage != "" || src.Output != 0 {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] with from=\"input\" must not set stage or output", st.Name, k)
+			case "input", "stage":
+				extraSet := src.Offset != 0 || src.Bytes != 0 || len(src.Slots) != 0
+				ref := stageInputLeafRef{from: src.From, index: src.Index, stage: src.Stage, output: src.Output}
+				if err := validateStageInputLeafRef(inCtx, ref, extraSet, true, len(m.Inputs), i, stageIdx); err != nil {
+					return err
 				}
-				if src.Index < 0 || src.Index >= len(m.Inputs) {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] input index %d out of range [0, %d)", st.Name, k, src.Index, len(m.Inputs))
+			case "const":
+				if m.Constants == "" {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] with from=\"const\" requires top-level constants file", st.Name, k)
 				}
-			case "stage":
-				if src.Stage == "" {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] missing source stage name", st.Name, k)
+				if src.Stage != "" || src.Index != 0 || src.Output != 0 || len(src.Slots) != 0 {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] with from=\"const\" must not set index, stage, output, or slots", st.Name, k)
 				}
-				if src.Index != 0 {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] with from=\"stage\" must not set index", st.Name, k)
+				if src.Offset < 0 || src.Offset%64 != 0 {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] const offset %d must be non-negative and 64-byte aligned", st.Name, k, src.Offset)
 				}
-				if src.Output < 0 {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] output index %d must be non-negative", st.Name, k, src.Output)
+				if src.Bytes <= 0 {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] const bytes %d must be positive", st.Name, k, src.Bytes)
 				}
-				refIdx, exists := stageIdx[src.Stage]
-				if !exists {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] references unknown stage %q", st.Name, k, src.Stage)
+				if _, err := CheckedSliceRange(src.Offset, src.Bytes, m.ConstantsBytes); err != nil {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] const slice out of constants_bytes (%d): %w", st.Name, k, m.ConstantsBytes, err)
 				}
-				if refIdx == i {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] cannot reference itself (cycle)", st.Name, k)
+			case "packed":
+				if src.Stage != "" || src.Index != 0 || src.Output != 0 || src.Offset != 0 || src.Bytes != 0 {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] with from=\"packed\" must not set index, stage, output, offset, or bytes", st.Name, k)
 				}
-				if refIdx > i {
-					return fmt.Errorf("chain manifest stage %q inputs[%d] references later stage %q (topological order required)", st.Name, k, src.Stage)
+				if len(src.Slots) == 0 {
+					return fmt.Errorf("chain manifest stage %q inputs[%d] with from=\"packed\" must declare at least 1 slot", st.Name, k)
+				}
+				prevEnd := 0
+				for si, sl := range src.Slots {
+					if sl.DstOffset < 0 || sl.DstOffset%64 != 0 {
+						return fmt.Errorf("chain manifest stage %q inputs[%d] packed slot[%d] dst_offset %d must be non-negative and 64-byte aligned", st.Name, k, si, sl.DstOffset)
+					}
+					if sl.Bytes <= 0 {
+						return fmt.Errorf("chain manifest stage %q inputs[%d] packed slot[%d] bytes %d must be positive", st.Name, k, si, sl.Bytes)
+					}
+					if sl.DstOffset > math.MaxInt-sl.Bytes {
+						return fmt.Errorf("chain manifest stage %q inputs[%d] packed slot[%d] range dst_offset=%d bytes=%d overflows int", st.Name, k, si, sl.DstOffset, sl.Bytes)
+					}
+					if sl.DstOffset < prevEnd {
+						return fmt.Errorf("chain manifest stage %q inputs[%d] packed slot[%d] dst_offset %d overlaps or precedes previous slot end %d", st.Name, k, si, sl.DstOffset, prevEnd)
+					}
+					slotCtx := fmt.Sprintf("%s packed slot[%d]", inCtx, si)
+					ref := stageInputLeafRef{from: sl.From, index: sl.Index, stage: sl.Stage, output: sl.Output}
+					if err := validateStageInputLeafRef(slotCtx, ref, false, false, len(m.Inputs), i, stageIdx); err != nil {
+						return err
+					}
+					prevEnd = sl.DstOffset + sl.Bytes
 				}
 			default:
-				return fmt.Errorf("chain manifest stage %q inputs[%d] invalid from %q (expected \"input\" or \"stage\")", st.Name, k, src.From)
+				return fmt.Errorf("chain manifest stage %q inputs[%d] invalid from %q (expected \"input\", \"stage\", \"const\", or \"packed\")", st.Name, k, src.From)
 			}
 		}
 	}
@@ -553,6 +663,104 @@ func LoadStageOutputsManifest(path string) ([]StageLogicalOutput, error) {
 	return meta.Outputs, nil
 }
 
+type downstreamCopy struct {
+	dstStageIdx int
+	dstSurfIdx  int
+	dstOffset   int
+	dstEnd      int
+	srcOffset   int
+	srcEnd      int
+}
+
+type graphInputBind struct {
+	graphInputIdx int
+	dstSurfIdx    int
+	dstOffset     int
+	dstEnd        int
+}
+
+type staticConstBind struct {
+	dstSurfIdx int
+	offset     int
+	bytes      int
+}
+
+type runtimeStage struct {
+	name           string
+	fd             int
+	loaded         LoadedProgram
+	inIndices      []int
+	outIdx         int
+	outSize        int
+	logicalOutputs []StageLogicalOutput
+	inputBinds     []graphInputBind
+	constBinds     []staticConstBind
+	packedSurfIdxs []int
+	downstream     []downstreamCopy
+	surfaceViews   [][]byte
+}
+
+// bindStageInputLeaf validates exact byte sizes and records runtime binding edges for one
+// leaf ("input" or "stage") stage input or packed-input slot.
+func bindStageInputLeaf(
+	ctx string,
+	sizeLabel string,
+	ref stageInputLeafRef,
+	dstStageIdx int,
+	dstSurfIdx int,
+	dstOffset int,
+	dstEnd int,
+	manifestInputs []ChainInputSpec,
+	requiredGraphInputSize []int,
+	stageByName map[string]int,
+	stages []runtimeStage,
+) error {
+	dstBytes := dstEnd - dstOffset
+	switch ref.from {
+	case "input":
+		g := ref.index
+		if manifestInputs[g].Bytes > 0 && manifestInputs[g].Bytes != dstBytes {
+			return fmt.Errorf("%s expects %d bytes, but graph input[%d] (%s) declares %d bytes",
+				ctx, dstBytes, g, manifestInputs[g].Name, manifestInputs[g].Bytes)
+		}
+		if requiredGraphInputSize[g] > 0 && requiredGraphInputSize[g] != dstBytes {
+			return fmt.Errorf("%s expects %d bytes from graph input[%d] (%s), conflicting with %d bytes required elsewhere",
+				ctx, dstBytes, g, manifestInputs[g].Name, requiredGraphInputSize[g])
+		}
+		requiredGraphInputSize[g] = dstBytes
+		stages[dstStageIdx].inputBinds = append(stages[dstStageIdx].inputBinds, graphInputBind{
+			graphInputIdx: g,
+			dstSurfIdx:    dstSurfIdx,
+			dstOffset:     dstOffset,
+			dstEnd:        dstEnd,
+		})
+		return nil
+	case "stage":
+		srcStageIdx := stageByName[ref.stage]
+		srcOuts := stages[srcStageIdx].logicalOutputs
+		if ref.output < 0 || ref.output >= len(srcOuts) {
+			return fmt.Errorf("%s references stage %q output %d, which has only %d logical output(s)",
+				ctx, ref.stage, ref.output, len(srcOuts))
+		}
+		lo := srcOuts[ref.output]
+		if lo.Bytes != dstBytes {
+			return fmt.Errorf("%s %s %d != stage %q output[%d] slice size %d",
+				ctx, sizeLabel, dstBytes, ref.stage, ref.output, lo.Bytes)
+		}
+		stages[srcStageIdx].downstream = append(stages[srcStageIdx].downstream, downstreamCopy{
+			dstStageIdx: dstStageIdx,
+			dstSurfIdx:  dstSurfIdx,
+			dstOffset:   dstOffset,
+			dstEnd:      dstEnd,
+			srcOffset:   lo.Offset,
+			srcEnd:      lo.End,
+		})
+		return nil
+	default:
+		return fmt.Errorf("%s invalid leaf from %q", ctx, ref.from)
+	}
+}
+
 // ExecuteChain pre-loads every ABI v3 HWX stage on its own /dev/accel file descriptor
 // and executes the validated stage DAG for opts.Warmup warmup runs followed by opts.Runs
 // timed runs in either copy mode or --in-place mmap mode.
@@ -689,6 +897,20 @@ func ExecuteChain(
 	}
 
 	// Phase 1: Host-side stage asset loading and static chip/manifest validation before opening any /dev/accel device.
+	var constantsData []byte
+	if manifest.Constants != "" {
+		constPath := resolveRelativePath(manifest.BaseDir, manifest.Constants)
+		rawConsts, err := os.ReadFile(constPath)
+		if err != nil {
+			return nil, ChainReport{}, fmt.Errorf("read chain constants %q: %w", constPath, err)
+		}
+		if len(rawConsts) != manifest.ConstantsBytes {
+			return nil, ChainReport{}, fmt.Errorf("chain constants %q size %d != manifest constants_bytes %d",
+				constPath, len(rawConsts), manifest.ConstantsBytes)
+		}
+		constantsData = rawConsts
+	}
+
 	type preparedStage struct {
 		spec            ChainStageSpec
 		asset           hwxAsset
@@ -749,29 +971,6 @@ func ExecuteChain(
 	// Defer pool.Close() so all Munmap calls execute in LIFO order before any Close call.
 	pool := newSurfaceProgramPool(tr)
 	defer pool.Close()
-
-	type downstreamCopy struct {
-		dstStageIdx int
-		dstSurfIdx  int
-		srcOffset   int
-		srcEnd      int
-	}
-	type graphInputBind struct {
-		graphInputIdx int
-		dstSurfIdx    int
-	}
-	type runtimeStage struct {
-		name           string
-		fd             int
-		loaded         LoadedProgram
-		inIndices      []int
-		outIdx         int
-		outSize        int
-		logicalOutputs []StageLogicalOutput
-		inputBinds     []graphInputBind
-		downstream     []downstreamCopy
-		surfaceViews   [][]byte
-	}
 
 	stages := make([]runtimeStage, len(prepared))
 	var firstCaps DeviceCaps
@@ -852,40 +1051,46 @@ func ExecuteChain(
 		for k, src := range ps.spec.Inputs {
 			dstSurfIdx := stages[i].inIndices[k]
 			dstSurfSize := int(stages[i].loaded.SurfaceSizes[dstSurfIdx])
+			inCtx := fmt.Sprintf("stage %q input[%d]", ps.spec.Name, k)
 			switch src.From {
-			case "input":
-				g := src.Index
-				if manifest.Inputs[g].Bytes > 0 && manifest.Inputs[g].Bytes != dstSurfSize {
-					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] expects %d bytes, but graph input[%d] (%s) declares %d bytes",
-						ps.spec.Name, k, dstSurfSize, g, manifest.Inputs[g].Name, manifest.Inputs[g].Bytes)
+			case "input", "stage":
+				ref := stageInputLeafRef{from: src.From, index: src.Index, stage: src.Stage, output: src.Output}
+				if err := bindStageInputLeaf(
+					inCtx, "surface size", ref, i, dstSurfIdx, 0, dstSurfSize,
+					manifest.Inputs, requiredGraphInputSize, stageByName, stages,
+				); err != nil {
+					return nil, ChainReport{}, err
 				}
-				if requiredGraphInputSize[g] > 0 && requiredGraphInputSize[g] != dstSurfSize {
-					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] expects %d bytes from graph input[%d] (%s), conflicting with %d bytes required elsewhere",
-						ps.spec.Name, k, dstSurfSize, g, manifest.Inputs[g].Name, requiredGraphInputSize[g])
+			case "const":
+				if src.Bytes != dstSurfSize {
+					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] const slice bytes %d != HWX surface size %d",
+						ps.spec.Name, k, src.Bytes, dstSurfSize)
 				}
-				requiredGraphInputSize[g] = dstSurfSize
-				stages[i].inputBinds = append(stages[i].inputBinds, graphInputBind{
-					graphInputIdx: g,
-					dstSurfIdx:    dstSurfIdx,
+				if _, err := CheckedSliceRange(src.Offset, src.Bytes, len(constantsData)); err != nil {
+					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] const slice: %w", ps.spec.Name, k, err)
+				}
+				stages[i].constBinds = append(stages[i].constBinds, staticConstBind{
+					dstSurfIdx: dstSurfIdx,
+					offset:     src.Offset,
+					bytes:      src.Bytes,
 				})
-			case "stage":
-				srcStageIdx := stageByName[src.Stage]
-				srcOuts := stages[srcStageIdx].logicalOutputs
-				if src.Output < 0 || src.Output >= len(srcOuts) {
-					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] references stage %q output %d, which has only %d logical output(s)",
-						ps.spec.Name, k, src.Stage, src.Output, len(srcOuts))
+			case "packed":
+				stages[i].packedSurfIdxs = append(stages[i].packedSurfIdxs, dstSurfIdx)
+				for si, sl := range src.Slots {
+					dstEnd, err := CheckedSliceRange(sl.DstOffset, sl.Bytes, dstSurfSize)
+					if err != nil {
+						return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] packed slot[%d] exceeds physical input surface size %d: %w",
+							ps.spec.Name, k, si, dstSurfSize, err)
+					}
+					slotCtx := fmt.Sprintf("%s packed slot[%d]", inCtx, si)
+					ref := stageInputLeafRef{from: sl.From, index: sl.Index, stage: sl.Stage, output: sl.Output}
+					if err := bindStageInputLeaf(
+						slotCtx, "bytes", ref, i, dstSurfIdx, sl.DstOffset, dstEnd,
+						manifest.Inputs, requiredGraphInputSize, stageByName, stages,
+					); err != nil {
+						return nil, ChainReport{}, err
+					}
 				}
-				lo := srcOuts[src.Output]
-				if lo.Bytes != dstSurfSize {
-					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] surface size %d != stage %q output[%d] slice size %d",
-						ps.spec.Name, k, dstSurfSize, src.Stage, src.Output, lo.Bytes)
-				}
-				stages[srcStageIdx].downstream = append(stages[srcStageIdx].downstream, downstreamCopy{
-					dstStageIdx: i,
-					dstSurfIdx:  dstSurfIdx,
-					srcOffset:   lo.Offset,
-					srcEnd:      lo.End,
-				})
 			}
 		}
 	}
@@ -894,6 +1099,9 @@ func ExecuteChain(
 	if len(inputs) == 0 {
 		for g := range manifest.Inputs {
 			resolvedInputs[g] = make([]byte, requiredGraphInputSize[g])
+		}
+		if err := ValidateFP16Inputs(resolvedInputs, effReqNonNaN, effReqNeNorm, "graph input"); err != nil {
+			return nil, ChainReport{}, err
 		}
 	} else {
 		for g := range manifest.Inputs {
@@ -905,10 +1113,6 @@ func ExecuteChain(
 		}
 	}
 
-	if err := ValidateFP16Inputs(resolvedInputs, effReqNonNaN, effReqNeNorm, "graph input"); err != nil {
-		return nil, ChainReport{}, err
-	}
-
 	var resolvedAltInputs [][]byte
 	if len(opts.AltInputs) > 0 {
 		resolvedAltInputs = make([][]byte, len(manifest.Inputs))
@@ -918,9 +1122,6 @@ func ExecuteChain(
 					g, manifest.Inputs[g].Name, len(opts.AltInputs[g]), requiredGraphInputSize[g])
 			}
 			resolvedAltInputs[g] = opts.AltInputs[g]
-		}
-		if err := ValidateFP16Inputs(resolvedAltInputs, effReqNonNaN, effReqNeNorm, "graph alt-input"); err != nil {
-			return nil, ChainReport{}, err
 		}
 	}
 
@@ -971,6 +1172,16 @@ func ExecuteChain(
 			return nil, ChainReport{}, err
 		}
 		st.surfaceViews = views
+		// Zero-initialize packed physical input surfaces ONCE at init time so alignment
+		// gaps and tail padding are deterministically zero.
+		for _, surfIdx := range st.packedSurfIdxs {
+			clear(st.surfaceViews[surfIdx])
+		}
+		// Upload bundled static constant surfaces ONCE at init time (0 per-inference copy).
+		for _, cb := range st.constBinds {
+			view := st.surfaceViews[cb.dstSurfIdx]
+			parallelCopy(view, constantsData[cb.offset:cb.offset+cb.bytes])
+		}
 	}
 
 	// Phase 5: Execute warmup + timed runs with end-to-end and per-stage timing and
@@ -998,7 +1209,7 @@ func ExecuteChain(
 		// Populate all stage inputs sourced from graph-level inputs.
 		for i := range stages {
 			for _, bind := range stages[i].inputBinds {
-				parallelCopy(stages[i].surfaceViews[bind.dstSurfIdx], curInputs[bind.graphInputIdx])
+				parallelCopy(stages[i].surfaceViews[bind.dstSurfIdx][bind.dstOffset:bind.dstEnd], curInputs[bind.graphInputIdx])
 			}
 		}
 
@@ -1025,7 +1236,7 @@ func ExecuteChain(
 			// Fan out stage output slices to all downstream stage inputs that reference them.
 			outBuf := st.surfaceViews[st.outIdx]
 			for _, edge := range st.downstream {
-				parallelCopy(stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx], outBuf[edge.srcOffset:edge.srcEnd])
+				parallelCopy(stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx][edge.dstOffset:edge.dstEnd], outBuf[edge.srcOffset:edge.srcEnd])
 			}
 		}
 		chainDT := float64(time.Since(chainT0).Nanoseconds()) / 1e6

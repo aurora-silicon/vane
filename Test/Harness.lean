@@ -1,7 +1,7 @@
 module
 
 public import Vane.Graph
-import Vane.Frontend.Onnx
+public import Vane.Frontend.Onnx
 
 public section
 
@@ -1210,6 +1210,24 @@ def mkI64Bytes (vals : Array Int) : ByteArray := Id.run do
   for v in vals do
     bs := pushU64LE bs (int64ToU64 v)
   return bs
+
+def pbVITyped (name : String) (dims : Array Int) (elemType : Int := onnxFloat16) : ProtoBuilder := Id.run do
+  let mut sh := ProtoBuilder.empty
+  for d in dims do
+    sh := sh.writeMessage 1 (ProtoBuilder.empty.writeInt64 1 d)
+  let tt := (ProtoBuilder.empty.writeInt64 1 elemType).writeMessage 2 sh
+  let tp := ProtoBuilder.empty.writeMessage 1 tt
+  (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
+
+def pbTensorFp16Raw (name : String) (dims : Array Int) (words : Array UInt16) : ProtoBuilder :=
+  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat16
+  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
+  b.writeBytes 9 (u16ArrayToBytes words)
+
+def pbI64RawTensor (name : String) (dims : Array Int) (vals : Array Int) : ProtoBuilder :=
+  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 _root_.onnxInt64
+  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
+  b.writeBytes 9 (mkI64Bytes vals)
 
 def mkI32Bytes (vals : Array Int) : ByteArray := Id.run do
   let mut bs := ByteArray.emptyWithCapacity (4 * vals.size)

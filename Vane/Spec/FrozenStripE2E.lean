@@ -106,7 +106,7 @@ def S_e2e_strict_verified_concurrent : Prop :=
         ((multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env) →
         evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-          multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
+          multiCoreHwxInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
             ConcTrace fps initConcState tr stEnd →
             allDone fps.size stEnd →
@@ -123,25 +123,25 @@ def S_e2e_strict_verified_concurrent : Prop :=
                     some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
                       flatIdx4D_lt_of_logicalToDims hsh ch r col⟩)
 
-/-- Precondition asserting no input tensor in `xs` contains an IEEE fp16 NaN bit pattern
+/-- Precondition asserting no runtime input tensor in `xs` contains an IEEE fp16 NaN bit pattern
     (required for W-strip `w_slice` `neNorm` input copies). -/
 def MultiDagInputsNonNaN (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
     (xs : MultiDagAneInputs aneIn h) : Prop :=
-  ∀ (i : Fin (multiDagAneDesc aneIn h).inputs.size)
-    (ch : Fin (multiDagAneDesc aneIn h).inputs[i].dims.c)
-    (r : Fin (multiDagAneDesc aneIn h).inputs[i].dims.h)
-    (col : Fin (multiDagAneDesc aneIn h).inputs[i].dims.w),
+  ∀ (i : Fin (multiDagAneDesc aneIn h).runtimeInputs.size)
+    (ch : Fin (multiDagAneDesc aneIn h).runtimeInputs[i].dims.c)
+    (r : Fin (multiDagAneDesc aneIn h).runtimeInputs[i].dims.h)
+    (col : Fin (multiDagAneDesc aneIn h).runtimeInputs[i].dims.w),
     isF16NaN (xs i ch r col) = false
 
-/-- Precondition asserting every element of every input tensor in `xs` is a fixed point of
+/-- Precondition asserting every element of every runtime input tensor in `xs` is a fixed point of
     `neNorm` (holds for every IEEE fp16 value except `-0.0` (`0x8000`) and NaNs; required ONLY
     when `(multiDagAneDesc aneIn h).needsInputNeNorm = true`). -/
 def MultiDagInputsNeNorm (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
     (xs : MultiDagAneInputs aneIn h) : Prop :=
-  ∀ (i : Fin (multiDagAneDesc aneIn h).inputs.size)
-    (ch : Fin (multiDagAneDesc aneIn h).inputs[i].dims.c)
-    (r : Fin (multiDagAneDesc aneIn h).inputs[i].dims.h)
-    (col : Fin (multiDagAneDesc aneIn h).inputs[i].dims.w),
+  ∀ (i : Fin (multiDagAneDesc aneIn h).runtimeInputs.size)
+    (ch : Fin (multiDagAneDesc aneIn h).runtimeInputs[i].dims.c)
+    (r : Fin (multiDagAneDesc aneIn h).runtimeInputs[i].dims.h)
+    (col : Fin (multiDagAneDesc aneIn h).runtimeInputs[i].dims.w),
     neNorm (xs i ch r col) = xs i ch r col
 
 /-- Fail-closed end-to-end AneIR → `compileAneProgram` → concrete 4-micro-op concurrent HWX
@@ -166,9 +166,9 @@ def S_e2e_strict_verified_ane_concurrent : Prop :=
           (∀ (tr : List MicroOp) (stEnd : ConcState),
             ConcTrace fps initConcState tr stEnd →
             allDone fps.size stEnd →
-            runProgramConcurrent cm.hwx cm.info (multiDagAneInputSurfaces aneIn hAne xs) tr = .ok #[yHwx] ∧
+            runProgramConcurrent cm.hwx cm.info (multiDagAneHwxInputSurfaces aneIn hAne xs) tr = .ok #[yHwx] ∧
             runProgramConcurrentDonated cm.hwx cm.info aneIn.donations.toList
-              (multiDagAneInputSurfaces aneIn hAne xs) tr = .ok #[yHwx]) ∧
+              (multiDagAneHwxInputSurfaces aneIn hAne xs) tr = .ok #[yHwx]) ∧
           ∀ (oi : Fin (multiDagAneOuts aneIn hAne).size)
             (ch : Fin (multiDagAneOuts aneIn hAne)[oi].dims.c)
             (r : Fin (multiDagAneOuts aneIn hAne)[oi].dims.h)
@@ -199,7 +199,7 @@ def S_e2e_strict_verified_core_direct_concurrent : Prop :=
         ((multiCoreDagDesc g hCore).needsInputNeNorm = true → EnvNeNorm env) →
         evalCoreFp16Outputs g env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-          multiCoreInputSurfaces g hCore env = some inSurfs ∧
+          multiCoreHwxInputSurfaces g hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
             ConcTrace fps initConcState tr stEnd →
             allDone fps.size stEnd →

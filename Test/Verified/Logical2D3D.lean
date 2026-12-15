@@ -151,31 +151,47 @@ private def checkLogical2DPositive (parallel : Bool) : Except String Unit := do
       let _ ← checkStrictMultiE2E s!"{tgt.name}/2d-unary-lut" g 6111
       pure ()
 
-    -- 1c. 2D elemBinary: runtime-runtime, scalar broadcast, [C], [1,C], scalar constants
+    -- 1c. 2D binary ops: 3-runtime-input broadcast + scalar uniform consts, AND
+    --     2-runtime-input + bundled 1D/2D static consts
     checks := checks.push fun () => do
       let ty := mkTy2D 8
-      let g : SSAGraph CoreOp := {
+      let gRt : SSAGraph CoreOp := {
         target := tgt
         inputs := #[(0, "x", ty), (1, "y", ty), (2, "s", mkTy2D 1)]
         nodes := #[
           { name := "add_rt", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(3, ty)] },
           { name := "mul_sc_rt", op := .elemBinary .mul, inputs := #[3, 2], outputs := #[(4, ty)] },
-          { name := "c1d", op := .const (.fp16 (mkQ15SafeBytes 8 6113)),
-            inputs := #[], outputs := #[(5, { shape := #[8], dtype := .fp16 })] },
-          { name := "add_c1d", op := .elemBinary .add, inputs := #[4, 5], outputs := #[(6, ty)] },
-          { name := "c2d", op := .const (.fp16 (mkQ15SafeBytes 8 6115)),
-            inputs := #[], outputs := #[(7, mkTy2D 8)] },
-          { name := "sub_c2d_lhs", op := .elemBinary .sub, inputs := #[7, 6], outputs := #[(8, ty)] },
           { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
-            inputs := #[], outputs := #[(9, { shape := #[1], dtype := .fp16 })] },
-          { name := "mul_csc", op := .elemBinary .mul, inputs := #[8, 9], outputs := #[(10, ty)] },
+            inputs := #[], outputs := #[(5, { shape := #[1], dtype := .fp16 })] },
+          { name := "mul_csc", op := .elemBinary .mul, inputs := #[4, 5], outputs := #[(6, ty)] },
           { name := "csc2", op := .const (.fp16 (mkF16ConstBytes #[0x3c00])),
-            inputs := #[], outputs := #[(11, mkTy2D 1)] },
-          { name := "add_csc2", op := .elemBinary .add, inputs := #[10, 11], outputs := #[(12, ty)] }
+            inputs := #[], outputs := #[(7, mkTy2D 1)] },
+          { name := "add_csc2", op := .elemBinary .add, inputs := #[6, 7], outputs := #[(8, ty)] }
         ]
-        outputs := #[12]
+        outputs := #[8]
       }
-      let _ ← checkStrictMultiE2E s!"{tgt.name}/2d-binary-all" g 6119
+      let _ ← checkStrictMultiE2E s!"{tgt.name}/2d-binary-rt3" gRt 6118
+      let gConst : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty), (1, "y", ty)]
+        nodes := #[
+          { name := "add_rt", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, ty)] },
+          { name := "c1d", op := .const (.fp16 (mkQ15SafeBytes 8 6113)),
+            inputs := #[], outputs := #[(3, { shape := #[8], dtype := .fp16 })] },
+          { name := "add_c1d", op := .elemBinary .add, inputs := #[2, 3], outputs := #[(4, ty)] },
+          { name := "c2d", op := .const (.fp16 (mkQ15SafeBytes 8 6115)),
+            inputs := #[], outputs := #[(5, mkTy2D 8)] },
+          { name := "sub_c2d_lhs", op := .elemBinary .sub, inputs := #[5, 4], outputs := #[(6, ty)] },
+          { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
+            inputs := #[], outputs := #[(7, { shape := #[1], dtype := .fp16 })] },
+          { name := "mul_csc", op := .elemBinary .mul, inputs := #[6, 7], outputs := #[(8, ty)] },
+          { name := "csc2", op := .const (.fp16 (mkF16ConstBytes #[0x3c00])),
+            inputs := #[], outputs := #[(9, mkTy2D 1)] },
+          { name := "add_csc2", op := .elemBinary .add, inputs := #[8, 9], outputs := #[(10, ty)] }
+        ]
+        outputs := #[10]
+      }
+      let _ ← checkStrictMultiE2E s!"{tgt.name}/2d-binary-all" gConst 6119
       pure ()
 
     -- 1d. 2D reduce axis #[1] (sum, mean, max, rsqrtMeanSquare)
@@ -293,7 +309,7 @@ private def checkLogical3DPositive (parallel : Bool) : Except String Unit := do
     -- 2c. 3D elemUnary (.log/.softplus), lut, elemBinary (runtime, (1,1,K) bcast, [K]/[1,1,K]/[H,M,K]/scalar consts)
     checks := checks.push fun () => do
       let ty := mkTy3D 2 4 8
-      let g : SSAGraph CoreOp := {
+      let gRt : SSAGraph CoreOp := {
         target := tgt
         inputs := #[(0, "x", ty), (1, "b", mkTy3D 1 1 8), (2, "s", mkTy3D 1 1 1)]
         nodes := #[
@@ -302,22 +318,37 @@ private def checkLogical3DPositive (parallel : Bool) : Except String Unit := do
           { name := "si", op := .lut (.lut .silu), inputs := #[4], outputs := #[(5, ty)] },
           { name := "add_11k", op := .elemBinary .add, inputs := #[5, 1], outputs := #[(6, ty)] },
           { name := "mul_111", op := .elemBinary .mul, inputs := #[6, 2], outputs := #[(7, ty)] },
-          { name := "ck", op := .const (.fp16 (mkQ15SafeBytes 8 6231)),
-            inputs := #[], outputs := #[(8, { shape := #[8], dtype := .fp16 })] },
-          { name := "add_ck", op := .elemBinary .add, inputs := #[7, 8], outputs := #[(9, ty)] },
-          { name := "c11k", op := .const (.fp16 (mkQ15SafeBytes 8 6233)),
-            inputs := #[], outputs := #[(10, mkTy3D 1 1 8)] },
-          { name := "mul_c11k", op := .elemBinary .mul, inputs := #[9, 10], outputs := #[(11, ty)] },
-          { name := "chmk", op := .const (.fp16 (mkQ15SafeBytes (2 * 4 * 8) 6235)),
-            inputs := #[], outputs := #[(12, ty)] },
-          { name := "sub_chmk", op := .elemBinary .sub, inputs := #[12, 11], outputs := #[(13, ty)] },
           { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
-            inputs := #[], outputs := #[(14, { shape := #[1], dtype := .fp16 })] },
-          { name := "add_csc", op := .elemBinary .add, inputs := #[13, 14], outputs := #[(15, ty)] }
+            inputs := #[], outputs := #[(8, { shape := #[1], dtype := .fp16 })] },
+          { name := "add_csc", op := .elemBinary .add, inputs := #[7, 8], outputs := #[(9, ty)] }
         ]
-        outputs := #[15]
+        outputs := #[9]
       }
-      let _ ← checkStrictMultiE2E s!"{tgt.name}/3d-unary-lut-binary" g 6239
+      let _ ← checkStrictMultiE2E s!"{tgt.name}/3d-unary-lut-binary-rt3" gRt 6238
+      let gConst : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty), (1, "b", mkTy3D 1 1 8)]
+        nodes := #[
+          { name := "sp", op := .elemUnary .softplus, inputs := #[0], outputs := #[(2, ty)] },
+          { name := "lg", op := .elemUnary .log, inputs := #[2], outputs := #[(3, ty)] },
+          { name := "si", op := .lut (.lut .silu), inputs := #[3], outputs := #[(4, ty)] },
+          { name := "add_11k", op := .elemBinary .add, inputs := #[4, 1], outputs := #[(5, ty)] },
+          { name := "ck", op := .const (.fp16 (mkQ15SafeBytes 8 6231)),
+            inputs := #[], outputs := #[(6, { shape := #[8], dtype := .fp16 })] },
+          { name := "add_ck", op := .elemBinary .add, inputs := #[5, 6], outputs := #[(7, ty)] },
+          { name := "c11k", op := .const (.fp16 (mkQ15SafeBytes 8 6233)),
+            inputs := #[], outputs := #[(8, mkTy3D 1 1 8)] },
+          { name := "mul_c11k", op := .elemBinary .mul, inputs := #[7, 8], outputs := #[(9, ty)] },
+          { name := "chmk", op := .const (.fp16 (mkQ15SafeBytes (2 * 4 * 8) 6235)),
+            inputs := #[], outputs := #[(10, ty)] },
+          { name := "sub_chmk", op := .elemBinary .sub, inputs := #[10, 9], outputs := #[(11, ty)] },
+          { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
+            inputs := #[], outputs := #[(12, { shape := #[1], dtype := .fp16 })] },
+          { name := "add_csc", op := .elemBinary .add, inputs := #[11, 12], outputs := #[(13, ty)] }
+        ]
+        outputs := #[13]
+      }
+      let _ ← checkStrictMultiE2E s!"{tgt.name}/3d-unary-lut-binary" gConst 6239
       pure ()
 
     -- 2d. 3D reduce axis #[2]: Softmax + RMSNorm transformer patterns
@@ -370,6 +401,84 @@ private def checkLogical3DPositive (parallel : Bool) : Except String Unit := do
         outputs := #[6]
       }
       let _ ← checkStrictLogicalNoSimplify s!"{tgt.name}/3d-slice-concat" g 6251
+      pure ()
+
+    -- 2e2. 3D H=1 Concat(axis=1) & Slice(axis=1): ViT CLS-token prepend, middle slice, and CLS extraction
+    checks := checks.push fun () => do
+      -- Small 3D H=1 concat(axis=1) [1,1,64] ++ [1,10,64] -> [1,11,64], CLS slice [1,1,64], middle slice [1,4,64]
+      let gSmall : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "cls", mkTy3D 1 1 64), (1, "patches", mkTy3D 1 10 64)]
+        nodes := #[
+          { name := "r_cls", op := .lut .relu, inputs := #[0], outputs := #[(2, mkTy3D 1 1 64)] },
+          { name := "r_pat", op := .lut .relu, inputs := #[1], outputs := #[(3, mkTy3D 1 10 64)] },
+          { name := "cat_m", op := .concat 1, inputs := #[2, 3], outputs := #[(4, mkTy3D 1 11 64)] },
+          { name := "abs_all", op := .elemUnary .abs, inputs := #[4], outputs := #[(5, mkTy3D 1 11 64)] },
+          { name := "sl_cls", op := .slice #[0, 0, 0] #[1, 1, 64] #[1, 1, 1], inputs := #[5], outputs := #[(6, mkTy3D 1 1 64)] },
+          { name := "sl_mid", op := .slice #[0, 3, 0] #[1, 7, 64] #[1, 1, 1], inputs := #[3], outputs := #[(7, mkTy3D 1 4 64)] }
+        ]
+        outputs := #[6, 7]
+      }
+      let _ ← checkStrictLogicalNoSimplify s!"{tgt.name}/3d-h1-concat-slice-ax1" gSmall 6253 (checkConc := true)
+      -- 3-way 3D H=1 concat(axis=1): [1,1,32] ++ [1,3,32] ++ [1,2,32] -> [1,6,32] + tail slice [1,2,32]
+      let g3Way : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "a", mkTy3D 1 1 32), (1, "b", mkTy3D 1 3 32), (2, "c", mkTy3D 1 2 32)]
+        nodes := #[
+          { name := "ra", op := .lut .relu, inputs := #[0], outputs := #[(3, mkTy3D 1 1 32)] },
+          { name := "rb", op := .lut .relu, inputs := #[1], outputs := #[(4, mkTy3D 1 3 32)] },
+          { name := "rc", op := .lut .relu, inputs := #[2], outputs := #[(5, mkTy3D 1 2 32)] },
+          { name := "cat3", op := .concat 1, inputs := #[3, 4, 5], outputs := #[(6, mkTy3D 1 6 32)] },
+          { name := "sl_tail", op := .slice #[0, 4, 0] #[1, 6, 32] #[1, 1, 1], inputs := #[6], outputs := #[(7, mkTy3D 1 2 32)] }
+        ]
+        outputs := #[6, 7]
+      }
+      let _ ← checkStrictLogicalNoSimplify s!"{tgt.name}/3d-h1-concat3-slice-ax1" g3Way 6254
+      -- Exact ViT-Tiny CLS prepend & extract shapes: [1,1,192] ++ [1,196,192] -> [1,197,192] -> [1,1,192]
+      let gVit : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "cls", mkTy3D 1 1 192), (1, "patches", mkTy3D 1 196 192)]
+        nodes := #[
+          { name := "r_cls", op := .lut .relu, inputs := #[0], outputs := #[(2, mkTy3D 1 1 192)] },
+          { name := "r_pat", op := .lut .relu, inputs := #[1], outputs := #[(3, mkTy3D 1 196 192)] },
+          { name := "cat_vit", op := .concat 1, inputs := #[2, 3], outputs := #[(4, mkTy3D 1 197 192)] },
+          { name := "neg_vit", op := .elemUnary .neg, inputs := #[4], outputs := #[(5, mkTy3D 1 197 192)] },
+          { name := "sl_vit_cls", op := .slice #[0, 0, 0] #[1, 1, 192] #[1, 1, 1], inputs := #[5], outputs := #[(6, mkTy3D 1 1 192)] }
+        ]
+        outputs := #[6]
+      }
+      let _ ← checkStrictLogicalNoSimplify s!"{tgt.name}/3d-h1-vit-cls-prepend-extract" gVit 6255
+      -- 3D H=1 single-slice MatMul (M<=16, m0=0) producers feeding user Concat(axis=1):
+      -- must materialize cleanly via cConcat (not alias at offset m0*rowBN = 0!)
+      let gMmCat : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "a0", mkTy3D 1 4 8), (1, "a1", mkTy3D 1 6 8), (2, "b", mkTy3D 1 8 64)]
+        nodes := #[
+          { name := "mm0", op := .matmul false false 0x3c00, inputs := #[0, 2], outputs := #[(3, mkTy3D 1 4 64)] },
+          { name := "mm1", op := .matmul false false 0x3c00, inputs := #[1, 2], outputs := #[(4, mkTy3D 1 6 64)] },
+          { name := "cat_mm", op := .concat 1, inputs := #[3, 4], outputs := #[(5, mkTy3D 1 10 64)] }
+        ]
+        outputs := #[5]
+      }
+      let _ ← checkStrictLogicalNoSimplify s!"{tgt.name}/3d-h1-matmul-concat-ax1" gMmCat 6256 (checkConc := true)
+      -- Zero-copy cSlice subview path on 3D H=1 Slice(axis=1):
+      -- graph input [1,6,32] -> Slice(axis=1, b1=1..5) -> zero-copy Reshape [1,4,1,32] -> Conv1x1 (1 task total!)
+      let gZeroCopySlice : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy3D 1 6 32)]
+        nodes := #[
+          { name := "sl_zc", op := .slice #[0, 1, 0] #[1, 5, 32] #[1, 1, 1], inputs := #[0], outputs := #[(1, mkTy3D 1 4 32)] },
+          { name := "to4d", op := .reshape #[1, 4, 1, 32], inputs := #[1], outputs := #[(2, mkTy 4 1 32)] },
+          { name := "w", op := .const (.fp16 (mkF16Bytes (8 * 4) 6258)),
+            inputs := #[], outputs := #[(3, { shape := #[8, 4, 1, 1], dtype := .fp16 })] },
+          { name := "conv", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .relu,
+            inputs := #[2, 3], outputs := #[(4, mkTy 8 1 32)] }
+        ]
+        outputs := #[4]
+      }
+      let (_, _, cmZc) ← checkStrictLogicalNoSimplify s!"{tgt.name}/3d-h1-cslice-zerocopy" gZeroCopySlice 6259 (checkConc := true)
+      if cmZc.verifySummary.total != 1 then
+        throw s!"{tgt.name}/3d-h1-cslice-zerocopy: expected 1 task (0 for zero-copy 3D H=1 cSlice & reshape), got {cmZc.verifySummary.total}"
       pure ()
 
     -- 2f. Cross-rank reshape [H,M,K] <-> [1,H,M,K] and zero-copy [H,M,K] <-> [1,H*M,1,K], plus mixed 2D+3D+4D multi-output!
@@ -528,13 +637,22 @@ private def checkLogical2D3DNegative : Except String Unit := do
     nodes := #[{ name := "rd", op := .reduce .sum #[0] true 0, inputs := #[0], outputs := #[(1, mkTy2D 8)] }]
     outputs := #[1]
   }
-  -- 3i. 3D unsupported slice: axis 1 and unaligned axis 2
-  expectLogicalRejected "neg-3d-slice-ax1" "3D Slice only supports slicing along axis 0 or last axis 2/-1" {
+  -- 3i. 3D unsupported slice: axis 1 (when H>1) and unaligned axis 2
+  expectLogicalRejected "neg-3d-slice-ax1" "3D Slice only supports slicing along axis 0, axis 1 (when H=1), or last axis 2/-1" {
     target := tgt
     inputs := #[(0, "x", mkTy3D 2 4 8)]
     nodes := #[
       { name := "r", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy3D 2 4 8)] },
       { name := "sl", op := .slice #[0, 1, 0] #[2, 3, 8] #[1, 1, 1], inputs := #[1], outputs := #[(2, mkTy3D 2 2 8)] }
+    ]
+    outputs := #[2]
+  }
+  expectLogicalRejected "neg-3d-slice-ax1-step2" "3D Slice only supports slicing along axis 0, axis 1 (when H=1), or last axis 2/-1" {
+    target := tgt
+    inputs := #[(0, "x", mkTy3D 1 6 8)]
+    nodes := #[
+      { name := "r", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy3D 1 6 8)] },
+      { name := "sl", op := .slice #[0, 0, 0] #[1, 6, 8] #[1, 2, 1], inputs := #[1], outputs := #[(2, mkTy3D 1 3 8)] }
     ]
     outputs := #[2]
   }
@@ -547,7 +665,7 @@ private def checkLogical2D3DNegative : Except String Unit := do
     ]
     outputs := #[2]
   }
-  -- 3j. 3D unsupported concat: axis 0, axis 1, mismatched (H, M)
+  -- 3j. 3D unsupported concat: axis 0, axis 1 (H>1), axis 1 (mismatched H/K), mismatched (H, M)
   expectLogicalRejected "neg-3d-concat-ax0" "3D Concat axis 0 not supported" {
     target := tgt
     inputs := #[(0, "a", mkTy3D 2 4 8), (1, "b", mkTy3D 2 4 8)]
@@ -558,6 +676,18 @@ private def checkLogical2D3DNegative : Except String Unit := do
     target := tgt
     inputs := #[(0, "a", mkTy3D 2 4 8), (1, "b", mkTy3D 2 4 8)]
     nodes := #[{ name := "c", op := .concat 1, inputs := #[0, 1], outputs := #[(2, mkTy3D 2 8 8)] }]
+    outputs := #[2]
+  }
+  expectLogicalRejected "neg-3d-concat-ax1-mismatch-hk" "mismatched (H,K)" {
+    target := tgt
+    inputs := #[(0, "a", mkTy3D 1 4 8), (1, "b", mkTy3D 1 4 16)]
+    nodes := #[{ name := "c", op := .concat 1, inputs := #[0, 1], outputs := #[(2, mkTy3D 1 8 8)] }]
+    outputs := #[2]
+  }
+  expectLogicalRejected "neg-3d-concat-ax1-mismatch-h" "mismatched (H,K)" {
+    target := tgt
+    inputs := #[(0, "a", mkTy3D 1 4 8), (1, "b", mkTy3D 2 4 8)]
+    nodes := #[{ name := "c", op := .concat 1, inputs := #[0, 1], outputs := #[(2, mkTy3D 1 8 8)] }]
     outputs := #[2]
   }
   expectLogicalRejected "neg-3d-concat-mismatch-hm" "mismatched (H,M)" {

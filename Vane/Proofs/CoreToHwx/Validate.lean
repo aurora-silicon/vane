@@ -79,6 +79,29 @@ theorem matchInputs_props :
       | zero => exact hdimEq
       | succ k => exact hdims k (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hc)
 
+theorem matchStaticInputs_props {cStatics : List DagAneInput} :
+    ∀ {aStatics : List DagAneInput} {rel : List (ValueId × ValueId)},
+      matchStaticInputs cStatics aStatics = .ok rel →
+      ∀ p ∈ rel, ∃ a ∈ aStatics, ∃ c ∈ cStatics,
+        p = (a.id, c.id) ∧ a.dims = c.dims ∧ a.staticData? = c.staticData? := by
+  intro aStatics; induction aStatics with
+  | nil =>
+    intro rel h p hp; cases h; cases hp
+  | cons a rest ih =>
+    intro rel h p hp
+    dsimp only [matchStaticInputs] at h
+    have ⟨_, h1⟩ := except_ite_error_ok h
+    obtain ⟨tail, hTail, hOk⟩ := except_bind_ok h1; cases hOk
+    rcases List.mem_append.mp hp with hHit | hInTail
+    · obtain ⟨c, hcMem, hcEq⟩ := List.mem_map.mp hHit
+      obtain ⟨hcIn, hcPred⟩ := List.mem_filter.mp hcMem
+      simp only [Bool.and_eq_true] at hcPred
+      have hDimEq : c.dims = a.dims := tensorDims_eq_of_beq hcPred.1
+      have hSdEq : c.staticData? = a.staticData? := beq_iff_eq.mp hcPred.2
+      exact ⟨a, List.mem_cons_self .., c, hcIn, hcEq.symm, hDimEq.symm, hSdEq.symm⟩
+    · obtain ⟨a', ha', c, hc, hpEq, hDim, hSd⟩ := ih hTail p hInTail
+      exact ⟨a', List.mem_cons_of_mem _ ha', c, hc, hpEq, hDim, hSd⟩
+
 theorem surfaceOf_tensorValToTensor_eq {d1 d2 : TensorDims} (hd : d1 = d2)
     (t : TensorVal UInt16) (h1 : t.shape = [1, d1.c, d1.h, d1.w])
     (h2 : t.shape = [1, d2.c, d2.h, d2.w]) :

@@ -1,6 +1,7 @@
 module
 
 public import Vane.Machine.Types
+public import Vane.Spec.DagAneDesc
 
 public section
 
@@ -496,8 +497,8 @@ private def isLogicalBufL2Eligible
     return false
   match pt.op with
   | .dmaView desc lbl =>
-    -- Only `w_slice` (non-transpose, N=1, D=1, explicit L2 placement) writes directly to L2
-    if lbl != "w_slice" || desc.transposeCW || desc.batchN != 1 || desc.d != 1 then
+    -- Only `w_slice` and `unpack_in` (non-transpose, N=1, D=1) write directly to L2
+    if (lbl != "w_slice" && lbl != "unpack_in") || desc.transposeCW || desc.batchN != 1 || desc.d != 1 then
       return false
   | .neMatmul heads _ _ _ _ _ _ _ totalM =>
     if heads > 1 || totalM > 16 then
@@ -631,21 +632,87 @@ def validateDonations
   validateDonationsAux inputSurfs outSlots hwxOutSpanBytes inSurfBufIds outSurfBufId
     buffers machineTasks taskOutSurfIdx [] [] #[] rawDonations.toList
 
+/-- Consumer shape-sensitivity tier for runtime input `vid` on a single `AneNode`
+    (mirrors `Vane.Spec.dagNodeInputTier` identically). -/
+private def aneNodeInputTier (vid : ValueId) (nd : IRNode AneOp) : Nat :=
+  match nd.op with
+  | .pe (.pool ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
+  | .pe (.reduce ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
+  | .neConv .. => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neAct (.nePool ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neAct (.channelReduce ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neMatmul .. => if nd.inputs.getD 1 0 == vid then 1 else 0
+  | _ => 0
+
+/-- Compute the canonical runtime input packing plan for `prog`, shared by `planMemory`
+    and `Vane.Backend.Partition.packStageRuntimeInputRefs`:
+    - Unpacked fast path (`numRt <= availRtSurfs`): 1:1 dedicated physical surfaces (zero overhead).
+    - Packed path (`numRt > availRtSurfs`): `availRtSurfs - 1` dedicated surfaces + 1 packed runtime
+      surface (`[1, cPack, hPack, 32]`), with leading `unpack_in` copies for shape-sensitive consumers. -/
+def computeRuntimeInputPackPlan (prog : AneProgram) : Except String Vane.Spec.RuntimeInputPackPlan := do
+  let g := prog.graph
+  let isStaticVid (v : ValueId) : Bool := prog.staticConsts.any fun p => p.1 == v
+  let rtInputs := g.inputs.filter fun e => !isStaticVid e.1
+  let numRt := rtInputs.size
+  let hasConstSurf := g.inputs.any fun e => isStaticVid e.1
+  let availRtSurfs := if hasConstSurf then 2 else 3
+  if numRt <= availRtSurfs then
+    pure {
+      isPacked := false
+      dedicatedRtIdxs := List.range numRt
+      packedSlots := []
+      packedSurfDims := { c := 1, h := 1, w := 32 }
+      packedPhysIdx := numRt
+      staticPhysIdx := numRt
+      unpackedInputIds := []
+    }
+  else
+    match Vane.Spec.extractMultiDagAne? prog with
+    | some desc =>
+      pure (Vane.Spec.packRuntimeInputPlan desc.inputs.toList desc.nodes.toList)
+    | none =>
+      let mut rtDagInps : List Vane.Spec.DagAneInput := []
+      for (vid, nm, ty) in rtInputs do
+        let sh ← tensorTypeToShape4D ty s!"input '{nm}'"
+        if sh.n != 1 then
+          throw s!"MemoryPlan: packed runtime input '{nm}' requires batch N=1 (got N={sh.n})"
+        rtDagInps := rtDagInps ++ [{ id := vid, dims := shape4DToDims sh, staticData? := none }]
+      let dummyNodes : List Vane.Spec.DagAneNode :=
+        rtDagInps.filterMap fun di =>
+          let tier := g.nodes.foldl (fun acc nd => max acc (aneNodeInputTier di.id nd)) 0
+          if tier == 2 then
+            some (.pePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
+          else if tier == 1 then
+            some (.nePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
+          else none
+      pure (Vane.Spec.packRuntimeInputPlanList rtDagInps hasConstSurf dummyNodes)
+
 /-- Run L3 bufferization, zero-copy subview resolution, exact live-interval analysis,
     `Vane.Alloc.allocate` L2 rolling/ping-pong slot packing, selective L2↔DRAM BAR 3 spilling,
     and ABI v3 single-output-surface multi-output packing on a value-semantic `AneProgram`,
     emitting a `MachineProgram` with explicit `MemoryPlanWitness`. -/
 def planMemory (prog : AneProgram) : Except String MachineProgram := do
   let g := prog.graph
-  if g.inputs.isEmpty || g.inputs.size > 3 then
-    throw s!"MemoryPlan: graph must have 1..3 network inputs, got {g.inputs.size}"
+  let isStaticVid (v : ValueId) : Bool := prog.staticConsts.any fun p => p.1 == v
+  let mut rtInputs : Array (ValueId × String × TensorType) := #[]
+  let mut stInputs : Array (ValueId × String × TensorType) := #[]
+  let mut seenStatic : Bool := false
+  for inp in g.inputs do
+    if isStaticVid inp.1 then
+      seenStatic := true
+      stInputs := stInputs.push inp
+    else
+      if seenStatic then
+        throw "MemoryPlan: runtime inputs must precede static constant inputs"
+      rtInputs := rtInputs.push inp
+  let numRt := rtInputs.size
+  let hasConstSurf := !stInputs.isEmpty
+  if numRt == 0 && !hasConstSurf then
+    throw "MemoryPlan: graph must have at least 1 input surface"
   if g.outputs.isEmpty then
     throw "MemoryPlan: graph must have at least 1 output"
   if g.nodes.isEmpty && g.outputs.size < 2 then
     throw "MemoryPlan: graph must have at least 1 node"
-
-  -- ABI v3 requires exactly 1 HWX output surface (`buf_id = 4`), so 1..3 inputs + 1 output = 2..4 HWX surfaces.
-  let (inShorts, outShorts) ← deriveSurfaceShortNames g.inputs prog.inputShortNames 1 prog.outputShortNames
 
   -- Collect shapes of all SSA values in `g`
   let mut shMap : Array (ValueId × Shape4D) := #[]
@@ -659,6 +726,48 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     match lookupAssoc shMap v with
     | some s => pure s
     | none => throw s!"MemoryPlan ({ctx}): missing shape for %{v}"
+
+  let rtPlan ← computeRuntimeInputPackPlan prog
+
+  let packedInShape : Shape4D :=
+    { n := 1, c := rtPlan.packedSurfDims.c, h := rtPlan.packedSurfDims.h, w := rtPlan.packedSurfDims.w }
+  if rtPlan.isPacked then
+    if packedInShape.c == 0 || packedInShape.c > 65535 || packedInShape.h == 0 || packedInShape.h > 65535 then
+      throw s!"MemoryPlan: packed runtime input surface dims {repr packedInShape} exceed ABI v3 surface limits"
+
+  let physRtCount := if rtPlan.isPacked then rtPlan.dedicatedRtIdxs.length + 1 else numRt
+  let physInCount := physRtCount + (if hasConstSurf then 1 else 0)
+  if physInCount == 0 || physInCount > 3 then
+    throw s!"MemoryPlan: graph must have 1..3 physical input surfaces, got {physInCount} (runtime={numRt}, hasStaticConst={hasConstSurf})"
+
+  -- Pack all static constants (if any) into ONE physical ABI v3 input surface
+  let mut stDagInps : Array Vane.Spec.DagAneInput := Array.mkEmpty stInputs.size
+  for (vid, nm, _) in stInputs do
+    let sh ← getSh vid nm
+    if sh.n != 1 then
+      throw s!"MemoryPlan: static constant input '{nm}' requires batch N=1 (got N={sh.n})"
+    let some (_, words) := prog.staticConsts.find? fun p => p.1 == vid
+      | throw s!"MemoryPlan: missing static constant payload for input '{nm}' (%{vid})"
+    if words.size != sh.c * (sh.h * sh.w) then
+      throw s!"MemoryPlan: static constant '{nm}' word count {words.size} != {sh.c}*{sh.h}*{sh.w}"
+    stDagInps := stDagInps.push { id := vid, dims := shape4DToDims sh, staticData? := some words }
+  let (stSlots, stTotalBytes) := Vane.Spec.layoutStaticSlots stDagInps.toList
+  let constSurfDims := Vane.Spec.packedConstSurfDims stTotalBytes
+  let constSurfShape : Shape4D := { n := 1, c := constSurfDims.c, h := constSurfDims.h, w := constSurfDims.w }
+  let staticConstBytes : ByteArray :=
+    if hasConstSurf then Vane.Spec.encodeStaticConstSurfaceBytes stDagInps.toList else ByteArray.empty
+
+  -- ABI v3 requires exactly 1 HWX output surface (`buf_id = 4`), so 1..3 physical inputs + 1 output = 2..4 HWX surfaces.
+  let mut physInDecls : Array (ValueId × String × TensorType) := Array.mkEmpty physInCount
+  if !rtPlan.isPacked then
+    physInDecls := rtInputs
+  else
+    for rtIdx in rtPlan.dedicatedRtIdxs do
+      physInDecls := physInDecls.push rtInputs[rtIdx]!
+    physInDecls := physInDecls.push (0, "in_packed", shape4DToTensorType packedInShape)
+  if hasConstSurf then
+    physInDecls := physInDecls.push (0, "const", shape4DToTensorType constSurfShape)
+  let (inShorts, outShorts) ← deriveSurfaceShortNames physInDecls prog.inputShortNames 1 prog.outputShortNames
 
   -- Count consumers of every SSA value in `g`
   let mut useCount : Array (ValueId × Nat) := #[]
@@ -690,13 +799,13 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   for ni in [:g.nodes.size] do
     let nd := g.nodes[ni]!
     match nd.op with
-    | .dmaView desc _ =>
+    | .dmaView desc lbl =>
       if desc.aliasable then
         match desc.concatAxis? with
         | some 1 =>
           -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
           -- and is produced by an op that supports writing at an explicit `outByteOffset`
-          -- (`neConv 1x1`, `neMatmul`, or `neConv 3x3` when writing to scratch).
+          -- (`neConv 1x1`, `neMatmul` for `matmul_join`, or `neConv 3x3` when writing to scratch).
           let mut canAlias : Bool := nd.inputs.size >= 2
           let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
           let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
@@ -726,10 +835,13 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
                   prodIdxs := prodIdxs.push pIdx
                   cCursor := cCursor + pSh.c
               | .neMatmul _ _ _ n _ _ _ m0 _ =>
-                let rowBN := alignUp (2 * n) dmaLineBytes
-                offsets := offsets.push (m0 * rowBN)
-                prodIdxs := prodIdxs.push pIdx
-                cCursor := cCursor + pSh.c
+                if lbl == "matmul_join" then
+                  let rowBN := alignUp (2 * n) dmaLineBytes
+                  offsets := offsets.push (m0 * rowBN)
+                  prodIdxs := prodIdxs.push pIdx
+                  cCursor := cCursor + pSh.c
+                else
+                  canAlias := false
               | _ => canAlias := false
           if canAlias then
             skippedNodes := skippedNodes.set! ni true
@@ -741,7 +853,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           -- and ALL consumers are `neConv 1x1 s=(1,1)`!
           let outVid := nd.outputs[0]!.1
           let inVid := nd.inputs[0]!
-          let inIsInputSurf := g.inputs.any fun e => e.1 == inVid
+          let inIsInputSurf :=
+            if !rtPlan.isPacked then rtInputs.any fun e => e.1 == inVid
+            else rtPlan.dedicatedRtIdxs.any fun idx => rtInputs[idx]!.1 == inVid
           if !g.outputs.contains outVid && inIsInputSurf && desc.srcBaseOff % dmaLineBytes == 0 then
             let mut allConsumersConv1x1 := true
             let mut hasAnyConsumer := false
@@ -999,6 +1113,64 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       rebuiltOutMap := rebuiltOutMap.push (some oiPack)
     prepTasks := rebuiltTasks
     directMultiOutMap := rebuiltOutMap
+
+  -- Prepend leading `unpack_in` `dmaView` identity copy tasks for any packed runtime input
+  -- consumed by a shape-sensitive op (`neConv`, `pePool`, `nePool`, `neMatmul-B`, `peReduce`,
+  -- `neChannelReduce`), rewriting consumer task inputs to read from the unpacked L2/scratch buffer.
+  if rtPlan.isPacked && !rtPlan.unpackedInputIds.isEmpty then
+    let mut unpackTasks : Array PrepTask := #[]
+    let mut rewritePairs : Array (ValueId × ValueId) := #[]
+    for sl in rtPlan.packedSlots do
+      if sl.needsUnpack then
+        let vid := sl.inp.id
+        let sh ← getSh vid s!"unpack_in_{sl.rtIdx}"
+        let rSt := sh.rowStride
+        let pSt := sh.planeStride
+        let bSt := sh.batchStride
+        let cp : ViewCopy := {
+          n := sh.n, c := sh.c, h := sh.h, w := sh.w, d := 1
+          inOff := 0
+          inRowStride := if sh.h > 1 then rSt else 0
+          inPlaneStride := if sh.c > 1 then pSt else 0
+          inNStride := if sh.n > 1 then bSt else 0
+          outOff := 0
+          outRowStride := if sh.h > 1 then rSt else 0
+          outPlaneStride := if sh.c > 1 then pSt else 0
+          outNStride := if sh.n > 1 then bSt else 0
+          transposeCW := false
+        }
+        let desc : DmaViewSpec := {
+          inShape := sh, outShape := sh
+          srcStrides := sh.dramStrides, dstStrides := sh.dramStrides
+          batchN := sh.n
+          explicitCopy? := some cp
+        }
+        let uVid := nextVirtVid; nextVirtVid := nextVirtVid + 1
+        shMap := shMap.push (uVid, sh)
+        rewritePairs := rewritePairs.push (vid, uVid)
+        unpackTasks := unpackTasks.push {
+          name := s!"unpack_in_{sl.rtIdx}"
+          logicalId := s!"unpack_in_{sl.rtIdx}"
+          op := .dmaView desc "unpack_in"
+          inputs := #[vid]
+          outVid := uVid
+          outShape := sh
+          explicitViewCopy? := some cp
+        }
+    let rewrittenTasks := prepTasks.map fun pt =>
+      { pt with
+        inputs := pt.inputs.map fun iv =>
+          match lookupAssoc rewritePairs iv with
+          | some uv => uv
+          | none => iv }
+    prepTasks := unpackTasks ++ rewrittenTasks
+    directMultiOutMap := Array.replicate unpackTasks.size none ++ directMultiOutMap
+
+  -- Rebind `getSh` to read the finalized `shMap` (including `pack_out` and `unpack_in` virtual vids)
+  let getSh := fun (v : ValueId) (ctx : String) => do
+    match lookupAssoc shMap v with
+    | some s => pure s
+    | none => throw s!"MemoryPlan ({ctx}): missing shape for %{v}"
 
   let n := prepTasks.size
   if n == 0 || n > 256 then
@@ -1353,12 +1525,34 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   }
   let (placedScratch, scratchBytes) := allocateScratchBuffers dramLiveBufs
 
-  -- Build SurfaceSpecs: 1..3 input surfaces + SINGLE ABI v3 HWX output surface (`buf_id = 4`)
-  let mut inputSurfs : Array SurfaceSpec := Array.mkEmpty g.inputs.size
-  for ii in [:g.inputs.size] do
-    let (vid, nm, _) := g.inputs[ii]!
-    let sh ← getSh vid nm
-    let s ← makeFp16Surface g.target inShorts[ii]! s!"input_{nm}" .input sh.c sh.h sh.w sh.n
+  -- Build SurfaceSpecs: 1..3 physical input surfaces (dedicated + optional packed runtime + optional bundled static constant)
+  -- + SINGLE ABI v3 HWX output surface (`buf_id = 4`)
+  let mut inputSurfs : Array SurfaceSpec := Array.mkEmpty physInCount
+  if !rtPlan.isPacked then
+    for ii in [:numRt] do
+      let (vid, nm, _) := rtInputs[ii]!
+      let sh ← getSh vid nm
+      let s ← makeFp16Surface g.target inShorts[ii]! s!"input_{nm}" .input sh.c sh.h sh.w sh.n
+      inputSurfs := inputSurfs.push s
+  else
+    for pIdx in [:rtPlan.dedicatedRtIdxs.length] do
+      let rtIdx := rtPlan.dedicatedRtIdxs[pIdx]!
+      let (vid, nm, _) := rtInputs[rtIdx]!
+      let sh ← getSh vid nm
+      let s ← makeFp16Surface g.target inShorts[pIdx]! s!"input_{nm}" .input sh.c sh.h sh.w sh.n
+      inputSurfs := inputSurfs.push s
+    let sPack ← makeFp16Surface g.target inShorts[rtPlan.packedPhysIdx]! "input_packed" .input
+      packedInShape.c packedInShape.h packedInShape.w 1
+    let packSpan := sPack.batchStride.toNat * sPack.n.toNat
+    if packSpan != Vane.Spec.surfSpan rtPlan.packedSurfDims then
+      throw s!"MemoryPlan: packed runtime input surface span {packSpan} != expected {Vane.Spec.surfSpan rtPlan.packedSurfDims}"
+    inputSurfs := inputSurfs.push sPack
+  if hasConstSurf then
+    let s ← makeFp16Surface g.target inShorts[rtPlan.staticPhysIdx]! "input_const" .input
+      constSurfShape.c constSurfShape.h constSurfShape.w 1
+    let constSpan := s.batchStride.toNat * s.n.toNat
+    if constSpan != staticConstBytes.size then
+      throw s!"MemoryPlan: static constant surface span {constSpan} != encoded bytes {staticConstBytes.size}"
     inputSurfs := inputSurfs.push s
 
   let hwxOutSym :=
@@ -1383,18 +1577,50 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   let mut buffers : Array BufferStorage := #[]
   let mut vidToBuf : Array (ValueId × BufferId) := #[]
 
-  -- 1. Input surface buffers (BAR slots `6 .. 6 + inputs.size - 1`)
-  let mut inSurfBufIds : Array BufferId := Array.mkEmpty g.inputs.size
-  for ii in [:g.inputs.size] do
-    let (vid, nm, _) := g.inputs[ii]!
-    let sh ← getSh vid nm
-    let bid := buffers.size
-    buffers := buffers.push (.surface ii .input (barSlotFirstSurface + ii.toUInt8) sh {})
-    vidToBuf := vidToBuf.push (vid, bid)
-    inSurfBufIds := inSurfBufIds.push bid
+  -- 1. Input surface buffers (BAR slots `6 .. 6 + physInCount - 1`)
+  let mut inSurfBufIds : Array BufferId := Array.mkEmpty physInCount
+  if !rtPlan.isPacked then
+    for ii in [:numRt] do
+      let (vid, nm, _) := rtInputs[ii]!
+      let sh ← getSh vid nm
+      let bid := buffers.size
+      buffers := buffers.push (.surface ii .input (barSlotFirstSurface + ii.toUInt8) sh {})
+      vidToBuf := vidToBuf.push (vid, bid)
+      inSurfBufIds := inSurfBufIds.push bid
+  else
+    for pIdx in [:rtPlan.dedicatedRtIdxs.length] do
+      let rtIdx := rtPlan.dedicatedRtIdxs[pIdx]!
+      let (vid, nm, _) := rtInputs[rtIdx]!
+      let sh ← getSh vid nm
+      let bid := buffers.size
+      buffers := buffers.push (.surface pIdx .input (barSlotFirstSurface + pIdx.toUInt8) sh {})
+      vidToBuf := vidToBuf.push (vid, bid)
+      inSurfBufIds := inSurfBufIds.push bid
+    let packedBid := buffers.size
+    buffers := buffers.push (.surface rtPlan.packedPhysIdx .input
+      (barSlotFirstSurface + rtPlan.packedPhysIdx.toUInt8) packedInShape {})
+    inSurfBufIds := inSurfBufIds.push packedBid
+    for sl in rtPlan.packedSlots do
+      let (vid, nm, _) := rtInputs[sl.rtIdx]!
+      let sh ← getSh vid nm
+      let subBid := buffers.size
+      buffers := buffers.push (.subview packedBid sl.byteOff sh {})
+      vidToBuf := vidToBuf.push (vid, subBid)
+  if hasConstSurf then
+    let constBid := buffers.size
+    buffers := buffers.push (.surface rtPlan.staticPhysIdx .input
+      (barSlotFirstSurface + rtPlan.staticPhysIdx.toUInt8) constSurfShape {})
+    inSurfBufIds := inSurfBufIds.push constBid
+    for (vid, nm, _) in stInputs do
+      let sh ← getSh vid nm
+      let some (_, slotOff) := stSlots.find? fun p => p.1.id == vid
+        | throw s!"MemoryPlan: internal error: missing packed slot for static constant '{nm}' (%{vid})"
+      let subBid := buffers.size
+      buffers := buffers.push (.subview constBid slotOff sh {})
+      vidToBuf := vidToBuf.push (vid, subBid)
 
-  -- 2. Single ABI v3 HWX output surface buffer (BAR slot `6 + inputs.size`)
-  let outSurfIdx := g.inputs.size
+  -- 2. Single ABI v3 HWX output surface buffer (BAR slot `6 + physInCount`)
+  let outSurfIdx := physInCount
   let outSurfBufId := buffers.size
   buffers := buffers.push (.surface outSurfIdx .output (barSlotFirstSurface + outSurfIdx.toUInt8) hwxOutShape {})
   if g.outputs.size == 1 && prog.stripCount == 1 && prog.stripHeight == 0 then
@@ -1617,7 +1843,66 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       liveL2Mask := l2Mask
     }
 
-  -- 6. Validate optional buffer donations with strict liveness safety
+  -- 5b. Compute Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` upper bounds for every
+  --     binary PE source port backed by an input surface (`input_const`, `input_packed`, or
+  --     standalone unpacked input) or BAR 3 DRAM scratch. Bump `allocSize` (16 KiB-aligned)
+  --     or `scratchBytes` (64B-aligned) only when `reqEnd` exceeds the default allocation,
+  --     keeping logical surface `span`, `sectionSize`, `packedConstSurfDims`, and
+  --     `constants.bin` unchanged.
+  let mut inputMinAllocEnd : Array Nat := Array.replicate inputSurfs.size 0
+  let mut maxScratchDmaEnd : Nat := 0
+  let peKernelDmaEnd (outDims hw : TensorDims) (off dmaRow dmaPlane : Nat) : Nat :=
+    if outDims.c == 0 || outDims.h == 0 || outDims.w == 0 then 0
+    else
+      let effRow := if hw.h > 1 || n == 1 then dmaRow else 0
+      let effPlane := if hw.c > 1 || n == 1 then dmaPlane else 0
+      let extent := 2 * outDims.w + (outDims.h - 1) * effRow + (outDims.c - 1) * effPlane
+      off + alignUp extent dmaLineBytes
+  for mt in machineTasks do
+    match mt.op, mt.tilePlan with
+    | .pe (.binary _ rev) _, .pe pp =>
+      let b1 := if rev then mt.inputs[1]! else mt.inputs[0]!
+      let b2 := if rev then mt.inputs[0]! else mt.inputs[1]!
+      let outDims := pp.outDims
+      let hw1 := pp.hwSrc1
+      let hw2 := pp.hwSrc2?.getD outDims
+      for (bid, hw) in #[(b1, hw1), (b2, hw2)] do
+        match ← resolveBufferStorage buffers bid with
+        | .surface sIdx .input _ bOff win _ =>
+          let (wOff, dmaRow, dmaPlane, _) := surfaceDmaWindow win hw.c hw.h hw.w
+          let reqEnd := peKernelDmaEnd outDims hw (bOff + wOff) dmaRow dmaPlane
+          if sIdx < inputMinAllocEnd.size then
+            inputMinAllocEnd := inputMinAllocEnd.set! sIdx (max inputMinAllocEnd[sIdx]! reqEnd)
+        | .dramScratch o _ =>
+          let dmaRow := alignUp (2 * hw.w) dmaLineBytes
+          let dmaPlane := hw.h * dmaRow
+          let reqEnd := peKernelDmaEnd outDims hw o dmaRow dmaPlane
+          maxScratchDmaEnd := max maxScratchDmaEnd reqEnd
+        | _ => pure ()
+    | _, _ => pure ()
+
+  for sIdx in [:inputSurfs.size] do
+    let s := inputSurfs[sIdx]!
+    let span := s.batchStride.toNat * s.n.toNat
+    let defaultAlloc := alignUp span pageSize
+    let reqEnd := inputMinAllocEnd[sIdx]!
+    if reqEnd > defaultAlloc then
+      let newAlloc := alignUp (max span reqEnd) pageSize
+      if newAlloc > maxSegmentVmSize then
+        throw s!"MemoryPlan: surface '{s.shortName}' kernel DMA allocSize {newAlloc} exceeds {maxSegmentVmSize}"
+      let newAllocU64 ← natToU64Checked newAlloc s!"surface '{s.shortName}' allocSize"
+      inputSurfs := inputSurfs.set! sIdx { s with allocSize := some newAllocU64 }
+
+  let scratchBytes := max scratchBytes maxScratchDmaEnd
+  if scratchBytes > maxSegmentVmSize then
+    throw s!"MemoryPlan: BAR 3 scratch size {scratchBytes} exceeds {maxSegmentVmSize}"
+
+  -- 6. Validate optional buffer donations with strict liveness safety (never donate packed/static surfaces)
+  if rtPlan.isPacked && !prog.donations.isEmpty then
+    throw "MemoryPlan: buffer donations are not supported when runtime inputs are packed"
+  for (inIdx, _) in prog.donations do
+    if inIdx >= numRt then
+      throw s!"MemoryPlan: buffer donation input index {inIdx} targets static constant surface or is out of bounds (runtime={numRt})"
   let donations ← validateDonations prog.donations inputSurfs outSlots hwxOutSpanBytes
     inSurfBufIds outSurfBufId buffers machineTasks taskOutSurfIdx
 
@@ -1643,6 +1928,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     stripCount := prog.stripCount
     stripHeight := prog.stripHeight
     donations := donations
+    staticConstBytes := staticConstBytes
     witness := witness
   }
 

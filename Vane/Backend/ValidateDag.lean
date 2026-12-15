@@ -68,6 +68,13 @@ def inputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion 
   port := { layout := .chw, base := 0, chanStride := surfPlane d, rowStride := surfRow d }
 }
 
+/-- Expected `.chw` `MemRegion` for a static constant tensor of shape `d` packed at `byteOff`
+    inside the bundled static constant input surface `s`. -/
+def inputSurfRegionAt (s : ValidatedSurface) (d : TensorDims) (byteOff : Nat) : Machine.MemRegion := {
+  target := .inputSurf s.sect.addr s.span.toNat
+  port := { layout := .chw, base := byteOff, chanStride := surfPlane d, rowStride := surfRow d }
+}
+
 /-- Expected `MemRegion` for an output surface of shape `d`. -/
 def outputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion := {
   target := .outputSurf s.sect.addr s.span.toNat
@@ -80,17 +87,117 @@ def outputSurfRegionAt (s : ValidatedSurface) (d : TensorDims) (byteOff : Nat) :
   port := { layout := .chw, base := byteOff, chanStride := surfPlane d, rowStride := surfRow d }
 }
 
-/-- Build the initial `LiveLocMap` from validated HWX input surfaces and `desc.inputs`, verifying
-    exact surface spans along the way (`isNormed = inputsNormed` for raw graph inputs). -/
-def initDagLoc (inputsNormed : Bool := false) :
+/-- Bind runtime inputs 1:1 to their physical input surfaces (`span == surfSpan d`). -/
+def initRuntimeDagLoc (inputsNormed : Bool) :
     List ValidatedSurface → List DagAneInput → Except String LiveLocMap
   | [], [] => .ok []
   | s :: ss, inp :: inps => do
+    guardOk inp.staticData?.isNone
+      s!"DAG validator: unexpected static input {inp.id} in runtime input prefix"
     guardOk (s.span.toNat == surfSpan inp.dims)
       s!"DAG validator: input surface '{s.shortName}' span {s.span.toNat} != expected {surfSpan inp.dims}"
-    let rest ← initDagLoc inputsNormed ss inps
+    let rest ← initRuntimeDagLoc inputsNormed ss inps
     pure ((inp.id, inputSurfRegion s inp.dims, inp.dims, inputsNormed) :: rest)
   | _, _ => .error "DAG validator: input surface count mismatch"
+
+/-- Bind static constant inputs to their validated byte-offset slots inside the single bundled
+    constant input surface `constSurf`. -/
+def initStaticDagLoc (constSurf : ValidatedSurface) (slots : List (DagAneInput × Nat)) :
+    List DagAneInput → Except String LiveLocMap
+  | [] => .ok []
+  | inp :: inps => do
+    guardOk inp.staticData?.isSome
+      s!"DAG validator: unexpected runtime input {inp.id} in static input suffix"
+    let (_, off) ← requireSome (slots.find? fun p => p.1.id == inp.id)
+      s!"DAG validator: missing packed static constant slot for value {inp.id}"
+    guardOk (off % 64 == 0 && off % staticSlotAlign inp.dims == 0 &&
+             off + surfSpan inp.dims <= constSurf.span.toNat)
+      s!"DAG validator: static constant slot for value {inp.id} at off={off} invalid or out of bounds ({constSurf.span.toNat})"
+    let rest ← initStaticDagLoc constSurf slots inps
+    pure ((inp.id, inputSurfRegionAt constSurf inp.dims off, inp.dims, staticWordsNeNorm inp.staticData?) :: rest)
+
+/-- Build initial `LiveLocMap` bindings for dedicated physical runtime input surfaces indexed by
+    `dedicatedRtIdxs`. -/
+def initDedicatedRuntimeDagLoc (inputsNormed : Bool) (rtArr : Array DagAneInput) :
+    List ValidatedSurface → List Nat → Except String LiveLocMap
+  | [], [] => pure []
+  | surf :: surfs, rtIdx :: idxs => do
+    let inp ← requireSome (rtArr[rtIdx]?)
+      s!"DAG validator: dedicated runtime input index {rtIdx} out of bounds"
+    guardOk (surf.span.toNat == surfSpan inp.dims)
+      s!"DAG validator: input surface '{surf.shortName}' span {surf.span.toNat} != expected {surfSpan inp.dims}"
+    let rest ← initDedicatedRuntimeDagLoc inputsNormed rtArr surfs idxs
+    pure ((inp.id, inputSurfRegion surf inp.dims, inp.dims, inputsNormed) :: rest)
+  | _, _ =>
+    .error "DAG validator: dedicated runtime input surface count mismatch"
+
+/-- Build initial `LiveLocMap` bindings for packed runtime inputs inside the single shared packed
+    runtime HWX input surface, enforcing 64B alignment, `staticSlotAlign` plane-bleed alignment,
+    and surface bounds. -/
+def initPackedRuntimeDagLoc (inputsNormed : Bool) (packedSurf : ValidatedSurface) :
+    List PackedRuntimeSlot → Except String LiveLocMap
+  | [] => pure []
+  | sl :: rest => do
+    let inp := sl.inp
+    let align := staticSlotAlign inp.dims
+    let span := surfSpan inp.dims
+    guardOk (sl.byteOff % 64 == 0 && sl.byteOff % align == 0 &&
+             sl.byteOff + span <= packedSurf.span.toNat)
+      s!"DAG validator: packed runtime input slot for value {inp.id} at off={sl.byteOff} invalid or out of bounds ({packedSurf.span.toNat})"
+    let restLoc ← initPackedRuntimeDagLoc inputsNormed packedSurf rest
+    pure ((inp.id, inputSurfRegionAt packedSurf inp.dims sl.byteOff, inp.dims, inputsNormed) :: restLoc)
+
+/-- Build the initial `LiveLocMap` from validated HWX input surfaces and `desc.inputs`, verifying
+    exact surface spans for dedicated runtime inputs, exact packed byte-offset slots inside the
+    packed runtime surface when `plan.isPacked`, and exact packed slots inside the bundled static
+    constant surface when static inputs are present. -/
+def initDagLoc (inputsNormed : Bool := false)
+    (ins : List ValidatedSurface) (inps : List DagAneInput)
+    (nodes : List DagAneNode := []) : Except String LiveLocMap := do
+  guardOk (runtimeBeforeStatic inps)
+    "DAG validator: runtime inputs must precede static constant inputs"
+  let rtInps := inps.filter (!·.isStatic)
+  let stInps := inps.filter (·.isStatic)
+  let plan := packRuntimeInputPlan inps nodes
+  if !plan.isPacked then
+    if stInps.isEmpty then
+      initRuntimeDagLoc inputsNormed ins rtInps
+    else
+      guardOk (ins.length == rtInps.length + 1)
+        s!"DAG validator: expected {rtInps.length + 1} input surfaces (incl. static const), got {ins.length}"
+      let rtSurfs := ins.take rtInps.length
+      let constSurf ← requireSome (ins[rtInps.length]?)
+        "DAG validator: missing static constant input surface"
+      let (slots, totalBytes) := layoutStaticSlots stInps
+      let constDims := packedConstSurfDims totalBytes
+      guardOk (constSurf.span.toNat == surfSpan constDims)
+        s!"DAG validator: static constant surface '{constSurf.shortName}' span {constSurf.span.toNat} != expected {surfSpan constDims}"
+      let rtLoc ← initRuntimeDagLoc inputsNormed rtSurfs rtInps
+      let stLoc ← initStaticDagLoc constSurf slots stInps
+      pure (rtLoc ++ stLoc)
+  else
+    let numDed := plan.dedicatedRtIdxs.length
+    let expIns := numDed + 1 + (if stInps.isEmpty then 0 else 1)
+    guardOk (ins.length == expIns)
+      s!"DAG validator: expected {expIns} packed input surfaces, got {ins.length}"
+    let dedSurfs := ins.take numDed
+    let packedSurf ← requireSome (ins[numDed]?)
+      "DAG validator: missing packed runtime input surface"
+    guardOk (packedSurf.span.toNat == surfSpan plan.packedSurfDims)
+      s!"DAG validator: packed runtime input surface '{packedSurf.shortName}' span {packedSurf.span.toNat} != expected {surfSpan plan.packedSurfDims}"
+    let dedLoc ← initDedicatedRuntimeDagLoc inputsNormed rtInps.toArray dedSurfs plan.dedicatedRtIdxs
+    let packLoc ← initPackedRuntimeDagLoc inputsNormed packedSurf plan.packedSlots
+    if stInps.isEmpty then
+      pure (dedLoc ++ packLoc)
+    else
+      let constSurf ← requireSome (ins[numDed + 1]?)
+        "DAG validator: missing static constant input surface"
+      let (slots, totalBytes) := layoutStaticSlots stInps
+      let constDims := packedConstSurfDims totalBytes
+      guardOk (constSurf.span.toNat == surfSpan constDims)
+        s!"DAG validator: static constant surface '{constSurf.shortName}' span {constSurf.span.toNat} != expected {surfSpan constDims}"
+      let stLoc ← initStaticDagLoc constSurf slots stInps
+      pure (dedLoc ++ packLoc ++ stLoc)
 
 /-- Last task index that reads `v`, or `totalTasks` if `v == outId`. Used to prune dead bindings
     so live-interval buffer reuse in L2 SRAM and BAR 3 scratch validates cleanly. -/
@@ -2103,8 +2210,8 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
         s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"
     let ins := info.surfaces.filter (·.direction == .input)
     let outs := info.surfaces.filter (·.direction == .output)
-    guardOk (ins.size == desc.inputs.size)
-      s!"DAG validator: expected {desc.inputs.size} input surface(s), got {ins.size}"
+    guardOk (ins.size == physicalInputCount desc.inputs)
+      s!"DAG validator: expected {physicalInputCount desc.inputs} physical input surface(s), got {ins.size}"
     guardOk (outs.size == 1)
       s!"DAG validator: expected 1 output surface, got {outs.size}"
     guardOk (decide (ins.map (·.sect.addr)).toList.Nodup)
@@ -2184,9 +2291,30 @@ def validatePackedOutputs (info : HwxInfo) (out0 : ValidatedSurface)
         validatePackedOutputs info out0 allOuts (oi + 1) restOuts (taskId + 1) restTasks loc'
           ((expReg, d) :: packedSlots)
 
+/-- Validate leading `unpack_in` `dmaView` identity copy tasks for every logical runtime input
+    in `unpackedIds` (requiring `curNorm = true` and live-disjoint destination/staging buffers). -/
+def validateUnpackInputs (info : HwxInfo) (out0 : ValidatedSurface) :
+    List ValueId → Nat → List DecodedTask → LiveLocMap →
+    Except String (Nat × List DecodedTask × LiveLocMap)
+  | [], tid, tasks, loc => pure (tid, tasks, loc)
+  | vid :: restVids, tid, tasks, loc => do
+    let (curReg, d, curNorm) ← requireSome (lookupLoc loc vid)
+      s!"multi-DAG validator (unpack_in, task {tid}): input value {vid} missing from live map"
+    guardOk curNorm
+      s!"multi-DAG validator (unpack_in, task {tid}): unpack_in requires neNorm-normalized input {vid}"
+    match tasks with
+    | [] =>
+      .error s!"multi-DAG validator (unpack_in, task {tid}): missing unpack_in task for input {vid}"
+    | task :: restTasks => do
+      let (dst, stages) ← validateDagViewCopy info out0 task d curReg tid
+      checkDisjointAll dst d tid loc
+      checkStageDisjointAll stages tid loc
+      let loc' := (vid, dst, d, true) :: loc.filter (fun e => e.1 != vid)
+      validateUnpackInputs info out0 restVids (tid + 1) restTasks loc'
+
 /-- Validate that `(hwx, info)` implements the multi-output (`K ≥ 1`) unstripped `AneProgram`
-    DAG `prog`, supporting SOK channel-split dense convs, `cSlice`/`cConcat`, and ABI v3 packed
-    multi-output surfaces (direct zero-copy and/or trailing `pack_out` copies). -/
+    DAG `prog`, supporting SOK channel-split dense convs, `cSlice`/`cConcat`, packed runtime inputs
+    with leading `unpack_in` copies, and ABI v3 packed multi-output surfaces. -/
 def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     (strict : Bool := false) : Except String Unit :=
   match extractMultiDagAne? prog with
@@ -2201,8 +2329,8 @@ def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     guardOk (tasks.size >= 1) "multi-DAG validator: program has no tasks"
     let ins := info.surfaces.filter (·.direction == .input)
     let outs := info.surfaces.filter (·.direction == .output)
-    guardOk (ins.size == desc.inputs.size)
-      s!"multi-DAG validator: expected {desc.inputs.size} input surface(s), got {ins.size}"
+    guardOk (ins.size == physicalInputCount desc.inputs)
+      s!"multi-DAG validator: expected {physicalInputCount desc.inputs} physical input surface(s), got {ins.size}"
     guardOk (outs.size == 1)
       s!"multi-DAG validator: expected 1 output surface, got {outs.size}"
     guardOk (decide (ins.map (·.sect.addr)).toList.Nodup)
@@ -2217,12 +2345,15 @@ def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     else
       guardOk (out0.span.toNat >= totalPacked)
         s!"multi-DAG validator: packed output surface span {out0.span.toNat} < required {totalPacked}"
-    let loc0 ← initDagLoc desc.needsInputNeNorm ins.toList desc.inputs.toList
+    let plan := packRuntimeInputPlan desc.inputs.toList desc.nodes.toList
+    let loc0 ← initDagLoc desc.needsInputNeNorm ins.toList desc.inputs.toList desc.nodes.toList
+    let (startTid, remTasks0, loc1) ←
+      validateUnpackInputs info out0 plan.unpackedInputIds 0 tasks.toList loc0
     let lastUse := lastUseOfMulti desc.nodes.toList desc.outputs desc.nodes.size
     validateDagStepsWithCont hwx info out0 tasks.size lastUse
       (fun tid remTasks locF =>
         validatePackedOutputs info out0 desc.outputs 0 desc.outputs.toList tid remTasks locF [])
-      0 0 desc.nodes.toList tasks.toList loc0
+      0 startTid desc.nodes.toList remTasks0 loc1
 
 -- ============================================================================
 -- Buffer Donation Safety & All-Pairs HB Validator (`validateDonationsHwxRaw`)
@@ -2247,12 +2378,14 @@ def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     s!"donation validator: machine donations {repr machineDonations} != input donations {repr aneIn.donations}"
   let desc ← requireSome (extractMultiDagAne? aneIn)
     "donation validator: AneProgram is outside the formally verified fp16 DAG subset"
+  guardOk (!(packRuntimeInputPlan desc.inputs.toList desc.nodes.toList).isPacked)
+    "donation validator: buffer donations are not supported when runtime inputs are packed"
   guardOk (desc.outputs.size == 1)
     s!"donation validator: buffer donations require single-output graph, got {desc.outputs.size} outputs"
   let ins := info.surfaces.filter (·.direction == .input)
   let outs := info.surfaces.filter (·.direction == .output)
-  guardOk (ins.size == desc.inputs.size && outs.size == 1)
-    s!"donation validator: surface count mismatch (ins={ins.size}/{desc.inputs.size}, outs={outs.size})"
+  guardOk (ins.size == physicalInputCount desc.inputs && outs.size == 1)
+    s!"donation validator: surface count mismatch (ins={ins.size}/{physicalInputCount desc.inputs}, outs={outs.size})"
   let out0 ← requireSome outs[0]? "donation validator: missing output surface 0"
   let out0Desc ← requireSome desc.outputs[0]? "donation validator: missing output descriptor 0"
   let inIdxs := aneIn.donations.toList.map Prod.fst
@@ -2260,10 +2393,10 @@ def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
   guardOk (decide inIdxs.Nodup) "donation validator: duplicate donated input surface index"
   guardOk (decide outIdxs.Nodup) "donation validator: duplicate donated output surface index"
   for (inIdx, outIdx) in aneIn.donations do
-    guardOk (inIdx < ins.size && outIdx < outs.size)
-      s!"donation validator: donation ({inIdx} -> {outIdx}) out of bounds"
+    guardOk (inIdx < desc.runtimeInputs.size && inIdx < ins.size && outIdx < outs.size)
+      s!"donation validator: donation ({inIdx} -> {outIdx}) out of bounds or targets static constant surface"
     let inS ← requireSome ins[inIdx]? s!"donation validator: missing input surface {inIdx}"
-    let inDesc ← requireSome desc.inputs[inIdx]? s!"donation validator: missing input descriptor {inIdx}"
+    let inDesc ← requireSome desc.runtimeInputs[inIdx]? s!"donation validator: missing runtime input descriptor {inIdx}"
     guardOk (inS.span == out0.span)
       s!"donation validator: donation ({inIdx} -> {outIdx}) surface span mismatch ({inS.span} != {out0.span})"
     guardOk (inDesc.dims == out0Desc.dims)

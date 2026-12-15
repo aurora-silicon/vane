@@ -57,7 +57,7 @@ private def mkNonZeroF16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :
 
 private def mkDagInputsNonZero (aneIn : AneProgram) (h : DagAneProgram aneIn) (seed : Nat) :
     DagAneInputs aneIn h :=
-  fun i => mkNonZeroF16Tensor (dagAneDesc aneIn h).inputs[i].dims (seed + i.val * 13)
+  fun i => mkNonZeroF16Tensor (dagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 13)
 
 private def expectedDagBytes (aneIn : AneProgram) (h : DagAneProgram aneIn)
     (xs : DagAneInputs aneIn h) : ByteArray :=

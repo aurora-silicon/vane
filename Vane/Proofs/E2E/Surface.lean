@@ -482,6 +482,7 @@ theorem unpackOutputSurface_canonicalPadding (d : TensorDims) (byteOff : Nat)
   simp only [unpackOutputSurface, Array.getElem_ofFn, hNot, ↓reduceIte]
 
 theorem runChainStagesConcurrent_canonicalPadding
+    (constantsBlob : ByteArray)
     (stages : Array CompiledStage)
     (graphInputs : Array (Machine.Surface UInt16))
     (stageTraces : Array (List MicroOp))
@@ -493,7 +494,7 @@ theorem runChainStagesConcurrent_canonicalPadding
         ∀ (oi : Nat) (hoi : oi < stages[si].outputs.size),
           SurfaceHasCanonicalPadding (shape4DToDims stages[si].outputs[oi].shape)
             (prevStageOuts[si][oi]'(hOutSz.symm ▸ hoi)))
-    (hRun : runChainStagesConcurrent stages graphInputs stageTraces i prevStageOuts = .ok allStageOuts) :
+    (hRun : runChainStagesConcurrent constantsBlob stages graphInputs stageTraces i prevStageOuts = .ok allStageOuts) :
     ∃ hSz : allStageOuts.size = stages.size,
       ∀ (si : Nat) (hsi : si < stages.size),
         ∃ hOutSz : (allStageOuts[si]'(hSz.symm ▸ hsi)).size = stages[si].outputs.size,
@@ -508,7 +509,7 @@ theorem runChainStagesConcurrent_canonicalPadding
     | none => rw [hTr] at hRun; cases hRun
     | some tr =>
       rw [hTr] at hRun; dsimp only at hRun
-      cases hIn : resolveStageInputs graphInputs prevStageOuts stages[i].inputRefs with
+      cases hIn : resolveStageInputs constantsBlob graphInputs prevStageOuts stages[i].inputRefs with
       | error e => rw [hIn] at hRun; cases hRun
       | ok stageInSurfs =>
         rw [hIn] at hRun; dsimp only at hRun
@@ -527,7 +528,7 @@ theorem runChainStagesConcurrent_canonicalPadding
               | cons _ _ => rw [hList] at hRun; cases hRun
               | nil =>
                 rw [hList] at hRun; dsimp only at hRun
-                refine runChainStagesConcurrent_canonicalPadding stages graphInputs stageTraces
+                refine runChainStagesConcurrent_canonicalPadding constantsBlob stages graphInputs stageTraces
                   (i + 1) (by omega) _ allStageOuts (by simp [hPrevSz]) (fun si hsi hs => ?_) hRun
                 rw [Array.size_push] at hsi
                 by_cases hLast : si = prevStageOuts.size
@@ -643,7 +644,7 @@ theorem runChainConcurrent_canonicalPadding_verified
   obtain ⟨_, hRun1⟩ := except_ite_throw_ok hRun
   obtain ⟨allStageOuts, hSt, hCollect⟩ := except_bind_ok hRun1
   obtain ⟨hAllSz, hStagePad⟩ :=
-    runChainStagesConcurrent_canonicalPadding vc.part.stages graphInputs stageTraces 0
+    runChainStagesConcurrent_canonicalPadding vc.part.constantsBlob vc.part.stages graphInputs stageTraces 0
       (Nat.zero_le _) #[] allStageOuts rfl (fun si hsi => by simp at hsi) hSt
   obtain ⟨hOutRefsSz, hOutPad⟩ :=
     collectChainOutputs_go_canonical vc.part.stages allStageOuts vc.part.outputs hAllSz
