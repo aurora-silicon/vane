@@ -256,6 +256,9 @@ structure MachineProgram where
   stripHeight : Nat := 0
   donations : Array BufferDonation := #[]
   witness : MemoryPlanWitness := { l2Placed := [], scratchPlaced := [], l2Peak := 0 }
+  /-- Packed little-endian fp16 bytes of the stage's single physical static-constant input surface
+      (empty when the stage has no static constant inputs). -/
+  staticConstBytes : ByteArray := ByteArray.empty
 
 namespace MachineProgram
 

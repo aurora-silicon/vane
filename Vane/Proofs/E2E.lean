@@ -491,18 +491,33 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       hEnv0NonNaN (hNonNaN (by simp [unifiedChainRequiresNonNaNInputs, hKind, hW]))
     have hDagVc : MultiDagAneProgram vc.prog := hVcProg.symm ▸ hDag
     have hEnvNeNormCond :
-        (((multiCoreDagDesc g2 hCore).needsInputNeNorm || chainNeedsInputNeNorm vc.part) = true →
+        ((dagNeedsInputNeNorm (multiCoreDagDesc g2 hCore).nodes.toList
+            ((multiCoreDagDesc g2 hCore).outputs.toList.map (·.id))
+            (staticNormedIds (multiCoreDagDesc g2 hCore).staticInputs.toList) ||
+          chainNeedsInputNeNorm vc.part) = true →
           EnvNeNorm env0) := by
       intro hFlag
       have hChainNeed : chainNeedsInputNeNorm vc.part = true := by
         rcases Bool.or_eq_true _ _ |>.mp hFlag with hC | hCh
-        · have hAneNeed : (multiDagAneDesc aneProg hDag).needsInputNeNorm = true := hCoreNeedsEq ▸ hC
-          have hVcNeed : (multiDagAneDesc vc.prog hDagVc).needsInputNeNorm = true := by
+        · have hCoreDagEq :=
+            Vane.Proofs.E2E.lowerCoreToAne_dagNeedsInputNeNorm_eq g2 _ aneProg hCore hDag hLowerAne
+          have hAneNeed : dagNeedsInputNeNorm (multiDagAneDesc aneProg hDag).nodes.toList
+              ((multiDagAneDesc aneProg hDag).outputs.toList.map (·.id))
+              (staticNormedIds (multiDagAneDesc aneProg hDag).inputs.toList) = true :=
+            hCoreDagEq ▸ hC
+          have hVcNeed : dagNeedsInputNeNorm (multiDagAneDesc vc.prog hDagVc).nodes.toList
+              ((multiDagAneDesc vc.prog hDagVc).outputs.toList.map (·.id))
+              (staticNormedIds (multiDagAneDesc vc.prog hDagVc).inputs.toList) = true := by
             have hEq : ∀ (p1 p2 : AneProgram) (hp : p1 = p2) (h1 : MultiDagAneProgram p1) (h2 : MultiDagAneProgram p2),
-                (multiDagAneDesc p1 h1).needsInputNeNorm = (multiDagAneDesc p2 h2).needsInputNeNorm := by
+                dagNeedsInputNeNorm (multiDagAneDesc p1 h1).nodes.toList
+                  ((multiDagAneDesc p1 h1).outputs.toList.map (·.id))
+                  (staticNormedIds (multiDagAneDesc p1 h1).inputs.toList) =
+                dagNeedsInputNeNorm (multiDagAneDesc p2 h2).nodes.toList
+                  ((multiDagAneDesc p2 h2).outputs.toList.map (·.id))
+                  (staticNormedIds (multiDagAneDesc p2 h2).inputs.toList) := by
               rintro _ _ rfl h1 h2; rw [Subsingleton.elim h1 h2]
             rw [hEq vc.prog aneProg hVcProg hDagVc hDag]; exact hAneNeed
-          exact verifiedChain_needsInputNeNorm_implies_chainNeedsInputNeNorm vc hDagVc hVcNeed
+          exact verifiedChain_dagNeedsInputNeNorm_implies_chainNeedsInputNeNorm vc hDagVc hVcNeed
         · exact hCh
       exact hEnv0NeNorm (hNeNorm (by simpa [unifiedChainRequiresNeNormInputs, hKind] using hChainNeed))
     obtain ⟨inSurfs, outSurfs, hInSurfsEq, hRunAll, hLenYs, hOutSz, hElems⟩ :=
@@ -559,7 +574,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     have hIdxAll : ∀ ti : Fin vt.tiled.tiles.size,
         (vt.tiled.tiles[ti]'ti.isLt).programIdx < vt.tiled.programs.size := by
       intro ti
-      obtain ⟨_, _, _, _, _, _, _, _, _, hEachTile⟩ :=
+      obtain ⟨_, _, _, _, _, _, _, _, _, _, hEachTile⟩ :=
         validateSpatialTiledWithViews_extract vt.valid
       have hT := hEachTile ti.val ti.isLt
       unfold validateOneTileWithViews at hT
@@ -612,9 +627,23 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       apply hNeNorm
       simp only [unifiedChainRequiresNeNormInputs, hKind, hVtProg, extractMultiDagAne_eq_some_desc hDag]
       exact hAneNeed
+    obtain ⟨fullDescV, _, hFullExtV, hFullNoStV, _, _, _, _, _, _, _⟩ :=
+      validateSpatialTiledWithViews_extract vt.valid
+    have hFullDescEq : multiDagAneDesc aneProg hDag = fullDescV := by
+      have hExtA : extractMultiDagAne? aneProg = some fullDescV := hVtProg ▸ hFullExtV
+      simp [multiDagAneDesc, hExtA]
+    have hNoSt : (multiDagAneDesc aneProg hDag).staticInputs.isEmpty = true :=
+      hFullDescEq ▸ hFullNoStV
+    have hRtEq : (multiDagAneDesc aneProg hDag).runtimeInputs = (multiDagAneDesc aneProg hDag).inputs :=
+      runtimeDagInputs_eq_of_static_empty hNoSt
+    have hInSzFull : (multiDagAneDesc aneProg hDag).inputs.size = 1 := by
+      rw [← hRtEq]; exact hInSz'
+    have hInD0 : ((multiDagAneDesc aneProg hDag).runtimeInputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims =
+        ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSzFull.symm ▸ Nat.zero_lt_one)).dims :=
+      congrArg DagAneInput.dims (array_getElem_congr_vt hRtEq _ _)
     obtain ⟨xs, hLenYs, hInSurfsLower, hXsNonNaN, hXsNorm, hCoreOutEq⟩ :=
       hLowerSem env0 ysCore hTiledEnvNeNorm hEvalCoreG2
-    let fullInSurf := surfaceOf ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims
+    let fullInSurf := surfaceOf ((multiDagAneDesc aneProg hDag).runtimeInputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims
       (xs ⟨0, hInSz'.symm ▸ Nat.zero_lt_one⟩)
     have hInSing : multiCoreInputSurfaces g2 hCore env0 = some #[fullInSurf] := by
       rw [hInSurfsLower, inputSurfaces_singleton _ xs hInSz']
@@ -658,10 +687,10 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
           rintro _ _ rfl h1 h2; rw [Subsingleton.elim h1 h2]
         exact hEq _ _ hUcProg hUcDag hDag
       rw [hDescEq]
-      simp only [hKind, hInSz', hTrSz', ↓reduceDIte, hInputsEq]
+      simp only [hKind, hInSzFull, hTrSz', ↓reduceDIte, hInputsEq]
       have hGet0 : (#[fullInSurf] : Array (Machine.Surface UInt16))[0]? = some fullInSurf := rfl
       rw [hGet0]
-      exact runTiledConcurrent_cast _ _ hVtTiled fullInSurf stepTraces hTrSz'
+      exact hInD0 ▸ runTiledConcurrent_cast _ _ hVtTiled fullInSurf stepTraces hTrSz'
         (hVtTiled ▸ hTrSz') outSurfs hRunTiled
     obtain ⟨hPadSz, hPadAt⟩ :=
       runTiledConcurrent_canonicalPadding _ _ _ _ _ outSurfs hRunTiled

@@ -715,6 +715,8 @@ def validateCompiledTileProgram
     | none => throw s!"verify-tile: program '{p.name}' tileProgram is outside MultiDagAneProgram"
   if tileDesc.inputs.size != 1 then
     throw s!"verify-tile: program '{p.name}' expected 1 input, got {tileDesc.inputs.size}"
+  if !tileDesc.staticInputs.isEmpty then
+    throw s!"verify-tile: program '{p.name}' bundled static constant inputs are not supported in spatial tiling"
   let fullIn ← match fullDesc.inputs[0]? with
     | some x => pure x
     | none => throw "verify-tile: full program has no inputs"
@@ -824,6 +826,8 @@ def validateSpatialTiledProgram (prog : AneProgram) (tiled : SpatialTiledProgram
     | none => throw "verify-tile: full program is outside MultiDagAneProgram"
   if fullDesc.inputs.size != 1 then
     throw s!"verify-tile: expected 1 graph input, got {fullDesc.inputs.size}"
+  if !fullDesc.staticInputs.isEmpty then
+    throw "verify-tile: bundled static constant inputs are not supported in spatial tiling"
   if fullDesc.outputs.isEmpty then
     throw "verify-tile: full program has 0 outputs"
   let fullIn ← match fullDesc.inputs[0]? with

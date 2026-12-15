@@ -201,13 +201,13 @@ theorem validateDonationsHwxRaw_elim
       aneIn.donations.toList = [(inIdx, 0)] ∧
       let ins := info.surfaces.filter (·.direction == .input)
       let outs := info.surfaces.filter (·.direction == .output)
-      desc.outputs.size = 1 ∧
-      ins.size = desc.inputs.size ∧
+      (desc.outputs.size = 1 ∧ (packRuntimeInputPlan desc.inputs.toList desc.nodes.toList).isPacked = false) ∧
+      ins.size = physicalInputCount desc.inputs ∧
       outs.size = 1 ∧
-      ∃ (hin : inIdx < ins.size) (hinD : inIdx < desc.inputs.size)
+      ∃ (hin : inIdx < ins.size) (hinD : inIdx < desc.runtimeInputs.size)
         (hout : 0 < outs.size) (houtD : 0 < desc.outputs.size),
         ins[inIdx].span = outs[0].span ∧
-        desc.inputs[inIdx].dims = desc.outputs[0].dims ∧
+        desc.runtimeInputs[inIdx].dims = desc.outputs[0].dims ∧
         (∀ k i (hk : k < fps.size) (hi : i < fps.size),
           (∃ a ∈ fps[k].dramAccesses.toList, ∃ nm,
             a.resource = .surface (surfaceIndexOf info ins[inIdx]) nm ∧ a.isWrite = false) →
@@ -224,6 +224,9 @@ theorem validateDonationsHwxRaw_elim
     obtain ⟨hEqDon, hDon⟩ := guardOk_bind_dc hDon
     have hEqDon : machineDonations = aneIn.donations := beq_iff_eq.mp hEqDon
     obtain ⟨desc, hDesc, hDon⟩ := requireSome_bind_dc hDon
+    obtain ⟨hNotPackB, hDon⟩ := guardOk_bind_dc hDon
+    have hNotPack : (packRuntimeInputPlan desc.inputs.toList desc.nodes.toList).isPacked = false := by
+      cases hP : (packRuntimeInputPlan desc.inputs.toList desc.nodes.toList).isPacked <;> simp [hP] at hNotPackB ⊢
     obtain ⟨hOut1, hDon⟩ := guardOk_bind_dc hDon
     have hOut1 : desc.outputs.size = 1 := beq_iff_eq.mp hOut1
     obtain ⟨hSurfSz, hDon⟩ := guardOk_bind_dc hDon
@@ -269,8 +272,8 @@ theorem validateDonationsHwxRaw_elim
         exact absurd hLenLe1 (Nat.not_le_of_gt (Nat.succ_lt_succ (Nat.zero_lt_succ _)))
     obtain ⟨hBnd, hP1⟩ := guardOk_bind_dc (hLoop1All (inIdx, 0) (hListEq ▸ List.mem_singleton_self _))
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hBnd
-    have hInLt : inIdx < (info.surfaces.filter (·.direction == .input)).size := hBnd.1
-    have hInDLt : inIdx < desc.inputs.size := hInSz ▸ hInLt
+    have hInDLt : inIdx < desc.runtimeInputs.size := hBnd.1.1
+    have hInLt : inIdx < (info.surfaces.filter (·.direction == .input)).size := hBnd.1.2
     have hOutLt : 0 < (info.surfaces.filter (·.direction == .output)).size := hOutSz ▸ Nat.zero_lt_one
     have hOutDLt : 0 < desc.outputs.size := hOut1 ▸ Nat.zero_lt_one
     obtain ⟨inS, hInS, hP1⟩ := requireSome_bind_dc hP1
@@ -294,7 +297,7 @@ theorem validateDonationsHwxRaw_elim
     have hOutS2Eq := (Array.getElem?_eq_some_iff.mp hOutS2).2.symm
     obtain ⟨⟨⟩, hKLoopRaw, _⟩ := except_bind_ok hP2
     have hKLoop := forIn_range_except_yield (fun _ _ h => ex_ite_forIn_yield h) hKLoopRaw
-    refine ⟨desc, inIdx, hDesc, hEqDon, hListEq, hOut1, hInSz, hOutSz,
+    refine ⟨desc, inIdx, hDesc, hEqDon, hListEq, ⟨hOut1, hNotPack⟩, hInSz, hOutSz,
       hInLt, hInDLt, hOutLt, hOutDLt,
       hInSEq ▸ hOut0Eq ▸ hSpanEq, hInDescEq ▸ hOut0DescEq ▸ hDimsEq, ?_⟩
     intro k i hk hi hRead hWrite
@@ -1193,17 +1196,17 @@ theorem runProgramConcurrentDonated_eq_runProgram_multiDag
     (hVer : verifyHwxTasksWithFootprints hwx info true = .ok (summary, fps))
     (xs : desc.Inputs)
     (hInputsNorm : desc.needsInputNeNorm = true →
-      ∀ (ii : Fin desc.inputs.size)
-        (ch : Fin desc.inputs[ii].dims.c) (r : Fin desc.inputs[ii].dims.h)
-        (col : Fin desc.inputs[ii].dims.w),
+      ∀ (ii : Fin desc.runtimeInputs.size)
+        (ch : Fin desc.runtimeInputs[ii].dims.c) (r : Fin desc.runtimeInputs[ii].dims.h)
+        (col : Fin desc.runtimeInputs[ii].dims.w),
         neNorm (xs ii ch r col) = xs ii ch r col)
     {tr : List MicroOp} {stEnd : ConcState}
     (hTr : ConcTrace fps initConcState tr stEnd)
     (hDone : allDone fps.size stEnd) :
     ∃ yHwx,
-      Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[yHwx] ∧
-      runProgramConcurrent hwx info (desc.inputSurfaces xs) tr = .ok #[yHwx] ∧
-      runProgramConcurrentDonated hwx info aneIn.donations.toList (desc.inputSurfaces xs) tr = .ok #[yHwx] ∧
+      Machine.runProgram hwx info (desc.hwxInputSurfaces xs) = .ok #[yHwx] ∧
+      runProgramConcurrent hwx info (desc.hwxInputSurfaces xs) tr = .ok #[yHwx] ∧
+      runProgramConcurrentDonated hwx info aneIn.donations.toList (desc.hwxInputSurfaces xs) tr = .ok #[yHwx] ∧
       ∀ (oi : Fin desc.outputs.size)
         (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h) (col : Fin desc.outputs[oi].dims.w),
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) yHwx ch r col =
@@ -1211,19 +1214,24 @@ theorem runProgramConcurrentDonated_eq_runProgram_multiDag
   obtain ⟨yHwx, hRun, hElems⟩ := validateMultiDagHwx_sound aneIn hwx info true desc hDesc hMulti xs hInputsNorm
   have hCellNone : ∀ inIdx outIdx, (inIdx, outIdx) ∈ aneIn.donations.toList →
       ∀ idx, yHwx.getD idx none = none →
-        (desc.inputSurfaces xs)[inIdx]!.getD idx none = none := by
+        (desc.hwxInputSurfaces xs)[inIdx]!.getD idx none = none := by
     intro inIdx outIdx hMem idx hNone
     rcases validateDonationsHwxRaw_elim hDon hVer with ⟨hEmpty, _⟩ | hSingle
     · rw [hEmpty] at hMem; cases hMem
-    · rcases hSingle with ⟨desc', inIdx', hDesc', _, hDonList, _, _, _,
+    · rcases hSingle with ⟨desc', inIdx', hDesc', _, hDonList, ⟨_, hNotPack⟩, _, _,
         _, hinD', _, houtD', _, hDimsEq, _⟩
       rw [hDesc] at hDesc'; cases hDesc'
       rw [hDonList, List.mem_singleton, Prod.mk.injEq] at hMem
       rcases hMem with ⟨rfl, rfl⟩
-      have hSurfAt : (desc.inputSurfaces xs)[inIdx]! = surfaceOf desc.inputs[inIdx].dims (xs ⟨inIdx, hinD'⟩) := by
-        rw [getElem!_pos _ _ (by rw [MultiDagAneDesc.inputSurfaces, Array.size_ofFn]; exact hinD')]
-        unfold MultiDagAneDesc.inputSurfaces
-        exact Array.getElem_ofFn _
+      have hSurfAt : (desc.hwxInputSurfaces xs)[inIdx]! = surfaceOf desc.runtimeInputs[inIdx].dims (xs ⟨inIdx, hinD'⟩) := by
+        unfold MultiDagAneDesc.hwxInputSurfaces MultiDagAneDesc.inputSurfaces packPhysicalInputSurfaces
+        simp only [hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+        split
+        · rw [getElem!_pos _ _ (by simp only [Array.size_ofFn]; exact hinD')]
+          exact Array.getElem_ofFn _
+        · rw [getElem!_pos _ _ (by simp only [Array.size_push, Array.size_ofFn]; omega)]
+          rw [Array.getElem_push_lt (by simp only [Array.size_ofFn]; exact hinD')]
+          exact Array.getElem_ofFn _
       rw [hSurfAt]
       have hDef : ∀ (ch : Fin desc.outputs[0].dims.c) (r : Fin desc.outputs[0].dims.h)
           (col : Fin desc.outputs[0].dims.w), (elem desc.outputs[0].dims yHwx ch r col).isSome = true := by
@@ -1231,9 +1239,9 @@ theorem runProgramConcurrentDonated_eq_runProgram_multiDag
         have hE := hElems ⟨0, houtD'⟩ ch r col
         rw [packedOutOffset_zero, elemAt_zero_eq_elem] at hE
         exact Option.isSome_iff_exists.mpr ⟨_, hE⟩
-      have hDefIn : ∀ (ch : Fin desc.inputs[inIdx].dims.c) (r : Fin desc.inputs[inIdx].dims.h)
-          (col : Fin desc.inputs[inIdx].dims.w),
-          (elem desc.inputs[inIdx].dims yHwx ch r col).isSome = true := by
+      have hDefIn : ∀ (ch : Fin desc.runtimeInputs[inIdx].dims.c) (r : Fin desc.runtimeInputs[inIdx].dims.h)
+          (col : Fin desc.runtimeInputs[inIdx].dims.w),
+          (elem desc.runtimeInputs[inIdx].dims yHwx ch r col).isSome = true := by
         rw [hDimsEq]; exact hDef
       exact surfaceOf_none_outside_defined (xs ⟨inIdx, hinD'⟩) hDefIn idx hNone
   obtain ⟨hConc, hDonRun⟩ :=

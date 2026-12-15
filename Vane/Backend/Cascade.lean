@@ -178,6 +178,10 @@ def propagateStripIntervals
 /-- Check whether an `AneProgram` is eligible for spatial H-strip cascading.
     Returns `(hFull, wFull, radii, maxTasks)`. -/
 def checkHStripEligible (prog : AneProgram) : Except String (Nat × Nat × Array Nat × Nat) := do
+  if !prog.staticConsts.isEmpty then
+    throw "spatial strip fusion ineligible: static constant inputs are not supported by H-strip fusion"
+  if prog.graph.inputs.size > 3 then
+    throw "spatial strip fusion ineligible: packed runtime inputs (> 3) are not supported by H-strip fusion"
   let g := prog.graph
   let m := g.nodes.size
   if m == 0 then
@@ -503,6 +507,8 @@ def buildSingleInteriorStripAne (prog : AneProgram) (hFull : Nat) (radii : Array
 /-- Check whether an `AneProgram` is a linear chain of H-preserving ops (`neConv` 1x1/3x3-s1-same,
     `pe` unary, `neAct`) suitable for zero-recompute rolling halo-stitch cascading. -/
 def checkRollingHaloChainEligible (prog : AneProgram) : Except String (Nat × Nat × Array Nat) := do
+  if !prog.staticConsts.isEmpty then
+    throw "rolling halo cascade ineligible: static constant inputs are not supported"
   let g := prog.graph
   let m := g.nodes.size
   if m < 2 || g.inputs.size != 1 || g.outputs.size != 1 then
@@ -695,6 +701,10 @@ def unrollRollingHaloCascade (prog : AneProgram) (hOut : Nat) : Except String An
 /-- Check whether an `AneProgram` is a pointwise `H = 1, W = seq_len` block eligible for
     64B-aligned W/sequence stripping (`stripW % 32 == 0`). -/
 def checkWStripEligible (prog : AneProgram) : Except String (Nat × Nat) := do
+  if !prog.staticConsts.isEmpty then
+    throw "W-strip ineligible: static constant inputs are not supported by W-strip fusion"
+  if prog.graph.inputs.size > 3 then
+    throw "W-strip ineligible: packed runtime inputs (> 3) are not supported by W-strip fusion"
   let g := prog.graph
   let m := g.nodes.size
   if m == 0 then

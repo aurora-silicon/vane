@@ -1531,12 +1531,13 @@ private theorem validateOneTileWithViews_eval_sound
     {programs : Array CompiledTileProgram} {tileDescs : Array MultiDagAneDesc}
     {fullOutH fullOutW : Nat} {p : CompiledTileProgram} {t : TilePlacement}
     (hFullValid : fullDesc.Valid) (hTileValid : tileDesc.Valid)
-    (hFullInSz : fullDesc.inputs.size = 1) (hTileInSz : tileDesc.inputs.size = 1)
+    (hFullNoSt : fullDesc.staticInputs.isEmpty = true) (hTileNoSt : tileDesc.staticInputs.isEmpty = true)
+    (hFullInSz : fullDesc.runtimeInputs.size = 1) (hTileInSz : tileDesc.runtimeInputs.size = 1)
     (hProgAt : programs[t.programIdx]? = some p)
     (hDescAt : tileDescs[t.programIdx]? = some tileDesc)
-    (hInId : (tileDesc.inputs[0]'(by omega)).id = (fullDesc.inputs[0]'(by omega)).id)
-    (hInDims : (tileDesc.inputs[0]'(by omega)).dims =
-      { c := (fullDesc.inputs[0]'(by omega)).dims.c, h := p.inH, w := p.inW })
+    (hInId : (tileDesc.runtimeInputs[0]'(by omega)).id = (fullDesc.runtimeInputs[0]'(by omega)).id)
+    (hInDims : (tileDesc.runtimeInputs[0]'(by omega)).dims =
+      { c := (fullDesc.runtimeInputs[0]'(by omega)).dims.c, h := p.inH, w := p.inW })
     (hTileOutsEq : tileDesc.outputs =
       fullDesc.outputs.map fun o => { o with dims := { c := o.dims.c, h := p.outH, w := p.outW } })
     (hFullOutsHW : ∀ o ∈ fullDesc.outputs.toList, o.dims.h = fullOutH ∧ o.dims.w = fullOutW)
@@ -1544,10 +1545,10 @@ private theorem validateOneTileWithViews_eval_sound
     (fullXs : fullDesc.Inputs)
     (tileXs : tileDesc.Inputs)
     (hTileXsEq : tileXs ⟨0, by omega⟩ = hInDims.symm ▸
-      extractTileInputTensor (fullDesc.inputs[0]'(by omega)).dims (fullXs ⟨0, by omega⟩)
+      extractTileInputTensor (fullDesc.runtimeInputs[0]'(by omega)).dims (fullXs ⟨0, by omega⟩)
         t.inY0 t.inX0 p.inH p.inW) :
-    t.inY0 + p.inH ≤ (fullDesc.inputs[0]'(by omega)).dims.h ∧
-    t.inX0 + p.inW ≤ (fullDesc.inputs[0]'(by omega)).dims.w ∧
+    t.inY0 + p.inH ≤ (fullDesc.runtimeInputs[0]'(by omega)).dims.h ∧
+    t.inX0 + p.inW ≤ (fullDesc.runtimeInputs[0]'(by omega)).dims.w ∧
     t.cropY + t.outH ≤ p.outH ∧ t.cropX + t.outW ≤ p.outW ∧
     ∀ (oi : Fin fullDesc.outputs.size) (oiT : Fin tileDesc.outputs.size), oiT.val = oi.val →
       ∀ (ch : Fin (fullDesc.outputs[oi]'oi.isLt).dims.c)
@@ -1561,15 +1562,20 @@ private theorem validateOneTileWithViews_eval_sound
       tileDesc.eval hTileValid tileXs oiT ⟨ch.val, hChT⟩
         ⟨t.cropY + (r.val - t.outY0), hYT⟩ ⟨t.cropX + (col.val - t.outX0), hXT⟩ =
       fullDesc.eval hFullValid fullXs oi ch r col := by
+  have hFullRt : fullDesc.runtimeInputs = fullDesc.inputs := runtimeDagInputs_eq_of_static_empty hFullNoSt
+  have hFullInSz' : fullDesc.inputs.size = 1 := by rw [← hFullRt]; exact hFullInSz
   obtain ⟨hInBndY, hInBndX, hCropY, hCropX, envFinalSt, hNodesOk, hOutsCov⟩ :=
-    validateOneTileWithViews_extract hFullInSz hProgAt hDescAt hTileOk
+    validateOneTileWithViews_extract hFullInSz' hProgAt hDescAt hTileOk
+  have hFull0 : fullDesc.inputs[0]'(by omega) = fullDesc.runtimeInputs[0]'(by omega) :=
+    array_getElem_congr_vt hFullRt.symm _ _
+  rw [hFull0] at hInBndY hInBndX hNodesOk
   refine ⟨hInBndY, hInBndX, hCropY, hCropX, ?_⟩
   have hFV := hFullValid; have hTV := hTileValid
   rcases hFV with ⟨_, _, _, _, _, _, _, hFNodesV, _⟩
   rcases hTV with ⟨_, _, _, _, _, _, _, hTNodesV, _⟩
   obtain ⟨fEnvFinal, hFEval, _⟩ := evalDagNodes_valid (initMultiDagEnv_shapesMatch fullDesc fullXs) hFNodesV
   obtain ⟨tEnvFinal, hTEval, _⟩ := evalDagNodes_valid (initMultiDagEnv_shapesMatch tileDesc tileXs) hTNodesV
-  have hInitMatch := validateOneTile_initMatch hFullInSz hTileInSz hInId hInDims hInBndY hInBndX fullXs tileXs hTileXsEq
+  have hInitMatch := validateOneTile_initMatch hFullNoSt hTileNoSt hFullInSz hTileInSz hInId hInDims hInBndY hInBndX fullXs tileXs hTileXsEq
   have hFinalMatch : TileEnvMatches envFinalSt fEnvFinal tEnvFinal :=
     validateTileNodesWithViews_sound hInitMatch hNodesOk hFEval hTEval
   exact fun oi oiT hOiEq ch r col hyLo hyHi hxLo hxHi hChT hYT hXT =>
@@ -1596,7 +1602,8 @@ private theorem validateTiledWithViews_oneStep_concurrent
     {prog : AneProgram} {fullDesc : MultiDagAneDesc} {tiled : SpatialTiledProgram}
     {tileDescsList : List MultiDagAneDesc}
     (hFullValid : fullDesc.Valid)
-    (hFullInSz : fullDesc.inputs.size = 1)
+    (hFullNoSt : fullDesc.staticInputs.isEmpty = true)
+    (hFullInSz : fullDesc.runtimeInputs.size = 1)
     (hFullOutsHW : ∀ o ∈ fullDesc.outputs.toList, o.dims.h = tiled.output.h ∧ o.dims.w = tiled.output.w)
     (hDescsLen : tileDescsList.length = tiled.programs.size)
     (hEachProg : ∀ k (hk : k < tiled.programs.size),
@@ -1609,54 +1616,54 @@ private theorem validateTiledWithViews_oneStep_concurrent
         (tiled.programs[pi]'pi.isLt).compiled.info true = .ok (summary, tileFps pi))
     (fullXs : fullDesc.Inputs)
     (hNorm : fullDesc.needsInputNeNorm = true →
-      ∀ (ii : Fin fullDesc.inputs.size)
-        (ch : Fin (fullDesc.inputs[ii]'ii.isLt).dims.c) (r : Fin (fullDesc.inputs[ii]'ii.isLt).dims.h)
-        (col : Fin (fullDesc.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin fullDesc.runtimeInputs.size)
+        (ch : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.c) (r : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.h)
+        (col : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.w),
         neNorm (fullXs ii ch r col) = fullXs ii ch r col)
     (hNonNaN : (∃ p ∈ tiled.programs.toList, p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-      ∀ (ii : Fin fullDesc.inputs.size)
-        (ch : Fin (fullDesc.inputs[ii]'ii.isLt).dims.c) (r : Fin (fullDesc.inputs[ii]'ii.isLt).dims.h)
-        (col : Fin (fullDesc.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin fullDesc.runtimeInputs.size)
+        (ch : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.c) (r : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.h)
+        (col : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.w),
         isF16NaN (fullXs ii ch r col) = false)
     (ti : Fin tiled.tiles.size)
     (tr : List MicroOp) (hIdx : (tiled.tiles[ti]'ti.isLt).programIdx < tiled.programs.size) (stEnd : ConcState)
     (hTr : ConcTrace (tileFps ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩) initConcState tr stEnd)
     (hDone : allDone (tileFps ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩).size stEnd) :
-    TileStepSound (fullDesc.inputs[0]'(hFullInSz.symm ▸ Nat.zero_lt_one)).dims fullDesc.outputs tiled
-      (surfaceOf (fullDesc.inputs[0]'(hFullInSz.symm ▸ Nat.zero_lt_one)).dims (fullXs ⟨0, hFullInSz.symm ▸ Nat.zero_lt_one⟩))
+    TileStepSound (fullDesc.runtimeInputs[0]'(hFullInSz.symm ▸ Nat.zero_lt_one)).dims fullDesc.outputs tiled
+      (surfaceOf (fullDesc.runtimeInputs[0]'(hFullInSz.symm ▸ Nat.zero_lt_one)).dims (fullXs ⟨0, hFullInSz.symm ▸ Nat.zero_lt_one⟩))
       (fun oi => fullDesc.eval hFullValid fullXs oi) (tiled.tiles[ti]'ti.isLt) tr := by
-  let fullInD := (fullDesc.inputs[0]'(hFullInSz.symm ▸ Nat.zero_lt_one)).dims
+  let fullInD := (fullDesc.runtimeInputs[0]'(hFullInSz.symm ▸ Nat.zero_lt_one)).dims
   let fullInSurf := surfaceOf fullInD (fullXs ⟨0, hFullInSz.symm ▸ Nat.zero_lt_one⟩)
   let pi : Fin tiled.programs.size := ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩
   let p := tiled.programs[pi]'pi.isLt
   let t := tiled.tiles[ti]'ti.isLt
   let td := tileDescsList[pi.val]'(hDescsLen.symm ▸ pi.isLt)
   have hPiVal : validateCompiledTileProgram prog fullDesc pi.val p = .ok td := hEachProg pi.val pi.isLt
-  obtain ⟨_, _, _, _, _, _, hTdExt, hTdInSz, hTdInId, hTdInDims, hTdOuts, hTdNorm,
+  obtain ⟨_, _, _, _, _, _, hTdExt, hTdNoSt, hTdInSz, hTdInId, hTdInDims, hTdOuts, hTdNorm,
           parsedInfo, summary, fps, hParsed, hInfoEq, _, hVer, hExec⟩ :=
-    validateCompiledTileProgram_sound hFullInSz hPiVal
+    validateCompiledTileProgram_sound hFullNoSt hFullInSz hPiVal
   subst hInfoEq
   have hFpsEq : fps = tileFps pi := by
     obtain ⟨_, hV2⟩ := hTileFps pi
     exact congrArg Prod.snd (ok_eq_of_eq_ok hVer hV2)
   subst hFpsEq
   have hTileValid : td.Valid := extractMultiDagAne_valid hTdExt
-  let tileInTen : Tensor UInt16 (td.inputs[0]'(hTdInSz.symm ▸ Nat.zero_lt_one)).dims :=
+  let tileInTen : Tensor UInt16 (td.runtimeInputs[0]'(hTdInSz.symm ▸ Nat.zero_lt_one)).dims :=
     hTdInDims.symm ▸ extractTileInputTensor fullInD (fullXs ⟨0, hFullInSz.symm ▸ Nat.zero_lt_one⟩) t.inY0 t.inX0 p.inH p.inW
   let tileXs : td.Inputs := fun ii =>
     have h0 : ii = ⟨0, hTdInSz.symm ▸ Nat.zero_lt_one⟩ := Fin.ext (Nat.lt_one_iff.mp (hTdInSz ▸ ii.isLt))
     h0 ▸ tileInTen
   obtain ⟨hTileXs0, hSurfEq, hLiftP⟩ := tileInput_cast_props hFullInSz hTdInSz hTdInDims fullXs
   have hTileNorm : td.needsInputNeNorm = true →
-      ∀ (ii : Fin td.inputs.size)
-        (ch : Fin (td.inputs[ii]'ii.isLt).dims.c) (r : Fin (td.inputs[ii]'ii.isLt).dims.h)
-        (col : Fin (td.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin td.runtimeInputs.size)
+        (ch : Fin (td.runtimeInputs[ii]'ii.isLt).dims.c) (r : Fin (td.runtimeInputs[ii]'ii.isLt).dims.h)
+        (col : Fin (td.runtimeInputs[ii]'ii.isLt).dims.w),
         neNorm (tileXs ii ch r col) = tileXs ii ch r col :=
     fun hTN => hLiftP (fun x => neNorm x = x) rfl (hNorm (hTdNorm ▸ hTN))
   have hTileNonNaN : p.aneProgram.stripAxis = 3 → p.aneProgram.stripCount > 1 →
-      ∀ (ii : Fin td.inputs.size)
-        (ch : Fin (td.inputs[ii]'ii.isLt).dims.c) (r : Fin (td.inputs[ii]'ii.isLt).dims.h)
-        (col : Fin (td.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin td.runtimeInputs.size)
+        (ch : Fin (td.runtimeInputs[ii]'ii.isLt).dims.c) (r : Fin (td.runtimeInputs[ii]'ii.isLt).dims.h)
+        (col : Fin (td.runtimeInputs[ii]'ii.isLt).dims.w),
         isF16NaN (tileXs ii ch r col) = false :=
     fun hAx hCnt => hLiftP (fun x => isF16NaN x = false) rfl
       (hNonNaN ⟨p, Array.getElem_mem_toList pi.isLt, hAx, hCnt⟩)
@@ -1667,7 +1674,7 @@ private theorem validateTiledWithViews_oneStep_concurrent
     rw [Array.getElem?_eq_getElem (by rw [List.size_toArray, hDescsLen]; exact hIdx)]
     rfl
   obtain ⟨_, _, hCropY, hCropX, hEvalEq⟩ := validateOneTileWithViews_eval_sound
-    hFullValid hTileValid hFullInSz hTdInSz hProgAt hDescAt hTdInId hTdInDims hTdOuts hFullOutsHW
+    hFullValid hTileValid hFullNoSt hTdNoSt hFullInSz hTdInSz hProgAt hDescAt hTdInId hTdInDims hTdOuts hFullOutsHW
     hTileOk fullXs tileXs hTileXs0
   have hRunTile : runProgramConcurrent p.compiled.hwx p.compiled.info
       #[extractTileInputSurface fullInD fullInSurf t.inY0 t.inX0 p.inH p.inW] tr = .ok #[yTile] := by
@@ -1682,7 +1689,8 @@ private theorem validateSpatialTiledWithViews_extract
     (hVal : validateSpatialTiledWithViews prog tiled = .ok ()) :
     ∃ (fullDesc : MultiDagAneDesc) (tileDescsList : List MultiDagAneDesc),
       extractMultiDagAne? prog = some fullDesc ∧
-      fullDesc.inputs.size = 1 ∧
+      fullDesc.staticInputs.isEmpty = true ∧
+      fullDesc.runtimeInputs.size = 1 ∧
       (∀ o ∈ fullDesc.outputs.toList, o.dims.h = tiled.output.h ∧ o.dims.w = tiled.output.w) ∧
       (∀ (i j : Fin tiled.tiles.size), i.val ≠ j.val →
         ∀ y x, !(rectContains tiled.tiles[i] y x && rectContains tiled.tiles[j] y x) = true) ∧
@@ -1704,9 +1712,14 @@ private theorem validateSpatialTiledWithViews_extract
   | some fullDesc =>
     rw [hExt] at h3b; have h3c := except_bind_pure_ok h3b
     have h4 := except_ite_throw_ok h3c
-    have h5 := except_ite_throw_ok h4.2
-    have hFullInSz : fullDesc.inputs.size = 1 := by
+    have h4s := except_ite_throw_ok h4.2
+    have h5 := except_ite_throw_ok h4s.2
+    have hFullInSz' : fullDesc.inputs.size = 1 := by
       have := h4.1; simp only [bne_eq_false_iff_eq] at this; exact this
+    have hFullNoSt : fullDesc.staticInputs.isEmpty = true := by
+      have := h4s.1; simp only [Bool.not_eq_false'] at this; exact this
+    have hFullRt : fullDesc.runtimeInputs = fullDesc.inputs := runtimeDagInputs_eq_of_static_empty hFullNoSt
+    have hFullInSz : fullDesc.runtimeInputs.size = 1 := by rw [hFullRt]; exact hFullInSz'
     have hFullIn0 : fullDesc.inputs[0]? = some (fullDesc.inputs[0]'(by omega)) :=
       Array.getElem?_eq_getElem (by omega)
     have h5b := h5.2
@@ -1722,7 +1735,7 @@ private theorem validateSpatialTiledWithViews_extract
     obtain ⟨hDescsLen, hEachProg0⟩ := validateAllTilePrograms_sound hProgsOk
     have hDescsLen' : tileDescsList.length = tiled.programs.size := by simpa using hDescsLen
     have hEachTile0 := validateAllTilesWithViews_getElem hTilesOk
-    refine ⟨fullDesc, tileDescsList, rfl, hFullInSz, hFullOutsHW, hDisj, hCover, hDescsLen', ?_, ?_⟩
+    refine ⟨fullDesc, tileDescsList, rfl, hFullNoSt, hFullInSz, hFullOutsHW, hDisj, hCover, hDescsLen', ?_, ?_⟩
     · intro k hk
       have hAt : tiled.programs.toList[k]'(by simpa using hk) = tiled.programs[k] := rfl
       rw [← hAt]
@@ -1735,7 +1748,8 @@ private theorem validateSpatialTiledWithViews_extract
 private theorem validateSpatialTiledWithViews_runCore
     {prog : AneProgram} {tiled : SpatialTiledProgram} {fullDesc : MultiDagAneDesc}
     {tileDescsList : List MultiDagAneDesc}
-    (hFullValid : fullDesc.Valid) (hFullInSz : fullDesc.inputs.size = 1)
+    (hFullValid : fullDesc.Valid) (hFullNoSt : fullDesc.staticInputs.isEmpty = true)
+    (hFullInSz : fullDesc.runtimeInputs.size = 1)
     (hFullOutsHW : ∀ o ∈ fullDesc.outputs.toList, o.dims.h = tiled.output.h ∧ o.dims.w = tiled.output.w)
     (hDisj : ∀ (i j : Fin tiled.tiles.size), i.val ≠ j.val →
       ∀ y x, !(rectContains (tiled.tiles[i]'i.isLt) y x && rectContains (tiled.tiles[j]'j.isLt) y x) = true)
@@ -1752,19 +1766,19 @@ private theorem validateSpatialTiledWithViews_runCore
         (tiled.programs[pi]'pi.isLt).compiled.info true = .ok (summary, tileFps pi))
     (fXs : fullDesc.Inputs)
     (hN : fullDesc.needsInputNeNorm = true →
-      ∀ (ii : Fin fullDesc.inputs.size) (ch : Fin (fullDesc.inputs[ii]'ii.isLt).dims.c)
-        (r : Fin (fullDesc.inputs[ii]'ii.isLt).dims.h) (col : Fin (fullDesc.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.c)
+        (r : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.h) (col : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.w),
         neNorm (fXs ii ch r col) = fXs ii ch r col)
     (hNN : (∃ p ∈ tiled.programs.toList, p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-      ∀ (ii : Fin fullDesc.inputs.size) (ch : Fin (fullDesc.inputs[ii]'ii.isLt).dims.c)
-        (r : Fin (fullDesc.inputs[ii]'ii.isLt).dims.h) (col : Fin (fullDesc.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.c)
+        (r : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.h) (col : Fin (fullDesc.runtimeInputs[ii]'ii.isLt).dims.w),
         isF16NaN (fXs ii ch r col) = false)
     (tileTraces : Fin tiled.tiles.size → List MicroOp)
     (hTraces : ∀ ti : Fin tiled.tiles.size,
       ∃ (hIdx : (tiled.tiles[ti]'ti.isLt).programIdx < tiled.programs.size) (stEnd : ConcState),
         ConcTrace (tileFps ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩) initConcState (tileTraces ti) stEnd ∧
         allDone (tileFps ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩).size stEnd) :
-    let fullInD := (fullDesc.inputs[0]'(by omega)).dims
+    let fullInD := (fullDesc.runtimeInputs[0]'(by omega)).dims
     let fullInSurf := surfaceOf fullInD (fXs ⟨0, by omega⟩)
     ∃ (outSurfs : Array (Machine.Surface UInt16)) (hOutSz : outSurfs.size = fullDesc.outputs.size),
       runTiledConcurrent fullInD fullDesc.outputs tiled fullInSurf tileTraces = .ok outSurfs ∧
@@ -1774,11 +1788,11 @@ private theorem validateSpatialTiledWithViews_runCore
         elem (fullDesc.outputs[oi]'oi.isLt).dims (outSurfs[oi.val]'(hOutSz.symm ▸ oi.isLt)) ch r col =
           some (fullDesc.eval hFullValid fXs oi ch r col) := by
   have hStepOk : ∀ (ti : Fin tiled.tiles.size),
-      TileStepSound (fullDesc.inputs[0]'(by omega)).dims fullDesc.outputs tiled
-        (surfaceOf (fullDesc.inputs[0]'(by omega)).dims (fXs ⟨0, by omega⟩))
+      TileStepSound (fullDesc.runtimeInputs[0]'(by omega)).dims fullDesc.outputs tiled
+        (surfaceOf (fullDesc.runtimeInputs[0]'(by omega)).dims (fXs ⟨0, by omega⟩))
         (fun oi => fullDesc.eval hFullValid fXs oi) (tiled.tiles[ti]'ti.isLt) (tileTraces ti) := fun ti => by
     rcases hTraces ti with ⟨hIdx, stEnd, hTr, hDone⟩
-    exact validateTiledWithViews_oneStep_concurrent hFullValid hFullInSz hFullOutsHW hDescsLen'
+    exact validateTiledWithViews_oneStep_concurrent hFullValid hFullNoSt hFullInSz hFullOutsHW hDescsLen'
       hEachProg hEachTile tileFps hTileFps fXs hN hNN ti (tileTraces ti) hIdx stEnd hTr hDone
   unfold runTiledConcurrent
   obtain ⟨outSurfs, hOutSz, hLoopRun, hOutCov⟩ :=
@@ -1796,7 +1810,7 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
     {prog : AneProgram} {tiled : SpatialTiledProgram}
     (hVal : validateSpatialTiledWithViews prog tiled = .ok ()) :
     ∃ (hDag : MultiDagAneProgram prog)
-      (hInSz : (multiDagAneDesc prog hDag).inputs.size = 1)
+      (hInSz : (multiDagAneDesc prog hDag).runtimeInputs.size = 1)
       (tileFps : Fin tiled.programs.size → Array VerifiedTaskFootprint),
       (∀ pi : Fin tiled.programs.size,
         ∃ summary,
@@ -1806,16 +1820,16 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
             (tiled.programs[pi]'pi.isLt).compiled.info true = .ok (summary, tileFps pi)) ∧
       ∀ (fullXs : (multiDagAneDesc prog hDag).Inputs),
         ((multiDagAneDesc prog hDag).needsInputNeNorm = true →
-          ∀ (ii : Fin (multiDagAneDesc prog hDag).inputs.size)
-            (ch : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.c)
-            (r : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.h)
-            (col : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin (multiDagAneDesc prog hDag).runtimeInputs.size)
+            (ch : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.h)
+            (col : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.w),
             neNorm (fullXs ii ch r col) = fullXs ii ch r col) →
         ((∃ p ∈ tiled.programs.toList, p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-          ∀ (ii : Fin (multiDagAneDesc prog hDag).inputs.size)
-            (ch : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.c)
-            (r : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.h)
-            (col : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin (multiDagAneDesc prog hDag).runtimeInputs.size)
+            (ch : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.h)
+            (col : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.w),
             isF16NaN (fullXs ii ch r col) = false) →
         ∀ (tileTraces : Fin tiled.tiles.size → List MicroOp),
           (∀ ti : Fin tiled.tiles.size,
@@ -1823,7 +1837,7 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
               ConcTrace (tileFps ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩) initConcState (tileTraces ti) stEnd ∧
               allDone (tileFps ⟨(tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩).size stEnd) →
           let desc := multiDagAneDesc prog hDag
-          let fullInD := (desc.inputs[0]'(by simpa [desc] using hInSz.symm ▸ Nat.zero_lt_one)).dims
+          let fullInD := (desc.runtimeInputs[0]'(by simpa [desc] using hInSz.symm ▸ Nat.zero_lt_one)).dims
           let fullInSurf := surfaceOf fullInD (fullXs ⟨0, hInSz.symm ▸ Nat.zero_lt_one⟩)
           ∃ (outSurfs : Array (Machine.Surface UInt16)) (hOutSz : outSurfs.size = desc.outputs.size),
             runTiledConcurrent fullInD desc.outputs tiled fullInSurf tileTraces = .ok outSurfs ∧
@@ -1832,7 +1846,7 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
               (col : Fin (desc.outputs[oi]'oi.isLt).dims.w),
               elem (desc.outputs[oi]'oi.isLt).dims (outSurfs[oi.val]'(hOutSz.symm ▸ oi.isLt)) ch r col =
                 some (desc.eval (multiDagAneDesc_valid prog hDag) fullXs oi ch r col) := by
-  obtain ⟨fullDesc, tileDescsList, hExt, hFullInSz, hFullOutsHW, hDisj, hCover, hDescsLen', hEachProg, hEachTile⟩ :=
+  obtain ⟨fullDesc, tileDescsList, hExt, hFullNoSt, hFullInSz, hFullOutsHW, hDisj, hCover, hDescsLen', hEachProg, hEachTile⟩ :=
     validateSpatialTiledWithViews_extract hVal
   have hDag : MultiDagAneProgram prog := by simp [MultiDagAneProgram, hExt]
   have hDescEq : multiDagAneDesc prog hDag = fullDesc := by simp [multiDagAneDesc, hExt]
@@ -1843,8 +1857,8 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
         verifyHwxTasksWithFootprints (tiled.programs[pi]'pi.isLt).compiled.hwx
           (tiled.programs[pi]'pi.isLt).compiled.info true = .ok sf := by
     intro pi
-    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, parsedInfo, summary, fps, hParsed, hInfoEq, hHwxTgt, hVer, _⟩ :=
-      validateCompiledTileProgram_sound hFullInSz (hEachProg pi.val pi.isLt)
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, parsedInfo, summary, fps, hParsed, hInfoEq, hHwxTgt, hVer, _⟩ :=
+      validateCompiledTileProgram_sound hFullNoSt hFullInSz (hEachProg pi.val pi.isLt)
     subst hInfoEq
     exact ⟨(summary, fps), hParsed, hHwxTgt, hVer⟩
   let tileSum : Fin tiled.programs.size → TaskVerifySummary := fun pi => (hProgFacts pi).choose.1
@@ -1858,17 +1872,17 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
     rcases (hProgFacts pi).choose_spec with ⟨hP, hTgt, hV⟩
     exact ⟨tileSum pi, hP, hTgt, hV⟩
   · intro fullXs hNorm hNonNaN tileTraces hTraces
-    have hTransport : ∀ (d : MultiDagAneDesc) (hD : d = fullDesc) (hVd : d.Valid) (hISz : d.inputs.size = 1)
+    have hTransport : ∀ (d : MultiDagAneDesc) (hD : d = fullDesc) (hVd : d.Valid) (hISz : d.runtimeInputs.size = 1)
         (dXs : d.Inputs)
         (hN : d.needsInputNeNorm = true →
-          ∀ (ii : Fin d.inputs.size) (ch : Fin (d.inputs[ii]'ii.isLt).dims.c)
-            (r : Fin (d.inputs[ii]'ii.isLt).dims.h) (col : Fin (d.inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin d.runtimeInputs.size) (ch : Fin (d.runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin (d.runtimeInputs[ii]'ii.isLt).dims.h) (col : Fin (d.runtimeInputs[ii]'ii.isLt).dims.w),
             neNorm (dXs ii ch r col) = dXs ii ch r col)
         (hNN : (∃ p ∈ tiled.programs.toList, p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-          ∀ (ii : Fin d.inputs.size) (ch : Fin (d.inputs[ii]'ii.isLt).dims.c)
-            (r : Fin (d.inputs[ii]'ii.isLt).dims.h) (col : Fin (d.inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin d.runtimeInputs.size) (ch : Fin (d.runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin (d.runtimeInputs[ii]'ii.isLt).dims.h) (col : Fin (d.runtimeInputs[ii]'ii.isLt).dims.w),
             isF16NaN (dXs ii ch r col) = false),
-        let fullInD := (d.inputs[0]'(by omega)).dims
+        let fullInD := (d.runtimeInputs[0]'(by omega)).dims
         let fullInSurf := surfaceOf fullInD (dXs ⟨0, by omega⟩)
         ∃ (outSurfs : Array (Machine.Surface UInt16)) (hOutSz : outSurfs.size = d.outputs.size),
           runTiledConcurrent fullInD d.outputs tiled fullInSurf tileTraces = .ok outSurfs ∧
@@ -1878,7 +1892,7 @@ theorem validateSpatialTiledWithViews_e2e_concurrent_sound
             elem (d.outputs[oi]'oi.isLt).dims (outSurfs[oi.val]'(hOutSz.symm ▸ oi.isLt)) ch r col =
               some (d.eval hVd dXs oi ch r col) := by
       rintro _ rfl hVd _ dXs hN hNN
-      exact validateSpatialTiledWithViews_runCore hVd hFullInSz hFullOutsHW hDisj hCover hDescsLen'
+      exact validateSpatialTiledWithViews_runCore hVd hFullNoSt hFullInSz hFullOutsHW hDisj hCover hDescsLen'
         hEachProg hEachTile tileFps hTileFps dXs hN hNN tileTraces hTraces
     exact hTransport (multiDagAneDesc prog hDag) hDescEq (multiDagAneDesc_valid prog hDag)
       (by simpa [hDescEq] using hFullInSz) fullXs hNorm hNonNaN
@@ -1900,7 +1914,7 @@ theorem compileVerifiedSpatialTiledWithViews_sound
     (hComp : compileVerifiedSpatialTiledWithViews prog mode stripMode allowW = .ok vt) :
     vt.prog = prog ∧
     ∃ (hDag : MultiDagAneProgram prog)
-      (hInSz : (multiDagAneDesc prog hDag).inputs.size = 1)
+      (hInSz : (multiDagAneDesc prog hDag).runtimeInputs.size = 1)
       (tileFps : Fin vt.tiled.programs.size → Array VerifiedTaskFootprint),
       (∀ pi : Fin vt.tiled.programs.size,
         ∃ summary,
@@ -1911,23 +1925,23 @@ theorem compileVerifiedSpatialTiledWithViews_sound
             (vt.tiled.programs[pi]'pi.isLt).compiled.info true = .ok (summary, tileFps pi)) ∧
       ∀ (fullXs : MultiDagAneInputs prog hDag),
         ((multiDagAneDesc prog hDag).needsInputNeNorm = true →
-          ∀ (ii : Fin (multiDagAneDesc prog hDag).inputs.size)
-            (ch : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.c)
-            (r : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.h)
-            (col : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin (multiDagAneDesc prog hDag).runtimeInputs.size)
+            (ch : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.h)
+            (col : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.w),
             neNorm (fullXs ii ch r col) = fullXs ii ch r col) →
         ((∃ p ∈ vt.tiled.programs.toList, p.aneProgram.stripAxis = 3 ∧ p.aneProgram.stripCount > 1) →
-          ∀ (ii : Fin (multiDagAneDesc prog hDag).inputs.size)
-            (ch : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.c)
-            (r : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.h)
-            (col : Fin ((multiDagAneDesc prog hDag).inputs[ii]'ii.isLt).dims.w),
+          ∀ (ii : Fin (multiDagAneDesc prog hDag).runtimeInputs.size)
+            (ch : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.c)
+            (r : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.h)
+            (col : Fin ((multiDagAneDesc prog hDag).runtimeInputs[ii]'ii.isLt).dims.w),
             isF16NaN (fullXs ii ch r col) = false) →
         ∀ (tileTraces : Fin vt.tiled.tiles.size → List MicroOp),
           (∀ ti : Fin vt.tiled.tiles.size,
             ∃ (hIdx : (vt.tiled.tiles[ti]'ti.isLt).programIdx < vt.tiled.programs.size) (stEnd : ConcState),
               ConcTrace (tileFps ⟨(vt.tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩) initConcState (tileTraces ti) stEnd ∧
               allDone (tileFps ⟨(vt.tiled.tiles[ti]'ti.isLt).programIdx, hIdx⟩).size stEnd) →
-          let fullInD := ((multiDagAneDesc prog hDag).inputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims
+          let fullInD := ((multiDagAneDesc prog hDag).runtimeInputs[0]'(hInSz.symm ▸ Nat.zero_lt_one)).dims
           let fullInSurf := surfaceOf fullInD (fullXs ⟨0, hInSz.symm ▸ Nat.zero_lt_one⟩)
           ∃ (outSurfs : Array (Machine.Surface UInt16))
             (hOutSz : outSurfs.size = (multiDagAneOuts prog hDag).size),
@@ -1956,11 +1970,18 @@ theorem e2e_core_to_tiledWithViews_concurrent_sound :
   have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 opts aneProg hLower
   obtain ⟨hDag, hOutSz, hDims, hNormImpl, hLowerSem⟩ :=
     lowerCoreToAne_multi_sound g2 opts aneProg hCore hLower
+  obtain ⟨fullDesc, _, hFullExt, hFullNoSt, _, _, _, _, _, _, _⟩ :=
+    validateSpatialTiledWithViews_extract hValidTiled
+  have hFullDescEq : multiDagAneDesc aneProg hDag = fullDesc := by simp [multiDagAneDesc, hFullExt]
+  have hNoSt : (multiDagAneDesc aneProg hDag).staticInputs.isEmpty = true := hFullDescEq ▸ hFullNoSt
+  have hRtEq : (multiDagAneDesc aneProg hDag).runtimeInputs = (multiDagAneDesc aneProg hDag).inputs :=
+    runtimeDagInputs_eq_of_static_empty hNoSt
   obtain ⟨hDag', hInSz', tileFps, hProgFps, hTiledSem⟩ :=
     validateSpatialTiledWithViews_e2e_concurrent_sound hValidTiled
   have hDagEq : hDag' = hDag := Subsingleton.elim _ _
   rw [hDagEq] at hInSz' hTiledSem
-  refine ⟨hCore, hDag, hInSz', hOutSz, hDims, tileFps, hProgFps, ?_⟩
+  have hInSzFull : (multiDagAneDesc aneProg hDag).inputs.size = 1 := by rw [← hRtEq]; exact hInSz'
+  refine ⟨hCore, hDag, hInSzFull, hOutSz, hDims, tileFps, hProgFps, ?_⟩
   intro env ysCore hEnvNorm hEnvNonNaN hCoreEval0 tileTraces hTraces
   have hCoreEval : evalCoreFp16Outputs g2 env = some ysCore :=
     evalCoreFp16Outputs_viewSimplify (dce g0) (wellFormed_dce g0 hwf0) fuel env ysCore
@@ -1968,13 +1989,20 @@ theorem e2e_core_to_tiledWithViews_concurrent_sound :
   obtain ⟨xs, hLen, hInSurfs, hXsNonNaN, hXsNorm, hCoreOutEq⟩ :=
     hLowerSem env ysCore hEnvNorm hCoreEval
   have hSurfsSing : multiCoreInputSurfaces g2 hCore env =
-      some #[surfaceOf ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims (xs ⟨0, hInSz'.symm ▸ Nat.zero_lt_one⟩)] := by
+      some #[surfaceOf ((multiDagAneDesc aneProg hDag).runtimeInputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims (xs ⟨0, hInSz'.symm ▸ Nat.zero_lt_one⟩)] := by
     rw [hInSurfs, inputSurfaces_singleton _ xs hInSz']
   obtain ⟨outSurfs, hOutSurfsSz, hRunTiled, hOutElem⟩ :=
     hTiledSem xs (fun hN => hXsNorm (hEnvNorm (hNormImpl hN)))
       (fun hW => hXsNonNaN (hEnvNonNaN hW)) tileTraces hTraces
-  refine ⟨surfaceOf ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims (xs ⟨0, hInSz'.symm ▸ Nat.zero_lt_one⟩),
-          outSurfs, hOutSurfsSz.trans hOutSz, hLen, hSurfsSing, hRunTiled, fun oi => ?_⟩
+  have hInD0 : ((multiDagAneDesc aneProg hDag).runtimeInputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims =
+      ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSzFull.symm ▸ Nat.zero_lt_one)).dims :=
+    congrArg DagAneInput.dims (array_getElem_congr_vt hRtEq _ _)
+  let fullInSurf := surfaceOf ((multiDagAneDesc aneProg hDag).runtimeInputs[0]'(hInSz'.symm ▸ Nat.zero_lt_one)).dims
+    (xs ⟨0, hInSz'.symm ▸ Nat.zero_lt_one⟩)
+  have hRunTiled' : runTiledConcurrent ((multiDagAneDesc aneProg hDag).inputs[0]'(hInSzFull.symm ▸ Nat.zero_lt_one)).dims
+      (multiDagAneDesc aneProg hDag).outputs tiled fullInSurf tileTraces = .ok outSurfs :=
+    hInD0 ▸ hRunTiled
+  refine ⟨fullInSurf, outSurfs, hOutSurfsSz.trans hOutSz, hLen, hSurfsSing, hRunTiled', fun oi => ?_⟩
   obtain ⟨hsh, hPixCore⟩ := hCoreOutEq oi
   refine ⟨hsh, fun ch r col => ?_⟩
   have hElem := hOutElem ⟨oi.val, hOutSz.symm ▸ oi.isLt⟩

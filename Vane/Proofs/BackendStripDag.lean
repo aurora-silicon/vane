@@ -917,6 +917,7 @@ private theorem validateStripSteps_sound
 
 private theorem initStripInputMap_props (hFull wFull : Nat)
     {ss : List ValidatedSurface} {inps : List DagAneInput} {inMap : StripInputMap}
+    (hNoSt : ∀ inp ∈ inps, inp.staticData? = none)
     (h : initStripInputMap hFull wFull ss inps = .ok inMap) :
     (∀ (s : ValidatedSurface) (inp : DagAneInput), (s, inp) ∈ ss.zip inps → s.span.toNat = surfSpan inp.dims) ∧
     (∀ v s d, (v, s, d) ∈ inMap →
@@ -925,16 +926,21 @@ private theorem initStripInputMap_props (hFull wFull : Nat)
   | nil => cases inps with | cons _ _ => cases h | nil => cases h; exact ⟨(fun _ _ hm => by cases hm), fun _ _ _ hm => by cases hm⟩
   | cons s ss ih =>
     cases inps with | nil => cases h | cons inp inps =>
+    have hInpNone : inp.staticData? = none := hNoSt inp (List.mem_cons_self ..)
+    have hRestNone : ∀ x ∈ inps, x.staticData? = none := fun x hx => hNoSt x (List.mem_cons_of_mem _ hx)
     apply ebind_eq h; clear h; intro hSpan h; apply ebind_g h; clear h; intro hDims h
     simp only [Bool.and_eq_true, beq_iff_eq] at hDims
     apply ebind h; clear h; intro rest hRest hPure; cases hPure
-    rcases ih hRest with ⟨hSpRest, hMapRest⟩
+    rcases ih hRestNone hRest with ⟨hSpRest, hMapRest⟩
     refine ⟨fun s' inp' hm => ?_, fun v s' d hm => ?_⟩
     · rcases List.mem_cons.mp hm with heq | hm'
       · cases heq; exact hSpan
       · exact hSpRest s' inp' hm'
     · rcases List.mem_cons.mp hm with heq | hm'
-      · cases heq; exact ⟨List.mem_cons_self .., hDims.1, hDims.2⟩
+      · cases heq
+        have hInpEq : ({ id := inp.id, dims := inp.dims : DagAneInput }) = inp := by
+          cases inp; simp only [DagAneInput.mk.injEq, true_and]; exact hInpNone.symm
+        rw [hInpEq]; exact ⟨List.mem_cons_self .., hDims.1, hDims.2⟩
       · rcases hMapRest v s' d hm' with ⟨hm', hh', hw'⟩; exact ⟨List.mem_cons_of_mem _ hm', hh', hw'⟩
 
 private theorem evalDagNodes_preserves_lookup_sd
@@ -1054,6 +1060,83 @@ private theorem validateStripLoop_sound
     rw [← List.take_append_drop desc.nodes.size tasks, runTasksFrom_append_dag, hRunStrip]; simp only [bind, Except.bind, hTakeLen]
     rw [show s * desc.nodes.size + desc.nodes.size = (s + 1) * desc.nodes.size by rw [Nat.add_mul, Nat.one_mul]]; exact hRunRest
 
+private theorem all_not_static_of_static_empty_sd {inps : Array DagAneInput}
+    (hNoSt : (staticDagInputs inps).isEmpty = true) (i : Fin inps.size) :
+    (inps[i]'i.isLt).staticData? = none := by
+  have hRtEq : runtimeDagInputs inps = inps := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hMem : inps[i]'i.isLt ∈ (runtimeDagInputs inps).toList := by
+    rw [hRtEq]; exact Array.getElem_mem_toList i.isLt
+  have hF : (!(inps[i]'i.isLt).isStatic) = true := by
+    rw [runtimeDagInputs, Array.toList_filter] at hMem
+    exact (List.mem_filter.mp hMem).2
+  cases hsd : (inps[i]'i.isLt).staticData? with
+  | none => rfl
+  | some _ => simp only [DagAneInput.isStatic, hsd] at hF; cases hF
+
+private theorem dagInputTensor_of_static_empty_sd {inps : Array DagAneInput}
+    (hNoSt : (staticDagInputs inps).isEmpty = true)
+    (xs : (i : Fin (runtimeDagInputs inps).size) → Tensor UInt16 ((runtimeDagInputs inps)[i]'i.isLt).dims)
+    (i : Fin inps.size)
+    (hRtSz : (runtimeDagInputs inps).size = inps.size)
+    (hElemEq : (runtimeDagInputs inps)[i.val]'(hRtSz.symm ▸ i.isLt) = inps[i]'i.isLt) :
+    dagInputTensor inps xs i = congrArg DagAneInput.dims hElemEq ▸ xs ⟨i.val, hRtSz.symm ▸ i.isLt⟩ := by
+  have hNone := all_not_static_of_static_empty_sd hNoSt i
+  have hRtEq : runtimeDagInputs inps = inps := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hRtList : (runtimeDagInputs inps).toList = inps.toList := congrArg Array.toList hRtEq
+  have hAllRt : ∀ x ∈ inps.toList, (!x.isStatic) = true := fun x hx => by
+    have hMem : x ∈ (runtimeDagInputs inps).toList := hRtList.symm ▸ hx
+    rw [runtimeDagInputs, Array.toList_filter] at hMem
+    exact (List.mem_filter.mp hMem).2
+  have hTakeFilter : ((inps.toList.take i.val).filter (!·.isStatic)).length = i.val := by
+    rw [List.filter_eq_self.mpr (fun x hx => hAllRt x (List.mem_of_mem_take hx)),
+      List.length_take, Array.length_toList, Nat.min_eq_left (Nat.le_of_lt i.isLt)]
+  unfold dagInputTensor
+  split
+  · rename_i ws hWs; rw [hNone] at hWs; cases hWs
+  · rename_i hN
+    dsimp only
+    have hAux : ∀ (k : Nat) (hk : k < (runtimeDagInputs inps).size)
+        (he1 : (runtimeDagInputs inps)[k]'hk = inps[i]'i.isLt)
+        (hd2 : ((runtimeDagInputs inps)[i.val]'(hRtSz.symm ▸ i.isLt)).dims = (inps[i]'i.isLt).dims),
+        k = i.val →
+        he1 ▸ xs ⟨k, hk⟩ = hd2 ▸ xs ⟨i.val, hRtSz.symm ▸ i.isLt⟩ := by
+      intro k hk he1 hd2 hkEq; subst hkEq
+      have h : ∀ (x y : DagAneInput) (he : x = y) (hd : x.dims = y.dims) (t : Tensor UInt16 x.dims),
+          he ▸ t = hd ▸ t := fun x y he _ _ => by cases he; rfl
+      exact h _ _ he1 hd2 (xs ⟨i.val, hk⟩)
+    exact hAux _ _ _ _ hTakeFilter
+
+private theorem castInps_of_static_empty_sd {inps : Array DagAneInput}
+    (hNoSt : (staticDagInputs inps).isEmpty = true)
+    (xs : (i : Fin (runtimeDagInputs inps).size) → Tensor UInt16 ((runtimeDagInputs inps)[i]'i.isLt).dims) :
+    ∃ (xs' : (i : Fin inps.size) → Tensor UInt16 (inps[i]'i.isLt).dims),
+      (∀ i, dagInputTensor inps xs i = xs' i) ∧
+      (Array.ofFn fun i : Fin (runtimeDagInputs inps).size => surfaceOf ((runtimeDagInputs inps)[i]'i.isLt).dims (xs i)) =
+        Array.ofFn (fun i : Fin inps.size => surfaceOf (inps[i]'i.isLt).dims (xs' i)) ∧
+      (List.ofFn fun i : Fin inps.size => ((inps[i]'i.isLt).id, (⟨(inps[i]'i.isLt).dims, dagInputTensor inps xs i⟩ : DagVal))) =
+        List.ofFn (fun i : Fin inps.size => ((inps[i]'i.isLt).id, (⟨(inps[i]'i.isLt).dims, xs' i⟩ : DagVal))) := by
+  have hRtEq : runtimeDagInputs inps = inps := runtimeDagInputs_eq_of_static_empty hNoSt
+  have hRtSz : (runtimeDagInputs inps).size = inps.size := congrArg Array.size hRtEq
+  have hElemEq : ∀ (i : Fin inps.size),
+      (runtimeDagInputs inps)[i.val]'(hRtSz.symm ▸ i.isLt) = inps[i]'i.isLt := fun i => by
+    have hG := congrArg (fun a : Array DagAneInput => a[i.val]?) hRtEq
+    rw [Array.getElem?_eq_getElem (hRtSz.symm ▸ i.isLt), Array.getElem?_eq_getElem i.isLt] at hG
+    exact Option.some.inj hG
+  let xs' : (i : Fin inps.size) → Tensor UInt16 (inps[i]'i.isLt).dims := fun i =>
+    congrArg DagAneInput.dims (hElemEq i) ▸ xs ⟨i.val, hRtSz.symm ▸ i.isLt⟩
+  have hDagEq : ∀ i : Fin inps.size, dagInputTensor inps xs i = xs' i := fun i =>
+    dagInputTensor_of_static_empty_sd hNoSt xs i hRtSz (hElemEq i)
+  have hSurfEq : (Array.ofFn fun i : Fin (runtimeDagInputs inps).size => surfaceOf ((runtimeDagInputs inps)[i]'i.isLt).dims (xs i)) =
+      Array.ofFn (fun i : Fin inps.size => surfaceOf (inps[i]'i.isLt).dims (xs' i)) := by
+    apply Array.ext (by simp only [Array.size_ofFn, hRtSz])
+    intro j hj1 hj2
+    rw [Array.size_ofFn] at hj2
+    simp only [Array.getElem_ofFn, xs']
+    have hCastS : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1),
+        surfaceOf d1 t = surfaceOf d2 (hd ▸ t) := fun hd _ => by subst hd; rfl
+    exact hCastS (congrArg DagAneInput.dims (hElemEq ⟨j, hj2⟩)) (xs ⟨j, hRtSz.symm ▸ hj2⟩)
+  exact ⟨xs', hDagEq, hSurfEq, congrArg List.ofFn (funext fun i => by rw [hDagEq i])⟩
+
 private theorem validateStripDagHwx_sound_desc
     (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     (desc : DagAneDesc) (hValid : desc.Valid) (hDesc : extractDagAne? aneIn = some desc) {strict : Bool}
@@ -1062,6 +1145,8 @@ private theorem validateStripDagHwx_sound_desc
       ∀ (ch : Fin desc.outDims.c) (r : Fin desc.outDims.h) (col : Fin desc.outDims.w),
         elem desc.outDims y ch r col = some (desc.eval hValid xs ch r col) := by
   unfold validateStripDagHwx at hVal; rw [hDesc] at hVal; dsimp only at hVal
+  apply ebind_g hVal; clear hVal; intro hNoSt hVal
+  apply ebind_g hVal; clear hVal; intro _ hVal
   apply ebind_g3 hVal; clear hVal; intro _ _ hOutGe1B hVal
   apply ebind_g2 hVal; clear hVal; intro hFullDimsOk hSCountEqB hVal
   have hOutGe1 : 1 ≤ aneOut.stripHeight := of_decide_eq_true hOutGe1B; have hSCountEq := beq_iff_eq.mp hSCountEqB
@@ -1071,7 +1156,15 @@ private theorem validateStripDagHwx_sound_desc
   apply ebind_some hVal; clear hVal; intro out0 hOut0 hVal; apply ebind_g hVal; clear hVal; intro _ hVal
   apply ebind hVal; clear hVal; intro inMap hInMap hVal; apply ebind_d hVal; clear hVal; intro radii hLoop
   have hTGe : 1 ≤ tasks.size := of_decide_eq_true hTGeB; have hInSz := beq_iff_eq.mp hInSzB; have hOutSz := beq_iff_eq.mp hOutSzB
-  rcases initStripInputMap_props desc.outDims.h desc.outDims.w hInMap with ⟨hSpans, hInMapMem⟩
+  have hAllNone : ∀ inp ∈ desc.inputs.toList, inp.staticData? = none := fun inp hm => by
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
+    exact all_not_static_of_static_empty_sd hNoSt ⟨i, by simpa using hi⟩
+  rcases initStripInputMap_props desc.outDims.h desc.outDims.w hAllNone hInMap with ⟨hSpans, hInMapMem⟩
+  obtain ⟨xs', _, hSurfEq, hInitEq⟩ := castInps_of_static_empty_sd hNoSt xs
+  have hDescSurfEq : desc.inputSurfaces xs = Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) := by
+    unfold DagAneDesc.inputSurfaces
+    simp only [hNoSt, ↓reduceIte]
+    exact hSurfEq
   let st0 : ProgState :=
     { inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
       outputs := (info.surfaces.filter (·.direction == .output)).map (fun s => (s, Array.replicate (s.span.toNat / 2) none))
@@ -1083,14 +1176,16 @@ private theorem validateStripDagHwx_sound_desc
     unfold DagAneDesc.eval DagAneDesc.evalTensor; simp only [hEvOut, hLookupOut, ↓reduceDIte, Option.get_some]
   rcases validateStripLoop_sound rfl hFullDimsOk.1 hOutGe1 hSCountEq hNodesV hEvOut hLookupOut
       aneOut.stripCount 0 tasks.toList st0 (Nat.sub_zero _).symm
-      (strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
+      (by
+        dsimp only [st0]; rw [hDescSurfEq]; unfold initDagEnv; rw [hInitEq]
+        exact strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
       ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, array_eq_singleton_of_size_one hOutSz hOut0, Array.map_singleton],
         fun _ _ _ hr => by rw [Nat.zero_mul, Nat.min_zero] at hr; exact absurd hr (Nat.not_lt_zero _)⟩ hLoop with
     ⟨stFinal, hRunAll, ⟨y, hyEq, hAllRows⟩⟩
   rw [Nat.min_eq_left (hSCountEq ▸ ceilDiv_mul_ge hOutGe1)] at hAllRows
   exact ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdB
-    (by simp only [DagAneDesc.inputSurfaces, Array.size_ofFn, hInSz])
-    (all_inputSurf_size_eq (xs := xs) hInSz hSpans) (by simpa only [Nat.zero_mul] using hRunAll) hyEq,
+    (by rw [hDescSurfEq, Array.size_ofFn, hInSz])
+    (by rw [hDescSurfEq]; exact all_inputSurf_size_eq (xs := xs') hInSz hSpans) (by simpa only [Nat.zero_mul] using hRunAll) hyEq,
     fun ch r col => by rw [hEvalGet]; exact hAllRows ch r col r.isLt⟩
 
 /-- Reusable Translation Validator soundness theorem for spatially H-stripped multi-task DAGs. -/
@@ -1693,6 +1788,7 @@ private theorem multiStrip_unpack_header
     (hVal : validateMultiStripDagHwx aneIn aneOut hwx info strict = .ok ()) :
     ∃ (out0Spec : DagAneOutput) (text : ByteArray) (tasks : Array DecodedTask) (out0 : ValidatedSurface)
       (inMap : StripInputMap) (radii : Array Nat),
+      desc.staticInputs.isEmpty = true ∧ desc.inputs.size ≤ 3 ∧
       1 ≤ aneOut.stripHeight ∧ 1 < out0Spec.dims.h ∧
       aneOut.stripCount = ceilDiv out0Spec.dims.h aneOut.stripHeight ∧
       (desc.outputs.toList.map (·.id)).Nodup ∧
@@ -1707,6 +1803,8 @@ private theorem multiStrip_unpack_header
       validateMultiStripLoop hwx info out0 desc radii inMap (lastInStripUseOf desc.nodes.toList)
         out0Spec.dims.h out0Spec.dims.w aneOut.stripHeight aneOut.stripCount tasks.size 0 0 tasks.toList = .ok () := by
   unfold validateMultiStripDagHwx at hVal; rw [hDesc] at hVal; dsimp only at hVal
+  apply ebind_g hVal; clear hVal; intro hNoSt hVal
+  apply ebind_g hVal; clear hVal; intro hInLe3B hVal
   apply ebind_g3 hVal; clear hVal; intro _ _ hOutGe1B hVal; apply ebind_g hVal; clear hVal; intro hOutNdB hVal
   have hOutNd := of_decide_eq_true hOutNdB
   apply ebind_some hVal; clear hVal; intro out0Spec _ hVal; apply ebind_g hVal; clear hVal; intro hFullOk hVal
@@ -1726,7 +1824,7 @@ private theorem multiStrip_unpack_header
         out0Spec.dims.h out0Spec.dims.w aneOut.stripHeight aneOut.stripCount tasks.size 0 0 tasks.toList) = .ok () := by
     cases h1 : (desc.outputs.size == 1) <;> (rw [h1] at hVal; simp only [Bool.false_eq_true, ↓reduceIte] at hVal; exact ebind_g hVal fun _ h => h)
   clear hVal; apply ebind hAfterSpan; clear hAfterSpan; intro inMap hInMap hAfterSpan; apply ebind_d hAfterSpan; clear hAfterSpan; intro radii hLoop
-  exact ⟨out0Spec, text, tasks, out0, inMap, radii, of_decide_eq_true hOutGe1B, hFullOk.1, hSCountEq,
+  exact ⟨out0Spec, text, tasks, out0, inMap, radii, hNoSt, of_decide_eq_true hInLe3B, of_decide_eq_true hOutGe1B, hFullOk.1, hSCountEq,
     hOutNd, hAllOutsHW, hSlice, hDecode, of_decide_eq_true hTGeB, beq_iff_eq.mp hInSzB,
     array_eq_singleton_of_size_one (beq_iff_eq.mp hOutSzB) hOut0, hInNdB, hOutNdSB, hInMap, hLoop⟩
 
@@ -1739,16 +1837,26 @@ theorem validateMultiStripDagHwx_sound
     (hDesc : extractMultiDagAne? aneIn = some desc)
     (hVal : validateMultiStripDagHwx aneIn aneOut hwx info strict = .ok ())
     (xs : desc.Inputs) :
-    ∃ y, Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
+    ∃ y, Machine.runProgram hwx info (desc.hwxInputSurfaces xs) = .ok #[y] ∧
       ∀ (oi : Fin desc.outputs.size)
         (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h)
         (col : Fin desc.outputs[oi].dims.w),
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) y ch r col =
           some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
   rcases multiStrip_unpack_header hDesc hVal with
-    ⟨out0Spec, text, tasks, out0, inMap, radii, hOutGe1, hFullGt1, hSCountEq, hOutNd,
+    ⟨out0Spec, text, tasks, out0, inMap, radii, hNoSt, hInLe3, hOutGe1, hFullGt1, hSCountEq, hOutNd,
      hAllOutsHW, hSlice, hDecode, hTGe, hInSz, hOutsEq, hInNdB, hOutNdSB, hInMap, hLoop⟩
-  rcases initStripInputMap_props out0Spec.dims.h out0Spec.dims.w hInMap with ⟨hSpans, hInMapMem⟩
+  rw [hwxInputSurfaces_eq_inputSurfaces_of_static_empty desc hNoSt
+    (Nat.le_trans (Array.size_filter_le ..) hInLe3) xs]
+  have hAllNone : ∀ inp ∈ desc.inputs.toList, inp.staticData? = none := fun inp hm => by
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
+    exact all_not_static_of_static_empty_sd hNoSt ⟨i, by simpa using hi⟩
+  rcases initStripInputMap_props out0Spec.dims.h out0Spec.dims.w hAllNone hInMap with ⟨hSpans, hInMapMem⟩
+  obtain ⟨xs', _, hSurfEq, hInitEq⟩ := castInps_of_static_empty_sd hNoSt xs
+  have hDescSurfEq : desc.inputSurfaces xs =
+      Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) := hSurfEq
+  have hDescInitEq : initMultiDagEnv desc xs =
+      List.ofFn (fun i : Fin desc.inputs.size => ((desc.inputs[i]'i.isLt).id, (⟨(desc.inputs[i]'i.isLt).dims, xs' i⟩ : DagVal))) := hInitEq
   let st0 : ProgState := {
     inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
     outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
@@ -1759,14 +1867,16 @@ theorem validateMultiStripDagHwx_sound
   rcases validateMultiStripLoop_sound hFullGt1 hOutGe1 hSCountEq hOutNd
       (fun j => (hAllOutsHW j).1) (fun j => (hOutsSpec (desc.outputs[j]'j.isLt) (Array.getElem_mem_toList j.isLt)).1)
       hNodesV hEvOut aneOut.stripCount 0 0 tasks.toList st0 (Nat.sub_zero _).symm
-      (strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
+      (by
+        dsimp only [st0]; rw [hDescSurfEq, hDescInitEq]
+        exact strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
       ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutsEq, Array.map_singleton],
         fun _ _ _ _ _ _ hCond => by have h0 := hCond.elim id And.right; rw [Nat.zero_mul, Nat.min_zero] at h0; exact absurd h0 (Nat.not_lt_zero _)⟩ hLoop with
     ⟨stFinal, hRunAll, ⟨y, hyEq, hAllRows⟩⟩
   rw [Nat.min_eq_left (hSCountEq ▸ ceilDiv_mul_ge hOutGe1)] at hAllRows
   refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdSB
-      (by simp only [MultiDagAneDesc.inputSurfaces, Array.size_ofFn, hInSz])
-      (all_inputSurf_size_eq (xs := xs) hInSz hSpans) hRunAll hyEq, fun oi ch r col => ?_⟩
+      (by rw [hDescSurfEq, Array.size_ofFn, hInSz])
+      (by rw [hDescSurfEq]; exact all_inputSurf_size_eq (xs := xs') hInSz hSpans) hRunAll hyEq, fun oi ch r col => ?_⟩
   rcases hShapesOut (desc.outputs[oi]'oi.isLt).id (desc.outputs[oi]'oi.isLt).dims
     (hOutsSpec (desc.outputs[oi]'oi.isLt) (Array.getElem_mem_toList oi.isLt)).2 with ⟨tOut, htOutLu⟩
   have hEvalEq : desc.evalTensor xs oi = some tOut := by
@@ -1896,15 +2006,15 @@ private theorem e2e_strict_run_dispatch
       (aneOut.stripAxis = 3 ∧ aneOut.stripCount > 1 ∧
         validateWStripDagHwx aneProg aneOut cm.hwx cm.info true = .ok ()))
     (hNonNaN : aneOut.stripAxis = 3 →
-      ∀ (ii : Fin desc.inputs.size) (ch : Fin (desc.inputs[ii]'ii.isLt).dims.c)
-        (r : Fin (desc.inputs[ii]'ii.isLt).dims.h) (col : Fin (desc.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin desc.runtimeInputs.size) (ch : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.c)
+        (r : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.h) (col : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.w),
         isF16NaN (xs ii ch r col) = false)
     (hInputsNorm : desc.needsInputNeNorm = true →
-      ∀ (ii : Fin desc.inputs.size) (ch : Fin (desc.inputs[ii]'ii.isLt).dims.c)
-        (r : Fin (desc.inputs[ii]'ii.isLt).dims.h) (col : Fin (desc.inputs[ii]'ii.isLt).dims.w),
+      ∀ (ii : Fin desc.runtimeInputs.size) (ch : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.c)
+        (r : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.h) (col : Fin (desc.runtimeInputs[ii]'ii.isLt).dims.w),
         neNorm (xs ii ch r col) = xs ii ch r col) :
     ∃ yHwx,
-      Machine.runProgram cm.hwx cm.info (desc.inputSurfaces xs) = .ok #[yHwx] ∧
+      Machine.runProgram cm.hwx cm.info (desc.hwxInputSurfaces xs) = .ok #[yHwx] ∧
       ∀ (oi : Fin desc.outputs.size) (ch : Fin (desc.outputs[oi]'oi.isLt).dims.c)
         (r : Fin (desc.outputs[oi]'oi.isLt).dims.h) (col : Fin (desc.outputs[oi]'oi.isLt).dims.w),
         elemAt (desc.outputs[oi]'oi.isLt).dims (packedOutOffset desc.outputs oi.val) yHwx ch r col =
@@ -1927,6 +2037,17 @@ private theorem packedOutOffset_congr_dims
     rw [packedOutOffset_succ (hSz.symm ▸ hm), packedOutOffset_succ hm, ih (Nat.le_of_lt hm), hDims ⟨m, hm⟩]
     simp only [Fin.getElem_fin]
 
+private theorem packPhysicalInputSurfaces_unpacked_getElem!
+    (plan : RuntimeInputPackPlan) (staticInps : List DagAneInput)
+    (rtSurfs : Array (Machine.Surface UInt16)) (i : Nat)
+    (hNotPack : plan.isPacked = false) (hi : i < rtSurfs.size) :
+    (packPhysicalInputSurfaces plan staticInps rtSurfs)[i]! = rtSurfs[i]'hi := by
+  unfold packPhysicalInputSurfaces
+  simp only [hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+  split
+  · exact getElem!_pos rtSurfs i hi
+  · rw [getElem!_pos _ i (by simp only [Array.size_push]; omega), Array.getElem_push_lt hi]
+
 private theorem strict_donated_cellNone
     {aneProg : AneProgram} {desc : MultiDagAneDesc}
     {hwx : ByteArray} {info : HwxInfo} {machineDonations : Array (Nat × Nat)}
@@ -1941,17 +2062,23 @@ private theorem strict_donated_cellNone
         some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col)) :
     ∀ inIdx outIdx, (inIdx, outIdx) ∈ aneProg.donations.toList →
       ∀ idx, yHwx.getD idx none = none →
-        (desc.inputSurfaces xs)[inIdx]!.getD idx none = none := by
+        (desc.hwxInputSurfaces xs)[inIdx]!.getD idx none = none := by
   intro inIdx outIdx hMem idx hNone
   rcases validateDonationsHwxRaw_elim hDon hFp with ⟨hEmpty, _⟩ | hSingle
   · rw [hEmpty] at hMem; cases hMem
-  · rcases hSingle with ⟨_, _, hDesc', _, hDonList, _, _, _, _, hinD', _, houtD', _, hDimsEq, _⟩
+  · rcases hSingle with ⟨_, _, hDesc', _, hDonList, ⟨_, hNotPack⟩, _, _, _, hinD', _, houtD', _, hDimsEq, _⟩
     rw [hDesc] at hDesc'; cases hDesc'
     rw [hDonList, List.mem_singleton, Prod.mk.injEq] at hMem; rcases hMem with ⟨rfl, rfl⟩
-    rw [show (desc.inputSurfaces xs)[inIdx]! = surfaceOf (desc.inputs[inIdx]'hinD').dims (xs ⟨inIdx, hinD'⟩) by
-      simp only [MultiDagAneDesc.inputSurfaces, getElem!_pos, Array.size_ofFn, hinD', Array.getElem_ofFn, Fin.getElem_fin]]
-    have hDefIn : ∀ (ch : Fin (desc.inputs[inIdx]'hinD').dims.c) (r : Fin (desc.inputs[inIdx]'hinD').dims.h)
-        (col : Fin (desc.inputs[inIdx]'hinD').dims.w), (elem (desc.inputs[inIdx]'hinD').dims yHwx ch r col).isSome = true := by
+    have hSurfIdx : (desc.hwxInputSurfaces xs)[inIdx]! =
+        surfaceOf (desc.runtimeInputs[inIdx]'hinD').dims (xs ⟨inIdx, hinD'⟩) := by
+      unfold MultiDagAneDesc.hwxInputSurfaces
+      rw [packPhysicalInputSurfaces_unpacked_getElem! _ _ _ _ hNotPack
+        (by unfold MultiDagAneDesc.inputSurfaces; rw [Array.size_ofFn]; exact hinD')]
+      unfold MultiDagAneDesc.inputSurfaces
+      rw [Array.getElem_ofFn]; rfl
+    rw [hSurfIdx]
+    have hDefIn : ∀ (ch : Fin (desc.runtimeInputs[inIdx]'hinD').dims.c) (r : Fin (desc.runtimeInputs[inIdx]'hinD').dims.h)
+        (col : Fin (desc.runtimeInputs[inIdx]'hinD').dims.w), (elem (desc.runtimeInputs[inIdx]'hinD').dims yHwx ch r col).isSome = true := by
       rw [hDimsEq]; intro ch r col
       have hE := hElems ⟨0, houtD'⟩ ch r col; rw [packedOutOffset_zero, elemAt_zero_eq_elem] at hE
       exact Option.isSome_iff_exists.mpr ⟨_, hE⟩
@@ -2040,7 +2167,7 @@ private theorem e2e_strict_core_direct_aux
         ((multiCoreDagDesc g hCore).needsInputNeNorm = true → EnvNeNorm env) →
         evalCoreFp16Outputs g env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-          multiCoreInputSurfaces g hCore env = some inSurfs ∧
+          multiCoreHwxInputSurfaces g hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
             ConcTrace fps initConcState tr stEnd →
             allDone fps.size stEnd →
@@ -2065,7 +2192,8 @@ private theorem e2e_strict_core_direct_aux
   obtain ⟨yHwx, hRun, hHwxEq⟩ :=
     e2e_strict_run_dispatch hExtA hBranch (fun h3 => hNonNaNxs (hNonNaN h3))
       (fun hA => hNeNormXs (hNeNorm (hNormImpl hA)))
-  exact ⟨(multiDagAneDesc aneProg hDag).inputSurfaces xs, yHwx, hSurfs,
+  have hHwxSurfs := hwxInputSurfaces_eq_of_runtime_and_static (lowerCoreToAne_validated g opts aneProg hLower) hSurfs
+  exact ⟨(multiDagAneDesc aneProg hDag).hwxInputSurfaces xs, yHwx, hHwxSurfs,
     fun _ _ hTr hDone => runProgramConcurrentDonated_eq_runProgram hDon hFp hRun
       (strict_donated_cellNone hExtA hDon hFp hHwxEq) hTr hDone,
     hLen, e2e_strict_map_outputs hExtA hOutSz hDims hLen hHwxEq hOutAll⟩
@@ -2095,13 +2223,14 @@ private theorem e2e_core_to_hwx_strip_donated_aux
       inputShapes := (coreDagDesc g2 hCore).inputs.map fun i => [1, i.dims.c, i.dims.h, i.dims.w]
       nodes := (coreDagDesc g2 hCore).nodes
       outputs := #[{ id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims }]
+      staticInputs := (coreDagDesc g2 hCore).staticInputs
     } := by unfold multiCoreDagDesc; simp only [hExtMultiCore, Option.get_some]
   obtain ⟨inSurfs, yHwx, hSurfs, hConc, _, hAll⟩ :=
     hRun env [yCore] (fun h3 => by cases hAxis.symm.trans h3)
       (fun hT => absurd ((hMultiCoreDesc ▸ hNoNormCore).symm.trans hT) Bool.false_ne_true) hev2
-  have hMC : multiCoreInputSurfaces g2 hMultiCore env = coreInputSurfaces g2 hCore env := by
-    unfold multiCoreInputSurfaces coreInputSurfaces; rw [hMultiCoreDesc]; dsimp only
-    rw [Array.toList_map, coreInputSurfacesLogicalList_4d _ env (extractCoreDag_inputs_pos hExtCore)]
+  have hMC : multiCoreHwxInputSurfaces g2 hMultiCore env = coreInputSurfaces g2 hCore env := by
+    obtain ⟨hMultiCore', _, _, _, _, hMC'⟩ := coreDag_multi_bridge g2 hCore
+    exact hMC' env
   have h0Lt : 0 < (multiCoreDagOuts g2 hMultiCore).size := by
     simp only [multiCoreDagOuts, hMultiCoreDesc, Array.size_singleton]; exact Nat.zero_lt_one
   have hOutSpec0 : (multiCoreDagOuts g2 hMultiCore)[0]'h0Lt =
@@ -2212,7 +2341,7 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
           ((multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env) →
           evalCoreFp16Outputs g0 env = some ysCore →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-            multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
+            multiCoreHwxInputSurfaces g2 hCore env = some inSurfs ∧
             (∀ (tr : List MicroOp) (stEnd : ConcState),
               ConcTrace fps initConcState tr stEnd →
               allDone fps.size stEnd →
@@ -2266,9 +2395,9 @@ theorem s_e2e_strict_verified_ane_concurrent_unfolded :
             (∀ (tr : List MicroOp) (stEnd : ConcState),
               ConcTrace fps initConcState tr stEnd →
               allDone fps.size stEnd →
-              runProgramConcurrent cm.hwx cm.info (multiDagAneInputSurfaces aneIn hAne xs) tr = .ok #[yHwx] ∧
+              runProgramConcurrent cm.hwx cm.info (multiDagAneHwxInputSurfaces aneIn hAne xs) tr = .ok #[yHwx] ∧
               runProgramConcurrentDonated cm.hwx cm.info aneIn.donations.toList
-                (multiDagAneInputSurfaces aneIn hAne xs) tr = .ok #[yHwx]) ∧
+                (multiDagAneHwxInputSurfaces aneIn hAne xs) tr = .ok #[yHwx]) ∧
             ∀ (oi : Fin (multiDagAneOuts aneIn hAne).size)
               (ch : Fin (multiDagAneOuts aneIn hAne)[oi].dims.c)
               (r : Fin (multiDagAneOuts aneIn hAne)[oi].dims.h)
@@ -2306,7 +2435,7 @@ theorem s_e2e_strict_verified_core_direct_concurrent_unfolded :
           ((multiCoreDagDesc g hCore).needsInputNeNorm = true → EnvNeNorm env) →
           evalCoreFp16Outputs g env = some ysCore →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-            multiCoreInputSurfaces g hCore env = some inSurfs ∧
+            multiCoreHwxInputSurfaces g hCore env = some inSurfs ∧
             (∀ (tr : List MicroOp) (stEnd : ConcState),
               ConcTrace fps initConcState tr stEnd →
               allDone fps.size stEnd →

@@ -1,6 +1,7 @@
 module
 
 public import Vane.Backend.SyncAndEmit
+public import Vane.Spec.DagAneDesc
 
 public section
 
@@ -41,12 +42,33 @@ def parse? (s : String) : Option PartitionMode :=
 
 end PartitionMode
 
-/-- Reference for one runtime input surface of a partitioned stage. -/
-inductive StageInputRef where
-  /-- Whole-graph runtime input at index `index` (`0 .. prog.graph.inputs.size - 1`). -/
+/-- Non-nested leaf source for one logical runtime input inside a packed physical input surface. -/
+inductive StageInputLeafRef where
+  /-- Whole-graph runtime input at index `index` (`0 .. runtimeInputs.size - 1`). -/
   | graphInput (index : Nat)
   /-- Logical output `outputIdx` packed inside earlier stage `stageIdx` (`"stage_{stageIdx}"`). -/
   | stageOutput (stageIdx : Nat) (outputIdx : Nat)
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- One packed logical runtime input slot inside a stage's shared packed physical input surface. -/
+structure StageInputSlot where
+  src : StageInputLeafRef
+  offsetBytes : Nat
+  byteSize : Nat
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Reference for one physical input surface of a partitioned stage. -/
+inductive StageInputRef where
+  /-- Whole-graph runtime input at index `index` (`0 .. runtimeInputs.size - 1`). -/
+  | graphInput (index : Nat)
+  /-- Logical output `outputIdx` packed inside earlier stage `stageIdx` (`"stage_{stageIdx}"`). -/
+  | stageOutput (stageIdx : Nat) (outputIdx : Nat)
+  /-- Bundled static constant surface slice `[constOffsetBytes, constOffsetBytes + byteSize)`
+      inside `constants.bin`, loaded once into the stage's physical constant input surface. -/
+  | staticConst (constOffsetBytes : Nat) (byteSize : Nat)
+  /-- Multiple logical runtime inputs packed into one 64B-aligned physical HWX input surface
+      of total byte span `physBytes`. -/
+  | packed (physBytes : Nat) (slots : Array StageInputSlot)
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Metadata for one logical output tensor produced by a partitioned stage. -/
@@ -100,13 +122,95 @@ structure PartitionedProgram where
   inputs : Array ChainInputInfo
   stages : Array CompiledStage
   outputs : Array ChainOutputRef
+  /-- Concatenated 64B-aligned static constant surfaces (`constants.bin`) across all stages;
+      empty (`ByteArray.empty`) when no stage uses bundled static constants. -/
+  constantsBlob : ByteArray := ByteArray.empty
 
 -- ============================================================================
 -- Surface Byte Helpers & Precomputed DAG Metadata
 -- ============================================================================
 
-/-- Maximum runtime input surfaces per ABI v3 HWX stage (`1..3` inputs + 1 packed output surface). -/
-def maxStageInputs : Nat := 3
+/-- Maximum logical runtime inputs per partitioned HWX stage (`MemoryPlan` packs any `> avail`
+    runtime inputs into 1 shared packed physical input surface so physical inputs stay `<= 3`). -/
+def maxStageInputs : Nat := 16
+
+/-- Convert a non-nested `StageInputLeafRef` to an unpacked `StageInputRef`. -/
+def StageInputLeafRef.toInputRef : StageInputLeafRef → StageInputRef
+  | .graphInput gi => .graphInput gi
+  | .stageOutput st out => .stageOutput st out
+
+/-- Consumer shape-sensitivity tier for runtime input `vid` on a single `AneNode`
+    (mirrors `Vane.Spec.dagNodeInputTier` identically). -/
+private def aneNodeInputTier (vid : ValueId) (nd : IRNode AneOp) : Nat :=
+  match nd.op with
+  | .pe (.pool ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
+  | .pe (.reduce ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
+  | .neConv .. => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neAct (.nePool ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neAct (.channelReduce ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neMatmul .. => if nd.inputs.getD 1 0 == vid then 1 else 0
+  | _ => 0
+
+/-- Build physical runtime `StageInputRef`s for `stageProg` from its ordered logical runtime leaf
+    references `logicalRtRefs`, matching `Vane.Spec.packRuntimeInputPlan` exactly.
+    - When `logicalRtRefs.size <= avail` (`avail = 2` if `stageProg` has static constants, else `3`),
+      emits 1:1 unpacked refs (`StageInputLeafRef.toInputRef`) with zero packing overhead.
+    - When `logicalRtRefs.size > avail`, emits `avail - 1` dedicated refs followed by one
+      `.packed physBytes slots` ref.
+    (Static constant `.staticConst` ref is appended afterwards by `attachStageConstantsBlob`.) -/
+def packStageRuntimeInputRefs (stageProg : AneProgram)
+    (logicalRtRefs : Array StageInputLeafRef) : Except String (Array StageInputRef) := do
+  let hasStatic := !stageProg.staticConsts.isEmpty
+  let avail := if hasStatic then 2 else 3
+  if logicalRtRefs.size <= avail then
+    pure (logicalRtRefs.map StageInputLeafRef.toInputRef)
+  else
+    let plan ←
+      match Vane.Spec.extractMultiDagAne? stageProg with
+      | some desc =>
+        pure (Vane.Spec.packRuntimeInputPlan desc.inputs.toList desc.nodes.toList)
+      | none =>
+        -- Fallback for stages outside `MultiDagAneProgram` using identical tier/span/alignment order
+        let rtInps : Array (ValueId × String × TensorType) :=
+          stageProg.graph.inputs.filter fun e => !stageProg.staticConsts.any fun p => p.1 == e.1
+        let mut dagInps : List Vane.Spec.DagAneInput := []
+        for ii in [:rtInps.size] do
+          let (vid, _, ty) := rtInps[ii]!
+          let sh ← tensorTypeToShape4D ty s!"packStageRuntimeInputRefs: runtime input %{vid}"
+          if sh.n != 1 then
+            throw s!"packStageRuntimeInputRefs: non-N=1 runtime input %{vid}"
+          dagInps := dagInps ++ [{
+            id := vid
+            dims := { c := sh.c, h := sh.h, w := sh.w }
+            staticData? := none
+          }]
+        -- Synthesize tier-matching dummy nodes via `packRuntimeInputPlanList`
+        let dummyNodes : List Vane.Spec.DagAneNode :=
+          dagInps.filterMap fun di =>
+            let tier := stageProg.graph.nodes.foldl (fun acc nd => max acc (aneNodeInputTier di.id nd)) 0
+            if tier == 2 then
+              some (.pePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
+            else if tier == 1 then
+              some (.nePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
+            else none
+        pure (Vane.Spec.packRuntimeInputPlanList dagInps hasStatic dummyNodes)
+    let mut out : Array StageInputRef := Array.mkEmpty (plan.dedicatedRtIdxs.length + 1)
+    for rtIdx in plan.dedicatedRtIdxs do
+      match logicalRtRefs[rtIdx]? with
+      | some leaf => out := out.push leaf.toInputRef
+      | none => throw s!"packStageRuntimeInputRefs: dedicated rtIdx {rtIdx} out of bounds ({logicalRtRefs.size})"
+    let mut slots : Array StageInputSlot := Array.mkEmpty plan.packedSlots.length
+    for sl in plan.packedSlots do
+      match logicalRtRefs[sl.rtIdx]? with
+      | some leaf =>
+        slots := slots.push {
+          src := leaf
+          offsetBytes := sl.byteOff
+          byteSize := Vane.Spec.surfSpan sl.inp.dims
+        }
+      | none => throw s!"packStageRuntimeInputRefs: packed rtIdx {sl.rtIdx} out of bounds ({logicalRtRefs.size})"
+    let physBytes := Vane.Spec.surfSpan plan.packedSurfDims
+    pure (out.push (.packed physBytes slots))
 
 /-- Exact 64B-row-aligned FP16 HWX surface byte span (`N * C * H * alignUp(2*W, 64)`),
     matching `makeFp16Surface.span` and `MemoryPlan.packOutputSlots.byteSize`. -/
@@ -227,11 +331,19 @@ def buildDagMeta (prog : AneProgram) : Except String DagMeta := do
     expireAt := expireAt
   }
 
-/-- Build whole-graph `ChainInputInfo` array from `prog.graph.inputs` with exact 64B-aligned byte spans. -/
+def isStaticInputVid (prog : AneProgram) (v : ValueId) : Bool :=
+  prog.staticConsts.any fun p => p.1 == v
+
+/-- Runtime-only graph inputs of `prog` (excluding bundled static constant inputs). -/
+def runtimeGraphInputs (prog : AneProgram) : Array (ValueId × String × TensorType) :=
+  prog.graph.inputs.filter fun e => !isStaticInputVid prog e.1
+
+/-- Build whole-graph `ChainInputInfo` array from runtime inputs of `prog` with exact 64B-aligned byte spans. -/
 def buildChainInputs (prog : AneProgram) : Except String (Array ChainInputInfo) := do
-  let mut out : Array ChainInputInfo := Array.mkEmpty prog.graph.inputs.size
-  for ii in [:prog.graph.inputs.size] do
-    let (_, nm, ty) := prog.graph.inputs[ii]!
+  let rtInps := runtimeGraphInputs prog
+  let mut out : Array ChainInputInfo := Array.mkEmpty rtInps.size
+  for ii in [:rtInps.size] do
+    let (_, nm, ty) := rtInps[ii]!
     let sh ← tensorTypeToShape4D ty s!"partition: input[{ii}] '{nm}'"
     let name := if nm.isEmpty then s!"in{ii}" else nm
     out := out.push { name := name, bytes := alignedSurfaceBytes4D sh, shape := sh }
@@ -291,25 +403,39 @@ def sliceAneStageProgram
     for (ov, _) in g.nodes[ni]!.outputs do
       producedInStage := producedInStage.push ov
 
-  let mut stageInVids : Array ValueId := #[]
+  let mut stageRtInVids : Array ValueId := #[]
+  let mut stageStInVids : Array ValueId := #[]
   for ni in [startIdx : endIdx] do
     for iv in g.nodes[ni]!.inputs do
-      if !producedInStage.contains iv && !stageInVids.contains iv then
-        stageInVids := stageInVids.push iv
+      if !producedInStage.contains iv then
+        if isStaticInputVid prog iv then
+          if !stageStInVids.contains iv then
+            stageStInVids := stageStInVids.push iv
+        else
+          if !stageRtInVids.contains iv then
+            stageRtInVids := stageRtInVids.push iv
 
-  if stageInVids.isEmpty || stageInVids.size > maxStageInputs then
-    throw s!"sliceAneStage [{startIdx}, {endIdx}): stage requires {stageInVids.size} inputs (hardware limit: 1..{maxStageInputs})"
+  let hasStatic := !stageStInVids.isEmpty
+  if stageRtInVids.size > maxStageInputs || (stageRtInVids.isEmpty && !hasStatic) then
+    throw s!"sliceAneStage [{startIdx}, {endIdx}): stage has {stageRtInVids.size} runtime inputs (hasStatic={hasStatic}; limit: <= {maxStageInputs} runtime inputs and >= 1 physical input)"
 
-  let mut stageSsaInputs : Array (ValueId × String × TensorType) := Array.mkEmpty stageInVids.size
-  let mut usedInNames : Array String := Array.mkEmpty stageInVids.size
-  for ii in [:stageInVids.size] do
-    let iv := stageInVids[ii]!
+  let allStageInVids := stageRtInVids ++ stageStInVids
+  let mut stageSsaInputs : Array (ValueId × String × TensorType) := Array.mkEmpty allStageInVids.size
+  let mut usedInNames : Array String := Array.mkEmpty allStageInVids.size
+  for ii in [:allStageInVids.size] do
+    let iv := allStageInVids[ii]!
     let some ty := lookupAssoc dm.vidType iv
       | throw s!"sliceAneStage [{startIdx}, {endIdx}): missing type for external value %{iv}"
     let rawNm := (lookupAssoc dm.vidName iv).getD s!"v{iv}"
     let nm := ensureUniqueName usedInNames rawNm ii
     usedInNames := usedInNames.push nm
     stageSsaInputs := stageSsaInputs.push (iv, nm, ty)
+
+  let mut stageStaticConsts : Array (ValueId × Array UInt16) := Array.mkEmpty stageStInVids.size
+  for sv in stageStInVids do
+    let some entry := prog.staticConsts.find? fun p => p.1 == sv
+      | throw s!"sliceAneStage [{startIdx}, {endIdx}): missing static constant payload for %{sv}"
+    stageStaticConsts := stageStaticConsts.push entry
 
   let mut dedupOuts : Array ValueId := Array.mkEmpty stageOuts.size
   for ov in stageOuts do
@@ -363,30 +489,34 @@ def sliceAneStageProgram
     stripHeight := 0
     stripAxis := 2
     outputLogicalShapes := outInfos.map fun o => o.shape.toArray
+    staticConsts := stageStaticConsts
   }
-  pure (stageProg, stageInVids, outInfos)
+  pure (stageProg, stageRtInVids, outInfos)
 
-/-- Slice a single stage and resolve each external input to either a whole-graph input index
-    or a prior stage's `(stageIdx, outputIdx)` using `priorStageOutputs`. -/
+/-- Slice a single stage and resolve each external runtime input to either a whole-graph runtime
+    input index or a prior stage's `(stageIdx, outputIdx)` using `priorStageOutputs`.
+    Static constant surface references (`.staticConst`) are appended once `constantsBlob` offsets
+    are assigned after stage compilation. -/
 def sliceAneStage
     (prog : AneProgram) (stageIdx startIdx endIdx : Nat)
     (priorStageOutputs : Array (ValueId × Nat × Nat))
     (stageOuts : Array ValueId := computeStageOutputIds prog startIdx endIdx)
     (dm? : Option DagMeta := none) :
     Except String SlicedStage := do
-  let (stageProg, stageInVids, outInfos) ← sliceAneStageProgram prog startIdx endIdx stageOuts dm?
-  let g := prog.graph
-  let mut inputRefs : Array StageInputRef := Array.mkEmpty stageInVids.size
-  for iv in stageInVids do
-    match g.inputs.findIdx? (fun e => e.1 == iv) with
+  let (stageProg, stageRtInVids, outInfos) ← sliceAneStageProgram prog startIdx endIdx stageOuts dm?
+  let rtGraphInps := runtimeGraphInputs prog
+  let mut logicalRtRefs : Array StageInputLeafRef := Array.mkEmpty stageRtInVids.size
+  for iv in stageRtInVids do
+    match rtGraphInps.findIdx? (fun e => e.1 == iv) with
     | some gIdx =>
-      inputRefs := inputRefs.push (.graphInput gIdx)
+      logicalRtRefs := logicalRtRefs.push (.graphInput gIdx)
     | none =>
       match priorStageOutputs.find? (fun e => e.1 == iv) with
       | some (_, srcStage, srcOut) =>
-        inputRefs := inputRefs.push (.stageOutput srcStage srcOut)
+        logicalRtRefs := logicalRtRefs.push (.stageOutput srcStage srcOut)
       | none =>
         throw s!"stage_{stageIdx}: external value %{iv} not found in graph inputs or prior stage outputs"
+  let inputRefs ← packStageRuntimeInputRefs stageProg logicalRtRefs
   pure {
     stageIdx := stageIdx
     name := s!"stage_{stageIdx}"
@@ -460,16 +590,24 @@ private def evalInterval (prog : AneProgram) (dm : DagMeta) (lo hi : Nat) :
   -- Final node must be a live output of `[lo, hi)` (otherwise MemoryPlan rejects dead tail)
   if dm.maxCons[hi - 1]! < hi then return none
 
-  let mut inVids : Array ValueId := #[]
+  let mut rtInVids : Array ValueId := #[]
+  let mut hasStaticIn : Bool := false
   for ni in [lo : hi] do
     for iv in prog.graph.nodes[ni]!.inputs do
       let inSlice := match lookupAssoc dm.vidProdNode iv with
         | some pIdx => lo <= pIdx && pIdx < hi
         | none => false
-      if !inSlice && !inVids.contains iv then
-        inVids := inVids.push iv
-        if inVids.size > maxStageInputs then return none
-  if inVids.isEmpty then return none
+      if !inSlice then
+        if isStaticInputVid prog iv then
+          hasStaticIn := true
+        else if !rtInVids.contains iv then
+          rtInVids := rtInVids.push iv
+        if rtInVids.size > maxStageInputs then return none
+  let avail := if hasStaticIn then 2 else 3
+  let physIn :=
+    if rtInVids.isEmpty then (if hasStaticIn then 1 else 0)
+    else min rtInVids.size avail + (if hasStaticIn then 1 else 0)
+  if physIn == 0 then return none
 
   let mut outCount : Nat := 0
   let mut outBytes : Nat := 0
@@ -479,7 +617,7 @@ private def evalInterval (prog : AneProgram) (dm : DagMeta) (lo hi : Nat) :
       outCount := outCount + 1
       outBytes := outBytes + dm.nodeOutBytes[ni]!
   if outCount == 0 || !packedOutBytesFitSurface outBytes then return none
-  return some (inVids.size, outCount, outBytes)
+  return some (physIn, outCount, outBytes)
 
 /-- Compute total aligned FP16 tensor bytes crossing `cut` from `[lo, cut)` into `[cut, hi)`. -/
 private def crossCutBytes (prog : AneProgram) (dm : DagMeta) (lo cut hi : Nat) : Nat := Id.run do
@@ -541,7 +679,8 @@ private def findBestKWayPartitionDP (prog : AneProgram) (dm : DagMeta) (k : Nat)
   for lo in [:n] do
     if lo > 0 && !isCutAllowedByAtomicOps prog lo then
       continue
-    let mut inVids : Array ValueId := #[]
+    let mut rtInVids : Array ValueId := #[]
+    let mut hasStaticIn : Bool := false
     let mut outCount : Nat := 0
     let mut outBytes : Nat := 0
     let mut liveScratchPadCount : Nat := 0
@@ -554,9 +693,12 @@ private def findBestKWayPartitionDP (prog : AneProgram) (dm : DagMeta) (k : Nat)
         let inSlice := match lookupAssoc dm.vidProdNode iv with
           | some pIdx => lo <= pIdx && pIdx < cur
           | none => false
-        if !inSlice && !inVids.contains iv then
-          inVids := inVids.push iv
-          if inVids.size > maxStageInputs then
+        if !inSlice then
+          if isStaticInputVid prog iv then
+            hasStaticIn := true
+          else if !rtInVids.contains iv then
+            rtInVids := rtInVids.push iv
+          if rtInVids.size > maxStageInputs then
             tooManyInputs := true
       if tooManyInputs then
         break
@@ -573,7 +715,11 @@ private def findBestKWayPartitionDP (prog : AneProgram) (dm : DagMeta) (k : Nat)
           liveScratchPadCount := liveScratchPadCount + 1
       let hiCutOk := hi == n || isCutAllowedByAtomicOps prog hi
       let tailLive := dm.maxCons[cur]! >= hi
-      if hiCutOk && tailLive && liveScratchPadCount == 0 && !inVids.isEmpty && outCount >= 1 && packedOutBytesFitSurface outBytes then
+      let avail := if hasStaticIn then 2 else 3
+      let physIn :=
+        if rtInVids.isEmpty then (if hasStaticIn then 1 else 0)
+        else min rtInVids.size avail + (if hasStaticIn then 1 else 0)
+      if hiCutOk && tailLive && liveScratchPadCount == 0 && physIn > 0 && outCount >= 1 && packedOutBytesFitSurface outBytes then
         let len := hi - lo
         let diff := if k * len >= n then k * len - n else n - k * len
         let sqDev := diff * diff
@@ -677,6 +823,25 @@ def findKWayPartitionBounds (prog : AneProgram) (k : Nat) (dm? : Option DagMeta 
 -- Compilation Drivers (`compilePartitionedAneProgramWithMaxTasks` / `compilePartitionedAneProgram`)
 -- ============================================================================
 
+/-- Concatenate per-stage `staticConstBytes` into a single 64B-aligned `constantsBlob` and
+    append `.staticConst off bytes` to `st.inputRefs` for every stage that has static constants. -/
+private def attachStageConstantsBlob (stages : Array CompiledStage) :
+    Array CompiledStage × ByteArray := Id.run do
+  let mut blob := ByteArray.empty
+  let mut out : Array CompiledStage := Array.mkEmpty stages.size
+  for st in stages do
+    let cb := st.compiled.machine.staticConstBytes
+    if cb.isEmpty then
+      out := out.push st
+    else
+      let padLen := (dmaLineBytes - (blob.size % dmaLineBytes)) % dmaLineBytes
+      if padLen > 0 then
+        blob := blob ++ ByteArray.mk (Array.replicate padLen 0)
+      let off := blob.size
+      blob := blob ++ cb
+      out := out.push { st with inputRefs := st.inputRefs.push (.staticConst off cb.size) }
+  (out, blob)
+
 private def buildMonolithicPartitioned
     (prog : AneProgram) (finalAne : AneProgram) (cm : CompiledMachineProgram) :
     Except String PartitionedProgram := do
@@ -703,7 +868,8 @@ private def buildMonolithicPartitioned
     outInfos := outInfos.push { vid := ov, name := nm, shape := sh }
     chainOuts := chainOuts.push { name := nm, stageIdx := 0, stageName := "stage_0", outputIdx := oi }
 
-  let inRefs := (Array.range g.inputs.size).map StageInputRef.graphInput
+  let rtCount := (runtimeGraphInputs prog).size
+  let baseRefs ← packStageRuntimeInputRefs prog ((Array.range rtCount).map StageInputLeafRef.graphInput)
   let st : CompiledStage := {
     stageIdx := 0
     name := "stage_0"
@@ -712,14 +878,16 @@ private def buildMonolithicPartitioned
     slicedProgram := prog
     aneProgram := finalAne
     compiled := cm
-    inputRefs := inRefs
+    inputRefs := baseRefs
     outputs := outInfos
   }
+  let (finalStages, blob) := attachStageConstantsBlob #[st]
   pure {
     target := g.target
     inputs := chainInputs
-    stages := #[st]
+    stages := finalStages
     outputs := chainOuts
+    constantsBlob := blob
   }
 
 private def checkStageTaskCap (cm : CompiledMachineProgram) (maxTasks? : Option Nat) :
@@ -767,11 +935,13 @@ private def compileStageList
       inputRefs := st.inputRefs
       outputs := st.outputs
     }
+  let (finalStages, blob) := attachStageConstantsBlob compiledStages
   pure {
     target := prog.graph.target
     inputs := chainInputs
-    stages := compiledStages
+    stages := finalStages
     outputs := chainOuts
+    constantsBlob := blob
   }
 
 /-- Partition and compile an `AneProgram` with an optional per-stage task cap (`maxTasks?`).
@@ -895,11 +1065,13 @@ def compilePartitionedAneProgramWithMaxTasks
           inputRefs := st.inputRefs
           outputs := st.outputs
         }
+      let (finalStages, blob) := attachStageConstantsBlob compiledStages
       pure {
         target := prog.graph.target
         inputs := chainInputs
-        stages := compiledStages
+        stages := finalStages
         outputs := chainOuts
+        constantsBlob := blob
       }
 
 /-- Partition and compile an `AneProgram` under `mode` (`.off`, `.auto`, or `.stages k`). -/
@@ -940,6 +1112,18 @@ private def escapeJsonStr (s : String) : String :=
 def renderChainManifestJson (part : PartitionedProgram) : String :=
   let inputItems := part.inputs.toList.map fun inp =>
     "    {\"name\": \"" ++ escapeJsonStr inp.name ++ "\", \"bytes\": " ++ toString inp.bytes ++ "}"
+  let renderPackedSlot (sl : StageInputSlot) : String :=
+    match sl.src with
+    | .graphInput gi =>
+      "{\"from\": \"input\", \"index\": " ++ toString gi ++
+      ", \"dst_offset\": " ++ toString sl.offsetBytes ++
+      ", \"bytes\": " ++ toString sl.byteSize ++ "}"
+    | .stageOutput srcStage srcOut =>
+      let outField := if srcOut == 0 then "" else ", \"output\": " ++ toString srcOut
+      "{\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++ "\"" ++
+      outField ++
+      ", \"dst_offset\": " ++ toString sl.offsetBytes ++
+      ", \"bytes\": " ++ toString sl.byteSize ++ "}"
   let stageItems := part.stages.toList.map fun st =>
     let refItems := st.inputRefs.toList.map fun
       | .graphInput idx =>
@@ -947,6 +1131,12 @@ def renderChainManifestJson (part : PartitionedProgram) : String :=
       | .stageOutput srcStage srcOut =>
         "        {\"from\": \"stage\", \"stage\": \"stage_" ++ toString srcStage ++
         "\", \"output\": " ++ toString srcOut ++ "}"
+      | .staticConst off sz =>
+        "        {\"from\": \"const\", \"offset\": " ++ toString off ++
+        ", \"bytes\": " ++ toString sz ++ "}"
+      | .packed _ slots =>
+        "        {\"from\": \"packed\", \"slots\": [" ++
+        String.intercalate ", " (slots.toList.map renderPackedSlot) ++ "]}"
     let stNm := escapeJsonStr st.name
     "    {\n" ++
     "      \"name\": \"" ++ stNm ++ "\",\n" ++
@@ -960,8 +1150,14 @@ def renderChainManifestJson (part : PartitionedProgram) : String :=
     "    {\"name\": \"" ++ escapeJsonStr o.name ++
     "\", \"stage\": \"" ++ escapeJsonStr o.stageName ++
     "\", \"output\": " ++ toString o.outputIdx ++ "}"
+  let constLines :=
+    if part.constantsBlob.isEmpty then ""
+    else
+      "  \"constants\": \"constants.bin\",\n" ++
+      "  \"constants_bytes\": " ++ toString part.constantsBlob.size ++ ",\n"
   "{\n" ++
   "  \"version\": 1,\n" ++
+  constLines ++
   "  \"inputs\": [\n" ++
   String.intercalate ",\n" inputItems ++ "\n" ++
   "  ],\n" ++

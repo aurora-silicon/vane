@@ -157,6 +157,8 @@ private def writeDagChainBundle
     writeBundleFiles stDir vh.hwx manifestJson
     totalHwx := totalHwx + vh.hwx.size
     taskCounts := taskCounts.push vh.info.taskStream.taskCount
+  if !part.constantsBlob.isEmpty then
+    IO.FS.writeBinFile (dir / "constants.bin") part.constantsBlob
   let chainJson := renderUnifiedChainJson chain verLabel
   IO.FS.writeFile (dir / "chain.json") chainJson
   let tasksStr := "[" ++ String.intercalate ", " (taskCounts.toList.map toString) ++ "]"

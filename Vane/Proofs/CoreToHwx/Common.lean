@@ -1050,6 +1050,42 @@ theorem concatValsMatch_3d_w :
       obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ := ih hMatchRest hO mO kO ch r col (coord - k0) (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hcoord'
       exact ⟨srcT, localAx, hlt, hCL, by rw [hEq]; dsimp only [evalHwConcatPixel]; simp only [three_ne_two, hd0Eq, hlt0, false_and, ↓reduceIte, ↓reduceDIte]⟩
 
+theorem concatValsMatch_3d_h1_m :
+    ∀ {vals : List (TensorVal UInt16)} {entries : List (List Nat × TensorDims)}
+      {ts : List ((d : TensorDims) × Tensor UInt16 d)},
+      ConcatValsMatch vals entries ts →
+      ∀ (kO ch : Nat) (r : Fin 1) (col : Fin kO),
+        (∀ p ∈ entries, ∃ mI, p.1 = [1, mI, kO] ∧ p.2 = { c := mI, h := 1, w := kO }) →
+        ch < cConcatSumC (entries.map Prod.snd) →
+        ∃ (srcT : TensorVal UInt16) (localAx : Nat)
+          (hlt : flatIndex srcT.shape [0, localAx, col.val] < shapeProd srcT.shape),
+          concatLookup 1 vals ch = some (srcT, localAx) ∧
+          srcT.data ⟨flatIndex srcT.shape [0, localAx, col.val], hlt⟩ =
+            evalConcatPixel 1 kO ts ch r col := by
+  intro vals; induction vals with
+  | nil => intro entries ts hm _ _ _ _ _ hch; cases entries with | cons _ _ => exact False.elim hm | nil => cases ts with | cons _ _ => exact False.elim hm | nil => exact absurd hch (Nat.not_lt_zero _)
+  | cons tVal0 _ ih =>
+    intro entries ts hm kO ch r col hAll hch
+    cases entries with | nil => exact False.elim hm | cons entry0 entriesRest =>
+    rcases entry0 with ⟨logSh0, d0⟩
+    cases ts with | nil => exact False.elim hm | cons elem0 tsRest =>
+    rcases elem0 with ⟨d0', t0⟩
+    rcases hm with ⟨rfl, htSh0, ⟨htLog0, htEq0⟩, hMatchRest⟩
+    obtain ⟨m0, hLog0, hd0Eq⟩ := hAll (logSh0, d0') (List.mem_cons_self ..); dsimp only at hLog0 hd0Eq
+    have htSh3D : tVal0.shape = [1, m0, kO] := htSh0.trans hLog0
+    dsimp only [concatLookup]; rw [htSh3D]; dsimp only [List.getD, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.getD_some]
+    by_cases hlt0 : ch < m0
+    · simp only [hlt0, ↓reduceIte]
+      obtain ⟨hFlt, hData⟩ := concat_hit htEq0 (ch := ⟨ch, hd0Eq ▸ hlt0⟩) (r := ⟨r.val, hd0Eq ▸ r.isLt⟩) (col := ⟨col.val, hd0Eq ▸ col.isLt⟩)
+        (by dsimp only; rw [htSh3D, flatIndex_3d, Nat.zero_mul, Nat.zero_add, Nat.one_mul, Nat.lt_one_iff.mp r.isLt, hd0Eq])
+      exact ⟨tVal0, ch, hFlt, rfl, by dsimp only [evalConcatPixel]; simp only [hd0Eq, hlt0, and_self, ↓reduceDIte]; exact hData⟩
+    · simp only [hlt0, ↓reduceIte]
+      have hch' : ch - m0 < cConcatSumC (entriesRest.map Prod.snd) := by
+        simp only [List.map_cons, cConcatSumC, hd0Eq] at hch; exact Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt0) hch
+      obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ := ih hMatchRest kO (ch - m0) r col
+        (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) hch'
+      exact ⟨srcT, localAx, hlt, hCL, by rw [hEq]; dsimp only [evalConcatPixel]; simp only [hd0Eq, hlt0, false_and, ↓reduceDIte]⟩
+
 theorem coreConcatInputs_of_agree {cEnv1 cEnv2 : Env UInt16} :
     ∀ {vs : List ValueId} {ds : List TensorDims} {ts : List ((d : TensorDims) × Tensor UInt16 d)},
       CoreConcatInputs cEnv1 vs ds ts →

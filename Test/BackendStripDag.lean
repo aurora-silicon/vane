@@ -51,7 +51,7 @@ private def mkU16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
 
 private def mkDagInputs (aneIn : AneProgram) (h : DagAneProgram aneIn) (seed : Nat) :
     DagAneInputs aneIn h :=
-  fun i => mkU16Tensor (dagAneDesc aneIn h).inputs[i].dims (seed + i.val * 11)
+  fun i => mkU16Tensor (dagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 11)
 
 private def mkTy (d : TensorDims) : TensorType :=
   { shape := #[1, d.c, d.h, d.w], dtype := .fp16 }

@@ -169,12 +169,13 @@ def findNodeOutputShape (nodes : Array (IRNode AneOp)) (lo hi : Nat) (vid : Valu
   termination_by hi - ni
   go lo
 
-/-- Validate whole-graph inputs `ii .. prog.graph.inputs.size - 1` match `part.inputs` in shape
+/-- Validate whole-graph runtime inputs `ii .. rtInps.size - 1` match `part.inputs` in shape
     and 64B-aligned FP16 surface byte span. -/
-def validateChainInputsAux (prog : AneProgram) (part : PartitionedProgram) (ii : Nat) :
+def validateChainInputsAux (rtInps : Array (ValueId × String × TensorType))
+    (part : PartitionedProgram) (ii : Nat) :
     Except String Unit :=
-  if h : ii < prog.graph.inputs.size then do
-    let (_, nm, ty) := prog.graph.inputs[ii]
+  if h : ii < rtInps.size then do
+    let (_, nm, ty) := rtInps[ii]
     let sh ← tensorTypeToShape4D ty s!"verifyChain: input[{ii}] '{nm}'"
     guardChain (sh.n == 1)
       s!"verifyChain: input[{ii}] '{nm}' requires batch N=1 (got N={sh.n})"
@@ -184,30 +185,62 @@ def validateChainInputsAux (prog : AneProgram) (part : PartitionedProgram) (ii :
         s!"verifyChain: input[{ii}] shape mismatch ({repr ci.shape} != {repr sh})"
       guardChain (ci.bytes == alignedSurfaceBytes4D sh)
         s!"verifyChain: input[{ii}] byte span {ci.bytes} != alignedSurfaceBytes4D {alignedSurfaceBytes4D sh}"
-      validateChainInputsAux prog part (ii + 1)
+      validateChainInputsAux rtInps part (ii + 1)
     else
       .error s!"verifyChain: missing part.inputs[{ii}]"
   else .ok ()
-termination_by prog.graph.inputs.size - ii
+termination_by rtInps.size - ii
 
-/-- Validate every input reference `j .. st.inputRefs.size - 1` of stage `i`, enforcing strict
-    DAG acyclicity (`srcStage < i`), bounds, `ValueId` identity, and shape/type fidelity. -/
-def validateStageInputRefsAux (prog : AneProgram) (part : PartitionedProgram)
-    (i : Nat) (st : CompiledStage) (j : Nat) : Except String Unit :=
-  if hj : j < st.inputRefs.size then do
-    if hIn : j < st.slicedProgram.graph.inputs.size then
-      let sIn := st.slicedProgram.graph.inputs[j]
+/-- Validate one non-nested runtime leaf input reference against logical stage input `sIn`,
+    enforcing strict DAG acyclicity (`srcStage < i`), bounds, `ValueId` identity, and shape fidelity. -/
+def validateStageInputLeaf (rtGraphInps : Array (ValueId × String × TensorType))
+    (part : PartitionedProgram) (i : Nat) (st : CompiledStage)
+    (sIn : ValueId × String × TensorType) (leaf : StageInputLeafRef) (ctx : String) :
+    Except String Unit :=
+  match leaf with
+  | .graphInput gi =>
+    if hgi : gi < rtGraphInps.size then do
+      let gIn := rtGraphInps[gi]
+      guardChain (sIn.1 == gIn.1)
+        s!"verifyChain: {st.name} {ctx} ValueId %{sIn.1} != graphInput[{gi}] %{gIn.1}"
+      guardChain (decide (sIn.2.2 = gIn.2.2))
+        s!"verifyChain: {st.name} {ctx} type mismatch vs graphInput[{gi}]"
+    else
+      .error s!"verifyChain: {st.name} {ctx} graphInput index {gi} out of bounds ({rtGraphInps.size})"
+  | .stageOutput srcStage srcOut =>
+    if hsrc : srcStage < i ∧ srcStage < part.stages.size then
+      let prodSt := part.stages[srcStage]
+      if hso : srcOut < prodSt.outputs.size then do
+        let prodOut := prodSt.outputs[srcOut]
+        guardChain (sIn.1 == prodOut.vid)
+          s!"verifyChain: {st.name} {ctx} ValueId %{sIn.1} != stage_{srcStage}.outputs[{srcOut}] %{prodOut.vid}"
+        let sInSh ← tensorTypeToShape4D sIn.2.2 s!"verifyChain: {st.name} {ctx}"
+        guardChain (decide (sInSh = prodOut.shape))
+          s!"verifyChain: {st.name} {ctx} shape {repr sInSh} != stage_{srcStage}.outputs[{srcOut}] {repr prodOut.shape}"
+      else
+        .error s!"verifyChain: {st.name} {ctx} stage_{srcStage} output index {srcOut} out of bounds ({prodSt.outputs.size})"
+    else
+      .error s!"verifyChain: {st.name} {ctx} non-acyclic or out-of-bounds stage ref {srcStage} (stage {i})"
+
+/-- Validate every unpacked runtime input reference `j .. stRtInps.size - 1` of stage `i`, enforcing
+    strict DAG acyclicity (`srcStage < i`), bounds, `ValueId` identity, and shape/type fidelity. -/
+def validateStageInputRefsAux (rtGraphInps : Array (ValueId × String × TensorType))
+    (part : PartitionedProgram) (i : Nat) (st : CompiledStage)
+    (stRtInps : Array (ValueId × String × TensorType)) (j : Nat) : Except String Unit :=
+  if hj : j < stRtInps.size then do
+    if hRef : j < st.inputRefs.size then
+      let sIn := stRtInps[j]
       match st.inputRefs[j] with
       | .graphInput gi =>
-        if hgi : gi < prog.graph.inputs.size then
-          let gIn := prog.graph.inputs[gi]
+        if hgi : gi < rtGraphInps.size then
+          let gIn := rtGraphInps[gi]
           guardChain (sIn.1 == gIn.1)
             s!"verifyChain: {st.name}.inputRefs[{j}] ValueId %{sIn.1} != graphInput[{gi}] %{gIn.1}"
           guardChain (decide (sIn.2.2 = gIn.2.2))
             s!"verifyChain: {st.name}.inputRefs[{j}] type mismatch vs graphInput[{gi}]"
-          validateStageInputRefsAux prog part i st (j + 1)
+          validateStageInputRefsAux rtGraphInps part i st stRtInps (j + 1)
         else
-          .error s!"verifyChain: {st.name}.inputRefs[{j}] graphInput index {gi} out of bounds ({prog.graph.inputs.size})"
+          .error s!"verifyChain: {st.name}.inputRefs[{j}] graphInput index {gi} out of bounds ({rtGraphInps.size})"
       | .stageOutput srcStage srcOut =>
         if hsrc : srcStage < i ∧ srcStage < part.stages.size then
           let prodSt := part.stages[srcStage]
@@ -219,15 +252,84 @@ def validateStageInputRefsAux (prog : AneProgram) (part : PartitionedProgram)
               s!"verifyChain: {st.name}.inputRefs[{j}]"
             guardChain (decide (sInSh = prodOut.shape))
               s!"verifyChain: {st.name}.inputRefs[{j}] shape {repr sInSh} != stage_{srcStage}.outputs[{srcOut}] {repr prodOut.shape}"
-            validateStageInputRefsAux prog part i st (j + 1)
+            validateStageInputRefsAux rtGraphInps part i st stRtInps (j + 1)
           else
             .error s!"verifyChain: {st.name}.inputRefs[{j}] stage_{srcStage} output index {srcOut} out of bounds ({prodSt.outputs.size})"
         else
           .error s!"verifyChain: {st.name}.inputRefs[{j}] non-acyclic or out-of-bounds stage ref {srcStage} (stage {i})"
+      | .staticConst _ _ =>
+        .error s!"verifyChain: {st.name}.inputRefs[{j}] unexpected staticConst ref in runtime input prefix"
+      | .packed _ _ =>
+        .error s!"verifyChain: {st.name}.inputRefs[{j}] unexpected packed ref in unpacked runtime input prefix"
     else
-      .error s!"verifyChain: {st.name} slicedProgram.graph.inputs shorter than inputRefs at {j}"
+      .error s!"verifyChain: {st.name} inputRefs shorter than runtime inputs at {j}"
   else .ok ()
-termination_by st.inputRefs.size - j
+termination_by stRtInps.size - j
+
+/-- Validate dedicated physical runtime input references `dedIdxs` at positions `k ..` of `st.inputRefs`. -/
+def validateDedicatedInputRefsAux (rtGraphInps : Array (ValueId × String × TensorType))
+    (part : PartitionedProgram) (i : Nat) (st : CompiledStage)
+    (stRtInps : Array (ValueId × String × TensorType)) :
+    List Nat → Nat → Except String Unit
+  | [], _ => .ok ()
+  | rtIdx :: rest, k => do
+    if hRt : rtIdx < stRtInps.size then
+      if hRef : k < st.inputRefs.size then
+        match st.inputRefs[k] with
+        | .graphInput gi =>
+          validateStageInputLeaf rtGraphInps part i st stRtInps[rtIdx] (.graphInput gi) s!"inputRefs[{k}]"
+          validateDedicatedInputRefsAux rtGraphInps part i st stRtInps rest (k + 1)
+        | .stageOutput srcStage srcOut =>
+          validateStageInputLeaf rtGraphInps part i st stRtInps[rtIdx] (.stageOutput srcStage srcOut) s!"inputRefs[{k}]"
+          validateDedicatedInputRefsAux rtGraphInps part i st stRtInps rest (k + 1)
+        | _ =>
+          .error s!"verifyChain: {st.name}.inputRefs[{k}] expected dedicated graphInput/stageOutput ref"
+      else
+        .error s!"verifyChain: {st.name} missing dedicated inputRef[{k}]"
+    else
+      .error s!"verifyChain: {st.name} dedicated runtime input index {rtIdx} out of bounds ({stRtInps.size})"
+
+/-- Validate packed runtime input slots `slots` against canonical `plan.packedSlots`, enforcing
+    exact byte offsets, 64B alignment, monotonic non-overlap, bounds within `physBytes`, exact
+    slot byte sizes, and valid acyclic leaf sources matching `stRtInps[psl.rtIdx]`. -/
+def validatePackedInputSlotsAux (rtGraphInps : Array (ValueId × String × TensorType))
+    (part : PartitionedProgram) (i : Nat) (st : CompiledStage)
+    (stRtInps : Array (ValueId × String × TensorType))
+    (physBytes : Nat) (slots : Array StageInputSlot) :
+    List PackedRuntimeSlot → Nat → Nat → Except String Unit
+  | [], k, _ =>
+    guardChain (k == slots.size)
+      s!"verifyChain: {st.name} packed input slot count mismatch ({slots.size} != {k})"
+  | psl :: rest, k, prevEnd => do
+    if hSlot : k < slots.size then
+      if hRt : psl.rtIdx < stRtInps.size then
+        let sl := slots[k]
+        let expBytes := surfSpan psl.inp.dims
+        guardChain (sl.offsetBytes == psl.byteOff)
+          s!"verifyChain: {st.name} packed slot[{k}] offsetBytes {sl.offsetBytes} != plan {psl.byteOff}"
+        guardChain (sl.byteSize == expBytes)
+          s!"verifyChain: {st.name} packed slot[{k}] byteSize {sl.byteSize} != expected {expBytes}"
+        guardChain (sl.offsetBytes % 64 == 0 && prevEnd <= sl.offsetBytes &&
+                    sl.offsetBytes + sl.byteSize <= physBytes)
+          s!"verifyChain: {st.name} packed slot[{k}] [{sl.offsetBytes}, {sl.offsetBytes + sl.byteSize}) invalid for physBytes={physBytes} (prevEnd={prevEnd})"
+        validateStageInputLeaf rtGraphInps part i st stRtInps[psl.rtIdx] sl.src s!"packed.slots[{k}]"
+        validatePackedInputSlotsAux rtGraphInps part i st stRtInps physBytes slots rest (k + 1)
+          (sl.offsetBytes + sl.byteSize)
+      else
+        .error s!"verifyChain: {st.name} packed slot[{k}] rtIdx {psl.rtIdx} out of bounds ({stRtInps.size})"
+    else
+      .error s!"verifyChain: {st.name} packed input slots shorter than plan at index {k}"
+
+/-- Validate that every static constant input of a stage matches an entry in the full program's
+    static constant inputs with identical `(id, dims, staticData?)`. -/
+def validateStageStaticInputsAux (fullStaticInps : List DagAneInput) (stName : String) :
+    List DagAneInput → Except String Unit
+  | [] => .ok ()
+  | stInp :: rest => do
+    guardChain (fullStaticInps.any fun f =>
+        f.id == stInp.id && f.dims == stInp.dims && f.staticData? == stInp.staticData?)
+      s!"verifyChain: {stName} static constant %{stInp.id} does not match full program static constants"
+    validateStageStaticInputsAux fullStaticInps stName rest
 
 /-- Validate every output `oi .. st.outputs.size - 1` of stage `st` is produced by some node
     inside `[st.startIdx, st.endIdx)` with matching 4D shape. -/
@@ -293,11 +395,46 @@ def validateStageHwx (st : CompiledStage) : Except String Unit := do
   else
     .error s!"verifyChain: {st.name}: unsupported strip/task configuration (stripAxis={st.aneProgram.stripAxis}, stripCount={st.aneProgram.stripCount}, total={summary.total}, nodes={st.slicedProgram.graph.nodes.size})"
 
+/-- `true` iff every view/slice/concat/matmulJoin node in `nodes` consumes only values already
+    known `neNorm`-normalized in `normed`, AND every output in `outIds` is guaranteed
+    `neNorm`-normalized unconditionally (for arbitrary raw inputs). -/
+def dagOutputsUncondNorm (normed : List ValueId) (outIds : List ValueId) :
+    List DagAneNode → Bool
+  | [] => outIds.all (normed.contains ·)
+  | nd :: rest =>
+    match nd with
+    | .reshape inId outId inD outD false =>
+      if inD == outD then
+        let normed' := if normed.contains inId then outId :: normed else normed
+        dagOutputsUncondNorm normed' outIds rest
+      else
+        normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | .transpose inId outId _ _ perm =>
+      if perm == #[0, 1, 2, 3] then
+        let normed' := if normed.contains inId then outId :: normed else normed
+        dagOutputsUncondNorm normed' outIds rest
+      else
+        normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | .cSlice inId outId _ _ _ =>
+      normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | .cConcat inIds outId _ _ =>
+      inIds.all (normed.contains ·) && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | .slice4D inId outId _ _ _ _ _ _ _ =>
+      normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | .hwConcat inIds outId _ _ _ =>
+      inIds.all (normed.contains ·) && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | .matmulJoin inIds outId _ _ _ _ =>
+      inIds.all (normed.contains ·) && dagOutputsUncondNorm (outId :: normed) outIds rest
+    | _ =>
+      dagOutputsUncondNorm (nd.outId :: normed) outIds rest
+
 /-- Validate stages `i .. part.stages.size - 1`: contiguous topological cover, exact slice
     fidelity (both syntactic `AneOp` nodes and exact zero-`Float` `DagAneNode` slice match),
     acyclic input wiring, produced unique stage outputs, machine output slot manifest fidelity,
     and verified stage HWX. -/
 def validateStagesAux (prog : AneProgram) (part : PartitionedProgram)
+    (rtGraphInps : Array (ValueId × String × TensorType))
+    (fullStaticInps : List DagAneInput)
     (fullDNodes : Array DagAneNode) (i : Nat) : Except String Unit :=
   if h : i < part.stages.size then do
     let st := part.stages[i]
@@ -318,15 +455,13 @@ def validateStagesAux (prog : AneProgram) (part : PartitionedProgram)
       s!"verifyChain: {st.name} slicedProgram nodes do not match prog.graph.nodes[{st.startIdx}:{st.endIdx}]"
     guardChain (st.inputRefs.size > 0)
       s!"verifyChain: {st.name} must have at least one input"
-    guardChain (st.slicedProgram.graph.inputs.size == st.inputRefs.size)
-      s!"verifyChain: {st.name} slicedProgram input count {st.slicedProgram.graph.inputs.size} != inputRefs {st.inputRefs.size}"
+    let stRtInps := runtimeGraphInputs st.slicedProgram
     guardChain (st.slicedProgram.graph.outputs == st.outputs.map (·.vid))
       s!"verifyChain: {st.name} slicedProgram outputs do not match stage output ValueIds"
     guardChain (allUniqueVids (st.outputs.map (·.vid)).toList)
       s!"verifyChain: {st.name} has duplicate output ValueIds"
     guardChain (st.compiled.machine.outputs.size == st.outputs.size)
       s!"verifyChain: {st.name} compiled.machine.outputs count {st.compiled.machine.outputs.size} != stage outputs {st.outputs.size}"
-    validateStageInputRefsAux prog part i st 0
     validateStageOutputsAux prog st 0
     validateStageMachineOutputsAux st 0
     validateStageHwx st
@@ -334,9 +469,54 @@ def validateStagesAux (prog : AneProgram) (part : PartitionedProgram)
     | none =>
       .error s!"verifyChain: {st.name} slicedProgram failed MultiDagAne extraction"
     | some stDesc =>
+      guardChain (stDesc.runtimeInputs.size == stRtInps.size)
+        s!"verifyChain: {st.name} runtime input count mismatch ({stDesc.runtimeInputs.size} != {stRtInps.size})"
+      let plan := packRuntimeInputPlan stDesc.inputs.toList stDesc.nodes.toList
+      let physRtCount ←
+        if !plan.isPacked then do
+          validateStageInputRefsAux rtGraphInps part i st stRtInps 0
+          pure stRtInps.size
+        else do
+          let numDed := plan.dedicatedRtIdxs.length
+          validateDedicatedInputRefsAux rtGraphInps part i st stRtInps plan.dedicatedRtIdxs 0
+          if hPackRef : numDed < st.inputRefs.size then
+            match st.inputRefs[numDed] with
+            | .packed physBytes slots =>
+              let expPhysBytes := surfSpan plan.packedSurfDims
+              guardChain (physBytes == expPhysBytes && physBytes > 0 && physBytes % 64 == 0 && !slots.isEmpty)
+                s!"verifyChain: {st.name} packed input ref physBytes={physBytes} (expected {expPhysBytes}) or empty slots"
+              validatePackedInputSlotsAux rtGraphInps part i st stRtInps physBytes slots plan.packedSlots 0 0
+              pure (numDed + 1)
+            | _ =>
+              .error s!"verifyChain: {st.name} expected .packed ref at inputRefs[{numDed}]"
+          else
+            .error s!"verifyChain: {st.name} missing .packed ref at inputRefs[{numDed}]"
+      if stDesc.staticInputs.isEmpty then
+        guardChain (st.inputRefs.size == physRtCount)
+          s!"verifyChain: {st.name} inputRefs count {st.inputRefs.size} != physical runtime inputs {physRtCount}"
+      else
+        guardChain (st.inputRefs.size == physRtCount + 1)
+          s!"verifyChain: {st.name} inputRefs count {st.inputRefs.size} != runtime+const {physRtCount + 1}"
+        if hConstRef : physRtCount < st.inputRefs.size then
+          match st.inputRefs[physRtCount] with
+          | .staticConst off bytes =>
+            let expBytes := encodeStaticConstSurfaceBytes stDesc.staticInputs.toList
+            guardChain (off % 64 == 0 && off + bytes <= part.constantsBlob.size &&
+                        bytes == expBytes.size &&
+                        (part.constantsBlob.extract off (off + bytes)).data == expBytes.data)
+              s!"verifyChain: {st.name} static constant surface bytes at [{off}, {off + bytes}) do not match encoded static constants"
+          | _ =>
+            .error s!"verifyChain: {st.name} expected .staticConst ref at inputRefs[{physRtCount}]"
+        else
+          .error s!"verifyChain: {st.name} missing .staticConst ref"
+        validateStageStaticInputsAux fullStaticInps st.name stDesc.staticInputs.toList
+        guardChain (dagOutputsUncondNorm
+            (stDesc.runtimeInputs.toList.map (·.id) ++ staticNormedIds stDesc.inputs.toList)
+            (stDesc.outputs.toList.map (·.id)) stDesc.nodes.toList)
+          s!"verifyChain: {st.name} outputs depend on non-neNorm static constant through a view/alias op"
       guardChain (decide (stDesc.nodes = fullDNodes.extract st.startIdx st.endIdx))
         s!"verifyChain: {st.name} extracted DagAneNodes do not match full program slice [{st.startIdx}, {st.endIdx})"
-      validateStagesAux prog part fullDNodes (i + 1)
+      validateStagesAux prog part rtGraphInps fullStaticInps fullDNodes (i + 1)
   else .ok ()
 termination_by part.stages.size - i
 
@@ -379,77 +559,56 @@ def validatePartitionedChain (prog : AneProgram) (part : PartitionedProgram) : E
   guardChain (prog.graph.outputs.size >= 1)
     "verifyChain: chain has zero outputs"
   if hNonEmpty : part.stages.size >= 1 then
-    guardChain (part.inputs.size == prog.graph.inputs.size)
-      s!"verifyChain: input count mismatch ({part.inputs.size} != {prog.graph.inputs.size})"
-    validateChainInputsAux prog part 0
+    let rtGraphInps := runtimeGraphInputs prog
+    guardChain (part.inputs.size == rtGraphInps.size)
+      s!"verifyChain: input count mismatch ({part.inputs.size} != {rtGraphInps.size})"
+    validateChainInputsAux rtGraphInps part 0
     guardChain (part.stages[0].startIdx == 0)
       s!"verifyChain: stage_0 startIdx={part.stages[0].startIdx} (expected 0)"
     guardChain (part.stages[part.stages.size - 1].endIdx == prog.graph.nodes.size)
       s!"verifyChain: last stage endIdx={part.stages[part.stages.size - 1].endIdx} (expected {prog.graph.nodes.size})"
-    let some fullInps := extractDagInputs prog.graph.inputs.toList
+    let some fullInps := extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList
       | .error "verifyChain: failed to extract modelled fp16 4D graph inputs"
     let some (fullDNodes, _) := extractDagNodes (dagInputShapeEnv fullInps) prog.graph.nodes.toList
       | .error "verifyChain: failed to extract modelled DagAneNodes for full program"
-    validateStagesAux prog part fullDNodes.toArray 0
+    let fullStaticInps := fullInps.filter (·.isStatic)
+    validateStagesAux prog part rtGraphInps fullStaticInps fullDNodes.toArray 0
     guardChain (part.outputs.size == prog.graph.outputs.size)
       s!"verifyChain: output count mismatch ({part.outputs.size} != {prog.graph.outputs.size})"
     validateChainOutputsAux prog part 0
   else
     .error "verifyChain: partitioned program has 0 stages"
 
-/-- `true` iff every view/slice/concat/matmulJoin node in `nodes` consumes only values already
-    known `neNorm`-normalized in `normed`, AND every output in `outIds` is guaranteed
-    `neNorm`-normalized unconditionally (for arbitrary raw inputs). -/
-def dagOutputsUncondNorm (normed : List ValueId) (outIds : List ValueId) :
-    List DagAneNode → Bool
-  | [] => outIds.all (normed.contains ·)
-  | nd :: rest =>
-    match nd with
-    | .reshape inId outId inD outD false =>
-      if inD == outD then
-        let normed' := if normed.contains inId then outId :: normed else normed
-        dagOutputsUncondNorm normed' outIds rest
-      else
-        normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | .transpose inId outId _ _ perm =>
-      if perm == #[0, 1, 2, 3] then
-        let normed' := if normed.contains inId then outId :: normed else normed
-        dagOutputsUncondNorm normed' outIds rest
-      else
-        normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | .cSlice inId outId _ _ _ =>
-      normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | .cConcat inIds outId _ _ =>
-      inIds.all (normed.contains ·) && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | .slice4D inId outId _ _ _ _ _ _ _ =>
-      normed.contains inId && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | .hwConcat inIds outId _ _ _ =>
-      inIds.all (normed.contains ·) && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | .matmulJoin inIds outId _ _ _ _ =>
-      inIds.all (normed.contains ·) && dagOutputsUncondNorm (outId :: normed) outIds rest
-    | _ =>
-      dagOutputsUncondNorm (nd.outId :: normed) outIds rest
-
-/-- `true` iff stage `st` directly consumes at least one whole-graph input (`.graphInput`). -/
+/-- `true` iff stage `st` directly consumes at least one whole-graph input (`.graphInput` or
+    `.packed` containing a `.graphInput` slot). -/
 def stageHasGraphInput (st : CompiledStage) : Bool :=
   st.inputRefs.any fun
     | .graphInput _ => true
     | .stageOutput _ _ => false
+    | .staticConst _ _ => false
+    | .packed _ slots =>
+      slots.any fun sl =>
+        match sl.src with
+        | .graphInput _ => true
+        | .stageOutput _ _ => false
 
 /-- `true` iff any stage in `part` was compiled with sequence W-stripping (`stripAxis = 3`),
     requiring non-NaN whole-graph inputs. -/
 def chainHasWStrip (part : PartitionedProgram) : Bool :=
   part.stages.any fun st => st.aneProgram.stripAxis == 3
 
-/-- `true` iff any stage in `part` both reads a raw whole-graph input AND is not unconditionally
-    `neNorm`-output-normalizing (e.g. a raw-input view/slice/concat/pack_out). Stages that only
-    consume earlier stages' outputs inherit `neNorm` automatically without requiring it on raw
-    graph inputs. -/
+/-- `true` iff any stage in `part` both reads a raw whole-graph input AND either is not unconditionally
+    `neNorm`-output-normalizing (e.g. a raw-input view/slice/concat/pack_out) OR requires `unpack_in`
+    for a packed runtime input. Stages that only consume earlier stages' outputs inherit `neNorm`
+    automatically without requiring it on raw graph inputs. -/
 def chainNeedsInputNeNorm (part : PartitionedProgram) : Bool :=
   part.stages.any fun st =>
     stageHasGraphInput st &&
     match extractMultiDagAne? st.slicedProgram with
-    | some desc => !dagOutputsUncondNorm [] (desc.outputs.toList.map (·.id)) desc.nodes.toList
+    | some desc =>
+      !dagOutputsUncondNorm (staticNormedIds desc.inputs.toList)
+        (desc.outputs.toList.map (·.id)) desc.nodes.toList ||
+      !(packRuntimeInputPlan desc.inputs.toList desc.nodes.toList).unpackedInputIds.isEmpty
     | none => true
 
 /-- Type-sealed verified multi-stage chain: can only be constructed by passing

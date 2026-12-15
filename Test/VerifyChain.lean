@@ -2,6 +2,10 @@ module
 
 public import Test.Harness
 import Vane.VerifyChain
+import Vane.UnifiedChain
+import Vane.Spec.FrozenVerifyChain
+import Vane.Spec.ConcurrentMachine
+import Vane.Spec.MachineMicroOp
 
 open Vane.Binary
 open Vane.TaskStream
@@ -13,6 +17,11 @@ open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Backend.Partition
 open Vane.VerifyChain
+open Vane.UnifiedChain
+open Vane.Spec
+open Vane.Spec.Machine
+open Vane.Spec.ConcurrentMachine
+open Vane.Spec.MachineMicroOp
 
 /-!
 # Formal Multi-Stage Chain Verification Tests (`Vane.VerifyChain`)
@@ -48,6 +57,420 @@ private def expectReject (label : String) (expectedSubstr : String)
       .ok ()
     else
       .error s!"{label}: rejected with unexpected error {repr msg} (expected substring {repr expectedSubstr})"
+
+private def checkBundledConstantsChain : Except String Unit := do
+  let tyIn := mkTy 4 7 8
+  let tyOut := mkTy 4 8 8
+  let tyC := mkTy 4 1 1
+  let tyCls := mkTy 4 1 8
+  let gammaWords : Array UInt16 := #[0x150a, 0x7a1a, 0x3c00, 0x8000] -- small, 50000.0, 1.0, -0.0
+  let betaWords : Array UInt16 := #[0x950a, 0x3800, 0xfc00, 0x0001]  -- small, 0.5, -inf, subnormal
+  let clsWords : Array UInt16 := Array.ofFn (n := 4 * 8) fun i =>
+    let pal : Array UInt16 := #[0x150a, 0x3c00, 0xbc00, 0x7a1a, 0x3800, 0x0000, 0x0001, 0x950a]
+    pal.getD (i.val % pal.size) 0x3c00
+  let catShs : Array Shape4D := #[{ n := 1, c := 4, h := 1, w := 8 }, { n := 1, c := 4, h := 7, w := 8 }]
+  let catPlan ← planConcat catShs 2
+  let catDesc := dmaViewSpecFromConcat catShs 2 catPlan.outShape (aliasable := false)
+  -- 4 nodes split into 2 stages:
+  --   stage 0: mul(x, gamma) -> v10, add(v10, beta) -> v11       [uses 2 static consts: %100, %101]
+  --   stage 1: relu(v11) -> v12, concat(cls_token, v12) -> v13   [uses 1 static const: %102]
+  let constProg : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x", tyIn), (100, "gamma", tyC), (101, "beta", tyC), (102, "cls", tyCls)]
+      nodes := #[
+        { name := "mul_g", op := .pe (.binary .mul false) none, inputs := #[0, 100], outputs := #[(10, tyIn)] },
+        { name := "add_b", op := .pe (.binary .add false) none, inputs := #[10, 101], outputs := #[(11, tyIn)] },
+        { name := "act", op := .neAct (.act .relu) none 0, inputs := #[11], outputs := #[(12, tyIn)] },
+        { name := "cat", op := .dmaView catDesc "concat", inputs := #[102, 12], outputs := #[(13, tyOut)] }
+      ]
+      outputs := #[13]
+    }
+    outputNames := #["y"]
+    staticConsts := #[(100, gammaWords), (101, betaWords), (102, clsWords)]
+  }
+  -- 1-stage unified chain
+  let vc1 ← compileVerifiedPartitionedAneProgram constProg .off .off true
+  if vc1.part.stages.size != 1 then
+    throw s!"const-1stage: expected 1 stage, got {vc1.part.stages.size}"
+  if vc1.part.constantsBlob.isEmpty then
+    throw "const-1stage: expected non-empty constantsBlob"
+  let chain1 ← sealUnifiedPartitioned constProg vc1.part
+  let json1 := renderUnifiedChainJson chain1
+  if (json1.splitOn "\"constants\": \"constants.bin\"").length < 2 then
+    throw s!"const-1stage: chain.json missing constants field:\n{json1}"
+  if (json1.splitOn "\"from\": \"const\"").length < 2 then
+    throw s!"const-1stage: chain.json missing from:const ref:\n{json1}"
+
+  -- 2-stage partitioned chain (constants in BOTH stages -> distinct offsets in constants.bin)
+  let vc2 ← compileVerifiedPartitionedAneProgram constProg (.stages 2) .off true
+  if vc2.part.stages.size != 2 then
+    throw s!"const-2stage: expected 2 stages, got {vc2.part.stages.size}"
+  if vc2.part.constantsBlob.isEmpty then
+    throw "const-2stage: expected non-empty constantsBlob"
+  if chainNeedsInputNeNorm vc2.part then
+    throw "const-2stage: expected chainNeedsInputNeNorm = false (cls_token is neNorm-invariant and stage 1 relu normalizes input)"
+
+  -- Auto-partition bisection (`mode := .auto`, `maxTasks? := some 3`): monolithic constProg has 5 tasks > 3,
+  -- forcing `.auto` to bisect into >= 2 stages while preserving `constantsBlob` and `.staticConst` refs!
+  let vcAuto ← compileVerifiedPartitionedAneProgramWithMaxTasks constProg .auto .off true (some 3)
+  if vcAuto.part.stages.size < 2 then
+    throw s!"const-auto-bisect: expected >= 2 stages from .auto bisection, got {vcAuto.part.stages.size}"
+  if vcAuto.part.constantsBlob.isEmpty then
+    throw "const-auto-bisect: expected non-empty constantsBlob after .auto bisection"
+  if chainNeedsInputNeNorm vcAuto.part then
+    throw "const-auto-bisect: expected chainNeedsInputNeNorm = false"
+
+  -- Execute 1-stage, 2-stage, and .auto-bisected chains under `runChainConcurrent` and check 0-ULP bit-exact output
+  -- against exact elementwise semantics: r=0 is `clsWords[ch*8+col]`, r>0 is `neRelu(peAdd(peMul(x, gamma[ch]), beta[ch]))`.
+  let xTensor : Tensor UInt16 { c := 4, h := 7, w := 8 } := fun ch r col =>
+    let pal : Array UInt16 := #[0x3c00, 0xbc00, 0x0000, 0x8000, 0x3800, 0x4200, 0x150a, 0x78e2]
+    pal.getD ((ch.val * 7 + r.val * 3 + col.val * 5) % pal.size) 0x3c00
+  let xSurf := surfaceOf { c := 4, h := 7, w := 8 } xTensor
+  let tr1 : Array (List MicroOp) := vc1.part.stages.map fun st => seqTrace st.compiled.verifySummary.total
+  let tr2 : Array (List MicroOp) := vc2.part.stages.map fun st => seqTrace st.compiled.verifySummary.total
+  let trAuto : Array (List MicroOp) := vcAuto.part.stages.map fun st => seqTrace st.compiled.verifySummary.total
+  let outSurfs1 ← runChainConcurrent vc1.part #[xSurf] tr1
+  let outSurfs2 ← runChainConcurrent vc2.part #[xSurf] tr2
+  let outSurfsAuto ← runChainConcurrent vcAuto.part #[xSurf] trAuto
+  if outSurfs1.size != 1 || outSurfs2.size != 1 || outSurfsAuto.size != 1 then
+    throw s!"const-run: expected 1 output surface, got 1-stage={outSurfs1.size} 2-stage={outSurfs2.size} auto={outSurfsAuto.size}"
+  let dOut : TensorDims := { c := 4, h := 8, w := 8 }
+  for ch in [:dOut.c] do
+    for r in [:dOut.h] do
+      for col in [:dOut.w] do
+        if hc : ch < dOut.c ∧ r < dOut.h ∧ col < dOut.w then
+          let got1 := elem dOut outSurfs1[0]! ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+          let got2 := elem dOut outSurfs2[0]! ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+          let gotAuto := elem dOut outSurfsAuto[0]! ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+          let want : UInt16 :=
+            if h0 : r == 0 then
+              clsWords.getD (ch * 8 + col) 0
+            else
+              let xv := xTensor ⟨ch, hc.1⟩ ⟨r - 1, by
+                have hne : r ≠ 0 := by intro h; simp [h] at h0
+                have : r < 8 := hc.2.1
+                change r - 1 < 7
+                omega⟩ ⟨col, hc.2.2⟩
+              let gv := gammaWords.getD ch 0
+              let bv := betaWords.getD ch 0
+              neRelu (peF16Binary (peBinOpToMachine .add) (peF16Binary (peBinOpToMachine .mul) xv gv) bv)
+          if got1 != some want || got2 != some want || gotAuto != some want then
+            throw s!"const-run: mismatch at ({ch},{r},{col}): got1={repr got1}, got2={repr got2}, gotAuto={repr gotAuto}, want={repr (some want)}"
+
+  -- Backward-compatibility: empty-const chain omits `constants` and `from: const`
+  let emptyProg : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x", tyIn)]
+      nodes := #[
+        { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, tyIn)] }
+      ]
+      outputs := #[1]
+    }
+    outputNames := #["y"]
+  }
+  let vcEmpty ← compileVerifiedPartitionedAneProgram emptyProg .off .off true
+  if !vcEmpty.part.constantsBlob.isEmpty then
+    throw "empty-const: expected empty constantsBlob"
+  let chainEmpty ← sealUnifiedPartitioned emptyProg vcEmpty.part
+  let jsonEmpty := renderUnifiedChainJson chainEmpty
+  if (jsonEmpty.splitOn "\"constants\"").length > 1 || (jsonEmpty.splitOn "\"const\"").length > 1 then
+    throw s!"empty-const: chain.json unexpectedly contains constants fields:\n{jsonEmpty}"
+
+  -- Negative tamper tests on `constantsBlob` and `.staticConst` refs
+  let badBlob := vc2.part.constantsBlob.set! 0 (vc2.part.constantsBlob.get! 0 ^^^ 0xff)
+  expectReject "corrupted constantsBlob byte" "do not match encoded static constants"
+    constProg { vc2.part with constantsBlob := badBlob }
+
+  let truncBlob := vc2.part.constantsBlob.extract 0 (vc2.part.constantsBlob.size - 1)
+  expectReject "truncated constantsBlob" "do not match encoded static constants"
+    constProg { vc2.part with constantsBlob := truncBlob }
+
+  let some cst0 := vc2.part.stages[0]? | throw "missing const stage 0"
+  let badPrefix := cst0.inputRefs.set! 0 (.staticConst 0 64)
+  expectReject "staticConst in runtime prefix" "unexpected staticConst ref in runtime input prefix"
+    constProg { vc2.part with stages := vc2.part.stages.set! 0 { cst0 with inputRefs := badPrefix } }
+  pure ()
+
+private def mkIdentityConvWeights (c : Nat) : ByteArray := Id.run do
+  let mut bs := ByteArray.emptyWithCapacity (2 * c * c)
+  for co in [:c] do
+    for ci in [:c] do
+      bs := pushU16LE bs (if co == ci then 0x3c00 else 0x0000)
+  return bs
+
+private def mkTestTensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
+  fun ch r col =>
+    let pal : Array UInt16 := #[0x3c00, 0xbc00, 0x3800, 0xb800, 0x4000, 0x4200, 0x3400, 0x0000]
+    pal.getD ((ch.val * 7 + r.val * 5 + col.val * 3 + seed) % pal.size) 0x3c00
+
+private def checkPackedRuntimeInputsChain : Except String Unit := do
+  let ty := mkTy 4 4 8
+  let d : TensorDims := { c := 4, h := 4, w := 8 }
+  let x0 := mkTestTensor d 1
+  let x1 := mkTestTensor d 2
+  let x2 := mkTestTensor d 3
+  let x3 := mkTestTensor d 4
+  let x4 := mkTestTensor d 5
+  let s0 := surfaceOf d x0
+  let s1 := surfaceOf d x1
+  let s2 := surfaceOf d x2
+  let s3 := surfaceOf d x3
+  let s4 := surfaceOf d x4
+
+  -- (1) 4-runtime-input single-stage `pe` graph: 2 dedicated + 1 packed (2 slots) = 3 physical surfaces
+  let prog4 : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x0", ty), (1, "x1", ty), (2, "x2", ty), (3, "x3", ty)]
+      nodes := #[
+        { name := "a01", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(10, ty)] },
+        { name := "m23", op := .pe (.binary .mul false) none, inputs := #[2, 3], outputs := #[(11, ty)] },
+        { name := "sum", op := .pe (.binary .add false) none, inputs := #[10, 11], outputs := #[(12, ty)] }
+      ]
+      outputs := #[12]
+    }
+    outputNames := #["y"]
+  }
+  let vc4 ← compileVerifiedPartitionedAneProgram prog4 .off .off true
+  if vc4.part.stages.size != 1 then
+    throw s!"pack4: expected 1 stage, got {vc4.part.stages.size}"
+  let some st4 := vc4.part.stages[0]? | throw "pack4: missing stage 0"
+  if st4.inputRefs.size != 3 then
+    throw s!"pack4: expected 3 physical inputRefs, got {st4.inputRefs.size}"
+  let packedSlots4 ← match st4.inputRefs[2]? with
+    | some (StageInputRef.packed physBytes slots) =>
+      if slots.size != 2 || physBytes == 0 || physBytes % 64 != 0 then
+        throw s!"pack4: unexpected packed ref physBytes={physBytes} slots={slots.size}"
+      pure (physBytes, slots)
+    | other => throw s!"pack4: expected .packed at inputRefs[2], got {repr other}"
+  let chain4 ← sealUnifiedPartitioned prog4 vc4.part
+  let json4 := renderUnifiedChainJson chain4
+  if (json4.splitOn "\"from\": \"packed\"").length < 2 ||
+     (json4.splitOn "\"slots\":").length < 2 ||
+     (json4.splitOn "\"dst_offset\":").length < 2 then
+    throw s!"pack4: chain.json missing packed fields:\n{json4}"
+  let tr4 : Array (List MicroOp) := vc4.part.stages.map fun st => seqTrace st.compiled.verifySummary.total
+  let out4 ← runChainConcurrent vc4.part #[s0, s1, s2, s3] tr4
+  if out4.size != 1 then
+    throw s!"pack4: expected 1 output, got {out4.size}"
+  for ch in [:d.c] do
+    for r in [:d.h] do
+      for col in [:d.w] do
+        if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+          let iC : Fin d.c := ⟨ch, hc.1⟩
+          let iH : Fin d.h := ⟨r, hc.2.1⟩
+          let iW : Fin d.w := ⟨col, hc.2.2⟩
+          let want := peF16Binary (peBinOpToMachine .add)
+            (peF16Binary (peBinOpToMachine .add) (x0 iC iH iW) (x1 iC iH iW))
+            (peF16Binary (peBinOpToMachine .mul) (x2 iC iH iW) (x3 iC iH iW))
+          let got := elem d out4[0]! iC iH iW
+          if got != some want then
+            throw s!"pack4: 0-ULP mismatch at ({ch},{r},{col}): got={repr got} want={repr (some want)}"
+
+  -- (2) 4-runtime-input + static-constant graph: 1 dedicated + 1 packed (3 slots) + 1 static = 3 physical surfaces
+  let tyC := mkTy 4 1 1
+  let gammaWords : Array UInt16 := #[0x3c00, 0x3800, 0xbc00, 0x4000]
+  let prog4Const : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x0", ty), (1, "x1", ty), (2, "x2", ty), (3, "x3", ty), (100, "gamma", tyC)]
+      nodes := #[
+        { name := "a01", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(10, ty)] },
+        { name := "a23", op := .pe (.binary .add false) none, inputs := #[2, 3], outputs := #[(11, ty)] },
+        { name := "a0123", op := .pe (.binary .add false) none, inputs := #[10, 11], outputs := #[(12, ty)] },
+        { name := "scale", op := .pe (.binary .mul false) none, inputs := #[12, 100], outputs := #[(13, ty)] }
+      ]
+      outputs := #[13]
+    }
+    outputNames := #["y"]
+    staticConsts := #[(100, gammaWords)]
+  }
+  let vc4c ← compileVerifiedPartitionedAneProgram prog4Const .off .off true
+  let some st4c := vc4c.part.stages[0]? | throw "pack4+const: missing stage 0"
+  if st4c.inputRefs.size != 3 then
+    throw s!"pack4+const: expected 3 physical inputRefs (1 ded + 1 packed + 1 const), got {st4c.inputRefs.size}"
+  match st4c.inputRefs[1]?, st4c.inputRefs[2]? with
+  | some (StageInputRef.packed _ slots), some (StageInputRef.staticConst _ _) =>
+    if slots.size != 3 then
+      throw s!"pack4+const: expected 3 packed slots, got {slots.size}"
+  | a, b => throw s!"pack4+const: expected [.packed, .staticConst] at [1,2], got {repr a}, {repr b}"
+  let tr4c : Array (List MicroOp) := vc4c.part.stages.map fun st => seqTrace st.compiled.verifySummary.total
+  let out4c ← runChainConcurrent vc4c.part #[s0, s1, s2, s3] tr4c
+  for ch in [:d.c] do
+    for r in [:d.h] do
+      for col in [:d.w] do
+        if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+          let iC : Fin d.c := ⟨ch, hc.1⟩
+          let iH : Fin d.h := ⟨r, hc.2.1⟩
+          let iW : Fin d.w := ⟨col, hc.2.2⟩
+          let s01 := peF16Binary (peBinOpToMachine .add) (x0 iC iH iW) (x1 iC iH iW)
+          let s23 := peF16Binary (peBinOpToMachine .add) (x2 iC iH iW) (x3 iC iH iW)
+          let want := peF16Binary (peBinOpToMachine .mul)
+            (peF16Binary (peBinOpToMachine .add) s01 s23) (gammaWords.getD ch 0)
+          let got := elem d out4c[0]! iC iH iW
+          if got != some want then
+            throw s!"pack4+const: 0-ULP mismatch at ({ch},{r},{col}): got={repr got} want={repr (some want)}"
+
+  -- (3) 5-runtime-input graph with 4 `neConv` (`needsDedicatedShape`) consumers -> forces `unpack_in` `dmaView` tasks!
+  let idW := mkIdentityConvWeights 4
+  let prog5Unpack : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x0", ty), (1, "x1", ty), (2, "x2", ty), (3, "x3", ty), (4, "x4", ty)]
+      nodes := #[
+        { name := "c0", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 idW) none .none none 1 "c0", inputs := #[0], outputs := #[(10, ty)] },
+        { name := "c1", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 idW) none .none none 1 "c1", inputs := #[1], outputs := #[(11, ty)] },
+        { name := "c2", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 idW) none .none none 1 "c2", inputs := #[2], outputs := #[(12, ty)] },
+        { name := "c3", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 idW) none .none none 1 "c3", inputs := #[3], outputs := #[(13, ty)] },
+        { name := "s01", op := .pe (.binary .add false) none, inputs := #[10, 11], outputs := #[(14, ty)] },
+        { name := "s23", op := .pe (.binary .add false) none, inputs := #[12, 13], outputs := #[(15, ty)] },
+        { name := "s0123", op := .pe (.binary .add false) none, inputs := #[14, 15], outputs := #[(16, ty)] },
+        { name := "sall", op := .pe (.binary .add false) none, inputs := #[16, 4], outputs := #[(17, ty)] }
+      ]
+      outputs := #[17]
+    }
+    outputNames := #["y"]
+  }
+  let vc5 ← compileVerifiedPartitionedAneProgram prog5Unpack .off .off true
+  let some st5 := vc5.part.stages[0]? | throw "pack5-unpack: missing stage 0"
+  if st5.inputRefs.size != 3 then
+    throw s!"pack5-unpack: expected 3 physical inputRefs, got {st5.inputRefs.size}"
+  if st5.compiled.verifySummary.total < prog5Unpack.graph.nodes.size + 2 then
+    throw s!"pack5-unpack: expected >= {prog5Unpack.graph.nodes.size + 2} tasks (including >=2 unpack_in dmaView tasks), got {st5.compiled.verifySummary.total}"
+  let tr5 : Array (List MicroOp) := vc5.part.stages.map fun st => seqTrace st.compiled.verifySummary.total
+  let out5 ← runChainConcurrent vc5.part #[s0, s1, s2, s3, s4] tr5
+  for ch in [:d.c] do
+    for r in [:d.h] do
+      for col in [:d.w] do
+        if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+          let iC : Fin d.c := ⟨ch, hc.1⟩
+          let iH : Fin d.h := ⟨r, hc.2.1⟩
+          let iW : Fin d.w := ⟨col, hc.2.2⟩
+          -- Identity 1x1 conv on normal finite FP16 inputs equals the input exactly
+          let a01 := peF16Binary (peBinOpToMachine .add) (x0 iC iH iW) (x1 iC iH iW)
+          let a23 := peF16Binary (peBinOpToMachine .add) (x2 iC iH iW) (x3 iC iH iW)
+          let a0123 := peF16Binary (peBinOpToMachine .add) a01 a23
+          let want := peF16Binary (peBinOpToMachine .add) a0123 (x4 iC iH iW)
+          let got := elem d out5[0]! iC iH iW
+          if got != some want then
+            throw s!"pack5-unpack: 0-ULP mismatch at ({ch},{r},{col}): got={repr got} want={repr (some want)}"
+
+  -- (4) Multi-stage chain across `.off`, `.stages 2`, AND `.auto` (`maxTasks? := some 3`):
+  --     stage 0 emits 2 outputs (v10, v11); stage 1 consumes v10 (stage 0 slot 0), v11 (stage 0 slot 1),
+  --     x2 (graphInput 2), x3 (graphInput 3), AND static beta (4 runtime inputs + 1 static const = 3 phys surfs).
+  let betaWords : Array UInt16 := #[0x3800, 0xb800, 0x3c00, 0x0000]
+  let multiPackProg : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x0", ty), (1, "x1", ty), (2, "x2", ty), (3, "x3", ty), (100, "beta", tyC)]
+      nodes := #[
+        { name := "st0_a", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(10, ty)] },
+        { name := "st0_b", op := .pe (.unary .square) none, inputs := #[1], outputs := #[(11, ty)] },
+        { name := "st1_ab", op := .pe (.binary .add false) none, inputs := #[10, 11], outputs := #[(12, ty)] },
+        { name := "st1_23", op := .pe (.binary .add false) none, inputs := #[2, 3], outputs := #[(13, ty)] },
+        { name := "st1_all", op := .pe (.binary .add false) none, inputs := #[12, 13], outputs := #[(14, ty)] },
+        { name := "st1_bias", op := .pe (.binary .add false) none, inputs := #[14, 100], outputs := #[(15, ty)] },
+        { name := "st1_relu", op := .neAct (.act .relu) none 0, inputs := #[15], outputs := #[(16, ty)] }
+      ]
+      outputs := #[16]
+    }
+    outputNames := #["y"]
+    staticConsts := #[(100, betaWords)]
+  }
+  let vcMOff ← compileVerifiedPartitionedAneProgram multiPackProg .off .off true
+  let vcM2 ← compileVerifiedPartitionedAneProgram multiPackProg (.stages 2) .off true
+  let vcMAuto ← compileVerifiedPartitionedAneProgramWithMaxTasks multiPackProg .auto .off true (some 3)
+  if vcM2.part.stages.size != 2 then
+    throw s!"multi-pack/stages2: expected 2 stages, got {vcM2.part.stages.size}"
+  if vcMAuto.part.stages.size < 2 then
+    throw s!"multi-pack/auto: expected >= 2 stages, got {vcMAuto.part.stages.size}"
+  let hasPackedM2 := vcM2.part.stages.any fun st => st.inputRefs.any fun | .packed _ _ => true | _ => false
+  if !hasPackedM2 then
+    throw "multi-pack/stages2: expected at least one stage with .packed inputRef"
+  let outMOff ← runChainConcurrent vcMOff.part #[s0, s1, s2, s3]
+    (vcMOff.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+  let outM2 ← runChainConcurrent vcM2.part #[s0, s1, s2, s3]
+    (vcM2.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+  let outMAuto ← runChainConcurrent vcMAuto.part #[s0, s1, s2, s3]
+    (vcMAuto.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+  for ch in [:d.c] do
+    for r in [:d.h] do
+      for col in [:d.w] do
+        if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+          let iC : Fin d.c := ⟨ch, hc.1⟩
+          let iH : Fin d.h := ⟨r, hc.2.1⟩
+          let iW : Fin d.w := ⟨col, hc.2.2⟩
+          let v10 := peF16Unary .abs (x0 iC iH iW)
+          let v11 := peF16Unary .square (x1 iC iH iW)
+          let v12 := peF16Binary (peBinOpToMachine .add) v10 v11
+          let v13 := peF16Binary (peBinOpToMachine .add) (x2 iC iH iW) (x3 iC iH iW)
+          let v14 := peF16Binary (peBinOpToMachine .add) v12 v13
+          let v15 := peF16Binary (peBinOpToMachine .add) v14 (betaWords.getD ch 0)
+          let want := neRelu v15
+          let gOff := elem d outMOff[0]! iC iH iW
+          let g2 := elem d outM2[0]! iC iH iW
+          let gAuto := elem d outMAuto[0]! iC iH iW
+          if gOff != some want || g2 != some want || gAuto != some want then
+            throw s!"multi-pack: mismatch at ({ch},{r},{col}): off={repr gOff} st2={repr g2} auto={repr gAuto} want={repr (some want)}"
+
+  -- (5) Backward compatibility: 3-runtime-input graph emits zero `.packed` refs and no `"packed"` in chain.json
+  let prog3 : AneProgram := {
+    graph := {
+      target := .h17
+      inputs := #[(0, "x0", ty), (1, "x1", ty), (2, "x2", ty)]
+      nodes := #[
+        { name := "a01", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(10, ty)] },
+        { name := "a012", op := .pe (.binary .add false) none, inputs := #[10, 2], outputs := #[(11, ty)] }
+      ]
+      outputs := #[11]
+    }
+    outputNames := #["y"]
+  }
+  let vc3 ← compileVerifiedPartitionedAneProgram prog3 .off .off true
+  let some st3 := vc3.part.stages[0]? | throw "unpacked3: missing stage 0"
+  if st3.inputRefs.any (fun | .packed _ _ => true | _ => false) then
+    throw "unpacked3: unexpected .packed ref for 3-input graph"
+  let chain3 ← sealUnifiedPartitioned prog3 vc3.part
+  let json3 := renderUnifiedChainJson chain3
+  if (json3.splitOn "\"packed\"").length > 1 || (json3.splitOn "\"slots\"").length > 1 then
+    throw s!"unpacked3: chain.json unexpectedly contains packed/slots:\n{json3}"
+
+  -- (6) Negative tamper tests on `.packed` inputRefs
+  let (physBytes4, slots4) := packedSlots4
+  let setPack4 (ref : StageInputRef) : PartitionedProgram :=
+    { vc4.part with stages := vc4.part.stages.set! 0 { st4 with inputRefs := st4.inputRefs.set! 2 ref } }
+
+  expectReject "packed empty slots" "packed input ref physBytes=" prog4
+    (setPack4 (.packed physBytes4 #[]))
+
+  expectReject "packed wrong physBytes" "packed input ref physBytes=" prog4
+    (setPack4 (.packed (physBytes4 + 64) slots4))
+
+  let sl0 := slots4[0]!
+  let sl1 := slots4[1]!
+  expectReject "packed unaligned offsetBytes" "offsetBytes" prog4
+    (setPack4 (.packed physBytes4 (slots4.set! 0 { sl0 with offsetBytes := sl0.offsetBytes + 32 })))
+
+  expectReject "packed overlapping/non-monotonic slot" "offsetBytes" prog4
+    (setPack4 (.packed physBytes4 (slots4.set! 1 { sl1 with offsetBytes := 0 })))
+
+  expectReject "packed OOB slot" "offsetBytes" prog4
+    (setPack4 (.packed physBytes4 (slots4.set! 1 { sl1 with offsetBytes := physBytes4 })))
+
+  expectReject "packed wrong byteSize" "byteSize" prog4
+    (setPack4 (.packed physBytes4 (slots4.set! 0 { sl0 with byteSize := sl0.byteSize + 64 })))
+
+  expectReject "packed cyclic stageOutput leaf" "non-acyclic or out-of-bounds stage ref" prog4
+    (setPack4 (.packed physBytes4 (slots4.set! 0 { sl0 with src := .stageOutput 0 0 })))
+
+  expectReject "packed in dedicated prefix" "expected dedicated graphInput/stageOutput ref" prog4
+    { vc4.part with stages := vc4.part.stages.set! 0 { st4 with inputRefs := st4.inputRefs.set! 0 (.packed physBytes4 slots4) } }
+
+  expectReject "packed in unpacked stage prefix" "unexpected packed ref in unpacked runtime input prefix" prog3
+    { vc3.part with stages := vc3.part.stages.set! 0 { st3 with inputRefs := st3.inputRefs.set! 0 (.packed physBytes4 slots4) } }
+  pure ()
 
 public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -256,7 +679,7 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     let pBadShapeRef : PartitionedProgram := {
       part with stages := part.stages.set! 0 { st0 with slicedProgram := badSliced0 }
     }
-    expectReject "mismatched shape on inputRefs" "type mismatch vs graphInput[0]" baseProg pBadShapeRef
+    expectReject "mismatched shape on inputRefs" "outside the formally verified fp16 DAG subset" baseProg pBadShapeRef
 
     -- (10) Corrupted part.outputs (wrong stageName, wrong stageIdx, wrong outputIdx)
     let pBadOutName : PartitionedProgram := {
@@ -289,7 +712,7 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     let pSwappedHwx : PartitionedProgram := {
       part with stages := part.stages.set! 1 { st1 with compiled := st0.compiled }
     }
-    expectReject "swapped stage HWX binary" "multi-DAG validator: expected 2 input surface(s), got 1" baseProg pSwappedHwx
+    expectReject "swapped stage HWX binary" "multi-DAG validator: expected 2 physical input surface(s), got 1" baseProg pSwappedHwx
 
     -- (12) Empty stages / wrong target / corrupted input byte span
     expectReject "empty stages array" "partitioned program has 0 stages" baseProg { part with stages := #[] }
@@ -511,6 +934,16 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
       throw "raw-view: expected chainNeedsInputNeNorm = true for raw-input c_slice stage"
     pure ()
   ))
+
+  -- 6. Positive & Negative M7.1b: Bundled static constant surface (`constants.bin`) in 1-stage &
+  --    2-stage chains, 0-ULP `runChainConcurrent` execution, backward-compatible empty-const `chain.json`,
+  --    and negative tamper rejection for corrupted/truncated `constantsBlob` and misplaced `.staticConst`.
+  tasks := tasks.push (fun () => checkOk "verify-chain M7.1b: bundled constants.bin (1-stage & 2-stage pos_embed/cls_token), 0-ULP runChainConcurrent, empty-const chain.json compatibility, and constantsBlob tamper rejection" checkBundledConstantsChain)
+
+  -- 7. Positive & Negative M7.1c: Symmetric packed runtime input surfaces (`packInputSlots`, `unpack_in`,
+  --    `.packed` refs across `.off`/`.stages`/`.auto`, mixed `.graphInput`/`.stageOutput`/`.staticConst`,
+  --    0-ULP `runChainConcurrent`, `<= 3` unpacked compatibility, and `.packed` tamper rejection).
+  tasks := tasks.push (fun () => checkOk "verify-chain M7.1c: packed runtime inputs (>3 inputs, +static const, unpack_in neConv, multi-stage .off/.stages/.auto), 0-ULP runChainConcurrent, unpacked compatibility, and tamper rejection" checkPackedRuntimeInputsChain)
 
   runTasks parallel tasks
 

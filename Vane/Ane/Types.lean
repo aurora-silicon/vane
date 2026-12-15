@@ -360,6 +360,9 @@ structure AneProgram where
   weightBytes : Nat := 0
   /-- Logical shapes of graph outputs (for ONNX static shape validation). -/
   outputLogicalShapes : Array (Array Nat) := #[]
+  /-- Static constant inputs packed into one physical HWX input surface (`constants.bin`).
+      Each `(vid, words)` corresponds to a trailing entry in `graph.inputs` (after all runtime inputs). -/
+  staticConsts : Array (ValueId × Array UInt16) := #[]
   deriving BEq, Inhabited
 
 namespace AneProgram

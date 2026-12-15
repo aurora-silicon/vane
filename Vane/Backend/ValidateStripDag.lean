@@ -507,6 +507,10 @@ def validateStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : Hw
     else
       .ok ()
   | some desc => do
+    guardOk desc.staticInputs.isEmpty
+      "strip DAG validator: bundled static constant inputs are not supported in strip mode"
+    guardOk (desc.inputs.size <= 3)
+      "strip DAG validator: packed runtime inputs (> 3) are not supported in strip mode"
     guardOk (aneOut.stripAxis == 2)
       s!"strip DAG validator: expected stripAxis=2, got {aneOut.stripAxis}"
     let sCount := aneOut.stripCount
@@ -721,6 +725,10 @@ def validateMultiStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info
     else
       .ok ()
   | some desc => do
+    guardOk desc.staticInputs.isEmpty
+      "strip DAG validator: bundled static constant inputs are not supported in strip mode"
+    guardOk (desc.inputs.size <= 3)
+      "strip DAG validator: packed runtime inputs (> 3) are not supported in strip mode"
     guardOk (aneOut.stripAxis == 2)
       s!"multi-strip DAG validator: expected stripAxis=2, got {aneOut.stripAxis}"
     let sCount := aneOut.stripCount

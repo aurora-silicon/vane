@@ -2733,35 +2733,825 @@ theorem find_zip_nodup {α β : Type} {f : α → UInt64} :
         simp only [List.zip_cons_cons, List.find?_cons, beq_eq_false_iff_ne.mpr hne]
         exact ih hndRest hmRest
 
-private theorem initDagLoc_props {inputsNormed : Bool} :
+private theorem u16_reconstruct_le (w : UInt16) :
+    (w &&& 0xff).toUInt8.toUInt16 ||| (((w >>> 8) &&& 0xff).toUInt8.toUInt16 <<< 8) = w := by
+  apply UInt16.toNat_inj.mp
+  rw [UInt16.toNat_or, UInt16.toNat_shiftLeft]
+  have h0 : (w &&& 0xff).toUInt8.toUInt16.toNat = w.toNat % 2 ^ 8 := by
+    rw [UInt8.toNat_toUInt16, UInt16.toNat_toUInt8, UInt16.toNat_and]
+    change (w.toNat &&& (2 ^ 8 - 1)) % 2 ^ 8 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+  have hhiLt : w.toNat >>> 8 < 2 ^ 8 := by
+    rw [Nat.shiftRight_eq_div_pow]; have := w.toNat_lt; omega
+  have h1 : ((w >>> 8) &&& 0xff).toUInt8.toUInt16.toNat = w.toNat >>> 8 := by
+    rw [UInt8.toNat_toUInt16, UInt16.toNat_toUInt8, UInt16.toNat_and, UInt16.toNat_shiftRight]
+    change ((w.toNat >>> 8) &&& (2 ^ 8 - 1)) % 2 ^ 8 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod, Nat.mod_eq_of_lt hhiLt]
+  have h8 : (8 : UInt16).toNat % 16 = 8 := rfl
+  have hShlLt : (w.toNat >>> 8) <<< 8 < 2 ^ 16 := by
+    rw [Nat.shiftLeft_eq]; omega
+  rw [h0, h1, h8, Nat.mod_eq_of_lt hShlLt]
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_or, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+  by_cases hi : i < 8
+  · have hge : ¬ (8 ≤ i) := by omega
+    simp only [hi, decide_true, Bool.true_and, hge, decide_false, Bool.false_and, Bool.or_false]
+  · have hge : 8 ≤ i := by omega
+    have hadd : 8 + (i - 8) = i := by omega
+    simp only [hi, decide_false, Bool.false_and, hge, decide_true, Bool.true_and, Bool.false_or, hadd]
+
+private theorem le_alignUp (n align : Nat) : n ≤ alignUp n align := by
+  unfold alignUp
+  split
+  · exact Nat.le_refl n
+  · dsimp only; split
+    · exact Nat.le_refl n
+    · omega
+
+private theorem runtimeBeforeStatic_all_static :
+    ∀ {l : List DagAneInput}, l.all (·.isStatic) = true →
+      l.filter (!·.isStatic) = [] ∧ l.filter (·.isStatic) = l
+  | [], _ => ⟨rfl, rfl⟩
+  | x :: xs, h => by
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    rcases runtimeBeforeStatic_all_static h.2 with ⟨hf, ht⟩
+    rw [List.filter_cons_of_neg (by simp [h.1]), List.filter_cons_of_pos h.1, hf, ht]
+    exact ⟨rfl, rfl⟩
+
+private theorem runtimeBeforeStaticAux_true_all_static :
+    ∀ {l : List DagAneInput}, runtimeBeforeStaticAux true l = true → l.all (·.isStatic) = true
+  | [], _ => rfl
+  | x :: xs, h => by
+    unfold runtimeBeforeStaticAux at h
+    cases hx : x.isStatic with
+    | true =>
+      simp only [hx, ↓reduceIte] at h
+      simp only [List.all_cons, hx, Bool.true_and]
+      exact runtimeBeforeStaticAux_true_all_static h
+    | false =>
+      simp only [hx, Bool.false_eq_true, ↓reduceIte, Bool.not_true, Bool.false_and] at h
+
+theorem runtimeBeforeStatic_split :
+    ∀ {l : List DagAneInput}, runtimeBeforeStatic l = true →
+      l = l.filter (!·.isStatic) ++ l.filter (·.isStatic)
+  | [], _ => rfl
+  | x :: xs, h => by
+    unfold runtimeBeforeStatic runtimeBeforeStaticAux at h
+    cases hx : x.isStatic with
+    | false =>
+      have h' : runtimeBeforeStatic xs = true := by
+        unfold runtimeBeforeStatic
+        simpa only [hx, Bool.false_eq_true, ↓reduceIte, Bool.not_false, Bool.true_and] using h
+      rw [List.filter_cons_of_pos (by simp [hx]), List.filter_cons_of_neg (by simp [hx]), List.cons_append]
+      exact congrArg (x :: ·) (runtimeBeforeStatic_split h')
+    | true =>
+      have h' : xs.all (·.isStatic) = true :=
+        runtimeBeforeStaticAux_true_all_static (by simpa only [hx, ↓reduceIte] using h)
+      rcases runtimeBeforeStatic_all_static h' with ⟨hf, ht⟩
+      rw [List.filter_cons_of_neg (by simp [hx]), List.filter_cons_of_pos hx, hf, ht, List.nil_append]
+
+private theorem mem_insertStaticByAlign {x y : DagAneInput} :
+    ∀ {ys : List DagAneInput}, y ∈ insertStaticByAlign x ys ↔ y = x ∨ y ∈ ys
+  | [] => by simp [insertStaticByAlign]
+  | z :: zs => by
+    unfold insertStaticByAlign
+    split
+    · simp only [List.mem_cons]
+    · simp only [List.mem_cons, mem_insertStaticByAlign]
+      exact ⟨fun h => by rcases h with rfl | rfl | h' <;> simp [*],
+             fun h => by rcases h with rfl | rfl | h' <;> simp [*]⟩
+
+private theorem mem_sortStaticByAlign {y : DagAneInput} :
+    ∀ {xs : List DagAneInput}, y ∈ sortStaticByAlign xs ↔ y ∈ xs
+  | [] => by simp [sortStaticByAlign]
+  | x :: xs => by
+    simp only [sortStaticByAlign, mem_insertStaticByAlign, List.mem_cons, mem_sortStaticByAlign]
+
+private theorem nodup_map_id_insertStaticByAlign {x : DagAneInput} :
+    ∀ {ys : List DagAneInput},
+      x.id ∉ ys.map (·.id) → (ys.map (·.id)).Nodup →
+      ((insertStaticByAlign x ys).map (·.id)).Nodup
+  | [], _, _ => List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩
+  | z :: zs, hNotMem, hNd => by
+    unfold insertStaticByAlign
+    split
+    · exact List.nodup_cons.mpr ⟨hNotMem, hNd⟩
+    · simp only [List.map_cons, List.mem_cons, not_or] at hNotMem
+      rcases List.nodup_cons.mp hNd with ⟨hzNot, hzsNd⟩
+      refine List.nodup_cons.mpr ⟨fun hMem => ?_, nodup_map_id_insertStaticByAlign hNotMem.2 hzsNd⟩
+      rcases List.mem_map.mp hMem with ⟨w, hwMem, hwId⟩
+      rcases mem_insertStaticByAlign.mp hwMem with rfl | hwZs
+      · exact hNotMem.1 hwId
+      · exact hzNot (List.mem_map.mpr ⟨w, hwZs, hwId⟩)
+
+private theorem nodup_map_id_sortStaticByAlign :
+    ∀ {xs : List DagAneInput}, (xs.map (·.id)).Nodup → ((sortStaticByAlign xs).map (·.id)).Nodup
+  | [], _ => List.nodup_nil
+  | x :: xs, hNd => by
+    rcases List.nodup_cons.mp hNd with ⟨hxNot, hxsNd⟩
+    refine nodup_map_id_insertStaticByAlign (fun hMem => ?_) (nodup_map_id_sortStaticByAlign hxsNd)
+    rcases List.mem_map.mp hMem with ⟨w, hwMem, hwId⟩
+    exact hxNot (List.mem_map.mpr ⟨w, mem_sortStaticByAlign.mp hwMem, hwId⟩)
+
+private theorem layoutStaticSlotsAux_map_fst (curOff : Nat) :
+    ∀ (xs : List DagAneInput), (layoutStaticSlotsAux curOff xs).1.map Prod.fst = xs
+  | [] => rfl
+  | x :: xs => by
+    simp only [layoutStaticSlotsAux, List.map_cons]
+    exact congrArg (x :: ·) (layoutStaticSlotsAux_map_fst _ xs)
+
+private theorem layoutStaticSlotsAux_mem_ge :
+    ∀ {curOff : Nat} {xs : List DagAneInput} {inp : DagAneInput} {off : Nat},
+      (inp, off) ∈ (layoutStaticSlotsAux curOff xs).1 → curOff ≤ off
+  | _, [], _, _, hm => by cases hm
+  | curOff, x :: xs, inp, off, hm => by
+    simp only [layoutStaticSlotsAux, List.mem_cons] at hm
+    have hGeX : curOff ≤ alignUp curOff (staticSlotAlign x.dims) := le_alignUp _ _
+    rcases hm with heq | hmRest
+    · cases heq; exact hGeX
+    · have hGeRest := layoutStaticSlotsAux_mem_ge hmRest
+      omega
+
+private theorem staticSlotWordAt_none_of_lt {inp : DagAneInput} {slotOff byteOff : Nat}
+    (h : slotOff + surfSpan inp.dims ≤ byteOff) :
+    staticSlotWordAt inp slotOff byteOff = none := by
+  unfold staticSlotWordAt
+  cases inp.staticData? with
+  | none => rfl
+  | some ws =>
+    have hF : (slotOff <= byteOff && byteOff < slotOff + surfSpan inp.dims) = false := by
+      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+    simp only [hF, Bool.false_eq_true, ↓reduceIte]
+
+private theorem staticSlotsWordAt_of_mem_aux :
+    ∀ {curOff : Nat} {xs : List DagAneInput} {inp : DagAneInput} {off byteOff : Nat} {w : UInt16},
+      (inp, off) ∈ (layoutStaticSlotsAux curOff xs).1 →
+      staticSlotWordAt inp off byteOff = some w →
+      staticSlotsWordAt (layoutStaticSlotsAux curOff xs).1 byteOff = w
+  | _, [], _, _, _, _, hm, _ => by cases hm
+  | curOff, x :: xs, inp, off, byteOff, w, hm, hw => by
+    unfold layoutStaticSlotsAux at hm ⊢
+    dsimp only at hm ⊢
+    simp only [staticSlotsWordAt]
+    rcases List.mem_cons.mp hm with heq | hmRest
+    · cases heq; rw [hw]
+    · have hOffGe : alignUp curOff (staticSlotAlign x.dims) + surfSpan x.dims ≤ off :=
+        layoutStaticSlotsAux_mem_ge hmRest
+      have hByteGeOff : off ≤ byteOff := by
+        unfold staticSlotWordAt at hw
+        cases hsd : inp.staticData? with
+        | none => rw [hsd] at hw; cases hw
+        | some ws =>
+          rw [hsd] at hw; dsimp only at hw
+          by_cases hB : (off <= byteOff && byteOff < off + surfSpan inp.dims) = true
+          · simp only [Bool.and_eq_true, decide_eq_true_eq] at hB; exact hB.1
+          · simp only [hB] at hw; cases hw
+      rw [staticSlotWordAt_none_of_lt (Nat.le_trans hOffGe hByteGeOff)]
+      exact staticSlotsWordAt_of_mem_aux hmRest hw
+
+private theorem staticSlotWordAt_surfOffset
+    {inp : DagAneInput} {ws : Array UInt16} {slotOff : Nat}
+    (hSt : inp.staticData? = some ws)
+    (ch : Fin inp.dims.c) (r : Fin inp.dims.h) (col : Fin inp.dims.w) :
+    staticSlotWordAt inp slotOff (slotOff + surfOffset inp.dims ch.val r.val col.val) =
+      some (wordsToTensor inp.dims ws ch r col) := by
+  have hcol : 2 * col.val < surfRow inp.dims :=
+    Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left col.isLt Nat.two_pos) (alignUp64_ge _)
+  have hrc : r.val * surfRow inp.dims + 2 * col.val < surfPlane inp.dims := mul_add_lt_mul r.isLt hcol
+  have hAssoc : surfOffset inp.dims ch.val r.val col.val =
+      ch.val * surfPlane inp.dims + (r.val * surfRow inp.dims + 2 * col.val) := Nat.add_assoc _ _ _
+  have hlt : surfOffset inp.dims ch.val r.val col.val < surfSpan inp.dims :=
+    hAssoc ▸ mul_add_lt_mul ch.isLt hrc
+  rcases div_mod_linear (a := ch.val) hrc with ⟨hdP, hmP⟩
+  rcases div_mod_linear (a := r.val) hcol with ⟨hdR, hmR⟩
+  have hdivP : surfOffset inp.dims ch.val r.val col.val / surfPlane inp.dims = ch.val := hAssoc ▸ hdP
+  have hmodP : surfOffset inp.dims ch.val r.val col.val % surfPlane inp.dims =
+      r.val * surfRow inp.dims + 2 * col.val := hAssoc ▸ hmP
+  unfold staticSlotWordAt wordsToTensor
+  rw [hSt]
+  have hCond : (slotOff <= slotOff + surfOffset inp.dims ch.val r.val col.val &&
+      slotOff + surfOffset inp.dims ch.val r.val col.val < slotOff + surfSpan inp.dims) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+  simp only [hCond, ↓reduceIte, Nat.add_sub_cancel_left, hdivP, hmodP, hdR, hmR,
+    Nat.mul_div_cancel_left col.val Nat.two_pos, ch.isLt, r.isLt, col.isLt, decide_true, Bool.and_self]
+
+private theorem packStaticConstSurface_getD_slot
+    {stInps : List DagAneInput} {inp : DagAneInput} {ws : Array UInt16} {slotOff : Nat}
+    (hSlotMem : (inp, slotOff) ∈ (layoutStaticSlots stInps).1)
+    (hSt : inp.staticData? = some ws)
+    (hOff64 : slotOff % 64 = 0)
+    (hBound : slotOff + surfSpan inp.dims ≤ surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2))
+    (ch : Fin inp.dims.c) (r : Fin inp.dims.h) (col : Fin inp.dims.w) :
+    (packStaticConstSurface stInps).getD
+      (({ layout := .chw, base := slotOff, chanStride := surfPlane inp.dims, rowStride := surfRow inp.dims } : MemPort).offset
+        ch.val r.val col.val / 2) none = some (wordsToTensor inp.dims ws ch r col) := by
+  have hcol : 2 * col.val < surfRow inp.dims :=
+    Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left col.isLt Nat.two_pos) (alignUp64_ge _)
+  have hrc : r.val * surfRow inp.dims + 2 * col.val < surfPlane inp.dims := mul_add_lt_mul r.isLt hcol
+  have hAssoc : surfOffset inp.dims ch.val r.val col.val =
+      ch.val * surfPlane inp.dims + (r.val * surfRow inp.dims + 2 * col.val) := Nat.add_assoc _ _ _
+  have hlt : surfOffset inp.dims ch.val r.val col.val < surfSpan inp.dims :=
+    hAssoc ▸ mul_add_lt_mul ch.isLt hrc
+  have hOffEq : ({ layout := .chw, base := slotOff, chanStride := surfPlane inp.dims, rowStride := surfRow inp.dims } : MemPort).offset
+      ch.val r.val col.val = slotOff + surfOffset inp.dims ch.val r.val col.val := by
+    simp only [MemPort.offset, surfOffset, Nat.add_assoc]
+  have hByteLt : slotOff + surfOffset inp.dims ch.val r.val col.val <
+      surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2) := by omega
+  have hByteEv : (slotOff + surfOffset inp.dims ch.val r.val col.val) % 2 = 0 := by
+    have h1 := surfOffset_even inp.dims ch.val r.val col.val; omega
+  have hSpEv : surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2) % 2 = 0 :=
+    mul_mod_zero_of_right (surfPlane_dvd_2 _)
+  have hIdxLt : (slotOff + surfOffset inp.dims ch.val r.val col.val) / 2 <
+      surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2) / 2 :=
+    div2_lt_div2_of_even hSpEv hByteLt
+  have hWordEq : staticSlotsWordAt (layoutStaticSlots stInps).1
+      (slotOff + surfOffset inp.dims ch.val r.val col.val) =
+      wordsToTensor inp.dims ws ch r col :=
+    staticSlotsWordAt_of_mem_aux hSlotMem (staticSlotWordAt_surfOffset hSt ch r col)
+  rw [hOffEq, Array.getD_eq_getD_getElem?]
+  unfold packStaticConstSurface decodeBytesToSurface encodeStaticConstSurfaceBytes
+  simp only [ByteArray.size, Array.size_ofFn, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte,
+    Option.getD_some]
+  have hLoLt : 2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2) <
+      (Array.ofFn (n := surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2)) fun i =>
+        let w := staticSlotsWordAt (layoutStaticSlots stInps).1 ((i.val / 2) * 2)
+        if i.val % 2 == 0 then (w &&& 0xff).toUInt8 else ((w >>> 8) &&& 0xff).toUInt8).size := by
+    rw [Array.size_ofFn]; omega
+  have hHiLt : 2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2) + 1 <
+      (Array.ofFn (n := surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2)) fun i =>
+        let w := staticSlotsWordAt (layoutStaticSlots stInps).1 ((i.val / 2) * 2)
+        if i.val % 2 == 0 then (w &&& 0xff).toUInt8 else ((w >>> 8) &&& 0xff).toUInt8).size := by
+    rw [Array.size_ofFn]; omega
+  change some (((Array.ofFn (n := surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2)) fun i =>
+      let w := staticSlotsWordAt (layoutStaticSlots stInps).1 ((i.val / 2) * 2)
+      if i.val % 2 == 0 then (w &&& 0xff).toUInt8 else ((w >>> 8) &&& 0xff).toUInt8)[2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2)]'hLoLt).toUInt16 |||
+    (((Array.ofFn (n := surfSpan (packedConstSurfDims (layoutStaticSlots stInps).2)) fun i =>
+      let w := staticSlotsWordAt (layoutStaticSlots stInps).1 ((i.val / 2) * 2)
+      if i.val % 2 == 0 then (w &&& 0xff).toUInt8 else ((w >>> 8) &&& 0xff).toUInt8)[2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2) + 1]'hHiLt).toUInt16 <<< 8)) =
+    some (wordsToTensor inp.dims ws ch r col)
+  simp only [Array.getElem_ofFn]
+  have hDiv0 : (2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2)) / 2 * 2 =
+      slotOff + surfOffset inp.dims ch.val r.val col.val := by omega
+  have hDiv1 : (2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2) + 1) / 2 * 2 =
+      slotOff + surfOffset inp.dims ch.val r.val col.val := by omega
+  have hMod0 : (2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2)) % 2 = 0 := by omega
+  have hMod1 : (2 * ((slotOff + surfOffset inp.dims ch.val r.val col.val) / 2) + 1) % 2 = 1 := by omega
+  simp only [hDiv0, hDiv1, hMod0, hMod1, beq_self_eq_true, ↓reduceIte,
+    show ((1 : Nat) == 0) = false from rfl, Bool.false_eq_true]
+  rw [u16_reconstruct_le, hWordEq]
+
+private theorem tensorNormed_wordsToTensor {d : TensorDims} {ws : Array UInt16}
+    (hNorm : staticWordsNeNorm (some ws) = true) :
+    TensorNormed d (wordsToTensor d ws) := by
+  intro ch r col
+  unfold wordsToTensor
+  simp only [staticWordsNeNorm, Array.all_eq_true, beq_iff_eq] at hNorm
+  rw [Array.getD_eq_getD_getElem?]
+  cases h : ws[ch.val * (d.h * d.w) + r.val * d.w + col.val]? with
+  | none => rfl
+  | some w =>
+    simp only [Option.getD_some]
+    have hLt : ch.val * (d.h * d.w) + r.val * d.w + col.val < ws.size := by
+      cases Nat.lt_or_ge (ch.val * (d.h * d.w) + r.val * d.w + col.val) ws.size with
+      | inl hlt => exact hlt
+      | inr hge => rw [Array.getElem?_eq_none hge] at h; cases h
+    have hw := hNorm _ hLt
+    rw [Array.getElem?_eq_getElem hLt, Option.some.injEq] at h
+    exact h ▸ hw
+
+private theorem initRuntimeDagLoc_props {inputsNormed : Bool} :
     ∀ {ss : List ValidatedSurface} {inps : List DagAneInput} {loc0 : LiveLocMap},
-      initDagLoc inputsNormed ss inps = .ok loc0 →
-      (∀ (s : ValidatedSurface) (inp : DagAneInput), (s, inp) ∈ ss.zip inps → s.span.toNat = surfSpan inp.dims) ∧
+      initRuntimeDagLoc inputsNormed ss inps = .ok loc0 →
+      ss.length = inps.length ∧
+      (∀ (s : ValidatedSurface) (inp : DagAneInput), (s, inp) ∈ ss.zip inps →
+        s.span.toNat = surfSpan inp.dims ∧ inp.staticData? = none) ∧
       (∀ v reg d normed, (v, reg, d, normed) ∈ loc0 →
-        ∃ s, (s, { id := v, dims := d : DagAneInput }) ∈ ss.zip inps ∧ reg = inputSurfRegion s d ∧ normed = inputsNormed) := by
+        ∃ s, (s, { id := v, dims := d, staticData? := none : DagAneInput }) ∈ ss.zip inps ∧
+          reg = inputSurfRegion s d ∧ normed = inputsNormed) := by
   intro ss
   induction ss with
   | nil =>
     intro inps loc0 h
     cases inps with
     | cons _ _ => cases h
-    | nil => cases h; exact ⟨fun _ _ hm => (by cases hm), fun _ _ _ _ hm => (by cases hm)⟩
+    | nil => cases h; exact ⟨rfl, fun _ _ hm => (by cases hm), fun _ _ _ _ hm => (by cases hm)⟩
   | cons s ss ih =>
     intro inps loc0 h
     cases inps with
     | nil => cases h
     | cons inp inps =>
-      unfold initDagLoc at h
-      refine eguardBeq h fun hSpan h1 => ebind h1 fun rest hRest hPure => ?_
-      cases hPure; clear h h1
-      rcases ih hRest with ⟨hSpRest, hLocRest⟩
-      refine ⟨fun s' inp' hm => ?_, fun v reg d normed hm => ?_⟩
+      unfold initRuntimeDagLoc at h
+      refine eguard h fun hNoneB h1 => eguardBeq h1 fun hSpan h2 => ebind h2 fun rest hRest hPure => ?_
+      cases hPure; clear h h1 h2
+      have hNone : inp.staticData? = none := Option.isNone_iff_eq_none.mp hNoneB
+      rcases ih hRest with ⟨hLenRest, hSpRest, hLocRest⟩
+      refine ⟨by simp only [List.length_cons, hLenRest], fun s' inp' hm => ?_, fun v reg d normed hm => ?_⟩
       · rcases List.mem_cons.mp hm with heq | hm'
-        · cases heq; exact hSpan
+        · cases heq; exact ⟨hSpan, hNone⟩
         · exact hSpRest s' inp' hm'
       · rcases List.mem_cons.mp hm with heq | hm'
-        · cases heq; exact ⟨s, List.mem_cons_self .., rfl, rfl⟩
-        · obtain ⟨s', hm', hr', hn'⟩ := hLocRest v reg d normed hm'; exact ⟨s', List.mem_cons_of_mem _ hm', hr', hn'⟩
+        · cases heq
+          have hInpEq : inp = { id := inp.id, dims := inp.dims, staticData? := none : DagAneInput } := by
+            cases inp; simp only at hNone; subst hNone; rfl
+          exact ⟨s, hInpEq ▸ List.mem_cons_self .., rfl, rfl⟩
+        · obtain ⟨s', hm', hr', hn'⟩ := hLocRest v reg d normed hm'
+          exact ⟨s', List.mem_cons_of_mem _ hm', hr', hn'⟩
+
+private theorem initStaticDagLoc_props {constSurf : ValidatedSurface} {slots : List (DagAneInput × Nat)} :
+    ∀ {inps : List DagAneInput} {loc0 : LiveLocMap},
+      initStaticDagLoc constSurf slots inps = .ok loc0 →
+      ∀ v reg d normed, (v, reg, d, normed) ∈ loc0 →
+        ∃ inp ws inp' off,
+          inp ∈ inps ∧ inp.id = v ∧ inp.dims = d ∧ inp.staticData? = some ws ∧
+          slots.find? (fun p => p.1.id == inp.id) = some (inp', off) ∧
+          off % 64 = 0 ∧ off + surfSpan d ≤ constSurf.span.toNat ∧
+          reg = inputSurfRegionAt constSurf d off ∧ normed = staticWordsNeNorm (some ws) := by
+  intro inps
+  induction inps with
+  | nil => intro _ h; cases h; intro _ _ _ _ hm; cases hm
+  | cons inp inps ih =>
+    intro loc0 h
+    unfold initStaticDagLoc at h
+    refine eguard h fun hSomeB h1 => ereqSome h1 fun pair hFind h2 => ?_
+    rcases pair with ⟨inp', off⟩
+    refine eguard h2 fun hSlotOk h3 => ebind h3 fun rest hRest hPure => ?_
+    cases hPure; clear h h1 h2 h3
+    obtain ⟨ws, hWs⟩ := Option.isSome_iff_exists.mp hSomeB
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlotOk
+    intro v reg d normed hm
+    rcases List.mem_cons.mp hm with heq | hm'
+    · cases heq
+      exact ⟨inp, ws, inp', off, List.mem_cons_self .., rfl, rfl, hWs, hFind,
+        hSlotOk.1.1, hSlotOk.2, rfl, by rw [hWs]⟩
+    · obtain ⟨inp0, ws0, inp0', off0, hm0, hid0, hd0, hws0, hf0, h64, hbnd, hreg, hnorm⟩ :=
+        ih hRest v reg d normed hm'
+      exact ⟨inp0, ws0, inp0', off0, List.mem_cons_of_mem _ hm0, hid0, hd0, hws0, hf0, h64, hbnd, hreg, hnorm⟩
+
+-- ============================================================================
+-- 4a'. Packed Runtime Input Surface & `initDagLoc` Lemmas
+-- ============================================================================
+
+private theorem writeSurfaceSlice_size (dst : Machine.Surface UInt16) (wOff : Nat)
+    (src : Machine.Surface UInt16) :
+    (writeSurfaceSlice dst wOff src).size = dst.size := by
+  unfold writeSurfaceSlice; exact Array.size_ofFn
+
+private theorem writeSurfaceSlice_getD_in {dst : Machine.Surface UInt16} {wOff : Nat}
+    {src : Machine.Surface UInt16} {k : Nat}
+    (hLo : wOff ≤ k) (hHi : k < wOff + src.size) (hDst : k < dst.size) :
+    (writeSurfaceSlice dst wOff src).getD k none = src.getD (k - wOff) none := by
+  rw [Array.getD_eq_getD_getElem?, writeSurfaceSlice, Array.getElem?_ofFn]
+  simp only [hDst, ↓reduceDIte, Option.getD_some, hLo, hHi, and_self, ↓reduceIte]
+
+private theorem writeSurfaceSlice_getD_out {dst : Machine.Surface UInt16} {wOff : Nat}
+    {src : Machine.Surface UInt16} {k : Nat}
+    (hOut : k < wOff ∨ wOff + src.size ≤ k) :
+    (writeSurfaceSlice dst wOff src).getD k none = dst.getD k none := by
+  rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?, writeSurfaceSlice, Array.getElem?_ofFn]
+  by_cases hk : k < dst.size
+  · have hNot : ¬(wOff ≤ k ∧ k < wOff + src.size) := by omega
+    rw [Array.getElem?_eq_getElem hk]
+    simp only [hk, ↓reduceDIte, Option.getD_some, hNot, ↓reduceIte]
+    rfl
+  · simp only [hk, ↓reduceDIte, Array.getElem?_eq_none (Nat.le_of_not_lt hk)]
+
+theorem blitSurfaceSlots_size (dst : Machine.Surface UInt16) :
+    ∀ (slots : List (Nat × Machine.Surface UInt16)),
+      (blitSurfaceSlots dst slots).size = dst.size
+  | [] => rfl
+  | (bOff, src) :: rest => by
+    unfold blitSurfaceSlots
+    rw [blitSurfaceSlots_size _ rest, writeSurfaceSlice_size]
+
+private theorem blitSurfaceSlots_getD_of_lt {k : Nat} :
+    ∀ {dst : Machine.Surface UInt16} {slots : List (Nat × Machine.Surface UInt16)},
+      (∀ p ∈ slots, k < p.1 / 2) →
+      (blitSurfaceSlots dst slots).getD k none = dst.getD k none
+  | _, [], _ => rfl
+  | dst, (bOff, src) :: rest, hLt => by
+    unfold blitSurfaceSlots
+    rw [blitSurfaceSlots_getD_of_lt (fun p hp => hLt p (List.mem_cons_of_mem _ hp))]
+    exact writeSurfaceSlice_getD_out (Or.inl (hLt (bOff, src) (List.mem_cons_self ..)))
+
+private theorem mem_insertDedicatedCand {x : Nat × DagAneInput × Nat} :
+    ∀ {l : List (Nat × DagAneInput × Nat)} {y : Nat × DagAneInput × Nat},
+      y ∈ insertDedicatedCand x l ↔ y = x ∨ y ∈ l
+  | [], y => by simp [insertDedicatedCand]
+  | z :: zs, y => by
+    rcases x with ⟨xi, xinp, xt⟩
+    rcases z with ⟨zi, zinp, zt⟩
+    unfold insertDedicatedCand; dsimp only
+    split
+    · simp only [List.mem_cons]
+    · simp only [List.mem_cons, mem_insertDedicatedCand]
+      constructor
+      · rintro (rfl | rfl | h)
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr h)
+      · rintro (rfl | rfl | h)
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr h)
+
+private theorem mem_sortDedicatedCands :
+    ∀ {l : List (Nat × DagAneInput × Nat)} {y : Nat × DagAneInput × Nat},
+      y ∈ sortDedicatedCands l ↔ y ∈ l
+  | [], _ => by simp [sortDedicatedCands]
+  | x :: xs, y => by
+    unfold sortDedicatedCands
+    rw [mem_insertDedicatedCand, mem_sortDedicatedCands, List.mem_cons]
+
+private theorem length_insertDedicatedCand (x : Nat × DagAneInput × Nat) :
+    ∀ (l : List (Nat × DagAneInput × Nat)),
+      (insertDedicatedCand x l).length = l.length + 1
+  | [] => rfl
+  | z :: zs => by
+    rcases x with ⟨xi, xinp, xt⟩
+    rcases z with ⟨zi, zinp, zt⟩
+    unfold insertDedicatedCand; dsimp only
+    split
+    · simp only [List.length_cons]
+    · simp only [List.length_cons, length_insertDedicatedCand]
+
+private theorem length_sortDedicatedCands :
+    ∀ (l : List (Nat × DagAneInput × Nat)), (sortDedicatedCands l).length = l.length
+  | [] => rfl
+  | x :: xs => by
+    unfold sortDedicatedCands
+    rw [length_insertDedicatedCand, length_sortDedicatedCands, List.length_cons]
+
+private theorem length_insertNatAsc (x : Nat) :
+    ∀ (l : List Nat), (insertNatAsc x l).length = l.length + 1
+  | [] => rfl
+  | y :: ys => by
+    unfold insertNatAsc
+    split
+    · simp only [List.length_cons]
+    · simp only [List.length_cons, length_insertNatAsc]
+
+private theorem length_sortNatAsc :
+    ∀ (l : List Nat), (sortNatAsc l).length = l.length
+  | [] => rfl
+  | x :: xs => by
+    unfold sortNatAsc
+    rw [length_insertNatAsc, length_sortNatAsc, List.length_cons]
+
+private theorem mem_insertPackedCand {x : Nat × DagAneInput × Bool} :
+    ∀ {l : List (Nat × DagAneInput × Bool)} {y : Nat × DagAneInput × Bool},
+      y ∈ insertPackedCand x l ↔ y = x ∨ y ∈ l
+  | [], y => by simp [insertPackedCand]
+  | z :: zs, y => by
+    rcases x with ⟨xi, xinp, xnu⟩
+    rcases z with ⟨zi, zinp, znu⟩
+    unfold insertPackedCand; dsimp only
+    split
+    · simp only [List.mem_cons]
+    · simp only [List.mem_cons, mem_insertPackedCand]
+      constructor
+      · rintro (rfl | rfl | h)
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr h)
+      · rintro (rfl | rfl | h)
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr h)
+
+private theorem mem_sortPackedCands :
+    ∀ {l : List (Nat × DagAneInput × Bool)} {y : Nat × DagAneInput × Bool},
+      y ∈ sortPackedCands l ↔ y ∈ l
+  | [], _ => by simp [sortPackedCands]
+  | x :: xs, y => by
+    unfold sortPackedCands
+    rw [mem_insertPackedCand, mem_sortPackedCands, List.mem_cons]
+
+private theorem alignUp_ge_any (n a : Nat) : n ≤ alignUp n a := by
+  unfold alignUp
+  split
+  · exact Nat.le_refl n
+  · change n ≤ if (n % a == 0) = true then n else n + (a - n % a)
+    split
+    · exact Nat.le_refl n
+    · have hPos : 0 < a := by
+        rename_i hNot _
+        simp only [beq_iff_eq] at hNot
+        omega
+      have hLt : n % a < a := Nat.mod_lt n hPos
+      omega
+
+private theorem layoutPackedRuntimeSlotsAux_ge_curOff :
+    ∀ (curOff : Nat) (cands : List (Nat × DagAneInput × Bool)),
+      ∀ sl ∈ (layoutPackedRuntimeSlotsAux curOff cands).1, curOff ≤ sl.byteOff
+  | _, [], _, h => by cases h
+  | curOff, (rtIdx, inp, nu) :: rest, sl, hMem => by
+    unfold layoutPackedRuntimeSlotsAux at hMem
+    dsimp only at hMem
+    have hGe : curOff ≤ alignUp curOff (staticSlotAlign inp.dims) := alignUp_ge_any _ _
+    rcases List.mem_cons.mp hMem with rfl | hRest
+    · exact hGe
+    · have hRestGe := layoutPackedRuntimeSlotsAux_ge_curOff
+        (alignUp curOff (staticSlotAlign inp.dims) + surfSpan inp.dims) rest sl hRest
+      omega
+
+private theorem layoutPackedRuntimeSlotsAux_mem_cands :
+    ∀ (curOff : Nat) (cands : List (Nat × DagAneInput × Bool)) (sl : PackedRuntimeSlot),
+      sl ∈ (layoutPackedRuntimeSlotsAux curOff cands).1 →
+      (sl.rtIdx, sl.inp, sl.needsUnpack) ∈ cands
+  | _, [], _, h => by cases h
+  | curOff, (rtIdx, inp, nu) :: rest, sl, hMem => by
+    unfold layoutPackedRuntimeSlotsAux at hMem
+    dsimp only at hMem
+    rcases List.mem_cons.mp hMem with rfl | hRest
+    · exact List.mem_cons_self ..
+    · exact List.mem_cons_of_mem _ (layoutPackedRuntimeSlotsAux_mem_cands _ rest sl hRest)
+
+/-- Monotonic non-overlapping invariant for a list of `PackedRuntimeSlot`s:
+    every slot strictly precedes every later slot (`sl.byteOff + surfSpan sl.inp.dims ≤ sl'.byteOff`). -/
+private def SlotsMono : List PackedRuntimeSlot → Prop
+  | [] => True
+  | sl :: rest =>
+    (∀ sl' ∈ rest, sl.byteOff + surfSpan sl.inp.dims ≤ sl'.byteOff) ∧ SlotsMono rest
+
+private theorem layoutPackedRuntimeSlotsAux_mono :
+    ∀ (curOff : Nat) (cands : List (Nat × DagAneInput × Bool)),
+      SlotsMono (layoutPackedRuntimeSlotsAux curOff cands).1
+  | _, [] => trivial
+  | curOff, (rtIdx, inp, nu) :: rest => by
+    unfold layoutPackedRuntimeSlotsAux; dsimp only
+    exact ⟨fun sl' hMem => layoutPackedRuntimeSlotsAux_ge_curOff _ rest sl' hMem,
+      layoutPackedRuntimeSlotsAux_mono _ rest⟩
+
+private theorem mem_zipIdx_getElem {α : Type} :
+    ∀ (l : List α) (k : Nat) {x : α} {idx : Nat},
+      (x, idx) ∈ List.zipIdx l k →
+      ∃ h : idx - k < l.length, k ≤ idx ∧ l[idx - k]'h = x
+  | [], _, _, _, h => by simp at h
+  | a :: as, k, x, idx, h => by
+    simp only [List.zipIdx_cons, List.mem_cons, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl⟩ | hRest
+    · exact ⟨by simp, Nat.le_refl _, by simp⟩
+    · obtain ⟨hLt, hLe, hEq⟩ := mem_zipIdx_getElem as (k + 1) hRest
+      have hSub : idx - k = (idx - (k + 1)) + 1 := by omega
+      refine ⟨by rw [List.length_cons]; omega, by omega, ?_⟩
+      simp only [hSub, List.getElem_cons_succ, hEq]
+
+private theorem packRuntimeInputPlan_slot_rtIdx
+    {inps : List DagAneInput} {nodes : List DagAneNode}
+    {sl : PackedRuntimeSlot}
+    (hMem : sl ∈ (packRuntimeInputPlan inps nodes).packedSlots) :
+    ∃ hLt : sl.rtIdx < (inps.filter (!·.isStatic)).length,
+      (inps.filter (!·.isStatic))[sl.rtIdx]'hLt = sl.inp := by
+  unfold packRuntimeInputPlan packRuntimeInputPlanList at hMem
+  dsimp only at hMem
+  by_cases hLe : (inps.filter (!·.isStatic)).length ≤
+      if (!(inps.filter (·.isStatic)).isEmpty) = true then 2 else 3
+  · simp only [hLe, ↓reduceIte] at hMem
+    cases hMem
+  · simp only [hLe, ↓reduceIte] at hMem
+    have hInSort := layoutPackedRuntimeSlotsAux_mem_cands _ _ sl hMem
+    have hInPack := mem_sortPackedCands.mp hInSort
+    rcases List.mem_map.mp hInPack with ⟨⟨idx, inp, tier⟩, hDrop, hEq⟩
+    have hIdxEq : idx = sl.rtIdx := congrArg Prod.fst hEq
+    have hInpEq : inp = sl.inp := congrArg (fun p => p.2.1) hEq
+    subst hIdxEq; subst hInpEq
+    have hInRank := List.mem_of_mem_drop hDrop
+    have hInIdx := mem_sortDedicatedCands.mp hInRank
+    rcases List.mem_map.mp hInIdx with ⟨⟨inp', idx'⟩, hZip, hEq'⟩
+    have hIdxEq' : idx' = sl.rtIdx := congrArg Prod.fst hEq'
+    have hInpEq' : inp' = sl.inp := congrArg (fun p => p.2.1) hEq'
+    subst hIdxEq'; subst hInpEq'
+    obtain ⟨hLt, _, hGet⟩ := mem_zipIdx_getElem (inps.filter (!·.isStatic)) 0 hZip
+    exact ⟨by simpa using hLt, by simpa using hGet⟩
+
+private theorem packRuntimeInputPlan_slots_mono
+    (inps : List DagAneInput) (nodes : List DagAneNode) :
+    SlotsMono (packRuntimeInputPlan inps nodes).packedSlots := by
+  unfold packRuntimeInputPlan packRuntimeInputPlanList
+  dsimp only
+  by_cases hLe : (inps.filter (!·.isStatic)).length ≤
+      if (!(inps.filter (·.isStatic)).isEmpty) = true then 2 else 3
+  · simp only [hLe, ↓reduceIte]; trivial
+  · simp only [hLe, ↓reduceIte]; exact layoutPackedRuntimeSlotsAux_mono _ _
+
+private theorem packRuntimeInputPlan_not_packed_of_raw_le_3
+    (inps : List DagAneInput) (nodes : List DagAneNode)
+    (hRaw : rawPhysicalInputCount inps.toArray ≤ 3) :
+    (packRuntimeInputPlan inps nodes).isPacked = false ∧
+    (packRuntimeInputPlan inps nodes).unpackedInputIds = [] := by
+  unfold rawPhysicalInputCount at hRaw
+  have hRtLen : (inps.filter (!·.isStatic)).length = (runtimeDagInputs inps.toArray).size := by
+    rw [runtimeDagInputs, ← Array.length_toList, Array.toList_filter, List.toList_toArray]
+  have hStEmpty : (inps.filter (·.isStatic)).isEmpty = (staticDagInputs inps.toArray).isEmpty := by
+    have hL : (inps.filter (·.isStatic)).length = (staticDagInputs inps.toArray).size := by
+      rw [staticDagInputs, ← Array.length_toList, Array.toList_filter, List.toList_toArray]
+    cases h1 : (inps.filter (·.isStatic)) with
+    | nil =>
+      rw [h1] at hL; simp only [List.length_nil] at hL
+      simp [Array.isEmpty, ← hL]
+    | cons _ _ =>
+      rw [h1] at hL; simp only [List.length_cons] at hL
+      have hPos : (staticDagInputs inps.toArray).size ≠ 0 := by omega
+      simp [Array.isEmpty, hPos]
+  unfold packRuntimeInputPlan packRuntimeInputPlanList
+  dsimp only
+  rw [hRtLen, hStEmpty]
+  cases hSt : (staticDagInputs inps.toArray).isEmpty <;> rw [hSt] at hRaw
+  · simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte] at hRaw ⊢
+    have hLe : (runtimeDagInputs inps.toArray).size ≤ 2 := by omega
+    simp [hLe]
+  · simp only [Bool.not_true, ↓reduceIte] at hRaw ⊢
+    have hLe : (runtimeDagInputs inps.toArray).size ≤ 3 := by omega
+    simp [hLe]
+
+private theorem packRuntimeInputPlan_physCount
+    (inputs : Array DagAneInput) (nodes : List DagAneNode) :
+    let plan := packRuntimeInputPlan inputs.toList nodes
+    let stEmpty := (staticDagInputs inputs).isEmpty
+    (plan.isPacked = false →
+      physicalInputCount inputs = (runtimeDagInputs inputs).size + (if stEmpty then 0 else 1)) ∧
+    (plan.isPacked = true →
+      physicalInputCount inputs = plan.dedicatedRtIdxs.length + 1 + (if stEmpty then 0 else 1)) := by
+  have hRtLen : (inputs.toList.filter (!·.isStatic)).length = (runtimeDagInputs inputs).size := by
+    rw [runtimeDagInputs, ← Array.length_toList, Array.toList_filter]
+  have hStEmpty : (inputs.toList.filter (·.isStatic)).isEmpty = (staticDagInputs inputs).isEmpty := by
+    have hL : (inputs.toList.filter (·.isStatic)).length = (staticDagInputs inputs).size := by
+      rw [staticDagInputs, ← Array.length_toList, Array.toList_filter]
+    cases h1 : (inputs.toList.filter (·.isStatic)) with
+    | nil =>
+      rw [h1] at hL; simp only [List.length_nil] at hL
+      simp [Array.isEmpty, ← hL]
+    | cons _ _ =>
+      rw [h1] at hL; simp only [List.length_cons] at hL
+      have hPos : (staticDagInputs inputs).size ≠ 0 := by omega
+      simp [Array.isEmpty, hPos]
+  dsimp only
+  unfold packRuntimeInputPlan packRuntimeInputPlanList physicalInputCount
+  dsimp only
+  rw [hRtLen, hStEmpty]
+  by_cases hLe : (runtimeDagInputs inputs).size ≤ if (!(staticDagInputs inputs).isEmpty) = true then 2 else 3
+  · simp only [hLe, ↓reduceIte]
+    refine ⟨fun _ => ?_, (fun h => by cases h)⟩
+    cases hSt : (staticDagInputs inputs).isEmpty <;> (
+      rw [hSt] at hLe
+      simp only [Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte] at hLe ⊢
+      by_cases hRt0 : (runtimeDagInputs inputs).size = 0 <;> simp [hRt0] <;> omega)
+  · simp only [hLe, ↓reduceIte]
+    refine ⟨(fun h => by cases h), fun _ => ?_⟩
+    rw [length_sortNatAsc, List.length_map, List.length_take, length_sortDedicatedCands,
+      List.length_map, List.length_zipIdx, hRtLen]
+    cases hSt : (staticDagInputs inputs).isEmpty <;> (
+      rw [hSt] at hLe
+      simp only [Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte] at hLe ⊢
+      by_cases hRt0 : (runtimeDagInputs inputs).size = 0 <;> simp [hRt0] <;> omega)
+
+private theorem blitSurfaceSlots_packed_getD_slot
+    {rtSurfs : Array (Machine.Surface UInt16)}
+    {slots : List PackedRuntimeSlot} {dst : Machine.Surface UInt16}
+    {sl : PackedRuntimeSlot} {t : Tensor UInt16 sl.inp.dims}
+    (hMono : SlotsMono slots)
+    (hMem : sl ∈ slots)
+    (hOff64 : sl.byteOff % 64 = 0)
+    (hBound : sl.byteOff + surfSpan sl.inp.dims ≤ 2 * dst.size)
+    (hRtSurf : rtSurfs.getD sl.rtIdx #[] = surfaceOf sl.inp.dims t)
+    (ch : Fin sl.inp.dims.c) (r : Fin sl.inp.dims.h) (col : Fin sl.inp.dims.w) :
+    (blitSurfaceSlots dst (slots.map fun s => (s.byteOff, rtSurfs.getD s.rtIdx #[]))).getD
+      (({ layout := .chw, base := sl.byteOff, chanStride := surfPlane sl.inp.dims,
+          rowStride := surfRow sl.inp.dims } : MemPort).offset ch.val r.val col.val / 2) none =
+      some (t ch r col) := by
+  induction slots generalizing dst with
+  | nil => cases hMem
+  | cons hd tl ih =>
+    rcases hMono with ⟨hHdLt, hTlMono⟩
+    simp only [List.map_cons, blitSurfaceSlots]
+    rcases List.mem_cons.mp hMem with rfl | hInTl
+    · have hcol : 2 * col.val < surfRow sl.inp.dims :=
+        Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left col.isLt Nat.two_pos) (alignUp64_ge _)
+      have hrc : r.val * surfRow sl.inp.dims + 2 * col.val < surfPlane sl.inp.dims :=
+        mul_add_lt_mul r.isLt hcol
+      have hAssoc : surfOffset sl.inp.dims ch.val r.val col.val =
+          ch.val * surfPlane sl.inp.dims + (r.val * surfRow sl.inp.dims + 2 * col.val) :=
+        Nat.add_assoc _ _ _
+      have hlt : surfOffset sl.inp.dims ch.val r.val col.val < surfSpan sl.inp.dims :=
+        hAssoc ▸ mul_add_lt_mul ch.isLt hrc
+      let pSlot : MemPort := { layout := .chw, base := sl.byteOff, chanStride := surfPlane sl.inp.dims, rowStride := surfRow sl.inp.dims }
+      have hOffEq : pSlot.offset ch.val r.val col.val =
+          sl.byteOff + surfOffset sl.inp.dims ch.val r.val col.val := by
+        simp only [pSlot, MemPort.offset, surfOffset, Nat.add_assoc]
+      have hEvO : surfOffset sl.inp.dims ch.val r.val col.val % 2 = 0 :=
+        surfOffset_even sl.inp.dims ch.val r.val col.val
+      have hSpEv : surfSpan sl.inp.dims % 2 = 0 := mul_mod_zero_of_right (surfPlane_dvd_2 _)
+      have hWOff : (sl.byteOff + surfOffset sl.inp.dims ch.val r.val col.val) / 2 =
+          sl.byteOff / 2 + surfOffset sl.inp.dims ch.val r.val col.val / 2 := by omega
+      have hKeep : ∀ p ∈ tl.map (fun s => (s.byteOff, rtSurfs.getD s.rtIdx #[])),
+          (sl.byteOff + surfOffset sl.inp.dims ch.val r.val col.val) / 2 < p.1 / 2 := by
+        intro p hp
+        rcases List.mem_map.mp hp with ⟨sl', hsl', rfl⟩
+        have hLe := hHdLt sl' hsl'
+        omega
+      rw [hOffEq, blitSurfaceSlots_getD_of_lt hKeep, hRtSurf]
+      have hSzSrc : (surfaceOf sl.inp.dims t).size = surfSpan sl.inp.dims / 2 := by
+        unfold surfaceOf; exact Array.size_ofFn
+      rw [writeSurfaceSlice_getD_in (by omega) (by rw [hSzSrc]; omega) (by omega)]
+      have hSub : (sl.byteOff + surfOffset sl.inp.dims ch.val r.val col.val) / 2 - sl.byteOff / 2 =
+          surfOffset sl.inp.dims ch.val r.val col.val / 2 := by omega
+      rw [hSub]
+      have hSurf := surfaceOf_getD_inputPort sl.inp.dims t ch r col
+      simpa only [MemPort.offset, surfOffset, Nat.zero_add] using hSurf
+    · exact ih hTlMono hInTl (by rw [writeSurfaceSlice_size]; exact hBound)
+
+private theorem packRuntimeInputSurface_getD_slot
+    {inps : List DagAneInput} {nodes : List DagAneNode}
+    {rtSurfs : Array (Machine.Surface UInt16)}
+    {sl : PackedRuntimeSlot} {t : Tensor UInt16 sl.inp.dims}
+    (hMem : sl ∈ (packRuntimeInputPlan inps nodes).packedSlots)
+    (hOff64 : sl.byteOff % 64 = 0)
+    (hBound : sl.byteOff + surfSpan sl.inp.dims ≤ surfSpan (packRuntimeInputPlan inps nodes).packedSurfDims)
+    (hRtSurf : rtSurfs.getD sl.rtIdx #[] = surfaceOf sl.inp.dims t)
+    (ch : Fin sl.inp.dims.c) (r : Fin sl.inp.dims.h) (col : Fin sl.inp.dims.w) :
+    (packRuntimeInputSurface (packRuntimeInputPlan inps nodes) rtSurfs).getD
+      (({ layout := .chw, base := sl.byteOff, chanStride := surfPlane sl.inp.dims,
+          rowStride := surfRow sl.inp.dims } : MemPort).offset ch.val r.val col.val / 2) none =
+      some (t ch r col) := by
+  unfold packRuntimeInputSurface
+  have hSzZero : (zeroSurface (surfSpan (packRuntimeInputPlan inps nodes).packedSurfDims)).size =
+      surfSpan (packRuntimeInputPlan inps nodes).packedSurfDims / 2 := Array.size_replicate
+  have hSpEv : surfSpan (packRuntimeInputPlan inps nodes).packedSurfDims % 2 = 0 :=
+    mul_mod_zero_of_right (surfPlane_dvd_2 _)
+  exact blitSurfaceSlots_packed_getD_slot
+    (packRuntimeInputPlan_slots_mono inps nodes) hMem hOff64
+    (by rw [hSzZero]; omega) hRtSurf ch r col
+
+private theorem initDedicatedRuntimeDagLoc_props {inputsNormed : Bool} {rtArr : Array DagAneInput} :
+    ∀ {ss : List ValidatedSurface} {idxs : List Nat} {loc : LiveLocMap},
+      initDedicatedRuntimeDagLoc inputsNormed rtArr ss idxs = .ok loc →
+      ∃ hLen : ss.length = idxs.length,
+        (∀ (k : Nat) (hk : k < idxs.length),
+          ∃ (hrt : idxs[k] < rtArr.size),
+            (ss[k]'(hLen.symm ▸ hk)).span.toNat = surfSpan rtArr[idxs[k]].dims) ∧
+        (∀ v reg d normed, (v, reg, d, normed) ∈ loc →
+          ∃ (k : Nat) (hk : k < idxs.length) (hrt : idxs[k] < rtArr.size),
+            rtArr[idxs[k]].id = v ∧ rtArr[idxs[k]].dims = d ∧
+            reg = inputSurfRegion (ss[k]'(hLen.symm ▸ hk)) d ∧ normed = inputsNormed) := by
+  intro ss
+  induction ss with
+  | nil =>
+    intro idxs loc h
+    cases idxs with
+    | cons _ _ => cases h
+    | nil => cases h; exact ⟨rfl, fun _ hk => (by cases hk), fun _ _ _ _ hm => (by cases hm)⟩
+  | cons s ss ih =>
+    intro idxs loc h
+    cases idxs with
+    | nil => cases h
+    | cons rtIdx idxs =>
+      unfold initDedicatedRuntimeDagLoc at h
+      refine ereqSome h fun inp hGet h1 => eguardBeq h1 fun hSpan h2 =>
+        ebind h2 fun rest hRest hPure => ?_
+      cases hPure; clear h h1 h2
+      have hRtLt : rtIdx < rtArr.size := by
+        cases Nat.lt_or_ge rtIdx rtArr.size with
+        | inl hlt => exact hlt
+        | inr hge => rw [Array.getElem?_eq_none hge] at hGet; cases hGet
+      have hInpEq : rtArr[rtIdx]'hRtLt = inp := by
+        rw [Array.getElem?_eq_getElem hRtLt, Option.some.injEq] at hGet; exact hGet
+      rcases ih hRest with ⟨hLen, hSpRest, hLocRest⟩
+      refine ⟨by simp only [List.length_cons, hLen], fun k hk => ?_, fun v reg d normed hm => ?_⟩
+      · cases k with
+        | zero => exact ⟨hRtLt, by simpa only [List.getElem_cons_zero, hInpEq] using hSpan⟩
+        | succ k' =>
+          obtain ⟨hrt', hsp'⟩ := hSpRest k' (Nat.lt_of_succ_lt_succ hk)
+          exact ⟨hrt', hsp'⟩
+      · rcases List.mem_cons.mp hm with heq | hm'
+        · cases heq
+          exact ⟨0, Nat.zero_lt_succ _, hRtLt, congrArg DagAneInput.id hInpEq,
+            congrArg DagAneInput.dims hInpEq, rfl, rfl⟩
+        · obtain ⟨k', hk', hrt', hid', hd', hreg', hnorm'⟩ := hLocRest v reg d normed hm'
+          exact ⟨k' + 1, Nat.succ_lt_succ hk', hrt', hid', hd', hreg', hnorm'⟩
+
+private theorem initPackedRuntimeDagLoc_props {inputsNormed : Bool} {packedSurf : ValidatedSurface} :
+    ∀ {slots : List PackedRuntimeSlot} {loc : LiveLocMap},
+      initPackedRuntimeDagLoc inputsNormed packedSurf slots = .ok loc →
+      ∀ v reg d normed, (v, reg, d, normed) ∈ loc →
+        ∃ sl ∈ slots,
+          sl.inp.id = v ∧ sl.inp.dims = d ∧
+          sl.byteOff % 64 = 0 ∧ sl.byteOff + surfSpan d ≤ packedSurf.span.toNat ∧
+          reg = inputSurfRegionAt packedSurf d sl.byteOff ∧ normed = inputsNormed := by
+  intro slots
+  induction slots with
+  | nil => intro _ h; cases h; intro _ _ _ _ hm; cases hm
+  | cons sl rest ih =>
+    intro loc h
+    unfold initPackedRuntimeDagLoc at h
+    refine eguard h fun hSlotOk h1 => ebind h1 fun restLoc hRest hPure => ?_
+    cases hPure; clear h h1
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlotOk
+    intro v reg d normed hm
+    rcases List.mem_cons.mp hm with heq | hm'
+    · cases heq
+      exact ⟨sl, List.mem_cons_self .., rfl, rfl, hSlotOk.1.1, hSlotOk.2, rfl, rfl⟩
+    · obtain ⟨sl', hm', hid', hd', h64', hbnd', hreg', hnorm'⟩ := ih hRest v reg d normed hm'
+      exact ⟨sl', List.mem_cons_of_mem _ hm', hid', hd', h64', hbnd', hreg', hnorm'⟩
 
 theorem mem_zip_ofFn_find {n : Nat} (ss : List ValidatedSurface)
     (f : Fin n → DagAneInput) (g : (i : Fin n) → Tensor UInt16 (f i).dims) (hlen : ss.length = n) :
@@ -2825,12 +3615,14 @@ private theorem initEnv_dom_aux {n : Nat} (f : Fin n → DagAneInput)
 theorem initDagEnv_dom (desc : DagAneDesc) (xs : desc.Inputs) (k : ValueId) :
     (lookupDagVal (initDagEnv desc xs) k).isSome =
     (lookupShape (dagInputShapeEnv desc.inputs.toList) k).isSome := by
-  rw [array_toList_eq_ofFn]; exact initEnv_dom_aux (fun i => desc.inputs[i.val]'i.isLt) xs k
+  rw [array_toList_eq_ofFn]
+  exact initEnv_dom_aux (fun i => desc.inputs[i.val]'i.isLt) (fun i => dagInputTensor desc.inputs xs i) k
 
 theorem initMultiDagEnv_dom (desc : MultiDagAneDesc) (xs : desc.Inputs) (k : ValueId) :
     (lookupDagVal (initMultiDagEnv desc xs) k).isSome =
     (lookupShape (dagInputShapeEnv desc.inputs.toList) k).isSome := by
-  rw [array_toList_eq_ofFn]; exact initEnv_dom_aux (fun i => desc.inputs[i.val]'i.isLt) xs k
+  rw [array_toList_eq_ofFn]
+  exact initEnv_dom_aux (fun i => desc.inputs[i.val]'i.isLt) (fun i => dagInputTensor desc.inputs xs i) k
 
 theorem initMultiDagEnv_shapesMatch (desc : MultiDagAneDesc) (xs : desc.Inputs) :
     EnvShapesMatch (dagInputShapeEnv desc.inputs.toList) (initMultiDagEnv desc xs) := by
@@ -2849,7 +3641,7 @@ theorem initMultiDagEnv_shapesMatch (desc : MultiDagAneDesc) (xs : desc.Inputs) 
       | false => rw [hEq] at hl; exact ih (fun i => f i.succ) (fun i => g i.succ) v d hl
   intro v d hl
   rw [array_toList_eq_ofFn] at hl
-  exact hAux (fun i => desc.inputs[i.val]'i.isLt) xs v d hl
+  exact hAux (fun i => desc.inputs[i.val]'i.isLt) (fun i => dagInputTensor desc.inputs xs i) v d hl
 
 theorem all_inputSurf_size_eq
     {info : HwxInfo} {inputs : Array DagAneInput}
@@ -2910,43 +3702,849 @@ theorem init_inputSurf_lookup
       find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hSurfMem]
   exact ⟨i, hd, hid, lookupDagVal_of_mem_nodup hEnvNd hEnvMem, hReadBuf⟩
 
-private theorem init_dag_progState
-    {info : HwxInfo} {out0 : ValidatedSurface} {inputs : Array DagAneInput}
-    {inputsNormed : Bool} {loc0 : LiveLocMap}
-    (xs : (i : Fin inputs.size) → Tensor UInt16 (inputs[i.val]'i.isLt).dims)
-    (hInSz : (info.surfaces.filter (·.direction == .input)).size = inputs.size)
+private theorem sigma_cast_eq {α : Type} {P : α → Type} {a b : α} (h : a = b) (x : P a) :
+    (⟨b, h ▸ x⟩ : Sigma P) = ⟨a, x⟩ := by
+  subst h; rfl
+
+private theorem list_filter_of_all_true {α : Type} {p : α → Bool} :
+    ∀ {l : List α}, (∀ x ∈ l, p x = true) → l.filter p = l
+  | [], _ => rfl
+  | x :: xs, h => by
+    simp only [List.filter_cons, h x (List.mem_cons_self ..), ↓reduceIte]
+    exact congrArg (x :: ·) (list_filter_of_all_true fun y hy => h y (List.mem_cons_of_mem _ hy))
+
+private theorem list_take_append_of_le {α : Type} :
+    ∀ {n : Nat} {l1 l2 : List α}, n ≤ l1.length → (l1 ++ l2).take n = l1.take n
+  | 0, _, _, _ => rfl
+  | _ + 1, [], _, h => by simp at h
+  | n + 1, x :: xs, l2, h => by
+    simp only [List.cons_append, List.take_succ_cons]
+    exact congrArg (x :: ·) (list_take_append_of_le (Nat.le_of_succ_le_succ h))
+
+private theorem dagInputTensor_runtime_eq
+    {inputs : Array DagAneInput}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (hOrd : runtimeBeforeStatic inputs.toList = true)
+    (j : Fin (runtimeDagInputs inputs).size) :
+    ∃ (hjLt : j.val < inputs.size),
+      inputs[j.val]'hjLt = (runtimeDagInputs inputs)[j] ∧
+      (⟨(inputs[j.val]'hjLt).dims, dagInputTensor inputs xs ⟨j.val, hjLt⟩⟩ : DagVal) =
+        ⟨(runtimeDagInputs inputs)[j].dims, xs j⟩ := by
+  have hSplit := runtimeBeforeStatic_split hOrd
+  have hRtList : (runtimeDagInputs inputs).toList = inputs.toList.filter (!·.isStatic) := by
+    simp only [runtimeDagInputs, Array.toList_filter]
+  have hRtLen : (runtimeDagInputs inputs).size = (inputs.toList.filter (!·.isStatic)).length := by
+    rw [← Array.length_toList, hRtList]
+  have hjIn : j.val < inputs.size := by
+    have hLenEq : inputs.toList.length = (inputs.toList.filter (!·.isStatic)).length +
+        (inputs.toList.filter (·.isStatic)).length := by
+      rw [← List.length_append, ← hSplit]
+    rw [Array.length_toList] at hLenEq; omega
+  have hElemEq : inputs[j.val]'hjIn = (runtimeDagInputs inputs)[j] := by
+    have h1 : inputs[j.val]'hjIn = inputs.toList[j.val]'hjIn := rfl
+    have h2 : (runtimeDagInputs inputs)[j] = (inputs.toList.filter (!·.isStatic))[j.val]'(hRtLen ▸ j.isLt) := by
+      have : (runtimeDagInputs inputs)[j] = (runtimeDagInputs inputs).toList[j.val]'j.isLt := rfl
+      rw [this]; simp only [hRtList]
+    rw [h1, h2]
+    have h3 : inputs.toList[j.val]'hjIn =
+        (inputs.toList.filter (!·.isStatic) ++ inputs.toList.filter (·.isStatic))[j.val]'(hSplit ▸ hjIn) := by
+      simp only [← hSplit]
+    rw [h3, List.getElem_append_left (hRtLen ▸ j.isLt)]
+  have hNotSt : (inputs[j.val]'hjIn).staticData? = none := by
+    have hMem : (inputs[j.val]'hjIn) ∈ inputs.toList.filter (!·.isStatic) := by
+      rw [hElemEq, ← hRtList]; exact Array.getElem_mem_toList j.isLt
+    have hF := (List.mem_filter.mp hMem).2
+    simp only [DagAneInput.isStatic, Bool.not_eq_true'] at hF
+    cases hsd : (inputs[j.val]'hjIn).staticData? with
+    | none => rfl
+    | some _ => rw [hsd] at hF; cases hF
+  have hTakeLen : ((inputs.toList.take j.val).filter (!·.isStatic)).length = j.val := by
+    have hLe : j.val ≤ (inputs.toList.filter (!·.isStatic)).length := Nat.le_of_lt (hRtLen ▸ j.isLt)
+    have hTake : inputs.toList.take j.val = (inputs.toList.filter (!·.isStatic)).take j.val :=
+      (congrArg (List.take j.val) hSplit).trans (list_take_append_of_le hLe)
+    rw [hTake, list_filter_of_all_true]
+    · rw [List.length_take, Nat.min_eq_left hLe]
+    · intro x hx
+      exact (List.mem_filter.mp (List.mem_of_mem_take hx)).2
+  refine ⟨hjIn, hElemEq, ?_⟩
+  unfold dagInputTensor
+  split
+  · rename_i ws hWs
+    have hWs' : (inputs[j.val]'hjIn).staticData? = some ws := hWs
+    rw [hNotSt] at hWs'; cases hWs'
+  · rename_i hNone
+    dsimp only
+    have hCast : ∀ {a b : DagAneInput} (h : a = b) (x : Tensor UInt16 a.dims),
+        (⟨b.dims, h ▸ x⟩ : DagVal) = ⟨a.dims, x⟩ := fun h _ => by subst h; rfl
+    change (⟨(inputs[j.val]'hjIn).dims, _⟩ : DagVal) = _
+    rw [hCast _ _]
+    have hFinEq : (⟨((inputs.toList.take j.val).filter (!·.isStatic)).length,
+        (by rw [hTakeLen]; exact j.isLt)⟩ : Fin (runtimeDagInputs inputs).size) = j := Fin.ext hTakeLen
+    exact congrArg (fun k : Fin (runtimeDagInputs inputs).size => (⟨(runtimeDagInputs inputs)[k].dims, xs k⟩ : DagVal)) hFinEq
+
+private theorem dagInputTensor_static_eq
+    {inputs : Array DagAneInput}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (i : Fin inputs.size) {ws : Array UInt16}
+    (hSt : inputs[i].staticData? = some ws) :
+    dagInputTensor inputs xs i = wordsToTensor inputs[i].dims ws := by
+  unfold dagInputTensor
+  split
+  · rename_i ws' hWs'; rw [hSt] at hWs'; cases hWs'; rfl
+  · rename_i hNone; rw [hSt] at hNone; cases hNone
+
+private theorem lookupDagVal_ofFn_static
+    {inputs : Array DagAneInput}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (hIdNd : (inputs.toList.map (·.id)).Nodup)
+    {i : Nat} (hiArr : i < inputs.size) {inp : DagAneInput} {ws : Array UInt16}
+    (hEqI : inputs[i]'hiArr = inp) (hWs : inp.staticData? = some ws) :
+    lookupDagVal
+      (List.ofFn fun k : Fin inputs.size => (inputs[k].id, (⟨inputs[k].dims, dagInputTensor inputs xs k⟩ : DagVal)))
+      inp.id = some ⟨inp.dims, wordsToTensor inp.dims ws⟩ := by
+  have hEnvNd : ((List.ofFn fun k : Fin inputs.size =>
+      (inputs[k].id, (⟨inputs[k].dims, dagInputTensor inputs xs k⟩ : DagVal))).map Prod.fst).Nodup := by
+    rw [array_toList_eq_ofFn inputs, List.map_ofFn] at hIdNd
+    simpa only [List.map_ofFn, Function.comp_def, Fin.getElem_fin] using hIdNd
+  let idx : Fin inputs.size := ⟨i, hiArr⟩
+  have hEqIdx : inputs[idx] = inp := hEqI
+  have hStI : inputs[idx].staticData? = some ws := hEqIdx ▸ hWs
+  have hDT := dagInputTensor_static_eq xs idx hStI
+  have hMemEnv : (inputs[idx].id, (⟨inputs[idx].dims, dagInputTensor inputs xs idx⟩ : DagVal)) ∈
+      List.ofFn fun k : Fin inputs.size => (inputs[k].id, (⟨inputs[k].dims, dagInputTensor inputs xs k⟩ : DagVal)) :=
+    List.mem_ofFn.mpr ⟨idx, rfl⟩
+  rw [hDT] at hMemEnv
+  have hPairEq : (inputs[idx].id, (⟨inputs[idx].dims, wordsToTensor inputs[idx].dims ws⟩ : DagVal)) =
+      (inp.id, (⟨inp.dims, wordsToTensor inp.dims ws⟩ : DagVal)) := by
+    rw [hEqIdx]
+  rw [hPairEq] at hMemEnv
+  exact lookupDagVal_of_mem_nodup hEnvNd hMemEnv
+
+private theorem lookupDagVal_ofFn_runtime
+    {inputs : Array DagAneInput}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (hIdNd : (inputs.toList.map (·.id)).Nodup)
+    (hOrd : runtimeBeforeStatic inputs.toList = true)
+    (j : Fin (runtimeDagInputs inputs).size) :
+    lookupDagVal
+      (List.ofFn fun k : Fin inputs.size => (inputs[k].id, (⟨inputs[k].dims, dagInputTensor inputs xs k⟩ : DagVal)))
+      (runtimeDagInputs inputs)[j].id = some ⟨(runtimeDagInputs inputs)[j].dims, xs j⟩ := by
+  have hEnvNd : ((List.ofFn fun k : Fin inputs.size =>
+      (inputs[k].id, (⟨inputs[k].dims, dagInputTensor inputs xs k⟩ : DagVal))).map Prod.fst).Nodup := by
+    rw [array_toList_eq_ofFn inputs, List.map_ofFn] at hIdNd
+    simpa only [List.map_ofFn, Function.comp_def, Fin.getElem_fin] using hIdNd
+  obtain ⟨hjLt, hInEq, hSigEq⟩ := dagInputTensor_runtime_eq xs hOrd j
+  let idx : Fin inputs.size := ⟨j.val, hjLt⟩
+  have hMemEnv : (inputs[idx].id, (⟨inputs[idx].dims, dagInputTensor inputs xs idx⟩ : DagVal)) ∈
+      List.ofFn fun k : Fin inputs.size => (inputs[k].id, (⟨inputs[k].dims, dagInputTensor inputs xs k⟩ : DagVal)) :=
+    List.mem_ofFn.mpr ⟨idx, rfl⟩
+  have hPairEq : (inputs[idx].id, (⟨inputs[idx].dims, dagInputTensor inputs xs idx⟩ : DagVal)) =
+      ((runtimeDagInputs inputs)[j].id, (⟨(runtimeDagInputs inputs)[j].dims, xs j⟩ : DagVal)) := by
+    have hId : inputs[idx].id = (runtimeDagInputs inputs)[j].id := congrArg DagAneInput.id hInEq
+    exact Prod.ext hId hSigEq
+  rw [hPairEq] at hMemEnv
+  exact lookupDagVal_of_mem_nodup hEnvNd hMemEnv
+
+private theorem array_eq_push_getElem_lt {α : Type} {s a : Array α} {x : α}
+    (hEq : s = a.push x) {k : Nat} (hk : k < a.size) (hks : k < s.size) :
+    s[k]'hks = a[k]'hk := by
+  subst hEq; exact Array.getElem_push_lt hk
+
+private theorem array_eq_push_getElem_end {α : Type} {s a : Array α} {x : α}
+    (hEq : s = a.push x) {k : Nat} (hk : k = a.size) (hks : k < s.size) :
+    s[k]'hks = x := by
+  subst hEq; subst hk; exact Array.getElem_push_eq (xs := a)
+
+private theorem init_dag_progState_withStatic
+    {info : HwxInfo} {out0 constSurf : ValidatedSurface} {inputs : Array DagAneInput}
+    {inputsNormed : Bool} {rtLoc stLoc : LiveLocMap}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (hInSz : (info.surfaces.filter (·.direction == .input)).size = physicalInputCount inputs)
     (hOutEq : info.surfaces.filter (·.direction == .output) = #[out0])
-    (hInNdB : decide ((info.surfaces.filter (·.direction == .input)).map (·.sect.addr)).toList.Nodup = true)
+    (hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup)
     (hIdNd : (inputs.toList.map (·.id)).Nodup)
     (hInPos : ∀ inp ∈ inputs.toList, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w)
-    (hLoc0 : initDagLoc inputsNormed (info.surfaces.filter (·.direction == .input)).toList inputs.toList = .ok loc0)
-    (hNorm : inputsNormed = true → ∀ (i : Fin inputs.size), TensorNormed (inputs[i.val]'i.isLt).dims (xs i)) :
-    let surfs := Array.ofFn fun i : Fin inputs.size => surfaceOf (inputs[i.val]'i.isLt).dims (xs i)
+    (hOrd : runtimeBeforeStatic inputs.toList = true)
+    (_hStArrE : (staticDagInputs inputs).isEmpty = false)
+    (hInsLen : (info.surfaces.filter (·.direction == .input)).toList.length =
+      (inputs.toList.filter (!·.isStatic)).length + 1)
+    (hConstSurf : (info.surfaces.filter (·.direction == .input)).toList[(inputs.toList.filter (!·.isStatic)).length]? =
+      some constSurf)
+    (hConstSpan : constSurf.span.toNat =
+      surfSpan (packedConstSurfDims (layoutStaticSlots (inputs.toList.filter (·.isStatic))).2))
+    (hRtLoc : initRuntimeDagLoc inputsNormed
+      ((info.surfaces.filter (·.direction == .input)).toList.take (inputs.toList.filter (!·.isStatic)).length)
+      (inputs.toList.filter (!·.isStatic)) = .ok rtLoc)
+    (hStLoc : initStaticDagLoc constSurf
+      (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1
+      (inputs.toList.filter (·.isStatic)) = .ok stLoc)
+    (hNorm : inputsNormed = true →
+      ∀ (i : Fin (runtimeDagInputs inputs).size), TensorNormed (runtimeDagInputs inputs)[i].dims (xs i)) :
+    let rtSurfs := Array.ofFn fun i : Fin (runtimeDagInputs inputs).size =>
+      surfaceOf (runtimeDagInputs inputs)[i].dims (xs i)
+    let surfs := rtSurfs.push (packStaticConstSurface (staticDagInputs inputs).toList)
     let st0 : ProgState := {
       inputs := (info.surfaces.filter (·.direction == .input)).zip surfs
       outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
       l2 := #[], scratch := #[]
     }
+    surfs.size = (info.surfaces.filter (·.direction == .input)).size ∧
     ((info.surfaces.filter (·.direction == .input)).zip surfs).all
       (fun p => p.2.size == p.1.span.toNat / 2) = true ∧
     LiveStateMatch out0
-      (List.ofFn fun i : Fin inputs.size => ((inputs[i.val]'i.isLt).id, (⟨(inputs[i.val]'i.isLt).dims, xs i⟩ : DagVal)))
+      (List.ofFn fun i : Fin inputs.size => (inputs[i].id, (⟨inputs[i].dims, dagInputTensor inputs xs i⟩ : DagVal)))
+      (rtLoc ++ stLoc) st0 := by
+  intro rtSurfs surfs st0
+  have hRtList : (runtimeDagInputs inputs).toList = inputs.toList.filter (!·.isStatic) := by
+    simp only [runtimeDagInputs, Array.toList_filter]
+  have hStList : (staticDagInputs inputs).toList = inputs.toList.filter (·.isStatic) := by
+    simp only [staticDagInputs, Array.toList_filter]
+  have hRtSz : (runtimeDagInputs inputs).size = (inputs.toList.filter (!·.isStatic)).length := by
+    rw [← Array.length_toList, hRtList]
+  have hInSurfsSz : (info.surfaces.filter (·.direction == .input)).size = (runtimeDagInputs inputs).size + 1 := by
+    simpa only [Array.length_toList, hRtSz] using hInsLen
+  have hSurfsSz : surfs.size = (info.surfaces.filter (·.direction == .input)).size := by
+    rw [hInSurfsSz]; dsimp only [surfs, rtSurfs]
+    simp only [Array.size_push, Array.size_ofFn]
+  have hOutMatch : ∃ y, st0.outputs = #[(out0, y)] :=
+    ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutEq, Array.map_singleton]⟩
+  rcases initRuntimeDagLoc_props hRtLoc with ⟨hLenRt, hSpansRt, hLocRt⟩
+  have hLocSt := initStaticDagLoc_props hStLoc
+  have hPscSz : (packStaticConstSurface (staticDagInputs inputs).toList).size =
+      surfSpan (packedConstSurfDims (layoutStaticSlots (staticDagInputs inputs).toList).2) / 2 := by
+    unfold packStaticConstSurface decodeBytesToSurface encodeStaticConstSurfaceBytes
+    simp only [ByteArray.size, Array.size_ofFn]
+  have hSurfsEq : surfs = rtSurfs.push (packStaticConstSurface (staticDagInputs inputs).toList) := rfl
+  let inSurfs := info.surfaces.filter (·.direction == .input)
+  have hSurfsSz' : surfs.size = inSurfs.size := hSurfsSz
+  have hTakeLen : (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).length =
+      (runtimeDagInputs inputs).size := by
+    have hL : inSurfs.toList.length = (runtimeDagInputs inputs).size + 1 := hInSurfsSz
+    rw [List.length_take, hL, ← hRtSz]; omega
+  have hConstAt : inSurfs[(runtimeDagInputs inputs).size]'(by omega) = constSurf := by
+    have hLt : (inputs.toList.filter (!·.isStatic)).length < inSurfs.toList.length := by
+      have hL : inSurfs.toList.length = (runtimeDagInputs inputs).size + 1 := hInSurfsSz
+      rw [hL, ← hRtSz]; omega
+    rw [List.getElem?_eq_getElem hLt, Option.some.injEq] at hConstSurf
+    have hAt : inSurfs[(inputs.toList.filter (!·.isStatic)).length]'(by omega) = constSurf := hConstSurf
+    simpa only [← hRtSz] using hAt
+  have hRtSurfsSz : rtSurfs.size = (runtimeDagInputs inputs).size := Array.size_ofFn
+  have hPushEnd : surfs[(runtimeDagInputs inputs).size]'(by rw [hSurfsSz', hInSurfsSz]; omega) =
+      packStaticConstSurface (staticDagInputs inputs).toList :=
+    array_eq_push_getElem_end hSurfsEq hRtSurfsSz.symm _
+  have hAllSize : (inSurfs.zip surfs).all (fun p => p.2.size == p.1.span.toNat / 2) = true := by
+    rw [Array.all_eq_true]; intro idx hidx
+    have hIdxLt : idx < (runtimeDagInputs inputs).size + 1 := by
+      rw [Array.size_zip, hSurfsSz', Nat.min_self, hInSurfsSz] at hidx; exact hidx
+    simp only [Array.getElem_zip, beq_iff_eq]
+    by_cases hLt : idx < (runtimeDagInputs inputs).size
+    · have hSurfIdx : surfs[idx]'(by rw [hSurfsSz', hInSurfsSz]; omega) =
+          surfaceOf (runtimeDagInputs inputs)[idx].dims (xs ⟨idx, hLt⟩) := by
+        rw [array_eq_push_getElem_lt hSurfsEq (by rw [hRtSurfsSz]; exact hLt) _]
+        exact Array.getElem_ofFn _
+      rw [hSurfIdx, surfaceOf, Array.size_ofFn]
+      have hZipLt : idx < ((inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).zip
+          (inputs.toList.filter (!·.isStatic))).length := by
+        rw [List.length_zip, hTakeLen, ← hRtSz, Nat.min_self]; exact hLt
+      have hMemPair : (inSurfs[idx]'(by omega), (runtimeDagInputs inputs)[idx]'hLt) ∈
+          (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).zip
+            (inputs.toList.filter (!·.isStatic)) := by
+        have hG := List.getElem_mem hZipLt
+        simp only [List.getElem_zip, List.getElem_take, Array.getElem_toList] at hG
+        simpa only [← hRtList, Array.getElem_toList] using hG
+      rw [(hSpansRt _ _ hMemPair).1]
+    · have hEq : idx = (runtimeDagInputs inputs).size := by omega
+      subst hEq
+      rw [hPushEnd, hConstAt, hPscSz, hStList, hConstSpan]
+  refine ⟨hSurfsSz, hAllSize, hOutMatch, ?_⟩
+  intro v reg d normed hm
+  rcases List.mem_append.mp hm with hmRt | hmSt
+  · obtain ⟨s, hsMem, rfl, rfl⟩ := hLocRt v reg d normed hmRt
+    have hsMem' : (s, { id := v, dims := d }) ∈
+        (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).zip
+          (List.ofFn fun k : Fin (runtimeDagInputs inputs).size => (runtimeDagInputs inputs)[k]) := by
+      have hEqZ : (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).zip
+          (inputs.toList.filter (!·.isStatic)) =
+        (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).zip
+          (List.ofFn fun k : Fin (runtimeDagInputs inputs).size => (runtimeDagInputs inputs)[k]) :=
+        congrArg _ (hRtList.symm.trans (array_toList_eq_ofFn (runtimeDagInputs inputs)))
+      exact hEqZ ▸ hsMem
+    obtain ⟨j, hd, hid, hSurfMem, _⟩ :=
+      mem_zip_ofFn_find (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length)
+        (fun k : Fin (runtimeDagInputs inputs).size => (runtimeDagInputs inputs)[k]) xs
+        hTakeLen hsMem'
+    obtain ⟨hjLt, hInEq, _⟩ := dagInputTensor_runtime_eq xs hOrd j
+    have hPosJ : 0 < (runtimeDagInputs inputs)[j].dims.c ∧
+        0 < (runtimeDagInputs inputs)[j].dims.h ∧
+        0 < (runtimeDagInputs inputs)[j].dims.w :=
+      hInPos _ (hInEq ▸ Array.getElem_mem_toList hjLt)
+    have hValLu := lookupDagVal_ofFn_runtime xs hIdNd hOrd j
+    have hPairMem : (s, surfaceOf (runtimeDagInputs inputs)[j].dims (xs j)) ∈
+        inSurfs.toList.zip surfs.toList := by
+      have hSub : ∀ p ∈ (inSurfs.toList.take (inputs.toList.filter (!·.isStatic)).length).zip rtSurfs.toList,
+          p ∈ inSurfs.toList.zip surfs.toList := by
+        intro p hp
+        obtain ⟨k, hkLt, hpEq⟩ := List.mem_iff_getElem.mp hp
+        rw [List.length_zip] at hkLt
+        have hkRt : k < (runtimeDagInputs inputs).size := by
+          have h2 : k < rtSurfs.toList.length := (Nat.lt_min.mp hkLt).2
+          rwa [Array.length_toList, hRtSurfsSz] at h2
+        have hkZip : k < (inSurfs.toList.zip surfs.toList).length := by
+          rw [List.length_zip, Array.length_toList, Array.length_toList, hSurfsSz, Nat.min_self, hInSurfsSz]; omega
+        rw [← hpEq]
+        have hG := List.getElem_mem hkZip
+        simp only [List.getElem_zip, List.getElem_take, Array.getElem_toList] at hG ⊢
+        have hPush : surfs[k]'(by rw [hSurfsSz, hInSurfsSz]; omega) = rtSurfs[k]'(by rw [hRtSurfsSz]; exact hkRt) :=
+          array_eq_push_getElem_lt hSurfsEq (by rw [hRtSurfsSz]; exact hkRt) _
+        rw [hPush] at hG; exact hG
+      exact hSub _ (by simpa only [rtSurfs, Array.toList_ofFn] using hSurfMem)
+    have hReadBuf : ProgState.readBuf st0 (.inputSurf s.sect.addr s.span.toNat) =
+        .ok (surfaceOf (runtimeDagInputs inputs)[j].dims (xs j)) := by
+      dsimp only [ProgState.readBuf, st0]
+      rw [← Array.find?_toList, Array.toList_zip,
+        find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hPairMem]
+    rw [← hd, ← hid]
+    refine ⟨⟨hPosJ.1, hPosJ.2.1, hPosJ.2.2, inputSurfRegion_stridesOk s _⟩,
+      xs j, hValLu,
+      ⟨surfaceOf _ (xs j), hReadBuf, fun ch r col => ?_⟩,
+      fun hc => hNorm hc j⟩
+    exact surfaceOf_getD_inputPort _ (xs j) ch r col
+  · obtain ⟨inp, ws, inp', off, hInpSt, hid, hd, hWs, hFind, hOff64, hBound, rfl, rfl⟩ :=
+      hLocSt v reg d normed hmSt
+    have hInpMem : inp ∈ inputs.toList := (List.mem_filter.mp hInpSt).1
+    obtain ⟨i, hiLt, hInpEq⟩ := List.mem_iff_getElem.mp hInpMem
+    have hPosI := hInPos inp hInpMem
+    have hStNd : ((inputs.toList.filter (·.isStatic)).map (·.id)).Nodup := by
+      have hSub : (inputs.toList.filter (·.isStatic)).Sublist inputs.toList := List.filter_sublist
+      exact hIdNd.sublist (hSub.map _)
+    have hSlotsNd : (((layoutStaticSlots (inputs.toList.filter (·.isStatic))).1.map Prod.fst).map (·.id)).Nodup := by
+      unfold layoutStaticSlots
+      rw [layoutStaticSlotsAux_map_fst]
+      exact nodup_map_id_sortStaticByAlign hStNd
+    have hSlotFindMem : (inp', off) ∈ (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1 ∧
+        (inp'.id == inp.id) = true := by
+      have hF := List.find?_some hFind
+      exact ⟨List.mem_of_find?_eq_some hFind, hF⟩
+    have hInp'Eq : inp' = inp := by
+      have hMemSort : inp ∈ sortStaticByAlign (inputs.toList.filter (·.isStatic)) :=
+        mem_sortStaticByAlign.mpr hInpSt
+      have hMemFst : inp ∈ (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1.map Prod.fst := by
+        unfold layoutStaticSlots; rw [layoutStaticSlotsAux_map_fst]; exact hMemSort
+      have hMemFst' : inp' ∈ (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1.map Prod.fst :=
+        List.mem_map.mpr ⟨(inp', off), hSlotFindMem.1, rfl⟩
+      have hIdEq : inp'.id = inp.id := beq_iff_eq.mp hSlotFindMem.2
+      have hUniq : ∀ {l : List DagAneInput} {a b : DagAneInput},
+          (l.map (·.id)).Nodup → a ∈ l → b ∈ l → a.id = b.id → a = b := by
+        intro l; induction l with
+        | nil => intro _ _ _ ha; cases ha
+        | cons x xs ih =>
+          intro a b hnd ha hb heq
+          rcases List.nodup_cons.mp hnd with ⟨hxNot, hxsNd⟩
+          rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+          · rfl
+          · exact absurd (List.mem_map.mpr ⟨b, hb', heq.symm⟩) hxNot
+          · exact absurd (List.mem_map.mpr ⟨a, ha', heq⟩) hxNot
+          · exact ih hxsNd ha' hb' heq
+      exact hUniq hSlotsNd hMemFst' hMemFst hIdEq
+    have hSlotMem : (inp, off) ∈ (layoutStaticSlots (staticDagInputs inputs).toList).1 := by
+      rw [hStList, ← hInp'Eq]; exact hSlotFindMem.1
+    have hiArr : i < inputs.size := by rwa [← Array.length_toList]
+    have hValLu := lookupDagVal_ofFn_static xs hIdNd hiArr hInpEq hWs
+    have hConstPairMem : (constSurf, packStaticConstSurface (staticDagInputs inputs).toList) ∈
+        inSurfs.toList.zip surfs.toList := by
+      have hIdxZ : (runtimeDagInputs inputs).size < (inSurfs.toList.zip surfs.toList).length := by
+        rw [List.length_zip, Array.length_toList, Array.length_toList, hSurfsSz, Nat.min_self, hInSurfsSz]; omega
+      have hG := List.getElem_mem hIdxZ
+      simp only [List.getElem_zip, Array.getElem_toList, hConstAt, hPushEnd] at hG
+      exact hG
+    have hReadBuf : ProgState.readBuf st0 (.inputSurf constSurf.sect.addr constSurf.span.toNat) =
+        .ok (packStaticConstSurface (staticDagInputs inputs).toList) := by
+      dsimp only [ProgState.readBuf, st0]
+      rw [← Array.find?_toList, Array.toList_zip,
+        find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hConstPairMem]
+    subst hid; subst hd
+    refine ⟨regionValid_canonChw hPosI hOff64, wordsToTensor inp.dims ws, hValLu,
+      ⟨packStaticConstSurface (staticDagInputs inputs).toList, hReadBuf, fun ch r col => ?_⟩,
+      fun hc => tensorNormed_wordsToTensor hc⟩
+    have hBound' : off + surfSpan inp.dims ≤
+        surfSpan (packedConstSurfDims (layoutStaticSlots (staticDagInputs inputs).toList).2) := by
+      rw [hStList, ← hConstSpan]; exact hBound
+    exact packStaticConstSurface_getD_slot hSlotMem hWs hOff64 hBound' ch r col
+
+private theorem init_dag_progState_packed
+    {info : HwxInfo} {out0 packedSurf : ValidatedSurface} {inputs : Array DagAneInput}
+    {nodes : List DagAneNode} {inputsNormed : Bool} {loc0 : LiveLocMap}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (hInSz : (info.surfaces.filter (·.direction == .input)).size = physicalInputCount inputs)
+    (hOutEq : info.surfaces.filter (·.direction == .output) = #[out0])
+    (hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup)
+    (hIdNd : (inputs.toList.map (·.id)).Nodup)
+    (hInPos : ∀ inp ∈ inputs.toList, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w)
+    (hOrd : runtimeBeforeStatic inputs.toList = true)
+    (hPlanPacked : (packRuntimeInputPlan inputs.toList nodes).isPacked = true)
+    (hPackedSurf : (info.surfaces.filter (·.direction == .input)).toList[(packRuntimeInputPlan inputs.toList nodes).dedicatedRtIdxs.length]? =
+      some packedSurf)
+    (hPackedSpan : packedSurf.span.toNat = surfSpan (packRuntimeInputPlan inputs.toList nodes).packedSurfDims)
+    (hDedLoc : ∃ dedLoc packLoc,
+      initDedicatedRuntimeDagLoc inputsNormed (inputs.toList.filter (!·.isStatic)).toArray
+        ((info.surfaces.filter (·.direction == .input)).toList.take (packRuntimeInputPlan inputs.toList nodes).dedicatedRtIdxs.length)
+        (packRuntimeInputPlan inputs.toList nodes).dedicatedRtIdxs = .ok dedLoc ∧
+      initPackedRuntimeDagLoc inputsNormed packedSurf (packRuntimeInputPlan inputs.toList nodes).packedSlots = .ok packLoc ∧
+      (((staticDagInputs inputs).isEmpty = true ∧ loc0 = dedLoc ++ packLoc) ∨
+       ((staticDagInputs inputs).isEmpty = false ∧
+        ∃ constSurf stLoc,
+          (info.surfaces.filter (·.direction == .input)).toList[(packRuntimeInputPlan inputs.toList nodes).dedicatedRtIdxs.length + 1]? =
+            some constSurf ∧
+          constSurf.span.toNat =
+            surfSpan (packedConstSurfDims (layoutStaticSlots (inputs.toList.filter (·.isStatic))).2) ∧
+          initStaticDagLoc constSurf (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1
+            (inputs.toList.filter (·.isStatic)) = .ok stLoc ∧
+          loc0 = dedLoc ++ packLoc ++ stLoc)))
+    (hNorm : inputsNormed = true →
+      ∀ (i : Fin (runtimeDagInputs inputs).size), TensorNormed (runtimeDagInputs inputs)[i].dims (xs i)) :
+    let rtSurfs := Array.ofFn fun i : Fin (runtimeDagInputs inputs).size =>
+      surfaceOf (runtimeDagInputs inputs)[i].dims (xs i)
+    let surfs := packPhysicalInputSurfaces (packRuntimeInputPlan inputs.toList nodes) (staticDagInputs inputs).toList rtSurfs
+    let st0 : ProgState := {
+      inputs := (info.surfaces.filter (·.direction == .input)).zip surfs
+      outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
+      l2 := #[], scratch := #[]
+    }
+    surfs.size = (info.surfaces.filter (·.direction == .input)).size ∧
+    ((info.surfaces.filter (·.direction == .input)).zip surfs).all
+      (fun p => p.2.size == p.1.span.toNat / 2) = true ∧
+    LiveStateMatch out0
+      (List.ofFn fun i : Fin inputs.size => (inputs[i].id, (⟨inputs[i].dims, dagInputTensor inputs xs i⟩ : DagVal)))
       loc0 st0 := by
-  intro surfs st0
-  rcases initDagLoc_props hLoc0 with ⟨hSpans, hLoc0Mem⟩
+  intro rtSurfs surfs st0
+  let plan := packRuntimeInputPlan inputs.toList nodes
+  let inSurfs := info.surfaces.filter (·.direction == .input)
+  have hRtList : (runtimeDagInputs inputs).toList = inputs.toList.filter (!·.isStatic) := by
+    simp only [runtimeDagInputs, Array.toList_filter]
+  have hStList : (staticDagInputs inputs).toList = inputs.toList.filter (·.isStatic) := by
+    simp only [staticDagInputs, Array.toList_filter]
+  have hRtArrEq : (inputs.toList.filter (!·.isStatic)).toArray = runtimeDagInputs inputs := by
+    rw [← hRtList, Array.toArray_toList]
+  have hPhysCnt := (packRuntimeInputPlan_physCount inputs nodes).2 hPlanPacked
+  have hInSurfsSz : inSurfs.size = plan.dedicatedRtIdxs.length + 1 + (if (staticDagInputs inputs).isEmpty then 0 else 1) := by
+    simpa only [inSurfs, plan] using hInSz.trans hPhysCnt
+  let dedSurfsArr : Array (Machine.Surface UInt16) :=
+    (plan.dedicatedRtIdxs.map fun idx => rtSurfs.getD idx #[]).toArray
+  let packedSurfVal : Machine.Surface UInt16 := packRuntimeInputSurface plan rtSurfs
+  have hDedArrSz : dedSurfsArr.size = plan.dedicatedRtIdxs.length := by
+    simp [dedSurfsArr]
+  have hPackValSz : packedSurfVal.size = surfSpan plan.packedSurfDims / 2 := by
+    unfold packedSurfVal packRuntimeInputSurface
+    rw [blitSurfaceSlots_size, zeroSurface, Array.size_replicate]
+  have hPscSz : (packStaticConstSurface (staticDagInputs inputs).toList).size =
+      surfSpan (packedConstSurfDims (layoutStaticSlots (staticDagInputs inputs).toList).2) / 2 := by
+    unfold packStaticConstSurface decodeBytesToSurface encodeStaticConstSurfaceBytes
+    simp only [ByteArray.size, Array.size_ofFn]
+  have hStEmptyList : (staticDagInputs inputs).toList.isEmpty = (staticDagInputs inputs).isEmpty := by
+    cases hL : (staticDagInputs inputs).toList with
+    | nil =>
+      have hSz0 : (staticDagInputs inputs).size = 0 := by rw [← Array.length_toList, hL]; rfl
+      simp [Array.isEmpty, hSz0]
+    | cons _ _ =>
+      have hSzPos : (staticDagInputs inputs).size ≠ 0 := by
+        have : (staticDagInputs inputs).size = (staticDagInputs inputs).toList.length := rfl
+        rw [this, hL]; simp
+      simp [Array.isEmpty, hSzPos]
+  have hSurfsDef : surfs =
+      if (staticDagInputs inputs).isEmpty then dedSurfsArr.push packedSurfVal
+      else (dedSurfsArr.push packedSurfVal).push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+    dsimp only [surfs]
+    unfold packPhysicalInputSurfaces
+    simp only [hPlanPacked, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hStEmptyList]
+    rfl
+  have hSurfsSz : surfs.size = inSurfs.size := by
+    rw [hSurfsDef, hInSurfsSz]
+    cases (staticDagInputs inputs).isEmpty <;> simp [hDedArrSz]
+  have hDedLtIn : plan.dedicatedRtIdxs.length < inSurfs.size := by
+    rw [hInSurfsSz]; cases (staticDagInputs inputs).isEmpty <;> simp <;> omega
+  have hTakeLen : (inSurfs.toList.take plan.dedicatedRtIdxs.length).length = plan.dedicatedRtIdxs.length := by
+    rw [List.length_take, Array.length_toList]; omega
+  have hArrGetEq : ∀ {α : Type} {a b : Array α} (h : a = b) {k : Nat} (ha : k < a.size) (hb : k < b.size),
+      a[k]'ha = b[k]'hb := by intro _ _ _ h _ _ _; subst h; rfl
+  have hOutMatch : ∃ y, st0.outputs = #[(out0, y)] :=
+    ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutEq, Array.map_singleton]⟩
+  rcases hDedLoc with ⟨dedLoc, packLoc, hDedOk, hPackOk, hStBranch⟩
+  rw [hRtArrEq] at hDedOk
+  rcases initDedicatedRuntimeDagLoc_props hDedOk with ⟨hDedLen, hDedSpans, hDedMem⟩
+  have hPackMem := initPackedRuntimeDagLoc_props hPackOk
+  have hPackedAt : inSurfs[plan.dedicatedRtIdxs.length]'hDedLtIn = packedSurf := by
+    have hLt : plan.dedicatedRtIdxs.length < inSurfs.toList.length := by rw [Array.length_toList]; exact hDedLtIn
+    rw [List.getElem?_eq_getElem hLt, Option.some.injEq] at hPackedSurf
+    exact hPackedSurf
+  have hDedAt : ∀ (k : Nat) (hk : k < plan.dedicatedRtIdxs.length),
+      surfs[k]'(by omega) = rtSurfs.getD plan.dedicatedRtIdxs[k] #[] := by
+    intro k hk
+    have h1 : (dedSurfsArr.push packedSurfVal)[k]'(by simp [hDedArrSz]; omega) =
+        rtSurfs.getD plan.dedicatedRtIdxs[k] #[] := by
+      rw [Array.getElem_push_lt (by rw [hDedArrSz]; exact hk)]
+      simp only [dedSurfsArr, List.getElem_toArray, List.getElem_map]
+    cases hStE : (staticDagInputs inputs).isEmpty with
+    | true =>
+      have hDef' : surfs = dedSurfsArr.push packedSurfVal := by
+        rw [hSurfsDef, hStE]; rfl
+      rw [hArrGetEq hDef' (by omega) (by simp [hDedArrSz]; omega)]
+      exact h1
+    | false =>
+      have hDef' : surfs = (dedSurfsArr.push packedSurfVal).push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+        rw [hSurfsDef, hStE]; rfl
+      rw [hArrGetEq hDef' (by omega) (by simp [hDedArrSz]; omega)]
+      rw [Array.getElem_push_lt (by simp [hDedArrSz]; omega)]
+      exact h1
+  have hPackedSurfAt : surfs[plan.dedicatedRtIdxs.length]'(by omega) = packedSurfVal := by
+    have h1 : (dedSurfsArr.push packedSurfVal)[plan.dedicatedRtIdxs.length]'(by simp [hDedArrSz]) =
+        packedSurfVal := by
+      simpa [hDedArrSz] using Array.getElem_push_eq (xs := dedSurfsArr) (x := packedSurfVal)
+    cases hStE : (staticDagInputs inputs).isEmpty with
+    | true =>
+      have hDef' : surfs = dedSurfsArr.push packedSurfVal := by
+        rw [hSurfsDef, hStE]; rfl
+      rw [hArrGetEq hDef' (by omega) (by simp [hDedArrSz])]
+      exact h1
+    | false =>
+      have hDef' : surfs = (dedSurfsArr.push packedSurfVal).push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+        rw [hSurfsDef, hStE]; rfl
+      rw [hArrGetEq hDef' (by omega) (by simp [hDedArrSz]; omega)]
+      rw [Array.getElem_push_lt (by simp [hDedArrSz])]
+      exact h1
+  have hAllSize : (inSurfs.zip surfs).all (fun p => p.2.size == p.1.span.toNat / 2) = true := by
+    rw [Array.all_eq_true]; intro idx hidx
+    have hIdxLt : idx < inSurfs.size := by rw [Array.size_zip, hSurfsSz, Nat.min_self] at hidx; exact hidx
+    simp only [Array.getElem_zip, beq_iff_eq]
+    by_cases hK : idx < plan.dedicatedRtIdxs.length
+    · obtain ⟨hrt, hSpK⟩ := hDedSpans idx hK
+      have hTakeAt : (inSurfs.toList.take plan.dedicatedRtIdxs.length)[idx]'(hDedLen.symm ▸ hK) = inSurfs[idx]'hIdxLt := by
+        simp [List.getElem_take]
+      rw [hTakeAt] at hSpK
+      rw [hDedAt idx hK, Array.getD_eq_getD_getElem?]
+      have hRtLt : plan.dedicatedRtIdxs[idx] < rtSurfs.size := by rw [Array.size_ofFn]; exact hrt
+      rw [Array.getElem?_eq_getElem hRtLt, Option.getD_some]
+      simp only [rtSurfs, Array.getElem_ofFn, surfaceOf, Array.size_ofFn, hSpK]
+      rfl
+    · by_cases hEqP : idx = plan.dedicatedRtIdxs.length
+      · subst hEqP
+        rw [hPackedSurfAt, hPackedAt, hPackValSz, hPackedSpan]
+      · rcases hStBranch with ⟨hStE, _⟩ | ⟨hStNE, constSurf, stLoc, hConstAt?, hConstSpan, _, _⟩
+        · rw [hStE] at hInSurfsSz; simp at hInSurfsSz; omega
+        · rw [hStNE] at hInSurfsSz; simp at hInSurfsSz
+          have hIdxC : idx = plan.dedicatedRtIdxs.length + 1 := by omega
+          subst hIdxC
+          have hConstAt : inSurfs[plan.dedicatedRtIdxs.length + 1]'hIdxLt = constSurf := by
+            have hLt : plan.dedicatedRtIdxs.length + 1 < inSurfs.toList.length := by
+              rw [Array.length_toList]; exact hIdxLt
+            rw [List.getElem?_eq_getElem hLt, Option.some.injEq] at hConstAt?
+            exact hConstAt?
+          have hSurfConst : surfs[plan.dedicatedRtIdxs.length + 1]'(by omega) =
+              packStaticConstSurface (staticDagInputs inputs).toList := by
+            have hDef' : surfs = (dedSurfsArr.push packedSurfVal).push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+              rw [hSurfsDef, hStNE]; rfl
+            have hLen2 : (dedSurfsArr.push packedSurfVal).size = plan.dedicatedRtIdxs.length + 1 := by
+              simp [hDedArrSz]
+            exact array_eq_push_getElem_end hDef' hLen2.symm _
+          rw [hSurfConst, hConstAt, hPscSz, hStList, hConstSpan]
+  refine ⟨hSurfsSz, hAllSize, hOutMatch, ?_⟩
+  have hZipMemAt : ∀ (idx : Nat) (hIdx : idx < inSurfs.size),
+      (inSurfs[idx]'hIdx, surfs[idx]'(hSurfsSz.symm ▸ hIdx)) ∈ inSurfs.toList.zip surfs.toList := fun idx hIdx => by
+    have hZ : idx < (inSurfs.toList.zip surfs.toList).length := by
+      rw [List.length_zip, Array.length_toList, Array.length_toList, hSurfsSz, Nat.min_self]; exact hIdx
+    simpa only [List.getElem_zip, Array.getElem_toList] using List.getElem_mem hZ
+  have hDedCase : ∀ v reg d normed, (v, reg, d, normed) ∈ dedLoc →
+      RegionValid reg d ∧ ∃ t : Tensor UInt16 d,
+        lookupDagVal (List.ofFn fun i : Fin inputs.size => (inputs[i].id, (⟨inputs[i].dims, dagInputTensor inputs xs i⟩ : DagVal))) v = some ⟨d, t⟩ ∧
+        RegionMatches st0 reg d t ∧ (normed = true → TensorNormed d t) := by
+    intro v reg d normed hm
+    obtain ⟨k, hk, hrt, hid, hd, hreg, hnorm⟩ := hDedMem v reg d normed hm
+    let j : Fin (runtimeDagInputs inputs).size := ⟨plan.dedicatedRtIdxs[k], hrt⟩
+    obtain ⟨hjLt, hInEq, _⟩ := dagInputTensor_runtime_eq xs hOrd j
+    have hPosJ : 0 < (runtimeDagInputs inputs)[j].dims.c ∧
+        0 < (runtimeDagInputs inputs)[j].dims.h ∧
+        0 < (runtimeDagInputs inputs)[j].dims.w :=
+      hInPos _ (hInEq ▸ Array.getElem_mem_toList hjLt)
+    have hValLu := lookupDagVal_ofFn_runtime xs hIdNd hOrd j
+    have hKLtIn : k < inSurfs.size := Nat.lt_trans hk hDedLtIn
+    have hTakeK : (inSurfs.toList.take plan.dedicatedRtIdxs.length)[k]'(hDedLen.symm ▸ hk) = inSurfs[k]'hKLtIn := by
+      simp [List.getElem_take]
+    have hSurfK : surfs[k]'(by omega) = surfaceOf (runtimeDagInputs inputs)[j].dims (xs j) := by
+      rw [hDedAt k hk, Array.getD_eq_getD_getElem?]
+      have hRtLt : plan.dedicatedRtIdxs[k] < rtSurfs.size := by rw [Array.size_ofFn]; exact hrt
+      rw [Array.getElem?_eq_getElem hRtLt, Option.getD_some]
+      exact Array.getElem_ofFn _
+    have hPairMem : (inSurfs[k]'hKLtIn, surfaceOf (runtimeDagInputs inputs)[j].dims (xs j)) ∈
+        inSurfs.toList.zip surfs.toList := by
+      rw [← hSurfK]; exact hZipMemAt k hKLtIn
+    have hReadBuf : ProgState.readBuf st0 (.inputSurf (inSurfs[k]'hKLtIn).sect.addr (inSurfs[k]'hKLtIn).span.toNat) =
+        .ok (surfaceOf (runtimeDagInputs inputs)[j].dims (xs j)) := by
+      dsimp only [ProgState.readBuf, st0]
+      rw [← Array.find?_toList, Array.toList_zip,
+        find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hPairMem]
+    subst hid; subst hd; rw [hreg, hTakeK, hnorm]
+    refine ⟨⟨hPosJ.1, hPosJ.2.1, hPosJ.2.2, inputSurfRegion_stridesOk _ _⟩,
+      xs j, hValLu, ⟨surfaceOf _ (xs j), hReadBuf, fun ch r col => surfaceOf_getD_inputPort _ (xs j) ch r col⟩,
+      fun hc => hNorm hc j⟩
+  have hPackCase : ∀ v reg d normed, (v, reg, d, normed) ∈ packLoc →
+      RegionValid reg d ∧ ∃ t : Tensor UInt16 d,
+        lookupDagVal (List.ofFn fun i : Fin inputs.size => (inputs[i].id, (⟨inputs[i].dims, dagInputTensor inputs xs i⟩ : DagVal))) v = some ⟨d, t⟩ ∧
+        RegionMatches st0 reg d t ∧ (normed = true → TensorNormed d t) := by
+    intro v reg d normed hm
+    obtain ⟨sl, hslMem, hid, hd, hOff64, hBound, hreg, hnorm⟩ := hPackMem v reg d normed hm
+    obtain ⟨hrtList, hRtGet⟩ := packRuntimeInputPlan_slot_rtIdx hslMem
+    have hrt : sl.rtIdx < (runtimeDagInputs inputs).size := by
+      rw [← Array.length_toList, hRtList]; exact hrtList
+    let j : Fin (runtimeDagInputs inputs).size := ⟨sl.rtIdx, hrt⟩
+    have hSlInpEq : (runtimeDagInputs inputs)[j] = sl.inp := by
+      have : (runtimeDagInputs inputs)[j] = (runtimeDagInputs inputs).toList[sl.rtIdx]'hrt := rfl
+      rw [this]; simpa only [hRtList] using hRtGet
+    have hDimEq : (runtimeDagInputs inputs)[j].dims = sl.inp.dims := congrArg DagAneInput.dims hSlInpEq
+    have hIdEq : (runtimeDagInputs inputs)[j].id = sl.inp.id := congrArg DagAneInput.id hSlInpEq
+    obtain ⟨hjLt, hInEq, _⟩ := dagInputTensor_runtime_eq xs hOrd j
+    have hPosJ : 0 < sl.inp.dims.c ∧ 0 < sl.inp.dims.h ∧ 0 < sl.inp.dims.w :=
+      hInPos _ (hSlInpEq ▸ hInEq ▸ Array.getElem_mem_toList hjLt)
+    have hValLu : lookupDagVal (List.ofFn fun i : Fin inputs.size => (inputs[i].id, (⟨inputs[i].dims, dagInputTensor inputs xs i⟩ : DagVal)))
+        sl.inp.id = some ⟨sl.inp.dims, hDimEq ▸ xs j⟩ := by
+      have hL := lookupDagVal_ofFn_runtime xs hIdNd hOrd j
+      rw [hIdEq] at hL
+      have hSig : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1),
+          (⟨d1, t⟩ : DagVal) = ⟨d2, hd ▸ t⟩ := fun hd _ => by subst hd; rfl
+      rw [hSig hDimEq (xs j)] at hL; exact hL
+    have hPairMem : (packedSurf, packedSurfVal) ∈ inSurfs.toList.zip surfs.toList := by
+      rw [← hPackedAt, ← hPackedSurfAt]; exact hZipMemAt plan.dedicatedRtIdxs.length hDedLtIn
+    have hReadBuf : ProgState.readBuf st0 (.inputSurf packedSurf.sect.addr packedSurf.span.toNat) =
+        .ok packedSurfVal := by
+      dsimp only [ProgState.readBuf, st0]
+      rw [← Array.find?_toList, Array.toList_zip,
+        find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hPairMem]
+    have hRtSurfAt : rtSurfs.getD sl.rtIdx #[] = surfaceOf sl.inp.dims (hDimEq ▸ xs j) := by
+      rw [Array.getD_eq_getD_getElem?]
+      have hRtLt : sl.rtIdx < rtSurfs.size := by rw [Array.size_ofFn]; exact hrt
+      rw [Array.getElem?_eq_getElem hRtLt, Option.getD_some]
+      simp only [rtSurfs, Array.getElem_ofFn]
+      have hSurfEqCast : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1),
+          surfaceOf d1 t = surfaceOf d2 (hd ▸ t) := fun hd _ => by subst hd; rfl
+      exact hSurfEqCast hDimEq (xs j)
+    have hNormCast : inputsNormed = true → TensorNormed sl.inp.dims (hDimEq ▸ xs j) := fun hc => by
+      have hN := hNorm hc j
+      have hCast : ∀ {d1 d2 : TensorDims} (hd : d1 = d2) (t : Tensor UInt16 d1),
+          TensorNormed d1 t → TensorNormed d2 (hd ▸ t) := fun hd _ h => by subst hd; exact h
+      exact hCast hDimEq (xs j) hN
+    subst hid; subst hd; rw [hreg, hnorm]
+    refine ⟨regionValid_canonChw hPosJ hOff64, hDimEq ▸ xs j, hValLu,
+      ⟨packedSurfVal, hReadBuf, fun ch r col => ?_⟩, hNormCast⟩
+    exact packRuntimeInputSurface_getD_slot hslMem hOff64 (hPackedSpan ▸ hBound) hRtSurfAt ch r col
+  rcases hStBranch with ⟨_, rfl⟩ | ⟨hStNE, constSurf, stLoc, hConstAt?, hConstSpan, hStLoc, rfl⟩
+  · intro v reg d normed hm
+    rcases List.mem_append.mp hm with hmD | hmP
+    · exact hDedCase v reg d normed hmD
+    · exact hPackCase v reg d normed hmP
+  · have hLocSt := initStaticDagLoc_props hStLoc
+    have hConstAt : inSurfs[plan.dedicatedRtIdxs.length + 1]'(by rw [hInSurfsSz, hStNE]; simp) = constSurf := by
+      have hLt : plan.dedicatedRtIdxs.length + 1 < inSurfs.toList.length := by
+        rw [Array.length_toList, hInSurfsSz, hStNE]; simp
+      rw [List.getElem?_eq_getElem hLt, Option.some.injEq] at hConstAt?
+      exact hConstAt?
+    have hSurfConst : surfs[plan.dedicatedRtIdxs.length + 1]'(by rw [hSurfsSz, hInSurfsSz, hStNE]; simp) =
+        packStaticConstSurface (staticDagInputs inputs).toList := by
+      have hDef' : surfs = (dedSurfsArr.push packedSurfVal).push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+        rw [hSurfsDef, hStNE]; rfl
+      have hLen2 : (dedSurfsArr.push packedSurfVal).size = plan.dedicatedRtIdxs.length + 1 := by
+        simp [hDedArrSz]
+      exact array_eq_push_getElem_end hDef' hLen2.symm _
+    have hConstPairMem : (constSurf, packStaticConstSurface (staticDagInputs inputs).toList) ∈
+        inSurfs.toList.zip surfs.toList := by
+      rw [← hConstAt, ← hSurfConst]
+      exact hZipMemAt (plan.dedicatedRtIdxs.length + 1) (by rw [hInSurfsSz, hStNE]; simp)
+    have hReadConst : ProgState.readBuf st0 (.inputSurf constSurf.sect.addr constSurf.span.toNat) =
+        .ok (packStaticConstSurface (staticDagInputs inputs).toList) := by
+      dsimp only [ProgState.readBuf, st0]
+      rw [← Array.find?_toList, Array.toList_zip,
+        find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hConstPairMem]
+    intro v reg d normed hm
+    rcases List.mem_append.mp hm with hmDP | hmSt
+    · rcases List.mem_append.mp hmDP with hmD | hmP
+      · exact hDedCase v reg d normed hmD
+      · exact hPackCase v reg d normed hmP
+    · obtain ⟨inp, ws, inp', off, hInpSt, hid, hd, hWs, hFind, hOff64, hBound, rfl, rfl⟩ :=
+        hLocSt v reg d normed hmSt
+      have hInpMem : inp ∈ inputs.toList := (List.mem_filter.mp hInpSt).1
+      obtain ⟨i, hiLt, hInpEq⟩ := List.mem_iff_getElem.mp hInpMem
+      have hPosI := hInPos inp hInpMem
+      have hStNd : ((inputs.toList.filter (·.isStatic)).map (·.id)).Nodup := by
+        have hSub : (inputs.toList.filter (·.isStatic)).Sublist inputs.toList := List.filter_sublist
+        exact hIdNd.sublist (hSub.map _)
+      have hSlotsNd : (((layoutStaticSlots (inputs.toList.filter (·.isStatic))).1.map Prod.fst).map (·.id)).Nodup := by
+        unfold layoutStaticSlots
+        rw [layoutStaticSlotsAux_map_fst]
+        exact nodup_map_id_sortStaticByAlign hStNd
+      have hFindSome := List.find?_some hFind
+      dsimp only at hFindSome
+      have hSlotFindMem : (inp', off) ∈ (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1 ∧
+          (inp'.id == inp.id) = true := ⟨List.mem_of_find?_eq_some hFind, hFindSome⟩
+      have hInp'Eq : inp' = inp := by
+        have hMemSort : inp ∈ sortStaticByAlign (inputs.toList.filter (·.isStatic)) :=
+          mem_sortStaticByAlign.mpr hInpSt
+        have hMemFst : inp ∈ (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1.map Prod.fst := by
+          unfold layoutStaticSlots; rw [layoutStaticSlotsAux_map_fst]; exact hMemSort
+        have hMemFst' : inp' ∈ (layoutStaticSlots (inputs.toList.filter (·.isStatic))).1.map Prod.fst :=
+          List.mem_map.mpr ⟨(inp', off), hSlotFindMem.1, rfl⟩
+        have hIdEq : inp'.id = inp.id := beq_iff_eq.mp hSlotFindMem.2
+        have hUniq : ∀ {l : List DagAneInput} {a b : DagAneInput},
+            (l.map (·.id)).Nodup → a ∈ l → b ∈ l → a.id = b.id → a = b := by
+          intro l; induction l with
+          | nil => intro _ _ _ ha; cases ha
+          | cons x xs ih =>
+            intro a b hnd ha hb heq
+            rcases List.nodup_cons.mp hnd with ⟨hxNot, hxsNd⟩
+            rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+            · rfl
+            · exact absurd (List.mem_map.mpr ⟨b, hb', heq.symm⟩) hxNot
+            · exact absurd (List.mem_map.mpr ⟨a, ha', heq⟩) hxNot
+            · exact ih hxsNd ha' hb' heq
+        exact hUniq hSlotsNd hMemFst' hMemFst hIdEq
+      have hSlotMem : (inp, off) ∈ (layoutStaticSlots (staticDagInputs inputs).toList).1 := by
+        rw [hStList, ← hInp'Eq]; exact hSlotFindMem.1
+      have hiArr : i < inputs.size := by rwa [← Array.length_toList]
+      have hValLu := lookupDagVal_ofFn_static xs hIdNd hiArr hInpEq hWs
+      subst hid; subst hd
+      refine ⟨regionValid_canonChw hPosI hOff64, wordsToTensor inp.dims ws, hValLu,
+        ⟨packStaticConstSurface (staticDagInputs inputs).toList, hReadConst, fun ch r col => ?_⟩,
+        fun hc => tensorNormed_wordsToTensor hc⟩
+      have hBound' : off + surfSpan inp.dims ≤
+          surfSpan (packedConstSurfDims (layoutStaticSlots (staticDagInputs inputs).toList).2) := by
+        rw [hStList, ← hConstSpan]; exact hBound
+      exact packStaticConstSurface_getD_slot hSlotMem hWs hOff64 hBound' ch r col
+
+private theorem init_dag_progState
+    {info : HwxInfo} {out0 : ValidatedSurface} {inputs : Array DagAneInput}
+    {nodes : List DagAneNode} {inputsNormed : Bool} {loc0 : LiveLocMap}
+    (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)
+    (hInSz : (info.surfaces.filter (·.direction == .input)).size = physicalInputCount inputs)
+    (hOutEq : info.surfaces.filter (·.direction == .output) = #[out0])
+    (hInNdB : decide ((info.surfaces.filter (·.direction == .input)).map (·.sect.addr)).toList.Nodup = true)
+    (hIdNd : (inputs.toList.map (·.id)).Nodup)
+    (hInPos : ∀ inp ∈ inputs.toList, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w)
+    (hLoc0 : initDagLoc inputsNormed (info.surfaces.filter (·.direction == .input)).toList inputs.toList nodes = .ok loc0)
+    (hNorm : inputsNormed = true →
+      ∀ (i : Fin (runtimeDagInputs inputs).size), TensorNormed (runtimeDagInputs inputs)[i].dims (xs i)) :
+    let rtSurfs := Array.ofFn fun i : Fin (runtimeDagInputs inputs).size =>
+      surfaceOf (runtimeDagInputs inputs)[i].dims (xs i)
+    let surfs := packPhysicalInputSurfaces (packRuntimeInputPlan inputs.toList nodes) (staticDagInputs inputs).toList rtSurfs
+    let st0 : ProgState := {
+      inputs := (info.surfaces.filter (·.direction == .input)).zip surfs
+      outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
+      l2 := #[], scratch := #[]
+    }
+    surfs.size = (info.surfaces.filter (·.direction == .input)).size ∧
+    ((info.surfaces.filter (·.direction == .input)).zip surfs).all
+      (fun p => p.2.size == p.1.span.toNat / 2) = true ∧
+    LiveStateMatch out0
+      (List.ofFn fun i : Fin inputs.size => (inputs[i].id, (⟨inputs[i].dims, dagInputTensor inputs xs i⟩ : DagVal)))
+      loc0 st0 := by
+  intro rtSurfs surfs st0
+  unfold initDagLoc at hLoc0
+  refine eguard hLoc0 fun hOrd h1 => ?_; clear hLoc0
   have hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup := by
     simpa only [Array.toList_map] using of_decide_eq_true hInNdB
-  refine ⟨all_inputSurf_size_eq hInSz hSpans, ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutEq, Array.map_singleton]⟩, ?_⟩
-  intro v reg d normed hm
-  obtain ⟨s, hsMem, rfl, rfl⟩ := hLoc0Mem v reg d normed hm
-  obtain ⟨i, hd, hid, hValLu, hReadBuf⟩ := init_inputSurf_lookup hInSz hInNdList hIdNd hsMem
-  have hPosI := hInPos (inputs[i.val]'i.isLt) (Array.getElem_mem_toList i.isLt)
-  subst hd; subst hid
-  exact ⟨⟨hPosI.1, hPosI.2.1, hPosI.2.2, inputSurfRegion_stridesOk s (inputs[i.val]'i.isLt).dims⟩,
-    xs i, hValLu,
-    ⟨surfaceOf (inputs[i.val]'i.isLt).dims (xs i), hReadBuf,
-      fun ch r col => surfaceOf_getD_inputPort (inputs[i.val]'i.isLt).dims (xs i) ch r col⟩,
-    fun hc => hNorm hc i⟩
+  have hRtList : (runtimeDagInputs inputs).toList = inputs.toList.filter (!·.isStatic) := by
+    simp only [runtimeDagInputs, Array.toList_filter]
+  have hStList : (staticDagInputs inputs).toList = inputs.toList.filter (·.isStatic) := by
+    simp only [staticDagInputs, Array.toList_filter]
+  have hStEmptyEq : (inputs.toList.filter (·.isStatic)).isEmpty = (staticDagInputs inputs).isEmpty := by
+    rw [← hStList]
+    cases hL : (staticDagInputs inputs).toList with
+    | nil =>
+      have hSz0 : (staticDagInputs inputs).size = 0 := by rw [← Array.length_toList, hL]; rfl
+      simp [Array.isEmpty, hSz0]
+    | cons _ _ =>
+      have hSzPos : (staticDagInputs inputs).size ≠ 0 := by
+        have : (staticDagInputs inputs).size = (staticDagInputs inputs).toList.length := rfl
+        rw [this, hL]; simp
+      simp [Array.isEmpty, hSzPos]
+  cases hPacked : (packRuntimeInputPlan inputs.toList nodes).isPacked with
+  | false =>
+    simp only [hPacked, Bool.not_false, ↓reduceIte] at h1
+    have hPhysCnt := (packRuntimeInputPlan_physCount inputs nodes).1 hPacked
+    have hSurfsUnpack : surfs =
+        if (staticDagInputs inputs).isEmpty then rtSurfs
+        else rtSurfs.push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+      dsimp only [surfs]
+      unfold packPhysicalInputSurfaces
+      simp only [hPacked, Bool.not_false, Bool.false_eq_true, ↓reduceIte, hStList, hStEmptyEq]
+    have hSurfsSz : surfs.size = (info.surfaces.filter (·.direction == .input)).size := by
+      rw [hSurfsUnpack, hInSz, hPhysCnt]; dsimp only [rtSurfs]
+      cases (staticDagInputs inputs).isEmpty <;> simp [Array.size_ofFn]
+    have hOutMatch : ∃ y, st0.outputs = #[(out0, y)] :=
+      ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutEq, Array.map_singleton]⟩
+    cases hStE : (inputs.toList.filter (·.isStatic)).isEmpty with
+    | true =>
+      have hStArrE : (staticDagInputs inputs).isEmpty = true := hStEmptyEq ▸ hStE
+      simp only [hStE, ↓reduceIte] at h1
+      rcases initRuntimeDagLoc_props h1 with ⟨hLenRt, hSpansRt, hLocRt⟩
+      have hSurfsEq : surfs = rtSurfs := by rw [hSurfsUnpack, hStArrE]; rfl
+      have hRtSzEq : (info.surfaces.filter (·.direction == .input)).size = (runtimeDagInputs inputs).size := by
+        rw [hInSz, hPhysCnt, hStArrE]; simp
+      have hAllSize : ((info.surfaces.filter (·.direction == .input)).zip surfs).all
+          (fun p => p.2.size == p.1.span.toNat / 2) = true := by
+        rw [hSurfsEq]
+        exact all_inputSurf_size_eq hRtSzEq (fun s inp hm => (hSpansRt s inp (hRtList ▸ hm)).1)
+      refine ⟨hSurfsSz, hAllSize, hOutMatch, ?_⟩
+      intro v reg d normed hm
+      obtain ⟨s, hsMem, rfl, rfl⟩ := hLocRt v reg d normed hm
+      rw [← hRtList, array_toList_eq_ofFn (runtimeDagInputs inputs)] at hsMem
+      obtain ⟨j, hd, hid, hSurfMem, _⟩ :=
+        mem_zip_ofFn_find (info.surfaces.filter (·.direction == .input)).toList
+          (fun k : Fin (runtimeDagInputs inputs).size => (runtimeDagInputs inputs)[k]) xs
+          (by rw [Array.length_toList]; exact hRtSzEq) hsMem
+      obtain ⟨hjLt, hInEq, _⟩ := dagInputTensor_runtime_eq xs hOrd j
+      have hPosJ : 0 < (runtimeDagInputs inputs)[j].dims.c ∧
+          0 < (runtimeDagInputs inputs)[j].dims.h ∧
+          0 < (runtimeDagInputs inputs)[j].dims.w :=
+        hInPos _ (hInEq ▸ Array.getElem_mem_toList hjLt)
+      have hValLu := lookupDagVal_ofFn_runtime xs hIdNd hOrd j
+      have hReadBuf : ProgState.readBuf st0 (.inputSurf s.sect.addr s.span.toNat) =
+          .ok (surfaceOf (runtimeDagInputs inputs)[j].dims (xs j)) := by
+        dsimp only [ProgState.readBuf, st0]
+        rw [hSurfsEq, ← Array.find?_toList, Array.toList_zip, Array.toList_ofFn,
+          find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hSurfMem]
+      subst hd; subst hid
+      refine ⟨⟨hPosJ.1, hPosJ.2.1, hPosJ.2.2, inputSurfRegion_stridesOk s _⟩,
+        xs j, hValLu,
+        ⟨surfaceOf _ (xs j), hReadBuf, fun ch r col => surfaceOf_getD_inputPort _ (xs j) ch r col⟩,
+        fun hc => hNorm hc j⟩
+    | false =>
+      have hStArrE : (staticDagInputs inputs).isEmpty = false := hStEmptyEq ▸ hStE
+      simp only [hStE, Bool.false_eq_true, ↓reduceIte] at h1
+      refine eguardBeq h1 fun hInsLen h2 => ereqSome h2 fun constSurf hConstSurf h3 =>
+        eguardBeq h3 fun hConstSpan h4 => ebind2 h4 fun rtLoc stLoc hRtLoc hStLoc hPure => ?_
+      cases hPure
+      have hRes := init_dag_progState_withStatic xs hInSz hOutEq hInNdList hIdNd hInPos hOrd hStArrE
+        hInsLen hConstSurf hConstSpan hRtLoc hStLoc hNorm
+      have hSurfsEq : surfs = rtSurfs.push (packStaticConstSurface (staticDagInputs inputs).toList) := by
+        rw [hSurfsUnpack, hStArrE]; rfl
+      simpa only [surfs, st0, hSurfsEq] using hRes
+  | true =>
+    simp only [hPacked, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h1
+    refine eguardBeq h1 fun _ h2 => ereqSome h2 fun packedSurf hPackedSurf h3 =>
+      eguardBeq h3 fun hPackedSpan h4 => ebind2 h4 fun dedLoc packLoc hDedLoc hPackLoc h5 => ?_
+    cases hStE : (inputs.toList.filter (·.isStatic)).isEmpty with
+    | true =>
+      have hStArrE : (staticDagInputs inputs).isEmpty = true := hStEmptyEq ▸ hStE
+      simp only [hStE, ↓reduceIte] at h5
+      cases h5
+      exact init_dag_progState_packed xs hInSz hOutEq hInNdList hIdNd hInPos hOrd hPacked
+        hPackedSurf hPackedSpan ⟨dedLoc, packLoc, hDedLoc, hPackLoc, Or.inl ⟨hStArrE, rfl⟩⟩ hNorm
+    | false =>
+      have hStArrE : (staticDagInputs inputs).isEmpty = false := hStEmptyEq ▸ hStE
+      simp only [hStE, Bool.false_eq_true, ↓reduceIte] at h5
+      refine ereqSome h5 fun constSurf hConstSurf h6 =>
+        eguardBeq h6 fun hConstSpan h7 => ebind h7 fun stLoc hStLoc hPure => ?_
+      cases hPure
+      exact init_dag_progState_packed xs hInSz hOutEq hInNdList hIdNd hInPos hOrd hPacked
+        hPackedSurf hPackedSpan
+        ⟨dedLoc, packLoc, hDedLoc, hPackLoc, Or.inr ⟨hStArrE, constSurf, stLoc, hConstSurf, hConstSpan, hStLoc, rfl⟩⟩
+        hNorm
 
 theorem runProgram_of_tasks
     {hwx : ByteArray} {info : HwxInfo} {text : ByteArray} {tasks : Array DecodedTask}
@@ -2993,8 +4591,55 @@ private theorem validateDagHwx_sound_desc
   dsimp only at hv10
   have hOutsEq := array_eq_singleton_of_size_one hOutSz hOut0
   rcases hValid with ⟨hI1, hI3, hN1, hIdNd, hInPos, envFinal, hNodesV, hOutNone0, hOutShape⟩
-  obtain ⟨hAllSurfSize, hInv0⟩ :=
-    init_dag_progState xs hInSz hOutsEq hInNdB hIdNd hInPos hLoc0 (fun hc => by cases hc)
+  have hRawI3 : rawPhysicalInputCount desc.inputs ≤ 3 := by
+    unfold extractDagAne? at hDesc
+    rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
+    rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
+    cases hO : aneIn.graph.outputs.toList with
+    | nil => rw [hO] at hDesc; cases hDesc
+    | cons o0 tl =>
+      cases tl with | cons _ _ => rw [hO] at hDesc; cases hDesc | nil =>
+      rw [hO] at hDesc
+      cases hI : extractDagInputsWithStatic aneIn.staticConsts.toList aneIn.graph.inputs.toList with
+      | none => rw [hI] at hDesc; cases hDesc
+      | some inps =>
+        rw [hI] at hDesc; dsimp only at hDesc
+        rcases option_ite_none_some hDesc with ⟨hPF, hDesc⟩
+        cases hN : extractDagNodes (dagInputShapeEnv inps) aneIn.graph.nodes.toList with
+        | none => rw [hN] at hDesc; cases hDesc
+        | some pr =>
+          rw [hN] at hDesc; dsimp only at hDesc
+          rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
+          rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
+          cases hLu : lookupShape pr.2 o0 with
+          | none => rw [hLu] at hDesc; cases hDesc
+          | some _ =>
+            rw [hLu] at hDesc; cases hDesc
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hPF
+            dsimp only
+            omega
+  have hNotPack := (packRuntimeInputPlan_not_packed_of_raw_le_3 desc.inputs.toList []
+    (by simpa only [Array.toArray_toList] using hRawI3)).1
+  have hSurfsEqDag : packPhysicalInputSurfaces (packRuntimeInputPlan desc.inputs.toList []) (staticDagInputs desc.inputs).toList
+      (Array.ofFn fun i : Fin (runtimeDagInputs desc.inputs).size =>
+        surfaceOf (runtimeDagInputs desc.inputs)[i].dims (xs i)) = desc.inputSurfaces xs := by
+    unfold packPhysicalInputSurfaces DagAneDesc.inputSurfaces
+    have hStEmptyEq : (staticDagInputs desc.inputs).toList.isEmpty = (staticDagInputs desc.inputs).isEmpty := by
+      cases hL : (staticDagInputs desc.inputs).toList with
+      | nil =>
+        have hSz0 : (staticDagInputs desc.inputs).size = 0 := by rw [← Array.length_toList, hL]; rfl
+        simp [Array.isEmpty, hSz0]
+      | cons _ _ =>
+        have hSzPos : (staticDagInputs desc.inputs).size ≠ 0 := by
+          have : (staticDagInputs desc.inputs).size = (staticDagInputs desc.inputs).toList.length := rfl
+          rw [this, hL]; simp
+        simp [Array.isEmpty, hSzPos]
+    simp only [hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte, hStEmptyEq,
+      DagAneDesc.staticInputs, DagAneDesc.runtimeInputs]
+    rfl
+  obtain ⟨hSurfsSz, hAllSurfSize, hInv0⟩ :=
+    init_dag_progState (nodes := []) xs hInSz hOutsEq hInNdB hIdNd hInPos hLoc0 (fun hc => by cases hc)
+  rw [hSurfsEqDag] at hSurfsSz hAllSurfSize hInv0
   obtain ⟨vEnvFinal, stFinal, hEvNodes, hRunTasks, hInvFinal⟩ :=
     validateDagSteps_sound hNodesV (initDagEnv_dom desc xs) hInv0 hSteps
   refine ebindLive hInvFinal hv10 fun outReg _ _ _ tOut htOutLookup hOutM0 _ hV2 => eguard hV2 fun hOutRegEq _ => ?_
@@ -3006,8 +4651,7 @@ private theorem validateDagHwx_sound_desc
   have hEvalGet : desc.eval ⟨hI1, hI3, hN1, hIdNd, hInPos, envFinal, hNodesV, hOutNone0, hOutShape⟩ xs = tOut := by
     unfold DagAneDesc.eval DagAneDesc.evalTensor
     simp only [hEvNodes, htOutLookup, ↓reduceDIte, Option.get_some]
-  refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdB
-    (by simp only [DagAneDesc.inputSurfaces, Array.size_ofFn, hInSz]) hAllSurfSize hRunTasks hyEq, fun ch r col => ?_⟩
+  refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdB hSurfsSz hAllSurfSize hRunTasks hyEq, fun ch r col => ?_⟩
   rw [hEvalGet]
   have hOffEq : (outputSurfRegion out0 desc.outDims).port.offset ch.val r.val col.val =
       surfOffset desc.outDims ch.val r.val col.val := by
@@ -3191,9 +4835,62 @@ theorem validatePackedOutputs_sound
           ih hLenRest hIdxRest hInv1 hPacked1 hRestVal
         exact ⟨stFinal, y, by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest, hyEq, hOutAll⟩
 
+/-- Soundness of leading `unpack_in` `dmaView` identity copy tasks (`validateUnpackInputs`). -/
+theorem validateUnpackInputs_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
+    {totalTasks : Nat} {vEnv : DagEnv} :
+    ∀ {unpackedIds : List ValueId} {tid : Nat} {tasks : List DecodedTask}
+      {loc : LiveLocMap} {st : ProgState}
+      {endTid : Nat} {remTasks : List DecodedTask} {locOut : LiveLocMap},
+      LiveStateMatch out0 vEnv loc st →
+      validateUnpackInputs info out0 unpackedIds tid tasks loc = .ok (endTid, remTasks, locOut) →
+      ∃ tsUnpack st1,
+        tasks = tsUnpack ++ remTasks ∧
+        endTid = tid + tsUnpack.length ∧
+        Machine.runTasksFrom hwx info totalTasks tid tsUnpack st = .ok st1 ∧
+        LiveStateMatch out0 vEnv locOut st1 := by
+  intro unpackedIds
+  induction unpackedIds with
+  | nil =>
+    intro tid tasks loc st endTid remTasks locOut hInv hVal
+    unfold validateUnpackInputs at hVal; cases hVal
+    exact ⟨[], st, rfl, (Nat.add_zero _).symm, rfl, hInv⟩
+  | cons vid restVids ih =>
+    intro tid tasks loc st endTid remTasks locOut hInv hVal
+    unfold validateUnpackInputs at hVal; dsimp only at hVal
+    refine ereqSome hVal fun p hp hV2 => ?_
+    rcases p with ⟨curReg, d, curNorm⟩
+    clear hVal
+    refine elimLive hInv (lookupLoc_mem hp) fun hCurV t htLu hCurM hCurN => ?_
+    refine eguard hV2 fun hNormOk hV3 => ?_; clear hV2
+    cases tasks with
+    | nil => cases hV3
+    | cons task restTasks =>
+      refine ebindPair hV3 fun dst stages hViewCopy hV4 =>
+        ebindDisj hV4 fun hDisjAll hStageAll hRestVal => ?_
+      clear hV3 hV4
+      obtain ⟨hDstV, st1, hStep1, hOuts1, hDstM1, _, hFrame1⟩ :=
+        validateDagViewCopy_sound (hwx := hwx) (totalTasks := totalTasks)
+          ⟨hCurV.1, hCurV.2.1, hCurV.2.2.1⟩ (hCurN hNormOk) hInv.1 hCurM hViewCopy
+      let loc' : LiveLocMap := (vid, dst, d, true) :: loc.filter (fun e => e.1 != vid)
+      have hInv1 : LiveStateMatch out0 vEnv loc' st1 := by
+        refine ⟨hOuts1, fun v r dr n hm => ?_⟩
+        rcases List.mem_cons.mp hm with heq | hmRest
+        · cases heq
+          exact ⟨hDstV, t, htLu, hDstM1, fun _ => hCurN hNormOk⟩
+        · have hmLoc := (List.mem_filter.mp hmRest).1
+          exact elimLive hInv hmLoc fun hrv tv htvLu hrm hrn =>
+            ⟨hrv, tv, htvLu,
+              hFrame1 r dr tv hrv hrm (checkDisjointAll_elim hDisjAll v r dr n hmLoc)
+                (checkStageDisjointAll_elim hStageAll v r dr n hmLoc), hrn⟩
+      obtain ⟨tsRest, st2, hRestSplit, hEndEq, hRunRest, hInv2⟩ := ih hInv1 hRestVal
+      refine ⟨task :: tsRest, st2, by rw [hRestSplit]; rfl, by rw [hEndEq, List.length_cons]; omega, ?_, hInv2⟩
+      simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]
+      exact hRunRest
+
 /-- Reusable Translation Validator soundness theorem for multi-output (`K ≥ 1`) unstripped DAGs
-    (`validateMultiDagHwx`), supporting SOK channel-split dense convs, `cSlice`/`cConcat`, and
-    ABI v3 packed multi-output surfaces. -/
+    (`validateMultiDagHwx`), supporting SOK channel-split dense convs, `cSlice`/`cConcat`,
+    packed runtime inputs with leading `unpack_in` copies, and ABI v3 packed multi-output surfaces. -/
 theorem validateMultiDagHwx_sound
     (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) (strict : Bool := false)
     (desc : MultiDagAneDesc)
@@ -3201,11 +4898,11 @@ theorem validateMultiDagHwx_sound
     (hVal : validateMultiDagHwx prog hwx info strict = .ok ())
     (xs : desc.Inputs)
     (hInputsNorm : desc.needsInputNeNorm = true →
-      ∀ (ii : Fin desc.inputs.size)
-        (ch : Fin desc.inputs[ii].dims.c) (r : Fin desc.inputs[ii].dims.h)
-        (col : Fin desc.inputs[ii].dims.w),
+      ∀ (ii : Fin desc.runtimeInputs.size)
+        (ch : Fin desc.runtimeInputs[ii].dims.c) (r : Fin desc.runtimeInputs[ii].dims.h)
+        (col : Fin desc.runtimeInputs[ii].dims.w),
         neNorm (xs ii ch r col) = xs ii ch r col) :
-    ∃ y, Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
+    ∃ y, Machine.runProgram hwx info (desc.hwxInputSurfaces xs) = .ok #[y] ∧
       ∀ (oi : Fin desc.outputs.size)
         (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h)
         (col : Fin desc.outputs[oi].dims.w),
@@ -3220,12 +4917,17 @@ theorem validateMultiDagHwx_sound
   clear hVal hv2 hv3 hv4 hv5 hv6 hv7
   have hTGe : 1 ≤ tasks.size := of_decide_eq_true hTGeB
   have hAfterSpan := except_ite_either_bind_ok hv8; clear hv8
-  refine ebind hAfterSpan fun loc0 hLoc0 hSteps => ?_; clear hAfterSpan
+  refine ebind hAfterSpan fun loc0 hLoc0 hv9 => ?_; clear hAfterSpan
+  refine ebind hv9 fun unpackRes hUnpack hSteps => ?_; clear hv9
+  rcases unpackRes with ⟨startTid, remTasks0, loc1⟩
   have hOutsEq := array_eq_singleton_of_size_one hOutSz hOut0
   rcases hValid with ⟨_, _, _, _, hIdNd, hInPos, _, hNodesV, _⟩
-  obtain ⟨hAllSurfSize, hInv0⟩ :=
-    init_dag_progState xs hInSz hOutsEq hInNdB hIdNd hInPos hLoc0 (fun hc i ch r col => hInputsNorm hc i ch r col)
-  rcases validateDagStepsWithCont_sound_fuel _ (Nat.le_refl _) hNodesV (initMultiDagEnv_dom desc xs) hInv0 hSteps with
+  obtain ⟨hSurfsSz, hAllSurfSize, hInv0⟩ :=
+    init_dag_progState (nodes := desc.nodes.toList) xs hInSz hOutsEq hInNdB hIdNd hInPos hLoc0
+      (fun hc i ch r col => hInputsNorm hc i ch r col)
+  obtain ⟨tsUnpack, st1, hUnpackSplit, hStartTidEq, hRunUnpack, hInv1⟩ :=
+    validateUnpackInputs_sound (hwx := hwx) (totalTasks := tasks.size) hInv0 hUnpack
+  rcases validateDagStepsWithCont_sound_fuel _ (Nat.le_refl _) hNodesV (initMultiDagEnv_dom desc xs) hInv1 hSteps with
     ⟨vEnvMid, stMid, tsCompute, remTasks, afterComputeId, locMid,
       hTasksSplit, hAfterComputeId, hEvNodes, hRunCompute, hInvMid, hPackVal, _, _⟩
   obtain ⟨stFinal, y, hRunPack, hyEq, hOutAll⟩ :=
@@ -3234,14 +4936,16 @@ theorem validateMultiDagHwx_sound
       (fun _ _ => by simp only [Nat.zero_add, Array.getElem_toList])
       hInvMid (fun _ hj _ => absurd hj (Nat.not_lt_zero _)) hPackVal
   have hRunAll : Machine.runTasksFrom hwx info tasks.size 0 tasks.toList
-      { inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
+      { inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.hwxInputSurfaces xs)
         outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
         l2 := #[], scratch := #[] } = .ok stFinal := by
-    rw [hTasksSplit, runTasksFrom_append_dag]
+    rw [hUnpackSplit, runTasksFrom_append_dag]
+    refine except_bind_eq_ok hRunUnpack ?_
+    rw [Nat.zero_add] at hStartTidEq ⊢
+    rw [← hStartTidEq, hTasksSplit, runTasksFrom_append_dag]
     exact except_bind_eq_ok hRunCompute (by rw [← hAfterComputeId]; exact hRunPack)
-  refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdB
-    (by simp only [MultiDagAneDesc.inputSurfaces, Array.size_ofFn, hInSz]) hAllSurfSize hRunAll hyEq, fun oi ch r col => ?_⟩
-  clear hSteps hInv0 hInvMid hPackVal hRunCompute hRunPack hRunAll
+  refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdB hSurfsSz hAllSurfSize hRunAll hyEq, fun oi ch r col => ?_⟩
+  clear hSteps hInv0 hInv1 hInvMid hPackVal hRunUnpack hRunCompute hRunPack hRunAll
   obtain ⟨tOut, htOutLu, ⟨bufOut, hReadOut, hElemOut⟩⟩ := hOutAll oi
   simp only [outputSurfRegionAt, ProgState.readBuf, hyEq, beq_self_eq_true, Array.find?_singleton,
     ↓reduceIte, Except.ok.injEq] at hReadOut; subst hReadOut
@@ -3272,7 +4976,8 @@ theorem validateMultiDagHwx_strict_extract
 private theorem extractDagAne_to_multi {prog : AneProgram} {desc : DagAneDesc}
     (h : extractDagAne? prog = some desc) :
     extractMultiDagAne? prog = some { inputs := desc.inputs, nodes := desc.nodes, outputs := #[{ id := desc.outId, dims := desc.outDims }] } ∧
-    ({ inputs := desc.inputs, nodes := desc.nodes, outputs := #[{ id := desc.outId, dims := desc.outDims }] } : MultiDagAneDesc).needsInputNeNorm = false := by
+    ({ inputs := desc.inputs, nodes := desc.nodes, outputs := #[{ id := desc.outId, dims := desc.outDims }] } : MultiDagAneDesc).needsInputNeNorm = false ∧
+    rawPhysicalInputCount desc.inputs ≤ 3 := by
   unfold extractDagAne? at h; unfold extractMultiDagAne?
   rcases option_ite_none_some h with ⟨_, h⟩; rcases option_ite_none_some h with ⟨hSzF, h⟩
   cases hOuts : prog.graph.outputs.toList with
@@ -3281,21 +4986,46 @@ private theorem extractDagAne_to_multi {prog : AneProgram} {desc : DagAneDesc}
     cases tl with | cons _ _ => rw [hOuts] at h; cases h | nil =>
     rw [hOuts] at h
     have hOutSz : prog.graph.outputs.size = 1 := by simpa only [Array.length_toList, List.length_cons, List.length_nil] using congrArg List.length hOuts
-    have hCond : (prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 || prog.graph.inputs.size > 3 || prog.graph.outputs.size < 1) = false := by
-      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hSzF; simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, hOutSz]
-      exact ⟨⟨⟨hSzF.1.1, hSzF.1.2⟩, hSzF.2⟩, Nat.not_lt.mpr (Nat.le_refl 1)⟩
+    have hCond : (prog.graph.nodes.size < 1 || prog.graph.outputs.size < 1 || !hasNoDupIds (prog.staticConsts.toList.map Prod.fst)) = false := by
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hSzF ⊢
+      exact ⟨⟨hSzF.1, by omega⟩, hSzF.2⟩
     simp only [hCond, Bool.false_eq_true, ↓reduceIte]
-    cases hIn : extractDagInputs prog.graph.inputs.toList with | none => rw [hIn] at h; cases h | some inps =>
-    rw [hIn] at h; dsimp only at h ⊢
-    cases hNd : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
-    | none => rw [hNd] at h; cases h
-    | some pair =>
-      rcases pair with ⟨dNodes, envFinal⟩; rw [hNd] at h; dsimp only at h ⊢
-      rcases option_ite_none_some h with ⟨hNorm, h⟩; rcases option_ite_none_some h with ⟨hNotIn0, h⟩
-      cases hLu : lookupShape envFinal outId with | none => rw [hLu] at h; cases h | some outDims =>
-      rw [hLu] at h; cases h
-      exact ⟨by simp only [extractDagOutputs, hNotIn0, Bool.false_eq_true, ↓reduceIte, hLu],
-        by simpa only [MultiDagAneDesc.needsInputNeNorm, List.map_cons, List.map_nil] using hNorm⟩
+    cases hIn : extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
+    | none => rw [hIn] at h; cases h
+    | some inps =>
+      rw [hIn] at h; dsimp only at h ⊢
+      rcases option_ite_none_some h with ⟨hPhysF, h⟩
+      simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq,
+        decide_eq_false_iff_not] at hPhysF
+      have hRawBounds : (staticDagInputs inps.toArray).size = prog.staticConsts.size ∧
+          runtimeBeforeStatic inps = true ∧
+          1 ≤ rawPhysicalInputCount inps.toArray ∧ rawPhysicalInputCount inps.toArray ≤ 3 :=
+        ⟨hPhysF.1.1.1, hPhysF.1.1.2, by omega, by omega⟩
+      have hPhysEq : physicalInputCount inps.toArray = rawPhysicalInputCount inps.toArray := by
+        unfold physicalInputCount rawPhysicalInputCount at hRawBounds ⊢
+        cases hE : (staticDagInputs inps.toArray).isEmpty <;> (
+          rw [hE] at hRawBounds
+          simp only [Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte] at hRawBounds ⊢
+          by_cases hRt0 : (runtimeDagInputs inps.toArray).size = 0 <;> simp [hRt0] <;> omega)
+      have hPhysMulti : ((staticDagInputs inps.toArray).size != prog.staticConsts.size ||
+          !runtimeBeforeStatic inps || physicalInputCount inps.toArray < 1 ||
+          physicalInputCount inps.toArray > 3) = false := by
+        simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq,
+          decide_eq_false_iff_not, hPhysEq]
+        exact ⟨⟨⟨hRawBounds.1, hRawBounds.2.1⟩, by omega⟩, by omega⟩
+      simp only [hPhysMulti, Bool.false_eq_true, ↓reduceIte]
+      cases hNd : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
+      | none => rw [hNd] at h; cases h
+      | some pair =>
+        rcases pair with ⟨dNodes, envFinal⟩; rw [hNd] at h; dsimp only at h ⊢
+        rcases option_ite_none_some h with ⟨hNorm, h⟩; rcases option_ite_none_some h with ⟨hNotIn0, h⟩
+        cases hLu : lookupShape envFinal outId with | none => rw [hLu] at h; cases h | some outDims =>
+        rw [hLu] at h; cases h
+        have hUnpNil := (packRuntimeInputPlan_not_packed_of_raw_le_3 inps dNodes hRawBounds.2.2.2).2
+        refine ⟨by simp only [extractDagOutputs, hNotIn0, Bool.false_eq_true, ↓reduceIte, hLu], ?_, hRawBounds.2.2.2⟩
+        unfold MultiDagAneDesc.needsInputNeNorm
+        simp only [List.map_cons, List.map_nil, hNorm, hUnpNil, List.isEmpty_nil,
+          Bool.not_true, Bool.or_false]
 
 /-- Project a multi-output packed HWX soundness witness back to the single-output `DagAneProgram` form. -/
 theorem multiDag_sound_to_single {aneIn : AneProgram} {hwx : ByteArray} {info : HwxInfo}
@@ -3308,7 +5038,7 @@ theorem multiDag_sound_to_single {aneIn : AneProgram} {hwx : ByteArray} {info : 
       }
       ∀ (hExtM : extractMultiDagAne? aneIn = some mdesc),
         mdesc.needsInputNeNorm = false →
-        ∃ y, Machine.runProgram hwx info (mdesc.inputSurfaces xs) = .ok #[y] ∧
+        ∃ y, Machine.runProgram hwx info (mdesc.hwxInputSurfaces xs) = .ok #[y] ∧
           ∀ (oi : Fin mdesc.outputs.size)
             (ch : Fin mdesc.outputs[oi].dims.c) (r : Fin mdesc.outputs[oi].dims.h)
             (col : Fin mdesc.outputs[oi].dims.w),
@@ -3324,8 +5054,32 @@ theorem multiDag_sound_to_single {aneIn : AneProgram} {hwx : ByteArray} {info : 
     nodes := (dagAneDesc aneIn hDag).nodes
     outputs := #[{ id := (dagAneDesc aneIn hDag).outId, dims := (dagAneDesc aneIn hDag).outDims }]
   }
-  obtain ⟨hExtM, hNoNorm⟩ := extractDagAne_to_multi hExt
+  obtain ⟨hExtM, hNoNorm, hRaw3⟩ := extractDagAne_to_multi hExt
   obtain ⟨y, hRun, hOut⟩ := hMulti hExtM hNoNorm
+  have hSurfEq : mdesc.hwxInputSurfaces xs = dagAneInputSurfaces aneIn hDag xs := by
+    have hNotPack := (packRuntimeInputPlan_not_packed_of_raw_le_3 (dagAneDesc aneIn hDag).inputs.toList
+      (dagAneDesc aneIn hDag).nodes.toList (by simpa only [Array.toArray_toList] using hRaw3)).1
+    unfold MultiDagAneDesc.hwxInputSurfaces dagAneInputSurfaces DagAneDesc.inputSurfaces packPhysicalInputSurfaces
+    dsimp only [mdesc]
+    have hStEmptyEq : (staticDagInputs (dagAneDesc aneIn hDag).inputs).toList.isEmpty =
+        (staticDagInputs (dagAneDesc aneIn hDag).inputs).isEmpty := by
+      cases hL : (staticDagInputs (dagAneDesc aneIn hDag).inputs).toList with
+      | nil =>
+        have hSz0 : (staticDagInputs (dagAneDesc aneIn hDag).inputs).size = 0 := by
+          rw [← Array.length_toList, hL]; rfl
+        simp [Array.isEmpty, hSz0]
+      | cons _ _ =>
+        have hSzPos : (staticDagInputs (dagAneDesc aneIn hDag).inputs).size ≠ 0 := by
+          have : (staticDagInputs (dagAneDesc aneIn hDag).inputs).size =
+              (staticDagInputs (dagAneDesc aneIn hDag).inputs).toList.length := rfl
+          rw [this, hL]; simp
+        simp [Array.isEmpty, hSzPos]
+    simp only [MultiDagAneDesc.staticInputs, MultiDagAneDesc.runtimeInputs,
+      DagAneDesc.staticInputs, DagAneDesc.runtimeInputs,
+      hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte,
+      hStEmptyEq, MultiDagAneDesc.inputSurfaces]
+    rfl
+  rw [hSurfEq] at hRun
   refine ⟨y, hRun, fun ch r col => ?_⟩
   have h0 := hOut ⟨0, Nat.zero_lt_one⟩ ch r col
   rw [packedOutOffset_zero] at h0
@@ -3381,5 +5135,46 @@ theorem s_c2_dag_unfolded :
             (col : Fin (dagAneOutDims aneIn h).w),
             elem (dagAneOutDims aneIn h) y ch r col = some (dagAneSem aneIn h xs ch r col) :=
   backend_dag_sound
+
+/-- When no static inputs are present, `runtimeDagInputs` is the entire input array. -/
+theorem runtimeDagInputs_eq_of_static_empty {inps : Array DagAneInput}
+    (h : (staticDagInputs inps).isEmpty = true) :
+    runtimeDagInputs inps = inps := by
+  have hStNil : inps.toList.filter (·.isStatic) = [] := by
+    have hSz : (staticDagInputs inps).size = 0 := by
+      simpa [Array.isEmpty] using h
+    have hL : (staticDagInputs inps).toList.length = 0 := by rwa [Array.length_toList]
+    have hF := List.eq_nil_of_length_eq_zero hL
+    simpa only [staticDagInputs, Array.toList_filter] using hF
+  have hAllRt : ∀ x ∈ inps.toList, (!x.isStatic) = true := by
+    intro x hx
+    cases hS : x.isStatic
+    · rfl
+    · have : x ∈ inps.toList.filter (·.isStatic) := List.mem_filter.mpr ⟨hx, hS⟩
+      rw [hStNil] at this; cases this
+  apply Array.ext'
+  rw [runtimeDagInputs, Array.toList_filter, List.filter_eq_self.mpr hAllRt]
+
+/-- When a `MultiDagAneDesc` has no static inputs and at most 3 runtime inputs, its HWX input
+    surfaces equal its logical runtime input surfaces. -/
+theorem hwxInputSurfaces_eq_inputSurfaces_of_static_empty (desc : MultiDagAneDesc)
+    (h : desc.staticInputs.isEmpty = true) (hLe : desc.runtimeInputs.size ≤ 3) (xs : desc.Inputs) :
+    desc.hwxInputSurfaces xs = desc.inputSurfaces xs := by
+  have hRaw : rawPhysicalInputCount desc.inputs ≤ 3 := by
+    unfold rawPhysicalInputCount
+    have hE : (staticDagInputs desc.inputs).isEmpty = true := h
+    simp only [hE, ↓reduceIte, Nat.add_zero]
+    exact hLe
+  have hNotPack := (packRuntimeInputPlan_not_packed_of_raw_le_3 desc.inputs.toList desc.nodes.toList
+    (by simpa only [Array.toArray_toList] using hRaw)).1
+  have hStEmptyList : desc.staticInputs.toList.isEmpty = true := by
+    have hSz0 : desc.staticInputs.size = 0 := by simpa [Array.isEmpty] using h
+    cases hL : desc.staticInputs.toList with
+    | nil => rfl
+    | cons _ _ =>
+      have : desc.staticInputs.size = desc.staticInputs.toList.length := rfl
+      rw [hL] at this; simp at this; omega
+  unfold MultiDagAneDesc.hwxInputSurfaces packPhysicalInputSurfaces
+  simp only [hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte, hStEmptyList]
 
 end Vane.Proofs

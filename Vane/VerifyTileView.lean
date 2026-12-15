@@ -624,6 +624,8 @@ def validateSpatialTiledWithViews (prog : AneProgram) (tiled : SpatialTiledProgr
     | none => throw "verify-tile-view: full program is outside MultiDagAneProgram"
   if fullDesc.inputs.size != 1 then
     throw s!"verify-tile-view: expected 1 graph input, got {fullDesc.inputs.size}"
+  if !fullDesc.staticInputs.isEmpty then
+    throw "verify-tile-view: static constant inputs are not supported for spatially tiled view programs"
   if fullDesc.outputs.isEmpty then
     throw "verify-tile-view: full program has 0 outputs"
   let fullIn ← match fullDesc.inputs[0]? with

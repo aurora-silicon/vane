@@ -922,7 +922,7 @@ def S_e2e_strict_verified_fused_concurrent : Prop :=
         ((multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env) →
         evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-          multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
+          multiCoreHwxInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
             ConcTrace fps initConcState tr stEnd →
             allDone fps.size stEnd →

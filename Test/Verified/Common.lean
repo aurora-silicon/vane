@@ -148,8 +148,8 @@ def checkStrictE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
                 throw s!"{label}: evalGraphOutputsMemo mismatch vs evalGraphOutputs at flat idx {i}: memo={vMemo}, orig={vOrig}"
           else
             throw s!"{label}: evalGraphOutputsMemo shape {yCore.shape} != evalGraphOutputs shape {yUnmemo.shape}"
-        let some inSurfs := multiCoreInputSurfaces g2 hCore env
-          | throw s!"{label}: multiCoreInputSurfaces g2 failed"
+        let some inSurfs := multiCoreHwxInputSurfaces g2 hCore env
+          | throw s!"{label}: multiCoreHwxInputSurfaces g2 failed"
         let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
         if outSurfs.size != 1 then
           throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
@@ -212,8 +212,8 @@ def verifyMultiRunExact (label : String) (g0 g2 : SSAGraph CoreOp)
       | throw s!"{label}: evalGraphOutputsMemo g0 failed"
     let outs := multiCoreDagOuts g2 hCore
     if hLen : ysCore.length = outs.size then
-      let some inSurfs := multiCoreInputSurfaces g2 hCore env
-        | throw s!"{label}: multiCoreInputSurfaces g2 failed"
+      let some inSurfs := multiCoreHwxInputSurfaces g2 hCore env
+        | throw s!"{label}: multiCoreHwxInputSurfaces g2 failed"
       let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
       if outSurfs.size != 1 then
         throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"

@@ -452,11 +452,6 @@ def uniformFiniteF16? (words : Array UInt16) : Option UInt16 :=
     else none
   else none
 
-/-- `true` iff every fp16 word in `words` round-trips bit-exactly through Q15.16 NE conv bias
-    conversion (`q15ToFp16 (biasToQ15 w) == w`). -/
-def q15BiasRoundtripOk (words : Array UInt16) : Bool :=
-  words.all fun w => q15ToFp16 (biasToQ15 w) == w
-
 /-- Map each modelled `ElemBinaryOp` to its hardware `PeBinOp` (`none` for `.div`). -/
 def coreBinaryToPeBinOp? : ElemBinaryOp → Option PeBinOp
   | .add => some .add
@@ -1463,6 +1458,7 @@ structure CoreDagDesc where
   nodes : Array DagAneNode
   outId : ValueId
   outDims : TensorDims
+  staticInputs : Array DagAneInput := #[]
   deriving Repr, BEq, DecidableEq
 
 /-- Association list tracking extracted constant tensors `(id, shape, fp16Words)`. -/
@@ -1563,111 +1559,36 @@ def lookupCoreQuant (qEnv : CoreQuantEnv) (v : ValueId) :
   | [] => none
   | (k, isDeq, sh, qw) :: rest => if k == v then some (isDeq, sh, qw) else lookupCoreQuant rest v
 
-/-- State threaded through `extractCoreDagNodes` for lazy `const_anchor` creation,
-    per-`(constId, dims)` 4D constant materialization caching, and quantized weight tracking
-    (matching `LayoutSelect`). -/
+/-- State threaded through `extractCoreDagNodes` for deduplicated static constant input binding
+    (`constants.bin`) and quantized weight tracking (matching `LayoutSelect`). -/
 structure CoreMatState where
-  in0Id : ValueId
-  in0Dims : TensorDims
-  anchor? : Option ValueId := none
-  matCache : List (ValueId × TensorDims × ValueId) := []
+  staticInputs : List DagAneInput := []
+  staticCache : List (ValueId × TensorDims × ValueId) := []
   qEnv : CoreQuantEnv := []
   deriving Repr, BEq, DecidableEq
 
-/-- Look up a previously materialized constant tensor `(cId, cDims)` in `matCache`. -/
+/-- Look up a previously bound static constant `(cId, cDims)` in `staticCache`. -/
 def lookupMatConst (cache : List (ValueId × TensorDims × ValueId)) (cId : ValueId)
     (cDims : TensorDims) : Option ValueId :=
   match cache with
   | [] => none
   | (k, d, mv) :: rest => if k == cId && d == cDims then some mv else lookupMatConst rest cId cDims
 
-/-- Pack `[cc, hc, wc]` constant words into `[wc, cc*hc]` order for `transpose [0, 3, 2, 1]`. -/
-def packMatConstWords (ch wc : Nat) (words : Array UInt16) : Array UInt16 :=
-  Array.ofFn (n := ch * wc) fun i =>
-    words.getD ((i.val % ch) * wc + i.val / ch) 0x0000
-
-/-- Pure functional lowering of a single `W ≤ 128` constant tensor materialization into the exact
-    `DagAneNode` sequence emitted by `Vane.Backend.LayoutSelect.materializeConstChunk`. -/
-def buildMaterializeConstDagNodes (ancVid : ValueId) (cDims : TensorDims)
-    (words : Array UInt16) (nextSynthId : ValueId) :
-    List DagAneNode × ValueId × ValueId :=
-  let cc := cDims.c
-  let hc := cDims.h
-  let wc := cDims.w
-  let ch := cc * hc
-  let total := ch * wc
-  let oneD : TensorDims := { c := 1, h := 1, w := 1 }
-  if hc == 1 && wc == 1 then
-    let v0 := nextSynthId
-    ([.neConv ancVid v0 oneD { c := cc, h := 1, w := 1 } 1 1 1 1 0 0 false
-        (Array.replicate cc 0x0000) (some words) .none],
-     v0, nextSynthId + 1)
-  else if wc == 1 then
-    let v0 := nextSynthId
-    let v1 := nextSynthId + 1
-    let flatD : TensorDims := { c := ch, h := 1, w := 1 }
-    ([.neConv ancVid v0 oneD flatD 1 1 1 1 0 0 false
-        (Array.replicate ch 0x0000) (some words) .none,
-      .reshape v0 v1 flatD { c := cc, h := hc, w := 1 } false],
-     v1, nextSynthId + 2)
-  else
-    let packed := packMatConstWords ch wc words
-    let flatD : TensorDims := { c := total, h := 1, w := 1 }
-    let preTrD : TensorDims := { c := wc, h := ch, w := 1 }
-    let postTrD : TensorDims := { c := 1, h := ch, w := wc }
-    let v0 := nextSynthId
-    let convNd := DagAneNode.neConv ancVid v0 oneD flatD 1 1 1 1 0 0 false
-      (Array.replicate total 0x0000) (some packed) .none
-    let (rs1Nodes, curV1, nid1) :=
-      if ch > 1 then
-        ([.reshape v0 (v0 + 1) flatD preTrD false], v0 + 1, v0 + 2)
-      else ([], v0, v0 + 1)
-    let v2 := nid1
-    let trNd := DagAneNode.transpose curV1 v2 preTrD postTrD #[0, 3, 2, 1]
-    let (rs2Nodes, finalV, nid2) :=
-      if cc > 1 then
-        ([.reshape v2 (v2 + 1) postTrD cDims false], v2 + 1, v2 + 2)
-      else ([], v2, v2 + 1)
-    ([convNd] ++ rs1Nodes ++ [trNd] ++ rs2Nodes, finalV, nid2)
-
-/-- Extract the `cw`-wide column slice starting at `w0` from `[cDims.c, cDims.h, cDims.w]`
-    row-major constant words, matching `LayoutSelect.materializeConst4D`. -/
-def extractConstWChunk (cDims : TensorDims) (words : Array UInt16) (w0 cw : Nat) : Array UInt16 :=
-  Array.ofFn (n := cDims.c * cDims.h * cw) fun i =>
-    let chIdx := i.val / cw
-    let wi := i.val % cw
-    words.getD (chIdx * cDims.w + w0 + wi) 0x0000
-
-/-- Recursively lower `rem` consecutive 128-wide W-chunks starting at chunk index `ci`
-    with fresh synthetic output `ValueId`s starting at `nextId`. -/
-def buildWideConstChunks (ancVid : ValueId) (cDims : TensorDims) (words : Array UInt16) :
-    Nat → Nat → ValueId → List DagAneNode × List ValueId × List TensorDims × ValueId
-  | _, 0, nextId => ([], [], [], nextId)
-  | ci, rem + 1, nextId =>
-    let w0 := ci * 128
-    let cw := min 128 (cDims.w - w0)
-    let chunkD : TensorDims := { cDims with w := cw }
-    let subWords := extractConstWChunk cDims words w0 cw
-    let (chunkNodes, cv, nid1) := buildMaterializeConstDagNodes ancVid chunkD subWords nextId
-    let (restNodes, restIds, restDims, nid2) :=
-      buildWideConstChunks ancVid cDims words (ci + 1) rem nid1
-    (chunkNodes ++ restNodes, cv :: restIds, chunkD :: restDims, nid2)
-
-/-- Pure functional lowering of any-width (`W ≥ 1`) 4D constant tensor materialization into the
-    exact `DagAneNode` sequence emitted by `Vane.Backend.LayoutSelect.materializeConst4D`
-    (single chunk when `cDims.w ≤ 128`, or `ceilDiv cDims.w 128` chunks joined by W-axis
-    `.hwConcat` when `cDims.w > 128`). -/
-def buildMaterializeConst4DDagNodes (ancVid : ValueId) (cDims : TensorDims)
-    (words : Array UInt16) (nextSynthId : ValueId) :
-    List DagAneNode × ValueId × ValueId :=
-  if cDims.w <= 128 then
-    buildMaterializeConstDagNodes ancVid cDims words nextSynthId
-  else
-    let numChunks := ceilDiv cDims.w 128
-    let (chunkNodes, chunkIds, chunkDims, nid1) :=
-      buildWideConstChunks ancVid cDims words 0 numChunks nextSynthId
-    let mv := nid1
-    (chunkNodes ++ [.hwConcat chunkIds mv chunkDims cDims 3], mv, nid1 + 1)
+/-- Bind or reuse a static constant input `(cId, cDims, cWords)` in `mat`, returning
+    `(constVid, mat', nextSynthId')`. -/
+def bindStaticConst (mat : CoreMatState) (cId : ValueId) (cDims : TensorDims)
+    (cWords : Array UInt16) (nextSynthId : ValueId) :
+    ValueId × CoreMatState × ValueId :=
+  match lookupMatConst mat.staticCache cId cDims with
+  | some existingVid => (existingVid, mat, nextSynthId)
+  | none =>
+    let vid := nextSynthId
+    let inp : DagAneInput := { id := vid, dims := cDims, staticData? := some cWords }
+    (vid,
+     { mat with
+       staticInputs := mat.staticInputs ++ [inp]
+       staticCache := (cId, cDims, vid) :: mat.staticCache },
+     nextSynthId + 1)
 
 /-- Association list tracking `(ValueId, logicalShape, physicalDims)` for runtime SSA values. -/
 abbrev CoreShapeEnv := List (ValueId × List Nat × TensorDims)
@@ -1706,9 +1627,9 @@ def extractDagInputsLogical :
     | _, _ => none
 
 /-- Extract `DagAneNode`s for a constant-operand `CoreOp.elemBinary` (`x op c` or `c op x`),
-    covering 2D/3D/4D logical broadcasting, scalar/uniform PE-chain lowering (`add`, `sub`, `mul`,
-    `div`), and cached 4D constant materialization (any positive width `W ≥ 1`, exact Q15.16 bias
-    roundtrip). -/
+    covering 2D/3D/4D logical broadcasting, zero-overhead scalar/uniform PE-chain lowering
+    (`add`, `sub`, `mul`, `div`), and bundled static-constant surface binding (`constants.bin`)
+    for arbitrary non-uniform fp16 constants (0 `const_gen` tasks, 0 ULP loss). -/
 def extractCoreConstBinary?
     (bop : ElemBinaryOp) (outId : ValueId) (outLog : List Nat) (outDims : TensorDims)
     (xId : ValueId) (xLog : List Nat) (xDims : TensorDims)
@@ -1770,33 +1691,20 @@ def extractCoreConstBinary?
                 else none
           | _ => none
         | none =>
-          if !q15BiasRoundtripOk cWords then none
+          if !constOnLeft && bop == .div && !cWords.all (fun w => neNorm w == w) then none
           else
-            let (matNodes, matVid, mat', nid1) : List DagAneNode × ValueId × CoreMatState × ValueId :=
-              match lookupMatConst mat.matCache cId cDims with
-              | some existingVid => ([], existingVid, mat, nextSynthId)
-              | none =>
-                let (ancNodes, ancVid, ancOpt, nid0) :=
-                  match mat.anchor? with
-                  | some av => ([], av, some av, nextSynthId)
-                  | none =>
-                    let av := nextSynthId
-                    ([DagAneNode.constAnchor mat.in0Id av mat.in0Dims], av, some av, nextSynthId + 1)
-                let (chunkNodes, mv, nidC) := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
-                (ancNodes ++ chunkNodes, mv,
-                 { mat with anchor? := ancOpt, matCache := (cId, cDims, mv) :: mat.matCache }, nidC)
-            let (lhsId, rhsId) := if constOnLeft then (matVid, xId) else (xId, matVid)
+            let (constVid, mat', nid1) := bindStaticConst mat cId cDims cWords nextSynthId
+            let (lhsId, rhsId) := if constOnLeft then (constVid, xId) else (xId, constVid)
             match coreBinaryToPeBinOp? bop with
             | some peBin =>
-              some (matNodes ++ [DagAneNode.binary lhsId rhsId outId lhsDims rhsDims outDims peBin false],
+              some ([DagAneNode.binary lhsId rhsId outId lhsDims rhsDims outDims peBin false],
                     mat', nid1)
             | none =>
               match extractNeActOp? (.lut .inverse) with
               | none => none
               | some invAct =>
                 let vInv := nid1
-                some (matNodes ++
-                      [DagAneNode.unary rhsId vInv rhsDims (.neAct invAct),
+                some ([DagAneNode.unary rhsId vInv rhsDims (.neAct invAct),
                        DagAneNode.binary lhsId vInv outId lhsDims rhsDims outDims .mul false],
                       mat', nid1 + 1)
   | _, _ => none
@@ -1832,6 +1740,36 @@ def isOversizedTransposeProducer (cNodes : List DagAneNode) (vid : ValueId) : Bo
     match nd with
     | .transpose _ outId inDims _ perm => outId == vid && isOversizedTranspose inDims perm
     | _ => false
+
+/-- Resolve one `CoreOp.concat` operand list, allowing each operand to be either a runtime SSA value
+    in `env` or a `neNorm`-invariant fp16 constant in `cEnv` (bound via `bindStaticConst`). -/
+def resolveCoreConcatInputs (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreConstEnv)
+    (aEnv : CoreAliasEnv) (mat : CoreMatState) (nextSynthId : ValueId) :
+    List ValueId → Option (List ValueId × List (List Nat × TensorDims) × CoreMatState × ValueId)
+  | [] => some ([], [], mat, nextSynthId)
+  | iv :: rest =>
+    match lookupLogicalShape env iv with
+    | some p =>
+      match resolveCoreConcatInputs allowLogical env cEnv aEnv mat nextSynthId rest with
+      | some (rRest, pRest, mat', nid') =>
+        some (resolveAlias aEnv iv :: rRest, p :: pRest, mat', nid')
+      | none => none
+    | none =>
+      match lookupCoreConst cEnv iv with
+      | some (cSh, cWords) =>
+        let cDims? := if allowLogical then logicalToDims? cSh else parseDims4DList? cSh
+        match cDims? with
+        | some cDims =>
+          if cWords.size == cDims.c * (cDims.h * cDims.w) &&
+             cWords.all (fun w => neNorm w == w) then
+            let (constVid, mat1, nid1) := bindStaticConst mat iv cDims cWords nextSynthId
+            match resolveCoreConcatInputs allowLogical env cEnv aEnv mat1 nid1 rest with
+            | some (rRest, pRest, mat', nid') =>
+              some (constVid :: rRest, (cSh, cDims) :: pRest, mat', nid')
+            | none => none
+          else none
+        | none => none
+      | none => none
 
 /-- Extract one modelled fp16 `CoreOp` node (`const`, `conv`, `elemUnary`, `elemBinary`, `lut`,
     `pool`, `reduce`, `slice`, `concat`, `reshape`, `transpose`, `matmul`) against
@@ -2220,6 +2158,8 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
                         some ([.slice4D rIn outId inDims outDims 0 0 b2 1 1], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                       else if b1 == 0 && e1 == mIn && b2 == 0 && e2 == kIn then
                         some ([.cSlice rIn outId inDims outDims (b0 * mIn)], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      else if hIn == 1 && hOut == 1 && b0 == 0 && e0 == 1 && b2 == 0 && e2 == kIn then
+                        some ([.cSlice rIn outId inDims outDims b1], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                       else none
                     else none
                   | [1, cIn], [1, cOut], [0, c0], [1, c1], [1, sC] =>
@@ -2238,18 +2178,17 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
               | _ => none
             | .concat axis =>
               if nd.inputs.size < 2 then none
-              else match lookupLogicalShapeList env nd.inputs.toList with
+              else match resolveCoreConcatInputs allowLogical env cEnv aEnv mat nextSynthId nd.inputs.toList with
                 | none => none
-                | some inPairs =>
+                | some (rIns, inPairs, mat', nid') =>
                   let inDims := inPairs.map Prod.snd
-                  let rIns := nd.inputs.toList.map (resolveAlias aEnv)
                   match outLog with
                   | [1, _, _, _] =>
                     if !inPairs.all (fun p => p.1.length == 4) then none
                     else if axis == 1 then
                       if inDims.all (fun d => d.h == outDims.h && d.w == outDims.w) &&
                          cConcatSumC inDims == outDims.c then
-                        some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                        some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
                       else none
                     else if axis == 2 || axis == 3 then
                       let compatOk :=
@@ -2257,7 +2196,7 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
                         else inDims.all (fun d => d.c == outDims.c && d.h == outDims.h) && wConcatPrefixAligned 0 inDims
                       let sumOk := hwConcatSumAxis axis inDims == (if axis == 2 then outDims.h else outDims.w)
                       if compatOk && sumOk then
-                        some ([.hwConcat rIns outId inDims outDims axis], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                        some ([.hwConcat rIns outId inDims outDims axis], (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
                       else none
                     else none
                   | [hO, mO, kO] =>
@@ -2265,13 +2204,17 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
                        inPairs.all (fun p => match p.1 with | [hI, mI, _] => hI == hO && mI == mO | _ => false) &&
                        wConcatPrefixAligned 0 inDims &&
                        hwConcatSumAxis 3 inDims == kO then
-                      some ([.hwConcat rIns outId inDims outDims 3], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      some ([.hwConcat rIns outId inDims outDims 3], (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
+                    else if axis == 1 && hO == 1 &&
+                       inPairs.all (fun p => match p.1 with | [hI, _, kI] => hI == 1 && kI == kO | _ => false) &&
+                       cConcatSumC inDims == mO then
+                      some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
                     else none
                   | [1, cO] =>
                     if axis == 1 &&
                        inPairs.all (fun p => p.1.length == 2) &&
                        cConcatSumC inDims == cO then
-                      some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
                     else none
                   | _ => none
             | .reshape targetShape =>
@@ -2397,7 +2340,8 @@ def resolveCoreOutputs (env0 envFinal : CoreShapeEnv)
             some (copyRest, { id := rOut, dims := d } :: outsRest, nextIdFinal)
 
 /-- Spec-owned decidable extractor for fp16 PE + NE Act + NE Conv + Pool + Reduce + C-View `SSAGraph CoreOp` DAGs
-    (`1..3` fp16 positive-4D inputs, `1` non-aliased fp16 output, `nodes.size ≥ 1`, fresh SSA IDs). -/
+    (`1..3` physical input surfaces including optional bundled static constants, `1` non-aliased fp16 output,
+    `nodes.size ≥ 1`, fresh SSA IDs). -/
 def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
   if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 then none
   else match g.outputs.toList with
@@ -2407,21 +2351,24 @@ def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
         let inps := in0 :: restInps
         let inShapes := inps.map fun i => [1, i.dims.c, i.dims.h, i.dims.w]
         let env0 := dagInputLogicalShapeEnv inps inShapes
-        let mat0 : CoreMatState := { in0Id := in0.id, in0Dims := in0.dims }
+        let mat0 : CoreMatState := {}
         let nextSynth0 := maxGraphValueId g + 1
         match extractCoreDagNodes false env0 [] [] mat0 nextSynth0 g.nodes.toList with
         | none => none
-        | some (cNodes, envFinal, _, aliasFinal, _, nextSynthFinal) =>
-          if cNodes.isEmpty || !dagNodesAllCovered (inps.map (·.id)) cNodes then none
+        | some (cNodes, envFinal, _, aliasFinal, matFinal, nextSynthFinal) =>
+          let allInIds := inps.map (·.id) ++ matFinal.staticInputs.map (·.id)
+          if inps.length + (if matFinal.staticInputs.isEmpty then 0 else 1) > 3 then none
+          else if cNodes.isEmpty || !dagNodesAllCovered allInIds cNodes then none
           else match resolveCoreOutputs env0 envFinal aliasFinal cNodes nextSynthFinal [outId] with
             | some (copyNodes, [outSpec], _) =>
-              if dagNeedsInputNeNorm (cNodes ++ copyNodes) [outSpec.id] then none
+              if dagNeedsInputNeNorm (cNodes ++ copyNodes) [outSpec.id] (staticNormedIds matFinal.staticInputs) then none
               else
                 some {
                   inputs := inps.toArray
                   nodes := (cNodes ++ copyNodes).toArray
                   outId := outSpec.id
                   outDims := outSpec.dims
+                  staticInputs := matFinal.staticInputs.toArray
                 }
             | _ => none
       | _ => none
@@ -2461,10 +2408,15 @@ def coreInputSurfacesList (inps : List DagAneInput) (env : Env UInt16) :
     | some s, some ss => some (s :: ss)
     | _, _ => none
 
-/-- Encode all runtime inputs of a `CoreDagGraph` from `env` into HWX input surfaces. -/
+/-- Encode all runtime and bundled static constant inputs of a `CoreDagGraph` from `env` into
+    physical HWX input surfaces. -/
 def coreInputSurfaces (g : SSAGraph CoreOp) (h : CoreDagGraph g) (env : Env UInt16) :
     Option (Array (Machine.Surface UInt16)) :=
-  (coreInputSurfacesList (coreDagDesc g h).inputs.toList env).map List.toArray
+  let desc := coreDagDesc g h
+  (coreInputSurfacesList desc.inputs.toList env).map fun ss =>
+    let rt := ss.toArray
+    if desc.staticInputs.isEmpty then rt
+    else rt.push (packStaticConstSurface desc.staticInputs.toList)
 
 /-- Build a CoreIR `Env UInt16` binding every graph input of `g` from shaped 3D input tensors. -/
 def coreEnvOfInputs (g : SSAGraph CoreOp) (h : CoreDagGraph g)
@@ -2486,30 +2438,37 @@ structure MultiCoreDagDesc where
   inputShapes : Array (List Nat)
   nodes : Array DagAneNode
   outputs : Array DagAneOutput
+  staticInputs : Array DagAneInput := #[]
   deriving Repr, BEq, DecidableEq
 
-/-- `true` iff a raw graph input in `desc` can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
-    `cSlice`/`cConcat`, or unnormalized output `pack_out`, requiring `EnvNeNorm env`.
-    False for every graph whose views/slices/concats consume already-normalized values. -/
+/-- `true` iff a raw runtime graph input in `desc` can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
+    `cSlice`/`cConcat`, an unnormalized output `pack_out`, or a packed runtime input requiring `unpack_in`,
+    requiring `EnvNeNorm env`.
+    Static constant inputs whose payload words are `neNorm`-invariant do NOT trigger this flag. -/
 def MultiCoreDagDesc.needsInputNeNorm (desc : MultiCoreDagDesc) : Bool :=
   dagNeedsInputNeNorm desc.nodes.toList (desc.outputs.toList.map (·.id))
+    (staticNormedIds desc.staticInputs.toList) ||
+  !(packRuntimeInputPlanList desc.inputs.toList (!desc.staticInputs.isEmpty) desc.nodes.toList).unpackedInputIds.isEmpty
 
 /-- Spec-owned decidable extractor for multi-output (`K ≥ 1`) fp16 modelled `SSAGraph CoreOp` DAGs
-    (`1..3` fp16 positive 2D/3D/4D inputs, `≥ 1` non-aliased fp16 outputs, `nodes.size ≥ 1`, fresh
-    SSA IDs). Accepts raw inputs feeding views/slices/concats (tracked via `needsInputNeNorm`). -/
+    (`≥ 1` runtime inputs packed into `1..3` physical input surfaces including optional bundled static
+    constants, `≥ 1` non-aliased fp16 outputs, `nodes.size ≥ 1`, fresh SSA IDs). Accepts raw inputs
+    feeding views/slices/concats (tracked via `needsInputNeNorm`). -/
 def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
-  if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 || g.outputs.size < 1 then none
+  if g.nodes.size < 1 || g.inputs.size < 1 || g.outputs.size < 1 then none
   else match extractDagInputsLogical g.inputs.toList with
     | some (in0 :: restInps, sh0 :: restShs) =>
       let inps := in0 :: restInps
       let inShapes := sh0 :: restShs
       let env0 := dagInputLogicalShapeEnv inps inShapes
-      let mat0 : CoreMatState := { in0Id := in0.id, in0Dims := in0.dims }
+      let mat0 : CoreMatState := {}
       let nextSynth0 := maxGraphValueId g + 1
       match extractCoreDagNodes true env0 [] [] mat0 nextSynth0 g.nodes.toList with
       | none => none
-      | some (cNodes, envFinal, _, aliasFinal, _, nextSynthFinal) =>
-        if cNodes.isEmpty || !dagNodesAllCovered (inps.map (·.id)) cNodes then none
+      | some (cNodes, envFinal, _, aliasFinal, matFinal, nextSynthFinal) =>
+        let allInIds := inps.map (·.id) ++ matFinal.staticInputs.map (·.id)
+        let normInIds := inps.map (·.id) ++ staticNormedIds matFinal.staticInputs
+        if cNodes.isEmpty || !dagNodesAllCovered allInIds cNodes || !dagNodesNormOk normInIds cNodes then none
         else match resolveCoreOutputs env0 envFinal aliasFinal cNodes nextSynthFinal g.outputs.toList with
           | none => none
           | some (copyNodes, outs, _) =>
@@ -2518,6 +2477,7 @@ def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
               inputShapes := inShapes.toArray
               nodes := (cNodes ++ copyNodes).toArray
               outputs := outs.toArray
+              staticInputs := matFinal.staticInputs.toArray
             }
     | _ => none
 
@@ -2559,11 +2519,21 @@ def coreInputSurfacesLogicalList :
     | _, _ => none
   | _, _, _ => none
 
-/-- Encode all runtime inputs of a `MultiCoreDagGraph` from `env` into HWX input surfaces. -/
+/-- Encode all runtime inputs of a `MultiCoreDagGraph` from `env` into runtime input surfaces
+    (for chain / external-input callers; static constants are provided separately via `constants.bin`). -/
 def multiCoreInputSurfaces (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) (env : Env UInt16) :
     Option (Array (Machine.Surface UInt16)) :=
   let desc := multiCoreDagDesc g h
   (coreInputSurfacesLogicalList desc.inputs.toList desc.inputShapes.toList env).map List.toArray
+
+/-- Encode all runtime and bundled static constant inputs of a `MultiCoreDagGraph` from `env`
+    into physical HWX input surfaces (for single-HWX execution). -/
+def multiCoreHwxInputSurfaces (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) (env : Env UInt16) :
+    Option (Array (Machine.Surface UInt16)) :=
+  let desc := multiCoreDagDesc g h
+  let plan := packRuntimeInputPlanList desc.inputs.toList (!desc.staticInputs.isEmpty) desc.nodes.toList
+  (coreInputSurfacesLogicalList desc.inputs.toList desc.inputShapes.toList env).map fun ss =>
+    packPhysicalInputSurfaces plan desc.staticInputs.toList ss.toArray
 
 /-- `true` iff `u` is an IEEE 754 binary16 NaN bit pattern (exponent `0x1f`, non-zero fraction). -/
 def isF16NaN (u : UInt16) : Bool :=
