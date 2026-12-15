@@ -2332,6 +2332,120 @@ theorem evalOnnxBytes_of_withOpset {rawOnnx : ByteArray} {opts : CompileOnnxOpts
   | error _ =>
     simp only [hOpset, hEval]
 
+theorem evalOnnxNodeWithContext_imp_extended {opset : Int} {int64Inits : OnnxInt64InitMap}
+    {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxNodeWithContext opset int64Inits env nd = .ok env') :
+    evalOnnxNodeExtended opset int64Inits env nd = .ok env' := by
+  have hUnf := h
+  unfold evalOnnxNodeWithContext at hUnf
+  obtain ⟨hDom, h1⟩ := except_ite_throw_ok hUnf
+  obtain ⟨⟨⟩, hDisj, h2⟩ := except_bind_ok h1
+  unfold evalOnnxNodeExtended
+  simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj]
+  split
+  · rename_i hOp; exfalso
+    rw [hOp] at h2; unfold evalOnnxNode at h2
+    simp [hDom, hOp] at h2
+  · rename_i hOp; exfalso
+    rw [hOp] at h2; unfold evalOnnxNode at h2
+    simp [hDom, hOp] at h2
+  · rename_i hOp; exfalso
+    rw [hOp] at h2; unfold evalOnnxNode at h2
+    simp [hDom, hOp] at h2
+  · rename_i hOp; exfalso
+    rw [hOp] at h2; unfold evalOnnxNode at h2
+    simp [hDom, hOp] at h2
+  · rename_i hOp; exfalso
+    rw [hOp] at h2; unfold evalOnnxNode at h2
+    simp [hDom, hOp] at h2
+  · rename_i hOp; exfalso
+    rw [hOp] at h2; unfold evalOnnxNode at h2
+    simp [hDom, hOp] at h2
+  · exact h
+
+theorem evalOnnxNodesWithContext_imp_extended {opset : Int} {int64Inits : OnnxInt64InitMap}
+    {env env' : OnnxValEnv} {nodes : List OnnxNode}
+    (h : evalOnnxNodesWithContext opset int64Inits env nodes = .ok env') :
+    evalOnnxNodesExtended opset int64Inits env nodes = .ok env' := by
+  induction nodes generalizing env with
+  | nil =>
+    unfold evalOnnxNodesWithContext at h; cases h; rfl
+  | cons nd rest ih =>
+    unfold evalOnnxNodesWithContext at h
+    obtain ⟨envMid, hNd, hRest⟩ := except_bind_ok h
+    unfold evalOnnxNodesExtended
+    simp only [bind, Except.bind, evalOnnxNodeWithContext_imp_extended hNd]
+    exact ih hRest
+
+theorem evalOnnxGraphWithOpset_ok_eq_extended {opset : Int} {g : OnnxGraph}
+    {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
+    (h1 : evalOnnxGraphWithOpset opset g inputs = .ok outs1)
+    (h2 : evalOnnxGraphExtended opset g inputs = .ok outs2) :
+    outs1 = outs2 := by
+  unfold evalOnnxGraphWithOpset at h1
+  unfold evalOnnxGraphExtended at h2
+  obtain ⟨⟨fp16Inits, i64Inits⟩, hInit, h1⟩ := except_bind_ok h1
+  rw [hInit] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨inSpecs, hIn, h1⟩ := except_bind_ok h1
+  rw [hIn] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨hNotEmpty, h1⟩ := except_ite_throw_ok h1
+  simp only [hNotEmpty, Bool.false_eq_true, ↓reduceIte] at h2
+  obtain ⟨envIn, hBuild, h1⟩ := except_bind_ok h1
+  rw [hBuild] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨envFinal1, hNodes1, h1⟩ := except_bind_ok h1
+  rw [evalOnnxNodesWithContext_imp_extended hNodes1] at h2
+  dsimp only [bind, Except.bind] at h2
+  exact Except.ok.inj (h1.symm.trans h2)
+
+theorem evalOnnxGraph_ok_eq_extended {opset : Int} {g : OnnxGraph}
+    {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
+    (h1 : evalOnnxGraph g inputs = .ok outs1)
+    (h2 : evalOnnxGraphExtended opset g inputs = .ok outs2) :
+    outs1 = outs2 := by
+  unfold evalOnnxGraph at h1
+  unfold evalOnnxGraphExtended at h2
+  obtain ⟨initSpecs, hInit1, h1⟩ := except_bind_ok h1
+  obtain ⟨⟨fp16Inits, i64Inits⟩, hInit2, h2⟩ := except_bind_ok h2
+  have hInitEq : initSpecs = fp16Inits ∧ i64Inits = [] := by
+    unfold extractOnnxInitSpecs at hInit1
+    unfold extractOnnxAllInitSpecs at hInit2
+    obtain ⟨s1, hs1, hp1⟩ := except_bind_ok hInit1
+    obtain ⟨⟨f2, i2⟩, hs2, hp2⟩ := except_bind_ok hInit2
+    cases hp1; cases hp2
+    obtain ⟨hS, hI⟩ := extractOnnxInitSpecsAux_eq_all hs1 hs2
+    exact ⟨congrArg List.toArray hS, hI⟩
+  rcases hInitEq with ⟨rfl, rfl⟩
+  obtain ⟨inSpecs, hIn1, h1⟩ := except_bind_ok h1
+  rw [hIn1] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨hNotEmpty, h1⟩ := except_ite_throw_ok h1
+  simp only [hNotEmpty, Bool.false_eq_true, ↓reduceIte] at h2
+  obtain ⟨envIn, hBuild1, h1⟩ := except_bind_ok h1
+  rw [hBuild1] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨envFinal1, hNodes1, h1⟩ := except_bind_ok h1
+  have hNodes1Ext := evalOnnxNodesWithContext_imp_extended (evalOnnxNodes_eq_withContext_nil opset hNodes1)
+  rw [hNodes1Ext] at h2; dsimp only [bind, Except.bind] at h2
+  exact Except.ok.inj (h1.symm.trans h2)
+
+theorem evalOnnxBytes_of_extended {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
+    {inputs outs : Array (Machine.Surface UInt16)}
+    {model : OnnxModel} {opset : Int}
+    (hParse : parseOnnx rawOnnx = .ok model)
+    (hOpset : extractDefaultOnnxOpset model.opsetImports.toList = .ok opset)
+    (hEval : evalOnnxGraphExtended opset model.graph inputs = .ok outs) :
+    evalOnnxBytes rawOnnx opts inputs = .ok outs := by
+  unfold evalOnnxBytes
+  simp only [bind, Except.bind, hParse, extractDefaultOnnxOpset_implies_check hOpset]
+  cases hOld : evalOnnxGraph model.graph inputs with
+  | ok outs1 =>
+    exact congrArg Except.ok (evalOnnxGraph_ok_eq_extended hOld hEval)
+  | error _ =>
+    simp only [hOpset]
+    cases hCtx : evalOnnxGraphWithOpset opset model.graph inputs with
+    | ok outs2 =>
+      exact congrArg Except.ok (evalOnnxGraphWithOpset_ok_eq_extended hCtx hEval)
+    | error _ =>
+      exact hEval
+
 -- ============================================================================
 -- Shared Step Composition Helpers
 -- ============================================================================
@@ -2516,7 +2630,7 @@ abbrev LowerNodesSimResult (opset : Int) (int64Inits : OnnxInt64InitMap) (nodes 
     (envOnnx : OnnxValEnv) (envCore : Env CoreQuantScalar) : Prop :=
   ∃ (envOnnx' : OnnxValEnv) (envCore' : Env CoreQuantScalar) (newNodes : List (IRNode CoreOp)),
     coreNodes = acc.reverse ++ newNodes ∧
-    evalOnnxNodesWithContext opset int64Inits envOnnx nodes = .ok envOnnx' ∧
+    evalOnnxNodesExtended opset int64Inits envOnnx nodes = .ok envOnnx' ∧
     evalNodes onnxCoreQuantSem envCore newNodes = some envCore' ∧
     LowerEnvRel nextVid' mp' envOnnx' envCore' ∧
     (AllNonNaN mp envOnnx →
@@ -2535,6 +2649,41 @@ theorem evalOnnxNodeWithContext_of_node
   unfold evalOnnxNodeWithContext
   simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj]
   exact hNode
+
+/-- Composes a single lowered ONNX node evaluated under `evalOnnxNodeExtended`
+    (emitting 1 or more CoreIR nodes) with the tail IH. -/
+theorem lowerOnnxNodes_sim_compose_ext
+    {opset : Int} {int64Inits : OnnxInt64InitMap}
+    {nd : OnnxNode} {rest : List OnnxNode}
+    {nvMid nextVid' : Nat} {mp mp' : OnnxLowerMap}
+    {acc coreNodes emitted : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore envMid : Env CoreQuantScalar}
+    {outName : String} {outShape : List Nat} {yOnnx : TensorVal UInt16}
+    (hEvalNd : evalOnnxNodeExtended opset int64Inits envOnnx nd = .ok ((outName, yOnnx) :: envOnnx))
+    (hEvalOnnxStep : evalNodes onnxCoreQuantSem envCore emitted =
+      some (Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))))
+    (hStepNN : AllNonNaN mp envOnnx →
+      evalNodes coreFp16QuantSem envCore emitted =
+        some (Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) ∧
+      ∀ idx, isF16NaN (yOnnx.data idx) = false)
+    (hTailSim : LowerNodesSimResult opset int64Inits rest nextVid'
+      ((outName, nvMid, outShape, false) :: mp) mp'
+      (emitted.reverse ++ acc) coreNodes
+      ((outName, yOnnx) :: envOnnx)
+      (Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)))) :
+    LowerNodesSimResult opset int64Inits (nd :: rest) nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  obtain ⟨envOnnx', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hNNRest⟩ := hTailSim
+  refine ⟨envOnnx', envCore', emitted ++ restNew, ?_, ?_, ?_, hRel', ?_⟩
+  · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
+  · unfold evalOnnxNodesExtended
+    simp only [bind, Except.bind, hEvalNd]
+    exact hEvalRest
+  · rw [evalNodes_append, hEvalOnnxStep]
+    exact hOnnxRest
+  · intro hNN
+    obtain ⟨hCoreStep, hYNN⟩ := hStepNN hNN
+    obtain ⟨hCoreRest, hNN'⟩ := hNNRest (allNonNaN_step false hNN (fun _ => hYNN))
+    exact ⟨by rw [evalNodes_append, hCoreStep]; exact hCoreRest, hNN'⟩
 
 /-- Composes a single lowered ONNX node (emitting 1 or more CoreIR nodes) with the tail IH. -/
 theorem lowerOnnxNodes_sim_compose
@@ -2556,19 +2705,9 @@ theorem lowerOnnxNodes_sim_compose
       (emitted.reverse ++ acc) coreNodes
       ((outName, yOnnx) :: envOnnx)
       (Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)))) :
-    LowerNodesSimResult opset int64Inits (nd :: rest) nextVid' mp mp' acc coreNodes envOnnx envCore := by
-  obtain ⟨envOnnx', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hNNRest⟩ := hTailSim
-  refine ⟨envOnnx', envCore', emitted ++ restNew, ?_, ?_, ?_, hRel', ?_⟩
-  · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesWithContext
-    simp only [bind, Except.bind, hEvalNd]
-    exact hEvalRest
-  · rw [evalNodes_append, hEvalOnnxStep]
-    exact hOnnxRest
-  · intro hNN
-    obtain ⟨hCoreStep, hYNN⟩ := hStepNN hNN
-    obtain ⟨hCoreRest, hNN'⟩ := hNNRest (allNonNaN_step false hNN (fun _ => hYNN))
-    exact ⟨by rw [evalNodes_append, hCoreStep]; exact hCoreRest, hNN'⟩
+    LowerNodesSimResult opset int64Inits (nd :: rest) nextVid' mp mp' acc coreNodes envOnnx envCore :=
+  lowerOnnxNodes_sim_compose_ext (evalOnnxNodeWithContext_imp_extended hEvalNd)
+    hEvalOnnxStep hStepNN hTailSim
 
 -- ============================================================================
 -- Pool `ceil_mode` & 4D Channel-Axis `Concat` Simulation Helpers

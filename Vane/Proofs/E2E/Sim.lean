@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.E2E.SimHelpers
 public import Vane.Proofs.E2E.SimM72
+public import Vane.Proofs.E2E.SimM73
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.CoreToHwx
@@ -1425,6 +1426,12 @@ theorem lowerOnnxNodes_sim
       · rename_i hStr
         exact lowerHardSwish_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr
+        exact lowerGelu_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerReciprocal_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerSqrt_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
         exact lowerOnnxPeBinary_sim (Or.inl rfl)
           (by unfold evalOnnxNodeWithContext
               simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
@@ -1452,6 +1459,12 @@ theorem lowerOnnxNodes_sim
         exact lowerConv_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr
         exact lowerGlobalAveragePool_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerReduceMean_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerSoftmax_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
+      · rename_i hStr
+        exact lowerLayerNorm_sim hDomOk hDisj (hOp.trans hStr) hS1 hTail hRel hInit ih
       · rename_i hStr
         exact lowerPool_sim (kind := .max)
           (by unfold evalOnnxNodeWithContext

@@ -40,6 +40,7 @@ import Test.VerifiedHwx
 import Test.UnifiedChain
 import Test.E2E
 import Test.OnnxM72
+import Test.OnnxM73
 import Test.VerifyHangZoo
 
 public def main (args : List String) : IO UInt32 := do
@@ -118,6 +119,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => E2ETests.runE2ETests parallel),
     timedSuite "OnnxM72Tests.runOnnxM72Tests"
       (fun () => OnnxM72Tests.runOnnxM72Tests parallel),
+    timedSuite "OnnxM73Tests.runOnnxM73Tests"
+      (fun () => OnnxM73Tests.runOnnxM73Tests parallel),
     timedSuite "VerifyHangZooTests.runVerifyHangZooTests"
       (fun () => VerifyHangZooTests.runVerifyHangZooTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
