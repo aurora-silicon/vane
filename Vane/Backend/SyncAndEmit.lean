@@ -1736,11 +1736,13 @@ private def emitPeTask
         { byteAddr := regSrc1RowStride, value := ← natToU32Checked u1 "src1RowStride" },
         { byteAddr := regSrc1RowBytesA, value := ← natToU32Checked u1 "src1RowBytesA" },
         { byteAddr := regSrc1RowBytesB, value := ← natToU32Checked u1 "src1RowBytesB" },
-        { byteAddr := regSrc1DmaCfg, value := src1DmaCfgValue },
-        { byteAddr := regSrc1DmaRowStride, value := ← natToU32Checked dmaRow "src1DmaRowStride" },
-        { byteAddr := regSrc1DmaPlaneStride, value := ← natToU32Checked dmaPlane "src1DmaPlaneStride" },
-        { byteAddr := regSrc1Fmt, value := srcFmtWordP1 }
+        { byteAddr := regSrc1DmaCfg, value := src1DmaCfgValue }
       ]
+      if dims.h > 1 || totalTasks == 1 then
+        plain := plain.push { byteAddr := regSrc1DmaRowStride, value := ← natToU32Checked dmaRow "src1DmaRowStride" }
+      if dims.c > 1 || totalTasks == 1 then
+        plain := plain.push { byteAddr := regSrc1DmaPlaneStride, value := ← natToU32Checked dmaPlane "src1DmaPlaneStride" }
+      plain := plain.push { byteAddr := regSrc1Fmt, value := srcFmtWordP1 }
       let wSrc1Dep ← encodeSrcDepMulti "src1Dep" taskId sync.src1DepKind sync.src1DepDist
       barRecs := barRecs ++ #[
         { baseByteAddr := regSrc1BaseLo, barSlot := slot, values := #[← natToU32Checked off "src1BaseLo", 0] },
@@ -1850,11 +1852,13 @@ private def emitPeTask
         { byteAddr := regSrc1RowStride, value := ← natToU32Checked u1 "src1RowStride" },
         { byteAddr := regSrc1RowBytesA, value := ← natToU32Checked u1 "src1RowBytesA" },
         { byteAddr := regSrc1RowBytesB, value := ← natToU32Checked u1 "src1RowBytesB" },
-        { byteAddr := regSrc1DmaCfg, value := src1DmaCfgValue },
-        { byteAddr := regSrc1DmaRowStride, value := ← natToU32Checked dmaRow "src1DmaRowStride" },
-        { byteAddr := regSrc1DmaPlaneStride, value := ← natToU32Checked dmaPlane "src1DmaPlaneStride" },
-        { byteAddr := regSrc1Fmt, value := srcFmtWordP1 }
+        { byteAddr := regSrc1DmaCfg, value := src1DmaCfgValue }
       ]
+      if hw1.h > 1 || totalTasks == 1 then
+        plain := plain.push { byteAddr := regSrc1DmaRowStride, value := ← natToU32Checked dmaRow "src1DmaRowStride" }
+      if hw1.c > 1 || totalTasks == 1 then
+        plain := plain.push { byteAddr := regSrc1DmaPlaneStride, value := ← natToU32Checked dmaPlane "src1DmaPlaneStride" }
+      plain := plain.push { byteAddr := regSrc1Fmt, value := srcFmtWordP1 }
       let wSrc1Dep ← encodeSrcDepMulti "src1Dep" taskId sync.src1DepKind sync.src1DepDist
       barRecs := barRecs ++ #[
         { baseByteAddr := regSrc1BaseLo, barSlot := slot, values := #[← natToU32Checked off "src1BaseLo", 0] },
@@ -1887,11 +1891,13 @@ private def emitPeTask
         { byteAddr := regSrc2RowStride, value := ← natToU32Checked u2 "src2RowStride" },
         { byteAddr := regSrc2RowBytesA, value := ← natToU32Checked u2 "src2RowBytesA" },
         { byteAddr := regSrc2RowBytesB, value := ← natToU32Checked u2 "src2RowBytesB" },
-        { byteAddr := regSrc2DmaCfg, value := src1DmaCfgValue },
-        { byteAddr := regSrc2DmaRowStride, value := ← natToU32Checked dmaRow "src2DmaRowStride" },
-        { byteAddr := regSrc2DmaPlaneStride, value := ← natToU32Checked dmaPlane "src2DmaPlaneStride" },
-        { byteAddr := regSrc2Fmt, value := srcFmtWordP1 }
+        { byteAddr := regSrc2DmaCfg, value := src1DmaCfgValue }
       ]
+      if hw2.h > 1 || totalTasks == 1 then
+        plain := plain.push { byteAddr := regSrc2DmaRowStride, value := ← natToU32Checked dmaRow "src2DmaRowStride" }
+      if hw2.c > 1 || totalTasks == 1 then
+        plain := plain.push { byteAddr := regSrc2DmaPlaneStride, value := ← natToU32Checked dmaPlane "src2DmaPlaneStride" }
+      plain := plain.push { byteAddr := regSrc2Fmt, value := srcFmtWordP1 }
       let wSrc2Dep ← encodeSrcDepMulti "src2Dep" taskId sync.src2DepKind sync.src2DepDist
       barRecs := barRecs ++ #[
         { baseByteAddr := regSrc2BaseLo, barSlot := slot, values := #[← natToU32Checked off "src2BaseLo", 0] },

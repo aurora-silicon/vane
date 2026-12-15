@@ -1832,6 +1832,60 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       liveL2Mask := l2Mask
     }
 
+  -- 5b. Compute Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` upper bounds for every
+  --     binary PE source port backed by an input surface (`input_const`, `input_packed`, or
+  --     standalone unpacked input) or BAR 3 DRAM scratch. Bump `allocSize` (16 KiB-aligned)
+  --     or `scratchBytes` (64B-aligned) only when `reqEnd` exceeds the default allocation,
+  --     keeping logical surface `span`, `sectionSize`, `packedConstSurfDims`, and
+  --     `constants.bin` unchanged.
+  let mut inputMinAllocEnd : Array Nat := Array.replicate inputSurfs.size 0
+  let mut maxScratchDmaEnd : Nat := 0
+  let peKernelDmaEnd (outDims hw : TensorDims) (off dmaRow dmaPlane : Nat) : Nat :=
+    if outDims.c == 0 || outDims.h == 0 || outDims.w == 0 then 0
+    else
+      let effRow := if hw.h > 1 || n == 1 then dmaRow else 0
+      let effPlane := if hw.c > 1 || n == 1 then dmaPlane else 0
+      let extent := 2 * outDims.w + (outDims.h - 1) * effRow + (outDims.c - 1) * effPlane
+      off + alignUp extent dmaLineBytes
+  for mt in machineTasks do
+    match mt.op, mt.tilePlan with
+    | .pe (.binary _ rev) _, .pe pp =>
+      let b1 := if rev then mt.inputs[1]! else mt.inputs[0]!
+      let b2 := if rev then mt.inputs[0]! else mt.inputs[1]!
+      let outDims := pp.outDims
+      let hw1 := pp.hwSrc1
+      let hw2 := pp.hwSrc2?.getD outDims
+      for (bid, hw) in #[(b1, hw1), (b2, hw2)] do
+        match ← resolveBufferStorage buffers bid with
+        | .surface sIdx .input _ bOff win _ =>
+          let (wOff, dmaRow, dmaPlane, _) := surfaceDmaWindow win hw.c hw.h hw.w
+          let reqEnd := peKernelDmaEnd outDims hw (bOff + wOff) dmaRow dmaPlane
+          if sIdx < inputMinAllocEnd.size then
+            inputMinAllocEnd := inputMinAllocEnd.set! sIdx (max inputMinAllocEnd[sIdx]! reqEnd)
+        | .dramScratch o _ =>
+          let dmaRow := alignUp (2 * hw.w) dmaLineBytes
+          let dmaPlane := hw.h * dmaRow
+          let reqEnd := peKernelDmaEnd outDims hw o dmaRow dmaPlane
+          maxScratchDmaEnd := max maxScratchDmaEnd reqEnd
+        | _ => pure ()
+    | _, _ => pure ()
+
+  for sIdx in [:inputSurfs.size] do
+    let s := inputSurfs[sIdx]!
+    let span := s.batchStride.toNat * s.n.toNat
+    let defaultAlloc := alignUp span pageSize
+    let reqEnd := inputMinAllocEnd[sIdx]!
+    if reqEnd > defaultAlloc then
+      let newAlloc := alignUp (max span reqEnd) pageSize
+      if newAlloc > maxSegmentVmSize then
+        throw s!"MemoryPlan: surface '{s.shortName}' kernel DMA allocSize {newAlloc} exceeds {maxSegmentVmSize}"
+      let newAllocU64 ← natToU64Checked newAlloc s!"surface '{s.shortName}' allocSize"
+      inputSurfs := inputSurfs.set! sIdx { s with allocSize := some newAllocU64 }
+
+  let scratchBytes := max scratchBytes maxScratchDmaEnd
+  if scratchBytes > maxSegmentVmSize then
+    throw s!"MemoryPlan: BAR 3 scratch size {scratchBytes} exceeds {maxSegmentVmSize}"
+
   -- 6. Validate optional buffer donations with strict liveness safety (never donate packed/static surfaces)
   if rtPlan.isPacked && !prog.donations.isEmpty then
     throw "MemoryPlan: buffer donations are not supported when runtime inputs are packed"

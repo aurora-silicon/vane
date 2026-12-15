@@ -1,6 +1,9 @@
 module
 
 public import Test.Harness
+import Vane.Hwx
+import Vane.Register
+import Vane.Verify
 import Vane.VerifyChain
 import Vane.UnifiedChain
 import Vane.Spec.FrozenVerifyChain
@@ -8,6 +11,9 @@ import Vane.Spec.ConcurrentMachine
 import Vane.Spec.MachineMicroOp
 
 open Vane.Binary
+open Vane.Hwx
+open Vane.Register
+open Vane.Verify
 open Vane.TaskStream
 open Vane.Pe
 open Vane.Lut
@@ -471,6 +477,282 @@ private def checkPackedRuntimeInputsChain : Except String Unit := do
   expectReject "packed in unpacked stage prefix" "unexpected packed ref in unpacked runtime input prefix" prog3
     { vc3.part with stages := vc3.part.stages.set! 0 { st3 with inputRefs := st3.inputRefs.set! 0 (.packed physBytes4 slots4) } }
   pure ()
+
+/-- Exact Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` check for every decoded PE task
+    in an HWX binary, validating DMA extents against `s.vmSize` (surfaces) and `sc.size`
+    (BAR 3 DRAM scratch). -/
+private def checkAneHxDmaFitsPeTasks (label : String) (hwx : ByteArray) (info : HwxInfo) :
+    Except String Unit := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  for task in tasks do
+    if classifyTask task == .peOp then
+      let ws := task.writes
+      let w := (← decodeFieldChecked (dim16Layout "Win") (← Machine.reg ws regWin "Win") "val").toNat
+      let h := (← decodeFieldChecked (dim16Layout "Hin") (← Machine.reg ws regHin "Hin") "val").toNat
+      let c := (← Machine.reg ws regCin "Cin").toNat
+      let checkPort (portName : String) (loA hiA rowA planeA : Nat) : Except String Unit := do
+        if let some wLo := ws.find? (·.byteAddr == loA) then
+          let some wHi := ws.find? (·.byteAddr == hiA)
+            | throw s!"{label} task {task.taskIndex} {portName}: missing baseHi"
+          let some slot := wLo.barSlot
+            | throw s!"{label} task {task.taskIndex} {portName}: missing BAR slot"
+          let off := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+          let rSt := match ws.find? (·.byteAddr == rowA) with
+            | some wr => wr.value.toNat
+            | none => 0
+          let pSt := match ws.find? (·.byteAddr == planeA) with
+            | some wp => wp.value.toNat
+            | none => 0
+          let dmaExtent := 2 * w + (h - 1) * rSt + (c - 1) * pSt
+          let dmaEnd := off + alignUp dmaExtent 64
+          let cap ← match ← resolveBarTarget info slot with
+            | .surface s => pure s.vmSize.toNat
+            | .scratch sc => pure sc.size.toNat
+            | _ => throw s!"{label} task {task.taskIndex} {portName}: unexpected BAR target"
+          if dmaEnd > cap then
+            throw s!"{label} task {task.taskIndex} {portName}: ane_hx_dma_fits failed: off={off} rSt={rSt} pSt={pSt} dims={c}x{h}x{w} => dmaEnd={dmaEnd} > cap={cap}"
+      checkPort "src1" regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+      checkPort "src2" regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride regSrc2DmaPlaneStride
+      checkPort "res" regResBaseLo regResBaseHi regResDmaRowStride regResDmaPlaneStride
+
+private def checkAneHxDmaTileCompliance : Except String Unit := do
+  let pal : Array UInt16 := #[0x3400, 0x3800, 0x3c00, 0xbc00, 0xb800, 0x3000, 0x4000, 0xb400]
+  let mkPattern (d : TensorDims) (seed : Nat) : Machine.Surface UInt16 :=
+    surfaceOf d fun ch r col =>
+      pal.getD (((ch.val * 7 + r.val * 3 + col.val * 5 + seed) % pal.size)) 0x3c00
+  let mkWords (n seed : Nat) : Array UInt16 :=
+    Array.ofFn (n := n) fun i => pal.getD ((i.val * 5 + seed) % pal.size) 0x3c00
+
+  for tgt in #[Target.h16, Target.h17] do
+    -- (1) Multi-stage C-broadcast surface-backed PE source (`[1, 192, 1, 197] - [1, 1, 1, 197]`),
+    --     reproducing `stage_4` task 0 `b5_ln2_sub` (Bug A: omit unused DMA strides on multi-task PE).
+    let dFull : TensorDims := { c := 192, h := 1, w := 197 }
+    let dMean : TensorDims := { c := 1, h := 1, w := 197 }
+    let tyFull := mkTy 192 1 197
+    let tyMean := mkTy 1 1 197
+    let progC : AneProgram := {
+      graph := {
+        target := tgt
+        inputs := #[(0, "x", tyFull), (1, "m", tyMean)]
+        nodes := #[
+          { name := "s0_x", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(2, tyFull)] },
+          { name := "s0_m", op := .pe (.unary .abs) none, inputs := #[1], outputs := #[(3, tyMean)] },
+          { name := "s1_sub", op := .pe (.binary .sub false) none, inputs := #[2, 3], outputs := #[(4, tyFull)] },
+          { name := "s1_relu", op := .neAct (.act .relu) none 0, inputs := #[4], outputs := #[(5, tyFull)] }
+        ]
+        outputs := #[5]
+      }
+      outputNames := #["y"]
+    }
+    let vcC ← compileVerifiedPartitionedAneProgram progC (.stages 2) .off true
+    if vcC.part.stages.size != 2 then
+      throw s!"dma-tile/cbcast/{tgt.name}: expected 2 stages, got {vcC.part.stages.size}"
+    for st in vcC.part.stages do
+      checkAneHxDmaFitsPeTasks s!"dma-tile/cbcast/{tgt.name}/{st.name}" st.compiled.hwx st.compiled.info
+    -- Confirm stage 1 task 0 omits regSrc2DmaRowStride & regSrc2DmaPlaneStride for [1,1,1,197]
+    let some stC1 := vcC.part.stages[1]? | throw s!"dma-tile/cbcast/{tgt.name}: missing stage 1"
+    let textC1 ← readSlice stC1.compiled.hwx stC1.compiled.info.textSection.offset.toNat stC1.compiled.info.textSection.size.toNat
+    let decC1 ← decodeTaskStream tgt textC1
+    let some tC0 := decC1[0]? | throw s!"dma-tile/cbcast/{tgt.name}: missing stage 1 task 0"
+    if (tC0.writes.find? (·.byteAddr == regSrc2DmaRowStride)).isSome ||
+       (tC0.writes.find? (·.byteAddr == regSrc2DmaPlaneStride)).isSome then
+      throw s!"dma-tile/cbcast/{tgt.name}: expected stage_1 task 0 to omit unused src2 DMA strides for C=1, H=1"
+    let sX := mkPattern dFull 1
+    let sM := mkPattern dMean 2
+    let outC ← runChainConcurrent vcC.part #[sX, sM]
+      (vcC.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+    for ch in [:dFull.c] do
+      for col in [:dFull.w] do
+        if hc : ch < dFull.c ∧ 0 < dFull.h ∧ col < dFull.w then
+          let iC : Fin dFull.c := ⟨ch, hc.1⟩
+          let iH : Fin dFull.h := ⟨0, hc.2.1⟩
+          let iW : Fin dFull.w := ⟨col, hc.2.2⟩
+          let vx := peF16Unary .abs ((elem dFull sX iC iH iW).getD 0)
+          let vm := peF16Unary .abs ((elem dMean sM ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨col, hc.2.2⟩).getD 0)
+          let want := neRelu (peF16Binary (peBinOpToMachine .sub) vx vm)
+          let got := elem dFull outC[0]! iC iH iW
+          if got != some want then
+            throw s!"dma-tile/cbcast/{tgt.name}: 0-ULP mismatch at ({ch},0,{col}): got={repr got} want={repr (some want)}"
+
+    -- (2) Exact-16 KiB `input_const` (`147,456 B = 86,016 + 5 * 12,288`) with trailing `[1, 192, 1, 1]`
+    --     W-broadcast constant to `[1, 192, 1, 197]`, reproducing `stage_0` task 128 / `stage_2` task 181.
+    let tyC192 := mkTy 192 1 1
+    let wPos := mkWords (192 * 197) 10
+    let wG0 := mkWords 192 11
+    let wB0 := mkWords 192 12
+    let wG1 := mkWords 192 13
+    let wB1 := mkWords 192 14
+    let wTail := mkWords 192 15
+    let progConst : AneProgram := {
+      graph := {
+        target := tgt
+        inputs := #[
+          (0, "x", tyFull),
+          (100, "pos", tyFull),
+          (101, "g0", tyC192), (102, "b0", tyC192),
+          (103, "g1", tyC192), (104, "b1", tyC192),
+          (105, "tail", tyC192)
+        ]
+        nodes := #[
+          { name := "n0", op := .pe (.binary .add false) none, inputs := #[0, 100], outputs := #[(10, tyFull)] },
+          { name := "n1", op := .pe (.binary .mul false) none, inputs := #[10, 101], outputs := #[(11, tyFull)] },
+          { name := "n2", op := .pe (.binary .add false) none, inputs := #[11, 102], outputs := #[(12, tyFull)] },
+          { name := "n3", op := .pe (.binary .mul false) none, inputs := #[12, 103], outputs := #[(13, tyFull)] },
+          { name := "n4", op := .pe (.binary .add false) none, inputs := #[13, 104], outputs := #[(14, tyFull)] },
+          { name := "n5", op := .pe (.binary .add false) none, inputs := #[14, 105], outputs := #[(15, tyFull)] }
+        ]
+        outputs := #[15]
+      }
+      outputNames := #["y"]
+      staticConsts := #[(100, wPos), (101, wG0), (102, wB0), (103, wG1), (104, wB1), (105, wTail)]
+    }
+    let vcConst ← compileVerifiedPartitionedAneProgram progConst .off .off true
+    if vcConst.part.constantsBlob.size != 147456 then
+      throw s!"dma-tile/const/{tgt.name}: expected constantsBlob=147456B, got {vcConst.part.constantsBlob.size}"
+    let some stConst := vcConst.part.stages[0]? | throw s!"dma-tile/const/{tgt.name}: missing stage 0"
+    let some constSurf := stConst.compiled.info.surfaces.find? (·.symbolName == "input_const")
+      | throw s!"dma-tile/const/{tgt.name}: missing input_const surface"
+    if constSurf.span.toNat != 147456 || constSurf.vmSize.toNat != 163840 then
+      throw s!"dma-tile/const/{tgt.name}: expected input_const span=147456 vmSize=163840, got span={constSurf.span} vmSize={constSurf.vmSize}"
+    checkAneHxDmaFitsPeTasks s!"dma-tile/const/{tgt.name}" stConst.compiled.hwx stConst.compiled.info
+    let outConst ← runChainConcurrent vcConst.part #[sX]
+      (vcConst.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+    for ch in [:dFull.c] do
+      for col in [:dFull.w] do
+        if hc : ch < dFull.c ∧ 0 < dFull.h ∧ col < dFull.w then
+          let iC : Fin dFull.c := ⟨ch, hc.1⟩
+          let iH : Fin dFull.h := ⟨0, hc.2.1⟩
+          let iW : Fin dFull.w := ⟨col, hc.2.2⟩
+          let v0 := peF16Binary (peBinOpToMachine .add) ((elem dFull sX iC iH iW).getD 0) (wPos.getD (ch * 197 + col) 0)
+          let v1 := peF16Binary (peBinOpToMachine .mul) v0 (wG0.getD ch 0)
+          let v2 := peF16Binary (peBinOpToMachine .add) v1 (wB0.getD ch 0)
+          let v3 := peF16Binary (peBinOpToMachine .mul) v2 (wG1.getD ch 0)
+          let v4 := peF16Binary (peBinOpToMachine .add) v3 (wB1.getD ch 0)
+          let want := peF16Binary (peBinOpToMachine .add) v4 (wTail.getD ch 0)
+          let got := elem dFull outConst[0]! iC iH iW
+          if got != some want then
+            throw s!"dma-tile/const/{tgt.name}: 0-ULP mismatch at ({ch},0,{col}): got={repr got} want={repr (some want)}"
+
+    -- (3) Standalone `[1, 256, 1, 1]` runtime input W-broadcast to `[1, 256, 1, 197]`
+    --     (`surfSpan = 16,384 B`, verifying `vmSize = 32,768 B` while `span = 16,384 B`, 1-task & 2-task).
+    let d256 : TensorDims := { c := 256, h := 1, w := 197 }
+    let d256B : TensorDims := { c := 256, h := 1, w := 1 }
+    let ty256 := mkTy 256 1 197
+    let ty256B := mkTy 256 1 1
+    let progStandalone1 : AneProgram := {
+      graph := {
+        target := tgt
+        inputs := #[(0, "x", ty256), (1, "b", ty256B)]
+        nodes := #[
+          { name := "add_b", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(2, ty256)] }
+        ]
+        outputs := #[2]
+      }
+      outputNames := #["y"]
+    }
+    let vcS1 ← compileVerifiedPartitionedAneProgram progStandalone1 .off .off true
+    let some stS1 := vcS1.part.stages[0]? | throw s!"dma-tile/standalone1/{tgt.name}: missing stage 0"
+    let some bSurf1 := stS1.compiled.info.surfaces.find? (·.symbolName == "input_b")
+      | throw s!"dma-tile/standalone1/{tgt.name}: missing input_b surface"
+    if bSurf1.span.toNat != 16384 || bSurf1.vmSize.toNat != 32768 then
+      throw s!"dma-tile/standalone1/{tgt.name}: expected input_b span=16384 vmSize=32768, got span={bSurf1.span} vmSize={bSurf1.vmSize}"
+    checkAneHxDmaFitsPeTasks s!"dma-tile/standalone1/{tgt.name}" stS1.compiled.hwx stS1.compiled.info
+    let sX256 := mkPattern d256 20
+    let sB256 := mkPattern d256B 21
+    let outS1 ← runChainConcurrent vcS1.part #[sX256, sB256]
+      (vcS1.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+    for ch in [:d256.c] do
+      for col in [:d256.w] do
+        if hc : ch < d256.c ∧ 0 < d256.h ∧ col < d256.w then
+          let want := peF16Binary (peBinOpToMachine .add)
+            ((elem d256 sX256 ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩).getD 0)
+            ((elem d256B sB256 ⟨ch, hc.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩).getD 0)
+          let got := elem d256 outS1[0]! ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩
+          if got != some want then
+            throw s!"dma-tile/standalone1/{tgt.name}: 0-ULP mismatch at ({ch},0,{col}): got={repr got} want={repr (some want)}"
+
+    -- (4) BAR 3 DRAM scratch W-broadcast intermediate (`[1, 192, 1, 1]` -> `[1, 192, 1, 197]`,
+    --     verifying `scratchBytes = 12,672 B > 12,288 B` includes tail slack).
+    let d192B : TensorDims := { c := 192, h := 1, w := 1 }
+    let progScratch : AneProgram := {
+      graph := {
+        target := tgt
+        inputs := #[(0, "x", tyFull), (1, "b", tyC192)]
+        nodes := #[
+          { name := "abs_b", op := .pe (.unary .abs) none, inputs := #[1], outputs := #[(2, tyC192)] },
+          { name := "add_sc", op := .pe (.binary .add false) none, inputs := #[0, 2], outputs := #[(3, tyFull)] }
+        ]
+        outputs := #[3]
+      }
+      outputNames := #["y"]
+      defaultPlacement := .dram
+    }
+    let vcSc ← compileVerifiedPartitionedAneProgram progScratch .off .off true
+    let some stSc := vcSc.part.stages[0]? | throw s!"dma-tile/scratch/{tgt.name}: missing stage 0"
+    let some scSec := stSc.compiled.info.scratchSection
+      | throw s!"dma-tile/scratch/{tgt.name}: expected BAR 3 scratch section"
+    if scSec.size.toNat < 12672 then
+      throw s!"dma-tile/scratch/{tgt.name}: expected scratch size >= 12672 (tail slack over 12288), got {scSec.size}"
+    checkAneHxDmaFitsPeTasks s!"dma-tile/scratch/{tgt.name}" stSc.compiled.hwx stSc.compiled.info
+    let sB192 := mkPattern d192B 30
+    let outSc ← runChainConcurrent vcSc.part #[sX, sB192]
+      (vcSc.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+    for ch in [:dFull.c] do
+      for col in [:dFull.w] do
+        if hc : ch < dFull.c ∧ 0 < dFull.h ∧ col < dFull.w then
+          let vb := peF16Unary .abs ((elem d192B sB192 ⟨ch, hc.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩).getD 0)
+          let want := peF16Binary (peBinOpToMachine .add)
+            ((elem dFull sX ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩).getD 0) vb
+          let got := elem dFull outSc[0]! ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩
+          if got != some want then
+            throw s!"dma-tile/scratch/{tgt.name}: 0-ULP mismatch at ({ch},0,{col}): got={repr got} want={repr (some want)}"
+
+    -- (5) Packed runtime input (`input_packed`, 2x `[1, 128, 1, 1]` = exact 16,384 B) W-broadcast
+    --     to `[1, 128, 1, 197]` (`span = 16,384 B`, verifying `vmSize = 32,768 B`).
+    let d128 : TensorDims := { c := 128, h := 1, w := 197 }
+    let d128B : TensorDims := { c := 128, h := 1, w := 1 }
+    let ty128 := mkTy 128 1 197
+    let ty128B := mkTy 128 1 1
+    let progPacked : AneProgram := {
+      graph := {
+        target := tgt
+        inputs := #[(0, "x0", ty128), (1, "x1", ty128), (2, "p0", ty128B), (3, "p1", ty128B)]
+        nodes := #[
+          { name := "a01", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(10, ty128)] },
+          { name := "ap0", op := .pe (.binary .add false) none, inputs := #[10, 2], outputs := #[(11, ty128)] },
+          { name := "ap1", op := .pe (.binary .add false) none, inputs := #[11, 3], outputs := #[(12, ty128)] }
+        ]
+        outputs := #[12]
+      }
+      outputNames := #["y"]
+    }
+    let vcPk ← compileVerifiedPartitionedAneProgram progPacked .off .off true
+    let some stPk := vcPk.part.stages[0]? | throw s!"dma-tile/packed/{tgt.name}: missing stage 0"
+    let some pkSurf := stPk.compiled.info.surfaces.find? (·.symbolName == "input_packed")
+      | throw s!"dma-tile/packed/{tgt.name}: missing input_packed surface"
+    if pkSurf.span.toNat != 16384 || pkSurf.vmSize.toNat != 32768 then
+      throw s!"dma-tile/packed/{tgt.name}: expected input_packed span=16384 vmSize=32768, got span={pkSurf.span} vmSize={pkSurf.vmSize}"
+    checkAneHxDmaFitsPeTasks s!"dma-tile/packed/{tgt.name}" stPk.compiled.hwx stPk.compiled.info
+    let sX0 := mkPattern d128 40
+    let sX1 := mkPattern d128 41
+    let sP0 := mkPattern d128B 42
+    let sP1 := mkPattern d128B 43
+    let outPk ← runChainConcurrent vcPk.part #[sX0, sX1, sP0, sP1]
+      (vcPk.part.stages.map fun st => seqTrace st.compiled.verifySummary.total)
+    for ch in [:d128.c] do
+      for col in [:d128.w] do
+        if hc : ch < d128.c ∧ 0 < d128.h ∧ col < d128.w then
+          let a01 := peF16Binary (peBinOpToMachine .add)
+            ((elem d128 sX0 ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩).getD 0)
+            ((elem d128 sX1 ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩).getD 0)
+          let ap0 := peF16Binary (peBinOpToMachine .add) a01
+            ((elem d128B sP0 ⟨ch, hc.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩).getD 0)
+          let want := peF16Binary (peBinOpToMachine .add) ap0
+            ((elem d128B sP1 ⟨ch, hc.1⟩ ⟨0, by decide⟩ ⟨0, by decide⟩).getD 0)
+          let got := elem d128 outPk[0]! ⟨ch, hc.1⟩ ⟨0, hc.2.1⟩ ⟨col, hc.2.2⟩
+          if got != some want then
+            throw s!"dma-tile/packed/{tgt.name}: 0-ULP mismatch at ({ch},0,{col}): got={repr got} want={repr (some want)}"
 
 public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -944,6 +1226,11 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
   --    `.packed` refs across `.off`/`.stages`/`.auto`, mixed `.graphInput`/`.stageOutput`/`.staticConst`,
   --    0-ULP `runChainConcurrent`, `<= 3` unpacked compatibility, and `.packed` tamper rejection).
   tasks := tasks.push (fun () => checkOk "verify-chain M7.1c: packed runtime inputs (>3 inputs, +static const, unpack_in neConv, multi-stage .off/.stages/.auto), 0-ULP runChainConcurrent, unpacked compatibility, and tamper rejection" checkPackedRuntimeInputsChain)
+
+  -- 8. Positive M7.4a: Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` broadcast-DMA compliance
+  --    across all 4 buffer classes (multi-stage C-broadcast stride omission, exact-16 KiB `input_const`,
+  --    standalone `[1,256,1,1]` W-broadcast, BAR 3 DRAM scratch W-broadcast, and `input_packed`).
+  tasks := tasks.push (fun () => checkOk "verify-chain M7.4a: ane_hx_dma_tile broadcast-DMA compliance across all 4 buffer classes (C-bcast, input_const, standalone, BAR 3 scratch, input_packed) + 0-ULP concurrent execution" checkAneHxDmaTileCompliance)
 
   runTasks parallel tasks
 
