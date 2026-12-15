@@ -26,15 +26,17 @@ supported v3 operator and real pinned model:
     tests/models/dncnn20_fp16.onnx, tests/models/mobilenetv2_compact_fp16.onnx,
     tests/models/resnet18_compact_fp16.onnx, tests/models/mobilenet_v3_compact_fp16.onnx,
     and tests/models/inception_compact_fp16.onnx
-  - Milestone 7.2 ops: Reshape (4D/3D/2D + row<->channel CLS bridges, int64_data & raw_data),
-    Transpose (4D explicit, H>128 chunked, 3D, default reverse perm), Slice (opset >= 10,
-    3D H=1 CLS extraction, negative indices/INT64_MAX/steps, optional axes/steps, 2D o0=1),
-    Concat with static-const FP16 operands (3D H=1 axis=1 & 4D axis=3 W=197), dynamic batched
-    MatMul (2D/3D/4D, fused trA & trB attention patterns, act x FP16 initializer), and
-    const-operand Add/Sub/Mul/Div (uniform scalar fast path & constants.bin) + dynamic Div
-  - Milestone 7.3 ops: Gelu (opset 20), Reciprocal, Sqrt, ReduceMean (opset < 18 attr &
-    opset >= 18 input axes), Softmax (opset >= 13), LayerNormalization (opset >= 17), and
-    an end-to-end compact single-input opset-20 1-block channels-first ViT fixture
+  - Views, MatMul & Const-Binary ops: Reshape (4D/3D/2D + row<->channel CLS bridges,
+    int64_data & raw_data), Transpose (4D explicit, H>128 chunked, 3D, default reverse perm),
+    Slice (opset >= 10, 3D H=1 CLS extraction, negative indices/INT64_MAX/steps, optional
+    axes/steps, 2D o0=1), Concat with static-const FP16 operands (3D H=1 axis=1 & 4D axis=3
+    W=197), dynamic batched MatMul (2D/3D/4D, fused trA & trB attention patterns, act x FP16
+    initializer), and const-operand Add/Sub/Mul/Div (uniform scalar fast path & constants.bin)
+    + dynamic Div
+  - Normalization, Reduction & Transformer ops: Gelu (opset 20), Reciprocal, Sqrt,
+    ReduceMean (opset < 18 attr & opset >= 18 input axes), Softmax (opset >= 13),
+    LayerNormalization (opset >= 17), and an end-to-end compact single-input opset-20
+    1-block channels-first ViT fixture
 """
 
 from __future__ import annotations
@@ -332,9 +334,15 @@ def run_vane(
         st_m = stage_manifests[stage_name]
         outs_meta = st_m.get("outputs", [])
         if outs_meta:
+            assert 0 <= out_idx < len(outs_meta), (
+                f"stage {stage_name} output index {out_idx} out of range [0, {len(outs_meta)})"
+            )
             slot = outs_meta[out_idx]
             off = int(slot["offset"])
             nbytes = int(slot["bytes"])
+            assert 0 <= off and nbytes >= 0 and off + nbytes <= len(raw_out), (
+                f"stage {stage_name} output[{out_idx}] slice [{off}, {off + nbytes}) out of bounds for {len(raw_out)}B"
+            )
             return raw_out[off : off + nbytes]
         assert out_idx == 0, f"stage {stage_name} missing outputs metadata for output {out_idx}"
         return raw_out
@@ -355,10 +363,16 @@ def run_vane(
             elif kind == "const":
                 off = int(src["offset"])
                 nbytes = int(src["bytes"])
+                assert 0 <= off and nbytes >= 0 and off + nbytes <= len(constants_bytes), (
+                    f"stage {st_name} input[{in_idx}] const slice [{off}, {off + nbytes}) out of bounds for {len(constants_bytes)}B"
+                )
                 payload = constants_bytes[off : off + nbytes]
             elif kind == "stage":
                 payload = resolve_stage_output(src["stage"], int(src.get("output", 0)))
             elif kind == "packed":
+                assert in_idx < len(in_surfs_meta), (
+                    f"stage {st_name} packed input[{in_idx}] exceeds manifest input surfaces ({len(in_surfs_meta)})"
+                )
                 span = int(in_surfs_meta[in_idx]["span"])
                 buf = bytearray(span)
                 for slot in src["slots"]:
@@ -372,7 +386,11 @@ def run_vane(
                     dst_off = int(slot["dst_offset"])
                     nbytes = int(slot["bytes"])
                     assert len(sbytes) == nbytes, f"packed slot length {len(sbytes)} != {nbytes}"
+                    assert 0 <= dst_off and nbytes >= 0 and dst_off + nbytes <= span, (
+                        f"stage {st_name} input[{in_idx}] packed slot [{dst_off}, {dst_off + nbytes}) out of bounds for {span}B"
+                    )
                     buf[dst_off : dst_off + nbytes] = sbytes
+                assert len(buf) == span, f"stage {st_name} input[{in_idx}] packed buffer size {len(buf)} != {span}"
                 payload = bytes(buf)
             else:
                 raise AssertionError(f"unsupported stage input source: {src}")
@@ -505,6 +523,42 @@ def main() -> int:
         print(f"[PASS] {name}: {info}", flush=True)
         results.append((name, info))
 
+    def run_and_record(
+        label: str,
+        model_bytes: Optional[bytes],
+        feeds: List[Tuple[str, np.ndarray]],
+        out_shape: Sequence[int],
+        *,
+        model_file: Optional[Path] = None,
+        bit_exact: bool = False,
+        max_ulp_limit: Optional[int] = None,
+        max_abs_limit: Optional[float] = None,
+        rmse_limit: Optional[float] = None,
+        check_top1: bool = False,
+        expect_non_nan_flag: Optional[bool] = None,
+        expect_constants: Optional[bool] = None,
+        partition: Optional[str] = None,
+        targets: Sequence[str] = ("h16", "h17"),
+    ) -> None:
+        info = verify_case(
+            label,
+            vane_bin,
+            model_bytes,
+            model_file,
+            feeds,
+            out_shape,
+            bit_exact=bit_exact,
+            max_ulp_limit=max_ulp_limit,
+            max_abs_limit=max_abs_limit,
+            rmse_limit=rmse_limit,
+            check_top1=check_top1,
+            expect_non_nan_flag=expect_non_nan_flag,
+            expect_constants=expect_constants,
+            partition=partition,
+            targets=targets,
+        )
+        record(label, info)
+
     # ------------------------------------------------------------------
     # 1. Relu: randomized + FP16 edge cases (0 ULP bit-exact vs ORT)
     # ------------------------------------------------------------------
@@ -524,17 +578,14 @@ def main() -> int:
         raw_bits[: len(edge_bits)] = edge_bits
         x = raw_bits.view("<f2").reshape(shape)
         m = _pb_model("relu_rand", [("x", shape)], [("y", shape)], [_pb_node("Relu", "r0", ["x"], ["y"])])
-        info = verify_case(
+        run_and_record(
             f"Relu random+edges {shape}",
-            vane_bin,
             m,
-            None,
             [("x", x)],
             shape,
             bit_exact=True,
             expect_non_nan_flag=True,
         )
-        record(f"Relu random+edges {shape}", info)
 
     # ------------------------------------------------------------------
     # 2. Sub: same-shape, broadcasting, and Relu composition (<= 1 ULP vs ORT)
@@ -558,17 +609,14 @@ def main() -> int:
             [("y", y_sh)],
             [_pb_node("Sub", "s0", ["a", "b"], ["y"])],
         )
-        info = verify_case(
+        run_and_record(
             f"Sub {desc}",
-            vane_bin,
             m,
-            None,
             [("a", a), ("b", b)],
             y_sh,
             max_ulp_limit=1,
             expect_non_nan_flag=False,
         )
-        record(f"Sub {desc}", info)
 
     # Add: same-shape & broadcasting (≤ 1 ULP vs ORT)
     add_cases = [
@@ -586,17 +634,14 @@ def main() -> int:
             [("y", y_sh)],
             [_pb_node("Add", "a0", ["a", "b"], ["y"])],
         )
-        info = verify_case(
+        run_and_record(
             f"Add {desc}",
-            vane_bin,
             m,
-            None,
             [("a", a), ("b", b)],
             y_sh,
             max_ulp_limit=1,
             expect_non_nan_flag=False,
         )
-        record(f"Add {desc}", info)
 
     # Sub(x, Relu(y)) composition
     sh = [1, 4, 6, 8]
@@ -611,17 +656,14 @@ def main() -> int:
             _pb_node("Sub", "s0", ["a", "rb"], ["y"]),
         ],
     )
-    info = verify_case(
+    run_and_record(
         "Sub(a, Relu(b))",
-        vane_bin,
         m_sub_relu,
-        None,
         [("a", a), ("b", b)],
         sh,
         max_ulp_limit=1,
         expect_non_nan_flag=True,
     )
-    record("Sub(a, Relu(b))", info)
 
     # ------------------------------------------------------------------
     # 3. Conv: dense 1x1, dense 3x3, depthwise 3x3, bias/no-bias,
@@ -663,18 +705,15 @@ def main() -> int:
             [_pb_node("Conv", "c0", nd_inputs, ["y"], attrs)],
             initializers=inits,
         )
-        info = verify_case(
+        run_and_record(
             f"Conv {desc}",
-            vane_bin,
             m,
-            None,
             [("x", x)],
             y_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=True,
         )
-        record(f"Conv {desc}", info)
 
     # Residual Conv -> Relu -> Conv -> Sub(x, noise) block
     res_sh = [1, 4, 8, 8]
@@ -696,18 +735,15 @@ def main() -> int:
         ],
         initializers=[("w1", w1), ("b1", b1), ("w2", w2), ("b2", b2)],
     )
-    info = verify_case(
+    run_and_record(
         "Residual Conv->Relu->Conv->Sub",
-        vane_bin,
         m_res,
-        None,
         [("x", x)],
         res_sh,
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_non_nan_flag=True,
     )
-    record("Residual Conv->Relu->Conv->Sub", info)
 
     # ------------------------------------------------------------------
     # 3b. Clip (ReLU6 [0, 6] & general bounds) + MobileNetV2 Inverted Residual Block
@@ -729,17 +765,14 @@ def main() -> int:
             [_pb_node("Clip", "clip0", ["x", "c_min", "c_max"], ["y"])],
             initializers=[("c_min", c_min), ("c_max", c_max)],
         )
-        info = verify_case(
+        run_and_record(
             f"Clip {clip_desc}",
-            vane_bin,
             m_clip,
-            None,
             [("x", cx)],
             [1, 4, 4, 8],
             bit_exact=True,
             expect_non_nan_flag=True,
         )
-        record(f"Clip {clip_desc}", info)
 
     # MobileNetV2-style inverted residual block:
     # Conv1x1(4->16) -> Clip(0,6) -> DWConv3x3(16) -> Clip(0,6) -> Conv1x1(16->4) -> Add(x, .)
@@ -775,18 +808,15 @@ def main() -> int:
             ("c6", np.array(6.0, dtype="<f2")),
         ],
     )
-    info = verify_case(
+    run_and_record(
         "MobileNetV2 InvRes (PW1x1+ReLU6->DW3x3+ReLU6->PW1x1->Add)",
-        vane_bin,
         m_ir,
-        None,
         [("x", ir_x)],
         ir_sh,
         max_abs_limit=1.5e-2,
         rmse_limit=4e-3,
         expect_non_nan_flag=True,
     )
-    record("MobileNetV2 InvRes (PW1x1+ReLU6->DW3x3+ReLU6->PW1x1->Add)", info)
 
     # GlobalAveragePool (small 4x8, MobileNetV2 7x7, wide-channel >384 split, and Conv1x1+ReLU6->GAP)
     for gap_desc, gap_sh, gap_non_nan in [
@@ -802,18 +832,15 @@ def main() -> int:
             [("y", out_sh)],
             [_pb_node("GlobalAveragePool", "gap0", ["x"], ["y"])],
         )
-        info = verify_case(
+        run_and_record(
             f"GlobalAveragePool {gap_desc}",
-            vane_bin,
             m_gap,
-            None,
             [("x", gx)],
             out_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=gap_non_nan,
         )
-        record(f"GlobalAveragePool {gap_desc}", info)
 
     # Conv1x1 + ReLU6 -> GlobalAveragePool (MobileNetV2 tail)
     cg_x = rng.uniform(-1.0, 1.0, size=(1, 8, 7, 7)).astype("<f2")
@@ -834,18 +861,15 @@ def main() -> int:
             ("c_max", np.array(6.0, dtype="<f2")),
         ],
     )
-    info = verify_case(
+    run_and_record(
         "Conv1x1+ReLU6->GlobalAveragePool [1,8,7,7]->[1,16,1,1]",
-        vane_bin,
         m_cg,
-        None,
         [("x", cg_x)],
         [1, 16, 1, 1],
         max_abs_limit=1.5e-2,
         rmse_limit=4e-3,
         expect_non_nan_flag=True,
     )
-    record("Conv1x1+ReLU6->GlobalAveragePool [1,8,7,7]->[1,16,1,1]", info)
 
     # Flatten (GAP -> Flatten default & axis=-3, and Conv1x1+ReLU6 -> GAP -> Flatten)
     for fl_desc, fl_sh, fl_attrs in [
@@ -863,18 +887,15 @@ def main() -> int:
                 _pb_node("Flatten", "flat0", ["g0"], ["y"], fl_attrs),
             ],
         )
-        info = verify_case(
+        run_and_record(
             fl_desc,
-            vane_bin,
             m_fl,
-            None,
             [("x", fx)],
             out_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=False,
         )
-        record(fl_desc, info)
 
     m_cgf = _pb_model(
         "conv_relu6_gap_flat",
@@ -892,18 +913,15 @@ def main() -> int:
             ("c_max", np.array(6.0, dtype="<f2")),
         ],
     )
-    info = verify_case(
+    run_and_record(
         "Conv1x1+ReLU6->GlobalAveragePool->Flatten [1,8,7,7]->[1,16]",
-        vane_bin,
         m_cgf,
-        None,
         [("x", cg_x)],
         [1, 16],
         max_abs_limit=1.5e-2,
         rmse_limit=4e-3,
         expect_non_nan_flag=True,
     )
-    record("Conv1x1+ReLU6->GlobalAveragePool->Flatten [1,8,7,7]->[1,16]", info)
 
     # Gemm (bias, nobias, and full MobileNetV2 head Conv1x1+ReLU6->GAP->Flatten->Gemm)
     gx = rng.uniform(-1.0, 1.0, size=[1, 16]).astype("<f2")
@@ -923,18 +941,15 @@ def main() -> int:
             [_pb_node("Gemm", "g0", g_ins, ["y"], gemm_attrs)],
             initializers=g_inits,
         )
-        info = verify_case(
+        run_and_record(
             g_desc,
-            vane_bin,
             m_gm,
-            None,
             [("x", gx)],
             [1, 10],
             max_abs_limit=1.5e-2,
             rmse_limit=4e-3,
             expect_non_nan_flag=True,
         )
-        record(g_desc, info)
 
     m_head = _pb_model(
         "mbv2_head",
@@ -954,21 +969,18 @@ def main() -> int:
             ("gw", gw), ("gb", gb),
         ],
     )
-    info = verify_case(
+    run_and_record(
         "MobileNetV2 head: Conv1x1+ReLU6->GAP->Flatten->Gemm [1,8,7,7]->[1,10]",
-        vane_bin,
         m_head,
-        None,
         [("x", cg_x)],
         [1, 10],
         max_abs_limit=2e-2,
         rmse_limit=5e-3,
         expect_non_nan_flag=True,
     )
-    record("MobileNetV2 head: Conv1x1+ReLU6->GAP->Flatten->Gemm [1,8,7,7]->[1,10]", info)
 
     # ------------------------------------------------------------------
-    # 3c. MaxPool & AveragePool (Milestone 5)
+    # 3c. MaxPool & AveragePool
     # ------------------------------------------------------------------
     # MaxPool 3x3 s=2 p=1 all-negative + -0.0 (verifies border exclusion & -0.0 -> +0.0 canon)
     mp_neg_x = rng.uniform(-6.0, -0.25, size=(1, 16, 14, 14)).astype("<f2")
@@ -986,17 +998,14 @@ def main() -> int:
             _pb_attr_ints("pads", [1, 1, 1, 1]),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "MaxPool 3x3 s2 p1 all-negative + -0.0 [1,16,14,14]->[1,16,7,7]",
-        vane_bin,
         m_mp33,
-        None,
         [("x", mp_neg_x)],
         [1, 16, 7, 7],
         bit_exact=True,
         expect_non_nan_flag=False,
     )
-    record("MaxPool 3x3 s2 p1 all-negative + -0.0 [1,16,14,14]->[1,16,7,7]", info)
 
     # MaxPool asymmetric pads = [1, 0, 0, 1] (explicitly verifies ONNX [pt, pl, pb, pr] swap vs ORT)
     mp_asym_x = rng.uniform(-4.0, 4.0, size=(1, 8, 5, 6)).astype("<f2")
@@ -1010,17 +1019,14 @@ def main() -> int:
             _pb_attr_ints("pads", [1, 0, 0, 1]),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "MaxPool 3x3 s1 asym pads=[1,0,0,1] [1,8,5,6]->[1,8,4,5]",
-        vane_bin,
         m_mp_asym,
-        None,
         [("x", mp_asym_x)],
         [1, 8, 4, 5],
         bit_exact=True,
         expect_non_nan_flag=False,
     )
-    record("MaxPool 3x3 s1 asym pads=[1,0,0,1] [1,8,5,6]->[1,8,4,5]", info)
 
     # MaxPool auto_pad = SAME_UPPER & SAME_LOWER
     mp_same_x = rng.uniform(-4.0, 4.0, size=(1, 8, 6, 7)).astype("<f2")
@@ -1035,17 +1041,14 @@ def main() -> int:
                 _pb_attr_str("auto_pad", auto_pad),
             ])],
         )
-        info = verify_case(
+        run_and_record(
             f"MaxPool 3x3 s2 auto_pad={auto_pad} [1,8,6,7]->[1,8,3,4]",
-            vane_bin,
             m_mp_same,
-            None,
             [("x", mp_same_x)],
             [1, 8, 3, 4],
             bit_exact=True,
             expect_non_nan_flag=False,
         )
-        record(f"MaxPool 3x3 s2 auto_pad={auto_pad} [1,8,6,7]->[1,8,3,4]", info)
 
     # MaxPool nePool 6x6 s2 p1 all-negative
     mp66_x = rng.uniform(-6.0, -0.25, size=(1, 8, 12, 12)).astype("<f2")
@@ -1059,17 +1062,14 @@ def main() -> int:
             _pb_attr_ints("pads", [1, 1, 1, 1]),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "MaxPool nePool 6x6 s2 p1 all-negative [1,8,12,12]->[1,8,5,5]",
-        vane_bin,
         m_mp66,
-        None,
         [("x", mp66_x)],
         [1, 8, 5, 5],
         bit_exact=True,
         expect_non_nan_flag=True,
     )
-    record("MaxPool nePool 6x6 s2 p1 all-negative [1,8,12,12]->[1,8,5,5]", info)
 
     # MaxPool 7x7 global valid (.peReduceGlobal)
     mp77_x = rng.uniform(-4.0, 4.0, size=(1, 8, 7, 7)).astype("<f2")
@@ -1083,17 +1083,14 @@ def main() -> int:
             _pb_attr_ints("pads", [0, 0, 0, 0]),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "MaxPool 7x7 global valid [1,8,7,7]->[1,8,1,1]",
-        vane_bin,
         m_mp77,
-        None,
         [("x", mp77_x)],
         [1, 8, 1, 1],
         bit_exact=True,
         expect_non_nan_flag=False,
     )
-    record("MaxPool 7x7 global valid [1,8,7,7]->[1,8,1,1]", info)
 
     # AveragePool 3x3 s2 p1 (count_include_pad = 0 & 1)
     ap33_x = rng.uniform(-2.0, 2.0, size=(1, 16, 14, 14)).astype("<f2")
@@ -1109,18 +1106,15 @@ def main() -> int:
                 _pb_attr_int("count_include_pad", cip),
             ])],
         )
-        info = verify_case(
+        run_and_record(
             f"AveragePool 3x3 s2 p1 count_include_pad={cip} [1,16,14,14]->[1,16,7,7]",
-            vane_bin,
             m_ap33,
-            None,
             [("x", ap33_x)],
             [1, 16, 7, 7],
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=False,
         )
-        record(f"AveragePool 3x3 s2 p1 count_include_pad={cip} [1,16,14,14]->[1,16,7,7]", info)
 
     # AveragePool nePool 6x6 s2 p1 (count_include_pad = 1)
     ap66_x = rng.uniform(-2.0, 2.0, size=(1, 8, 12, 12)).astype("<f2")
@@ -1135,18 +1129,15 @@ def main() -> int:
             _pb_attr_int("count_include_pad", 1),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "AveragePool nePool 6x6 s2 p1 count_include_pad=1 [1,8,12,12]->[1,8,5,5]",
-        vane_bin,
         m_ap66,
-        None,
         [("x", ap66_x)],
         [1, 8, 5, 5],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_non_nan_flag=True,
     )
-    record("AveragePool nePool 6x6 s2 p1 count_include_pad=1 [1,8,12,12]->[1,8,5,5]", info)
 
     # AveragePool 7x7 global valid (.peReduceGlobal)
     ap77_x = rng.uniform(-2.0, 2.0, size=(1, 8, 7, 7)).astype("<f2")
@@ -1160,21 +1151,18 @@ def main() -> int:
             _pb_attr_ints("pads", [0, 0, 0, 0]),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "AveragePool 7x7 global valid [1,8,7,7]->[1,8,1,1]",
-        vane_bin,
         m_ap77,
-        None,
         [("x", ap77_x)],
         [1, 8, 1, 1],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_non_nan_flag=False,
     )
-    record("AveragePool 7x7 global valid [1,8,7,7]->[1,8,1,1]", info)
 
     # ------------------------------------------------------------------
-    # 3d. Milestone 6: Mul, Sigmoid, HardSigmoid, HardSwish, Concat, Pool ceil_mode=1
+    # 3d. Mul, Sigmoid, HardSigmoid, HardSwish, Concat, Pool ceil_mode=1
     # ------------------------------------------------------------------
     # Mul: 4D elemwise, SE broadcast [1,C,1,1]*[1,C,H,W], reverse broadcast, and 2D [1,C]*[1,C]
     mul_cases = [
@@ -1192,17 +1180,14 @@ def main() -> int:
             [("y", y_sh)],
             [_pb_node("Mul", "m0", ["a", "b"], ["y"])],
         )
-        info = verify_case(
+        run_and_record(
             f"Mul {desc}",
-            vane_bin,
             m_mul,
-            None,
             [("a", a), ("b", b)],
             y_sh,
             max_ulp_limit=1,
             expect_non_nan_flag=False,
         )
-        record(f"Mul {desc}", info)
 
     # Sigmoid: 4D, 2D [1,C], and fused Conv + Sigmoid
     for sig_desc, sig_sh in [
@@ -1216,18 +1201,15 @@ def main() -> int:
             [("y", sig_sh)],
             [_pb_node("Sigmoid", "sig0", ["x"], ["y"])],
         )
-        info = verify_case(
+        run_and_record(
             f"Sigmoid {sig_desc}",
-            vane_bin,
             m_sig,
-            None,
             [("x", sx)],
             sig_sh,
             max_abs_limit=5e-3,
             rmse_limit=1.5e-3,
             expect_non_nan_flag=True,
         )
-        record(f"Sigmoid {sig_desc}", info)
 
     act_cx = rng.uniform(-1.0, 1.0, size=(1, 4, 6, 6)).astype("<f2")
     act_cw = rng.uniform(-0.4, 0.4, size=(6, 4, 3, 3)).astype("<f2")
@@ -1244,18 +1226,15 @@ def main() -> int:
         ],
         initializers=[("w", act_cw), ("b", act_cb)],
     )
-    info = verify_case(
+    run_and_record(
         "Conv + Sigmoid (fused) [1,4,6,6]->[1,6,6,6]",
-        vane_bin,
         m_conv_sig,
-        None,
         [("x", act_cx)],
         [1, 6, 6, 6],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_non_nan_flag=True,
     )
-    record("Conv + Sigmoid (fused) [1,4,6,6]->[1,6,6,6]", info)
 
     # HardSigmoid: 4D default (0.2, 0.5), 4D MV3 (1/6, beta omitted), 2D [1,C],
     #              fused Conv + HardSigmoid(0.2), and unfused Conv + HardSigmoid(1/6)
@@ -1278,18 +1257,15 @@ def main() -> int:
             [("y", hs_sh)],
             [_pb_node("HardSigmoid", "hs0", ["x"], ["y"], hs_attrs)],
         )
-        info = verify_case(
+        run_and_record(
             f"HardSigmoid {hs_desc}",
-            vane_bin,
             m_hs,
-            None,
             [("x", hx)],
             hs_sh,
             max_abs_limit=5e-3,
             rmse_limit=1.5e-3,
             expect_non_nan_flag=True,
         )
-        record(f"HardSigmoid {hs_desc}", info)
 
     for chs_desc, chs_attrs in [
         ("Conv + HardSigmoid(0.2) (fused)", [_pb_attr_float("alpha", 0.2), _pb_attr_float("beta", 0.5)]),
@@ -1305,18 +1281,15 @@ def main() -> int:
             ],
             initializers=[("w", act_cw), ("b", act_cb)],
         )
-        info = verify_case(
+        run_and_record(
             f"{chs_desc} [1,4,6,6]->[1,6,6,6]",
-            vane_bin,
             m_chs,
-            None,
             [("x", act_cx)],
             [1, 6, 6, 6],
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=True,
         )
-        record(f"{chs_desc} [1,4,6,6]->[1,6,6,6]", info)
 
     # HardSwish: 4D, 2D [1,C], and Conv + HardSwish
     for hsw_desc, hsw_sh in [
@@ -1330,18 +1303,15 @@ def main() -> int:
             [("y", hsw_sh)],
             [_pb_node("HardSwish", "hsw0", ["x"], ["y"])],
         )
-        info = verify_case(
+        run_and_record(
             f"HardSwish {hsw_desc}",
-            vane_bin,
             m_hsw,
-            None,
             [("x", hsw_x)],
             hsw_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=True,
         )
-        record(f"HardSwish {hsw_desc}", info)
 
     m_conv_hsw = _pb_model(
         "conv_hardswish",
@@ -1353,18 +1323,15 @@ def main() -> int:
         ],
         initializers=[("w", act_cw), ("b", act_cb)],
     )
-    info = verify_case(
+    run_and_record(
         "Conv + HardSwish [1,4,6,6]->[1,6,6,6]",
-        vane_bin,
         m_conv_hsw,
-        None,
         [("x", act_cx)],
         [1, 6, 6, 6],
         max_abs_limit=1.5e-2,
         rmse_limit=4e-3,
         expect_non_nan_flag=True,
     )
-    record("Conv + HardSwish [1,4,6,6]->[1,6,6,6]", info)
 
     # Concat: 2-way axis=1, axis=-3, duplicate Concat(x, x), and 4-way Inception axis=1
     concat_specs = [
@@ -1380,16 +1347,13 @@ def main() -> int:
             [("y", cc_out_sh)],
             [_pb_node("Concat", "cat0", cc_nd_ins, ["y"], [_pb_attr_int("axis", cc_axis)])],
         )
-        info = verify_case(
+        run_and_record(
             f"Concat {cc_desc}",
-            vane_bin,
             m_cc,
-            None,
             cc_feeds,
             cc_out_sh,
             bit_exact=True,
         )
-        record(f"Concat {cc_desc}", info)
 
     # 4-way Inception Concat(axis=1): 1 graph input split into 4 Conv1x1+Relu branches -> Concat(axis=1)
     inc4_x = rng.uniform(-1.0, 1.0, size=(1, 8, 4, 6)).astype("<f2")
@@ -1414,18 +1378,15 @@ def main() -> int:
         inc4_nodes,
         initializers=inc4_inits,
     )
-    info = verify_case(
+    run_and_record(
         "Concat 4-way Inception axis=1 [4,6,3,5]->18",
-        vane_bin,
         m_inc4,
-        None,
         [("x", inc4_x)],
         [1, sum(inc4_chs), 4, 6],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_non_nan_flag=True,
     )
-    record("Concat 4-way Inception axis=1 [4,6,3,5]->18", info)
 
     # MaxPool & AveragePool ceil_mode=1: even-dim ceil!=floor, trailing-window clamp,
     # and AveragePool ceil_mode=1 count_include_pad=0
@@ -1441,17 +1402,14 @@ def main() -> int:
             _pb_attr_int("ceil_mode", 1),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "MaxPool 3x3 s2 p0 ceil_mode=1 (ceil!=floor) [1,8,8,8]->[1,8,4,4]",
-        vane_bin,
         m_mp_ceil,
-        None,
         [("x", mp_ceil_x)],
         [1, 8, 4, 4],
         bit_exact=True,
         expect_non_nan_flag=False,
     )
-    record("MaxPool 3x3 s2 p0 ceil_mode=1 (ceil!=floor) [1,8,8,8]->[1,8,4,4]", info)
 
     # Trailing-window clamp: H=5, k=2, s=2, pads=[1,1,1,1] => oRaw=4, (4-1)*2=6 >= 5+1=6 => clamped to o=3
     mp_clamp_x = rng.uniform(-6.0, 4.0, size=(1, 8, 5, 5)).astype("<f2")
@@ -1466,17 +1424,14 @@ def main() -> int:
             _pb_attr_int("ceil_mode", 1),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "MaxPool 2x2 s2 p1 ceil_mode=1 (trailing-window clamp) [1,8,5,5]->[1,8,3,3]",
-        vane_bin,
         m_mp_clamp,
-        None,
         [("x", mp_clamp_x)],
         [1, 8, 3, 3],
         bit_exact=True,
         expect_non_nan_flag=False,
     )
-    record("MaxPool 2x2 s2 p1 ceil_mode=1 (trailing-window clamp) [1,8,5,5]->[1,8,3,3]", info)
 
     ap_ceil_x = rng.uniform(-2.0, 2.0, size=(1, 8, 8, 8)).astype("<f2")
     m_ap_ceil = _pb_model(
@@ -1491,18 +1446,15 @@ def main() -> int:
             _pb_attr_int("count_include_pad", 0),
         ])],
     )
-    info = verify_case(
+    run_and_record(
         "AveragePool 3x3 s2 p0 ceil_mode=1 count_include_pad=0 [1,8,8,8]->[1,8,4,4]",
-        vane_bin,
         m_ap_ceil,
-        None,
         [("x", ap_ceil_x)],
         [1, 8, 4, 4],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_non_nan_flag=False,
     )
-    record("AveragePool 3x3 s2 p0 ceil_mode=1 count_include_pad=0 [1,8,8,8]->[1,8,4,4]", info)
 
     # ------------------------------------------------------------------
     # 4. Real Pinned Models: relu, dncnn20, mobilenetv2_compact, resnet18_compact,
@@ -1513,100 +1465,88 @@ def main() -> int:
     relu_bits = relu_x.view(np.uint16).copy()
     relu_bits.reshape(-1)[: len(edge_bits)] = edge_bits
     relu_x = relu_bits.view("<f2")
-    info = verify_case(
+    run_and_record(
         "Pinned tests/models/relu_fp16.onnx",
-        vane_bin,
         None,
-        relu_model,
         [("x", relu_x)],
         [1, 16, 8, 8],
+        model_file=relu_model,
         bit_exact=True,
         expect_non_nan_flag=True,
     )
-    record("Pinned tests/models/relu_fp16.onnx", info)
 
     dncnn_model = repo_root / "tests" / "models" / "dncnn20_fp16.onnx"
     for s_idx in range(3):
         dx = rng.uniform(0.0, 1.0, size=(1, 3, 32, 32)).astype("<f2")
-        info = verify_case(
+        run_and_record(
             f"Pinned tests/models/dncnn20_fp16.onnx (seed {s_idx})",
-            vane_bin,
             None,
-            dncnn_model,
             [("x", dx)],
             [1, 3, 32, 32],
+            model_file=dncnn_model,
             max_abs_limit=2e-2,
             rmse_limit=5e-3,
             expect_non_nan_flag=True,
         )
-        record(f"Pinned tests/models/dncnn20_fp16.onnx (seed {s_idx})", info)
 
     mbv2_model = repo_root / "tests" / "models" / "mobilenetv2_compact_fp16.onnx"
     for s_idx in range(3):
         mx = rng.uniform(-1.0, 1.0, size=(1, 3, 28, 28)).astype("<f2")
-        info = verify_case(
+        run_and_record(
             f"Pinned tests/models/mobilenetv2_compact_fp16.onnx (seed {s_idx})",
-            vane_bin,
             None,
-            mbv2_model,
             [("x", mx)],
             [1, 16],
+            model_file=mbv2_model,
             max_abs_limit=2e-2,
             rmse_limit=5e-3,
             expect_non_nan_flag=True,
         )
-        record(f"Pinned tests/models/mobilenetv2_compact_fp16.onnx (seed {s_idx})", info)
 
     rn18_model = repo_root / "tests" / "models" / "resnet18_compact_fp16.onnx"
     for s_idx in range(2):
         rx = rng.uniform(-1.0, 1.0, size=(1, 3, 224, 224)).astype("<f2")
-        info = verify_case(
+        run_and_record(
             f"Pinned tests/models/resnet18_compact_fp16.onnx (seed {s_idx})",
-            vane_bin,
             None,
-            rn18_model,
             [("x", rx)],
             [1, 16],
+            model_file=rn18_model,
             max_abs_limit=2e-2,
             rmse_limit=5e-3,
             check_top1=True,
             expect_non_nan_flag=True,
         )
-        record(f"Pinned tests/models/resnet18_compact_fp16.onnx (seed {s_idx})", info)
 
     mv3_model = repo_root / "tests" / "models" / "mobilenet_v3_compact_fp16.onnx"
     for s_idx in range(3):
         vx = rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)).astype("<f2")
-        info = verify_case(
+        run_and_record(
             f"Pinned tests/models/mobilenet_v3_compact_fp16.onnx (seed {s_idx})",
-            vane_bin,
             None,
-            mv3_model,
             [("x", vx)],
             [1, 10],
+            model_file=mv3_model,
             max_abs_limit=2e-2,
             rmse_limit=5e-3,
             check_top1=True,
             expect_non_nan_flag=True,
         )
-        record(f"Pinned tests/models/mobilenet_v3_compact_fp16.onnx (seed {s_idx})", info)
 
     inc_model = repo_root / "tests" / "models" / "inception_compact_fp16.onnx"
     for s_idx in range(3):
         ix = rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)).astype("<f2")
-        info = verify_case(
+        run_and_record(
             f"Pinned tests/models/inception_compact_fp16.onnx (seed {s_idx})",
-            vane_bin,
             None,
-            inc_model,
             [("x", ix)],
             [1, 10],
+            model_file=inc_model,
             max_abs_limit=2e-2,
             rmse_limit=5e-3,
             check_top1=True,
             expect_non_nan_flag=True,
         )
-        record(f"Pinned tests/models/inception_compact_fp16.onnx (seed {s_idx})", info)
 
     # ------------------------------------------------------------------
     # 5. 2D Dynamic Gemm (transA=0, transB=0, C omitted, two dynamic FP16 inputs)
@@ -1633,18 +1573,15 @@ def main() -> int:
             [("y", [m_dim, n_dim])],
             [_pb_node("Gemm", "g0", ["a", "b"], ["y"], dg_attrs)],
         )
-        info = verify_case(
+        run_and_record(
             f"2D Dynamic Gemm {dg_desc}",
-            vane_bin,
             m_dg,
-            None,
             [("a", dg_a), ("b", dg_b)],
             [m_dim, n_dim],
             max_abs_limit=1.5e-2,
             rmse_limit=4e-3,
             expect_non_nan_flag=True,
         )
-        record(f"2D Dynamic Gemm {dg_desc}", info)
 
     # 2D Dynamic Gemm -> Relu: [4,8]@[8,16] (alpha=0.03125)
     dgr_a = rng.uniform(-1.0, 1.0, size=[4, 8]).astype("<f2")
@@ -1668,22 +1605,20 @@ def main() -> int:
             _pb_node("Relu", "r0", ["h"], ["y"]),
         ],
     )
-    info = verify_case(
+    run_and_record(
         "2D Dynamic Gemm->Relu [4,8]@[8,16] alpha=0.03125",
-        vane_bin,
         m_dgr,
-        None,
         [("a", dgr_a), ("b", dgr_b)],
         [4, 16],
         max_abs_limit=1.5e-2,
         rmse_limit=4e-3,
         expect_non_nan_flag=True,
     )
-    record("2D Dynamic Gemm->Relu [4,8]@[8,16] alpha=0.03125", info)
 
     # ------------------------------------------------------------------
-    # 6. Milestone 7.2: Reshape, Transpose, Slice, Concat (static-const),
-    #    Dynamic Batched MatMul (2D/3D/4D + fused trA/trB), Const Binary & Div
+    # 6. Views, MatMul & Const-Binary ops: Reshape, Transpose, Slice,
+    #    Concat (static-const), Dynamic Batched MatMul (2D/3D/4D + fused trA/trB),
+    #    Const Binary & Div
     # ------------------------------------------------------------------
     # 6a. Reshape: 4D->3D->2D->4D (int64_data & raw_data), 4D->2D, and ViT CLS bridges (N=192 > 128)
     for use_raw, enc_tag in ((False, "int64_data"), (True, "raw_data")):
@@ -1703,16 +1638,13 @@ def main() -> int:
                 _pb_tensor_i64("s3", [1, 4, 2, 8], use_raw=use_raw),
             ],
         )
-        info = verify_case(
-            f"M7.2 Reshape 4D<->3D<->2D ({enc_tag})",
-            vane_bin,
+        run_and_record(
+            f"Reshape 4D<->3D<->2D ({enc_tag})",
             m_rsh,
-            None,
             [("x", rx)],
             [1, 4, 2, 8],
             bit_exact=True,
         )
-        record(f"M7.2 Reshape 4D<->3D<->2D ({enc_tag})", info)
 
     r42_x = _canon_ne_norm(rng.uniform(-6.0, 6.0, size=(1, 4, 2, 8)))
     m_r42 = _pb_model(
@@ -1722,16 +1654,13 @@ def main() -> int:
         [_pb_node("Reshape", "r0", ["x", "sh"], ["y"])],
         extra_initializers=[_pb_tensor_i64("sh", [8, -1])],
     )
-    info = verify_case(
-        "M7.2 Reshape 4D->2D [1,4,2,8]->[8,8]",
-        vane_bin,
+    run_and_record(
+        "Reshape 4D->2D [1,4,2,8]->[8,8]",
         m_r42,
-        None,
         [("x", r42_x)],
         [8, 8],
         bit_exact=True,
     )
-    record("M7.2 Reshape 4D->2D [1,4,2,8]->[8,8]", info)
 
     for br_desc, in_sh, out_sh in [
         ("CLS bridge fwd [1,1,192]->[1,192]", [1, 1, 192], [1, 192]),
@@ -1745,16 +1674,13 @@ def main() -> int:
             [_pb_node("Reshape", "r0", ["x", "sh"], ["y"])],
             extra_initializers=[_pb_tensor_i64("sh", out_sh)],
         )
-        info = verify_case(
-            f"M7.2 Reshape {br_desc}",
-            vane_bin,
+        run_and_record(
+            f"Reshape {br_desc}",
             m_br,
-            None,
             [("x", bx)],
             out_sh,
             bit_exact=True,
         )
-        record(f"M7.2 Reshape {br_desc}", info)
 
     # 6b. Transpose: 4D explicit, 4D H=197 > 128 chunked, default reverse (4D & 2D), 3D perm
     tr_specs = [
@@ -1772,16 +1698,13 @@ def main() -> int:
             [("y", tr_out)],
             [_pb_node("Transpose", "t0", ["x"], ["y"], tr_attrs)],
         )
-        info = verify_case(
-            f"M7.2 Transpose {tr_desc}",
-            vane_bin,
+        run_and_record(
+            f"Transpose {tr_desc}",
             m_tr,
-            None,
             [("x", tx)],
             tr_out,
             bit_exact=True,
         )
-        record(f"M7.2 Transpose {tr_desc}", info)
 
     # 6c. Slice (opset 13): 3D H=1 CLS extract, 4D neg/INT64_MAX/step=2, optional axes/steps, 2D o0=1
     sl_cls_x = _canon_ne_norm(rng.uniform(-6.0, 6.0, size=(1, 16, 32)))
@@ -1798,16 +1721,13 @@ def main() -> int:
             _pb_tensor_i64("steps", [1]),
         ],
     )
-    info = verify_case(
-        "M7.2 Slice opset13 3D H=1 CLS [1,16,32]->[1,1,32]",
-        vane_bin,
+    run_and_record(
+        "Slice opset13 3D H=1 CLS [1,16,32]->[1,1,32]",
         m_sl_cls,
-        None,
         [("x", sl_cls_x)],
         [1, 1, 32],
         bit_exact=True,
     )
-    record("M7.2 Slice opset13 3D H=1 CLS [1,16,32]->[1,1,32]", info)
 
     sl_neg_x = _canon_ne_norm(rng.uniform(-6.0, 6.0, size=(1, 4, 6, 96)))
     m_sl_neg = _pb_model(
@@ -1823,16 +1743,13 @@ def main() -> int:
             _pb_tensor_i64("steps", [2, 1], use_raw=False),
         ],
     )
-    info = verify_case(
-        "M7.2 Slice opset13 4D neg/INT64_MAX/step2 [1,4,6,96]->[1,4,2,32]",
-        vane_bin,
+    run_and_record(
+        "Slice opset13 4D neg/INT64_MAX/step2 [1,4,6,96]->[1,4,2,32]",
         m_sl_neg,
-        None,
         [("x", sl_neg_x)],
         [1, 4, 2, 32],
         bit_exact=True,
     )
-    record("M7.2 Slice opset13 4D neg/INT64_MAX/step2 [1,4,6,96]->[1,4,2,32]", info)
 
     sl_opt_x = _canon_ne_norm(rng.uniform(-6.0, 6.0, size=(1, 12, 16)))
     m_sl_opt = _pb_model(
@@ -1846,16 +1763,13 @@ def main() -> int:
             _pb_tensor_i64("ends", [1, 10]),
         ],
     )
-    info = verify_case(
-        "M7.2 Slice opset13 3-input opt axes/steps [1,12,16]->[1,8,16]",
-        vane_bin,
+    run_and_record(
+        "Slice opset13 3-input opt axes/steps [1,12,16]->[1,8,16]",
         m_sl_opt,
-        None,
         [("x", sl_opt_x)],
         [1, 8, 16],
         bit_exact=True,
     )
-    record("M7.2 Slice opset13 3-input opt axes/steps [1,12,16]->[1,8,16]", info)
 
     sl_2d_x = _canon_ne_norm(rng.uniform(-6.0, 6.0, size=(4, 16)))
     m_sl_2d = _pb_model(
@@ -1870,16 +1784,13 @@ def main() -> int:
             _pb_tensor_i64("axes", [0]),
         ],
     )
-    info = verify_case(
-        "M7.2 Slice opset13 2D o0=1 [4,16]->[1,16]",
-        vane_bin,
+    run_and_record(
+        "Slice opset13 2D o0=1 [4,16]->[1,16]",
         m_sl_2d,
-        None,
         [("x", sl_2d_x)],
         [1, 16],
         bit_exact=True,
     )
-    record("M7.2 Slice opset13 2D o0=1 [4,16]->[1,16]", info)
 
     # 6d. Concat with static-const FP16 operand (CLS token prepend, constants.bin)
     cls3d_const = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 1, 32)))
@@ -1891,17 +1802,14 @@ def main() -> int:
         [_pb_node("Concat", "cat0", ["cls_token", "x"], ["y"], [_pb_attr_int("axis", 1)])],
         initializers=[("cls_token", cls3d_const)],
     )
-    info = verify_case(
-        "M7.2 Concat 3D H=1 axis=1 static cls_token [1,1,32]+[1,15,32]->[1,16,32]",
-        vane_bin,
+    run_and_record(
+        "Concat 3D H=1 axis=1 static cls_token [1,1,32]+[1,15,32]->[1,16,32]",
         m_cc_cls3d,
-        None,
         [("x", cls3d_x)],
         [1, 16, 32],
         bit_exact=True,
         expect_constants=True,
     )
-    record("M7.2 Concat 3D H=1 axis=1 static cls_token [1,1,32]+[1,15,32]->[1,16,32]", info)
 
     cls4d_const = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 16, 1, 1)))
     cls4d_x = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 16, 1, 196)))
@@ -1912,17 +1820,14 @@ def main() -> int:
         [_pb_node("Concat", "cat0", ["cls_token", "x"], ["y"], [_pb_attr_int("axis", 3)])],
         initializers=[("cls_token", cls4d_const)],
     )
-    info = verify_case(
-        "M7.2 Concat 4D axis=3 static cls_token W=197 [1,16,1,1]+[1,16,1,196]->[1,16,1,197]",
-        vane_bin,
+    run_and_record(
+        "Concat 4D axis=3 static cls_token W=197 [1,16,1,1]+[1,16,1,196]->[1,16,1,197]",
         m_cc_cls4d,
-        None,
         [("x", cls4d_x)],
         [1, 16, 1, 197],
         bit_exact=True,
         expect_constants=True,
     )
-    record("M7.2 Concat 4D axis=3 static cls_token W=197 [1,16,1,1]+[1,16,1,196]->[1,16,1,197]", info)
 
     # 6e. Dynamic batched MatMul (2D, 2D M=1, 3D, 3D act x init, 4D fused trB & trA)
     for mm_desc, a_sh, b_sh, y_sh in [
@@ -1938,17 +1843,14 @@ def main() -> int:
             [("y", y_sh)],
             [_pb_node("MatMul", "mm0", ["a", "b"], ["y"])],
         )
-        info = verify_case(
-            f"M7.2 MatMul {mm_desc}",
-            vane_bin,
+        run_and_record(
+            f"MatMul {mm_desc}",
             m_mm,
-            None,
             [("a", ma), ("b", mb)],
             y_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
         )
-        record(f"M7.2 MatMul {mm_desc}", info)
 
     mm_init_x = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(1, 8, 16)))
     mm_init_w = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(16, 32)))
@@ -1959,18 +1861,15 @@ def main() -> int:
         [_pb_node("MatMul", "mm0", ["x", "w"], ["y"])],
         initializers=[("w", mm_init_w)],
     )
-    info = verify_case(
-        "M7.2 MatMul 3D act x FP16 init [1,8,16]@[16,32]",
-        vane_bin,
+    run_and_record(
+        "MatMul 3D act x FP16 init [1,8,16]@[16,32]",
         m_mm_init,
-        None,
         [("x", mm_init_x)],
         [1, 8, 32],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
         expect_constants=True,
     )
-    record("M7.2 MatMul 3D act x FP16 init [1,8,16]@[16,32]", info)
 
     # 4D fused trB: Q [1,3,16,64] @ Transpose(K [1,3,16,64], [0,1,3,2]) -> [1,3,16,16]
     qk_q = _canon_ne_norm(rng.uniform(-0.4, 0.4, size=(1, 3, 16, 64)))
@@ -1984,17 +1883,14 @@ def main() -> int:
             _pb_node("MatMul", "mm_qk", ["q", "kt"], ["y"]),
         ],
     )
-    info = verify_case(
-        "M7.2 MatMul 4D Q@Transpose(K) (fused trB) [1,3,16,64]->[1,3,16,16]",
-        vane_bin,
+    run_and_record(
+        "MatMul 4D Q@Transpose(K) (fused trB) [1,3,16,64]->[1,3,16,16]",
         m_qkt,
-        None,
         [("q", qk_q), ("k", qk_k)],
         [1, 3, 16, 16],
         max_abs_limit=1.5e-2,
         rmse_limit=4e-3,
     )
-    record("M7.2 MatMul 4D Q@Transpose(K) (fused trB) [1,3,16,64]->[1,3,16,16]", info)
 
     # 4D fused trA: Transpose(Q [1,3,8,17], [0,1,3,2]) @ K [1,3,8,17] -> [1,3,17,17]
     qt_q = _canon_ne_norm(rng.uniform(-0.4, 0.4, size=(1, 3, 8, 17)))
@@ -2008,17 +1904,14 @@ def main() -> int:
             _pb_node("MatMul", "mm_qk", ["qt", "k"], ["y"]),
         ],
     )
-    info = verify_case(
-        "M7.2 MatMul 4D Transpose(Q)@K (fused trA) [1,3,8,17]->[1,3,17,17]",
-        vane_bin,
+    run_and_record(
+        "MatMul 4D Transpose(Q)@K (fused trA) [1,3,8,17]->[1,3,17,17]",
         m_qtk,
-        None,
         [("q", qt_q), ("k", qt_k)],
         [1, 3, 17, 17],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
     )
-    record("M7.2 MatMul 4D Transpose(Q)@K (fused trA) [1,3,8,17]->[1,3,17,17]", info)
 
     # 6f. Const-operand Add/Sub/Mul/Div (uniform scalar PE fast path & constants.bin) + dynamic Div
     sc_x = _canon_ne_norm(rng.uniform(-8.0, 8.0, size=(1, 3, 16, 16)))
@@ -2033,17 +1926,14 @@ def main() -> int:
             [_pb_node(op_name, "op0", ["x", "c"], ["y"])],
             initializers=[("c", _canon_ne_norm(np.array([val], dtype="<f2")))],
         )
-        info = verify_case(
-            f"M7.2 {desc}",
-            vane_bin,
+        run_and_record(
+            desc,
             m_sc,
-            None,
             [("x", sc_x)],
             [1, 3, 16, 16],
             max_ulp_limit=1,
             expect_constants=False,
         )
-        record(f"M7.2 {desc}", info)
 
     pos_x = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 32, 1, 16)))
     pos_c = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 32, 1, 16)))
@@ -2055,17 +1945,14 @@ def main() -> int:
             [_pb_node("Add", "a0", ins, ["y"])],
             initializers=[("pos_embed", pos_c)],
         )
-        info = verify_case(
-            f"M7.2 Const Add {order_tag} [1,32,1,16]",
-            vane_bin,
+        run_and_record(
+            f"Const Add {order_tag} [1,32,1,16]",
             m_pos,
-            None,
             [("x", pos_x)],
             [1, 32, 1, 16],
             max_ulp_limit=1,
             expect_constants=True,
         )
-        record(f"M7.2 Const Add {order_tag} [1,32,1,16]", info)
 
     ch_c = _canon_ne_norm(rng.uniform(0.5, 4.0, size=(1, 16, 1, 1)))
     ch_x_signed = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 16, 1, 16)))
@@ -2084,17 +1971,14 @@ def main() -> int:
             [_pb_node(op_name, "op0", ins, ["y"])],
             initializers=[("c", ch_c)],
         )
-        info = verify_case(
-            f"M7.2 Const channel {op_name} ({order_tag}) [1,16,1,16]",
-            vane_bin,
+        run_and_record(
+            f"Const channel {op_name} ({order_tag}) [1,16,1,16]",
             m_ch,
-            None,
             [("x", x_arr)],
             [1, 16, 1, 16],
             expect_constants=True,
             **tol_kw,
         )
-        record(f"M7.2 Const channel {op_name} ({order_tag}) [1,16,1,16]", info)
 
     for div_desc, div_sh in (("4D [1,4,8,8]", [1, 4, 8, 8]), ("2D [4,8]", [4, 8])):
         da = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=div_sh))
@@ -2105,21 +1989,18 @@ def main() -> int:
             [("y", div_sh)],
             [_pb_node("Div", "d0", ["a", "b"], ["y"])],
         )
-        info = verify_case(
-            f"M7.2 Dynamic Div {div_desc}",
-            vane_bin,
+        run_and_record(
+            f"Dynamic Div {div_desc}",
             m_div,
-            None,
             [("a", da), ("b", db)],
             div_sh,
             max_abs_limit=1.5e-2,
             rmse_limit=4e-3,
         )
-        record(f"M7.2 Dynamic Div {div_desc}", info)
 
     # ------------------------------------------------------------------
-    # 7. Milestone 7.3: Gelu, Reciprocal, Sqrt, ReduceMean, Softmax,
-    #    LayerNormalization, and 1-Block Channels-First ViT Fixture
+    # 7. Normalization, Reduction & Transformer ops: Gelu, Reciprocal, Sqrt,
+    #    ReduceMean, Softmax, LayerNormalization, and 1-Block Channels-First ViT Fixture
     # ------------------------------------------------------------------
     # 7a. Gelu (opset 20: default & approximate="none")
     for g_desc, g_sh, g_attrs in [
@@ -2135,18 +2016,15 @@ def main() -> int:
             [_pb_node("Gelu", "g0", ["x"], ["y"], g_attrs)],
             opset=20,
         )
-        info = verify_case(
-            f"M7.3 Gelu opset20 {g_desc}",
-            vane_bin,
+        run_and_record(
+            f"Gelu opset20 {g_desc}",
             m_gelu,
-            None,
             [("x", gx)],
             g_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
             expect_non_nan_flag=True,
         )
-        record(f"M7.3 Gelu opset20 {g_desc}", info)
 
     # 7b. Reciprocal & Sqrt (4D, 3D, 2D)
     for op_name in ("Reciprocal", "Sqrt"):
@@ -2159,18 +2037,15 @@ def main() -> int:
                 [_pb_node(op_name, "u0", ["x"], ["y"])],
                 opset=20,
             )
-            info = verify_case(
-                f"M7.3 {op_name} {u_desc}",
-                vane_bin,
+            run_and_record(
+                f"{op_name} {u_desc}",
                 m_u,
-                None,
                 [("x", ux)],
                 u_sh,
                 max_abs_limit=1e-2,
                 rmse_limit=3e-3,
                 expect_non_nan_flag=True,
             )
-            record(f"M7.3 {op_name} {u_desc}", info)
 
     # 7c. ReduceMean (opset 13 attr axes & opset 18 input axes: ViT channel, spatial keepdims=1/0, 3D)
     rm_vit_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 192, 1, 16)))
@@ -2181,17 +2056,14 @@ def main() -> int:
         [_pb_node("ReduceMean", "rm0", ["x"], ["y"], [_pb_attr_ints("axes", [1]), _pb_attr_int("keepdims", 1)])],
         opset=13,
     )
-    info = verify_case(
-        "M7.3 ReduceMean opset13 attr axes=[1] ViT [1,192,1,16]->[1,1,1,16]",
-        vane_bin,
+    run_and_record(
+        "ReduceMean opset13 attr axes=[1] ViT [1,192,1,16]->[1,1,1,16]",
         m_rm13,
-        None,
         [("x", rm_vit_x)],
         [1, 1, 1, 16],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
     )
-    record("M7.3 ReduceMean opset13 attr axes=[1] ViT [1,192,1,16]->[1,1,1,16]", info)
 
     m_rm18 = _pb_model(
         "rm_vit_op18",
@@ -2201,17 +2073,14 @@ def main() -> int:
         opset=18,
         extra_initializers=[_pb_tensor_i64("axes", [1])],
     )
-    info = verify_case(
-        "M7.3 ReduceMean opset18 input axes=[1] ViT [1,192,1,16]->[1,1,1,16]",
-        vane_bin,
+    run_and_record(
+        "ReduceMean opset18 input axes=[1] ViT [1,192,1,16]->[1,1,1,16]",
         m_rm18,
-        None,
         [("x", rm_vit_x)],
         [1, 1, 1, 16],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
     )
-    record("M7.3 ReduceMean opset18 input axes=[1] ViT [1,192,1,16]->[1,1,1,16]", info)
 
     rm_sp_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 16, 4, 4)))
     for kd, out_sh in ((1, [1, 16, 1, 1]), (0, [1, 16])):
@@ -2223,17 +2092,14 @@ def main() -> int:
             opset=18,
             extra_initializers=[_pb_tensor_i64("axes", [2, 3])],
         )
-        info = verify_case(
-            f"M7.3 ReduceMean opset18 spatial axes=[2,3] keepdims={kd} -> {out_sh}",
-            vane_bin,
+        run_and_record(
+            f"ReduceMean opset18 spatial axes=[2,3] keepdims={kd} -> {out_sh}",
             m_rm_sp,
-            None,
             [("x", rm_sp_x)],
             out_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
         )
-        record(f"M7.3 ReduceMean opset18 spatial axes=[2,3] keepdims={kd} -> {out_sh}", info)
 
     rm_3d_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 16, 32)))
     m_rm3d = _pb_model(
@@ -2244,17 +2110,14 @@ def main() -> int:
         opset=18,
         extra_initializers=[_pb_tensor_i64("axes", [-1])],
     )
-    info = verify_case(
-        "M7.3 ReduceMean opset18 3D axes=[-1] [1,16,32]->[1,16,1]",
-        vane_bin,
+    run_and_record(
+        "ReduceMean opset18 3D axes=[-1] [1,16,32]->[1,16,1]",
         m_rm3d,
-        None,
         [("x", rm_3d_x)],
         [1, 16, 1],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
     )
-    record("M7.3 ReduceMean opset18 3D axes=[-1] [1,16,32]->[1,16,1]", info)
 
     # 7d. Softmax (opset 13 & 20: 4D attn, 4D channel, 3D, 2D [1,32] & [4,16])
     sm_specs = [
@@ -2273,17 +2136,14 @@ def main() -> int:
             [_pb_node("Softmax", "sm0", ["x"], ["y"], sm_attrs)],
             opset=sm_opset,
         )
-        info = verify_case(
-            f"M7.3 Softmax {sm_desc}",
-            vane_bin,
+        run_and_record(
+            f"Softmax {sm_desc}",
             m_sm,
-            None,
             [("x", smx)],
             sm_sh,
             max_abs_limit=1e-2,
             rmse_limit=3e-3,
         )
-        record(f"M7.3 Softmax {sm_desc}", info)
 
     # 7e. LayerNormalization (opset 17 & 20: with bias, without bias, explicit eps)
     ln_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 16, 32)))
@@ -2306,18 +2166,15 @@ def main() -> int:
             initializers=ln_inits,
             opset=ln_opset,
         )
-        info = verify_case(
-            f"M7.3 LayerNormalization {ln_desc}",
-            vane_bin,
+        run_and_record(
+            f"LayerNormalization {ln_desc}",
             m_ln,
-            None,
             [("x", ln_x)],
             [1, 16, 32],
             max_abs_limit=2.5e-2,
             rmse_limit=8e-3,
             expect_constants=True,
         )
-        record(f"M7.3 LayerNormalization {ln_desc}", info)
 
     # 7f. End-to-end compact single-input opset-20 1-block channels-first ViT fixture
     #     [1, 3, 16, 16] -> 2x Conv(2x2, s=2) -> [1, 24, 4, 4] -> 4x Slice H -> Concat(cls, axis=3)
@@ -2439,11 +2296,9 @@ def main() -> int:
     )
     for part_mode, part_tag in ((None, "1-stage"), ("2", "2-stage partition")):
         vx = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)))
-        info = verify_case(
-            f"M7.3 Compact 1-Block Channels-First ViT [1,3,16,16]->[1,10] ({part_tag})",
-            vane_bin,
+        run_and_record(
+            f"Compact 1-Block Channels-First ViT [1,3,16,16]->[1,10] ({part_tag})",
             m_vit1,
-            None,
             [("input", vx)],
             [1, 10],
             max_abs_limit=4e-2,
@@ -2452,7 +2307,6 @@ def main() -> int:
             expect_constants=True,
             partition=part_mode,
         )
-        record(f"M7.3 Compact 1-Block Channels-First ViT [1,3,16,16]->[1,10] ({part_tag})", info)
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
     return 0
