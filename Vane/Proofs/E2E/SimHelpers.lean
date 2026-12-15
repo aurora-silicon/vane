@@ -2428,7 +2428,7 @@ theorem evalOnnxBytes_of_extended {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
     | ok outs2 =>
       exact congrArg Except.ok (evalOnnxGraphWithOpset_ok_eq_extended hCtx hEval)
     | error _ =>
-      exact hEval
+      simp [hEval]
 
 -- ============================================================================
 -- Shared Step Composition Helpers

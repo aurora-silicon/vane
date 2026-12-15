@@ -16,9 +16,19 @@ Defines the ground-truth static-shape FP16 ONNX graph semantics (`evalOnnxBytes`
 end-to-end ONNX → HWX soundness theorem `Vane.Spec.S_compileOnnxBytes_e2e_sound`.
 
 Supported operators & features (added via Lane A spec commits):
-- Static self-contained FP16 initializers (`raw_data` or `int32_data`, default data location) and
+- Static self-contained FP16 initializers (`raw_data` or `int32_data`, default data location),
   static self-contained `INT64` (`data_type = 7`) initializers (`raw_data` little-endian signed
-  64-bit two's-complement or `int64_data`, default data location) for shape/slice parameters.
+  64-bit two's-complement or `int64_data`, default data location) for shape/slice parameters, and
+  static self-contained quantized weight/zero-point initializers (`UINT8 = 2`, `INT8 = 3`,
+  `UINT4 = 21`, `INT4 = 22`; `raw_data` or `int32_data` with LSB-first 4-bit nibble unpacking,
+  default data location).
+- `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, including per-channel `axis = 0`;
+  opset ≥ 21 for `INT4`/`UINT4` and `block_size = 0`): pure zero-`Float` static weight
+  dequantization into the quantized weight side-environment (`OnnxDeqWeightMap`) with exact FP16
+  scale normalization (`normalizeFp16QuantScales`), consumed by native quantized `Conv`
+  (`1×1` / `3×3`, dense stride-1, `groups = 1`, `dilations = [1, 1]`, optional FP16 bias) and
+  static `Gemm` (`transA = 0`, `transB = 1`, `alpha = 1.0`, `beta = 1.0`, `A:[1, Cin]`,
+  `B:[Cout, Cin]`, optional FP16 bias) via `evalCoreDeqVal` + `evalCoreConvQuantVal`.
 - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`: `NaN → NaN`, `-0.0`/negative → `+0.0`).
 - `Clip`: exact IEEE-754 binary16 `Clip(X, min, max)` with rank-0 FP16 scalar bounds (`onnxFp16Clip`).
 - `Sigmoid`: exact ANE NE LUT FP16 sigmoid (`evalCoreLutVal (.lut .sigmoid)` on 4D `[1, C, H, W]` or
@@ -76,6 +86,9 @@ namespace Vane.Spec
 open Vane.TaskStream
 open Vane.Pe
 open Vane.Pool
+open Vane.Quant
+open Vane.Register
+open Vane.Float16
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
@@ -472,6 +485,177 @@ def extractOnnxAllInitSpecs (g : OnnxGraph) : Except String (Array OnnxInitSpec 
   let (fp16List, i64Map) ← extractOnnxAllInitSpecsAux g.initializers.toList []
   pure (fp16List.toArray, i64Map)
 
+/-- ONNX `TensorProto.DataType.UINT8 = 2`. -/
+def onnxUint8 : Nat := 2
+
+/-- ONNX `TensorProto.DataType.INT8 = 3`. -/
+def onnxInt8 : Nat := 3
+
+/-- ONNX `TensorProto.DataType.UINT4 = 21`. -/
+def onnxUint4 : Nat := 21
+
+/-- ONNX `TensorProto.DataType.INT4 = 22`. -/
+def onnxInt4 : Nat := 22
+
+/-- Validated static quantized ONNX initializer descriptor (`UINT8`, `INT8`, `UINT4`, `INT4`). -/
+structure OnnxQuantInitSpec where
+  name : String
+  format : QuantFormat
+  shape : List Nat
+  codes : ByteArray
+  posDims : shape.all (· > 0) = true
+  codesSize : codes.size = shapeProd shape
+
+/-- Association-list map from ONNX initializer name to validated `OnnxQuantInitSpec`. -/
+abbrev OnnxQuantInitMap := List (String × OnnxQuantInitSpec)
+
+/-- Look up a quantized initializer by `name`. -/
+def onnxQuantInitLookup : OnnxQuantInitMap → String → Option OnnxQuantInitSpec
+  | [], _ => none
+  | (k, v) :: rest, name => if k == name then some v else onnxQuantInitLookup rest name
+
+/-- Return `true` iff `dt` is a supported ONNX quantized integer `TensorProto.DataType`. -/
+def isOnnxQuantDataType (dt : Nat) : Bool :=
+  dt == onnxUint8 || dt == onnxInt8 || dt == onnxUint4 || dt == onnxInt4
+
+/-- Decode ONNX `UINT8` or packed 4-bit `int32_data` entries in `[0, 255]` into raw bytes. -/
+def decodeOnnxUint8Int32Data : List Int → ByteArray → Except String ByteArray
+  | [], acc => .ok acc
+  | v :: rest, acc =>
+    if v < 0 || v > 255 then
+      .error s!"ONNX unsigned byte int32_data value {v} out of range [0, 255]"
+    else
+      decodeOnnxUint8Int32Data rest (acc.push v.toNat.toUInt8)
+
+/-- Decode ONNX `INT8` `int32_data` entries in `[-128, 127]` into two's-complement code bytes. -/
+def decodeOnnxInt8Int32Data : List Int → ByteArray → Except String ByteArray
+  | [], acc => .ok acc
+  | v :: rest, acc =>
+    if v < -128 || v > 127 then
+      .error s!"ONNX INT8 int32_data value {v} out of range [-128, 127]"
+    else
+      let b : UInt8 := (if v < 0 then (v + 256).toNat else v.toNat).toUInt8
+      decodeOnnxInt8Int32Data rest (acc.push b)
+
+/-- Unpack `nElems` LSB-first 4-bit nibbles from packed `raw` bytes (2 nibbles/byte) into
+    `nElems` low-nibble bytes (`0..15`). -/
+def unpackOnnx4BitRaw (raw : ByteArray) (nElems : Nat) : ByteArray :=
+  ⟨Array.ofFn (n := nElems) fun i =>
+    let b := raw.get! (i.val / 2)
+    let shift := 4 * (i.val % 2)
+    ((b.toNat >>> shift) &&& 0x0f).toUInt8⟩
+
+/-- Parse and validate one self-contained static quantized ONNX initializer `TensorProto`
+    (`UINT8 = 2`, `INT8 = 3`, `UINT4 = 21`, `INT4 = 22`). -/
+def parseOnnxQuantInitSpec (t : OnnxTensor) : Except String OnnxQuantInitSpec := do
+  if t.name.isEmpty then
+    throw "ONNX quantized initializer has empty name"
+  if t.dataLocation != onnxDataDefault then
+    throw s!"ONNX quantized initializer '{t.name}' uses external data_location {t.dataLocation} (unsupported)"
+  if !t.floatData.isEmpty || !t.int64Data.isEmpty || !t.doubleData.isEmpty then
+    throw s!"ONNX quantized initializer '{t.name}' has non-integer typed data payload"
+  let fmt : QuantFormat ←
+    if t.dataType == onnxUint8 then pure .uint8
+    else if t.dataType == onnxInt8 then pure .int8
+    else if t.dataType == onnxUint4 then pure .uint4
+    else if t.dataType == onnxInt4 then pure .int4
+    else
+      throw s!"ONNX quantized initializer '{t.name}' has unsupported data_type {t.dataType} (supported: UINT8=2, INT8=3, UINT4=21, INT4=22)"
+  if t.dims.size > 4 then
+    throw s!"ONNX quantized initializer '{t.name}' has unsupported rank {t.dims.size} (supported: 0..4)"
+  match hSh : parseStaticInitDims t.dims.toList with
+  | .error e => throw s!"ONNX quantized initializer '{t.name}': {e}"
+  | .ok sh =>
+    let nElems := shapeProd sh
+    let codes ←
+      if !t.rawData.isEmpty && !t.int32Data.isEmpty then
+        throw s!"ONNX quantized initializer '{t.name}' specifies both raw_data and int32_data"
+      else if !t.rawData.isEmpty then
+        match fmt with
+        | .uint8 | .int8 =>
+          if t.rawData.size != nElems then
+            throw s!"ONNX quantized initializer '{t.name}' raw_data byte size {t.rawData.size} != expected {nElems}"
+          else
+            pure t.rawData
+        | .uint4 | .int4 =>
+          let expBytes := (nElems + 1) / 2
+          if t.rawData.size != expBytes then
+            throw s!"ONNX quantized initializer '{t.name}' 4-bit raw_data byte size {t.rawData.size} != expected {expBytes}"
+          else
+            pure (unpackOnnx4BitRaw t.rawData nElems)
+        | .pal _ =>
+          throw s!"ONNX quantized initializer '{t.name}': unexpected palette format"
+      else if !t.int32Data.isEmpty then
+        match fmt with
+        | .uint8 =>
+          if t.int32Data.size != nElems then
+            throw s!"ONNX quantized initializer '{t.name}' int32_data length {t.int32Data.size} != expected {nElems}"
+          else
+            decodeOnnxUint8Int32Data t.int32Data.toList ByteArray.empty
+        | .int8 =>
+          if t.int32Data.size != nElems then
+            throw s!"ONNX quantized initializer '{t.name}' int32_data length {t.int32Data.size} != expected {nElems}"
+          else
+            decodeOnnxInt8Int32Data t.int32Data.toList ByteArray.empty
+        | .uint4 | .int4 =>
+          let expBytes := (nElems + 1) / 2
+          if t.int32Data.size != expBytes then
+            throw s!"ONNX quantized initializer '{t.name}' 4-bit packed int32_data length {t.int32Data.size} != expected {expBytes}"
+          else do
+            let packed ← decodeOnnxUint8Int32Data t.int32Data.toList ByteArray.empty
+            pure (unpackOnnx4BitRaw packed nElems)
+        | .pal _ =>
+          throw s!"ONNX quantized initializer '{t.name}': unexpected palette format"
+      else
+        throw s!"ONNX quantized initializer '{t.name}' has empty data payload"
+    if hSz : codes.size = nElems then
+      pure {
+        name := t.name
+        format := fmt
+        shape := sh
+        codes := codes
+        posDims := parseStaticInitDims_pos hSh
+        codesSize := hSz
+      }
+    else
+      throw s!"ONNX quantized initializer '{t.name}' decoded code size {codes.size} != expected {nElems}"
+
+/-- Extract FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`) initializer descriptors
+    from `ts`, enforcing global name uniqueness across all three tables and rejecting unsupported
+    data types. -/
+def extractOnnxAllInitSpecsWithQuantAux :
+    List OnnxTensor → List String →
+      Except String (List OnnxInitSpec × OnnxInt64InitMap × OnnxQuantInitMap)
+  | [], _ => .ok ([], [], [])
+  | t :: rest, seen => do
+    if t.dataType == onnxFloat16 then
+      let spec ← parseOnnxInitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail) ← extractOnnxAllInitSpecsWithQuantAux rest (spec.name :: seen)
+      pure (spec :: fp16Tail, i64Tail, qTail)
+    else if t.dataType == onnxInt64 then
+      let spec ← parseOnnxInt64InitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail) ← extractOnnxAllInitSpecsWithQuantAux rest (spec.name :: seen)
+      pure (fp16Tail, (spec.name, spec) :: i64Tail, qTail)
+    else if isOnnxQuantDataType t.dataType then
+      let spec ← parseOnnxQuantInitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail) ← extractOnnxAllInitSpecsWithQuantAux rest (spec.name :: seen)
+      pure (fp16Tail, i64Tail, (spec.name, spec) :: qTail)
+    else
+      throw s!"ONNX initializer '{t.name}' has data_type {t.dataType} (only FLOAT16=10, INT64=7, UINT8=2, INT8=3, UINT4=21, and INT4=22 are supported)"
+
+/-- Extract validated static FP16, `INT64`, and quantized initializer descriptors from an
+    `OnnxGraph`. -/
+def extractOnnxAllInitSpecsWithQuant (g : OnnxGraph) :
+    Except String (Array OnnxInitSpec × OnnxInt64InitMap × OnnxQuantInitMap) := do
+  let (fp16List, i64Map, qMap) ← extractOnnxAllInitSpecsWithQuantAux g.initializers.toList []
+  pure (fp16List.toArray, i64Map, qMap)
+
 /-- Collect validated `INT64` initializers from an `OnnxGraph` (skipping non-`INT64` initializers
     after validating all initializers in `g`). -/
 def collectOnnxInt64Inits (g : OnnxGraph) : Except String OnnxInt64InitMap := do
@@ -484,15 +668,16 @@ def extractOnnxInitSpecs (g : OnnxGraph) : Except String (Array OnnxInitSpec) :=
   pure specs.toArray
 
 /-- Extract validated static FP16 runtime input descriptors from an `OnnxGraph` (1..3 inputs,
-    disjoint from all FP16 and `INT64` initializer names; also validates all self-contained
-    FP16 and `INT64` initializers). -/
+    disjoint from all FP16, `INT64`, and quantized initializer names; also validates all
+    self-contained FP16, `INT64`, and quantized initializers). -/
 def extractOnnxInputSpecs (g : OnnxGraph) : Except String (Array OnnxInputSpec) := do
-  let (fp16Inits, i64Inits) ← extractOnnxAllInitSpecs g
+  let (fp16Inits, i64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
   if g.inputs.isEmpty then
     throw "ONNX graph has 0 inputs"
   if g.inputs.size > 3 then
     throw s!"ONNX graph has {g.inputs.size} inputs (supported: 1..3)"
-  let initNames := fp16Inits.toList.map (·.name) ++ i64Inits.map (·.1)
+  let initNames :=
+    fp16Inits.toList.map (·.name) ++ i64Inits.map (·.1) ++ quantInits.map (·.1)
   let specs ← extractOnnxInputSpecsAux g.inputs.toList initNames
   pure specs.toArray
 
@@ -2669,6 +2854,434 @@ def evalOnnxGraphExtended (opset : Int) (g : OnnxGraph)
   let outs ← collectOnnxOutputs envFinal g.outputs.toList
   pure outs.toArray
 
+-- ============================================================================
+-- 6. Quantized Weight Semantics (`DequantizeLinear`, Quantized `Conv` / `Gemm`)
+-- ============================================================================
+
+/-- Check whether an IEEE-754 binary16 word is finite and strictly positive (`+normal` or
+    `+subnormal`). Pure zero-`Float`. -/
+def isFinitePosF16 (s : UInt16) : Bool :=
+  f16IsFinite s && s != 0 && (s &&& 0x8000) == 0
+
+/-- Minimum power-of-two shift `pexp ∈ [0..10]` needed to normalize a finite strictly positive
+    IEEE-754 binary16 word into the normal range (`eRaw ≥ 1`). Pure zero-`Float`. -/
+def f16MinNormShift (s : UInt16) : Nat :=
+  let eRaw := ((s >>> 10) &&& 0x1f).toNat
+  if eRaw >= 1 then 0
+  else
+    let frac := (s &&& 0x03ff).toNat
+    if frac == 0 then 0 else 10 - Nat.log2 frac
+
+/-- Exact multiplication of a finite strictly positive IEEE-754 binary16 word `s` by `2^pexp`
+    using pure integer bit-math (zero `Float`). Returns `none` on overflow (`eNew ≥ 31`) or
+    non-positive/non-finite input. -/
+def f16MulPow2Exact? (s : UInt16) (pexp : Nat) : Option UInt16 :=
+  if !isFinitePosF16 s then none
+  else
+    let eRaw := ((s >>> 10) &&& 0x1f).toNat
+    let frac := (s &&& 0x03ff).toNat
+    if eRaw >= 1 then
+      let eNew := eRaw + pexp
+      if eNew >= 31 then none
+      else some (((eNew.toUInt16) <<< 10) ||| frac.toUInt16)
+    else
+      let need := 10 - Nat.log2 frac
+      if pexp < need then
+        some ((frac <<< pexp).toUInt16)
+      else
+        let eNew := 1 + (pexp - need)
+        if eNew >= 31 then none
+        else
+          let newFrac := (frac <<< need) &&& 0x03ff
+          some (((eNew.toUInt16) <<< 10) ||| newFrac.toUInt16)
+
+/-- Scale a list of finite positive FP16 words by `2^pexp`, failing closed on overflow. -/
+def scaleListMulPow2 (pexp : Nat) : List UInt16 → Except String (List UInt16)
+  | [] => .ok []
+  | s :: rest =>
+    match f16MulPow2Exact? s pexp with
+    | none =>
+      .error s!"DequantizeLinear: FP16 scale word {s} overflows when scaled by 2^{pexp}"
+    | some s' => do
+      let tail ← scaleListMulPow2 pexp rest
+      pure (s' :: tail)
+
+/-- Pure zero-`Float` FP16 scale normalization for quantized weight `DequantizeLinear`.
+    Verifies every input scale is finite and strictly positive; returns `(rawScales, 0)` if all
+    scales are already normal (`eRaw ≥ 1`), or computes the minimal `pexp ∈ [1..10]` so every
+    scale multiplied by `2^pexp` is a normal finite positive FP16 without overflow. -/
+def normalizeFp16QuantScales (rawScales : Array UInt16) : Except String (Array UInt16 × Nat) := do
+  if rawScales.isEmpty then
+    throw "DequantizeLinear: x_scale must be non-empty"
+  if !rawScales.all isFinitePosF16 then
+    throw "DequantizeLinear: x_scale must contain only finite strictly positive FP16 values"
+  if rawScales.all (fun s => ((s >>> 10) &&& 0x1f) >= 1) then
+    pure (rawScales, 0)
+  else
+    let pexp := rawScales.foldl (fun acc s => max acc (f16MinNormShift s)) 0
+    if pexp == 0 || pexp > maxQuantScalePexp then
+      throw s!"DequantizeLinear: invalid scale normalization shift pexp={pexp}"
+    let shiftedList ← scaleListMulPow2 pexp rawScales.toList
+    let shifted := shiftedList.toArray
+    if !shifted.all (fun s => isFinitePosF16 s && ((s >>> 10) &&& 0x1f) >= 1) then
+      throw "DequantizeLinear: normalized FP16 scales failed positivity/normal check"
+    pure (shifted, pexp)
+
+/-- Validated dequantized weight entry produced by static ONNX `DequantizeLinear` for consumption
+    by quantized `Conv` or static `Gemm`. -/
+structure OnnxDeqWeightEntry where
+  shape : List Nat
+  qSpec : QuantWeightSpec
+  qWeights : QuantConvWeights
+  deriving BEq
+
+/-- Association-list side-environment mapping ONNX tensor names to dequantized weight entries. -/
+abbrev OnnxDeqWeightMap := List (String × OnnxDeqWeightEntry)
+
+/-- Look up a dequantized weight entry by `name`. -/
+def onnxDeqWeightLookup : OnnxDeqWeightMap → String → Option OnnxDeqWeightEntry
+  | [], _ => none
+  | (k, v) :: rest, name => if k == name then some v else onnxDeqWeightLookup rest name
+
+/-- Look up a static FP16 initializer descriptor by `name`. -/
+def onnxFp16InitLookup : List OnnxInitSpec → String → Option OnnxInitSpec
+  | [], _ => none
+  | spec :: rest, name => if spec.name == name then some spec else onnxFp16InitLookup rest name
+
+/-- Parsed attributes for an ONNX `DequantizeLinear` node. -/
+structure OnnxDeqAttrs where
+  axis : Int := 1
+  hasAxis : Bool := false
+  blockSize : Int := 0
+  hasBlockSize : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate ONNX `DequantizeLinear` attributes (`axis` default `1`, optional
+    `block_size = 0` for opset ≥ 21). Rejects unknown, duplicate, or unsupported attributes. -/
+def parseOnnxDeqAttrsAux (opset : Int) (acc : OnnxDeqAttrs) :
+    List OnnxAttribute → Except String OnnxDeqAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "axis" =>
+      if acc.hasAxis then
+        .error "DequantizeLinear: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "DequantizeLinear: 'axis' must have INT type"
+      else
+        parseOnnxDeqAttrsAux opset { acc with axis := a.i, hasAxis := true } rest
+    | "block_size" =>
+      if opset < 21 then
+        .error s!"DequantizeLinear: 'block_size' attribute requires opset >= 21, got {opset}"
+      else if acc.hasBlockSize then
+        .error "DequantizeLinear: duplicate 'block_size' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "DequantizeLinear: 'block_size' must have INT type"
+      else if a.i != 0 then
+        .error s!"DequantizeLinear: unsupported block_size={a.i} (only 0 supported)"
+      else
+        parseOnnxDeqAttrsAux opset { acc with blockSize := 0, hasBlockSize := true } rest
+    | other =>
+      .error s!"DequantizeLinear: unsupported attribute '{other}'"
+
+/-- Decode one quantized zero-point code byte into hardware representation:
+    - `.int4`: sign-extend 4-bit two's-complement nibble (`n ≥ 8 → n + 240`) so `z ≤ 7 ∨ z ≥ 248`
+    - `.uint4`: mask low nibble (`b &&& 0x0f`)
+    - `.int8` / `.uint8`: pass raw byte unchanged. -/
+def decodeOnnxQuantZpByte (fmt : QuantFormat) (b : UInt8) : UInt8 :=
+  match fmt with
+  | .int4 =>
+    let n := (b &&& 0x0f).toNat
+    if n >= 8 then (n + 240).toUInt8 else n.toUInt8
+  | .uint4 => b &&& 0x0f
+  | _ => b
+
+/-- Evaluate one static ONNX `DequantizeLinear` node (`opset ≥ 19` for FP16 scale/output,
+    including per-channel `axis = 0`; `opset ≥ 21` for `INT4`/`UINT4` and `block_size = 0`) into
+    the dequantized weight side-environment `OnnxDeqWeightMap`. Pure zero-`Float`. -/
+def evalOnnxDequantizeLinear (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (quantInits : OnnxQuantInitMap) (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap)
+    (nd : OnnxNode) : Except String OnnxDeqWeightMap := do
+  if opset < 19 then
+    throw s!"evalOnnxNode: DequantizeLinear (FP16) requires opset >= 19, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: DequantizeLinear expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxDeqAttrsAux opset {} nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let zpName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: DequantizeLinear output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxQuantInitLookup quantInits outName).isSome ||
+     (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some xSpec := onnxQuantInitLookup quantInits xName
+    | throw s!"evalOnnxNode: DequantizeLinear input x '{xName}' must be a static quantized initializer"
+  if (xSpec.format == .int4 || xSpec.format == .uint4) && opset < 21 then
+    throw s!"evalOnnxNode: DequantizeLinear with {xSpec.format.name} weights requires opset >= 21, got {opset}"
+  let (cout, cin, kh, kw) ←
+    match xSpec.shape with
+    | [cout, cin, kh, kw] =>
+      if (kh == 1 && kw == 1) || (kh == 3 && kw == 3) then
+        pure (cout, cin, kh, kw)
+      else
+        throw s!"evalOnnxNode: DequantizeLinear 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
+    | [cout, cin] => pure (cout, cin, 1, 1)
+    | other =>
+      throw s!"evalOnnxNode: DequantizeLinear expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] weight, got {other}"
+  let rank := xSpec.shape.length
+  let axNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if axNorm < 0 || axNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: DequantizeLinear axis={attrs.axis} out of range for rank {rank}"
+  let some scaleSpec := onnxFp16InitLookup fp16Inits scaleName
+    | throw s!"evalOnnxNode: DequantizeLinear x_scale '{scaleName}' must be a static FP16 initializer"
+  let isPerTensor ←
+    if scaleSpec.shape == [] || scaleSpec.shape == [1] then
+      pure true
+    else if scaleSpec.shape == [cout] then
+      if axNorm != 0 then
+        throw s!"evalOnnxNode: DequantizeLinear per-channel x_scale requires normalized axis=0, got {axNorm}"
+      pure false
+    else
+      throw s!"evalOnnxNode: DequantizeLinear x_scale shape {scaleSpec.shape} incompatible with weight shape {xSpec.shape}"
+  let rawScales := f16BytesToWords scaleSpec.fp16Bytes
+  let (storedScales, scalePexp) ← normalizeFp16QuantScales rawScales
+  let zpOpt : Option (Array UInt8) ←
+    match zpName? with
+    | none => pure none
+    | some zpName =>
+      let some zpSpec := onnxQuantInitLookup quantInits zpName
+        | throw s!"evalOnnxNode: DequantizeLinear x_zero_point '{zpName}' must be a static quantized initializer"
+      if zpSpec.format != xSpec.format then
+        throw s!"evalOnnxNode: DequantizeLinear x_zero_point format '{zpSpec.format.name}' != x format '{xSpec.format.name}'"
+      let zps : Array UInt8 ←
+        if isPerTensor then
+          if zpSpec.shape != [] && zpSpec.shape != [1] then
+            throw s!"evalOnnxNode: DequantizeLinear per-tensor x_zero_point shape {zpSpec.shape} must be [] or [1]"
+          let z := decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! 0)
+          pure (Array.replicate cout z)
+        else
+          if zpSpec.shape != [cout] then
+            throw s!"evalOnnxNode: DequantizeLinear per-channel x_zero_point shape {zpSpec.shape} != [{cout}]"
+          pure (Array.ofFn (n := cout) fun i =>
+            decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! i.val))
+      if zps.all (· == 0) then pure none else pure (some zps)
+  let qSpec : QuantWeightSpec := {
+    format := xSpec.format
+    codes := xSpec.codes
+    scales := #[]
+    zeroPoints := zpOpt
+    palette := #[]
+    scalePexp := scalePexp
+    storedScales := storedScales
+    forcedBiasShift? := none
+  }
+  let some qWeights := extractQuantConvWeights? qSpec cout cin (kh * kw)
+    | throw s!"evalOnnxNode: DequantizeLinear weight extraction failed for '{outName}'"
+  pure ((outName, { shape := xSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv)
+
+/-- Convert a validated `OnnxDeqWeightEntry` into the exact `CoreFp16Sem` dequantized weight
+    `TensorVal CoreQuantScalar` produced by `CoreOp.const (.quant q)` → `CoreOp.dequantize fmt`. -/
+def deqEntryToCoreTensorVal (cout cin kh kw : Nat) (entry : OnnxDeqWeightEntry) :
+    Option (TensorVal CoreQuantScalar) :=
+  let qVal := quantWeightsToTensorVal cout cin kh kw entry.qWeights
+  let outTy : TensorType := { shape := #[cout, cin, kh, kw], dtype := .fp16 }
+  match evalCoreDeqVal entry.qSpec.format qVal outTy with
+  | some [wDeq] => some wDeq
+  | _ => none
+
+/-- Evaluate one ONNX `Conv` node whose weight input `nd.inputs[1]!` is a statically dequantized
+    quantized weight in `deqEnv`, under Vane's hardware-exact quantized NE conv semantics
+    (`evalCoreConvQuantVal`). -/
+def evalOnnxConvQuant (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv)
+    (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: quantized Conv expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: quantized Conv output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown quantized Conv input tensor '{xName}'"
+  let some wEntry := onnxDeqWeightLookup deqEnv wName
+    | throw s!"evalOnnxNode: unknown quantized Conv weight tensor '{wName}'"
+  match wEntry.shape with
+  | [cout, cinW, kh, kw] =>
+    if !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) then
+      throw s!"evalOnnxNode: quantized Conv requires 1x1 or 3x3 kernel, got {kh}x{kw}"
+    let (b?, bWords?) ← match bName? with
+      | none => pure (none, none)
+      | some bn =>
+        let some bSpec := onnxFp16InitLookup fp16Inits bn
+          | throw s!"evalOnnxNode: quantized Conv bias '{bn}' must be a static FP16 initializer"
+        let some b := onnxValEnvLookup env bn
+          | throw s!"evalOnnxNode: unknown quantized Conv bias tensor '{bn}'"
+        pure (some b, some (f16BytesToWords bSpec.fp16Bytes))
+    let attrs ← parseOnnxConvAttrs nd.attributes.toList
+    let rc ← resolveOnnxConv attrs x.shape wEntry.shape (b?.map (·.shape))
+    if rc.groups != 1 then
+      throw s!"evalOnnxNode: quantized Conv requires group=1, got {rc.groups}"
+    if rc.sy != 1 || rc.sx != 1 then
+      throw s!"evalOnnxNode: quantized Conv requires strides=[1, 1], got [{rc.sy}, {rc.sx}]"
+    if !neConvQuantBiasOk wEntry.qWeights cout bWords? then
+      throw s!"evalOnnxNode: quantized Conv bias failed exact folding validation for '{outName}'"
+    let some wDeq := deqEntryToCoreTensorVal cout cinW kh kw wEntry
+      | throw s!"evalOnnxNode: quantized Conv failed to construct CoreIR dequantized weight '{wName}'"
+    let outTy : TensorType := { shape := rc.outShape.toArray, dtype := .fp16 }
+    match evalCoreConvQuantVal rc.kh rc.kw 1 1 rc.pads 1 .none x wDeq b? outTy with
+    | some [yQ] =>
+      match unliftFp16Tensor? yQ with
+      | some y => pure ((outName, y) :: env)
+      | none => throw s!"evalOnnxNode: quantized Conv output unlift failed for '{outName}'"
+    | _ =>
+      throw s!"evalOnnxNode: quantized Conv evaluation failed for geometry {x.shape} * {wEntry.shape} -> {rc.outShape}"
+  | _ =>
+    throw s!"evalOnnxNode: quantized Conv expects 4D weight [Cout, Cin, Kh, Kw], got {wEntry.shape}"
+
+/-- Evaluate one static ONNX `Gemm` node (`transA = 0`, `transB = 1`, `alpha = 1.0`, `beta = 1.0`)
+    whose weight input `nd.inputs[1]!` is a statically dequantized 2D `[Cout, Cin]` weight in
+    `deqEnv`, under Vane's hardware-exact quantized NE conv semantics (`evalCoreConvQuantVal`). -/
+def evalOnnxGemmQuant (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv)
+    (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: quantized Gemm expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxGemmAttrs nd.attributes.toList
+  let aName := nd.inputs[0]!
+  let bName := nd.inputs[1]!
+  let cName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: quantized Gemm output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some a := onnxValEnvLookup env aName
+    | throw s!"evalOnnxNode: unknown quantized Gemm input A '{aName}'"
+  let some wEntry := onnxDeqWeightLookup deqEnv bName
+    | throw s!"evalOnnxNode: unknown quantized Gemm weight B '{bName}'"
+  let (c?, cWords?) ← match cName? with
+    | none => pure (none, none)
+    | some cn =>
+      let some cSpec := onnxFp16InitLookup fp16Inits cn
+        | throw s!"evalOnnxNode: quantized Gemm bias C '{cn}' must be a static FP16 initializer"
+      let some c := onnxValEnvLookup env cn
+        | throw s!"evalOnnxNode: unknown quantized Gemm bias C '{cn}'"
+      pure (some c, some (f16BytesToWords cSpec.fp16Bytes))
+  match a.shape, wEntry.shape with
+  | [1, cin], [cout, cinB] =>
+    if cinB != cin then
+      throw s!"evalOnnxNode: quantized Gemm inner dim mismatch A=[1, {cin}] vs B=[{cout}, {cinB}]"
+    if cin == 0 || cin > 65535 || cout == 0 || cout > 65535 then
+      throw s!"evalOnnxNode: quantized Gemm dims out of range cin={cin} cout={cout}"
+    match c? with
+    | none => pure ()
+    | some c =>
+      if c.shape != [cout] then
+        throw s!"evalOnnxNode: quantized Gemm bias shape {c.shape} != [{cout}]"
+      else
+        pure ()
+    if !neConvQuantBiasOk wEntry.qWeights cout cWords? then
+      throw s!"evalOnnxNode: quantized Gemm bias failed exact folding validation for '{outName}'"
+    let some wDeq := deqEntryToCoreTensorVal cout cin 1 1 wEntry
+      | throw s!"evalOnnxNode: quantized Gemm failed to construct CoreIR dequantized weight '{bName}'"
+    let outTy : TensorType := { shape := #[1, cout], dtype := .fp16 }
+    match evalCoreConvQuantVal 1 1 1 1 #[0, 0, 0, 0] 1 .none a wDeq c? outTy with
+    | some [yQ] =>
+      match unliftFp16Tensor? yQ with
+      | some y => pure ((outName, y) :: env)
+      | none => throw s!"evalOnnxNode: quantized Gemm output unlift failed for '{outName}'"
+    | _ =>
+      throw s!"evalOnnxNode: quantized Gemm evaluation failed for A=[1, {cin}] B=[{cout}, {cin}]"
+  | _, _ =>
+    throw s!"evalOnnxNode: quantized Gemm expects A=[1, Cin] and B=[Cout, Cin], got A={a.shape} B={wEntry.shape}"
+
+/-- Check that none of `outs` collides with a quantized initializer name. -/
+def checkOutputsDisjointFromQuant (quantInits : OnnxQuantInitMap) :
+    List String → Except String Unit
+  | [] => .ok ()
+  | name :: rest =>
+    if !name.isEmpty && (onnxQuantInitLookup quantInits name).isSome then
+      .error s!"evalOnnxNode: duplicate SSA tensor name '{name}'"
+    else
+      checkOutputsDisjointFromQuant quantInits rest
+
+/-- Check that none of `outs` collides with a dequantized weight side-environment name. -/
+def checkOutputsDisjointFromDeq (deqEnv : OnnxDeqWeightMap) :
+    List String → Except String Unit
+  | [] => .ok ()
+  | name :: rest =>
+    if !name.isEmpty && (onnxDeqWeightLookup deqEnv name).isSome then
+      .error s!"evalOnnxNode: duplicate SSA tensor name '{name}'"
+    else
+      checkOutputsDisjointFromDeq deqEnv rest
+
+/-- Evaluate a single ONNX graph node with model default-domain `opset` version, static FP16 /
+    `INT64` / quantized initializer tables, and the dequantized weight side-environment `deqEnv`
+    (supporting `DequantizeLinear`, quantized `Conv` / `Gemm`, and all operators in
+    `evalOnnxNodeExtended`). -/
+def evalOnnxNodeQuant (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) :
+    Except String (OnnxValEnv × OnnxDeqWeightMap) := do
+  if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+    throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+  checkOutputsDisjointFromQuant quantInits nd.outputs.toList
+  checkOutputsDisjointFromDeq deqEnv nd.outputs.toList
+  match nd.opType with
+  | "DequantizeLinear" =>
+    let deqEnv' ← evalOnnxDequantizeLinear opset fp16Inits quantInits env deqEnv nd
+    pure (env, deqEnv')
+  | "Conv" =>
+    if nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome then
+      let env' ← evalOnnxConvQuant fp16Inits env deqEnv nd
+      pure (env', deqEnv)
+    else
+      let env' ← evalOnnxNodeExtended opset int64Inits env nd
+      pure (env', deqEnv)
+  | "Gemm" =>
+    if nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome then
+      let env' ← evalOnnxGemmQuant fp16Inits env deqEnv nd
+      pure (env', deqEnv)
+    else
+      let env' ← evalOnnxNodeExtended opset int64Inits env nd
+      pure (env', deqEnv)
+  | _ =>
+    let env' ← evalOnnxNodeExtended opset int64Inits env nd
+    pure (env', deqEnv)
+
+/-- Evaluate a topological list of ONNX nodes sequentially under `evalOnnxNodeQuant`. -/
+def evalOnnxNodesQuant (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) :
+    List OnnxNode → Except String (OnnxValEnv × OnnxDeqWeightMap)
+  | [] => .ok (env, deqEnv)
+  | nd :: rest => do
+    let (env', deqEnv') ← evalOnnxNodeQuant opset fp16Inits int64Inits quantInits env deqEnv nd
+    evalOnnxNodesQuant opset fp16Inits int64Inits quantInits env' deqEnv' rest
+
+/-- Whole-graph FP16 + quantized-weight ONNX semantics on a decoded `OnnxGraph` across all
+    supported operators (including `DequantizeLinear` and quantized `Conv` / `Gemm`). -/
+def evalOnnxGraphQuant (opset : Int) (g : OnnxGraph)
+    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
+  let (fp16Inits, int64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
+  let inSpecs ← extractOnnxInputSpecs g
+  if g.outputs.isEmpty then
+    throw "evalOnnxGraph: graph has 0 outputs"
+  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
+  let env0 := buildOnnxInitEnv fp16Inits.toList envIn
+  let (envFinal, _) ←
+    evalOnnxNodesQuant opset fp16Inits.toList int64Inits quantInits env0 [] g.nodes.toList
+  let outs ← collectOnnxOutputs envFinal g.outputs.toList
+  pure outs.toArray
+
 /-- Helper validating `ModelProto.opset_import` entries structurally and returning the single
     validated default-domain (`""` / `"ai.onnx"`) opset version (`>= 7`). -/
 def extractDefaultOnnxOpsetGo (found? : Option Int) : List OnnxOpsetImport → Except String Int
@@ -2732,6 +3345,9 @@ def evalOnnxBytes (rawOnnx : ByteArray) (_opts : CompileOnnxOpts)
     let opset ← extractDefaultOnnxOpset model.opsetImports.toList
     match evalOnnxGraphWithOpset opset model.graph inputs with
     | .ok outs => .ok outs
-    | .error _ => evalOnnxGraphExtended opset model.graph inputs
+    | .error _ =>
+      match evalOnnxGraphExtended opset model.graph inputs with
+      | .ok outs => .ok outs
+      | .error _ => evalOnnxGraphQuant opset model.graph inputs
 
 end Vane.Spec
