@@ -328,6 +328,78 @@ def fuseMatmulTransposeLoop (fuel : Nat) (g : SSAGraph CoreOp) (acc : Nat) :
     | some g' => fuseMatmulTransposeLoop fuel' g' (acc + 1)
     | none => pure (g, acc)
 
+/-- Check whether a single-consumer 4D `[0, 1, 3, 2]` `Transpose` feeding one side of a
+    4D `MatMul` satisfies the exact proven bit-exact bounds of `GraphBitExactMatmul4D`
+    (`m > 1 ∧ k ≤ 128` for LHS; `k > 1 ∧ n ≤ 128` for RHS; matching `[1, h, _, _]` shapes). -/
+def matmulCheckTransposeBitExactSide (g : SSAGraph CoreOp) (idx : Nat)
+    (trA trB : Bool) (aTy bTy outTy : TensorType)
+    (isLHS : Bool) (inpId : ValueId) : Option ValueId :=
+  let alreadyTr := if isLHS then trA else trB
+  if alreadyTr || g.consumerCount inpId != 1 then
+    none
+  else
+    match findSoleProducerBefore g.nodes.toList idx inpId with
+    | some trNd =>
+      match trNd.op, trNd.inputs.toList, trNd.outputs.toList with
+      | .transpose perm, [origInId], [(_, _)] =>
+        if perm == #[0, 1, 3, 2] then
+          match g.valueType? origInId with
+          | some origTy =>
+            if isLHS then
+              match origTy.shape.toList, aTy.shape.toList, bTy.shape.toList, outTy.shape.toList with
+              | [1, hO, kO, mO], [1, hA, mA, kA], [1, hB, b2, b3], [1, hY, mY, nY] =>
+                let bMatch := if trB then b2 == nY && b3 == kA else b2 == kA && b3 == nY
+                if hO == hA && hB == hA && hY == hA &&
+                   mO == mA && kO == kA && mY == mA &&
+                   bMatch && mA > 1 && kA ≤ 128 then
+                  some origInId
+                else none
+              | _, _, _, _ => none
+            else
+              match aTy.shape.toList, origTy.shape.toList, bTy.shape.toList, outTy.shape.toList with
+              | [1, hA, a2, a3], [1, hO, nO, kO], [1, hB, kB, nB], [1, hY, mY, nY] =>
+                let aMatch := if trA then a2 == kB && a3 == mY else a2 == mY && a3 == kB
+                if hA == hB && hO == hB && hY == hB &&
+                   nO == nB && kO == kB && nY == nB &&
+                   aMatch && kB > 1 && nB ≤ 128 then
+                  some origInId
+                else none
+              | _, _, _, _ => none
+          | none => none
+        else none
+      | _, _, _ => none
+    | none => none
+
+/-- Single unconditionally bit-exact 4D `MatMul + Transpose` fusion step, guarded per node by the
+    exact `GraphBitExactMatmul4D` shape and tile bounds (`m > 1 ∧ k ≤ 128` for LHS;
+    `k > 1 ∧ n ≤ 128` for RHS; `perm = #[0, 1, 3, 2]`), followed by `dce`. -/
+def fuseMatmulTransposeBitExactStep (g : SSAGraph CoreOp) : Option (SSAGraph CoreOp) :=
+  findFirstNodeMatch (fun idx nd =>
+    match nd.op, nd.inputs.toList, nd.outputs.toList with
+    | .matmul trA trB scaleBits, [aId, bId], [(_, outTy)] =>
+      match g.valueType? aId, g.valueType? bId with
+      | some aTy, some bTy =>
+        match matmulCheckTransposeBitExactSide g idx trA trB aTy bTy outTy true aId with
+        | some newA =>
+          some (dce (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]))
+        | none =>
+          match matmulCheckTransposeBitExactSide g idx trA trB aTy bTy outTy false bId with
+          | some newB =>
+            some (dce (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]))
+          | none => none
+      | _, _ => none
+    | _, _, _ => none) 0 g.nodes.toList
+
+/-- Fuel-bounded fixed-point loop for unconditionally bit-exact 4D `MatMul + Transpose` fusion. -/
+def fuseMatmulTransposeBitExactLoop (fuel : Nat) (g : SSAGraph CoreOp) (acc : Nat) :
+    SSAGraph CoreOp × Nat :=
+  match fuel with
+  | 0 => (g, acc)
+  | fuel' + 1 =>
+    match fuseMatmulTransposeBitExactStep g with
+    | some g' => fuseMatmulTransposeBitExactLoop fuel' g' (acc + 1)
+    | none => (g, acc)
+
 /-- Compute folded fp16 `MatMul` scale bits from `oldScaleBits` and a scalar `Mul`/`Div` operand.
     Throws on scalar division by zero; returns `none` if the product/quotient underflows or overflows fp16. -/
 def computeFoldedScale (scName : String) (oldScaleBits : UInt16) (scVal : Float) (isDiv : Bool) :

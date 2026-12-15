@@ -814,4 +814,16 @@ theorem fuseConvActBitExactCore_bitExact_coreFp16QuantSem
     (g.nodes.size + 1) g hwf
   exact fun env outs hout => evalGraph_dce coreFp16QuantSem _ hwf1 (liftFp16Env env) outs (hSem1 env outs hout)
 
+theorem fuseMatmulTransposeBitExactLoop_bitExact_onnxCoreQuantSem
+    (fuel : Nat) (g : SSAGraph CoreOp) (acc : Nat) (hwf : WellFormed g) :
+    SemRefines onnxCoreQuantSem g (fuseMatmulTransposeBitExactLoop fuel g acc).1 :=
+  Vane.Proofs.fuseMatmulTransposeBitExactLoop_bitExact_of_quant onnxCoreQuantSem
+    (fun hOp => by
+      unfold onnxCoreQuantSem mkCoreSemantics at hOp; dsimp only at hOp
+      obtain ⟨t1, h1, hEq⟩ := Option.map_eq_some_iff.mp hOp
+      cases (List.cons.inj hEq).1; exact h1)
+    (fun trA trB scaleBits a b outTy =>
+      onnxCoreQuantSem_evalOp_ne_lut (.matmul trA trB scaleBits) [a, b] [outTy] (fun _ h => by cases h))
+    fuel g acc hwf
+
 end Vane.Proofs.E2E

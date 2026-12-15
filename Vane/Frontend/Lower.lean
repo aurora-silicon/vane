@@ -3,6 +3,7 @@ module
 public import Vane.Spec.OnnxGraphSem
 public import Vane.UnifiedChain
 public import Vane.IR.Rewrite
+public import Vane.IR.Passes.CoreFuse
 import Vane.Spec.FrozenFusion
 
 public section
@@ -10,19 +11,20 @@ public section
 /-!
 # Verified ONNX Frontend Lowering (`Vane.Frontend.Lower`)
 
-Minimal, clean verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
-`lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline (`compileOnnxBytes`), supporting
-static FP16 initializers and 15 ONNX operators:
-`Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Sub`, `Add`, `Mul`, `Conv`,
-`GlobalAveragePool`, `MaxPool`, `AveragePool` (`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, and
-`Concat` (`axis ∈ {1, -3}`).
+Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
+`fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
+(`compileOnnxBytes`), supporting static FP16 & `INT64` initializers and 20 ONNX operators:
+`Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Sub`, `Add`, `Mul`, `Div`, `Conv`,
+`GlobalAveragePool`, `MaxPool`, `AveragePool` (`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`,
+`Concat` (4D channel-axis and general normalized `axis` with activation and/or FP16 initializer
+operands), `Reshape` (opset ≥ 5), `Transpose`, `Slice` (opset ≥ 10), and dynamic batched `MatMul`
+(2D/3D/4D with activation and/or FP16 initializer operands).
 
 No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActBitExactCore` gates `Conv + Act`
-fusion on `isBitExactConvAct` (so `Conv + Relu`/`Clip`/`Sigmoid`/`HardSigmoid(alpha ≥ 0.2, 0.5)`
-fuse bit-exactly at `0 ULP` while `Conv + HardSigmoid(1/6, 0.5)` stays unfused and `0 ULP`,
-proved in `Vane/Proofs/Fusion.lean` and `Vane/Proofs/E2E.lean`), and `dce`/`viewSimplify` are
-composed into `e2e_core_to_chain_concurrent_sound` and
-`e2e_core_to_tiledWithViews_concurrent_sound`.
+fusion on `isBitExactConvAct`, `fuseMatmulTransposeBitExactLoop` gates 4D `MatMul + Transpose`
+fusion per-node on exact `GraphBitExactMatmul4D` tile bounds (`m > 1 ∧ k ≤ 128` for LHS,
+`k > 1 ∧ n ≤ 128` for RHS, `perm = #[0, 1, 3, 2]`), and `dce`/`viewSimplify` are composed into
+`e2e_core_to_chain_concurrent_sound` and `e2e_core_to_tiledWithViews_concurrent_sound`.
 Soundness of `compileOnnxBytes` against `Vane.Spec.evalOnnxBytes` is proved end-to-end in
 `Vane/Proofs/E2E.lean`.
 -/
@@ -93,13 +95,20 @@ def lookupActivation (opName : String) (mp : OnnxLowerMap) (name : String) :
     throw s!"lowerOnnxToCore: {opName} on constant initializer '{name}' is unsupported"
   pure (vid, shape)
 
-/-- Look up a list of non-constant activation tensors in `mp`. -/
-def lookupActivations (opName : String) (mp : OnnxLowerMap) :
-    List String → Except String (List (ValueId × List Nat))
+/-- Look up any FP16 tensor (activation or static FP16 initializer) in `mp`. -/
+def lookupAnyTensor (opName : String) (mp : OnnxLowerMap) (name : String) :
+    Except String (ValueId × List Nat × Bool) := do
+  let some info := lookupLowerMap mp name
+    | throw s!"lowerOnnxToCore: unknown {opName} input tensor '{name}'"
+  pure info
+
+/-- Look up a list of FP16 tensors (activations and/or static FP16 initializers) in `mp`. -/
+def lookupAnyTensors (opName : String) (mp : OnnxLowerMap) :
+    List String → Except String (List (ValueId × List Nat × Bool))
   | [] => .ok []
   | name :: rest => do
-    let info ← lookupActivation opName mp name
-    let tail ← lookupActivations opName mp rest
+    let info ← lookupAnyTensor opName mp name
+    let tail ← lookupAnyTensors opName mp rest
     pure (info :: tail)
 
 /-- Look up a static FP16 constant initializer tensor in `mp`. -/
@@ -197,73 +206,653 @@ decreasing_by
   simp only [maxMultiPassPeReduceChannels]
   omega
 
-/-- Lower a single binary PE FP16 ONNX node (`Add`, `Sub`, or `Mul`) into a CoreIR `.elemBinary` node. -/
-def lowerOnnxPeBinary (opName : String) (bop : ElemBinaryOp)
+/-- Build chunked `.slice` (axis 2) + `.transpose #[0, 1, 3, 2]` nodes covering `[off, h)` in
+    chunks of size `≤ 128` (every non-final chunk has size `128`, a multiple of 32), returning
+    `(nextVid', chunkVids, chunkNodes)`. -/
+def emitChunkedTransposeHWChunks (baseName : String) (inVid : ValueId) (c h w : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, off, nextVid =>
+    if off >= h then (nextVid, [], [])
+    else
+      let chunk := min 128 (h - off)
+      let slVid := nextVid
+      let trVid := nextVid + 1
+      let slNode : IRNode CoreOp := {
+        name := s!"{baseName}_sl_{off}"
+        op := .slice #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, c, chunk, w], dtype := .fp16 })]
+      }
+      let trNode : IRNode CoreOp := {
+        name := s!"{baseName}_tr_{off}"
+        op := .transpose #[0, 1, 3, 2]
+        inputs := #[slVid]
+        outputs := #[(trVid, { shape := #[1, c, w, chunk], dtype := .fp16 })]
+      }
+      let (nv', vidsRest, ndsRest) :=
+        emitChunkedTransposeHWChunks baseName inVid c h w fuel (off + chunk) (nextVid + 2)
+      (nv', trVid :: vidsRest, slNode :: trNode :: ndsRest)
+
+/-- Emit a 4D `[1, c, h, w] → [1, c, w, h]` transpose (`perm = #[0, 1, 3, 2]`).
+    - When `h ≤ 128`: emits a single `.transpose #[0, 1, 3, 2]` (fast path preserving
+      `fuseMatmulTransposeBitExactLoop`).
+    - When `h > 128`: slices axis 2 into chunks of size `≤ 128` (non-final chunks have size
+      `128`, keeping W-concat prefix offsets 32-element / 64-byte aligned), transposes each
+      chunk (`tc ≤ 128`), and joins along axis 3 via `.concat 3`. -/
+def emitChunkedTransposeHW (baseName : String) (inVid : ValueId) (c h w nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if h <= 128 then
+    let outVid := nextVid
+    let trNode : IRNode CoreOp := {
+      name := baseName
+      op := .transpose #[0, 1, 3, 2]
+      inputs := #[inVid]
+      outputs := #[(outVid, { shape := #[1, c, w, h], dtype := .fp16 })]
+    }
+    (nextVid + 1, outVid, [trNode])
+  else
+    let (nv1, chunkVids, chunkNds) :=
+      emitChunkedTransposeHWChunks baseName inVid c h w h 0 nextVid
+    let outVid := nv1
+    let catNode : IRNode CoreOp := {
+      name := baseName
+      op := .concat 3
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, c, w, h], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNode])
+
+/-- Bridge a row-contiguous tensor of shape `[1, 1, n]` or `[1, 1, 1, n]` (physical `[1, 1, 1, n]`)
+    into channel-contiguous shape `outSh` (`[1, n]` or `[1, n, 1, 1]`, physical `[1, n, 1, 1]`)
+    via `.reshape #[1, 1, 1, n]` → `.transpose #[0, 3, 2, 1]` (`tc = 1 ≤ 128`) → `.reshape outSh`. -/
+def emitRowToChannel (baseName : String) (inVid : ValueId) (n : Nat) (outSh : List Nat)
+    (nextVid : Nat) : Nat × ValueId × List (IRNode CoreOp) :=
+  let v4d := nextVid
+  let vTr := nextVid + 1
+  let outVid := nextVid + 2
+  let r1 : IRNode CoreOp := {
+    name := s!"{baseName}_r4d"
+    op := .reshape #[1, 1, 1, n]
+    inputs := #[inVid]
+    outputs := #[(v4d, { shape := #[1, 1, 1, n], dtype := .fp16 })]
+  }
+  let tr : IRNode CoreOp := {
+    name := s!"{baseName}_w2c"
+    op := .transpose #[0, 3, 2, 1]
+    inputs := #[v4d]
+    outputs := #[(vTr, { shape := #[1, n, 1, 1], dtype := .fp16 })]
+  }
+  let r2 : IRNode CoreOp := {
+    name := baseName
+    op := .reshape outSh.toArray
+    inputs := #[vTr]
+    outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+  }
+  (nextVid + 3, outVid, [r1, tr, r2])
+
+/-- Build chunked `.slice` (axis 1) + `.transpose #[0, 3, 2, 1]` nodes covering `[off, n)` in
+    chunks of size `≤ 128` for `[1, n, 1, 1] → [1, 1, 1, n]`. -/
+def emitChannelToRowChunks (baseName : String) (v4d : ValueId) (n : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, off, nextVid =>
+    if off >= n then (nextVid, [], [])
+    else
+      let chunk := min 128 (n - off)
+      let slVid := nextVid
+      let trVid := nextVid + 1
+      let slNode : IRNode CoreOp := {
+        name := s!"{baseName}_sl_{off}"
+        op := .slice #[0, off, 0, 0] #[1, off + chunk, 1, 1] #[1, 1, 1, 1]
+        inputs := #[v4d]
+        outputs := #[(slVid, { shape := #[1, chunk, 1, 1], dtype := .fp16 })]
+      }
+      let trNode : IRNode CoreOp := {
+        name := s!"{baseName}_tr_{off}"
+        op := .transpose #[0, 3, 2, 1]
+        inputs := #[slVid]
+        outputs := #[(trVid, { shape := #[1, 1, 1, chunk], dtype := .fp16 })]
+      }
+      let (nv', vidsRest, ndsRest) :=
+        emitChannelToRowChunks baseName v4d n fuel (off + chunk) (nextVid + 2)
+      (nv', trVid :: vidsRest, slNode :: trNode :: ndsRest)
+
+/-- Bridge a channel-contiguous tensor of shape `[1, n]` or `[1, n, 1, 1]` (physical `[1, n, 1, 1]`)
+    into row-contiguous shape `outSh` (`[1, 1, n]` or `[1, 1, 1, n]`, physical `[1, 1, 1, n]`)
+    via `.reshape #[1, n, 1, 1]` → (chunked when `n > 128`) `.transpose #[0, 3, 2, 1]` →
+    `.reshape outSh`. -/
+def emitChannelToRow (baseName : String) (inVid : ValueId) (n : Nat) (outSh : List Nat)
+    (nextVid : Nat) : Nat × ValueId × List (IRNode CoreOp) :=
+  let v4d := nextVid
+  let r1 : IRNode CoreOp := {
+    name := s!"{baseName}_r4d"
+    op := .reshape #[1, n, 1, 1]
+    inputs := #[inVid]
+    outputs := #[(v4d, { shape := #[1, n, 1, 1], dtype := .fp16 })]
+  }
+  if n <= 128 then
+    let vTr := nextVid + 1
+    let outVid := nextVid + 2
+    let tr : IRNode CoreOp := {
+      name := s!"{baseName}_c2w"
+      op := .transpose #[0, 3, 2, 1]
+      inputs := #[v4d]
+      outputs := #[(vTr, { shape := #[1, 1, 1, n], dtype := .fp16 })]
+    }
+    let r2 : IRNode CoreOp := {
+      name := baseName
+      op := .reshape outSh.toArray
+      inputs := #[vTr]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    (nextVid + 3, outVid, [r1, tr, r2])
+  else
+    let (nv1, chunkVids, chunkNds) :=
+      emitChannelToRowChunks baseName v4d n n 0 (nextVid + 1)
+    let vCat := nv1
+    let outVid := nv1 + 1
+    let catNode : IRNode CoreOp := {
+      name := s!"{baseName}_cat"
+      op := .concat 3
+      inputs := chunkVids.toArray
+      outputs := #[(vCat, { shape := #[1, 1, 1, n], dtype := .fp16 })]
+    }
+    let r2 : IRNode CoreOp := {
+      name := baseName
+      op := .reshape outSh.toArray
+      inputs := #[vCat]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    (nv1 + 2, outVid, [r1] ++ chunkNds ++ [catNode, r2])
+
+/-- Emit a CoreIR reshape from `inCoreSh` to `outCoreSh`, inserting a transpose bridge when
+    crossing between row-contiguous `[1, 1, n]`/`[1, 1, 1, n]` and channel-contiguous
+    `[1, n]`/`[1, n, 1, 1]` (`n > 1`) where direct `planReshape` fails 64-byte row alignment. -/
+def emitReshapeBridged (baseName : String) (inVid : ValueId) (inCoreSh outCoreSh : List Nat)
+    (nextVid : Nat) : Nat × ValueId × List (IRNode CoreOp) :=
+  match inCoreSh, outCoreSh with
+  | [1, 1, n], [1, n'] | [1, 1, 1, n], [1, n']
+  | [1, 1, n], [1, n', 1, 1] | [1, 1, 1, n], [1, n', 1, 1] =>
+    if n == n' && n > 1 then
+      emitRowToChannel baseName inVid n outCoreSh nextVid
+    else
+      let rNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape outCoreSh.toArray
+        inputs := #[inVid]
+        outputs := #[(nextVid, { shape := outCoreSh.toArray, dtype := .fp16 })]
+      }
+      (nextVid + 1, nextVid, [rNode])
+  | [1, n], [1, 1, n'] | [1, n], [1, 1, 1, n']
+  | [1, n, 1, 1], [1, 1, n'] | [1, n, 1, 1], [1, 1, 1, n'] =>
+    if n == n' && n > 1 then
+      emitChannelToRow baseName inVid n outCoreSh nextVid
+    else
+      let rNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape outCoreSh.toArray
+        inputs := #[inVid]
+        outputs := #[(nextVid, { shape := outCoreSh.toArray, dtype := .fp16 })]
+      }
+      (nextVid + 1, nextVid, [rNode])
+  | _, _ =>
+    let rNode : IRNode CoreOp := {
+      name := baseName
+      op := .reshape outCoreSh.toArray
+      inputs := #[inVid]
+      outputs := #[(nextVid, { shape := outCoreSh.toArray, dtype := .fp16 })]
+    }
+    (nextVid + 1, nextVid, [rNode])
+
+/-- Prepare one operand of a 2D `[M, K]` (`M ≥ 2`) PE binary fallback node by lifting any 2D
+    `[r, c]` operand to CoreIR `[1, r, c]` (matching `liftOnnxTensorVal2DTo3D`) while leaving
+    rank-0/rank-1 operands unchanged. -/
+def liftBinaryOperand2D (opName baseName : String) (inits : List OnnxInitSpec) (nextVid : Nat)
+    (inName : String) (vid : ValueId) (sh : List Nat) (isConst : Bool) :
+    Except String (Nat × ValueId × List Nat × List (IRNode CoreOp)) :=
+  match sh with
+  | [r, c] =>
+    if isConst then
+      match lookupOnnxInitSpec inits inName with
+      | some spec =>
+        let cNode : IRNode CoreOp := {
+          name := s!"{baseName}_c3d"
+          op := .const (.fp16 spec.fp16Bytes)
+          inputs := #[]
+          outputs := #[(nextVid, { shape := #[1, r, c], dtype := .fp16 })]
+        }
+        pure (nextVid + 1, nextVid, [1, r, c], [cNode])
+      | none => throw s!"lowerOnnxToCore: {opName} missing initializer spec '{inName}'"
+    else if r >= 2 && c >= 1 then
+      pure (nextVid, vid, [1, r, c], [])
+    else
+      let (nv1, outVid, nds) :=
+        emitReshapeBridged s!"{baseName}_r3d" vid (onnxShapeToCoreShape [r, c]) [1, r, c] nextVid
+      pure (nv1, outVid, [1, r, c], nds)
+  | _ => pure (nextVid, vid, sh, [])
+
+/-- Lower a single binary PE FP16 ONNX node (`Add`, `Sub`, `Mul`, or `Div`) into CoreIR
+    `.elemBinary`, supporting activation × activation, activation × FP16 initializer,
+    FP16 initializer × activation, and 2D `[M, K]` (`M ≥ 2`) lifting. -/
+def lowerOnnxPeBinary (opName : String) (bop : ElemBinaryOp) (inits : List OnnxInitSpec)
     (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
   if nd.inputs.size != 2 || nd.outputs.size != 1 then
     throw s!"lowerOnnxToCore: {opName} expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
   if !nd.attributes.isEmpty then
     throw s!"lowerOnnxToCore: {opName} expects 0 attributes, got {nd.attributes.size}"
+  if bop == .div && (extractNeActOp? (.lut .inverse)).isNone then
+    throw s!"lowerOnnxToCore: {opName} failed to build inverse LUT descriptor"
   let outName := nd.outputs[0]!
   checkOutFresh opName mp outName
-  let (lhsVid, lhsShape) ← lookupActivation opName mp nd.inputs[0]!
-  let (rhsVid, rhsShape) ← lookupActivation opName mp nd.inputs[1]!
+  let (lhsVid, lhsShape, lhsIsConst) ← lookupAnyTensor opName mp nd.inputs[0]!
+  let (rhsVid, rhsShape, rhsIsConst) ← lookupAnyTensor opName mp nd.inputs[1]!
+  if lhsIsConst && rhsIsConst then
+    throw s!"lowerOnnxToCore: {opName} on two constant initializers is unsupported"
   let some outShape := onnxBroadcastShape? lhsShape rhsShape
     | throw s!"lowerOnnxToCore: {opName} incompatible broadcast shapes {lhsShape} and {rhsShape}"
-  let some outD := logicalToDims? outShape
-    | throw s!"lowerOnnxToCore: {opName} unsupported output shape {outShape}"
-  let some lhsD := alignToLogical? lhsShape outShape
-    | throw s!"lowerOnnxToCore: {opName} unsupported lhs broadcast shape {lhsShape} -> {outShape}"
-  let some rhsD := alignToLogical? rhsShape outShape
-    | throw s!"lowerOnnxToCore: {opName} unsupported rhs broadcast shape {rhsShape} -> {outShape}"
-  if max lhsShape.length rhsShape.length != outShape.length || !bcastCompatible lhsD rhsD outD then
-    throw s!"lowerOnnxToCore: {opName} unsupported broadcast geometry {lhsShape} and {rhsShape} -> {outShape}"
-  let outVid := nextVid
-  let outTy : TensorType := { shape := outShape.toArray, dtype := .fp16 }
-  let coreNode : IRNode CoreOp := {
-    name := if nd.name.isEmpty then outName else nd.name
-    op := .elemBinary bop
-    inputs := #[lhsVid, rhsVid]
-    outputs := #[(outVid, outTy)]
-  }
-  pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  match logicalToDims? outShape with
+  | some outD =>
+    let some lhsD := alignToLogical? lhsShape outShape
+      | throw s!"lowerOnnxToCore: {opName} unsupported lhs broadcast shape {lhsShape} -> {outShape}"
+    let some rhsD := alignToLogical? rhsShape outShape
+      | throw s!"lowerOnnxToCore: {opName} unsupported rhs broadcast shape {rhsShape} -> {outShape}"
+    if max lhsShape.length rhsShape.length != outShape.length || !bcastCompatible lhsD rhsD outD then
+      throw s!"lowerOnnxToCore: {opName} unsupported broadcast geometry {lhsShape} and {rhsShape} -> {outShape}"
+    let outVid := nextVid
+    let outTy : TensorType := { shape := outShape.toArray, dtype := .fp16 }
+    let coreNode : IRNode CoreOp := {
+      name := baseName
+      op := .elemBinary bop
+      inputs := #[lhsVid, rhsVid]
+      outputs := #[(outVid, outTy)]
+    }
+    pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+  | none =>
+    match outShape with
+    | [m, k] =>
+      if !(m >= 2 && k >= 1) then
+        throw s!"lowerOnnxToCore: {opName} unsupported output shape {outShape}"
+      let coreOutSh := [1, m, k]
+      let some outD := logicalToDims? coreOutSh
+        | throw s!"lowerOnnxToCore: {opName} unsupported 2D lifted shape {coreOutSh}"
+      let (nv1, lhs3Vid, lhs3Sh, lhsNds) ←
+        liftBinaryOperand2D opName s!"{baseName}_l" inits nextVid nd.inputs[0]! lhsVid lhsShape lhsIsConst
+      let (nv2, rhs3Vid, rhs3Sh, rhsNds) ←
+        liftBinaryOperand2D opName s!"{baseName}_r" inits nv1 nd.inputs[1]! rhsVid rhsShape rhsIsConst
+      let some lhsD := alignToLogical? lhs3Sh coreOutSh
+        | throw s!"lowerOnnxToCore: {opName} unsupported 2D lhs broadcast {lhs3Sh} -> {coreOutSh}"
+      let some rhsD := alignToLogical? rhs3Sh coreOutSh
+        | throw s!"lowerOnnxToCore: {opName} unsupported 2D rhs broadcast {rhs3Sh} -> {coreOutSh}"
+      if max lhs3Sh.length rhs3Sh.length != coreOutSh.length || !bcastCompatible lhsD rhsD outD then
+        throw s!"lowerOnnxToCore: {opName} unsupported 2D broadcast geometry {lhs3Sh} and {rhs3Sh} -> {coreOutSh}"
+      let outVid := nv2
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .elemBinary bop
+        inputs := #[lhs3Vid, rhs3Vid]
+        outputs := #[(outVid, { shape := coreOutSh.toArray, dtype := .fp16 })]
+      }
+      pure (nv2 + 1, (outName, outVid, outShape, false) :: mp, lhsNds ++ rhsNds ++ [coreNode])
+    | _ =>
+      throw s!"lowerOnnxToCore: {opName} unsupported output shape {outShape}"
 
 /-- Lower an ONNX `Sub` node into a CoreIR `.elemBinary .sub` node. -/
-def lowerSub (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+def lowerSub (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
-  lowerOnnxPeBinary "Sub" .sub nextVid mp nd
+  lowerOnnxPeBinary "Sub" .sub inits nextVid mp nd
 
 /-- Lower an ONNX `Add` node into a CoreIR `.elemBinary .add` node. -/
-def lowerAdd (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+def lowerAdd (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
-  lowerOnnxPeBinary "Add" .add nextVid mp nd
+  lowerOnnxPeBinary "Add" .add inits nextVid mp nd
 
 /-- Lower an ONNX `Mul` node into a CoreIR `.elemBinary .mul` node. -/
-def lowerMul (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+def lowerMul (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
-  lowerOnnxPeBinary "Mul" .mul nextVid mp nd
+  lowerOnnxPeBinary "Mul" .mul inits nextVid mp nd
 
-/-- Lower a 4D channel-axis ONNX `Concat` node (`axis ∈ {1, -3}`, `≥ 2` inputs) into a single
-    CoreIR `.concat 1` node. -/
-def lowerConcat (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+/-- Lower an ONNX `Div` node into a CoreIR `.elemBinary .div` node. -/
+def lowerDiv (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
+  lowerOnnxPeBinary "Div" .div inits nextVid mp nd
+
+/-- Materialize a static FP16 initializer byte payload into a runtime CoreIR activation SSA value
+    with logical shape `targetSh` (via `CoreOp.const` + `CoreOp.concat`, plus `.slice`/`.reshape`
+    when needed so the payload is bundled into `constants.bin` with 0 `const_gen` tasks). -/
+def materializeConstAsActivation (baseName : String) (bytes : ByteArray)
+    (targetSh : List Nat) (nextVid : Nat) :
+    Except String (Nat × ValueId × List (IRNode CoreOp)) :=
+  match targetSh with
+  | [1, r, c] =>
+    if r == 0 || c == 0 || bytes.size != 2 * (r * c) then
+      throw s!"lowerOnnxToCore: invalid constant materialization shape {targetSh}"
+    else if r >= 2 then
+      let mid := 2 * c
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_c0"
+        op := .const (.fp16 (bytes.extract 0 mid))
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, c], dtype := .fp16 })]
+      }
+      let c1 : IRNode CoreOp := {
+        name := s!"{baseName}_c1"
+        op := .const (.fp16 (bytes.extract mid bytes.size))
+        inputs := #[]
+        outputs := #[(nextVid + 1, { shape := #[1, r - 1, c], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_mat"
+        op := .concat 1
+        inputs := #[nextVid, nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[1, r, c], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, nextVid + 2, [c0, c1, cat])
+    else
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_c0"
+        op := .const (.fp16 bytes)
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, c], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_dup"
+        op := .concat 1
+        inputs := #[nextVid, nextVid]
+        outputs := #[(nextVid + 1, { shape := #[1, 2, c], dtype := .fp16 })]
+      }
+      let sl : IRNode CoreOp := {
+        name := s!"{baseName}_mat"
+        op := .slice #[0, 0, 0] #[1, 1, c] #[1, 1, 1]
+        inputs := #[nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[1, 1, c], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, nextVid + 2, [c0, cat, sl])
+  | [h, r, c] =>
+    if h < 2 || r == 0 || c == 0 || bytes.size != 2 * (h * (r * c)) then
+      throw s!"lowerOnnxToCore: invalid 3D constant materialization shape {targetSh}"
+    else
+      let mid := 2 * (r * c)
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_c0"
+        op := .const (.fp16 (bytes.extract 0 mid))
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, r, c], dtype := .fp16 })]
+      }
+      let c1 : IRNode CoreOp := {
+        name := s!"{baseName}_c1"
+        op := .const (.fp16 (bytes.extract mid bytes.size))
+        inputs := #[]
+        outputs := #[(nextVid + 1, { shape := #[1, h - 1, r, c], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_cat4"
+        op := .concat 1
+        inputs := #[nextVid, nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[1, h, r, c], dtype := .fp16 })]
+      }
+      let rsh : IRNode CoreOp := {
+        name := s!"{baseName}_mat"
+        op := .reshape #[h, r, c]
+        inputs := #[nextVid + 2]
+        outputs := #[(nextVid + 3, { shape := #[h, r, c], dtype := .fp16 })]
+      }
+      pure (nextVid + 4, nextVid + 3, [c0, c1, cat, rsh])
+  | [1, h, r, c] =>
+    if h == 0 || r == 0 || c == 0 || bytes.size != 2 * (h * (r * c)) then
+      throw s!"lowerOnnxToCore: invalid 4D constant materialization shape {targetSh}"
+    else if h >= 2 then
+      let mid := 2 * (r * c)
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_c0"
+        op := .const (.fp16 (bytes.extract 0 mid))
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, r, c], dtype := .fp16 })]
+      }
+      let c1 : IRNode CoreOp := {
+        name := s!"{baseName}_c1"
+        op := .const (.fp16 (bytes.extract mid bytes.size))
+        inputs := #[]
+        outputs := #[(nextVid + 1, { shape := #[1, h - 1, r, c], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_mat"
+        op := .concat 1
+        inputs := #[nextVid, nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[1, h, r, c], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, nextVid + 2, [c0, c1, cat])
+    else if r >= 2 then
+      let mid := 2 * c
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_c0"
+        op := .const (.fp16 (bytes.extract 0 mid))
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, 1, c], dtype := .fp16 })]
+      }
+      let c1 : IRNode CoreOp := {
+        name := s!"{baseName}_c1"
+        op := .const (.fp16 (bytes.extract mid bytes.size))
+        inputs := #[]
+        outputs := #[(nextVid + 1, { shape := #[1, 1, r - 1, c], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_mat"
+        op := .concat 2
+        inputs := #[nextVid, nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[1, 1, r, c], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, nextVid + 2, [c0, c1, cat])
+    else
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_c0"
+        op := .const (.fp16 bytes)
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, 1, c], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_dup"
+        op := .concat 1
+        inputs := #[nextVid, nextVid]
+        outputs := #[(nextVid + 1, { shape := #[1, 2, 1, c], dtype := .fp16 })]
+      }
+      let sl : IRNode CoreOp := {
+        name := s!"{baseName}_mat"
+        op := .slice #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1]
+        inputs := #[nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[1, 1, 1, c], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, nextVid + 2, [c0, cat, sl])
+  | _ =>
+    throw s!"lowerOnnxToCore: unsupported constant materialization shape {targetSh}"
+
+/-- Validate general ONNX `Concat` input shapes along normalized axis `ax` and compute the
+    output shape matching `Vane.IR.evalConcat`. -/
+def resolveOnnxConcatGeneralShape (ax : Nat) (inShapes : List (List Nat)) : Except String (List Nat) :=
+  match inShapes with
+  | [] => .error "lowerOnnxToCore: Concat expects >= 1 input"
+  | sh0 :: _ =>
+    let r := sh0.length
+    if ax >= r || !sh0.all (· > 0) then
+      .error s!"lowerOnnxToCore: Concat invalid axis {ax} or non-positive shape {sh0}"
+    else
+      let compat := inShapes.all fun sh =>
+        sh.length == r &&
+        sh.all (· > 0) &&
+        (List.range r).all fun i => i == ax || sh.getD i 0 == sh0.getD i 0
+      if !compat then
+        .error s!"lowerOnnxToCore: Concat incompatible input shapes {inShapes} for axis {ax}"
+      else
+        let sumAxis := inShapes.foldl (fun acc sh => acc + sh.getD ax 0) 0
+        let outSh := (List.range r).map fun i => if i == ax then sumAxis else sh0.getD i 0
+        .ok outSh
+
+/-- Check whether every prefix width sum (except the last) of 4D shapes `[1, c, h, w]` is 32-aligned. -/
+def concatWPrefixAligned (acc : Nat) : List (List Nat) → Bool
+  | [] => true
+  | [_] => true
+  | [1, _, _, w] :: rest => (acc + w) % 32 == 0 && concatWPrefixAligned (acc + w) rest
+  | _ => false
+
+/-- Reshape each `[1, c, 1, wi]` operand (activation or FP16 initializer) to `[1, c, wi, 1]` so
+    non-32-aligned 4D `H=1` W-axis `Concat` lowers cleanly via `CoreOp.concat 2` + reshape back. -/
+def prepareConcatH1WInputs (baseName : String) (inits : List OnnxInitSpec) (cO : Nat)
+    (nextVid : Nat) :
+    List (String × ValueId × List Nat × Bool) →
+    Except String (Nat × List ValueId × List (IRNode CoreOp))
+  | [] => .ok (nextVid, [], [])
+  | (nm, vid, sh, isConst) :: rest =>
+    match sh with
+    | [1, _, 1, wi] => do
+      let (nv1, v1, nds1) ←
+        if isConst then
+          match lookupOnnxInitSpec inits nm with
+          | some spec =>
+            let cNd : IRNode CoreOp := {
+              name := s!"{baseName}_cw_{nextVid}"
+              op := .const (.fp16 spec.fp16Bytes)
+              inputs := #[]
+              outputs := #[(nextVid, { shape := #[1, cO, wi, 1], dtype := .fp16 })]
+            }
+            pure (nextVid + 1, nextVid, [cNd])
+          | none => throw s!"lowerOnnxToCore: Concat missing initializer spec '{nm}'"
+        else
+          let rNd : IRNode CoreOp := {
+            name := s!"{baseName}_rw_{nextVid}"
+            op := .transpose #[0, 1, 3, 2]
+            inputs := #[vid]
+            outputs := #[(nextVid, { shape := #[1, cO, wi, 1], dtype := .fp16 })]
+          }
+          pure (nextVid + 1, nextVid, [rNd])
+      let (nv2, vidsRest, ndsRest) ← prepareConcatH1WInputs baseName inits cO nv1 rest
+      pure (nv2, v1 :: vidsRest, nds1 ++ ndsRest)
+    | _ => throw s!"lowerOnnxToCore: Concat H=1 W-axis expected [1, {cO}, 1, W], got {sh}"
+
+/-- Lift each 2D `[r, c]` operand (activation or FP16 initializer) to `[1, r, c]` for 2D `Concat`
+    when the output shape `[m, k]` has `m ≥ 2`. -/
+def prepareConcat2DInputs (baseName : String) (inits : List OnnxInitSpec) (nextVid : Nat) :
+    List (String × ValueId × List Nat × Bool) →
+    Except String (Nat × List ValueId × List (IRNode CoreOp))
+  | [] => .ok (nextVid, [], [])
+  | (nm, vid, sh, isConst) :: rest => do
+    let (nv1, v1, _, nds1) ← liftBinaryOperand2D "Concat" s!"{baseName}_{nextVid}" inits nextVid nm vid sh isConst
+    let (nv2, vidsRest, ndsRest) ← prepareConcat2DInputs baseName inits nv1 rest
+    pure (nv2, v1 :: vidsRest, nds1 ++ ndsRest)
+
+/-- Verify that every FP16 initializer input passed directly to `Concat` has no NaN words
+    (so promoting initializer words into an activation preserves `AllNonNaN`). -/
+def checkConcatConstsNonNaN (inits : List OnnxInitSpec) :
+    List (String × ValueId × List Nat × Bool) → Except String Unit
+  | [] => .ok ()
+  | (nm, _, _, isConst) :: rest => do
+    if isConst then
+      match lookupOnnxInitSpec inits nm with
+      | some spec =>
+        if !(f16BytesToWords spec.fp16Bytes).all (fun w => !isF16NaN w) then
+          throw s!"lowerOnnxToCore: Concat initializer '{nm}' contains NaN"
+      | none => throw s!"lowerOnnxToCore: Concat missing initializer spec '{nm}'"
+    checkConcatConstsNonNaN inits rest
+
+/-- Lower an ONNX `Concat` node (`≥ 1` activation and/or FP16 initializer inputs along any valid
+    normalized `axis`) into CoreIR `.concat` (or `.reshape` for 1-input identity). -/
+def lowerConcat (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
-  if nd.inputs.size < 2 || nd.outputs.size != 1 then
-    throw s!"lowerOnnxToCore: Concat expects >= 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
-  let _ ← parseOnnxConcatAxis nd.attributes.toList
+  if nd.inputs.isEmpty || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Concat expects >= 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let rawAxis ← parseOnnxConcatAxisAux none nd.attributes.toList
   let outName := nd.outputs[0]!
   checkOutFresh "Concat" mp outName
-  let inInfos ← lookupActivations "Concat" mp nd.inputs.toList
-  let outShape ← resolveOnnxConcat (inInfos.map Prod.snd)
-  let outVid := nextVid
-  let outTy : TensorType := { shape := outShape.toArray, dtype := .fp16 }
-  let coreNode : IRNode CoreOp := {
-    name := if nd.name.isEmpty then outName else nd.name
-    op := .concat 1
-    inputs := (inInfos.map Prod.fst).toArray
-    outputs := #[(outVid, outTy)]
-  }
-  pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+  let inNames := nd.inputs.toList
+  let inInfos ← lookupAnyTensors "Concat" mp inNames
+  let named := inNames.zip inInfos |>.map fun (nm, (vid, sh, isC)) => (nm, vid, sh, isC)
+  checkConcatConstsNonNaN inits named
+  let firstShape := match inInfos with | (_, sh, _) :: _ => sh | [] => []
+  let rank := firstShape.length
+  if rank == 0 then
+    throw "lowerOnnxToCore: Concat does not support rank-0 inputs"
+  let normAxis := if rawAxis < 0 then rawAxis + (rank : Int) else rawAxis
+  if normAxis < 0 || normAxis >= (rank : Int) then
+    throw s!"lowerOnnxToCore: Concat axis={rawAxis} out of range for rank {rank}"
+  let ax := normAxis.toNat
+  let inShapes := inInfos.map (·.2.1)
+  let outShape ← resolveOnnxConcatGeneralShape ax inShapes
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"lowerOnnxToCore: Concat unsupported output shape {outShape}"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  match inInfos with
+  | [(inVid, _, isConst)] =>
+    let coreOutSh := onnxShapeToCoreShape outShape
+    if isConst then
+      match lookupOnnxInitSpec inits nd.inputs[0]! with
+      | some spec =>
+        let (nv1, outVid, nds) ← materializeConstAsActivation baseName spec.fp16Bytes coreOutSh nextVid
+        pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
+      | none => throw s!"lowerOnnxToCore: Concat missing initializer spec '{nd.inputs[0]!}'"
+    else
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape coreOutSh.toArray
+        inputs := #[inVid]
+        outputs := #[(outVid, { shape := coreOutSh.toArray, dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+  | _ =>
+    match outShape with
+    | [1, cO, 1, wO] =>
+      if ax == 3 && !concatWPrefixAligned 0 inShapes then
+        let named := inNames.zip inInfos |>.map fun (nm, (vid, sh, isC)) => (nm, vid, sh, isC)
+        let (nv1, prepVids, prepNds) ← prepareConcatH1WInputs baseName inits cO nextVid named
+        let catVid := nv1
+        let catNode : IRNode CoreOp := {
+          name := s!"{baseName}_cat2"
+          op := .concat 2
+          inputs := prepVids.toArray
+          outputs := #[(catVid, { shape := #[1, cO, wO, 1], dtype := .fp16 })]
+        }
+        let (nv2, outVid, trNds) := emitChunkedTransposeHW baseName catVid cO wO 1 (nv1 + 1)
+        pure (nv2, (outName, outVid, outShape, false) :: mp, prepNds ++ [catNode] ++ trNds)
+      else
+        let outVid := nextVid
+        let coreNode : IRNode CoreOp := {
+          name := baseName
+          op := .concat ax
+          inputs := (inInfos.map Prod.fst).toArray
+          outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+        }
+        pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    | [m, k] =>
+      if m >= 2 && k >= 1 then
+        let named := inNames.zip inInfos |>.map fun (nm, (vid, sh, isC)) => (nm, vid, sh, isC)
+        let (nv1, prepVids, prepNds) ← prepareConcat2DInputs baseName inits nextVid named
+        let outVid := nv1
+        let catNode : IRNode CoreOp := {
+          name := baseName
+          op := .concat (ax + 1)
+          inputs := prepVids.toArray
+          outputs := #[(outVid, { shape := #[1, m, k], dtype := .fp16 })]
+        }
+        pure (nv1 + 1, (outName, outVid, outShape, false) :: mp, prepNds ++ [catNode])
+      else
+        let outVid := nextVid
+        let coreNode : IRNode CoreOp := {
+          name := baseName
+          op := .concat ax
+          inputs := (inInfos.map Prod.fst).toArray
+          outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+        }
+        pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    | _ =>
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .concat ax
+        inputs := (inInfos.map Prod.fst).toArray
+        outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
 
 /-- Lower an ONNX `Relu` node into a CoreIR `.lut .relu` node. -/
 def lowerRelu (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
@@ -610,38 +1199,524 @@ def lowerPool (kind : PoolKind) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNo
   }
   pure (nextVid + 1, (outName, outVid, resolved.outShape, false) :: mp, [coreNode])
 
+/-- Lower an ONNX `Reshape` node (opset ≥ 5) with a 1D `INT64` `shape` initializer into a CoreIR
+    `.reshape` node. -/
+def lowerReshape (opset : Int) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 5 then
+    throw s!"lowerOnnxToCore: Reshape requires opset >= 5, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Reshape expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let allowZero ← parseOnnxReshapeAllowZeroAux false 0 nd.attributes.toList
+  let outName := nd.outputs[0]!
+  checkOutFresh "Reshape" mp outName
+  let (inVid, inShape) ← lookupActivation "Reshape" mp nd.inputs[0]!
+  let shapeName := nd.inputs[1]!
+  let some shapeSpec := onnxInt64EnvLookup int64Inits shapeName
+    | throw s!"lowerOnnxToCore: Reshape shape input '{shapeName}' must be a static INT64 initializer"
+  if shapeSpec.shape.length != 1 then
+    throw s!"lowerOnnxToCore: Reshape shape initializer '{shapeName}' must be 1D, got shape {shapeSpec.shape}"
+  let outShape ← resolveOnnxReshapeShape allowZero inShape shapeSpec.values
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"lowerOnnxToCore: Reshape unsupported output shape {outShape}"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let coreInSh := onnxShapeToCoreShape inShape
+  let coreOutSh := onnxShapeToCoreShape outShape
+  let (nv1, outVid, nds) := emitReshapeBridged baseName inVid coreInSh coreOutSh nextVid
+  pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
+
+/-- Lower an ONNX `Transpose` node (with optional `perm`, defaulting to reverse `[rank - 1, ..., 0]`)
+    into CoreIR `.transpose` / `.reshape` nodes. -/
+def lowerTranspose (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Transpose expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let perm? ← parseOnnxTransposePermAux none nd.attributes.toList
+  let outName := nd.outputs[0]!
+  checkOutFresh "Transpose" mp outName
+  let (inVid, inShape) ← lookupActivation "Transpose" mp nd.inputs[0]!
+  if !inShape.all (· > 0) then
+    throw s!"lowerOnnxToCore: Transpose non-positive input shape {inShape}"
+  let perm ← resolveOnnxTransposePerm inShape.length perm?
+  let outShape := transposeShape inShape perm
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"lowerOnnxToCore: Transpose unsupported output shape {outShape}"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  match inShape with
+  | [1, c, h, w] =>
+    let p0 := perm.getD 0 0
+    if p0 == 0 then
+      if perm == #[0, 1, 3, 2] then
+        let (nv1, outVid, nds) := emitChunkedTransposeHW baseName inVid c h w nextVid
+        pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
+      else
+        let outVid := nextVid
+        let coreNode : IRNode CoreOp := {
+          name := baseName
+          op := .transpose perm
+          inputs := #[inVid]
+          outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+        }
+        pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    else if inShape.getD p0 0 == 1 then
+      let perm' := perm.map fun a => if a == p0 then 0 else if a == 0 then p0 else a
+      if perm' == #[0, 1, 3, 2] then
+        let (nv1, outVid, nds) := emitChunkedTransposeHW baseName inVid c h w nextVid
+        pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
+      else
+        let outVid := nextVid
+        let coreNode : IRNode CoreOp := {
+          name := baseName
+          op := .transpose perm'
+          inputs := #[inVid]
+          outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+        }
+        pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    else
+      throw s!"lowerOnnxToCore: Transpose 4D perm {perm.toList} produces non-unit batch dim on {inShape}"
+  | [h, m, k] =>
+    if perm == #[0, 1, 2] || perm == #[0, 2, 1] then
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .transpose perm
+        inputs := #[inVid]
+        outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    else if h == 1 && perm == #[2, 1, 0] then
+      let v1 := nextVid
+      let v2 := nextVid + 1
+      let outVid := nextVid + 2
+      let r1 : IRNode CoreOp := {
+        name := s!"{baseName}_r4d"
+        op := .reshape #[1, m, 1, k]
+        inputs := #[inVid]
+        outputs := #[(v1, { shape := #[1, m, 1, k], dtype := .fp16 })]
+      }
+      let trNode : IRNode CoreOp := {
+        name := s!"{baseName}_tr"
+        op := .transpose #[0, 3, 1, 2]
+        inputs := #[v1]
+        outputs := #[(v2, { shape := #[1, k, m, 1], dtype := .fp16 })]
+      }
+      let r2 : IRNode CoreOp := {
+        name := baseName
+        op := .reshape #[k, m, 1]
+        inputs := #[v2]
+        outputs := #[(outVid, { shape := #[k, m, 1], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, (outName, outVid, outShape, false) :: mp, [r1, trNode, r2])
+    else if h == 1 && perm == #[1, 2, 0] then
+      let v1 := nextVid
+      let v2 := nextVid + 1
+      let outVid := nextVid + 2
+      let r1 : IRNode CoreOp := {
+        name := s!"{baseName}_r4d"
+        op := .reshape #[1, m, 1, k]
+        inputs := #[inVid]
+        outputs := #[(v1, { shape := #[1, m, 1, k], dtype := .fp16 })]
+      }
+      let trNode : IRNode CoreOp := {
+        name := s!"{baseName}_tr"
+        op := .transpose #[0, 1, 3, 2]
+        inputs := #[v1]
+        outputs := #[(v2, { shape := #[1, m, k, 1], dtype := .fp16 })]
+      }
+      let r2 : IRNode CoreOp := {
+        name := baseName
+        op := .reshape #[m, k, 1]
+        inputs := #[v2]
+        outputs := #[(outVid, { shape := #[m, k, 1], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, (outName, outVid, outShape, false) :: mp, [r1, trNode, r2])
+    else if (h == 1 && perm == #[1, 0, 2]) || (k == 1 && perm == #[2, 0, 1]) then
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape outShape.toArray
+        inputs := #[inVid]
+        outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    else
+      throw s!"lowerOnnxToCore: Transpose unsupported 3D perm {perm.toList} on shape {inShape}"
+  | [m, k] =>
+    let coreOutSh := onnxShapeToCoreShape outShape
+    if perm == #[0, 1] || m == 1 || k == 1 then
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape coreOutSh.toArray
+        inputs := #[inVid]
+        outputs := #[(outVid, { shape := coreOutSh.toArray, dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+    else
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .transpose #[0, 2, 1]
+        inputs := #[inVid]
+        outputs := #[(outVid, { shape := #[1, k, m], dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+  | _ =>
+    throw s!"lowerOnnxToCore: Transpose unsupported input shape {inShape}"
+
+/-- Lower an ONNX `Slice` node (opset ≥ 10; fails closed for opset < 10) with 1D `INT64`
+    `starts`, `ends`, optional `axes`, and optional positive `steps` initializers into CoreIR
+    `.slice` (+ optional `.reshape` for 2D `[M, K] -> [1, outK]` unlifting). -/
+def lowerSlice (opset : Int) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 10 then
+    throw s!"lowerOnnxToCore: Slice requires opset >= 10, got {opset}"
+  if nd.inputs.size < 3 || nd.inputs.size > 5 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Slice expects 3..5 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Slice (opset >= 10) expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Slice" mp outName
+  let (inVid, inShape) ← lookupActivation "Slice" mp nd.inputs[0]!
+  if !inShape.all (· > 0) then
+    throw s!"lowerOnnxToCore: Slice non-positive input shape {inShape}"
+  let starts ← lookupOnnxSliceInt64Param "starts" int64Inits nd.inputs[1]!
+  let ends ← lookupOnnxSliceInt64Param "ends" int64Inits nd.inputs[2]!
+  if starts.size != ends.size then
+    throw s!"lowerOnnxToCore: Slice starts length {starts.size} != ends length {ends.size}"
+  let m := starts.size
+  if m > inShape.length then
+    throw s!"lowerOnnxToCore: Slice starts length {m} exceeds input rank {inShape.length}"
+  let axes ←
+    if nd.inputs.size >= 4 && !nd.inputs[3]!.isEmpty then
+      let a ← lookupOnnxSliceInt64Param "axes" int64Inits nd.inputs[3]!
+      if a.size != m then
+        throw s!"lowerOnnxToCore: Slice axes length {a.size} != starts length {m}"
+      pure a
+    else
+      pure ((List.range m).map Int.ofNat).toArray
+  let steps ←
+    if nd.inputs.size >= 5 && !nd.inputs[4]!.isEmpty then
+      let s ← lookupOnnxSliceInt64Param "steps" int64Inits nd.inputs[4]!
+      if s.size != m then
+        throw s!"lowerOnnxToCore: Slice steps length {s.size} != starts length {m}"
+      pure s
+    else
+      pure (Array.replicate m (1 : Int))
+  let rank := inShape.length
+  let (beg, en, st) ←
+    applyOnnxSliceSpecs inShape (Array.replicate rank 0) inShape.toArray (Array.replicate rank 1) []
+      axes.toList starts.toList ends.toList steps.toList
+  if !validSliceParams inShape beg en st then
+    throw s!"lowerOnnxToCore: Slice invalid resolved bounds for shape {inShape}"
+  let outShape := sliceShape inShape beg en st
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"lowerOnnxToCore: Slice unsupported output shape {outShape}"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  match inShape with
+  | [mIn, _] =>
+    if mIn >= 2 then
+      let beg3 := #[0, beg.getD 0 0, beg.getD 1 0]
+      let en3 := #[1, en.getD 0 0, en.getD 1 0]
+      let st3 := #[1, st.getD 0 0, st.getD 1 0]
+      let o0 := outShape.getD 0 0
+      let o1 := outShape.getD 1 0
+      let slVid := nextVid
+      let slNode : IRNode CoreOp := {
+        name := if o0 == 1 then s!"{baseName}_sl3" else baseName
+        op := .slice beg3 en3 st3
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, o0, o1], dtype := .fp16 })]
+      }
+      if o0 == 1 then
+        let (nv2, outVid, rshNds) := emitReshapeBridged baseName slVid [1, 1, o1] [1, o1] (nextVid + 1)
+        pure (nv2, (outName, outVid, outShape, false) :: mp, slNode :: rshNds)
+      else
+        pure (nextVid + 1, (outName, slVid, outShape, false) :: mp, [slNode])
+    else
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := baseName
+        op := .slice beg en st
+        inputs := #[inVid]
+        outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+  | _ =>
+    let outVid := nextVid
+    let coreNode : IRNode CoreOp := {
+      name := baseName
+      op := .slice beg en st
+      inputs := #[inVid]
+      outputs := #[(outVid, { shape := outShape.toArray, dtype := .fp16 })]
+    }
+    pure (nextVid + 1, (outName, outVid, outShape, false) :: mp, [coreNode])
+
+/-- Prepare one runtime CoreIR operand of exact logical shape `targetSh` (either `[1, m, k]`,
+    `[h, m, k]`, or `[1, h, m, k]`) for `lowerMatMul`, materializing static FP16 initializers
+    via `materializeConstAsActivation` or reshaping `[1, k]` activations when needed. -/
+def prepareMatMulOperand (baseName : String) (inits : List OnnxInitSpec) (nextVid : Nat)
+    (inName : String) (vid : ValueId) (sh : List Nat) (isConst : Bool) (targetSh : List Nat) :
+    Except String (Nat × ValueId × List (IRNode CoreOp)) :=
+  if isConst then
+    match lookupOnnxInitSpec inits inName with
+    | some spec => materializeConstAsActivation baseName spec.fp16Bytes targetSh nextVid
+    | none => throw s!"lowerOnnxToCore: MatMul missing initializer spec '{inName}'"
+  else if onnxShapeToCoreShape sh == targetSh then
+    pure (nextVid, vid, [])
+  else
+    let (nv1, outVid, nds) :=
+      emitReshapeBridged s!"{baseName}_rsh" vid (onnxShapeToCoreShape sh) targetSh nextVid
+    pure (nv1, outVid, nds)
+
+/-- Prepare a 2D `[k, n]` RHS operand broadcast along `heads ≥ 1` into `[heads, k, n]`
+    (`is4D = false`) or `[1, heads, k, n]` (`is4D = true`) for batched `lowerMatMul`. -/
+def prepareMatMulBroadcastRhs2D (baseName : String) (inits : List OnnxInitSpec) (is4D : Bool)
+    (heads k n nextVid : Nat) (inName : String) (vid : ValueId) (isConst : Bool) :
+    Except String (Nat × ValueId × List (IRNode CoreOp)) :=
+  let targetSh := if is4D then [1, heads, k, n] else [heads, k, n]
+  if heads == 1 then
+    prepareMatMulOperand baseName inits nextVid inName vid [k, n] isConst targetSh
+  else if isConst then
+    match lookupOnnxInitSpec inits inName with
+    | some spec =>
+      let c0 : IRNode CoreOp := {
+        name := s!"{baseName}_bc0"
+        op := .const (.fp16 spec.fp16Bytes)
+        inputs := #[]
+        outputs := #[(nextVid, { shape := #[1, 1, k, n], dtype := .fp16 })]
+      }
+      let cat : IRNode CoreOp := {
+        name := s!"{baseName}_bcat"
+        op := .concat 1
+        inputs := Array.replicate heads nextVid
+        outputs := #[(nextVid + 1, { shape := #[1, heads, k, n], dtype := .fp16 })]
+      }
+      if is4D then
+        pure (nextVid + 2, nextVid + 1, [c0, cat])
+      else
+        let rsh : IRNode CoreOp := {
+          name := s!"{baseName}_brsh"
+          op := .reshape #[heads, k, n]
+          inputs := #[nextVid + 1]
+          outputs := #[(nextVid + 2, { shape := #[heads, k, n], dtype := .fp16 })]
+        }
+        pure (nextVid + 3, nextVid + 2, [c0, cat, rsh])
+    | none => throw s!"lowerOnnxToCore: MatMul missing initializer spec '{inName}'"
+  else
+    let r0 : IRNode CoreOp := {
+      name := s!"{baseName}_b4d"
+      op := .reshape #[1, 1, k, n]
+      inputs := #[vid]
+      outputs := #[(nextVid, { shape := #[1, 1, k, n], dtype := .fp16 })]
+    }
+    let cat : IRNode CoreOp := {
+      name := s!"{baseName}_bcat"
+      op := .concat 1
+      inputs := Array.replicate heads nextVid
+      outputs := #[(nextVid + 1, { shape := #[1, heads, k, n], dtype := .fp16 })]
+    }
+    if is4D then
+      pure (nextVid + 2, nextVid + 1, [r0, cat])
+    else
+      let rsh : IRNode CoreOp := {
+        name := s!"{baseName}_brsh"
+        op := .reshape #[heads, k, n]
+        inputs := #[nextVid + 1]
+        outputs := #[(nextVid + 2, { shape := #[heads, k, n], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, nextVid + 2, [r0, cat, rsh])
+
+/-- Lower an ONNX `MatMul` node (2D `[M, K] × [K, N]`, 3D `[H, M, K] × [H, K, N]` / `[K, N]`,
+    and 4D `[1, H, M, K] × [1, H, K, N]` / `[K, N]`, over activation and/or FP16 initializer
+    operands) into CoreIR `.matmul false false 0x3c00`. -/
+def lowerMatMul (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: MatMul expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: MatMul expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "MatMul" mp outName
+  let aName := nd.inputs[0]!
+  let bName := nd.inputs[1]!
+  let (aVid, aShape, aIsConst) ← lookupAnyTensor "MatMul" mp aName
+  let (bVid, bShape, bIsConst) ← lookupAnyTensor "MatMul" mp bName
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let scaleOne : UInt16 := 0x3c00
+  match aShape, bShape with
+  | [m, k], [kB, n] =>
+    if k != kB then
+      throw s!"lowerOnnxToCore: MatMul inner dim mismatch A=[{m}, {k}] vs B=[{kB}, {n}]"
+    let aCoreSh := [1, m, k]
+    let bCoreSh := [1, k, n]
+    let outCoreSh := [1, m, n]
+    let some aD := logicalToDims? aCoreSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 2D LHS shape {aShape}"
+    let some bD := logicalToDims? bCoreSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 2D RHS shape {bShape}"
+    let some outD := logicalToDims? outCoreSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 2D output shape {[m, n]}"
+    if (parseCoreMatmulModeLogical? false false scaleOne aCoreSh bCoreSh outCoreSh aD bD outD).isNone then
+      throw s!"lowerOnnxToCore: MatMul unsupported 2D geometry A={aShape} B={bShape}"
+    let (nv1, aUse, aNds) ←
+      prepareMatMulOperand s!"{baseName}_a" inits nextVid aName aVid aShape aIsConst aCoreSh
+    let (nv2, bUse, bNds) ←
+      prepareMatMulOperand s!"{baseName}_b" inits nv1 bName bVid bShape bIsConst bCoreSh
+    let mmVid := nv2
+    let mmNode : IRNode CoreOp := {
+      name := if m == 1 then s!"{baseName}_mm" else baseName
+      op := .matmul false false scaleOne
+      inputs := #[aUse, bUse]
+      outputs := #[(mmVid, { shape := outCoreSh.toArray, dtype := .fp16 })]
+    }
+    if m == 1 then
+      let (nv3, outVid, rshNds) := emitReshapeBridged baseName mmVid [1, 1, n] [1, n] (nv2 + 1)
+      pure (nv3, (outName, outVid, [m, n], false) :: mp, aNds ++ bNds ++ [mmNode] ++ rshNds)
+    else
+      pure (nv2 + 1, (outName, mmVid, [m, n], false) :: mp, aNds ++ bNds ++ [mmNode])
+  | [hA, m, k], [hB, kB, n] =>
+    if hA != hB || k != kB then
+      throw s!"lowerOnnxToCore: MatMul shape mismatch A=[{hA}, {m}, {k}] vs B=[{hB}, {kB}, {n}]"
+    let outSh := [hA, m, n]
+    let some aD := logicalToDims? aShape
+      | throw s!"lowerOnnxToCore: MatMul invalid 3D LHS shape {aShape}"
+    let some bD := logicalToDims? bShape
+      | throw s!"lowerOnnxToCore: MatMul invalid 3D RHS shape {bShape}"
+    let some outD := logicalToDims? outSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 3D output shape {outSh}"
+    if (parseCoreMatmulModeLogical? false false scaleOne aShape bShape outSh aD bD outD).isNone then
+      throw s!"lowerOnnxToCore: MatMul unsupported 3D geometry A={aShape} B={bShape}"
+    let (nv1, aUse, aNds) ←
+      prepareMatMulOperand s!"{baseName}_a" inits nextVid aName aVid aShape aIsConst aShape
+    let (nv2, bUse, bNds) ←
+      prepareMatMulOperand s!"{baseName}_b" inits nv1 bName bVid bShape bIsConst bShape
+    let outVid := nv2
+    let mmNode : IRNode CoreOp := {
+      name := baseName
+      op := .matmul false false scaleOne
+      inputs := #[aUse, bUse]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    pure (nv2 + 1, (outName, outVid, outSh, false) :: mp, aNds ++ bNds ++ [mmNode])
+  | [hA, m, k], [kB, n] =>
+    if k != kB || k == 0 || n == 0 then
+      throw s!"lowerOnnxToCore: MatMul inner dim mismatch A=[{hA}, {m}, {k}] vs B=[{kB}, {n}]"
+    let bBroadSh := [hA, k, n]
+    let outSh := [hA, m, n]
+    let some aD := logicalToDims? aShape
+      | throw s!"lowerOnnxToCore: MatMul invalid 3D LHS shape {aShape}"
+    let some bD := logicalToDims? bBroadSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 3D broadcast RHS shape {bBroadSh}"
+    let some outD := logicalToDims? outSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 3D output shape {outSh}"
+    if (parseCoreMatmulModeLogical? false false scaleOne aShape bBroadSh outSh aD bD outD).isNone then
+      throw s!"lowerOnnxToCore: MatMul unsupported 3D broadcast geometry A={aShape} B={bShape}"
+    let (nv1, aUse, aNds) ←
+      prepareMatMulOperand s!"{baseName}_a" inits nextVid aName aVid aShape aIsConst aShape
+    let (nv2, bUse, bNds) ←
+      prepareMatMulBroadcastRhs2D s!"{baseName}_b" inits false hA k n nv1 bName bVid bIsConst
+    let outVid := nv2
+    let mmNode : IRNode CoreOp := {
+      name := baseName
+      op := .matmul false false scaleOne
+      inputs := #[aUse, bUse]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    pure (nv2 + 1, (outName, outVid, outSh, false) :: mp, aNds ++ bNds ++ [mmNode])
+  | [1, hA, m, k], [1, hB, kB, n] =>
+    if hA != hB || k != kB then
+      throw s!"lowerOnnxToCore: MatMul shape mismatch A=[1, {hA}, {m}, {k}] vs B=[1, {hB}, {kB}, {n}]"
+    let outSh := [1, hA, m, n]
+    let some aD := logicalToDims? aShape
+      | throw s!"lowerOnnxToCore: MatMul invalid 4D LHS shape {aShape}"
+    let some bD := logicalToDims? bShape
+      | throw s!"lowerOnnxToCore: MatMul invalid 4D RHS shape {bShape}"
+    let some outD := logicalToDims? outSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 4D output shape {outSh}"
+    if (parseCoreMatmulModeLogical? false false scaleOne aShape bShape outSh aD bD outD).isNone then
+      throw s!"lowerOnnxToCore: MatMul unsupported 4D geometry A={aShape} B={bShape}"
+    let (nv1, aUse, aNds) ←
+      prepareMatMulOperand s!"{baseName}_a" inits nextVid aName aVid aShape aIsConst aShape
+    let (nv2, bUse, bNds) ←
+      prepareMatMulOperand s!"{baseName}_b" inits nv1 bName bVid bShape bIsConst bShape
+    let outVid := nv2
+    let mmNode : IRNode CoreOp := {
+      name := baseName
+      op := .matmul false false scaleOne
+      inputs := #[aUse, bUse]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    pure (nv2 + 1, (outName, outVid, outSh, false) :: mp, aNds ++ bNds ++ [mmNode])
+  | [1, hA, m, k], [kB, n] =>
+    if k != kB || k == 0 || n == 0 then
+      throw s!"lowerOnnxToCore: MatMul inner dim mismatch A=[1, {hA}, {m}, {k}] vs B=[{kB}, {n}]"
+    let bBroadSh := [1, hA, k, n]
+    let outSh := [1, hA, m, n]
+    let some aD := logicalToDims? aShape
+      | throw s!"lowerOnnxToCore: MatMul invalid 4D LHS shape {aShape}"
+    let some bD := logicalToDims? bBroadSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 4D broadcast RHS shape {bBroadSh}"
+    let some outD := logicalToDims? outSh
+      | throw s!"lowerOnnxToCore: MatMul invalid 4D output shape {outSh}"
+    if (parseCoreMatmulModeLogical? false false scaleOne aShape bBroadSh outSh aD bD outD).isNone then
+      throw s!"lowerOnnxToCore: MatMul unsupported 4D broadcast geometry A={aShape} B={bShape}"
+    let (nv1, aUse, aNds) ←
+      prepareMatMulOperand s!"{baseName}_a" inits nextVid aName aVid aShape aIsConst aShape
+    let (nv2, bUse, bNds) ←
+      prepareMatMulBroadcastRhs2D s!"{baseName}_b" inits true hA k n nv1 bName bVid bIsConst
+    let outVid := nv2
+    let mmNode : IRNode CoreOp := {
+      name := baseName
+      op := .matmul false false scaleOne
+      inputs := #[aUse, bUse]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    pure (nv2 + 1, (outName, outVid, outSh, false) :: mp, aNds ++ bNds ++ [mmNode])
+  | _, _ =>
+    throw s!"lowerOnnxToCore: MatMul unsupported input shapes A={aShape} B={bShape}"
+
 /-- Lower a single ONNX node into one or more CoreIR nodes, updating the symbol map and next `ValueId`. -/
-def lowerOnnxNode (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
     throw s!"lowerOnnxToCore: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
   match nd.opType with
   | "Relu" => lowerRelu nextVid mp nd
   | "Clip" => lowerClip inits nextVid mp nd
   | "Sigmoid" => lowerSigmoid nextVid mp nd
   | "HardSigmoid" => lowerHardSigmoid nextVid mp nd
   | "HardSwish" => lowerHardSwish nextVid mp nd
-  | "Sub" => lowerSub nextVid mp nd
-  | "Add" => lowerAdd nextVid mp nd
-  | "Mul" => lowerMul nextVid mp nd
+  | "Sub" => lowerSub inits nextVid mp nd
+  | "Add" => lowerAdd inits nextVid mp nd
+  | "Mul" => lowerMul inits nextVid mp nd
+  | "Div" => lowerDiv inits nextVid mp nd
   | "Conv" => lowerConv nextVid mp nd
   | "GlobalAveragePool" => lowerGlobalAveragePool nextVid mp nd
   | "MaxPool" => lowerPool .max nextVid mp nd
   | "AveragePool" => lowerPool .avg nextVid mp nd
   | "Flatten" => lowerFlatten nextVid mp nd
   | "Gemm" => lowerGemm inits nextVid mp nd
-  | "Concat" => lowerConcat nextVid mp nd
+  | "Concat" => lowerConcat inits nextVid mp nd
+  | "Reshape" => lowerReshape opset int64Inits nextVid mp nd
+  | "Transpose" => lowerTranspose nextVid mp nd
+  | "Slice" => lowerSlice opset int64Inits nextVid mp nd
+  | "MatMul" => lowerMatMul inits nextVid mp nd
   | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
 
 /-- Lower a topological list of ONNX nodes into CoreIR nodes. -/
-def lowerOnnxNodes (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap)
-    (nodes : List OnnxNode) (acc : List (IRNode CoreOp)) :
+def lowerOnnxNodes (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nodes : List OnnxNode) (acc : List (IRNode CoreOp)) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) :=
   match nodes with
   | [] => .ok (nextVid, mp, acc.reverse)
   | nd :: rest => do
-    let (nextVid', mp', coreNds) ← lowerOnnxNode inits nextVid mp nd
-    lowerOnnxNodes inits nextVid' mp' rest (coreNds.reverse ++ acc)
+    let (nextVid', mp', coreNds) ← lowerOnnxNode opset inits int64Inits nextVid mp nd
+    lowerOnnxNodes opset inits int64Inits nextVid' mp' rest (coreNds.reverse ++ acc)
 
 /-- Resolve ONNX graph outputs into CoreIR output `ValueId`s while validating declared output metadata. -/
 def resolveOnnxOutputs (mp : OnnxLowerMap) : List OnnxValueInfo → Except String (List ValueId)
@@ -657,15 +1732,16 @@ def resolveOnnxOutputs (mp : OnnxLowerMap) : List OnnxValueInfo → Except Strin
 
 /-- Lower a decoded static-shape FP16 `OnnxModel` into a validated `SSAGraph CoreOp`. -/
 def lowerOnnxToCore (model : OnnxModel) (target : Target) : Except String (SSAGraph CoreOp) := do
-  checkOnnxOpsetImports model.opsetImports.toList
+  let opset ← extractDefaultOnnxOpset model.opsetImports.toList
   let g := model.graph
-  let initSpecs ← extractOnnxInitSpecs g
+  let (initSpecs, int64Inits) ← extractOnnxAllInitSpecs g
   let inSpecs ← extractOnnxInputSpecs g
   if g.outputs.isEmpty then
     throw "lowerOnnxToCore: ONNX graph has 0 outputs"
   let (nextVid0, mp0, coreInputs) := registerOnnxInputs inSpecs.toList 0 [] []
   let (nextVid1, mp1, initAcc) := registerOnnxInitializers initSpecs.toList nextVid0 mp0 []
-  let (_, mpFinal, coreNodes) ← lowerOnnxNodes initSpecs.toList nextVid1 mp1 g.nodes.toList initAcc
+  let (_, mpFinal, coreNodes) ←
+    lowerOnnxNodes opset initSpecs.toList int64Inits nextVid1 mp1 g.nodes.toList initAcc
   let coreOutputs ← resolveOnnxOutputs mpFinal g.outputs.toList
   let coreGraph : SSAGraph CoreOp := {
     target := target
@@ -720,7 +1796,7 @@ def compileOnnxViewFuel : Nat := 4
 
     Pipeline (zero unproved passes):
     `parseOnnx` → `lowerOnnxToCore` → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
-    `lowerCoreToAne` →
+    `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` →
     (`sealUnifiedSingle` | `sealUnifiedPartitioned` | `sealUnifiedSpatialTiled`). -/
 def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
     Except String VerifiedUnifiedChain := do
@@ -729,7 +1805,8 @@ def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
   let g0 ← lowerOnnxToCore model opts.target
   let g1 := (fuseConvActBitExactCore g0).1
   let g2 := viewSimplify (dce g1) compileOnnxViewFuel
-  let aneProg ← lowerCoreToAne g2 {
+  let g3 := (fuseMatmulTransposeBitExactLoop (g2.nodes.size + 1) g2 0).1
+  let aneProg ← lowerCoreToAne g3 {
     placement := opts.placement
     allowViewOps := true
     outputNames := model.graph.outputs.map (·.name)
