@@ -2267,29 +2267,6 @@ def main() -> int:
     #     [1, 3, 16, 16] -> 2x Conv(2x2, s=2) -> [1, 24, 4, 4] -> 4x Slice H -> Concat(cls, axis=3)
     #     -> [1, 24, 1, 17] -> Add(pos_embed) -> LN1 -> MHSA(3x8, fused Q^T@K, Softmax) -> Res1
     #     -> LN2 -> MLP(24->48->Gelu->24) -> Res2 -> Final LN -> Slice CLS -> Reshape -> Gemm [1, 10]
-    vit_inits: List[Tuple[str, np.ndarray]] = []
-    vit_i64: List[bytes] = [
-        _pb_tensor_i64("axes_ch1", [1]),
-        _pb_tensor_i64("slice_ax_h", [2]),
-        _pb_tensor_i64("slice_ax_w", [3]),
-        _pb_tensor_i64("slice_step1", [1]),
-        _pb_tensor_i64("sh_heads", [1, 3, 8, 17]),
-        _pb_tensor_i64("sh_flat", [1, 24, 1, 17]),
-        _pb_tensor_i64("sh_cls_2d", [1, 24]),
-    ] + [_pb_tensor_i64(f"idx_{i}", [i]) for i in range(5)]
-    vit_nodes: List[bytes] = []
-
-    vit_inits += [
-        ("ln_eps", _canon_ne_norm(np.array([1e-3], dtype="<f2"))),
-        ("qk_scale", _canon_ne_norm(np.array([8.0 ** -0.5], dtype="<f2"))),
-        ("patch_w1", _canon_ne_norm(rng.uniform(-0.35, 0.35, size=(12, 3, 2, 2)))),
-        ("patch_b1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(12,)))),
-        ("patch_w2", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(24, 12, 2, 2)))),
-        ("patch_b2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
-        ("cls_token", _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(1, 24, 1, 1)))),
-        ("pos_embed", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(1, 24, 1, 17)))),
-    ]
-
     conv2x2_attrs = [
         _pb_attr_ints("kernel_shape", [2, 2]),
         _pb_attr_ints("strides", [2, 2]),
@@ -2301,86 +2278,159 @@ def main() -> int:
         _pb_attr_ints("pads", [0, 0, 0, 0]),
     ]
 
-    def _emit_cf_ln(pfx: str, inp: str, out: str) -> None:
-        g_nm, b_nm = f"{pfx}_g", f"{pfx}_b"
-        vit_inits.append((g_nm, _canon_ne_norm(rng.uniform(0.8, 1.2, size=(1, 24, 1, 1)))))
-        vit_inits.append((b_nm, _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(1, 24, 1, 1)))))
-        vit_nodes.extend([
-            _pb_node("ReduceMean", f"{pfx}_rm1", [inp, "axes_ch1"], [f"{pfx}_m"], [_pb_attr_int("keepdims", 1)]),
-            _pb_node("Sub", f"{pfx}_sub", [inp, f"{pfx}_m"], [f"{pfx}_d"]),
-            _pb_node("Mul", f"{pfx}_sq", [f"{pfx}_d", f"{pfx}_d"], [f"{pfx}_d2"]),
-            _pb_node("ReduceMean", f"{pfx}_rm2", [f"{pfx}_d2", "axes_ch1"], [f"{pfx}_v"], [_pb_attr_int("keepdims", 1)]),
-            _pb_node("Add", f"{pfx}_eps", [f"{pfx}_v", "ln_eps"], [f"{pfx}_ve"]),
-            _pb_node("Sqrt", f"{pfx}_sqrt", [f"{pfx}_ve"], [f"{pfx}_std"]),
-            _pb_node("Reciprocal", f"{pfx}_rcp", [f"{pfx}_std"], [f"{pfx}_inv"]),
-            _pb_node("Mul", f"{pfx}_norm", [f"{pfx}_d", f"{pfx}_inv"], [f"{pfx}_n"]),
-            _pb_node("Mul", f"{pfx}_sc", [f"{pfx}_n", g_nm], [f"{pfx}_s"]),
-            _pb_node("Add", f"{pfx}_bi", [f"{pfx}_s", b_nm], [out]),
+    # Helpers: quantize FP32 weight symmetrically per-channel (INT8/INT4) or palettize (PAL4)
+    def _quantize_sym_per_ch(w_raw: np.ndarray, qmax: int) -> Tuple[np.ndarray, np.ndarray]:
+        w_f32 = np.asarray(w_raw, dtype=np.float32)
+        cout = w_f32.shape[0]
+        flat = w_f32.reshape(cout, -1)
+        absmax = np.max(np.abs(flat), axis=1)
+        scales_f32 = np.maximum(absmax / float(qmax), 2.0 ** -10)
+        scales_f16 = _canon_ne_norm(scales_f32.astype("<f2"))
+        q = np.clip(np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax).astype(np.int16)
+        return q.reshape(w_f32.shape), scales_f16
+
+    def _palettize_k(w_raw: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
+        flat = np.asarray(w_raw, dtype=np.float32).ravel()
+        qs = np.linspace(0.0, 1.0, k)
+        centers = np.quantile(flat, qs).astype(np.float32)
+        for _ in range(8):
+            idx = np.argmin(np.abs(flat[:, None] - centers[None, :]), axis=1)
+            for c in range(k):
+                mask = idx == c
+                if np.any(mask):
+                    centers[c] = float(np.mean(flat[mask]))
+        cb_f16 = _canon_ne_norm(centers.astype("<f2"))
+        idx = np.argmin(np.abs(flat[:, None] - cb_f16.astype(np.float32)[None, :]), axis=1).astype(np.uint8)
+        return cb_f16, idx.reshape(w_raw.shape)
+
+    def _build_vit1(quant_mode: Optional[str] = None) -> bytes:
+        v_inits: List[Tuple[str, np.ndarray]] = [
+            ("ln_eps", _canon_ne_norm(np.array([1e-3], dtype="<f2"))),
+            ("qk_scale", _canon_ne_norm(np.array([8.0 ** -0.5], dtype="<f2"))),
+            ("patch_w1", _canon_ne_norm(rng.uniform(-0.35, 0.35, size=(12, 3, 2, 2)))),
+            ("patch_b1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(12,)))),
+            ("patch_w2", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(24, 12, 2, 2)))),
+            ("patch_b2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
+            ("cls_token", _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(1, 24, 1, 1)))),
+            ("pos_embed", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(1, 24, 1, 17)))),
+        ]
+        v_extra: List[bytes] = [
+            _pb_tensor_i64("axes_ch1", [1]),
+            _pb_tensor_i64("slice_ax_h", [2]),
+            _pb_tensor_i64("slice_ax_w", [3]),
+            _pb_tensor_i64("slice_step1", [1]),
+            _pb_tensor_i64("sh_heads", [1, 3, 8, 17]),
+            _pb_tensor_i64("sh_flat", [1, 24, 1, 17]),
+            _pb_tensor_i64("sh_cls_2d", [1, 24]),
+        ] + [_pb_tensor_i64(f"idx_{i}", [i]) for i in range(5)]
+        v_nodes: List[bytes] = []
+
+        def _add_weight(wname: str, w_raw: np.ndarray) -> str:
+            if quant_mode is None:
+                v_inits.append((wname, _canon_ne_norm(w_raw)))
+                return wname
+            dims = list(w_raw.shape)
+            if quant_mode == "int8":
+                q, s = _quantize_sym_per_ch(w_raw, 127)
+                v_extra.append(_pb_tensor_quant_raw(f"{wname}_q", ONNX_INT8, dims, q.astype(np.int8).tobytes()))
+                v_inits.append((f"{wname}_s", s))
+                v_nodes.append(_pb_dequant_node(f"dq_{wname}", f"{wname}_q", f"{wname}_s", wname, axis=0))
+            elif quant_mode == "int4":
+                q, s = _quantize_sym_per_ch(w_raw, 7)
+                v_extra.append(_pb_tensor_quant_raw(f"{wname}_q", ONNX_INT4, dims, _pack_4bit_nibbles(_signed4_to_nibbles(q))))
+                v_inits.append((f"{wname}_s", s))
+                v_nodes.append(_pb_dequant_node(f"dq_{wname}", f"{wname}_q", f"{wname}_s", wname, axis=0))
+            elif quant_mode == "pal4":
+                cb, idx = _palettize_k(w_raw, 16)
+                v_inits.append((f"{wname}_cb", cb))
+                v_extra.append(_pb_tensor_quant_raw(f"{wname}_idx_q", ONNX_UINT4, dims, _pack_4bit_nibbles(idx)))
+                v_nodes.append(_pb_cast_i64_node(f"cast_{wname}", f"{wname}_idx_q", f"{wname}_idx"))
+                v_nodes.append(_pb_gather_node(f"gath_{wname}", f"{wname}_cb", f"{wname}_idx", wname, axis=0))
+            else:
+                raise ValueError(quant_mode)
+            return wname
+
+        def _emit_cf_ln(pfx: str, inp: str, out: str) -> None:
+            g_nm, b_nm = f"{pfx}_g", f"{pfx}_b"
+            v_inits.append((g_nm, _canon_ne_norm(rng.uniform(0.8, 1.2, size=(1, 24, 1, 1)))))
+            v_inits.append((b_nm, _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(1, 24, 1, 1)))))
+            v_nodes.extend([
+                _pb_node("ReduceMean", f"{pfx}_rm1", [inp, "axes_ch1"], [f"{pfx}_m"], [_pb_attr_int("keepdims", 1)]),
+                _pb_node("Sub", f"{pfx}_sub", [inp, f"{pfx}_m"], [f"{pfx}_d"]),
+                _pb_node("Mul", f"{pfx}_sq", [f"{pfx}_d", f"{pfx}_d"], [f"{pfx}_d2"]),
+                _pb_node("ReduceMean", f"{pfx}_rm2", [f"{pfx}_d2", "axes_ch1"], [f"{pfx}_v"], [_pb_attr_int("keepdims", 1)]),
+                _pb_node("Add", f"{pfx}_eps", [f"{pfx}_v", "ln_eps"], [f"{pfx}_ve"]),
+                _pb_node("Sqrt", f"{pfx}_sqrt", [f"{pfx}_ve"], [f"{pfx}_std"]),
+                _pb_node("Reciprocal", f"{pfx}_rcp", [f"{pfx}_std"], [f"{pfx}_inv"]),
+                _pb_node("Mul", f"{pfx}_norm", [f"{pfx}_d", f"{pfx}_inv"], [f"{pfx}_n"]),
+                _pb_node("Mul", f"{pfx}_sc", [f"{pfx}_n", g_nm], [f"{pfx}_s"]),
+                _pb_node("Add", f"{pfx}_bi", [f"{pfx}_s", b_nm], [out]),
+            ])
+
+        v_nodes.append(_pb_node("Conv", "p1", ["input", "patch_w1", "patch_b1"], ["ps1"], conv2x2_attrs))
+        v_nodes.append(_pb_node("Conv", "p2", ["ps1", "patch_w2", "patch_b2"], ["pgrid"], conv2x2_attrs))
+        row_names = []
+        for r in range(4):
+            rn = f"prow_{r}"
+            v_nodes.append(_pb_node("Slice", f"psl_{r}", ["pgrid", f"idx_{r}", f"idx_{r + 1}", "slice_ax_h", "slice_step1"], [rn]))
+            row_names.append(rn)
+        v_nodes.append(_pb_node("Concat", "cat_cls", ["cls_token"] + row_names, ["tok0"], [_pb_attr_int("axis", 3)]))
+        v_nodes.append(_pb_node("Add", "add_pos", ["tok0", "pos_embed"], ["x0"]))
+
+        _emit_cf_ln("ln1", "x0", "ln1_out")
+        for tag in ("q", "k", "v"):
+            wn = _add_weight(f"w_{tag}", rng.uniform(-0.25, 0.25, size=(24, 24, 1, 1)))
+            v_inits.append((f"b_{tag}", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))))
+            v_nodes.append(_pb_node("Conv", f"c_{tag}", ["ln1_out", wn, f"b_{tag}"], [f"{tag}_p"], conv1x1_attrs))
+            v_nodes.append(_pb_node("Reshape", f"r_{tag}", [f"{tag}_p", "sh_heads"], [f"{tag}_h"]))
+
+        v_nodes.extend([
+            _pb_node("Transpose", "tr_q", ["q_h"], ["q_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node("MatMul", "mm_qk", ["q_t", "k_h"], ["qk"]),
+            _pb_node("Mul", "sc_qk", ["qk", "qk_scale"], ["qks"]),
+            _pb_node("Softmax", "sm_attn", ["qks"], ["attn"], [_pb_attr_int("axis", -1)]),
+            _pb_node("Transpose", "tr_v", ["v_h"], ["v_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node("MatMul", "mm_av", ["attn", "v_t"], ["av_t"]),
+            _pb_node("Transpose", "tr_av", ["av_t"], ["av_h"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node("Reshape", "r_av", ["av_h", "sh_flat"], ["av_flat"]),
+        ])
+        for wname, bname, w_lim, w_sh, b_lim, b_sh in [
+            ("w_out", "b_out", 0.25, (24, 24, 1, 1), 0.1, (24,)),
+            ("w_fc1", "b_fc1", 0.25, (48, 24, 1, 1), 0.1, (48,)),
+            ("w_fc2", "b_fc2", 0.2, (24, 48, 1, 1), 0.1, (24,)),
+            ("w_head", "b_head", 0.3, (10, 24), 0.2, (10,)),
+        ]:
+            _add_weight(wname, rng.uniform(-w_lim, w_lim, size=w_sh))
+            v_inits.append((bname, _canon_ne_norm(rng.uniform(-b_lim, b_lim, size=b_sh))))
+
+        v_nodes.append(_pb_node("Conv", "c_out", ["av_flat", "w_out", "b_out"], ["attn_out"], conv1x1_attrs))
+        v_nodes.append(_pb_node("Add", "res1", ["x0", "attn_out"], ["x1"]))
+
+        _emit_cf_ln("ln2", "x1", "ln2_out")
+        v_nodes.extend([
+            _pb_node("Conv", "fc1", ["ln2_out", "w_fc1", "b_fc1"], ["m1"], conv1x1_attrs),
+            _pb_node("Gelu", "gelu", ["m1"], ["m2"]),
+            _pb_node("Conv", "fc2", ["m2", "w_fc2", "b_fc2"], ["mout"], conv1x1_attrs),
+            _pb_node("Add", "res2", ["x1", "mout"], ["x2"]),
+        ])
+        _emit_cf_ln("lnf", "x2", "lnf_out")
+        v_nodes.extend([
+            _pb_node("Slice", "sl_cls", ["lnf_out", "idx_0", "idx_1", "slice_ax_w", "slice_step1"], ["cls_4d"]),
+            _pb_node("Reshape", "r_cls", ["cls_4d", "sh_cls_2d"], ["cls_2d"]),
+            _pb_node("Gemm", "head", ["cls_2d", "w_head", "b_head"], ["logits"], [_pb_attr_int("transB", 1)]),
         ])
 
-    vit_nodes.append(_pb_node("Conv", "p1", ["input", "patch_w1", "patch_b1"], ["ps1"], conv2x2_attrs))
-    vit_nodes.append(_pb_node("Conv", "p2", ["ps1", "patch_w2", "patch_b2"], ["pgrid"], conv2x2_attrs))
-    row_names = []
-    for r in range(4):
-        rn = f"prow_{r}"
-        vit_nodes.append(_pb_node("Slice", f"psl_{r}", ["pgrid", f"idx_{r}", f"idx_{r + 1}", "slice_ax_h", "slice_step1"], [rn]))
-        row_names.append(rn)
-    vit_nodes.append(_pb_node("Concat", "cat_cls", ["cls_token"] + row_names, ["tok0"], [_pb_attr_int("axis", 3)]))
-    vit_nodes.append(_pb_node("Add", "add_pos", ["tok0", "pos_embed"], ["x0"]))
+        return _pb_model(
+            "vit_1block_cf_opset20" if quant_mode is None else f"vit_1block_cf_{quant_mode}",
+            [("input", [1, 3, 16, 16])],
+            [("logits", [1, 10])],
+            v_nodes,
+            initializers=v_inits,
+            opset=20 if quant_mode is None else 21,
+            extra_initializers=v_extra,
+        )
 
-    _emit_cf_ln("ln1", "x0", "ln1_out")
-    for tag in ("q", "k", "v"):
-        vit_inits.append((f"w_{tag}", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(24, 24, 1, 1)))))
-        vit_inits.append((f"b_{tag}", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))))
-        vit_nodes.append(_pb_node("Conv", f"c_{tag}", ["ln1_out", f"w_{tag}", f"b_{tag}"], [f"{tag}_p"], conv1x1_attrs))
-        vit_nodes.append(_pb_node("Reshape", f"r_{tag}", [f"{tag}_p", "sh_heads"], [f"{tag}_h"]))
-
-    vit_nodes.extend([
-        _pb_node("Transpose", "tr_q", ["q_h"], ["q_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
-        _pb_node("MatMul", "mm_qk", ["q_t", "k_h"], ["qk"]),
-        _pb_node("Mul", "sc_qk", ["qk", "qk_scale"], ["qks"]),
-        _pb_node("Softmax", "sm_attn", ["qks"], ["attn"], [_pb_attr_int("axis", -1)]),
-        _pb_node("Transpose", "tr_v", ["v_h"], ["v_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
-        _pb_node("MatMul", "mm_av", ["attn", "v_t"], ["av_t"]),
-        _pb_node("Transpose", "tr_av", ["av_t"], ["av_h"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
-        _pb_node("Reshape", "r_av", ["av_h", "sh_flat"], ["av_flat"]),
-    ])
-    vit_inits += [
-        ("w_out", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(24, 24, 1, 1)))),
-        ("b_out", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
-        ("w_fc1", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(48, 24, 1, 1)))),
-        ("b_fc1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(48,)))),
-        ("w_fc2", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(24, 48, 1, 1)))),
-        ("b_fc2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
-        ("w_head", _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(10, 24)))),
-        ("b_head", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(10,)))),
-    ]
-    vit_nodes.append(_pb_node("Conv", "c_out", ["av_flat", "w_out", "b_out"], ["attn_out"], conv1x1_attrs))
-    vit_nodes.append(_pb_node("Add", "res1", ["x0", "attn_out"], ["x1"]))
-
-    _emit_cf_ln("ln2", "x1", "ln2_out")
-    vit_nodes.extend([
-        _pb_node("Conv", "fc1", ["ln2_out", "w_fc1", "b_fc1"], ["m1"], conv1x1_attrs),
-        _pb_node("Gelu", "gelu", ["m1"], ["m2"]),
-        _pb_node("Conv", "fc2", ["m2", "w_fc2", "b_fc2"], ["mout"], conv1x1_attrs),
-        _pb_node("Add", "res2", ["x1", "mout"], ["x2"]),
-    ])
-    _emit_cf_ln("lnf", "x2", "lnf_out")
-    vit_nodes.extend([
-        _pb_node("Slice", "sl_cls", ["lnf_out", "idx_0", "idx_1", "slice_ax_w", "slice_step1"], ["cls_4d"]),
-        _pb_node("Reshape", "r_cls", ["cls_4d", "sh_cls_2d"], ["cls_2d"]),
-        _pb_node("Gemm", "head", ["cls_2d", "w_head", "b_head"], ["logits"], [_pb_attr_int("transB", 1)]),
-    ])
-
-    m_vit1 = _pb_model(
-        "vit_1block_cf_opset20",
-        [("input", [1, 3, 16, 16])],
-        [("logits", [1, 10])],
-        vit_nodes,
-        initializers=vit_inits,
-        opset=20,
-        extra_initializers=vit_i64,
-    )
+    m_vit1 = _build_vit1(None)
     for part_mode, part_tag in ((None, "1-stage"), ("2", "2-stage partition")):
         vx = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)))
         run_and_record(
@@ -2404,30 +2454,115 @@ def main() -> int:
     q_x_3x3 = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 8, 6, 6)))
     q_x_gemm = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 16)))
     q_x_sok = _canon_ne_norm(rng.uniform(-0.75, 0.75, size=(1, 16, 1, 4)))
+    conv3x3_same_attrs = [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_str("auto_pad", "SAME_UPPER")]
+    conv3x3_pad1_attrs = [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_ints("pads", [1, 1, 1, 1])]
 
-    # Helper: quantize FP32 weight symmetrically per-channel for INT8/INT4 or palettize for PAL4
-    def _quantize_sym_per_ch(w_f32: np.ndarray, qmax: int) -> Tuple[np.ndarray, np.ndarray]:
-        cout = w_f32.shape[0]
-        flat = w_f32.reshape(cout, -1)
-        absmax = np.max(np.abs(flat), axis=1)
-        scales_f32 = np.maximum(absmax / float(qmax), 2.0 ** -10)
-        scales_f16 = _canon_ne_norm(scales_f32.astype("<f2"))
-        q = np.clip(np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax).astype(np.int16)
-        return q.reshape(w_f32.shape), scales_f16
+    def _run_quant_consumer(
+        label: str,
+        graph_name: str,
+        x_arr: np.ndarray,
+        y_shape: Sequence[int],
+        w_name: str,
+        prefix_nodes: Sequence[bytes],
+        inits: Sequence[Tuple[str, np.ndarray]],
+        extra_inits: Sequence[bytes],
+        *,
+        opset: int,
+        op: str = "Conv",
+        op_attrs: Optional[Sequence[bytes]] = None,
+        bias: Optional[np.ndarray] = None,
+        act: Optional[Tuple[str, Sequence[bytes]]] = None,
+        max_abs_limit: float = 1.5e-2,
+        rmse_limit: float = 4e-3,
+    ) -> None:
+        all_inits = list(inits)
+        op_ins = ["x", w_name]
+        if bias is not None:
+            all_inits.append(("b", bias))
+            op_ins.append("b")
+        attrs = (conv1x1_attrs if op == "Conv" else [_pb_attr_int("transB", 1)]) if op_attrs is None else list(op_attrs)
+        nodes = list(prefix_nodes)
+        op_out = "c_out" if act is not None else "y"
+        nodes.append(_pb_node(op, "c0" if op == "Conv" else "g0", op_ins, [op_out], attrs))
+        if act is not None:
+            act_op, act_attrs = act
+            nodes.append(_pb_node(act_op, "a0", [op_out], ["y"], act_attrs))
+        model = _pb_model(
+            graph_name,
+            [("x", list(x_arr.shape))],
+            [("y", list(y_shape))],
+            nodes,
+            initializers=all_inits,
+            opset=opset,
+            extra_initializers=extra_inits,
+        )
+        run_and_record(
+            label,
+            model,
+            [("x", x_arr)],
+            list(y_shape),
+            max_abs_limit=max_abs_limit,
+            rmse_limit=rmse_limit,
+            expect_non_nan_flag=True,
+        )
 
-    def _palettize_k(w_f32: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
-        flat = w_f32.ravel().astype(np.float32)
-        qs = np.linspace(0.0, 1.0, k)
-        centers = np.quantile(flat, qs).astype(np.float32)
-        for _ in range(8):
-            idx = np.argmin(np.abs(flat[:, None] - centers[None, :]), axis=1)
-            for c in range(k):
-                mask = idx == c
-                if np.any(mask):
-                    centers[c] = float(np.mean(flat[mask]))
-        cb_f16 = _canon_ne_norm(centers.astype("<f2"))
-        idx = np.argmin(np.abs(flat[:, None] - cb_f16.astype(np.float32)[None, :]), axis=1).astype(np.uint8)
-        return cb_f16, idx.reshape(w_f32.shape)
+    def _run_deq_case(
+        label: str,
+        graph_name: str,
+        x_arr: np.ndarray,
+        y_shape: Sequence[int],
+        w_q_tensor: bytes,
+        w_scale: np.ndarray,
+        *,
+        opset: int,
+        w_zp_tensor: Optional[bytes] = None,
+        axis: Optional[int] = None,
+        block_size: Optional[int] = None,
+        op: str = "Conv",
+        op_attrs: Optional[Sequence[bytes]] = None,
+        bias: Optional[np.ndarray] = None,
+        act: Optional[Tuple[str, Sequence[bytes]]] = None,
+        max_abs_limit: float = 1.5e-2,
+        rmse_limit: float = 4e-3,
+    ) -> None:
+        extra = [w_q_tensor]
+        zp_name: Optional[str] = None
+        if w_zp_tensor is not None:
+            zp_name = "w_zp"
+            extra.append(w_zp_tensor)
+        dq = _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp=zp_name, axis=axis, block_size=block_size)
+        _run_quant_consumer(
+            label, graph_name, x_arr, y_shape, "w_deq", [dq], [("w_s", w_scale)], extra,
+            opset=opset, op=op, op_attrs=op_attrs, bias=bias, act=act,
+            max_abs_limit=max_abs_limit, rmse_limit=rmse_limit,
+        )
+
+    def _run_pal_case(
+        label: str,
+        graph_name: str,
+        x_arr: np.ndarray,
+        y_shape: Sequence[int],
+        cb: np.ndarray,
+        idx_tensor: bytes,
+        *,
+        opset: int,
+        via_cast: bool = True,
+        saturate: Optional[int] = None,
+        gather_axis: int = 0,
+        op: str = "Conv",
+        op_attrs: Optional[Sequence[bytes]] = None,
+        bias: Optional[np.ndarray] = None,
+        act: Optional[Tuple[str, Sequence[bytes]]] = None,
+        max_abs_limit: float = 1.5e-2,
+        rmse_limit: float = 4e-3,
+    ) -> None:
+        prefix = [_pb_cast_i64_node("cast0", "idx_q", "idx_i64", saturate=saturate)] if via_cast else []
+        prefix.append(_pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=gather_axis))
+        _run_quant_consumer(
+            label, graph_name, x_arr, y_shape, "w_pal", prefix, [("cb", cb)], [idx_tensor],
+            opset=opset, op=op, op_attrs=op_attrs, bias=bias, act=act,
+            max_abs_limit=max_abs_limit, rmse_limit=rmse_limit,
+        )
 
     # 8a. INT8 (DequantizeLinear): 1x1 (per-tensor & per-channel, sym & asym, bias/no-bias),
     #     3x3 (SAME_UPPER), static Gemm, fused Relu/Gelu, non-fused HardSigmoid(0.25), subnormal scale
@@ -2436,133 +2571,46 @@ def main() -> int:
     i8_s_pc = _canon_ne_norm(rng.uniform(0.008, 0.025, size=(16,)).astype("<f2"))
     i8_zp_pc = rng.integers(-24, 25, size=(16,), dtype=np.int8)
     i8_b_1x1 = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(16,)).astype("<f2"))
+    i8_wq_1x1 = _pb_tensor_quant_raw("w_q", ONNX_INT8, [16, 16, 1, 1], i8_w_1x1.tobytes())
+    i8_wzp_pc = _pb_tensor_quant_raw("w_zp", ONNX_INT8, [16], i8_zp_pc.tobytes())
 
-    m_i8_pt = _pb_model(
-        "i8_1x1_pt_sym",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq"),
-            _pb_node("Conv", "c0", ["x", "w_deq"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i8_s_pt)],
-        opset=19,
-        extra_initializers=[_pb_tensor_quant_raw("w_q", ONNX_INT8, [16, 16, 1, 1], i8_w_1x1.tobytes())],
+    _run_deq_case(
+        "INT8 1x1 Conv per-tensor sym (no ZP, no bias) [1,16,4,4]", "i8_1x1_pt_sym",
+        q_x_1x1, [1, 16, 4, 4], i8_wq_1x1, i8_s_pt, opset=19,
     )
-    run_and_record(
-        "INT8 1x1 Conv per-tensor sym (no ZP, no bias) [1,16,4,4]",
-        m_i8_pt,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT8 1x1 Conv per-channel axis=0 sym + bias [1,16,4,4]", "i8_1x1_pc_sym_bias",
+        q_x_1x1, [1, 16, 4, 4], i8_wq_1x1, i8_s_pc, opset=19, axis=0, bias=i8_b_1x1,
     )
-
-    m_i8_pc_sym = _pb_model(
-        "i8_1x1_pc_sym_bias",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i8_s_pc), ("b", i8_b_1x1)],
-        opset=19,
-        extra_initializers=[_pb_tensor_quant_raw("w_q", ONNX_INT8, [16, 16, 1, 1], i8_w_1x1.tobytes())],
-    )
-    run_and_record(
-        "INT8 1x1 Conv per-channel axis=0 sym + bias [1,16,4,4]",
-        m_i8_pc_sym,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
-    )
-
-    m_i8_pc_asym = _pb_model(
-        "i8_1x1_pc_asym_bias",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i8_s_pc), ("b", i8_b_1x1)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_INT8, [16, 16, 1, 1], i8_w_1x1.tobytes()),
-            _pb_tensor_quant_raw("w_zp", ONNX_INT8, [16], i8_zp_pc.tobytes()),
-        ],
-    )
-    run_and_record(
-        "INT8 1x1 Conv per-channel axis=0 asym ZP + bias [1,16,4,4]",
-        m_i8_pc_asym,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT8 1x1 Conv per-channel axis=0 asym ZP + bias [1,16,4,4]", "i8_1x1_pc_asym_bias",
+        q_x_1x1, [1, 16, 4, 4], i8_wq_1x1, i8_s_pc, opset=19, w_zp_tensor=i8_wzp_pc, axis=0, bias=i8_b_1x1,
     )
 
     i8_w_3x3 = rng.integers(-48, 48, size=(12, 8, 3, 3), dtype=np.int8)
     i8_s_3x3 = _canon_ne_norm(rng.uniform(0.006, 0.016, size=(12,)).astype("<f2"))
     i8_zp_3x3 = rng.integers(-16, 17, size=(12,), dtype=np.int8)
     i8_b_3x3 = _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(12,)).astype("<f2"))
-    conv3x3_same_attrs = [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_str("auto_pad", "SAME_UPPER")]
-    m_i8_3x3 = _pb_model(
-        "i8_3x3_same_upper",
-        [("x", [1, 8, 6, 6])],
-        [("y", [1, 12, 6, 6])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv3x3_same_attrs),
-        ],
-        initializers=[("w_s", i8_s_3x3), ("b", i8_b_3x3)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_INT8, [12, 8, 3, 3], i8_w_3x3.tobytes()),
-            _pb_tensor_quant_raw("w_zp", ONNX_INT8, [12], i8_zp_3x3.tobytes()),
-        ],
-    )
-    run_and_record(
-        "INT8 3x3 Conv SAME_UPPER asym ZP + bias [1,8,6,6]->[1,12,6,6]",
-        m_i8_3x3,
-        [("x", q_x_3x3)],
-        [1, 12, 6, 6],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT8 3x3 Conv SAME_UPPER asym ZP + bias [1,8,6,6]->[1,12,6,6]", "i8_3x3_same_upper",
+        q_x_3x3, [1, 12, 6, 6],
+        _pb_tensor_quant_raw("w_q", ONNX_INT8, [12, 8, 3, 3], i8_w_3x3.tobytes()),
+        i8_s_3x3, opset=19,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_INT8, [12], i8_zp_3x3.tobytes()),
+        axis=0, op_attrs=conv3x3_same_attrs, bias=i8_b_3x3,
     )
 
     i8_w_gemm = rng.integers(-64, 64, size=(24, 16), dtype=np.int8)
     i8_s_gemm = _canon_ne_norm(rng.uniform(0.008, 0.025, size=(24,)).astype("<f2"))
     i8_zp_gemm = rng.integers(-20, 21, size=(24,), dtype=np.int8)
     i8_b_gemm = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(24,)).astype("<f2"))
-    m_i8_gemm = _pb_model(
-        "i8_gemm_transb1",
-        [("x", [1, 16])],
-        [("y", [1, 24])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Gemm", "g0", ["x", "w_deq", "b"], ["y"], [_pb_attr_int("transB", 1)]),
-        ],
-        initializers=[("w_s", i8_s_gemm), ("b", i8_b_gemm)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_INT8, [24, 16], i8_w_gemm.tobytes()),
-            _pb_tensor_quant_raw("w_zp", ONNX_INT8, [24], i8_zp_gemm.tobytes()),
-        ],
-    )
-    run_and_record(
-        "INT8 static Gemm transB=1 asym ZP + bias [1,16]->[1,24]",
-        m_i8_gemm,
-        [("x", q_x_gemm)],
-        [1, 24],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT8 static Gemm transB=1 asym ZP + bias [1,16]->[1,24]", "i8_gemm_transb1",
+        q_x_gemm, [1, 24],
+        _pb_tensor_quant_raw("w_q", ONNX_INT8, [24, 16], i8_w_gemm.tobytes()),
+        i8_s_gemm, opset=19,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_INT8, [24], i8_zp_gemm.tobytes()),
+        axis=0, op="Gemm", bias=i8_b_gemm,
     )
 
     for act_tag, act_op, act_attrs, act_opset in [
@@ -2570,403 +2618,153 @@ def main() -> int:
         ("fused Conv+Gelu", "Gelu", [], 20),
         ("non-fused Conv+HardSigmoid(0.25)", "HardSigmoid", [_pb_attr_float("alpha", 0.25), _pb_attr_float("beta", 0.5)], 19),
     ]:
-        m_i8_act = _pb_model(
-            f"i8_1x1_{act_op.lower()}",
-            [("x", [1, 16, 4, 4])],
-            [("y", [1, 16, 4, 4])],
-            [
-                _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-                _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["c_out"], conv1x1_attrs),
-                _pb_node(act_op, "a0", ["c_out"], ["y"], act_attrs),
-            ],
-            initializers=[("w_s", i8_s_pc), ("b", i8_b_1x1)],
-            opset=act_opset,
-            extra_initializers=[
-                _pb_tensor_quant_raw("w_q", ONNX_INT8, [16, 16, 1, 1], i8_w_1x1.tobytes()),
-                _pb_tensor_quant_raw("w_zp", ONNX_INT8, [16], i8_zp_pc.tobytes()),
-            ],
-        )
-        run_and_record(
-            f"INT8 1x1 {act_tag} [1,16,4,4]",
-            m_i8_act,
-            [("x", q_x_1x1)],
-            [1, 16, 4, 4],
-            max_abs_limit=1.5e-2,
-            rmse_limit=4e-3,
-            expect_non_nan_flag=True,
+        _run_deq_case(
+            f"INT8 1x1 {act_tag} [1,16,4,4]", f"i8_1x1_{act_op.lower()}",
+            q_x_1x1, [1, 16, 4, 4], i8_wq_1x1, i8_s_pc, opset=act_opset,
+            w_zp_tensor=i8_wzp_pc, axis=0, bias=i8_b_1x1, act=(act_op, act_attrs),
         )
 
     # INT8 subnormal FP16 scale (0x0040 = 2^-18 -> scalePexp = 4)
     i8_s_sub = np.array([0x0040], dtype=np.uint16).view("<f2").reshape(())
     i8_b_sub = np.full((16,), 0x1000, dtype=np.uint16).view("<f2")
     q_x_sub = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 16, 2, 4)))
-    m_i8_sub = _pb_model(
-        "i8_subnormal_scale",
-        [("x", [1, 16, 2, 4])],
-        [("y", [1, 16, 2, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq"),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i8_s_sub), ("b", i8_b_sub)],
-        opset=19,
-        extra_initializers=[_pb_tensor_quant_raw("w_q", ONNX_INT8, [16, 16, 1, 1], i8_w_1x1.tobytes())],
-    )
-    run_and_record(
-        "INT8 1x1 Conv subnormal FP16 scale (scalePexp=4) [1,16,2,4]",
-        m_i8_sub,
-        [("x", q_x_sub)],
-        [1, 16, 2, 4],
-        max_abs_limit=2e-3,
-        rmse_limit=5e-4,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT8 1x1 Conv subnormal FP16 scale (scalePexp=4) [1,16,2,4]", "i8_subnormal_scale",
+        q_x_sub, [1, 16, 2, 4], i8_wq_1x1, i8_s_sub, opset=19,
+        bias=i8_b_sub, max_abs_limit=2e-3, rmse_limit=5e-4,
     )
 
     # 8b. UINT8 (DequantizeLinear): 1x1 (raw_data per-ch & int32_data per-tensor), 3x3, static Gemm
     u8_w_1x1 = rng.integers(64, 192, size=(16, 16, 1, 1), dtype=np.uint8)
     u8_zp_pc = rng.integers(112, 144, size=(16,), dtype=np.uint8)
-    m_u8_pc = _pb_model(
-        "u8_1x1_pc_raw",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i8_s_pc), ("b", i8_b_1x1)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_UINT8, [16, 16, 1, 1], u8_w_1x1.tobytes()),
-            _pb_tensor_quant_raw("w_zp", ONNX_UINT8, [16], u8_zp_pc.tobytes()),
-        ],
+    _run_deq_case(
+        "UINT8 1x1 Conv per-channel asym ZP + bias (raw_data) [1,16,4,4]", "u8_1x1_pc_raw",
+        q_x_1x1, [1, 16, 4, 4],
+        _pb_tensor_quant_raw("w_q", ONNX_UINT8, [16, 16, 1, 1], u8_w_1x1.tobytes()),
+        i8_s_pc, opset=19,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_UINT8, [16], u8_zp_pc.tobytes()),
+        axis=0, bias=i8_b_1x1,
     )
-    run_and_record(
-        "UINT8 1x1 Conv per-channel asym ZP + bias (raw_data) [1,16,4,4]",
-        m_u8_pc,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
-    )
-
-    m_u8_i32 = _pb_model(
-        "u8_1x1_pt_i32",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp"),
-            _pb_node("Conv", "c0", ["x", "w_deq"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i8_s_pt)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_int32("w_q", ONNX_UINT8, [16, 16, 1, 1], u8_w_1x1.ravel().tolist()),
-            _pb_tensor_quant_int32("w_zp", ONNX_UINT8, [1], [128]),
-        ],
-    )
-    run_and_record(
-        "UINT8 1x1 Conv per-tensor asym ZP (int32_data) [1,16,4,4]",
-        m_u8_i32,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "UINT8 1x1 Conv per-tensor asym ZP (int32_data) [1,16,4,4]", "u8_1x1_pt_i32",
+        q_x_1x1, [1, 16, 4, 4],
+        _pb_tensor_quant_int32("w_q", ONNX_UINT8, [16, 16, 1, 1], u8_w_1x1.ravel().tolist()),
+        i8_s_pt, opset=19,
+        w_zp_tensor=_pb_tensor_quant_int32("w_zp", ONNX_UINT8, [1], [128]),
     )
 
     u8_w_3x3 = rng.integers(80, 176, size=(12, 8, 3, 3), dtype=np.uint8)
     u8_zp_3x3 = rng.integers(116, 140, size=(12,), dtype=np.uint8)
-    m_u8_3x3 = _pb_model(
-        "u8_3x3_same_upper",
-        [("x", [1, 8, 6, 6])],
-        [("y", [1, 12, 6, 6])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv3x3_same_attrs),
-        ],
-        initializers=[("w_s", i8_s_3x3), ("b", i8_b_3x3)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_UINT8, [12, 8, 3, 3], u8_w_3x3.tobytes()),
-            _pb_tensor_quant_raw("w_zp", ONNX_UINT8, [12], u8_zp_3x3.tobytes()),
-        ],
-    )
-    run_and_record(
-        "UINT8 3x3 Conv SAME_UPPER asym ZP + bias [1,8,6,6]->[1,12,6,6]",
-        m_u8_3x3,
-        [("x", q_x_3x3)],
-        [1, 12, 6, 6],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "UINT8 3x3 Conv SAME_UPPER asym ZP + bias [1,8,6,6]->[1,12,6,6]", "u8_3x3_same_upper",
+        q_x_3x3, [1, 12, 6, 6],
+        _pb_tensor_quant_raw("w_q", ONNX_UINT8, [12, 8, 3, 3], u8_w_3x3.tobytes()),
+        i8_s_3x3, opset=19,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_UINT8, [12], u8_zp_3x3.tobytes()),
+        axis=0, op_attrs=conv3x3_same_attrs, bias=i8_b_3x3,
     )
 
     u8_w_gemm = rng.integers(64, 192, size=(24, 16), dtype=np.uint8)
     u8_zp_gemm = rng.integers(112, 144, size=(24,), dtype=np.uint8)
-    m_u8_gemm = _pb_model(
-        "u8_gemm_transb1",
-        [("x", [1, 16])],
-        [("y", [1, 24])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Gemm", "g0", ["x", "w_deq", "b"], ["y"], [_pb_attr_int("transB", 1)]),
-        ],
-        initializers=[("w_s", i8_s_gemm), ("b", i8_b_gemm)],
-        opset=19,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_UINT8, [24, 16], u8_w_gemm.tobytes()),
-            _pb_tensor_quant_raw("w_zp", ONNX_UINT8, [24], u8_zp_gemm.tobytes()),
-        ],
-    )
-    run_and_record(
-        "UINT8 static Gemm transB=1 asym ZP + bias [1,16]->[1,24]",
-        m_u8_gemm,
-        [("x", q_x_gemm)],
-        [1, 24],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "UINT8 static Gemm transB=1 asym ZP + bias [1,16]->[1,24]", "u8_gemm_transb1",
+        q_x_gemm, [1, 24],
+        _pb_tensor_quant_raw("w_q", ONNX_UINT8, [24, 16], u8_w_gemm.tobytes()),
+        i8_s_gemm, opset=19,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_UINT8, [24], u8_zp_gemm.tobytes()),
+        axis=0, op="Gemm", bias=i8_b_gemm,
     )
 
     # 8c. INT4 (DequantizeLinear opset 21): 1x1 sym & neg ZP (raw_data & packed int32_data),
     #     3x3, static Gemm, SOK Cout=768 > 512 + bias + Gelu
     i4_w_1x1 = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-8, 8, size=(16, 16, 1, 1))))
     i4_s_pc = _canon_ne_norm(rng.uniform(0.03, 0.09, size=(16,)).astype("<f2"))
+    i4_s_pt = _canon_ne_norm(np.array(0.0625, dtype="<f2"))
     i4_zp_neg = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-8, 4, size=(16,))))
+    i4_wq_1x1 = _pb_tensor_quant_raw("w_q", ONNX_INT4, [16, 16, 1, 1], i4_w_1x1)
 
-    m_i4_sym = _pb_model(
-        "i4_1x1_pc_sym",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i4_s_pc), ("b", i8_b_1x1)],
-        opset=21,
-        extra_initializers=[_pb_tensor_quant_raw("w_q", ONNX_INT4, [16, 16, 1, 1], i4_w_1x1)],
+    _run_deq_case(
+        "INT4 1x1 Conv per-channel sym + bias (LSB raw_data) [1,16,4,4]", "i4_1x1_pc_sym",
+        q_x_1x1, [1, 16, 4, 4], i4_wq_1x1, i4_s_pc, opset=21, axis=0, bias=i8_b_1x1,
     )
-    run_and_record(
-        "INT4 1x1 Conv per-channel sym + bias (LSB raw_data) [1,16,4,4]",
-        m_i4_sym,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT4 1x1 Conv per-channel neg ZP + bias (LSB raw_data) [1,16,4,4]", "i4_1x1_pc_negzp",
+        q_x_1x1, [1, 16, 4, 4], i4_wq_1x1, i4_s_pc, opset=21,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_INT4, [16], i4_zp_neg),
+        axis=0, bias=i8_b_1x1,
     )
-
-    m_i4_negzp = _pb_model(
-        "i4_1x1_pc_negzp",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i4_s_pc), ("b", i8_b_1x1)],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_INT4, [16, 16, 1, 1], i4_w_1x1),
-            _pb_tensor_quant_raw("w_zp", ONNX_INT4, [16], i4_zp_neg),
-        ],
-    )
-    run_and_record(
-        "INT4 1x1 Conv per-channel neg ZP + bias (LSB raw_data) [1,16,4,4]",
-        m_i4_negzp,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
-    )
-
-    m_i4_i32 = _pb_model(
-        "i4_1x1_pt_i32",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", block_size=0),
-            _pb_node("Conv", "c0", ["x", "w_deq"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", _canon_ne_norm(np.array(0.0625, dtype="<f2")))],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_int32("w_q", ONNX_INT4, [16, 16, 1, 1], list(i4_w_1x1)),
-            _pb_tensor_quant_int32("w_zp", ONNX_INT4, [1], [int(_signed4_to_nibbles(np.array([-3]))[0])]),
-        ],
-    )
-    run_and_record(
-        "INT4 1x1 Conv per-tensor neg ZP (packed int32_data) [1,16,4,4]",
-        m_i4_i32,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT4 1x1 Conv per-tensor neg ZP (packed int32_data) [1,16,4,4]", "i4_1x1_pt_i32",
+        q_x_1x1, [1, 16, 4, 4],
+        _pb_tensor_quant_int32("w_q", ONNX_INT4, [16, 16, 1, 1], list(i4_w_1x1)),
+        i4_s_pt, opset=21,
+        w_zp_tensor=_pb_tensor_quant_int32("w_zp", ONNX_INT4, [1], [int(_signed4_to_nibbles(np.array([-3]))[0])]),
+        block_size=0,
     )
 
     i4_w_3x3 = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-8, 8, size=(12, 8, 3, 3))))
     i4_s_3x3 = _canon_ne_norm(rng.uniform(0.02, 0.06, size=(12,)).astype("<f2"))
     i4_zp_3x3 = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-4, 4, size=(12,))))
-    m_i4_3x3 = _pb_model(
-        "i4_3x3_same_upper",
-        [("x", [1, 8, 6, 6])],
-        [("y", [1, 12, 6, 6])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv3x3_same_attrs),
-        ],
-        initializers=[("w_s", i4_s_3x3), ("b", i8_b_3x3)],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_INT4, [12, 8, 3, 3], i4_w_3x3),
-            _pb_tensor_quant_raw("w_zp", ONNX_INT4, [12], i4_zp_3x3),
-        ],
-    )
-    run_and_record(
-        "INT4 3x3 Conv SAME_UPPER neg ZP + bias [1,8,6,6]->[1,12,6,6]",
-        m_i4_3x3,
-        [("x", q_x_3x3)],
-        [1, 12, 6, 6],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT4 3x3 Conv SAME_UPPER neg ZP + bias [1,8,6,6]->[1,12,6,6]", "i4_3x3_same_upper",
+        q_x_3x3, [1, 12, 6, 6],
+        _pb_tensor_quant_raw("w_q", ONNX_INT4, [12, 8, 3, 3], i4_w_3x3),
+        i4_s_3x3, opset=21,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_INT4, [12], i4_zp_3x3),
+        axis=0, op_attrs=conv3x3_same_attrs, bias=i8_b_3x3,
     )
 
     i4_w_gemm = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-8, 8, size=(24, 16))))
     i4_s_gemm = _canon_ne_norm(rng.uniform(0.03, 0.09, size=(24,)).astype("<f2"))
     i4_zp_gemm = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-6, 6, size=(24,))))
-    m_i4_gemm = _pb_model(
-        "i4_gemm_transb1",
-        [("x", [1, 16])],
-        [("y", [1, 24])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Gemm", "g0", ["x", "w_deq", "b"], ["y"], [_pb_attr_int("transB", 1)]),
-        ],
-        initializers=[("w_s", i4_s_gemm), ("b", i8_b_gemm)],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_INT4, [24, 16], i4_w_gemm),
-            _pb_tensor_quant_raw("w_zp", ONNX_INT4, [24], i4_zp_gemm),
-        ],
-    )
-    run_and_record(
-        "INT4 static Gemm transB=1 neg ZP + bias [1,16]->[1,24]",
-        m_i4_gemm,
-        [("x", q_x_gemm)],
-        [1, 24],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT4 static Gemm transB=1 neg ZP + bias [1,16]->[1,24]", "i4_gemm_transb1",
+        q_x_gemm, [1, 24],
+        _pb_tensor_quant_raw("w_q", ONNX_INT4, [24, 16], i4_w_gemm),
+        i4_s_gemm, opset=21,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_INT4, [24], i4_zp_gemm),
+        axis=0, op="Gemm", bias=i8_b_gemm,
     )
 
     i4_w_sok = _pack_4bit_nibbles(_signed4_to_nibbles(rng.integers(-7, 8, size=(768, 16, 1, 1))))
     i4_s_sok = _canon_ne_norm(rng.uniform(0.03, 0.08, size=(768,)).astype("<f2"))
     i4_b_sok = _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(768,)).astype("<f2"))
-    m_i4_sok = _pb_model(
-        "i4_sok_768_gelu",
-        [("x", [1, 16, 1, 4])],
-        [("y", [1, 768, 1, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["c_out"], conv1x1_attrs),
-            _pb_node("Gelu", "g0", ["c_out"], ["y"]),
-        ],
-        initializers=[("w_s", i4_s_sok), ("b", i4_b_sok)],
-        opset=21,
-        extra_initializers=[_pb_tensor_quant_raw("w_q", ONNX_INT4, [768, 16, 1, 1], i4_w_sok)],
-    )
-    run_and_record(
-        "INT4 SOK Cout=768 1x1 Conv + bias + Gelu [1,16,1,4]->[1,768,1,4]",
-        m_i4_sok,
-        [("x", q_x_sok)],
-        [1, 768, 1, 4],
-        max_abs_limit=2e-2,
-        rmse_limit=5e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "INT4 SOK Cout=768 1x1 Conv + bias + Gelu [1,16,1,4]->[1,768,1,4]", "i4_sok_768_gelu",
+        q_x_sok, [1, 768, 1, 4],
+        _pb_tensor_quant_raw("w_q", ONNX_INT4, [768, 16, 1, 1], i4_w_sok),
+        i4_s_sok, opset=21, axis=0, bias=i4_b_sok, act=("Gelu", []),
+        max_abs_limit=2e-2, rmse_limit=5e-3,
     )
 
     # 8d. UINT4 (DequantizeLinear opset 21): 1x1 (raw_data & packed int32_data), static Gemm
     u4_w_1x1 = _pack_4bit_nibbles(rng.integers(0, 16, size=(16, 16, 1, 1), dtype=np.uint8))
     u4_zp_pc = _pack_4bit_nibbles(rng.integers(4, 12, size=(16,), dtype=np.uint8))
-    m_u4_pc = _pb_model(
-        "u4_1x1_pc_raw",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_deq", "b"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", i4_s_pc), ("b", i8_b_1x1)],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_UINT4, [16, 16, 1, 1], u4_w_1x1),
-            _pb_tensor_quant_raw("w_zp", ONNX_UINT4, [16], u4_zp_pc),
-        ],
+    _run_deq_case(
+        "UINT4 1x1 Conv per-channel asym ZP + bias (LSB raw_data) [1,16,4,4]", "u4_1x1_pc_raw",
+        q_x_1x1, [1, 16, 4, 4],
+        _pb_tensor_quant_raw("w_q", ONNX_UINT4, [16, 16, 1, 1], u4_w_1x1),
+        i4_s_pc, opset=21,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_UINT4, [16], u4_zp_pc),
+        axis=0, bias=i8_b_1x1,
     )
-    run_and_record(
-        "UINT4 1x1 Conv per-channel asym ZP + bias (LSB raw_data) [1,16,4,4]",
-        m_u4_pc,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
-    )
-
-    m_u4_i32 = _pb_model(
-        "u4_1x1_pt_i32",
-        [("x", [1, 16, 4, 4])],
-        [("y", [1, 16, 4, 4])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp"),
-            _pb_node("Conv", "c0", ["x", "w_deq"], ["y"], conv1x1_attrs),
-        ],
-        initializers=[("w_s", _canon_ne_norm(np.array(0.0625, dtype="<f2")))],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_int32("w_q", ONNX_UINT4, [16, 16, 1, 1], list(u4_w_1x1)),
-            _pb_tensor_quant_int32("w_zp", ONNX_UINT4, [1], [8]),
-        ],
-    )
-    run_and_record(
-        "UINT4 1x1 Conv per-tensor asym ZP (packed int32_data) [1,16,4,4]",
-        m_u4_i32,
-        [("x", q_x_1x1)],
-        [1, 16, 4, 4],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "UINT4 1x1 Conv per-tensor asym ZP (packed int32_data) [1,16,4,4]", "u4_1x1_pt_i32",
+        q_x_1x1, [1, 16, 4, 4],
+        _pb_tensor_quant_int32("w_q", ONNX_UINT4, [16, 16, 1, 1], list(u4_w_1x1)),
+        i4_s_pt, opset=21,
+        w_zp_tensor=_pb_tensor_quant_int32("w_zp", ONNX_UINT4, [1], [8]),
     )
 
     u4_w_gemm = _pack_4bit_nibbles(rng.integers(0, 16, size=(24, 16), dtype=np.uint8))
     u4_zp_gemm = _pack_4bit_nibbles(rng.integers(4, 12, size=(24,), dtype=np.uint8))
-    m_u4_gemm = _pb_model(
-        "u4_gemm_transb1",
-        [("x", [1, 16])],
-        [("y", [1, 24])],
-        [
-            _pb_dequant_node("dq0", "w_q", "w_s", "w_deq", w_zp="w_zp", axis=0),
-            _pb_node("Gemm", "g0", ["x", "w_deq", "b"], ["y"], [_pb_attr_int("transB", 1)]),
-        ],
-        initializers=[("w_s", i4_s_gemm), ("b", i8_b_gemm)],
-        opset=21,
-        extra_initializers=[
-            _pb_tensor_quant_raw("w_q", ONNX_UINT4, [24, 16], u4_w_gemm),
-            _pb_tensor_quant_raw("w_zp", ONNX_UINT4, [24], u4_zp_gemm),
-        ],
-    )
-    run_and_record(
-        "UINT4 static Gemm transB=1 asym ZP + bias [1,16]->[1,24]",
-        m_u4_gemm,
-        [("x", q_x_gemm)],
-        [1, 24],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_deq_case(
+        "UINT4 static Gemm transB=1 asym ZP + bias [1,16]->[1,24]", "u4_gemm_transb1",
+        q_x_gemm, [1, 24],
+        _pb_tensor_quant_raw("w_q", ONNX_UINT4, [24, 16], u4_w_gemm),
+        i4_s_gemm, opset=21,
+        w_zp_tensor=_pb_tensor_quant_raw("w_zp", ONNX_UINT4, [24], u4_zp_gemm),
+        axis=0, op="Gemm", bias=i8_b_gemm,
     )
 
     # 8e. Palettized pal1, pal2, pal4, pal6, pal8 (Cast->Gather & direct INT64 Gather):
@@ -2983,342 +2781,100 @@ def main() -> int:
         n_ent = 1 << pal_bits
         cb = _canon_ne_norm(rng.uniform(-0.35, 0.35, size=(n_ent,)).astype("<f2"))
         idx_u8 = rng.integers(0, n_ent, size=(16, 16, 1, 1), dtype=np.uint8)
-        pal_inits: List[Tuple[str, np.ndarray]] = [("cb", cb)]
-        conv_ins = ["x", "w_pal"]
-        if has_bias:
-            pal_inits.append(("b", i8_b_1x1))
-            conv_ins.append("b")
-        pal_extra: List[bytes] = []
-        pal_nodes: List[bytes] = []
         if via_cast:
             if pal_bits <= 4:
                 packed = _pack_4bit_nibbles(idx_u8)
-                if use_i32:
-                    pal_extra.append(_pb_tensor_quant_int32("idx_q", ONNX_UINT4, [16, 16, 1, 1], list(packed)))
-                else:
-                    pal_extra.append(_pb_tensor_quant_raw("idx_q", ONNX_UINT4, [16, 16, 1, 1], packed))
+                idx_t = (
+                    _pb_tensor_quant_int32("idx_q", ONNX_UINT4, [16, 16, 1, 1], list(packed))
+                    if use_i32
+                    else _pb_tensor_quant_raw("idx_q", ONNX_UINT4, [16, 16, 1, 1], packed)
+                )
                 opset_p = 21
             else:
-                if use_i32:
-                    pal_extra.append(_pb_tensor_quant_int32("idx_q", ONNX_UINT8, [16, 16, 1, 1], idx_u8.ravel().tolist()))
-                else:
-                    pal_extra.append(_pb_tensor_quant_raw("idx_q", ONNX_UINT8, [16, 16, 1, 1], idx_u8.tobytes()))
+                idx_t = (
+                    _pb_tensor_quant_int32("idx_q", ONNX_UINT8, [16, 16, 1, 1], idx_u8.ravel().tolist())
+                    if use_i32
+                    else _pb_tensor_quant_raw("idx_q", ONNX_UINT8, [16, 16, 1, 1], idx_u8.tobytes())
+                )
                 opset_p = 19
-            pal_nodes.append(_pb_cast_i64_node("cast0", "idx_q", "idx_i64", saturate=1 if pal_bits == 1 else None))
-            pal_nodes.append(_pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0))
+            g_axis = 0
         else:
-            pal_extra.append(_pb_tensor_i64("idx_i64", idx_u8.ravel().tolist(), dims=[16, 16, 1, 1]))
-            pal_nodes.append(_pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=-1))
+            idx_t = _pb_tensor_i64("idx_i64", idx_u8.ravel().tolist(), dims=[16, 16, 1, 1])
             opset_p = 19
-        pal_nodes.append(_pb_node("Conv", "c0", conv_ins, ["y"], conv1x1_attrs))
-        m_pal = _pb_model(
-            f"pal{pal_bits}_1x1",
-            [("x", [1, 16, 4, 4])],
-            [("y", [1, 16, 4, 4])],
-            pal_nodes,
-            initializers=pal_inits,
-            opset=opset_p,
-            extra_initializers=pal_extra,
-        )
-        run_and_record(
-            f"{tag} [1,16,4,4]",
-            m_pal,
-            [("x", q_x_1x1)],
-            [1, 16, 4, 4],
-            max_abs_limit=1.5e-2,
-            rmse_limit=4e-3,
-            expect_non_nan_flag=True,
+            g_axis = -1
+        _run_pal_case(
+            f"{tag} [1,16,4,4]", f"pal{pal_bits}_1x1",
+            q_x_1x1, [1, 16, 4, 4], cb, idx_t, opset=opset_p,
+            via_cast=via_cast, saturate=1 if (via_cast and pal_bits == 1) else None,
+            gather_axis=g_axis, bias=i8_b_1x1 if has_bias else None,
         )
 
     # Palettized 3x3 Conv (pal4 SAME_UPPER + bias, pal6 NOTSET pad=1)
     cb_pal4 = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(16,)).astype("<f2"))
     idx_pal4_3x3 = _pack_4bit_nibbles(rng.integers(0, 16, size=(12, 8, 3, 3), dtype=np.uint8))
-    m_pal4_3x3 = _pb_model(
-        "pal4_3x3_same_upper",
-        [("x", [1, 8, 6, 6])],
-        [("y", [1, 12, 6, 6])],
-        [
-            _pb_cast_i64_node("cast0", "idx_q", "idx_i64"),
-            _pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_pal", "b"], ["y"], conv3x3_same_attrs),
-        ],
-        initializers=[("cb", cb_pal4), ("b", i8_b_3x3)],
-        opset=21,
-        extra_initializers=[_pb_tensor_quant_raw("idx_q", ONNX_UINT4, [12, 8, 3, 3], idx_pal4_3x3)],
-    )
-    run_and_record(
-        "pal4 3x3 Conv SAME_UPPER + bias [1,8,6,6]->[1,12,6,6]",
-        m_pal4_3x3,
-        [("x", q_x_3x3)],
-        [1, 12, 6, 6],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_pal_case(
+        "pal4 3x3 Conv SAME_UPPER + bias [1,8,6,6]->[1,12,6,6]", "pal4_3x3_same_upper",
+        q_x_3x3, [1, 12, 6, 6], cb_pal4,
+        _pb_tensor_quant_raw("idx_q", ONNX_UINT4, [12, 8, 3, 3], idx_pal4_3x3),
+        opset=21, op_attrs=conv3x3_same_attrs, bias=i8_b_3x3,
     )
 
     cb_pal6 = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(64,)).astype("<f2"))
     idx_pal6_3x3 = rng.integers(0, 64, size=(12, 8, 3, 3), dtype=np.uint8)
-    m_pal6_3x3 = _pb_model(
-        "pal6_3x3_pad1",
-        [("x", [1, 8, 6, 6])],
-        [("y", [1, 12, 6, 6])],
-        [
-            _pb_cast_i64_node("cast0", "idx_q", "idx_i64"),
-            _pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_pal"], ["y"], [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_ints("pads", [1, 1, 1, 1])]),
-        ],
-        initializers=[("cb", cb_pal6)],
-        opset=19,
-        extra_initializers=[_pb_tensor_quant_raw("idx_q", ONNX_UINT8, [12, 8, 3, 3], idx_pal6_3x3.tobytes())],
-    )
-    run_and_record(
-        "pal6 3x3 Conv NOTSET pad=1 [1,8,6,6]->[1,12,6,6]",
-        m_pal6_3x3,
-        [("x", q_x_3x3)],
-        [1, 12, 6, 6],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_pal_case(
+        "pal6 3x3 Conv NOTSET pad=1 [1,8,6,6]->[1,12,6,6]", "pal6_3x3_pad1",
+        q_x_3x3, [1, 12, 6, 6], cb_pal6,
+        _pb_tensor_quant_raw("idx_q", ONNX_UINT8, [12, 8, 3, 3], idx_pal6_3x3.tobytes()),
+        opset=19, op_attrs=conv3x3_pad1_attrs,
     )
 
     # Palettized static Gemm (pal4 via Cast->Gather + bias, pal8 via direct INT64 Gather)
     idx_pal4_gemm = _pack_4bit_nibbles(rng.integers(0, 16, size=(24, 16), dtype=np.uint8))
-    m_pal4_gemm = _pb_model(
-        "pal4_gemm",
-        [("x", [1, 16])],
-        [("y", [1, 24])],
-        [
-            _pb_cast_i64_node("cast0", "idx_q", "idx_i64"),
-            _pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0),
-            _pb_node("Gemm", "g0", ["x", "w_pal", "b"], ["y"], [_pb_attr_int("transB", 1)]),
-        ],
-        initializers=[("cb", cb_pal4), ("b", i8_b_gemm)],
-        opset=21,
-        extra_initializers=[_pb_tensor_quant_raw("idx_q", ONNX_UINT4, [24, 16], idx_pal4_gemm)],
-    )
-    run_and_record(
-        "pal4 static Gemm transB=1 Cast(UINT4->INT64)->Gather + bias [1,16]->[1,24]",
-        m_pal4_gemm,
-        [("x", q_x_gemm)],
-        [1, 24],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_pal_case(
+        "pal4 static Gemm transB=1 Cast(UINT4->INT64)->Gather + bias [1,16]->[1,24]", "pal4_gemm",
+        q_x_gemm, [1, 24], cb_pal4,
+        _pb_tensor_quant_raw("idx_q", ONNX_UINT4, [24, 16], idx_pal4_gemm),
+        opset=21, op="Gemm", bias=i8_b_gemm,
     )
 
     cb_pal8 = _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(256,)).astype("<f2"))
     idx_pal8_gemm = rng.integers(0, 256, size=(24, 16), dtype=np.int64)
-    m_pal8_gemm = _pb_model(
-        "pal8_gemm_i64",
-        [("x", [1, 16])],
-        [("y", [1, 24])],
-        [
-            _pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0),
-            _pb_node("Gemm", "g0", ["x", "w_pal", "b"], ["y"], [_pb_attr_int("transB", 1)]),
-        ],
-        initializers=[("cb", cb_pal8), ("b", i8_b_gemm)],
-        opset=19,
-        extra_initializers=[_pb_tensor_i64("idx_i64", idx_pal8_gemm.ravel().tolist(), dims=[24, 16])],
-    )
-    run_and_record(
-        "pal8 static Gemm transB=1 direct INT64 Gather + bias [1,16]->[1,24]",
-        m_pal8_gemm,
-        [("x", q_x_gemm)],
-        [1, 24],
-        max_abs_limit=1.5e-2,
-        rmse_limit=4e-3,
-        expect_non_nan_flag=True,
+    _run_pal_case(
+        "pal8 static Gemm transB=1 direct INT64 Gather + bias [1,16]->[1,24]", "pal8_gemm_i64",
+        q_x_gemm, [1, 24], cb_pal8,
+        _pb_tensor_i64("idx_i64", idx_pal8_gemm.ravel().tolist(), dims=[24, 16]),
+        opset=19, via_cast=False, op="Gemm", bias=i8_b_gemm,
     )
 
     # Palettized fused Conv+Relu, Conv+Gelu, and 1-op fused pal4 Conv+HardSigmoid(0.25)
     idx_pal4_1x1 = _pack_4bit_nibbles(rng.integers(0, 16, size=(16, 16, 1, 1), dtype=np.uint8))
+    idx_pal4_1x1_t = _pb_tensor_quant_raw("idx_q", ONNX_UINT4, [16, 16, 1, 1], idx_pal4_1x1)
     for act_tag, act_op, act_attrs in [
         ("fused Conv+Relu", "Relu", []),
         ("fused Conv+Gelu", "Gelu", []),
         ("1-op fused Conv+HardSigmoid(0.25)", "HardSigmoid", [_pb_attr_float("alpha", 0.25), _pb_attr_float("beta", 0.5)]),
     ]:
-        m_pal4_act = _pb_model(
-            f"pal4_1x1_{act_op.lower()}",
-            [("x", [1, 16, 4, 4])],
-            [("y", [1, 16, 4, 4])],
-            [
-                _pb_cast_i64_node("cast0", "idx_q", "idx_i64"),
-                _pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0),
-                _pb_node("Conv", "c0", ["x", "w_pal", "b"], ["c_out"], conv1x1_attrs),
-                _pb_node(act_op, "a0", ["c_out"], ["y"], act_attrs),
-            ],
-            initializers=[("cb", cb_pal4), ("b", i8_b_1x1)],
-            opset=21,
-            extra_initializers=[_pb_tensor_quant_raw("idx_q", ONNX_UINT4, [16, 16, 1, 1], idx_pal4_1x1)],
-        )
-        run_and_record(
-            f"pal4 1x1 {act_tag} + bias [1,16,4,4]",
-            m_pal4_act,
-            [("x", q_x_1x1)],
-            [1, 16, 4, 4],
-            max_abs_limit=1.5e-2,
-            rmse_limit=4e-3,
-            expect_non_nan_flag=True,
+        _run_pal_case(
+            f"pal4 1x1 {act_tag} + bias [1,16,4,4]", f"pal4_1x1_{act_op.lower()}",
+            q_x_1x1, [1, 16, 4, 4], cb_pal4, idx_pal4_1x1_t,
+            opset=21, bias=i8_b_1x1, act=(act_op, act_attrs),
         )
 
     # Palettized SOK Cout=768 > 512: pal4 1x1 Conv + bias + Gelu
     idx_pal4_sok = _pack_4bit_nibbles(rng.integers(0, 16, size=(768, 16, 1, 1), dtype=np.uint8))
-    m_pal4_sok = _pb_model(
-        "pal4_sok_768_gelu",
-        [("x", [1, 16, 1, 4])],
-        [("y", [1, 768, 1, 4])],
-        [
-            _pb_cast_i64_node("cast0", "idx_q", "idx_i64"),
-            _pb_gather_node("gath0", "cb", "idx_i64", "w_pal", axis=0),
-            _pb_node("Conv", "c0", ["x", "w_pal", "b"], ["c_out"], conv1x1_attrs),
-            _pb_node("Gelu", "g0", ["c_out"], ["y"]),
-        ],
-        initializers=[("cb", cb_pal4), ("b", i4_b_sok)],
-        opset=21,
-        extra_initializers=[_pb_tensor_quant_raw("idx_q", ONNX_UINT4, [768, 16, 1, 1], idx_pal4_sok)],
-    )
-    run_and_record(
-        "pal4 SOK Cout=768 1x1 Conv + bias + Gelu [1,16,1,4]->[1,768,1,4]",
-        m_pal4_sok,
-        [("x", q_x_sok)],
-        [1, 768, 1, 4],
-        max_abs_limit=2e-2,
-        rmse_limit=5e-3,
-        expect_non_nan_flag=True,
+    _run_pal_case(
+        "pal4 SOK Cout=768 1x1 Conv + bias + Gelu [1,16,1,4]->[1,768,1,4]", "pal4_sok_768_gelu",
+        q_x_sok, [1, 768, 1, 4], cb_pal4,
+        _pb_tensor_quant_raw("idx_q", ONNX_UINT4, [768, 16, 1, 1], idx_pal4_sok),
+        opset=21, bias=i4_b_sok, act=("Gelu", []), max_abs_limit=2e-2, rmse_limit=5e-3,
     )
 
     # 8f. Compact 1-block quantized channels-first ViT (INT8, INT4, and PAL4) end-to-end vs ORT FP16
-    def _build_quant_vit1(quant_mode: str) -> bytes:
-        qv_inits: List[Tuple[str, np.ndarray]] = []
-        qv_extra: List[bytes] = [
-            _pb_tensor_i64("axes_ch1", [1]),
-            _pb_tensor_i64("slice_ax_h", [2]),
-            _pb_tensor_i64("slice_ax_w", [3]),
-            _pb_tensor_i64("slice_step1", [1]),
-            _pb_tensor_i64("sh_heads", [1, 3, 8, 17]),
-            _pb_tensor_i64("sh_flat", [1, 24, 1, 17]),
-            _pb_tensor_i64("sh_cls_2d", [1, 24]),
-        ] + [_pb_tensor_i64(f"idx_{i}", [i]) for i in range(5)]
-        qv_nodes: List[bytes] = []
-
-        qv_inits += [
-            ("ln_eps", _canon_ne_norm(np.array([1e-3], dtype="<f2"))),
-            ("qk_scale", _canon_ne_norm(np.array([8.0 ** -0.5], dtype="<f2"))),
-            ("patch_w1", _canon_ne_norm(rng.uniform(-0.35, 0.35, size=(12, 3, 2, 2)))),
-            ("patch_b1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(12,)))),
-            ("patch_w2", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(24, 12, 2, 2)))),
-            ("patch_b2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
-            ("cls_token", _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(1, 24, 1, 1)))),
-            ("pos_embed", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(1, 24, 1, 17)))),
-        ]
-
-        def _add_qweight(wname: str, w_f32: np.ndarray) -> str:
-            dims = list(w_f32.shape)
-            if quant_mode == "int8":
-                q, s = _quantize_sym_per_ch(w_f32, 127)
-                qv_extra.append(_pb_tensor_quant_raw(f"{wname}_q", ONNX_INT8, dims, q.astype(np.int8).tobytes()))
-                qv_inits.append((f"{wname}_s", s))
-                qv_nodes.append(_pb_dequant_node(f"dq_{wname}", f"{wname}_q", f"{wname}_s", wname, axis=0))
-            elif quant_mode == "int4":
-                q, s = _quantize_sym_per_ch(w_f32, 7)
-                qv_extra.append(_pb_tensor_quant_raw(f"{wname}_q", ONNX_INT4, dims, _pack_4bit_nibbles(_signed4_to_nibbles(q))))
-                qv_inits.append((f"{wname}_s", s))
-                qv_nodes.append(_pb_dequant_node(f"dq_{wname}", f"{wname}_q", f"{wname}_s", wname, axis=0))
-            elif quant_mode == "pal4":
-                cb, idx = _palettize_k(w_f32, 16)
-                qv_inits.append((f"{wname}_cb", cb))
-                qv_extra.append(_pb_tensor_quant_raw(f"{wname}_idx_q", ONNX_UINT4, dims, _pack_4bit_nibbles(idx)))
-                qv_nodes.append(_pb_cast_i64_node(f"cast_{wname}", f"{wname}_idx_q", f"{wname}_idx"))
-                qv_nodes.append(_pb_gather_node(f"gath_{wname}", f"{wname}_cb", f"{wname}_idx", wname, axis=0))
-            else:
-                raise ValueError(quant_mode)
-            return wname
-
-        def _emit_qln(pfx: str, inp: str, out: str) -> None:
-            g_nm, b_nm = f"{pfx}_g", f"{pfx}_b"
-            qv_inits.append((g_nm, _canon_ne_norm(rng.uniform(0.8, 1.2, size=(1, 24, 1, 1)))))
-            qv_inits.append((b_nm, _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(1, 24, 1, 1)))))
-            qv_nodes.extend([
-                _pb_node("ReduceMean", f"{pfx}_rm1", [inp, "axes_ch1"], [f"{pfx}_m"], [_pb_attr_int("keepdims", 1)]),
-                _pb_node("Sub", f"{pfx}_sub", [inp, f"{pfx}_m"], [f"{pfx}_d"]),
-                _pb_node("Mul", f"{pfx}_sq", [f"{pfx}_d", f"{pfx}_d"], [f"{pfx}_d2"]),
-                _pb_node("ReduceMean", f"{pfx}_rm2", [f"{pfx}_d2", "axes_ch1"], [f"{pfx}_v"], [_pb_attr_int("keepdims", 1)]),
-                _pb_node("Add", f"{pfx}_eps", [f"{pfx}_v", "ln_eps"], [f"{pfx}_ve"]),
-                _pb_node("Sqrt", f"{pfx}_sqrt", [f"{pfx}_ve"], [f"{pfx}_std"]),
-                _pb_node("Reciprocal", f"{pfx}_rcp", [f"{pfx}_std"], [f"{pfx}_inv"]),
-                _pb_node("Mul", f"{pfx}_norm", [f"{pfx}_d", f"{pfx}_inv"], [f"{pfx}_n"]),
-                _pb_node("Mul", f"{pfx}_sc", [f"{pfx}_n", g_nm], [f"{pfx}_s"]),
-                _pb_node("Add", f"{pfx}_bi", [f"{pfx}_s", b_nm], [out]),
-            ])
-
-        qv_nodes.append(_pb_node("Conv", "p1", ["input", "patch_w1", "patch_b1"], ["ps1"], conv2x2_attrs))
-        qv_nodes.append(_pb_node("Conv", "p2", ["ps1", "patch_w2", "patch_b2"], ["pgrid"], conv2x2_attrs))
-        r_names = []
-        for r in range(4):
-            rn = f"prow_{r}"
-            qv_nodes.append(_pb_node("Slice", f"psl_{r}", ["pgrid", f"idx_{r}", f"idx_{r + 1}", "slice_ax_h", "slice_step1"], [rn]))
-            r_names.append(rn)
-        qv_nodes.append(_pb_node("Concat", "cat_cls", ["cls_token"] + r_names, ["tok0"], [_pb_attr_int("axis", 3)]))
-        qv_nodes.append(_pb_node("Add", "add_pos", ["tok0", "pos_embed"], ["x0"]))
-
-        _emit_qln("ln1", "x0", "ln1_out")
-        for tag in ("q", "k", "v"):
-            wn = _add_qweight(f"w_{tag}", rng.uniform(-0.25, 0.25, size=(24, 24, 1, 1)).astype(np.float32))
-            qv_inits.append((f"b_{tag}", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))))
-            qv_nodes.append(_pb_node("Conv", f"c_{tag}", ["ln1_out", wn, f"b_{tag}"], [f"{tag}_p"], conv1x1_attrs))
-            qv_nodes.append(_pb_node("Reshape", f"r_{tag}", [f"{tag}_p", "sh_heads"], [f"{tag}_h"]))
-
-        qv_nodes.extend([
-            _pb_node("Transpose", "tr_q", ["q_h"], ["q_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
-            _pb_node("MatMul", "mm_qk", ["q_t", "k_h"], ["qk"]),
-            _pb_node("Mul", "sc_qk", ["qk", "qk_scale"], ["qks"]),
-            _pb_node("Softmax", "sm_attn", ["qks"], ["attn"], [_pb_attr_int("axis", -1)]),
-            _pb_node("Transpose", "tr_v", ["v_h"], ["v_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
-            _pb_node("MatMul", "mm_av", ["attn", "v_t"], ["av_t"]),
-            _pb_node("Transpose", "tr_av", ["av_t"], ["av_h"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
-            _pb_node("Reshape", "r_av", ["av_h", "sh_flat"], ["av_flat"]),
-        ])
-        w_out = _add_qweight("w_out", rng.uniform(-0.25, 0.25, size=(24, 24, 1, 1)).astype(np.float32))
-        w_fc1 = _add_qweight("w_fc1", rng.uniform(-0.25, 0.25, size=(48, 24, 1, 1)).astype(np.float32))
-        w_fc2 = _add_qweight("w_fc2", rng.uniform(-0.2, 0.2, size=(24, 48, 1, 1)).astype(np.float32))
-        w_head = _add_qweight("w_head", rng.uniform(-0.3, 0.3, size=(10, 24)).astype(np.float32))
-        qv_inits += [
-            ("b_out", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
-            ("b_fc1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(48,)))),
-            ("b_fc2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(24,)))),
-            ("b_head", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(10,)))),
-        ]
-        qv_nodes.append(_pb_node("Conv", "c_out", ["av_flat", w_out, "b_out"], ["attn_out"], conv1x1_attrs))
-        qv_nodes.append(_pb_node("Add", "res1", ["x0", "attn_out"], ["x1"]))
-
-        _emit_qln("ln2", "x1", "ln2_out")
-        qv_nodes.extend([
-            _pb_node("Conv", "fc1", ["ln2_out", w_fc1, "b_fc1"], ["m1"], conv1x1_attrs),
-            _pb_node("Gelu", "gelu", ["m1"], ["m2"]),
-            _pb_node("Conv", "fc2", ["m2", w_fc2, "b_fc2"], ["mout"], conv1x1_attrs),
-            _pb_node("Add", "res2", ["x1", "mout"], ["x2"]),
-        ])
-        _emit_qln("lnf", "x2", "lnf_out")
-        qv_nodes.extend([
-            _pb_node("Slice", "sl_cls", ["lnf_out", "idx_0", "idx_1", "slice_ax_w", "slice_step1"], ["cls_4d"]),
-            _pb_node("Reshape", "r_cls", ["cls_4d", "sh_cls_2d"], ["cls_2d"]),
-            _pb_node("Gemm", "head", ["cls_2d", w_head, "b_head"], ["logits"], [_pb_attr_int("transB", 1)]),
-        ])
-        return _pb_model(
-            f"vit_1block_cf_{quant_mode}",
-            [("input", [1, 3, 16, 16])],
-            [("logits", [1, 10])],
-            qv_nodes,
-            initializers=qv_inits,
-            opset=21,
-            extra_initializers=qv_extra,
-        )
-
     for qmode in ("int8", "int4", "pal4"):
         qvx = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 3, 16, 16)))
         run_and_record(
             f"Compact 1-Block Quantized ViT ({qmode.upper()}) [1,3,16,16]->[1,10]",
-            _build_quant_vit1(qmode),
+            _build_vit1(qmode),
             [("input", qvx)],
             [1, 10],
             max_abs_limit=4e-2,
