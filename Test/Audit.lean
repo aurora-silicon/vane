@@ -1206,7 +1206,8 @@ def cliEmitSanctionedPublic : List CliEmitSpec := [
     params := [
       .exactConst `System.FilePath,
       .exactConst `Vane.UnifiedChain.VerifiedUnifiedChain,
-      .optConst `Vane.UnifiedChain.ChainVerificationLabel
+      .optConst `Vane.UnifiedChain.ChainVerificationLabel,
+      .optConst `Bool
     ]
     ret := .ioNatString }
 ]
@@ -2030,9 +2031,12 @@ def boundariesSelfTest : Except String Unit := do
   let cOptVerLabel :=
     Expr.app (Expr.app (Expr.const ``optParam [Level.succ Level.zero]) cVerLabel)
       (Expr.const `Vane.UnifiedChain.ChainVerificationLabel.semantic [])
+  let cOptBool :=
+    Expr.app (Expr.app (Expr.const ``optParam [Level.succ Level.zero]) (Expr.const ``Bool []))
+      (Expr.const ``Bool.false [])
   let validEmitPublic : Array (Name × Expr) := #[
     (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel cIONatString)))
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel (mkArrow cOptBool cIONatString))))
   ]
   assertNoErr "Emit public API valid" (checkCliEmitPublicPure validEmitPublic false)
   assertErrContains "Emit export alias rejected"
@@ -2051,21 +2055,21 @@ def boundariesSelfTest : Except String Unit := do
     "unauthorized public declaration `Vane.Cli.writeHwxSealedChain`"
   assertErrContains "Emit extra RawBuf param rejected"
     (checkCliEmitPublicPure (validEmitPublic.set! 0 (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel
-        (mkArrow (Expr.const `Vane.Cli.RawBuf []) cIONatString))))) false)
-    "has 4 parameter(s), expected exactly 3"
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel (mkArrow cOptBool
+        (mkArrow (Expr.const `Vane.Cli.RawBuf []) cIONatString)))))) false)
+    "has 5 parameter(s), expected exactly 4"
   assertErrContains "Emit missing sealed token rejected"
     (checkCliEmitPublicPure (validEmitPublic.set! 0 (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow cString (mkArrow cOptVerLabel cIONatString)))) false)
+      mkArrow cFilePath (mkArrow cString (mkArrow cOptVerLabel (mkArrow cOptBool cIONatString))))) false)
     "parameter #2 does not match pinned type `Vane.UnifiedChain.VerifiedUnifiedChain`"
   assertErrContains "Emit higher-order return type rejected"
     (checkCliEmitPublicPure (validEmitPublic.set! 0 (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel
-        (Expr.app (Expr.const ``IO []) (mkArrow cByteArray cIOUnit)))))) false)
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel (mkArrow cOptBool
+        (Expr.app (Expr.const ``IO []) (mkArrow cByteArray cIOUnit))))))) false)
     "return type does not match pinned `IO (Nat × String)`"
   assertErrContains "Emit wrong IO Unit return type rejected"
     (checkCliEmitPublicPure (validEmitPublic.set! 0 (`Vane.Cli.writeVerifiedUnifiedChain,
-      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel cIOUnit)))) false)
+      mkArrow cFilePath (mkArrow cUnified (mkArrow cOptVerLabel (mkArrow cOptBool cIOUnit))))) false)
     "return type does not match pinned `IO (Nat × String)`"
 
   -- 7. On-disk Vane/**/*.lean coverage check

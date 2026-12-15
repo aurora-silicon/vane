@@ -17,7 +17,8 @@ private def usage : String :=
   "Usage:\n" ++
   "  vane compile-onnx --target <h16|h17> --model <path> [--placement auto|l2|dram]\n" ++
   "                    [--strip-height <off|auto|N>] [--partition <off|auto|N>]\n" ++
-  "                    [--spatial-tile <off|GyxGx>] [--allow-w-strip] --out-dir <dir>\n" ++
+  "                    [--spatial-tile <off|GyxGx>] [--allow-w-strip]\n" ++
+  "                    [--emit-sections] --out-dir <dir>\n" ++
   "  vane validate --hwx <path> [--check-tasks]\n" ++
   "  vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>\n"
 
@@ -80,6 +81,7 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let mut partitionMode : PartitionMode := .off
   let mut spatialTileMode : SpatialTileMode := .off
   let mut allowWStrip : Bool := false
+  let mut emitSections : Bool := false
   let mut outDir? : Option String := none
   let mut rest := args
 
@@ -126,6 +128,8 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--allow-w-strip" :: tl =>
       allowWStrip := true; rest := tl
+    | "--emit-sections" :: tl =>
+      emitSections := true; rest := tl
     | "--out-dir" :: tl =>
       match requireArgVal "--out-dir" tl with
       | .ok (v, tl') => outDir? := some v; rest := tl'
@@ -176,7 +180,7 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
       return 1
 
   let (totalHwx, tasksStr) ← try
-    writeVerifiedUnifiedChain (System.FilePath.mk outDir) chain .semantic
+    writeVerifiedUnifiedChain (System.FilePath.mk outDir) chain .semantic emitSections
   catch e =>
     IO.eprintln s!"error: failed to write compiled outputs to '{outDir}': {e}"
     return 1

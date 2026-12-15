@@ -52,10 +52,16 @@ private def renderSurfacesJson (surfaces : Array ValidatedSurface) : String :=
   String.intercalate ",\n" surfaceItems
 
 private def writeBundleFiles
-    (dir : System.FilePath) (hwx : ByteArray) (manifest : String) : IO Unit := do
+    (dir : System.FilePath) (vh : VerifiedHwx) (manifest : String)
+    (emitSections : Bool := false) : IO Unit := do
   IO.FS.createDirAll dir
-  IO.FS.writeBinFile (dir / "program.hwx") hwx
+  IO.FS.writeBinFile (dir / "program.hwx") vh.hwx
   IO.FS.writeFile (dir / "manifest.json") manifest
+  if emitSections then
+    IO.FS.writeBinFile (dir / "generic.bin") vh.sections.generic
+    IO.FS.writeBinFile (dir / "operation.bin") vh.sections.operation
+    IO.FS.writeBinFile (dir / "procedure.bin") vh.sections.procedure
+    IO.FS.writeBinFile (dir / "text-properties.bin") vh.sections.textProperties
 
 private def storagePlacementNameAux (bufs : Array BufferStorage) : Nat → Nat → String
   | 0, _ => "dram"
@@ -139,7 +145,7 @@ private def renderStageManifestJson
 private def writeDagChainBundle
     (dir : System.FilePath) (chain : VerifiedUnifiedChain) (part : PartitionedProgram)
     (stageHwx : Array VerifiedHwx) (hSz : stageHwx.size = part.stages.size)
-    (verLabel : ChainVerificationLabel) : IO (Nat × String) := do
+    (verLabel : ChainVerificationLabel) (emitSections : Bool) : IO (Nat × String) := do
   IO.FS.createDirAll dir
   let isSingleRoot := part.stages.size == 1
   let reqNonNaN := unifiedChainRequiresNonNaNInputs chain
@@ -154,7 +160,7 @@ private def writeDagChainBundle
       ((Vane.Spec.extractMultiDagAne? st.slicedProgram).map (·.needsInputNeNorm) |>.getD true)
     let manifestJson := renderStageManifestJson st.compiled st.aneProgram vh reqNonNaN stReqNeNorm verLabel
     let stDir := if isSingleRoot then dir else dir / st.name
-    writeBundleFiles stDir vh.hwx manifestJson
+    writeBundleFiles stDir vh manifestJson emitSections
     totalHwx := totalHwx + vh.hwx.size
     taskCounts := taskCounts.push vh.info.taskStream.taskCount
   if !part.constantsBlob.isEmpty then
@@ -167,7 +173,7 @@ private def writeDagChainBundle
 private def writeSpatialTiledBundle
     (dir : System.FilePath) (chain : VerifiedUnifiedChain) (tiled : SpatialTiledProgram)
     (progHwx : Array VerifiedHwx) (hSz : progHwx.size = tiled.programs.size)
-    (verLabel : ChainVerificationLabel) : IO (Nat × String) := do
+    (verLabel : ChainVerificationLabel) (emitSections : Bool) : IO (Nat × String) := do
   IO.FS.createDirAll dir
   let reqNonNaN := unifiedChainRequiresNonNaNInputs chain
   let reqNeNorm := unifiedChainRequiresNeNormInputs chain
@@ -177,7 +183,7 @@ private def writeSpatialTiledBundle
     let p := tiled.programs[i]'hi.2.1
     let vh := progHwx[i]'(hSz.symm ▸ hi.2.1)
     let manifestJson := renderStageManifestJson p.compiled p.aneProgram vh reqNonNaN reqNeNorm verLabel
-    writeBundleFiles (dir / p.name) vh.hwx manifestJson
+    writeBundleFiles (dir / p.name) vh manifestJson emitSections
     totalHwx := totalHwx + vh.hwx.size
     taskCounts := taskCounts.push vh.info.taskStream.taskCount
   let chainJson := renderUnifiedChainJson chain verLabel
@@ -187,15 +193,18 @@ private def writeSpatialTiledBundle
 
 /-- Sole sanctioned disk writer for semantically verified unified chains (single-HWX 1-stage,
     multi-stage `--partition` DAG, or 2D `--spatial-tile`). Writes all stage/program HWX files
-    strictly from `chain.stageHwx`, per-stage `manifest.json`, and unified `chain.json` v2. -/
+    strictly from `chain.stageHwx`, per-stage `manifest.json`, and unified `chain.json` v2.
+    When `emitSections` is `true`, also writes each stage's sealed ABI v3 LOAD section files
+    (`generic.bin`, `operation.bin`, `procedure.bin`, `text-properties.bin`) from `vh.sections`. -/
 def writeVerifiedUnifiedChain
     (dir : System.FilePath) (chain : VerifiedUnifiedChain)
-    (verLabel : ChainVerificationLabel := .semantic) : IO (Nat × String) :=
+    (verLabel : ChainVerificationLabel := .semantic)
+    (emitSections : Bool := false) : IO (Nat × String) :=
   let hSz := chain.hwxSizeEq
   match hK : chain.kind with
   | .dag vc =>
-    writeDagChainBundle dir chain vc.part chain.stageHwx (by simpa [hK] using hSz) verLabel
+    writeDagChainBundle dir chain vc.part chain.stageHwx (by simpa [hK] using hSz) verLabel emitSections
   | .spatialTile vt =>
-    writeSpatialTiledBundle dir chain vt.tiled chain.stageHwx (by simpa [hK] using hSz) verLabel
+    writeSpatialTiledBundle dir chain vt.tiled chain.stageHwx (by simpa [hK] using hSz) verLabel emitSections
 
 end Vane.Cli
