@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Export pretrained single-input DeiT-Tiny (or ViT-Tiny) to self-contained opset-20 FP16 ONNX.
+"""Export pretrained single-input DeiT-Tiny (or ViT-Tiny) to self-contained FP16/quantized ONNX.
 
 Maps pretrained `timm` `deit_tiny_patch16_224` weights 1:1 into a channels-first
-`[1, D, 1, S]` (`D=192, H=3, d_h=64, MLP=768, S=197`) FP16 ONNX graph with a single
+`[1, D, 1, S]` (`D=192, H=3, d_h=64, MLP=768, S=197`) ONNX graph with a single
 standard `[1, 3, 224, 224]` NCHW input and `[1, 1000]` logits output, using only
 E2E-verified ONNX operators:
   - Exact 16x16 stride-16 patchify via 3x exact one-hot {0.0, 1.0} Conv(k=2, s=2)
     (3 -> 12 -> 48 -> 192) + 1x Conv(192 -> 192, k=2, s=2) carrying the exact permuted
-    pretrained `patch_embed.proj` weight + bias -> `[1, 192, 14, 14]`.
+    pretrained `patch_embed.proj` weight + bias -> `[1, 192, 14, 14]` (always kept FP16).
   - 14x `Slice` along H (`[1, 192, 1, 14]`) + `Concat(axis=3)` with `cls_token`
     `[1, 192, 1, 1]` -> `[1, 192, 1, 197]`, then `Add(pos_embed [1, 192, 1, 197])`.
   - 12 Transformer blocks (`D=192, H=3, d_h=64, MLP=768, S=197, eps=1e-6`):
@@ -24,13 +24,27 @@ E2E-verified ONNX operators:
   - Final channels-first LN -> `Slice` token 0 `[1, 192, 1, 1]` -> `Reshape [1, 192]`
     -> `Gemm(transB=1, 192 -> 1000 + bias)` -> `[1, 1000]`.
 
+Optional `--quant {none,int8,int4,pal4,pal8}` (default `none`, preserving opset-20 FP16
+identically) quantizes or palettizes all 48 Transformer linear modules (`qkv`/`proj`/`fc1`/
+`fc2` x 12 blocks -> 72 `1x1 Conv` ops) plus the classifier `head` `Gemm` (~96.2% of the
+5.7M parameters) in opset 21, keeping `patch_embed` in FP16:
+  - `int8`: per-output-channel symmetric INT8 (`DequantizeLinear(axis=0)`, no ZP).
+  - `int4`: per-output-channel symmetric INT4 (`[-7, 7]`, LSB-first packed `raw_data`,
+    `DequantizeLinear(axis=0)`, no ZP).
+  - `pal4`: per-layer deterministic 16-entry FP16 codebook (quantile init + 1D Lloyd-Max),
+    `UINT4` LSB-first packed `raw_data` -> `Cast(to=INT64)` -> `Gather(axis=0)`.
+  - `pal8`: per-layer deterministic 256-entry FP16 codebook (quantile init + 1D Lloyd-Max),
+    `UINT8` `raw_data` -> `Cast(to=INT64)` -> `Gather(axis=0)`.
+
 All FP16 initializers canonicalize `-0.0 -> +0.0` (`neNorm` fixed points, verified finite).
 Raw tokens-first `timm` export layout-lifting is planned as follow-on Milestone 7.5.
 
 Example:
   python3 scripts/export_deit_tiny.py --out deit_tiny_fp16.onnx \\
     --image imagenet_tabby.jpg --dump-inputs-dir out_ref/
-  vane compile-onnx --target h17 --partition auto --model deit_tiny_fp16.onnx --out-dir out_h17/
+  python3 scripts/export_deit_tiny.py --quant int4 --out deit_tiny_int4.onnx \\
+    --image imagenet_dog.jpg --image imagenet_tabby.jpg
+  vane compile-onnx --target h17 --partition auto --model deit_tiny_int4.onnx --out-dir out_h17/
 """
 
 from __future__ import annotations
@@ -86,6 +100,126 @@ def make_i64_init(name: str, vals: Sequence[int]) -> "TensorProto":
         vals=arr.tobytes(order="C"),
         raw=True,
     )
+
+
+def pack_4bit_nibbles_lsb(nibbles: "np.ndarray") -> bytes:
+    """Pack 4-bit nibbles (0..15) LSB-first, 2 elements per byte (ONNX INT4/UINT4)."""
+    import numpy as np
+
+    flat = np.asarray(nibbles, dtype=np.uint8).ravel() & 0x0F
+    if flat.size % 2 == 1:
+        flat = np.concatenate([flat, np.zeros(1, dtype=np.uint8)])
+    return (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8).tobytes()
+
+
+def lloyd_max_1d(arr: "np.ndarray", k: int, iters: int = 16) -> Tuple["np.ndarray", "np.ndarray"]:
+    """Deterministic 1D Lloyd-Max k-means palettization with quantile midpoint initialization."""
+    import numpy as np
+
+    flat = np.ascontiguousarray(arr, dtype=np.float32).ravel()
+    qs = np.linspace(0.5 / k, 1.0 - 0.5 / k, k)
+    centers = np.sort(np.quantile(flat, qs).astype(np.float32))
+    for _ in range(iters):
+        midpoints = 0.5 * (centers[:-1] + centers[1:])
+        idx = np.searchsorted(midpoints, flat)
+        counts = np.bincount(idx, minlength=k)
+        sums = np.bincount(idx, weights=flat, minlength=k)
+        new_centers = np.where(counts > 0, sums / np.maximum(counts, 1), centers).astype(np.float32)
+        new_centers.sort()
+        if np.array_equal(new_centers, centers):
+            break
+        centers = new_centers
+    cb_f16 = canonicalize_fp16(centers, f"palette_{k}")
+    cb_f32 = cb_f16.astype(np.float32)
+    order = np.argsort(cb_f32, kind="stable")
+    cb_f16 = cb_f16[order]
+    cb_f32 = cb_f32[order]
+    midpoints = 0.5 * (cb_f32[:-1] + cb_f32[1:])
+    idx = np.searchsorted(midpoints, flat).astype(np.uint8)
+    return cb_f16, idx.reshape(arr.shape)
+
+
+def emit_linear_weight(
+    name: str,
+    arr: "np.ndarray",
+    quant: str,
+    inits: List["TensorProto"],
+    nodes: List["onnx.NodeProto"],
+) -> str:
+    """Emit weight initializer(s) and optional DequantizeLinear / Cast+Gather nodes.
+
+    Returns the SSA tensor name to pass as the weight input to Conv / Gemm.
+    """
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    if quant == "none":
+        inits.append(make_fp16_init(name, arr))
+        return name
+
+    w_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    dims = list(w_f32.shape)
+    cout = dims[0]
+
+    if quant in ("int8", "int4"):
+        qmax = 127 if quant == "int8" else 7
+        flat = w_f32.reshape(cout, -1)
+        absmax = np.max(np.abs(flat), axis=1)
+        min_scale = float(np.float16(2.0 ** -14))  # smallest positive normal FP16 (0x0400)
+        scales_f16 = canonicalize_fp16(np.maximum(absmax / float(qmax), min_scale), f"{name}_scale")
+        q_int = np.clip(
+            np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax
+        ).astype(np.int16)
+
+        q_name = f"{name}_q"
+        s_name = f"{name}_scale"
+        if quant == "int8":
+            raw = q_int.astype(np.int8).tobytes(order="C")
+            dt = TensorProto.INT8
+        else:
+            nibbles = np.where(q_int < 0, q_int + 16, q_int).astype(np.uint8) & 0x0F
+            raw = pack_4bit_nibbles_lsb(nibbles)
+            dt = TensorProto.INT4
+
+        inits.append(helper.make_tensor(name=q_name, data_type=dt, dims=dims, vals=raw, raw=True))
+        inits.append(make_fp16_init(s_name, scales_f16))
+        nodes.append(helper.make_node(
+            "DequantizeLinear", [q_name, s_name], [name], name=f"deq_{name}", axis=0,
+        ))
+        return name
+
+    if quant in ("pal4", "pal8"):
+        k = 16 if quant == "pal4" else 256
+        cb_f16, idx_u8 = lloyd_max_1d(w_f32, k)
+        cb_name = f"{name}_cb"
+        idx_q_name = f"{name}_idx_q"
+        idx_i64_name = f"{name}_idx_i64"
+        inits.append(make_fp16_init(cb_name, cb_f16))
+        if quant == "pal4":
+            inits.append(helper.make_tensor(
+                name=idx_q_name,
+                data_type=TensorProto.UINT4,
+                dims=dims,
+                vals=pack_4bit_nibbles_lsb(idx_u8),
+                raw=True,
+            ))
+        else:
+            inits.append(helper.make_tensor(
+                name=idx_q_name,
+                data_type=TensorProto.UINT8,
+                dims=dims,
+                vals=idx_u8.tobytes(order="C"),
+                raw=True,
+            ))
+        nodes.append(helper.make_node(
+            "Cast", [idx_q_name], [idx_i64_name], name=f"cast_{name}", to=TensorProto.INT64,
+        ))
+        nodes.append(helper.make_node(
+            "Gather", [cb_name, idx_i64_name], [name], name=f"gather_{name}", axis=0,
+        ))
+        return name
+
+    raise ValueError(f"unsupported quant mode: {quant}")
 
 
 def build_patchify_weights(
@@ -200,7 +334,11 @@ def emit_channels_first_ln(
     ])
 
 
-def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.ModelProto":
+def export_deit_tiny_onnx(
+    model: "torch.nn.Module",
+    out_path: Path,
+    quant: str = "none",
+) -> "onnx.ModelProto":
     import numpy as np
     import onnx
     from onnx import TensorProto, helper
@@ -296,10 +434,10 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
         for idx, tag in enumerate(("q", "k", "v")):
             w_sub = qkv_w[idx * dim : (idx + 1) * dim, :].reshape(dim, dim, 1, 1)
             b_sub = qkv_b[idx * dim : (idx + 1) * dim]
-            inits.append(make_fp16_init(f"{bp}_w_{tag}", w_sub))
+            w_name = emit_linear_weight(f"{bp}_w_{tag}", w_sub, quant, inits, nodes)
             inits.append(make_fp16_init(f"{bp}_b_{tag}", b_sub))
             nodes.append(helper.make_node(
-                "Conv", [ln1_out, f"{bp}_w_{tag}", f"{bp}_b_{tag}"], [f"{bp}_{tag}_proj"],
+                "Conv", [ln1_out, w_name, f"{bp}_b_{tag}"], [f"{bp}_{tag}_proj"],
                 name=f"{bp}_conv_{tag}", **conv1x1_kw,
             ))
             nodes.append(helper.make_node(
@@ -319,10 +457,12 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
         nodes.append(helper.make_node("Transpose", [f"{bp}_av_t"], [f"{bp}_av_h"], name=f"{bp}_tr_av", perm=[0, 1, 3, 2]))
         nodes.append(helper.make_node("Reshape", [f"{bp}_av_h", "sh_flat"], [f"{bp}_av_flat"], name=f"{bp}_rsh_av"))
 
-        inits.append(make_fp16_init(f"{bp}_w_proj", sd[f"blocks.{blk}.attn.proj.weight"].reshape(dim, dim, 1, 1)))
+        w_proj_name = emit_linear_weight(
+            f"{bp}_w_proj", sd[f"blocks.{blk}.attn.proj.weight"].reshape(dim, dim, 1, 1), quant, inits, nodes
+        )
         inits.append(make_fp16_init(f"{bp}_b_proj", sd[f"blocks.{blk}.attn.proj.bias"]))
         nodes.append(helper.make_node(
-            "Conv", [f"{bp}_av_flat", f"{bp}_w_proj", f"{bp}_b_proj"], [f"{bp}_attn_out"],
+            "Conv", [f"{bp}_av_flat", w_proj_name, f"{bp}_b_proj"], [f"{bp}_attn_out"],
             name=f"{bp}_conv_proj", **conv1x1_kw,
         ))
         x_mid = f"{bp}_x_mid"
@@ -341,18 +481,18 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
         fc2_w = sd[f"blocks.{blk}.mlp.fc2.weight"]
         fc2_b = sd[f"blocks.{blk}.mlp.fc2.bias"]
         mlp_dim = int(fc1_w.shape[0])
-        inits.append(make_fp16_init(f"{bp}_w_fc1", fc1_w.reshape(mlp_dim, dim, 1, 1)))
+        w_fc1_name = emit_linear_weight(f"{bp}_w_fc1", fc1_w.reshape(mlp_dim, dim, 1, 1), quant, inits, nodes)
         inits.append(make_fp16_init(f"{bp}_b_fc1", fc1_b))
-        inits.append(make_fp16_init(f"{bp}_w_fc2", fc2_w.reshape(dim, mlp_dim, 1, 1)))
+        w_fc2_name = emit_linear_weight(f"{bp}_w_fc2", fc2_w.reshape(dim, mlp_dim, 1, 1), quant, inits, nodes)
         inits.append(make_fp16_init(f"{bp}_b_fc2", fc2_b))
 
         nodes.append(helper.make_node(
-            "Conv", [ln2_out, f"{bp}_w_fc1", f"{bp}_b_fc1"], [f"{bp}_mlp_h1"],
+            "Conv", [ln2_out, w_fc1_name, f"{bp}_b_fc1"], [f"{bp}_mlp_h1"],
             name=f"{bp}_mlp_fc1", **conv1x1_kw,
         ))
         nodes.append(helper.make_node("Gelu", [f"{bp}_mlp_h1"], [f"{bp}_mlp_act"], name=f"{bp}_mlp_gelu"))
         nodes.append(helper.make_node(
-            "Conv", [f"{bp}_mlp_act", f"{bp}_w_fc2", f"{bp}_b_fc2"], [f"{bp}_mlp_out"],
+            "Conv", [f"{bp}_mlp_act", w_fc2_name, f"{bp}_b_fc2"], [f"{bp}_mlp_out"],
             name=f"{bp}_mlp_fc2", **conv1x1_kw,
         ))
         x_next = f"x_{blk + 1}"
@@ -371,16 +511,18 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
         name="slice_cls_token",
     ))
     nodes.append(helper.make_node("Reshape", ["cls_4d", "sh_cls_2d"], ["cls_2d"], name="rsh_cls_2d"))
-    inits.append(make_fp16_init("head_weight", sd["head.weight"]))
+    head_w_name = emit_linear_weight("head_weight", sd["head.weight"], quant, inits, nodes)
     inits.append(make_fp16_init("head_bias", sd["head.bias"]))
     nodes.append(helper.make_node(
-        "Gemm", ["cls_2d", "head_weight", "head_bias"], ["logits"],
+        "Gemm", ["cls_2d", head_w_name, "head_bias"], ["logits"],
         name="cls_head", transB=1,
     ))
 
+    graph_name = "deit_tiny_patch16_224_cf_fp16" if quant == "none" else f"deit_tiny_patch16_224_cf_{quant}"
+    opset_ver = 20 if quant == "none" else 21
     graph = helper.make_graph(
         nodes=nodes,
-        name="deit_tiny_patch16_224_cf_fp16",
+        name=graph_name,
         inputs=[helper.make_tensor_value_info("input", TensorProto.FLOAT16, [1, 3, 224, 224])],
         outputs=[helper.make_tensor_value_info("logits", TensorProto.FLOAT16, [1, num_classes])],
         initializer=inits,
@@ -388,7 +530,7 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
     onnx_model = helper.make_model(
         graph,
         ir_version=9,
-        opset_imports=[helper.make_opsetid("", 20)],
+        opset_imports=[helper.make_opsetid("", opset_ver)],
     )
     onnx.checker.check_model(onnx_model)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -451,6 +593,12 @@ def main() -> None:
     )
     ap.add_argument("--out", required=True, type=Path, help="Output .onnx path")
     ap.add_argument(
+        "--quant",
+        choices=("none", "int8", "int4", "pal4", "pal8"),
+        default="none",
+        help="Weight quantization/palettization for Transformer linear layers + head (default: none)",
+    )
+    ap.add_argument(
         "--image",
         action="append",
         type=Path,
@@ -471,12 +619,12 @@ def main() -> None:
     import timm
     import torch
 
-    print(f"Loading pretrained timm model '{args.model}'...")
+    print(f"Loading pretrained timm model '{args.model}' (quant={args.quant})...")
     model = timm.create_model(args.model, pretrained=True).eval()
     patch_diff = verify_patchify_equivalence(model)
     print(f"[OK] 4-stage Conv(2x2, s=2) patchify FP32 max_abs_diff vs patch_embed.proj = {patch_diff:.3e}")
 
-    onnx_model = export_deit_tiny_onnx(model, args.out)
+    onnx_model = export_deit_tiny_onnx(model, args.out, quant=args.quant)
     op_counts: dict[str, int] = {}
     for nd in onnx_model.graph.node:
         op_counts[nd.op_type] = op_counts.get(nd.op_type, 0) + 1
