@@ -1,9 +1,10 @@
 module
 
 public import Test.Harness
+import Test.OnnxCommon
 import Vane.Frontend.Lower
 import Vane.IR.Passes.CoreFuse
-import Vane.Spec.FrozenE2E
+import Vane.Spec.FrozenUnifiedChain
 
 open Vane.Binary
 open Vane.Float16
@@ -19,9 +20,10 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
+open OnnxCommon
 
 /-!
-# Verified M7.2 ONNX E2E Tests (`Test.OnnxM72`)
+# Verified ONNX Tensor Ops (Views, MatMul & Const-Binary) E2E Tests (`Test.OnnxTensorOps`)
 
 End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 `compileOnnxBytes` → strict `verifyHwxTasksWithFootprints ... true` →
@@ -40,142 +42,7 @@ vs `evalOnnxBytes` across `h16` and `h17`:
    `!constantsBlob.isEmpty`, both operand orders) plus activation × activation `Div`.
 -/
 
-namespace OnnxM72Tests
-
-private def pbVITyped (name : String) (dims : Array Int) (elemType : Int := onnxFloat16) : ProtoBuilder := Id.run do
-  let mut sh := ProtoBuilder.empty
-  for d in dims do
-    sh := sh.writeMessage 1 (ProtoBuilder.empty.writeInt64 1 d)
-  let tt := (ProtoBuilder.empty.writeInt64 1 elemType).writeMessage 2 sh
-  let tp := ProtoBuilder.empty.writeMessage 1 tt
-  (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
-
-private def pbTensorFp16Raw (name : String) (dims : Array Int) (words : Array UInt16) : ProtoBuilder :=
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat16
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 (u16ArrayToBytes words)
-
-private def pbI64RawTensor (name : String) (dims : Array Int) (vals : Array Int) : ProtoBuilder :=
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 _root_.onnxInt64
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 (mkI64Bytes vals)
-
-private def chainConstantsBlob (chain : VerifiedUnifiedChain) : ByteArray :=
-  match chain.kind with
-  | .dag vc => vc.part.constantsBlob
-  | .spatialTile _ => ByteArray.empty
-
-private def dimsOfShape! (label : String) (sh : List Nat) : Except String TensorDims :=
-  match onnxShapeToDims? sh with
-  | some d => pure d
-  | none => throw s!"{label}: unsupported logical shape {sh}"
-
-private def mkDetFp16Words (n : Nat) (seed : Nat) (vals : Array UInt16) : Array UInt16 :=
-  Array.ofFn (n := n) fun i =>
-    vals.getD ((i.val * 7 + seed * 3 + 1) % vals.size) 0x3c00
-
-private def mkSurfacePattern (d : TensorDims) (seed : Nat) (vals : Array UInt16) : Machine.Surface UInt16 :=
-  surfaceOf d fun ch r col =>
-    let flat := (ch.val * d.h + r.val) * d.w + col.val
-    vals.getD ((flat * 5 + seed * 11 + 1) % vals.size) 0x3c00
-
-/-- `neNorm`-invariant finite FP16 values (no `-0.0` or NaN) for view ops satisfying
-    `InputsNeNorm` (`requires_ne_norm_inputs = true` in `S_compileOnnxBytes_e2e_sound`). -/
-private def neNormFp16Vals : Array UInt16 := #[
-  0x0000, -- +0.0
-  0x3400, -- +0.25
-  0xb400, -- -0.25
-  0x3800, -- +0.5
-  0xb800, -- -0.5
-  0x3a00, -- +0.75
-  0xba00, -- -0.75
-  0x3c00, -- +1.0
-  0xbc00, -- -1.0
-  0x3e00, -- +1.5
-  0xbe00, -- -1.5
-  0x4000, -- +2.0
-  0xc000, -- -2.0
-  0x4200, -- +3.0
-  0xc200  -- -3.0
-]
-
-/-- Small finite FP16 values suited for MatMul accumulation without overflow. -/
-private def smallFp16Vals : Array UInt16 := #[
-  0x2c00, -- +0.0625
-  0xac00, -- -0.0625
-  0x3000, -- +0.125
-  0xb000, -- -0.125
-  0x3200, -- +0.1875
-  0xb200, -- -0.1875
-  0x3400, -- +0.25
-  0xb400, -- -0.25
-  0x3600, -- +0.375
-  0xb600, -- -0.375
-  0x3800, -- +0.5
-  0xb800  -- -0.5
-]
-
-/-- Positive non-zero finite FP16 values suited for divisors. -/
-private def posDivFp16Vals : Array UInt16 := #[
-  0x3400, -- +0.25
-  0x3800, -- +0.5
-  0x3c00, -- +1.0
-  0x4000, -- +2.0
-  0x4400, -- +4.0
-  0x4800, -- +8.0
-  0x3e00, -- +1.5
-  0x4200  -- +3.0
-]
-
-/-- Build complete concurrent step traces for a sealed `VerifiedUnifiedChain`
-    by verifying every step with strict `verifyHwxTasksWithFootprints ... true`. -/
-private def buildConcurrentTraces (label : String) (chain : VerifiedUnifiedChain) :
-    Except String (Array (List MicroOp)) := do
-  let nSteps := unifiedChainStepCount chain
-  let mut traces : Array (List MicroOp) := Array.mkEmpty nSteps
-  for s in [:nSteps] do
-    let some (hwx, info) := unifiedChainStepHwx? chain s
-      | throw s!"{label}: missing step {s} HWX"
-    let _ ← validateHwx hwx
-    let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
-    traces := traces.push (seqTrace fps.size)
-  pure traces
-
-/-- Compile raw ONNX bytes for both `h16` and `h17`, verify HWX task footprints,
-    run `runUnifiedChainConcurrentOnnx` (dispatching directly to `runUnifiedChainConcurrent`),
-    and assert 0-ULP bit-exact parity against `evalOnnxBytes` on every active coordinate. -/
-private def checkOnnxConcurrent0Ulp (label : String) (rawOnnx : ByteArray)
-    (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
-    (outShape : List Nat)
-    (checkChain : Target → VerifiedUnifiedChain → Except String Unit := fun _ _ => pure ()) :
-    Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outD ← dimsOfShape! label outShape
-  let wantSurfs ← evalOnnxBytes rawOnnx { target := .h16 } inSurfs
-  if wantSurfs.size != 1 then
-    throw s!"{label}: expected 1 output from evalOnnxBytes, got {wantSurfs.size}"
-  let want := wantSurfs[0]!
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { target := tgt }
-    checkChain tgt chain
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
-    let got := gotSurfs[0]!
-    for hCh : ch in [:outD.c] do
-      for hR : r in [:outD.h] do
-        for hCol : col in [:outD.w] do
-          let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          if gv != wv then
-            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
-
-private def runCheck (name : String) (f : Unit → Except String Unit) : TestResult :=
-  match f () with
-  | .ok () => { name := name, passed := true, detail := "ok" }
-  | .error e => { name := name, passed := false, detail := e }
+namespace OnnxTensorOpsTests
 
 -- ============================================================================
 -- 1. Reshape (4D <-> 3D <-> 2D with 0 and -1, int64Data & rawData)
@@ -328,14 +195,9 @@ private def testSliceRejectOpset9 : Except String Unit := do
     #[pbVITyped "x" #[1, 16, 32]] #[pbVITyped "y" #[1, 1, 32]]
     #[starts, ends, axes] #[n1]
   let raw := pbWrapModel 9 g
-  match compileOnnxBytes raw { target := .h17 } with
-  | .ok _ => throw "slice_opset9: expected compileOnnxBytes to reject opset 9 Slice"
-  | .error _ => pure ()
   let inD ← dimsOfShape! "slice_opset9" [1, 16, 32]
   let xSurf := mkSurfacePattern inD 10 neNormFp16Vals
-  match evalOnnxBytes raw { target := .h17 } #[xSurf] with
-  | .ok _ => throw "slice_opset9: expected evalOnnxBytes to reject opset 9 Slice"
-  | .error _ => pure ()
+  expectOnnxReject "slice_opset9" raw #[xSurf] "opset 9 Slice"
 
 -- ============================================================================
 -- 4. General Concat (3D H=1 axis=1 and 4D axis=3 W-concat with cls_token init)
@@ -648,32 +510,32 @@ private def testTranspose3dH1NonTrivial : Except String Unit := do
   checkOnnxConcurrent0Ulp "transpose_3d_h1_120" (pbWrapModel 17 g120) #[[1, 4, 8]]
     #[mkSurfacePattern dX 43 neNormFp16Vals] [4, 8, 1]
 
-public def runOnnxM72Tests (parallel : Bool := true) : IO (Array TestResult) :=
+public def runOnnxTensorOpsTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
-    fun () => runCheck "onnx-m72: Reshape 4D<->3D<->2D (0/-1, int64Data)" (fun () => testReshapeInt64Data),
-    fun () => runCheck "onnx-m72: Reshape 4D<->3D<->2D (0/-1, rawData)" (fun () => testReshapeRawData),
-    fun () => runCheck "onnx-m72: Reshape 4D->2D output" (fun () => testReshape2dOutput),
-    fun () => runCheck "onnx-m72: Transpose 4D [1,3,16,64]->[1,3,64,16] explicit perm" (fun () => testTranspose4dExplicit),
-    fun () => runCheck "onnx-m72: Transpose default reverse perm (4D & 2D)" (fun () => testTransposeDefaultReverse),
-    fun () => runCheck "onnx-m72: Slice opset 13 3D H=1 CLS extraction" (fun () => testSlice3dClsExtract),
-    fun () => runCheck "onnx-m72: Slice opset 13 negative indices/axes & INT64_MAX" (fun () => testSliceNegAndInt64Max),
-    fun () => runCheck "onnx-m72: Slice opset 13 optional axes/steps" (fun () => testSliceOptionalAxesSteps),
-    fun () => runCheck "onnx-m72: Slice opset 9 negative rejection" (fun () => testSliceRejectOpset9),
-    fun () => runCheck "onnx-m72: Concat 3D H=1 axis=1 cls_token + runtime" (fun () => testConcat3dAxis1ClsToken),
-    fun () => runCheck "onnx-m72: Concat 4D axis=3 W-concat cls_token + runtime" (fun () => testConcat4dAxis3WClsToken),
-    fun () => runCheck "onnx-m72: MatMul 2D [4,16]x[16,8] & 3D [2,8,16]x[2,16,8]" (fun () => testMatMul2dAnd3d),
-    fun () => runCheck "onnx-m72: MatMul 4D Q@Transpose(K) fused trB=true 0-ULP" (fun () => testMatMul4dQTransposeKFused),
-    fun () => runCheck "onnx-m72: MatMul 3D act x FP16 initializer [1,8,16]x[16,32]" (fun () => testMatMulActXInit),
-    fun () => runCheck "onnx-m72: Binary uniform scalar Mul & Div (PE fast path)" (fun () => testBinaryUniformScalarFastPath),
-    fun () => runCheck "onnx-m72: Binary non-uniform pos_embed & channel Add/Sub/Mul/Div" (fun () => testBinaryNonUniformPosEmbedAndChannel),
-    fun () => runCheck "onnx-m72: Binary activation x activation Div (4D & 2D)" (fun () => testBinaryActXActDiv),
-    fun () => runCheck "onnx-m72: Concat 4D H=1 W-axis ViT wO=197 (chunked transpose)" (fun () => testConcat4dAxis3WVit197),
-    fun () => runCheck "onnx-m72: Transpose 4D [1,3,197,64]->[1,3,64,197] (H=197 > 128)" (fun () => testTranspose4dVitH197),
-    fun () => runCheck "onnx-m72: Reshape ViT CLS bridge [1,1,192]<->[1,192] (N=192 > 128)" (fun () => testReshapeVitClsBridge192),
-    fun () => runCheck "onnx-m72: MatMul 2D m==1 [1,16]x[16,8]->[1,8]" (fun () => testMatMul2dM1),
-    fun () => runCheck "onnx-m72: Slice 2D o0==1 [4,16]->[1,16]" (fun () => testSlice2dOutRow1),
-    fun () => runCheck "onnx-m72: Binary Add 2D [1,16]+[4,16]->[4,16] (liftBinaryOperand2D)" (fun () => testBinaryAdd2dRow1Broadcast),
-    fun () => runCheck "onnx-m72: Transpose 3D h==1 [1,4,8] perm=[2,1,0] & [1,2,0]" (fun () => testTranspose3dH1NonTrivial)
+    fun () => runCheck "onnx-tensor-ops: Reshape 4D<->3D<->2D (0/-1, int64Data)" (fun () => testReshapeInt64Data),
+    fun () => runCheck "onnx-tensor-ops: Reshape 4D<->3D<->2D (0/-1, rawData)" (fun () => testReshapeRawData),
+    fun () => runCheck "onnx-tensor-ops: Reshape 4D->2D output" (fun () => testReshape2dOutput),
+    fun () => runCheck "onnx-tensor-ops: Transpose 4D [1,3,16,64]->[1,3,64,16] explicit perm" (fun () => testTranspose4dExplicit),
+    fun () => runCheck "onnx-tensor-ops: Transpose default reverse perm (4D & 2D)" (fun () => testTransposeDefaultReverse),
+    fun () => runCheck "onnx-tensor-ops: Slice opset 13 3D H=1 CLS extraction" (fun () => testSlice3dClsExtract),
+    fun () => runCheck "onnx-tensor-ops: Slice opset 13 negative indices/axes & INT64_MAX" (fun () => testSliceNegAndInt64Max),
+    fun () => runCheck "onnx-tensor-ops: Slice opset 13 optional axes/steps" (fun () => testSliceOptionalAxesSteps),
+    fun () => runCheck "onnx-tensor-ops: Slice opset 9 negative rejection" (fun () => testSliceRejectOpset9),
+    fun () => runCheck "onnx-tensor-ops: Concat 3D H=1 axis=1 cls_token + runtime" (fun () => testConcat3dAxis1ClsToken),
+    fun () => runCheck "onnx-tensor-ops: Concat 4D axis=3 W-concat cls_token + runtime" (fun () => testConcat4dAxis3WClsToken),
+    fun () => runCheck "onnx-tensor-ops: MatMul 2D [4,16]x[16,8] & 3D [2,8,16]x[2,16,8]" (fun () => testMatMul2dAnd3d),
+    fun () => runCheck "onnx-tensor-ops: MatMul 4D Q@Transpose(K) fused trB=true 0-ULP" (fun () => testMatMul4dQTransposeKFused),
+    fun () => runCheck "onnx-tensor-ops: MatMul 3D act x FP16 initializer [1,8,16]x[16,32]" (fun () => testMatMulActXInit),
+    fun () => runCheck "onnx-tensor-ops: Binary uniform scalar Mul & Div (PE fast path)" (fun () => testBinaryUniformScalarFastPath),
+    fun () => runCheck "onnx-tensor-ops: Binary non-uniform pos_embed & channel Add/Sub/Mul/Div" (fun () => testBinaryNonUniformPosEmbedAndChannel),
+    fun () => runCheck "onnx-tensor-ops: Binary activation x activation Div (4D & 2D)" (fun () => testBinaryActXActDiv),
+    fun () => runCheck "onnx-tensor-ops: Concat 4D H=1 W-axis ViT wO=197 (chunked transpose)" (fun () => testConcat4dAxis3WVit197),
+    fun () => runCheck "onnx-tensor-ops: Transpose 4D [1,3,197,64]->[1,3,64,197] (H=197 > 128)" (fun () => testTranspose4dVitH197),
+    fun () => runCheck "onnx-tensor-ops: Reshape ViT CLS bridge [1,1,192]<->[1,192] (N=192 > 128)" (fun () => testReshapeVitClsBridge192),
+    fun () => runCheck "onnx-tensor-ops: MatMul 2D m==1 [1,16]x[16,8]->[1,8]" (fun () => testMatMul2dM1),
+    fun () => runCheck "onnx-tensor-ops: Slice 2D o0==1 [4,16]->[1,16]" (fun () => testSlice2dOutRow1),
+    fun () => runCheck "onnx-tensor-ops: Binary Add 2D [1,16]+[4,16]->[4,16] (liftBinaryOperand2D)" (fun () => testBinaryAdd2dRow1Broadcast),
+    fun () => runCheck "onnx-tensor-ops: Transpose 3D h==1 [1,4,8] perm=[2,1,0] & [1,2,0]" (fun () => testTranspose3dH1NonTrivial)
   ]
 
-end OnnxM72Tests
+end OnnxTensorOpsTests

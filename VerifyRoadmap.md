@@ -52,7 +52,7 @@ Key properties (closing vacuity, FP16/ANE `neNorm`, and `opts` loopholes):
 - `evalOnnxBytes` defines **exact FP16 semantics** over static-shape FP16 ONNX models (FP16 inputs/weights + explicit quantized `dequantize` payloads; `Int64` shape tensors are pure integer math and allowed in Lean).
 - `Vane/Frontend/Onnx.lean` must explicitly **reject** unsupported protobuf features that would otherwise be silently dropped (specifically `AttributeProto.g` / `graphs` subgraph attributes and unsupported external-data / non-FP16 initializers).
 - Lossy or host-`Float64` preprocessing (`FP32 → FP16` weight casting, `BatchNorm` folding into `Conv` weights, post-training quantization) lives **outside** `vane` in an explicit ONNX→FP16-ONNX preprocessing step checked numerically against ORT.
-- Inside `compileOnnxBytes`, **no unproved pass may run** (no host-`Float64` `constFold`, no lossy `highFuse`/`coreFuse`, no `quantizePass`). Commit 1 ran only `dce` and `viewSimplify`; Milestones 3 and 6 composed bit-exact `fuseConvActBitExactCore` into `compileOnnxBytes_e2e_sound`. Any future optimization enters `compileOnnxBytes` only when composed into `compileOnnxBytes_e2e_sound`.
+- Inside `compileOnnxBytes`, **no unproved pass may run** (no host-`Float64` `constFold`, no lossy `highFuse`/`coreFuse`, no `quantizePass`). Commit 1 ran only `dce` and `viewSimplify`; Milestones 3, 6, and 7 composed bit-exact `fuseConvActBitExactCore` and `fuseMatmulTransposeBitExactLoop` into `compileOnnxBytes_e2e_sound`. Any future optimization enters `compileOnnxBytes` only when composed into `compileOnnxBytes_e2e_sound`.
 
 ---
 
@@ -151,7 +151,7 @@ Every lazy shortcut is closed by a minimal mechanical check in `nix flake check`
 - Added 2D matrix surface lifting and general 2D dynamic `Gemm` (`[M, K] @ [K, N]`, `transA=0, transB=0`, exact finite non-zero FP16 `alpha`, including multi-slice `M > 16`) lowered to `CoreOp.matmul` with unbroken E2E proof.
 - Migrated `examples/courtyard` (`[12, 96] @ [96, 4096]`, `alpha = 0.03125`) onto `vane compile-onnx` with zero regression; added ORT differential tests and verified 10/10 probes (297,888 FP16 elements / 595,776 bytes) at `0 ULP` on live M5 Air (`h17`).
 
-### Milestone 7 — Vision Transformer Backbone & Pretrained DeiT-Tiny Showcase — **Completed** (`2b67045`..`0ba0e71` + M7.4b)
+### Milestone 7 — Vision Transformer Backbone & Pretrained DeiT-Tiny Showcase — **Completed** (`2b67045`..`278cd21`)
 - **M7.0 (`2b67045`):** Replaced the 2,381-LOC `Supported.lean` whitelist with `OnnxCoreSem.lean` + a generic `ValidateBridge.lean` covering all 13 `CoreOp`s.
 - **M7.1 (`5d031ed`, `5016ea0`, `2e2acde`):** Added 3D `H=1` `Concat`/`Slice`, bundled `constants.bin` (`StageInputRef.staticConst`), and symmetric runtime `input_packed` packing (`> 3` logical stage inputs across `.off`/`.stages`/`.auto` + Go runner `copy` and `--in-place` execution).
 - **M7.2 (`1decc79`, `e097e33`):** Added ONNX spec, lowering, and `0 ULP` E2E proofs for `INT64` initializers, opset threading, `Reshape` (4D/3D/2D + row↔channel bridges), `Transpose` (including proved chunked `H > 128`), `Slice` (opset ≥ 10), general `Concat` (with static-const operands), dynamic batched `MatMul` (2D/3D/4D + `GraphBitExactMatmul4D`-guarded `trA`/`trB` fusion), const-operand `Add`/`Sub`/`Mul`/`Div`, and dynamic `Div`.

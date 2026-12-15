@@ -3,7 +3,6 @@ module
 public import Vane.Proofs.CoreToHwx.Common
 import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.StripHelpers
 
 public section
 

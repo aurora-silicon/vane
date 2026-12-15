@@ -913,7 +913,9 @@ private def pruneDeadAneNodes (rawGraph : SSAGraph AneOp) (nodeMeta : Array AneN
     - Absorbs `CoreOp.const` and `CoreOp.dequantize(const (.quant spec))` into `AneOp.neConv`.
     - Canonicalizes `Linear` → `neConv 1x1`, batched 3D/4D/head-stacked `MatMul` → `neMatmul`.
     - Inserts `dmaView` ONLY when a layout/transpose cannot be satisfied zero-copy.
-    - Preserves ALL graph inputs (`1..3`) and MULTIPLE graph outputs (`1..3`, `in + out <= 4`).
+    - Preserves ALL graph inputs (up to `maxStageInputs = 16`; `MemoryPlan` packs `> avail`
+      runtime inputs into 1 physical surface alongside optional bundled static constants) and
+      MULTIPLE graph outputs (packed into 1 ABI v3 output surface).
     Wrapped by `lowerCoreToAne`, which runs `finalizeLowerCoreToAne` (Option A validator). -/
 def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do

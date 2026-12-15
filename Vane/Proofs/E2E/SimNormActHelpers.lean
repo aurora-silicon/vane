@@ -1,6 +1,5 @@
 module
 
-public import Vane.Proofs.E2E.SimHelpersM72
 import all Vane.Frontend.Lower
 import all Vane.Pe
 import all Vane.Pool
@@ -8,21 +7,18 @@ import all Vane.Spec.CoreFp16Sem
 import Vane.Proofs.BackendDag.Core
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.ProofHelpers
+public import Vane.Proofs.E2E.SimHelpers
+import Vane.Proofs.E2E.SimTensorOpsHelpers
 
 public section
 
 /-!
-# M7.3 ONNX → CoreIR Multi-Step Macro & Primitive Simulation Helpers (`Vane.Proofs.E2E.SimHelpersM73`)
+# ONNX → CoreIR Normalization & Activation Macro Simulation Helpers (`Vane.Proofs.E2E.SimNormActHelpers`)
 
-Provides:
-1. `CoreMacroState`: a compositional multi-step macro chaining helper built on
-   `evalNodes_append`, `lowerEnvRel_step_mid`, and `lowerOnnxNodes_sim_compose_ext`, allowing
-   multi-op CoreIR macros (5-op `Softmax`, 8/9-op `LayerNormalization`, and `ReduceMean` +
-   bridged reshape) to compose cleanly without repeating frame/NonNaN boilerplate.
-2. Reusable per-primitive step simulation lemmas for `evalOnnxCoreLutTensor`,
-   `evalOnnxCoreUnaryTensor`, `evalOnnxCoreReduceTensor`, `evalOnnxCoreBinaryTensor`, and
-   `prepareLayerNormParam` (covering 4D `[1, C, H, W]`, 3D `[H, M, K]`, 2D `[1, C]`, and lifted
-   2D `[M, K]` with `M ≥ 2`).
+Provides reusable per-primitive step simulation lemmas for `evalOnnxCoreLutTensor`,
+`evalOnnxCoreUnaryTensor`, `evalOnnxCoreReduceTensor`, `evalOnnxCoreBinaryTensor`, and
+`prepareLayerNormParam` (covering 4D `[1, C, H, W]`, 3D `[H, M, K]`, 2D `[1, C]`, and lifted
+2D `[M, K]` with `M ≥ 2`). `CoreMacroState` is provided by `Vane.Proofs.E2E.SimHelpers`.
 -/
 
 namespace Vane.Proofs.E2E
@@ -39,131 +35,7 @@ open Vane.Proofs
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
--- 1. Multi-Step Macro Chaining Helper (`CoreMacroState`)
--- ============================================================================
-
-/-- Running state for composing a multi-node CoreIR lowering macro emitted from a single ONNX
-    node, tracking SSA `nextVid` monotonicity, `onnxCoreQuantSem` evaluation, low/high frame
-    preservation, and `coreFp16QuantSem` agreement under `AllNonNaN`. -/
-structure CoreMacroState (baseNextVid : Nat) (mp : OnnxLowerMap)
-    (envOnnx : OnnxValEnv) (envCore : Env CoreQuantScalar)
-    (curNextVid : Nat) (envCur : Env CoreQuantScalar)
-    (emitted : List (IRNode CoreOp)) : Prop where
-  hLe : baseNextVid ≤ curNextVid
-  hOnnx : evalNodes onnxCoreQuantSem envCore emitted = some envCur
-  hFrameLow : ∀ v, v < baseNextVid → envCur v = envCore v
-  hFrameHigh : ∀ v, curNextVid ≤ v → envCur v = none
-  hCoreNN : AllNonNaN mp envOnnx → evalNodes coreFp16QuantSem envCore emitted = some envCur
-
-theorem CoreMacroState.init {nextVid : Nat} {mp : OnnxLowerMap}
-    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
-    (hRel : LowerEnvRel nextVid mp envOnnx envCore) :
-    CoreMacroState nextVid mp envOnnx envCore nextVid envCore [] where
-  hLe := Nat.le_refl _
-  hOnnx := rfl
-  hFrameLow := fun _ _ => rfl
-  hFrameHigh := fun v hv => hRel.2.2 v hv
-  hCoreNN := fun _ => rfl
-
-/-- Append an arbitrary sub-sequence of CoreIR nodes with explicit frame/evaluation witnesses. -/
-theorem CoreMacroState.appendSub {baseNextVid curNextVid nvNext : Nat}
-    {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
-    {envCore envCur envNext : Env CoreQuantScalar}
-    {emitted subNds : List (IRNode CoreOp)}
-    (st : CoreMacroState baseNextVid mp envOnnx envCore curNextVid envCur emitted)
-    (hLeSub : curNextVid ≤ nvNext)
-    (hOnnxSub : evalNodes onnxCoreQuantSem envCur subNds = some envNext)
-    (hCoreSub : AllNonNaN mp envOnnx → evalNodes coreFp16QuantSem envCur subNds = some envNext)
-    (hLowSub : ∀ v, v < curNextVid → envNext v = envCur v)
-    (hHighSub : ∀ v, nvNext ≤ v → envNext v = envCur v) :
-    CoreMacroState baseNextVid mp envOnnx envCore nvNext envNext (emitted ++ subNds) where
-  hLe := Nat.le_trans st.hLe hLeSub
-  hOnnx := by rw [evalNodes_append, st.hOnnx]; exact hOnnxSub
-  hFrameLow := fun v hv => (hLowSub v (Nat.lt_of_lt_of_le hv st.hLe)).trans (st.hFrameLow v hv)
-  hFrameHigh := fun v hv => (hHighSub v hv).trans (st.hFrameHigh v (Nat.le_trans hLeSub hv))
-  hCoreNN := fun hNN => by rw [evalNodes_append, st.hCoreNN hNN]; exact hCoreSub hNN
-
-/-- Append a single-output CoreIR node writing fresh `ValueId` `curNextVid`. -/
-theorem CoreMacroState.stepSingle {baseNextVid curNextVid : Nat}
-    {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
-    {envCore envCur : Env CoreQuantScalar}
-    {emitted : List (IRNode CoreOp)}
-    (st : CoreMacroState baseNextVid mp envOnnx envCore curNextVid envCur emitted)
-    (nd : IRNode CoreOp) (vVal : TensorVal CoreQuantScalar)
-    (hOnnxNd : evalNode onnxCoreQuantSem envCur nd = some (Env.set envCur curNextVid vVal))
-    (hCoreNd : AllNonNaN mp envOnnx →
-      evalNode coreFp16QuantSem envCur nd = some (Env.set envCur curNextVid vVal)) :
-    CoreMacroState baseNextVid mp envOnnx envCore (curNextVid + 1)
-      (Env.set envCur curNextVid vVal) (emitted ++ [nd]) :=
-  st.appendSub (Nat.le_succ _)
-    (by simp [evalNodes, hOnnxNd])
-    (fun hNN => by simp [evalNodes, hCoreNd hNN])
-    (fun v hv => by simp [Env.set, beq_false_of_ne (Nat.ne_of_lt hv)])
-    (fun v hv => by simp [Env.set, beq_false_of_ne (by omega : v ≠ curNextVid)])
-
-/-- Append a single-output non-`.lut` CoreIR node (where `onnxCoreQuantSem` and `coreFp16QuantSem`
-    agree unconditionally). -/
-theorem CoreMacroState.stepNoLut {baseNextVid curNextVid : Nat}
-    {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
-    {envCore envCur : Env CoreQuantScalar}
-    {emitted : List (IRNode CoreOp)}
-    (st : CoreMacroState baseNextVid mp envOnnx envCore curNextVid envCur emitted)
-    (nd : IRNode CoreOp) (vVal : TensorVal CoreQuantScalar)
-    (hNeLut : ∀ a, nd.op ≠ .lut a)
-    (hOnnxNd : evalNode onnxCoreQuantSem envCur nd = some (Env.set envCur curNextVid vVal)) :
-    CoreMacroState baseNextVid mp envOnnx envCore (curNextVid + 1)
-      (Env.set envCur curNextVid vVal) (emitted ++ [nd]) :=
-  st.stepSingle nd vVal hOnnxNd (fun _ => by
-    rw [evalNode_onnx_eq_core_of_ne_lut _ _ hNeLut]; exact hOnnxNd)
-
-/-- Close a multi-step macro whose final node writes `outVid = curNextVid` with
-    `liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)`, combining `lowerEnvRel_step_mid` and
-    `lowerOnnxNodes_sim_compose_ext` into a single terminal call. -/
-theorem CoreMacroState.finishSingle
-    {opset : Int} {int64Inits : OnnxInt64InitMap}
-    {nd : OnnxNode} {rest : List OnnxNode}
-    {baseNextVid curNextVid nextVid' : Nat} {mp mp' : OnnxLowerMap}
-    {acc coreNodes emitted : List (IRNode CoreOp)}
-    {envOnnx : OnnxValEnv} {envCore envCur : Env CoreQuantScalar}
-    {outName : String} {outShape : List Nat} {yOnnx : TensorVal UInt16}
-    (st : CoreMacroState baseNextVid mp envOnnx envCore curNextVid envCur emitted)
-    (hRel : LowerEnvRel baseNextVid mp envOnnx envCore)
-    (hYSh : yOnnx.shape = outShape)
-    (hOutDims : (onnxShapeToDims? outShape).isSome = true)
-    (hEvalNd : evalOnnxNodeExtended opset int64Inits envOnnx nd = .ok ((outName, yOnnx) :: envOnnx))
-    (lastNd : IRNode CoreOp)
-    (hOnnxLast : evalNode onnxCoreQuantSem envCur lastNd =
-      some (Env.set envCur curNextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))))
-    (hCoreLast : AllNonNaN mp envOnnx →
-      evalNode coreFp16QuantSem envCur lastNd =
-        some (Env.set envCur curNextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))))
-    (hYNN : AllNonNaN mp envOnnx → ∀ idx, isF16NaN (yOnnx.data idx) = false)
-    (ih : LowerEnvRel (curNextVid + 1) ((outName, curNextVid, outShape, false) :: mp)
-        ((outName, yOnnx) :: envOnnx)
-        (Env.set envCur curNextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) →
-      LowerNodesSimResult opset int64Inits rest nextVid'
-        ((outName, curNextVid, outShape, false) :: mp) mp'
-        ((emitted ++ [lastNd]).reverse ++ acc) coreNodes
-        ((outName, yOnnx) :: envOnnx)
-        (Env.set envCur curNextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)))) :
-    LowerNodesSimResult opset int64Inits (nd :: rest) nextVid' mp mp' acc coreNodes envOnnx envCore := by
-  have hRel' := lowerEnvRel_step_mid (outName := outName) (yOnnx := yOnnx) false
-    hRel st.hLe st.hFrameLow
-    (fun v hv => (st.hFrameHigh v hv).trans (hRel.2.2 v (Nat.le_trans st.hLe hv)).symm)
-    hYSh (fun _ => hOutDims)
-  have hStepOnnx : evalNodes onnxCoreQuantSem envCore (emitted ++ [lastNd]) =
-      some (Env.set envCur curNextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
-    rw [evalNodes_append, st.hOnnx]; simp [evalNodes, hOnnxLast]
-  have hStepNN : AllNonNaN mp envOnnx →
-      evalNodes coreFp16QuantSem envCore (emitted ++ [lastNd]) =
-        some (Env.set envCur curNextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) ∧
-      ∀ idx, isF16NaN (yOnnx.data idx) = false := fun hNN =>
-    ⟨by rw [evalNodes_append, st.hCoreNN hNN]; simp [evalNodes, hCoreLast hNN], hYNN hNN⟩
-  exact lowerOnnxNodes_sim_compose_ext (emitted := emitted ++ [lastNd]) (envMid := envCur)
-    hEvalNd hStepOnnx hStepNN (ih hRel')
-
--- ============================================================================
--- 2. 2D Lift / Unlift & Shape Helpers
+-- 1. 2D Lift / Unlift & Shape Helpers
 -- ============================================================================
 
 theorem liftOnnxToCoreTensorVal_eq_2DTo3D {x : TensorVal UInt16} {m k : Nat}
@@ -269,20 +141,7 @@ theorem validateCoreLutShape_all_pos {opName : String} {inShape coreSh : List Na
     inShape.all (· > 0) = true := by
   unfold validateCoreLutShape at hVal
   cases hLog : logicalToDims? inShape with
-  | some d =>
-    unfold logicalToDims? at hLog
-    split at hLog
-    · split at hLog <;> (try cases hLog)
-      rename_i hPos; simp only [Bool.and_eq_true, decide_eq_true_eq] at hPos
-      simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]; omega
-    · split at hLog <;> (try cases hLog)
-      rename_i hPos; simp only [Bool.and_eq_true, decide_eq_true_eq] at hPos
-      simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]; omega
-    · split at hLog <;> (try cases hLog)
-      rename_i hPos
-      simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
-      exact ⟨by omega, by omega⟩
-    · cases hLog
+  | some d => exact logicalToDims?_all_pos hLog
   | none =>
     rw [hLog] at hVal
     match hSh : inShape with
@@ -308,8 +167,85 @@ theorem validateTensorDims_bounds {d : TensorDims} {label : String}
   omega
 
 -- ============================================================================
--- 3. Per-Primitive Step Lemmas (LUT, Unary, Reduce, Binary)
+-- 2. Per-Primitive Step Lemmas (Pointwise LUT/Unary, Reduce, Binary)
 -- ============================================================================
+
+/-- Shared `validateCoreLutShape` dispatch for 1-input pointwise CoreIR ops (`evalOnnxCoreLutTensor`
+    and `evalOnnxCoreUnaryTensor`): handles direct `logicalToDims? inShape = some d` and 2D
+    `[m, k]` (`m ≥ 2`) lift-eval-unlift once. -/
+private theorem evalOnnxCorePointwise_step
+    {opName : String} {inShape coreSh : List Nat} {inVid : ValueId}
+    {envCur : Env CoreQuantScalar} {xOnnx : TensorVal UInt16}
+    {evalCore : TensorVal UInt16 → TensorType → Option (List (TensorVal UInt16))}
+    {P : TensorVal UInt16 → Prop}
+    (hVal : validateCoreLutShape opName inShape = .ok coreSh)
+    (hXSh : xOnnx.shape = inShape)
+    (hEnv : envCur inVid = some (liftFp16Tensor (liftOnnxToCoreTensorVal xOnnx)))
+    (hCore : ∀ (d : TensorDims), logicalToDims? coreSh = some d →
+      ∀ (xCore : TensorVal UInt16), xCore.shape = coreSh →
+      envCur inVid = some (liftFp16Tensor xCore) →
+      ∃ yCore : TensorVal UInt16,
+        yCore.shape = coreSh ∧
+        evalCore xCore { shape := coreSh.toArray, dtype := .fp16 } = some [yCore] ∧
+        P yCore) :
+    ∃ yOnnx : TensorVal UInt16,
+      yOnnx.shape = inShape ∧
+      P (liftOnnxToCoreTensorVal yOnnx) ∧
+      ((∃ d, logicalToDims? inShape = some d ∧ validateTensorDims d opName = .ok () ∧
+          coreSh = inShape ∧
+          evalCore xOnnx { shape := coreSh.toArray, dtype := .fp16 } = some [yOnnx]) ∨
+       (∃ m k d3, logicalToDims? inShape = none ∧ inShape = [m, k] ∧ m ≥ 2 ∧ k ≥ 1 ∧
+          coreSh = [1, m, k] ∧ logicalToDims? [1, m, k] = some d3 ∧
+          validateTensorDims d3 opName = .ok () ∧
+          (liftOnnxTensorVal2DTo3D xOnnx).shape = [1, m, k] ∧
+          evalCore (liftOnnxTensorVal2DTo3D xOnnx) { shape := #[1, m, k], dtype := .fp16 } =
+            some [liftOnnxToCoreTensorVal yOnnx] ∧
+          unliftOnnxTensorVal3DTo2D m k (liftOnnxToCoreTensorVal yOnnx) = some yOnnx)) := by
+  unfold validateCoreLutShape at hVal
+  cases hLog : logicalToDims? inShape with
+  | some d =>
+    rw [hLog] at hVal
+    obtain ⟨⟨⟩, hVDims, hPure⟩ := except_bind_ok hVal
+    cases hPure
+    have hCoreEq := onnxShapeToCoreShape_eq_self_of_logicalToDims hLog
+    have hLiftX : liftOnnxToCoreTensorVal xOnnx = xOnnx :=
+      liftOnnxToCoreTensorVal_eq_self xOnnx (by rw [hXSh, hCoreEq])
+    rw [hLiftX] at hEnv
+    obtain ⟨yOnnx, hYSh, hCoreEval, hP⟩ := hCore d hLog xOnnx hXSh hEnv
+    have hLiftY : liftOnnxToCoreTensorVal yOnnx = yOnnx :=
+      liftOnnxToCoreTensorVal_eq_self yOnnx (by rw [hYSh, hCoreEq])
+    exact ⟨yOnnx, hYSh, by rw [hLiftY]; exact hP, Or.inl ⟨d, rfl, hVDims, rfl, hCoreEval⟩⟩
+  | none =>
+    rw [hLog] at hVal
+    match hSh : inShape with
+    | [m, k] =>
+      dsimp only at hVal
+      split at hVal
+      · rename_i hCond
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+        cases hLog3 : logicalToDims? [1, m, k] with
+        | none => rw [hLog3] at hVal; cases hVal
+        | some d3 =>
+          rw [hLog3] at hVal
+          obtain ⟨⟨⟩, hVDims, hPure⟩ := except_bind_ok hVal
+          cases hPure
+          have hLiftX : liftOnnxToCoreTensorVal xOnnx = liftOnnxTensorVal2DTo3D xOnnx :=
+            liftOnnxToCoreTensorVal_eq_2DTo3D hXSh hCond.1 hCond.2
+          rw [hLiftX] at hEnv
+          have hX3Sh : (liftOnnxTensorVal2DTo3D xOnnx).shape = [1, m, k] := by
+            unfold liftOnnxTensorVal2DTo3D
+            cases xOnnx with | mk sh data => dsimp only at hXSh; subst hXSh; rfl
+          obtain ⟨y3, hY3Sh, hCoreEval, hP⟩ :=
+            hCore d3 hLog3 (liftOnnxTensorVal2DTo3D xOnnx) hX3Sh hEnv
+          obtain ⟨yOnnx, hUn, hYSh, _⟩ := unliftOnnxTensorVal3DTo2D_some (m := m) (k := k) hY3Sh
+          have hLiftY : liftOnnxToCoreTensorVal yOnnx = y3 :=
+            liftOnnxToCoreTensorVal_unlift3DTo2D hCond.1 hCond.2 hY3Sh hUn
+          exact ⟨yOnnx, hYSh, by rw [hLiftY]; exact hP,
+            Or.inr ⟨m, k, d3, rfl, rfl, hCond.1, hCond.2, rfl, hLog3, hVDims, hX3Sh,
+              by rw [hLiftY]; exact hCoreEval, by rw [hLiftY]; exact hUn⟩⟩
+      · cases hVal
+    | [] | [_] | [_, _, _] | [_, _, _, _] | _ :: _ :: _ :: _ :: _ :: _ =>
+      dsimp only at hVal; cases hVal
 
 /-- One-step simulation for any unshifted general NE LUT (`Gelu`, `Reciprocal`, `Sqrt`, `Exp`,
     `Rsqrt`), covering 4D/3D/2D `[1, C]` and lifted 2D `[M, K]` (`M ≥ 2`). -/
@@ -345,122 +281,58 @@ theorem evalOnnxCoreLutTensor_step
       cases shift? with
       | some _ => cases hLut
       | none =>
-        have hCoreNode : ∀ (d : TensorDims) (hLog : logicalToDims? coreSh = some d)
-            (xCore : TensorVal UInt16) (hXCoreSh : xCore.shape = coreSh)
-            (hEnvC : envCur inVid = some (liftFp16Tensor xCore)),
-            let yCore := tensorToTensorValLogical coreSh d hLog
-              (fun ch r col => (NeActOpDesc.generalLut tbl preScale none).eval
-                (tensorValToTensorLogical d xCore (hXCoreSh ▸ hLog) ch r col))
-            let lutNd : IRNode CoreOp := {
-              name := nodeName
-              op := .lut (.lut lspec)
-              inputs := #[inVid]
-              outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
-            }
-            evalCoreLutVal (.lut lspec) xCore { shape := coreSh.toArray, dtype := .fp16 } = some [yCore] ∧
-            evalNode onnxCoreQuantSem envCur lutNd = some (Env.set envCur outVid (liftFp16Tensor yCore)) ∧
-            evalNode coreFp16QuantSem envCur lutNd = some (Env.set envCur outVid (liftFp16Tensor yCore)) ∧
-            (∀ idx, isF16NaN (yCore.data idx) = false) := by
-          intro d hLog xCore hXCoreSh hEnvC
-          let yCore := tensorToTensorValLogical coreSh d hLog
-            (fun ch r col => (NeActOpDesc.generalLut tbl preScale none).eval
-              (tensorValToTensorLogical d xCore (hXCoreSh ▸ hLog) ch r col))
-          let lutNd : IRNode CoreOp := {
-            name := nodeName
-            op := .lut (.lut lspec)
-            inputs := #[inVid]
-            outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
-          }
-          have hCoreEval : coreFp16EvalCompute (.lut (.lut lspec)) [xCore]
-              [{ shape := coreSh.toArray, dtype := .fp16 }] = some [yCore] :=
-            evalCoreLutVal_any (.lut lspec) (.generalLut tbl preScale none) hExt coreSh d hLog xCore hXCoreSh
-          have hOnnxEval : onnxCoreEvalCompute (.lut (.lut lspec)) [xCore]
-              [{ shape := coreSh.toArray, dtype := .fp16 }] = some [yCore] := by
-            have h := evalCoreLutVal_onnx (.lut lspec) (.generalLut tbl preScale none) hExt coreSh d hLog xCore hXCoreSh
-            simpa [yCore, onnxNeActEval] using h
-          refine ⟨hCoreEval, ?_, ?_, ?_⟩
-          · exact evalSingleOutputNode_sem onnxCoreQuantSem envCur lutNd [liftFp16Tensor xCore]
-              outVid { shape := coreSh.toArray, dtype := .fp16 } yCore rfl
-              (by simp [lutNd, lookupAll, hEnvC])
-              (by simp [lutNd, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
-                    unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, hOnnxEval])
-              (by simp [yCore, tensorToTensorValLogical])
-          · exact evalSingleOutputNode_sem coreFp16QuantSem envCur lutNd [liftFp16Tensor xCore]
-              outVid { shape := coreSh.toArray, dtype := .fp16 } yCore rfl
-              (by simp [lutNd, lookupAll, hEnvC])
-              (by simp [lutNd, coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute,
-                    unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, hCoreEval])
-              (by simp [yCore, tensorToTensorValLogical])
-          · intro idx
-            dsimp only [yCore, tensorToTensorValLogical, NeActOpDesc.eval]
-            exact isF16NaN_lutTable_eval tbl preScale none _ false
-        unfold validateCoreLutShape at hVal
-        cases hLog : logicalToDims? inShape with
-        | some d =>
-          rw [hLog] at hVal
-          obtain ⟨⟨⟩, hVDims, hPure⟩ := except_bind_ok hVal
-          cases hPure
-          have hCoreEq := onnxShapeToCoreShape_eq_self_of_logicalToDims hLog
-          have hLiftX : liftOnnxToCoreTensorVal xOnnx = xOnnx :=
-            liftOnnxToCoreTensorVal_eq_self xOnnx (by rw [hXSh, hCoreEq])
-          rw [hLiftX] at hEnv
-          obtain ⟨hCoreEval, hNdOnnx, hNdCore, hYNN⟩ := hCoreNode d hLog xOnnx hXSh hEnv
-          let yOnnx := tensorToTensorValLogical inShape d hLog
-            (fun ch r col => (NeActOpDesc.generalLut tbl preScale none).eval
-              (tensorValToTensorLogical d xOnnx (hXSh ▸ hLog) ch r col))
-          have hYSh : yOnnx.shape = inShape := rfl
-          have hLiftY : liftOnnxToCoreTensorVal yOnnx = yOnnx :=
-            liftOnnxToCoreTensorVal_eq_self yOnnx (by rw [hYSh, hCoreEq])
-          refine ⟨yOnnx, ?_, hYSh, hYNN, by rw [hLiftY]; exact hNdOnnx, by rw [hLiftY]; exact hNdCore⟩
-          unfold evalOnnxCoreLutTensor
+        let lutNd : IRNode CoreOp := {
+          name := nodeName
+          op := .lut (.lut lspec)
+          inputs := #[inVid]
+          outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
+        }
+        obtain ⟨yOnnx, hYSh, ⟨hNdOnnx, hNdCore, hYCoreNN⟩, hEvalCases⟩ :=
+          evalOnnxCorePointwise_step (evalCore := evalCoreLutVal (.lut lspec))
+            (P := fun yCore =>
+              evalNode onnxCoreQuantSem envCur lutNd = some (Env.set envCur outVid (liftFp16Tensor yCore)) ∧
+              evalNode coreFp16QuantSem envCur lutNd = some (Env.set envCur outVid (liftFp16Tensor yCore)) ∧
+              ∀ idx, isF16NaN (yCore.data idx) = false)
+            hVal hXSh hEnv fun d hLog xCore hXCoreSh hEnvC => by
+              let yCore := tensorToTensorValLogical coreSh d hLog
+                (fun ch r col => (NeActOpDesc.generalLut tbl preScale none).eval
+                  (tensorValToTensorLogical d xCore (hXCoreSh ▸ hLog) ch r col))
+              have hCoreEval : coreFp16EvalCompute (.lut (.lut lspec)) [xCore]
+                  [{ shape := coreSh.toArray, dtype := .fp16 }] = some [yCore] :=
+                evalCoreLutVal_any (.lut lspec) (.generalLut tbl preScale none) hExt coreSh d hLog xCore hXCoreSh
+              have hOnnxEval : onnxCoreEvalCompute (.lut (.lut lspec)) [xCore]
+                  [{ shape := coreSh.toArray, dtype := .fp16 }] = some [yCore] := by
+                have h := evalCoreLutVal_onnx (.lut lspec) (.generalLut tbl preScale none) hExt coreSh d hLog xCore hXCoreSh
+                simpa [yCore, onnxNeActEval] using h
+              refine ⟨yCore, rfl, hCoreEval,
+                evalSingleOutputNode_sem onnxCoreQuantSem envCur lutNd [liftFp16Tensor xCore]
+                  outVid { shape := coreSh.toArray, dtype := .fp16 } yCore rfl
+                  (by simp [lutNd, lookupAll, hEnvC])
+                  (by simp [lutNd, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
+                        unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, hOnnxEval])
+                  (by simp [yCore, tensorToTensorValLogical]),
+                evalSingleOutputNode_sem coreFp16QuantSem envCur lutNd [liftFp16Tensor xCore]
+                  outVid { shape := coreSh.toArray, dtype := .fp16 } yCore rfl
+                  (by simp [lutNd, lookupAll, hEnvC])
+                  (by simp [lutNd, coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute,
+                        unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor, hCoreEval])
+                  (by simp [yCore, tensorToTensorValLogical]),
+                fun idx => isF16NaN_lutTable_eval tbl preScale none _ false⟩
+        have hYNN : ∀ idx, isF16NaN (yOnnx.data idx) = false := fun idx => by
+          have hiC : idx.val < shapeProd (liftOnnxToCoreTensorVal yOnnx).shape := by
+            rw [liftOnnxToCoreTensorVal_shape, shapeProd_onnxShapeToCoreShape]; exact idx.isLt
+          rw [← liftOnnxToCoreTensorVal_data yOnnx idx.val hiC idx.isLt]
+          exact hYCoreNN ⟨idx.val, hiC⟩
+        refine ⟨yOnnx, ?_, hYSh, hYNN, hNdOnnx, hNdCore⟩
+        rcases hEvalCases with ⟨d, hLog, hVDims, rfl, hCoreEval⟩ |
+            ⟨m, k, d3, hLog, rfl, hm, hk, rfl, hLog3, hVDims, hX3Sh, hCoreEval, hUn⟩
+        · unfold evalOnnxCoreLutTensor
           rw [hXSh, hLog]
           simp only [bind, Except.bind, hVDims, hCoreEval, pure, Except.pure]
-          rfl
-        | none =>
-          rw [hLog] at hVal
-          match hSh : inShape with
-          | [m, k] =>
-            dsimp only at hVal
-            split at hVal
-            · rename_i hCond
-              simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
-              cases hLog3 : logicalToDims? [1, m, k] with
-              | none => rw [hLog3] at hVal; cases hVal
-              | some d3 =>
-                rw [hLog3] at hVal
-                obtain ⟨⟨⟩, hVDims, hPure⟩ := except_bind_ok hVal
-                cases hPure
-                have hLiftX : liftOnnxToCoreTensorVal xOnnx = liftOnnxTensorVal2DTo3D xOnnx :=
-                  liftOnnxToCoreTensorVal_eq_2DTo3D hXSh hCond.1 hCond.2
-                rw [hLiftX] at hEnv
-                have hX3Sh : (liftOnnxTensorVal2DTo3D xOnnx).shape = [1, m, k] := by
-                  unfold liftOnnxTensorVal2DTo3D
-                  cases xOnnx with | mk sh data => dsimp only at hXSh; subst hXSh; rfl
-                obtain ⟨hCoreEval, hNdOnnx, hNdCore, hY3NN⟩ :=
-                  hCoreNode d3 hLog3 (liftOnnxTensorVal2DTo3D xOnnx) hX3Sh hEnv
-                let y3 := tensorToTensorValLogical [1, m, k] d3 hLog3
-                  (fun ch r col => (NeActOpDesc.generalLut tbl preScale none).eval
-                    (tensorValToTensorLogical d3 (liftOnnxTensorVal2DTo3D xOnnx) (hX3Sh ▸ hLog3) ch r col))
-                obtain ⟨yOnnx, hUn, hYSh, hYData⟩ := unliftOnnxTensorVal3DTo2D_some (m := m) (k := k) (y3 := y3) rfl
-                have hLiftY : liftOnnxToCoreTensorVal yOnnx = y3 :=
-                  liftOnnxToCoreTensorVal_unlift3DTo2D hCond.1 hCond.2 rfl hUn
-                refine ⟨yOnnx, ?_, hYSh, fun idx => by
-                    have hProdEq : shapeProd yOnnx.shape = shapeProd y3.shape := by
-                      rw [hYSh]; simp [y3, tensorToTensorValLogical, shapeProd]
-                    rw [hYData idx.val idx.isLt (Nat.lt_of_lt_of_eq idx.isLt hProdEq)]
-                    exact hY3NN _,
-                  by rw [hLiftY]; exact hNdOnnx, by rw [hLiftY]; exact hNdCore⟩
-                unfold evalOnnxCoreLutTensor
-                rw [hXSh, hLog]
-                simp only [hCond.1, hCond.2, decide_true, Bool.and_self, ↓reduceIte, hX3Sh, hLog3,
-                  bind, Except.bind, hVDims, hCoreEval, pure, Except.pure]
-                change (match unliftOnnxTensorVal3DTo2D m k y3 with
-                  | some y => Except.ok y
-                  | none => _) = Except.ok yOnnx
-                rw [hUn]
-            · cases hVal
-          | [] | [_] | [_, _, _] | [_, _, _, _] | _ :: _ :: _ :: _ :: _ :: _ =>
-            dsimp only at hVal; cases hVal
+        · unfold evalOnnxCoreLutTensor
+          rw [hXSh, hLog]
+          simp only [hm, hk, decide_true, Bool.and_self, ↓reduceIte, hX3Sh, hLog3,
+            bind, Except.bind, hVDims, hCoreEval, hUn, pure, Except.pure]
     | copy | relu | relu6 | clip _ _ | abs | sign | threshold _
     | thresholdedRelu _ | clampMax _ | clampMin _ => cases hLut
 
@@ -485,110 +357,50 @@ theorem evalOnnxCoreUnaryTensor_step
       }
       evalNode onnxCoreQuantSem envCur uNd =
         some (Env.set envCur outVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
-  have hCoreNode : ∀ (d : TensorDims) (hLog : logicalToDims? coreSh = some d)
-      (xCore : TensorVal UInt16) (hXCoreSh : xCore.shape = coreSh)
-      (hEnvC : envCur inVid = some (liftFp16Tensor xCore)),
-      let yCore := tensorToTensorValLogical coreSh d hLog
-        (fun ch r col => evalDagUnaryOp dagOp
-          (tensorValToTensorLogical d xCore (hXCoreSh ▸ hLog) ch r col))
-      let uNd : IRNode CoreOp := {
-        name := nodeName
-        op := .elemUnary uop
-        inputs := #[inVid]
-        outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
-      }
-      evalCoreUnaryVal uop xCore { shape := coreSh.toArray, dtype := .fp16 } = some [yCore] ∧
-      evalNode onnxCoreQuantSem envCur uNd = some (Env.set envCur outVid (liftFp16Tensor yCore)) := by
-    intro d hLog xCore hXCoreSh hEnvC
-    let yCore := tensorToTensorValLogical coreSh d hLog
-      (fun ch r col => evalDagUnaryOp dagOp
-        (tensorValToTensorLogical d xCore (hXCoreSh ▸ hLog) ch r col))
-    let uNd : IRNode CoreOp := {
-      name := nodeName
-      op := .elemUnary uop
-      inputs := #[inVid]
-      outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
-    }
-    have hDtF : (DType.fp16 != DType.fp16) = false := rfl
-    have hCoreEval : evalCoreUnaryVal uop xCore { shape := coreSh.toArray, dtype := .fp16 } =
-        some [yCore] := by
-      unfold evalCoreUnaryVal
-      simp only [hDtF, Bool.false_eq_true, ↓reduceIte, List.toList_toArray]
-      split
-      · rename_i hN; rw [hLog] at hN; cases hN
-      · rename_i d' hLog'
-        have hEq : d' = d := Option.some.inj (hLog'.symm.trans hLog)
-        subst hEq
-        simp only [hXCoreSh, ↓reduceDIte, hDag]
-        rfl
-    refine ⟨hCoreEval, ?_⟩
-    exact evalSingleOutputNode_sem onnxCoreQuantSem envCur uNd [liftFp16Tensor xCore]
-      outVid { shape := coreSh.toArray, dtype := .fp16 } yCore rfl
-      (by simp [uNd, lookupAll, hEnvC])
-      (by simp [uNd, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
-            coreFp16QuantEvalCompute, unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor,
-            coreFp16EvalCompute, hCoreEval])
-      (by simp [yCore, tensorToTensorValLogical])
-  unfold validateCoreLutShape at hVal
-  cases hLog : logicalToDims? inShape with
-  | some d =>
-    rw [hLog] at hVal
-    obtain ⟨⟨⟩, hVDims, hPure⟩ := except_bind_ok hVal
-    cases hPure
-    have hCoreEq := onnxShapeToCoreShape_eq_self_of_logicalToDims hLog
-    have hLiftX : liftOnnxToCoreTensorVal xOnnx = xOnnx :=
-      liftOnnxToCoreTensorVal_eq_self xOnnx (by rw [hXSh, hCoreEq])
-    rw [hLiftX] at hEnv
-    obtain ⟨hCoreEval, hNdOnnx⟩ := hCoreNode d hLog xOnnx hXSh hEnv
-    let yOnnx := tensorToTensorValLogical inShape d hLog
-      (fun ch r col => evalDagUnaryOp dagOp (tensorValToTensorLogical d xOnnx (hXSh ▸ hLog) ch r col))
-    have hYSh : yOnnx.shape = inShape := rfl
-    have hLiftY : liftOnnxToCoreTensorVal yOnnx = yOnnx :=
-      liftOnnxToCoreTensorVal_eq_self yOnnx (by rw [hYSh, hCoreEq])
-    refine ⟨yOnnx, ?_, hYSh, by rw [hLiftY]; exact hNdOnnx⟩
-    unfold evalOnnxCoreUnaryTensor
+  let uNd : IRNode CoreOp := {
+    name := nodeName
+    op := .elemUnary uop
+    inputs := #[inVid]
+    outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
+  }
+  obtain ⟨yOnnx, hYSh, hNdOnnx, hEvalCases⟩ :=
+    evalOnnxCorePointwise_step (evalCore := evalCoreUnaryVal uop)
+      (P := fun yCore =>
+        evalNode onnxCoreQuantSem envCur uNd = some (Env.set envCur outVid (liftFp16Tensor yCore)))
+      hVal hXSh hEnv fun d hLog xCore hXCoreSh hEnvC => by
+        let yCore := tensorToTensorValLogical coreSh d hLog
+          (fun ch r col => evalDagUnaryOp dagOp
+            (tensorValToTensorLogical d xCore (hXCoreSh ▸ hLog) ch r col))
+        have hDtF : (DType.fp16 != DType.fp16) = false := rfl
+        have hCoreEval : evalCoreUnaryVal uop xCore { shape := coreSh.toArray, dtype := .fp16 } =
+            some [yCore] := by
+          unfold evalCoreUnaryVal
+          simp only [hDtF, Bool.false_eq_true, ↓reduceIte, List.toList_toArray]
+          split
+          · rename_i hN; rw [hLog] at hN; cases hN
+          · rename_i d' hLog'
+            have hEq : d' = d := Option.some.inj (hLog'.symm.trans hLog)
+            subst hEq
+            simp only [hXCoreSh, ↓reduceDIte, hDag]
+            rfl
+        refine ⟨yCore, rfl, hCoreEval,
+          evalSingleOutputNode_sem onnxCoreQuantSem envCur uNd [liftFp16Tensor xCore]
+            outVid { shape := coreSh.toArray, dtype := .fp16 } yCore rfl
+            (by simp [uNd, lookupAll, hEnvC])
+            (by simp [uNd, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
+                  coreFp16QuantEvalCompute, unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor,
+                  coreFp16EvalCompute, hCoreEval])
+            (by simp [yCore, tensorToTensorValLogical])⟩
+  refine ⟨yOnnx, ?_, hYSh, hNdOnnx⟩
+  rcases hEvalCases with ⟨d, hLog, hVDims, rfl, hCoreEval⟩ |
+      ⟨m, k, d3, hLog, rfl, hm, hk, rfl, hLog3, hVDims, hX3Sh, hCoreEval, hUn⟩
+  · unfold evalOnnxCoreUnaryTensor
     rw [hXSh, hLog]
     simp only [bind, Except.bind, hVDims, hCoreEval, pure, Except.pure]
-    rfl
-  | none =>
-    rw [hLog] at hVal
-    match hSh : inShape with
-    | [m, k] =>
-      dsimp only at hVal
-      split at hVal
-      · rename_i hCond
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
-        cases hLog3 : logicalToDims? [1, m, k] with
-        | none => rw [hLog3] at hVal; cases hVal
-        | some d3 =>
-          rw [hLog3] at hVal
-          obtain ⟨⟨⟩, hVDims, hPure⟩ := except_bind_ok hVal
-          cases hPure
-          have hLiftX : liftOnnxToCoreTensorVal xOnnx = liftOnnxTensorVal2DTo3D xOnnx :=
-            liftOnnxToCoreTensorVal_eq_2DTo3D hXSh hCond.1 hCond.2
-          rw [hLiftX] at hEnv
-          have hX3Sh : (liftOnnxTensorVal2DTo3D xOnnx).shape = [1, m, k] := by
-            unfold liftOnnxTensorVal2DTo3D
-            cases xOnnx with | mk sh data => dsimp only at hXSh; subst hXSh; rfl
-          obtain ⟨hCoreEval, hNdOnnx⟩ := hCoreNode d3 hLog3 (liftOnnxTensorVal2DTo3D xOnnx) hX3Sh hEnv
-          let y3 := tensorToTensorValLogical [1, m, k] d3 hLog3
-            (fun ch r col => evalDagUnaryOp dagOp
-              (tensorValToTensorLogical d3 (liftOnnxTensorVal2DTo3D xOnnx) (hX3Sh ▸ hLog3) ch r col))
-          obtain ⟨yOnnx, hUn, hYSh, _⟩ := unliftOnnxTensorVal3DTo2D_some (m := m) (k := k) (y3 := y3) rfl
-          have hLiftY : liftOnnxToCoreTensorVal yOnnx = y3 :=
-            liftOnnxToCoreTensorVal_unlift3DTo2D hCond.1 hCond.2 rfl hUn
-          refine ⟨yOnnx, ?_, hYSh, by rw [hLiftY]; exact hNdOnnx⟩
-          unfold evalOnnxCoreUnaryTensor
-          rw [hXSh, hLog]
-          simp only [hCond.1, hCond.2, decide_true, Bool.and_self, ↓reduceIte, hX3Sh, hLog3,
-            bind, Except.bind, hVDims, hCoreEval, pure, Except.pure]
-          change (match unliftOnnxTensorVal3DTo2D m k y3 with
-            | some y => Except.ok y
-            | none => _) = Except.ok yOnnx
-          rw [hUn]
-      · cases hVal
-    | [] | [_] | [_, _, _] | [_, _, _, _] | _ :: _ :: _ :: _ :: _ :: _ =>
-      dsimp only at hVal; cases hVal
+  · unfold evalOnnxCoreUnaryTensor
+    rw [hXSh, hLog]
+    simp only [hm, hk, decide_true, Bool.and_self, ↓reduceIte, hX3Sh, hLog3,
+      bind, Except.bind, hVDims, hCoreEval, hUn, pure, Except.pure]
 
 /-- One-step simulation for `evalOnnxCoreReduceTensor` with `op ∈ {.mean, .max, .invSum}` and
     `eps = 0`, covering PE reduce, NE channel reduce, NE channel `.invSum`, and 2D `[M, K]` lift. -/
@@ -1494,30 +1306,27 @@ theorem prepareLayerNormParam_sim
           unfold evalOnnxCoreBinaryTensor
           rw [hLhsSh, hParamSh, hBcast, ← hCoreEqX]
           simp only [hEvOnnx, pure, Except.pure]
-        split at hPrep
-        · rename_i d _ _ k
+        have hBrArg : ∃ d dimMatch targetSh,
+            paramShape = [1, d] ∧
+            (targetSh = [1, 1, d] ∧ coreSh.length = 3 ∨ targetSh = [1, 1, 1, d] ∧ coreSh.length = 4) ∧
+            emitLayerNormParamBridge baseName curNextVid paramVid d dimMatch xShape coreSh targetSh =
+              .ok (nv1, pUseVid, pUseSh, pNds) := by
           split at hPrep
-          · rename_i hCond
-            simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hCond
-            obtain ⟨⟨⟩, hChk, hPure⟩ := except_bind_ok hPrep
-            cases hEmit : emitReshapeBridged s!"{baseName}_rsh" paramVid [1, d] [1, 1, d] curNextVid with
-            | mk nvR pairR =>
-              rcases pairR with ⟨vidR, ndsR⟩
-              rw [hEmit] at hPure; cases hPure
-              exact hBridgeHelper d [1, 1, d] rfl hCond.1 (Or.inl ⟨rfl, rfl⟩) hChk hEmit rfl
+          · rename_i d _ _ k; exact ⟨d, k, [1, 1, d], rfl, Or.inl ⟨rfl, rfl⟩, hPrep⟩
+          · rename_i d _ _ w; exact ⟨d, w, [1, 1, 1, d], rfl, Or.inr ⟨rfl, rfl⟩, hPrep⟩
           · cases hPrep
-        · rename_i d _ _ w
-          split at hPrep
-          · rename_i hCond
-            simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hCond
-            obtain ⟨⟨⟩, hChk, hPure⟩ := except_bind_ok hPrep
-            cases hEmit : emitReshapeBridged s!"{baseName}_rsh" paramVid [1, d] [1, 1, 1, d] curNextVid with
-            | mk nvR pairR =>
-              rcases pairR with ⟨vidR, ndsR⟩
-              rw [hEmit] at hPure; cases hPure
-              exact hBridgeHelper d [1, 1, 1, d] rfl hCond.1 (Or.inr ⟨rfl, rfl⟩) hChk hEmit rfl
-          · cases hPrep
-        · cases hPrep
+        rcases hBrArg with ⟨d, dimMatch, targetSh, hPSh, hTgt, hBr⟩
+        unfold emitLayerNormParamBridge at hBr
+        split at hBr
+        · rename_i hCond
+          simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hCond
+          obtain ⟨⟨⟩, hChk, hPure⟩ := except_bind_ok hBr
+          cases hEmit : emitReshapeBridged s!"{baseName}_rsh" paramVid [1, d] targetSh curNextVid with
+          | mk nvR pairR =>
+            rcases pairR with ⟨vidR, ndsR⟩
+            rw [hEmit] at hPure; cases hPure
+            exact hBridgeHelper d pUseSh hPSh hCond.1 hTgt hChk hEmit rfl
+        · cases hBr
   | none =>
     rw [hLogX] at hPrep
     obtain ⟨⟨nvL, p3Vid, p3Sh, pNdsL⟩, hLift, hRest⟩ := except_bind_ok hPrep

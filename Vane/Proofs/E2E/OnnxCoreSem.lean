@@ -1,9 +1,6 @@
 module
 
-public import Vane.Spec.CoreFp16Sem
-public import Vane.Spec.OnnxGraphSem
 public import Vane.Spec.FrozenFusion
-public import Vane.IR.Passes.ViewSimplify
 public import Vane.Frontend.Lower
 import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.Surface
@@ -78,15 +75,6 @@ theorem onnxNeActEval_eq_eval_of_nonNaN (op : NeActOpDesc) (u : UInt16)
         else none
       | _, _ => none
   | op, ins, outTys => coreFp16EvalCompute op ins outTys
-
-theorem onnxCoreEvalCompute_ne_lut (op : CoreOp) (ins : List (TensorVal UInt16))
-    (outTys : List TensorType) (hNe : ∀ act, op ≠ .lut act) :
-    onnxCoreEvalCompute op ins outTys = coreFp16EvalCompute op ins outTys := by
-  cases op with
-  | lut act => exact absurd rfl (hNe act)
-  | const _ | reshape _ | transpose _ | slice _ _ _ | concat _
-  | conv _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
-  | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ | dequantize _ => rfl
 
 theorem onnxCoreEvalCompute_len :
     ∀ op ins outTys outs, onnxCoreEvalCompute op ins outTys = some outs →

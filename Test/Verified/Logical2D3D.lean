@@ -151,9 +151,8 @@ private def checkLogical2DPositive (parallel : Bool) : Except String Unit := do
       let _ ← checkStrictMultiE2E s!"{tgt.name}/2d-unary-lut" g 6111
       pure ()
 
-    -- 1c. 2D elemBinary: runtime-runtime, scalar broadcast, [C], [1,C], scalar constants
     -- 1c. 2D binary ops: 3-runtime-input broadcast + scalar uniform consts, AND
-    --     2-runtime-input + bundled 1D/2D static consts (leaving >3 packed runtime inputs to M7.1c)
+    --     2-runtime-input + bundled 1D/2D static consts
     checks := checks.push fun () => do
       let ty := mkTy2D 8
       let gRt : SSAGraph CoreOp := {

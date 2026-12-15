@@ -32,8 +32,8 @@ by composing:
    across all 13 `CoreOp`s.
 3. `Vane.Proofs.E2E.ValidateBridge`: generic all-13-`CoreOp` / all-18-`DagAneNode`
    `validateCoreToAne_noNeNorm_onnxCore_eq` bridge and `needsInputNeNorm` agreement.
-4. `Vane.Proofs.E2E.SimHelpers` + `Vane.Proofs.E2E.Sim`: `lowerOnnxNodes_sim` and ONNX/CoreIR
-   input/output surface simulation.
+4. `Vane.Proofs.E2E.{SimHelpers,SimTensorOpsHelpers,SimTensorOps,SimNormActHelpers,SimNormAct,Sim}`:
+   `lowerOnnxNodes_sim` across all 26 ONNX ops and ONNX/CoreIR input/output surface simulation.
 5. `e2e_core_to_chain_concurrent_sound_aux` (for `.dag` single-HWX & `--partition` chains),
    `lowerCoreToAne_multi_sound` + `validateSpatialTiledWithViews_e2e_concurrent_sound`
    (for `.spatialTile` chains), and `unifiedChain_e2e_concurrent_sound`.

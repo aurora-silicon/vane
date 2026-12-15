@@ -1,9 +1,9 @@
 module
 
 public import Test.Harness
+import Test.OnnxCommon
 import Vane.Frontend.Lower
 import Vane.IR.Passes.CoreFuse
-import Vane.Spec.FrozenE2E
 
 open Vane.Binary
 open Vane.Float16
@@ -18,10 +18,10 @@ open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
-open Vane.Spec.MachineMicroOp
+open OnnxCommon
 
 /-!
-# Verified M7.3 ONNX E2E Tests (`Test.OnnxM73`)
+# Verified ONNX Normalization, Activation & Transformer E2E Tests (`Test.OnnxNormAct`)
 
 End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 `compileOnnxBytes` → strict `verifyHwxTasksWithFootprints ... true` →
@@ -43,190 +43,7 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 6. Compact 1-Block Channels-First ViT Backbone Fixture (single-input ONNX opset 20, 0-ULP).
 -/
 
-namespace OnnxM73Tests
-
-private def pbVITyped (name : String) (dims : Array Int) (elemType : Int := onnxFloat16) : ProtoBuilder := Id.run do
-  let mut sh := ProtoBuilder.empty
-  for d in dims do
-    sh := sh.writeMessage 1 (ProtoBuilder.empty.writeInt64 1 d)
-  let tt := (ProtoBuilder.empty.writeInt64 1 elemType).writeMessage 2 sh
-  let tp := ProtoBuilder.empty.writeMessage 1 tt
-  (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
-
-private def pbTensorFp16Raw (name : String) (dims : Array Int) (words : Array UInt16) : ProtoBuilder :=
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat16
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 (u16ArrayToBytes words)
-
-private def pbI64RawTensor (name : String) (dims : Array Int) (vals : Array Int) : ProtoBuilder :=
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 _root_.onnxInt64
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 (mkI64Bytes vals)
-
-private def chainConstantsBlob (chain : VerifiedUnifiedChain) : ByteArray :=
-  match chain.kind with
-  | .dag vc => vc.part.constantsBlob
-  | .spatialTile _ => ByteArray.empty
-
-private def dimsOfShape! (label : String) (sh : List Nat) : Except String TensorDims :=
-  match onnxShapeToDims? sh with
-  | some d => pure d
-  | none => throw s!"{label}: unsupported logical shape {sh}"
-
-private def mkDetFp16Words (n : Nat) (seed : Nat) (vals : Array UInt16) : Array UInt16 :=
-  Array.ofFn (n := n) fun i =>
-    vals.getD ((i.val * 7 + seed * 3 + 1) % vals.size) 0x3c00
-
-private def mkSurfacePattern (d : TensorDims) (seed : Nat) (vals : Array UInt16) : Machine.Surface UInt16 :=
-  surfaceOf d fun ch r col =>
-    let flat := (ch.val * d.h + r.val) * d.w + col.val
-    vals.getD ((flat * 5 + seed * 11 + 1) % vals.size) 0x3c00
-
-private def neNormFp16Vals : Array UInt16 := #[
-  0x0000, -- +0.0
-  0x3400, -- +0.25
-  0xb400, -- -0.25
-  0x3800, -- +0.5
-  0xb800, -- -0.5
-  0x3a00, -- +0.75
-  0xba00, -- -0.75
-  0x3c00, -- +1.0
-  0xbc00, -- -1.0
-  0x3e00, -- +1.5
-  0xbe00, -- -1.5
-  0x4000, -- +2.0
-  0xc000  -- -2.0
-]
-
-private def smallFp16Vals : Array UInt16 := #[
-  0x2c00, -- +0.0625
-  0xac00, -- -0.0625
-  0x3000, -- +0.125
-  0xb000, -- -0.125
-  0x3200, -- +0.1875
-  0xb200, -- -0.1875
-  0x3400, -- +0.25
-  0xb400, -- -0.25
-  0x3600, -- +0.375
-  0xb600  -- -0.375
-]
-
-private def posFp16Vals : Array UInt16 := #[
-  0x3400, -- +0.25
-  0x3800, -- +0.5
-  0x3a00, -- +0.75
-  0x3c00, -- +1.0
-  0x3e00, -- +1.5
-  0x4000, -- +2.0
-  0x4200, -- +3.0
-  0x4400  -- +4.0
-]
-
-private def buildConcurrentTraces (label : String) (chain : VerifiedUnifiedChain) :
-    Except String (Array (List MicroOp)) := do
-  let nSteps := unifiedChainStepCount chain
-  let mut traces : Array (List MicroOp) := Array.mkEmpty nSteps
-  for s in [:nSteps] do
-    let some (hwx, info) := unifiedChainStepHwx? chain s
-      | throw s!"{label}: missing step {s} HWX"
-    let _ ← validateHwx hwx
-    let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
-    traces := traces.push (seqTrace fps.size)
-  pure traces
-
-private def checkOnnxConcurrent0Ulp (label : String) (rawOnnx : ByteArray)
-    (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
-    (outShape : List Nat)
-    (checkChain : Target → VerifiedUnifiedChain → Except String Unit := fun _ _ => pure ()) :
-    Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outD ← dimsOfShape! label outShape
-  let wantSurfs ← evalOnnxBytes rawOnnx { target := .h16 } inSurfs
-  if wantSurfs.size != 1 then
-    throw s!"{label}: expected 1 output from evalOnnxBytes, got {wantSurfs.size}"
-  let want := wantSurfs[0]!
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { target := tgt }
-    checkChain tgt chain
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
-    let got := gotSurfs[0]!
-    for hCh : ch in [:outD.c] do
-      for hR : r in [:outD.h] do
-        for hCol : col in [:outD.w] do
-          let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          if gv != wv then
-            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
-
-private def runCheck (name : String) (f : Unit → Except String Unit) : TestResult :=
-  match f () with
-  | .ok () => { name := name, passed := true, detail := "ok" }
-  | .error e => { name := name, passed := false, detail := e }
-
-/-- Materialize a `TensorVal UInt16` closure into an array-backed `TensorVal UInt16` with
-    mathematically identical elements (`O(N)` per node instead of exponential closure re-evaluation
-    on deep multi-layer DAGs like the 54-node 1-block ViT fixture). -/
-private def materializeTensorVal (tv : TensorVal UInt16) : TensorVal UInt16 :=
-  let arr := Array.ofFn (n := shapeProd tv.shape) tv.data
-  { shape := tv.shape
-    data := fun idx => arr[idx.val]'(by simp [arr]) }
-
-/-- Exact memoized driver for `evalOnnxNodeExtended`: runs the exact pinned spec functions
-    (`parseOnnx`, `extractDefaultOnnxOpset`, `extractOnnxAllInitSpecs`, `extractOnnxInputSpecs`,
-    `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNodeExtended`, `collectOnnxOutputs`),
-    materializing each node's output tensor into an `Array UInt16` after each step so deep graphs
-    evaluate in linear time while preserving bit-for-bit equality with `evalOnnxBytes`. -/
-private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
-    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
-  let model ← parseOnnx rawOnnx
-  checkOnnxOpsetImports model.opsetImports.toList
-  let opset ← extractDefaultOnnxOpset model.opsetImports.toList
-  let g := model.graph
-  let (initSpecs, int64Inits) ← extractOnnxAllInitSpecs g
-  let inSpecs ← extractOnnxInputSpecs g
-  if g.outputs.isEmpty then
-    throw "evalOnnxBytesMemoized: ONNX graph has 0 outputs"
-  let env0 ← buildOnnxInputEnv inSpecs.toList inputs.toList []
-  let mut env := buildOnnxInitEnv initSpecs.toList env0
-  for nd in g.nodes do
-    let env' ← evalOnnxNodeExtended opset int64Inits env nd
-    env := match env' with
-      | (nm, tv) :: rest => (nm, materializeTensorVal tv) :: rest
-      | [] => []
-  let outList ← collectOnnxOutputs env g.outputs.toList
-  pure outList.toArray
-
-private def checkOnnxConcurrent0UlpMemoized (label : String) (rawOnnx : ByteArray)
-    (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
-    (outShape : List Nat)
-    (checkChain : Target → VerifiedUnifiedChain → Except String Unit := fun _ _ => pure ()) :
-    Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outD ← dimsOfShape! label outShape
-  let wantSurfs ← evalOnnxBytesMemoized rawOnnx inSurfs
-  if wantSurfs.size != 1 then
-    throw s!"{label}: expected 1 output from evalOnnxBytesMemoized, got {wantSurfs.size}"
-  let want := wantSurfs[0]!
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { target := tgt }
-    checkChain tgt chain
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
-    let got := gotSurfs[0]!
-    for hCh : ch in [:outD.c] do
-      for hR : r in [:outD.h] do
-        for hCol : col in [:outD.w] do
-          let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          if gv != wv then
-            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+namespace OnnxNormActTests
 
 -- ============================================================================
 -- 1. Gelu (opset >= 20, 4D / 3D / 2D + negative opset 19 & approximate="tanh")
@@ -252,22 +69,12 @@ private def testGeluNegative (_ : Unit) : Except String Unit := do
   let raw19 := pbWrapModel 19 g19
   let d ← dimsOfShape! "gelu_op19" [1, 16, 1, 16]
   let xSurf := mkSurfacePattern d 4 neNormFp16Vals
-  match compileOnnxBytes raw19 { target := .h17 } with
-  | .ok _ => throw "gelu_op19: expected compileOnnxBytes to reject opset 19 Gelu"
-  | .error _ => pure ()
-  match evalOnnxBytes raw19 { target := .h17 } #[xSurf] with
-  | .ok _ => throw "gelu_op19: expected evalOnnxBytes to reject opset 19 Gelu"
-  | .error _ => pure ()
+  expectOnnxReject "gelu_op19" raw19 #[xSurf] "opset 19 Gelu"
   -- Reject approximate="tanh"
   let ndTanh := pbNode "Gelu" "gtanh" #["x"] #["y"] #[pbAttrString "approximate" "tanh"]
   let gTanh := pbGraph "gelu_tanh" #[pbVITyped "x" #[1, 16, 1, 16]] #[pbVITyped "y" #[1, 16, 1, 16]] #[] #[ndTanh]
   let rawTanh := pbWrapModel 20 gTanh
-  match compileOnnxBytes rawTanh { target := .h17 } with
-  | .ok _ => throw "gelu_tanh: expected compileOnnxBytes to reject approximate='tanh'"
-  | .error _ => pure ()
-  match evalOnnxBytes rawTanh { target := .h17 } #[xSurf] with
-  | .ok _ => throw "gelu_tanh: expected evalOnnxBytes to reject approximate='tanh'"
-  | .error _ => pure ()
+  expectOnnxReject "gelu_tanh" rawTanh #[xSurf] "approximate='tanh'"
 
 -- ============================================================================
 -- 2. Reciprocal & Sqrt (4D / 3D / 2D)
@@ -394,12 +201,7 @@ private def testSoftmaxVitTiny197CompileAndNegative (_ : Unit) : Except String U
   let raw12 := pbWrapModel 12 g12
   let d ← dimsOfShape! "sm_op12" [1, 3, 16, 16]
   let xSurf := mkSurfacePattern d 16 smallFp16Vals
-  match compileOnnxBytes raw12 { target := .h17 } with
-  | .ok _ => throw "sm_op12: expected compileOnnxBytes to reject opset 12 Softmax"
-  | .error _ => pure ()
-  match evalOnnxBytes raw12 { target := .h17 } #[xSurf] with
-  | .ok _ => throw "sm_op12: expected evalOnnxBytes to reject opset 12 Softmax"
-  | .error _ => pure ()
+  expectOnnxReject "sm_op12" raw12 #[xSurf] "opset 12 Softmax"
 
 -- ============================================================================
 -- 5. LayerNormalization (opset 17 / 20: with bias, without bias, eps=0, opset 16 reject)
@@ -434,12 +236,7 @@ private def testLayerNormTokensFirst (_ : Unit) : Except String Unit := do
 
   -- Negative test rejecting opset 16
   let raw16 := pbWrapModel 16 gFull
-  match compileOnnxBytes raw16 { target := .h17 } with
-  | .ok _ => throw "ln_op16: expected compileOnnxBytes to reject opset 16 LayerNormalization"
-  | .error _ => pure ()
-  match evalOnnxBytes raw16 { target := .h17 } #[xSurf] with
-  | .ok _ => throw "ln_op16: expected evalOnnxBytes to reject opset 16 LayerNormalization"
-  | .error _ => pure ()
+  expectOnnxReject "ln_op16" raw16 #[xSurf] "opset 16 LayerNormalization"
 
 -- ============================================================================
 -- 6. Compact 1-Block Channels-First ViT Backbone Fixture (Single-Input ONNX, opset 20, 0-ULP)
@@ -587,22 +384,23 @@ private def testVit1BlockChannelsFirst (_ : Unit) : Except String Unit := do
   -- Full E2E compile + verifyAndSealChain + strict footprint verification + 0-ULP concurrent execution
   let dIn ← dimsOfShape! "vit_1block" [1, 24, 1, 16]
   let xSurf := mkSurfacePattern dIn 70 smallFp16Vals
-  checkOnnxConcurrent0UlpMemoized "vit_1block" raw #[[1, 24, 1, 16]] #[xSurf] [1, 10]
+  checkOnnxConcurrent0Ulp "vit_1block" raw #[[1, 24, 1, 16]] #[xSurf] [1, 10]
     (checkChain := fun tgt chain => do
       if (chainConstantsBlob chain).isEmpty then
         throw s!"vit_1block/{tgt.name}: expected non-empty constantsBlob for ViT FP16 weights/params")
+    (memoized := true)
 
-public def runOnnxM73Tests (parallel : Bool := true) : IO (Array TestResult) :=
+public def runOnnxNormActTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
-    fun () => runCheck "onnx-m73: Gelu opset 20 (4D, 3D, 2D) 0-ULP" testGeluShapes,
-    fun () => runCheck "onnx-m73: Gelu negative (opset 19 & approximate='tanh')" testGeluNegative,
-    fun () => runCheck "onnx-m73: Reciprocal & Sqrt (4D, 3D, 2D) 0-ULP" testReciprocalAndSqrt,
-    fun () => runCheck "onnx-m73: ReduceMean ViT [1,192,1,16] axis=1 (opset 13 & 18) 0-ULP" testReduceMeanOpset13And18,
-    fun () => runCheck "onnx-m73: ReduceMean spatial keepdims=1/0, 3D axis=-1, opset 18 noop 0-ULP" testReduceMeanSpatialAnd3d,
-    fun () => runCheck "onnx-m73: Softmax (4D attn, 4D ch, 3D, 2D [1,32] & [4,16]) 0-ULP" testSoftmaxShapes,
-    fun () => runCheck "onnx-m73: Softmax ViT-Tiny [1,3,197,197] compile+verify & opset 12 reject" testSoftmaxVitTiny197CompileAndNegative,
-    fun () => runCheck "onnx-m73: LayerNormalization opset 17/20 (bias, no-bias, eps=0, opset 16 reject) 0-ULP" testLayerNormTokensFirst,
-    fun () => runCheck "onnx-m73: Compact 1-Block Channels-First ViT Backbone (opset 20, fused Q^T@K) 0-ULP" testVit1BlockChannelsFirst
+    fun () => runCheck "onnx-norm-act: Gelu opset 20 (4D, 3D, 2D) 0-ULP" testGeluShapes,
+    fun () => runCheck "onnx-norm-act: Gelu negative (opset 19 & approximate='tanh')" testGeluNegative,
+    fun () => runCheck "onnx-norm-act: Reciprocal & Sqrt (4D, 3D, 2D) 0-ULP" testReciprocalAndSqrt,
+    fun () => runCheck "onnx-norm-act: ReduceMean ViT [1,192,1,16] axis=1 (opset 13 & 18) 0-ULP" testReduceMeanOpset13And18,
+    fun () => runCheck "onnx-norm-act: ReduceMean spatial keepdims=1/0, 3D axis=-1, opset 18 noop 0-ULP" testReduceMeanSpatialAnd3d,
+    fun () => runCheck "onnx-norm-act: Softmax (4D attn, 4D ch, 3D, 2D [1,32] & [4,16]) 0-ULP" testSoftmaxShapes,
+    fun () => runCheck "onnx-norm-act: Softmax ViT-Tiny [1,3,197,197] compile+verify & opset 12 reject" testSoftmaxVitTiny197CompileAndNegative,
+    fun () => runCheck "onnx-norm-act: LayerNormalization opset 17/20 (bias, no-bias, eps=0, opset 16 reject) 0-ULP" testLayerNormTokensFirst,
+    fun () => runCheck "onnx-norm-act: Compact 1-Block Channels-First ViT Backbone (opset 20, fused Q^T@K) 0-ULP" testVit1BlockChannelsFirst
   ]
 
-end OnnxM73Tests
+end OnnxNormActTests

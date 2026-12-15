@@ -5,7 +5,7 @@
 Maps pretrained `timm` `deit_tiny_patch16_224` weights 1:1 into a channels-first
 `[1, D, 1, S]` (`D=192, H=3, d_h=64, MLP=768, S=197`) FP16 ONNX graph with a single
 standard `[1, 3, 224, 224]` NCHW input and `[1, 1000]` logits output, using only
-E2E-verified Milestone 7 ONNX operators:
+E2E-verified ONNX operators:
   - Exact 16x16 stride-16 patchify via 3x exact one-hot {0.0, 1.0} Conv(k=2, s=2)
     (3 -> 12 -> 48 -> 192) + 1x Conv(192 -> 192, k=2, s=2) carrying the exact permuted
     pretrained `patch_embed.proj` weight + bias -> `[1, 192, 14, 14]`.
@@ -212,7 +212,6 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
     num_blocks = len(model.blocks)
     num_tokens = int(sd["pos_embed"].shape[1])
     num_classes = int(sd["head.weight"].shape[0])
-    ln_eps = float(model.blocks[0].norm1.eps)
 
     assert dim == 192 and num_heads == 3 and head_dim == 64 and num_tokens == 197, (
         f"unexpected ViT dims: D={dim}, H={num_heads}, d_h={head_dim}, S={num_tokens}"
@@ -220,10 +219,19 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
 
     inits: List[TensorProto] = []
     nodes: List[onnx.NodeProto] = []
+    eps_inits: dict[int, str] = {}
+
+    def get_eps_init(eps_val: float, hint: str) -> str:
+        arr16 = canonicalize_fp16(np.array([eps_val], dtype=np.float32), f"{hint}_eps")
+        bits = int(arr16.view(np.uint16).item())
+        if bits not in eps_inits:
+            name = "ln_eps" if not eps_inits else f"{hint}_eps"
+            inits.append(make_fp16_init(name, arr16))
+            eps_inits[bits] = name
+        return eps_inits[bits]
 
     # Shared INT64 & scalar FP16 initializers
     inits.append(make_i64_init("axes_ch1", [1]))
-    inits.append(make_fp16_init("ln_eps", np.array([ln_eps], dtype=np.float32)))
     inits.append(make_fp16_init("qk_scale", np.array([head_dim ** -0.5], dtype=np.float32)))
     inits.append(make_i64_init("sh_heads", [1, num_heads, head_dim, num_tokens]))
     inits.append(make_i64_init("sh_flat", [1, dim, 1, num_tokens]))
@@ -276,7 +284,8 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
         # LN1
         ln1_out = f"{bp}_ln1_out"
         emit_channels_first_ln(
-            f"{bp}_ln1", cur, ln1_out, "axes_ch1", "ln_eps",
+            f"{bp}_ln1", cur, ln1_out, "axes_ch1",
+            get_eps_init(float(model.blocks[blk].norm1.eps), f"{bp}_ln1"),
             sd[f"blocks.{blk}.norm1.weight"], sd[f"blocks.{blk}.norm1.bias"],
             inits, nodes,
         )
@@ -322,7 +331,8 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
         # LN2 -> MLP (Conv 1x1 192->768 -> Gelu -> Conv 1x1 768->192) -> Residual Add
         ln2_out = f"{bp}_ln2_out"
         emit_channels_first_ln(
-            f"{bp}_ln2", x_mid, ln2_out, "axes_ch1", "ln_eps",
+            f"{bp}_ln2", x_mid, ln2_out, "axes_ch1",
+            get_eps_init(float(model.blocks[blk].norm2.eps), f"{bp}_ln2"),
             sd[f"blocks.{blk}.norm2.weight"], sd[f"blocks.{blk}.norm2.bias"],
             inits, nodes,
         )
@@ -351,7 +361,8 @@ def export_deit_tiny_onnx(model: "torch.nn.Module", out_path: Path) -> "onnx.Mod
 
     # 4. Final LN -> Slice token 0 -> Reshape [1, 192] -> Gemm(transB=1) [1, 1000]
     emit_channels_first_ln(
-        "ln_final", cur, "ln_final_out", "axes_ch1", "ln_eps",
+        "ln_final", cur, "ln_final_out", "axes_ch1",
+        get_eps_init(float(model.norm.eps), "ln_final"),
         sd["norm.weight"], sd["norm.bias"],
         inits, nodes,
     )

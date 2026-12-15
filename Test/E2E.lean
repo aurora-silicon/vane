@@ -24,19 +24,6 @@ End-to-end anti-vacuity, boundary, negative, and 0-ULP numerical parity tests fo
 
 namespace E2ETests
 
-private def pbVITyped (name : String) (dims : Array Int) (elemType : Int) : ProtoBuilder := Id.run do
-  let mut sh := ProtoBuilder.empty
-  for d in dims do
-    sh := sh.writeMessage 1 (ProtoBuilder.empty.writeInt64 1 d)
-  let tt := (ProtoBuilder.empty.writeInt64 1 elemType).writeMessage 2 sh
-  let tp := ProtoBuilder.empty.writeMessage 1 tt
-  (ProtoBuilder.empty.writeString 1 name).writeMessage 2 tp
-
-private def pbTensorFp16Raw (name : String) (dims : Array Int) (words : Array UInt16) : ProtoBuilder :=
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat16
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 (u16ArrayToBytes words)
-
 private def mkReluTestOnnx (dims : Array Int) (opType : String := "Relu")
     (attrs : Array ProtoBuilder := #[])
     (elemType : Int := onnxFloat16)

@@ -1,14 +1,8 @@
 module
 
 public import Test.Harness
-import Vane.Hwx
-import Vane.Register
-import Vane.Verify
-import Vane.VerifyChain
 import Vane.UnifiedChain
 import Vane.Spec.FrozenVerifyChain
-import Vane.Spec.ConcurrentMachine
-import Vane.Spec.MachineMicroOp
 
 open Vane.Binary
 open Vane.Hwx
@@ -491,30 +485,35 @@ private def checkAneHxDmaFitsPeTasks (label : String) (hwx : ByteArray) (info : 
       let w := (← decodeFieldChecked (dim16Layout "Win") (← Machine.reg ws regWin "Win") "val").toNat
       let h := (← decodeFieldChecked (dim16Layout "Hin") (← Machine.reg ws regHin "Hin") "val").toNat
       let c := (← Machine.reg ws regCin "Cin").toNat
-      let checkPort (portName : String) (loA hiA rowA planeA : Nat) : Except String Unit := do
+      let wOut := (← decodeFieldChecked (dim16Layout "Wout") (← Machine.reg ws regWout "Wout") "val").toNat
+      let hOut := (← decodeFieldChecked (dim16Layout "Hout") (← Machine.reg ws regHout "Hout") "val").toNat
+      let cOut := (← Machine.reg ws regCout "Cout").toNat
+      let checkPort (portName : String) (pc ph pw : Nat) (loA hiA rowA planeA : Nat) : Except String Unit := do
         if let some wLo := ws.find? (·.byteAddr == loA) then
           let some wHi := ws.find? (·.byteAddr == hiA)
             | throw s!"{label} task {task.taskIndex} {portName}: missing baseHi"
           let some slot := wLo.barSlot
             | throw s!"{label} task {task.taskIndex} {portName}: missing BAR slot"
           let off := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+          if off % 64 != 0 then
+            throw s!"{label} task {task.taskIndex} {portName}: base offset {off} not 64B-aligned"
           let rSt := match ws.find? (·.byteAddr == rowA) with
             | some wr => wr.value.toNat
             | none => 0
           let pSt := match ws.find? (·.byteAddr == planeA) with
             | some wp => wp.value.toNat
             | none => 0
-          let dmaExtent := 2 * w + (h - 1) * rSt + (c - 1) * pSt
-          let dmaEnd := off + alignUp dmaExtent 64
+          let dmaExtent := 2 * pw + (ph - 1) * rSt + (pc - 1) * pSt
+          let dmaEnd := alignUp (off + dmaExtent) 64
           let cap ← match ← resolveBarTarget info slot with
             | .surface s => pure s.vmSize.toNat
             | .scratch sc => pure sc.size.toNat
             | _ => throw s!"{label} task {task.taskIndex} {portName}: unexpected BAR target"
           if dmaEnd > cap then
-            throw s!"{label} task {task.taskIndex} {portName}: ane_hx_dma_fits failed: off={off} rSt={rSt} pSt={pSt} dims={c}x{h}x{w} => dmaEnd={dmaEnd} > cap={cap}"
-      checkPort "src1" regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
-      checkPort "src2" regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride regSrc2DmaPlaneStride
-      checkPort "res" regResBaseLo regResBaseHi regResDmaRowStride regResDmaPlaneStride
+            throw s!"{label} task {task.taskIndex} {portName}: ane_hx_dma_fits failed: off={off} rSt={rSt} pSt={pSt} dims={pc}x{ph}x{pw} => dmaEnd={dmaEnd} > cap={cap}"
+      checkPort "src1" c h w regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+      checkPort "src2" c h w regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride regSrc2DmaPlaneStride
+      checkPort "res" cOut hOut wOut regResBaseLo regResBaseHi regResDmaRowStride regResDmaPlaneStride
 
 private def checkAneHxDmaTileCompliance : Except String Unit := do
   let pal : Array UInt16 := #[0x3400, 0x3800, 0x3c00, 0xbc00, 0xb800, 0x3000, 0x4000, 0xb400]
@@ -635,7 +634,7 @@ private def checkAneHxDmaTileCompliance : Except String Unit := do
             throw s!"dma-tile/const/{tgt.name}: 0-ULP mismatch at ({ch},0,{col}): got={repr got} want={repr (some want)}"
 
     -- (3) Standalone `[1, 256, 1, 1]` runtime input W-broadcast to `[1, 256, 1, 197]`
-    --     (`surfSpan = 16,384 B`, verifying `vmSize = 32,768 B` while `span = 16,384 B`, 1-task & 2-task).
+    --     (`surfSpan = 16,384 B`, verifying `vmSize = 32,768 B` while `span = 16,384 B`, 1-task).
     let d256 : TensorDims := { c := 256, h := 1, w := 197 }
     let d256B : TensorDims := { c := 256, h := 1, w := 1 }
     let ty256 := mkTy 256 1 197
@@ -1217,20 +1216,20 @@ public def runVerifyChainTests (parallel : Bool := true) : IO (Array TestResult)
     pure ()
   ))
 
-  -- 6. Positive & Negative M7.1b: Bundled static constant surface (`constants.bin`) in 1-stage &
+  -- 6. Positive & Negative constants: Bundled static constant surface (`constants.bin`) in 1-stage &
   --    2-stage chains, 0-ULP `runChainConcurrent` execution, backward-compatible empty-const `chain.json`,
   --    and negative tamper rejection for corrupted/truncated `constantsBlob` and misplaced `.staticConst`.
-  tasks := tasks.push (fun () => checkOk "verify-chain M7.1b: bundled constants.bin (1-stage & 2-stage pos_embed/cls_token), 0-ULP runChainConcurrent, empty-const chain.json compatibility, and constantsBlob tamper rejection" checkBundledConstantsChain)
+  tasks := tasks.push (fun () => checkOk "verify-chain constants: bundled constants.bin (1-stage & 2-stage pos_embed/cls_token), 0-ULP runChainConcurrent, empty-const chain.json compatibility, and constantsBlob tamper rejection" checkBundledConstantsChain)
 
-  -- 7. Positive & Negative M7.1c: Symmetric packed runtime input surfaces (`packInputSlots`, `unpack_in`,
+  -- 7. Positive & Negative packed-inputs: Symmetric packed runtime input surfaces (`packInputSlots`, `unpack_in`,
   --    `.packed` refs across `.off`/`.stages`/`.auto`, mixed `.graphInput`/`.stageOutput`/`.staticConst`,
   --    0-ULP `runChainConcurrent`, `<= 3` unpacked compatibility, and `.packed` tamper rejection).
-  tasks := tasks.push (fun () => checkOk "verify-chain M7.1c: packed runtime inputs (>3 inputs, +static const, unpack_in neConv, multi-stage .off/.stages/.auto), 0-ULP runChainConcurrent, unpacked compatibility, and tamper rejection" checkPackedRuntimeInputsChain)
+  tasks := tasks.push (fun () => checkOk "verify-chain packed-inputs: packed runtime inputs (>3 inputs, +static const, unpack_in neConv, multi-stage .off/.stages/.auto), 0-ULP runChainConcurrent, unpacked compatibility, and tamper rejection" checkPackedRuntimeInputsChain)
 
-  -- 8. Positive M7.4a: Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` broadcast-DMA compliance
+  -- 8. Positive dma-tile: Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` broadcast-DMA compliance
   --    across all 4 buffer classes (multi-stage C-broadcast stride omission, exact-16 KiB `input_const`,
   --    standalone `[1,256,1,1]` W-broadcast, BAR 3 DRAM scratch W-broadcast, and `input_packed`).
-  tasks := tasks.push (fun () => checkOk "verify-chain M7.4a: ane_hx_dma_tile broadcast-DMA compliance across all 4 buffer classes (C-bcast, input_const, standalone, BAR 3 scratch, input_packed) + 0-ULP concurrent execution" checkAneHxDmaTileCompliance)
+  tasks := tasks.push (fun () => checkOk "verify-chain dma-tile: ane_hx_dma_tile broadcast-DMA compliance across all 4 buffer classes (C-bcast, input_const, standalone, BAR 3 scratch, input_packed) + 0-ULP concurrent execution" checkAneHxDmaTileCompliance)
 
   runTasks parallel tasks
 

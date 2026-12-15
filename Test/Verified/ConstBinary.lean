@@ -4,7 +4,6 @@ public import Test.Harness
 import Test.Verified.Common
 import Vane.Backend.LayoutSelect
 import Vane.Backend.ValidateStripDag
-import Vane.Backend.ValidateWStripDag
 
 open Vane.Binary
 open Vane.TaskStream
@@ -19,14 +18,13 @@ open Vane.Backend.LayoutSelect
 open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
-open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Spec
 open Vane.Spec.Machine
 
 /-!
-# Slice 3 & M7.1b: Verified Constant-Operand Binary Ops, Runtime/Scalar `div`, & Bundled Static Constant Surfaces (`constants.bin`)
+# Verified Constant-Operand Binary Ops, Runtime/Scalar `div`, & Bundled Static Constant Surfaces (`constants.bin`)
 
 Exercises under `--strict-verified` (0-ULP bit-exact against `coreFp16Sem` and `Machine.runProgram`):
 1. `CoreOp.elemUnary (.scalarDiv c)` (non-power-of-2 & negative divisors, edge inputs `±0.0`,
@@ -340,7 +338,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         throw s!"{tgt.name}/mat-h3-w1: expected 1 task, got {cm.verifySummary.total}"
       pure ()
 
-    -- 4f. M7.1b: ViT `pos_embed [1, 192, 1, 197]` add in 1 single task (`W = 197 > 128`,
+    -- 4f. ViT `pos_embed [1, 192, 1, 197]` add in 1 single task (`W = 197 > 128`,
     --     arbitrary fp16 words incl. small pretrained 0.00123, -0.0, subnormals, 50000.0, -inf)!
     checks := checks.push fun () => do
       let specialWords : Array UInt16 := #[
@@ -365,7 +363,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         throw s!"{tgt.name}/vit-pos-embed-192x197: expected 1 staticConst, got {ane.staticConsts.size}"
       pure ()
 
-    -- 4g. M7.1b: ViT LayerNorm γ/β `[1, 192, 1, 1]` mul+add in 2 tasks, packing BOTH constants
+    -- 4g. ViT LayerNorm γ/β `[1, 192, 1, 1]` mul+add in 2 tasks, packing BOTH constants
     --     into ONE physical input surface (total 2 physical inputs: 1 runtime + 1 static const),
     --     with arbitrary fp16 weights incl. small pretrained 0.00123, 50000.0 (Q15 overflow), -0.0, and NaN!
     checks := checks.push fun () => do
@@ -396,7 +394,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         throw s!"{tgt.name}/vit-ln-gamma-beta-192: expected 2 physical input surfaces (1 runtime + 1 packed const), got {physInCount}"
       pure ()
 
-    -- 4h. M7.1b: ViT `cls_token` `CoreOp.concat` (2 DMA copy tasks, 0 `const_gen` tasks):
+    -- 4h. ViT `cls_token` `CoreOp.concat` (2 DMA copy tasks, 0 `const_gen` tasks):
     --     - 3D `[1, 1, 192] + [1, 196, 192] -> [1, 197, 192]` (`Concat(axis=1)` -> C-concat)
     --     - 4D `[1, 1, 1, 192] + [1, 1, 196, 192] -> [1, 1, 197, 192]` (`Concat(axis=2)` H-concat)
     --     - 4D `[1, 1, 1, 192] + [1, 196, 1, 192] -> [1, 197, 1, 192]` (`Concat(axis=1)` C-concat)
@@ -607,13 +605,13 @@ private def checkConstBinaryNegative : Except String Unit := do
     (validateStripNodeTask cmA.hwx cmA.info out0A [] 2 4 tasksA.size 0 ancNodeA taskPe0 0 1 0 1 [])
 
 public def constBinaryStrictTasks (parallel : Bool) : Array (Unit → TestResult) := #[
-  fun () => checkOk "v2-strict slice3: CoreOp.elemUnary (.scalarDiv c) and runtime CoreOp.elemBinary .div (same & broadcast) bit-exact on H16 & H17"
+  fun () => checkOk "v2-strict const-binary: CoreOp.elemUnary (.scalarDiv c) and runtime CoreOp.elemBinary .div (same & broadcast) bit-exact on H16 & H17"
     (checkScalarAndRuntimeDiv parallel),
-  fun () => checkOk "v2-strict slice3: scalar & uniform constant add/sub/mul/div (both x op c and c op x, incl. ±0.0/subnormals/±40000/±Inf/NaN & invLUT-diff divisors) bit-exact on H16 & H17"
+  fun () => checkOk "v2-strict const-binary: scalar & uniform constant add/sub/mul/div (both x op c and c op x, incl. ±0.0/subnormals/±40000/±Inf/NaN & invLUT-diff divisors) bit-exact on H16 & H17"
     (checkScalarUniformConstBinary parallel),
-  fun () => checkOk "v2-strict slice3 + M7.1b: bundled static constants (per-channel, [W], causal mask f32/-inf, 4D RoPE cached, W=1, ViT pos_embed 192x197 1-task, LN gamma/beta 2-task, cls_token 3D/4D concat 2-DMA-task) bit-exact on H16 & H17"
+  fun () => checkOk "v2-strict const-binary: bundled static constants (per-channel, [W], causal mask f32/-inf, 4D RoPE cached, W=1, ViT pos_embed 192x197 1-task, LN gamma/beta 2-task, cls_token 3D/4D concat 2-DMA-task) bit-exact on H16 & H17"
     (checkMaterializedConstBinary parallel),
-  fun () => checkOk "v2-strict slice3 + M7.1b negative: fail-closed rejections (div-by-0, non-neNorm const div/concat, tampered staticConst/surface, and constAnchor ValidateDag/CoreToAne/H-strip rules)"
+  fun () => checkOk "v2-strict const-binary negative: fail-closed rejections (div-by-0, non-neNorm const div/concat, tampered staticConst/surface, and constAnchor ValidateDag/CoreToAne/H-strip rules)"
     checkConstBinaryNegative
 ]
 

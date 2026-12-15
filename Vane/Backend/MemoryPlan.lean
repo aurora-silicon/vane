@@ -1,7 +1,7 @@
 module
 
 public import Vane.Machine.Types
-import Vane.Spec.DagAneDesc
+public import Vane.Spec.DagAneDesc
 
 public section
 
@@ -632,6 +632,61 @@ def validateDonations
   validateDonationsAux inputSurfs outSlots hwxOutSpanBytes inSurfBufIds outSurfBufId
     buffers machineTasks taskOutSurfIdx [] [] #[] rawDonations.toList
 
+/-- Consumer shape-sensitivity tier for runtime input `vid` on a single `AneNode`
+    (mirrors `Vane.Spec.dagNodeInputTier` identically). -/
+private def aneNodeInputTier (vid : ValueId) (nd : IRNode AneOp) : Nat :=
+  match nd.op with
+  | .pe (.pool ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
+  | .pe (.reduce ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
+  | .neConv .. => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neAct (.nePool ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neAct (.channelReduce ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
+  | .neMatmul .. => if nd.inputs.getD 1 0 == vid then 1 else 0
+  | _ => 0
+
+/-- Compute the canonical runtime input packing plan for `prog`, shared by `planMemory`
+    and `Vane.Backend.Partition.packStageRuntimeInputRefs`:
+    - Unpacked fast path (`numRt <= availRtSurfs`): 1:1 dedicated physical surfaces (zero overhead).
+    - Packed path (`numRt > availRtSurfs`): `availRtSurfs - 1` dedicated surfaces + 1 packed runtime
+      surface (`[1, cPack, hPack, 32]`), with leading `unpack_in` copies for shape-sensitive consumers. -/
+def computeRuntimeInputPackPlan (prog : AneProgram) : Except String Vane.Spec.RuntimeInputPackPlan := do
+  let g := prog.graph
+  let isStaticVid (v : ValueId) : Bool := prog.staticConsts.any fun p => p.1 == v
+  let rtInputs := g.inputs.filter fun e => !isStaticVid e.1
+  let numRt := rtInputs.size
+  let hasConstSurf := g.inputs.any fun e => isStaticVid e.1
+  let availRtSurfs := if hasConstSurf then 2 else 3
+  if numRt <= availRtSurfs then
+    pure {
+      isPacked := false
+      dedicatedRtIdxs := List.range numRt
+      packedSlots := []
+      packedSurfDims := { c := 1, h := 1, w := 32 }
+      packedPhysIdx := numRt
+      staticPhysIdx := numRt
+      unpackedInputIds := []
+    }
+  else
+    match Vane.Spec.extractMultiDagAne? prog with
+    | some desc =>
+      pure (Vane.Spec.packRuntimeInputPlan desc.inputs.toList desc.nodes.toList)
+    | none =>
+      let mut rtDagInps : List Vane.Spec.DagAneInput := []
+      for (vid, nm, ty) in rtInputs do
+        let sh ← tensorTypeToShape4D ty s!"input '{nm}'"
+        if sh.n != 1 then
+          throw s!"MemoryPlan: packed runtime input '{nm}' requires batch N=1 (got N={sh.n})"
+        rtDagInps := rtDagInps ++ [{ id := vid, dims := shape4DToDims sh, staticData? := none }]
+      let dummyNodes : List Vane.Spec.DagAneNode :=
+        rtDagInps.filterMap fun di =>
+          let tier := g.nodes.foldl (fun acc nd => max acc (aneNodeInputTier di.id nd)) 0
+          if tier == 2 then
+            some (.pePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
+          else if tier == 1 then
+            some (.nePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
+          else none
+      pure (Vane.Spec.packRuntimeInputPlanList rtDagInps hasConstSurf dummyNodes)
+
 /-- Run L3 bufferization, zero-copy subview resolution, exact live-interval analysis,
     `Vane.Alloc.allocate` L2 rolling/ping-pong slot packing, selective L2↔DRAM BAR 3 spilling,
     and ABI v3 single-output-surface multi-output packing on a value-semantic `AneProgram`,
@@ -652,7 +707,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       rtInputs := rtInputs.push inp
   let numRt := rtInputs.size
   let hasConstSurf := !stInputs.isEmpty
-  let availRtSurfs := if hasConstSurf then 2 else 3
   if numRt == 0 && !hasConstSurf then
     throw "MemoryPlan: graph must have at least 1 input surface"
   if g.outputs.isEmpty then
@@ -673,50 +727,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     | some s => pure s
     | none => throw s!"MemoryPlan ({ctx}): missing shape for %{v}"
 
-  -- Compute canonical runtime input packing plan:
-  -- - Unpacked fast path (`numRt <= availRtSurfs`): 1:1 dedicated physical surfaces (zero overhead).
-  -- - Packed path (`numRt > availRtSurfs`): `availRtSurfs - 1` dedicated surfaces + 1 packed runtime
-  --   surface (`[1, cPack, hPack, 32]`), with leading `unpack_in` copies for shape-sensitive consumers.
-  let rtPlan : Vane.Spec.RuntimeInputPackPlan ←
-    if numRt <= availRtSurfs then
-      pure {
-        isPacked := false
-        dedicatedRtIdxs := List.range numRt
-        packedSlots := []
-        packedSurfDims := { c := 1, h := 1, w := 32 }
-        packedPhysIdx := numRt
-        staticPhysIdx := numRt
-        unpackedInputIds := []
-      }
-    else
-      match Vane.Spec.extractMultiDagAne? prog with
-      | some desc =>
-        pure (Vane.Spec.packRuntimeInputPlan desc.inputs.toList desc.nodes.toList)
-      | none =>
-        let mut rtDagInps : List Vane.Spec.DagAneInput := []
-        for (vid, nm, _) in rtInputs do
-          let sh ← getSh vid nm
-          if sh.n != 1 then
-            throw s!"MemoryPlan: packed runtime input '{nm}' requires batch N=1 (got N={sh.n})"
-          rtDagInps := rtDagInps ++ [{ id := vid, dims := shape4DToDims sh, staticData? := none }]
-        let aneNodeTier (vid : ValueId) (nd : IRNode AneOp) : Nat :=
-          match nd.op with
-          | .pe (.pool ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
-          | .pe (.reduce ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
-          | .neConv .. => if nd.inputs.getD 0 0 == vid then 1 else 0
-          | .neAct (.nePool ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
-          | .neAct (.channelReduce ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
-          | .neMatmul .. => if nd.inputs.getD 1 0 == vid then 1 else 0
-          | _ => 0
-        let dummyNodes : List Vane.Spec.DagAneNode :=
-          rtDagInps.filterMap fun di =>
-            let tier := g.nodes.foldl (fun acc nd => max acc (aneNodeTier di.id nd)) 0
-            if tier == 2 then
-              some (.pePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
-            else if tier == 1 then
-              some (.nePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
-            else none
-        pure (Vane.Spec.packRuntimeInputPlanList rtDagInps hasConstSurf dummyNodes)
+  let rtPlan ← computeRuntimeInputPackPlan prog
 
   let packedInShape : Shape4D :=
     { n := 1, c := rtPlan.packedSurfDims.c, h := rtPlan.packedSurfDims.h, w := rtPlan.packedSurfDims.w }

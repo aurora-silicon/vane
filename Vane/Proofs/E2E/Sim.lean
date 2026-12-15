@@ -1,12 +1,12 @@
 module
 
 public import Vane.Proofs.E2E.SimHelpers
-public import Vane.Proofs.E2E.SimM72
-public import Vane.Proofs.E2E.SimM73
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.CoreToHwx
 import Vane.Proofs.E2E.Surface
+import Vane.Proofs.E2E.SimNormAct
+import Vane.Proofs.E2E.SimTensorOps
 
 public section
 
@@ -15,9 +15,11 @@ public section
 
 Proves `lowerOnnxNodes_sim` by dispatching to clean per-op simulation lemmas
 (`lowerRelu_sim`, `lowerClip_sim`, `lowerSigmoid_sim`, `lowerHardSigmoid_sim`, `lowerHardSwish_sim`,
-`lowerOnnxPeBinary_sim`, `lowerConv_sim`, `lowerGlobalAveragePool_sim`, `lowerPool_sim`,
-`lowerFlatten_sim`, `lowerGemm_sim`, `lowerConcat_sim`) built on
-the shared `lowerOnnxNodes_sim_compose` step combinator, plus
+`lowerConv_sim`, `lowerGlobalAveragePool_sim`, `lowerPool_sim`, `lowerFlatten_sim`, `lowerGemm_sim`,
+plus `lowerOnnxPeBinary_sim`, `lowerConcat_sim`, `lowerReshape_sim`, `lowerTranspose_sim`,
+`lowerSlice_sim`, `lowerMatMul_sim` in `SimTensorOps`, and `lowerGelu_sim`, `lowerReciprocal_sim`,
+`lowerSqrt_sim`, `lowerReduceMean_sim`, `lowerSoftmax_sim`, `lowerLayerNorm_sim` in `SimNormAct`)
+built on the shared `lowerOnnxNodes_sim_compose` step combinator, plus
 `resolveOnnxOutputs_sim` and input/surface alignment helpers used by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`.
 

@@ -1,18 +1,19 @@
 module
 
-public import Vane.Proofs.E2E.SimHelpersM73
 import all Vane.Frontend.Lower
 import all Vane.Spec.CoreFp16Sem
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.E2E.Surface
+public import Vane.Proofs.E2E.SimHelpers
+import Vane.Proofs.E2E.SimNormActHelpers
+import Vane.Proofs.E2E.SimTensorOpsHelpers
 
 public section
 
 /-!
-# M7.3 ONNX → CoreIR Per-Op Simulation Lemmas (`Vane.Proofs.E2E.SimM73`)
+# ONNX → CoreIR Normalization & Activation Per-Op Simulation Lemmas (`Vane.Proofs.E2E.SimNormAct`)
 
-Per-op simulation lemmas for M7.3 operators built on `CoreMacroState` and the M7.3 primitive step
-lemmas in `Vane.Proofs.E2E.SimHelpersM73`:
+Per-op simulation lemmas for normalization, reduction, and activation operators built on
+`CoreMacroState` and the primitive step lemmas in `Vane.Proofs.E2E.SimNormActHelpers`:
 - `lowerGelu_sim` (`Gelu`, opset ≥ 20, `approximate = "none"`)
 - `lowerReciprocal_sim` (`Reciprocal`)
 - `lowerSqrt_sim` (`Sqrt`)
@@ -38,23 +39,6 @@ open Vane.Proofs.ProofHelpers
 -- ============================================================================
 -- Small Shared Helpers
 -- ============================================================================
-
-private theorem checkOutputsDisjoint_single {int64Inits : OnnxInt64InitMap}
-    {outs : Array String} (hSz : outs.size = 1) (hOutNe : outs[0]!.isEmpty = false)
-    (hDisj : checkOutputsDisjointFromInt64 int64Inits outs.toList = .ok ()) :
-    (onnxInt64EnvLookup int64Inits outs[0]!).isSome = false := by
-  have hList : outs.toList = [outs[0]!] := by
-    cases outs with
-    | mk l =>
-      dsimp only [Array.size, Array.toList] at hSz ⊢
-      match l with
-      | [a] => rfl
-      | [] | _ :: _ :: _ => simp at hSz
-  rw [hList] at hDisj
-  unfold checkOutputsDisjointFromInt64 at hDisj
-  obtain ⟨hNot, _⟩ := except_ite_throw_ok hDisj
-  simp [hOutNe] at hNot
-  simp [hNot]
 
 private theorem evalReshape_self_pos {sh : List Nat} {tv : TensorVal UInt16}
     (hSh : tv.shape = sh) (hPos : sh.all (· > 0) = true) :
@@ -177,8 +161,51 @@ private theorem finishReshapeBridged_ext
     hEvalNd hStepOnnx hStepNN (ih _ hRel')
 
 -- ============================================================================
--- 1. Gelu (opset ≥ 20)
+-- 1–3. Unshifted General-LUT Ops (`Gelu`, `Reciprocal`, `Sqrt`)
 -- ============================================================================
+
+private theorem lowerUnshiftedLutOp_sim
+    {opset : Int} {inits : List OnnxInitSpec} {int64Inits : OnnxInt64InitMap}
+    {opName : String} {lspec : Lut.LutSpec}
+    {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
+    {acc coreNds coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hStep : lowerUnshiftedLutOp opName lspec nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hTail : lowerOnnxNodes opset inits int64Inits nv1 mp1 rest (coreNds.reverse ++ acc) = .ok (nextVid', mp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (hEvalOf : ∀ (xOnnx yOnnx : TensorVal UInt16),
+      nd.outputs[0]!.isEmpty = false →
+      (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false →
+      onnxValEnvLookup envOnnx nd.inputs[0]! = some xOnnx →
+      evalOnnxCoreLutTensor opName (.lut lspec) xOnnx = .ok yOnnx →
+      evalOnnxNodeExtended opset int64Inits envOnnx nd = .ok ((nd.outputs[0]!, yOnnx) :: envOnnx))
+    (ih : ∀ nextVid mp acc envOnnx envCore,
+      lowerOnnxNodes opset inits int64Inits nextVid mp rest acc = .ok (nextVid', mp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesSimResult opset int64Inits rest nextVid' mp mp' acc coreNodes envOnnx envCore) :
+    LowerNodesSimResult opset int64Inits (nd :: rest) nextVid' mp mp' acc coreNodes envOnnx envCore := by
+  unfold lowerUnshiftedLutOp at hStep
+  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨inVid, inShape⟩, hIn, hStep⟩ := except_bind_ok hStep
+  obtain ⟨coreSh, hVal, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨⟩, hLut, hPure⟩ := except_bind_ok hStep
+  cases hPure
+  obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
+  have hLu := lookupActivation_ok hIn
+  obtain ⟨_, xOnnx, hOnnxIn, hCoreIn, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! inVid inShape false hLu
+  simp only [Bool.false_eq_true, ↓reduceIte] at hCoreIn
+  have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+    rw [← hRel.1]; exact hNotDup
+  let nodeName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+  obtain ⟨yOnnx, hEvalLut, hYSh, hYNN, hNdOnnx, hNdCore⟩ :=
+    evalOnnxCoreLutTensor_step (nodeName := nodeName) (outVid := nextVid) hVal hLut hXSh hCoreIn
+  exact (CoreMacroState.init hRel).finishSingle hRel hYSh (validateCoreLutShape_dimsSome hVal)
+    (hEvalOf xOnnx yOnnx hOutNe hNotDupOnnx hOnnxIn hEvalLut) _ hNdOnnx (fun _ => hNdCore) (fun _ => hYNN)
+    (fun hRel1 => ih _ _ _ _ _ (by simpa [nodeName] using hTail) hRel1
+      (initEnvMatch_cons hInit hNotDupOnnx))
 
 theorem lowerGelu_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits : OnnxInt64InitMap}
@@ -203,35 +230,13 @@ theorem lowerGelu_sim
   obtain ⟨hOpset, hStep⟩ := except_ite_prop_throw_ok hStep
   obtain ⟨hArity, hStep⟩ := except_ite_throw_ok hStep
   obtain ⟨⟨⟩, hAttrs, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨inVid, inShape⟩, hIn, hStep⟩ := except_bind_ok hStep
-  obtain ⟨coreSh, hVal, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨⟩, hLut, hPure⟩ := except_bind_ok hStep
-  cases hPure
-  obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
-  have hLu := lookupActivation_ok hIn
-  obtain ⟨_, xOnnx, hOnnxIn, hCoreIn, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! inVid inShape false hLu
-  simp only [Bool.false_eq_true, ↓reduceIte] at hCoreIn
-  have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
-    rw [← hRel.1]; exact hNotDup
-  let nodeName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
-  obtain ⟨yOnnx, hEvalLut, hYSh, hYNN, hNdOnnx, hNdCore⟩ :=
-    evalOnnxCoreLutTensor_step (nodeName := nodeName) (outVid := nextVid) hVal hLut hXSh hCoreIn
-  have hEvalNd : evalOnnxNodeExtended opset int64Inits envOnnx nd =
-      .ok ((nd.outputs[0]!, yOnnx) :: envOnnx) := by
-    unfold evalOnnxNodeExtended
-    simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp]
-    unfold evalOnnxGelu
-    simp only [hOpset, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
-      hOutNe, hNotDupOnnx, hOnnxIn, hEvalLut, pure, Except.pure]
-  exact (CoreMacroState.init hRel).finishSingle hRel hYSh (validateCoreLutShape_dimsSome hVal)
-    hEvalNd _ hNdOnnx (fun _ => hNdCore) (fun _ => hYNN)
-    (fun hRel1 => ih _ _ _ _ _ (by simpa [nodeName] using hTail) hRel1
-      (initEnvMatch_cons hInit hNotDupOnnx))
-
--- ============================================================================
--- 2. Reciprocal
--- ============================================================================
+  exact lowerUnshiftedLutOp_sim hStep hTail hRel hInit
+    (fun xOnnx yOnnx hOutNe hNotDupOnnx hOnnxIn hEvalLut => by
+      unfold evalOnnxNodeExtended
+      simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp]
+      unfold evalOnnxGelu
+      simp only [hOpset, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
+        hOutNe, hNotDupOnnx, hOnnxIn, hEvalLut, pure, Except.pure]) ih
 
 theorem lowerReciprocal_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits : OnnxInt64InitMap}
@@ -255,35 +260,13 @@ theorem lowerReciprocal_sim
   unfold lowerReciprocal at hStep
   obtain ⟨hArity, hStep⟩ := except_ite_throw_ok hStep
   obtain ⟨hAttrs, hStep⟩ := except_ite_throw_ok hStep
-  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨inVid, inShape⟩, hIn, hStep⟩ := except_bind_ok hStep
-  obtain ⟨coreSh, hVal, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨⟩, hLut, hPure⟩ := except_bind_ok hStep
-  cases hPure
-  obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
-  have hLu := lookupActivation_ok hIn
-  obtain ⟨_, xOnnx, hOnnxIn, hCoreIn, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! inVid inShape false hLu
-  simp only [Bool.false_eq_true, ↓reduceIte] at hCoreIn
-  have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
-    rw [← hRel.1]; exact hNotDup
-  let nodeName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
-  obtain ⟨yOnnx, hEvalLut, hYSh, hYNN, hNdOnnx, hNdCore⟩ :=
-    evalOnnxCoreLutTensor_step (nodeName := nodeName) (outVid := nextVid) hVal hLut hXSh hCoreIn
-  have hEvalNd : evalOnnxNodeExtended opset int64Inits envOnnx nd =
-      .ok ((nd.outputs[0]!, yOnnx) :: envOnnx) := by
-    unfold evalOnnxNodeExtended
-    simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp]
-    unfold evalOnnxReciprocal
-    simp only [hArity, hAttrs, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
-      hOutNe, hNotDupOnnx, hOnnxIn, hEvalLut, pure, Except.pure]
-  exact (CoreMacroState.init hRel).finishSingle hRel hYSh (validateCoreLutShape_dimsSome hVal)
-    hEvalNd _ hNdOnnx (fun _ => hNdCore) (fun _ => hYNN)
-    (fun hRel1 => ih _ _ _ _ _ (by simpa [nodeName] using hTail) hRel1
-      (initEnvMatch_cons hInit hNotDupOnnx))
-
--- ============================================================================
--- 3. Sqrt
--- ============================================================================
+  exact lowerUnshiftedLutOp_sim hStep hTail hRel hInit
+    (fun xOnnx yOnnx hOutNe hNotDupOnnx hOnnxIn hEvalLut => by
+      unfold evalOnnxNodeExtended
+      simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp]
+      unfold evalOnnxReciprocal
+      simp only [hArity, hAttrs, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
+        hOutNe, hNotDupOnnx, hOnnxIn, hEvalLut, pure, Except.pure]) ih
 
 theorem lowerSqrt_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits : OnnxInt64InitMap}
@@ -307,55 +290,23 @@ theorem lowerSqrt_sim
   unfold lowerSqrt at hStep
   obtain ⟨hArity, hStep⟩ := except_ite_throw_ok hStep
   obtain ⟨hAttrs, hStep⟩ := except_ite_throw_ok hStep
-  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨inVid, inShape⟩, hIn, hStep⟩ := except_bind_ok hStep
-  obtain ⟨coreSh, hVal, hStep⟩ := except_bind_ok hStep
-  obtain ⟨⟨⟩, hLut, hPure⟩ := except_bind_ok hStep
-  cases hPure
-  obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
-  have hLu := lookupActivation_ok hIn
-  obtain ⟨_, xOnnx, hOnnxIn, hCoreIn, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! inVid inShape false hLu
-  simp only [Bool.false_eq_true, ↓reduceIte] at hCoreIn
-  have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
-    rw [← hRel.1]; exact hNotDup
-  let nodeName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
-  obtain ⟨yOnnx, hEvalLut, hYSh, hYNN, hNdOnnx, hNdCore⟩ :=
-    evalOnnxCoreLutTensor_step (nodeName := nodeName) (outVid := nextVid) hVal hLut hXSh hCoreIn
-  have hEvalNd : evalOnnxNodeExtended opset int64Inits envOnnx nd =
-      .ok ((nd.outputs[0]!, yOnnx) :: envOnnx) := by
-    unfold evalOnnxNodeExtended
-    simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp]
-    unfold evalOnnxSqrt
-    simp only [hArity, hAttrs, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
-      hOutNe, hNotDupOnnx, hOnnxIn, hEvalLut, pure, Except.pure]
-  exact (CoreMacroState.init hRel).finishSingle hRel hYSh (validateCoreLutShape_dimsSome hVal)
-    hEvalNd _ hNdOnnx (fun _ => hNdCore) (fun _ => hYNN)
-    (fun hRel1 => ih _ _ _ _ _ (by simpa [nodeName] using hTail) hRel1
-      (initEnvMatch_cons hInit hNotDupOnnx))
+  exact lowerUnshiftedLutOp_sim hStep hTail hRel hInit
+    (fun xOnnx yOnnx hOutNe hNotDupOnnx hOnnxIn hEvalLut => by
+      unfold evalOnnxNodeExtended
+      simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp]
+      unfold evalOnnxSqrt
+      simp only [hArity, hAttrs, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
+        hOutNe, hNotDupOnnx, hOnnxIn, hEvalLut, pure, Except.pure]) ih
 
 -- ============================================================================
 -- 4. ReduceMean (opset < 18 & ≥ 18)
 -- ============================================================================
 
-private theorem all_pos_of_logicalToDims? {sh : List Nat} {d : TensorDims}
-    (h : logicalToDims? sh = some d) : sh.all (· > 0) = true := by
-  unfold logicalToDims? at h
-  split at h <;> (try cases h)
-  · split at h <;> (try cases h)
-    rename_i hp; simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
-    simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]; omega
-  · split at h <;> (try cases h)
-    rename_i hp; simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
-    simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]; omega
-  · split at h <;> (try cases h)
-    rename_i hp
-    simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]; omega
-
 private theorem all_pos_of_onnxShapeToDims?_isSome {sh : List Nat}
     (h : (onnxShapeToDims? sh).isSome = true) : sh.all (· > 0) = true := by
   rw [onnxShapeToDims?_eq_logicalToDims?_core] at h
   obtain ⟨d, hD⟩ := Option.isSome_iff_exists.mp h
-  have hCore := all_pos_of_logicalToDims? hD
+  have hCore := logicalToDims?_all_pos hD
   unfold onnxShapeToCoreShape at hCore
   match sh with
   | [m, k] =>
@@ -422,75 +373,8 @@ theorem lowerReduceMean_sim
             ∃ axesSpec, onnxInt64EnvLookup int64Inits nd.inputs[1]! = some axesSpec ∧
               (axesSpec.shape.length != 1) = false ∧ rawAxes = axesSpec.values
           else rawAxes = #[]) ∧
-      (let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
-       let coreInSh := onnxShapeToCoreShape inShape
-       if rawAxes.isEmpty && attrs.noopWithEmptyAxes == 1 then
-         do
-           if !coreInSh.all (· > 0) then
-             throw s!"lowerOnnxToCore: ReduceMean invalid input shape {inShape}"
-           let outVid := nextVid
-           let idNode : IRNode CoreOp := {
-             name := baseName
-             op := .reshape coreInSh.toArray
-             inputs := #[inVid]
-             outputs := #[(outVid, { shape := coreInSh.toArray, dtype := .fp16 })]
-           }
-           pure (nextVid + 1, (nd.outputs[0]!, outVid, inShape, false) :: mp, [idNode])
-       else
-         do
-           let rank := inShape.length
-           let sortedAxes : List Nat ←
-             if rawAxes.isEmpty then pure (List.range rank)
-             else normalizeSortUniqueAxesAux "ReduceMean" rank [] rawAxes.toList
-           if sortedAxes.isEmpty then
-             throw s!"lowerOnnxToCore: ReduceMean resolved empty reduction axes for rank {rank}"
-           let coreAxes :=
-             if inShape.getD 0 0 == 1 then sortedAxes.filter (· != 0) else sortedAxes
-           if coreAxes.isEmpty then
-             if attrs.keepdims == 1 then
-               do
-                 if !coreInSh.all (· > 0) then
-                   throw s!"lowerOnnxToCore: ReduceMean invalid input shape {inShape}"
-                 let outVid := nextVid
-                 let idNode : IRNode CoreOp := {
-                   name := baseName
-                   op := .reshape coreInSh.toArray
-                   inputs := #[inVid]
-                   outputs := #[(outVid, { shape := coreInSh.toArray, dtype := .fp16 })]
-                 }
-                 pure (nextVid + 1, (nd.outputs[0]!, outVid, inShape, false) :: mp, [idNode])
-             else
-               let squeezedSh := dropAxesFromShapeAux 0 sortedAxes inShape
-               if (onnxShapeToDims? squeezedSh).isNone || !squeezedSh.all (· > 0) ||
-                  !coreInSh.all (· > 0) || shapeProd squeezedSh != shapeProd inShape then
-                 throw s!"lowerOnnxToCore: ReduceMean keepdims=0 unsupported output shape {squeezedSh} from {inShape}"
-               else
-                 let outCoreSh := onnxShapeToCoreShape squeezedSh
-                 let (nv1', outVid, rshNds) := emitReshapeBridged baseName inVid coreInSh outCoreSh nextVid
-                 pure (nv1', (nd.outputs[0]!, outVid, squeezedSh, false) :: mp, rshNds)
-           else
-             do
-               let (redOnnxSh, redCoreSh, emitAxes) ←
-                 resolveCoreReduceStep "ReduceMean" .mean inShape coreAxes.toArray
-               let redVid := nextVid
-               let redNode : IRNode CoreOp := {
-                 name := if attrs.keepdims == 1 then baseName else s!"{baseName}_red"
-                 op := .reduce .mean emitAxes true 0
-                 inputs := #[inVid]
-                 outputs := #[(redVid, { shape := redCoreSh.toArray, dtype := .fp16 })]
-               }
-               if attrs.keepdims == 1 then
-                 pure (nextVid + 1, (nd.outputs[0]!, redVid, redOnnxSh, false) :: mp, [redNode])
-               else
-                 let squeezedSh := dropAxesFromShapeAux 0 sortedAxes inShape
-                 if (onnxShapeToDims? squeezedSh).isNone || !squeezedSh.all (· > 0) ||
-                    !redCoreSh.all (· > 0) || shapeProd squeezedSh != shapeProd redOnnxSh then
-                   throw s!"lowerOnnxToCore: ReduceMean keepdims=0 unsupported output shape {squeezedSh} from {redOnnxSh}"
-                 else
-                   let outCoreSh := onnxShapeToCoreShape squeezedSh
-                   let (nv2, outVid, rshNds) := emitReshapeBridged baseName redVid redCoreSh outCoreSh (nextVid + 1)
-                   pure (nv2, (nd.outputs[0]!, outVid, squeezedSh, false) :: mp, redNode :: rshNds)) =
-      .ok (nv1, mp1, coreNds) := by
+      lowerReduceMeanBody nextVid mp (if nd.name.isEmpty then nd.outputs[0]! else nd.name)
+        nd.outputs[0]! inVid inShape attrs rawAxes = .ok (nv1, mp1, coreNds) := by
     by_cases hLt18 : opset < 18
     · simp only [hLt18, ↓reduceIte] at hStep
       obtain ⟨h1, hStep⟩ := except_ite_throw_ok hStep
@@ -597,6 +481,8 @@ theorem lowerReduceMean_sim
       (by simp [lookupAll, hCoreIn])
       (by simp [onnxCoreQuantSem, mkCoreSemantics, evalReshape_liftFp16Tensor _ _ _ hRsh])
       (by simpa using hLiftXSh)
+  unfold lowerReduceMeanBody at hBody
+  dsimp only at hBody
   by_cases hNoop : (rawAxes.isEmpty && attrs.noopWithEmptyAxes == 1) = true
   · simp only [hNoop, ↓reduceIte] at hBody
     obtain ⟨hPosF, hPure⟩ := except_ite_throw_ok hBody
@@ -619,52 +505,8 @@ theorem lowerReduceMean_sim
         (rawAxes.isEmpty = true → sortedAxes = List.range inShape.length) ∧
         (rawAxes.isEmpty = false →
           normalizeSortUniqueAxesAux "ReduceMean" inShape.length [] rawAxes.toList = .ok sortedAxes) ∧
-        (do
-          if sortedAxes.isEmpty then
-            throw s!"lowerOnnxToCore: ReduceMean resolved empty reduction axes for rank {inShape.length}"
-          let coreAxes :=
-            if inShape.getD 0 0 == 1 then sortedAxes.filter (· != 0) else sortedAxes
-          if coreAxes.isEmpty then
-            if attrs.keepdims == 1 then
-              if !coreInSh.all (· > 0) then
-                throw s!"lowerOnnxToCore: ReduceMean invalid input shape {inShape}"
-              let outVid := nextVid
-              let idNode : IRNode CoreOp := {
-                name := baseName
-                op := .reshape coreInSh.toArray
-                inputs := #[inVid]
-                outputs := #[(outVid, { shape := coreInSh.toArray, dtype := .fp16 })]
-              }
-              pure (nextVid + 1, (nd.outputs[0]!, outVid, inShape, false) :: mp, [idNode])
-            else
-              let squeezedSh := dropAxesFromShapeAux 0 sortedAxes inShape
-              if (onnxShapeToDims? squeezedSh).isNone || !squeezedSh.all (· > 0) ||
-                 !coreInSh.all (· > 0) || shapeProd squeezedSh != shapeProd inShape then
-                throw s!"lowerOnnxToCore: ReduceMean keepdims=0 unsupported output shape {squeezedSh} from {inShape}"
-              let outCoreSh := onnxShapeToCoreShape squeezedSh
-              let (nv1', outVid, rshNds) := emitReshapeBridged baseName inVid coreInSh outCoreSh nextVid
-              pure (nv1', (nd.outputs[0]!, outVid, squeezedSh, false) :: mp, rshNds)
-          else
-            let (redOnnxSh, redCoreSh, emitAxes) ←
-              resolveCoreReduceStep "ReduceMean" .mean inShape coreAxes.toArray
-            let redVid := nextVid
-            let redNode : IRNode CoreOp := {
-              name := if attrs.keepdims == 1 then baseName else s!"{baseName}_red"
-              op := .reduce .mean emitAxes true 0
-              inputs := #[inVid]
-              outputs := #[(redVid, { shape := redCoreSh.toArray, dtype := .fp16 })]
-            }
-            if attrs.keepdims == 1 then
-              pure (nextVid + 1, (nd.outputs[0]!, redVid, redOnnxSh, false) :: mp, [redNode])
-            else
-              let squeezedSh := dropAxesFromShapeAux 0 sortedAxes inShape
-              if (onnxShapeToDims? squeezedSh).isNone || !squeezedSh.all (· > 0) ||
-                 !redCoreSh.all (· > 0) || shapeProd squeezedSh != shapeProd redOnnxSh then
-                throw s!"lowerOnnxToCore: ReduceMean keepdims=0 unsupported output shape {squeezedSh} from {redOnnxSh}"
-              let outCoreSh := onnxShapeToCoreShape squeezedSh
-              let (nv2, outVid, rshNds) := emitReshapeBridged baseName redVid redCoreSh outCoreSh (nextVid + 1)
-              pure (nv2, (nd.outputs[0]!, outVid, squeezedSh, false) :: mp, redNode :: rshNds)) =
-        .ok (nv1, mp1, coreNds) := by
+        lowerReduceMeanAfterSort nextVid mp baseName nd.outputs[0]! inVid inShape coreInSh
+          attrs.keepdims sortedAxes = .ok (nv1, mp1, coreNds) := by
       cases hRE : rawAxes.isEmpty with
       | true =>
         simp only [hRE, ↓reduceIte] at hBody
@@ -674,6 +516,7 @@ theorem lowerReduceMean_sim
         obtain ⟨sa, hSA, hBody⟩ := except_bind_ok hBody
         exact ⟨sa, (fun h => by cases h), fun _ => hSA, hBody⟩
     rcases hSortExtract with ⟨sortedAxes, hSortT, hSortF, hBody⟩
+    unfold lowerReduceMeanAfterSort at hBody
     obtain ⟨hSortNe, hBody⟩ := except_ite_throw_ok hBody
     let coreAxes := if inShape.getD 0 0 == 1 then sortedAxes.filter (· != 0) else sortedAxes
     have hEvalAfterSort : evalOnnxNodeExtended opset int64Inits envOnnx nd =
@@ -1074,31 +917,8 @@ theorem lowerLayerNorm_sim
                let (nvB, bUseVid, _, bPrepNds) ←
                  prepareLayerNormParam s!"{baseName}_bias" inits nvS bName bVid bShape bIsConst xShape coreSh
                pure (nvB, some bUseVid, bPrepNds)
-           let coreTy : TensorType := { shape := coreSh.toArray, dtype := .fp16 }
-           let redTy : TensorType := { shape := redCoreSh.toArray, dtype := .fp16 }
-           let vMean := nv2
-           let vDiff := nv2 + 1
-           let vSq := nv2 + 2
-           let vVar := nv2 + 3
-           let vVarEps := nv2 + 4
-           let vInvStd := nv2 + 5
-           let vNorm := nv2 + 6
-           let vScaled := nv2 + 7
-           let meanNd : IRNode CoreOp := { name := s!"{baseName}_mean", op := .reduce .mean emitAxes true 0, inputs := #[xVid], outputs := #[(vMean, redTy)] }
-           let subNd : IRNode CoreOp := { name := s!"{baseName}_sub", op := .elemBinary .sub, inputs := #[xVid, vMean], outputs := #[(vDiff, coreTy)] }
-           let sqNd : IRNode CoreOp := { name := s!"{baseName}_sq", op := .elemUnary .square, inputs := #[vDiff], outputs := #[(vSq, coreTy)] }
-           let varNd : IRNode CoreOp := { name := s!"{baseName}_var", op := .reduce .mean emitAxes true 0, inputs := #[vSq], outputs := #[(vVar, redTy)] }
-           let epsNd : IRNode CoreOp := { name := s!"{baseName}_eps", op := .elemUnary (.scalarAdd epsBits), inputs := #[vVar], outputs := #[(vVarEps, redTy)] }
-           let rsqrtNd : IRNode CoreOp := { name := s!"{baseName}_rsqrt", op := .lut (.lut (.rsqrt 0.0)), inputs := #[vVarEps], outputs := #[(vInvStd, redTy)] }
-           let normNd : IRNode CoreOp := { name := s!"{baseName}_norm", op := .elemBinary .mul, inputs := #[vDiff, vInvStd], outputs := #[(vNorm, coreTy)] }
-           let scaleNd : IRNode CoreOp := { name := if biasUseVid?.isNone then baseName else s!"{baseName}_scale", op := .elemBinary .mul, inputs := #[vNorm, scaleUseVid], outputs := #[(vScaled, coreTy)] }
-           let baseNds : List (IRNode CoreOp) := scalePrepNds ++ biasPrepNds ++ [meanNd, subNd, sqNd, varNd, epsNd, rsqrtNd, normNd, scaleNd]
-           match biasUseVid? with
-           | none => pure (nv2 + 8, (nd.outputs[0]!, vScaled, xShape, false) :: mp, baseNds)
-           | some bUseVid =>
-             let vOut := nv2 + 8
-             let biasNd : IRNode CoreOp := { name := baseName, op := .elemBinary .add, inputs := #[vScaled, bUseVid], outputs := #[(vOut, coreTy)] }
-             pure (nv2 + 9, (nd.outputs[0]!, vOut, xShape, false) :: mp, baseNds ++ [biasNd])) =
+           pure (emitLayerNormCoreNodes baseName nd.outputs[0]! mp nv2 xVid scaleUseVid biasUseVid?
+             xShape coreSh redCoreSh emitAxes epsBits scalePrepNds biasPrepNds)) =
           .ok (nv1, mp1, coreNds)) := by
     cases hBN : biasName? with
     | none =>
@@ -1148,31 +968,8 @@ theorem lowerLayerNorm_sim
            biasUseVid? = some bUseVid ∧
            prepareLayerNormParam s!"{baseName}_bias" inits nvS bName bVid bShape bIsConst xShape coreSh =
              .ok (nv2, bUseVid, bUseSh, biasPrepNds))) ∧
-        (let coreTy : TensorType := { shape := coreSh.toArray, dtype := .fp16 }
-         let redTy : TensorType := { shape := redCoreSh.toArray, dtype := .fp16 }
-         let vMean := nv2
-         let vDiff := nv2 + 1
-         let vSq := nv2 + 2
-         let vVar := nv2 + 3
-         let vVarEps := nv2 + 4
-         let vInvStd := nv2 + 5
-         let vNorm := nv2 + 6
-         let vScaled := nv2 + 7
-         let meanNd : IRNode CoreOp := { name := s!"{baseName}_mean", op := .reduce .mean emitAxes true 0, inputs := #[xVid], outputs := #[(vMean, redTy)] }
-         let subNd : IRNode CoreOp := { name := s!"{baseName}_sub", op := .elemBinary .sub, inputs := #[xVid, vMean], outputs := #[(vDiff, coreTy)] }
-         let sqNd : IRNode CoreOp := { name := s!"{baseName}_sq", op := .elemUnary .square, inputs := #[vDiff], outputs := #[(vSq, coreTy)] }
-         let varNd : IRNode CoreOp := { name := s!"{baseName}_var", op := .reduce .mean emitAxes true 0, inputs := #[vSq], outputs := #[(vVar, redTy)] }
-         let epsNd : IRNode CoreOp := { name := s!"{baseName}_eps", op := .elemUnary (.scalarAdd epsBits), inputs := #[vVar], outputs := #[(vVarEps, redTy)] }
-         let rsqrtNd : IRNode CoreOp := { name := s!"{baseName}_rsqrt", op := .lut (.lut (.rsqrt 0.0)), inputs := #[vVarEps], outputs := #[(vInvStd, redTy)] }
-         let normNd : IRNode CoreOp := { name := s!"{baseName}_norm", op := .elemBinary .mul, inputs := #[vDiff, vInvStd], outputs := #[(vNorm, coreTy)] }
-         let scaleNd : IRNode CoreOp := { name := if biasUseVid?.isNone then baseName else s!"{baseName}_scale", op := .elemBinary .mul, inputs := #[vNorm, scaleUseVid], outputs := #[(vScaled, coreTy)] }
-         let baseNds : List (IRNode CoreOp) := scalePrepNds ++ biasPrepNds ++ [meanNd, subNd, sqNd, varNd, epsNd, rsqrtNd, normNd, scaleNd]
-         match biasUseVid? with
-         | none => (pure (nv2 + 8, (nd.outputs[0]!, vScaled, xShape, false) :: mp, baseNds) : Except String _)
-         | some bUseVid =>
-           let vOut := nv2 + 8
-           let biasNd : IRNode CoreOp := { name := baseName, op := .elemBinary .add, inputs := #[vScaled, bUseVid], outputs := #[(vOut, coreTy)] }
-           pure (nv2 + 9, (nd.outputs[0]!, vOut, xShape, false) :: mp, baseNds ++ [biasNd])) =
+        (pure (emitLayerNormCoreNodes baseName nd.outputs[0]! mp nv2 xVid scaleUseVid biasUseVid?
+          xShape coreSh redCoreSh emitAxes epsBits scalePrepNds biasPrepNds) : Except String _) =
         Except.ok (nv1, mp1, coreNds) := by
     cases hBI : biasInfo? with
     | none =>
@@ -1186,6 +983,7 @@ theorem lowerLayerNorm_sim
       obtain ⟨_, hP, hStep⟩ := except_bind_ok hStep; cases hP
       exact ⟨nvB, some bUseVid, bPrepNds, Or.inr ⟨bName, bVid, bShape, bIsConst, bUseVid, bUseSh, rfl, rfl, hBP⟩, hStep⟩
   rcases hBiasPrepExtract with ⟨nv2, biasUseVid?, biasPrepNds, hBiasPrepCases, hStep⟩
+  unfold emitLayerNormCoreNodes at hStep
   -- Look up X, Scale, and optional B from `hRel`
   obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
   have hXLu := lookupActivation_ok hXIn

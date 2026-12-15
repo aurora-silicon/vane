@@ -468,33 +468,6 @@ private theorem validatePackedInputSlotsAux_elim
       · cases h
     · cases h
 
-private theorem mem_insertDedicatedCand_vc :
-    ∀ (x : Nat × DagAneInput × Nat) (l : List (Nat × DagAneInput × Nat)) (y : Nat × DagAneInput × Nat),
-      y ∈ insertDedicatedCand x l ↔ y = x ∨ y ∈ l
-  | (xi, xinp, xtier), [], y => by simp [insertDedicatedCand]
-  | (xi, xinp, xtier), (yi, yinp, ytier) :: ys, y => by
-    unfold insertDedicatedCand; dsimp only
-    split
-    · simp only [List.mem_cons]
-    · simp only [List.mem_cons, mem_insertDedicatedCand_vc]
-      constructor
-      · intro h; rcases h with rfl | h1 | h2
-        · exact Or.inr (Or.inl rfl)
-        · exact Or.inl h1
-        · exact Or.inr (Or.inr h2)
-      · intro h; rcases h with h1 | rfl | h2
-        · exact Or.inr (Or.inl h1)
-        · exact Or.inl rfl
-        · exact Or.inr (Or.inr h2)
-
-private theorem mem_sortDedicatedCands_vc :
-    ∀ (l : List (Nat × DagAneInput × Nat)) (y : Nat × DagAneInput × Nat),
-      y ∈ sortDedicatedCands l ↔ y ∈ l
-  | [], _ => by simp [sortDedicatedCands]
-  | x :: xs, y => by
-    unfold sortDedicatedCands
-    rw [mem_insertDedicatedCand_vc, mem_sortDedicatedCands_vc, List.mem_cons]
-
 private theorem mem_insertNatAsc_vc :
     ∀ (x : Nat) (l : List Nat) (y : Nat),
       y ∈ insertNatAsc x l ↔ y = x ∨ y ∈ l
@@ -520,33 +493,6 @@ private theorem mem_sortNatAsc_vc :
   | x :: xs, y => by
     unfold sortNatAsc
     rw [mem_insertNatAsc_vc, mem_sortNatAsc_vc, List.mem_cons]
-
-private theorem mem_insertPackedCand_vc :
-    ∀ (x : Nat × DagAneInput × Bool) (l : List (Nat × DagAneInput × Bool)) (y : Nat × DagAneInput × Bool),
-      y ∈ insertPackedCand x l ↔ y = x ∨ y ∈ l
-  | (xi, xinp, xb), [], y => by simp [insertPackedCand]
-  | (xi, xinp, xb), (yi, yinp, yb) :: ys, y => by
-    unfold insertPackedCand; dsimp only
-    split
-    · simp only [List.mem_cons]
-    · simp only [List.mem_cons, mem_insertPackedCand_vc]
-      constructor
-      · intro h; rcases h with rfl | h1 | h2
-        · exact Or.inr (Or.inl rfl)
-        · exact Or.inl h1
-        · exact Or.inr (Or.inr h2)
-      · intro h; rcases h with h1 | rfl | h2
-        · exact Or.inr (Or.inl h1)
-        · exact Or.inl rfl
-        · exact Or.inr (Or.inr h2)
-
-private theorem mem_sortPackedCands_vc :
-    ∀ (l : List (Nat × DagAneInput × Bool)) (y : Nat × DagAneInput × Bool),
-      y ∈ sortPackedCands l ↔ y ∈ l
-  | [], _ => by simp [sortPackedCands]
-  | x :: xs, y => by
-    unfold sortPackedCands
-    rw [mem_insertPackedCand_vc, mem_sortPackedCands_vc, List.mem_cons]
 
 private theorem mem_layoutPackedRuntimeSlotsAux_vc :
     ∀ (curOff : Nat) (cands : List (Nat × DagAneInput × Bool)) (rtIdx : Nat) (inp : DagAneInput) (nu : Bool),
@@ -593,7 +539,7 @@ private theorem packRuntimeInputPlan_covers_vc
     have hMemIdx : (j, rtInps[j]'hj, classifyRuntimeInputTier (rtInps[j]'hj).id nodes) ∈ indexed :=
       List.mem_map.mpr ⟨(rtInps[j]'hj, j), hMemZip, rfl⟩
     have hMemRanked : (j, rtInps[j]'hj, classifyRuntimeInputTier (rtInps[j]'hj).id nodes) ∈ ranked :=
-      (mem_sortDedicatedCands_vc indexed _).mpr hMemIdx
+      mem_sortDedicatedCands.mpr hMemIdx
     have hSplit : ranked = ranked.take numDed ++ ranked.drop numDed := (List.take_append_drop numDed ranked).symm
     rw [hSplit, List.mem_append] at hMemRanked
     rcases hMemRanked with hDed | hPack
@@ -604,39 +550,9 @@ private theorem packRuntimeInputPlan_covers_vc
       have hMemPC : (j, rtInps[j]'hj, decide (classifyRuntimeInputTier (rtInps[j]'hj).id nodes > 0)) ∈
           (ranked.drop numDed).map (fun (idx, inp, tier) => (idx, inp, tier > 0)) :=
         List.mem_map.mpr ⟨_, hPack, rfl⟩
-      have hMemSP := (mem_sortPackedCands_vc _ _).mpr hMemPC
+      have hMemSP := mem_sortPackedCands.mpr hMemPC
       obtain ⟨sl, hSlMem, hSlRt, _, _⟩ := (mem_layoutPackedRuntimeSlotsAux_vc 0 _ _ _ _).mp hMemSP
       exact ⟨sl, hSlMem, hSlRt⟩
-
-private theorem packRuntimeInputPlan_slot_rtIdx_vc
-    (inps : List DagAneInput) (nodes : List DagAneNode)
-    (sl : PackedRuntimeSlot) (hMem : sl ∈ (packRuntimeInputPlan inps nodes).packedSlots) :
-    ∃ hLt : sl.rtIdx < (inps.filter (!·.isStatic)).length,
-      sl.inp = (inps.filter (!·.isStatic))[sl.rtIdx]'hLt := by
-  unfold packRuntimeInputPlan packRuntimeInputPlanList at hMem; dsimp only at hMem
-  by_cases hLe : (inps.filter (!·.isStatic)).length ≤ (if !(inps.filter (·.isStatic)).isEmpty then 2 else 3)
-  · simp only [hLe, ↓reduceIte] at hMem; cases hMem
-  · simp only [hLe, ↓reduceIte] at hMem
-    have hMemSP := (mem_layoutPackedRuntimeSlotsAux_vc 0 _ sl.rtIdx sl.inp sl.needsUnpack).mpr
-      ⟨sl, hMem, rfl, rfl, rfl⟩
-    have hMemPC := (mem_sortPackedCands_vc _ _).mp hMemSP
-    rcases List.mem_map.mp hMemPC with ⟨⟨idx, inp, tier⟩, hDrop, hEq⟩
-    have hIdxEq : idx = sl.rtIdx := congrArg Prod.fst hEq
-    have hInpEq : inp = sl.inp := congrArg (fun p => p.2.1) hEq
-    subst hIdxEq; subst hInpEq
-    have hMemRanked := List.mem_of_mem_drop hDrop
-    have hMemIdx := (mem_sortDedicatedCands_vc _ _).mp hMemRanked
-    rcases List.mem_map.mp hMemIdx with ⟨⟨inp', idx'⟩, hZip, hEq2⟩
-    have hIdxEq2 : idx' = sl.rtIdx := congrArg Prod.fst hEq2
-    have hInpEq2 : inp' = sl.inp := congrArg (fun p => p.2.1) hEq2
-    subst hIdxEq2; subst hInpEq2
-    obtain ⟨m, hm, hAt⟩ := List.getElem_of_mem hZip
-    rw [List.getElem_zipIdx] at hAt
-    rcases Prod.mk.inj hAt with ⟨hI, hM⟩
-    simp only [Nat.zero_add] at hM
-    subst hM
-    have hLt : sl.rtIdx < (inps.filter (!·.isStatic)).length := by simpa [List.length_zipIdx] using hm
-    exact ⟨hLt, hI.symm⟩
 
 private theorem validateStageStaticInputsAux_elim
     {fullStaticInps : List DagAneInput} {stName : String} {stStaticInps : List DagAneInput}
@@ -2134,21 +2050,6 @@ private theorem evalDagNodes_subenv {vEnv1 vEnv2 vEnv1' : DagEnv} {dNodes : List
         · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢; exact hSub v dv hl
       exact ih hSub' hEv
 
-private theorem evalDagNodes_append_vc {vEnv vMid : DagEnv} {l1 l2 : List DagAneNode}
-    (h1 : evalDagNodes vEnv l1 = some vMid) :
-    evalDagNodes vEnv (l1 ++ l2) = evalDagNodes vMid l2 := by
-  induction l1 generalizing vEnv with
-  | nil => cases h1; rfl
-  | cons nd rest ih =>
-    unfold evalDagNodes at h1
-    cases hStep : evalDagNode vEnv nd with
-    | none => rw [hStep] at h1; cases h1
-    | some vNext =>
-      rw [hStep] at h1
-      change (match evalDagNode vEnv nd with | none => none | some env' => evalDagNodes env' (rest ++ l2)) = _
-      rw [hStep]
-      exact ih h1
-
 private theorem dagNodesValid_append_split
     {sEnv0 sEnvFinal : List (ValueId × TensorDims)} {l1 l2 : List DagAneNode}
     (h : DagNodesValid sEnv0 (l1 ++ l2) sEnvFinal) :
@@ -3203,111 +3104,6 @@ private def StageConcurrentSpec
         elemAt stDesc.outputs[oi].dims (packedOutOffset stDesc.outputs oi.val) yHwx ch r col =
           some (stDesc.eval (extractMultiDagAne_valid hStExt) xsI oi ch r col)
 
-private theorem runtimeBeforeStatic_prefix
-    {inps : List DagAneInput} (hRbs : runtimeBeforeStatic inps = true) :
-    inps.filter (!·.isStatic) = inps.take (inps.filter (!·.isStatic)).length ∧
-    ∀ k (hk : k < (inps.filter (!·.isStatic)).length),
-      ¬(inps[k]'(by have := List.length_filter_le (!·.isStatic) inps; omega)).isStatic := by
-  have hAllSt : ∀ l : List DagAneInput, runtimeBeforeStaticAux true l = true →
-      l.filter (!·.isStatic) = [] := by
-    intro l hl
-    induction l with
-    | nil => rfl
-    | cons x xs ih =>
-      unfold runtimeBeforeStaticAux at hl
-      cases hx : x.isStatic with
-      | true =>
-        simp only [hx, ↓reduceIte] at hl
-        simp only [List.filter_cons, hx, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        exact ih hl
-      | false => simp only [hx, Bool.false_eq_true, ↓reduceIte] at hl; cases hl
-  have hGo : ∀ l : List DagAneInput, runtimeBeforeStaticAux false l = true →
-      l.filter (!·.isStatic) = l.take (l.filter (!·.isStatic)).length := by
-    intro l hl
-    induction l with
-    | nil => rfl
-    | cons x xs ih =>
-      unfold runtimeBeforeStaticAux at hl
-      cases hx : x.isStatic with
-      | true =>
-        simp only [hx, ↓reduceIte] at hl
-        have hNil := hAllSt xs hl
-        simp only [List.filter_cons, hx, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hNil,
-          List.length_nil, List.take_zero]
-      | false =>
-        simp only [hx, Bool.false_eq_true, ↓reduceIte, Bool.not_false, Bool.true_and] at hl
-        simp only [List.filter_cons, hx, Bool.not_false, ↓reduceIte, List.length_cons, List.take_succ_cons]
-        exact congrArg (x :: ·) (ih hl)
-  have hEq := hGo inps hRbs
-  refine ⟨hEq, fun k hk => ?_⟩
-  have hMem : (inps.filter (!·.isStatic))[k]'hk ∈ inps.filter (!·.isStatic) := List.getElem_mem hk
-  have hF := (List.mem_filter.mp hMem).2
-  have hGetEq : (inps.filter (!·.isStatic))[k]'hk = inps[k]'(by have := List.length_filter_le (!·.isStatic) inps; omega) := by
-    have h1 := congrArg (fun l : List DagAneInput => l[k]?) hEq
-    rw [List.getElem?_eq_getElem hk, List.getElem?_take_of_lt hk,
-      List.getElem?_eq_getElem (by have := List.length_filter_le (!·.isStatic) inps; omega)] at h1
-    exact Option.some.inj h1
-  rw [hGetEq] at hF
-  simpa using hF
-
-private theorem dagInputTensor_at_runtime_vc {inps : Array DagAneInput}
-    (hRbs : runtimeBeforeStatic inps.toList = true)
-    (xs : (i : Fin (runtimeDagInputs inps).size) → Tensor UInt16 ((runtimeDagInputs inps)[i]'i.isLt).dims)
-    (gi : Fin (runtimeDagInputs inps).size) :
-    ∃ (hgiIn : gi.val < inps.size) (hEq : (runtimeDagInputs inps)[gi]'gi.isLt = inps[gi.val]'hgiIn),
-      dagInputTensor inps xs ⟨gi.val, hgiIn⟩ = congrArg DagAneInput.dims hEq ▸ xs gi := by
-  have hPref := runtimeBeforeStatic_prefix hRbs
-  have hRtList : (runtimeDagInputs inps).toList = inps.toList.filter (!·.isStatic) := by
-    simp only [runtimeDagInputs, Array.toList_filter]
-  have hgiFilt : gi.val < (inps.toList.filter (!·.isStatic)).length := by
-    rw [← hRtList, Array.length_toList]; exact gi.isLt
-  have hgiIn : gi.val < inps.size := by
-    have hLe := List.length_filter_le (fun x : DagAneInput => !x.isStatic) inps.toList
-    rw [Array.length_toList] at hLe
-    exact Nat.lt_of_lt_of_le hgiFilt hLe
-  have hElemEq : (runtimeDagInputs inps)[gi]'gi.isLt = inps[gi.val]'hgiIn := by
-    have h1 := congrArg (fun l : List DagAneInput => l[gi.val]?) (hRtList.trans hPref.1)
-    rw [List.getElem?_eq_getElem (by rw [Array.length_toList]; exact gi.isLt),
-      List.getElem?_take_of_lt hgiFilt, List.getElem?_eq_getElem (by rw [Array.length_toList]; exact hgiIn)] at h1
-    exact Option.some.inj h1
-  have hNotSt : !(inps[gi.val]'hgiIn).isStatic := by
-    have h := hPref.2 gi.val hgiFilt
-    simp only [Array.getElem_toList] at h
-    cases hb : (inps[gi.val]'hgiIn).isStatic with
-    | false => rfl
-    | true => exact absurd hb h
-  have hNone : (inps[gi.val]'hgiIn).staticData? = none := by
-    cases hsd : (inps[gi.val]'hgiIn).staticData? with
-    | none => rfl
-    | some _ => unfold DagAneInput.isStatic at hNotSt; rw [hsd] at hNotSt; simp at hNotSt
-  have hTakeFilt : ((inps.toList.take gi.val).filter (!·.isStatic)).length = gi.val := by
-    have hAllT : ∀ x ∈ inps.toList.take gi.val, (!x.isStatic) = true := by
-      intro x hx
-      obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hx
-      have hkLt : k < gi.val := by rw [List.length_take] at hk; omega
-      rw [List.getElem_take]
-      have hK := hPref.2 k (Nat.lt_trans hkLt hgiFilt)
-      cases hb : (inps.toList[k]'(by rw [Array.length_toList]; omega)).isStatic with
-      | false => rfl
-      | true => exact absurd hb hK
-    rw [List.filter_eq_self.mpr hAllT, List.length_take, Array.length_toList, Nat.min_eq_left (Nat.le_of_lt hgiIn)]
-  refine ⟨hgiIn, hElemEq, ?_⟩
-  unfold dagInputTensor
-  split
-  · rename_i ws hWs; simp only [Fin.getElem_fin] at hWs; rw [hNone] at hWs; cases hWs
-  · rename_i _
-    dsimp only
-    have hAux : ∀ (k : Nat) (hk : k < (runtimeDagInputs inps).size)
-        (he1 : (runtimeDagInputs inps)[k]'hk = inps[gi.val]'hgiIn)
-        (hd2 : ((runtimeDagInputs inps)[gi]'gi.isLt).dims = (inps[gi.val]'hgiIn).dims),
-        k = gi.val →
-        he1 ▸ xs ⟨k, hk⟩ = hd2 ▸ xs gi := by
-      intro k hk he1 hd2 hkEq; subst hkEq
-      have hC : ∀ (a b : DagAneInput) (he : a = b) (hd : a.dims = b.dims) (t : Tensor UInt16 a.dims),
-          he ▸ t = hd ▸ t := fun _ _ he _ _ => by cases he; rfl
-      exact hC _ _ he1 hd2 (xs ⟨gi.val, hk⟩)
-    exact hAux _ _ _ _ hTakeFilt
-
 private theorem verifyChain_graphInput_lookup
     {fullDesc : MultiDagAneDesc} {xs : fullDesc.Inputs}
     (hFullInNd : (fullDesc.inputs.toList.map (·.id)).Nodup)
@@ -3398,7 +3194,7 @@ private theorem initMultiDagEnv_rt_and_staticNormed_setAllP {desc : MultiDagAneD
     rcases hRtM with ⟨inp, hMem, rfl⟩
     obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hMem
     have hkArr : k < desc.runtimeInputs.size := by simpa using hk
-    obtain ⟨hgiIn, hEq, hDagEq⟩ := dagInputTensor_at_runtime_vc hRbs xs ⟨k, hkArr⟩
+    obtain ⟨hgiIn, hEq, hDagEq⟩ := dagInputTensor_at_runtime hRbs xs ⟨k, hkArr⟩
     have hLu := initMultiDagEnv_lookup_at_vc (xs := xs) hInNd ⟨k, hgiIn⟩
     have hIdEq : (desc.inputs[k]'hgiIn).id = (desc.runtimeInputs.toList[k]'hk).id :=
       congrArg DagAneInput.id hEq.symm
@@ -3604,55 +3400,70 @@ private theorem stage_valid_leaf_for_rt
         rw [hHas] at hNoG; cases hNoG
       | stageOutput _ _ => trivial
 
-set_option maxHeartbeats 400000 in
+private structure ChainCtx where
+  prog : AneProgram
+  part : PartitionedProgram
+  fullDesc : MultiDagAneDesc
+  hFullExt : extractMultiDagAne? prog = some fullDesc
+  fullSEnvFinal : List (ValueId × TensorDims)
+  fullVEnvFinal : DagEnv
+  xs : fullDesc.Inputs
+  hFacts : ValidChainFacts prog part fullDesc
+  hFullInNd : (fullDesc.inputs.toList.map (·.id)).Nodup
+  hFullRbs : runtimeBeforeStatic fullDesc.inputs.toList = true
+  hFullNodesV : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
+    fullDesc.nodes.toList fullSEnvFinal
+  hFullEv : evalDagNodes (initMultiDagEnv fullDesc xs) fullDesc.nodes.toList = some fullVEnvFinal
+  hWNonNaN : chainHasWStrip part = true →
+    ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
+      (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
+      isF16NaN (xs ii ch r col) = false
+  hNeedNorm : chainNeedsInputNeNorm part = true →
+    ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
+      (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
+      neNorm (xs ii ch r col) = xs ii ch r col
+
+private structure ChainStageCtx extends ChainCtx where
+  i : Nat
+  hiLt : i < part.stages.size
+  stDesc : MultiDagAneDesc
+  hStExt : extractMultiDagAne? (part.stages[i]'hiLt).slicedProgram = some stDesc
+  sEnvPre' : List (ValueId × TensorDims)
+  sEnvPost : List (ValueId × TensorDims)
+  vEnvPre : DagEnv
+  vEnvPost : DagEnv
+  hPrefV' : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
+    (fullDesc.nodes.toList.take (part.stages[i]'hiLt).startIdx) sEnvPre'
+  hSliceV : DagNodesValid sEnvPre' stDesc.nodes.toList sEnvPost
+  hDropPostV : DagNodesValid sEnvPost
+    (fullDesc.nodes.toList.drop (part.stages[i]'hiLt).endIdx) fullSEnvFinal
+  hEvPre : evalDagNodes (initMultiDagEnv fullDesc xs)
+    (fullDesc.nodes.toList.take (part.stages[i]'hiLt).startIdx) = some vEnvPre
+  hEvPost : evalDagNodes vEnvPre stDesc.nodes.toList = some vEnvPost
+  hEvDrop : evalDagNodes vEnvPost (fullDesc.nodes.toList.drop (part.stages[i]'hiLt).endIdx) = some fullVEnvFinal
+  completed : Array (Array (Machine.Surface UInt16))
+  hInv : ChainPrefixInv part fullVEnvFinal completed i
+
 private theorem verifyChain_stage_input_leaf
-    {prog : AneProgram} {part : PartitionedProgram} {fullDesc : MultiDagAneDesc}
-    (hFullExt : extractMultiDagAne? prog = some fullDesc)
-    {fullSEnvFinal sEnvPre' sEnvPost : List (ValueId × TensorDims)}
-    {fullVEnvFinal vEnvPre vEnvPost : DagEnv}
-    (xs : fullDesc.Inputs)
-    (hFacts : ValidChainFacts prog part fullDesc)
-    (hFullInNd : (fullDesc.inputs.toList.map (·.id)).Nodup)
-    (hFullRbs : runtimeBeforeStatic fullDesc.inputs.toList = true)
-    (hFullNodesV : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
-      fullDesc.nodes.toList fullSEnvFinal)
-    (hFullEv : evalDagNodes (initMultiDagEnv fullDesc xs) fullDesc.nodes.toList = some fullVEnvFinal)
-    (hWNonNaN : chainHasWStrip part = true →
-      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
-        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
-        isF16NaN (xs ii ch r col) = false)
-    (hNeedNorm : chainNeedsInputNeNorm part = true →
-      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
-        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
-        neNorm (xs ii ch r col) = xs ii ch r col)
-    (i : Nat) (hiLt : i < part.stages.size)
-    {stDesc : MultiDagAneDesc}
-    (hStExt : extractMultiDagAne? (part.stages[i]'hiLt).slicedProgram = some stDesc)
-    (hPrefV' : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
-      (fullDesc.nodes.toList.take (part.stages[i]'hiLt).startIdx) sEnvPre')
-    (hSliceV : DagNodesValid sEnvPre' stDesc.nodes.toList sEnvPost)
-    (hDropPostV : DagNodesValid sEnvPost
-      (fullDesc.nodes.toList.drop (part.stages[i]'hiLt).endIdx) fullSEnvFinal)
-    (hEvPre : evalDagNodes (initMultiDagEnv fullDesc xs)
-      (fullDesc.nodes.toList.take (part.stages[i]'hiLt).startIdx) = some vEnvPre)
-    (hEvPost : evalDagNodes vEnvPre stDesc.nodes.toList = some vEnvPost)
-    (hEvDrop : evalDagNodes vEnvPost (fullDesc.nodes.toList.drop (part.stages[i]'hiLt).endIdx) = some fullVEnvFinal)
-    {completed : Array (Array (Machine.Surface UInt16))}
-    (hInv : ChainPrefixInv part fullVEnvFinal completed i)
-    (j : Fin stDesc.runtimeInputs.size)
-    (hjSIn : j.val < (runtimeGraphInputs (part.stages[i]'hiLt).slicedProgram).size)
+    (ctx : ChainStageCtx)
+    (j : Fin ctx.stDesc.runtimeInputs.size)
+    (hjSIn : j.val < (runtimeGraphInputs (ctx.part.stages[ctx.i]'ctx.hiLt).slicedProgram).size)
     (leaf : StageInputLeafRef)
-    (hLeaf : ValidLeafRef (runtimeGraphInputs prog) part i
-      ((runtimeGraphInputs (part.stages[i]'hiLt).slicedProgram)[j.val]'hjSIn) leaf) :
-    let inp := stDesc.runtimeInputs[j.val]'j.isLt
+    (hLeaf : ValidLeafRef (runtimeGraphInputs ctx.prog) ctx.part ctx.i
+      ((runtimeGraphInputs (ctx.part.stages[ctx.i]'ctx.hiLt).slicedProgram)[j.val]'hjSIn) leaf) :
+    let inp := ctx.stDesc.runtimeInputs[j.val]'j.isLt
     ∃ (t : Tensor UInt16 inp.dims),
-      lookupDagVal vEnvPre inp.id = some ⟨inp.dims, t⟩ ∧
-      lookupDagVal fullVEnvFinal inp.id = some ⟨inp.dims, t⟩ ∧
-      resolveStageInputLeaf (fullDesc.inputSurfaces xs) completed leaf = .ok (surfaceOf inp.dims t) ∧
-      (chainHasWStrip part = true → TensorAllP (fun u => isF16NaN u = false) inp.dims t) ∧
-      (chainNeedsInputNeNorm part = true → TensorAllP (fun u => neNorm u = u) inp.dims t) ∧
+      lookupDagVal ctx.vEnvPre inp.id = some ⟨inp.dims, t⟩ ∧
+      lookupDagVal ctx.fullVEnvFinal inp.id = some ⟨inp.dims, t⟩ ∧
+      resolveStageInputLeaf (ctx.fullDesc.inputSurfaces ctx.xs) ctx.completed leaf = .ok (surfaceOf inp.dims t) ∧
+      (chainHasWStrip ctx.part = true → TensorAllP (fun u => isF16NaN u = false) inp.dims t) ∧
+      (chainNeedsInputNeNorm ctx.part = true → TensorAllP (fun u => neNorm u = u) inp.dims t) ∧
       ((match leaf with | .graphInput _ => False | .stageOutput _ _ => True) →
         TensorAllP (fun u => neNorm u = u) inp.dims t) := by
+  rcases ctx with ⟨⟨prog, part, fullDesc, hFullExt, fullSEnvFinal, fullVEnvFinal, xs, hFacts,
+    hFullInNd, hFullRbs, hFullNodesV, hFullEv, hWNonNaN, hNeedNorm⟩,
+    i, hiLt, stDesc, hStExt, sEnvPre', sEnvPost, vEnvPre, vEnvPost,
+    hPrefV', hSliceV, hDropPostV, hEvPre, hEvPost, hEvDrop, completed, hInv⟩
   dsimp only
   let st := part.stages[i]'hiLt
   let inp := stDesc.runtimeInputs[j.val]'j.isLt
@@ -3719,7 +3530,7 @@ private theorem verifyChain_stage_input_leaf
       rw [hStRawAt, hTyEq, ← hFullRawAt, hp2] at hp1
       have hD := Option.some.inj hp1
       rw [hStDescInJ, hFullDescInG, hD]
-    obtain ⟨hgiIn, hEqIn, hDagEq⟩ := dagInputTensor_at_runtime_vc hFullRbs xs ⟨gi, hgiFull⟩
+    obtain ⟨hgiIn, hEqIn, hDagEq⟩ := dagInputTensor_at_runtime hFullRbs xs ⟨gi, hgiFull⟩
     have hFullRtId : (fullDesc.inputs[gi]'hgiIn).id = (fullDesc.runtimeInputs[gi]'hgiFull).id :=
       congrArg DagAneInput.id hEqIn.symm
     let t : Tensor UInt16 inp.dims := hDimMatch ▸ xs ⟨gi, hgiFull⟩
@@ -3808,55 +3619,26 @@ private theorem verifyChain_stage_input_leaf
     · intro _
       exact hTNorm
 
-set_option maxHeartbeats 600000 in
-private theorem verifyChain_stage_inputs
-    {prog : AneProgram} {part : PartitionedProgram} {fullDesc : MultiDagAneDesc}
-    (hFullExt : extractMultiDagAne? prog = some fullDesc)
-    {fullSEnvFinal sEnvPre' sEnvPost : List (ValueId × TensorDims)}
-    {fullVEnvFinal vEnvPre vEnvPost : DagEnv}
-    (xs : fullDesc.Inputs)
-    (hFacts : ValidChainFacts prog part fullDesc)
-    (hFullInNd : (fullDesc.inputs.toList.map (·.id)).Nodup)
-    (hFullRbs : runtimeBeforeStatic fullDesc.inputs.toList = true)
-    (hFullNodesV : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
-      fullDesc.nodes.toList fullSEnvFinal)
-    (hFullEv : evalDagNodes (initMultiDagEnv fullDesc xs) fullDesc.nodes.toList = some fullVEnvFinal)
-    (hWNonNaN : chainHasWStrip part = true →
-      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
-        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
-        isF16NaN (xs ii ch r col) = false)
-    (hNeedNorm : chainNeedsInputNeNorm part = true →
-      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
-        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
-        neNorm (xs ii ch r col) = xs ii ch r col)
-    (i : Nat) (hiLt : i < part.stages.size)
-    {stDesc : MultiDagAneDesc}
-    (hStExt : extractMultiDagAne? (part.stages[i]'hiLt).slicedProgram = some stDesc)
-    (hPrefV' : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
-      (fullDesc.nodes.toList.take (part.stages[i]'hiLt).startIdx) sEnvPre')
-    (hSliceV : DagNodesValid sEnvPre' stDesc.nodes.toList sEnvPost)
-    (hDropPostV : DagNodesValid sEnvPost
-      (fullDesc.nodes.toList.drop (part.stages[i]'hiLt).endIdx) fullSEnvFinal)
-    (hEvPre : evalDagNodes (initMultiDagEnv fullDesc xs)
-      (fullDesc.nodes.toList.take (part.stages[i]'hiLt).startIdx) = some vEnvPre)
-    (hEvPost : evalDagNodes vEnvPre stDesc.nodes.toList = some vEnvPost)
-    (hEvDrop : evalDagNodes vEnvPost (fullDesc.nodes.toList.drop (part.stages[i]'hiLt).endIdx) = some fullVEnvFinal)
-    {completed : Array (Array (Machine.Surface UInt16))}
-    (hInv : ChainPrefixInv part fullVEnvFinal completed i) :
-    let st := part.stages[i]'hiLt
-    ∃ (xsI : stDesc.Inputs),
-      SubValEnv (initMultiDagEnv stDesc xsI) vEnvPre ∧
-      resolveStageInputs part.constantsBlob (fullDesc.inputSurfaces xs) completed st.inputRefs =
-        .ok (stDesc.hwxInputSurfaces xsI) ∧
-      (∀ j : Fin stDesc.runtimeInputs.size,
-        chainHasWStrip part = true →
-        TensorAllP (fun u => isF16NaN u = false) (stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) ∧
-      (∀ j : Fin stDesc.runtimeInputs.size,
-        chainNeedsInputNeNorm part = true →
-        TensorAllP (fun u => neNorm u = u) (stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) ∧
-      (∀ j : Fin stDesc.runtimeInputs.size,
+private theorem verifyChain_stage_inputs (ctx : ChainStageCtx) :
+    let st := ctx.part.stages[ctx.i]'ctx.hiLt
+    ∃ (xsI : ctx.stDesc.Inputs),
+      SubValEnv (initMultiDagEnv ctx.stDesc xsI) ctx.vEnvPre ∧
+      resolveStageInputs ctx.part.constantsBlob (ctx.fullDesc.inputSurfaces ctx.xs) ctx.completed st.inputRefs =
+        .ok (ctx.stDesc.hwxInputSurfaces xsI) ∧
+      (∀ j : Fin ctx.stDesc.runtimeInputs.size,
+        chainHasWStrip ctx.part = true →
+        TensorAllP (fun u => isF16NaN u = false) (ctx.stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) ∧
+      (∀ j : Fin ctx.stDesc.runtimeInputs.size,
+        chainNeedsInputNeNorm ctx.part = true →
+        TensorAllP (fun u => neNorm u = u) (ctx.stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) ∧
+      (∀ j : Fin ctx.stDesc.runtimeInputs.size,
         stageHasGraphInput st = false →
-        TensorAllP (fun u => neNorm u = u) (stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) := by
+        TensorAllP (fun u => neNorm u = u) (ctx.stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) := by
+  have hLeafCall := verifyChain_stage_input_leaf ctx
+  rcases ctx with ⟨⟨prog, part, fullDesc, hFullExt, fullSEnvFinal, fullVEnvFinal, xs, hFacts,
+    hFullInNd, hFullRbs, hFullNodesV, hFullEv, hWNonNaN, hNeedNorm⟩,
+    i, hiLt, stDesc, hStExt, sEnvPre', sEnvPost, vEnvPre, vEnvPost,
+    hPrefV', hSliceV, hDropPostV, hEvPre, hEvPost, hEvDrop, completed, hInv⟩
   dsimp only
   let st := part.stages[i]'hiLt
   have hStFacts := hFacts.stagesOk i hiLt
@@ -3874,10 +3656,7 @@ private theorem verifyChain_stage_inputs
         (stageHasGraphInput st = false → TensorAllP (fun u => neNorm u = u) inp.dims t) := by
     intro j
     obtain ⟨leaf, hLeaf, hNoGraphLeaf⟩ := stage_valid_leaf_for_rt hStRtSz hRtInOk j.val j.isLt
-    obtain ⟨t, hPre, hFin, _, hW, hN, hNG⟩ :=
-      verifyChain_stage_input_leaf hFullExt xs hFacts hFullInNd hFullRbs hFullNodesV hFullEv
-        hWNonNaN hNeedNorm i hiLt hStExt hPrefV' hSliceV hDropPostV hEvPre hEvPost hEvDrop hInv
-        j (hStRtSz ▸ j.isLt) leaf hLeaf
+    obtain ⟨t, hPre, hFin, _, hW, hN, hNG⟩ := hLeafCall j (hStRtSz ▸ j.isLt) leaf hLeaf
     exact ⟨t, hPre, hFin, hW, hN, fun hNoG => hNG (by cases leaf <;> exact hNoGraphLeaf hNoG)⟩
   obtain ⟨xsI, hXsSpec⟩ :
       ∃ xsI : stDesc.Inputs,
@@ -3899,10 +3678,7 @@ private theorem verifyChain_stage_inputs
       resolveStageInputLeaf (fullDesc.inputSurfaces xs) completed leaf =
         .ok (surfaceOf (stDesc.runtimeInputs[j.val]'j.isLt).dims (xsI j)) := by
     intro j hjSIn leaf hLeaf
-    obtain ⟨t, hPre, _, hRes, _, _, _⟩ :=
-      verifyChain_stage_input_leaf hFullExt xs hFacts hFullInNd hFullRbs hFullNodesV hFullEv
-        hWNonNaN hNeedNorm i hiLt hStExt hPrefV' hSliceV hDropPostV hEvPre hEvPost hEvDrop hInv
-        j hjSIn leaf hLeaf
+    obtain ⟨t, hPre, _, hRes, _, _, _⟩ := hLeafCall j hjSIn leaf hLeaf
     have hPreXs := (hXsSpec j).1
     rw [hPreXs, Option.some.injEq, Sigma.mk.injEq] at hPre
     have htEq : t = xsI j := (eq_of_heq hPre.2).symm
@@ -3922,7 +3698,7 @@ private theorem verifyChain_stage_inputs
         exact runtimeBeforeStatic_lt_of_not_static hStRbs
           (k := k.val) (by rw [Array.length_toList]; exact k.isLt)
           (by simpa [Array.getElem_toList] using hIsSt)
-      obtain ⟨hkiIn, hEqIn, hDagEq⟩ := dagInputTensor_at_runtime_vc hStRbs xsI ⟨k.val, hkLtRt⟩
+      obtain ⟨hkiIn, hEqIn, hDagEq⟩ := dagInputTensor_at_runtime hStRbs xsI ⟨k.val, hkLtRt⟩
       have hPreK := (hXsSpec ⟨k.val, hkLtRt⟩).1
       have hIdEq : (stDesc.inputs[k.val]'k.isLt).id = (stDesc.runtimeInputs[k.val]'hkLtRt).id :=
         congrArg DagAneInput.id hEqIn.symm
@@ -4134,10 +3910,9 @@ private theorem verifyChain_stage_inputs
           rw [hRtSurfsAt _ hRtM']
           refine ⟨hResM, ?_⟩
           rw [surfaceOf_size_mul_two]
-          obtain ⟨hSlRtLt, hSlInpEq⟩ := packRuntimeInputPlan_slot_rtIdx_vc
-            stDesc.inputs.toList stDesc.nodes.toList (plan.packedSlots[m]'hm) (List.getElem_mem hm)
+          obtain ⟨hSlRtLt, hSlInpEq⟩ := packRuntimeInputPlan_slot_rtIdx (List.getElem_mem hm)
           have hInpEq : (plan.packedSlots[m]'hm).inp = stDesc.runtimeInputs[(plan.packedSlots[m]'hm).rtIdx]'hRtM' := by
-            rw [hSlInpEq]
+            rw [← hSlInpEq]
             have hListEq : stDesc.runtimeInputs.toList = stDesc.inputs.toList.filter (!·.isStatic) := by
               simp only [MultiDagAneDesc.runtimeInputs, runtimeDagInputs, Array.toList_filter]
             have h1 := congrArg (fun l : List DagAneInput => l[(plan.packedSlots[m]'hm).rtIdx]?) hListEq.symm
@@ -4195,13 +3970,7 @@ private theorem verifyChain_stage_inputs
       rw [hRes]; congr 1
       unfold MultiDagAneDesc.hwxInputSurfaces packPhysicalInputSurfaces
       have hStListNotEmpty : stDesc.staticInputs.toList.isEmpty = false := by
-        cases hE : stDesc.staticInputs.toList.isEmpty with
-        | false => rfl
-        | true =>
-          have hNil : stDesc.staticInputs.toList = [] := List.isEmpty_iff.mp hE
-          have hSz0 : stDesc.staticInputs.size = 0 := by rw [← Array.length_toList, hNil]; rfl
-          have hArrE : stDesc.staticInputs.isEmpty = true := Array.isEmpty_iff_size_eq_zero.mpr hSz0
-          rw [hNotEmpty] at hArrE; cases hArrE
+        rw [array_toList_isEmpty]; exact hNotEmpty
       simp only [hStListNotEmpty, Bool.false_eq_true, ↓reduceIte]
       change Array.ofFn target =
         (let ded := if !plan.isPacked then rtSurfs
@@ -4228,41 +3997,29 @@ private theorem verifyChain_stage_inputs
     fun j => (hXsSpec j).2.2.2.2⟩
 
 private theorem verifyChain_stage_step
-    {prog : AneProgram} {part : PartitionedProgram} {fullDesc : MultiDagAneDesc}
-    (hFullExt : extractMultiDagAne? prog = some fullDesc)
-    {fullSEnvFinal : List (ValueId × TensorDims)} {fullVEnvFinal : DagEnv}
-    (xs : fullDesc.Inputs)
-    (hFacts : ValidChainFacts prog part fullDesc)
-    (hFullInNd : (fullDesc.inputs.toList.map (·.id)).Nodup)
-    (hFullRbs : runtimeBeforeStatic fullDesc.inputs.toList = true)
-    (hFullNodesV : DagNodesValid (dagInputShapeEnv fullDesc.inputs.toList)
-      fullDesc.nodes.toList fullSEnvFinal)
-    (hFullEv : evalDagNodes (initMultiDagEnv fullDesc xs) fullDesc.nodes.toList = some fullVEnvFinal)
-    (hWNonNaN : chainHasWStrip part = true →
-      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
-        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
-        isF16NaN (xs ii ch r col) = false)
-    (hNeedNorm : chainNeedsInputNeNorm part = true →
-      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
-        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
-        neNorm (xs ii ch r col) = xs ii ch r col)
-    (i : Nat) (hiLt : i < part.stages.size)
+    (ctx : ChainCtx)
+    (i : Nat) (hiLt : i < ctx.part.stages.size)
     {stDesc : MultiDagAneDesc}
-    (hStExt : extractMultiDagAne? (part.stages[i]'hiLt).slicedProgram = some stDesc)
+    (hStExt : extractMultiDagAne? (ctx.part.stages[i]'hiLt).slicedProgram = some stDesc)
     {summary : TaskVerifySummary} {fps : Array VerifiedTaskFootprint}
-    (hStSpec : StageConcurrentSpec (part.stages[i]'hiLt) stDesc hStExt summary fps)
+    (hStSpec : StageConcurrentSpec (ctx.part.stages[i]'hiLt) stDesc hStExt summary fps)
     {completed : Array (Array (Machine.Surface UInt16))}
-    (hInv : ChainPrefixInv part fullVEnvFinal completed i) :
+    (hInv : ChainPrefixInv ctx.part ctx.fullVEnvFinal completed i) :
     ∃ (yHwx : Machine.Surface UInt16) (stageInSurfs : Array (Machine.Surface UInt16)),
-      resolveStageInputs part.constantsBlob (fullDesc.inputSurfaces xs) completed (part.stages[i]'hiLt).inputRefs =
+      resolveStageInputs ctx.part.constantsBlob (ctx.fullDesc.inputSurfaces ctx.xs) completed (ctx.part.stages[i]'hiLt).inputRefs =
         .ok stageInSurfs ∧
       (∀ (tr : List MicroOp) (stEnd : ConcState),
         ConcTrace fps initConcState tr stEnd →
         allDone fps.size stEnd →
-        runProgramConcurrent (part.stages[i]'hiLt).compiled.hwx (part.stages[i]'hiLt).compiled.info
+        runProgramConcurrent (ctx.part.stages[i]'hiLt).compiled.hwx (ctx.part.stages[i]'hiLt).compiled.info
           stageInSurfs tr = .ok #[yHwx]) ∧
-      ChainPrefixInv part fullVEnvFinal
-        (completed.push (unpackStageOutputs (part.stages[i]'hiLt) yHwx)) (i + 1) := by
+      ChainPrefixInv ctx.part ctx.fullVEnvFinal
+        (completed.push (unpackStageOutputs (ctx.part.stages[i]'hiLt) yHwx)) (i + 1) := by
+  have hStepInputs := fun {sEnvPre' sEnvPost vEnvPre vEnvPost} hPrefV' hSliceV hDropPostV hEvPre hEvPost hEvDrop =>
+    verifyChain_stage_inputs ⟨ctx, i, hiLt, stDesc, hStExt, sEnvPre', sEnvPost, vEnvPre, vEnvPost,
+      hPrefV', hSliceV, hDropPostV, hEvPre, hEvPost, hEvDrop, completed, hInv⟩
+  rcases ctx with ⟨prog, part, fullDesc, hFullExt, fullSEnvFinal, fullVEnvFinal, xs, hFacts,
+    hFullInNd, hFullRbs, hFullNodesV, hFullEv, hWNonNaN, hNeedNorm⟩
   obtain ⟨_, fullDNodes, _, _, _, hFullNds, _, _, hFullNdsArr, _⟩ := extractMultiDagAne_components hFullExt
   obtain ⟨hFullNdLen, hFullNdAt⟩ := extractDagNodes_getElem hFullNds
   have hFullNodesSz : fullDesc.nodes.size = prog.graph.nodes.size := by
@@ -4288,13 +4045,12 @@ private theorem verifyChain_stage_step
   obtain ⟨vEnvPost, hEvPost, hShapesPost⟩ := evalDagNodes_valid hShapesPre hSliceV
   obtain ⟨vEnvDrop, hEvDrop, _⟩ := evalDagNodes_valid hShapesPost hDropPostV
   have hFullEvSplit : evalDagNodes (initMultiDagEnv fullDesc xs) fullDesc.nodes.toList = some vEnvDrop := by
-    rw [hSplit2, evalDagNodes_append_vc (by rw [hTakeEnd, evalDagNodes_append_vc hEvPre]; exact hEvPost)]
+    rw [hSplit2, evalDagNodes_append_some (by rw [hTakeEnd, evalDagNodes_append_some hEvPre]; exact hEvPost)]
     exact hEvDrop
   rw [hFullEv] at hFullEvSplit; cases hFullEvSplit
 
   obtain ⟨xsI, hSubInit, hResolve, hXsNonNaN, hXsNeedNorm, hXsNormNoGraph⟩ :=
-    verifyChain_stage_inputs hFullExt xs hFacts hFullInNd hFullRbs hFullNodesV hFullEv
-      hWNonNaN hNeedNorm i hiLt hStExt hPrefV' hSliceV hDropPostV hEvPre hEvPost hEvDrop hInv
+    hStepInputs hPrefV' hSliceV hDropPostV hEvPre hEvPost hEvDrop
 
   have hStValid := extractMultiDagAne_valid hStExt
   rcases hStValid with ⟨_, ⟨_, hStRbs⟩, _, _, hStInNd, _, stSEnvF, hStNodesV, hStOutSpecs⟩
@@ -4440,7 +4196,7 @@ private theorem verifyChain_stage_step
             exact runtimeBeforeStatic_lt_of_not_static hStRbs
               (k := k.val) (by rw [Array.length_toList]; exact k.isLt)
               (by simpa [Array.getElem_toList] using hNotSt)
-          obtain ⟨_, hEqIn, hDagEq⟩ := dagInputTensor_at_runtime_vc hStRbs xsI ⟨k.val, hkLtRt⟩
+          obtain ⟨_, hEqIn, hDagEq⟩ := dagInputTensor_at_runtime hStRbs xsI ⟨k.val, hkLtRt⟩
           have hDagEq' : dagInputTensor stDesc.inputs xsI k = congrArg DagAneInput.dims hEqIn ▸ xsI ⟨k.val, hkLtRt⟩ :=
             hDagEq
           rw [hDagEq']
@@ -4476,28 +4232,26 @@ private theorem verifyChain_stage_step
     exact ⟨t, hLuFinal, hUnpackSurf, tensorAllP_cast_vc hOutDimEq.symm hTEvalNorm⟩
 
 private theorem verifyChain_collect_outputs
-    {prog : AneProgram} {part : PartitionedProgram} {fullDesc : MultiDagAneDesc}
-    (hFullExt : extractMultiDagAne? prog = some fullDesc)
-    {fullSEnvFinal : List (ValueId × TensorDims)} {fullVEnvFinal : DagEnv}
-    (xs : fullDesc.Inputs)
-    (hFacts : ValidChainFacts prog part fullDesc)
-    (hFullEv : evalDagNodes (initMultiDagEnv fullDesc xs) fullDesc.nodes.toList = some fullVEnvFinal)
-    (hFullShapes : EnvShapesMatch fullSEnvFinal fullVEnvFinal)
-    (hFullOutSpecs : ∀ out ∈ fullDesc.outputs.toList,
-      lookupShape (dagInputShapeEnv fullDesc.inputs.toList) out.id = none ∧
-      lookupShape fullSEnvFinal out.id = some out.dims)
+    (ctx : ChainCtx)
+    (hFullShapes : EnvShapesMatch ctx.fullSEnvFinal ctx.fullVEnvFinal)
+    (hFullOutSpecs : ∀ out ∈ ctx.fullDesc.outputs.toList,
+      lookupShape (dagInputShapeEnv ctx.fullDesc.inputs.toList) out.id = none ∧
+      lookupShape ctx.fullSEnvFinal out.id = some out.dims)
     {finalStageOuts : Array (Array (Machine.Surface UInt16))}
-    (hFinalInv : ChainPrefixInv part fullVEnvFinal finalStageOuts part.stages.size) :
+    (hFinalInv : ChainPrefixInv ctx.part ctx.fullVEnvFinal finalStageOuts ctx.part.stages.size) :
     ∃ (targetOutSurfs : Array (Machine.Surface UInt16)),
-      collectChainOutputs finalStageOuts part.outputs = .ok targetOutSurfs ∧
-      ∃ (hOutSz : targetOutSurfs.size = fullDesc.outputs.size),
-        ∀ (goi : Fin fullDesc.outputs.size)
-          (ch : Fin (fullDesc.outputs[goi.val]'goi.isLt).dims.c)
-          (r : Fin (fullDesc.outputs[goi.val]'goi.isLt).dims.h)
-          (col : Fin (fullDesc.outputs[goi.val]'goi.isLt).dims.w),
-          elem (fullDesc.outputs[goi.val]'goi.isLt).dims
+      collectChainOutputs finalStageOuts ctx.part.outputs = .ok targetOutSurfs ∧
+      ∃ (hOutSz : targetOutSurfs.size = ctx.fullDesc.outputs.size),
+        ∀ (goi : Fin ctx.fullDesc.outputs.size)
+          (ch : Fin (ctx.fullDesc.outputs[goi.val]'goi.isLt).dims.c)
+          (r : Fin (ctx.fullDesc.outputs[goi.val]'goi.isLt).dims.h)
+          (col : Fin (ctx.fullDesc.outputs[goi.val]'goi.isLt).dims.w),
+          elem (ctx.fullDesc.outputs[goi.val]'goi.isLt).dims
             (targetOutSurfs[goi.val]'(hOutSz.symm ▸ goi.isLt)) ch r col =
-            some (fullDesc.eval (extractMultiDagAne_valid hFullExt) xs goi ch r col) := by
+            some (ctx.fullDesc.eval (extractMultiDagAne_valid ctx.hFullExt) ctx.xs goi ch r col) := by
+  rcases ctx with ⟨prog, part, fullDesc, hFullExt, fullSEnvFinal, fullVEnvFinal, xs, hFacts,
+    _, _, _, hFullEv, _, _⟩
+  dsimp only
   obtain ⟨_, _, _, fullOuts, _, _, hFullOuts, _, _, hFullOutsArr⟩ := extractMultiDagAne_components hFullExt
   obtain ⟨hFullOutLen, hFullOutAt⟩ := extractDagOutputs_getElem hFullOuts
   have hFullOutsSz : fullDesc.outputs.size = prog.graph.outputs.size := by
@@ -4626,6 +4380,13 @@ private theorem verifyChain_e2e_concurrent_sound_aux
   rcases hFullValid with ⟨_, ⟨_, hFullRbs⟩, _, _, hFullInNd, _, fullSEnvFinal, hFullNodesV, hFullOutSpecs⟩
   obtain ⟨fullVEnvFinal, hFullEv, hFullShapes⟩ :=
     evalDagNodes_valid (initMultiDagEnv_shapesMatch fullDesc xs) hFullNodesV
+  let chainCtx : ChainCtx := {
+    prog := vc.prog, part := vc.part, fullDesc := fullDesc, hFullExt := hFullExt,
+    fullSEnvFinal := fullSEnvFinal, fullVEnvFinal := fullVEnvFinal, xs := xs,
+    hFacts := hFacts, hFullInNd := hFullInNd, hFullRbs := hFullRbs,
+    hFullNodesV := hFullNodesV, hFullEv := hFullEv,
+    hWNonNaN := hWNonNaN, hNeedNorm := hNeedNorm
+  }
 
   -- Stage-by-stage deterministic execution induction
   have hStageInd : ∀ (rem i : Nat) (completed : Array (Array (Machine.Surface UInt16))),
@@ -4654,8 +4415,7 @@ private theorem verifyChain_e2e_concurrent_sound_aux
       have hiLt : i < vc.part.stages.size := by omega
       let iFin : Fin vc.part.stages.size := ⟨i, hiLt⟩
       obtain ⟨yHwx, stageInSurfs, hResolve, hStConc, hNextInv⟩ :=
-        verifyChain_stage_step hFullExt xs hFacts hFullInNd hFullRbs hFullNodesV hFullEv
-          hWNonNaN hNeedNorm i hiLt (hStageExt iFin) (hStageSpec iFin) hInv
+        verifyChain_stage_step chainCtx i hiLt (hStageExt iFin) (hStageSpec iFin) hInv
       have hrem' : r = vc.part.stages.size - (i + 1) := by
         rw [Nat.sub_add_eq, ← hrem, Nat.add_sub_cancel]
       obtain ⟨finalStageOuts, hFinalInv, hRestRun⟩ :=
@@ -4677,7 +4437,7 @@ private theorem verifyChain_e2e_concurrent_sound_aux
       ⟨rfl, fun _ hs => absurd hs (Nat.not_lt_zero _)⟩
 
   obtain ⟨targetOutSurfs, hCollectOk, hOutSz, hElems⟩ :=
-    verifyChain_collect_outputs hFullExt xs hFacts hFullEv hFullShapes hFullOutSpecs hFinalInv
+    verifyChain_collect_outputs chainCtx hFullShapes hFullOutSpecs hFinalInv
   refine ⟨targetOutSurfs, fun stageTraces hTrSz hTrs => ?_, hOutSz, hElems⟩
   unfold runChainConcurrent
   have hNeF : (stageTraces.size != vc.part.stages.size) = false := by

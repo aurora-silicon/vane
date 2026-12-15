@@ -9,10 +9,10 @@ import Vane.Proofs.ProofHelpers
 public section
 
 /-!
-# M7.2 ONNX → CoreIR Simulation Helpers (`Vane.Proofs.E2E.SimHelpersM72`)
+# ONNX → CoreIR Tensor-Op Simulation Helpers (`Vane.Proofs.E2E.SimTensorOpsHelpers`)
 
-Helper lemmas for M7.2 operators (`Div`, 2D binary lifting, generalized `Concat`,
-`Reshape`, `Transpose`, `Slice`, and `MatMul`).
+Helper lemmas for tensor view, const-binary, and matrix operators (`Div`, 2D binary lifting,
+generalized `Concat`, `Reshape`, `Transpose`, `Slice`, and `MatMul`).
 -/
 
 namespace Vane.Proofs.E2E
@@ -114,48 +114,6 @@ theorem liftOnnxTensorVal2DTo3D_data (tv : TensorVal UInt16) {a b : Nat}
 -- Bridged Reshape & Chunked 4D Transpose Helpers
 -- ============================================================================
 
-private theorem evalTranspose_liftFp16_h (perm : Array Nat) (x y : TensorVal UInt16)
-    (h : evalTranspose perm x = some y) :
-    evalTranspose perm (liftFp16Tensor x) = some (liftFp16Tensor y) := by
-  unfold evalTranspose at h ⊢
-  split at h
-  · rename_i hCond
-    have hCond' : (isValidPerm perm && perm.size == (liftFp16Tensor x).shape.length &&
-        (liftFp16Tensor x).shape.all (· > 0)) = true := hCond
-    simp only [hCond', ↓reduceIte]
-    dsimp only at h ⊢
-    split at h
-    · rename_i hn
-      have hn' : 0 < shapeProd (liftFp16Tensor x).shape := hn
-      rw [dite_eq_left hn']
-      cases h
-      apply congrArg some
-      congr 1; funext outIdx; dsimp only [liftFp16Tensor]
-      split <;> (rename_i hlt; simp only [hlt, ↓reduceDIte])
-    · cases h
-  · cases h
-
-private theorem evalSlice_liftFp16_h (beg en st : Array Nat) (x y : TensorVal UInt16)
-    (h : evalSlice beg en st x = some y) :
-    evalSlice beg en st (liftFp16Tensor x) = some (liftFp16Tensor y) := by
-  unfold evalSlice at h ⊢
-  split at h
-  · rename_i hCond
-    have hCond' : (validSliceParams (liftFp16Tensor x).shape beg en st &&
-        (liftFp16Tensor x).shape.all (· > 0)) = true := hCond
-    simp only [hCond', ↓reduceIte]
-    dsimp only at h ⊢
-    split at h
-    · rename_i hn
-      have hn' : 0 < shapeProd (liftFp16Tensor x).shape := hn
-      rw [dite_eq_left hn']
-      cases h
-      apply congrArg some
-      congr 1; funext outIdx; dsimp only [liftFp16Tensor]
-      split <;> (rename_i hlt; simp only [hlt, ↓reduceDIte])
-    · cases h
-  · cases h
-
 private theorem foldl_add_shift_h {α : Type} (f : α → Nat) :
     ∀ (l : List α) (init : Nat),
       l.foldl (fun acc x => acc + f x) init = init + l.foldl (fun acc x => acc + f x) 0
@@ -164,16 +122,6 @@ private theorem foldl_add_shift_h {α : Type} (f : α → Nat) :
     simp only [List.foldl_cons, Nat.zero_add]
     rw [foldl_add_shift_h f rest (init + f a), foldl_add_shift_h f rest (f a)]
     omega
-
-private theorem concatLookup_mem_h {α : Type} (ax : Nat) :
-    ∀ {ts : List (TensorVal α)} {coord : Nat} {t : TensorVal α} {loc : Nat},
-      concatLookup ax ts coord = some (t, loc) → t ∈ ts
-  | [], _, _, _, h => by simp [concatLookup] at h
-  | th :: tr, coord, t, loc, h => by
-    simp only [concatLookup] at h
-    split at h
-    · cases h; exact List.mem_cons_self ..
-    · exact List.mem_cons_of_mem _ (concatLookup_mem_h ax h)
 
 private theorem flatIndex_4d_eq (c a b ci ai bi : Nat) :
     flatIndex [1, c, a, b] [0, ci, ai, bi] = ci * (a * b) + ai * b + bi := by
@@ -253,49 +201,62 @@ private theorem unflatten_flatIndex_4d {c a b ci ai bi : Nat}
     rw [hMulB, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
   rw [hFl, hDiv1, hMod1, hDiv2, hMod2]
 
+theorem evalTranspose_flat_id_of_flatIndex {α : Type} {perm : Array Nat}
+    {inSh outSh : List Nat} (t : TensorVal α) (hSh : t.shape = inSh)
+    (hPerm : isValidPerm perm = true) (hSz : perm.size = inSh.length)
+    (hPos : inSh.all (· > 0) = true) (hProdPos : 0 < shapeProd inSh)
+    (hTrSh : transposeShape inSh perm = outSh)
+    (hFlat : ∀ i, i < shapeProd inSh →
+      flatIndex inSh ((List.range inSh.length).map fun a =>
+        (unflatten outSh i).getD ((invPerm perm).getD a 0) 0) = i) :
+    ∃ y : TensorVal α,
+      evalTranspose perm t = some y ∧
+      y.shape = outSh ∧
+      ∀ (i : Nat) (h1 : i < shapeProd t.shape) (h2 : i < shapeProd y.shape),
+        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ := by
+  have hCond : (isValidPerm perm && perm.size == t.shape.length && t.shape.all (· > 0)) = true := by
+    rw [hSh, hPerm, hSz, hPos]; simp
+  have hProdPosT : 0 < shapeProd t.shape := by rwa [hSh]
+  have hTrShT : transposeShape t.shape perm = outSh := by rwa [hSh]
+  refine ⟨{
+    shape := transposeShape t.shape perm
+    data := fun outIdx =>
+      let outCoords := unflatten (transposeShape t.shape perm) outIdx.val
+      let inCoords := (List.range t.shape.length).map fun a =>
+        outCoords.getD ((invPerm perm).getD a 0) 0
+      let fIdx := flatIndex t.shape inCoords
+      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hProdPosT⟩
+  }, ?_, hTrShT, ?_⟩
+  · unfold evalTranspose; simp only [hCond, ↓reduceIte, dite_eq_left hProdPosT]
+  · intro i h1 _
+    have hFi : flatIndex t.shape ((List.range t.shape.length).map fun a =>
+        (unflatten (transposeShape t.shape perm) i).getD ((invPerm perm).getD a 0) 0) = i := by
+      rw [hTrShT, hSh]; exact hFlat i (by rwa [← hSh])
+    dsimp only
+    simp only [hFi, h1, ↓reduceDIte]
+
 theorem evalTranspose_0321_111n {n : Nat} (hn : 0 < n)
     (t : TensorVal UInt16) (hSh : t.shape = [1, 1, 1, n]) :
     ∃ y : TensorVal UInt16,
       evalTranspose #[0, 3, 2, 1] t = some y ∧
       y.shape = [1, n, 1, 1] ∧
       ∀ (i : Nat) (h1 : i < shapeProd t.shape) (h2 : i < shapeProd y.shape),
-        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ := by
-  have hPerm : isValidPerm #[0, 3, 2, 1] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; rfl
-  have hInv : invPerm #[0, 3, 2, 1] = #[0, 3, 2, 1] := by decide
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hn]
-  have hProdPos : 0 < shapeProd t.shape := by rw [hSh]; simp [shapeProd, hn]
-  have hTrSh : transposeShape t.shape #[0, 3, 2, 1] = [1, n, 1, 1] := by
-    rw [hSh]; simp [transposeShape]
-  have hCond : (isValidPerm #[0, 3, 2, 1] && (#[0, 3, 2, 1] : Array Nat).size == t.shape.length &&
-      t.shape.all (· > 0)) = true := by
-    rw [hPerm, hPos, hSh]; rfl
-  refine ⟨{
-    shape := transposeShape t.shape #[0, 3, 2, 1]
-    data := fun outIdx =>
-      let outCoords := unflatten (transposeShape t.shape #[0, 3, 2, 1]) outIdx.val
-      let inCoords := (List.range t.shape.length).map fun a =>
-        outCoords.getD ((invPerm #[0, 3, 2, 1]).getD a 0) 0
-      let fIdx := flatIndex t.shape inCoords
-      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hProdPos⟩
-  }, ?_, hTrSh, ?_⟩
-  · unfold evalTranspose; simp only [hCond, ↓reduceIte, dite_eq_left hProdPos]
-  · intro i h1 h2
-    have hiLt : i < n := by rw [hSh] at h1; simpa [shapeProd] using h1
-    have hFlat : flatIndex t.shape ((List.range t.shape.length).map fun a =>
-        (unflatten (transposeShape t.shape #[0, 3, 2, 1]) i).getD ((invPerm #[0, 3, 2, 1]).getD a 0) 0) = i := by
-      have hRange4 : List.range ([1, 1, 1, n] : List Nat).length = [0, 1, 2, 3] := rfl
-      have hG0 : (#[0, 3, 2, 1] : Array Nat).getD 0 0 = 0 := rfl
-      have hG1 : (#[0, 3, 2, 1] : Array Nat).getD 1 0 = 3 := rfl
-      have hG2 : (#[0, 3, 2, 1] : Array Nat).getD 2 0 = 2 := rfl
-      have hG3 : (#[0, 3, 2, 1] : Array Nat).getD 3 0 = 1 := rfl
-      rw [hTrSh, hSh, hInv, hRange4]
-      simp only [List.map_cons, List.map_nil, hG0, hG1, hG2, hG3,
-        unflatten, shapeProd, Nat.one_mul, Nat.mul_one, List.getD_cons_zero, List.getD_cons_succ,
-        flatIndex, Nat.add_zero, Nat.div_one, Nat.mod_one,
-        Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt, Nat.zero_mul, Nat.zero_add]
-    dsimp only
-    simp only [hFlat, h1, ↓reduceDIte]
+        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ :=
+  evalTranspose_flat_id_of_flatIndex t hSh
+    (by unfold isValidPerm; rw [← Array.all_toList]; rfl) rfl
+    (by simp [hn]) (by simp [shapeProd, hn]) rfl fun i hi => by
+      have hiLt : i < n := by simpa [shapeProd] using hi
+      have hInv : invPerm #[0, 3, 2, 1] = #[0, 3, 2, 1] := by decide
+      rw [hInv, show List.range ([1, 1, 1, n] : List Nat).length = [0, 1, 2, 3] from rfl]
+      simp only [List.map_cons, List.map_nil,
+        show (#[0, 3, 2, 1] : Array Nat).getD 0 0 = 0 from rfl,
+        show (#[0, 3, 2, 1] : Array Nat).getD 1 0 = 3 from rfl,
+        show (#[0, 3, 2, 1] : Array Nat).getD 2 0 = 2 from rfl,
+        show (#[0, 3, 2, 1] : Array Nat).getD 3 0 = 1 from rfl,
+        unflatten, shapeProd, Nat.one_mul, Nat.mul_one,
+        List.getD_cons_zero, List.getD_cons_succ, flatIndex, Nat.add_zero,
+        Nat.div_one, Nat.mod_one, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt,
+        Nat.zero_mul, Nat.zero_add]
 
 theorem evalTranspose_0321_1n11 {n : Nat} (hn : 0 < n)
     (t : TensorVal UInt16) (hSh : t.shape = [1, n, 1, 1]) :
@@ -303,43 +264,22 @@ theorem evalTranspose_0321_1n11 {n : Nat} (hn : 0 < n)
       evalTranspose #[0, 3, 2, 1] t = some y ∧
       y.shape = [1, 1, 1, n] ∧
       ∀ (i : Nat) (h1 : i < shapeProd t.shape) (h2 : i < shapeProd y.shape),
-        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ := by
-  have hPerm : isValidPerm #[0, 3, 2, 1] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; rfl
-  have hInv : invPerm #[0, 3, 2, 1] = #[0, 3, 2, 1] := by decide
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hn]
-  have hProdPos : 0 < shapeProd t.shape := by rw [hSh]; simp [shapeProd, hn]
-  have hTrSh : transposeShape t.shape #[0, 3, 2, 1] = [1, 1, 1, n] := by
-    rw [hSh]; simp [transposeShape]
-  have hCond : (isValidPerm #[0, 3, 2, 1] && (#[0, 3, 2, 1] : Array Nat).size == t.shape.length &&
-      t.shape.all (· > 0)) = true := by
-    rw [hPerm, hPos, hSh]; rfl
-  refine ⟨{
-    shape := transposeShape t.shape #[0, 3, 2, 1]
-    data := fun outIdx =>
-      let outCoords := unflatten (transposeShape t.shape #[0, 3, 2, 1]) outIdx.val
-      let inCoords := (List.range t.shape.length).map fun a =>
-        outCoords.getD ((invPerm #[0, 3, 2, 1]).getD a 0) 0
-      let fIdx := flatIndex t.shape inCoords
-      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hProdPos⟩
-  }, ?_, hTrSh, ?_⟩
-  · unfold evalTranspose; simp only [hCond, ↓reduceIte, dite_eq_left hProdPos]
-  · intro i h1 h2
-    have hiLt : i < n := by rw [hSh] at h1; simpa [shapeProd] using h1
-    have hFlat : flatIndex t.shape ((List.range t.shape.length).map fun a =>
-        (unflatten (transposeShape t.shape #[0, 3, 2, 1]) i).getD ((invPerm #[0, 3, 2, 1]).getD a 0) 0) = i := by
-      have hRange4 : List.range ([1, n, 1, 1] : List Nat).length = [0, 1, 2, 3] := rfl
-      have hG0 : (#[0, 3, 2, 1] : Array Nat).getD 0 0 = 0 := rfl
-      have hG1 : (#[0, 3, 2, 1] : Array Nat).getD 1 0 = 3 := rfl
-      have hG2 : (#[0, 3, 2, 1] : Array Nat).getD 2 0 = 2 := rfl
-      have hG3 : (#[0, 3, 2, 1] : Array Nat).getD 3 0 = 1 := rfl
-      rw [hTrSh, hSh, hInv, hRange4]
-      simp only [List.map_cons, List.map_nil, hG0, hG1, hG2, hG3,
-        unflatten, shapeProd, Nat.one_mul, Nat.mul_one, List.getD_cons_zero, List.getD_cons_succ,
-        flatIndex, Nat.add_zero, Nat.div_one,
-        Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt, Nat.zero_mul, Nat.zero_add]
-    dsimp only
-    simp only [hFlat, h1, ↓reduceDIte]
+        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ :=
+  evalTranspose_flat_id_of_flatIndex t hSh
+    (by unfold isValidPerm; rw [← Array.all_toList]; rfl) rfl
+    (by simp [hn]) (by simp [shapeProd, hn]) rfl fun i hi => by
+      have hiLt : i < n := by simpa [shapeProd] using hi
+      have hInv : invPerm #[0, 3, 2, 1] = #[0, 3, 2, 1] := by decide
+      rw [hInv, show List.range ([1, n, 1, 1] : List Nat).length = [0, 1, 2, 3] from rfl]
+      simp only [List.map_cons, List.map_nil,
+        show (#[0, 3, 2, 1] : Array Nat).getD 0 0 = 0 from rfl,
+        show (#[0, 3, 2, 1] : Array Nat).getD 1 0 = 3 from rfl,
+        show (#[0, 3, 2, 1] : Array Nat).getD 2 0 = 2 from rfl,
+        show (#[0, 3, 2, 1] : Array Nat).getD 3 0 = 1 from rfl,
+        unflatten, shapeProd, Nat.one_mul, Nat.mul_one,
+        List.getD_cons_zero, List.getD_cons_succ, flatIndex, Nat.add_zero,
+        Nat.div_one, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt,
+        Nat.zero_mul, Nat.zero_add]
 
 private theorem evalSlice_axis1_1n11 {n off chunk : Nat}
     (hn : 0 < n) (hChunk : 0 < chunk) (hLe : off + chunk ≤ n)
@@ -698,7 +638,7 @@ theorem emitRowToChannel_sim
     } = some env2 :=
     evalSingleOutputNode_sem onnxCoreQuantSem env1 _ [liftFp16Tensor t1] (nextVid + 1) _ t2 rfl
       (by simp [lookupAll, env1, Env.set])
-      (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16_h _ _ _ hTr])
+      (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16Tensor _ _ _ hTr])
       (by simpa using hT2Sh)
   have hNd3 : evalNode onnxCoreQuantSem env2 {
       name := baseName, op := .reshape outSh.toArray,
@@ -719,6 +659,127 @@ theorem emitRowToChannel_sim
   · intro v hv
     simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
       beq_false_of_ne (by omega : v ≠ nextVid)]
+
+/-- Generic chunk-induction lemma for 128-element slice+transpose emitters
+    (`emitChannelToRowChunks` and `emitChunkedTransposeHWChunks`). -/
+private theorem emitSliceTransposeChunks_sim
+    {inVid total outC outH : Nat}
+    {emitFn : Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)}
+    {tv : TensorVal UInt16}
+    {P : Nat → TensorVal UInt16 → Nat → Prop}
+    (hZero : ∀ off nv, emitFn 0 off nv = (nv, [], []))
+    (hSuccGe : ∀ f off nv, off ≥ total → emitFn (f + 1) off nv = (nv, [], []))
+    (hSuccStep : ∀ f off nv, off < total →
+      let chunk := min 128 (total - off)
+      ∃ (slNd trNd : IRNode CoreOp),
+        (∀ a, slNd.op ≠ .lut a) ∧
+        (∀ a, trNd.op ≠ .lut a) ∧
+        (∀ nvR vidsR ndsR,
+          emitFn f (off + chunk) (nv + 2) = (nvR, vidsR, ndsR) →
+          emitFn (f + 1) off nv = (nvR, (nv + 1) :: vidsR, slNd :: trNd :: ndsR)) ∧
+        (∀ env : Env CoreQuantScalar,
+          env inVid = some (liftFp16Tensor tv) →
+          ∃ tSl tTr : TensorVal UInt16,
+            evalNode onnxCoreQuantSem env slNd = some (Env.set env nv (liftFp16Tensor tSl)) ∧
+            evalNode onnxCoreQuantSem (Env.set env nv (liftFp16Tensor tSl)) trNd =
+              some (Env.set (Env.set env nv (liftFp16Tensor tSl)) (nv + 1) (liftFp16Tensor tTr)) ∧
+            tTr.shape = [1, outC, outH, chunk] ∧
+            ∀ coord, coord < chunk → P (off + coord) tTr coord))
+    (fuel off nextVid nv1 : Nat) (chunkVids : List ValueId) (chunkNds : List (IRNode CoreOp))
+    (envCore : Env CoreQuantScalar)
+    (hEmit : emitFn fuel off nextVid = (nv1, chunkVids, chunkNds))
+    (hOffLe : off ≤ total) (hFuel : total - off ≤ fuel)
+    (hVidLt : inVid < nextVid)
+    (hCore : envCore inVid = some (liftFp16Tensor tv)) :
+    ∃ (envMid : Env CoreQuantScalar) (ts : List (TensorVal UInt16)),
+      nextVid ≤ nv1 ∧
+      (∀ nd ∈ chunkNds, ∀ a, nd.op ≠ .lut a) ∧
+      evalNodes onnxCoreQuantSem envCore chunkNds = some envMid ∧
+      lookupAll envMid chunkVids = some (ts.map liftFp16Tensor) ∧
+      (∀ v, v < nextVid → envMid v = envCore v) ∧
+      (∀ v, nv1 ≤ v → envMid v = envCore v) ∧
+      (off < total → ts ≠ []) ∧
+      ts.foldl (fun acc t => acc + t.shape.getD 3 0) 0 = total - off ∧
+      (∀ t ∈ ts, ∃ d, 0 < d ∧ t.shape = [1, outC, outH, d]) ∧
+      (∀ coord, coord < total - off →
+        ∃ (t : TensorVal UInt16) (loc : Nat),
+          loc < t.shape.getD 3 0 ∧
+          concatLookup 3 ts coord = some (t, loc) ∧
+          P (off + coord) t loc) := by
+  induction fuel generalizing off nextVid nv1 chunkVids chunkNds envCore with
+  | zero =>
+    rw [hZero] at hEmit
+    rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
+    have hOffEq : off = total := by omega
+    refine ⟨envCore, [], Nat.le_refl _, (fun _ h => by cases h), rfl, rfl,
+      (fun _ _ => rfl), (fun _ _ => rfl), (fun h => by omega), by simp [hOffEq],
+      (fun _ h => by cases h), (fun _ h => by omega)⟩
+  | succ f ih =>
+    by_cases hGe : off ≥ total
+    · rw [hSuccGe f off nextVid hGe] at hEmit
+      rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
+      have hOffEq : off = total := by omega
+      refine ⟨envCore, [], Nat.le_refl _, (fun _ h => by cases h), rfl, rfl,
+        (fun _ _ => rfl), (fun _ _ => rfl), (fun h => by omega), by simp [hOffEq],
+        (fun _ h => by cases h), (fun _ h => by omega)⟩
+    · have hLt : off < total := by omega
+      let chunk := min 128 (total - off)
+      have hChunkPos : 0 < chunk := by omega
+      have hOffChunkLe : off + chunk ≤ total := by omega
+      obtain ⟨slNd, trNd, hSlNoLut, hTrNoLut, hUnf, hStepEval⟩ := hSuccStep f off nextVid hLt
+      cases hRec : emitFn f (off + chunk) (nextVid + 2) with
+      | mk nvR pairR =>
+        rcases pairR with ⟨vidsR, ndsR⟩
+        rw [hUnf nvR vidsR ndsR hRec] at hEmit
+        rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
+        obtain ⟨tSl, tTr, hNdSl, hNdTr, hTTrSh, hStepP⟩ := hStepEval envCore hCore
+        let env1 := Env.set envCore nextVid (liftFp16Tensor tSl)
+        let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor tTr)
+        have hCore2 : env2 inVid = some (liftFp16Tensor tv) := by
+          simp [env2, env1, Env.set, beq_false_of_ne (by omega : inVid ≠ nextVid + 1),
+            beq_false_of_ne (by omega : inVid ≠ nextVid), hCore]
+        obtain ⟨envMid, tsR, hLeR, hNoLutR, hEvalR, hLuR, hFrLoR, hFrHiR, _, hSumR, hShsR, hCL_R⟩ :=
+          ih (off + chunk) (nextVid + 2) nvR vidsR ndsR env2 hRec hOffChunkLe (by omega) (by omega) hCore2
+        have hEnvMidTr : envMid (nextVid + 1) = some (liftFp16Tensor tTr) := by
+          rw [hFrLoR (nextVid + 1) (by omega)]; simp [env2, Env.set]
+        refine ⟨envMid, tTr :: tsR, by omega, ?_, ?_, ?_, ?_, ?_,
+          (fun _ => List.cons_ne_nil tTr tsR), ?_, ?_, ?_⟩
+        · intro nd hnd a
+          rcases List.mem_cons.mp hnd with rfl | hnd1
+          · exact hSlNoLut a
+          · rcases List.mem_cons.mp hnd1 with rfl | hnd2
+            · exact hTrNoLut a
+            · exact hNoLutR nd hnd2 a
+        · simp only [evalNodes]; rw [hNdSl]; dsimp only; rw [hNdTr]; exact hEvalR
+        · simp [lookupAll, hEnvMidTr, hLuR]
+        · intro v hv
+          rw [hFrLoR v (by omega)]
+          simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
+            beq_false_of_ne (by omega : v ≠ nextVid)]
+        · intro v hv
+          rw [hFrHiR v hv]
+          simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
+            beq_false_of_ne (by omega : v ≠ nextVid)]
+        · simp only [List.foldl_cons, Nat.zero_add]
+          rw [foldl_add_shift_h (fun t : TensorVal UInt16 => t.shape.getD 3 0) tsR, hSumR, hTTrSh]
+          simp only [List.getD_cons_zero, List.getD_cons_succ]; omega
+        · intro t ht
+          rcases List.mem_cons.mp ht with rfl | htR
+          · exact ⟨chunk, hChunkPos, hTTrSh⟩
+          · exact hShsR t htR
+        · intro coord hCoord
+          by_cases hLtC : coord < chunk
+          · refine ⟨tTr, coord, by rw [hTTrSh]; exact hLtC, ?_, hStepP coord hLtC⟩
+            unfold concatLookup
+            simp only [hTTrSh, List.getD_cons_zero, List.getD_cons_succ]
+            exact ite_eq_left hLtC
+          · obtain ⟨t, loc, hLoc, hCL, hDat⟩ := hCL_R (coord - chunk) (by omega)
+            have hIdx : off + chunk + (coord - chunk) = off + coord := by omega
+            rw [hIdx] at hDat
+            refine ⟨t, loc, hLoc, ?_, hDat⟩
+            unfold concatLookup
+            simp only [hTTrSh, List.getD_cons_zero, List.getD_cons_succ]
+            rw [ite_eq_right hLtC]; exact hCL
 
 private theorem emitChannelToRowChunks_sim
     {baseName : String} {v4d n : Nat}
@@ -744,105 +805,46 @@ private theorem emitChannelToRowChunks_sim
           loc < t.shape.getD 3 0 ∧
           concatLookup 3 ts coord = some (t, loc) ∧
           ∀ (h1 : loc < shapeProd t.shape) (h2 : off + coord < shapeProd t1.shape),
-            t.data ⟨loc, h1⟩ = t1.data ⟨off + coord, h2⟩) := by
-  induction fuel generalizing off nextVid nv1 chunkVids chunkNds envCore with
-  | zero =>
-    unfold emitChannelToRowChunks at hEmit
-    rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
-    have hOffEq : off = n := by omega
-    refine ⟨envCore, [], Nat.le_refl _, (fun _ h => by cases h), rfl, rfl,
-      (fun _ _ => rfl), (fun _ _ => rfl), (fun h => by omega), by simp [hOffEq],
-      (fun _ h => by cases h), (fun _ h => by omega)⟩
-  | succ f ih =>
-    unfold emitChannelToRowChunks at hEmit
-    by_cases hGe : off ≥ n
-    · simp only [hGe, ↓reduceIte] at hEmit
-      rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
-      have hOffEq : off = n := by omega
-      refine ⟨envCore, [], Nat.le_refl _, (fun _ h => by cases h), rfl, rfl,
-        (fun _ _ => rfl), (fun _ _ => rfl), (fun h => by omega), by simp [hOffEq],
-        (fun _ h => by cases h), (fun _ h => by omega)⟩
-    · simp only [hGe, ↓reduceIte] at hEmit
-      let chunk := min 128 (n - off)
-      have hChunkPos : 0 < chunk := by omega
-      have hOffChunkLe : off + chunk ≤ n := by omega
-      cases hRec : emitChannelToRowChunks baseName v4d n f (off + chunk) (nextVid + 2) with
-      | mk nvR pairR =>
-        cases pairR with
-        | mk vidsR ndsR =>
-          rw [show min 128 (n - off) = chunk from rfl, hRec] at hEmit
-          dsimp only at hEmit
-          rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
-          obtain ⟨tSl, hSl, hTSlSh, hTSlData⟩ := evalSlice_axis1_1n11 hn hChunkPos hOffChunkLe t1 hT1Sh
+            t.data ⟨loc, h1⟩ = t1.data ⟨off + coord, h2⟩) :=
+  emitSliceTransposeChunks_sim (inVid := v4d) (total := n) (outC := 1) (outH := 1)
+    (emitFn := emitChannelToRowChunks baseName v4d n) (tv := t1)
+    (P := fun absIdx t loc =>
+      ∀ (h1 : loc < shapeProd t.shape) (h2 : absIdx < shapeProd t1.shape),
+        t.data ⟨loc, h1⟩ = t1.data ⟨absIdx, h2⟩)
+    (fun _ _ => rfl)
+    (fun _ _ _ hGe => by unfold emitChannelToRowChunks; simp [hGe])
+    (fun f off' nv hLt => by
+      refine ⟨
+        { name := s!"{baseName}_sl_{off'}",
+          op := .slice #[0, off', 0, 0] #[1, off' + min 128 (n - off'), 1, 1] #[1, 1, 1, 1],
+          inputs := #[v4d], outputs := #[(nv, { shape := #[1, min 128 (n - off'), 1, 1], dtype := .fp16 })] },
+        { name := s!"{baseName}_tr_{off'}",
+          op := .transpose #[0, 3, 2, 1],
+          inputs := #[nv], outputs := #[(nv + 1, { shape := #[1, 1, 1, min 128 (n - off')], dtype := .fp16 })] },
+        (fun _ h => by cases h), (fun _ h => by cases h),
+        (fun nvR vidsR ndsR hRec => by
+          unfold emitChannelToRowChunks
+          simp only [show ¬(off' ≥ n) by omega, ↓reduceIte, hRec]),
+        fun env hEnv => by
+          have hChunkPos : 0 < min 128 (n - off') := by omega
+          have hOffChunk : off' + min 128 (n - off') ≤ n := by omega
+          obtain ⟨tSl, hSl, hTSlSh, hTSlData⟩ := evalSlice_axis1_1n11 hn hChunkPos hOffChunk t1 hT1Sh
           obtain ⟨tTr, hTr, hTTrSh, hTTrData⟩ := evalTranspose_0321_1n11 hChunkPos tSl hTSlSh
-          let env1 := Env.set envCore nextVid (liftFp16Tensor tSl)
-          let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor tTr)
-          have hNdSl : evalNode onnxCoreQuantSem envCore {
-              name := s!"{baseName}_sl_{off}",
-              op := .slice #[0, off, 0, 0] #[1, off + chunk, 1, 1] #[1, 1, 1, 1],
-              inputs := #[v4d], outputs := #[(nextVid, { shape := #[1, chunk, 1, 1], dtype := .fp16 })]
-            } = some env1 :=
-            evalSingleOutputNode_sem onnxCoreQuantSem envCore _ [liftFp16Tensor t1] nextVid _ tSl rfl
-              (by simp [lookupAll, hCore])
+          refine ⟨tSl, tTr,
+            evalSingleOutputNode_sem onnxCoreQuantSem env _ [liftFp16Tensor t1] nv _ tSl rfl
+              (by simp [lookupAll, hEnv])
               (by simp only [onnxCoreQuantSem, mkCoreSemantics]
-                  exact congrArg (Option.map fun r => [r]) (evalSlice_liftFp16_h _ _ _ _ _ hSl))
-              (by simpa using hTSlSh)
-          have hNdTr : evalNode onnxCoreQuantSem env1 {
-              name := s!"{baseName}_tr_{off}",
-              op := .transpose #[0, 3, 2, 1],
-              inputs := #[nextVid], outputs := #[(nextVid + 1, { shape := #[1, 1, 1, chunk], dtype := .fp16 })]
-            } = some env2 :=
-            evalSingleOutputNode_sem onnxCoreQuantSem env1 _ [liftFp16Tensor tSl] (nextVid + 1) _ tTr rfl
-              (by simp [lookupAll, env1, Env.set])
-              (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16_h _ _ _ hTr])
-              (by simpa using hTTrSh)
-          have hCore2 : env2 v4d = some (liftFp16Tensor t1) := by
-            simp [env2, env1, Env.set, beq_false_of_ne (by omega : v4d ≠ nextVid + 1),
-              beq_false_of_ne (by omega : v4d ≠ nextVid), hCore]
-          obtain ⟨envMid, tsR, hLeR, hNoLutR, hEvalR, hLuR, hFrLoR, hFrHiR, _, hSumR, hShsR, hCL_R⟩ :=
-            ih (off + chunk) (nextVid + 2) nvR vidsR ndsR env2 hRec hOffChunkLe (by omega) (by omega) hCore2
-          have hEnvMidTr : envMid (nextVid + 1) = some (liftFp16Tensor tTr) := by
-            rw [hFrLoR (nextVid + 1) (by omega)]; simp [env2, Env.set]
-          refine ⟨envMid, tTr :: tsR, by omega, ?_, ?_, ?_, ?_, ?_, (fun _ => List.cons_ne_nil tTr tsR), ?_, ?_, ?_⟩
-          · intro nd hnd a hOp
-            rcases List.mem_cons.mp hnd with rfl | hnd1
-            · cases hOp
-            · rcases List.mem_cons.mp hnd1 with rfl | hnd2
-              · cases hOp
-              · exact hNoLutR nd hnd2 a hOp
-          · simp only [evalNodes]; rw [hNdSl]; dsimp only; rw [hNdTr]; exact hEvalR
-          · simp [lookupAll, hEnvMidTr, hLuR]
-          · intro v hv
-            rw [hFrLoR v (by omega)]
-            simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
-              beq_false_of_ne (by omega : v ≠ nextVid)]
-          · intro v hv
-            rw [hFrHiR v hv]
-            simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
-              beq_false_of_ne (by omega : v ≠ nextVid)]
-          · simp only [List.foldl_cons, Nat.zero_add]
-            rw [foldl_add_shift_h (fun t : TensorVal UInt16 => t.shape.getD 3 0) tsR, hSumR, hTTrSh]
-            simp only [List.getD_cons_zero, List.getD_cons_succ]; omega
-          · intro t ht
-            rcases List.mem_cons.mp ht with rfl | htR
-            · exact ⟨chunk, hChunkPos, hTTrSh⟩
-            · exact hShsR t htR
-          · intro coord hCoord
-            simp only [concatLookup, hTTrSh, List.getD_cons_zero, List.getD_cons_succ]
-            by_cases hLtC : coord < chunk
-            · simp only [hLtC, ↓reduceIte]
-              refine ⟨tTr, coord, by rw [hTTrSh]; exact hLtC, rfl, ?_⟩
-              intro h1 h2
+                  exact congrArg (Option.map fun r => [r]) (evalSlice_liftFp16Tensor _ _ _ _ _ hSl))
+              (by simpa using hTSlSh),
+            evalSingleOutputNode_sem onnxCoreQuantSem (Env.set env nv (liftFp16Tensor tSl)) _
+              [liftFp16Tensor tSl] (nv + 1) _ tTr rfl
+              (by simp [lookupAll, Env.set])
+              (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16Tensor _ _ _ hTr])
+              (by simpa using hTTrSh),
+            hTTrSh, fun coord hLtC h1 h2 => by
               have h1' : coord < shapeProd tSl.shape := by rw [hTSlSh]; simpa [shapeProd] using hLtC
-              rw [← hTTrData coord h1' h1, hTSlData coord h1' h2]
-            · simp only [hLtC, ↓reduceIte]
-              obtain ⟨t, loc, hLoc, hCL, hDat⟩ := hCL_R (coord - chunk) (by omega)
-              refine ⟨t, loc, hLoc, hCL, ?_⟩
-              intro h1 h2
-              have hIdx : off + chunk + (coord - chunk) = off + coord := by omega
-              have h2' : off + chunk + (coord - chunk) < shapeProd t1.shape := hIdx.symm ▸ h2
-              rw [hDat h1 h2']
-              congr 1; exact Fin.ext hIdx
+              rw [← hTTrData coord h1' h1, hTSlData coord h1' h2]⟩⟩)
+    fuel off nextVid nv1 chunkVids chunkNds envCore hEmit hOffLe hFuel hVidLt hCore
 
 theorem emitChannelToRow_sim
     {baseName : String} {inVid outVid nextVid nv1 n : Nat}
@@ -918,7 +920,7 @@ theorem emitChannelToRow_sim
       } = some env2 :=
       evalSingleOutputNode_sem onnxCoreQuantSem env1 _ [liftFp16Tensor t1] (nextVid + 1) _ t2 rfl
         (by simp [lookupAll, env1, Env.set])
-        (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16_h _ _ _ hTr])
+        (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16Tensor _ _ _ hTr])
         (by simpa using hT2Sh)
     have hNd3 : evalNode onnxCoreQuantSem env2 {
         name := baseName, op := .reshape outSh.toArray,
@@ -957,7 +959,7 @@ theorem emitChannelToRow_sim
           intro i h1 h2
           have hiLt : i < n := by rw [hTCatSh] at h2; simpa [shapeProd] using h2
           obtain ⟨tSrc, loc, hLoc, hCL, hDat⟩ := hCL_C i (by omega)
-          obtain ⟨dSrc, _, hTSrcSh⟩ := hShsC tSrc (concatLookup_mem_h 3 hCL)
+          obtain ⟨dSrc, _, hTSrcSh⟩ := hShsC tSrc (concatLookup_mem hCL)
           have hCi : i / (1 * n) = 0 := by rw [Nat.one_mul]; exact Nat.div_eq_of_lt hiLt
           have hWi : (i % (1 * n)) / n = 0 := by
             rw [Nat.one_mul, Nat.mod_eq_of_lt hiLt]; exact Nat.div_eq_of_lt hiLt
@@ -1131,118 +1133,63 @@ private theorem emitChunkedTransposeHWChunks_sim
             ∀ (h1 : flatIndex t.shape [0, ci, wi, loc] < shapeProd t.shape)
               (h2 : flatIndex tv.shape [0, ci, off + coord, wi] < shapeProd tv.shape),
               t.data ⟨flatIndex t.shape [0, ci, wi, loc], h1⟩ =
-                tv.data ⟨flatIndex tv.shape [0, ci, off + coord, wi], h2⟩) := by
-  induction fuel generalizing off nextVid nv1 chunkVids chunkNds envCore with
-  | zero =>
-    unfold emitChunkedTransposeHWChunks at hEmit
-    rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
-    have hOffEq : off = h := by omega
-    refine ⟨envCore, [], Nat.le_refl _, (fun _ h => by cases h), rfl, rfl,
-      (fun _ _ => rfl), (fun _ _ => rfl), (fun h => by omega), by simp [hOffEq],
-      (fun _ h => by cases h), (fun _ h => by omega)⟩
-  | succ f ih =>
-    unfold emitChunkedTransposeHWChunks at hEmit
-    by_cases hGe : off ≥ h
-    · simp only [hGe, ↓reduceIte] at hEmit
-      rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
-      have hOffEq : off = h := by omega
-      refine ⟨envCore, [], Nat.le_refl _, (fun _ h => by cases h), rfl, rfl,
-        (fun _ _ => rfl), (fun _ _ => rfl), (fun h => by omega), by simp [hOffEq],
-        (fun _ h => by cases h), (fun _ h => by omega)⟩
-    · simp only [hGe, ↓reduceIte] at hEmit
-      let chunk := min 128 (h - off)
-      have hChunkPos : 0 < chunk := by omega
-      have hOffChunkLe : off + chunk ≤ h := by omega
-      cases hRec : emitChunkedTransposeHWChunks baseName inVid c h w f (off + chunk) (nextVid + 2) with
-      | mk nvR pairR =>
-        cases pairR with
-        | mk vidsR ndsR =>
-          rw [show min 128 (h - off) = chunk from rfl, hRec] at hEmit
-          dsimp only at hEmit
-          rcases Prod.mk.inj hEmit with ⟨rfl, hE'⟩; rcases Prod.mk.inj hE' with ⟨rfl, rfl⟩
-          obtain ⟨tSl, hSl, hTSlSh, hTSlData⟩ := evalSlice_axis2_4d hc hh hw hChunkPos hOffChunkLe tv hTvSh
-          obtain ⟨tTr, hTr, hTTrSh, hTTrData⟩ := evalTranspose_0132_4d hc hChunkPos hw tSl hTSlSh
-          let env1 := Env.set envCore nextVid (liftFp16Tensor tSl)
-          let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor tTr)
-          have hNdSl : evalNode onnxCoreQuantSem envCore {
-              name := s!"{baseName}_sl_{off}",
-              op := .slice #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1],
-              inputs := #[inVid], outputs := #[(nextVid, { shape := #[1, c, chunk, w], dtype := .fp16 })]
-            } = some env1 :=
-            evalSingleOutputNode_sem onnxCoreQuantSem envCore _ [liftFp16Tensor tv] nextVid _ tSl rfl
-              (by simp [lookupAll, hCore])
+                tv.data ⟨flatIndex tv.shape [0, ci, off + coord, wi], h2⟩) :=
+  emitSliceTransposeChunks_sim (inVid := inVid) (total := h) (outC := c) (outH := w)
+    (emitFn := emitChunkedTransposeHWChunks baseName inVid c h w) (tv := tv)
+    (P := fun absIdx t loc =>
+      ∀ ci wi, ci < c → wi < w →
+        ∀ (h1 : flatIndex t.shape [0, ci, wi, loc] < shapeProd t.shape)
+          (h2 : flatIndex tv.shape [0, ci, absIdx, wi] < shapeProd tv.shape),
+          t.data ⟨flatIndex t.shape [0, ci, wi, loc], h1⟩ =
+            tv.data ⟨flatIndex tv.shape [0, ci, absIdx, wi], h2⟩)
+    (fun _ _ => rfl)
+    (fun _ _ _ hGe => by unfold emitChunkedTransposeHWChunks; simp [hGe])
+    (fun f off' nv hLt => by
+      refine ⟨
+        { name := s!"{baseName}_sl_{off'}",
+          op := .slice #[0, 0, off', 0] #[1, c, off' + min 128 (h - off'), w] #[1, 1, 1, 1],
+          inputs := #[inVid], outputs := #[(nv, { shape := #[1, c, min 128 (h - off'), w], dtype := .fp16 })] },
+        { name := s!"{baseName}_tr_{off'}",
+          op := .transpose #[0, 1, 3, 2],
+          inputs := #[nv], outputs := #[(nv + 1, { shape := #[1, c, w, min 128 (h - off')], dtype := .fp16 })] },
+        (fun _ h => by cases h), (fun _ h => by cases h),
+        (fun nvR vidsR ndsR hRec => by
+          unfold emitChunkedTransposeHWChunks
+          simp only [show ¬(off' ≥ h) by omega, ↓reduceIte, hRec]),
+        fun env hEnv => by
+          have hChunkPos : 0 < min 128 (h - off') := by omega
+          have hOffChunk : off' + min 128 (h - off') ≤ h := by omega
+          obtain ⟨tSl, hSl, hTSlSh, hTSlData⟩ :=
+            evalSlice_axis2_4d hc hh hw hChunkPos hOffChunk tv hTvSh
+          obtain ⟨tTr, hTr, hTTrSh, hTTrData⟩ :=
+            evalTranspose_0132_4d hc hChunkPos hw tSl hTSlSh
+          refine ⟨tSl, tTr,
+            evalSingleOutputNode_sem onnxCoreQuantSem env _ [liftFp16Tensor tv] nv _ tSl rfl
+              (by simp [lookupAll, hEnv])
               (by simp only [onnxCoreQuantSem, mkCoreSemantics]
-                  exact congrArg (Option.map fun r => [r]) (evalSlice_liftFp16_h _ _ _ _ _ hSl))
-              (by simpa using hTSlSh)
-          have hNdTr : evalNode onnxCoreQuantSem env1 {
-              name := s!"{baseName}_tr_{off}",
-              op := .transpose #[0, 1, 3, 2],
-              inputs := #[nextVid], outputs := #[(nextVid + 1, { shape := #[1, c, w, chunk], dtype := .fp16 })]
-            } = some env2 :=
-            evalSingleOutputNode_sem onnxCoreQuantSem env1 _ [liftFp16Tensor tSl] (nextVid + 1) _ tTr rfl
-              (by simp [lookupAll, env1, Env.set])
-              (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16_h _ _ _ hTr])
-              (by simpa using hTTrSh)
-          have hCore2 : env2 inVid = some (liftFp16Tensor tv) := by
-            simp [env2, env1, Env.set, beq_false_of_ne (by omega : inVid ≠ nextVid + 1),
-              beq_false_of_ne (by omega : inVid ≠ nextVid), hCore]
-          obtain ⟨envMid, tsR, hLeR, hNoLutR, hEvalR, hLuR, hFrLoR, hFrHiR, _, hSumR, hShsR, hCL_R⟩ :=
-            ih (off + chunk) (nextVid + 2) nvR vidsR ndsR env2 hRec hOffChunkLe (by omega) (by omega) hCore2
-          have hEnvMidTr : envMid (nextVid + 1) = some (liftFp16Tensor tTr) := by
-            rw [hFrLoR (nextVid + 1) (by omega)]; simp [env2, Env.set]
-          refine ⟨envMid, tTr :: tsR, by omega, ?_, ?_, ?_, ?_, ?_, (fun _ => List.cons_ne_nil tTr tsR), ?_, ?_, ?_⟩
-          · intro nd hnd a hOp
-            rcases List.mem_cons.mp hnd with rfl | hnd1
-            · cases hOp
-            · rcases List.mem_cons.mp hnd1 with rfl | hnd2
-              · cases hOp
-              · exact hNoLutR nd hnd2 a hOp
-          · simp only [evalNodes]; rw [hNdSl]; dsimp only; rw [hNdTr]; exact hEvalR
-          · simp [lookupAll, hEnvMidTr, hLuR]
-          · intro v hv
-            rw [hFrLoR v (by omega)]
-            simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
-              beq_false_of_ne (by omega : v ≠ nextVid)]
-          · intro v hv
-            rw [hFrHiR v hv]
-            simp [env2, env1, Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 1),
-              beq_false_of_ne (by omega : v ≠ nextVid)]
-          · simp only [List.foldl_cons, Nat.zero_add]
-            rw [foldl_add_shift_h (fun t : TensorVal UInt16 => t.shape.getD 3 0) tsR, hSumR, hTTrSh]
-            simp only [List.getD_cons_zero, List.getD_cons_succ]; omega
-          · intro t ht
-            rcases List.mem_cons.mp ht with rfl | htR
-            · exact ⟨chunk, hChunkPos, hTTrSh⟩
-            · exact hShsR t htR
-          · intro coord hCoord
-            simp only [concatLookup, hTTrSh, List.getD_cons_zero, List.getD_cons_succ]
-            by_cases hLtC : coord < chunk
-            · simp only [hLtC, ↓reduceIte]
-              refine ⟨tTr, coord, by rw [hTTrSh]; exact hLtC, rfl, ?_⟩
-              intro ci wi hCi hWi h1 h2
-              have h1' : flatIndex [1, c, w, chunk] [0, ci, wi, coord] < shapeProd tTr.shape := by
+                  exact congrArg (Option.map fun r => [r]) (evalSlice_liftFp16Tensor _ _ _ _ _ hSl))
+              (by simpa using hTSlSh),
+            evalSingleOutputNode_sem onnxCoreQuantSem (Env.set env nv (liftFp16Tensor tSl)) _
+              [liftFp16Tensor tSl] (nv + 1) _ tTr rfl
+              (by simp [lookupAll, Env.set])
+              (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16Tensor _ _ _ hTr])
+              (by simpa using hTTrSh),
+            hTTrSh, fun coord hLtC ci wi hCi hWi h1 h2 => by
+              have h1' : flatIndex [1, c, w, min 128 (h - off')] [0, ci, wi, coord] < shapeProd tTr.shape := by
                 rw [hTTrSh]; exact flatIndex_4d_lt hCi hWi hLtC
-              have hSlLt : flatIndex [1, c, chunk, w] [0, ci, coord, wi] < shapeProd tSl.shape := by
+              have hSlLt : flatIndex [1, c, min 128 (h - off'), w] [0, ci, coord, wi] < shapeProd tSl.shape := by
                 rw [hTSlSh]; exact flatIndex_4d_lt hCi hLtC hWi
-              have h2' : flatIndex [1, c, h, w] [0, ci, off + coord, wi] < shapeProd tv.shape := by
+              have h2' : flatIndex [1, c, h, w] [0, ci, off' + coord, wi] < shapeProd tv.shape := by
                 rw [hTvSh]; exact flatIndex_4d_lt hCi (by omega) hWi
               have hArg1 : (⟨flatIndex tTr.shape [0, ci, wi, coord], h1⟩ : Fin (shapeProd tTr.shape)) =
-                  ⟨flatIndex [1, c, w, chunk] [0, ci, wi, coord], h1'⟩ := by
+                  ⟨flatIndex [1, c, w, min 128 (h - off')] [0, ci, wi, coord], h1'⟩ := by
                 apply Fin.ext; dsimp only; rw [hTTrSh]
-              have hArg2 : (⟨flatIndex tv.shape [0, ci, off + coord, wi], h2⟩ : Fin (shapeProd tv.shape)) =
-                  ⟨flatIndex [1, c, h, w] [0, ci, off + coord, wi], h2'⟩ := by
+              have hArg2 : (⟨flatIndex tv.shape [0, ci, off' + coord, wi], h2⟩ : Fin (shapeProd tv.shape)) =
+                  ⟨flatIndex [1, c, h, w] [0, ci, off' + coord, wi], h2'⟩ := by
                 apply Fin.ext; dsimp only; rw [hTvSh]
               rw [hArg1, hArg2, hTTrData ci wi coord hCi hWi hLtC h1' hSlLt,
-                hTSlData ci coord wi hCi hLtC hWi hSlLt h2']
-            · simp only [hLtC, ↓reduceIte]
-              obtain ⟨t, loc, hLoc, hCL, hDat⟩ := hCL_R (coord - chunk) (by omega)
-              refine ⟨t, loc, hLoc, hCL, ?_⟩
-              intro ci wi hCi hWi h1 h2
-              have hIdx : off + chunk + (coord - chunk) = off + coord := by omega
-              have h2' : flatIndex tv.shape [0, ci, off + chunk + (coord - chunk), wi] < shapeProd tv.shape :=
-                hIdx.symm ▸ h2
-              rw [hDat ci wi hCi hWi h1 h2']
-              congr 1; apply Fin.ext; dsimp only; rw [hIdx]
+                hTSlData ci coord wi hCi hLtC hWi hSlLt h2']⟩⟩)
+    fuel off nextVid nv1 chunkVids chunkNds envCore hEmit hOffLe hFuel hVidLt hCore
 
 theorem emitChunkedTransposeHW_sim
     {baseName : String} {inVid outVid nextVid nv1 c h w : Nat}
@@ -1274,7 +1221,7 @@ theorem emitChunkedTransposeHW_sim
       } = some (Env.set envCore nextVid (liftFp16Tensor y)) :=
       evalSingleOutputNode_sem onnxCoreQuantSem envCore _ [liftFp16Tensor tv] nextVid _ y rfl
         (by simp [lookupAll, hCore])
-        (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16_h _ _ _ hTrRef])
+        (by simp [onnxCoreQuantSem, mkCoreSemantics, evalTranspose_liftFp16Tensor _ _ _ hTrRef])
         (by simpa using hYRefSh)
     exact ⟨envCore, rfl, Nat.le_refl _,
       (fun nd hnd a hOp => by rcases List.mem_singleton.mp hnd with rfl; cases hOp),
@@ -1301,7 +1248,7 @@ theorem emitChunkedTransposeHW_sim
           let wi := (i % (w * h)) / h
           let di := i % h
           obtain ⟨tSrc, loc, hLoc, hCL, hDat⟩ := hCL_C di (by omega)
-          obtain ⟨dSrc, _, hTSrcSh⟩ := hShsC tSrc (concatLookup_mem_h 3 hCL)
+          obtain ⟨dSrc, _, hTSrcSh⟩ := hShsC tSrc (concatLookup_mem hCL)
           have hLocLt : loc < dSrc := by rw [hTSrcSh] at hLoc; exact hLoc
           have hFltSrc : flatIndex tSrc.shape [0, ci, wi, loc] < shapeProd tSrc.shape := by
             rw [hTSrcSh]; exact flatIndex_4d_lt hCi hWi hLocLt
@@ -1515,465 +1462,299 @@ theorem liftBinaryOperand2D_sim
 -- Constant Materialization (`materializeConstAsActivation`)
 -- ============================================================================
 
-private theorem evalConcat_pair_split_axis1_3d (bytes : ByteArray) (r c : Nat)
-    (hr : 2 ≤ r) (hc : 0 < c) (hSz : bytes.size = 2 * (r * c)) :
-    let mid := 2 * c
+private theorem evalConcat_pair_split_flat (bytes : ByteArray)
+    (ax n stride : Nat) (sh0 sh1 outSh : List Nat)
+    (hn : 2 ≤ n) (hStride : 0 < stride) (hSz : bytes.size = 2 * (n * stride))
+    (hAxLt : ax < sh0.length) (hSh1Len : sh1.length = sh0.length)
+    (hPos0 : sh0.all (· > 0) = true) (hPos1 : sh1.all (· > 0) = true)
+    (hSh0Ax : sh0.getD ax 0 = 1) (hSh1Ax : sh1.getD ax 0 = n - 1)
+    (hCompatAxes : ∀ i < sh0.length, i ≠ ax → sh1.getD i 0 = sh0.getD i 0)
+    (hOutSh : ((List.range sh0.length).map fun i => if i == ax then n else sh0.getD i 0) = outSh)
+    (hProd0 : shapeProd sh0 = stride) (hProd1 : shapeProd sh1 = (n - 1) * stride)
+    (hProdOut : shapeProd outSh = n * stride)
+    (hCoordAx : ∀ i, i < n * stride → (unflatten outSh i).getD ax 0 = i / stride)
+    (hFl0 : ∀ i, i < stride →
+      flatIndex sh0 ((List.range sh0.length).map fun j =>
+        if j == ax then 0 else (unflatten outSh i).getD j 0) = i)
+    (hFl1 : ∀ i, stride ≤ i → i < n * stride →
+      flatIndex sh1 ((List.range sh0.length).map fun j =>
+        if j == ax then i / stride - 1 else (unflatten outSh i).getD j 0) = i - stride) :
+    let mid := 2 * stride
     let t0 : TensorVal UInt16 := {
-      shape := [1, 1, c]
+      shape := sh0
       data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000
     }
     let t1 : TensorVal UInt16 := {
-      shape := [1, r - 1, c]
+      shape := sh1
       data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000
     }
     let tFull : TensorVal UInt16 := {
-      shape := [1, r, c]
+      shape := outSh
       data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000
     }
-    evalConcat 1 [t0, t1] = some tFull := by
+    evalConcat ax [t0, t1] = some tFull := by
   intro mid t0 t1 tFull
-  have hN0Pos : 0 < shapeProd t0.shape := by simp [t0, shapeProd, hc]
+  have hN0Pos : 0 < shapeProd t0.shape := by rw [show t0.shape = sh0 from rfl, hProd0]; exact hStride
   have hCompat : ([t0, t1].all fun t =>
       t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
-      (List.range t0.shape.length).all fun i => i == 1 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-    simp [t0, t1, hc, show 0 < r - 1 by omega, List.range, List.range.loop]
-  have hSum : [t0, t1].foldl (fun acc t => acc + t.shape.getD 1 0) 0 = r := by
-    simp [t0, t1]; omega
-  have hOutSh : ((List.range t0.shape.length).map fun i =>
-      if i == 1 then [t0, t1].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-      else t0.shape.getD i 0) = [1, r, c] := by
-    rw [hSum]; simp [t0, List.range, List.range.loop]
+      (List.range t0.shape.length).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
+    simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
+      show t0.shape = sh0 from rfl, show t1.shape = sh1 from rfl]
+    refine ⟨⟨⟨beq_self_eq_true _, hPos0⟩, List.all_eq_true.mpr fun i _ => by simp⟩,
+      ⟨⟨beq_iff_eq.mpr hSh1Len, hPos1⟩, List.all_eq_true.mpr fun i hi => ?_⟩⟩
+    by_cases hEq : i = ax
+    · simp [hEq]
+    · simp only [Bool.or_eq_true, beq_iff_eq]
+      exact Or.inr (hCompatAxes i (List.mem_range.mp hi) hEq)
+  have hSum : [t0, t1].foldl (fun acc t => acc + t.shape.getD ax 0) 0 = n := by
+    simp only [List.foldl_cons, List.foldl_nil, Nat.zero_add, show t0.shape = sh0 from rfl,
+      show t1.shape = sh1 from rfl, hSh0Ax, hSh1Ax]; omega
+  have hOutSh' : ((List.range t0.shape.length).map fun i =>
+      if i == ax then [t0, t1].foldl (fun acc t => acc + t.shape.getD ax 0) 0
+      else t0.shape.getD i 0) = outSh := by
+    rw [hSum]; exact hOutSh
+  have hCond1 : (decide (ax ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
+    simp [show t0.shape = sh0 from rfl, hPos0, show ¬(ax ≥ sh0.length) by omega]
   unfold evalConcat
-  have hCond1 : (decide (1 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-    simp [t0, hc]
   simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
   congr 1
-  apply tensorVal_ext_u16 hOutSh
+  apply tensorVal_ext_u16 hOutSh'
   intro i h1 h2
-  have hiLt : i < r * c := by simpa [tFull, shapeProd] using h2
-  have hUnf : unflatten ((List.range t0.shape.length).map fun j =>
-      if j == 1 then [t0, t1].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-      else t0.shape.getD j 0) i = [0, i / c, i % c] := by
-    rw [hOutSh]
-    simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt, Nat.div_one]
-  dsimp only
-  rw [hUnf]
-  have hGet1 : ([0, i / c, i % c] : List Nat).getD 1 0 = i / c := rfl
-  rw [hGet1]
+  have hiLt : i < n * stride := by rwa [show tFull.shape = outSh from rfl, hProdOut] at h2
   have hMidLe : mid ≤ bytes.size := by
-    have : 1 * c ≤ r * c := Nat.mul_le_mul_right c (by omega)
+    have : 1 * stride ≤ n * stride := Nat.mul_le_mul_right stride (by omega)
     omega
-  by_cases hRow0 : i / c < 1
-  · have hRowEq : i / c = 0 := by omega
-    have hILtC : i < c := by
-      have := Nat.div_add_mod i c; rw [hRowEq] at this
-      have := Nat.mod_lt i hc; omega
-    have hCL : concatLookup 1 [t0, t1] (i / c) = some (t0, 0) := by
-      unfold concatLookup; simp [t0, hRowEq]
+  dsimp only
+  have hUnfEq : unflatten ((List.range t0.shape.length).map fun j =>
+      if j == ax then [t0, t1].foldl (fun acc t => acc + t.shape.getD ax 0) 0
+      else t0.shape.getD j 0) i = unflatten outSh i := by rw [hOutSh']
+  rw [hUnfEq, hCoordAx i hiLt]
+  by_cases hRow0 : i / stride < 1
+  · have hRowEq : i / stride = 0 := Nat.lt_one_iff.mp hRow0
+    have hILtS : i < stride := by
+      have := Nat.div_add_mod i stride; rw [hRowEq, Nat.mul_zero, Nat.zero_add] at this
+      have := Nat.mod_lt i hStride; omega
+    have hCL : concatLookup ax [t0, t1] (i / stride) = some (t0, 0) := by
+      rw [hRowEq]; unfold concatLookup; rw [show t0.shape = sh0 from rfl, hSh0Ax]; rfl
     rw [hCL]; dsimp only
-    have hFl : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, i / c, i % c] : List Nat).getD j 0) = i := by
-      have hMod : i % c = i := Nat.mod_eq_of_lt hILtC
-      simp [t0, List.range, List.range.loop, flatIndex, shapeProd, hMod]
+    have hFl := hFl0 i hILtS
     have hFlLt : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, i / c, i % c] : List Nat).getD j 0) < shapeProd t0.shape := by
-      rw [hFl]; simp [t0, shapeProd, hILtC]
+        if j == ax then 0 else (unflatten outSh i).getD j 0) < shapeProd t0.shape := by
+      rw [show t0.shape = sh0 from rfl, hFl, hProd0]; exact hILtS
     simp only [hFlLt, ↓reduceDIte]
-    change (f16BytesToWords (bytes.extract 0 mid)).getD (flatIndex _ _) 0x0000 =
+    change (f16BytesToWords (bytes.extract 0 mid)).getD (flatIndex sh0 _) 0x0000 =
       (f16BytesToWords bytes).getD i 0x0000
     rw [hFl]
     simpa using f16BytesToWords_extract_getD bytes 0 mid i (by omega) hMidLe (by omega)
-  · have hRowGe : 1 ≤ i / c := by omega
-    have hRowLt : i / c < r := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
-    have hSubLt : i / c - 1 < r - 1 := by omega
-    have hCL : concatLookup 1 [t0, t1] (i / c) = some (t1, i / c - 1) := by
+  · have hRowGe : 1 ≤ i / stride := by omega
+    have hRowLt : i / stride < n := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+    have hSubLt : i / stride - 1 < n - 1 := by omega
+    have hCL : concatLookup ax [t0, t1] (i / stride) = some (t1, i / stride - 1) := by
       unfold concatLookup
-      rw [ite_eq_right (by simpa [t0] using hRow0)]
+      have h0F : ¬(i / stride < t0.shape.getD ax 0) := by rw [show t0.shape = sh0 from rfl, hSh0Ax]; omega
+      rw [ite_eq_right h0F]
       unfold concatLookup
-      rw [ite_eq_left (by simpa [t0, t1] using hSubLt)]
-      simp [t0]
+      have h1T : i / stride - t0.shape.getD ax 0 < t1.shape.getD ax 0 := by
+        rw [show t0.shape = sh0 from rfl, show t1.shape = sh1 from rfl, hSh0Ax, hSh1Ax]; omega
+      rw [ite_eq_left h1T]
+      simp only [show t0.shape = sh0 from rfl, hSh0Ax]
     rw [hCL]; dsimp only
-    have hDM : (i / c) * c + i % c = i := by have := Nat.div_add_mod i c; rw [Nat.mul_comm] at this; exact this
-    have h1C : 1 * c ≤ (i / c) * c := Nat.mul_le_mul_right c hRowGe
-    have hFl : flatIndex t1.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then i / c - 1 else ([0, i / c, i % c] : List Nat).getD j 0) = i - c := by
-      simp [t0, t1, List.range, List.range.loop, flatIndex, shapeProd]
-      have hSM : (i / c - 1) * c = (i / c) * c - c := by rw [Nat.sub_mul, Nat.one_mul]
-      rw [hSM]; omega
-    have hILe : c ≤ i := by omega
+    have hILe : stride ≤ i := by
+      have := Nat.div_add_mod i stride
+      have h1 : 1 * stride ≤ (i / stride) * stride := Nat.mul_le_mul_right stride hRowGe
+      rw [Nat.mul_comm] at this; omega
+    have hFl := hFl1 i hILe hiLt
     have hFlLt : flatIndex t1.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then i / c - 1 else ([0, i / c, i % c] : List Nat).getD j 0) < shapeProd t1.shape := by
-      rw [hFl]; simp only [t1, shapeProd, Nat.one_mul, Nat.mul_one]
-      have hSubM : (r - 1) * c = r * c - c := by rw [Nat.sub_mul, Nat.one_mul]
+        if j == ax then i / stride - 1 else (unflatten outSh i).getD j 0) < shapeProd t1.shape := by
+      rw [show t1.shape = sh1 from rfl, show t0.shape = sh0 from rfl, hFl, hProd1]
+      have hSubM : (n - 1) * stride = n * stride - stride := by rw [Nat.sub_mul, Nat.one_mul]
       rw [hSubM]; omega
     simp only [hFlLt, ↓reduceDIte]
-    change (f16BytesToWords (bytes.extract mid bytes.size)).getD (flatIndex _ _) 0x0000 =
+    change (f16BytesToWords (bytes.extract mid bytes.size)).getD (flatIndex sh1 _) 0x0000 =
       (f16BytesToWords bytes).getD i 0x0000
     rw [hFl]
-    have hEq := f16BytesToWords_extract_getD bytes mid bytes.size (i - c) (by omega) (Nat.le_refl _) (by omega)
-    have hAdd : mid / 2 + (i - c) = i := by simp only [mid]; omega
+    have hEq := f16BytesToWords_extract_getD bytes mid bytes.size (i - stride) (by omega) (Nat.le_refl _) (by omega)
+    have hAdd : mid / 2 + (i - stride) = i := by simp only [mid]; omega
     rwa [hAdd] at hEq
 
-private theorem evalConcat_pair_split_axis1_4d (bytes : ByteArray) (h r c : Nat)
-    (hh : 2 ≤ h) (hr : 0 < r) (hc : 0 < c) (hSz : bytes.size = 2 * (h * (r * c))) :
-    let mid := 2 * (r * c)
-    let t0 : TensorVal UInt16 := {
-      shape := [1, 1, r, c]
-      data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000
-    }
-    let t1 : TensorVal UInt16 := {
-      shape := [1, h - 1, r, c]
-      data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000
-    }
-    let tFull : TensorVal UInt16 := {
-      shape := [1, h, r, c]
-      data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000
-    }
-    evalConcat 1 [t0, t1] = some tFull := by
-  intro mid t0 t1 tFull
-  have hRcPos : 0 < r * c := Nat.mul_pos hr hc
-  have hN0Pos : 0 < shapeProd t0.shape := by simp [t0, shapeProd, hr, hc]
-  have hCompat : ([t0, t1].all fun t =>
-      t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
-      (List.range t0.shape.length).all fun i => i == 1 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-    simp [t0, t1, hr, hc, show 0 < h - 1 by omega, List.range, List.range.loop]
-  have hSum : [t0, t1].foldl (fun acc t => acc + t.shape.getD 1 0) 0 = h := by
-    simp [t0, t1]; omega
-  have hOutSh : ((List.range t0.shape.length).map fun i =>
-      if i == 1 then [t0, t1].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-      else t0.shape.getD i 0) = [1, h, r, c] := by
-    rw [hSum]; simp [t0, List.range, List.range.loop]
-  unfold evalConcat
-  have hCond1 : (decide (1 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-    simp [t0, hr, hc]
-  simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
-  congr 1
-  apply tensorVal_ext_u16 hOutSh
-  intro i h1 h2
-  have hiLt : i < h * (r * c) := by simpa [tFull, shapeProd] using h2
-  have hUnf : unflatten ((List.range t0.shape.length).map fun j =>
-      if j == 1 then [t0, t1].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-      else t0.shape.getD j 0) i = [0, i / (r * c), (i % (r * c)) / c, (i % (r * c)) % c] := by
-    rw [hOutSh]
-    simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt, Nat.div_one]
-  dsimp only
-  rw [hUnf]
-  have hGet1 : ([0, i / (r * c), (i % (r * c)) / c, (i % (r * c)) % c] : List Nat).getD 1 0 = i / (r * c) := rfl
-  rw [hGet1]
-  have hMidLe : mid ≤ bytes.size := by
-    have : 1 * (r * c) ≤ h * (r * c) := Nat.mul_le_mul_right (r * c) (by omega)
-    omega
-  have hDM2 : ((i % (r * c)) / c) * c + (i % (r * c)) % c = i % (r * c) := by
-    have := Nat.div_add_mod (i % (r * c)) c; rw [Nat.mul_comm] at this; exact this
-  by_cases hH0 : i / (r * c) < 1
-  · have hHEq : i / (r * c) = 0 := by omega
-    have hILtRC : i < r * c := by
-      have := Nat.div_add_mod i (r * c); rw [hHEq] at this
-      have := Nat.mod_lt i hRcPos; omega
-    have hCL : concatLookup 1 [t0, t1] (i / (r * c)) = some (t0, 0) := by
-      unfold concatLookup; simp [t0, hHEq]
-    rw [hCL]; dsimp only
-    have hFl : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, i / (r * c), (i % (r * c)) / c, (i % (r * c)) % c] : List Nat).getD j 0) = i := by
-      simp [t0, List.range, List.range.loop, flatIndex, shapeProd]
-      have hModC : (i % (r * c)) % c = i % c := Nat.mod_mul_left_mod i r c
-      have hMod : i % (r * c) = i := Nat.mod_eq_of_lt hILtRC
-      rw [← hModC, hDM2, hMod]
-    have hFlLt : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, i / (r * c), (i % (r * c)) / c, (i % (r * c)) % c] : List Nat).getD j 0) < shapeProd t0.shape := by
-      rw [hFl]; simp [t0, shapeProd, hILtRC]
-    simp only [hFlLt, ↓reduceDIte]
-    change (f16BytesToWords (bytes.extract 0 mid)).getD (flatIndex _ _) 0x0000 =
-      (f16BytesToWords bytes).getD i 0x0000
-    rw [hFl]
-    simpa using f16BytesToWords_extract_getD bytes 0 mid i (by omega) hMidLe (by omega)
-  · have hHGe : 1 ≤ i / (r * c) := by omega
-    have hHLt : i / (r * c) < h := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
-    have hSubLt : i / (r * c) - 1 < h - 1 := by omega
-    have hCL : concatLookup 1 [t0, t1] (i / (r * c)) = some (t1, i / (r * c) - 1) := by
-      unfold concatLookup
-      rw [ite_eq_right (by simpa [t0] using hH0)]
-      unfold concatLookup
-      rw [ite_eq_left (by simpa [t0, t1] using hSubLt)]
-      simp [t0]
-    rw [hCL]; dsimp only
-    have hFl : flatIndex t1.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then i / (r * c) - 1 else ([0, i / (r * c), (i % (r * c)) / c, (i % (r * c)) % c] : List Nat).getD j 0) = i - r * c := by
-      simp [t0, t1, List.range, List.range.loop, flatIndex, shapeProd]
-      have hModC : (i % (r * c)) % c = i % c := Nat.mod_mul_left_mod i r c
-      have hDM1 : (i / (r * c)) * (r * c) + i % (r * c) = i := by
-        have := Nat.div_add_mod i (r * c); rw [Nat.mul_comm] at this; exact this
-      have hSM : (i / (r * c) - 1) * (r * c) = (i / (r * c)) * (r * c) - r * c := by
-        rw [Nat.sub_mul, Nat.one_mul]
-      have h1 : 1 * (r * c) ≤ (i / (r * c)) * (r * c) := Nat.mul_le_mul_right (r * c) hHGe
-      rw [hSM, ← hModC, hDM2]; omega
-    have hFlLt : flatIndex t1.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then i / (r * c) - 1 else ([0, i / (r * c), (i % (r * c)) / c, (i % (r * c)) % c] : List Nat).getD j 0) < shapeProd t1.shape := by
-      rw [hFl]; simp only [t1, shapeProd, Nat.one_mul, Nat.mul_one]
-      have hSubM : (h - 1) * (r * c) = h * (r * c) - r * c := by rw [Nat.sub_mul, Nat.one_mul]
-      have hILe : r * c ≤ i := by
-        have hDM1 : (i / (r * c)) * (r * c) + i % (r * c) = i := by
-          have := Nat.div_add_mod i (r * c); rw [Nat.mul_comm] at this; exact this
-        have h1 : 1 * (r * c) ≤ (i / (r * c)) * (r * c) := Nat.mul_le_mul_right (r * c) hHGe
-        omega
-      rw [hSubM]; omega
-    simp only [hFlLt, ↓reduceDIte]
-    change (f16BytesToWords (bytes.extract mid bytes.size)).getD (flatIndex _ _) 0x0000 =
-      (f16BytesToWords bytes).getD i 0x0000
-    rw [hFl]
-    have hILe : r * c ≤ i := by
-      have hDM1 : (i / (r * c)) * (r * c) + i % (r * c) = i := by
-        have := Nat.div_add_mod i (r * c); rw [Nat.mul_comm] at this; exact this
-      have h1 : 1 * (r * c) ≤ (i / (r * c)) * (r * c) := Nat.mul_le_mul_right (r * c) hHGe
-      omega
-    have hEq := f16BytesToWords_extract_getD bytes mid bytes.size (i - r * c) (by omega) (Nat.le_refl _) (by omega)
-    have hAdd : mid / 2 + (i - r * c) = i := by simp only [mid]; omega
-    rwa [hAdd] at hEq
-
-private theorem evalConcat_pair_split_axis2_4d (bytes : ByteArray) (r c : Nat)
-    (hr : 2 ≤ r) (hc : 0 < c) (hSz : bytes.size = 2 * (r * c)) :
-    let mid := 2 * c
-    let t0 : TensorVal UInt16 := {
-      shape := [1, 1, 1, c]
-      data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000
-    }
-    let t1 : TensorVal UInt16 := {
-      shape := [1, 1, r - 1, c]
-      data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000
-    }
-    let tFull : TensorVal UInt16 := {
-      shape := [1, 1, r, c]
-      data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000
-    }
-    evalConcat 2 [t0, t1] = some tFull := by
-  intro mid t0 t1 tFull
-  have hN0Pos : 0 < shapeProd t0.shape := by simp [t0, shapeProd, hc]
-  have hCompat : ([t0, t1].all fun t =>
-      t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
-      (List.range t0.shape.length).all fun i => i == 2 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-    simp [t0, t1, hc, show 0 < r - 1 by omega, List.range, List.range.loop]
-  have hSum : [t0, t1].foldl (fun acc t => acc + t.shape.getD 2 0) 0 = r := by
-    simp [t0, t1]; omega
-  have hOutSh : ((List.range t0.shape.length).map fun i =>
-      if i == 2 then [t0, t1].foldl (fun acc t => acc + t.shape.getD 2 0) 0
-      else t0.shape.getD i 0) = [1, 1, r, c] := by
-    rw [hSum]; simp [t0, List.range, List.range.loop]
-  unfold evalConcat
-  have hCond1 : (decide (2 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-    simp [t0, hc]
-  simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
-  congr 1
-  apply tensorVal_ext_u16 hOutSh
-  intro i h1 h2
-  have hiLt : i < r * c := by simpa [tFull, shapeProd] using h2
-  have hUnf : unflatten ((List.range t0.shape.length).map fun j =>
-      if j == 2 then [t0, t1].foldl (fun acc t => acc + t.shape.getD 2 0) 0
-      else t0.shape.getD j 0) i = [0, 0, i / c, i % c] := by
-    rw [hOutSh]
-    simp only [unflatten, shapeProd, Nat.one_mul, Nat.mul_one, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt, Nat.div_one]
-  dsimp only
-  rw [hUnf]
-  have hGet2 : ([0, 0, i / c, i % c] : List Nat).getD 2 0 = i / c := rfl
-  rw [hGet2]
-  have hMidLe : mid ≤ bytes.size := by
-    have : 1 * c ≤ r * c := Nat.mul_le_mul_right c (by omega)
-    omega
-  by_cases hRow0 : i / c < 1
-  · have hRowEq : i / c = 0 := by omega
-    have hILtC : i < c := by
-      have := Nat.div_add_mod i c; rw [hRowEq] at this
-      have := Nat.mod_lt i hc; omega
-    have hCL : concatLookup 2 [t0, t1] (i / c) = some (t0, 0) := by
-      unfold concatLookup; simp [t0, hRowEq]
-    rw [hCL]; dsimp only
-    have hFl : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 2 then 0 else ([0, 0, i / c, i % c] : List Nat).getD j 0) = i := by
-      have hMod : i % c = i := Nat.mod_eq_of_lt hILtC
-      simp [t0, List.range, List.range.loop, flatIndex, shapeProd, hMod]
-    have hFlLt : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 2 then 0 else ([0, 0, i / c, i % c] : List Nat).getD j 0) < shapeProd t0.shape := by
-      rw [hFl]; simp [t0, shapeProd, hILtC]
-    simp only [hFlLt, ↓reduceDIte]
-    change (f16BytesToWords (bytes.extract 0 mid)).getD (flatIndex _ _) 0x0000 =
-      (f16BytesToWords bytes).getD i 0x0000
-    rw [hFl]
-    simpa using f16BytesToWords_extract_getD bytes 0 mid i (by omega) hMidLe (by omega)
-  · have hRowGe : 1 ≤ i / c := by omega
-    have hRowLt : i / c < r := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
-    have hSubLt : i / c - 1 < r - 1 := by omega
-    have hCL : concatLookup 2 [t0, t1] (i / c) = some (t1, i / c - 1) := by
-      unfold concatLookup
-      rw [ite_eq_right (by simpa [t0] using hRow0)]
-      unfold concatLookup
-      rw [ite_eq_left (by simpa [t0, t1] using hSubLt)]
-      simp [t0]
-    rw [hCL]; dsimp only
-    have hDM : (i / c) * c + i % c = i := by have := Nat.div_add_mod i c; rw [Nat.mul_comm] at this; exact this
-    have h1C : 1 * c ≤ (i / c) * c := Nat.mul_le_mul_right c hRowGe
-    have hFl : flatIndex t1.shape ((List.range t0.shape.length).map fun j =>
-        if j == 2 then i / c - 1 else ([0, 0, i / c, i % c] : List Nat).getD j 0) = i - c := by
-      simp [t0, t1, List.range, List.range.loop, flatIndex, shapeProd]
-      have hSM : (i / c - 1) * c = (i / c) * c - c := by rw [Nat.sub_mul, Nat.one_mul]
-      rw [hSM]; omega
-    have hILe : c ≤ i := by omega
-    have hFlLt : flatIndex t1.shape ((List.range t0.shape.length).map fun j =>
-        if j == 2 then i / c - 1 else ([0, 0, i / c, i % c] : List Nat).getD j 0) < shapeProd t1.shape := by
-      rw [hFl]; simp only [t1, shapeProd, Nat.one_mul, Nat.mul_one]
-      have hSubM : (r - 1) * c = r * c - c := by rw [Nat.sub_mul, Nat.one_mul]
-      rw [hSubM]; omega
-    simp only [hFlLt, ↓reduceDIte]
-    change (f16BytesToWords (bytes.extract mid bytes.size)).getD (flatIndex _ _) 0x0000 =
-      (f16BytesToWords bytes).getD i 0x0000
-    rw [hFl]
-    have hEq := f16BytesToWords_extract_getD bytes mid bytes.size (i - c) (by omega) (Nat.le_refl _) (by omega)
-    have hAdd : mid / 2 + (i - c) = i := by simp only [mid]; omega
-    rwa [hAdd] at hEq
-
-private theorem evalSlice_of_dup_axis1_3d (t0 : TensorVal UInt16) (c : Nat)
-    (hSh : t0.shape = [1, 1, c]) (hc : 0 < c) :
+private theorem evalSlice_of_dup_axis1 (t0 : TensorVal UInt16)
+    (sh dupSh : List Nat) (beg en st : Array Nat) (c : Nat)
+    (hSh : t0.shape = sh) (hc : 0 < c)
+    (hProd0 : shapeProd sh = c) (hProdDup : shapeProd dupSh = 2 * c)
+    (hPos0 : sh.all (· > 0) = true) (hPosDup : dupSh.all (· > 0) = true)
+    (hAxLt : 1 < sh.length) (hSh1 : sh.getD 1 0 = 1)
+    (hOutSh : ((List.range sh.length).map fun i => if i == 1 then 2 else sh.getD i 0) = dupSh)
+    (hValid : validSliceParams dupSh beg en st = true)
+    (hSlSh : sliceShape dupSh beg en st = sh)
+    (hUnfDup : ∀ i, i < c → (unflatten dupSh i).getD 1 0 = 0 ∧
+      flatIndex sh ((List.range sh.length).map fun j =>
+        if j == 1 then 0 else (unflatten dupSh i).getD j 0) = i)
+    (hUnfSl : ∀ i, i < c →
+      flatIndex dupSh ((List.range dupSh.length).map fun j =>
+        beg.getD j 0 + (unflatten sh i).getD j 0 * st.getD j 0) = i) :
     ∃ tDup : TensorVal UInt16,
       evalConcat 1 [t0, t0] = some tDup ∧
-      tDup.shape = [1, 2, c] ∧
-      evalSlice #[0, 0, 0] #[1, 1, c] #[1, 1, 1] tDup = some t0 := by
-  have hN0Pos : 0 < shapeProd t0.shape := by rw [hSh]; simp [shapeProd, hc]
+      tDup.shape = dupSh ∧
+      evalSlice beg en st tDup = some t0 := by
+  have hN0Pos : 0 < shapeProd t0.shape := by rw [hSh, hProd0]; exact hc
   have hCompat : ([t0, t0].all fun t =>
       t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
       (List.range t0.shape.length).all fun i => i == 1 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-    simp [hSh, hc, List.range, List.range.loop]
+    simp [hSh, hPos0]
   have hCond1 : (decide (1 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-    rw [hSh]; simp [hc]
+    simp [hSh, hPos0, show ¬(1 ≥ sh.length) by omega]
+  have hSum : [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0 = 2 := by
+    simp only [List.foldl_cons, List.foldl_nil, Nat.zero_add, hSh, hSh1]
+  have hOutSh' : ((List.range t0.shape.length).map fun i =>
+      if i == 1 then [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0
+      else t0.shape.getD i 0) = dupSh := by
+    rw [hSum, hSh]; exact hOutSh
   have hCat : ∃ tDup : TensorVal UInt16,
       evalConcat 1 [t0, t0] = some tDup ∧
-      tDup.shape = [1, 2, c] ∧
+      tDup.shape = dupSh ∧
       ∀ (i : Nat) (h1 : i < shapeProd tDup.shape) (h2 : i < shapeProd t0.shape),
         tDup.data ⟨i, h1⟩ = t0.data ⟨i, h2⟩ := by
     unfold evalConcat
     simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
-    have hOutSh : ((List.range t0.shape.length).map fun i =>
-        if i == 1 then [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-        else t0.shape.getD i 0) = [1, 2, c] := by
-      simp [hSh, List.range, List.range.loop]
-    refine ⟨_, rfl, hOutSh, fun i h1 h2 => ?_⟩
-    have hiLt : i < c := by rw [hSh] at h2; simpa [shapeProd] using h2
-    have hUnf : unflatten ((List.range t0.shape.length).map fun j =>
-        if j == 1 then [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-        else t0.shape.getD j 0) i = [0, 0, i] := by
-      rw [hOutSh]
-      simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_eq_of_lt (by omega : i < 2 * c),
-        Nat.mod_eq_of_lt (by omega : i < 2 * c), Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt, Nat.div_one]
+    refine ⟨_, rfl, hOutSh', fun i h1 h2 => ?_⟩
+    have hiLt : i < c := by rwa [hSh, hProd0] at h2
+    obtain ⟨hG1, hFl⟩ := hUnfDup i hiLt
     dsimp only
-    rw [hUnf]
-    have hG1 : ([0, 0, i] : List Nat).getD 1 0 = 0 := rfl
-    rw [hG1]
-    have h0Lt : (0 : Nat) < t0.shape.getD 1 0 := by rw [hSh]; simp
+    have hUnfEq : unflatten ((List.range t0.shape.length).map fun j =>
+        if j == 1 then [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0
+        else t0.shape.getD j 0) i = unflatten dupSh i := by rw [hOutSh']
+    rw [hUnfEq, hG1]
+    have h0Lt : (0 : Nat) < t0.shape.getD 1 0 := by rw [hSh, hSh1]; omega
     simp only [concatLookup, h0Lt, ↓reduceIte]
-    have hFl : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, 0, i] : List Nat).getD j 0) = i := by
-      rw [hSh]; simp [List.range, List.range.loop, flatIndex, shapeProd]
+    have hFl' : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
+        if j == 1 then 0 else (unflatten dupSh i).getD j 0) = i := by rw [hSh]; exact hFl
     have hFlLt : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, 0, i] : List Nat).getD j 0) < shapeProd t0.shape := hFl.symm ▸ h2
+        if j == 1 then 0 else (unflatten dupSh i).getD j 0) < shapeProd t0.shape := hFl'.symm ▸ h2
     simp only [hFlLt, ↓reduceDIte]
-    congr 1; exact Fin.ext hFl
+    congr 1; exact Fin.ext hFl'
   obtain ⟨tDup, hCatEq, hDupSh, hDupData⟩ := hCat
   refine ⟨tDup, hCatEq, hDupSh, ?_⟩
-  have hValid : validSliceParams tDup.shape #[0, 0, 0] #[1, 1, c] #[1, 1, 1] = true := by
-    rw [hDupSh]; unfold validSliceParams; simp [List.range, List.range.loop, hc]
-  have hPos : tDup.shape.all (· > 0) = true := by rw [hDupSh]; simp [hc]
-  have hNDupPos : 0 < shapeProd tDup.shape := by rw [hDupSh]; simp [shapeProd, hc]
-  have hSlSh : sliceShape tDup.shape #[0, 0, 0] #[1, 1, c] #[1, 1, 1] = [1, 1, c] := by
-    rw [hDupSh]; unfold sliceShape sliceAxisDim
-    simp [List.range, List.range.loop, Nat.not_le.mpr hc]
+  have hNDupPos : 0 < shapeProd tDup.shape := by rw [hDupSh, hProdDup]; omega
   unfold evalSlice
-  simp only [hValid, hPos, Bool.and_self, ↓reduceIte, dite_eq_left hNDupPos]
+  simp only [hDupSh, hValid, hPosDup, Bool.and_self, ↓reduceIte,
+    dite_eq_left (show 0 < shapeProd dupSh by rw [hProdDup]; omega)]
   congr 1
-  apply tensorVal_ext_u16 (hSlSh.trans hSh.symm)
+  apply tensorVal_ext_u16 (by dsimp only; rw [hDupSh, hSlSh, hSh])
   intro i h1 h2
-  have hiLt : i < c := by rw [hSh] at h2; simpa [shapeProd] using h2
-  have hUnf : unflatten (sliceShape tDup.shape #[0, 0, 0] #[1, 1, c] #[1, 1, 1]) i = [0, 0, i] := by
-    rw [hSlSh]; simp [unflatten, shapeProd, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
-  have hFl : flatIndex tDup.shape ((List.range tDup.shape.length).map fun j =>
-      (#[0, 0, 0] : Array Nat).getD j 0 +
-        (unflatten (sliceShape tDup.shape #[0, 0, 0] #[1, 1, c] #[1, 1, 1]) i).getD j 0 *
-        (#[1, 1, 1] : Array Nat).getD j 0) = i := by
-    rw [hUnf, hDupSh]; simp [List.range, List.range.loop, flatIndex, shapeProd]
-  have hiDup : i < shapeProd tDup.shape := by rw [hDupSh]; simp [shapeProd]; omega
+  have hiLt : i < c := by rwa [hSh, hProd0] at h2
+  have hFl := hUnfSl i hiLt
+  have hiDup : i < shapeProd tDup.shape := by rw [hDupSh, hProdDup]; omega
   dsimp only
-  simp only [hFl ▸ hiDup, ↓reduceDIte]
-  rw [show (⟨flatIndex tDup.shape _, _⟩ : Fin (shapeProd tDup.shape)) = ⟨i, hiDup⟩ from Fin.ext hFl]
+  have hFl' : flatIndex dupSh ((List.range dupSh.length).map fun j =>
+      beg.getD j 0 + (unflatten (sliceShape dupSh beg en st) i).getD j 0 * st.getD j 0) = i := by
+    rw [hSlSh]; exact hFl
+  have hFlLt : flatIndex dupSh ((List.range dupSh.length).map fun j =>
+      beg.getD j 0 + (unflatten (sliceShape dupSh beg en st) i).getD j 0 * st.getD j 0) < shapeProd dupSh := by
+    rw [hFl', hProdDup]; omega
+  rw [dite_eq_left hFlLt]
+  rw [show (⟨flatIndex dupSh _, _⟩ : Fin (shapeProd tDup.shape)) = ⟨i, hiDup⟩ from Fin.ext hFl']
   exact hDupData i hiDup h2
 
-private theorem evalSlice_of_dup_axis1_4d (t0 : TensorVal UInt16) (c : Nat)
-    (hSh : t0.shape = [1, 1, 1, c]) (hc : 0 < c) :
-    ∃ tDup : TensorVal UInt16,
-      evalConcat 1 [t0, t0] = some tDup ∧
-      tDup.shape = [1, 2, 1, c] ∧
-      evalSlice #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1] tDup = some t0 := by
-  have hN0Pos : 0 < shapeProd t0.shape := by rw [hSh]; simp [shapeProd, hc]
-  have hCompat : ([t0, t0].all fun t =>
-      t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
-      (List.range t0.shape.length).all fun i => i == 1 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-    simp [hSh, hc, List.range, List.range.loop]
-  have hCond1 : (decide (1 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-    rw [hSh]; simp [hc]
-  have hCat : ∃ tDup : TensorVal UInt16,
-      evalConcat 1 [t0, t0] = some tDup ∧
-      tDup.shape = [1, 2, 1, c] ∧
-      ∀ (i : Nat) (h1 : i < shapeProd tDup.shape) (h2 : i < shapeProd t0.shape),
-        tDup.data ⟨i, h1⟩ = t0.data ⟨i, h2⟩ := by
-    unfold evalConcat
-    simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
-    have hOutSh : ((List.range t0.shape.length).map fun i =>
-        if i == 1 then [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-        else t0.shape.getD i 0) = [1, 2, 1, c] := by
-      simp [hSh, List.range, List.range.loop]
-    refine ⟨_, rfl, hOutSh, fun i h1 h2 => ?_⟩
-    have hiLt : i < c := by rw [hSh] at h2; simpa [shapeProd] using h2
-    have hUnf : unflatten ((List.range t0.shape.length).map fun j =>
-        if j == 1 then [t0, t0].foldl (fun acc t => acc + t.shape.getD 1 0) 0
-        else t0.shape.getD j 0) i = [0, 0, 0, i] := by
-      rw [hOutSh]
-      simp [unflatten, shapeProd, Nat.div_eq_of_lt (by omega : i < 2 * c),
-        Nat.mod_eq_of_lt (by omega : i < 2 * c), Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
-    dsimp only
-    rw [hUnf]
-    have hG1 : ([0, 0, 0, i] : List Nat).getD 1 0 = 0 := rfl
-    rw [hG1]
-    have h0Lt : (0 : Nat) < t0.shape.getD 1 0 := by rw [hSh]; simp
-    simp only [concatLookup, h0Lt, ↓reduceIte]
-    have hFl : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, 0, 0, i] : List Nat).getD j 0) = i := by
-      rw [hSh]; simp [List.range, List.range.loop, flatIndex, shapeProd]
-    have hFlLt : flatIndex t0.shape ((List.range t0.shape.length).map fun j =>
-        if j == 1 then 0 else ([0, 0, 0, i] : List Nat).getD j 0) < shapeProd t0.shape := hFl.symm ▸ h2
-    simp only [hFlLt, ↓reduceDIte]
-    congr 1; exact Fin.ext hFl
-  obtain ⟨tDup, hCatEq, hDupSh, hDupData⟩ := hCat
-  refine ⟨tDup, hCatEq, hDupSh, ?_⟩
-  have hValid : validSliceParams tDup.shape #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1] = true := by
-    rw [hDupSh]; unfold validSliceParams; simp [List.range, List.range.loop, hc]
-  have hPos : tDup.shape.all (· > 0) = true := by rw [hDupSh]; simp [hc]
-  have hNDupPos : 0 < shapeProd tDup.shape := by rw [hDupSh]; simp [shapeProd, hc]
-  have hSlSh : sliceShape tDup.shape #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1] = [1, 1, 1, c] := by
-    rw [hDupSh]; unfold sliceShape sliceAxisDim
-    simp [List.range, List.range.loop, Nat.not_le.mpr hc]
-  unfold evalSlice
-  simp only [hValid, hPos, Bool.and_self, ↓reduceIte, dite_eq_left hNDupPos]
-  congr 1
-  apply tensorVal_ext_u16 (hSlSh.trans hSh.symm)
-  intro i h1 h2
-  have hiLt : i < c := by rw [hSh] at h2; simpa [shapeProd] using h2
-  have hUnf : unflatten (sliceShape tDup.shape #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1]) i = [0, 0, 0, i] := by
-    rw [hSlSh]; simp [unflatten, shapeProd, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
-  have hFl : flatIndex tDup.shape ((List.range tDup.shape.length).map fun j =>
-      (#[0, 0, 0, 0] : Array Nat).getD j 0 +
-        (unflatten (sliceShape tDup.shape #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1]) i).getD j 0 *
-        (#[1, 1, 1, 1] : Array Nat).getD j 0) = i := by
-    rw [hUnf, hDupSh]; simp [List.range, List.range.loop, flatIndex, shapeProd]
-  have hiDup : i < shapeProd tDup.shape := by rw [hDupSh]; simp [shapeProd]; omega
-  dsimp only
-  simp only [hFl ▸ hiDup, ↓reduceDIte]
-  rw [show (⟨flatIndex tDup.shape _, _⟩ : Fin (shapeProd tDup.shape)) = ⟨i, hiDup⟩ from Fin.ext hFl]
-  exact hDupData i hiDup h2
+private theorem emitSplitConstConcat_sim
+    {baseName catName : String} {bytes : ByteArray} {mid axis nextVid : Nat}
+    {sh0 sh1 outSh : List Nat} {envCore : Env CoreQuantScalar}
+    (hPos0 : sh0.all (· > 0) = true) (hPos1 : sh1.all (· > 0) = true)
+    (hSz0 : (bytes.extract 0 mid).size = 2 * shapeProd sh0)
+    (hSz1 : (bytes.extract mid bytes.size).size = 2 * shapeProd sh1)
+    (hCat :
+      let t0 : TensorVal UInt16 := { shape := sh0, data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 }
+      let t1 : TensorVal UInt16 := { shape := sh1, data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
+      let tFull : TensorVal UInt16 := { shape := outSh, data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000 }
+      evalConcat axis [t0, t1] = some tFull) :
+    let tFull : TensorVal UInt16 := { shape := outSh, data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000 }
+    let nds := emitSplitConstConcat baseName bytes mid sh0.toArray sh1.toArray outSh.toArray catName axis nextVid
+    ∃ envMid : Env CoreQuantScalar,
+      (∀ nd ∈ nds, ∀ a, nd.op ≠ .lut a) ∧
+      evalNodes onnxCoreQuantSem envCore nds = some envMid ∧
+      envMid = Env.set envMid (nextVid + 2) (liftFp16Tensor tFull) ∧
+      (∀ v, v < nextVid → envMid v = envCore v) ∧
+      (∀ v, nextVid + 3 ≤ v → envMid v = envCore v) ∧
+      envMid (nextVid + 2) = some (liftFp16Tensor tFull) := by
+  intro tFull nds
+  let t0 : TensorVal UInt16 := { shape := sh0, data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 }
+  let t1 : TensorVal UInt16 := { shape := sh1, data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
+  have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" (bytes.extract 0 mid) sh0 nextVid hPos0 hSz0
+  let env1 := Env.set envCore nextVid (liftFp16Tensor t0)
+  have hE1 := evalCoreConstNode_sim env1 s!"{baseName}_c1" (bytes.extract mid bytes.size) sh1 (nextVid + 1) hPos1 hSz1
+  let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor t1)
+  have hCatL : evalConcat axis [liftFp16Tensor t0, liftFp16Tensor t1] = some (liftFp16Tensor tFull) := by
+    change evalConcat axis ([t0, t1].map liftFp16Tensor) = _; rw [evalConcat_lift, hCat]; rfl
+  let catNd : IRNode CoreOp := {
+    name := catName, op := .concat axis, inputs := #[nextVid, nextVid + 1],
+    outputs := #[(nextVid + 2, { shape := outSh.toArray, dtype := .fp16 })]
+  }
+  have hE2 : evalNode onnxCoreQuantSem env2 catNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tFull)) :=
+    evalSingleOutputNode_sem onnxCoreQuantSem env2 catNd [liftFp16Tensor t0, liftFp16Tensor t1] (nextVid + 2) _ tFull rfl
+      (by simp [catNd, lookupAll, env2, env1, Env.set, beq_false_of_ne (by omega : nextVid ≠ nextVid + 1)])
+      (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) (by simp [tFull])
+  refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tFull), ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
+  · intro x hx a hOp; simp only [nds, emitSplitConstConcat, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl <;> cases hOp
+  · dsimp only [nds, emitSplitConstConcat]
+    unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
+  · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
+  · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
+      beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+  · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
+      beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+
+private theorem emitDupSliceConst_sim
+    {baseName : String} {bytes : ByteArray} {nextVid : Nat}
+    {sh dupSh : List Nat} {beg en st : Array Nat} {envCore : Env CoreQuantScalar}
+    (hPos : sh.all (· > 0) = true) (hSz : bytes.size = 2 * shapeProd sh)
+    (hDup :
+      let tv : TensorVal UInt16 := { shape := sh, data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000 }
+      ∃ tDup : TensorVal UInt16,
+        evalConcat 1 [tv, tv] = some tDup ∧ tDup.shape = dupSh ∧ evalSlice beg en st tDup = some tv) :
+    let tv : TensorVal UInt16 := { shape := sh, data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000 }
+    let nds := emitDupSliceConst baseName bytes sh.toArray dupSh.toArray beg en st nextVid
+    ∃ envMid : Env CoreQuantScalar,
+      (∀ nd ∈ nds, ∀ a, nd.op ≠ .lut a) ∧
+      evalNodes onnxCoreQuantSem envCore nds = some envMid ∧
+      envMid = Env.set envMid (nextVid + 2) (liftFp16Tensor tv) ∧
+      (∀ v, v < nextVid → envMid v = envCore v) ∧
+      (∀ v, nextVid + 3 ≤ v → envMid v = envCore v) ∧
+      envMid (nextVid + 2) = some (liftFp16Tensor tv) := by
+  intro tv nds
+  have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" bytes sh nextVid hPos hSz
+  let env1 := Env.set envCore nextVid (liftFp16Tensor tv)
+  obtain ⟨tDup, hCatEq, hDupSh, hSlEq⟩ := hDup
+  have hCatL : evalConcat 1 [liftFp16Tensor tv, liftFp16Tensor tv] = some (liftFp16Tensor tDup) := by
+    change evalConcat 1 ([tv, tv].map liftFp16Tensor) = _; rw [evalConcat_lift, hCatEq]; rfl
+  let catNd : IRNode CoreOp := {
+    name := s!"{baseName}_dup", op := .concat 1, inputs := #[nextVid, nextVid],
+    outputs := #[(nextVid + 1, { shape := dupSh.toArray, dtype := .fp16 })]
+  }
+  have hE1 : evalNode onnxCoreQuantSem env1 catNd = some (Env.set env1 (nextVid + 1) (liftFp16Tensor tDup)) :=
+    evalSingleOutputNode_sem onnxCoreQuantSem env1 catNd [liftFp16Tensor tv, liftFp16Tensor tv] (nextVid + 1) _ tDup rfl
+      (by simp [catNd, lookupAll, env1, Env.set]) (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL])
+      (by simpa using hDupSh)
+  let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor tDup)
+  have hSlL : evalSlice beg en st (liftFp16Tensor tDup) = some (liftFp16Tensor tv) := by
+    rw [evalSlice_lift, hSlEq]; rfl
+  let slNd : IRNode CoreOp := {
+    name := s!"{baseName}_mat", op := .slice beg en st, inputs := #[nextVid + 1],
+    outputs := #[(nextVid + 2, { shape := sh.toArray, dtype := .fp16 })]
+  }
+  have hE2 : evalNode onnxCoreQuantSem env2 slNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tv)) :=
+    evalSingleOutputNode_sem onnxCoreQuantSem env2 slNd [liftFp16Tensor tDup] (nextVid + 2) _ tv rfl
+      (by simp [slNd, lookupAll, env2, Env.set]) (by simp [slNd, onnxCoreQuantSem, mkCoreSemantics, hSlL])
+      (by simp [tv])
+  refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tv), ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
+  · intro x hx a hOp; simp only [nds, emitDupSliceConst, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl <;> cases hOp
+  · dsimp only [nds, emitDupSliceConst]
+    unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
+  · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
+  · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
+      beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+  · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
+      beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
 
 private theorem except_ite_throw_else_ok {α : Type} {c : Bool} {msg : String} {k : Except String α} {a : α}
     (h : (if c = true then throw msg else k) = Except.ok a) : c = false ∧ k = Except.ok a := by
@@ -2002,6 +1783,38 @@ theorem materializeConstAsActivation_sim
       (∀ v, nv1 ≤ v → envMid v = envCore v) ∧
       envMid outVid = some (liftFp16Tensor tv) := by
   intro tv
+  have hCat4d1 : ∀ (h r c : Nat), 2 ≤ h → 0 < r → 0 < c → bytes.size = 2 * (h * (r * c)) →
+      let mid := 2 * (r * c)
+      evalConcat 1 [
+        { shape := [1, 1, r, c], data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 },
+        { shape := [1, h - 1, r, c], data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
+      ] = some { shape := [1, h, r, c], data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000 } := by
+    intro h r c hh hr hc hSz
+    refine evalConcat_pair_split_flat bytes 1 h (r * c) [1, 1, r, c] [1, h - 1, r, c] [1, h, r, c]
+      hh (Nat.mul_pos hr hc) hSz (by simp) rfl (by simp [hr, hc]) (by simp [show 0 < h - 1 by omega, hr, hc])
+      rfl rfl (fun i hi hNe => by match i with | 0 => rfl | 1 => contradiction | 2 => rfl | 3 => rfl)
+      (by simp [List.range, List.range.loop])
+      (by simp [shapeProd]) (by simp [shapeProd]) (by simp [shapeProd])
+      (fun i hi => by simp [unflatten, shapeProd, Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi])
+      (fun i hi => by
+        have hLt : i < h * (r * c) := Nat.lt_of_lt_of_le hi (by have := Nat.mul_le_mul_right (r * c) (show 1 ≤ h by omega); omega)
+        have hDM2 : ((i % (r * c)) / c) * c + (i % (r * c)) % c = i % (r * c) := by
+          have := Nat.div_add_mod (i % (r * c)) c; rw [Nat.mul_comm] at this; exact this
+        have hModC : (i % (r * c)) % c = i % c := Nat.mod_mul_left_mod i r c
+        have hMod : i % (r * c) = i := Nat.mod_eq_of_lt hi
+        simp [unflatten, List.range, List.range.loop, flatIndex, shapeProd, Nat.div_eq_of_lt hLt, Nat.mod_eq_of_lt hLt]
+        rw [← hModC, hDM2, hMod])
+      (fun i hiGe hiLt => by
+        have hDM2 : ((i % (r * c)) / c) * c + (i % (r * c)) % c = i % (r * c) := by
+          have := Nat.div_add_mod (i % (r * c)) c; rw [Nat.mul_comm] at this; exact this
+        have hModC : (i % (r * c)) % c = i % c := Nat.mod_mul_left_mod i r c
+        have hDM1 : (i / (r * c)) * (r * c) + i % (r * c) = i := by
+          have := Nat.div_add_mod i (r * c); rw [Nat.mul_comm] at this; exact this
+        have hHGe : 1 ≤ i / (r * c) := (Nat.le_div_iff_mul_le (Nat.mul_pos hr hc)).mpr (by omega)
+        have hSM : (i / (r * c) - 1) * (r * c) = (i / (r * c)) * (r * c) - r * c := by rw [Nat.sub_mul, Nat.one_mul]
+        have h1 : 1 * (r * c) ≤ (i / (r * c)) * (r * c) := Nat.mul_le_mul_right (r * c) hHGe
+        simp [unflatten, List.range, List.range.loop, flatIndex, shapeProd, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
+        rw [hSM, ← hModC, hDM2]; omega)
   unfold materializeConstAsActivation at hMat
   split at hMat
   · -- [1, r, c]
@@ -2014,78 +1827,55 @@ theorem materializeConstAsActivation_sim
     have hPosT : ([1, r, c] : List Nat).all (· > 0) = true := by simp [hrPos, hcPos]
     have hSzT : bytes.size = 2 * shapeProd [1, r, c] := by simpa [shapeProd] using hSz
     by_cases hR2 : r ≥ 2
-    · simp only [hR2, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
+    · simp only [hR2, ↓reduceIte, emitSplitConstConcat, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
       rcases h1 with ⟨rfl, rfl, rfl⟩
-      let mid := 2 * c
-      have hMidLe : mid ≤ bytes.size := by have := Nat.mul_le_mul_right c (show 1 ≤ r by omega); omega
-      have hSz0 : (bytes.extract 0 mid).size = 2 * shapeProd [1, 1, c] := by
-        rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [mid, shapeProd]
-      have hSz1 : (bytes.extract mid bytes.size).size = 2 * shapeProd [1, r - 1, c] := by
-        rw [ByteArray.size_extract, Nat.min_self]; simp only [mid, shapeProd, Nat.one_mul, Nat.mul_one]
-        have : (r - 1) * c = r * c - c := by rw [Nat.sub_mul, Nat.one_mul]
-        omega
-      let t0 : TensorVal UInt16 := { shape := [1, 1, c], data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 }
-      let t1 : TensorVal UInt16 := { shape := [1, r - 1, c], data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
-      have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" (bytes.extract 0 mid) [1, 1, c] nextVid (by simp [hcPos]) hSz0
-      let env1 := Env.set envCore nextVid (liftFp16Tensor t0)
-      have hE1 := evalCoreConstNode_sim env1 s!"{baseName}_c1" (bytes.extract mid bytes.size) [1, r - 1, c] (nextVid + 1)
-        (by simp [show 0 < r - 1 by omega, hcPos]) hSz1
-      let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor t1)
-      have hCat := evalConcat_pair_split_axis1_3d bytes r c hR2 hcPos hSz
-      have hCatL : evalConcat 1 [liftFp16Tensor t0, liftFp16Tensor t1] = some (liftFp16Tensor tv) := by
-        change evalConcat 1 ([t0, t1].map liftFp16Tensor) = _; rw [evalConcat_lift, hCat]; rfl
-      let catNd : IRNode CoreOp := {
-        name := s!"{baseName}_mat", op := .concat 1, inputs := #[nextVid, nextVid + 1],
-        outputs := #[(nextVid + 2, { shape := #[1, r, c], dtype := .fp16 })]
-      }
-      have hE2 : evalNode onnxCoreQuantSem env2 catNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tv)) :=
-        evalSingleOutputNode_sem onnxCoreQuantSem env2 catNd [liftFp16Tensor t0, liftFp16Tensor t1] (nextVid + 2) _ tv rfl
-          (by simp [catNd, lookupAll, env2, env1, Env.set, beq_false_of_ne (by omega : nextVid ≠ nextVid + 1)])
-          (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) rfl
-      refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tv), rfl, by omega, hPosT, hSzT, ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
-      · intro x hx a hOp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-        rcases hx with rfl | rfl | rfl <;> cases hOp
-      · unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
-      · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
-      · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-          beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
-      · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-          beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+      have hMidLe : 2 * c ≤ bytes.size := by have := Nat.mul_le_mul_right c (show 1 ≤ r by omega); omega
+      have hCat := evalConcat_pair_split_flat bytes 1 r c [1, 1, c] [1, r - 1, c] [1, r, c]
+        hR2 hcPos hSz (by simp) rfl (by simp [hcPos]) (by simp [show 0 < r - 1 by omega, hcPos])
+        rfl rfl (fun i hi hNe => by match i with | 0 => rfl | 1 => contradiction | 2 => rfl)
+        (by simp [List.range, List.range.loop])
+        (by simp [shapeProd]) (by simp [shapeProd]) (by simp [shapeProd])
+        (fun i hi => by simp [unflatten, shapeProd, Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi])
+        (fun i hi => by
+          have hLt : i < r * c := Nat.lt_of_lt_of_le hi (by have := Nat.mul_le_mul_right c (show 1 ≤ r by omega); omega)
+          simp [unflatten, List.range, List.range.loop, flatIndex, shapeProd, Nat.div_eq_of_lt hLt,
+            Nat.mod_eq_of_lt hLt, Nat.mod_eq_of_lt hi])
+        (fun i hiGe hiLt => by
+          have hDM : (i / c) * c + i % c = i := by have := Nat.div_add_mod i c; rw [Nat.mul_comm] at this; exact this
+          have hRGe : 1 ≤ i / c := (Nat.le_div_iff_mul_le hcPos).mpr (by omega)
+          have h1 : 1 * c ≤ (i / c) * c := Nat.mul_le_mul_right c hRGe
+          have hSM : (i / c - 1) * c = (i / c) * c - c := by rw [Nat.sub_mul, Nat.one_mul]
+          simp [unflatten, List.range, List.range.loop, flatIndex, shapeProd, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
+          rw [hSM]; omega)
+      obtain ⟨envMid, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩ := emitSplitConstConcat_sim (envCore := envCore)
+        (by simp [hcPos]) (by simp [show 0 < r - 1 by omega, hcPos])
+        (by rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [shapeProd])
+        (by rw [ByteArray.size_extract, Nat.min_self]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
+            have : (r - 1) * c = r * c - c := by rw [Nat.sub_mul, Nat.one_mul]
+            omega) hCat
+      exact ⟨envMid, rfl, by omega, hPosT, hSzT, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩
     · have hR1 : r = 1 := by omega
       subst hR1
-      simp only [show ¬(1 ≥ 2) by omega, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
+      simp only [show ¬(1 ≥ 2) by omega, ↓reduceIte, emitDupSliceConst, pure, Except.pure,
+        Except.ok.injEq, Prod.mk.injEq] at h1
       rcases h1 with ⟨rfl, rfl, rfl⟩
-      have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" bytes [1, 1, c] nextVid hPosT hSzT
-      let env1 := Env.set envCore nextVid (liftFp16Tensor tv)
-      obtain ⟨tDup, hCatEq, hDupSh, hSlEq⟩ := evalSlice_of_dup_axis1_3d tv c rfl hcPos
-      have hCatL : evalConcat 1 [liftFp16Tensor tv, liftFp16Tensor tv] = some (liftFp16Tensor tDup) := by
-        change evalConcat 1 ([tv, tv].map liftFp16Tensor) = _; rw [evalConcat_lift, hCatEq]; rfl
-      let catNd : IRNode CoreOp := {
-        name := s!"{baseName}_dup", op := .concat 1, inputs := #[nextVid, nextVid],
-        outputs := #[(nextVid + 1, { shape := #[1, 2, c], dtype := .fp16 })]
-      }
-      have hE1 : evalNode onnxCoreQuantSem env1 catNd = some (Env.set env1 (nextVid + 1) (liftFp16Tensor tDup)) :=
-        evalSingleOutputNode_sem onnxCoreQuantSem env1 catNd [liftFp16Tensor tv, liftFp16Tensor tv] (nextVid + 1) _ tDup rfl
-          (by simp [catNd, lookupAll, env1, Env.set]) (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) hDupSh
-      let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor tDup)
-      have hSlL : evalSlice #[0, 0, 0] #[1, 1, c] #[1, 1, 1] (liftFp16Tensor tDup) = some (liftFp16Tensor tv) := by
-        rw [evalSlice_lift, hSlEq]; rfl
-      let slNd : IRNode CoreOp := {
-        name := s!"{baseName}_mat", op := .slice #[0, 0, 0] #[1, 1, c] #[1, 1, 1],
-        inputs := #[nextVid + 1], outputs := #[(nextVid + 2, { shape := #[1, 1, c], dtype := .fp16 })]
-      }
-      have hE2 : evalNode onnxCoreQuantSem env2 slNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tv)) :=
-        evalSingleOutputNode_sem onnxCoreQuantSem env2 slNd [liftFp16Tensor tDup] (nextVid + 2) _ tv rfl
-          (by simp [slNd, lookupAll, env2, Env.set]) (by simp [slNd, onnxCoreQuantSem, mkCoreSemantics, hSlL]) rfl
-      refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tv), rfl, by omega, hPosT, hSzT, ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
-      · intro x hx a hOp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-        rcases hx with rfl | rfl | rfl <;> cases hOp
-      · unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
-      · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
-      · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-          beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
-      · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-          beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+      have hDup := evalSlice_of_dup_axis1 tv [1, 1, c] [1, 2, c] #[0, 0, 0] #[1, 1, c] #[1, 1, 1] c
+        rfl hcPos (by simp [shapeProd]) (by simp [shapeProd]) hPosT (by simp [hcPos]) (by simp) rfl
+        (by simp [List.range, List.range.loop])
+        (by unfold validSliceParams; simp [List.range, List.range.loop, hcPos])
+        (by unfold sliceShape sliceAxisDim; simp [List.range, List.range.loop, Nat.not_le.mpr hcPos])
+        (fun i hi => by
+          have hUnf : unflatten [1, 2, c] i = [0, 0, i] := by
+            simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_eq_of_lt (by omega : i < 2 * c),
+              Nat.mod_eq_of_lt (by omega : i < 2 * c), Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi, Nat.div_one]
+          rw [hUnf]; exact ⟨rfl, by simp [List.range, List.range.loop, flatIndex, shapeProd]⟩)
+        (fun i hi => by
+          have hUnf : unflatten [1, 1, c] i = [0, 0, i] := by
+            simp [unflatten, shapeProd, Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi]
+          rw [hUnf]; simp [List.range, List.range.loop, flatIndex, shapeProd])
+      obtain ⟨envMid, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩ :=
+        emitDupSliceConst_sim (envCore := envCore) hPosT hSzT hDup
+      exact ⟨envMid, rfl, by omega, hPosT, hSzT, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩
   · -- [h, r, c] with h >= 2
     rename_i h r c hNot1
     obtain ⟨hBadF, h1⟩ := except_ite_throw_else_ok hMat
@@ -2098,34 +1888,16 @@ theorem materializeConstAsActivation_sim
     have hSzT : bytes.size = 2 * shapeProd [h, r, c] := by simpa [shapeProd] using hSz
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
     rcases h1 with ⟨rfl, rfl, rfl⟩
-    let mid := 2 * (r * c)
-    have hMidLe : mid ≤ bytes.size := by have := Nat.mul_le_mul_right (r * c) (show 1 ≤ h by omega); omega
-    have hSz0 : (bytes.extract 0 mid).size = 2 * shapeProd [1, 1, r, c] := by
-      rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [mid, shapeProd]
-    have hSz1 : (bytes.extract mid bytes.size).size = 2 * shapeProd [1, h - 1, r, c] := by
-      rw [ByteArray.size_extract, Nat.min_self]; simp only [mid, shapeProd, Nat.one_mul, Nat.mul_one]
-      have : (h - 1) * (r * c) = h * (r * c) - r * c := by rw [Nat.sub_mul, Nat.one_mul]
-      omega
-    let t0 : TensorVal UInt16 := { shape := [1, 1, r, c], data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 }
-    let t1 : TensorVal UInt16 := { shape := [1, h - 1, r, c], data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
+    have hMidLe : 2 * (r * c) ≤ bytes.size := by have := Nat.mul_le_mul_right (r * c) (show 1 ≤ h by omega); omega
     let t4 : TensorVal UInt16 := { shape := [1, h, r, c], data := fun idx => (f16BytesToWords bytes).getD idx.val 0x0000 }
-    have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" (bytes.extract 0 mid) [1, 1, r, c] nextVid (by simp [hrPos, hcPos]) hSz0
-    let env1 := Env.set envCore nextVid (liftFp16Tensor t0)
-    have hE1 := evalCoreConstNode_sim env1 s!"{baseName}_c1" (bytes.extract mid bytes.size) [1, h - 1, r, c] (nextVid + 1)
-      (by simp [show 0 < h - 1 by omega, hrPos, hcPos]) hSz1
-    let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor t1)
-    have hCat := evalConcat_pair_split_axis1_4d bytes h r c hh2 hrPos hcPos hSz
-    have hCatL : evalConcat 1 [liftFp16Tensor t0, liftFp16Tensor t1] = some (liftFp16Tensor t4) := by
-      change evalConcat 1 ([t0, t1].map liftFp16Tensor) = _; rw [evalConcat_lift, hCat]; rfl
-    let catNd : IRNode CoreOp := {
-      name := s!"{baseName}_cat4", op := .concat 1, inputs := #[nextVid, nextVid + 1],
-      outputs := #[(nextVid + 2, { shape := #[1, h, r, c], dtype := .fp16 })]
-    }
-    have hE2 : evalNode onnxCoreQuantSem env2 catNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor t4)) :=
-      evalSingleOutputNode_sem onnxCoreQuantSem env2 catNd [liftFp16Tensor t0, liftFp16Tensor t1] (nextVid + 2) _ t4 rfl
-        (by simp [catNd, lookupAll, env2, env1, Env.set, beq_false_of_ne (by omega : nextVid ≠ nextVid + 1)])
-        (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) rfl
-    let env3 := Env.set env2 (nextVid + 2) (liftFp16Tensor t4)
+    obtain ⟨env3, hNoLut3, hEv3, _, hLo3, hHi3, hOut3⟩ := emitSplitConstConcat_sim
+      (baseName := baseName) (catName := s!"{baseName}_cat4") (nextVid := nextVid) (envCore := envCore)
+      (by simp [hrPos, hcPos]) (by simp [show 0 < h - 1 by omega, hrPos, hcPos])
+      (by rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [shapeProd])
+      (by rw [ByteArray.size_extract, Nat.min_self]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
+          have : (h - 1) * (r * c) = h * (r * c) - r * c := by rw [Nat.sub_mul, Nat.one_mul]
+          omega)
+      (hCat4d1 h r c hh2 hrPos hcPos hSz)
     have hRsh : evalReshape #[h, r, c] t4 = some tv := by
       unfold evalReshape
       have hProd : shapeProd (#[h, r, c] : Array Nat).toList = shapeProd t4.shape := by simp [t4, shapeProd]
@@ -2139,20 +1911,20 @@ theorem materializeConstAsActivation_sim
     }
     have hE3 : evalNode onnxCoreQuantSem env3 rshNd = some (Env.set env3 (nextVid + 3) (liftFp16Tensor tv)) :=
       evalSingleOutputNode_sem onnxCoreQuantSem env3 rshNd [liftFp16Tensor t4] (nextVid + 3) _ tv rfl
-        (by simp [rshNd, lookupAll, env3, Env.set])
+        (by simp [rshNd, lookupAll, t4, hOut3])
         (by simp [rshNd, onnxCoreQuantSem, mkCoreSemantics, evalReshape_lift, hRsh]) rfl
     refine ⟨Env.set env3 (nextVid + 3) (liftFp16Tensor tv), rfl, by omega, hPosT, hSzT, ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
-    · intro x hx a hOp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-      rcases hx with rfl | rfl | rfl | rfl <;> cases hOp
-    · unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only
-      unfold evalNodes; rw [hE2]; dsimp only; unfold evalNodes; rw [hE3]; rfl
+    · intro x hx a hOp
+      rcases List.mem_append.mp hx with hx1 | hx2
+      · exact hNoLut3 x hx1 a hOp
+      · rcases List.mem_singleton.mp hx2 with rfl; cases hOp
+    · rw [evalNodes_append, hEv3]
+      simp only [Option.bind_some, evalNodes]
+      dsimp only [rshNd] at hE3
+      rw [hE3]
     · funext v; unfold Env.set; by_cases hv : v = nextVid + 3 <;> simp [hv]
-    · intro v hv; simp [Env.set, env3, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 3),
-        beq_false_of_ne (by omega : v ≠ nextVid + 2), beq_false_of_ne (by omega : v ≠ nextVid + 1),
-        beq_false_of_ne (by omega : v ≠ nextVid)]
-    · intro v hv; simp [Env.set, env3, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 3),
-        beq_false_of_ne (by omega : v ≠ nextVid + 2), beq_false_of_ne (by omega : v ≠ nextVid + 1),
-        beq_false_of_ne (by omega : v ≠ nextVid)]
+    · intro v hv; simp only [Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 3)]; exact hLo3 v hv
+    · intro v hv; simp only [Env.set, beq_false_of_ne (by omega : v ≠ nextVid + 3)]; exact hHi3 v (by omega)
   · -- [1, h, r, c]
     rename_i h r c
     obtain ⟨hBadF, h1⟩ := except_ite_throw_else_ok hMat
@@ -2164,120 +1936,71 @@ theorem materializeConstAsActivation_sim
     have hPosT : ([1, h, r, c] : List Nat).all (· > 0) = true := by simp [hhPos, hrPos, hcPos]
     have hSzT : bytes.size = 2 * shapeProd [1, h, r, c] := by simpa [shapeProd] using hSz
     by_cases hH2 : h ≥ 2
-    · simp only [hH2, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
+    · simp only [hH2, ↓reduceIte, emitSplitConstConcat, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
       rcases h1 with ⟨rfl, rfl, rfl⟩
-      let mid := 2 * (r * c)
-      have hMidLe : mid ≤ bytes.size := by have := Nat.mul_le_mul_right (r * c) (show 1 ≤ h by omega); omega
-      have hSz0 : (bytes.extract 0 mid).size = 2 * shapeProd [1, 1, r, c] := by
-        rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [mid, shapeProd]
-      have hSz1 : (bytes.extract mid bytes.size).size = 2 * shapeProd [1, h - 1, r, c] := by
-        rw [ByteArray.size_extract, Nat.min_self]; simp only [mid, shapeProd, Nat.one_mul, Nat.mul_one]
-        have : (h - 1) * (r * c) = h * (r * c) - r * c := by rw [Nat.sub_mul, Nat.one_mul]
-        omega
-      let t0 : TensorVal UInt16 := { shape := [1, 1, r, c], data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 }
-      let t1 : TensorVal UInt16 := { shape := [1, h - 1, r, c], data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
-      have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" (bytes.extract 0 mid) [1, 1, r, c] nextVid (by simp [hrPos, hcPos]) hSz0
-      let env1 := Env.set envCore nextVid (liftFp16Tensor t0)
-      have hE1 := evalCoreConstNode_sim env1 s!"{baseName}_c1" (bytes.extract mid bytes.size) [1, h - 1, r, c] (nextVid + 1)
-        (by simp [show 0 < h - 1 by omega, hrPos, hcPos]) hSz1
-      let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor t1)
-      have hCat := evalConcat_pair_split_axis1_4d bytes h r c hH2 hrPos hcPos hSz
-      have hCatL : evalConcat 1 [liftFp16Tensor t0, liftFp16Tensor t1] = some (liftFp16Tensor tv) := by
-        change evalConcat 1 ([t0, t1].map liftFp16Tensor) = _; rw [evalConcat_lift, hCat]; rfl
-      let catNd : IRNode CoreOp := {
-        name := s!"{baseName}_mat", op := .concat 1, inputs := #[nextVid, nextVid + 1],
-        outputs := #[(nextVid + 2, { shape := #[1, h, r, c], dtype := .fp16 })]
-      }
-      have hE2 : evalNode onnxCoreQuantSem env2 catNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tv)) :=
-        evalSingleOutputNode_sem onnxCoreQuantSem env2 catNd [liftFp16Tensor t0, liftFp16Tensor t1] (nextVid + 2) _ tv rfl
-          (by simp [catNd, lookupAll, env2, env1, Env.set, beq_false_of_ne (by omega : nextVid ≠ nextVid + 1)])
-          (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) rfl
-      refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tv), rfl, by omega, hPosT, hSzT, ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
-      · intro x hx a hOp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-        rcases hx with rfl | rfl | rfl <;> cases hOp
-      · unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
-      · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
-      · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-          beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
-      · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-          beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+      have hMidLe : 2 * (r * c) ≤ bytes.size := by have := Nat.mul_le_mul_right (r * c) (show 1 ≤ h by omega); omega
+      obtain ⟨envMid, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩ := emitSplitConstConcat_sim (envCore := envCore)
+        (by simp [hrPos, hcPos]) (by simp [show 0 < h - 1 by omega, hrPos, hcPos])
+        (by rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [shapeProd])
+        (by rw [ByteArray.size_extract, Nat.min_self]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
+            have : (h - 1) * (r * c) = h * (r * c) - r * c := by rw [Nat.sub_mul, Nat.one_mul]
+            omega)
+        (hCat4d1 h r c hH2 hrPos hcPos hSz)
+      exact ⟨envMid, rfl, by omega, hPosT, hSzT, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩
     · have hH1 : h = 1 := by omega
       subst hH1
       simp only [show ¬(1 ≥ 2) by omega, ↓reduceIte] at h1
       by_cases hR2 : r ≥ 2
-      · simp only [hR2, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
+      · simp only [hR2, ↓reduceIte, emitSplitConstConcat, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
         rcases h1 with ⟨rfl, rfl, rfl⟩
         have hSzRC : bytes.size = 2 * (r * c) := by simpa using hSz
-        let mid := 2 * c
-        have hMidLe : mid ≤ bytes.size := by have := Nat.mul_le_mul_right c (show 1 ≤ r by omega); omega
-        have hSz0 : (bytes.extract 0 mid).size = 2 * shapeProd [1, 1, 1, c] := by
-          rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [mid, shapeProd]
-        have hSz1 : (bytes.extract mid bytes.size).size = 2 * shapeProd [1, 1, r - 1, c] := by
-          rw [ByteArray.size_extract, Nat.min_self]; simp only [mid, shapeProd, Nat.one_mul, Nat.mul_one]
-          have : (r - 1) * c = r * c - c := by rw [Nat.sub_mul, Nat.one_mul]
-          omega
-        let t0 : TensorVal UInt16 := { shape := [1, 1, 1, c], data := fun idx => (f16BytesToWords (bytes.extract 0 mid)).getD idx.val 0x0000 }
-        let t1 : TensorVal UInt16 := { shape := [1, 1, r - 1, c], data := fun idx => (f16BytesToWords (bytes.extract mid bytes.size)).getD idx.val 0x0000 }
-        have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" (bytes.extract 0 mid) [1, 1, 1, c] nextVid (by simp [hcPos]) hSz0
-        let env1 := Env.set envCore nextVid (liftFp16Tensor t0)
-        have hE1 := evalCoreConstNode_sim env1 s!"{baseName}_c1" (bytes.extract mid bytes.size) [1, 1, r - 1, c] (nextVid + 1)
-          (by simp [show 0 < r - 1 by omega, hcPos]) hSz1
-        let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor t1)
-        have hCat := evalConcat_pair_split_axis2_4d bytes r c hR2 hcPos hSzRC
-        have hCatL : evalConcat 2 [liftFp16Tensor t0, liftFp16Tensor t1] = some (liftFp16Tensor tv) := by
-          change evalConcat 2 ([t0, t1].map liftFp16Tensor) = _; rw [evalConcat_lift, hCat]; rfl
-        let catNd : IRNode CoreOp := {
-          name := s!"{baseName}_mat", op := .concat 2, inputs := #[nextVid, nextVid + 1],
-          outputs := #[(nextVid + 2, { shape := #[1, 1, r, c], dtype := .fp16 })]
-        }
-        have hE2 : evalNode onnxCoreQuantSem env2 catNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tv)) :=
-          evalSingleOutputNode_sem onnxCoreQuantSem env2 catNd [liftFp16Tensor t0, liftFp16Tensor t1] (nextVid + 2) _ tv rfl
-            (by simp [catNd, lookupAll, env2, env1, Env.set, beq_false_of_ne (by omega : nextVid ≠ nextVid + 1)])
-            (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) rfl
-        refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tv), rfl, by omega, hPosT, hSzT, ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
-        · intro x hx a hOp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-          rcases hx with rfl | rfl | rfl <;> cases hOp
-        · unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
-        · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
-        · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-            beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
-        · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-            beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+        have hMidLe : 2 * c ≤ bytes.size := by have := Nat.mul_le_mul_right c (show 1 ≤ r by omega); omega
+        have hCat := evalConcat_pair_split_flat bytes 2 r c [1, 1, 1, c] [1, 1, r - 1, c] [1, 1, r, c]
+          hR2 hcPos hSzRC (by simp) rfl (by simp [hcPos]) (by simp [show 0 < r - 1 by omega, hcPos])
+          rfl rfl (fun i hi hNe => by match i with | 0 => rfl | 1 => rfl | 2 => contradiction | 3 => rfl)
+          (by simp [List.range, List.range.loop])
+          (by simp [shapeProd]) (by simp [shapeProd]) (by simp [shapeProd])
+          (fun i hi => by simp [unflatten, shapeProd, Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi])
+          (fun i hi => by
+            have hLt : i < r * c := Nat.lt_of_lt_of_le hi (by have := Nat.mul_le_mul_right c (show 1 ≤ r by omega); omega)
+            simp [unflatten, List.range, List.range.loop, flatIndex, shapeProd, Nat.div_eq_of_lt hLt,
+              Nat.mod_eq_of_lt hLt, Nat.mod_eq_of_lt hi])
+          (fun i hiGe hiLt => by
+            have hDM : (i / c) * c + i % c = i := by have := Nat.div_add_mod i c; rw [Nat.mul_comm] at this; exact this
+            have hRGe : 1 ≤ i / c := (Nat.le_div_iff_mul_le hcPos).mpr (by omega)
+            have h1 : 1 * c ≤ (i / c) * c := Nat.mul_le_mul_right c hRGe
+            have hSM : (i / c - 1) * c = (i / c) * c - c := by rw [Nat.sub_mul, Nat.one_mul]
+            simp [unflatten, List.range, List.range.loop, flatIndex, shapeProd, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
+            rw [hSM]; omega)
+        obtain ⟨envMid, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩ := emitSplitConstConcat_sim (envCore := envCore)
+          (by simp [hcPos]) (by simp [show 0 < r - 1 by omega, hcPos])
+          (by rw [ByteArray.size_extract, Nat.min_eq_left hMidLe]; simp [shapeProd])
+          (by rw [ByteArray.size_extract, Nat.min_self]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
+              have : (r - 1) * c = r * c - c := by rw [Nat.sub_mul, Nat.one_mul]
+              omega) hCat
+        exact ⟨envMid, rfl, by omega, hPosT, hSzT, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩
       · have hR1 : r = 1 := by omega
         subst hR1
-        simp only [show ¬(1 ≥ 2) by omega, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1
+        simp only [show ¬(1 ≥ 2) by omega, ↓reduceIte, emitDupSliceConst, pure, Except.pure,
+          Except.ok.injEq, Prod.mk.injEq] at h1
         rcases h1 with ⟨rfl, rfl, rfl⟩
-        have hE0 := evalCoreConstNode_sim envCore s!"{baseName}_c0" bytes [1, 1, 1, c] nextVid hPosT hSzT
-        let env1 := Env.set envCore nextVid (liftFp16Tensor tv)
-        obtain ⟨tDup, hCatEq, hDupSh, hSlEq⟩ := evalSlice_of_dup_axis1_4d tv c rfl hcPos
-        have hCatL : evalConcat 1 [liftFp16Tensor tv, liftFp16Tensor tv] = some (liftFp16Tensor tDup) := by
-          change evalConcat 1 ([tv, tv].map liftFp16Tensor) = _; rw [evalConcat_lift, hCatEq]; rfl
-        let catNd : IRNode CoreOp := {
-          name := s!"{baseName}_dup", op := .concat 1, inputs := #[nextVid, nextVid],
-          outputs := #[(nextVid + 1, { shape := #[1, 2, 1, c], dtype := .fp16 })]
-        }
-        have hE1 : evalNode onnxCoreQuantSem env1 catNd = some (Env.set env1 (nextVid + 1) (liftFp16Tensor tDup)) :=
-          evalSingleOutputNode_sem onnxCoreQuantSem env1 catNd [liftFp16Tensor tv, liftFp16Tensor tv] (nextVid + 1) _ tDup rfl
-            (by simp [catNd, lookupAll, env1, Env.set]) (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, hCatL]) hDupSh
-        let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor tDup)
-        have hSlL : evalSlice #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1] (liftFp16Tensor tDup) = some (liftFp16Tensor tv) := by
-          rw [evalSlice_lift, hSlEq]; rfl
-        let slNd : IRNode CoreOp := {
-          name := s!"{baseName}_mat", op := .slice #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1],
-          inputs := #[nextVid + 1], outputs := #[(nextVid + 2, { shape := #[1, 1, 1, c], dtype := .fp16 })]
-        }
-        have hE2 : evalNode onnxCoreQuantSem env2 slNd = some (Env.set env2 (nextVid + 2) (liftFp16Tensor tv)) :=
-          evalSingleOutputNode_sem onnxCoreQuantSem env2 slNd [liftFp16Tensor tDup] (nextVid + 2) _ tv rfl
-            (by simp [slNd, lookupAll, env2, Env.set]) (by simp [slNd, onnxCoreQuantSem, mkCoreSemantics, hSlL]) rfl
-        refine ⟨Env.set env2 (nextVid + 2) (liftFp16Tensor tv), rfl, by omega, hPosT, hSzT, ?_, ?_, ?_, ?_, ?_, by simp [Env.set]⟩
-        · intro x hx a hOp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-          rcases hx with rfl | rfl | rfl <;> cases hOp
-        · unfold evalNodes; rw [hE0]; dsimp only; unfold evalNodes; rw [hE1]; dsimp only; unfold evalNodes; rw [hE2]; rfl
-        · funext v; unfold Env.set; by_cases hv : v = nextVid + 2 <;> simp [hv]
-        · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-            beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
-        · intro v hv; simp [Env.set, env2, env1, beq_false_of_ne (by omega : v ≠ nextVid + 2),
-            beq_false_of_ne (by omega : v ≠ nextVid + 1), beq_false_of_ne (by omega : v ≠ nextVid)]
+        have hDup := evalSlice_of_dup_axis1 tv [1, 1, 1, c] [1, 2, 1, c] #[0, 0, 0, 0] #[1, 1, 1, c] #[1, 1, 1, 1] c
+          rfl hcPos (by simp [shapeProd]) (by simp [shapeProd]) hPosT (by simp [hcPos]) (by simp) rfl
+          (by simp [List.range, List.range.loop])
+          (by unfold validSliceParams; simp [List.range, List.range.loop, hcPos])
+          (by unfold sliceShape sliceAxisDim; simp [List.range, List.range.loop, Nat.not_le.mpr hcPos])
+          (fun i hi => by
+            have hUnf : unflatten [1, 2, 1, c] i = [0, 0, 0, i] := by
+              simp [unflatten, shapeProd, Nat.div_eq_of_lt (by omega : i < 2 * c),
+                Nat.mod_eq_of_lt (by omega : i < 2 * c), Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi]
+            rw [hUnf]; exact ⟨rfl, by simp [List.range, List.range.loop, flatIndex, shapeProd]⟩)
+          (fun i hi => by
+            have hUnf : unflatten [1, 1, 1, c] i = [0, 0, 0, i] := by
+              simp [unflatten, shapeProd, Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hi]
+            rw [hUnf]; simp [List.range, List.range.loop, flatIndex, shapeProd])
+        obtain ⟨envMid, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩ :=
+          emitDupSliceConst_sim (envCore := envCore) hPosT hSzT hDup
+        exact ⟨envMid, rfl, by omega, hPosT, hSzT, hNoLut, hEv, hEqS, hLo, hHi, hOut⟩
   · cases hMat
 
 -- ============================================================================
@@ -2755,148 +2478,31 @@ theorem resolveOnnxConcatGeneralShape_mem {ax : Nat} {inShapes : List (List Nat)
           rw [hGetAx]
           exact (hFoldLe (sh0 :: rest) 0).2 sh hMem
 
-theorem checkConcatConstsNonNaN_ok {inits : List OnnxInitSpec} {envOnnx : OnnxValEnv}
-    {named : List (String × ValueId × List Nat × Bool)} {ts : List (TensorVal UInt16)}
-    (hCheck : checkConcatConstsNonNaN inits named = .ok ())
-    (hInit : InitEnvMatch inits envOnnx)
-    (hLen : named.length = ts.length)
-    (hAt : ∀ (i : Nat) (hi : i < named.length),
-      let (nm, _, _, isC) := named[i]'hi
-      let tv := ts[i]'(hLen ▸ hi)
-      onnxValEnvLookup envOnnx nm = some tv ∧
-      (isC = false → ∀ idx, isF16NaN (tv.data idx) = false)) :
-    ∀ t ∈ ts, ∀ idx, isF16NaN (t.data idx) = false := by
-  induction named generalizing ts with
-  | nil =>
-    cases ts with
-    | nil => intro _ h; cases h
-    | cons _ _ => simp at hLen
-  | cons entry rest ih =>
-    cases ts with
-    | nil => simp at hLen
-    | cons t0 tRest =>
-      rcases entry with ⟨nm, vid, sh, isC⟩
-      have h0 := hAt 0 (Nat.zero_lt_succ _)
-      dsimp only at h0
-      unfold checkConcatConstsNonNaN at hCheck
-      have hRestCheck : checkConcatConstsNonNaN inits rest = .ok () := by
-        cases isC with
-        | false => simpa using hCheck
-        | true =>
-          simp only [↓reduceIte] at hCheck
-          cases hSpec : lookupOnnxInitSpec inits nm with
-          | none => rw [hSpec] at hCheck; cases hCheck
-          | some spec =>
-            rw [hSpec] at hCheck
-            by_cases hAllNN : (f16BytesToWords spec.fp16Bytes).all (fun w => !isF16NaN w) = true
-            · simpa [hAllNN, bind, Except.bind, pure, Except.pure] using hCheck
-            · have hF : (f16BytesToWords spec.fp16Bytes).all (fun w => !isF16NaN w) = false :=
-                Bool.eq_false_iff.mpr hAllNN
-              simp [hF, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hCheck
-      have hT0NN : ∀ idx, isF16NaN (t0.data idx) = false := by
-        cases hIsC : isC with
-        | false => rw [hIsC] at h0; exact h0.2 rfl
-        | true =>
-          rw [hIsC] at hCheck
-          simp only [↓reduceIte] at hCheck
-          cases hSpec : lookupOnnxInitSpec inits nm with
-          | none => rw [hSpec] at hCheck; cases hCheck
-          | some spec =>
-            rw [hSpec] at hCheck
-            have hAllNN' : (f16BytesToWords spec.fp16Bytes).all (fun w => !isF16NaN w) = true := by
-              by_cases h : (f16BytesToWords spec.fp16Bytes).all (fun w => !isF16NaN w) = true
-              · exact h
-              · have hF : (f16BytesToWords spec.fp16Bytes).all (fun w => !isF16NaN w) = false :=
-                  Bool.eq_false_iff.mpr h
-                simp [hF, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hCheck
-            have hLuSpec := hInit nm spec hSpec
-            have hEqT := Option.some.inj (h0.1.symm.trans hLuSpec)
-            subst hEqT
-            intro idx
-            have hIdxLt : idx.val < (f16BytesToWords spec.fp16Bytes).size := by
-              simp only [f16BytesToWords, Array.size_ofFn, spec.bytesSize,
-                Nat.mul_div_right _ (by decide : 0 < 2)]
-              exact idx.isLt
-            dsimp only
-            have hGetElem : (f16BytesToWords spec.fp16Bytes).getD idx.val 0x0000 =
-                (f16BytesToWords spec.fp16Bytes)[idx.val]'hIdxLt := by
-              simp [Array.getD, hIdxLt]
-            rw [hGetElem]
-            have hElem := Array.all_eq_true.mp hAllNN' idx.val hIdxLt
-            simpa using hElem
-      intro t ht
-      rcases List.mem_cons.mp ht with rfl | htRest
-      · exact hT0NN
-      · exact ih hRestCheck (Nat.succ.inj hLen)
-          (fun i hi => hAt (i + 1) (Nat.succ_lt_succ hi)) t htRest
-
-private theorem evalTranspose_liftFp16_aux (perm : Array Nat) (t y : TensorVal UInt16)
-    (h : evalTranspose perm t = some y) :
-    evalTranspose perm (liftFp16Tensor t) = some (liftFp16Tensor y) := by
-  unfold evalTranspose at h ⊢
-  unfold liftFp16Tensor
-  by_cases h1 : (isValidPerm perm && perm.size == t.shape.length && t.shape.all (· > 0)) = true
-  · by_cases h2 : 0 < shapeProd t.shape
-    · simp only [h1, h2, ↓reduceIte, ↓reduceDIte, Option.some.injEq] at h ⊢
-      subst h
-      congr 1
-      funext idx
-      dsimp only
-      split <;> simp [*]
-    · simp only [h1, h2, ↓reduceIte, ↓reduceDIte] at h
-      cases h
-  · simp only [h1] at h
-    cases h
-
 theorem evalTranspose_0132_h1w {α : Type} {c w : Nat} (hc : 0 < c) (hw : 0 < w)
     (t : TensorVal α) (hSh : t.shape = [1, c, 1, w]) :
     ∃ y : TensorVal α,
       evalTranspose #[0, 1, 3, 2] t = some y ∧
       y.shape = [1, c, w, 1] ∧
       ∀ (i : Nat) (h1 : i < shapeProd t.shape) (h2 : i < shapeProd y.shape),
-        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ := by
-  have hPerm : isValidPerm #[0, 1, 3, 2] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; rfl
-  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hc, hw]
-  have hProdPos : 0 < shapeProd t.shape := by
-    rw [hSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact Nat.mul_pos hc hw
-  have hTrSh : transposeShape t.shape #[0, 1, 3, 2] = [1, c, w, 1] := by
-    rw [hSh]; simp [transposeShape]
-  have hCond : (isValidPerm #[0, 1, 3, 2] && (#[0, 1, 3, 2] : Array Nat).size == t.shape.length &&
-      t.shape.all (· > 0)) = true := by
-    rw [hPerm, hPos, hSh]; rfl
-  refine ⟨{
-    shape := transposeShape t.shape #[0, 1, 3, 2]
-    data := fun outIdx =>
-      let outCoords := unflatten (transposeShape t.shape #[0, 1, 3, 2]) outIdx.val
-      let inCoords := (List.range t.shape.length).map fun a =>
-        outCoords.getD ((invPerm #[0, 1, 3, 2]).getD a 0) 0
-      let fIdx := flatIndex t.shape inCoords
-      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hProdPos⟩
-  }, ?_, hTrSh, ?_⟩
-  · unfold evalTranspose; simp only [hCond, ↓reduceIte, dite_eq_left hProdPos]
-  · intro i h1 h2
-    have hCw : i < c * w := by rw [hSh] at h1; simpa [shapeProd] using h1
-    have hFlat : flatIndex t.shape ((List.range t.shape.length).map fun a =>
-        (unflatten (transposeShape t.shape #[0, 1, 3, 2]) i).getD ((invPerm #[0, 1, 3, 2]).getD a 0) 0) = i := by
-      have hRange4 : List.range ([1, c, 1, w] : List Nat).length = [0, 1, 2, 3] := rfl
-      have hG0 : (#[0, 1, 3, 2] : Array Nat).getD 0 0 = 0 := rfl
-      have hG1 : (#[0, 1, 3, 2] : Array Nat).getD 1 0 = 1 := rfl
-      have hG2 : (#[0, 1, 3, 2] : Array Nat).getD 2 0 = 3 := rfl
-      have hG3 : (#[0, 1, 3, 2] : Array Nat).getD 3 0 = 2 := rfl
-      rw [hTrSh, hSh, hInv, hRange4]
-      simp only [List.map_cons, List.map_nil, hG0, hG1, hG2, hG3,
-        unflatten, shapeProd, Nat.one_mul, Nat.mul_one, List.getD_cons_zero, List.getD_cons_succ,
-        flatIndex, Nat.add_zero]
-      have hMod : i % (c * w) = i := Nat.mod_eq_of_lt hCw
-      have hDiv0 : i / (c * w) = 0 := Nat.div_eq_of_lt hCw
-      simp only [hMod, hDiv0, Nat.div_one, Nat.mod_one]
+        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ :=
+  evalTranspose_flat_id_of_flatIndex t hSh
+    (by unfold isValidPerm; rw [← Array.all_toList]; rfl) rfl
+    (by simp [hc, hw]) (by simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact Nat.mul_pos hc hw)
+    rfl fun i hi => by
+      have hCw : i < c * w := by simpa [shapeProd] using hi
+      have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
+      rw [hInv, show List.range ([1, c, 1, w] : List Nat).length = [0, 1, 2, 3] from rfl]
+      simp only [List.map_cons, List.map_nil,
+        show (#[0, 1, 3, 2] : Array Nat).getD 0 0 = 0 from rfl,
+        show (#[0, 1, 3, 2] : Array Nat).getD 1 0 = 1 from rfl,
+        show (#[0, 1, 3, 2] : Array Nat).getD 2 0 = 3 from rfl,
+        show (#[0, 1, 3, 2] : Array Nat).getD 3 0 = 2 from rfl,
+        unflatten, shapeProd, Nat.one_mul, Nat.mul_one,
+        List.getD_cons_zero, List.getD_cons_succ, flatIndex, Nat.add_zero,
+        Nat.mod_eq_of_lt hCw, Nat.div_eq_of_lt hCw, Nat.div_one, Nat.mod_one]
       have hDm := Nat.div_add_mod i w
       have hComm := Nat.mul_comm (i / w) w
       omega
-    dsimp only
-    simp only [hFlat, h1, ↓reduceDIte]
 
 theorem evalTranspose_0132_hw1 {α : Type} {c w : Nat} (hc : 0 < c) (hw : 0 < w)
     (t : TensorVal α) (hSh : t.shape = [1, c, w, 1]) :
@@ -2904,52 +2510,27 @@ theorem evalTranspose_0132_hw1 {α : Type} {c w : Nat} (hc : 0 < c) (hw : 0 < w)
       evalTranspose #[0, 1, 3, 2] t = some y ∧
       y.shape = [1, c, 1, w] ∧
       ∀ (i : Nat) (h1 : i < shapeProd t.shape) (h2 : i < shapeProd y.shape),
-        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ := by
-  have hPerm : isValidPerm #[0, 1, 3, 2] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; rfl
-  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hc, hw]
-  have hProdPos : 0 < shapeProd t.shape := by
-    rw [hSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact Nat.mul_pos hc hw
-  have hTrSh : transposeShape t.shape #[0, 1, 3, 2] = [1, c, 1, w] := by
-    rw [hSh]; simp [transposeShape]
-  have hCond : (isValidPerm #[0, 1, 3, 2] && (#[0, 1, 3, 2] : Array Nat).size == t.shape.length &&
-      t.shape.all (· > 0)) = true := by
-    rw [hPerm, hPos, hSh]; rfl
-  refine ⟨{
-    shape := transposeShape t.shape #[0, 1, 3, 2]
-    data := fun outIdx =>
-      let outCoords := unflatten (transposeShape t.shape #[0, 1, 3, 2]) outIdx.val
-      let inCoords := (List.range t.shape.length).map fun a =>
-        outCoords.getD ((invPerm #[0, 1, 3, 2]).getD a 0) 0
-      let fIdx := flatIndex t.shape inCoords
-      if hlt : fIdx < shapeProd t.shape then t.data ⟨fIdx, hlt⟩ else t.data ⟨0, hProdPos⟩
-  }, ?_, hTrSh, ?_⟩
-  · unfold evalTranspose; simp only [hCond, ↓reduceIte, dite_eq_left hProdPos]
-  · intro i h1 h2
-    have hCw : i < c * w := by rw [hSh] at h1; simpa [shapeProd] using h1
-    have hFlat : flatIndex t.shape ((List.range t.shape.length).map fun a =>
-        (unflatten (transposeShape t.shape #[0, 1, 3, 2]) i).getD ((invPerm #[0, 1, 3, 2]).getD a 0) 0) = i := by
-      have hRange4 : List.range ([1, c, w, 1] : List Nat).length = [0, 1, 2, 3] := rfl
-      have hG0 : (#[0, 1, 3, 2] : Array Nat).getD 0 0 = 0 := rfl
-      have hG1 : (#[0, 1, 3, 2] : Array Nat).getD 1 0 = 1 := rfl
-      have hG2 : (#[0, 1, 3, 2] : Array Nat).getD 2 0 = 3 := rfl
-      have hG3 : (#[0, 1, 3, 2] : Array Nat).getD 3 0 = 2 := rfl
-      rw [hTrSh, hSh, hInv, hRange4]
-      simp only [List.map_cons, List.map_nil, hG0, hG1, hG2, hG3,
-        unflatten, shapeProd, Nat.one_mul, Nat.mul_one, List.getD_cons_zero, List.getD_cons_succ,
-        flatIndex, Nat.add_zero]
-      have hMod : i % (c * w) = i := Nat.mod_eq_of_lt hCw
-      have hDiv0 : i / (c * w) = 0 := Nat.div_eq_of_lt hCw
+        t.data ⟨i, h1⟩ = y.data ⟨i, h2⟩ :=
+  evalTranspose_flat_id_of_flatIndex t hSh
+    (by unfold isValidPerm; rw [← Array.all_toList]; rfl) rfl
+    (by simp [hc, hw]) (by simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact Nat.mul_pos hc hw)
+    rfl fun i hi => by
+      have hCw : i < c * w := by simpa [shapeProd] using hi
+      have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
+      rw [hInv, show List.range ([1, c, w, 1] : List Nat).length = [0, 1, 2, 3] from rfl]
+      simp only [List.map_cons, List.map_nil,
+        show (#[0, 1, 3, 2] : Array Nat).getD 0 0 = 0 from rfl,
+        show (#[0, 1, 3, 2] : Array Nat).getD 1 0 = 1 from rfl,
+        show (#[0, 1, 3, 2] : Array Nat).getD 2 0 = 3 from rfl,
+        show (#[0, 1, 3, 2] : Array Nat).getD 3 0 = 2 from rfl,
+        unflatten, shapeProd, Nat.one_mul, Nat.mul_one,
+        List.getD_cons_zero, List.getD_cons_succ, flatIndex, Nat.add_zero,
+        Nat.mod_eq_of_lt hCw, Nat.div_eq_of_lt hCw, Nat.div_one]
       have hModW : i % w < w := Nat.mod_lt i hw
-      have hDivW : (i % w) / w = 0 := Nat.div_eq_of_lt hModW
-      have hModW2 : (i % w) % w = i % w := Nat.mod_eq_of_lt hModW
-      simp only [hMod, hDiv0, hDivW, hModW2, Nat.div_one]
+      rw [Nat.div_eq_of_lt hModW, Nat.mod_eq_of_lt hModW]
       have hDm := Nat.div_add_mod i w
       have hComm := Nat.mul_comm (i / w) w
       omega
-    dsimp only
-    simp only [hFlat, h1, ↓reduceDIte]
 
 theorem prepareConcatH1WInputs_sim
     {baseName : String} {inits : List OnnxInitSpec} {cO nextVid nv1 : Nat}
@@ -3083,7 +2664,7 @@ theorem prepareConcatH1WInputs_sim
                             rw [hLift0] at hCore0
                             obtain ⟨tv0', hTr0, hSh0', hData0'⟩ :=
                               evalTranspose_0132_h1w hc hWiPos tv0 hSh0
-                            have hTr0Lift := evalTranspose_liftFp16_aux #[0, 1, 3, 2] tv0 tv0' hTr0
+                            have hTr0Lift := evalTranspose_liftFp16Tensor #[0, 1, 3, 2] tv0 tv0' hTr0
                             have hEvalR : evalNode onnxCoreQuantSem envCore {
                                 name := s!"{baseName}_rw_{nextVid}"
                                 op := .transpose #[0, 1, 3, 2]
@@ -3944,49 +3525,6 @@ theorem evalTranspose_3d_h1_210_via4d {x : TensorVal UInt16} {m k : Nat}
       hProdEq ▸ hlt1
     simp only [hlt2, ↓reduceDIte]; rfl
 
-theorem evalTranspose_3d_h1_210 {x : TensorVal UInt16} {m k : Nat}
-    (hSh : x.shape = [1, m, k]) (hm : 0 < m) (hk : 0 < k) :
-    ∃ t : TensorVal UInt16,
-      evalTranspose #[0, 2, 1] x = some t ∧
-      t.shape = [1, k, m] ∧
-      evalReshape #[k, m, 1] t = evalTranspose #[2, 1, 0] x := by
-  have hPos : x.shape.all (· > 0) = true := by rw [hSh]; simp [hm, hk]
-  have hNInPos : 0 < shapeProd x.shape := by rw [hSh]; simp [shapeProd, hm, hk]
-  have hC1 : (isValidPerm #[0, 2, 1] && (#[0, 2, 1] : Array Nat).size == x.shape.length && x.shape.all (· > 0)) = true := by
-    rw [hSh]; simp [isValidPerm, listNodupB, hm, hk]
-  have hC2 : (isValidPerm #[2, 1, 0] && (#[2, 1, 0] : Array Nat).size == x.shape.length && x.shape.all (· > 0)) = true := by
-    rw [hSh]; simp [isValidPerm, listNodupB, hm, hk]
-  have hTr1 : transposeShape x.shape #[0, 2, 1] = [1, k, m] := by rw [hSh]; rfl
-  have hTr2 : transposeShape x.shape #[2, 1, 0] = [k, m, 1] := by rw [hSh]; rfl
-  unfold evalTranspose
-  simp only [hC1, hC2, ↓reduceIte, hNInPos, ↓reduceDIte]
-  refine ⟨_, rfl, hTr1, ?_⟩
-  unfold evalReshape
-  have hProd : shapeProd (#[k, m, 1] : Array Nat).toList = shapeProd (transposeShape x.shape #[0, 2, 1]) := by
-    rw [hTr1]; simp [shapeProd]
-  have hPosArr : (#[k, m, 1] : Array Nat).all (· > 0) = true := by
-    rw [Array.all_eq_true]; intro i hi; have : i < 3 := hi
-    match i with | 0 => simp [hk] | 1 => simp [hm] | 2 => simp
-  rw [dite_eq_left hProd, ite_eq_left hPosArr]
-  apply congrArg some
-  apply tensorVal_ext_u16 (by simpa using hTr2.symm)
-  intro i h1 h2
-  have hiLt : i < k * m := by simpa [shapeProd] using h1
-  have hUnf1 : unflatten [1, k, m] i = [0, i / m, i % m] := by
-    simp [unflatten, shapeProd, Nat.div_eq_of_lt hiLt, Nat.mod_eq_of_lt hiLt]
-  have hUnf2 : unflatten [k, m, 1] i = [i / m, i % m, 0] := by
-    simp [unflatten, shapeProd, Nat.mod_one]
-  have hInv1 : invPerm #[0, 2, 1] = #[0, 2, 1] := by decide
-  have hInv2 : invPerm #[2, 1, 0] = #[2, 1, 0] := by decide
-  dsimp only
-  have hFlEq : flatIndex x.shape ((List.range x.shape.length).map fun a =>
-        (unflatten (transposeShape x.shape #[0, 2, 1]) i).getD ((invPerm #[0, 2, 1]).getD a 0) 0) =
-      flatIndex x.shape ((List.range x.shape.length).map fun a =>
-        (unflatten (transposeShape x.shape #[2, 1, 0]) i).getD ((invPerm #[2, 1, 0]).getD a 0) 0) := by
-    rw [hTr1, hTr2, hUnf1, hUnf2, hInv1, hInv2, hSh]
-    simp [List.range, List.range.loop, flatIndex, shapeProd]
-  simp only [hFlEq]
-
 theorem evalTranspose_3d_flat_id {x : TensorVal UInt16} {h m k : Nat} {perm : Array Nat}
     (hSh : x.shape = [h, m, k]) (hh : 0 < h) (hm : 0 < m) (hk : 0 < k)
     (hCase : (h = 1 ∧ (perm = #[1, 0, 2] ∨ perm = #[1, 2, 0])) ∨ (k = 1 ∧ perm = #[2, 0, 1])) :
@@ -4093,7 +3631,7 @@ theorem evalTranspose_3d_h1_120_via4d {x : TensorVal UInt16} {m k : Nat}
   have h1' : i < shapeProd t1.shape := by simpa [t1, shapeProd] using h1
   rw [← hT2Data i h1' (hProdT2 ▸ h1)]
 
-private theorem validPerm_size2 {perm : Array Nat} (hVal : isValidPerm perm = true) (hSz : perm.size = 2) :
+theorem validPerm_size2 {perm : Array Nat} (hVal : isValidPerm perm = true) (hSz : perm.size = 2) :
     perm = #[0, 1] ∨ perm = #[1, 0] := by
   have hL : perm.toList.length = 2 := by simpa using hSz
   rcases hEq : perm.toList with _ | ⟨a, _ | ⟨b, _ | _⟩⟩

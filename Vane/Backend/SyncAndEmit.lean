@@ -1666,6 +1666,51 @@ private def emitDmaViewTask
     plainWrites := plain, barWrites := barRecs, kernelRelocs := #[]
   }
 
+/-- Emit DRAM-backed source DMA and L2 staging registers for a PE task's `src1` or `src2` port. -/
+private def emitPeDramSrcRegs
+    (isSrc2 whole : Bool) (dims : TensorDims) (stageBase stripW totalTasks taskId depKind depDist : Nat)
+    (st : ResolvedStorage) : Except String (Array RegWrite × Array BarRegWrite) := do
+  let row := 2 * (if whole then alignUp dims.w 8 else min (alignUp dims.w 8) (max stripW 32))
+  let u := dims.c * row
+  let (slot, off, dmaRow, dmaPlane) := match st with
+    | .surface _ _ s bOff win _ =>
+      let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
+      (s, bOff + wOff, rSt, pSt)
+    | .dramScratch o _ =>
+      let rSt := alignUp (2 * dims.w) dmaLineBytes
+      (barSlotScratch, o, rSt, dims.h * rSt)
+    | .l2 _ _ => (0, 0, 0, 0)
+  let pfx := if isSrc2 then "src2" else "src1"
+  let mut plain : Array RegWrite := #[
+    { byteAddr := if isSrc2 then regSrc2Base else regSrc1Base, value := ← natToU32Checked stageBase s!"{pfx}Base" },
+    { byteAddr := if isSrc2 then regSrc2ChanStride else regSrc1ChanStride, value := ← natToU32Checked row s!"{pfx}ChanStride" },
+    { byteAddr := if isSrc2 then regSrc2RowStride else regSrc1RowStride, value := ← natToU32Checked u s!"{pfx}RowStride" },
+    { byteAddr := if isSrc2 then regSrc2RowBytesA else regSrc1RowBytesA, value := ← natToU32Checked u s!"{pfx}RowBytesA" },
+    { byteAddr := if isSrc2 then regSrc2RowBytesB else regSrc1RowBytesB, value := ← natToU32Checked u s!"{pfx}RowBytesB" },
+    { byteAddr := if isSrc2 then regSrc2DmaCfg else regSrc1DmaCfg, value := src1DmaCfgValue }
+  ]
+  if dims.h > 1 || totalTasks == 1 then
+    plain := plain.push {
+      byteAddr := if isSrc2 then regSrc2DmaRowStride else regSrc1DmaRowStride
+      value := ← natToU32Checked dmaRow s!"{pfx}DmaRowStride"
+    }
+  if dims.c > 1 || totalTasks == 1 then
+    plain := plain.push {
+      byteAddr := if isSrc2 then regSrc2DmaPlaneStride else regSrc1DmaPlaneStride
+      value := ← natToU32Checked dmaPlane s!"{pfx}DmaPlaneStride"
+    }
+  plain := plain.push { byteAddr := if isSrc2 then regSrc2Fmt else regSrc1Fmt, value := srcFmtWordP1 }
+  let wDep ← encodeSrcDepMulti s!"{pfx}Dep" taskId depKind depDist
+  let barRecs : Array BarRegWrite := #[
+    {
+      baseByteAddr := if isSrc2 then regSrc2BaseLo else regSrc1BaseLo
+      barSlot := slot
+      values := #[← natToU32Checked off s!"{pfx}BaseLo", 0]
+    },
+    { baseByteAddr := if isSrc2 then regSrc2Dep else regSrc1Dep, barSlot := barSlotConfigZero, values := #[wDep] }
+  ]
+  pure (plain, barRecs)
+
 /-- Emitter 5: `AneOp.pe` (unary, binary broadcast, PE pool, PE reduce). -/
 private def emitPeTask
     (target : Target) (totalTasks : Nat) (buffers : Array BufferStorage)
@@ -1720,34 +1765,10 @@ private def emitPeTask
         { byteAddr := regSrc1RowStride, value := ← natToU32Checked (dims.c * l2Chs) "src1RowStride" }
       ]
     | st =>
-      let row1 := 2 * min (alignUp dims.w 8) (max stripW 32)
-      let u1 := dims.c * row1
-      let (slot, off, dmaRow, dmaPlane) := match st with
-        | .surface _ _ s bOff win _ =>
-          let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
-          (s, bOff + wOff, rSt, pSt)
-        | .dramScratch o _ =>
-          let rSt := alignUp (2 * dims.w) dmaLineBytes
-          (barSlotScratch, o, rSt, dims.h * rSt)
-        | .l2 _ _ => (0, 0, 0, 0)
-      plain := plain ++ #[
-        { byteAddr := regSrc1Base, value := ← natToU32Checked pp.src1StageBase "src1Base" },
-        { byteAddr := regSrc1ChanStride, value := ← natToU32Checked row1 "src1ChanStride" },
-        { byteAddr := regSrc1RowStride, value := ← natToU32Checked u1 "src1RowStride" },
-        { byteAddr := regSrc1RowBytesA, value := ← natToU32Checked u1 "src1RowBytesA" },
-        { byteAddr := regSrc1RowBytesB, value := ← natToU32Checked u1 "src1RowBytesB" },
-        { byteAddr := regSrc1DmaCfg, value := src1DmaCfgValue }
-      ]
-      if dims.h > 1 || totalTasks == 1 then
-        plain := plain.push { byteAddr := regSrc1DmaRowStride, value := ← natToU32Checked dmaRow "src1DmaRowStride" }
-      if dims.c > 1 || totalTasks == 1 then
-        plain := plain.push { byteAddr := regSrc1DmaPlaneStride, value := ← natToU32Checked dmaPlane "src1DmaPlaneStride" }
-      plain := plain.push { byteAddr := regSrc1Fmt, value := srcFmtWordP1 }
-      let wSrc1Dep ← encodeSrcDepMulti "src1Dep" taskId sync.src1DepKind sync.src1DepDist
-      barRecs := barRecs ++ #[
-        { baseByteAddr := regSrc1BaseLo, barSlot := slot, values := #[← natToU32Checked off "src1BaseLo", 0] },
-        { baseByteAddr := regSrc1Dep, barSlot := barSlotConfigZero, values := #[wSrc1Dep] }
-      ]
+      let (dp, db) ← emitPeDramSrcRegs false false dims pp.src1StageBase stripW totalTasks taskId
+        sync.src1DepKind sync.src1DepDist st
+      plain := plain ++ dp
+      barRecs := barRecs ++ db
 
     match pt.resStorage with
     | .l2 base _ =>
@@ -1836,34 +1857,10 @@ private def emitPeTask
       ]
     | st =>
       let whole1 := hw1.c == 1 && hw1.h == 1 && hw1.w > 1 && outDims.h > 1 && th < outDims.h
-      let row1 := 2 * (if whole1 then alignUp hw1.w 8 else min (alignUp hw1.w 8) (max stripW 32))
-      let u1 := hw1.c * row1
-      let (slot, off, dmaRow, dmaPlane) := match st with
-        | .surface _ _ s bOff win _ =>
-          let (wOff, rSt, pSt, _) := surfaceDmaWindow win hw1.c hw1.h hw1.w
-          (s, bOff + wOff, rSt, pSt)
-        | .dramScratch o _ =>
-          let rSt := alignUp (2 * hw1.w) dmaLineBytes
-          (barSlotScratch, o, rSt, hw1.h * rSt)
-        | .l2 _ _ => (0, 0, 0, 0)
-      plain := plain ++ #[
-        { byteAddr := regSrc1Base, value := ← natToU32Checked pp.src1StageBase "src1Base" },
-        { byteAddr := regSrc1ChanStride, value := ← natToU32Checked row1 "src1ChanStride" },
-        { byteAddr := regSrc1RowStride, value := ← natToU32Checked u1 "src1RowStride" },
-        { byteAddr := regSrc1RowBytesA, value := ← natToU32Checked u1 "src1RowBytesA" },
-        { byteAddr := regSrc1RowBytesB, value := ← natToU32Checked u1 "src1RowBytesB" },
-        { byteAddr := regSrc1DmaCfg, value := src1DmaCfgValue }
-      ]
-      if hw1.h > 1 || totalTasks == 1 then
-        plain := plain.push { byteAddr := regSrc1DmaRowStride, value := ← natToU32Checked dmaRow "src1DmaRowStride" }
-      if hw1.c > 1 || totalTasks == 1 then
-        plain := plain.push { byteAddr := regSrc1DmaPlaneStride, value := ← natToU32Checked dmaPlane "src1DmaPlaneStride" }
-      plain := plain.push { byteAddr := regSrc1Fmt, value := srcFmtWordP1 }
-      let wSrc1Dep ← encodeSrcDepMulti "src1Dep" taskId sync.src1DepKind sync.src1DepDist
-      barRecs := barRecs ++ #[
-        { baseByteAddr := regSrc1BaseLo, barSlot := slot, values := #[← natToU32Checked off "src1BaseLo", 0] },
-        { baseByteAddr := regSrc1Dep, barSlot := barSlotConfigZero, values := #[wSrc1Dep] }
-      ]
+      let (dp, db) ← emitPeDramSrcRegs false whole1 hw1 pp.src1StageBase stripW totalTasks taskId
+        sync.src1DepKind sync.src1DepDist st
+      plain := plain ++ dp
+      barRecs := barRecs ++ db
 
     match s2St with
     | .l2 base _ =>
@@ -1875,34 +1872,10 @@ private def emitPeTask
       ]
     | st =>
       let whole2 := hw2.c == 1 && hw2.h == 1 && hw2.w > 1 && outDims.h > 1 && th < outDims.h
-      let row2 := 2 * (if whole2 then alignUp hw2.w 8 else min (alignUp hw2.w 8) (max stripW 32))
-      let u2 := hw2.c * row2
-      let (slot, off, dmaRow, dmaPlane) := match st with
-        | .surface _ _ s bOff win _ =>
-          let (wOff, rSt, pSt, _) := surfaceDmaWindow win hw2.c hw2.h hw2.w
-          (s, bOff + wOff, rSt, pSt)
-        | .dramScratch o _ =>
-          let rSt := alignUp (2 * hw2.w) dmaLineBytes
-          (barSlotScratch, o, rSt, hw2.h * rSt)
-        | .l2 _ _ => (0, 0, 0, 0)
-      plain := plain ++ #[
-        { byteAddr := regSrc2Base, value := ← natToU32Checked pp.src2StageBase "src2Base" },
-        { byteAddr := regSrc2ChanStride, value := ← natToU32Checked row2 "src2ChanStride" },
-        { byteAddr := regSrc2RowStride, value := ← natToU32Checked u2 "src2RowStride" },
-        { byteAddr := regSrc2RowBytesA, value := ← natToU32Checked u2 "src2RowBytesA" },
-        { byteAddr := regSrc2RowBytesB, value := ← natToU32Checked u2 "src2RowBytesB" },
-        { byteAddr := regSrc2DmaCfg, value := src1DmaCfgValue }
-      ]
-      if hw2.h > 1 || totalTasks == 1 then
-        plain := plain.push { byteAddr := regSrc2DmaRowStride, value := ← natToU32Checked dmaRow "src2DmaRowStride" }
-      if hw2.c > 1 || totalTasks == 1 then
-        plain := plain.push { byteAddr := regSrc2DmaPlaneStride, value := ← natToU32Checked dmaPlane "src2DmaPlaneStride" }
-      plain := plain.push { byteAddr := regSrc2Fmt, value := srcFmtWordP1 }
-      let wSrc2Dep ← encodeSrcDepMulti "src2Dep" taskId sync.src2DepKind sync.src2DepDist
-      barRecs := barRecs ++ #[
-        { baseByteAddr := regSrc2BaseLo, barSlot := slot, values := #[← natToU32Checked off "src2BaseLo", 0] },
-        { baseByteAddr := regSrc2Dep, barSlot := barSlotConfigZero, values := #[wSrc2Dep] }
-      ]
+      let (dp, db) ← emitPeDramSrcRegs true whole2 hw2 pp.src2StageBase stripW totalTasks taskId
+        sync.src2DepKind sync.src2DepDist st
+      plain := plain ++ dp
+      barRecs := barRecs ++ db
 
     match pt.resStorage with
     | .l2 base _ =>

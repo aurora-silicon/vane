@@ -1,7 +1,7 @@
 module
 
 public import Vane.Backend.SyncAndEmit
-public import Vane.Spec.DagAneDesc
+import Vane.Backend.MemoryPlan
 
 public section
 
@@ -139,18 +139,6 @@ def StageInputLeafRef.toInputRef : StageInputLeafRef → StageInputRef
   | .graphInput gi => .graphInput gi
   | .stageOutput st out => .stageOutput st out
 
-/-- Consumer shape-sensitivity tier for runtime input `vid` on a single `AneNode`
-    (mirrors `Vane.Spec.dagNodeInputTier` identically). -/
-private def aneNodeInputTier (vid : ValueId) (nd : IRNode AneOp) : Nat :=
-  match nd.op with
-  | .pe (.pool ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
-  | .pe (.reduce ..) _ => if nd.inputs.getD 0 0 == vid then 2 else 0
-  | .neConv .. => if nd.inputs.getD 0 0 == vid then 1 else 0
-  | .neAct (.nePool ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
-  | .neAct (.channelReduce ..) => if nd.inputs.getD 0 0 == vid then 1 else 0
-  | .neMatmul .. => if nd.inputs.getD 1 0 == vid then 1 else 0
-  | _ => 0
-
 /-- Build physical runtime `StageInputRef`s for `stageProg` from its ordered logical runtime leaf
     references `logicalRtRefs`, matching `Vane.Spec.packRuntimeInputPlan` exactly.
     - When `logicalRtRefs.size <= avail` (`avail = 2` if `stageProg` has static constants, else `3`),
@@ -160,40 +148,10 @@ private def aneNodeInputTier (vid : ValueId) (nd : IRNode AneOp) : Nat :=
     (Static constant `.staticConst` ref is appended afterwards by `attachStageConstantsBlob`.) -/
 def packStageRuntimeInputRefs (stageProg : AneProgram)
     (logicalRtRefs : Array StageInputLeafRef) : Except String (Array StageInputRef) := do
-  let hasStatic := !stageProg.staticConsts.isEmpty
-  let avail := if hasStatic then 2 else 3
-  if logicalRtRefs.size <= avail then
+  let plan ← Vane.Backend.MemoryPlan.computeRuntimeInputPackPlan stageProg
+  if !plan.isPacked then
     pure (logicalRtRefs.map StageInputLeafRef.toInputRef)
   else
-    let plan ←
-      match Vane.Spec.extractMultiDagAne? stageProg with
-      | some desc =>
-        pure (Vane.Spec.packRuntimeInputPlan desc.inputs.toList desc.nodes.toList)
-      | none =>
-        -- Fallback for stages outside `MultiDagAneProgram` using identical tier/span/alignment order
-        let rtInps : Array (ValueId × String × TensorType) :=
-          stageProg.graph.inputs.filter fun e => !stageProg.staticConsts.any fun p => p.1 == e.1
-        let mut dagInps : List Vane.Spec.DagAneInput := []
-        for ii in [:rtInps.size] do
-          let (vid, _, ty) := rtInps[ii]!
-          let sh ← tensorTypeToShape4D ty s!"packStageRuntimeInputRefs: runtime input %{vid}"
-          if sh.n != 1 then
-            throw s!"packStageRuntimeInputRefs: non-N=1 runtime input %{vid}"
-          dagInps := dagInps ++ [{
-            id := vid
-            dims := { c := sh.c, h := sh.h, w := sh.w }
-            staticData? := none
-          }]
-        -- Synthesize tier-matching dummy nodes via `packRuntimeInputPlanList`
-        let dummyNodes : List Vane.Spec.DagAneNode :=
-          dagInps.filterMap fun di =>
-            let tier := stageProg.graph.nodes.foldl (fun acc nd => max acc (aneNodeInputTier di.id nd)) 0
-            if tier == 2 then
-              some (.pePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
-            else if tier == 1 then
-              some (.nePool di.id 0 di.dims di.dims 1 1 1 1 0 0 .max)
-            else none
-        pure (Vane.Spec.packRuntimeInputPlanList dagInps hasStatic dummyNodes)
     let mut out : Array StageInputRef := Array.mkEmpty (plan.dedicatedRtIdxs.length + 1)
     for rtIdx in plan.dedicatedRtIdxs do
       match logicalRtRefs[rtIdx]? with
@@ -911,19 +869,15 @@ private def validatePartitionableForMultiStage (prog : AneProgram) : Except Stri
       throw s!"partition: graph output[{oi}] (%{ov}) is a pass-through graph input with no producing node"
   pure dm
 
-private def compileStageList
+private def assemblePartitionedProgram
     (prog : AneProgram) (dm : DagMeta) (bounds : Array Nat)
-    (stripMode : StripMode) (allowSequenceWStrip : Bool)
-    (maxTasks? : Option Nat) : Except String PartitionedProgram := do
+    (resolveStage : SlicedStage → Except String (AneProgram × CompiledMachineProgram)) :
+    Except String PartitionedProgram := do
   let chainInputs ← buildChainInputs prog
   let (slicedStages, chainOuts) ← sliceAllStages prog bounds (some dm)
   let mut compiledStages : Array CompiledStage := Array.mkEmpty slicedStages.size
   for st in slicedStages do
-    let (finalAne, cm) ← match compileAneProgram st.program stripMode allowSequenceWStrip with
-      | .ok res => pure res
-      | .error err =>
-        throw s!"partition: {st.name} (nodes [{st.startIdx}, {st.endIdx})) failed to compile: {err}"
-    checkStageTaskCap cm maxTasks?
+    let (finalAne, cm) ← resolveStage st
     compiledStages := compiledStages.push {
       stageIdx := st.stageIdx
       name := st.name
@@ -943,6 +897,18 @@ private def compileStageList
     outputs := chainOuts
     constantsBlob := blob
   }
+
+private def compileStageList
+    (prog : AneProgram) (dm : DagMeta) (bounds : Array Nat)
+    (stripMode : StripMode) (allowSequenceWStrip : Bool)
+    (maxTasks? : Option Nat) : Except String PartitionedProgram :=
+  assemblePartitionedProgram prog dm bounds fun st => do
+    let (finalAne, cm) ← match compileAneProgram st.program stripMode allowSequenceWStrip with
+      | .ok res => pure res
+      | .error err =>
+        throw s!"partition: {st.name} (nodes [{st.startIdx}, {st.endIdx})) failed to compile: {err}"
+    checkStageTaskCap cm maxTasks?
+    pure (finalAne, cm)
 
 /-- Partition and compile an `AneProgram` with an optional per-stage task cap (`maxTasks?`).
     - `.off`: compile monolithically (`1` stage).
@@ -1048,31 +1014,10 @@ def compilePartitionedAneProgramWithMaxTasks
       let mut bounds : Array Nat := #[0]
       for (_, hi) in intervals do
         bounds := bounds.push hi
-      let chainInputs ← buildChainInputs prog
-      let (slicedStages, chainOuts) ← sliceAllStages prog bounds (some dm)
-      let mut compiledStages : Array CompiledStage := Array.mkEmpty slicedStages.size
-      for st in slicedStages do
+      assemblePartitionedProgram prog dm bounds fun st => do
         let some (finalAne, cm) := lookupCache cache (st.startIdx, st.endIdx)
           | throw s!"auto-partition: internal error: missing compiled stage [{st.startIdx}, {st.endIdx})"
-        compiledStages := compiledStages.push {
-          stageIdx := st.stageIdx
-          name := st.name
-          startIdx := st.startIdx
-          endIdx := st.endIdx
-          slicedProgram := st.program
-          aneProgram := finalAne
-          compiled := cm
-          inputRefs := st.inputRefs
-          outputs := st.outputs
-        }
-      let (finalStages, blob) := attachStageConstantsBlob compiledStages
-      pure {
-        target := prog.graph.target
-        inputs := chainInputs
-        stages := finalStages
-        outputs := chainOuts
-        constantsBlob := blob
-      }
+        pure (finalAne, cm)
 
 /-- Partition and compile an `AneProgram` under `mode` (`.off`, `.auto`, or `.stages k`). -/
 def compilePartitionedAneProgram
