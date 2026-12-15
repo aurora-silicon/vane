@@ -281,6 +281,14 @@ private def testDiskBundleWriters : IO TestResult := do
       for secFile in #["generic.bin", "operation.bin", "procedure.bin", "text-properties.bin"] do
         if ← (compiledDir / secFile).pathExists then
           throw (IO.userError s!"compiled: unexpected on-disk section file '{secFile}'")
+      -- Opt-in --emit-sections: writes the four sealed ABI v3 LOAD section files from vh.sections.
+      let sectionsDir := tmpDir / "compiled_with_sections"
+      let _ ← writeVerifiedUnifiedChain sectionsDir uc .semantic true
+      assertBinEq (sectionsDir / "program.hwx") vh.hwx "sections/program.hwx"
+      assertBinEq (sectionsDir / "generic.bin") vh.sections.generic "sections/generic.bin"
+      assertBinEq (sectionsDir / "operation.bin") vh.sections.operation "sections/operation.bin"
+      assertBinEq (sectionsDir / "procedure.bin") vh.sections.procedure "sections/procedure.bin"
+      assertBinEq (sectionsDir / "text-properties.bin") vh.sections.textProperties "sections/text-properties.bin"
     finally
       IO.FS.removeDirAll tmpDir
 
