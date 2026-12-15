@@ -214,10 +214,10 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   have hLowerUnf := hLowerOnnx
   unfold lowerOnnxToCore at hLowerUnf
   obtain ⟨opset, hOpsetOk, hL00⟩ := except_bind_ok hLowerUnf
-  obtain ⟨⟨initSpecs, int64Inits⟩, hInitSpecs, hL0⟩ := except_bind_ok hL00
+  obtain ⟨⟨initSpecs, int64Inits, quantInits⟩, hInitSpecs, hL0⟩ := except_bind_ok hL00
   obtain ⟨inSpecs, hInSpecs, hL1⟩ := except_bind_ok hL0
   obtain ⟨hOutsNonEmpty, hL2⟩ := except_ite_throw_ok hL1
-  obtain ⟨⟨nvF, mpF, coreNodes⟩, hNodesLower, hL3⟩ := except_bind_ok hL2
+  obtain ⟨⟨nvF, mpF, deqMpF, coreNodes⟩, hNodesLower, hL3⟩ := except_bind_ok hL2
   obtain ⟨coreOutputs, hOutsResolve, hL4⟩ := except_bind_ok hL3
   obtain ⟨⟨⟩, hValG0, hPureG0⟩ := except_bind_ok hL4
   cases hPureG0
@@ -356,12 +356,16 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   simp only [List.reverse_nil, List.nil_append] at hInitRev
 
   have hInitNodup : (initSpecs.toList.map (·.name)).Nodup :=
-    extractOnnxAllInitSpecs_nodup hInitSpecs
+    extractOnnxAllInitSpecsWithQuant_nodup hInitSpecs
 
-  obtain ⟨envOnnxFinal, envCoreFinal, newNodes, hNodesEq, hEvalOnnxNodes, hEvalCoreOnnxNodes,
-    hRelFinal, hNNNodes⟩ :=
-    lowerOnnxNodes_sim opset initSpecs.toList int64Inits model.graph.nodes.toList resInit.1 nvF resInit.2.1 mpF resInit.2.2 coreNodes
-      (buildOnnxInitEnv initSpecs.toList envOnnx0) envCore1Q hNodesLower hRel1
+  have hDeqRelInit : DeqEnvRel resInit.1 [] [] envCore1Q :=
+    ⟨fun _ => rfl, fun _ _ h => by cases h⟩
+
+  obtain ⟨envOnnxFinal, _, envCoreFinal, newNodes, hNodesEq, hEvalOnnxNodes, hEvalCoreOnnxNodes,
+    hRelFinal, _, hNNNodes⟩ :=
+    lowerOnnxNodes_sim opset initSpecs.toList int64Inits quantInits model.graph.nodes.toList
+      resInit.1 nvF resInit.2.1 mpF [] deqMpF resInit.2.2 coreNodes
+      (buildOnnxInitEnv initSpecs.toList envOnnx0) [] envCore1Q hNodesLower hRel1 hDeqRelInit
       (buildOnnxInitEnv_initEnvMatch initSpecs.toList envOnnx0 hInitNodup)
   have hCoreNodesSplit : coreNodes = initNodes ++ newNodes := by
     rw [hNodesEq, hInitRev]
@@ -449,8 +453,8 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
-    apply evalOnnxBytes_of_extended hParse hOpsetOk
-    unfold evalOnnxGraphExtended
+    apply evalOnnxBytes_of_quant hParse hOpsetOk
+    unfold evalOnnxGraphQuant
     simp only [bind, Except.bind, hInitSpecs, hInSpecs, hOutsNonEmpty, Bool.false_eq_true, ↓reduceIte,
       hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
 
