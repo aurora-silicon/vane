@@ -109,12 +109,21 @@ def chooseConvTaskPlan
     if eff == .depthwise && sh.cout >= 16 then #[4]
     else Array.ofFn (n := maxF + 1) fun step => maxF - step.val
 
+  -- Prefer fat=1 (256-pixel strips when shPref=0, reducing horizontal strip count)
+  -- and, on H16 DRAM-backed 3x3 convolutions, prefer stripW=64 (matching H16 DMA/L2
+  -- tiling and closing the gap with mil-hwxc; H17 DRAM 3x3 prefers wider strips).
+  let shPrefsFor (fat : Nat) : Array Nat :=
+    if target == .h16 && !srcIsL2 && sh.kh == 3 && sh.kw == 3 then
+      if fat == 1 then #[2, 1, 0, 3, 4] else #[1, 0, 2, 3, 4]
+    else
+      #[0, 1, 2, 3, 4]
+
   for logNE in #[4, 3, 2, 1, 0] do
-    for fat in #[0, 1] do
+    for fat in #[1, 0] do
       for f in fCandidates do
         if f + fat <= logNE && (logNE - f - fat) <= 3 then
           if let some ocg := chooseConvOcg? target sh f then
-            for shPref in [:5] do
+            for shPref in shPrefsFor fat do
               let stripW := (128 <<< fat) >>> shPref
               if stripW >= 8 && stripW <= 256 then
                 let cMin := coverMin wo stripW fat
