@@ -502,11 +502,19 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
   ) "neOp base20 (bit 20) must be 1")
 
   -- Tamper 5a1: setting fused LUT bit 17 on an un-LUT'd quantized int8 chunk fails chunk size check
-  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 fused LUT bit 17 set without 128B LUT in quantized int8 rejected" (do
+  tasks := tasks.push (fun () => checkOk "m8a neg tamper: 0x4904 fused LUT bit 17 set without 128B LUT in quantized int8 rejected" (do
+    let fSz0 ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 (regChunkSize 0)
+    let origSz0 := (← readU32LE baseI8H17.hwx fSz0).toNat
     let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 17))
-  ) "quantized size 128B != expected 256B")
+    let expectedSubstr := s!"quantized size {origSz0}B != expected {origSz0 + 128}B"
+    match tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 17)) with
+    | .ok () => throw "expected verifier rejection, but succeeded"
+    | .error e =>
+      if (e.splitOn expectedSubstr).length <= 1 then
+        throw s!"expected error containing '{expectedSubstr}', got: {e}"
+      pure ()
+  ))
 
   -- Tamper 5a2: neOp relu=1 && lut=1 simultaneously set on quantized int8 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 relu=1 && lut=1 on quantized int8 rejected" (do

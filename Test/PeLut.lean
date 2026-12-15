@@ -299,9 +299,13 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "shMin")
 
   tasks := tasks.push (fun () => checkErr "m2 neg verifier: WU + F + fat != logNE rejected" (do
-    let wBad ← encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 1)]
+    let fOff ← findRegFileOffset baseConv.hwx baseConv.info regNeTile
+    let orig ← readU32LE baseConv.hwx fOff
+    let curWu := ((orig >>> 4) &&& 0x3).toNat
+    let badWu := if curWu < 3 then curWu + 1 else curWu - 1
+    let wBad := (orig &&& (~~~((0x3 : UInt32) <<< 4))) ||| (badWu.toUInt32 <<< 4)
     tamperRegAndVerify baseConv regNeTile wBad
-  ) "WU(1) + F(4) + fat(0) != logNE(4)")
+  ) "!= logNE(")
 
   -- 1x1 with wide3x3=1 or dwGroups
   tasks := tasks.push (fun () => checkErr "m2 neg verifier: 1x1 with wide3x3=1 rejected" (do
@@ -448,10 +452,20 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "minimum required")
 
   tasks := tasks.push (fun () => checkErr "m2 neg verifier: truncated stride-2 sparse chunk u24 length rejected" (do
-    -- Overwrite first block's u24 length in __KERN_0 (immediately after 2B bias of chunk 0) to exceed chunkSize
+    -- Overwrite block 0's u24 length in __KERN_0 (immediately after chunk 0's block-0 bias) to exceed chunkSize
     let some kSec := base3DenseS2.info.kernelSection
       | throw "missing __KERN_0"
-    let u24FileOff := kSec.offset.toNat + 2
+    let fCom ← findRegFileOffset base3DenseS2.hwx base3DenseS2.info regNeCommon
+    let fTile ← findRegFileOffset base3DenseS2.hwx base3DenseS2.info regNeTile
+    let fOff0 ← findRegFileOffset base3DenseS2.hwx base3DenseS2.info (regChunkOffset 0)
+    let f := (← decodeFieldChecked neCommonLayout (← readU32LE base3DenseS2.hwx fCom) "F").toNat
+    let ocg := (← decodeFieldChecked neTileLayout (← readU32LE base3DenseS2.hwx fTile) "ocg").toNat
+    let cOff0 := (← readU32LE base3DenseS2.hwx fOff0).toNat
+    let groups := (1 : Nat) <<< f
+    let blk := (1 : Nat) <<< ocg
+    let cout := base3DenseS2.shape.cout
+    let blk0 := if cout >= groups * blk then blk else cout / groups + (if cout % groups > 0 then 1 else 0)
+    let u24FileOff := kSec.offset.toNat + cOff0 + 2 * blk0
     let hwx1 ← putU8 base3DenseS2.hwx u24FileOff 0x00
     let hwx2 ← putU8 hwx1 (u24FileOff + 1) 0x80
     let hwx3 ← putU8 hwx2 (u24FileOff + 2) 0x00
@@ -1106,8 +1120,18 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
 
   tasks := tasks.push (fun () => checkErr "m3 neg verifier (fused sparse conv): corrupted sparse stream after 128B LUT rejected" (do
     let some kSec := baseFusedS2.info.kernelSection | throw "missing __KERN_0"
-    -- Chunk 0 starts with 128B LUT, then 2B bias, then u24 sparse length header at +130
-    let u24Off := kSec.offset.toNat + 128 + 2
+    -- Chunk 0 starts with 128B LUT, then block-0 bias (2 * blk0 bytes), then u24 sparse length header
+    let fCom ← findRegFileOffset baseFusedS2.hwx baseFusedS2.info regNeCommon
+    let fTile ← findRegFileOffset baseFusedS2.hwx baseFusedS2.info regNeTile
+    let fOff0 ← findRegFileOffset baseFusedS2.hwx baseFusedS2.info (regChunkOffset 0)
+    let f := (← decodeFieldChecked neCommonLayout (← readU32LE baseFusedS2.hwx fCom) "F").toNat
+    let ocg := (← decodeFieldChecked neTileLayout (← readU32LE baseFusedS2.hwx fTile) "ocg").toNat
+    let cOff0 := (← readU32LE baseFusedS2.hwx fOff0).toNat
+    let groups := (1 : Nat) <<< f
+    let blk := (1 : Nat) <<< ocg
+    let cout := baseFusedS2.shape.cout
+    let blk0 := if cout >= groups * blk then blk else cout / groups + (if cout % groups > 0 then 1 else 0)
+    let u24Off := kSec.offset.toNat + cOff0 + 128 + 2 * blk0
     let h1 ← putU8 baseFusedS2.hwx u24Off 0x00
     let h2 ← putU8 h1 (u24Off + 1) 0x80
     let h3 ← putU8 h2 (u24Off + 2) 0x00

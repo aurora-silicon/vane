@@ -387,9 +387,18 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
     expectErrorContains "qlut-tamper-machine-lut-reserved" "reserved"
       (Machine.runProgram hwxBadLutRes infoBadLutRes inSurf4)
 
-    -- 5d. Mismatched 128B LUT across active/replicated chunks (modify a valid y-entry in chunk 1 only)
-    let fOff1 ← findM5aTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkOffset 1)
-    let cOff1 := (← readU32LE cmI8.hwx fOff1).toNat
+    -- 5d. Mismatched 128B LUT across active/replicated chunks (modify a valid y-entry in the second active chunk only)
+    let mut secondChunkOff? : Option Nat := none
+    for s in [1:16] do
+      if secondChunkOff?.isNone then
+        match findM5aTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkOffset s) with
+        | .ok fOffS =>
+          let cOffS := (← readU32LE cmI8.hwx fOffS).toNat
+          if cOffS != cOff0 then
+            secondChunkOff? := some cOffS
+        | .error _ => pure ()
+    let some cOff1 := secondChunkOff?
+      | throw "expected a second active chunk slot with distinct offset on int8+gelu"
     let lut1Base := kSecI8.offset.toNat + cOff1
     -- Flip bit 0 of y[0] (offset 0x10) in chunk 1: still a valid finite fp16 LUT, but differs from chunk 0!
     let origY0 ← readU32LE cmI8.hwx (lut1Base + 0x10)

@@ -819,9 +819,11 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
     tamperRegAndVerify baseConv regNeTile 0x00000040
   ) "reserved")
 
-  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered neTile ocg=5 (F=4, fat=0)" (do
-    -- Set ocg=5, fat=0, WU=0 on 0x40 (neTile)
-    tamperRegAndVerify baseConv regNeTile 0x00000005
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered neTile ocg=5 rejected" (do
+    -- Set ocg=5 (bits [2:0]) while preserving the emitted fat/WU fields on 0x40 (neTile)
+    let fOff ← findRegFileOffset baseConv.hwx baseConv.info regNeTile
+    let orig ← readU32LE baseConv.hwx fOff
+    tamperRegAndVerify baseConv regNeTile ((orig &&& (~~~(0x7 : UInt32))) ||| 5)
   ) "ocg=5")
 
   tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered chunk slot disabled while size written" (do
