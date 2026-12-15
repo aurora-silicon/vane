@@ -2583,7 +2583,7 @@ theorem evalOnnxBytes_of_quant {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
       | ok outs3 =>
         exact congrArg Except.ok (evalOnnxGraphExtended_ok_eq_quant hExt hEval)
       | error _ =>
-        exact hEval
+        simp [hEval]
 
 -- ============================================================================
 -- Shared Step Composition Helpers

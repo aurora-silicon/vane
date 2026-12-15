@@ -29,6 +29,14 @@ Supported operators & features (added via Lane A spec commits):
   (`1×1` / `3×3`, dense stride-1, `groups = 1`, `dilations = [1, 1]`, optional FP16 bias) and
   static `Gemm` (`transA = 0`, `transB = 1`, `alpha = 1.0`, `beta = 1.0`, `A:[1, Cin]`,
   `B:[Cout, Cin]`, optional FP16 bias) via `evalCoreDeqVal` + `evalCoreConvQuantVal`.
+- Static `Cast` (`UINT8` / `UINT4` → `INT64`, `to = 7`, optional `saturate ∈ {0, 1}` for
+  opset ≥ 19, opset ≥ 21 for `UINT4`): promotes compact unsigned quantized weight index
+  initializers into `OnnxInt64InitMap` for palettized `Gather`.
+- Palettized `Gather` (`data` = 1D finite FP16 codebook of length `2^b` for `b ∈ {1, 2, 4, 6, 8}`,
+  `indices` = static `INT64` initializer or static `Cast` output of shape `[Cout, Cin, kH, kW]`
+  with `1×1`/`3×3` kernel or `[Cout, Cin]`, `axis ∈ {0, -1}`, every index in `[0, 2^b)`):
+  pure zero-`Float` palettized weight lookup (`pal1`/`pal2`/`pal4`/`pal6`/`pal8`) into
+  `OnnxDeqWeightMap`, consumed by native quantized `Conv` and static `Gemm`.
 - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`: `NaN → NaN`, `-0.0`/negative → `+0.0`).
 - `Clip`: exact IEEE-754 binary16 `Clip(X, min, max)` with rank-0 FP16 scalar bounds (`onnxFp16Clip`).
 - `Sigmoid`: exact ANE NE LUT FP16 sigmoid (`evalCoreLutVal (.lut .sigmoid)` on 4D `[1, C, H, W]` or
@@ -3282,6 +3290,228 @@ def evalOnnxGraphQuant (opset : Int) (g : OnnxGraph)
   let outs ← collectOnnxOutputs envFinal g.outputs.toList
   pure outs.toArray
 
+-- ============================================================================
+-- 7. Palettized Weight Semantics (Static `Cast` `UINT8`/`UINT4` → `INT64` + `Gather`)
+-- ============================================================================
+
+/-- Parse and validate ONNX `Cast` attributes for static `UINT8`/`UINT4` → `INT64` conversion:
+    required INT `to = 7` (`onnxInt64`) and optional INT `saturate ∈ {0, 1}` (allowed only when
+    `opset >= 19`). Rejects missing, duplicate, or unknown attributes and other target dtypes. -/
+def parseOnnxCastAttrsAux (opset : Int) (seenTo seenSat : Bool) :
+    List OnnxAttribute → Except String Unit
+  | [] =>
+    if seenTo then .ok ()
+    else .error "Cast: missing required 'to' attribute"
+  | a :: rest =>
+    match a.name with
+    | "to" =>
+      if seenTo then
+        .error "Cast: duplicate 'to' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Cast: 'to' must have INT type"
+      else if a.i != (onnxInt64 : Int) then
+        .error s!"Cast: unsupported target dtype to={a.i} (only INT64=7 supported)"
+      else
+        parseOnnxCastAttrsAux opset true seenSat rest
+    | "saturate" =>
+      if opset < 19 then
+        .error s!"Cast: 'saturate' attribute requires opset >= 19, got {opset}"
+      else if seenSat then
+        .error "Cast: duplicate 'saturate' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Cast: 'saturate' must have INT type"
+      else if a.i != 0 && a.i != 1 then
+        .error s!"Cast: unsupported saturate={a.i} (expected 0 or 1)"
+      else
+        parseOnnxCastAttrsAux opset seenTo true rest
+    | other =>
+      .error s!"Cast: unsupported attribute '{other}'"
+
+/-- Parse and validate ONNX `Cast` attributes (`to = INT64`, optional `saturate ∈ {0, 1}` for
+    `opset >= 19`). -/
+def parseOnnxCastAttrs (opset : Int) (attrs : List OnnxAttribute) : Except String Unit :=
+  parseOnnxCastAttrsAux opset false false attrs
+
+/-- Evaluate one static ONNX `Cast` node promoting a compact unsigned quantized initializer
+    (`UINT8` or `UINT4`, requiring `opset >= 21` for `UINT4`) to an `INT64` index tensor in
+    `OnnxInt64InitMap` for palettized `Gather`. Pure zero-`Float`. -/
+def evalOnnxCastQuantToInt64 (opset : Int) (int64Inits : OnnxInt64InitMap)
+    (quantInits : OnnxQuantInitMap) (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap)
+    (nd : OnnxNode) : Except String OnnxInt64InitMap := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Cast expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxCastAttrs opset nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Cast output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome ||
+     (onnxQuantInitLookup quantInits outName).isSome || (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some qInit := onnxQuantInitLookup quantInits inName
+    | throw s!"evalOnnxNode: Cast input '{inName}' must be a static quantized UINT8/UINT4 initializer"
+  if qInit.format != .uint8 && qInit.format != .uint4 then
+    throw s!"evalOnnxNode: Cast to INT64 expects UINT8 or UINT4 input, got {qInit.format.name}"
+  if qInit.format == .uint4 && opset < 21 then
+    throw s!"evalOnnxNode: Cast from UINT4 requires opset >= 21, got {opset}"
+  let vals : Array Int :=
+    Array.ofFn (n := shapeProd qInit.shape) fun i => ((qInit.codes.data.getD i.val 0).toNat : Int)
+  pure ((outName, {
+    name := outName
+    shape := qInit.shape
+    values := vals
+    valuesSize := Array.size_ofFn
+  }) :: int64Inits)
+
+/-- Parse and validate ONNX `Gather` attributes (optional INT `axis`, default `0`). Rejects
+    duplicate or unknown attributes. -/
+def parseOnnxGatherAxisAux (seen : Bool) (axis : Int) : List OnnxAttribute → Except String Int
+  | [] => .ok axis
+  | a :: rest =>
+    if a.name == "axis" then
+      if seen then .error "Gather: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Gather: 'axis' must have INT type"
+      else parseOnnxGatherAxisAux true a.i rest
+    else
+      .error s!"Gather: unsupported attribute '{a.name}'"
+
+/-- Parse and validate ONNX `Gather` `axis` attribute for a 1D codebook (`axis ∈ {0, -1}`). -/
+def parseOnnxGatherAxis (attrs : List OnnxAttribute) : Except String Unit := do
+  let axis ← parseOnnxGatherAxisAux false 0 attrs
+  let axNorm := if axis < 0 then axis + 1 else axis
+  if axNorm != 0 then
+    throw s!"Gather: axis={axis} out of range for 1D codebook (expected 0 or -1)"
+  pure ()
+
+/-- Map a supported palettized codebook length (`2^b` for `b ∈ {1, 2, 4, 6, 8}`) to `some b`,
+    returning `none` for any unsupported length. -/
+def palBitsOfCodebookLen? : Nat → Option Nat
+  | 2 => some 1
+  | 4 => some 2
+  | 16 => some 4
+  | 64 => some 6
+  | 256 => some 8
+  | _ => none
+
+/-- Evaluate one static palettized ONNX `Gather(data = FP16[2^b], indices = INT64[...], axis = 0)`
+    node into the quantized weight side-environment `OnnxDeqWeightMap` (`pal1`/`pal2`/`pal4`/
+    `pal6`/`pal8`). Pure zero-`Float`. -/
+def evalOnnxGatherPal (fp16Inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (quantInits : OnnxQuantInitMap) (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap)
+    (nd : OnnxNode) : Except String OnnxDeqWeightMap := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Gather expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxGatherAxis nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let idxName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Gather output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome ||
+     (onnxQuantInitLookup quantInits outName).isSome || (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some dataSpec := onnxFp16InitLookup fp16Inits dataName
+    | throw s!"evalOnnxNode: Gather codebook '{dataName}' must be a static FP16 initializer"
+  let (numEntries, wBits) ←
+    match dataSpec.shape with
+    | [n] =>
+      match palBitsOfCodebookLen? n with
+      | some b => pure (n, b)
+      | none =>
+        throw s!"evalOnnxNode: Gather codebook length {n} unsupported (expected 2, 4, 16, 64, or 256)"
+    | other =>
+      throw s!"evalOnnxNode: Gather expects 1D FP16 codebook [2^b], got {other}"
+  let palWords := f16BytesToWords dataSpec.fp16Bytes
+  if palWords.size != numEntries then
+    throw s!"evalOnnxNode: Gather codebook word count {palWords.size} != {numEntries}"
+  if !palWords.all f16IsFinite then
+    throw s!"evalOnnxNode: Gather codebook '{dataName}' contains non-finite FP16 entry"
+  let some idxSpec := onnxInt64EnvLookup int64Inits idxName
+    | throw s!"evalOnnxNode: Gather indices '{idxName}' must be a static INT64 initializer or Cast output"
+  let (cout, cin, kh, kw) ←
+    match idxSpec.shape with
+    | [cout, cin, kh, kw] =>
+      if cout == 0 || cin == 0 then
+        throw s!"evalOnnxNode: Gather 4D indices shape {idxSpec.shape} must have positive dims"
+      else if (kh == 1 && kw == 1) || (kh == 3 && kw == 3) then
+        pure (cout, cin, kh, kw)
+      else
+        throw s!"evalOnnxNode: Gather 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
+    | [cout, cin] =>
+      if cout == 0 || cin == 0 then
+        throw s!"evalOnnxNode: Gather 2D indices shape {idxSpec.shape} must have positive dims"
+      else
+        pure (cout, cin, 1, 1)
+    | other =>
+      throw s!"evalOnnxNode: Gather expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] indices, got {other}"
+  if !idxSpec.values.all (fun v => decide (0 ≤ v) && decide (v < (numEntries : Int))) then
+    throw s!"evalOnnxNode: Gather indices '{idxName}' contain value out of codebook range [0, {numEntries})"
+  let codes : ByteArray := ByteArray.mk (idxSpec.values.map fun v => v.toNat.toUInt8)
+  let qSpec : QuantWeightSpec := {
+    format := .pal wBits
+    codes := codes
+    scales := #[]
+    zeroPoints := none
+    palette := palWords
+    scalePexp := 0
+    storedScales := #[]
+    forcedBiasShift? := none
+  }
+  let some qWeights := extractQuantConvWeights? qSpec cout cin (kh * kw)
+    | throw s!"evalOnnxNode: Gather palettized weight extraction failed for '{outName}'"
+  pure ((outName, { shape := idxSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv)
+
+/-- Evaluate a single ONNX graph node with model default-domain `opset` version, static FP16 /
+    `INT64` / quantized initializer tables, and the dequantized weight side-environment `deqEnv`
+    (supporting static `Cast` `UINT8`/`UINT4` → `INT64`, palettized `Gather`, and all operators in
+    `evalOnnxNodeQuant`). -/
+def evalOnnxNodeQuantPal (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) :
+    Except String (OnnxValEnv × OnnxInt64InitMap × OnnxDeqWeightMap) := do
+  if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+    throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+  checkOutputsDisjointFromQuant quantInits nd.outputs.toList
+  checkOutputsDisjointFromDeq deqEnv nd.outputs.toList
+  match nd.opType with
+  | "Cast" =>
+    let int64Inits' ← evalOnnxCastQuantToInt64 opset int64Inits quantInits env deqEnv nd
+    pure (env, int64Inits', deqEnv)
+  | "Gather" =>
+    let deqEnv' ← evalOnnxGatherPal fp16Inits int64Inits quantInits env deqEnv nd
+    pure (env, int64Inits, deqEnv')
+  | _ =>
+    let (env', deqEnv') ← evalOnnxNodeQuant opset fp16Inits int64Inits quantInits env deqEnv nd
+    pure (env', int64Inits, deqEnv')
+
+/-- Evaluate a topological list of ONNX nodes sequentially under `evalOnnxNodeQuantPal`. -/
+def evalOnnxNodesQuantPal (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) :
+    List OnnxNode → Except String (OnnxValEnv × OnnxInt64InitMap × OnnxDeqWeightMap)
+  | [] => .ok (env, int64Inits, deqEnv)
+  | nd :: rest => do
+    let (env', int64Inits', deqEnv') ←
+      evalOnnxNodeQuantPal opset fp16Inits int64Inits quantInits env deqEnv nd
+    evalOnnxNodesQuantPal opset fp16Inits int64Inits' quantInits env' deqEnv' rest
+
+/-- Whole-graph FP16 + quantized + palettized-weight ONNX semantics on a decoded `OnnxGraph`
+    across all supported operators (including `DequantizeLinear`, static `Cast` `UINT8`/`UINT4` →
+    `INT64`, palettized `Gather`, and quantized/palettized `Conv` / `Gemm`). -/
+def evalOnnxGraphQuantPal (opset : Int) (g : OnnxGraph)
+    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
+  let (fp16Inits, int64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
+  let inSpecs ← extractOnnxInputSpecs g
+  if g.outputs.isEmpty then
+    throw "evalOnnxGraph: graph has 0 outputs"
+  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
+  let env0 := buildOnnxInitEnv fp16Inits.toList envIn
+  let (envFinal, _, _) ←
+    evalOnnxNodesQuantPal opset fp16Inits.toList int64Inits quantInits env0 [] g.nodes.toList
+  let outs ← collectOnnxOutputs envFinal g.outputs.toList
+  pure outs.toArray
+
 /-- Helper validating `ModelProto.opset_import` entries structurally and returning the single
     validated default-domain (`""` / `"ai.onnx"`) opset version (`>= 7`). -/
 def extractDefaultOnnxOpsetGo (found? : Option Int) : List OnnxOpsetImport → Except String Int
@@ -3348,6 +3578,9 @@ def evalOnnxBytes (rawOnnx : ByteArray) (_opts : CompileOnnxOpts)
     | .error _ =>
       match evalOnnxGraphExtended opset model.graph inputs with
       | .ok outs => .ok outs
-      | .error _ => evalOnnxGraphQuant opset model.graph inputs
+      | .error _ =>
+        match evalOnnxGraphQuant opset model.graph inputs with
+        | .ok outs => .ok outs
+        | .error _ => evalOnnxGraphQuantPal opset model.graph inputs
 
 end Vane.Spec
