@@ -1363,176 +1363,67 @@ theorem lowerOnnxNodes_sim
           exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
             (by rw [hOp, hStr]; decide) (fun _ => hQF)
             (lowerGemm_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit) hDeqRel hInit hTail ih
-      · dsimp only at hS1
+      · rename_i hNotCast hNotGather hNotDeq hNotConv hNotGemm
+        dsimp only at hS1
+        have finishStd {k : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp))}
+            (hBind : (k >>= fun p => pure (p.1, p.2.1, int64Inits, deqMp, p.2.2)) =
+              .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
+            (hSim : k = .ok (nv1, mp1, coreNds) →
+              LowerExtNodeResult opset int64Inits nd nextVid nv1 mp mp1 coreNds envOnnx envCore) :
+            LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
+              nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
+          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hBind
+          cases hPure
+          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
+            (fun h => hNotDeq (hOp.symm.trans h))
+            (fun h => h.elim (fun h => absurd (hOp.symm.trans h) hNotConv) (fun h => absurd (hOp.symm.trans h) hNotGemm))
+            (hSim hL) hDeqRel hInit hTail ih
+        have ctxSimple {s : String} (hEq : nd.opType = s)
+            (hNR : s ≠ "Reshape") (hNS : s ≠ "Slice") :
+            evalOnnxNodeWithContext opset int64Inits envOnnx nd = evalOnnxNode envOnnx nd := by
+          unfold evalOnnxNodeWithContext
+          simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj]
+          split
+          · rename_i hC; exact absurd (hEq.symm.trans hC) hNR
+          · rename_i hC; exact absurd (hEq.symm.trans hC) hNS
+          · rfl
         split at hS1
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerRelu_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerClip_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerSigmoid_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerHardSigmoid_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerHardSwish_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerGelu_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerReciprocal_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerSqrt_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerOnnxPeBinary_sim (Or.inl rfl)
-              (by unfold evalOnnxNodeWithContext
-                  simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
-                  unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte]; rfl)
-              hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerOnnxPeBinary_sim (Or.inr (Or.inl rfl))
-              (by unfold evalOnnxNodeWithContext
-                  simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
-                  unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte]; rfl)
-              hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerOnnxPeBinary_sim (Or.inr (Or.inr (Or.inl rfl)))
-              (by unfold evalOnnxNodeWithContext
-                  simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
-                  unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte]; rfl)
-              hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerOnnxPeBinary_sim (Or.inr (Or.inr (Or.inr rfl)))
-              (by unfold evalOnnxNodeWithContext
-                  simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
-                  unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte]; rfl)
-              hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerGlobalAveragePool_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerReduceMean_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerSoftmax_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerLayerNorm_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerPool_sim (kind := .max)
-              (by unfold evalOnnxNodeWithContext
-                  simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
-                  unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte]; rfl)
-              hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerPool_sim (kind := .avg)
-              (by unfold evalOnnxNodeWithContext
-                  simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj, hOp, hStr]
-                  unfold evalOnnxNode; simp only [hDomOk, hOp, hStr, Bool.false_eq_true, ↓reduceIte]; rfl)
-              hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerFlatten_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerConcat_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerReshape_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerTranspose_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerSlice_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
-        · rename_i hStr
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun h => by rcases h with h | h <;> rw [hOp, hStr] at h <;> exact absurd h (by decide))
-            (lowerMatMul_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit) hDeqRel hInit hTail ih
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerRelu_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerClip_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerSigmoid_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerHardSigmoid_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerHardSwish_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerGelu_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerReciprocal_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerSqrt_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inl rfl)
+            (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
+            hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inr (Or.inl rfl))
+            (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
+            hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inr (Or.inr (Or.inl rfl)))
+            (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
+            hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inr (Or.inr (Or.inr rfl)))
+            (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
+            hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerGlobalAveragePool_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerReduceMean_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerSoftmax_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerLayerNorm_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerPool_sim (kind := .max)
+            (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
+            hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerPool_sim (kind := .avg)
+            (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
+            hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerFlatten_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerConcat_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerReshape_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerTranspose_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerSlice_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStd hS1 (fun hL => lowerMatMul_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit)
         · cases hS1
 
 theorem resolveOnnxOutputs_sim

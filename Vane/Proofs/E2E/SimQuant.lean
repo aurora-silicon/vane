@@ -373,262 +373,46 @@ private theorem evalCoreConvQuantVal_exists_of_geom
   · rename_i hContra
     exact False.elim (hContra inD outD .none hIn hOut rfl)
 
-private theorem resolveOnnxConv_quant_props
-    {attrs : OnnxConvAttrs} {xShape : List Nat} {cout cinW kh kw : Nat}
-    {bShape? : Option (List Nat)} {rc : ResolvedOnnxConv}
-    (hRes : resolveOnnxConv attrs xShape [cout, cinW, kh, kw] bShape? = .ok rc)
-    (hGrp1 : rc.groups = 1) (hSy1 : rc.sy = 1) (hSx1 : rc.sx = 1) :
-    ∃ (hin win pt pl : Nat) (outD : TensorDims),
-      xShape = [1, cinW, hin, win] ∧
-      0 < cinW ∧ 0 < hin ∧ 0 < win ∧ 0 < cout ∧
-      rc.kh = kh ∧ rc.kw = kw ∧
-      logicalToDims? xShape = some { c := cinW, h := hin, w := win } ∧
-      logicalToDims? rc.outShape = some outD ∧
-      outD.c = cout ∧
-      convShapePairOk xShape rc.outShape kh kw 1 1 rc.pads 1 = true ∧
-      checkCoreConvGeom? { c := cinW, h := hin, w := win } outD kh kw 1 1 rc.pads 1 =
-        some (pt, pl, false) ∧
-      (∀ bSh, bShape? = some bSh → bSh = [cout]) := by
-  unfold resolveOnnxConv at hRes
-  cases hX : xShape with
-  | nil => rw [hX] at hRes; cases hRes
-  | cons x0 xs1 =>
-    cases x0 with
-    | zero => rw [hX] at hRes; cases hRes
-    | succ x0' =>
-      cases x0' with
-      | succ _ => rw [hX] at hRes; cases hRes
-      | zero =>
-        cases xs1 with
-        | nil => rw [hX] at hRes; cases hRes
-        | cons cin xs2 =>
-          cases xs2 with
-          | nil => rw [hX] at hRes; cases hRes
-          | cons hin xs3 =>
-            cases xs3 with
-            | nil => rw [hX] at hRes; cases hRes
-            | cons win xs4 =>
-              cases xs4 with
-              | cons _ _ => rw [hX] at hRes; cases hRes
-              | nil =>
-                rw [hX] at hRes; dsimp only at hRes
-                obtain ⟨_, h1⟩ := except_ite_throw_ok hRes
-                have hAfterKS :
-                    (do
-                      let groups := attrs.group?.getD 1
-                      if groups == 0 || cin % groups != 0 || cout % groups != 0 || cinW != cin / groups then
-                        throw s!"Conv: invalid channel/group geometry cin={cin} cout={cout} cinW={cinW} group={groups}"
-                      if let some bSh := bShape? then
-                        if bSh != [cout] then
-                          throw s!"Conv: bias shape {bSh} != expected [{cout}]"
-                      let (sy, sx) := attrs.strides?.getD (1, 1)
-                      let (pt, pl, pb, pr) ←
-                        if attrs.autoPad == "NOTSET" then
-                          pure (attrs.pads?.getD (0, 0, 0, 0))
-                        else if attrs.pads?.isSome then
-                          throw s!"Conv: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
-                        else if attrs.autoPad == "VALID" then
-                          pure (0, 0, 0, 0)
-                        else
-                          let oh := (hin + sy - 1) / sy
-                          let ow := (win + sx - 1) / sx
-                          let padH := ((oh - 1) * sy + kh) - hin
-                          let padW := ((ow - 1) * sx + kw) - win
-                          if attrs.autoPad == "SAME_UPPER" then
-                            let pt := padH / 2
-                            let pl := padW / 2
-                            pure (pt, pl, padH - pt, padW - pl)
-                          else
-                            let pb := padH / 2
-                            let pr := padW / 2
-                            pure (padH - pb, padW - pr, pb, pr)
-                      if hin + pt + pb < kh || win + pl + pr < kw then
-                        throw s!"Conv: padded input ({hin}+{pt}+{pb}, {win}+{pl}+{pr}) smaller than kernel ({kh}, {kw})"
-                      let hout := (hin + pt + pb - kh) / sy + 1
-                      let wout := (win + pl + pr - kw) / sx + 1
-                      let outSh := [1, cout, hout, wout]
-                      let pads := #[pt, pl, pb, pr]
-                      let some inD := logicalToDims? [1, cin, hin, win]
-                        | throw s!"Conv: unsupported input shape {[1, cin, hin, win]}"
-                      let some outD := logicalToDims? outSh
-                        | throw s!"Conv: unsupported output shape {outSh}"
-                      let some (_, _, isDw) := checkCoreConvGeom? inD outD kh kw sy sx pads groups
-                        | throw s!"Conv: unsupported ANE NE conv geometry in={[1, cin, hin, win]} out={outSh} k=({kh},{kw}) s=({sy},{sx}) pads={pads.toList} group={groups}"
-                      let expectedCinW := if isDw then 1 else cin
-                      if cinW != expectedCinW then
-                        throw s!"Conv: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
-                      pure ({ kh := kh, kw := kw, sy := sy, sx := sx, pads := pads, groups := groups, outShape := outSh } : ResolvedOnnxConv) :
-                      Except String ResolvedOnnxConv) =
-                    Except.ok rc := by
-                  cases hKS : attrs.kernelShape? with
-                  | none => rw [hKS] at h1; exact h1
-                  | some ks =>
-                    rcases ks with ⟨khA, kwA⟩
-                    rw [hKS] at h1; dsimp only at h1
-                    exact (except_ite_throw_ok h1).2
-                obtain ⟨hGrpBad, h3⟩ := except_ite_throw_ok hAfterKS
-                have hAfterBias :
-                    (∀ bSh, bShape? = some bSh → bSh = [cout]) ∧
-                    (do
-                      let groups := attrs.group?.getD 1
-                      let (sy, sx) := attrs.strides?.getD (1, 1)
-                      let (pt, pl, pb, pr) ←
-                        if attrs.autoPad == "NOTSET" then
-                          pure (attrs.pads?.getD (0, 0, 0, 0))
-                        else if attrs.pads?.isSome then
-                          throw s!"Conv: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
-                        else if attrs.autoPad == "VALID" then
-                          pure (0, 0, 0, 0)
-                        else
-                          let oh := (hin + sy - 1) / sy
-                          let ow := (win + sx - 1) / sx
-                          let padH := ((oh - 1) * sy + kh) - hin
-                          let padW := ((ow - 1) * sx + kw) - win
-                          if attrs.autoPad == "SAME_UPPER" then
-                            let pt := padH / 2
-                            let pl := padW / 2
-                            pure (pt, pl, padH - pt, padW - pl)
-                          else
-                            let pb := padH / 2
-                            let pr := padW / 2
-                            pure (padH - pb, padW - pr, pb, pr)
-                      if hin + pt + pb < kh || win + pl + pr < kw then
-                        throw s!"Conv: padded input ({hin}+{pt}+{pb}, {win}+{pl}+{pr}) smaller than kernel ({kh}, {kw})"
-                      let hout := (hin + pt + pb - kh) / sy + 1
-                      let wout := (win + pl + pr - kw) / sx + 1
-                      let outSh := [1, cout, hout, wout]
-                      let pads := #[pt, pl, pb, pr]
-                      let some inD := logicalToDims? [1, cin, hin, win]
-                        | throw s!"Conv: unsupported input shape {[1, cin, hin, win]}"
-                      let some outD := logicalToDims? outSh
-                        | throw s!"Conv: unsupported output shape {outSh}"
-                      let some (_, _, isDw) := checkCoreConvGeom? inD outD kh kw sy sx pads groups
-                        | throw s!"Conv: unsupported ANE NE conv geometry in={[1, cin, hin, win]} out={outSh} k=({kh},{kw}) s=({sy},{sx}) pads={pads.toList} group={groups}"
-                      let expectedCinW := if isDw then 1 else cin
-                      if cinW != expectedCinW then
-                        throw s!"Conv: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
-                      pure ({ kh := kh, kw := kw, sy := sy, sx := sx, pads := pads, groups := groups, outShape := outSh } : ResolvedOnnxConv) :
-                      Except String ResolvedOnnxConv) =
-                    Except.ok rc := by
-                  cases bShape? with
-                  | none => exact ⟨(fun _ h => by cases h), by simpa using h3⟩
-                  | some bSh =>
-                    obtain ⟨hBNe, h3'⟩ := except_ite_throw_ok h3
-                    exact ⟨(fun bSh' hEq => by cases hEq; simpa [bne_eq_false_iff_eq] using hBNe), h3'⟩
-                have hPads :
-                    ∃ pt pl pb pr : Nat,
-                      (do
-                        let groups := attrs.group?.getD 1
-                        let (sy, sx) := attrs.strides?.getD (1, 1)
-                        if hin + pt + pb < kh || win + pl + pr < kw then
-                          throw s!"Conv: padded input ({hin}+{pt}+{pb}, {win}+{pl}+{pr}) smaller than kernel ({kh}, {kw})"
-                        let hout := (hin + pt + pb - kh) / sy + 1
-                        let wout := (win + pl + pr - kw) / sx + 1
-                        let outSh := [1, cout, hout, wout]
-                        let pads := #[pt, pl, pb, pr]
-                        let some inD := logicalToDims? [1, cin, hin, win]
-                          | throw s!"Conv: unsupported input shape {[1, cin, hin, win]}"
-                        let some outD := logicalToDims? outSh
-                          | throw s!"Conv: unsupported output shape {outSh}"
-                        let some (_, _, isDw) := checkCoreConvGeom? inD outD kh kw sy sx pads groups
-                          | throw s!"Conv: unsupported ANE NE conv geometry in={[1, cin, hin, win]} out={outSh} k=({kh},{kw}) s=({sy},{sx}) pads={pads.toList} group={groups}"
-                        let expectedCinW := if isDw then 1 else cin
-                        if cinW != expectedCinW then
-                          throw s!"Conv: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
-                        pure ({ kh := kh, kw := kw, sy := sy, sx := sx, pads := pads, groups := groups, outShape := outSh } : ResolvedOnnxConv) :
-                        Except String ResolvedOnnxConv) =
-                      Except.ok rc := by
-                  have hP := hAfterBias.2
-                  by_cases hNS : (attrs.autoPad == "NOTSET") = true
-                  · simp only [hNS, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                    exact ⟨_, _, _, _, hP⟩
-                  · have hNSF : (attrs.autoPad == "NOTSET") = false := Bool.eq_false_iff.mpr hNS
-                    simp only [hNSF, Bool.false_eq_true, ↓reduceIte] at hP
-                    by_cases hPS : attrs.pads?.isSome = true
-                    · simp [hPS, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hP
-                    · have hPSF : attrs.pads?.isSome = false := Bool.eq_false_iff.mpr hPS
-                      simp only [hPSF, Bool.false_eq_true, ↓reduceIte] at hP
-                      by_cases hVal : (attrs.autoPad == "VALID") = true
-                      · simp only [hVal, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                        exact ⟨0, 0, 0, 0, hP⟩
-                      · have hValF : (attrs.autoPad == "VALID") = false := Bool.eq_false_iff.mpr hVal
-                        simp only [hValF, Bool.false_eq_true, ↓reduceIte] at hP
-                        by_cases hSU : (attrs.autoPad == "SAME_UPPER") = true
-                        · simp only [hSU, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                          exact ⟨_, _, _, _, hP⟩
-                        · have hSUF : (attrs.autoPad == "SAME_UPPER") = false := Bool.eq_false_iff.mpr hSU
-                          simp only [hSUF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                          exact ⟨_, _, _, _, hP⟩
-                obtain ⟨pt, pl, pb, pr, h5⟩ := hPads
-                rcases hSt : attrs.strides?.getD (1, 1) with ⟨sy, sx⟩
-                rw [hSt] at h5; dsimp only at h5
-                obtain ⟨_, h6⟩ := except_ite_throw_ok h5
-                cases hInD : logicalToDims? [1, cin, hin, win] with
-                | none => rw [hInD] at h6; cases h6
-                | some inD =>
-                  rw [hInD] at h6; dsimp only at h6
-                  cases hOutD : logicalToDims? [1, cout, (hin + pt + pb - kh) / sy + 1,
-                      (win + pl + pr - kw) / sx + 1] with
-                  | none => rw [hOutD] at h6; cases h6
-                  | some outD =>
-                    rw [hOutD] at h6; dsimp only at h6
-                    cases hGeom : checkCoreConvGeom? inD outD kh kw sy sx
-                        #[pt, pl, pb, pr] (attrs.group?.getD 1) with
-                    | none => rw [hGeom] at h6; cases h6
-                    | some cg =>
-                      rcases cg with ⟨pt', pl', isDw⟩
-                      rw [hGeom] at h6; dsimp only at h6
-                      obtain ⟨_, hPure⟩ := except_ite_throw_ok h6
-                      cases hPure
-                      dsimp only at hGrp1 hSy1 hSx1
-                      have hCinW : cinW = cin := by
-                        simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, hGrp1, Nat.div_one] at hGrpBad
-                        exact hGrpBad.2
-                      subst hCinW
-                      have hInDEq : inD = { c := cinW, h := hin, w := win } := by
-                        simp only [logicalToDims?] at hInD
-                        split at hInD
-                        · exact (Option.some.inj hInD).symm
-                        · cases hInD
-                      subst hInDEq
-                      have hInPos := logicalToDims_pos hInD
-                      have hOutDC : outD.c = cout := by
-                        simp only [logicalToDims?] at hOutD
-                        split at hOutD
-                        · rw [← Option.some.inj hOutD]
-                        · cases hOutD
-                      have hOutPos : 0 < cout := hOutDC ▸ (logicalToDims_pos hOutD).1
-                      rw [hGrp1, hSy1, hSx1] at hGeom
-                      have hNotDw : isDw = false := by
-                        have hG := hGeom
-                        unfold checkCoreConvGeom? at hG
-                        have hL : (#[pt, pl, pb, pr] : Array Nat).toList = [pt, pl, pb, pr] := rfl
-                        rw [hL] at hG; dsimp only at hG
-                        split at hG <;> split at hG
-                        · simp only [Option.some.injEq, Prod.mk.injEq] at hG
-                          rw [← hG.2.2]
-                          by_cases hc : cinW > 1
-                          · have hNe : (1 == cinW) = false := beq_false_of_ne (by omega)
-                            simp [hNe]
-                          · have hF : decide (cinW > 1) = false := decide_eq_false hc
-                            simp [hF]
-                        · cases hG
-                        · simp only [Option.some.injEq, Prod.mk.injEq] at hG
-                          rw [← hG.2.2]
-                          by_cases hc : cinW > 1
-                          · have hNe : (1 == cinW) = false := beq_false_of_ne (by omega)
-                            simp [hNe]
-                          · have hF : decide (cinW > 1) = false := decide_eq_false hc
-                            simp [hF]
-                        · cases hG
-                      subst hNotDw
-                      exact ⟨hin, win, pt', pl', outD, rfl, hInPos.1, hInPos.2.1, hInPos.2.2, hOutPos,
-                        rfl, rfl, rfl, hOutD, hOutDC, rfl, hGeom, hAfterBias.1⟩
+-- ============================================================================
+-- 3. Shared Weight-Shape Inversion & 2-Node Dequantized Weight Step +
+--    `lowerDequantizeLinear_sim` + `lowerCastQuantToInt64_sim` + `lowerGatherPal_sim`
+-- ============================================================================
 
--- ============================================================================
--- 3. Shared 2-Node Dequantized Weight Step + `lowerDequantizeLinear_sim`
---    + `lowerCastQuantToInt64_sim` + `lowerGatherPal_sim`
--- ============================================================================
+private theorem resolveQuantWeightShape_props {opName : String} {sh : List Nat}
+    {cout cin kh kw : Nat}
+    (h : resolveQuantWeightShape opName sh = .ok (cout, cin, kh, kw)) :
+    ((sh = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
+     (sh = [cout, cin] ∧ kh = 1 ∧ kw = 1)) ∧
+    0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw := by
+  unfold resolveQuantWeightShape at h
+  split at h
+  · rename_i a b c d
+    by_cases hPosAB : (a == 0 || b == 0) = true
+    · simp [hPosAB, throw, throwThe, MonadExceptOf.throw] at h
+    · have hPosF : (a == 0 || b == 0) = false := Bool.eq_false_iff.mpr hPosAB
+      simp only [hPosF, Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
+      by_cases hK : ((c == 1 && d == 1) || (c == 3 && d == 3)) = true
+      · simp only [hK, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl, rfl⟩
+        have hKProp : (c = 1 ∧ d = 1) ∨ (c = 3 ∧ d = 3) := by
+          simpa [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] using hK
+        have hCDPos : 0 < c ∧ 0 < d := by rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> omega
+        exact ⟨Or.inl ⟨rfl, hKProp⟩,
+          Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2, hCDPos.1, hCDPos.2⟩
+      · have hKF : ((c == 1 && d == 1) || (c == 3 && d == 3)) = false := Bool.eq_false_iff.mpr hK
+        simp [hKF, throw, throwThe, MonadExceptOf.throw] at h
+  · rename_i a b
+    by_cases hPosAB : (a == 0 || b == 0) = true
+    · simp [hPosAB, throw, throwThe, MonadExceptOf.throw] at h
+    · have hPosF : (a == 0 || b == 0) = false := Bool.eq_false_iff.mpr hPosAB
+      simp only [hPosF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
+        Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl, rfl, rfl⟩
+      simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
+      exact ⟨Or.inr ⟨rfl, rfl, rfl⟩,
+        Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2, Nat.zero_lt_one, Nat.zero_lt_one⟩
+  · simp [throw, throwThe, MonadExceptOf.throw] at h
 
 /-- Shared CoreIR evaluation & `DeqEnvRel` extension proof for both `DequantizeLinear` and
     palettized `Gather`, which emit the exact same 2-node `emitDeqWeightNodes` sequence
@@ -814,42 +598,7 @@ theorem lowerDequantizeLinear_sim
     simp only [hXSpec] at hStep
     obtain ⟨hOpset4, hStep⟩ := except_ite_throw_ok hStep
     obtain ⟨⟨cout, cin, kh, kw⟩, hShRes, hStep⟩ := except_bind_ok hStep
-    have hShapeProps :
-        ((xSpec.shape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
-         (xSpec.shape = [cout, cin] ∧ kh = 1 ∧ kw = 1)) ∧
-        0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw := by
-      have hPos := xSpec.posDims
-      unfold resolveDeqWeightShape at hShRes
-      cases hSh : xSpec.shape with
-      | nil => rw [hSh] at hShRes; cases hShRes
-      | cons a r1 =>
-        cases r1 with
-        | nil => rw [hSh] at hShRes; cases hShRes
-        | cons b r2 =>
-          cases r2 with
-          | nil =>
-            rw [hSh] at hShRes hPos
-            cases hShRes
-            simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq] at hPos
-            exact ⟨Or.inr ⟨rfl, rfl, rfl⟩, hPos.1, hPos.2, Nat.zero_lt_one, Nat.zero_lt_one⟩
-          | cons c r3 =>
-            cases r3 with
-            | nil => rw [hSh] at hShRes; cases hShRes
-            | cons d r4 =>
-              cases r4 with
-              | cons _ _ => rw [hSh] at hShRes; cases hShRes
-              | nil =>
-                rw [hSh] at hShRes hPos
-                simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq] at hPos
-                by_cases hK : ((c == 1 && d == 1) || (c == 3 && d == 3)) = true
-                · simp only [hK, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hShRes
-                  rcases hShRes with ⟨rfl, rfl, rfl, rfl⟩
-                  have hKProp : (c = 1 ∧ d = 1) ∨ (c = 3 ∧ d = 3) := by
-                    simpa [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] using hK
-                  exact ⟨Or.inl ⟨rfl, hKProp⟩, hPos.1, hPos.2.1, hPos.2.2.1, hPos.2.2.2⟩
-                · have hKF : ((c == 1 && d == 1) || (c == 3 && d == 3)) = false := Bool.eq_false_iff.mpr hK
-                  simp [hKF, throw, throwThe, MonadExceptOf.throw] at hShRes
-    rcases hShapeProps with ⟨hShShape, hco, hci, hkh, hkw⟩
+    obtain ⟨hShShape, hco, hci, hkh, hkw⟩ := resolveQuantWeightShape_props hShRes
     obtain ⟨hAxRange, hStep⟩ := except_ite_throw_ok hStep
     cases hScaleSpec : onnxFp16InitLookup inits nd.inputs[1]! with
     | none => simp [hScaleSpec] at hStep
@@ -952,61 +701,28 @@ theorem lowerDequantizeLinear_sim
           simp only [hOpset19, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
             outName, hOutNe, hNotDupOnnx, hNotDupQD.1, hNotDupDeq, Bool.or_self,
             hXSpec, hOpset4]
-          rcases hShShape with ⟨hSh4, hKProp⟩ | ⟨hSh2, rfl, rfl⟩
-          · have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
-              rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
-            rw [hSh4] at hAxRange hPTCases ⊢
-            simp only [hKBool, ↓reduceIte, pure, Except.pure,
-              hAxRange, Bool.false_eq_true, hScaleSpec]
-            rcases hPTCases with ⟨h1, rfl⟩ | ⟨h1F, h2, h3F, rfl⟩
-            · simp only [h1, ↓reduceIte, hNormSc]
-              rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
-              · rw [hZpNone]; dsimp only
-                dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh4]
-              · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
-                simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
-                rcases hZpBranch with ⟨_, hZShF, hZpVal⟩ | ⟨hContra, _, _⟩
-                · simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
-                  split at hZpVal <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> subst hZpVal <;>
-                    (dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh4])
-                · cases hContra
-            · simp only [h1F, h2, h3F, Bool.false_eq_true, ↓reduceIte, hNormSc]
-              rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
-              · rw [hZpNone]; dsimp only
-                dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh4]
-              · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
-                simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
-                rcases hZpBranch with ⟨hContra, _, _⟩ | ⟨_, hZShF, hZpVal⟩
-                · cases hContra
-                · simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
-                  split at hZpVal <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> subst hZpVal <;>
-                    (dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh4])
-          · rw [hSh2] at hAxRange hPTCases ⊢
-            simp only [pure, Except.pure,
-              hAxRange, Bool.false_eq_true, ↓reduceIte, hScaleSpec]
-            rcases hPTCases with ⟨h1, rfl⟩ | ⟨h1F, h2, h3F, rfl⟩
-            · simp only [h1, ↓reduceIte, hNormSc]
-              rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
-              · rw [hZpNone]; dsimp only
-                dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh2]
-              · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
-                simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
-                rcases hZpBranch with ⟨_, hZShF, hZpVal⟩ | ⟨hContra, _, _⟩
-                · simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
-                  split at hZpVal <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> subst hZpVal <;>
-                    (dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh2])
-                · cases hContra
-            · simp only [h1F, h2, h3F, Bool.false_eq_true, ↓reduceIte, hNormSc]
-              rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
-              · rw [hZpNone]; dsimp only
-                dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh2]
-              · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
-                simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
-                rcases hZpBranch with ⟨hContra, _, _⟩ | ⟨_, hZShF, hZpVal⟩
-                · cases hContra
-                · simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
-                  split at hZpVal <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> subst hZpVal <;>
-                    (dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hSh2])
+          rcases hShShape with ⟨hShEq, hKProp⟩ | ⟨hShEq, rfl, rfl⟩ <;>
+          (first
+            | (have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
+                 rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
+               rw [hShEq] at hAxRange hPTCases ⊢
+               simp only [hKBool, ↓reduceIte, pure, Except.pure, hAxRange, Bool.false_eq_true, hScaleSpec])
+            | (rw [hShEq] at hAxRange hPTCases ⊢
+               simp only [pure, Except.pure, hAxRange, Bool.false_eq_true, ↓reduceIte, hScaleSpec])) <;>
+          (rcases hPTCases with ⟨h1, rfl⟩ | ⟨h1F, h2, h3F, rfl⟩ <;>
+           (first
+             | simp only [h1, ↓reduceIte, hNormSc]
+             | simp only [h1F, h2, h3F, Bool.false_eq_true, ↓reduceIte, hNormSc]) <;>
+           (rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
+            · rw [hZpNone]; dsimp only
+              dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hShEq]
+            · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
+              simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
+              rcases hZpBranch with ⟨hIpt, hZShF, hZpVal⟩ | ⟨hIpt, hZShF, hZpVal⟩ <;> first
+                | (cases hIpt; done)
+                | (simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
+                   split at hZpVal <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> subst hZpVal <;>
+                     (dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hShEq]))))
         exact lowerDeqWeightStep_sim (baseName := baseName) (outName := outName) (wShape := xSpec.shape)
           hShShape ⟨hco, hci, hkh, hkw⟩ hExt (evalOnnxNodeQuant_imp_quantPal hEvalQuantNd)
           hTail hRel hDeqRel hInit ih
@@ -1148,56 +864,7 @@ theorem lowerGatherPal_sim
     | some idxSpec =>
       simp only [hIdxSpec] at hStep
       obtain ⟨⟨cout, cin, kh, kw⟩, hIdxSh, hStep⟩ := except_bind_ok hStep
-      have hShapeProps :
-          ((idxSpec.shape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
-           (idxSpec.shape = [cout, cin] ∧ kh = 1 ∧ kw = 1)) ∧
-          0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw := by
-        unfold resolveGatherPalShape at hIdxSh
-        cases hSh : idxSpec.shape with
-        | nil => rw [hSh] at hIdxSh; cases hIdxSh
-        | cons a r1 =>
-          cases r1 with
-          | nil => rw [hSh] at hIdxSh; cases hIdxSh
-          | cons b r2 =>
-            cases r2 with
-            | nil =>
-              rw [hSh] at hIdxSh; dsimp only at hIdxSh
-              by_cases hPosAB : (a == 0 || b == 0) = true
-              · simp [hPosAB, throw, throwThe, MonadExceptOf.throw] at hIdxSh
-              · have hPosF : (a == 0 || b == 0) = false := Bool.eq_false_iff.mpr hPosAB
-                simp only [hPosF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
-                  Except.ok.injEq, Prod.mk.injEq] at hIdxSh
-                rcases hIdxSh with ⟨rfl, rfl, rfl, rfl⟩
-                simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
-                exact ⟨Or.inr ⟨rfl, rfl, rfl⟩,
-                  Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2,
-                  Nat.zero_lt_one, Nat.zero_lt_one⟩
-            | cons c r3 =>
-              cases r3 with
-              | nil => rw [hSh] at hIdxSh; cases hIdxSh
-              | cons d r4 =>
-                cases r4 with
-                | cons _ _ => rw [hSh] at hIdxSh; cases hIdxSh
-                | nil =>
-                  rw [hSh] at hIdxSh; dsimp only at hIdxSh
-                  by_cases hPosAB : (a == 0 || b == 0) = true
-                  · simp [hPosAB, throw, throwThe, MonadExceptOf.throw] at hIdxSh
-                  · have hPosF : (a == 0 || b == 0) = false := Bool.eq_false_iff.mpr hPosAB
-                    simp only [hPosF, Bool.false_eq_true, ↓reduceIte] at hIdxSh
-                    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
-                    by_cases hK : ((c == 1 && d == 1) || (c == 3 && d == 3)) = true
-                    · simp only [hK, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hIdxSh
-                      rcases hIdxSh with ⟨rfl, rfl, rfl, rfl⟩
-                      have hKProp : (c = 1 ∧ d = 1) ∨ (c = 3 ∧ d = 3) := by
-                        simpa [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] using hK
-                      have hCPos : 0 < c ∧ 0 < d := by
-                        rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> omega
-                      exact ⟨Or.inl ⟨rfl, hKProp⟩,
-                        Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2,
-                        hCPos.1, hCPos.2⟩
-                    · have hKF : ((c == 1 && d == 1) || (c == 3 && d == 3)) = false := Bool.eq_false_iff.mpr hK
-                      simp [hKF, throw, throwThe, MonadExceptOf.throw] at hIdxSh
-      rcases hShapeProps with ⟨hShShape, hco, hci, hkh, hkw⟩
+      obtain ⟨hShShape, hco, hci, hkh, hkw⟩ := resolveQuantWeightShape_props hIdxSh
       obtain ⟨hIdxRange, hStep⟩ := except_ite_throw_ok hStep
       let palWords := f16BytesToWords dataSpec.fp16Bytes
       let codes : ByteArray := ByteArray.mk (idxSpec.values.map fun v => v.toNat.toUInt8)
@@ -1273,12 +940,20 @@ private theorem resolveQuantBias_extract
          onnxValEnvLookup envOnnx bn = some tvB ∧
          envCore bVid = some (liftFp16Tensor tvB) ∧
          tvB = { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } ∧
-         tvB.shape = bSh ∧ bSh = [cout]) := by
+         tvB.shape = bSh ∧ bSh = [cout]) ∧
+      ((tvB? = none ∧ bWords? = none) ∨
+       ∃ (b : TensorVal UInt16) (bSpec : OnnxInitSpec),
+         tvB? = some b ∧ bWords? = some (f16BytesToWords bSpec.fp16Bytes) ∧
+         b = { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } ∧
+         b.shape = [cout]) ∧
+      ((bInfo? = none ∧ tvB? = none) ∨
+       ∃ bVid bSh tvB, bInfo? = some (bVid, bSh) ∧ tvB? = some tvB ∧
+         envCore bVid = some (liftFp16Tensor tvB)) := by
   unfold resolveQuantBias at hBRes
   cases hBNm : optBiasName with
   | none =>
     rw [hBNm] at hBRes; cases hBRes
-    exact ⟨none, Or.inl ⟨rfl, rfl, rfl, rfl⟩⟩
+    exact ⟨none, Or.inl ⟨rfl, rfl, rfl, rfl⟩, Or.inl ⟨rfl, rfl⟩, Or.inl ⟨rfl, rfl⟩⟩
   | some bn =>
     rw [hBNm] at hBRes; dsimp only at hBRes
     cases hBSp : onnxFp16InitLookup inits bn with
@@ -1293,8 +968,114 @@ private theorem resolveQuantBias_extract
       have hInitB := hInit bn bSpec ((onnxFp16InitLookup_eq_lookupOnnxInitSpec inits bn).symm.trans hBSp)
       have hTvBEq : tvB = { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } :=
         Option.some.inj (hOnnxB.symm.trans hInitB)
-      exact ⟨some tvB, Or.inr ⟨bn, bSpec, bVid, bSh, tvB, rfl, hBSp, rfl, rfl, rfl,
-        hOnnxB, hCoreB, hTvBEq, hShB, hBShapeOk bVid bSh rfl⟩⟩
+      have hShC : bSh = [cout] := hBShapeOk bVid bSh rfl
+      exact ⟨some tvB,
+        Or.inr ⟨bn, bSpec, bVid, bSh, tvB, rfl, hBSp, rfl, rfl, rfl, hOnnxB, hCoreB, hTvBEq, hShB, hShC⟩,
+        Or.inr ⟨tvB, bSpec, rfl, rfl, hTvBEq, hShB.trans hShC⟩,
+        Or.inr ⟨bVid, bSh, tvB, rfl, rfl, hCoreB⟩⟩
+
+/-- Shared single-node CoreIR `.conv` evaluation and inductive-tail closure for both
+    `lowerConvQuant_sim` and `lowerGemmQuant_sim`. -/
+private theorem lowerQuantConvNode_sim
+    {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
+    {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
+    {nextVid nextVid' kh kw : Nat} {pads : Array Nat} {outShape : List Nat}
+    {xVid wVid : ValueId} {bInfo? : Option (ValueId × List Nat)}
+    {mp mp' : OnnxLowerMap} {deqMp deqMp' : OnnxDeqLowerMap}
+    {acc coreNodes : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {deqEnv : OnnxDeqWeightMap} {envCore : Env CoreQuantScalar}
+    {tvX yOnnx : TensorVal UInt16} {wDeq : TensorVal CoreQuantScalar}
+    {tvB? : Option (TensorVal UInt16)} {outD : TensorDims}
+    (hCoreX : envCore xVid = some (liftFp16Tensor tvX))
+    (hCoreW : envCore wVid = some wDeq)
+    (hUnliftW : unliftFp16Tensor? wDeq = none)
+    (hBiasCore : (bInfo? = none ∧ tvB? = none) ∨
+      ∃ bVid bSh tvB, bInfo? = some (bVid, bSh) ∧ tvB? = some tvB ∧
+        envCore bVid = some (liftFp16Tensor tvB))
+    (hEvalConv : evalCoreConvQuantVal kh kw 1 1 pads 1 .none tvX wDeq tvB?
+      { shape := outShape.toArray, dtype := .fp16 } = some [liftFp16Tensor yOnnx])
+    (hOutD : logicalToDims? outShape = some outD)
+    (hYSh : yOnnx.shape = outShape)
+    (hYNN : ∀ idx, isF16NaN (yOnnx.data idx) = false)
+    (hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false)
+    (hEvalQuantNd : evalOnnxNodeQuant opset inits int64Inits quantInits envOnnx deqEnv nd =
+      .ok ((nd.outputs[0]!, yOnnx) :: envOnnx, deqEnv))
+    (hTail : lowerOnnxNodes opset inits int64Inits quantInits (nextVid + 1)
+      ((nd.outputs[0]!, nextVid, outShape, false) :: mp) deqMp rest
+      (([({ name := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+            op := .conv kh kw 1 1 pads 1 bInfo?.isSome .none
+            inputs := match bInfo? with
+              | none => #[xVid, wVid]
+              | some (bVid, _) => #[xVid, wVid, bVid]
+            outputs := #[(nextVid, { shape := outShape.toArray, dtype := .fp16 })] } : IRNode CoreOp)]).reverse ++ acc) =
+      .ok (nextVid', mp', int64Inits', deqMp', coreNodes))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
+    (hInit : InitEnvMatch inits envOnnx)
+    (ih : ∀ int64Inits nextVid mp deqMp acc envOnnx deqEnv envCore,
+      lowerOnnxNodes opset inits int64Inits quantInits nextVid mp deqMp rest acc =
+        .ok (nextVid', mp', int64Inits', deqMp', coreNodes) →
+      LowerEnvRel nextVid mp envOnnx envCore →
+      DeqEnvRel nextVid deqMp deqEnv envCore →
+      InitEnvMatch inits envOnnx →
+      LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits rest
+        nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore) :
+    LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
+      nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
+  let outName := nd.outputs[0]!
+  let coreNdDef : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .conv kh kw 1 1 pads 1 bInfo?.isSome .none
+    inputs := match bInfo? with
+      | none => #[xVid, wVid]
+      | some (bVid, _) => #[xVid, wVid, bVid]
+    outputs := #[(nextVid, { shape := outShape.toArray, dtype := .fp16 })]
+  }
+  have hLiftY : liftOnnxToCoreTensorVal yOnnx = yOnnx :=
+    liftOnnxToCoreTensorVal_of_logicalToDims (hYSh.symm ▸ hOutD)
+  have hEvalCoreNd : evalNode onnxCoreQuantSem envCore coreNdDef =
+      some (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
+    rw [hLiftY]
+    rcases hBiasCore with ⟨rfl, rfl⟩ | ⟨bVid, bSh, tvB, rfl, rfl, hCoreB⟩
+    · exact evalSingleOutputNode_sem onnxCoreQuantSem envCore coreNdDef
+        [liftFp16Tensor tvX, wDeq] nextVid _ yOnnx rfl
+        (by simp [coreNdDef, lookupAll, hCoreX, hCoreW])
+        (by simp [coreNdDef, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
+              coreFp16QuantEvalCompute, unliftFp16Tensor_liftFp16Tensor, hUnliftW, hEvalConv])
+        (by simpa using hYSh)
+    · exact evalSingleOutputNode_sem onnxCoreQuantSem envCore coreNdDef
+        [liftFp16Tensor tvX, wDeq, liftFp16Tensor tvB] nextVid _ yOnnx rfl
+        (by simp [coreNdDef, lookupAll, hCoreX, hCoreW, hCoreB])
+        (by simp [coreNdDef, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
+              coreFp16QuantEvalCompute, unliftFp16Tensor_liftFp16Tensor, hUnliftW, hEvalConv])
+        (by simpa using hYSh)
+  have hEvalOnnxStep : evalNodes onnxCoreQuantSem envCore [coreNdDef] =
+      some (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
+    simp [evalNodes, hEvalCoreNd]
+  have hRel1 := lowerEnvRel_step_mid (envMid := envCore) (outName := outName) (yOnnx := yOnnx) false
+    hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl) hYSh
+    (fun _ => by rw [onnxShapeToDims?_of_logicalToDims? hOutD]; rfl)
+  have hDeqRel1 : DeqEnvRel (nextVid + 1) deqMp deqEnv
+      (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) :=
+    hDeqRel.mono (Nat.le_succ _) (fun v hv => by
+      simp [Env.set, beq_false_of_ne (Nat.ne_of_lt hv)])
+  obtain ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hDeqRel', hNNRest⟩ :=
+    ih int64Inits (nextVid + 1) _ deqMp _ _ deqEnv _ hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDupOnnx)
+  refine ⟨envOnnx', deqEnv', envCore', [coreNdDef] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
+  · cases bInfo? <;> simpa [List.reverse_append, List.reverse_reverse, List.append_assoc, coreNdDef] using hEqAcc
+  · unfold evalOnnxNodesQuantPal
+    simp only [bind, Except.bind, evalOnnxNodeQuant_imp_quantPal hEvalQuantNd]
+    exact hEvalRest
+  · rw [evalNodes_append, hEvalOnnxStep]
+    exact hOnnxRest
+  · intro hNN
+    obtain ⟨hCoreRest, hAllNN'⟩ := hNNRest (allNonNaN_step false hNN (fun _ => hYNN))
+    refine ⟨?_, hAllNN'⟩
+    rw [evalNodes_append,
+      evalNodes_onnx_eq_core_of_no_lut envCore [coreNdDef]
+        (fun x hx a hEq => by simp only [List.mem_singleton] at hx; subst hx; cases hEq),
+      hEvalOnnxStep]
+    exact hCoreRest
 
 theorem lowerConvQuant_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
@@ -1381,22 +1162,21 @@ theorem lowerConvQuant_sim
               have hLuX := lookupActivation_ok hXAct
               obtain ⟨_, tvX, hOnnxX, hCoreX, hShX, _⟩ := hRel.2.1 nd.inputs[0]! xVid xShape false hLuX
               simp only [Bool.false_eq_true, ↓reduceIte] at hCoreX
-              obtain ⟨hin, win, pt, pl, outD, hXSh4D, _, _, _, _, hRcKh, hRcKw,
-                hInD, hOutD, hOutDC, hPair, hGeom, hBShapeOk⟩ :=
-                resolveOnnxConv_quant_props hRc hGrp1 hSy1.1 hSy1.2
+              obtain ⟨cin, hin, win, cout', cinW', kh', kw', _, _, _, _, pt, pl, isDw, outD,
+                hXSh4D, hWShEq, _, _, _, _, hRcKh, hRcKw, _, hInD, hOutD, hOutDC, hPair, hGeom,
+                _, hGrp1Imp, hBShapeOk⟩ := resolveOnnxConv_props hRc
+              rcases List.cons.inj hWShEq with ⟨rfl, hW1⟩
+              rcases List.cons.inj hW1 with ⟨rfl, hW2⟩
+              rcases List.cons.inj hW2 with ⟨rfl, hW3⟩
+              rcases List.cons.inj hW3 with ⟨rfl, _⟩
+              obtain ⟨hNotDw, hCinWEq⟩ := hGrp1Imp hGrp1
+              subst hNotDw; subst hCinWEq
+              rw [hGrp1, hSy1.1, hSy1.2] at hPair hGeom
               have hLiftX : liftOnnxToCoreTensorVal tvX = tvX :=
                 liftOnnxToCoreTensorVal_eq_self tvX (by rw [hShX, hXSh4D]; rfl)
               rw [hLiftX] at hCoreX
-              obtain ⟨tvB?, hBiasRel⟩ :=
+              obtain ⟨tvB?, hBiasRel, hBMatch, hBiasCore⟩ :=
                 resolveQuantBias_extract hBRes hRel hInit (fun _ bSh h => hBShapeOk bSh (by simp [h]))
-              have hBMatch : (tvB? = none ∧ bWords? = none) ∨
-                  ∃ (b : TensorVal UInt16) (bSpec : OnnxInitSpec),
-                    tvB? = some b ∧ bWords? = some (f16BytesToWords bSpec.fp16Bytes) ∧
-                    b = { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } ∧
-                    b.shape = [outD.c] := by
-                rcases hBiasRel with ⟨_, _, rfl, rfl⟩ | ⟨_, bSpec, _, _, tvB, _, _, _, rfl, rfl, _, _, hEq, hSh, hC⟩
-                · exact Or.inl ⟨rfl, rfl⟩
-                · exact Or.inr ⟨tvB, bSpec, rfl, rfl, hEq, hSh.trans (hOutDC.symm ▸ hC)⟩
               have hBShEq : tvB?.map TensorVal.shape = bInfo?.map Prod.snd := by
                 rcases hBiasRel with ⟨_, rfl, rfl, _⟩ | ⟨_, _, _, _, _, _, _, rfl, rfl, _, _, _, _, hSh, _⟩
                 · rfl
@@ -1405,9 +1185,7 @@ theorem lowerConvQuant_sim
                 evalCoreConvQuantVal_exists_of_geom
                   (hShX.symm ▸ hInD) hOutD (hShX.symm ▸ hPair) hKhKw hGeom
                   ⟨hOutDC.symm ▸ hcoE, hciE, hkhE, hkwE⟩ (hOutDC.symm ▸ hQWV) (hOutDC.symm ▸ hDeqVal)
-                  hBMatch (hOutDC.symm ▸ hBiasOk)
-              have hLiftY : liftOnnxToCoreTensorVal yOnnx = yOnnx :=
-                liftOnnxToCoreTensorVal_of_logicalToDims (hYSh.symm ▸ hOutD)
+                  (hOutDC.symm ▸ hBMatch) (hOutDC.symm ▸ hBiasOk)
               let outName := nd.outputs[0]!
               have hNotDupOnnx : (onnxValEnvLookup envOnnx outName).isSome = false := by
                 rw [← hRel.1 outName]; exact hNotDupMp
@@ -1441,63 +1219,9 @@ theorem lowerConvQuant_sim
                   simp only [hAttrs, hRcO, hGrp1, hSy1.1, hSy1.2, bne_self_eq_false, Bool.or_self,
                     Bool.false_eq_true, ↓reduceIte, hBiasOk, Bool.not_true, hDeqVal', hRcKh, hRcKw,
                     hEvalConv, unliftFp16Tensor_liftFp16Tensor]
-              let coreNdDef : IRNode CoreOp := {
-                name := if nd.name.isEmpty then outName else nd.name
-                op := .conv rc.kh rc.kw 1 1 rc.pads 1 bInfo?.isSome .none
-                inputs := match bInfo? with
-                  | none => #[xVid, wEntry.vid]
-                  | some (bVid, _) => #[xVid, wEntry.vid, bVid]
-                outputs := #[(nextVid, { shape := rc.outShape.toArray, dtype := .fp16 })]
-              }
-              have hEvalCoreNd : evalNode onnxCoreQuantSem envCore coreNdDef =
-                  some (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
-                rw [hLiftY]
-                rcases hBiasRel with ⟨_, rfl, rfl, _⟩ | ⟨_, _, bVid, bSh, tvB, _, _, rfl, rfl, _, _, hCoreB, _, _, _⟩
-                · exact evalSingleOutputNode_sem onnxCoreQuantSem envCore coreNdDef
-                    [liftFp16Tensor tvX, wDeq] nextVid _ yOnnx rfl
-                    (by simp [coreNdDef, lookupAll, hCoreX, hCoreW])
-                    (by simp [coreNdDef, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
-                          coreFp16QuantEvalCompute, unliftFp16Tensor_liftFp16Tensor, hUnliftW,
-                          hRcKh, hRcKw, hEvalConv])
-                    (by simpa using hYSh)
-                · exact evalSingleOutputNode_sem onnxCoreQuantSem envCore coreNdDef
-                    [liftFp16Tensor tvX, wDeq, liftFp16Tensor tvB] nextVid _ yOnnx rfl
-                    (by simp [coreNdDef, lookupAll, hCoreX, hCoreW, hCoreB])
-                    (by simp [coreNdDef, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
-                          coreFp16QuantEvalCompute, unliftFp16Tensor_liftFp16Tensor, hUnliftW,
-                          hRcKh, hRcKw, hEvalConv])
-                    (by simpa using hYSh)
-              have hEvalOnnxStep : evalNodes onnxCoreQuantSem envCore [coreNdDef] =
-                  some (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
-                simp [evalNodes, hEvalCoreNd]
-              have hRel1 := lowerEnvRel_step_mid (envMid := envCore) (outName := outName) (yOnnx := yOnnx) false
-                hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl) hYSh
-                (fun _ => by rw [onnxShapeToDims?_of_logicalToDims? hOutD]; rfl)
-              have hDeqRel1 : DeqEnvRel (nextVid + 1) deqMp deqEnv
-                  (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) :=
-                hDeqRel.mono (Nat.le_succ _) (fun v hv => by
-                  simp [Env.set, beq_false_of_ne (Nat.ne_of_lt hv)])
-              have hTail' : lowerOnnxNodes opset inits int64Inits quantInits (nextVid + 1)
-                  ((outName, nextVid, rc.outShape, false) :: mp) deqMp rest
-                  ([coreNdDef].reverse ++ acc) = .ok (nextVid', mp', int64Inits', deqMp', coreNodes) := by
-                cases bInfo? <;> exact hTail
-              obtain ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hDeqRel', hNNRest⟩ :=
-                ih int64Inits (nextVid + 1) _ deqMp _ _ deqEnv _ hTail' hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDupOnnx)
-              refine ⟨envOnnx', deqEnv', envCore', [coreNdDef] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
-              · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-              · unfold evalOnnxNodesQuantPal
-                simp only [bind, Except.bind, evalOnnxNodeQuant_imp_quantPal hEvalQuantNd]
-                exact hEvalRest
-              · rw [evalNodes_append, hEvalOnnxStep]
-                exact hOnnxRest
-              · intro hNN
-                obtain ⟨hCoreRest, hAllNN'⟩ := hNNRest (allNonNaN_step false hNN (fun _ => hYNN))
-                refine ⟨?_, hAllNN'⟩
-                rw [evalNodes_append,
-                  evalNodes_onnx_eq_core_of_no_lut envCore [coreNdDef]
-                    (fun x hx a hEq => by simp only [List.mem_singleton] at hx; subst hx; cases hEq),
-                  hEvalOnnxStep]
-                exact hCoreRest
+              exact lowerQuantConvNode_sim hCoreX hCoreW hUnliftW hBiasCore
+                (hRcKh.symm ▸ hRcKw.symm ▸ hEvalConv) hOutD hYSh hYNN hNotDupOnnx hEvalQuantNd
+                (by cases bInfo? <;> exact hTail) hRel hDeqRel hInit ih
 
 -- ============================================================================
 -- 5. `lowerGemmQuant_sim`
@@ -1574,7 +1298,7 @@ theorem lowerGemmQuant_sim
     have hLiftA : liftOnnxToCoreTensorVal tvA = tvA :=
       liftOnnxToCoreTensorVal_eq_self tvA (by rw [hShA, hASh]; simp [onnxShapeToCoreShape])
     rw [hLiftA] at hCoreA
-    obtain ⟨tvC?, hBiasRel⟩ :=
+    obtain ⟨tvC?, hBiasRel, hBMatch, hBiasCore⟩ :=
       resolveQuantBias_extract hCRes hRel hInit (fun cVid cSh h => checkGemmBiasShape_ok hBiasShOk (cVid, cSh) h)
     let inD : TensorDims := { c := cin, h := 1, w := 1 }
     let outD : TensorDims := { c := cout, h := 1, w := 1 }
@@ -1586,19 +1310,9 @@ theorem lowerGemmQuant_sim
       rw [hShA, hASh]; rfl
     have hGeom : checkCoreConvGeom? inD outD 1 1 1 1 #[0, 0, 0, 0] 1 = some (0, 0, false) := by
       unfold checkCoreConvGeom?; simp [inD, outD]
-    have hBMatch : (tvC? = none ∧ cWords? = none) ∨
-        ∃ (b : TensorVal UInt16) (bSpec : OnnxInitSpec),
-          tvC? = some b ∧ cWords? = some (f16BytesToWords bSpec.fp16Bytes) ∧
-          b = { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } ∧
-          b.shape = [outD.c] := by
-      rcases hBiasRel with ⟨_, _, rfl, rfl⟩ | ⟨_, cSpec, _, _, tvC, _, _, _, rfl, rfl, _, _, hEq, hSh, hC⟩
-      · exact Or.inl ⟨rfl, rfl⟩
-      · exact Or.inr ⟨tvC, cSpec, rfl, rfl, hEq, hSh.trans hC⟩
     obtain ⟨yOnnx, hEvalConv, hYSh, hYNN⟩ :=
       evalCoreConvQuantVal_exists_of_geom hInD hOutD hPair (by decide) hGeom
         ⟨hcoE, hciE, Nat.zero_lt_one, Nat.zero_lt_one⟩ hQWV hDeqVal hBMatch hBiasOk
-    have hLiftY : liftOnnxToCoreTensorVal yOnnx = yOnnx :=
-      liftOnnxToCoreTensorVal_of_logicalToDims (hYSh.symm ▸ hOutD)
     let outName := nd.outputs[0]!
     have hNotDupOnnx : (onnxValEnvLookup envOnnx outName).isSome = false := by
       rw [← hRel.1 outName]; exact hNotDupMp
@@ -1628,60 +1342,7 @@ theorem lowerGemmQuant_sim
         have hCShNe : (tvC.shape != [cout]) = false := by rw [hShC, hCC]; simp
         simp only [hShA, hASh, hWSh, bne_self_eq_false, hDimsBounds, hCShNe, Bool.false_eq_true, ↓reduceIte,
           hBiasOk, Bool.not_true, hDeqVal', hEvalConv, unliftFp16Tensor_liftFp16Tensor]
-    let convNode : IRNode CoreOp := {
-      name := if nd.name.isEmpty then outName else nd.name
-      op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 cInfo?.isSome .none
-      inputs := match cInfo? with
-        | none => #[aVid, wEntry.vid]
-        | some (cVid, _) => #[aVid, wEntry.vid, cVid]
-      outputs := #[(nextVid, { shape := #[1, cout], dtype := .fp16 })]
-    }
-    have hEvalCoreNd : evalNode onnxCoreQuantSem envCore convNode =
-        some (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
-      rw [hLiftY]
-      rcases hBiasRel with ⟨_, rfl, rfl, _⟩ | ⟨_, _, cVid, cSh, tvC, _, _, rfl, rfl, _, _, hCoreC, _, _, _⟩
-      · exact evalSingleOutputNode_sem onnxCoreQuantSem envCore convNode
-          [liftFp16Tensor tvA, wDeq] nextVid _ yOnnx rfl
-          (by simp [convNode, lookupAll, hCoreA, hCoreW])
-          (by simp [convNode, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
-                coreFp16QuantEvalCompute, unliftFp16Tensor_liftFp16Tensor, hUnliftW, hEvalConv])
-          (by simpa using hYSh)
-      · exact evalSingleOutputNode_sem onnxCoreQuantSem envCore convNode
-          [liftFp16Tensor tvA, wDeq, liftFp16Tensor tvC] nextVid _ yOnnx rfl
-          (by simp [convNode, lookupAll, hCoreA, hCoreW, hCoreC])
-          (by simp [convNode, onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute,
-                coreFp16QuantEvalCompute, unliftFp16Tensor_liftFp16Tensor, hUnliftW, hEvalConv])
-          (by simpa using hYSh)
-    have hEvalOnnxStep : evalNodes onnxCoreQuantSem envCore [convNode] =
-        some (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) := by
-      simp [evalNodes, hEvalCoreNd]
-    have hRel1 := lowerEnvRel_step_mid (envMid := envCore) (outName := outName) (yOnnx := yOnnx) false
-      hRel (Nat.le_refl _) (fun _ _ => rfl) (fun _ _ => rfl) hYSh
-      (fun _ => by rw [onnxShapeToDims?_of_logicalToDims? hOutD]; rfl)
-    have hDeqRel1 : DeqEnvRel (nextVid + 1) deqMp deqEnv
-        (Env.set envCore nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) :=
-      hDeqRel.mono (Nat.le_succ _) (fun v hv => by
-        simp [Env.set, beq_false_of_ne (Nat.ne_of_lt hv)])
-    have hTail' : lowerOnnxNodes opset inits int64Inits quantInits (nextVid + 1)
-        ((outName, nextVid, [1, cout], false) :: mp) deqMp rest
-        ([convNode].reverse ++ acc) = .ok (nextVid', mp', int64Inits', deqMp', coreNodes) := by
-      cases cInfo? <;> exact hTail
-    obtain ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hDeqRel', hNNRest⟩ :=
-      ih int64Inits (nextVid + 1) _ deqMp _ _ deqEnv _ hTail' hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDupOnnx)
-    refine ⟨envOnnx', deqEnv', envCore', [convNode] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
-    · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-    · unfold evalOnnxNodesQuantPal
-      simp only [bind, Except.bind, evalOnnxNodeQuant_imp_quantPal hEvalQuantNd]
-      exact hEvalRest
-    · rw [evalNodes_append, hEvalOnnxStep]
-      exact hOnnxRest
-    · intro hNN
-      obtain ⟨hCoreRest, hAllNN'⟩ := hNNRest (allNonNaN_step false hNN (fun _ => hYNN))
-      refine ⟨?_, hAllNN'⟩
-      rw [evalNodes_append,
-        evalNodes_onnx_eq_core_of_no_lut envCore [convNode]
-          (fun x hx a hEq => by simp only [List.mem_singleton] at hx; subst hx; cases hEq),
-        hEvalOnnxStep]
-      exact hCoreRest
+    exact lowerQuantConvNode_sim hCoreA hCoreW hUnliftW hBiasCore hEvalConv hOutD hYSh hYNN
+      hNotDupOnnx hEvalQuantNd (by cases cInfo? <;> exact hTail) hRel hDeqRel hInit ih
 
 end Vane.Proofs.E2E

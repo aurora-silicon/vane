@@ -2081,18 +2081,26 @@ def lowerLayerNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp
   pure (emitLayerNormCoreNodes baseName outName mp nv2 xVid scaleUseVid biasUseVid?
     xShape coreSh redCoreSh emitAxes epsBits scalePrepNds biasPrepNds)
 
-/-- Validate a `DequantizeLinear` weight shape (4D `[Cout, Cin, Kh, Kw]` with `1×1`/`3×3` kernel,
-    or 2D `[Cout, Cin]` for `Gemm`) and return its canonical 4D `(cout, cin, kh, kw)` dims. -/
-def resolveDeqWeightShape (sh : List Nat) : Except String (Nat × Nat × Nat × Nat) :=
+/-- Validate a quantized/palettized weight shape (positive 4D `[Cout, Cin, Kh, Kw]` with `1×1`/`3×3`
+    kernel, or positive 2D `[Cout, Cin]` for `Gemm`) and return its canonical 4D
+    `(cout, cin, kh, kw)` dims. -/
+def resolveQuantWeightShape (opName : String) (sh : List Nat) :
+    Except String (Nat × Nat × Nat × Nat) :=
   match sh with
   | [cout, cin, kh, kw] =>
-    if (kh == 1 && kw == 1) || (kh == 3 && kw == 3) then
+    if cout == 0 || cin == 0 then
+      throw s!"lowerOnnxToCore: {opName} 4D weight shape {sh} must have positive dims"
+    else if (kh == 1 && kw == 1) || (kh == 3 && kw == 3) then
       pure (cout, cin, kh, kw)
     else
-      throw s!"lowerOnnxToCore: DequantizeLinear 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
-  | [cout, cin] => pure (cout, cin, 1, 1)
+      throw s!"lowerOnnxToCore: {opName} 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
+  | [cout, cin] =>
+    if cout == 0 || cin == 0 then
+      throw s!"lowerOnnxToCore: {opName} 2D weight shape {sh} must have positive dims"
+    else
+      pure (cout, cin, 1, 1)
   | other =>
-    throw s!"lowerOnnxToCore: DequantizeLinear expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] weight, got {other}"
+    throw s!"lowerOnnxToCore: {opName} expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] weight, got {other}"
 
 /-- Validate `DequantizeLinear` `x_scale` shape and normalized axis, returning `true` for
     per-tensor or `false` for per-channel (`axis = 0`). -/
@@ -2180,26 +2188,6 @@ def resolveGatherPalCodebook (sh : List Nat) : Except String (Nat × Nat) :=
   | other =>
     throw s!"lowerOnnxToCore: Gather expects 1D FP16 codebook [2^b], got {other}"
 
-/-- Validate a palettized `Gather` index tensor shape (positive 4D `[Cout, Cin, Kh, Kw]` with
-    `1×1`/`3×3` kernel, or positive 2D `[Cout, Cin]` for `Gemm`) and return its canonical 4D
-    `(cout, cin, kh, kw)` dims. -/
-def resolveGatherPalShape (sh : List Nat) : Except String (Nat × Nat × Nat × Nat) :=
-  match sh with
-  | [cout, cin, kh, kw] =>
-    if cout == 0 || cin == 0 then
-      throw s!"lowerOnnxToCore: Gather 4D indices shape {sh} must have positive dims"
-    else if (kh == 1 && kw == 1) || (kh == 3 && kw == 3) then
-      pure (cout, cin, kh, kw)
-    else
-      throw s!"lowerOnnxToCore: Gather 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
-  | [cout, cin] =>
-    if cout == 0 || cin == 0 then
-      throw s!"lowerOnnxToCore: Gather 2D indices shape {sh} must have positive dims"
-    else
-      pure (cout, cin, 1, 1)
-  | other =>
-    throw s!"lowerOnnxToCore: Gather expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] indices, got {other}"
-
 /-- Lower a static ONNX `Cast` node promoting a compact unsigned quantized initializer
     (`UINT8` or `UINT4`, requiring `opset >= 21` for `UINT4`) to an `INT64` index tensor in
     `int64Inits` for palettized `Gather`, emitting 0 CoreIR nodes. -/
@@ -2261,7 +2249,7 @@ def lowerGatherPal (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
     throw s!"lowerOnnxToCore: Gather codebook '{dataName}' contains non-finite FP16 entry"
   let some idxSpec := onnxInt64EnvLookup int64Inits idxName
     | throw s!"lowerOnnxToCore: Gather indices '{idxName}' must be a static INT64 initializer or Cast output"
-  let (cout, cin, kh, kw) ← resolveGatherPalShape idxSpec.shape
+  let (cout, cin, kh, kw) ← resolveQuantWeightShape "Gather" idxSpec.shape
   if !idxSpec.values.all (fun v => decide (0 ≤ v) && decide (v < (numEntries : Int))) then
     throw s!"lowerOnnxToCore: Gather indices '{idxName}' contain value out of codebook range [0, {numEntries})"
   let codes : ByteArray := ByteArray.mk (idxSpec.values.map fun v => v.toNat.toUInt8)
@@ -2312,7 +2300,7 @@ def lowerDequantizeLinear (opset : Int) (inits : List OnnxInitSpec)
     | throw s!"lowerOnnxToCore: DequantizeLinear input x '{xName}' must be a static quantized initializer"
   if (xSpec.format == .int4 || xSpec.format == .uint4) && opset < 21 then
     throw s!"lowerOnnxToCore: DequantizeLinear with {xSpec.format.name} weights requires opset >= 21, got {opset}"
-  let (cout, cin, kh, kw) ← resolveDeqWeightShape xSpec.shape
+  let (cout, cin, kh, kw) ← resolveQuantWeightShape "DequantizeLinear" xSpec.shape
   let rank := xSpec.shape.length
   let axNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
   if axNorm < 0 || axNorm >= (rank : Int) then

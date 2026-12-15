@@ -1484,6 +1484,123 @@ theorem evalCoreConvVal_of_geom
   · rename_i hContra
     exact False.elim (hContra inD outD .none hInD hOutD rfl)
 
+private theorem except_ite_throw_jp {β : Type} {c : Bool} {e : String}
+    {jp : Unit → Except String β} {r : β}
+    (h : (if c = true then (throw e >>= jp) else jp ()) = .ok r) :
+    c = false ∧ jp () = .ok r := by
+  cases c with
+  | true => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  | false => exact ⟨rfl, by simpa using h⟩
+
+theorem resolveOnnxConv_props
+    {attrs : OnnxConvAttrs} {xSh wSh : List Nat} {bSh? : Option (List Nat)}
+    {rc : ResolvedOnnxConv}
+    (hRes : resolveOnnxConv attrs xSh wSh bSh? = .ok rc) :
+    ∃ (cin hin win cout cinW kh kw pt pl pb pr pt' pl' : Nat)
+      (isDw : Bool) (outD : TensorDims),
+      xSh = [1, cin, hin, win] ∧
+      wSh = [cout, cinW, kh, kw] ∧
+      0 < cin ∧ 0 < hin ∧ 0 < win ∧ 0 < cout ∧
+      rc.kh = kh ∧ rc.kw = kw ∧ rc.pads = #[pt, pl, pb, pr] ∧
+      logicalToDims? xSh = some { c := cin, h := hin, w := win } ∧
+      logicalToDims? rc.outShape = some outD ∧
+      outD.c = cout ∧
+      convShapePairOk xSh rc.outShape kh kw rc.sy rc.sx rc.pads rc.groups = true ∧
+      checkCoreConvGeom? { c := cin, h := hin, w := win } outD kh kw rc.sy rc.sx rc.pads rc.groups =
+        some (pt', pl', isDw) ∧
+      cinW = (if isDw then 1 else cin) ∧
+      (rc.groups = 1 → isDw = false ∧ cinW = cin) ∧
+      (∀ bSh, bSh? = some bSh → bSh = [cout]) := by
+  unfold resolveOnnxConv at hRes
+  split at hRes
+  · rename_i cin hin win cout cinW kh kw
+    extract_lets groups jpBias jpGrp jpKS jp0 at hRes
+    obtain ⟨_, hRes⟩ := except_ite_throw_jp hRes
+    dsimp only [jp0] at hRes
+    have hRes : jpKS () = .ok rc := by
+      cases hKS : attrs.kernelShape? with
+      | none => rw [hKS] at hRes; exact hRes
+      | some ks => rcases ks with ⟨khA, kwA⟩; rw [hKS] at hRes; exact (except_ite_throw_jp hRes).2
+    dsimp only [jpKS] at hRes
+    obtain ⟨_, hRes⟩ := except_ite_throw_jp hRes
+    dsimp only [jpGrp] at hRes
+    have hBiasRes : (∀ bSh, bSh? = some bSh → bSh = [cout]) ∧ jpBias () = .ok rc := by
+      cases bSh? with
+      | none => exact ⟨(fun _ h => by cases h), hRes⟩
+      | some bSh =>
+        obtain ⟨hBNe, hNext⟩ := except_ite_throw_jp hRes
+        exact ⟨(fun bSh' hEq => by cases hEq; simpa [bne_eq_false_iff_eq] using hBNe), hNext⟩
+    obtain ⟨hBiasShape, hRes⟩ := hBiasRes
+    dsimp -zeta -zetaHave only [jpBias] at hRes
+    rcases hSt : attrs.strides?.getD (1, 1) with ⟨sy, sx⟩
+    rw [hSt] at hRes
+    dsimp -zeta -zetaHave only at hRes
+    extract_lets jpPad at hRes
+    have hPadRes : ∃ pt pl pb pr, jpPad (pt, pl, pb, pr) = .ok rc := by
+      split at hRes
+      · rcases hP : attrs.pads?.getD (0, 0, 0, 0) with ⟨pt, pl, pb, pr⟩
+        rw [hP] at hRes
+        exact ⟨pt, pl, pb, pr, by simpa [bind, Except.bind, pure, Except.pure] using hRes⟩
+      · split at hRes
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hRes
+        · split at hRes
+          · exact ⟨0, 0, 0, 0, by simpa [bind, Except.bind, pure, Except.pure] using hRes⟩
+          · split at hRes <;> exact ⟨_, _, _, _, by simpa [bind, Except.bind, pure, Except.pure] using hRes⟩
+    obtain ⟨pt, pl, pb, pr, hRes⟩ := hPadRes
+    dsimp -zeta -zetaHave only [jpPad] at hRes
+    extract_lets hout wout outSh pads jpEnd jpPadChk at hRes
+    obtain ⟨_, hRes⟩ := except_ite_throw_jp hRes
+    dsimp -zeta -zetaHave only [jpPadChk] at hRes
+    cases hInD : logicalToDims? [1, cin, hin, win] with
+    | none => rw [hInD] at hRes; simp [throw, throwThe, MonadExceptOf.throw] at hRes
+    | some inD =>
+      rw [hInD] at hRes; dsimp -zeta -zetaHave only at hRes
+      cases hOutD : logicalToDims? outSh with
+      | none => rw [hOutD] at hRes; simp [throw, throwThe, MonadExceptOf.throw] at hRes
+      | some outD =>
+        rw [hOutD] at hRes; dsimp -zeta -zetaHave only at hRes
+        cases hGeom : checkCoreConvGeom? inD outD kh kw sy sx pads groups with
+        | none => rw [hGeom] at hRes; simp [throw, throwThe, MonadExceptOf.throw] at hRes
+        | some cg =>
+          rcases cg with ⟨pt', pl', isDw⟩
+          rw [hGeom] at hRes; dsimp -zeta -zetaHave only at hRes
+          extract_lets expectedCinW at hRes
+          obtain ⟨hCinW, hPure⟩ := except_ite_throw_jp hRes
+          dsimp -zeta -zetaHave only [jpEnd] at hPure
+          cases hPure
+          have hInDEq : inD = { c := cin, h := hin, w := win } := by
+            simp only [logicalToDims?] at hInD
+            split at hInD
+            · exact (Option.some.inj hInD).symm
+            · cases hInD
+          subst hInDEq
+          have hInPos := logicalToDims_pos hInD
+          have hOutDC : outD.c = cout := by
+            simp only [logicalToDims?, outSh] at hOutD
+            split at hOutD
+            · rw [← Option.some.inj hOutD]
+            · cases hOutD
+          have hOutPos : 0 < cout := hOutDC ▸ (logicalToDims_pos hOutD).1
+          have hCinWEq : cinW = if isDw then 1 else cin := by
+            simpa [expectedCinW, bne_eq_false_iff_eq] using hCinW
+          have hGrp1Imp : groups = 1 → isDw = false ∧ cinW = cin := by
+            intro hGrp1
+            have hNotDw : isDw = false := by
+              have hG := hGeom
+              rw [hGrp1] at hG
+              unfold checkCoreConvGeom? at hG
+              have hL : pads.toList = [pt, pl, pb, pr] := rfl
+              rw [hL] at hG; dsimp only at hG
+              split at hG <;> split at hG <;> (cases hG) <;>
+                (by_cases hc : cin > 1
+                 · simp [beq_false_of_ne (by omega : 1 ≠ cin)]
+                 · simp [decide_eq_false hc])
+            exact ⟨hNotDw, by simpa [hNotDw] using hCinWEq⟩
+          exact ⟨cin, hin, win, cout, cinW, kh, kw, pt, pl, pb, pr, pt', pl', isDw, outD,
+            rfl, rfl, hInPos.1, hInPos.2.1, hInPos.2.2, hOutPos, rfl, rfl, rfl,
+            rfl, hOutD, hOutDC, rfl, hGeom, hCinWEq, hGrp1Imp, hBiasShape⟩
+  · simp [throw, throwThe, MonadExceptOf.throw] at hRes
+
 theorem evalCoreConvVal_exists
     (attrs : OnnxConvAttrs) (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
     (rc : ResolvedOnnxConv)
@@ -1494,241 +1611,18 @@ theorem evalCoreConvVal_exists
         { shape := rc.outShape.toArray, dtype := .fp16 } = some [y] ∧
       y.shape = rc.outShape ∧
       ∀ idx, isF16NaN (y.data idx) = false := by
-  unfold resolveOnnxConv at hRes
-  cases hX : x.shape with
-  | nil => rw [hX] at hRes; cases hRes
-  | cons x0 xs1 =>
-    cases x0 with
-    | zero => rw [hX] at hRes; cases hRes
-    | succ x0' =>
-      cases x0' with
-      | succ _ => rw [hX] at hRes; cases hRes
-      | zero =>
-        cases xs1 with
-        | nil => rw [hX] at hRes; cases hRes
-        | cons cin xs2 =>
-          cases xs2 with
-          | nil => rw [hX] at hRes; cases hRes
-          | cons hin xs3 =>
-            cases xs3 with
-            | nil => rw [hX] at hRes; cases hRes
-            | cons win xs4 =>
-              cases xs4 with
-              | cons _ _ => rw [hX] at hRes; cases hRes
-              | nil =>
-                cases hW : w.shape with
-                | nil => rw [hX, hW] at hRes; cases hRes
-                | cons cout ws1 =>
-                  cases ws1 with
-                  | nil => rw [hX, hW] at hRes; cases hRes
-                  | cons cinW ws2 =>
-                    cases ws2 with
-                    | nil => rw [hX, hW] at hRes; cases hRes
-                    | cons kh ws3 =>
-                      cases ws3 with
-                      | nil => rw [hX, hW] at hRes; cases hRes
-                      | cons kw ws4 =>
-                        cases ws4 with
-                        | cons _ _ => rw [hX, hW] at hRes; cases hRes
-                        | nil =>
-                          rw [hX, hW] at hRes; dsimp only at hRes
-                          obtain ⟨_, h1⟩ := except_ite_throw_ok hRes
-                          have hAfterKS :
-                              (do
-                                let groups := attrs.group?.getD 1
-                                if groups == 0 || cin % groups != 0 || cout % groups != 0 || cinW != cin / groups then
-                                  throw s!"Conv: invalid channel/group geometry cin={cin} cout={cout} cinW={cinW} group={groups}"
-                                if let some bSh := b?.map TensorVal.shape then
-                                  if bSh != [cout] then
-                                    throw s!"Conv: bias shape {bSh} != expected [{cout}]"
-                                let (sy, sx) := attrs.strides?.getD (1, 1)
-                                let (pt, pl, pb, pr) ←
-                                  if attrs.autoPad == "NOTSET" then
-                                    pure (attrs.pads?.getD (0, 0, 0, 0))
-                                  else if attrs.pads?.isSome then
-                                    throw s!"Conv: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
-                                  else if attrs.autoPad == "VALID" then
-                                    pure (0, 0, 0, 0)
-                                  else
-                                    let oh := (hin + sy - 1) / sy
-                                    let ow := (win + sx - 1) / sx
-                                    let padH := ((oh - 1) * sy + kh) - hin
-                                    let padW := ((ow - 1) * sx + kw) - win
-                                    if attrs.autoPad == "SAME_UPPER" then
-                                      let pt := padH / 2
-                                      let pl := padW / 2
-                                      pure (pt, pl, padH - pt, padW - pl)
-                                    else
-                                      let pb := padH / 2
-                                      let pr := padW / 2
-                                      pure (padH - pb, padW - pr, pb, pr)
-                                if hin + pt + pb < kh || win + pl + pr < kw then
-                                  throw s!"Conv: padded input ({hin}+{pt}+{pb}, {win}+{pl}+{pr}) smaller than kernel ({kh}, {kw})"
-                                let hout := (hin + pt + pb - kh) / sy + 1
-                                let wout := (win + pl + pr - kw) / sx + 1
-                                let outSh := [1, cout, hout, wout]
-                                let pads := #[pt, pl, pb, pr]
-                                let some inD := logicalToDims? [1, cin, hin, win]
-                                  | throw s!"Conv: unsupported input shape {[1, cin, hin, win]}"
-                                let some outD := logicalToDims? outSh
-                                  | throw s!"Conv: unsupported output shape {outSh}"
-                                let some (_, _, isDw) := checkCoreConvGeom? inD outD kh kw sy sx pads groups
-                                  | throw s!"Conv: unsupported ANE NE conv geometry in={[1, cin, hin, win]} out={outSh} k=({kh},{kw}) s=({sy},{sx}) pads={pads.toList} group={groups}"
-                                let expectedCinW := if isDw then 1 else cin
-                                if cinW != expectedCinW then
-                                  throw s!"Conv: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
-                                pure ({ kh := kh, kw := kw, sy := sy, sx := sx, pads := pads, groups := groups, outShape := outSh } : ResolvedOnnxConv) :
-                                Except String ResolvedOnnxConv) =
-                                Except.ok rc := by
-                            cases hKS : attrs.kernelShape? with
-                            | none => rw [hKS] at h1; exact h1
-                            | some ks =>
-                              rcases ks with ⟨khA, kwA⟩
-                              rw [hKS] at h1
-                              dsimp only at h1
-                              obtain ⟨_, h1'⟩ := except_ite_throw_ok h1
-                              exact h1'
-                          obtain ⟨_, h3⟩ := except_ite_throw_ok hAfterKS
-                          have hBiasAndPads :
-                              (∀ b, b? = some b → b.shape = [cout]) ∧
-                              ∃ pt pl pb pr : Nat,
-                                (do
-                                  let groups := attrs.group?.getD 1
-                                  let (sy, sx) := attrs.strides?.getD (1, 1)
-                                  if hin + pt + pb < kh || win + pl + pr < kw then
-                                    throw s!"Conv: padded input ({hin}+{pt}+{pb}, {win}+{pl}+{pr}) smaller than kernel ({kh}, {kw})"
-                                  let hout := (hin + pt + pb - kh) / sy + 1
-                                  let wout := (win + pl + pr - kw) / sx + 1
-                                  let outSh := [1, cout, hout, wout]
-                                  let pads := #[pt, pl, pb, pr]
-                                  let some inD := logicalToDims? [1, cin, hin, win]
-                                    | throw s!"Conv: unsupported input shape {[1, cin, hin, win]}"
-                                  let some outD := logicalToDims? outSh
-                                    | throw s!"Conv: unsupported output shape {outSh}"
-                                  let some (_, _, isDw) := checkCoreConvGeom? inD outD kh kw sy sx pads groups
-                                    | throw s!"Conv: unsupported ANE NE conv geometry in={[1, cin, hin, win]} out={outSh} k=({kh},{kw}) s=({sy},{sx}) pads={pads.toList} group={groups}"
-                                  let expectedCinW := if isDw then 1 else cin
-                                  if cinW != expectedCinW then
-                                    throw s!"Conv: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
-                                  pure ({ kh := kh, kw := kw, sy := sy, sx := sx, pads := pads, groups := groups, outShape := outSh } : ResolvedOnnxConv) :
-                                  Except String ResolvedOnnxConv) =
-                                  Except.ok rc := by
-                            have hAfterBias :
-                                (∀ b, b? = some b → b.shape = [cout]) ∧
-                                (do
-                                  let groups := attrs.group?.getD 1
-                                  let (sy, sx) := attrs.strides?.getD (1, 1)
-                                  let (pt, pl, pb, pr) ←
-                                    if attrs.autoPad == "NOTSET" then
-                                      pure (attrs.pads?.getD (0, 0, 0, 0))
-                                    else if attrs.pads?.isSome then
-                                      throw s!"Conv: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
-                                    else if attrs.autoPad == "VALID" then
-                                      pure (0, 0, 0, 0)
-                                    else
-                                      let oh := (hin + sy - 1) / sy
-                                      let ow := (win + sx - 1) / sx
-                                      let padH := ((oh - 1) * sy + kh) - hin
-                                      let padW := ((ow - 1) * sx + kw) - win
-                                      if attrs.autoPad == "SAME_UPPER" then
-                                        let pt := padH / 2
-                                        let pl := padW / 2
-                                        pure (pt, pl, padH - pt, padW - pl)
-                                      else
-                                        let pb := padH / 2
-                                        let pr := padW / 2
-                                        pure (padH - pb, padW - pr, pb, pr)
-                                  if hin + pt + pb < kh || win + pl + pr < kw then
-                                    throw s!"Conv: padded input ({hin}+{pt}+{pb}, {win}+{pl}+{pr}) smaller than kernel ({kh}, {kw})"
-                                  let hout := (hin + pt + pb - kh) / sy + 1
-                                  let wout := (win + pl + pr - kw) / sx + 1
-                                  let outSh := [1, cout, hout, wout]
-                                  let pads := #[pt, pl, pb, pr]
-                                  let some inD := logicalToDims? [1, cin, hin, win]
-                                    | throw s!"Conv: unsupported input shape {[1, cin, hin, win]}"
-                                  let some outD := logicalToDims? outSh
-                                    | throw s!"Conv: unsupported output shape {outSh}"
-                                  let some (_, _, isDw) := checkCoreConvGeom? inD outD kh kw sy sx pads groups
-                                    | throw s!"Conv: unsupported ANE NE conv geometry in={[1, cin, hin, win]} out={outSh} k=({kh},{kw}) s=({sy},{sx}) pads={pads.toList} group={groups}"
-                                  let expectedCinW := if isDw then 1 else cin
-                                  if cinW != expectedCinW then
-                                    throw s!"Conv: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
-                                  pure ({ kh := kh, kw := kw, sy := sy, sx := sx, pads := pads, groups := groups, outShape := outSh } : ResolvedOnnxConv) :
-                                  Except String ResolvedOnnxConv) =
-                                  Except.ok rc := by
-                              cases b? with
-                              | none => exact ⟨(fun _ h => by cases h), by simpa using h3⟩
-                              | some b =>
-                                simp only [Option.map_some] at h3
-                                obtain ⟨hBNe, h3'⟩ := except_ite_throw_ok h3
-                                exact ⟨fun b' hEq => by cases hEq; simpa [bne_eq_false_iff_eq] using hBNe, h3'⟩
-                            refine ⟨hAfterBias.1, ?_⟩
-                            have hP := hAfterBias.2
-                            by_cases hNS : (attrs.autoPad == "NOTSET") = true
-                            · simp only [hNS, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                              exact ⟨_, _, _, _, hP⟩
-                            · have hNSF : (attrs.autoPad == "NOTSET") = false := Bool.eq_false_iff.mpr hNS
-                              simp only [hNSF, Bool.false_eq_true, ↓reduceIte] at hP
-                              by_cases hPS : attrs.pads?.isSome = true
-                              · simp [hPS, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hP
-                              · have hPSF : attrs.pads?.isSome = false := Bool.eq_false_iff.mpr hPS
-                                simp only [hPSF, Bool.false_eq_true, ↓reduceIte] at hP
-                                by_cases hVal : (attrs.autoPad == "VALID") = true
-                                · simp only [hVal, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                                  exact ⟨0, 0, 0, 0, hP⟩
-                                · have hValF : (attrs.autoPad == "VALID") = false := Bool.eq_false_iff.mpr hVal
-                                  simp only [hValF, Bool.false_eq_true, ↓reduceIte] at hP
-                                  by_cases hSU : (attrs.autoPad == "SAME_UPPER") = true
-                                  · simp only [hSU, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                                    exact ⟨_, _, _, _, hP⟩
-                                  · have hSUF : (attrs.autoPad == "SAME_UPPER") = false := Bool.eq_false_iff.mpr hSU
-                                    simp only [hSUF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hP
-                                    exact ⟨_, _, _, _, hP⟩
-                          obtain ⟨hBiasShape0, pt, pl, pb, pr, h5⟩ := hBiasAndPads
-                          rcases hSt : attrs.strides?.getD (1, 1) with ⟨sy, sx⟩
-                          rw [hSt] at h5; dsimp only at h5
-                          obtain ⟨_, h6⟩ := except_ite_throw_ok h5
-                          cases hInD : logicalToDims? [1, cin, hin, win] with
-                          | none => rw [hInD] at h6; cases h6
-                          | some inD =>
-                            rw [hInD] at h6; dsimp only at h6
-                            cases hOutD : logicalToDims? [1, cout, (hin + pt + pb - kh) / sy + 1,
-                                (win + pl + pr - kw) / sx + 1] with
-                            | none => rw [hOutD] at h6; cases h6
-                            | some outD =>
-                              rw [hOutD] at h6; dsimp only at h6
-                              cases hGeom : checkCoreConvGeom? inD outD kh kw sy sx
-                                  #[pt, pl, pb, pr] (attrs.group?.getD 1) with
-                              | none => rw [hGeom] at h6; cases h6
-                              | some cg =>
-                                rcases cg with ⟨pt', pl', isDw⟩
-                                rw [hGeom] at h6; dsimp only at h6
-                                obtain ⟨hCinW, hPure⟩ := except_ite_throw_ok h6
-                                cases hPure
-                                clear hRes h1 hAfterKS h3 h5 h6
-                                dsimp only
-                                have hCinEq : inD.c = cin := by
-                                  simp only [logicalToDims?] at hInD
-                                  cases hC : (decide (cin > 0) && decide (hin > 0) && decide (win > 0)) with
-                                  | false => simp [hC] at hInD
-                                  | true => simp only [hC, ↓reduceIte, Option.some.injEq] at hInD; rw [← hInD]
-                                have hCoutEq : outD.c = cout := by
-                                  simp [logicalToDims?] at hOutD
-                                  rw [← hOutD.2]
-                                have hCinWEq : cinW = if isDw then 1 else inD.c := by
-                                  rw [hCinEq]; simpa [bne_eq_false_iff_eq] using hCinW
-                                have hWB : coreConvWBShapeOk w b? inD.c outD.c kh kw isDw = true := by
-                                  unfold coreConvWBShapeOk
-                                  rw [hW, hCoutEq, hCinWEq]
-                                  cases hB : b? with
-                                  | none => simp
-                                  | some b =>
-                                    have hBSh := hBiasShape0 b hB
-                                    simp [hBSh]
-                                have hInD' : logicalToDims? x.shape = some inD := hX.symm ▸ hInD
-                                exact evalCoreConvVal_of_geom x w b? _ inD outD kh kw sy sx
-                                  #[pt, pl, pb, pr] (attrs.group?.getD 1) pt' pl' isDw
-                                  hInD' hOutD (by rw [hX]; rfl) hGeom hWB
+  obtain ⟨cin, hin, win, cout, cinW, kh, kw, pt, pl, pb, pr, pt', pl', isDw, outD,
+    hX, hW, _, _, _, _, hKh, hKw, _, hInD, hOutD, hOutDC, hPair, hGeom, hCinWEq, _, hBiasSh⟩ :=
+    resolveOnnxConv_props hRes
+  have hWB : coreConvWBShapeOk w b? cin outD.c kh kw isDw = true := by
+    unfold coreConvWBShapeOk
+    rw [hW, hOutDC, hCinWEq]
+    cases hB : b? with
+    | none => simp
+    | some b => simp [hBiasSh b.shape (by simp [hB])]
+  rw [hKh, hKw]
+  exact evalCoreConvVal_of_geom x w b? rc.outShape { c := cin, h := hin, w := win } outD
+    kh kw rc.sy rc.sx rc.pads rc.groups pt' pl' isDw hInD hOutD hPair hGeom hWB
 
 theorem evalCoreConvVal_exists_gemm
     (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16)) (cin cout : Nat)
@@ -2282,31 +2176,6 @@ private theorem parseOnnxInitSpec_dataType {t : OnnxTensor} {spec : OnnxInitSpec
   obtain ⟨hDtNe, _⟩ := except_ite_throw_ok h2
   simpa [bne_eq_false_iff_eq] using hDtNe
 
-theorem extractOnnxInitSpecsAux_eq_all
-    {ts : List OnnxTensor} {seen : List String}
-    {specs fp16s : List OnnxInitSpec} {i64s : OnnxInt64InitMap}
-    (hOld : extractOnnxInitSpecsAux ts seen = .ok specs)
-    (hAll : extractOnnxAllInitSpecsAux ts seen = .ok (fp16s, i64s)) :
-    specs = fp16s ∧ i64s = [] := by
-  induction ts generalizing seen specs fp16s i64s with
-  | nil =>
-    unfold extractOnnxInitSpecsAux at hOld
-    unfold extractOnnxAllInitSpecsAux at hAll
-    cases hOld; cases hAll; exact ⟨rfl, rfl⟩
-  | cons t rest ih =>
-    unfold extractOnnxInitSpecsAux at hOld
-    obtain ⟨spec, hSpec, h1⟩ := except_bind_ok hOld
-    obtain ⟨hNotSeen, h2⟩ := except_ite_throw_ok h1
-    obtain ⟨tail, hTail, hPure⟩ := except_bind_ok h2
-    cases hPure
-    have hDt := parseOnnxInitSpec_dataType hSpec
-    unfold extractOnnxAllInitSpecsAux at hAll
-    simp only [hDt, ↓reduceIte, bind, Except.bind, hSpec, hNotSeen, Bool.false_eq_true] at hAll
-    obtain ⟨⟨fp16Tail, i64Tail⟩, hTailAll, hPureAll⟩ := except_bind_ok hAll
-    cases hPureAll
-    obtain ⟨hSpEq, hI64Eq⟩ := ih hTail hTailAll
-    exact ⟨congrArg (spec :: ·) hSpEq, hI64Eq⟩
-
 theorem extractOnnxAllInitSpecsAux_eq_withQuant
     {ts : List OnnxTensor} {seen : List String}
     {fp16s fp16s' : List OnnxInitSpec} {i64s i64s' : OnnxInt64InitMap} {qs : OnnxQuantInitMap}
@@ -2402,26 +2271,9 @@ theorem evalOnnxNodeWithContext_imp_extended {opset : Int} {int64Inits : OnnxInt
   obtain ⟨⟨⟩, hDisj, h2⟩ := except_bind_ok h1
   unfold evalOnnxNodeExtended
   simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisj]
-  split
-  · rename_i hOp; exfalso
-    rw [hOp] at h2; unfold evalOnnxNode at h2
-    simp [hDom, hOp] at h2
-  · rename_i hOp; exfalso
-    rw [hOp] at h2; unfold evalOnnxNode at h2
-    simp [hDom, hOp] at h2
-  · rename_i hOp; exfalso
-    rw [hOp] at h2; unfold evalOnnxNode at h2
-    simp [hDom, hOp] at h2
-  · rename_i hOp; exfalso
-    rw [hOp] at h2; unfold evalOnnxNode at h2
-    simp [hDom, hOp] at h2
-  · rename_i hOp; exfalso
-    rw [hOp] at h2; unfold evalOnnxNode at h2
-    simp [hDom, hOp] at h2
-  · rename_i hOp; exfalso
-    rw [hOp] at h2; unfold evalOnnxNode at h2
-    simp [hDom, hOp] at h2
-  · exact h
+  split <;> first
+    | exact h
+    | (rename_i hOp; exfalso; rw [hOp] at h2; unfold evalOnnxNode at h2; simp [hDom, hOp] at h2)
 
 theorem evalOnnxNodesWithContext_imp_extended {opset : Int} {int64Inits : OnnxInt64InitMap}
     {env env' : OnnxValEnv} {nodes : List OnnxNode}

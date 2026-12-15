@@ -584,7 +584,7 @@ def topk_indices(logits: "np.ndarray", k: int = 5) -> List[int]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Export pretrained DeiT-Tiny (or ViT-Tiny) to channels-first FP16 ONNX (opset 20)."
+        description="Export pretrained DeiT-Tiny (or ViT-Tiny) to channels-first FP16/quantized ONNX (opset 20/21)."
     )
     ap.add_argument(
         "--model",
