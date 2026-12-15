@@ -57,6 +57,18 @@ Supported operators & features (added via Lane A spec commits):
   `beta = 1.0`, `transA = 0`, `transB = 1`, `A:[1, Cin]`, `B:[Cout, Cin]`, optional `C:[Cout]`)
   and general 2D dynamic matmul `Y = alpha * (A * B)` (`transA = 0`, `transB = 0`, `beta = 1.0`,
   no `C`, exact finite non-zero FP16 `alpha`, `2 ≤ M ≤ 2048, 2 ≤ K ≤ 32768, 1 ≤ N ≤ 65535`).
+- `Gelu` (opset ≥ 20): exact ANE NE LUT FP16 GELU (`evalCoreLutVal (.lut .gelu)`,
+  optional `approximate = "none"`, over 4D `[1, C, H, W]`, 3D `[H, M, K]`, and 2D `[M, K]`).
+- `Reciprocal`: exact ANE NE LUT FP16 reciprocal (`evalCoreLutVal (.lut .inverse)`).
+- `Sqrt`: exact ANE NE LUT FP16 square root (`evalCoreLutVal (.lut .sqrt)`).
+- `ReduceMean` (opset ≥ 7): exact ANE FP16 mean reduction (`evalCoreReduceVal .mean`, supporting
+  both opset `< 18` `axes` attribute and opset `≥ 18` optional `INT64` `axes` input +
+  `noop_with_empty_axes`, `keepdims ∈ {0, 1}`, negative-axis normalization, and optional squeeze).
+- `Softmax` (opset ≥ 13): exact ANE FP16 5-step softmax (`reduce .max → sub → lut .exp →
+  reduce .invSum → mul`, optional `axis` default `-1`, uniform across spatial and channel axes).
+- `LayerNormalization` (opset ≥ 17): exact ANE FP16 layer normalization (`reduce .mean → sub →
+  elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) → lut (.rsqrt 0.0) → mul →
+  mul scale → optional add bias`, `axis` default `-1`, `epsilon` default `1e-5`, `stash_type = 1`).
 -/
 
 namespace Vane.Spec
@@ -2110,6 +2122,553 @@ def evalOnnxGraphWithOpset (opset : Int) (g : OnnxGraph)
   let outs ← collectOnnxOutputs envFinal g.outputs.toList
   pure outs.toArray
 
+-- ============================================================================
+-- 5. Extended ViT/Transformer ONNX Operator Semantics (`Gelu`, `Reciprocal`,
+--    `Sqrt`, `ReduceMean`, `Softmax`, `LayerNormalization`)
+-- ============================================================================
+
+/-- Unlift a canonical single-head 3D tensor `[1, m, k]` back to 2D `[m, k]` preserving
+    flat element order identically. -/
+def unliftOnnxTensorVal3DTo2D (m k : Nat) (y3 : TensorVal UInt16) : Option (TensorVal UInt16) :=
+  if hY : y3.shape = [1, m, k] then
+    have hProd : shapeProd [m, k] = shapeProd y3.shape := by
+      rw [hY]; simp [shapeProd]
+    some {
+      shape := [m, k]
+      data := fun idx => y3.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProd⟩
+    }
+  else
+    none
+
+/-- Evaluate a single-input ANE NE LUT op (`evalCoreLutVal`) on any supported 4D `[1, C, H, W]`,
+    3D `[H, M, K]`, or 2D `[M, K]` FP16 tensor (lifting general 2D `[M, K]` with `M ≥ 2` to
+    `[1, M, K]` and unlifting back to `[M, K]`). -/
+def evalOnnxCoreLutTensor (opName : String) (act : Lut.NeActSpec) (x : TensorVal UInt16) :
+    Except String (TensorVal UInt16) := do
+  match logicalToDims? x.shape with
+  | some d =>
+    validateTensorDims d opName
+    let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
+    match evalCoreLutVal act x outTy with
+    | some [y] => pure y
+    | _ => throw s!"evalOnnxNode: {opName} evaluation failed for shape {x.shape}"
+  | none =>
+    match x.shape with
+    | [m, k] =>
+      if m >= 2 && k >= 1 then
+        let x3 := liftOnnxTensorVal2DTo3D x
+        let some d := logicalToDims? x3.shape
+          | throw s!"evalOnnxNode: {opName} unsupported 2D shape {x.shape}"
+        validateTensorDims d opName
+        let outTy3 : TensorType := { shape := #[1, m, k], dtype := .fp16 }
+        match evalCoreLutVal act x3 outTy3 with
+        | some [y3] =>
+          match unliftOnnxTensorVal3DTo2D m k y3 with
+          | some y => pure y
+          | none => throw s!"evalOnnxNode: {opName} 2D unlift shape mismatch {y3.shape}"
+        | _ => throw s!"evalOnnxNode: {opName} evaluation failed for 2D shape {x.shape}"
+      else
+        throw s!"evalOnnxNode: {opName} unsupported input shape {x.shape}"
+    | _ =>
+      throw s!"evalOnnxNode: {opName} unsupported input shape {x.shape}"
+
+/-- Evaluate a single-input ANE PE unary op (`evalCoreUnaryVal`) on any supported 4D `[1, C, H, W]`,
+    3D `[H, M, K]`, or 2D `[M, K]` FP16 tensor (lifting general 2D `[M, K]` with `M ≥ 2` to
+    `[1, M, K]` and unlifting back to `[M, K]`). -/
+def evalOnnxCoreUnaryTensor (opName : String) (uop : ElemUnaryOp) (x : TensorVal UInt16) :
+    Except String (TensorVal UInt16) := do
+  match logicalToDims? x.shape with
+  | some d =>
+    validateTensorDims d opName
+    let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
+    match evalCoreUnaryVal uop x outTy with
+    | some [y] => pure y
+    | _ => throw s!"evalOnnxNode: {opName} unary evaluation failed for shape {x.shape}"
+  | none =>
+    match x.shape with
+    | [m, k] =>
+      if m >= 2 && k >= 1 then
+        let x3 := liftOnnxTensorVal2DTo3D x
+        let some d := logicalToDims? x3.shape
+          | throw s!"evalOnnxNode: {opName} unsupported 2D shape {x.shape}"
+        validateTensorDims d opName
+        let outTy3 : TensorType := { shape := #[1, m, k], dtype := .fp16 }
+        match evalCoreUnaryVal uop x3 outTy3 with
+        | some [y3] =>
+          match unliftOnnxTensorVal3DTo2D m k y3 with
+          | some y => pure y
+          | none => throw s!"evalOnnxNode: {opName} 2D unary unlift shape mismatch {y3.shape}"
+        | _ => throw s!"evalOnnxNode: {opName} unary evaluation failed for 2D shape {x.shape}"
+      else
+        throw s!"evalOnnxNode: {opName} unsupported input shape {x.shape}"
+    | _ =>
+      throw s!"evalOnnxNode: {opName} unsupported input shape {x.shape}"
+
+/-- Evaluate a broadcast ANE PE binary op (`evalCoreBinaryVal` + 2D `[M, K]` fallback) on two
+    FP16 tensors. -/
+def evalOnnxCoreBinaryTensor (opName : String) (bop : ElemBinaryOp)
+    (lhs rhs : TensorVal UInt16) : Except String (TensorVal UInt16) := do
+  let some outSh := onnxBroadcastShape? lhs.shape rhs.shape
+    | throw s!"evalOnnxNode: {opName} incompatible broadcast shapes {lhs.shape} and {rhs.shape}"
+  let outTy : TensorType := { shape := outSh.toArray, dtype := .fp16 }
+  match evalCoreBinaryVal bop lhs rhs outTy with
+  | some [y] => pure y
+  | _ =>
+    match evalOnnxPeBinary2DFallback bop lhs rhs outSh with
+    | some y => pure y
+    | none =>
+      throw s!"evalOnnxNode: {opName} unsupported binary broadcast geometry {lhs.shape} and {rhs.shape} -> {outSh}"
+
+/-- Compute the `keepdims = true` output shape produced by replacing each axis in `axes` with `1`. -/
+def onnxReduceKeepDimsShape (inShape : List Nat) (axes : Array Nat) : List Nat :=
+  axes.foldl (fun sh ax => if ax < sh.length then sh.set ax 1 else sh) inShape
+
+/-- Evaluate a `keepdims = true` ANE FP16 reduction (`evalCoreReduceVal`) on any supported
+    4D `[1, C, H, W]`, 3D `[H, M, K]`, or 2D `[M, K]` FP16 tensor (lifting general 2D `[M, K]`
+    with `M ≥ 2` and `axes = #[1]` to 3D `[1, M, K]` with `axes = #[2]`). -/
+def evalOnnxCoreReduceTensor (opName : String) (op : ReduceOp) (axes : Array Nat)
+    (eps : UInt16) (x : TensorVal UInt16) : Except String (TensorVal UInt16) := do
+  let redSh := onnxReduceKeepDimsShape x.shape axes
+  match logicalToDims? x.shape with
+  | some d =>
+    validateTensorDims d opName
+    let outTy : TensorType := { shape := redSh.toArray, dtype := .fp16 }
+    match evalCoreReduceVal op axes true eps x outTy with
+    | some [y] => pure y
+    | _ =>
+      throw s!"evalOnnxNode: {opName} reduction {op.name} failed for shape {x.shape} axes {axes.toList}"
+  | none =>
+    match x.shape with
+    | [m, k] =>
+      if m >= 2 && k >= 1 && !axes.isEmpty && axes.all (· == 1) then
+        let x3 := liftOnnxTensorVal2DTo3D x
+        let some d := logicalToDims? x3.shape
+          | throw s!"evalOnnxNode: {opName} unsupported 2D reduction shape {x.shape}"
+        validateTensorDims d opName
+        let outTy3 : TensorType := { shape := #[1, m, 1], dtype := .fp16 }
+        match evalCoreReduceVal op #[2] true eps x3 outTy3 with
+        | some [y3] =>
+          match unliftOnnxTensorVal3DTo2D m 1 y3 with
+          | some y => pure y
+          | none => throw s!"evalOnnxNode: {opName} 2D reduction unlift shape mismatch {y3.shape}"
+        | _ =>
+          throw s!"evalOnnxNode: {opName} 2D reduction {op.name} failed for shape {x.shape} axes {axes.toList}"
+      else
+        throw s!"evalOnnxNode: {opName} unsupported reduction shape {x.shape} axes {axes.toList}"
+    | _ =>
+      throw s!"evalOnnxNode: {opName} unsupported reduction shape {x.shape} axes {axes.toList}"
+
+/-- Parse and validate ONNX `Gelu` attributes (optional STRING `approximate`, default `"none"`). -/
+def parseOnnxGeluAttrsAux (seenApprox : Bool) : List OnnxAttribute → Except String Unit
+  | [] => .ok ()
+  | a :: rest =>
+    if a.name == "approximate" then
+      if seenApprox then .error "Gelu: duplicate 'approximate' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Gelu: 'approximate' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Gelu: 'approximate' is not valid UTF-8"
+        | some s =>
+          if s != "none" then
+            .error s!"Gelu: unsupported approximate='{s}' (only 'none' supported)"
+          else
+            parseOnnxGeluAttrsAux true rest
+    else
+      .error s!"Gelu: unsupported attribute '{a.name}'"
+
+/-- Evaluate one ONNX `Gelu` node (opset ≥ 20, `approximate = "none"`) under Vane's ANE-exact
+    NE LUT FP16 semantics (`evalCoreLutVal (.lut .gelu)`). -/
+def evalOnnxGelu (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 20 then
+    throw s!"evalOnnxNode: Gelu requires opset >= 20, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Gelu expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxGeluAttrsAux false nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Gelu output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Gelu input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Gelu" (.lut .gelu) x
+  pure ((outName, y) :: env)
+
+/-- Evaluate one ONNX `Reciprocal` node under Vane's ANE-exact NE LUT FP16 semantics
+    (`evalCoreLutVal (.lut .inverse)`). -/
+def evalOnnxReciprocal (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Reciprocal expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Reciprocal expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Reciprocal output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Reciprocal input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Reciprocal" (.lut .inverse) x
+  pure ((outName, y) :: env)
+
+/-- Evaluate one ONNX `Sqrt` node under Vane's ANE-exact NE LUT FP16 semantics
+    (`evalCoreLutVal (.lut .sqrt)`). -/
+def evalOnnxSqrt (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Sqrt expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Sqrt expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Sqrt output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Sqrt input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Sqrt" (.lut .sqrt) x
+  pure ((outName, y) :: env)
+
+/-- Insert a `Nat` into a strictly ascending list. -/
+def insertSortedNat (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys => if x < y then x :: y :: ys else y :: insertSortedNat x ys
+
+/-- Normalize, deduplicate, and sort ascending a list of signed ONNX axis indices against `rank`. -/
+def normalizeSortUniqueAxesAux (opName : String) (rank : Nat) (seen : List Nat) :
+    List Int → Except String (List Nat)
+  | [] => .ok seen
+  | aRaw :: rest =>
+    let aNorm := if aRaw < 0 then aRaw + (rank : Int) else aRaw
+    if aNorm < 0 || aNorm >= (rank : Int) then
+      .error s!"{opName}: axis={aRaw} out of range for rank {rank}"
+    else
+      let ax := aNorm.toNat
+      if seen.contains ax then
+        .error s!"{opName}: duplicate axis {ax}"
+      else
+        normalizeSortUniqueAxesAux opName rank (insertSortedNat ax seen) rest
+
+/-- Drop dimensions at indices belonging to `axes` from `shape` (for `keepdims = 0`). -/
+def dropAxesFromShapeAux (idx : Nat) (axes : List Nat) : List Nat → List Nat
+  | [] => []
+  | d :: ds =>
+    if axes.contains idx then
+      dropAxesFromShapeAux (idx + 1) axes ds
+    else
+      d :: dropAxesFromShapeAux (idx + 1) axes ds
+
+/-- Parsed attributes for an ONNX `ReduceMean` node. -/
+structure OnnxReduceMeanAttrs where
+  axes? : Option (Array Int) := none
+  keepdims : Nat := 1
+  hasKeepdims : Bool := false
+  noopWithEmptyAxes : Nat := 0
+  hasNoopWithEmptyAxes : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate ONNX `ReduceMean` attributes according to opset (`< 18` vs `≥ 18`). -/
+def parseOnnxReduceMeanAttrsAux (opset : Int) (acc : OnnxReduceMeanAttrs) :
+    List OnnxAttribute → Except String OnnxReduceMeanAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "axes" =>
+      if opset >= 18 then
+        .error s!"ReduceMean: 'axes' attribute is forbidden in opset {opset} (>= 18; pass axes as input 1)"
+      else if acc.axes?.isSome then
+        .error "ReduceMean: duplicate 'axes' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then
+        .error "ReduceMean: 'axes' must have INTS type"
+      else
+        parseOnnxReduceMeanAttrsAux opset { acc with axes? := some a.ints } rest
+    | "keepdims" =>
+      if acc.hasKeepdims then
+        .error "ReduceMean: duplicate 'keepdims' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "ReduceMean: 'keepdims' must have INT type"
+      else if a.i != 0 && a.i != 1 then
+        .error s!"ReduceMean: unsupported keepdims={a.i} (expected 0 or 1)"
+      else
+        parseOnnxReduceMeanAttrsAux opset { acc with keepdims := a.i.toNat, hasKeepdims := true } rest
+    | "noop_with_empty_axes" =>
+      if opset < 18 then
+        .error s!"ReduceMean: 'noop_with_empty_axes' attribute requires opset >= 18, got {opset}"
+      else if acc.hasNoopWithEmptyAxes then
+        .error "ReduceMean: duplicate 'noop_with_empty_axes' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "ReduceMean: 'noop_with_empty_axes' must have INT type"
+      else if a.i != 0 && a.i != 1 then
+        .error s!"ReduceMean: unsupported noop_with_empty_axes={a.i} (expected 0 or 1)"
+      else
+        parseOnnxReduceMeanAttrsAux opset
+          { acc with noopWithEmptyAxes := a.i.toNat, hasNoopWithEmptyAxes := true } rest
+    | other =>
+      .error s!"ReduceMean: unsupported attribute '{other}'"
+
+/-- Evaluate one ONNX `ReduceMean` node (opset ≥ 7, supporting both opset `< 18` `axes`
+    attribute and opset `≥ 18` optional 1D `INT64` `axes` input + `noop_with_empty_axes`) via
+    `CoreFp16Sem.evalCoreReduceVal .mean`. -/
+def evalOnnxReduceMean (opset : Int) (int64Inits : OnnxInt64InitMap) (env : OnnxValEnv)
+    (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 7 then
+    throw s!"evalOnnxNode: ReduceMean requires opset >= 7, got {opset}"
+  if nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: ReduceMean expects 1 output, got {nd.outputs.size}"
+  if opset < 18 then
+    if nd.inputs.size != 1 then
+      throw s!"evalOnnxNode: ReduceMean (opset {opset} < 18) expects 1 input, got {nd.inputs.size}"
+  else
+    if nd.inputs.size != 1 && nd.inputs.size != 2 then
+      throw s!"evalOnnxNode: ReduceMean (opset {opset} >= 18) expects 1 or 2 inputs, got {nd.inputs.size}"
+  let attrs ← parseOnnxReduceMeanAttrsAux opset {} nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: ReduceMean output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env dataName
+    | throw s!"evalOnnxNode: unknown ReduceMean data tensor '{dataName}'"
+  let rawAxes : Array Int ←
+    if opset < 18 then
+      pure (attrs.axes?.getD #[])
+    else if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let axesName := nd.inputs[1]!
+      let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+        | throw s!"evalOnnxNode: ReduceMean axes input '{axesName}' must be a static INT64 initializer"
+      if axesSpec.shape.length != 1 then
+        throw s!"evalOnnxNode: ReduceMean axes initializer '{axesName}' must be 1D, got shape {axesSpec.shape}"
+      pure axesSpec.values
+    else
+      pure #[]
+  if rawAxes.isEmpty && attrs.noopWithEmptyAxes == 1 then
+    pure ((outName, x) :: env)
+  else
+    let rank := x.shape.length
+    let sortedAxes : List Nat ←
+      if rawAxes.isEmpty then
+        pure (List.range rank)
+      else
+        normalizeSortUniqueAxesAux "ReduceMean" rank [] rawAxes.toList
+    if sortedAxes.isEmpty then
+      throw s!"evalOnnxNode: ReduceMean resolved empty reduction axes for rank {rank}"
+    -- Axis 0 with unit batch dimension (`x.shape[0] == 1`) is a mathematical no-op for mean.
+    let coreAxes :=
+      if x.shape.getD 0 0 == 1 then
+        sortedAxes.filter (· != 0)
+      else
+        sortedAxes
+    let yKeep ←
+      if coreAxes.isEmpty then
+        pure x
+      else
+        evalOnnxCoreReduceTensor "ReduceMean" .mean coreAxes.toArray 0 x
+    if attrs.keepdims == 1 then
+      pure ((outName, yKeep) :: env)
+    else
+      let squeezedSh := dropAxesFromShapeAux 0 sortedAxes x.shape
+      match evalReshape squeezedSh.toArray yKeep with
+      | some y => pure ((outName, y) :: env)
+      | none =>
+        throw s!"evalOnnxNode: ReduceMean keepdims=0 reshape failed {yKeep.shape} -> {squeezedSh}"
+
+/-- Parse and validate ONNX `Softmax` attributes (optional INT `axis`, default `-1`). -/
+def parseOnnxSoftmaxAxisAux (seen : Bool) (axis : Int) : List OnnxAttribute → Except String Int
+  | [] => .ok axis
+  | a :: rest =>
+    if a.name == "axis" then
+      if seen then .error "Softmax: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Softmax: 'axis' must have INT type"
+      else parseOnnxSoftmaxAxisAux true a.i rest
+    else
+      .error s!"Softmax: unsupported attribute '{a.name}'"
+
+/-- Evaluate one ONNX `Softmax` node (opset ≥ 13, optional `axis` default `-1`) via the uniform
+    5-op ANE CoreIR composition `reduce .max → sub → lut (.lut .exp) → reduce .invSum → mul`,
+    matching `CoreFp16Sem` and `LayoutSelect` bit-for-bit across spatial (4D W, 3D K, 2D) and
+    channel (4D C with `W > 1`) axes. -/
+def evalOnnxSoftmax (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 13 then
+    throw s!"evalOnnxNode: Softmax requires opset >= 13, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Softmax expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let rawAxis ← parseOnnxSoftmaxAxisAux false (-1) nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Softmax output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Softmax input tensor '{inName}'"
+  let rank := x.shape.length
+  let aNorm := if rawAxis < 0 then rawAxis + (rank : Int) else rawAxis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: Softmax axis={rawAxis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  let maxVal ← evalOnnxCoreReduceTensor "Softmax" .max #[ax] 0 x
+  let diff ← evalOnnxCoreBinaryTensor "Softmax" .sub x maxVal
+  let expVal ← evalOnnxCoreLutTensor "Softmax" (.lut .exp) diff
+  let invSum ← evalOnnxCoreReduceTensor "Softmax" .invSum #[ax] 0 expVal
+  let y ← evalOnnxCoreBinaryTensor "Softmax" .mul expVal invSum
+  pure ((outName, y) :: env)
+
+/-- Parsed attributes for an ONNX `LayerNormalization` node (opset ≥ 17). -/
+structure OnnxLayerNormAttrs where
+  axis : Int := -1
+  hasAxis : Bool := false
+  epsilon : Float := 1e-5
+  hasEpsilon : Bool := false
+  stashType : Int := 1
+  hasStashType : Bool := false
+  deriving BEq, Inhabited
+
+/-- Parse and validate ONNX `LayerNormalization` attributes (`axis` default `-1`,
+    `epsilon` default `1e-5`, `stash_type` default `1`). -/
+def parseOnnxLayerNormAttrsAux (acc : OnnxLayerNormAttrs) :
+    List OnnxAttribute → Except String OnnxLayerNormAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "axis" =>
+      if acc.hasAxis then .error "LayerNormalization: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "LayerNormalization: 'axis' must have INT type"
+      else parseOnnxLayerNormAttrsAux { acc with axis := a.i, hasAxis := true } rest
+    | "epsilon" =>
+      if acc.hasEpsilon then .error "LayerNormalization: duplicate 'epsilon' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "LayerNormalization: 'epsilon' must have FLOAT type"
+      else parseOnnxLayerNormAttrsAux { acc with epsilon := a.f, hasEpsilon := true } rest
+    | "stash_type" =>
+      if acc.hasStashType then .error "LayerNormalization: duplicate 'stash_type' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "LayerNormalization: 'stash_type' must have INT type"
+      else if a.i != 1 then
+        .error s!"LayerNormalization: unsupported stash_type={a.i} (only 1 supported)"
+      else
+        parseOnnxLayerNormAttrsAux { acc with stashType := a.i, hasStashType := true } rest
+    | other =>
+      .error s!"LayerNormalization: unsupported attribute '{other}'"
+
+/-- Validate that a `LayerNormalization` `Scale` or `B` tensor shape broadcasts cleanly onto
+    `xShape[ax .. rank - 1]` (or onto full `xShape` with leading unit dims before `ax`). -/
+def validOnnxLayerNormParamShape (xShape paramShape : List Nat) (ax : Nat) : Bool :=
+  let rank := xShape.length
+  let tailShape := xShape.drop ax
+  (paramShape.length <= tailShape.length &&
+   onnxBroadcastShape? tailShape paramShape == some tailShape) ||
+  (paramShape.length <= rank &&
+   onnxBroadcastShape? xShape paramShape == some xShape &&
+   let aligned := List.replicate (rank - paramShape.length) 1 ++ paramShape
+   (aligned.take ax).all (· == 1))
+
+/-- Evaluate one ONNX `LayerNormalization` node (opset ≥ 17, 2 or 3 inputs `[X, Scale(, B)]`,
+    1 output `[Y]`) via the exact ANE CoreIR composition:
+    `reduce .mean → sub → elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) →
+     lut (.lut (.rsqrt 0.0)) → mul → mul scale → optional add bias`. -/
+def evalOnnxLayerNorm (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 17 then
+    throw s!"evalOnnxNode: LayerNormalization requires opset >= 17, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: LayerNormalization expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxLayerNormAttrsAux {} nd.attributes.toList
+  if attrs.epsilon.isNaN || attrs.epsilon.isInf || attrs.epsilon < 0.0 then
+    throw s!"evalOnnxNode: LayerNormalization invalid epsilon {attrs.epsilon}"
+  let epsBits := Float16.floatToF16CanonicalZero attrs.epsilon
+  if !Float16.f16IsFinite epsBits then
+    throw s!"evalOnnxNode: LayerNormalization epsilon {attrs.epsilon} overflows finite FP16"
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let biasName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: LayerNormalization output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown LayerNormalization input X '{xName}'"
+  let some scale := onnxValEnvLookup env scaleName
+    | throw s!"evalOnnxNode: unknown LayerNormalization input Scale '{scaleName}'"
+  let bias? : Option (TensorVal UInt16) ←
+    match biasName? with
+    | none => pure none
+    | some bName =>
+      match onnxValEnvLookup env bName with
+      | some b => pure (some b)
+      | none => throw s!"evalOnnxNode: unknown LayerNormalization input B '{bName}'"
+  let rank := x.shape.length
+  let aNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: LayerNormalization axis={attrs.axis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  if !validOnnxLayerNormParamShape x.shape scale.shape ax then
+    throw s!"evalOnnxNode: LayerNormalization Scale shape {scale.shape} incompatible with X={x.shape} axis={ax}"
+  if let some b := bias? then
+    if !validOnnxLayerNormParamShape x.shape b.shape ax then
+      throw s!"evalOnnxNode: LayerNormalization B shape {b.shape} incompatible with X={x.shape} axis={ax}"
+  let normAxes := (List.range (rank - ax)).map (· + ax)
+  let coreAxes :=
+    if x.shape.getD 0 0 == 1 then
+      normAxes.filter (· != 0)
+    else
+      normAxes
+  if coreAxes.isEmpty then
+    throw s!"evalOnnxNode: LayerNormalization resolved empty reduction axes for X={x.shape} axis={ax}"
+  let mean ← evalOnnxCoreReduceTensor "LayerNormalization" .mean coreAxes.toArray 0 x
+  let diff ← evalOnnxCoreBinaryTensor "LayerNormalization" .sub x mean
+  let sq ← evalOnnxCoreUnaryTensor "LayerNormalization" .square diff
+  let var ← evalOnnxCoreReduceTensor "LayerNormalization" .mean coreAxes.toArray 0 sq
+  let varEps ← evalOnnxCoreUnaryTensor "LayerNormalization" (.scalarAdd epsBits) var
+  let invStd ← evalOnnxCoreLutTensor "LayerNormalization" (.lut (.rsqrt 0.0)) varEps
+  let norm ← evalOnnxCoreBinaryTensor "LayerNormalization" .mul diff invStd
+  let scaled ← evalOnnxCoreBinaryTensor "LayerNormalization" .mul norm scale
+  let y ←
+    match bias? with
+    | none => pure scaled
+    | some b => evalOnnxCoreBinaryTensor "LayerNormalization" .add scaled b
+  pure ((outName, y) :: env)
+
+/-- Evaluate a single ONNX graph node with model default-domain `opset` version and static
+    `INT64` initializer table across all supported operators (including `Gelu`, `Reciprocal`,
+    `Sqrt`, `ReduceMean`, `Softmax`, `LayerNormalization`, `Reshape`, `Slice`, and all
+    operators in `evalOnnxNode`). -/
+def evalOnnxNodeExtended (opset : Int) (int64Inits : OnnxInt64InitMap) (env : OnnxValEnv)
+    (nd : OnnxNode) : Except String OnnxValEnv := do
+  if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+    throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+  match nd.opType with
+  | "Gelu" => evalOnnxGelu opset env nd
+  | "Reciprocal" => evalOnnxReciprocal env nd
+  | "Sqrt" => evalOnnxSqrt env nd
+  | "ReduceMean" => evalOnnxReduceMean opset int64Inits env nd
+  | "Softmax" => evalOnnxSoftmax opset env nd
+  | "LayerNormalization" => evalOnnxLayerNorm opset env nd
+  | _ => evalOnnxNodeWithContext opset int64Inits env nd
+
+/-- Evaluate a topological list of ONNX nodes sequentially under `evalOnnxNodeExtended`. -/
+def evalOnnxNodesExtended (opset : Int) (int64Inits : OnnxInt64InitMap) (env : OnnxValEnv) :
+    List OnnxNode → Except String OnnxValEnv
+  | [] => .ok env
+  | nd :: rest => do
+    let env' ← evalOnnxNodeExtended opset int64Inits env nd
+    evalOnnxNodesExtended opset int64Inits env' rest
+
+/-- Whole-graph FP16 ONNX semantics on a decoded `OnnxGraph` across all supported operators
+    (including `Gelu`, `Reciprocal`, `Sqrt`, `ReduceMean`, `Softmax`, and `LayerNormalization`). -/
+def evalOnnxGraphExtended (opset : Int) (g : OnnxGraph)
+    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
+  let (fp16Inits, int64Inits) ← extractOnnxAllInitSpecs g
+  let inSpecs ← extractOnnxInputSpecs g
+  if g.outputs.isEmpty then
+    throw "evalOnnxGraph: graph has 0 outputs"
+  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
+  let env0 := buildOnnxInitEnv fp16Inits.toList envIn
+  let envFinal ← evalOnnxNodesExtended opset int64Inits env0 g.nodes.toList
+  let outs ← collectOnnxOutputs envFinal g.outputs.toList
+  pure outs.toArray
+
 /-- Helper validating `ModelProto.opset_import` entries structurally and returning the single
     validated default-domain (`""` / `"ai.onnx"`) opset version (`>= 7`). -/
 def extractDefaultOnnxOpsetGo (found? : Option Int) : List OnnxOpsetImport → Except String Int
@@ -2171,6 +2730,8 @@ def evalOnnxBytes (rawOnnx : ByteArray) (_opts : CompileOnnxOpts)
   | .ok outs => pure outs
   | .error _ =>
     let opset ← extractDefaultOnnxOpset model.opsetImports.toList
-    evalOnnxGraphWithOpset opset model.graph inputs
+    match evalOnnxGraphWithOpset opset model.graph inputs with
+    | .ok outs => .ok outs
+    | .error _ => evalOnnxGraphExtended opset model.graph inputs
 
 end Vane.Spec
