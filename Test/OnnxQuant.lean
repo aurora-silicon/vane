@@ -21,14 +21,20 @@ open Vane.Spec.ConcurrentMachine
 open OnnxCommon
 
 /-!
-# Verified ONNX Quantized Weight E2E Tests (`Test.OnnxQuant`)
+# Verified ONNX Quantized & Palettized Weight E2E Tests (`Test.OnnxQuant`)
 
-End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes with `DequantizeLinear`
-(`UINT8`, `INT8`, `UINT4`, `INT4`), quantized `Conv` (`1×1` and `3×3`), static quantized `Gemm`,
-fused quantized `Conv + Act`, standalone non-fused LUT (`HardSigmoid`), and SOK output-channel
-splits (`Cout = 768 > 512`), verified via `compileOnnxBytes` → strict
-`verifyHwxTasksWithFootprints ... true` → `runUnifiedChainConcurrentOnnx` vs `evalOnnxBytes`
-across both `h16` and `h17`, plus comprehensive negative rejection tests.
+End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes with:
+- Integer `DequantizeLinear` (`UINT8`, `INT8`, `UINT4`, `INT4`), quantized `Conv` (`1×1` and
+  `3×3`), static quantized `Gemm`, fused quantized `Conv + Act`, standalone non-fused LUT
+  (`HardSigmoid`), and SOK output-channel splits (`Cout = 768 > 512`).
+- Palettized `Gather` (`pal1`–`pal8`, direct `INT64` and `Cast(UINT8/UINT4 → INT64) → Gather`),
+  palettized `1×1`/`3×3` `Conv`, static `Gemm`, fused palettized `Conv + Act` (including fused
+  1-op `Conv + HardSigmoid(alpha=0.25, beta=0.5)`), SOK split (`Cout = 768 > 512`), weight
+  sharing, and comprehensive negative rejection tests.
+
+All positive tests verify `compileOnnxBytes` → strict `verifyHwxTasksWithFootprints ... true` →
+`runUnifiedChainConcurrentOnnx` vs `evalOnnxBytes` across both `h16` and `h17`, asserting native
+`WeightData.quant` (never FP16 fallback).
 -/
 
 namespace OnnxQuantTests
@@ -128,6 +134,7 @@ private structure ExpectQuantSpec where
   hasZeroPoint : Bool := false
   expectedAneOps? : Option Nat := none
   expectedNeConvOps : Nat := 1
+  minPostSplitNeConvOps : Nat := 1
   minHwxNeConvTasks : Nat := 1
   expectedConvActs? : Option (List Bool) := none
   expectStandaloneNeAct : Bool := false
@@ -179,15 +186,19 @@ private def expectQuantChain (lbl : String) (exp : ExpectQuantSpec) :
     for st in vc.part.stages do
       let stActs ← checkNeConvNodes s!"stage[{st.stageIdx}]" st.aneProgram.graph.nodes
       stageNeConvCount := stageNeConvCount + stActs.length
-    if stageNeConvCount < exp.minHwxNeConvTasks then
-      throw s!"{lbl}/{tgt.name}: expected >= {exp.minHwxNeConvTasks} post-split quantized neConv op(s), got {stageNeConvCount}"
+    let minPostSplit := max exp.minPostSplitNeConvOps exp.minHwxNeConvTasks
+    if stageNeConvCount < minPostSplit then
+      throw s!"{lbl}/{tgt.name}: expected >= {minPostSplit} post-split quantized neConv op(s), got {stageNeConvCount}"
     let hwxNeConvTasks := chain.stageHwx.foldl (fun acc vh => acc + vh.summary.neConv) 0
     if hwxNeConvTasks < exp.minHwxNeConvTasks then
       throw s!"{lbl}/{tgt.name}: expected >= {exp.minHwxNeConvTasks} HWX neConv task(s), got {hwxNeConvTasks}"
+    let hwxNeActTasks := chain.stageHwx.foldl (fun acc vh => acc + vh.summary.neAct) 0
     if exp.expectStandaloneNeAct then
-      let hwxNeActTasks := chain.stageHwx.foldl (fun acc vh => acc + vh.summary.neAct) 0
       if hwxNeActTasks == 0 then
         throw s!"{lbl}/{tgt.name}: expected >= 1 HWX neAct task for standalone LUT, got 0"
+    else if exp.expectedAneOps? == some 1 then
+      if hwxNeActTasks != 0 then
+        throw s!"{lbl}/{tgt.name}: expected 0 HWX neAct tasks for single fused op, got {hwxNeActTasks}"
 
 /-- Small quantized Conv/Gemm builder: `DequantizeLinear(w_q, w_scale[, w_zp]) → w_deq → Conv(x, w_deq[, b])`. -/
 private def mkQuantConvModel (opset : Int) (name : String)
@@ -760,6 +771,433 @@ private def testQuantNegative (_ : Unit) : Except String Unit := do
   expectOnnxReject "neg_rawq_graph_out" (pbWrapModel 19 gRawQOut) #[xSurf] "quantized initializer as graph output"
 
 -- ============================================================================
+-- 9. Palettized Weight Helpers & All 5 Palette Formats (`pal1`–`pal8`)
+-- ============================================================================
+
+/-- Build a deterministic finite FP16 codebook of length `numEntries` with small alternating-sign
+    normal values (`±[0.0625, 0.125)`). -/
+private def mkDetPaletteWords (numEntries seed : Nat) : Array UInt16 :=
+  Array.ofFn (n := numEntries) fun i =>
+    let sign : UInt16 := if (i.val + seed) % 2 == 0 then 0x0000 else 0x8000
+    let mag : UInt16 := 0x2c00 + ((i.val * 3 + seed * 5) % 512).toUInt16
+    sign ||| mag
+
+/-- Deterministic index array in `[0, numEntries)`. -/
+private def mkDetPalIndices (n numEntries seed : Nat) : Array UInt8 :=
+  Array.ofFn (n := n) fun i => ((i.val * 13 + seed * 7 + 3) % numEntries).toUInt8
+
+/-- Build a palettized Conv model: optional `Cast(idx_q → idx_i64)` → `Gather(codebook, idx) → w_pal`
+    → `Conv(x, w_pal[, b])` → `postNodes`. -/
+private def mkPalConvModel (opset : Int) (name : String)
+    (xDims yDims : Array Int)
+    (inits : Array ProtoBuilder)
+    (castNode? : Option ProtoBuilder)
+    (idxName : String) (gatherAttrs : Array ProtoBuilder)
+    (convIns : Array String) (convAttrs : Array ProtoBuilder)
+    (postNodes : Array ProtoBuilder := #[])
+    (outName : String := "y") : ByteArray :=
+  let gatherNd := pbNode "Gather" s!"{name}_gather" #["codebook", idxName] #["w_pal"] gatherAttrs
+  let convNd := pbNode "Conv" s!"{name}_conv" convIns
+    #[if postNodes.isEmpty then outName else "conv_out"] convAttrs
+  let preNodes := match castNode? with | some c => #[c, gatherNd] | none => #[gatherNd]
+  let nodes := preNodes ++ #[convNd] ++ postNodes
+  let g := pbGraph name #[pbVITyped "x" xDims] #[pbVITyped outName yDims] inits nodes
+  pbWrapModel opset g
+
+/-- Build a palettized static `Gemm` model (`transB = 1`). -/
+private def mkPalGemmModel (opset : Int) (name : String)
+    (xDims yDims : Array Int)
+    (inits : Array ProtoBuilder)
+    (castNode? : Option ProtoBuilder)
+    (idxName : String) (gatherAttrs : Array ProtoBuilder)
+    (gemmIns : Array String) : ByteArray :=
+  let gatherNd := pbNode "Gather" s!"{name}_gather" #["codebook", idxName] #["w_pal"] gatherAttrs
+  let gemmNd := pbNode "Gemm" s!"{name}_gemm" gemmIns #["y"]
+    #[pbAttrInt "transB" 1, pbAttrFloat "alpha" 1.0, pbAttrFloat "beta" 1.0]
+  let preNodes := match castNode? with | some c => #[c, gatherNd] | none => #[gatherNd]
+  let g := pbGraph name #[pbVITyped "x" xDims] #[pbVITyped "y" yDims] inits (preNodes ++ #[gemmNd])
+  pbWrapModel opset g
+
+private def testPalettized1x1Formats (_ : Unit) : Except String Unit := do
+  let cin : Nat := 16
+  let cout : Nat := 16
+  let h : Nat := 2
+  let w : Nat := 4
+  let xSh : List Nat := [1, cin, h, w]
+  let ySh : List Nat := [1, cout, h, w]
+  let xDims := toIntDims xSh
+  let yDims := toIntDims ySh
+  let wDims := toIntDims [cout, cin, 1, 1]
+  let cDims := toIntDims [cout]
+  let nW : Nat := cout * cin
+  let dX ← dimsOfShape! "pal1x1" xSh
+  let xSurf := mkSurfacePattern dX 60 smallFp16Vals
+  let bFp16 := pbTensorFp16Raw "b" cDims (mkDetFp16Words cout 61 quantBiasFp16Vals)
+
+  -- 9a. pal1 (2 entries): Cast(UINT4 -> INT64, saturate=1) -> Gather -> 1x1 Conv
+  let cb1 := pbTensorFp16Raw "codebook" #[2] (mkDetPaletteWords 2 1)
+  let idx1U4 := pbQuantRawTensor "idx_q" onnxUint4 wDims (pack4BitNibbles (mkDetPalIndices nW 2 1))
+  let cast1 := pbNode "Cast" "cast_pal1" #["idx_q"] #["idx_i64"]
+    #[pbAttrInt "to" 7, pbAttrInt "saturate" 1]
+  let raw9a := mkPalConvModel 21 "pal1_cast_u4" xDims yDims #[cb1, idx1U4]
+    (some cast1) "idx_i64" #[] #["x", "w_pal"] #[]
+  checkOnnxConcurrent0Ulp "pal1_cast_u4" raw9a #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal1_cast_u4"
+      { format := .pal 1, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 9b. pal1 (2 entries): direct INT64 Gather -> 1x1 Conv + FP16 bias
+  let idx1I64 := pbI64RawTensor "idx_i64" wDims ((mkDetPalIndices nW 2 2).map fun b => Int.ofNat b.toNat)
+  let raw9b := mkPalConvModel 19 "pal1_direct_i64" xDims yDims #[cb1, idx1I64, bFp16]
+    none "idx_i64" #[pbAttrInt "axis" 0] #["x", "w_pal", "b"] #[]
+  checkOnnxConcurrent0Ulp "pal1_direct_i64" raw9b #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal1_direct_i64"
+      { format := .pal 1, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 9c. pal2 (4 entries): Cast(UINT4 int32_data -> INT64, saturate=0) -> Gather -> 1x1 Conv
+  let cb2 := pbTensorFp16Raw "codebook" #[4] (mkDetPaletteWords 4 3)
+  let idx2Packed := pack4BitNibbles (mkDetPalIndices nW 4 3)
+  let idx2U4 := pbQuantInt32Tensor "idx_q" onnxUint4 wDims (byteArrayToUint8Ints idx2Packed)
+  let cast2 := pbNode "Cast" "cast_pal2" #["idx_q"] #["idx_i64"]
+    #[pbAttrInt "to" 7, pbAttrInt "saturate" 0]
+  let raw9c := mkPalConvModel 21 "pal2_cast_u4" xDims yDims #[cb2, idx2U4]
+    (some cast2) "idx_i64" #[] #["x", "w_pal"] #[]
+  checkOnnxConcurrent0Ulp "pal2_cast_u4" raw9c #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal2_cast_u4"
+      { format := .pal 2, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 9d. pal4 (16 entries): Cast(UINT4 raw_data -> INT64) -> Gather -> 1x1 Conv + FP16 bias
+  let cb4 := pbTensorFp16Raw "codebook" #[16] (mkDetPaletteWords 16 4)
+  let idx4U4 := pbQuantRawTensor "idx_q" onnxUint4 wDims (pack4BitNibbles (mkDetPalIndices nW 16 4))
+  let cast4 := pbNode "Cast" "cast_pal4" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw9d := mkPalConvModel 21 "pal4_cast_u4" xDims yDims #[cb4, idx4U4, bFp16]
+    (some cast4) "idx_i64" #[] #["x", "w_pal", "b"] #[]
+  checkOnnxConcurrent0Ulp "pal4_cast_u4" raw9d #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal4_cast_u4"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 9e. pal4 (16 entries): direct INT64 Gather with axis=-1 -> 1x1 Conv + FP16 bias
+  let idx4I64 := pbI64Tensor "idx_i64" wDims ((mkDetPalIndices nW 16 5).map fun b => Int.ofNat b.toNat)
+  let raw9e := mkPalConvModel 19 "pal4_direct_i64_axneg1" xDims yDims #[cb4, idx4I64, bFp16]
+    none "idx_i64" #[pbAttrInt "axis" (-1)] #["x", "w_pal", "b"] #[]
+  checkOnnxConcurrent0Ulp "pal4_direct_i64_axneg1" raw9e #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal4_direct_i64_axneg1"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 9f. pal6 (64 entries): Cast(UINT8 raw_data -> INT64) -> Gather -> 1x1 Conv + FP16 bias
+  let cb6 := pbTensorFp16Raw "codebook" #[64] (mkDetPaletteWords 64 6)
+  let idx6U8 := pbQuantRawTensor "idx_q" onnxUint8 wDims (ByteArray.mk (mkDetPalIndices nW 64 6))
+  let cast6 := pbNode "Cast" "cast_pal6" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw9f := mkPalConvModel 19 "pal6_cast_u8" xDims yDims #[cb6, idx6U8, bFp16]
+    (some cast6) "idx_i64" #[] #["x", "w_pal", "b"] #[]
+  checkOnnxConcurrent0Ulp "pal6_cast_u8" raw9f #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal6_cast_u8"
+      { format := .pal 6, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 9g. pal8 (256 entries): Cast(UINT8 int32_data -> INT64) -> Gather -> 1x1 Conv + FP16 bias
+  let cb8 := pbTensorFp16Raw "codebook" #[256] (mkDetPaletteWords 256 7)
+  let idx8Bytes := ByteArray.mk (mkDetPalIndices nW 256 7)
+  let idx8U8 := pbQuantInt32Tensor "idx_q" onnxUint8 wDims (byteArrayToUint8Ints idx8Bytes)
+  let cast8 := pbNode "Cast" "cast_pal8" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw9g := mkPalConvModel 19 "pal8_cast_u8" xDims yDims #[cb8, idx8U8, bFp16]
+    (some cast8) "idx_i64" #[] #["x", "w_pal", "b"] #[]
+  checkOnnxConcurrent0Ulp "pal8_cast_u8" raw9g #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal8_cast_u8"
+      { format := .pal 8, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+-- ============================================================================
+-- 10. Palettized 3×3 Conv & Static Gemm
+-- ============================================================================
+
+private def testPalettized3x3AndGemm (_ : Unit) : Except String Unit := do
+  let cin : Nat := 8
+  let cout : Nat := 16
+  let xSh : List Nat := [1, cin, 4, 4]
+  let ySh4 : List Nat := [1, cout, 4, 4]
+  let ySh2 : List Nat := [1, cout, 2, 2]
+  let xDims := toIntDims xSh
+  let w3Dims := toIntDims [cout, cin, 3, 3]
+  let cDims := toIntDims [cout]
+  let nW3 : Nat := cout * cin * 9
+  let dX ← dimsOfShape! "pal3x3" xSh
+  let xSurf := mkSurfacePattern dX 70 smallFp16Vals
+  let bFp16 := pbTensorFp16Raw "b" cDims (mkDetFp16Words cout 71 quantBiasFp16Vals)
+
+  -- 10a. pal4 3x3 Conv with auto_pad="SAME_UPPER" + FP16 bias
+  let cb4 := pbTensorFp16Raw "codebook" #[16] (mkDetPaletteWords 16 10)
+  let idx4U4 := pbQuantRawTensor "idx_q" onnxUint4 w3Dims (pack4BitNibbles (mkDetPalIndices nW3 16 10))
+  let cast4 := pbNode "Cast" "cast_3x3_pal4" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw10a := mkPalConvModel 21 "pal4_3x3_same_upper" xDims (toIntDims ySh4) #[cb4, idx4U4, bFp16]
+    (some cast4) "idx_i64" #[] #["x", "w_pal", "b"] #[pbAttrString "auto_pad" "SAME_UPPER"]
+  checkOnnxConcurrent0Ulp "pal4_3x3_same_upper" raw10a #[xSh] #[xSurf] ySh4
+    (checkChain := expectQuantChain "pal4_3x3_same_upper"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 10b. pal6 3x3 Conv with NOTSET pads=[1,1,1,1], no bias
+  let cb6 := pbTensorFp16Raw "codebook" #[64] (mkDetPaletteWords 64 11)
+  let idx6U8 := pbQuantRawTensor "idx_q" onnxUint8 w3Dims (ByteArray.mk (mkDetPalIndices nW3 64 11))
+  let cast6 := pbNode "Cast" "cast_3x3_pal6" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw10b := mkPalConvModel 19 "pal6_3x3_notset_pad1" xDims (toIntDims ySh4) #[cb6, idx6U8]
+    (some cast6) "idx_i64" #[] #["x", "w_pal"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
+  checkOnnxConcurrent0Ulp "pal6_3x3_notset_pad1" raw10b #[xSh] #[xSurf] ySh4
+    (checkChain := expectQuantChain "pal6_3x3_notset_pad1"
+      { format := .pal 6, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 10c. pal2 3x3 Conv with NOTSET pads=[0,0,0,0] (4x4 -> 2x2), direct INT64 Gather
+  let cb2 := pbTensorFp16Raw "codebook" #[4] (mkDetPaletteWords 4 12)
+  let idx2I64 := pbI64RawTensor "idx_i64" w3Dims ((mkDetPalIndices nW3 4 12).map fun b => Int.ofNat b.toNat)
+  let raw10c := mkPalConvModel 19 "pal2_3x3_valid" xDims (toIntDims ySh2) #[cb2, idx2I64]
+    none "idx_i64" #[pbAttrInt "axis" (-1)] #["x", "w_pal"] #[pbAttrInts "pads" #[0, 0, 0, 0]]
+  checkOnnxConcurrent0Ulp "pal2_3x3_valid" raw10c #[xSh] #[xSurf] ySh2
+    (checkChain := expectQuantChain "pal2_3x3_valid"
+      { format := .pal 2, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 10d-f. Static palettized Gemm (`transB=1`, `[1, Cin] -> [1, Cout]`)
+  let gCin : Nat := 16
+  let gCout : Nat := 24
+  let gxSh : List Nat := [1, gCin]
+  let gySh : List Nat := [1, gCout]
+  let gxDims := toIntDims gxSh
+  let gyDims := toIntDims gySh
+  let gwDims := toIntDims [gCout, gCin]
+  let gcDims := toIntDims [gCout]
+  let nWG : Nat := gCout * gCin
+  let dGX ← dimsOfShape! "palgemm" gxSh
+  let gxSurf := mkSurfacePattern dGX 72 smallFp16Vals
+  let gBias := pbTensorFp16Raw "c" gcDims (mkDetFp16Words gCout 73 quantBiasFp16Vals)
+
+  -- 10d. pal4 static Gemm via Cast(UINT4 -> INT64) -> Gather + FP16 bias
+  let idxG4 := pbQuantRawTensor "idx_q" onnxUint4 gwDims (pack4BitNibbles (mkDetPalIndices nWG 16 13))
+  let castG4 := pbNode "Cast" "cast_gemm_pal4" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw10d := mkPalGemmModel 21 "pal4_gemm_bias" gxDims gyDims #[cb4, idxG4, gBias]
+    (some castG4) "idx_i64" #[] #["x", "w_pal", "c"]
+  checkOnnxConcurrent0Ulp "pal4_gemm_bias" raw10d #[gxSh] #[gxSurf] gySh
+    (checkChain := expectQuantChain "pal4_gemm_bias"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 10e. pal8 static Gemm via Cast(UINT8 -> INT64) -> Gather, no bias
+  let cb8 := pbTensorFp16Raw "codebook" #[256] (mkDetPaletteWords 256 14)
+  let idxG8 := pbQuantRawTensor "idx_q" onnxUint8 gwDims (ByteArray.mk (mkDetPalIndices nWG 256 14))
+  let castG8 := pbNode "Cast" "cast_gemm_pal8" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let raw10e := mkPalGemmModel 19 "pal8_gemm_nobias" gxDims gyDims #[cb8, idxG8]
+    (some castG8) "idx_i64" #[pbAttrInt "axis" (-1)] #["x", "w_pal"]
+  checkOnnxConcurrent0Ulp "pal8_gemm_nobias" raw10e #[gxSh] #[gxSurf] gySh
+    (checkChain := expectQuantChain "pal8_gemm_nobias"
+      { format := .pal 8, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+  -- 10f. pal1 static Gemm via direct INT64 Gather + FP16 bias
+  let cb1 := pbTensorFp16Raw "codebook" #[2] (mkDetPaletteWords 2 15)
+  let idxG1 := pbI64Tensor "idx_i64" gwDims ((mkDetPalIndices nWG 2 15).map fun b => Int.ofNat b.toNat)
+  let raw10f := mkPalGemmModel 19 "pal1_gemm_direct_i64" gxDims gyDims #[cb1, idxG1, gBias]
+    none "idx_i64" #[] #["x", "w_pal", "c"]
+  checkOnnxConcurrent0Ulp "pal1_gemm_direct_i64" raw10f #[gxSh] #[gxSurf] gySh
+    (checkChain := expectQuantChain "pal1_gemm_direct_i64"
+      { format := .pal 1, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1 })
+
+-- ============================================================================
+-- 11. Fused Palettized Conv + Act (Relu, Gelu, and 1-Op Fused HardSigmoid!)
+-- ============================================================================
+
+private def testPalettizedConvActFusion (_ : Unit) : Except String Unit := do
+  let cin : Nat := 16
+  let cout : Nat := 16
+  let xSh : List Nat := [1, cin, 2, 4]
+  let ySh : List Nat := [1, cout, 2, 4]
+  let xDims := toIntDims xSh
+  let yDims := toIntDims ySh
+  let wDims := toIntDims [cout, cin, 1, 1]
+  let cDims := toIntDims [cout]
+  let nW : Nat := cout * cin
+  let dX ← dimsOfShape! "palact" xSh
+  let xSurf := mkSurfacePattern dX 80 smallFp16Vals
+  let bFp16 := pbTensorFp16Raw "b" cDims (mkDetFp16Words cout 81 quantBiasFp16Vals)
+  let cb4 := pbTensorFp16Raw "codebook" #[16] (mkDetPaletteWords 16 20)
+  let idx4U4 := pbQuantRawTensor "idx_q" onnxUint4 wDims (pack4BitNibbles (mkDetPalIndices nW 16 20))
+  let cast4 := pbNode "Cast" "cast_act_pal4" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+
+  -- 11a. pal4 Conv + Relu (1 fused ANE op)
+  let reluNd := pbNode "Relu" "pal_act_relu" #["conv_out"] #["y"] #[]
+  let raw11a := mkPalConvModel 21 "pal4_conv_relu" xDims yDims #[cb4, idx4U4, bFp16]
+    (some cast4) "idx_i64" #[] #["x", "w_pal", "b"] #[] #[reluNd]
+  checkOnnxConcurrent0Ulp "pal4_conv_relu" raw11a #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal4_conv_relu"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1,
+        expectedConvActs? := some [true], expectStandaloneNeAct := false })
+
+  -- 11b. pal4 Conv + Gelu (1 fused ANE op, opset 21)
+  let geluNd := pbNode "Gelu" "pal_act_gelu" #["conv_out"] #["y"] #[]
+  let raw11b := mkPalConvModel 21 "pal4_conv_gelu" xDims yDims #[cb4, idx4U4, bFp16]
+    (some cast4) "idx_i64" #[] #["x", "w_pal", "b"] #[] #[geluNd]
+  checkOnnxConcurrent0Ulp "pal4_conv_gelu" raw11b #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal4_conv_gelu"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1,
+        expectedConvActs? := some [true], expectStandaloneNeAct := false })
+
+  -- 11c. pal4 Conv + HardSigmoid(alpha=0.25, beta=0.5):
+  --      `preScale = 1.25 = 0x3d00 >= 1.0` AND `quantFormatSupportsLut (.pal 4) = true`
+  --      -> fuses into 1 single ANE op (unlike integer quant's 2-op standalone path in 5f)!
+  let hsig25Nd := pbNode "HardSigmoid" "pal_act_hsig025" #["conv_out"] #["y"]
+    #[pbAttrFloat "alpha" 0.25, pbAttrFloat "beta" 0.5]
+  let raw11c := mkPalConvModel 21 "pal4_conv_hardsigmoid_025_fused" xDims yDims #[cb4, idx4U4, bFp16]
+    (some cast4) "idx_i64" #[] #["x", "w_pal", "b"] #[] #[hsig25Nd]
+  checkOnnxConcurrent0Ulp "pal4_conv_hardsigmoid_025_fused" raw11c #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "pal4_conv_hardsigmoid_025_fused"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedAneOps? := some 1,
+        expectedConvActs? := some [true], expectStandaloneNeAct := false })
+
+-- ============================================================================
+-- 12. Palettized SOK Split (`Cout = 768 > 512`) & Weight Sharing
+-- ============================================================================
+
+private def testPalettizedSokAndSharing (_ : Unit) : Except String Unit := do
+  -- 12a. SOK output-channel split: Cout = 768 > 512, pal4 1x1 Conv + FP16 bias + Gelu
+  let cin : Nat := 16
+  let cout : Nat := 768
+  let xSh : List Nat := [1, cin, 1, 4]
+  let ySh : List Nat := [1, cout, 1, 4]
+  let xDims := toIntDims xSh
+  let yDims := toIntDims ySh
+  let wDims := toIntDims [cout, cin, 1, 1]
+  let cDims := toIntDims [cout]
+  let nW : Nat := cout * cin
+  let dX ← dimsOfShape! "palsok" xSh
+  let xSurf := mkSurfacePattern dX 90 smallFp16Vals
+  let cb4 := pbTensorFp16Raw "codebook" #[16] (mkDetPaletteWords 16 25)
+  let idx4U4 := pbQuantRawTensor "idx_q" onnxUint4 wDims (pack4BitNibbles (mkDetPalIndices nW 16 25))
+  let bFp16 := pbTensorFp16Raw "b" cDims (mkDetFp16Words cout 91 quantBiasFp16Vals)
+  let cast4 := pbNode "Cast" "cast_sok_pal4" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let geluNd := pbNode "Gelu" "sok_pal_gelu" #["conv_out"] #["y"] #[]
+  let rawSok := mkPalConvModel 21 "palsok_pal4_768_gelu" xDims yDims #[cb4, idx4U4, bFp16]
+    (some cast4) "idx_i64" #[] #["x", "w_pal", "b"] #[] #[geluNd]
+  checkOnnxConcurrent0Ulp "palsok_pal4_768_gelu" rawSok #[xSh] #[xSurf] ySh
+    (checkChain := expectQuantChain "palsok_pal4_768_gelu"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedConvActs? := some [true],
+        minPostSplitNeConvOps := 2, minHwxNeConvTasks := 2, expectStandaloneNeAct := false })
+
+  -- 12b. Weight sharing: single Gather palettized weight feeding 2 Conv nodes
+  --      (one fused Relu, one standalone, merged via Add)
+  let sCout : Nat := 16
+  let sxSh : List Nat := [1, cin, 2, 4]
+  let sySh : List Nat := [1, sCout, 2, 4]
+  let sxDims := toIntDims sxSh
+  let syDims := toIntDims sySh
+  let swDims := toIntDims [sCout, cin, 1, 1]
+  let scDims := toIntDims [sCout]
+  let dSX ← dimsOfShape! "palshare" sxSh
+  let sxSurf := mkSurfacePattern dSX 92 smallFp16Vals
+  let idxShare := pbQuantRawTensor "idx_q" onnxUint4 swDims
+    (pack4BitNibbles (mkDetPalIndices (sCout * cin) 16 26))
+  let bShare := pbTensorFp16Raw "b" scDims (mkDetFp16Words sCout 93 quantBiasFp16Vals)
+  let castShare := pbNode "Cast" "share_cast" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let gatherShare := pbNode "Gather" "share_gather" #["codebook", "idx_i64"] #["w_pal"] #[]
+  let conv1 := pbNode "Conv" "share_pal_conv1" #["x", "w_pal", "b"] #["c1"] #[]
+  let relu1 := pbNode "Relu" "share_pal_relu1" #["c1"] #["r1"] #[]
+  let conv2 := pbNode "Conv" "share_pal_conv2" #["x", "w_pal"] #["c2"] #[]
+  let addNd := pbNode "Add" "share_pal_add" #["r1", "c2"] #["y"] #[]
+  let gShare := pbGraph "pal_weight_share" #[pbVITyped "x" sxDims] #[pbVITyped "y" syDims]
+    #[cb4, idxShare, bShare] #[castShare, gatherShare, conv1, relu1, conv2, addNd]
+  checkOnnxConcurrent0Ulp "pal_weight_share" (pbWrapModel 21 gShare) #[sxSh] #[sxSurf] sySh
+    (checkChain := expectQuantChain "pal_weight_share"
+      { format := .pal 4, scalePexp := 0, hasZeroPoint := false, expectedNeConvOps := 2,
+        minPostSplitNeConvOps := 2, minHwxNeConvTasks := 2,
+        expectedConvActs? := some [true, false] })
+
+-- ============================================================================
+-- 13. Palettized & Static Cast Negative Rejection Tests
+-- ============================================================================
+
+private def testPalettizedNegative (_ : Unit) : Except String Unit := do
+  let cin : Nat := 8
+  let cout : Nat := 8
+  let xSh : List Nat := [1, cin, 2, 2]
+  let xDims := toIntDims xSh
+  let yDims := toIntDims [1, cout, 2, 2]
+  let wDims := toIntDims [cout, cin, 1, 1]
+  let nW : Nat := cout * cin
+  let dX ← dimsOfShape! "palneg" xSh
+  let xSurf := mkSurfacePattern dX 95 smallFp16Vals
+
+  let cb4 := pbTensorFp16Raw "codebook" #[16] (mkDetPaletteWords 16 30)
+  let idx4I64 := pbI64RawTensor "idx_i64" wDims ((mkDetPalIndices nW 16 30).map fun b => Int.ofNat b.toNat)
+  let idx4U4 := pbQuantRawTensor "idx_q" onnxUint4 wDims (pack4BitNibbles (mkDetPalIndices nW 16 30))
+  let idx4U8 := pbQuantRawTensor "idx_q" onnxUint8 wDims (ByteArray.mk (mkDetPalIndices nW 16 30))
+
+  -- 13a. Invalid codebook length (8)
+  let cb8Bad := pbTensorFp16Raw "codebook" #[8] (mkDetPaletteWords 8 31)
+  let idx8Bad := pbI64RawTensor "idx_i64" wDims ((mkDetPalIndices nW 8 31).map fun b => Int.ofNat b.toNat)
+  let rawLen8 := mkPalConvModel 19 "neg_pal_len8" xDims yDims #[cb8Bad, idx8Bad]
+    none "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_pal_len8" rawLen8 #[xSurf] "invalid codebook length 8"
+
+  -- 13b. Non-finite codebook entries (NaN and +Inf)
+  for (tag, badWord) in #[("nan", (0x7e00 : UInt16)), ("inf", 0x7c00)] do
+    let cbWords := (mkDetPaletteWords 16 32).set! 3 badWord
+    let cbBad := pbTensorFp16Raw "codebook" #[16] cbWords
+    let rawBadCb := mkPalConvModel 19 s!"neg_pal_cb_{tag}" xDims yDims #[cbBad, idx4I64]
+      none "idx_i64" #[] #["x", "w_pal"] #[]
+    expectOnnxReject s!"neg_pal_cb_{tag}" rawBadCb #[xSurf] s!"non-finite codebook entry {tag}"
+
+  -- 13c. Negative index (-1)
+  let negIdxVals := ((mkDetPalIndices nW 16 33).map fun b => Int.ofNat b.toNat).set! 0 (-1)
+  let idxNeg := pbI64RawTensor "idx_i64" wDims negIdxVals
+  let rawNegIdx := mkPalConvModel 19 "neg_pal_idx_neg1" xDims yDims #[cb4, idxNeg]
+    none "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_pal_idx_neg1" rawNegIdx #[xSurf] "negative index -1"
+
+  -- 13d. OOB index (== numEntries = 16)
+  let oobIdxVals := ((mkDetPalIndices nW 16 34).map fun b => Int.ofNat b.toNat).set! 0 16
+  let idxOob := pbI64RawTensor "idx_i64" wDims oobIdxVals
+  let rawOobIdx := mkPalConvModel 19 "neg_pal_idx_oob" xDims yDims #[cb4, idxOob]
+    none "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_pal_idx_oob" rawOobIdx #[xSurf] "OOB index == numEntries"
+
+  -- 13e. Gather axis = 1 rejected
+  let rawAx1 := mkPalConvModel 19 "neg_pal_axis1" xDims yDims #[cb4, idx4I64]
+    none "idx_i64" #[pbAttrInt "axis" 1] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_pal_axis1" rawAx1 #[xSurf] "Gather axis=1"
+
+  -- 13f. Cast to != INT64 (FLOAT16 = 10) rejected
+  let castBadTo := pbNode "Cast" "cast_f16" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 10]
+  let rawBadTo := mkPalConvModel 19 "neg_cast_to_f16" xDims yDims #[cb4, idx4U8]
+    (some castBadTo) "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_cast_to_f16" rawBadTo #[xSurf] "Cast to=FLOAT16"
+
+  -- 13g. Cast on INT8 rejected
+  let idxI8 := pbQuantRawTensor "idx_q" onnxInt8 wDims (mkDetInt8Bytes nW 35)
+  let castOk := pbNode "Cast" "cast_i64" #["idx_q"] #["idx_i64"] #[pbAttrInt "to" 7]
+  let rawCastI8 := mkPalConvModel 19 "neg_cast_int8" xDims yDims #[cb4, idxI8]
+    (some castOk) "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_cast_int8" rawCastI8 #[xSurf] "Cast on INT8"
+
+  -- 13h. Cast on INT4 rejected
+  let idxI4 := pbQuantRawTensor "idx_q" onnxInt4 wDims (pack4BitNibbles (mkDet4BitNibbles nW 36))
+  let rawCastI4 := mkPalConvModel 21 "neg_cast_int4" xDims yDims #[cb4, idxI4]
+    (some castOk) "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_cast_int4" rawCastI4 #[xSurf] "Cast on INT4"
+
+  -- 13i. Cast UINT4 on opset = 20 rejected
+  let rawCastU4Op20 := mkPalConvModel 20 "neg_cast_u4_op20" xDims yDims #[cb4, idx4U4]
+    (some castOk) "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_cast_u4_op20" rawCastU4Op20 #[xSurf] "Cast UINT4 on opset 20"
+
+  -- 13j. Cast saturate on opset = 18 rejected
+  let castSat := pbNode "Cast" "cast_sat" #["idx_q"] #["idx_i64"]
+    #[pbAttrInt "to" 7, pbAttrInt "saturate" 1]
+  let rawCastSatOp18 := mkPalConvModel 18 "neg_cast_sat_op18" xDims yDims #[cb4, idx4U8]
+    (some castSat) "idx_i64" #[] #["x", "w_pal"] #[]
+  expectOnnxReject "neg_cast_sat_op18" rawCastSatOp18 #[xSurf] "Cast saturate on opset 18"
+
+  -- 13k. Cast output returned as graph output rejected
+  let gCastOut := pbGraph "neg_cast_graph_out" #[pbVITyped "x" xDims] #[pbVITyped "idx_i64" wDims]
+    #[idx4U8] #[castOk]
+  expectOnnxReject "neg_cast_graph_out" (pbWrapModel 19 gCastOut) #[xSurf] "Cast output as graph output"
+
+  -- 13l. Gather output returned as graph output rejected
+  let gatherOut := pbNode "Gather" "gather_out" #["codebook", "idx_i64"] #["w_pal"] #[]
+  let gGatherOut := pbGraph "neg_gather_graph_out" #[pbVITyped "x" xDims] #[pbVITyped "w_pal" wDims]
+    #[cb4, idx4I64] #[gatherOut]
+  expectOnnxReject "neg_gather_graph_out" (pbWrapModel 19 gGatherOut) #[xSurf] "Gather output as graph output"
+
+-- ============================================================================
 -- Suite Registration
 -- ============================================================================
 
@@ -772,7 +1210,12 @@ public def runOnnxQuantTests (parallel : Bool := true) : IO (Array TestResult) :
     fun () => runCheck "onnx_quant_conv_act_fusion" testQuantConvActFusion,
     fun () => runCheck "onnx_quant_sok_split_768" testQuantSokSplit,
     fun () => runCheck "onnx_quant_edge_cases" testQuantEdgeCases,
-    fun () => runCheck "onnx_quant_negative_rejections" testQuantNegative
+    fun () => runCheck "onnx_quant_negative_rejections" testQuantNegative,
+    fun () => runCheck "onnx_pal_1x1_formats" testPalettized1x1Formats,
+    fun () => runCheck "onnx_pal_3x3_and_gemm" testPalettized3x3AndGemm,
+    fun () => runCheck "onnx_pal_conv_act_fusion" testPalettizedConvActFusion,
+    fun () => runCheck "onnx_pal_sok_and_sharing" testPalettizedSokAndSharing,
+    fun () => runCheck "onnx_pal_negative_rejections" testPalettizedNegative
   ]
   if parallel then runTasksParallel tasks
   else pure (tasks.map fun f => f ())

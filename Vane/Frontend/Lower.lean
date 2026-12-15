@@ -13,9 +13,12 @@ public section
 Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
 (`compileOnnxBytes`), supporting static FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`)
-initializers and 27 ONNX operators:
+initializers and 29 ONNX operators:
 `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, opset ≥ 21 for `INT4`/`UINT4` and
-`block_size = 0`, consumed by native quantized `Conv` and static `Gemm`),
+`block_size = 0`), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional `saturate ∈ {0, 1}`
+for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`, 1D finite FP16
+codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, consumed by native quantized `Conv` and
+static `Gemm`),
 `Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Gelu` (opset ≥ 20), `Reciprocal`, `Sqrt`,
 `Sub`, `Add`, `Mul`, `Div`, `Conv`, `GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`),
 `Softmax` (opset ≥ 13), `LayerNormalization` (opset ≥ 17), `MaxPool`, `AveragePool`
@@ -2145,6 +2148,145 @@ def resolveQuantBias (opName : String) (inits : List OnnxInitSpec) (mp : OnnxLow
       let (bVid, bShape) ← lookupConstTensor opName mp bn
       pure (some (bVid, bShape), some (f16BytesToWords bSpec.fp16Bytes))
 
+/-- Emit the shared 2-node CoreIR sequence `const (.quant qSpec)` → `dequantize qSpec.format`
+    with canonical 4D shape `#[cout, cin, kh, kw]` for both `DequantizeLinear` and palettized
+    `Gather`. -/
+def emitDeqWeightNodes (baseName : String) (nextVid cout cin kh kw : Nat)
+    (qSpec : QuantWeightSpec) : List (IRNode CoreOp) :=
+  let shape4D : Array Nat := #[cout, cin, kh, kw]
+  let qNode : IRNode CoreOp := {
+    name := s!"{baseName}_qconst"
+    op := .const (.quant qSpec)
+    inputs := #[]
+    outputs := #[(nextVid, { shape := shape4D, dtype := DType.ofQuantFormat qSpec.format })]
+  }
+  let deqNode : IRNode CoreOp := {
+    name := baseName
+    op := .dequantize qSpec.format
+    inputs := #[nextVid]
+    outputs := #[(nextVid + 1, { shape := shape4D, dtype := .fp16 })]
+  }
+  [qNode, deqNode]
+
+/-- Validate a palettized `Gather` 1D FP16 codebook shape (`[2^b]` for `b ∈ {1, 2, 4, 6, 8}`)
+    and return `(numEntries, wBits)`. -/
+def resolveGatherPalCodebook (sh : List Nat) : Except String (Nat × Nat) :=
+  match sh with
+  | [n] =>
+    match palBitsOfCodebookLen? n with
+    | some b => pure (n, b)
+    | none =>
+      throw s!"lowerOnnxToCore: Gather codebook length {n} unsupported (expected 2, 4, 16, 64, or 256)"
+  | other =>
+    throw s!"lowerOnnxToCore: Gather expects 1D FP16 codebook [2^b], got {other}"
+
+/-- Validate a palettized `Gather` index tensor shape (positive 4D `[Cout, Cin, Kh, Kw]` with
+    `1×1`/`3×3` kernel, or positive 2D `[Cout, Cin]` for `Gemm`) and return its canonical 4D
+    `(cout, cin, kh, kw)` dims. -/
+def resolveGatherPalShape (sh : List Nat) : Except String (Nat × Nat × Nat × Nat) :=
+  match sh with
+  | [cout, cin, kh, kw] =>
+    if cout == 0 || cin == 0 then
+      throw s!"lowerOnnxToCore: Gather 4D indices shape {sh} must have positive dims"
+    else if (kh == 1 && kw == 1) || (kh == 3 && kw == 3) then
+      pure (cout, cin, kh, kw)
+    else
+      throw s!"lowerOnnxToCore: Gather 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
+  | [cout, cin] =>
+    if cout == 0 || cin == 0 then
+      throw s!"lowerOnnxToCore: Gather 2D indices shape {sh} must have positive dims"
+    else
+      pure (cout, cin, 1, 1)
+  | other =>
+    throw s!"lowerOnnxToCore: Gather expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] indices, got {other}"
+
+/-- Lower a static ONNX `Cast` node promoting a compact unsigned quantized initializer
+    (`UINT8` or `UINT4`, requiring `opset >= 21` for `UINT4`) to an `INT64` index tensor in
+    `int64Inits` for palettized `Gather`, emitting 0 CoreIR nodes. -/
+def lowerCastQuantToInt64 (opset : Int) (int64Inits : OnnxInt64InitMap)
+    (quantInits : OnnxQuantInitMap) (nextVid : Nat) (mp : OnnxLowerMap)
+    (deqMp : OnnxDeqLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × OnnxInt64InitMap × OnnxDeqLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Cast expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxCastAttrs opset nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  checkOutFresh "Cast" mp outName
+  if (onnxInt64EnvLookup int64Inits outName).isSome ||
+     (onnxQuantInitLookup quantInits outName).isSome ||
+     (lookupDeqLowerMap deqMp outName).isSome then
+    throw s!"lowerOnnxToCore: duplicate SSA tensor name '{outName}'"
+  let some qInit := onnxQuantInitLookup quantInits inName
+    | throw s!"lowerOnnxToCore: Cast input '{inName}' must be a static quantized UINT8/UINT4 initializer"
+  if qInit.format != .uint8 && qInit.format != .uint4 then
+    throw s!"lowerOnnxToCore: Cast to INT64 expects UINT8 or UINT4 input, got {qInit.format.name}"
+  if qInit.format == .uint4 && opset < 21 then
+    throw s!"lowerOnnxToCore: Cast from UINT4 requires opset >= 21, got {opset}"
+  let vals : Array Int :=
+    Array.ofFn (n := shapeProd qInit.shape) fun i => ((qInit.codes.data.getD i.val 0).toNat : Int)
+  let spec : OnnxInt64InitSpec := {
+    name := outName
+    shape := qInit.shape
+    values := vals
+    valuesSize := Array.size_ofFn
+  }
+  pure (nextVid, mp, (outName, spec) :: int64Inits, deqMp, [])
+
+/-- Lower a static palettized ONNX `Gather(data = FP16[2^b], indices = INT64[...], axis ∈ {0, -1})`
+    node (`pal1`/`pal2`/`pal4`/`pal6`/`pal8`) into the 2-node CoreIR `const (.quant qSpec)` →
+    `dequantize (.pal wBits)` sequence, binding the output in `deqMp` for quantized `Conv`/`Gemm`. -/
+def lowerGatherPal (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (quantInits : OnnxQuantInitMap) (nextVid : Nat) (mp : OnnxLowerMap)
+    (deqMp : OnnxDeqLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × OnnxInt64InitMap × OnnxDeqLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Gather expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxGatherAxis nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let idxName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  checkOutFresh "Gather" mp outName
+  if (onnxInt64EnvLookup int64Inits outName).isSome ||
+     (onnxQuantInitLookup quantInits outName).isSome ||
+     (lookupDeqLowerMap deqMp outName).isSome then
+    throw s!"lowerOnnxToCore: duplicate SSA tensor name '{outName}'"
+  let some dataSpec := onnxFp16InitLookup inits dataName
+    | throw s!"lowerOnnxToCore: Gather codebook '{dataName}' must be a static FP16 initializer"
+  let (numEntries, wBits) ← resolveGatherPalCodebook dataSpec.shape
+  let palWords := f16BytesToWords dataSpec.fp16Bytes
+  if palWords.size != numEntries then
+    throw s!"lowerOnnxToCore: Gather codebook word count {palWords.size} != {numEntries}"
+  if !palWords.all Float16.f16IsFinite then
+    throw s!"lowerOnnxToCore: Gather codebook '{dataName}' contains non-finite FP16 entry"
+  let some idxSpec := onnxInt64EnvLookup int64Inits idxName
+    | throw s!"lowerOnnxToCore: Gather indices '{idxName}' must be a static INT64 initializer or Cast output"
+  let (cout, cin, kh, kw) ← resolveGatherPalShape idxSpec.shape
+  if !idxSpec.values.all (fun v => decide (0 ≤ v) && decide (v < (numEntries : Int))) then
+    throw s!"lowerOnnxToCore: Gather indices '{idxName}' contain value out of codebook range [0, {numEntries})"
+  let codes : ByteArray := ByteArray.mk (idxSpec.values.map fun v => v.toNat.toUInt8)
+  let qSpec : QuantWeightSpec := {
+    format := .pal wBits
+    codes := codes
+    scales := #[]
+    zeroPoints := none
+    palette := palWords
+    scalePexp := 0
+    storedScales := #[]
+    forcedBiasShift? := none
+  }
+  let some qWeights := extractQuantConvWeights? qSpec cout cin (kh * kw)
+    | throw s!"lowerOnnxToCore: Gather palettized weight extraction failed for '{outName}'"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let entry : OnnxDeqLowerEntry := {
+    vid := nextVid + 1
+    shape := idxSpec.shape
+    qSpec := qSpec
+    qWeights := qWeights
+  }
+  pure (nextVid + 2, mp, int64Inits, (outName, entry) :: deqMp,
+    emitDeqWeightNodes baseName nextVid cout cin kh kw qSpec)
+
 /-- Lower a static ONNX `DequantizeLinear` node (`opset ≥ 19` for FP16 scale/output, including
     per-channel `axis = 0`; `opset ≥ 21` for `INT4`/`UINT4` and `block_size = 0`) into a
     2-node CoreIR `const (.quant qSpec)` → `dequantize qSpec.format` sequence, binding the
@@ -2193,29 +2335,15 @@ def lowerDequantizeLinear (opset : Int) (inits : List OnnxInitSpec)
   }
   let some qWeights := extractQuantConvWeights? qSpec cout cin (kh * kw)
     | throw s!"lowerOnnxToCore: DequantizeLinear weight extraction failed for '{outName}'"
-  let shape4D : Array Nat := #[cout, cin, kh, kw]
   let baseName := if nd.name.isEmpty then outName else nd.name
-  let qVid := nextVid
-  let deqVid := nextVid + 1
-  let qNode : IRNode CoreOp := {
-    name := s!"{baseName}_qconst"
-    op := .const (.quant qSpec)
-    inputs := #[]
-    outputs := #[(qVid, { shape := shape4D, dtype := DType.ofQuantFormat qSpec.format })]
-  }
-  let deqNode : IRNode CoreOp := {
-    name := baseName
-    op := .dequantize qSpec.format
-    inputs := #[qVid]
-    outputs := #[(deqVid, { shape := shape4D, dtype := .fp16 })]
-  }
   let entry : OnnxDeqLowerEntry := {
-    vid := deqVid
+    vid := nextVid + 1
     shape := xSpec.shape
     qSpec := qSpec
     qWeights := qWeights
   }
-  pure (nextVid + 2, mp, (outName, entry) :: deqMp, [qNode, deqNode])
+  pure (nextVid + 2, mp, (outName, entry) :: deqMp,
+    emitDeqWeightNodes baseName nextVid cout cin kh kw qSpec)
 
 /-- Lower an ONNX `Conv` node whose weight input `nd.inputs[1]!` is a statically dequantized
     quantized weight in `deqMp` into a native quantized CoreIR `.conv` node. -/
@@ -2301,29 +2429,35 @@ def lowerGemmQuant (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMa
 def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
     (quantInits : OnnxQuantInitMap) (nextVid : Nat) (mp : OnnxLowerMap)
     (deqMp : OnnxDeqLowerMap) (nd : OnnxNode) :
-    Except String (Nat × OnnxLowerMap × OnnxDeqLowerMap × List (IRNode CoreOp)) := do
+    Except String (Nat × OnnxLowerMap × OnnxInt64InitMap × OnnxDeqLowerMap × List (IRNode CoreOp)) := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
     throw s!"lowerOnnxToCore: unsupported ONNX domain '{nd.domain}'"
   checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
   checkOutputsDisjointFromQuant quantInits nd.outputs.toList
   checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList
   match nd.opType with
+  | "Cast" =>
+    lowerCastQuantToInt64 opset int64Inits quantInits nextVid mp deqMp nd
+  | "Gather" =>
+    lowerGatherPal inits int64Inits quantInits nextVid mp deqMp nd
   | "DequantizeLinear" =>
-    lowerDequantizeLinear opset inits quantInits nextVid mp deqMp nd
+    let (nv', mp', deqMp', coreNds) ←
+      lowerDequantizeLinear opset inits quantInits nextVid mp deqMp nd
+    pure (nv', mp', int64Inits, deqMp', coreNds)
   | "Conv" =>
     if nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome then do
       let (nv', mp', coreNds) ← lowerConvQuant inits nextVid mp deqMp nd
-      pure (nv', mp', deqMp, coreNds)
+      pure (nv', mp', int64Inits, deqMp, coreNds)
     else do
       let (nv', mp', coreNds) ← lowerConv nextVid mp nd
-      pure (nv', mp', deqMp, coreNds)
+      pure (nv', mp', int64Inits, deqMp, coreNds)
   | "Gemm" =>
     if nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome then do
       let (nv', mp', coreNds) ← lowerGemmQuant inits nextVid mp deqMp nd
-      pure (nv', mp', deqMp, coreNds)
+      pure (nv', mp', int64Inits, deqMp, coreNds)
     else do
       let (nv', mp', coreNds) ← lowerGemm inits nextVid mp nd
-      pure (nv', mp', deqMp, coreNds)
+      pure (nv', mp', int64Inits, deqMp, coreNds)
   | _ => do
     let (nv', mp', coreNds) ←
       match nd.opType with
@@ -2352,19 +2486,19 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "Slice" => lowerSlice opset int64Inits nextVid mp nd
       | "MatMul" => lowerMatMul inits nextVid mp nd
       | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
-    pure (nv', mp', deqMp, coreNds)
+    pure (nv', mp', int64Inits, deqMp, coreNds)
 
 /-- Lower a topological list of ONNX nodes into CoreIR nodes. -/
 def lowerOnnxNodes (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
     (quantInits : OnnxQuantInitMap) (nextVid : Nat) (mp : OnnxLowerMap)
     (deqMp : OnnxDeqLowerMap) (nodes : List OnnxNode) (acc : List (IRNode CoreOp)) :
-    Except String (Nat × OnnxLowerMap × OnnxDeqLowerMap × List (IRNode CoreOp)) :=
+    Except String (Nat × OnnxLowerMap × OnnxInt64InitMap × OnnxDeqLowerMap × List (IRNode CoreOp)) :=
   match nodes with
-  | [] => .ok (nextVid, mp, deqMp, acc.reverse)
+  | [] => .ok (nextVid, mp, int64Inits, deqMp, acc.reverse)
   | nd :: rest => do
-    let (nextVid', mp', deqMp', coreNds) ←
+    let (nextVid', mp', int64Inits', deqMp', coreNds) ←
       lowerOnnxNode opset inits int64Inits quantInits nextVid mp deqMp nd
-    lowerOnnxNodes opset inits int64Inits quantInits nextVid' mp' deqMp' rest (coreNds.reverse ++ acc)
+    lowerOnnxNodes opset inits int64Inits' quantInits nextVid' mp' deqMp' rest (coreNds.reverse ++ acc)
 
 /-- Resolve ONNX graph outputs into CoreIR output `ValueId`s while validating declared output metadata. -/
 def resolveOnnxOutputs (mp : OnnxLowerMap) : List OnnxValueInfo → Except String (List ValueId)
@@ -2388,7 +2522,7 @@ def lowerOnnxToCore (model : OnnxModel) (target : Target) : Except String (SSAGr
     throw "lowerOnnxToCore: ONNX graph has 0 outputs"
   let (nextVid0, mp0, coreInputs) := registerOnnxInputs inSpecs.toList 0 [] []
   let (nextVid1, mp1, initAcc) := registerOnnxInitializers initSpecs.toList nextVid0 mp0 []
-  let (_, mpFinal, _, coreNodes) ←
+  let (_, mpFinal, _, _, coreNodes) ←
     lowerOnnxNodes opset initSpecs.toList int64Inits quantInits nextVid1 mp1 [] g.nodes.toList initAcc
   let coreOutputs ← resolveOnnxOutputs mpFinal g.outputs.toList
   let coreGraph : SSAGraph CoreOp := {

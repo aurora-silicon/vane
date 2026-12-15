@@ -2475,13 +2475,82 @@ theorem evalOnnxNodesExtended_imp_quant_nil {opset : Int} {fp16Inits : List Onnx
     simp only [bind, Except.bind, evalOnnxNodeExtended_imp_quant_nil (fp16Inits := fp16Inits) hNd]
     exact ih hRest
 
-theorem evalOnnxGraphExtended_ok_eq_quant {opset : Int} {g : OnnxGraph}
+theorem evalOnnxNodeQuant_imp_quantPal {opset : Int} {fp16Inits : List OnnxInitSpec}
+    {int64Inits : OnnxInt64InitMap} {quantInits : OnnxQuantInitMap}
+    {env env' : OnnxValEnv} {deqEnv deqEnv' : OnnxDeqWeightMap} {nd : OnnxNode}
+    (h : evalOnnxNodeQuant opset fp16Inits int64Inits quantInits env deqEnv nd = .ok (env', deqEnv')) :
+    evalOnnxNodeQuantPal opset fp16Inits int64Inits quantInits env deqEnv nd =
+      .ok (env', int64Inits, deqEnv') := by
+  have hUnf := h
+  unfold evalOnnxNodeQuant at hUnf
+  obtain ⟨hDom, h1⟩ := except_ite_throw_ok hUnf
+  obtain ⟨⟨⟩, hDisjI64, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨⟩, hDisjQ, h3⟩ := except_bind_ok h2
+  obtain ⟨⟨⟩, hDisjD, h4⟩ := except_bind_ok h3
+  unfold evalOnnxNodeQuantPal
+  simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD]
+  split
+  · rename_i hOp; exfalso
+    rw [hOp] at h4
+    unfold evalOnnxNodeExtended at h4
+    simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at h4
+    unfold evalOnnxNodeWithContext at h4
+    simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at h4
+    unfold evalOnnxNode at h4
+    simp [hDom, hOp] at h4
+  · rename_i hOp; exfalso
+    rw [hOp] at h4
+    unfold evalOnnxNodeExtended at h4
+    simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at h4
+    unfold evalOnnxNodeWithContext at h4
+    simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at h4
+    unfold evalOnnxNode at h4
+    simp [hDom, hOp] at h4
+  · simp only [h, pure, Except.pure]
+
+theorem evalOnnxNodesQuant_imp_quantPal {opset : Int} {fp16Inits : List OnnxInitSpec}
+    {int64Inits : OnnxInt64InitMap} {quantInits : OnnxQuantInitMap}
+    {env env' : OnnxValEnv} {deqEnv deqEnv' : OnnxDeqWeightMap} {nodes : List OnnxNode}
+    (h : evalOnnxNodesQuant opset fp16Inits int64Inits quantInits env deqEnv nodes = .ok (env', deqEnv')) :
+    evalOnnxNodesQuantPal opset fp16Inits int64Inits quantInits env deqEnv nodes =
+      .ok (env', int64Inits, deqEnv') := by
+  induction nodes generalizing env deqEnv with
+  | nil =>
+    unfold evalOnnxNodesQuant at h; cases h; rfl
+  | cons nd rest ih =>
+    unfold evalOnnxNodesQuant at h
+    obtain ⟨⟨envMid, deqMid⟩, hNd, hRest⟩ := except_bind_ok h
+    unfold evalOnnxNodesQuantPal
+    simp only [bind, Except.bind, evalOnnxNodeQuant_imp_quantPal hNd]
+    exact ih hRest
+
+theorem evalOnnxGraphQuant_ok_eq_quantPal {opset : Int} {g : OnnxGraph}
+    {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
+    (h1 : evalOnnxGraphQuant opset g inputs = .ok outs1)
+    (h2 : evalOnnxGraphQuantPal opset g inputs = .ok outs2) :
+    outs1 = outs2 := by
+  unfold evalOnnxGraphQuant at h1
+  unfold evalOnnxGraphQuantPal at h2
+  obtain ⟨⟨fp16Inits, i64Inits, qInits⟩, hInit, h1⟩ := except_bind_ok h1
+  rw [hInit] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨inSpecs, hIn, h1⟩ := except_bind_ok h1
+  rw [hIn] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨hNotEmpty, h1⟩ := except_ite_throw_ok h1
+  simp only [hNotEmpty, Bool.false_eq_true, ↓reduceIte] at h2
+  obtain ⟨envIn, hBuild, h1⟩ := except_bind_ok h1
+  rw [hBuild] at h2; dsimp only [bind, Except.bind] at h2
+  obtain ⟨⟨envFinal1, deqFinal1⟩, hNodes1, h1⟩ := except_bind_ok h1
+  rw [evalOnnxNodesQuant_imp_quantPal hNodes1] at h2
+  dsimp only [bind, Except.bind] at h2
+  exact Except.ok.inj (h1.symm.trans h2)
+
+theorem evalOnnxGraphExtended_ok_eq_quantPal {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraphExtended opset g inputs = .ok outs1)
-    (h2 : evalOnnxGraphQuant opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphQuantPal opset g inputs = .ok outs2) :
     outs1 = outs2 := by
   unfold evalOnnxGraphExtended at h1
-  unfold evalOnnxGraphQuant at h2
+  unfold evalOnnxGraphQuantPal at h2
   obtain ⟨⟨fp16Inits, i64Inits⟩, hInit1, h1⟩ := except_bind_ok h1
   obtain ⟨⟨fp16Inits', i64Inits', qInits⟩, hInit2, h2⟩ := except_bind_ok h2
   have hInitEq : fp16Inits = fp16Inits' ∧ i64Inits = i64Inits' ∧ qInits = [] := by
@@ -2500,14 +2569,14 @@ theorem evalOnnxGraphExtended_ok_eq_quant {opset : Int} {g : OnnxGraph}
   obtain ⟨envIn, hBuild, h1⟩ := except_bind_ok h1
   rw [hBuild] at h2; dsimp only [bind, Except.bind] at h2
   obtain ⟨envFinal1, hNodes1, h1⟩ := except_bind_ok h1
-  rw [evalOnnxNodesExtended_imp_quant_nil (fp16Inits := fp16Inits.toList) hNodes1] at h2
+  rw [evalOnnxNodesQuant_imp_quantPal (evalOnnxNodesExtended_imp_quant_nil (fp16Inits := fp16Inits.toList) hNodes1)] at h2
   dsimp only [bind, Except.bind] at h2
   exact Except.ok.inj (h1.symm.trans h2)
 
-theorem evalOnnxGraphWithOpset_ok_eq_quant {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraphWithOpset_ok_eq_quantPal {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraphWithOpset opset g inputs = .ok outs1)
-    (h2 : evalOnnxGraphQuant opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphQuantPal opset g inputs = .ok outs2) :
     outs1 = outs2 := by
   have hExt : evalOnnxGraphExtended opset g inputs = .ok outs1 := by
     unfold evalOnnxGraphWithOpset at h1
@@ -2520,12 +2589,12 @@ theorem evalOnnxGraphWithOpset_ok_eq_quant {opset : Int} {g : OnnxGraph}
     simp only [bind, Except.bind, hInit, hIn, hNotEmpty, Bool.false_eq_true, ↓reduceIte, hBuild,
       evalOnnxNodesWithContext_imp_extended hNodes1]
     exact h1
-  exact evalOnnxGraphExtended_ok_eq_quant hExt h2
+  exact evalOnnxGraphExtended_ok_eq_quantPal hExt h2
 
-theorem evalOnnxGraph_ok_eq_quant {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraph_ok_eq_quantPal {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraph g inputs = .ok outs1)
-    (h2 : evalOnnxGraphQuant opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphQuantPal opset g inputs = .ok outs2) :
     outs1 = outs2 := by
   have hExt : evalOnnxGraphExtended opset g inputs = .ok outs1 := by
     unfold evalOnnxGraph at h1
@@ -2559,31 +2628,35 @@ theorem evalOnnxGraph_ok_eq_quant {opset : Int} {g : OnnxGraph}
     simp only [bind, Except.bind, hInitAll, hIn1, hNotEmpty, Bool.false_eq_true, ↓reduceIte,
       hBuild1, evalOnnxNodesWithContext_imp_extended (evalOnnxNodes_eq_withContext_nil opset hNodes1)]
     exact h1
-  exact evalOnnxGraphExtended_ok_eq_quant hExt h2
+  exact evalOnnxGraphExtended_ok_eq_quantPal hExt h2
 
-theorem evalOnnxBytes_of_quant {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
+theorem evalOnnxBytes_of_quantPal {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
     {inputs outs : Array (Machine.Surface UInt16)}
     {model : OnnxModel} {opset : Int}
     (hParse : parseOnnx rawOnnx = .ok model)
     (hOpset : extractDefaultOnnxOpset model.opsetImports.toList = .ok opset)
-    (hEval : evalOnnxGraphQuant opset model.graph inputs = .ok outs) :
+    (hEval : evalOnnxGraphQuantPal opset model.graph inputs = .ok outs) :
     evalOnnxBytes rawOnnx opts inputs = .ok outs := by
   unfold evalOnnxBytes
   simp only [bind, Except.bind, hParse, extractDefaultOnnxOpset_implies_check hOpset]
   cases hOld : evalOnnxGraph model.graph inputs with
   | ok outs1 =>
-    exact congrArg Except.ok (evalOnnxGraph_ok_eq_quant hOld hEval)
+    exact congrArg Except.ok (evalOnnxGraph_ok_eq_quantPal hOld hEval)
   | error _ =>
     simp only [hOpset]
     cases hCtx : evalOnnxGraphWithOpset opset model.graph inputs with
     | ok outs2 =>
-      exact congrArg Except.ok (evalOnnxGraphWithOpset_ok_eq_quant hCtx hEval)
+      exact congrArg Except.ok (evalOnnxGraphWithOpset_ok_eq_quantPal hCtx hEval)
     | error _ =>
       cases hExt : evalOnnxGraphExtended opset model.graph inputs with
       | ok outs3 =>
-        exact congrArg Except.ok (evalOnnxGraphExtended_ok_eq_quant hExt hEval)
+        exact congrArg Except.ok (evalOnnxGraphExtended_ok_eq_quantPal hExt hEval)
       | error _ =>
-        simp [hEval]
+        cases hQ : evalOnnxGraphQuant opset model.graph inputs with
+        | ok outs4 =>
+          exact congrArg Except.ok (evalOnnxGraphQuant_ok_eq_quantPal hQ hEval)
+        | error _ =>
+          simp [hEval]
 
 -- ============================================================================
 -- Shared Step Composition Helpers
@@ -2778,16 +2851,18 @@ abbrev LowerExtNodeResult (opset : Int) (int64Inits : OnnxInt64InitMap) (nd : On
       evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
       AllNonNaN mp1 ((outName, yOnnx) :: envOnnx))
 
-/-- Unified simulation conclusion for `lowerOnnxNodes_sim` across all FP16 and quantized ONNX ops. -/
+/-- Unified simulation conclusion for `lowerOnnxNodes_sim` across all FP16, quantized, and
+    palettized ONNX ops. -/
 abbrev LowerNodesQuantSimResult (opset : Int) (inits : List OnnxInitSpec)
-    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap) (nodes : List OnnxNode)
+    (int64Inits int64Inits' : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap) (nodes : List OnnxNode)
     (nextVid' : Nat) (mp mp' : OnnxLowerMap) (deqMp' : OnnxDeqLowerMap)
     (acc coreNodes : List (IRNode CoreOp))
     (envOnnx : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (envCore : Env CoreQuantScalar) : Prop :=
   ∃ (envOnnx' : OnnxValEnv) (deqEnv' : OnnxDeqWeightMap)
     (envCore' : Env CoreQuantScalar) (newNodes : List (IRNode CoreOp)),
     coreNodes = acc.reverse ++ newNodes ∧
-    evalOnnxNodesQuant opset inits int64Inits quantInits envOnnx deqEnv nodes = .ok (envOnnx', deqEnv') ∧
+    evalOnnxNodesQuantPal opset inits int64Inits quantInits envOnnx deqEnv nodes =
+      .ok (envOnnx', int64Inits', deqEnv') ∧
     evalNodes onnxCoreQuantSem envCore newNodes = some envCore' ∧
     LowerEnvRel nextVid' mp' envOnnx' envCore' ∧
     DeqEnvRel nextVid' deqMp' deqEnv' envCore' ∧

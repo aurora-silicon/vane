@@ -20,7 +20,8 @@ Proves `lowerOnnxNodes_sim` by dispatching to clean per-op simulation lemmas
 plus `lowerOnnxPeBinary_sim`, `lowerConcat_sim`, `lowerReshape_sim`, `lowerTranspose_sim`,
 `lowerSlice_sim`, `lowerMatMul_sim` in `SimTensorOps`, `lowerGelu_sim`, `lowerReciprocal_sim`,
 `lowerSqrt_sim`, `lowerReduceMean_sim`, `lowerSoftmax_sim`, `lowerLayerNorm_sim` in `SimNormAct`,
-and `lowerDequantizeLinear_sim`, `lowerConvQuant_sim`, `lowerGemmQuant_sim` in `SimQuant`)
+and `lowerCastQuantToInt64_sim`, `lowerGatherPal_sim`, `lowerDequantizeLinear_sim`,
+`lowerConvQuant_sim`, `lowerGemmQuant_sim` in `SimQuant`)
 built on `lowerExtNodeResult_ctx` / `lowerNodesQuantSim_of_extStep`, plus
 `resolveOnnxOutputs_sim` and input/surface alignment helpers used by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`.
@@ -1290,27 +1291,27 @@ private theorem lowerHardSwish_sim
     (fun _ => ⟨hEvalCoreStep, hYOnnxNN⟩)
 
 theorem lowerOnnxNodes_sim
-    (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (opset : Int) (inits : List OnnxInitSpec) (int64Inits int64Inits' : OnnxInt64InitMap)
     (quantInits : OnnxQuantInitMap) (nodes : List OnnxNode)
     (nextVid nextVid' : Nat) (mp mp' : OnnxLowerMap)
     (deqMp deqMp' : OnnxDeqLowerMap)
     (acc coreNodes : List (IRNode CoreOp))
     (envOnnx : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (envCore : Env CoreQuantScalar)
     (hLower : lowerOnnxNodes opset inits int64Inits quantInits nextVid mp deqMp nodes acc =
-      .ok (nextVid', mp', deqMp', coreNodes))
+      .ok (nextVid', mp', int64Inits', deqMp', coreNodes))
     (hRel : LowerEnvRel nextVid mp envOnnx envCore)
     (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
     (hInit : InitEnvMatch inits envOnnx) :
-    LowerNodesQuantSimResult opset inits int64Inits quantInits nodes
+    LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits nodes
       nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
-  induction nodes generalizing nextVid mp deqMp acc envOnnx deqEnv envCore with
+  induction nodes generalizing int64Inits nextVid mp deqMp acc envOnnx deqEnv envCore with
   | nil =>
     unfold lowerOnnxNodes at hLower
     cases hLower
     exact ⟨envOnnx, deqEnv, envCore, [], by simp, rfl, rfl, hRel, hDeqRel, fun h => ⟨rfl, h⟩⟩
   | cons nd rest ih =>
     unfold lowerOnnxNodes at hLower
-    obtain ⟨⟨nv1, mp1, deqMp1, coreNds⟩, hStep, hTail⟩ := except_bind_ok hLower
+    obtain ⟨⟨nv1, mp1, int64Inits1, deqMp1, coreNds⟩, hStep, hTail⟩ := except_bind_ok hLower
     have hStepUnf := hStep
     unfold lowerOnnxNode at hStepUnf
     obtain ⟨hDomOk, hS0⟩ := except_ite_throw_ok hStepUnf
@@ -1322,8 +1323,16 @@ theorem lowerOnnxNodes_sim
       rw [hOp] at hS1
       split at hS1
       · rename_i hStr
-        exact lowerDequantizeLinear_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
+        exact lowerCastQuantToInt64_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
           hS1 hTail hRel hDeqRel hInit ih
+      · rename_i hStr
+        exact lowerGatherPal_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
+          hS1 hTail hRel hDeqRel hInit ih
+      · rename_i hStr
+        obtain ⟨⟨nv1', mp1', deqMp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+        cases hPure
+        exact lowerDequantizeLinear_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
+          hL hTail hRel hDeqRel hInit ih
       · rename_i hStr
         by_cases hQ : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = true
         · simp only [hQ, ↓reduceIte] at hS1
