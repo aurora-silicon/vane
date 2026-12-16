@@ -1,6 +1,9 @@
 module
 
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.SyncAndEmit
 public import Vane.IR.Passes.HighFuse
+public import Vane.IR.Passes.ViewSimplify
 public import Vane.Spec.FrozenCoreFuse
 public import Vane.Spec.MachineMicroOp
 

@@ -1,5 +1,6 @@
 module
 
+public import Vane.Backend.SyncAndEmit
 public import Vane.Spec.ConcurrentMachine
 import all Vane.Verify
 import Vane.Proofs.CompileGate
@@ -38,7 +39,6 @@ open Vane.Hwx
 open Vane.Verify
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine

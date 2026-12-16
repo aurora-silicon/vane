@@ -16,9 +16,11 @@ Leaf specification module defining:
    the 10 PWL ops have independent closed-form specifications, whereas the 15 `.generalLut` ops
    are formally verified bit-exact against Vane's compiled 128-byte ANE LUT table
    (`decodeLutBytes (buildLutTable spec)`);
-3. The decidable CoreIR DAG descriptor `CoreDagDesc` and extractor `extractCoreDag?` covering
-   1..3 fp16 positive-4D inputs, 1 non-aliased fp16 output, and all hardware-modelled PE unary,
-   PE binary (with per-axis broadcast), standalone NE activation, NE conv, pool, and C-view CoreOps.
+3. The decidable multi-output CoreIR DAG descriptor `MultiCoreDagDesc` and extractor
+   `extractMultiCoreDag?` covering 1..3 physical input surfaces (including optional bundled static
+   constants and runtime input packing), `≥ 1` non-aliased fp16 outputs, and all hardware-modelled
+   PE unary, PE binary (with per-axis broadcast), standalone NE activation, NE conv, pool, and
+   view CoreOps.
 
 Does not import `Vane.Backend.LayoutSelect` or `Vane.Backend.SyncAndEmit`.
 -/
@@ -1449,17 +1451,8 @@ def evalCoreFp16Outputs (g : SSAGraph CoreOp) (env : Env UInt16) :
   (evalGraphOutputs coreFp16QuantSem g (liftFp16Env env)).bind unliftFp16Tensors?
 
 -- ============================================================================
--- 3. CoreIR DAG Descriptor & Decidable Extractor (`extractCoreDag?`)
+-- 3. CoreIR DAG Extraction Helpers
 -- ============================================================================
-
-/-- Spec-owned descriptor of a modelled fp16 PE + NE Act + NE Conv `SSAGraph CoreOp` DAG. -/
-structure CoreDagDesc where
-  inputs : Array DagAneInput
-  nodes : Array DagAneNode
-  outId : ValueId
-  outDims : TensorDims
-  staticInputs : Array DagAneInput := #[]
-  deriving Repr, BEq, DecidableEq
 
 /-- Association list tracking extracted constant tensors `(id, shape, fp16Words)`. -/
 abbrev CoreConstEnv := List (ValueId × List Nat × Array UInt16)
@@ -2338,94 +2331,6 @@ def resolveCoreOutputs (env0 envFinal : CoreShapeEnv)
                   { id := nextId, dims := d } :: outsRest, nextIdFinal)
           else
             some (copyRest, { id := rOut, dims := d } :: outsRest, nextIdFinal)
-
-/-- Spec-owned decidable extractor for fp16 PE + NE Act + NE Conv + Pool + Reduce + C-View `SSAGraph CoreOp` DAGs
-    (`1..3` physical input surfaces including optional bundled static constants, `1` non-aliased fp16 output,
-    `nodes.size ≥ 1`, fresh SSA IDs). -/
-def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
-  if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 then none
-  else match g.outputs.toList with
-    | [outId] =>
-      match extractDagInputs g.inputs.toList with
-      | some (in0 :: restInps) =>
-        let inps := in0 :: restInps
-        let inShapes := inps.map fun i => [1, i.dims.c, i.dims.h, i.dims.w]
-        let env0 := dagInputLogicalShapeEnv inps inShapes
-        let mat0 : CoreMatState := {}
-        let nextSynth0 := maxGraphValueId g + 1
-        match extractCoreDagNodes false env0 [] [] mat0 nextSynth0 g.nodes.toList with
-        | none => none
-        | some (cNodes, envFinal, _, aliasFinal, matFinal, nextSynthFinal) =>
-          let allInIds := inps.map (·.id) ++ matFinal.staticInputs.map (·.id)
-          if inps.length + (if matFinal.staticInputs.isEmpty then 0 else 1) > 3 then none
-          else if cNodes.isEmpty || !dagNodesAllCovered allInIds cNodes then none
-          else match resolveCoreOutputs env0 envFinal aliasFinal cNodes nextSynthFinal [outId] with
-            | some (copyNodes, [outSpec], _) =>
-              if dagNeedsInputNeNorm (cNodes ++ copyNodes) [outSpec.id] (staticNormedIds matFinal.staticInputs) then none
-              else
-                some {
-                  inputs := inps.toArray
-                  nodes := (cNodes ++ copyNodes).toArray
-                  outId := outSpec.id
-                  outDims := outSpec.dims
-                  staticInputs := matFinal.staticInputs.toArray
-                }
-            | _ => none
-      | _ => none
-    | _ => none
-
-/-- Decidable predicate asserting `g` is a modelled fp16 PE + NE Act CoreIR DAG. -/
-def CoreDagGraph (g : SSAGraph CoreOp) : Prop :=
-  (extractCoreDag? g).isSome = true
-
-instance (g : SSAGraph CoreOp) : Decidable (CoreDagGraph g) :=
-  inferInstanceAs (Decidable ((extractCoreDag? g).isSome = true))
-
-/-- Extract the `CoreDagDesc` witnessed by `h : CoreDagGraph g`. -/
-def coreDagDesc (g : SSAGraph CoreOp) (h : CoreDagGraph g) : CoreDagDesc :=
-  (extractCoreDag? g).get h
-
-/-- Output 3D `(C, H, W)` dimensions of a `CoreDagGraph`. -/
-def coreDagOutDims (g : SSAGraph CoreOp) (h : CoreDagGraph g) : TensorDims :=
-  (coreDagDesc g h).outDims
-
-/-- Encode one CoreIR graph input from `env` into a `Machine.Surface UInt16`. -/
-def coreInputSurface? (inp : DagAneInput) (env : Env UInt16) : Option (Machine.Surface UInt16) :=
-  match env inp.id with
-  | none => none
-  | some t =>
-    if hsh : t.shape = [1, inp.dims.c, inp.dims.h, inp.dims.w] then
-      some (surfaceOf inp.dims (tensorValToTensor inp.dims t hsh))
-    else none
-
-/-- Encode a list of CoreIR graph inputs from `env` into HWX input surfaces in graph-input order. -/
-def coreInputSurfacesList (inps : List DagAneInput) (env : Env UInt16) :
-    Option (List (Machine.Surface UInt16)) :=
-  match inps with
-  | [] => some []
-  | inp :: rest =>
-    match coreInputSurface? inp env, coreInputSurfacesList rest env with
-    | some s, some ss => some (s :: ss)
-    | _, _ => none
-
-/-- Encode all runtime and bundled static constant inputs of a `CoreDagGraph` from `env` into
-    physical HWX input surfaces. -/
-def coreInputSurfaces (g : SSAGraph CoreOp) (h : CoreDagGraph g) (env : Env UInt16) :
-    Option (Array (Machine.Surface UInt16)) :=
-  let desc := coreDagDesc g h
-  (coreInputSurfacesList desc.inputs.toList env).map fun ss =>
-    let rt := ss.toArray
-    if desc.staticInputs.isEmpty then rt
-    else rt.push (packStaticConstSurface desc.staticInputs.toList)
-
-/-- Build a CoreIR `Env UInt16` binding every graph input of `g` from shaped 3D input tensors. -/
-def coreEnvOfInputs (g : SSAGraph CoreOp) (h : CoreDagGraph g)
-    (xs : (i : Fin (coreDagDesc g h).inputs.size) → Tensor UInt16 (coreDagDesc g h).inputs[i].dims) :
-    Env UInt16 :=
-  let desc := coreDagDesc g h
-  (List.ofFn fun i : Fin desc.inputs.size =>
-    (desc.inputs[i].id, tensorToTensorVal desc.inputs[i].dims (xs i))).foldr
-    (fun p e => Env.set e p.1 p.2) Env.empty
 
 -- ============================================================================
 -- 4. Multi-Output CoreIR DAG Descriptor & Non-NaN Precondition

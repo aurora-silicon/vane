@@ -380,8 +380,6 @@ private def checkSlice5NegativeTests : Except String Unit := do
       nodes := nds
       outputs := #[outId]
     }
-    if (extractCoreDag? g).isSome then
-      throw s!"{lbl}: expected extractCoreDag? = none"
     if (extractMultiCoreDag? g).isSome then
       throw s!"{lbl}: expected extractMultiCoreDag? = none"
     expectErrorContains lbl "outside the formally verified fp16 DAG subset"
@@ -414,15 +412,13 @@ private def checkSlice5NegativeTests : Except String Unit := do
     ]
     outputs := #[2]
   }
-  if (extractCoreDag? gNonEmptySingleRaw).isSome then
-    throw "raw-noop-out-nonempty-single: expected extractCoreDag? = none"
   if (extractMultiCoreDag? gNonEmptySingleRaw).isSome then
     throw "raw-noop-out-nonempty-single: expected extractMultiCoreDag? = none"
   expectErrorContains "raw-noop-out-nonempty-single" "outside the formally verified fp16 DAG subset"
     (lowerCoreToAne gNonEmptySingleRaw {})
 
   -- 4b. Raw input passed through physical no-op view into `slice4D` / `hwConcat`:
-  --     rejected by legacy `extractCoreDag?` (no EnvNeNorm), accepted & bit-exact under `MultiCoreDagGraph` (`needsInputNeNorm = true`)
+  --     accepted & bit-exact under `MultiCoreDagGraph` with `needsInputNeNorm = true`
   let gRawNoOpSlice4D : SSAGraph CoreOp := {
     target := .h16
     inputs := #[(0, "x", mkTy 4 6 8)]
@@ -432,8 +428,6 @@ private def checkSlice5NegativeTests : Except String Unit := do
     ]
     outputs := #[2]
   }
-  if (extractCoreDag? gRawNoOpSlice4D).isSome then
-    throw "raw-noop-into-slice4d: expected legacy extractCoreDag? = none"
   match extractMultiCoreDag? gRawNoOpSlice4D with
   | some d =>
     if !d.needsInputNeNorm then
@@ -450,8 +444,6 @@ private def checkSlice5NegativeTests : Except String Unit := do
     ]
     outputs := #[2]
   }
-  if (extractCoreDag? gRawNoOpHwConcat).isSome then
-    throw "raw-noop-into-hwconcat: expected legacy extractCoreDag? = none"
   match extractMultiCoreDag? gRawNoOpHwConcat with
   | some d =>
     if !d.needsInputNeNorm then

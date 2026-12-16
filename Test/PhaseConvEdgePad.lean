@@ -55,23 +55,32 @@ private def mkNonZeroF16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :
     let sign : Float := if (ch.val + r.val + col.val + seed) % 3 == 0 then -1.0 else 1.0
     floatToF16CanonicalZero (sign * Float.ofInt k * 0.125)
 
-private def mkDagInputsNonZero (aneIn : AneProgram) (h : DagAneProgram aneIn) (seed : Nat) :
-    DagAneInputs aneIn h :=
-  fun i => mkNonZeroF16Tensor (dagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 13)
+private def mkDagInputsNonZero (aneIn : AneProgram) (h : MultiDagAneProgram aneIn) (seed : Nat) :
+    MultiDagAneInputs aneIn h :=
+  fun i => mkNonZeroF16Tensor (multiDagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 13)
 
-private def expectedDagBytes (aneIn : AneProgram) (h : DagAneProgram aneIn)
-    (xs : DagAneInputs aneIn h) : ByteArray :=
-  let d := dagAneOutDims aneIn h
+private def expectedDagBytes (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
+    (hOut : 0 < (multiDagAneOuts aneIn h).size)
+    (xs : MultiDagAneInputs aneIn h) : ByteArray :=
+  let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, hOut⟩
+  let d := (multiDagAneOuts aneIn h)[oi].dims
   let surf : Machine.Surface UInt16 := Array.ofFn (n := surfSpan d / 2) fun i =>
     let b := 2 * i.val
     let ch := b / surfPlane d
     let r := b % surfPlane d / surfRow d
     let xb := b % surfPlane d % surfRow d
     if hc : ch < d.c ∧ r < d.h ∧ xb / 2 < d.w then
-      some (dagAneSem aneIn h xs ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
+      some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
     else
       none
   bytesOfSurface surf
+
+private def mkInBytesNonZero (label : String) (aneIn : AneProgram) (seed : Nat) :
+    Except String (Array ByteArray) :=
+  if h : MultiDagAneProgram aneIn then
+    pure ((multiDagAneHwxInputSurfaces aneIn h (mkDagInputsNonZero aneIn h seed)).map bytesOfSurface)
+  else
+    throw s!"{label} not MultiDagAneProgram"
 
 private def decodeTaskWrites (hwx : ByteArray) (info : HwxInfo) (taskIdx : Nat := 0) :
     Except String (Array DecodedWrite) := do
@@ -191,27 +200,30 @@ private def mkPhaseConvAne
   }
 
 /-- Compile `aneIn`, run independent verifier + DAG validator, and check bit-exact
-    `Machine.runBytes` == `dagAneSem`. -/
+    `Machine.runBytes` == `multiDagAneSem`. -/
 private def checkPhaseConvE2E (label : String) (aneIn : AneProgram) (seed : Nat)
     (checkSim : Bool := true) : Except String (CompiledMachineProgram × ByteArray) := do
   let (_, cm) ← compileAneProgram aneIn .off true
   let _ ← verifyHwxTasks cm.hwx cm.info (requireKnownTask := true)
   let _ ← validateMultiDagHwx aneIn cm.hwx cm.info true
-  if h : DagAneProgram aneIn then
-    if checkSim then
-      let xs := mkDagInputsNonZero aneIn h seed
-      let inBytes := (dagAneInputSurfaces aneIn h xs).map bytesOfSurface
-      let outBytesArr ← Machine.runBytes cm.hwx inBytes
-      if outBytesArr.size != 1 then
-        throw s!"{label}: expected 1 output surface, got {outBytesArr.size}"
-      let want := expectedDagBytes aneIn h xs
-      if outBytesArr[0]! != want then
-        throw s!"{label}: Machine.runBytes output differs from dagAneSem"
-      pure (cm, outBytesArr[0]!)
+  if h : MultiDagAneProgram aneIn then
+    if hOut : (multiDagAneOuts aneIn h).size = 1 then
+      if checkSim then
+        let xs := mkDagInputsNonZero aneIn h seed
+        let inBytes := (multiDagAneHwxInputSurfaces aneIn h xs).map bytesOfSurface
+        let outBytesArr ← Machine.runBytes cm.hwx inBytes
+        if outBytesArr.size != 1 then
+          throw s!"{label}: expected 1 output surface, got {outBytesArr.size}"
+        let want := expectedDagBytes aneIn h (by omega) xs
+        if outBytesArr[0]! != want then
+          throw s!"{label}: Machine.runBytes output differs from multiDagAneSem"
+        pure (cm, outBytesArr[0]!)
+      else
+        pure (cm, ByteArray.empty)
     else
-      pure (cm, ByteArray.empty)
+      throw s!"{label}: expected 1 output in MultiDagAneProgram, got {(multiDagAneOuts aneIn h).size}"
   else
-    throw s!"{label}: aneIn does not satisfy DagAneProgram"
+    throw s!"{label}: aneIn does not satisfy MultiDagAneProgram"
 
 public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -285,17 +297,19 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
       let mut bcastBytes := ByteArray.emptyWithCapacity 8
       for _ in [:4] do bcastBytes := pushU16LE bcastBytes 0x3c00
       let aneRef ← mkPhaseConvAne tgt 4 1 5 6 3 3 1 1 .same .dense (some bcastBytes) .none 2 2 false 31
-      if hU : DagAneProgram aneU then
-        if hRef : DagAneProgram aneRef then
-          let xsU := mkDagInputsNonZero aneU hU 19
-          let xsRef := mkDagInputsNonZero aneRef hRef 19
-          let inBytes := (dagAneInputSurfaces aneU hU xsU).map bytesOfSurface
-          let gotArr ← Machine.runBytes broadcastHwx inBytes
-          let want := expectedDagBytes aneRef hRef xsRef
-          if gotArr[0]! != want then
-            throw s!"{tgt.name}_c1_sbBroadcast: scalarBias broadcast output differs from [1,1,1,1] per-phase bias"
-        else throw "aneRef not DagAneProgram"
-      else throw "aneU not DagAneProgram"
+      if hU : MultiDagAneProgram aneU then
+        if hRef : MultiDagAneProgram aneRef then
+          if hRefOut : (multiDagAneOuts aneRef hRef).size = 1 then
+            let xsU := mkDagInputsNonZero aneU hU 19
+            let xsRef := mkDagInputsNonZero aneRef hRef 19
+            let inBytes := (multiDagAneHwxInputSurfaces aneU hU xsU).map bytesOfSurface
+            let gotArr ← Machine.runBytes broadcastHwx inBytes
+            let want := expectedDagBytes aneRef hRef (by omega) xsRef
+            if gotArr[0]! != want then
+              throw s!"{tgt.name}_c1_sbBroadcast: scalarBias broadcast output differs from [1,1,1,1] per-phase bias"
+          else throw "aneRef expected 1 output"
+        else throw "aneRef not MultiDagAneProgram"
+      else throw "aneU not MultiDagAneProgram"
     pure ()
   ))
 
@@ -473,10 +487,7 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
   tasks := tasks.push (fun () => checkOk "c1 negative: verifier & machine reject hx=3, vy=0, lanes>16 (ocg=3,hx=2,vy=2), and wide3x3=1 with phase-conv" (do
     let aneBase ← mkPhaseConvAne .h16 4 64 4 4 3 3 1 1 .same .dense (some (mkF16Bytes (64 * 4) 113)) .none 2 2 false 115
     let (cmBase, _) ← checkPhaseConvE2E "neg_base" aneBase 59
-    let inBytes ←
-      if h : DagAneProgram aneBase then
-        pure ((dagAneInputSurfaces aneBase h (mkDagInputsNonZero aneBase h 59)).map bytesOfSurface)
-      else throw "neg_base not DagAneProgram"
+    let inBytes ← mkInBytesNonZero "neg_base" aneBase 59
     let ws ← decodeTaskWrites cmBase.hwx cmBase.info
     let origCfg ← requireRegVal ws regConvCfg "convCfg"
 
@@ -509,10 +520,7 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
     -- 10a. edgePad bit 18 = 1 without regCmpFlags (tamper edgePad=false binary)
     let aneZero ← mkPhaseConvAne .h16 4 8 5 6 3 3 1 1 .same .dense (some (mkF16Bytes 8 127)) .none 1 1 false 131
     let (cmZero, _) ← checkPhaseConvE2E "neg_edge_base_zero" aneZero 61
-    let inBytesZ ←
-      if h : DagAneProgram aneZero then
-        pure ((dagAneInputSurfaces aneZero h (mkDagInputsNonZero aneZero h 61)).map bytesOfSurface)
-      else throw "neg_edge_base_zero not DagAneProgram"
+    let inBytesZ ← mkInBytesNonZero "neg_edge_base_zero" aneZero 61
     let wsZ ← decodeTaskWrites cmZero.hwx cmZero.info
     let origNeOpZ ← requireRegVal wsZ regNeOp "neOp"
     let badMissingCmp ← patchReg cmZero.hwx cmZero.info regNeOp (origNeOpZ ||| ((1 : UInt32) <<< 18))
@@ -521,10 +529,7 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
     -- Base edgePad = true binary
     let aneEdge ← mkPhaseConvAne .h16 4 8 5 6 3 3 1 1 .same .dense (some (mkF16Bytes 8 127)) .none 1 1 true 131
     let (cmEdge, _) ← checkPhaseConvE2E "neg_edge_base_true" aneEdge 61
-    let inBytesE ←
-      if h : DagAneProgram aneEdge then
-        pure ((dagAneInputSurfaces aneEdge h (mkDagInputsNonZero aneEdge h 61)).map bytesOfSurface)
-      else throw "neg_edge_base_true not DagAneProgram"
+    let inBytesE ← mkInBytesNonZero "neg_edge_base_true" aneEdge 61
     let wsE ← decodeTaskWrites cmEdge.hwx cmEdge.info
 
     -- 10b. edgePad bit 18 = 1 with wrong regCmpFlags = 4
@@ -548,10 +553,7 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
     -- 11a. Stride-2 sparse 3x3 binary tampered with hx = 2
     let aneSparse ← mkPhaseConvAne .h16 4 8 6 6 3 3 2 2 .same .dense (some (mkF16Bytes 8 137)) .none 1 1 false 139
     let (cmSparse, _) ← checkPhaseConvE2E "neg_sparse_base" aneSparse 67
-    let inBytesS ←
-      if h : DagAneProgram aneSparse then
-        pure ((dagAneInputSurfaces aneSparse h (mkDagInputsNonZero aneSparse h 67)).map bytesOfSurface)
-      else throw "neg_sparse_base not DagAneProgram"
+    let inBytesS ← mkInBytesNonZero "neg_sparse_base" aneSparse 67
     let wsS ← decodeTaskWrites cmSparse.hwx cmSparse.info
     let origCfgS ← requireRegVal wsS regConvCfg "convCfg"
     let badSparseHx2 : UInt32 := (origCfgS &&& ~~~((3 : UInt32) <<< 28)) ||| ((2 : UInt32) <<< 28)
@@ -605,10 +607,7 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
     -- 12a. edgePad=1 + sparse=1 (inject regCmpFlags=8 and set neOp.edgePad=1 on a stride-2 sparse=1 binary)
     let aneSp ← mkPhaseConvAne .h16 4 8 6 6 3 3 2 2 .same .dense (some (mkF16Bytes 8 149)) .none 1 1 false 151
     let (cmSp, _) ← checkPhaseConvE2E "neg_edge_sparse_base" aneSp 73
-    let inBytesSp ←
-      if h : DagAneProgram aneSp then
-        pure ((dagAneInputSurfaces aneSp h (mkDagInputsNonZero aneSp h 73)).map bytesOfSurface)
-      else throw "neg_edge_sparse_base not DagAneProgram"
+    let inBytesSp ← mkInBytesNonZero "neg_edge_sparse_base" aneSp 73
     let withCmpHwx ← rebuildSingleTaskHwx cmSp #[] #[{ byteAddr := regCmpFlags, value := cmpFlagsEdgePad }]
     let withCmpInfo ← validateHwx withCmpHwx
     let wsSp ← decodeTaskWrites withCmpHwx withCmpInfo
@@ -619,20 +618,14 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
     -- 12b. Cout=1 phase-conv with biasInKernel=1 + spurious regScalarBias injected
     let aneC1B ← mkPhaseConvAne .h16 4 1 5 6 3 3 1 1 .same .dense (some (mkF16Bytes 4 157)) .none 2 2 false 163
     let (cmC1B, _) ← checkPhaseConvE2E "neg_c1_bik_base" aneC1B 79
-    let inBytesC1B ←
-      if h : DagAneProgram aneC1B then
-        pure ((dagAneInputSurfaces aneC1B h (mkDagInputsNonZero aneC1B h 79)).map bytesOfSurface)
-      else throw "neg_c1_bik_base not DagAneProgram"
+    let inBytesC1B ← mkInBytesNonZero "neg_c1_bik_base" aneC1B 79
     let badSpuriousSb ← rebuildSingleTaskHwx cmC1B #[] #[{ byteAddr := regScalarBias, value := 0x0000 }]
     expectVerifyAndMachineReject "c1_phase_biasInKernel1_spurious_scalarBias" badSpuriousSb inBytesC1B
 
     -- 12c. Cout=1 phase-conv with biasInKernel=0 + omitted regScalarBias
     let aneC1U ← mkPhaseConvAne .h16 4 1 5 6 3 3 1 1 .same .dense none .none 2 2 false 163
     let (cmC1U, _) ← checkPhaseConvE2E "neg_c1_unbiased_base" aneC1U 79
-    let inBytesC1U ←
-      if h : DagAneProgram aneC1U then
-        pure ((dagAneInputSurfaces aneC1U h (mkDagInputsNonZero aneC1U h 79)).map bytesOfSurface)
-      else throw "neg_c1_unbiased_base not DagAneProgram"
+    let inBytesC1U ← mkInBytesNonZero "neg_c1_unbiased_base" aneC1U 79
     let badOmittedSb ← rebuildSingleTaskHwx cmC1U #[regScalarBias] #[]
     expectVerifyAndMachineReject "c1_phase_biasInKernel0_omitted_scalarBias" badOmittedSb inBytesC1U
 
@@ -645,10 +638,7 @@ public def runPhaseConvEdgePadTests (parallel : Bool := true) : IO (Array TestRe
     | .error _ => pure ()
     let aneH17 ← mkPhaseConvAne .h17 4 64 4 4 1 1 1 1 .same .dense (some (mkF16Bytes (64 * 4) 167)) .none 2 2 false 173
     let (cmH17, _) ← checkPhaseConvE2E "neg_h17_phase_base" aneH17 83
-    let inBytesH17 ←
-      if h : DagAneProgram aneH17 then
-        pure ((dagAneInputSurfaces aneH17 h (mkDagInputsNonZero aneH17 h 83)).map bytesOfSurface)
-      else throw "neg_h17_phase_base not DagAneProgram"
+    let inBytesH17 ← mkInBytesNonZero "neg_h17_phase_base" aneH17 83
     let wsH17 ← decodeTaskWrites cmH17.hwx cmH17.info
     let origNeComH17 ← requireRegVal wsH17 regNeCommon "neCommon"
     -- Reduce F from 4 to 3 (bits 21:19 = 3) so singleCap = 1 <<< (3 + 2) = 32 < Cout=64

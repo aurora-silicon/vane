@@ -10,16 +10,16 @@ public import Vane.Matmul
 /-!
 # Shared multi-task PE + NE Act DAG `AneProgram` descriptor and semantics (spec-owned)
 
-Leaf specification module defining `DagNodeOp`, `DagAneInput`, `DagAneNode`, `DagAneDesc`, the
-decidable multi-task DAG extractor `extractDagAne?`, and the pure DAG evaluator `DagAneDesc.eval` /
-`dagAneSem` (independent of HWX, L2 SRAM, and BAR 3 scratch). For NE LUT activations, the 10 PWL
-ops (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`, `thresholdedRelu`, `clampMax`,
-`clampMin`) have independent closed-form specifications, whereas the 15 `.generalLut` ops are
-formally verified bit-exact against Vane's compiled 128-byte ANE LUT table
+Leaf specification module defining `DagNodeOp`, `DagAneInput`, `DagAneNode`, `MultiDagAneDesc`, the
+decidable multi-output multi-task DAG extractor `extractMultiDagAne?`, and the pure DAG evaluator
+`MultiDagAneDesc.eval` / `multiDagAneSem` (independent of HWX, L2 SRAM, and BAR 3 scratch). For NE LUT
+activations, the 10 PWL ops (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`,
+`thresholdedRelu`, `clampMax`, `clampMin`) have independent closed-form specifications, whereas the
+15 `.generalLut` ops are formally verified bit-exact against Vane's compiled 128-byte ANE LUT table
 (`decodeLutBytes (buildLutTable spec)`).
 
-Does not import `Vane.Backend.SyncAndEmit`, so `Vane.Backend.ValidateDag` and
-`Vane.Spec.FrozenBackendDag` share the exact same descriptor and extractor with zero duplication.
+Does not import `Vane.Backend.SyncAndEmit`, so `Vane.Backend.ValidateDag` and the frozen specs share
+the exact same descriptor and extractor with zero duplication.
 -/
 
 namespace Vane.Spec
@@ -967,14 +967,6 @@ def DagAneNode.inIds : DagAneNode → List ValueId
   | .slice4D inId _ _ _ _ _ _ _ _ => [inId]
   | .hwConcat inIds _ _ _ _ => inIds
 
-/-- Spec-owned descriptor of an unstripped multi-task (`N ≥ 1`) PE + NE Act + NE Conv `AneProgram` DAG. -/
-structure DagAneDesc where
-  inputs : Array DagAneInput
-  nodes : Array DagAneNode
-  outId : ValueId
-  outDims : TensorDims
-  deriving Repr, BEq, DecidableEq
-
 /-- Look up the shape bound to `v` in an association list. -/
 def lookupShape (env : List (ValueId × TensorDims)) (v : ValueId) : Option TensorDims :=
   match env with
@@ -1171,18 +1163,6 @@ def runtimeBeforeStatic (inps : List DagAneInput) : Bool :=
 def hasNoDupIds : List ValueId → Bool
   | [] => true
   | v :: vs => !vs.contains v && hasNoDupIds vs
-
-/-- Complete well-formedness invariant guaranteed by `extractDagAne?`. -/
-def DagAneDesc.Valid (desc : DagAneDesc) : Prop :=
-  physicalInputCount desc.inputs ≥ 1 ∧
-  (physicalInputCount desc.inputs ≤ 3 ∧ runtimeBeforeStatic desc.inputs.toList = true) ∧
-  desc.nodes.size ≥ 1 ∧
-  (desc.inputs.toList.map (·.id)).Nodup ∧
-  (∀ inp ∈ desc.inputs.toList, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w) ∧
-  ∃ envFinal,
-    DagNodesValid (dagInputShapeEnv desc.inputs.toList) desc.nodes.toList envFinal ∧
-    lookupShape (dagInputShapeEnv desc.inputs.toList) desc.outId = none ∧
-    lookupShape envFinal desc.outId = some desc.outDims
 
 /-- Check padding validity for a modelled NE convolution node. -/
 def neConvPadValid (cs : ConvSpec) (cMode : Conv3x3Mode) (kh kw sh sw cin cout hin win : Nat)
@@ -1774,39 +1754,6 @@ def dagNeedsInputNeNorm (nodes : List DagAneNode) (outIds : List ValueId)
     (initNormed : List ValueId := []) : Bool :=
   !dagNormFreeAux initNormed outIds nodes
 
-/-- Spec-owned decidable extractor for multi-task (`N ≥ 1`) PE + NE Act `AneProgram` DAGs
-    (`1..3` physical input surfaces, `1` output surface, no donations, positive 4D `[1, C, H, W]`
-    shapes, fresh SSA outputs, and no raw-input views/slices/concats). -/
-def extractDagAne? (prog : AneProgram) : Option DagAneDesc :=
-  if !prog.donations.isEmpty then none
-  else if prog.graph.nodes.size < 1 || !hasNoDupIds (prog.staticConsts.toList.map Prod.fst) then none
-  else match prog.graph.outputs.toList with
-    | [outId] =>
-      match extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
-      | none => none
-      | some inps =>
-        let inpsArr := inps.toArray
-        let rawPhysIn := rawPhysicalInputCount inpsArr
-        if (staticDagInputs inpsArr).size != prog.staticConsts.size ||
-           !runtimeBeforeStatic inps || rawPhysIn < 1 || rawPhysIn > 3 then none
-        else
-          let env0 := dagInputShapeEnv inps
-          match extractDagNodes env0 prog.graph.nodes.toList with
-          | none => none
-          | some (dNodes, envFinal) =>
-            if dagNeedsInputNeNorm dNodes [outId] (staticNormedIds inps) then none
-            else if (lookupShape env0 outId).isSome then none
-            else match lookupShape envFinal outId with
-              | none => none
-              | some outDims =>
-                some {
-                  inputs := inpsArr
-                  nodes := dNodes.toArray
-                  outId := outId
-                  outDims := outDims
-                }
-    | _ => none
-
 /-- Spec-owned descriptor of one graph output in a `MultiDagAneDesc`. -/
 structure DagAneOutput where
   id : ValueId
@@ -1820,14 +1767,6 @@ structure MultiDagAneDesc where
   nodes : Array DagAneNode
   outputs : Array DagAneOutput
   deriving Repr, BEq, DecidableEq
-
-/-- Runtime (non-static) inputs of a `DagAneDesc`. -/
-def DagAneDesc.runtimeInputs (desc : DagAneDesc) : Array DagAneInput :=
-  runtimeDagInputs desc.inputs
-
-/-- Bundled static constant inputs of a `DagAneDesc`. -/
-def DagAneDesc.staticInputs (desc : DagAneDesc) : Array DagAneInput :=
-  staticDagInputs desc.inputs
 
 /-- Runtime (non-static) inputs of a `MultiDagAneDesc`. -/
 def MultiDagAneDesc.runtimeInputs (desc : MultiDagAneDesc) : Array DagAneInput :=
@@ -1931,17 +1870,6 @@ def MultiDagAneDesc.Valid (desc : MultiDagAneDesc) : Prop :=
       lookupShape (dagInputShapeEnv desc.inputs.toList) out.id = none ∧
       lookupShape envFinal out.id = some out.dims
 
-/-- Decidable predicate asserting `prog` is a modelled multi-task PE + NE Act DAG `AneProgram`. -/
-def DagAneProgram (prog : AneProgram) : Prop :=
-  (extractDagAne? prog).isSome = true
-
-instance (prog : AneProgram) : Decidable (DagAneProgram prog) :=
-  inferInstanceAs (Decidable ((extractDagAne? prog).isSome = true))
-
-/-- Extract the `DagAneDesc` witnessed by `h : DagAneProgram prog`. -/
-def dagAneDesc (prog : AneProgram) (h : DagAneProgram prog) : DagAneDesc :=
-  (extractDagAne? prog).get h
-
 -- ============================================================================
 -- Pure DAG Evaluator (Independent of HWX, L2, and BAR 3)
 -- ============================================================================
@@ -1993,18 +1921,6 @@ def dagInputTensor (inps : Array DagAneInput)
       rfl
     hElemEq ▸ xs ⟨((inps.toList.take i.val).filter (!·.isStatic)).length, hLt⟩
 
-/-- Dependent tuple of runtime input tensors indexed by runtime graph-input position. -/
-def DagAneDesc.Inputs (desc : DagAneDesc) : Type :=
-  (i : Fin desc.runtimeInputs.size) → Tensor UInt16 desc.runtimeInputs[i].dims
-
-/-- Encode DAG runtime and bundled static constant inputs into physical HWX input surfaces. -/
-def DagAneDesc.inputSurfaces (desc : DagAneDesc) (xs : desc.Inputs) :
-    Array (Machine.Surface UInt16) :=
-  let rt := Array.ofFn fun i : Fin desc.runtimeInputs.size =>
-    surfaceOf desc.runtimeInputs[i].dims (xs i)
-  if desc.staticInputs.isEmpty then rt
-  else rt.push (packStaticConstSurface desc.staticInputs.toList)
-
 /-- Value environment mapping `ValueId`s to shaped fp16 tensors during pure DAG evaluation. -/
 abbrev DagVal := Sigma (Tensor UInt16)
 abbrev DagEnv := List (ValueId × DagVal)
@@ -2014,11 +1930,6 @@ def lookupDagVal (env : DagEnv) (v : ValueId) : Option DagVal :=
   match env with
   | [] => none
   | (k, val) :: rest => if k == v then some val else lookupDagVal rest v
-
-/-- Initialize the pure DAG value environment from runtime graph inputs and bundled static constants. -/
-def initDagEnv (desc : DagAneDesc) (xs : desc.Inputs) : DagEnv :=
-  List.ofFn fun i : Fin desc.inputs.size =>
-    (desc.inputs[i].id, ⟨desc.inputs[i].dims, dagInputTensor desc.inputs xs i⟩)
 
 /-- Pure mathematical scalar semantics of a unary `DagNodeOp` on an fp16 bit pattern. -/
 def evalDagUnaryOp : DagNodeOp → UInt16 → UInt16
@@ -2403,16 +2314,6 @@ def evalDagNodes (env : DagEnv) : List DagAneNode → Option DagEnv
     match evalDagNode env nd with
     | none => none
     | some env' => evalDagNodes env' rest
-
-/-- Pure mathematical evaluation of a `DagAneDesc`, returning the output tensor if well-formed. -/
-def DagAneDesc.evalTensor (desc : DagAneDesc) (xs : desc.Inputs) :
-    Option (Tensor UInt16 desc.outDims) :=
-  match evalDagNodes (initDagEnv desc xs) desc.nodes.toList with
-  | none => none
-  | some envFinal =>
-    match lookupDagVal envFinal desc.outId with
-    | some ⟨d, t⟩ => if h : d = desc.outDims then some (h ▸ t) else none
-    | none => none
 
 -- ============================================================================
 -- Validity & Totality Proofs (Zero Float Reasoning)
@@ -3512,73 +3413,6 @@ private theorem extractDagNodes_valid :
         have ⟨hlen, hrestV⟩ := extractDagNodes_valid hall' h2
         exact ⟨by simp [hlen], hndV, hrestV⟩
 
-/-- Every `DagAneDesc` produced by `extractDagAne?` satisfies `DagAneDesc.Valid`. -/
-theorem extractDagAne_valid {prog : AneProgram} {desc : DagAneDesc}
-    (h : extractDagAne? prog = some desc) : desc.Valid := by
-  unfold extractDagAne? at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · rename_i hsz
-      simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Nat.not_lt] at hsz
-      rcases hsz with ⟨hNodesGe, _⟩
-      split at h
-      · rename_i outId _
-        cases hi : extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
-        | none => simp [hi] at h
-        | some inps =>
-          simp only [hi] at h
-          split at h
-          · cases h
-          · rename_i hPhys
-            simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, decide_eq_true_eq,
-              not_or, Nat.not_lt] at hPhys
-            rcases hPhys with ⟨⟨⟨_, hOrdF⟩, hPhysGe⟩, hPhysLe⟩
-            have hOrd : runtimeBeforeStatic inps = true := by
-              cases ho : runtimeBeforeStatic inps with
-              | true => rfl
-              | false => exact absurd ho hOrdF
-            cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
-            | none => simp [hn] at h
-            | some pair =>
-              rcases pair with ⟨dNodes, envFinal⟩
-              simp only [hn] at h
-              split at h
-              · cases h
-              · split at h
-                · cases h
-                · rename_i hnotIn0
-                  have hnotIn0' : lookupShape (dagInputShapeEnv inps) outId = none := by
-                    cases hl : lookupShape (dagInputShapeEnv inps) outId with
-                    | none => rfl
-                    | some _ => simp [hl] at hnotIn0
-                  cases ho : lookupShape envFinal outId with
-                  | none => simp [ho] at h
-                  | some outDims =>
-                    simp only [ho, Option.some.injEq] at h
-                    subst h
-                    have ⟨_, hInNd, hInPos⟩ := extractDagInputsWithStatic_props hi
-                    have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
-                    have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
-                      simpa [Array.length_toList] using hNdLen
-                    have hPhysEq : physicalInputCount inps.toArray = rawPhysicalInputCount inps.toArray := by
-                      unfold physicalInputCount rawPhysicalInputCount
-                      unfold rawPhysicalInputCount at hPhysGe hPhysLe
-                      cases hStE : (staticDagInputs inps.toArray).isEmpty <;>
-                      · simp only [hStE, Bool.false_eq_true, ↓reduceIte] at hPhysGe hPhysLe
-                        simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
-                        by_cases h0 : (runtimeDagInputs inps.toArray).size = 0 <;> simp [h0] <;> omega
-                    refine ⟨by dsimp only; omega, ⟨by dsimp only; omega, by simpa using hOrd⟩,
-                      by dsimp only; omega,
-                      by simpa using hInNd, by simpa using hInPos,
-                      envFinal, by simpa using hNdV, by simpa using hnotIn0', ho⟩
-      · cases h
-
-theorem dagAneDesc_valid (prog : AneProgram) (h : DagAneProgram prog) :
-    (dagAneDesc prog h).Valid :=
-  extractDagAne_valid (Option.some_get h).symm
-
 /-- Agreement between the static shape environment and the dynamic value environment. -/
 def EnvShapesMatch (sEnv : List (ValueId × TensorDims)) (vEnv : DagEnv) : Prop :=
   ∀ v d, lookupShape sEnv v = some d → ∃ t : Tensor UInt16 d, lookupDagVal vEnv v = some ⟨d, t⟩
@@ -3606,13 +3440,6 @@ private theorem array_toList_eq_ofFn {α : Type} (a : Array α) :
   apply List.ext_getElem
   · simp
   · intro i h1 h2; simp
-
-theorem initDagEnv_shapesMatch (desc : DagAneDesc) (xs : desc.Inputs) :
-    EnvShapesMatch (dagInputShapeEnv desc.inputs.toList) (initDagEnv desc xs) := by
-  intro v d hl
-  rw [array_toList_eq_ofFn desc.inputs] at hl
-  exact lookupDagVal_ofFn (fun i : Fin desc.inputs.size => desc.inputs[i])
-    (fun i => dagInputTensor desc.inputs xs i) v d hl
 
 private theorem lookupDagConcatInputs_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv}
     {hOut wOut : Nat} (hm : EnvShapesMatch sEnv vEnv) :
@@ -4213,39 +4040,6 @@ theorem evalDagNodes_valid :
     obtain ⟨vEnv', hev, hm'⟩ := evalDagNode_valid hm hnd
     obtain ⟨vEnvOut, hrestEv, hmOut⟩ := evalDagNodes_valid hm' hrest
     exact ⟨vEnvOut, by simp [evalDagNodes, hev, hrestEv], hmOut⟩
-
-/-- Pure DAG evaluation succeeds for every well-formed `DagAneDesc`. -/
-theorem DagAneDesc.evalTensor_isSome (desc : DagAneDesc) (hv : desc.Valid) (xs : desc.Inputs) :
-    (desc.evalTensor xs).isSome = true := by
-  rcases hv with ⟨_, _, _, _, _, envFinal, hNodesV, _, hOut⟩
-  obtain ⟨vEnvOut, hEv, hmOut⟩ := evalDagNodes_valid (initDagEnv_shapesMatch desc xs) hNodesV
-  obtain ⟨t, ht⟩ := hmOut desc.outId desc.outDims hOut
-  simp [DagAneDesc.evalTensor, hEv, ht]
-
-/-- Pure mathematical fp16 tensor output of a validated `DagAneDesc`. -/
-def DagAneDesc.eval (desc : DagAneDesc) (hv : desc.Valid) (xs : desc.Inputs) :
-    Tensor UInt16 desc.outDims :=
-  (desc.evalTensor xs).get (desc.evalTensor_isSome hv xs)
-
-/-- Output 3D `(C, H, W)` dimensions of a `DagAneProgram`. -/
-def dagAneOutDims (prog : AneProgram) (h : DagAneProgram prog) : TensorDims :=
-  (dagAneDesc prog h).outDims
-
-/-- Input tensors (in graph-input order) for a `DagAneProgram`. -/
-def DagAneInputs (prog : AneProgram) (h : DagAneProgram prog) : Type :=
-  (dagAneDesc prog h).Inputs
-
-/-- Input surfaces (in HWX input-surface order) for a `DagAneProgram`. -/
-def dagAneInputSurfaces (prog : AneProgram) (h : DagAneProgram prog)
-    (xs : DagAneInputs prog h) : Array (Machine.Surface UInt16) :=
-  (dagAneDesc prog h).inputSurfaces xs
-
-/-- Exact pure mathematical fp16 semantics of a `DagAneProgram` at coordinate `(ch, r, col)`. -/
-def dagAneSem (prog : AneProgram) (h : DagAneProgram prog)
-    (xs : DagAneInputs prog h)
-    (ch : Fin (dagAneOutDims prog h).c) (r : Fin (dagAneOutDims prog h).h)
-    (col : Fin (dagAneOutDims prog h).w) : UInt16 :=
-  (dagAneDesc prog h).eval (dagAneDesc_valid prog h) xs ch r col
 
 -- ============================================================================
 -- Multi-Output DAG Validity & Pure Mathematical Evaluator (`MultiDagAneDesc`)

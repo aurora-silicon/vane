@@ -66,7 +66,7 @@ private def expectValidateRejected (label wantSubstr : String)
 /-- Full Target 4 end-to-end check on `g0`:
     1. `validateGraph g0`
     2. `g2 := viewSimplify (dce g0) fuel`
-    3. Assert `CoreDagGraph g2`
+    3. Assert `MultiCoreDagGraph g2` (with 1 output)
     4. `lowerCoreToAne g2 opts = .ok aneProg`
     5. `compileAneProgram aneProg .off true = .ok (_, cm)` with `total == nodes.size`
     6. Cross-check `evalGraphOutputs coreFp16Sem g0 env` bit-for-bit against BOTH
@@ -76,46 +76,49 @@ private def checkE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
     Except String CompiledMachineProgram := do
   validateGraph g0
   let g2 := viewSimplify (dce g0) fuel
-  if hCore : CoreDagGraph g2 then
-    let aneProg ← lowerCoreToAne g2 opts
-    let (_, cm) ← compileAneProgram aneProg .off true
-    if cm.verifySummary.total != aneProg.graph.nodes.size then
-      throw s!"{label}: expected total={aneProg.graph.nodes.size}, got {cm.verifySummary.total}"
-    let env ← mkCoreEnv g0 seed
-    let some [yCore] := evalGraphOutputs coreFp16Sem g0 env
-      | throw s!"{label}: evalGraphOutputs coreFp16Sem g0 failed"
-    let some inSurfs := coreInputSurfaces g2 hCore env
-      | throw s!"{label}: coreInputSurfaces g2 failed"
-    let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
-    if outSurfs.size != 1 then
-      throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
-    let yHwx := outSurfs[0]!
-    let d := coreDagOutDims g2 hCore
-    if hsh : yCore.shape = [1, d.c, d.h, d.w] then
-      for ch in [:d.c] do
-        for r in [:d.h] do
-          for col in [:d.w] do
-            if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-              let chF : Fin d.c := ⟨ch, hc.1⟩
-              let rF : Fin d.h := ⟨r, hc.2.1⟩
-              let colF : Fin d.w := ⟨col, hc.2.2⟩
-              let got := elem d yHwx chF rF colF
-              let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
-              if got != some want then
-                throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-      -- Also verify raw byte execution (`Machine.runBytes`) matches `surfaceOf d yCore`!
-      let inBytes := inSurfs.map bytesOfSurface
-      let outBytesArr ← Machine.runBytes cm.hwx inBytes
-      if outBytesArr.size != 1 then
-        throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
-      let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
-      if outBytesArr[0]! != wantBytes then
-        throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem (got {outBytesArr[0]!.size}B, want {wantBytes.size}B)"
-      pure cm
+  if hCore : MultiCoreDagGraph g2 then
+    if hOut : (multiCoreDagOuts g2 hCore).size = 1 then
+      let aneProg ← lowerCoreToAne g2 opts
+      let (_, cm) ← compileAneProgram aneProg .off true
+      if cm.verifySummary.total != aneProg.graph.nodes.size then
+        throw s!"{label}: expected total={aneProg.graph.nodes.size}, got {cm.verifySummary.total}"
+      let env ← mkCoreEnv g0 seed
+      let some [yCore] := evalGraphOutputs coreFp16Sem g0 env
+        | throw s!"{label}: evalGraphOutputs coreFp16Sem g0 failed"
+      let some inSurfs := multiCoreHwxInputSurfaces g2 hCore env
+        | throw s!"{label}: multiCoreHwxInputSurfaces g2 failed"
+      let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+      if outSurfs.size != 1 then
+        throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+      let yHwx := outSurfs[0]!
+      let d := (multiCoreDagOuts g2 hCore)[0].dims
+      if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+        for ch in [:d.c] do
+          for r in [:d.h] do
+            for col in [:d.w] do
+              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                let chF : Fin d.c := ⟨ch, hc.1⟩
+                let rF : Fin d.h := ⟨r, hc.2.1⟩
+                let colF : Fin d.w := ⟨col, hc.2.2⟩
+                let got := elem d yHwx chF rF colF
+                let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
+                if got != some want then
+                  throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+        -- Also verify raw byte execution (`Machine.runBytes`) matches `surfaceOf d yCore`!
+        let inBytes := inSurfs.map bytesOfSurface
+        let outBytesArr ← Machine.runBytes cm.hwx inBytes
+        if outBytesArr.size != 1 then
+          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+        let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
+        if outBytesArr[0]! != wantBytes then
+          throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem (got {outBytesArr[0]!.size}B, want {wantBytes.size}B)"
+        pure cm
+      else
+        throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
     else
-      throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
+      throw s!"{label}: expected 1 output in MultiCoreDagGraph, got {(multiCoreDagOuts g2 hCore).size}"
   else
-    throw s!"{label}: post-pass graph g2 does not satisfy CoreDagGraph"
+    throw s!"{label}: post-pass graph g2 does not satisfy MultiCoreDagGraph"
 
 public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -278,9 +281,9 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
     pure ()
   ))
 
-  -- 6. Out-of-scope CoreIR passthrough (multi-output on single-out extractor, non-fp16 dtype,
-  --    9x9 conv, zero-scale matmul) has zero regressions (while `silu`, `div`, `log`, `softplus` are modelled)
-  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (9x9 conv, multi-out, non-fp16) and silu/div/log/softplus modelled" (do
+  -- 6. Out-of-scope CoreIR passthrough (non-fp16 dtype, 9x9 conv, zero-scale matmul)
+  --    has zero regressions (while `silu`, `div`, `log`, `softplus`, multi-output are modelled)
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (9x9 conv, non-fp16) and silu/div/log/softplus/multi-out modelled" (do
     let ty := mkTy 4 3 8
     let gSilu : SSAGraph CoreOp := {
       target := .h17
@@ -288,7 +291,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       nodes := #[{ name := "silu", op := .lut (.lut .silu), inputs := #[0], outputs := #[(1, ty)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gSilu).isNone then throw "expected extractCoreDag? gSilu = some"
+    if (extractMultiCoreDag? gSilu).isNone then throw "expected extractMultiCoreDag? gSilu = some"
     let aneSilu ← lowerCoreToAne gSilu
     let _ ← compileAneProgram aneSilu .off true
 
@@ -298,7 +301,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       nodes := #[{ name := "div", op := .elemBinary .div, inputs := #[0, 1], outputs := #[(2, ty)] }]
       outputs := #[2]
     }
-    if (extractCoreDag? gDiv).isNone then throw "expected extractCoreDag? gDiv = some"
+    if (extractMultiCoreDag? gDiv).isNone then throw "expected extractMultiCoreDag? gDiv = some"
     let aneDiv ← lowerCoreToAne gDiv
     let _ ← compileAneProgram aneDiv .off true
 
@@ -308,7 +311,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       nodes := #[{ name := "log", op := .elemUnary .log, inputs := #[0], outputs := #[(1, ty)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gLog).isNone then throw "expected extractCoreDag? gLog = some"
+    if (extractMultiCoreDag? gLog).isNone then throw "expected extractMultiCoreDag? gLog = some"
     let aneLog ← lowerCoreToAne gLog
     let _ ← compileAneProgram aneLog .off true
 
@@ -318,7 +321,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       nodes := #[{ name := "sp", op := .elemUnary .softplus, inputs := #[0], outputs := #[(1, ty)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gSoftplus).isNone then throw "expected extractCoreDag? gSoftplus = some"
+    if (extractMultiCoreDag? gSoftplus).isNone then throw "expected extractMultiCoreDag? gSoftplus = some"
     let aneSp ← lowerCoreToAne gSoftplus
     let _ ← compileAneProgram aneSp .off true
 
@@ -333,7 +336,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gConvGelu).isNone then throw "expected extractCoreDag? gConvGelu = some"
+    if (extractMultiCoreDag? gConvGelu).isNone then throw "expected extractMultiCoreDag? gConvGelu = some"
     let aneConvGelu ← lowerCoreToAne gConvGelu
     let _ ← compileAneProgram aneConvGelu .off true
 
@@ -347,7 +350,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gConv9x9).isSome then throw "expected extractCoreDag? gConv9x9 = none"
+    if (extractMultiCoreDag? gConv9x9).isSome then throw "expected extractMultiCoreDag? gConv9x9 = none"
     match validateCoreToAne gConv9x9 aneConvGelu with
     | .error _ => pure ()
     | .ok () => throw "expected validateCoreToAne to fail closed on 9x9 conv"
@@ -361,7 +364,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gMatmul).isNone then throw "expected extractCoreDag? gMatmul = some"
+    if (extractMultiCoreDag? gMatmul).isNone then throw "expected extractMultiCoreDag? gMatmul = some"
     let aneMatmul ← lowerCoreToAne gMatmul
     let _ ← compileAneProgram aneMatmul .off true
     let gMatmulZero : SSAGraph CoreOp := {
@@ -372,9 +375,9 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gMatmulZero).isSome then throw "expected extractCoreDag? gMatmulZero = none"
+    if (extractMultiCoreDag? gMatmulZero).isSome then throw "expected extractMultiCoreDag? gMatmulZero = none"
 
-    -- Multi-output graph
+    -- Multi-output graph accepted by `extractMultiCoreDag?` with 2 outputs
     let gMulti : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", ty)]
@@ -384,18 +387,20 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
       ]
       outputs := #[1, 2]
     }
-    if (extractCoreDag? gMulti).isSome then throw "expected extractCoreDag? gMulti = none"
+    match extractMultiCoreDag? gMulti with
+    | some d => if d.outputs.size != 2 then throw s!"expected 2 outputs in MultiCoreDagDesc, got {d.outputs.size}"
+    | none => throw "expected extractMultiCoreDag? gMulti = some"
     let aneMulti ← lowerCoreToAne gMulti
     let _ ← compileAneProgram aneMulti .off true
 
-    -- Non-fp16 CoreIR graph rejected by `extractCoreDag?` (out-of-scope passthrough)
+    -- Non-fp16 CoreIR graph rejected by `extractMultiCoreDag?` (out-of-scope passthrough)
     let gF32 : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", mkTy 4 3 8 .f32)]
       nodes := #[{ name := "abs", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 3 8 .f32)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gF32).isSome then throw "expected extractCoreDag? gF32 = none"
+    if (extractMultiCoreDag? gF32).isSome then throw "expected extractMultiCoreDag? gF32 = none"
     match validateCoreToAne gF32 aneSilu with
     | .error _ => pure ()
     | .ok () => throw "expected validateCoreToAne to fail closed on f32 CoreIR graph"
@@ -634,25 +639,28 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
         ]
         outputs := #[2]
       }
-      if hCoreDirect : CoreDagGraph gDeadBeforeLive then
-        let aneDirect ← lowerCoreToAne gDeadBeforeLive
-        let (_, cmDirect) ← compileAneProgram aneDirect .off true
-        let envDirect ← mkCoreEnv gDeadBeforeLive 127
-        let some [yCoreDirect] := evalGraphOutputs coreFp16Sem gDeadBeforeLive envDirect
-          | throw s!"{tgt.name} dead-before-live: evalGraphOutputs failed"
-        let some inSurfsDirect := coreInputSurfaces gDeadBeforeLive hCoreDirect envDirect
-          | throw s!"{tgt.name} dead-before-live: coreInputSurfaces failed"
-        let outSurfsDirect ← Machine.runProgram cmDirect.hwx cmDirect.info inSurfsDirect
-        let outBytesDirect ← Machine.runBytes cmDirect.hwx (inSurfsDirect.map bytesOfSurface)
-        let d := coreDagOutDims gDeadBeforeLive hCoreDirect
-        if hsh : yCoreDirect.shape = [1, d.c, d.h, d.w] then
-          let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCoreDirect hsh))
-          if outSurfsDirect.size != 1 || outBytesDirect.size != 1 || outBytesDirect[0]! != wantBytes then
-            throw s!"{tgt.name} dead-before-live: HWX output mismatch"
+      if hCoreDirect : MultiCoreDagGraph gDeadBeforeLive then
+        if hOut : (multiCoreDagOuts gDeadBeforeLive hCoreDirect).size = 1 then
+          let aneDirect ← lowerCoreToAne gDeadBeforeLive
+          let (_, cmDirect) ← compileAneProgram aneDirect .off true
+          let envDirect ← mkCoreEnv gDeadBeforeLive 127
+          let some [yCoreDirect] := evalGraphOutputs coreFp16Sem gDeadBeforeLive envDirect
+            | throw s!"{tgt.name} dead-before-live: evalGraphOutputs failed"
+          let some inSurfsDirect := multiCoreHwxInputSurfaces gDeadBeforeLive hCoreDirect envDirect
+            | throw s!"{tgt.name} dead-before-live: multiCoreHwxInputSurfaces failed"
+          let outSurfsDirect ← Machine.runProgram cmDirect.hwx cmDirect.info inSurfsDirect
+          let outBytesDirect ← Machine.runBytes cmDirect.hwx (inSurfsDirect.map bytesOfSurface)
+          let d := (multiCoreDagOuts gDeadBeforeLive hCoreDirect)[0].dims
+          if hsh : yCoreDirect.shape = [1, d.c, d.h, d.w] then
+            let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCoreDirect hsh))
+            if outSurfsDirect.size != 1 || outBytesDirect.size != 1 || outBytesDirect[0]! != wantBytes then
+              throw s!"{tgt.name} dead-before-live: HWX output mismatch"
+          else
+            throw s!"{tgt.name} dead-before-live: unexpected shape {yCoreDirect.shape}"
         else
-          throw s!"{tgt.name} dead-before-live: unexpected shape {yCoreDirect.shape}"
+          throw s!"{tgt.name} dead-before-live: expected 1 output in MultiCoreDagGraph"
       else
-        throw s!"{tgt.name} dead-before-live: expected CoreDagGraph"
+        throw s!"{tgt.name} dead-before-live: expected MultiCoreDagGraph"
 
       -- (7) HighOp `Add(Relu(x), Relu(x))` through `runStandardPipeline` -> `lowerCoreToAne` -> `compileAneProgram`
       let gHigh : SSAGraph HighOp := {

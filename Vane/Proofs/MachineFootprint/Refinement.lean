@@ -45,10 +45,6 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.Register
 open Vane.Verify
-open Vane.IR
-open Vane.Ane
-open Vane.Backend.LayoutSelect
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine

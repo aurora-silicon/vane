@@ -50,9 +50,9 @@ private def mkU16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
     let idx := (ch.val * 37 + r.val * 13 + col.val * 5 + seed) % stripEdgePalette.size
     stripEdgePalette.getD idx 0x3c00
 
-private def mkDagInputs (aneIn : AneProgram) (h : DagAneProgram aneIn) (seed : Nat) :
-    DagAneInputs aneIn h :=
-  fun i => mkU16Tensor (dagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 11)
+private def mkDagInputs (aneIn : AneProgram) (h : MultiDagAneProgram aneIn) (seed : Nat) :
+    MultiDagAneInputs aneIn h :=
+  fun i => mkU16Tensor (multiDagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 11)
 
 private def mkTy (d : TensorDims) : TensorType :=
   { shape := #[1, d.c, d.h, d.w], dtype := .fp16 }
@@ -70,23 +70,25 @@ private def mkF16Bytes (count seed : Nat) : ByteArray :=
       out := out.push ((w >>> 8) &&& 0xff).toUInt8
     return out
 
-private def expectedDagBytes (aneIn : AneProgram) (h : DagAneProgram aneIn)
-    (xs : DagAneInputs aneIn h) : ByteArray :=
-  let d := dagAneOutDims aneIn h
+private def expectedDagBytes (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
+    (hOut : 0 < (multiDagAneOuts aneIn h).size)
+    (xs : MultiDagAneInputs aneIn h) : ByteArray :=
+  let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, hOut⟩
+  let d := (multiDagAneOuts aneIn h)[oi].dims
   let surf : Machine.Surface UInt16 := Array.ofFn (n := surfSpan d / 2) fun i =>
     let b := 2 * i.val
     let ch := b / surfPlane d
     let r := b % surfPlane d / surfRow d
     let xb := b % surfPlane d % surfRow d
     if hc : ch < d.c ∧ r < d.h ∧ xb / 2 < d.w then
-      some (dagAneSem aneIn h xs ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
+      some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
     else
       none
   bytesOfSurface surf
 
 /-- Compile `aneIn` with `stripMode`, assert `stripAxis = 2`, `stripCount > 1`,
     `total = stripCount * nodes.size`, and cross-check both `Machine.runProgram` and
-    `Machine.runBytes` bit-for-bit against `dagAneSem` across all channels and rows. -/
+    `Machine.runBytes` bit-for-bit against `multiDagAneSem` across all channels and rows. -/
 private def checkStripDagEndToEnd (label : String) (aneIn : AneProgram)
     (stripMode : StripMode) (seed : Nat) (checkRun : Bool := true) :
     Except String (AneProgram × CompiledMachineProgram) := do
@@ -100,33 +102,37 @@ private def checkStripDagEndToEnd (label : String) (aneIn : AneProgram)
     throw s!"{label}: expected total={wantTotal} ({aneOut.stripCount}*{aneIn.graph.nodes.size}), got {cm.verifySummary.total}"
   -- Explicitly re-run validateMultiStripDagHwx as a sanity check
   validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true
-  if h : DagAneProgram aneIn then
-    if checkRun then
-      let xs := mkDagInputs aneIn h seed
-      let inSurfs := dagAneInputSurfaces aneIn h xs
-      let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
-      if outSurfs.size != 1 then
-        throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
-      let y := outSurfs[0]!
-      let d := dagAneOutDims aneIn h
-      for ch in [:d.c] do
-        for r in [:d.h] do
-          for col in [:d.w] do
-            if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-              let got := elem d y ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
-              let want := some (dagAneSem aneIn h xs ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩)
-              if got != want then
-                throw s!"{label}: runProgram mismatch at (c={ch}, r={r}, w={col}): got={repr got}, want={repr want}"
-      let inBytes := inSurfs.map bytesOfSurface
-      let outBytesArr ← Machine.runBytes cm.hwx inBytes
-      if outBytesArr.size != 1 then
-        throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
-      let wantBytes := expectedDagBytes aneIn h xs
-      if outBytesArr[0]! != wantBytes then
-        throw s!"{label}: Machine.runBytes mismatch vs dagAneSem (got {outBytesArr[0]!.size}B, want {wantBytes.size}B)"
-    pure (aneOut, cm)
+  if h : MultiDagAneProgram aneIn then
+    if hOut : (multiDagAneOuts aneIn h).size = 1 then
+      if checkRun then
+        let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, by omega⟩
+        let xs := mkDagInputs aneIn h seed
+        let inSurfs := multiDagAneHwxInputSurfaces aneIn h xs
+        let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+        if outSurfs.size != 1 then
+          throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+        let y := outSurfs[0]!
+        let d := (multiDagAneOuts aneIn h)[oi].dims
+        for ch in [:d.c] do
+          for r in [:d.h] do
+            for col in [:d.w] do
+              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                let got := elem d y ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+                let want := some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩)
+                if got != want then
+                  throw s!"{label}: runProgram mismatch at (c={ch}, r={r}, w={col}): got={repr got}, want={repr want}"
+        let inBytes := inSurfs.map bytesOfSurface
+        let outBytesArr ← Machine.runBytes cm.hwx inBytes
+        if outBytesArr.size != 1 then
+          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+        let wantBytes := expectedDagBytes aneIn h (by omega) xs
+        if outBytesArr[0]! != wantBytes then
+          throw s!"{label}: Machine.runBytes mismatch vs multiDagAneSem (got {outBytesArr[0]!.size}B, want {wantBytes.size}B)"
+      pure (aneOut, cm)
+    else
+      throw s!"{label}: expected 1 output in MultiDagAneProgram, got {(multiDagAneOuts aneIn h).size}"
   else
-    throw s!"{label}: input aneIn does not satisfy DagAneProgram"
+    throw s!"{label}: input aneIn does not satisfy MultiDagAneProgram"
 
 private def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) := do
   let mut env : Env UInt16 := Env.empty
@@ -145,47 +151,50 @@ private def checkStripCoreE2E (label : String) (g0 : SSAGraph CoreOp)
     (checkRun : Bool := true) : Except String (AneProgram × CompiledMachineProgram) := do
   validateGraph g0
   let g2 := viewSimplify (dce g0) 0
-  if hCore : CoreDagGraph g2 then
-    let aneProg ← lowerCoreToAne g2 opts
-    let (aneOut, cm) ← compileAneProgram aneProg stripMode true
-    if aneOut.stripAxis != 2 then
-      throw s!"{label}: expected stripAxis=2, got {aneOut.stripAxis}"
-    if aneOut.stripCount <= 1 then
-      throw s!"{label}: expected stripCount > 1, got {aneOut.stripCount}"
-    let wantTotal := aneOut.stripCount * aneProg.graph.nodes.size
-    if cm.verifySummary.total != wantTotal then
-      throw s!"{label}: expected total={wantTotal}, got {cm.verifySummary.total}"
-    let (_, fps) ← verifyHwxTasksWithFootprints cm.hwx cm.info true
-    if fps.size != cm.verifySummary.total then
-      throw s!"{label}: expected fps.size={cm.verifySummary.total}, got {fps.size}"
-    if checkRun then
-      let env ← mkCoreEnv g0 seed
-      let some [yCore] := evalGraphOutputs coreFp16Sem g0 env
-        | throw s!"{label}: evalGraphOutputs coreFp16Sem failed"
-      let some inSurfs := coreInputSurfaces g2 hCore env
-        | throw s!"{label}: coreInputSurfaces failed"
-      let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
-      if outSurfs.size != 1 then
-        throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
-      let yHwx := outSurfs[0]!
-      let d := coreDagOutDims g2 hCore
-      if hsh : yCore.shape = [1, d.c, d.h, d.w] then
-        for ch in [:d.c] do
-          for r in [:d.h] do
-            for col in [:d.w] do
-              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-                let chF : Fin d.c := ⟨ch, hc.1⟩
-                let rF : Fin d.h := ⟨r, hc.2.1⟩
-                let colF : Fin d.w := ⟨col, hc.2.2⟩
-                let got := elem d yHwx chF rF colF
-                let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
-                if got != some want then
-                  throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-      else
-        throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
-    pure (aneOut, cm)
+  if hCore : MultiCoreDagGraph g2 then
+    if hOut : (multiCoreDagOuts g2 hCore).size = 1 then
+      let aneProg ← lowerCoreToAne g2 opts
+      let (aneOut, cm) ← compileAneProgram aneProg stripMode true
+      if aneOut.stripAxis != 2 then
+        throw s!"{label}: expected stripAxis=2, got {aneOut.stripAxis}"
+      if aneOut.stripCount <= 1 then
+        throw s!"{label}: expected stripCount > 1, got {aneOut.stripCount}"
+      let wantTotal := aneOut.stripCount * aneProg.graph.nodes.size
+      if cm.verifySummary.total != wantTotal then
+        throw s!"{label}: expected total={wantTotal}, got {cm.verifySummary.total}"
+      let (_, fps) ← verifyHwxTasksWithFootprints cm.hwx cm.info true
+      if fps.size != cm.verifySummary.total then
+        throw s!"{label}: expected fps.size={cm.verifySummary.total}, got {fps.size}"
+      if checkRun then
+        let env ← mkCoreEnv g0 seed
+        let some [yCore] := evalGraphOutputs coreFp16Sem g0 env
+          | throw s!"{label}: evalGraphOutputs coreFp16Sem failed"
+        let some inSurfs := multiCoreHwxInputSurfaces g2 hCore env
+          | throw s!"{label}: multiCoreHwxInputSurfaces failed"
+        let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+        if outSurfs.size != 1 then
+          throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+        let yHwx := outSurfs[0]!
+        let d := (multiCoreDagOuts g2 hCore)[0].dims
+        if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+          for ch in [:d.c] do
+            for r in [:d.h] do
+              for col in [:d.w] do
+                if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                  let chF : Fin d.c := ⟨ch, hc.1⟩
+                  let rF : Fin d.h := ⟨r, hc.2.1⟩
+                  let colF : Fin d.w := ⟨col, hc.2.2⟩
+                  let got := elem d yHwx chF rF colF
+                  let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
+                  if got != some want then
+                    throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+        else
+          throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
+      pure (aneOut, cm)
+    else
+      throw s!"{label}: expected 1 output in MultiCoreDagGraph, got {(multiCoreDagOuts g2 hCore).size}"
   else
-    throw s!"{label}: post-pass graph g2 does not satisfy CoreDagGraph"
+    throw s!"{label}: post-pass graph g2 does not satisfy MultiCoreDagGraph"
 
 private def findRegFileOffsetAt (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
     Except String Nat := do
@@ -522,32 +531,36 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       if aneOut.stripAxis != 2 || aneOut.stripWidth != wStep || aneOut.stripHeight != hOut then
         throw s!"{label}: unexpected strip metadata axis={aneOut.stripAxis} w={aneOut.stripWidth} h={aneOut.stripHeight}"
       validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true
-      if h : DagAneProgram aneIn then
-        let xs := mkDagInputs aneIn h seed
-        let inSurfs := dagAneInputSurfaces aneIn h xs
-        let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
-        if outSurfs.size != 1 then
-          throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
-        let y := outSurfs[0]!
-        let d := dagAneOutDims aneIn h
-        for ch in [:d.c] do
-          for r in [:d.h] do
-            for col in [:d.w] do
-              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-                let got := elem d y ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
-                let want := some (dagAneSem aneIn h xs ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩)
-                if got != want then
-                  throw s!"{label}: runProgram mismatch at (c={ch}, r={r}, w={col}): got={repr got}, want={repr want}"
-        let inBytes := inSurfs.map bytesOfSurface
-        let outBytesArr ← Machine.runBytes cm.hwx inBytes
-        if outBytesArr.size != 1 then
-          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
-        let wantBytes := expectedDagBytes aneIn h xs
-        if outBytesArr[0]! != wantBytes then
-          throw s!"{label}: Machine.runBytes mismatch vs dagAneSem"
-        pure (aneOut, cm)
+      if h : MultiDagAneProgram aneIn then
+        if hOut : (multiDagAneOuts aneIn h).size = 1 then
+          let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, by omega⟩
+          let xs := mkDagInputs aneIn h seed
+          let inSurfs := multiDagAneHwxInputSurfaces aneIn h xs
+          let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+          if outSurfs.size != 1 then
+            throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+          let y := outSurfs[0]!
+          let d := (multiDagAneOuts aneIn h)[oi].dims
+          for ch in [:d.c] do
+            for r in [:d.h] do
+              for col in [:d.w] do
+                if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                  let got := elem d y ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+                  let want := some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩)
+                  if got != want then
+                    throw s!"{label}: runProgram mismatch at (c={ch}, r={r}, w={col}): got={repr got}, want={repr want}"
+          let inBytes := inSurfs.map bytesOfSurface
+          let outBytesArr ← Machine.runBytes cm.hwx inBytes
+          if outBytesArr.size != 1 then
+            throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+          let wantBytes := expectedDagBytes aneIn h (by omega) xs
+          if outBytesArr[0]! != wantBytes then
+            throw s!"{label}: Machine.runBytes mismatch vs multiDagAneSem"
+          pure (aneOut, cm)
+        else
+          throw s!"{label}: expected 1 output in MultiDagAneProgram, got {(multiDagAneOuts aneIn h).size}"
       else
-        throw s!"{label}: input aneIn does not satisfy DagAneProgram"
+        throw s!"{label}: input aneIn does not satisfy MultiDagAneProgram"
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       let dIn : TensorDims := { c := 4, h := 9, w := 80 }

@@ -24,8 +24,8 @@ public import Vane.Proofs.BackendPe
 public import Vane.Proofs.BackendNeAct
 public import Vane.Proofs.BackendDag
 public import Vane.Proofs.CoreToHwx
-public import Vane.Proofs.ConcurrentSync
-public import Vane.Proofs.MachineFootprint
+public import Vane.Proofs.ConcurrentSync.Core
+public import Vane.Proofs.MachineFootprint.Refinement
 public import Vane.Proofs.DonatedConcurrent
 public import Vane.Proofs.BackendWStripDag
 public import Vane.Proofs.Backend2DStripDag

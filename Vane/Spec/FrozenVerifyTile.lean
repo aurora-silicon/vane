@@ -1,5 +1,7 @@
 module
 
+public import Vane.Backend.LayoutSelect
+public import Vane.IR.Passes.ViewSimplify
 public import Vane.Spec.MachineMicroOp
 public import Vane.VerifyTile
 
