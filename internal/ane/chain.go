@@ -220,6 +220,12 @@ func (m *ChainManifest) AsTileManifest() (*TileManifest, error) {
 	return tm, nil
 }
 
+// ChainPrepareOptions configures persistent DAG chain loading and surface preparation.
+type ChainPrepareOptions struct {
+	Device  string
+	InPlace bool
+}
+
 // ChainExecOptions configures unified chain execution and optional reference checking.
 type ChainExecOptions struct {
 	Device    string
@@ -761,6 +767,660 @@ func bindStageInputLeaf(
 	}
 }
 
+type graphOutputBind struct {
+	name      string
+	stageName string
+	stageIdx  int
+	outIndex  int
+	offset    int
+	bytes     int
+	end       int
+}
+
+type preparedStageAsset struct {
+	spec            ChainStageSpec
+	asset           hwxAsset
+	manifestOutputs []StageLogicalOutput
+}
+
+type dagChainAssets struct {
+	constantsData []byte
+	prepared      []preparedStageAsset
+	stageByName   map[string]int
+	expectedChip  uint32
+	effReqNonNaN  bool
+	effReqNeNorm  bool
+}
+
+// loadDAGChainAssets reads host-side constants, HWX binaries, and stage manifests and
+// validates chip-family uniformity before opening any /dev/accel device.
+func loadDAGChainAssets(manifest *ChainManifest) (dagChainAssets, error) {
+	var constantsData []byte
+	if manifest.Constants != "" {
+		constPath := resolveRelativePath(manifest.BaseDir, manifest.Constants)
+		rawConsts, err := os.ReadFile(constPath)
+		if err != nil {
+			return dagChainAssets{}, fmt.Errorf("read chain constants %q: %w", constPath, err)
+		}
+		if len(rawConsts) != manifest.ConstantsBytes {
+			return dagChainAssets{}, fmt.Errorf("chain constants %q size %d != manifest constants_bytes %d",
+				constPath, len(rawConsts), manifest.ConstantsBytes)
+		}
+		constantsData = rawConsts
+	}
+
+	prepared := make([]preparedStageAsset, len(manifest.Stages))
+	stageByName := make(map[string]int, len(manifest.Stages))
+	var expectedChip uint32
+	effReqNonNaN := manifest.RequiresNonNaNInputs
+	effReqNeNorm := manifest.RequiresNeNormInputs
+	for i, st := range manifest.Stages {
+		stageByName[st.Name] = i
+		asset, err := loadHWXAsset(manifest.BaseDir, st.HWX)
+		if err != nil {
+			return dagChainAssets{}, fmt.Errorf("stage %q %w", st.Name, err)
+		}
+		if i == 0 {
+			expectedChip = asset.expectedChip
+		} else if asset.expectedChip != expectedChip {
+			return dagChainAssets{}, fmt.Errorf("mixed chip families in chain: stage %q targets H%d, expected H%d (from stage %q)",
+				st.Name, asset.expectedChip, expectedChip, manifest.Stages[0].Name)
+		}
+
+		var manOuts []StageLogicalOutput
+		if st.Manifest != "" {
+			manPath := resolveRelativePath(manifest.BaseDir, st.Manifest)
+			stMeta, err := LoadStageManifestMeta(manPath)
+			if err != nil {
+				return dagChainAssets{}, fmt.Errorf("stage %q: %w", st.Name, err)
+			}
+			effReqNonNaN = effReqNonNaN || stMeta.RequiresNonNaNInputs
+			effReqNeNorm = effReqNeNorm || stMeta.RequiresNeNormInputs
+			manOuts = stMeta.Outputs
+		}
+
+		prepared[i] = preparedStageAsset{
+			spec:            st,
+			asset:           asset,
+			manifestOutputs: manOuts,
+		}
+	}
+
+	return dagChainAssets{
+		constantsData: constantsData,
+		prepared:      prepared,
+		stageByName:   stageByName,
+		expectedChip:  expectedChip,
+		effReqNonNaN:  effReqNonNaN,
+		effReqNeNorm:  effReqNeNorm,
+	}, nil
+}
+
+// PreparedChain holds pre-loaded ABI v3 HWX stages, bound surface views (in-place
+// mmap or copy-mode buffers), and uploaded static constants for repeated multi-step
+// inference without per-step program reload or surface teardown overhead.
+//
+// A PreparedChain is stateful and is not safe for concurrent Step, StepInto, or Close
+// calls without external synchronization. Callers must call Close when finished.
+type PreparedChain struct {
+	tr                     Transport
+	manifest               *ChainManifest
+	caps                   DeviceCaps
+	inPlace                bool
+	mode                   string
+	effReqNonNaN           bool
+	effReqNeNorm           bool
+	pool                   *surfaceProgramPool
+	stages                 []runtimeStage
+	requiredGraphInputSize []int
+	graphOutputs           []graphOutputBind
+	directInputSlices      [][]byte
+	stepCount              int
+	closed                 bool
+}
+
+// PrepareChain validates a DAG ChainManifest, opens one /dev/accel file descriptor per
+// stage, pre-loads all HWX programs, binds surfaces (in-place mmap or copy-mode buffers),
+// zero-initializes packed input surfaces, and uploads bundled static constants once.
+// On any error, all partially opened descriptors and mappings are cleaned up before returning.
+func PrepareChain(
+	tr Transport,
+	manifest *ChainManifest,
+	opts ChainPrepareOptions,
+) (*PreparedChain, error) {
+	if tr == nil {
+		return nil, errors.New("nil Transport")
+	}
+	if err := ValidateChainManifest(manifest); err != nil {
+		return nil, err
+	}
+	if manifest.EffectiveKind() != ChainKindDAG {
+		return nil, fmt.Errorf("PrepareChain only supports kind %q, got %q", ChainKindDAG, manifest.EffectiveKind())
+	}
+	assets, err := loadDAGChainAssets(manifest)
+	if err != nil {
+		return nil, err
+	}
+	return prepareDAGChainFromAssets(tr, manifest, opts, assets)
+}
+
+func prepareDAGChainFromAssets(
+	tr Transport,
+	manifest *ChainManifest,
+	opts ChainPrepareOptions,
+	assets dagChainAssets,
+) (*PreparedChain, error) {
+	// Phase 2: Open one /dev/accel fd per stage and pre-load all HWX programs up front.
+	// On any error below, pool.Close() guarantees LIFO Munmap before LIFO Close.
+	pool := newSurfaceProgramPool(tr)
+	ok := false
+	defer func() {
+		if !ok {
+			pool.Close()
+		}
+	}()
+
+	stages := make([]runtimeStage, len(assets.prepared))
+	var firstCaps DeviceCaps
+	targetDevice := opts.Device
+	for i, ps := range assets.prepared {
+		fd, caps, err := DiscoverDevice(tr, targetDevice, assets.expectedChip)
+		if err != nil {
+			if errors.Is(err, ErrNoMatchingDevice) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("stage %q discover/open device: %w", ps.spec.Name, err)
+		}
+		pool.TrackFD(fd)
+		if i == 0 {
+			firstCaps = caps
+			targetDevice = caps.Path
+		}
+
+		loaded, err := LoadProgram(tr, fd, ps.asset.hwxBytes, ps.asset.sections)
+		if err != nil {
+			return nil, fmt.Errorf("stage %q load program: %w", ps.spec.Name, err)
+		}
+
+		inIndices, outIndices, err := classifySurfaces(loaded, fmt.Sprintf("stage %q", ps.spec.Name))
+		if err != nil {
+			return nil, err
+		}
+		if len(outIndices) != 1 {
+			return nil, fmt.Errorf("stage %q ABI v3 program must have exactly 1 output surface, got %d", ps.spec.Name, len(outIndices))
+		}
+		outIdx := outIndices[0]
+		if len(ps.spec.Inputs) != len(inIndices) {
+			return nil, fmt.Errorf("stage %q declares %d inputs in chain manifest, HWX expects %d input surfaces",
+				ps.spec.Name, len(ps.spec.Inputs), len(inIndices))
+		}
+
+		outSize := int(loaded.SurfaceSizes[outIdx])
+		var logicalOuts []StageLogicalOutput
+		if len(ps.manifestOutputs) > 0 {
+			logicalOuts = make([]StageLogicalOutput, len(ps.manifestOutputs))
+			for oi, lo := range ps.manifestOutputs {
+				end, err := CheckedSliceRange(lo.Offset, lo.Bytes, outSize)
+				if err != nil {
+					return nil, fmt.Errorf("stage %q logical output[%d] (%s): %w", ps.spec.Name, oi, lo.Name, err)
+				}
+				lo.End = end
+				logicalOuts[oi] = lo
+			}
+		} else {
+			logicalOuts = []StageLogicalOutput{{
+				Name:   "",
+				Offset: 0,
+				Bytes:  outSize,
+				End:    outSize,
+			}}
+		}
+
+		stages[i] = runtimeStage{
+			name:           ps.spec.Name,
+			fd:             fd,
+			loaded:         loaded,
+			inIndices:      inIndices,
+			outIdx:         outIdx,
+			outSize:        outSize,
+			logicalOutputs: logicalOuts,
+		}
+	}
+
+	// Phase 3: Strict DAG binding and exact byte-size validation across all edges and I/Os.
+	requiredGraphInputSize := make([]int, len(manifest.Inputs))
+	for g, inp := range manifest.Inputs {
+		if inp.Bytes > 0 {
+			requiredGraphInputSize[g] = inp.Bytes
+		}
+	}
+
+	for i, ps := range assets.prepared {
+		for k, src := range ps.spec.Inputs {
+			dstSurfIdx := stages[i].inIndices[k]
+			dstSurfSize := int(stages[i].loaded.SurfaceSizes[dstSurfIdx])
+			inCtx := fmt.Sprintf("stage %q input[%d]", ps.spec.Name, k)
+			switch src.From {
+			case "input", "stage":
+				ref := stageInputLeafRef{from: src.From, index: src.Index, stage: src.Stage, output: src.Output}
+				if err := bindStageInputLeaf(
+					inCtx, "surface size", ref, i, dstSurfIdx, 0, dstSurfSize,
+					manifest.Inputs, requiredGraphInputSize, assets.stageByName, stages,
+				); err != nil {
+					return nil, err
+				}
+			case "const":
+				if src.Bytes != dstSurfSize {
+					return nil, fmt.Errorf("stage %q input[%d] const slice bytes %d != HWX surface size %d",
+						ps.spec.Name, k, src.Bytes, dstSurfSize)
+				}
+				if _, err := CheckedSliceRange(src.Offset, src.Bytes, len(assets.constantsData)); err != nil {
+					return nil, fmt.Errorf("stage %q input[%d] const slice: %w", ps.spec.Name, k, err)
+				}
+				stages[i].constBinds = append(stages[i].constBinds, staticConstBind{
+					dstSurfIdx: dstSurfIdx,
+					offset:     src.Offset,
+					bytes:      src.Bytes,
+				})
+			case "packed":
+				stages[i].packedSurfIdxs = append(stages[i].packedSurfIdxs, dstSurfIdx)
+				for si, sl := range src.Slots {
+					dstEnd, err := CheckedSliceRange(sl.DstOffset, sl.Bytes, dstSurfSize)
+					if err != nil {
+						return nil, fmt.Errorf("stage %q input[%d] packed slot[%d] exceeds physical input surface size %d: %w",
+							ps.spec.Name, k, si, dstSurfSize, err)
+					}
+					slotCtx := fmt.Sprintf("%s packed slot[%d]", inCtx, si)
+					ref := stageInputLeafRef{from: sl.From, index: sl.Index, stage: sl.Stage, output: sl.Output}
+					if err := bindStageInputLeaf(
+						slotCtx, "bytes", ref, i, dstSurfIdx, sl.DstOffset, dstEnd,
+						manifest.Inputs, requiredGraphInputSize, assets.stageByName, stages,
+					); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
+	graphOutputs := make([]graphOutputBind, len(manifest.Outputs))
+	for oi, outSpec := range manifest.Outputs {
+		srcStageIdx := assets.stageByName[outSpec.Stage]
+		srcOuts := stages[srcStageIdx].logicalOutputs
+		if outSpec.Output < 0 || outSpec.Output >= len(srcOuts) {
+			return nil, fmt.Errorf("chain output[%d] (%s) references stage %q output %d, which has only %d logical output(s)",
+				oi, outSpec.Name, outSpec.Stage, outSpec.Output, len(srcOuts))
+		}
+		lo := srcOuts[outSpec.Output]
+		name := outSpec.Name
+		if name == "" {
+			name = lo.Name
+		}
+		graphOutputs[oi] = graphOutputBind{
+			name:      name,
+			stageName: outSpec.Stage,
+			stageIdx:  srcStageIdx,
+			outIndex:  outSpec.Output,
+			offset:    lo.Offset,
+			bytes:     lo.Bytes,
+			end:       lo.End,
+		}
+	}
+
+	// Phase 4: Prepare per-stage surface buffers (either mmap in-place or heap copy buffers).
+	mode := execModeString(opts.InPlace)
+	if opts.InPlace {
+		if err := pool.CheckInPlacePageSize(); err != nil {
+			return nil, err
+		}
+	}
+	for i := range stages {
+		st := &stages[i]
+		views, err := pool.PrepareSurfaces(st.fd, st.loaded, opts.InPlace, fmt.Sprintf("stage %q", st.name))
+		if err != nil {
+			return nil, err
+		}
+		st.surfaceViews = views
+		// Zero-initialize packed physical input surfaces ONCE at init time so alignment
+		// gaps and tail padding are deterministically zero.
+		for _, surfIdx := range st.packedSurfIdxs {
+			clear(st.surfaceViews[surfIdx])
+		}
+		// Upload bundled static constant surfaces ONCE at init time (0 per-inference copy).
+		for _, cb := range st.constBinds {
+			view := st.surfaceViews[cb.dstSurfIdx]
+			parallelCopy(view, assets.constantsData[cb.offset:cb.offset+cb.bytes])
+		}
+	}
+
+	// Identify graph inputs that bind uniquely to one whole, non-packed, in-place stage
+	// input surface so callers may optionally write directly via InputSlice.
+	var directInputSlices [][]byte
+	if opts.InPlace {
+		bindCount := make([]int, len(manifest.Inputs))
+		type singleBind struct {
+			stageIdx int
+			bind     graphInputBind
+		}
+		firstBind := make([]singleBind, len(manifest.Inputs))
+		for si := range stages {
+			for _, b := range stages[si].inputBinds {
+				g := b.graphInputIdx
+				if bindCount[g] == 0 {
+					firstBind[g] = singleBind{stageIdx: si, bind: b}
+				}
+				bindCount[g]++
+			}
+		}
+		directInputSlices = make([][]byte, len(manifest.Inputs))
+		for g := range manifest.Inputs {
+			if bindCount[g] != 1 {
+				continue
+			}
+			sb := firstBind[g]
+			st := &stages[sb.stageIdx]
+			isPacked := false
+			for _, psIdx := range st.packedSurfIdxs {
+				if psIdx == sb.bind.dstSurfIdx {
+					isPacked = true
+					break
+				}
+			}
+			if isPacked {
+				continue
+			}
+			view := st.surfaceViews[sb.bind.dstSurfIdx]
+			if sb.bind.dstOffset == 0 && sb.bind.dstEnd == len(view) {
+				// Clamp capacity to the logical surface length so callers cannot reslice
+				// or append into trailing 16 KiB mmap page padding.
+				directInputSlices[g] = view[:len(view):len(view)]
+			}
+		}
+	}
+
+	ok = true
+	return &PreparedChain{
+		tr:                     tr,
+		manifest:               manifest,
+		caps:                   firstCaps,
+		inPlace:                opts.InPlace,
+		mode:                   mode,
+		effReqNonNaN:           assets.effReqNonNaN,
+		effReqNeNorm:           assets.effReqNeNorm,
+		pool:                   pool,
+		stages:                 stages,
+		requiredGraphInputSize: requiredGraphInputSize,
+		graphOutputs:           graphOutputs,
+		directInputSlices:      directInputSlices,
+	}, nil
+}
+
+// Manifest returns the validated ChainManifest used to prepare this chain.
+func (pc *PreparedChain) Manifest() *ChainManifest {
+	if pc == nil {
+		return nil
+	}
+	return pc.manifest
+}
+
+// Device returns the accel/ane device capabilities discovered when preparing this chain.
+func (pc *PreparedChain) Device() DeviceCaps {
+	if pc == nil {
+		return DeviceCaps{}
+	}
+	return pc.caps
+}
+
+// InPlace reports whether all stages in this prepared chain execute via mmap in-place surfaces.
+func (pc *PreparedChain) InPlace() bool {
+	if pc == nil {
+		return false
+	}
+	return pc.inPlace
+}
+
+// InputCount returns the number of graph-level inputs declared by this chain.
+func (pc *PreparedChain) InputCount() int {
+	if pc == nil {
+		return 0
+	}
+	return len(pc.requiredGraphInputSize)
+}
+
+// OutputCount returns the number of graph-level outputs declared by this chain.
+func (pc *PreparedChain) OutputCount() int {
+	if pc == nil {
+		return 0
+	}
+	return len(pc.graphOutputs)
+}
+
+// StageCount returns the number of HWX stages loaded by this chain.
+func (pc *PreparedChain) StageCount() int {
+	if pc == nil || pc.manifest == nil {
+		return 0
+	}
+	return len(pc.manifest.Stages)
+}
+
+// InputSize returns the exact required byte length for graph input idx.
+func (pc *PreparedChain) InputSize(idx int) (int, bool) {
+	if pc == nil || idx < 0 || idx >= len(pc.requiredGraphInputSize) {
+		return 0, false
+	}
+	return pc.requiredGraphInputSize[idx], true
+}
+
+// OutputSize returns the exact byte length for graph output idx.
+func (pc *PreparedChain) OutputSize(idx int) (int, bool) {
+	if pc == nil || idx < 0 || idx >= len(pc.graphOutputs) {
+		return 0, false
+	}
+	return pc.graphOutputs[idx].bytes, true
+}
+
+// InputSlice returns a direct writable slice into the mapped in-place ANE input surface
+// for graph input idx when idx binds uniquely to a single unshared, non-packed stage
+// input surface in in-place mode. Returns (nil, false) when closed, in copy mode,
+// out of range, packed, unused, or fanned out across multiple stage inputs.
+// The returned slice has its capacity clamped to its length and aliases mmap-backed
+// memory owned by the PreparedChain; callers must not read or write it after Close.
+// Passing the returned slice back at the same input index to Step or StepInto avoids
+// copying that input buffer while still enforcing exact length and FP16 preconditions.
+func (pc *PreparedChain) InputSlice(idx int) ([]byte, bool) {
+	if pc == nil || pc.closed || !pc.inPlace || idx < 0 || idx >= len(pc.directInputSlices) {
+		return nil, false
+	}
+	sl := pc.directInputSlices[idx]
+	if sl == nil {
+		return nil, false
+	}
+	return sl, true
+}
+
+func (pc *PreparedChain) validateInputSizes(inputs [][]byte, label string) error {
+	for g := range pc.manifest.Inputs {
+		if pc.requiredGraphInputSize[g] > 0 && len(inputs[g]) != pc.requiredGraphInputSize[g] {
+			return fmt.Errorf("%s[%d] (%s) size mismatch: got %d, expected %d",
+				label, g, pc.manifest.Inputs[g].Name, len(inputs[g]), pc.requiredGraphInputSize[g])
+		}
+	}
+	return nil
+}
+
+func (pc *PreparedChain) validateStepInputs(inputs [][]byte) error {
+	if len(inputs) != len(pc.manifest.Inputs) {
+		return fmt.Errorf("provided %d input buffers, chain expects %d", len(inputs), len(pc.manifest.Inputs))
+	}
+	if err := pc.validateInputSizes(inputs, "graph input"); err != nil {
+		return err
+	}
+	for j, in := range inputs {
+		for k, direct := range pc.directInputSlices {
+			if direct == nil || !slicesOverlap(in, direct) {
+				continue
+			}
+			if k != j {
+				return fmt.Errorf("graph input[%d] (%s) aliases mapped in-place surface of input[%d] (%s)",
+					j, pc.manifest.Inputs[j].Name, k, pc.manifest.Inputs[k].Name)
+			}
+			if len(in) > 0 && &in[0] != &direct[0] {
+				return fmt.Errorf("graph input[%d] (%s) partially overlaps mapped in-place surface",
+					j, pc.manifest.Inputs[j].Name)
+			}
+		}
+	}
+	return ValidateFP16Inputs(inputs, pc.effReqNonNaN, pc.effReqNeNorm, "graph input")
+}
+
+// stepRaw populates stage inputs from already-validated graph inputs, poisons copy-mode
+// output surfaces, executes all stages in topological order, fans out inter-stage edges,
+// records per-stage latencies (in ms) into stageTimings if non-nil, and returns end-to-end
+// chain latency in ms. When runLabel > 0 it formats exec errors with "run %d"; otherwise
+// it uses the persistent step counter "step %d".
+func (pc *PreparedChain) stepRaw(inputs [][]byte, stageTimings []float64, runLabel int) (float64, error) {
+	// Populate all stage inputs sourced from graph-level inputs.
+	for i := range pc.stages {
+		for _, bind := range pc.stages[i].inputBinds {
+			dst := pc.stages[i].surfaceViews[bind.dstSurfIdx][bind.dstOffset:bind.dstEnd]
+			src := inputs[bind.graphInputIdx]
+			if len(dst) > 0 && &dst[0] == &src[0] {
+				// Caller wrote directly into the mapped in-place surface via InputSlice.
+				continue
+			}
+			parallelCopy(dst, src)
+		}
+	}
+
+	// In copy mode, poison every stage's output surface with 0xff before executing.
+	if !pc.inPlace {
+		for i := range pc.stages {
+			poisonBytes(pc.stages[i].surfaceViews[pc.stages[i].outIdx])
+		}
+	}
+
+	stepNum := pc.stepCount + 1
+	chainT0 := time.Now()
+	for i := range pc.stages {
+		st := &pc.stages[i]
+		stT0 := time.Now()
+		err := execH16(pc.tr, st.fd, st.surfaceViews, st.loaded.SurfaceCount, pc.inPlace)
+		stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
+		if err != nil {
+			if runLabel > 0 {
+				return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", st.name, pc.mode, runLabel, err)
+			}
+			return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s step %d): %w", st.name, pc.mode, stepNum, err)
+		}
+		if stageTimings != nil {
+			stageTimings[i] = stDT
+		}
+
+		// Fan out stage output slices to all downstream stage inputs that reference them.
+		outBuf := st.surfaceViews[st.outIdx]
+		for _, edge := range st.downstream {
+			parallelCopy(pc.stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx][edge.dstOffset:edge.dstEnd], outBuf[edge.srcOffset:edge.srcEnd])
+		}
+	}
+	chainDT := float64(time.Since(chainT0).Nanoseconds()) / 1e6
+	pc.stepCount++
+	return chainDT, nil
+}
+
+// Step validates inputs (count, exact byte lengths, and manifest/stage FP16 preconditions),
+// executes one full pass of the prepared DAG chain, and returns newly allocated copies of
+// all graph-level outputs along with per-stage execution latencies in milliseconds.
+func (pc *PreparedChain) Step(inputs [][]byte) ([][]byte, []float64, error) {
+	if pc == nil {
+		return nil, nil, errors.New("nil PreparedChain")
+	}
+	if pc.closed {
+		return nil, nil, errors.New("prepared chain is closed")
+	}
+	if pc.manifest == nil || pc.tr == nil {
+		return nil, nil, errors.New("uninitialized PreparedChain")
+	}
+	if err := pc.validateStepInputs(inputs); err != nil {
+		return nil, nil, err
+	}
+
+	stageTimings := make([]float64, len(pc.stages))
+	if _, err := pc.stepRaw(inputs, stageTimings, 0); err != nil {
+		return nil, nil, err
+	}
+
+	outputs := make([][]byte, len(pc.graphOutputs))
+	for oi, goBind := range pc.graphOutputs {
+		srcOut := pc.stages[goBind.stageIdx].surfaceViews[pc.stages[goBind.stageIdx].outIdx]
+		dst := make([]byte, goBind.bytes)
+		parallelCopy(dst, srcOut[goBind.offset:goBind.end])
+		outputs[oi] = dst
+	}
+	return outputs, stageTimings, nil
+}
+
+// StepInto validates inputs (count, exact byte lengths, and manifest/stage FP16 preconditions)
+// and caller-provided output buffers, executes one full pass of the prepared DAG chain,
+// writes all graph-level outputs into outputs, and returns per-stage execution latencies
+// in milliseconds.
+func (pc *PreparedChain) StepInto(inputs [][]byte, outputs [][]byte) ([]float64, error) {
+	if pc == nil {
+		return nil, errors.New("nil PreparedChain")
+	}
+	if pc.closed {
+		return nil, errors.New("prepared chain is closed")
+	}
+	if pc.manifest == nil || pc.tr == nil {
+		return nil, errors.New("uninitialized PreparedChain")
+	}
+	if err := pc.validateStepInputs(inputs); err != nil {
+		return nil, err
+	}
+	if len(outputs) != len(pc.graphOutputs) {
+		return nil, fmt.Errorf("provided %d output buffers, chain declares %d", len(outputs), len(pc.graphOutputs))
+	}
+	for oi, goBind := range pc.graphOutputs {
+		if len(outputs[oi]) != goBind.bytes {
+			return nil, fmt.Errorf("graph output[%d] (%s) buffer size mismatch: got %d, expected %d",
+				oi, goBind.name, len(outputs[oi]), goBind.bytes)
+		}
+	}
+	for i := 0; i < len(outputs); i++ {
+		for j := i + 1; j < len(outputs); j++ {
+			if slicesOverlap(outputs[i], outputs[j]) {
+				return nil, fmt.Errorf("graph output[%d] (%s) overlaps output[%d] (%s)",
+					i, pc.graphOutputs[i].name, j, pc.graphOutputs[j].name)
+			}
+		}
+	}
+
+	stageTimings := make([]float64, len(pc.stages))
+	if _, err := pc.stepRaw(inputs, stageTimings, 0); err != nil {
+		return nil, err
+	}
+
+	for oi, goBind := range pc.graphOutputs {
+		srcOut := pc.stages[goBind.stageIdx].surfaceViews[pc.stages[goBind.stageIdx].outIdx]
+		parallelCopy(outputs[oi], srcOut[goBind.offset:goBind.end])
+	}
+	return stageTimings, nil
+}
+
+// Close unmaps all surface mappings in LIFO order, closes all stage file descriptors in
+// LIFO order, and releases surface references. Close is idempotent.
+func (pc *PreparedChain) Close() error {
+	if pc == nil || pc.closed {
+		return nil
+	}
+	pc.closed = true
+	if pc.pool != nil {
+		pc.pool.Close()
+	}
+	pc.stages = nil
+	pc.directInputSlices = nil
+	return nil
+}
+
 // ExecuteChain pre-loads every ABI v3 HWX stage on its own /dev/accel file descriptor
 // and executes the validated stage DAG for opts.Warmup warmup runs followed by opts.Runs
 // timed runs in either copy mode or --in-place mmap mode.
@@ -897,307 +1557,84 @@ func ExecuteChain(
 	}
 
 	// Phase 1: Host-side stage asset loading and static chip/manifest validation before opening any /dev/accel device.
-	var constantsData []byte
-	if manifest.Constants != "" {
-		constPath := resolveRelativePath(manifest.BaseDir, manifest.Constants)
-		rawConsts, err := os.ReadFile(constPath)
-		if err != nil {
-			return nil, ChainReport{}, fmt.Errorf("read chain constants %q: %w", constPath, err)
-		}
-		if len(rawConsts) != manifest.ConstantsBytes {
-			return nil, ChainReport{}, fmt.Errorf("chain constants %q size %d != manifest constants_bytes %d",
-				constPath, len(rawConsts), manifest.ConstantsBytes)
-		}
-		constantsData = rawConsts
+	assets, err := loadDAGChainAssets(manifest)
+	if err != nil {
+		return nil, ChainReport{}, err
 	}
 
-	type preparedStage struct {
-		spec            ChainStageSpec
-		asset           hwxAsset
-		manifestOutputs []StageLogicalOutput
-	}
-
-	prepared := make([]preparedStage, len(manifest.Stages))
-	stageByName := make(map[string]int, len(manifest.Stages))
-	var expectedChip uint32
-	effReqNonNaN := manifest.RequiresNonNaNInputs
-	effReqNeNorm := manifest.RequiresNeNormInputs
-	for i, st := range manifest.Stages {
-		stageByName[st.Name] = i
-		asset, err := loadHWXAsset(manifest.BaseDir, st.HWX)
-		if err != nil {
-			return nil, ChainReport{}, fmt.Errorf("stage %q %w", st.Name, err)
-		}
-		if i == 0 {
-			expectedChip = asset.expectedChip
-		} else if asset.expectedChip != expectedChip {
-			return nil, ChainReport{}, fmt.Errorf("mixed chip families in chain: stage %q targets H%d, expected H%d (from stage %q)",
-				st.Name, asset.expectedChip, expectedChip, manifest.Stages[0].Name)
-		}
-
-		var manOuts []StageLogicalOutput
-		if st.Manifest != "" {
-			manPath := resolveRelativePath(manifest.BaseDir, st.Manifest)
-			stMeta, err := LoadStageManifestMeta(manPath)
-			if err != nil {
-				return nil, ChainReport{}, fmt.Errorf("stage %q: %w", st.Name, err)
-			}
-			effReqNonNaN = effReqNonNaN || stMeta.RequiresNonNaNInputs
-			effReqNeNorm = effReqNeNorm || stMeta.RequiresNeNormInputs
-			manOuts = stMeta.Outputs
-		}
-
-		prepared[i] = preparedStage{
-			spec:            st,
-			asset:           asset,
-			manifestOutputs: manOuts,
-		}
-	}
-
-	// Validate explicit graph inputs/alt-inputs against FP16 preconditions BEFORE opening
-	// any /dev/accel device or loading any HWX program onto the ANE.
+	// Validate explicit graph inputs/alt-inputs against FP16 preconditions and explicitly
+	// declared manifest byte sizes BEFORE opening any /dev/accel device or loading any HWX.
 	if len(inputs) > 0 {
-		if err := ValidateFP16Inputs(inputs, effReqNonNaN, effReqNeNorm, "graph input"); err != nil {
+		if err := ValidateFP16Inputs(inputs, assets.effReqNonNaN, assets.effReqNeNorm, "graph input"); err != nil {
 			return nil, ChainReport{}, err
+		}
+		for g, inp := range manifest.Inputs {
+			if inp.Bytes > 0 && len(inputs[g]) != inp.Bytes {
+				return nil, ChainReport{}, fmt.Errorf("graph input[%d] (%s) size mismatch: got %d, expected %d",
+					g, inp.Name, len(inputs[g]), inp.Bytes)
+			}
 		}
 	}
 	if len(opts.AltInputs) > 0 {
-		if err := ValidateFP16Inputs(opts.AltInputs, effReqNonNaN, effReqNeNorm, "graph alt-input"); err != nil {
+		if err := ValidateFP16Inputs(opts.AltInputs, assets.effReqNonNaN, assets.effReqNeNorm, "graph alt-input"); err != nil {
 			return nil, ChainReport{}, err
 		}
-	}
-
-	// Phase 2: Open one /dev/accel fd per stage and pre-load all HWX programs up front.
-	// Defer pool.Close() so all Munmap calls execute in LIFO order before any Close call.
-	pool := newSurfaceProgramPool(tr)
-	defer pool.Close()
-
-	stages := make([]runtimeStage, len(prepared))
-	var firstCaps DeviceCaps
-	targetDevice := opts.Device
-	for i, ps := range prepared {
-		fd, caps, err := DiscoverDevice(tr, targetDevice, expectedChip)
-		if err != nil {
-			if errors.Is(err, ErrNoMatchingDevice) {
-				return nil, ChainReport{}, err
-			}
-			return nil, ChainReport{}, fmt.Errorf("stage %q discover/open device: %w", ps.spec.Name, err)
-		}
-		pool.TrackFD(fd)
-		if i == 0 {
-			firstCaps = caps
-			targetDevice = caps.Path
-		}
-
-		loaded, err := LoadProgram(tr, fd, ps.asset.hwxBytes, ps.asset.sections)
-		if err != nil {
-			return nil, ChainReport{}, fmt.Errorf("stage %q load program: %w", ps.spec.Name, err)
-		}
-
-		inIndices, outIndices, err := classifySurfaces(loaded, fmt.Sprintf("stage %q", ps.spec.Name))
-		if err != nil {
-			return nil, ChainReport{}, err
-		}
-		if len(outIndices) != 1 {
-			return nil, ChainReport{}, fmt.Errorf("stage %q ABI v3 program must have exactly 1 output surface, got %d", ps.spec.Name, len(outIndices))
-		}
-		outIdx := outIndices[0]
-		if len(ps.spec.Inputs) != len(inIndices) {
-			return nil, ChainReport{}, fmt.Errorf("stage %q declares %d inputs in chain manifest, HWX expects %d input surfaces",
-				ps.spec.Name, len(ps.spec.Inputs), len(inIndices))
-		}
-
-		outSize := int(loaded.SurfaceSizes[outIdx])
-		var logicalOuts []StageLogicalOutput
-		if len(ps.manifestOutputs) > 0 {
-			logicalOuts = make([]StageLogicalOutput, len(ps.manifestOutputs))
-			for oi, lo := range ps.manifestOutputs {
-				end, err := CheckedSliceRange(lo.Offset, lo.Bytes, outSize)
-				if err != nil {
-					return nil, ChainReport{}, fmt.Errorf("stage %q logical output[%d] (%s): %w", ps.spec.Name, oi, lo.Name, err)
-				}
-				lo.End = end
-				logicalOuts[oi] = lo
-			}
-		} else {
-			logicalOuts = []StageLogicalOutput{{
-				Name:   "",
-				Offset: 0,
-				Bytes:  outSize,
-				End:    outSize,
-			}}
-		}
-
-		stages[i] = runtimeStage{
-			name:           ps.spec.Name,
-			fd:             fd,
-			loaded:         loaded,
-			inIndices:      inIndices,
-			outIdx:         outIdx,
-			outSize:        outSize,
-			logicalOutputs: logicalOuts,
-		}
-	}
-
-	// Phase 3: Strict DAG binding and exact byte-size validation across all edges and I/Os.
-	requiredGraphInputSize := make([]int, len(manifest.Inputs))
-	for g, inp := range manifest.Inputs {
-		if inp.Bytes > 0 {
-			requiredGraphInputSize[g] = inp.Bytes
-		}
-	}
-
-	for i, ps := range prepared {
-		for k, src := range ps.spec.Inputs {
-			dstSurfIdx := stages[i].inIndices[k]
-			dstSurfSize := int(stages[i].loaded.SurfaceSizes[dstSurfIdx])
-			inCtx := fmt.Sprintf("stage %q input[%d]", ps.spec.Name, k)
-			switch src.From {
-			case "input", "stage":
-				ref := stageInputLeafRef{from: src.From, index: src.Index, stage: src.Stage, output: src.Output}
-				if err := bindStageInputLeaf(
-					inCtx, "surface size", ref, i, dstSurfIdx, 0, dstSurfSize,
-					manifest.Inputs, requiredGraphInputSize, stageByName, stages,
-				); err != nil {
-					return nil, ChainReport{}, err
-				}
-			case "const":
-				if src.Bytes != dstSurfSize {
-					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] const slice bytes %d != HWX surface size %d",
-						ps.spec.Name, k, src.Bytes, dstSurfSize)
-				}
-				if _, err := CheckedSliceRange(src.Offset, src.Bytes, len(constantsData)); err != nil {
-					return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] const slice: %w", ps.spec.Name, k, err)
-				}
-				stages[i].constBinds = append(stages[i].constBinds, staticConstBind{
-					dstSurfIdx: dstSurfIdx,
-					offset:     src.Offset,
-					bytes:      src.Bytes,
-				})
-			case "packed":
-				stages[i].packedSurfIdxs = append(stages[i].packedSurfIdxs, dstSurfIdx)
-				for si, sl := range src.Slots {
-					dstEnd, err := CheckedSliceRange(sl.DstOffset, sl.Bytes, dstSurfSize)
-					if err != nil {
-						return nil, ChainReport{}, fmt.Errorf("stage %q input[%d] packed slot[%d] exceeds physical input surface size %d: %w",
-							ps.spec.Name, k, si, dstSurfSize, err)
-					}
-					slotCtx := fmt.Sprintf("%s packed slot[%d]", inCtx, si)
-					ref := stageInputLeafRef{from: sl.From, index: sl.Index, stage: sl.Stage, output: sl.Output}
-					if err := bindStageInputLeaf(
-						slotCtx, "bytes", ref, i, dstSurfIdx, sl.DstOffset, dstEnd,
-						manifest.Inputs, requiredGraphInputSize, stageByName, stages,
-					); err != nil {
-						return nil, ChainReport{}, err
-					}
-				}
+		for g, inp := range manifest.Inputs {
+			if inp.Bytes > 0 && len(opts.AltInputs[g]) != inp.Bytes {
+				return nil, ChainReport{}, fmt.Errorf("graph alt-input[%d] (%s) size mismatch: got %d, expected %d",
+					g, inp.Name, len(opts.AltInputs[g]), inp.Bytes)
 			}
 		}
 	}
+
+	// Phases 2-4: Open per-stage fds, load HWX programs, bind DAG, map/allocate surfaces, upload constants.
+	pc, err := prepareDAGChainFromAssets(tr, manifest, ChainPrepareOptions{
+		Device:  opts.Device,
+		InPlace: opts.InPlace,
+	}, assets)
+	if err != nil {
+		return nil, ChainReport{}, err
+	}
+	defer pc.Close()
 
 	resolvedInputs := make([][]byte, len(manifest.Inputs))
 	if len(inputs) == 0 {
 		for g := range manifest.Inputs {
-			resolvedInputs[g] = make([]byte, requiredGraphInputSize[g])
+			resolvedInputs[g] = make([]byte, pc.requiredGraphInputSize[g])
 		}
-		if err := ValidateFP16Inputs(resolvedInputs, effReqNonNaN, effReqNeNorm, "graph input"); err != nil {
+		if err := ValidateFP16Inputs(resolvedInputs, pc.effReqNonNaN, pc.effReqNeNorm, "graph input"); err != nil {
 			return nil, ChainReport{}, err
 		}
 	} else {
-		for g := range manifest.Inputs {
-			if requiredGraphInputSize[g] > 0 && len(inputs[g]) != requiredGraphInputSize[g] {
-				return nil, ChainReport{}, fmt.Errorf("graph input[%d] (%s) size mismatch: got %d, expected %d",
-					g, manifest.Inputs[g].Name, len(inputs[g]), requiredGraphInputSize[g])
-			}
-			resolvedInputs[g] = inputs[g]
+		if err := pc.validateInputSizes(inputs, "graph input"); err != nil {
+			return nil, ChainReport{}, err
 		}
+		copy(resolvedInputs, inputs)
 	}
 
 	var resolvedAltInputs [][]byte
 	if len(opts.AltInputs) > 0 {
-		resolvedAltInputs = make([][]byte, len(manifest.Inputs))
-		for g := range manifest.Inputs {
-			if requiredGraphInputSize[g] > 0 && len(opts.AltInputs[g]) != requiredGraphInputSize[g] {
-				return nil, ChainReport{}, fmt.Errorf("graph alt-input[%d] (%s) size mismatch: got %d, expected %d",
-					g, manifest.Inputs[g].Name, len(opts.AltInputs[g]), requiredGraphInputSize[g])
-			}
-			resolvedAltInputs[g] = opts.AltInputs[g]
-		}
-	}
-
-	type graphOutputBind struct {
-		name      string
-		stageName string
-		stageIdx  int
-		outIndex  int
-		offset    int
-		bytes     int
-		end       int
-	}
-	graphOutputs := make([]graphOutputBind, len(manifest.Outputs))
-	for oi, outSpec := range manifest.Outputs {
-		srcStageIdx := stageByName[outSpec.Stage]
-		srcOuts := stages[srcStageIdx].logicalOutputs
-		if outSpec.Output < 0 || outSpec.Output >= len(srcOuts) {
-			return nil, ChainReport{}, fmt.Errorf("chain output[%d] (%s) references stage %q output %d, which has only %d logical output(s)",
-				oi, outSpec.Name, outSpec.Stage, outSpec.Output, len(srcOuts))
-		}
-		lo := srcOuts[outSpec.Output]
-		name := outSpec.Name
-		if name == "" {
-			name = lo.Name
-		}
-		graphOutputs[oi] = graphOutputBind{
-			name:      name,
-			stageName: outSpec.Stage,
-			stageIdx:  srcStageIdx,
-			outIndex:  outSpec.Output,
-			offset:    lo.Offset,
-			bytes:     lo.Bytes,
-			end:       lo.End,
-		}
-	}
-
-	// Phase 4: Prepare per-stage surface buffers (either mmap in-place or heap copy buffers).
-	mode := execModeString(opts.InPlace)
-	if opts.InPlace {
-		if err := pool.CheckInPlacePageSize(); err != nil {
+		if err := pc.validateInputSizes(opts.AltInputs, "graph alt-input"); err != nil {
 			return nil, ChainReport{}, err
 		}
-	}
-	for i := range stages {
-		st := &stages[i]
-		views, err := pool.PrepareSurfaces(st.fd, st.loaded, opts.InPlace, fmt.Sprintf("stage %q", st.name))
-		if err != nil {
-			return nil, ChainReport{}, err
-		}
-		st.surfaceViews = views
-		// Zero-initialize packed physical input surfaces ONCE at init time so alignment
-		// gaps and tail padding are deterministically zero.
-		for _, surfIdx := range st.packedSurfIdxs {
-			clear(st.surfaceViews[surfIdx])
-		}
-		// Upload bundled static constant surfaces ONCE at init time (0 per-inference copy).
-		for _, cb := range st.constBinds {
-			view := st.surfaceViews[cb.dstSurfIdx]
-			parallelCopy(view, constantsData[cb.offset:cb.offset+cb.bytes])
-		}
+		resolvedAltInputs = opts.AltInputs
 	}
 
 	// Phase 5: Execute warmup + timed runs with end-to-end and per-stage timing and
 	// byte-exact repeatability verification across all graph outputs.
 	chainLatencies := make([]float64, 0, runs)
-	stageLatencies := make([][]float64, len(stages))
-	for i := range stages {
+	stageLatencies := make([][]float64, len(pc.stages))
+	for i := range pc.stages {
 		stageLatencies[i] = make([]float64, 0, runs)
 	}
+	stepStageTimings := make([]float64, len(pc.stages))
 
-	outNames := make([]string, len(graphOutputs))
-	for oi, goBind := range graphOutputs {
+	outNames := make([]string, len(pc.graphOutputs))
+	for oi, goBind := range pc.graphOutputs {
 		outNames[oi] = goBind.name
 	}
 	tracker := newMultiRepeatabilityTracker(outNames)
-	curOutputs := make([][]byte, len(graphOutputs))
+	curOutputs := make([][]byte, len(pc.graphOutputs))
 
 	for r := 0; r < totalRuns; r++ {
 		isAlt := resolvedAltInputs != nil && (r%2 == 1)
@@ -1206,49 +1643,22 @@ func ExecuteChain(
 			curInputs = resolvedAltInputs
 		}
 
-		// Populate all stage inputs sourced from graph-level inputs.
-		for i := range stages {
-			for _, bind := range stages[i].inputBinds {
-				parallelCopy(stages[i].surfaceViews[bind.dstSurfIdx][bind.dstOffset:bind.dstEnd], curInputs[bind.graphInputIdx])
-			}
+		chainDT, err := pc.stepRaw(curInputs, stepStageTimings, r+1)
+		if err != nil {
+			return nil, ChainReport{}, err
 		}
-
-		// In copy mode, poison every stage's output surface with 0xff before executing.
-		if !opts.InPlace {
-			for i := range stages {
-				poisonBytes(stages[i].surfaceViews[stages[i].outIdx])
-			}
-		}
-
-		chainT0 := time.Now()
-		for i := range stages {
-			st := &stages[i]
-			stT0 := time.Now()
-			err := execH16(tr, st.fd, st.surfaceViews, st.loaded.SurfaceCount, opts.InPlace)
-			stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
-			if err != nil {
-				return nil, ChainReport{}, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", st.name, mode, r+1, err)
-			}
-			if r >= warmup {
-				stageLatencies[i] = append(stageLatencies[i], stDT)
-			}
-
-			// Fan out stage output slices to all downstream stage inputs that reference them.
-			outBuf := st.surfaceViews[st.outIdx]
-			for _, edge := range st.downstream {
-				parallelCopy(stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx][edge.dstOffset:edge.dstEnd], outBuf[edge.srcOffset:edge.srcEnd])
-			}
-		}
-		chainDT := float64(time.Since(chainT0).Nanoseconds()) / 1e6
 		if r >= warmup {
 			chainLatencies = append(chainLatencies, chainDT)
+			for i, stDT := range stepStageTimings {
+				stageLatencies[i] = append(stageLatencies[i], stDT)
+			}
 		}
 
 		// Snapshot graph-level outputs once per input variant (so returned bytes never
 		// alias mmap/surface buffers after Munmap) and compare directly on subsequent
 		// runs without allocating per-run output copies.
-		for oi, goBind := range graphOutputs {
-			srcOut := stages[goBind.stageIdx].surfaceViews[stages[goBind.stageIdx].outIdx]
+		for oi, goBind := range pc.graphOutputs {
+			srcOut := pc.stages[goBind.stageIdx].surfaceViews[pc.stages[goBind.stageIdx].outIdx]
 			curOutputs[oi] = srcOut[goBind.offset:goBind.end]
 		}
 		if err := tracker.RecordMany(r, isAlt, curOutputs); err != nil {
@@ -1258,8 +1668,8 @@ func ExecuteChain(
 
 	// Phase 6: Compute latency stats, output SHA-256 digests, and optional reference comparisons.
 	minMS, medianMS, p95MS, meanMS := ComputeLatencyStats(chainLatencies)
-	stageReports := make([]StageReport, len(stages))
-	for i, st := range stages {
+	stageReports := make([]StageReport, len(pc.stages))
+	for i, st := range pc.stages {
 		sMin, sMed, sP95, sMean := ComputeLatencyStats(stageLatencies[i])
 		stageReports[i] = StageReport{
 			Name:              st.name,
@@ -1274,8 +1684,8 @@ func ExecuteChain(
 		}
 	}
 
-	outReports := make([]ChainOutputReport, len(graphOutputs))
-	for oi, goBind := range graphOutputs {
+	outReports := make([]ChainOutputReport, len(pc.graphOutputs))
+	for oi, goBind := range pc.graphOutputs {
 		outSHA, altSHA := tracker.Digests(oi)
 		var expected []byte
 		if oi < len(opts.Expected) {
@@ -1300,13 +1710,13 @@ func ExecuteChain(
 	report := ChainReport{
 		Kind:         ChainKindDAG,
 		Verification: manifest.Verification,
-		Device:       firstCaps.Path,
-		ABIVersion:   firstCaps.ABIVersion,
-		ChipFamily:   firstCaps.ChipFamily,
-		Mode:         mode,
+		Device:       pc.caps.Path,
+		ABIVersion:   pc.caps.ABIVersion,
+		ChipFamily:   pc.caps.ChipFamily,
+		Mode:         pc.mode,
 		Runs:         runs,
 		Warmup:       warmup,
-		StageCount:   len(stages),
+		StageCount:   len(pc.stages),
 		StageReports: stageReports,
 		Outputs:      outReports,
 		LatenciesMS:  chainLatencies,

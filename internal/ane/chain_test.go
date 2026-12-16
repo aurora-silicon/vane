@@ -2524,3 +2524,764 @@ func TestChainPackedInputsValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedChainMultiStepPackedConstMultiOutput(t *testing.T) {
+	dir := t.TempDir()
+	// Stage 0: 1 input (64B) -> 192B packed output:
+	//   output[0] "skip0" at [0..64) (also exported as graph output 1)
+	//   gap [64..128)
+	//   output[1] "skip1" at [128..192) (fed into stage 1 packed surface)
+	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 2, size: 192},
+	})
+	// Stage 1: 3 physical inputs (>3 logical graph inputs via from="packed"):
+	//   surf 0 (dedicated 128B): graph input 1
+	//   surf 1 (packed 320B): s0 output[1] @ 0 (64B), zero gap @ 64..128,
+	//                         graph input 2 @ 128 (64B), graph input 3 @ 192 (64B),
+	//                         zero tail @ 256..320
+	//   surf 2 (const 64B): constants.bin [0..64)
+	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 128},
+		{dir: 1, size: 320},
+		{dir: 1, size: 64},
+		{dir: 2, size: 64},
+	})
+	writeStageFile(t, dir, "s0.hwx", hwx0)
+	writeStageFile(t, dir, "s1.hwx", hwx1)
+	writeStageFile(t, dir, "s0_manifest.json", []byte(`{
+		"verification": "semantic",
+		"outputs": [
+			{"name": "skip0", "offset": 0, "bytes": 64},
+			{"name": "skip1", "offset": 128, "bytes": 64}
+		]
+	}`))
+	constData := make([]byte, 64)
+	fillPatternBytes(constData, 0x5c)
+	writeStageFile(t, dir, "constants.bin", constData)
+
+	rawManifest := `{
+		"version": 2,
+		"kind": "dag",
+		"verification": "semantic",
+		"inputs": [
+			{"name": "x0", "bytes": 64},
+			{"name": "x1", "bytes": 128},
+			{"name": "x2", "bytes": 64},
+			{"name": "x3", "bytes": 64}
+		],
+		"constants": "constants.bin",
+		"constants_bytes": 64,
+		"stages": [
+			{
+				"name": "s0",
+				"hwx": "s0.hwx",
+				"manifest": "s0_manifest.json",
+				"inputs": [{"from": "input", "index": 0}]
+			},
+			{
+				"name": "s1",
+				"hwx": "s1.hwx",
+				"inputs": [
+					{"from": "input", "index": 1},
+					{
+						"from": "packed",
+						"slots": [
+							{"from": "stage", "stage": "s0", "output": 1, "dst_offset": 0, "bytes": 64},
+							{"from": "input", "index": 2, "dst_offset": 128, "bytes": 64},
+							{"from": "input", "index": 3, "dst_offset": 192, "bytes": 64}
+						]
+					},
+					{"from": "const", "offset": 0, "bytes": 64}
+				]
+			}
+		],
+		"outputs": [
+			{"name": "y_main", "stage": "s1", "output": 0},
+			{"name": "y_skip", "stage": "s0", "output": 0}
+		]
+	}`
+	manifest, err := ParseChainManifest([]byte(rawManifest), dir)
+	if err != nil {
+		t.Fatalf("ParseChainManifest: %v", err)
+	}
+
+	makeInputs := func(seed byte) [][]byte {
+		x0 := make([]byte, 64)
+		x1 := make([]byte, 128)
+		x2 := make([]byte, 64)
+		x3 := make([]byte, 64)
+		fillPatternBytes(x0, seed+1)
+		fillPatternBytes(x1, seed+2)
+		fillPatternBytes(x2, seed+3)
+		fillPatternBytes(x3, seed+4)
+		return [][]byte{x0, x1, x2, x3}
+	}
+
+	expectedOuts := func(ins [][]byte) (wantMain, wantSkip []byte) {
+		wantSkip = make([]byte, 64)
+		s0Out1 := make([]byte, 64)
+		for i := 0; i < 64; i++ {
+			wantSkip[i] = ins[0][i] ^ 0x11
+			s0Out1[i] = ins[0][i] ^ 0x33
+		}
+		wantMain = make([]byte, 64)
+		for i := 0; i < 64; i++ {
+			wantMain[i] = ins[1][i] ^ ins[1][i+64] ^ s0Out1[i] ^ ins[2][i] ^ ins[3][i] ^ constData[i]
+		}
+		return wantMain, wantSkip
+	}
+
+	compute := func(stageIdx int, inputs [][]byte, _ int) []byte {
+		if stageIdx == 0 {
+			out := make([]byte, 192)
+			for i := 0; i < 64; i++ {
+				out[i] = inputs[0][i] ^ 0x11
+				out[64+i] = 0xee // non-zero gap in stage 0 output
+				out[128+i] = inputs[0][i] ^ 0x33
+			}
+			return out
+		}
+		if len(inputs) != 3 || len(inputs[0]) != 128 || len(inputs[1]) != 320 || len(inputs[2]) != 64 {
+			t.Errorf("unexpected stage 1 input sizes: count=%d", len(inputs))
+			return make([]byte, 64)
+		}
+		for i := 64; i < 128; i++ {
+			if inputs[1][i] != 0 {
+				t.Errorf("packed surface gap byte[%d]=0x%02x, want 0x00", i, inputs[1][i])
+				break
+			}
+		}
+		for i := 256; i < 320; i++ {
+			if inputs[1][i] != 0 {
+				t.Errorf("packed surface tail byte[%d]=0x%02x, want 0x00", i, inputs[1][i])
+				break
+			}
+		}
+		out := make([]byte, 64)
+		for i := 0; i < 64; i++ {
+			out[i] = inputs[0][i] ^ inputs[0][i+64] ^ inputs[1][i] ^ inputs[1][128+i] ^ inputs[1][192+i] ^ inputs[2][i]
+		}
+		return out
+	}
+
+	for _, inPlace := range []bool{false, true} {
+		mode := "copy"
+		if inPlace {
+			mode = "in-place"
+		}
+		t.Run(mode, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, compute)
+			pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: inPlace})
+			if err != nil {
+				t.Fatalf("PrepareChain (%s): %v", mode, err)
+			}
+
+			// Verify metadata accessors.
+			if pc.Manifest() != manifest || pc.InPlace() != inPlace ||
+				pc.InputCount() != 4 || pc.OutputCount() != 2 || pc.StageCount() != 2 ||
+				pc.Device().Path != "/dev/accel/accel0" || pc.Device().ChipFamily != ChipH17 {
+				t.Fatalf("unexpected PreparedChain metadata (%s): inPlace=%v in=%d out=%d stages=%d dev=%+v",
+					mode, pc.InPlace(), pc.InputCount(), pc.OutputCount(), pc.StageCount(), pc.Device())
+			}
+			wantInSizes := []int{64, 128, 64, 64}
+			for i, wantSz := range wantInSizes {
+				gotSz, ok := pc.InputSize(i)
+				if !ok || gotSz != wantSz {
+					t.Fatalf("InputSize(%d)=(%d,%v), want (%d,true)", i, gotSz, ok, wantSz)
+				}
+			}
+			if _, ok := pc.InputSize(-1); ok {
+				t.Fatalf("InputSize(-1) should be false")
+			}
+			if _, ok := pc.InputSize(4); ok {
+				t.Fatalf("InputSize(4) should be false")
+			}
+			for i := 0; i < 2; i++ {
+				gotSz, ok := pc.OutputSize(i)
+				if !ok || gotSz != 64 {
+					t.Fatalf("OutputSize(%d)=(%d,%v), want (64,true)", i, gotSz, ok)
+				}
+			}
+			if _, ok := pc.OutputSize(2); ok {
+				t.Fatalf("OutputSize(2) should be false")
+			}
+
+			// Verify InputSlice semantics: direct unshared inputs exposed only in in-place mode;
+			// packed inputs never exposed.
+			sl0, ok0 := pc.InputSlice(0)
+			sl1, ok1 := pc.InputSlice(1)
+			sl2, ok2 := pc.InputSlice(2)
+			sl3, ok3 := pc.InputSlice(3)
+			if inPlace {
+				if !ok0 || len(sl0) != 64 || !ok1 || len(sl1) != 128 {
+					t.Fatalf("expected direct InputSlice for inputs 0,1 in in-place mode: ok0=%v(%d) ok1=%v(%d)", ok0, len(sl0), ok1, len(sl1))
+				}
+			} else {
+				if ok0 || sl0 != nil || ok1 || sl1 != nil {
+					t.Fatalf("copy mode must not expose direct InputSlice: ok0=%v ok1=%v", ok0, ok1)
+				}
+			}
+			if ok2 || sl2 != nil || ok3 || sl3 != nil {
+				t.Fatalf("packed inputs 2,3 must not expose direct InputSlice: ok2=%v ok3=%v", ok2, ok3)
+			}
+
+			// Run 5 steps with changing inputs, mixing Step and StepInto (and direct InputSlice writes in in-place mode).
+			var step0SavedMain, step0SavedSkip []byte
+			var step0WantMain, step0WantSkip []byte
+			reusedOuts := [][]byte{make([]byte, 64), make([]byte, 64)}
+
+			for step := 0; step < 5; step++ {
+				ins := makeInputs(byte(0x10 + step*0x13))
+				wantMain, wantSkip := expectedOuts(ins)
+
+				// On odd steps in in-place mode, write directly into mapped InputSlice(0) and pass it in.
+				callIns := ins
+				if inPlace && step%2 == 1 {
+					copy(sl0, ins[0])
+					callIns = [][]byte{sl0, ins[1], ins[2], ins[3]}
+				}
+
+				if step%2 == 0 {
+					outs, timings, err := pc.Step(callIns)
+					if err != nil {
+						t.Fatalf("Step %d (%s) failed: %v", step, mode, err)
+					}
+					if len(timings) != 2 || timings[0] < 0 || timings[1] < 0 {
+						t.Fatalf("Step %d (%s) invalid timings: %v", step, mode, timings)
+					}
+					if len(outs) != 2 || !bytes.Equal(outs[0], wantMain) || !bytes.Equal(outs[1], wantSkip) {
+						t.Fatalf("Step %d (%s) output mismatch", step, mode)
+					}
+					if step == 0 {
+						step0SavedMain = outs[0]
+						step0SavedSkip = outs[1]
+						step0WantMain = wantMain
+						step0WantSkip = wantSkip
+					}
+				} else {
+					timings, err := pc.StepInto(callIns, reusedOuts)
+					if err != nil {
+						t.Fatalf("StepInto %d (%s) failed: %v", step, mode, err)
+					}
+					if len(timings) != 2 || timings[0] < 0 || timings[1] < 0 {
+						t.Fatalf("StepInto %d (%s) invalid timings: %v", step, mode, timings)
+					}
+					if !bytes.Equal(reusedOuts[0], wantMain) || !bytes.Equal(reusedOuts[1], wantSkip) {
+						t.Fatalf("StepInto %d (%s) output mismatch", step, mode)
+					}
+				}
+
+				// Verify programs were opened & loaded ONLY ONCE across all steps.
+				if tr.openCount != 2 || tr.loadCount != 2 || tr.execCount != 2*(step+1) {
+					t.Fatalf("step %d (%s) unexpected lifecycle counts: opens=%d loads=%d execs=%d",
+						step, mode, tr.openCount, tr.loadCount, tr.execCount)
+				}
+			}
+
+			// Verify Step(0) returned copies were not aliased or overwritten by steps 1..4.
+			if !bytes.Equal(step0SavedMain, step0WantMain) || !bytes.Equal(step0SavedSkip, step0WantSkip) {
+				t.Fatalf("Step 0 outputs (%s) were mutated by subsequent steps (aliasing bug)", mode)
+			}
+
+			// Verify copy mode poisoned outputs on every step (5 steps * 2 stages = 10).
+			if !inPlace {
+				if len(tr.ObservedOutputPoisonOK) != 10 {
+					t.Fatalf("expected 10 poison observations, got %d", len(tr.ObservedOutputPoisonOK))
+				}
+				for i, ok := range tr.ObservedOutputPoisonOK {
+					if !ok {
+						t.Fatalf("copy-mode step exec %d did not observe 0xff output poison", i)
+					}
+				}
+			}
+
+			// Close must be idempotent and release all fds & mmaps in LIFO order.
+			if err := pc.Close(); err != nil {
+				t.Fatalf("first Close (%s): %v", mode, err)
+			}
+			if err := pc.Close(); err != nil {
+				t.Fatalf("second Close (%s): %v", mode, err)
+			}
+			if tr.closeCount != 2 || len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+				t.Fatalf("Close lifecycle violation (%s): closes=%d openFDs=%d activeMmaps=%d closedBeforeUnmap=%d",
+					mode, tr.closeCount, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+			}
+
+			// Post-Close: InputSlice returns (nil, false) and Step/StepInto return error without execing.
+			if sl, ok := pc.InputSlice(0); ok || sl != nil {
+				t.Fatalf("InputSlice after Close must return (nil, false)")
+			}
+			execBefore := tr.execCount
+			if _, _, err := pc.Step(makeInputs(0x99)); err == nil || !strings.Contains(err.Error(), "closed") {
+				t.Fatalf("Step after Close expected closed error, got %v", err)
+			}
+			if _, err := pc.StepInto(makeInputs(0x99), reusedOuts); err == nil || !strings.Contains(err.Error(), "closed") {
+				t.Fatalf("StepInto after Close expected closed error, got %v", err)
+			}
+			if tr.execCount != execBefore {
+				t.Fatalf("Step/StepInto after Close unexpectedly executed transport")
+			}
+
+			// Verify Step(0) copies remain valid even after Close/Munmap.
+			if !bytes.Equal(step0SavedMain, step0WantMain) || !bytes.Equal(step0SavedSkip, step0WantSkip) {
+				t.Fatalf("Step 0 outputs (%s) corrupted after Close", mode)
+			}
+		})
+	}
+}
+
+func TestPreparedChainInputSliceRejectsSharedInput(t *testing.T) {
+	dir := t.TempDir()
+	// Graph input 0 fans out to both s0 and s1; graph input 1 is used only by s1.
+	hwx0 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 2, size: 64}})
+	hwx1 := buildSyntheticHWX(ChipH17, []syntheticSurface{{dir: 1, size: 64}, {dir: 1, size: 64}, {dir: 1, size: 64}, {dir: 2, size: 64}})
+	writeStageFile(t, dir, "s0.hwx", hwx0)
+	writeStageFile(t, dir, "s1.hwx", hwx1)
+
+	manifest := &ChainManifest{
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "shared", Bytes: 64}, {Name: "unique", Bytes: 64}},
+		Stages: []ChainStageSpec{
+			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
+			{Name: "s1", HWX: "s1.hwx", Inputs: []ChainStageInputSource{
+				{From: "stage", Stage: "s0", Output: 0},
+				{From: "input", Index: 0},
+				{From: "input", Index: 1},
+			}},
+		},
+		Outputs: []ChainOutputSpec{{Name: "y", Stage: "s1", Output: 0}},
+		BaseDir: dir,
+	}
+
+	tr := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, nil)
+	pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("PrepareChain: %v", err)
+	}
+	defer pc.Close()
+
+	if sl, ok := pc.InputSlice(0); ok || sl != nil {
+		t.Fatalf("shared graph input 0 must not expose InputSlice, got ok=%v len=%d", ok, len(sl))
+	}
+	if sl, ok := pc.InputSlice(1); !ok || len(sl) != 64 {
+		t.Fatalf("unshared graph input 1 should expose 64B InputSlice, got ok=%v len=%d", ok, len(sl))
+	}
+}
+
+func TestPreparedChainResourceCleanupAndValidationErrors(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 3; i++ {
+		writeStageFile(t, dir, fmt.Sprintf("s%d.hwx", i), buildSyntheticHWX(ChipH17, []syntheticSurface{
+			{dir: 1, size: 64},
+			{dir: 2, size: 64},
+		}))
+	}
+	manifest := &ChainManifest{
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "x", Bytes: 64}},
+		Stages: []ChainStageSpec{
+			{Name: "s0", HWX: "s0.hwx", Inputs: []ChainStageInputSource{{From: "input", Index: 0}}},
+			{Name: "s1", HWX: "s1.hwx", Inputs: []ChainStageInputSource{{From: "stage", Stage: "s0", Output: 0}}},
+			{Name: "s2", HWX: "s2.hwx", Inputs: []ChainStageInputSource{{From: "stage", Stage: "s1", Output: 0}}},
+		},
+		Outputs: []ChainOutputSpec{{Name: "y", Stage: "s2", Output: 0}},
+		BaseDir: dir,
+	}
+
+	// 1. Pre-device validation errors (nil transport, unverified manifest, spatial_tile manifest).
+	if _, err := PrepareChain(nil, manifest, ChainPrepareOptions{}); err == nil || !strings.Contains(err.Error(), "nil Transport") {
+		t.Fatalf("expected nil Transport error, got %v", err)
+	}
+	trPre := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, nil)
+	unverified := *manifest
+	unverified.Verification = ""
+	if _, err := PrepareChain(trPre, &unverified, ChainPrepareOptions{}); err == nil || !strings.Contains(err.Error(), "verification") {
+		t.Fatalf("expected verification error, got %v", err)
+	}
+	spatialManifest := &ChainManifest{
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindSpatialTile,
+		Verification: ChainVerificationSemantic,
+		Input:        &TileTensorSpec{C: 1, H: 4, W: 4},
+		Output:       &TileTensorSpec{C: 1, H: 4, W: 4},
+		Programs:     []TileProgramSpec{{Name: "p", HWX: "s0.hwx", InH: 4, InW: 4, OutH: 4, OutW: 4}},
+		Tiles:        []TileSpec{{Program: "p", OutH: 4, OutW: 4}},
+		BaseDir:      dir,
+	}
+	if _, err := PrepareChain(trPre, spatialManifest, ChainPrepareOptions{}); err == nil || !strings.Contains(err.Error(), "only supports kind") {
+		t.Fatalf("expected spatial_tile rejection, got %v", err)
+	}
+	if trPre.OpenCalls != 0 {
+		t.Fatalf("pre-device validation opened device %d times", trPre.OpenCalls)
+	}
+
+	// 2. Partial-load / mmap / 4K-page failure cleanup must leak 0 fds and 0 mmaps.
+	failCases := []struct {
+		name    string
+		inPlace bool
+		setup   func(tr *chainMockTransport)
+	}{
+		{"open_fail_stage2", false, func(tr *chainMockTransport) { tr.openFailAt = 2 }},
+		{"load_fail_stage3", false, func(tr *chainMockTransport) { tr.loadFailAt = 3 }},
+		{"mmap_fail_mid_chain", true, func(tr *chainMockTransport) { tr.mmapFailAt = 4 }},
+		{"inplace_4k_page_size", true, func(tr *chainMockTransport) { tr.HostPageSize = 4096 }},
+	}
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, nil)
+			tc.setup(tr)
+			if pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: tc.inPlace}); err == nil || pc != nil {
+				t.Fatalf("expected PrepareChain(%s) failure, got pc=%v err=%v", tc.name, pc, err)
+			}
+			if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+				t.Fatalf("%s resource leak: openFDs=%d activeMmaps=%d closedBeforeUnmap=%d",
+					tc.name, len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+			}
+		})
+	}
+
+	// 3. Nil PreparedChain safety.
+	var nilPC *PreparedChain
+	if err := nilPC.Close(); err != nil {
+		t.Fatalf("nil Close error: %v", err)
+	}
+	if _, _, err := nilPC.Step(nil); err == nil || !strings.Contains(err.Error(), "nil PreparedChain") {
+		t.Fatalf("expected nil PreparedChain error from Step, got %v", err)
+	}
+	if _, err := nilPC.StepInto(nil, nil); err == nil || !strings.Contains(err.Error(), "nil PreparedChain") {
+		t.Fatalf("expected nil PreparedChain error from StepInto, got %v", err)
+	}
+
+	// 4. Step / StepInto input count, input size, output count, output size, and exec failure checks.
+	tr := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, nil)
+	pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("PrepareChain: %v", err)
+	}
+
+	if _, _, err := pc.Step(nil); err == nil || !strings.Contains(err.Error(), "provided 0 input buffers, chain expects 1") {
+		t.Fatalf("expected input count mismatch, got %v", err)
+	}
+	if _, _, err := pc.Step([][]byte{make([]byte, 64), make([]byte, 64)}); err == nil || !strings.Contains(err.Error(), "provided 2 input buffers, chain expects 1") {
+		t.Fatalf("expected input count mismatch (2), got %v", err)
+	}
+	if _, _, err := pc.Step([][]byte{make([]byte, 32)}); err == nil || !strings.Contains(err.Error(), "size mismatch: got 32, expected 64") {
+		t.Fatalf("expected input size mismatch, got %v", err)
+	}
+	if _, err := pc.StepInto([][]byte{make([]byte, 64)}, nil); err == nil || !strings.Contains(err.Error(), "provided 0 output buffers, chain declares 1") {
+		t.Fatalf("expected output count mismatch, got %v", err)
+	}
+	if _, err := pc.StepInto([][]byte{make([]byte, 64)}, [][]byte{make([]byte, 32)}); err == nil || !strings.Contains(err.Error(), "buffer size mismatch: got 32, expected 64") {
+		t.Fatalf("expected output size mismatch, got %v", err)
+	}
+	if tr.execCount != 0 {
+		t.Fatalf("invalid Step/StepInto arguments triggered %d H16Exec calls", tr.execCount)
+	}
+
+	// Mid-chain exec failure returns error and subsequent Close cleans up cleanly.
+	tr.execFailAt = 2
+	if _, _, err := pc.Step([][]byte{make([]byte, 64)}); err == nil || !strings.Contains(err.Error(), "step 1") {
+		t.Fatalf("expected step 1 exec failure, got %v", err)
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatalf("Close after exec error: %v", err)
+	}
+	if len(tr.MockTransport.openFDs) != 0 || len(tr.activeMmaps) != 0 || tr.closedBeforeUnmap != 0 {
+		t.Fatalf("resource leak after exec error + Close: openFDs=%d activeMmaps=%d closedBeforeUnmap=%d",
+			len(tr.MockTransport.openFDs), len(tr.activeMmaps), tr.closedBeforeUnmap)
+	}
+}
+
+func TestPreparedChainFP16PreconditionEnforcement(t *testing.T) {
+	dir := t.TempDir()
+	hwxPath := writeStageFile(t, dir, "s0.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 2, size: 64},
+	}))
+	stageNonNaNMan := writeStageFile(t, dir, "stage_non_nan.json", []byte(`{"verification":"semantic","requires_non_nan_inputs":true,"outputs":[{"name":"y","offset":0,"bytes":64}]}`))
+	stageNeNormMan := writeStageFile(t, dir, "stage_ne_norm.json", []byte(`{"verification":"semantic","requires_ne_norm_inputs":true,"outputs":[{"name":"y","offset":0,"bytes":64}]}`))
+
+	cleanBuf := make([]byte, 64)
+	nanBuf := make([]byte, 64)
+	binary.LittleEndian.PutUint16(nanBuf[6:], 0x7e00) // canonical qNaN
+	negZeroBuf := make([]byte, 64)
+	binary.LittleEndian.PutUint16(negZeroBuf[10:], 0x8000) // -0.0
+
+	mkManifest := func(reqNonNaN, reqNeNorm bool, stageMan string) *ChainManifest {
+		return &ChainManifest{
+			Version:              ChainManifestVersionV2,
+			Kind:                 ChainKindDAG,
+			Verification:         ChainVerificationSemantic,
+			RequiresNonNaNInputs: reqNonNaN,
+			RequiresNeNormInputs: reqNeNorm,
+			Inputs:               []ChainInputSpec{{Name: "x", Bytes: 64}},
+			Stages: []ChainStageSpec{{
+				Name:     "s0",
+				HWX:      hwxPath,
+				Manifest: stageMan,
+				Inputs:   []ChainStageInputSource{{From: "input", Index: 0}},
+			}},
+			Outputs: []ChainOutputSpec{{Name: "y", Stage: "s0", Output: 0}},
+		}
+	}
+
+	cases := []struct {
+		name     string
+		manifest *ChainManifest
+		badInput []byte
+		wantSub  string
+	}{
+		{"manifest_non_nan_rejects_nan", mkManifest(true, false, ""), nanBuf, "FP16 NaN"},
+		{"manifest_ne_norm_rejects_neg_zero", mkManifest(false, true, ""), negZeroBuf, "FP16 -0.0"},
+		{"manifest_ne_norm_rejects_nan", mkManifest(false, true, ""), nanBuf, "FP16 NaN"},
+		{"stage_manifest_non_nan_rejects_nan", mkManifest(false, false, stageNonNaNMan), nanBuf, "FP16 NaN"},
+		{"stage_manifest_ne_norm_rejects_neg_zero", mkManifest(false, false, stageNeNormMan), negZeroBuf, "FP16 -0.0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newChainMockTransport(map[string]MockDeviceSpec{
+				"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+			}, nil)
+			pc, err := PrepareChain(tr, tc.manifest, ChainPrepareOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("PrepareChain(%s): %v", tc.name, err)
+			}
+			defer pc.Close()
+
+			// Clean input succeeds.
+			outBuf := make([]byte, 64)
+			if _, err := pc.StepInto([][]byte{cleanBuf}, [][]byte{outBuf}); err != nil {
+				t.Fatalf("StepInto clean(%s) failed: %v", tc.name, err)
+			}
+			execAfterClean := tr.execCount
+
+			// Bad input via Step is rejected without executing.
+			if _, _, err := pc.Step([][]byte{tc.badInput}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Step bad(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			// Bad input via StepInto is rejected without executing.
+			if _, err := pc.StepInto([][]byte{tc.badInput}, [][]byte{outBuf}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("StepInto bad(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			// Bad input written directly into InputSlice(0) is still rejected without executing.
+			sl, ok := pc.InputSlice(0)
+			if !ok {
+				t.Fatalf("expected InputSlice(0) in in-place mode")
+			}
+			copy(sl, tc.badInput)
+			if _, err := pc.StepInto([][]byte{sl}, [][]byte{outBuf}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("StepInto direct-slice bad(%s) err=%v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if tr.execCount != execAfterClean {
+				t.Fatalf("invalid FP16 input executed %d extra times", tr.execCount-execAfterClean)
+			}
+		})
+	}
+}
+
+func TestPreparedChainAliasingAndCapacityGuards(t *testing.T) {
+	dir := t.TempDir()
+	// Single stage with 2 direct 64B inputs and 1 packed 128B output (2 logical 64B outputs).
+	hwx := buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 1, size: 64},
+		{dir: 2, size: 128},
+	})
+	writeStageFile(t, dir, "s0.hwx", hwx)
+	writeStageFile(t, dir, "s0.json", []byte(`{
+		"verification": "semantic",
+		"outputs": [
+			{"name": "y0", "offset": 0, "bytes": 64},
+			{"name": "y1", "offset": 64, "bytes": 64}
+		]
+	}`))
+
+	manifest := &ChainManifest{
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs: []ChainInputSpec{
+			{Name: "a", Bytes: 64},
+			{Name: "b", Bytes: 64},
+		},
+		Stages: []ChainStageSpec{{
+			Name:     "s0",
+			HWX:      "s0.hwx",
+			Manifest: "s0.json",
+			Inputs: []ChainStageInputSource{
+				{From: "input", Index: 0},
+				{From: "input", Index: 1},
+			},
+		}},
+		Outputs: []ChainOutputSpec{
+			{Name: "y0", Stage: "s0", Output: 0},
+			{Name: "y1", Stage: "s0", Output: 1},
+		},
+		BaseDir: dir,
+	}
+
+	compute := func(_ int, inputs [][]byte, _ int) []byte {
+		out := make([]byte, 128)
+		for i := 0; i < 64; i++ {
+			out[i] = inputs[0][i] ^ 0x11
+			out[64+i] = inputs[1][i] ^ 0x22
+		}
+		return out
+	}
+
+	tr := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, compute)
+	pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("PrepareChain: %v", err)
+	}
+	defer pc.Close()
+
+	sl0, ok0 := pc.InputSlice(0)
+	sl1, ok1 := pc.InputSlice(1)
+	if !ok0 || !ok1 {
+		t.Fatalf("expected direct InputSlice(0) and InputSlice(1): ok0=%v ok1=%v", ok0, ok1)
+	}
+	// 1. Capacity must be clamped to length so callers cannot reslice into 16 KiB mmap padding.
+	if len(sl0) != 64 || cap(sl0) != 64 {
+		t.Fatalf("InputSlice(0) len=%d cap=%d, want 64/64", len(sl0), cap(sl0))
+	}
+	if len(sl1) != 64 || cap(sl1) != 64 {
+		t.Fatalf("InputSlice(1) len=%d cap=%d, want 64/64", len(sl1), cap(sl1))
+	}
+
+	otherBuf := make([]byte, 64)
+	fillPatternBytes(otherBuf, 0x33)
+	out0 := make([]byte, 64)
+	out1 := make([]byte, 64)
+
+	// 2. Cross-input aliasing must fail closed before executing.
+	if _, _, err := pc.Step([][]byte{otherBuf, sl0}); err == nil || !strings.Contains(err.Error(), "aliases mapped in-place surface") {
+		t.Fatalf("Step([otherBuf, sl0]) err=%v, want cross-input alias error", err)
+	}
+	if _, _, err := pc.Step([][]byte{sl1, sl0}); err == nil || !strings.Contains(err.Error(), "aliases mapped in-place surface") {
+		t.Fatalf("Step([sl1, sl0]) err=%v, want swapped alias error", err)
+	}
+	if _, err := pc.StepInto([][]byte{sl1, sl0}, [][]byte{out0, out1}); err == nil || !strings.Contains(err.Error(), "aliases mapped in-place surface") {
+		t.Fatalf("StepInto([sl1, sl0]) err=%v, want swapped alias error", err)
+	}
+
+	// 3. Partial-overlap sub-slice on the same input index must fail closed before executing.
+	// White-box construction using the underlying 16 KiB mmap view backing surface 0.
+	fullView0 := pc.stages[0].surfaceViews[0]
+	if cap(fullView0) < 80 {
+		t.Fatalf("expected >=80B backing capacity on mmap surface view, got %d", cap(fullView0))
+	}
+	partialOverlap0 := fullView0[16 : 16+64]
+	if _, _, err := pc.Step([][]byte{partialOverlap0, otherBuf}); err == nil || !strings.Contains(err.Error(), "partially overlaps mapped in-place surface") {
+		t.Fatalf("Step(partialOverlap0) err=%v, want partial-overlap error", err)
+	}
+	if _, err := pc.StepInto([][]byte{partialOverlap0, otherBuf}, [][]byte{out0, out1}); err == nil || !strings.Contains(err.Error(), "partially overlaps mapped in-place surface") {
+		t.Fatalf("StepInto(partialOverlap0) err=%v, want partial-overlap error", err)
+	}
+
+	// 4. Pairwise overlapping outputs in StepInto must fail closed before executing.
+	backing := make([]byte, 128)
+	if _, err := pc.StepInto([][]byte{sl0, sl1}, [][]byte{out0, out0}); err == nil || !strings.Contains(err.Error(), "overlaps output") {
+		t.Fatalf("StepInto(identical outputs) err=%v, want overlap error", err)
+	}
+	if _, err := pc.StepInto([][]byte{sl0, sl1}, [][]byte{backing[0:64], backing[32:96]}); err == nil || !strings.Contains(err.Error(), "overlaps output") {
+		t.Fatalf("StepInto(partially overlapping outputs) err=%v, want overlap error", err)
+	}
+	if tr.execCount != 0 {
+		t.Fatalf("rejected aliasing calls executed ANE %d times, want 0", tr.execCount)
+	}
+
+	// 5. Adjacent disjoint output sub-slices and matching direct inputs succeed.
+	fillPatternBytes(sl0, 0x41)
+	fillPatternBytes(sl1, 0x52)
+	if _, err := pc.StepInto([][]byte{sl0, sl1}, [][]byte{backing[0:64], backing[64:128]}); err != nil {
+		t.Fatalf("StepInto(disjoint adjacent outputs) failed: %v", err)
+	}
+	if tr.execCount != 1 {
+		t.Fatalf("expected 1 ANE exec, got %d", tr.execCount)
+	}
+	for i := 0; i < 64; i++ {
+		if backing[i] != sl0[i]^0x11 || backing[64+i] != sl1[i]^0x22 {
+			t.Fatalf("output mismatch at byte %d", i)
+		}
+	}
+}
+
+func TestPreparedChainZeroValueSafety(t *testing.T) {
+	pc := &PreparedChain{}
+	if pc.Manifest() != nil || pc.Device() != (DeviceCaps{}) || pc.InPlace() ||
+		pc.InputCount() != 0 || pc.OutputCount() != 0 || pc.StageCount() != 0 {
+		t.Fatalf("unexpected zero-value PreparedChain accessor results")
+	}
+	if sz, ok := pc.InputSize(0); ok || sz != 0 {
+		t.Fatalf("zero-value InputSize(0)=(%d,%v), want (0,false)", sz, ok)
+	}
+	if sz, ok := pc.OutputSize(0); ok || sz != 0 {
+		t.Fatalf("zero-value OutputSize(0)=(%d,%v), want (0,false)", sz, ok)
+	}
+	if sl, ok := pc.InputSlice(0); ok || sl != nil {
+		t.Fatalf("zero-value InputSlice(0)=(%v,%v), want (nil,false)", sl, ok)
+	}
+	if _, _, err := pc.Step(nil); err == nil || !strings.Contains(err.Error(), "uninitialized PreparedChain") {
+		t.Fatalf("zero-value Step err=%v, want uninitialized PreparedChain", err)
+	}
+	if _, err := pc.StepInto(nil, nil); err == nil || !strings.Contains(err.Error(), "uninitialized PreparedChain") {
+		t.Fatalf("zero-value StepInto err=%v, want uninitialized PreparedChain", err)
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatalf("zero-value Close err=%v, want nil", err)
+	}
+}
+
+func TestExecuteChainDeclaredInputSizeRejectedBeforeDeviceOpen(t *testing.T) {
+	dir := t.TempDir()
+	hwxPath := writeStageFile(t, dir, "s0.hwx", buildSyntheticHWX(ChipH17, []syntheticSurface{
+		{dir: 1, size: 64},
+		{dir: 2, size: 64},
+	}))
+	manifest := &ChainManifest{
+		Version:      ChainManifestVersionV2,
+		Kind:         ChainKindDAG,
+		Verification: ChainVerificationSemantic,
+		Inputs:       []ChainInputSpec{{Name: "x", Bytes: 64}},
+		Stages: []ChainStageSpec{{
+			Name:   "s0",
+			HWX:    hwxPath,
+			Inputs: []ChainStageInputSource{{From: "input", Index: 0}},
+		}},
+		Outputs: []ChainOutputSpec{{Name: "y", Stage: "s0", Output: 0}},
+	}
+	tr := newChainMockTransport(map[string]MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ABIV3, ChipFamily: ChipH17},
+	}, nil)
+	if _, _, err := ExecuteChain(tr, manifest, [][]byte{make([]byte, 32)}, ChainExecOptions{Runs: 1}); err == nil || !strings.Contains(err.Error(), "size mismatch: got 32, expected 64") {
+		t.Fatalf("expected declared input size mismatch, got %v", err)
+	}
+	if _, _, err := ExecuteChain(tr, manifest, [][]byte{make([]byte, 64)}, ChainExecOptions{
+		Runs:      2,
+		AltInputs: [][]byte{make([]byte, 32)},
+	}); err == nil || !strings.Contains(err.Error(), "graph alt-input[0] (x) size mismatch: got 32, expected 64") {
+		t.Fatalf("expected declared alt-input size mismatch, got %v", err)
+	}
+	if tr.OpenCalls != 0 {
+		t.Fatalf("explicitly declared input size mismatch opened device %d times, want 0", tr.OpenCalls)
+	}
+}
