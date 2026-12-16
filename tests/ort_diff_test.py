@@ -48,6 +48,12 @@ supported v3 operator and real pinned model:
     eps=1e-5 & 0.0), >3 runtime inputs (6 inputs) + 3-output packed/partitioned graphs,
     and compact 1-block quantized LLM decoder (Prefill W>1 & Decode W=1 with 4D M=1
     batched MatMul, RMSNorm, RoPE, KV-cache append, 2:1 GQA, causal mask, INT4/PAL4 SwiGLU)
+  - Audio / Whisper foundations (M13): FP16 3D 1D-Conv (Whisper conv1/conv2, causal
+    depthwise k=4, SAME_UPPER/SAME_LOWER/VALID), quantized/palettized K=1 1D-Conv (INT8,
+    INT4+ZP, PAL4), multi-output Split (opset 18 equal/uneven ceil-chunking on 4D/3D/2D
+    lifted, opset 13 explicit split), Unsqueeze & Squeeze (2D<->3D<->4D, negative/unsorted
+    axes, omitted axes), and compact end-to-end Whisper Encoder + Cross-Attention Decoder
+    block (FP16 & INT4)
 """
 
 from __future__ import annotations
@@ -896,6 +902,202 @@ def build_llm_decoder_1block_onnx(
         nodes,
         initializers=inits,
         opset=23,
+        extra_initializers=extra,
+    )
+
+
+def build_whisper_enc_dec_1block_onnx(
+    rng: np.random.Generator,
+    *,
+    quant_mode: str = "fp16",
+    d_model: int = 16,
+    num_heads: int = 4,
+    ffn_dim: int = 32,
+    t_mel: int = 32,
+    t_dec: int = 8,
+    graph_name: str = "whisper_enc_dec_1block",
+) -> bytes:
+    """Build a compact end-to-end Whisper Encoder + Cross-Attention Decoder block (opset 21).
+
+    Inputs (3): mel [1, D, T_mel], dec_in [1, D, T_dec], dec_mask [1, 1, T_dec, T_dec].
+    Outputs (2): enc_out [1, D, T_mel/2], dec_out [1, D, T_dec].
+    """
+    assert d_model % num_heads == 0 and t_mel % 2 == 0
+    head_dim = d_model // num_heads
+    t_enc = t_mel // 2
+
+    conv1d_k1 = [
+        _pb_attr_ints("kernel_shape", [1]),
+        _pb_attr_ints("strides", [1]),
+        _pb_attr_ints("pads", [0, 0]),
+    ]
+    inits: List[Tuple[str, np.ndarray]] = [
+        ("attn_scale", _canon_ne_norm(np.array([head_dim ** -0.5], dtype="<f2"))),
+    ]
+    extra: List[bytes] = [
+        _pb_tensor_i64("ax1", [1]),
+        _pb_tensor_i64("ax2", [2]),
+        _pb_tensor_i64("sh_enc_h", [1, num_heads, head_dim, t_enc]),
+        _pb_tensor_i64("sh_dec_h", [1, num_heads, head_dim, t_dec]),
+        _pb_tensor_i64("sh_enc_3d", [1, d_model, t_enc]),
+        _pb_tensor_i64("sh_dec_3d", [1, d_model, t_dec]),
+    ]
+    nodes: List[bytes] = []
+
+    def _emit_cf3d_ln(pfx: str, inp: str, out: str) -> None:
+        g = _canon_ne_norm(rng.uniform(0.75, 1.25, size=(d_model,)))
+        b = _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(d_model,)))
+        inits.append((f"{pfx}_g", g))
+        inits.append((f"{pfx}_b", b))
+        nodes.extend([
+            _pb_node("Unsqueeze", f"{pfx}_u1", [inp, "ax1"], [f"{pfx}_u"]),
+            _pb_node("Transpose", f"{pfx}_tr1", [f"{pfx}_u"], [f"{pfx}_t1"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node("LayerNormalization", f"{pfx}_ln", [f"{pfx}_t1", f"{pfx}_g", f"{pfx}_b"], [f"{pfx}_n"],
+                     [_pb_attr_int("axis", -1), _pb_attr_float("epsilon", 1e-5)]),
+            _pb_node("Transpose", f"{pfx}_tr2", [f"{pfx}_n"], [f"{pfx}_t2"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node("Squeeze", f"{pfx}_s1", [f"{pfx}_t2", "ax1"], [out]),
+        ])
+
+    def _emit_conv1d_k1(pfx: str, inp: str, out: str, cout: int, cin: int, fmt: str) -> None:
+        scale_lim = 0.5 / np.sqrt(float(cin))
+        w_raw = rng.uniform(-scale_lim, scale_lim, size=(cout, cin, 1))
+        b_arr = _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(cout,)))
+        w_nm = f"{pfx}_w"
+        b_nm = f"{pfx}_b"
+        inits.append((b_nm, b_arr))
+        if fmt == "fp16":
+            inits.append((w_nm, _canon_ne_norm(w_raw)))
+        elif fmt == "int4":
+            q, s = _quantize_sym_per_ch(w_raw, 7)
+            extra.append(_pb_tensor_quant_raw(f"{pfx}_wq", ONNX_INT4, [cout, cin, 1],
+                                              _pack_4bit_nibbles(_signed4_to_nibbles(q))))
+            inits.append((f"{pfx}_ws", s))
+            nodes.append(_pb_dequant_node(f"{pfx}_deq", f"{pfx}_wq", f"{pfx}_ws", w_nm, axis=0))
+        elif fmt == "pal4":
+            cb, idx = _palettize_k(w_raw, 16)
+            inits.append((f"{pfx}_cb", cb))
+            extra.append(_pb_tensor_quant_raw(f"{pfx}_iq", ONNX_UINT4, [cout, cin, 1], _pack_4bit_nibbles(idx)))
+            nodes.append(_pb_cast_i64_node(f"{pfx}_cast", f"{pfx}_iq", f"{pfx}_i64"))
+            nodes.append(_pb_gather_node(f"{pfx}_gath", f"{pfx}_cb", f"{pfx}_i64", w_nm, axis=0))
+        else:
+            raise ValueError(fmt)
+        nodes.append(_pb_node("Conv", f"{pfx}_conv", [inp, w_nm, b_nm], [out], conv1d_k1))
+
+    # 1. Whisper 1D-Conv audio stem: Conv1D(k=3,s=1,pad=[1,1]) + Gelu -> Conv1D(k=3,s=2,pad=[1,1]) + Gelu
+    stem_lim = 0.4 / np.sqrt(float(d_model * 3))
+    inits.extend([
+        ("wc1", _canon_ne_norm(rng.uniform(-stem_lim, stem_lim, size=(d_model, d_model, 3)))),
+        ("bc1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(d_model,)))),
+        ("wc2", _canon_ne_norm(rng.uniform(-stem_lim, stem_lim, size=(d_model, d_model, 3)))),
+        ("bc2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(d_model,)))),
+    ])
+    nodes.extend([
+        _pb_node("Conv", "fe_conv1", ["mel", "wc1", "bc1"], ["fe1"],
+                 [_pb_attr_ints("kernel_shape", [3]), _pb_attr_ints("strides", [1]), _pb_attr_ints("pads", [1, 1])]),
+        _pb_node("Gelu", "fe_gelu1", ["fe1"], ["fe1g"]),
+        _pb_node("Conv", "fe_conv2", ["fe1g", "wc2", "bc2"], ["fe2"],
+                 [_pb_attr_ints("kernel_shape", [3]), _pb_attr_ints("strides", [2]), _pb_attr_ints("pads", [1, 1])]),
+        _pb_node("Gelu", "fe_gelu2", ["fe2"], ["enc_in"]),
+    ])
+
+    q_fmt = quant_mode
+    pal_fmt = "pal4" if quant_mode != "fp16" else "fp16"
+
+    # 2. Encoder block: LayerNorm -> QKV Split(3) -> Unsqueeze/Reshape -> bidirectional attn -> Gelu FFN
+    _emit_cf3d_ln("enc_ln1", "enc_in", "enc_n1")
+    _emit_conv1d_k1("enc_qkv", "enc_n1", "enc_qkv_cat", 3 * d_model, d_model, q_fmt)
+    nodes.extend([
+        _pb_node("Split", "enc_qkv_split", ["enc_qkv_cat"], ["enc_q", "enc_k", "enc_v"],
+                 [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 3)]),
+        _pb_node("Unsqueeze", "enc_q_usq", ["enc_q", "ax2"], ["enc_q4"]),
+        _pb_node("Reshape", "enc_q_rsh", ["enc_q4", "sh_enc_h"], ["enc_qh"]),
+        _pb_node("Reshape", "enc_k_rsh", ["enc_k", "sh_enc_h"], ["enc_kh"]),
+        _pb_node("Reshape", "enc_v_rsh", ["enc_v", "sh_enc_h"], ["enc_vh"]),
+        _pb_node("Transpose", "enc_q_tr", ["enc_qh"], ["enc_qt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "enc_v_tr", ["enc_vh"], ["enc_vt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("MatMul", "enc_mm_qk", ["enc_qt", "enc_kh"], ["enc_qk"]),
+        _pb_node("Mul", "enc_sc_qk", ["enc_qk", "attn_scale"], ["enc_qks"]),
+        _pb_node("Softmax", "enc_sm", ["enc_qks"], ["enc_probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "enc_mm_av", ["enc_probs", "enc_vt"], ["enc_avt"]),
+        _pb_node("Transpose", "enc_av_tr", ["enc_avt"], ["enc_avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Reshape", "enc_av_rsh", ["enc_avh", "sh_enc_3d"], ["enc_av"]),
+    ])
+    _emit_conv1d_k1("enc_o", "enc_av", "enc_attn", d_model, d_model, pal_fmt)
+    nodes.append(_pb_node("Add", "enc_res1", ["enc_in", "enc_attn"], ["enc_x1"]))
+
+    _emit_cf3d_ln("enc_ln2", "enc_x1", "enc_n2")
+    _emit_conv1d_k1("enc_fc1", "enc_n2", "enc_f1", ffn_dim, d_model, q_fmt)
+    nodes.append(_pb_node("Gelu", "enc_ffn_gelu", ["enc_f1"], ["enc_f1g"]))
+    _emit_conv1d_k1("enc_fc2", "enc_f1g", "enc_ffn", d_model, ffn_dim, pal_fmt)
+    nodes.append(_pb_node("Add", "enc_res2", ["enc_x1", "enc_ffn"], ["enc_out"]))
+
+    # 3. Decoder block: causal self-attention -> cross-attention (over enc_out) -> Gelu FFN
+    _emit_cf3d_ln("dec_ln1", "dec_in", "dec_n1")
+    _emit_conv1d_k1("dec_qkv", "dec_n1", "dec_qkv_cat", 3 * d_model, d_model, q_fmt)
+    nodes.extend([
+        _pb_node("Split", "dec_qkv_split", ["dec_qkv_cat"], ["dec_q", "dec_k", "dec_v"],
+                 [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 3)]),
+        _pb_node("Reshape", "dec_q_rsh", ["dec_q", "sh_dec_h"], ["dec_qh"]),
+        _pb_node("Reshape", "dec_k_rsh", ["dec_k", "sh_dec_h"], ["dec_kh"]),
+        _pb_node("Reshape", "dec_v_rsh", ["dec_v", "sh_dec_h"], ["dec_vh"]),
+        _pb_node("Transpose", "dec_q_tr", ["dec_qh"], ["dec_qt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "dec_v_tr", ["dec_vh"], ["dec_vt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("MatMul", "dec_mm_qk", ["dec_qt", "dec_kh"], ["dec_qk"]),
+        _pb_node("Mul", "dec_sc_qk", ["dec_qk", "attn_scale"], ["dec_qks"]),
+        _pb_node("Add", "dec_add_mask", ["dec_qks", "dec_mask"], ["dec_qkm"]),
+        _pb_node("Softmax", "dec_sm", ["dec_qkm"], ["dec_probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "dec_mm_av", ["dec_probs", "dec_vt"], ["dec_avt"]),
+        _pb_node("Transpose", "dec_av_tr", ["dec_avt"], ["dec_avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Reshape", "dec_av_rsh", ["dec_avh", "sh_dec_3d"], ["dec_av"]),
+    ])
+    _emit_conv1d_k1("dec_o", "dec_av", "dec_sa", d_model, d_model, pal_fmt)
+    nodes.append(_pb_node("Add", "dec_res1", ["dec_in", "dec_sa"], ["dec_x1"]))
+
+    _emit_cf3d_ln("dec_ln2", "dec_x1", "dec_n2")
+    _emit_conv1d_k1("xa_q", "dec_n2", "xa_q3", d_model, d_model, q_fmt)
+    _emit_conv1d_k1("xa_kv", "enc_out", "xa_kv_cat", 2 * d_model, d_model, pal_fmt)
+    nodes.extend([
+        _pb_node("Split", "xa_kv_split", ["xa_kv_cat"], ["xa_k3", "xa_v3"],
+                 [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 2)]),
+        _pb_node("Reshape", "xa_q_rsh", ["xa_q3", "sh_dec_h"], ["xa_qh"]),
+        _pb_node("Reshape", "xa_k_rsh", ["xa_k3", "sh_enc_h"], ["xa_kh"]),
+        _pb_node("Reshape", "xa_v_rsh", ["xa_v3", "sh_enc_h"], ["xa_vh"]),
+        _pb_node("Transpose", "xa_q_tr", ["xa_qh"], ["xa_qt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "xa_v_tr", ["xa_vh"], ["xa_vt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("MatMul", "xa_mm_qk", ["xa_qt", "xa_kh"], ["xa_qk"]),
+        _pb_node("Mul", "xa_sc_qk", ["xa_qk", "attn_scale"], ["xa_qks"]),
+        _pb_node("Softmax", "xa_sm", ["xa_qks"], ["xa_probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "xa_mm_av", ["xa_probs", "xa_vt"], ["xa_avt"]),
+        _pb_node("Transpose", "xa_av_tr", ["xa_avt"], ["xa_avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Reshape", "xa_av_rsh", ["xa_avh", "sh_dec_3d"], ["xa_av"]),
+    ])
+    _emit_conv1d_k1("xa_o", "xa_av", "dec_xa", d_model, d_model, q_fmt)
+    nodes.append(_pb_node("Add", "dec_res2", ["dec_x1", "dec_xa"], ["dec_x2"]))
+
+    _emit_cf3d_ln("dec_ln3", "dec_x2", "dec_n3")
+    _emit_conv1d_k1("dec_fc1", "dec_n3", "dec_f1", ffn_dim, d_model, q_fmt)
+    nodes.append(_pb_node("Gelu", "dec_ffn_gelu", ["dec_f1"], ["dec_f1g"]))
+    _emit_conv1d_k1("dec_fc2", "dec_f1g", "dec_ffn", d_model, ffn_dim, pal_fmt)
+    nodes.extend([
+        _pb_node("Add", "dec_res3", ["dec_x2", "dec_ffn"], ["dec_pre"]),
+        _pb_node("Unsqueeze", "dec_out_usq", ["dec_pre", "ax2"], ["dec_pre4"]),
+        _pb_node("Squeeze", "dec_out_sq", ["dec_pre4", "ax2"], ["dec_out"]),
+    ])
+
+    return _pb_model(
+        graph_name,
+        [
+            ("mel", [1, d_model, t_mel]),
+            ("dec_in", [1, d_model, t_dec]),
+            ("dec_mask", [1, 1, t_dec, t_dec]),
+        ],
+        [
+            ("enc_out", [1, d_model, t_enc]),
+            ("dec_out", [1, d_model, t_dec]),
+        ],
+        nodes,
+        initializers=inits,
+        opset=21,
         extra_initializers=extra,
     )
 
@@ -3382,6 +3584,263 @@ def main() -> int:
             expect_constants=True,
             expect_packed_inputs=True,
             partition="off",
+        )
+
+    # ------------------------------------------------------------------
+    # 10. Audio / Whisper Foundations (M13): 3D 1D-Conv, quantized/palettized
+    #     K=1 1D-Conv, multi-output Split, Unsqueeze & Squeeze, and compact
+    #     end-to-end Whisper Encoder + Cross-Attention Decoder block
+    # ------------------------------------------------------------------
+    # 10a. FP16 3D 1D-Conv (6 tests)
+    conv1d_specs = [
+        ("Whisper conv1 k=3 s=1 pad=[1,1] + bias", [1, 16, 64], [32, 16, 3], True, 1, 1, "NOTSET", [1, 1], [1, 32, 64]),
+        ("Whisper conv2 k=3 s=2 pad=[1,1] + bias", [1, 32, 64], [32, 32, 3], True, 1, 2, "NOTSET", [1, 1], [1, 32, 32]),
+        ("Causal depthwise k=4 s=1 pad=[3,0] nobias", [1, 16, 32], [16, 1, 4], False, 16, 1, "NOTSET", [3, 0], [1, 16, 32]),
+        ("auto_pad=SAME_UPPER k=3 s=1 + bias", [1, 16, 32], [24, 16, 3], True, 1, 1, "SAME_UPPER", None, [1, 24, 32]),
+        ("auto_pad=SAME_LOWER k=3 s=1 + bias", [1, 16, 32], [24, 16, 3], True, 1, 1, "SAME_LOWER", None, [1, 24, 32]),
+        ("auto_pad=VALID k=3 s=1 + bias", [1, 16, 32], [24, 16, 3], True, 1, 1, "VALID", None, [1, 24, 30]),
+    ]
+    for desc, x_sh, w_sh, has_bias, group, stride, auto_pad, pads, y_sh in conv1d_specs:
+        x_c1 = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=x_sh))
+        w_c1 = _canon_ne_norm(rng.uniform(-0.35, 0.35, size=w_sh))
+        inits_c1: List[Tuple[str, np.ndarray]] = [("w", w_c1)]
+        nd_ins_c1 = ["x", "w"]
+        if has_bias:
+            inits_c1.append(("b", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(w_sh[0],)))))
+            nd_ins_c1.append("b")
+        attrs_c1 = [
+            _pb_attr_ints("kernel_shape", [w_sh[2]]),
+            _pb_attr_ints("strides", [stride]),
+            _pb_attr_int("group", group),
+        ]
+        if auto_pad != "NOTSET":
+            attrs_c1.append(_pb_attr_str("auto_pad", auto_pad))
+        elif pads is not None:
+            attrs_c1.append(_pb_attr_ints("pads", pads))
+        m_c1 = _pb_model(
+            "conv1d_fp16",
+            [("x", x_sh)],
+            [("y", y_sh)],
+            [_pb_node("Conv", "c1d", nd_ins_c1, ["y"], attrs_c1)],
+            initializers=inits_c1,
+            opset=20,
+        )
+        run_and_record(
+            f"1D-Conv FP16 {desc} {x_sh}->{y_sh}",
+            m_c1,
+            [("x", x_c1)],
+            y_sh,
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+            expect_non_nan_flag=True,
+        )
+
+    # 10b. Quantized / Palettized K=1 1D-Conv (3 tests: INT8, INT4+ZP, PAL4)
+    q1d_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 16, 32)))
+    q1d_b = _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(24,)))
+    q1d_attrs = [
+        _pb_attr_ints("kernel_shape", [1]),
+        _pb_attr_ints("strides", [1]),
+        _pb_attr_ints("pads", [0, 0]),
+    ]
+    # INT8 per-channel pointwise K=1 1D-Conv with bias
+    w_q1d_i8 = rng.uniform(-0.5, 0.5, size=(24, 16, 1))
+    q_i8_1d, s_i8_1d = _quantize_sym_per_ch(w_q1d_i8, 127)
+    m_c1_i8 = _pb_model(
+        "conv1d_int8_k1",
+        [("x", [1, 16, 32])],
+        [("y", [1, 24, 32])],
+        [
+            _pb_dequant_node("deq_i8", "wq", "ws", "wd", axis=0),
+            _pb_node("Conv", "c1d_i8", ["x", "wd", "b"], ["y"], q1d_attrs),
+        ],
+        initializers=[("ws", s_i8_1d), ("b", q1d_b)],
+        extra_initializers=[_pb_tensor_quant_raw("wq", ONNX_INT8, [24, 16, 1], q_i8_1d.astype(np.int8).tobytes())],
+        opset=21,
+    )
+    run_and_record(
+        "1D-Conv INT8 per-channel K=1 + bias [1,16,32]->[1,24,32]",
+        m_c1_i8,
+        [("x", q1d_x)],
+        [1, 24, 32],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+    )
+
+    # INT4 per-channel + ZP pointwise K=1 1D-Conv with bias
+    q_i4_1d = rng.integers(-6, 6, size=(24, 16, 1), dtype=np.int16)
+    zp_i4_1d = rng.integers(-2, 3, size=(24,), dtype=np.int16)
+    s_i4_1d = _canon_ne_norm(rng.uniform(0.02, 0.08, size=(24,)).astype("<f2"))
+    m_c1_i4 = _pb_model(
+        "conv1d_int4_zp_k1",
+        [("x", [1, 16, 32])],
+        [("y", [1, 24, 32])],
+        [
+            _pb_dequant_node("deq_i4", "wq", "ws", "wd", w_zp="wzp", axis=0),
+            _pb_node("Conv", "c1d_i4", ["x", "wd", "b"], ["y"], q1d_attrs),
+        ],
+        initializers=[("ws", s_i4_1d), ("b", q1d_b)],
+        extra_initializers=[
+            _pb_tensor_quant_raw("wq", ONNX_INT4, [24, 16, 1], _pack_4bit_nibbles(_signed4_to_nibbles(q_i4_1d))),
+            _pb_tensor_quant_raw("wzp", ONNX_INT4, [24], _pack_4bit_nibbles(_signed4_to_nibbles(zp_i4_1d))),
+        ],
+        opset=21,
+    )
+    run_and_record(
+        "1D-Conv INT4 per-channel+ZP K=1 + bias [1,16,32]->[1,24,32]",
+        m_c1_i4,
+        [("x", q1d_x)],
+        [1, 24, 32],
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
+    )
+
+    # PAL4 (Cast UINT4->INT64 + Gather) pointwise K=1 1D-Conv with bias
+    cb_1d, idx_1d = _palettize_k(rng.uniform(-0.4, 0.4, size=(24, 16, 1)), 16)
+    m_c1_p4 = _pb_model(
+        "conv1d_pal4_k1",
+        [("x", [1, 16, 32])],
+        [("y", [1, 24, 32])],
+        [
+            _pb_cast_i64_node("cast_p4", "iq", "i64"),
+            _pb_gather_node("gath_p4", "cb", "i64", "wp", axis=0),
+            _pb_node("Conv", "c1d_p4", ["x", "wp", "b"], ["y"], q1d_attrs),
+        ],
+        initializers=[("cb", cb_1d), ("b", q1d_b)],
+        extra_initializers=[_pb_tensor_quant_raw("iq", ONNX_UINT4, [24, 16, 1], _pack_4bit_nibbles(idx_1d))],
+        opset=21,
+    )
+    run_and_record(
+        "1D-Conv PAL4 Cast+Gather K=1 + bias [1,16,32]->[1,24,32]",
+        m_c1_p4,
+        [("x", q1d_x)],
+        [1, 24, 32],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+    )
+
+    # 10c. Multi-output Split (5 tests, checking ALL outputs via run_and_record_multi)
+    split_op18_cases = [
+        ("opset18 equal num_outputs=3 4D", [1, 12, 2, 8], 1, 3, [[1, 4, 2, 8], [1, 4, 2, 8], [1, 4, 2, 8]]),
+        ("opset18 equal num_outputs=3 3D", [1, 12, 8], 1, 3, [[1, 4, 8], [1, 4, 8], [1, 4, 8]]),
+        ("opset18 uneven ceil-chunk 3D [3,3,1]", [1, 7, 8], 1, 3, [[1, 3, 8], [1, 3, 8], [1, 1, 8]]),
+        ("opset18 uneven ceil-chunk lifted 2D [3,3,1]", [7, 8], 0, 3, [[3, 8], [3, 8], [1, 8]]),
+    ]
+    for desc, x_sh, ax, n_out, y_shs in split_op18_cases:
+        x_sp = _canon_ne_norm(rng.uniform(-8.0, 8.0, size=x_sh))
+        out_names = [f"y{i}" for i in range(n_out)]
+        m_sp = _pb_model(
+            "split_op18",
+            [("x", x_sh)],
+            list(zip(out_names, y_shs)),
+            [_pb_node("Split", "sp0", ["x"], out_names, [_pb_attr_int("axis", ax), _pb_attr_int("num_outputs", n_out)])],
+            opset=18,
+        )
+        run_and_record_multi(
+            f"Split {desc} {x_sh} axis={ax}",
+            m_sp,
+            [("x", x_sp)],
+            y_shs,
+            bit_exact=True,
+        )
+
+    # Opset 13 explicit split [2, 5, 1] on 3D [1, 8, 8] axis=1
+    x_sp13 = _canon_ne_norm(rng.uniform(-8.0, 8.0, size=(1, 8, 8)))
+    y_sp13_shs = [[1, 2, 8], [1, 5, 8], [1, 1, 8]]
+    m_sp13 = _pb_model(
+        "split_op13_3d",
+        [("x", [1, 8, 8])],
+        [("y0", [1, 2, 8]), ("y1", [1, 5, 8]), ("y2", [1, 1, 8])],
+        [_pb_node("Split", "sp13", ["x", "sp"], ["y0", "y1", "y2"], [_pb_attr_int("axis", 1)])],
+        extra_initializers=[_pb_tensor_i64("sp", [2, 5, 1])],
+        opset=13,
+    )
+    run_and_record_multi(
+        "Split opset13 explicit [2,5,1] 3D [1,8,8] axis=1",
+        m_sp13,
+        [("x", x_sp13)],
+        y_sp13_shs,
+        bit_exact=True,
+    )
+
+    # 10d. Unsqueeze & Squeeze (6 tests, 0 ULP bit-exact; paired with Neg so zero-cost view graphs emit a hardware op)
+    usq_cases = [
+        ("Unsqueeze 2D->3D neg axis [-3]", [4, 8], [-3], [1, 4, 8]),
+        ("Unsqueeze 2D->4D unsorted axes [3,0]", [4, 1], [3, 0], [1, 4, 1, 1]),
+        ("Unsqueeze 3D->4D axis [2]", [1, 16, 8], [2], [1, 16, 1, 8]),
+    ]
+    for desc, x_sh, axes, y_sh in usq_cases:
+        x_u = _canon_ne_norm(rng.uniform(-8.0, 8.0, size=x_sh))
+        m_u = _pb_model(
+            "unsqueeze_rand",
+            [("x", x_sh)],
+            [("y", y_sh)],
+            [
+                _pb_node("Unsqueeze", "u0", ["x", "ax"], ["u"]),
+                _pb_node("Neg", "n0", ["u"], ["y"]),
+            ],
+            extra_initializers=[_pb_tensor_i64("ax", axes)],
+            opset=20,
+        )
+        run_and_record(
+            f"{desc} {x_sh}->{y_sh}",
+            m_u,
+            [("x", x_u)],
+            y_sh,
+            bit_exact=True,
+        )
+
+    sq_cases: List[Tuple[str, List[int], Optional[List[int]], List[int]]] = [
+        ("Squeeze 4D->3D explicit axis [2]", [1, 16, 1, 8], [2], [1, 16, 8]),
+        ("Squeeze 4D->2D omitted axes", [1, 1, 4, 8], None, [4, 8]),
+        ("Squeeze 3D->2D neg axis [-3]", [1, 4, 8], [-3], [4, 8]),
+    ]
+    for desc, x_sh, axes, y_sh in sq_cases:
+        x_sq = _canon_ne_norm(rng.uniform(-8.0, 8.0, size=x_sh))
+        sq_ins = ["x"] if axes is None else ["x", "ax"]
+        sq_extra = [] if axes is None else [_pb_tensor_i64("ax", axes)]
+        m_sq = _pb_model(
+            "squeeze_rand",
+            [("x", x_sh)],
+            [("y", y_sh)],
+            [
+                _pb_node("Squeeze", "s0", sq_ins, ["s"]),
+                _pb_node("Neg", "n0", ["s"], ["y"]),
+            ],
+            extra_initializers=sq_extra,
+            opset=20,
+        )
+        run_and_record(
+            f"{desc} {x_sh}->{y_sh}",
+            m_sq,
+            [("x", x_sq)],
+            y_sh,
+            bit_exact=True,
+        )
+
+    # 10e. Compact End-to-End Whisper Encoder + Cross-Attention Decoder Block (2 tests: FP16 & INT4/PAL4)
+    w_mask = np.zeros((1, 1, 8, 8), dtype="<f2")
+    for r in range(8):
+        for c in range(8):
+            if c > r:
+                w_mask[0, 0, r, c] = np.float16(-1000.0)
+    for w_mode, w_tag in (("fp16", "FP16"), ("int4", "Quantized INT4+PAL4")):
+        m_wh = build_whisper_enc_dec_1block_onnx(
+            rng, quant_mode=w_mode, graph_name=f"whisper_1block_{w_mode}",
+        )
+        feeds_wh = [
+            ("mel", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 16, 32)))),
+            ("dec_in", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 16, 8)))),
+            ("dec_mask", _canon_ne_norm(w_mask)),
+        ]
+        run_and_record_multi(
+            f"Compact Whisper Encoder+Decoder Block ({w_tag}) [1,16,32]+[1,16,8]->[1,16,16],[1,16,8]",
+            m_wh,
+            feeds_wh,
+            [[1, 16, 16], [1, 16, 8]],
+            max_abs_limit=4e-2,
+            rmse_limit=1.5e-2,
+            expect_constants=True,
         )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
