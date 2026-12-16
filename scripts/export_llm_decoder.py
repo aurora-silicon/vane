@@ -86,31 +86,23 @@ def _pb_value_info_fp16(name: str, shape: Sequence[int]) -> bytes:
     return _field_str(1, name) + _field_bytes(2, type_proto)
 
 
-def _pb_tensor_fp16(name: str, arr: np.ndarray) -> bytes:
-    arr16 = np.ascontiguousarray(arr, dtype="<f2")
-    parts = [_field_varint(1, int(d)) for d in arr16.shape]
-    parts.append(_field_varint(2, ONNX_FLOAT16))
-    parts.append(_field_str(8, name))
-    parts.append(_field_bytes(9, arr16.tobytes(order="C")))
-    return b"".join(parts)
-
-
-def _pb_tensor_i64(name: str, vals: Sequence[int], dims: Optional[Sequence[int]] = None) -> bytes:
-    shape = list(dims) if dims is not None else [len(vals)]
-    arr = np.asarray(vals, dtype="<i8")
-    parts = [_field_varint(1, int(d)) for d in shape]
-    parts.append(_field_varint(2, ONNX_INT64))
-    parts.append(_field_str(8, name))
-    parts.append(_field_bytes(9, arr.tobytes(order="C")))
-    return b"".join(parts)
-
-
-def _pb_tensor_quant_raw(name: str, data_type: int, dims: Sequence[int], raw: bytes) -> bytes:
+def _pb_tensor_raw(name: str, data_type: int, dims: Sequence[int], raw: bytes) -> bytes:
     parts = [_field_varint(1, int(d)) for d in dims]
     parts.append(_field_varint(2, data_type))
     parts.append(_field_str(8, name))
     parts.append(_field_bytes(9, raw))
     return b"".join(parts)
+
+
+def _pb_tensor_fp16(name: str, arr: np.ndarray) -> bytes:
+    arr16 = np.ascontiguousarray(arr, dtype="<f2")
+    return _pb_tensor_raw(name, ONNX_FLOAT16, arr16.shape, arr16.tobytes(order="C"))
+
+
+def _pb_tensor_i64(name: str, vals: Sequence[int], dims: Optional[Sequence[int]] = None) -> bytes:
+    shape = list(dims) if dims is not None else [len(vals)]
+    arr = np.asarray(vals, dtype="<i8")
+    return _pb_tensor_raw(name, ONNX_INT64, shape, arr.tobytes(order="C"))
 
 
 def _pb_attr_int(name: str, val: int) -> bytes:
@@ -174,9 +166,29 @@ def _pb_model(
 # ============================================================================
 
 
+def _cast_fp16_no_warn(val: float) -> Optional[float]:
+    """Cast a Python float to IEEE-754 binary16 without NumPy overflow warnings.
+
+    Returns None when val is non-finite or overflows binary16.
+    """
+    if not np.isfinite(val):
+        return None
+    with np.errstate(over="ignore"):
+        f16 = np.float16(val)
+    if not np.isfinite(f16):
+        return None
+    return float(f16)
+
+
+def _prescaled_rms_eps(rms_norm_eps: float, rms_prescale: float) -> float:
+    """Compute FP16-clamped epsilon for scale-invariant RMSNorm pre-scaling."""
+    return float(np.float16(max(rms_norm_eps * rms_prescale * rms_prescale, 2.0 ** -24)))
+
+
 def canonicalize_fp16(arr: np.ndarray, name: str = "tensor") -> np.ndarray:
     """Convert array to finite little-endian FP16 with -0.0 canonicalized to +0.0."""
-    arr16 = np.ascontiguousarray(arr, dtype="<f2")
+    with np.errstate(over="ignore"):
+        arr16 = np.ascontiguousarray(arr, dtype="<f2")
     if not np.all(np.isfinite(arr16)):
         raise ValueError(f"Initializer '{name}' contains non-finite values after FP16 cast")
     u = arr16.view(np.uint16).copy()
@@ -249,15 +261,14 @@ def emit_conv1x1(
 
     if quant == "fp16":
         inits.append((w_nm, canonicalize_fp16(w4, w_nm)))
-    elif quant == "int8":
-        q, scales = quantize_sym_per_ch(w4, 127, pfx)
-        extra.append(_pb_tensor_quant_raw(f"{pfx}_wq", ONNX_INT8, dims, q.astype(np.int8).tobytes(order="C")))
-        inits.append((f"{pfx}_ws", scales))
-        nodes.append(_pb_node("DequantizeLinear", f"{pfx}_deq", [f"{pfx}_wq", f"{pfx}_ws"], [w_nm], [_pb_attr_int("axis", 0)]))
-    elif quant == "int4":
-        q, scales = quantize_sym_per_ch(w4, 7, pfx)
-        nibbles = np.where(q < 0, q + 16, q).astype(np.uint8) & 0x0F
-        extra.append(_pb_tensor_quant_raw(f"{pfx}_wq", ONNX_INT4, dims, pack_4bit_nibbles_lsb(nibbles)))
+    elif quant in ("int8", "int4"):
+        qmax = 127 if quant == "int8" else 7
+        q, scales = quantize_sym_per_ch(w4, qmax, pfx)
+        if quant == "int8":
+            extra.append(_pb_tensor_raw(f"{pfx}_wq", ONNX_INT8, dims, q.astype(np.int8).tobytes(order="C")))
+        else:
+            nibbles = np.where(q < 0, q + 16, q).astype(np.uint8) & 0x0F
+            extra.append(_pb_tensor_raw(f"{pfx}_wq", ONNX_INT4, dims, pack_4bit_nibbles_lsb(nibbles)))
         inits.append((f"{pfx}_ws", scales))
         nodes.append(_pb_node("DequantizeLinear", f"{pfx}_deq", [f"{pfx}_wq", f"{pfx}_ws"], [w_nm], [_pb_attr_int("axis", 0)]))
     elif quant in ("pal4", "pal8"):
@@ -265,9 +276,9 @@ def emit_conv1x1(
         cb, idx = lloyd_max_1d(w4, k, name=pfx)
         inits.append((f"{pfx}_cb", cb))
         if quant == "pal4":
-            extra.append(_pb_tensor_quant_raw(f"{pfx}_iq", ONNX_UINT4, dims, pack_4bit_nibbles_lsb(idx)))
+            extra.append(_pb_tensor_raw(f"{pfx}_iq", ONNX_UINT4, dims, pack_4bit_nibbles_lsb(idx)))
         else:
-            extra.append(_pb_tensor_quant_raw(f"{pfx}_iq", ONNX_UINT8, dims, idx.tobytes(order="C")))
+            extra.append(_pb_tensor_raw(f"{pfx}_iq", ONNX_UINT8, dims, idx.tobytes(order="C")))
         nodes.append(_pb_node("Cast", f"{pfx}_cast", [f"{pfx}_iq"], [f"{pfx}_i64"], [_pb_attr_int("to", ONNX_INT64)]))
         nodes.append(_pb_node("Gather", f"{pfx}_gath", [f"{pfx}_cb", f"{pfx}_i64"], [w_nm], [_pb_attr_int("axis", 0)]))
     else:
@@ -438,7 +449,6 @@ class DecoderConfig:
     vocab_size: int
     rms_norm_eps: float
     rope_theta: float
-    tie_word_embeddings: bool
     bos_token_id: int
     eos_token_ids: List[int]
     chat_template: str
@@ -479,7 +489,6 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
     vocab_size = int(cfg["vocab_size"])
     rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-5))
     rope_theta = float(cfg.get("rope_theta", 10000.0))
-    tie_word_embeddings = bool(cfg.get("tie_word_embeddings", False))
 
     eos_ids: List[int] = []
     for src_file in ("generation_config.json", "config.json"):
@@ -529,7 +538,6 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         vocab_size=vocab_size,
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
-        tie_word_embeddings=tie_word_embeddings,
         bos_token_id=bos_token_id,
         eos_token_ids=eos_ids,
         chat_template=chat_template,
@@ -585,7 +593,7 @@ def build_decoder_chunk_onnx(
     p_len = ctx_len - w_len
 
     use_prescale = rms_prescale != 1.0 and (layer_start + layer_count - 1) >= 1
-    eps_prescaled = float(np.float16(max(cfg.rms_norm_eps * rms_prescale * rms_prescale, 2.0 ** -24)))
+    eps_prescaled = _prescaled_rms_eps(cfg.rms_norm_eps, rms_prescale)
 
     inits: List[Tuple[str, np.ndarray]] = [
         ("attn_scale", canonicalize_fp16(np.array([head_dim ** -0.5], dtype="<f2"), "attn_scale")),
@@ -830,7 +838,7 @@ def build_final_norm_onnx(
         inits.append(("rms_alpha", canonicalize_fp16(np.array([rms_prescale], dtype="<f2"), "rms_alpha")))
         nodes.append(_pb_node("Mul", "fn_pre", ["x", "rms_alpha"], ["x_s"]))
         rms_in = "x_s"
-        eps_val = float(np.float16(max(cfg.rms_norm_eps * rms_prescale * rms_prescale, 2.0 ** -24)))
+        eps_val = _prescaled_rms_eps(cfg.rms_norm_eps, rms_prescale)
     nodes.append(
         _pb_node(
             "RMSNormalization",
@@ -1031,6 +1039,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=1.0 / 128.0,
         help="Exact scale-invariant RMSNorm pre-scale for layers >= 1 and final_norm (default: 0.0078125 = 2^-7; 1.0 disables)",
     )
+    ap.add_argument(
+        "--mask-value",
+        type=float,
+        default=DEFAULT_MASK_VALUE,
+        help="Additive FP16 attention mask value written to model.json (default: -1000.0; e.g. -10000.0 for Qwen2.5)",
+    )
     ap.add_argument("--vane", default=None, help="Path to vane binary (auto-detected from .lake/build/bin/vane)")
     ap.add_argument(
         "--jobs",
@@ -1063,13 +1077,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--layers-per-chunk must be in 1..6 (maxStageInputs=16 -> 4 + 2*L <= 16)")
     if args.lm_head_chunk_size <= 0:
         ap.error("--lm-head-chunk-size must be positive")
-    if (
-        not np.isfinite(args.rms_prescale)
-        or args.rms_prescale <= 0.0
-        or not np.isfinite(np.float16(args.rms_prescale))
-        or float(np.float16(args.rms_prescale)) <= 0.0
-    ):
+    rms_prescale_f16 = _cast_fp16_no_warn(args.rms_prescale)
+    if rms_prescale_f16 is None or rms_prescale_f16 <= 0.0:
         ap.error("--rms-prescale must be a finite positive FP16-representable float")
+    mask_value_f16 = _cast_fp16_no_warn(args.mask_value)
+    if mask_value_f16 is None or mask_value_f16 >= 0.0:
+        ap.error("--mask-value must be a finite negative FP16-representable float")
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
 
@@ -1127,59 +1140,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prefill_refs: List[dict] = []
         lm_head_refs: List[dict] = []
 
-        layer_ranges: List[Tuple[int, int]] = []
-        for ls in range(0, cfg.num_layers, args.layers_per_chunk):
-            lc = min(args.layers_per_chunk, cfg.num_layers - ls)
-            layer_ranges.append((ls, lc))
-
-        for ci, (ls, lc) in enumerate(layer_ranges):
-            rel = f"decode/chunk_{ci:02d}"
-            cdir = out_dir / rel
-            onnx_bytes = build_decoder_chunk_onnx(
-                cfg, store, ls, lc, 1, args.ctx_len, args.quant, f"decode_chunk_{ci:02d}", args.rms_prescale
-            )
+        def add_job(label: str, onnx_bytes: bytes) -> None:
+            cdir = out_dir / label
             jobs.append(CompileJob(
-                label=rel,
+                label=label,
                 onnx_bytes=onnx_bytes,
                 out_dir=cdir,
                 keep_onnx_path=(cdir / "model.onnx") if args.keep_onnx else None,
             ))
+
+        layer_ranges: List[Tuple[int, int]] = [
+            (ls, min(args.layers_per_chunk, cfg.num_layers - ls))
+            for ls in range(0, cfg.num_layers, args.layers_per_chunk)
+        ]
+
+        for ci, (ls, lc) in enumerate(layer_ranges):
+            rel = f"decode/chunk_{ci:02d}"
+            add_job(
+                rel,
+                build_decoder_chunk_onnx(
+                    cfg, store, ls, lc, 1, args.ctx_len, args.quant, f"decode_chunk_{ci:02d}", args.rms_prescale
+                ),
+            )
             decode_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
 
         if args.prefill_len > 0:
             for ci, (ls, lc) in enumerate(layer_ranges):
                 rel = f"prefill/chunk_{ci:02d}"
-                cdir = out_dir / rel
-                onnx_bytes = build_decoder_chunk_onnx(
-                    cfg, store, ls, lc, args.prefill_len, args.ctx_len, args.quant, f"prefill_chunk_{ci:02d}", args.rms_prescale
+                add_job(
+                    rel,
+                    build_decoder_chunk_onnx(
+                        cfg, store, ls, lc, args.prefill_len, args.ctx_len, args.quant, f"prefill_chunk_{ci:02d}", args.rms_prescale
+                    ),
                 )
-                jobs.append(CompileJob(
-                    label=rel,
-                    onnx_bytes=onnx_bytes,
-                    out_dir=cdir,
-                    keep_onnx_path=(cdir / "model.onnx") if args.keep_onnx else None,
-                ))
                 prefill_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
 
-        fn_dir = out_dir / "final_norm"
-        jobs.append(CompileJob(
-            label="final_norm",
-            onnx_bytes=build_final_norm_onnx(cfg, store, args.rms_prescale),
-            out_dir=fn_dir,
-            keep_onnx_path=(fn_dir / "model.onnx") if args.keep_onnx else None,
-        ))
+        add_job("final_norm", build_final_norm_onnx(cfg, store, args.rms_prescale))
 
         for ci, vs in enumerate(range(0, cfg.vocab_size, args.lm_head_chunk_size)):
             vc = min(args.lm_head_chunk_size, cfg.vocab_size - vs)
             rel = f"lm_head/chunk_{ci:02d}"
-            cdir = out_dir / rel
-            onnx_bytes = build_lm_head_chunk_onnx(cfg, lm_head_w[vs : vs + vc], vs, args.lm_head_quant)
-            jobs.append(CompileJob(
-                label=rel,
-                onnx_bytes=onnx_bytes,
-                out_dir=cdir,
-                keep_onnx_path=(cdir / "model.onnx") if args.keep_onnx else None,
-            ))
+            add_job(rel, build_lm_head_chunk_onnx(cfg, lm_head_w[vs : vs + vc], vs, args.lm_head_quant))
             lm_head_refs.append({"chain": f"{rel}/chain.json", "vocab_start": vs, "vocab_count": vc})
 
         print(f"[export] built {len(jobs)} ONNX graphs; compiling with {args.jobs} workers...", flush=True)
@@ -1222,7 +1223,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "vocab_size": cfg.vocab_size,
             "ctx_len": args.ctx_len,
             "rope_theta": cfg.rope_theta,
-            "mask_value": DEFAULT_MASK_VALUE,
+            "mask_value": mask_value_f16,
             "bos_token_id": cfg.bos_token_id,
             "eos_token_ids": cfg.eos_token_ids,
             "embed_path": "embed.bin",

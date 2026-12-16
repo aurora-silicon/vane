@@ -55,14 +55,14 @@ type Tokenizer struct {
 	hasAddedTokens   bool
 	unkID            int32
 	hasUnk           bool
+	normalizerNFC    bool
 	preTok           preTokConfig
 	vocabSize        int
 }
 
 var (
-	byteToUnicodeRune [256]rune
-	byteToUnicodeStr  [256]string
-	unicodeToByte     map[rune]byte
+	byteToUnicodeStr [256]string
+	unicodeToByte    map[rune]byte
 )
 
 func init() {
@@ -86,7 +86,6 @@ func init() {
 			r = nextExtra
 			nextExtra++
 		}
-		byteToUnicodeRune[b] = r
 		byteToUnicodeStr[b] = string(r)
 		unicodeToByte[r] = byte(b)
 	}
@@ -94,8 +93,14 @@ func init() {
 
 type tokenizerFileJSON struct {
 	AddedTokens  []addedTokenJSON `json:"added_tokens"`
+	Normalizer   json.RawMessage  `json:"normalizer"`
 	PreTokenizer json.RawMessage  `json:"pre_tokenizer"`
 	Model        *bpeModelJSON    `json:"model"`
+}
+
+type normalizerNodeJSON struct {
+	Type        string            `json:"type"`
+	Normalizers []json.RawMessage `json:"normalizers"`
 }
 
 type addedTokenJSON struct {
@@ -125,8 +130,7 @@ type preTokNodeJSON struct {
 }
 
 type splitPatternJSON struct {
-	Regex  string `json:"Regex"`
-	String string `json:"String"`
+	Regex string `json:"Regex"`
 }
 
 // Load reads and parses a HuggingFace tokenizer.json file from disk.
@@ -229,6 +233,11 @@ func Parse(data []byte) (*Tokenizer, error) {
 		byFirstByte[fb] = append(byFirstByte[fb], entry)
 	}
 
+	normalizerNFC, err := parseNormalizer(doc.Normalizer)
+	if err != nil {
+		return nil, fmt.Errorf("normalizer: %w", err)
+	}
+
 	preTok, err := parsePreTokenizer(doc.PreTokenizer)
 	if err != nil {
 		return nil, fmt.Errorf("pre_tokenizer: %w", err)
@@ -242,6 +251,7 @@ func Parse(data []byte) (*Tokenizer, error) {
 		addedByContent:   addedByContent,
 		addedByFirstByte: byFirstByte,
 		hasAddedTokens:   len(addedList) > 0,
+		normalizerNFC:    normalizerNFC,
 		preTok:           preTok,
 		vocabSize:        int(maxID) + 1,
 	}
@@ -289,6 +299,35 @@ func parseMergeEntry(raw json.RawMessage) (string, string, error) {
 	}
 }
 
+func parseNormalizer(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, nil
+	}
+	var node normalizerNodeJSON
+	if err := json.Unmarshal(trimmed, &node); err != nil {
+		return false, err
+	}
+	switch node.Type {
+	case "NFC":
+		return true, nil
+	case "Sequence":
+		hasNFC := false
+		for i, child := range node.Normalizers {
+			cNFC, err := parseNormalizer(child)
+			if err != nil {
+				return false, fmt.Errorf("Sequence[%d]: %w", i, err)
+			}
+			if cNFC {
+				hasNFC = true
+			}
+		}
+		return hasNFC, nil
+	default:
+		return false, fmt.Errorf("unsupported normalizer type %q (supported: null, \"NFC\", \"Sequence\")", node.Type)
+	}
+}
+
 func defaultGPT2PreTokConfig() preTokConfig {
 	return preTokConfig{
 		useRegex:                    true,
@@ -326,6 +365,15 @@ func parseStandaloneDigitSplit(pat string) (maxRun int, ok bool) {
 	}
 }
 
+func (st *preTokScanState) recordDigitIsolation(maxRun int) {
+	if st.hasFullSplit || (st.hasByteLevel && st.byteUseRegex) {
+		st.isolateDigitsAfter = true
+	} else {
+		st.isolateDigitsBefore = true
+	}
+	st.isolateDigitMaxRun = maxRun
+}
+
 func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -347,21 +395,11 @@ func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 		if node.IndividualDigits != nil && *node.IndividualDigits {
 			maxRun = 1
 		}
-		if st.hasFullSplit || (st.hasByteLevel && st.byteUseRegex) {
-			st.isolateDigitsAfter = true
-		} else {
-			st.isolateDigitsBefore = true
-		}
-		st.isolateDigitMaxRun = maxRun
+		st.recordDigitIsolation(maxRun)
 	case "Split":
 		if node.Pattern != nil && node.Pattern.Regex != "" {
 			if maxRun, ok := parseStandaloneDigitSplit(node.Pattern.Regex); ok {
-				if st.hasFullSplit || (st.hasByteLevel && st.byteUseRegex) {
-					st.isolateDigitsAfter = true
-				} else {
-					st.isolateDigitsBefore = true
-				}
-				st.isolateDigitMaxRun = maxRun
+				st.recordDigitIsolation(maxRun)
 			} else {
 				st.hasFullSplit = true
 				st.splitRegex = node.Pattern.Regex
@@ -578,6 +616,9 @@ func splitIsolatedDigits(s string, maxRun int, fn func(span string, isDigit bool
 func (t *Tokenizer) forEachPreToken(seg string, emit func(piece string)) {
 	if seg == "" {
 		return
+	}
+	if t.normalizerNFC {
+		seg = normalizeNFCPreservingInvalidUTF8(seg)
 	}
 	if t.preTok.addPrefixSpace && seg[0] != ' ' {
 		seg = " " + seg
