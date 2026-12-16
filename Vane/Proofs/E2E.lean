@@ -453,8 +453,8 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
-    apply evalOnnxBytes_of_llm hParse hOpsetOk
-    unfold evalOnnxGraphLlm
+    apply evalOnnxBytes_of_audio hParse hOpsetOk
+    unfold evalOnnxGraphAudio
     simp only [bind, Except.bind, hInitSpecs, hInSpecs, hOutsNonEmpty, Bool.false_eq_true, ↓reduceIte,
       hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
 

@@ -173,12 +173,18 @@ private def materializeTensorVal (tv : TensorVal UInt16) : TensorVal UInt16 :=
   { shape := tv.shape
     data := fun idx => arr[idx.val]'(by simp [arr]) }
 
-/-- Exact memoized driver for `evalOnnxNodeLlm`: runs the exact pinned spec functions
+/-- Materialize the `n` newest prefix entries of `env` into array-backed `TensorVal UInt16`s. -/
+private def materializeEnvPrefix : Nat → OnnxValEnv → OnnxValEnv
+  | 0, env => env
+  | n + 1, (nm, tv) :: rest => (nm, materializeTensorVal tv) :: materializeEnvPrefix n rest
+  | _ + 1, [] => []
+
+/-- Exact memoized driver for `evalOnnxNodeAudio`: runs the exact pinned spec functions
     (`parseOnnx`, `extractDefaultOnnxOpset`, `extractOnnxAllInitSpecsWithQuant`,
-    `extractOnnxInputSpecs`, `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNodeLlm`,
-    `collectOnnxOutputs`), materializing each newly produced FP16 tensor into an `Array UInt16`
-    after each step so deep graphs evaluate in linear time while preserving bit-for-bit equality
-    with `evalOnnxBytes`. -/
+    `extractOnnxInputSpecs`, `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNodeAudio`,
+    `collectOnnxOutputs`), materializing every newly produced FP16 tensor (including multi-output
+    `Split` outputs) into an `Array UInt16` after each step so deep graphs evaluate in linear time
+    while preserving bit-for-bit equality with `evalOnnxBytes`. -/
 private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
     (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
   let model ← parseOnnx rawOnnx
@@ -195,12 +201,10 @@ private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
   let mut deqEnv : OnnxDeqWeightMap := []
   for nd in g.nodes do
     let (env', int64Inits', deqEnv') ←
-      evalOnnxNodeLlm opset initSpecs.toList int64Inits quantInits env deqEnv nd
+      evalOnnxNodeAudio opset initSpecs.toList int64Inits quantInits env deqEnv nd
     env :=
-      if env'.length == env.length + 1 then
-        match env' with
-        | (nm, tv) :: rest => (nm, materializeTensorVal tv) :: rest
-        | [] => []
+      if env'.length > env.length then
+        materializeEnvPrefix (env'.length - env.length) env'
       else
         env'
     int64Inits := int64Inits'
