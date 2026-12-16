@@ -1,0 +1,666 @@
+package tokenizer
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// buildByteVocab creates a complete 256-byte ByteLevel BPE base vocab plus extra merged tokens.
+func buildByteVocab(extra ...string) map[string]int32 {
+	vocab := make(map[string]int32, 256+len(extra))
+	var nextID int32
+	for b := 0; b < 256; b++ {
+		vocab[byteToUnicodeStr[b]] = nextID
+		nextID++
+	}
+	for _, tok := range extra {
+		if _, exists := vocab[tok]; !exists {
+			vocab[tok] = nextID
+			nextID++
+		}
+	}
+	return vocab
+}
+
+func makeTestTokenizerJSON(t *testing.T, pairMerges bool, preTokPattern string) []byte {
+	t.Helper()
+
+	sp := byteToUnicodeStr[' ']
+	nl := byteToUnicodeStr['\n']
+
+	vocab := buildByteVocab(
+		"He", "ll", "lo", "Hel", "Hell", "Hello",
+		sp+"w", sp+"wo", sp+"wor", sp+"worl", sp+"world",
+		"do", "don", "'t", "'v", "'ve",
+		"us", "use", "user",
+		"12", "123", "45", "456",
+		sp+sp, nl+nl,
+	)
+
+	mergePairs := [][2]string{
+		{"H", "e"},
+		{"l", "l"},
+		{"He", "ll"},
+		{"Hell", "o"},
+		{sp, "w"},
+		{sp + "w", "o"},
+		{sp + "wo", "r"},
+		{sp + "wor", "l"},
+		{sp + "worl", "d"},
+		{"d", "o"},
+		{"do", "n"},
+		{"'", "t"},
+		{"'", "v"},
+		{"'v", "e"},
+		{"u", "s"},
+		{"us", "e"},
+		{"use", "r"},
+		{"1", "2"},
+		{"12", "3"},
+		{"4", "5"},
+		{"45", "6"},
+		{sp, sp},
+		{nl, nl},
+	}
+
+	var merges any
+	if pairMerges {
+		merges = mergePairs
+	} else {
+		strMerges := make([]string, len(mergePairs))
+		for i, p := range mergePairs {
+			strMerges[i] = p[0] + " " + p[1]
+		}
+		merges = strMerges
+	}
+
+	var preTok any
+	if preTokPattern != "" {
+		preTok = map[string]any{
+			"type": "Sequence",
+			"pretokenizers": []any{
+				map[string]any{
+					"type":     "Split",
+					"pattern":  map[string]any{"Regex": preTokPattern},
+					"behavior": "Isolated",
+					"invert":   false,
+				},
+				map[string]any{
+					"type":             "ByteLevel",
+					"add_prefix_space": false,
+					"trim_offsets":     true,
+					"use_regex":        false,
+				},
+			},
+		}
+	} else {
+		preTok = map[string]any{
+			"type":             "ByteLevel",
+			"add_prefix_space": false,
+			"trim_offsets":     true,
+			"use_regex":        true,
+		}
+	}
+
+	base := int32(len(vocab))
+	doc := map[string]any{
+		"version": "1.0",
+		"added_tokens": []any{
+			map[string]any{"id": base, "content": "<|endoftext|>", "special": true},
+			map[string]any{"id": base + 1, "content": "<|im_start|>", "special": true},
+			map[string]any{"id": base + 2, "content": "<|im_end|>", "special": true},
+			map[string]any{"id": base + 3, "content": "<|im|", "special": true},
+			map[string]any{"id": base + 4, "content": "<tool>", "special": false},
+		},
+		"pre_tokenizer": preTok,
+		"model": map[string]any{
+			"type":   "BPE",
+			"vocab":  vocab,
+			"merges": merges,
+		},
+	}
+
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal test tokenizer: %v", err)
+	}
+	return raw
+}
+
+const (
+	llama3Pattern = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+	qwen25Pattern = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+)
+
+func TestMergeFormatsEquivalent(t *testing.T) {
+	tokLegacy, err := Parse(makeTestTokenizerJSON(t, false, llama3Pattern))
+	if err != nil {
+		t.Fatalf("Parse legacy merges: %v", err)
+	}
+	tokPairs, err := Parse(makeTestTokenizerJSON(t, true, llama3Pattern))
+	if err != nil {
+		t.Fatalf("Parse pair merges: %v", err)
+	}
+
+	samples := []string{
+		"Hello world",
+		"don't I've 1234567",
+		"<|im_start|>user\nHello world<|im_end|>",
+		"   \n\n\t  Hello",
+	}
+	for _, s := range samples {
+		idsA := tokLegacy.Encode(s)
+		idsB := tokPairs.Encode(s)
+		if !reflect.DeepEqual(idsA, idsB) {
+			t.Fatalf("merge format mismatch for %q:\nlegacy=%v\npairs =%v", s, idsA, idsB)
+		}
+		if got := tokPairs.Decode(idsB, false); got != s {
+			t.Fatalf("round-trip failed for %q: got %q", s, got)
+		}
+	}
+
+	// Verify merges actually applied: "Hello" must be a single token, not 5 byte tokens.
+	helloID, ok := tokPairs.TokenToID("Hello")
+	if !ok {
+		t.Fatalf("expected Hello in vocab")
+	}
+	if ids := tokPairs.Encode("Hello"); !reflect.DeepEqual(ids, []int32{helloID}) {
+		t.Fatalf("expected single merged token [%d] for \"Hello\", got %v", helloID, ids)
+	}
+}
+
+func TestSpecialTokenLongestMatchAndSkipSpecial(t *testing.T) {
+	tok, err := Parse(makeTestTokenizerJSON(t, true, llama3Pattern))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	imStart, _ := tok.TokenToID("<|im_start|>")
+	imEnd, _ := tok.TokenToID("<|im_end|>")
+	imShort, _ := tok.TokenToID("<|im|")
+	toolTok, _ := tok.TokenToID("<tool>")
+	userID, _ := tok.TokenToID("user")
+	helloID, _ := tok.TokenToID("Hello")
+	nlID, _ := tok.TokenToID(byteToUnicodeStr['\n'])
+
+	if !tok.IsSpecial(imStart) || !tok.IsSpecial(imEnd) || tok.IsSpecial(toolTok) || tok.IsSpecial(helloID) {
+		t.Fatalf("unexpected IsSpecial flags")
+	}
+
+	input := "<|im_start|>user\nHello<|im_end|>"
+	ids := tok.Encode(input)
+	want := []int32{imStart, userID, nlID, helloID, imEnd}
+	if !reflect.DeepEqual(ids, want) {
+		t.Fatalf("Encode(%q) = %v, want %v", input, ids, want)
+	}
+	if got := tok.Decode(ids, false); got != input {
+		t.Fatalf("Decode(skipSpecial=false) = %q, want %q", got, input)
+	}
+	if got := tok.Decode(ids, true); got != "user\nHello" {
+		t.Fatalf("Decode(skipSpecial=true) = %q, want %q", got, "user\nHello")
+	}
+
+	// Longest-match must prefer <|im_start|> over <|im| when both could match at position 0,
+	// and still match <|im| when it appears on its own, plus preserve non-special added tokens.
+	mix := "<|im_start|><|im|><tool>Hello<|im_end|>"
+	mixIDs := tok.Encode(mix)
+	if mixIDs[0] != imStart || mixIDs[1] != imShort {
+		t.Fatalf("longest-match failed: got prefix %v, want [%d %d]", mixIDs[:2], imStart, imShort)
+	}
+	if got := tok.Decode(mixIDs, true); got != "><tool>Hello" {
+		t.Fatalf("Decode(mix, skipSpecial=true) = %q, want %q", got, "><tool>Hello")
+	}
+	if got := tok.Decode(mixIDs, false); got != mix {
+		t.Fatalf("Decode(mix, skipSpecial=false) = %q, want %q", got, mix)
+	}
+}
+
+func TestPreTokenizerDigitsAndWhitespace(t *testing.T) {
+	llamaTok, err := Parse(makeTestTokenizerJSON(t, true, llama3Pattern))
+	if err != nil {
+		t.Fatalf("Parse llama3: %v", err)
+	}
+	qwenTok, err := Parse(makeTestTokenizerJSON(t, true, qwen25Pattern))
+	if err != nil {
+		t.Fatalf("Parse qwen2.5: %v", err)
+	}
+	gpt2Tok, err := Parse(makeTestTokenizerJSON(t, false, ""))
+	if err != nil {
+		t.Fatalf("Parse gpt2: %v", err)
+	}
+
+	// Llama-3 splits "1234567" into ["123", "456", "7"] -> 3 tokens with our merges.
+	id123, _ := llamaTok.TokenToID("123")
+	id456, _ := llamaTok.TokenToID("456")
+	id7, _ := llamaTok.TokenToID("7")
+	if got := llamaTok.Encode("1234567"); !reflect.DeepEqual(got, []int32{id123, id456, id7}) {
+		t.Fatalf("llama3 digits Encode(\"1234567\") = %v, want [%d %d %d]", got, id123, id456, id7)
+	}
+
+	// Qwen2.5 splits "1234567" into single digits -> 7 tokens (even though "123" is in merges!).
+	if got := qwenTok.Encode("1234567"); len(got) != 7 {
+		t.Fatalf("qwen2.5 digits Encode(\"1234567\") produced %d tokens (%v), want 7 single digits", len(got), got)
+	}
+
+	// Check exact pre-token splits directly for Llama-3 vs GPT-2.
+	splitAll := func(s string, cfg preTokConfig) []string {
+		var pieces []string
+		for pos := 0; pos < len(s); {
+			next := nextPreToken(s, pos, cfg)
+			pieces = append(pieces, s[pos:next])
+			pos = next
+		}
+		return pieces
+	}
+
+	// Contractions (case-insensitive in Llama-3) and trailing whitespace \s+(?!\S).
+	gotPieces := splitAll("don't I'VE   hello  \n\n  world", llamaTok.preTok)
+	wantPieces := []string{"don", "'t", " I", "'VE", "  ", " hello", "  \n\n", " ", " world"}
+	if !reflect.DeepEqual(gotPieces, wantPieces) {
+		t.Fatalf("llama3 pre-tokens = %q, want %q", gotPieces, wantPieces)
+	}
+
+	gotWS := splitAll("   \n\t  ", llamaTok.preTok)
+	wantWS := []string{"   \n", "\t  "}
+	if !reflect.DeepEqual(gotWS, wantWS) {
+		t.Fatalf("llama3 whitespace pre-tokens = %q, want %q", gotWS, wantWS)
+	}
+
+	gotGPT2Num := splitAll(" 1234567", gpt2Tok.preTok)
+	wantGPT2Num := []string{" 1234567"}
+	if !reflect.DeepEqual(gotGPT2Num, wantGPT2Num) {
+		t.Fatalf("gpt2 number pre-tokens = %q, want %q", gotGPT2Num, wantGPT2Num)
+	}
+}
+
+func TestRoundTripCategories(t *testing.T) {
+	configs := []struct {
+		name    string
+		pattern string
+	}{
+		{"llama3", llama3Pattern},
+		{"qwen25", qwen25Pattern},
+		{"gpt2", ""},
+	}
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"empty", ""},
+		{"ascii", "The quick brown fox jumps over the lazy dog."},
+		{"contractions", "don't I've we're you'll he'd I'm it's WON'T SHE'VE"},
+		{"whitespace", "   \n\t  \r\n  leading   and   trailing   "},
+		{"numbers", "0 1 12 123 1234567 3.14159 -42"},
+		{"punctuation", "Hello, world! (a+b)*c == [1, 2, 3]; foo::bar -> baz?"},
+		{"code", "func main() {\n\tfmt.Println(\"hi\\n\")\n}\n"},
+		{"polish_utf8", "zażółć gęślą jaźń ZAŻÓŁĆ GĘŚLĄ JAŹŃ"},
+		{"emoji_and_cjk", "Hello 🚀✨🔥 日本語 中文 한국어"},
+		{"chatml", "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nzażółć 🚀<|im_end|>\n<|im_start|>assistant\n"},
+	}
+
+	for _, cfg := range configs {
+		tok, err := Parse(makeTestTokenizerJSON(t, true, cfg.pattern))
+		if err != nil {
+			t.Fatalf("Parse(%s): %v", cfg.name, err)
+		}
+		for _, tc := range cases {
+			ids := tok.Encode(tc.text)
+			got := tok.Decode(ids, false)
+			if got != tc.text {
+				t.Errorf("%s/%s: round-trip mismatch:\ngot  %q\nwant %q\nids=%v", cfg.name, tc.name, got, tc.text, ids)
+			}
+		}
+	}
+}
+
+func TestStreamDecoderMultiByteUTF8(t *testing.T) {
+	tok, err := Parse(makeTestTokenizerJSON(t, true, llama3Pattern))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	// Encode multi-byte UTF-8 text: since our test vocab has no multi-byte merges for
+	// Polish letters or emoji, each UTF-8 byte becomes its own token!
+	text := "<|im_start|>zażółć gęślą jaźń 🚀 end<|im_end|>"
+	ids := tok.Encode(text)
+	if len(ids) < 20 {
+		t.Fatalf("expected byte-split tokens for multi-byte UTF-8, got only %d ids", len(ids))
+	}
+
+	sd := tok.NewStreamDecoder(true)
+	var b strings.Builder
+	for i, id := range ids {
+		chunk := sd.Push(id)
+		if strings.ContainsRune(chunk, '\uFFFD') {
+			t.Fatalf("step %d (id=%d): StreamDecoder emitted spurious replacement rune in %q", i, id, chunk)
+		}
+		b.WriteString(chunk)
+	}
+	if tail := sd.Flush(); tail != "" {
+		t.Fatalf("unexpected non-empty Flush() after complete UTF-8 stream: %q", tail)
+	}
+	want := "zażółć gęślą jaźń 🚀 end"
+	if got := b.String(); got != want {
+		t.Fatalf("streamed output = %q, want %q", got, want)
+	}
+
+	// Verify step-by-step holding of a 4-byte emoji (🚀 = F0 9F 9A 80).
+	rocketBytes := []byte("🚀")
+	if len(rocketBytes) != 4 {
+		t.Fatalf("expected 4-byte UTF-8 emoji")
+	}
+	sd.Reset()
+	for i := 0; i < 3; i++ {
+		id, ok := tok.TokenToID(byteToUnicodeStr[rocketBytes[i]])
+		if !ok {
+			t.Fatalf("missing byte token 0x%02x", rocketBytes[i])
+		}
+		if chunk := sd.Push(id); chunk != "" {
+			t.Fatalf("after byte %d/4 of emoji, expected empty chunk, got %q", i+1, chunk)
+		}
+	}
+	lastID, _ := tok.TokenToID(byteToUnicodeStr[rocketBytes[3]])
+	if chunk := sd.Push(lastID); chunk != "🚀" {
+		t.Fatalf("after final byte of emoji, expected \"🚀\", got %q", chunk)
+	}
+
+	// Verify Flush emits replacement character only at EOS for genuinely truncated UTF-8.
+	sd.Reset()
+	b0ID, _ := tok.TokenToID(byteToUnicodeStr[rocketBytes[0]])
+	b1ID, _ := tok.TokenToID(byteToUnicodeStr[rocketBytes[1]])
+	if chunk := sd.Push(b0ID); chunk != "" {
+		t.Fatalf("expected empty chunk on truncated prefix byte 0, got %q", chunk)
+	}
+	if chunk := sd.Push(b1ID); chunk != "" {
+		t.Fatalf("expected empty chunk on truncated prefix byte 1, got %q", chunk)
+	}
+	if tail := sd.Flush(); tail == "" {
+		t.Fatalf("expected non-empty Flush() for truncated UTF-8 at EOS")
+	}
+}
+
+func TestLoadFromDiskAndOutOfRangeIDs(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "tokenizer.json")
+	if err := os.WriteFile(p, makeTestTokenizerJSON(t, true, llama3Pattern), 0o600); err != nil {
+		t.Fatalf("write tokenizer.json: %v", err)
+	}
+	tok, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	helloID, _ := tok.TokenToID("Hello")
+	// Out-of-range / negative IDs must not panic and are ignored cleanly during Decode & StreamDecoder.
+	ids := []int32{-5, helloID, 999999}
+	if got := tok.Decode(ids, false); got != "Hello" {
+		t.Fatalf("Decode with out-of-range IDs = %q, want \"Hello\"", got)
+	}
+	sd := tok.NewStreamDecoder(false)
+	var out string
+	for _, id := range ids {
+		out += sd.Push(id)
+	}
+	out += sd.Flush()
+	if out != "Hello" {
+		t.Fatalf("StreamDecoder with out-of-range IDs = %q, want \"Hello\"", out)
+	}
+
+	if _, err := Load(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatalf("expected error loading missing file")
+	}
+}
+
+func TestParseErrorHandling(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"malformed_json", "{not json"},
+		{"missing_model", `{"version":"1.0"}`},
+		{"wrong_model_type", `{"model":{"type":"WordPiece","vocab":{"a":0}}}`},
+		{"empty_vocab", `{"model":{"type":"BPE","vocab":{},"merges":[]}}`},
+		{"negative_vocab_id", `{"model":{"type":"BPE","vocab":{"a":-1},"merges":[]}}`},
+		{"invalid_merge_no_space", `{"model":{"type":"BPE","vocab":{"a":0},"merges":["ab"]}}`},
+		{"invalid_merge_multi_space", `{"model":{"type":"BPE","vocab":{"a":0},"merges":["a b c"]}}`},
+		{"invalid_merge_array_len", `{"model":{"type":"BPE","vocab":{"a":0},"merges":[["a","b","c"]]}}`},
+		{"invalid_merge_empty_elem", `{"model":{"type":"BPE","vocab":{"a":0},"merges":[["a",""]]}}`},
+		{"invalid_merge_number", `{"model":{"type":"BPE","vocab":{"a":0},"merges":[42]}}`},
+		{"negative_added_id", `{"added_tokens":[{"id":-1,"content":"<x>"}],"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}`},
+		{"empty_added_content", `{"added_tokens":[{"id":1,"content":""}],"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestDigitsPreTokenizerSequence(t *testing.T) {
+	sp := byteToUnicodeStr[' ']
+	vocab := buildByteVocab(
+		sp+sp, sp+sp+sp,
+		"12", "123", "42",
+		"fo", "foo", "ba", "bar",
+	)
+	merges := [][2]string{
+		{sp, sp},
+		{sp + sp, sp},
+		{"1", "2"},
+		{"12", "3"},
+		{"4", "2"},
+		{"f", "o"},
+		{"fo", "o"},
+		{"b", "a"},
+		{"ba", "r"},
+	}
+
+	makeDoc := func(preTok any) *Tokenizer {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"version":       "1.0",
+			"pre_tokenizer": preTok,
+			"model": map[string]any{
+				"type":   "BPE",
+				"vocab":  vocab,
+				"merges": merges,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		tok, err := Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return tok
+	}
+
+	// 1) Sequence([Digits(individual_digits: true), ByteLevel(use_regex: true)])
+	tokIndiv := makeDoc(map[string]any{
+		"type": "Sequence",
+		"pretokenizers": []any{
+			map[string]any{"type": "Digits", "individual_digits": true},
+			map[string]any{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+		},
+	})
+	indivCases := []struct {
+		in   string
+		want []string
+	}{
+		{"   123", []string{"   ", "1", "2", "3"}},
+		{" 42", []string{" ", "4", "2"}},
+		{"foo123bar", []string{"foo", "1", "2", "3", "bar"}},
+	}
+	for _, tc := range indivCases {
+		if got := tokIndiv.preTokenizeSegment(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("Digits(individual_digits:true) preTokenize(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		ids := tokIndiv.Encode(tc.in)
+		if dec := tokIndiv.Decode(ids, false); dec != tc.in {
+			t.Fatalf("Digits(individual_digits:true) round-trip(%q) = %q", tc.in, dec)
+		}
+	}
+	// Verify exact token IDs for "   123": single merged 3-space token + 3 individual digit tokens.
+	id3sp, _ := tokIndiv.TokenToID(sp + sp + sp)
+	id1, _ := tokIndiv.TokenToID("1")
+	id2, _ := tokIndiv.TokenToID("2")
+	id3, _ := tokIndiv.TokenToID("3")
+	if got := tokIndiv.Encode("   123"); !reflect.DeepEqual(got, []int32{id3sp, id1, id2, id3}) {
+		t.Fatalf("Encode(\"   123\") with Digits(individual_digits:true) = %v, want [%d %d %d %d]", got, id3sp, id1, id2, id3)
+	}
+
+	// 2) Sequence([Digits(individual_digits: false), ByteLevel(use_regex: true)])
+	tokGrouped := makeDoc(map[string]any{
+		"type": "Sequence",
+		"pretokenizers": []any{
+			map[string]any{"type": "Digits", "individual_digits": false},
+			map[string]any{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+		},
+	})
+	groupedCases := []struct {
+		in   string
+		want []string
+	}{
+		{"   123", []string{"   ", "123"}},
+		{" 42", []string{" ", "42"}},
+		{"foo123bar", []string{"foo", "123", "bar"}},
+	}
+	for _, tc := range groupedCases {
+		if got := tokGrouped.preTokenizeSegment(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("Digits(individual_digits:false) preTokenize(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	id123, _ := tokGrouped.TokenToID("123")
+	if got := tokGrouped.Encode("   123"); !reflect.DeepEqual(got, []int32{id3sp, id123}) {
+		t.Fatalf("Encode(\"   123\") with Digits(individual_digits:false) = %v, want [%d %d]", got, id3sp, id123)
+	}
+
+	// 3) Sequence([Split(Regex: `\p{N}`), ByteLevel(use_regex: true)])
+	tokSplitDigits := makeDoc(map[string]any{
+		"type": "Sequence",
+		"pretokenizers": []any{
+			map[string]any{"type": "Split", "pattern": map[string]any{"Regex": `\p{N}`}, "behavior": "Isolated", "invert": false},
+			map[string]any{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+		},
+	})
+	if got := tokSplitDigits.preTokenizeSegment("   123"); !reflect.DeepEqual(got, []string{"   ", "1", "2", "3"}) {
+		t.Fatalf("Split(\\p{N})+ByteLevel preTokenize(\"   123\") = %q, want [\"   \" \"1\" \"2\" \"3\"]", got)
+	}
+}
+
+func TestEdgeCasesPrefixSpaceAddedFlagsRepeatedMergeAndInvalidUTF8(t *testing.T) {
+	sp := byteToUnicodeStr[' ']
+	vocab := buildByteVocab("aa", sp+"H", sp+"Hi")
+	raw, err := json.Marshal(map[string]any{
+		"version": "1.0",
+		"added_tokens": []any{
+			map[string]any{"id": int32(len(vocab)), "content": "cat", "single_word": true, "special": false},
+			map[string]any{"id": int32(len(vocab) + 1), "content": "<sep>", "lstrip": true, "rstrip": true, "special": true},
+		},
+		"pre_tokenizer": map[string]any{
+			"type":             "ByteLevel",
+			"add_prefix_space": true,
+			"trim_offsets":     true,
+			"use_regex":        true,
+		},
+		"model": map[string]any{
+			"type":  "BPE",
+			"vocab": vocab,
+			"merges": []any{
+				[]string{"a", "a"},
+				[]string{sp, "H"},
+				[]string{sp + "H", "i"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	tok, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	// add_prefix_space: "Hi" becomes " Hi" -> single merged token sp+"Hi", and " Hi" does not double-space.
+	spHiID, _ := tok.TokenToID(sp + "Hi")
+	if got := tok.Encode("Hi"); !reflect.DeepEqual(got, []int32{spHiID}) {
+		t.Fatalf("add_prefix_space Encode(\"Hi\") = %v, want [%d]", got, spHiID)
+	}
+	if got := tok.Encode(" Hi"); !reflect.DeepEqual(got, []int32{spHiID}) {
+		t.Fatalf("add_prefix_space Encode(\" Hi\") = %v, want [%d]", got, spHiID)
+	}
+
+	// Repeated "aaaa" with single merge ("a","a") -> ["aa", "aa"] (plus leading space from add_prefix_space).
+	aaID, _ := tok.TokenToID("aa")
+	spID, _ := tok.TokenToID(sp)
+	if got := tok.Encode(" aaaa"); !reflect.DeepEqual(got, []int32{spID, aaID, aaID}) {
+		t.Fatalf("repeated merge Encode(\" aaaa\") = %v, want [%d %d %d]", got, spID, aaID, aaID)
+	}
+
+	// SingleWord added token "cat": matches standalone " cat!", must NOT match inside "scatter".
+	catID, _ := tok.TokenToID("cat")
+	catIDs := tok.Encode(" cat!")
+	foundCat := false
+	for _, id := range catIDs {
+		if id == catID {
+			foundCat = true
+		}
+	}
+	if !foundCat {
+		t.Fatalf("expected SingleWord \"cat\" to match in \" cat!\", got %v", catIDs)
+	}
+	for _, id := range tok.Encode("scatter") {
+		if id == catID {
+			t.Fatalf("SingleWord \"cat\" must not match inside \"scatter\"")
+		}
+	}
+
+	// LStrip + RStrip on "<sep>" trims surrounding spaces.
+	sepID, _ := tok.TokenToID("<sep>")
+	sepIDs := tok.Encode("Hi   <sep>   Hi")
+	if !reflect.DeepEqual(sepIDs, []int32{spHiID, sepID, spHiID}) {
+		t.Fatalf("LStrip/RStrip Encode(\"Hi   <sep>   Hi\") = %v, want [%d %d %d]", sepIDs, spHiID, sepID, spHiID)
+	}
+
+	// Invalid UTF-8 bytes in StreamDecoder must emit replacement runes promptly without stalling
+	// and must still decode subsequent valid UTF-8 cleanly.
+	sd := tok.NewStreamDecoder(false)
+	ffID, _ := tok.TokenToID(byteToUnicodeStr[0xFF])
+	f0ID, _ := tok.TokenToID(byteToUnicodeStr[0xF0])
+	spByteID, _ := tok.TokenToID(byteToUnicodeStr[0x20])
+	x80ID, _ := tok.TokenToID(byteToUnicodeStr[0x80])
+	okByteID, _ := tok.TokenToID(byteToUnicodeStr['!'])
+
+	if got := sd.Push(ffID); got != "\uFFFD" {
+		t.Fatalf("StreamDecoder invalid lead 0xFF = %q, want U+FFFD", got)
+	}
+	// 0xF0 is a valid 4-byte prefix (held), then 0x20 invalidates it -> emits U+FFFD + " ".
+	if got := sd.Push(f0ID); got != "" {
+		t.Fatalf("StreamDecoder 0xF0 prefix = %q, want empty", got)
+	}
+	if got := sd.Push(spByteID); got != "\uFFFD " {
+		t.Fatalf("StreamDecoder 0xF0 0x20 = %q, want \"\\uFFFD \"", got)
+	}
+	// Overlong 0xF0 0x80 -> emits two U+FFFD immediately, then valid '!' decodes cleanly.
+	if got := sd.Push(f0ID); got != "" {
+		t.Fatalf("StreamDecoder 0xF0 prefix = %q, want empty", got)
+	}
+	if got := sd.Push(x80ID); got != "\uFFFD\uFFFD" {
+		t.Fatalf("StreamDecoder overlong 0xF0 0x80 = %q, want \"\\uFFFD\\uFFFD\"", got)
+	}
+	if got := sd.Push(okByteID); got != "!" {
+		t.Fatalf("StreamDecoder recovery '!' = %q, want \"!\"", got)
+	}
+	if tail := sd.Flush(); tail != "" {
+		t.Fatalf("expected empty Flush after recovery, got %q", tail)
+	}
+}
