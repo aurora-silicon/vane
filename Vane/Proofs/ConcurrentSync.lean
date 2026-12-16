@@ -6,7 +6,7 @@ import Vane.Proofs.CoreToHwx
 public section
 
 /-!
-# Phase 4 Formalization: Concurrent ANE Multi-Task Synchronization & End-to-End Composition
+# Concurrent ANE Multi-Task Synchronization & End-to-End Composition
 
 Re-exports the concurrency core (`Vane.Proofs.ConcurrentSync.Core`) and proves the
 unbroken end-to-end CoreIR → HWX functional + concurrent safety & serializability theorem
@@ -28,7 +28,7 @@ open Vane.Spec.ConcurrentMachine
 open Vane.Proofs
 
 -- ============================================================================
--- 9. Deliverable 3.6: End-to-End CoreIR → Concurrent HWX Soundness Composition
+-- End-to-End CoreIR → Concurrent HWX Soundness Composition
 -- ============================================================================
 
 /-- Unbroken end-to-end CoreIR → HWX soundness combining exact fp16 functional semantics
@@ -51,7 +51,7 @@ theorem e2e_core_to_hwx_concurrent_sound : S_e2e_core_to_hwx_concurrent := by
     · intro tr stEnd hTr hDone
       exact concurrent_trace_serializable fps (Or.inr hHaz) hExt tr stEnd hTr hDone
 
-/-- Unfolded form of `e2e_core_to_hwx_concurrent_sound` (registered in `Test/Audit.lean`). -/
+/-- Unfolded form of `e2e_core_to_hwx_concurrent_sound`. -/
 theorem s_e2e_core_to_hwx_concurrent_unfolded :
     ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
       (stripMode : StripMode) (allowW : Bool)

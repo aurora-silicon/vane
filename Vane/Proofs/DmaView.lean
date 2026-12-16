@@ -15,7 +15,7 @@ open Vane.View
 open Vane.Verify
 
 -- ============================================================================
--- 13. Milestone 5C view layouts, groupCode bounds, prefix partitions & S5 coverage
+-- DMA view layouts, groupCode bounds, prefix partitions & S5 coverage
 -- ============================================================================
 
 theorem neViewCommonLayout_valid : (validateWordLayout neViewCommonLayout).isOk = true := rfl

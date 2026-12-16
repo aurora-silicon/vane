@@ -261,7 +261,7 @@ theorem inRows3x3_eq_max (h s pt ho th : Nat)
       exact Nat.le_antisymm (Nat.max_le.mpr ⟨h0Le, h1Le⟩) hLinLe
 
 -- ============================================================================
--- 6. Milestone 3 safety invariants (PE anti-hang, 128B LUT alignment, peTile packing)
+-- PE & NE activation safety invariants (PE anti-hang, 128B LUT alignment, peTile packing)
 -- ============================================================================
 
 /-- PE anti-hang channel stride invariant: rounding width up to 8 never violates the
@@ -362,7 +362,7 @@ theorem validateNeActTiling_bounds
 
 
 -- ============================================================================
--- 10. Milestone 5A spatial H-strip padding & surface row-window safety theorems
+-- Spatial H-strip padding & surface row-window safety theorems
 -- ============================================================================
 
 /-- For stride-1 3x3 asymmetric vertical strip padding `(pt, pb)` with `pt, pb <= 1`
@@ -416,7 +416,7 @@ theorem surface_row_window_no_bleed_and_bounds
   exact Nat.add_le_add_left hPlane _
 
 -- ============================================================================
--- 11. Milestone 5B pooling & reduction layouts, row bounds, and axis conservation
+-- Pooling & reduction layouts, row bounds, and axis conservation
 -- ============================================================================
 
 theorem peReduceOpLayout_valid : (validateWordLayout peReduceOpLayout).isOk = true := rfl
@@ -476,7 +476,7 @@ theorem peReduceAxes_product (c h : Nat) (rc rh : Bool) :
     · simp only [hgt, ↓reduceIte, Nat.one_mul]; exact Nat.mul_comm h c
 
 -- ============================================================================
--- 12. Milestone 6A declarative TargetProfile universal invariants
+-- Declarative TargetProfile universal invariants
 -- ============================================================================
 
 theorem target_profile_cpuSubtype_roundtrip (t : Target) :

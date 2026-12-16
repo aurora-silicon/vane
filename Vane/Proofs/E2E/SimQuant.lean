@@ -801,7 +801,7 @@ theorem lowerCastQuantToInt64_sim
         hQInit, hFmt, hOpset4, pure, Except.pure, spec, vals]
     obtain ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hDeqRel', hNNRest⟩ :=
       ih ((outName, spec) :: int64Inits) nextVid mp deqMp acc envOnnx deqEnv envCore
-        (by simpa [outName, spec, vals] using hTail) hRel hDeqRel hInit
+        hTail hRel hDeqRel hInit
     refine ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, ?_, hOnnxRest, hRel', hDeqRel', hNNRest⟩
     unfold evalOnnxNodes
     simp only [bind, Except.bind, hEvalNd]

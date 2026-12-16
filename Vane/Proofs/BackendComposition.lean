@@ -52,7 +52,7 @@ private theorem reach_both_of_iff {R : Array VerifiedTaskFootprint → Nat → N
       ((congrArg sel (Sync.cleanupFootprints_preserves_buildHBReachTables fps)).symm ▸ hReach)⟩
 
 -- ============================================================================
--- 24. End-to-End Milestone C3 Compiler-to-Verifier Soundness Composition
+-- End-to-End Compiler-to-Verifier Soundness Composition
 -- ============================================================================
 
 /-- Pillar 1 end-to-end: for ANY `WellFormed` `HighOp` graph `g` (with standard BN/LN output arity),

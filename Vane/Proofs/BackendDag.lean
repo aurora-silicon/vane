@@ -16,7 +16,7 @@ import Vane.Proofs.ProofHelpers
 public section
 
 /-!
-# Verified Translation Validation soundness for C2 multi-task PE + NE Act + NE View + NE MatMul DAG compilation
+# Verified Translation Validation soundness for multi-task PE + NE Act + NE View + NE MatMul DAG compilation
 
 Proves `Vane.Proofs.backend_dag_sound : Vane.Spec.S_c2_dag` (and `Vane.Proofs.s_c2_dag_unfolded`)
 by composing:
@@ -5038,7 +5038,7 @@ theorem compileAneProgram_multi_dag_validated
   · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
   · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
 
-/-- End-to-end soundness of C2's `compileAneProgram` for multi-task PE + NE Act DAGs. -/
+/-- End-to-end soundness of `compileAneProgram` for multi-task PE + NE Act DAGs. -/
 theorem backend_dag_sound : Vane.Spec.S_c2_dag := by
   intro aneIn stripMode allowW aneOut cm hComp htot hDag xs
   have hVal := compileAneProgram_multi_dag_validated aneIn stripMode allowW aneOut cm hComp htot
@@ -5046,7 +5046,7 @@ theorem backend_dag_sound : Vane.Spec.S_c2_dag := by
     validateMultiDagHwx_sound aneIn cm.hwx cm.info true _ hExtM hVal xs
       (fun hT => absurd (hNoNorm.symm.trans hT) Bool.false_ne_true)
 
-/-- Unfolded form of `backend_dag_sound` (registered in `Test/Audit.lean`). -/
+/-- Unfolded form of `backend_dag_sound`. -/
 theorem s_c2_dag_unfolded :
     ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
       (aneOut : AneProgram) (cm : CompiledMachineProgram),

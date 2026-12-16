@@ -179,8 +179,8 @@ def unpackCodeLSB (width : Nat) (bytes : ByteArray) (i : Nat) : UInt8 :=
       let bIdx := g / 8
       let r := g % 8
       let bit :=
-        if h : bIdx < bytes.data.size then
-          ((bytes.data[bIdx].toNat >>> r) &&& 1) <<< k'
+        if h : bIdx < bytes.size then
+          ((bytes[bIdx].toNat >>> r) &&& 1) <<< k'
         else 0
       go k' (acc ||| bit)
   (go width 0).toUInt8

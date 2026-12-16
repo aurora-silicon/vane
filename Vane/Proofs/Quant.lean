@@ -214,8 +214,8 @@ private theorem testBit_unpackCodeLSB_go (w : Nat) (bytes : ByteArray) (i : Nat)
       (unpackCodeLSB.go w bytes i k acc).testBit m =
       (acc.testBit m ||
         (decide (m < k) &&
-          if h : (i * w + m) / 8 < bytes.data.size then
-            bytes.data[(i * w + m) / 8].toNat.testBit ((i * w + m) % 8)
+          if h : (i * w + m) / 8 < bytes.size then
+            bytes[(i * w + m) / 8].toNat.testBit ((i * w + m) % 8)
           else false)) := by
   intro k
   induction k with
@@ -259,12 +259,12 @@ theorem unpackBitsLSB_packBitsLSB (w : Nat) (hw1 : 1 ≤ w) (hw8 : w ≤ 8) (cod
       have hgLt : i * w + m < codes.size * w :=
         Nat.lt_of_lt_of_le (Nat.add_lt_add_left hm _)
           (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right w hi)
-      have hbLt : (i * w + m) / 8 < (packBitsLSB w codes).data.size := by
-        simp only [packBitsLSB, Array.size_ofFn, packedByteCount]
+      have hbLt : (i * w + m) / 8 < (packBitsLSB w codes).size := by
+        simp only [packBitsLSB, ByteArray.size, Array.size_ofFn, packedByteCount]
         have hdiv := Nat.div_le_div_right (c := 8) (Nat.add_le_add_right hgLt 7)
         rwa [Nat.add_div_right _ (Nat.zero_lt_succ 7)] at hdiv
       rw [dite_eq_left hbLt]
-      have hget : (packBitsLSB w codes).data[(i * w + m) / 8]'hbLt =
+      have hget : (packBitsLSB w codes)[(i * w + m) / 8]'hbLt =
                   packByteLSB w codes ((i * w + m) / 8) := Array.getElem_ofFn _
       rw [hget, testBit_packByteLSB w codes ((i * w + m) / 8) ((i * w + m) % 8)
         (Nat.mod_lt _ (Nat.zero_lt_succ 7)), Nat.div_add_mod _ 8]

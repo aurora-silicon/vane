@@ -1962,7 +1962,7 @@ theorem compileAneProgram_strict_validated
   · exact Or.inr (Or.inl ⟨hA, hS, hV⟩)
   · exact Or.inr (Or.inr ⟨hA, hS, hV⟩)
 
-/-- End-to-end soundness of C2's `compileAneProgram` with Spatial H-Strip Splitting
+/-- End-to-end soundness of `compileAneProgram` with Spatial H-Strip Splitting
     (`StripMode.off`, `StripMode.fixed`, `StripMode.auto`, `stripAxis = 2`, `stripCount ≥ 1`). -/
 theorem backend_strip_dag_sound : Vane.Spec.S_c2_strip_dag := by
   intro aneIn stripMode allowW aneOut cm hComp hAxis hGe1 htot hDag xs
@@ -1978,7 +1978,7 @@ theorem backend_strip_dag_sound : Vane.Spec.S_c2_strip_dag := by
     exact multiDag_sound_to_single hDag xs fun hExtM _ =>
       validateMultiStripDagHwx_sound aneIn aneOut cm.hwx cm.info true _ hExtM hStripVal xs
 
-/-- Unfolded monomorphic form of `backend_strip_dag_sound` (registered in `Test/Audit.lean`). -/
+/-- Unfolded monomorphic form of `backend_strip_dag_sound`. -/
 theorem s_c2_strip_dag_unfolded :
     ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
       (aneOut : AneProgram) (cm : CompiledMachineProgram),
@@ -2279,8 +2279,7 @@ theorem e2e_core_to_hwx_strip_concurrent_sound : Vane.Spec.S_e2e_core_to_hwx_str
     exact e2e_core_to_hwx_strip_donated_aux g2 opts stripMode allowW aneProg aneOut cm
       summary fps hCore hLower hComp hAxis hFp env yCore hev2
 
-/-- Unfolded monomorphic form of `e2e_core_to_hwx_strip_concurrent_sound`
-    (registered in `Test/Audit.lean`). -/
+/-- Unfolded monomorphic form of `e2e_core_to_hwx_strip_concurrent_sound`. -/
 theorem s_e2e_core_to_hwx_strip_concurrent_unfolded :
     ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
       (stripMode : StripMode) (allowW : Bool)
@@ -2327,8 +2326,7 @@ theorem e2e_strict_verified_concurrent_sound : Vane.Spec.S_e2e_strict_verified_c
   exact ⟨hCore, summary, fps, hFp, hSz, hScratchFresh, hDonEq, fun env ysCore hN hE hEv0 =>
     hRun env ysCore hN hE (e2e_strict_core_pipeline hwf0 hEv0)⟩
 
-/-- Unfolded monomorphic form of `e2e_strict_verified_concurrent_sound`
-    (registered in `Test/Audit.lean`). -/
+/-- Unfolded monomorphic form of `e2e_strict_verified_concurrent_sound`. -/
 theorem s_e2e_strict_verified_concurrent_unfolded :
     ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
       (stripMode : StripMode) (allowW : Bool)
@@ -2383,8 +2381,7 @@ theorem e2e_strict_verified_ane_concurrent_sound : Vane.Spec.S_e2e_strict_verifi
   exact ⟨yHwx, fun _ _ hTr hDone => runProgramConcurrentDonated_eq_runProgram hDon hFp hRun
     (strict_donated_cellNone hExtA hDon hFp hHwxEq) hTr hDone, hHwxEq⟩
 
-/-- Unfolded monomorphic form of `e2e_strict_verified_ane_concurrent_sound`
-    (registered in `Test/Audit.lean`). -/
+/-- Unfolded monomorphic form of `e2e_strict_verified_ane_concurrent_sound`. -/
 theorem s_e2e_strict_verified_ane_concurrent_unfolded :
     ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
       (aneOut : AneProgram) (cm : CompiledMachineProgram),
@@ -2422,8 +2419,7 @@ theorem e2e_strict_verified_core_direct_concurrent_sound :
   fun g opts stripMode allowW aneProg aneOut cm _ hLower hComp =>
     e2e_strict_core_direct_aux g opts stripMode allowW aneProg aneOut cm hLower hComp
 
-/-- Unfolded monomorphic form of `e2e_strict_verified_core_direct_concurrent_sound`
-    (registered in `Test/Audit.lean`). -/
+/-- Unfolded monomorphic form of `e2e_strict_verified_core_direct_concurrent_sound`. -/
 theorem s_e2e_strict_verified_core_direct_concurrent_unfolded :
     ∀ (g : SSAGraph CoreOp) (opts : LayoutSelectOptions)
       (stripMode : StripMode) (allowW : Bool)

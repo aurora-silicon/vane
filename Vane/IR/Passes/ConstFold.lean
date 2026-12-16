@@ -55,8 +55,8 @@ private def transposeFp16Bytes (shape : Array Nat) (perm : Array Nat) (bs : Byte
     let inCoords := (List.range shList.length).map fun a =>
       outCoords.getD (inv.getD a 0) 0
     let fIdx := flatIndex shList inCoords
-    let lo := bs.data.getD (2 * fIdx) 0
-    let hi := bs.data.getD (2 * fIdx + 1) 0
+    let lo := bs.get! (2 * fIdx)
+    let hi := bs.get! (2 * fIdx + 1)
     out := out.push lo |>.push hi
   return some out
 
