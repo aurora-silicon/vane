@@ -45,6 +45,7 @@ public import Vane.Backend.MemoryPlan
 public import Vane.Backend.ValidatePe
 public import Vane.Backend.ValidateNeAct
 public import Vane.Backend.ValidateDag
+public import Vane.Backend.Validate2DStripDag
 public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag
 public import Vane.Backend.SyncAndEmit

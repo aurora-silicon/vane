@@ -5,9 +5,9 @@ import all Vane.Backend.ValidateDag
 import Vane.Proofs.CompileGate
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.StripHelpers
 import Vane.Proofs.BackendDag
 import Vane.Proofs.BackendWStripDag
+import Vane.Proofs.Backend2DStripDag
 import Vane.Proofs.ConcurrentSync.Core
 import Vane.Proofs.CoreToHwx
 import Vane.Proofs.DonatedConcurrent
@@ -1784,6 +1784,7 @@ private theorem validateMultiStripLoop_sound
 
 private theorem multiStrip_unpack_header
     {aneIn aneOut : AneProgram} {hwx : ByteArray} {info : HwxInfo} {strict : Bool} {desc : MultiDagAneDesc}
+    (hNo2D : ¬(aneOut.stripWidth > 0))
     (hDesc : extractMultiDagAne? aneIn = some desc)
     (hVal : validateMultiStripDagHwx aneIn aneOut hwx info strict = .ok ()) :
     ∃ (out0Spec : DagAneOutput) (text : ByteArray) (tasks : Array DecodedTask) (out0 : ValidatedSurface)
@@ -1802,7 +1803,7 @@ private theorem multiStrip_unpack_header
       initStripInputMap out0Spec.dims.h out0Spec.dims.w (info.surfaces.filter (·.direction == .input)).toList desc.inputs.toList = .ok inMap ∧
       validateMultiStripLoop hwx info out0 desc radii inMap (lastInStripUseOf desc.nodes.toList)
         out0Spec.dims.h out0Spec.dims.w aneOut.stripHeight aneOut.stripCount tasks.size 0 0 tasks.toList = .ok () := by
-  unfold validateMultiStripDagHwx at hVal; rw [hDesc] at hVal; dsimp only at hVal
+  unfold validateMultiStripDagHwx at hVal; simp only [hNo2D, ↓reduceIte, hDesc] at hVal
   apply ebind_g hVal; clear hVal; intro hNoSt hVal
   apply ebind_g hVal; clear hVal; intro hInLe3B hVal
   apply ebind_g3 hVal; clear hVal; intro _ _ hOutGe1B hVal; apply ebind_g hVal; clear hVal; intro hOutNdB hVal
@@ -1843,46 +1844,49 @@ theorem validateMultiStripDagHwx_sound
         (col : Fin desc.outputs[oi].dims.w),
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) y ch r col =
           some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
-  rcases multiStrip_unpack_header hDesc hVal with
-    ⟨out0Spec, text, tasks, out0, inMap, radii, hNoSt, hInLe3, hOutGe1, hFullGt1, hSCountEq, hOutNd,
-     hAllOutsHW, hSlice, hDecode, hTGe, hInSz, hOutsEq, hInNdB, hOutNdSB, hInMap, hLoop⟩
-  rw [hwxInputSurfaces_eq_inputSurfaces_of_static_empty desc hNoSt
-    (Nat.le_trans (Array.size_filter_le ..) hInLe3) xs]
-  have hAllNone : ∀ inp ∈ desc.inputs.toList, inp.staticData? = none := fun inp hm => by
-    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
-    exact all_not_static_of_static_empty_sd hNoSt ⟨i, by simpa using hi⟩
-  rcases initStripInputMap_props out0Spec.dims.h out0Spec.dims.w hAllNone hInMap with ⟨hSpans, hInMapMem⟩
-  obtain ⟨xs', _, hSurfEq, hInitEq⟩ := castInps_of_static_empty_sd hNoSt xs
-  have hDescSurfEq : desc.inputSurfaces xs =
-      Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) := hSurfEq
-  have hDescInitEq : initMultiDagEnv desc xs =
-      List.ofFn (fun i : Fin desc.inputs.size => ((desc.inputs[i]'i.isLt).id, (⟨(desc.inputs[i]'i.isLt).dims, xs' i⟩ : DagVal))) := hInitEq
-  let st0 : ProgState := {
-    inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
-    outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
-    l2 := #[], scratch := #[]
-  }
-  rcases extractMultiDagAne_valid hDesc with ⟨_, _, _, _, hIdNd, hInPos, envFinal, hNodesV, hOutsSpec⟩
-  rcases evalDagNodes_valid (initMultiDagEnv_shapesMatch desc xs) hNodesV with ⟨vEnvOut, hEvOut, hShapesOut⟩
-  rcases validateMultiStripLoop_sound hFullGt1 hOutGe1 hSCountEq hOutNd
-      (fun j => (hAllOutsHW j).1) (fun j => (hOutsSpec (desc.outputs[j]'j.isLt) (Array.getElem_mem_toList j.isLt)).1)
-      hNodesV hEvOut aneOut.stripCount 0 0 tasks.toList st0 (Nat.sub_zero _).symm
-      (by
-        dsimp only [st0]; rw [hDescSurfEq, hDescInitEq]
-        exact strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
-      ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutsEq, Array.map_singleton],
-        fun _ _ _ _ _ _ hCond => by have h0 := hCond.elim id And.right; rw [Nat.zero_mul, Nat.min_zero] at h0; exact absurd h0 (Nat.not_lt_zero _)⟩ hLoop with
-    ⟨stFinal, hRunAll, ⟨y, hyEq, hAllRows⟩⟩
-  rw [Nat.min_eq_left (hSCountEq ▸ ceilDiv_mul_ge hOutGe1)] at hAllRows
-  refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdSB
-      (by rw [hDescSurfEq, Array.size_ofFn, hInSz])
-      (by rw [hDescSurfEq]; exact all_inputSurf_size_eq (xs := xs') hInSz hSpans) hRunAll hyEq, fun oi ch r col => ?_⟩
-  rcases hShapesOut (desc.outputs[oi]'oi.isLt).id (desc.outputs[oi]'oi.isLt).dims
-    (hOutsSpec (desc.outputs[oi]'oi.isLt) (Array.getElem_mem_toList oi.isLt)).2 with ⟨tOut, htOutLu⟩
-  have hEvalEq : desc.evalTensor xs oi = some tOut := by
-    unfold MultiDagAneDesc.evalTensor; rw [hEvOut]; dsimp only; rw [htOutLu]; simp only [↓reduceDIte]
-  rw [show desc.eval (extractMultiDagAne_valid hDesc) xs oi = tOut by unfold MultiDagAneDesc.eval; simp only [hEvalEq, Option.get_some]]
-  exact hAllRows oi tOut htOutLu ch r col (Or.inl ((hAllOutsHW oi).1 ▸ r.isLt))
+  by_cases h2d : aneOut.stripWidth > 0
+  · unfold validateMultiStripDagHwx at hVal; simp only [h2d, ↓reduceIte] at hVal
+    exact validate2DStripDagHwx_sound aneIn aneOut hwx info strict desc hDesc hVal xs
+  · rcases multiStrip_unpack_header h2d hDesc hVal with
+      ⟨out0Spec, text, tasks, out0, inMap, radii, hNoSt, hInLe3, hOutGe1, hFullGt1, hSCountEq, hOutNd,
+       hAllOutsHW, hSlice, hDecode, hTGe, hInSz, hOutsEq, hInNdB, hOutNdSB, hInMap, hLoop⟩
+    rw [hwxInputSurfaces_eq_inputSurfaces_of_static_empty desc hNoSt
+      (Nat.le_trans (Array.size_filter_le ..) hInLe3) xs]
+    have hAllNone : ∀ inp ∈ desc.inputs.toList, inp.staticData? = none := fun inp hm => by
+      obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
+      exact all_not_static_of_static_empty_sd hNoSt ⟨i, by simpa using hi⟩
+    rcases initStripInputMap_props out0Spec.dims.h out0Spec.dims.w hAllNone hInMap with ⟨hSpans, hInMapMem⟩
+    obtain ⟨xs', _, hSurfEq, hInitEq⟩ := castInps_of_static_empty_sd hNoSt xs
+    have hDescSurfEq : desc.inputSurfaces xs =
+        Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) := hSurfEq
+    have hDescInitEq : initMultiDagEnv desc xs =
+        List.ofFn (fun i : Fin desc.inputs.size => ((desc.inputs[i]'i.isLt).id, (⟨(desc.inputs[i]'i.isLt).dims, xs' i⟩ : DagVal))) := hInitEq
+    let st0 : ProgState := {
+      inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
+      outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
+      l2 := #[], scratch := #[]
+    }
+    rcases extractMultiDagAne_valid hDesc with ⟨_, _, _, _, hIdNd, hInPos, envFinal, hNodesV, hOutsSpec⟩
+    rcases evalDagNodes_valid (initMultiDagEnv_shapesMatch desc xs) hNodesV with ⟨vEnvOut, hEvOut, hShapesOut⟩
+    rcases validateMultiStripLoop_sound hFullGt1 hOutGe1 hSCountEq hOutNd
+        (fun j => (hAllOutsHW j).1) (fun j => (hOutsSpec (desc.outputs[j]'j.isLt) (Array.getElem_mem_toList j.isLt)).1)
+        hNodesV hEvOut aneOut.stripCount 0 0 tasks.toList st0 (Nat.sub_zero _).symm
+        (by
+          dsimp only [st0]; rw [hDescSurfEq, hDescInitEq]
+          exact strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
+        ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutsEq, Array.map_singleton],
+          fun _ _ _ _ _ _ hCond => by have h0 := hCond.elim id And.right; rw [Nat.zero_mul, Nat.min_zero] at h0; exact absurd h0 (Nat.not_lt_zero _)⟩ hLoop with
+      ⟨stFinal, hRunAll, ⟨y, hyEq, hAllRows⟩⟩
+    rw [Nat.min_eq_left (hSCountEq ▸ ceilDiv_mul_ge hOutGe1)] at hAllRows
+    refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdSB
+        (by rw [hDescSurfEq, Array.size_ofFn, hInSz])
+        (by rw [hDescSurfEq]; exact all_inputSurf_size_eq (xs := xs') hInSz hSpans) hRunAll hyEq, fun oi ch r col => ?_⟩
+    rcases hShapesOut (desc.outputs[oi]'oi.isLt).id (desc.outputs[oi]'oi.isLt).dims
+      (hOutsSpec (desc.outputs[oi]'oi.isLt) (Array.getElem_mem_toList oi.isLt)).2 with ⟨tOut, htOutLu⟩
+    have hEvalEq : desc.evalTensor xs oi = some tOut := by
+      unfold MultiDagAneDesc.evalTensor; rw [hEvOut]; dsimp only; rw [htOutLu]; simp only [↓reduceDIte]
+    rw [show desc.eval (extractMultiDagAne_valid hDesc) xs oi = tOut by unfold MultiDagAneDesc.eval; simp only [hEvalEq, Option.get_some]]
+    exact hAllRows oi tOut htOutLu ch r col (Or.inl ((hAllOutsHW oi).1 ▸ r.isLt))
 
 /-- When `validateMultiStripDagHwx` succeeds with `strict = true`, `aneIn` is guaranteed to be a
     `MultiDagAneProgram`. -/
@@ -1891,9 +1895,12 @@ theorem validateMultiStripDagHwx_strict_extract
     (hVal : validateMultiStripDagHwx aneIn aneOut hwx info true = .ok ()) :
     MultiDagAneProgram aneIn := by
   unfold validateMultiStripDagHwx at hVal
-  cases hExt : extractMultiDagAne? aneIn with
-  | none => rw [hExt] at hVal; cases hVal
-  | some _ => simp only [MultiDagAneProgram, hExt, Option.isSome_some]
+  by_cases h2d : aneOut.stripWidth > 0
+  · simp only [h2d, ↓reduceIte] at hVal; exact validate2DStripDagHwx_strict_extract hVal
+  · simp only [h2d, ↓reduceIte] at hVal
+    cases hExt : extractMultiDagAne? aneIn with
+    | none => rw [hExt] at hVal; cases hVal
+    | some _ => simp only [MultiDagAneProgram, hExt, Option.isSome_some]
 
 -- ============================================================================
 -- 5. `compileAneProgram` Strip Gate & End-to-End Theorems

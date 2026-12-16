@@ -28,19 +28,23 @@ open Vane.Ane
 /-- Dense buffer identifier in `MachineProgram.buffers`. -/
 abbrev BufferId := Nat
 
-/-- Optional horizontal row-band window on a full-frame network surface (`fullH == 0` means full frame). -/
+/-- Optional 2D sub-rectangle window on a full-frame network surface (`fullH == 0` / `fullW == 0` means full extent). -/
 structure SurfaceWindow where
   rowOffset : Nat := 0
   fullH : Nat := 0
+  colOffset : Nat := 0
+  fullW : Nat := 0
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Compute `(baseOff, rowStride, planeStride, exactExtent)` for a `P = 1` surface DMA access. -/
 def surfaceDmaWindow (win : SurfaceWindow) (c h w : Nat) : Nat × Nat × Nat × Nat :=
   let effFullH := if win.fullH == 0 then h else win.fullH
-  let rowStride := alignUp (2 * w) 64
+  let effFullW := if win.fullW == 0 then w else win.fullW
+  let rowStride := alignUp (2 * effFullW) 64
   let planeStride := effFullH * rowStride
-  let baseOff := win.rowOffset * rowStride
-  let extent := if c == 0 || h == 0 then 0 else (c - 1) * planeStride + h * rowStride
+  let baseOff := win.rowOffset * rowStride + 2 * win.colOffset
+  let rowBytes := alignUp (2 * w) 64
+  let extent := if c == 0 || h == 0 then 0 else (c - 1) * planeStride + (h - 1) * rowStride + rowBytes
   (baseOff, rowStride, planeStride, extent)
 
 /-- Explicit physical memory space and optional zero-copy subview aliasing for a buffer. -/
@@ -89,7 +93,7 @@ def resolveBufferStorageAux (buffers : Array BufferStorage) (fuel : Nat) (bid : 
     match buffers[bid]? with
     | none => .error s!"buffer %{bid}: out of bounds (buffer count = {buffers.size})"
     | some (.surface idx dir slot sh win) =>
-      let effWin := if winOverride.fullH > 0 then winOverride else win
+      let effWin := if winOverride.fullH > 0 || winOverride.fullW > 0 then winOverride else win
       .ok (.surface idx dir slot accOff effWin sh)
     | some (.l2 base bytes _) =>
       if accOff != 0 then
@@ -99,7 +103,7 @@ def resolveBufferStorageAux (buffers : Array BufferStorage) (fuel : Nat) (bid : 
     | some (.dramScratch off bytes _) =>
       .ok (.dramScratch (off + accOff) bytes)
     | some (.subview parent subOff _ subWin) =>
-      let effWin := if winOverride.fullH > 0 then winOverride else subWin
+      let effWin := if winOverride.fullH > 0 || winOverride.fullW > 0 then winOverride else subWin
       resolveBufferStorageAux buffers fuel' parent (accOff + subOff) effWin
 
 /-- Resolve a `BufferId` through zero-copy `subview` aliases to its concrete physical storage. -/
@@ -226,6 +230,7 @@ structure MachineTask where
   liveL2Mask : UInt32 := 0
   sync : TaskSyncInfo := {}
   extProducerTask : Option Nat := none
+  src1L2Win : SurfaceWindow := {}
   deriving Inhabited
 
 /-- Explicit auditable memory-plan witness produced by `Backend/MemoryPlan.lean`. -/

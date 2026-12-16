@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Vane.IR.Passes.ViewSimplify
 import Vane.Backend.LayoutSelect
+import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
 
 open Vane.Binary
@@ -505,6 +506,286 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let badHeightHwx ← putU32LE badHeightHwx houtOff3 (origHout3 + 1)
     expectStripRejectedWith "corrupted strip output height" "dims"
       prog aneOut badHeightHwx cm.info
+  ))
+
+  -- 7. Positive 2D (W x H) strip cascade E2E tests (3x3 dense + 3x3 dw + 1x1 & PE/skip/NE-Act) on H16 & H17
+  tasks := tasks.push (fun () => checkOk "v2-2d-strip-dag positive: multi-channel 2D (W x H) strip cascades (conv3x3+dw+1x1 & residual skip) bit-for-bit vs dagAneSem on H16 & H17" (do
+    let check2D (label : String) (aneIn : AneProgram) (wStep hOut seed : Nat) :
+        Except String (AneProgram × CompiledMachineProgram) := do
+      let (hFull, wFull, radii, maxTasks) ← Vane.Backend.Cascade.checkHStripEligible aneIn
+      let aneCasc ← Vane.Backend.Cascade.unroll2DStripCascade aneIn hFull wFull radii maxTasks wStep hOut
+      let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
+      if mp.scratchBytes != 0 then
+        throw s!"{label}: expected 0 B scratch, got {mp.scratchBytes} B"
+      let cm ← syncAndEmit mp
+      let (aneOut, cm) ← finalizeAneCompile aneIn aneCasc cm
+      if aneOut.stripAxis != 2 || aneOut.stripWidth != wStep || aneOut.stripHeight != hOut then
+        throw s!"{label}: unexpected strip metadata axis={aneOut.stripAxis} w={aneOut.stripWidth} h={aneOut.stripHeight}"
+      validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true
+      if h : DagAneProgram aneIn then
+        let xs := mkDagInputs aneIn h seed
+        let inSurfs := dagAneInputSurfaces aneIn h xs
+        let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+        if outSurfs.size != 1 then
+          throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+        let y := outSurfs[0]!
+        let d := dagAneOutDims aneIn h
+        for ch in [:d.c] do
+          for r in [:d.h] do
+            for col in [:d.w] do
+              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                let got := elem d y ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩
+                let want := some (dagAneSem aneIn h xs ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨col, hc.2.2⟩)
+                if got != want then
+                  throw s!"{label}: runProgram mismatch at (c={ch}, r={r}, w={col}): got={repr got}, want={repr want}"
+        let inBytes := inSurfs.map bytesOfSurface
+        let outBytesArr ← Machine.runBytes cm.hwx inBytes
+        if outBytesArr.size != 1 then
+          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+        let wantBytes := expectedDagBytes aneIn h xs
+        if outBytesArr[0]! != wantBytes then
+          throw s!"{label}: Machine.runBytes mismatch vs dagAneSem"
+        pure (aneOut, cm)
+      else
+        throw s!"{label}: input aneIn does not satisfy DagAneProgram"
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      let dIn : TensorDims := { c := 4, h := 9, w := 80 }
+      let dMid : TensorDims := { c := 6, h := 9, w := 80 }
+      let dOut : TensorDims := { c := 4, h := 9, w := 80 }
+      let w0 := mkF16Bytes (6 * 4 * 9) 91
+      let b0 := mkF16Bytes 6 92
+      let w1 := mkF16Bytes (6 * 1 * 9) 93
+      let b1 := mkF16Bytes 6 94
+      let w2 := mkF16Bytes (4 * 6 * 1) 95
+      let b2 := mkF16Bytes 4 96
+      let conv2dProg : AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", mkTy dIn)]
+          nodes := #[
+            { name := "c3x3_dense",
+              op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
+              inputs := #[0], outputs := #[(1, mkTy dMid)] },
+            { name := "c3x3_dw",
+              op := .neConv 3 3 1 1 .same .depthwise 6 6 (.fp16 w1) (some b1) (.lut .relu6) none 0 "c1",
+              inputs := #[1], outputs := #[(2, mkTy dMid)] },
+            { name := "c1x1_proj",
+              op := .neConv 1 1 1 1 .same .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
+              inputs := #[2], outputs := #[(3, mkTy dOut)] }
+          ]
+          outputs := #[3]
+        }
+      }
+      checks := checks.push fun () => do
+        let (aneOut, cm) ← check2D s!"{tgt.name}/2d-conv-w64-h4" conv2dProg 64 4 101
+        if aneOut.stripCount != 6 || cm.verifySummary.total != 18 then
+          throw s!"{tgt.name}/2d-conv-w64-h4: expected stripCount=6 total=18, got {aneOut.stripCount}/{cm.verifySummary.total}"
+        -- 3-column interior-column test (both leftCrop > 0 and right halo) + 1px odd right-tail test
+        let mkConvW (w : Nat) : AneProgram := {
+          graph := {
+            target := tgt
+            inputs := #[(0, "x", mkTy { c := 4, h := 5, w := w })]
+            nodes := #[
+              { name := "c3x3_dense",
+                op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
+                inputs := #[0], outputs := #[(1, mkTy { c := 6, h := 5, w := w })] },
+              { name := "c1x1_proj",
+                op := .neConv 1 1 1 1 .valid .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
+                inputs := #[1], outputs := #[(2, mkTy { c := 4, h := 5, w := w })] }
+            ]
+            outputs := #[2]
+          }
+        }
+        let (ane3c, cm3c) ← check2D s!"{tgt.name}/2d-conv-3col-w144" (mkConvW 144) 64 3 102
+        if ane3c.stripCount != 6 || cm3c.verifySummary.total != 12 then
+          throw s!"{tgt.name}/2d-conv-3col-w144: expected stripCount=6 total=12, got {ane3c.stripCount}/{cm3c.verifySummary.total}"
+        let (ane1px, cm1px) ← check2D s!"{tgt.name}/2d-conv-1px-tail-w65" (mkConvW 65) 64 3 103
+        if ane1px.stripCount != 4 || cm1px.verifySummary.total != 8 then
+          throw s!"{tgt.name}/2d-conv-1px-tail-w65: expected stripCount=4 total=8, got {ane1px.stripCount}/{cm1px.verifySummary.total}"
+        pure ()
+
+      -- Residual skip + PE + NE Act + 1x1 output under 2D strip (non-dividing W=80, H=7)
+      let dSkip : TensorDims := { c := 4, h := 7, w := 80 }
+      let tySkip := mkTy dSkip
+      let w3s := mkF16Bytes (4 * 4 * 9) 103
+      let b3s := mkF16Bytes 4 104
+      let w1s := mkF16Bytes (4 * 4 * 1) 105
+      let skip2dProg : AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", tySkip)]
+          nodes := #[
+            { name := "c3",
+              op := .neConv 3 3 1 1 .same .dense 4 4 (.fp16 w3s) (some b3s) .relu none 0 "s0",
+              inputs := #[0], outputs := #[(1, tySkip)] },
+            { name := "pe_abs", op := .pe (.unary .abs) none, inputs := #[1], outputs := #[(2, tySkip)] },
+            { name := "res_add", op := .pe (.binary .add false) none, inputs := #[2, 0], outputs := #[(3, tySkip)] },
+            { name := "out_1x1",
+              op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 w1s) (some b3s) (.lut .relu6) none 0 "s3",
+              inputs := #[3], outputs := #[(4, tySkip)] }
+          ]
+          outputs := #[4]
+        }
+      }
+      checks := checks.push fun () => do
+        let (aneOut, cm) ← check2D s!"{tgt.name}/2d-skip-w64-h3" skip2dProg 64 3 107
+        if aneOut.stripCount != 6 || cm.verifySummary.total != 24 then
+          throw s!"{tgt.name}/2d-skip-w64-h3: expected stripCount=6 total=24, got {aneOut.stripCount}/{cm.verifySummary.total}"
+        pure ()
+    runChecks parallel checks
+  ))
+
+  -- 8. Positive: StripMode.auto automatically selects 0-scratch 2D strip cascade on 1080p camera-denoise topology
+  tasks := tasks.push (fun () => checkOk "v2-2d-strip-dag positive: StripMode.auto selects 0 B scratch 2D strip cascade on 1080p (540x960) 6-layer denoise CNN (H16 & H17)" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    let dIn : TensorDims := { c := 4, h := 540, w := 960 }
+    let dMid : TensorDims := { c := 32, h := 540, w := 960 }
+    let dOut : TensorDims := { c := 16, h := 540, w := 960 }
+    let w0 := mkF16Bytes (32 * 4 * 1) 111
+    let wDw := mkF16Bytes (32 * 1 * 9) 112
+    let w1x1 := mkF16Bytes (32 * 32 * 1) 113
+    let w3x3 := mkF16Bytes (32 * 32 * 9) 114
+    let wOut := mkF16Bytes (16 * 32 * 1) 115
+    let bMid := mkF16Bytes 32 116
+    let bOut := mkF16Bytes 16 117
+    for tgt in #[Target.h16, Target.h17] do
+      let denoise1080 : AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", mkTy dIn)]
+          nodes := #[
+            { name := "c0", op := .neConv 1 1 1 1 .same .dense 4 32 (.fp16 w0) (some bMid) .relu none 0 "c0",
+              inputs := #[0], outputs := #[(1, mkTy dMid)] },
+            { name := "c1", op := .neConv 3 3 1 1 .same .depthwise 32 32 (.fp16 wDw) (some bMid) .relu none 0 "c1",
+              inputs := #[1], outputs := #[(2, mkTy dMid)] },
+            { name := "c2", op := .neConv 1 1 1 1 .same .dense 32 32 (.fp16 w1x1) (some bMid) .relu none 0 "c2",
+              inputs := #[2], outputs := #[(3, mkTy dMid)] },
+            { name := "c3", op := .neConv 3 3 1 1 .same .dense 32 32 (.fp16 w3x3) (some bMid) .relu none 0 "c3",
+              inputs := #[3], outputs := #[(4, mkTy dMid)] },
+            { name := "c4", op := .neConv 3 3 1 1 .same .depthwise 32 32 (.fp16 wDw) (some bMid) .relu none 0 "c4",
+              inputs := #[4], outputs := #[(5, mkTy dMid)] },
+            { name := "c5", op := .neConv 1 1 1 1 .same .dense 32 16 (.fp16 wOut) (some bOut) .none none 0 "c5",
+              inputs := #[5], outputs := #[(6, mkTy dOut)] }
+          ]
+          outputs := #[6]
+        }
+      }
+      checks := checks.push fun () => do
+        let (aneOut, cm) ← compileAneProgram denoise1080 .auto true
+        if aneOut.stripAxis != 2 || aneOut.stripWidth == 0 || aneOut.stripCount <= 1 then
+          throw s!"{tgt.name}/1080p-auto: expected 2D strip (axis=2, stripWidth>0, stripCount>1), got axis={aneOut.stripAxis} w={aneOut.stripWidth} count={aneOut.stripCount}"
+        if cm.machine.scratchBytes != 0 then
+          throw s!"{tgt.name}/1080p-auto: expected 0 B scratch, got {cm.machine.scratchBytes} B"
+        if cm.verifySummary.total != aneOut.stripCount * 6 || cm.verifySummary.total > 255 then
+          throw s!"{tgt.name}/1080p-auto: unexpected total tasks {cm.verifySummary.total} (stripCount={aneOut.stripCount})"
+        validateMultiStripDagHwx denoise1080 aneOut cm.hwx cm.info true
+        pure ()
+    runChecks parallel checks
+  ))
+
+  -- 9. Negative tamper tests: 2D verifier bounds (row bleed, plane bleed, Win>sfw, cropped L2 readEnd) & Validate2DStripDag
+  tasks := tasks.push (fun () => checkOk "v2-2d-strip-dag negative: verifier rejects 2D row/plane bleed, Win>sfw, and cropped L2 overrun; validator rejects tampered 2D offsets and stripWidth" (do
+    let dIn : TensorDims := { c := 4, h := 9, w := 80 }
+    let dMid : TensorDims := { c := 6, h := 9, w := 80 }
+    let dOut : TensorDims := { c := 4, h := 9, w := 80 }
+    let w0 := mkF16Bytes (6 * 4 * 9) 121
+    let b0 := mkF16Bytes 6 122
+    let w1 := mkF16Bytes (6 * 1 * 9) 123
+    let b1 := mkF16Bytes 6 124
+    let w2 := mkF16Bytes (4 * 6 * 1) 125
+    let b2 := mkF16Bytes 4 126
+    let prog : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", mkTy dIn)]
+        nodes := #[
+          { name := "c0", op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
+            inputs := #[0], outputs := #[(1, mkTy dMid)] },
+          { name := "c1", op := .neConv 3 3 1 1 .same .depthwise 6 6 (.fp16 w1) (some b1) .relu none 0 "c1",
+            inputs := #[1], outputs := #[(2, mkTy dMid)] },
+          { name := "c2", op := .neConv 1 1 1 1 .same .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
+            inputs := #[2], outputs := #[(3, mkTy dOut)] }
+        ]
+        outputs := #[3]
+      }
+    }
+    -- wStep=64, hOut=4 -> 2 cols x 3 strips = 6 tiles x 3 nodes = 18 tasks.
+    -- Col 0 strip 0: tasks 0,1,2 (output w=64, colOff=0, rowStride=192, planeStride=9*192=1728).
+    -- Col 1 strip 0: tasks 9,10,11 (task 11 is cropped 1x1 L2 read at colOff=32, output w=16 at colOff=64).
+    let (hFull, wFull, radii, maxTasks) ← Vane.Backend.Cascade.checkHStripEligible prog
+    let aneCasc ← Vane.Backend.Cascade.unroll2DStripCascade prog hFull wFull radii maxTasks 64 4
+    let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
+    let cm ← syncAndEmit mp
+    let (aneOut, cm) ← finalizeAneCompile prog aneCasc cm
+
+    let expectVerifyErr (label wantSubstr : String) (badHwx : ByteArray) : Except String Unit := do
+      let badInfo ← validateHwx badHwx
+      match verifyHwxTasks badHwx badInfo (requireKnownTask := true) with
+      | .ok _ => throw s!"{label}: expected verifyHwxTasks rejection containing '{wantSubstr}', got .ok"
+      | .error msg =>
+        if (msg.splitOn wantSubstr).length <= 1 then
+          throw s!"{label}: expected error containing '{wantSubstr}', got '{msg}'"
+        else pure ()
+
+    -- (a) Verifier: 2D row bleed on task 2 (w=64 -> rowBytes=128, rowStride=192; shift resBaseLo +128 -> 128+128=256 > 192)
+    let t2ResLoOff ← findRegFileOffsetAt cm.hwx cm.info 2 regResBaseLo
+    let origT2ResLo ← readU32LE cm.hwx t2ResLoOff
+    let badRowBleedHwx ← putU32LE cm.hwx t2ResLoOff (origT2ResLo + 128)
+    expectVerifyErr "2D surface row bleed" "row bleed" badRowBleedHwx
+
+    -- (b) Verifier: 2D plane bleed on task 2 (shrink planeStride to 4*192=768 and shift resBaseLo +192 -> 192+3*192+128=896 > 768)
+    let t2PlaneOff ← findRegFileOffsetAt cm.hwx cm.info 2 regResDmaPlaneStride
+    let badPlaneHwx ← putU32LE cm.hwx t2PlaneOff (4 * 192)
+    let badPlaneHwx ← putU32LE badPlaneHwx t2ResLoOff (origT2ResLo + 192)
+    expectVerifyErr "2D surface plane bleed" "plane bleed" badPlaneHwx
+
+    -- (c) Verifier: Win > surface width on task 0 (sfw=80; bump Win to 81)
+    let t0WinOff ← findRegFileOffsetAt cm.hwx cm.info 0 regWin
+    let badWinHwx ← putU32LE cm.hwx t0WinOff 81
+    expectVerifyErr "Win > surface width" "exceeds bound input surface width" badWinHwx
+
+    -- (d) Verifier: cropped L2 readEnd overrun on task 11 (col 1 strip 0 final 1x1 task:
+    --     bump src1Base by +64 past producer hi; shift task 11 resStage base out of the way so S5 catches readEnd > a.hi)
+    let t11Src1Off ← findRegFileOffsetAt cm.hwx cm.info 11 regSrc1Base
+    let origT11Src1 ← readU32LE cm.hwx t11Src1Off
+    let t11ResStageOff ← findRegFileOffsetAt cm.hwx cm.info 11 regResBase
+    let origT11ResStage ← readU32LE cm.hwx t11ResStageOff
+    let badL2OverrunHwx ← putU32LE cm.hwx t11Src1Off (origT11Src1 + 64)
+    let badL2OverrunHwx ← putU32LE badL2OverrunHwx t11ResStageOff (origT11ResStage + 256)
+    expectVerifyErr "cropped L2 readEnd overrun" "S5 L2 integrity" badL2OverrunHwx
+
+    let expect2DRejectedWith (label wantSubstr : String)
+        (aneIn' aneOut' : AneProgram) (hwx' : ByteArray) (info' : HwxInfo) : Except String Unit :=
+      match validateMultiStripDagHwx aneIn' aneOut' hwx' info' true with
+      | .ok () => throw s!"{label}: expected rejection containing '{wantSubstr}', but got .ok ()"
+      | .error msg =>
+        if (msg.splitOn wantSubstr).length <= 1 then
+          throw s!"{label}: expected error containing '{wantSubstr}', got '{msg}'"
+        else
+          pure ()
+
+    -- (e) Validator: tampered 2D output column offset on task 11 (shift resBaseLo from +128 to 0 — still valid in-bounds DMA!)
+    let t11ResLoOff ← findRegFileOffsetAt cm.hwx cm.info 11 regResBaseLo
+    let origT11ResLo ← readU32LE cm.hwx t11ResLoOff
+    let badColOutHwx ← putU32LE cm.hwx t11ResLoOff (origT11ResLo - 128)
+    let badColOutInfo ← validateHwx badColOutHwx
+    let _ ← verifyHwxTasks badColOutHwx badColOutInfo (requireKnownTask := true)
+    expect2DRejectedWith "tampered 2D output col offset" "does not match 2D output tile"
+      prog aneOut badColOutHwx badColOutInfo
+
+    -- (f) Validator: tampered cropped L2 src1Base on task 11 (shift src1Base from +64 down to 0 — still valid L2!)
+    let badCropSrcHwx ← putU32LE cm.hwx t11Src1Off (origT11Src1 - 64)
+    let badCropSrcInfo ← validateHwx badCropSrcHwx
+    let _ ← verifyHwxTasks badCropSrcHwx badCropSrcInfo (requireKnownTask := true)
+    expect2DRejectedWith "tampered cropped L2 src1Base" "source port region mismatch"
+      prog aneOut badCropSrcHwx badCropSrcInfo
+
+    -- (g) Validator: bad stripWidth metadata (non-32-aligned and mismatched stripCount)
+    expect2DRejectedWith "unaligned stripWidth=48" "stripWidth"
+      prog { aneOut with stripWidth := 48 } cm.hwx cm.info
+    expect2DRejectedWith "mismatched stripWidth=32" "stripCount"
+      prog { aneOut with stripWidth := 32 } cm.hwx cm.info
   ))
 
   runTasks parallel tasks
