@@ -215,7 +215,7 @@ func PackEmbedPrefill(dst []byte, embed []byte, tokenIDs []int32, hiddenSize int
 	return nil
 }
 
-// PackRoPEDecode packs cos/sin for one position into [1, headDim/2, 1, 1] ANE surfaces.
+// PackRoPEDecode packs cos/sin for one position into [1, 1, headDim/2, 1] ANE surfaces.
 func PackRoPEDecode(cosDst, sinDst []byte, cosTable, sinTable []uint16, pos, headDim int) {
 	half := headDim / 2
 	clear(cosDst)
@@ -229,7 +229,7 @@ func PackRoPEDecode(cosDst, sinDst []byte, cosTable, sinTable []uint16, pos, hea
 }
 
 // PackRoPEPrefill packs cos/sin for positions [startPos, startPos+width) into
-// [1, headDim/2, 1, width] ANE surfaces.
+// [1, 1, headDim/2, width] ANE surfaces.
 func PackRoPEPrefill(cosDst, sinDst []byte, cosTable, sinTable []uint16, startPos, width, headDim int) {
 	half := headDim / 2
 	rowStride := SurfRow(width)

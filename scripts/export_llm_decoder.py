@@ -319,20 +319,32 @@ class SafetensorsStore:
             shard_paths = [single]
 
         for sp in shard_paths:
+            file_size = sp.stat().st_size
+            if file_size < 8:
+                raise ValueError(f"Safetensors shard '{sp}' too small ({file_size} bytes)")
             with sp.open("rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
+                if header_len > file_size - 8:
+                    raise ValueError(
+                        f"Safetensors shard '{sp}' header_len {header_len} exceeds file size {file_size}"
+                    )
                 header = json.loads(f.read(header_len).decode("utf-8"))
             base_off = 8 + header_len
+            data_size = file_size - base_off
             for name, info in header.items():
                 if name == "__metadata__":
                     continue
-                s0, s1 = info["data_offsets"]
+                s0, s1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+                if not (0 <= s0 <= s1 <= data_size):
+                    raise ValueError(
+                        f"Safetensors tensor '{name}' in '{sp}' has out-of-bounds slice [{s0}, {s1}) for {data_size} data bytes"
+                    )
                 self.meta[name] = TensorMeta(
                     shard=sp,
                     dtype=info["dtype"],
                     shape=tuple(int(d) for d in info["shape"]),
-                    data_start=base_off + int(s0),
-                    data_end=base_off + int(s1),
+                    data_start=base_off + s0,
+                    data_end=base_off + s1,
                 )
 
     def has(self, name: str) -> bool:
@@ -452,8 +464,18 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
     intermediate_size = int(cfg["intermediate_size"])
     num_layers = int(cfg["num_hidden_layers"])
     num_heads = int(cfg["num_attention_heads"])
-    num_kv_heads = int(cfg.get("num_key_value_heads", num_heads))
-    head_dim = int(cfg.get("head_dim", hidden_size // num_heads))
+    if num_heads <= 0:
+        raise ValueError(f"num_attention_heads must be positive, got {num_heads}")
+    raw_kv_heads = cfg.get("num_key_value_heads")
+    num_kv_heads = int(raw_kv_heads) if raw_kv_heads is not None else num_heads
+    if num_kv_heads <= 0 or num_heads % num_kv_heads != 0:
+        raise ValueError(
+            f"num_key_value_heads ({num_kv_heads}) must be positive and divide num_attention_heads ({num_heads})"
+        )
+    raw_head_dim = cfg.get("head_dim")
+    head_dim = int(raw_head_dim) if raw_head_dim is not None else (hidden_size // num_heads)
+    if head_dim <= 0 or head_dim % 2 != 0:
+        raise ValueError(f"head_dim must be a positive even integer, got {head_dim}")
     vocab_size = int(cfg["vocab_size"])
     rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-5))
     rope_theta = float(cfg.get("rope_theta", 10000.0))
@@ -1041,6 +1063,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--layers-per-chunk must be in 1..6 (maxStageInputs=16 -> 4 + 2*L <= 16)")
     if args.lm_head_chunk_size <= 0:
         ap.error("--lm-head-chunk-size must be positive")
+    if (
+        not np.isfinite(args.rms_prescale)
+        or args.rms_prescale <= 0.0
+        or not np.isfinite(np.float16(args.rms_prescale))
+        or float(np.float16(args.rms_prescale)) <= 0.0
+    ):
+        ap.error("--rms-prescale must be a finite positive FP16-representable float")
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
 
@@ -1085,9 +1114,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shutil.copy2(model_dir / "tokenizer.json", out_dir / "tokenizer.json")
         print(f"[export] wrote embed.bin ({embed_f16.nbytes:,} B) + tokenizer.json", flush=True)
 
-        if store.has("lm_head.weight") and not cfg.tie_word_embeddings:
-            lm_head_w = store.get_f32("lm_head.weight")
-        elif store.has("lm_head.weight"):
+        if store.has("lm_head.weight"):
             lm_head_w = store.get_f32("lm_head.weight")
         else:
             lm_head_w = embed_f32
@@ -1166,17 +1193,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pool.submit(compile_and_validate_job, j, vane_bin, args.target, args.skip_validate)
                 for j in jobs
             ]
-            for fut in concurrent.futures.as_completed(futs):
-                label, n_st, n_tasks, n_bytes, dt = fut.result()
-                total_stages += n_st
-                total_tasks += n_tasks
-                total_hwx_bytes += n_bytes
-                vtag = "skipped" if args.skip_validate else "PASS"
-                print(
-                    f"  [ok] {label:18s} stages={n_st} tasks={n_tasks:4d} "
-                    f"hwx={n_bytes / (1024 * 1024):6.2f} MiB validate={vtag} ({dt:.2f}s)",
-                    flush=True,
-                )
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    label, n_st, n_tasks, n_bytes, dt = fut.result()
+                    total_stages += n_st
+                    total_tasks += n_tasks
+                    total_hwx_bytes += n_bytes
+                    vtag = "skipped" if args.skip_validate else "PASS"
+                    print(
+                        f"  [ok] {label:18s} stages={n_st} tasks={n_tasks:4d} "
+                        f"hwx={n_bytes / (1024 * 1024):6.2f} MiB validate={vtag} ({dt:.2f}s)",
+                        flush=True,
+                    )
+            except Exception:
+                for f in futs:
+                    f.cancel()
+                raise
 
         # 4. Write model.json matching cmd/vane-llm/manifest.go
         manifest: dict = {
