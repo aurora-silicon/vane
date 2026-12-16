@@ -1,8 +1,6 @@
 module
 
-public import Vane.Backend.Cascade
-public import Vane.Backend.ValidateDag
-public import Vane.Backend.ValidateNeAct
+public import Vane.Backend.Validate2DStripDag
 
 @[expose] public section
 
@@ -715,9 +713,13 @@ def validateMultiStripLoop (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedS
 termination_by sCount - s
 
 /-- Validate that `(hwx, info)` implements the multi-output (`K ≥ 1`) spatially H-stripped
-    (`stripAxis = 2`, `stripCount > 1`) compilation of `aneIn`. Fails closed when `strict = true`. -/
+    (`stripAxis = 2`, `stripCount > 1`) or 2D (`W × H`, `stripWidth > 0`) compilation of `aneIn`.
+    Fails closed when `strict = true`. -/
 def validateMultiStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     (strict : Bool := false) : Except String Unit :=
+  if aneOut.stripWidth > 0 then
+    Vane.Backend.Validate2DStripDag.validate2DStripDagHwx aneIn aneOut hwx info strict
+  else
   match extractMultiDagAne? aneIn with
   | none =>
     if strict then

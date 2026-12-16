@@ -326,10 +326,12 @@ def opKindLabel : AneOp → String
 
 end AneOp
 
-/-- Optional horizontal row-band window `(rowOffset, fullH)` on a network surface. -/
+/-- Optional 2D sub-rectangle window `(rowOffset, fullH, colOffset, fullW)` on a network surface or L2 buffer. -/
 structure AneSurfaceWindow where
   rowOffset : Nat := 0
   fullH : Nat := 0
+  colOffset : Nat := 0
+  fullW : Nat := 0
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Per-node L2 side metadata (placement override, logical name, surface windows for strips). -/
@@ -355,6 +357,7 @@ structure AneProgram where
   donations : Array (Nat × Nat) := #[]
   stripCount : Nat := 1
   stripHeight : Nat := 0
+  stripWidth : Nat := 0
   stripAxis : Nat := 2
   weightCount : Nat := 0
   weightBytes : Nat := 0

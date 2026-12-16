@@ -244,7 +244,24 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       let sh := cp.shape
       match src1St with
       | .l2 base bytes =>
-        l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
+        if mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then
+          let effBase := base + 2 * mt.src1L2Win.colOffset
+          let effW := if mt.src1L2Win.fullW > 0 then mt.src1L2Win.fullW else sh.winReg
+          let l2Chs := 2 * alignUp effW 8
+          let l2Row := sh.cin * l2Chs
+          let fullL2Bytes := alignUp (sh.hinReg * l2Row) dmaLineBytes
+          let exactL2Bytes :=
+            if sh.cin == 0 || sh.hinReg == 0 then 0
+            else alignUp ((sh.hinReg - 1) * l2Row + (sh.cin - 1) * l2Chs + 2 * sh.winReg) dmaLineBytes
+          l2Accs := l2Accs.push {
+            lo := effBase
+            hi := effBase + fullL2Bytes
+            isWrite := false
+            role := .src1L2
+            readEnd := effBase + exactL2Bytes
+          }
+        else
+          l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
       | .dramScratch off _ =>
         let sz := srcL2BytesConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.srcStageBase, hi := cp.srcStageBase + sz, isWrite := true, role := .src1Stage }
@@ -1148,8 +1165,8 @@ def encodePeBcastWord (hw1 hw2 outDims : TensorDims) : Except String UInt32 :=
 
 private def resolvedToPoolPortLoc (ctx : String) : ResolvedStorage → Except String PoolPortLoc
   | .surface _ _ slot bOff win _ =>
-    if bOff != 0 || win.fullH > 0 then
-      .error s!"{ctx}: pool/reduce does not support non-zero surface offset ({bOff}) or row window (fullH={win.fullH})"
+    if bOff != 0 || win.fullH > 0 || win.fullW > 0 then
+      .error s!"{ctx}: pool/reduce does not support non-zero surface offset ({bOff}) or spatial window (fullH={win.fullH}, fullW={win.fullW})"
     else
       .ok (.surface slot)
   | .dramScratch off _ => .ok (.dram off)
@@ -1257,9 +1274,11 @@ private def emitNeConvTask
 
   match pt.src1Storage with
   | .l2 base _ =>
-    let l2Chs := 2 * alignUp sh.winReg 8
+    let effBase := base + 2 * pt.task.src1L2Win.colOffset
+    let effW := if pt.task.src1L2Win.fullW > 0 then pt.task.src1L2Win.fullW else sh.winReg
+    let l2Chs := 2 * alignUp effW 8
     plain := plain ++ #[
-      { byteAddr := regSrc1Base, value := ← natToU32Checked base "src1Base" },
+      { byteAddr := regSrc1Base, value := ← natToU32Checked effBase "src1Base" },
       { byteAddr := regSrc1ChanStride, value := ← natToU32Checked l2Chs "src1ChanStride" },
       { byteAddr := regSrc1RowStride, value := ← natToU32Checked (sh.cin * l2Chs) "src1RowStride" }
     ]
@@ -2090,6 +2109,98 @@ private def chooseAutoStripHeightExact
         if worseStreak >= 4 then break
   return best?.map fun (h, _, _) => h
 
+private def evalInterior2DStripPlan
+    (prog : AneProgram) (hFull wFull : Nat) (radii : Array Nat)
+    (h x0 x1 inX0 workW : Nat) : Option (Nat × Nat) :=
+  if h == 0 || h > hFull then none
+  else
+    let y0 := (hFull - h) / 2
+    let y1 := y0 + h
+    match Vane.Backend.Cascade.buildSingleInterior2DStripAne prog hFull wFull radii y0 y1 x0 x1 inX0 workW with
+    | .error _ => none
+    | .ok stripProg =>
+      match Vane.Backend.MemoryPlan.planMemory stripProg with
+      | .error _ => none
+      | .ok mp =>
+        some (mp.witness.scratchPlaced.length, mp.scratchBytes)
+
+private def chooseAuto2DStripPlan
+    (prog : AneProgram) (hFull wFull : Nat) (radii : Array Nat) (maxTasks : Nat) :
+    Option (Nat × Nat) := Id.run do
+  let m := prog.graph.nodes.size
+  if m == 0 || prog.graph.outputs.size != 1 then
+    return none
+  let totalRad := radii.foldl (· + ·) 0
+  for wCols in (#[2, 3, 4] : Array Nat) do
+    let wStep := alignUp (ceilDiv wFull wCols) 32
+    if wStep >= wFull then continue
+    let actualCols := ceilDiv wFull wStep
+    let maxHStrips := maxTasks / (actualCols * m)
+    if maxHStrips == 0 then continue
+    let minH := ceilDiv hFull maxHStrips
+    if minH == 0 || minH > hFull then continue
+    let mut worst := (0, min wFull wStep, 0, min wFull wStep)
+    let mut worstWorkW := 0
+    let mut worstLeftCrop := 0
+    for c in [:actualCols] do
+      let (x0, x1) := Vane.Backend.Cascade.stripOutBand wFull wStep c
+      let inX0Raw := if x0 >= totalRad then x0 - totalRad else 0
+      let inX0 := (inX0Raw / 32) * 32
+      let leftCrop := x0 - inX0
+      let inX1 := min wFull (x1 + totalRad)
+      let workW := inX1 - inX0
+      if workW > worstWorkW || (workW == worstWorkW && leftCrop > worstLeftCrop) then
+        worst := (x0, x1, inX0, workW)
+        worstWorkW := workW
+        worstLeftCrop := leftCrop
+    let (wx0, wx1, winX0, wWorkW) := worst
+    if evalInterior2DStripPlan prog hFull wFull radii minH wx0 wx1 winX0 wWorkW == some (0, 0) then
+      let mut lo := minH
+      let mut hi := hFull
+      let mut best := minH
+      for _ in [:20] do
+        if lo > hi then break
+        let mid := (lo + hi) / 2
+        if evalInterior2DStripPlan prog hFull wFull radii mid wx0 wx1 winX0 wWorkW == some (0, 0) then
+          best := mid
+          lo := mid + 1
+        else
+          if mid == 0 then break
+          hi := mid - 1
+      return some (wStep, best)
+  return none
+
+def tryAuto2DStripLoop
+    (aneSplit : AneProgram) (hFull wFull : Nat) (radii : Array Nat) (maxTasks wStep : Nat) :
+    Nat → Nat → Option (AneProgram × MachineProgram × CompiledMachineProgram)
+  | 0, _ => none
+  | fuel + 1, curH =>
+    if curH > hFull then none
+    else
+      let attempt : Except String (AneProgram × MachineProgram × CompiledMachineProgram) := do
+        let aneCasc ← Vane.Backend.Cascade.unroll2DStripCascade aneSplit hFull wFull radii maxTasks wStep curH
+        let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
+        if mp.scratchBytes != 0 then
+          throw s!"2D strip cascade still requires {mp.scratchBytes} B DRAM scratch"
+        let cm ← syncAndEmit mp
+        pure (aneCasc, mp, cm)
+      match attempt with
+      | .ok res => some res
+      | .error msg =>
+        if isTextSizeExceededError msg then
+          let curS := ceilDiv hFull curH
+          if curS <= 1 then none
+          else tryAuto2DStripLoop aneSplit hFull wFull radii maxTasks wStep fuel (ceilDiv hFull (curS - 1))
+        else
+          none
+
+def tryAuto2DStripPlan
+    (aneSplit : AneProgram) (hFull wFull : Nat) (radii : Array Nat) (maxTasks : Nat) :
+    Option (AneProgram × MachineProgram × CompiledMachineProgram) :=
+  match chooseAuto2DStripPlan aneSplit hFull wFull radii maxTasks with
+  | none => none
+  | some (wStep, startH) => tryAuto2DStripLoop aneSplit hFull wFull radii maxTasks wStep 16 startH
+
 /-- Validate buffer donation liveness and all-pairs happens-before safety against the
     independently verified HWX task footprints. -/
 def validateDonationsHwx (aneIn : AneProgram) (cm : CompiledMachineProgram) : Except String Unit :=
@@ -2160,25 +2271,26 @@ def compileAneProgram
         let cm ← syncAndEmit mp
         return ← finalizeAneCompile aneIn aneSplit cm
 
-    -- 2. Try automatic spatial H-strip rolling L2 cascade if eligible.
+    -- 2. Try automatic spatial H-strip rolling L2 cascade if eligible; if 1D H-strip still
+    --    spills to DRAM scratch (`scratchBytes > 0`), try a 0-scratch 2D `(W × H)` strip cascade.
     match Vane.Backend.Cascade.checkHStripEligible aneSplit with
-    | .ok (hFull, _, radii, maxTasks) =>
+    | .ok (hFull, wFull, radii, maxTasks) =>
       let m := aneSplit.graph.nodes.size
       let maxStrips := maxTasks / m
+      let mut h1dResult? : Option (AneProgram × CompiledMachineProgram) := none
       if maxStrips > 1 then
         let minH := ceilDiv hFull maxStrips
         if let some startH := chooseAutoStripHeightExact aneSplit hFull radii minH then
           let mut curH := startH
-          let mut result? : Option (AneProgram × CompiledMachineProgram) := none
           for _ in [:256] do
-            if result?.isSome || curH >= hFull then break
+            if h1dResult?.isSome || curH >= hFull then break
             let attempt : Except String (AneProgram × CompiledMachineProgram) := do
               let aneCasc ← Vane.Backend.Cascade.unrollHStripCascade aneSplit hFull radii maxTasks curH
               let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
               let cm ← syncAndEmit mp
               pure (aneCasc, cm)
             match attempt with
-            | .ok res => result? := some res
+            | .ok res => h1dResult? := some res
             | .error msg =>
               if isTextSizeExceededError msg then
                 let curS := ceilDiv hFull curH
@@ -2186,9 +2298,16 @@ def compileAneProgram
                 curH := ceilDiv hFull (curS - 1)
               else
                 break
-          if let some res := result? then
-            if let .ok final := finalizeAneCompile aneIn res.1 res.2 then
-              return final
+      if let some res := h1dResult? then
+        if res.2.machine.scratchBytes == 0 then
+          if let .ok final := finalizeAneCompile aneIn res.1 res.2 then
+            return final
+      if let some (ane2d, _, cm2d) := tryAuto2DStripPlan aneSplit hFull wFull radii maxTasks then
+        if let .ok final := finalizeAneCompile aneIn ane2d cm2d then
+          return final
+      if let some res := h1dResult? then
+        if let .ok final := finalizeAneCompile aneIn res.1 res.2 then
+          return final
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks when enabled.
       if allowSequenceWStrip then

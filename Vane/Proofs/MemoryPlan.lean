@@ -162,38 +162,52 @@ theorem subview_c_axis_within_parent (parent : Shape4D) (c0 dc : Nat)
   rw [hn, Nat.one_mul, ← Nat.add_mul]
   exact Nat.mul_le_mul_right parent.planeStride hBound
 
-/-- `surfaceDmaWindow` row-band subview bounds: for any valid window `win.rowOffset + h ≤ effFullH`
-    with `c > 0`, `baseOff`, `rowStride`, `planeStride`, and `extent` are 64B-aligned, and
+/-- `surfaceDmaWindow` 2D sub-rectangle subview bounds: for any valid window with
+    `c > 0`, `h > 0`, `win.rowOffset + h ≤ effFullH`, 64B-aligned `2 * win.colOffset`, and
+    `2 * win.colOffset + alignUp (2 * w) 64 ≤ alignUp (2 * effFullW) 64`,
+    `baseOff`, `rowStride`, `planeStride`, and `extent` are 64B-aligned, and
     `baseOff + extent ≤ c * effFullH * rowStride` (strictly inside the parent surface span!). -/
 theorem surfaceDmaWindow_within_parent (win : SurfaceWindow) (c h w : Nat)
-    (hc : c > 0)
-    (hBound : win.rowOffset + h ≤ (if win.fullH == 0 then h else win.fullH)) :
+    (hc : c > 0) (hh : h > 0)
+    (hBound : win.rowOffset + h ≤ (if win.fullH == 0 then h else win.fullH))
+    (hCol64 : (2 * win.colOffset) % 64 = 0)
+    (hColBound : 2 * win.colOffset + alignUp (2 * w) 64 ≤ alignUp (2 * (if win.fullW == 0 then w else win.fullW)) 64) :
     let effFullH := if win.fullH == 0 then h else win.fullH
     let (baseOff, rowSt, planeSt, ext) := surfaceDmaWindow win c h w
     baseOff % 64 = 0 ∧ rowSt % 64 = 0 ∧ planeSt % 64 = 0 ∧ ext % 64 = 0 ∧
     baseOff + ext ≤ c * effFullH * rowSt := by
-  let rSt := alignUp (2 * w) 64
-  have hRow64 : rSt % 64 = 0 := alignUp_dvd_64 (2 * w)
+  let effFullW := if win.fullW == 0 then w else win.fullW
+  let rSt := alignUp (2 * effFullW) 64
+  let rowB := alignUp (2 * w) 64
+  have hRow64 : rSt % 64 = 0 := alignUp_dvd_64 (2 * effFullW)
+  have hRowB64 : rowB % 64 = 0 := alignUp_dvd_64 (2 * w)
+  have hBase64 : (win.rowOffset * rSt + 2 * win.colOffset) % 64 = 0 :=
+    add_mod_zero_of_both (mul_mod_zero_of_right hRow64) hCol64
   cases c with
   | zero => exact False.elim (Nat.lt_irrefl 0 hc)
   | succ c' =>
     cases h with
-    | zero =>
-      intro effFullH
-      exact ⟨mul_mod_zero_of_right hRow64, hRow64, mul_mod_zero_of_right hRow64, rfl,
-        Nat.add_zero _ ▸ Nat.mul_le_mul_right rSt
-          (Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) hBound) (Nat.le_mul_of_pos_left effFullH (Nat.succ_pos c')))⟩
+    | zero => exact False.elim (Nat.lt_irrefl 0 hh)
     | succ h' =>
       intro effFullH
       have hPlane64 : (effFullH * rSt) % 64 = 0 := mul_mod_zero_of_right hRow64
-      refine ⟨mul_mod_zero_of_right hRow64, hRow64, hPlane64,
-        add_mod_zero_of_both (mul_mod_zero_of_right hPlane64) (mul_mod_zero_of_right hRow64), ?_⟩
-      change win.rowOffset * rSt + (c' * (effFullH * rSt) + (h' + 1) * rSt) ≤ (c' + 1) * effFullH * rSt
-      rw [show win.rowOffset * rSt + (c' * (effFullH * rSt) + (h' + 1) * rSt) =
-            (c' * effFullH + (win.rowOffset + (h' + 1))) * rSt by
-            rw [Nat.add_mul (c' * effFullH), Nat.add_mul win.rowOffset, Nat.mul_assoc, Nat.add_left_comm],
-          Nat.succ_mul]
-      exact Nat.mul_le_mul_right rSt (Nat.add_le_add_left hBound (c' * effFullH))
+      refine ⟨hBase64, hRow64, hPlane64,
+        add_mod_zero_of_both (add_mod_zero_of_both (mul_mod_zero_of_right hPlane64) (mul_mod_zero_of_right hRow64)) hRowB64, ?_⟩
+      change win.rowOffset * rSt + 2 * win.colOffset + (c' * (effFullH * rSt) + h' * rSt + rowB) ≤
+        (c' + 1) * effFullH * rSt
+      have hRearr : win.rowOffset * rSt + 2 * win.colOffset + (c' * (effFullH * rSt) + h' * rSt + rowB) =
+          (c' * effFullH + (win.rowOffset + h')) * rSt + (2 * win.colOffset + rowB) := by
+        rw [Nat.add_mul (c' * effFullH), Nat.add_mul win.rowOffset, Nat.mul_assoc]
+        omega
+      rw [hRearr]
+      have h1 : (c' * effFullH + (win.rowOffset + h')) * rSt + (2 * win.colOffset + rowB) ≤
+          (c' * effFullH + (win.rowOffset + h')) * rSt + rSt :=
+        Nat.add_le_add_left hColBound _
+      have h2 : (c' * effFullH + (win.rowOffset + h')) * rSt + rSt =
+          (c' * effFullH + (win.rowOffset + (h' + 1))) * rSt := by
+        rw [← Nat.succ_mul]; rfl
+      rw [h2] at h1
+      exact Nat.le_trans h1 (by rw [Nat.succ_mul]; exact Nat.mul_le_mul_right rSt (Nat.add_le_add_left hBound (c' * effFullH)))
 
 /-- `resolveBufferStorageAux` preserves 64B offset alignment through any finite `subview` chain
     whenever every `.subview`, `.l2`, and `.dramScratch` buffer in `buffers` is 64B-aligned. -/

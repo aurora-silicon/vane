@@ -891,9 +891,18 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     let outVid := nd.outputs[0]!.1
     let outSh ← getSh outVid nd.name
     let logicalId := if ndMeta.logicalId.isEmpty then nd.name else ndMeta.logicalId
-    let s1Win : SurfaceWindow := { rowOffset := ndMeta.src1Win.rowOffset, fullH := ndMeta.src1Win.fullH }
-    let s2Win : SurfaceWindow := { rowOffset := ndMeta.src2Win.rowOffset, fullH := ndMeta.src2Win.fullH }
-    let rWin : SurfaceWindow := { rowOffset := ndMeta.resWin.rowOffset, fullH := ndMeta.resWin.fullH }
+    let s1Win : SurfaceWindow := {
+      rowOffset := ndMeta.src1Win.rowOffset, fullH := ndMeta.src1Win.fullH,
+      colOffset := ndMeta.src1Win.colOffset, fullW := ndMeta.src1Win.fullW
+    }
+    let s2Win : SurfaceWindow := {
+      rowOffset := ndMeta.src2Win.rowOffset, fullH := ndMeta.src2Win.fullH,
+      colOffset := ndMeta.src2Win.colOffset, fullW := ndMeta.src2Win.fullW
+    }
+    let rWin : SurfaceWindow := {
+      rowOffset := ndMeta.resWin.rowOffset, fullH := ndMeta.resWin.fullH,
+      colOffset := ndMeta.resWin.colOffset, fullW := ndMeta.resWin.fullW
+    }
 
     match nd.op with
     | .dmaView desc lbl =>
@@ -974,8 +983,12 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     for ti in [:prepTasks.size] do
       let pt := prepTasks[ti]!
       if pt.stripOutputIdx? == some oi then
-        if pt.resWin.fullH > 0 then
-          fullSh := { pt.outShape with h := pt.resWin.fullH }
+        if pt.resWin.fullH > 0 || pt.resWin.fullW > 0 then
+          fullSh := {
+            pt.outShape with
+            h := if pt.resWin.fullH > 0 then pt.resWin.fullH else pt.outShape.h
+            w := if pt.resWin.fullW > 0 then pt.resWin.fullW else pt.outShape.w
+          }
         else if let .dmaView desc "w_stitch" := pt.op then
           fullSh := desc.outShape
     outLogicalShapes := outLogicalShapes.set! oi fullSh
@@ -1325,7 +1338,18 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
 
     for t in [:n] do
       let pt := prepTasks[t]!
-      let liveRanges := liveAt placedL2 t
+      let mut liveRanges := liveAt placedL2 t
+      if (pt.src1Win.colOffset > 0 || pt.src1Win.fullW > 0) && pt.src1Win.fullH == 0 && pt.inputs.size > 0 then
+        if let some (.inr srcRep) := lookupAssoc vidToOwner pt.inputs[0]! then
+          match lookupPlaced placedL2 srcRep with
+          | some p =>
+            if pt.src1Win.colOffset > 0 then
+              let cropOff := 2 * pt.src1Win.colOffset
+              if p.base + cropOff + p.bytes > l2CapacityBytes then
+                throw (t, s!"node '{pt.name}': cropped L2 read [{toHex (p.base + cropOff)}, {toHex (p.base + cropOff + p.bytes)}) exceeds 2 MiB L2")
+              liveRanges := { base := p.base + cropOff, bytes := p.bytes } :: liveRanges
+          | none =>
+            throw (t, s!"node '{pt.name}': horizontally cropped internal src1 must stay L2-resident (cannot spill to DRAM scratch)")
       let resIsL2 := taskOutSurfIdx[t]!.isNone && (lookupPlaced placedL2 repOfTask[t]!).isSome
       let lp? := taskLutPayloads[t]!
       let planRes : Except String MachineTilePlan := match pt.op with
@@ -1339,19 +1363,26 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             if kh == 1 && kw == 1 then pt.outShape.h
             else match pad with
               | .strip ptop pbot => pt.outShape.h + 2 - ptop - pbot
+              | .explicit ptop _ pbot _ => pt.outShape.h + 2 - ptop - pbot
               | _ => inSh.h
             else inSh.h
+          let inW := if pt.src1Win.fullW > 0 then
+            if kh == 1 && kw == 1 then pt.outShape.w
+            else match pad with
+              | .explicit _ pleft _ pright => pt.outShape.w + 2 - pleft - pright
+              | _ => pt.outShape.w
+            else inSh.w
           let cs : ConvSpec :=
             if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
-              { kernelSize := 1, mode := cMode, h := inH, w := inSh.w,
+              { kernelSize := 1, mode := cMode, h := inH, w := inW,
                 cin := cin, cout := cout, stride := 1, pad := pad,
                 hx := hx, vy := vy, edgePad := edgePad }
             else if kh == 3 && kw == 3 && sh == sw then
-              { kernelSize := 3, mode := cMode, h := inH, w := inSh.w,
+              { kernelSize := 3, mode := cMode, h := inH, w := inW,
                 cin := cin, cout := cout, stride := sh, pad := pad,
                 hx := hx, vy := vy, edgePad := edgePad }
             else
-              { kernelSize := max kh kw, mode := cMode, h := inH, w := inSh.w,
+              { kernelSize := max kh kw, mode := cMode, h := inH, w := inW,
                 cin := cin, cout := cout, stride := max sh sw, pad := pad,
                 kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw,
                 hx := hx, vy := vy, edgePad := edgePad }
@@ -1414,9 +1445,17 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             let d1Full ← getSh pt.inputs[0]! pt.name
             let d2Full ← getSh pt.inputs[1]! pt.name
             let outDims := shape4DToDims pt.outShape
-            -- Respect strip height when reading surface window on stripped DAG
-            let d1 : TensorDims := { c := d1Full.c, h := if pt.src1Win.fullH > 0 then outDims.h else d1Full.h, w := d1Full.w }
-            let d2 : TensorDims := { c := d2Full.c, h := if pt.src2Win.fullH > 0 then outDims.h else d2Full.h, w := d2Full.w }
+            -- Respect strip height/width when reading surface window on stripped DAG
+            let d1 : TensorDims := {
+              c := d1Full.c
+              h := if pt.src1Win.fullH > 0 then outDims.h else d1Full.h
+              w := if pt.src1Win.fullW > 0 then outDims.w else d1Full.w
+            }
+            let d2 : TensorDims := {
+              c := d2Full.c
+              h := if pt.src2Win.fullH > 0 then outDims.h else d2Full.h
+              w := if pt.src2Win.fullW > 0 then outDims.w else d2Full.w
+            }
             let (hw1, hw2, v1, v2) := if rev then (d2, d1, pt.inputs[1]!, pt.inputs[0]!) else (d1, d2, pt.inputs[0]!, pt.inputs[1]!)
             let s1L2 := isVidL2 v1
             let s2L2 := isVidL2 v2
@@ -1675,13 +1714,23 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       let some baseBid := lookupAssoc vidToBuf iv
         | throw s!"internal error: task '{pt.name}' input %{iv} has no allocated BufferId"
       let win := if slot == 0 then pt.src1Win else if slot == 1 then pt.src2Win else {}
-      if win.fullH > 0 then
+      if win.fullH > 0 || win.fullW > 0 then
         let inSh ← getSh iv pt.name
-        let winH := match pt.op with
+        let winH := if win.fullH > 0 then
+          match pt.op with
           | .neConv kh _ _ _ (.strip ptop pbot) .. =>
             if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
+          | .neConv kh _ _ _ (.explicit ptop _ pbot _) .. =>
+            if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
           | _ => pt.outShape.h
-        let winSh : Shape4D := { inSh with h := winH }
+          else inSh.h
+        let winW := if win.fullW > 0 then
+          match pt.op with
+          | .neConv _ kw _ _ (.explicit _ pleft _ pright) .. =>
+            if kw == 3 then pt.outShape.w + 2 - pleft - pright else pt.outShape.w
+          | _ => pt.outShape.w
+          else inSh.w
+        let winSh : Shape4D := { inSh with h := winH, w := winW }
         let subBid := buffers.size
         buffers := buffers.push (.subview baseBid 0 winSh win)
         inBufs := inBufs.push subBid
@@ -1691,7 +1740,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     -- Resolve output BufferId (single HWX output surface, subview into packed output surface, or intermediate L2/DRAM)
     let outBid ← match taskOutSurfIdx[ti]! with
       | some _ =>
-        if pt.subviewByteOff > 0 || pt.resWin.fullH > 0 then
+        if pt.subviewByteOff > 0 || pt.resWin.fullH > 0 || pt.resWin.fullW > 0 then
           let subBid := buffers.size
           buffers := buffers.push (.subview outSurfBufId pt.subviewByteOff pt.outShape pt.resWin)
           pure subBid
@@ -1850,6 +1899,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       outShape := pt.outShape
       tempL2 := tempL2
       liveL2Mask := l2Mask
+      src1L2Win := if src1IsL2Buf then pt.src1Win else {}
     }
 
   -- 5b. Compute Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` upper bounds for every

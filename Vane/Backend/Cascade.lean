@@ -427,6 +427,232 @@ def unrollHStripCascade (prog : AneProgram) (hFull : Nat) (radii : Array Nat)
     stripAxis := 2
   }
 
+/-- Unroll an `AneProgram` into a 2D `(W × H)` strip cascade inside a single HWX stage.
+    Splits width into `wCols` 64B-aligned output columns (`wStep % 32 == 0`) and height into
+    strips of height `hOut`, computing each column's horizontal halo directly from the input
+    surface (`colOffset` rounded down to 32 px) and cropping the final pointwise output layer
+    in L2 (`src1Win.colOffset`) before writing disjoint `[y0, y1) × [x0, x1)` tiles to DRAM. -/
+def unroll2DStripCascade (prog : AneProgram) (hFull wFull : Nat) (radii : Array Nat)
+    (maxTasks wStep hOut : Nat) : Except String AneProgram := do
+  if hFull == 0 || hOut == 0 || wStep == 0 || wStep % 32 != 0 || wFull <= wStep then
+    throw s!"2D strip cascade requires hFull >= 1, hOut >= 1, 32-aligned wStep < wFull (got hFull={hFull}, hOut={hOut}, wStep={wStep}, wFull={wFull})"
+  let g := prog.graph
+  let m := g.nodes.size
+  if g.outputs.size != 1 then
+    throw "2D strip cascade currently requires single-output graph"
+  let pm := buildProducerMap g
+  let outNodeIdx ← match lookupProd pm g.outputs[0]! with
+    | some (.inr ni) => pure ni
+    | _ => throw "2D strip cascade: output must be produced by a node"
+  if outNodeIdx + 1 != m then
+    throw "2D strip cascade: output node must be the final node in topological order"
+  if radii[outNodeIdx]! != 0 then
+    throw "2D strip cascade: final output node must have halo radius 0"
+  match g.nodes[outNodeIdx]!.op with
+  | .neConv 1 1 1 1 pad _ _ _ _ _ _ _ _ _ 1 1 false =>
+    if !(pad == .same || pad == .valid || pad == .explicit 0 0 0 0) then
+      throw "2D strip cascade: final 1x1 output node must have zero padding"
+  | _ => throw "2D strip cascade: final output node must be a 1x1 stride-1 neConv"
+  let totalRad := radii.foldl (· + ·) 0
+  let wCols := ceilDiv wFull wStep
+  let hStrips := ceilDiv hFull hOut
+  let totalTasks := wCols * hStrips * m
+  if totalTasks > maxTasks then
+    throw s!"2D strip cascade ({wCols}x{hStrips} × {m} = {totalTasks} tasks) exceeds limit {maxTasks}"
+  let shMap ← buildShapeMap g
+  let mut nextVid : ValueId := g.inputs.foldl (fun acc e => max acc (e.1 + 1)) 0
+  let mut newNodes : Array (IRNode AneOp) := Array.mkEmpty totalTasks
+  let mut newMeta : Array AneNodeMeta := Array.mkEmpty totalTasks
+  let mut finalOutVid : ValueId := 0
+
+  for c in [:wCols] do
+    let (x0, x1) := stripOutBand wFull wStep c
+    let outW := x1 - x0
+    let inX0Raw := if x0 >= totalRad then x0 - totalRad else 0
+    let inX0 := (inX0Raw / 32) * 32
+    let leftCrop := x0 - inX0
+    let inX1 := min wFull (x1 + totalRad)
+    let workW := inX1 - inX0
+
+    for s in [:hStrips] do
+      let (y0, y1) := stripOutBand hFull hOut s
+      let (outIntervals, inIntervals) ← propagateStripIntervals g radii hFull y0 y1
+      let mut stripVidMap : Array ValueId := Array.replicate m 0
+
+      for l in [:m] do
+        let nd := g.nodes[l]!
+        let origMeta := prog.getNodeMeta l
+        let (outLo, outHi) := outIntervals[l]!
+        let (inLo, _inHi) := inIntervals[l]!
+        let outH := outHi - outLo
+        let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
+        let isOut := l == outNodeIdx
+        let tileW := if isOut then outW else workW
+        let stripOutSh : Shape4D := { origOutSh with h := outH, w := tileW }
+
+        let newOp : AneOp := match nd.op with
+          | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
+            if kh == 1 && kw == 1 then
+              .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl hx vy edgePad
+            else
+              let pt := stripPadTop outLo
+              let pb := stripPadBot outHi hFull
+              .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
+          | other => other
+
+        let newInps : Array ValueId := nd.inputs.map fun iv =>
+          match lookupProd pm iv with
+          | some (.inl _) => iv
+          | some (.inr pIdx) => stripVidMap[pIdx]!
+          | none => iv
+
+        let isSrcInput := fun (slot : Nat) =>
+          match nd.inputs[slot]? with
+          | some iv => match lookupProd pm iv with | some (.inl _) => true | _ => false
+          | none => false
+
+        let src1Win : AneSurfaceWindow :=
+          if isSrcInput 0 then
+            { rowOffset := inLo, fullH := hFull, colOffset := inX0, fullW := wFull }
+          else if isOut && (leftCrop > 0 || workW != outW) then
+            { colOffset := leftCrop, fullW := workW }
+          else {}
+        let src2Win : AneSurfaceWindow :=
+          if isSrcInput 1 then
+            { rowOffset := inLo, fullH := hFull, colOffset := inX0, fullW := wFull }
+          else {}
+        let resWin : AneSurfaceWindow :=
+          if isOut then
+            { rowOffset := outLo, fullH := hFull, colOffset := x0, fullW := wFull }
+          else {}
+
+        let newVid := nextVid; nextVid := nextVid + 1
+        stripVidMap := stripVidMap.set! l newVid
+        newNodes := newNodes.push {
+          name := s!"{nd.name}_c{c}_s{s}"
+          op := newOp
+          inputs := newInps
+          outputs := #[(newVid, shape4DToTensorType stripOutSh)]
+        }
+        newMeta := newMeta.push {
+          logicalId := if origMeta.logicalId.isEmpty then nd.name else origMeta.logicalId
+          outPlacement := origMeta.outPlacement
+          src1Win := src1Win
+          src2Win := src2Win
+          resWin := resWin
+          stripOutputIdx? := if isOut then some 0 else none
+        }
+        if isOut then
+          finalOutVid := newVid
+
+  pure {
+    prog with
+    graph := { g with nodes := newNodes, outputs := #[finalOutVid] }
+    nodeMeta := newMeta
+    stripCount := wCols * hStrips
+    stripHeight := min hOut hFull
+    stripWidth := wStep
+    stripAxis := 2
+  }
+
+/-- Build a single interior 2D tile `AneProgram` covering output rows `[y0, y1)` and
+    worst-case column work width `workW` (for exact L2 zero-spill probing during auto 2D search). -/
+def buildSingleInterior2DStripAne (prog : AneProgram) (hFull wFull : Nat) (radii : Array Nat)
+    (y0 y1 x0 x1 inX0 workW : Nat) : Except String AneProgram := do
+  let g := prog.graph
+  let m := g.nodes.size
+  if g.outputs.size != 1 then
+    throw "2D strip probe requires single-output graph"
+  let pm := buildProducerMap g
+  let outNodeIdx ← match lookupProd pm g.outputs[0]! with
+    | some (.inr ni) => pure ni
+    | _ => throw "2D strip probe: output must be produced by a node"
+  if outNodeIdx + 1 != m || radii[outNodeIdx]! != 0 then
+    throw "2D strip probe: output node must be the final radius-0 node"
+  match g.nodes[outNodeIdx]!.op with
+  | .neConv 1 1 1 1 pad _ _ _ _ _ _ _ _ _ 1 1 false =>
+    if !(pad == .same || pad == .valid || pad == .explicit 0 0 0 0) then
+      throw "2D strip probe: final 1x1 output node must have zero padding"
+  | _ => throw "2D strip probe: final output node must be a 1x1 stride-1 neConv"
+  let shMap ← buildShapeMap g
+  let (outIntervals, inIntervals) ← propagateStripIntervals g radii hFull y0 y1
+  let outW := x1 - x0
+  let leftCrop := x0 - inX0
+  let mut nextVid : ValueId := g.inputs.foldl (fun acc e => max acc (e.1 + 1)) 0
+  let mut newNodes : Array (IRNode AneOp) := Array.mkEmpty m
+  let mut newMeta : Array AneNodeMeta := Array.mkEmpty m
+  let mut stripVidMap : Array ValueId := Array.replicate m 0
+  let mut finalOutVid : ValueId := 0
+  for l in [:m] do
+    let nd := g.nodes[l]!
+    let origMeta := prog.getNodeMeta l
+    let (outLo, outHi) := outIntervals[l]!
+    let (inLo, _inHi) := inIntervals[l]!
+    let outH := outHi - outLo
+    let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
+    let isOut := l == outNodeIdx
+    let tileW := if isOut then outW else workW
+    let stripOutSh : Shape4D := { origOutSh with h := outH, w := tileW }
+    let newOp : AneOp := match nd.op with
+      | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
+        if kh == 1 && kw == 1 then
+          .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl hx vy edgePad
+        else
+          let pt := stripPadTop outLo
+          let pb := stripPadBot outHi hFull
+          .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
+      | other => other
+    let newInps : Array ValueId := nd.inputs.map fun iv =>
+      match lookupProd pm iv with
+      | some (.inl _) => iv
+      | some (.inr pIdx) => stripVidMap[pIdx]!
+      | none => iv
+    let isSrcInput := fun (slot : Nat) =>
+      match nd.inputs[slot]? with
+      | some iv => match lookupProd pm iv with | some (.inl _) => true | _ => false
+      | none => false
+    let src1Win : AneSurfaceWindow :=
+      if isSrcInput 0 then
+        { rowOffset := inLo, fullH := hFull, colOffset := inX0, fullW := wFull }
+      else if isOut && (leftCrop > 0 || workW != outW) then
+        { colOffset := leftCrop, fullW := workW }
+      else {}
+    let src2Win : AneSurfaceWindow :=
+      if isSrcInput 1 then
+        { rowOffset := inLo, fullH := hFull, colOffset := inX0, fullW := wFull }
+      else {}
+    let resWin : AneSurfaceWindow :=
+      if isOut then
+        { rowOffset := outLo, fullH := hFull, colOffset := x0, fullW := wFull }
+      else {}
+    let newVid := nextVid; nextVid := nextVid + 1
+    stripVidMap := stripVidMap.set! l newVid
+    newNodes := newNodes.push {
+      name := nd.name
+      op := newOp
+      inputs := newInps
+      outputs := #[(newVid, shape4DToTensorType stripOutSh)]
+    }
+    newMeta := newMeta.push {
+      logicalId := if origMeta.logicalId.isEmpty then nd.name else origMeta.logicalId
+      outPlacement := origMeta.outPlacement
+      src1Win := src1Win
+      src2Win := src2Win
+      resWin := resWin
+      stripOutputIdx? := if isOut then some 0 else none
+    }
+    if isOut then
+      finalOutVid := newVid
+  pure {
+    prog with
+    graph := { g with nodes := newNodes, outputs := #[finalOutVid] }
+    nodeMeta := newMeta
+    stripCount := 1
+    stripHeight := y1 - y0
+    stripWidth := outW
+    stripAxis := 2
+  }
+
 /-- Build a single interior strip `AneProgram` covering output rows `[y0, y1)` of a `hFull`-row
     frame. Used by auto-strip selection to probe exact `planMemory` L2/DRAM behavior on one
     representative interior strip in O(M) time. -/

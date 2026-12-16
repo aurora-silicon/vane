@@ -186,6 +186,51 @@ theorem finalizeAneCompile_cm_eq
     (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) : cm = c :=
   (finalizeAneCompile_elim h).2.1
 
+private theorem tryAuto2DStripLoop_sync
+    {aneSplit : AneProgram} {hFull wFull : Nat} {radii : Array Nat} {maxTasks wStep : Nat} :
+    ∀ fuel curH a mp c,
+      tryAuto2DStripLoop aneSplit hFull wFull radii maxTasks wStep fuel curH = some (a, mp, c) →
+      syncAndEmit mp = .ok c
+  | 0, _, _, _, _, h => by simp [tryAuto2DStripLoop] at h
+  | fuel + 1, curH, a, mp, c, h => by
+    unfold tryAuto2DStripLoop at h
+    by_cases hGt : curH > hFull
+    · rw [ite_eq_left hGt] at h; cases h
+    · rw [ite_eq_right hGt] at h
+      cases hAtt : (do
+        let aneCasc ← Vane.Backend.Cascade.unroll2DStripCascade aneSplit hFull wFull radii maxTasks wStep curH
+        let mp' ← Vane.Backend.MemoryPlan.planMemory aneCasc
+        if mp'.scratchBytes != 0 then
+          throw s!"2D strip cascade still requires {mp'.scratchBytes} B DRAM scratch"
+        let cm' ← syncAndEmit mp'
+        pure (aneCasc, mp', cm')) with
+      | ok res =>
+        rw [hAtt] at h; cases h
+        obtain ⟨_, mp', _, _, hRest⟩ := except_bind_2 hAtt
+        obtain ⟨_, hRest2⟩ := except_ite_throw_ok hRest
+        obtain ⟨cm', hSync, hPure⟩ := except_bind_ok hRest2
+        cases hPure; exact hSync
+      | error msg =>
+        rw [hAtt] at h; dsimp only at h
+        cases hTx : isTextSizeExceededError msg with
+        | false => rw [hTx] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h; cases h
+        | true =>
+          rw [hTx] at h; simp only [↓reduceIte] at h
+          by_cases hLe1 : Vane.Tiling.ceilDiv hFull curH ≤ 1
+          · rw [ite_eq_left hLe1] at h; cases h
+          · rw [ite_eq_right hLe1] at h
+            exact tryAuto2DStripLoop_sync fuel _ a mp c h
+
+private theorem tryAuto2DStripPlan_sync
+    {aneSplit : AneProgram} {hFull wFull : Nat} {radii : Array Nat} {maxTasks : Nat}
+    {a : AneProgram} {mp : Vane.Machine.MachineProgram} {c : CompiledMachineProgram}
+    (h : tryAuto2DStripPlan aneSplit hFull wFull radii maxTasks = some (a, mp, c)) :
+    syncAndEmit mp = .ok c := by
+  unfold tryAuto2DStripPlan at h
+  cases hCh : chooseAuto2DStripPlan aneSplit hFull wFull radii maxTasks with
+  | none => rw [hCh] at h; cases h
+  | some p => rw [hCh] at h; exact tryAuto2DStripLoop_sync 16 p.2 a mp c h
+
 /-- Single shared elimination of `compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm)`:
     unfolds `compileAneProgram` once across `.off`, `.fixed`, and `.auto` to produce
     `a`, `mp`, and `c` with `syncAndEmit mp = .ok c` and `finalizeAneCompile aneIn a c = .ok (aneOut, cm)`. -/
@@ -221,24 +266,76 @@ theorem compileAneProgram_elim
       clear_value jpFallback
       cases hElig : Vane.Backend.Cascade.checkHStripEligible aneSplit with
       | ok tup =>
-        rcases tup with ⟨hFull, _, radii, maxTasks⟩
-        rw [hElig] at hA; dsimp only at hA; clear hElig
-        refine except_ite_prop_branch_ok hA (fun hA => ?_) hFallback
+        rcases tup with ⟨hFull, wFull, radii, maxTasks⟩
+        rw [hElig] at hA; dsimp -zeta only at hA; clear hElig
+        extract_lets -underBinder +onlyGivenNames _ _ _ jpAfter1d at hA
+        have hAfter1d : ∀ h1d : Option (AneProgram × CompiledMachineProgram),
+            (∀ res, h1d = some res → ∃ mp, syncAndEmit mp = .ok res.2) →
+            jpAfter1d () h1d = .ok (aneOut, cm) →
+            ∃ a mp c, syncAndEmit mp = .ok c ∧ finalizeAneCompile aneIn a c = .ok (aneOut, cm) := by
+          intro h1d hInv1d hJ
+          dsimp -zeta only [jpAfter1d] at hJ; clear jpAfter1d hA
+          extract_lets -underBinder +onlyGivenNames jpTry2d at hJ
+          have hTry2d : jpTry2d () = .ok (aneOut, cm) →
+              ∃ a mp c, syncAndEmit mp = .ok c ∧ finalizeAneCompile aneIn a c = .ok (aneOut, cm) := by
+            intro h2
+            dsimp -zeta only [jpTry2d] at h2; clear jpTry2d hJ
+            extract_lets -underBinder +onlyGivenNames jpUse1d at h2
+            have hUse1d : jpUse1d () = .ok (aneOut, cm) →
+                ∃ a mp c, syncAndEmit mp = .ok c ∧ finalizeAneCompile aneIn a c = .ok (aneOut, cm) := by
+              intro h1
+              dsimp -zeta only [jpUse1d] at h1; clear jpUse1d h2
+              cases h1d with
+              | none => exact hFallback h1
+              | some res =>
+                dsimp only at h1
+                cases hFin : finalizeAneCompile aneIn res.1 res.2 with
+                | error _ => rw [hFin] at h1; exact hFallback h1
+                | ok _ =>
+                  rw [hFin] at h1; cases h1
+                  obtain ⟨mp, hSync⟩ := hInv1d res rfl
+                  exact ⟨res.1, mp, res.2, hSync, hFin⟩
+            clear_value jpUse1d
+            cases h2d : tryAuto2DStripPlan aneSplit hFull wFull radii maxTasks with
+            | none => rw [h2d] at h2; exact hUse1d h2
+            | some tup2 =>
+              rcases tup2 with ⟨ane2d, mp2d, cm2d⟩
+              rw [h2d] at h2; dsimp only at h2
+              cases hFin : finalizeAneCompile aneIn ane2d cm2d with
+              | error _ => rw [hFin] at h2; exact hUse1d h2
+              | ok _ =>
+                rw [hFin] at h2; cases h2
+                exact ⟨ane2d, mp2d, cm2d, tryAuto2DStripPlan_sync h2d, hFin⟩
+          clear_value jpTry2d
+          cases h1d with
+          | none => exact hTry2d hJ
+          | some res =>
+            dsimp only at hJ
+            refine except_ite_branch_ok hJ (fun hZ => ?_) hTry2d
+            cases hFin : finalizeAneCompile aneIn res.1 res.2 with
+            | error _ => rw [hFin] at hZ; exact hTry2d hZ
+            | ok _ =>
+              rw [hFin] at hZ; cases hZ
+              obtain ⟨mp, hSync⟩ := hInv1d res rfl
+              exact ⟨res.1, mp, res.2, hSync, hFin⟩
+        clear_value jpAfter1d
+        refine except_ite_prop_branch_ok hA (fun hA => ?_) (fun hA => hAfter1d none (fun _ hc => by cases hc) hA)
+        dsimp only at hA
         cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
-        | none => rw [hStart] at hA; exact hFallback hA
+        | none => rw [hStart] at hA; exact hAfter1d none (fun _ hc => by cases hc) hA
         | some startH =>
-          rw [hStart] at hA; clear hStart
+          rw [hStart] at hA; dsimp only at hA; clear hStart
           obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok hA; clear hA
-          have hInvLoop : ∀ res, loopRes.2 = some res → ∃ mp, syncAndEmit mp = .ok res.2 := by
-            clear hAfter hFallback
+          have hInvLoop : ∀ res, loopRes.1 = some res → ∃ mp, syncAndEmit mp = .ok res.2 := by
+            clear hAfter hAfter1d hFallback
             exact forIn_range_inv
-              (P := fun st : Nat × Option (AneProgram × CompiledMachineProgram) =>
-                ∀ res, st.2 = some res → ∃ mp, syncAndEmit mp = .ok res.2)
+              (P := fun st : Option (AneProgram × CompiledMachineProgram) × Nat =>
+                ∀ res, st.1 = some res → ∃ mp, syncAndEmit mp = .ok res.2)
               _ _
               (fun _ a step hPa hf =>
                 except_ite_branch_ok hf (fun hf => by cases hf; exact hPa) fun hf => by
                   cases hAtt : (do
-                    let aneCasc ← Vane.Backend.Cascade.unrollHStripCascade aneSplit hFull radii maxTasks a.1
+                    let aneCasc ← Vane.Backend.Cascade.unrollHStripCascade aneSplit hFull radii maxTasks a.2
                     let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
                     let c ← syncAndEmit mp
                     pure (aneCasc, c)) with
@@ -253,16 +350,7 @@ theorem compileAneProgram_elim
                       (fun hf => by cases hf; exact hPa))
               _ _ (fun _ hc => by cases hc) hLoop
           clear hLoop
-          cases hSome : loopRes.2 with
-          | none => rw [hSome] at hAfter; exact hFallback hAfter
-          | some res =>
-            rw [hSome] at hAfter; dsimp only at hAfter
-            cases hFin : finalizeAneCompile aneIn res.1 res.2 with
-            | error _ => rw [hFin] at hAfter; exact hFallback hAfter
-            | ok _ =>
-              rw [hFin] at hAfter; cases hAfter
-              obtain ⟨mp, hSync⟩ := hInvLoop res hSome
-              exact ⟨res.1, mp, res.2, hSync, hFin⟩
+          exact hAfter1d loopRes.1 hInvLoop hAfter
       | error _ =>
         rw [hElig] at hA; dsimp only at hA; clear hElig
         refine except_ite_branch_ok hA (fun hA => ?_) hFallback
