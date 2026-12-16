@@ -3832,6 +3832,15 @@ theorem CoreMacroState.finishSingleLlm
     (by rw [evalNodes_append, st.hOnnx]; simp [evalNodes, hOnnxLast])
     (fun hNN => ⟨by rw [evalNodes_append, st.hCoreNN hNN]; simp [evalNodes, hCoreLast hNN], hYNN hNN⟩)
 
+/-- `onnxFp16InitLookup` (Lower) agrees pointwise with `lookupOnnxInitSpec` (Spec). -/
+theorem onnxFp16InitLookup_eq_lookupOnnxInitSpec (inits : List OnnxInitSpec) (name : String) :
+    onnxFp16InitLookup inits name = lookupOnnxInitSpec inits name := by
+  induction inits with
+  | nil => rfl
+  | cons sp rest ih =>
+    unfold onnxFp16InitLookup lookupOnnxInitSpec
+    split <;> simp [ih]
+
 /-- Build a `LowerAudioNodeResult` for a single-output Audio-layer ONNX node evaluated under
     `evalOnnxNodeAudio`. -/
 theorem lowerAudioNodeResult_single
