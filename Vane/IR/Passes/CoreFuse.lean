@@ -208,7 +208,7 @@ def isConvActQuantLegalCore (g : SSAGraph CoreOp) (convNd : IRNode CoreOp)
     else quantFormatSupportsLut .int8 lspec
 
 /-- Declarative rule: fuse single-consumer `Conv(..., act = .none) -> lut (.relu | .lut lspec)`
-    (with matching output type and M8A quantized/palettized LUT legality guard) in-place at the
+    (with matching output type and quantized/palettized LUT legality guard) in-place at the
     activation node, leaving the original unfused `Conv` dead for `dce`. -/
 def ruleFuseConvAct : RewriteRule CoreOp where
   name := "core.fuse_conv_act"
@@ -234,7 +234,7 @@ def ruleFuseConvAct : RewriteRule CoreOp where
         | none => none
       | _, _, _ => none) 0 g.nodes.toList
 
-/-- 3. Fuse single-consumer `Conv + ReLU/LUT` epilogue (respecting M8A quantized/palettized LUT
+/-- 3. Fuse single-consumer `Conv + ReLU/LUT` epilogue (respecting quantized/palettized LUT
        legality: palette supports any unshifted LUT, scaled integer supports any unscaled unshifted LUT). -/
 def fuseConvActCore (g : SSAGraph CoreOp) : SSAGraph CoreOp × Nat :=
   let (g', fused) := applyRewritesCounted (g.nodes.size + 1) [ruleFuseConvAct] g

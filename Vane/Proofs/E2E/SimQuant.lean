@@ -13,14 +13,15 @@ public section
 # ONNX → CoreIR Quantized & Palettized Weight Simulation (`Vane.Proofs.E2E.SimQuant`)
 
 Proves bit-exact ONNX → CoreIR simulation for:
-- `lowerNodesQuantSim_of_extStep`: lifts any standard/extended FP16 op `LowerExtNodeResult`
-  into `LowerNodesQuantSimResult` while preserving `int64Inits` and `DeqEnvRel`.
+- `lowerNodesQuantSim_of_step`: lifts any single-output or multi-output (`Split`)
+  `LowerOnnxNodeResult` into `LowerNodesQuantSimResult` while preserving `int64Inits` and
+  `DeqEnvRel`.
 - `lowerCastQuantToInt64_sim`: static `Cast` (`UINT8`/`UINT4` → `INT64`, 0 CoreIR nodes).
-- `lowerGatherPal_sim`: static palettized `Gather` (`pal1`–`pal8`) into
+- `lowerGatherPal_sim`: static palettized `Gather` (`pal1`–`pal8`, 4D/3D/2D) into
   `CoreOp.const (.quant qSpec)` → `CoreOp.dequantize (.pal wBits)` via shared
   `lowerDeqWeightStep_sim`.
-- `lowerDequantizeLinear_sim`: static `DequantizeLinear` (`UINT8`/`INT8`/`UINT4`/`INT4`) into
-  `CoreOp.const (.quant qSpec)` → `CoreOp.dequantize fmt` via shared `lowerDeqWeightStep_sim`.
+- `lowerDequantizeLinear_sim`: static `DequantizeLinear` (`UINT8`/`INT8`/`UINT4`/`INT4`, 4D/3D/2D)
+  into `CoreOp.const (.quant qSpec)` → `CoreOp.dequantize fmt` via shared `lowerDeqWeightStep_sim`.
 - `lowerConvQuant_sim`: quantized/palettized 4D `Conv` (`1×1` / `3×3`, stride-1, `group = 1`,
   optional bias).
 - `lowerGemmQuant_sim`: quantized/palettized static `Gemm` (`transA = 0`, `transB = 1`,
@@ -62,21 +63,17 @@ theorem checkOutputsDisjointFromDeq_of_lower
       simp only [hF]
       exact ih hDisj
 
-theorem lowerNodesQuantSim_of_extStep
+/-- Lift any `LowerOnnxNodeResult` (single-output or multi-output `Split`, leaving `int64Inits`
+    and `deqMp` / `deqEnv` unchanged) into `LowerNodesQuantSimResult`. -/
+theorem lowerNodesQuantSim_of_step
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
     {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
     {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
     {deqMp deqMp' : OnnxDeqLowerMap}
     {acc coreNds coreNodes : List (IRNode CoreOp)}
     {envOnnx : OnnxValEnv} {deqEnv : OnnxDeqWeightMap} {envCore : Env CoreQuantScalar}
-    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
-    (hDisjI64 : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
-    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
-    (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
-    (hNotDeq : nd.opType ≠ "DequantizeLinear")
-    (hNotQuantCG : (nd.opType = "Conv" ∨ nd.opType = "Gemm") →
-      (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = false)
-    (hStep : LowerExtNodeResult opset int64Inits nd nextVid nv1 mp mp1 coreNds envOnnx envCore)
+    (hStep : LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds
+      deqEnv envOnnx envCore)
     (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
     (hInit : InitEnvMatch inits envOnnx)
     (hTail : lowerOnnxNodes opset inits int64Inits quantInits nv1 mp1 deqMp rest
@@ -91,78 +88,15 @@ theorem lowerNodesQuantSim_of_extStep
         nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore) :
     LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
       nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
-  obtain ⟨outName, yOnnx, envCore1, hLe, hPres, hNotDup, hEvalExt, hEvalOnnx1, hRel1, hNN1⟩ := hStep
-  have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
-  have hEvalQuantNd : evalOnnxNodeQuant opset inits int64Inits quantInits envOnnx deqEnv nd =
-      .ok ((outName, yOnnx) :: envOnnx, deqEnv) := by
-    unfold evalOnnxNodeQuant
-    simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjDeq]
-    split
-    · rename_i hOp; exact absurd hOp hNotDeq
-    · rename_i hOp
-      have hNoQ := hNotQuantCG (Or.inl hOp)
-      rw [hDeqRel.1] at hNoQ
-      simp only [hNoQ, Bool.false_eq_true, ↓reduceIte, hEvalExt, pure, Except.pure]
-    · rename_i hOp
-      have hNoQ := hNotQuantCG (Or.inr hOp)
-      rw [hDeqRel.1] at hNoQ
-      simp only [hNoQ, Bool.false_eq_true, ↓reduceIte, hEvalExt, pure, Except.pure]
-    · simp only [hEvalExt, pure, Except.pure]
-  have hEvalPalNd := evalOnnxNodeQuant_imp_quantPal hEvalQuantNd
+  obtain ⟨envOnnx1, envCore1, hLe, hPres, hInit1, hEvalNd, hEvalOnnx1, hRel1, hNN1⟩ := hStep
   have hDeqRel1 := hDeqRel.mono hLe hPres
   obtain ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hDeqRel', hNNRest⟩ :=
-    ih int64Inits nv1 mp1 deqMp (coreNds.reverse ++ acc) ((outName, yOnnx) :: envOnnx) deqEnv envCore1
-      hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDup)
+    ih int64Inits nv1 mp1 deqMp (coreNds.reverse ++ acc) envOnnx1 deqEnv envCore1
+      hTail hRel1 hDeqRel1 (hInit1 hInit)
   refine ⟨envOnnx', deqEnv', envCore', coreNds ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesAudio
-    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd)]
-    exact hEvalRest
-  · rw [evalNodes_append, hEvalOnnx1]
-    exact hOnnxRest
-  · intro hNN
-    obtain ⟨hCore1, hAllNN1⟩ := hNN1 hNN
-    obtain ⟨hCoreRest, hAllNN'⟩ := hNNRest hAllNN1
-    exact ⟨by rw [evalNodes_append, hCore1]; exact hCoreRest, hAllNN'⟩
-
-/-- Lift any LLM-layer ONNX op (`Neg`, `RMSNormalization`) `LowerLlmNodeResult` into
-    `LowerNodesQuantSimResult` while preserving `int64Inits` and `DeqEnvRel`. -/
-theorem lowerNodesQuantSim_of_llmStep
-    {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
-    {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
-    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
-    {deqMp deqMp' : OnnxDeqLowerMap}
-    {acc coreNds coreNodes : List (IRNode CoreOp)}
-    {envOnnx : OnnxValEnv} {deqEnv : OnnxDeqWeightMap} {envCore : Env CoreQuantScalar}
-    (hDisjI64 : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
-    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
-    (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
-    (hStep : LowerLlmNodeResult opset nd nextVid nv1 mp mp1 coreNds envOnnx envCore)
-    (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
-    (hInit : InitEnvMatch inits envOnnx)
-    (hTail : lowerOnnxNodes opset inits int64Inits quantInits nv1 mp1 deqMp rest
-      (coreNds.reverse ++ acc) = .ok (nextVid', mp', int64Inits', deqMp', coreNodes))
-    (ih : ∀ int64Inits nextVid mp deqMp acc envOnnx deqEnv envCore,
-      lowerOnnxNodes opset inits int64Inits quantInits nextVid mp deqMp rest acc =
-        .ok (nextVid', mp', int64Inits', deqMp', coreNodes) →
-      LowerEnvRel nextVid mp envOnnx envCore →
-      DeqEnvRel nextVid deqMp deqEnv envCore →
-      InitEnvMatch inits envOnnx →
-      LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits rest
-        nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore) :
-    LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
-      nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
-  obtain ⟨outName, yOnnx, envCore1, hLe, hPres, hNotDup, hEvalLlmFn, hEvalOnnx1, hRel1, hNN1⟩ := hStep
-  have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
-  have hEvalLlmNd := hEvalLlmFn inits int64Inits quantInits deqEnv hDisjI64 hDisjQ hDisjDeq
-  have hDeqRel1 := hDeqRel.mono hLe hPres
-  obtain ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, hEvalRest, hOnnxRest, hRel', hDeqRel', hNNRest⟩ :=
-    ih int64Inits nv1 mp1 deqMp (coreNds.reverse ++ acc) ((outName, yOnnx) :: envOnnx) deqEnv envCore1
-      hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDup)
-  refine ⟨envOnnx', deqEnv', envCore', coreNds ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
-  · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesAudio
-    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio hEvalLlmNd]
+  · unfold evalOnnxNodes
+    simp only [bind, Except.bind, hEvalNd]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnx1]
     exact hOnnxRest
@@ -486,7 +420,7 @@ theorem lowerDeqWeightStep_sim
       (wShape = [cout, cin] ∧ kh = 1 ∧ kw = 1))
     (hPos : 0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw)
     (hExt : extractQuantConvWeights? qSpec cout cin (kh * kw) = some qWeights)
-    (hEvalAudioNd : evalOnnxNodeAudio opset inits int64Inits quantInits envOnnx deqEnv nd =
+    (hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
       .ok (envOnnx, int64Inits, (outName, { shape := wShape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv))
     (hTail : lowerOnnxNodes opset inits int64Inits quantInits (nextVid + 2) mp
       ((outName, { vid := nextVid + 1, shape := wShape, qSpec := qSpec, qWeights := qWeights }) :: deqMp)
@@ -598,8 +532,8 @@ theorem lowerDeqWeightStep_sim
       hRel2 hDeqRel2 hInit
   refine ⟨envOnnx', deqEnv', envCore', [qNode, deqNode] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesAudio
-    simp only [bind, Except.bind, hEvalAudioNd]
+  · unfold evalOnnxNodes
+    simp only [bind, Except.bind, hEvalNd]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnxStep]
     exact hOnnxRest
@@ -683,8 +617,8 @@ theorem resolveDeqZeroPoint_cases {quantInits : OnnxQuantInitMap} {xFmt : QuantF
             split at hZpLower <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> cases hZpLower <;> rfl
 
 /-- Unified simulation for `DequantizeLinear` covering 4D `[Cout, Cin, Kh, Kw]`, 3D pointwise
-    `[Cout, Cin, 1]`, and 2D `[Cout, Cin]` quantized weights under `evalOnnxNodeAudio`. -/
-theorem lowerDequantizeLinear_any_sim
+    `[Cout, Cin, 1]`, and 2D `[Cout, Cin]` quantized weights under `evalOnnxNode`. -/
+theorem lowerDequantizeLinear_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
     {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
     {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
@@ -756,108 +690,48 @@ theorem lowerDequantizeLinear_any_sim
         have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
         have hPTCases := checkDeqScaleMode_cases hPTLower
         have hZpCases := resolveDeqZeroPoint_cases hZpLower
-        have hEvalAudioNd : evalOnnxNodeAudio opset inits int64Inits quantInits envOnnx deqEnv nd =
+        have hEvalDeq : evalOnnxDequantizeLinear opset inits quantInits envOnnx deqEnv nd =
+            .ok ((outName, deqEntry) :: deqEnv) := by
+          unfold evalOnnxDequantizeLinear
+          simp only [hOpset19, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
+            outName, hOutNe, hNotDupOnnx, hNotDupQD.1, hNotDupDeq, Bool.or_self,
+            hXSpec, hOpset4]
+          rcases hShShape with ⟨hShEq, hKProp⟩ | ⟨hShEq, rfl, rfl⟩ | ⟨hShEq, rfl, rfl⟩ <;>
+          (first
+            | (have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
+                 rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
+               rw [hShEq] at hAxRange hPTCases ⊢
+               simp only [hKBool, ↓reduceIte, pure, Except.pure, hAxRange, Bool.false_eq_true, hScaleSpec])
+            | (rw [hShEq] at hAxRange hPTCases ⊢
+               simp only [beq_self_eq_true, ↓reduceIte, pure, Except.pure, hAxRange, Bool.false_eq_true, hScaleSpec])
+            | (rw [hShEq] at hAxRange hPTCases ⊢
+               simp only [pure, Except.pure, hAxRange, Bool.false_eq_true, ↓reduceIte, hScaleSpec])) <;>
+          (rcases hPTCases with ⟨h1, rfl⟩ | ⟨h1F, h2, h3F, rfl⟩ <;>
+           (first
+             | simp only [h1, ↓reduceIte, hNormSc]
+             | simp only [h1F, h2, h3F, Bool.false_eq_true, ↓reduceIte, hNormSc]) <;>
+           (rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
+            · rw [hZpNone]; dsimp only
+              dsimp only [qSpec] at hExt
+              rw [hExt]
+              simp only [deqEntry, qSpec, hShEq]
+            · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
+              simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
+              rcases hZpBranch with ⟨hIpt, hZShF, hZpVal⟩ | ⟨hIpt, hZShF, hZpVal⟩ <;> first
+                | (cases hIpt; done)
+                | (simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
+                   split at hZpVal <;> rename_i hAll <;>
+                     simp only [hAll, Bool.false_eq_true, ↓reduceIte] <;> subst hZpVal <;>
+                     (dsimp only [qSpec] at hExt
+                      rw [hExt]
+                      simp only [deqEntry, qSpec, hShEq]))))
+        have hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
             .ok (envOnnx, int64Inits, (outName, deqEntry) :: deqEnv) := by
-          have hEval3 :
-              (xSpec.shape = [cout, cin, 1] ∧ kh = 1 ∧ kw = 1 →
-                evalOnnxDequantizeLinear1D opset inits quantInits envOnnx deqEnv nd =
-                  .ok ((outName, deqEntry) :: deqEnv)) ∧
-              (((xSpec.shape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
-                (xSpec.shape = [cout, cin] ∧ kh = 1 ∧ kw = 1)) →
-                evalOnnxDequantizeLinear opset inits quantInits envOnnx deqEnv nd =
-                  .ok ((outName, deqEntry) :: deqEnv)) := by
-            constructor <;>
-            (first
-              | (rintro ⟨hShEq, rfl, rfl⟩
-                 unfold evalOnnxDequantizeLinear1D
-                 rw [hShEq] at hAxRange hPTCases
-                 have h3Cast : (([cout, cin, 1] : List Nat).length : Int) = 3 := rfl
-                 rw [h3Cast] at hAxRange hPTCases
-                 simp only [hOpset19, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
-                   outName, hOutNe, hNotDupOnnx, hNotDupQD.1, hNotDupDeq, Bool.or_self,
-                   hXSpec, hOpset4, hShEq, beq_self_eq_true, pure, Except.pure, hAxRange, hScaleSpec])
-              | (intro h42
-                 unfold evalOnnxDequantizeLinear
-                 simp only [hOpset19, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
-                   outName, hOutNe, hNotDupOnnx, hNotDupQD.1, hNotDupDeq, Bool.or_self,
-                   hXSpec, hOpset4]
-                 rcases h42 with ⟨hShEq, hKProp⟩ | ⟨hShEq, rfl, rfl⟩ <;>
-                 (first
-                   | (have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
-                        rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
-                      rw [hShEq] at hAxRange hPTCases ⊢
-                      simp only [hKBool, ↓reduceIte, pure, Except.pure, hAxRange, Bool.false_eq_true, hScaleSpec])
-                   | (rw [hShEq] at hAxRange hPTCases ⊢
-                      simp only [pure, Except.pure, hAxRange, Bool.false_eq_true, ↓reduceIte, hScaleSpec])))) <;>
-            (rcases hPTCases with ⟨h1, rfl⟩ | ⟨h1F, h2, h3F, rfl⟩ <;>
-             (first
-               | simp only [h1, ↓reduceIte, hNormSc]
-               | simp only [h1F, h2, h3F, Bool.false_eq_true, ↓reduceIte, hNormSc]) <;>
-             (rcases hZpCases with ⟨hZpNone, rfl⟩ | ⟨zpName, zpSpec, hZpSome, hZpSp, hFmtF, hZpBranch⟩
-              · rw [hZpNone]; dsimp only
-                dsimp only [qSpec] at hExt
-                first | (rw [Nat.mul_one] at hExt; rw [hExt]) | rw [hExt]
-                simp only [deqEntry, qSpec, hShEq]
-              · rw [hZpSome]; dsimp only; rw [hZpSp]; dsimp only
-                simp only [hFmtF, Bool.false_eq_true, ↓reduceIte]
-                rcases hZpBranch with ⟨hIpt, hZShF, hZpVal⟩ | ⟨hIpt, hZShF, hZpVal⟩ <;> first
-                  | (cases hIpt; done)
-                  | (simp only [hZShF, Bool.false_eq_true, ↓reduceIte]
-                     split at hZpVal <;> rename_i hAll <;>
-                       simp only [hAll, Bool.false_eq_true, ↓reduceIte] <;> subst hZpVal <;>
-                       (dsimp only [qSpec] at hExt
-                        first | (rw [Nat.mul_one] at hExt; rw [hExt]) | rw [hExt]
-                        simp only [deqEntry, qSpec, hShEq]))))
-          rcases hShShape with h4 | h3 | h2
-          · exact evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm (evalOnnxNodeQuant_imp_quantPal (by
-              unfold evalOnnxNodeQuant
-              simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-                hDisjDeq, hOp, hEval3.2 (Or.inl h4), pure, Except.pure])))
-          · have hInGe1 : nd.inputs.size >= 1 := by
-              simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hArity
-              rcases hArity.1 with h2 | h3 <;> omega
-            unfold evalOnnxNodeAudio
-            simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-              hDisjDeq, hOp, hInGe1, hXSpec, h3.1, List.length_cons, List.length_nil,
-              beq_self_eq_true, hEval3.1 h3, pure, Except.pure]
-          · exact evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm (evalOnnxNodeQuant_imp_quantPal (by
-              unfold evalOnnxNodeQuant
-              simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-                hDisjDeq, hOp, hEval3.2 (Or.inr h2), pure, Except.pure])))
+          unfold evalOnnxNode
+          simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
+            hDisjDeq, hOp, hEvalDeq, pure, Except.pure]
         exact lowerDeqWeightStep_sim (baseName := baseName) (outName := outName) (wShape := xSpec.shape)
-          hShShape ⟨hco, hci, hkh, hkw⟩ hExt hEvalAudioNd hTail hRel hDeqRel hInit ih
-
-theorem lowerDequantizeLinear_sim
-    {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
-    {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
-    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
-    {deqMp deqMp1 deqMp' : OnnxDeqLowerMap}
-    {acc coreNds coreNodes : List (IRNode CoreOp)}
-    {envOnnx : OnnxValEnv} {deqEnv : OnnxDeqWeightMap} {envCore : Env CoreQuantScalar}
-    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
-    (hDisjI64 : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
-    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
-    (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
-    (hOp : nd.opType = "DequantizeLinear")
-    (_hNot3D : ∀ xSpec, onnxQuantInitLookup quantInits nd.inputs[0]! = some xSpec → xSpec.shape.length ≠ 3)
-    (hStep : lowerDequantizeLinear opset inits quantInits nextVid mp deqMp nd =
-      .ok (nv1, mp1, deqMp1, coreNds))
-    (hTail : lowerOnnxNodes opset inits int64Inits quantInits nv1 mp1 deqMp1 rest
-      (coreNds.reverse ++ acc) = .ok (nextVid', mp', int64Inits', deqMp', coreNodes))
-    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
-    (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
-    (hInit : InitEnvMatch inits envOnnx)
-    (ih : ∀ int64Inits nextVid mp deqMp acc envOnnx deqEnv envCore,
-      lowerOnnxNodes opset inits int64Inits quantInits nextVid mp deqMp rest acc =
-        .ok (nextVid', mp', int64Inits', deqMp', coreNodes) →
-      LowerEnvRel nextVid mp envOnnx envCore →
-      DeqEnvRel nextVid deqMp deqEnv envCore →
-      InitEnvMatch inits envOnnx →
-      LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits rest
-        nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore) :
-    LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
-      nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore :=
-  lowerDequantizeLinear_any_sim hDomOk hDisjI64 hDisjQ hDisjD hOp hStep hTail hRel hDeqRel hInit ih
+          hShShape ⟨hco, hci, hkh, hkw⟩ hExt hEvalNd hTail hRel hDeqRel hInit ih
 
 theorem lowerCastQuantToInt64_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits1 int64Inits' : OnnxInt64InitMap}
@@ -916,9 +790,9 @@ theorem lowerCastQuantToInt64_sim
     have hNotDupDeq : (onnxDeqWeightLookup deqEnv outName).isSome = false := by
       rw [← hDeqRel.1 outName]; exact hNotDupIQD.2
     have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
-    have hEvalPalNd : evalOnnxNodeQuantPal opset inits int64Inits quantInits envOnnx deqEnv nd =
+    have hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
         .ok (envOnnx, (outName, spec) :: int64Inits, deqEnv) := by
-      unfold evalOnnxNodeQuantPal
+      unfold evalOnnxNode
       simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
         hDisjDeq, hOp]
       unfold evalOnnxCastQuantToInt64
@@ -929,13 +803,13 @@ theorem lowerCastQuantToInt64_sim
       ih ((outName, spec) :: int64Inits) nextVid mp deqMp acc envOnnx deqEnv envCore
         (by simpa [outName, spec, vals] using hTail) hRel hDeqRel hInit
     refine ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, ?_, hOnnxRest, hRel', hDeqRel', hNNRest⟩
-    unfold evalOnnxNodesAudio
-    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd)]
+    unfold evalOnnxNodes
+    simp only [bind, Except.bind, hEvalNd]
     exact hEvalRest
 
 /-- Unified simulation for palettized `Gather` covering 4D `[Cout, Cin, Kh, Kw]`, 3D pointwise
-    `[Cout, Cin, 1]`, and 2D `[Cout, Cin]` indices under `evalOnnxNodeAudio`. -/
-theorem lowerGatherPal_any_sim
+    `[Cout, Cin, 1]`, and 2D `[Cout, Cin]` indices under `evalOnnxNode`. -/
+theorem lowerGatherPal_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits1 int64Inits' : OnnxInt64InitMap}
     {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
     {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
@@ -1026,88 +900,32 @@ theorem lowerGatherPal_any_sim
         have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
         have hPosCC : (cout == 0 || cin == 0) = false := by
           simp [beq_false_of_ne (Nat.ne_of_gt hco), beq_false_of_ne (Nat.ne_of_gt hci)]
-        have hEvalAudioNd : evalOnnxNodeAudio opset inits int64Inits quantInits envOnnx deqEnv nd =
+        have hEvalGather : evalOnnxGatherPal inits int64Inits quantInits envOnnx deqEnv nd =
+            .ok ((outName, { shape := idxSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv) := by
+          unfold evalOnnxGatherPal
+          simp only [hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAxis,
+            outName, hOutNe, hNotDupOnnx, hNotDupIQD.1.1, hNotDupIQD.1.2, hNotDupDeq, Bool.or_self,
+            hDataSpec, hCbProps.1, hCbProps.2, pure, Except.pure, hPalSz, hPalFin, hIdxSpec]
+          rcases hShShape with ⟨hSh4, hKProp⟩ | ⟨hSh3, rfl, rfl⟩ | ⟨hSh2, rfl, rfl⟩
+          · have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
+              rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
+            simp only [hSh4, hPosCC, hKBool, Bool.false_eq_true, ↓reduceIte, hIdxRange]
+            dsimp only [qSpec, codes, palWords] at hExt
+            rw [hExt]
+          · simp only [hSh3, hPosCC, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, hIdxRange]
+            dsimp only [qSpec, codes, palWords] at hExt
+            rw [hExt]
+          · simp only [hSh2, hPosCC, Bool.false_eq_true, ↓reduceIte, hIdxRange]
+            dsimp only [qSpec, codes, palWords] at hExt
+            rw [hExt]
+        have hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
             .ok (envOnnx, int64Inits,
               (outName, { shape := idxSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv) := by
-          rcases hShShape with ⟨hSh4, hKProp⟩ | ⟨hSh3, rfl, rfl⟩ | ⟨hSh2, rfl, rfl⟩
-          · have hEvalPalNd : evalOnnxNodeQuantPal opset inits int64Inits quantInits envOnnx deqEnv nd =
-                .ok (envOnnx, int64Inits,
-                  (outName, { shape := idxSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv) := by
-              unfold evalOnnxNodeQuantPal
-              simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-                hDisjDeq, hOp]
-              unfold evalOnnxGatherPal
-              have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
-                rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
-              simp only [hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAxis,
-                outName, hOutNe, hNotDupOnnx, hNotDupIQD.1.1, hNotDupIQD.1.2, hNotDupDeq, Bool.or_self,
-                hDataSpec, hCbProps.1, hCbProps.2, pure, Except.pure, hPalSz, hPalFin, hIdxSpec,
-                hSh4, hPosCC, hKBool, hIdxRange]
-              dsimp only [qSpec, codes, palWords] at hExt
-              rw [hExt]
-            exact evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd)
-          · have hInGe2 : nd.inputs.size >= 2 := by
-              simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hArity
-              omega
-            unfold evalOnnxNodeAudio
-            simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-              hDisjDeq, hOp, hInGe2, hIdxSpec, hSh3, List.length_cons, List.length_nil, beq_self_eq_true]
-            unfold evalOnnxGatherPal1D
-            simp only [hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAxis,
-              outName, hOutNe, hNotDupOnnx, hNotDupIQD.1.1, hNotDupIQD.1.2, hNotDupDeq, Bool.or_self,
-              hDataSpec, hCbProps.1, hCbProps.2, pure, Except.pure, hPalSz, hPalFin, hIdxSpec,
-              hSh3, hPosCC, beq_self_eq_true, hIdxRange]
-            dsimp only [qSpec, codes, palWords] at hExt
-            rw [Nat.mul_one] at hExt
-            rw [hExt]
-          · have hEvalPalNd : evalOnnxNodeQuantPal opset inits int64Inits quantInits envOnnx deqEnv nd =
-                .ok (envOnnx, int64Inits,
-                  (outName, { shape := idxSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv) := by
-              unfold evalOnnxNodeQuantPal
-              simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-                hDisjDeq, hOp]
-              unfold evalOnnxGatherPal
-              simp only [hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAxis,
-                outName, hOutNe, hNotDupOnnx, hNotDupIQD.1.1, hNotDupIQD.1.2, hNotDupDeq, Bool.or_self,
-                hDataSpec, hCbProps.1, hCbProps.2, pure, Except.pure, hPalSz, hPalFin, hIdxSpec,
-                hSh2, hPosCC, hIdxRange]
-              dsimp only [qSpec, codes, palWords] at hExt
-              rw [hExt]
-            exact evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd)
+          unfold evalOnnxNode
+          simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
+            hDisjDeq, hOp, hEvalGather, pure, Except.pure]
         exact lowerDeqWeightStep_sim (baseName := baseName) (outName := outName) (wShape := idxSpec.shape)
-          hShShape ⟨hco, hci, hkh, hkw⟩ hExt hEvalAudioNd hTail hRel hDeqRel hInit ih
-
-theorem lowerGatherPal_sim
-    {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits1 int64Inits' : OnnxInt64InitMap}
-    {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
-    {nextVid nv1 nextVid' : Nat} {mp mp1 mp' : OnnxLowerMap}
-    {deqMp deqMp1 deqMp' : OnnxDeqLowerMap}
-    {acc coreNds coreNodes : List (IRNode CoreOp)}
-    {envOnnx : OnnxValEnv} {deqEnv : OnnxDeqWeightMap} {envCore : Env CoreQuantScalar}
-    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
-    (hDisjI64 : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
-    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
-    (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
-    (hOp : nd.opType = "Gather")
-    (_hNot3D : ∀ idxSpec, onnxInt64EnvLookup int64Inits nd.inputs[1]! = some idxSpec → idxSpec.shape.length ≠ 3)
-    (hStep : lowerGatherPal inits int64Inits quantInits nextVid mp deqMp nd =
-      .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
-    (hTail : lowerOnnxNodes opset inits int64Inits1 quantInits nv1 mp1 deqMp1 rest
-      (coreNds.reverse ++ acc) = .ok (nextVid', mp', int64Inits', deqMp', coreNodes))
-    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
-    (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
-    (hInit : InitEnvMatch inits envOnnx)
-    (ih : ∀ int64Inits nextVid mp deqMp acc envOnnx deqEnv envCore,
-      lowerOnnxNodes opset inits int64Inits quantInits nextVid mp deqMp rest acc =
-        .ok (nextVid', mp', int64Inits', deqMp', coreNodes) →
-      LowerEnvRel nextVid mp envOnnx envCore →
-      DeqEnvRel nextVid deqMp deqEnv envCore →
-      InitEnvMatch inits envOnnx →
-      LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits rest
-        nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore) :
-    LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
-      nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore :=
-  lowerGatherPal_any_sim hDomOk hDisjI64 hDisjQ hDisjD hOp hStep hTail hRel hDeqRel hInit ih
+          hShShape ⟨hco, hci, hkh, hkw⟩ hExt hEvalNd hTail hRel hDeqRel hInit ih
 
 -- ============================================================================
 -- 4. `lowerConvQuant_sim`
@@ -1191,8 +1009,8 @@ private theorem lowerQuantConvNode_sim
     (hYSh : yOnnx.shape = outShape)
     (hYNN : ∀ idx, isF16NaN (yOnnx.data idx) = false)
     (hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false)
-    (hEvalQuantNd : evalOnnxNodeQuant opset inits int64Inits quantInits envOnnx deqEnv nd =
-      .ok ((nd.outputs[0]!, yOnnx) :: envOnnx, deqEnv))
+    (hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+      .ok ((nd.outputs[0]!, yOnnx) :: envOnnx, int64Inits, deqEnv))
     (hTail : lowerOnnxNodes opset inits int64Inits quantInits (nextVid + 1)
       ((nd.outputs[0]!, nextVid, outShape, false) :: mp) deqMp rest
       (([({ name := if nd.name.isEmpty then nd.outputs[0]! else nd.name
@@ -1256,8 +1074,8 @@ private theorem lowerQuantConvNode_sim
     ih int64Inits (nextVid + 1) _ deqMp _ _ deqEnv _ hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDupOnnx)
   refine ⟨envOnnx', deqEnv', envCore', [coreNdDef] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · cases bInfo? <;> simpa [List.reverse_append, List.reverse_reverse, List.append_assoc, coreNdDef] using hEqAcc
-  · unfold evalOnnxNodesAudio
-    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm (evalOnnxNodeQuant_imp_quantPal hEvalQuantNd))]
+  · unfold evalOnnxNodes
+    simp only [bind, Except.bind, hEvalNd]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnxStep]
     exact hOnnxRest
@@ -1389,16 +1207,21 @@ theorem lowerConvQuant_sim
               have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
               have hIsQuantOnnx : (nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome) = true := by
                 rw [← hDeqRel.1]; exact hIsQuantW
-              have hEvalQuantNd : evalOnnxNodeQuant opset inits int64Inits quantInits envOnnx deqEnv nd =
-                  .ok ((outName, yOnnx) :: envOnnx, deqEnv) := by
+              have hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+                  .ok ((outName, yOnnx) :: envOnnx, int64Inits, deqEnv) := by
                 have hRcO : resolveOnnxConv attrs tvX.shape [cout, cinW, kh, kw] (tvB?.map TensorVal.shape) = .ok rc := by
                   rw [hShX, hBShEq]; exact hRc
                 have hDeqVal' : deqEntryToCoreTensorVal cout cinW kh kw
                     { shape := [cout, cinW, kh, kw], qSpec := wEntry.qSpec, qWeights := wEntry.qWeights } = some wDeq := by
                   rw [← hWSh]; exact hDeqVal
-                unfold evalOnnxNodeQuant
+                have hInGe1 : nd.inputs.size >= 1 := by
+                  simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hArity
+                  rcases hArity.1 with h2 | h3 <;> omega
+                have hNot3DX : (tvX.shape.length == 3) = false := by
+                  rw [hShX, hXSh4D]; rfl
+                unfold evalOnnxNode
                 simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
-                  hDisjDeq, hOp, hIsQuantOnnx]
+                  hDisjDeq, hOp, hInGe1, hOnnxX, hNot3DX, hIsQuantOnnx]
                 unfold evalOnnxConvQuant
                 simp only [hArity, outName, hOutNe, hNotDupOnnx, hNotDupDeq, Bool.or_self,
                   Bool.false_eq_true, ↓reduceIte, hOnnxX, hWOnnx, hWSh, hKhKw, Bool.not_true,
@@ -1415,7 +1238,7 @@ theorem lowerConvQuant_sim
                     Bool.false_eq_true, ↓reduceIte, hBiasOk, Bool.not_true, hDeqVal', hRcKh, hRcKw,
                     hEvalConv, unliftFp16Tensor_liftFp16Tensor]
               exact lowerQuantConvNode_sim hCoreX hCoreW hUnliftW hBiasCore
-                (hRcKh.symm ▸ hRcKw.symm ▸ hEvalConv) hOutD hYSh hYNN hNotDupOnnx hEvalQuantNd
+                (hRcKh.symm ▸ hRcKw.symm ▸ hEvalConv) hOutD hYSh hYNN hNotDupOnnx hEvalNd
                 (by cases bInfo? <;> exact hTail) hRel hDeqRel hInit ih
 
 -- ============================================================================
@@ -1517,9 +1340,9 @@ theorem lowerGemmQuant_sim
     have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
     have hIsQuantOnnx : (nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome) = true := by
       rw [← hDeqRel.1]; exact hIsQuantW
-    have hEvalQuantNd : evalOnnxNodeQuant opset inits int64Inits quantInits envOnnx deqEnv nd =
-        .ok ((outName, yOnnx) :: envOnnx, deqEnv) := by
-      unfold evalOnnxNodeQuant
+    have hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+        .ok ((outName, yOnnx) :: envOnnx, int64Inits, deqEnv) := by
+      unfold evalOnnxNode
       simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
         hDisjDeq, hOp, hIsQuantOnnx]
       have hDeqVal' : deqEntryToCoreTensorVal cout cin 1 1
@@ -1539,6 +1362,6 @@ theorem lowerGemmQuant_sim
         simp only [hShA, hASh, hWSh, bne_self_eq_false, hDimsBounds, hCShNe, Bool.false_eq_true, ↓reduceIte,
           hBiasOk, Bool.not_true, hDeqVal', hEvalConv, unliftFp16Tensor_liftFp16Tensor]
     exact lowerQuantConvNode_sim hCoreA hCoreW hUnliftW hBiasCore hEvalConv hOutD hYSh hYNN
-      hNotDupOnnx hEvalQuantNd (by cases cInfo? <;> exact hTail) hRel hDeqRel hInit ih
+      hNotDupOnnx hEvalNd (by cases cInfo? <;> exact hTail) hRel hDeqRel hInit ih
 
 end Vane.Proofs.E2E

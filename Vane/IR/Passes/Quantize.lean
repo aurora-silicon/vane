@@ -17,7 +17,7 @@ open Vane.Conv
 -- ============================================================================
 
 /-- Hardware-accurate dequantizer: expands a `QuantWeightSpec` of shape `[cout, inner]`
-    into raw little-endian fp16 bytes (matching M8A hardware semantics). -/
+    into raw little-endian fp16 bytes (matching native NE quantized weight semantics). -/
 def dequantizeSpecToFp16 (q : QuantWeightSpec) (cout inner : Nat) : Except String ByteArray := do
   if cout == 0 || inner == 0 then
     throw s!"dequantize: invalid dimensions cout={cout}, inner={inner}"
@@ -271,7 +271,7 @@ def quantizeWeights (fmt : QuantFormat) (vals : Array Float) (cout inner : Nat) 
   | .pal bits => quantizeWeightsPalette bits vals cout inner
   | other => throw s!"PTQ quantization format '{other.name}' is not supported (expected int8, int4, pal4, or pal2)"
 
-/-- Return `true` iff a `CoreOp.conv` supports native M8A quantized weights
+/-- Return `true` iff a `CoreOp.conv` supports native quantized/palettized weights
     (dense `groups == 1`, stride 1, kernel 1x1 or 3x3). -/
 def isQuantCapableConv : CoreOp → Bool
   | .conv kh kw sh sw _ groups _ _ =>
@@ -336,7 +336,7 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
                 if quantFormatSupportsLut qSpec.format lspec then
                   outNodes := outNodes.push nd
                 else
-                  -- Unfuse unsupported LUT onto separate CoreOp.lut node so quantized conv stays M8A-legal.
+                  -- Unfuse unsupported LUT onto separate CoreOp.lut node so quantized conv stays hardware-legal.
                   let convOutId := nextId
                   nextId := nextId + 1
                   outNodes := outNodes.push {

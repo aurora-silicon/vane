@@ -21,7 +21,7 @@ open Vane.Spec.ConcurrentMachine
 open OnnxCommon
 
 /-!
-# Verified ONNX LLM Foundations E2E Tests (`Test.OnnxLlm`)
+# Verified ONNX `RMSNormalization` / `Neg` / Multi-I/O E2E Tests (`Test.OnnxRmsNormNeg`)
 
 End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 `compileOnnxBytes` → strict `verifyHwxTasksWithFootprints ... true` →
@@ -46,7 +46,7 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
    residual, returning `[y, k_new, v_new]`, verified 0-ULP on `h16` and `h17`.
 -/
 
-namespace OnnxLlmTests
+namespace OnnxRmsNormNegTests
 
 -- ============================================================================
 -- Local Protobuf Helpers (Palettized / Edge FP16)
@@ -562,15 +562,15 @@ private def testLlmDecoderPrefill (_ : Unit) : Except String Unit :=
 private def testLlmDecoderDecode (_ : Unit) : Except String Unit :=
   checkLlmDecoderBlock "llm_1block_decode_w1" 1 4
 
-public def runOnnxLlmTests (parallel : Bool := true) : IO (Array TestResult) :=
+public def runOnnxRmsNormNegTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
-    fun () => runCheck "onnx-llm: Neg (4D, 3D, 2D [1,C] & [M,K], ±0/subnormal/±inf) 0-ULP" testNegShapesAndEdges,
-    fun () => runCheck "onnx-llm: Neg negative (attr, 2-input, 2-output reject)" testNegNegative,
-    fun () => runCheck "onnx-llm: RMSNormalization opset 23 (4D ax=1/-1, 3D init+rt, 2D, eps=1e-5/0) 0-ULP" testRmsNormShapesAndEps,
-    fun () => runCheck "onnx-llm: RMSNormalization negative (opset 22, stash_type=0, 3-in, bad scale, neg/NaN eps)" testRmsNormNegative,
-    fun () => runCheck "onnx-llm: 6 runtime inputs + 3 outputs (single-stage packed & 2-stage partitioned) 0-ULP" testSixInputsThreeOutputs,
-    fun () => runCheck "onnx-llm: Compact 1-block quantized LLM decoder Prefill (W=4, RMSNorm+RoPE+GQA+INT4/PAL4 SwiGLU) 0-ULP" testLlmDecoderPrefill,
-    fun () => runCheck "onnx-llm: Compact 1-block quantized LLM decoder Decode (W=1, 4D M=1 MatMul + KV-cache) 0-ULP" testLlmDecoderDecode
+    fun () => runCheck "onnx-rmsnorm-neg: Neg (4D, 3D, 2D [1,C] & [M,K], ±0/subnormal/±inf) 0-ULP" testNegShapesAndEdges,
+    fun () => runCheck "onnx-rmsnorm-neg: Neg negative (attr, 2-input, 2-output reject)" testNegNegative,
+    fun () => runCheck "onnx-rmsnorm-neg: RMSNormalization opset 23 (4D ax=1/-1, 3D init+rt, 2D, eps=1e-5/0) 0-ULP" testRmsNormShapesAndEps,
+    fun () => runCheck "onnx-rmsnorm-neg: RMSNormalization negative (opset 22, stash_type=0, 3-in, bad scale, neg/NaN eps)" testRmsNormNegative,
+    fun () => runCheck "onnx-rmsnorm-neg: 6 runtime inputs + 3 outputs (single-stage packed & 2-stage partitioned) 0-ULP" testSixInputsThreeOutputs,
+    fun () => runCheck "onnx-rmsnorm-neg: Compact 1-block quantized decoder Prefill (W=4, RMSNorm+RoPE+GQA+INT4/PAL4 SwiGLU) 0-ULP" testLlmDecoderPrefill,
+    fun () => runCheck "onnx-rmsnorm-neg: Compact 1-block quantized decoder Decode (W=1, 4D M=1 MatMul + KV-cache) 0-ULP" testLlmDecoderDecode
   ]
 
-end OnnxLlmTests
+end OnnxRmsNormNegTests

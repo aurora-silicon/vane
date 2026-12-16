@@ -179,16 +179,15 @@ private def materializeEnvPrefix : Nat → OnnxValEnv → OnnxValEnv
   | n + 1, (nm, tv) :: rest => (nm, materializeTensorVal tv) :: materializeEnvPrefix n rest
   | _ + 1, [] => []
 
-/-- Exact memoized driver for `evalOnnxNodeAudio`: runs the exact pinned spec functions
+/-- Exact memoized driver for `evalOnnxNode`: runs the exact pinned spec functions
     (`parseOnnx`, `extractDefaultOnnxOpset`, `extractOnnxAllInitSpecsWithQuant`,
-    `extractOnnxInputSpecs`, `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNodeAudio`,
+    `extractOnnxInputSpecs`, `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNode`,
     `collectOnnxOutputs`), materializing every newly produced FP16 tensor (including multi-output
     `Split` outputs) into an `Array UInt16` after each step so deep graphs evaluate in linear time
     while preserving bit-for-bit equality with `evalOnnxBytes`. -/
 private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
     (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
   let model ← parseOnnx rawOnnx
-  checkOnnxOpsetImports model.opsetImports.toList
   let opset ← extractDefaultOnnxOpset model.opsetImports.toList
   let g := model.graph
   let (initSpecs, int64Inits0, quantInits) ← extractOnnxAllInitSpecsWithQuant g
@@ -201,7 +200,7 @@ private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
   let mut deqEnv : OnnxDeqWeightMap := []
   for nd in g.nodes do
     let (env', int64Inits', deqEnv') ←
-      evalOnnxNodeAudio opset initSpecs.toList int64Inits quantInits env deqEnv nd
+      evalOnnxNode opset initSpecs.toList quantInits int64Inits deqEnv env nd
     env :=
       if env'.length > env.length then
         materializeEnvPrefix (env'.length - env.length) env'
