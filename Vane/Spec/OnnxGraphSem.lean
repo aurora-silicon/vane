@@ -16,7 +16,8 @@ Defines the ground-truth static-shape FP16 ONNX graph semantics (`evalOnnxBytes`
 end-to-end ONNX → HWX soundness theorem `Vane.Spec.S_compileOnnxBytes_e2e_sound`.
 
 Supported operators & features (added via Lane A spec commits):
-- Static self-contained FP16 initializers (`raw_data` or `int32_data`, default data location),
+- Arbitrary `≥ 1` static-shape FP16 runtime graph inputs (`extractOnnxInputSpecs`), static
+  self-contained FP16 initializers (`raw_data` or `int32_data`, default data location),
   static self-contained `INT64` (`data_type = 7`) initializers (`raw_data` little-endian signed
   64-bit two's-complement or `int64_data`, default data location) for shape/slice parameters, and
   static self-contained quantized weight/zero-point initializers (`UINT8 = 2`, `INT8 = 3`,
@@ -87,6 +88,11 @@ Supported operators & features (added via Lane A spec commits):
 - `LayerNormalization` (opset ≥ 17): exact ANE FP16 layer normalization (`reduce .mean → sub →
   elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) → lut (.rsqrt 0.0) → mul →
   mul scale → optional add bias`, `axis` default `-1`, `epsilon` default `1e-5`, `stash_type = 1`).
+- `Neg` (opset ≥ 6): exact ANE PE FP16 negation (`evalCoreUnaryVal .neg`, over 4D `[1, C, H, W]`,
+  3D `[H, M, K]`, and 2D `[M, K]`).
+- `RMSNormalization` (opset ≥ 23): exact ANE FP16 RMS normalization (`elemUnary .square →
+  reduce .mean → elemUnary (.scalarAdd epsBits) → lut (.rsqrt 0.0) → mul → mul scale`,
+  2 inputs `[X, Scale]`, `axis` default `-1`, `epsilon` default `1e-5`, `stash_type = 1`).
 -/
 
 namespace Vane.Spec
@@ -675,15 +681,13 @@ def extractOnnxInitSpecs (g : OnnxGraph) : Except String (Array OnnxInitSpec) :=
   let specs ← extractOnnxInitSpecsAux g.initializers.toList []
   pure specs.toArray
 
-/-- Extract validated static FP16 runtime input descriptors from an `OnnxGraph` (1..3 inputs,
+/-- Extract validated static FP16 runtime input descriptors from an `OnnxGraph` (`≥ 1` inputs,
     disjoint from all FP16, `INT64`, and quantized initializer names; also validates all
     self-contained FP16, `INT64`, and quantized initializers). -/
 def extractOnnxInputSpecs (g : OnnxGraph) : Except String (Array OnnxInputSpec) := do
   let (fp16Inits, i64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
   if g.inputs.isEmpty then
     throw "ONNX graph has 0 inputs"
-  if g.inputs.size > 3 then
-    throw s!"ONNX graph has {g.inputs.size} inputs (supported: 1..3)"
   let initNames :=
     fp16Inits.toList.map (·.name) ++ i64Inits.map (·.1) ++ quantInits.map (·.1)
   let specs ← extractOnnxInputSpecsAux g.inputs.toList initNames
@@ -3512,6 +3516,163 @@ def evalOnnxGraphQuantPal (opset : Int) (g : OnnxGraph)
   let outs ← collectOnnxOutputs envFinal g.outputs.toList
   pure outs.toArray
 
+-- ============================================================================
+-- 8. LLM Operator Semantics (`Neg`, `RMSNormalization`)
+-- ============================================================================
+
+/-- Evaluate one ONNX `Neg` node (opset ≥ 6, 1 input `[X]`, 1 output `[Y]`, 0 attributes)
+    under Vane's ANE-exact PE unary FP16 semantics (`evalCoreUnaryVal .neg`). -/
+def evalOnnxNeg (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: Neg requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Neg expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Neg expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Neg output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Neg input tensor '{inName}'"
+  let y ← evalOnnxCoreUnaryTensor "Neg" .neg x
+  pure ((outName, y) :: env)
+
+/-- Parsed attributes for an ONNX `RMSNormalization` node (opset ≥ 23). -/
+structure OnnxRmsNormAttrs where
+  axis : Int := -1
+  hasAxis : Bool := false
+  epsilon : Float := 1e-5
+  hasEpsilon : Bool := false
+  stashType : Int := 1
+  hasStashType : Bool := false
+  deriving BEq, Inhabited
+
+/-- Parse and validate ONNX `RMSNormalization` attributes (`axis` default `-1`,
+    `epsilon` default `1e-5`, `stash_type` default `1`). -/
+def parseOnnxRmsNormAttrsAux (acc : OnnxRmsNormAttrs) :
+    List OnnxAttribute → Except String OnnxRmsNormAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "axis" =>
+      if acc.hasAxis then .error "RMSNormalization: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "RMSNormalization: 'axis' must have INT type"
+      else parseOnnxRmsNormAttrsAux { acc with axis := a.i, hasAxis := true } rest
+    | "epsilon" =>
+      if acc.hasEpsilon then .error "RMSNormalization: duplicate 'epsilon' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "RMSNormalization: 'epsilon' must have FLOAT type"
+      else parseOnnxRmsNormAttrsAux { acc with epsilon := a.f, hasEpsilon := true } rest
+    | "stash_type" =>
+      if acc.hasStashType then .error "RMSNormalization: duplicate 'stash_type' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "RMSNormalization: 'stash_type' must have INT type"
+      else if a.i != 1 then
+        .error s!"RMSNormalization: unsupported stash_type={a.i} (only 1 supported)"
+      else
+        parseOnnxRmsNormAttrsAux { acc with stashType := a.i, hasStashType := true } rest
+    | other =>
+      .error s!"RMSNormalization: unsupported attribute '{other}'"
+
+/-- Evaluate one ONNX `RMSNormalization` node (opset ≥ 23, 2 inputs `[X, Scale]`, 1 output `[Y]`)
+    via the exact ANE CoreIR composition:
+    `elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) →
+     lut (.lut (.rsqrt 0.0)) → mul → mul scale`. -/
+def evalOnnxRmsNorm (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 23 then
+    throw s!"evalOnnxNode: RMSNormalization requires opset >= 23, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: RMSNormalization expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxRmsNormAttrsAux {} nd.attributes.toList
+  if attrs.epsilon.isNaN || attrs.epsilon.isInf || attrs.epsilon < 0.0 then
+    throw s!"evalOnnxNode: RMSNormalization invalid epsilon {attrs.epsilon}"
+  let epsBits := Float16.floatToF16CanonicalZero attrs.epsilon
+  if !Float16.f16IsFinite epsBits then
+    throw s!"evalOnnxNode: RMSNormalization epsilon {attrs.epsilon} overflows finite FP16"
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: RMSNormalization output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown RMSNormalization input X '{xName}'"
+  let some scale := onnxValEnvLookup env scaleName
+    | throw s!"evalOnnxNode: unknown RMSNormalization input Scale '{scaleName}'"
+  let rank := x.shape.length
+  let aNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: RMSNormalization axis={attrs.axis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  if !validOnnxLayerNormParamShape x.shape scale.shape ax then
+    throw s!"evalOnnxNode: RMSNormalization Scale shape {scale.shape} incompatible with X={x.shape} axis={ax}"
+  let normAxes := (List.range (rank - ax)).map (· + ax)
+  let coreAxes :=
+    if x.shape.getD 0 0 == 1 then
+      normAxes.filter (· != 0)
+    else
+      normAxes
+  if coreAxes.isEmpty then
+    throw s!"evalOnnxNode: RMSNormalization resolved empty reduction axes for X={x.shape} axis={ax}"
+  let sq ← evalOnnxCoreUnaryTensor "RMSNormalization" .square x
+  let meanSq ← evalOnnxCoreReduceTensor "RMSNormalization" .mean coreAxes.toArray 0 sq
+  let meanSqEps ← evalOnnxCoreUnaryTensor "RMSNormalization" (.scalarAdd epsBits) meanSq
+  let invRms ← evalOnnxCoreLutTensor "RMSNormalization" (.lut (.rsqrt 0.0)) meanSqEps
+  let norm ← evalOnnxCoreBinaryTensor "RMSNormalization" .mul x invRms
+  let y ← evalOnnxCoreBinaryTensor "RMSNormalization" .mul norm scale
+  pure ((outName, y) :: env)
+
+/-- Evaluate a single ONNX graph node with model default-domain `opset` version, static FP16 /
+    `INT64` / quantized initializer tables, and the dequantized weight side-environment `deqEnv`
+    (supporting `Neg`, `RMSNormalization`, and all operators in `evalOnnxNodeQuantPal`). -/
+def evalOnnxNodeLlm (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) :
+    Except String (OnnxValEnv × OnnxInt64InitMap × OnnxDeqWeightMap) := do
+  if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+    throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+  checkOutputsDisjointFromQuant quantInits nd.outputs.toList
+  checkOutputsDisjointFromDeq deqEnv nd.outputs.toList
+  match nd.opType with
+  | "Neg" =>
+    let env' ← evalOnnxNeg opset env nd
+    pure (env', int64Inits, deqEnv)
+  | "RMSNormalization" =>
+    let env' ← evalOnnxRmsNorm opset env nd
+    pure (env', int64Inits, deqEnv)
+  | _ =>
+    evalOnnxNodeQuantPal opset fp16Inits int64Inits quantInits env deqEnv nd
+
+/-- Evaluate a topological list of ONNX nodes sequentially under `evalOnnxNodeLlm`. -/
+def evalOnnxNodesLlm (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) :
+    List OnnxNode → Except String (OnnxValEnv × OnnxInt64InitMap × OnnxDeqWeightMap)
+  | [] => .ok (env, int64Inits, deqEnv)
+  | nd :: rest => do
+    let (env', int64Inits', deqEnv') ←
+      evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+    evalOnnxNodesLlm opset fp16Inits int64Inits' quantInits env' deqEnv' rest
+
+/-- Whole-graph FP16 + quantized + palettized + LLM ONNX semantics on a decoded `OnnxGraph`
+    across all supported operators (including `Neg`, `RMSNormalization`, and all operators in
+    `evalOnnxGraphQuantPal`). -/
+def evalOnnxGraphLlm (opset : Int) (g : OnnxGraph)
+    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
+  let (fp16Inits, int64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
+  let inSpecs ← extractOnnxInputSpecs g
+  if g.outputs.isEmpty then
+    throw "evalOnnxGraph: graph has 0 outputs"
+  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
+  let env0 := buildOnnxInitEnv fp16Inits.toList envIn
+  let (envFinal, _, _) ←
+    evalOnnxNodesLlm opset fp16Inits.toList int64Inits quantInits env0 [] g.nodes.toList
+  let outs ← collectOnnxOutputs envFinal g.outputs.toList
+  pure outs.toArray
+
 /-- Helper validating `ModelProto.opset_import` entries structurally and returning the single
     validated default-domain (`""` / `"ai.onnx"`) opset version (`>= 7`). -/
 def extractDefaultOnnxOpsetGo (found? : Option Int) : List OnnxOpsetImport → Except String Int
@@ -3581,6 +3742,9 @@ def evalOnnxBytes (rawOnnx : ByteArray) (_opts : CompileOnnxOpts)
       | .error _ =>
         match evalOnnxGraphQuant opset model.graph inputs with
         | .ok outs => .ok outs
-        | .error _ => evalOnnxGraphQuantPal opset model.graph inputs
+        | .error _ =>
+          match evalOnnxGraphQuantPal opset model.graph inputs with
+          | .ok outs => .ok outs
+          | .error _ => evalOnnxGraphLlm opset model.graph inputs
 
 end Vane.Spec
