@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 public import Vane.Spec.ConcurrentMachine
+public import Vane.Spec.OnnxGraphSem
 public import Vane.UnifiedChain
 import Vane.Spec.FrozenE2E
 
@@ -112,6 +113,44 @@ def posFp16Vals : Array UInt16 := #[
   0x4400  -- +4.0
 ]
 
+/-- Convert a `List Nat` logical shape to ONNX protobuf `Array Int` dimensions. -/
+def toIntDims (sh : List Nat) : Array Int :=
+  sh.toArray.map Int.ofNat
+
+/-- Pack an array of 4-bit nibbles (`0..15`) LSB-first (2 elements per byte). -/
+def pack4BitNibbles (nibbles : Array UInt8) : ByteArray := Id.run do
+  let nBytes := (nibbles.size + 1) / 2
+  let mut out := ByteArray.emptyWithCapacity nBytes
+  for i in [:nBytes] do
+    let lo := (nibbles.getD (2 * i) 0) &&& 0x0f
+    let hi := (nibbles.getD (2 * i + 1) 0) &&& 0x0f
+    out := out.push (lo ||| (hi <<< 4))
+  return out
+
+/-- Encode a quantized `TensorProto` using `raw_data` (field 9). -/
+def pbQuantRawTensor (name : String) (dataType : Nat) (dims : Array Int)
+    (raw : ByteArray) : ProtoBuilder :=
+  let b0 := dims.foldl (fun b d => b.writeInt64 1 d) ProtoBuilder.empty
+  let b1 := b0.writeInt64 2 (Int.ofNat dataType)
+  let b2 := b1.writeString 8 name
+  b2.writeBytes 9 raw
+
+/-- Encode a deterministic 4-bit nibble array (`0..15`, representing `UINT4` `0..15` or
+    two's-complement `INT4` `-8..7`). -/
+def mkDet4BitNibbles (n : Nat) (seed : Nat) : Array UInt8 :=
+  Array.ofFn (n := n) fun i =>
+    ((i.val * 5 + seed * 3 + 1) % 16).toUInt8
+
+/-- Small positive FP16 scale words suited for quantized Conv/Gemm without overflow. -/
+def quantScaleFp16Vals : Array UInt16 := #[
+  0x2400, -- 2^-6 = 0.015625
+  0x2800, -- 2^-5 = 0.03125
+  0x2a00, -- 3 * 2^-6 = 0.046875
+  0x2c00, -- 2^-4 = 0.0625
+  0x2e00, -- 3 * 2^-5 = 0.09375
+  0x3000  -- 2^-3 = 0.125
+]
+
 /-- Build complete concurrent step traces for a sealed `VerifiedUnifiedChain`
     by verifying every step with strict `verifyHwxTasksWithFootprints ... true`. -/
 def buildConcurrentTraces (label : String) (chain : VerifiedUnifiedChain) :
@@ -134,30 +173,79 @@ private def materializeTensorVal (tv : TensorVal UInt16) : TensorVal UInt16 :=
   { shape := tv.shape
     data := fun idx => arr[idx.val]'(by simp [arr]) }
 
-/-- Exact memoized driver for `evalOnnxNodeExtended`: runs the exact pinned spec functions
-    (`parseOnnx`, `extractDefaultOnnxOpset`, `extractOnnxAllInitSpecs`, `extractOnnxInputSpecs`,
-    `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNodeExtended`, `collectOnnxOutputs`),
-    materializing each node's output tensor into an `Array UInt16` after each step so deep graphs
-    evaluate in linear time while preserving bit-for-bit equality with `evalOnnxBytes`. -/
+/-- Exact memoized driver for `evalOnnxNodeLlm`: runs the exact pinned spec functions
+    (`parseOnnx`, `extractDefaultOnnxOpset`, `extractOnnxAllInitSpecsWithQuant`,
+    `extractOnnxInputSpecs`, `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNodeLlm`,
+    `collectOnnxOutputs`), materializing each newly produced FP16 tensor into an `Array UInt16`
+    after each step so deep graphs evaluate in linear time while preserving bit-for-bit equality
+    with `evalOnnxBytes`. -/
 private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
     (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
   let model ← parseOnnx rawOnnx
   checkOnnxOpsetImports model.opsetImports.toList
   let opset ← extractDefaultOnnxOpset model.opsetImports.toList
   let g := model.graph
-  let (initSpecs, int64Inits) ← extractOnnxAllInitSpecs g
+  let (initSpecs, int64Inits0, quantInits) ← extractOnnxAllInitSpecsWithQuant g
   let inSpecs ← extractOnnxInputSpecs g
   if g.outputs.isEmpty then
     throw "evalOnnxBytesMemoized: ONNX graph has 0 outputs"
   let env0 ← buildOnnxInputEnv inSpecs.toList inputs.toList []
   let mut env := buildOnnxInitEnv initSpecs.toList env0
+  let mut int64Inits := int64Inits0
+  let mut deqEnv : OnnxDeqWeightMap := []
   for nd in g.nodes do
-    let env' ← evalOnnxNodeExtended opset int64Inits env nd
-    env := match env' with
-      | (nm, tv) :: rest => (nm, materializeTensorVal tv) :: rest
-      | [] => []
+    let (env', int64Inits', deqEnv') ←
+      evalOnnxNodeLlm opset initSpecs.toList int64Inits quantInits env deqEnv nd
+    env :=
+      if env'.length == env.length + 1 then
+        match env' with
+        | (nm, tv) :: rest => (nm, materializeTensorVal tv) :: rest
+        | [] => []
+      else
+        env'
+    int64Inits := int64Inits'
+    deqEnv := deqEnv'
   let outList ← collectOnnxOutputs env g.outputs.toList
   pure outList.toArray
+
+/-- Compile raw ONNX bytes for both `h16` and `h17` (with arbitrary `CompileOnnxOpts` and
+    `>= 1` outputs), verify HWX task footprints, run `runUnifiedChainConcurrentOnnx`, and assert
+    0-ULP bit-exact parity against `evalOnnxBytes` (or `evalOnnxBytesMemoized` when
+    `memoized := true`) on every active coordinate of every output surface. -/
+def checkOnnxConcurrent0UlpMulti (label : String) (rawOnnx : ByteArray)
+    (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
+    (outShapes : Array (List Nat))
+    (opts : CompileOnnxOpts := {})
+    (checkChain : Target → VerifiedUnifiedChain → Except String Unit := fun _ _ => pure ())
+    (memoized : Bool := false) :
+    Except String Unit := do
+  if inShapes.size != inSurfs.size then
+    throw s!"{label}: inShapes/inSurfs size mismatch"
+  let outDims ← outShapes.mapM (dimsOfShape! label)
+  let wantSurfs ←
+    if memoized then evalOnnxBytesMemoized rawOnnx inSurfs
+    else evalOnnxBytes rawOnnx opts inSurfs
+  if wantSurfs.size != outShapes.size then
+    let refName := if memoized then "evalOnnxBytesMemoized" else "evalOnnxBytes"
+    throw s!"{label}: expected {outShapes.size} outputs from {refName}, got {wantSurfs.size}"
+  for tgt in #[Target.h16, Target.h17] do
+    let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
+    checkChain tgt chain
+    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
+    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
+    if gotSurfs.size != outShapes.size then
+      throw s!"{label}/{tgt.name}: expected {outShapes.size} outputs from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
+    for oIdx in [:outDims.size] do
+      let outD := outDims[oIdx]!
+      let want := wantSurfs[oIdx]!
+      let got := gotSurfs[oIdx]!
+      for hCh : ch in [:outD.c] do
+        for hR : r in [:outD.h] do
+          for hCol : col in [:outD.w] do
+            let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
+            if gv != wv then
+              throw s!"{label}/{tgt.name} out[{oIdx}]: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
 
 /-- Compile raw ONNX bytes for both `h16` and `h17`, verify HWX task footprints,
     run `runUnifiedChainConcurrentOnnx` (dispatching directly to `runUnifiedChainConcurrent`),
@@ -168,32 +256,8 @@ def checkOnnxConcurrent0Ulp (label : String) (rawOnnx : ByteArray)
     (outShape : List Nat)
     (checkChain : Target → VerifiedUnifiedChain → Except String Unit := fun _ _ => pure ())
     (memoized : Bool := false) :
-    Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outD ← dimsOfShape! label outShape
-  let wantSurfs ←
-    if memoized then evalOnnxBytesMemoized rawOnnx inSurfs
-    else evalOnnxBytes rawOnnx { target := .h16 } inSurfs
-  if wantSurfs.size != 1 then
-    let refName := if memoized then "evalOnnxBytesMemoized" else "evalOnnxBytes"
-    throw s!"{label}: expected 1 output from {refName}, got {wantSurfs.size}"
-  let want := wantSurfs[0]!
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { target := tgt }
-    checkChain tgt chain
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
-    let got := gotSurfs[0]!
-    for hCh : ch in [:outD.c] do
-      for hR : r in [:outD.h] do
-        for hCol : col in [:outD.w] do
-          let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          if gv != wv then
-            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    Except String Unit :=
+  checkOnnxConcurrent0UlpMulti label rawOnnx inShapes inSurfs #[outShape] {} checkChain memoized
 
 /-- Assert that both `compileOnnxBytes` and `evalOnnxBytes` reject `rawOnnx` on `.h17`. -/
 def expectOnnxReject (label : String) (rawOnnx : ByteArray)

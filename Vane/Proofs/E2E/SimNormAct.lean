@@ -830,13 +830,13 @@ theorem lowerLayerNorm_sim
            checkCoreBinaryBroadcast "LayerNormalization" coreSh redCoreSh coreSh
            let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
            let (nvS, scaleUseVid, _, scalePrepNds) ←
-             prepareLayerNormParam s!"{baseName}_scale" inits nextVid nd.inputs[1]! scaleVid scaleShape scaleIsConst xShape coreSh
+             prepareLayerNormParam "LayerNormalization" s!"{baseName}_scale" inits nextVid nd.inputs[1]! scaleVid scaleShape scaleIsConst xShape coreSh
            let (nv2, biasUseVid?, biasPrepNds) ←
              match biasInfo? with
              | none => pure (nvS, none, [])
              | some (bName, bVid, bShape, bIsConst) =>
                let (nvB, bUseVid, _, bPrepNds) ←
-                 prepareLayerNormParam s!"{baseName}_bias" inits nvS bName bVid bShape bIsConst xShape coreSh
+                 prepareLayerNormParam "LayerNormalization" s!"{baseName}_bias" inits nvS bName bVid bShape bIsConst xShape coreSh
                pure (nvB, some bUseVid, bPrepNds)
            pure (emitLayerNormCoreNodes baseName nd.outputs[0]! mp nv2 xVid scaleUseVid biasUseVid?
              xShape coreSh redCoreSh emitAxes epsBits scalePrepNds biasPrepNds)) =
@@ -887,7 +887,7 @@ theorem lowerLayerNorm_sim
          (∃ bName bVid bShape bIsConst bUseVid bUseSh,
            biasInfo? = some (bName, bVid, bShape, bIsConst) ∧
            biasUseVid? = some bUseVid ∧
-           prepareLayerNormParam s!"{baseName}_bias" inits nvS bName bVid bShape bIsConst xShape coreSh =
+           prepareLayerNormParam "LayerNormalization" s!"{baseName}_bias" inits nvS bName bVid bShape bIsConst xShape coreSh =
              .ok (nv2, bUseVid, bUseSh, biasPrepNds))) ∧
         (pure (emitLayerNormCoreNodes baseName nd.outputs[0]! mp nv2 xVid scaleUseVid biasUseVid?
           xShape coreSh redCoreSh emitAxes epsBits scalePrepNds biasPrepNds) : Except String _) =
@@ -1115,5 +1115,191 @@ theorem lowerLayerNorm_sim
       st10.finishSingle hRel hYSh (validateCoreLutShape_dimsSome hValX) hNotDupOnnx hEvalNd _ hBiasNd
         (fun _ => by rw [evalNode_onnx_eq_core_of_ne_lut _ _ (fun _ h => by cases h)]; exact hBiasNd)
         (fun _ => hYNN)
+
+/-- Simulation for ONNX `Neg` (opset ≥ 6, 1 input, 1 output, 0 attributes) lowered to a single
+    CoreIR `.elemUnary .neg` node across 4D, 3D, 2D `[1, C]`, and lifted 2D `[M, K]`. -/
+theorem lowerNeg_sim
+    {opset : Int} {nd : OnnxNode}
+    {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {coreNds : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hOp : nd.opType = "Neg")
+    (hStep : lowerNeg opset nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore) :
+    LowerLlmNodeResult opset nd nextVid nv1 mp mp1 coreNds envOnnx envCore := by
+  unfold lowerNeg at hStep
+  obtain ⟨hOpset, hStep⟩ := except_ite_prop_throw_ok hStep
+  obtain ⟨hArity, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨hAttrs, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨inVid, inShape⟩, hInAct, hStep⟩ := except_bind_ok hStep
+  obtain ⟨coreSh, hVal, hStep⟩ := except_bind_ok hStep
+  cases hStep
+  obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
+  have hLu := lookupActivation_ok hInAct
+  obtain ⟨_, xOnnx, hXOnnx, hXCore, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! inVid inShape false hLu
+  simp only [Bool.false_eq_true, ↓reduceIte] at hXCore
+  have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+    rw [← hRel.1]; exact hNotDup
+  let nodeName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+  obtain ⟨yOnnx, hEvalNeg, hYSh, hNegNd⟩ :=
+    evalOnnxCoreUnaryTensor_step (uop := .neg) (nodeName := nodeName) (outVid := nextVid)
+      (dagOp := .peChain none none (some Float16.f16NegOne)) rfl hVal hXSh hXCore
+  have hYNN : ∀ idx, isF16NaN (yOnnx.data idx) = false :=
+    evalOnnxCoreUnaryTensor_nonNaN (dagOp := .peChain none none (some Float16.f16NegOne)) rfl rfl hEvalNeg
+  have hEvalNd : ∀ (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+      (quantInits : OnnxQuantInitMap) (deqEnv : OnnxDeqWeightMap),
+      checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok () →
+      checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok () →
+      checkOutputsDisjointFromDeq deqEnv nd.outputs.toList = .ok () →
+      evalOnnxNodeLlm opset inits int64Inits quantInits envOnnx deqEnv nd =
+        .ok (((nd.outputs[0]!, yOnnx) :: envOnnx), int64Inits, deqEnv) := by
+    intro inits int64Inits quantInits deqEnv hDI64 hDQ hDD
+    unfold evalOnnxNodeLlm
+    simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDI64, hDQ, hDD, hOp]
+    unfold evalOnnxNeg
+    simp only [hOpset, hArity, hAttrs, Bool.false_eq_true, ↓reduceIte, bind, Except.bind,
+      pure, Except.pure, hOutNe, hNotDupOnnx, hXOnnx, hEvalNeg]
+  let st0 := CoreMacroState.init hRel
+  simpa [nodeName] using
+    st0.finishSingleLlm hRel hYSh (validateCoreLutShape_dimsSome hVal) hNotDupOnnx hEvalNd _ hNegNd
+      (fun _ => by rw [evalNode_onnx_eq_core_of_ne_lut _ _ (fun _ h => by cases h)]; exact hNegNd)
+      (fun _ => hYNN)
+
+/-- Simulation for ONNX `RMSNormalization` (opset ≥ 23, 2 inputs `[X, Scale]`, 1 output `[Y]`,
+    `axis`, `epsilon`, `stash_type = 1`) lowered to the exact 6-node CoreIR composition
+    `square → reduce .mean → scalarAdd epsBits → lut (.rsqrt 0.0) → mul x → mul scale`. -/
+theorem lowerRmsNorm_sim
+    {opset : Int} {inits : List OnnxInitSpec} {nd : OnnxNode}
+    {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {coreNds : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hOp : nd.opType = "RMSNormalization")
+    (hStep : lowerRmsNorm opset inits nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx) :
+    LowerLlmNodeResult opset nd nextVid nv1 mp mp1 coreNds envOnnx envCore := by
+  unfold lowerRmsNorm at hStep
+  obtain ⟨hOpset, hStep⟩ := except_ite_prop_throw_ok hStep
+  obtain ⟨hArity, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨attrs, hAttrs, hStep⟩ := except_bind_ok hStep
+  obtain ⟨hEpsValid, hStep⟩ := except_ite_throw_ok hStep
+  let epsBits := Float16.floatToF16CanonicalZero attrs.epsilon
+  obtain ⟨hEpsFin, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨xVid, xShape⟩, hXIn, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨scaleVid, scaleShape, scaleIsConst⟩, hScaleIn, hStep⟩ := except_bind_ok hStep
+  obtain ⟨hAxBounds, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨hScaleValidF, hStep⟩ := except_ite_throw_ok hStep
+  let ax := (if attrs.axis < 0 then attrs.axis + (xShape.length : Int) else attrs.axis).toNat
+  have hScaleValid : validOnnxLayerNormParamShape xShape scaleShape ax = true := by
+    revert hScaleValidF; cases validOnnxLayerNormParamShape xShape scaleShape ax <;> decide
+  obtain ⟨hCoreAxNe, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨coreSh, hValX, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨redOnnxSh, redCoreSh, emitAxes⟩, hResMean, hStep⟩ := except_bind_ok hStep
+  obtain ⟨redLutSh, hValRed, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨⟩, hRsqrtLut, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨⟩, hBinChk, hStep⟩ := except_bind_ok hStep
+  let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+  obtain ⟨⟨nvS, scaleUseVid, scaleUseSh, scalePrepNds⟩, hScalePrep, hStep⟩ := except_bind_ok hStep
+  cases hStep
+  obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
+  have hXLu := lookupActivation_ok hXIn
+  obtain ⟨hXLt, xOnnx, hXOnnx, hXCore, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! xVid xShape false hXLu
+  simp only [Bool.false_eq_true, ↓reduceIte] at hXCore
+  have hScaleLu := lookupAnyTensor_ok hScaleIn
+  obtain ⟨hScaleLt, scaleOnnx, hScaleOnnx, hScaleCore, hScaleSh, _⟩ :=
+    hRel.2.1 nd.inputs[1]! scaleVid scaleShape scaleIsConst hScaleLu
+  have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+    rw [← hRel.1]; exact hNotDup
+  have hPosX := validateCoreLutShape_all_pos hValX
+  obtain ⟨hBcastRed, hRedCoreEq, hRedShapeCase, hRed2DCase⟩ :=
+    resolveCoreReduceStep_props hResMean hPosX
+  have hRedLutEq : redLutSh = redCoreSh := by
+    rw [validateCoreLutShape_coreShape hValRed, hRedCoreEq]
+  have hScaleBcast := onnxBroadcastShape?_of_validLayerNormParam hPosX hScaleValid
+  -- Prepare Scale (advances CoreMacroState from `nextVid` to `nvS`)
+  let st0 := CoreMacroState.init hRel
+  obtain ⟨envS, scaleCoreVal, stS, _, _, hScaleUseLt, hEnvSScale, _, hScaleBin⟩ :=
+    prepareLayerNormParam_sim st0 hScalePrep hValX hScaleLt hScaleOnnx hScaleCore hScaleSh hInit
+  -- Step 1: sq = elemUnary .square x
+  have hEnvSX : envS xVid = some (liftFp16Tensor (liftOnnxToCoreTensorVal xOnnx)) := by
+    rw [stS.hFrameLow xVid hXLt]; exact hXCore
+  obtain ⟨sqVal, hEvalSq, hSqSh, hSqNd⟩ :=
+    evalOnnxCoreUnaryTensor_step (uop := .square) (nodeName := s!"{baseName}_sq") (outVid := nvS)
+      (dagOp := .peSquare) rfl hValX hXSh hEnvSX
+  let env1 := Env.set envS nvS (liftFp16Tensor (liftOnnxToCoreTensorVal sqVal))
+  let st1 := stS.stepNoLut _ _ (fun _ h => by cases h) hSqNd
+  -- Step 2: meanSq = reduce .mean sq
+  have hEnv1Sq : env1 nvS = some (liftFp16Tensor (liftOnnxToCoreTensorVal sqVal)) := by
+    simp [env1, Env.set]
+  obtain ⟨meanSqVal, hEvalMeanSq, hMeanSqSh, _, hMeanSqNd⟩ :=
+    evalOnnxCoreReduceTensor_step (nodeName := s!"{baseName}_mean_sq") (outVid := nvS + 1)
+      (Or.inl rfl) hResMean hSqSh hEnv1Sq
+  let env2 := Env.set env1 (nvS + 1) (liftFp16Tensor (liftOnnxToCoreTensorVal meanSqVal))
+  let st2 := st1.stepNoLut _ _ (fun _ h => by cases h) hMeanSqNd
+  -- Step 3: meanSqEps = elemUnary (.scalarAdd epsBits) meanSq
+  have hEnv2MeanSq : env2 (nvS + 1) = some (liftFp16Tensor (liftOnnxToCoreTensorVal meanSqVal)) := by
+    simp [env2, Env.set]
+  obtain ⟨meanSqEpsVal, hEvalEps, hMeanSqEpsSh, hEpsNd⟩ :=
+    evalOnnxCoreUnaryTensor_step (uop := .scalarAdd epsBits) (nodeName := s!"{baseName}_eps") (outVid := nvS + 2)
+      (dagOp := .peChain none (some epsBits) none) rfl (hRedLutEq ▸ hValRed) hMeanSqSh hEnv2MeanSq
+  let env3 := Env.set env2 (nvS + 2) (liftFp16Tensor (liftOnnxToCoreTensorVal meanSqEpsVal))
+  let st3 := st2.stepNoLut _ _ (fun _ h => by cases h) hEpsNd
+  -- Step 4: invRms = lut (.lut (.rsqrt 0.0)) meanSqEps
+  have hEnv3Eps : env3 (nvS + 2) = some (liftFp16Tensor (liftOnnxToCoreTensorVal meanSqEpsVal)) := by
+    simp [env3, Env.set]
+  obtain ⟨invRmsVal, hEvalRsqrt, hInvRmsSh, _, hRsqrtNdOnnx, hRsqrtNdCore⟩ :=
+    evalOnnxCoreLutTensor_step (nodeName := s!"{baseName}_rsqrt") (outVid := nvS + 3)
+      (hRedLutEq ▸ hValRed) hRsqrtLut hMeanSqEpsSh hEnv3Eps
+  let env4 := Env.set env3 (nvS + 3) (liftFp16Tensor (liftOnnxToCoreTensorVal invRmsVal))
+  let st4 := st3.stepSingle _ _ hRsqrtNdOnnx (fun _ => hRsqrtNdCore)
+  -- Step 5: norm = mul x invRms
+  have hEnv4X : env4 xVid = some (liftFp16Tensor (liftOnnxToCoreTensorVal xOnnx)) := by
+    dsimp only [env4, env3, env2, env1]
+    rw [st4.hFrameLow xVid hXLt]; exact hXCore
+  have hEnv4InvRms : env4 (nvS + 3) = some (liftFp16Tensor (liftOnnxToCoreTensorVal invRmsVal)) := by
+    simp [env4, Env.set]
+  obtain ⟨normVal, hEvalNorm, hNormSh, _, hNormNd⟩ :=
+    evalOnnxCoreBinaryTensor_step_reduced (nodeName := s!"{baseName}_norm") (outVid := nvS + 4)
+      (Or.inr (Or.inr rfl)) hBcastRed hValX hRedCoreEq hRedShapeCase hRed2DCase hBinChk
+      hXSh hInvRmsSh hEnv4X hEnv4InvRms
+  let env5 := Env.set env4 (nvS + 4) (liftFp16Tensor (liftOnnxToCoreTensorVal normVal))
+  let st5 := st4.stepNoLut _ _ (fun _ h => by cases h) hNormNd
+  -- Step 6: y = mul norm scale
+  have hEnv5Norm : env5 (nvS + 4) = some (liftFp16Tensor (liftOnnxToCoreTensorVal normVal)) := by
+    simp [env5, Env.set]
+  have hEnv5Scale : env5 scaleUseVid = some (liftFp16Tensor scaleCoreVal) := by
+    simp only [env5, env4, env3, env2, env1, Env.set,
+      beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hScaleUseLt (Nat.le_add_right nvS 4))),
+      beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hScaleUseLt (Nat.le_add_right nvS 3))),
+      beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hScaleUseLt (Nat.le_add_right nvS 2))),
+      beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hScaleUseLt (Nat.le_add_right nvS 1))),
+      beq_false_of_ne (Nat.ne_of_lt hScaleUseLt)]
+    exact hEnvSScale
+  obtain ⟨yVal, hEvalScale, hYSh, hYNN, hScaleNd⟩ :=
+    hScaleBin .mul (Or.inr (Or.inr rfl)) baseName (nvS + 4) (nvS + 5) env5 normVal
+      hScaleBcast hNormSh hEnv5Norm hEnv5Scale
+  have hEvalNd : ∀ (inits' : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+      (quantInits : OnnxQuantInitMap) (deqEnv : OnnxDeqWeightMap),
+      checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok () →
+      checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok () →
+      checkOutputsDisjointFromDeq deqEnv nd.outputs.toList = .ok () →
+      evalOnnxNodeLlm opset inits' int64Inits quantInits envOnnx deqEnv nd =
+        .ok (((nd.outputs[0]!, yVal) :: envOnnx), int64Inits, deqEnv) := by
+    intro inits' int64Inits quantInits deqEnv hDI64 hDQ hDD
+    unfold evalOnnxNodeLlm
+    simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDI64, hDQ, hDD, hOp]
+    unfold evalOnnxRmsNorm
+    simp only [hOpset, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure,
+      hAttrs, hEpsValid, hEpsFin, hOutNe, hNotDupOnnx, hXOnnx, hScaleOnnx,
+      hXSh, hAxBounds, hScaleSh, hScaleValidF, hCoreAxNe,
+      hEvalSq, hEvalMeanSq, epsBits, hEvalEps, hEvalRsqrt, hEvalNorm, hEvalScale]
+  simpa [List.append_assoc, baseName] using
+    st5.finishSingleLlm hRel hYSh (validateCoreLutShape_dimsSome hValX) hNotDupOnnx hEvalNd _ hScaleNd
+      (fun _ => by rw [evalNode_onnx_eq_core_of_ne_lut _ _ (fun _ h => by cases h)]; exact hScaleNd)
+      (fun _ => hYNN)
 
 end Vane.Proofs.E2E
