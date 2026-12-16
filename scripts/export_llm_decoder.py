@@ -24,6 +24,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -33,7 +34,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -45,6 +46,9 @@ ONNX_UINT4 = 21
 ONNX_INT4 = 22
 
 QUANT_CHOICES = ("int4", "pal4", "int8", "pal8", "fp16")
+INT4_CLIP_CHOICES = ("max", "mse")
+INT4_MSE_ALPHA_MIN = 0.70
+INT4_MSE_GRID_POINTS = 11
 DEFAULT_MASK_VALUE = -1000.0
 
 
@@ -204,17 +208,121 @@ def pack_4bit_nibbles_lsb(nibbles: np.ndarray) -> bytes:
     return (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8).tobytes()
 
 
-def quantize_sym_per_ch(w_f32: np.ndarray, qmax: int, name: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-output-channel symmetric quantization matching ANE hardware scaling."""
+def quantize_sym_per_ch(
+    w_f32: np.ndarray,
+    qmax: int,
+    name: str,
+    clip_mode: str = "max",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-output-channel symmetric quantization matching ANE hardware scaling.
+
+    When `clip_mode == "mse"` and `qmax == 7` (INT4), runs a deterministic,
+    vectorized pure-NumPy grid search over `alpha in [0.70, 1.00]` per output
+    channel minimizing `||w - s * clip(round(w / s), -7, 7)||_2^2` with `s`
+    quantized to normal FP16 (`>= 2^-14`).
+    """
+    if clip_mode not in INT4_CLIP_CHOICES:
+        raise ValueError(f"unsupported int4 clip mode: {clip_mode}")
     cout = w_f32.shape[0]
     flat = np.ascontiguousarray(w_f32, dtype=np.float32).reshape(cout, -1)
     absmax = np.max(np.abs(flat), axis=1)
     min_scale = float(np.float16(2.0 ** -14))  # smallest positive normal FP16 (0x0400)
-    scales_f16 = canonicalize_fp16(np.maximum(absmax / float(qmax), min_scale), f"{name}_scale")
-    q = np.clip(
-        np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax
-    ).astype(np.int16)
-    return q.reshape(w_f32.shape), scales_f16
+    if clip_mode == "max" or qmax != 7:
+        scales_f16 = canonicalize_fp16(np.maximum(absmax / float(qmax), min_scale), f"{name}_scale")
+        q = np.clip(
+            np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax
+        ).astype(np.int16)
+        return q.reshape(w_f32.shape), scales_f16
+
+    base_scale = absmax / float(qmax)
+    alphas = np.linspace(INT4_MSE_ALPHA_MIN, 1.0, INT4_MSE_GRID_POINTS, dtype=np.float32)
+    best_scales_f16 = np.empty(cout, dtype="<f2")
+    best_q = np.empty(flat.shape, dtype=np.int16)
+
+    chunk_rows = 2048
+    for r0 in range(0, cout, chunk_rows):
+        r1 = min(r0 + chunk_rows, cout)
+        w_blk = flat[r0:r1]
+        bs_blk = base_scale[r0:r1]
+        rows = r1 - r0
+
+        best_obj = np.full(rows, np.inf, dtype=np.float32)
+        with np.errstate(over="ignore"):
+            best_s = np.maximum(bs_blk, min_scale).astype("<f2")
+        for alpha in alphas:
+            with np.errstate(over="ignore"):
+                s_f16 = np.maximum(bs_blk * alpha, min_scale).astype("<f2")
+            s_f32 = s_f16.astype(np.float32)
+            # Minimize ||w - s*q||_2^2 = ||w||_2^2 + s * (s * sum(q^2) - 2 * sum(w * q))
+            q_cand = np.clip(np.rint(w_blk * (1.0 / s_f32)[:, None]), -float(qmax), float(qmax))
+            q2 = np.einsum("ij,ij->i", q_cand, q_cand)
+            wq = np.einsum("ij,ij->i", w_blk, q_cand)
+            obj = s_f32 * (s_f32 * q2 - 2.0 * wq)
+            better = obj < best_obj
+            best_obj = np.where(better, obj, best_obj)
+            best_s = np.where(better, s_f16, best_s)
+
+        best_s = canonicalize_fp16(best_s, f"{name}_scale")
+        best_scales_f16[r0:r1] = best_s
+        best_q[r0:r1] = np.clip(
+            np.round(w_blk / best_s.astype(np.float32)[:, None]), -qmax, qmax
+        ).astype(np.int16)
+
+    return best_q.reshape(w_f32.shape), best_scales_f16
+
+
+def parse_layer_spec(spec: Optional[str], num_layers: Optional[int] = None) -> FrozenSet[int]:
+    """Parse a comma-separated list of layer indices / inclusive ranges (e.g. '0-2,21-23').
+
+    Validates syntax strictly and, when `num_layers` is provided, requires `0 <= li < num_layers`.
+    """
+    if spec is None:
+        return frozenset()
+    if not spec or not spec.strip():
+        raise ValueError("--int8-layers cannot be empty (omit the flag for none)")
+    layers = set()
+    for raw_part in spec.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"invalid --int8-layers spec {spec!r}: empty entry")
+        m_single = re.fullmatch(r"\d+", part)
+        if m_single is not None:
+            li = int(part)
+            if num_layers is not None and not (0 <= li < num_layers):
+                raise ValueError(f"--int8-layers index {li} out of range [0, {num_layers - 1}]")
+            layers.add(li)
+            continue
+        m_range = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m_range is not None:
+            lo = int(m_range.group(1))
+            hi = int(m_range.group(2))
+            if lo > hi:
+                raise ValueError(f"invalid --int8-layers range {part!r}: start {lo} > end {hi}")
+            if num_layers is not None and (lo < 0 or hi >= num_layers):
+                raise ValueError(f"--int8-layers range {part!r} out of range [0, {num_layers - 1}]")
+            layers.update(range(lo, hi + 1))
+            continue
+        raise ValueError(
+            f"invalid --int8-layers token {part!r} in {spec!r} (expected non-negative index or inclusive range a-b)"
+        )
+    return frozenset(layers)
+
+
+def format_layer_spec(layers: AbstractSet[int]) -> str:
+    """Format a set of layer indices into compact comma-separated indices/ranges."""
+    if not layers:
+        return "none"
+    ordered = sorted(layers)
+    parts: List[str] = []
+    start = prev = ordered[0]
+    for li in ordered[1:]:
+        if li == prev + 1:
+            prev = li
+        else:
+            parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = li
+    parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(parts)
 
 
 def lloyd_max_1d(arr: np.ndarray, k: int, iters: int = 16, name: str = "palette") -> Tuple[np.ndarray, np.ndarray]:
@@ -252,6 +360,7 @@ def emit_conv1x1(
     inits: List[Tuple[str, np.ndarray]],
     extra: List[bytes],
     nodes: List[bytes],
+    int4_clip: str = "max",
 ) -> None:
     """Emit a 1x1 Conv `[Cout, Cin, 1, 1]` with optional bias and weight quantization."""
     cout, cin = weight_2d.shape
@@ -263,7 +372,7 @@ def emit_conv1x1(
         inits.append((w_nm, canonicalize_fp16(w4, w_nm)))
     elif quant in ("int8", "int4"):
         qmax = 127 if quant == "int8" else 7
-        q, scales = quantize_sym_per_ch(w4, qmax, pfx)
+        q, scales = quantize_sym_per_ch(w4, qmax, pfx, clip_mode=int4_clip if quant == "int4" else "max")
         if quant == "int8":
             extra.append(_pb_tensor_raw(f"{pfx}_wq", ONNX_INT8, dims, q.astype(np.int8).tobytes(order="C")))
         else:
@@ -559,6 +668,11 @@ def build_decoder_chunk_onnx(
     quant: str,
     graph_name: str,
     rms_prescale: float = 1.0 / 128.0,
+    attn_quant: Optional[str] = None,
+    ffn_gate_up_quant: Optional[str] = None,
+    ffn_down_quant: Optional[str] = None,
+    int8_layers: Optional[AbstractSet[int]] = None,
+    int4_clip: str = "max",
 ) -> bytes:
     """Build a multi-layer channels-first opset-23 LLM decoder chunk ONNX graph.
 
@@ -741,11 +855,20 @@ def build_decoder_chunk_onnx(
         assert down_w.shape == (d_model, cfg.intermediate_size), f"layer {li} down_proj shape {down_w.shape}"
 
         # 1. Pre-attention RMSNorm + Q/K/V projections
+        if int8_layers and li in int8_layers:
+            layer_attn_q = "int8"
+            layer_ffn_gu_q = "int8"
+            layer_ffn_dn_q = "int8"
+        else:
+            layer_attn_q = attn_quant or quant
+            layer_ffn_gu_q = ffn_gate_up_quant or quant
+            layer_ffn_dn_q = ffn_down_quant or quant
+
         layer_prescale = rms_prescale != 1.0 and li >= 1
         emit_cf_rmsnorm(f"{lp}_rms1", cur_x, f"{lp}_xn1", rms1_w, layer_prescale)
-        emit_conv1x1(f"{lp}_q", f"{lp}_xn1", f"{lp}_qp", q_w, q_b, quant, inits, extra, nodes)
-        emit_conv1x1(f"{lp}_k", f"{lp}_xn1", f"{lp}_kp", k_w, k_b, quant, inits, extra, nodes)
-        emit_conv1x1(f"{lp}_v", f"{lp}_xn1", f"{lp}_vp", v_w, v_b, quant, inits, extra, nodes)
+        emit_conv1x1(f"{lp}_q", f"{lp}_xn1", f"{lp}_qp", q_w, q_b, layer_attn_q, inits, extra, nodes, int4_clip)
+        emit_conv1x1(f"{lp}_k", f"{lp}_xn1", f"{lp}_kp", k_w, k_b, layer_attn_q, inits, extra, nodes, int4_clip)
+        emit_conv1x1(f"{lp}_v", f"{lp}_xn1", f"{lp}_vp", v_w, v_b, layer_attn_q, inits, extra, nodes, int4_clip)
         nodes.extend([
             _pb_node("Reshape", f"{lp}_rq", [f"{lp}_qp", "sh_qh"], [f"{lp}_qh"]),
             _pb_node("Reshape", f"{lp}_rk", [f"{lp}_kp", "sh_kvh"], [f"{lp}_kh"]),
@@ -793,19 +916,19 @@ def build_decoder_chunk_onnx(
             _pb_node("Transpose", f"{lp}_trav", [f"{lp}_avt"], [f"{lp}_avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
             _pb_node("Reshape", f"{lp}_rav", [f"{lp}_avh", "sh_flat"], [f"{lp}_avf"]),
         ])
-        emit_conv1x1(f"{lp}_o", f"{lp}_avf", f"{lp}_aout", o_w, o_b, quant, inits, extra, nodes)
+        emit_conv1x1(f"{lp}_o", f"{lp}_avf", f"{lp}_aout", o_w, o_b, layer_attn_q, inits, extra, nodes, int4_clip)
         nodes.append(_pb_node("Add", f"{lp}_res1", [cur_x, f"{lp}_aout"], [f"{lp}_x1"]))
 
         # 6. Post-attention RMSNorm + SwiGLU FFN + residual
         emit_cf_rmsnorm(f"{lp}_rms2", f"{lp}_x1", f"{lp}_xn2", rms2_w, layer_prescale)
-        emit_conv1x1(f"{lp}_gate", f"{lp}_xn2", f"{lp}_glin", gate_w, None, quant, inits, extra, nodes)
+        emit_conv1x1(f"{lp}_gate", f"{lp}_xn2", f"{lp}_glin", gate_w, None, layer_ffn_gu_q, inits, extra, nodes, int4_clip)
         nodes.extend([
             _pb_node("Sigmoid", f"{lp}_gsig", [f"{lp}_glin"], [f"{lp}_gs"]),
             _pb_node("Mul", f"{lp}_gsilu", [f"{lp}_glin", f"{lp}_gs"], [f"{lp}_gact"]),
         ])
-        emit_conv1x1(f"{lp}_up", f"{lp}_xn2", f"{lp}_ulin", up_w, None, quant, inits, extra, nodes)
+        emit_conv1x1(f"{lp}_up", f"{lp}_xn2", f"{lp}_ulin", up_w, None, layer_ffn_gu_q, inits, extra, nodes, int4_clip)
         nodes.append(_pb_node("Mul", f"{lp}_swiglu", [f"{lp}_gact", f"{lp}_ulin"], [f"{lp}_ffnh"]))
-        emit_conv1x1(f"{lp}_down", f"{lp}_ffnh", f"{lp}_ffnout", down_w, None, quant, inits, extra, nodes)
+        emit_conv1x1(f"{lp}_down", f"{lp}_ffnh", f"{lp}_ffnout", down_w, None, layer_ffn_dn_q, inits, extra, nodes, int4_clip)
         next_x = "y" if k == layer_count - 1 else f"{lp}_x2"
         nodes.append(_pb_node("Add", f"{lp}_res2", [f"{lp}_x1", f"{lp}_ffnout"], [next_x]))
         cur_x = next_x
@@ -863,6 +986,7 @@ def build_lm_head_chunk_onnx(
     lm_weight_slice: np.ndarray,
     vocab_start: int,
     quant: str,
+    int4_clip: str = "max",
 ) -> bytes:
     """Build one LM-head projection chunk: [1, D, 1, 1] -> [1, vocab_count, 1, 1]."""
     vocab_count, d_model = lm_weight_slice.shape
@@ -870,7 +994,7 @@ def build_lm_head_chunk_onnx(
     inits: List[Tuple[str, np.ndarray]] = []
     extra: List[bytes] = []
     nodes: List[bytes] = []
-    emit_conv1x1(f"lm_{vocab_start}", "x", "logits", lm_weight_slice, None, quant, inits, extra, nodes)
+    emit_conv1x1(f"lm_{vocab_start}", "x", "logits", lm_weight_slice, None, quant, inits, extra, nodes, int4_clip)
     return _pb_model(
         f"lm_head_{vocab_start}",
         [("x", [1, d_model, 1, 1])],
@@ -1019,7 +1143,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--quant",
         choices=QUANT_CHOICES,
         default="int8",
-        help="Weight quantization for decoder projections (default: int8)",
+        help="Default weight quantization for decoder projections (default: int8)",
+    )
+    ap.add_argument(
+        "--attn-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight quantization for attention q/k/v/o projections (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--ffn-gate-up-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight quantization for FFN gate_proj and up_proj (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--ffn-down-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight quantization for FFN down_proj (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--int8-layers",
+        default=None,
+        help="Comma-separated layer indices or inclusive ranges (e.g. '0-2,21-23') forced to int8 for all projections",
+    )
+    ap.add_argument(
+        "--int4-clip",
+        choices=INT4_CLIP_CHOICES,
+        default="max",
+        help="Per-channel INT4 scale calibration: 'max' (absmax/7, default) or 'mse' (weight-only MSE-optimal clipping)",
     )
     ap.add_argument(
         "--lm-head-quant",
@@ -1085,6 +1238,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--mask-value must be a finite negative FP16-representable float")
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
+    try:
+        parse_layer_spec(args.int8_layers)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    attn_quant = args.attn_quant or args.quant
+    ffn_gate_up_quant = args.ffn_gate_up_quant or args.quant
+    ffn_down_quant = args.ffn_down_quant or args.quant
 
     vane_bin = detect_vane_bin(args.vane)
     out_dir = Path(args.out).resolve()
@@ -1101,6 +1262,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         model_dir = resolve_hf_model_dir(args.model, cache_root)
         cfg = load_decoder_config(model_dir)
+        int8_layers = parse_layer_spec(args.int8_layers, cfg.num_layers)
         if args.prefill_len > 0 and args.prefill_len < cfg.head_dim and args.prefill_len % 32 != 0:
             raise ValueError(
                 f"--prefill-len {args.prefill_len} < head_dim ({cfg.head_dim}) must be a multiple of 32 "
@@ -1112,7 +1274,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[export] model={args.model} arch={cfg.arch} L={cfg.num_layers} D={cfg.hidden_size} "
             f"Hq={cfg.num_heads} Hkv={cfg.num_kv_heads} dh={cfg.head_dim} MLP={cfg.intermediate_size} "
             f"V={cfg.vocab_size} ctx={args.ctx_len} prefill={args.prefill_len} "
-            f"lpc={args.layers_per_chunk} quant={args.quant} lm_head_quant={args.lm_head_quant}",
+            f"lpc={args.layers_per_chunk} attn_quant={attn_quant} "
+            f"ffn_gate_up_quant={ffn_gate_up_quant} ffn_down_quant={ffn_down_quant} "
+            f"lm_head_quant={args.lm_head_quant} int4_clip={args.int4_clip} "
+            f"int8_layers={format_layer_spec(int8_layers)}",
             flush=True,
         )
 
@@ -1159,7 +1324,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             add_job(
                 rel,
                 build_decoder_chunk_onnx(
-                    cfg, store, ls, lc, 1, args.ctx_len, args.quant, f"decode_chunk_{ci:02d}", args.rms_prescale
+                    cfg,
+                    store,
+                    ls,
+                    lc,
+                    1,
+                    args.ctx_len,
+                    args.quant,
+                    f"decode_chunk_{ci:02d}",
+                    args.rms_prescale,
+                    attn_quant=attn_quant,
+                    ffn_gate_up_quant=ffn_gate_up_quant,
+                    ffn_down_quant=ffn_down_quant,
+                    int8_layers=int8_layers,
+                    int4_clip=args.int4_clip,
                 ),
             )
             decode_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
@@ -1170,7 +1348,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 add_job(
                     rel,
                     build_decoder_chunk_onnx(
-                        cfg, store, ls, lc, args.prefill_len, args.ctx_len, args.quant, f"prefill_chunk_{ci:02d}", args.rms_prescale
+                        cfg,
+                        store,
+                        ls,
+                        lc,
+                        args.prefill_len,
+                        args.ctx_len,
+                        args.quant,
+                        f"prefill_chunk_{ci:02d}",
+                        args.rms_prescale,
+                        attn_quant=attn_quant,
+                        ffn_gate_up_quant=ffn_gate_up_quant,
+                        ffn_down_quant=ffn_down_quant,
+                        int8_layers=int8_layers,
+                        int4_clip=args.int4_clip,
                     ),
                 )
                 prefill_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
@@ -1180,7 +1371,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for ci, vs in enumerate(range(0, cfg.vocab_size, args.lm_head_chunk_size)):
             vc = min(args.lm_head_chunk_size, cfg.vocab_size - vs)
             rel = f"lm_head/chunk_{ci:02d}"
-            add_job(rel, build_lm_head_chunk_onnx(cfg, lm_head_w[vs : vs + vc], vs, args.lm_head_quant))
+            add_job(
+                rel,
+                build_lm_head_chunk_onnx(cfg, lm_head_w[vs : vs + vc], vs, args.lm_head_quant, int4_clip=args.int4_clip),
+            )
             lm_head_refs.append({"chain": f"{rel}/chain.json", "vocab_start": vs, "vocab_count": vc})
 
         print(f"[export] built {len(jobs)} ONNX graphs; compiling with {args.jobs} workers...", flush=True)
@@ -1189,6 +1383,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         total_stages = 0
         total_tasks = 0
         total_hwx_bytes = 0
+        resident_hwx_bytes = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futs = [
                 pool.submit(compile_and_validate_job, j, vane_bin, args.target, args.skip_validate)
@@ -1200,6 +1395,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     total_stages += n_st
                     total_tasks += n_tasks
                     total_hwx_bytes += n_bytes
+                    if not label.startswith("prefill/"):
+                        resident_hwx_bytes += n_bytes
                     vtag = "skipped" if args.skip_validate else "PASS"
                     print(
                         f"  [ok] {label:18s} stages={n_st} tasks={n_tasks:4d} "
@@ -1244,7 +1441,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
             f"{len(jobs)} chains, {total_stages} stages, {total_tasks} tasks, "
-            f"{total_hwx_bytes / (1024 * 1024):.2f} MiB HWX total",
+            f"{total_hwx_bytes / (1024 * 1024):.2f} MiB HWX total "
+            f"({resident_hwx_bytes / (1024 * 1024):.2f} MiB decode+norm+lm_head resident)",
             flush=True,
         )
         return 0
