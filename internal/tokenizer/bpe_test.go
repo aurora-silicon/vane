@@ -664,3 +664,159 @@ func TestEdgeCasesPrefixSpaceAddedFlagsRepeatedMergeAndInvalidUTF8(t *testing.T)
 		t.Fatalf("expected empty Flush after recovery, got %q", tail)
 	}
 }
+
+func TestNormalizeNFC(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ascii_fast_path", "Hello, world! 12345", "Hello, world! 12345"},
+		{"latin_nfd_to_nfc", "cafe\u0301 re\u0301sume\u0301 nai\u0308ve u\u0308ber", "café résumé naïve über"},
+		{"canonical_reordering_and_compose", "a\u0323\u0302 a\u0302\u0323", "\u1ead \u1ead"},
+		{"multi_combining_compose", "a\u0308\u0304", "\u01df"},
+		{"blocked_same_ccc", "a\u0301\u0300", "\u00e1\u0300"},
+		{"singleton_angstrom_ohm", "\u212b \u2126", "\u00c5 \u03a9"},
+		{"cjk_compat_singleton", "\uf900", "\u8c48"},
+		{"hangul_jamo_lvt", "\u1112\u1161\u11ab\u1100\u1173\u11af", "한글"},
+		{"hangul_lv_plus_t", "\uac00\u11a8 \u1100\u1161\u11a8", "각 각"},
+		{"already_nfc_multilingual", "你好世界 こんにちは 한국어 🚀", "你好世界 こんにちは 한국어 🚀"},
+		{"invalid_utf8_preserved", "cafe\u0301\xffre\u0301", "café\xffré"},
+	}
+	for _, tc := range cases {
+		got := normalizeNFCPreservingInvalidUTF8(tc.in)
+		if got != tc.want {
+			t.Errorf("[%s] normalizeNFC(%q) = %q (%x), want %q (%x)", tc.name, tc.in, got, []byte(got), tc.want, []byte(tc.want))
+		}
+	}
+}
+
+func TestQwen25NFCNormalizerAndPreTokenizer(t *testing.T) {
+	// Build a Qwen2.5-style tokenizer with NFC normalizer (both direct and Sequence).
+	byteEncode := func(s string) string {
+		var sb strings.Builder
+		for i := 0; i < len(s); i++ {
+			sb.WriteString(byteToUnicodeStr[s[i]])
+		}
+		return sb.String()
+	}
+
+	eAcute := byteEncode("é")
+	cafe := byteEncode("café")
+	hangulHan := byteEncode("한")
+	vocab := buildByteVocab(
+		"ca", "caf", eAcute, cafe,
+		hangulHan,
+		"'T", "'t", "DON", "don",
+	)
+	eBytes := []byte("é")
+	hanBytes := []byte("한")
+	merges := [][2]string{
+		{"c", "a"},
+		{"ca", "f"},
+		{byteToUnicodeStr[eBytes[0]], byteToUnicodeStr[eBytes[1]]},
+		{"caf", eAcute},
+		{byteToUnicodeStr[hanBytes[0]], byteToUnicodeStr[hanBytes[1]]},
+		{byteToUnicodeStr[hanBytes[0]] + byteToUnicodeStr[hanBytes[1]], byteToUnicodeStr[hanBytes[2]]},
+		{"'", "T"},
+		{"'", "t"},
+		{"D", "O"},
+		{"DO", "N"},
+		{"d", "o"},
+		{"do", "n"},
+	}
+	// Ensure intermediate merge tokens exist in vocab.
+	vocab[byteToUnicodeStr[hanBytes[0]]+byteToUnicodeStr[hanBytes[1]]] = int32(len(vocab))
+	vocab["DO"] = int32(len(vocab))
+	vocab["do"] = int32(len(vocab))
+
+	makeQwen := func(norm any) *Tokenizer {
+		t.Helper()
+		base := int32(len(vocab))
+		raw, err := json.Marshal(map[string]any{
+			"version": "1.0",
+			"added_tokens": []any{
+				map[string]any{"id": base, "content": "<|endoftext|>", "normalized": false, "special": true},
+				map[string]any{"id": base + 1, "content": "<|im_start|>", "normalized": false, "special": true},
+				map[string]any{"id": base + 2, "content": "<|im_end|>", "normalized": false, "special": true},
+			},
+			"normalizer": norm,
+			"pre_tokenizer": map[string]any{
+				"type": "Sequence",
+				"pretokenizers": []any{
+					map[string]any{
+						"type":     "Split",
+						"pattern":  map[string]any{"Regex": qwen25Pattern},
+						"behavior": "Isolated",
+						"invert":   false,
+					},
+					map[string]any{
+						"type":             "ByteLevel",
+						"add_prefix_space": false,
+						"trim_offsets":     false,
+						"use_regex":        false,
+					},
+				},
+			},
+			"model": map[string]any{
+				"type":   "BPE",
+				"vocab":  vocab,
+				"merges": merges,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		tok, err := Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return tok
+	}
+
+	tokDirect := makeQwen(map[string]any{"type": "NFC"})
+	tokSeq := makeQwen(map[string]any{
+		"type":        "Sequence",
+		"normalizers": []any{map[string]any{"type": "NFC"}},
+	})
+	tokNone := makeQwen(nil)
+
+	cafeID, _ := tokDirect.TokenToID(cafe)
+	hanID, _ := tokDirect.TokenToID(hangulHan)
+	imStart, _ := tokDirect.TokenToID("<|im_start|>")
+	imEnd, _ := tokDirect.TokenToID("<|im_end|>")
+
+	for _, tok := range []*Tokenizer{tokDirect, tokSeq} {
+		// NFD "cafe\u0301" must normalize to NFC "café" and match the single merged token.
+		if got := tok.Encode("cafe\u0301"); !reflect.DeepEqual(got, []int32{cafeID}) {
+			t.Fatalf("NFC Encode(\"cafe\\u0301\") = %v, want [%d]", got, cafeID)
+		}
+		if !reflect.DeepEqual(tok.Encode("cafe\u0301"), tok.Encode("café")) {
+			t.Fatalf("NFC must make NFD and NFC encodings identical")
+		}
+		// Hangul Jamo NFD -> NFC single syllable token.
+		if got := tok.Encode("\u1112\u1161\u11ab"); !reflect.DeepEqual(got, []int32{hanID}) {
+			t.Fatalf("NFC Encode(Hangul NFD) = %v, want [%d]", got, hanID)
+		}
+		// Special tokens stay intact around NFC-normalized segments.
+		gotChat := tok.Encode("<|im_start|>cafe\u0301<|im_end|>")
+		wantChat := []int32{imStart, cafeID, imEnd}
+		if !reflect.DeepEqual(gotChat, wantChat) {
+			t.Fatalf("NFC Encode(ChatML+NFD) = %v, want %v", gotChat, wantChat)
+		}
+		if dec := tok.Decode(gotChat, true); dec != "café" {
+			t.Fatalf("Decode(skipSpecial=true) = %q, want \"café\"", dec)
+		}
+		// Case-insensitive contraction + single-digit split.
+		gotPre := tok.preTokenizeSegment("DON'T 2026")
+		wantPre := []string{"DON", "'T", " ", "2", "0", "2", "6"}
+		if !reflect.DeepEqual(gotPre, wantPre) {
+			t.Fatalf("Qwen2.5 preTokenize(\"DON'T 2026\") = %q, want %q", gotPre, wantPre)
+		}
+	}
+
+	// Without NFC normalizer, NFD "cafe\u0301" must NOT merge into NFC "café".
+	if got := tokNone.Encode("cafe\u0301"); reflect.DeepEqual(got, []int32{cafeID}) {
+		t.Fatalf("nil normalizer unexpectedly NFC-normalized \"cafe\\u0301\"")
+	}
+}

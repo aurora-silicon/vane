@@ -1031,6 +1031,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=1.0 / 128.0,
         help="Exact scale-invariant RMSNorm pre-scale for layers >= 1 and final_norm (default: 0.0078125 = 2^-7; 1.0 disables)",
     )
+    ap.add_argument(
+        "--mask-value",
+        type=float,
+        default=DEFAULT_MASK_VALUE,
+        help="Additive FP16 attention mask value written to model.json (default: -1000.0; e.g. -10000.0 for Qwen2.5)",
+    )
     ap.add_argument("--vane", default=None, help="Path to vane binary (auto-detected from .lake/build/bin/vane)")
     ap.add_argument(
         "--jobs",
@@ -1070,6 +1076,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or float(np.float16(args.rms_prescale)) <= 0.0
     ):
         ap.error("--rms-prescale must be a finite positive FP16-representable float")
+    if (
+        not np.isfinite(args.mask_value)
+        or args.mask_value >= 0.0
+        or not np.isfinite(np.float16(args.mask_value))
+        or float(np.float16(args.mask_value)) >= 0.0
+    ):
+        ap.error("--mask-value must be a finite negative FP16-representable float")
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
 
@@ -1222,7 +1235,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "vocab_size": cfg.vocab_size,
             "ctx_len": args.ctx_len,
             "rope_theta": cfg.rope_theta,
-            "mask_value": DEFAULT_MASK_VALUE,
+            "mask_value": float(np.float16(args.mask_value)),
             "bos_token_id": cfg.bos_token_id,
             "eos_token_ids": cfg.eos_token_ids,
             "embed_path": "embed.bin",

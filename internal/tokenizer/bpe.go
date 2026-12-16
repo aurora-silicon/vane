@@ -55,6 +55,7 @@ type Tokenizer struct {
 	hasAddedTokens   bool
 	unkID            int32
 	hasUnk           bool
+	normalizerNFC    bool
 	preTok           preTokConfig
 	vocabSize        int
 }
@@ -94,8 +95,14 @@ func init() {
 
 type tokenizerFileJSON struct {
 	AddedTokens  []addedTokenJSON `json:"added_tokens"`
+	Normalizer   json.RawMessage  `json:"normalizer"`
 	PreTokenizer json.RawMessage  `json:"pre_tokenizer"`
 	Model        *bpeModelJSON    `json:"model"`
+}
+
+type normalizerNodeJSON struct {
+	Type        string            `json:"type"`
+	Normalizers []json.RawMessage `json:"normalizers"`
 }
 
 type addedTokenJSON struct {
@@ -229,6 +236,11 @@ func Parse(data []byte) (*Tokenizer, error) {
 		byFirstByte[fb] = append(byFirstByte[fb], entry)
 	}
 
+	normalizerNFC, err := parseNormalizer(doc.Normalizer)
+	if err != nil {
+		return nil, fmt.Errorf("normalizer: %w", err)
+	}
+
 	preTok, err := parsePreTokenizer(doc.PreTokenizer)
 	if err != nil {
 		return nil, fmt.Errorf("pre_tokenizer: %w", err)
@@ -242,6 +254,7 @@ func Parse(data []byte) (*Tokenizer, error) {
 		addedByContent:   addedByContent,
 		addedByFirstByte: byFirstByte,
 		hasAddedTokens:   len(addedList) > 0,
+		normalizerNFC:    normalizerNFC,
 		preTok:           preTok,
 		vocabSize:        int(maxID) + 1,
 	}
@@ -286,6 +299,35 @@ func parseMergeEntry(raw json.RawMessage) (string, string, error) {
 		return pair[0], pair[1], nil
 	default:
 		return "", "", fmt.Errorf("unsupported merge entry JSON %s (expected string or 2-element string array)", string(trimmed))
+	}
+}
+
+func parseNormalizer(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, nil
+	}
+	var node normalizerNodeJSON
+	if err := json.Unmarshal(trimmed, &node); err != nil {
+		return false, err
+	}
+	switch node.Type {
+	case "NFC":
+		return true, nil
+	case "Sequence":
+		hasNFC := false
+		for _, child := range node.Normalizers {
+			cNFC, err := parseNormalizer(child)
+			if err != nil {
+				return false, err
+			}
+			if cNFC {
+				hasNFC = true
+			}
+		}
+		return hasNFC, nil
+	default:
+		return false, nil
 	}
 }
 
@@ -578,6 +620,9 @@ func splitIsolatedDigits(s string, maxRun int, fn func(span string, isDigit bool
 func (t *Tokenizer) forEachPreToken(seg string, emit func(piece string)) {
 	if seg == "" {
 		return
+	}
+	if t.normalizerNFC {
+		seg = normalizeNFCPreservingInvalidUTF8(seg)
 	}
 	if t.preTok.addPrefixSpace && seg[0] != ' ' {
 		seg = " " + seg
