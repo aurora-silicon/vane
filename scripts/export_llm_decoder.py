@@ -250,15 +250,15 @@ def quantize_sym_per_ch(
         with np.errstate(over="ignore"):
             best_s = np.maximum(bs_blk, min_scale).astype("<f2")
         for alpha in alphas:
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", invalid="ignore"):
                 s_f16 = np.maximum(bs_blk * alpha, min_scale).astype("<f2")
-            s_f32 = s_f16.astype(np.float32)
-            # Minimize ||w - s*q||_2^2 = ||w||_2^2 + s * (s * sum(q^2) - 2 * sum(w * q))
-            q_cand = np.clip(np.rint(w_blk * (1.0 / s_f32)[:, None]), -float(qmax), float(qmax))
-            q2 = np.einsum("ij,ij->i", q_cand, q_cand)
-            wq = np.einsum("ij,ij->i", w_blk, q_cand)
-            obj = s_f32 * (s_f32 * q2 - 2.0 * wq)
-            better = obj < best_obj
+                s_f32 = s_f16.astype(np.float32)
+                # Minimize ||w - s*q||_2^2 = ||w||_2^2 + s * (s * sum(q^2) - 2 * sum(w * q))
+                q_cand = np.clip(np.rint(w_blk * (1.0 / s_f32)[:, None]), -float(qmax), float(qmax))
+                q2 = np.einsum("ij,ij->i", q_cand, q_cand)
+                wq = np.einsum("ij,ij->i", w_blk, q_cand)
+                obj = s_f32 * (s_f32 * q2 - 2.0 * wq)
+                better = obj < best_obj
             best_obj = np.where(better, obj, best_obj)
             best_s = np.where(better, s_f16, best_s)
 
@@ -275,6 +275,7 @@ def parse_layer_spec(spec: Optional[str], num_layers: Optional[int] = None) -> F
     """Parse a comma-separated list of layer indices / inclusive ranges (e.g. '0-2,21-23').
 
     Validates syntax strictly and, when `num_layers` is provided, requires `0 <= li < num_layers`.
+    When `num_layers` is None, validates syntax and `lo <= hi` without materializing ranges.
     """
     if spec is None:
         return frozenset()
@@ -285,22 +286,24 @@ def parse_layer_spec(spec: Optional[str], num_layers: Optional[int] = None) -> F
         part = raw_part.strip()
         if not part:
             raise ValueError(f"invalid --int8-layers spec {spec!r}: empty entry")
-        m_single = re.fullmatch(r"\d+", part)
+        m_single = re.fullmatch(r"[0-9]+", part)
         if m_single is not None:
             li = int(part)
-            if num_layers is not None and not (0 <= li < num_layers):
-                raise ValueError(f"--int8-layers index {li} out of range [0, {num_layers - 1}]")
-            layers.add(li)
+            if num_layers is not None:
+                if not (0 <= li < num_layers):
+                    raise ValueError(f"--int8-layers index {li} out of range [0, {num_layers - 1}]")
+                layers.add(li)
             continue
-        m_range = re.fullmatch(r"(\d+)-(\d+)", part)
+        m_range = re.fullmatch(r"([0-9]+)-([0-9]+)", part)
         if m_range is not None:
             lo = int(m_range.group(1))
             hi = int(m_range.group(2))
             if lo > hi:
                 raise ValueError(f"invalid --int8-layers range {part!r}: start {lo} > end {hi}")
-            if num_layers is not None and (lo < 0 or hi >= num_layers):
-                raise ValueError(f"--int8-layers range {part!r} out of range [0, {num_layers - 1}]")
-            layers.update(range(lo, hi + 1))
+            if num_layers is not None:
+                if lo < 0 or hi >= num_layers:
+                    raise ValueError(f"--int8-layers range {part!r} out of range [0, {num_layers - 1}]")
+                layers.update(range(lo, hi + 1))
             continue
         raise ValueError(
             f"invalid --int8-layers token {part!r} in {spec!r} (expected non-negative index or inclusive range a-b)"
