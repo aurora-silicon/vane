@@ -402,6 +402,78 @@ theorem evalOnnxCoreUnaryTensor_step
     simp only [hm, hk, decide_true, Bool.and_self, ↓reduceIte, hX3Sh, hLog3,
       bind, Except.bind, hVDims, hCoreEval, hUn, pure, Except.pure]
 
+/-- Any valid PE unary op produces strictly non-NaN FP16 outputs under `evalOnnxCoreUnaryTensor`. -/
+theorem evalOnnxCoreUnaryTensor_nonNaN
+    {opName : String} {uop : ElemUnaryOp} {dagOp : DagNodeOp}
+    {xOnnx yOnnx : TensorVal UInt16}
+    (hDag : coreUnaryToDagOp? uop = some dagOp)
+    (hValid : dagOp.Valid)
+    (hEval : evalOnnxCoreUnaryTensor opName uop xOnnx = .ok yOnnx) :
+    ∀ idx, isF16NaN (yOnnx.data idx) = false := by
+  have hCoreNN : ∀ {x y : TensorVal UInt16} {outTy : TensorType},
+      evalCoreUnaryVal uop x outTy = some [y] →
+      ∀ idx, isF16NaN (y.data idx) = false := by
+    intro x y outTy hEv
+    unfold evalCoreUnaryVal at hEv
+    split at hEv
+    · cases hEv
+    · split at hEv
+      · cases hEv
+      · split at hEv
+        · rw [hDag] at hEv; cases hEv
+          intro idx
+          dsimp only [tensorToTensorValLogical]
+          exact isF16NaN_false_of_neNorm (neNorm_evalDagUnaryOp hValid _)
+        · cases hEv
+  unfold evalOnnxCoreUnaryTensor at hEval
+  cases hLog : logicalToDims? xOnnx.shape with
+  | some d =>
+    rw [hLog] at hEval
+    obtain ⟨⟨⟩, _, hEval⟩ := except_bind_ok hEval
+    cases hEv : evalCoreUnaryVal uop xOnnx { shape := xOnnx.shape.toArray, dtype := .fp16 } with
+    | none => simp [hEv] at hEval
+    | some ys =>
+      cases ys with
+      | nil => simp [hEv] at hEval
+      | cons y ys' =>
+        cases ys' with
+        | nil =>
+          simp only [hEv, pure, Except.pure, Except.ok.injEq] at hEval
+          subst hEval; exact hCoreNN hEv
+        | cons _ _ => simp [hEv] at hEval
+  | none =>
+    rw [hLog] at hEval
+    dsimp only at hEval
+    split at hEval
+    · rename_i m k _
+      split at hEval
+      · cases hLog3 : logicalToDims? (liftOnnxTensorVal2DTo3D xOnnx).shape with
+        | none => simp [hLog3] at hEval
+        | some d3 =>
+          simp only [hLog3] at hEval
+          obtain ⟨⟨⟩, _, hEval⟩ := except_bind_ok hEval
+          cases hEv3 : evalCoreUnaryVal uop (liftOnnxTensorVal2DTo3D xOnnx) { shape := #[1, m, k], dtype := .fp16 } with
+          | none => simp [hEv3] at hEval
+          | some ys =>
+            cases ys with
+            | nil => simp [hEv3] at hEval
+            | cons y3 ys' =>
+              cases ys' with
+              | nil =>
+                simp only [hEv3] at hEval
+                cases hUn : unliftOnnxTensorVal3DTo2D m k y3 with
+                | none => simp [hUn] at hEval
+                | some y =>
+                  simp only [hUn, pure, Except.pure, Except.ok.injEq] at hEval
+                  subst hEval
+                  unfold unliftOnnxTensorVal3DTo2D at hUn
+                  split at hUn
+                  · cases hUn; intro idx; exact hCoreNN hEv3 _
+                  · cases hUn
+              | cons _ _ => simp [hEv3] at hEval
+      · cases hEval
+    · cases hEval
+
 /-- One-step simulation for `evalOnnxCoreReduceTensor` with `op ∈ {.mean, .max, .invSum}` and
     `eps = 0`, covering PE reduce, NE channel reduce, NE channel `.invSum`, and 2D `[M, K]` lift. -/
 theorem evalOnnxCoreReduceTensor_step
@@ -1052,19 +1124,20 @@ theorem evalOnnxCoreBinaryTensor_step_reduced
 
 /-- Simulation for `prepareLayerNormParam` (covering FP16 initializer parameters, same-rank
     runtime activations, bridged `[1, d]` runtime activations on 3D/4D `X`, and 2D `[M, K]`
-    lifted parameters). Produces a CoreIR node sequence advancing `CoreMacroState` and a
-    1-step binary evaluation theorem matching `evalOnnxCoreBinaryTensor` bit-for-bit. -/
+    lifted parameters, parameterized by `opName` for `LayerNormalization` / `RMSNormalization`).
+    Produces a CoreIR node sequence advancing `CoreMacroState` and a 1-step binary evaluation
+    theorem matching `evalOnnxCoreBinaryTensor opName` bit-for-bit. -/
 theorem prepareLayerNormParam_sim
-    {baseName paramName : String} {inits : List OnnxInitSpec}
+    {opName baseName paramName : String} {inits : List OnnxInitSpec}
     {baseNextVid curNextVid nv1 : Nat}
     {paramVid pUseVid : ValueId} {paramShape pUseSh xShape coreSh : List Nat}
     {paramIsConst : Bool} {pNds emitted : List (IRNode CoreOp)}
     {mp : OnnxLowerMap} {envOnnx : OnnxValEnv}
     {envCore envCur : Env CoreQuantScalar} {pOnnx : TensorVal UInt16}
     (st : CoreMacroState baseNextVid mp envOnnx envCore curNextVid envCur emitted)
-    (hPrep : prepareLayerNormParam baseName inits curNextVid paramName paramVid paramShape paramIsConst
+    (hPrep : prepareLayerNormParam opName baseName inits curNextVid paramName paramVid paramShape paramIsConst
       xShape coreSh = .ok (nv1, pUseVid, pUseSh, pNds))
-    (hValX : validateCoreLutShape "LayerNormalization" xShape = .ok coreSh)
+    (hValX : validateCoreLutShape opName xShape = .ok coreSh)
     (hParamLt : paramVid < baseNextVid)
     (hParamOnnx : onnxValEnvLookup envOnnx paramName = some pOnnx)
     (hParamCore : envCore paramVid = some (liftFp16Tensor (if paramIsConst then pOnnx else liftOnnxToCoreTensorVal pOnnx)))
@@ -1085,7 +1158,7 @@ theorem prepareLayerNormParam_sim
         envBin lhsVid = some (liftFp16Tensor (liftOnnxToCoreTensorVal lhsOnnx)) →
         envBin pUseVid = some (liftFp16Tensor pCoreVal) →
         ∃ yOnnx : TensorVal UInt16,
-          evalOnnxCoreBinaryTensor "LayerNormalization" bop lhsOnnx pOnnx = .ok yOnnx ∧
+          evalOnnxCoreBinaryTensor opName bop lhsOnnx pOnnx = .ok yOnnx ∧
           yOnnx.shape = xShape ∧
           (∀ idx, isF16NaN (yOnnx.data idx) = false) ∧
           evalNode onnxCoreQuantSem envBin {
@@ -1213,7 +1286,7 @@ theorem prepareLayerNormParam_sim
         have hBridgeHelper : ∀ (d : Nat) (targetSh : List Nat),
             paramShape = [1, d] → d > 0 →
             (targetSh = [1, 1, d] ∧ coreSh.length = 3 ∨ targetSh = [1, 1, 1, d] ∧ coreSh.length = 4) →
-            checkCoreBinaryBroadcast "LayerNormalization" coreSh targetSh coreSh = .ok () →
+            checkCoreBinaryBroadcast opName coreSh targetSh coreSh = .ok () →
             emitReshapeBridged s!"{baseName}_rsh" paramVid [1, d] targetSh curNextVid = (nv1, pUseVid, pNds) →
             pUseSh = targetSh →
             ∃ (envNext : Env CoreQuantScalar) (pCoreVal : TensorVal UInt16),
@@ -1231,7 +1304,7 @@ theorem prepareLayerNormParam_sim
                 envBin lhsVid = some (liftFp16Tensor (liftOnnxToCoreTensorVal lhsOnnx)) →
                 envBin pUseVid = some (liftFp16Tensor pCoreVal) →
                 ∃ yOnnx : TensorVal UInt16,
-                  evalOnnxCoreBinaryTensor "LayerNormalization" bop lhsOnnx pOnnx = .ok yOnnx ∧
+                  evalOnnxCoreBinaryTensor opName bop lhsOnnx pOnnx = .ok yOnnx ∧
                   yOnnx.shape = xShape ∧
                   (∀ idx, isF16NaN (yOnnx.data idx) = false) ∧
                   evalNode onnxCoreQuantSem envBin {
@@ -1309,7 +1382,7 @@ theorem prepareLayerNormParam_sim
         have hBrArg : ∃ d dimMatch targetSh,
             paramShape = [1, d] ∧
             (targetSh = [1, 1, d] ∧ coreSh.length = 3 ∨ targetSh = [1, 1, 1, d] ∧ coreSh.length = 4) ∧
-            emitLayerNormParamBridge baseName curNextVid paramVid d dimMatch xShape coreSh targetSh =
+            emitLayerNormParamBridge opName baseName curNextVid paramVid d dimMatch xShape coreSh targetSh =
               .ok (nv1, pUseVid, pUseSh, pNds) := by
           split at hPrep
           · rename_i d _ _ k; exact ⟨d, k, [1, 1, d], rfl, Or.inl ⟨rfl, rfl⟩, hPrep⟩

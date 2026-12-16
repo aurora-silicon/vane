@@ -1378,6 +1378,16 @@ theorem lowerOnnxNodes_sim
             (fun h => hNotDeq (hOp.symm.trans h))
             (fun h => h.elim (fun h => absurd (hOp.symm.trans h) hNotConv) (fun h => absurd (hOp.symm.trans h) hNotGemm))
             (hSim hL) hDeqRel hInit hTail ih
+        have finishLlm {k : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp))}
+            (hBind : (k >>= fun p => pure (p.1, p.2.1, int64Inits, deqMp, p.2.2)) =
+              .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
+            (hSim : k = .ok (nv1, mp1, coreNds) →
+              LowerLlmNodeResult opset nd nextVid nv1 mp mp1 coreNds envOnnx envCore) :
+            LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
+              nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
+          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hBind
+          cases hPure
+          exact lowerNodesQuantSim_of_llmStep hDisj hDisjQ hDisjD (hSim hL) hDeqRel hInit hTail ih
         have ctxSimple {s : String} (hEq : nd.opType = s)
             (hNR : s ≠ "Reshape") (hNS : s ≠ "Slice") :
             evalOnnxNodeWithContext opset int64Inits envOnnx nd = evalOnnxNode envOnnx nd := by
@@ -1396,6 +1406,7 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerGelu_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerReciprocal_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerSqrt_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishLlm hS1 (fun hL => lowerNeg_sim hDomOk (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inl rfl)
             (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
             hL hRel hInit)
@@ -1412,6 +1423,7 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerReduceMean_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerSoftmax_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerLayerNorm_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit)
+        · rename_i hStr; exact finishLlm hS1 (fun hL => lowerRmsNorm_sim hDomOk (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerPool_sim (kind := .max)
             (by rw [ctxSimple (hOp.trans hStr) (by decide) (by decide)]; unfold evalOnnxNode; simp [hDomOk, hOp, hStr])
             hL hRel)

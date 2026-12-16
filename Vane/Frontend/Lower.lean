@@ -13,15 +13,16 @@ public section
 Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
 (`compileOnnxBytes`), supporting static FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`)
-initializers and 29 ONNX operators:
+initializers and 31 ONNX operators:
 `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, opset ≥ 21 for `INT4`/`UINT4` and
 `block_size = 0`), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional `saturate ∈ {0, 1}`
 for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`, 1D finite FP16
 codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, consumed by native quantized `Conv` and
 static `Gemm`),
 `Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Gelu` (opset ≥ 20), `Reciprocal`, `Sqrt`,
-`Sub`, `Add`, `Mul`, `Div`, `Conv`, `GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`),
-`Softmax` (opset ≥ 13), `LayerNormalization` (opset ≥ 17), `MaxPool`, `AveragePool`
+`Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv`, `GlobalAveragePool`, `ReduceMean`
+(opset `< 18` & `≥ 18`), `Softmax` (opset ≥ 13), `LayerNormalization` (opset ≥ 17),
+`RMSNormalization` (opset ≥ 23), `MaxPool`, `AveragePool`
 (`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, `Concat` (4D channel-axis and general normalized
 `axis` with activation and/or FP16 initializer operands), `Reshape` (opset ≥ 5), `Transpose`,
 `Slice` (opset ≥ 10), and dynamic batched `MatMul` (2D/3D/4D with activation and/or FP16
@@ -1890,48 +1891,50 @@ def lowerSoftmax (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNod
   }
   pure (nextVid + 5, (outName, vOut, inShape, false) :: mp, [maxNd, subNd, expNd, invNd, mulNd])
 
-/-- Bridge a runtime `[1, d]` `LayerNormalization` parameter to `targetSh` (`[1, 1, d]` or
-    `[1, 1, 1, d]`) when `d` matches the broadcast dimension `dimMatch` (or `1`). -/
-def emitLayerNormParamBridge (baseName : String) (nextVid : Nat) (paramVid : ValueId)
+/-- Bridge a runtime `[1, d]` normalization parameter (`LayerNormalization` / `RMSNormalization`)
+    to `targetSh` (`[1, 1, d]` or `[1, 1, 1, d]`) when `d` matches the broadcast dimension
+    `dimMatch` (or `1`). -/
+def emitLayerNormParamBridge (opName baseName : String) (nextVid : Nat) (paramVid : ValueId)
     (d dimMatch : Nat) (xShape coreOutSh targetSh : List Nat) :
     Except String (Nat × ValueId × List Nat × List (IRNode CoreOp)) := do
   if d > 0 && (d == dimMatch || d == 1) then
-    checkCoreBinaryBroadcast "LayerNormalization" coreOutSh targetSh coreOutSh
+    checkCoreBinaryBroadcast opName coreOutSh targetSh coreOutSh
     let (nv1, outVid, rshNds) :=
       emitReshapeBridged s!"{baseName}_rsh" paramVid [1, d] targetSh nextVid
     pure (nv1, outVid, targetSh, rshNds)
   else
-    throw s!"lowerOnnxToCore: LayerNormalization unsupported runtime parameter shape {[1, d]} for X={xShape}"
+    throw s!"lowerOnnxToCore: {opName} unsupported runtime parameter shape {[1, d]} for X={xShape}"
 
-/-- Prepare a `LayerNormalization` `Scale` or `B` operand (FP16 initializer or runtime activation)
-    for broadcasting against `coreOutSh = onnxShapeToCoreShape xShape`, failing closed on
-    unsupported cross-rank runtime activations. -/
-def prepareLayerNormParam (baseName : String) (inits : List OnnxInitSpec) (nextVid : Nat)
+/-- Prepare a normalization `Scale` or `B` operand (`LayerNormalization` / `RMSNormalization`,
+    FP16 initializer or runtime activation) for broadcasting against
+    `coreOutSh = onnxShapeToCoreShape xShape`, failing closed on unsupported cross-rank runtime
+    activations. -/
+def prepareLayerNormParam (opName baseName : String) (inits : List OnnxInitSpec) (nextVid : Nat)
     (paramName : String) (paramVid : ValueId) (paramShape : List Nat) (paramIsConst : Bool)
     (xShape coreOutSh : List Nat) :
     Except String (Nat × ValueId × List Nat × List (IRNode CoreOp)) := do
   match logicalToDims? xShape with
   | some _ =>
     if paramIsConst then
-      checkCoreBinaryBroadcast "LayerNormalization" coreOutSh paramShape coreOutSh
+      checkCoreBinaryBroadcast opName coreOutSh paramShape coreOutSh
       pure (nextVid, paramVid, paramShape, [])
     else
       let paramCoreSh := onnxShapeToCoreShape paramShape
       if paramCoreSh.length == coreOutSh.length then
-        checkCoreBinaryBroadcast "LayerNormalization" coreOutSh paramCoreSh coreOutSh
+        checkCoreBinaryBroadcast opName coreOutSh paramCoreSh coreOutSh
         pure (nextVid, paramVid, paramCoreSh, [])
       else
         match paramShape, coreOutSh with
         | [1, d], [_, _, k] =>
-          emitLayerNormParamBridge baseName nextVid paramVid d k xShape coreOutSh [1, 1, d]
+          emitLayerNormParamBridge opName baseName nextVid paramVid d k xShape coreOutSh [1, 1, d]
         | [1, d], [1, _, _, w] =>
-          emitLayerNormParamBridge baseName nextVid paramVid d w xShape coreOutSh [1, 1, 1, d]
+          emitLayerNormParamBridge opName baseName nextVid paramVid d w xShape coreOutSh [1, 1, 1, d]
         | _, _ =>
-          throw s!"lowerOnnxToCore: LayerNormalization unsupported cross-rank runtime parameter shape {paramShape} for X={xShape}"
+          throw s!"lowerOnnxToCore: {opName} unsupported cross-rank runtime parameter shape {paramShape} for X={xShape}"
   | none =>
     let (nv1, p3Vid, p3Sh, pNds) ←
-      liftBinaryOperand2D "LayerNormalization" baseName inits nextVid paramName paramVid paramShape paramIsConst
-    checkCoreBinaryBroadcast "LayerNormalization" coreOutSh p3Sh coreOutSh
+      liftBinaryOperand2D opName baseName inits nextVid paramName paramVid paramShape paramIsConst
+    checkCoreBinaryBroadcast opName coreOutSh p3Sh coreOutSh
     pure (nv1, p3Vid, p3Sh, pNds)
 
 /-- Emit the 8/9-node CoreIR macro body for `LayerNormalization` once inputs and parameter
@@ -2070,16 +2073,143 @@ def lowerLayerNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp
   checkCoreBinaryBroadcast "LayerNormalization" coreSh redCoreSh coreSh
   let baseName := if nd.name.isEmpty then outName else nd.name
   let (nv1, scaleUseVid, _, scalePrepNds) ←
-    prepareLayerNormParam s!"{baseName}_scale" inits nextVid scaleName scaleVid scaleShape scaleIsConst xShape coreSh
+    prepareLayerNormParam "LayerNormalization" s!"{baseName}_scale" inits nextVid scaleName scaleVid scaleShape scaleIsConst xShape coreSh
   let (nv2, biasUseVid?, biasPrepNds) ←
     match biasInfo? with
     | none => pure (nv1, none, [])
     | some (bName, bVid, bShape, bIsConst) =>
       let (nvB, bUseVid, _, bPrepNds) ←
-        prepareLayerNormParam s!"{baseName}_bias" inits nv1 bName bVid bShape bIsConst xShape coreSh
+        prepareLayerNormParam "LayerNormalization" s!"{baseName}_bias" inits nv1 bName bVid bShape bIsConst xShape coreSh
       pure (nvB, some bUseVid, bPrepNds)
   pure (emitLayerNormCoreNodes baseName outName mp nv2 xVid scaleUseVid biasUseVid?
     xShape coreSh redCoreSh emitAxes epsBits scalePrepNds biasPrepNds)
+
+/-- Lower an ONNX `Neg` node (opset ≥ 6, 1 input `[X]`, 1 output `[Y]`, 0 attributes) into a
+    single CoreIR `.elemUnary .neg` node matching `evalOnnxNeg` bit-for-bit across 4D, 3D,
+    2D `[1, C]`, and lifted 2D `[M, K]`. -/
+def lowerNeg (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: Neg requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Neg expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Neg expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Neg" mp outName
+  let (inVid, inShape) ← lookupActivation "Neg" mp nd.inputs[0]!
+  let coreSh ← validateCoreLutShape "Neg" inShape
+  let outVid := nextVid
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .elemUnary .neg
+    inputs := #[inVid]
+    outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
+  }
+  pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
+
+/-- Emit the 6-node CoreIR macro body for `RMSNormalization` once inputs and scale preparation
+    have been resolved. -/
+def emitRmsNormCoreNodes (baseName outName : String) (mp : OnnxLowerMap)
+    (nv1 : Nat) (xVid scaleUseVid : ValueId)
+    (xShape coreSh redCoreSh : List Nat) (emitAxes : Array Nat) (epsBits : UInt16)
+    (scalePrepNds : List (IRNode CoreOp)) :
+    Nat × OnnxLowerMap × List (IRNode CoreOp) :=
+  let coreTy : TensorType := { shape := coreSh.toArray, dtype := .fp16 }
+  let redTy : TensorType := { shape := redCoreSh.toArray, dtype := .fp16 }
+  let vSq := nv1
+  let vMeanSq := nv1 + 1
+  let vMeanSqEps := nv1 + 2
+  let vInvRms := nv1 + 3
+  let vNorm := nv1 + 4
+  let vOut := nv1 + 5
+  let sqNd : IRNode CoreOp := {
+    name := s!"{baseName}_sq"
+    op := .elemUnary .square
+    inputs := #[xVid]
+    outputs := #[(vSq, coreTy)]
+  }
+  let meanSqNd : IRNode CoreOp := {
+    name := s!"{baseName}_mean_sq"
+    op := .reduce .mean emitAxes true 0
+    inputs := #[vSq]
+    outputs := #[(vMeanSq, redTy)]
+  }
+  let epsNd : IRNode CoreOp := {
+    name := s!"{baseName}_eps"
+    op := .elemUnary (.scalarAdd epsBits)
+    inputs := #[vMeanSq]
+    outputs := #[(vMeanSqEps, redTy)]
+  }
+  let rsqrtNd : IRNode CoreOp := {
+    name := s!"{baseName}_rsqrt"
+    op := .lut (.lut (.rsqrt 0.0))
+    inputs := #[vMeanSqEps]
+    outputs := #[(vInvRms, redTy)]
+  }
+  let normNd : IRNode CoreOp := {
+    name := s!"{baseName}_norm"
+    op := .elemBinary .mul
+    inputs := #[xVid, vInvRms]
+    outputs := #[(vNorm, coreTy)]
+  }
+  let scaleNd : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .mul
+    inputs := #[vNorm, scaleUseVid]
+    outputs := #[(vOut, coreTy)]
+  }
+  (nv1 + 6, (outName, vOut, xShape, false) :: mp,
+    scalePrepNds ++ [sqNd, meanSqNd, epsNd, rsqrtNd, normNd, scaleNd])
+
+/-- Lower an ONNX `RMSNormalization` node (opset ≥ 23, 2 inputs `[X, Scale]`, 1 output `[Y]`)
+    into the exact 6-op CoreIR macro matching `evalOnnxRmsNorm`:
+    `elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) →
+     lut (.lut (.rsqrt 0.0)) → mul x → mul scale`. -/
+def lowerRmsNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap)
+    (nd : OnnxNode) : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 23 then
+    throw s!"lowerOnnxToCore: RMSNormalization requires opset >= 23, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: RMSNormalization expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxRmsNormAttrsAux {} nd.attributes.toList
+  if attrs.epsilon.isNaN || attrs.epsilon.isInf || attrs.epsilon < 0.0 then
+    throw s!"lowerOnnxToCore: RMSNormalization invalid epsilon {attrs.epsilon}"
+  let epsBits := Float16.floatToF16CanonicalZero attrs.epsilon
+  if !Float16.f16IsFinite epsBits then
+    throw s!"lowerOnnxToCore: RMSNormalization epsilon {attrs.epsilon} overflows finite FP16"
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  checkOutFresh "RMSNormalization" mp outName
+  let (xVid, xShape) ← lookupActivation "RMSNormalization" mp xName
+  let (scaleVid, scaleShape, scaleIsConst) ← lookupAnyTensor "RMSNormalization" mp scaleName
+  let rank := xShape.length
+  let aNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"lowerOnnxToCore: RMSNormalization axis={attrs.axis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  if !validOnnxLayerNormParamShape xShape scaleShape ax then
+    throw s!"lowerOnnxToCore: RMSNormalization Scale shape {scaleShape} incompatible with X={xShape} axis={ax}"
+  let normAxes := (List.range (rank - ax)).map (· + ax)
+  let coreAxes :=
+    if xShape.getD 0 0 == 1 then
+      normAxes.filter (· != 0)
+    else
+      normAxes
+  if coreAxes.isEmpty then
+    throw s!"lowerOnnxToCore: RMSNormalization resolved empty reduction axes for X={xShape} axis={ax}"
+  let coreSh ← validateCoreLutShape "RMSNormalization" xShape
+  let (redOnnxSh, redCoreSh, emitAxes) ←
+    resolveCoreReduceStep "RMSNormalization" .mean xShape coreAxes.toArray
+  let _ ← validateCoreLutShape "RMSNormalization" redOnnxSh
+  checkUnshiftedGeneralLut "RMSNormalization" (.rsqrt 0.0)
+  checkCoreBinaryBroadcast "RMSNormalization" coreSh redCoreSh coreSh
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let (nv1, scaleUseVid, _, scalePrepNds) ←
+    prepareLayerNormParam "RMSNormalization" s!"{baseName}_scale" inits nextVid scaleName scaleVid scaleShape scaleIsConst xShape coreSh
+  pure (emitRmsNormCoreNodes baseName outName mp nv1 xVid scaleUseVid
+    xShape coreSh redCoreSh emitAxes epsBits scalePrepNds)
 
 /-- Validate a quantized/palettized weight shape (positive 4D `[Cout, Cin, Kh, Kw]` with `1×1`/`3×3`
     kernel, or positive 2D `[Cout, Cin]` for `Gemm`) and return its canonical 4D
@@ -2457,6 +2587,7 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "Gelu" => lowerGelu opset nextVid mp nd
       | "Reciprocal" => lowerReciprocal nextVid mp nd
       | "Sqrt" => lowerSqrt nextVid mp nd
+      | "Neg" => lowerNeg opset nextVid mp nd
       | "Sub" => lowerSub inits nextVid mp nd
       | "Add" => lowerAdd inits nextVid mp nd
       | "Mul" => lowerMul inits nextVid mp nd
@@ -2465,6 +2596,7 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "ReduceMean" => lowerReduceMean opset int64Inits nextVid mp nd
       | "Softmax" => lowerSoftmax opset nextVid mp nd
       | "LayerNormalization" => lowerLayerNorm opset inits nextVid mp nd
+      | "RMSNormalization" => lowerRmsNorm opset inits nextVid mp nd
       | "MaxPool" => lowerPool .max nextVid mp nd
       | "AveragePool" => lowerPool .avg nextVid mp nd
       | "Flatten" => lowerFlatten nextVid mp nd

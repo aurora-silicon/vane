@@ -42,6 +42,7 @@ import Test.E2E
 import Test.OnnxTensorOps
 import Test.OnnxNormAct
 import Test.OnnxQuant
+import Test.OnnxLlm
 import Test.VerifyHangZoo
 
 public def main (args : List String) : IO UInt32 := do
@@ -124,6 +125,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => OnnxNormActTests.runOnnxNormActTests parallel),
     timedSuite "OnnxQuantTests.runOnnxQuantTests"
       (fun () => OnnxQuantTests.runOnnxQuantTests parallel),
+    timedSuite "OnnxLlmTests.runOnnxLlmTests"
+      (fun () => OnnxLlmTests.runOnnxLlmTests parallel),
     timedSuite "VerifyHangZooTests.runVerifyHangZooTests"
       (fun () => VerifyHangZooTests.runVerifyHangZooTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)

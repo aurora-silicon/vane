@@ -2,7 +2,6 @@ module
 
 public import Test.Harness
 import Test.OnnxCommon
-import Vane.Spec.OnnxGraphSem
 
 open Vane.Binary
 open Vane.Float16
