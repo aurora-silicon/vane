@@ -93,6 +93,19 @@ Supported operators & features (added via Lane A spec commits):
 - `RMSNormalization` (opset ≥ 23): exact ANE FP16 RMS normalization (`elemUnary .square →
   reduce .mean → elemUnary (.scalarAdd epsBits) → lut (.rsqrt 0.0) → mul → mul scale`,
   2 inputs `[X, Scale]`, `axis` default `-1`, `epsilon` default `1e-5`, `stash_type = 1`).
+- 1D `Conv` (3D FP16 and quantized/palettized): exact ANE NE Q15.16 FP16 1D convolution on 3D
+  `[1, Cin, Win]` input and 3D `[Cout, CinW, K]` (`1 ≤ K ≤ 8`) static FP16 weight via
+  `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]` lifting into `evalCoreConvVal` (`strides ∈ {[1], [2]}`,
+  `dilations = [1]`, `group ∈ {1, Cin}`, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding,
+  optional 1D bias `[Cout]`), plus pointwise `K = 1` (`[Cout, Cin, 1]`, `strides = [1]`,
+  `group = 1`, `pads = [0, 0]`) dequantized/palettized 1D `Conv` via `evalCoreConvQuantVal`.
+- `Split` (opset ≥ 13): exact multi-output bit-preserving tensor split along normalized `axis`
+  (default `0`) with static 1D `INT64` `split` input or equal splitting (opset `< 18` exact
+  divisibility; opset `≥ 18` ceil-chunking requiring `num_outputs` when `split` is omitted),
+  evaluating each output slice via `Vane.IR.evalSlice` over CoreIR-supported 4D/3D/2D shapes.
+- `Unsqueeze` (opset ≥ 13) & `Squeeze` (opset ≥ 13): exact bit-preserving unit-dimension
+  insertion/removal (`Vane.IR.evalReshape`) with static 1D non-empty `INT64` `axes` input
+  (optional for `Squeeze`) over CoreIR-supported 4D/3D/2D shapes (`2 ≤ outRank ≤ 4`).
 -/
 
 namespace Vane.Spec
@@ -3673,6 +3686,813 @@ def evalOnnxGraphLlm (opset : Int) (g : OnnxGraph)
   let outs ← collectOnnxOutputs envFinal g.outputs.toList
   pure outs.toArray
 
+-- ============================================================================
+-- 9. Audio / Whisper Operator Semantics (1D `Conv`, `Split`, `Unsqueeze`, `Squeeze`)
+-- ============================================================================
+
+/-- Parsed attributes for an ONNX 3D 1D-`Conv` node. -/
+structure OnnxConv1DAttrs where
+  autoPad : String := "NOTSET"
+  hasAutoPad : Bool := false
+  kernelShape? : Option Nat := none
+  stride? : Option Nat := none
+  pads? : Option (Nat × Nat) := none
+  dilation? : Option Nat := none
+  group? : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate all attributes of an ONNX 1D `Conv` node (rejecting unknown, duplicate,
+    wrong-typed, or unsupported attribute values such as non-unit dilations or strides ∉ {1, 2}). -/
+def parseOnnxConv1DAttrsAux : List OnnxAttribute → OnnxConv1DAttrs → Except String OnnxConv1DAttrs
+  | [], acc => .ok acc
+  | a :: rest, acc =>
+    match a.name with
+    | "auto_pad" =>
+      if acc.hasAutoPad then .error "Conv1D: duplicate 'auto_pad' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Conv1D: 'auto_pad' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Conv1D: 'auto_pad' is not valid UTF-8"
+        | some s =>
+          if s != "NOTSET" && s != "VALID" && s != "SAME_UPPER" && s != "SAME_LOWER" then
+            .error s!"Conv1D: unsupported auto_pad '{s}'"
+          else
+            parseOnnxConv1DAttrsAux rest { acc with autoPad := s, hasAutoPad := true }
+    | "kernel_shape" =>
+      if acc.kernelShape?.isSome then .error "Conv1D: duplicate 'kernel_shape' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'kernel_shape' must have INTS type"
+      else match a.ints.toList with
+        | [k] =>
+          if k <= 0 then .error s!"Conv1D: non-positive kernel_shape [{k}]"
+          else parseOnnxConv1DAttrsAux rest { acc with kernelShape? := some k.toNat }
+        | _ => .error s!"Conv1D: 1D kernel_shape expected 1 int, got {a.ints.size}"
+    | "strides" =>
+      if acc.stride?.isSome then .error "Conv1D: duplicate 'strides' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'strides' must have INTS type"
+      else match a.ints.toList with
+        | [s] =>
+          if s != 1 && s != 2 then .error s!"Conv1D: unsupported strides [{s}] (only [1] or [2] supported)"
+          else parseOnnxConv1DAttrsAux rest { acc with stride? := some s.toNat }
+        | _ => .error s!"Conv1D: 1D strides expected 1 int, got {a.ints.size}"
+    | "pads" =>
+      if acc.pads?.isSome then .error "Conv1D: duplicate 'pads' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'pads' must have INTS type"
+      else match a.ints.toList with
+        | [pl, pr] =>
+          if pl < 0 || pr < 0 then .error s!"Conv1D: negative pads [{pl}, {pr}]"
+          else parseOnnxConv1DAttrsAux rest { acc with pads? := some (pl.toNat, pr.toNat) }
+        | _ => .error s!"Conv1D: 1D pads expected 2 ints, got {a.ints.size}"
+    | "dilations" =>
+      if acc.dilation?.isSome then .error "Conv1D: duplicate 'dilations' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'dilations' must have INTS type"
+      else match a.ints.toList with
+        | [d] =>
+          if d != 1 then .error s!"Conv1D: unsupported dilations [{d}] (only [1] supported)"
+          else parseOnnxConv1DAttrsAux rest { acc with dilation? := some 1 }
+        | _ => .error s!"Conv1D: 1D dilations expected 1 int, got {a.ints.size}"
+    | "group" =>
+      if acc.group?.isSome then .error "Conv1D: duplicate 'group' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Conv1D: 'group' must have INT type"
+      else if a.i <= 0 then .error s!"Conv1D: non-positive group {a.i}"
+      else parseOnnxConv1DAttrsAux rest { acc with group? := some a.i.toNat }
+    | other => .error s!"Conv1D: unsupported attribute '{other}'"
+
+/-- Parse ONNX 1D `Conv` attributes into a validated `OnnxConv1DAttrs`. -/
+def parseOnnxConv1DAttrs (attrs : List OnnxAttribute) : Except String OnnxConv1DAttrs :=
+  parseOnnxConv1DAttrsAux attrs {}
+
+/-- Resolved static geometry for a 3D ONNX 1D-`Conv` node lifted to 4D `(kh = 1, kw = k)`. -/
+structure ResolvedOnnxConv1D where
+  k : Nat
+  sx : Nat
+  pads : Array Nat
+  groups : Nat
+  wout : Nat
+  outShape : List Nat
+  deriving Repr, BEq, Inhabited
+
+/-- Resolve and validate 3D ONNX 1D-`Conv` geometry (`[1, Cin, Win] * [Cout, CinW, K] -> [1, Cout, Wout]`)
+    by lifting to `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]` and validating `checkCoreConvGeom?`. -/
+def resolveOnnxConv1D (attrs : OnnxConv1DAttrs) (xSh wSh : List Nat) (bSh? : Option (List Nat)) :
+    Except String ResolvedOnnxConv1D := do
+  match xSh, wSh with
+  | [1, cin, win], [cout, cinW, k] =>
+    if cin == 0 || win == 0 || cout == 0 || cinW == 0 || k == 0 || k > 8 then
+      throw s!"Conv1D: invalid tensor dimensions x={xSh} w={wSh} (require positive dims and 1 <= K <= 8)"
+    if let some kA := attrs.kernelShape? then
+      if kA != k then
+        throw s!"Conv1D: kernel_shape [{kA}] != weight spatial dim [{k}]"
+    let groups := attrs.group?.getD 1
+    if groups == 0 || cin % groups != 0 || cout % groups != 0 || cinW != cin / groups then
+      throw s!"Conv1D: invalid channel/group geometry cin={cin} cout={cout} cinW={cinW} group={groups}"
+    if let some bSh := bSh? then
+      if bSh != [cout] then
+        throw s!"Conv1D: bias shape {bSh} != expected [{cout}]"
+    let sx := attrs.stride?.getD 1
+    if sx != 1 && sx != 2 then
+      throw s!"Conv1D: unsupported stride {sx} (only 1 or 2 supported)"
+    let (pl, pr) ←
+      if attrs.autoPad == "NOTSET" then
+        pure (attrs.pads?.getD (0, 0))
+      else if attrs.pads?.isSome then
+        throw s!"Conv1D: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
+      else if attrs.autoPad == "VALID" then
+        pure (0, 0)
+      else
+        let ow := (win + sx - 1) / sx
+        let padW := ((ow - 1) * sx + k) - win
+        if attrs.autoPad == "SAME_UPPER" then
+          let pl := padW / 2
+          pure (pl, padW - pl)
+        else
+          let pr := padW / 2
+          pure (padW - pr, pr)
+    if pl >= k || pr >= k then
+      throw s!"Conv1D: pads [{pl}, {pr}] must be strictly less than kernel size {k}"
+    if win + pl + pr < k then
+      throw s!"Conv1D: padded input ({win}+{pl}+{pr}) smaller than kernel ({k})"
+    let wout := (win + pl + pr - k) / sx + 1
+    let xSh4 := [1, cin, 1, win]
+    let outSh4 := [1, cout, 1, wout]
+    let outSh3 := [1, cout, wout]
+    let pads := #[0, pl, 0, pr]
+    let some inD := logicalToDims? xSh4
+      | throw s!"Conv1D: unsupported lifted input shape {xSh4}"
+    let some outD := logicalToDims? outSh4
+      | throw s!"Conv1D: unsupported lifted output shape {outSh4}"
+    let some (_, _, isDw) := checkCoreConvGeom? inD outD 1 k 1 sx pads groups
+      | throw s!"Conv1D: unsupported ANE NE conv geometry in={xSh} out={outSh3} k={k} s={sx} pads=[{pl},{pr}] group={groups}"
+    let expectedCinW := if isDw then 1 else cin
+    if cinW != expectedCinW then
+      throw s!"Conv1D: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
+    pure { k := k, sx := sx, pads := pads, groups := groups, wout := wout, outShape := outSh3 }
+  | _, _ =>
+    throw s!"Conv1D: expected 3D batch-1 input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={xSh} w={wSh}"
+
+/-- Lift a 3D activation `[1, cin, win]` to 4D `[1, cin, 1, win]` preserving flat element order. -/
+def liftOnnxTensorVal1DTo4D (cin win : Nat) (x : TensorVal UInt16)
+    (hSh : x.shape = [1, cin, win]) : TensorVal UInt16 :=
+  have hProd : shapeProd [1, cin, 1, win] = shapeProd x.shape := by
+    rw [hSh]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+  { shape := [1, cin, 1, win]
+    data := fun idx => x.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProd⟩ }
+
+/-- Lift a 3D 1D-conv weight `[cout, cinW, k]` to 4D `[cout, cinW, 1, k]` preserving flat element order. -/
+def liftOnnxWeight1DTo4D (cout cinW k : Nat) (w : TensorVal UInt16)
+    (hSh : w.shape = [cout, cinW, k]) : TensorVal UInt16 :=
+  have hProd : shapeProd [cout, cinW, 1, k] = shapeProd w.shape := by
+    rw [hSh]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+  { shape := [cout, cinW, 1, k]
+    data := fun idx => w.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProd⟩ }
+
+/-- Unlift a 4D `[1, cout, 1, wout]` conv output back to 3D `[1, cout, wout]`. -/
+def unliftOnnxTensorVal4DTo1D (cout wout : Nat) (y4 : TensorVal UInt16) : Option (TensorVal UInt16) :=
+  if hY : y4.shape = [1, cout, 1, wout] then
+    have hProd : shapeProd [1, cout, wout] = shapeProd y4.shape := by
+      rw [hY]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+    some {
+      shape := [1, cout, wout]
+      data := fun idx => y4.data ⟨idx.val, Nat.lt_of_lt_of_eq idx.isLt hProd⟩
+    }
+  else
+    none
+
+/-- Evaluate one FP16 3D ONNX 1D-`Conv` node (`[1, Cin, Win] * [Cout, CinW, K] -> [1, Cout, Wout]`)
+    by lifting to `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]`, evaluating via `evalCoreConvVal`,
+    and unlifting back to 3D `[1, Cout, Wout]`. -/
+def evalOnnxConv1D (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv) (nd : OnnxNode) :
+    Except String OnnxValEnv := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Conv1D expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Conv1D output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown Conv1D input tensor '{xName}'"
+  if (onnxFp16InitLookup fp16Inits wName).isNone then
+    throw s!"evalOnnxNode: Conv1D weight '{wName}' must be a static FP16 initializer"
+  let some w := onnxValEnvLookup env wName
+    | throw s!"evalOnnxNode: unknown Conv1D weight tensor '{wName}'"
+  let b? ← match bName? with
+    | none => pure none
+    | some bn =>
+      if (onnxFp16InitLookup fp16Inits bn).isNone then
+        throw s!"evalOnnxNode: Conv1D bias '{bn}' must be a static FP16 initializer"
+      match onnxValEnvLookup env bn with
+      | some b => pure (some b)
+      | none => throw s!"evalOnnxNode: unknown Conv1D bias tensor '{bn}'"
+  let attrs ← parseOnnxConv1DAttrs nd.attributes.toList
+  match hX : x.shape, hW : w.shape with
+  | [1, cin, win], [cout, cinW, k] =>
+    let rc ← resolveOnnxConv1D attrs x.shape w.shape (b?.map (·.shape))
+    let x4 := liftOnnxTensorVal1DTo4D cin win x hX
+    let w4 := liftOnnxWeight1DTo4D cout cinW k w hW
+    let outTy4 : TensorType := { shape := #[1, cout, 1, rc.wout], dtype := .fp16 }
+    match evalCoreConvVal 1 rc.k 1 rc.sx rc.pads rc.groups .none x4 w4 b? outTy4 with
+    | some [y4] =>
+      match unliftOnnxTensorVal4DTo1D cout rc.wout y4 with
+      | some y => pure ((outName, y) :: env)
+      | none => throw s!"evalOnnxNode: Conv1D output unlift shape mismatch {y4.shape} != [1, {cout}, 1, {rc.wout}]"
+    | _ =>
+      throw s!"evalOnnxNode: Conv1D evaluation failed for geometry {x.shape} * {w.shape} -> {rc.outShape}"
+  | _, _ =>
+    throw s!"evalOnnxNode: Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={x.shape} w={w.shape}"
+
+/-- Evaluate one static ONNX `DequantizeLinear` node for a pointwise 3D 1D-`Conv` quantized weight
+    `[Cout, Cin, 1]` (`K = 1`, `opset ≥ 19` for FP16 scale/output, `opset ≥ 21` for
+    `INT4`/`UINT4` and `block_size = 0`, per-tensor or per-channel `axis = 0`) into `deqEnv`.
+    Pure zero-`Float`. -/
+def evalOnnxDequantizeLinear1D (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (quantInits : OnnxQuantInitMap) (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap)
+    (nd : OnnxNode) : Except String OnnxDeqWeightMap := do
+  if opset < 19 then
+    throw s!"evalOnnxNode: DequantizeLinear (FP16) requires opset >= 19, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: DequantizeLinear expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxDeqAttrsAux opset {} nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let zpName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: DequantizeLinear output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxQuantInitLookup quantInits outName).isSome ||
+     (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some xSpec := onnxQuantInitLookup quantInits xName
+    | throw s!"evalOnnxNode: DequantizeLinear input x '{xName}' must be a static quantized initializer"
+  if (xSpec.format == .int4 || xSpec.format == .uint4) && opset < 21 then
+    throw s!"evalOnnxNode: DequantizeLinear with {xSpec.format.name} weights requires opset >= 21, got {opset}"
+  let (cout, cin, k) ←
+    match xSpec.shape with
+    | [cout, cin, k] =>
+      if k == 1 then
+        pure (cout, cin, 1)
+      else
+        throw s!"evalOnnxNode: DequantizeLinear 3D weight kernel size {k} unsupported (expected 1)"
+    | other =>
+      throw s!"evalOnnxNode: DequantizeLinear1D expects 3D [Cout, Cin, 1] weight, got {other}"
+  let axNorm := if attrs.axis < 0 then attrs.axis + 3 else attrs.axis
+  if axNorm < 0 || axNorm >= 3 then
+    throw s!"evalOnnxNode: DequantizeLinear axis={attrs.axis} out of range for rank 3"
+  let some scaleSpec := onnxFp16InitLookup fp16Inits scaleName
+    | throw s!"evalOnnxNode: DequantizeLinear x_scale '{scaleName}' must be a static FP16 initializer"
+  let isPerTensor ←
+    if scaleSpec.shape == [] || scaleSpec.shape == [1] then
+      pure true
+    else if scaleSpec.shape == [cout] then
+      if axNorm != 0 then
+        throw s!"evalOnnxNode: DequantizeLinear per-channel x_scale requires normalized axis=0, got {axNorm}"
+      pure false
+    else
+      throw s!"evalOnnxNode: DequantizeLinear x_scale shape {scaleSpec.shape} incompatible with weight shape {xSpec.shape}"
+  let rawScales := f16BytesToWords scaleSpec.fp16Bytes
+  let (storedScales, scalePexp) ← normalizeFp16QuantScales rawScales
+  let zpOpt : Option (Array UInt8) ←
+    match zpName? with
+    | none => pure none
+    | some zpName =>
+      let some zpSpec := onnxQuantInitLookup quantInits zpName
+        | throw s!"evalOnnxNode: DequantizeLinear x_zero_point '{zpName}' must be a static quantized initializer"
+      if zpSpec.format != xSpec.format then
+        throw s!"evalOnnxNode: DequantizeLinear x_zero_point format '{zpSpec.format.name}' != x format '{xSpec.format.name}'"
+      let zps : Array UInt8 ←
+        if isPerTensor then
+          if zpSpec.shape != [] && zpSpec.shape != [1] then
+            throw s!"evalOnnxNode: DequantizeLinear per-tensor x_zero_point shape {zpSpec.shape} must be [] or [1]"
+          let z := decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! 0)
+          pure (Array.replicate cout z)
+        else
+          if zpSpec.shape != [cout] then
+            throw s!"evalOnnxNode: DequantizeLinear per-channel x_zero_point shape {zpSpec.shape} != [{cout}]"
+          pure (Array.ofFn (n := cout) fun i =>
+            decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! i.val))
+      if zps.all (· == 0) then pure none else pure (some zps)
+  let qSpec : QuantWeightSpec := {
+    format := xSpec.format
+    codes := xSpec.codes
+    scales := #[]
+    zeroPoints := zpOpt
+    palette := #[]
+    scalePexp := scalePexp
+    storedScales := storedScales
+    forcedBiasShift? := none
+  }
+  let some qWeights := extractQuantConvWeights? qSpec cout cin k
+    | throw s!"evalOnnxNode: DequantizeLinear1D weight extraction failed for '{outName}'"
+  pure ((outName, { shape := xSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv)
+
+/-- Evaluate one static palettized ONNX `Gather(data = FP16[2^b], indices = INT64[Cout, Cin, 1], axis ∈ {0, -1})`
+    node (`K = 1`, `pal1`/`pal2`/`pal4`/`pal6`/`pal8`) into `deqEnv`. Pure zero-`Float`. -/
+def evalOnnxGatherPal1D (fp16Inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (quantInits : OnnxQuantInitMap) (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap)
+    (nd : OnnxNode) : Except String OnnxDeqWeightMap := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Gather expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  parseOnnxGatherAxis nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let idxName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Gather output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome ||
+     (onnxQuantInitLookup quantInits outName).isSome || (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some dataSpec := onnxFp16InitLookup fp16Inits dataName
+    | throw s!"evalOnnxNode: Gather codebook '{dataName}' must be a static FP16 initializer"
+  let (numEntries, wBits) ←
+    match dataSpec.shape with
+    | [n] =>
+      match palBitsOfCodebookLen? n with
+      | some b => pure (n, b)
+      | none =>
+        throw s!"evalOnnxNode: Gather codebook length {n} unsupported (expected 2, 4, 16, 64, or 256)"
+    | other =>
+      throw s!"evalOnnxNode: Gather expects 1D FP16 codebook [2^b], got {other}"
+  let palWords := f16BytesToWords dataSpec.fp16Bytes
+  if palWords.size != numEntries then
+    throw s!"evalOnnxNode: Gather codebook word count {palWords.size} != {numEntries}"
+  if !palWords.all f16IsFinite then
+    throw s!"evalOnnxNode: Gather codebook '{dataName}' contains non-finite FP16 entry"
+  let some idxSpec := onnxInt64EnvLookup int64Inits idxName
+    | throw s!"evalOnnxNode: Gather indices '{idxName}' must be a static INT64 initializer or Cast output"
+  let (cout, cin, k) ←
+    match idxSpec.shape with
+    | [cout, cin, k] =>
+      if cout == 0 || cin == 0 then
+        throw s!"evalOnnxNode: Gather 3D indices shape {idxSpec.shape} must have positive dims"
+      else if k == 1 then
+        pure (cout, cin, 1)
+      else
+        throw s!"evalOnnxNode: Gather 3D weight kernel size {k} unsupported (expected 1)"
+    | other =>
+      throw s!"evalOnnxNode: Gather1D expects 3D [Cout, Cin, 1] indices, got {other}"
+  if !idxSpec.values.all (fun v => decide (0 ≤ v) && decide (v < (numEntries : Int))) then
+    throw s!"evalOnnxNode: Gather indices '{idxName}' contain value out of codebook range [0, {numEntries})"
+  let codes : ByteArray := ByteArray.mk (idxSpec.values.map fun v => v.toNat.toUInt8)
+  let qSpec : QuantWeightSpec := {
+    format := .pal wBits
+    codes := codes
+    scales := #[]
+    zeroPoints := none
+    palette := palWords
+    scalePexp := 0
+    storedScales := #[]
+    forcedBiasShift? := none
+  }
+  let some qWeights := extractQuantConvWeights? qSpec cout cin k
+    | throw s!"evalOnnxNode: Gather1D palettized weight extraction failed for '{outName}'"
+  pure ((outName, { shape := idxSpec.shape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv)
+
+/-- Evaluate one pointwise quantized/palettized 3D ONNX 1D-`Conv` node (`K = 1`, `strides = [1]`,
+    `group = 1`, `pads = [0, 0]`) whose weight input `nd.inputs[1]!` is a statically dequantized/
+    palettized 3D `[Cout, Cin, 1]` weight in `deqEnv`, by lifting to `[1, Cin, 1, Win]` /
+    `[Cout, Cin, 1, 1]` and calling `evalCoreConvQuantVal`. -/
+def evalOnnxConvQuant1D (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv)
+    (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: quantized Conv1D expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: quantized Conv1D output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxDeqWeightLookup deqEnv outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown quantized Conv1D input tensor '{xName}'"
+  let some wEntry := onnxDeqWeightLookup deqEnv wName
+    | throw s!"evalOnnxNode: unknown quantized Conv1D weight tensor '{wName}'"
+  match hX : x.shape, wEntry.shape with
+  | [1, cin, win], [cout, cinW, k] =>
+    if k != 1 then
+      throw s!"evalOnnxNode: quantized Conv1D requires kernel size 1, got {k}"
+    let (b?, bWords?) ← match bName? with
+      | none => pure (none, none)
+      | some bn =>
+        let some bSpec := onnxFp16InitLookup fp16Inits bn
+          | throw s!"evalOnnxNode: quantized Conv1D bias '{bn}' must be a static FP16 initializer"
+        let some b := onnxValEnvLookup env bn
+          | throw s!"evalOnnxNode: unknown quantized Conv1D bias tensor '{bn}'"
+        pure (some b, some (f16BytesToWords bSpec.fp16Bytes))
+    let attrs ← parseOnnxConv1DAttrs nd.attributes.toList
+    let rc ← resolveOnnxConv1D attrs x.shape wEntry.shape (b?.map (·.shape))
+    if rc.groups != 1 then
+      throw s!"evalOnnxNode: quantized Conv1D requires group=1, got {rc.groups}"
+    if rc.sx != 1 then
+      throw s!"evalOnnxNode: quantized Conv1D requires strides=[1], got [{rc.sx}]"
+    if rc.pads != #[0, 0, 0, 0] then
+      throw s!"evalOnnxNode: quantized Conv1D requires pads=[0, 0], got {rc.pads.toList}"
+    if !neConvQuantBiasOk wEntry.qWeights cout bWords? then
+      throw s!"evalOnnxNode: quantized Conv1D bias failed exact folding validation for '{outName}'"
+    let some wDeq := deqEntryToCoreTensorVal cout cinW 1 1 wEntry
+      | throw s!"evalOnnxNode: quantized Conv1D failed to construct CoreIR dequantized weight '{wName}'"
+    let x4 := liftOnnxTensorVal1DTo4D cin win x hX
+    let outTy4 : TensorType := { shape := #[1, cout, 1, rc.wout], dtype := .fp16 }
+    match evalCoreConvQuantVal 1 1 1 1 #[0, 0, 0, 0] 1 .none x4 wDeq b? outTy4 with
+    | some [yQ] =>
+      match unliftFp16Tensor? yQ with
+      | some y4 =>
+        match unliftOnnxTensorVal4DTo1D cout rc.wout y4 with
+        | some y => pure ((outName, y) :: env)
+        | none => throw s!"evalOnnxNode: quantized Conv1D output unlift shape mismatch {y4.shape}"
+      | none => throw s!"evalOnnxNode: quantized Conv1D output unlift failed for '{outName}'"
+    | _ =>
+      throw s!"evalOnnxNode: quantized Conv1D evaluation failed for geometry {x.shape} * {wEntry.shape} -> {rc.outShape}"
+  | _, _ =>
+    throw s!"evalOnnxNode: quantized Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin,1], got x={x.shape} w={wEntry.shape}"
+
+/-- Parsed attributes for an ONNX `Split` node (opset ≥ 13). -/
+structure OnnxSplitAttrs where
+  axis : Int := 0
+  hasAxis : Bool := false
+  numOutputs? : Option Int := none
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate ONNX `Split` attributes (optional INT `axis` default `0`; optional INT
+    `num_outputs` allowed only when `opset >= 18`). Rejects duplicate/unknown attributes
+    (including legacy opset-11 `split` attribute). -/
+def parseOnnxSplitAttrsAux (opset : Int) (acc : OnnxSplitAttrs) :
+    List OnnxAttribute → Except String OnnxSplitAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "axis" =>
+      if acc.hasAxis then .error "Split: duplicate 'axis' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Split: 'axis' must have INT type"
+      else parseOnnxSplitAttrsAux opset { acc with axis := a.i, hasAxis := true } rest
+    | "num_outputs" =>
+      if opset < 18 then
+        .error s!"Split: 'num_outputs' attribute requires opset >= 18, got {opset}"
+      else if acc.numOutputs?.isSome then
+        .error "Split: duplicate 'num_outputs' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Split: 'num_outputs' must have INT type"
+      else
+        parseOnnxSplitAttrsAux opset { acc with numOutputs? := some a.i } rest
+    | other =>
+      .error s!"Split: unsupported attribute '{other}'"
+
+/-- Parse ONNX `Split` attributes into a validated `OnnxSplitAttrs`. -/
+def parseOnnxSplitAttrs (opset : Int) (attrs : List OnnxAttribute) : Except String OnnxSplitAttrs :=
+  parseOnnxSplitAttrsAux opset {} attrs
+
+/-- Validate that every explicit `split` entry is strictly positive and convert to `Nat`. -/
+def parsePositiveSplitSizes : List Int → Except String (List Nat)
+  | [] => .ok []
+  | v :: rest =>
+    if v <= 0 then
+      .error s!"Split: non-positive split size {v} is unsupported"
+    else do
+      let tail ← parsePositiveSplitSizes rest
+      pure (v.toNat :: tail)
+
+/-- Compute `remCount` equal-split chunk sizes under ONNX `Split` (opset ≥ 18) ceil-chunking:
+    each output receives `min chunk rem`, rejecting any zero-sized trailing chunk. -/
+def computeEqualSplitSizes18 (chunk rem : Nat) : Nat → Except String (List Nat)
+  | 0 =>
+    if rem == 0 then .ok []
+    else .error s!"Split: internal remainder mismatch ({rem} elements left over)"
+  | n + 1 =>
+    let sz := min chunk rem
+    if sz == 0 then
+      .error "Split: equal split produces a zero-sized output"
+    else do
+      let tail ← computeEqualSplitSizes18 chunk (rem - sz) n
+      pure (sz :: tail)
+
+/-- Resolve and validate per-output sizes for an ONNX `Split` node (opset ≥ 13) given `opset`,
+    target axis length `dim`, output count `k >= 1`, optional `num_outputs` attribute, and
+    optional explicit `split` 1D `INT64` values. -/
+def resolveOnnxSplitSizes (opset : Int) (dim k : Nat) (numOutputs? : Option Int)
+    (splitVals? : Option (Array Int)) : Except String (List Nat) := do
+  if k == 0 then
+    throw "Split: expects at least 1 output"
+  if let some nOut := numOutputs? then
+    if splitVals?.isSome then
+      throw "Split: cannot specify both 'num_outputs' attribute and 'split' input"
+    if nOut < 1 || nOut != (k : Int) then
+      throw s!"Split: num_outputs={nOut} != output count {k}"
+  match splitVals? with
+  | some vals =>
+    if vals.size != k then
+      throw s!"Split: split input length {vals.size} != output count {k}"
+    let sizes ← parsePositiveSplitSizes vals.toList
+    let total := sizes.foldl (· + ·) 0
+    if total != dim then
+      throw s!"Split: sum of split sizes ({total}) != axis dimension ({dim})"
+    pure sizes
+  | none =>
+    if opset >= 18 then
+      if numOutputs?.isNone then
+        throw s!"Split (opset {opset} >= 18): requires either 'split' input or 'num_outputs' attribute"
+      let chunk := (dim + k - 1) / k
+      computeEqualSplitSizes18 chunk dim k
+    else
+      if dim % k != 0 then
+        throw s!"Split (opset {opset} < 18): axis dimension {dim} is not evenly divisible by {k}"
+      let sz := dim / k
+      if sz == 0 then
+        throw s!"Split: zero output size for dim={dim}, outputs={k}"
+      pure (List.replicate k sz)
+
+/-- Verify every `Split` output tensor name is non-empty, pairwise distinct, and disjoint from
+    `env`, `int64Inits`, `quantInits`, and `deqEnv`. -/
+def checkSplitOutputsFresh (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (deqEnv : OnnxDeqWeightMap) (env : OnnxValEnv) (seen : List String) :
+    List String → Except String Unit
+  | [] => .ok ()
+  | name :: rest =>
+    if name.isEmpty then
+      .error "evalOnnxNode: Split output name is empty"
+    else if seen.contains name || (onnxValEnvLookup env name).isSome ||
+            (onnxInt64EnvLookup int64Inits name).isSome ||
+            (onnxQuantInitLookup quantInits name).isSome ||
+            (onnxDeqWeightLookup deqEnv name).isSome then
+      .error s!"evalOnnxNode: duplicate SSA tensor name '{name}'"
+    else
+      checkSplitOutputsFresh int64Inits quantInits deqEnv env (name :: seen) rest
+
+/-- Sequentially slice `x` along `ax` for each `(outName, sz)` pair starting at `offset`,
+    validating every output shape is in a CoreIR-supported shape family and inserting each
+    result into `env`. -/
+def evalOnnxSplitOutputsAux (x : TensorVal UInt16) (ax offset : Nat) (env : OnnxValEnv) :
+    List String → List Nat → Except String OnnxValEnv
+  | [], [] => .ok env
+  | outName :: restNames, sz :: restSizes => do
+    let rank := x.shape.length
+    let beg := (Array.replicate rank 0).set! ax offset
+    let en := x.shape.toArray.set! ax (offset + sz)
+    let st := Array.replicate rank 1
+    match evalSlice beg en st x with
+    | some y =>
+      if (onnxShapeToDims? y.shape).isNone then
+        throw s!"evalOnnxNode: Split output '{outName}' has unsupported shape {y.shape}"
+      evalOnnxSplitOutputsAux x ax (offset + sz) ((outName, y) :: env) restNames restSizes
+    | none =>
+      throw s!"evalOnnxNode: Split slice evaluation failed for '{outName}' on shape {x.shape} axis={ax} [{offset}, {offset + sz})"
+  | _, _ =>
+    .error "evalOnnxNode: Split output count mismatch"
+
+/-- Evaluate one multi-output ONNX `Split` node (opset ≥ 13) via `Vane.IR.evalSlice`,
+    supporting 1 input `[X]` or 2 inputs `[X, split]` (`split` static 1D `INT64` initializer
+    or empty optional `""`), optional `axis` (default `0`), and opset ≥ 18 `num_outputs`. -/
+def evalOnnxSplit (opset : Int) (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (deqEnv : OnnxDeqWeightMap) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 13 then
+    throw s!"evalOnnxNode: Split requires opset >= 13, got {opset}"
+  if nd.inputs.size != 1 && nd.inputs.size != 2 then
+    throw s!"evalOnnxNode: Split expects 1 or 2 inputs, got {nd.inputs.size}"
+  if nd.outputs.isEmpty then
+    throw "evalOnnxNode: Split expects at least 1 output, got 0"
+  let attrs ← parseOnnxSplitAttrs opset nd.attributes.toList
+  checkSplitOutputsFresh int64Inits quantInits deqEnv env [] nd.outputs.toList
+  let xName := nd.inputs[0]!
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown Split input tensor '{xName}'"
+  if (onnxShapeToDims? x.shape).isNone then
+    throw s!"evalOnnxNode: Split unsupported input shape {x.shape}"
+  let rank := x.shape.length
+  let aNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: Split axis={attrs.axis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  let k := nd.outputs.size
+  if rank == 4 && ax == 0 && k != 1 then
+    throw s!"evalOnnxNode: Split cannot split 4D batch axis 0 into {k} outputs"
+  let splitVals? : Option (Array Int) ←
+    if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let splitName := nd.inputs[1]!
+      let some splitSpec := onnxInt64EnvLookup int64Inits splitName
+        | throw s!"evalOnnxNode: Split split input '{splitName}' must be a static INT64 initializer"
+      if splitSpec.shape.length != 1 then
+        throw s!"evalOnnxNode: Split split initializer '{splitName}' must be 1D, got shape {splitSpec.shape}"
+      pure (some splitSpec.values)
+    else
+      pure none
+  let dim := x.shape.getD ax 0
+  let sizes ← resolveOnnxSplitSizes opset dim k attrs.numOutputs? splitVals?
+  evalOnnxSplitOutputsAux x ax 0 env nd.outputs.toList sizes
+
+/-- Build an `Unsqueeze` output shape of length `rem` by inserting `1` at every index in `axes`
+    while preserving the relative order of `inDims`. -/
+def insertUnitAxesAux (idx : Nat) (axes : List Nat) : Nat → List Nat → List Nat
+  | 0, _ => []
+  | rem + 1, inDims =>
+    if axes.contains idx then
+      1 :: insertUnitAxesAux (idx + 1) axes rem inDims
+    else
+      match inDims with
+      | d :: ds => d :: insertUnitAxesAux (idx + 1) axes rem ds
+      | [] => []
+
+/-- Resolve and validate the ONNX `Unsqueeze` (opset ≥ 13) output shape from `inShape` and
+    signed `INT64` `axesVals`, validating `2 ≤ outRank ≤ 4` and CoreIR shape support for both
+    `inShape` and `outShape`. -/
+def resolveOnnxUnsqueezeShape (inShape : List Nat) (axesVals : Array Int) :
+    Except String (List Nat) := do
+  if (onnxShapeToDims? inShape).isNone then
+    throw s!"Unsqueeze: unsupported input shape {inShape}"
+  if axesVals.isEmpty then
+    throw "Unsqueeze: axes must be non-empty"
+  let outRank := inShape.length + axesVals.size
+  if outRank < 2 || outRank > 4 then
+    throw s!"Unsqueeze: output rank {outRank} out of supported range [2, 4]"
+  let sortedAxes ← normalizeSortUniqueAxesAux "Unsqueeze" outRank [] axesVals.toList
+  let outShape := insertUnitAxesAux 0 sortedAxes outRank inShape
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"Unsqueeze: unsupported output shape {outShape}"
+  pure outShape
+
+/-- Evaluate one ONNX `Unsqueeze` node (opset ≥ 13, 2 inputs `[X, axes]`, 0 attributes,
+    1 output `[Y]`) via exact bit-preserving `Vane.IR.evalReshape`. -/
+def evalOnnxUnsqueeze (opset : Int) (int64Inits : OnnxInt64InitMap) (env : OnnxValEnv)
+    (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 13 then
+    throw s!"evalOnnxNode: Unsqueeze requires opset >= 13, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Unsqueeze expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Unsqueeze (opset >= 13) expects 0 attributes, got {nd.attributes.size}"
+  let dataName := nd.inputs[0]!
+  let axesName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Unsqueeze output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env dataName
+    | throw s!"evalOnnxNode: unknown Unsqueeze input tensor '{dataName}'"
+  let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+    | throw s!"evalOnnxNode: Unsqueeze axes input '{axesName}' must be a static INT64 initializer"
+  if axesSpec.shape.length != 1 then
+    throw s!"evalOnnxNode: Unsqueeze axes initializer '{axesName}' must be 1D, got shape {axesSpec.shape}"
+  let outShape ← resolveOnnxUnsqueezeShape x.shape axesSpec.values
+  match evalReshape outShape.toArray x with
+  | some y => pure ((outName, y) :: env)
+  | none => throw s!"evalOnnxNode: Unsqueeze evaluation failed for {x.shape} -> {outShape}"
+
+/-- Resolve and validate the ONNX `Squeeze` (opset ≥ 13) output shape from `inShape` and
+    optional signed `INT64` `axesVals?`, validating `2 ≤ outRank ≤ 4` and CoreIR shape support
+    for both `inShape` and `outShape`. -/
+def resolveOnnxSqueezeShape (inShape : List Nat) (axesVals? : Option (Array Int)) :
+    Except String (List Nat) := do
+  if (onnxShapeToDims? inShape).isNone then
+    throw s!"Squeeze: unsupported input shape {inShape}"
+  let outShape ←
+    match axesVals? with
+    | some axesVals =>
+      if axesVals.isEmpty then
+        throw "Squeeze: axes must be non-empty"
+      let sortedAxes ← normalizeSortUniqueAxesAux "Squeeze" inShape.length [] axesVals.toList
+      if !sortedAxes.all (fun a => inShape.getD a 0 == 1) then
+        throw s!"Squeeze: cannot squeeze non-unit axis in shape {inShape} with axes {sortedAxes}"
+      pure (dropAxesFromShapeAux 0 sortedAxes inShape)
+    | none =>
+      pure (inShape.filter (· != 1))
+  if outShape.length < 2 || outShape.length > 4 then
+    throw s!"Squeeze: output rank {outShape.length} out of supported range [2, 4] for shape {outShape}"
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"Squeeze: unsupported output shape {outShape}"
+  pure outShape
+
+/-- Evaluate one ONNX `Squeeze` node (opset ≥ 13, 1 input `[X]` or 2 inputs `[X, axes]`,
+    0 attributes, 1 output `[Y]`) via exact bit-preserving `Vane.IR.evalReshape`. -/
+def evalOnnxSqueeze (opset : Int) (int64Inits : OnnxInt64InitMap) (env : OnnxValEnv)
+    (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 13 then
+    throw s!"evalOnnxNode: Squeeze requires opset >= 13, got {opset}"
+  if (nd.inputs.size != 1 && nd.inputs.size != 2) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Squeeze expects 1 or 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Squeeze (opset >= 13) expects 0 attributes, got {nd.attributes.size}"
+  let dataName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Squeeze output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env dataName
+    | throw s!"evalOnnxNode: unknown Squeeze input tensor '{dataName}'"
+  let axesVals? : Option (Array Int) ←
+    if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let axesName := nd.inputs[1]!
+      let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+        | throw s!"evalOnnxNode: Squeeze axes input '{axesName}' must be a static INT64 initializer"
+      if axesSpec.shape.length != 1 then
+        throw s!"evalOnnxNode: Squeeze axes initializer '{axesName}' must be 1D, got shape {axesSpec.shape}"
+      pure (some axesSpec.values)
+    else
+      pure none
+  let outShape ← resolveOnnxSqueezeShape x.shape axesVals?
+  match evalReshape outShape.toArray x with
+  | some y => pure ((outName, y) :: env)
+  | none => throw s!"evalOnnxNode: Squeeze evaluation failed for {x.shape} -> {outShape}"
+
+/-- Evaluate a single ONNX graph node with model default-domain `opset` version, static FP16 /
+    `INT64` / quantized initializer tables, and the dequantized weight side-environment `deqEnv`
+    (supporting 3D 1D-`Conv` FP16 & quantized/palettized, multi-output `Split`, `Unsqueeze`,
+    `Squeeze`, and all operators in `evalOnnxNodeLlm`). -/
+def evalOnnxNodeAudio (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (nd : OnnxNode) :
+    Except String (OnnxValEnv × OnnxInt64InitMap × OnnxDeqWeightMap) := do
+  if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+    throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+  checkOutputsDisjointFromQuant quantInits nd.outputs.toList
+  checkOutputsDisjointFromDeq deqEnv nd.outputs.toList
+  match nd.opType with
+  | "DequantizeLinear" =>
+    if nd.inputs.size >= 1 then
+      match onnxQuantInitLookup quantInits nd.inputs[0]! with
+      | some xSpec =>
+        if xSpec.shape.length == 3 then
+          let deqEnv' ← evalOnnxDequantizeLinear1D opset fp16Inits quantInits env deqEnv nd
+          pure (env, int64Inits, deqEnv')
+        else
+          evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+      | none =>
+        evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+    else
+      evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+  | "Gather" =>
+    if nd.inputs.size >= 2 then
+      match onnxInt64EnvLookup int64Inits nd.inputs[1]! with
+      | some idxSpec =>
+        if idxSpec.shape.length == 3 then
+          let deqEnv' ← evalOnnxGatherPal1D fp16Inits int64Inits quantInits env deqEnv nd
+          pure (env, int64Inits, deqEnv')
+        else
+          evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+      | none =>
+        evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+    else
+      evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+  | "Conv" =>
+    if nd.inputs.size >= 1 then
+      match onnxValEnvLookup env nd.inputs[0]! with
+      | some x =>
+        if x.shape.length == 3 then
+          if nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome then
+            let env' ← evalOnnxConvQuant1D fp16Inits env deqEnv nd
+            pure (env', int64Inits, deqEnv)
+          else
+            let env' ← evalOnnxConv1D fp16Inits env nd
+            pure (env', int64Inits, deqEnv)
+        else
+          evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+      | none =>
+        evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+    else
+      evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+  | "Split" =>
+    let env' ← evalOnnxSplit opset int64Inits quantInits deqEnv env nd
+    pure (env', int64Inits, deqEnv)
+  | "Unsqueeze" =>
+    let env' ← evalOnnxUnsqueeze opset int64Inits env nd
+    pure (env', int64Inits, deqEnv)
+  | "Squeeze" =>
+    let env' ← evalOnnxSqueeze opset int64Inits env nd
+    pure (env', int64Inits, deqEnv)
+  | _ =>
+    evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd
+
+/-- Evaluate a topological list of ONNX nodes sequentially under `evalOnnxNodeAudio`. -/
+def evalOnnxNodesAudio (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (env : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) :
+    List OnnxNode → Except String (OnnxValEnv × OnnxInt64InitMap × OnnxDeqWeightMap)
+  | [] => .ok (env, int64Inits, deqEnv)
+  | nd :: rest => do
+    let (env', int64Inits', deqEnv') ←
+      evalOnnxNodeAudio opset fp16Inits int64Inits quantInits env deqEnv nd
+    evalOnnxNodesAudio opset fp16Inits int64Inits' quantInits env' deqEnv' rest
+
+/-- Whole-graph FP16 + quantized + palettized + LLM + Audio ONNX semantics on a decoded
+    `OnnxGraph` across all supported operators (including 3D 1D-`Conv`, multi-output `Split`,
+    `Unsqueeze`, `Squeeze`, and all operators in `evalOnnxGraphLlm`). -/
+def evalOnnxGraphAudio (opset : Int) (g : OnnxGraph)
+    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
+  let (fp16Inits, int64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
+  let inSpecs ← extractOnnxInputSpecs g
+  if g.outputs.isEmpty then
+    throw "evalOnnxGraph: graph has 0 outputs"
+  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
+  let env0 := buildOnnxInitEnv fp16Inits.toList envIn
+  let (envFinal, _, _) ←
+    evalOnnxNodesAudio opset fp16Inits.toList int64Inits quantInits env0 [] g.nodes.toList
+  let outs ← collectOnnxOutputs envFinal g.outputs.toList
+  pure outs.toArray
+
 /-- Helper validating `ModelProto.opset_import` entries structurally and returning the single
     validated default-domain (`""` / `"ai.onnx"`) opset version (`>= 7`). -/
 def extractDefaultOnnxOpsetGo (found? : Option Int) : List OnnxOpsetImport → Except String Int
@@ -3745,6 +4565,9 @@ def evalOnnxBytes (rawOnnx : ByteArray) (_opts : CompileOnnxOpts)
         | .error _ =>
           match evalOnnxGraphQuantPal opset model.graph inputs with
           | .ok outs => .ok outs
-          | .error _ => evalOnnxGraphLlm opset model.graph inputs
+          | .error _ =>
+            match evalOnnxGraphLlm opset model.graph inputs with
+            | .ok outs => .ok outs
+            | .error _ => evalOnnxGraphAudio opset model.graph inputs
 
 end Vane.Spec
