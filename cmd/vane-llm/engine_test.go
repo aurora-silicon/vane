@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -157,6 +158,11 @@ type trackingMockTransport struct {
 	munmapCount       int
 	activeMmaps       map[uintptr]int
 	closedBeforeUnmap int
+	maxLoadedPrograms int
+	loadedFDs         map[int]bool
+	loadHook          func(fd int, hwx []byte) error
+	hwxCompute        func(hwx []byte, inputs [][]byte) []byte
+	fdToHWX           map[int][]byte
 }
 
 func newTrackingMockTransport(fn func(stageIdx int, inputs [][]byte, stageCall int) []byte) *trackingMockTransport {
@@ -173,6 +179,8 @@ func newTrackingMockTransport(fn func(stageIdx int, inputs [][]byte, stageCall i
 		stageCalls:    map[int]int{},
 		openFDs:       map[int]bool{},
 		activeMmaps:   map[uintptr]int{},
+		loadedFDs:     map[int]bool{},
+		fdToHWX:       map[int][]byte{},
 	}
 }
 
@@ -193,6 +201,8 @@ func (m *trackingMockTransport) Close(fd int) error {
 	}
 	m.closeCount++
 	delete(m.openFDs, fd)
+	delete(m.loadedFDs, fd)
+	delete(m.fdToHWX, fd)
 	return m.MockTransport.Close(fd)
 }
 
@@ -200,10 +210,20 @@ func (m *trackingMockTransport) H16Load(fd int, hwx []byte, sections [4]struct {
 	Kind uint32
 	Data []byte
 }) (ane.H16LoadArgs, error) {
+	if m.loadHook != nil {
+		if err := m.loadHook(fd, hwx); err != nil {
+			return ane.H16LoadArgs{}, err
+		}
+	}
+	if m.maxLoadedPrograms > 0 && len(m.loadedFDs) >= m.maxLoadedPrograms {
+		return ane.H16LoadArgs{}, syscall.ENOSPC
+	}
 	args, err := m.MockTransport.H16Load(fd, hwx, sections)
 	if err == nil {
 		m.fdToStage[fd] = m.nextStageIdx
 		m.nextStageIdx++
+		m.loadedFDs[fd] = true
+		m.fdToHWX[fd] = append([]byte(nil), hwx...)
 	}
 	return args, err
 }
@@ -234,7 +254,11 @@ func (m *trackingMockTransport) H16Exec(fd int, bufs [][]byte, surfaceCount int,
 	}
 	m.stageCalls[stageIdx]++
 	callNum := m.stageCalls[stageIdx]
+	hwx := m.fdToHWX[fd]
 	m.MockTransport.ComputeFn = func(inputs [][]byte, _ int) []byte {
+		if m.hwxCompute != nil {
+			return m.hwxCompute(hwx, inputs)
+		}
 		return m.stageCompute(stageIdx, inputs, callNum)
 	}
 	return m.MockTransport.H16Exec(fd, bufs, surfaceCount, inPlace)
@@ -1631,4 +1655,460 @@ func TestPartialInitLeakFreePrefillValidationAndCtxLenStop(t *testing.T) {
 		}
 		tr.assertZeroLeaks(t)
 	}
+}
+
+func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 16
+		prefillLen = 2
+		P          = ctxLen - 1
+		Ppre       = ctxLen - prefillLen
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+
+	// Encode embed[tok] = [float16(tok), 0] so we can trace token identity cleanly.
+	embedVals := make([]uint16, vocabSize*D)
+	for tok := 0; tok < vocabSize; tok++ {
+		embedVals[tok*D] = fp16.FromFloat32(float32(tok))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatalf("write embed.bin: %v", err)
+	}
+
+	xDecBytes := SurfSpan(D, 1, 1)
+	ropeDecBytes := SurfSpan(headDim/2, 1, 1)
+	maskDecBytes := SurfRow(ctxLen)
+	kvDecCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvDecNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	xPreBytes := SurfSpan(D, 1, prefillLen)
+	ropePreBytes := SurfSpan(headDim/2, 1, prefillLen)
+	maskPreBytes := SurfSpan(1, prefillLen, ctxLen)
+	kvPreCacheBytes := SurfSpan(numKVHeads, Ppre, headDim)
+	kvPreNewBytes := SurfSpan(numKVHeads, prefillLen, headDim)
+
+	writeLayerChunkChain(t, filepath.Join(modelDir, "dec0"), xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "dec1"), xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "pre0"), xPreBytes, ropePreBytes, maskPreBytes, kvPreCacheBytes, kvPreNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "pre1"), xPreBytes, ropePreBytes, maskPreBytes, kvPreCacheBytes, kvPreNewBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "final_norm"), xDecBytes, xDecBytes)
+	// Three lm_head chunks with distinct vocab counts [90, 100, 70] -> distinct HWX surface sizes.
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDecBytes, SurfSpan(90, 1, 1))
+	writeUnaryChain(t, filepath.Join(modelDir, "lm1"), xDecBytes, SurfSpan(100, 1, 1))
+	writeUnaryChain(t, filepath.Join(modelDir, "lm2"), xDecBytes, SurfSpan(70, 1, 1))
+
+	readHWX := func(sub string) []byte {
+		b, err := os.ReadFile(filepath.Join(modelDir, sub, "stage0.hwx"))
+		if err != nil {
+			t.Fatalf("read %s/stage0.hwx: %v", sub, err)
+		}
+		return b
+	}
+	hwxDec := readHWX("dec0")
+	hwxPre := readHWX("pre0")
+	hwxFN := readHWX("final_norm")
+	hwxLM0 := readHWX("lm0")
+	hwxLM1 := readHWX("lm1")
+	hwxLM2 := readHWX("lm2")
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version":          1,
+		"arch":             "qwen2",
+		"hidden_size":      D,
+		"num_layers":       numLayers,
+		"num_heads":        1,
+		"num_kv_heads":     numKVHeads,
+		"head_dim":         headDim,
+		"vocab_size":       vocabSize,
+		"ctx_len":          ctxLen,
+		"prefill_len":      prefillLen,
+		"rope_theta":       1000000.0,
+		"mask_value":       -10000.0,
+		"eos_token_ids":    []int32{256},
+		"embed_path":       "embed.bin",
+		"tokenizer_path":   "tokenizer.json",
+		"final_norm_chain": "final_norm/chain.json",
+		"decode_chunks": []any{
+			map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+			map[string]any{"chain": "dec1/chain.json", "layer_start": 1, "layer_count": 1},
+		},
+		"prefill_chunks": []any{
+			map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": 1},
+			map[string]any{"chain": "pre1/chain.json", "layer_start": 1, "layer_count": 1},
+		},
+		"lm_head_chunks": []any{
+			map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": 90},
+			map[string]any{"chain": "lm1/chain.json", "vocab_start": 90, "vocab_count": 100},
+			map[string]any{"chain": "lm2/chain.json", "vocab_start": 190, "vocab_count": 70},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatalf("write model.json: %v", err)
+	}
+
+	decOutOffK := AlignUp(xDecBytes, 64)
+	decOutOffV := AlignUp(decOutOffK+kvDecNewBytes, 64)
+	decTotalOut := AlignUp(decOutOffV+kvDecNewBytes, 64)
+
+	preOutOffK := AlignUp(xPreBytes, 64)
+	preOutOffV := AlignUp(preOutOffK+kvPreNewBytes, 64)
+	preTotalOut := AlignUp(preOutOffV+kvPreNewBytes, 64)
+	rowStride := SurfRow(headDim)
+
+	type runCounters struct {
+		sawKV        bool
+		prefillCalls int
+		lmOrder      []int
+	}
+
+	makeTransport := func(maxLoaded int, ctr *runCounters) *trackingMockTransport {
+		tr := newTrackingMockTransport(nil)
+		tr.maxLoadedPrograms = maxLoaded
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec):
+				kSlot0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[1][0:]))
+				if kSlot0 == 77.0 {
+					ctr.sawKV = true
+				}
+				out := make([]byte, decTotalOut)
+				// Each layer adds +0.5 -> 2 layers add +1.0 per decode token, producing a multi-step
+				// sequence 'A' (65), 'B' (66), 'C' (67), 'D' (68), EOS (256).
+				x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+				binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+0.5))
+				return out
+			case bytes.Equal(hwx, hwxPre):
+				ctr.prefillCalls++
+				out := make([]byte, preTotalOut)
+				copy(out[:xPreBytes], inputs[0][:xPreBytes])
+				binary.LittleEndian.PutUint16(out[preOutOffK+0*rowStride:], fp16.FromFloat32(77.0))
+				return out
+			case bytes.Equal(hwx, hwxFN):
+				out := make([]byte, xDecBytes)
+				copy(out, inputs[0][:xDecBytes])
+				return out
+			case bytes.Equal(hwx, hwxLM0), bytes.Equal(hwx, hwxLM1), bytes.Equal(hwx, hwxLM2):
+				var chunkID, vStart, vCount int
+				switch {
+				case bytes.Equal(hwx, hwxLM0):
+					chunkID, vStart, vCount = 0, 0, 90
+				case bytes.Equal(hwx, hwxLM1):
+					chunkID, vStart, vCount = 1, 90, 100
+				default:
+					chunkID, vStart, vCount = 2, 190, 70
+				}
+				ctr.lmOrder = append(ctr.lmOrder, chunkID)
+				x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+				pick := x0
+				if pick > 'D' {
+					pick = 256
+				}
+				out := make([]byte, SurfSpan(vCount, 1, 1))
+				for v := 0; v < vCount; v++ {
+					val := float32(-2.0)
+					if vStart+v == pick {
+						val = 8.0
+					}
+					binary.LittleEndian.PutUint16(out[v*64:], fp16.FromFloat32(val))
+				}
+				return out
+			default:
+				t.Fatalf("unexpected hwx len=%d", len(hwx))
+				return nil
+			}
+		}
+		return tr
+	}
+
+	// Subtest 1: Multi-chunk prefill (5 tokens = 2x2 prefill + 1 tail decode) + >= 5 ComputeLogits
+	// calls (full forward -> reverse -> forward ping-pong cycle) + Reset() + second prompt generation!
+	t.Run("multi_chunk_ping_pong_and_reset", func(t *testing.T) {
+		prompt1 := []int32{64, 64, 64, 64, 64} // 2 prefill steps (4 tok) + 1 tail decode -> 'A','B','C','D',EOS (5 ComputeLogits calls)
+		prompt2 := []int32{65, 65, 65, 65, 65} // after Reset(): 2 prefill steps + 1 tail decode -> 'B','C','D',EOS (4 ComputeLogits calls)
+
+		var ctrRef runCounters
+		trRef := makeTransport(0, &ctrRef)
+		engRef, err := OpenEngine(trRef, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ref: %v", err)
+		}
+		resRef1, err := engRef.Generate(prompt1, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate ref #1: %v", err)
+		}
+		logitsRef1 := append([]float32(nil), engRef.LastLogits()...)
+		engRef.Reset()
+		ctrRef.sawKV = false
+		resRef2, err := engRef.Generate(prompt2, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate ref #2: %v", err)
+		}
+		logitsRef2 := append([]float32(nil), engRef.LastLogits()...)
+		if err := engRef.Close(); err != nil {
+			t.Fatalf("Close ref: %v", err)
+		}
+		trRef.assertZeroLeaks(t)
+
+		// Constrained run: max 4 simultaneously loaded programs (2 decode + 1 final_norm + 1 lm_head).
+		var ctrCon runCounters
+		trCon := makeTransport(4, &ctrCon)
+		engCon, err := OpenEngine(trCon, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine constrained: %v", err)
+		}
+		if !engCon.phaseSwappedPrefill || !engCon.streamLMHead || engCon.maxResidentLMHead != 1 {
+			t.Fatalf("expected phaseSwappedPrefill=true, streamLMHead=true, maxResidentLMHead=1; got %v, %v, %d",
+				engCon.phaseSwappedPrefill, engCon.streamLMHead, engCon.maxResidentLMHead)
+		}
+		resCon1, err := engCon.Generate(prompt1, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate constrained #1: %v", err)
+		}
+		logitsCon1 := append([]float32(nil), engCon.LastLogits()...)
+		if !ctrCon.sawKV {
+			t.Fatalf("expected KV cache written during prefill #1 to survive into decode")
+		}
+		// Verify full forward -> reverse -> forward ping-pong cycle across the first 3 ComputeLogits calls.
+		wantPingPongPrefix := []int{0, 1, 2, 2, 1, 0, 0, 1, 2}
+		if len(ctrCon.lmOrder) < len(wantPingPongPrefix) || !reflect.DeepEqual(ctrCon.lmOrder[:len(wantPingPongPrefix)], wantPingPongPrefix) {
+			t.Fatalf("lm_head ping-pong order prefix = %v, want %v", ctrCon.lmOrder, wantPingPongPrefix)
+		}
+
+		// Reset and run a second multi-chunk prompt.
+		engCon.Reset()
+		ctrCon.sawKV = false
+		resCon2, err := engCon.Generate(prompt2, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate constrained #2: %v", err)
+		}
+		logitsCon2 := append([]float32(nil), engCon.LastLogits()...)
+		if err := engCon.Close(); err != nil {
+			t.Fatalf("Close constrained: %v", err)
+		}
+		trCon.assertZeroLeaks(t)
+
+		if !ctrRef.sawKV || !ctrCon.sawKV {
+			t.Fatalf("expected KV cache written during prefill #2 to survive into decode: ref=%v con=%v", ctrRef.sawKV, ctrCon.sawKV)
+		}
+		// 2 prompts * 2 prefill steps/prompt * 2 layers = 8 prefill chunk invocations.
+		if ctrRef.prefillCalls != 8 || ctrCon.prefillCalls != 8 {
+			t.Fatalf("expected 8 prefill chunk calls (multi-chunk across 2 prompts), got ref=%d con=%d", ctrRef.prefillCalls, ctrCon.prefillCalls)
+		}
+		if resRef1.Text != "ABCD" || resRef2.Text != "BCD" {
+			t.Fatalf("unexpected reference texts: #1=%q #2=%q", resRef1.Text, resRef2.Text)
+		}
+		if !reflect.DeepEqual(resCon1.GeneratedTokens, resRef1.GeneratedTokens) || resCon1.Text != resRef1.Text || !reflect.DeepEqual(logitsCon1, logitsRef1) {
+			t.Fatalf("prompt #1 constrained mismatch vs resident reference")
+		}
+		if !reflect.DeepEqual(resCon2.GeneratedTokens, resRef2.GeneratedTokens) || resCon2.Text != resRef2.Text || !reflect.DeepEqual(logitsCon2, logitsRef2) {
+			t.Fatalf("prompt #2 constrained mismatch vs resident reference")
+		}
+	})
+
+	// Subtest 2: Atomic rollback on mid-load failure in BOTH ensurePrefillPhase and ensureDecodePhase.
+	t.Run("mid_load_rollback_prefill_and_decode", func(t *testing.T) {
+		var ctr runCounters
+		tr := makeTransport(4, &ctr)
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+
+		// Inject failure on the 2nd prefill chunk load (ci == 1) inside ensurePrefillPhase.
+		preLoadCount := 0
+		tr.loadHook = func(_ int, hwx []byte) error {
+			if bytes.Equal(hwx, hwxPre) {
+				preLoadCount++
+				if preLoadCount == 2 {
+					return syscall.EIO
+				}
+			}
+			return nil
+		}
+		if err := eng.ensurePrefillPhase(); err == nil {
+			t.Fatalf("expected injected error on prefill_chunks[1]")
+		}
+		// Atomic rollback must have closed prefill_chunks[0] so ZERO FDs/mmaps remain open.
+		if len(tr.loadedFDs) != 0 || len(tr.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+			t.Fatalf("ensurePrefillPhase leaked after mid-load failure: loaded=%d open=%d mmaps=%d",
+				len(tr.loadedFDs), len(tr.openFDs), len(tr.activeMmaps))
+		}
+		if eng.prefillLoaded || eng.decodeLoaded {
+			t.Fatalf("unexpected loaded flags after failed prefill load: prefill=%v decode=%v", eng.prefillLoaded, eng.decodeLoaded)
+		}
+
+		// Clear hook and retry ensurePrefillPhase -> must succeed cleanly!
+		tr.loadHook = nil
+		if err := eng.ensurePrefillPhase(); err != nil {
+			t.Fatalf("retry ensurePrefillPhase after rollback: %v", err)
+		}
+
+		// Inject failure on the 2nd decode chunk load (ci == 1) inside ensureDecodePhase.
+		decLoadCount := 0
+		tr.loadHook = func(_ int, hwx []byte) error {
+			if bytes.Equal(hwx, hwxDec) {
+				decLoadCount++
+				if decLoadCount == 2 {
+					return syscall.EIO
+				}
+			}
+			return nil
+		}
+		if err := eng.ensureDecodePhase(); err == nil {
+			t.Fatalf("expected injected error on decode_chunks[1]")
+		}
+		// Atomic rollback must have closed decode_chunks[0] (and prefill was already unloaded) -> 0 open handles!
+		if len(tr.loadedFDs) != 0 || len(tr.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+			t.Fatalf("ensureDecodePhase leaked after mid-load failure: loaded=%d open=%d mmaps=%d",
+				len(tr.loadedFDs), len(tr.openFDs), len(tr.activeMmaps))
+		}
+		if eng.prefillLoaded || eng.decodeLoaded {
+			t.Fatalf("unexpected loaded flags after failed decode load: prefill=%v decode=%v", eng.prefillLoaded, eng.decodeLoaded)
+		}
+
+		// Clear hook, retry ensureDecodePhase, run a prompt, and Close -> 0 leaks!
+		tr.loadHook = nil
+		if err := eng.ensureDecodePhase(); err != nil {
+			t.Fatalf("retry ensureDecodePhase after rollback: %v", err)
+		}
+		if _, err := eng.Generate([]int32{64, 64, 64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil); err != nil {
+			t.Fatalf("Generate after rollback recovery: %v", err)
+		}
+		if err := eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest 3: Aperture exhaustion where even a single phase cannot fit (ENOSPC + 0 leaks).
+	t.Run("aperture_exhaustion_single_phase", func(t *testing.T) {
+		// Case 3a: cap=3 fits 2 decode + 1 final_norm, but cannot fit even lm_head_chunks[0].
+		{
+			var ctr runCounters
+			tr := makeTransport(3, &ctr)
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.ENOSPC) {
+				t.Fatalf("expected ENOSPC when lm_head_chunks[0] does not fit, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+		// Case 3b: cap=1 cannot even fit 2 decode chunks.
+		{
+			var ctr runCounters
+			tr := makeTransport(1, &ctr)
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.ENOSPC) {
+				t.Fatalf("expected ENOSPC when decode_chunks[1] does not fit, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+		// Case 3c: OpenEngine succeeds at cap=4, then runtime aperture shrinks to 1 so prefill alone (2 chunks) hits ENOSPC.
+		{
+			var ctr runCounters
+			tr := makeTransport(4, &ctr)
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine: %v", err)
+			}
+			tr.maxLoadedPrograms = 1
+			if _, err := eng.PrefillStep([]int32{64, 64}); !errors.Is(err, syscall.ENOSPC) {
+				t.Fatalf("expected ENOSPC when prefill phase alone exceeds aperture, got %v", err)
+			}
+			if len(tr.loadedFDs) != 0 || len(tr.openFDs) != 0 || len(tr.activeMmaps) != 0 {
+				t.Fatalf("PrefillStep ENOSPC left leaked handles: loaded=%d open=%d mmaps=%d",
+					len(tr.loadedFDs), len(tr.openFDs), len(tr.activeMmaps))
+			}
+			if err := eng.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+	})
+
+	// Subtest 4: Non-ENOSPC errors must never be masked by ENOSPC fallback paths and must leak 0 handles.
+	t.Run("non_enospc_passthrough", func(t *testing.T) {
+		// Case 4a: non-ENOSPC error on prefill_chunks[1] during OpenEngine propagates directly.
+		{
+			var ctr runCounters
+			tr := makeTransport(0, &ctr)
+			preLoads := 0
+			tr.loadHook = func(_ int, hwx []byte) error {
+				if bytes.Equal(hwx, hwxPre) {
+					preLoads++
+					if preLoads == 2 {
+						return syscall.EIO
+					}
+				}
+				return nil
+			}
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO from prefill_chunks[1] not masked as ENOSPC, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+		// Case 4b: non-ENOSPC error on lm_head_chunks[1] during OpenEngine propagates directly.
+		{
+			var ctr runCounters
+			tr := makeTransport(0, &ctr)
+			tr.loadHook = func(_ int, hwx []byte) error {
+				if bytes.Equal(hwx, hwxLM1) {
+					return syscall.EIO
+				}
+				return nil
+			}
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO from lm_head_chunks[1] not masked as ENOSPC, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+		// Case 4c: missing prefill chain file (ENOENT) fails cleanly with 0 leaks.
+		{
+			badModelDir := t.TempDir()
+			buildByteLevelTokenizerFile(t, filepath.Join(badModelDir, "tokenizer.json"))
+			if err := os.WriteFile(filepath.Join(badModelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+				t.Fatalf("write embed.bin: %v", err)
+			}
+			writeLayerChunkChain(t, filepath.Join(badModelDir, "dec0"), xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+			writeUnaryChain(t, filepath.Join(badModelDir, "lm0"), xDecBytes, SurfSpan(vocabSize, 1, 1))
+			badRaw, _ := json.Marshal(map[string]any{
+				"version":        1,
+				"arch":           "qwen2",
+				"hidden_size":    D,
+				"num_layers":     1,
+				"num_heads":      1,
+				"num_kv_heads":   numKVHeads,
+				"head_dim":       headDim,
+				"vocab_size":     vocabSize,
+				"ctx_len":        ctxLen,
+				"prefill_len":    prefillLen,
+				"rope_theta":     1000000.0,
+				"eos_token_ids":  []int32{256},
+				"embed_path":     "embed.bin",
+				"tokenizer_path": "tokenizer.json",
+				"decode_chunks": []any{
+					map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+				},
+				"prefill_chunks": []any{
+					map[string]any{"chain": "missing_pre0/chain.json", "layer_start": 0, "layer_count": 1},
+				},
+				"lm_head_chunks": []any{
+					map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize},
+				},
+			})
+			if err := os.WriteFile(filepath.Join(badModelDir, "model.json"), badRaw, 0o600); err != nil {
+				t.Fatalf("write model.json: %v", err)
+			}
+			var ctr runCounters
+			tr := makeTransport(0, &ctr)
+			if _, err := OpenEngine(tr, badModelDir, EngineOptions{InPlace: true}); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected ENOENT for missing prefill chain, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aurora-silicon/vane/internal/ane"
@@ -36,11 +37,17 @@ type GenerateResult struct {
 	StopReason      string  `json:"stop_reason"`
 	PrefillTokens   int     `json:"prefill_tokens"`
 	PrefillMS       float64 `json:"prefill_ms"`
+	PrefillExecMS   float64 `json:"prefill_exec_ms,omitempty"`
 	DecodeTokens    int     `json:"decode_tokens"`
 	DecodeSteps     int     `json:"decode_steps"`
 	DecodeMS        float64 `json:"decode_ms"`
 	DecodeTokS      float64 `json:"decode_tok_s"`
 	DecodeMSPerTok  float64 `json:"decode_ms_per_tok"`
+	DecodeLayersMS  float64 `json:"decode_layers_ms,omitempty"`
+	FinalNormMS     float64 `json:"final_norm_ms,omitempty"`
+	LMHeadExecMS    float64 `json:"lm_head_exec_ms,omitempty"`
+	LMHeadSwapMS    float64 `json:"lm_head_swap_ms,omitempty"`
+	PhaseSwapMS     float64 `json:"phase_swap_ms,omitempty"`
 }
 
 type decodeChunkRuntime struct {
@@ -72,8 +79,12 @@ type lmHeadChunkRuntime struct {
 }
 
 // Engine executes autoregressive LLM inference using persistent ANE PreparedChains
-// and host-managed KV caches.
+// and host-managed KV caches. When a model exceeds the hardware's simultaneous
+// loaded-program aperture (ENOSPC on LOAD), Engine automatically switches to
+// phase-swapped prefill/decode and/or ping-pong on-demand lm_head streaming.
 type Engine struct {
+	tr             ane.Transport
+	prepOpts       ane.ChainPrepareOptions
 	manifest       *ModelManifest
 	tok            *tokenizer.Tokenizer
 	embed          []byte
@@ -81,6 +92,22 @@ type Engine struct {
 	decodeChunks   []decodeChunkRuntime
 	finalNormChain *ane.PreparedChain
 	lmHeadChunks   []lmHeadChunkRuntime
+
+	// Dynamic residency state when hardware aperture cannot hold all chains at once.
+	phaseSwappedPrefill bool
+	streamLMHead        bool
+	maxResidentLMHead   int
+	lmHeadReverse       bool
+	decodeLoaded        bool
+	prefillLoaded       bool
+
+	// Per-step timing accumulators (populated during PrefillPrompt / Generate).
+	prefillExecDur  time.Duration
+	decodeLayersDur time.Duration
+	finalNormDur    time.Duration
+	lmHeadExecDur   time.Duration
+	lmHeadSwapDur   time.Duration
+	phaseSwapDur    time.Duration
 
 	cosTable []uint16
 	sinTable []uint16
@@ -417,7 +444,14 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 	}
 	canonicalizeFP16Bytes(embed)
 
+	prepOpts := ane.ChainPrepareOptions{
+		Device:  opts.Device,
+		InPlace: opts.InPlace,
+	}
+
 	e := &Engine{
+		tr:       tr,
+		prepOpts: prepOpts,
 		manifest: manifest,
 		tok:      tok,
 		embed:    embed,
@@ -432,11 +466,6 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 			e.Close()
 		}
 	}()
-
-	prepOpts := ane.ChainPrepareOptions{
-		Device:  opts.Device,
-		InPlace: opts.InPlace,
-	}
 
 	D := manifest.HiddenSize
 	Hkv := manifest.NumKVHeads
@@ -457,6 +486,19 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 	e.sinStep = make([]byte, ropeDecBytes)
 	e.maskStep = make([]byte, maskDecBytes)
 	e.cosTable, e.sinTable = BuildRoPETable(ctxLen, hd, manifest.RopeTheta)
+
+	// Pre-allocate prefill scratch buffers if manifest declares prefill chunks.
+	if manifest.HasPrefill() {
+		Wp := manifest.PrefillLen
+		xPreBytes := SurfSpan(D, 1, Wp)
+		ropePreBytes := SurfSpan(halfHD, 1, Wp)
+		maskPreBytes := SurfSpan(1, Wp, ctxLen)
+		e.xPreA = make([]byte, xPreBytes)
+		e.xPreB = make([]byte, xPreBytes)
+		e.cosPre = make([]byte, ropePreBytes)
+		e.sinPre = make([]byte, ropePreBytes)
+		e.maskPre = make([]byte, maskPreBytes)
+	}
 
 	// Prepare decode chunks and bind persistent KV caches (exploiting InputSlice when available).
 	e.decodeChunks = make([]decodeChunkRuntime, 0, len(manifest.DecodeChunks))
@@ -518,86 +560,23 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		}
 		e.decodeChunks = append(e.decodeChunks, dc)
 	}
+	e.decodeLoaded = true
 
-	// Prepare optional prefill chunks.
+	// 1. Prepare optional prefill chunks eagerly (preserving decode -> prefill -> final_norm -> lm_head
+	// load order when all chains fit). On ENOSPC, loadPrefillChains atomically rolls back any
+	// partially opened prefill chunks and we defer prefill to phase-swapped loading.
 	if manifest.HasPrefill() {
-		Wp := manifest.PrefillLen
-		Ppre := ctxLen - Wp
-		xPreBytes := SurfSpan(D, 1, Wp)
-		ropePreBytes := SurfSpan(halfHD, 1, Wp)
-		maskPreBytes := SurfSpan(1, Wp, ctxLen)
-		kvPreCacheBytes := SurfSpan(Hkv, Ppre, hd)
-		kvPreNewBytes := SurfSpan(Hkv, Wp, hd)
-
-		e.xPreA = make([]byte, xPreBytes)
-		e.xPreB = make([]byte, xPreBytes)
-		e.cosPre = make([]byte, ropePreBytes)
-		e.sinPre = make([]byte, ropePreBytes)
-		e.maskPre = make([]byte, maskPreBytes)
-
-		e.prefillChunks = make([]prefillChunkRuntime, 0, len(manifest.PrefillChunks))
-		for ci, ref := range manifest.PrefillChunks {
-			L := ref.LayerCount
-			wantIn := make([]int, 4+2*L)
-			wantIn[0] = xPreBytes
-			wantIn[1] = ropePreBytes
-			wantIn[2] = ropePreBytes
-			wantIn[3] = maskPreBytes
-			for k := 0; k < L; k++ {
-				wantIn[4+2*k] = kvPreCacheBytes
-				wantIn[5+2*k] = kvPreCacheBytes
-			}
-			wantOut := make([]int, 1+2*L)
-			wantOut[0] = xPreBytes
-			for k := 0; k < L; k++ {
-				wantOut[1+2*k] = kvPreNewBytes
-				wantOut[2+2*k] = kvPreNewBytes
-			}
-			label := fmt.Sprintf("prefill_chunks[%d]", ci)
-			pc, err := prepareAndCheckChain(tr, manifest.ResolvePath(ref.Chain), prepOpts, label, wantIn, wantOut)
-			if err != nil {
+		if err := e.loadPrefillChains(); err != nil {
+			if errors.Is(err, syscall.ENOSPC) {
+				e.phaseSwappedPrefill = true
+			} else {
 				return nil, err
 			}
-
-			prc := prefillChunkRuntime{
-				ref:     ref,
-				chain:   pc,
-				inputs:  make([][]byte, 4+2*L),
-				outputs: make([][]byte, 1+2*L),
-				kCache:  make([][]byte, L),
-				vCache:  make([][]byte, L),
-				kNew:    make([][]byte, L),
-				vNew:    make([][]byte, L),
-			}
-			prc.inputs[1] = e.cosPre
-			prc.inputs[2] = e.sinPre
-			prc.inputs[3] = e.maskPre
-			for k := 0; k < L; k++ {
-				if sl, ok := pc.InputSlice(4 + 2*k); ok && len(sl) == kvPreCacheBytes {
-					clear(sl)
-					prc.kCache[k] = sl
-				} else {
-					prc.kCache[k] = make([]byte, kvPreCacheBytes)
-				}
-				if sl, ok := pc.InputSlice(5 + 2*k); ok && len(sl) == kvPreCacheBytes {
-					clear(sl)
-					prc.vCache[k] = sl
-				} else {
-					prc.vCache[k] = make([]byte, kvPreCacheBytes)
-				}
-				prc.inputs[4+2*k] = prc.kCache[k]
-				prc.inputs[5+2*k] = prc.vCache[k]
-
-				prc.kNew[k] = make([]byte, kvPreNewBytes)
-				prc.vNew[k] = make([]byte, kvPreNewBytes)
-				prc.outputs[1+2*k] = prc.kNew[k]
-				prc.outputs[2+2*k] = prc.vNew[k]
-			}
-			e.prefillChunks = append(e.prefillChunks, prc)
 		}
 	}
 
-	// Prepare optional final_norm_chain.
+	// 2. Prepare optional final_norm_chain. If ENOSPC while prefill is loaded, drop prefill
+	// into phase-swapped mode and retry.
 	if manifest.FinalNormChain != "" {
 		pc, err := prepareAndCheckChain(
 			tr,
@@ -607,6 +586,18 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 			[]int{xDecBytes},
 			[]int{xDecBytes},
 		)
+		if err != nil && errors.Is(err, syscall.ENOSPC) && e.prefillLoaded {
+			_ = e.unloadPrefillChains()
+			e.phaseSwappedPrefill = true
+			pc, err = prepareAndCheckChain(
+				tr,
+				manifest.ResolvePath(manifest.FinalNormChain),
+				prepOpts,
+				"final_norm_chain",
+				[]int{xDecBytes},
+				[]int{xDecBytes},
+			)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -615,23 +606,46 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		e.finalNormOut = make([][]byte, 1)
 	}
 
-	// Prepare lm_head_chunks.
+	// 3. Prepare lm_head_chunks. On ENOSPC: first drop eager prefill into phase-swapped mode
+	// and retry so lm_head stays resident when possible; if ENOSPC persists, switch lm_head
+	// to ping-pong on-demand streaming across at least 1 resident slot.
 	e.lmHeadChunks = make([]lmHeadChunkRuntime, 0, len(manifest.LMHeadChunks))
 	for ci, ref := range manifest.LMHeadChunks {
 		outBytes := SurfSpan(ref.VocabCount, 1, 1)
-		label := fmt.Sprintf("lm_head_chunks[%d]", ci)
-		pc, err := prepareAndCheckChain(
-			tr,
-			manifest.ResolvePath(ref.Chain),
-			prepOpts,
-			label,
-			[]int{xDecBytes},
-			[]int{outBytes},
-		)
-		if err != nil {
-			return nil, err
-		}
 		outBuf := make([]byte, outBytes)
+		var pc *ane.PreparedChain
+		if !e.streamLMHead {
+			label := fmt.Sprintf("lm_head_chunks[%d]", ci)
+			var err error
+			pc, err = prepareAndCheckChain(
+				tr,
+				manifest.ResolvePath(ref.Chain),
+				prepOpts,
+				label,
+				[]int{xDecBytes},
+				[]int{outBytes},
+			)
+			if err != nil && errors.Is(err, syscall.ENOSPC) && e.prefillLoaded {
+				_ = e.unloadPrefillChains()
+				e.phaseSwappedPrefill = true
+				pc, err = prepareAndCheckChain(
+					tr,
+					manifest.ResolvePath(ref.Chain),
+					prepOpts,
+					label,
+					[]int{xDecBytes},
+					[]int{outBytes},
+				)
+			}
+			if err != nil {
+				if errors.Is(err, syscall.ENOSPC) && ci > 0 {
+					e.streamLMHead = true
+					e.maxResidentLMHead = ci
+				} else {
+					return nil, err
+				}
+			}
+		}
 		e.lmHeadChunks = append(e.lmHeadChunks, lmHeadChunkRuntime{
 			ref:    ref,
 			chain:  pc,
@@ -640,9 +654,361 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 			outs:   [][]byte{outBuf},
 		})
 	}
+	if !e.streamLMHead {
+		e.maxResidentLMHead = len(e.lmHeadChunks)
+	}
+
+	if e.phaseSwappedPrefill {
+		// Ensure persistent KV caches live on the Go heap so unloading decode_chunks
+		// during prefill never invalidates kCache/vCache slices.
+		e.detachDecodeKVCaches(kvCacheBytes)
+	}
 
 	ok = true
 	return e, nil
+}
+
+func (e *Engine) detachDecodeKVCaches(kvCacheBytes int) {
+	for i := range e.kCache {
+		if e.kCache[i] != nil {
+			buf := make([]byte, kvCacheBytes)
+			copy(buf, e.kCache[i])
+			e.kCache[i] = buf
+		}
+		if e.vCache[i] != nil {
+			buf := make([]byte, kvCacheBytes)
+			copy(buf, e.vCache[i])
+			e.vCache[i] = buf
+		}
+	}
+	for ci := range e.decodeChunks {
+		dc := &e.decodeChunks[ci]
+		for k := 0; k < dc.ref.LayerCount; k++ {
+			layer := dc.ref.LayerStart + k
+			dc.inputs[4+2*k] = e.kCache[layer]
+			dc.inputs[5+2*k] = e.vCache[layer]
+		}
+	}
+}
+
+// loadPrefillChains prepares all prefill_chunks atomically; on any error it rolls back
+// all already-opened prefill chains so zero handles remain open.
+func (e *Engine) loadPrefillChains() error {
+	loaded := false
+	defer func() {
+		if !loaded {
+			_ = e.unloadPrefillChains()
+		}
+	}()
+
+	manifest := e.manifest
+	D := manifest.HiddenSize
+	Hkv := manifest.NumKVHeads
+	hd := manifest.HeadDim
+	halfHD := hd / 2
+	ctxLen := manifest.CtxLen
+	Wp := manifest.PrefillLen
+	Ppre := ctxLen - Wp
+	xPreBytes := SurfSpan(D, 1, Wp)
+	ropePreBytes := SurfSpan(halfHD, 1, Wp)
+	maskPreBytes := SurfSpan(1, Wp, ctxLen)
+	kvPreCacheBytes := SurfSpan(Hkv, Ppre, hd)
+	kvPreNewBytes := SurfSpan(Hkv, Wp, hd)
+
+	e.prefillChunks = make([]prefillChunkRuntime, 0, len(manifest.PrefillChunks))
+	for ci, ref := range manifest.PrefillChunks {
+		L := ref.LayerCount
+		wantIn := make([]int, 4+2*L)
+		wantIn[0] = xPreBytes
+		wantIn[1] = ropePreBytes
+		wantIn[2] = ropePreBytes
+		wantIn[3] = maskPreBytes
+		for k := 0; k < L; k++ {
+			wantIn[4+2*k] = kvPreCacheBytes
+			wantIn[5+2*k] = kvPreCacheBytes
+		}
+		wantOut := make([]int, 1+2*L)
+		wantOut[0] = xPreBytes
+		for k := 0; k < L; k++ {
+			wantOut[1+2*k] = kvPreNewBytes
+			wantOut[2+2*k] = kvPreNewBytes
+		}
+		label := fmt.Sprintf("prefill_chunks[%d]", ci)
+		pc, err := prepareAndCheckChain(e.tr, manifest.ResolvePath(ref.Chain), e.prepOpts, label, wantIn, wantOut)
+		if err != nil {
+			return err
+		}
+
+		prc := prefillChunkRuntime{
+			ref:     ref,
+			chain:   pc,
+			inputs:  make([][]byte, 4+2*L),
+			outputs: make([][]byte, 1+2*L),
+			kCache:  make([][]byte, L),
+			vCache:  make([][]byte, L),
+			kNew:    make([][]byte, L),
+			vNew:    make([][]byte, L),
+		}
+		prc.inputs[1] = e.cosPre
+		prc.inputs[2] = e.sinPre
+		prc.inputs[3] = e.maskPre
+		for k := 0; k < L; k++ {
+			if sl, ok := pc.InputSlice(4 + 2*k); ok && len(sl) == kvPreCacheBytes {
+				clear(sl)
+				prc.kCache[k] = sl
+			} else {
+				prc.kCache[k] = make([]byte, kvPreCacheBytes)
+			}
+			if sl, ok := pc.InputSlice(5 + 2*k); ok && len(sl) == kvPreCacheBytes {
+				clear(sl)
+				prc.vCache[k] = sl
+			} else {
+				prc.vCache[k] = make([]byte, kvPreCacheBytes)
+			}
+			prc.inputs[4+2*k] = prc.kCache[k]
+			prc.inputs[5+2*k] = prc.vCache[k]
+
+			prc.kNew[k] = make([]byte, kvPreNewBytes)
+			prc.vNew[k] = make([]byte, kvPreNewBytes)
+			prc.outputs[1+2*k] = prc.kNew[k]
+			prc.outputs[2+2*k] = prc.vNew[k]
+		}
+		e.prefillChunks = append(e.prefillChunks, prc)
+	}
+	e.prefillLoaded = true
+	loaded = true
+	return nil
+}
+
+func (e *Engine) unloadPrefillChains() error {
+	var firstErr error
+	for i := len(e.prefillChunks) - 1; i >= 0; i-- {
+		if e.prefillChunks[i].chain != nil {
+			if err := e.prefillChunks[i].chain.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			e.prefillChunks[i].chain = nil
+		}
+	}
+	e.prefillChunks = nil
+	e.prefillLoaded = false
+	return firstErr
+}
+
+func (e *Engine) unloadDecodeChains() error {
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for i := len(e.lmHeadChunks) - 1; i >= 0; i-- {
+		if e.lmHeadChunks[i].chain != nil {
+			recordErr(e.lmHeadChunks[i].chain.Close())
+			e.lmHeadChunks[i].chain = nil
+		}
+	}
+	if e.finalNormChain != nil {
+		recordErr(e.finalNormChain.Close())
+		e.finalNormChain = nil
+	}
+	for i := len(e.decodeChunks) - 1; i >= 0; i-- {
+		if e.decodeChunks[i].chain != nil {
+			recordErr(e.decodeChunks[i].chain.Close())
+			e.decodeChunks[i].chain = nil
+		}
+	}
+	e.decodeLoaded = false
+	return firstErr
+}
+
+// loadDecodeChains prepares decode_chunks, optional final_norm_chain, and (when not
+// streaming) lm_head_chunks atomically; on any error it rolls back all already-opened
+// chains in this phase so zero handles remain open.
+func (e *Engine) loadDecodeChains() error {
+	loaded := false
+	defer func() {
+		if !loaded {
+			_ = e.unloadDecodeChains()
+		}
+	}()
+
+	manifest := e.manifest
+	D := manifest.HiddenSize
+	Hkv := manifest.NumKVHeads
+	hd := manifest.HeadDim
+	halfHD := hd / 2
+	ctxLen := manifest.CtxLen
+	P := ctxLen - 1
+	xDecBytes := SurfSpan(D, 1, 1)
+	ropeDecBytes := SurfSpan(halfHD, 1, 1)
+	maskDecBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(Hkv, P, hd)
+	kvNewDecBytes := SurfSpan(Hkv, 1, hd)
+
+	for ci := range e.decodeChunks {
+		dc := &e.decodeChunks[ci]
+		L := dc.ref.LayerCount
+		wantIn := make([]int, 4+2*L)
+		wantIn[0] = xDecBytes
+		wantIn[1] = ropeDecBytes
+		wantIn[2] = ropeDecBytes
+		wantIn[3] = maskDecBytes
+		for k := 0; k < L; k++ {
+			wantIn[4+2*k] = kvCacheBytes
+			wantIn[5+2*k] = kvCacheBytes
+		}
+		wantOut := make([]int, 1+2*L)
+		wantOut[0] = xDecBytes
+		for k := 0; k < L; k++ {
+			wantOut[1+2*k] = kvNewDecBytes
+			wantOut[2+2*k] = kvNewDecBytes
+		}
+		label := fmt.Sprintf("decode_chunks[%d]", ci)
+		pc, err := prepareAndCheckChain(e.tr, manifest.ResolvePath(dc.ref.Chain), e.prepOpts, label, wantIn, wantOut)
+		if err != nil {
+			return err
+		}
+		dc.chain = pc
+	}
+	if manifest.FinalNormChain != "" {
+		pc, err := prepareAndCheckChain(
+			e.tr,
+			manifest.ResolvePath(manifest.FinalNormChain),
+			e.prepOpts,
+			"final_norm_chain",
+			[]int{xDecBytes},
+			[]int{xDecBytes},
+		)
+		if err != nil {
+			return err
+		}
+		e.finalNormChain = pc
+	}
+	if !e.streamLMHead {
+		for ci := range e.lmHeadChunks {
+			ch := &e.lmHeadChunks[ci]
+			outBytes := SurfSpan(ch.ref.VocabCount, 1, 1)
+			label := fmt.Sprintf("lm_head_chunks[%d]", ci)
+			pc, err := prepareAndCheckChain(e.tr, manifest.ResolvePath(ch.ref.Chain), e.prepOpts, label, []int{xDecBytes}, []int{outBytes})
+			if err != nil {
+				return err
+			}
+			ch.chain = pc
+		}
+	}
+	e.decodeLoaded = true
+	loaded = true
+	return nil
+}
+
+func (e *Engine) ensurePrefillPhase() error {
+	if e.prefillLoaded {
+		return nil
+	}
+	t0 := time.Now()
+	if e.decodeLoaded {
+		if err := e.unloadDecodeChains(); err != nil {
+			return fmt.Errorf("unload decode phase for prefill: %w", err)
+		}
+	}
+	if err := e.loadPrefillChains(); err != nil {
+		return fmt.Errorf("load prefill phase: %w", err)
+	}
+	e.phaseSwapDur += time.Since(t0)
+	return nil
+}
+
+func (e *Engine) ensureDecodePhase() error {
+	if e.decodeLoaded {
+		return nil
+	}
+	t0 := time.Now()
+	if e.prefillLoaded {
+		if err := e.unloadPrefillChains(); err != nil {
+			return fmt.Errorf("unload prefill phase for decode: %w", err)
+		}
+	}
+	if err := e.loadDecodeChains(); err != nil {
+		return fmt.Errorf("load decode phase: %w", err)
+	}
+	e.phaseSwapDur += time.Since(t0)
+	return nil
+}
+
+func (e *Engine) ensureLMHeadChunkLoaded(ci int) error {
+	ch := &e.lmHeadChunks[ci]
+	if ch.chain != nil {
+		return nil
+	}
+	t0 := time.Now()
+	xDecBytes := SurfSpan(e.manifest.HiddenSize, 1, 1)
+	outBytes := SurfSpan(ch.ref.VocabCount, 1, 1)
+	label := fmt.Sprintf("lm_head_chunks[%d]", ci)
+
+	evictOne := func() (bool, error) {
+		// Evict the resident lm_head chunk furthest from ci so ping-pong sweeps keep neighbors warm.
+		bestIdx := -1
+		bestDist := -1
+		for j := range e.lmHeadChunks {
+			if j == ci || e.lmHeadChunks[j].chain == nil {
+				continue
+			}
+			d := j - ci
+			if d < 0 {
+				d = -d
+			}
+			if d > bestDist {
+				bestDist = d
+				bestIdx = j
+			}
+		}
+		if bestIdx < 0 {
+			return false, nil
+		}
+		err := e.lmHeadChunks[bestIdx].chain.Close()
+		e.lmHeadChunks[bestIdx].chain = nil
+		return true, err
+	}
+
+	openCount := 0
+	for j := range e.lmHeadChunks {
+		if e.lmHeadChunks[j].chain != nil {
+			openCount++
+		}
+	}
+	for openCount >= e.maxResidentLMHead && openCount > 0 {
+		evicted, err := evictOne()
+		if err != nil {
+			return fmt.Errorf("evict lm_head chunk for %s: %w", label, err)
+		}
+		if !evicted {
+			break
+		}
+		openCount--
+	}
+
+	for {
+		pc, err := prepareAndCheckChain(e.tr, e.manifest.ResolvePath(ch.ref.Chain), e.prepOpts, label, []int{xDecBytes}, []int{outBytes})
+		if err == nil {
+			ch.chain = pc
+			e.lmHeadSwapDur += time.Since(t0)
+			return nil
+		}
+		if errors.Is(err, syscall.ENOSPC) {
+			evicted, evErr := evictOne()
+			if evErr != nil {
+				return fmt.Errorf("evict lm_head chunk after ENOSPC for %s: %w", label, evErr)
+			}
+			if evicted {
+				if e.maxResidentLMHead > 1 {
+					e.maxResidentLMHead--
+				}
+				continue
+			}
+		}
+		return err
+	}
 }
 
 // Manifest returns the loaded ModelManifest.
@@ -748,6 +1114,11 @@ func (e *Engine) PrefillStep(tokens []int32) ([]byte, error) {
 		return nil, fmt.Errorf("prefill step at pos=%d width=%d exceeds ctx_len=%d", e.pos, Wp, e.manifest.CtxLen)
 	}
 
+	if err := e.ensurePrefillPhase(); err != nil {
+		return nil, err
+	}
+
+	tExec := time.Now()
 	p0 := e.pos
 	P := e.manifest.CtxLen - 1
 	Ppre := e.manifest.CtxLen - Wp
@@ -779,6 +1150,7 @@ func (e *Engine) PrefillStep(tokens []int32) ([]byte, error) {
 		}
 		curIn, curOut = curOut, curIn
 	}
+	e.prefillExecDur += time.Since(tExec)
 
 	e.pos += Wp
 	return curIn, nil
@@ -794,7 +1166,11 @@ func (e *Engine) DecodeLayersStep(tokenID int32) ([]byte, error) {
 	if e.pos >= e.manifest.CtxLen {
 		return nil, fmt.Errorf("decode step at pos=%d exceeds ctx_len=%d", e.pos, e.manifest.CtxLen)
 	}
+	if err := e.ensureDecodePhase(); err != nil {
+		return nil, err
+	}
 
+	tLayers := time.Now()
 	pos := e.pos
 	P := e.manifest.CtxLen - 1
 
@@ -821,6 +1197,7 @@ func (e *Engine) DecodeLayersStep(tokenID int32) ([]byte, error) {
 		}
 		curIn, curOut = curOut, curIn
 	}
+	e.decodeLayersDur += time.Since(tLayers)
 
 	e.pos++
 	return curIn, nil
@@ -832,8 +1209,12 @@ func (e *Engine) ComputeLogits(xHidden []byte) ([]float32, error) {
 	if e == nil || e.closed {
 		return nil, errors.New("engine is closed")
 	}
+	if err := e.ensureDecodePhase(); err != nil {
+		return nil, err
+	}
 	normed := xHidden
 	if e.finalNormChain != nil {
+		tFN := time.Now()
 		// Pick the ping-pong buffer not aliasing xHidden.
 		dst := e.xBufB
 		if len(xHidden) > 0 && &xHidden[0] == &e.xBufB[0] {
@@ -844,16 +1225,31 @@ func (e *Engine) ComputeLogits(xHidden []byte) ([]float32, error) {
 		if _, err := e.finalNormChain.StepInto(e.finalNormIn, e.finalNormOut); err != nil {
 			return nil, fmt.Errorf("final_norm_chain step: %w", err)
 		}
+		e.finalNormDur += time.Since(tFN)
 		normed = dst
 	}
 
-	for ci := range e.lmHeadChunks {
+	nLM := len(e.lmHeadChunks)
+	reverse := e.streamLMHead && e.lmHeadReverse
+	for step := 0; step < nLM; step++ {
+		ci := step
+		if reverse {
+			ci = nLM - 1 - step
+		}
+		if err := e.ensureLMHeadChunkLoaded(ci); err != nil {
+			return nil, err
+		}
 		ch := &e.lmHeadChunks[ci]
 		ch.inputs[0] = normed
+		tExec := time.Now()
 		if _, err := ch.chain.StepInto(ch.inputs, ch.outs); err != nil {
 			return nil, fmt.Errorf("lm_head_chunks[%d] step: %w", ci, err)
 		}
+		e.lmHeadExecDur += time.Since(tExec)
 		UnpackLMHeadChunk(e.logits, ch.outBuf, ch.ref.VocabStart, ch.ref.VocabCount)
+	}
+	if e.streamLMHead && nLM > 1 {
+		e.lmHeadReverse = !e.lmHeadReverse
 	}
 	return e.logits, nil
 }
@@ -923,17 +1319,32 @@ func (e *Engine) Generate(
 		PrefillTokens: len(promptTokens),
 	}
 
+	e.prefillExecDur = 0
+	e.decodeLayersDur = 0
+	e.finalNormDur = 0
+	e.lmHeadExecDur = 0
+	e.lmHeadSwapDur = 0
+	e.phaseSwapDur = 0
+
 	tPrefill := time.Now()
 	logits, err := e.PrefillPrompt(promptTokens)
 	if err != nil {
 		return res, err
 	}
 	res.PrefillMS = float64(time.Since(tPrefill).Nanoseconds()) / 1e6
+	res.PrefillExecMS = float64(e.prefillExecDur.Nanoseconds()) / 1e6
+	res.PhaseSwapMS = float64(e.phaseSwapDur.Nanoseconds()) / 1e6
 
 	if cfg.MaxTokens == 0 {
 		res.StopReason = "max_tokens"
 		return res, nil
 	}
+
+	// Reset decode-phase accumulators so component breakdown measures decodeSteps cleanly.
+	e.decodeLayersDur = 0
+	e.finalNormDur = 0
+	e.lmHeadExecDur = 0
+	e.lmHeadSwapDur = 0
 
 	rng := rand.New(rand.NewSource(cfg.Seed))
 	sd := e.tok.NewStreamDecoder(true)
@@ -1006,6 +1417,10 @@ func (e *Engine) Generate(
 	res.DecodeTokens = len(res.GeneratedTokens)
 	res.DecodeSteps = decodeSteps
 	res.DecodeMS = float64(decodeDur.Nanoseconds()) / 1e6
+	res.DecodeLayersMS = float64(e.decodeLayersDur.Nanoseconds()) / 1e6
+	res.FinalNormMS = float64(e.finalNormDur.Nanoseconds()) / 1e6
+	res.LMHeadExecMS = float64(e.lmHeadExecDur.Nanoseconds()) / 1e6
+	res.LMHeadSwapMS = float64(e.lmHeadSwapDur.Nanoseconds()) / 1e6
 	if decodeSteps > 0 && res.DecodeMS > 0 {
 		res.DecodeMSPerTok = res.DecodeMS / float64(decodeSteps)
 		res.DecodeTokS = 1000.0 / res.DecodeMSPerTok
