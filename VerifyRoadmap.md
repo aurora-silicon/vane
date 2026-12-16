@@ -184,9 +184,21 @@ Every lazy shortcut is closed by a minimal mechanical check in `nix flake check`
 
   - **Verification totals:** `4,139/4,249` axiom-clean theorems (`vane-audit`), `1,100/1,100` Lean tests, `66/66` spec pins, `190/190` ORT FP16 differential tests.
 
-### Future Milestones — Real-Model-Driven Op Expansion (Upcoming)
+### Milestone 9 — LLM Decoder Foundations (`Neg`, `RMSNormalization`, `> 3` Inputs, 1-Block Quantized Decoder) — **Completed** (`f39d104`, `788cef8`, M9.2)
+- **M9.1a (`f39d104`, pure Lane A):** Lifted the `> 3` runtime input cap in `Vane/Spec/OnnxGraphSem.lean` (`extractOnnxInputSpecs` accepts any `≥ 1` static-shape FP16 runtime inputs), added `evalOnnxNeg` (opset ≥ 6, 4D/3D/2D) and `evalOnnxRmsNorm` (opset ≥ 23, 2 inputs `[X, Scale]`, `axis`, `epsilon`, `stash_type = 1`) via the exact 6-step ANE CoreIR composition, wired `evalOnnxGraphLlm` into `evalOnnxBytes`, and refreshed the single closure hash in `Test/Audit.lean`.
+- **M9.1b (`788cef8`, pure Lane B):** Added `lowerNeg` and `lowerRmsNorm` in `Vane/Frontend/Lower.lean`, proved `lowerNeg_sim` and `lowerRmsNorm_sim` unbroken into `compileOnnxBytes_e2e_sound` (`0 sorry`, standard axioms only), bringing `compile-onnx` to **31 E2E-verified ONNX ops**, and added `Test/OnnxLlm.lean` covering `Neg`, `RMSNormalization`, 6-input/3-output packed & partitioned chains, and compact 1-block quantized LLM decoders in both prefill (`W > 1`) and decode (`W = 1`, 4D `M = 1` batched `MatMul`) modes.
+- **M9.2 (ORT Diff Tests, Live H17 Silicon Verification & Evidence):**
+  - Extended `tests/ort_diff_test.py` with multi-output / `from:packed` support and 19 new tests (`Neg` 4D/3D/2D + edge FP16 values at 0 ULP, opset-23 `RMSNormalization` 11/11 tests directly vs ORT 1.27.1 FP16 at `max_ulp <= 2`, 6-input/3-output packed & 2-stage partitioned graphs, and compact 1-block quantized LLM decoder Prefill `W=8, P=4` & Decode `W=1, P=8`), reaching **`209/209` PASS** across `h16` and `h17`.
+  - Verified live on **MacBook Neo (H17, Linux `7.3.0-neo-aurora-wip-audio-dcp-s2r-integ-fresh`, `/dev/accel/accel0`, `accel/ane` ABI v3)** with `vane-runner run-chain --in-place --warmup 5 --runs 20 --max-ulp 0` across both 1-block quantized (`INT4` + `PAL4`) LLM decoder bundles (`D=128, H_q=4, H_kv=2, d_h=32, MLP=128`, 6 runtime inputs via `from:packed` + `512 B` `constants.bin`, 3 outputs `[y, k_new, v_new]`, `verification=semantic`, `vane validate --check-tasks` PASS, **0 ANE kernel warnings/errors** in `dmesg`):
+    - **Prefill (`W=16, P=16, T=32`):** 1 stage / **93 H17 tasks**, `137,383 B` HWX, median **`0.176 ms`** (`min 0.103`, `p95 0.300`), **`0 / 16,384 B` diffs (`0 ULP`)** vs `vane sim-hwx` across `[y, k_new, v_new]` (`max_abs <= 0.000977` vs ORT FP16).
+    - **Decode (`W=1, P=15, ctx=16`, 4D `M=1` batched `MatMul`):** 1 stage / **89 H17 tasks**, `137,383 B` HWX, median **`0.124 ms`** (`min 0.101`, `p95 0.226`), **`0 / 12,288 B` diffs (`0 ULP`)** vs `vane sim-hwx` across `[y, k_new, v_new]` (`max_abs <= 0.000977` vs ORT FP16).
+  - **Verification totals:** `4,203/4,313` axiom-clean theorems (`vane-audit`), `1,110/1,110` Lean tests, `66/66` spec pins, `209/209` ORT FP16 differential tests.
+
+### Future Milestones — Real-Model-Driven Expansion (Upcoming)
 - **Milestone 7.5:** Raw tokens-first `timm` ViT/DeiT ONNX export layout-lifting without requiring channels-first `[1, D, 1, S]` graph rewriting at export time.
-- Pick the next concrete target model (e.g., U-Net / camera-denoise, or LLM decoder blocks with `RMSNorm` / KV-cache), list only the ops it actually needs, and repeat Lane A → Lane B one op at a time without breaking `compileOnnxBytes_e2e_sound` or adding speculative ops.
+- **Milestone 10 — End-to-End `SmolLM2-135M-Instruct` on H17:** Full 30-layer quantized (`INT4`/`PAL4`) Llama-family LLM (`D=576, H_q=9, H_kv=3, d_h=64, MLP=1536, vocab=49152`) compiled via `vane compile-onnx` with chunked prefill + host slot-write KV cache and a zero-dependency pure-Go runtime (`cmd/vane-llm` + `internal/tokenizer`), verified `0 ULP` vs `vane sim-hwx` on live H17 silicon.
+- **Milestone 11 — End-to-End `Qwen2.5-0.5B-Instruct` on H17:** Full 24-layer quantized (`INT4`/`PAL4`) Qwen2.5 LLM (`D=896, H_q=14, H_kv=2, d_h=64, MLP=4864, QKV bias, vocab=151936`) on `cmd/vane-llm` + `vane compile-onnx`, verified `0 ULP` vs `vane sim-hwx` on live H17 silicon.
+- Repeat Lane A → Lane B only for ops concretely needed by each target model, without breaking `compileOnnxBytes_e2e_sound` or adding speculative ops.
 
 ---
 

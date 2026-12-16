@@ -170,6 +170,26 @@ private def testRmsNormShapesAndEps (_ : Unit) : Except String Unit := do
     #[sc4W] #[n4AxNeg1]
   checkOnnxConcurrent0Ulp "rms_4d_axneg1_eps0" (pbWrapModel 23 g4AxNeg1) #[[1, 16, 2, 8]] #[x4] [1, 16, 2, 8]
 
+  -- 4D [1, 16, 2, 1] W=1 axis=1 (Scale=[16, 1, 1], exercises W=1 C-axis reduction)
+  let d4w1 ← dimsOfShape! "rms_4d_w1" [1, 16, 2, 1]
+  let x4w1 := mkSurfacePattern d4w1 18 neNormFp16Vals
+  let n4w1 := pbNode "RMSNormalization" "rms_4d_w1" #["x", "scale"] #["y"] #[pbAttrInt "axis" 1]
+  let g4w1 := pbGraph "rms_4d_w1" #[pbVITyped "x" #[1, 16, 2, 1]] #[pbVITyped "y" #[1, 16, 2, 1]]
+    #[sc4Ch] #[n4w1]
+  checkOnnxConcurrent0Ulp "rms_4d_w1_ax1" (pbWrapModel 23 g4w1) #[[1, 16, 2, 1]] #[x4w1] [1, 16, 2, 1]
+
+  -- 4D [1, 4, 2, 8] axis=-1 with runtime [1, 8] Scale (exercises 4D emitLayerNormParamBridge)
+  let d4rt ← dimsOfShape! "rms_4d_rt" [1, 4, 2, 8]
+  let x4rt := mkSurfacePattern d4rt 19 neNormFp16Vals
+  let dScRt ← dimsOfShape! "rms_rt_sc" [1, 8]
+  let scRtSurf := mkSurfacePattern dScRt 14 posFp16Vals
+  let n4rt := pbNode "RMSNormalization" "rms_4d_rt" #["x", "scale"] #["y"] #[pbAttrInt "axis" (-1)]
+  let g4rt := pbGraph "rms_4d_rt_scale"
+    #[pbVITyped "x" #[1, 4, 2, 8], pbVITyped "scale" #[1, 8]]
+    #[pbVITyped "y" #[1, 4, 2, 8]] #[] #[n4rt]
+  checkOnnxConcurrent0Ulp "rms_4d_rt_scale" (pbWrapModel 23 g4rt)
+    #[[1, 4, 2, 8], [1, 8]] #[x4rt, scRtSurf] [1, 4, 2, 8]
+
   -- 3D [2, 4, 8] axis=-1 (FP16 initializer Scale=[8], default axis=-1 & eps=1e-5)
   let d3 ← dimsOfShape! "rms_3d" [2, 4, 8]
   let x3 := mkSurfacePattern d3 13 neNormFp16Vals
@@ -178,8 +198,6 @@ private def testRmsNormShapesAndEps (_ : Unit) : Except String Unit := do
   checkOnnxConcurrent0Ulp "rms_3d_axneg1" (pbWrapModel 23 g3) #[[2, 4, 8]] #[x3] [2, 4, 8]
 
   -- 3D [2, 4, 8] axis=-1 with runtime [1, 8] Scale (exercises emitLayerNormParamBridge)
-  let dScRt ← dimsOfShape! "rms_3d_rt_sc" [1, 8]
-  let scRtSurf := mkSurfacePattern dScRt 14 posFp16Vals
   let g3Rt := pbGraph "rms_3d_rt_scale"
     #[pbVITyped "x" #[2, 4, 8], pbVITyped "scale" #[1, 8]]
     #[pbVITyped "y" #[2, 4, 8]] #[] #[n3]
@@ -239,6 +257,11 @@ private def testRmsNormNegative (_ : Unit) : Except String Unit := do
   let nNanEps := pbNode "RMSNormalization" "rms_naneps" #["x", "scale"] #["y"] #[pbAttrFloat "epsilon" nanF]
   let gNanEps := pbGraph "rms_naneps" #[pbVITyped "x" #[1, 4, 8]] #[pbVITyped "y" #[1, 4, 8]] #[sc8] #[nNanEps]
   expectOnnxReject "rms_naneps" (pbWrapModel 23 gNanEps) #[x3] "NaN epsilon"
+
+  -- 7. Reject FP16-overflowing epsilon (1e5 > 65504.0)
+  let nBigEps := pbNode "RMSNormalization" "rms_bigeps" #["x", "scale"] #["y"] #[pbAttrFloat "epsilon" 1e5]
+  let gBigEps := pbGraph "rms_bigeps" #[pbVITyped "x" #[1, 4, 8]] #[pbVITyped "y" #[1, 4, 8]] #[sc8] #[nBigEps]
+  expectOnnxReject "rms_bigeps" (pbWrapModel 23 gBigEps) #[x3] "FP16-overflowing epsilon=1e5"
 
 -- ============================================================================
 -- 3. > 3 Runtime Inputs (6 Inputs) + Multi-Output (3 Outputs), Single & Partitioned

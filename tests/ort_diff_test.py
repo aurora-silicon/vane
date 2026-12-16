@@ -43,6 +43,11 @@ supported v3 operator and real pinned model:
     static Gemm (transB=1), fused Conv+Relu / Conv+Gelu / 1-op pal4 Conv+HardSigmoid(0.25),
     non-fused INT8 Conv+HardSigmoid(0.25), subnormal FP16 scale (scalePexp > 0), SOK
     Cout=768 > 512, and compact 1-block quantized channels-first ViT (INT8, INT4, PAL4)
+  - LLM foundations (M9): Neg (4D/3D/2D + edge FP16 values, 0 ULP bit-exact vs ORT),
+    RMSNormalization (opset 23, 4D axis=1/-1, 3D init+runtime Scale, 2D [1,C] & [M,K],
+    eps=1e-5 & 0.0), >3 runtime inputs (6 inputs) + 3-output packed/partitioned graphs,
+    and compact 1-block quantized LLM decoder (Prefill W>1 & Decode W=1 with 4D M=1
+    batched MatMul, RMSNorm, RoPE, KV-cache append, 2:1 GQA, causal mask, INT4/PAL4 SwiGLU)
 """
 
 from __future__ import annotations
@@ -374,16 +379,16 @@ def run_ort(model_path: Path, feeds: dict[str, np.ndarray]) -> List[np.ndarray]:
     return [np.asarray(y, dtype="<f2") for y in sess.run(None, feeds)]
 
 
-def run_vane(
+def run_vane_multi(
     vane_bin: Path,
     model_path: Path,
     target: str,
     inputs: Sequence[np.ndarray],
-    out_shape: Sequence[int],
+    out_shapes: Sequence[Sequence[int]],
     work_dir: Path,
     *,
     partition: Optional[str] = None,
-) -> Tuple[np.ndarray, dict]:
+) -> Tuple[List[np.ndarray], dict]:
     out_dir = work_dir / f"bundle_{target}"
     compile_cmd = [
         str(vane_bin),
@@ -468,6 +473,13 @@ def run_vane(
                         sbytes = graph_in_bytes[int(slot["index"])]
                     elif skind == "stage":
                         sbytes = resolve_stage_output(slot["stage"], int(slot.get("output", 0)))
+                    elif skind == "const":
+                        off = int(slot["offset"])
+                        nb = int(slot["bytes"])
+                        assert 0 <= off and nb >= 0 and off + nb <= len(constants_bytes), (
+                            f"stage {st_name} input[{in_idx}] packed const slice [{off}, {off + nb}) out of bounds"
+                        )
+                        sbytes = constants_bytes[off : off + nb]
                     else:
                         raise AssertionError(f"unsupported packed slot source: {slot}")
                     dst_off = int(slot["dst_offset"])
@@ -494,9 +506,162 @@ def run_vane(
         stage_outputs[st_name] = out_path.read_bytes()
 
     chain_outs = chain.get("outputs", [])
-    assert len(chain_outs) == 1, f"expected 1 chain output, got {chain_outs}"
-    final_bytes = resolve_stage_output(chain_outs[0]["stage"], int(chain_outs[0].get("output", 0)))
-    return unpack_surface(final_bytes, out_shape), chain
+    assert len(chain_outs) == len(out_shapes), (
+        f"expected {len(out_shapes)} chain outputs, got {len(chain_outs)}: {chain_outs}"
+    )
+    unpacked = [
+        unpack_surface(resolve_stage_output(co["stage"], int(co.get("output", 0))), sh)
+        for co, sh in zip(chain_outs, out_shapes)
+    ]
+    return unpacked, chain
+
+
+def run_vane(
+    vane_bin: Path,
+    model_path: Path,
+    target: str,
+    inputs: Sequence[np.ndarray],
+    out_shape: Sequence[int],
+    work_dir: Path,
+    *,
+    partition: Optional[str] = None,
+) -> Tuple[np.ndarray, dict]:
+    ys, chain = run_vane_multi(
+        vane_bin, model_path, target, inputs, [out_shape], work_dir, partition=partition
+    )
+    return ys[0], chain
+
+
+def verify_case_multi(
+    label: str,
+    vane_bin: Path,
+    model_bytes: Optional[bytes],
+    model_file: Optional[Path],
+    feeds: List[Tuple[str, np.ndarray]],
+    out_shapes: Sequence[Sequence[int]],
+    *,
+    bit_exact: bool = False,
+    max_ulp_limit: Optional[int] = None,
+    max_abs_limit: Optional[float] = None,
+    rmse_limit: Optional[float] = None,
+    check_top1: bool = False,
+    expect_non_nan_flag: Optional[bool] = None,
+    expect_constants: Optional[bool] = None,
+    expect_packed_inputs: Optional[bool] = None,
+    expect_stages: Optional[int] = None,
+    partition: Optional[str] = None,
+    targets: Sequence[str] = ("h16", "h17"),
+) -> str:
+    with tempfile.TemporaryDirectory(prefix="vane_ort_diff_") as td:
+        work = Path(td)
+        if model_file is not None:
+            mpath = model_file
+        else:
+            assert model_bytes is not None
+            mpath = work / "model.onnx"
+            mpath.write_bytes(model_bytes)
+
+        ort_outs = run_ort(mpath, {k: v for k, v in feeds})
+        assert len(ort_outs) == len(out_shapes), (
+            f"{label}: expected {len(out_shapes)} ORT outputs, got {len(ort_outs)}"
+        )
+        for oi, (oy, sh) in enumerate(zip(ort_outs, out_shapes)):
+            assert list(oy.shape) == list(sh), f"{label}: ORT out[{oi}] shape {oy.shape} != {sh}"
+
+        prev_ys: Optional[List[np.ndarray]] = None
+        summary = ""
+        for tgt in targets:
+            vane_ys, chain = run_vane_multi(
+                vane_bin, mpath, tgt, [v for _, v in feeds], out_shapes, work, partition=partition
+            )
+            if expect_non_nan_flag is not None:
+                got_flag = bool(chain.get("requires_non_nan_inputs"))
+                if got_flag != expect_non_nan_flag:
+                    raise AssertionError(
+                        f"{label}/{tgt}: requires_non_nan_inputs={got_flag}, expected {expect_non_nan_flag}"
+                    )
+            if expect_constants is not None:
+                has_const = bool(chain.get("constants")) and int(chain.get("constants_bytes", 0)) > 0
+                if has_const != expect_constants:
+                    raise AssertionError(
+                        f"{label}/{tgt}: constants present={has_const}, expected {expect_constants}"
+                    )
+            if expect_packed_inputs is not None:
+                has_packed = any(
+                    src.get("from") == "packed"
+                    for st in chain.get("stages", [])
+                    for src in st.get("inputs", [])
+                )
+                if has_packed != expect_packed_inputs:
+                    raise AssertionError(
+                        f"{label}/{tgt}: packed inputs present={has_packed}, expected {expect_packed_inputs}"
+                    )
+            if expect_stages is not None:
+                n_st = len(chain.get("stages", []))
+                if n_st != expect_stages:
+                    raise AssertionError(f"{label}/{tgt}: stage count {n_st} != expected {expect_stages}")
+            if prev_ys is not None:
+                for oi, (py, vy) in enumerate(zip(prev_ys, vane_ys)):
+                    if not np.array_equal(py.view(np.uint16), vy.view(np.uint16)):
+                        raise AssertionError(f"{label}: h16 vs h17 output[{oi}] mismatch")
+            prev_ys = vane_ys
+
+            parts: List[str] = []
+            for oi, (vane_y, ort_y) in enumerate(zip(vane_ys, ort_outs)):
+                tag = f"out{oi} " if len(out_shapes) > 1 else ""
+                if bit_exact:
+                    au = vane_y.view(np.uint16)
+                    bu = ort_y.view(np.uint16)
+                    # ORT CPU Relu(-0.0) preserves -0.0 (0x8000) whereas IEEE maximum(+0.0, x)
+                    # and ANE neRelu canonicalize -0.0 -> +0.0 (0x0000). Assert exact bit equality
+                    # everywhere except that exact zero-sign canonicalization (vane=0x0000, ort=0x8000).
+                    mismatch = (au != bu) & ~((au == 0x0000) & (bu == 0x8000))
+                    if np.any(mismatch):
+                        diff_idx = np.argwhere(mismatch)[0]
+                        t = tuple(int(i) for i in diff_idx)
+                        raise AssertionError(
+                            f"{label}/{tgt} out[{oi}]: 0-ULP bit mismatch at {t}: vane=0x{int(au[t]):04x} ort=0x{int(bu[t]):04x}"
+                        )
+                    neg_zero_canon = int(np.sum((au == 0x0000) & (bu == 0x8000)))
+                    parts.append(
+                        f"{tag}0 ULP bit-exact ({neg_zero_canon} -0.0->+0.0 canon)"
+                        if neg_zero_canon
+                        else f"{tag}bit-exact (0 ULP)"
+                    )
+                else:
+                    if np.any(~np.isfinite(vane_y)) or np.any(~np.isfinite(ort_y)):
+                        raise AssertionError(f"{label}/{tgt} out[{oi}]: non-finite output detected")
+                    diff = np.abs(vane_y.astype(np.float32) - ort_y.astype(np.float32))
+                    max_abs = float(np.max(diff))
+                    mean_abs = float(np.mean(diff))
+                    rmse = float(np.sqrt(np.mean(diff * diff)))
+                    ulp = max_fp16_ulp(vane_y, ort_y)
+                    if max_ulp_limit is not None and ulp > max_ulp_limit:
+                        raise AssertionError(
+                            f"{label}/{tgt} out[{oi}]: max_ulp={ulp} > limit {max_ulp_limit} (max_abs={max_abs:.6g})"
+                        )
+                    if max_abs_limit is not None and max_abs > max_abs_limit:
+                        raise AssertionError(
+                            f"{label}/{tgt} out[{oi}]: max_abs={max_abs:.6g} > limit {max_abs_limit} (rmse={rmse:.6g}, ulp={ulp})"
+                        )
+                    if rmse_limit is not None and rmse > rmse_limit:
+                        raise AssertionError(
+                            f"{label}/{tgt} out[{oi}]: rmse={rmse:.6g} > limit {rmse_limit} (max_abs={max_abs:.6g})"
+                        )
+                    if check_top1:
+                        ort_top1 = int(np.argmax(ort_y))
+                        vane_top1 = int(np.argmax(vane_y))
+                        if ort_top1 != vane_top1:
+                            raise AssertionError(
+                                f"{label}/{tgt} out[{oi}]: top-1 mismatch vane={vane_top1} != ort={ort_top1}"
+                            )
+                        parts.append(f"{tag}max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}, top1={vane_top1}")
+                    elif len(out_shapes) > 1:
+                        parts.append(f"{tag}max_abs={max_abs:.4g}, mean_abs={mean_abs:.4g}, max_ulp={ulp}")
+                    else:
+                        parts.append(f"{tag}max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}")
+            summary = " | ".join(parts)
+        return summary
 
 
 def verify_case(
@@ -517,80 +682,222 @@ def verify_case(
     partition: Optional[str] = None,
     targets: Sequence[str] = ("h16", "h17"),
 ) -> str:
-    with tempfile.TemporaryDirectory(prefix="vane_ort_diff_") as td:
-        work = Path(td)
-        if model_file is not None:
-            mpath = model_file
+    return verify_case_multi(
+        label,
+        vane_bin,
+        model_bytes,
+        model_file,
+        feeds,
+        [out_shape],
+        bit_exact=bit_exact,
+        max_ulp_limit=max_ulp_limit,
+        max_abs_limit=max_abs_limit,
+        rmse_limit=rmse_limit,
+        check_top1=check_top1,
+        expect_non_nan_flag=expect_non_nan_flag,
+        expect_constants=expect_constants,
+        partition=partition,
+        targets=targets,
+    )
+
+
+def _quantize_sym_per_ch(w_raw: np.ndarray, qmax: int) -> Tuple[np.ndarray, np.ndarray]:
+    w_f32 = np.asarray(w_raw, dtype=np.float32)
+    cout = w_f32.shape[0]
+    flat = w_f32.reshape(cout, -1)
+    absmax = np.max(np.abs(flat), axis=1)
+    scales_f32 = np.maximum(absmax / float(qmax), 2.0 ** -10)
+    scales_f16 = _canon_ne_norm(scales_f32.astype("<f2"))
+    q = np.clip(np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax).astype(np.int16)
+    return q.reshape(w_f32.shape), scales_f16
+
+
+def _palettize_k(w_raw: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
+    flat = np.asarray(w_raw, dtype=np.float32).ravel()
+    qs = np.linspace(0.0, 1.0, k)
+    centers = np.quantile(flat, qs).astype(np.float32)
+    for _ in range(8):
+        idx = np.argmin(np.abs(flat[:, None] - centers[None, :]), axis=1)
+        for c in range(k):
+            mask = idx == c
+            if np.any(mask):
+                centers[c] = float(np.mean(flat[mask]))
+    cb_f16 = _canon_ne_norm(centers.astype("<f2"))
+    idx = np.argmin(np.abs(flat[:, None] - cb_f16.astype(np.float32)[None, :]), axis=1).astype(np.uint8)
+    return cb_f16, idx.reshape(w_raw.shape)
+
+
+def build_llm_decoder_1block_onnx(
+    rng: np.random.Generator,
+    *,
+    d_model: int,
+    h_q: int,
+    h_kv: int,
+    mlp_dim: int,
+    w_len: int,
+    p_len: int,
+    graph_name: str = "llm_decoder_1block",
+) -> bytes:
+    """Build a compact 1-block quantized (INT4 + PAL4) channels-first LLM decoder ONNX (opset 23).
+
+    Inputs (6): x [1,D,1,W], cos [1,1,d_h/2,W], sin [1,1,d_h/2,W],
+                mask [1,1,W,P+W], k_cache [1,H_kv,P,d_h], v_cache [1,H_kv,P,d_h].
+    Outputs (3): y [1,D,1,W], k_new [1,H_kv,P+W,d_h], v_new [1,H_kv,P+W,d_h].
+    """
+    assert d_model % h_q == 0 and h_q % h_kv == 0
+    head_dim = d_model // h_q
+    assert head_dim % 2 == 0
+    half_d = head_dim // 2
+    kv_dim = h_kv * head_dim
+    gqa_rep = h_q // h_kv
+    t_len = p_len + w_len
+
+    conv1x1 = [
+        _pb_attr_ints("kernel_shape", [1, 1]),
+        _pb_attr_ints("strides", [1, 1]),
+        _pb_attr_ints("pads", [0, 0, 0, 0]),
+    ]
+    inits: List[Tuple[str, np.ndarray]] = [
+        ("attn_scale", _canon_ne_norm(np.array([head_dim ** -0.5], dtype="<f2"))),
+    ]
+    extra: List[bytes] = [
+        _pb_tensor_i64("c0", [0]),
+        _pb_tensor_i64("c1", [1]),
+        _pb_tensor_i64("c_half", [half_d]),
+        _pb_tensor_i64("c_hd", [head_dim]),
+        _pb_tensor_i64("ax1", [1]),
+        _pb_tensor_i64("ax2", [2]),
+        _pb_tensor_i64("sh_qh", [1, h_q, head_dim, w_len]),
+        _pb_tensor_i64("sh_kvh", [1, h_kv, head_dim, w_len]),
+        _pb_tensor_i64("sh_flat", [1, d_model, 1, w_len]),
+    ] + [_pb_tensor_i64(f"hidx_{i}", [i]) for i in range(h_kv + 1)]
+    nodes: List[bytes] = []
+
+    def _emit_cf_rmsnorm(pfx: str, inp: str, out: str) -> None:
+        sc = _canon_ne_norm(rng.uniform(0.75, 1.25, size=(d_model,)))
+        inits.append((f"{pfx}_sc", sc))
+        nodes.extend([
+            _pb_node("Transpose", f"{pfx}_trin", [inp], [f"{pfx}_tin"], [_pb_attr_ints("perm", [0, 2, 3, 1])]),
+            _pb_node("RMSNormalization", f"{pfx}_rms", [f"{pfx}_tin", f"{pfx}_sc"], [f"{pfx}_n"],
+                     [_pb_attr_int("axis", -1), _pb_attr_float("epsilon", 1e-5)]),
+            _pb_node("Transpose", f"{pfx}_trout", [f"{pfx}_n"], [out], [_pb_attr_ints("perm", [0, 3, 1, 2])]),
+        ])
+
+    def _emit_quant_conv1x1(pfx: str, inp: str, out: str, cout: int, cin: int, fmt: str) -> None:
+        scale_lim = 0.6 / np.sqrt(float(cin))
+        w_raw = rng.uniform(-scale_lim, scale_lim, size=(cout, cin, 1, 1))
+        w_nm = f"{pfx}_w"
+        if fmt == "int4":
+            q, s = _quantize_sym_per_ch(w_raw, 7)
+            extra.append(_pb_tensor_quant_raw(f"{pfx}_wq", ONNX_INT4, [cout, cin, 1, 1],
+                                              _pack_4bit_nibbles(_signed4_to_nibbles(q))))
+            inits.append((f"{pfx}_ws", s))
+            nodes.append(_pb_dequant_node(f"{pfx}_deq", f"{pfx}_wq", f"{pfx}_ws", w_nm, axis=0))
+        elif fmt == "pal4":
+            cb, idx = _palettize_k(w_raw, 16)
+            inits.append((f"{pfx}_cb", cb))
+            extra.append(_pb_tensor_quant_raw(f"{pfx}_iq", ONNX_UINT4, [cout, cin, 1, 1], _pack_4bit_nibbles(idx)))
+            nodes.append(_pb_cast_i64_node(f"{pfx}_cast", f"{pfx}_iq", f"{pfx}_i64"))
+            nodes.append(_pb_gather_node(f"{pfx}_gath", f"{pfx}_cb", f"{pfx}_i64", w_nm, axis=0))
         else:
-            assert model_bytes is not None
-            mpath = work / "model.onnx"
-            mpath.write_bytes(model_bytes)
+            raise ValueError(fmt)
+        nodes.append(_pb_node("Conv", f"{pfx}_conv", [inp, w_nm], [out], conv1x1))
 
-        ort_outs = run_ort(mpath, {k: v for k, v in feeds})
-        assert len(ort_outs) == 1, f"{label}: expected 1 ORT output, got {len(ort_outs)}"
-        ort_y = ort_outs[0]
-        assert list(ort_y.shape) == list(out_shape), f"{label}: ORT shape {ort_y.shape} != {out_shape}"
+    def _emit_rope(pfx: str, inp: str, out: str) -> None:
+        nodes.extend([
+            _pb_node("Slice", f"{pfx}_s0", [inp, "c0", "c_half", "ax2", "c1"], [f"{pfx}_lo"]),
+            _pb_node("Slice", f"{pfx}_s1", [inp, "c_half", "c_hd", "ax2", "c1"], [f"{pfx}_hi"]),
+            _pb_node("Neg", f"{pfx}_neg", [f"{pfx}_hi"], [f"{pfx}_nhi"]),
+            _pb_node("Mul", f"{pfx}_m1", [f"{pfx}_lo", "cos"], [f"{pfx}_lc"]),
+            _pb_node("Mul", f"{pfx}_m2", [f"{pfx}_nhi", "sin"], [f"{pfx}_ns"]),
+            _pb_node("Add", f"{pfx}_a1", [f"{pfx}_lc", f"{pfx}_ns"], [f"{pfx}_rlo"]),
+            _pb_node("Mul", f"{pfx}_m3", [f"{pfx}_hi", "cos"], [f"{pfx}_hc"]),
+            _pb_node("Mul", f"{pfx}_m4", [f"{pfx}_lo", "sin"], [f"{pfx}_ls"]),
+            _pb_node("Add", f"{pfx}_a2", [f"{pfx}_hc", f"{pfx}_ls"], [f"{pfx}_rhi"]),
+            _pb_node("Concat", f"{pfx}_cat", [f"{pfx}_rlo", f"{pfx}_rhi"], [out], [_pb_attr_int("axis", 2)]),
+        ])
 
-        prev_y: Optional[np.ndarray] = None
-        summary = ""
-        for tgt in targets:
-            vane_y, chain = run_vane(
-                vane_bin, mpath, tgt, [v for _, v in feeds], out_shape, work, partition=partition
-            )
-            if expect_non_nan_flag is not None:
-                got_flag = bool(chain.get("requires_non_nan_inputs"))
-                if got_flag != expect_non_nan_flag:
-                    raise AssertionError(
-                        f"{label}/{tgt}: requires_non_nan_inputs={got_flag}, expected {expect_non_nan_flag}"
-                    )
-            if expect_constants is not None:
-                has_const = bool(chain.get("constants")) and int(chain.get("constants_bytes", 0)) > 0
-                if has_const != expect_constants:
-                    raise AssertionError(
-                        f"{label}/{tgt}: constants present={has_const}, expected {expect_constants}"
-                    )
-            if prev_y is not None:
-                if not np.array_equal(prev_y.view(np.uint16), vane_y.view(np.uint16)):
-                    raise AssertionError(f"{label}: h16 vs h17 output mismatch")
-            prev_y = vane_y
+    # 1. Pre-attention RMSNorm + Q/K/V projections (INT4 + PAL4)
+    _emit_cf_rmsnorm("rms1", "x", "x_norm1")
+    _emit_quant_conv1x1("q", "x_norm1", "q_p", d_model, d_model, "int4")
+    _emit_quant_conv1x1("k", "x_norm1", "k_p", kv_dim, d_model, "int4")
+    _emit_quant_conv1x1("v", "x_norm1", "v_p", kv_dim, d_model, "pal4")
+    nodes.extend([
+        _pb_node("Reshape", "rsh_q", ["q_p", "sh_qh"], ["q_h"]),
+        _pb_node("Reshape", "rsh_k", ["k_p", "sh_kvh"], ["k_h"]),
+        _pb_node("Reshape", "rsh_v", ["v_p", "sh_kvh"], ["v_h"]),
+    ])
 
-            if bit_exact:
-                au = vane_y.view(np.uint16)
-                bu = ort_y.view(np.uint16)
-                # ORT CPU Relu(-0.0) preserves -0.0 (0x8000) whereas IEEE maximum(+0.0, x)
-                # and ANE neRelu canonicalize -0.0 -> +0.0 (0x0000). Assert exact bit equality
-                # everywhere except that exact zero-sign canonicalization (vane=0x0000, ort=0x8000).
-                mismatch = (au != bu) & ~((au == 0x0000) & (bu == 0x8000))
-                if np.any(mismatch):
-                    diff_idx = np.argwhere(mismatch)[0]
-                    t = tuple(int(i) for i in diff_idx)
-                    raise AssertionError(
-                        f"{label}/{tgt}: 0-ULP bit mismatch at {t}: vane=0x{int(au[t]):04x} ort=0x{int(bu[t]):04x}"
-                    )
-                neg_zero_canon = int(np.sum((au == 0x0000) & (bu == 0x8000)))
-                summary = f"0 ULP bit-exact ({neg_zero_canon} -0.0->+0.0 canon)" if neg_zero_canon else "bit-exact (0 ULP)"
-            else:
-                if np.any(~np.isfinite(vane_y)) or np.any(~np.isfinite(ort_y)):
-                    raise AssertionError(f"{label}/{tgt}: non-finite output detected")
-                diff = np.abs(vane_y.astype(np.float32) - ort_y.astype(np.float32))
-                max_abs = float(np.max(diff))
-                rmse = float(np.sqrt(np.mean(diff * diff)))
-                ulp = max_fp16_ulp(vane_y, ort_y)
-                if max_ulp_limit is not None and ulp > max_ulp_limit:
-                    raise AssertionError(f"{label}/{tgt}: max_ulp={ulp} > limit {max_ulp_limit} (max_abs={max_abs:.6g})")
-                if max_abs_limit is not None and max_abs > max_abs_limit:
-                    raise AssertionError(f"{label}/{tgt}: max_abs={max_abs:.6g} > limit {max_abs_limit} (rmse={rmse:.6g}, ulp={ulp})")
-                if rmse_limit is not None and rmse > rmse_limit:
-                    raise AssertionError(f"{label}/{tgt}: rmse={rmse:.6g} > limit {rmse_limit} (max_abs={max_abs:.6g})")
-                if check_top1:
-                    ort_top1 = int(np.argmax(ort_y))
-                    vane_top1 = int(np.argmax(vane_y))
-                    if ort_top1 != vane_top1:
-                        raise AssertionError(f"{label}/{tgt}: top-1 mismatch vane={vane_top1} != ort={ort_top1}")
-                    summary = f"max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}, top1={vane_top1}"
-                else:
-                    summary = f"max_abs={max_abs:.4g}, rmse={rmse:.4g}, max_ulp={ulp}"
-        return summary
+    # 2. Half-split RoPE on Q and K
+    _emit_rope("rope_q", "q_h", "q_rot")
+    _emit_rope("rope_k", "k_h", "k_rot")
+
+    # 3. KV cache append along H sequence axis 2 -> [1, H_kv, T, d_h]
+    nodes.extend([
+        _pb_node("Transpose", "tr_k_rot", ["k_rot"], ["k_rot_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "tr_v_cur", ["v_h"], ["v_cur_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Concat", "cat_k_new", ["k_cache", "k_rot_t"], ["k_new"], [_pb_attr_int("axis", 2)]),
+        _pb_node("Concat", "cat_v_new", ["v_cache", "v_cur_t"], ["v_new"], [_pb_attr_int("axis", 2)]),
+    ])
+
+    # 4. GQA repeat along head axis 1 -> [1, H_q, T, d_h]
+    k_rep_ins: List[str] = []
+    v_rep_ins: List[str] = []
+    for h in range(h_kv):
+        nodes.append(_pb_node("Slice", f"sl_kh_{h}", ["k_new", f"hidx_{h}", f"hidx_{h + 1}", "ax1", "c1"], [f"kh_{h}"]))
+        nodes.append(_pb_node("Slice", f"sl_vh_{h}", ["v_new", f"hidx_{h}", f"hidx_{h + 1}", "ax1", "c1"], [f"vh_{h}"]))
+        k_rep_ins.extend([f"kh_{h}"] * gqa_rep)
+        v_rep_ins.extend([f"vh_{h}"] * gqa_rep)
+    nodes.append(_pb_node("Concat", "cat_k_rep", k_rep_ins, ["k_rep"], [_pb_attr_int("axis", 1)]))
+    nodes.append(_pb_node("Concat", "cat_v_rep", v_rep_ins, ["v_rep"], [_pb_attr_int("axis", 1)]))
+
+    # 5. 4D batched MatMul attention + scale + additive causal mask + Softmax + O-proj (PAL4) + residual
+    nodes.extend([
+        _pb_node("Transpose", "tr_q", ["q_rot"], ["q_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "tr_k_rep", ["k_rep"], ["k_rep_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("MatMul", "mm_qk", ["q_t", "k_rep_t"], ["qk_raw"]),
+        _pb_node("Mul", "mul_scale", ["qk_raw", "attn_scale"], ["qk_scaled"]),
+        _pb_node("Add", "add_mask", ["qk_scaled", "mask"], ["qk_masked"]),
+        _pb_node("Softmax", "sm_attn", ["qk_masked"], ["attn_probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "mm_av", ["attn_probs", "v_rep"], ["av_t"]),
+        _pb_node("Transpose", "tr_av", ["av_t"], ["av_h"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Reshape", "rsh_av", ["av_h", "sh_flat"], ["av_flat"]),
+    ])
+    _emit_quant_conv1x1("o", "av_flat", "attn_out", d_model, d_model, "pal4")
+    nodes.append(_pb_node("Add", "res1", ["x", "attn_out"], ["x1"]))
+
+    # 6. Post-attention RMSNorm + SwiGLU FFN (INT4 gate + SiLU + PAL4 up + INT4 down) + residual
+    _emit_cf_rmsnorm("rms2", "x1", "x_norm2")
+    _emit_quant_conv1x1("gate", "x_norm2", "gate_lin", mlp_dim, d_model, "int4")
+    nodes.extend([
+        _pb_node("Sigmoid", "gate_sig", ["gate_lin"], ["gate_s"]),
+        _pb_node("Mul", "gate_silu", ["gate_lin", "gate_s"], ["gate_act"]),
+    ])
+    _emit_quant_conv1x1("up", "x_norm2", "up_lin", mlp_dim, d_model, "pal4")
+    nodes.append(_pb_node("Mul", "swiglu_mul", ["gate_act", "up_lin"], ["ffn_h"]))
+    _emit_quant_conv1x1("down", "ffn_h", "ffn_out", d_model, mlp_dim, "int4")
+    nodes.append(_pb_node("Add", "res2", ["x1", "ffn_out"], ["y"]))
+
+    return _pb_model(
+        graph_name,
+        [
+            ("x", [1, d_model, 1, w_len]),
+            ("cos", [1, 1, half_d, w_len]),
+            ("sin", [1, 1, half_d, w_len]),
+            ("mask", [1, 1, w_len, t_len]),
+            ("k_cache", [1, h_kv, p_len, head_dim]),
+            ("v_cache", [1, h_kv, p_len, head_dim]),
+        ],
+        [
+            ("y", [1, d_model, 1, w_len]),
+            ("k_new", [1, h_kv, t_len, head_dim]),
+            ("v_new", [1, h_kv, t_len, head_dim]),
+        ],
+        nodes,
+        initializers=inits,
+        opset=23,
+        extra_initializers=extra,
+    )
 
 
 def main() -> int:
@@ -641,6 +948,44 @@ def main() -> int:
             check_top1=check_top1,
             expect_non_nan_flag=expect_non_nan_flag,
             expect_constants=expect_constants,
+            partition=partition,
+            targets=targets,
+        )
+        record(label, info)
+
+    def run_and_record_multi(
+        label: str,
+        model_bytes: Optional[bytes],
+        feeds: List[Tuple[str, np.ndarray]],
+        out_shapes: Sequence[Sequence[int]],
+        *,
+        model_file: Optional[Path] = None,
+        bit_exact: bool = False,
+        max_ulp_limit: Optional[int] = None,
+        max_abs_limit: Optional[float] = None,
+        rmse_limit: Optional[float] = None,
+        expect_non_nan_flag: Optional[bool] = None,
+        expect_constants: Optional[bool] = None,
+        expect_packed_inputs: Optional[bool] = None,
+        expect_stages: Optional[int] = None,
+        partition: Optional[str] = None,
+        targets: Sequence[str] = ("h16", "h17"),
+    ) -> None:
+        info = verify_case_multi(
+            label,
+            vane_bin,
+            model_bytes,
+            model_file,
+            feeds,
+            out_shapes,
+            bit_exact=bit_exact,
+            max_ulp_limit=max_ulp_limit,
+            max_abs_limit=max_abs_limit,
+            rmse_limit=rmse_limit,
+            expect_non_nan_flag=expect_non_nan_flag,
+            expect_constants=expect_constants,
+            expect_packed_inputs=expect_packed_inputs,
+            expect_stages=expect_stages,
             partition=partition,
             targets=targets,
         )
@@ -2278,31 +2623,6 @@ def main() -> int:
         _pb_attr_ints("pads", [0, 0, 0, 0]),
     ]
 
-    # Helpers: quantize FP32 weight symmetrically per-channel (INT8/INT4) or palettize (PAL4)
-    def _quantize_sym_per_ch(w_raw: np.ndarray, qmax: int) -> Tuple[np.ndarray, np.ndarray]:
-        w_f32 = np.asarray(w_raw, dtype=np.float32)
-        cout = w_f32.shape[0]
-        flat = w_f32.reshape(cout, -1)
-        absmax = np.max(np.abs(flat), axis=1)
-        scales_f32 = np.maximum(absmax / float(qmax), 2.0 ** -10)
-        scales_f16 = _canon_ne_norm(scales_f32.astype("<f2"))
-        q = np.clip(np.round(flat / scales_f16.astype(np.float32)[:, None]), -qmax, qmax).astype(np.int16)
-        return q.reshape(w_f32.shape), scales_f16
-
-    def _palettize_k(w_raw: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
-        flat = np.asarray(w_raw, dtype=np.float32).ravel()
-        qs = np.linspace(0.0, 1.0, k)
-        centers = np.quantile(flat, qs).astype(np.float32)
-        for _ in range(8):
-            idx = np.argmin(np.abs(flat[:, None] - centers[None, :]), axis=1)
-            for c in range(k):
-                mask = idx == c
-                if np.any(mask):
-                    centers[c] = float(np.mean(flat[mask]))
-        cb_f16 = _canon_ne_norm(centers.astype("<f2"))
-        idx = np.argmin(np.abs(flat[:, None] - cb_f16.astype(np.float32)[None, :]), axis=1).astype(np.uint8)
-        return cb_f16, idx.reshape(w_raw.shape)
-
     def _build_vit1(quant_mode: Optional[str] = None) -> bytes:
         v_inits: List[Tuple[str, np.ndarray]] = [
             ("ln_eps", _canon_ne_norm(np.array([1e-3], dtype="<f2"))),
@@ -2881,6 +3201,187 @@ def main() -> int:
             rmse_limit=1.5e-2,
             check_top1=True,
             expect_constants=True,
+        )
+
+    # ------------------------------------------------------------------
+    # 9. LLM Foundations (M9): Neg, RMSNormalization (opset 23),
+    #    >3 runtime inputs + multi-output packed/partitioned graphs, and
+    #    compact 1-block quantized LLM decoder (Prefill W>1 & Decode W=1)
+    # ------------------------------------------------------------------
+    # 9a. Neg: 4D, 3D, 2D [1, C], and 2D [M, K] with randomized + edge FP16 values (0 ULP vs ORT)
+    for tag, shape in [
+        ("4D", [1, 8, 2, 8]),
+        ("3D", [2, 4, 8]),
+        ("2D [1,C]", [1, 16]),
+        ("2D [M,K]", [4, 8]),
+    ]:
+        n_elem = int(np.prod(shape))
+        raw_x = rng.uniform(-16.0, 16.0, size=n_elem).astype("<f2")
+        raw_bits = raw_x.view(np.uint16).copy()
+        raw_bits[: len(edge_bits)] = edge_bits
+        x_neg = raw_bits.view("<f2").reshape(shape)
+        m_neg = _pb_model("neg_rand", [("x", shape)], [("y", shape)], [_pb_node("Neg", "n0", ["x"], ["y"])], opset=20)
+        run_and_record(
+            f"Neg {tag} {shape} (random+edges)",
+            m_neg,
+            [("x", x_neg)],
+            shape,
+            bit_exact=True,
+        )
+
+    # 9b. RMSNormalization (opset 23, natively supported by ORT >= 1.22):
+    #     4D axis=1 & axis=-1, 3D axis=-1 (init & runtime Scale), 2D [1, C] & [M, K], eps=1e-5 & 0.0
+    rms_cases = [
+        ("4D axis=1", [1, 16, 2, 8], [16, 1, 1], 1),
+        ("4D axis=-1", [1, 16, 2, 8], [8], -1),
+        ("3D axis=-1", [2, 4, 8], [8], -1),
+        ("2D [1,C] axis=-1", [1, 16], [16], -1),
+        ("2D [M,K] axis=-1", [4, 8], [8], -1),
+    ]
+    for tag, x_sh, sc_sh, axis in rms_cases:
+        x_rms = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=x_sh))
+        # Avoid near-zero rows for eps=0.0 stability
+        x_rms = _canon_ne_norm(np.where(np.abs(x_rms) < 0.15, np.copysign(0.25, x_rms), x_rms))
+        sc_rms = _canon_ne_norm(rng.uniform(0.5, 1.5, size=sc_sh))
+        for eps in (1e-5, 0.0):
+            m_rms = _pb_model(
+                f"rms_{axis}_eps{eps}",
+                [("x", x_sh)],
+                [("y", x_sh)],
+                [_pb_node("RMSNormalization", "r0", ["x", "scale"], ["y"],
+                          [_pb_attr_int("axis", axis), _pb_attr_float("epsilon", eps)])],
+                initializers=[("scale", sc_rms)],
+                opset=23,
+            )
+            run_and_record(
+                f"RMSNormalization opset23 {tag} {x_sh} eps={eps}",
+                m_rms,
+                [("x", x_rms)],
+                x_sh,
+                max_abs_limit=2.5e-2,
+                rmse_limit=6e-3,
+                expect_constants=True,
+            )
+
+    # 3D RMSNormalization with runtime [1, 8] Scale input
+    x_rms3_rt = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(2, 4, 8)))
+    sc_rms3_rt = _canon_ne_norm(rng.uniform(0.5, 1.5, size=(1, 8)))
+    m_rms3_rt = _pb_model(
+        "rms_3d_rt_scale",
+        [("x", [2, 4, 8]), ("scale", [1, 8])],
+        [("y", [2, 4, 8])],
+        [_pb_node("RMSNormalization", "r0", ["x", "scale"], ["y"],
+                  [_pb_attr_int("axis", -1), _pb_attr_float("epsilon", 1e-5)])],
+        opset=23,
+    )
+    run_and_record(
+        "RMSNormalization opset23 3D runtime Scale [2,4,8]+[1,8] eps=1e-5",
+        m_rms3_rt,
+        [("x", x_rms3_rt), ("scale", sc_rms3_rt)],
+        [2, 4, 8],
+        max_abs_limit=2.5e-2,
+        rmse_limit=6e-3,
+    )
+
+    # 9c. >3 runtime inputs (6 inputs) + multi-output (3 outputs): single-stage packed & 2-stage partitioned
+    sh_6x = [1, 8, 1, 4]
+    sh_6h = [1, 4, 1, 4]
+    sh_6kv = [1, 8, 1, 8]
+    m_6in3out = _pb_model(
+        "six_in_three_out",
+        [("x", sh_6x), ("cos", sh_6h), ("sin", sh_6h), ("mask", sh_6x), ("k_cache", sh_6x), ("v_cache", sh_6x)],
+        [("y", sh_6x), ("k_new", sh_6kv), ("v_new", sh_6kv)],
+        [
+            _pb_node("Slice", "x_lo", ["x", "sl0", "sl4", "ax1", "st1"], ["xl"]),
+            _pb_node("Slice", "x_hi", ["x", "sl4", "sl8", "ax1", "st1"], ["xh"]),
+            _pb_node("Neg", "neg_xh", ["xh"], ["nxh"]),
+            _pb_node("Mul", "m1", ["xl", "cos"], ["lc"]),
+            _pb_node("Mul", "m2", ["nxh", "sin"], ["ns"]),
+            _pb_node("Add", "a1", ["lc", "ns"], ["rlo"]),
+            _pb_node("Mul", "m3", ["xh", "cos"], ["hc"]),
+            _pb_node("Mul", "m4", ["xl", "sin"], ["ls"]),
+            _pb_node("Add", "a2", ["hc", "ls"], ["rhi"]),
+            _pb_node("Concat", "cat_rot", ["rlo", "rhi"], ["x_rot"], [_pb_attr_int("axis", 1)]),
+            _pb_node("Add", "add_mask", ["x_rot", "mask"], ["y"]),
+            _pb_node("Concat", "cat_k", ["k_cache", "x_rot"], ["k_new"], [_pb_attr_int("axis", 3)]),
+            _pb_node("Concat", "cat_v", ["v_cache", "x"], ["v_new"], [_pb_attr_int("axis", 3)]),
+        ],
+        opset=23,
+        extra_initializers=[
+            _pb_tensor_i64("sl0", [0]),
+            _pb_tensor_i64("sl4", [4]),
+            _pb_tensor_i64("sl8", [8]),
+            _pb_tensor_i64("ax1", [1]),
+            _pb_tensor_i64("st1", [1]),
+        ],
+    )
+    feeds_6in = [
+        ("x", _canon_ne_norm(rng.uniform(-2.0, 2.0, size=sh_6x))),
+        ("cos", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=sh_6h))),
+        ("sin", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=sh_6h))),
+        ("mask", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=sh_6x))),
+        ("k_cache", _canon_ne_norm(rng.uniform(-2.0, 2.0, size=sh_6x))),
+        ("v_cache", _canon_ne_norm(rng.uniform(-2.0, 2.0, size=sh_6x))),
+    ]
+    run_and_record_multi(
+        "6 runtime inputs + 3 outputs (1-stage packed)",
+        m_6in3out,
+        feeds_6in,
+        [sh_6x, sh_6kv, sh_6kv],
+        max_abs_limit=5e-3,
+        rmse_limit=2e-3,
+        expect_packed_inputs=True,
+        expect_stages=1,
+        partition="off",
+    )
+    run_and_record_multi(
+        "6 runtime inputs + 3 outputs (2-stage partitioned)",
+        m_6in3out,
+        feeds_6in,
+        [sh_6x, sh_6kv, sh_6kv],
+        max_abs_limit=5e-3,
+        rmse_limit=2e-3,
+        expect_stages=2,
+        partition="2",
+    )
+
+    # 9d. Compact 1-block quantized (INT4 + PAL4) LLM decoder: Prefill (W=8) & Decode (W=1, 4D M=1 MatMul)
+    for mode_tag, w_len, p_len in (("Prefill W=8, P=4", 8, 4), ("Decode W=1, P=8 (4D M=1 MatMul)", 1, 8)):
+        d_m, h_q, h_kv, mlp_d = 32, 4, 2, 64
+        hd = d_m // h_q
+        t_len = p_len + w_len
+        m_llm = build_llm_decoder_1block_onnx(
+            rng, d_model=d_m, h_q=h_q, h_kv=h_kv, mlp_dim=mlp_d, w_len=w_len, p_len=p_len,
+            graph_name=f"llm_1block_w{w_len}_p{p_len}",
+        )
+        pos = np.arange(p_len, p_len + w_len, dtype=np.float32)[None, :]
+        inv_freq = (10000.0 ** (-np.arange(0, hd, 2, dtype=np.float32) / float(hd)))[:, None]
+        angles = inv_freq * pos
+        cos_a = _canon_ne_norm(np.cos(angles).reshape(1, 1, hd // 2, w_len))
+        sin_a = _canon_ne_norm(np.sin(angles).reshape(1, 1, hd // 2, w_len))
+        mask_a = np.zeros((1, 1, w_len, t_len), dtype="<f2")
+        for r in range(w_len):
+            for c in range(t_len):
+                if c > p_len + r:
+                    mask_a[0, 0, r, c] = np.float16(-1000.0)
+        feeds_llm = [
+            ("x", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, d_m, 1, w_len)))),
+            ("cos", cos_a),
+            ("sin", sin_a),
+            ("mask", _canon_ne_norm(mask_a)),
+            ("k_cache", _canon_ne_norm(rng.uniform(-0.75, 0.75, size=(1, h_kv, p_len, hd)))),
+            ("v_cache", _canon_ne_norm(rng.uniform(-0.75, 0.75, size=(1, h_kv, p_len, hd)))),
+        ]
+        run_and_record_multi(
+            f"Compact 1-Block Quantized LLM Decoder {mode_tag} [D={d_m},Hq={h_q},Hkv={h_kv},MLP={mlp_d}]",
+            m_llm,
+            feeds_llm,
+            [[1, d_m, 1, w_len], [1, h_kv, t_len, hd], [1, h_kv, t_len, hd]],
+            max_abs_limit=4e-2,
+            rmse_limit=1.5e-2,
+            expect_constants=True,
+            expect_packed_inputs=True,
+            partition="off",
         )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
