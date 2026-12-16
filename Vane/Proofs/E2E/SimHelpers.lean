@@ -584,6 +584,7 @@ theorem evalCoreMatmulVal_exists_of_parse
       some { shape := entry.shape, qSpec := entry.qSpec, qWeights := entry.qWeights } ∧
     ∃ cout cin kh kw wDeq,
       ((entry.shape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
+       (entry.shape = [cout, cin, 1] ∧ kh = 1 ∧ kw = 1) ∨
        (entry.shape = [cout, cin] ∧ kh = 1 ∧ kw = 1)) ∧
       0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw ∧
       entry.qWeights.Valid cout cin (kh * kw) ∧
@@ -2423,6 +2424,225 @@ theorem evalOnnxNodesQuantPal_imp_llm {opset : Int} {fp16Inits : List OnnxInitSp
     simp only [bind, Except.bind, evalOnnxNodeQuantPal_imp_llm hNd]
     exact ih hRest
 
+theorem evalOnnxNodeLlm_imp_audio {opset : Int} {fp16Inits : List OnnxInitSpec}
+    {int64Inits int64Inits' : OnnxInt64InitMap} {quantInits : OnnxQuantInitMap}
+    {env env' : OnnxValEnv} {deqEnv deqEnv' : OnnxDeqWeightMap} {nd : OnnxNode}
+    (h : evalOnnxNodeLlm opset fp16Inits int64Inits quantInits env deqEnv nd =
+      .ok (env', int64Inits', deqEnv')) :
+    evalOnnxNodeAudio opset fp16Inits int64Inits quantInits env deqEnv nd =
+      .ok (env', int64Inits', deqEnv') := by
+  have hUnf := h
+  unfold evalOnnxNodeLlm at hUnf
+  obtain ⟨hDom, h1⟩ := except_ite_throw_ok hUnf
+  obtain ⟨⟨⟩, hDisjI64, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨⟩, hDisjQ, h3⟩ := except_bind_ok h2
+  obtain ⟨⟨⟩, hDisjD, h4⟩ := except_bind_ok h3
+  unfold evalOnnxNodeAudio
+  simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD]
+  split
+  · rename_i hOp
+    by_cases hIn1 : nd.inputs.size >= 1
+    · simp only [hIn1, ↓reduceIte]
+      cases hX : onnxQuantInitLookup quantInits nd.inputs[0]! with
+      | none => exact h
+      | some xSpec =>
+        dsimp only
+        by_cases hLen3 : (xSpec.shape.length == 3) = true
+        · exfalso
+          rw [hOp] at h4
+          unfold evalOnnxNodeQuantPal at h4
+          simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at h4
+          obtain ⟨_, hQ, _⟩ := except_bind_ok h4
+          unfold evalOnnxNodeQuant at hQ
+          simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at hQ
+          obtain ⟨_, hDeq, _⟩ := except_bind_ok hQ
+          unfold evalOnnxDequantizeLinear at hDeq
+          obtain ⟨_, hDeq⟩ := except_ite_prop_throw_ok hDeq
+          obtain ⟨_, hDeq⟩ := except_ite_throw_ok hDeq
+          obtain ⟨_, _, hDeq⟩ := except_bind_ok hDeq
+          obtain ⟨_, hDeq⟩ := except_ite_throw_ok hDeq
+          obtain ⟨_, hDeq⟩ := except_ite_throw_ok hDeq
+          simp only [hX] at hDeq
+          obtain ⟨_, hDeq⟩ := except_ite_throw_ok hDeq
+          cases hXSh : xSpec.shape with
+          | nil => rw [hXSh] at hLen3; cases hLen3
+          | cons a r1 =>
+            cases r1 with
+            | nil => rw [hXSh] at hLen3; cases hLen3
+            | cons b r2 =>
+              cases r2 with
+              | nil => rw [hXSh] at hLen3; cases hLen3
+              | cons c r3 =>
+                cases r3 with
+                | nil =>
+                  simp [hXSh, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hDeq
+                | cons d r4 => rw [hXSh] at hLen3; cases hLen3
+        · have hLen3F : (xSpec.shape.length == 3) = false := Bool.eq_false_iff.mpr hLen3
+          simp only [hLen3F, Bool.false_eq_true, ↓reduceIte]; exact h
+    · simp only [hIn1, ↓reduceIte]; exact h
+  · rename_i hOp
+    by_cases hIn2 : nd.inputs.size >= 2
+    · simp only [hIn2, ↓reduceIte]
+      cases hIdx : onnxInt64EnvLookup int64Inits nd.inputs[1]! with
+      | none => exact h
+      | some idxSpec =>
+        dsimp only
+        by_cases hLen3 : (idxSpec.shape.length == 3) = true
+        · exfalso
+          have hISh3 : ∃ a b c, idxSpec.shape = [a, b, c] := by
+            rcases hE : idxSpec.shape with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | _⟩⟩⟩ <;> simp [hE] at hLen3
+            exact ⟨a, b, c, rfl⟩
+          rcases hISh3 with ⟨a, b, c, hISh⟩
+          rw [hOp] at h4
+          unfold evalOnnxNodeQuantPal at h4
+          simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at h4
+          obtain ⟨_, hG, _⟩ := except_bind_ok h4
+          unfold evalOnnxGatherPal at hG
+          obtain ⟨_, hG⟩ := except_ite_throw_ok hG
+          obtain ⟨_, _, hG⟩ := except_bind_ok hG
+          obtain ⟨_, hG⟩ := except_ite_throw_ok hG
+          obtain ⟨_, hG⟩ := except_ite_throw_ok hG
+          cases hD : onnxFp16InitLookup fp16Inits nd.inputs[0]! with
+          | none => simp [hD] at hG
+          | some dataSpec =>
+            simp only [hD] at hG
+            cases hDSh : dataSpec.shape with
+            | nil => simp [hDSh, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hG
+            | cons n ds =>
+              cases ds with
+              | cons _ _ => simp [hDSh, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hG
+              | nil =>
+                simp only [hDSh] at hG
+                cases hPB : palBitsOfCodebookLen? n with
+                | none => simp [hPB, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hG
+                | some b =>
+                  simp only [hPB] at hG
+                  obtain ⟨⟨numE, wb⟩, hP, hG⟩ := except_bind_ok hG
+                  obtain ⟨_, hG⟩ := except_ite_throw_ok hG
+                  obtain ⟨_, hG⟩ := except_ite_throw_ok hG
+                  simp [hIdx, hISh, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hG
+        · have hLen3F : (idxSpec.shape.length == 3) = false := Bool.eq_false_iff.mpr hLen3
+          simp only [hLen3F, Bool.false_eq_true, ↓reduceIte]; exact h
+    · simp only [hIn2, ↓reduceIte]; exact h
+  · rename_i hOp
+    by_cases hIn1 : nd.inputs.size >= 1
+    · simp only [hIn1, ↓reduceIte]
+      cases hX : onnxValEnvLookup env nd.inputs[0]! with
+      | none => exact h
+      | some x =>
+        dsimp only
+        by_cases hLen3 : (x.shape.length == 3) = true
+        · exfalso
+          have hX3 : ∃ p1 p2 p3, x.shape = [p1, p2, p3] := by
+            rcases hE : x.shape with _ | ⟨p1, _ | ⟨p2, _ | ⟨p3, _ | _⟩⟩⟩ <;> simp [hE] at hLen3
+            exact ⟨p1, p2, p3, rfl⟩
+          rcases hX3 with ⟨p1, p2, p3, hXSh⟩
+          rw [hOp] at h4
+          unfold evalOnnxNodeQuantPal at h4
+          simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at h4
+          obtain ⟨_, hQ, _⟩ := except_bind_ok h4
+          unfold evalOnnxNodeQuant at hQ
+          simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at hQ
+          by_cases hDeqW : (nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome) = true
+          · simp only [hDeqW, ↓reduceIte] at hQ
+            obtain ⟨_, hCQ, _⟩ := except_bind_ok hQ
+            unfold evalOnnxConvQuant at hCQ
+            obtain ⟨_, hCQ⟩ := except_ite_throw_ok hCQ
+            obtain ⟨_, hCQ⟩ := except_ite_throw_ok hCQ
+            obtain ⟨_, hCQ⟩ := except_ite_throw_ok hCQ
+            simp only [hX] at hCQ
+            cases hW : onnxDeqWeightLookup deqEnv nd.inputs[1]! with
+            | none => simp [hW] at hCQ
+            | some wEntry =>
+              simp only [hW] at hCQ
+              cases hWSh : wEntry.shape with
+              | nil => simp [hWSh] at hCQ
+              | cons a r1 =>
+                cases r1 with
+                | nil => simp [hWSh] at hCQ
+                | cons b r2 =>
+                  cases r2 with
+                  | nil => simp [hWSh] at hCQ
+                  | cons c r3 =>
+                    cases r3 with
+                    | nil => simp [hWSh] at hCQ
+                    | cons d r4 =>
+                      cases r4 with
+                      | cons _ _ => simp [hWSh] at hCQ
+                      | nil =>
+                        simp only [hWSh] at hCQ
+                        obtain ⟨_, hCQ⟩ := except_ite_throw_ok hCQ
+                        rw [hXSh] at hCQ
+                        cases hParse : parseOnnxConvAttrs nd.attributes.toList with
+                        | error _ =>
+                          split at hCQ <;> (try split at hCQ) <;> (try split at hCQ) <;>
+                            simp [hParse, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hCQ
+                        | ok attrs =>
+                          split at hCQ <;> (try split at hCQ) <;> (try split at hCQ) <;>
+                            simp [hParse, resolveOnnxConv, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hCQ
+          · have hDeqWF : (nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome) = false :=
+              Bool.eq_false_iff.mpr hDeqW
+            simp only [hDeqWF, Bool.false_eq_true, ↓reduceIte] at hQ
+            obtain ⟨_, hExt, _⟩ := except_bind_ok hQ
+            unfold evalOnnxNodeExtended at hExt
+            simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at hExt
+            unfold evalOnnxNodeWithContext at hExt
+            simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at hExt
+            unfold evalOnnxNode at hExt
+            simp only [hDom, Bool.false_eq_true, ↓reduceIte, hOp] at hExt
+            obtain ⟨_, hExt⟩ := except_ite_throw_ok hExt
+            obtain ⟨_, hExt⟩ := except_ite_throw_ok hExt
+            obtain ⟨_, hExt⟩ := except_ite_throw_ok hExt
+            simp only [hX] at hExt
+            cases hW : onnxValEnvLookup env nd.inputs[1]! with
+            | none => simp [hW] at hExt
+            | some w =>
+              simp only [hW] at hExt
+              rw [hXSh] at hExt
+              cases hParse : parseOnnxConvAttrs nd.attributes.toList with
+              | error _ =>
+                split at hExt <;> (try split at hExt) <;>
+                  simp [hParse, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hExt
+              | ok attrs =>
+                split at hExt <;> (try split at hExt) <;>
+                  simp [hParse, resolveOnnxConv, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hExt
+        · have hLen3F : (x.shape.length == 3) = false := Bool.eq_false_iff.mpr hLen3
+          simp only [hLen3F, Bool.false_eq_true, ↓reduceIte]; exact h
+    · simp only [hIn1, ↓reduceIte]; exact h
+  all_goals first
+    | exact h
+    | (rename_i hOp; exfalso
+       rw [hOp] at h4
+       unfold evalOnnxNodeQuantPal at h4
+       simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at h4
+       obtain ⟨_, hQ, _⟩ := except_bind_ok h4
+       unfold evalOnnxNodeQuant at hQ
+       simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp] at hQ
+       obtain ⟨_, hExt, _⟩ := except_bind_ok hQ
+       unfold evalOnnxNodeExtended at hExt
+       simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at hExt
+       unfold evalOnnxNodeWithContext at hExt
+       simp only [hDom, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hOp] at hExt
+       unfold evalOnnxNode at hExt
+       simp [hDom, hOp] at hExt)
+
+theorem evalOnnxNodesLlm_imp_audio {opset : Int} {fp16Inits : List OnnxInitSpec}
+    {int64Inits int64Inits' : OnnxInt64InitMap} {quantInits : OnnxQuantInitMap}
+    {env env' : OnnxValEnv} {deqEnv deqEnv' : OnnxDeqWeightMap} {nodes : List OnnxNode}
+    (h : evalOnnxNodesLlm opset fp16Inits int64Inits quantInits env deqEnv nodes =
+      .ok (env', int64Inits', deqEnv')) :
+    evalOnnxNodesAudio opset fp16Inits int64Inits quantInits env deqEnv nodes =
+      .ok (env', int64Inits', deqEnv') := by
+  induction nodes generalizing int64Inits env deqEnv with
+  | nil =>
+    unfold evalOnnxNodesLlm at h; cases h; rfl
+  | cons nd rest ih =>
+    unfold evalOnnxNodesLlm at h
+    obtain ⟨⟨envMid, i64Mid, deqMid⟩, hNd, hRest⟩ := except_bind_ok h
+    unfold evalOnnxNodesAudio
+    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio hNd]
+    exact ih hRest
+
 theorem evalOnnxGraph_imp_withOpset {opset : Int} {g : OnnxGraph}
     {inputs outs : Array (Machine.Surface UInt16)}
     (h : evalOnnxGraph g inputs = .ok outs) :
@@ -2510,72 +2730,98 @@ theorem evalOnnxGraphQuantPal_imp_llm {opset : Int} {g : OnnxGraph}
     evalOnnxNodesQuantPal_imp_llm hNodes]
   exact h
 
-theorem evalOnnxGraphQuantPal_ok_eq_llm {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraphLlm_imp_audio {opset : Int} {g : OnnxGraph}
+    {inputs outs : Array (Machine.Surface UInt16)}
+    (h : evalOnnxGraphLlm opset g inputs = .ok outs) :
+    evalOnnxGraphAudio opset g inputs = .ok outs := by
+  unfold evalOnnxGraphLlm at h
+  unfold evalOnnxGraphAudio
+  obtain ⟨⟨fp16Inits, i64Inits, qInits⟩, hInit, h⟩ := except_bind_ok h
+  obtain ⟨inSpecs, hIn, h⟩ := except_bind_ok h
+  obtain ⟨hNotEmpty, h⟩ := except_ite_throw_ok h
+  obtain ⟨envIn, hBuild, h⟩ := except_bind_ok h
+  obtain ⟨⟨envFinal, i64Final, deqFinal⟩, hNodes, h⟩ := except_bind_ok h
+  simp only [bind, Except.bind, hInit, hIn, hNotEmpty, Bool.false_eq_true, ↓reduceIte, hBuild,
+    evalOnnxNodesLlm_imp_audio hNodes]
+  exact h
+
+theorem evalOnnxGraphLlm_ok_eq_audio {opset : Int} {g : OnnxGraph}
+    {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
+    (h1 : evalOnnxGraphLlm opset g inputs = .ok outs1)
+    (h2 : evalOnnxGraphAudio opset g inputs = .ok outs2) :
+    outs1 = outs2 :=
+  Except.ok.inj ((evalOnnxGraphLlm_imp_audio h1).symm.trans h2)
+
+theorem evalOnnxGraphQuantPal_ok_eq_audio {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraphQuantPal opset g inputs = .ok outs1)
-    (h2 : evalOnnxGraphLlm opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphAudio opset g inputs = .ok outs2) :
     outs1 = outs2 :=
-  Except.ok.inj ((evalOnnxGraphQuantPal_imp_llm h1).symm.trans h2)
+  evalOnnxGraphLlm_ok_eq_audio (evalOnnxGraphQuantPal_imp_llm h1) h2
 
-theorem evalOnnxGraphQuant_ok_eq_llm {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraphQuant_ok_eq_audio {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraphQuant opset g inputs = .ok outs1)
-    (h2 : evalOnnxGraphLlm opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphAudio opset g inputs = .ok outs2) :
     outs1 = outs2 :=
-  evalOnnxGraphQuantPal_ok_eq_llm (evalOnnxGraphQuant_imp_quantPal h1) h2
+  evalOnnxGraphQuantPal_ok_eq_audio (evalOnnxGraphQuant_imp_quantPal h1) h2
 
-theorem evalOnnxGraphExtended_ok_eq_llm {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraphExtended_ok_eq_audio {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraphExtended opset g inputs = .ok outs1)
-    (h2 : evalOnnxGraphLlm opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphAudio opset g inputs = .ok outs2) :
     outs1 = outs2 :=
-  evalOnnxGraphQuant_ok_eq_llm (evalOnnxGraphExtended_imp_quant h1) h2
+  evalOnnxGraphQuant_ok_eq_audio (evalOnnxGraphExtended_imp_quant h1) h2
 
-theorem evalOnnxGraphWithOpset_ok_eq_llm {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraphWithOpset_ok_eq_audio {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraphWithOpset opset g inputs = .ok outs1)
-    (h2 : evalOnnxGraphLlm opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphAudio opset g inputs = .ok outs2) :
     outs1 = outs2 :=
-  evalOnnxGraphExtended_ok_eq_llm (evalOnnxGraphWithOpset_imp_extended h1) h2
+  evalOnnxGraphExtended_ok_eq_audio (evalOnnxGraphWithOpset_imp_extended h1) h2
 
-theorem evalOnnxGraph_ok_eq_llm {opset : Int} {g : OnnxGraph}
+theorem evalOnnxGraph_ok_eq_audio {opset : Int} {g : OnnxGraph}
     {inputs outs1 outs2 : Array (Machine.Surface UInt16)}
     (h1 : evalOnnxGraph g inputs = .ok outs1)
-    (h2 : evalOnnxGraphLlm opset g inputs = .ok outs2) :
+    (h2 : evalOnnxGraphAudio opset g inputs = .ok outs2) :
     outs1 = outs2 :=
-  evalOnnxGraphWithOpset_ok_eq_llm (evalOnnxGraph_imp_withOpset h1) h2
+  evalOnnxGraphWithOpset_ok_eq_audio (evalOnnxGraph_imp_withOpset h1) h2
 
-theorem evalOnnxBytes_of_llm {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
+theorem evalOnnxBytes_of_audio {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
     {inputs outs : Array (Machine.Surface UInt16)}
     {model : OnnxModel} {opset : Int}
     (hParse : parseOnnx rawOnnx = .ok model)
     (hOpset : extractDefaultOnnxOpset model.opsetImports.toList = .ok opset)
-    (hEval : evalOnnxGraphLlm opset model.graph inputs = .ok outs) :
+    (hEval : evalOnnxGraphAudio opset model.graph inputs = .ok outs) :
     evalOnnxBytes rawOnnx opts inputs = .ok outs := by
   unfold evalOnnxBytes
   simp only [bind, Except.bind, hParse, extractDefaultOnnxOpset_implies_check hOpset]
   cases hOld : evalOnnxGraph model.graph inputs with
   | ok outs1 =>
-    exact congrArg Except.ok (evalOnnxGraph_ok_eq_llm hOld hEval)
+    exact congrArg Except.ok (evalOnnxGraph_ok_eq_audio hOld hEval)
   | error _ =>
     simp only [hOpset]
     cases hCtx : evalOnnxGraphWithOpset opset model.graph inputs with
     | ok outs2 =>
-      exact congrArg Except.ok (evalOnnxGraphWithOpset_ok_eq_llm hCtx hEval)
+      exact congrArg Except.ok (evalOnnxGraphWithOpset_ok_eq_audio hCtx hEval)
     | error _ =>
       cases hExt : evalOnnxGraphExtended opset model.graph inputs with
       | ok outs3 =>
-        exact congrArg Except.ok (evalOnnxGraphExtended_ok_eq_llm hExt hEval)
+        exact congrArg Except.ok (evalOnnxGraphExtended_ok_eq_audio hExt hEval)
       | error _ =>
         cases hQ : evalOnnxGraphQuant opset model.graph inputs with
         | ok outs4 =>
-          exact congrArg Except.ok (evalOnnxGraphQuant_ok_eq_llm hQ hEval)
+          exact congrArg Except.ok (evalOnnxGraphQuant_ok_eq_audio hQ hEval)
         | error _ =>
           cases hPal : evalOnnxGraphQuantPal opset model.graph inputs with
           | ok outs5 =>
-            exact congrArg Except.ok (evalOnnxGraphQuantPal_ok_eq_llm hPal hEval)
+            exact congrArg Except.ok (evalOnnxGraphQuantPal_ok_eq_audio hPal hEval)
           | error _ =>
-            simp [hEval]
+            cases hLlm : evalOnnxGraphLlm opset model.graph inputs with
+            | ok outs6 =>
+              exact congrArg Except.ok (evalOnnxGraphLlm_ok_eq_audio hLlm hEval)
+            | error _ =>
+              simp [hEval]
 
 -- ============================================================================
 -- Shared Step Composition Helpers
@@ -2792,8 +3038,28 @@ abbrev LowerLlmNodeResult (opset : Int) (nd : OnnxNode)
       evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
       AllNonNaN mp1 ((outName, yOnnx) :: envOnnx))
 
+/-- Single-node simulation result for Audio-layer ONNX ops (1D `Conv`, quantized 1D `Conv`,
+    multi-output `Split`, `Unsqueeze`, `Squeeze`, evaluated by `evalOnnxNodeAudio`, leaving
+    `int64Inits` and `deqMp` / `deqEnv` unchanged). Supports both single-output and multi-output
+    (`Split`) nodes. -/
+abbrev LowerAudioNodeResult (opset : Int) (inits : List OnnxInitSpec)
+    (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap) (nd : OnnxNode)
+    (nextVid nv1 : Nat) (mp mp1 : OnnxLowerMap) (coreNds : List (IRNode CoreOp))
+    (envOnnx : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (envCore : Env CoreQuantScalar) : Prop :=
+  ∃ (envOnnx1 : OnnxValEnv) (envCore1 : Env CoreQuantScalar),
+    nextVid ≤ nv1 ∧
+    (∀ v, v < nextVid → envCore1 v = envCore v) ∧
+    (InitEnvMatch inits envOnnx → InitEnvMatch inits envOnnx1) ∧
+    evalOnnxNodeAudio opset inits int64Inits quantInits envOnnx deqEnv nd =
+      .ok (envOnnx1, int64Inits, deqEnv) ∧
+    evalNodes onnxCoreQuantSem envCore coreNds = some envCore1 ∧
+    LowerEnvRel nv1 mp1 envOnnx1 envCore1 ∧
+    (AllNonNaN mp envOnnx →
+      evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
+      AllNonNaN mp1 envOnnx1)
+
 /-- Unified simulation conclusion for `lowerOnnxNodes_sim` across all FP16, quantized,
-    palettized, and LLM ONNX ops. -/
+    palettized, LLM, and Audio ONNX ops. -/
 abbrev LowerNodesQuantSimResult (opset : Int) (inits : List OnnxInitSpec)
     (int64Inits int64Inits' : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap) (nodes : List OnnxNode)
     (nextVid' : Nat) (mp mp' : OnnxLowerMap) (deqMp' : OnnxDeqLowerMap)
@@ -2802,7 +3068,7 @@ abbrev LowerNodesQuantSimResult (opset : Int) (inits : List OnnxInitSpec)
   ∃ (envOnnx' : OnnxValEnv) (deqEnv' : OnnxDeqWeightMap)
     (envCore' : Env CoreQuantScalar) (newNodes : List (IRNode CoreOp)),
     coreNodes = acc.reverse ++ newNodes ∧
-    evalOnnxNodesLlm opset inits int64Inits quantInits envOnnx deqEnv nodes =
+    evalOnnxNodesAudio opset inits int64Inits quantInits envOnnx deqEnv nodes =
       .ok (envOnnx', int64Inits', deqEnv') ∧
     evalNodes onnxCoreQuantSem envCore newNodes = some envCore' ∧
     LowerEnvRel nextVid' mp' envOnnx' envCore' ∧
@@ -3565,5 +3831,43 @@ theorem CoreMacroState.finishSingleLlm
     hYSh hOutDims hNotDupOnnx hEvalNd
     (by rw [evalNodes_append, st.hOnnx]; simp [evalNodes, hOnnxLast])
     (fun hNN => ⟨by rw [evalNodes_append, st.hCoreNN hNN]; simp [evalNodes, hCoreLast hNN], hYNN hNN⟩)
+
+/-- Build a `LowerAudioNodeResult` for a single-output Audio-layer ONNX node evaluated under
+    `evalOnnxNodeAudio`. -/
+theorem lowerAudioNodeResult_single
+    {opset : Int} {inits : List OnnxInitSpec}
+    {int64Inits : OnnxInt64InitMap} {quantInits : OnnxQuantInitMap} {nd : OnnxNode}
+    {nextVid nvMid : Nat} {mp : OnnxLowerMap}
+    {emitted : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {deqEnv : OnnxDeqWeightMap} {envCore envMid : Env CoreQuantScalar}
+    {outName : String} {outShape : List Nat} {yOnnx : TensorVal UInt16}
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hNvLe : nextVid ≤ nvMid)
+    (hMidPresLo : ∀ v, v < nextVid → envMid v = envCore v)
+    (hMidPresHi : ∀ v, nvMid ≤ v → envMid v = envCore v)
+    (hYSh : yOnnx.shape = outShape)
+    (hOutDims : (onnxShapeToDims? outShape).isSome = true)
+    (hNotDupOnnx : (onnxValEnvLookup envOnnx outName).isSome = false)
+    (hEvalNd : evalOnnxNodeAudio opset inits int64Inits quantInits envOnnx deqEnv nd =
+      .ok (((outName, yOnnx) :: envOnnx), int64Inits, deqEnv))
+    (hEvalOnnxStep : evalNodes onnxCoreQuantSem envCore emitted =
+      some (Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))))
+    (hStepNN : AllNonNaN mp envOnnx →
+      evalNodes coreFp16QuantSem envCore emitted =
+        some (Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx))) ∧
+      ∀ idx, isF16NaN (yOnnx.data idx) = false) :
+    LowerAudioNodeResult opset inits int64Inits quantInits nd nextVid (nvMid + 1) mp
+      ((outName, nvMid, outShape, false) :: mp) emitted envOnnx deqEnv envCore := by
+  refine ⟨(outName, yOnnx) :: envOnnx,
+    Env.set envMid nvMid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)),
+    Nat.le_succ_of_le hNvLe, ?_, fun hInit => initEnvMatch_cons hInit hNotDupOnnx,
+    hEvalNd, hEvalOnnxStep,
+    lowerEnvRel_step_mid (outName := outName) (yOnnx := yOnnx) false
+      hRel hNvLe hMidPresLo hMidPresHi hYSh (fun _ => hOutDims),
+    fun hNN => ⟨(hStepNN hNN).1, allNonNaN_step false hNN (fun _ => (hStepNN hNN).2)⟩⟩
+  intro v hv
+  simp only [Env.set, beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hNvLe)),
+    Bool.false_eq_true, ↓reduceIte]
+  exact hMidPresLo v hv
 
 end Vane.Proofs.E2E

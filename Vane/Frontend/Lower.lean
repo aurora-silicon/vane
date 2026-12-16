@@ -13,19 +13,20 @@ public section
 Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
 (`compileOnnxBytes`), supporting static FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`)
-initializers and 31 ONNX operators:
+initializers and 34 ONNX operators:
 `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, opset ≥ 21 for `INT4`/`UINT4` and
-`block_size = 0`), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional `saturate ∈ {0, 1}`
-for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`, 1D finite FP16
-codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, consumed by native quantized `Conv` and
-static `Gemm`),
+`block_size = 0`, 4D/3D/2D weights), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional
+`saturate ∈ {0, 1}` for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`,
+1D finite FP16 codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, 4D/3D/2D weights consumed by
+native quantized `Conv`, 1D-`Conv`, and static `Gemm`),
 `Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Gelu` (opset ≥ 20), `Reciprocal`, `Sqrt`,
-`Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv`, `GlobalAveragePool`, `ReduceMean`
-(opset `< 18` & `≥ 18`), `Softmax` (opset ≥ 13), `LayerNormalization` (opset ≥ 17),
-`RMSNormalization` (opset ≥ 23), `MaxPool`, `AveragePool`
+`Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv` (2D 4D and 1D 3D FP16 + quantized/palettized),
+`GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`), `Softmax` (opset ≥ 13),
+`LayerNormalization` (opset ≥ 17), `RMSNormalization` (opset ≥ 23), `MaxPool`, `AveragePool`
 (`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, `Concat` (4D channel-axis and general normalized
 `axis` with activation and/or FP16 initializer operands), `Reshape` (opset ≥ 5), `Transpose`,
-`Slice` (opset ≥ 10), and dynamic batched `MatMul` (2D/3D/4D with activation and/or FP16
+`Slice` (opset ≥ 10), `Split` (opset ≥ 13 & ≥ 18, multi-output), `Unsqueeze` (opset ≥ 13),
+`Squeeze` (opset ≥ 13), and dynamic batched `MatMul` (2D/3D/4D with activation and/or FP16
 initializer operands).
 
 No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActBitExactCore` gates `Conv + Act`
@@ -2212,8 +2213,8 @@ def lowerRmsNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp :
     xShape coreSh redCoreSh emitAxes epsBits scalePrepNds)
 
 /-- Validate a quantized/palettized weight shape (positive 4D `[Cout, Cin, Kh, Kw]` with `1×1`/`3×3`
-    kernel, or positive 2D `[Cout, Cin]` for `Gemm`) and return its canonical 4D
-    `(cout, cin, kh, kw)` dims. -/
+    kernel, positive 3D `[Cout, Cin, 1]` for pointwise 1D-`Conv`, or positive 2D `[Cout, Cin]`
+    for `Gemm`) and return its canonical 4D `(cout, cin, kh, kw)` dims. -/
 def resolveQuantWeightShape (opName : String) (sh : List Nat) :
     Except String (Nat × Nat × Nat × Nat) :=
   match sh with
@@ -2224,13 +2225,20 @@ def resolveQuantWeightShape (opName : String) (sh : List Nat) :
       pure (cout, cin, kh, kw)
     else
       throw s!"lowerOnnxToCore: {opName} 4D weight kernel ({kh}x{kw}) unsupported (expected 1x1 or 3x3)"
+  | [cout, cin, k] =>
+    if cout == 0 || cin == 0 then
+      throw s!"lowerOnnxToCore: {opName} 3D weight shape {sh} must have positive dims"
+    else if k == 1 then
+      pure (cout, cin, 1, 1)
+    else
+      throw s!"lowerOnnxToCore: {opName} 3D weight kernel size {k} unsupported (expected 1)"
   | [cout, cin] =>
     if cout == 0 || cin == 0 then
       throw s!"lowerOnnxToCore: {opName} 2D weight shape {sh} must have positive dims"
     else
       pure (cout, cin, 1, 1)
   | other =>
-    throw s!"lowerOnnxToCore: {opName} expects 4D [Cout, Cin, Kh, Kw] or 2D [Cout, Cin] weight, got {other}"
+    throw s!"lowerOnnxToCore: {opName} expects 4D [Cout, Cin, Kh, Kw], 3D [Cout, Cin, 1], or 2D [Cout, Cin] weight, got {other}"
 
 /-- Validate `DequantizeLinear` `x_scale` shape and normalized axis, returning `true` for
     per-tensor or `false` for per-channel (`axis = 0`). -/
@@ -2463,8 +2471,69 @@ def lowerDequantizeLinear (opset : Int) (inits : List OnnxInitSpec)
   pure (nextVid + 2, mp, (outName, entry) :: deqMp,
     emitDeqWeightNodes baseName nextVid cout cin kh kw qSpec)
 
+/-- Lower an ONNX FP16 3D 1D-`Conv` node (`[1, Cin, Win] * [Cout, CinW, K] -> [1, Cout, Wout]`)
+    by lifting activation to `[1, Cin, 1, Win]`, weight payload bytes to `.const` `[Cout, CinW, 1, K]`,
+    emitting `.conv 1 k 1 sx #[0, pl, 0, pr] groups hasBias .none`, and unlifting back to
+    `[1, Cout, Wout]`. -/
+def lowerConv1D (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Conv1D expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Conv1D" mp outName
+  let (xVid, xShape) ← lookupActivation "Conv1D" mp nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let some wSpec := onnxFp16InitLookup inits wName
+    | throw s!"lowerOnnxToCore: Conv1D weight '{wName}' must be a static FP16 initializer"
+  let bInfo? ← match optionalInputName nd with
+    | none => pure none
+    | some bn =>
+      if (onnxFp16InitLookup inits bn).isNone then
+        throw s!"lowerOnnxToCore: Conv1D bias '{bn}' must be a static FP16 initializer"
+      let info ← lookupConstTensor "Conv1D" mp bn
+      pure (some info)
+  let attrs ← parseOnnxConv1DAttrs nd.attributes.toList
+  match xShape, wSpec.shape with
+  | [1, cin, win], [cout, cinW, k] =>
+    let rc ← resolveOnnxConv1D attrs xShape wSpec.shape (bInfo?.map (·.2))
+    let baseName := if nd.name.isEmpty then outName else nd.name
+    let x4Vid := nextVid
+    let w4Vid := nextVid + 1
+    let y4Vid := nextVid + 2
+    let outVid := nextVid + 3
+    let x4Node : IRNode CoreOp := {
+      name := s!"{baseName}_x4d"
+      op := .reshape #[1, cin, 1, win]
+      inputs := #[xVid]
+      outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+    }
+    let w4Node : IRNode CoreOp := {
+      name := s!"{baseName}_w4d"
+      op := .const (.fp16 wSpec.fp16Bytes)
+      inputs := #[]
+      outputs := #[(w4Vid, { shape := #[cout, cinW, 1, k], dtype := .fp16 })]
+    }
+    let convNode : IRNode CoreOp := {
+      name := s!"{baseName}_conv"
+      op := .conv 1 rc.k 1 rc.sx rc.pads rc.groups bInfo?.isSome .none
+      inputs := match bInfo? with
+        | none => #[x4Vid, w4Vid]
+        | some (bVid, _) => #[x4Vid, w4Vid, bVid]
+      outputs := #[(y4Vid, { shape := #[1, cout, 1, rc.wout], dtype := .fp16 })]
+    }
+    let outNode : IRNode CoreOp := {
+      name := baseName
+      op := .reshape #[1, cout, rc.wout]
+      inputs := #[y4Vid]
+      outputs := #[(outVid, { shape := #[1, cout, rc.wout], dtype := .fp16 })]
+    }
+    pure (nextVid + 4, (outName, outVid, rc.outShape, false) :: mp, [x4Node, w4Node, convNode, outNode])
+  | _, _ =>
+    throw s!"lowerOnnxToCore: Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={xShape} w={wSpec.shape}"
+
 /-- Lower an ONNX `Conv` node whose weight input `nd.inputs[1]!` is a statically dequantized
-    quantized weight in `deqMp` into a native quantized CoreIR `.conv` node. -/
+    quantized weight in `deqMp` into a native quantized CoreIR `.conv` node (supporting both
+    4D `[Cout, Cin, Kh, Kw]` and pointwise 3D `[Cout, Cin, 1]` weights). -/
 def lowerConvQuant (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap)
     (deqMp : OnnxDeqLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
@@ -2502,8 +2571,51 @@ def lowerConvQuant (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMa
       outputs := #[(outVid, outTy)]
     }
     pure (nextVid + 1, (outName, outVid, rc.outShape, false) :: mp, [coreNode])
+  | [cout, _cinW, k] =>
+    match xShape with
+    | [1, cin, win] =>
+      if k != 1 then
+        throw s!"lowerOnnxToCore: quantized Conv1D requires kernel size 1, got {k}"
+      let (bInfo?, bWords?) ← resolveQuantBias "quantized Conv1D" inits mp (optionalInputName nd)
+      let attrs ← parseOnnxConv1DAttrs nd.attributes.toList
+      let rc ← resolveOnnxConv1D attrs xShape wEntry.shape (bInfo?.map (·.2))
+      if rc.groups != 1 then
+        throw s!"lowerOnnxToCore: quantized Conv1D requires group=1, got {rc.groups}"
+      if rc.sx != 1 then
+        throw s!"lowerOnnxToCore: quantized Conv1D requires strides=[1], got [{rc.sx}]"
+      if rc.pads != #[0, 0, 0, 0] then
+        throw s!"lowerOnnxToCore: quantized Conv1D requires pads=[0, 0], got {rc.pads.toList}"
+      if !neConvQuantBiasOk wEntry.qWeights cout bWords? then
+        throw s!"lowerOnnxToCore: quantized Conv1D bias failed exact folding validation for '{outName}'"
+      let baseName := if nd.name.isEmpty then outName else nd.name
+      let x4Vid := nextVid
+      let y4Vid := nextVid + 1
+      let outVid := nextVid + 2
+      let x4Node : IRNode CoreOp := {
+        name := s!"{baseName}_x4d"
+        op := .reshape #[1, cin, 1, win]
+        inputs := #[xVid]
+        outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+      }
+      let convNode : IRNode CoreOp := {
+        name := s!"{baseName}_conv"
+        op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 bInfo?.isSome .none
+        inputs := match bInfo? with
+          | none => #[x4Vid, wEntry.vid]
+          | some (bVid, _) => #[x4Vid, wEntry.vid, bVid]
+        outputs := #[(y4Vid, { shape := #[1, cout, 1, rc.wout], dtype := .fp16 })]
+      }
+      let outNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape #[1, cout, rc.wout]
+        inputs := #[y4Vid]
+        outputs := #[(outVid, { shape := #[1, cout, rc.wout], dtype := .fp16 })]
+      }
+      pure (nextVid + 3, (outName, outVid, rc.outShape, false) :: mp, [x4Node, convNode, outNode])
+    | _ =>
+      throw s!"lowerOnnxToCore: quantized Conv1D expects 3D input [1,Cin,Win], got x={xShape}"
   | _ =>
-    throw s!"lowerOnnxToCore: quantized Conv expects 4D weight [Cout, Cin, Kh, Kw], got {wEntry.shape}"
+    throw s!"lowerOnnxToCore: quantized Conv expects 4D [Cout, Cin, Kh, Kw] or 3D [Cout, Cin, 1] weight, got {wEntry.shape}"
 
 /-- Lower a static ONNX `Gemm` node (`transA = 0`, `transB = 1`, `alpha = 1.0`, `beta = 1.0`)
     whose weight input `nd.inputs[1]!` is a statically dequantized 2D `[Cout, Cin]` weight in
@@ -2543,6 +2655,175 @@ def lowerGemmQuant (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMa
   }
   pure (nextVid + 1, (outName, outVid, [1, cout], false) :: mp, [convNode])
 
+/-- Verify every `Split` output tensor name is non-empty, pairwise distinct, and disjoint from
+    `mp`, `int64Inits`, `quantInits`, and `deqMp`. -/
+def checkSplitOutputsFreshLower (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (deqMp : OnnxDeqLowerMap) (mp : OnnxLowerMap) (seen : List String) :
+    List String → Except String Unit
+  | [] => .ok ()
+  | name :: rest =>
+    if name.isEmpty then
+      .error "lowerOnnxToCore: Split output name is empty"
+    else if seen.contains name || (lookupLowerMap mp name).isSome ||
+            (onnxInt64EnvLookup int64Inits name).isSome ||
+            (onnxQuantInitLookup quantInits name).isSome ||
+            (lookupDeqLowerMap deqMp name).isSome then
+      .error s!"lowerOnnxToCore: duplicate SSA tensor name '{name}'"
+    else
+      checkSplitOutputsFreshLower int64Inits quantInits deqMp mp (name :: seen) rest
+
+/-- Sequentially emit CoreIR `.slice` (and optional `[1, 1, o1] -> [1, o1]` unlift) nodes for each
+    `(outName, sz)` output of an ONNX `Split` node, binding all `K` outputs into `mp`. -/
+def lowerSplitOutputsAux (baseName : String) (inVid : ValueId) (inShape : List Nat)
+    (ax offset nextVid : Nat) (mp : OnnxLowerMap) :
+    List String → List Nat → Except String (Nat × OnnxLowerMap × List (IRNode CoreOp))
+  | [], [] => .ok (nextVid, mp, [])
+  | outName :: restNames, sz :: restSizes => do
+    let rank := inShape.length
+    let beg := (Array.replicate rank 0).set! ax offset
+    let en := inShape.toArray.set! ax (offset + sz)
+    let st := Array.replicate rank 1
+    if !validSliceParams inShape beg en st then
+      throw s!"lowerOnnxToCore: Split invalid slice bounds for '{outName}' shape={inShape} axis={ax} [{offset}, {offset + sz})"
+    let outShape := sliceShape inShape beg en st
+    if (onnxShapeToDims? outShape).isNone then
+      throw s!"lowerOnnxToCore: Split output '{outName}' has unsupported shape {outShape}"
+    let outBase := s!"{baseName}_{outName}"
+    let (nv1, outVid, nds1) :=
+      if inShape.length == 2 && inShape.getD 0 0 >= 2 then
+        let beg3 := #[0, beg.getD 0 0, beg.getD 1 0]
+        let en3 := #[1, en.getD 0 0, en.getD 1 0]
+        let st3 := #[1, st.getD 0 0, st.getD 1 0]
+        let o0 := outShape.getD 0 0
+        let o1 := outShape.getD 1 0
+        let slVid := nextVid
+        let slNode : IRNode CoreOp := {
+          name := if o0 == 1 then s!"{outBase}_sl3" else outBase
+          op := .slice beg3 en3 st3
+          inputs := #[inVid]
+          outputs := #[(slVid, { shape := #[1, o0, o1], dtype := .fp16 })]
+        }
+        if o0 == 1 then
+          let (nv2, rVid, rshNds) := emitReshapeBridged outBase slVid [1, 1, o1] [1, o1] (nextVid + 1)
+          (nv2, rVid, slNode :: rshNds)
+        else
+          (nextVid + 1, slVid, [slNode])
+      else
+        let slNode : IRNode CoreOp := {
+          name := outBase
+          op := .slice beg en st
+          inputs := #[inVid]
+          outputs := #[(nextVid, { shape := outShape.toArray, dtype := .fp16 })]
+        }
+        (nextVid + 1, nextVid, [slNode])
+    let (nvRest, mpRest, ndsRest) ←
+      lowerSplitOutputsAux baseName inVid inShape ax (offset + sz) nv1
+        ((outName, outVid, outShape, false) :: mp) restNames restSizes
+    pure (nvRest, mpRest, nds1 ++ ndsRest)
+  | _, _ =>
+    .error "lowerOnnxToCore: Split output count mismatch"
+
+/-- Lower a multi-output ONNX `Split` node (opset ≥ 13 & ≥ 18) into `K` CoreIR `.slice` nodes
+    (with 2D `[M, K]` lifting and `[1, 1, o1] -> [1, o1]` unlifting when needed), binding all
+    `K` outputs into `OnnxLowerMap`. -/
+def lowerSplit (opset : Int) (int64Inits : OnnxInt64InitMap) (quantInits : OnnxQuantInitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (deqMp : OnnxDeqLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 13 then
+    throw s!"lowerOnnxToCore: Split requires opset >= 13, got {opset}"
+  if nd.inputs.size != 1 && nd.inputs.size != 2 then
+    throw s!"lowerOnnxToCore: Split expects 1 or 2 inputs, got {nd.inputs.size}"
+  if nd.outputs.isEmpty then
+    throw "lowerOnnxToCore: Split expects at least 1 output, got 0"
+  let attrs ← parseOnnxSplitAttrs opset nd.attributes.toList
+  checkSplitOutputsFreshLower int64Inits quantInits deqMp mp [] nd.outputs.toList
+  let (inVid, inShape) ← lookupActivation "Split" mp nd.inputs[0]!
+  if (onnxShapeToDims? inShape).isNone then
+    throw s!"lowerOnnxToCore: Split unsupported input shape {inShape}"
+  let rank := inShape.length
+  let aNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"lowerOnnxToCore: Split axis={attrs.axis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  let k := nd.outputs.size
+  if rank == 4 && ax == 0 && k != 1 then
+    throw s!"lowerOnnxToCore: Split cannot split 4D batch axis 0 into {k} outputs"
+  let splitVals? : Option (Array Int) ←
+    if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let splitName := nd.inputs[1]!
+      let some splitSpec := onnxInt64EnvLookup int64Inits splitName
+        | throw s!"lowerOnnxToCore: Split split input '{splitName}' must be a static INT64 initializer"
+      if splitSpec.shape.length != 1 then
+        throw s!"lowerOnnxToCore: Split split initializer '{splitName}' must be 1D, got shape {splitSpec.shape}"
+      pure (some splitSpec.values)
+    else
+      pure none
+  let dim := inShape.getD ax 0
+  let sizes ← resolveOnnxSplitSizes opset dim k attrs.numOutputs? splitVals?
+  let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+  lowerSplitOutputsAux baseName inVid inShape ax 0 nextVid mp nd.outputs.toList sizes
+
+/-- Lower an ONNX `Unsqueeze` node (opset ≥ 13, 2 inputs `[X, axes]`, 0 attributes, 1 output)
+    into CoreIR via `emitReshapeBridged`. -/
+def lowerUnsqueeze (opset : Int) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 13 then
+    throw s!"lowerOnnxToCore: Unsqueeze requires opset >= 13, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Unsqueeze expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Unsqueeze (opset >= 13) expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Unsqueeze" mp outName
+  let (inVid, inShape) ← lookupActivation "Unsqueeze" mp nd.inputs[0]!
+  let axesName := nd.inputs[1]!
+  let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+    | throw s!"lowerOnnxToCore: Unsqueeze axes input '{axesName}' must be a static INT64 initializer"
+  if axesSpec.shape.length != 1 then
+    throw s!"lowerOnnxToCore: Unsqueeze axes initializer '{axesName}' must be 1D, got shape {axesSpec.shape}"
+  let outShape ← resolveOnnxUnsqueezeShape inShape axesSpec.values
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"lowerOnnxToCore: Unsqueeze unsupported output shape {outShape}"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let coreInSh := onnxShapeToCoreShape inShape
+  let coreOutSh := onnxShapeToCoreShape outShape
+  let (nv1, outVid, nds) := emitReshapeBridged baseName inVid coreInSh coreOutSh nextVid
+  pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
+
+/-- Lower an ONNX `Squeeze` node (opset ≥ 13, 1 or 2 inputs `[X(, axes)]`, 0 attributes, 1 output)
+    into CoreIR via `emitReshapeBridged`. -/
+def lowerSqueeze (opset : Int) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 13 then
+    throw s!"lowerOnnxToCore: Squeeze requires opset >= 13, got {opset}"
+  if (nd.inputs.size != 1 && nd.inputs.size != 2) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Squeeze expects 1 or 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Squeeze (opset >= 13) expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Squeeze" mp outName
+  let (inVid, inShape) ← lookupActivation "Squeeze" mp nd.inputs[0]!
+  let axesVals? : Option (Array Int) ←
+    if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let axesName := nd.inputs[1]!
+      let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+        | throw s!"lowerOnnxToCore: Squeeze axes input '{axesName}' must be a static INT64 initializer"
+      if axesSpec.shape.length != 1 then
+        throw s!"lowerOnnxToCore: Squeeze axes initializer '{axesName}' must be 1D, got shape {axesSpec.shape}"
+      pure (some axesSpec.values)
+    else
+      pure none
+  let outShape ← resolveOnnxSqueezeShape inShape axesVals?
+  if (onnxShapeToDims? outShape).isNone then
+    throw s!"lowerOnnxToCore: Squeeze unsupported output shape {outShape}"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let coreInSh := onnxShapeToCoreShape inShape
+  let coreOutSh := onnxShapeToCoreShape outShape
+  let (nv1, outVid, nds) := emitReshapeBridged baseName inVid coreInSh coreOutSh nextVid
+  pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
+
 /-- Lower a single ONNX node into one or more CoreIR nodes, updating the symbol maps and next `ValueId`. -/
 def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
     (quantInits : OnnxQuantInitMap) (nextVid : Nat) (mp : OnnxLowerMap)
@@ -2566,6 +2847,10 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
     if nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome then do
       let (nv', mp', coreNds) ← lowerConvQuant inits nextVid mp deqMp nd
       pure (nv', mp', int64Inits, deqMp, coreNds)
+    else if nd.inputs.size >= 1 &&
+        (match lookupLowerMap mp nd.inputs[0]! with | some (_, sh, false) => sh.length == 3 | _ => false) then do
+      let (nv', mp', coreNds) ← lowerConv1D inits nextVid mp nd
+      pure (nv', mp', int64Inits, deqMp, coreNds)
     else do
       let (nv', mp', coreNds) ← lowerConv nextVid mp nd
       pure (nv', mp', int64Inits, deqMp, coreNds)
@@ -2576,6 +2861,9 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
     else do
       let (nv', mp', coreNds) ← lowerGemm inits nextVid mp nd
       pure (nv', mp', int64Inits, deqMp, coreNds)
+  | "Split" =>
+    let (nv', mp', coreNds) ← lowerSplit opset int64Inits quantInits nextVid mp deqMp nd
+    pure (nv', mp', int64Inits, deqMp, coreNds)
   | _ => do
     let (nv', mp', coreNds) ←
       match nd.opType with
@@ -2604,6 +2892,8 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "Reshape" => lowerReshape opset int64Inits nextVid mp nd
       | "Transpose" => lowerTranspose nextVid mp nd
       | "Slice" => lowerSlice opset int64Inits nextVid mp nd
+      | "Unsqueeze" => lowerUnsqueeze opset int64Inits nextVid mp nd
+      | "Squeeze" => lowerSqueeze opset int64Inits nextVid mp nd
       | "MatMul" => lowerMatMul inits nextVid mp nd
       | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
     pure (nv', mp', int64Inits, deqMp, coreNds)

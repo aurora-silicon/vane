@@ -8,6 +8,7 @@ import Vane.Proofs.E2E.Surface
 import Vane.Proofs.E2E.SimNormAct
 import Vane.Proofs.E2E.SimTensorOps
 import Vane.Proofs.E2E.SimQuant
+import Vane.Proofs.E2E.SimAudio
 
 public section
 
@@ -20,10 +21,12 @@ Proves `lowerOnnxNodes_sim` by dispatching to clean per-op simulation lemmas
 plus `lowerOnnxPeBinary_sim`, `lowerConcat_sim`, `lowerReshape_sim`, `lowerTranspose_sim`,
 `lowerSlice_sim`, `lowerMatMul_sim` in `SimTensorOps`, `lowerGelu_sim`, `lowerReciprocal_sim`,
 `lowerSqrt_sim`, `lowerReduceMean_sim`, `lowerSoftmax_sim`, `lowerLayerNorm_sim` in `SimNormAct`,
-and `lowerCastQuantToInt64_sim`, `lowerGatherPal_sim`, `lowerDequantizeLinear_sim`,
-`lowerConvQuant_sim`, `lowerGemmQuant_sim` in `SimQuant`)
-built on `lowerExtNodeResult_ctx` / `lowerNodesQuantSim_of_extStep`, plus
-`resolveOnnxOutputs_sim` and input/surface alignment helpers used by
+`lowerCastQuantToInt64_sim`, `lowerGatherPal_sim`, `lowerDequantizeLinear_sim`,
+`lowerConvQuant_sim`, `lowerGemmQuant_sim` in `SimQuant`, and `lowerConv1D_sim`,
+`lowerDequantizeLinear1D_sim`, `lowerGatherPal1D_sim`, `lowerConvQuant1D_sim`, `lowerSplit_sim`,
+`lowerUnsqueeze_sim`, `lowerSqueeze_sim` in `SimAudio`)
+built on `lowerExtNodeResult_ctx` / `lowerNodesQuantSim_of_extStep` / `lowerNodesQuantSim_of_audioStep`,
+plus `resolveOnnxOutputs_sim` and input/surface alignment helpers used by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`.
 
 Every step proves unconditional bit-exact simulation under `onnxCoreQuantSem` (including
@@ -1326,28 +1329,53 @@ theorem lowerOnnxNodes_sim
         exact lowerCastQuantToInt64_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
           hS1 hTail hRel hDeqRel hInit ih
       · rename_i hStr
-        exact lowerGatherPal_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
-          hS1 hTail hRel hDeqRel hInit ih
+        by_cases hIs3D : ∃ idxSpec, onnxInt64EnvLookup int64Inits nd.inputs[1]! = some idxSpec ∧ idxSpec.shape.length = 3
+        · exact lowerGatherPal1D_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hIs3D
+            hS1 hTail hRel hDeqRel hInit ih
+        · exact lowerGatherPal_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
+            (fun idxSpec hLu h3 => hIs3D ⟨idxSpec, hLu, h3⟩)
+            hS1 hTail hRel hDeqRel hInit ih
       · rename_i hStr
         obtain ⟨⟨nv1', mp1', deqMp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
         cases hPure
-        exact lowerDequantizeLinear_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
-          hL hTail hRel hDeqRel hInit ih
+        by_cases hIs3D : ∃ xSpec, onnxQuantInitLookup quantInits nd.inputs[0]! = some xSpec ∧ xSpec.shape.length = 3
+        · exact lowerDequantizeLinear1D_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hIs3D
+            hL hTail hRel hDeqRel hInit ih
+        · exact lowerDequantizeLinear_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr)
+            (fun xSpec hLu h3 => hIs3D ⟨xSpec, hLu, h3⟩)
+            hL hTail hRel hDeqRel hInit ih
       · rename_i hStr
         by_cases hQ : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = true
         · simp only [hQ, ↓reduceIte] at hS1
           obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
           cases hPure
-          exact lowerConvQuant_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hQ
-            hL hTail hRel hDeqRel hInit ih
+          by_cases hIs3D : ∃ wEntry, lookupDeqLowerMap deqMp nd.inputs[1]! = some wEntry ∧ wEntry.shape.length = 3
+          · exact lowerConvQuant1D_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hQ hIs3D
+              hL hTail hRel hDeqRel hInit ih
+          · exact lowerConvQuant_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hQ
+              (fun wEntry hLu h3 => hIs3D ⟨wEntry, hLu, h3⟩)
+              hL hTail hRel hDeqRel hInit ih
         · have hQF : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = false :=
             Bool.eq_false_iff.mpr hQ
           simp only [hQF, Bool.false_eq_true, ↓reduceIte] at hS1
-          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
-          cases hPure
-          exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
-            (by rw [hOp, hStr]; decide) (fun _ => hQF)
-            (lowerConv_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
+          split at hS1
+          · split at hS1
+            · obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+              cases hPure
+              exact lowerNodesQuantSim_of_audioStep
+                (lowerConv1D_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hQF hL hRel hDeqRel hInit)
+                hDeqRel hInit hTail ih
+            · obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+              cases hPure
+              exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
+                (by rw [hOp, hStr]; decide) (fun _ => hQF)
+                (lowerConv_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
+          · simp only [Bool.and_false, Bool.false_eq_true, ↓reduceIte] at hS1
+            obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+            cases hPure
+            exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
+              (by rw [hOp, hStr]; decide) (fun _ => hQF)
+              (lowerConv_sim hDomOk hDisj (hOp.trans hStr) hL hRel) hDeqRel hInit hTail ih
       · rename_i hStr
         by_cases hQ : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = true
         · simp only [hQ, ↓reduceIte] at hS1
@@ -1363,7 +1391,13 @@ theorem lowerOnnxNodes_sim
           exact lowerNodesQuantSim_of_extStep hDomOk hDisj hDisjQ hDisjD
             (by rw [hOp, hStr]; decide) (fun _ => hQF)
             (lowerGemm_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit) hDeqRel hInit hTail ih
-      · rename_i hNotCast hNotGather hNotDeq hNotConv hNotGemm
+      · rename_i hStr
+        obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+        cases hPure
+        exact lowerNodesQuantSim_of_audioStep
+          (lowerSplit_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
+          hDeqRel hInit hTail ih
+      · rename_i hNotCast hNotGather hNotDeq hNotConv hNotGemm hNotSplit
         dsimp only at hS1
         have finishStd {k : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp))}
             (hBind : (k >>= fun p => pure (p.1, p.2.1, int64Inits, deqMp, p.2.2)) =
@@ -1388,6 +1422,16 @@ theorem lowerOnnxNodes_sim
           obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hBind
           cases hPure
           exact lowerNodesQuantSim_of_llmStep hDisj hDisjQ hDisjD (hSim hL) hDeqRel hInit hTail ih
+        have finishAudio {k : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp))}
+            (hBind : (k >>= fun p => pure (p.1, p.2.1, int64Inits, deqMp, p.2.2)) =
+              .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
+            (hSim : k = .ok (nv1, mp1, coreNds) →
+              LowerAudioNodeResult opset inits int64Inits quantInits nd nextVid nv1 mp mp1 coreNds envOnnx deqEnv envCore) :
+            LowerNodesQuantSimResult opset inits int64Inits int64Inits' quantInits (nd :: rest)
+              nextVid' mp mp' deqMp' acc coreNodes envOnnx deqEnv envCore := by
+          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hBind
+          cases hPure
+          exact lowerNodesQuantSim_of_audioStep (hSim hL) hDeqRel hInit hTail ih
         have ctxSimple {s : String} (hEq : nd.opType = s)
             (hNR : s ≠ "Reshape") (hNS : s ≠ "Slice") :
             evalOnnxNodeWithContext opset int64Inits envOnnx nd = evalOnnxNode envOnnx nd := by
@@ -1435,6 +1479,8 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerReshape_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerTranspose_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerSlice_sim hDomOk hDisj (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishAudio hS1 (fun hL => lowerUnsqueeze_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
+        · rename_i hStr; exact finishAudio hS1 (fun hL => lowerSqueeze_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
         · rename_i hStr; exact finishStd hS1 (fun hL => lowerMatMul_sim hDomOk hDisj (hOp.trans hStr) hL hRel hInit)
         · cases hS1
 

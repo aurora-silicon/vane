@@ -115,8 +115,8 @@ theorem lowerNodesQuantSim_of_extStep
       hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDup)
   refine ⟨envOnnx', deqEnv', envCore', coreNds ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesLlm
-    simp only [bind, Except.bind, evalOnnxNodeQuantPal_imp_llm hEvalPalNd]
+  · unfold evalOnnxNodesAudio
+    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd)]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnx1]
     exact hOnnxRest
@@ -161,8 +161,8 @@ theorem lowerNodesQuantSim_of_llmStep
       hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDup)
   refine ⟨envOnnx', deqEnv', envCore', coreNds ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesLlm
-    simp only [bind, Except.bind, hEvalLlmNd]
+  · unfold evalOnnxNodesAudio
+    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio hEvalLlmNd]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnx1]
     exact hOnnxRest
@@ -357,7 +357,7 @@ private theorem biasOfFn_eq_f16BytesToWords
     have hiB : i < shapeProd bSpec.shape := hProd.symm ▸ hi1
     simp [Array.getD, hiB, hi2]
 
-private theorem evalCoreConvQuantVal_exists_of_geom
+theorem evalCoreConvQuantVal_exists_of_geom
     {kh kw pt pl : Nat} {pads : Array Nat} {outShape : List Nat}
     {inD outD : TensorDims} {x : TensorVal UInt16}
     {entry : OnnxDeqWeightEntry} {wDeq : TensorVal CoreQuantScalar}
@@ -424,10 +424,11 @@ private theorem evalCoreConvQuantVal_exists_of_geom
 --    `lowerDequantizeLinear_sim` + `lowerCastQuantToInt64_sim` + `lowerGatherPal_sim`
 -- ============================================================================
 
-private theorem resolveQuantWeightShape_props {opName : String} {sh : List Nat}
+theorem resolveQuantWeightShape_props {opName : String} {sh : List Nat}
     {cout cin kh kw : Nat}
     (h : resolveQuantWeightShape opName sh = .ok (cout, cin, kh, kw)) :
     ((sh = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
+     (sh = [cout, cin, 1] ∧ kh = 1 ∧ kw = 1) ∨
      (sh = [cout, cin] ∧ kh = 1 ∧ kw = 1)) ∧
     0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw := by
   unfold resolveQuantWeightShape at h
@@ -448,6 +449,21 @@ private theorem resolveQuantWeightShape_props {opName : String} {sh : List Nat}
           Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2, hCDPos.1, hCDPos.2⟩
       · have hKF : ((c == 1 && d == 1) || (c == 3 && d == 3)) = false := Bool.eq_false_iff.mpr hK
         simp [hKF, throw, throwThe, MonadExceptOf.throw] at h
+  · rename_i a b k
+    by_cases hPosAB : (a == 0 || b == 0) = true
+    · simp [hPosAB, throw, throwThe, MonadExceptOf.throw] at h
+    · have hPosF : (a == 0 || b == 0) = false := Bool.eq_false_iff.mpr hPosAB
+      simp only [hPosF, Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
+      by_cases hK : (k == 1) = true
+      · simp only [hK, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl, rfl⟩
+        have hK1 : k = 1 := beq_iff_eq.mp hK
+        subst hK1
+        exact ⟨Or.inr (Or.inl ⟨rfl, rfl, rfl⟩),
+          Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2, Nat.zero_lt_one, Nat.zero_lt_one⟩
+      · have hKF : (k == 1) = false := Bool.eq_false_iff.mpr hK
+        simp [hKF, throw, throwThe, MonadExceptOf.throw] at h
   · rename_i a b
     by_cases hPosAB : (a == 0 || b == 0) = true
     · simp [hPosAB, throw, throwThe, MonadExceptOf.throw] at h
@@ -456,14 +472,14 @@ private theorem resolveQuantWeightShape_props {opName : String} {sh : List Nat}
         Except.ok.injEq, Prod.mk.injEq] at h
       rcases h with ⟨rfl, rfl, rfl, rfl⟩
       simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hPosF
-      exact ⟨Or.inr ⟨rfl, rfl, rfl⟩,
+      exact ⟨Or.inr (Or.inr ⟨rfl, rfl, rfl⟩),
         Nat.pos_of_ne_zero hPosF.1, Nat.pos_of_ne_zero hPosF.2, Nat.zero_lt_one, Nat.zero_lt_one⟩
   · simp [throw, throwThe, MonadExceptOf.throw] at h
 
 /-- Shared CoreIR evaluation & `DeqEnvRel` extension proof for both `DequantizeLinear` and
-    palettized `Gather`, which emit the exact same 2-node `emitDeqWeightNodes` sequence
-    (`const (.quant qSpec)` → `dequantize qSpec.format`). -/
-private theorem lowerDeqWeightStep_sim
+    palettized `Gather` (4D, 3D pointwise 1D-`Conv`, and 2D `Gemm`), which emit the exact same
+    2-node `emitDeqWeightNodes` sequence (`const (.quant qSpec)` → `dequantize qSpec.format`). -/
+theorem lowerDeqWeightStep_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
     {quantInits : OnnxQuantInitMap} {nd : OnnxNode} {rest : List OnnxNode}
     {nextVid nextVid' cout cin kh kw : Nat}
@@ -474,10 +490,11 @@ private theorem lowerDeqWeightStep_sim
     {qSpec : QuantWeightSpec} {qWeights : QuantConvWeights}
     (hShShape :
       (wShape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
+      (wShape = [cout, cin, 1] ∧ kh = 1 ∧ kw = 1) ∨
       (wShape = [cout, cin] ∧ kh = 1 ∧ kw = 1))
     (hPos : 0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw)
     (hExt : extractQuantConvWeights? qSpec cout cin (kh * kw) = some qWeights)
-    (hEvalPalNd : evalOnnxNodeQuantPal opset inits int64Inits quantInits envOnnx deqEnv nd =
+    (hEvalAudioNd : evalOnnxNodeAudio opset inits int64Inits quantInits envOnnx deqEnv nd =
       .ok (envOnnx, int64Inits, (outName, { shape := wShape, qSpec := qSpec, qWeights := qWeights }) :: deqEnv))
     (hTail : lowerOnnxNodes opset inits int64Inits quantInits (nextVid + 2) mp
       ((outName, { vid := nextVid + 1, shape := wShape, qSpec := qSpec, qWeights := qWeights }) :: deqMp)
@@ -589,8 +606,8 @@ private theorem lowerDeqWeightStep_sim
       hRel2 hDeqRel2 hInit
   refine ⟨envOnnx', deqEnv', envCore', [qNode, deqNode] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · simpa [List.reverse_append, List.reverse_reverse, List.append_assoc] using hEqAcc
-  · unfold evalOnnxNodesLlm
-    simp only [bind, Except.bind, evalOnnxNodeQuantPal_imp_llm hEvalPalNd]
+  · unfold evalOnnxNodesAudio
+    simp only [bind, Except.bind, hEvalAudioNd]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnxStep]
     exact hOnnxRest
@@ -600,6 +617,78 @@ private theorem lowerDeqWeightStep_sim
     rw [evalNodes_append, evalNodes_onnx_eq_core_of_no_lut envCore [qNode, deqNode] hNoLut,
       hEvalOnnxStep]
     exact hCoreRest
+
+theorem checkDeqScaleMode_cases {xShape scaleShape : List Nat} {cout : Nat} {axNorm : Int}
+    {isPerTensor : Bool}
+    (hPTLower : checkDeqScaleMode xShape scaleShape cout axNorm = .ok isPerTensor) :
+    ((scaleShape == [] || scaleShape == [1]) = true ∧ isPerTensor = true) ∨
+    ((scaleShape == [] || scaleShape == [1]) = false ∧
+     (scaleShape == [cout]) = true ∧
+     (axNorm != 0) = false ∧
+     isPerTensor = false) := by
+  unfold checkDeqScaleMode at hPTLower
+  by_cases h1 : (scaleShape == [] || scaleShape == [1]) = true
+  · simp only [h1, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hPTLower
+    exact Or.inl ⟨h1, hPTLower.symm⟩
+  · have h1F : (scaleShape == [] || scaleShape == [1]) = false := Bool.eq_false_iff.mpr h1
+    simp only [h1F, Bool.false_eq_true, ↓reduceIte] at hPTLower
+    by_cases h2 : (scaleShape == [cout]) = true
+    · simp only [h2, ↓reduceIte] at hPTLower
+      by_cases h3 : (axNorm != 0) = true
+      · simp [h3, throw, throwThe, MonadExceptOf.throw] at hPTLower
+      · have h3F : (axNorm != 0) = false := Bool.eq_false_iff.mpr h3
+        simp only [h3F, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hPTLower
+        exact Or.inr ⟨h1F, h2, h3F, hPTLower.symm⟩
+    · have h2F : (scaleShape == [cout]) = false := Bool.eq_false_iff.mpr h2
+      simp [h2F, throw, throwThe, MonadExceptOf.throw] at hPTLower
+
+theorem resolveDeqZeroPoint_cases {quantInits : OnnxQuantInitMap} {xFmt : QuantFormat} {cout : Nat}
+    {isPerTensor : Bool} {nd : OnnxNode} {zpOpt : Option (Array UInt8)}
+    (hZpLower : resolveDeqZeroPoint quantInits xFmt cout isPerTensor (optionalInputName nd) = .ok zpOpt) :
+    ((if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = none ∧ zpOpt = none) ∨
+    (∃ zpName zpSpec,
+      (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = some zpName ∧
+      onnxQuantInitLookup quantInits zpName = some zpSpec ∧
+      (zpSpec.format != xFmt) = false ∧
+      ((isPerTensor = true ∧ (zpSpec.shape != [] && zpSpec.shape != [1]) = false ∧
+        (if (Array.replicate cout (decodeOnnxQuantZpByte xFmt (zpSpec.codes.get! 0))).all (· == 0) then none
+         else some (Array.replicate cout (decodeOnnxQuantZpByte xFmt (zpSpec.codes.get! 0)))) = zpOpt) ∨
+       (isPerTensor = false ∧ (zpSpec.shape != [cout]) = false ∧
+        (if (Array.ofFn (n := cout) fun i => decodeOnnxQuantZpByte xFmt (zpSpec.codes.get! i.val)).all (· == 0) then none
+         else some (Array.ofFn (n := cout) fun i => decodeOnnxQuantZpByte xFmt (zpSpec.codes.get! i.val))) = zpOpt))) := by
+  unfold resolveDeqZeroPoint at hZpLower
+  dsimp only [optionalInputName] at hZpLower
+  cases hZpNm : (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) with
+  | none =>
+    rw [hZpNm] at hZpLower; cases hZpLower
+    exact Or.inl ⟨rfl, rfl⟩
+  | some zpName =>
+    rw [hZpNm] at hZpLower; dsimp only at hZpLower
+    cases hZpSp : onnxQuantInitLookup quantInits zpName with
+    | none => simp [hZpSp] at hZpLower
+    | some zpSpec =>
+      simp only [hZpSp] at hZpLower
+      by_cases hFmt : (zpSpec.format != xFmt) = true
+      · simp [hFmt, throw, throwThe, MonadExceptOf.throw] at hZpLower
+      · have hFmtF : (zpSpec.format != xFmt) = false := Bool.eq_false_iff.mpr hFmt
+        simp only [hFmtF, Bool.false_eq_true, ↓reduceIte] at hZpLower
+        cases hIPT : isPerTensor with
+        | true =>
+          simp only [hIPT, ↓reduceIte] at hZpLower
+          by_cases hZSh : (zpSpec.shape != [] && zpSpec.shape != [1]) = true
+          · simp [hZSh, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hZpLower
+          · have hZShF : (zpSpec.shape != [] && zpSpec.shape != [1]) = false := Bool.eq_false_iff.mpr hZSh
+            simp only [hZShF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hZpLower
+            refine Or.inr ⟨zpName, zpSpec, rfl, hZpSp, hFmtF, Or.inl ⟨rfl, hZShF, ?_⟩⟩
+            split at hZpLower <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> cases hZpLower <;> rfl
+        | false =>
+          simp only [hIPT, Bool.false_eq_true, ↓reduceIte] at hZpLower
+          by_cases hZSh : (zpSpec.shape != [cout]) = true
+          · simp [hZSh, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hZpLower
+          · have hZShF : (zpSpec.shape != [cout]) = false := Bool.eq_false_iff.mpr hZSh
+            simp only [hZShF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hZpLower
+            refine Or.inr ⟨zpName, zpSpec, rfl, hZpSp, hFmtF, Or.inr ⟨rfl, hZShF, ?_⟩⟩
+            split at hZpLower <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> cases hZpLower <;> rfl
 
 theorem lowerDequantizeLinear_sim
     {opset : Int} {inits : List OnnxInitSpec} {int64Inits int64Inits' : OnnxInt64InitMap}
@@ -613,6 +702,7 @@ theorem lowerDequantizeLinear_sim
     (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
     (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
     (hOp : nd.opType = "DequantizeLinear")
+    (hNot3D : ∀ xSpec, onnxQuantInitLookup quantInits nd.inputs[0]! = some xSpec → xSpec.shape.length ≠ 3)
     (hStep : lowerDequantizeLinear opset inits quantInits nextVid mp deqMp nd =
       .ok (nv1, mp1, deqMp1, coreNds))
     (hTail : lowerOnnxNodes opset inits int64Inits quantInits nv1 mp1 deqMp1 rest
@@ -673,73 +763,8 @@ theorem lowerDequantizeLinear_sim
         have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
         have hEvalQuantNd : evalOnnxNodeQuant opset inits int64Inits quantInits envOnnx deqEnv nd =
             .ok (envOnnx, (outName, deqEntry) :: deqEnv) := by
-          have hPTCases :
-              ((scaleSpec.shape == [] || scaleSpec.shape == [1]) = true ∧ isPerTensor = true) ∨
-              ((scaleSpec.shape == [] || scaleSpec.shape == [1]) = false ∧
-               (scaleSpec.shape == [cout]) = true ∧
-               ((if attrs.axis < 0 then attrs.axis + (xSpec.shape.length : Int) else attrs.axis) != 0) = false ∧
-               isPerTensor = false) := by
-            unfold checkDeqScaleMode at hPTLower
-            by_cases h1 : (scaleSpec.shape == [] || scaleSpec.shape == [1]) = true
-            · simp only [h1, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hPTLower
-              exact Or.inl ⟨h1, hPTLower.symm⟩
-            · have h1F : (scaleSpec.shape == [] || scaleSpec.shape == [1]) = false := Bool.eq_false_iff.mpr h1
-              simp only [h1F, Bool.false_eq_true, ↓reduceIte] at hPTLower
-              by_cases h2 : (scaleSpec.shape == [cout]) = true
-              · simp only [h2, ↓reduceIte] at hPTLower
-                by_cases h3 : ((if attrs.axis < 0 then attrs.axis + (xSpec.shape.length : Int) else attrs.axis) != 0) = true
-                · simp [h3, throw, throwThe, MonadExceptOf.throw] at hPTLower
-                · have h3F : ((if attrs.axis < 0 then attrs.axis + (xSpec.shape.length : Int) else attrs.axis) != 0) = false :=
-                    Bool.eq_false_iff.mpr h3
-                  simp only [h3F, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hPTLower
-                  exact Or.inr ⟨h1F, h2, h3F, hPTLower.symm⟩
-              · have h2F : (scaleSpec.shape == [cout]) = false := Bool.eq_false_iff.mpr h2
-                simp [h2F, throw, throwThe, MonadExceptOf.throw] at hPTLower
-          have hZpCases :
-              ((if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = none ∧ zpOpt = none) ∨
-              (∃ zpName zpSpec,
-                (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = some zpName ∧
-                onnxQuantInitLookup quantInits zpName = some zpSpec ∧
-                (zpSpec.format != xSpec.format) = false ∧
-                ((isPerTensor = true ∧ (zpSpec.shape != [] && zpSpec.shape != [1]) = false ∧
-                  (if (Array.replicate cout (decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! 0))).all (· == 0) then none
-                   else some (Array.replicate cout (decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! 0)))) = zpOpt) ∨
-                 (isPerTensor = false ∧ (zpSpec.shape != [cout]) = false ∧
-                  (if (Array.ofFn (n := cout) fun i => decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! i.val)).all (· == 0) then none
-                   else some (Array.ofFn (n := cout) fun i => decodeOnnxQuantZpByte xSpec.format (zpSpec.codes.get! i.val))) = zpOpt))) := by
-            unfold resolveDeqZeroPoint at hZpLower
-            dsimp only [optionalInputName] at hZpLower
-            cases hZpNm : (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) with
-            | none =>
-              rw [hZpNm] at hZpLower; cases hZpLower
-              exact Or.inl ⟨rfl, rfl⟩
-            | some zpName =>
-              rw [hZpNm] at hZpLower; dsimp only at hZpLower
-              cases hZpSp : onnxQuantInitLookup quantInits zpName with
-              | none => simp [hZpSp] at hZpLower
-              | some zpSpec =>
-                simp only [hZpSp] at hZpLower
-                by_cases hFmt : (zpSpec.format != xSpec.format) = true
-                · simp [hFmt, throw, throwThe, MonadExceptOf.throw] at hZpLower
-                · have hFmtF : (zpSpec.format != xSpec.format) = false := Bool.eq_false_iff.mpr hFmt
-                  simp only [hFmtF, Bool.false_eq_true, ↓reduceIte] at hZpLower
-                  cases hIPT : isPerTensor with
-                  | true =>
-                    simp only [hIPT, ↓reduceIte] at hZpLower
-                    by_cases hZSh : (zpSpec.shape != [] && zpSpec.shape != [1]) = true
-                    · simp [hZSh, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hZpLower
-                    · have hZShF : (zpSpec.shape != [] && zpSpec.shape != [1]) = false := Bool.eq_false_iff.mpr hZSh
-                      simp only [hZShF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hZpLower
-                      refine Or.inr ⟨zpName, zpSpec, rfl, hZpSp, hFmtF, Or.inl ⟨rfl, hZShF, ?_⟩⟩
-                      split at hZpLower <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> cases hZpLower <;> rfl
-                  | false =>
-                    simp only [hIPT, Bool.false_eq_true, ↓reduceIte] at hZpLower
-                    by_cases hZSh : (zpSpec.shape != [cout]) = true
-                    · simp [hZSh, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hZpLower
-                    · have hZShF : (zpSpec.shape != [cout]) = false := Bool.eq_false_iff.mpr hZSh
-                      simp only [hZShF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at hZpLower
-                      refine Or.inr ⟨zpName, zpSpec, rfl, hZpSp, hFmtF, Or.inr ⟨rfl, hZShF, ?_⟩⟩
-                      split at hZpLower <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> cases hZpLower <;> rfl
+          have hPTCases := checkDeqScaleMode_cases hPTLower
+          have hZpCases := resolveDeqZeroPoint_cases hZpLower
           unfold evalOnnxNodeQuant
           simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
             hDisjDeq, hOp]
@@ -747,7 +772,13 @@ theorem lowerDequantizeLinear_sim
           simp only [hOpset19, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hAttrs,
             outName, hOutNe, hNotDupOnnx, hNotDupQD.1, hNotDupDeq, Bool.or_self,
             hXSpec, hOpset4]
-          rcases hShShape with ⟨hShEq, hKProp⟩ | ⟨hShEq, rfl, rfl⟩ <;>
+          have hSh42 : (xSpec.shape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
+              (xSpec.shape = [cout, cin] ∧ kh = 1 ∧ kw = 1) := by
+            rcases hShShape with h4 | ⟨h3, _, _⟩ | h2
+            · exact Or.inl h4
+            · exact absurd (by rw [h3]; rfl) (hNot3D xSpec hXSpec)
+            · exact Or.inr h2
+          rcases hSh42 with ⟨hShEq, hKProp⟩ | ⟨hShEq, rfl, rfl⟩ <;>
           (first
             | (have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
                  rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
@@ -770,7 +801,8 @@ theorem lowerDequantizeLinear_sim
                    split at hZpVal <;> rename_i hAll <;> simp only [hAll, ↓reduceIte] <;> subst hZpVal <;>
                      (dsimp only [qSpec] at hExt; rw [hExt]; simp [deqEntry, qSpec, hShEq]))))
         exact lowerDeqWeightStep_sim (baseName := baseName) (outName := outName) (wShape := xSpec.shape)
-          hShShape ⟨hco, hci, hkh, hkw⟩ hExt (evalOnnxNodeQuant_imp_quantPal hEvalQuantNd)
+          hShShape ⟨hco, hci, hkh, hkw⟩ hExt
+          (evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm (evalOnnxNodeQuant_imp_quantPal hEvalQuantNd)))
           hTail hRel hDeqRel hInit ih
 
 theorem lowerCastQuantToInt64_sim
@@ -843,8 +875,8 @@ theorem lowerCastQuantToInt64_sim
       ih ((outName, spec) :: int64Inits) nextVid mp deqMp acc envOnnx deqEnv envCore
         (by simpa [outName, spec, vals] using hTail) hRel hDeqRel hInit
     refine ⟨envOnnx', deqEnv', envCore', restNew, hEqAcc, ?_, hOnnxRest, hRel', hDeqRel', hNNRest⟩
-    unfold evalOnnxNodesLlm
-    simp only [bind, Except.bind, evalOnnxNodeQuantPal_imp_llm hEvalPalNd]
+    unfold evalOnnxNodesAudio
+    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd)]
     exact hEvalRest
 
 theorem lowerGatherPal_sim
@@ -859,6 +891,7 @@ theorem lowerGatherPal_sim
     (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
     (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
     (hOp : nd.opType = "Gather")
+    (hNot3D : ∀ idxSpec, onnxInt64EnvLookup int64Inits nd.inputs[1]! = some idxSpec → idxSpec.shape.length ≠ 3)
     (hStep : lowerGatherPal inits int64Inits quantInits nextVid mp deqMp nd =
       .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
     (hTail : lowerOnnxNodes opset inits int64Inits1 quantInits nv1 mp1 deqMp1 rest
@@ -948,7 +981,13 @@ theorem lowerGatherPal_sim
             hDataSpec, hCbProps.1, hCbProps.2, pure, Except.pure, hPalSz, hPalFin, hIdxSpec]
           have hPosCC : (cout == 0 || cin == 0) = false := by
             simp [beq_false_of_ne (Nat.ne_of_gt hco), beq_false_of_ne (Nat.ne_of_gt hci)]
-          rcases hShShape with ⟨hSh4, hKProp⟩ | ⟨hSh2, rfl, rfl⟩
+          have hSh42 : (idxSpec.shape = [cout, cin, kh, kw] ∧ ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3))) ∨
+              (idxSpec.shape = [cout, cin] ∧ kh = 1 ∧ kw = 1) := by
+            rcases hShShape with h4 | ⟨h3, _, _⟩ | h2
+            · exact Or.inl h4
+            · exact absurd (by rw [h3]; rfl) (hNot3D idxSpec hIdxSpec)
+            · exact Or.inr h2
+          rcases hSh42 with ⟨hSh4, hKProp⟩ | ⟨hSh2, rfl, rfl⟩
           · have hKBool : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
               rcases hKProp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
             rw [hSh4]
@@ -960,13 +999,15 @@ theorem lowerGatherPal_sim
             dsimp only [qSpec, codes, palWords] at hExt
             rw [hExt]
         exact lowerDeqWeightStep_sim (baseName := baseName) (outName := outName) (wShape := idxSpec.shape)
-          hShShape ⟨hco, hci, hkh, hkw⟩ hExt hEvalPalNd hTail hRel hDeqRel hInit ih
+          hShShape ⟨hco, hci, hkh, hkw⟩ hExt
+          (evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm hEvalPalNd))
+          hTail hRel hDeqRel hInit ih
 
 -- ============================================================================
 -- 4. `lowerConvQuant_sim`
 -- ============================================================================
 
-private theorem resolveQuantBias_extract
+theorem resolveQuantBias_extract
     {opName : String} {inits : List OnnxInitSpec} {nextVid cout : Nat}
     {mp : OnnxLowerMap} {optBiasName : Option String}
     {bInfo? : Option (ValueId × List Nat)} {bWords? : Option (Array UInt16)}
@@ -1109,8 +1150,8 @@ private theorem lowerQuantConvNode_sim
     ih int64Inits (nextVid + 1) _ deqMp _ _ deqEnv _ hTail hRel1 hDeqRel1 (initEnvMatch_cons hInit hNotDupOnnx)
   refine ⟨envOnnx', deqEnv', envCore', [coreNdDef] ++ restNew, ?_, ?_, ?_, hRel', hDeqRel', ?_⟩
   · cases bInfo? <;> simpa [List.reverse_append, List.reverse_reverse, List.append_assoc, coreNdDef] using hEqAcc
-  · unfold evalOnnxNodesLlm
-    simp only [bind, Except.bind, evalOnnxNodeQuantPal_imp_llm (evalOnnxNodeQuant_imp_quantPal hEvalQuantNd)]
+  · unfold evalOnnxNodesAudio
+    simp only [bind, Except.bind, evalOnnxNodeLlm_imp_audio (evalOnnxNodeQuantPal_imp_llm (evalOnnxNodeQuant_imp_quantPal hEvalQuantNd))]
     exact hEvalRest
   · rw [evalNodes_append, hEvalOnnxStep]
     exact hOnnxRest
@@ -1136,6 +1177,7 @@ theorem lowerConvQuant_sim
     (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
     (hOp : nd.opType = "Conv")
     (hIsQuantW : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = true)
+    (hNot3D : ∀ wEntry, lookupDeqLowerMap deqMp nd.inputs[1]! = some wEntry → wEntry.shape.length ≠ 3)
     (hStep : lowerConvQuant inits nextVid mp deqMp nd = .ok (nv1, mp1, coreNds))
     (hTail : lowerOnnxNodes opset inits int64Inits quantInits nv1 mp1 deqMp rest
       (coreNds.reverse ++ acc) = .ok (nextVid', mp', int64Inits', deqMp', coreNodes))
@@ -1174,19 +1216,20 @@ theorem lowerConvQuant_sim
         | nil => rw [hWSh] at hStep; cases hStep
         | cons kh ws3 =>
           cases ws3 with
-          | nil => rw [hWSh] at hStep; cases hStep
+          | nil => exact absurd (by rw [hWSh]; rfl) (hNot3D wEntry hWLu)
           | cons kw ws4 =>
             cases ws4 with
             | cons _ _ => rw [hWSh] at hStep; cases hStep
             | nil =>
               rw [hWSh] at hStep hWShCase
               have hDimsEq : coutE = cout ∧ cinE = cinW ∧ khE = kh ∧ kwE = kw := by
-                rcases hWShCase with ⟨hEq, _⟩ | ⟨hEq, _⟩
+                rcases hWShCase with ⟨hEq, _⟩ | ⟨hEq, _⟩ | ⟨hEq, _⟩
                 · rcases List.cons.inj hEq with ⟨rfl, h1⟩
                   rcases List.cons.inj h1 with ⟨rfl, h2⟩
                   rcases List.cons.inj h2 with ⟨rfl, h3⟩
                   rcases List.cons.inj h3 with ⟨rfl, _⟩
                   exact ⟨rfl, rfl, rfl, rfl⟩
+                · cases hEq
                 · cases hEq
               rcases hDimsEq with ⟨hCEq, hCiEq, hKhEq, hKwEq⟩
               subst coutE cinE khE kwE
@@ -1329,7 +1372,8 @@ theorem lowerGemmQuant_sim
     subst cinB
     have hDimsEq : coutE = cout ∧ cinE = cin ∧ khE = 1 ∧ kwE = 1 := by
       rw [hWSh] at hWShCase
-      rcases hWShCase with ⟨hEq, _⟩ | ⟨hEq, rfl, rfl⟩
+      rcases hWShCase with ⟨hEq, _⟩ | ⟨hEq, _⟩ | ⟨hEq, rfl, rfl⟩
+      · cases hEq
       · cases hEq
       · rcases List.cons.inj hEq with ⟨rfl, h1⟩
         rcases List.cons.inj h1 with ⟨rfl, _⟩
