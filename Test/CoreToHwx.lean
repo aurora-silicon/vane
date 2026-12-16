@@ -547,7 +547,7 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
     }
     expectValidateRejected "non-fp16-output" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gNeg aneF32Out
 
-    -- (k) Non-empty donations on in-scope `CoreDagGraph` now pass through `lowerCoreToAne`
+    -- (k) Non-empty donations on in-scope `MultiCoreDagGraph` now pass through `lowerCoreToAne`
     --     (BO aliasing safety is verified downstream by `MemoryPlan` and `validateDonationsHwx`)
     match lowerCoreToAne gNeg { donations := #[(0, 0)] } with
     | .ok aneDon =>

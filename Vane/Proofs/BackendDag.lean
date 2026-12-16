@@ -2655,7 +2655,7 @@ theorem validateDagStepsWithCont_sound {α : Type}
   exact ⟨vEnvF, stF, tsC, remT, nId, locF, hT, hN, hE, hR, hI, hF, hIn, hO⟩
 
 -- ============================================================================
--- 4. Initial Input State and End-to-End `S_c2_dag`
+-- 4. Initial Input State and End-to-End Multi-Output DAG Soundness
 -- ============================================================================
 
 private theorem inputSurfRegion_stridesOk (s : ValidatedSurface) (d : TensorDims) :

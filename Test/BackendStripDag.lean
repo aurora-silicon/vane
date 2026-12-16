@@ -32,7 +32,7 @@ open Vane.Spec.Machine
 Exercises multi-channel (`C ≥ 4`) H-stripped compilation (`StripMode.fixed` and
 `StripMode.auto`) across PE, NE Act (relu & PWL LUT), 1x1/3x3 dense & depthwise Conv
 chains, skip/residual DAGs, and CoreIR → HWX pipelines, verifying bit-for-bit equality
-against `dagAneSem` / `coreFp16Sem` across every channel and row, plus negative tamper
+against `multiDagAneSem` / `evalCoreFp16Outputs` across every channel and row, plus negative tamper
 tests on `validateMultiStripDagHwx`.
 -/
 
@@ -518,7 +518,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
   ))
 
   -- 7. Positive 2D (W x H) strip cascade E2E tests (3x3 dense + 3x3 dw + 1x1 & PE/skip/NE-Act) on H16 & H17
-  tasks := tasks.push (fun () => checkOk "v2-2d-strip-dag positive: multi-channel 2D (W x H) strip cascades (conv3x3+dw+1x1 & residual skip) bit-for-bit vs dagAneSem on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "v2-2d-strip-dag positive: multi-channel 2D (W x H) strip cascades (conv3x3+dw+1x1 & residual skip) bit-for-bit vs multiDagAneSem on H16 & H17" (do
     let check2D (label : String) (aneIn : AneProgram) (wStep hOut seed : Nat) :
         Except String (AneProgram × CompiledMachineProgram) := do
       let (hFull, wFull, radii, maxTasks) ← Vane.Backend.Cascade.checkHStripEligible aneIn

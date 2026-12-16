@@ -7,29 +7,26 @@ public import Vane.Backend.ValidateWStripDag
 @[expose] public section
 
 /-!
-# Independent 2D Spatial Tiling Translation Validator (`Vane.VerifyTile`)
+# Shared Base for 2D Spatial Tiling Translation Validation (`Vane.VerifyTile`)
 
-Computable, fail-closed, total translation validator for 2D spatially tiled ANE programs
-(`SpatialTiledProgram` against its full-frame `AneProgram`), plus a sealed `VerifiedTiled`
-wrapper whose constructor is `private`.
+Shared computable building blocks for 2D spatial tiling translation validation (`SpatialTiledProgram`
+against its full-frame `AneProgram`), consumed by `Vane.VerifyTileView` (which adds spatial view
+macro support, manifest/surface hardening, and the sealed `VerifiedTiledWithViews` wrapper).
 
-Checks:
-1. Target, `borderMode = "zero"`, single-input / whole-graph input & output shape consistency
-   (supports single-output and multi-output `MultiDagAneDesc` where all outputs share `(fullOutH, fullOutW)`).
-2. Exact 2D output partition: `tiled.tiles` output rectangles `(outY0, outX0, outH, outW)` are
-   positive, within `[0, fullOutH) × [0, fullOutW)`, pairwise disjoint, and sum to exact area
-   `fullOutH * fullOutW` (complete, disjoint 1-to-1 cover of every output pixel).
-3. Structural HWX binding for EVERY unique compiled tile program `p ∈ tiled.programs`:
+Provides:
+1. Exact 2D receptive-field / halo / crop / boundary-padding validity propagation across single-node
+   tileable ops (`unary`, `binary` spatial + broadcast1x1, `neConv` incl. phase-conv & zero-weight
+   `constGen`, `neConvQuant`, `pePool`, `nePool`, `cSlice`, `cConcat`, `neChannelReduce`,
+   `constAnchor`).
+2. Exact 2D output partition checking (`validateOutputPartition`): positive, in-bounds, pairwise
+   disjoint rectangles whose areas sum to `fullOutH * fullOutW`.
+3. Structural HWX binding for every unique compiled tile program (`validateCompiledTileProgram` /
+   `validateAllTilePrograms`):
    - `verifyHwxTasksWithFootprints p.compiled.hwx p.compiled.info true`,
    - `validateDonationsHwxRaw`, `validateScratchDepDistFresh`, `validateNeMatmulKeepLive`,
    - strict HWX-to-`AneProgram` translation validation (`validateMultiDagHwx` /
      `validateMultiStripDagHwx` / `validateWStripDagHwx` with `strict = true`) between
      `p.tileProgram` and `p.compiled.hwx`.
-4. Exact lockstep DAG structure & 2D receptive-field / halo / crop / boundary-padding fidelity
-   for EVERY tile `t ∈ tiled.tiles`, propagating exact valid spatial boxes `[validLo, validHi)`
-   along Y and X across `unary`, `binary` (spatial + spatial / broadcast1x1), `neConv`
-   (zero-padded fp16, phase-conv `hx, vy ∈ {1, 2}`, zero-weight `constGen`), `neConvQuant`,
-   `pePool`, `nePool`, `cSlice`, `cConcat`, `neChannelReduce`, and `constAnchor`.
 
 Outside the 5-module TCB (`Vane/Verify.lean` does not import this module).
 -/
@@ -665,7 +662,7 @@ def validateMachineOutputs (accOff : Nat) :
   | _, _ => throw "verify-tile: machine output slot count mismatch"
 
 -- ============================================================================
--- 5. Per-Program HWX Binding & Full `SpatialTiledProgram` Validation
+-- 5. Per-Program HWX Binding & Compiled Tile Program Validation
 -- ============================================================================
 
 /-- Check that all logical outputs of `fullDesc` share `(fullOutH, fullOutW)` and return the sum
@@ -766,142 +763,5 @@ def validateAllTilePrograms
     let d ← validateCompiledTileProgram prog fullDesc idx p
     let ds ← validateAllTilePrograms prog fullDesc (idx + 1) rest
     pure (d :: ds)
-
-/-- Validate one concrete tile placement `t` against `fullDesc` and its referenced compiled program. -/
-def validateOneTile
-    (fullDesc : MultiDagAneDesc) (programs : Array CompiledTileProgram)
-    (tileDescs : Array MultiDagAneDesc) (fullOutH fullOutW : Nat)
-    (t : TilePlacement) : Except String Unit := do
-  let p ← match programs[t.programIdx]? with
-    | some p => pure p
-    | none => throw s!"verify-tile: tile '{t.name}' programIdx {t.programIdx} out of bounds ({programs.size})"
-  let tileDesc ← match tileDescs[t.programIdx]? with
-    | some d => pure d
-    | none => throw s!"verify-tile: tile '{t.name}' missing tileDesc for programIdx {t.programIdx}"
-  if t.programName != p.name then
-    throw s!"verify-tile: tile '{t.name}' programName '{t.programName}' != '{p.name}'"
-  let fullIn ← match fullDesc.inputs[0]? with
-    | some x => pure x
-    | none => throw "verify-tile: full program has no inputs"
-  if t.inY0 + p.inH > fullIn.dims.h || t.inX0 + p.inW > fullIn.dims.w then
-    throw s!"verify-tile: tile '{t.name}' input window [{t.inY0}+{p.inH}, {t.inX0}+{p.inW}] exceeds full input ({fullIn.dims.h}x{fullIn.dims.w})"
-  if t.cropY + t.outH > p.outH || t.cropX + t.outW > p.outW then
-    throw s!"verify-tile: tile '{t.name}' crop [{t.cropY}+{t.outH}, {t.cropX}+{t.outW}] exceeds program output ({p.outH}x{p.outW})"
-  let initY : AxisValidState := {
-    fullDim := fullIn.dims.h, tileDim := p.inH,
-    origin := t.inY0, validLo := t.inY0, validHi := t.inY0 + p.inH
-  }
-  let initX : AxisValidState := {
-    fullDim := fullIn.dims.w, tileDim := p.inW,
-    origin := t.inX0, validLo := t.inX0, validHi := t.inX0 + p.inW
-  }
-  let envFinal ← validateTileNodes [(fullIn.id, .spatial initY initX)]
-    fullDesc.nodes.toList tileDesc.nodes.toList
-  validateTileOutputsCovered envFinal p t fullOutH fullOutW fullDesc.outputs.toList
-
-/-- Validate every tile placement in `tiles`. -/
-def validateAllTiles
-    (fullDesc : MultiDagAneDesc) (programs : Array CompiledTileProgram)
-    (tileDescs : Array MultiDagAneDesc) (fullOutH fullOutW : Nat) :
-    List TilePlacement → Except String Unit
-  | [] => .ok ()
-  | t :: rest => do
-    validateOneTile fullDesc programs tileDescs fullOutH fullOutW t
-    validateAllTiles fullDesc programs tileDescs fullOutH fullOutW rest
-
-/-- Fail-closed, total 2D spatial tile translation validator verifying that `tiled` is an exact,
-    bit-for-bit sound 2D spatial tiling of `prog`, with independent HWX verification and strict
-    HWX-to-`AneProgram` translation validation on every unique compiled tile program. -/
-def validateSpatialTiledProgram (prog : AneProgram) (tiled : SpatialTiledProgram) :
-    Except String Unit := do
-  if tiled.target != prog.graph.target then
-    throw s!"verify-tile: tiled target {tiled.target.name} != program target {prog.graph.target.name}"
-  if tiled.borderMode != "zero" then
-    throw s!"verify-tile: unsupported borderMode '{tiled.borderMode}' (only 'zero' is verified)"
-  if tiled.programs.isEmpty then
-    throw "verify-tile: tiled program list is empty"
-  validateGraphInputsAndBatch1 prog
-  let fullDesc ← match extractMultiDagAne? prog with
-    | some d => pure d
-    | none => throw "verify-tile: full program is outside MultiDagAneProgram"
-  if fullDesc.inputs.size != 1 then
-    throw s!"verify-tile: expected 1 graph input, got {fullDesc.inputs.size}"
-  if !fullDesc.staticInputs.isEmpty then
-    throw "verify-tile: bundled static constant inputs are not supported in spatial tiling"
-  if fullDesc.outputs.isEmpty then
-    throw "verify-tile: full program has 0 outputs"
-  let fullIn ← match fullDesc.inputs[0]? with
-    | some x => pure x
-    | none => throw "verify-tile: full program has no inputs"
-  if tiled.input.c != fullIn.dims.c || tiled.input.h != fullIn.dims.h || tiled.input.w != fullIn.dims.w ||
-     tiled.input.rowStride != alignUp (2 * fullIn.dims.w) dmaLineBytes then
-    throw "verify-tile: full input surface metadata mismatch"
-  let totalOutC ← validateFullOutputsSpatial tiled.output.h tiled.output.w fullDesc.outputs.toList
-  if tiled.output.h == 0 || tiled.output.w == 0 || tiled.output.c != totalOutC ||
-     tiled.output.rowStride != alignUp (2 * tiled.output.w) dmaLineBytes then
-    throw "verify-tile: full output surface metadata mismatch"
-  validateOutputPartition tiled.output.h tiled.output.w tiled.tiles
-  let tileDescsList ← validateAllTilePrograms prog fullDesc 0 tiled.programs.toList
-  validateAllTiles fullDesc tiled.programs tileDescsList.toArray tiled.output.h tiled.output.w
-    tiled.tiles.toList
-
-end Vane.VerifyTile
-end
-
-public section
-
-namespace Vane.VerifyTile
-
-open Vane.Backend.SpatialTile
-open Vane.Ane
-
--- ============================================================================
--- 6. Sealed `VerifiedTiled` Wrapper & Verified Compiler Entry Point
--- ============================================================================
-
-/-- Sealed proof-carrying witness that `tiled` passed `validateSpatialTiledProgram prog tiled`.
-    Its constructor `mk` is `private`, so a `VerifiedTiled` can only be produced by
-    `verifyAndSealTiled` or `compileVerifiedSpatialTiledAneProgram`. -/
-structure VerifiedTiled where
-  private mk ::
-  prog : AneProgram
-  tiled : SpatialTiledProgram
-  valid : validateSpatialTiledProgram prog tiled = .ok ()
-
-/-- Independently validate `tiled` against `prog` and seal it into a `VerifiedTiled` certificate. -/
-def verifyAndSealTiled (prog : AneProgram) (tiled : SpatialTiledProgram) :
-    Except String VerifiedTiled :=
-  match h : validateSpatialTiledProgram prog tiled with
-  | .ok () => .ok (VerifiedTiled.mk prog tiled h)
-  | .error e => .error e
-
-/-- Compile `prog` into a 2D spatial tile grid and seal the result via `verifyAndSealTiled`. -/
-def compileVerifiedSpatialTiledAneProgram
-    (prog : AneProgram)
-    (mode : SpatialTileMode)
-    (stripMode : StripMode := .off)
-    (allowSequenceWStrip : Bool := true) : Except String VerifiedTiled := do
-  let tiled ← compileSpatialTiledAneProgram prog mode stripMode allowSequenceWStrip
-  verifyAndSealTiled prog tiled
-
-theorem verifyAndSealTiled_ok {prog : AneProgram} {tiled : SpatialTiledProgram} {vt : VerifiedTiled}
-    (h : verifyAndSealTiled prog tiled = .ok vt) :
-    vt.prog = prog ∧ vt.tiled = tiled := by
-  unfold verifyAndSealTiled at h
-  split at h
-  · cases h; exact ⟨rfl, rfl⟩
-  · cases h
-
-theorem compileVerifiedSpatialTiledAneProgram_ok
-    {prog : AneProgram} {mode : SpatialTileMode} {stripMode : StripMode} {allowW : Bool}
-    {vt : VerifiedTiled}
-    (h : compileVerifiedSpatialTiledAneProgram prog mode stripMode allowW = .ok vt) :
-    vt.prog = prog := by
-  unfold compileVerifiedSpatialTiledAneProgram at h
-  cases hc : compileSpatialTiledAneProgram prog mode stripMode allowW with
-  | error _ => rw [hc] at h; cases h
-  | ok tiled =>
-    simp only [hc, bind, Except.bind] at h
-    exact (verifyAndSealTiled_ok h).1
 
 end Vane.VerifyTile

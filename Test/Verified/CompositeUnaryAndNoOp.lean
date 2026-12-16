@@ -38,8 +38,8 @@ Exercises:
    - oversized `planTransposeScratch` followed by physical no-op view(s) at graph output
      (exercising `needsCopy` trailing `neAct .copy`).
 4. Negative tests with pinned error substrings / `none` on spec extractors:
-   - raw input aliased to graph output via physical no-op view rejected (`extractCoreDag?` /
-     `extractMultiCoreDag? == none` and strict compile rejected).
+   - raw input aliased to graph output via physical no-op view rejected
+     (`extractMultiCoreDag? == none` and strict compile rejected).
    - raw input passed through physical no-op view into `slice4D` / `hwConcat` rejected.
    - invalid `reshape` / `transpose` / `slice` params rejected directly by `extractMultiCoreDag?`.
    - tampered `.log` / `.softplus` `AneProgram` (wrong `ln2` or `+1` constant) rejected by

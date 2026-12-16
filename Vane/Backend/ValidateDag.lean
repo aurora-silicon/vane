@@ -11,13 +11,13 @@ public section
 # Translation validator for multi-task PE + standalone NE activation DAG programs
 
 Checks that an unstripped multi-task (`N ≥ 1`) HWX binary emitted by C2 `compileAneProgram` for a
-`DagAneProgram` decodes to the exact sequence of PE and standalone NE activation tasks expected by
+`MultiDagAneProgram` decodes to the exact sequence of PE and standalone NE activation tasks expected by
 `Vane.Spec.Machine.runProgram`, tracking live symbolic memory regions across Input/Output Surfaces,
 L2 SRAM (`.hcw`), and BAR 3 DRAM Scratch (`.chw`), pruning dead bindings at their last use to
 allow live-interval buffer reuse, and enforcing byte-range disjointness against all surviving live
 values on every write.
 
-Shares `Vane.Spec.extractDagAne?` and `Vane.Spec.DagAneDesc` directly from
+Shares `Vane.Spec.extractMultiDagAne?` and `Vane.Spec.MultiDagAneDesc` directly from
 `Vane/Spec/DagAneDesc.lean` and `expectedPwlLut?` from `Vane/Backend/ValidateNeAct.lean`.
 Outside the 5-module verifier TCB (`Vane/Verify.lean` does not import this module).
 -/

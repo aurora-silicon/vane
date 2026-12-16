@@ -15,14 +15,13 @@ public section
 /-!
 # Verified Translation Validation soundness for C2 multi-task PE + NE Act DAG compilation
 
-Proves `Vane.Proofs.backend_dag_sound : Vane.Spec.S_c2_dag` (and `Vane.Proofs.s_c2_dag_unfolded`)
-by composing:
+Proves multi-output DAG translation validation soundness (`validateMultiDagHwx_sound` in
+`Vane.Proofs.BackendDag`) by composing:
 1. `MemPort` geometry, `coordOf_offset`, `coordOf_disjoint`, and `writeRegion` read-after-write /
    frame lemmas for both `.chw` (surfaces & BAR 3 scratch) and `.hcw` (L2 SRAM).
 2. Single-step invariant preservation `validateDagStep_sound` over `LiveStateMatch`, reusing
    `pwlLut_eval_eq_op` from `Vane.Proofs.BackendNeAct`.
-3. Structural list induction `validateDagStepsWithCont_sound` → `validateMultiDagHwx_sound` →
-   `compileAneProgram_multi_dag_validated` → `backend_dag_sound`.
+3. Structural list induction `validateDagStepsWithCont_sound` → `validateMultiDagHwx_sound`.
 -/
 
 namespace Vane.Proofs

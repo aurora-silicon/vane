@@ -28,7 +28,7 @@ open Vane.Spec.Machine
 
 Covers positive end-to-end compilation, independent static verification (`Vane.Verify`),
 DAG translation validation (`Vane.Backend.ValidateDag`), bit-exact `Vane.Spec.Machine`
-execution against `dagAneSem`, `Vane.Graph` compilation, and dedicated negative tamper
+execution against `multiDagAneSem`, `Vane.Graph` compilation, and dedicated negative tamper
 tests across both `Vane.Verify` and `Vane.Spec.Machine`.
 -/
 

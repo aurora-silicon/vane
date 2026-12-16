@@ -32,9 +32,7 @@ and `Vane.Spec.ConcurrentMachine` (unbounded-`N` 4-micro-op concurrent hardware 
    for all 6 task kinds handled by `Machine.stepTask` (`.peOp`, `.neAct`, `.neView`, `.neConv`, `.pePool`, `.nePool`).
 3. `machineMicroStep_footprintRespecting`: concrete `FootprintRespecting fps (machineMicroStep ops)`
    instance over all `MicroProgState`s.
-4. `runProgramConcurrent_eq_runProgram : S_machine_footprint_concurrent`,
-   `e2e_core_to_hwx_machine_concurrent_sound : S_e2e_core_to_hwx_machine_concurrent`, and
-   `s_e2e_core_to_hwx_machine_concurrent_unfolded`.
+4. `runProgramConcurrent_eq_runProgram : S_machine_footprint_concurrent`.
 -/
 
 namespace Vane.Proofs

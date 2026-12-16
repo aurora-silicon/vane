@@ -578,7 +578,7 @@ theorem extractDagInputs_to_logical :
     rw [ite_eq_right_of_eq_false (h := eq_false hnot), hsh]; rfl
 
 -- ============================================================================
--- 3. CoreIR Evaluation Invariant vs `CoreDagDesc`
+-- 3. CoreIR Evaluation Invariant vs `MultiCoreDagDesc`
 -- ============================================================================
 
 @[expose] def CoreEnvTyped (sEnv : CoreShapeEnv) (cEnv : Env UInt16) : Prop :=
