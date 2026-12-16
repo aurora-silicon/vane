@@ -32,8 +32,8 @@ by composing:
    across all 13 `CoreOp`s.
 3. `Vane.Proofs.E2E.ValidateBridge`: generic all-13-`CoreOp` / all-18-`DagAneNode`
    `validateCoreToAne_noNeNorm_onnxCore_eq` bridge and `needsInputNeNorm` agreement.
-4. `Vane.Proofs.E2E.{SimHelpers,SimTensorOpsHelpers,SimTensorOps,SimNormActHelpers,SimNormAct,SimQuant,Sim}`:
-   `lowerOnnxNodes_sim` across all 29 ONNX ops and ONNX/CoreIR input/output surface simulation.
+4. `Vane.Proofs.E2E.{SimHelpers,SimTensorOpsHelpers,SimTensorOps,SimNormActHelpers,SimNormAct,SimQuant,SimConv1DSplit,Sim}`:
+   `lowerOnnxNodes_sim` across all 30 ONNX ops and ONNX/CoreIR input/output surface simulation.
 5. `e2e_core_to_chain_concurrent_sound_aux` (for `.dag` single-HWX & `--partition` chains),
    `lowerCoreToAne_multi_sound` + `validateSpatialTiledWithViews_e2e_concurrent_sound`
    (for `.spatialTile` chains), and `unifiedChain_e2e_concurrent_sound`.
@@ -453,10 +453,9 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
-    apply evalOnnxBytes_of_audio hParse hOpsetOk
-    unfold evalOnnxGraphAudio
-    simp only [bind, Except.bind, hInitSpecs, hInSpecs, hOutsNonEmpty, Bool.false_eq_true, ↓reduceIte,
-      hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
+    unfold evalOnnxBytes evalOnnxGraph
+    simp only [bind, Except.bind, hParse, hOpsetOk, hInitSpecs, hInSpecs, hOutsNonEmpty,
+      Bool.false_eq_true, ↓reduceIte, hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
 
   have hCoreInSurfs : multiCoreInputSurfaces g3 hCore env0 = some inputs := by
     have hCoreExt := extractMultiCoreDag_eq_some_desc hCore

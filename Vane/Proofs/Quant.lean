@@ -13,7 +13,7 @@ open Vane.Register
 open Vane.Quant
 
 -- ============================================================================
--- 22. Native NE Weight Quantization Proofs (M8A)
+-- 22. Native NE Weight Quantization Proofs
 -- ============================================================================
 
 -- 22.1 Quantized register WordLayout validity & encodeWord/decodeFieldChecked round-trips

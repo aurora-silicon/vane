@@ -253,7 +253,7 @@ def decomposeLayerNormNonUniformConst
 /-- Pure helper emitting non-uniform constant scale lowering for `HighOp.rmsNorm`.
     Uses diagonal 1×1 Conv on 4D/2D channel axis or 4D W-axis (`C == W <= 128`, `H == 1`,
     `allowViewOps = true`), and falls back to `elemBinary .mul` against `scaleId` otherwise
-    so L2 constant tensor materialization handles arbitrary W-axis and 3D shapes (e.g. LLM hidden dim). -/
+    so L2 constant tensor materialization handles arbitrary W-axis and 3D shapes (e.g. hidden dim). -/
 def decomposeRmsNormNonUniformConst
     (allowViewOps : Bool) (ndName : String) (xTy : TensorType)
     (axNat normDim : Nat) (yOut : ValueId × TensorType)

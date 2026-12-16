@@ -50,7 +50,7 @@ inductive StripMode where
 -- L2 Value-Semantic ANE Engine IR (`SSAGraph AneOp`)
 -- ============================================================================
 
-/-- Convolution weight payload absorbed at L2 (`fp16` or native M8A `quant`). -/
+/-- Convolution weight payload absorbed at L2 (`fp16` or native quantized/palettized `quant`). -/
 inductive WeightData where
   | fp16 (bytes : ByteArray)
   | quant (spec : QuantWeightSpec)

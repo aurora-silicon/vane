@@ -21,7 +21,7 @@ open Vane.Spec.ConcurrentMachine
 open OnnxCommon
 
 /-!
-# Verified ONNX Whisper / Audio Operator E2E Tests (`Test.OnnxAudio`)
+# Verified ONNX 1D-`Conv` / `Split` / `Unsqueeze` / `Squeeze` E2E Tests (`Test.OnnxConv1DSplit`)
 
 End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 `compileOnnxBytes` → strict `verifyHwxTasksWithFootprints ... true` →
@@ -47,7 +47,7 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
    `[1, 16, 8]` decoder output), verified at 0 ULP on `h16` and `h17`.
 -/
 
-namespace OnnxAudioTests
+namespace OnnxConv1DSplitTests
 
 -- ============================================================================
 -- Local Protobuf Helpers
@@ -618,16 +618,16 @@ private def testWhisperEncDecBlock (_ : Unit) : Except String Unit := do
     (checkChain := checkHasQuantConv "whisper_enc_dec_block" .int4)
     (memoized := true)
 
-public def runOnnxAudioTests (parallel : Bool := true) : IO (Array TestResult) :=
+public def runOnnxConv1DSplitTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
-    fun () => runCheck "onnx-audio: FP16 1D-Conv (Whisper conv1/conv2, causal depthwise, SAME_UPPER/LOWER/VALID) 0-ULP" testConv1DFp16,
-    fun () => runCheck "onnx-audio: FP16 1D-Conv negative (dilations=2, k=9, stride=3, auto_pad+pads reject)" testConv1DNegative,
-    fun () => runCheck "onnx-audio: Quantized/Palettized 1D-Conv K=1 (INT8, INT4+zp, PAL4) 0-ULP + K=3 reject" testConv1DQuantPal,
-    fun () => runCheck "onnx-audio: Multi-output Split (opset 18 equal/uneven 4D/3D/2D-lifted, opset 13 explicit) 0-ULP" testSplitMultiOutput,
-    fun () => runCheck "onnx-audio: Split negative (opset 12, missing split/num_outputs, zero-tail, dup outs, 4D ax=0)" testSplitNegative,
-    fun () => runCheck "onnx-audio: Unsqueeze & Squeeze (2D<->3D<->4D, negative/unsorted axes, omitted/explicit) 0-ULP" testUnsqueezeSqueeze,
-    fun () => runCheck "onnx-audio: Unsqueeze & Squeeze negative (dup axes, non-unit dim, rank >4 / <2)" testUnsqueezeSqueezeNegative,
-    fun () => runCheck "onnx-audio: Compact Whisper Encoder + Cross-Attention Decoder Block (1D-Conv+Split+Unsqueeze/Squeeze+INT4) 0-ULP" testWhisperEncDecBlock
+    fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv (k=3 s=1/2, causal depthwise, SAME_UPPER/LOWER/VALID) 0-ULP" testConv1DFp16,
+    fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv negative (dilations=2, k=9, stride=3, auto_pad+pads reject)" testConv1DNegative,
+    fun () => runCheck "onnx-conv1d-split: Quantized/Palettized 1D-Conv K=1 (INT8, INT4+zp, PAL4) 0-ULP + K=3 reject" testConv1DQuantPal,
+    fun () => runCheck "onnx-conv1d-split: Multi-output Split (opset 18 equal/uneven 4D/3D/2D-lifted, opset 13 explicit) 0-ULP" testSplitMultiOutput,
+    fun () => runCheck "onnx-conv1d-split: Split negative (opset 12, missing split/num_outputs, zero-tail, dup outs, 4D ax=0)" testSplitNegative,
+    fun () => runCheck "onnx-conv1d-split: Unsqueeze & Squeeze (2D<->3D<->4D, negative/unsorted axes, omitted/explicit) 0-ULP" testUnsqueezeSqueeze,
+    fun () => runCheck "onnx-conv1d-split: Unsqueeze & Squeeze negative (dup axes, non-unit dim, rank >4 / <2)" testUnsqueezeSqueezeNegative,
+    fun () => runCheck "onnx-conv1d-split: Compact Encoder + Cross-Attention Decoder Block (1D-Conv+Split+Unsqueeze/Squeeze+INT4) 0-ULP" testWhisperEncDecBlock
   ]
 
-end OnnxAudioTests
+end OnnxConv1DSplitTests

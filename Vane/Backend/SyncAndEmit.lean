@@ -1172,7 +1172,7 @@ private def resolvedToPoolPortLoc (ctx : String) : ResolvedStorage → Except St
   | .dramScratch off _ => .ok (.dram off)
   | .l2 base _ => .ok (.l2 base)
 
-/-- Emitter 1: `AneOp.neConv` (fp16 1x1, 3x3 dense/depthwise, stride-1/2, quantized M8A, fused ReLU/LUT). -/
+/-- Emitter 1: `AneOp.neConv` (fp16 1x1, 3x3 dense/depthwise, stride-1/2, quantized/palettized, fused ReLU/LUT). -/
 private def emitNeConvTask
     (target : Target) (totalTasks : Nat) (kernelBarSlot : UInt8)
     (pt : PreparedEmitTask) (sync : TaskSyncInfo) (act : ConvActivation) (cp : ConvTaskPlan) :
