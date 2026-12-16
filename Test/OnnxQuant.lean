@@ -42,28 +42,6 @@ namespace OnnxQuantTests
 -- Quantized ONNX Protobuf Tensor Builders
 -- ============================================================================
 
-/-- Pack an array of 4-bit nibbles (`0..15`) LSB-first (2 elements per byte). -/
-private def pack4BitNibbles (nibbles : Array UInt8) : ByteArray := Id.run do
-  let nBytes := (nibbles.size + 1) / 2
-  let mut out := ByteArray.emptyWithCapacity nBytes
-  for i in [:nBytes] do
-    let lo := (nibbles.getD (2 * i) 0) &&& 0x0f
-    let hi := (nibbles.getD (2 * i + 1) 0) &&& 0x0f
-    out := out.push (lo ||| (hi <<< 4))
-  return out
-
-/-- Convert a `List Nat` logical shape to ONNX protobuf `Array Int` dimensions. -/
-private def toIntDims (sh : List Nat) : Array Int :=
-  sh.toArray.map Int.ofNat
-
-/-- Encode a quantized `TensorProto` using `raw_data` (field 9). -/
-private def pbQuantRawTensor (name : String) (dataType : Nat) (dims : Array Int)
-    (raw : ByteArray) : ProtoBuilder :=
-  let b0 := dims.foldl (fun b d => b.writeInt64 1 d) ProtoBuilder.empty
-  let b1 := b0.writeInt64 2 (Int.ofNat dataType)
-  let b2 := b1.writeString 8 name
-  b2.writeBytes 9 raw
-
 /-- Encode a quantized `TensorProto` using packed `int32_data` (field 5). -/
 private def pbQuantInt32Tensor (name : String) (dataType : Nat) (dims : Array Int)
     (vals : Array Int) : ProtoBuilder :=
@@ -89,12 +67,6 @@ private def mkDetUint8Bytes (n : Nat) (seed : Nat) : ByteArray := Id.run do
     out := out.push b
   return out
 
-/-- Encode a deterministic 4-bit nibble array (`0..15`, representing `UINT4` `0..15` or
-    two's-complement `INT4` `-8..7`). -/
-private def mkDet4BitNibbles (n : Nat) (seed : Nat) : Array UInt8 :=
-  Array.ofFn (n := n) fun i =>
-    ((i.val * 5 + seed * 3 + 1) % 16).toUInt8
-
 /-- Encode a signed 4-bit integer `v ∈ [-8, 7]` into its 4-bit two's-complement nibble (`0..15`). -/
 private def signed4Nibble (v : Int) : UInt8 :=
   (if v < 0 then (v + 16).toNat else v.toNat).toUInt8
@@ -103,16 +75,6 @@ private def signed4Nibble (v : Int) : UInt8 :=
     packed `int32_data` encoding. -/
 private def byteArrayToUint8Ints (bs : ByteArray) : Array Int :=
   Array.ofFn (n := bs.size) fun i => Int.ofNat (bs.get! i.val).toNat
-
-/-- Small positive FP16 scale words suited for quantized Conv/Gemm without overflow. -/
-private def quantScaleFp16Vals : Array UInt16 := #[
-  0x2400, -- 2^-6 = 0.015625
-  0x2800, -- 2^-5 = 0.03125
-  0x2a00, -- 3 * 2^-6 = 0.046875
-  0x2c00, -- 2^-4 = 0.0625
-  0x2e00, -- 3 * 2^-5 = 0.09375
-  0x3000  -- 2^-3 = 0.125
-]
 
 /-- Small finite FP16 bias words that fold cleanly with `quantScaleFp16Vals`. -/
 private def quantBiasFp16Vals : Array UInt16 := #[

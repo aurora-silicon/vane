@@ -49,43 +49,11 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 namespace OnnxLlmTests
 
 -- ============================================================================
--- Local Protobuf Helpers (Quantized / Palettized / Edge FP16)
+-- Local Protobuf Helpers (Palettized / Edge FP16)
 -- ============================================================================
-
-private def toIntDims (sh : List Nat) : Array Int :=
-  sh.toArray.map Int.ofNat
-
-private def pack4BitNibbles (nibbles : Array UInt8) : ByteArray := Id.run do
-  let nBytes := (nibbles.size + 1) / 2
-  let mut out := ByteArray.emptyWithCapacity nBytes
-  for i in [:nBytes] do
-    let lo := (nibbles.getD (2 * i) 0) &&& 0x0f
-    let hi := (nibbles.getD (2 * i + 1) 0) &&& 0x0f
-    out := out.push (lo ||| (hi <<< 4))
-  return out
-
-private def pbQuantRawTensor (name : String) (dataType : Nat) (dims : Array Int)
-    (raw : ByteArray) : ProtoBuilder :=
-  let b0 := dims.foldl (fun b d => b.writeInt64 1 d) ProtoBuilder.empty
-  let b1 := b0.writeInt64 2 (Int.ofNat dataType)
-  let b2 := b1.writeString 8 name
-  b2.writeBytes 9 raw
-
-private def mkDet4BitNibbles (n : Nat) (seed : Nat) : Array UInt8 :=
-  Array.ofFn (n := n) fun i =>
-    ((i.val * 5 + seed * 3 + 1) % 16).toUInt8
 
 private def pbCastToI64 (name inName outName : String) : ProtoBuilder :=
   pbNode "Cast" name #[inName] #[outName] #[pbAttrInt "to" 7]
-
-private def quantScaleFp16Vals : Array UInt16 := #[
-  0x2400, -- 2^-6 = 0.015625
-  0x2800, -- 2^-5 = 0.03125
-  0x2a00, -- 3 * 2^-6 = 0.046875
-  0x2c00, -- 2^-4 = 0.0625
-  0x2e00, -- 3 * 2^-5 = 0.09375
-  0x3000  -- 2^-3 = 0.125
-]
 
 private def mkDetPal4Codebook (seed : Nat) : Array UInt16 :=
   Array.ofFn (n := 16) fun i =>
