@@ -826,3 +826,108 @@ func TestQwen25NFCNormalizerAndPreTokenizer(t *testing.T) {
 		t.Fatalf("nil normalizer unexpectedly NFC-normalized \"cafe\\u0301\"")
 	}
 }
+
+func TestParseNormalizerValidation(t *testing.T) {
+	vocab := buildByteVocab()
+	buildJSON := func(norm any, includeNorm bool) []byte {
+		t.Helper()
+		doc := map[string]any{
+			"version": "1.0",
+			"model": map[string]any{
+				"type":   "BPE",
+				"vocab":  vocab,
+				"merges": []any{},
+			},
+		}
+		if includeNorm {
+			doc["normalizer"] = norm
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return raw
+	}
+
+	validCases := []struct {
+		name        string
+		includeNorm bool
+		norm        any
+		wantNFC     bool
+	}{
+		{"omitted", false, nil, false},
+		{"null", true, nil, false},
+		{"nfc", true, map[string]any{"type": "NFC"}, true},
+		{"empty_sequence", true, map[string]any{"type": "Sequence", "normalizers": []any{}}, false},
+		{"nested_sequence_nfc", true, map[string]any{
+			"type": "Sequence",
+			"normalizers": []any{
+				map[string]any{
+					"type":        "Sequence",
+					"normalizers": []any{map[string]any{"type": "NFC"}},
+				},
+			},
+		}, true},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			tok, err := Parse(buildJSON(tc.norm, tc.includeNorm))
+			if err != nil {
+				t.Fatalf("Parse(%s): unexpected error: %v", tc.name, err)
+			}
+			if tok.normalizerNFC != tc.wantNFC {
+				t.Fatalf("Parse(%s): normalizerNFC = %v, want %v", tc.name, tok.normalizerNFC, tc.wantNFC)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		norm    any
+		wantSub string
+	}{
+		{"standalone_lowercase", map[string]any{"type": "Lowercase"}, `"Lowercase"`},
+		{"standalone_nfd", map[string]any{"type": "NFD"}, `"NFD"`},
+		{"standalone_nfkc", map[string]any{"type": "NFKC"}, `"NFKC"`},
+		{"standalone_nfkd", map[string]any{"type": "NFKD"}, `"NFKD"`},
+		{"standalone_replace", map[string]any{"type": "Replace", "pattern": map[string]any{"String": "a"}, "content": "b"}, `"Replace"`},
+		{"missing_type", map[string]any{}, `unsupported normalizer type ""`},
+		{"sequence_nfc_then_lowercase", map[string]any{
+			"type": "Sequence",
+			"normalizers": []any{
+				map[string]any{"type": "NFC"},
+				map[string]any{"type": "Lowercase"},
+			},
+		}, `"Lowercase"`},
+		{"sequence_lowercase_then_nfc", map[string]any{
+			"type": "Sequence",
+			"normalizers": []any{
+				map[string]any{"type": "Lowercase"},
+				map[string]any{"type": "NFC"},
+			},
+		}, `"Lowercase"`},
+		{"nested_sequence_with_nfd", map[string]any{
+			"type": "Sequence",
+			"normalizers": []any{
+				map[string]any{
+					"type": "Sequence",
+					"normalizers": []any{
+						map[string]any{"type": "NFC"},
+						map[string]any{"type": "NFD"},
+					},
+				},
+			},
+		}, `"NFD"`},
+	}
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			_, err := Parse(buildJSON(tc.norm, true))
+			if err == nil {
+				t.Fatalf("Parse(%s): expected error for unsupported normalizer, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Parse(%s): error %q does not mention %q", tc.name, err.Error(), tc.wantSub)
+			}
+		})
+	}
+}

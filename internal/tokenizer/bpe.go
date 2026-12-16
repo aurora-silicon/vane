@@ -61,9 +61,8 @@ type Tokenizer struct {
 }
 
 var (
-	byteToUnicodeRune [256]rune
-	byteToUnicodeStr  [256]string
-	unicodeToByte     map[rune]byte
+	byteToUnicodeStr [256]string
+	unicodeToByte    map[rune]byte
 )
 
 func init() {
@@ -87,7 +86,6 @@ func init() {
 			r = nextExtra
 			nextExtra++
 		}
-		byteToUnicodeRune[b] = r
 		byteToUnicodeStr[b] = string(r)
 		unicodeToByte[r] = byte(b)
 	}
@@ -132,8 +130,7 @@ type preTokNodeJSON struct {
 }
 
 type splitPatternJSON struct {
-	Regex  string `json:"Regex"`
-	String string `json:"String"`
+	Regex string `json:"Regex"`
 }
 
 // Load reads and parses a HuggingFace tokenizer.json file from disk.
@@ -316,10 +313,10 @@ func parseNormalizer(raw json.RawMessage) (bool, error) {
 		return true, nil
 	case "Sequence":
 		hasNFC := false
-		for _, child := range node.Normalizers {
+		for i, child := range node.Normalizers {
 			cNFC, err := parseNormalizer(child)
 			if err != nil {
-				return false, err
+				return false, fmt.Errorf("Sequence[%d]: %w", i, err)
 			}
 			if cNFC {
 				hasNFC = true
@@ -327,7 +324,7 @@ func parseNormalizer(raw json.RawMessage) (bool, error) {
 		}
 		return hasNFC, nil
 	default:
-		return false, nil
+		return false, fmt.Errorf("unsupported normalizer type %q (supported: null, \"NFC\", \"Sequence\")", node.Type)
 	}
 }
 
@@ -368,6 +365,15 @@ func parseStandaloneDigitSplit(pat string) (maxRun int, ok bool) {
 	}
 }
 
+func (st *preTokScanState) recordDigitIsolation(maxRun int) {
+	if st.hasFullSplit || (st.hasByteLevel && st.byteUseRegex) {
+		st.isolateDigitsAfter = true
+	} else {
+		st.isolateDigitsBefore = true
+	}
+	st.isolateDigitMaxRun = maxRun
+}
+
 func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -389,21 +395,11 @@ func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 		if node.IndividualDigits != nil && *node.IndividualDigits {
 			maxRun = 1
 		}
-		if st.hasFullSplit || (st.hasByteLevel && st.byteUseRegex) {
-			st.isolateDigitsAfter = true
-		} else {
-			st.isolateDigitsBefore = true
-		}
-		st.isolateDigitMaxRun = maxRun
+		st.recordDigitIsolation(maxRun)
 	case "Split":
 		if node.Pattern != nil && node.Pattern.Regex != "" {
 			if maxRun, ok := parseStandaloneDigitSplit(node.Pattern.Regex); ok {
-				if st.hasFullSplit || (st.hasByteLevel && st.byteUseRegex) {
-					st.isolateDigitsAfter = true
-				} else {
-					st.isolateDigitsBefore = true
-				}
-				st.isolateDigitMaxRun = maxRun
+				st.recordDigitIsolation(maxRun)
 			} else {
 				st.hasFullSplit = true
 				st.splitRegex = node.Pattern.Regex
