@@ -128,10 +128,10 @@ private def rebuildTaskDesc (t : DecodedTask) (totalTasks : Nat) : Except String
     kernelRelocs := kRelocs
   }
 
-/-- Assert `validateDagHwx` fails with an error containing `wantSubstr`. -/
+/-- Assert `validateMultiDagHwx ... true` fails with an error containing `wantSubstr`. -/
 private def expectRejectedWith (label wantSubstr : String)
     (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) : Except String Unit :=
-  match validateDagHwx prog hwx info with
+  match validateMultiDagHwx prog hwx info true with
   | .ok () => throw s!"{label}: expected rejection containing '{wantSubstr}', but got .ok ()"
   | .error msg =>
     if (msg.splitOn wantSubstr).length <= 1 then
@@ -454,7 +454,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
       let d1 ← decodeResDirectAt cmSt 1
       if d1 != 0 then
         throw s!"h16/staged-pe-dag: expected task 1 resCfg.direct = 0 (staged), got {d1}"
-      validateDagHwx stagedPeDag cmSt.hwx cmSt.info
+      validateMultiDagHwx stagedPeDag cmSt.hwx cmSt.info true
       -- Also verify small multi-task NE Act staged hint (`shPref=3, direct=false`) end-to-end
       let stNeD : TensorDims := { c := 4, h := 4, w := 40 }
       let stNeTy := mkTy stNeD
@@ -477,7 +477,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
 
   -- 4. Positive: General NE LUT DAGs (`silu`, `conv+gelu`, `conv+silu`) are now modelled;
   --    non-fp16 (`f32`, `u8`) and `neMatmul` remain out-of-scope passthrough
-  tasks := tasks.push (fun () => checkOk "v2-dag positive: general NE LUT DAGs modelled & out-of-scope DAGs (matmul, non-fp16) pass validateDagHwx no-op" (do
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: general NE LUT DAGs modelled & out-of-scope DAGs (matmul, non-fp16) excluded from DagAneProgram" (do
     let d : TensorDims := { c := 4, h := 4, w := 8 }
     let ty := mkTy d
     let siluDag : AneProgram := {
@@ -494,7 +494,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
     if !(DagAneProgram siluDag) then
       throw "siluDag must now satisfy DagAneProgram"
     let (_, cmSilu) ← compileAneProgram siluDag .off true
-    validateDagHwx siluDag cmSilu.hwx cmSilu.info
+    validateMultiDagHwx siluDag cmSilu.hwx cmSilu.info true
     let inBytes := bytesOfSurface (surfaceOf d (mkU16Tensor d 1))
     let _ ← Machine.runBytes cmSilu.hwx #[inBytes]
 
@@ -515,7 +515,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
     if !(DagAneProgram convGeluDag) then
       throw "convGeluDag must now satisfy DagAneProgram"
     let (_, cmConvGelu) ← compileAneProgram convGeluDag .off true
-    validateDagHwx convGeluDag cmConvGelu.hwx cmConvGelu.info
+    validateMultiDagHwx convGeluDag cmConvGelu.hwx cmConvGelu.info true
 
     -- Conv1x1 with fused LUT (`silu`) DAG is now modelled
     let convSiluDag : AneProgram := {
@@ -532,7 +532,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
     if !(DagAneProgram convSiluDag) then
       throw "convSiluDag must now satisfy DagAneProgram"
     let (_, cmConvSilu) ← compileAneProgram convSiluDag .off true
-    validateDagHwx convSiluDag cmConvSilu.hwx cmConvSilu.info
+    validateMultiDagHwx convSiluDag cmConvSilu.hwx cmConvSilu.info true
 
     -- `neMatmul` must NOT satisfy `DagAneProgram`
     let mmDag : AneProgram := {
@@ -569,7 +569,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
   ))
 
   -- 5. Negative tamper tests with specific expected error substrings
-  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateDagHwx rejects every multi-task corruption class with specific errors" (do
+  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateMultiDagHwx rejects every multi-task corruption class with specific errors" (do
     let d : TensorDims := { c := 4, h := 4, w := 8 }
     let ty := mkTy d
 
@@ -598,7 +598,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
       }
     }
     let (_, cmSingle) ← compileAneProgram singleProg .off true
-    expectRejectedWith "wrong task count" "expected 2 tasks, got 1" progA cmSingle.hwx cmSingle.info
+    expectRejectedWith "wrong task count" "ran out of decoded tasks" progA cmSingle.hwx cmSingle.info
 
     -- 5b. Wrong op at task 0 (abs -> square)
     let peOpOff ← findRegFileOffsetAt cmA.hwx cmA.info 0 regPeOp
@@ -643,15 +643,41 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
 
     let outBaseOff ← findRegFileOffsetAt cmA.hwx cmA.info 1 regResBaseLo
     let badOutBaseHwx ← putU32LE cmA.hwx outBaseOff 64
-    let badOutBaseInfo0 ← validateHwx badOutBaseHwx
-    let badOutBaseInfo : HwxInfo := {
-      badOutBaseInfo0 with
-      surfaces := badOutBaseInfo0.surfaces.map fun s =>
+    expectRejectedWith "non-zero output surface base (single-output out of bounds)" "out of bounds"
+      progA badOutBaseHwx (← validateHwx badOutBaseHwx)
+
+    -- Also verify tampered output base on a 2-output program (where `out0.span >= totalPacked`
+    -- passes upfront, so `validatePackedOutputs` genuinely rejects the mismatched slot base!)
+    let twoOutProg : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "o0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "o1", op := .neAct (.act .relu) none 0, inputs := #[0], outputs := #[(2, ty)] }
+        ]
+        outputs := #[1, 2]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmTwoOut) ← compileAneProgram twoOutProg .off true
+    let twoOutText ← readSlice cmTwoOut.hwx cmTwoOut.info.textSection.offset.toNat cmTwoOut.info.textSection.size.toNat
+    let twoOutTasks ← decodeTaskStream cmTwoOut.info.target twoOutText
+    let lastTwoOutIdx := twoOutTasks.size - 1
+    let twoOutBaseOff ← findRegFileOffsetAt cmTwoOut.hwx cmTwoOut.info lastTwoOutIdx regResBaseLo
+    let origTwoOutBase ← readU32LE cmTwoOut.hwx twoOutBaseOff
+    let badTwoOutBaseHwx ← putU32LE cmTwoOut.hwx twoOutBaseOff (origTwoOutBase + 64)
+    let badTwoOutInfo0 ← validateHwx badTwoOutBaseHwx
+    let badTwoOutInfo : HwxInfo := {
+      badTwoOutInfo0 with
+      surfaces := badTwoOutInfo0.surfaces.map fun s =>
         if s.direction == .output then
           { s with span := s.span + 64, sect := { s.sect with size := s.sect.size + 64 } }
         else s
     }
-    expectRejectedWith "non-zero output surface base" "final output region does not match" progA badOutBaseHwx badOutBaseInfo
+    expectRejectedWith "tampered output slot base on 2-output program"
+      "pack_out destination does not match packed slot offset"
+      twoOutProg badTwoOutBaseHwx badTwoOutInfo
 
     -- Fixture B: 3-task fan-out over L2 (`v1 = abs(x)`, `v2 = square(x)`, `out = sub(v1, v2)`)
     let progB : AneProgram := {
@@ -708,32 +734,28 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
     let badScStrHwx ← putU32LE cmC.hwx scRowOff 32
     expectRejectedWith "tampered BAR 3 scratch rowStride" "not 64-byte aligned" progC badScStrHwx (← validateHwx badScStrHwx)
 
-    -- 5n. Rebuild HWX with extra trailing task (task count mismatch 3 != 2)
-    let textA ← readSlice cmA.hwx cmA.info.textSection.offset.toNat cmA.info.textSection.size.toNat
-    let decA ← decodeTaskStream cmA.info.target textA
-    let td0 ← rebuildTaskDesc decA[0]! 3
-    let td1 ← rebuildTaskDesc decA[1]! 3
-    let td2 : TaskDesc := { td0 with taskId := 2, isFirst := false, isLast := true }
-    let kernA? ← match cmA.info.kernelSection with
-      | some kSec => some <$> readSlice cmA.hwx kSec.offset.toNat kSec.size.toNat
-      | none => pure none
-    let threeEmit ← emitProgram {
-      target := cmA.machine.target
-      surfaces := cmA.machine.allSurfaces
-      tasks := #[td0, td1, td2]
-      kernel := kernA?
+    -- 5n. Rebuild HWX with extra trailing task (task count mismatch 2 != 1 on singleProg)
+    let textS ← readSlice cmSingle.hwx cmSingle.info.textSection.offset.toNat cmSingle.info.textSection.size.toNat
+    let decS ← decodeTaskStream cmSingle.info.target textS
+    let tdS0 ← rebuildTaskDesc decS[0]! 2
+    let tdS1 : TaskDesc := { tdS0 with taskId := 1, isFirst := false, isLast := true }
+    let twoEmit ← emitProgram {
+      target := cmSingle.machine.target
+      surfaces := cmSingle.machine.allSurfaces
+      tasks := #[tdS0, tdS1]
+      kernel := none
       scratch := none
       constants := zeroBytes textConstBytes
       ident := some "vane"
     }
-    expectRejectedWith "extra trailing task" "expected 2 tasks, got 3" progA threeEmit.hwx threeEmit.info
+    expectRejectedWith "extra trailing task" "trailing tasks after packing all outputs" singleProg twoEmit.hwx twoEmit.info
 
     -- Prepare input surface & bytes for `Machine.runProgram` / `Machine.runBytes` checks on `d`
     let xSurf := surfaceOf d (mkU16Tensor d 7)
     let xBytes := bytesOfSurface xSurf
 
     -- 5o. Finding 1: DMA `src1Stage` colliding with a live L2 resident value (Fixture B task 1
-    --     `regSrc1Base := task 0 regResBase`). BOTH `validateDagHwx` and `Machine.runBytes` MUST reject!
+    --     `regSrc1Base := task 0 regResBase`). BOTH `validateMultiDagHwx` and `Machine.runBytes` MUST reject!
     let b1Src1StageOff ← findRegFileOffsetAt cmB.hwx cmB.info 1 regSrc1Base
     let src1StageOvHwx ← putU32LE cmB.hwx b1Src1StageOff b0Base
     let src1StageOvInfo ← validateHwx src1StageOvHwx
@@ -744,7 +766,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
     expectRunBytesRejected "DMA src1Stage overlaps live L2 value" src1StageOvHwx #[xBytes] "holds no value"
 
     -- 5p. Finding 1: DMA `resStage` colliding with a live L2 resident value read by the same task
-    --     (Fixture B task 2 `regResBase := task 1 regResBase`). BOTH `validateDagHwx` and `Machine.runBytes` MUST reject!
+    --     (Fixture B task 2 `regResBase := task 1 regResBase`). BOTH `validateMultiDagHwx` and `Machine.runBytes` MUST reject!
     let b1Base ← readU32LE cmB.hwx b1ResOff
     let b2ResStageOff ← findRegFileOffsetAt cmB.hwx cmB.info 2 regResBase
     let resStageOvHwx ← putU32LE cmB.hwx b2ResStageOff b1Base
@@ -940,6 +962,288 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
       bcastDag badBcastHwx cmBcast.info
   ))
 
+  -- 5b. Preserved single-PE / standalone NE-Act HWX tamper coverage (via `validateMultiDagHwx`):
+  --     non-widened chain constant, wrong dims (`Win`), extra/missing/enabled-src2 registers,
+  --     aliased input VM addresses, `dwGroups`/`neCommon`/`neTile`/`neCfg`/`lutCfg`/`lutSize`,
+  --     missing LUT reloc, bad LUT BAR slot, unaligned LUT base, and all 13 LUT word fields.
+  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateMultiDagHwx rejects single-PE and standalone NE-Act register/LUT tampers" (do
+    let d : TensorDims := { c := 4, h := 4, w := 8 }
+    let ty := mkTy d
+    let progA : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "n1", op := .neAct (.act (.lut .relu6)) none 0, inputs := #[1], outputs := #[(2, ty)] }
+        ]
+        outputs := #[2]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmA) ← compileAneProgram progA .off true
+    let some kSecA := cmA.info.kernelSection | throw "missing __KERN_0 in cmA"
+    let singleProg : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[{ name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] }]
+        outputs := #[1]
+      }
+    }
+    let (_, cmSingle) ← compileAneProgram singleProg .off true
+    let chainDag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "n1", op := .pe (.unary (.chain none (some 0x3c00) none)) none, inputs := #[1], outputs := #[(2, ty)] }
+        ]
+        outputs := #[2]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmChain) ← compileAneProgram chainDag .off true
+    let biasOff ← findRegFileOffsetAt cmChain.hwx cmChain.info 1 regPeBias
+    let badNonWidenedBias ← putU32LE cmChain.hwx biasOff 0x3f800001
+    expectRejectedWith "non-widened f32 chain bias" "peBias" chainDag badNonWidenedBias (← validateHwx badNonWidenedBias)
+
+    let winOff0 ← findRegFileOffsetAt cmA.hwx cmA.info 0 regWin
+    let woutOff0 ← findRegFileOffsetAt cmA.hwx cmA.info 0 regWout
+    let badWinHwx ← putU32LE cmA.hwx winOff0 4
+    expectRejectedWith "tampered Win dimension" "output dims differ from input dims" progA badWinHwx (← validateHwx badWinHwx)
+    let badWinOutHwx ← putU32LE badWinHwx woutOff0 4
+    expectRejectedWith "tampered Win+Wout dimension" "decoded dims" progA badWinOutHwx (← validateHwx badWinOutHwx)
+
+    let twoInProg : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty), (1, "y", ty)]
+        nodes := #[
+          { name := "n0", op := .pe (.binary .sub false) none, inputs := #[0, 1], outputs := #[(2, ty)] },
+          { name := "n1", op := .neAct (.act .relu) none 0, inputs := #[2], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmTwoIn) ← compileAneProgram twoInProg .off true
+    let binOpOff0 ← findRegFileOffsetAt cmTwoIn.hwx cmTwoIn.info 0 regPeOp
+    let badBinOpHwx ← putU32LE cmTwoIn.hwx binOpOff0 peOpAddValue
+    expectRejectedWith "tampered binary peOp (sub -> add)" "peOp" twoInProg badBinOpHwx (← validateHwx badBinOpHwx)
+
+    let inSurfsTwo := cmTwoIn.info.surfaces.filter (·.direction == .input)
+    let aliasedInInfo : HwxInfo :=
+      let addr0 := inSurfsTwo[0]!.sect.addr
+      { cmTwoIn.info with
+        surfaces := cmTwoIn.info.surfaces.map fun s =>
+          if s.direction == .input then { s with sect := { s.sect with addr := addr0 } } else s }
+    expectRejectedWith "aliased input surface VM addresses" "duplicate input surface" twoInProg cmTwoIn.hwx aliasedInInfo
+
+    -- Extra unknown register / missing `regPeOp` / enabled `regSrc2Cfg` on single-task PE `abs`
+    let singleText ← readSlice cmSingle.hwx cmSingle.info.textSection.offset.toNat cmSingle.info.textSection.size.toNat
+    let singleTasks ← decodeTaskStream cmSingle.info.target singleText
+    let singleTd0 ← rebuildTaskDesc singleTasks[0]! 1
+    let emitSingleMod (td : TaskDesc) : Except String (ByteArray × HwxInfo) := do
+      let em ← emitProgram {
+        target := cmSingle.machine.target, surfaces := cmSingle.machine.allSurfaces,
+        tasks := #[td], kernel := none, scratch := none,
+        constants := zeroBytes textConstBytes, ident := some "vane"
+      }
+      pure (em.hwx, em.info)
+    let (extraPeHwx, extraPeInfo) ← emitSingleMod
+      { singleTd0 with plainWrites := singleTd0.plainWrites.push { byteAddr := regNeScale, value := neScaleOne } }
+    expectRejectedWith "extra unknown PE register (regNeScale)" "outside allowed" singleProg extraPeHwx extraPeInfo
+    let (missPeOpHwx, missPeOpInfo) ← emitSingleMod
+      { singleTd0 with plainWrites := singleTd0.plainWrites.filter (·.byteAddr != regPeOp) }
+    expectRejectedWith "missing regPeOp" "missing peOp" singleProg missPeOpHwx missPeOpInfo
+    let (enSrc2Hwx, enSrc2Info) ← emitSingleMod
+      { singleTd0 with
+        plainWrites := (singleTd0.plainWrites.filter (·.byteAddr != regSrc2Cfg)).push
+          { byteAddr := regSrc2Cfg, value := src2CfgEnabledValue } }
+    expectRejectedWith "enabled src2Cfg on one-source PE task" "enabled second source" singleProg enSrc2Hwx enSrc2Info
+
+    -- Standalone NE Act (`dwGroups`, `neCommon`, `neTile`, `neCfg`, `lutCfg`, `lutSize`, reloc, BAR, alignment, 13 LUT fields)
+    let dwOff1 ← findRegFileOffsetAt cmA.hwx cmA.info 1 regDwGroups
+    let badDwW ← encodeWord dwGroupsLayout #[("perGroupIn", 2)]
+    expectRejectedWith "tampered dwGroups (perGroupIn=2)" "dwGroups" progA (← putU32LE cmA.hwx dwOff1 badDwW) cmA.info
+
+    let ncOff1 ← findRegFileOffsetAt cmA.hwx cmA.info 1 regNeCommon
+    let origNc1 ← readU32LE cmA.hwx ncOff1
+    expectRejectedWith "tampered neCommon (kind=1)" "neCommon" progA (← putU32LE cmA.hwx ncOff1 (origNc1 ||| 1)) cmA.info
+    expectRejectedWith "tampered neCommon (wide3x3=1)" "neCommon" progA (← putU32LE cmA.hwx ncOff1 (origNc1 ||| ((1 : UInt32) <<< 27))) cmA.info
+
+    let ntOff1 ← findRegFileOffsetAt cmA.hwx cmA.info 1 regNeTile
+    let origNt1 ← readU32LE cmA.hwx ntOff1
+    expectRejectedWith "tampered neTile (ocg=1)" "neTile" progA (← putU32LE cmA.hwx ntOff1 (origNt1 ||| 1)) cmA.info
+
+    let neCfgOff1 ← findRegFileOffsetAt cmA.hwx cmA.info 1 regNeCfg
+    expectRejectedWith "tampered neCfg" "neCfg" progA (← putU32LE cmA.hwx neCfgOff1 0x00000082) cmA.info
+
+    let lutCfgOff ← findRegFileOffsetAt cmA.hwx cmA.info 1 regLutCfg
+    let badLutCfgEn ← encodeWord chunkSlotLayout #[("enable", 0), ("on20", 1), ("task", 1)]
+    let badLutCfgOn ← encodeWord chunkSlotLayout #[("enable", 1), ("on20", 0), ("task", 1)]
+    expectRejectedWith "tampered lutCfg (enable=0)" "lutCfg" progA (← putU32LE cmA.hwx lutCfgOff badLutCfgEn) cmA.info
+    expectRejectedWith "tampered lutCfg (on20=0)" "lutCfg" progA (← putU32LE cmA.hwx lutCfgOff badLutCfgOn) cmA.info
+
+    let lutSzOff1 ← findRegFileOffsetAt cmA.hwx cmA.info 1 regLutSize
+    expectRejectedWith "tampered lutSize (64)" "NE LUT size != 128" progA (← putU32LE cmA.hwx lutSzOff1 64) cmA.info
+
+    let noRelocInfoA : HwxInfo := { cmA.info with relocPatchOffsets := #[] }
+    expectRejectedWith "missing LUT Mach-O relocation" "relocation" progA cmA.hwx noRelocInfoA
+
+    let lutBaseOff1 ← findRegFileOffsetAt cmA.hwx cmA.info 1 regLutBaseLo
+    let lutBarHdrOff1 := lutBaseOff1 - 4
+    let origLutHdr1 ← readU32LE cmA.hwx lutBarHdrOff1
+    let badLutBarHdr1 : UInt32 :=
+      (origLutHdr1 &&& ~~~((0x3f : UInt32) <<< 23)) ||| (barSlotFirstSurface.toUInt32 <<< 23)
+    expectRejectedWith "bad LUT BAR slot (surface instead of __KERN_0)" "BAR" progA
+      (← putU32LE cmA.hwx lutBarHdrOff1 badLutBarHdr1) cmA.info
+    expectRejectedWith "unaligned LUT base offset (32)" "aligned" progA
+      (← putU32LE cmA.hwx lutBaseOff1 32) cmA.info
+
+    let lutWordTampers : Array (String × Nat × UInt16) := #[
+      ("lo (word 0)", 0, 0x3c00), ("hi (word 1)", 1, 0x4800),
+      ("outLo (word 2)", 2, 0x3c00), ("outHi (word 3)", 3, 0x4800),
+      ("f0 (word 4)", 4, 0x3c00), ("y[13] (word 17)", 17, 0x3c00),
+      ("ls (word 37)", 37, 0xbc00), ("li (word 38)", 38, 0x3c00),
+      ("rs (word 39)", 39, 0x0000), ("ri (word 40)", 40, 0x3c00),
+      ("k (word 41)", 41, 0x0001), ("mode (word 42)", 42, 0x0021),
+      ("reserved (word 50)", 50, 0x0001)
+    ]
+    for (tag, wi, val) in lutWordTampers do
+      let badW ← putU16LE cmA.hwx (kSecA.offset.toNat + 2 * wi) val
+      expectRejectedWith s!"tampered __KERN_0 LUT {tag}" "LUT" progA badW (← validateHwx badW)
+  ))
+
+  -- 5c. Preserved non-LUT NE-Act `neOp`/`neScale`/register-set tampers and binary `rev`/BAR-swap tampers
+  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateMultiDagHwx rejects non-LUT neOp/neScale, NE-Act register-set, and binary rev/BAR-swap tampers" (do
+    let d : TensorDims := { c := 3, h := 4, w := 5 }
+    let ty := mkTy d
+    let copyProg : AneProgram := {
+      graph := {
+        target := .h17, inputs := #[(0, "x", ty)]
+        nodes := #[{ name := "c", op := .neAct (.act .copy) none 0, inputs := #[0], outputs := #[(1, ty)] }]
+        outputs := #[1]
+      }
+    }
+    let reluProg : AneProgram := {
+      graph := {
+        target := .h17, inputs := #[(0, "x", ty)]
+        nodes := #[{ name := "r", op := .neAct (.act .relu) none 0, inputs := #[0], outputs := #[(1, ty)] }]
+        outputs := #[1]
+      }
+    }
+    let lutProg : AneProgram := {
+      graph := {
+        target := .h17, inputs := #[(0, "x", ty)]
+        nodes := #[{ name := "l", op := .neAct (.act (.lut .relu6)) none 0, inputs := #[0], outputs := #[(1, ty)] }]
+        outputs := #[1]
+      }
+    }
+    let (_, copyCm) ← compileAneProgram copyProg .off true
+    let (_, reluCm) ← compileAneProgram reluProg .off true
+    let (_, lutCm) ← compileAneProgram lutProg .off true
+
+    -- Non-LUT `neOp` tampers (`copy -> relu`, `relu -> copy`, `copy -> lut`) & non-LUT `neScale != 1.0`
+    let copyOpOff ← findRegFileOffsetAt copyCm.hwx copyCm.info 0 regNeOp
+    let reluOpOff ← findRegFileOffsetAt reluCm.hwx reluCm.info 0 regNeOp
+    let wRelu ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 1), ("lut", 0)]
+    let wCopy ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 0), ("lut", 0)]
+    let wLut ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 0), ("lut", 1)]
+    expectRejectedWith "tampered neOp (copy -> relu)" "expected neOp (noShift=1, lut=0, relu=0)"
+      copyProg (← putU32LE copyCm.hwx copyOpOff wRelu) copyCm.info
+    expectRejectedWith "tampered neOp (copy -> lut)" "expected neOp (noShift=1, lut=0, relu=0)"
+      copyProg (← putU32LE copyCm.hwx copyOpOff wLut) copyCm.info
+    expectRejectedWith "tampered neOp (relu -> copy)" "expected standalone NE activation task"
+      reluProg (← putU32LE reluCm.hwx reluOpOff wCopy) reluCm.info
+    expectRejectedWith "tampered neOp (relu -> lut)" "expected neOp (noShift=1, lut=0, relu=1)"
+      reluProg (← putU32LE reluCm.hwx reluOpOff wLut) reluCm.info
+
+    let reluScOff ← findRegFileOffsetAt reluCm.hwx reluCm.info 0 regNeScale
+    expectRejectedWith "tampered non-LUT neScale (2.0)" "expected neScale = 1.0"
+      reluProg (← putU32LE reluCm.hwx reluScOff 0x4000) reluCm.info
+
+    -- Standalone NE-Act register-set tampers: missing `regNeOp`, extra `regPeOp` on `relu`,
+    -- extra `regScalarBias` on non-shifted LUT, and enabled `regSrc2Cfg` on NE-Act
+    let emitSingleCm (cm : CompiledMachineProgram) (modTd : TaskDesc → TaskDesc) :
+        Except String (ByteArray × HwxInfo) := do
+      let txt ← readSlice cm.hwx cm.info.textSection.offset.toNat cm.info.textSection.size.toNat
+      let ts ← decodeTaskStream cm.info.target txt
+      let td0 ← rebuildTaskDesc ts[0]! 1
+      let kern? ← match cm.info.kernelSection with
+        | some kSec => some <$> readSlice cm.hwx kSec.offset.toNat kSec.size.toNat
+        | none => pure none
+      let em ← emitProgram {
+        target := cm.machine.target, surfaces := cm.machine.allSurfaces,
+        tasks := #[modTd td0], kernel := kern?, scratch := none,
+        constants := zeroBytes textConstBytes, ident := some "vane"
+      }
+      pure (em.hwx, em.info)
+
+    let (missNeOpHwx, missNeOpInfo) ← emitSingleCm reluCm fun td =>
+      { td with plainWrites := td.plainWrites.filter (·.byteAddr != regNeOp) }
+    expectRejectedWith "missing regNeOp on NE-Act" "missing register neOp"
+      reluProg missNeOpHwx missNeOpInfo
+
+    let (extraPeOnReluHwx, extraPeOnReluInfo) ← emitSingleCm reluCm fun td =>
+      { td with plainWrites := td.plainWrites.push { byteAddr := regPeOp, value := peOpAbsValue } }
+    expectRejectedWith "extra regPeOp on relu NE-Act" "outside allowed one-source register set"
+      reluProg extraPeOnReluHwx extraPeOnReluInfo
+
+    let (extraSbOnLutHwx, extraSbOnLutInfo) ← emitSingleCm lutCm fun td =>
+      { td with plainWrites := td.plainWrites.push { byteAddr := regScalarBias, value := 0x3c00 } }
+    expectRejectedWith "extra regScalarBias on non-shifted LUT" "outside allowed one-source register set"
+      lutProg extraSbOnLutHwx extraSbOnLutInfo
+
+    let (enSrc2NeActHwx, enSrc2NeActInfo) ← emitSingleCm reluCm fun td =>
+      { td with
+        plainWrites := (td.plainWrites.filter (·.byteAddr != regSrc2Cfg)).push
+          { byteAddr := regSrc2Cfg, value := src2CfgEnabledValue } }
+    expectRejectedWith "enabled src2Cfg on NE-Act" "unexpected enabled second source port"
+      reluProg enSrc2NeActHwx enSrc2NeActInfo
+
+    -- Binary `rev=false` HWX vs `rev=true` prog mismatch + swapped src1/src2 BAR slots
+    let dx : TensorDims := { c := 3, h := 1, w := 5 }
+    let dz : TensorDims := { c := 1, h := 4, w := 1 }
+    let dout := bcastDims dx dz
+    let subProgF : AneProgram := {
+      graph := {
+        target := .h16, inputs := #[(0, "x", mkTy dx), (1, "z", mkTy dz)]
+        nodes := #[{ name := "s", op := .pe (.binary .sub false) none, inputs := #[0, 1], outputs := #[(2, mkTy dout)] }]
+        outputs := #[2]
+      }
+    }
+    let subProgT : AneProgram := {
+      graph := {
+        target := .h16, inputs := #[(0, "x", mkTy dx), (1, "z", mkTy dz)]
+        nodes := #[{ name := "s", op := .pe (.binary .sub true) none, inputs := #[0, 1], outputs := #[(2, mkTy dout)] }]
+        outputs := #[2]
+      }
+    }
+    let (_, subCmF) ← compileAneProgram subProgF .off true
+    expectRejectedWith "binary rev=false HWX against rev=true prog" "src1 broadcast dims"
+      subProgT subCmF.hwx subCmF.info
+
+    let subEqProg : AneProgram := {
+      graph := {
+        target := .h17, inputs := #[(0, "x", ty), (1, "z", ty)]
+        nodes := #[{ name := "s", op := .pe (.binary .sub false) none, inputs := #[0, 1], outputs := #[(2, ty)] }]
+        outputs := #[2]
+      }
+    }
+    let (_, subEqCm) ← compileAneProgram subEqProg .off true
+    let (swapBarHwx, swapBarInfo) ← emitSingleCm subEqCm fun td =>
+      { td with
+        barWrites := td.barWrites.map fun br =>
+          if br.baseByteAddr == regSrc1BaseLo then { br with barSlot := 7 }
+          else if br.baseByteAddr == regSrc2BaseLo then { br with barSlot := 6 }
+          else br }
+    expectRejectedWith "swapped src1/src2 BAR slots on binary PE" "source 1 port region mismatch"
+      subEqProg swapBarHwx swapBarInfo
+  ))
+
   -- 6. Positive: Native fp16 NE conv matrix on H16 & H17 (all geometries, strides, padding,
   --    dense/dw, sparse with -0.0, Cout=1 scalarBias, biasInKernel, relu, fused LUTs, Q15.16 edges)
   let mkF16Bytes (count seed : Nat) (sparseZeros : Bool := false) : ByteArray :=
@@ -1032,7 +1336,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
           (mkSingleConvProg tgt { c := 4, h := 8, w := 7 } { c := 4, h := 4, w := 7 } 3 3 2 1 .same .dense true .none 26) 26
         let _ ← checkDagEndToEnd s!"{tname}/conv3x3-asym-s1x2"
           (mkSingleConvProg tgt { c := 4, h := 7, w := 8 } { c := 4, h := 7, w := 4 } 3 3 1 2 .same .dense true .none 27) 27
-      -- Full ResNet-50 stem (Cin=3, Cout=64, 224x224, 7x7 s=2 p=3) satisfies DagAneProgram & validateDagHwx
+      -- Full ResNet-50 stem (Cin=3, Cout=64, 224x224, 7x7 s=2 p=3) satisfies DagAneProgram & validateMultiDagHwx
       checks := checks.push fun () => do
         let stemProg := mkSingleConvProg tgt { c := 3, h := 224, w := 224 } { c := 64, h := 112, w := 112 }
           7 7 2 2 (.explicit 3 3 3 3) .dense true .relu 30
@@ -1041,7 +1345,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
         let (_, cmStem) ← compileAneProgram stemProg .off true
         if cmStem.verifySummary.total != 1 then
           throw s!"{tname}/resnet50-stem: expected total=1, got {cmStem.verifySummary.total}"
-        validateDagHwx stemProg cmStem.hwx cmStem.info
+        validateMultiDagHwx stemProg cmStem.hwx cmStem.info true
       -- Q15.16 edge values (subnormals, overflow 0x7bff, ±Inf, NaN, -32768.0 bias 0xf800)
       checks := checks.push fun () => do
         let edgeW : Array UInt16 := #[
@@ -1166,7 +1470,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
 
   -- 8. Negative tamper tests for NE Conv: flip weight (dense & sparse), biasInKernel, scalarBias,
   --    wide3x3=1, convCfg (pl/pt/sx/kh), fused LUT byte, neOp (relu), chunk slot offset
-  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateDagHwx rejects every NE conv tamper class" (do
+  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateMultiDagHwx rejects every NE conv tamper class" (do
     -- Fixture 1: Dense 3x3 s=1 with bias & relu (H17)
     let progDense := mkSingleConvProg .h17 { c := 4, h := 6, w := 8 } { c := 4, h := 6, w := 8 }
       3 3 1 1 .same .dense true .relu 71

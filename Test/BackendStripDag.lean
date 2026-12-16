@@ -33,7 +33,7 @@ Exercises multi-channel (`C ≥ 4`) H-stripped compilation (`StripMode.fixed` an
 `StripMode.auto`) across PE, NE Act (relu & PWL LUT), 1x1/3x3 dense & depthwise Conv
 chains, skip/residual DAGs, and CoreIR → HWX pipelines, verifying bit-for-bit equality
 against `dagAneSem` / `coreFp16Sem` across every channel and row, plus negative tamper
-tests on `validateStripDagHwx`.
+tests on `validateMultiStripDagHwx`.
 -/
 
 namespace BackendStripDagTests
@@ -98,8 +98,8 @@ private def checkStripDagEndToEnd (label : String) (aneIn : AneProgram)
   let wantTotal := aneOut.stripCount * aneIn.graph.nodes.size
   if cm.verifySummary.total != wantTotal then
     throw s!"{label}: expected total={wantTotal} ({aneOut.stripCount}*{aneIn.graph.nodes.size}), got {cm.verifySummary.total}"
-  -- Explicitly re-run validateStripDagHwx as a sanity check
-  validateStripDagHwx aneIn aneOut cm.hwx cm.info
+  -- Explicitly re-run validateMultiStripDagHwx as a sanity check
+  validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true
   if h : DagAneProgram aneIn then
     if checkRun then
       let xs := mkDagInputs aneIn h seed
@@ -198,7 +198,7 @@ private def findRegFileOffsetAt (hwx : ByteArray) (info : HwxInfo) (taskIdx regA
 
 private def expectStripRejectedWith (label wantSubstr : String)
     (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo) : Except String Unit :=
-  match validateStripDagHwx aneIn aneOut hwx info with
+  match validateMultiStripDagHwx aneIn aneOut hwx info true with
   | .ok () => throw s!"{label}: expected rejection containing '{wantSubstr}', but got .ok ()"
   | .error msg =>
     if (msg.splitOn wantSubstr).length <= 1 then
@@ -371,7 +371,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
         outputs := #[6]
       }
     }
-    -- Compile & validate via finalizeAneCompile + validateStripDagHwx (checkRun=true verifies every element!)
+    -- Compile & validate via finalizeAneCompile + validateMultiStripDagHwx (checkRun=true verifies every element!)
     let (aneOut, _) ← checkStripDagEndToEnd "h17/auto-48x32x256" autoProg .auto 51 (checkRun := true)
     if aneOut.stripHeight == 0 || aneOut.stripHeight >= dAuto.h then
       throw s!"h17/auto-48x32x256: unexpected stripHeight={aneOut.stripHeight}"
@@ -426,8 +426,8 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     runChecks parallel checks
   ))
 
-  -- 6. Negative tamper tests on `validateStripDagHwx`
-  tasks := tasks.push (fun () => checkOk "v2-strip-dag negative: validateStripDagHwx rejects corrupted strip padding, input/output strip offsets, non-output targeting outputSurf, and strip metadata mismatch" (do
+  -- 6. Negative tamper tests on `validateMultiStripDagHwx`
+  tasks := tasks.push (fun () => checkOk "v2-strip-dag negative: validateMultiStripDagHwx rejects corrupted strip padding, input/output strip offsets, non-output targeting outputSurf, and strip metadata mismatch" (do
     let d : TensorDims := { c := 4, h := 9, w := 8 }
     let ty := mkTy d
     let w3 := mkF16Bytes (4 * 4 * 9) 81
@@ -476,7 +476,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let res1Off ← findRegFileOffsetAt cm.hwx cm.info 3 regResBaseLo
     let origRes1 ← readU32LE cm.hwx res1Off
     let badRes1Hwx ← putU32LE cm.hwx res1Off (origRes1 + 64)
-    expectStripRejectedWith "corrupted output strip base offset" "does not match output strip"
+    expectStripRejectedWith "corrupted output strip base offset" "wrong output surface region"
       prog aneOut badRes1Hwx cm.info
 
     -- (e) Non-output node targeting `.outputSurf` (DRAM-placed prog: retarget strip 1 task 2's

@@ -621,7 +621,7 @@ private def checkGeneralViewNegative : Except String Unit := do
     "hwConcat destination must have CHW layout"
     (validateDagMatHwConcat cmL2.info out0L2 locL2 [0, 0] [dA, dA] { c := 4, h := 4, w := 8 } 2 0 [tWSlL2, tWSlL2])
   -- Disjointness / live overlap: put output surface region in live map so `checkDisjointAll parentReg` rejects!
-  let overlapLoc : LiveLocMap := (77, outputSurfRegion out0HC dOutH, dOutH, true) :: locCatOnly
+  let overlapLoc : LiveLocMap := (77, outputSurfRegionAt out0HC dOutH 0, dOutH, true) :: locCatOnly
   expectErrorContains "validateDag-hwConcat-live-overlap"
     "overlaps live value 77"
     (validateDagMatHwConcat cmHC.info out0HC overlapLoc [2, 3] [dA, dB] dOutH 2 2 [tCatH0, tCatH1])

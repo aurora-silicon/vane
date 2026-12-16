@@ -1,13 +1,14 @@
 module
 
-public import Vane.Spec.PeAneDesc
+public import Vane.Lut
+public import Vane.Spec.Machine
 
 @[expose] public section
 
 /-!
-# Shared single-node standalone NE activation `AneProgram` descriptor and semantics (spec-owned)
+# Shared NE activation operation descriptor and semantics (spec-owned)
 
-Leaf specification module defining `NeActOpDesc` across all 25 modelled standalone NE activation
+Leaf specification module defining `NeActOpDesc` across all 25 modelled NE activation
 operations:
 - 10 exact PWL operations (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`,
   `thresholdedRelu`, `clampMax`, `clampMin`) with independent closed-form fp16 specifications;
@@ -17,20 +18,14 @@ operations:
   pinned via `Vane/Lut.lean` in `spec-pins.sha256`.
 
 Defines `NeActOpDesc.eval` (standalone, `fromConv := false`), `NeActOpDesc.evalPostConv` (fused
-post-convolution, `fromConv := true`), the decidable single-node extractor `extractSingleNeActAne?`,
-and `neActAneSem`.
-
-Reuses `Tensor`, `surfRow`, `surfPlane`, `surfSpan`, `surfOffset`, `elem`, `surfaceOf`, and
-`parseDims4D?` from `Vane.Spec.PeAneDesc` with zero duplication, and does not import
-`Vane.Backend.SyncAndEmit`.
+post-convolution, `fromConv := true`), and `extractNeActOp?` / `extractNeActOp_valid`.
+Does not import `Vane.Backend.SyncAndEmit`.
 -/
 
 namespace Vane.Spec
 
 open Vane.Float16
-open Vane.Pe
 open Vane.Lut
-open Vane.Ane
 open Vane.Spec.Machine
 
 /-- Clamp a normalized fp16 word `x` into `[lo, hi]` using `f16Ord`. -/
@@ -130,16 +125,6 @@ def NeActOpDesc.Valid : NeActOpDesc → Prop
     isFiniteNormF16 preScale = true ∧
     (match shift? with | none => True | some sh => isFiniteNormF16 sh = true)
 
-/-- Spec-owned description of a single-node standalone NE activation `AneProgram`. -/
-structure SingleNeActAneDesc where
-  dims : TensorDims
-  op : NeActOpDesc
-  deriving Repr, BEq, DecidableEq
-
-/-- Well-formedness invariant guaranteed by `extractSingleNeActAne?`. -/
-def SingleNeActAneDesc.Valid (desc : SingleNeActAneDesc) : Prop :=
-  0 < desc.dims.c ∧ 0 < desc.dims.h ∧ 0 < desc.dims.w ∧ desc.op.Valid
-
 /-- Extract a modelled `NeActOpDesc` from a `NeActSpec`, returning `none` for out-of-scope LUTs
     or invalid parameters. -/
 def extractNeActOp? : NeActSpec → Option NeActOpDesc
@@ -168,61 +153,6 @@ def extractNeActOp? : NeActSpec → Option NeActOpDesc
       else match decodeLutBytes lp.bytes 0 with
         | .error _ => none
         | .ok tbl => some (.generalLut tbl lp.preScaleBits lp.inputShiftBits)
-
-/-- Spec-owned extractor for single-node standalone NE activation `AneProgram`s (1 node, 1 input,
-    1 output, matching positive 4D `[1, C, H, W]` shapes, no donations, and a modelled `NeActSpec`). -/
-def extractSingleNeActAne? (prog : AneProgram) : Option SingleNeActAneDesc :=
-  if !prog.donations.isEmpty then none
-  else match prog.graph.nodes.toList, prog.graph.outputs.toList, prog.graph.inputs.toList with
-  | [nd], [outId], [(inId, _, inTy)] =>
-    match nd.inputs.toList, nd.outputs.toList with
-    | [inId'], [(outId', outTy)] =>
-      if inId' != inId || outId' != outId then none
-      else match parseDims4D? inTy.shape, parseDims4D? outTy.shape with
-      | some inDims, some outDims =>
-        if inDims != outDims then none
-        else match nd.op with
-          | .neAct (.act spec) _ _ =>
-            (extractNeActOp? spec).map fun op => { dims := outDims, op := op }
-          | _ => none
-      | _, _ => none
-    | _, _ => none
-  | _, _, _ => none
-
-/-- Decidable predicate asserting `prog` is a modelled single-node standalone NE activation `AneProgram`. -/
-def SingleNeActAneProgram (prog : AneProgram) : Prop :=
-  (extractSingleNeActAne? prog).isSome = true
-
-instance (prog : AneProgram) : Decidable (SingleNeActAneProgram prog) :=
-  inferInstanceAs (Decidable ((extractSingleNeActAne? prog).isSome = true))
-
-/-- Extract the `SingleNeActAneDesc` witnessed by `h : SingleNeActAneProgram prog`. -/
-def singleNeActAneDesc (prog : AneProgram) (h : SingleNeActAneProgram prog) :
-    SingleNeActAneDesc :=
-  (extractSingleNeActAne? prog).get h
-
-/-- 3D `(C, H, W)` tensor dimensions of a `SingleNeActAneProgram`. -/
-def neActAneDims (prog : AneProgram) (h : SingleNeActAneProgram prog) : TensorDims :=
-  (singleNeActAneDesc prog h).dims
-
-/-- Exact elementwise fp16 spec semantics of a `SingleNeActAneProgram`. -/
-def neActAneSem (prog : AneProgram) (h : SingleNeActAneProgram prog)
-    (x : Tensor UInt16 (neActAneDims prog h))
-    (ch : Fin (neActAneDims prog h).c) (r : Fin (neActAneDims prog h).h)
-    (col : Fin (neActAneDims prog h).w) : UInt16 :=
-  (singleNeActAneDesc prog h).op.eval (x ch r col)
-
-private theorem parseDims4D_pos' {sh : Array Nat} {d : TensorDims}
-    (h : parseDims4D? sh = some d) : 0 < d.c ∧ 0 < d.h ∧ 0 < d.w := by
-  unfold parseDims4D? at h
-  split at h
-  · split at h
-    · rename_i hc
-      cases h
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-      exact ⟨hc.1.1, hc.1.2, hc.2⟩
-    · cases h
-  · cases h
 
 private theorem floatToFiniteNormF16_valid {v : Float} {label : String} {h : UInt16}
     (heq : floatToFiniteNormF16? v label = some h) : isFiniteNormF16 h = true := by
@@ -321,36 +251,5 @@ theorem extractNeActOp_valid {spec : NeActSpec} {op : NeActOpDesc}
     | leakyRelu _ | hardSigmoid _ _ | elu _ | tanh | scaledTanh _ _ | erf | sigmoid | gelu
     | silu | exp2 | exp | sqrt | rsqrt _ | inverse | log2 =>
       exact extractGeneralLut_valid h
-
-theorem extractSingleNeActAne_valid {prog : AneProgram} {desc : SingleNeActAneDesc}
-    (h : extractSingleNeActAne? prog = some desc) : desc.Valid := by
-  unfold extractSingleNeActAne? at h
-  split at h
-  · cases h
-  · split at h
-    · split at h
-      · split at h
-        · cases h
-        · split at h
-          · rename_i _ hout
-            split at h
-            · cases h
-            · split at h
-              · rename_i spec _ _ _
-                cases hop : extractNeActOp? spec with
-                | none => simp [hop] at h
-                | some op =>
-                  simp only [hop, Option.map_some, Option.some.injEq] at h
-                  subst h
-                  have ⟨hc, hh, hw⟩ := parseDims4D_pos' hout
-                  exact ⟨hc, hh, hw, extractNeActOp_valid hop⟩
-              · cases h
-          · cases h
-      · cases h
-    · cases h
-
-theorem singleNeActAneDesc_valid (prog : AneProgram) (h : SingleNeActAneProgram prog) :
-    (singleNeActAneDesc prog h).Valid :=
-  extractSingleNeActAne_valid (Option.some_get h).symm
 
 end Vane.Spec

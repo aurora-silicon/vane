@@ -23,7 +23,6 @@ open Vane.Lut
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.ValidateCoreToAne
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs

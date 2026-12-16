@@ -1,5 +1,7 @@
 module
 
+public import Vane.Ane.Types
+public import Vane.Spec.PeAneDesc
 public import Vane.Spec.NeActAneDesc
 public import Vane.Matmul
 

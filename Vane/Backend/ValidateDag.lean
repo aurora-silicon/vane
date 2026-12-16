@@ -75,12 +75,6 @@ def inputSurfRegionAt (s : ValidatedSurface) (d : TensorDims) (byteOff : Nat) : 
   port := { layout := .chw, base := byteOff, chanStride := surfPlane d, rowStride := surfRow d }
 }
 
-/-- Expected `MemRegion` for an output surface of shape `d`. -/
-def outputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion := {
-  target := .outputSurf s.sect.addr s.span.toNat
-  port := { layout := .chw, base := 0, chanStride := surfPlane d, rowStride := surfRow d }
-}
-
 /-- Expected `.chw` `MemRegion` for a logical output of shape `d` packed at `byteOff` inside `s`. -/
 def outputSurfRegionAt (s : ValidatedSurface) (d : TensorDims) (byteOff : Nat) : Machine.MemRegion := {
   target := .outputSurf s.sect.addr s.span.toNat
@@ -198,18 +192,6 @@ def initDagLoc (inputsNormed : Bool := false)
         s!"DAG validator: static constant surface '{constSurf.shortName}' span {constSurf.span.toNat} != expected {surfSpan constDims}"
       let stLoc ← initStaticDagLoc constSurf slots stInps
       pure (dedLoc ++ packLoc ++ stLoc)
-
-/-- Last task index that reads `v`, or `totalTasks` if `v == outId`. Used to prune dead bindings
-    so live-interval buffer reuse in L2 SRAM and BAR 3 scratch validates cleanly. -/
-def lastUseOf (nodes : List DagAneNode) (outId : ValueId) (totalTasks : Nat) (v : ValueId) : Nat :=
-  if v == outId then totalTasks
-  else
-    let rec go (idx best : Nat) : List DagAneNode → Nat
-      | [] => best
-      | nd :: rest =>
-        let best' := if nd.inIds.contains v then idx else best
-        go (idx + 1) best' rest
-    go 0 0 nodes
 
 /-- `true` iff two `MemTarget`s refer to the same underlying hardware memory buffer. -/
 def targetsAlias : Machine.MemTarget → Machine.MemTarget → Bool
@@ -2173,64 +2155,6 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
           (forbidOutputSurf := forbidOutputSurf)
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
 termination_by nds.length
-
-/-- Validate a sequence of `DagAneNode`s against a decoded task stream (supporting variable task
-    counts for zero-copy and materialized `cSlice`/`cConcat` and SOK channel-split dense `.neConv`),
-    requiring zero trailing tasks. -/
-def validateDagSteps (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
-    (totalTasks : Nat) (lastUse : ValueId → Nat)
-    (nodeIdx taskId : Nat) (nds : List DagAneNode) (tasks : List DecodedTask) (loc : LiveLocMap) :
-    Except String LiveLocMap :=
-  validateDagStepsWithCont hwx info out0 totalTasks lastUse
-    (fun tid rem locF =>
-      match rem with
-      | [] => .ok locF
-      | _ :: _ => .error s!"DAG validator (task {tid}): trailing tasks after final DAG node")
-    nodeIdx taskId nds tasks loc
-
-/-- Validate that `(hwx, info)` implements the multi-task DAG `AneProgram` `prog`.
-    When `strict = false`, returns `.ok ()` without checking when `prog` is outside the modelled
-    DAG fragment. When `strict = true`, fails closed whenever `extractDagAne? prog = none`. -/
-def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
-    (strict : Bool := false) : Except String Unit :=
-  match extractDagAne? prog with
-  | none =>
-    if strict then
-      .error "DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
-    else
-      .ok ()
-  | some desc => do
-    let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-    let tasks ← decodeTaskStream info.target text
-    guardOk (tasks.size >= 1) "DAG validator: program has no tasks"
-    let hasVarTaskNode := desc.nodes.any fun nd =>
-      match nd with | .cSlice .. | .cConcat .. | .hwConcat .. | .neConv .. | .neConvQuant .. | .matmulJoin .. => true | _ => false
-    if !hasVarTaskNode then
-      guardOk (tasks.size == desc.nodes.size)
-        s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"
-    let ins := info.surfaces.filter (·.direction == .input)
-    let outs := info.surfaces.filter (·.direction == .output)
-    guardOk (ins.size == physicalInputCount desc.inputs)
-      s!"DAG validator: expected {physicalInputCount desc.inputs} physical input surface(s), got {ins.size}"
-    guardOk (outs.size == 1)
-      s!"DAG validator: expected 1 output surface, got {outs.size}"
-    guardOk (decide (ins.map (·.sect.addr)).toList.Nodup)
-      "DAG validator: duplicate input surface VM address"
-    guardOk (decide (outs.map (·.sect.addr)).toList.Nodup)
-      "DAG validator: duplicate output surface VM address"
-    let out0 ← requireSome outs[0]? "DAG validator: missing output surface 0"
-    let loc0 ← initDagLoc false ins.toList desc.inputs.toList
-    let lastUse := lastUseOf desc.nodes.toList desc.outId desc.nodes.size
-    let locFinal ← validateDagSteps hwx info out0 tasks.size lastUse 0 0
-      desc.nodes.toList tasks.toList loc0
-    let (outReg, outDims, _) ← requireSome (lookupLoc locFinal desc.outId)
-      s!"DAG validator: output value {desc.outId} missing from final live map"
-    guardOk (decide (outDims = desc.outDims))
-      s!"DAG validator: final output dims {repr outDims} != expected {repr desc.outDims}"
-    guardOk (memRegionEquiv desc.outDims outReg (outputSurfRegion out0 desc.outDims))
-      "DAG validator: final output region does not match output surface 0"
-    guardOk (out0.span.toNat == surfSpan desc.outDims)
-      s!"DAG validator: output surface span {out0.span.toNat} != expected {surfSpan desc.outDims}"
 
 -- ============================================================================
 -- Multi-Output Packed-Surface Validator (`validateMultiDagHwx`)

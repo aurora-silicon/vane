@@ -22,7 +22,7 @@ namespace Vane.Proofs
 open Vane.Binary Vane.Float16 Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify
 open Vane.Lut Vane.Pe Vane.Pool Vane.IR Vane.Ane Vane.Backend.ValidatePe
 open Vane.Proofs.MachinePortHelpers Vane.Proofs.ProofHelpers Vane.Backend.ValidateNeAct
-open Vane.Backend.ValidateDag Vane.Backend.SyncAndEmit Vane.Spec Vane.Spec.Machine
+open Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
 
 private theorem except_ok_bind {ε α β : Type} {x : Except ε α} {a : α} {f : α → Except ε β}
     (hx : x = .ok a) : (x >>= f) = f a := by
