@@ -650,7 +650,7 @@ private def checkVerifiedMatmulViewNegativeAndTamper : Except String Unit := do
   let (_, fpsSdpa) ← verifyHwxTasksWithFootprints cmSdpaDram.hwx cmSdpaDram.info true
   let mut sdpaTarget? : Option (Nat × Nat) := none
   for i in [:fpsSdpa.size] do
-    if sdpaTarget?.isNone then
+    if sdpaTarget?.isNone && fpsSdpa[i]!.engine == .pe then
       for b in fpsSdpa[i]!.dramAccesses do
         if sdpaTarget?.isNone && b.resource == .scratch && !b.isWrite && b.port == .src1Dma then
           let mut ws : Array Nat := #[]

@@ -539,7 +539,7 @@ def compileConvSingleWithTiling
       .surface 0 .output (barSlotFirstSurface + 1) outSh
     ]
     tasks := #[{
-      id := 0, name := "conv", opKind := "conv", engine := .ne, isNeCompute := true
+      id := 0, name := "conv", opKind := "conv", engine := .ne
       op := op, tilePlan := .neConv tp lutPayload? biasInKernel
       inputs := #[0], output := 1, outShape := outSh
     }]
@@ -808,7 +808,7 @@ def compilePe
       target := target, inputSurfaces := inSurfs, outputSurfaces := #[sY]
       buffers := bufs
       tasks := #[{
-        id := 0, name := "pe", opKind := "pe", engine := .pe, isNeCompute := false
+        id := 0, name := "pe", opKind := "pe", engine := .pe
         op := .pe anePeOp none, tilePlan := .pe tp
         inputs := inIds, output := outBufId, outShape := outSh
       }]
@@ -937,7 +937,7 @@ def compileView (target : Target) (plan : ViewPlan) : Except String CompiledView
       aliasable := false
     }
     mTasks := mTasks.push {
-      id := i, name := s!"view_{i}", opKind := plan.opName, engine := .ne, isNeCompute := false
+      id := i, name := s!"view_{i}", opKind := plan.opName, engine := .ne
       isMultiBatch := cp.n > 1, op := .dmaView desc plan.opName
       tilePlan := .dmaView vp cp false false
       inputs := #[cp.inBuf], output := outBufId, outShape := plan.outShape

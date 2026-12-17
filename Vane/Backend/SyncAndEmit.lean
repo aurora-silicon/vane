@@ -724,7 +724,6 @@ def buildSyncFootprints (pre : Array PreparedEmitTask) (syncs : Array TaskSyncIn
     taskIndex := i.val
     kind := taskKindOf pre[i.val]!.task
     engine := pre[i.val]!.task.engine
-    isNeCompute := pre[i.val]!.task.isNeCompute
     isMultiBatch := pre[i.val]!.task.isMultiBatch
     extProducerTask := pre[i.val]!.extProducerTask?
     l2Accesses := pre[i.val]!.l2Accesses
@@ -732,17 +731,9 @@ def buildSyncFootprints (pre : Array PreparedEmitTask) (syncs : Array TaskSyncIn
     sync := syncs[i.val]!
   }
 
-/-- Required `src1DepKind` (`1` for NE compute or multi-batch scratch coherence, else `2`) on an NE `src1Dma` read. -/
-def syncDramWantDepKind (pre : Array PreparedEmitTask) (ti : VerifiedTaskFootprint) (i : Nat)
-    (b : VerifiedDramAccess) : Nat :=
-  if ti.engine == .ne && ti.isNeCompute then 1
-  else if b.resource == .scratch then
-    if ti.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi then 1 else 2
-  else 2
-
 /-- Pure predicate checked by `computeSynchronization` for a conflicting DRAM pair `(a, b)` on `k < i`. -/
 def syncDramPairSatisfied
-    (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
+    (fps : Array VerifiedTaskFootprint)
     (hbTbl : Array (Array Bool)) (latestPe : Option Nat)
     (k i : Nat) (a b : VerifiedDramAccess) : Bool :=
   let ti := fps[i]!
@@ -752,21 +743,11 @@ def syncDramPairSatisfied
     match ti.extProducerTask with
     | some p => hbEq k p
     | none => true
-  else if ti.engine == .ne && ti.isNeCompute && b.port == .src1Dma then
-    ti.sync.src1DepKind == 1 && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
   else if ti.engine == .ne && b.port == .src1Dma then
-    let wantDepKind := syncDramWantDepKind pre ti i b
-    let depOk :=
-      if b.resource == .scratch && a.isWrite && !b.isWrite then
-        ti.sync.src1DepKind == wantDepKind
-      else true
-    depOk &&
-      (hb k i ||
-        (ti.sync.src1DepKind == wantDepKind && ti.sync.src1DepDist == 0 &&
-         vSrc1DramReadsFromWrite fps[i - 1]! ti && hbEq k (i - 1)))
+    ti.sync.src1DepKind == 1 && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
   else if ti.engine == .pe && b.port == .src2Dma then
     vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
-  else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma && b.port != .resDma then
+  else if ti.engine == .ne && ti.sync.hasSrc1Dma && b.port != .resDma then
     ti.sync.src1DepKind == 1 && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
@@ -846,7 +827,7 @@ def syncStateConverged
             syncAllLt (fun ib =>
               let b := ti.dramAccesses[ib]!
               if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-                syncDramPairSatisfied pre fps hbTbl latestPe k i a b
+                syncDramPairSatisfied fps hbTbl latestPe k i a b
               else true) ti.dramAccesses.size) tk.dramAccesses.size
         let l2Ok :=
           syncAllLt (fun ia =>
@@ -994,31 +975,18 @@ def syncStep
       for a in tk0.dramAccesses do
         for b in ti0.dramAccesses do
           if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !syncDramPairSatisfied pre st.fps st.hbTbl latestPe k i a b then
+            if !syncDramPairSatisfied st.fps st.hbTbl latestPe k i a b then
               if b.port == .kernel then
                 if let some p := ti0.extProducerTask then
                   if k < p then
                     st := syncStateApplyWait pre latestPeArr false k p tk0.engine st
-              else if ti0.engine == .ne && ti0.isNeCompute &&
+              else if ti0.engine == .ne &&
                       (b.port == .src1Dma || (ti0.sync.hasSrc1Dma && b.port != .resDma)) then
                 if st.syncs[i]!.src1DepKind != 1 || st.syncs[i]!.src1DepDist != 0 then
                   st := syncStateSetDep st i 1 0
                 if !(k == i - 1 || reachB st.hbTbl k (i - 1)) then
                   st := syncStateApplyWait pre latestPeArr false k (i - 1) tk0.engine st
                 else
-                  st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
-              else if ti0.engine == .ne && b.port == .src1Dma then
-                let wantDepKind := syncDramWantDepKind pre ti0 i b
-                if vSrc1DramReadsFromWrite initFps[i - 1]! ti0 then
-                  if st.syncs[i]!.src1DepKind != wantDepKind || st.syncs[i]!.src1DepDist != 0 then
-                    st := syncStateSetDep st i wantDepKind 0
-                  if !(k == i - 1 || reachB st.hbTbl k (i - 1)) then
-                    st := syncStateApplyWait pre latestPeArr false k (i - 1) tk0.engine st
-                else
-                  if st.syncs[i]!.src1DepKind != wantDepKind then
-                    let j := if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
-                    let dist := min 15 (i - j - 1)
-                    st := syncStateSetDep st i wantDepKind dist
                   st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
               else if ti0.engine == .pe && b.port == .src2Dma then
                 st := syncStateApplyWait pre latestPeArr true k i tk0.engine st
@@ -1032,7 +1000,7 @@ def syncStep
             if !syncL2PairSatisfied st.fps st.hbTbl st.hblTbl latestNe latestPe k i a b then
               if ti0.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
                 st := syncStateApplyWait pre latestPeArr true k i tk0.engine st
-              else if ti0.engine == .ne && ti0.isNeCompute && ti0.sync.hasSrc1Dma &&
+              else if ti0.engine == .ne && ti0.sync.hasSrc1Dma &&
                       b.role != .resStage && b.role != .resL2 then
                 if st.syncs[i]!.src1DepKind != 1 || st.syncs[i]!.src1DepDist != 0 then
                   st := syncStateSetDep st i 1 0

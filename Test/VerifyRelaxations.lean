@@ -152,7 +152,6 @@ private def mkSyntheticFp
   taskIndex := idx
   kind := if eng == .ne then .neAct else .peOp
   engine := eng
-  isNeCompute := false
   liveL2Mask := liveMask
   l2Accesses := l2Accs
   dramAccesses := #[]

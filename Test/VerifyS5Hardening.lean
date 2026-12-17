@@ -788,7 +788,6 @@ private def mkScratchWriteFp (idx lo hi : Nat) (cov : WriteCoverage) : VerifiedT
     taskIndex := idx
     kind := .peOp
     engine := .pe
-    isNeCompute := false
     l2Accesses := #[]
     dramAccesses := #[{
       resource := .scratch
@@ -807,7 +806,6 @@ private def mkScratchKernelMatmulFp (idx lo hi : Nat) (keepLive : Bool) (extProd
     taskIndex := idx
     kind := .neMatmul
     engine := .ne
-    isNeCompute := true
     extProducerTask := some extProd
     scratchKernelKeepLive := keepLive
     l2Accesses := #[]
