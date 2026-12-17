@@ -101,13 +101,13 @@ func prepareManifestAndCheckChain(
 }
 
 type extEncodeLayout struct {
-	packed          bool
-	packedSize      int
-	encMaskOff      int
-	convMaskOff     int
-	maskInputSlot   int // packed mask slot index (1) when packed
-	encMaskSlot     int // direct enc_mask slot index (1) when !packed
-	convMaskSlot    int // direct conv_mask slot index (2) when !packed
+	packed        bool
+	packedSize    int
+	encMaskOff    int
+	convMaskOff   int
+	maskInputSlot int // packed mask slot index (1) when packed
+	encMaskSlot   int // direct enc_mask slot index (1) when !packed
+	convMaskSlot  int // direct conv_mask slot index (2) when !packed
 }
 
 func inspectExtEncodeLayout(stemCM *ane.ChainManifest, chunkCMs []*ane.ChainManifest, encMaskBytes, convMaskBytes int) (extEncodeLayout, bool) {
