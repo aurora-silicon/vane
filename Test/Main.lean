@@ -15,8 +15,6 @@ import Test.MatmulTransformer
 import Test.QuantWeights
 import Test.Matrix
 import Test.BackendDag
-import Test.BackendNeAct
-import Test.BackendPe
 import Test.BackendStripDag
 import Test.CoreFuse
 import Test.CoreToHwx
@@ -83,8 +81,6 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "SoundnessWitnessesTests.runSoundnessWitnessesTests" (fun () => SoundnessWitnessesTests.runSoundnessWitnessesTests parallel),
     timedSuite "FusionRegressionsTests.runFusionRegressionsTests" (fun () => FusionRegressionsTests.runFusionRegressionsTests parallel),
     timedSuite "CoreFuseTests.runCoreFuseTests" (fun () => CoreFuseTests.runCoreFuseTests parallel),
-    timedSuite "BackendPeTests.runBackendPeTests" (fun () => BackendPeTests.runBackendPeTests parallel),
-    timedSuite "BackendNeActTests.runBackendNeActTests" (fun () => BackendNeActTests.runBackendNeActTests parallel),
     timedSuite "BackendDagTests.runBackendDagTests" (fun () => BackendDagTests.runBackendDagTests parallel),
     timedSuite "BackendStripDagTests.runBackendStripDagTests" (fun () => BackendStripDagTests.runBackendStripDagTests parallel),
     timedSuite "CoreToHwxTests.runCoreToHwxTests" (fun () => CoreToHwxTests.runCoreToHwxTests parallel),

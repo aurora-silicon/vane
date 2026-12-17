@@ -9,7 +9,7 @@ public import Vane.Proofs.Verify
 public section
 
 /-!
-# Phase 4 Formalization: Concurrent ANE Multi-Task Synchronization & End-to-End Composition
+# Concurrent ANE Multi-Task Synchronization & End-to-End Composition
 
 Proves over the unbounded-`N` 4-micro-op concurrent ANE hardware model
 (`Vane.Spec.ConcurrentMachine`):
@@ -411,7 +411,7 @@ private theorem concInv_hblEq_of_cDone {fps : Array VerifiedTaskFootprint} {st :
   hEq.elim (fun h => h ▸ hc) (fun hHBL => concInv_hbl_of_ready hInv hHBL (hInv.cWait j hc) (hInv.s1EngPe j (hInv.cImpS1 j hc)))
 
 -- ============================================================================
--- 4. Deliverable 3.1: Deadlock Freedom & Complete Trace Structure
+-- 4. Deadlock Freedom & Complete Trace Structure
 -- ============================================================================
 
 private theorem vLatestEngBefore_lt_local (fps : Array VerifiedTaskFootprint) (eng : Engine) :
@@ -533,7 +533,7 @@ theorem concurrent_complete_trace_structure
   exact ⟨hNd, hMemIff, hPerm.length_eq.trans (seqTrace_length fps.size)⟩
 
 -- ============================================================================
--- 5. Deliverable 3.2: Concurrent Race Freedom & BAR 3 Coherence
+-- 5. Concurrent Race Freedom & BAR 3 Coherence
 -- ============================================================================
 
 private theorem rDone_imp_all_microOps_done {fps : Array VerifiedTaskFootprint} {st : ConcState}
@@ -862,7 +862,7 @@ theorem concurrent_race_free
       haRes, haPort, haWr, hCov, hb' ▸ hOv⟩
 
 -- ============================================================================
--- 6. Deliverable 3.3: Mazurkiewicz Trace Serializability
+-- 6. Mazurkiewicz Trace Serializability
 -- ============================================================================
 
 private def countInv : List MicroOp → Nat
@@ -1352,7 +1352,7 @@ theorem concurrent_trace_serializable
   exact ⟨hEquiv, fun sem hFR s0 => evalMicroTrace_of_traceEquiv hFR hEquiv s0⟩
 
 -- ============================================================================
--- 7. Deliverable 3.4: Concrete Byte-Level Memory Model Non-Vacuity
+-- 7. Concrete Byte-Level Memory Model Non-Vacuity
 -- ============================================================================
 
 private theorem microOp_s1_s2_of_phase {m1 m2 : MicroOp}
@@ -1458,7 +1458,7 @@ theorem byteMemSem_footprintRespecting
       · funext a; have := hDramEq .kernel a; rw [h1, h2] at this; exact this
 
 -- ============================================================================
--- 8. Deliverable 3.5: `compileAneProgram_verifyFootprints`
+-- 8. `compileAneProgram_verifyFootprints`
 -- ============================================================================
 
 private theorem checkRange_ok_cs {lo hi : Nat} {f : Nat → Except String Unit}

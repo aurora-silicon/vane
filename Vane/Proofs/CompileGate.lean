@@ -12,8 +12,8 @@ public section
 # Shared `compileAneProgram`, `finalizeAneCompile`, and `syncAndEmit` Gate Proofs
 
 Unifies the duplicated `compileAneProgram` / `finalizeAneCompile` / `syncAndEmit`
-inversion proofs across `BackendPe`, `BackendNeAct`, `BackendDag`, `BackendStripDag`,
-and `ConcurrentSync.Core` into a single shared module:
+inversion proofs across `BackendDag`, `BackendStripDag`, and `ConcurrentSync.Core`
+into a single shared module:
 
 1. `validateDonationsHwx_def`: exposes `validateDonationsHwx` in terms of
    `validateDonationsHwxRaw` without requiring downstream proof modules to
@@ -21,9 +21,9 @@ and `ConcurrentSync.Core` into a single shared module:
 2. `syncAndEmit_verified`: every `.ok cm` emitted by `syncAndEmit` passes
    `verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary`.
 3. `finalizeAneCompile_elim` / `finalizeAneCompile_cm_eq`: unfolds
-   `finalizeAneCompile` once into `aneOut = a`, `cm = c`, the single-task PE /
-   NE-Act gates (`total = 1`), donation / BAR 3 scratch `depDist` / `neMatmul keepLive`
-   gates, and the exact strip-appropriate strict multi-output DAG validator branch.
+   `finalizeAneCompile` once into `aneOut = a`, `cm = c`, the donation /
+   BAR 3 scratch `depDist` / `neMatmul keepLive` gates, and the exact
+   strip-appropriate strict multi-output DAG validator branch.
 4. `compileAneProgram_elim` / `compileAneProgram_verified`: unfolds
    `compileAneProgram` once across `.off`, `.fixed`, and `.auto` (unstripped L2
    fast path, H-strip rolling loop, W-strip pass, and BAR 3 fallback) into
@@ -35,8 +35,6 @@ namespace Vane.Proofs.CompileGate
 open Vane.Ane
 open Vane.Verify
 open Vane.Backend.SyncAndEmit
-open Vane.Backend.ValidatePe
-open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
@@ -106,17 +104,13 @@ theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : CompiledMa
   obtain ⟨_, _, _, _, h3⟩ := except_bind_2 h2; exact hTail _ h3
 
 /-- Complete elimination of `finalizeAneCompile aneIn a c = .ok (aneOut, cm)`:
-    exposes `aneOut = a`, `cm = c`, the single-task PE / NE-Act gates when `total = 1`,
-    the unconditional donation / BAR 3 scratch `depDist` / `neMatmul keepLive` gates,
-    and the exact strip-appropriate strict multi-output DAG validator branch. -/
+    exposes `aneOut = a`, `cm = c`, the unconditional donation / BAR 3 scratch `depDist` /
+    `neMatmul keepLive` gates, and the exact strip-appropriate strict multi-output DAG validator branch. -/
 theorem finalizeAneCompile_elim
     {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
     (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) :
     aneOut = a ∧
     cm = c ∧
-    (cm.verifySummary.total = 1 →
-      validateSinglePeHwx aneIn cm.hwx cm.info = .ok () ∧
-      validateSingleNeActHwx aneIn cm.hwx cm.info = .ok ()) ∧
     validateDonationsHwx aneIn cm = .ok () ∧
     validateScratchDepDistFresh cm.hwx cm.info = .ok () ∧
     validateNeMatmulKeepLive cm.hwx cm.info = .ok () ∧
@@ -128,57 +122,31 @@ theorem finalizeAneCompile_elim
         cm.verifySummary.total > aneIn.graph.nodes.size ∧
         validateWStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ())) := by
   unfold finalizeAneCompile at h
-  extract_lets -underBinder +onlyGivenNames jp at h
-  have hTail : jp () = .ok (aneOut, cm) →
-      aneOut = a ∧ cm = c ∧
-      validateDonationsHwx aneIn cm = .ok () ∧
-      validateScratchDepDistFresh cm.hwx cm.info = .ok () ∧
-      validateNeMatmulKeepLive cm.hwx cm.info = .ok () ∧
-      ((aneOut.stripCount = 1 ∧ validateMultiDagHwx aneIn cm.hwx cm.info true = .ok ()) ∨
-       (aneOut.stripAxis = 2 ∧ aneOut.stripCount > 1 ∧
-          cm.verifySummary.total > aneIn.graph.nodes.size ∧
-          validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ()) ∨
-       (aneOut.stripAxis = 3 ∧ aneOut.stripCount > 1 ∧
-          cm.verifySummary.total > aneIn.graph.nodes.size ∧
-          validateWStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ())) := by
-    intro hOk
-    dsimp -zeta only [jp] at hOk; clear jp h
-    obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, hDon, hDep, hKeep, hBr⟩ := except_bind_3 hOk
-    cases h1 : (a.stripCount == 1) with
-    | true =>
-      rw [h1] at hBr; simp only [↓reduceIte] at hBr
-      obtain ⟨⟨⟩, hV, hP⟩ := except_bind_ok hBr; cases hP
-      exact ⟨rfl, rfl, hDon, hDep, hKeep, Or.inl ⟨beq_iff_eq.mp h1, hV⟩⟩
-    | false =>
-      rw [h1] at hBr; simp only [Bool.false_eq_true, ↓reduceIte] at hBr
-      cases h2 : (a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) with
-      | true =>
-        rw [h2] at hBr; simp only [↓reduceIte] at hBr
-        obtain ⟨⟨⟩, hV, hP⟩ := except_bind_ok hBr; cases hP
-        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h2
-        exact ⟨rfl, rfl, hDon, hDep, hKeep, Or.inr (Or.inl ⟨h2.1.1, h2.1.2, h2.2, hV⟩)⟩
-      | false =>
-        rw [h2] at hBr; simp only [Bool.false_eq_true, ↓reduceIte] at hBr
-        cases h3 : (a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) with
-        | true =>
-          rw [h3] at hBr; simp only [↓reduceIte] at hBr
-          obtain ⟨⟨⟩, hV, hP⟩ := except_bind_ok hBr; cases hP
-          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h3
-          exact ⟨rfl, rfl, hDon, hDep, hKeep, Or.inr (Or.inr ⟨h3.1.1, h3.1.2, h3.2, hV⟩)⟩
-        | false =>
-          rw [h3] at hBr; simp only [Bool.false_eq_true, ↓reduceIte] at hBr
-          cases hBr
-  clear_value jp
-  cases hTot : (c.verifySummary.total == 1) with
+  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, hDon, hDep, hKeep, hBr⟩ := except_bind_3 h
+  cases h1 : (a.stripCount == 1) with
   | true =>
-    rw [hTot] at h; simp only [↓reduceIte] at h
-    obtain ⟨⟨⟩, ⟨⟩, hPe, hNe, hJp⟩ := except_bind_2 h
-    obtain ⟨rfl, rfl, hRest⟩ := hTail hJp
-    exact ⟨rfl, rfl, fun _ => ⟨hPe, hNe⟩, hRest⟩
+    rw [h1] at hBr; simp only [↓reduceIte] at hBr
+    obtain ⟨⟨⟩, hV, hP⟩ := except_bind_ok hBr; cases hP
+    exact ⟨rfl, rfl, hDon, hDep, hKeep, Or.inl ⟨beq_iff_eq.mp h1, hV⟩⟩
   | false =>
-    rw [hTot] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
-    obtain ⟨rfl, rfl, hRest⟩ := hTail h
-    exact ⟨rfl, rfl, (fun h1 => by rw [h1] at hTot; cases hTot), hRest⟩
+    rw [h1] at hBr; simp only [Bool.false_eq_true, ↓reduceIte] at hBr
+    cases h2 : (a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) with
+    | true =>
+      rw [h2] at hBr; simp only [↓reduceIte] at hBr
+      obtain ⟨⟨⟩, hV, hP⟩ := except_bind_ok hBr; cases hP
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h2
+      exact ⟨rfl, rfl, hDon, hDep, hKeep, Or.inr (Or.inl ⟨h2.1.1, h2.1.2, h2.2, hV⟩)⟩
+    | false =>
+      rw [h2] at hBr; simp only [Bool.false_eq_true, ↓reduceIte] at hBr
+      cases h3 : (a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size) with
+      | true =>
+        rw [h3] at hBr; simp only [↓reduceIte] at hBr
+        obtain ⟨⟨⟩, hV, hP⟩ := except_bind_ok hBr; cases hP
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h3
+        exact ⟨rfl, rfl, hDon, hDep, hKeep, Or.inr (Or.inr ⟨h3.1.1, h3.1.2, h3.2, hV⟩)⟩
+      | false =>
+        rw [h3] at hBr; simp only [Bool.false_eq_true, ↓reduceIte] at hBr
+        cases hBr
 
 /-- `finalizeAneCompile` returns the exact `CompiledMachineProgram` passed in. -/
 theorem finalizeAneCompile_cm_eq

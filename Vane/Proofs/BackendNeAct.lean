@@ -1,8 +1,5 @@
 module
 
-public import Vane.Spec.FrozenBackendNeAct
-import Vane.Proofs.BackendPe
-import Vane.Proofs.CompileGate
 import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 public import Vane.Backend.ValidateNeAct
@@ -10,51 +7,18 @@ public import Vane.Backend.ValidateNeAct
 public section
 
 /-!
-# Verified Translation Validation soundness for C2 single-task standalone NE activation compilation
+# NE activation LUT & PWL soundness lemmas
 
-Proves `Vane.Proofs.backend_neact_sound : Vane.Spec.S_c2_neAct` (and its unfolded form
-`Vane.Proofs.s_c2_neact_unfolded`) by composing:
-1. `pwlLut_eval_eq_op`: for each of the 8 exact PWL LUT ops, `PwlLut.eval` on the validated
-   128-byte hardware LUT table agrees bit-for-bit with the mathematical `NeActOpDesc.eval`
-   for every `u : UInt16` (pure `UInt16`/`Int` proof, zero `Float` reasoning).
-2. `validateSingleNeActHwx_sound`: any `(hwx, info)` accepted by
-   `ValidateNeAct.validateSingleNeActHwx` for a `SingleNeActAneProgram` executes cleanly under
-   `Vane.Spec.Machine.runNeAct` and computes `Vane.Spec.neActAneSem` at every output coordinate.
-3. `compileAneProgram_neact_validated`: every single-task `.ok` return path of
-   `SyncAndEmit.compileAneProgram` passes through `finalizeAneCompile`, hence satisfies
-   `ValidateNeAct.validateSingleNeActHwx`.
+Proves bit-exact agreement between hardware 128-byte NE LUT evaluation (`PwlLut.eval` /
+`LutTable.eval`) and closed-form `NeActOpDesc.eval` / `NeActOpDesc.evalPostConv` for all
+modelled NE activation operations (pure `UInt16`/`Int` proofs, zero `Float` reasoning).
+Consumed by the DAG, H-strip, W-strip, 2D-strip, CoreToHwx, and E2E proof modules.
 -/
 
 namespace Vane.Proofs
 
-open Vane.Binary Vane.Float16 Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify
-open Vane.Lut Vane.Ane Vane.Backend.ValidatePe Vane.Backend.ValidateNeAct Vane.Backend.SyncAndEmit
+open Vane.Float16 Vane.Backend.ValidateNeAct
 open Vane.Spec Vane.Spec.Machine Vane.Proofs.Fp16Helpers Vane.Proofs.ProofHelpers
-
--- ============================================================================
--- 0. Compact CPS Monadic & Bool Helpers
--- ============================================================================
-
-private theorem ebind {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
-    (h : (m >>= f) = .ok r) (k : ∀ a, m = .ok a → f a = .ok r → P) : P := by
-  cases hm : m with | error _ => rw [hm] at h; cases h | ok a => rw [hm] at h; exact k a hm h
-private theorem ebind2 {α β γ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {f : α → β → Except String γ} {r : γ} (h : (m1 >>= fun a => m2 a >>= fun b => f a b) = .ok r)
-    (k : ∀ a b, m1 = .ok a → m2 a = .ok b → f a b = .ok r → P) : P := ebind h fun a ha h => ebind h fun b hb h => k a b ha hb h
-private theorem ebind3 {α β γ δ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {m3 : α → β → Except String γ} {f : α → β → γ → Except String δ} {r : δ}
-    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => f a b c) = .ok r)
-    (k : ∀ a b c, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → f a b c = .ok r → P) : P := ebind2 h fun a b ha hb h => ebind h fun c hc h => k a b c ha hb hc h
-private theorem ebind_g {β : Type} {P : Prop} {c : Bool} {msg : String} {f : Unit → Except String β} {r : β}
-    (h : (guardOk c msg >>= f) = .ok r) (k : c = true → f () = .ok r → P) : P := by cases c with | true => exact k rfl h | false => cases h
-private theorem ebind_eq {α β : Type} [BEq α] [LawfulBEq α] {P : Prop} {a b : α} {msg : String}
-    {f : Unit → Except String β} {r : β} (h : (guardOk (a == b) msg >>= f) = .ok r)
-    (k : a = b → f () = .ok r → P) : P := ebind_g h fun hc hf => k (beq_iff_eq.mp hc) hf
-private theorem ebind_and {β : Type} {P : Prop} {c1 c2 : Bool} {msg : String} {f : Unit → Except String β} {r : β}
-    (h : (guardOk (c1 && c2) msg >>= f) = .ok r) (k : c1 = true → c2 = true → f () = .ok r → P) : P :=
-  ebind_g h fun hc hf => by cases c1 with | false => cases hc | true => exact k rfl hc hf
-private theorem ebind_some {α β : Type} {P : Prop} {o : Option α} {msg : String} {f : α → Except String β} {r : β}
-    (h : (requireSome o msg >>= f) = .ok r) (k : ∀ a, o = some a → f a = .ok r → P) : P := by cases o with | none => cases h | some a => exact k a rfl h
 
 -- ============================================================================
 -- 1. Pure `UInt16`/`Int` Lemmas for `neNorm`, `f16Ord`, and `PwlLut.eval`
@@ -924,145 +888,5 @@ instance : LawfulBEq Machine.LutTable where
     cases a
     change (_ && (_ && (_ && (_ && (_ && (_ && (_ && (_ && (_ && (_ && _)))))))))) = true
     simp only [beq_self_eq_true, Bool.and_self]
-
--- ============================================================================
--- 2. Soundness of `validateSingleNeActHwx`
--- ============================================================================
-
-private theorem validateSingleNeActHwx_sound_desc
-    (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
-    (desc : SingleNeActAneDesc) (hValid : desc.Valid)
-    (hDesc : extractSingleNeActAne? aneIn = some desc)
-    (hVal : validateSingleNeActHwx aneIn hwx info = .ok ())
-    (x : Tensor UInt16 desc.dims) :
-    ∃ y, Machine.runNeAct hwx info #[surfaceOf desc.dims x] = .ok #[y] ∧
-      ∀ (ch : Fin desc.dims.c) (r : Fin desc.dims.h) (col : Fin desc.dims.w),
-        elem desc.dims y ch r col = some (desc.op.eval (x ch r col)) := by
-  unfold validateSingleNeActHwx at hVal; rw [hDesc] at hVal; dsimp only at hVal
-  apply ebind2 hVal; clear hVal; intro text tasks hSlice hDecode hVal
-  apply ebind_some hVal; clear hVal; intro task hT0 hVal
-  apply ebind_eq hVal; clear hVal; intro hTsz hVal
-  apply ebind_g hVal; clear hVal; intro hNodupB hVal
-  apply ebind_g hVal; clear hVal; intro hCls' hVal
-  have hCls : (classifyTask task != .neAct) = false := by dsimp only [bne]; rw [hCls']; rfl
-  apply ebind2 hVal; clear hVal; intro dwW pgi hDwReg hDwDec hVal
-  apply ebind_eq hVal; clear hVal; intro hPgi hVal
-  apply ebind3 hVal; clear hVal; intro ncW kind wide hNcReg hKindDec hWideDec hVal
-  apply ebind_and hVal; clear hVal; intro hKindB hWideB hVal
-  have hKind := beq_iff_eq.mp hKindB; have hWide := beq_iff_eq.mp hWideB
-  apply ebind2 hVal; clear hVal; intro ntW ocg hNtReg hOcgDec hVal
-  apply ebind_eq hVal; clear hVal; intro hOcg hVal
-  apply ebind2 hVal; clear hVal; intro opW noSh hOpReg hNoShDec hVal
-  apply ebind2 hVal; clear hVal; intro relu lut hReluDec hLutDec hVal
-  apply ebind2 hVal; clear hVal; intro scW scV hScReg hScDec hVal
-  unfold Machine.runNeAct
-  simp only [hSlice, hDecode, hT0, hTsz, hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec,
-    hWideDec, hKind, hWide, hNtReg, hOcgDec, hOcg, hOpReg, hNoShDec, hReluDec, hLutDec,
-    hScReg, hScDec, bne_self_eq_false, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte, bind, Except.bind]
-  clear hDesc hSlice hDecode hT0 hTsz hNodupB hCls hCls' hDwReg hDwDec hPgi hNcReg hKindDec hWideDec
-    hKind hKindB hWide hWideB hNtReg hOcgDec hOcg hOpReg hNoShDec hReluDec hLutDec hScReg hScDec
-    text tasks dwW pgi ncW kind wide ntW ocg opW scW
-  cases hExp : expectedLutConfig? desc.op with
-  | none =>
-    rw [hExp] at hVal; dsimp only at hVal
-    apply ebind_and hVal; clear hVal; intro h12 hReluEq hVal
-    have hNoSh : noSh = 1 := by cases h1 : (noSh == 1) with | false => rw [h1] at h12; cases h12 | true => exact beq_iff_eq.mp h1
-    have hLut0 : lut = 0 := by rw [beq_iff_eq.mpr hNoSh] at h12; exact beq_iff_eq.mp h12
-    have hReluEq := beq_iff_eq.mp hReluEq
-    apply ebind_eq hVal; clear hVal; intro hSc hOne
-    cases hop : desc.op with
-    | copy | relu =>
-      rw [hop] at hReluEq; dsimp only at hReluEq
-      rcases validateOneSrc_sound info task.writes Machine.neActRegs desc.dims hOne _ x with ⟨y, hyRun, hyElem⟩
-      refine ⟨y, ?_, hyElem⟩
-      simp only [hNoSh, hLut0, hReluEq, hSc, beq_self_eq_true, bne_self_eq_false,
-        show ((0 : UInt32) == 1) = false from rfl, show ((1 : UInt32) == 0) = false from rfl,
-        Bool.false_eq_true, ↓reduceIte]
-      exact hyRun
-    | relu6 | clip _ _ | abs | sign | threshold _ | thresholdedRelu _ | clampMax _ | clampMin _
-    | generalLut _ _ _ => rw [hop] at hExp; cases hExp
-  | some cfg =>
-    rcases cfg with ⟨expTbl, expPreScale, expShift?⟩
-    rw [hExp] at hVal; dsimp only at hVal
-    apply ebind_and hVal; clear hVal; intro hLut1 hRelu0 hVal
-    have hLut1 := beq_iff_eq.mp hLut1; have hRelu0 := beq_iff_eq.mp hRelu0
-    apply ebind_and hVal; clear hVal; intro hSc1 hSc2 hVal; have hSc1 := beq_iff_eq.mp hSc1
-    apply ebind hVal; clear hVal; intro tbl hLutDecTbl hVal
-    apply ebind_eq hVal; clear hVal; intro hTblEq hVal; subst hTblEq
-    cases hSh : expShift? with
-    | none =>
-      rw [hSh] at hVal; dsimp only at hVal
-      apply ebind_eq hVal; clear hVal; intro hNoSh hOne
-      rcases validateOneSrc_sound info task.writes Machine.neActLutRegs desc.dims
-        hOne (fun u => tbl.eval expPreScale none u false) x with ⟨y, hyRun, hyElem⟩
-      refine ⟨y, ?_, fun ch r col => by rw [hyElem ch r col, lutTable_eval_eq_op hValid.2.2.2 (hSh ▸ hExp)]⟩
-      simp only [hLut1, hRelu0, hSc1, hSc2, hLutDecTbl, hNoSh, beq_self_eq_true, bne_self_eq_false,
-        Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      exact hyRun
-    | some expShift =>
-      rw [hSh] at hVal; dsimp only at hVal
-      apply ebind_eq hVal; clear hVal; intro hNoSh hVal
-      apply ebind2 hVal; clear hVal; intro seW seV hSeReg hSeDec hVal
-      apply ebind_eq hVal; clear hVal; intro hSe1 hVal
-      apply ebind2 hVal; clear hVal; intro sbW sbV hSbReg hSbDec hVal
-      apply ebind_and hVal; clear hVal; intro hSb1 hSb2 hOne; have hSb1 := beq_iff_eq.mp hSb1
-      rcases validateOneSrc_sound info task.writes Machine.neActLutShiftRegs desc.dims
-        hOne (fun u => tbl.eval expPreScale (some expShift) u false) x with ⟨y, hyRun, hyElem⟩
-      refine ⟨y, ?_, fun ch r col => by rw [hyElem ch r col, lutTable_eval_eq_op hValid.2.2.2 (hSh ▸ hExp)]⟩
-      simp only [hLut1, hRelu0, hSc1, hSc2, hLutDecTbl, hNoSh, hSeReg, hSeDec, hSe1,
-        hSbReg, hSbDec, hSb1, hSb2, beq_self_eq_true, bne_self_eq_false,
-        show ((0 : UInt32) == 1) = false from rfl, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      exact hyRun
-
-/-- Reusable Translation Validator soundness theorem: whenever `validateSingleNeActHwx` accepts
-    `(aneIn, hwx, info)` and `aneIn` is a `SingleNeActAneProgram`, `Machine.runNeAct` succeeds
-    and computes `neActAneSem` at every coordinate. -/
-theorem validateSingleNeActHwx_sound
-    (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
-    (hVal : validateSingleNeActHwx aneIn hwx info = .ok ())
-    (h : SingleNeActAneProgram aneIn)
-    (x : Tensor UInt16 (neActAneDims aneIn h)) :
-    ∃ y, Machine.runNeAct hwx info #[surfaceOf (neActAneDims aneIn h) x] = .ok #[y] ∧
-      ∀ (ch : Fin (neActAneDims aneIn h).c) (r : Fin (neActAneDims aneIn h).h)
-        (col : Fin (neActAneDims aneIn h).w),
-        elem (neActAneDims aneIn h) y ch r col = some (neActAneSem aneIn h x ch r col) :=
-  validateSingleNeActHwx_sound_desc aneIn hwx info
-    (singleNeActAneDesc aneIn h) (singleNeActAneDesc_valid aneIn h)
-    (Option.some_get h).symm hVal x
-
--- ============================================================================
--- 3. `compileAneProgram` Validation Gate & End-to-End `S_c2_neAct`
--- ============================================================================
-
-/-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
-    `validateSingleNeActHwx` against the caller's input program `aneIn`. -/
-theorem compileAneProgram_neact_validated
-    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-    (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
-    (htot : cm.verifySummary.total = 1) :
-    validateSingleNeActHwx aneIn cm.hwx cm.info = .ok () := by
-  obtain ⟨_, _, _, _, hFin⟩ := CompileGate.compileAneProgram_elim h
-  exact ((CompileGate.finalizeAneCompile_elim hFin).2.2.1 htot).2
-
-/-- End-to-end soundness of C2's `compileAneProgram` for single-task standalone NE activations. -/
-theorem backend_neact_sound : Vane.Spec.S_c2_neAct := by
-  intro aneIn stripMode allowW aneOut cm hComp htot hSingle x
-  exact validateSingleNeActHwx_sound aneIn cm.hwx cm.info
-    (compileAneProgram_neact_validated aneIn stripMode allowW aneOut cm hComp htot) hSingle x
-
-/-- Unfolded form of `backend_neact_sound` (registered in `Test/Audit.lean`). -/
-theorem s_c2_neact_unfolded :
-    ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-      (aneOut : AneProgram) (cm : CompiledMachineProgram),
-      compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
-      cm.verifySummary.total = 1 →
-      (h : SingleNeActAneProgram aneIn) →
-      ∀ (x : Tensor UInt16 (neActAneDims aneIn h)),
-        ∃ y, Machine.runNeAct cm.hwx cm.info #[surfaceOf (neActAneDims aneIn h) x] = .ok #[y] ∧
-          ∀ (ch : Fin (neActAneDims aneIn h).c) (r : Fin (neActAneDims aneIn h).h)
-            (col : Fin (neActAneDims aneIn h).w),
-            elem (neActAneDims aneIn h) y ch r col = some (neActAneSem aneIn h x ch r col) :=
-  backend_neact_sound
 
 end Vane.Proofs

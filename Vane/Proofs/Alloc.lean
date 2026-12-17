@@ -13,7 +13,7 @@ open Vane.Reach
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
--- 8. Milestone 4: Vane.Alloc formal disjointness, packing & capacity proofs
+-- Vane.Alloc formal disjointness, packing & capacity proofs
 -- ============================================================================
 
 private theorem apart_symm {x y : Range} (h : Apart x y) : Apart y x := by
@@ -205,7 +205,7 @@ theorem findFreeOffset_sound (occupied : List Range) (bytes cap off : Nat)
       (fun x hx => hpred x (List.mem_cons_of_mem _ hx))
 
 -- ============================================================================
--- 9. Milestone 4: Vane.Reach forward-edge transitive closure soundness & completeness
+-- Vane.Reach forward-edge transitive closure soundness & completeness
 -- ============================================================================
 
 theorem anyLt_iff (p : Nat → Bool) (m : Nat) :

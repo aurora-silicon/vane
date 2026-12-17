@@ -476,7 +476,7 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
     }
     let _ ← checkStrictWStripFixed "smooth-wstrip" gSmoothW 32 746
 
-    -- 6g. 7 Direct HWX tamper tests (ValidateNeAct + ValidateDag)
+    -- 6g. 7 Direct HWX tamper tests (ValidateDag)
     let gSilu : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", mkTy 4 4 8)]
@@ -503,8 +503,6 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
     let some kSecSilu := cmSilu.info.kernelSection | throw "tamper-1: missing __KERN_0"
     let badLutSampleHwx ← putU16LE cmSilu.hwx (kSecSilu.offset.toNat + 2 * 17) 0x4200
     let badLutSampleInfo ← validateHwx badLutSampleHwx
-    expectErrorContains "tamper-1-neact-lut-sample" "decoded LUT"
-      (validateSingleNeActHwx aneSilu badLutSampleHwx badLutSampleInfo)
     expectErrorContains "tamper-1-dag-lut-sample" "decoded LUT"
       (validateMultiDagHwx aneSilu badLutSampleHwx badLutSampleInfo true)
 
@@ -512,8 +510,6 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
     let expScOff ← findRegFileOffset cmExp.hwx cmExp.info regNeScale
     let badExpScHwx ← putU32LE cmExp.hwx expScOff 0x3c00
     let badExpScInfo ← validateHwx badExpScHwx
-    expectErrorContains "tamper-2-neact-nescale" "expected neScale"
-      (validateSingleNeActHwx aneExp badExpScHwx badExpScInfo)
     expectErrorContains "tamper-2-dag-nescale" "expected neScale"
       (validateMultiDagHwx aneExp badExpScHwx badExpScInfo true)
 
@@ -521,8 +517,6 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
     let sbOff ← findRegFileOffset cmRsqrtSh.hwx cmRsqrtSh.info regScalarBias
     let badSbHwx ← putU32LE cmRsqrtSh.hwx sbOff 0x3c00
     let badSbInfo ← validateHwx badSbHwx
-    expectErrorContains "tamper-3-neact-scalarbias" "expected scalarBias"
-      (validateSingleNeActHwx aneRsqrtSh badSbHwx badSbInfo)
     expectErrorContains "tamper-3-dag-scalarbias" "expected scalarBias"
       (validateMultiDagHwx aneRsqrtSh badSbHwx badSbInfo true)
 
@@ -531,8 +525,6 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
     let wNoShift1 ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 0), ("lut", 1)]
     let badNoShHwx ← putU32LE cmRsqrtSh.hwx rsqrtOpOff wNoShift1
     let badNoShInfo ← validateHwx badNoShHwx
-    expectErrorContains "tamper-4-neact-noshift" "noShift"
-      (validateSingleNeActHwx aneRsqrtSh badNoShHwx badNoShInfo)
     expectErrorContains "tamper-4-dag-noshift" "noShift"
       (validateMultiDagHwx aneRsqrtSh badNoShHwx badNoShInfo true)
 
@@ -601,8 +593,6 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
     let seOff ← findRegFileOffset cmRsqrtSh.hwx cmRsqrtSh.info regNeActShiftEn
     let badSeHwx ← putU32LE cmRsqrtSh.hwx seOff 0
     let badSeInfo ← validateHwx badSeHwx
-    expectErrorContains "tamper-8-neact-shiften" "neActShiftEn"
-      (validateSingleNeActHwx aneRsqrtSh badSeHwx badSeInfo)
     expectErrorContains "tamper-8-dag-shiften" "neActShiftEn"
       (validateMultiDagHwx aneRsqrtSh badSeHwx badSeInfo true)
 

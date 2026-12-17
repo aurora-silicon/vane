@@ -20,7 +20,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ============================================================================
--- 7. Milestone 4: Multi-task WordLayout round-trips & [DL] / header invariants
+-- Multi-task WordLayout round-trips & [DL] / header invariants
 -- ============================================================================
 
 theorem taskHeader2_roundTrip (firstFlags lastFlag : UInt32)
@@ -113,8 +113,8 @@ theorem peIsDirect_line_rule (target : Target) (outW k : Nat)
 
 
 -- ============================================================================
--- 15. Milestone 5D: Dynamic MatMul Bitfields, Multi-Head Stride Identity,
---     and Kernel Slot Bounds
+-- Dynamic MatMul Bitfields, Multi-Head Stride Identity,
+-- and Kernel Slot Bounds
 -- ============================================================================
 
 theorem taskHeader8ExtLayout_valid : (validateWordLayout taskHeader8ExtLayout).isOk = true := rfl

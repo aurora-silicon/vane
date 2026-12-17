@@ -2207,17 +2207,13 @@ def validateDonationsHwx (aneIn : AneProgram) (cm : CompiledMachineProgram) : Ex
   Vane.Backend.ValidateDag.validateDonationsHwxRaw aneIn cm.hwx cm.info
     (cm.machine.donations.map fun d => (d.inputSurfIdx, d.outputSurfIdx))
 
-/-- Finalize `compileAneProgram` by running the single-task PE / standalone NE activation
-    validators (`total == 1`), donation safety, BAR 3 scratch `depDist` freshness, `neMatmul`
-    `keepLive` checks, and the strip-appropriate strict multi-output DAG validator against the
-    caller's input program `aneIn` (`validateMultiDagHwx` for `stripCount == 1`,
+/-- Finalize `compileAneProgram` by running donation safety, BAR 3 scratch `depDist` freshness,
+    `neMatmul` `keepLive` checks, and the strip-appropriate strict multi-output DAG validator
+    against the caller's input program `aneIn` (`validateMultiDagHwx` for `stripCount == 1`,
     `validateMultiStripDagHwx` for H-strips, `validateWStripDagHwx` for W-strips).
     Always fails closed on any unsupported or unverified configuration. -/
 def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram) :
     Except String (AneProgram × CompiledMachineProgram) := do
-  if cm.verifySummary.total == 1 then
-    Vane.Backend.ValidatePe.validateSinglePeHwx aneIn cm.hwx cm.info
-    Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
   validateDonationsHwx aneIn cm
   Vane.Backend.ValidateDag.validateScratchDepDistFresh cm.hwx cm.info
   Vane.Backend.ValidateDag.validateNeMatmulKeepLive cm.hwx cm.info

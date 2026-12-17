@@ -196,7 +196,7 @@ private def checkPhaseConvE2E (label : String) (aneIn : AneProgram) (seed : Nat)
     (checkSim : Bool := true) : Except String (CompiledMachineProgram × ByteArray) := do
   let (_, cm) ← compileAneProgram aneIn .off true
   let _ ← verifyHwxTasks cm.hwx cm.info (requireKnownTask := true)
-  let _ ← validateDagHwx aneIn cm.hwx cm.info
+  let _ ← validateMultiDagHwx aneIn cm.hwx cm.info true
   if h : DagAneProgram aneIn then
     if checkSim then
       let xs := mkDagInputsNonZero aneIn h seed

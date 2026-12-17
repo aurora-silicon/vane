@@ -65,8 +65,6 @@ public import Vane.Spec.DagAneDesc
 public import Vane.Spec.CoreFp16Sem
 public import Vane.Spec.OnnxGraphSem
 public import Vane.Spec.FrozenCoreFuse
-public import Vane.Spec.FrozenBackendPe
-public import Vane.Spec.FrozenBackendNeAct
 public import Vane.Spec.FrozenBackendDag
 public import Vane.Spec.FrozenCoreToHwx
 public import Vane.Spec.ConcurrentMachine

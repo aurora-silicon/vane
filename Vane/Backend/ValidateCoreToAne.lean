@@ -5,22 +5,24 @@ public import Vane.Spec.CoreFp16Sem
 @[expose] public section
 
 /-!
-# Option A Translation Validator for `CoreOp` → `AneProgram` Lowering
+# Translation Validator for `CoreOp` → `AneProgram` Lowering
 
-Pure, total translation validator `validateCoreToAne` invoked at the return site of
+Pure, total, fail-closed translation validator `validateCoreToAne` invoked at the return site of
 `Vane.Backend.LayoutSelect.lowerCoreToAne`.
 
-- For out-of-scope CoreIR graphs (`extractCoreDag? g = none`), returns `.ok ()` (passthrough).
-- For every in-scope `CoreDagGraph g` (`extractCoreDag? g = some cdesc`), maintains a
+- For out-of-scope CoreIR graphs (`extractMultiCoreDag? g = none`), fails closed with `.error`.
+- For every in-scope `MultiCoreDagGraph g` (`extractMultiCoreDag? g = some cdesc`), maintains a
   value-equivalence relation `rel : List (ValueId × ValueId)` between `AneProgram` `ValueId`s
   and CoreIR `ValueId`s (recording every matching CoreIR node so live duplicate nodes and
   distinct CoreOps with identical lowering both validate cleanly), verifying that:
-  1. `extractDagAne? ane = some adesc` (guaranteeing `DagAneProgram ane`),
-  2. `adesc.inputs` matches `cdesc.inputs` in count and 3D dimensions,
+  1. `extractMultiDagAne? ane = some adesc` (guaranteeing `MultiDagAneProgram ane`),
+  2. `adesc` and `cdesc` agree on `needsInputNeNorm`, static constants, runtime input packing
+     plan, and runtime input count and 3D dimensions,
   3. every node in `adesc.nodes` matches at least one node in `cdesc.nodes` with identical
      hardware op semantics (`DagNodeOp` / `PeBinOp` with `rev = false`), related input
      `ValueId`s, and matching output dimensions,
-  4. `(adesc.outId, cdesc.outId)` is in `relFinal` and `adesc.outDims == cdesc.outDims`.
+  4. every output pair in `adesc.outputs` / `cdesc.outputs` is related in `relFinal` with
+     matching output dimensions.
 -/
 
 namespace Vane.Backend.ValidateCoreToAne
@@ -428,7 +430,7 @@ def checkOutputsRelated (rel : List (ValueId × ValueId)) :
   | _, _, _ =>
     .error "validateCoreToAne: output count mismatch between CoreIR and AneProgram"
 
-/-- Fail-closed Option A translation validator checking `lowerCoreToAne g opts = .ok ane` against `g`.
+/-- Fail-closed translation validator checking `lowerCoreToAne g opts = .ok ane` against `g`.
     Supports single- and multi-output graphs (`outputs.size ≥ 1`) and passes through buffer
     donations cleanly. Always fails closed whenever `extractMultiCoreDag? g = none`. -/
 def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) :

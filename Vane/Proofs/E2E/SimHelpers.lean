@@ -465,6 +465,46 @@ theorem parseOnnxGemmMode_dynamicMatMul_scale_ok {attrs : List OnnxAttribute} {s
         · cases hA
     · cases h3
 
+theorem parseOnnxGemmAttrs_of_parseOnnxGemmMode_staticMatVec {attrs : List OnnxAttribute}
+    (h : parseOnnxGemmMode attrs = .ok .staticMatVec) :
+    parseOnnxGemmAttrs attrs = .ok () := by
+  unfold parseOnnxGemmMode at h
+  obtain ⟨g, hAux, h1⟩ := except_bind_ok h
+  obtain ⟨hTA, h2⟩ := except_ite_throw_ok h1
+  obtain ⟨hBeta, h3⟩ := except_ite_throw_ok h2
+  split at h3
+  · rename_i hTB
+    obtain ⟨hAlpha, _⟩ := except_ite_throw_ok h3
+    have hTBNe : (g.transB != 1) = false := by
+      simp only [bne_eq_false_iff_eq]; exact beq_iff_eq.mp hTB
+    unfold parseOnnxGemmAttrs
+    simp only [bind, Except.bind, hAux, hAlpha, hBeta, hTA, hTBNe, Bool.false_eq_true, ↓reduceIte,
+      pure, Except.pure]
+  · split at h3
+    · cases hA : onnxAlphaToF16Exact? g.alpha <;> simp [hA, pure, Except.pure] at h3
+    · cases h3
+
+theorem parseOnnxGemmAttrs_err_of_parseOnnxGemmMode_dynamicMatMul {attrs : List OnnxAttribute}
+    {scaleBits : UInt16}
+    (h : parseOnnxGemmMode attrs = .ok (.dynamicMatMul scaleBits)) :
+    ∃ e, parseOnnxGemmAttrs attrs = .error e := by
+  unfold parseOnnxGemmMode at h
+  obtain ⟨g, hAux, h1⟩ := except_bind_ok h
+  obtain ⟨hTA, h2⟩ := except_ite_throw_ok h1
+  obtain ⟨hBeta, h3⟩ := except_ite_throw_ok h2
+  split at h3
+  · obtain ⟨_, h4⟩ := except_ite_throw_ok h3; cases h4
+  · rename_i hTBNot1
+    have hTBNe : (g.transB != 1) = true := by
+      cases hEq : (g.transB == 1)
+      · simp [bne, hEq]
+      · exact False.elim (hTBNot1 hEq)
+    unfold parseOnnxGemmAttrs
+    simp only [bind, Except.bind, hAux, hBeta, hTA, hTBNe, Bool.false_eq_true, ↓reduceIte]
+    split
+    · exact ⟨_, rfl⟩
+    · exact ⟨_, rfl⟩
+
 theorem evalCoreMatmulVal_exists_2d
     (scaleBits : UInt16) (a b : TensorVal UInt16) (m k n : Nat)
     (hASh : a.shape = [1, m, k]) (hBSh : b.shape = [1, k, n])

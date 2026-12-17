@@ -21,15 +21,15 @@ by composing:
    frame lemmas for both `.chw` (surfaces & BAR 3 scratch) and `.hcw` (L2 SRAM).
 2. Single-step invariant preservation `validateDagStep_sound` over `LiveStateMatch`, reusing
    `pwlLut_eval_eq_op` from `Vane.Proofs.BackendNeAct`.
-3. Structural list induction `validateDagSteps_sound` → `validateDagHwx_sound` →
-   `compileAneProgram_dag_validated` → `backend_dag_sound`.
+3. Structural list induction `validateDagStepsWithCont_sound` → `validateMultiDagHwx_sound` →
+   `compileAneProgram_multi_dag_validated` → `backend_dag_sound`.
 -/
 
 namespace Vane.Proofs
 
 open Vane.Binary Vane.Float16 Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify Vane.Lut Vane.Pe Vane.Pool Vane.IR Vane.Ane
 open Vane.Proofs.Fp16Helpers Vane.Proofs.MachinePortHelpers Vane.Proofs.ProofHelpers
-open Vane.Backend.ValidatePe Vane.Backend.ValidateNeAct Vane.Backend.ValidateDag Vane.Backend.SyncAndEmit Vane.Spec Vane.Spec.Machine
+open Vane.Backend.ValidatePe Vane.Backend.ValidateNeAct Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
 
 -- ============================================================================
 -- 1. `MemPort` Geometry & `writeRegion` Frame / Read-After-Write Lemmas

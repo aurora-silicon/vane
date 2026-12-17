@@ -97,8 +97,8 @@ def toFloat64? : ConstPayload → Option (Array Float)
     else
       let n := bytes.size / 2
       some (Array.ofFn (n := n) fun i =>
-        let lo := bytes.data.getD (2 * i.val) 0
-        let hi := bytes.data.getD (2 * i.val + 1) 0
+        let lo := bytes.get! (2 * i.val)
+        let hi := bytes.get! (2 * i.val + 1)
         let bits : UInt16 := lo.toUInt16 ||| (hi.toUInt16 <<< 8)
         f16ToFloat bits)
   | .quant _ => none

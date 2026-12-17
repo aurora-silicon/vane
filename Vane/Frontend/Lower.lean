@@ -1069,8 +1069,8 @@ def lowerGemm (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (n
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
   if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
     throw s!"lowerOnnxToCore: Gemm expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
-  match parseOnnxGemmAttrs nd.attributes.toList with
-  | .ok () =>
+  match parseOnnxGemmMode nd.attributes.toList with
+  | .ok .staticMatVec =>
     let outName := nd.outputs[0]!
     checkOutFresh "Gemm" mp outName
     let (aVid, aShape) ← lookupActivation "Gemm" mp nd.inputs[0]!
@@ -1102,33 +1102,29 @@ def lowerGemm (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (n
       outputs := #[(outVid, { shape := #[1, cout], dtype := .fp16 })]
     }
     pure (nextVid + 2, (outName, outVid, [1, cout], false) :: mp, [w4DNode, convNode])
-  | .error _ =>
-    match parseOnnxGemmMode nd.attributes.toList with
-    | .ok (.dynamicMatMul scaleBits) =>
-      if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then
-        throw "lowerOnnxToCore: dynamic 2D Gemm does not support bias input C"
-      let outName := nd.outputs[0]!
-      checkOutFresh "Gemm" mp outName
-      let (aVid, aShape) ← lookupActivation "Gemm" mp nd.inputs[0]!
-      let (bVid, bShape) ← lookupActivation "Gemm" mp nd.inputs[1]!
-      match aShape, bShape with
-      | [m, k], [kB, n] =>
-        if !(k == kB && 2 ≤ m && m ≤ 2048 && 2 ≤ k && k ≤ 32768 && 1 ≤ n && n ≤ 65535) then
-          throw s!"lowerOnnxToCore: dynamic 2D Gemm unsupported dims A=[{m}, {k}] B=[{kB}, {n}] (expected k=kB, 2<=M<=2048, 2<=K<=32768, 1<=N<=65535)"
-        let outVid := nextVid
-        let coreNode : IRNode CoreOp := {
-          name := if nd.name.isEmpty then outName else nd.name
-          op := .matmul false false scaleBits
-          inputs := #[aVid, bVid]
-          outputs := #[(outVid, { shape := #[1, m, n], dtype := .fp16 })]
-        }
-        pure (nextVid + 1, (outName, outVid, [m, n], false) :: mp, [coreNode])
-      | _, _ =>
-        throw s!"lowerOnnxToCore: dynamic 2D Gemm expects 2D inputs A=[M, K] and B=[K, N], got A={aShape} B={bShape}"
-    | .ok .staticMatVec =>
-      throw "lowerOnnxToCore: Gemm internal attribute mode mismatch"
-    | .error msg =>
-      throw s!"lowerOnnxToCore: {msg}"
+  | .ok (.dynamicMatMul scaleBits) =>
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then
+      throw "lowerOnnxToCore: dynamic 2D Gemm does not support bias input C"
+    let outName := nd.outputs[0]!
+    checkOutFresh "Gemm" mp outName
+    let (aVid, aShape) ← lookupActivation "Gemm" mp nd.inputs[0]!
+    let (bVid, bShape) ← lookupActivation "Gemm" mp nd.inputs[1]!
+    match aShape, bShape with
+    | [m, k], [kB, n] =>
+      if !(k == kB && 2 ≤ m && m ≤ 2048 && 2 ≤ k && k ≤ 32768 && 1 ≤ n && n ≤ 65535) then
+        throw s!"lowerOnnxToCore: dynamic 2D Gemm unsupported dims A=[{m}, {k}] B=[{kB}, {n}] (expected k=kB, 2<=M<=2048, 2<=K<=32768, 1<=N<=65535)"
+      let outVid := nextVid
+      let coreNode : IRNode CoreOp := {
+        name := if nd.name.isEmpty then outName else nd.name
+        op := .matmul false false scaleBits
+        inputs := #[aVid, bVid]
+        outputs := #[(outVid, { shape := #[1, m, n], dtype := .fp16 })]
+      }
+      pure (nextVid + 1, (outName, outVid, [m, n], false) :: mp, [coreNode])
+    | _, _ =>
+      throw s!"lowerOnnxToCore: dynamic 2D Gemm expects 2D inputs A=[M, K] and B=[K, N], got A={aShape} B={bShape}"
+  | .error msg =>
+    throw s!"lowerOnnxToCore: {msg}"
 
 /-- Explicit backend-legality guard matching `evalCorePoolVal` and `extractCoreDagNode`
     so `lowerPool` carries the exact per-backend preconditions without unfolding `Vane.Pool`. -/
@@ -2350,7 +2346,8 @@ def lowerCastQuantToInt64 (opset : Int) (int64Inits : OnnxInt64InitMap)
   if qInit.format == .uint4 && opset < 21 then
     throw s!"lowerOnnxToCore: Cast from UINT4 requires opset >= 21, got {opset}"
   let vals : Array Int :=
-    Array.ofFn (n := shapeProd qInit.shape) fun i => ((qInit.codes.data.getD i.val 0).toNat : Int)
+    Array.ofFn (n := shapeProd qInit.shape) fun i =>
+      ((if h : i.val < qInit.codes.size then qInit.codes[i.val] else 0).toNat : Int)
   let spec : OnnxInt64InitSpec := {
     name := outName
     shape := qInit.shape

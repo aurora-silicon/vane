@@ -16,7 +16,7 @@ import Vane.Proofs.ProofHelpers
 public section
 
 /-!
-# Verified Translation Validation soundness for C2 multi-task PE + NE Act + NE View + NE MatMul DAG compilation
+# Verified Translation Validation soundness for multi-task PE + NE Act + NE View + NE MatMul DAG compilation
 
 Proves `Vane.Proofs.backend_dag_sound : Vane.Spec.S_c2_dag` (and `Vane.Proofs.s_c2_dag_unfolded`)
 by composing:
@@ -27,8 +27,7 @@ by composing:
 3. `Vane.Proofs.BackendDag.Matmul`: `validateDagNeMatmulRaw_sound`, `validateDagNeMatmulSingle_sound`,
    `validateMatmulSlices_sound`, and multi-slice `.neMatmul` + `.matmulJoin` soundness.
 4. Single-step invariant preservation `validateDagStep_sound`, structural/well-founded induction
-   `validateDagStepsWithCont_sound` → `validateDagSteps_sound` → `validateDagHwx_sound` /
-   `validateMultiDagHwx_sound` → `backend_dag_sound`.
+   `validateDagStepsWithCont_sound` → `validateMultiDagHwx_sound` → `backend_dag_sound`.
 -/
 
 namespace Vane.Proofs
@@ -2658,32 +2657,8 @@ theorem validateDagStepsWithCont_sound {α : Type}
     ⟨vEnvF, stF, tsC, remT, nId, locF, hT, hN, hE, hR, hI, hF, hIn, hO⟩
   exact ⟨vEnvF, stF, tsC, remT, nId, locF, hT, hN, hE, hR, hI, hF, hIn, hO⟩
 
-private theorem validateDagSteps_sound
-    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
-    {totalTasks : Nat} {lastUse : ValueId → Nat}
-    {nodeIdx taskId : Nat} {sEnv sEnvOut : List (ValueId × TensorDims)} {vEnv : DagEnv}
-    {nodes : List DagAneNode} {tasks : List DecodedTask}
-    {loc locFinal : LiveLocMap} {st : ProgState}
-    (hNodesV : DagNodesValid sEnv nodes sEnvOut)
-    (hDom : ∀ k, (lookupDagVal vEnv k).isSome = (lookupShape sEnv k).isSome)
-    (hInv : LiveStateMatch out0 vEnv loc st)
-    (hVal : validateDagSteps hwx info out0 totalTasks lastUse nodeIdx taskId nodes tasks loc = .ok locFinal) :
-    ∃ vEnvFinal stFinal, evalDagNodes vEnv nodes = some vEnvFinal ∧
-      Machine.runTasksFrom hwx info totalTasks taskId tasks st = .ok stFinal ∧
-      LiveStateMatch out0 vEnvFinal locFinal stFinal := by
-  unfold validateDagSteps at hVal
-  rcases validateDagStepsWithCont_sound_fuel _ (Nat.le_refl _) hNodesV hDom hInv hVal with
-    ⟨vEnvF, stF, tsConsumed, remTasks, _, locF, hTasks, _, hEv, hRun, hInvF, hFin, _, _⟩
-  cases remTasks with
-  | nil =>
-    cases hFin
-    rw [List.append_nil] at hTasks
-    subst hTasks
-    exact ⟨vEnvF, stF, hEv, hRun, hInvF⟩
-  | cons _ _ => cases hFin
-
 -- ============================================================================
--- 4. Initial Input State, `validateDagHwx_sound`, and End-to-End `S_c2_dag`
+-- 4. Initial Input State and End-to-End `S_c2_dag`
 -- ============================================================================
 
 private theorem inputSurfRegion_stridesOk (s : ValidatedSurface) (d : TensorDims) :
@@ -3607,12 +3582,6 @@ private theorem initEnv_dom_aux {n : Nat} (f : Fin n → DagAneInput)
     | true => rfl
     | false => exact ih (fun i => f i.succ) (fun i => g i.succ)
 
-theorem initDagEnv_dom (desc : DagAneDesc) (xs : desc.Inputs) (k : ValueId) :
-    (lookupDagVal (initDagEnv desc xs) k).isSome =
-    (lookupShape (dagInputShapeEnv desc.inputs.toList) k).isSome := by
-  rw [array_toList_eq_ofFn]
-  exact initEnv_dom_aux (fun i => desc.inputs[i.val]'i.isLt) (fun i => dagInputTensor desc.inputs xs i) k
-
 theorem initMultiDagEnv_dom (desc : MultiDagAneDesc) (xs : desc.Inputs) (k : ValueId) :
     (lookupDagVal (initMultiDagEnv desc xs) k).isSome =
     (lookupShape (dagInputShapeEnv desc.inputs.toList) k).isSome := by
@@ -4503,107 +4472,6 @@ theorem runProgram_of_tasks
   apply except_bind_eq_ok hRunTasks
   simp only [hyEq, Array.map_singleton, pure, Except.pure]
 
-private theorem validateDagHwx_sound_desc
-    (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo) (strict : Bool)
-    (desc : DagAneDesc) (hValid : desc.Valid)
-    (hDesc : extractDagAne? aneIn = some desc)
-    (hVal : validateDagHwx aneIn hwx info strict = .ok ())
-    (xs : desc.Inputs) :
-    ∃ y, Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
-      ∀ (ch : Fin desc.outDims.c) (r : Fin desc.outDims.h) (col : Fin desc.outDims.w),
-        elem desc.outDims y ch r col = some (desc.eval hValid xs ch r col) := by
-  unfold validateDagHwx at hVal; rw [hDesc] at hVal
-  refine ebind2 hVal fun text tasks hSlice hDecode hv2 =>
-    eguard hv2 fun hTGeB hv3 => ?_; clear hVal hv2
-  have hTGe : 1 ≤ tasks.size := of_decide_eq_true hTGeB
-  have hAfterVar := except_ite_bind_unit_ok hv3; clear hv3
-  refine eguardBeq hAfterVar fun hInSz hv4 => eguardBeq hv4 fun hOutSz hv5 =>
-    eguard hv5 fun hInNdB hv6 => eguard hv6 fun hOutNdB hv7 =>
-    ereqSome hv7 fun out0 hOut0 hv8 => ebind2 hv8 fun loc0 locFinal hLoc0 hSteps hv10 => ?_
-  dsimp only at hv10
-  have hOutsEq := array_eq_singleton_of_size_one hOutSz hOut0
-  rcases hValid with ⟨hI1, hI3, hN1, hIdNd, hInPos, envFinal, hNodesV, hOutNone0, hOutShape⟩
-  have hRawI3 : rawPhysicalInputCount desc.inputs ≤ 3 := by
-    unfold extractDagAne? at hDesc
-    rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
-    rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
-    cases hO : aneIn.graph.outputs.toList with
-    | nil => rw [hO] at hDesc; cases hDesc
-    | cons o0 tl =>
-      cases tl with | cons _ _ => rw [hO] at hDesc; cases hDesc | nil =>
-      rw [hO] at hDesc
-      cases hI : extractDagInputsWithStatic aneIn.staticConsts.toList aneIn.graph.inputs.toList with
-      | none => rw [hI] at hDesc; cases hDesc
-      | some inps =>
-        rw [hI] at hDesc; dsimp only at hDesc
-        rcases option_ite_none_some hDesc with ⟨hPF, hDesc⟩
-        cases hN : extractDagNodes (dagInputShapeEnv inps) aneIn.graph.nodes.toList with
-        | none => rw [hN] at hDesc; cases hDesc
-        | some pr =>
-          rw [hN] at hDesc; dsimp only at hDesc
-          rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
-          rcases option_ite_none_some hDesc with ⟨_, hDesc⟩
-          cases hLu : lookupShape pr.2 o0 with
-          | none => rw [hLu] at hDesc; cases hDesc
-          | some _ =>
-            rw [hLu] at hDesc; cases hDesc
-            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hPF
-            dsimp only
-            omega
-  have hNotPack := (packRuntimeInputPlan_not_packed_of_raw_le_3 desc.inputs.toList []
-    (by simpa only [Array.toArray_toList] using hRawI3)).1
-  have hSurfsEqDag : packPhysicalInputSurfaces (packRuntimeInputPlan desc.inputs.toList []) (staticDagInputs desc.inputs).toList
-      (Array.ofFn fun i : Fin (runtimeDagInputs desc.inputs).size =>
-        surfaceOf (runtimeDagInputs desc.inputs)[i].dims (xs i)) = desc.inputSurfaces xs := by
-    unfold packPhysicalInputSurfaces DagAneDesc.inputSurfaces
-    have hStEmptyEq : (staticDagInputs desc.inputs).toList.isEmpty = (staticDagInputs desc.inputs).isEmpty :=
-      array_toList_isEmpty (staticDagInputs desc.inputs)
-    simp only [hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte, hStEmptyEq,
-      DagAneDesc.staticInputs, DagAneDesc.runtimeInputs]
-    rfl
-  obtain ⟨hSurfsSz, hAllSurfSize, hInv0⟩ :=
-    init_dag_progState (nodes := []) xs hInSz hOutsEq hInNdB hIdNd hInPos hLoc0 (fun hc => by cases hc)
-  rw [hSurfsEqDag] at hSurfsSz hAllSurfSize hInv0
-  obtain ⟨vEnvFinal, stFinal, hEvNodes, hRunTasks, hInvFinal⟩ :=
-    validateDagSteps_sound hNodesV (initDagEnv_dom desc xs) hInv0 hSteps
-  refine ebindLive hInvFinal hv10 fun outReg _ _ _ tOut htOutLookup hOutM0 _ hV2 => eguard hV2 fun hOutRegEq _ => ?_
-  clear hAfterVar hv4 hv5 hv6 hv7 hv8 hv10 hV2
-  rcases hInvFinal.1 with ⟨y, hyEq⟩
-  rcases memRegionEquiv_regionMatches (memRegionEquiv_symm hOutRegEq) hOutM0 with ⟨bufOut, hReadOut, hElemOut⟩
-  simp only [outputSurfRegion, ProgState.readBuf, hyEq, beq_self_eq_true, Array.find?_singleton,
-    ↓reduceIte, Except.ok.injEq] at hReadOut; subst hReadOut
-  have hEvalGet : desc.eval ⟨hI1, hI3, hN1, hIdNd, hInPos, envFinal, hNodesV, hOutNone0, hOutShape⟩ xs = tOut := by
-    unfold DagAneDesc.eval DagAneDesc.evalTensor
-    simp only [hEvNodes, htOutLookup, ↓reduceDIte, Option.get_some]
-  refine ⟨y, runProgram_of_tasks hSlice hDecode hTGe hInNdB hOutNdB hSurfsSz hAllSurfSize hRunTasks hyEq, fun ch r col => ?_⟩
-  rw [hEvalGet]
-  have hOffEq : (outputSurfRegion out0 desc.outDims).port.offset ch.val r.val col.val =
-      surfOffset desc.outDims ch.val r.val col.val := by
-    simp only [outputSurfRegion, MemPort.offset, surfOffset, Nat.zero_add]
-  unfold elem; rw [← hOffEq]; exact hElemOut ch r col
-
-/-- Reusable Translation Validator soundness theorem for multi-task DAGs (any `strict : Bool`). -/
-theorem validateDagHwx_sound
-    (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo) (strict : Bool := false)
-    (hVal : validateDagHwx aneIn hwx info strict = .ok ())
-    (h : DagAneProgram aneIn) (xs : DagAneInputs aneIn h) :
-    ∃ y, Machine.runProgram hwx info (dagAneInputSurfaces aneIn h xs) = .ok #[y] ∧
-      ∀ (ch : Fin (dagAneOutDims aneIn h).c) (r : Fin (dagAneOutDims aneIn h).h)
-        (col : Fin (dagAneOutDims aneIn h).w),
-        elem (dagAneOutDims aneIn h) y ch r col = some (dagAneSem aneIn h xs ch r col) :=
-  validateDagHwx_sound_desc aneIn hwx info strict (dagAneDesc aneIn h) (dagAneDesc_valid aneIn h)
-    (Option.some_get h).symm hVal xs
-
-/-- When `validateDagHwx` succeeds with `strict = true`, `aneIn` is guaranteed to be a `DagAneProgram`. -/
-theorem validateDagHwx_strict_extract
-    {aneIn : AneProgram} {hwx : ByteArray} {info : HwxInfo}
-    (hVal : validateDagHwx aneIn hwx info true = .ok ()) :
-    DagAneProgram aneIn := by
-  unfold validateDagHwx at hVal
-  cases hExt : extractDagAne? aneIn with
-  | none => rw [hExt] at hVal; cases hVal
-  | some _ => simp only [DagAneProgram, hExt, Option.isSome_some]
-
 -- ============================================================================
 -- 4b. Multi-Output Packed Surface Soundness (`validatePackedOutputs_sound`, `validateMultiDagHwx_sound`)
 -- ============================================================================
@@ -5032,13 +4900,13 @@ theorem compileAneProgram_multi_dag_validated
     (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
     validateMultiDagHwx aneIn cm.hwx cm.info true = .ok () := by
   obtain ⟨_, _, _, _, hFin⟩ := CompileGate.compileAneProgram_elim h
-  rcases (CompileGate.finalizeAneCompile_elim hFin).2.2.2.2.2.2 with
+  rcases (CompileGate.finalizeAneCompile_elim hFin).2.2.2.2.2 with
     ⟨_, hVal⟩ | ⟨_, _, hGt, _⟩ | ⟨_, _, hGt, _⟩
   · exact hVal
   · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
   · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
 
-/-- End-to-end soundness of C2's `compileAneProgram` for multi-task PE + NE Act DAGs. -/
+/-- End-to-end soundness of `compileAneProgram` for multi-task PE + NE Act DAGs. -/
 theorem backend_dag_sound : Vane.Spec.S_c2_dag := by
   intro aneIn stripMode allowW aneOut cm hComp htot hDag xs
   have hVal := compileAneProgram_multi_dag_validated aneIn stripMode allowW aneOut cm hComp htot
@@ -5046,7 +4914,7 @@ theorem backend_dag_sound : Vane.Spec.S_c2_dag := by
     validateMultiDagHwx_sound aneIn cm.hwx cm.info true _ hExtM hVal xs
       (fun hT => absurd (hNoNorm.symm.trans hT) Bool.false_ne_true)
 
-/-- Unfolded form of `backend_dag_sound` (registered in `Test/Audit.lean`). -/
+/-- Unfolded form of `backend_dag_sound`. -/
 theorem s_c2_dag_unfolded :
     ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
       (aneOut : AneProgram) (cm : CompiledMachineProgram),

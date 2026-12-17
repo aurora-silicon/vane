@@ -609,7 +609,7 @@ def validate2DStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : 
     let inMap ← init2DStripInputMap hFull wFull ins.toList desc.inputs.toList
     let radii ← collect2DStripRadii hFull wFull desc.nodes
     let totalRad := radii.foldl (· + ·) 0
-    let lastUse := lastUseOf desc.nodes.toList out0Spec.id desc.nodes.size
+    let lastUse := lastUseOfMulti desc.nodes.toList desc.outputs desc.nodes.size
     validate2DStripColLoop hwx info out0 desc out0Spec.id out0Spec.dims radii totalRad inMap lastUse
       hFull wFull hOut wStep hStrips wCols tasks.size 0 0 tasks.toList
 

@@ -12,7 +12,7 @@ import Vane.Proofs.ViewSimplify
 public section
 
 /-!
-# Target 4 Soundness Proof — End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX
+# End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX Soundness Proof
 
 Proves:
 1. `coreFp16Sem_viewLaw : CoreViewLawful coreFp16Sem` and the extension bridge theorem
@@ -1951,7 +1951,7 @@ private theorem validateCoreToAne_multi_sound_desc
   exact (tensorValToTensorLogical_dim_eq (hDims oi) cOutVal2 hOutLogA hOutLog2 ch r col).trans
     ((hPix2 ch r col).trans (by cases hYEq; rfl))
 
-/-- Multi-output soundness theorem for the Option A `CoreOp` → `AneProgram` translation validator
+/-- Multi-output soundness theorem for the `CoreOp` → `AneProgram` translation validator
     (`validateCoreToAne`), supporting `outputs.size ≥ 1` and native 2D/3D/4D logical shapes,
     preserving `EnvNonNaN` on inputs. -/
 theorem validateCoreToAne_multi_sound
@@ -2579,7 +2579,7 @@ theorem hwxInputSurfaces_eq_of_runtime_and_static
     rw [hCL] at hRtSurfs; simp only [Option.map_some, Option.some.injEq] at hRtSurfs ⊢
     rw [hRtSurfs, hPackedEq, hDedEq, hStListEmpty, hPackEq, hSurfEq]
 
-/-- Reusable soundness theorem for the Option A `CoreOp` → `AneProgram` translation validator. -/
+/-- Reusable soundness theorem for the `CoreOp` → `AneProgram` translation validator. -/
 theorem validateCoreToAne_sound
     (g : SSAGraph CoreOp) (aneProg : AneProgram)
     (hCore : CoreDagGraph g)
@@ -2981,7 +2981,7 @@ theorem e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx := by
     exact e2e_core_to_hwx_donated_aux g2 opts stripMode allowW aneProg aneOut cm
       hCore hLower hComp hTot hDon env yCore hev2
 
-/-- Unfolded form of `e2e_core_to_hwx_sound` (registered in `Test/Audit.lean`). -/
+/-- Unfolded form of `e2e_core_to_hwx_sound`. -/
 theorem s_e2e_core_to_hwx_unfolded :
     ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
       (stripMode : StripMode) (allowW : Bool)
