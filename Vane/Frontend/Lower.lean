@@ -13,21 +13,21 @@ public section
 Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
 (`compileOnnxBytes`), supporting static FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`)
-initializers and 34 ONNX operators:
+initializers and 36 ONNX operators:
 `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, opset ≥ 21 for `INT4`/`UINT4` and
 `block_size = 0`, 4D/3D/2D weights), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional
 `saturate ∈ {0, 1}` for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`,
 1D finite FP16 codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, 4D/3D/2D weights consumed by
 native quantized `Conv`, 1D-`Conv`, and static `Gemm`),
-`Relu`, `Clip`, `Sigmoid`, `HardSigmoid`, `HardSwish`, `Gelu` (opset ≥ 20), `Reciprocal`, `Sqrt`,
-`Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv` (2D 4D and 1D 3D FP16 + quantized/palettized),
-`GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`), `Softmax` (opset ≥ 13),
-`LayerNormalization` (opset ≥ 17), `RMSNormalization` (opset ≥ 23), `MaxPool`, `AveragePool`
-(`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, `Concat` (4D channel-axis and general normalized
-`axis` with activation and/or FP16 initializer operands), `Reshape` (opset ≥ 5), `Transpose`,
-`Slice` (opset ≥ 10), `Split` (opset ≥ 13 & ≥ 18, multi-output), `Unsqueeze` (opset ≥ 13),
-`Squeeze` (opset ≥ 13), and dynamic batched `MatMul` (2D/3D/4D with activation and/or FP16
-initializer operands).
+`Relu`, `Clip`, `Sigmoid`, `Tanh` (opset ≥ 6), `HardSigmoid`, `HardSwish`, `Gelu` (opset ≥ 20),
+`Reciprocal`, `Sqrt`, `Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv` (2D 4D and 1D 3D FP16
++ quantized/palettized), `GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`), `Softmax`
+(opset ≥ 13), `LayerNormalization` (opset ≥ 17), `RMSNormalization` (opset ≥ 23),
+`GroupNormalization` (opset ≥ 21), `MaxPool`, `AveragePool` (`ceil_mode ∈ {0, 1}`), `Flatten`,
+`Gemm`, `Concat` (4D channel-axis and general normalized `axis` with activation and/or FP16
+initializer operands), `Reshape` (opset ≥ 5), `Transpose`, `Slice` (opset ≥ 10), `Split`
+(opset ≥ 13 & ≥ 18, multi-output), `Unsqueeze` (opset ≥ 13), `Squeeze` (opset ≥ 13), and dynamic
+batched `MatMul` (2D/3D/4D with activation and/or FP16 initializer operands).
 
 No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActBitExactCore` gates `Conv + Act`
 fusion on `isBitExactConvAct`, `fuseMatmulTransposeBitExactLoop` gates 4D `MatMul + Transpose`
@@ -896,29 +896,6 @@ def checkUnshiftedGeneralLut (opName : String) (lspec : Lut.LutSpec) : Except St
   | some (.generalLut _ _ none) => pure ()
   | _ => throw s!"lowerOnnxToCore: {opName} failed to build unshifted ANE LUT descriptor"
 
-/-- Lower an ONNX `Sigmoid` node (4D `[1, C, H, W]` or 2D `[1, C]`) into a CoreIR
-    `.lut (.lut .sigmoid)` node. -/
-def lowerSigmoid (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
-    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
-  if nd.inputs.size != 1 || nd.outputs.size != 1 then
-    throw s!"lowerOnnxToCore: Sigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
-  if !nd.attributes.isEmpty then
-    throw s!"lowerOnnxToCore: Sigmoid expects 0 attributes, got {nd.attributes.size}"
-  let outName := nd.outputs[0]!
-  checkOutFresh "Sigmoid" mp outName
-  let (inVid, inShape) ← lookupActivation "Sigmoid" mp nd.inputs[0]!
-  let _ ← validateOnnxActShape "Sigmoid" inShape
-  checkUnshiftedGeneralLut "Sigmoid" .sigmoid
-  let outVid := nextVid
-  let outTy : TensorType := { shape := inShape.toArray, dtype := .fp16 }
-  let coreNode : IRNode CoreOp := {
-    name := if nd.name.isEmpty then outName else nd.name
-    op := .lut (.lut .sigmoid)
-    inputs := #[inVid]
-    outputs := #[(outVid, outTy)]
-  }
-  pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
-
 /-- Lower an ONNX `HardSigmoid` node (`alpha > 0` finite with valid LUT, `beta = 0.5`,
     4D `[1, C, H, W]` or 2D `[1, C]`) into a CoreIR `.lut (.lut (.hardSigmoid alpha 0.5))` node. -/
 def lowerHardSigmoid (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
@@ -1664,8 +1641,8 @@ def resolveCoreReduceStep (opName : String) (op : ReduceOp) (inShape : List Nat)
     | _ =>
       throw s!"lowerOnnxToCore: {opName} unsupported reduction shape {inShape} axes {axes.toList}"
 
-/-- Shared lowering body for single-input unshifted general-LUT ONNX ops (`Gelu`, `Reciprocal`,
-    `Sqrt`). -/
+/-- Shared lowering body for single-input unshifted general-LUT ONNX ops (`Sigmoid`, `Tanh`, `Gelu`,
+    `Reciprocal`, `Sqrt`). -/
 def lowerUnshiftedLutOp (opName : String) (lspec : Lut.LutSpec) (nextVid : Nat)
     (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
@@ -1682,6 +1659,28 @@ def lowerUnshiftedLutOp (opName : String) (lspec : Lut.LutSpec) (nextVid : Nat)
     outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
   }
   pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
+
+/-- Lower an ONNX `Sigmoid` node (4D `[1, C, H, W]`, 3D `[H, M, K]`, or 2D `[M, K]`) into a
+    single CoreIR `.lut (.lut .sigmoid)` node. -/
+def lowerSigmoid (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Sigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Sigmoid expects 0 attributes, got {nd.attributes.size}"
+  lowerUnshiftedLutOp "Sigmoid" .sigmoid nextVid mp nd
+
+/-- Lower an ONNX `Tanh` node (opset ≥ 6, 4D `[1, C, H, W]`, 3D `[H, M, K]`, or 2D `[M, K]`)
+    into a single CoreIR `.lut (.lut .tanh)` node. -/
+def lowerTanh (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: Tanh requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Tanh expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Tanh expects 0 attributes, got {nd.attributes.size}"
+  lowerUnshiftedLutOp "Tanh" .tanh nextVid mp nd
 
 /-- Lower an ONNX `Gelu` node (opset ≥ 20, optional `approximate = "none"`) into a single CoreIR
     `.lut (.lut .gelu)` node. -/
@@ -2208,6 +2207,206 @@ def lowerRmsNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp :
   pure (emitRmsNormCoreNodes baseName outName mp nv1 xVid scaleUseVid
     xShape coreSh redCoreSh emitAxes epsBits scalePrepNds)
 
+/-- Emit the 7-node CoreIR normalization core for `GroupNormalization`:
+    `reduce .mean → sub → elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) →
+     lut (.lut (.rsqrt 0.0)) → mul`. -/
+def emitGroupNormCore7 (baseName : String) (inVid : ValueId)
+    (workSh redSh : List Nat) (axes : Array Nat) (epsBits : UInt16) (nv : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let workTy : TensorType := { shape := workSh.toArray, dtype := .fp16 }
+  let redTy : TensorType := { shape := redSh.toArray, dtype := .fp16 }
+  let vMean := nv
+  let vDiff := nv + 1
+  let vSq := nv + 2
+  let vVar := nv + 3
+  let vVarEps := nv + 4
+  let vInvStd := nv + 5
+  let vNorm := nv + 6
+  let meanNd : IRNode CoreOp := {
+    name := s!"{baseName}_mean"
+    op := .reduce .mean axes true 0
+    inputs := #[inVid]
+    outputs := #[(vMean, redTy)]
+  }
+  let subNd : IRNode CoreOp := {
+    name := s!"{baseName}_sub"
+    op := .elemBinary .sub
+    inputs := #[inVid, vMean]
+    outputs := #[(vDiff, workTy)]
+  }
+  let sqNd : IRNode CoreOp := {
+    name := s!"{baseName}_sq"
+    op := .elemUnary .square
+    inputs := #[vDiff]
+    outputs := #[(vSq, workTy)]
+  }
+  let varNd : IRNode CoreOp := {
+    name := s!"{baseName}_var"
+    op := .reduce .mean axes true 0
+    inputs := #[vSq]
+    outputs := #[(vVar, redTy)]
+  }
+  let epsNd : IRNode CoreOp := {
+    name := s!"{baseName}_eps"
+    op := .elemUnary (.scalarAdd epsBits)
+    inputs := #[vVar]
+    outputs := #[(vVarEps, redTy)]
+  }
+  let rsqrtNd : IRNode CoreOp := {
+    name := s!"{baseName}_rsqrt"
+    op := .lut (.lut (.rsqrt 0.0))
+    inputs := #[vVarEps]
+    outputs := #[(vInvStd, redTy)]
+  }
+  let normNd : IRNode CoreOp := {
+    name := s!"{baseName}_norm"
+    op := .elemBinary .mul
+    inputs := #[vDiff, vInvStd]
+    outputs := #[(vNorm, workTy)]
+  }
+  (nv + 7, vNorm, [meanNd, subNd, sqNd, varNd, epsNd, rsqrtNd, normNd])
+
+/-- Validate a `GroupNormalization` input shape (`[1, C, H, W]` or `[1, C, T]` with dims in
+    `1..65535`), returning `(is3D, c, h, w)`. -/
+def resolveGroupNormInputShape (xShape : List Nat) : Except String (Bool × Nat × Nat × Nat) :=
+  match xShape with
+  | [1, c, h, w] =>
+    if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+      throw s!"lowerOnnxToCore: GroupNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+    else
+      pure (false, c, h, w)
+  | [1, c, t] =>
+    if c == 0 || t == 0 || c > 65535 || t > 65535 then
+      throw s!"lowerOnnxToCore: GroupNormalization 3D input dims out of range [1, {c}, {t}]"
+    else
+      pure (true, c, 1, t)
+  | other =>
+    throw s!"lowerOnnxToCore: GroupNormalization expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+
+/-- Emit the normalization subgraph for `GroupNormalization` (`g == 1` full-tensor reduction vs
+    `g > 1` grouped `[1, G, (C/G)*H, W]` reduction), returning `(nvNorm, vNorm, normNds)`. -/
+def emitGroupNormBranch (baseName : String) (xVid : ValueId) (xShape : List Nat)
+    (is3D : Bool) (c h w g gSize : Nat) (epsBits : UInt16) (nextVid : Nat) :
+    Except String (Nat × ValueId × List (IRNode CoreOp)) := do
+  if g == 1 then
+    let (nvWork, workVid, liftNds) :=
+      if is3D then
+        let x4Vid := nextVid
+        let liftNd : IRNode CoreOp := {
+          name := s!"{baseName}_x4d"
+          op := .reshape #[1, c, 1, w]
+          inputs := #[xVid]
+          outputs := #[(x4Vid, { shape := #[1, c, 1, w], dtype := .fp16 })]
+        }
+        (nextVid + 1, x4Vid, [liftNd])
+      else
+        (nextVid, xVid, [])
+    let (nvCore, vNorm4, core7Nds) :=
+      emitGroupNormCore7 baseName workVid [1, c, h, w] [1, 1, 1, 1] #[1, 2, 3] epsBits nvWork
+    if is3D then
+      let unliftVid := nvCore
+      let unliftNd : IRNode CoreOp := {
+        name := s!"{baseName}_unlift"
+        op := .reshape #[1, c, w]
+        inputs := #[vNorm4]
+        outputs := #[(unliftVid, { shape := #[1, c, w], dtype := .fp16 })]
+      }
+      pure (nvCore + 1, unliftVid, liftNds ++ core7Nds ++ [unliftNd])
+    else
+      pure (nvCore, vNorm4, liftNds ++ core7Nds)
+  else
+    let gH := gSize * h
+    if gH > 65535 then
+      throw s!"lowerOnnxToCore: GroupNormalization grouped spatial dim gSize*H={gH} exceeds 65535"
+    if !(g <= 384 || (gH == 1 && w <= 512)) then
+      throw s!"lowerOnnxToCore: GroupNormalization num_groups={g} > 384 requires gSize*H=1 and W<=512, got gSize*H={gH} W={w}"
+    let xGVid := nextVid
+    let grpNd : IRNode CoreOp := {
+      name := s!"{baseName}_grp"
+      op := .reshape #[1, g, gH, w]
+      inputs := #[xVid]
+      outputs := #[(xGVid, { shape := #[1, g, gH, w], dtype := .fp16 })]
+    }
+    let (nvCore, vNormG, core7Nds) :=
+      emitGroupNormCore7 baseName xGVid [1, g, gH, w] [1, g, 1, 1] #[2, 3] epsBits (nextVid + 1)
+    let unGrpVid := nvCore
+    let unGrpNd : IRNode CoreOp := {
+      name := s!"{baseName}_ungrp"
+      op := .reshape xShape.toArray
+      inputs := #[vNormG]
+      outputs := #[(unGrpVid, { shape := xShape.toArray, dtype := .fp16 })]
+    }
+    pure (nvCore + 1, unGrpVid, [grpNd] ++ core7Nds ++ [unGrpNd])
+
+/-- Lower an ONNX `GroupNormalization` node (opset ≥ 21, 3 inputs `[X, scale, bias]`, 1 output)
+    over 4D `[1, C, H, W]` or 3D `[1, C, T]` inputs with static 1D `[C]` FP16 `scale`/`bias`
+    initializers into the exact CoreIR 7-op normalization core followed by channel-affine
+    `mul scale → add bias`. -/
+def lowerGroupNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap)
+    (nd : OnnxNode) : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 21 then
+    throw s!"lowerOnnxToCore: GroupNormalization requires opset >= 21, got {opset}"
+  if nd.inputs.size != 3 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: GroupNormalization expects 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let (attrs, epsBits) ← parseOnnxGroupNormAttrs nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let biasName := nd.inputs[2]!
+  let outName := nd.outputs[0]!
+  checkOutFresh "GroupNormalization" mp outName
+  let (xVid, xShape) ← lookupActivation "GroupNormalization" mp xName
+  let some scaleSpec := lookupOnnxInitSpec inits scaleName
+    | throw s!"lowerOnnxToCore: GroupNormalization scale '{scaleName}' must be a static FP16 initializer"
+  let some biasSpec := lookupOnnxInitSpec inits biasName
+    | throw s!"lowerOnnxToCore: GroupNormalization bias '{biasName}' must be a static FP16 initializer"
+  let (is3D, c, h, w) ← resolveGroupNormInputShape xShape
+  if scaleSpec.shape != [c] then
+    throw s!"lowerOnnxToCore: GroupNormalization scale shape {scaleSpec.shape} != expected [{c}]"
+  if biasSpec.shape != [c] then
+    throw s!"lowerOnnxToCore: GroupNormalization bias shape {biasSpec.shape} != expected [{c}]"
+  let g := attrs.numGroups
+  if c % g != 0 then
+    throw s!"lowerOnnxToCore: GroupNormalization channel count {c} not divisible by num_groups={g}"
+  let gSize := c / g
+  if gSize == 0 then
+    throw s!"lowerOnnxToCore: GroupNormalization invalid group size 0 for C={c} num_groups={g}"
+  checkUnshiftedGeneralLut "GroupNormalization" (.rsqrt 0.0)
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let (nvNorm, vNorm, normNds) ←
+    emitGroupNormBranch baseName xVid xShape is3D c h w g gSize epsBits nextVid
+  let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
+  let outTy : TensorType := { shape := xShape.toArray, dtype := .fp16 }
+  let vScale := nvNorm
+  let vBias := nvNorm + 1
+  let vScaled := nvNorm + 2
+  let vOut := nvNorm + 3
+  let scaleConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_scale_c"
+    op := .const (.fp16 scaleSpec.fp16Bytes)
+    inputs := #[]
+    outputs := #[(vScale, { shape := paramShape, dtype := .fp16 })]
+  }
+  let biasConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_bias_c"
+    op := .const (.fp16 biasSpec.fp16Bytes)
+    inputs := #[]
+    outputs := #[(vBias, { shape := paramShape, dtype := .fp16 })]
+  }
+  let scaleNd : IRNode CoreOp := {
+    name := s!"{baseName}_scale"
+    op := .elemBinary .mul
+    inputs := #[vNorm, vScale]
+    outputs := #[(vScaled, outTy)]
+  }
+  let biasNd : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .add
+    inputs := #[vScaled, vBias]
+    outputs := #[(vOut, outTy)]
+  }
+  pure (nvNorm + 4, (outName, vOut, xShape, false) :: mp,
+    normNds ++ [scaleConstNd, biasConstNd, scaleNd, biasNd])
+
 /-- Validate a quantized/palettized weight shape (positive 4D `[Cout, Cin, Kh, Kw]` with `1×1`/`3×3`
     kernel, positive 3D `[Cout, Cin, 1]` for pointwise 1D-`Conv`, or positive 2D `[Cout, Cin]`
     for `Gemm`) and return its canonical 4D `(cout, cin, kh, kw)` dims. -/
@@ -2468,10 +2667,75 @@ def lowerDequantizeLinear (opset : Int) (inits : List OnnxInitSpec)
   pure (nextVid + 2, mp, (outName, entry) :: deqMp,
     emitDeqWeightNodes baseName nextVid cout cin kh kw qSpec)
 
-/-- Lower an ONNX FP16 3D 1D-`Conv` node (`[1, Cin, Win] * [Cout, CinW, K] -> [1, Cout, Wout]`)
-    by lifting activation to `[1, Cin, 1, Win]`, weight payload bytes to `.const` `[Cout, CinW, 1, K]`,
-    emitting `.conv 1 k 1 sx #[0, pl, 0, pr] groups hasBias .none`, and unlifting back to
-    `[1, Cout, Wout]`. -/
+/-- Lower an extended FP16 3D ONNX 1D-`Conv` node (`9 ≤ K ≤ 16` or `S ≥ 3`) by lifting
+    `[1, Cin, Win] → [1, Cin, 1, Win]`, transposing `[0, 1, 3, 2]` to `[1, Cin, Win, 1]`,
+    emitting `.conv K 1 (if S ≤ 2 then S else 1) 1 #[pl, 0, pr, 0] groups hasBias .none`
+    (plus strided H-axis `.slice` when `S ≥ 3`), transposing back via `emitChunkedTransposeHW`
+    (handling `Hout > 128`), and reshaping to `[1, Cout, Hout]`. -/
+def lowerConv1DExtended (attrs : OnnxConv1DAttrs) (cin win cout cinW : Nat)
+    (wSpec : OnnxInitSpec) (bInfo? : Option (ValueId × List Nat))
+    (nextVid : Nat) (mp : OnnxLowerMap) (baseName outName : String) (xVid : ValueId) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  let rc ← resolveOnnxConv1DExtended attrs [1, cin, win] wSpec.shape (bInfo?.map (·.2))
+  let x4Vid := nextVid
+  let xTVid := nextVid + 1
+  let w4Vid := nextVid + 2
+  let yConvVid := nextVid + 3
+  let x4Node : IRNode CoreOp := {
+    name := s!"{baseName}_x4d"
+    op := .reshape #[1, cin, 1, win]
+    inputs := #[xVid]
+    outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+  }
+  let xTNode : IRNode CoreOp := {
+    name := s!"{baseName}_xt"
+    op := .transpose #[0, 1, 3, 2]
+    inputs := #[x4Vid]
+    outputs := #[(xTVid, { shape := #[1, cin, win, 1], dtype := .fp16 })]
+  }
+  let w4Node : IRNode CoreOp := {
+    name := s!"{baseName}_w4d"
+    op := .const (.fp16 wSpec.fp16Bytes)
+    inputs := #[]
+    outputs := #[(w4Vid, { shape := #[cout, cinW, rc.k, 1], dtype := .fp16 })]
+  }
+  let convSy := if rc.stride == 1 || rc.stride == 2 then rc.stride else 1
+  let convH := if rc.stride == 1 || rc.stride == 2 then rc.hout else rc.hfull
+  let convNode : IRNode CoreOp := {
+    name := s!"{baseName}_conv"
+    op := .conv rc.k 1 convSy 1 #[rc.pl, 0, rc.pr, 0] rc.groups bInfo?.isSome .none
+    inputs := match bInfo? with
+      | none => #[xTVid, w4Vid]
+      | some (bVid, _) => #[xTVid, w4Vid, bVid]
+    outputs := #[(yConvVid, { shape := #[1, cout, convH, 1], dtype := .fp16 })]
+  }
+  let (nvAfterConv, yTVid, preTrNodes) :=
+    if rc.stride == 1 || rc.stride == 2 then
+      (nextVid + 4, yConvVid, [x4Node, xTNode, w4Node, convNode])
+    else
+      let slVid := nextVid + 4
+      let slNode : IRNode CoreOp := {
+        name := s!"{baseName}_sl"
+        op := .slice #[0, 0, 0, 0] #[1, cout, (rc.hout - 1) * rc.stride + 1, 1] #[1, 1, rc.stride, 1]
+        inputs := #[yConvVid]
+        outputs := #[(slVid, { shape := #[1, cout, rc.hout, 1], dtype := .fp16 })]
+      }
+      (nextVid + 5, slVid, [x4Node, xTNode, w4Node, convNode, slNode])
+  let (nvAfterTr, y4Vid, trNodes) :=
+    emitChunkedTransposeHW s!"{baseName}_yt" yTVid cout rc.hout 1 nvAfterConv
+  let outVid := nvAfterTr
+  let outNode : IRNode CoreOp := {
+    name := baseName
+    op := .reshape #[1, cout, rc.hout]
+    inputs := #[y4Vid]
+    outputs := #[(outVid, { shape := #[1, cout, rc.hout], dtype := .fp16 })]
+  }
+  pure (nvAfterTr + 1, (outName, outVid, rc.outShape, false) :: mp,
+    preTrNodes ++ trNodes ++ [outNode])
+
+/-- Lower an ONNX FP16 3D 1D-`Conv` node (`[1, Cin, Win] * [Cout, CinW, K] -> [1, Cout, Wout]`):
+    direct `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]` lifting for `1 ≤ K ≤ 8, S ∈ {1, 2}`, and
+    H-axis transposed lowering (`lowerConv1DExtended`) when `9 ≤ K ≤ 16` or `S ≥ 3`. -/
 def lowerConv1D (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
   if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
@@ -2492,39 +2756,46 @@ def lowerConv1D (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap) 
   let attrs ← parseOnnxConv1DAttrs nd.attributes.toList
   match xShape, wSpec.shape with
   | [1, cin, win], [cout, cinW, k] =>
-    let rc ← resolveOnnxConv1D attrs xShape wSpec.shape (bInfo?.map (·.2))
     let baseName := if nd.name.isEmpty then outName else nd.name
-    let x4Vid := nextVid
-    let w4Vid := nextVid + 1
-    let y4Vid := nextVid + 2
-    let outVid := nextVid + 3
-    let x4Node : IRNode CoreOp := {
-      name := s!"{baseName}_x4d"
-      op := .reshape #[1, cin, 1, win]
-      inputs := #[xVid]
-      outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
-    }
-    let w4Node : IRNode CoreOp := {
-      name := s!"{baseName}_w4d"
-      op := .const (.fp16 wSpec.fp16Bytes)
-      inputs := #[]
-      outputs := #[(w4Vid, { shape := #[cout, cinW, 1, k], dtype := .fp16 })]
-    }
-    let convNode : IRNode CoreOp := {
-      name := s!"{baseName}_conv"
-      op := .conv 1 rc.k 1 rc.sx rc.pads rc.groups bInfo?.isSome .none
-      inputs := match bInfo? with
-        | none => #[x4Vid, w4Vid]
-        | some (bVid, _) => #[x4Vid, w4Vid, bVid]
-      outputs := #[(y4Vid, { shape := #[1, cout, 1, rc.wout], dtype := .fp16 })]
-    }
-    let outNode : IRNode CoreOp := {
-      name := baseName
-      op := .reshape #[1, cout, rc.wout]
-      inputs := #[y4Vid]
-      outputs := #[(outVid, { shape := #[1, cout, rc.wout], dtype := .fp16 })]
-    }
-    pure (nextVid + 4, (outName, outVid, rc.outShape, false) :: mp, [x4Node, w4Node, convNode, outNode])
+    match resolveOnnxConv1D attrs xShape wSpec.shape (bInfo?.map (·.2)) with
+    | .ok rc =>
+      let x4Vid := nextVid
+      let w4Vid := nextVid + 1
+      let y4Vid := nextVid + 2
+      let outVid := nextVid + 3
+      let x4Node : IRNode CoreOp := {
+        name := s!"{baseName}_x4d"
+        op := .reshape #[1, cin, 1, win]
+        inputs := #[xVid]
+        outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+      }
+      let w4Node : IRNode CoreOp := {
+        name := s!"{baseName}_w4d"
+        op := .const (.fp16 wSpec.fp16Bytes)
+        inputs := #[]
+        outputs := #[(w4Vid, { shape := #[cout, cinW, 1, k], dtype := .fp16 })]
+      }
+      let convNode : IRNode CoreOp := {
+        name := s!"{baseName}_conv"
+        op := .conv 1 rc.k 1 rc.sx rc.pads rc.groups bInfo?.isSome .none
+        inputs := match bInfo? with
+          | none => #[x4Vid, w4Vid]
+          | some (bVid, _) => #[x4Vid, w4Vid, bVid]
+        outputs := #[(y4Vid, { shape := #[1, cout, 1, rc.wout], dtype := .fp16 })]
+      }
+      let outNode : IRNode CoreOp := {
+        name := baseName
+        op := .reshape #[1, cout, rc.wout]
+        inputs := #[y4Vid]
+        outputs := #[(outVid, { shape := #[1, cout, rc.wout], dtype := .fp16 })]
+      }
+      pure (nextVid + 4, (outName, outVid, rc.outShape, false) :: mp, [x4Node, w4Node, convNode, outNode])
+    | .error fastErr =>
+      let s := attrs.stride?.getD 1
+      if (9 <= k && k <= 16) || s >= 3 then
+        lowerConv1DExtended attrs cin win cout cinW wSpec bInfo? nextVid mp baseName outName xVid
+      else
+        throw fastErr
   | _, _ =>
     throw s!"lowerOnnxToCore: Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={xShape} w={wSpec.shape}"
 
@@ -2867,6 +3138,7 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "Relu" => lowerRelu nextVid mp nd
       | "Clip" => lowerClip inits nextVid mp nd
       | "Sigmoid" => lowerSigmoid nextVid mp nd
+      | "Tanh" => lowerTanh opset nextVid mp nd
       | "HardSigmoid" => lowerHardSigmoid nextVid mp nd
       | "HardSwish" => lowerHardSwish nextVid mp nd
       | "Gelu" => lowerGelu opset nextVid mp nd
@@ -2882,6 +3154,7 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "Softmax" => lowerSoftmax opset nextVid mp nd
       | "LayerNormalization" => lowerLayerNorm opset inits nextVid mp nd
       | "RMSNormalization" => lowerRmsNorm opset inits nextVid mp nd
+      | "GroupNormalization" => lowerGroupNorm opset inits nextVid mp nd
       | "MaxPool" => lowerPool .max nextVid mp nd
       | "AveragePool" => lowerPool .avg nextVid mp nd
       | "Flatten" => lowerFlatten nextVid mp nd
@@ -2943,8 +3216,8 @@ def lowerOnnxToCore (model : OnnxModel) (target : Target) : Except String (SSAGr
 
 /-- Bit-exact `Conv + Act` fusion rule: identical to `ruleFuseConvAct`, additionally gating on
     `isBitExactConvAct neAct` so only activations whose fused NE Conv+LUT execution is guaranteed
-    0-ULP bit-exact (`Relu`, `Clip`, `Sigmoid`, and `HardSigmoid` with `|preScale| ≥ 1.0`, i.e.,
-    `alpha ≥ 0.2`) fuse, while `Conv + HardSigmoid(1/6, 0.5)` (`preScale = f16(5/6) = 0x3aab < 1.0`)
+    0-ULP bit-exact (`Relu`, `Clip`, `Sigmoid`, `Tanh`, and `HardSigmoid` with `|preScale| ≥ 1.0`,
+    i.e., `alpha ≥ 0.2`) fuse, while `Conv + HardSigmoid(1/6, 0.5)` (`preScale = f16(5/6) = 0x3aab < 1.0`)
     and tiny `alpha < 7.63e-6` remain unfused and 0-ULP bit-exact. -/
 def ruleFuseConvActBitExact : RewriteRule CoreOp where
   name := "core.fuse_conv_act_bit_exact"

@@ -54,6 +54,11 @@ supported v3 operator and real pinned model:
     lifted, opset 13 explicit split), Unsqueeze & Squeeze (2D<->3D<->4D, negative/unsorted
     axes, omitted axes), and compact end-to-end Whisper Encoder + Cross-Attention Decoder
     block (FP16 & INT4)
+  - Moonshine ASR foundations (M14): Tanh (4D/3D/2D + fused 2D Conv+Tanh), rank-polymorphic
+    Sigmoid (3D/2D), GroupNormalization (opset 21, G=1 & G=4, 3D & 4D), extended 1D-Conv
+    (k=7 s=3 dense with/without bias, k=9 s=1 depthwise padded, k=16 s=2 padded, k=1 s=3,
+    Win=400 k=7 s=3 -> hout=132 > 128 chunked transpose), and realistic Moonshine compositions
+    (encoder stem, partial RoPE attention r=32/36, weight-only LayerNorm + SwiGLU decoder)
 """
 
 from __future__ import annotations
@@ -3842,6 +3847,314 @@ def main() -> int:
             rmse_limit=1.5e-2,
             expect_constants=True,
         )
+
+    # ------------------------------------------------------------------
+    # 11. Moonshine ASR Foundations (M14): Tanh, rank-polymorphic Sigmoid,
+    #     GroupNormalization (opset 21), extended 1D-Conv, and realistic
+    #     Moonshine architectural compositions
+    # ------------------------------------------------------------------
+    # 11a. Tanh: 4D, 3D, 2D, and fused 2D Conv + Tanh (4 tests)
+    for tanh_desc, tanh_sh in [
+        ("4D [1,4,2,4]", [1, 4, 2, 4]),
+        ("3D [1,8,16]", [1, 8, 16]),
+        ("2D [4,8]", [4, 8]),
+    ]:
+        tx = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=tanh_sh))
+        m_tanh = _pb_model(
+            "tanh_rand",
+            [("x", tanh_sh)],
+            [("y", tanh_sh)],
+            [_pb_node("Tanh", "tanh0", ["x"], ["y"])],
+            opset=21,
+        )
+        run_and_record(
+            f"Tanh {tanh_desc}",
+            m_tanh,
+            [("x", tx)],
+            tanh_sh,
+            max_abs_limit=5e-3,
+            rmse_limit=1.5e-3,
+            expect_non_nan_flag=True,
+        )
+
+    m_conv_tanh = _pb_model(
+        "conv_tanh_fused",
+        [("x", [1, 4, 6, 6])],
+        [("y", [1, 6, 6, 6])],
+        [
+            _pb_node("Conv", "c0", ["x", "w", "b"], ["h0"], act_cattrs),
+            _pb_node("Tanh", "tanh0", ["h0"], ["y"]),
+        ],
+        initializers=[("w", act_cw), ("b", act_cb)],
+        opset=21,
+    )
+    run_and_record(
+        "Conv + Tanh (fused) [1,4,6,6]->[1,6,6,6]",
+        m_conv_tanh,
+        [("x", act_cx)],
+        [1, 6, 6, 6],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        expect_non_nan_flag=True,
+    )
+
+    # 11b. Rank-polymorphic Sigmoid: 3D and 2D (2 tests)
+    for sig_desc, sig_sh in [
+        ("3D [1,8,16]", [1, 8, 16]),
+        ("2D [4,8]", [4, 8]),
+    ]:
+        sx = _canon_ne_norm(rng.uniform(-6.0, 6.0, size=sig_sh))
+        m_sig = _pb_model(
+            "sigmoid_poly",
+            [("x", sig_sh)],
+            [("y", sig_sh)],
+            [_pb_node("Sigmoid", "sig0", ["x"], ["y"])],
+            opset=21,
+        )
+        run_and_record(
+            f"Sigmoid {sig_desc}",
+            m_sig,
+            [("x", sx)],
+            sig_sh,
+            max_abs_limit=5e-3,
+            rmse_limit=1.5e-3,
+            expect_non_nan_flag=True,
+        )
+
+    # 11c. GroupNormalization (opset 21): G=1 and G=4 across 3D & 4D (5 tests)
+    gn_cases = [
+        ("G=1 3D [1,16,12]", [1, 16, 12], 1),
+        ("G=1 3D [1,288,8]", [1, 288, 8], 1),
+        ("G=1 4D [1,8,2,4]", [1, 8, 2, 4], 1),
+        ("G=4 4D [1,8,2,4]", [1, 8, 2, 4], 4),
+        ("G=4 3D [1,8,12]", [1, 8, 12], 4),
+    ]
+    for gn_desc, gn_sh, gn_g in gn_cases:
+        c_dim = gn_sh[1]
+        gx = _canon_ne_norm(rng.uniform(-1.5, 1.5, size=gn_sh))
+        g_sc = _canon_ne_norm(rng.uniform(0.5, 1.5, size=(c_dim,)))
+        g_bi = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(c_dim,)))
+        m_gn = _pb_model(
+            "groupnorm_op21",
+            [("x", gn_sh)],
+            [("y", gn_sh)],
+            [
+                _pb_node(
+                    "GroupNormalization",
+                    "gn0",
+                    ["x", "sc", "bi"],
+                    ["y"],
+                    [_pb_attr_int("num_groups", gn_g), _pb_attr_float("epsilon", 1e-5)],
+                )
+            ],
+            initializers=[("sc", g_sc), ("bi", g_bi)],
+            opset=21,
+        )
+        run_and_record(
+            f"GroupNormalization {gn_desc}",
+            m_gn,
+            [("x", gx)],
+            gn_sh,
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+        )
+
+    # 11d. Extended 1D Conv: k=7 s=3 (nobias/+bias), dw k=9 s=1, k=16 s=2, k=1 s=3, Win=400 hout=132>128 (6 tests)
+    ext_conv1d_specs = [
+        ("k=7 s=3 dense nobias", [1, 8, 25], [16, 8, 7], False, 1, 3, None, [1, 16, 7]),
+        ("k=7 s=3 dense + bias", [1, 8, 25], [16, 8, 7], True, 1, 3, None, [1, 16, 7]),
+        ("k=9 s=1 dw group=C pads=[4,4]", [1, 8, 16], [8, 1, 9], True, 8, 1, [4, 4], [1, 8, 16]),
+        ("k=16 s=2 padded [7,7]", [1, 8, 32], [8, 8, 16], True, 1, 2, [7, 7], [1, 8, 16]),
+        ("k=1 s=3 strided", [1, 8, 16], [8, 8, 1], True, 1, 3, None, [1, 8, 6]),
+        ("Win=400 k=7 s=3 hout=132>128", [1, 8, 400], [8, 8, 7], True, 1, 3, None, [1, 8, 132]),
+    ]
+    for desc, x_sh, w_sh, has_bias, group, stride, pads, y_sh in ext_conv1d_specs:
+        x_ec = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=x_sh))
+        w_ec = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=w_sh))
+        inits_ec: List[Tuple[str, np.ndarray]] = [("w", w_ec)]
+        nd_ins_ec = ["x", "w"]
+        if has_bias:
+            inits_ec.append(("b", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(w_sh[0],)))))
+            nd_ins_ec.append("b")
+        attrs_ec = [
+            _pb_attr_ints("kernel_shape", [w_sh[2]]),
+            _pb_attr_ints("strides", [stride]),
+            _pb_attr_int("group", group),
+        ]
+        if pads is not None:
+            attrs_ec.append(_pb_attr_ints("pads", pads))
+        m_ec = _pb_model(
+            "conv1d_ext_fp16",
+            [("x", x_sh)],
+            [("y", y_sh)],
+            [_pb_node("Conv", "c1d_ext", nd_ins_ec, ["y"], attrs_ec)],
+            initializers=inits_ec,
+            opset=21,
+        )
+        run_and_record(
+            f"1D-Conv FP16 extended {desc} {x_sh}->{y_sh}",
+            m_ec,
+            [("x", x_ec)],
+            y_sh,
+            max_abs_limit=2e-2,
+            rmse_limit=5e-3,
+            expect_non_nan_flag=True,
+        )
+
+    # 11e. Realistic Moonshine Architectural Compositions (3 tests)
+    # 11e-1. Moonshine Encoder Stem: Conv1D(k=1) -> Tanh -> GroupNorm(1, D) -> Conv1D(k=7, s=3) -> Gelu -> Conv1D(k=3, s=2) -> Gelu
+    st_cin, st_d, st_t1 = 16, 16, 37
+    st_t2 = (st_t1 - 7) // 3 + 1  # 11
+    st_s = (st_t2 - 3) // 2 + 1   # 5
+    st_inits = [
+        ("w1", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(st_d, st_cin, 1)))),
+        ("gn_s", _canon_ne_norm(rng.uniform(0.7, 1.3, size=(st_d,)))),
+        ("gn_b", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(st_d,)))),
+        ("w2", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(2 * st_d, st_d, 7)))),
+        ("b2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(2 * st_d,)))),
+        ("w3", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(st_d, 2 * st_d, 3)))),
+        ("b3", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(st_d,)))),
+    ]
+    m_stem = _pb_model(
+        "moonshine_stem_block",
+        [("x", [1, st_cin, st_t1])],
+        [("y", [1, st_d, st_s])],
+        [
+            _pb_node("Conv", "c1", ["x", "w1"], ["h1"], [_pb_attr_ints("kernel_shape", [1]), _pb_attr_ints("strides", [1])]),
+            _pb_node("Tanh", "th1", ["h1"], ["t1"]),
+            _pb_node("GroupNormalization", "gn1", ["t1", "gn_s", "gn_b"], ["g1"],
+                     [_pb_attr_int("num_groups", 1), _pb_attr_float("epsilon", 1e-5)]),
+            _pb_node("Conv", "c2", ["g1", "w2", "b2"], ["h2"], [_pb_attr_ints("kernel_shape", [7]), _pb_attr_ints("strides", [3])]),
+            _pb_node("Gelu", "gl2", ["h2"], ["g2"]),
+            _pb_node("Conv", "c3", ["g2", "w3", "b3"], ["h3"], [_pb_attr_ints("kernel_shape", [3]), _pb_attr_ints("strides", [2])]),
+            _pb_node("Gelu", "gl3", ["h3"], ["y"]),
+        ],
+        initializers=st_inits,
+        opset=21,
+    )
+    run_and_record(
+        f"Moonshine Encoder Stem [1,{st_cin},{st_t1}]->[1,{st_d},{st_s}]",
+        m_stem,
+        [("x", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, st_cin, st_t1))))],
+        [1, st_d, st_s],
+        max_abs_limit=3e-2,
+        rmse_limit=1e-2,
+    )
+
+    # 11e-2. Partial RoPE Attention Block (rotary_dim=32 of d_h=36, H=2, D=72, S=8)
+    pr_h, pr_dh, pr_r, pr_s = 2, 36, 32, 8
+    pr_d = pr_h * pr_dh
+    pr_half = pr_r // 2
+    pr_inits = [
+        ("qkv_w", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(3 * pr_d, pr_d, 1)))),
+        ("o_w", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(pr_d, pr_d, 1)))),
+        ("attn_sc", _canon_ne_norm(np.array([pr_dh ** -0.5], dtype=np.float32))),
+    ]
+    pr_extra = [
+        _pb_tensor_i64("c0", [0]),
+        _pb_tensor_i64("c1", [1]),
+        _pb_tensor_i64("c_half", [pr_half]),
+        _pb_tensor_i64("c_r", [pr_r]),
+        _pb_tensor_i64("c_dh", [pr_dh]),
+        _pb_tensor_i64("ax2", [2]),
+        _pb_tensor_i64("sh_h", [1, pr_h, pr_dh, pr_s]),
+        _pb_tensor_i64("sh_3d", [1, pr_d, pr_s]),
+    ]
+    pr_nodes = [
+        _pb_node("Conv", "qkv", ["x", "qkv_w"], ["qkv_cat"], [_pb_attr_ints("kernel_shape", [1]), _pb_attr_ints("strides", [1])]),
+        _pb_node("Split", "qkv_sp", ["qkv_cat"], ["q3", "k3", "v3"], [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 3)]),
+        _pb_node("Reshape", "rq", ["q3", "sh_h"], ["qh"]),
+        _pb_node("Reshape", "rk", ["k3", "sh_h"], ["kh"]),
+        _pb_node("Reshape", "rv", ["v3", "sh_h"], ["vh"]),
+    ]
+    for tag, src, dst in (("q", "qh", "q_rot"), ("k", "kh", "k_rot")):
+        pr_nodes.extend([
+            _pb_node("Slice", f"{tag}_s0", [src, "c0", "c_half", "ax2", "c1"], [f"{tag}_lo"]),
+            _pb_node("Slice", f"{tag}_s1", [src, "c_half", "c_r", "ax2", "c1"], [f"{tag}_hi"]),
+            _pb_node("Slice", f"{tag}_s2", [src, "c_r", "c_dh", "ax2", "c1"], [f"{tag}_pass"]),
+            _pb_node("Neg", f"{tag}_neg", [f"{tag}_hi"], [f"{tag}_nhi"]),
+            _pb_node("Mul", f"{tag}_m1", [f"{tag}_lo", "cos"], [f"{tag}_lc"]),
+            _pb_node("Mul", f"{tag}_m2", [f"{tag}_nhi", "sin"], [f"{tag}_ns"]),
+            _pb_node("Add", f"{tag}_a1", [f"{tag}_lc", f"{tag}_ns"], [f"{tag}_rlo"]),
+            _pb_node("Mul", f"{tag}_m3", [f"{tag}_hi", "cos"], [f"{tag}_hc"]),
+            _pb_node("Mul", f"{tag}_m4", [f"{tag}_lo", "sin"], [f"{tag}_ls"]),
+            _pb_node("Add", f"{tag}_a2", [f"{tag}_hc", f"{tag}_ls"], [f"{tag}_rhi"]),
+            _pb_node("Concat", f"{tag}_cat", [f"{tag}_rlo", f"{tag}_rhi", f"{tag}_pass"], [dst], [_pb_attr_int("axis", 2)]),
+        ])
+    pr_nodes.extend([
+        _pb_node("Mul", "q_sc", ["q_rot", "attn_sc"], ["q_scaled"]),
+        _pb_node("Transpose", "trq", ["q_scaled"], ["qt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "trv", ["vh"], ["vt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("MatMul", "mmqk", ["qt", "k_rot"], ["qk"]),
+        _pb_node("Softmax", "sm", ["qk"], ["probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "mmav", ["probs", "vt"], ["avt"]),
+        _pb_node("Transpose", "trav", ["avt"], ["avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Reshape", "rav", ["avh", "sh_3d"], ["av3"]),
+        _pb_node("Conv", "oproj", ["av3", "o_w"], ["aout"], [_pb_attr_ints("kernel_shape", [1]), _pb_attr_ints("strides", [1])]),
+        _pb_node("Add", "res", ["x", "aout"], ["y"]),
+    ])
+    m_prope = _pb_model(
+        "moonshine_partial_rope_attn",
+        [("x", [1, pr_d, pr_s]), ("cos", [1, 1, pr_half, pr_s]), ("sin", [1, 1, pr_half, pr_s])],
+        [("y", [1, pr_d, pr_s])],
+        pr_nodes,
+        initializers=pr_inits,
+        extra_initializers=pr_extra,
+        opset=21,
+    )
+    pr_pos = np.arange(pr_s, dtype=np.float32)[None, :]
+    pr_inv = (10000.0 ** (-np.arange(0, pr_r, 2, dtype=np.float32) / float(pr_r)))[:, None]
+    pr_ang = pr_inv * pr_pos
+    run_and_record(
+        f"Moonshine Partial RoPE Attention (r={pr_r}/dh={pr_dh}, H={pr_h}, S={pr_s})",
+        m_prope,
+        [
+            ("x", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, pr_d, pr_s)))),
+            ("cos", _canon_ne_norm(np.cos(pr_ang).reshape(1, 1, pr_half, pr_s))),
+            ("sin", _canon_ne_norm(np.sin(pr_ang).reshape(1, 1, pr_half, pr_s))),
+        ],
+        [1, pr_d, pr_s],
+        max_abs_limit=3e-2,
+        rmse_limit=1e-2,
+    )
+
+    # 11e-3. Weight-Only LayerNormalization + SwiGLU Decoder Block (fc1 -> Split(2) -> Sigmoid * Mul -> fc2)
+    sw_d, sw_f = 32, 64
+    sw_inits = [
+        ("ln_g", _canon_ne_norm(rng.uniform(0.7, 1.3, size=(sw_d, 1, 1)))),
+        ("fc1_w", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(2 * sw_f, sw_d, 1, 1)))),
+        ("fc1_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(2 * sw_f,)))),
+        ("fc2_w", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(sw_d, sw_f, 1, 1)))),
+        ("fc2_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(sw_d,)))),
+    ]
+    m_swiglu = _pb_model(
+        "moonshine_ln_swiglu_block",
+        [("x", [1, sw_d, 1, 1])],
+        [("y", [1, sw_d, 1, 1])],
+        [
+            _pb_node("LayerNormalization", "ln0", ["x", "ln_g"], ["xn"],
+                     [_pb_attr_int("axis", 1), _pb_attr_float("epsilon", 1e-5)]),
+            _pb_node("Conv", "fc1", ["xn", "fc1_w", "fc1_b"], ["f1"],
+                     [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])]),
+            _pb_node("Split", "sp", ["f1"], ["lin", "gate"], [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 2)]),
+            _pb_node("Sigmoid", "sig", ["gate"], ["gs"]),
+            _pb_node("Mul", "silu", ["gate", "gs"], ["g_act"]),
+            _pb_node("Mul", "prod", ["g_act", "lin"], ["mid"]),
+            _pb_node("Conv", "fc2", ["mid", "fc2_w", "fc2_b"], ["f2"],
+                     [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])]),
+            _pb_node("Add", "res", ["x", "f2"], ["y"]),
+        ],
+        initializers=sw_inits,
+        opset=21,
+    )
+    run_and_record(
+        f"Moonshine Weight-Only LayerNorm + SwiGLU Decoder Block [1,{sw_d},1,1]",
+        m_swiglu,
+        [("x", _canon_ne_norm(rng.uniform(-1.5, 1.5, size=(1, sw_d, 1, 1))))],
+        [1, sw_d, 1, 1],
+        max_abs_limit=3e-2,
+        rmse_limit=1e-2,
+    )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
     return 0

@@ -40,8 +40,10 @@ Supported operators & features:
   `OnnxDeqWeightMap`, consumed by native quantized `Conv` and static `Gemm`.
 - `Relu`: exact IEEE-754 binary16 `Relu` (`onnxFp16Relu`: `NaN → NaN`, `-0.0`/negative → `+0.0`).
 - `Clip`: exact IEEE-754 binary16 `Clip(X, min, max)` with rank-0 FP16 scalar bounds (`onnxFp16Clip`).
-- `Sigmoid`: exact ANE NE LUT FP16 sigmoid (`evalCoreLutVal (.lut .sigmoid)` on 4D `[1, C, H, W]` or
-  2D `[1, C]`).
+- `Sigmoid`: exact ANE NE LUT FP16 sigmoid (`evalCoreLutVal (.lut .sigmoid)` on 4D `[1, C, H, W]`,
+  3D `[H, M, K]`, and 2D `[M, K]`).
+- `Tanh` (opset ≥ 6): exact ANE NE LUT FP16 hyperbolic tangent (`evalCoreLutVal (.lut .tanh)` on
+  4D `[1, C, H, W]`, 3D `[H, M, K]`, and 2D `[M, K]`).
 - `HardSigmoid`: exact ANE NE LUT FP16 hard-sigmoid (`evalCoreLutVal (.lut (.hardSigmoid alpha 0.5))`,
   finite `alpha > 0` with non-zero FP16 `alpha / 0.2`, `beta = 0.5`, on 4D `[1, C, H, W]` or 2D `[1, C]`).
 - `HardSwish`: exact 2-step composition `h = HardSigmoid(x; alpha = 1/6, beta = 0.5)` followed by
@@ -93,12 +95,21 @@ Supported operators & features:
 - `RMSNormalization` (opset ≥ 23): exact ANE FP16 RMS normalization (`elemUnary .square →
   reduce .mean → elemUnary (.scalarAdd epsBits) → lut (.rsqrt 0.0) → mul → mul scale`,
   2 inputs `[X, Scale]`, `axis` default `-1`, `epsilon` default `1e-5`, `stash_type = 1`).
+- `GroupNormalization` (opset ≥ 21): exact ANE FP16 group normalization (`num_groups ≥ 1`,
+  `epsilon` default `1e-5`, `stash_type = 1`, 3 inputs `[X, scale, bias]` with 4D `[1, C, H, W]`
+  or 3D `[1, C, T]` input and 1D `[C]` static FP16 `scale`/`bias` initializers), evaluated via
+  the exact 7-op `reduce .mean → sub → elemUnary .square → reduce .mean → elemUnary (.scalarAdd epsBits) →
+  lut (.rsqrt 0.0) → mul` core over `[1, C, H, W]` with `axes = #[1, 2, 3]` (`num_groups = 1`) or
+  reshaped `[1, G, (C/G)*H, W]` with `axes = #[2, 3]` (`num_groups = G > 1`), followed by
+  channel-affine `mul scale → add bias`.
 - 1D `Conv` (3D FP16 and quantized/palettized): exact ANE NE Q15.16 FP16 1D convolution on 3D
-  `[1, Cin, Win]` input and 3D `[Cout, CinW, K]` (`1 ≤ K ≤ 8`) static FP16 weight via
-  `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]` lifting into `evalCoreConvVal` (`strides ∈ {[1], [2]}`,
-  `dilations = [1]`, `group ∈ {1, Cin}`, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER` padding,
-  optional 1D bias `[Cout]`), plus pointwise `K = 1` (`[Cout, Cin, 1]`, `strides = [1]`,
-  `group = 1`, `pads = [0, 0]`) dequantized/palettized 1D `Conv` via `evalCoreConvQuantVal`.
+  `[1, Cin, Win]` input and 3D `[Cout, CinW, K]` (`1 ≤ K ≤ 16`) static FP16 weight (`strides = [S]`
+  for `S ≥ 1`, `dilations = [1]`, `group ∈ {1, Cin}`, `NOTSET`/`VALID`/`SAME_UPPER`/`SAME_LOWER`
+  padding, optional 1D bias `[Cout]`): direct `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]` lifting for
+  `1 ≤ K ≤ 8, S ∈ {1, 2}`, and H-axis transposed `[1, Cin, Win, 1]` / `[Cout, CinW, K, 1]`
+  evaluation (plus strided `evalSlice` for `S ≥ 3`) when `9 ≤ K ≤ 16` or `S ≥ 3`; plus pointwise
+  `K = 1` (`[Cout, Cin, 1]`, `strides = [1]`, `group = 1`, `pads = [0, 0]`) dequantized/palettized
+  1D `Conv` via `evalCoreConvQuantVal`.
 - `Split` (opset ≥ 13): exact multi-output bit-preserving tensor split along normalized `axis`
   (default `0`) with static 1D `INT64` `split` input or equal splitting (opset `< 18` exact
   divisibility; opset `≥ 18` ceil-chunking requiring `num_outputs` when `split` is omitted),
@@ -1095,26 +1106,6 @@ def validateOnnxActShape (opName : String) (sh : List Nat) : Except String Tenso
   validateTensorDims d opName
   pure d
 
-/-- Evaluate one ONNX `Sigmoid` node under Vane's ANE-exact NE LUT FP16 semantics. -/
-def evalOnnxSigmoid (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
-  if nd.inputs.size != 1 || nd.outputs.size != 1 then
-    throw s!"evalOnnxNode: Sigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
-  if !nd.attributes.isEmpty then
-    throw s!"evalOnnxNode: Sigmoid expects 0 attributes, got {nd.attributes.size}"
-  let inName := nd.inputs[0]!
-  let outName := nd.outputs[0]!
-  if outName.isEmpty then
-    throw "evalOnnxNode: Sigmoid output name is empty"
-  if (onnxValEnvLookup env outName).isSome then
-    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
-  let some x := onnxValEnvLookup env inName
-    | throw s!"evalOnnxNode: unknown Sigmoid input tensor '{inName}'"
-  let _ ← validateOnnxActShape "Sigmoid" x.shape
-  let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
-  match evalCoreLutVal (.lut .sigmoid) x outTy with
-  | some [y] => pure ((outName, y) :: env)
-  | _ => throw s!"evalOnnxNode: Sigmoid evaluation failed for shape {x.shape}"
-
 /-- Parsed attributes for an ONNX `HardSigmoid` node. -/
 structure OnnxHardSigmoidAttrs where
   alpha : Float := 0.2
@@ -2051,6 +2042,32 @@ def evalOnnxCoreLutTensor (opName : String) (act : Lut.NeActSpec) (x : TensorVal
         throw s!"evalOnnxNode: {opName} unsupported input shape {x.shape}"
     | _ =>
       throw s!"evalOnnxNode: {opName} unsupported input shape {x.shape}"
+
+/-- Evaluate one ONNX `Sigmoid` node under Vane's ANE-exact NE LUT FP16 semantics,
+    supporting 4D `[1, C, H, W]`, 3D `[H, M, K]`, and 2D `[M, K]` tensors. -/
+def evalOnnxSigmoid (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Sigmoid expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Sigmoid expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Sigmoid output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Sigmoid input tensor '{inName}'"
+  let validAct ← pure (validateOnnxActShape "Sigmoid" x.shape)
+  match validAct with
+  | .ok _ =>
+    let outTy : TensorType := { shape := x.shape.toArray, dtype := .fp16 }
+    match evalCoreLutVal (.lut .sigmoid) x outTy with
+    | some [y] => pure ((outName, y) :: env)
+    | _ => throw s!"evalOnnxNode: Sigmoid evaluation failed for shape {x.shape}"
+  | .error _ =>
+    let y ← evalOnnxCoreLutTensor "Sigmoid" (.lut .sigmoid) x
+    pure ((outName, y) :: env)
 
 /-- Evaluate a single-input ANE PE unary op (`evalCoreUnaryVal`) on any supported 4D `[1, C, H, W]`,
     3D `[H, M, K]`, or 2D `[M, K]` FP16 tensor (lifting general 2D `[M, K]` with `M ≥ 2` to
@@ -3168,6 +3185,172 @@ def evalOnnxRmsNorm (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except St
   let y ← evalOnnxCoreBinaryTensor "RMSNormalization" .mul norm scale
   pure ((outName, y) :: env)
 
+/-- Evaluate one ONNX `Tanh` node (opset ≥ 6, 1 input `[X]`, 1 output `[Y]`, 0 attributes)
+    under Vane's ANE-exact NE LUT FP16 semantics (`evalCoreLutVal (.lut .tanh)`), supporting
+    4D `[1, C, H, W]`, 3D `[H, M, K]`, and 2D `[M, K]` tensors. -/
+def evalOnnxTanh (opset : Int) (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: Tanh requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Tanh expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Tanh expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Tanh output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env inName
+    | throw s!"evalOnnxNode: unknown Tanh input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Tanh" (.lut .tanh) x
+  pure ((outName, y) :: env)
+
+/-- Parsed attributes for an ONNX `GroupNormalization` node (opset ≥ 21). -/
+structure OnnxGroupNormAttrs where
+  numGroups : Nat := 0
+  hasNumGroups : Bool := false
+  epsilon : Float := 1e-5
+  hasEpsilon : Bool := false
+  stashType : Int := 1
+  hasStashType : Bool := false
+  deriving BEq, Inhabited
+
+/-- Parse and validate raw ONNX `GroupNormalization` attributes (required INT `num_groups ≥ 1`,
+    optional FLOAT `epsilon` default `1e-5`, optional INT `stash_type` default `1`). -/
+def parseOnnxGroupNormAttrsAux (acc : OnnxGroupNormAttrs) :
+    List OnnxAttribute → Except String OnnxGroupNormAttrs
+  | [] =>
+    if acc.hasNumGroups then .ok acc
+    else .error "GroupNormalization: missing required 'num_groups' attribute"
+  | a :: rest =>
+    match a.name with
+    | "num_groups" =>
+      if acc.hasNumGroups then .error "GroupNormalization: duplicate 'num_groups' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "GroupNormalization: 'num_groups' must have INT type"
+      else if a.i < 1 then .error s!"GroupNormalization: num_groups must be >= 1, got {a.i}"
+      else parseOnnxGroupNormAttrsAux { acc with numGroups := a.i.toNat, hasNumGroups := true } rest
+    | "epsilon" =>
+      if acc.hasEpsilon then .error "GroupNormalization: duplicate 'epsilon' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "GroupNormalization: 'epsilon' must have FLOAT type"
+      else parseOnnxGroupNormAttrsAux { acc with epsilon := a.f, hasEpsilon := true } rest
+    | "stash_type" =>
+      if acc.hasStashType then .error "GroupNormalization: duplicate 'stash_type' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "GroupNormalization: 'stash_type' must have INT type"
+      else if a.i != 1 then
+        .error s!"GroupNormalization: unsupported stash_type={a.i} (only 1 supported)"
+      else
+        parseOnnxGroupNormAttrsAux { acc with stashType := a.i, hasStashType := true } rest
+    | other =>
+      .error s!"GroupNormalization: unsupported attribute '{other}'"
+
+/-- Parse and validate ONNX `GroupNormalization` attributes, returning the parsed attributes
+    together with the canonical finite non-negative FP16 `epsilon` bits. -/
+def parseOnnxGroupNormAttrs (attrs : List OnnxAttribute) :
+    Except String (OnnxGroupNormAttrs × UInt16) := do
+  let gn ← parseOnnxGroupNormAttrsAux {} attrs
+  if gn.epsilon.isNaN || gn.epsilon.isInf || gn.epsilon < 0.0 then
+    throw s!"GroupNormalization: invalid epsilon {gn.epsilon}"
+  let epsBits := Float16.floatToF16CanonicalZero gn.epsilon
+  if !Float16.f16IsFinite epsBits then
+    throw s!"GroupNormalization: epsilon {gn.epsilon} overflows finite FP16"
+  pure (gn, epsBits)
+
+/-- Evaluate one ONNX `GroupNormalization` node (opset ≥ 21, 3 inputs `[X, scale, bias]`,
+    1 output `[Y]`) over 4D `[1, C, H, W]` or 3D `[1, C, T]` inputs with static 1D `[C]` FP16
+    `scale`/`bias` initializers via the exact ANE CoreIR 7-op normalization core followed by
+    channel-affine `mul scale → add bias`. -/
+def evalOnnxGroupNorm (opset : Int) (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv)
+    (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 21 then
+    throw s!"evalOnnxNode: GroupNormalization requires opset >= 21, got {opset}"
+  if nd.inputs.size != 3 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: GroupNormalization expects 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let (attrs, epsBits) ← parseOnnxGroupNormAttrs nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let biasName := nd.inputs[2]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: GroupNormalization output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown GroupNormalization input X '{xName}'"
+  if (onnxFp16InitLookup fp16Inits scaleName).isNone then
+    throw s!"evalOnnxNode: GroupNormalization scale '{scaleName}' must be a static FP16 initializer"
+  let some scale := onnxValEnvLookup env scaleName
+    | throw s!"evalOnnxNode: unknown GroupNormalization scale tensor '{scaleName}'"
+  if (onnxFp16InitLookup fp16Inits biasName).isNone then
+    throw s!"evalOnnxNode: GroupNormalization bias '{biasName}' must be a static FP16 initializer"
+  let some bias := onnxValEnvLookup env biasName
+    | throw s!"evalOnnxNode: unknown GroupNormalization bias tensor '{biasName}'"
+  let (is3D, c, h, w, x4) ←
+    match x.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: GroupNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, h, w, x)
+    | [1, c, t] =>
+      if c == 0 || t == 0 || c > 65535 || t > 65535 then
+        throw s!"evalOnnxNode: GroupNormalization 3D input dims out of range [1, {c}, {t}]"
+      match evalReshape #[1, c, 1, t] x with
+      | some x4 => pure (true, c, 1, t, x4)
+      | none => throw s!"evalOnnxNode: GroupNormalization 3D lift failed for shape {x.shape}"
+    | other =>
+      throw s!"evalOnnxNode: GroupNormalization expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+  if scale.shape != [c] then
+    throw s!"evalOnnxNode: GroupNormalization scale shape {scale.shape} != expected [{c}]"
+  if bias.shape != [c] then
+    throw s!"evalOnnxNode: GroupNormalization bias shape {bias.shape} != expected [{c}]"
+  let g := attrs.numGroups
+  if c % g != 0 then
+    throw s!"evalOnnxNode: GroupNormalization channel count {c} not divisible by num_groups={g}"
+  let gSize := c / g
+  if gSize == 0 then
+    throw s!"evalOnnxNode: GroupNormalization invalid group size 0 for C={c} num_groups={g}"
+  let norm ←
+    if g == 1 then
+      let mu ← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[1, 2, 3] 0 x4
+      let diff ← evalOnnxCoreBinaryTensor "GroupNormalization" .sub x4 mu
+      let sq ← evalOnnxCoreUnaryTensor "GroupNormalization" .square diff
+      let var ← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[1, 2, 3] 0 sq
+      let varEps ← evalOnnxCoreUnaryTensor "GroupNormalization" (.scalarAdd epsBits) var
+      let invStd ← evalOnnxCoreLutTensor "GroupNormalization" (.lut (.rsqrt 0.0)) varEps
+      let norm4 ← evalOnnxCoreBinaryTensor "GroupNormalization" .mul diff invStd
+      if is3D then
+        match evalReshape #[1, c, w] norm4 with
+        | some n3 => pure n3
+        | none => throw s!"evalOnnxNode: GroupNormalization unlift failed for {norm4.shape} -> [1, {c}, {w}]"
+      else
+        pure norm4
+    else
+      let gH := gSize * h
+      if gH > 65535 then
+        throw s!"evalOnnxNode: GroupNormalization grouped spatial dim gSize*H={gH} exceeds 65535"
+      if !(g <= 384 || (gH == 1 && w <= 512)) then
+        throw s!"evalOnnxNode: GroupNormalization num_groups={g} > 384 requires gSize*H=1 and W<=512, got gSize*H={gH} W={w}"
+      let some xG := evalReshape #[1, g, gH, w] x4
+        | throw s!"evalOnnxNode: GroupNormalization group reshape failed for {x4.shape} -> [1, {g}, {gH}, {w}]"
+      let mu ← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[2, 3] 0 xG
+      let diff ← evalOnnxCoreBinaryTensor "GroupNormalization" .sub xG mu
+      let sq ← evalOnnxCoreUnaryTensor "GroupNormalization" .square diff
+      let var ← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[2, 3] 0 sq
+      let varEps ← evalOnnxCoreUnaryTensor "GroupNormalization" (.scalarAdd epsBits) var
+      let invStd ← evalOnnxCoreLutTensor "GroupNormalization" (.lut (.rsqrt 0.0)) varEps
+      let normG ← evalOnnxCoreBinaryTensor "GroupNormalization" .mul diff invStd
+      match evalReshape x.shape.toArray normG with
+      | some n => pure n
+      | none => throw s!"evalOnnxNode: GroupNormalization ungroup reshape failed for {normG.shape} -> {x.shape}"
+  let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
+  let some scaleConst := evalReshape paramShape scale
+    | throw s!"evalOnnxNode: GroupNormalization scale reshape failed for {scale.shape} -> {paramShape.toList}"
+  let some biasConst := evalReshape paramShape bias
+    | throw s!"evalOnnxNode: GroupNormalization bias reshape failed for {bias.shape} -> {paramShape.toList}"
+  let scaled ← evalOnnxCoreBinaryTensor "GroupNormalization" .mul norm scaleConst
+  let y ← evalOnnxCoreBinaryTensor "GroupNormalization" .add scaled biasConst
+  pure ((outName, y) :: env)
+
 -- ============================================================================
 -- 9. 1D Convolution & Shape/Split Operator Semantics (1D `Conv`, `Split`, `Unsqueeze`, `Squeeze`)
 -- ============================================================================
@@ -3184,7 +3367,8 @@ structure OnnxConv1DAttrs where
   deriving Repr, BEq, Inhabited
 
 /-- Parse and validate all attributes of an ONNX 1D `Conv` node (rejecting unknown, duplicate,
-    wrong-typed, or unsupported attribute values such as non-unit dilations or strides ∉ {1, 2}). -/
+    wrong-typed, or unsupported attribute values such as non-unit dilations or non-positive
+    strides/kernel sizes/groups). -/
 def parseOnnxConv1DAttrsAux : List OnnxAttribute → OnnxConv1DAttrs → Except String OnnxConv1DAttrs
   | [], acc => .ok acc
   | a :: rest, acc =>
@@ -3212,7 +3396,7 @@ def parseOnnxConv1DAttrsAux : List OnnxAttribute → OnnxConv1DAttrs → Except 
       else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'strides' must have INTS type"
       else match a.ints.toList with
         | [s] =>
-          if s != 1 && s != 2 then .error s!"Conv1D: unsupported strides [{s}] (only [1] or [2] supported)"
+          if s <= 0 then .error s!"Conv1D: non-positive strides [{s}]"
           else parseOnnxConv1DAttrsAux rest { acc with stride? := some s.toNat }
         | _ => .error s!"Conv1D: 1D strides expected 1 int, got {a.ints.size}"
     | "pads" =>
@@ -3338,9 +3522,141 @@ def unliftOnnxTensorVal4DTo1D (cout wout : Nat) (y4 : TensorVal UInt16) : Option
   else
     none
 
+/-- Resolved static geometry for an extended 3D ONNX 1D-`Conv` node (`9 ≤ K ≤ 16` or `S ≥ 3`),
+    evaluated along the H axis (`kh = K, kw = 1`) via `[0, 1, 3, 2]` transpose and optional
+    strided slice when `S ≥ 3`. -/
+structure ResolvedOnnxConv1DExtended where
+  k : Nat
+  stride : Nat
+  pl : Nat
+  pr : Nat
+  groups : Nat
+  hout : Nat
+  hfull : Nat
+  outShape : List Nat
+  deriving Repr, BEq, Inhabited
+
+/-- Resolve and validate extended 3D ONNX 1D-`Conv` geometry (`1 ≤ K ≤ 16`, `S ≥ 1`,
+    `(9 ≤ K ≤ 16) ∨ S ≥ 3`, `group ∈ {1, Cin}`) by mapping the 1D spatial axis onto 4D H
+    (`[1, Cin, Win, 1] * [Cout, CinW, K, 1]`) and validating `checkCoreConvGeom?`. -/
+def resolveOnnxConv1DExtended (attrs : OnnxConv1DAttrs) (xSh wSh : List Nat)
+    (bSh? : Option (List Nat)) : Except String ResolvedOnnxConv1DExtended := do
+  match xSh, wSh with
+  | [1, cin, win], [cout, cinW, k] =>
+    if cin == 0 || win == 0 || cout == 0 || cinW == 0 || k == 0 || k > 16 then
+      throw s!"Conv1D: invalid tensor dimensions x={xSh} w={wSh} (require positive dims and 1 <= K <= 16)"
+    if cin > 65535 || win > 65535 || cout > 65535 then
+      throw s!"Conv1D: tensor dimensions exceed 65535 x={xSh} w={wSh}"
+    if let some kA := attrs.kernelShape? then
+      if kA != k then
+        throw s!"Conv1D: kernel_shape [{kA}] != weight spatial dim [{k}]"
+    let groups := attrs.group?.getD 1
+    if !(groups == 1 || (groups == cin && cout == cin && cin > 1)) ||
+       cin % groups != 0 || cout % groups != 0 || cinW != cin / groups then
+      throw s!"Conv1D: invalid channel/group geometry cin={cin} cout={cout} cinW={cinW} group={groups}"
+    if let some bSh := bSh? then
+      if bSh != [cout] then
+        throw s!"Conv1D: bias shape {bSh} != expected [{cout}]"
+    let s := attrs.stride?.getD 1
+    if s == 0 then
+      throw s!"Conv1D: non-positive stride {s}"
+    if !((9 <= k && k <= 16) || s >= 3) then
+      throw s!"Conv1D: extended path requires 9 <= K <= 16 or stride >= 3, got k={k} s={s}"
+    let (pl, pr) ←
+      if attrs.autoPad == "NOTSET" then
+        pure (attrs.pads?.getD (0, 0))
+      else if attrs.pads?.isSome then
+        throw s!"Conv1D: cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
+      else if attrs.autoPad == "VALID" then
+        pure (0, 0)
+      else
+        let ow := (win + s - 1) / s
+        let padW := ((ow - 1) * s + k) - win
+        if attrs.autoPad == "SAME_UPPER" then
+          let pl := padW / 2
+          pure (pl, padW - pl)
+        else
+          let pr := padW / 2
+          pure (padW - pr, pr)
+    if pl >= k || pr >= k then
+      throw s!"Conv1D: pads [{pl}, {pr}] must be strictly less than kernel size {k}"
+    if win + pl + pr < k then
+      throw s!"Conv1D: padded input ({win}+{pl}+{pr}) smaller than kernel ({k})"
+    let hout := (win + pl + pr - k) / s + 1
+    let hfull := win + pl + pr - k + 1
+    if hout == 0 || hout > 65535 then
+      throw s!"Conv1D: output length {hout} out of range [1, 65535]"
+    if s >= 3 && (hfull == 0 || hfull > 65535) then
+      throw s!"Conv1D: stride-1 intermediate length {hfull} out of range [1, 65535]"
+    let convH := if s >= 3 then hfull else hout
+    let convSy := if s >= 3 then 1 else s
+    let inShT := [1, cin, win, 1]
+    let outShT := [1, cout, convH, 1]
+    let outSh3 := [1, cout, hout]
+    let padsH := #[pl, 0, pr, 0]
+    let some inDT := logicalToDims? inShT
+      | throw s!"Conv1D: unsupported transposed input shape {inShT}"
+    let some outDT := logicalToDims? outShT
+      | throw s!"Conv1D: unsupported transposed output shape {outShT}"
+    let some (_, _, isDw) := checkCoreConvGeom? inDT outDT k 1 convSy 1 padsH groups
+      | throw s!"Conv1D: unsupported ANE NE extended conv geometry in={xSh} out={outSh3} k={k} s={s} pads=[{pl},{pr}] group={groups}"
+    let expectedCinW := if isDw then 1 else cin
+    if cinW != expectedCinW then
+      throw s!"Conv1D: weight input channels {cinW} != expected {expectedCinW} (isDw={isDw})"
+    pure {
+      k := k
+      stride := s
+      pl := pl
+      pr := pr
+      groups := groups
+      hout := hout
+      hfull := hfull
+      outShape := outSh3
+    }
+  | _, _ =>
+    throw s!"Conv1D: expected 3D batch-1 input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={xSh} w={wSh}"
+
+/-- Evaluate one extended FP16 3D ONNX 1D-`Conv` node (`9 ≤ K ≤ 16` or `S ≥ 3`) by lifting
+    `[1, Cin, Win] → [1, Cin, 1, Win]`, transposing `[0, 1, 3, 2]` to `[1, Cin, Win, 1]`,
+    evaluating `evalCoreConvVal` along H (`kh = K, kw = 1`, followed by strided `evalSlice` when
+    `S ≥ 3`), and transposing/reshaping back to `[1, Cout, Hout]`. -/
+def evalOnnxConv1DExtended (attrs : OnnxConv1DAttrs) (cin win cout cinW : Nat)
+    (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16)) (outName : String)
+    (env : OnnxValEnv) : Except String OnnxValEnv := do
+  let rc ← resolveOnnxConv1DExtended attrs x.shape w.shape (b?.map (·.shape))
+  let some x4 := evalReshape #[1, cin, 1, win] x
+    | throw s!"evalOnnxNode: Conv1D extended lift failed for {x.shape} -> [1, {cin}, 1, {win}]"
+  let some xT := evalTranspose #[0, 1, 3, 2] x4
+    | throw s!"evalOnnxNode: Conv1D extended input transpose failed for {x4.shape}"
+  let some w4 := evalReshape #[cout, cinW, rc.k, 1] w
+    | throw s!"evalOnnxNode: Conv1D extended weight reshape failed for {w.shape} -> [{cout}, {cinW}, {rc.k}, 1]"
+  let yT ←
+    if rc.stride == 1 || rc.stride == 2 then
+      let outTyT : TensorType := { shape := #[1, cout, rc.hout, 1], dtype := .fp16 }
+      match evalCoreConvVal rc.k 1 rc.stride 1 #[rc.pl, 0, rc.pr, 0] rc.groups .none xT w4 b? outTyT with
+      | some [yt] => pure yt
+      | _ => throw s!"evalOnnxNode: Conv1D extended evaluation failed for geometry {x.shape} * {w.shape} -> {rc.outShape}"
+    else
+      let outTyFull : TensorType := { shape := #[1, cout, rc.hfull, 1], dtype := .fp16 }
+      match evalCoreConvVal rc.k 1 1 1 #[rc.pl, 0, rc.pr, 0] rc.groups .none xT w4 b? outTyFull with
+      | some [yFull] =>
+        let beg := #[0, 0, 0, 0]
+        let en := #[1, cout, (rc.hout - 1) * rc.stride + 1, 1]
+        let st := #[1, 1, rc.stride, 1]
+        match evalSlice beg en st yFull with
+        | some yt => pure yt
+        | none => throw s!"evalOnnxNode: Conv1D extended strided slice failed for {yFull.shape} stride={rc.stride}"
+      | _ => throw s!"evalOnnxNode: Conv1D extended stride-1 evaluation failed for geometry {x.shape} * {w.shape} -> {rc.outShape}"
+  let some y4 := evalTranspose #[0, 1, 3, 2] yT
+    | throw s!"evalOnnxNode: Conv1D extended output transpose failed for {yT.shape}"
+  let some y := evalReshape #[1, cout, rc.hout] y4
+    | throw s!"evalOnnxNode: Conv1D extended unlift failed for {y4.shape} -> [1, {cout}, {rc.hout}]"
+  pure ((outName, y) :: env)
+
 /-- Evaluate one FP16 3D ONNX 1D-`Conv` node (`[1, Cin, Win] * [Cout, CinW, K] -> [1, Cout, Wout]`)
-    by lifting to `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]`, evaluating via `evalCoreConvVal`,
-    and unlifting back to 3D `[1, Cout, Wout]`. -/
+    by lifting to `[1, Cin, 1, Win]` / `[Cout, CinW, 1, K]` for `1 ≤ K ≤ 8, S ∈ {1, 2}` and
+    falling through to H-axis transposed evaluation (plus strided slice when `S ≥ 3`) for
+    `9 ≤ K ≤ 16` or `S ≥ 3`. -/
 def evalOnnxConv1D (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv) (nd : OnnxNode) :
     Except String OnnxValEnv := do
   if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
@@ -3371,17 +3687,24 @@ def evalOnnxConv1D (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv) (nd : Onnx
   let attrs ← parseOnnxConv1DAttrs nd.attributes.toList
   match hX : x.shape, hW : w.shape with
   | [1, cin, win], [cout, cinW, k] =>
-    let rc ← resolveOnnxConv1D attrs x.shape w.shape (b?.map (·.shape))
-    let x4 := liftOnnxTensorVal1DTo4D cin win x hX
-    let w4 := liftOnnxWeight1DTo4D cout cinW k w hW
-    let outTy4 : TensorType := { shape := #[1, cout, 1, rc.wout], dtype := .fp16 }
-    match evalCoreConvVal 1 rc.k 1 rc.sx rc.pads rc.groups .none x4 w4 b? outTy4 with
-    | some [y4] =>
-      match unliftOnnxTensorVal4DTo1D cout rc.wout y4 with
-      | some y => pure ((outName, y) :: env)
-      | none => throw s!"evalOnnxNode: Conv1D output unlift shape mismatch {y4.shape} != [1, {cout}, 1, {rc.wout}]"
-    | _ =>
-      throw s!"evalOnnxNode: Conv1D evaluation failed for geometry {x.shape} * {w.shape} -> {rc.outShape}"
+    match resolveOnnxConv1D attrs x.shape w.shape (b?.map (·.shape)) with
+    | .ok rc =>
+      let x4 := liftOnnxTensorVal1DTo4D cin win x hX
+      let w4 := liftOnnxWeight1DTo4D cout cinW k w hW
+      let outTy4 : TensorType := { shape := #[1, cout, 1, rc.wout], dtype := .fp16 }
+      match evalCoreConvVal 1 rc.k 1 rc.sx rc.pads rc.groups .none x4 w4 b? outTy4 with
+      | some [y4] =>
+        match unliftOnnxTensorVal4DTo1D cout rc.wout y4 with
+        | some y => pure ((outName, y) :: env)
+        | none => throw s!"evalOnnxNode: Conv1D output unlift shape mismatch {y4.shape} != [1, {cout}, 1, {rc.wout}]"
+      | _ =>
+        throw s!"evalOnnxNode: Conv1D evaluation failed for geometry {x.shape} * {w.shape} -> {rc.outShape}"
+    | .error fastErr =>
+      let s := attrs.stride?.getD 1
+      if (9 <= k && k <= 16) || s >= 3 then
+        evalOnnxConv1DExtended attrs cin win cout cinW x w b? outName env
+      else
+        throw fastErr
   | _, _ =>
     throw s!"evalOnnxNode: Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={x.shape} w={w.shape}"
 
@@ -3814,6 +4137,9 @@ def evalOnnxNode (opset : Int) (fp16Inits : List OnnxInitSpec)
   | "Sigmoid" =>
     let env' ← evalOnnxSigmoid env nd
     pure (env', int64Inits, deqEnv)
+  | "Tanh" =>
+    let env' ← evalOnnxTanh opset env nd
+    pure (env', int64Inits, deqEnv)
   | "HardSigmoid" =>
     let env' ← evalOnnxHardSigmoid env nd
     pure (env', int64Inits, deqEnv)
@@ -3903,6 +4229,9 @@ def evalOnnxNode (opset : Int) (fp16Inits : List OnnxInitSpec)
     pure (env', int64Inits, deqEnv)
   | "RMSNormalization" =>
     let env' ← evalOnnxRmsNorm opset env nd
+    pure (env', int64Inits, deqEnv)
+  | "GroupNormalization" =>
+    let env' ← evalOnnxGroupNorm opset fp16Inits env nd
     pure (env', int64Inits, deqEnv)
   | "MaxPool" =>
     let env' ← evalOnnxPool "MaxPool" .max env nd

@@ -179,6 +179,101 @@ private def materializeEnvPrefix : Nat → OnnxValEnv → OnnxValEnv
   | n + 1, (nm, tv) :: rest => (nm, materializeTensorVal tv) :: materializeEnvPrefix n rest
   | _ + 1, [] => []
 
+/-- Exact memoized step for `GroupNormalization`: runs the exact pinned spec sub-operations
+    from `evalOnnxGroupNorm` while materializing intermediate `TensorVal` closures (`O(N)` instead
+    of `O(N^3)` when `G = 1` reduces over large `[1, C, T]` tensors such as `[1, 288, 8]`). -/
+private def evalOnnxGroupNormMemoized (opset : Int) (fp16Inits : List OnnxInitSpec)
+    (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 21 then
+    throw s!"evalOnnxNode: GroupNormalization requires opset >= 21, got {opset}"
+  if nd.inputs.size != 3 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: GroupNormalization expects 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let (attrs, epsBits) ← parseOnnxGroupNormAttrs nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let biasName := nd.inputs[2]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: GroupNormalization output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown GroupNormalization input X '{xName}'"
+  if (onnxFp16InitLookup fp16Inits scaleName).isNone then
+    throw s!"evalOnnxNode: GroupNormalization scale '{scaleName}' must be a static FP16 initializer"
+  let some scale := onnxValEnvLookup env scaleName
+    | throw s!"evalOnnxNode: unknown GroupNormalization scale tensor '{scaleName}'"
+  if (onnxFp16InitLookup fp16Inits biasName).isNone then
+    throw s!"evalOnnxNode: GroupNormalization bias '{biasName}' must be a static FP16 initializer"
+  let some bias := onnxValEnvLookup env biasName
+    | throw s!"evalOnnxNode: unknown GroupNormalization bias tensor '{biasName}'"
+  let (is3D, c, h, w, x4) ←
+    match x.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: GroupNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, h, w, materializeTensorVal x)
+    | [1, c, t] =>
+      if c == 0 || t == 0 || c > 65535 || t > 65535 then
+        throw s!"evalOnnxNode: GroupNormalization 3D input dims out of range [1, {c}, {t}]"
+      match evalReshape #[1, c, 1, t] x with
+      | some x4 => pure (true, c, 1, t, materializeTensorVal x4)
+      | none => throw s!"evalOnnxNode: GroupNormalization 3D lift failed for shape {x.shape}"
+    | other =>
+      throw s!"evalOnnxNode: GroupNormalization expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+  if scale.shape != [c] then
+    throw s!"evalOnnxNode: GroupNormalization scale shape {scale.shape} != expected [{c}]"
+  if bias.shape != [c] then
+    throw s!"evalOnnxNode: GroupNormalization bias shape {bias.shape} != expected [{c}]"
+  let g := attrs.numGroups
+  if c % g != 0 then
+    throw s!"evalOnnxNode: GroupNormalization channel count {c} not divisible by num_groups={g}"
+  let gSize := c / g
+  if gSize == 0 then
+    throw s!"evalOnnxNode: GroupNormalization invalid group size 0 for C={c} num_groups={g}"
+  let norm ←
+    if g == 1 then
+      let mu := materializeTensorVal (← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[1, 2, 3] 0 x4)
+      let diff := materializeTensorVal (← evalOnnxCoreBinaryTensor "GroupNormalization" .sub x4 mu)
+      let sq := materializeTensorVal (← evalOnnxCoreUnaryTensor "GroupNormalization" .square diff)
+      let var := materializeTensorVal (← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[1, 2, 3] 0 sq)
+      let varEps := materializeTensorVal (← evalOnnxCoreUnaryTensor "GroupNormalization" (.scalarAdd epsBits) var)
+      let invStd := materializeTensorVal (← evalOnnxCoreLutTensor "GroupNormalization" (.lut (.rsqrt 0.0)) varEps)
+      let norm4 := materializeTensorVal (← evalOnnxCoreBinaryTensor "GroupNormalization" .mul diff invStd)
+      if is3D then
+        match evalReshape #[1, c, w] norm4 with
+        | some n3 => pure n3
+        | none => throw s!"evalOnnxNode: GroupNormalization unlift failed for {norm4.shape} -> [1, {c}, {w}]"
+      else
+        pure norm4
+    else
+      let gH := gSize * h
+      if gH > 65535 then
+        throw s!"evalOnnxNode: GroupNormalization grouped spatial dim gSize*H={gH} exceeds 65535"
+      if !(g <= 384 || (gH == 1 && w <= 512)) then
+        throw s!"evalOnnxNode: GroupNormalization num_groups={g} > 384 requires gSize*H=1 and W<=512, got gSize*H={gH} W={w}"
+      let some xG := evalReshape #[1, g, gH, w] x4
+        | throw s!"evalOnnxNode: GroupNormalization group reshape failed for {x4.shape} -> [1, {g}, {gH}, {w}]"
+      let xGm := materializeTensorVal xG
+      let mu := materializeTensorVal (← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[2, 3] 0 xGm)
+      let diff := materializeTensorVal (← evalOnnxCoreBinaryTensor "GroupNormalization" .sub xGm mu)
+      let sq := materializeTensorVal (← evalOnnxCoreUnaryTensor "GroupNormalization" .square diff)
+      let var := materializeTensorVal (← evalOnnxCoreReduceTensor "GroupNormalization" .mean #[2, 3] 0 sq)
+      let varEps := materializeTensorVal (← evalOnnxCoreUnaryTensor "GroupNormalization" (.scalarAdd epsBits) var)
+      let invStd := materializeTensorVal (← evalOnnxCoreLutTensor "GroupNormalization" (.lut (.rsqrt 0.0)) varEps)
+      let normG := materializeTensorVal (← evalOnnxCoreBinaryTensor "GroupNormalization" .mul diff invStd)
+      match evalReshape x.shape.toArray normG with
+      | some n => pure n
+      | none => throw s!"evalOnnxNode: GroupNormalization ungroup reshape failed for {normG.shape} -> {x.shape}"
+  let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
+  let some scaleConst := evalReshape paramShape scale
+    | throw s!"evalOnnxNode: GroupNormalization scale reshape failed for {scale.shape} -> {paramShape.toList}"
+  let some biasConst := evalReshape paramShape bias
+    | throw s!"evalOnnxNode: GroupNormalization bias reshape failed for {bias.shape} -> {paramShape.toList}"
+  let scaled := materializeTensorVal (← evalOnnxCoreBinaryTensor "GroupNormalization" .mul norm scaleConst)
+  let y ← evalOnnxCoreBinaryTensor "GroupNormalization" .add scaled biasConst
+  pure ((outName, y) :: env)
+
 /-- Exact memoized driver for `evalOnnxNode`: runs the exact pinned spec functions
     (`parseOnnx`, `extractDefaultOnnxOpset`, `extractOnnxAllInitSpecsWithQuant`,
     `extractOnnxInputSpecs`, `buildOnnxInputEnv`, `buildOnnxInitEnv`, `evalOnnxNode`,
@@ -200,7 +295,15 @@ private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
   let mut deqEnv : OnnxDeqWeightMap := []
   for nd in g.nodes do
     let (env', int64Inits', deqEnv') ←
-      evalOnnxNode opset initSpecs.toList quantInits int64Inits deqEnv env nd
+      if nd.opType == "GroupNormalization" then do
+        if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+          throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+        checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+        checkOutputsDisjointFromQuant quantInits nd.outputs.toList
+        checkOutputsDisjointFromDeq deqEnv nd.outputs.toList
+        pure (← evalOnnxGroupNormMemoized opset initSpecs.toList env nd, int64Inits, deqEnv)
+      else
+        evalOnnxNode opset initSpecs.toList quantInits int64Inits deqEnv env nd
     env :=
       if env'.length > env.length then
         materializeEnvPrefix (env'.length - env.length) env'

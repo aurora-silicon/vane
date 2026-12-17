@@ -859,6 +859,16 @@ func TestParseNormalizerValidation(t *testing.T) {
 		{"null", true, nil, false},
 		{"nfc", true, map[string]any{"type": "NFC"}, true},
 		{"empty_sequence", true, map[string]any{"type": "Sequence", "normalizers": []any{}}, false},
+		{"standalone_prepend", true, map[string]any{"type": "Prepend", "prepend": "▁"}, false},
+		{"standalone_replace", true, map[string]any{"type": "Replace", "pattern": map[string]any{"String": " "}, "content": "▁"}, false},
+		{"sentencepiece_sequence_with_nfc", true, map[string]any{
+			"type": "Sequence",
+			"normalizers": []any{
+				map[string]any{"type": "NFC"},
+				map[string]any{"type": "Prepend", "prepend": "▁"},
+				map[string]any{"type": "Replace", "pattern": map[string]any{"String": " "}, "content": "▁"},
+			},
+		}, true},
 		{"nested_sequence_nfc", true, map[string]any{
 			"type": "Sequence",
 			"normalizers": []any{
@@ -890,7 +900,9 @@ func TestParseNormalizerValidation(t *testing.T) {
 		{"standalone_nfd", map[string]any{"type": "NFD"}, `"NFD"`},
 		{"standalone_nfkc", map[string]any{"type": "NFKC"}, `"NFKC"`},
 		{"standalone_nfkd", map[string]any{"type": "NFKD"}, `"NFKD"`},
-		{"standalone_replace", map[string]any{"type": "Replace", "pattern": map[string]any{"String": "a"}, "content": "b"}, `"Replace"`},
+		{"replace_regex_pattern", map[string]any{"type": "Replace", "pattern": map[string]any{"Regex": `\s+`}, "content": " "}, `regex`},
+		{"replace_empty_string_pattern", map[string]any{"type": "Replace", "pattern": map[string]any{"String": ""}, "content": "x"}, `non-empty`},
+		{"replace_missing_pattern", map[string]any{"type": "Replace", "content": "x"}, `missing pattern`},
 		{"missing_type", map[string]any{}, `unsupported normalizer type ""`},
 		{"sequence_nfc_then_lowercase", map[string]any{
 			"type": "Sequence",
@@ -929,5 +941,542 @@ func TestParseNormalizerValidation(t *testing.T) {
 				t.Fatalf("Parse(%s): error %q does not mention %q", tc.name, err.Error(), tc.wantSub)
 			}
 		})
+	}
+}
+
+func makeSentencePieceTestTokenizer(t *testing.T, pairMerges bool, withNFC bool, useMetaspace bool) *Tokenizer {
+	t.Helper()
+	vocab := map[string]int32{
+		"<unk>": 0,
+		"<s>":   1,
+		"</s>":  2,
+	}
+	nextID := int32(3)
+	for b := 0; b < 256; b++ {
+		vocab[byteFallbackStr[b]] = nextID
+		nextID++
+	}
+	baseTokens := []string{
+		"▁",
+		"H", "e", "l", "o", "w", "r", "d", "c", "a", "f", "é", ",", "!", "?", ".", "1", "2", "3", "0", "'", "s",
+		"He", "ll", "lo", "Hel", "Hell", "Hello",
+		"▁H", "▁He", "▁Hel", "▁Hell", "▁Hello",
+		"▁w", "▁wo", "▁wor", "▁worl", "▁world",
+		"▁c", "▁ca", "▁caf", "▁café",
+		"▁1", "▁12", "▁123",
+	}
+	for _, tok := range baseTokens {
+		if _, ok := vocab[tok]; !ok {
+			vocab[tok] = nextID
+			nextID++
+		}
+	}
+
+	mergePairs := [][2]string{
+		{"▁", "H"},
+		{"▁H", "e"},
+		{"▁He", "l"},
+		{"▁Hel", "l"},
+		{"▁Hell", "o"},
+		{"▁", "w"},
+		{"▁w", "o"},
+		{"▁wo", "r"},
+		{"▁wor", "l"},
+		{"▁worl", "d"},
+		{"▁", "c"},
+		{"▁c", "a"},
+		{"▁ca", "f"},
+		{"▁caf", "é"},
+		{"▁", "1"},
+		{"▁1", "2"},
+		{"▁12", "3"},
+	}
+
+	var merges any
+	if pairMerges {
+		merges = mergePairs
+	} else {
+		strMerges := make([]string, len(mergePairs))
+		for i, p := range mergePairs {
+			strMerges[i] = p[0] + " " + p[1]
+		}
+		merges = strMerges
+	}
+
+	var normalizer any
+	var preTok any
+	if useMetaspace {
+		if withNFC {
+			normalizer = map[string]any{"type": "NFC"}
+		}
+		preTok = map[string]any{
+			"type":           "Metaspace",
+			"replacement":    "▁",
+			"prepend_scheme": "always",
+		}
+	} else {
+		norms := []any{}
+		if withNFC {
+			norms = append(norms, map[string]any{"type": "NFC"})
+		}
+		norms = append(norms,
+			map[string]any{"type": "Prepend", "prepend": "▁"},
+			map[string]any{"type": "Replace", "pattern": map[string]any{"String": " "}, "content": "▁"},
+		)
+		normalizer = map[string]any{
+			"type":        "Sequence",
+			"normalizers": norms,
+		}
+		preTok = nil
+	}
+
+	doc := map[string]any{
+		"version": "1.0",
+		"added_tokens": []any{
+			map[string]any{"id": int32(0), "content": "<unk>", "normalized": false, "special": true},
+			map[string]any{"id": int32(1), "content": "<s>", "normalized": false, "special": true},
+			map[string]any{"id": int32(2), "content": "</s>", "normalized": false, "special": true},
+		},
+		"normalizer":    normalizer,
+		"pre_tokenizer": preTok,
+		"decoder": map[string]any{
+			"type": "Sequence",
+			"decoders": []any{
+				map[string]any{"type": "Replace", "pattern": map[string]any{"String": "▁"}, "content": " "},
+				map[string]any{"type": "ByteFallback"},
+				map[string]any{"type": "Fuse"},
+				map[string]any{"type": "Strip", "content": " ", "start": 1, "stop": 0},
+			},
+		},
+		"model": map[string]any{
+			"type":          "BPE",
+			"unk_token":     "<unk>",
+			"fuse_unk":      true,
+			"byte_fallback": true,
+			"vocab":         vocab,
+			"merges":        merges,
+		},
+	}
+
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal sentencepiece tokenizer: %v", err)
+	}
+	tok, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse sentencepiece tokenizer: %v", err)
+	}
+	return tok
+}
+
+func TestSentencePieceBPEEncodeDecodeAndStream(t *testing.T) {
+	tokStr := makeSentencePieceTestTokenizer(t, false, false, false)
+	tokArr := makeSentencePieceTestTokenizer(t, true, false, false)
+	tokNFC := makeSentencePieceTestTokenizer(t, false, true, false)
+	tokMeta := makeSentencePieceTestTokenizer(t, false, false, true)
+
+	// String vs array merges must produce identical encodings.
+	samples := []string{
+		"Hello, world!",
+		"Hello world 123",
+		"café",
+		"Hello 🚀🌍😀!",
+		"line1\nline2\t!",
+		" ",
+		"  Hello  ",
+		"😀",
+	}
+	for _, s := range samples {
+		ids1 := tokStr.Encode(s)
+		ids2 := tokArr.Encode(s)
+		if !reflect.DeepEqual(ids1, ids2) {
+			t.Fatalf("SentencePiece merge format mismatch on %q: %v vs %v", s, ids1, ids2)
+		}
+		if got := tokStr.Decode(ids1, true); got != s {
+			t.Fatalf("SentencePiece Decode(%q) = %q (ids=%v)", s, got, ids1)
+		}
+		// StreamDecoder must match Decode identically, with zero U+FFFD on valid UTF-8.
+		sd := tokStr.NewStreamDecoder(true)
+		var streamed strings.Builder
+		for _, id := range ids1 {
+			chunk := sd.Push(id)
+			if strings.ContainsRune(chunk, '\uFFFD') {
+				t.Fatalf("StreamDecoder emitted replacement rune on %q (id=%d, chunk=%q)", s, id, chunk)
+			}
+			streamed.WriteString(chunk)
+		}
+		streamed.WriteString(sd.Flush())
+		if streamed.String() != s {
+			t.Fatalf("StreamDecoder(%q) = %q, want %q", s, streamed.String(), s)
+		}
+		// Metaspace round-trip on non-empty words.
+		if s != " " && s != "  Hello  " {
+			mIDs := tokMeta.Encode(s)
+			if got := tokMeta.Decode(mIDs, true); got != s {
+				t.Fatalf("Metaspace round-trip(%q) = %q (ids=%v)", s, got, mIDs)
+			}
+		}
+	}
+
+	// Verify exact byte fallback tokens for 4-byte emoji "😀" (F0 9F 98 80).
+	emojiIDs := tokStr.Encode("😀")
+	spID, _ := tokStr.TokenToID("▁")
+	b0, _ := tokStr.TokenToID("<0xF0>")
+	b1, _ := tokStr.TokenToID("<0x9F>")
+	b2, _ := tokStr.TokenToID("<0x98>")
+	b3, _ := tokStr.TokenToID("<0x80>")
+	wantEmojiIDs := []int32{spID, b0, b1, b2, b3}
+	if !reflect.DeepEqual(emojiIDs, wantEmojiIDs) {
+		t.Fatalf("Encode(\"😀\") = %v, want %v", emojiIDs, wantEmojiIDs)
+	}
+
+	// Verify streaming UTF-8 assembly across <0xF0><0x9F><0x98><0x80> preceded by <s> and ▁.
+	sd := tokStr.NewStreamDecoder(true)
+	if c := sd.Push(1); c != "" { // <s> skipped
+		t.Fatalf("Push(<s>) = %q, want empty", c)
+	}
+	if c := sd.Push(spID); c != "" { // leading space stripped by Strip(start=1)
+		t.Fatalf("Push(▁) = %q, want empty", c)
+	}
+	for i, bid := range []int32{b0, b1, b2} {
+		if c := sd.Push(bid); c != "" {
+			t.Fatalf("Push(byte %d) = %q, want empty while UTF-8 incomplete", i, c)
+		}
+	}
+	if c := sd.Push(b3); c != "😀" {
+		t.Fatalf("Push(byte 3) = %q, want \"😀\"", c)
+	}
+	if c := sd.Push(2); c != "" { // </s> skipped
+		t.Fatalf("Push(</s>) = %q, want empty", c)
+	}
+	if c := sd.Flush(); c != "" {
+		t.Fatalf("Flush() = %q, want empty", c)
+	}
+
+	// Verify Reset restores Strip(start=1) state cleanly.
+	sd.Reset()
+	helloID, _ := tokStr.TokenToID("▁Hello")
+	if c := sd.Push(helloID); c != "Hello" {
+		t.Fatalf("after Reset, Push(▁Hello) = %q, want \"Hello\"", c)
+	}
+
+	// Special tokens: skipSpecial=true vs skipSpecial=false.
+	spText := "<s>Hello, world!</s>"
+	spEnc := tokStr.Encode(spText)
+	if spEnc[0] != 1 || spEnc[len(spEnc)-1] != 2 {
+		t.Fatalf("Encode(%q) = %v, want leading 1 and trailing 2", spText, spEnc)
+	}
+	if got := tokStr.Decode(spEnc, true); got != "Hello, world!" {
+		t.Fatalf("Decode(skipSpecial=true) = %q, want \"Hello, world!\"", got)
+	}
+	if got := tokStr.Decode(spEnc, false); got != "<s> Hello, world!</s>" {
+		t.Fatalf("Decode(skipSpecial=false) = %q, want \"<s> Hello, world!</s>\"", got)
+	}
+
+	// NFC + SentencePiece Sequence: NFD "cafe\u0301" normalizes to NFC "café" -> single merged token ▁café.
+	cafeID, _ := tokNFC.TokenToID("▁café")
+	if got := tokNFC.Encode("cafe\u0301"); !reflect.DeepEqual(got, []int32{cafeID}) {
+		t.Fatalf("NFC+SP Encode(\"cafe\\u0301\") = %v, want [%d]", got, cafeID)
+	}
+}
+
+func TestPreTokenizerAndDecoderFailClosedValidation(t *testing.T) {
+	vocab := buildByteVocab()
+	makeRaw := func(extra map[string]any) []byte {
+		t.Helper()
+		doc := map[string]any{
+			"version": "1.0",
+			"model": map[string]any{
+				"type":   "BPE",
+				"vocab":  vocab,
+				"merges": []any{},
+			},
+		}
+		for k, v := range extra {
+			doc[k] = v
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return raw
+	}
+
+	rejectCases := []struct {
+		name    string
+		extra   map[string]any
+		wantSub string
+	}{
+		{
+			name:    "unsupported_pre_tokenizer",
+			extra:   map[string]any{"pre_tokenizer": map[string]any{"type": "Whitespace"}},
+			wantSub: `"Whitespace"`,
+		},
+		{
+			name: "unsupported_nested_pre_tokenizer",
+			extra: map[string]any{"pre_tokenizer": map[string]any{
+				"type":          "Sequence",
+				"pretokenizers": []any{map[string]any{"type": "BertPreTokenizer"}},
+			}},
+			wantSub: `"BertPreTokenizer"`,
+		},
+		{
+			name: "invalid_metaspace_prepend_scheme",
+			extra: map[string]any{"pre_tokenizer": map[string]any{
+				"type":           "Metaspace",
+				"prepend_scheme": "sometimes",
+			}},
+			wantSub: `"sometimes"`,
+		},
+		{
+			name:    "unsupported_decoder",
+			extra:   map[string]any{"decoder": map[string]any{"type": "WordPiece"}},
+			wantSub: `"WordPiece"`,
+		},
+		{
+			name: "unsupported_nested_decoder",
+			extra: map[string]any{"decoder": map[string]any{
+				"type":     "Sequence",
+				"decoders": []any{map[string]any{"type": "ByteFallback"}, map[string]any{"type": "CTC"}},
+			}},
+			wantSub: `"CTC"`,
+		},
+		{
+			name: "decoder_replace_regex",
+			extra: map[string]any{"decoder": map[string]any{
+				"type":    "Replace",
+				"pattern": map[string]any{"Regex": "▁+"},
+				"content": " ",
+			}},
+			wantSub: `regex`,
+		},
+		{
+			name: "decoder_strip_negative",
+			extra: map[string]any{"decoder": map[string]any{
+				"type":    "Strip",
+				"content": " ",
+				"start":   -1,
+				"stop":    0,
+			}},
+			wantSub: `non-negative`,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(makeRaw(tc.extra))
+			if err == nil {
+				t.Fatalf("Parse(%s): expected error, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Parse(%s): error %q does not contain %q", tc.name, err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestStripDecoderPerTokenAndEdgeCases(t *testing.T) {
+	// 1. Direct unit coverage of applyStripString edge cases (stop > 0, start > len, stop > len, multi-byte, empty).
+	directCases := []struct {
+		name string
+		in   string
+		rule stripRule
+		want string
+	}{
+		{"start_only", "  hi  ", stripRule{content: " ", start: 1, stop: 0}, " hi  "},
+		{"stop_only", "  hi  ", stripRule{content: " ", start: 0, stop: 1}, "  hi "},
+		{"both_start_stop", "  hi  ", stripRule{content: " ", start: 1, stop: 2}, " hi"},
+		{"start_gt_len", "   ", stripRule{content: " ", start: 10, stop: 0}, ""},
+		{"stop_gt_len", "   ", stripRule{content: " ", start: 0, stop: 10}, ""},
+		{"start_and_stop_gt_len", "  a  ", stripRule{content: " ", start: 10, stop: 10}, "a"},
+		{"start_and_stop_gt_len_all_content", "  ", stripRule{content: " ", start: 5, stop: 5}, ""},
+		{"multibyte_content", "▁▁ok▁▁▁", stripRule{content: "▁", start: 1, stop: 2}, "▁ok▁"},
+		{"empty_content_noop", "  hi  ", stripRule{content: "", start: 2, stop: 2}, "  hi  "},
+	}
+	for _, tc := range directCases {
+		if got := applyStripString(tc.in, tc.rule); got != tc.want {
+			t.Errorf("applyStripString(%s: %q, %+v) = %q, want %q", tc.name, tc.in, tc.rule, got, tc.want)
+		}
+	}
+
+	makeTok := func(decoder any) *Tokenizer {
+		t.Helper()
+		doc := map[string]any{
+			"version":       "1.0",
+			"normalizer":    nil,
+			"pre_tokenizer": nil,
+			"decoder":       decoder,
+			"model": map[string]any{
+				"type": "BPE",
+				"vocab": map[string]int32{
+					"  hi  ":  0,
+					" world ": 1,
+					"   ":     2,
+					"!":       3,
+					"a ":      4,
+				},
+				"merges": []any{},
+			},
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		tok, err := Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return tok
+	}
+
+	streamDecode := func(tok *Tokenizer, ids []int32) string {
+		sd := tok.NewStreamDecoder(true)
+		var sb strings.Builder
+		for _, id := range ids {
+			sb.WriteString(sd.Push(id))
+		}
+		sb.WriteString(sd.Flush())
+		return sb.String()
+	}
+
+	// 2. Per-token Strip decoder WITHOUT prior Fuse (exercises cfg.stripPerTok -> applyStripString).
+	perTok := makeTok(map[string]any{"type": "Strip", "content": " ", "start": 1, "stop": 1})
+	if len(perTok.dec.stripPerTok) != 1 || len(perTok.dec.stripStream) != 0 {
+		t.Fatalf("expected stripPerTok=1 stripStream=0, got %d/%d", len(perTok.dec.stripPerTok), len(perTok.dec.stripStream))
+	}
+	// Each token loses at most 1 leading and 1 trailing space:
+	// "  hi  " -> " hi ", " world " -> "world", "   " -> " ", "!" -> "!"
+	perTokIDs := []int32{0, 1, 2, 3}
+	wantPerTok := " hi world !"
+	if got := perTok.Decode(perTokIDs, true); got != wantPerTok {
+		t.Fatalf("per-token Strip Decode = %q, want %q", got, wantPerTok)
+	}
+	if got := streamDecode(perTok, perTokIDs); got != wantPerTok {
+		t.Fatalf("per-token Strip StreamDecoder = %q, want %q", got, wantPerTok)
+	}
+
+	// Per-token Strip with start > len and stop > len (no Fuse).
+	perTokOver := makeTok(map[string]any{"type": "Strip", "content": " ", "start": 10, "stop": 10})
+	if got := perTokOver.Decode([]int32{0, 2, 1, 3}, true); got != "hiworld!" {
+		t.Fatalf("per-token Strip(start=10,stop=10) Decode = %q, want %q", got, "hiworld!")
+	}
+
+	// 3. Stream Strip decoder WITH prior Fuse (stop > 0, start > len, stop > len).
+	streamTok := makeTok(map[string]any{
+		"type": "Sequence",
+		"decoders": []any{
+			map[string]any{"type": "Fuse"},
+			map[string]any{"type": "Strip", "content": " ", "start": 1, "stop": 2},
+		},
+	})
+	if len(streamTok.dec.stripStream) != 1 || len(streamTok.dec.stripPerTok) != 0 {
+		t.Fatalf("expected stripStream=1 stripPerTok=0, got %d/%d", len(streamTok.dec.stripStream), len(streamTok.dec.stripPerTok))
+	}
+	// Concatenated: "  hi  " + "   " = "  hi     " -> strip 1 leading, 2 trailing -> " hi   "
+	if got := streamTok.Decode([]int32{0, 2}, true); got != " hi   " {
+		t.Fatalf("Fuse+Strip(1,2) Decode = %q, want %q", got, " hi   ")
+	}
+	// Verify holdback + Flush + Reset on stream Strip with stop > 0.
+	sd := streamTok.NewStreamDecoder(true)
+	c0 := sd.Push(4) // "a " (len 2 <= holdBackBytes=2 -> held back)
+	if c0 != "" {
+		t.Fatalf("Fuse+Strip(1,2) Push(\"a \") = %q, want empty (held back)", c0)
+	}
+	if tail := sd.Flush(); tail != "a" {
+		t.Fatalf("Fuse+Strip(1,2) Flush(\"a \") = %q, want \"a\" (stop > trailing spaces)", tail)
+	}
+	sd.Reset()
+	if got := sd.Push(2) + sd.Flush(); got != "" {
+		// "   " (3 spaces): start=1 strips 1 leading -> "  ", stop=2 strips 2 trailing -> ""
+		t.Fatalf("Fuse+Strip(1,2) after Reset on \"   \" = %q, want empty", got)
+	}
+
+	// Fuse + Strip with start > len and stop > len on short stream.
+	streamOver := makeTok(map[string]any{
+		"type": "Sequence",
+		"decoders": []any{
+			map[string]any{"type": "Fuse"},
+			map[string]any{"type": "Strip", "content": " ", "start": 10, "stop": 10},
+		},
+	})
+	if got := streamOver.Decode([]int32{2}, true); got != "" {
+		t.Fatalf("Fuse+Strip(10,10) on \"   \" = %q, want empty", got)
+	}
+	if got := streamOver.Decode([]int32{0}, true); got != "hi" {
+		t.Fatalf("Fuse+Strip(10,10) on \"  hi  \" = %q, want \"hi\"", got)
+	}
+}
+
+func TestRealMoonshineTokenizerIfPresent(t *testing.T) {
+	paths := []string{
+		"/tmp/m14_moonshine_hf/tiny/tokenizer.json",
+		"/tmp/m14_moonshine_hf/base/tokenizer.json",
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			t.Skipf("Moonshine tokenizer %q not present locally: %v", p, err)
+		}
+		tok, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load(%q): %v", p, err)
+		}
+		if tok.VocabSize() != 32768 {
+			t.Fatalf("%s VocabSize = %d, want 32768", p, tok.VocabSize())
+		}
+		if !tok.IsSpecial(0) || !tok.IsSpecial(1) || !tok.IsSpecial(2) {
+			t.Fatalf("%s expected <unk>(0), <s>(1), </s>(2) to be special", p)
+		}
+		cases := []struct {
+			text string
+			want []int32
+		}{
+			{
+				text: "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+				want: []int32{1126, 577, 590, 10404, 23035, 29892, 2244, 451, 825, 596, 4234, 508, 437, 363, 366, 29892, 2244, 825, 366, 508, 437, 363, 596, 4234, 29889},
+			},
+			{
+				text: "Hello, world! It's 2026: $3.14, 100% done (test).",
+				want: []int32{15043, 29892, 3186, 29991, 739, 29915, 29879, 29871, 29906, 29900, 29906, 29953, 29901, 395, 29941, 29889, 29896, 29946, 29892, 29871, 29896, 29900, 29900, 29995, 2309, 313, 1688, 467},
+			},
+			{
+				text: "café résumé naïve über Łódź",
+				want: []int32{274, 28059, 6896, 398, 29948, 1055, 30085, 345, 2939, 14124, 4431, 30109},
+			},
+			{
+				text: "Emoji: 🚀🌍😀!\nTab:\there.",
+				want: []int32{2812, 29877, 2397, 29901, 29871, 243, 162, 157, 131, 31494, 243, 162, 155, 131, 29991, 13, 8863, 29901, 12, 4150, 29889},
+			},
+			{
+				text: "1234567890",
+				want: []int32{29871, 29896, 29906, 29941, 29946, 29945, 29953, 29955, 29947, 29929, 29900},
+			},
+		}
+		for _, tc := range cases {
+			ids := tok.Encode(tc.text)
+			if !reflect.DeepEqual(ids, tc.want) {
+				t.Fatalf("Encode(%q) = %v, want %v", tc.text, ids, tc.want)
+			}
+			dec := tok.Decode(ids, true)
+			if dec != tc.text {
+				t.Fatalf("Decode(Encode(%q)) = %q (ids=%v)", tc.text, dec, ids)
+			}
+			sd := tok.NewStreamDecoder(true)
+			var sb strings.Builder
+			for _, id := range ids {
+				sb.WriteString(sd.Push(id))
+			}
+			sb.WriteString(sd.Flush())
+			if sb.String() != tc.text {
+				t.Fatalf("StreamDecoder(%q) = %q", tc.text, sb.String())
+			}
+		}
+		// Special tokens round-trip check.
+		withSpec := tok.Encode("<s>Hello world</s>")
+		if withSpec[0] != 1 || withSpec[len(withSpec)-1] != 2 {
+			t.Fatalf("special tokens not preserved: %v", withSpec)
+		}
+		if got := tok.Decode(withSpec, true); got != "Hello world" {
+			t.Fatalf("Decode(<s>Hello world</s>, skipSpecial=true) = %q, want \"Hello world\"", got)
+		}
 	}
 }

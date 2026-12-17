@@ -1,5 +1,6 @@
-// Package tokenizer implements a zero-dependency pure-Go HuggingFace Byte-Level BPE
-// tokenizer compatible with SmolLM2, Qwen2.5, Llama-3, and GPT-2 tokenizer.json files.
+// Package tokenizer implements a zero-dependency pure-Go HuggingFace BPE tokenizer
+// supporting both Byte-Level BPE (SmolLM2, Qwen2.5, Llama-3, GPT-2, Whisper) and
+// SentencePiece BPE with byte fallback (Moonshine, Llama-2) tokenizer.json files.
 package tokenizer
 
 import (
@@ -30,7 +31,44 @@ type mergePair struct {
 	b string
 }
 
+type normalizerKind uint8
+
+const (
+	normNFC normalizerKind = iota
+	normPrepend
+	normReplace
+)
+
+type normalizerOp struct {
+	kind    normalizerKind
+	pattern string
+	content string
+}
+
+type replaceRule struct {
+	old string
+	new string
+}
+
+type stripRule struct {
+	content string
+	start   int
+	stop    int
+}
+
+type decoderConfig struct {
+	explicit     bool
+	byteLevel    bool
+	byteFallback bool
+	fuse         bool
+	replaces     []replaceRule
+	stripPerTok  []stripRule
+	stripStream  []stripRule
+}
+
 type preTokConfig struct {
+	explicit                    bool
+	byteLevel                   bool
 	useRegex                    bool
 	addPrefixSpace              bool
 	caseInsensitiveContractions bool
@@ -42,9 +80,13 @@ type preTokConfig struct {
 	isolateDigitsBefore         bool
 	isolateDigitsAfter          bool
 	isolateDigitMaxRun          int // 0 = contiguous run, 1 = individual digits, 3 = 1..3 digit runs
+	metaspace                   bool
+	metaspaceReplacement        string
+	metaspacePrepend            string // "always", "first", "never"
 }
 
-// Tokenizer is an immutable, concurrency-safe Byte-Level BPE tokenizer.
+// Tokenizer is an immutable, concurrency-safe BPE tokenizer supporting both
+// Byte-Level BPE and SentencePiece BPE with byte fallback.
 type Tokenizer struct {
 	vocab            map[string]int32
 	idToToken        map[int32]string
@@ -55,14 +97,20 @@ type Tokenizer struct {
 	hasAddedTokens   bool
 	unkID            int32
 	hasUnk           bool
+	fuseUnk          bool
+	byteFallback     bool
+	byteLevel        bool
 	normalizerNFC    bool
+	normalizers      []normalizerOp
 	preTok           preTokConfig
+	dec              decoderConfig
 	vocabSize        int
 }
 
 var (
 	byteToUnicodeStr [256]string
 	unicodeToByte    map[rune]byte
+	byteFallbackStr  [256]string
 )
 
 func init() {
@@ -78,6 +126,7 @@ func init() {
 		direct[b] = true
 	}
 	nextExtra := rune(256)
+	const hexDigits = "0123456789ABCDEF"
 	for b := 0; b < 256; b++ {
 		var r rune
 		if direct[b] {
@@ -88,6 +137,7 @@ func init() {
 		}
 		byteToUnicodeStr[b] = string(r)
 		unicodeToByte[r] = byte(b)
+		byteFallbackStr[b] = string([]byte{'<', '0', 'x', hexDigits[b>>4], hexDigits[b&0x0F], '>'})
 	}
 }
 
@@ -95,12 +145,21 @@ type tokenizerFileJSON struct {
 	AddedTokens  []addedTokenJSON `json:"added_tokens"`
 	Normalizer   json.RawMessage  `json:"normalizer"`
 	PreTokenizer json.RawMessage  `json:"pre_tokenizer"`
+	Decoder      json.RawMessage  `json:"decoder"`
 	Model        *bpeModelJSON    `json:"model"`
 }
 
+type stringOrRegexPatternJSON struct {
+	String *string `json:"String"`
+	Regex  *string `json:"Regex"`
+}
+
 type normalizerNodeJSON struct {
-	Type        string            `json:"type"`
-	Normalizers []json.RawMessage `json:"normalizers"`
+	Type        string                    `json:"type"`
+	Normalizers []json.RawMessage         `json:"normalizers"`
+	Prepend     string                    `json:"prepend"`
+	Pattern     *stringOrRegexPatternJSON `json:"pattern"`
+	Content     string                    `json:"content"`
 }
 
 type addedTokenJSON struct {
@@ -114,10 +173,12 @@ type addedTokenJSON struct {
 }
 
 type bpeModelJSON struct {
-	Type     string            `json:"type"`
-	UnkToken *string           `json:"unk_token"`
-	Vocab    map[string]int32  `json:"vocab"`
-	Merges   []json.RawMessage `json:"merges"`
+	Type         string            `json:"type"`
+	UnkToken     *string           `json:"unk_token"`
+	FuseUnk      *bool             `json:"fuse_unk"`
+	ByteFallback *bool             `json:"byte_fallback"`
+	Vocab        map[string]int32  `json:"vocab"`
+	Merges       []json.RawMessage `json:"merges"`
 }
 
 type preTokNodeJSON struct {
@@ -127,6 +188,20 @@ type preTokNodeJSON struct {
 	UseRegex         *bool             `json:"use_regex"`
 	IndividualDigits *bool             `json:"individual_digits"`
 	Pattern          *splitPatternJSON `json:"pattern"`
+	Replacement      *string           `json:"replacement"`
+	PrependScheme    *string           `json:"prepend_scheme"`
+}
+
+type decoderNodeJSON struct {
+	Type           string                    `json:"type"`
+	Decoders       []json.RawMessage         `json:"decoders"`
+	Pattern        *stringOrRegexPatternJSON `json:"pattern"`
+	Content        string                    `json:"content"`
+	Start          int                       `json:"start"`
+	Stop           int                       `json:"stop"`
+	Replacement    *string                   `json:"replacement"`
+	PrependScheme  *string                   `json:"prepend_scheme"`
+	AddPrefixSpace *bool                     `json:"add_prefix_space"`
 }
 
 type splitPatternJSON struct {
@@ -233,7 +308,7 @@ func Parse(data []byte) (*Tokenizer, error) {
 		byFirstByte[fb] = append(byFirstByte[fb], entry)
 	}
 
-	normalizerNFC, err := parseNormalizer(doc.Normalizer)
+	normalizers, normalizerNFC, err := parseNormalizer(doc.Normalizer)
 	if err != nil {
 		return nil, fmt.Errorf("normalizer: %w", err)
 	}
@@ -241,6 +316,36 @@ func Parse(data []byte) (*Tokenizer, error) {
 	preTok, err := parsePreTokenizer(doc.PreTokenizer)
 	if err != nil {
 		return nil, fmt.Errorf("pre_tokenizer: %w", err)
+	}
+
+	dec, err := parseDecoder(doc.Decoder)
+	if err != nil {
+		return nil, fmt.Errorf("decoder: %w", err)
+	}
+
+	byteFallback := doc.Model.ByteFallback != nil && *doc.Model.ByteFallback
+	fuseUnk := doc.Model.FuseUnk != nil && *doc.Model.FuseUnk
+
+	hasSPNormalizer := false
+	for _, op := range normalizers {
+		if op.kind == normPrepend || op.kind == normReplace {
+			hasSPNormalizer = true
+			break
+		}
+	}
+	hasSPDecoder := dec.byteFallback || dec.fuse || len(dec.replaces) > 0 || len(dec.stripPerTok) > 0 || len(dec.stripStream) > 0
+
+	byteLevel := true
+	if preTok.byteLevel || dec.byteLevel {
+		byteLevel = true
+	} else if preTok.metaspace || hasSPDecoder || byteFallback || hasSPNormalizer {
+		byteLevel = false
+	}
+	if !byteLevel && !preTok.explicit {
+		preTok.useRegex = false
+	}
+	if byteLevel && !dec.explicit {
+		dec.byteLevel = true
 	}
 
 	t := &Tokenizer{
@@ -251,8 +356,13 @@ func Parse(data []byte) (*Tokenizer, error) {
 		addedByContent:   addedByContent,
 		addedByFirstByte: byFirstByte,
 		hasAddedTokens:   len(addedList) > 0,
+		fuseUnk:          fuseUnk,
+		byteFallback:     byteFallback,
+		byteLevel:        byteLevel,
 		normalizerNFC:    normalizerNFC,
+		normalizers:      normalizers,
 		preTok:           preTok,
+		dec:              dec,
 		vocabSize:        int(maxID) + 1,
 	}
 
@@ -299,32 +409,55 @@ func parseMergeEntry(raw json.RawMessage) (string, string, error) {
 	}
 }
 
-func parseNormalizer(raw json.RawMessage) (bool, error) {
+func parseReplacePattern(p *stringOrRegexPatternJSON, context string) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("%s Replace missing pattern", context)
+	}
+	if p.Regex != nil {
+		return "", fmt.Errorf("%s Replace regex pattern %q is not supported (expected String pattern)", context, *p.Regex)
+	}
+	if p.String == nil || *p.String == "" {
+		return "", fmt.Errorf("%s Replace requires non-empty pattern.String", context)
+	}
+	return *p.String, nil
+}
+
+func parseNormalizer(raw json.RawMessage) ([]normalizerOp, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return false, nil
+		return nil, false, nil
 	}
 	var node normalizerNodeJSON
 	if err := json.Unmarshal(trimmed, &node); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	switch node.Type {
 	case "NFC":
-		return true, nil
+		return []normalizerOp{{kind: normNFC}}, true, nil
+	case "Prepend":
+		return []normalizerOp{{kind: normPrepend, content: node.Prepend}}, false, nil
+	case "Replace":
+		pat, err := parseReplacePattern(node.Pattern, "normalizer")
+		if err != nil {
+			return nil, false, err
+		}
+		return []normalizerOp{{kind: normReplace, pattern: pat, content: node.Content}}, false, nil
 	case "Sequence":
+		var ops []normalizerOp
 		hasNFC := false
 		for i, child := range node.Normalizers {
-			cNFC, err := parseNormalizer(child)
+			cOps, cNFC, err := parseNormalizer(child)
 			if err != nil {
-				return false, fmt.Errorf("Sequence[%d]: %w", i, err)
+				return nil, false, fmt.Errorf("Sequence[%d]: %w", i, err)
 			}
+			ops = append(ops, cOps...)
 			if cNFC {
 				hasNFC = true
 			}
 		}
-		return hasNFC, nil
+		return ops, hasNFC, nil
 	default:
-		return false, fmt.Errorf("unsupported normalizer type %q (supported: null, \"NFC\", \"Sequence\")", node.Type)
+		return nil, false, fmt.Errorf("unsupported normalizer type %q (supported: null, \"NFC\", \"Prepend\", \"Replace\", \"Sequence\")", node.Type)
 	}
 }
 
@@ -342,14 +475,17 @@ func defaultGPT2PreTokConfig() preTokConfig {
 }
 
 type preTokScanState struct {
-	hasFullSplit        bool
-	splitRegex          string
-	hasByteLevel        bool
-	addPrefixSpace      bool
-	byteUseRegex        bool
-	isolateDigitsBefore bool
-	isolateDigitsAfter  bool
-	isolateDigitMaxRun  int
+	hasFullSplit         bool
+	splitRegex           string
+	hasByteLevel         bool
+	addPrefixSpace       bool
+	byteUseRegex         bool
+	isolateDigitsBefore  bool
+	isolateDigitsAfter   bool
+	isolateDigitMaxRun   int
+	hasMetaspace         bool
+	metaspaceReplacement string
+	metaspacePrepend     string
 }
 
 func parseStandaloneDigitSplit(pat string) (maxRun int, ok bool) {
@@ -374,6 +510,28 @@ func (st *preTokScanState) recordDigitIsolation(maxRun int) {
 	st.isolateDigitMaxRun = maxRun
 }
 
+func parseMetaspaceParams(replacement *string, prependScheme *string, addPrefixSpace *bool, context string) (string, string, error) {
+	rep := "▁"
+	if replacement != nil {
+		if *replacement == "" {
+			return "", "", fmt.Errorf("%s Metaspace replacement must be non-empty", context)
+		}
+		rep = *replacement
+	}
+	scheme := "always"
+	if prependScheme != nil {
+		switch *prependScheme {
+		case "always", "first", "never":
+			scheme = *prependScheme
+		default:
+			return "", "", fmt.Errorf("%s Metaspace unsupported prepend_scheme %q", context, *prependScheme)
+		}
+	} else if addPrefixSpace != nil && !*addPrefixSpace {
+		scheme = "never"
+	}
+	return rep, scheme, nil
+}
+
 func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -385,9 +543,9 @@ func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 	}
 	switch node.Type {
 	case "Sequence":
-		for _, child := range node.Pretokenizers {
+		for i, child := range node.Pretokenizers {
 			if err := walkPreTokenizer(child, st); err != nil {
-				return err
+				return fmt.Errorf("Sequence[%d]: %w", i, err)
 			}
 		}
 	case "Digits":
@@ -397,13 +555,14 @@ func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 		}
 		st.recordDigitIsolation(maxRun)
 	case "Split":
-		if node.Pattern != nil && node.Pattern.Regex != "" {
-			if maxRun, ok := parseStandaloneDigitSplit(node.Pattern.Regex); ok {
-				st.recordDigitIsolation(maxRun)
-			} else {
-				st.hasFullSplit = true
-				st.splitRegex = node.Pattern.Regex
-			}
+		if node.Pattern == nil || node.Pattern.Regex == "" {
+			return errors.New("Split pre_tokenizer requires non-empty pattern.Regex")
+		}
+		if maxRun, ok := parseStandaloneDigitSplit(node.Pattern.Regex); ok {
+			st.recordDigitIsolation(maxRun)
+		} else {
+			st.hasFullSplit = true
+			st.splitRegex = node.Pattern.Regex
 		}
 	case "ByteLevel":
 		st.hasByteLevel = true
@@ -415,6 +574,16 @@ func walkPreTokenizer(raw json.RawMessage, st *preTokScanState) error {
 		} else {
 			st.byteUseRegex = true
 		}
+	case "Metaspace":
+		rep, scheme, err := parseMetaspaceParams(node.Replacement, node.PrependScheme, node.AddPrefixSpace, "pre_tokenizer")
+		if err != nil {
+			return err
+		}
+		st.hasMetaspace = true
+		st.metaspaceReplacement = rep
+		st.metaspacePrepend = scheme
+	default:
+		return fmt.Errorf("unsupported pre_tokenizer type %q (supported: null, \"ByteLevel\", \"Split\", \"Digits\", \"Metaspace\", \"Sequence\")", node.Type)
 	}
 	return nil
 }
@@ -430,9 +599,14 @@ func parsePreTokenizer(raw json.RawMessage) (preTokConfig, error) {
 	}
 
 	cfg := defaultGPT2PreTokConfig()
+	cfg.explicit = true
+	cfg.byteLevel = st.hasByteLevel
 	cfg.isolateDigitsBefore = st.isolateDigitsBefore
 	cfg.isolateDigitsAfter = st.isolateDigitsAfter
 	cfg.isolateDigitMaxRun = st.isolateDigitMaxRun
+	cfg.metaspace = st.hasMetaspace
+	cfg.metaspaceReplacement = st.metaspaceReplacement
+	cfg.metaspacePrepend = st.metaspacePrepend
 	if st.hasByteLevel {
 		cfg.addPrefixSpace = st.addPrefixSpace
 	}
@@ -465,8 +639,75 @@ func parsePreTokenizer(raw json.RawMessage) (preTokConfig, error) {
 	}
 	if st.hasByteLevel {
 		cfg.useRegex = st.byteUseRegex
-	} else if st.isolateDigitsBefore || st.isolateDigitsAfter {
+	} else if st.hasMetaspace || st.isolateDigitsBefore || st.isolateDigitsAfter {
 		cfg.useRegex = false
+	}
+	return cfg, nil
+}
+
+func walkDecoder(raw json.RawMessage, cfg *decoderConfig) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var node decoderNodeJSON
+	if err := json.Unmarshal(trimmed, &node); err != nil {
+		return err
+	}
+	switch node.Type {
+	case "Sequence":
+		for i, child := range node.Decoders {
+			if err := walkDecoder(child, cfg); err != nil {
+				return fmt.Errorf("Sequence[%d]: %w", i, err)
+			}
+		}
+	case "ByteLevel":
+		cfg.byteLevel = true
+	case "ByteFallback":
+		cfg.byteFallback = true
+	case "Fuse":
+		cfg.fuse = true
+	case "Replace":
+		pat, err := parseReplacePattern(node.Pattern, "decoder")
+		if err != nil {
+			return err
+		}
+		cfg.replaces = append(cfg.replaces, replaceRule{old: pat, new: node.Content})
+	case "Strip":
+		if node.Start < 0 || node.Stop < 0 {
+			return fmt.Errorf("decoder Strip start=%d stop=%d must be non-negative", node.Start, node.Stop)
+		}
+		if node.Content != "" && (node.Start > 0 || node.Stop > 0) {
+			rule := stripRule{content: node.Content, start: node.Start, stop: node.Stop}
+			if cfg.fuse {
+				cfg.stripStream = append(cfg.stripStream, rule)
+			} else {
+				cfg.stripPerTok = append(cfg.stripPerTok, rule)
+			}
+		}
+	case "Metaspace":
+		rep, scheme, err := parseMetaspaceParams(node.Replacement, node.PrependScheme, node.AddPrefixSpace, "decoder")
+		if err != nil {
+			return err
+		}
+		cfg.replaces = append(cfg.replaces, replaceRule{old: rep, new: " "})
+		if scheme != "never" {
+			cfg.stripStream = append(cfg.stripStream, stripRule{content: " ", start: 1, stop: 0})
+		}
+	default:
+		return fmt.Errorf("unsupported decoder type %q (supported: null, \"ByteLevel\", \"Replace\", \"ByteFallback\", \"Fuse\", \"Strip\", \"Metaspace\", \"Sequence\")", node.Type)
+	}
+	return nil
+}
+
+func parseDecoder(raw json.RawMessage) (decoderConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return decoderConfig{}, nil
+	}
+	cfg := decoderConfig{explicit: true}
+	if err := walkDecoder(trimmed, &cfg); err != nil {
+		return decoderConfig{}, err
 	}
 	return cfg, nil
 }
@@ -613,12 +854,62 @@ func splitIsolatedDigits(s string, maxRun int, fn func(span string, isDigit bool
 	}
 }
 
+func (t *Tokenizer) applyNormalizers(seg string) string {
+	for _, op := range t.normalizers {
+		switch op.kind {
+		case normNFC:
+			seg = normalizeNFCPreservingInvalidUTF8(seg)
+		case normPrepend:
+			if seg != "" {
+				seg = op.content + seg
+			}
+		case normReplace:
+			seg = strings.ReplaceAll(seg, op.pattern, op.content)
+		}
+	}
+	return seg
+}
+
+func emitMetaspace(seg, rep, prependScheme string, emit func(piece string)) {
+	if seg == "" {
+		return
+	}
+	seg = strings.ReplaceAll(seg, " ", rep)
+	if (prependScheme == "always" || prependScheme == "first") && !strings.HasPrefix(seg, rep) {
+		seg = rep + seg
+	}
+	start := 0
+	for start < len(seg) {
+		searchFrom := start + 1
+		if strings.HasPrefix(seg[start:], rep) {
+			searchFrom = start + len(rep)
+		}
+		if searchFrom >= len(seg) {
+			emit(seg[start:])
+			return
+		}
+		idx := strings.Index(seg[searchFrom:], rep)
+		if idx < 0 {
+			emit(seg[start:])
+			return
+		}
+		next := searchFrom + idx
+		emit(seg[start:next])
+		start = next
+	}
+}
+
 func (t *Tokenizer) forEachPreToken(seg string, emit func(piece string)) {
 	if seg == "" {
 		return
 	}
-	if t.normalizerNFC {
-		seg = normalizeNFCPreservingInvalidUTF8(seg)
+	seg = t.applyNormalizers(seg)
+	if seg == "" {
+		return
+	}
+	if t.preTok.metaspace {
+		emitMetaspace(seg, t.preTok.metaspaceReplacement, t.preTok.metaspacePrepend, emit)
+		return
 	}
 	if t.preTok.addPrefixSpace && seg[0] != ' ' {
 		seg = " " + seg
@@ -682,25 +973,61 @@ func (t *Tokenizer) encodePiece(piece string, dst []int32) []int32 {
 	if piece == "" {
 		return dst
 	}
-	n := len(piece)
-	// Fast path: 1-byte piece needs no merges.
-	if n == 1 {
-		sym := byteToUnicodeStr[piece[0]]
-		if id, ok := t.vocab[sym]; ok {
-			return append(dst, id)
+	var word []string
+	if t.byteLevel {
+		n := len(piece)
+		// Fast path: 1-byte piece needs no merges.
+		if n == 1 {
+			sym := byteToUnicodeStr[piece[0]]
+			if id, ok := t.vocab[sym]; ok {
+				return append(dst, id)
+			}
+			if t.hasUnk {
+				return append(dst, t.unkID)
+			}
+			return dst
 		}
-		if t.hasUnk {
-			return append(dst, t.unkID)
+		word = make([]string, n)
+		for i := 0; i < n; i++ {
+			word[i] = byteToUnicodeStr[piece[i]]
 		}
-		return dst
+	} else {
+		word = make([]string, 0, len(piece))
+		for i := 0; i < len(piece); {
+			r, sz := utf8.DecodeRuneInString(piece[i:])
+			if r == utf8.RuneError && sz == 1 && !strings.HasPrefix(piece[i:], "\uFFFD") {
+				if t.byteFallback {
+					bf := byteFallbackStr[piece[i]]
+					if _, ok := t.vocab[bf]; ok {
+						word = append(word, bf)
+						i++
+						continue
+					}
+				}
+				word = append(word, "")
+				i++
+				continue
+			}
+			ch := piece[i : i+sz]
+			if _, ok := t.vocab[ch]; ok {
+				word = append(word, ch)
+			} else if t.byteFallback {
+				for j := 0; j < sz; j++ {
+					bf := byteFallbackStr[piece[i+j]]
+					if _, ok := t.vocab[bf]; ok {
+						word = append(word, bf)
+					} else {
+						word = append(word, "")
+					}
+				}
+			} else {
+				word = append(word, "")
+			}
+			i += sz
+		}
 	}
 
-	word := make([]string, n)
-	for i := 0; i < n; i++ {
-		word[i] = byteToUnicodeStr[piece[i]]
-	}
-	nextWord := make([]string, 0, n)
-
+	nextWord := make([]string, 0, len(word))
 	for len(word) > 1 {
 		bestRank := -1
 		var bestPair mergePair
@@ -730,11 +1057,18 @@ func (t *Tokenizer) encodePiece(piece string, dst []int32) []int32 {
 		word, nextWord = nextWord, word
 	}
 
+	lastWasUnk := false
 	for _, sym := range word {
-		if id, ok := t.vocab[sym]; ok {
-			dst = append(dst, id)
-		} else if t.hasUnk {
+		if sym != "" {
+			if id, ok := t.vocab[sym]; ok {
+				dst = append(dst, id)
+				lastWasUnk = false
+				continue
+			}
+		}
+		if t.hasUnk && (!t.fuseUnk || !lastWasUnk) {
 			dst = append(dst, t.unkID)
+			lastWasUnk = true
 		}
 	}
 	return dst
@@ -902,6 +1236,44 @@ func nextPreToken(s string, i int, cfg preTokConfig) int {
 	return i + sz0
 }
 
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseByteFallbackToken(tok string) (byte, bool) {
+	if len(tok) != 6 || tok[0] != '<' || tok[1] != '0' || tok[2] != 'x' || tok[5] != '>' {
+		return 0, false
+	}
+	hi, ok1 := hexNibble(tok[3])
+	lo, ok2 := hexNibble(tok[4])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return (hi << 4) | lo, true
+}
+
+func applyStripString(s string, rule stripRule) string {
+	if rule.content == "" {
+		return s
+	}
+	for i := 0; i < rule.start && strings.HasPrefix(s, rule.content); i++ {
+		s = s[len(rule.content):]
+	}
+	for i := 0; i < rule.stop && strings.HasSuffix(s, rule.content); i++ {
+		s = s[:len(s)-len(rule.content)]
+	}
+	return s
+}
+
 func (t *Tokenizer) appendDecodedTokenBytes(dst []byte, id int32, skipSpecial bool) []byte {
 	if at, ok := t.addedByID[id]; ok {
 		if skipSpecial && at.Special {
@@ -913,14 +1285,28 @@ func (t *Tokenizer) appendDecodedTokenBytes(dst []byte, id int32, skipSpecial bo
 	if !ok {
 		return dst
 	}
-	for _, r := range tok {
-		if b, ok := unicodeToByte[r]; ok {
-			dst = append(dst, b)
-		} else {
-			dst = utf8.AppendRune(dst, r)
+	if t.dec.byteLevel {
+		for _, r := range tok {
+			if b, ok := unicodeToByte[r]; ok {
+				dst = append(dst, b)
+			} else {
+				dst = utf8.AppendRune(dst, r)
+			}
+		}
+		return dst
+	}
+	for _, rep := range t.dec.replaces {
+		tok = strings.ReplaceAll(tok, rep.old, rep.new)
+	}
+	if t.dec.byteFallback {
+		if b, ok := parseByteFallbackToken(tok); ok {
+			return append(dst, b)
 		}
 	}
-	return dst
+	for _, sr := range t.dec.stripPerTok {
+		tok = applyStripString(tok, sr)
+	}
+	return append(dst, tok...)
 }
 
 // Decode converts a sequence of token IDs back into a UTF-8 string.
@@ -929,27 +1315,51 @@ func (t *Tokenizer) Decode(ids []int32, skipSpecial bool) string {
 	if t == nil || len(ids) == 0 {
 		return ""
 	}
-	raw := make([]byte, 0, len(ids)*4)
-	for _, id := range ids {
-		raw = t.appendDecodedTokenBytes(raw, id, skipSpecial)
+	if t.dec.byteLevel && len(t.dec.stripStream) == 0 && !t.dec.byteFallback && len(t.dec.replaces) == 0 && len(t.dec.stripPerTok) == 0 {
+		raw := make([]byte, 0, len(ids)*4)
+		for _, id := range ids {
+			raw = t.appendDecodedTokenBytes(raw, id, skipSpecial)
+		}
+		return string(raw)
 	}
-	return string(raw)
+	sd := t.NewStreamDecoder(skipSpecial)
+	var sb strings.Builder
+	sb.Grow(len(ids) * 4)
+	for _, id := range ids {
+		if chunk := sd.Push(id); chunk != "" {
+			sb.WriteString(chunk)
+		}
+	}
+	if tail := sd.Flush(); tail != "" {
+		sb.WriteString(tail)
+	}
+	return sb.String()
 }
 
 // StreamDecoder incrementally decodes token IDs into valid UTF-8 chunks, holding
 // trailing incomplete 1–3 byte UTF-8 prefixes until subsequent tokens complete them.
 type StreamDecoder struct {
-	tok         *Tokenizer
-	skipSpecial bool
-	pending     []byte
+	tok           *Tokenizer
+	skipSpecial   bool
+	pending       []byte
+	stripStartRem []int
+	holdBackBytes int
 }
 
 // NewStreamDecoder constructs a stateful streaming UTF-8 decoder.
 func (t *Tokenizer) NewStreamDecoder(skipSpecial bool) *StreamDecoder {
-	return &StreamDecoder{
+	sd := &StreamDecoder{
 		tok:         t,
 		skipSpecial: skipSpecial,
 	}
+	if t != nil && len(t.dec.stripStream) > 0 {
+		sd.stripStartRem = make([]int, len(t.dec.stripStream))
+		for i, sr := range t.dec.stripStream {
+			sd.stripStartRem[i] = sr.start
+			sd.holdBackBytes += sr.stop * len(sr.content)
+		}
+	}
+	return sd
 }
 
 func lossyUTF8(b []byte) string {
@@ -966,6 +1376,38 @@ func lossyUTF8(b []byte) string {
 	return sb.String()
 }
 
+// consumeLeadingStrips applies pending stream-start strip rules to sd.pending.
+// Returns true if more bytes are needed before emitting anything.
+func (sd *StreamDecoder) consumeLeadingStrips() bool {
+	if sd.tok == nil || len(sd.stripStartRem) == 0 {
+		return false
+	}
+	for i, sr := range sd.tok.dec.stripStream {
+		cBytes := []byte(sr.content)
+		if len(cBytes) == 0 {
+			sd.stripStartRem[i] = 0
+			continue
+		}
+		for sd.stripStartRem[i] > 0 {
+			if len(sd.pending) == 0 {
+				return true
+			}
+			if bytes.HasPrefix(sd.pending, cBytes) {
+				rem := len(sd.pending) - len(cBytes)
+				copy(sd.pending[:rem], sd.pending[len(cBytes):])
+				sd.pending = sd.pending[:rem]
+				sd.stripStartRem[i]--
+				continue
+			}
+			if len(sd.pending) < len(cBytes) && bytes.HasPrefix(cBytes, sd.pending) {
+				return true
+			}
+			sd.stripStartRem[i] = 0
+		}
+	}
+	return false
+}
+
 // Push appends one token ID and returns any newly completed valid UTF-8 prefix.
 func (sd *StreamDecoder) Push(id int32) string {
 	if sd == nil || sd.tok == nil {
@@ -975,11 +1417,25 @@ func (sd *StreamDecoder) Push(id int32) string {
 	if len(sd.pending) == 0 {
 		return ""
 	}
+	if sd.consumeLeadingStrips() || len(sd.pending) == 0 {
+		return ""
+	}
+
+	limit := len(sd.pending)
+	if sd.holdBackBytes > 0 {
+		if limit <= sd.holdBackBytes {
+			return ""
+		}
+		limit -= sd.holdBackBytes
+	}
 
 	emitEnd := 0
-	for emitEnd < len(sd.pending) {
+	for emitEnd < limit {
 		r, sz := utf8.DecodeRune(sd.pending[emitEnd:])
 		if r == utf8.RuneError && sz == 1 && !utf8.FullRune(sd.pending[emitEnd:]) {
+			break
+		}
+		if emitEnd+sz > limit {
 			break
 		}
 		emitEnd += sz
@@ -998,7 +1454,27 @@ func (sd *StreamDecoder) Push(id int32) string {
 
 // Flush emits any remaining buffered bytes at end-of-stream and resets the buffer.
 func (sd *StreamDecoder) Flush() string {
-	if sd == nil || len(sd.pending) == 0 {
+	if sd == nil {
+		return ""
+	}
+	for i := range sd.stripStartRem {
+		sd.stripStartRem[i] = 0
+	}
+	if len(sd.pending) == 0 {
+		return ""
+	}
+	if sd.tok != nil {
+		for _, sr := range sd.tok.dec.stripStream {
+			if sr.stop <= 0 || sr.content == "" {
+				continue
+			}
+			cBytes := []byte(sr.content)
+			for i := 0; i < sr.stop && bytes.HasSuffix(sd.pending, cBytes); i++ {
+				sd.pending = sd.pending[:len(sd.pending)-len(cBytes)]
+			}
+		}
+	}
+	if len(sd.pending) == 0 {
 		return ""
 	}
 	out := lossyUTF8(sd.pending)
@@ -1006,10 +1482,15 @@ func (sd *StreamDecoder) Flush() string {
 	return out
 }
 
-// Reset clears any buffered incomplete bytes.
+// Reset clears any buffered incomplete bytes and restores initial stream strip state.
 func (sd *StreamDecoder) Reset() {
 	if sd == nil {
 		return
 	}
 	sd.pending = sd.pending[:0]
+	if sd.tok != nil && len(sd.stripStartRem) == len(sd.tok.dec.stripStream) {
+		for i, sr := range sd.tok.dec.stripStream {
+			sd.stripStartRem[i] = sr.start
+		}
+	}
 }
