@@ -3216,8 +3216,8 @@ def lowerOnnxToCore (model : OnnxModel) (target : Target) : Except String (SSAGr
 
 /-- Bit-exact `Conv + Act` fusion rule: identical to `ruleFuseConvAct`, additionally gating on
     `isBitExactConvAct neAct` so only activations whose fused NE Conv+LUT execution is guaranteed
-    0-ULP bit-exact (`Relu`, `Clip`, `Sigmoid`, and `HardSigmoid` with `|preScale| ≥ 1.0`, i.e.,
-    `alpha ≥ 0.2`) fuse, while `Conv + HardSigmoid(1/6, 0.5)` (`preScale = f16(5/6) = 0x3aab < 1.0`)
+    0-ULP bit-exact (`Relu`, `Clip`, `Sigmoid`, `Tanh`, and `HardSigmoid` with `|preScale| ≥ 1.0`,
+    i.e., `alpha ≥ 0.2`) fuse, while `Conv + HardSigmoid(1/6, 0.5)` (`preScale = f16(5/6) = 0x3aab < 1.0`)
     and tiny `alpha < 7.63e-6` remain unfused and 0-ULP bit-exact. -/
 def ruleFuseConvActBitExact : RewriteRule CoreOp where
   name := "core.fuse_conv_act_bit_exact"

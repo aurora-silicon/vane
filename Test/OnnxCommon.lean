@@ -295,7 +295,12 @@ private def evalOnnxBytesMemoized (rawOnnx : ByteArray)
   let mut deqEnv : OnnxDeqWeightMap := []
   for nd in g.nodes do
     let (env', int64Inits', deqEnv') ←
-      if nd.opType == "GroupNormalization" then
+      if nd.opType == "GroupNormalization" then do
+        if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+          throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+        checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList
+        checkOutputsDisjointFromQuant quantInits nd.outputs.toList
+        checkOutputsDisjointFromDeq deqEnv nd.outputs.toList
         pure (← evalOnnxGroupNormMemoized opset initSpecs.toList env nd, int64Inits, deqEnv)
       else
         evalOnnxNode opset initSpecs.toList quantInits int64Inits deqEnv env nd

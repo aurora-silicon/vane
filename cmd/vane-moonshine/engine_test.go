@@ -756,7 +756,9 @@ func makeDeterministicMockCompute(t *testing.T, b mockMoonshineBundle, seqByCall
 			packed := inputs[0]
 			cosOff := b.decInOffs[1]
 			crossMaskOff := b.decInOffs[4]
+			selfK0Off := b.decInOffs[5]
 			crossK0Off := b.decInOffs[7]
+			selfK1Off := b.decInOffs[9]
 
 			gotCrossMask := packed[crossMaskOff : crossMaskOff+encMaskBytes]
 			if !bytes.Equal(gotCrossMask, lastEncMask) {
@@ -765,6 +767,18 @@ func makeDeterministicMockCompute(t *testing.T, b mockMoonshineBundle, seqByCall
 			gotCross := binary.LittleEndian.Uint16(packed[crossK0Off : crossK0Off+2])
 			if gotCross != lastCrossTag {
 				t.Errorf("decoder crossK stamp = 0x%04x, want 0x%04x (utterance %d)", gotCross, lastCrossTag, utteranceIdx)
+			}
+			gotSelfK0 := binary.LittleEndian.Uint16(packed[selfK0Off : selfK0Off+2])
+			gotSelfK1 := binary.LittleEndian.Uint16(packed[selfK1Off : selfK1Off+2])
+			if decStep == 0 {
+				if gotSelfK0 != 0x0000 || gotSelfK1 != 0x0000 {
+					t.Errorf("utterance %d decStep 0 self_k_cache slot 0 = (0x%04x, 0x%04x), want (0x0000, 0x0000)", utteranceIdx, gotSelfK0, gotSelfK1)
+				}
+			} else {
+				wantSlot0 := fp16.FromFloat32(1.0)
+				if gotSelfK0 != wantSlot0 || gotSelfK1 != wantSlot0 {
+					t.Errorf("utterance %d decStep %d self_k_cache slot 0 = (0x%04x, 0x%04x), want (0x%04x, 0x%04x)", utteranceIdx, decStep, gotSelfK0, gotSelfK1, wantSlot0, wantSlot0)
+				}
 			}
 			cos0 := fp16.ToFloat32(binary.LittleEndian.Uint16(packed[cosOff : cosOff+2]))
 			if decStep == 0 && cos0 != 1.0 {

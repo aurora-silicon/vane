@@ -164,6 +164,11 @@ def permute_interleaved_to_halfsplit(
     return np.ascontiguousarray(weight.reshape(num_heads, head_dim, in_dim)[:, perm, :].reshape(out_dim, in_dim))
 
 
+def _require_shape(arr: np.ndarray, expected: Tuple[int, ...], label: str) -> None:
+    if arr.shape != expected:
+        raise ValueError(f"{label} shape {arr.shape} != expected {expected}")
+
+
 def load_moonshine_config(model_dir: Path) -> MoonshineConfig:
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     model_type = str(cfg.get("model_type", "")).lower()
@@ -193,15 +198,28 @@ def load_moonshine_config(model_dir: Path) -> MoonshineConfig:
     head_dim = d_model // enc_heads
 
     rope_params = cfg.get("rope_parameters") or {}
+    if cfg.get("rope_scaling") is not None or rope_params.get("rope_scaling") is not None:
+        raise ValueError(
+            f"rope_scaling is not supported (got rope_scaling={cfg.get('rope_scaling')!r}, "
+            f"rope_parameters.rope_scaling={rope_params.get('rope_scaling')!r})"
+        )
     partial_rotary_factor = float(
         rope_params.get("partial_rotary_factor", cfg.get("partial_rotary_factor", 0.9))
     )
-    rope_theta = float(rope_params.get("rope_theta", cfg.get("rope_theta", 10000.0)))
+    rope_theta_raw = rope_params.get("rope_theta")
+    if rope_theta_raw is None:
+        rope_theta_raw = cfg.get("rope_theta", 10000.0)
+    rope_theta = float(rope_theta_raw)
+    if not np.isfinite(rope_theta) or rope_theta <= 0.0:
+        raise ValueError(f"rope_theta must be a finite positive float, got {rope_theta!r}")
     raw_rotary_dim = int(head_dim * partial_rotary_factor)
     half_r = len(range(0, raw_rotary_dim, 2))
     rotary_dim = 2 * half_r
     if rotary_dim <= 0 or rotary_dim > head_dim:
         raise ValueError(f"Invalid rotary_dim={rotary_dim} for head_dim={head_dim}")
+
+    raw_pad_token_id = cfg.get("pad_token_id")
+    pad_token_id = 2 if raw_pad_token_id is None else int(raw_pad_token_id)
 
     return MoonshineConfig(
         d_model=d_model,
@@ -218,7 +236,7 @@ def load_moonshine_config(model_dir: Path) -> MoonshineConfig:
         max_position_embeddings=int(cfg.get("max_position_embeddings", 194)),
         bos_token_id=int(cfg.get("bos_token_id", 1)),
         eos_token_id=int(cfg.get("eos_token_id", 2)),
-        pad_token_id=int(cfg.get("pad_token_id", 2)),
+        pad_token_id=pad_token_id,
         decoder_start_token_id=int(cfg.get("decoder_start_token_id", 1)),
     )
 
@@ -244,7 +262,9 @@ def _fused_self_qkv_permuted(
         store.get_f32(f"{attn_prefix}.k_proj.weight"), cfg.num_heads, cfg.head_dim, cfg.rotary_dim
     )
     vw = store.get_f32(f"{attn_prefix}.v_proj.weight")
-    assert qw.shape == (d, d) and kw.shape == (d, d) and vw.shape == (d, d)
+    _require_shape(qw, (d, d), f"{attn_prefix}.q_proj.weight")
+    _require_shape(kw, (d, d), f"{attn_prefix}.k_proj.weight")
+    _require_shape(vw, (d, d), f"{attn_prefix}.v_proj.weight")
     return np.concatenate([qw, kw, vw], axis=0)
 
 
@@ -298,10 +318,13 @@ def build_encoder_stem_onnx(
     wc3 = store.get_f32("model.encoder.conv3.weight")
     bc3 = store.get_f32("model.encoder.conv3.bias")
 
-    assert wc1.shape == (d, 1, CONV1_KERNEL)
-    assert gn_w.shape == (d,) and gn_b.shape == (d,)
-    assert wc2.shape == (2 * d, d, CONV2_KERNEL) and bc2.shape == (2 * d,)
-    assert wc3.shape == (d, 2 * d, CONV3_KERNEL) and bc3.shape == (d,)
+    _require_shape(wc1, (d, 1, CONV1_KERNEL), "model.encoder.conv1.weight")
+    _require_shape(gn_w, (d,), "model.encoder.groupnorm.weight")
+    _require_shape(gn_b, (d,), "model.encoder.groupnorm.bias")
+    _require_shape(wc2, (2 * d, d, CONV2_KERNEL), "model.encoder.conv2.weight")
+    _require_shape(bc2, (2 * d,), "model.encoder.conv2.bias")
+    _require_shape(wc3, (d, 2 * d, CONV3_KERNEL), "model.encoder.conv3.weight")
+    _require_shape(bc3, (d,), "model.encoder.conv3.bias")
 
     wc1_1d = np.ascontiguousarray(wc1, dtype=np.float32).reshape(d, CONV1_KERNEL, 1)
     inits = [
@@ -418,7 +441,7 @@ def build_encoder_chunk_onnx(
     nodes: List[bytes] = []
 
     def emit_cf3d_ln_nobias(pfx: str, inp: str, out: str, w: np.ndarray) -> None:
-        assert w.shape == (d,)
+        _require_shape(w, (d,), f"{pfx}.weight")
         inits.append((f"{pfx}_g", canonicalize_fp16(w.reshape(1, d, 1, 1), f"{pfx}_g")))
         nodes.append(_pb_node("Unsqueeze", f"{pfx}_u", [inp, "ax2"], [f"{pfx}_x4"]))
         x4 = f"{pfx}_x4"
@@ -495,7 +518,10 @@ def build_encoder_chunk_onnx(
         fc1_b = store.get_f32(f"{base}.mlp.fc1.bias")
         fc2_w = store.get_f32(f"{base}.mlp.fc2.weight")
         fc2_b = store.get_f32(f"{base}.mlp.fc2.bias")
-        assert fc1_w.shape == (ffn_dim, d) and fc2_w.shape == (d, ffn_dim)
+        _require_shape(fc1_w, (ffn_dim, d), f"{base}.mlp.fc1.weight")
+        _require_shape(fc1_b, (ffn_dim,), f"{base}.mlp.fc1.bias")
+        _require_shape(fc2_w, (d, ffn_dim), f"{base}.mlp.fc2.weight")
+        _require_shape(fc2_b, (d,), f"{base}.mlp.fc2.bias")
         emit_conv_pointwise(f"{lp}_fc1", f"{lp}_n2", f"{lp}_f1", fc1_w, fc1_b, "fp16", inits, extra, nodes, is_1d=True)
         nodes.append(_pb_node("Gelu", f"{lp}_gelu", [f"{lp}_f1"], [f"{lp}_f1g"]))
         emit_conv_pointwise(f"{lp}_fc2", f"{lp}_f1g", f"{lp}_f2", fc2_w, fc2_b, "fp16", inits, extra, nodes, is_1d=True)
@@ -527,6 +553,11 @@ def build_cross_kv_onnx(cfg: MoonshineConfig, store: SafetensorsStore, *, s_enc:
     d = cfg.d_model
     n_heads = cfg.num_heads
     head_dim = cfg.head_dim
+    if s_enc < head_dim:
+        raise ValueError(
+            f"s_enc={s_enc} < head_dim={head_dim}: cross_kv transpose [1, {n_heads}, {head_dim}, {s_enc}] -> "
+            f"[1, {n_heads}, {s_enc}, {head_dim}] requires s_enc >= head_dim (ane_hx_dma_tile bound)"
+        )
 
     inits: List[Tuple[str, np.ndarray]] = []
     extra: List[bytes] = [_pb_tensor_i64("sh_h", [1, n_heads, head_dim, s_enc])]
@@ -537,7 +568,8 @@ def build_cross_kv_onnx(cfg: MoonshineConfig, store: SafetensorsStore, *, s_enc:
         base = f"model.decoder.layers.{li}.encoder_attn"
         kw = store.get_f32(f"{base}.k_proj.weight")
         vw = store.get_f32(f"{base}.v_proj.weight")
-        assert kw.shape == (d, d) and vw.shape == (d, d)
+        _require_shape(kw, (d, d), f"{base}.k_proj.weight")
+        _require_shape(vw, (d, d), f"{base}.v_proj.weight")
         kv_w = np.concatenate([kw, vw], axis=0)
 
         emit_conv_pointwise(f"xkv_{li}", "enc_out", f"xkv_cat_{li}", kv_w, None, "fp16", inits, extra, nodes, is_1d=True)
@@ -638,7 +670,7 @@ def build_decoder_chunk_onnx(
     ]
 
     def emit_w1_ln_nobias(pfx: str, inp: str, out: str, w: np.ndarray) -> None:
-        assert w.shape == (d,)
+        _require_shape(w, (d,), f"{pfx}.weight")
         inits.append((f"{pfx}_g", canonicalize_fp16(w.reshape(d, 1, 1), f"{pfx}_g")))
         ln_in = inp
         if use_prescale:
@@ -772,8 +804,10 @@ def build_decoder_chunk_onnx(
         fc1_b = store.get_f32(f"{base}.mlp.fc1.bias")
         fc2_w = store.get_f32(f"{base}.mlp.fc2.weight")
         fc2_b = store.get_f32(f"{base}.mlp.fc2.bias")
-        assert fc1_w.shape == (2 * ffn_dim, d) and fc1_b.shape == (2 * ffn_dim,)
-        assert fc2_w.shape == (d, ffn_dim) and fc2_b.shape == (d,)
+        _require_shape(fc1_w, (2 * ffn_dim, d), f"{base}.mlp.fc1.weight")
+        _require_shape(fc1_b, (2 * ffn_dim,), f"{base}.mlp.fc1.bias")
+        _require_shape(fc2_w, (d, ffn_dim), f"{base}.mlp.fc2.weight")
+        _require_shape(fc2_b, (d,), f"{base}.mlp.fc2.bias")
         emit_conv_pointwise(f"{lp}_fc1", f"{lp}_n3", f"{lp}_f1", fc1_w, fc1_b, "fp16", inits, extra, nodes, is_1d=False)
         nodes.extend([
             _pb_node(
@@ -808,7 +842,7 @@ def build_final_norm_onnx(cfg: MoonshineConfig, store: SafetensorsStore, *, ln_p
     """Build final weight-only decoder LayerNorm graph: `[1, D, 1, 1] -> [1, D, 1, 1]`."""
     d = cfg.d_model
     w = store.get_f32("model.decoder.norm.weight")
-    assert w.shape == (d,)
+    _require_shape(w, (d,), "model.decoder.norm.weight")
 
     use_prescale = ln_prescale != 1.0
     eps_val = _prescaled_ln_eps(DEFAULT_LN_EPS, ln_prescale) if use_prescale else DEFAULT_LN_EPS
@@ -848,7 +882,8 @@ def build_lm_head_chunk_onnx(
 ) -> bytes:
     """Build one full-FP16 LM-head projection chunk: `[1, D, 1, 1] -> [1, vocab_count, 1, 1]`."""
     vocab_count, d = lm_weight_slice.shape
-    assert d == cfg.d_model
+    if d != cfg.d_model:
+        raise ValueError(f"lm_head weight slice d={d} != cfg.d_model={cfg.d_model}")
     inits: List[Tuple[str, np.ndarray]] = []
     extra: List[bytes] = []
     nodes: List[bytes] = []
@@ -952,8 +987,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    if args.max_secs <= 0.0:
-        ap.error("--max-secs must be positive")
+    if not np.isfinite(args.max_secs) or args.max_secs <= 0.0:
+        ap.error("--max-secs must be a finite positive float")
     if args.encoder_layers_per_chunk <= 0:
         ap.error("--encoder-layers-per-chunk must be positive")
     if not (1 <= args.decoder_layers_per_chunk <= 2):
@@ -985,6 +1020,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         model_dir = resolve_hf_model_dir(args.model, cache_root)
         cfg = load_moonshine_config(model_dir)
+        if s_enc < cfg.head_dim:
+            ap.error(
+                f"--max-secs={args.max_secs:g} produces s_enc={s_enc} < head_dim={cfg.head_dim}; "
+                "increase --max-secs so s_enc >= head_dim (required by cross_kv transpose ane_hx_dma_tile bound)"
+            )
         max_dec_len = args.max_dec_len if args.max_dec_len is not None else cfg.max_position_embeddings
         if max_dec_len < 2:
             raise ValueError(f"--max-dec-len must be >= 2, got {max_dec_len}")

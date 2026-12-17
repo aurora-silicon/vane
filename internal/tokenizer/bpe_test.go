@@ -1275,6 +1275,138 @@ func TestPreTokenizerAndDecoderFailClosedValidation(t *testing.T) {
 	}
 }
 
+func TestStripDecoderPerTokenAndEdgeCases(t *testing.T) {
+	// 1. Direct unit coverage of applyStripString edge cases (stop > 0, start > len, stop > len, multi-byte, empty).
+	directCases := []struct {
+		name string
+		in   string
+		rule stripRule
+		want string
+	}{
+		{"start_only", "  hi  ", stripRule{content: " ", start: 1, stop: 0}, " hi  "},
+		{"stop_only", "  hi  ", stripRule{content: " ", start: 0, stop: 1}, "  hi "},
+		{"both_start_stop", "  hi  ", stripRule{content: " ", start: 1, stop: 2}, " hi"},
+		{"start_gt_len", "   ", stripRule{content: " ", start: 10, stop: 0}, ""},
+		{"stop_gt_len", "   ", stripRule{content: " ", start: 0, stop: 10}, ""},
+		{"start_and_stop_gt_len", "  a  ", stripRule{content: " ", start: 10, stop: 10}, "a"},
+		{"start_and_stop_gt_len_all_content", "  ", stripRule{content: " ", start: 5, stop: 5}, ""},
+		{"multibyte_content", "▁▁ok▁▁▁", stripRule{content: "▁", start: 1, stop: 2}, "▁ok▁"},
+		{"empty_content_noop", "  hi  ", stripRule{content: "", start: 2, stop: 2}, "  hi  "},
+	}
+	for _, tc := range directCases {
+		if got := applyStripString(tc.in, tc.rule); got != tc.want {
+			t.Errorf("applyStripString(%s: %q, %+v) = %q, want %q", tc.name, tc.in, tc.rule, got, tc.want)
+		}
+	}
+
+	makeTok := func(decoder any) *Tokenizer {
+		t.Helper()
+		doc := map[string]any{
+			"version":       "1.0",
+			"normalizer":    nil,
+			"pre_tokenizer": nil,
+			"decoder":       decoder,
+			"model": map[string]any{
+				"type": "BPE",
+				"vocab": map[string]int32{
+					"  hi  ":  0,
+					" world ": 1,
+					"   ":     2,
+					"!":       3,
+					"a ":      4,
+				},
+				"merges": []any{},
+			},
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		tok, err := Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return tok
+	}
+
+	streamDecode := func(tok *Tokenizer, ids []int32) string {
+		sd := tok.NewStreamDecoder(true)
+		var sb strings.Builder
+		for _, id := range ids {
+			sb.WriteString(sd.Push(id))
+		}
+		sb.WriteString(sd.Flush())
+		return sb.String()
+	}
+
+	// 2. Per-token Strip decoder WITHOUT prior Fuse (exercises cfg.stripPerTok -> applyStripString).
+	perTok := makeTok(map[string]any{"type": "Strip", "content": " ", "start": 1, "stop": 1})
+	if len(perTok.dec.stripPerTok) != 1 || len(perTok.dec.stripStream) != 0 {
+		t.Fatalf("expected stripPerTok=1 stripStream=0, got %d/%d", len(perTok.dec.stripPerTok), len(perTok.dec.stripStream))
+	}
+	// Each token loses at most 1 leading and 1 trailing space:
+	// "  hi  " -> " hi ", " world " -> "world", "   " -> " ", "!" -> "!"
+	perTokIDs := []int32{0, 1, 2, 3}
+	wantPerTok := " hi world !"
+	if got := perTok.Decode(perTokIDs, true); got != wantPerTok {
+		t.Fatalf("per-token Strip Decode = %q, want %q", got, wantPerTok)
+	}
+	if got := streamDecode(perTok, perTokIDs); got != wantPerTok {
+		t.Fatalf("per-token Strip StreamDecoder = %q, want %q", got, wantPerTok)
+	}
+
+	// Per-token Strip with start > len and stop > len (no Fuse).
+	perTokOver := makeTok(map[string]any{"type": "Strip", "content": " ", "start": 10, "stop": 10})
+	if got := perTokOver.Decode([]int32{0, 2, 1, 3}, true); got != "hiworld!" {
+		t.Fatalf("per-token Strip(start=10,stop=10) Decode = %q, want %q", got, "hiworld!")
+	}
+
+	// 3. Stream Strip decoder WITH prior Fuse (stop > 0, start > len, stop > len).
+	streamTok := makeTok(map[string]any{
+		"type": "Sequence",
+		"decoders": []any{
+			map[string]any{"type": "Fuse"},
+			map[string]any{"type": "Strip", "content": " ", "start": 1, "stop": 2},
+		},
+	})
+	if len(streamTok.dec.stripStream) != 1 || len(streamTok.dec.stripPerTok) != 0 {
+		t.Fatalf("expected stripStream=1 stripPerTok=0, got %d/%d", len(streamTok.dec.stripStream), len(streamTok.dec.stripPerTok))
+	}
+	// Concatenated: "  hi  " + "   " = "  hi     " -> strip 1 leading, 2 trailing -> " hi   "
+	if got := streamTok.Decode([]int32{0, 2}, true); got != " hi   " {
+		t.Fatalf("Fuse+Strip(1,2) Decode = %q, want %q", got, " hi   ")
+	}
+	// Verify holdback + Flush + Reset on stream Strip with stop > 0.
+	sd := streamTok.NewStreamDecoder(true)
+	c0 := sd.Push(4) // "a " (len 2 <= holdBackBytes=2 -> held back)
+	if c0 != "" {
+		t.Fatalf("Fuse+Strip(1,2) Push(\"a \") = %q, want empty (held back)", c0)
+	}
+	if tail := sd.Flush(); tail != "a" {
+		t.Fatalf("Fuse+Strip(1,2) Flush(\"a \") = %q, want \"a\" (stop > trailing spaces)", tail)
+	}
+	sd.Reset()
+	if got := sd.Push(2) + sd.Flush(); got != "" {
+		// "   " (3 spaces): start=1 strips 1 leading -> "  ", stop=2 strips 2 trailing -> ""
+		t.Fatalf("Fuse+Strip(1,2) after Reset on \"   \" = %q, want empty", got)
+	}
+
+	// Fuse + Strip with start > len and stop > len on short stream.
+	streamOver := makeTok(map[string]any{
+		"type": "Sequence",
+		"decoders": []any{
+			map[string]any{"type": "Fuse"},
+			map[string]any{"type": "Strip", "content": " ", "start": 10, "stop": 10},
+		},
+	})
+	if got := streamOver.Decode([]int32{2}, true); got != "" {
+		t.Fatalf("Fuse+Strip(10,10) on \"   \" = %q, want empty", got)
+	}
+	if got := streamOver.Decode([]int32{0}, true); got != "hi" {
+		t.Fatalf("Fuse+Strip(10,10) on \"  hi  \" = %q, want \"hi\"", got)
+	}
+}
+
 func TestRealMoonshineTokenizerIfPresent(t *testing.T) {
 	paths := []string{
 		"/tmp/m14_moonshine_hf/tiny/tokenizer.json",
