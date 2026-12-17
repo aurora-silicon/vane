@@ -861,6 +861,178 @@ private def testNegativeFailClosed (_ : Unit) : Except String Unit := do
   expectCompileReject "neg_pow_exp4" (pbWrapModel 17 gBadPow)
 
 -- ============================================================================
+-- 9. Static INT64 Signed 64-Bit Overflow Fail-Closed & In-Range Control Tests
+-- ============================================================================
+
+private def fp16ZeroToSeven : Array UInt16 := #[
+  0x0000, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700
+]
+
+private def mkInt64GatherGraph (name : String) (inits : Array ProtoBuilder)
+    (nodes : Array ProtoBuilder) : ByteArray :=
+  pbWrapModel 20 (pbGraph name
+    #[pbVITyped "X" #[1, 8, 1, 1]]
+    #[pbVITyped "Y" #[1, 1, 1, 1]]
+    inits nodes)
+
+private def expectInt64OverflowReject (label : String) (rawOnnx : ByteArray)
+    (xSurf : Machine.Surface UInt16) : Except String Unit := do
+  expectCompileReject label rawOnnx
+  match evalOnnxBytesExtendedMemoized rawOnnx #[xSurf] with
+  | .ok _ => throw s!"{label}: expected evalOnnxBytes to reject INT64 overflow, but succeeded"
+  | .error _ => pure ()
+
+private def testInt64OverflowFailClosed (_ : Unit) : Except String Unit := do
+  let dX ← dimsOfShape! "i64_ovf" [1, 8, 1, 1]
+  let xSurf := surfaceOf dX fun ch _ _ => fp16ZeroToSeven.getD ch.val 0x0000
+  let i64Min : Int := -9223372036854775808
+  let i64Max : Int := 9223372036854775807
+  let pow2_62 : Int := 4611686018427387904
+
+  -- 1. Exact review reproducer: Mul(2^62, 4) -> Div(P, 2^62) -> Gather(X, I, axis=1)
+  let rawRepro := mkInt64GatherGraph "neg_i64_mul_div_repro"
+    #[pbI64RawTensor "A" #[1] #[pow2_62], pbI64RawTensor "B" #[1] #[4]]
+    #[
+      pbNode "Mul" "m1" #["A", "B"] #["P"],
+      pbNode "Div" "d1" #["P", "A"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_mul_div_repro" rawRepro xSurf
+
+  -- 2a. Add positive overflow: INT64_MAX + 1
+  let rawAddPos := mkInt64GatherGraph "neg_i64_add_max_p1"
+    #[pbI64RawTensor "A" #[1] #[i64Max], pbI64RawTensor "B" #[1] #[1]]
+    #[
+      pbNode "Add" "a1" #["A", "B"] #["S"],
+      pbNode "Sub" "s1" #["S", "A"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_add_max_p1" rawAddPos xSurf
+
+  -- 2b. Add negative overflow: INT64_MIN + (-1)
+  let rawAddNeg := mkInt64GatherGraph "neg_i64_add_min_m1"
+    #[pbI64RawTensor "A" #[1] #[i64Min], pbI64RawTensor "B" #[1] #[-1], pbI64RawTensor "C" #[1] #[i64Max]]
+    #[
+      pbNode "Add" "a1" #["A", "B"] #["S"],
+      pbNode "Add" "a2" #["S", "C"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_add_min_m1" rawAddNeg xSurf
+
+  -- 3a. Sub negative overflow: INT64_MIN - 1
+  let rawSubNeg := mkInt64GatherGraph "neg_i64_sub_min_m1"
+    #[pbI64RawTensor "A" #[1] #[i64Min], pbI64RawTensor "B" #[1] #[1], pbI64RawTensor "C" #[1] #[i64Max]]
+    #[
+      pbNode "Sub" "s1" #["A", "B"] #["S"],
+      pbNode "Add" "a2" #["S", "C"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_sub_min_m1" rawSubNeg xSurf
+
+  -- 3b. Sub positive overflow: INT64_MAX - (-1)
+  let rawSubPos := mkInt64GatherGraph "neg_i64_sub_max_m_neg1"
+    #[pbI64RawTensor "A" #[1] #[i64Max], pbI64RawTensor "B" #[1] #[-1]]
+    #[
+      pbNode "Sub" "s1" #["A", "B"] #["S"],
+      pbNode "Sub" "s2" #["S", "A"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_sub_max_m_neg1" rawSubPos xSurf
+
+  -- 4. Mul overflow: INT64_MIN * (-1)
+  let rawMulMin := mkInt64GatherGraph "neg_i64_mul_min_neg1"
+    #[pbI64RawTensor "A" #[1] #[i64Min], pbI64RawTensor "B" #[1] #[-1], pbI64RawTensor "D" #[1] #[pow2_62]]
+    #[
+      pbNode "Mul" "m1" #["A", "B"] #["P"],
+      pbNode "Div" "d1" #["P", "D"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_mul_min_neg1" rawMulMin xSurf
+
+  -- 5. Div overflow: INT64_MIN / (-1)
+  let rawDivMin := mkInt64GatherGraph "neg_i64_div_min_neg1"
+    #[pbI64RawTensor "A" #[1] #[i64Min], pbI64RawTensor "B" #[1] #[-1], pbI64RawTensor "D" #[1] #[pow2_62]]
+    #[
+      pbNode "Div" "d1" #["A", "B"] #["Q"],
+      pbNode "Div" "d2" #["Q", "D"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_div_min_neg1" rawDivMin xSurf
+
+  -- 6. Empty-tensor INT64 Concat axis-dimension overflow: [0, 2^62] ++ [0, 2^62] -> [0, 2^63]
+  let rawCatOvf := mkInt64GatherGraph "neg_i64_concat_dim_ovf"
+    #[
+      pbI64RawTensor "E1" #[0, pow2_62] #[],
+      pbI64RawTensor "E2" #[0, pow2_62] #[],
+      pbI64RawTensor "D" #[1] #[pow2_62]
+    ]
+    #[
+      pbNode "Concat" "c1" #["E1", "E2"] #["C"] #[pbAttrInt "axis" 1],
+      pbNode "Shape" "sh1" #["C"] #["S"] #[pbAttrInt "start" 1, pbAttrInt "end" 2],
+      pbNode "Div" "d1" #["S", "D"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  expectInt64OverflowReject "neg_i64_concat_dim_ovf" rawCatOvf xSurf
+
+private def testInt64InRangeControl (_ : Unit) : Except String Unit := do
+  let dX ← dimsOfShape! "i64_ctrl" [1, 8, 1, 1]
+  let dY ← dimsOfShape! "i64_ctrl_y" [1, 1, 1, 1]
+  let xSurf := surfaceOf dX fun ch _ _ => fp16ZeroToSeven.getD ch.val 0x0000
+  let i64Min : Int := -9223372036854775808
+  let i64Max : Int := 9223372036854775807
+  let pow2_56 : Int := 72057594037927936
+
+  let checkExactOut (label : String) (rawOnnx : ByteArray) (wantWord : UInt16) : Except String Unit := do
+    let wants ← evalOnnxBytesExtendedMemoized rawOnnx #[xSurf]
+    if h : 0 < dY.c ∧ 0 < dY.h ∧ 0 < dY.w then
+      let gotWord := elem dY wants[0]! ⟨0, h.1⟩ ⟨0, h.2.1⟩ ⟨0, h.2.2⟩
+      if gotWord != wantWord then
+        throw s!"{label}: expected FP16 word {repr wantWord}, got {repr gotWord}"
+    else
+      throw s!"{label}: unexpected empty output dims {repr dY}"
+    checkOnnxExtendedMemoized0Ulp label rawOnnx #[[1, 8, 1, 1]] #[xSurf] #[[1, 1, 1, 1]]
+
+  -- 1. In-range control: A = 2^56, B = 4 -> P = 2^58, I = Div(P, A) = 4 -> Y = 4.0 (0x4400)
+  let rawCtrl := mkInt64GatherGraph "i64_in_range_mul_div_ctrl"
+    #[pbI64RawTensor "A" #[1] #[pow2_56], pbI64RawTensor "B" #[1] #[4]]
+    #[
+      pbNode "Mul" "m1" #["A", "B"] #["P"],
+      pbNode "Div" "d1" #["P", "A"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  checkExactOut "i64_in_range_mul_div_ctrl" rawCtrl 0x4400
+
+  -- 2. Boundary in-range Add/Sub: (INT64_MAX + 0) - (INT64_MAX - 3) = 3 -> Y = 3.0 (0x4200)
+  let rawAddMax0 := mkInt64GatherGraph "i64_boundary_max_add0"
+    #[
+      pbI64RawTensor "A" #[1] #[i64Max],
+      pbI64RawTensor "Z" #[1] #[0],
+      pbI64RawTensor "C" #[1] #[i64Max - 3]
+    ]
+    #[
+      pbNode "Add" "a1" #["A", "Z"] #["S"],
+      pbNode "Sub" "s1" #["S", "C"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  checkExactOut "i64_boundary_max_add0" rawAddMax0 0x4200
+
+  -- 3. Boundary in-range Div/Add: (INT64_MIN / 1) + INT64_MAX + 6 = 5 -> Y = 5.0 (0x4500)
+  let rawDivMin1 := mkInt64GatherGraph "i64_boundary_min_div1"
+    #[
+      pbI64RawTensor "A" #[1] #[i64Min],
+      pbI64RawTensor "One" #[1] #[1],
+      pbI64RawTensor "Max" #[1] #[i64Max],
+      pbI64RawTensor "Six" #[1] #[6]
+    ]
+    #[
+      pbNode "Div" "d1" #["A", "One"] #["Q"],
+      pbNode "Add" "a1" #["Q", "Max"] #["M1"],
+      pbNode "Add" "a2" #["M1", "Six"] #["I"],
+      pbNode "Gather" "g1" #["X", "I"] #["Y"] #[pbAttrInt "axis" 1]
+    ]
+  checkExactOut "i64_boundary_min_div1" rawDivMin1 0x4500
+
+-- ============================================================================
 -- Suite Entry Point
 -- ============================================================================
 
@@ -878,6 +1050,8 @@ public def runOnnxExtendedTests (parallel : Bool := true) : IO (Array TestResult
     fun () => runCheck "onnx_ext_rank5_qkv_unpack" testRank5QkvUnpack,
     fun () => runCheck "onnx_ext_rank5_qkv_slice_reshape" testRank5QkvSliceReshape,
     fun () => runCheck "onnx_ext_negative_fail_closed" testNegativeFailClosed,
+    fun () => runCheck "onnx_ext_int64_overflow_fail_closed" testInt64OverflowFailClosed,
+    fun () => runCheck "onnx_ext_int64_in_range_control" testInt64InRangeControl,
     fun () => runCheck "onnx_ext_raw_tokens_first_vit_1block" testRawTokensFirstViT1Block,
     fun () => runCheck "onnx_ext_layout_lift_matmul_large" testLayoutLiftMatmulLarge,
     fun () => runCheck "onnx_ext_layout_lift_mlp_zero_mid_transpose" testLayoutLiftMlpZeroMidTranspose

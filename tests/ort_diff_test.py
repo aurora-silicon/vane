@@ -811,6 +811,48 @@ def verify_case(
     )
 
 
+def verify_compile_reject(
+    label: str,
+    vane_bin: Path,
+    model_bytes: bytes,
+    *,
+    expected_substr: Optional[str] = None,
+    targets: Sequence[str] = ("h16", "h17"),
+) -> str:
+    with tempfile.TemporaryDirectory(prefix="vane_ort_reject_") as td:
+        work = Path(td)
+        mpath = work / "model.onnx"
+        mpath.write_bytes(model_bytes)
+        last_err = ""
+        for tgt in targets:
+            out_dir = work / f"out_{tgt}"
+            res = subprocess.run(
+                [
+                    str(vane_bin),
+                    "compile-onnx",
+                    "--target",
+                    tgt,
+                    "--model",
+                    str(mpath),
+                    "--out-dir",
+                    str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                raise AssertionError(
+                    f"{label}/{tgt}: expected vane compile-onnx to reject, but succeeded"
+                )
+            combined = (res.stderr + "\n" + res.stdout).strip()
+            if expected_substr is not None and expected_substr not in combined:
+                raise AssertionError(
+                    f"{label}/{tgt}: expected error containing {expected_substr!r}, got: {combined}"
+                )
+            last_err = combined.splitlines()[0] if combined else f"exit={res.returncode}"
+        return f"rejected on {','.join(targets)} ({last_err})"
+
+
 def _quantize_sym_per_ch(w_raw: np.ndarray, qmax: int) -> Tuple[np.ndarray, np.ndarray]:
     w_f32 = np.asarray(w_raw, dtype=np.float32)
     cout = w_f32.shape[0]
@@ -1301,6 +1343,22 @@ def main() -> int:
             partition=partition,
             validate_hwx=validate_hwx,
             check_tasks=check_tasks,
+            targets=targets,
+        )
+        record(label, info)
+
+    def run_and_record_reject(
+        label: str,
+        model_bytes: bytes,
+        *,
+        expected_substr: Optional[str] = None,
+        targets: Sequence[str] = ("h16", "h17"),
+    ) -> None:
+        info = verify_compile_reject(
+            label,
+            vane_bin,
+            model_bytes,
+            expected_substr=expected_substr,
             targets=targets,
         )
         record(label, info)
@@ -4867,8 +4925,11 @@ def main() -> int:
             m_erf,
             [("x", ex)],
             erf_sh,
-            max_abs_limit=3e-3,
-            rmse_limit=1e-3,
+            # ORT aarch64 CPU Erf uses a fast polynomial approximation (~2e-3)
+            # on top of Vane's 33-point FP16 LUT (~2e-3), reaching ~0.0039 max_abs
+            # / ~0.0014 rmse on ubuntu-24.04-arm vs ~0.0020 / ~0.0008 on x86_64.
+            max_abs_limit=6e-3,
+            rmse_limit=2.5e-3,
             validate_hwx=True,
         )
 
@@ -5418,6 +5479,132 @@ def main() -> int:
         max_abs_limit=4e-2,
         rmse_limit=1.5e-2,
         check_tasks=_assert_raw_vit_lifted,
+    )
+
+    # 13l. Static INT64 signed 64-bit overflow fail-closed + in-range control (5 tests)
+    i64_x = np.arange(8, dtype="<f2").reshape(1, 8, 1, 1)
+    i64_min = -(1 << 63)
+    i64_max = (1 << 63) - 1
+    pow2_56 = 72057594037927936
+    pow2_62 = 4611686018427387904
+
+    # 13l-1. In-range control: A=2^56, B=4 -> P=Mul(A,B)=2^58 -> I=Div(P,A)=4 -> Gather(X,I,axis=1)=4.0
+    m_i64_ctrl = _pb_model(
+        "m17b_i64_in_range_ctrl",
+        [("X", [1, 8, 1, 1])],
+        [("Y", [1, 1, 1, 1])],
+        [
+            _pb_node("Mul", "m1", ["A", "B"], ["P"]),
+            _pb_node("Div", "d1", ["P", "A"], ["I"]),
+            _pb_node("Gather", "g1", ["X", "I"], ["Y"], [_pb_attr_int("axis", 1)]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("A", [pow2_56]),
+            _pb_tensor_i64("B", [4]),
+        ],
+        opset=20,
+    )
+    with tempfile.TemporaryDirectory(prefix="vane_ort_i64_ctrl_") as td_ctrl:
+        p_ctrl = Path(td_ctrl) / "ctrl.onnx"
+        p_ctrl.write_bytes(m_i64_ctrl)
+        ort_ctrl_y = run_ort(p_ctrl, {"X": i64_x})[0]
+        assert int(ort_ctrl_y.view(np.uint16).reshape(-1)[0]) == 0x4400, (
+            f"expected ORT in-range control output 4.0 (0x4400), got {ort_ctrl_y}"
+        )
+    run_and_record(
+        "M17B INT64 In-Range Control Mul(2^56,4)->Div->Gather(axis=1)==4.0",
+        m_i64_ctrl,
+        [("X", i64_x)],
+        [1, 1, 1, 1],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    # 13l-2..5. Negative fail-closed INT64 overflow rejections (Mul, Add, Sub, Div)
+    m_i64_repro = _pb_model(
+        "m17b_i64_mul_overflow_repro",
+        [("X", [1, 8, 1, 1])],
+        [("Y", [1, 1, 1, 1])],
+        [
+            _pb_node("Mul", "m1", ["A", "B"], ["P"]),
+            _pb_node("Div", "d1", ["P", "A"], ["I"]),
+            _pb_node("Gather", "g1", ["X", "I"], ["Y"], [_pb_attr_int("axis", 1)]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("A", [pow2_62]),
+            _pb_tensor_i64("B", [4]),
+        ],
+        opset=20,
+    )
+    run_and_record_reject(
+        "M17B INT64 Overflow Reject Mul(2^62,4)->Div->Gather",
+        m_i64_repro,
+        expected_substr="overflows signed 64-bit integer range",
+    )
+
+    m_i64_add_ovf = _pb_model(
+        "m17b_i64_add_overflow",
+        [("X", [1, 8, 1, 1])],
+        [("Y", [1, 1, 1, 1])],
+        [
+            _pb_node("Add", "a1", ["A", "B"], ["S"]),
+            _pb_node("Sub", "s1", ["S", "A"], ["I"]),
+            _pb_node("Gather", "g1", ["X", "I"], ["Y"], [_pb_attr_int("axis", 1)]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("A", [i64_max]),
+            _pb_tensor_i64("B", [1]),
+        ],
+        opset=20,
+    )
+    run_and_record_reject(
+        "M17B INT64 Overflow Reject Add(INT64_MAX,1)",
+        m_i64_add_ovf,
+        expected_substr="overflows signed 64-bit integer range",
+    )
+
+    m_i64_sub_ovf = _pb_model(
+        "m17b_i64_sub_overflow",
+        [("X", [1, 8, 1, 1])],
+        [("Y", [1, 1, 1, 1])],
+        [
+            _pb_node("Sub", "s1", ["A", "B"], ["S"]),
+            _pb_node("Add", "a2", ["S", "C"], ["I"]),
+            _pb_node("Gather", "g1", ["X", "I"], ["Y"], [_pb_attr_int("axis", 1)]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("A", [i64_min]),
+            _pb_tensor_i64("B", [1]),
+            _pb_tensor_i64("C", [i64_max]),
+        ],
+        opset=20,
+    )
+    run_and_record_reject(
+        "M17B INT64 Overflow Reject Sub(INT64_MIN,1)",
+        m_i64_sub_ovf,
+        expected_substr="overflows signed 64-bit integer range",
+    )
+
+    m_i64_div_ovf = _pb_model(
+        "m17b_i64_div_overflow",
+        [("X", [1, 8, 1, 1])],
+        [("Y", [1, 1, 1, 1])],
+        [
+            _pb_node("Div", "d1", ["A", "B"], ["Q"]),
+            _pb_node("Div", "d2", ["Q", "D"], ["I"]),
+            _pb_node("Gather", "g1", ["X", "I"], ["Y"], [_pb_attr_int("axis", 1)]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("A", [i64_min]),
+            _pb_tensor_i64("B", [-1]),
+            _pb_tensor_i64("D", [pow2_62]),
+        ],
+        opset=20,
+    )
+    run_and_record_reject(
+        "M17B INT64 Overflow Reject Div(INT64_MIN,-1)",
+        m_i64_div_ovf,
+        expected_substr="overflows signed 64-bit integer range",
     )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")

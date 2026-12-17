@@ -95,7 +95,7 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 - **Single unbroken E2E pipeline:** `vane compile-onnx` compiles self-contained static-shape FP16 &amp; quantized/palettized `.onnx` bytes via `compileOnnxBytes`, running only passes composed into `compileOnnxBytes_e2e_sound`: `layoutLiftCore` → `fuseConvActBitExactCore` → `dce` → `viewSimplify` → `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain`.
 - **Explicit FP16 / ANE `neNorm` domain:** `compileOnnxBytes_e2e_sound` makes `InputsNonNaN` and `InputsNeNorm` (no `NaN` / no `-0.0`) explicit conditional preconditions keyed on `requires_non_nan_inputs` and `requires_ne_norm_inputs` in `chain.json`. `vane-runner` enforces those flags on runtime inputs and requires `verification == "semantic"`.
 - **Bit-exact fusion &amp; selective layout lifting:** `layoutLiftCore` selectively lifts static-weight 3D `MatMul([1, S, D], const [D, F])` into channels-first `1×1 Conv` over `[1, D, 1, S]` while tracking channels-first twins across commuting elementwise/view ops so intermediate transposes cancel automatically via `dce`; `fuseConvActBitExactCore` fuses `Conv + Act` only when `isBitExactConvAct` holds (`Conv + Relu`/`Clip`/`Sigmoid`/`Tanh`/`HardSigmoid(alpha ≥ 0.2, 0.5)`), and `fuseMatmulTransposeBitExactLoop` fuses 4D `MatMul + Transpose([0,1,3,2])` into `trA`/`trB` only when `GraphBitExactMatmul4D` holds, preserving `0 ULP` equivalence end-to-end; non-bit-exact pairs (such as `Conv + HardSigmoid(1/6, 0.5)` inside `HardSwish`) stay unfused at `0 ULP`.
-- **Offline preprocessing boundary:** Lossy or host-`Float64` preprocessing (`FP32 → FP16` weight casting, `BatchNorm` folding into `Conv`, post-training quantization/palettization) lives outside `vane` before the verified ONNX boundary, and [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`, `304/304` tests) validates `evalOnnxBytes` and `sim-hwx` against ONNX Runtime.
+- **Offline preprocessing boundary:** Lossy or host-`Float64` preprocessing (`FP32 → FP16` weight casting, `BatchNorm` folding into `Conv`, post-training quantization/palettization) lives outside `vane` before the verified ONNX boundary, and [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`, `309/309` tests) validates `evalOnnxBytes` and `sim-hwx` against ONNX Runtime.
 
 </details>
 
@@ -103,7 +103,7 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 
 ### End-to-End Verified `compile-onnx` Operators (45 ONNX Ops, 9 Native Quant/Pal Formats)
 
-All 45 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`304/304` PASS), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (`4,528/4,627` axiom-clean theorems, `1,146/1,146` Lean tests, `101` silicon evidence rows, `64/64` pins):
+All 45 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`309/309` PASS), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (`4,528/4,627` axiom-clean theorems, `1,148/1,148` Lean tests, `101` silicon evidence rows, `64/64` pins):
 
 | Category | End-to-End Verified in `vane compile-onnx` |
 | --- | --- |
