@@ -9,6 +9,7 @@ import Vane.Proofs.E2E.SimExtended
 import Vane.Proofs.CoreIR
 import Vane.Proofs.Fusion
 import Vane.Proofs.ViewSimplify
+import Vane.Proofs.LayoutLift
 import Vane.Proofs.UnifiedChain
 import all Vane.Proofs.VerifyChain
 import all Vane.Proofs.VerifyTileView
@@ -228,6 +229,22 @@ private theorem extractDefaultOnnxOpset_ge7 {ops : List Vane.Frontend.Onnx.OnnxO
     (h : extractDefaultOnnxOpset ops = .ok v) : v ≥ 7 :=
   extractDefaultOnnxOpsetGo_ge7 (fun _ hF => by cases hF) h
 
+private theorem onnxCoreQuantSem_layoutLiftSem : Vane.Proofs.LayoutLiftSem onnxCoreQuantSem where
+  viewLaw := onnxCoreQuantSem_viewLaw
+  nonLut := onnxCoreQuantSem_evalOp_ne_lut
+  lutEval := ⟨onnxNeActEval, fun act x outTy => by
+    unfold onnxCoreQuantSem mkCoreSemantics onnxCoreQuantEvalCompute
+    dsimp only
+    have hu : unliftFp16Tensors? [liftFp16Tensor x] = some [x] := by
+      simp [unliftFp16Tensors?, unliftFp16Tensor_liftFp16Tensor]
+    rw [hu]; rfl⟩
+  lutUnlift := fun act ins outTys outs h => by
+    unfold onnxCoreQuantSem mkCoreSemantics onnxCoreQuantEvalCompute at h
+    dsimp only at h
+    cases hu : unliftFp16Tensors? ins with
+    | none => rw [hu] at h; cases h
+    | some insF => exact ⟨insF, rfl⟩
+
 /-- Single unbroken top-level End-to-End ONNX → HWX Soundness Theorem
     (proving `Vane.Spec.S_compileOnnxBytes_e2e_sound`). -/
 theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := by
@@ -263,8 +280,10 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     outputs := coreOutputs.toArray
   }
   have hwf0 : WellFormed g0Def := validateGraph_ok_implies_wellFormed g0Def hValG0
-  generalize hg1Eq : (fuseConvActBitExactCore g0Def).1 = g1 at hLowerAne
-  have hwf1 : WellFormed g1 := by rw [← hg1Eq]; exact wellFormed_fuseConvActBitExactCore g0Def hwf0
+  let gLift : SSAGraph CoreOp := layoutLiftCore g0Def
+  have hwfLift : WellFormed gLift := Vane.Proofs.wellFormed_layoutLiftCore g0Def hwf0
+  generalize hg1Eq : (fuseConvActBitExactCore gLift).1 = g1 at hLowerAne
+  have hwf1 : WellFormed g1 := by rw [← hg1Eq]; exact wellFormed_fuseConvActBitExactCore gLift hwfLift
   have hwfDce : WellFormed (dce g1) := Vane.Proofs.wellFormed_dce g1 hwf1
   let g2 : SSAGraph CoreOp := viewSimplify (dce g1) compileOnnxViewFuel
   have hwf2 : WellFormed g2 :=
@@ -275,7 +294,8 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   have hG3In : g3.inputs = g0Def.inputs :=
     (Vane.Proofs.fuseMatmulTransposeBitExactLoop_inputs (g2.nodes.size + 1) g2 0 hwf2).trans
       ((viewSimplify_inputs (dce g1) compileOnnxViewFuel).trans
-        (by rw [← hg1Eq]; exact fuseConvActBitExactCore_inputs g0Def))
+        ((show g1.inputs = gLift.inputs from by rw [← hg1Eq]; exact fuseConvActBitExactCore_inputs gLift).trans
+          (Vane.Proofs.layoutLiftCore_inputs g0Def)))
   have hCore : MultiCoreDagGraph g3 := lowerCoreToAne_strict_multiCoreDag g3 _ aneProg hLowerAne
   have hG0InList : g0Def.inputs.toList =
       inSpecs.toList.zipIdx.map fun p =>
@@ -449,9 +469,12 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
 
   have hEvalOnnxG3 : evalGraphOutputs onnxCoreQuantSem g3 (liftFp16Env env0) =
       some (ysCore.map liftFp16Tensor) := by
+    have hGLift : evalGraphOutputs onnxCoreQuantSem gLift (liftFp16Env env0) =
+        some (ysCore.map liftFp16Tensor) :=
+      Vane.Proofs.layoutLiftCore_sound onnxCoreQuantSem_layoutLiftSem g0Def hwf0 (liftFp16Env env0) _ hEvalOnnxG0
     have hG1 : evalGraphOutputs onnxCoreQuantSem g1 (liftFp16Env env0) = some (ysCore.map liftFp16Tensor) := by
       rw [← hg1Eq]
-      exact fuseConvActBitExactCore_bitExact_onnxCoreQuantSem g0Def hwf0 env0 _ hEvalOnnxG0
+      exact fuseConvActBitExactCore_bitExact_onnxCoreQuantSem gLift hwfLift env0 _ hGLift
     have hDce : evalGraphOutputs onnxCoreQuantSem (dce g1) (liftFp16Env env0) =
         some (ysCore.map liftFp16Tensor) :=
       Vane.Proofs.evalGraph_dce onnxCoreQuantSem g1 hwf1 (liftFp16Env env0) _ hG1
@@ -486,9 +509,12 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         rw [hEnv0Lift]
         simp only [hInMatch, ↓reduceIte]
         simp only [g0Def, hEvalAllCore, hEvalCoreVals]
+      have hGLift : evalGraphOutputs coreFp16QuantSem gLift (liftFp16Env env0) =
+          some (ysCore.map liftFp16Tensor) :=
+        Vane.Proofs.layoutLiftCore_sound_coreFp16QuantSem g0Def hwf0 (liftFp16Env env0) _ hG0
       have hG1 : evalGraphOutputs coreFp16QuantSem g1 (liftFp16Env env0) = some (ysCore.map liftFp16Tensor) := by
         rw [← hg1Eq]
-        exact fuseConvActBitExactCore_bitExact_coreFp16QuantSem g0Def hwf0 env0 _ hG0
+        exact fuseConvActBitExactCore_bitExact_coreFp16QuantSem gLift hwfLift env0 _ hGLift
       have hDce : evalGraphOutputs coreFp16QuantSem (dce g1) (liftFp16Env env0) =
           some (ysCore.map liftFp16Tensor) :=
         Vane.Proofs.evalGraph_dce coreFp16QuantSem g1 hwf1 (liftFp16Env env0) _ hG1

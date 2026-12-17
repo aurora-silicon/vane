@@ -3,6 +3,7 @@ module
 public import Vane.Spec.OnnxGraphSem
 public import Vane.UnifiedChain
 public import Vane.IR.Rewrite
+import Vane.IR.Passes.LayoutLift
 import Vane.Spec.FrozenFusion
 
 public section
@@ -5346,15 +5347,16 @@ def compileOnnxViewFuel : Nat := 4
     `VerifiedUnifiedChain` certificate.
 
     Pipeline (zero unproved passes):
-    `parseOnnx` → `lowerOnnxToCore` → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
-    `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` →
+    `parseOnnx` → `lowerOnnxToCore` → `layoutLiftCore` → `fuseConvActBitExactCore` → `dce` →
+    `viewSimplify` → `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` →
     (`sealUnifiedSingle` | `sealUnifiedPartitioned` | `sealUnifiedSpatialTiled`). -/
 def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
     Except String VerifiedUnifiedChain := do
   checkSpatialTilePartitionConflict opts.spatialTileMode (opts.partitionMode != .off)
   let model ← parseOnnx rawOnnx
   let g0 ← lowerOnnxToCore model opts.target
-  let g1 := (fuseConvActBitExactCore g0).1
+  let gLift := layoutLiftCore g0
+  let g1 := (fuseConvActBitExactCore gLift).1
   let g2 := viewSimplify (dce g1) compileOnnxViewFuel
   let g3 := (fuseMatmulTransposeBitExactLoop (g2.nodes.size + 1) g2 0).1
   let aneProg ← lowerCoreToAne g3 {

@@ -118,7 +118,9 @@ private def evalOnnxBytesExtendedMemoized (rawOnnx : ByteArray)
 private def checkOnnxExtendedMemoized0Ulp (label : String) (rawOnnx : ByteArray)
     (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
     (outShapes : Array (List Nat))
-    (opts : CompileOnnxOpts := {}) : Except String Unit := do
+    (opts : CompileOnnxOpts := {})
+    (checkChain : Target → VerifiedUnifiedChain → TaskVerifySummary → Except String Unit := fun _ _ _ => pure ()) :
+    Except String Unit := do
   if inShapes.size != inSurfs.size then
     throw s!"{label}: inShapes/inSurfs size mismatch"
   let outDims ← outShapes.mapM (dimsOfShape! label)
@@ -127,6 +129,10 @@ private def checkOnnxExtendedMemoized0Ulp (label : String) (rawOnnx : ByteArray)
     throw s!"{label}: expected {outShapes.size} outputs, got {wantSurfs.size}"
   for tgt in #[Target.h16, Target.h17] do
     let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
+    let some (hwx0, info0) := unifiedChainStepHwx? chain 0
+      | throw s!"{label}/{tgt.name}: missing step 0 HWX"
+    let (summary, _) ← verifyHwxTasksWithFootprints hwx0 info0 true
+    checkChain tgt chain summary
     let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
     let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
     if gotSurfs.size != outShapes.size then
@@ -640,8 +646,137 @@ private def testRawTokensFirstViT1Block (_ : Unit) : Except String Unit := do
   let g := pbGraph "raw_tokens_first_vit_1block"
     #[pbVITyped "x" #[1, 3, 36, 36]] #[pbVITyped "logits" (toIntDims [1, nCls])] inits nodes
   let raw := pbWrapModel 17 g
-  -- Verify 0 ULP across h16 and h17 via strict verified concurrent machine execution!
+  -- Verify 0 ULP across h16 and h17 via strict verified concurrent machine execution,
+  -- and assert all 5 static linear projections (qkv, proj, fc1, fc2, head) lifted to 1x1 Conv
+  -- while only dynamic attention MatMuls (qk, pv) remain neMatmul and ZERO intermediate transposes
+  -- appear between fc1 and fc2!
   checkOnnxExtendedMemoized0Ulp "raw_tokens_first_vit_1block" raw #[[1, 3, 36, 36]] #[xImg] #[[1, nCls]]
+    (checkChain := fun tgt chain summary => do
+      let prog := unifiedChainProg chain
+      let mut aneMatmulNames : Array String := #[]
+      let mut aneConvNames : Array String := #[]
+      let mut inMlp := false
+      let mut midViews : Nat := 0
+      for nd in prog.graph.nodes do
+        match nd.op with
+        | .neMatmul .. => aneMatmulNames := aneMatmulNames.push nd.name
+        | .neConv .. => aneConvNames := aneConvNames.push nd.name
+        | _ => pure ()
+        if nd.name == "mm_fc2_conv" then
+          inMlp := false
+        else if inMlp then
+          match nd.op with
+          | .dmaView .. => midViews := midViews + 1
+          | _ => pure ()
+        if nd.name == "mm_fc1_conv" then
+          inMlp := true
+      if aneMatmulNames.isEmpty || !aneMatmulNames.all (fun nm => nm.startsWith "qk" || nm.startsWith "pv") then
+        throw s!"raw_tokens_first_vit_1block/{tgt.name}: expected only dynamic attention neMatmul AneOp nodes (qk*, pv*), got {aneMatmulNames} (summary={repr summary})"
+      for expectedConv in #["mm_qkv_conv", "mm_proj_conv", "mm_fc1_conv", "mm_fc2_conv", "mm_head_mm_conv"] do
+        if !aneConvNames.contains expectedConv then
+          throw s!"raw_tokens_first_vit_1block/{tgt.name}: expected lifted 1x1 Conv '{expectedConv}' in AneProgram, got {aneConvNames}"
+      if summary.neConv < 6 then
+        throw s!"raw_tokens_first_vit_1block/{tgt.name}: expected >= 6 HWX neConv tasks (patch_conv + 5 lifted linear projections), got {repr summary}"
+      if midViews != 0 then
+        throw s!"raw_tokens_first_vit_1block/{tgt.name}: expected 0 intermediate dmaView transposes between mm_fc1_conv and mm_fc2_conv, got {midViews}")
+
+-- ============================================================================
+-- 7. Selective Channels-First Lifting Pass (`layoutLiftCore`) E2E 0-ULP Tests
+-- ============================================================================
+
+private def testLayoutLiftMatmulLarge (_ : Unit) : Except String Unit := do
+  -- Standalone MatMul([1, 140, 64], const [64, 160]) -> [1, 140, 160]:
+  -- Both S = 140 > 128 and F = 160 > 128 exercise chunked <=128 T-mode transposes on input & output!
+  let sDim : Nat := 140
+  let dDim : Nat := 64
+  let fDim : Nat := 160
+  let dX ← dimsOfShape! "lift_mm_large" [1, sDim, dDim]
+  let xSurf := mkSurfacePattern dX 61 smallFp16Vals
+  let wInit := pbTensorFp16Raw "w" (toIntDims [dDim, fDim]) (mkDetFp16Words (dDim * fDim) 62 smallFp16Vals)
+  let nMm := pbNode "MatMul" "mm_large" #["x", "w"] #["y"] #[]
+  let g := pbGraph "lift_mm_large"
+    #[pbVITyped "x" (toIntDims [1, sDim, dDim])] #[pbVITyped "y" (toIntDims [1, sDim, fDim])]
+    #[wInit] #[nMm]
+  let raw := pbWrapModel 17 g
+  checkOnnxExtendedMemoized0Ulp "lift_mm_large" raw #[[1, sDim, dDim]] #[xSurf] #[[1, sDim, fDim]]
+    (checkChain := fun tgt _chain summary => do
+      if summary.neMatmul != 0 || summary.neConv < 1 then
+        throw s!"lift_mm_large/{tgt.name}: expected neMatmul=0 and neConv>=1, got {repr summary}")
+
+private def testLayoutLiftMlpZeroMidTranspose (_ : Unit) : Except String Unit := do
+  -- Subtest A: Tokens-first MLP [1, 32, 64] -> fc1 [1, 32, 96] + b1 -> Relu -> fc2 [1, 32, 64] + b2
+  -- Verifies neMatmul == 0, neConv == 2, and neView == 2 (only 1 input transpose + 1 output transpose,
+  -- ZERO intermediate transposes between fc1 and fc2).
+  let sA : Nat := 32; let dA : Nat := 64; let fA : Nat := 96
+  let dXA ← dimsOfShape! "lift_mlp_relu" [1, sA, dA]
+  let xA := mkSurfacePattern dXA 70 smallFp16Vals
+  let w1A := pbTensorFp16Raw "w1" (toIntDims [dA, fA]) (mkDetFp16Words (dA * fA) 71 smallFp16Vals)
+  let b1A := pbTensorFp16Raw "b1" (toIntDims [fA]) (mkDetFp16Words fA 72 smallFp16Vals)
+  let w2A := pbTensorFp16Raw "w2" (toIntDims [fA, dA]) (mkDetFp16Words (fA * dA) 73 smallFp16Vals)
+  let b2A := pbTensorFp16Raw "b2" (toIntDims [dA]) (mkDetFp16Words dA 74 smallFp16Vals)
+  let nodesA : Array ProtoBuilder := #[
+    pbNode "MatMul" "mm_fc1" #["x", "w1"] #["h1_mm"] #[],
+    pbNode "Add" "add_b1" #["h1_mm", "b1"] #["h1"] #[],
+    pbNode "Relu" "act_relu" #["h1"] #["h1_act"] #[],
+    pbNode "MatMul" "mm_fc2" #["h1_act", "w2"] #["h2_mm"] #[],
+    pbNode "Add" "add_b2" #["h2_mm", "b2"] #["y"] #[]
+  ]
+  let rawA := pbWrapModel 17 (pbGraph "lift_mlp_relu"
+    #[pbVITyped "x" (toIntDims [1, sA, dA])] #[pbVITyped "y" (toIntDims [1, sA, dA])]
+    #[w1A, b1A, w2A, b2A] nodesA)
+  checkOnnxExtendedMemoized0Ulp "lift_mlp_relu" rawA #[[1, sA, dA]] #[xA] #[[1, sA, dA]]
+    (checkChain := fun tgt _chain summary => do
+      if summary.neMatmul != 0 || summary.neConv != 2 || summary.neView != 2 then
+        throw s!"lift_mlp_relu/{tgt.name}: expected neMatmul=0, neConv=2, neView=2 (0 intermediate transposes), got {repr summary}")
+
+  -- Subtest B: Large S=140 > 128, F=160 > 128 MLP with Erf-based GELU
+  -- (MatMul(fc1) -> Add(b1) -> Div(sqrt(2)) -> Erf -> Add(1) -> Mul(fc1) -> Mul(0.5) -> MatMul(fc2) -> Add(b2))
+  -- Verifies neMatmul == 0, neConv >= 2, and ZERO intermediate dmaView transposes between fc1 and fc2!
+  let sB : Nat := 140; let dB : Nat := 64; let fB : Nat := 160
+  let dXB ← dimsOfShape! "lift_mlp_erf_large" [1, sB, dB]
+  let xB := mkSurfacePattern dXB 80 smallFp16Vals
+  let w1B := pbTensorFp16Raw "w1" (toIntDims [dB, fB]) (mkDetFp16Words (dB * fB) 81 smallFp16Vals)
+  let b1B := pbTensorFp16Raw "b1" (toIntDims [fB]) (mkDetFp16Words fB 82 smallFp16Vals)
+  let w2B := pbTensorFp16Raw "w2" (toIntDims [fB, dB]) (mkDetFp16Words (fB * dB) 83 smallFp16Vals)
+  let b2B := pbTensorFp16Raw "b2" (toIntDims [dB]) (mkDetFp16Words dB 84 smallFp16Vals)
+  let nodesB : Array ProtoBuilder := #[
+    pbNode "MatMul" "mm_fc1" #["x", "w1"] #["fc1_mm"] #[],
+    pbNode "Add" "add_b1" #["fc1_mm", "b1"] #["fc1"] #[],
+    pbConstTensorNode "c_two" "f16_two" (pbTensorFp16Raw "" #[1, 1] #[0x4000]),
+    pbConstTensorNode "c_one" "f16_one" (pbTensorFp16Raw "" #[1, 1] #[0x3c00]),
+    pbConstTensorNode "c_half" "f16_half" (pbTensorFp16Raw "" #[1, 1] #[0x3800]),
+    pbNode "Sqrt" "sqrt_two" #["f16_two"] #["s_two"] #[],
+    pbNode "Div" "gelu_div" #["fc1", "s_two"] #["g_in"] #[],
+    pbNode "Erf" "gelu_erf" #["g_in"] #["g_erf"] #[],
+    pbNode "Add" "gelu_add1" #["g_erf", "f16_one"] #["g_p1"] #[],
+    pbNode "Mul" "gelu_m1" #["fc1", "g_p1"] #["g_xp1"] #[],
+    pbNode "Mul" "gelu_m2" #["g_xp1", "f16_half"] #["mlp_act"] #[],
+    pbNode "MatMul" "mm_fc2" #["mlp_act", "w2"] #["fc2_mm"] #[],
+    pbNode "Add" "add_b2" #["fc2_mm", "b2"] #["y"] #[]
+  ]
+  let rawB := pbWrapModel 17 (pbGraph "lift_mlp_erf_large"
+    #[pbVITyped "x" (toIntDims [1, sB, dB])] #[pbVITyped "y" (toIntDims [1, sB, dB])]
+    #[w1B, b1B, w2B, b2B] nodesB)
+  checkOnnxExtendedMemoized0Ulp "lift_mlp_erf_large" rawB #[[1, sB, dB]] #[xB] #[[1, sB, dB]]
+    (checkChain := fun tgt chain summary => do
+      if summary.neMatmul != 0 || summary.neConv < 2 then
+        throw s!"lift_mlp_erf_large/{tgt.name}: expected neMatmul=0, neConv>=2, got {repr summary}"
+      let prog := unifiedChainProg chain
+      let mut seenFc1 := false
+      let mut inMlp := false
+      let mut seenFc2 := false
+      let mut midViews : Nat := 0
+      for nd in prog.graph.nodes do
+        if nd.name == "mm_fc2_conv" then
+          inMlp := false; seenFc2 := true
+        else if inMlp then
+          match nd.op with
+          | .dmaView .. => midViews := midViews + 1
+          | _ => pure ()
+        if nd.name == "mm_fc1_conv" then
+          inMlp := true; seenFc1 := true
+      if !seenFc1 || !seenFc2 || midViews != 0 then
+        throw s!"lift_mlp_erf_large/{tgt.name}: expected mm_fc1_conv..mm_fc2_conv with 0 mid dmaView tasks, got seenFc1={seenFc1} seenFc2={seenFc2} midViews={midViews}")
 
 -- ============================================================================
 -- Suite Entry Point
@@ -659,7 +794,9 @@ public def runOnnxExtendedTests (parallel : Bool := true) : IO (Array TestResult
     fun () => runCheck "onnx_ext_patchify_conv2d" testPatchifyConv2D,
     fun () => runCheck "onnx_ext_generalized_view_bridges" testGeneralizedViewBridges,
     fun () => runCheck "onnx_ext_rank5_qkv_unpack" testRank5QkvUnpack,
-    fun () => runCheck "onnx_ext_raw_tokens_first_vit_1block" testRawTokensFirstViT1Block
+    fun () => runCheck "onnx_ext_raw_tokens_first_vit_1block" testRawTokensFirstViT1Block,
+    fun () => runCheck "onnx_ext_layout_lift_matmul_large" testLayoutLiftMatmulLarge,
+    fun () => runCheck "onnx_ext_layout_lift_mlp_zero_mid_transpose" testLayoutLiftMlpZeroMidTranspose
   ]
 
 end OnnxExtendedTests
