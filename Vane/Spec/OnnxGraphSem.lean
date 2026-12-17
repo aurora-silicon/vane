@@ -117,6 +117,18 @@ Supported operators & features:
 - `Unsqueeze` (opset ≥ 13) & `Squeeze` (opset ≥ 13): exact bit-preserving unit-dimension
   insertion/removal (`Vane.IR.evalReshape`) with static 1D non-empty `INT64` `axes` input
   (optional for `Squeeze`) over CoreIR-supported 4D/3D/2D shapes (`2 ≤ outRank ≤ 4`).
+- `BatchNormalization` (opset ≥ 9, inference mode): exact zero-`Float` ANE FP16 batch
+  normalization (`epsilon` default `1e-5`, optional `momentum` default `0.9` ignored at inference,
+  `training_mode = 0`, 5 inputs `[X, scale, B, input_mean, input_var]` with 4D `[1, C, H, W]` or
+  3D `[1, C, T]` input and 1D `[C]` static FP16 parameter initializers), evaluated via exact
+  `CoreFp16Sem` primitives `fusedScale = scale * rsqrt(var + eps)` followed by channel-affine
+  `sub input_mean → mul fusedScale → add B`.
+- `Pad` (opset ≥ 11, constant mode): exact bit-preserving constant padding (`mode = "constant"`,
+  2 or 3 inputs `[data, pads, constant_value?]` with 4D `[1, C, H, W]` or 3D `[1, C, T]` input,
+  non-negative static 1D `INT64` `pads` with zero batch padding and 32-element W-axis DMA
+  alignment, and optional non-NaN scalar FP16 `constant_value` defaulting to `+0.0` with `-0.0`
+  canonicalized to `+0.0`), evaluated via identity for all-zero pads or sequential
+  `Vane.IR.evalConcat` along C, H, and W axes (with zero-copy 3D↔4D lift/unlift).
 -/
 
 namespace Vane.Spec
@@ -3351,6 +3363,135 @@ def evalOnnxGroupNorm (opset : Int) (fp16Inits : List OnnxInitSpec) (env : OnnxV
   let y ← evalOnnxCoreBinaryTensor "GroupNormalization" .add scaled biasConst
   pure ((outName, y) :: env)
 
+/-- Parsed attributes for an ONNX `BatchNormalization` node (opset ≥ 9, inference mode). -/
+structure OnnxBatchNormAttrs where
+  epsilon : Float := 1e-5
+  hasEpsilon : Bool := false
+  momentum : Float := 0.9
+  hasMomentum : Bool := false
+  trainingMode : Int := 0
+  hasTrainingMode : Bool := false
+  deriving BEq, Inhabited
+
+/-- Parse and validate raw ONNX `BatchNormalization` attributes (optional FLOAT `epsilon`
+    default `1e-5`, optional FLOAT `momentum` default `0.9` ignored at inference, optional INT
+    `training_mode` default `0`). Rejects unknown, duplicate, wrong-typed, or non-zero
+    `training_mode` attributes. -/
+def parseOnnxBatchNormAttrsAux (acc : OnnxBatchNormAttrs) :
+    List OnnxAttribute → Except String OnnxBatchNormAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "epsilon" =>
+      if acc.hasEpsilon then .error "BatchNormalization: duplicate 'epsilon' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then
+        .error "BatchNormalization: 'epsilon' must have FLOAT type"
+      else parseOnnxBatchNormAttrsAux { acc with epsilon := a.f, hasEpsilon := true } rest
+    | "momentum" =>
+      if acc.hasMomentum then .error "BatchNormalization: duplicate 'momentum' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then
+        .error "BatchNormalization: 'momentum' must have FLOAT type"
+      else parseOnnxBatchNormAttrsAux { acc with momentum := a.f, hasMomentum := true } rest
+    | "training_mode" =>
+      if acc.hasTrainingMode then .error "BatchNormalization: duplicate 'training_mode' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "BatchNormalization: 'training_mode' must have INT type"
+      else if a.i != 0 then
+        .error s!"BatchNormalization: unsupported training_mode={a.i} (only 0 supported)"
+      else
+        parseOnnxBatchNormAttrsAux { acc with trainingMode := a.i, hasTrainingMode := true } rest
+    | other =>
+      .error s!"BatchNormalization: unsupported attribute '{other}'"
+
+/-- Parse and validate ONNX `BatchNormalization` attributes, returning the parsed attributes
+    together with the canonical finite non-negative FP16 `epsilon` bits. -/
+def parseOnnxBatchNormAttrs (attrs : List OnnxAttribute) :
+    Except String (OnnxBatchNormAttrs × UInt16) := do
+  let bn ← parseOnnxBatchNormAttrsAux {} attrs
+  if bn.epsilon.isNaN || bn.epsilon.isInf || bn.epsilon < 0.0 then
+    throw s!"BatchNormalization: invalid epsilon {bn.epsilon}"
+  let epsBits := Float16.floatToF16CanonicalZero bn.epsilon
+  if !Float16.f16IsFinite epsBits then
+    throw s!"BatchNormalization: epsilon {bn.epsilon} overflows finite FP16"
+  pure (bn, epsBits)
+
+/-- Evaluate one ONNX `BatchNormalization` node (opset ≥ 9, inference mode, 5 inputs
+    `[X, scale, B, input_mean, input_var]`, 1 output `[Y]`) over 4D `[1, C, H, W]` or
+    3D `[1, C, T]` inputs with static 1D `[C]` FP16 parameter initializers via pure
+    `CoreFp16Sem` primitives:
+    `fusedScale = scale * rsqrt(var + eps)`, followed by `(X - mean) * fusedScale + B`. -/
+def evalOnnxBatchNorm (opset : Int) (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv)
+    (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 9 then
+    throw s!"evalOnnxNode: BatchNormalization requires opset >= 9, got {opset}"
+  if nd.inputs.size != 5 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: BatchNormalization expects 5 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let (_, epsBits) ← parseOnnxBatchNormAttrs nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let bName := nd.inputs[2]!
+  let meanName := nd.inputs[3]!
+  let varName := nd.inputs[4]!
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: BatchNormalization output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown BatchNormalization input X '{xName}'"
+  if (onnxFp16InitLookup fp16Inits scaleName).isNone then
+    throw s!"evalOnnxNode: BatchNormalization scale '{scaleName}' must be a static FP16 initializer"
+  let some scale := onnxValEnvLookup env scaleName
+    | throw s!"evalOnnxNode: unknown BatchNormalization scale tensor '{scaleName}'"
+  if (onnxFp16InitLookup fp16Inits bName).isNone then
+    throw s!"evalOnnxNode: BatchNormalization B '{bName}' must be a static FP16 initializer"
+  let some b := onnxValEnvLookup env bName
+    | throw s!"evalOnnxNode: unknown BatchNormalization B tensor '{bName}'"
+  if (onnxFp16InitLookup fp16Inits meanName).isNone then
+    throw s!"evalOnnxNode: BatchNormalization input_mean '{meanName}' must be a static FP16 initializer"
+  let some mean := onnxValEnvLookup env meanName
+    | throw s!"evalOnnxNode: unknown BatchNormalization input_mean tensor '{meanName}'"
+  if (onnxFp16InitLookup fp16Inits varName).isNone then
+    throw s!"evalOnnxNode: BatchNormalization input_var '{varName}' must be a static FP16 initializer"
+  let some var := onnxValEnvLookup env varName
+    | throw s!"evalOnnxNode: unknown BatchNormalization input_var tensor '{varName}'"
+  let (is3D, c) ←
+    match x.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: BatchNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c)
+    | [1, c, t] =>
+      if c == 0 || t == 0 || c > 65535 || t > 65535 then
+        throw s!"evalOnnxNode: BatchNormalization 3D input dims out of range [1, {c}, {t}]"
+      pure (true, c)
+    | other =>
+      throw s!"evalOnnxNode: BatchNormalization expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+  if scale.shape != [c] then
+    throw s!"evalOnnxNode: BatchNormalization scale shape {scale.shape} != expected [{c}]"
+  if b.shape != [c] then
+    throw s!"evalOnnxNode: BatchNormalization B shape {b.shape} != expected [{c}]"
+  if mean.shape != [c] then
+    throw s!"evalOnnxNode: BatchNormalization input_mean shape {mean.shape} != expected [{c}]"
+  if var.shape != [c] then
+    throw s!"evalOnnxNode: BatchNormalization input_var shape {var.shape} != expected [{c}]"
+  let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
+  let some scaleT := evalReshape paramShape scale
+    | throw s!"evalOnnxNode: BatchNormalization scale reshape failed for {scale.shape} -> {paramShape.toList}"
+  let some bT := evalReshape paramShape b
+    | throw s!"evalOnnxNode: BatchNormalization B reshape failed for {b.shape} -> {paramShape.toList}"
+  let some meanT := evalReshape paramShape mean
+    | throw s!"evalOnnxNode: BatchNormalization input_mean reshape failed for {mean.shape} -> {paramShape.toList}"
+  let some varT := evalReshape paramShape var
+    | throw s!"evalOnnxNode: BatchNormalization input_var reshape failed for {var.shape} -> {paramShape.toList}"
+  let varEps ← evalOnnxCoreUnaryTensor "BatchNormalization" (.scalarAdd epsBits) varT
+  let invStd ← evalOnnxCoreLutTensor "BatchNormalization" (.lut (.rsqrt 0.0)) varEps
+  let fusedScale ← evalOnnxCoreBinaryTensor "BatchNormalization" .mul scaleT invStd
+  let diff ← evalOnnxCoreBinaryTensor "BatchNormalization" .sub x meanT
+  let scaled ← evalOnnxCoreBinaryTensor "BatchNormalization" .mul diff fusedScale
+  let y ← evalOnnxCoreBinaryTensor "BatchNormalization" .add scaled bT
+  pure ((outName, y) :: env)
+
 -- ============================================================================
 -- 9. 1D Convolution & Shape/Split Operator Semantics (1D `Conv`, `Split`, `Unsqueeze`, `Squeeze`)
 -- ============================================================================
@@ -4055,6 +4196,189 @@ def evalOnnxSqueeze (opset : Int) (int64Inits : OnnxInt64InitMap) (env : OnnxVal
   | some y => pure ((outName, y) :: env)
   | none => throw s!"evalOnnxNode: Squeeze evaluation failed for {x.shape} -> {outShape}"
 
+/-- Parsed attributes for an ONNX `Pad` node (opset ≥ 11, constant mode). -/
+structure OnnxPadAttrs where
+  mode : String := "constant"
+  hasMode : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate ONNX `Pad` attributes (optional STRING `mode` defaulting to `"constant"`).
+    Rejects non-`"constant"` modes, invalid UTF-8, duplicate, wrong-typed, or unknown attributes. -/
+def parseOnnxPadAttrsAux (acc : OnnxPadAttrs) :
+    List OnnxAttribute → Except String OnnxPadAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "mode" =>
+      if acc.hasMode then .error "Pad: duplicate 'mode' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Pad: 'mode' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Pad: 'mode' is not valid UTF-8"
+        | some s =>
+          if s != "constant" then
+            .error s!"Pad: unsupported mode '{s}' (only 'constant' supported)"
+          else
+            parseOnnxPadAttrsAux { acc with mode := s, hasMode := true } rest
+    | other =>
+      .error s!"Pad: unsupported attribute '{other}'"
+
+/-- Parse ONNX `Pad` attributes into a validated `OnnxPadAttrs`. -/
+def parseOnnxPadAttrs (attrs : List OnnxAttribute) : Except String OnnxPadAttrs :=
+  parseOnnxPadAttrsAux {} attrs
+
+/-- Validate that every explicit `pads` entry is non-negative and convert to `Nat`. -/
+def parseNonNegPadList : List Int → Except String (List Nat)
+  | [] => .ok []
+  | v :: rest =>
+    if v < 0 then
+      .error s!"Pad: negative pad value {v} is unsupported"
+    else do
+      let tail ← parseNonNegPadList rest
+      pure (v.toNat :: tail)
+
+/-- Construct a constant-filled FP16 `TensorVal UInt16` of shape `sh` filled with `fillWord`. -/
+def mkConstFp16TensorVal (sh : List Nat) (fillWord : UInt16) : TensorVal UInt16 :=
+  { shape := sh, data := fun _ => fillWord }
+
+/-- Evaluate one ONNX `Pad` node (opset ≥ 11, constant mode, 2 or 3 inputs
+    `[data, pads, constant_value?]`, 1 output `[output]`) over 4D `[1, C, H, W]` or 3D
+    `[1, C, T]` inputs via exact bit-preserving `Vane.IR.evalConcat` along C, H, and W axes
+    (with identity fast-path for all-zero pads, zero-copy 3D↔4D lift/unlift, non-NaN
+    canonical-zero `constant_value`, and 32-element W-axis DMA alignment). -/
+def evalOnnxPad (opset : Int) (fp16Inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if opset < 11 then
+    throw s!"evalOnnxNode: Pad requires opset >= 11, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Pad expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let _ ← parseOnnxPadAttrs nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let padsName := nd.inputs[1]!
+  let constValName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Pad output name is empty"
+  if (onnxValEnvLookup env outName).isSome || (onnxInt64EnvLookup int64Inits outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env dataName
+    | throw s!"evalOnnxNode: unknown Pad data tensor '{dataName}'"
+  let some padsSpec := onnxInt64EnvLookup int64Inits padsName
+    | throw s!"evalOnnxNode: Pad pads input '{padsName}' must be a static INT64 initializer"
+  if padsSpec.shape.length != 1 then
+    throw s!"evalOnnxNode: Pad pads initializer '{padsName}' must be 1D, got shape {padsSpec.shape}"
+  let (is3D, c, h, w) ←
+    match x.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: Pad 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, h, w)
+    | [1, c, t] =>
+      if c == 0 || t == 0 || c > 65535 || t > 65535 then
+        throw s!"evalOnnxNode: Pad 3D input dims out of range [1, {c}, {t}]"
+      pure (true, c, 1, t)
+    | other =>
+      throw s!"evalOnnxNode: Pad expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+  let padsNat ← parseNonNegPadList padsSpec.values.toList
+  let (pC0, pH0, pW0, pC1, pH1, pW1) ←
+    if is3D then
+      match padsNat with
+      | [pN0, pC0, pT0, pN1, pC1, pT1] =>
+        if pN0 != 0 || pN1 != 0 then
+          throw s!"evalOnnxNode: Pad batch pads must be 0, got [{pN0}, {pN1}]"
+        pure (pC0, 0, pT0, pC1, 0, pT1)
+      | _ =>
+        throw s!"evalOnnxNode: Pad 3D pads initializer '{padsName}' must have length 6, got {padsNat.length}"
+    else
+      match padsNat with
+      | [pN0, pC0, pH0, pW0, pN1, pC1, pH1, pW1] =>
+        if pN0 != 0 || pN1 != 0 then
+          throw s!"evalOnnxNode: Pad batch pads must be 0, got [{pN0}, {pN1}]"
+        pure (pC0, pH0, pW0, pC1, pH1, pW1)
+      | _ =>
+        throw s!"evalOnnxNode: Pad 4D pads initializer '{padsName}' must have length 8, got {padsNat.length}"
+  let fillWord : UInt16 ←
+    match constValName? with
+    | none => pure 0x0000
+    | some cvName =>
+      if (onnxFp16InitLookup fp16Inits cvName).isNone then
+        throw s!"evalOnnxNode: Pad constant_value '{cvName}' must be a static FP16 initializer"
+      let some cv := onnxValEnvLookup env cvName
+        | throw s!"evalOnnxNode: unknown Pad constant_value tensor '{cvName}'"
+      match hCv : cv.shape with
+      | [] =>
+        let raw := cv.data ⟨0, by simp [hCv, shapeProd]⟩
+        if isF16NaN raw then
+          throw s!"evalOnnxNode: Pad constant_value '{cvName}' must not be NaN"
+        pure (canonicalZeroF16 raw)
+      | [1] =>
+        let raw := cv.data ⟨0, by simp [hCv, shapeProd]⟩
+        if isF16NaN raw then
+          throw s!"evalOnnxNode: Pad constant_value '{cvName}' must not be NaN"
+        pure (canonicalZeroF16 raw)
+      | other =>
+        throw s!"evalOnnxNode: Pad constant_value must be scalar ([] or [1]), got shape {other}"
+  let cOut := c + pC0 + pC1
+  let hOut := h + pH0 + pH1
+  let wOut := w + pW0 + pW1
+  if cOut == 0 || hOut == 0 || wOut == 0 || cOut > 65535 || hOut > 65535 || wOut > 65535 then
+    throw s!"evalOnnxNode: Pad output dims out of range [1, {cOut}, {hOut}, {wOut}]"
+  if pW0 > 0 && pW0 % 32 != 0 then
+    throw s!"evalOnnxNode: Pad W-axis left pad {pW0} must be a multiple of 32 (64-byte DMA alignment)"
+  if pW1 > 0 && (pW0 + w) % 32 != 0 then
+    throw s!"evalOnnxNode: Pad W-axis right pad start offset {pW0 + w} must be a multiple of 32 (64-byte DMA alignment)"
+  if pC0 == 0 && pH0 == 0 && pW0 == 0 && pC1 == 0 && pH1 == 0 && pW1 == 0 then
+    pure ((outName, x) :: env)
+  else
+    let x4 ←
+      if is3D then
+        match evalReshape #[1, c, 1, w] x with
+        | some t4 => pure t4
+        | none => throw s!"evalOnnxNode: Pad 3D lift failed for {x.shape} -> [1, {c}, 1, {w}]"
+      else
+        pure x
+    let curC ←
+      if pC0 > 0 || pC1 > 0 then
+        let cChunks : List (TensorVal UInt16) :=
+          (if pC0 > 0 then [mkConstFp16TensorVal [1, pC0, h, w] fillWord] else []) ++
+          [x4] ++
+          (if pC1 > 0 then [mkConstFp16TensorVal [1, pC1, h, w] fillWord] else [])
+        match evalConcat 1 cChunks with
+        | some next => pure next
+        | none => throw s!"evalOnnxNode: Pad C-axis concat failed for shape {x4.shape} pads=[{pC0}, {pC1}]"
+      else
+        pure x4
+    let curH ←
+      if pH0 > 0 || pH1 > 0 then
+        let hChunks : List (TensorVal UInt16) :=
+          (if pH0 > 0 then [mkConstFp16TensorVal [1, cOut, pH0, w] fillWord] else []) ++
+          [curC] ++
+          (if pH1 > 0 then [mkConstFp16TensorVal [1, cOut, pH1, w] fillWord] else [])
+        match evalConcat 2 hChunks with
+        | some next => pure next
+        | none => throw s!"evalOnnxNode: Pad H-axis concat failed for shape {curC.shape} pads=[{pH0}, {pH1}]"
+      else
+        pure curC
+    let curW ←
+      if pW0 > 0 || pW1 > 0 then
+        let wChunks : List (TensorVal UInt16) :=
+          (if pW0 > 0 then [mkConstFp16TensorVal [1, cOut, hOut, pW0] fillWord] else []) ++
+          [curH] ++
+          (if pW1 > 0 then [mkConstFp16TensorVal [1, cOut, hOut, pW1] fillWord] else [])
+        match evalConcat 3 wChunks with
+        | some next => pure next
+        | none => throw s!"evalOnnxNode: Pad W-axis concat failed for shape {curH.shape} pads=[{pW0}, {pW1}]"
+      else
+        pure curH
+    let y ←
+      if is3D then
+        match evalReshape #[1, cOut, wOut] curW with
+        | some y3 => pure y3
+        | none => throw s!"evalOnnxNode: Pad 3D unlift failed for {curW.shape} -> [1, {cOut}, {wOut}]"
+      else
+        pure curW
+    pure ((outName, y) :: env)
+
 -- ============================================================================
 -- 10. Unified ONNX Node, Graph & Byte-Level Evaluator (`evalOnnxNode`,
 --     `evalOnnxNodes`, `evalOnnxGraph`, `evalOnnxBytes`)
@@ -4233,6 +4557,9 @@ def evalOnnxNode (opset : Int) (fp16Inits : List OnnxInitSpec)
   | "GroupNormalization" =>
     let env' ← evalOnnxGroupNorm opset fp16Inits env nd
     pure (env', int64Inits, deqEnv)
+  | "BatchNormalization" =>
+    let env' ← evalOnnxBatchNorm opset fp16Inits env nd
+    pure (env', int64Inits, deqEnv)
   | "MaxPool" =>
     let env' ← evalOnnxPool "MaxPool" .max env nd
     pure (env', int64Inits, deqEnv)
@@ -4283,6 +4610,9 @@ def evalOnnxNode (opset : Int) (fp16Inits : List OnnxInitSpec)
     pure (env', int64Inits, deqEnv)
   | "Squeeze" =>
     let env' ← evalOnnxSqueeze opset int64Inits env nd
+    pure (env', int64Inits, deqEnv)
+  | "Pad" =>
+    let env' ← evalOnnxPad opset fp16Inits int64Inits env nd
     pure (env', int64Inits, deqEnv)
   | "MatMul" =>
     let env' ← evalOnnxMatMul env nd
