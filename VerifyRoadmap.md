@@ -289,6 +289,11 @@ Every lazy shortcut is closed by a minimal mechanical check in `nix flake check`
       - Spanish (auto-detected): **`mls_spanish.wav`** (`10.490s`) → `"T has muerto en mansedumbre, tú con dulzura, entregándote a mí en la suprema sumisión de la vida, pero él"` (**`40/40` exact**, `310.30 tok/s`, total `524.03 ms` = **`20.02×` realtime** / `24.43×` 12.8s bucket).
   - **Verification totals:** `4,128/4,225` axiom-clean theorems (`vane-audit`, 99 evidence rows), `1,128/1,128` Lean tests, `62/62` spec pins, `266/266` ORT FP16 differential tests.
 
+### Milestone 17A — Depthwise `.nePool` `neTile.ocg = 0` H17 Silicon Fix — **Completed**
+- Fixed the H17 `-110` hang on depthwise `.nePool` with `C > 16` by changing `neTile.ocg` from `3` to `0` (`0x0040 = 0x0`, matching depthwise `neConv` and `neAct`, leaving `neChannelReduce` untouched at `ocg = 3`) across the compiler (`Vane/Pool.lean`), TCB verifier (`Vane/Verify.lean`), DAG validator (`Vane/Backend/ValidateDag.lean`), machine model (`Vane/Spec/Machine.lean`, `Vane/Spec/MachineMicroOp.lean`), and soundness proof (`Vane/Proofs/BackendDag/Pool.lean`), with `C > 16` positive simulation regressions (`Test/PoolReduce.lean`) and negative `ocg ∈ {1, 2, 3}` tamper rejections on both H16 and H17 (`Test/VerifyHangZoo.lean` Class #11).
+- Verified live on **MacBook Neo (H17)** across 34 unmodified compiler-generated `.nePool` programs (`C ∈ {1..1024}`, `MaxPool` & `AveragePool`, `6×2`..`15×8`, strides `1` & `2`, multi-tile `TH = 29 < 30`, multi-strip `Wout = 130 > 128`, 3-task L2-resident sandwiches, and 2-task DRAM `Slice → MaxPool` chains): **34/34 PASS, `0/4,226,688 B` diffs (`1,037,976/1,037,976` active FP16 elements, literal 0 ULP, 170/170 measured runs, 0 ANE errors in `dmesg`)** (Row #100 in `Vane/Spec/EVIDENCE.md`).
+- **Verification totals:** `4,128/4,225` axiom-clean theorems (`vane-audit`, 100 evidence rows), `1,131/1,131` Lean tests, `62/62` spec pins, `266/266` ORT FP16 differential tests.
+
 ### Future Milestones — Real-Model-Driven Expansion (Upcoming)
 - **Milestone 15/16 (optional quantized follow-up):** Quantized (`int8`/`int4`) `Whisper-Large-v3-Turbo` and `Parakeet-TDT-0.6B` variants.
 - **Milestone 7.5:** Raw tokens-first `timm` ViT/DeiT ONNX export layout-lifting without requiring channels-first `[1, D, 1, S]` graph rewriting at export time.

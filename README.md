@@ -103,7 +103,7 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 
 ### End-to-End Verified `compile-onnx` Operators (38 ONNX Ops, 9 Native Quant/Pal Formats)
 
-All 38 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`266/266` PASS), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (`4,128/4,225` axiom-clean theorems, `1,128/1,128` Lean tests, `99` silicon evidence rows, `62/62` pins):
+All 38 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`266/266` PASS), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` (`4,128/4,225` axiom-clean theorems, `1,131/1,131` Lean tests, `100` silicon evidence rows, `62/62` pins):
 
 | Category | End-to-End Verified in `vane compile-onnx` |
 | --- | --- |

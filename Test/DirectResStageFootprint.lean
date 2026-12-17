@@ -201,7 +201,7 @@ private def checkOtherNeOpsWuBoundary (target : Target) : Except String Unit := 
   let _ ← verifyOnly actOk
   let _ ← Machine.runBytes actOk actIn
 
-  -- 2. nePool (`max_pool2d 3x3 s=1 same`, c=8, h=4, w=32): baseline logNE=4, f=4, fat=0, ocg=3, wu=0.
+  -- 2. nePool (`max_pool2d 3x3 s=1 same`, c=8, h=4, w=32): baseline logNE=4, f=4, fat=0, ocg=0, wu=0.
   --    Patch F=2, wu=2 -> old 2048 B, true 8192 B.
   let (_, cmPool) ← compileAneProgram (mkSingleAne (.neAct (.nePool .max 3 3 1 1 .same true) none 0) inSh) .off false
   let poolIn := mkZeroInputBytes cmPool.info
@@ -212,7 +212,7 @@ private def checkOtherNeOpsWuBoundary (target : Target) : Except String Unit := 
   let newPoolCom ← encodeWord neCommonLayout #[
     ("kind", 0), ("shPref", pShPref), ("shMin", pShMin), ("shMax", pShMax), ("F", 2), ("wide3x3", 0)
   ]
-  let newPoolTile ← encodeWord neTileLayout #[("ocg", 3), ("fat", 0), ("WU", 2)]
+  let newPoolTile ← encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 2)]
   let poolWu ← patchTaskReg cmPool.hwx cmPool.info 0 regNeCommon newPoolCom
   let poolWu ← patchTaskReg poolWu cmPool.info 0 regNeTile newPoolTile
   let poolBad ← patchTaskReg poolWu cmPool.info 0 regResBase (l2CapacityBytes - 4096).toUInt32

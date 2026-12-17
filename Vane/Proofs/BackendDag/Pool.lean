@@ -332,9 +332,9 @@ theorem validateDagNePool_sound
   subst dkh dkw dsy dsx dpt dpl
   refine ebind6 hVal1 fun dwW pgi _ neComW nKind wide3x3 hDwReg hPgiDec hPgi1 hNeComReg hKindDec hWideDec hVal2 => ?_; clear hVal1
   have hPgi1 := beq_iff_eq.mp (guardOk_ok_dag hPgi1)
-  refine ebind4 hVal2 fun _ neTileW ocg _ hNcOk hNeTileReg hOcgDec hOcg3 hVal3 => ?_; clear hVal2
+  refine ebind4 hVal2 fun _ neTileW ocg _ hNcOk hNeTileReg hOcgDec hOcg0 hVal3 => ?_; clear hVal2
   have hNcOk := guardOk_ok_dag hNcOk; simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
-  rcases hNcOk with ⟨rfl, rfl⟩; have hOcg3 := beq_iff_eq.mp (guardOk_ok_dag hOcg3)
+  rcases hNcOk with ⟨rfl, rfl⟩; have hOcg0 := beq_iff_eq.mp (guardOk_ok_dag hOcg0)
   refine ebind4 hVal3 fun th _ dKind _ hTh hSrc2 hKindDec2 hKindEq hVal4 => ?_; clear hVal3
   have hKindEq : dKind = kind := nePoolKind_eq_of_beq (guardOk_ok_dag hKindEq); subst dKind
   refine pool_decode_tail hVal4 fun src srcStage? dstStage? hDecSrc hSrcEq hDecDst hOutMatch hSrcDstDisj hDecSrcSt hDecDstSt hL2Ok hStEq => ?_
@@ -349,7 +349,7 @@ theorem validateDagNePool_sound
     (fun st' hWb => by
       unfold Machine.stepNePool
       simp only [hKnown, hDims, hCfg, hDwReg, hPgiDec, hPgi1, hNeComReg, hKindDec, hWideDec,
-        hNeTileReg, hOcgDec, hOcg3, hTh, hKindDec2, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt,
+        hNeTileReg, hOcgDec, hOcg0, hTh, hKindDec2, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt,
         hDecDstSt, hL2Ok, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
         Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb]
       cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with

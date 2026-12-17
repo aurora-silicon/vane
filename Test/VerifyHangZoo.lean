@@ -21,7 +21,7 @@ open Vane.Backend.SyncAndEmit
 Compiles real ANE programs via `lowerCoreToAne` + `compileAneProgram` on BOTH
 `Target.h16` and `Target.h17`, verifies positive controls pass `verifyHwxTasks`,
 patches task register words / records, and verifies `verifyHwxTasks` rejects all
-10 real silicon hang/race/corruption classes with exact diagnostics:
+11 real silicon hang/race/corruption classes with exact diagnostics:
 
 1. `hangWu` (`0x0040 = 0x40`, bit 6 / `WU = 4`)
 2. `hangOcg` (`F=0, fat=1, ocg=5` i.e. `0x0040 = 0x3d`, plus 3×3 `ocg` cap)
@@ -34,6 +34,8 @@ patches task register words / records, and verifies `verifyHwxTasks` rejects all
 9. `raceXE` (NE-after-PE & PE-after-NE cross-engine L2 overwrites, weak wait bits 4/20, `0x4148` wait bits)
 10. `raceT13` (PE→PE `src2Stage` over `resStage` without `0x4108` bit 22 / `0x4d04` kind, positive `t13fix`,
     and positive `src2Kind` `depKind ∈ {1, 2}` at `dist = 0` on both H16 and H17)
+11. `hangNePoolOcg` (depthwise `.nePool` with `C > 16`: unmodified `ocg = 0` passes, while patching
+    `0x0040` (`neTile.ocg`) to `ocg ∈ {1, 2, 3}` is rejected on both H16 and H17)
 -/
 
 namespace VerifyHangZooTests
@@ -320,6 +322,19 @@ private def mkT13Graph (target : Target) (c h w : Nat) : SSAGraph CoreOp := {
   outputs := #[2]
 }
 
+private def mkNePoolGraph (target : Target) (c h w kh kw sh sw : Nat) : SSAGraph CoreOp :=
+  let oh := (h - kh) / sh + 1
+  let ow := (w - kw) / sw + 1
+  {
+    target := target
+    inputs := #[(0, "x", mkTy c h w)]
+    nodes := #[
+      { name := "p0", op := .pool .max kh kw sh sw .valid true,
+        inputs := #[0], outputs := #[(1, mkTy c oh ow)] }
+    ]
+    outputs := #[1]
+  }
+
 private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run do
   let mut ts : Array (Unit → TestResult) := #[]
   let tname := tgt.name
@@ -547,6 +562,26 @@ private def targetTests (tgt : Target) : Array (Unit → TestResult) := Id.run d
     -- 10c: Explicit 0x4108 bit 22 (t13fix) -> ACCEPTED on BOTH H16 and H17
     let (hFix, iFix) ← patchReg cm.hwx cm.info 1 regSrc2Cfg (origCfg2 ||| cfgBitWaitPe22)
     let _ ← verifyHwxTasks hFix iFix (requireKnownTask := true)
+    pure ()
+  ))
+
+  -- Class 11: hangNePoolOcg (depthwise .nePool C > 16: unmodified ocg=0 passes; ocg ∈ {1, 2, 3} rejected)
+  ts := ts.push (fun () => checkOk s!"hangzoo ({tname}) #11 hangNePoolOcg: pos ocg=0 + neg ocg ∈ 1..3" (do
+    let cm ← compileCore .dram (mkNePoolGraph tgt 32 16 16 6 2 2 2)
+    let summary ← verifyHwxTasksSummary cm.hwx cm.info (requireKnownTask := true)
+    if summary.nePool != 1 then
+      throw s!"hangNePoolOcg ({tname}): expected 1 nePool task, got {repr summary}"
+    let fTile ← findRegOffset cm.hwx cm.info 0 regNeTile
+    let origTile ← readU32LE cm.hwx fTile
+    let origOcg := (origTile &&& 0x7).toNat
+    if origOcg != 0 then
+      throw s!"hangNePoolOcg ({tname}): expected unmodified nePool neTile ocg=0, got {origOcg}"
+    let _ ← verifyHwxTasks cm.hwx cm.info (requireKnownTask := true)
+    for badOcg in [1, 2, 3] do
+      let badTile := (origTile &&& (~~~(0x7 : UInt32))) ||| badOcg.toUInt32
+      let (hBad, iBad) ← patchReg cm.hwx cm.info 0 regNeTile badTile
+      expectErrContains s!"hangNePoolOcg ({tname}) ocg={badOcg}" s!"neTile ocg={badOcg} != expected 0"
+        (verifyHwxTasks hBad iBad (requireKnownTask := true))
     pure ()
   ))
 
