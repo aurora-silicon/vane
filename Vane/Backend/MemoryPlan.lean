@@ -1345,6 +1345,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   -- Helper: try planning all `n` tasks against a candidate `placedL2`
   let tryPlanAll (placedL2 : List PlacedBuf) : Except (Nat × String) (Array MachineTilePlan × Nat) := do
     let mut plans : Array MachineTilePlan := Array.mkEmpty n
+    let mut taskLiveRanges : Array (List Range) := Array.mkEmpty n
     let mut peakL2 : Nat := topOf placedL2
     let isVidL2 := fun (v : ValueId) =>
       if readSubviewOf.any (fun e => e.1 == v) then false
@@ -1497,8 +1498,79 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | .ok pl =>
         peakL2 := max peakL2 pl.l2Peak
         plans := plans.push pl
+        taskLiveRanges := taskLiveRanges.push liveRanges
       | .error msg =>
         throw (t, msg)
+
+    -- Rotate temporary L2 staging into strictly disjoint banks across maximal consecutive
+    -- independent NE conv runs (no L2 or DRAM RAW dependency inside the run) only when the
+    -- entire run fits in 2 MiB L2 without wrap-around. Under M4/M5's `stepHB` (no `poNe`),
+    -- wrapping rotation still requires `waitNe5` from the wrap point onward, whereas a
+    -- non-wrapping run eliminates all intra-run `waitNe5` barriers without inflating L2
+    -- footprint on long waves.
+    let isRotNeConv (j : Nat) : Bool :=
+      match plans[j]! with
+      | .neConv _ _ _ =>
+        let ptj := prepTasks[j]!
+        let sL2 := isVidL2 ptj.inputs[0]!
+        let rL2 := taskOutSurfIdx[j]!.isNone && (lookupPlaced placedL2 repOfTask[j]!).isSome
+        !sL2 || !rL2
+      | _ => false
+    let mut runStart : Nat := 0
+    for _ in [:n] do
+      if runStart >= n then break
+      if !isRotNeConv runStart then
+        runStart := runStart + 1
+      else
+        let mut runEnd := runStart + 1
+        let mut runOutVids : Array ValueId := #[prepTasks[runStart]!.outVid]
+        if let some pv := prepTasks[runStart]!.parentVid? then
+          runOutVids := runOutVids.push pv
+        for j in [runStart + 1 : n] do
+          if !isRotNeConv j then break
+          let ptj := prepTasks[j]!
+          -- Split the run on any RAW dependency (L2 or DRAM) on an earlier task in this run.
+          if runOutVids.contains ptj.inputs[0]! then break
+          runOutVids := runOutVids.push ptj.outVid
+          if let some pv := ptj.parentVid? then
+            runOutVids := runOutVids.push pv
+          runEnd := j + 1
+        if runEnd - runStart >= 2 then
+          let mut runLive : List Range := []
+          for j in [runStart : runEnd] do
+            runLive := taskLiveRanges[j]! ++ runLive
+          let mut usedTemp : List Range := []
+          let mut rotated : Array MachineTilePlan := Array.mkEmpty (runEnd - runStart)
+          let mut allFit := true
+          for j in [runStart : runEnd] do
+            match plans[j]! with
+            | .neConv cp lp? biasInKernel =>
+              let ptj := prepTasks[j]!
+              let sL2 := isVidL2 ptj.inputs[0]!
+              let rL2 := taskOutSurfIdx[j]!.isNone && (lookupPlaced placedL2 repOfTask[j]!).isSome
+              match convStageBasesForTh g.target cp.shape cp.tiling sL2 rL2 (usedTemp ++ runLive) cp.tiling.tileHeight with
+              | some (sb, rb, _) =>
+                let srcSz := if sL2 then 0 else alignUp (srcL2BytesConv cp.shape cp.tiling) dmaLineBytes
+                let resSz :=
+                  if rL2 then 0
+                  else if cp.direct then alignUp (neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv cp.shape cp.tiling) * cp.shape.phases) dmaLineBytes
+                  else alignUp (cp.tiling.tileHeight * cp.shape.vy * resRowStrideConv cp.shape cp.tiling) dmaLineBytes
+                let pk := max (maxEndOfRanges taskLiveRanges[j]!)
+                  (max (if sL2 then 0 else sb + srcSz) (if rL2 then 0 else rb + resSz))
+                if !sL2 then usedTemp := { base := sb, bytes := srcSz } :: usedTemp
+                if !rL2 then usedTemp := { base := rb, bytes := resSz } :: usedTemp
+                rotated := rotated.push (.neConv { cp with srcStageBase := sb, resStageBase := rb, l2TaskPeak := pk } lp? biasInKernel)
+              | none =>
+                allFit := false
+                break
+            | other =>
+              rotated := rotated.push other
+          if allFit then
+            for k in [:rotated.size] do
+              let pl := rotated[k]!
+              plans := plans.set! (runStart + k) pl
+              peakL2 := max peakL2 pl.l2Peak
+        runStart := runEnd
     pure (plans, peakL2)
 
   -- Selective L2 <-> DRAM spilling loop (total, bounded by `autoL2.size + 1` iterations!)

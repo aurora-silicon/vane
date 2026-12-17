@@ -582,7 +582,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     }
     let fC0Res ← findTaskRegFileOffset gLive.hwx gLive.info 0 regResBase
     let c0Base ← readU32LE gLive.hwx fC0Res
-    tamperTaskRegAndVerify gLive.hwx gLive.info 1 regResBase c0Base
+    tamperTaskRegAndVerify gLive.hwx gLive.info 1 regSrc1Base c0Base
   ) "overwritten while live")
 
   -- Neg #10: Wrong multi-task header[2]/header[8] flags, 0x5900 on non-last task, dangling bit 22

@@ -950,6 +950,152 @@ public def runAneBackendTests (parallel : Bool := true) : IO (Array TestResult) 
     runChecks parallel #[fun () => checkTgt .h16, fun () => checkTgt .h17]
   ))
 
+  -- 23. Non-wrapping L2 temp-staging bank rotation (shared_ffn PE -> 4xNE wave, L2-RAW split, wrap-around skip)
+  tasksAfter := tasksAfter.push (fun () => checkOk "c2 perf: non-wrapping NE temp-staging bank rotation (PE->4xNE zero w5, L2-RAW split, wrap-around skip)" (do
+    let checkTgt (tgt : Target) : Except String Unit := do
+      -- 23a. shared_ffn-shaped wave: t0 (NE conv -> L2) -> t1 (PE -> L2) -> t2..t5 (4x NE conv -> concat outSurf)
+      -- All 4 NE down slices share L2 input from t1 and fit disjoint resStage banks without wrap-around:
+      -- verify strictly disjoint resStageBase, waitPe22 = true, AND waitNe5 = false across all 4 slices!
+      let midSh : Vane.View.Shape4D := { n := 1, c := 64, h := 8, w := 64 }
+      let slSh  : Vane.View.Shape4D := { n := 1, c := 16, h := 8, w := 64 }
+      let outSh : Vane.View.Shape4D := { n := 1, c := 64, h := 8, w := 64 }
+      let midTy := Vane.Ane.shape4DToTensorType midSh
+      let slTy  := Vane.Ane.shape4DToTensorType slSh
+      let outTy := Vane.Ane.shape4DToTensorType outSh
+      let w64 := mkFp16Weights (64 * 64)
+      let wDown := mkFp16Weights (64 * 16)
+      let convPre : AneOp := .neConv 1 1 1 1 .same .dense 64 64 (.fp16 w64) none .none none 0 "cpre"
+      let convDown : AneOp := .neConv 1 1 1 1 .same .dense 64 16 (.fp16 wDown) none .none none 0 "cdown"
+      let cat4Desc : DmaViewSpec := {
+        inShape := slSh, outShape := outSh,
+        srcStrides := slSh.dramStrides, dstStrides := outSh.dramStrides,
+        concatAxis? := some 1, concatInShapes := #[slSh, slSh, slSh, slSh], aliasable := true
+      }
+      let pWave : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", midTy)]
+          nodes := #[
+            { name := "pre", op := convPre, inputs := #[0], outputs := #[(1, midTy)] },
+            { name := "mid_pe", op := .pe (.unary .abs) none, inputs := #[1], outputs := #[(2, midTy)] },
+            { name := "down0", op := convDown, inputs := #[2], outputs := #[(3, slTy)] },
+            { name := "down1", op := convDown, inputs := #[2], outputs := #[(4, slTy)] },
+            { name := "down2", op := convDown, inputs := #[2], outputs := #[(5, slTy)] },
+            { name := "down3", op := convDown, inputs := #[2], outputs := #[(6, slTy)] },
+            { name := "cat", op := .dmaView cat4Desc "concat_c", inputs := #[3, 4, 5, 6], outputs := #[(7, outTy)] }
+          ]
+          outputs := #[7]
+        }
+        outputNames := #["y"]
+        defaultPlacement := .auto
+        nodeMeta := #[
+          { logicalId := "pre", outPlacement := some .l2 },
+          { logicalId := "mid_pe", outPlacement := some .l2 },
+          { logicalId := "down0" },
+          { logicalId := "down1" },
+          { logicalId := "down2" },
+          { logicalId := "down3" },
+          { logicalId := "cat" }
+        ]
+      }
+      let mpW ← planMemory pWave
+      if mpW.tasks.size != 6 then
+        throw s!"{tgt.name} PE->4xNE wave: expected 6 tasks, got {mpW.tasks.size}"
+      let mut resBases : Array Nat := #[]
+      for ti in [2 : 6] do
+        match mpW.tasks[ti]!.tilePlan with
+        | .neConv cp _ _ =>
+          if resBases.contains cp.resStageBase then
+            throw s!"{tgt.name} PE->4xNE wave: duplicate resStageBase {cp.resStageBase} at task {ti} (got {repr resBases})"
+          resBases := resBases.push cp.resStageBase
+        | _ => throw s!"{tgt.name} PE->4xNE wave: expected neConv at task {ti}"
+      let cmW ← syncAndEmit mpW
+      let (_, fpsW) ← verifyHwxTasksWithFootprints cmW.hwx cmW.info (requireKnownTask := true)
+      if !fpsW[1]!.sync.src1WaitNe5 then
+        throw s!"{tgt.name} PE->4xNE wave: expected PE task 1 src1WaitNe5 = true"
+      for ti in [2 : 6] do
+        if !fpsW[ti]!.sync.src1WaitPe22 then
+          throw s!"{tgt.name} PE->4xNE wave: expected waitPe22 = true on down slice task {ti}"
+        if fpsW[ti]!.sync.src1WaitNe5 then
+          throw s!"{tgt.name} PE->4xNE wave: unexpected waitNe5 = true on down slice task {ti}"
+
+      -- 23b. L2-RAW dependency splits run: c0 (DRAM -> L2) -> c1 (L2 -> DRAM) must not rotate together
+      let rawSh : Vane.View.Shape4D := { n := 1, c := 16, h := 1, w := 64 }
+      let rawTy := Vane.Ane.shape4DToTensorType rawSh
+      let w16 := mkFp16Weights (16 * 16)
+      let conv16 : AneOp := .neConv 1 1 1 1 .same .dense 16 16 (.fp16 w16) none .none none 0 "c16"
+      let pRawL2 : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", rawTy)]
+          nodes := #[
+            { name := "c0", op := conv16, inputs := #[0], outputs := #[(1, rawTy)] },
+            { name := "c1", op := conv16, inputs := #[1], outputs := #[(2, rawTy)] }
+          ]
+          outputs := #[2]
+        }
+        outputNames := #["y"]
+        defaultPlacement := .auto
+        nodeMeta := #[
+          { logicalId := "c0", outPlacement := some .l2 },
+          { logicalId := "c1" }
+        ]
+      }
+      let mpRaw ← planMemory pRawL2
+      let cmRaw ← syncAndEmit mpRaw
+      let (_, fpsRaw) ← verifyHwxTasksWithFootprints cmRaw.hwx cmRaw.info (requireKnownTask := true)
+      if !fpsRaw[1]!.sync.src1WaitNe5 then
+        throw s!"{tgt.name} L2-RAW split: expected c1 src1WaitNe5 = true"
+
+      -- 23c. Wrap-around guard: 4 independent NE convs whose combined temp staging > 2 MiB L2 must NOT rotate
+      -- cin=2048, cout=16, h=1, w=128 -> srcStage = 2048 * 128 * 2 = 512 KiB; 4 * (512 + resStage) > 2 MiB!
+      let bigInSh : Vane.View.Shape4D := { n := 1, c := 2048, h := 1, w := 128 }
+      let bigSlSh : Vane.View.Shape4D := { n := 1, c := 16, h := 1, w := 128 }
+      let bigOutSh : Vane.View.Shape4D := { n := 1, c := 64, h := 1, w := 128 }
+      let bigInTy := Vane.Ane.shape4DToTensorType bigInSh
+      let bigSlTy := Vane.Ane.shape4DToTensorType bigSlSh
+      let bigOutTy := Vane.Ane.shape4DToTensorType bigOutSh
+      let wBig := mkFp16Weights (2048 * 16)
+      let convBig : AneOp := .neConv 1 1 1 1 .same .dense 2048 16 (.fp16 wBig) none .none none 0 "cbig"
+      let catBigDesc : DmaViewSpec := {
+        inShape := bigSlSh, outShape := bigOutSh,
+        srcStrides := bigSlSh.dramStrides, dstStrides := bigOutSh.dramStrides,
+        concatAxis? := some 1, concatInShapes := #[bigSlSh, bigSlSh, bigSlSh, bigSlSh], aliasable := true
+      }
+      let pWrap : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", bigInTy)]
+          nodes := #[
+            { name := "s0", op := convBig, inputs := #[0], outputs := #[(1, bigSlTy)] },
+            { name := "s1", op := convBig, inputs := #[0], outputs := #[(2, bigSlTy)] },
+            { name := "s2", op := convBig, inputs := #[0], outputs := #[(3, bigSlTy)] },
+            { name := "s3", op := convBig, inputs := #[0], outputs := #[(4, bigSlTy)] },
+            { name := "cat", op := .dmaView catBigDesc "concat_c", inputs := #[1, 2, 3, 4], outputs := #[(5, bigOutTy)] }
+          ]
+          outputs := #[5]
+        }
+        outputNames := #["y"]
+        defaultPlacement := .auto
+      }
+      let mpWrap ← planMemory pWrap
+      if mpWrap.tasks.size != 4 then
+        throw s!"{tgt.name} wrap-around guard: expected 4 tasks, got {mpWrap.tasks.size}"
+      let mut src0? : Option Nat := none
+      for ti in [:4] do
+        match mpWrap.tasks[ti]!.tilePlan with
+        | .neConv cp _ _ =>
+          match src0? with
+          | none => src0? := some cp.srcStageBase
+          | some b0 =>
+            if cp.srcStageBase != b0 then
+              throw s!"{tgt.name} wrap-around guard: expected unrotated srcStageBase {b0}, got {cp.srcStageBase} at task {ti}"
+        | _ => throw s!"{tgt.name} wrap-around guard: expected neConv at task {ti}"
+      let cmWrap ← syncAndEmit mpWrap
+      let _ ← verifyHwxTasksSummary cmWrap.hwx cmWrap.info (requireKnownTask := true)
+    runChecks parallel #[fun () => checkTgt .h16, fun () => checkTgt .h17]
+  ))
+
   runSuites parallel #[
     fun () => runTasks parallel tasks,
     fun () => runTasks parallel tasksAfter
