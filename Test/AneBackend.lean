@@ -788,6 +788,168 @@ public def runAneBackendTests (parallel : Bool := true) : IO (Array TestResult) 
       validateSectionsWithInfo g.info g.sections)
   ))
 
+  -- 21. Balanced 1x1 conv tileHeight (ceilDiv ho (ceilDiv ho maxTh)) when ho > maxTh
+  tasksAfter := tasksAfter.push (fun () => checkOk "c2 perf: balanced 1x1 conv tileHeight on ho=4/8/5/1 (H16 & H17)" (do
+    let rowBytes := 128 * 256 -- cin=128, w=128, fp16 = 32 KiB per row
+    let checkCase (tgt : Target) (ho maxTh expTh : Nat) : Except String Unit := do
+      let sh : ConvSpec := {
+        kernelSize := 1, mode := .dense, h := ho, w := 128, cin := 128, cout := 16, stride := 1, pad := .same
+      }
+      let freeBytes := maxTh * rowBytes
+      let occ : List Vane.Alloc.Range :=
+        if freeBytes < l2CapacityBytes then [{ base := 0, bytes := l2CapacityBytes - freeBytes }] else []
+      let plan ← chooseConvTaskPlan tgt sh 0 false false true occ
+      if plan.tiling.tileHeight != expTh then
+        throw s!"{tgt.name} ho={ho} maxTh={maxTh}: expected tileHeight={expTh}, got {plan.tiling.tileHeight} (tiling={repr plan.tiling})"
+    runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
+      checkCase tgt 4 3 2
+      checkCase tgt 8 7 4
+      checkCase tgt 5 3 3
+      checkCase tgt 1 1 1)
+  ))
+
+  -- 22. Zero-copy PE unary & binary concat(axis=1) subview aliasing (outSurf, scratch, L2 guard, dup/multi-use negative)
+  tasksAfter := tasksAfter.push (fun () => checkOk "c2 perf: zero-copy PE unary/binary concat(axis=1) aliasing & negative fallbacks (H16 & H17)" (do
+    let subSh : Vane.View.Shape4D := { n := 1, c := 4, h := 2, w := 8 }
+    let catSh : Vane.View.Shape4D := { n := 1, c := 8, h := 2, w := 8 }
+    let subTy := Vane.Ane.shape4DToTensorType subSh
+    let catTy := Vane.Ane.shape4DToTensorType catSh
+    let catDesc : DmaViewSpec := {
+      inShape := subSh, outShape := catSh,
+      srcStrides := subSh.dramStrides, dstStrides := catSh.dramStrides,
+      concatAxis? := some 1, concatInShapes := #[subSh, subSh], aliasable := true
+    }
+    let checkTgt (tgt : Target) : Except String Unit := do
+      -- 22a. PE unary -> concat(axis=1) -> outSurf (zero-copy: 2 PE tasks, 0 dmaView tasks)
+      let pUnaryOut : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", subTy)]
+          nodes := #[
+            { name := "u0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, subTy)] },
+            { name := "u1", op := .pe (.unary .square) none, inputs := #[0], outputs := #[(2, subTy)] },
+            { name := "cat", op := .dmaView catDesc "concat_c", inputs := #[1, 2], outputs := #[(3, catTy)] }
+          ]
+          outputs := #[3]
+        }
+        outputNames := #["y"]
+      }
+      let mpUO ← planMemory pUnaryOut
+      if mpUO.tasks.size != 2 then
+        throw s!"{tgt.name} pe-unary outSurf concat: expected 2 aliased tasks, got {mpUO.tasks.size}"
+      let cmUO ← syncAndEmit mpUO
+      let sumUO ← verifyHwxTasksSummary cmUO.hwx cmUO.info (requireKnownTask := true)
+      if sumUO.peOp != 2 || sumUO.neView != 0 then
+        throw s!"{tgt.name} pe-unary outSurf concat: expected 2 peOp & 0 neView, got {repr sumUO}"
+
+      -- 22b. PE binary -> concat(axis=1) -> outSurf (zero-copy: 2 PE tasks, 0 dmaView tasks)
+      let pBinOut : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "a", subTy), (1, "b", subTy)]
+          nodes := #[
+            { name := "b0", op := .pe (.binary .add) none, inputs := #[0, 1], outputs := #[(2, subTy)] },
+            { name := "b1", op := .pe (.binary .sub) none, inputs := #[0, 1], outputs := #[(3, subTy)] },
+            { name := "cat", op := .dmaView catDesc "concat_c", inputs := #[2, 3], outputs := #[(4, catTy)] }
+          ]
+          outputs := #[4]
+        }
+        outputNames := #["y"]
+      }
+      let mpBO ← planMemory pBinOut
+      if mpBO.tasks.size != 2 then
+        throw s!"{tgt.name} pe-binary outSurf concat: expected 2 aliased tasks, got {mpBO.tasks.size}"
+      let cmBO ← syncAndEmit mpBO
+      let sumBO ← verifyHwxTasksSummary cmBO.hwx cmBO.info (requireKnownTask := true)
+      if sumBO.peOp != 2 || sumBO.neView != 0 then
+        throw s!"{tgt.name} pe-binary outSurf concat: expected 2 peOp & 0 neView, got {repr sumBO}"
+
+      -- 22c. PE unary + binary -> concat(axis=1) -> DRAM scratch -> downstream PE unary (3 PE tasks, 0 dmaView)
+      let pScratch : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "a", subTy), (1, "b", subTy)]
+          nodes := #[
+            { name := "u0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(2, subTy)] },
+            { name := "b1", op := .pe (.binary .add) none, inputs := #[0, 1], outputs := #[(3, subTy)] },
+            { name := "cat", op := .dmaView catDesc "concat_c", inputs := #[2, 3], outputs := #[(4, catTy)] },
+            { name := "tail", op := .pe (.unary .square) none, inputs := #[4], outputs := #[(5, catTy)] }
+          ]
+          outputs := #[5]
+        }
+        outputNames := #["y"]
+      }
+      let mpSc ← planMemory pScratch
+      if mpSc.tasks.size != 3 then
+        throw s!"{tgt.name} pe scratch concat: expected 3 aliased tasks, got {mpSc.tasks.size}"
+      let cmSc ← syncAndEmit mpSc
+      let sumSc ← verifyHwxTasksSummary cmSc.hwx cmSc.info (requireKnownTask := true)
+      if sumSc.peOp != 3 || sumSc.neView != 0 then
+        throw s!"{tgt.name} pe scratch concat: expected 3 peOp & 0 neView, got {repr sumSc}"
+
+      -- 22d. Explicit outPlacement = some .l2 on PE producer feeding .auto/.dram scratch concat inherits concat placement and aliases cleanly
+      let pL2Guard : Vane.Ane.AneProgram := {
+        pScratch with
+        nodeMeta := #[
+          { logicalId := "u0", outPlacement := some .l2 },
+          { logicalId := "b1" },
+          { logicalId := "cat", outPlacement := some .auto },
+          { logicalId := "tail" }
+        ]
+      }
+      let mpL2 ← planMemory pL2Guard
+      if mpL2.tasks.size != 3 then
+        throw s!"{tgt.name} pe L2-placement inherit: expected 3 aliased tasks, got {mpL2.tasks.size}"
+      let cmL2 ← syncAndEmit mpL2
+      let sumL2 ← verifyHwxTasksSummary cmL2.hwx cmL2.info (requireKnownTask := true)
+      if sumL2.peOp != 3 || sumL2.neView != 0 then
+        throw s!"{tgt.name} pe L2-placement inherit: expected 3 peOp & 0 neView, got {repr sumL2}"
+
+      -- 22e. Negative: duplicate input concat([u0, u0]) falls back without aliasing
+      let pDup : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", subTy)]
+          nodes := #[
+            { name := "u0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, subTy)] },
+            { name := "cat", op := .dmaView catDesc "concat_c", inputs := #[1, 1], outputs := #[(2, catTy)] }
+          ]
+          outputs := #[2]
+        }
+        outputNames := #["y"]
+      }
+      let mpDup ← planMemory pDup
+      if mpDup.tasks.size != 3 then
+        throw s!"{tgt.name} pe dup-input concat: expected 3 non-aliased tasks (1 pe + 2 copy), got {mpDup.tasks.size}"
+      let cmDup ← syncAndEmit mpDup
+      let sumDup ← verifyHwxTasksSummary cmDup.hwx cmDup.info (requireKnownTask := true)
+      if sumDup.peOp != 1 || sumDup.neView != 2 then
+        throw s!"{tgt.name} pe dup-input concat: expected 1 peOp & 2 neView, got {repr sumDup}"
+
+      -- 22f. Negative: multi-consumer producer (u0 consumed by both concat and u1) falls back without aliasing
+      let pMultiUse : Vane.Ane.AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", subTy)]
+          nodes := #[
+            { name := "u0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, subTy)] },
+            { name := "u1", op := .pe (.unary .square) none, inputs := #[1], outputs := #[(2, subTy)] },
+            { name := "cat", op := .dmaView catDesc "concat_c", inputs := #[1, 2], outputs := #[(3, catTy)] }
+          ]
+          outputs := #[3]
+        }
+        outputNames := #["y"]
+      }
+      let mpMU ← planMemory pMultiUse
+      if mpMU.tasks.size != 4 then
+        throw s!"{tgt.name} pe multi-consumer concat: expected 4 non-aliased tasks (2 pe + 2 copy), got {mpMU.tasks.size}"
+      let cmMU ← syncAndEmit mpMU
+      let sumMU ← verifyHwxTasksSummary cmMU.hwx cmMU.info (requireKnownTask := true)
+      if sumMU.peOp != 2 || sumMU.neView != 2 then
+        throw s!"{tgt.name} pe multi-consumer concat: expected 2 peOp & 2 neView, got {repr sumMU}"
+    runChecks parallel #[fun () => checkTgt .h16, fun () => checkTgt .h17]
+  ))
+
   runSuites parallel #[
     fun () => runTasks parallel tasks,
     fun () => runTasks parallel tasksAfter

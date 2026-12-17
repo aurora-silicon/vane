@@ -93,6 +93,13 @@ private def maxConvThForOccupied
     | none =>
       if mid == 0 then break
       hi := mid - 1
+  if sh.is1x1 then
+    if let some (maxTh, _, _, _) := best then
+      if maxTh > 0 && maxTh < ho then
+        let balTh := ceilDiv ho (ceilDiv ho maxTh)
+        if balTh >= 1 && balTh < maxTh then
+          if let some (sb, rb, pk) := convStageBasesForTh target sh probe srcIsL2 resIsL2 occupied balTh then
+            return some (balTh, sb, rb, pk)
   return best
 
 def chooseConvTaskPlan
@@ -799,8 +806,8 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   -- Detect zero-copy aliasable `concat(axis=1)` joins (e.g., SOK channel split, matmul m>16 join)
   -- and zero-copy aliasable contiguous C-axis `slice` views!
   let mut skippedNodes : Array Bool := Array.replicate g.nodes.size false
-  -- Producer node `ni` redirected to write a subview `(parentOutVid, byteOffset)`
-  let mut prodSubviewOf : Array (Option (ValueId × Nat)) := Array.replicate g.nodes.size none
+  -- Producer node `ni` redirected to write a subview `(parentOutVid, byteOffset, parentOutPlacement)`
+  let mut prodSubviewOf : Array (Option (ValueId × Nat × Option EdgePlacementMode)) := Array.replicate g.nodes.size none
   -- Slice output ValueId redirected to `(parentInVid, byteOffset, sliceShape)`
   let mut readSubviewOf : Array (ValueId × ValueId × Nat × Shape4D) := #[]
   let mut sharedParents : Array ValueId := #[]
@@ -814,12 +821,14 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         | some 1 =>
           -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
           -- and is produced by an op that supports writing at an explicit `outByteOffset`
-          -- (`neConv 1x1`, `neMatmul` for `matmul_join`, or `neConv 3x3` when writing to scratch).
+          -- (`neConv 1x1`, `neMatmul` for `matmul_join`, `neConv 3x3` when writing to scratch,
+          -- or `pe` unary/binary ops).
           let mut canAlias : Bool := nd.inputs.size >= 2
           let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
           let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
           let outVid := nd.outputs[0]!.1
           let isOutSurf := g.outputs.contains outVid
+          let catPlace := (prog.getNodeMeta ni).outPlacement
           let outSh ← getSh outVid nd.name
           let outPlaneSt := outSh.planeStride
           let mut cCursor : Nat := 0
@@ -851,12 +860,19 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
                   cCursor := cCursor + pSh.c
                 else
                   canAlias := false
+              | .pe (.unary _) _ | .pe (.binary _ _) _ =>
+                if pSh.n == 1 && outSh.n == 1 then
+                  offsets := offsets.push (cCursor * outPlaneSt)
+                  prodIdxs := prodIdxs.push pIdx
+                  cCursor := cCursor + pSh.c
+                else
+                  canAlias := false
               | _ => canAlias := false
           if canAlias then
             skippedNodes := skippedNodes.set! ni true
             sharedParents := sharedParents.push outVid
             for k in [:prodIdxs.size] do
-              prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
+              prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!, catPlace))
         | none =>
           -- Zero-copy contiguous C-axis slice if NOT a graph output, input is a graph input surface,
           -- and ALL consumers are `neConv 1x1 s=(1,1)`!
@@ -933,9 +949,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             explicitViewCopy? := some cpZeroOut
           }
       | none =>
-        let (pVid?, subOff) := match prodSubviewOf[ni]! with
-          | some (pv, off) => (some pv, off)
-          | none => (none, 0)
+        let (pVid?, subOff, effOutPlace) := match prodSubviewOf[ni]! with
+          | some (pv, off, catPlace) => (some pv, off, catPlace)
+          | none => (none, 0, ndMeta.outPlacement)
         prepTasks := prepTasks.push {
           name := nd.name
           logicalId := logicalId
@@ -946,7 +962,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           parentVid? := pVid?
           subviewByteOff := subOff
           minDramBytes := desc.minDramBytes
-          outPlacement := ndMeta.outPlacement
+          outPlacement := effOutPlace
           src1Win := s1Win
           src2Win := s2Win
           resWin := rWin
@@ -954,9 +970,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           explicitViewCopy? := some desc.toViewCopy
         }
     | _ =>
-      let (pVid?, subOff) := match prodSubviewOf[ni]! with
-        | some (pv, off) => (some pv, off)
-        | none => (none, 0)
+      let (pVid?, subOff, effOutPlace) := match prodSubviewOf[ni]! with
+        | some (pv, off, catPlace) => (some pv, off, catPlace)
+        | none => (none, 0, ndMeta.outPlacement)
       prepTasks := prepTasks.push {
         name := nd.name
         logicalId := logicalId
@@ -966,7 +982,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         outShape := outSh
         parentVid? := pVid?
         subviewByteOff := subOff
-        outPlacement := ndMeta.outPlacement
+        outPlacement := effOutPlace
         src1Win := s1Win
         src2Win := s2Win
         resWin := rWin
