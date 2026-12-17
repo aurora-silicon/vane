@@ -18,8 +18,6 @@ open Vane.Lut
 open Vane.Pool
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
-open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.ValidateDag
 open Vane.Backend.SyncAndEmit
 open Vane.Graph

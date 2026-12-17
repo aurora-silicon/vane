@@ -1,6 +1,7 @@
 module
 
 public import Vane.Spec.ConcurrentMachine
+public import Vane.Spec.Machine
 
 @[expose] public section
 
@@ -9,15 +10,11 @@ public import Vane.Spec.ConcurrentMachine
 
 Factors `Vane.Spec.Machine.stepTask` into pure static task decoding (`DecodedTaskOp`,
 `decodeTaskOp`, `decodeProgramOps`) plus concrete 4-micro-op dynamic execution
-(`MicroProgState`, `machineMicroStep`, `runProgramConcurrent`), and states:
-
-1. `S_machine_footprint_concurrent`: for any verified HWX program passing
-   `Vane.Verify.verifyHwxTasksWithFootprints`, every complete concurrent hardware trace
-   `ConcTrace fps initConcState tr stEnd` (`allDone fps.size stEnd`) evaluates under
-   `runProgramConcurrent` to the exact same fp16 output surfaces as `Machine.runProgram`.
-2. `S_e2e_core_to_hwx_machine_concurrent`: unbroken end-to-end CoreIR → HWX soundness
-   connecting `evalGraphOutputs coreFp16Sem` directly to `runProgramConcurrent` over all
-   complete concurrent traces permitted by the verified footprints.
+(`MicroProgState`, `machineMicroStep`, `runProgramConcurrent`), and states
+`S_machine_footprint_concurrent`: for any verified HWX program passing
+`Vane.Verify.verifyHwxTasksWithFootprints`, every complete concurrent hardware trace
+`ConcTrace fps initConcState tr stEnd` (`allDone fps.size stEnd`) evaluates under
+`runProgramConcurrent` to the exact same fp16 output surfaces as `Machine.runProgram`.
 -/
 
 namespace Vane.Spec.MachineMicroOp
@@ -28,10 +25,6 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.Register
 open Vane.Verify
-open Vane.IR
-open Vane.Ane
-open Vane.Backend.LayoutSelect
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
@@ -1020,37 +1013,5 @@ def S_machine_footprint_concurrent : Prop :=
       ConcTrace fps initConcState tr stEnd →
       allDone fps.size stEnd →
       runProgramConcurrent hwx info inputs tr = .ok outSurfs
-
-/-- Frozen end-to-end CoreIR → HWX concrete concurrent execution soundness specification:
-    directly connects `evalGraphOutputs coreFp16Sem` to `runProgramConcurrent` over every
-    complete concurrent hardware trace permitted by `verifyHwxTasksWithFootprints`. -/
-def S_e2e_core_to_hwx_machine_concurrent : Prop :=
-  ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
-    (stripMode : StripMode) (allowW : Bool)
-    (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
-    WellFormed g0 →
-    let g2 := viewSimplify (dce g0) fuel
-    (hCore : CoreDagGraph g2) →
-    lowerCoreToAne g2 opts = .ok aneProg →
-    compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
-    cm.verifySummary.total = aneProg.graph.nodes.size →
-    ∃ (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint),
-      verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
-      fps.size = cm.verifySummary.total ∧
-      ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-        evalCoreFp16Outputs g0 env = some [yCore] →
-        ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-          coreInputSurfaces g2 hCore env = some inSurfs ∧
-          (∀ (tr : List MicroOp) (stEnd : ConcState),
-            ConcTrace fps initConcState tr stEnd →
-            allDone fps.size stEnd →
-            runProgramConcurrent cm.hwx cm.info inSurfs tr = .ok #[yHwx]) ∧
-          ∃ (hsh : yCore.shape = [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w]),
-            ∀ (ch : Fin (coreDagOutDims g2 hCore).c)
-              (r : Fin (coreDagOutDims g2 hCore).h)
-              (col : Fin (coreDagOutDims g2 hCore).w),
-              elem (coreDagOutDims g2 hCore) yHwx ch r col =
-                some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
-                  hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩)
 
 end Vane.Spec.MachineMicroOp

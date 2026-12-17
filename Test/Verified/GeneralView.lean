@@ -781,8 +781,8 @@ private def checkGeneralViewNegative : Except String Unit := do
   }
   let _ ← checkStrictE2E "h16/raw-input-hwconcat-positive" gRawHwConcat 4511
 
-  -- (7) Direct `extractDagAne?` / `extractMultiDagAne?` negative unit tests for `extractDagSliceNode`
-  --     (Vane/Spec/DagAneDesc.lean:722,749) and `extractDagHwConcatNode` (:701)
+  -- (7) Direct `extractMultiDagAne?` negative unit tests for `extractDagSliceNode`
+  --     and `extractDagHwConcatNode`
   let expectNone {α : Type} (label : String) (o : Option α) : Except String Unit :=
     match o with
     | none => pure ()
@@ -793,7 +793,6 @@ private def checkGeneralViewNegative : Except String Unit := do
     | none => throw s!"{label}: expected some, got none"
 
   -- 7a. Baseline valid slice4D AneProgram extracts cleanly, then malformed `DmaViewSpec` variants return `none`
-  expectSome "extractDag-slice4D-baseline" (extractDagAne? aneSl)
   expectSome "extractMultiDag-slice4D-baseline" (extractMultiDagAne? aneSl)
   let mutateSlAne (prog : AneProgram) (ndName : String) (f : DmaViewSpec → DmaViewSpec) : AneProgram :=
     { prog with graph := { prog.graph with nodes := prog.graph.nodes.map fun n =>
@@ -804,41 +803,32 @@ private def checkGeneralViewNegative : Except String Unit := do
         else n } }
   -- Odd `srcBaseOff` (`rem2 % 2 != 0`)
   let aneSlOddOff := mutateSlAne aneSl "sl_h" fun d => { d with srcBaseOff := d.srcBaseOff + 1 }
-  expectNone "extractDag-slice4D-odd-srcBaseOff" (extractDagAne? aneSlOddOff)
   expectNone "extractMultiDag-slice4D-odd-srcBaseOff" (extractMultiDagAne? aneSlOddOff)
   -- Invalid `cStepOk` (non-multiple of `surfPlane` and 0 when `outDims.c > 1`)
   let aneSlBadCStepMod := mutateSlAne aneSl "sl_h" fun d =>
     { d with srcStrides := d.srcStrides.set! 1 (surfPlane inDimsSl + 2) }
-  expectNone "extractDag-slice4D-bad-cStep-mod" (extractDagAne? aneSlBadCStepMod)
   expectNone "extractMultiDag-slice4D-bad-cStep-mod" (extractMultiDagAne? aneSlBadCStepMod)
   let aneSlBadCStepZero := mutateSlAne aneSl "sl_h" fun d =>
     { d with srcStrides := d.srcStrides.set! 1 0 }
-  expectNone "extractDag-slice4D-bad-cStep-zero" (extractDagAne? aneSlBadCStepZero)
   expectNone "extractMultiDag-slice4D-bad-cStep-zero" (extractMultiDagAne? aneSlBadCStepZero)
   -- Invalid `hStepOk` (non-multiple of `surfRow` and 0 when `outDims.h > 1`)
   let aneSlBadHStepMod := mutateSlAne aneSl "sl_h" fun d =>
     { d with srcStrides := d.srcStrides.set! 2 (surfRow inDimsSl + 2) }
-  expectNone "extractDag-slice4D-bad-hStep-mod" (extractDagAne? aneSlBadHStepMod)
   expectNone "extractMultiDag-slice4D-bad-hStep-mod" (extractMultiDagAne? aneSlBadHStepMod)
   let aneSlBadHStepZero := mutateSlAne aneSl "sl_h" fun d =>
     { d with srcStrides := d.srcStrides.set! 2 0 }
-  expectNone "extractDag-slice4D-bad-hStep-zero" (extractDagAne? aneSlBadHStepZero)
   expectNone "extractMultiDag-slice4D-bad-hStep-zero" (extractMultiDagAne? aneSlBadHStepZero)
   -- Out-of-bounds slice end (H end OOB and C end OOB)
   let aneSlHOob := mutateSlAne aneSl "sl_h" fun d => { d with srcBaseOff := 4 * surfRow inDimsSl }
-  expectNone "extractDag-slice4D-h-end-oob" (extractDagAne? aneSlHOob)
   expectNone "extractMultiDag-slice4D-h-end-oob" (extractMultiDagAne? aneSlHOob)
   let aneSlCOob := mutateSlAne aneSl "sl_h" fun d => { d with srcBaseOff := 2 * surfPlane inDimsSl }
-  expectNone "extractDag-slice4D-c-end-oob" (extractDagAne? aneSlCOob)
   expectNone "extractMultiDag-slice4D-c-end-oob" (extractMultiDagAne? aneSlCOob)
   -- Mismatched `inShape` and `outShape`
   let aneSlBadInSh := mutateSlAne aneSl "sl_h" fun d =>
     { d with inShape := { n := 1, c := 2, h := 6, w := 8 } }
-  expectNone "extractDag-slice4D-mismatch-inShape" (extractDagAne? aneSlBadInSh)
   expectNone "extractMultiDag-slice4D-mismatch-inShape" (extractMultiDagAne? aneSlBadInSh)
   let aneSlBadOutSh := mutateSlAne aneSl "sl_h" fun d =>
     { d with outShape := { n := 1, c := 4, h := 2, w := 8 } }
-  expectNone "extractDag-slice4D-mismatch-outShape" (extractDagAne? aneSlBadOutSh)
   expectNone "extractMultiDag-slice4D-mismatch-outShape" (extractMultiDagAne? aneSlBadOutSh)
   -- Unaligned `w0 % 32 != 0` and W-end OOB on a wider `[1, 2, 2, 64] -> [1, 2, 2, 32]` slice
   let gWideSlBase : SSAGraph CoreOp := {
@@ -852,32 +842,25 @@ private def checkGeneralViewNegative : Except String Unit := do
     outputs := #[2]
   }
   let aneWideSl ← lowerCoreToAne gWideSlBase {}
-  expectSome "extractDag-slice4D-wide-baseline" (extractDagAne? aneWideSl)
+  expectSome "extractMultiDag-slice4D-wide-baseline" (extractMultiDagAne? aneWideSl)
   let aneSlUnalignedW := mutateSlAne aneWideSl "sl_w" fun d => { d with srcBaseOff := 2 * 16 }
-  expectNone "extractDag-slice4D-unaligned-w0" (extractDagAne? aneSlUnalignedW)
   expectNone "extractMultiDag-slice4D-unaligned-w0" (extractMultiDagAne? aneSlUnalignedW)
   let aneSlWOob := mutateSlAne aneWideSl "sl_w" fun d => { d with srcBaseOff := 2 * 64 }
-  expectNone "extractDag-slice4D-w-end-oob" (extractDagAne? aneSlWOob)
   expectNone "extractMultiDag-slice4D-w-end-oob" (extractMultiDagAne? aneSlWOob)
 
   -- 7b. Baseline valid `hwConcat` AnePrograms extract cleanly, then malformed `hwConcat` nodes return `none`
-  expectSome "extractDag-hwConcat-h-baseline" (extractDagAne? aneHC)
   expectSome "extractMultiDag-hwConcat-h-baseline" (extractMultiDagAne? aneHC)
-  expectSome "extractDag-hwConcat-w-baseline" (extractDagAne? aneWC)
   expectSome "extractMultiDag-hwConcat-w-baseline" (extractMultiDagAne? aneWC)
   -- Mismatched `concatInShapes` (element shape mismatch and array length mismatch)
   let aneHCBadInSh := mutateSlAne aneHC "cat_h" fun d =>
     { d with concatInShapes := #[{ n := 1, c := 4, h := 9, w := 8 }, { n := 1, c := 4, h := 3, w := 8 }] }
-  expectNone "extractDag-hwConcat-mismatch-inShape" (extractDagAne? aneHCBadInSh)
   expectNone "extractMultiDag-hwConcat-mismatch-inShape" (extractMultiDagAne? aneHCBadInSh)
   let aneHCBadInLen := mutateSlAne aneHC "cat_h" fun d =>
     { d with concatInShapes := #[{ n := 1, c := 4, h := 2, w := 8 }] }
-  expectNone "extractDag-hwConcat-mismatch-inShape-len" (extractDagAne? aneHCBadInLen)
   expectNone "extractMultiDag-hwConcat-mismatch-inShape-len" (extractMultiDagAne? aneHCBadInLen)
   -- Mismatched `outShape`
   let aneHCBadOutSh := mutateSlAne aneHC "cat_h" fun d =>
     { d with outShape := { n := 1, c := 4, h := 6, w := 8 } }
-  expectNone "extractDag-hwConcat-mismatch-outShape" (extractDagAne? aneHCBadOutSh)
   expectNone "extractMultiDag-hwConcat-mismatch-outShape" (extractMultiDagAne? aneHCBadOutSh)
   -- Helper to synthesize a malformed `hwConcat` `AneProgram` (with PE-normalized inputs so norm passes)
   let mkMalformedHwCatAne (in0Sh in1Sh outSh : Shape4D) (ax : Nat) : AneProgram :=
@@ -906,25 +889,20 @@ private def checkGeneralViewNegative : Except String Unit := do
   -- Incompatible non-concat dims (H-concat with mismatched W, W-concat with mismatched H)
   let aneHCIncompatW := mkMalformedHwCatAne { n := 1, c := 4, h := 2, w := 8 }
     { n := 1, c := 4, h := 3, w := 16 } { n := 1, c := 4, h := 5, w := 8 } 2
-  expectNone "extractDag-hwConcat-h-incompat-w" (extractDagAne? aneHCIncompatW)
   expectNone "extractMultiDag-hwConcat-h-incompat-w" (extractMultiDagAne? aneHCIncompatW)
   let aneWCIncompatH := mkMalformedHwCatAne { n := 1, c := 3, h := 2, w := 32 }
     { n := 1, c := 3, h := 4, w := 16 } { n := 1, c := 3, h := 2, w := 48 } 3
-  expectNone "extractDag-hwConcat-w-incompat-h" (extractDagAne? aneWCIncompatH)
   expectNone "extractMultiDag-hwConcat-w-incompat-h" (extractMultiDagAne? aneWCIncompatH)
   -- Concat sum mismatch (H: 2 + 3 != 6, W: 32 + 16 != 64)
   let aneHCSumBad := mkMalformedHwCatAne { n := 1, c := 4, h := 2, w := 8 }
     { n := 1, c := 4, h := 3, w := 8 } { n := 1, c := 4, h := 6, w := 8 } 2
-  expectNone "extractDag-hwConcat-h-sum-mismatch" (extractDagAne? aneHCSumBad)
   expectNone "extractMultiDag-hwConcat-h-sum-mismatch" (extractMultiDagAne? aneHCSumBad)
   let aneWCSumBad := mkMalformedHwCatAne { n := 1, c := 3, h := 2, w := 32 }
     { n := 1, c := 3, h := 2, w := 16 } { n := 1, c := 3, h := 2, w := 64 } 3
-  expectNone "extractDag-hwConcat-w-sum-mismatch" (extractDagAne? aneWCSumBad)
   expectNone "extractMultiDag-hwConcat-w-sum-mismatch" (extractMultiDagAne? aneWCSumBad)
   -- Unaligned W-concat prefix (`w0 = 16`, not a multiple of 32)
   let aneWCUnaligned := mkMalformedHwCatAne { n := 1, c := 3, h := 2, w := 16 }
     { n := 1, c := 3, h := 2, w := 16 } { n := 1, c := 3, h := 2, w := 32 } 3
-  expectNone "extractDag-hwConcat-w-unaligned-prefix" (extractDagAne? aneWCUnaligned)
   expectNone "extractMultiDag-hwConcat-w-unaligned-prefix" (extractMultiDagAne? aneWCUnaligned)
 
   -- (8) Direct `extractMultiCoreDag?` negative unit tests bypassing `LayoutSelect`
@@ -1029,8 +1007,8 @@ private def checkGeneralViewNegative : Except String Unit := do
   expectBool "dagNodesNormOk-hwConcat-first-raw-rejected" (dagNodesNormOk [1] [rawCatNode]) false
   expectBool "dagNodesNormOk-hwConcat-both-normed-accepted" (dagNodesNormOk [0, 1] [rawCatNode]) true
   -- Verify `extractDagNodes` succeeds on raw-input slice4D/hwConcat, `dagNodesNormOk []` returns `false`,
-  -- `extractDagAne?` (legacy single-output without EnvNeNorm) returns `none`, while `extractMultiCoreDag?`,
-  -- `extractMultiDagAne?`, and `compileAneProgram` accept them with `needsInputNeNorm = true`.
+  -- while `extractMultiCoreDag?`, `extractMultiDagAne?`, and `compileAneProgram` accept them with
+  -- `needsInputNeNorm = true`.
   match extractMultiCoreDag? gRawSlice4D with
   | some d => expectBool "extractMultiCoreDag-raw-slice4D-needsInputNeNorm" d.needsInputNeNorm true
   | none => throw "extractMultiCoreDag-raw-slice4D: expected some with needsInputNeNorm = true"
@@ -1042,7 +1020,6 @@ private def checkGeneralViewNegative : Except String Unit := do
   | some (dNodesRawSl, _) =>
     expectBool "extractDagNodes-raw-slice4D-fails-dagNodesNormOk" (dagNodesNormOk [] dNodesRawSl) false
   | none => throw "extractDagNodes-raw-slice4D: expected node extraction to succeed before dagNodesNormOk"
-  expectNone "extractDag-raw-slice4D-legacy-single-none" (extractDagAne? aneRawSl)
   match extractMultiDagAne? aneRawSl with
   | some d => expectBool "extractMultiDag-raw-slice4D-needsInputNeNorm" d.needsInputNeNorm true
   | none => throw "extractMultiDag-raw-slice4D: expected some with needsInputNeNorm = true"
@@ -1052,7 +1029,6 @@ private def checkGeneralViewNegative : Except String Unit := do
   | some (dNodesRawCat, _) =>
     expectBool "extractDagNodes-raw-hwConcat-fails-dagNodesNormOk" (dagNodesNormOk [] dNodesRawCat) false
   | none => throw "extractDagNodes-raw-hwConcat: expected node extraction to succeed before dagNodesNormOk"
-  expectNone "extractDag-raw-hwConcat-legacy-single-none" (extractDagAne? aneRawCat)
   match extractMultiDagAne? aneRawCat with
   | some d => expectBool "extractMultiDag-raw-hwConcat-needsInputNeNorm" d.needsInputNeNorm true
   | none => throw "extractMultiDag-raw-hwConcat: expected some with needsInputNeNorm = true"

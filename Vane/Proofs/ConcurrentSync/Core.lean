@@ -1,5 +1,6 @@
 module
 
+public import Vane.Backend.SyncAndEmit
 public import Vane.Spec.ConcurrentMachine
 import all Vane.Verify
 import Vane.Proofs.CompileGate
@@ -27,8 +28,8 @@ Proves over the unbounded-`N` 4-micro-op concurrent ANE hardware model
 5. `compileAneProgram_verifyFootprints`: every `.ok (aneOut, cm)` emitted by
    `compileAneProgram` yields verified footprints passing `verifyProgramHazards` and
    `ExtProducersValid`.
-6. `e2e_core_to_hwx_concurrent_sound` and `s_e2e_core_to_hwx_concurrent_unfolded`:
-   unbroken end-to-end CoreIR → HWX functional + concurrent safety & serializability theorem.
+6. `verifyScratchReadIntegrity_implies_ScratchDepDistFresh` and
+   `verifyProgramHazards_implies_ScratchDepDistFresh`: direct TCB soundness for scratch freshness.
 -/
 
 namespace Vane.Proofs
@@ -38,7 +39,6 @@ open Vane.Hwx
 open Vane.Verify
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine

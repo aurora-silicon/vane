@@ -11,7 +11,7 @@ import Vane.Proofs.Backend2DStripDag
 import Vane.Proofs.ConcurrentSync.Core
 import Vane.Proofs.CoreToHwx
 import Vane.Proofs.DonatedConcurrent
-import Vane.Proofs.MachineFootprint.Refinement
+import Vane.Proofs.MachineFootprint.Common
 public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag
 
@@ -26,11 +26,10 @@ Proves:
 2. Exact 1x1 and 3x3 strip-slice convolution equivalence (`strip_neConv_eval_eq`).
 3. Single-strip soundness (`validateMultiStripSteps_sound`) and outer strip induction
    (`validateMultiStripLoop_sound` → `validateMultiStripDagHwx_sound`).
-4. Top-level theorems:
-   - `backend_strip_dag_sound : Vane.Spec.S_c2_strip_dag`
-   - `s_c2_strip_dag_unfolded`
-   - `e2e_core_to_hwx_strip_concurrent_sound : Vane.Spec.S_e2e_core_to_hwx_strip_concurrent`
-   - `s_e2e_core_to_hwx_strip_concurrent_unfolded`
+4. Top-level fail-closed end-to-end theorems:
+   - `e2e_strict_verified_concurrent_sound : Vane.Spec.S_e2e_strict_verified_concurrent`
+   - `e2e_strict_verified_ane_concurrent_sound : Vane.Spec.S_e2e_strict_verified_ane_concurrent`
+   - `e2e_strict_verified_core_direct_concurrent_sound : Vane.Spec.S_e2e_strict_verified_core_direct_concurrent`
 -/
 
 namespace Vane.Proofs
@@ -1659,38 +1658,6 @@ theorem compileAneProgram_strict_validated
   · exact Or.inr (Or.inl ⟨hA, hS, hV⟩)
   · exact Or.inr (Or.inr ⟨hA, hS, hV⟩)
 
-/-- End-to-end soundness of `compileAneProgram` with Spatial H-Strip Splitting
-    (`StripMode.off`, `StripMode.fixed`, `StripMode.auto`, `stripAxis = 2`, `stripCount ≥ 1`). -/
-theorem backend_strip_dag_sound : Vane.Spec.S_c2_strip_dag := by
-  intro aneIn stripMode allowW aneOut cm hComp hAxis hGe1 htot hDag xs
-  by_cases h1 : aneOut.stripCount = 1
-  · exact backend_dag_sound aneIn stripMode allowW aneOut cm hComp
-      (by rw [h1, Nat.one_mul] at htot; exact htot) hDag xs
-  · obtain ⟨_, _, _, hBranch⟩ := compileAneProgram_strict_validated aneIn stripMode allowW aneOut cm hComp
-    have hStripVal : validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok () := by
-      rcases hBranch with ⟨hC1, _⟩ | ⟨_, _, hVal⟩ | ⟨hA3, _, _⟩
-      · exact absurd hC1 h1
-      · exact hVal
-      · cases hAxis.symm.trans hA3
-    exact multiDag_sound_to_single hDag xs fun hExtM _ =>
-      validateMultiStripDagHwx_sound aneIn aneOut cm.hwx cm.info true _ hExtM hStripVal xs
-
-/-- Unfolded monomorphic form of `backend_strip_dag_sound`. -/
-theorem s_c2_strip_dag_unfolded :
-    ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-      (aneOut : AneProgram) (cm : CompiledMachineProgram),
-      compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
-      aneOut.stripAxis = 2 →
-      aneOut.stripCount ≥ 1 →
-      cm.verifySummary.total = aneOut.stripCount * aneIn.graph.nodes.size →
-      (h : DagAneProgram aneIn) →
-      ∀ (xs : DagAneInputs aneIn h),
-        ∃ y, Machine.runProgram cm.hwx cm.info (dagAneInputSurfaces aneIn h xs) = .ok #[y] ∧
-          ∀ (ch : Fin (dagAneOutDims aneIn h).c) (r : Fin (dagAneOutDims aneIn h).h)
-            (col : Fin (dagAneOutDims aneIn h).w),
-            elem (dagAneOutDims aneIn h) y ch r col = some (dagAneSem aneIn h xs ch r col) :=
-  backend_strip_dag_sound
-
 private theorem e2e_strict_core_pipeline
     {g0 : SSAGraph CoreOp} {fuel : Nat} {env : Env UInt16} {ysCore : List (TensorVal UInt16)}
     (hwf0 : WellFormed g0)
@@ -1901,113 +1868,6 @@ private theorem e2e_strict_core_direct_aux
     fun _ _ hTr hDone => runProgramConcurrentDonated_eq_runProgram hDon hFp hRun
       (strict_donated_cellNone hExtA hDon hFp hHwxEq) hTr hDone,
     hLen, e2e_strict_map_outputs hExtA hOutSz hDims hLen hHwxEq hOutAll⟩
-
-private theorem e2e_core_to_hwx_strip_donated_aux
-    (g2 : SSAGraph CoreOp) (opts : LayoutSelectOptions) (stripMode : StripMode) (allowW : Bool)
-    (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint) (hCore : CoreDagGraph g2)
-    (hLower : lowerCoreToAne g2 opts = .ok aneProg) (hComp : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm))
-    (hAxis : aneOut.stripAxis = 2) (hFp : verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps))
-    (env : Env UInt16) (yCore : TensorVal UInt16) (hev2 : evalCoreFp16Outputs g2 env = some [yCore]) :
-    ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-      coreInputSurfaces g2 hCore env = some inSurfs ∧
-      (∀ (tr : List MicroOp) (stEnd : ConcState), ConcTrace fps initConcState tr stEnd → allDone fps.size stEnd →
-        runProgramConcurrent cm.hwx cm.info inSurfs tr = .ok #[yHwx]) ∧
-      ∃ (hsh : yCore.shape = [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w]),
-        ∀ (ch : Fin (coreDagOutDims g2 hCore).c) (r : Fin (coreDagOutDims g2 hCore).h) (col : Fin (coreDagOutDims g2 hCore).w),
-          elem (coreDagOutDims g2 hCore) yHwx ch r col =
-            some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
-              hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩) := by
-  have hExtCore : extractCoreDag? g2 = some (coreDagDesc g2 hCore) := (Option.some_get hCore).symm
-  obtain ⟨hExtMultiCore, hNoNormCore⟩ := extractCoreDag_to_multi hExtCore
-  obtain ⟨hMultiCore, _, fps', hFp', _, _, _, hRun⟩ := e2e_strict_core_direct_aux g2 opts stripMode allowW aneProg aneOut cm hLower hComp
-  obtain rfl : fps' = fps := congrArg Prod.snd (Except.ok.inj (hFp'.symm.trans hFp))
-  have hMultiCoreDesc : multiCoreDagDesc g2 hMultiCore = {
-      inputs := (coreDagDesc g2 hCore).inputs
-      inputShapes := (coreDagDesc g2 hCore).inputs.map fun i => [1, i.dims.c, i.dims.h, i.dims.w]
-      nodes := (coreDagDesc g2 hCore).nodes
-      outputs := #[{ id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims }]
-      staticInputs := (coreDagDesc g2 hCore).staticInputs
-    } := by unfold multiCoreDagDesc; simp only [hExtMultiCore, Option.get_some]
-  obtain ⟨inSurfs, yHwx, hSurfs, hConc, _, hAll⟩ :=
-    hRun env [yCore] (fun h3 => by cases hAxis.symm.trans h3)
-      (fun hT => absurd ((hMultiCoreDesc ▸ hNoNormCore).symm.trans hT) Bool.false_ne_true) hev2
-  have hMC : multiCoreHwxInputSurfaces g2 hMultiCore env = coreInputSurfaces g2 hCore env := by
-    obtain ⟨hMultiCore', _, _, _, _, hMC'⟩ := coreDag_multi_bridge g2 hCore
-    exact hMC' env
-  have h0Lt : 0 < (multiCoreDagOuts g2 hMultiCore).size := by
-    simp only [multiCoreDagOuts, hMultiCoreDesc, Array.size_singleton]; exact Nat.zero_lt_one
-  have hOutSpec0 : (multiCoreDagOuts g2 hMultiCore)[0]'h0Lt =
-      { id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims } := by
-    simp only [multiCoreDagOuts, hMultiCoreDesc]; rfl
-  obtain ⟨_, hElem0⟩ := hAll ⟨0, h0Lt⟩
-  refine ⟨inSurfs, yHwx, hMC ▸ hSurfs, fun tr stEnd hTr hDone => (hConc tr stEnd hTr hDone).1,
-    extractCoreDag_out_shape_4d hExtCore hev2, fun ch r col => ?_⟩
-  have hE := hElem0 ⟨ch.val, by simp only [Fin.getElem_fin, hOutSpec0]; exact ch.isLt⟩
-    ⟨r.val, by simp only [Fin.getElem_fin, hOutSpec0]; exact r.isLt⟩ ⟨col.val, by simp only [Fin.getElem_fin, hOutSpec0]; exact col.isLt⟩
-  rw [packedOutOffset_zero, elemAt_zero_eq_elem] at hE; unfold elem at hE ⊢
-  simpa only [Fin.getElem_fin, hOutSpec0, coreDagOutDims, List.getElem_cons_zero] using hE
-
-/-- Unbroken end-to-end CoreIR → CoreFuse → LayoutSelect → compileAneProgram (with Spatial H-Strip
-    Splitting) → concrete 4-micro-op concurrent HWX execution soundness. -/
-theorem e2e_core_to_hwx_strip_concurrent_sound : Vane.Spec.S_e2e_core_to_hwx_strip_concurrent := by
-  intro g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 g2 hCore hLower hComp hAxis hGe1 hTot
-  obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ :=
-    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm hComp
-  refine ⟨summary, fps, hFp, hSz, fun env yCore hEval0 => ?_⟩
-  have hev2 : evalCoreFp16Outputs g2 env = some [yCore] := e2e_strict_core_pipeline hwf0 hEval0
-  cases hDon : aneProg.donations.isEmpty with
-  | true =>
-    obtain ⟨hDag, hDim, hLow⟩ := lowerCoreToAne_sound g2 opts aneProg hCore hLower hDon
-    obtain ⟨xs, hsh, hSurfs, hDagEq⟩ := hLow env yCore hev2
-    obtain ⟨yHwx, hRun, hHwxEq⟩ :=
-      backend_strip_dag_sound aneProg stripMode allowW aneOut cm hComp hAxis hGe1 hTot hDag xs
-    refine ⟨dagAneInputSurfaces aneProg hDag xs, yHwx, hSurfs,
-      fun tr stEnd hTr hDone => runProgramConcurrent_eq_runProgram cm.hwx cm.info summary fps _ #[yHwx] hFp hRun tr stEnd hTr hDone,
-      hsh, fun ch r col => ?_⟩
-    have h1 := hHwxEq ⟨ch.val, hDim.symm ▸ ch.isLt⟩ ⟨r.val, hDim.symm ▸ r.isLt⟩ ⟨col.val, hDim.symm ▸ col.isLt⟩
-    rw [hDagEq ⟨ch.val, hDim.symm ▸ ch.isLt⟩ ⟨r.val, hDim.symm ▸ r.isLt⟩ ⟨col.val, hDim.symm ▸ col.isLt⟩] at h1
-    have hElemEq : elem (coreDagOutDims g2 hCore) yHwx ch r col =
-        elem (dagAneOutDims aneProg hDag) yHwx ⟨ch.val, hDim.symm ▸ ch.isLt⟩
-          ⟨r.val, hDim.symm ▸ r.isLt⟩ ⟨col.val, hDim.symm ▸ col.isLt⟩ := by
-      unfold elem; dsimp only; rw [hDim]
-    rw [hElemEq, h1]
-  | false =>
-    exact e2e_core_to_hwx_strip_donated_aux g2 opts stripMode allowW aneProg aneOut cm
-      summary fps hCore hLower hComp hAxis hFp env yCore hev2
-
-/-- Unfolded monomorphic form of `e2e_core_to_hwx_strip_concurrent_sound`. -/
-theorem s_e2e_core_to_hwx_strip_concurrent_unfolded :
-    ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
-      (stripMode : StripMode) (allowW : Bool)
-      (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
-      WellFormed g0 →
-      let g2 := viewSimplify (dce g0) fuel
-      (hCore : CoreDagGraph g2) →
-      lowerCoreToAne g2 opts = .ok aneProg →
-      compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
-      aneOut.stripAxis = 2 →
-      aneOut.stripCount ≥ 1 →
-      cm.verifySummary.total = aneOut.stripCount * aneProg.graph.nodes.size →
-      ∃ (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint),
-        verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
-        fps.size = cm.verifySummary.total ∧
-        ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-          evalCoreFp16Outputs g0 env = some [yCore] →
-          ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-            coreInputSurfaces g2 hCore env = some inSurfs ∧
-            (∀ (tr : List MicroOp) (stEnd : ConcState),
-              ConcTrace fps initConcState tr stEnd →
-              allDone fps.size stEnd →
-              runProgramConcurrent cm.hwx cm.info inSurfs tr = .ok #[yHwx]) ∧
-            ∃ (hsh : yCore.shape = [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w]),
-              ∀ (ch : Fin (coreDagOutDims g2 hCore).c)
-                (r : Fin (coreDagOutDims g2 hCore).h)
-                (col : Fin (coreDagOutDims g2 hCore).w),
-                elem (coreDagOutDims g2 hCore) yHwx ch r col =
-                  some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
-                    hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩) :=
-  e2e_core_to_hwx_strip_concurrent_sound
 
 /-- Fail-closed end-to-end soundness:
     covers multi-output packed surfaces (`outputs.size ≥ 1`), native 2D `[1, C]`, 3D `[H, M, K]`,

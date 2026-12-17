@@ -4,6 +4,7 @@ public import Test.Harness
 import Test.OnnxCommon
 import Vane.Frontend.Lower
 import Vane.IR.Passes.CoreFuse
+import Vane.IR.Passes.ViewSimplify
 
 open Vane.Binary
 open Vane.Float16

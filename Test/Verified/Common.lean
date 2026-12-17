@@ -4,7 +4,9 @@ public import Vane.Backend.SyncAndEmit
 public import Vane.Spec.CoreFp16Sem
 import Test.Harness
 import Vane.Backend.ChannelSplit
+import Vane.Backend.LayoutSelect
 import Vane.Backend.MemoryPlan
+import Vane.IR.Passes.ViewSimplify
 import Vane.Spec.MachineMicroOp
 import Vane.Backend.Cascade
 
@@ -342,39 +344,42 @@ def checkStrictE2EWithEnv (label : String) (g0 : SSAGraph CoreOp) (env : Env UIn
   let g2 := viewSimplify (dce g0) fuel
   let aneProg ← lowerCoreToAne g2 {}
   let (aneOut, cm) ← compileAneProgram aneProg .off true
-  if hCore : CoreDagGraph g2 then
-    let some [yCore] := evalCoreFp16Outputs g0 env
-      | throw s!"{label}: evalCoreFp16Outputs g0 failed"
-    let some inSurfs := coreInputSurfaces g2 hCore env
-      | throw s!"{label}: coreInputSurfaces g2 failed"
-    let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
-    if outSurfs.size != 1 then
-      throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
-    let yHwx := outSurfs[0]!
-    let d := coreDagOutDims g2 hCore
-    if hsh : yCore.shape = [1, d.c, d.h, d.w] then
-      for ch in [:d.c] do
-        for r in [:d.h] do
-          for col in [:d.w] do
-            if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-              let chF : Fin d.c := ⟨ch, hc.1⟩
-              let rF : Fin d.h := ⟨r, hc.2.1⟩
-              let colF : Fin d.w := ⟨col, hc.2.2⟩
-              let got := elem d yHwx chF rF colF
-              let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
-              if got != some want then
-                throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-      let inBytes := inSurfs.map bytesOfSurface
-      let outBytesArr ← Machine.runBytes cm.hwx inBytes
-      if outBytesArr.size != 1 then
-        throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
-      let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
-      if outBytesArr[0]! != wantBytes then
-        throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem"
+  if hCore : MultiCoreDagGraph g2 then
+    if hOut : (multiCoreDagOuts g2 hCore).size = 1 then
+      let some [yCore] := evalCoreFp16Outputs g0 env
+        | throw s!"{label}: evalCoreFp16Outputs g0 failed"
+      let some inSurfs := multiCoreHwxInputSurfaces g2 hCore env
+        | throw s!"{label}: multiCoreHwxInputSurfaces g2 failed"
+      let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+      if outSurfs.size != 1 then
+        throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+      let yHwx := outSurfs[0]!
+      let d := (multiCoreDagOuts g2 hCore)[0].dims
+      if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+        for ch in [:d.c] do
+          for r in [:d.h] do
+            for col in [:d.w] do
+              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                let chF : Fin d.c := ⟨ch, hc.1⟩
+                let rF : Fin d.h := ⟨r, hc.2.1⟩
+                let colF : Fin d.w := ⟨col, hc.2.2⟩
+                let got := elem d yHwx chF rF colF
+                let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
+                if got != some want then
+                  throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+        let inBytes := inSurfs.map bytesOfSurface
+        let outBytesArr ← Machine.runBytes cm.hwx inBytes
+        if outBytesArr.size != 1 then
+          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+        let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
+        if outBytesArr[0]! != wantBytes then
+          throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem"
+      else
+        throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
     else
-      throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
+      throw s!"{label}: expected 1 output in MultiCoreDagGraph, got {(multiCoreDagOuts g2 hCore).size}"
   else
-    throw s!"{label}: post-pass graph g2 failed CoreDagGraph"
+    throw s!"{label}: post-pass graph g2 failed MultiCoreDagGraph"
   pure (aneProg, aneOut, cm)
 
 

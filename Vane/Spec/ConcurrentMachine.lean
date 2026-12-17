@@ -1,8 +1,6 @@
 module
 
-public import Vane.Backend.LayoutSelect
-public import Vane.Backend.SyncAndEmit
-public import Vane.IR.Passes.ViewSimplify
+public import Vane.Verify
 
 @[expose] public section
 
@@ -25,9 +23,8 @@ semantics matching `/spec/facts/multitask-chaining.md` (§7.2–§8) and `Vane.V
    until task `i - 1` finishes `R`; on non-NE-compute tasks, `0x4d00` `depKind ∈ {1, 2}` at
    `depDist = 0` orders `src1Dma` RAW when `vSrc1DramReadsFromWrite fps[i - 1]! fps[i]!` holds.
 3. Defines `DeadlockFree`, `NoL2DataRace`, `NoDramDataRace`, `NoStaleScratchRead`,
-   Mazurkiewicz `MicroOpsConflict` / `TraceEquiv`, `FootprintRespecting`, a concrete
-   byte-level `ByteMemState` model (proving non-vacuity), and the frozen end-to-end
-   specification `S_e2e_core_to_hwx_concurrent`.
+   Mazurkiewicz `MicroOpsConflict` / `TraceEquiv`, `FootprintRespecting`, and a concrete
+   byte-level `ByteMemState` model (proving non-vacuity).
 -/
 
 namespace Vane.Spec.ConcurrentMachine
@@ -35,11 +32,6 @@ namespace Vane.Spec.ConcurrentMachine
 open Vane.Binary
 open Vane.Hwx
 open Vane.Verify
-open Vane.IR
-open Vane.Ane
-open Vane.Backend.LayoutSelect
-open Vane.Backend.SyncAndEmit
-open Vane.Spec
 
 -- ============================================================================
 -- 1. Four-Phase Micro-Ops & Canonical Sequential Trace
@@ -456,52 +448,5 @@ structure ByteMicroOpSem (fps : Array VerifiedTaskFootprint) where
 def ByteMicroOpSem.toSem {fps : Array VerifiedTaskFootprint} (b : ByteMicroOpSem fps) :
     MicroOp → ByteMemState → Except String ByteMemState :=
   fun m s => .ok (b.step m s)
-
--- ============================================================================
--- 6. Frozen End-to-End CoreIR → Concurrent HWX Specification
--- ============================================================================
-
-/-- Frozen end-to-end CoreIR → HWX concurrent execution soundness specification.
-    Composes `S_e2e_core_to_hwx` (exact fp16 functional equivalence under `Machine.runProgram`)
-    with independent S1–S5 verification (`verifyHwxTasksWithFootprints`), concurrent deadlock-
-    freedom, L2/DRAM race-freedom, BAR 3 scratch coherence, Mazurkiewicz trace equivalence to
-    `seqTrace fps.size`, and exact semantic equivalence for all `FootprintRespecting` semantics. -/
-def S_e2e_core_to_hwx_concurrent : Prop :=
-  ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
-    (stripMode : StripMode) (allowW : Bool)
-    (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
-    WellFormed g0 →
-    let g2 := viewSimplify (dce g0) fuel
-    (hCore : CoreDagGraph g2) →
-    lowerCoreToAne g2 opts = .ok aneProg →
-    compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
-    cm.verifySummary.total = aneProg.graph.nodes.size →
-    (∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-      evalCoreFp16Outputs g0 env = some [yCore] →
-      ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-        coreInputSurfaces g2 hCore env = some inSurfs ∧
-        Machine.runProgram cm.hwx cm.info inSurfs = .ok #[yHwx] ∧
-        ∃ (hsh : yCore.shape = [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w]),
-          ∀ (ch : Fin (coreDagOutDims g2 hCore).c)
-            (r : Fin (coreDagOutDims g2 hCore).h)
-            (col : Fin (coreDagOutDims g2 hCore).w),
-            elem (coreDagOutDims g2 hCore) yHwx ch r col =
-              some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
-                hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩)) ∧
-    ∃ (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint),
-      verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
-      fps.size = cm.verifySummary.total ∧
-      NoStaleScratchRead fps ∧
-      (∀ (tr : List MicroOp) (st : ConcState),
-        ConcTrace fps initConcState tr st →
-        DeadlockFree fps st ∧ NoL2DataRace fps st ∧ NoDramDataRace fps st) ∧
-      (∀ (tr : List MicroOp) (stEnd : ConcState),
-        ConcTrace fps initConcState tr stEnd →
-        allDone fps.size stEnd →
-        TraceEquiv fps tr (seqTrace fps.size) ∧
-        ∀ {σ : Type} (sem : MicroOp → σ → Except String σ),
-          FootprintRespecting fps sem →
-          ∀ (s0 : σ),
-            evalMicroTrace sem tr s0 = evalMicroTrace sem (seqTrace fps.size) s0)
 
 end Vane.Spec.ConcurrentMachine

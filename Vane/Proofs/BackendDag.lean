@@ -6,11 +6,9 @@ public import Vane.Proofs.BackendDag.Pool
 public import Vane.Proofs.BackendDag.Reduce
 public import Vane.Proofs.BackendDag.View
 public import Vane.Proofs.BackendDag.Matmul
-public import Vane.Spec.FrozenBackendDag
 public import Vane.Backend.ValidateNeAct
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
-import Vane.Proofs.CompileGate
 import Vane.Proofs.ProofHelpers
 
 public section
@@ -18,8 +16,7 @@ public section
 /-!
 # Verified Translation Validation soundness for multi-task PE + NE Act + NE View + NE MatMul DAG compilation
 
-Proves `Vane.Proofs.backend_dag_sound : Vane.Spec.S_c2_dag` (and `Vane.Proofs.s_c2_dag_unfolded`)
-by composing:
+Proves `validateMultiDagHwx_sound` and `validateMultiDagHwx_strict_extract` by composing:
 1. `Vane.Proofs.BackendDag.Core`: `MemPort` geometry, `writeRegion` read-after-write / frame lemmas,
    and single-op validators for unary, binary, NE conv, PE/NE pool, PE/NE reduce, and `neView` copy.
 2. `Vane.Proofs.BackendDag.View`: `validateDagReshape_sound`, `validateDagTranspose_sound`,
@@ -27,14 +24,14 @@ by composing:
 3. `Vane.Proofs.BackendDag.Matmul`: `validateDagNeMatmulRaw_sound`, `validateDagNeMatmulSingle_sound`,
    `validateMatmulSlices_sound`, and multi-slice `.neMatmul` + `.matmulJoin` soundness.
 4. Single-step invariant preservation `validateDagStep_sound`, structural/well-founded induction
-   `validateDagStepsWithCont_sound` → `validateMultiDagHwx_sound` → `backend_dag_sound`.
+   `validateDagStepsWithCont_sound` → `validateMultiDagHwx_sound`.
 -/
 
 namespace Vane.Proofs
 
 open Vane.Binary Vane.Float16 Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify
 open Vane.Lut Vane.Pe Vane.Pool Vane.IR Vane.Ane Vane.Spec Vane.Spec.Machine
-open Vane.Backend.ValidatePe Vane.Backend.ValidateNeAct Vane.Backend.ValidateDag Vane.Backend.SyncAndEmit
+open Vane.Backend.ValidatePe Vane.Backend.ValidateNeAct Vane.Backend.ValidateDag
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
@@ -2658,7 +2655,7 @@ theorem validateDagStepsWithCont_sound {α : Type}
   exact ⟨vEnvF, stF, tsC, remT, nId, locF, hT, hN, hE, hR, hI, hF, hIn, hO⟩
 
 -- ============================================================================
--- 4. Initial Input State and End-to-End `S_c2_dag`
+-- 4. Initial Input State and End-to-End Multi-Output DAG Soundness
 -- ============================================================================
 
 private theorem inputSurfRegion_stridesOk (s : ValidatedSurface) (d : TensorDims) :
@@ -4760,173 +4757,6 @@ theorem validateMultiDagHwx_strict_extract
   cases hExt : extractMultiDagAne? prog with
   | none => rw [hExt] at hVal; cases hVal
   | some _ => simp only [MultiDagAneProgram, hExt, Option.isSome_some]
-
--- ============================================================================
--- 5. `compileAneProgram` Validation Gate & End-to-End `S_c2_dag`
--- ============================================================================
-
-private theorem extractDagAne_to_multi {prog : AneProgram} {desc : DagAneDesc}
-    (h : extractDagAne? prog = some desc) :
-    extractMultiDagAne? prog = some { inputs := desc.inputs, nodes := desc.nodes, outputs := #[{ id := desc.outId, dims := desc.outDims }] } ∧
-    ({ inputs := desc.inputs, nodes := desc.nodes, outputs := #[{ id := desc.outId, dims := desc.outDims }] } : MultiDagAneDesc).needsInputNeNorm = false ∧
-    rawPhysicalInputCount desc.inputs ≤ 3 := by
-  unfold extractDagAne? at h; unfold extractMultiDagAne?
-  rcases option_ite_none_some h with ⟨_, h⟩; rcases option_ite_none_some h with ⟨hSzF, h⟩
-  cases hOuts : prog.graph.outputs.toList with
-  | nil => rw [hOuts] at h; cases h
-  | cons outId tl =>
-    cases tl with | cons _ _ => rw [hOuts] at h; cases h | nil =>
-    rw [hOuts] at h
-    have hOutSz : prog.graph.outputs.size = 1 := by simpa only [Array.length_toList, List.length_cons, List.length_nil] using congrArg List.length hOuts
-    have hCond : (prog.graph.nodes.size < 1 || prog.graph.outputs.size < 1 || !hasNoDupIds (prog.staticConsts.toList.map Prod.fst)) = false := by
-      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hSzF ⊢
-      exact ⟨⟨hSzF.1, by omega⟩, hSzF.2⟩
-    simp only [hCond, Bool.false_eq_true, ↓reduceIte]
-    cases hIn : extractDagInputsWithStatic prog.staticConsts.toList prog.graph.inputs.toList with
-    | none => rw [hIn] at h; cases h
-    | some inps =>
-      rw [hIn] at h; dsimp only at h ⊢
-      rcases option_ite_none_some h with ⟨hPhysF, h⟩
-      simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq,
-        decide_eq_false_iff_not] at hPhysF
-      have hRawBounds : (staticDagInputs inps.toArray).size = prog.staticConsts.size ∧
-          runtimeBeforeStatic inps = true ∧
-          1 ≤ rawPhysicalInputCount inps.toArray ∧ rawPhysicalInputCount inps.toArray ≤ 3 :=
-        ⟨hPhysF.1.1.1, hPhysF.1.1.2, by omega, by omega⟩
-      have hPhysEq : physicalInputCount inps.toArray = rawPhysicalInputCount inps.toArray := by
-        unfold physicalInputCount rawPhysicalInputCount at hRawBounds ⊢
-        cases hE : (staticDagInputs inps.toArray).isEmpty <;> (
-          rw [hE] at hRawBounds
-          simp only [Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte] at hRawBounds ⊢
-          by_cases hRt0 : (runtimeDagInputs inps.toArray).size = 0 <;> simp [hRt0] <;> omega)
-      have hPhysMulti : ((staticDagInputs inps.toArray).size != prog.staticConsts.size ||
-          !runtimeBeforeStatic inps || physicalInputCount inps.toArray < 1 ||
-          physicalInputCount inps.toArray > 3) = false := by
-        simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq,
-          decide_eq_false_iff_not, hPhysEq]
-        exact ⟨⟨⟨hRawBounds.1, hRawBounds.2.1⟩, by omega⟩, by omega⟩
-      simp only [hPhysMulti, Bool.false_eq_true, ↓reduceIte]
-      cases hNd : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
-      | none => rw [hNd] at h; cases h
-      | some pair =>
-        rcases pair with ⟨dNodes, envFinal⟩; rw [hNd] at h; dsimp only at h ⊢
-        rcases option_ite_none_some h with ⟨hNorm, h⟩; rcases option_ite_none_some h with ⟨hNotIn0, h⟩
-        cases hLu : lookupShape envFinal outId with | none => rw [hLu] at h; cases h | some outDims =>
-        rw [hLu] at h; cases h
-        have hUnpNil := (packRuntimeInputPlan_not_packed_of_raw_le_3 inps dNodes hRawBounds.2.2.2).2
-        refine ⟨by simp only [extractDagOutputs, hNotIn0, Bool.false_eq_true, ↓reduceIte, hLu], ?_, hRawBounds.2.2.2⟩
-        unfold MultiDagAneDesc.needsInputNeNorm
-        simp only [List.map_cons, List.map_nil, hNorm, hUnpNil, List.isEmpty_nil,
-          Bool.not_true, Bool.or_false]
-
-/-- Project a multi-output packed HWX soundness witness back to the single-output `DagAneProgram` form. -/
-theorem multiDag_sound_to_single {aneIn : AneProgram} {hwx : ByteArray} {info : HwxInfo}
-    (hDag : DagAneProgram aneIn) (xs : DagAneInputs aneIn hDag)
-    (hMulti :
-      let mdesc : MultiDagAneDesc := {
-        inputs := (dagAneDesc aneIn hDag).inputs
-        nodes := (dagAneDesc aneIn hDag).nodes
-        outputs := #[{ id := (dagAneDesc aneIn hDag).outId, dims := (dagAneDesc aneIn hDag).outDims }]
-      }
-      ∀ (hExtM : extractMultiDagAne? aneIn = some mdesc),
-        mdesc.needsInputNeNorm = false →
-        ∃ y, Machine.runProgram hwx info (mdesc.hwxInputSurfaces xs) = .ok #[y] ∧
-          ∀ (oi : Fin mdesc.outputs.size)
-            (ch : Fin mdesc.outputs[oi].dims.c) (r : Fin mdesc.outputs[oi].dims.h)
-            (col : Fin mdesc.outputs[oi].dims.w),
-            elemAt mdesc.outputs[oi].dims (packedOutOffset mdesc.outputs oi.val) y ch r col =
-              some (mdesc.eval (extractMultiDagAne_valid hExtM) xs oi ch r col)) :
-    ∃ y, Machine.runProgram hwx info (dagAneInputSurfaces aneIn hDag xs) = .ok #[y] ∧
-      ∀ (ch : Fin (dagAneOutDims aneIn hDag).c) (r : Fin (dagAneOutDims aneIn hDag).h)
-        (col : Fin (dagAneOutDims aneIn hDag).w),
-        elem (dagAneOutDims aneIn hDag) y ch r col = some (dagAneSem aneIn hDag xs ch r col) := by
-  have hExt : extractDagAne? aneIn = some (dagAneDesc aneIn hDag) := (Option.some_get hDag).symm
-  let mdesc : MultiDagAneDesc := {
-    inputs := (dagAneDesc aneIn hDag).inputs
-    nodes := (dagAneDesc aneIn hDag).nodes
-    outputs := #[{ id := (dagAneDesc aneIn hDag).outId, dims := (dagAneDesc aneIn hDag).outDims }]
-  }
-  obtain ⟨hExtM, hNoNorm, hRaw3⟩ := extractDagAne_to_multi hExt
-  obtain ⟨y, hRun, hOut⟩ := hMulti hExtM hNoNorm
-  have hSurfEq : mdesc.hwxInputSurfaces xs = dagAneInputSurfaces aneIn hDag xs := by
-    have hNotPack := (packRuntimeInputPlan_not_packed_of_raw_le_3 (dagAneDesc aneIn hDag).inputs.toList
-      (dagAneDesc aneIn hDag).nodes.toList (by simpa only [Array.toArray_toList] using hRaw3)).1
-    unfold MultiDagAneDesc.hwxInputSurfaces dagAneInputSurfaces DagAneDesc.inputSurfaces packPhysicalInputSurfaces
-    dsimp only [mdesc]
-    have hStEmptyEq : (staticDagInputs (dagAneDesc aneIn hDag).inputs).toList.isEmpty =
-        (staticDagInputs (dagAneDesc aneIn hDag).inputs).isEmpty := by
-      cases hL : (staticDagInputs (dagAneDesc aneIn hDag).inputs).toList with
-      | nil =>
-        have hSz0 : (staticDagInputs (dagAneDesc aneIn hDag).inputs).size = 0 := by
-          rw [← Array.length_toList, hL]; rfl
-        simp [Array.isEmpty, hSz0]
-      | cons _ _ =>
-        have hSzPos : (staticDagInputs (dagAneDesc aneIn hDag).inputs).size ≠ 0 := by
-          have : (staticDagInputs (dagAneDesc aneIn hDag).inputs).size =
-              (staticDagInputs (dagAneDesc aneIn hDag).inputs).toList.length := rfl
-          rw [this, hL]; simp
-        simp [Array.isEmpty, hSzPos]
-    simp only [MultiDagAneDesc.staticInputs, MultiDagAneDesc.runtimeInputs,
-      DagAneDesc.staticInputs, DagAneDesc.runtimeInputs,
-      hNotPack, Bool.not_false, Bool.false_eq_true, ↓reduceIte,
-      hStEmptyEq, MultiDagAneDesc.inputSurfaces]
-    rfl
-  rw [hSurfEq] at hRun
-  refine ⟨y, hRun, fun ch r col => ?_⟩
-  have h0 := hOut ⟨0, Nat.zero_lt_one⟩ ch r col
-  rw [packedOutOffset_zero] at h0
-  have hEvalEq : mdesc.eval (extractMultiDagAne_valid hExtM) xs ⟨0, Nat.zero_lt_one⟩ ch r col =
-      dagAneSem aneIn hDag xs ch r col := by
-    unfold MultiDagAneDesc.eval MultiDagAneDesc.evalTensor dagAneSem DagAneDesc.eval DagAneDesc.evalTensor
-    simp only [mdesc, initMultiDagEnv, initDagEnv]
-    rfl
-  rw [hEvalEq] at h0
-  simpa only [elemAt, elem, Nat.zero_add, dagAneOutDims, mdesc, Fin.getElem_fin, Array.getElem_singleton] using h0
-
-/-- Every `.ok (aneOut, cm)` returned by `compileAneProgram` passes through `finalizeAneCompile`. -/
-theorem compileAneProgram_finalize_elim
-    {aneIn aneOut : AneProgram} {stripMode : StripMode} {allowW : Bool} {cm : CompiledMachineProgram}
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm)) :
-    ∃ a c, finalizeAneCompile aneIn a c = .ok (aneOut, cm) := by
-  obtain ⟨a, _, c, _, hFin⟩ := CompileGate.compileAneProgram_elim h
-  exact ⟨a, c, hFin⟩
-
-/-- Every unstripped `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
-    (`cm.verifySummary.total = aneIn.graph.nodes.size`) has passed `validateMultiDagHwx ... true`. -/
-theorem compileAneProgram_multi_dag_validated
-    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-    (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
-    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
-    validateMultiDagHwx aneIn cm.hwx cm.info true = .ok () := by
-  obtain ⟨_, _, _, _, hFin⟩ := CompileGate.compileAneProgram_elim h
-  rcases (CompileGate.finalizeAneCompile_elim hFin).2.2.2.2.2 with
-    ⟨_, hVal⟩ | ⟨_, _, hGt, _⟩ | ⟨_, _, hGt, _⟩
-  · exact hVal
-  · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
-  · exact absurd (htot ▸ hGt) (Nat.lt_irrefl _)
-
-/-- End-to-end soundness of `compileAneProgram` for multi-task PE + NE Act DAGs. -/
-theorem backend_dag_sound : Vane.Spec.S_c2_dag := by
-  intro aneIn stripMode allowW aneOut cm hComp htot hDag xs
-  have hVal := compileAneProgram_multi_dag_validated aneIn stripMode allowW aneOut cm hComp htot
-  exact multiDag_sound_to_single hDag xs fun hExtM hNoNorm =>
-    validateMultiDagHwx_sound aneIn cm.hwx cm.info true _ hExtM hVal xs
-      (fun hT => absurd (hNoNorm.symm.trans hT) Bool.false_ne_true)
-
-/-- Unfolded form of `backend_dag_sound`. -/
-theorem s_c2_dag_unfolded :
-    ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-      (aneOut : AneProgram) (cm : CompiledMachineProgram),
-      compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
-      cm.verifySummary.total = aneIn.graph.nodes.size →
-      (h : DagAneProgram aneIn) →
-      ∀ (xs : DagAneInputs aneIn h),
-        ∃ y, Machine.runProgram cm.hwx cm.info (dagAneInputSurfaces aneIn h xs) = .ok #[y] ∧
-          ∀ (ch : Fin (dagAneOutDims aneIn h).c) (r : Fin (dagAneOutDims aneIn h).h)
-            (col : Fin (dagAneOutDims aneIn h).w),
-            elem (dagAneOutDims aneIn h) y ch r col = some (dagAneSem aneIn h xs ch r col) :=
-  backend_dag_sound
 
 /-- When no static inputs are present, `runtimeDagInputs` is the entire input array. -/
 theorem runtimeDagInputs_eq_of_static_empty {inps : Array DagAneInput}

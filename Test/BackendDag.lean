@@ -40,20 +40,22 @@ private def mkU16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
     let idx := (ch.val * 37 + r.val * 13 + col.val * 5 + seed) % dagEdgePalette.size
     dagEdgePalette.getD idx 0x3c00
 
-private def mkDagInputs (aneIn : AneProgram) (h : DagAneProgram aneIn) (seed : Nat) :
-    DagAneInputs aneIn h :=
-  fun i => mkU16Tensor (dagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 11)
+private def mkDagInputs (aneIn : AneProgram) (h : MultiDagAneProgram aneIn) (seed : Nat) :
+    MultiDagAneInputs aneIn h :=
+  fun i => mkU16Tensor (multiDagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 11)
 
-private def expectedDagBytes (aneIn : AneProgram) (h : DagAneProgram aneIn)
-    (xs : DagAneInputs aneIn h) : ByteArray :=
-  let d := dagAneOutDims aneIn h
+private def expectedDagBytes (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
+    (hOut : 0 < (multiDagAneOuts aneIn h).size)
+    (xs : MultiDagAneInputs aneIn h) : ByteArray :=
+  let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, hOut⟩
+  let d := (multiDagAneOuts aneIn h)[oi].dims
   let surf : Machine.Surface UInt16 := Array.ofFn (n := surfSpan d / 2) fun i =>
     let b := 2 * i.val
     let ch := b / surfPlane d
     let r := b % surfPlane d / surfRow d
     let xb := b % surfPlane d % surfRow d
     if hc : ch < d.c ∧ r < d.h ∧ xb / 2 < d.w then
-      some (dagAneSem aneIn h xs ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
+      some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
     else
       none
   bytesOfSurface surf
@@ -62,24 +64,27 @@ private def mkTy (d : TensorDims) : TensorType :=
   { shape := #[1, d.c, d.h, d.w], dtype := .fp16 }
 
 /-- Compile `aneIn` through `compileAneProgram`, assert `total == nodes.size`, and cross-check
-    `Machine.runBytes` bit-for-bit against `dagAneSem`. -/
+    `Machine.runBytes` bit-for-bit against `multiDagAneSem`. -/
 private def checkDagEndToEnd (label : String) (aneIn : AneProgram) (seed : Nat)
     (stripMode : StripMode := .off) : Except String CompiledMachineProgram := do
   let (_, cm) ← compileAneProgram aneIn stripMode true
   if cm.verifySummary.total != aneIn.graph.nodes.size then
     throw s!"{label}: expected total={aneIn.graph.nodes.size}, got {cm.verifySummary.total}"
-  if h : DagAneProgram aneIn then
-    let xs := mkDagInputs aneIn h seed
-    let inBytes := (dagAneInputSurfaces aneIn h xs).map bytesOfSurface
-    let outBytesArr ← Machine.runBytes cm.hwx inBytes
-    if outBytesArr.size != 1 then
-      throw s!"{label}: expected 1 output surface, got {outBytesArr.size}"
-    let want := expectedDagBytes aneIn h xs
-    if outBytesArr[0]! != want then
-      throw s!"{label}: Machine.runBytes output differs from dagAneSem (got {outBytesArr[0]!.size}B, want {want.size}B)"
-    pure cm
+  if h : MultiDagAneProgram aneIn then
+    if hOut : (multiDagAneOuts aneIn h).size = 1 then
+      let xs := mkDagInputs aneIn h seed
+      let inBytes := (multiDagAneHwxInputSurfaces aneIn h xs).map bytesOfSurface
+      let outBytesArr ← Machine.runBytes cm.hwx inBytes
+      if outBytesArr.size != 1 then
+        throw s!"{label}: expected 1 output surface, got {outBytesArr.size}"
+      let want := expectedDagBytes aneIn h (by omega) xs
+      if outBytesArr[0]! != want then
+        throw s!"{label}: Machine.runBytes output differs from multiDagAneSem (got {outBytesArr[0]!.size}B, want {want.size}B)"
+      pure cm
+    else
+      throw s!"{label}: expected 1 output in MultiDagAneProgram, got {(multiDagAneOuts aneIn h).size}"
   else
-    throw s!"{label}: input aneIn does not satisfy DagAneProgram"
+    throw s!"{label}: input aneIn does not satisfy MultiDagAneProgram"
 
 /-- Find the file byte offset of the payload word for `byteAddr` in task `taskIdx`. -/
 private def findRegFileOffsetAt (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
@@ -477,7 +482,7 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
 
   -- 4. Positive: General NE LUT DAGs (`silu`, `conv+gelu`, `conv+silu`) are now modelled;
   --    non-fp16 (`f32`, `u8`) and `neMatmul` remain out-of-scope passthrough
-  tasks := tasks.push (fun () => checkOk "v2-dag positive: general NE LUT DAGs modelled & out-of-scope DAGs (matmul, non-fp16) excluded from DagAneProgram" (do
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: general NE LUT DAGs modelled & out-of-scope DAGs (matmul, non-fp16) excluded from MultiDagAneProgram" (do
     let d : TensorDims := { c := 4, h := 4, w := 8 }
     let ty := mkTy d
     let siluDag : AneProgram := {
@@ -491,8 +496,8 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
         outputs := #[2]
       }
     }
-    if !(DagAneProgram siluDag) then
-      throw "siluDag must now satisfy DagAneProgram"
+    if !(MultiDagAneProgram siluDag) then
+      throw "siluDag must now satisfy MultiDagAneProgram"
     let (_, cmSilu) ← compileAneProgram siluDag .off true
     validateMultiDagHwx siluDag cmSilu.hwx cmSilu.info true
     let inBytes := bytesOfSurface (surfaceOf d (mkU16Tensor d 1))
@@ -512,8 +517,8 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
         outputs := #[2]
       }
     }
-    if !(DagAneProgram convGeluDag) then
-      throw "convGeluDag must now satisfy DagAneProgram"
+    if !(MultiDagAneProgram convGeluDag) then
+      throw "convGeluDag must now satisfy MultiDagAneProgram"
     let (_, cmConvGelu) ← compileAneProgram convGeluDag .off true
     validateMultiDagHwx convGeluDag cmConvGelu.hwx cmConvGelu.info true
 
@@ -529,12 +534,12 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
         outputs := #[1]
       }
     }
-    if !(DagAneProgram convSiluDag) then
-      throw "convSiluDag must now satisfy DagAneProgram"
+    if !(MultiDagAneProgram convSiluDag) then
+      throw "convSiluDag must now satisfy MultiDagAneProgram"
     let (_, cmConvSilu) ← compileAneProgram convSiluDag .off true
     validateMultiDagHwx convSiluDag cmConvSilu.hwx cmConvSilu.info true
 
-    -- `neMatmul` must NOT satisfy `DagAneProgram`
+    -- `neMatmul` must NOT satisfy `MultiDagAneProgram`
     let mmDag : AneProgram := {
       graph := {
         target := .h17
@@ -543,9 +548,9 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
         outputs := #[2]
       }
     }
-    if DagAneProgram mmDag then throw "mmDag must not satisfy DagAneProgram"
+    if MultiDagAneProgram mmDag then throw "mmDag must not satisfy MultiDagAneProgram"
 
-    -- Non-fp16 dtypes (`f32`, `u8`) must NOT satisfy `DagAneProgram`
+    -- Non-fp16 dtypes (`f32`, `u8`) must NOT satisfy `MultiDagAneProgram`
     let f32Ty : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .f32 }
     let u8Ty : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .u8 }
     let f32Dag : AneProgram := {
@@ -564,8 +569,8 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
         outputs := #[1]
       }
     }
-    if DagAneProgram f32Dag then throw "f32Dag must not satisfy DagAneProgram"
-    if DagAneProgram u8OutDag then throw "u8OutDag must not satisfy DagAneProgram"
+    if MultiDagAneProgram f32Dag then throw "f32Dag must not satisfy MultiDagAneProgram"
+    if MultiDagAneProgram u8OutDag then throw "u8OutDag must not satisfy MultiDagAneProgram"
   ))
 
   -- 5. Negative tamper tests with specific expected error substrings
@@ -1336,12 +1341,12 @@ public def runBackendDagTests (parallel : Bool := true) : IO (Array TestResult) 
           (mkSingleConvProg tgt { c := 4, h := 8, w := 7 } { c := 4, h := 4, w := 7 } 3 3 2 1 .same .dense true .none 26) 26
         let _ ← checkDagEndToEnd s!"{tname}/conv3x3-asym-s1x2"
           (mkSingleConvProg tgt { c := 4, h := 7, w := 8 } { c := 4, h := 7, w := 4 } 3 3 1 2 .same .dense true .none 27) 27
-      -- Full ResNet-50 stem (Cin=3, Cout=64, 224x224, 7x7 s=2 p=3) satisfies DagAneProgram & validateMultiDagHwx
+      -- Full ResNet-50 stem (Cin=3, Cout=64, 224x224, 7x7 s=2 p=3) satisfies MultiDagAneProgram & validateMultiDagHwx
       checks := checks.push fun () => do
         let stemProg := mkSingleConvProg tgt { c := 3, h := 224, w := 224 } { c := 64, h := 112, w := 112 }
           7 7 2 2 (.explicit 3 3 3 3) .dense true .relu 30
-        if !DagAneProgram stemProg then
-          throw s!"{tname}/resnet50-stem: expected DagAneProgram = true"
+        if !MultiDagAneProgram stemProg then
+          throw s!"{tname}/resnet50-stem: expected MultiDagAneProgram = true"
         let (_, cmStem) ← compileAneProgram stemProg .off true
         if cmStem.verifySummary.total != 1 then
           throw s!"{tname}/resnet50-stem: expected total=1, got {cmStem.verifySummary.total}"

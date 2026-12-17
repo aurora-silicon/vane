@@ -1,7 +1,7 @@
 module
 
 public import Test.Harness
-import Vane.VerifyTile
+import Vane.VerifyTileView
 
 open Vane.Binary
 open Vane.TaskStream
@@ -15,13 +15,13 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Backend.SpatialTile
-open Vane.VerifyTile
+open Vane.VerifyTileView
 
 /-!
 # Formal 2D Spatial Tiling Verification Tests (`Test.VerifyTile`)
 
-Positive and negative tamper-rejection tests for `Vane.VerifyTile.validateSpatialTiledProgram`,
-`verifyAndSealTiled`, and `compileVerifiedSpatialTiledAneProgram`.
+Positive and negative tamper-rejection tests for `Vane.VerifyTileView.validateSpatialTiledWithViews`,
+`verifyAndSealTiledWithViews`, and `compileVerifiedSpatialTiledWithViews`.
 -/
 
 namespace VerifyTileTests
@@ -213,7 +213,7 @@ private def containsSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1
 
 private def expectRejected (label : String) (expectedSub : String)
-    (res : Except String VerifiedTiled) : Except String Unit := do
+    (res : Except String VerifiedTiledWithViews) : Except String Unit := do
   if expectedSub.isEmpty then
     throw s!"{label}: test bug — expectedSub must be non-empty"
   match res with
@@ -221,7 +221,7 @@ private def expectRejected (label : String) (expectedSub : String)
     if !containsSubstr msg expectedSub then
       throw s!"{label}: expected error containing '{expectedSub}', got '{msg}'"
     pure ()
-  | .ok _ => throw s!"{label}: expected verifyAndSealTiled rejection containing '{expectedSub}', but got .ok"
+  | .ok _ => throw s!"{label}: expected verifyAndSealTiledWithViews rejection containing '{expectedSub}', but got .ok"
 
 public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -231,39 +231,39 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
   -- ==========================================================================
 
   -- P1: 1x1 pointwise conv + ReLU tiled 2x2 on H16 & H17
-  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: 1x1 conv+ReLU tiled 2x2 passes verifyAndSealTiled (H16 & H17)" (do
+  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: 1x1 conv+ReLU tiled 2x2 passes verifyAndSealTiledWithViews (H16 & H17)" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push fun () => do
         let prog := mkConv1x1Relu tgt 4 32 32 1
-        let vt ← compileVerifiedSpatialTiledAneProgram prog (.grid { gridH := 2, gridW := 2 }) .off true
+        let vt ← compileVerifiedSpatialTiledWithViews prog (.grid { gridH := 2, gridW := 2 }) .off true
         if vt.tiled.tiles.size != 4 || vt.tiled.programs.size != 1 then
           throw s!"{tgt.name}: unexpected tile/program count ({vt.tiled.tiles.size}, {vt.tiled.programs.size})"
     runChecks parallel checks
   ))
 
   -- P2: Multi-layer 3x3 conv + ReLU + residual Add tiled 2x2 on H16 & H17
-  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: 2-layer 3x3 conv + residual skip tiled 2x2 passes verifyAndSealTiled (H16 & H17)" (do
+  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: 2-layer 3x3 conv + residual skip tiled 2x2 passes verifyAndSealTiledWithViews (H16 & H17)" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push fun () => do
         let prog := mkTwoLayerConv3x3Residual tgt 2 32 32 11
-        let vt ← compileVerifiedSpatialTiledAneProgram prog (.grid { gridH := 2, gridW := 2 }) .off true
+        let vt ← compileVerifiedSpatialTiledWithViews prog (.grid { gridH := 2, gridW := 2 }) .off true
         if vt.tiled.tiles.size != 4 || vt.tiled.programs.size != 1 then
           throw s!"{tgt.name}: unexpected tile/program count ({vt.tiled.tiles.size}, {vt.tiled.programs.size})"
     runChecks parallel checks
   ))
 
   -- P3: 3x3 grid on 2-layer biased 3x3 conv (corner / h-edge / w-edge / interior 4-program dedup)
-  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: 3x3 grid 2-layer 3x3 conv (4 deduplicated programs) passes verifyAndSealTiled" (do
+  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: 3x3 grid 2-layer 3x3 conv (4 deduplicated programs) passes verifyAndSealTiledWithViews" (do
     let prog := mkTwoLayerConv3x3 Target.h16 2 48 48 11
-    let vt ← compileVerifiedSpatialTiledAneProgram prog (.grid { gridH := 3, gridW := 3 }) .off true
+    let vt ← compileVerifiedSpatialTiledWithViews prog (.grid { gridH := 3, gridW := 3 }) .off true
     if vt.tiled.tiles.size != 9 || vt.tiled.programs.size != 4 then
       throw s!"expected 9 tiles & 4 deduplicated programs, got {vt.tiled.tiles.size} tiles & {vt.tiled.programs.size} programs"
   ))
 
   -- P4: Multi-output 3x3 conv tiled 2x2 (tests multi-output packedOutOffset + validateMachineOutputs)
-  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: multi-output 3x3 conv tiled 2x2 passes verifyAndSealTiled" (do
+  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: multi-output 3x3 conv tiled 2x2 passes verifyAndSealTiledWithViews" (do
     let fullProg := mkMultiOutConv3x3 Target.h16 2 4 32 32
     let tileProg := mkMultiOutConv3x3 Target.h16 2 4 17 17
     let (finalAne, compiled) ← compileAneProgram tileProg .off true
@@ -298,13 +298,13 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
       programs := #[cp]
       tiles := tiles
     }
-    let _ ← verifyAndSealTiled fullProg tiled
+    let _ ← verifyAndSealTiledWithViews fullProg tiled
   ))
 
   -- P5: Broadcast [1, C, 1, 1] constAnchor + zero-weight constGen + Add tiled 2x2
-  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: broadcast [1,C,1,1] constAnchor+constGen+Add tiled 2x2 passes verifyAndSealTiled" (do
+  tasks := tasks.push (fun () => checkOk "verify-tile [pos]: broadcast [1,C,1,1] constAnchor+constGen+Add tiled 2x2 passes verifyAndSealTiledWithViews" (do
     let prog := mkBroadcastConstAdd Target.h16 4 32 32
-    let vt ← compileVerifiedSpatialTiledAneProgram prog (.grid { gridH := 2, gridW := 2 }) .off true
+    let vt ← compileVerifiedSpatialTiledWithViews prog (.grid { gridH := 2, gridW := 2 }) .off true
     if vt.tiled.tiles.size != 4 then
       throw s!"expected 4 tiles, got {vt.tiled.tiles.size}"
   ))
@@ -322,7 +322,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let badP0 : CompiledTileProgram := { p0 with compiled := { p0.compiled with info := forgedInfo } }
     let badTiled := { tiled with programs := #[badP0] }
     expectRejected "forged compiled.info" "compiled.info does not match validateHwx(hwx)"
-      (verifyAndSealTiled prog badTiled)
+      (verifyAndSealTiledWithViews prog badTiled)
   ))
 
   -- N2: Same-shape different-op swapped tile HWX (valid HWX from different weights/op)
@@ -334,8 +334,8 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let some pA := tiledA.programs[0]? | throw "missing progA"
     let some pB := tiledB.programs[0]? | throw "missing progB"
     let swapped := { tiledA with programs := #[{ pA with compiled := pB.compiled }] }
-    expectRejected "same-shape swapped HWX" "mismatch"
-      (verifyAndSealTiled progA swapped)
+    expectRejected "same-shape swapped HWX" "decoded NE conv weights mismatch"
+      (verifyAndSealTiledWithViews progA swapped)
   ))
 
   -- N3: Cross-chip H16-in-H17 tile HWX
@@ -348,7 +348,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let some p16 := tiled16.programs[0]? | throw "missing prog16"
     let crossChip := { tiled17 with programs := #[{ p17 with compiled := p16.compiled }] }
     expectRejected "cross-chip H16-in-H17 HWX" "HWX target h16 != program target h17"
-      (verifyAndSealTiled prog17 crossChip)
+      (verifyAndSealTiledWithViews prog17 crossChip)
   ))
 
   -- N4: Corrupted `machine.outputs` byteOffset and byteSize
@@ -360,11 +360,11 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let badOffMach := { p0.compiled.machine with outputs := #[{ out0 with byteOffset := 64 }] }
     let badOffTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with machine := badOffMach } }] }
     expectRejected "corrupted machine.outputs byteOffset" "machine output slot"
-      (verifyAndSealTiled prog badOffTiled)
+      (verifyAndSealTiledWithViews prog badOffTiled)
     let badSzMach := { p0.compiled.machine with outputs := #[{ out0 with byteSize := out0.byteSize + 64 }] }
     let badSzTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with machine := badSzMach } }] }
     expectRejected "corrupted machine.outputs byteSize" "machine output slot"
-      (verifyAndSealTiled prog badSzTiled)
+      (verifyAndSealTiledWithViews prog badSzTiled)
   ))
 
   -- N5: Tampered tile HWX bytes (single-bit flip in __TEXT task stream and in __kernel weights)
@@ -378,7 +378,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let tamperedTextHwx := p0.compiled.hwx.set! textOff (origText ^^^ 0x01)
     let badTextTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with hwx := tamperedTextHwx } }] }
     expectRejected "tampered HWX __TEXT bytes" "task stream opening frame: non-zero reserved byte"
-      (verifyAndSealTiled prog badTextTiled)
+      (verifyAndSealTiledWithViews prog badTextTiled)
     -- Tamper inside __kernel weight bytes
     let some kSec := p0.compiled.info.kernelSection | throw "missing kernelSection"
     let kernOff := kSec.offset.toNat
@@ -386,7 +386,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let tamperedKernHwx := p0.compiled.hwx.set! kernOff (origKern ^^^ 0x01)
     let badKernTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with hwx := tamperedKernHwx } }] }
     expectRejected "tampered HWX __kernel weight bytes" "bytes differ from primary slot 0"
-      (verifyAndSealTiled prog badKernTiled)
+      (verifyAndSealTiledWithViews prog badKernTiled)
   ))
 
   -- N6: Missing output tile (uncovered pixels)
@@ -395,7 +395,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let tiled ← compileSpatialTiledAneProgram prog (.grid { gridH := 2, gridW := 2 }) .off true
     let missingTile := { tiled with tiles := tiled.tiles.pop }
     expectRejected "missing output tile" "uncovered pixels"
-      (verifyAndSealTiled prog missingTile)
+      (verifyAndSealTiledWithViews prog missingTile)
   ))
 
   -- N7: Overlapping output tiles
@@ -405,7 +405,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let t0 := tiled.tiles[0]!
     let overlapping := { tiled with tiles := tiled.tiles.set! 1 t0 }
     expectRejected "overlapping output tiles" "overlapping tile output rectangles"
-      (verifyAndSealTiled prog overlapping)
+      (verifyAndSealTiledWithViews prog overlapping)
   ))
 
   -- N8: Out-of-bounds output rect
@@ -415,7 +415,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let t3 := tiled.tiles[3]!
     let oob := { tiled with tiles := tiled.tiles.set! 3 { t3 with outY0 := t3.outY0 + 1 } }
     expectRejected "out-of-bounds output rect" "out of bounds or empty"
-      (verifyAndSealTiled prog oob)
+      (verifyAndSealTiledWithViews prog oob)
   ))
 
   -- N9: Insufficient halo for 2-layer 3x3 conv depth (halo=1 tile program used where halo=2 is needed)
@@ -446,7 +446,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
       programs := #[cp], tiles := tiles
     }
     expectRejected "insufficient halo for 2-layer 3x3 conv" "outside valid"
-      (verifyAndSealTiled fullProg badHalo)
+      (verifyAndSealTiledWithViews fullProg badHalo)
   ))
 
   -- N10: Wrong crop offset
@@ -456,7 +456,7 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let t3 := tiled.tiles[3]!
     let badCrop := { tiled with tiles := tiled.tiles.set! 3 { t3 with cropY := t3.cropY - 1 } }
     expectRejected "wrong crop offset" "crop/origin mismatch"
-      (verifyAndSealTiled prog badCrop)
+      (verifyAndSealTiledWithViews prog badCrop)
   ))
 
   -- N11: Mismatched programIdx (out-of-bounds and undersized corner program assigned to interior tile)
@@ -466,13 +466,13 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let t0 := tiled.tiles[0]!
     let oobIdx := { tiled with tiles := tiled.tiles.set! 0 { t0 with programIdx := 99 } }
     expectRejected "out-of-bounds programIdx" "programIdx 99 out of bounds"
-      (verifyAndSealTiled prog oobIdx)
+      (verifyAndSealTiledWithViews prog oobIdx)
     -- Point interior tile 4 (needs 20x20 with halo=2 on all sides) to corner program 0 (18x18)
     let some p0 := tiled.programs[0]? | throw "missing prog_0"
     let t4 := tiled.tiles[4]!
     let wrongIdx := { tiled with tiles := tiled.tiles.set! 4 { t4 with programIdx := 0, programName := p0.name } }
     expectRejected "mismatched programIdx" "outside valid"
-      (verifyAndSealTiled prog wrongIdx)
+      (verifyAndSealTiledWithViews prog wrongIdx)
   ))
 
   -- N12: 0-tile program and 0-output program are rejected
@@ -481,10 +481,10 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let tiled ← compileSpatialTiledAneProgram prog (.grid { gridH := 2, gridW := 2 }) .off true
     let zeroTiles := { tiled with tiles := #[] }
     expectRejected "0-tile program" "tile list is empty"
-      (verifyAndSealTiled prog zeroTiles)
+      (verifyAndSealTiledWithViews prog zeroTiles)
     let zeroOutProg : AneProgram := { prog with graph := { prog.graph with outputs := #[] }, outputNames := #[] }
     expectRejected "0-output program" "full program has 0 outputs"
-      (verifyAndSealTiled zeroOutProg tiled)
+      (verifyAndSealTiledWithViews zeroOutProg tiled)
   ))
 
   -- N13: 0-input graph and batch N != 1 graph input are rejected (Go `internal/ane/tiled.go` parity)
@@ -493,11 +493,11 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let tiled ← compileSpatialTiledAneProgram prog (.grid { gridH := 2, gridW := 2 }) .off true
     let zeroInProg : AneProgram := { prog with graph := { prog.graph with inputs := #[] } }
     expectRejected "0-input program" "full program has 0 inputs"
-      (verifyAndSealTiled zeroInProg tiled)
+      (verifyAndSealTiledWithViews zeroInProg tiled)
     let badBatchTy : TensorType := { shape := #[2, 4, 32, 32], dtype := .fp16 }
     let badBatchProg : AneProgram := { prog with graph := { prog.graph with inputs := #[(0, "x", badBatchTy)] } }
     expectRejected "N=2 graph input" "batch dimension N=2 != 1"
-      (verifyAndSealTiled badBatchProg tiled)
+      (verifyAndSealTiledWithViews badBatchProg tiled)
   ))
 
   -- N14: Corrupted `machine.inputSurfaces` / `machine.outputSurfaces` (N != 1, empty, wrong layout)
@@ -511,22 +511,22 @@ public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) 
     let emptyInMach := { p0.compiled.machine with inputSurfaces := #[] }
     let emptyInTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with machine := emptyInMach } }] }
     expectRejected "empty machine.inputSurfaces" "expected 1 machine input surface, got 0"
-      (verifyAndSealTiled prog emptyInTiled)
+      (verifyAndSealTiledWithViews prog emptyInTiled)
     -- N = 2 on machine.inputSurfaces[0]
     let badInNMach := { p0.compiled.machine with inputSurfaces := #[{ in0 with n := 2 }] }
     let badInNTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with machine := badInNMach } }] }
     expectRejected "N=2 machine.inputSurfaces" "batch dimension N=2 != 1"
-      (verifyAndSealTiled prog badInNTiled)
+      (verifyAndSealTiledWithViews prog badInNTiled)
     -- Wrong rowStride on machine.inputSurfaces[0]
     let badInStrideMach := { p0.compiled.machine with inputSurfaces := #[{ in0 with rowStride := in0.rowStride + 64 }] }
     let badInStrideTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with machine := badInStrideMach } }] }
     expectRejected "wrong machine.inputSurfaces rowStride" "layout mismatch"
-      (verifyAndSealTiled prog badInStrideTiled)
+      (verifyAndSealTiledWithViews prog badInStrideTiled)
     -- N = 2 on machine.outputSurfaces[0]
     let badOutNMach := { p0.compiled.machine with outputSurfaces := #[{ out0 with n := 2 }] }
     let badOutNTiled := { tiled with programs := #[{ p0 with compiled := { p0.compiled with machine := badOutNMach } }] }
     expectRejected "N=2 machine.outputSurfaces" "batch dimension N=2 != 1"
-      (verifyAndSealTiled prog badOutNTiled)
+      (verifyAndSealTiledWithViews prog badOutNTiled)
   ))
 
   runTasks parallel tasks

@@ -52,7 +52,6 @@ open Vane.Verify
 open Vane.Pe
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateDag
