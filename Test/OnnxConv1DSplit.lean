@@ -695,6 +695,169 @@ private def testWhisperEncDecBlock (_ : Unit) : Except String Unit := do
     (checkChain := checkHasQuantConv "whisper_enc_dec_block" .int4)
     (memoized := true)
 
+-- ============================================================================
+-- 6. Constant Pad (opset >= 11: 4D H/C/W/multi-axis, 3D T/C, -0.0/""/zero-pad, & negatives)
+-- ============================================================================
+
+private def testPadPositive (_ : Unit) : Except String Unit := do
+  -- 6a. 4D H-pad: [1, 4, 2, 4] pads=[0,0,1,0, 0,0,2,0] -> [1, 4, 5, 4]
+  let d4 ← dimsOfShape! "pad_4d_h" [1, 4, 2, 4]
+  let x4 := mkSurfacePattern d4 201 neNormFp16Vals
+  let gH := pbGraph "pad_4d_h" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 5, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 2, 0]]
+    #[pbNode "Pad" "pad_h" #["x", "pads"] #["y"] #[pbAttrString "mode" "constant"]]
+  checkOnnxConcurrent0Ulp "pad_4d_h" (pbWrapModel 11 gH) #[[1, 4, 2, 4]] #[x4] [1, 4, 5, 4]
+
+  -- 6b. 4D C-pad: [1, 4, 2, 4] pads=[0,2,0,0, 0,3,0,0] -> [1, 9, 2, 4]
+  let gC := pbGraph "pad_4d_c" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 9, 2, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 2, 0, 0, 0, 3, 0, 0]]
+    #[pbNode "Pad" "pad_c" #["x", "pads"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_4d_c" (pbWrapModel 13 gC) #[[1, 4, 2, 4]] #[x4] [1, 9, 2, 4]
+
+  -- 6c. 4D aligned W-pad (left only): pW0=32, w=16, pW1=0 -> [1, 4, 2, 48]
+  let dW16 ← dimsOfShape! "pad_4d_w_left" [1, 4, 2, 16]
+  let xW16 := mkSurfacePattern dW16 202 neNormFp16Vals
+  let gWL := pbGraph "pad_4d_w_left" #[pbVITyped "x" #[1, 4, 2, 16]] #[pbVITyped "y" #[1, 4, 2, 48]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 32, 0, 0, 0, 0]]
+    #[pbNode "Pad" "pad_wl" #["x", "pads"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_4d_w_left32" (pbWrapModel 13 gWL) #[[1, 4, 2, 16]] #[xW16] [1, 4, 2, 48]
+
+  -- 6d. 4D aligned W-pad (both sides): pW0=32, w=32, pW1=32 -> [1, 4, 2, 96]
+  let dW32 ← dimsOfShape! "pad_4d_w_both" [1, 4, 2, 32]
+  let xW32 := mkSurfacePattern dW32 203 neNormFp16Vals
+  let gWB := pbGraph "pad_4d_w_both" #[pbVITyped "x" #[1, 4, 2, 32]] #[pbVITyped "y" #[1, 4, 2, 96]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 32, 0, 0, 0, 32]]
+    #[pbNode "Pad" "pad_wb" #["x", "pads"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_4d_w_both32" (pbWrapModel 13 gWB) #[[1, 4, 2, 32]] #[xW32] [1, 4, 2, 96]
+
+  -- 6e. 4D multi-axis C+H+W pad with non-zero scalar constant_value = -1.5 (0xbe00, shape [])
+  let gMulti := pbGraph "pad_4d_chw_cv" #[pbVITyped "x" #[1, 4, 2, 32]] #[pbVITyped "y" #[1, 7, 5, 96]]
+    #[pbI64RawTensor "pads" #[8] #[0, 2, 1, 32, 0, 1, 2, 32],
+      pbTensorFp16Raw "cv" #[] #[0xbe00]]
+    #[pbNode "Pad" "pad_chw" #["x", "pads", "cv"] #["y"] #[pbAttrString "mode" "constant"]]
+  checkOnnxConcurrent0Ulp "pad_4d_chw_neg1p5" (pbWrapModel 18 gMulti) #[[1, 4, 2, 32]] #[xW32] [1, 7, 5, 96]
+
+  -- 6f. -0.0 (0x8000, shape [1]) canonicalized constant_value
+  let gNegZero := pbGraph "pad_4d_negzero" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 1, 0],
+      pbTensorFp16Raw "cv" #[1] #[0x8000]]
+    #[pbNode "Pad" "pad_nz" #["x", "pads", "cv"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_4d_negzero_cv" (pbWrapModel 13 gNegZero) #[[1, 4, 2, 4]] #[x4] [1, 4, 4, 4]
+
+  -- 6g. Optional empty "" 3rd input (defaults to +0.0)
+  let gOptEmpty := pbGraph "pad_4d_empty3" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 7, 2, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 1, 0, 0, 0, 2, 0, 0]]
+    #[pbNode "Pad" "pad_e3" #["x", "pads", ""] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_4d_empty_cv" (pbWrapModel 13 gOptEmpty) #[[1, 4, 2, 4]] #[x4] [1, 7, 2, 4]
+
+  -- 6h. 3D [1, 8, 32] T-pad & C-pad
+  let d3 ← dimsOfShape! "pad_3d" [1, 8, 32]
+  let x3 := mkSurfacePattern d3 204 neNormFp16Vals
+  let g3T := pbGraph "pad_3d_t" #[pbVITyped "x" #[1, 8, 32]] #[pbVITyped "y" #[1, 8, 96]]
+    #[pbI64RawTensor "pads" #[6] #[0, 0, 32, 0, 0, 32]]
+    #[pbNode "Pad" "pad_3t" #["x", "pads"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_3d_t32" (pbWrapModel 13 g3T) #[[1, 8, 32]] #[x3] [1, 8, 96]
+
+  let g3C := pbGraph "pad_3d_c" #[pbVITyped "x" #[1, 8, 32]] #[pbVITyped "y" #[1, 13, 32]]
+    #[pbI64RawTensor "pads" #[6] #[0, 2, 0, 0, 3, 0],
+      pbTensorFp16Raw "cv" #[1] #[0x3c00]]
+    #[pbNode "Pad" "pad_3c" #["x", "pads", "cv"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_3d_c23_cv1" (pbWrapModel 13 g3C) #[[1, 8, 32]] #[x3] [1, 13, 32]
+
+  -- 6i. All-zero Pad(0) composed with Relu (zero extra tasks for Pad(0))
+  let gZeroRelu := pbGraph "pad_zero_relu" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 0, 0, 0, 0, 0]]
+    #[pbNode "Pad" "pad0" #["x", "pads"] #["p"] #[],
+      pbNode "Relu" "r0" #["p"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "pad_zero_relu" (pbWrapModel 13 gZeroRelu) #[[1, 4, 2, 4]] #[x4] [1, 4, 2, 4]
+    (checkChain := fun tgt chain => do
+      match chain.kind with
+      | .dag vc =>
+        if vc.prog.graph.nodes.size != 1 then
+          throw s!"pad_zero_relu/{tgt.name}: expected 1 node (zero tasks for Pad(0)), got {vc.prog.graph.nodes.size}"
+      | .spatialTile _ =>
+        throw s!"pad_zero_relu/{tgt.name}: unexpected spatialTile chain")
+
+  -- 6j. End-of-graph Relu -> Pad(0) (zero extra tasks for trailing Pad(0))
+  let gReluZero := pbGraph "relu_pad_zero" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 0, 0, 0, 0, 0]]
+    #[pbNode "Relu" "r0" #["x"] #["r"] #[],
+      pbNode "Pad" "pad0" #["r", "pads"] #["y"] #[]]
+  checkOnnxConcurrent0Ulp "relu_pad_zero" (pbWrapModel 13 gReluZero) #[[1, 4, 2, 4]] #[x4] [1, 4, 2, 4]
+    (checkChain := fun tgt chain => do
+      match chain.kind with
+      | .dag vc =>
+        if vc.prog.graph.nodes.size != 1 then
+          throw s!"relu_pad_zero/{tgt.name}: expected 1 node (zero tasks for trailing Pad(0)), got {vc.prog.graph.nodes.size}"
+      | .spatialTile _ =>
+        throw s!"relu_pad_zero/{tgt.name}: unexpected spatialTile chain")
+
+private def testPadNegative (_ : Unit) : Except String Unit := do
+  let d4 ← dimsOfShape! "pad_neg_4" [1, 4, 2, 4]
+  let x4 := mkSurfacePattern d4 210 neNormFp16Vals
+  let dW16 ← dimsOfShape! "pad_neg_w16" [1, 4, 2, 16]
+  let xW16 := mkSurfacePattern dW16 211 neNormFp16Vals
+
+  -- Reject opset 10 (< 11)
+  let gOp10 := pbGraph "pad_op10" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 1, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[]]
+  expectOnnxReject "pad_op10" (pbWrapModel 10 gOp10) #[x4] "opset 10 Pad"
+
+  -- Reject mode = "reflect"
+  let gReflect := pbGraph "pad_reflect" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 1, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
+  expectOnnxReject "pad_reflect" (pbWrapModel 13 gReflect) #[x4] "Pad mode=reflect"
+
+  -- Reject negative pad (-1)
+  let gNeg := pbGraph "pad_neg" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, -1, 0, 0, 0, 1, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[]]
+  expectOnnxReject "pad_neg_val" (pbWrapModel 13 gNeg) #[x4] "Pad negative value"
+
+  -- Reject batch pad (pN0 = 1)
+  let gBatch := pbGraph "pad_batch" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[2, 4, 2, 4]]
+    #[pbI64RawTensor "pads" #[8] #[1, 0, 0, 0, 0, 0, 0, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[]]
+  expectOnnxReject "pad_batch_n0" (pbWrapModel 13 gBatch) #[x4] "Pad batch pN0=1"
+
+  -- Reject unaligned W-pad (pW0 = 1)
+  let gUnalignL := pbGraph "pad_w_unalign_l" #[pbVITyped "x" #[1, 4, 2, 16]] #[pbVITyped "y" #[1, 4, 2, 17]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 1, 0, 0, 0, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[]]
+  expectOnnxReject "pad_w_unalign_l1" (pbWrapModel 13 gUnalignL) #[xW16] "Pad unaligned pW0=1"
+
+  -- Reject unaligned W-pad right start offset (pW0 = 32, w = 16, pW1 = 16 -> 32 + 16 = 48 % 32 != 0)
+  let gUnalignR := pbGraph "pad_w_unalign_r" #[pbVITyped "x" #[1, 4, 2, 16]] #[pbVITyped "y" #[1, 4, 2, 64]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 32, 0, 0, 0, 16]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[]]
+  expectOnnxReject "pad_w_unalign_r" (pbWrapModel 13 gUnalignR) #[xW16] "Pad unaligned pW0+w=48"
+
+  -- Reject 4-input opset-18 axes
+  let gAxes := pbGraph "pad_axes4" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[pbI64RawTensor "pads" #[2] #[1, 1], pbI64RawTensor "axes" #[1] #[2]]
+    #[pbNode "Pad" "p" #["x", "pads", "", "axes"] #["y"] #[]]
+  expectOnnxReject "pad_op18_axes" (pbWrapModel 18 gAxes) #[x4] "Pad 4-input opset-18 axes"
+
+  -- Reject runtime constant_value (graph input rather than static initializer)
+  let dCv ← dimsOfShape! "pad_rt_cv" [1, 1, 1, 1]
+  let cvSurf := mkSurfacePattern dCv 212 neNormFp16Vals
+  let gRtCv := pbGraph "pad_rt_cv"
+    #[pbVITyped "x" #[1, 4, 2, 4], pbVITyped "cv" #[1, 1, 1, 1]]
+    #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 1, 0]]
+    #[pbNode "Pad" "p" #["x", "pads", "cv"] #["y"] #[]]
+  expectOnnxRejectWith "pad_runtime_cv" (pbWrapModel 13 gRtCv) #[x4, cvSurf]
+    "Pad runtime constant_value" "must be a static FP16 initializer"
+
+  -- Reject NaN constant_value (0x7e00)
+  let gNanCv := pbGraph "pad_nan_cv" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 1, 0],
+      pbTensorFp16Raw "cv" #[1] #[0x7e00]]
+    #[pbNode "Pad" "p" #["x", "pads", "cv"] #["y"] #[]]
+  expectOnnxReject "pad_nan_cv" (pbWrapModel 13 gNanCv) #[x4] "Pad NaN constant_value"
+
 public def runOnnxConv1DSplitTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
     fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv (k=3 s=1/2, causal depthwise, SAME_UPPER/LOWER/VALID) 0-ULP" testConv1DFp16,
@@ -705,7 +868,9 @@ public def runOnnxConv1DSplitTests (parallel : Bool := true) : IO (Array TestRes
     fun () => runCheck "onnx-conv1d-split: Split negative (opset 12, missing split/num_outputs, zero-tail, dup outs, 4D ax=0)" testSplitNegative,
     fun () => runCheck "onnx-conv1d-split: Unsqueeze & Squeeze (2D<->3D<->4D, negative/unsorted axes, omitted/explicit) 0-ULP" testUnsqueezeSqueeze,
     fun () => runCheck "onnx-conv1d-split: Unsqueeze & Squeeze negative (dup axes, non-unit dim, rank >4 / <2)" testUnsqueezeSqueezeNegative,
-    fun () => runCheck "onnx-conv1d-split: Compact Encoder + Cross-Attention Decoder Block (1D-Conv+Split+Unsqueeze/Squeeze+INT4) 0-ULP" testWhisperEncDecBlock
+    fun () => runCheck "onnx-conv1d-split: Compact Encoder + Cross-Attention Decoder Block (1D-Conv+Split+Unsqueeze/Squeeze+INT4) 0-ULP" testWhisperEncDecBlock,
+    fun () => runCheck "onnx-conv1d-split: Constant Pad opset 11/13/18 (4D H/C/W/multi-axis, -0.0/''/3D T+C, Pad(0)->Relu) 0-ULP" testPadPositive,
+    fun () => runCheck "onnx-conv1d-split: Constant Pad negative (opset 10, reflect, -1, batch, unaligned W, axes, runtime/NaN cv)" testPadNegative
   ]
 
 end OnnxConv1DSplitTests

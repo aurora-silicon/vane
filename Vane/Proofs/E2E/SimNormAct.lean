@@ -28,6 +28,7 @@ Per-op simulation lemmas for normalization, reduction, and activation operators 
 - `lowerNeg_sim` (`Neg`, opset ≥ 6)
 - `lowerRmsNorm_sim` (`RMSNormalization`, opset ≥ 23)
 - `lowerGroupNorm_sim` (`GroupNormalization`, opset ≥ 21, 7-op normalization core + channel affine)
+- `lowerBatchNorm_sim` (`BatchNormalization`, opset ≥ 9, compile-time fused scale + 3-op PE affine)
 -/
 
 namespace Vane.Proofs.E2E
@@ -1461,9 +1462,9 @@ private theorem resolveCoreReduceStep_gn_hw {c h w : Nat}
     bne_self_eq_false, Bool.or_false, Bool.true_or, ↓reduceIte,
     Bool.false_eq_true]
 
-private theorem checkCoreBinaryBroadcast_4d_red {wc wh ww rc : Nat}
+private theorem checkCoreBinaryBroadcast_4d_red {opName : String} {wc wh ww rc : Nat}
     (hc : 0 < wc) (hh : 0 < wh) (hw : 0 < ww) (hrc : rc = 1 ∨ rc = wc) :
-    checkCoreBinaryBroadcast "GroupNormalization" [1, wc, wh, ww] [1, rc, 1, 1] [1, wc, wh, ww] = .ok () := by
+    checkCoreBinaryBroadcast opName [1, wc, wh, ww] [1, rc, 1, 1] [1, wc, wh, ww] = .ok () := by
   unfold checkCoreBinaryBroadcast
   have hrcPos : 0 < rc := by rcases hrc with rfl | rfl <;> omega
   have hOut : logicalToDims? [1, wc, wh, ww] = some { c := wc, h := wh, w := ww } := by
@@ -1478,8 +1479,8 @@ private theorem checkCoreBinaryBroadcast_4d_red {wc wh ww rc : Nat}
     rcases hrc with rfl | rfl <;> simp <;> omega
   simp [hOut, hL, hR, hBc, pure, Except.pure]
 
-private theorem checkCoreBinaryBroadcast_3d_param {c t : Nat} (hc : 0 < c) (ht : 0 < t) :
-    checkCoreBinaryBroadcast "GroupNormalization" [1, c, t] [1, c, 1] [1, c, t] = .ok () := by
+private theorem checkCoreBinaryBroadcast_3d_param {opName : String} {c t : Nat} (hc : 0 < c) (ht : 0 < t) :
+    checkCoreBinaryBroadcast opName [1, c, t] [1, c, 1] [1, c, t] = .ok () := by
   unfold checkCoreBinaryBroadcast
   have hOut : logicalToDims? [1, c, t] = some { c := c, h := 1, w := t } := by
     unfold logicalToDims?; simp [hc, ht]
@@ -1509,17 +1510,17 @@ private theorem onnxBroadcastShape?_3d_param {c t : Nat} (hc : 0 < c) (ht : 0 < 
   by_cases h2 : t = 1 <;> simp [h2]
 
 private theorem evalOnnxCoreBinaryTensor_4d_or_3d_step
-    {bop : ElemBinaryOp} (hBop : bop = .add ∨ bop = .sub ∨ bop = .mul)
+    {opName : String} {bop : ElemBinaryOp} (hBop : bop = .add ∨ bop = .sub ∨ bop = .mul)
     {nodeName : String} {lhsVid rhsVid outVid : ValueId}
     {envCur : Env CoreQuantScalar} {xVal pVal : TensorVal UInt16}
     {outSh pSh : List Nat}
     (hBcast : onnxBroadcastShape? outSh pSh = some outSh)
-    (hChk : checkCoreBinaryBroadcast "GroupNormalization" outSh pSh outSh = .ok ())
+    (hChk : checkCoreBinaryBroadcast opName outSh pSh outSh = .ok ())
     (hXSh : xVal.shape = outSh) (hPSh : pVal.shape = pSh)
     (hEnvL : envCur lhsVid = some (liftFp16Tensor xVal))
     (hEnvR : envCur rhsVid = some (liftFp16Tensor pVal)) :
     ∃ yVal : TensorVal UInt16,
-      evalOnnxCoreBinaryTensor "GroupNormalization" bop xVal pVal = .ok yVal ∧
+      evalOnnxCoreBinaryTensor opName bop xVal pVal = .ok yVal ∧
       yVal.shape = outSh ∧
       (∀ idx, isF16NaN (yVal.data idx) = false) ∧
       let binNd : IRNode CoreOp := {
@@ -1529,7 +1530,7 @@ private theorem evalOnnxCoreBinaryTensor_4d_or_3d_step
         outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
       }
       evalNode onnxCoreQuantSem envCur binNd = some (Env.set envCur outVid (liftFp16Tensor yVal)) := by
-  have hChk' : checkCoreBinaryBroadcast "GroupNormalization" xVal.shape pVal.shape outSh = .ok () := by
+  have hChk' : checkCoreBinaryBroadcast opName xVal.shape pVal.shape outSh = .ok () := by
     rw [hXSh, hPSh]; exact hChk
   obtain ⟨yVal, hEv, hYSh, hYNN⟩ :=
     evalCoreBinaryVal_of_check hBop hChk'
@@ -2138,5 +2139,260 @@ theorem lowerGroupNorm_sim
         (fun _ => by rw [evalNode_onnx_eq_core_of_ne_lut _ _ (fun _ h => by cases h)]; exact hBiasNd')
         (fun _ => hYNN)
       simpa [List.append_assoc, hParamArr, baseName] using hFin
+
+-- ============================================================================
+-- 9. BatchNormalization (opset ≥ 9)
+-- ============================================================================
+
+/-- Simulation for ONNX `BatchNormalization` (opset ≥ 9, inference mode, 5 inputs
+    `[X, scale, B, input_mean, input_var]`, 1 output `[Y]`) over 4D `[1, C, H, W]` or 3D
+    `[1, C, T]` inputs with static 1D `[C]` FP16 parameter initializers lowered to compile-time
+    `fusedScale = scale * rsqrt(var + eps)` plus 3 PE ops `(X - mean) * fusedScale + B`. -/
+theorem lowerBatchNorm_sim
+    {opset : Int} {inits : List OnnxInitSpec}
+    {quantInits : OnnxQuantInitMap} {int64Inits : OnnxInt64InitMap}
+    {nd : OnnxNode}
+    {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {coreNds : List (IRNode CoreOp)}
+    {deqEnv : OnnxDeqWeightMap} {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hDisjI64 : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
+    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
+    (hDisjD : checkOutputsDisjointFromDeq deqEnv nd.outputs.toList = .ok ())
+    (hOp : nd.opType = "BatchNormalization")
+    (hStep : lowerBatchNorm opset inits nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hInit : InitEnvMatch inits envOnnx) :
+    LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds deqEnv envOnnx envCore := by
+  unfold lowerBatchNorm at hStep
+  obtain ⟨hOpset, hStep⟩ := except_ite_prop_throw_ok hStep
+  obtain ⟨hArity, hStep⟩ := except_ite_throw_ok hStep
+  obtain ⟨⟨bnAttrs, epsBits⟩, hAttrs, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨⟩, hFresh, hStep⟩ := except_bind_ok hStep
+  obtain ⟨⟨xVid, xShape⟩, hXIn, hStep⟩ := except_bind_ok hStep
+  cases hScSpec : lookupOnnxInitSpec inits nd.inputs[1]! with
+  | none => rw [hScSpec] at hStep; cases hStep
+  | some scaleSpec =>
+    rw [hScSpec] at hStep; dsimp only at hStep
+    cases hBSpec : lookupOnnxInitSpec inits nd.inputs[2]! with
+    | none => rw [hBSpec] at hStep; cases hStep
+    | some bSpec =>
+      rw [hBSpec] at hStep; dsimp only at hStep
+      cases hMeanSpec : lookupOnnxInitSpec inits nd.inputs[3]! with
+      | none => rw [hMeanSpec] at hStep; cases hStep
+      | some meanSpec =>
+        rw [hMeanSpec] at hStep; dsimp only at hStep
+        cases hVarSpec : lookupOnnxInitSpec inits nd.inputs[4]! with
+        | none => rw [hVarSpec] at hStep; cases hStep
+        | some varSpec =>
+          rw [hVarSpec] at hStep; dsimp only at hStep
+          obtain ⟨⟨is3D, c, h, w⟩, hShapeRes, hStep⟩ := except_bind_ok hStep
+          dsimp only at hStep
+          obtain ⟨hScShNe, hStep⟩ := except_ite_throw_ok hStep
+          obtain ⟨hBShNe, hStep⟩ := except_ite_throw_ok hStep
+          obtain ⟨hMeanShNe, hStep⟩ := except_ite_throw_ok hStep
+          obtain ⟨hVarShNe, hStep⟩ := except_ite_throw_ok hStep
+          let paramSh : List Nat := if is3D then [1, c, 1] else [1, c, 1, 1]
+          let scaleT : TensorVal UInt16 := {
+            shape := paramSh
+            data := fun idx => (f16BytesToWords scaleSpec.fp16Bytes).getD idx.val 0x0000
+          }
+          let varT : TensorVal UInt16 := {
+            shape := paramSh
+            data := fun idx => (f16BytesToWords varSpec.fp16Bytes).getD idx.val 0x0000
+          }
+          obtain ⟨varEps, hVarEps, hStep⟩ := except_bind_ok hStep
+          obtain ⟨invStd, hInvStd, hStep⟩ := except_bind_ok hStep
+          obtain ⟨fusedScale, hFusedScale, hStep⟩ := except_bind_ok hStep
+          obtain ⟨hFusedShNe, hStep⟩ := except_ite_throw_ok hStep
+          cases hStep
+          change evalOnnxCoreUnaryTensor "BatchNormalization" (.scalarAdd epsBits) varT = .ok varEps at hVarEps
+          change evalOnnxCoreBinaryTensor "BatchNormalization" .mul scaleT invStd = .ok fusedScale at hFusedScale
+          obtain ⟨hcB, hhB, hwB, hShCase⟩ :=
+            resolveShape1CHWOr1CT_ok (by unfold resolveBatchNormInputShape at hShapeRes; exact hShapeRes)
+          have hScSh : scaleSpec.shape = [c] := by simpa [bne_eq_false_iff_eq] using hScShNe
+          have hBSh : bSpec.shape = [c] := by simpa [bne_eq_false_iff_eq] using hBShNe
+          have hMeanSh : meanSpec.shape = [c] := by simpa [bne_eq_false_iff_eq] using hMeanShNe
+          have hVarSh : varSpec.shape = [c] := by simpa [bne_eq_false_iff_eq] using hVarShNe
+          have hFusedSh : fusedScale.shape = paramSh := by simpa [bne_eq_false_iff_eq] using hFusedShNe
+          obtain ⟨hOutNe, hNotDup⟩ := checkOutFresh_ok hFresh
+          have hXLu := lookupActivation_ok hXIn
+          obtain ⟨hXLt, xOnnx, hXOnnx, hXCore, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! xVid xShape false hXLu
+          simp only [Bool.false_eq_true, ↓reduceIte] at hXCore
+          have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+            rw [← hRel.1]; exact hNotDup
+          have hScInitFp16 : onnxFp16InitLookup inits nd.inputs[1]! = some scaleSpec := by
+            rw [onnxFp16InitLookup_eq_lookupOnnxInitSpec]; exact hScSpec
+          have hBInitFp16 : onnxFp16InitLookup inits nd.inputs[2]! = some bSpec := by
+            rw [onnxFp16InitLookup_eq_lookupOnnxInitSpec]; exact hBSpec
+          have hMeanInitFp16 : onnxFp16InitLookup inits nd.inputs[3]! = some meanSpec := by
+            rw [onnxFp16InitLookup_eq_lookupOnnxInitSpec]; exact hMeanSpec
+          have hVarInitFp16 : onnxFp16InitLookup inits nd.inputs[4]! = some varSpec := by
+            rw [onnxFp16InitLookup_eq_lookupOnnxInitSpec]; exact hVarSpec
+          have hScOnnx := hInit nd.inputs[1]! scaleSpec hScSpec
+          have hBOnnx := hInit nd.inputs[2]! bSpec hBSpec
+          have hMeanOnnx := hInit nd.inputs[3]! meanSpec hMeanSpec
+          have hVarOnnx := hInit nd.inputs[4]! varSpec hVarSpec
+          have hLiftX : liftOnnxToCoreTensorVal xOnnx = xOnnx :=
+            liftOnnxToCoreTensorVal_eq_self xOnnx (by
+              rw [hXSh]; rcases hShCase with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl)
+          rw [hLiftX] at hXCore
+          have hOutDims : (onnxShapeToDims? xShape).isSome = true := by
+            rcases hShCase with ⟨_, rfl⟩ | ⟨_, _, rfl⟩
+            · simp [onnxShapeToDims?, logicalToDims?, hcB.1, hhB.1, hwB.1]
+            · simp [onnxShapeToDims?, logicalToDims?, hcB.1, hwB.1]
+          have hParamCase : paramSh = [1, c, 1] ∨ paramSh = [1, c, 1, 1] := by
+            cases is3D
+            · exact Or.inr rfl
+            · exact Or.inl rfl
+          obtain ⟨hScRsh, hParamPos, _⟩ := evalReshape_const_param hScSh hcB.1 hParamCase
+          obtain ⟨hBRsh, _, hBSz⟩ := evalReshape_const_param hBSh hcB.1 hParamCase
+          obtain ⟨hMeanRsh, _, hMeanSz⟩ := evalReshape_const_param hMeanSh hcB.1 hParamCase
+          obtain ⟨hVarRsh, _, _⟩ := evalReshape_const_param hVarSh hcB.1 hParamCase
+          let meanConst : TensorVal UInt16 := {
+            shape := paramSh
+            data := fun idx => (f16BytesToWords meanSpec.fp16Bytes).getD idx.val 0x0000
+          }
+          let biasConst : TensorVal UInt16 := {
+            shape := paramSh
+            data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000
+          }
+          let fusedScaleWords : Array UInt16 :=
+            Array.ofFn (n := shapeProd fusedScale.shape) fun i => fusedScale.data i
+          let fusedScaleBytes : ByteArray := wordsToFp16Bytes fusedScaleWords
+          have hFusedBytesSz : fusedScaleBytes.size = 2 * shapeProd paramSh := by
+            simp [fusedScaleBytes, wordsToFp16Bytes_size, fusedScaleWords, hFusedSh]
+          have hFusedConstEq :
+              ({ shape := paramSh
+                 data := fun idx => (f16BytesToWords fusedScaleBytes).getD idx.val 0x0000 } : TensorVal UInt16) =
+                fusedScale := by
+            apply tensorVal_ext_u16 hFusedSh.symm
+            intro i h1 h2
+            have hiW : i < fusedScaleWords.size := by simpa [fusedScaleWords] using h2
+            dsimp only [fusedScaleBytes]
+            rw [f16BytesToWords_wordsToFp16Bytes_getD fusedScaleWords i hiW]
+            simp [fusedScaleWords]
+          let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+          let st0 := CoreMacroState.init hRel
+          -- Step 1: meanConst
+          have hMeanNd := evalCoreConstNode_sim envCore s!"{baseName}_mean_c" meanSpec.fp16Bytes
+            paramSh nextVid hParamPos hMeanSz
+          let env1 := Env.set envCore nextVid (liftFp16Tensor meanConst)
+          let st1 := st0.stepNoLut _ _ (fun _ h => by cases h) hMeanNd
+          -- Step 2: fusedScaleConst
+          have hScaleNd0 := evalCoreConstNode_sim env1 s!"{baseName}_scale_c" fusedScaleBytes
+            paramSh (nextVid + 1) hParamPos hFusedBytesSz
+          rw [hFusedConstEq] at hScaleNd0
+          let env2 := Env.set env1 (nextVid + 1) (liftFp16Tensor fusedScale)
+          let st2 := st1.stepNoLut _ _ (fun _ h => by cases h) hScaleNd0
+          -- Step 3: biasConst
+          have hBiasConstNd := evalCoreConstNode_sim env2 s!"{baseName}_bias_c" bSpec.fp16Bytes
+            paramSh (nextVid + 2) hParamPos hBSz
+          let env3 := Env.set env2 (nextVid + 2) (liftFp16Tensor biasConst)
+          let st3 := st2.stepNoLut _ _ (fun _ h => by cases h) hBiasConstNd
+          -- Broadcast helpers for 4D/3D
+          have hBcastParam : onnxBroadcastShape? xShape paramSh = some xShape := by
+            rcases hShCase with ⟨rfl, rfl⟩ | ⟨rfl, _, rfl⟩
+            · exact onnxBroadcastShape?_4d_red hcB.1 hhB.1 hwB.1 (Or.inr rfl)
+            · exact onnxBroadcastShape?_3d_param hcB.1 hwB.1
+          have hChkParam : checkCoreBinaryBroadcast "BatchNormalization" xShape paramSh xShape = .ok () := by
+            rcases hShCase with ⟨rfl, rfl⟩ | ⟨rfl, _, rfl⟩
+            · exact checkCoreBinaryBroadcast_4d_red hcB.1 hhB.1 hwB.1 (Or.inr rfl)
+            · exact checkCoreBinaryBroadcast_3d_param hcB.1 hwB.1
+          -- Step 4: diff = x - mean
+          have hEnv3X : env3 xVid = some (liftFp16Tensor xOnnx) := by
+            simp [env3, env2, env1, Env.set,
+              beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hXLt (Nat.le_add_right _ 2))),
+              beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hXLt (Nat.le_add_right _ 1))),
+              beq_false_of_ne (Nat.ne_of_lt hXLt), hXCore]
+          have hEnv3Mean : env3 nextVid = some (liftFp16Tensor meanConst) := by
+            simp [env3, env2, env1, Env.set,
+              beq_false_of_ne (by omega : nextVid ≠ nextVid + 2),
+              beq_false_of_ne (by omega : nextVid ≠ nextVid + 1)]
+          obtain ⟨diffVal, hEvalSub, hDiffSh, _, hSubNd⟩ :=
+            evalOnnxCoreBinaryTensor_4d_or_3d_step (opName := "BatchNormalization")
+              (Or.inr (Or.inl rfl)) (nodeName := s!"{baseName}_sub") (outVid := nextVid + 3)
+              hBcastParam hChkParam hXSh rfl hEnv3X hEnv3Mean
+          let env4 := Env.set env3 (nextVid + 3) (liftFp16Tensor diffVal)
+          let st4 := st3.stepNoLut _ _ (fun _ h => by cases h) hSubNd
+          -- Step 5: scaled = diff * fusedScale
+          have hEnv4Diff : env4 (nextVid + 3) = some (liftFp16Tensor diffVal) := by
+            simp [env4, Env.set]
+          have hEnv4Scale : env4 (nextVid + 1) = some (liftFp16Tensor fusedScale) := by
+            simp [env4, env3, env2, Env.set,
+              beq_false_of_ne (by omega : nextVid + 1 ≠ nextVid + 3),
+              beq_false_of_ne (by omega : nextVid + 1 ≠ nextVid + 2)]
+          obtain ⟨scaledVal, hEvalMul, hScaledSh, _, hMulNd⟩ :=
+            evalOnnxCoreBinaryTensor_4d_or_3d_step (opName := "BatchNormalization")
+              (Or.inr (Or.inr rfl)) (nodeName := s!"{baseName}_mul") (outVid := nextVid + 4)
+              hBcastParam hChkParam hDiffSh hFusedSh hEnv4Diff hEnv4Scale
+          let env5 := Env.set env4 (nextVid + 4) (liftFp16Tensor scaledVal)
+          let st5 := st4.stepNoLut _ _ (fun _ h => by cases h) hMulNd
+          -- Step 6: y = scaled + B
+          have hEnv5Scaled : env5 (nextVid + 4) = some (liftFp16Tensor scaledVal) := by
+            simp [env5, Env.set]
+          have hEnv5Bias : env5 (nextVid + 2) = some (liftFp16Tensor biasConst) := by
+            simp [env5, env4, env3, Env.set,
+              beq_false_of_ne (by omega : nextVid + 2 ≠ nextVid + 4),
+              beq_false_of_ne (by omega : nextVid + 2 ≠ nextVid + 3)]
+          obtain ⟨yVal, hEvalAdd, hYSh, hYNN, hAddNd⟩ :=
+            evalOnnxCoreBinaryTensor_4d_or_3d_step (opName := "BatchNormalization")
+              (Or.inl rfl) (nodeName := baseName) (outVid := nextVid + 5)
+              hBcastParam hChkParam hScaledSh rfl hEnv5Scaled hEnv5Bias
+          have hLiftY : liftOnnxToCoreTensorVal yVal = yVal :=
+            liftOnnxToCoreTensorVal_eq_self yVal (by
+              rw [hYSh]; rcases hShCase with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl)
+          have hEvalNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+              .ok (((nd.outputs[0]!, yVal) :: envOnnx), int64Inits, deqEnv) := by
+            unfold evalOnnxNode
+            simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ, hDisjD, hOp]
+            unfold evalOnnxBatchNorm
+            simp only [hOpset, hArity, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure,
+              hAttrs, hOutNe, hNotDupOnnx, hXOnnx, hScInitFp16, hBInitFp16, hMeanInitFp16, hVarInitFp16,
+              Option.isNone_some, hScOnnx, hBOnnx, hMeanOnnx, hVarOnnx]
+            rcases hShCase with ⟨rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+            · have hBnd4 : (c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535) = false := by
+                simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]; omega
+              simp only [hXSh, hBnd4, Bool.false_eq_true, ↓reduceIte, hScSh, hBSh, hMeanSh, hVarSh,
+                bne_self_eq_false]
+              have hScR : evalReshape #[1, c, 1, 1]
+                  { shape := scaleSpec.shape, data := fun idx => (f16BytesToWords scaleSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some scaleT := hScRsh
+              have hBR : evalReshape #[1, c, 1, 1]
+                  { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some biasConst := hBRsh
+              have hMeanR : evalReshape #[1, c, 1, 1]
+                  { shape := meanSpec.shape, data := fun idx => (f16BytesToWords meanSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some meanConst := hMeanRsh
+              have hVarR : evalReshape #[1, c, 1, 1]
+                  { shape := varSpec.shape, data := fun idx => (f16BytesToWords varSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some varT := hVarRsh
+              simp only [hScR, hBR, hMeanR, hVarR, hVarEps, hInvStd, hFusedScale, hEvalSub, hEvalMul, hEvalAdd]
+            · have hBnd3 : (c == 0 || w == 0 || c > 65535 || w > 65535) = false := by
+                simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]; omega
+              simp only [hXSh, hBnd3, Bool.false_eq_true, ↓reduceIte, hScSh, hBSh, hMeanSh, hVarSh,
+                bne_self_eq_false]
+              have hScR : evalReshape #[1, c, 1]
+                  { shape := scaleSpec.shape, data := fun idx => (f16BytesToWords scaleSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some scaleT := hScRsh
+              have hBR : evalReshape #[1, c, 1]
+                  { shape := bSpec.shape, data := fun idx => (f16BytesToWords bSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some biasConst := hBRsh
+              have hMeanR : evalReshape #[1, c, 1]
+                  { shape := meanSpec.shape, data := fun idx => (f16BytesToWords meanSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some meanConst := hMeanRsh
+              have hVarR : evalReshape #[1, c, 1]
+                  { shape := varSpec.shape, data := fun idx => (f16BytesToWords varSpec.fp16Bytes).getD idx.val 0x0000 } =
+                  some varT := hVarRsh
+              simp only [hScR, hBR, hMeanR, hVarR, hVarEps, hInvStd, hFusedScale, hEvalSub, hEvalMul, hEvalAdd]
+          have hAddNd' : evalNode onnxCoreQuantSem env5 {
+              name := baseName, op := .elemBinary .add,
+              inputs := #[nextVid + 4, nextVid + 2],
+              outputs := #[(nextVid + 5, { shape := xShape.toArray, dtype := .fp16 })]
+            } = some (Env.set env5 (nextVid + 5) (liftFp16Tensor (liftOnnxToCoreTensorVal yVal))) := by
+            rw [hLiftY]; exact hAddNd
+          have hFin := st5.finishSingleNoLut hRel hYSh hOutDims hNotDupOnnx hEvalNd _
+            (fun _ h => by cases h) hAddNd' (fun _ => hYNN)
+          simpa [List.append_assoc, baseName, paramSh, fusedScaleWords, fusedScaleBytes] using hFin
 
 end Vane.Proofs.E2E

@@ -59,6 +59,12 @@ supported v3 operator and real pinned model:
     (k=7 s=3 dense with/without bias, k=9 s=1 depthwise padded, k=16 s=2 padded, k=1 s=3,
     Win=400 k=7 s=3 -> hout=132 > 128 chunked transpose), and realistic Moonshine compositions
     (encoder stem, partial RoPE attention r=32/36, weight-only LayerNorm + SwiGLU decoder)
+  - Parakeet-TDT / FastConformer foundations (M16): BatchNormalization (opset 9+, 4D/3D +
+    Conformer Conv1D(k=9, g=8) -> BN -> SiLU core), constant Pad (opset 11+, 0 ULP bit-exact
+    across 4D H/C/aligned-W/multi-axis-C+H+W with constant_value=-1.5, 3D T/C-pad, and
+    zero-pad alias), and FastConformer-TDT compositions (dw_striding 2D subsampling mini-block,
+    H-axis 0-ULP rel_shift relative-position attention mini-block, 2-layer 5-in/5-out LSTM
+    prediction step, and TDT joint network)
 """
 
 from __future__ import annotations
@@ -4154,6 +4160,383 @@ def main() -> int:
         [1, sw_d, 1, 1],
         max_abs_limit=3e-2,
         rmse_limit=1e-2,
+    )
+
+    # ------------------------------------------------------------------
+    # 12. Parakeet-TDT / FastConformer Foundations (M16):
+    #     BatchNormalization (opset 9+), constant Pad (opset 11+), and
+    #     FastConformer-TDT architectural compositions
+    # ------------------------------------------------------------------
+    # 12a. BatchNormalization: 4D, 3D (opset 9), and Conformer Conv1D(k=9, g=8) -> BN -> SiLU (3 tests)
+    for bn_desc, bn_sh, bn_opset in [
+        ("4D [1,8,2,4] opset 21", [1, 8, 2, 4], 21),
+        ("3D [1,16,12] opset 9", [1, 16, 12], 9),
+    ]:
+        bn_c = bn_sh[1]
+        bx = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=bn_sh))
+        b_sc = _canon_ne_norm(rng.uniform(0.5, 1.5, size=(bn_c,)))
+        b_bi = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(bn_c,)))
+        b_mn = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(bn_c,)))
+        b_vr = _canon_ne_norm(rng.uniform(0.25, 2.0, size=(bn_c,)))
+        m_bn = _pb_model(
+            "batchnorm_rand",
+            [("x", bn_sh)],
+            [("y", bn_sh)],
+            [
+                _pb_node(
+                    "BatchNormalization",
+                    "bn0",
+                    ["x", "sc", "bi", "mn", "vr"],
+                    ["y"],
+                    [_pb_attr_float("epsilon", 1e-5)],
+                )
+            ],
+            initializers=[("sc", b_sc), ("bi", b_bi), ("mn", b_mn), ("vr", b_vr)],
+            opset=bn_opset,
+        )
+        run_and_record(
+            f"BatchNormalization {bn_desc}",
+            m_bn,
+            [("x", bx)],
+            bn_sh,
+            max_abs_limit=1e-2,
+            rmse_limit=3e-3,
+            expect_constants=True,
+        )
+
+    # Conformer conv-module core: Conv1D(k=9, g=8, pads=[4,4]) -> BatchNormalization -> Sigmoid * Mul (SiLU)
+    cf_c, cf_t = 8, 16
+    cf_x = _canon_ne_norm(rng.uniform(-1.5, 1.5, size=(1, cf_c, cf_t)))
+    cf_dw = _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(cf_c, 1, 9)))
+    cf_inits = [
+        ("dw_w", cf_dw),
+        ("bn_s", _canon_ne_norm(rng.uniform(0.5, 1.5, size=(cf_c,)))),
+        ("bn_b", _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(cf_c,)))),
+        ("bn_m", _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(cf_c,)))),
+        ("bn_v", _canon_ne_norm(rng.uniform(0.25, 2.0, size=(cf_c,)))),
+    ]
+    m_cf_core = _pb_model(
+        "conformer_conv_bn_silu",
+        [("x", [1, cf_c, cf_t])],
+        [("y", [1, cf_c, cf_t])],
+        [
+            _pb_node(
+                "Conv",
+                "dw9",
+                ["x", "dw_w"],
+                ["h_dw"],
+                [
+                    _pb_attr_ints("kernel_shape", [9]),
+                    _pb_attr_ints("strides", [1]),
+                    _pb_attr_ints("pads", [4, 4]),
+                    _pb_attr_int("group", cf_c),
+                ],
+            ),
+            _pb_node(
+                "BatchNormalization",
+                "bn0",
+                ["h_dw", "bn_s", "bn_b", "bn_m", "bn_v"],
+                ["h_bn"],
+                [_pb_attr_float("epsilon", 1e-5)],
+            ),
+            _pb_node("Sigmoid", "sig0", ["h_bn"], ["h_sig"]),
+            _pb_node("Mul", "silu0", ["h_bn", "h_sig"], ["y"]),
+        ],
+        initializers=cf_inits,
+        opset=21,
+    )
+    run_and_record(
+        f"Conformer Conv1D(k=9,g=8) -> BatchNorm -> SiLU [1,{cf_c},{cf_t}]",
+        m_cf_core,
+        [("x", cf_x)],
+        [1, cf_c, cf_t],
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
+        expect_constants=True,
+    )
+
+    # 12b. Constant Pad (opset 11+): 0 ULP bit-exact across 4D H/C/aligned-W/multi-axis, 3D T/C, and zero-pad (8 tests)
+    pad_cases: List[Tuple[str, List[int], List[int], Optional[float], List[int], int]] = [
+        ("4D H-pad [0,0,1,0,0,0,2,0]", [1, 4, 3, 8], [0, 0, 1, 0, 0, 0, 2, 0], None, [1, 4, 6, 8], 11),
+        ("4D C-pad [0,2,0,0,0,3,0,0]", [1, 4, 2, 8], [0, 2, 0, 0, 0, 3, 0, 0], None, [1, 9, 2, 8], 21),
+        ("4D aligned W-pad pW0=32 w=16 pW1=0", [1, 4, 2, 16], [0, 0, 0, 32, 0, 0, 0, 0], None, [1, 4, 2, 48], 21),
+        ("4D aligned W-pad pW0=32 w=32 pW1=32", [1, 4, 2, 32], [0, 0, 0, 32, 0, 0, 0, 32], None, [1, 4, 2, 96], 21),
+        ("4D multi-axis C+H+W pad cv=-1.5", [1, 4, 2, 32], [0, 1, 1, 32, 0, 2, 1, 32], -1.5, [1, 7, 4, 96], 21),
+        ("3D [1,8,32] T-pad [0,0,32,0,0,32]", [1, 8, 32], [0, 0, 32, 0, 0, 32], None, [1, 8, 96], 21),
+        ("3D [1,8,32] C-pad [0,2,0,0,3,0]", [1, 8, 32], [0, 2, 0, 0, 3, 0], None, [1, 13, 32], 21),
+    ]
+    for p_desc, p_in_sh, p_pads, p_cv, p_out_sh, p_opset in pad_cases:
+        px = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=p_in_sh))
+        p_ins = ["x", "pads"]
+        p_inits: List[Tuple[str, np.ndarray]] = []
+        if p_cv is not None:
+            p_ins.append("cv")
+            p_inits.append(("cv", _canon_ne_norm(np.array(p_cv, dtype="<f2"))))
+        m_pad = _pb_model(
+            "pad_const_rand",
+            [("x", p_in_sh)],
+            [("y", p_out_sh)],
+            [_pb_node("Pad", "pad0", p_ins, ["y"], [_pb_attr_str("mode", "constant")])],
+            initializers=p_inits,
+            extra_initializers=[_pb_tensor_i64("pads", p_pads)],
+            opset=p_opset,
+        )
+        run_and_record(
+            f"Pad {p_desc}",
+            m_pad,
+            [("x", px)],
+            p_out_sh,
+            bit_exact=True,
+            expect_constants=True,
+        )
+
+    # Zero-pad alias: Pad(0) -> Relu (zero-task aliasing, no constants.bin)
+    pz_x = _canon_ne_norm(rng.uniform(-4.0, 4.0, size=(1, 4, 3, 8)))
+    m_pad_zero = _pb_model(
+        "pad_zero_relu",
+        [("x", [1, 4, 3, 8])],
+        [("y", [1, 4, 3, 8])],
+        [
+            _pb_node("Pad", "pad0", ["x", "pads"], ["h"], [_pb_attr_str("mode", "constant")]),
+            _pb_node("Relu", "r0", ["h"], ["y"]),
+        ],
+        extra_initializers=[_pb_tensor_i64("pads", [0, 0, 0, 0, 0, 0, 0, 0])],
+        opset=21,
+    )
+    run_and_record(
+        "Pad(0) -> Relu zero-pad alias [1,4,3,8]",
+        m_pad_zero,
+        [("x", pz_x)],
+        [1, 4, 3, 8],
+        bit_exact=True,
+        expect_constants=False,
+    )
+
+    # 12c. FastConformer-TDT Architectural Compositions (4 tests)
+    # 12c-1. dw_striding 2D Subsampling Mini-Block:
+    #   Conv2d(3x3, s=2) -> ReLU -> DW(3x3, s=2) -> PW(1x1) -> ReLU -> Transpose([0,1,3,2]) -> Reshape -> Linear
+    dw_t_in, dw_f_in, dw_ch, dw_d = 32, 16, 16, 32
+    dw_t_out, dw_f_out = dw_t_in // 4, dw_f_in // 4  # 8, 4
+    dw_inits = [
+        ("c0_w", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(dw_ch, 1, 3, 3)))),
+        ("c0_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(dw_ch,)))),
+        ("dw1_w", _canon_ne_norm(rng.uniform(-0.25, 0.25, size=(dw_ch, 1, 3, 3)))),
+        ("dw1_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(dw_ch,)))),
+        ("pw1_w", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(dw_ch, dw_ch, 1, 1)))),
+        ("pw1_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(dw_ch,)))),
+        ("lin_w", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(dw_d, dw_ch * dw_f_out, 1)))),
+        ("lin_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(dw_d,)))),
+    ]
+    m_dw_sub = _pb_model(
+        "fastconformer_dw_striding_mini",
+        [("mel", [1, 1, dw_t_in, dw_f_in])],
+        [("y", [1, dw_d, dw_t_out])],
+        [
+            _pb_node(
+                "Conv", "c0", ["mel", "c0_w", "c0_b"], ["h0"],
+                [_pb_attr_ints("kernel_shape", [3, 3]), _pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [1, 1, 1, 1])],
+            ),
+            _pb_node("Relu", "r0", ["h0"], ["a0"]),
+            _pb_node(
+                "Conv", "dw1", ["a0", "dw1_w", "dw1_b"], ["h1"],
+                [
+                    _pb_attr_ints("kernel_shape", [3, 3]),
+                    _pb_attr_ints("strides", [2, 2]),
+                    _pb_attr_ints("pads", [1, 1, 1, 1]),
+                    _pb_attr_int("group", dw_ch),
+                ],
+            ),
+            _pb_node(
+                "Conv", "pw1", ["h1", "pw1_w", "pw1_b"], ["h2"],
+                [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])],
+            ),
+            _pb_node("Relu", "r1", ["h2"], ["a1"]),
+            _pb_node("Transpose", "tr_cf", ["a1"], ["a1_t"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node("Reshape", "flat_cf", ["a1_t", "sh_flat"], ["flat"]),
+            _pb_node(
+                "Conv", "lin", ["flat", "lin_w", "lin_b"], ["y"],
+                [_pb_attr_ints("kernel_shape", [1]), _pb_attr_ints("strides", [1])],
+            ),
+        ],
+        initializers=dw_inits,
+        extra_initializers=[_pb_tensor_i64("sh_flat", [1, dw_ch * dw_f_out, dw_t_out])],
+        opset=21,
+    )
+    run_and_record(
+        f"FastConformer dw_striding Subsampling [1,1,{dw_t_in},{dw_f_in}]->[1,{dw_d},{dw_t_out}]",
+        m_dw_sub,
+        [("mel", _canon_ne_norm(rng.uniform(-1.5, 1.5, size=(1, 1, dw_t_in, dw_f_in))))],
+        [1, dw_d, dw_t_out],
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
+    )
+
+    # 12c-2. H-axis 0-ULP rel_shift Attention Mini-Block (H=8, T=16, d_h=16, D=128):
+    #   Q,K,V -> Q_u@K^T + rel_shift(Q_v@P_pad) via Concat(8->32) -> Transpose([0,2,3,1]) ->
+    #   Reshape([1,1,2T^2,32]) -> Slice(T:) -> Reshape([1,T,2T-1,32]) -> Slice(:T) ->
+    #   Transpose([0,3,1,2]) -> Slice(0:8) -> Softmax -> V -> O
+    rs_h, rs_t, rs_dh = 8, 16, 16
+    rs_d = rs_h * rs_dh  # 128
+    rs_p_pad = np.zeros((1, rs_h, rs_dh, 2 * rs_t), dtype=np.float32)
+    rs_p_pad[:, :, :, 1:] = rng.uniform(-0.2, 0.2, size=(1, rs_h, rs_dh, 2 * rs_t - 1))
+    rs_inits = [
+        ("qkv_w", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(3 * rs_d, rs_d, 1)))),
+        ("o_w", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(rs_d, rs_d, 1)))),
+        ("bias_u", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(1, rs_h, 1, rs_dh)))),
+        ("bias_v", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(1, rs_h, 1, rs_dh)))),
+        ("p_pad", _canon_ne_norm(rs_p_pad)),
+        ("attn_sc", _canon_ne_norm(np.array([rs_dh ** -0.5], dtype=np.float32))),
+    ]
+    rs_extra = [
+        _pb_tensor_i64("sh_hd", [1, rs_h, rs_dh, rs_t]),
+        _pb_tensor_i64("sh_flat", [1, 1, 2 * rs_t * rs_t, 32]),
+        _pb_tensor_i64("sh_unflat", [1, rs_t, 2 * rs_t - 1, 32]),
+        _pb_tensor_i64("sh_3d", [1, rs_d, rs_t]),
+        _pb_tensor_i64("c0", [0]),
+        _pb_tensor_i64("c1", [1]),
+        _pb_tensor_i64("c_h", [rs_h]),
+        _pb_tensor_i64("c_t", [rs_t]),
+        _pb_tensor_i64("c_2tt", [2 * rs_t * rs_t]),
+        _pb_tensor_i64("ax1", [1]),
+        _pb_tensor_i64("ax2", [2]),
+    ]
+    rs_nodes = [
+        _pb_node("Conv", "qkv", ["x", "qkv_w"], ["qkv_cat"], [_pb_attr_ints("kernel_shape", [1]), _pb_attr_ints("strides", [1])]),
+        _pb_node("Split", "qkv_sp", ["qkv_cat"], ["q3", "k3", "v3"], [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 3)]),
+        _pb_node("Reshape", "rq", ["q3", "sh_hd"], ["qh"]),
+        _pb_node("Reshape", "rk", ["k3", "sh_hd"], ["kh"]),
+        _pb_node("Reshape", "rv", ["v3", "sh_hd"], ["vh"]),
+        _pb_node("Transpose", "trq", ["qh"], ["qt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Transpose", "trv", ["vh"], ["vt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Add", "qu_add", ["qt", "bias_u"], ["q_u"]),
+        _pb_node("Add", "qv_add", ["qt", "bias_v"], ["q_v"]),
+        _pb_node("MatMul", "mm_ac", ["q_u", "kh"], ["ac"]),
+        _pb_node("MatMul", "mm_bd", ["q_v", "p_pad"], ["bd_pad"]),
+        # H-axis 0-ULP rel_shift: [1,8,T,2T] -> [1,32,T,2T] -> [1,T,2T,32] -> [1,1,2T^2,32]
+        # -> Slice[T:] -> [1,T,2T-1,32] -> Slice[:T] -> [1,32,T,T] -> Slice[0:8]
+        _pb_node("Concat", "rs_pad_h", ["bd_pad", "bd_pad", "bd_pad", "bd_pad"], ["bd32"], [_pb_attr_int("axis", 1)]),
+        _pb_node("Transpose", "rs_tr0", ["bd32"], ["bd_th"], [_pb_attr_ints("perm", [0, 2, 3, 1])]),
+        _pb_node("Reshape", "rs_fl", ["bd_th", "sh_flat"], ["bd_flat"]),
+        _pb_node("Slice", "rs_sl0", ["bd_flat", "c_t", "c_2tt", "ax2", "c1"], ["bd_drop"]),
+        _pb_node("Reshape", "rs_uf", ["bd_drop", "sh_unflat"], ["bd_uf"]),
+        _pb_node("Slice", "rs_sl1", ["bd_uf", "c0", "c_t", "ax2", "c1"], ["bd_t"]),
+        _pb_node("Transpose", "rs_tr1", ["bd_t"], ["bd_32t"], [_pb_attr_ints("perm", [0, 3, 1, 2])]),
+        _pb_node("Slice", "rs_sl2", ["bd_32t", "c0", "c_h", "ax1", "c1"], ["bd_sh"]),
+        _pb_node("Add", "add_ac_bd", ["ac", "bd_sh"], ["scores_raw"]),
+        _pb_node("Mul", "sc_scores", ["scores_raw", "attn_sc"], ["scores"]),
+        _pb_node("Softmax", "sm", ["scores"], ["probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "mm_av", ["probs", "vt"], ["avt"]),
+        _pb_node("Transpose", "trav", ["avt"], ["avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("Reshape", "rav", ["avh", "sh_3d"], ["av3"]),
+        _pb_node("Conv", "oproj", ["av3", "o_w"], ["aout"], [_pb_attr_ints("kernel_shape", [1]), _pb_attr_ints("strides", [1])]),
+        _pb_node("Add", "res", ["x", "aout"], ["y"]),
+    ]
+    m_rel_shift = _pb_model(
+        "fastconformer_rel_shift_attn",
+        [("x", [1, rs_d, rs_t])],
+        [("y", [1, rs_d, rs_t])],
+        rs_nodes,
+        initializers=rs_inits,
+        extra_initializers=rs_extra,
+        opset=21,
+    )
+    run_and_record(
+        f"FastConformer H-axis rel_shift Attention (H={rs_h}, T={rs_t}, dh={rs_dh})",
+        m_rel_shift,
+        [("x", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, rs_d, rs_t))))],
+        [1, rs_d, rs_t],
+        max_abs_limit=3e-2,
+        rmse_limit=1e-2,
+        expect_constants=True,
+    )
+
+    # 12c-3. 2-Layer LSTM Single-Step Prediction Network (5 runtime inputs -> 5 outputs)
+    lh = 32
+    lstm_inits: List[Tuple[str, np.ndarray]] = []
+    lstm_nodes: List[bytes] = []
+    cur_in = "x_t"
+    for li in range(2):
+        w_ih = _canon_ne_norm(rng.uniform(-0.18, 0.18, size=(4 * lh, lh, 1, 1)))
+        w_hh = _canon_ne_norm(rng.uniform(-0.18, 0.18, size=(4 * lh, lh, 1, 1)))
+        b_tot = _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(4 * lh,)))
+        lstm_inits.extend([(f"l{li}_wih", w_ih), (f"l{li}_whh", w_hh), (f"l{li}_b", b_tot)])
+        h_in, c_in = f"h{li}", f"c{li}"
+        h_out, c_out = f"h{li}_out", f"c{li}_out"
+        lstm_nodes.extend([
+            _pb_node("Conv", f"l{li}_ih", [cur_in, f"l{li}_wih", f"l{li}_b"], [f"l{li}_gi"], [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])]),
+            _pb_node("Conv", f"l{li}_hh", [h_in, f"l{li}_whh"], [f"l{li}_gh"], [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])]),
+            _pb_node("Add", f"l{li}_gadd", [f"l{li}_gi", f"l{li}_gh"], [f"l{li}_gates"]),
+            _pb_node("Split", f"l{li}_sp", [f"l{li}_gates"], [f"l{li}_i_pre", f"l{li}_f_pre", f"l{li}_g_pre", f"l{li}_o_pre"], [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 4)]),
+            _pb_node("Sigmoid", f"l{li}_si", [f"l{li}_i_pre"], [f"l{li}_i"]),
+            _pb_node("Sigmoid", f"l{li}_sf", [f"l{li}_f_pre"], [f"l{li}_f"]),
+            _pb_node("Tanh", f"l{li}_tg", [f"l{li}_g_pre"], [f"l{li}_g"]),
+            _pb_node("Sigmoid", f"l{li}_so", [f"l{li}_o_pre"], [f"l{li}_o"]),
+            _pb_node("Mul", f"l{li}_fc", [f"l{li}_f", c_in], [f"l{li}_fc_v"]),
+            _pb_node("Mul", f"l{li}_ig", [f"l{li}_i", f"l{li}_g"], [f"l{li}_ig_v"]),
+            _pb_node("Add", f"l{li}_cnew", [f"l{li}_fc_v", f"l{li}_ig_v"], [c_out]),
+            _pb_node("Tanh", f"l{li}_tc", [c_out], [f"l{li}_tc_v"]),
+            _pb_node("Mul", f"l{li}_hnew", [f"l{li}_o", f"l{li}_tc_v"], [h_out]),
+        ])
+        cur_in = h_out
+    lstm_inits.extend([
+        ("jp_w", _canon_ne_norm(rng.uniform(-0.18, 0.18, size=(lh, lh, 1, 1)))),
+        ("jp_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(lh,)))),
+    ])
+    lstm_nodes.append(
+        _pb_node("Conv", "joint_pred", ["h1_out", "jp_w", "jp_b"], ["pred_u"], [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])])
+    )
+    sh_11 = [1, lh, 1, 1]
+    m_lstm = _pb_model(
+        "parakeet_2layer_lstm_pred",
+        [("x_t", sh_11), ("h0", sh_11), ("c0", sh_11), ("h1", sh_11), ("c1", sh_11)],
+        [("pred_u", sh_11), ("h0_out", sh_11), ("c0_out", sh_11), ("h1_out", sh_11), ("c1_out", sh_11)],
+        lstm_nodes,
+        initializers=lstm_inits,
+        opset=21,
+    )
+    run_and_record_multi(
+        f"Parakeet 2-Layer LSTM Prediction Step (5-in/5-out, H={lh})",
+        m_lstm,
+        [
+            ("x_t", _canon_ne_norm(rng.uniform(-1.0, 1.0, size=sh_11))),
+            ("h0", _canon_ne_norm(rng.uniform(-0.5, 0.5, size=sh_11))),
+            ("c0", _canon_ne_norm(rng.uniform(-0.5, 0.5, size=sh_11))),
+            ("h1", _canon_ne_norm(rng.uniform(-0.5, 0.5, size=sh_11))),
+            ("c1", _canon_ne_norm(rng.uniform(-0.5, 0.5, size=sh_11))),
+        ],
+        [sh_11] * 5,
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
+    )
+
+    # 12c-4. TDT Joint Network: ReLU(enc_t + pred_u) -> Linear(H -> V+1+D)
+    jv = 64
+    j_inits = [
+        ("jh_w", _canon_ne_norm(rng.uniform(-0.18, 0.18, size=(jv, lh, 1, 1)))),
+        ("jh_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(jv,)))),
+    ]
+    m_joint = _pb_model(
+        "parakeet_tdt_joint",
+        [("enc_t", sh_11), ("pred_u", sh_11)],
+        [("logits", [1, jv, 1, 1])],
+        [
+            _pb_node("Add", "j_add", ["enc_t", "pred_u"], ["j_sum"]),
+            _pb_node("Relu", "j_relu", ["j_sum"], ["j_act"]),
+            _pb_node("Conv", "j_lin", ["j_act", "jh_w", "jh_b"], ["logits"], [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])]),
+        ],
+        initializers=j_inits,
+        opset=21,
+    )
+    run_and_record(
+        f"Parakeet TDT Joint Network ReLU(enc_t+pred_u)->Linear [1,{lh},1,1]->[1,{jv},1,1]",
+        m_joint,
+        [
+            ("enc_t", _canon_ne_norm(rng.uniform(-1.5, 1.5, size=sh_11))),
+            ("pred_u", _canon_ne_norm(rng.uniform(-1.5, 1.5, size=sh_11))),
+        ],
+        [1, jv, 1, 1],
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
     )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")

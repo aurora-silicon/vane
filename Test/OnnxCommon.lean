@@ -375,6 +375,22 @@ def expectOnnxReject (label : String) (rawOnnx : ByteArray)
   | .ok _ => throw s!"{label}: expected evalOnnxBytes to reject {detail}"
   | .error _ => pure ()
 
+/-- Assert that both `compileOnnxBytes` and `evalOnnxBytes` reject `rawOnnx` on `.h17`
+    with error messages containing `expectedSubstr`. -/
+def expectOnnxRejectWith (label : String) (rawOnnx : ByteArray)
+    (inSurfs : Array (Machine.Surface UInt16)) (detail : String)
+    (expectedSubstr : String) : Except String Unit := do
+  match compileOnnxBytes rawOnnx { target := .h17 } with
+  | .ok _ => throw s!"{label}: expected compileOnnxBytes to reject {detail}"
+  | .error e =>
+    if (e.splitOn expectedSubstr).length <= 1 then
+      throw s!"{label}: expected compileOnnxBytes error containing '{expectedSubstr}', got '{e}'"
+  match evalOnnxBytes rawOnnx { target := .h17 } inSurfs with
+  | .ok _ => throw s!"{label}: expected evalOnnxBytes to reject {detail}"
+  | .error e =>
+    if (e.splitOn expectedSubstr).length <= 1 then
+      throw s!"{label}: expected evalOnnxBytes error containing '{expectedSubstr}', got '{e}'"
+
 def runCheck (name : String) (f : Unit → Except String Unit) : TestResult :=
   match f () with
   | .ok () => { name := name, passed := true, detail := "ok" }

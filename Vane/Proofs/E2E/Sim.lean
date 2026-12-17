@@ -21,10 +21,11 @@ Proves `lowerOnnxNodes_sim` by dispatching to clean per-op simulation lemmas
 plus `lowerOnnxPeBinary_sim`, `lowerConcat_sim`, `lowerReshape_sim`, `lowerTranspose_sim`,
 `lowerSlice_sim`, `lowerMatMul_sim` in `SimTensorOps`, `lowerGelu_sim`, `lowerReciprocal_sim`,
 `lowerSqrt_sim`, `lowerReduceMean_sim`, `lowerSoftmax_sim`, `lowerLayerNorm_sim`, `lowerNeg_sim`,
-`lowerRmsNorm_sim` in `SimNormAct`, `lowerCastQuantToInt64_sim`, `lowerGatherPal_sim`,
+`lowerRmsNorm_sim`, `lowerGroupNorm_sim`, `lowerBatchNorm_sim` in `SimNormAct`,
+`lowerCastQuantToInt64_sim`, `lowerGatherPal_sim`,
 `lowerDequantizeLinear_sim`, `lowerConvQuant_sim`, `lowerGemmQuant_sim` in `SimQuant`, and
 `lowerConv1D_sim`, `lowerConvQuant1D_sim`, `lowerSplit_sim`, `lowerUnsqueeze_sim`,
-`lowerSqueeze_sim` in `SimConv1DSplit`)
+`lowerSqueeze_sim`, `lowerPad_sim` in `SimConv1DSplit`)
 built on `lowerOnnxNodeResult_single` / `lowerNodesQuantSim_of_step`,
 plus `resolveOnnxOutputs_sim` and input/surface alignment helpers used by
 `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound`.
@@ -1455,6 +1456,7 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerLayerNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerRmsNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerGroupNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+        · rename_i hStr; exact finishStep hS1 (fun hL => lowerBatchNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerPool_sim (kind := .max) hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerPool_sim (kind := .avg) hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerFlatten_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
@@ -1464,6 +1466,7 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerSlice_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerUnsqueeze_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerSqueeze_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
+        · rename_i hStr; exact finishStep hS1 (fun hL => lowerPad_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerMatMul_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · cases hS1
 
