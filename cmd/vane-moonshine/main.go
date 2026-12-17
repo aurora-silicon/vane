@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aurora-silicon/vane/internal/ane"
+	"github.com/aurora-silicon/vane/pkg/moonshine"
 )
 
 func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
@@ -51,7 +52,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	eng, err := OpenMoonshineEngine(tr, *modelPath, EngineOptions{
+	eng, err := moonshine.OpenMoonshineEngine(tr, *modelPath, moonshine.EngineOptions{
 		Device:  *device,
 		InPlace: *inPlace,
 	})
@@ -74,7 +75,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		}
 	}
 
-	res, err := eng.TranscribeWAV(*wavPath, TranscribeConfig{
+	res, err := eng.TranscribeWAV(*wavPath, moonshine.TranscribeConfig{
 		MaxTokens: *maxTokens,
 	}, onToken)
 	if err != nil {

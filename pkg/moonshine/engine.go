@@ -1,4 +1,4 @@
-package main
+package moonshine
 
 import (
 	"encoding/binary"
@@ -300,6 +300,14 @@ func GreedyArgmax(logits []float32) (int32, error) {
 		return 0, errors.New("no valid logit available (all NaN or -Inf)")
 	}
 	return bestID, nil
+}
+
+// ErrNoMatchingDevice is returned when no compatible Linux accel/ane device is available.
+var ErrNoMatchingDevice = ane.ErrNoMatchingDevice
+
+// Open loads a Moonshine model bundle using the Linux accel/ane transport.
+func Open(modelPath string, opts EngineOptions) (*MoonshineEngine, error) {
+	return OpenMoonshineEngine(ane.LinuxTransport{}, modelPath, opts)
 }
 
 // OpenMoonshineEngine loads a Moonshine model bundle, validates weights and chain surface

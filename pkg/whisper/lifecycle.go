@@ -1,4 +1,4 @@
-package main
+package whisper
 
 import (
 	"fmt"
@@ -24,7 +24,7 @@ func prepareAndCheckChain(
 		return nil, fmt.Errorf("%s prepare chain %q: %w", label, path, err)
 	}
 	if err := validateChainGeometry(pc, label, wantInputs, wantOutputs); err != nil {
-		_ = pc.Close()
+		pc.Close()
 		return nil, err
 	}
 	return pc, nil
@@ -70,7 +70,7 @@ func closeChain(pc **ane.PreparedChain, firstErr *error) {
 	*pc = nil
 }
 
-func (e *MoonshineEngine) crossKVOutputSizes() []int {
+func (e *WhisperEngine) crossKVOutputSizes() []int {
 	want := make([]int, 2*e.manifest.DecoderLayers)
 	for li := 0; li < e.manifest.DecoderLayers; li++ {
 		want[2*li] = e.crossKBytes
@@ -79,20 +79,17 @@ func (e *MoonshineEngine) crossKVOutputSizes() []int {
 	return want
 }
 
-func (e *MoonshineEngine) decoderChunkIOSizes(layerCount int) (wantIn, wantOut []int) {
-	wantIn = make([]int, 5+4*layerCount)
+func (e *WhisperEngine) decoderChunkIOSizes(layerCount int) (wantIn, wantOut []int) {
+	wantIn = make([]int, 2+4*layerCount)
 	wantIn[0] = e.xDecBytes
-	wantIn[1] = e.ropeBytes
-	wantIn[2] = e.ropeBytes
-	wantIn[3] = e.selfMaskBytes
-	wantIn[4] = e.encMaskBytes
+	wantIn[1] = e.maskBytes
 	wantOut = make([]int, 1+2*layerCount)
 	wantOut[0] = e.xDecBytes
 	for k := 0; k < layerCount; k++ {
-		wantIn[5+4*k] = e.selfKVCacheBytes
-		wantIn[6+4*k] = e.selfKVCacheBytes
-		wantIn[7+4*k] = e.crossKBytes
-		wantIn[8+4*k] = e.crossVBytes
+		wantIn[2+4*k] = e.selfKVCacheBytes
+		wantIn[3+4*k] = e.selfKVCacheBytes
+		wantIn[4+4*k] = e.crossKBytes
+		wantIn[5+4*k] = e.crossVBytes
 		wantOut[1+2*k] = e.selfKVNewBytes
 		wantOut[2+2*k] = e.selfKVNewBytes
 	}
@@ -102,7 +99,7 @@ func (e *MoonshineEngine) decoderChunkIOSizes(layerCount int) (wantIn, wantOut [
 // loadDecodeChains prepares decoder_chunks, final_norm, and lm_head_chunks atomically.
 // When syncCrossKV is true (after a phase swap), it copies e.crossKVOuts into the newly
 // mapped decoder cross-KV input surfaces once so every decode step runs zero-copy.
-func (e *MoonshineEngine) loadDecodeChains(syncCrossKV bool) error {
+func (e *WhisperEngine) loadDecodeChains(syncCrossKV bool) error {
 	loaded := false
 	defer func() {
 		if !loaded {
@@ -123,28 +120,27 @@ func (e *MoonshineEngine) loadDecodeChains(syncCrossKV bool) error {
 		dc := decoderChunkRuntime{
 			ref:     ref,
 			chain:   pc,
-			inputs:  make([][]byte, 5+4*L),
+			inputs:  make([][]byte, 2+4*L),
 			outputs: make([][]byte, 1+2*L),
 			kNew:    make([][]byte, L),
 			vNew:    make([][]byte, L),
 			crossK:  make([][]byte, L),
 			crossV:  make([][]byte, L),
 		}
-		dc.inputs[3] = e.selfMask
-		dc.inputs[4] = e.encMask
+		dc.inputs[1] = e.selfMask
 		for k := 0; k < L; k++ {
 			layer := ref.LayerStart + k
-			e.selfKCache[layer] = bindOrAllocInputSurface(pc, 5+4*k, e.selfKVCacheBytes)
-			e.selfVCache[layer] = bindOrAllocInputSurface(pc, 6+4*k, e.selfKVCacheBytes)
-			dc.inputs[5+4*k] = e.selfKCache[layer]
-			dc.inputs[6+4*k] = e.selfVCache[layer]
+			e.selfKCache[layer] = bindOrAllocInputSurface(pc, 2+4*k, e.selfKVCacheBytes)
+			e.selfVCache[layer] = bindOrAllocInputSurface(pc, 3+4*k, e.selfKVCacheBytes)
+			dc.inputs[2+4*k] = e.selfKCache[layer]
+			dc.inputs[3+4*k] = e.selfVCache[layer]
 
-			crossK := bindOrAllocInputSurface(pc, 7+4*k, e.crossKBytes)
-			crossV := bindOrAllocInputSurface(pc, 8+4*k, e.crossVBytes)
+			crossK := bindOrAllocInputSurface(pc, 4+4*k, e.crossKBytes)
+			crossV := bindOrAllocInputSurface(pc, 5+4*k, e.crossVBytes)
 			dc.crossK[k] = crossK
 			dc.crossV[k] = crossV
-			dc.inputs[7+4*k] = crossK
-			dc.inputs[8+4*k] = crossV
+			dc.inputs[4+4*k] = crossK
+			dc.inputs[5+4*k] = crossV
 			if syncCrossKV {
 				if e.crossKVOuts[2*layer] != nil {
 					copy(crossK, e.crossKVOuts[2*layer])
@@ -218,7 +214,7 @@ func (e *MoonshineEngine) loadDecodeChains(syncCrossKV bool) error {
 	return nil
 }
 
-func (e *MoonshineEngine) unloadDecodeChains() error {
+func (e *WhisperEngine) unloadDecodeChains() error {
 	var firstErr error
 	for i := len(e.lmHeadChunks) - 1; i >= 0; i-- {
 		closeChain(&e.lmHeadChunks[i].chain, &firstErr)
@@ -243,7 +239,7 @@ func (e *MoonshineEngine) unloadDecodeChains() error {
 }
 
 // loadEncodeChains prepares encoder_stem, encoder_chunks, and cross_kv atomically.
-func (e *MoonshineEngine) loadEncodeChains() error {
+func (e *WhisperEngine) loadEncodeChains() error {
 	loaded := false
 	defer func() {
 		if !loaded {
@@ -257,15 +253,19 @@ func (e *MoonshineEngine) loadEncodeChains() error {
 		manifest.ResolvePath(manifest.EncoderStemChain),
 		e.prepOpts,
 		"encoder_stem_chain",
-		[]int{e.audioFramesBytes},
+		[]int{e.melBytes, e.encBytes},
 		[]int{e.encBytes},
 	)
 	if err != nil {
 		return err
 	}
 	e.encoderStem = stemPC
-	e.audioFramesSurf = bindOrAllocInputSurface(stemPC, 0, e.audioFramesBytes)
-	e.encStemIn = [][]byte{e.audioFramesSurf}
+	e.melSurf = bindOrAllocInputSurface(stemPC, 0, e.melBytes)
+	e.encPosSurf = bindOrAllocInputSurface(stemPC, 1, e.encBytes)
+	if err := PackEncPosEmbed(e.encPosSurf, e.encPosRaw, manifest.DModel, manifest.MaxSourcePositions); err != nil {
+		return err
+	}
+	e.encStemIn = [][]byte{e.melSurf, e.encPosSurf}
 	e.encStemOut = [][]byte{e.encBufA}
 
 	e.encoderChunks = make([]encoderChunkRuntime, 0, len(manifest.EncoderChunks))
@@ -276,18 +276,16 @@ func (e *MoonshineEngine) loadEncodeChains() error {
 			manifest.ResolvePath(ref.Chain),
 			e.prepOpts,
 			label,
-			[]int{e.encBytes, e.encMaskBytes},
+			[]int{e.encBytes},
 			[]int{e.encBytes},
 		)
 		if err != nil {
 			return err
 		}
-		inputs := make([][]byte, 2)
-		inputs[1] = e.encMask
 		e.encoderChunks = append(e.encoderChunks, encoderChunkRuntime{
 			ref:     ref,
 			chain:   pc,
-			inputs:  inputs,
+			inputs:  make([][]byte, 1),
 			outputs: make([][]byte, 1),
 		})
 	}
@@ -309,7 +307,7 @@ func (e *MoonshineEngine) loadEncodeChains() error {
 	return nil
 }
 
-func (e *MoonshineEngine) unloadEncodeChains() error {
+func (e *WhisperEngine) unloadEncodeChains() error {
 	var firstErr error
 	closeChain(&e.crossKV, &firstErr)
 	for i := len(e.encoderChunks) - 1; i >= 0; i-- {
@@ -317,21 +315,22 @@ func (e *MoonshineEngine) unloadEncodeChains() error {
 	}
 	closeChain(&e.encoderStem, &firstErr)
 	e.encoderChunks = nil
-	e.audioFramesSurf = nil
+	e.melSurf = nil
+	e.encPosSurf = nil
 	e.encStemIn = nil
 	e.encStemOut = nil
 	e.encodeLoaded = false
 	return firstErr
 }
 
-func (e *MoonshineEngine) allocHeapCrossKVBuffers() {
+func (e *WhisperEngine) allocHeapCrossKVBuffers() {
 	for li := 0; li < e.manifest.DecoderLayers; li++ {
 		e.crossKVOuts[2*li] = make([]byte, e.crossKBytes)
 		e.crossKVOuts[2*li+1] = make([]byte, e.crossVBytes)
 	}
 }
 
-func (e *MoonshineEngine) ensureDecodePhase() error {
+func (e *WhisperEngine) ensureDecodePhase() error {
 	if e.decodeLoaded {
 		return nil
 	}
@@ -348,15 +347,15 @@ func (e *MoonshineEngine) ensureDecodePhase() error {
 	return nil
 }
 
-// encodePCMStreaming executes encoder_stem, each encoder chunk, and cross_kv one chain at
+// encodeMelStreaming executes encoder_stem, each encoder chunk, and cross_kv one chain at
 // a time (prepare -> StepInto -> Close) so models whose encoder exceeds the ANE slot limit
-// run cleanly without ENOSPC.
-func (e *MoonshineEngine) encodePCMStreaming(samples []float32) (int, error) {
-	e.frameDur = 0
+// (e.g. Whisper-Base's 14 encoder stages on 13-slot H17) run cleanly without ENOSPC.
+func (e *WhisperEngine) encodeMelStreaming(mel []float32) error {
 	e.encStemDur = 0
 	e.encChunksDur = 0
 	e.crossKVDur = 0
 	m := e.manifest
+	wMel := 2 * m.MaxSourcePositions
 
 	// 1. encoder_stem
 	tSwap := time.Now()
@@ -365,35 +364,35 @@ func (e *MoonshineEngine) encodePCMStreaming(samples []float32) (int, error) {
 		m.ResolvePath(m.EncoderStemChain),
 		e.prepOpts,
 		"encoder_stem_chain",
-		[]int{e.audioFramesBytes},
+		[]int{e.melBytes, e.encBytes},
 		[]int{e.encBytes},
 	)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	e.phaseSwapDur += time.Since(tSwap)
 
-	audioSurf := bindOrAllocInputSurface(stemPC, 0, e.audioFramesBytes)
-	tFrame := time.Now()
-	validEncLen, err := PackFramedAudioSurface(audioSurf, samples, m)
-	e.frameDur = time.Since(tFrame)
-	if err != nil {
+	melSurf := bindOrAllocInputSurface(stemPC, 0, e.melBytes)
+	encPosSurf := bindOrAllocInputSurface(stemPC, 1, e.encBytes)
+	if err := PackMelSurface(melSurf, mel, m.NumMelBins, wMel); err != nil {
 		_ = stemPC.Close()
-		return 0, err
+		return err
 	}
-	FillEncMask(e.encMask, validEncLen, m.SEnc, e.maskFP16)
-
+	if err := PackEncPosEmbed(encPosSurf, e.encPosRaw, m.DModel, m.MaxSourcePositions); err != nil {
+		_ = stemPC.Close()
+		return err
+	}
 	tStem := time.Now()
-	_, stepErr := stemPC.StepInto([][]byte{audioSurf}, [][]byte{e.encBufA})
+	_, stepErr := stemPC.StepInto([][]byte{melSurf, encPosSurf}, [][]byte{e.encBufA})
 	e.encStemDur = time.Since(tStem)
 	tSwap = time.Now()
 	closeErr := stemPC.Close()
 	e.phaseSwapDur += time.Since(tSwap)
 	if stepErr != nil {
-		return 0, fmt.Errorf("encoder_stem step: %w", stepErr)
+		return fmt.Errorf("encoder_stem step: %w", stepErr)
 	}
 	if closeErr != nil {
-		return 0, fmt.Errorf("close encoder_stem: %w", closeErr)
+		return fmt.Errorf("close encoder_stem: %w", closeErr)
 	}
 	canonicalizeFP16Bytes(e.encBufA)
 
@@ -407,25 +406,25 @@ func (e *MoonshineEngine) encodePCMStreaming(samples []float32) (int, error) {
 			m.ResolvePath(ref.Chain),
 			e.prepOpts,
 			label,
-			[]int{e.encBytes, e.encMaskBytes},
+			[]int{e.encBytes},
 			[]int{e.encBytes},
 		)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		e.phaseSwapDur += time.Since(tSwap)
 
 		tEnc := time.Now()
-		_, stepErr = pc.StepInto([][]byte{curIn, e.encMask}, [][]byte{curOut})
+		_, stepErr = pc.StepInto([][]byte{curIn}, [][]byte{curOut})
 		e.encChunksDur += time.Since(tEnc)
 		tSwap = time.Now()
 		closeErr = pc.Close()
 		e.phaseSwapDur += time.Since(tSwap)
 		if stepErr != nil {
-			return 0, fmt.Errorf("%s step: %w", label, stepErr)
+			return fmt.Errorf("%s step: %w", label, stepErr)
 		}
 		if closeErr != nil {
-			return 0, fmt.Errorf("close %s: %w", label, closeErr)
+			return fmt.Errorf("close %s: %w", label, closeErr)
 		}
 		canonicalizeFP16Bytes(curOut)
 		curIn, curOut = curOut, curIn
@@ -442,7 +441,7 @@ func (e *MoonshineEngine) encodePCMStreaming(samples []float32) (int, error) {
 		e.crossKVOutputSizes(),
 	)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	e.phaseSwapDur += time.Since(tSwap)
 
@@ -453,19 +452,19 @@ func (e *MoonshineEngine) encodePCMStreaming(samples []float32) (int, error) {
 	closeErr = crossPC.Close()
 	e.phaseSwapDur += time.Since(tSwap)
 	if stepErr != nil {
-		return 0, fmt.Errorf("cross_kv step: %w", stepErr)
+		return fmt.Errorf("cross_kv step: %w", stepErr)
 	}
 	if closeErr != nil {
-		return 0, fmt.Errorf("close cross_kv: %w", closeErr)
+		return fmt.Errorf("close cross_kv: %w", closeErr)
 	}
 	for _, buf := range e.crossKVOuts {
 		canonicalizeFP16Bytes(buf)
 	}
-	return validEncLen, nil
+	return nil
 }
 
 // Close releases all PreparedChains in strict LIFO order. Close is idempotent.
-func (e *MoonshineEngine) Close() error {
+func (e *WhisperEngine) Close() error {
 	if e == nil || e.closed {
 		return nil
 	}

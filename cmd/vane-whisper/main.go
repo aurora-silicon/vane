@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aurora-silicon/vane/internal/ane"
+	"github.com/aurora-silicon/vane/pkg/whisper"
 )
 
 func parsePromptTokens(s string) ([]int32, error) {
@@ -124,7 +125,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		}
 	}
 
-	eng, err := OpenWhisperEngine(tr, *modelDir, EngineOptions{
+	eng, err := whisper.OpenWhisperEngine(tr, *modelDir, whisper.EngineOptions{
 		Device:  *device,
 		InPlace: *inPlace,
 	})
@@ -145,13 +146,13 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	)
 	if *wavPath != "" {
 		tMel := time.Now()
-		samples, err := ReadWAV16kMono(*wavPath)
+		samples, err := whisper.ReadWAV16kMono(*wavPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		audioDurS = float64(len(samples)) / float64(WhisperSampleRate)
-		mel, err = ComputeWhisperLogMel(samples, eng.Manifest().NumMelBins)
+		audioDurS = float64(len(samples)) / float64(whisper.WhisperSampleRate)
+		mel, err = whisper.ComputeWhisperLogMel(samples, eng.Manifest().NumMelBins)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: compute log-mel: %v\n", err)
 			return 1
@@ -181,7 +182,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		}
 	}
 
-	res, err := eng.TranscribeMel(mel, TranscribeConfig{
+	res, err := eng.TranscribeMel(mel, whisper.TranscribeConfig{
 		Lang:         *lang,
 		Task:         *task,
 		Timestamps:   *timestamps,
@@ -199,8 +200,8 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 		res.TotalMS += res.MelMS
 		totalS := res.TotalMS / 1000.0
 		if totalS > 0 {
-			res.RTF = totalS / float64(WhisperChunkSecs)
-			res.Speedup30s = float64(WhisperChunkSecs) / totalS
+			res.RTF = totalS / float64(whisper.WhisperChunkSecs)
+			res.Speedup30s = float64(whisper.WhisperChunkSecs) / totalS
 			if audioDurS > 0 {
 				res.AudioDurationS = audioDurS
 				res.AudioSpeedup = audioDurS / totalS
