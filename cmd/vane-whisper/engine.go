@@ -528,6 +528,28 @@ func (e *WhisperEngine) Reset() {
 	e.pos = 0
 }
 
+// unwrapSpecialToken strips symmetric "<|" and "|>" delimiters from a lowercased,
+// trimmed token string. Unbalanced delimiters (e.g. "<|en", "en|>") or empty
+// bracketed tokens ("<|>", "<||>") return an error.
+func unwrapSpecialToken(norm string) (string, error) {
+	hasPrefix := strings.HasPrefix(norm, "<|")
+	hasSuffix := strings.HasSuffix(norm, "|>")
+	if hasPrefix != hasSuffix {
+		return "", fmt.Errorf("unbalanced whisper token brackets %q", norm)
+	}
+	inner := norm
+	if hasPrefix {
+		if len(norm) <= 4 {
+			return "", fmt.Errorf("empty whisper special token %q", norm)
+		}
+		inner = norm[2 : len(norm)-2]
+	}
+	if strings.Contains(inner, "<|") || strings.Contains(inner, "|>") {
+		return "", fmt.Errorf("malformed whisper token brackets %q", norm)
+	}
+	return inner, nil
+}
+
 // BuildDefaultPromptTokens constructs the Whisper initial decoder prompt token IDs
 // for the given language, task ("transcribe" or "translate"), and timestamps flag.
 func (e *WhisperEngine) BuildDefaultPromptTokens(lang, task string, timestamps bool) ([]int32, error) {
@@ -546,16 +568,16 @@ func (e *WhisperEngine) BuildDefaultPromptTokens(lang, task string, timestamps b
 		if langNorm == "" {
 			langNorm = "en"
 		}
-		langTok := langNorm
-		if !strings.HasPrefix(langTok, "<|") {
-			langTok = "<|" + langTok + "|>"
+		langKey, err := unwrapSpecialToken(langNorm)
+		if err != nil {
+			return nil, fmt.Errorf("invalid whisper language %q: %w", lang, err)
 		}
+		langTok := "<|" + langKey + "|>"
 		var langID int32
 		var foundLang bool
 		if e.genCfg != nil && len(e.genCfg.LangToID) > 0 {
 			langID, foundLang = e.genCfg.LangToID[langTok]
-		}
-		if !foundLang {
+		} else {
 			langID, foundLang = e.tok.TokenToID(langTok)
 		}
 		if !foundLang {
@@ -567,7 +589,10 @@ func (e *WhisperEngine) BuildDefaultPromptTokens(lang, task string, timestamps b
 		if taskNorm == "" {
 			taskNorm = "transcribe"
 		}
-		taskKey := strings.TrimSuffix(strings.TrimPrefix(taskNorm, "<|"), "|>")
+		taskKey, err := unwrapSpecialToken(taskNorm)
+		if err != nil {
+			return nil, fmt.Errorf("invalid whisper task %q: %w", task, err)
+		}
 		var taskID int32
 		var foundTask bool
 		if e.genCfg != nil && len(e.genCfg.TaskToID) > 0 {

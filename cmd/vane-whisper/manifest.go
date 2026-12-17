@@ -185,6 +185,12 @@ func (m *WhisperManifest) Validate() error {
 	if !fp16.IsFinite(fp16.FromFloat32(effMV)) {
 		return fmt.Errorf("whisper manifest mask_value %v overflows IEEE-754 binary16", effMV)
 	}
+	if math.IsNaN(float64(m.LNPrescale)) || math.IsInf(float64(m.LNPrescale), 0) || m.LNPrescale < 0 {
+		return fmt.Errorf("whisper manifest ln_prescale %v must be finite and >= 0", m.LNPrescale)
+	}
+	if math.IsNaN(float64(m.DecoderLNPrescale)) || math.IsInf(float64(m.DecoderLNPrescale), 0) || m.DecoderLNPrescale < 0 {
+		return fmt.Errorf("whisper manifest decoder_ln_prescale %v must be finite and >= 0", m.DecoderLNPrescale)
+	}
 	if m.DecoderStartTokenID < 0 || int(m.DecoderStartTokenID) >= m.VocabSize {
 		return fmt.Errorf("whisper manifest decoder_start_token_id %d out of range [0, %d)", m.DecoderStartTokenID, m.VocabSize)
 	}

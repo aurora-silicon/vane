@@ -203,13 +203,18 @@ def load_moonshine_config(model_dir: Path) -> MoonshineConfig:
             f"rope_scaling is not supported (got rope_scaling={cfg.get('rope_scaling')!r}, "
             f"rope_parameters.rope_scaling={rope_params.get('rope_scaling')!r})"
         )
-    partial_rotary_factor = float(
-        rope_params.get("partial_rotary_factor", cfg.get("partial_rotary_factor", 0.9))
-    )
+    prf_raw = rope_params.get("partial_rotary_factor")
+    if prf_raw is None:
+        prf_raw = cfg.get("partial_rotary_factor")
+    partial_rotary_factor = 0.9 if prf_raw is None else float(prf_raw)
+    if not np.isfinite(partial_rotary_factor) or partial_rotary_factor <= 0.0:
+        raise ValueError(
+            f"partial_rotary_factor must be a finite positive float, got {partial_rotary_factor!r}"
+        )
     rope_theta_raw = rope_params.get("rope_theta")
     if rope_theta_raw is None:
-        rope_theta_raw = cfg.get("rope_theta", 10000.0)
-    rope_theta = float(rope_theta_raw)
+        rope_theta_raw = cfg.get("rope_theta")
+    rope_theta = 10000.0 if rope_theta_raw is None else float(rope_theta_raw)
     if not np.isfinite(rope_theta) or rope_theta <= 0.0:
         raise ValueError(f"rope_theta must be a finite positive float, got {rope_theta!r}")
     raw_rotary_dim = int(head_dim * partial_rotary_factor)

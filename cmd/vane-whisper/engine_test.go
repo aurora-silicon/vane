@@ -1378,10 +1378,25 @@ func TestWhisperV3TurboSpecialTokensAndPromptResolution(t *testing.T) {
 					t.Fatalf("BuildDefaultPromptTokens(%q,%q,%v) = %v, want %v", tc.lang, tc.task, tc.ts, got, tc.want)
 				}
 			}
-			if _, err := eng.BuildDefaultPromptTokens("xx", "transcribe", false); err == nil {
-				t.Fatal("expected error for unknown language \"xx\"")
+			for _, badLang := range []string{"xx", "<|en", "en|>", "<|>", "<||>", "<|<|en|>", "<|en|>|>"} {
+				if _, err := eng.BuildDefaultPromptTokens(badLang, "transcribe", false); err == nil {
+					t.Fatalf("expected error for invalid language %q", badLang)
+				}
 			}
-			for _, badTask := range []string{"unknown", "notimestamps", "en", "<|en|>"} {
+			if mode.genCfg != nil {
+				for _, ctrlTok := range []string{
+					"transcribe", "<|transcribe|>", "translate", "<|translate|>",
+					"notimestamps", "<|notimestamps|>", "nospeech", "startoftranscript", "endoftext",
+				} {
+					if _, err := eng.BuildDefaultPromptTokens(ctrlTok, "transcribe", false); err == nil {
+						t.Fatalf("expected LangToID lookup to reject non-language control token %q", ctrlTok)
+					}
+				}
+			}
+			for _, badTask := range []string{
+				"unknown", "notimestamps", "en", "<|en|>",
+				"<|transcribe", "transcribe|>", "<|translate", "translate|>", "<|>", "<||>",
+			} {
 				if _, err := eng.BuildDefaultPromptTokens("en", badTask, false); err == nil {
 					t.Fatalf("expected error for invalid task %q", badTask)
 				}
@@ -1488,5 +1503,56 @@ func TestWhisperV3TurboManifestValidation(t *testing.T) {
 	}
 	if parsed.DecoderLNPrescale != 1.0 || parsed.GenerationConfigPath != "generation_config.json" {
 		t.Fatalf("parsed v3-turbo optional fields mismatch: %+v", parsed)
+	}
+
+	// Legacy M13 manifests omit ln_prescale and decoder_ln_prescale (both zero): must remain valid.
+	legacy := m
+	legacy.LNPrescale = 0
+	legacy.DecoderLNPrescale = 0
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("expected zero prescales (legacy M13 manifest) to validate, got: %v", err)
+	}
+
+	// Reject negative, NaN, and ±Inf prescales for both LNPrescale and DecoderLNPrescale.
+	badPrescales := []struct {
+		name string
+		val  float32
+	}{
+		{"negative", -0.0625},
+		{"nan", float32(math.NaN())},
+		{"pos_inf", float32(math.Inf(1))},
+		{"neg_inf", float32(math.Inf(-1))},
+	}
+	for _, tc := range badPrescales {
+		badEnc := m
+		badEnc.LNPrescale = tc.val
+		if err := badEnc.Validate(); err == nil {
+			t.Fatalf("Validate() accepted invalid LNPrescale (%s=%v)", tc.name, tc.val)
+		}
+		badDec := m
+		badDec.DecoderLNPrescale = tc.val
+		if err := badDec.Validate(); err == nil {
+			t.Fatalf("Validate() accepted invalid DecoderLNPrescale (%s=%v)", tc.name, tc.val)
+		}
+	}
+
+	negEncJSON := m
+	negEncJSON.LNPrescale = -0.5
+	rawNegEnc, err := json.Marshal(negEncJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseWhisperManifest(rawNegEnc, "/tmp/v3t"); err == nil {
+		t.Fatal("ParseWhisperManifest accepted negative ln_prescale")
+	}
+
+	negDecJSON := m
+	negDecJSON.DecoderLNPrescale = -1.0
+	rawNegDec, err := json.Marshal(negDecJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseWhisperManifest(rawNegDec, "/tmp/v3t"); err == nil {
+		t.Fatal("ParseWhisperManifest accepted negative decoder_ln_prescale")
 	}
 }
