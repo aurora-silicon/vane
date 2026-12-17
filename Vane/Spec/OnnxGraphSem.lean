@@ -414,6 +414,16 @@ def parseOnnxInitSpec (t : OnnxTensor) : Except String OnnxInitSpec := do
 /-- ONNX `TensorProto.DataType.INT64 = 7`. -/
 def onnxInt64 : Nat := 7
 
+/-- Signed 64-bit integer lower bound `-2^63` (`INT64_MIN`). -/
+def onnxInt64Min : Int := -9223372036854775808
+
+/-- Signed 64-bit integer upper bound `2^63 - 1` (`INT64_MAX`). -/
+def onnxInt64Max : Int := 9223372036854775807
+
+/-- Check whether an integer fits in signed 64-bit `INT64` (`[-2^63, 2^63 - 1]`). -/
+def isValidOnnxInt64 (v : Int) : Bool :=
+  onnxInt64Min ≤ v && v ≤ onnxInt64Max
+
 /-- Validated static `INT64` ONNX initializer descriptor (used for `Reshape` / `Slice`
     shape and slice-bound tensors). -/
 structure OnnxInt64InitSpec where
@@ -5576,7 +5586,9 @@ def evalOnnxInt64Concat (st : OnnxEvalState) (nd : OnnxNode) : Except String Onn
       (List.range rank).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0
     if !compat then
       throw s!"evalOnnxNode: INT64 Concat incompatible shapes {ts.map (·.shape)} for axis={rawAxis}"
-    let sumAxis := ts.foldl (fun acc t => acc + t.shape.getD ax 0) 0
+    let sumAxis : Nat := ts.foldl (fun acc t => acc + t.shape.getD ax 0) 0
+    if !isValidOnnxInt64 (Int.ofNat sumAxis) then
+      throw s!"evalOnnxNode: INT64 Concat output axis dimension {sumAxis} overflows signed 64-bit integer range"
     let outShape := (List.range rank).map fun i => if i == ax then sumAxis else t0.shape.getD i 0
     let outVals : Array Int :=
       Array.ofFn (n := shapeProd outShape) fun outIdx =>
@@ -5605,7 +5617,8 @@ inductive OnnxInt64BinOp where
   deriving Repr, BEq, DecidableEq
 
 /-- Evaluate elementwise static `INT64` `Add`/`Sub`/`Mul`/`Div` with NumPy right-aligned
-    broadcasting (`Div` uses truncating-toward-zero `Int.tdiv`, rejecting division by 0). -/
+    broadcasting (`Div` uses truncating-toward-zero `Int.tdiv`, rejecting division by 0 and
+    rejecting any intermediate outside signed 64-bit `INT64` `[-2^63, 2^63 - 1]`). -/
 def evalOnnxInt64Binary (opName : String) (op : OnnxInt64BinOp) (st : OnnxEvalState)
     (nd : OnnxNode) : Except String OnnxEvalState := do
   if nd.inputs.size != 2 || nd.outputs.size != 1 then
@@ -5644,6 +5657,8 @@ def evalOnnxInt64Binary (opName : String) (op : OnnxInt64BinOp) (st : OnnxEvalSt
       | .sub => a - b
       | .mul => a * b
       | .div => Int.tdiv a b
+  if outVals.any (fun v => !isValidOnnxInt64 v) then
+    throw s!"evalOnnxNode: INT64 {opName} result overflows signed 64-bit integer range"
   let spec : OnnxInt64InitSpec := {
     name := outName
     shape := outShape

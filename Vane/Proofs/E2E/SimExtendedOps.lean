@@ -1358,10 +1358,11 @@ private theorem evalOnnxInt64Concat_lift {st1 st2 st1' : OnnxEvalState} {nd : On
     obtain ⟨hRk, h4⟩ := except_ite_throw_any h3
     obtain ⟨hBnd, h5⟩ := except_ite_throw_any h4
     obtain ⟨hComp, h6⟩ := except_ite_throw_any h5
-    cases h6
+    obtain ⟨hSum, h7⟩ := except_ite_throw_any h6
+    cases h7
     simp only [hIO, Bool.false_eq_true, ↓reduceIte]
     rw [hAx]; simp only [except_bind_ok_eq]
-    rw [hTs]; simp only [except_bind_ok_eq, hRk, hBnd, hComp, Bool.false_eq_true, ↓reduceIte]; rfl
+    rw [hTs]; simp only [except_bind_ok_eq, hRk, hBnd, hComp, hSum, Bool.false_eq_true, ↓reduceIte]; rfl
 
 private theorem evalOnnxInt64Binary_lift {opName : String} {op : OnnxInt64BinOp}
     {st1 st2 st1' : OnnxEvalState} {nd : OnnxNode}
@@ -1384,10 +1385,12 @@ private theorem evalOnnxInt64Binary_lift {opName : String} {op : OnnxInt64BinOp}
   · rename_i hDiv
     simp only [hDiv, ↓reduceIte]
     obtain ⟨hZ, h4⟩ := except_ite_throw_any h3
-    cases h4; simp only [hZ, Bool.false_eq_true, ↓reduceIte]; rfl
+    obtain ⟨hRng, h5⟩ := except_ite_throw_any h4
+    cases h5; simp only [hZ, hRng, Bool.false_eq_true, ↓reduceIte]; rfl
   · rename_i hDiv
     simp only [hDiv]
-    cases h3; rfl
+    obtain ⟨hRng, h4⟩ := except_ite_throw_any h3
+    cases h4; simp only [hRng, Bool.false_eq_true, ↓reduceIte]; rfl
 
 private theorem evalOnnxExpand_int64_lift {opset : Int} {st1 st2 st1' : OnnxEvalState} {nd : OnnxNode}
     (hI64 : st1.int64Inits = st2.int64Inits)
