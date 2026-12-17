@@ -37,14 +37,26 @@ identically) quantizes or palettizes all 48 Transformer linear modules (`qkv`/`p
     `UINT8` `raw_data` -> `Cast(to=INT64)` -> `Gather(axis=0)`.
 
 All FP16 initializers canonicalize `-0.0 -> +0.0` (`neNorm` fixed points, verified finite).
-Raw tokens-first `timm` export layout-lifting is planned as follow-on Milestone 7.5.
+
+Optional `--layout {channels-first,raw-tokens-first}` (default `channels-first` for M7/M8
+backward compatibility):
+  - `channels-first`: maps weights 1:1 into `[1, D, 1, S]` 1x1-Conv layout (supports `--quant`).
+  - `raw-tokens-first`: emits a genuine unmodified PyTorch/timm-style raw tokens-first
+    `[1, 197, 192]` opset-20 FP16 ONNX graph with ZERO channels-first graph rewriting
+    (raw `Conv 16x16 s=16`, `Shape`-driven flatten + `Transpose`, `Shape`+`Gather`+`Concat`+
+    `Expand` CLS token, 12 raw `LayerNormalization(axis=-1)` + `MatMul` + 5D QKV unpack +
+    scaled dot-product attention + `Erf`-GELU MLP blocks, final `LayerNormalization`,
+    activation `Gather(axis=1, idx=0)`, and `Gemm` classifier head) for direct compilation
+    via Vane's proved M17B raw ONNX lifting & selective channels-first lowering pass.
 
 Example:
   python3 scripts/export_deit_tiny.py --out deit_tiny_fp16.onnx \\
     --image imagenet_tabby.jpg --dump-inputs-dir out_ref/
+  python3 scripts/export_deit_tiny.py --layout raw-tokens-first --out deit_tiny_raw_tf.onnx \\
+    --image imagenet_dog.jpg --image imagenet_tabby.jpg --dump-inputs-dir out_ref/
   python3 scripts/export_deit_tiny.py --quant int4 --out deit_tiny_int4.onnx \\
     --image imagenet_dog.jpg --image imagenet_tabby.jpg
-  vane compile-onnx --target h17 --partition auto --model deit_tiny_int4.onnx --out-dir out_h17/
+  vane compile-onnx --target h17 --partition auto --model deit_tiny_raw_tf.onnx --out-dir out_h17/
 """
 
 from __future__ import annotations
@@ -538,6 +550,232 @@ def export_deit_tiny_onnx(
     return onnx_model
 
 
+def make_i64_scalar_init(name: str, val: int) -> "TensorProto":
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    arr = np.asarray(val, dtype="<i8")
+    return helper.make_tensor(
+        name=name,
+        data_type=TensorProto.INT64,
+        dims=[],
+        vals=arr.tobytes(order="C"),
+        raw=True,
+    )
+
+
+def export_deit_tiny_raw_tokens_first_onnx(
+    model: "torch.nn.Module",
+    out_path: Path,
+) -> "onnx.ModelProto":
+    """Export pretrained DeiT-Tiny as a genuine raw tokens-first [1, 197, 192] opset-20 ONNX graph.
+
+    Emits standard unmodified PyTorch/timm-style ViT ops with ZERO channels-first graph rewriting:
+      - Raw Conv 16x16 s=16 ([1, 3, 224, 224] -> [1, 192, 14, 14])
+      - Shape-driven flatten Reshape([1, 192, 196]) + Transpose([0, 2, 1]) -> [1, 196, 192]
+      - Shape + Gather + Concat + Expand for cls_token ([1, 1, 192]) + Concat(axis=1) + Add(pos_embed)
+      - 12 Transformer blocks: LayerNormalization(axis=-1, eps=1e-6), MatMul([1, 197, 192], [192, 576]) + Add,
+        5D QKV unpack (Reshape [1, 197, 3, 3, 64] -> Transpose [2, 0, 3, 1, 4] -> Gather(0/1/2)),
+        scaled dot-product attention (MatMul + Mul(1/sqrt(64)) + Softmax(axis=-1) + MatMul ->
+        Transpose [0, 2, 1, 3] -> Reshape [1, 197, 192]), Proj MatMul + Add + residual Add,
+        LN2 + MLP (FC1 MatMul + Add -> Erf-GELU 0.5*x*(1+Erf(x/sqrt(2))) -> FC2 MatMul + Add) + residual Add
+      - Final LayerNormalization(axis=-1), activation Gather(axis=1, idx=0) -> [1, 192], Gemm(transB=1) -> [1, 1000]
+    """
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper
+
+    sd = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
+    dim = int(model.embed_dim)
+    num_heads = int(model.blocks[0].attn.num_heads)
+    head_dim = dim // num_heads
+    num_blocks = len(model.blocks)
+    num_tokens = int(sd["pos_embed"].shape[1])
+    num_classes = int(sd["head.weight"].shape[0])
+
+    assert dim == 192 and num_heads == 3 and head_dim == 64 and num_tokens == 197, (
+        f"unexpected ViT dims: D={dim}, H={num_heads}, d_h={head_dim}, S={num_tokens}"
+    )
+
+    inits: List[TensorProto] = []
+    nodes: List[onnx.NodeProto] = []
+
+    # Shared INT64 shape/index initializers
+    inits.extend([
+        make_i64_scalar_init("idx_0", 0),
+        make_i64_scalar_init("idx_1", 1),
+        make_i64_scalar_init("idx_2", 2),
+        make_i64_init("ax_0", [0]),
+        make_i64_init("c_one_1d", [1]),
+        make_i64_init("c_dim_1d", [dim]),
+        make_i64_init("sh_qkv5", [1, num_tokens, 3, num_heads, head_dim]),
+        make_i64_init("sh_merge", [1, num_tokens, dim]),
+    ])
+
+    # Shared compile-time folded FP16 scalar constants (attention scale 1/sqrt(64) & Erf-GELU)
+    nodes.extend([
+        helper.make_node("Constant", [], ["f16_dh"], name="const_dh", value=make_fp16_init("", np.array([[float(head_dim)]], dtype=np.float32))),
+        helper.make_node("Constant", [], ["f16_one"], name="const_one", value=make_fp16_init("", np.array([[1.0]], dtype=np.float32))),
+        helper.make_node("Constant", [], ["f16_two"], name="const_two", value=make_fp16_init("", np.array([[2.0]], dtype=np.float32))),
+        helper.make_node("Constant", [], ["f16_half"], name="const_half", value=make_fp16_init("", np.array([[0.5]], dtype=np.float32))),
+        helper.make_node("Sqrt", ["f16_dh"], ["sqrt_dh"], name="fold_sqrt_dh"),
+        helper.make_node("Div", ["f16_one", "sqrt_dh"], ["attn_scale"], name="fold_attn_scale"),
+        helper.make_node("Sqrt", ["f16_two"], ["sqrt_two"], name="fold_sqrt_two"),
+    ])
+
+    # 1. Raw Conv 16x16 s=16 patchify: [1, 3, 224, 224] -> [1, 192, 14, 14]
+    inits.append(make_fp16_init("patch_proj_w", sd["patch_embed.proj.weight"]))
+    inits.append(make_fp16_init("patch_proj_b", sd["patch_embed.proj.bias"]))
+    nodes.append(helper.make_node(
+        "Conv",
+        ["input", "patch_proj_w", "patch_proj_b"],
+        ["patch_grid"],
+        name="patch_embed_conv",
+        kernel_shape=[16, 16],
+        strides=[16, 16],
+        pads=[0, 0, 0, 0],
+    ))
+
+    # 2. Shape-driven flatten [1, 192, 14, 14] -> Reshape([1, 192, 196]) -> Transpose([0, 2, 1]) -> [1, 196, 192]
+    nodes.extend([
+        helper.make_node("Shape", ["patch_grid"], ["p_sh_bc"], name="patch_sh_bc", start=0, end=2),
+        helper.make_node("Shape", ["patch_grid"], ["p_sh_hw"], name="patch_sh_hw", start=2, end=4),
+        helper.make_node("Gather", ["p_sh_hw", "idx_0"], ["p_dim_h"], name="patch_dim_h", axis=0),
+        helper.make_node("Gather", ["p_sh_hw", "idx_1"], ["p_dim_w"], name="patch_dim_w", axis=0),
+        helper.make_node("Mul", ["p_dim_h", "p_dim_w"], ["p_dim_hw"], name="patch_dim_hw"),
+        helper.make_node("Unsqueeze", ["p_dim_hw", "ax_0"], ["p_hw_1d"], name="patch_hw_1d"),
+        helper.make_node("Concat", ["p_sh_bc", "p_hw_1d"], ["p_flat_sh"], name="patch_flat_sh", axis=0),
+        helper.make_node("Reshape", ["patch_grid", "p_flat_sh"], ["patch_flat"], name="patch_flatten"),
+        helper.make_node("Transpose", ["patch_flat"], ["patch_tokens"], name="patch_transpose", perm=[0, 2, 1]),
+    ])
+
+    # 3. Shape + Gather + Concat + Expand for cls_token ([1, 1, 192]) + Concat(axis=1) + Add(pos_embed)
+    inits.append(make_fp16_init("cls_token", sd["cls_token"]))
+    inits.append(make_fp16_init("pos_embed", sd["pos_embed"]))
+    nodes.extend([
+        helper.make_node("Shape", ["patch_tokens"], ["tok_sh"], name="tok_shape"),
+        helper.make_node("Gather", ["tok_sh", "idx_0"], ["batch_dim"], name="tok_batch_dim", axis=0),
+        helper.make_node("Unsqueeze", ["batch_dim", "ax_0"], ["batch_1d"], name="tok_batch_1d"),
+        helper.make_node("Concat", ["batch_1d", "c_one_1d", "c_dim_1d"], ["cls_exp_sh"], name="cls_exp_shape", axis=0),
+        helper.make_node("Expand", ["cls_token", "cls_exp_sh"], ["cls_exp"], name="cls_expand"),
+        helper.make_node("Concat", ["cls_exp", "patch_tokens"], ["tokens_cls"], name="concat_cls_tokens", axis=1),
+        helper.make_node("Add", ["tokens_cls", "pos_embed"], ["x_0"], name="add_pos_embed"),
+    ])
+
+    # 4. 12 Raw Tokens-First Transformer Blocks ([1, 197, 192])
+    cur = "x_0"
+    for blk in range(num_blocks):
+        bp = f"b{blk}"
+        # LN1 (raw opset-17+ LayerNormalization axis=-1)
+        inits.append(make_fp16_init(f"{bp}_ln1_w", sd[f"blocks.{blk}.norm1.weight"]))
+        inits.append(make_fp16_init(f"{bp}_ln1_b", sd[f"blocks.{blk}.norm1.bias"]))
+        nodes.append(helper.make_node(
+            "LayerNormalization",
+            [cur, f"{bp}_ln1_w", f"{bp}_ln1_b"],
+            [f"{bp}_ln1"],
+            name=f"{bp}_ln1_op",
+            axis=-1,
+            epsilon=float(model.blocks[blk].norm1.eps),
+        ))
+
+        # Raw QKV MatMul([1, 197, 192], [192, 576]) + Add
+        inits.append(make_fp16_init(f"{bp}_w_qkv", sd[f"blocks.{blk}.attn.qkv.weight"].T))
+        inits.append(make_fp16_init(f"{bp}_b_qkv", sd[f"blocks.{blk}.attn.qkv.bias"]))
+        nodes.extend([
+            helper.make_node("MatMul", [f"{bp}_ln1", f"{bp}_w_qkv"], [f"{bp}_qkv_mm"], name=f"{bp}_mm_qkv"),
+            helper.make_node("Add", [f"{bp}_qkv_mm", f"{bp}_b_qkv"], [f"{bp}_qkv"], name=f"{bp}_add_qkv"),
+            # Raw 5D QKV unpack: [1, 197, 576] -> [1, 197, 3, 3, 64] -> [3, 1, 3, 197, 64] -> 3x Gather(0/1/2)
+            helper.make_node("Reshape", [f"{bp}_qkv", "sh_qkv5"], [f"{bp}_qkv5"], name=f"{bp}_qkv_r5"),
+            helper.make_node("Transpose", [f"{bp}_qkv5"], [f"{bp}_qkv5p"], name=f"{bp}_qkv_t5", perm=[2, 0, 3, 1, 4]),
+            helper.make_node("Gather", [f"{bp}_qkv5p", "idx_0"], [f"{bp}_q"], name=f"{bp}_gather_q", axis=0),
+            helper.make_node("Gather", [f"{bp}_qkv5p", "idx_1"], [f"{bp}_k"], name=f"{bp}_gather_k", axis=0),
+            helper.make_node("Gather", [f"{bp}_qkv5p", "idx_2"], [f"{bp}_v"], name=f"{bp}_gather_v", axis=0),
+            # Raw scaled dot-product attention
+            helper.make_node("Transpose", [f"{bp}_k"], [f"{bp}_kt"], name=f"{bp}_tr_k", perm=[0, 1, 3, 2]),
+            helper.make_node("MatMul", [f"{bp}_q", f"{bp}_kt"], [f"{bp}_qk_raw"], name=f"{bp}_mm_qk"),
+            helper.make_node("Mul", [f"{bp}_qk_raw", "attn_scale"], [f"{bp}_qk_scaled"], name=f"{bp}_scale_qk"),
+            helper.make_node("Softmax", [f"{bp}_qk_scaled"], [f"{bp}_attn"], name=f"{bp}_softmax", axis=-1),
+            helper.make_node("MatMul", [f"{bp}_attn", f"{bp}_v"], [f"{bp}_ctx4d"], name=f"{bp}_mm_av"),
+            helper.make_node("Transpose", [f"{bp}_ctx4d"], [f"{bp}_ctx_t"], name=f"{bp}_tr_ctx", perm=[0, 2, 1, 3]),
+            helper.make_node("Reshape", [f"{bp}_ctx_t", "sh_merge"], [f"{bp}_ctx"], name=f"{bp}_rsh_ctx"),
+        ])
+
+        # Raw Proj MatMul + Add + residual Add
+        inits.append(make_fp16_init(f"{bp}_w_proj", sd[f"blocks.{blk}.attn.proj.weight"].T))
+        inits.append(make_fp16_init(f"{bp}_b_proj", sd[f"blocks.{blk}.attn.proj.bias"]))
+        x_mid = f"{bp}_x_mid"
+        nodes.extend([
+            helper.make_node("MatMul", [f"{bp}_ctx", f"{bp}_w_proj"], [f"{bp}_proj_mm"], name=f"{bp}_mm_proj"),
+            helper.make_node("Add", [f"{bp}_proj_mm", f"{bp}_b_proj"], [f"{bp}_proj"], name=f"{bp}_add_proj"),
+            helper.make_node("Add", [cur, f"{bp}_proj"], [x_mid], name=f"{bp}_res1"),
+        ])
+
+        # Raw LN2 + MLP (FC1 MatMul + Add -> Erf-GELU -> FC2 MatMul + Add) + residual Add
+        inits.append(make_fp16_init(f"{bp}_ln2_w", sd[f"blocks.{blk}.norm2.weight"]))
+        inits.append(make_fp16_init(f"{bp}_ln2_b", sd[f"blocks.{blk}.norm2.bias"]))
+        inits.append(make_fp16_init(f"{bp}_w_fc1", sd[f"blocks.{blk}.mlp.fc1.weight"].T))
+        inits.append(make_fp16_init(f"{bp}_b_fc1", sd[f"blocks.{blk}.mlp.fc1.bias"]))
+        inits.append(make_fp16_init(f"{bp}_w_fc2", sd[f"blocks.{blk}.mlp.fc2.weight"].T))
+        inits.append(make_fp16_init(f"{bp}_b_fc2", sd[f"blocks.{blk}.mlp.fc2.bias"]))
+        x_next = f"x_{blk + 1}"
+        nodes.extend([
+            helper.make_node(
+                "LayerNormalization",
+                [x_mid, f"{bp}_ln2_w", f"{bp}_ln2_b"],
+                [f"{bp}_ln2"],
+                name=f"{bp}_ln2_op",
+                axis=-1,
+                epsilon=float(model.blocks[blk].norm2.eps),
+            ),
+            helper.make_node("MatMul", [f"{bp}_ln2", f"{bp}_w_fc1"], [f"{bp}_fc1_mm"], name=f"{bp}_mm_fc1"),
+            helper.make_node("Add", [f"{bp}_fc1_mm", f"{bp}_b_fc1"], [f"{bp}_fc1"], name=f"{bp}_add_fc1"),
+            helper.make_node("Div", [f"{bp}_fc1", "sqrt_two"], [f"{bp}_g_in"], name=f"{bp}_gelu_div"),
+            helper.make_node("Erf", [f"{bp}_g_in"], [f"{bp}_g_erf"], name=f"{bp}_gelu_erf"),
+            helper.make_node("Add", [f"{bp}_g_erf", "f16_one"], [f"{bp}_g_p1"], name=f"{bp}_gelu_add1"),
+            helper.make_node("Mul", [f"{bp}_fc1", f"{bp}_g_p1"], [f"{bp}_g_xp1"], name=f"{bp}_gelu_mul1"),
+            helper.make_node("Mul", [f"{bp}_g_xp1", "f16_half"], [f"{bp}_mlp_act"], name=f"{bp}_gelu_mul2"),
+            helper.make_node("MatMul", [f"{bp}_mlp_act", f"{bp}_w_fc2"], [f"{bp}_fc2_mm"], name=f"{bp}_mm_fc2"),
+            helper.make_node("Add", [f"{bp}_fc2_mm", f"{bp}_b_fc2"], [f"{bp}_mlp_out"], name=f"{bp}_add_fc2"),
+            helper.make_node("Add", [x_mid, f"{bp}_mlp_out"], [x_next], name=f"{bp}_res2"),
+        ])
+        cur = x_next
+
+    # 5. Final LayerNorm -> activation Gather(axis=1, idx=0) -> [1, 192] -> Gemm(transB=1) -> [1, 1000]
+    inits.append(make_fp16_init("ln_final_w", sd["norm.weight"]))
+    inits.append(make_fp16_init("ln_final_b", sd["norm.bias"]))
+    inits.append(make_fp16_init("head_weight", sd["head.weight"]))
+    inits.append(make_fp16_init("head_bias", sd["head.bias"]))
+    nodes.extend([
+        helper.make_node(
+            "LayerNormalization",
+            [cur, "ln_final_w", "ln_final_b"],
+            ["ln_final_out"],
+            name="ln_final_op",
+            axis=-1,
+            epsilon=float(model.norm.eps),
+        ),
+        helper.make_node("Gather", ["ln_final_out", "idx_0"], ["cls_vec"], name="gather_cls_token", axis=1),
+        helper.make_node("Gemm", ["cls_vec", "head_weight", "head_bias"], ["logits"], name="cls_head", transB=1),
+    ])
+
+    graph = helper.make_graph(
+        nodes=nodes,
+        name="deit_tiny_patch16_224_raw_tf_fp16",
+        inputs=[helper.make_tensor_value_info("input", TensorProto.FLOAT16, [1, 3, 224, 224])],
+        outputs=[helper.make_tensor_value_info("logits", TensorProto.FLOAT16, [1, num_classes])],
+        initializer=inits,
+    )
+    onnx_model = helper.make_model(
+        graph,
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    onnx.checker.check_model(onnx_model)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save(onnx_model, str(out_path))
+    return onnx_model
+
+
 def preprocess_image(img_path: Path, model: "torch.nn.Module") -> Tuple["torch.Tensor", "np.ndarray"]:
     from PIL import Image
     import timm
@@ -584,7 +822,7 @@ def topk_indices(logits: "np.ndarray", k: int = 5) -> List[int]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Export pretrained DeiT-Tiny (or ViT-Tiny) to channels-first FP16/quantized ONNX (opset 20/21)."
+        description="Export pretrained DeiT-Tiny (or ViT-Tiny) to channels-first or raw tokens-first FP16/quantized ONNX (opset 20/21)."
     )
     ap.add_argument(
         "--model",
@@ -592,6 +830,12 @@ def main() -> None:
         help="timm model name (default: deit_tiny_patch16_224)",
     )
     ap.add_argument("--out", required=True, type=Path, help="Output .onnx path")
+    ap.add_argument(
+        "--layout",
+        choices=("channels-first", "raw-tokens-first"),
+        default="channels-first",
+        help="Export graph layout: channels-first (default, M7/M8) or raw-tokens-first (unmodified [1,197,192] opset-20 ViT)",
+    )
     ap.add_argument(
         "--quant",
         choices=("none", "int8", "int4", "pal4", "pal8"),
@@ -614,17 +858,22 @@ def main() -> None:
     )
     args = ap.parse_args()
 
+    if args.layout == "raw-tokens-first" and args.quant != "none":
+        ap.error("--layout raw-tokens-first currently supports --quant none (FP16) only")
+
     import numpy as np
     import onnxruntime as ort
     import timm
     import torch
 
-    print(f"Loading pretrained timm model '{args.model}' (quant={args.quant})...")
+    print(f"Loading pretrained timm model '{args.model}' (layout={args.layout}, quant={args.quant})...")
     model = timm.create_model(args.model, pretrained=True).eval()
-    patch_diff = verify_patchify_equivalence(model)
-    print(f"[OK] 4-stage Conv(2x2, s=2) patchify FP32 max_abs_diff vs patch_embed.proj = {patch_diff:.3e}")
-
-    onnx_model = export_deit_tiny_onnx(model, args.out, quant=args.quant)
+    if args.layout == "channels-first":
+        patch_diff = verify_patchify_equivalence(model)
+        print(f"[OK] 4-stage Conv(2x2, s=2) patchify FP32 max_abs_diff vs patch_embed.proj = {patch_diff:.3e}")
+        onnx_model = export_deit_tiny_onnx(model, args.out, quant=args.quant)
+    else:
+        onnx_model = export_deit_tiny_raw_tokens_first_onnx(model, args.out)
     op_counts: dict[str, int] = {}
     for nd in onnx_model.graph.node:
         op_counts[nd.op_type] = op_counts.get(nd.op_type, 0) + 1

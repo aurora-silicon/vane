@@ -65,6 +65,16 @@ supported v3 operator and real pinned model:
     zero-pad alias), and FastConformer-TDT compositions (dw_striding 2D subsampling mini-block,
     H-axis 0-ULP rel_shift relative-position attention mini-block, 2-layer 5-in/5-out LSTM
     prediction step, and TDT joint network)
+  - Raw ONNX lifting & selective channels-first lowering (M17B): Constant (FP16/INT64/FLOAT32),
+    Identity (runtime/const/INT64/F32/5D view), extended Cast (FLOAT32->FP16, FP16->FP16,
+    INT64->INT64), Shape (incl. opset 15 start/end) & static INT64 shape-graph ops driving
+    runtime Reshape/Expand/Slice, ConstantOfShape (explicit & omitted default FLOAT32 0.0f),
+    compile-time FP16 constant folding, Erf (+ Erf-based GELU), Pow (all 6 exponents 2, 1,
+    0.5, -0.5, -1, 3), runtime FP16 Expand, activation Gather (CLS & negative index/axis,
+    disjoint from palettized Gather), patchify 2D Conv (4x4 s=4, 8x8 s=8, 16x16 s=16 with &
+    without bias), chunked 3D transpose (M > 128), non-32-aligned W flatten, arbitrary-rank
+    Unsqueeze/Squeeze/Split, 5D QKV unpack view-chain collapsing, and selective 0-ULP
+    channels-first lifting (large MatMul, Erf-GELU MLP, and raw tokens-first 1-block ViT)
 """
 
 from __future__ import annotations
@@ -72,16 +82,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import onnxruntime as ort
 
+ONNX_FLOAT = 1
 ONNX_UINT8 = 2
 ONNX_INT8 = 3
 ONNX_INT64 = 7
@@ -135,6 +147,15 @@ def _pb_tensor_fp16(name: str, arr: np.ndarray) -> bytes:
     parts.append(_field_varint(2, ONNX_FLOAT16))
     parts.append(_field_str(8, name))
     parts.append(_field_bytes(9, arr16.tobytes(order="C")))
+    return b"".join(parts)
+
+
+def _pb_tensor_f32(name: str, arr: np.ndarray) -> bytes:
+    arr32 = np.asarray(arr, dtype="<f4")
+    parts = [_field_varint(1, int(d)) for d in arr32.shape]
+    parts.append(_field_varint(2, ONNX_FLOAT))
+    parts.append(_field_str(8, name))
+    parts.append(_field_bytes(9, arr32.tobytes(order="C")))
     return b"".join(parts)
 
 
@@ -276,6 +297,22 @@ def _pb_attr_ints(name: str, vals: Sequence[int]) -> bytes:
     )
 
 
+def _pb_attr_tensor(name: str, tensor_pb: bytes) -> bytes:
+    return (
+        _field_str(1, name)
+        + _field_bytes(5, tensor_pb)
+        + _field_varint(20, 4)  # TENSOR
+    )
+
+
+def _pb_const_tensor_node(name: str, out: str, tensor_pb: bytes) -> bytes:
+    return _pb_node("Constant", name, [], [out], [_pb_attr_tensor("value", tensor_pb)])
+
+
+def _pb_cast_node(name: str, inp: str, out: str, to_type: int) -> bytes:
+    return _pb_node("Cast", name, [inp], [out], [_pb_attr_int("to", to_type)])
+
+
 def _pb_node(
     op_type: str,
     name: str,
@@ -396,6 +433,29 @@ def run_ort(model_path: Path, feeds: dict[str, np.ndarray]) -> List[np.ndarray]:
     return [np.asarray(y, dtype="<f2") for y in sess.run(None, feeds)]
 
 
+_VERIFIED_TASKS_RE = re.compile(r"verified_tasks:\s*(\d+)\s*\(([^)]+)\)")
+
+
+def _validate_stage_hwx(vane_bin: Path, hwx_path: Path, target: str, st_name: str) -> Dict[str, int]:
+    res = subprocess.run(
+        [str(vane_bin), "validate", "--hwx", str(hwx_path), "--check-tasks"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"vane validate --check-tasks failed ({target}/{st_name}):\n{res.stderr}\n{res.stdout}")
+    if "status: ok" not in res.stdout:
+        raise AssertionError(f"vane validate missing 'status: ok' ({target}/{st_name}):\n{res.stdout}")
+    m = _VERIFIED_TASKS_RE.search(res.stdout)
+    if not m:
+        raise AssertionError(f"vane validate missing verified_tasks line ({target}/{st_name}):\n{res.stdout}")
+    counts: Dict[str, int] = {"total": int(m.group(1))}
+    for part in m.group(2).split(","):
+        k, v = part.strip().split("=")
+        counts[k.strip()] = int(v.strip())
+    return counts
+
+
 def run_vane_multi(
     vane_bin: Path,
     model_path: Path,
@@ -405,6 +465,7 @@ def run_vane_multi(
     work_dir: Path,
     *,
     partition: Optional[str] = None,
+    validate_hwx: bool = False,
 ) -> Tuple[List[np.ndarray], dict]:
     out_dir = work_dir / f"bundle_{target}"
     compile_cmd = [
@@ -437,6 +498,7 @@ def run_vane_multi(
 
     stage_outputs: dict[str, bytes] = {}
     stage_manifests: dict[str, dict] = {}
+    agg_tasks: Dict[str, int] = {}
 
     def resolve_stage_output(stage_name: str, out_idx: int) -> bytes:
         raw_out = stage_outputs[stage_name]
@@ -462,6 +524,11 @@ def run_vane_multi(
         st_manifest_path = out_dir / st.get("manifest", "manifest.json")
         st_manifest = json.loads(st_manifest_path.read_text())
         stage_manifests[st_name] = st_manifest
+
+        if validate_hwx:
+            st_counts = _validate_stage_hwx(vane_bin, st_hwx, target, st_name)
+            for k, v in st_counts.items():
+                agg_tasks[k] = agg_tasks.get(k, 0) + v
 
         in_surfs_meta = [s for s in st_manifest.get("surfaces", []) if s.get("direction") == "input"]
         sim_cmd = [str(vane_bin), "sim-hwx", "--hwx", str(st_hwx)]
@@ -526,6 +593,8 @@ def run_vane_multi(
     assert len(chain_outs) == len(out_shapes), (
         f"expected {len(out_shapes)} chain outputs, got {len(chain_outs)}: {chain_outs}"
     )
+    if validate_hwx:
+        chain["_validated_tasks"] = agg_tasks
     unpacked = [
         unpack_surface(resolve_stage_output(co["stage"], int(co.get("output", 0))), sh)
         for co, sh in zip(chain_outs, out_shapes)
@@ -542,9 +611,17 @@ def run_vane(
     work_dir: Path,
     *,
     partition: Optional[str] = None,
+    validate_hwx: bool = False,
 ) -> Tuple[np.ndarray, dict]:
     ys, chain = run_vane_multi(
-        vane_bin, model_path, target, inputs, [out_shape], work_dir, partition=partition
+        vane_bin,
+        model_path,
+        target,
+        inputs,
+        [out_shape],
+        work_dir,
+        partition=partition,
+        validate_hwx=validate_hwx,
     )
     return ys[0], chain
 
@@ -567,8 +644,11 @@ def verify_case_multi(
     expect_packed_inputs: Optional[bool] = None,
     expect_stages: Optional[int] = None,
     partition: Optional[str] = None,
+    validate_hwx: bool = False,
+    check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
     targets: Sequence[str] = ("h16", "h17"),
 ) -> str:
+    do_validate = validate_hwx or (check_tasks is not None)
     with tempfile.TemporaryDirectory(prefix="vane_ort_diff_") as td:
         work = Path(td)
         if model_file is not None:
@@ -589,8 +669,17 @@ def verify_case_multi(
         summary = ""
         for tgt in targets:
             vane_ys, chain = run_vane_multi(
-                vane_bin, mpath, tgt, [v for _, v in feeds], out_shapes, work, partition=partition
+                vane_bin,
+                mpath,
+                tgt,
+                [v for _, v in feeds],
+                out_shapes,
+                work,
+                partition=partition,
+                validate_hwx=do_validate,
             )
+            if check_tasks is not None:
+                check_tasks(chain["_validated_tasks"])
             if expect_non_nan_flag is not None:
                 got_flag = bool(chain.get("requires_non_nan_inputs"))
                 if got_flag != expect_non_nan_flag:
@@ -697,6 +786,8 @@ def verify_case(
     expect_non_nan_flag: Optional[bool] = None,
     expect_constants: Optional[bool] = None,
     partition: Optional[str] = None,
+    validate_hwx: bool = False,
+    check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
     targets: Sequence[str] = ("h16", "h17"),
 ) -> str:
     return verify_case_multi(
@@ -714,6 +805,8 @@ def verify_case(
         expect_non_nan_flag=expect_non_nan_flag,
         expect_constants=expect_constants,
         partition=partition,
+        validate_hwx=validate_hwx,
+        check_tasks=check_tasks,
         targets=targets,
     )
 
@@ -1145,6 +1238,8 @@ def main() -> int:
         expect_non_nan_flag: Optional[bool] = None,
         expect_constants: Optional[bool] = None,
         partition: Optional[str] = None,
+        validate_hwx: bool = False,
+        check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
         targets: Sequence[str] = ("h16", "h17"),
     ) -> None:
         info = verify_case(
@@ -1162,6 +1257,8 @@ def main() -> int:
             expect_non_nan_flag=expect_non_nan_flag,
             expect_constants=expect_constants,
             partition=partition,
+            validate_hwx=validate_hwx,
+            check_tasks=check_tasks,
             targets=targets,
         )
         record(label, info)
@@ -1182,6 +1279,8 @@ def main() -> int:
         expect_packed_inputs: Optional[bool] = None,
         expect_stages: Optional[int] = None,
         partition: Optional[str] = None,
+        validate_hwx: bool = False,
+        check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
         targets: Sequence[str] = ("h16", "h17"),
     ) -> None:
         info = verify_case_multi(
@@ -1200,6 +1299,8 @@ def main() -> int:
             expect_packed_inputs=expect_packed_inputs,
             expect_stages=expect_stages,
             partition=partition,
+            validate_hwx=validate_hwx,
+            check_tasks=check_tasks,
             targets=targets,
         )
         record(label, info)
@@ -2506,6 +2607,9 @@ def main() -> int:
         [_pb_node("MatMul", "mm0", ["x", "w"], ["y"])],
         initializers=[("w", mm_init_w)],
     )
+    def _assert_lifted_conv_only(t: Dict[str, int]) -> None:
+        assert t.get("ne_matmul", 0) == 0 and t.get("conv", 0) >= 1, f"expected lifted 1x1 conv (ne_matmul=0, conv>=1), got {t}"
+
     run_and_record(
         "MatMul 3D act x FP16 init [1,8,16]@[16,32]",
         m_mm_init,
@@ -2513,7 +2617,8 @@ def main() -> int:
         [1, 8, 32],
         max_abs_limit=1e-2,
         rmse_limit=3e-3,
-        expect_constants=True,
+        expect_constants=False,
+        check_tasks=_assert_lifted_conv_only,
     )
 
     # 4D fused trB: Q [1,3,16,64] @ Transpose(K [1,3,16,64], [0,1,3,2]) -> [1,3,16,16]
@@ -4537,6 +4642,782 @@ def main() -> int:
         [1, jv, 1, 1],
         max_abs_limit=2e-2,
         rmse_limit=5e-3,
+    )
+
+    # ------------------------------------------------------------------
+    # 13. Raw ONNX Lifting, Extended Ops, Constant/Shape Folding &
+    #     Selective Channels-First Lifting (M17B)
+    # ------------------------------------------------------------------
+    # 13a. Constant (FP16, INT64, FLOAT32->Cast->FP16), Identity (runtime, const, INT64, F32),
+    #      and extended Cast (F32->FP16, FP16->FP16 runtime/static, INT64->INT64) (1 test)
+    cci_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 2, 4, 8)))
+    cci_f32_scale = rng.uniform(0.25, 1.5, size=(1, 1, 1, 8)).astype("<f4")
+    cci_f16_bias = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(1, 1, 1, 8)))
+    m_cci = _pb_model(
+        "m17b_const_cast_identity",
+        [("x", [1, 2, 4, 8])],
+        [("y", [1, 8, 8])],
+        [
+            _pb_const_tensor_node("c_f32", "f32_c", _pb_tensor_f32("", np.array([1.25], dtype="<f4"))),
+            _pb_const_tensor_node("c_f16", "f16_c", _pb_tensor_fp16("", cci_f16_bias)),
+            _pb_const_tensor_node("c_sh", "sh_i64", _pb_tensor_i64("", [1, 8, 8])),
+            _pb_node("Identity", "id_x", ["x"], ["x_id"]),
+            _pb_cast_node("cast_x", "x_id", "x_c", ONNX_FLOAT16),
+            _pb_node("Identity", "id_f32", ["f32_c"], ["f32_c_id"]),
+            _pb_cast_node("cast_f32c", "f32_c_id", "f16_gain", ONNX_FLOAT16),
+            _pb_cast_node("cast_f32init", "f32_scale", "f16_scale", ONNX_FLOAT16),
+            _pb_node("Identity", "id_f16c", ["f16_c"], ["f16_c_id"]),
+            _pb_cast_node("cast_f16c", "f16_c_id", "f16_bias", ONNX_FLOAT16),
+            _pb_node("Mul", "mul1", ["x_c", "f16_scale"], ["h1"]),
+            _pb_node("Add", "add1", ["h1", "f16_bias"], ["h2"]),
+            _pb_node("Mul", "mul2", ["h2", "f16_gain"], ["h3"]),
+            _pb_node("Identity", "id_sh", ["sh_i64"], ["sh_id"]),
+            _pb_cast_node("cast_sh", "sh_id", "sh_c", ONNX_INT64),
+            _pb_node("Reshape", "rsh", ["h3", "sh_c"], ["y"]),
+        ],
+        extra_initializers=[_pb_tensor_f32("f32_scale", cci_f32_scale)],
+        opset=20,
+    )
+    run_and_record(
+        "M17B Constant/Identity/Cast (FP16/F32->FP16/INT64) [1,2,4,8]->[1,8,8]",
+        m_cci,
+        [("x", cci_x)],
+        [1, 8, 8],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        validate_hwx=True,
+    )
+
+    # 13b. Shape (incl. opset 15 start/end) + static INT64 shape-graph ops
+    #      (Gather, Slice, Unsqueeze, Squeeze, Concat, Reshape, Add, Sub, Mul, Div, Expand)
+    #      driving runtime Reshape, Expand, and Slice (1 test)
+    sg_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 4, 2, 8)))
+    sg_cls = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 1, 8)))
+    m_shape_graph = _pb_model(
+        "m17b_shape_int64_graph",
+        [("x", [1, 4, 2, 8]), ("cls", [1, 1, 8])],
+        [("y", [1, 6, 8])],
+        [
+            _pb_node("Shape", "sh_all", ["x"], ["s_full"]),
+            _pb_node("Shape", "sh_mid", ["x"], ["s_mid"], [_pb_attr_int("start", 1), _pb_attr_int("end", 3)]),
+            _pb_node("Gather", "g_b", ["s_full", "c0"], ["dim_b"], [_pb_attr_int("axis", 0)]),
+            _pb_node("Gather", "g_c", ["s_mid", "c0"], ["dim_c"], [_pb_attr_int("axis", 0)]),
+            _pb_node("Gather", "g_h", ["s_mid", "c1"], ["dim_h"], [_pb_attr_int("axis", 0)]),
+            _pb_node("Mul", "mul_ch", ["dim_c", "dim_h"], ["ch_prod"]),        # 4 * 2 = 8
+            _pb_node("Add", "add_ch", ["ch_prod", "c2"], ["ch_p2"]),           # 10
+            _pb_node("Sub", "sub_ch", ["ch_p2", "c2"], ["ch_back"]),           # 8
+            _pb_node("Div", "div_ch", ["ch_back", "c1"], ["ch_final"]),        # 8
+            _pb_node("Sub", "sub_sl", ["ch_final", "c2"], ["sl_end_s"]),       # 6
+            _pb_node("Unsqueeze", "unsq_b", ["dim_b", "ax0"], ["b_1d"]),       # [1]
+            _pb_node("Expand", "exp_b", ["b_1d", "two_arr"], ["b_2d"]),        # [1, 1]
+            _pb_node("Slice", "sl_b", ["b_2d", "zero_arr", "one_arr"], ["b_sl"]),  # [1]
+            _pb_node("Unsqueeze", "unsq_ch", ["ch_final", "ax0"], ["ch_1d"]),  # [8]
+            _pb_node("Reshape", "rsh_ch", ["ch_1d", "sh_1_1"], ["ch_2d"]),     # [[8]]
+            _pb_node("Squeeze", "sq_ch", ["ch_2d", "ax0"], ["ch_1d_ok"]),      # [8]
+            _pb_node("Slice", "sl_w", ["s_full", "three_arr", "four_arr"], ["w_1d"]),  # [8]
+            _pb_node("Concat", "cat_sh", ["b_sl", "ch_1d_ok", "w_1d"], ["target_sh"], [_pb_attr_int("axis", 0)]),
+            _pb_node("Unsqueeze", "unsq_end", ["sl_end_s", "ax0"], ["sl_end"]),  # [6]
+            # Drive runtime Reshape, Expand, and Slice from computed INT64 tensors:
+            _pb_node("Reshape", "rsh_x", ["x", "target_sh"], ["x3"]),
+            _pb_node("Expand", "exp_cls", ["cls", "target_sh"], ["cls_exp"]),
+            _pb_node("Add", "add_xc", ["x3", "cls_exp"], ["xc"]),
+            _pb_node("Slice", "sl_out", ["xc", "zero_arr", "sl_end", "one_arr", "one_arr"], ["y"]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("c0", [0], dims=[]),
+            _pb_tensor_i64("c1", [1], dims=[]),
+            _pb_tensor_i64("c2", [2], dims=[]),
+            _pb_tensor_i64("ax0", [0]),
+            _pb_tensor_i64("zero_arr", [0]),
+            _pb_tensor_i64("one_arr", [1]),
+            _pb_tensor_i64("two_arr", [2]),
+            _pb_tensor_i64("three_arr", [3]),
+            _pb_tensor_i64("four_arr", [4]),
+            _pb_tensor_i64("sh_1_1", [1, 1]),
+        ],
+        opset=20,
+    )
+    run_and_record(
+        "M17B Shape(start/end) + static INT64 graph -> Reshape/Expand/Slice [1,4,2,8]->[1,6,8]",
+        m_shape_graph,
+        [("x", sg_x), ("cls", sg_cls)],
+        [1, 6, 8],
+        max_ulp_limit=1,
+        validate_hwx=True,
+    )
+
+    # 13c. ConstantOfShape: explicit FP16/FLOAT32/INT64 values AND omitted default FLOAT32 0.0f (2 tests)
+    cos_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 4, 8)))
+    m_cos_explicit = _pb_model(
+        "m17b_cos_explicit",
+        [("x", [1, 4, 8])],
+        [("y", [1, 4, 8])],
+        [
+            _pb_node("Shape", "sh_x", ["x"], ["x_sh"]),
+            _pb_node(
+                "ConstantOfShape",
+                "cos_i64",
+                ["one_arr"],
+                ["i64_one"],
+                [_pb_attr_tensor("value", _pb_tensor_i64("", [1]))],
+            ),
+            _pb_node("Mul", "sh_mul", ["x_sh", "i64_one"], ["sh_ok"]),
+            _pb_node(
+                "ConstantOfShape",
+                "cos_f16",
+                ["sh_ok"],
+                ["c_add"],
+                [_pb_attr_tensor("value", _pb_tensor_fp16("", np.array([0.25], dtype="<f2")))],
+            ),
+            _pb_node(
+                "ConstantOfShape",
+                "cos_f32",
+                ["sh_ok"],
+                ["c_mul_f32"],
+                [_pb_attr_tensor("value", _pb_tensor_f32("", np.array([0.5], dtype="<f4")))],
+            ),
+            _pb_cast_node("cast_f32", "c_mul_f32", "c_mul", ONNX_FLOAT16),
+            _pb_node("Mul", "m0", ["x", "c_mul"], ["h0"]),
+            _pb_node("Add", "a0", ["h0", "c_add"], ["y"]),
+        ],
+        extra_initializers=[_pb_tensor_i64("one_arr", [1])],
+        opset=20,
+    )
+    run_and_record(
+        "M17B ConstantOfShape explicit INT64/FP16/F32->FP16 [1,4,8]",
+        m_cos_explicit,
+        [("x", cos_x)],
+        [1, 4, 8],
+        max_ulp_limit=1,
+        validate_hwx=True,
+    )
+
+    m_cos_default = _pb_model(
+        "m17b_cos_default_f32_zero",
+        [("x", [1, 4, 8])],
+        [("y", [1, 4, 8])],
+        [
+            _pb_node("Shape", "sh_x", ["x"], ["x_sh"]),
+            _pb_node("ConstantOfShape", "cos_def", ["x_sh"], ["zeros_f32"]),
+            _pb_cast_node("cast_z", "zeros_f32", "zeros_f16", ONNX_FLOAT16),
+            _pb_node("Add", "a0", ["x", "zeros_f16"], ["y"]),
+        ],
+        opset=20,
+    )
+    run_and_record(
+        "M17B ConstantOfShape omitted value (default F32 0.0f->FP16) [1,4,8]",
+        m_cos_default,
+        [("x", cos_x)],
+        [1, 4, 8],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    # 13d. Compile-time FP16 constant folding feeding runtime ops (1 test)
+    cf_x17 = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(1, 8, 16)))
+    cf_w_raw = _canon_ne_norm(rng.uniform(-0.3, 0.3, size=(32, 16)))
+    cf_b_seed = _canon_ne_norm(rng.uniform(-0.4, 0.4, size=(1, 1, 32)))
+    m_cfold = _pb_model(
+        "m17b_fp16_const_fold",
+        [("x", [1, 8, 16])],
+        [("y", [1, 8, 32])],
+        [
+            _pb_const_tensor_node("c_64", "f16_64", _pb_tensor_fp16("", np.array([[64.0]], dtype="<f2"))),
+            _pb_const_tensor_node("c_1", "f16_1", _pb_tensor_fp16("", np.array([[1.0]], dtype="<f2"))),
+            _pb_node("Transpose", "tr_w", ["w_raw"], ["w_t"], [_pb_attr_ints("perm", [1, 0])]),
+            _pb_node("Sqrt", "sqrt_64", ["f16_64"], ["s8"]),
+            _pb_node("Div", "inv_s8", ["f16_1", "s8"], ["scale"]),
+            _pb_node("Expand", "exp_b", ["b_seed", "exp_sh"], ["b_exp"]),
+            _pb_node("Neg", "neg_b", ["b_exp"], ["b_neg"]),
+            _pb_node("Relu", "relu_b", ["b_neg"], ["b_folded"]),
+            _pb_node("MatMul", "mm", ["x", "w_t"], ["h1"]),
+            _pb_node("Mul", "mul_s", ["h1", "scale"], ["h2"]),
+            _pb_node("Add", "add_b", ["h2", "b_folded"], ["y"]),
+        ],
+        initializers=[("w_raw", cf_w_raw), ("b_seed", cf_b_seed)],
+        extra_initializers=[_pb_tensor_i64("exp_sh", [1, 8, 32])],
+        opset=20,
+    )
+    run_and_record(
+        "M17B FP16 constant folding (Transpose/Sqrt/Div/Expand/Neg/Relu) -> MatMul+Mul+Add",
+        m_cfold,
+        [("x", cf_x17)],
+        [1, 8, 32],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        validate_hwx=True,
+    )
+
+    # 13e. Erf (4D/3D/2D + standard Erf-GELU) and Pow across all 6 supported exponents (10 tests)
+    for erf_desc, erf_sh in [
+        ("4D [1,4,2,8]", [1, 4, 2, 8]),
+        ("3D [1,4,8]", [1, 4, 8]),
+        ("2D [4,8]", [4, 8]),
+    ]:
+        ex = _canon_ne_norm(rng.uniform(-3.0, 3.0, size=erf_sh))
+        m_erf = _pb_model(
+            "m17b_erf",
+            [("x", erf_sh)],
+            [("y", erf_sh)],
+            [_pb_node("Erf", "erf0", ["x"], ["y"])],
+            opset=20,
+        )
+        run_and_record(
+            f"M17B Erf {erf_desc}",
+            m_erf,
+            [("x", ex)],
+            erf_sh,
+            max_abs_limit=3e-3,
+            rmse_limit=1e-3,
+            validate_hwx=True,
+        )
+
+    gelu_x = _canon_ne_norm(rng.uniform(-3.0, 3.0, size=(1, 16, 32)))
+    m_erf_gelu = _pb_model(
+        "m17b_erf_gelu",
+        [("x", [1, 16, 32])],
+        [("y", [1, 16, 32])],
+        [
+            _pb_const_tensor_node("c_two", "f16_two", _pb_tensor_fp16("", np.array([[2.0]], dtype="<f2"))),
+            _pb_const_tensor_node("c_one", "f16_one", _pb_tensor_fp16("", np.array([[1.0]], dtype="<f2"))),
+            _pb_const_tensor_node("c_half", "f16_half", _pb_tensor_fp16("", np.array([[0.5]], dtype="<f2"))),
+            _pb_node("Sqrt", "sqrt_two", ["f16_two"], ["s_two"]),
+            _pb_node("Div", "g_div", ["x", "s_two"], ["g_in"]),
+            _pb_node("Erf", "g_erf", ["g_in"], ["e_out"]),
+            _pb_node("Add", "g_add1", ["e_out", "f16_one"], ["ep1"]),
+            _pb_node("Mul", "g_m1", ["x", "ep1"], ["xep1"]),
+            _pb_node("Mul", "g_m2", ["xep1", "f16_half"], ["y"]),
+        ],
+        opset=20,
+    )
+    run_and_record(
+        "M17B Erf-GELU 0.5*x*(1+Erf(x/sqrt(2))) [1,16,32]",
+        m_erf_gelu,
+        [("x", gelu_x)],
+        [1, 16, 32],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        validate_hwx=True,
+    )
+
+    pow_specs = [
+        ("exp=2", 2.0, [1, 4, 8], (-2.0, 2.0), False, False, 1e-2, 3e-3),
+        ("exp=1 (alias+Relu)", 1.0, [1, 4, 2, 8], (-3.0, 3.0), True, True, None, None),
+        ("exp=0.5", 0.5, [1, 4, 8], (0.25, 4.0), False, False, 1e-2, 3e-3),
+        ("exp=-0.5", -0.5, [1, 4, 8], (0.25, 4.0), False, False, 1e-2, 3e-3),
+        ("exp=-1", -1.0, [4, 8], (0.25, 4.0), False, False, 2e-2, 5e-3),
+        ("exp=3", 3.0, [1, 4, 8], (-2.0, 2.0), False, False, 3e-2, 1e-2),
+    ]
+    for p_desc, p_exp, p_sh, (p_lo, p_hi), p_add_relu, p_exact, p_abs, p_rmse in pow_specs:
+        px = _canon_ne_norm(rng.uniform(p_lo, p_hi, size=p_sh))
+        p_nodes = (
+            [_pb_node("Pow", "pow0", ["x", "e"], ["h0"]), _pb_node("Relu", "r0", ["h0"], ["y"])]
+            if p_add_relu
+            else [_pb_node("Pow", "pow0", ["x", "e"], ["y"])]
+        )
+        m_pow = _pb_model(
+            "m17b_pow",
+            [("x", p_sh)],
+            [("y", p_sh)],
+            p_nodes,
+            initializers=[("e", _canon_ne_norm(np.array(p_exp, dtype="<f2")))],
+            opset=20,
+        )
+        run_and_record(
+            f"M17B Pow {p_desc} {p_sh}",
+            m_pow,
+            [("x", px)],
+            p_sh,
+            bit_exact=p_exact,
+            max_abs_limit=p_abs,
+            rmse_limit=p_rmse,
+            validate_hwx=True,
+        )
+
+    # 13f. Runtime FP16 Expand (no-op, 3D CLS/broadcast, 4D multi-axis) (3 tests)
+    exp0_x = _canon_ne_norm(rng.uniform(-3.0, 3.0, size=(1, 4, 8)))
+    m_exp0 = _pb_model(
+        "m17b_expand_noop",
+        [("x", [1, 4, 8])],
+        [("y", [1, 4, 8])],
+        [
+            _pb_node("Expand", "exp0", ["x", "sh"], ["h"]),
+            _pb_node("Relu", "r0", ["h"], ["y"]),
+        ],
+        extra_initializers=[_pb_tensor_i64("sh", [1, 4, 8])],
+        opset=20,
+    )
+    run_and_record(
+        "M17B Expand no-op -> Relu [1,4,8]",
+        m_exp0,
+        [("x", exp0_x)],
+        [1, 4, 8],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    for e_desc, e_in_sh, e_out_sh in [
+        ("3D [1,1,32]->[1,16,32]", [1, 1, 32], [1, 16, 32]),
+        ("4D [1,1,1,8]->[1,2,3,8]", [1, 1, 1, 8], [1, 2, 3, 8]),
+    ]:
+        ex = _canon_ne_norm(rng.uniform(-3.0, 3.0, size=e_in_sh))
+        m_exp = _pb_model(
+            "m17b_expand_rt",
+            [("x", e_in_sh)],
+            [("y", e_out_sh)],
+            [_pb_node("Expand", "exp0", ["x", "sh"], ["y"])],
+            extra_initializers=[_pb_tensor_i64("sh", e_out_sh)],
+            opset=20,
+        )
+        run_and_record(
+            f"M17B Runtime FP16 Expand {e_desc}",
+            m_exp,
+            [("x", ex)],
+            e_out_sh,
+            bit_exact=True,
+            validate_hwx=True,
+        )
+
+    # 13g. Activation Gather (CLS extraction, neg index/axis, 1D indices) & disjointness from palettized Gather (5 tests)
+    gather_cases = [
+        ("CLS axis=1 idx=0 [1,16,32]->[1,32]", [1, 16, 32], [1, 32], 1, [0], []),
+        ("4D neg axis=-2 idx=-1 [1,2,4,8]->[1,2,8]", [1, 2, 4, 8], [1, 2, 8], -2, [-1], []),
+        ("1D contiguous [1,2,3] [1,6,8]->[1,3,8]", [1, 6, 8], [1, 3, 8], 1, [1, 2, 3], [3]),
+        ("1D non-contiguous [4,0,-1] [1,6,8]->[1,3,8]", [1, 6, 8], [1, 3, 8], 1, [4, 0, -1], [3]),
+    ]
+    for g_desc, g_in_sh, g_out_sh, g_ax, g_idx, g_idx_dims in gather_cases:
+        gx = _canon_ne_norm(rng.uniform(-3.0, 3.0, size=g_in_sh))
+        m_gact = _pb_model(
+            "m17b_gather_act",
+            [("x", g_in_sh)],
+            [("y", g_out_sh)],
+            [_pb_node("Gather", "g0", ["x", "idx"], ["y"], [_pb_attr_int("axis", g_ax)])],
+            extra_initializers=[_pb_tensor_i64("idx", g_idx, dims=g_idx_dims)],
+            opset=20,
+        )
+        run_and_record(
+            f"M17B Activation Gather {g_desc}",
+            m_gact,
+            [("x", gx)],
+            g_out_sh,
+            bit_exact=True,
+            validate_hwx=True,
+        )
+
+    # Disjointness: palettized pal4 weight Gather (Conv 1x1) + activation Gather (CLS) in the same graph
+    pal_w_raw = rng.uniform(-0.3, 0.3, size=(16, 16, 1, 1)).astype(np.float32)
+    pal_cb, pal_idx_u8 = _palettize_k(pal_w_raw, 16)
+    pal_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, size=(1, 16, 1, 32)))
+    m_pal_act_gather = _pb_model(
+        "m17b_pal_and_act_gather",
+        [("x", [1, 16, 1, 32])],
+        [("y", [1, 16])],
+        [
+            _pb_cast_i64_node("cast_idx", "w_idx_u4", "w_idx_i64"),
+            _pb_gather_node("pal_gather", "w_cb", "w_idx_i64", "w_fp16", axis=0),
+            _pb_node(
+                "Conv",
+                "c0",
+                ["x", "w_fp16"],
+                ["h4d"],
+                [_pb_attr_ints("kernel_shape", [1, 1]), _pb_attr_ints("strides", [1, 1])],
+            ),
+            _pb_node("Reshape", "rsh3", ["h4d", "sh3"], ["h3d"]),
+            _pb_node("Transpose", "tr3", ["h3d"], ["tok"], [_pb_attr_ints("perm", [0, 2, 1])]),
+            _pb_node("Gather", "act_gather_cls", ["tok", "cls_idx"], ["y"], [_pb_attr_int("axis", 1)]),
+        ],
+        initializers=[("w_cb", pal_cb)],
+        extra_initializers=[
+            _pb_tensor_quant_raw("w_idx_u4", ONNX_UINT4, [16, 16, 1, 1], _pack_4bit_nibbles(pal_idx_u8)),
+            _pb_tensor_i64("sh3", [1, 16, 32]),
+            _pb_tensor_i64("cls_idx", [0], dims=[]),
+        ],
+        opset=21,
+    )
+    run_and_record(
+        "M17B Palettized Gather (pal4 Conv) + Activation Gather (CLS) disjointness",
+        m_pal_act_gather,
+        [("x", pal_x)],
+        [1, 16],
+        max_abs_limit=1e-2,
+        rmse_limit=3e-3,
+        validate_hwx=True,
+    )
+
+    # 13h. Patchify 2D Conv: 4x4 s=4, 8x8 s=8, 16x16 s=16 with & without bias (6 tests)
+    patchify_specs = [
+        ("4x4 s=4 +bias", 4, [1, 3, 16, 16], [16, 3, 4, 4], True, [1, 16, 4, 4]),
+        ("4x4 s=4 nobias", 4, [1, 3, 16, 16], [16, 3, 4, 4], False, [1, 16, 4, 4]),
+        ("8x8 s=8 +bias", 8, [1, 3, 16, 16], [16, 3, 8, 8], True, [1, 16, 2, 2]),
+        ("8x8 s=8 nobias", 8, [1, 3, 16, 16], [16, 3, 8, 8], False, [1, 16, 2, 2]),
+        ("16x16 s=16 +bias", 16, [1, 3, 32, 32], [16, 3, 16, 16], True, [1, 16, 2, 2]),
+        ("16x16 s=16 nobias", 16, [1, 3, 32, 32], [16, 3, 16, 16], False, [1, 16, 2, 2]),
+    ]
+    for pt_desc, pt_k, pt_xsh, pt_wsh, pt_bias, pt_ysh in patchify_specs:
+        pt_x = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=pt_xsh))
+        pt_w = _canon_ne_norm(rng.uniform(-0.15, 0.15, size=pt_wsh))
+        pt_inits: List[Tuple[str, np.ndarray]] = [("w", pt_w)]
+        pt_ins = ["x", "w"]
+        if pt_bias:
+            pt_inits.append(("b", _canon_ne_norm(rng.uniform(-0.2, 0.2, size=(pt_wsh[0],)))))
+            pt_ins.append("b")
+        m_patch = _pb_model(
+            f"m17b_patchify_{pt_k}",
+            [("x", pt_xsh)],
+            [("y", pt_ysh)],
+            [
+                _pb_node(
+                    "Conv",
+                    "patch_c",
+                    pt_ins,
+                    ["y"],
+                    [
+                        _pb_attr_ints("kernel_shape", [pt_k, pt_k]),
+                        _pb_attr_ints("strides", [pt_k, pt_k]),
+                        _pb_attr_ints("pads", [0, 0, 0, 0]),
+                    ],
+                )
+            ],
+            initializers=pt_inits,
+            opset=20,
+        )
+        run_and_record(
+            f"M17B Patchify 2D Conv {pt_desc} {pt_xsh}->{pt_ysh}",
+            m_patch,
+            [("x", pt_x)],
+            pt_ysh,
+            max_abs_limit=3e-2,
+            rmse_limit=1e-2,
+            validate_hwx=True,
+        )
+
+    # 13i. Chunked 3D transpose (M>128, e.g. 197), non-32-aligned W flatten,
+    #      and arbitrary-rank Unsqueeze/Squeeze/Split (4 tests)
+    for tr_desc, tr_in_sh, tr_out_sh in [
+        ("M=197 [1,197,64]->[1,64,197]", [1, 197, 64], [1, 64, 197]),
+        ("M=192,K=197 [1,192,197]->[1,197,192]", [1, 192, 197], [1, 197, 192]),
+    ]:
+        tx = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=tr_in_sh))
+        m_tr3 = _pb_model(
+            "m17b_chunk_tr3d",
+            [("x", tr_in_sh)],
+            [("y", tr_out_sh)],
+            [_pb_node("Transpose", "tr0", ["x"], ["y"], [_pb_attr_ints("perm", [0, 2, 1])])],
+            opset=20,
+        )
+        run_and_record(
+            f"M17B Chunked 3D Transpose {tr_desc}",
+            m_tr3,
+            [("x", tx)],
+            tr_out_sh,
+            bit_exact=True,
+            validate_hwx=True,
+        )
+
+    flat_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 32, 14, 14)))
+    m_flat_tr = _pb_model(
+        "m17b_non32_flatten_tr",
+        [("x", [1, 32, 14, 14])],
+        [("y", [1, 196, 32])],
+        [
+            _pb_node("Reshape", "rsh", ["x", "sh3"], ["h3"]),
+            _pb_node("Transpose", "tr", ["h3"], ["y"], [_pb_attr_ints("perm", [0, 2, 1])]),
+        ],
+        extra_initializers=[_pb_tensor_i64("sh3", [1, 32, 196])],
+        opset=20,
+    )
+    run_and_record(
+        "M17B Non-32-aligned W flatten [1,32,14,14]->[1,32,196]->[1,196,32]",
+        m_flat_tr,
+        [("x", flat_x)],
+        [1, 196, 32],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    # Arbitrary-rank 5D Unsqueeze -> Squeeze -> Split
+    ar_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 6, 4, 8)))
+    m_ar5 = _pb_model(
+        "m17b_arb_rank_unsq_sq_split",
+        [("x", [1, 6, 4, 8])],
+        [("y0", [1, 3, 4, 8]), ("y1", [1, 3, 4, 8])],
+        [
+            _pb_node("Unsqueeze", "unsq5", ["x", "ax0"], ["x5"]),
+            _pb_node("Squeeze", "sq4", ["x5", "ax0"], ["x4"]),
+            _pb_node("Split", "sp4", ["x4"], ["y0", "y1"], [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 2)]),
+        ],
+        extra_initializers=[_pb_tensor_i64("ax0", [0])],
+        opset=20,
+    )
+    run_and_record_multi(
+        "M17B Arbitrary-rank 5D Unsqueeze -> Squeeze -> Split [1,6,4,8]->2x[1,3,4,8]",
+        m_ar5,
+        [("x", ar_x)],
+        [[1, 3, 4, 8], [1, 3, 4, 8]],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    # 13j. 5D QKV unpack view-chain collapsing (Gather + 5D Identity, and Split+Squeeze) (2 tests)
+    qkv5_x = _canon_ne_norm(rng.uniform(-2.0, 2.0, size=(1, 16, 576)))
+    m_qkv5_gather = _pb_model(
+        "m17b_qkv5_gather",
+        [("x", [1, 16, 576])],
+        [("q", [1, 3, 16, 64]), ("k", [1, 3, 16, 64]), ("v", [1, 3, 16, 64])],
+        [
+            _pb_node("Reshape", "r5", ["x", "sh5"], ["h5"]),
+            _pb_node("Transpose", "t5", ["h5"], ["p5"], [_pb_attr_ints("perm", [2, 0, 3, 1, 4])]),
+            _pb_node("Identity", "id5", ["p5"], ["p5_id"]),
+            _pb_node("Gather", "gq", ["p5_id", "i0"], ["q"], [_pb_attr_int("axis", 0)]),
+            _pb_node("Gather", "gk", ["p5_id", "i1"], ["k"], [_pb_attr_int("axis", 0)]),
+            _pb_node("Gather", "gv", ["p5_id", "i2"], ["v"], [_pb_attr_int("axis", 0)]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("sh5", [1, 16, 3, 3, 64]),
+            _pb_tensor_i64("i0", [0], dims=[]),
+            _pb_tensor_i64("i1", [1], dims=[]),
+            _pb_tensor_i64("i2", [2], dims=[]),
+        ],
+        opset=20,
+    )
+    run_and_record_multi(
+        "M17B 5D QKV unpack Reshape->Transpose->Identity->3xGather [1,16,576]->3x[1,3,16,64]",
+        m_qkv5_gather,
+        [("x", qkv5_x)],
+        [[1, 3, 16, 64], [1, 3, 16, 64], [1, 3, 16, 64]],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    m_qkv5_split = _pb_model(
+        "m17b_qkv5_split_squeeze",
+        [("x", [1, 16, 576])],
+        [("q", [1, 3, 16, 64]), ("k", [1, 3, 16, 64]), ("v", [1, 3, 16, 64])],
+        [
+            _pb_node("Reshape", "r5", ["x", "sh5"], ["h5"]),
+            _pb_node("Transpose", "t5", ["h5"], ["p5"], [_pb_attr_ints("perm", [2, 0, 3, 1, 4])]),
+            _pb_node("Split", "sp5", ["p5"], ["q5", "k5", "v5"], [_pb_attr_int("axis", 0), _pb_attr_int("num_outputs", 3)]),
+            _pb_node("Squeeze", "sq_q", ["q5", "ax0"], ["q"]),
+            _pb_node("Squeeze", "sq_k", ["k5", "ax0"], ["k"]),
+            _pb_node("Squeeze", "sq_v", ["v5", "ax0"], ["v"]),
+        ],
+        extra_initializers=[
+            _pb_tensor_i64("sh5", [1, 16, 3, 3, 64]),
+            _pb_tensor_i64("ax0", [0]),
+        ],
+        opset=20,
+    )
+    run_and_record_multi(
+        "M17B 5D QKV unpack Reshape->Transpose->Split->3xSqueeze [1,16,576]->3x[1,3,16,64]",
+        m_qkv5_split,
+        [("x", qkv5_x)],
+        [[1, 3, 16, 64], [1, 3, 16, 64], [1, 3, 16, 64]],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    # 13k. Selective 0-ULP channels-first lifting: large MatMul, Erf-GELU MLP, and raw tokens-first 1-block ViT (3 tests)
+    # 13k-1. Large static-weight MatMul([1, 140, 64], const [64, 160]) -> lifted to 1x1 Conv (ne_matmul=0, conv>=1)
+    lm_x = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(1, 140, 64)))
+    lm_w = _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(64, 160)))
+    m_lift_mm = _pb_model(
+        "m17b_lift_matmul_large",
+        [("x", [1, 140, 64])],
+        [("y", [1, 140, 160])],
+        [_pb_node("MatMul", "mm_large", ["x", "w"], ["y"])],
+        initializers=[("w", lm_w)],
+        opset=20,
+    )
+    run_and_record(
+        "M17B Selective Lift MatMul [1,140,64]@[64,160] (S>128, F>128)",
+        m_lift_mm,
+        [("x", lm_x)],
+        [1, 140, 160],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        expect_constants=False,
+        check_tasks=_assert_lifted_conv_only,
+    )
+
+    # 13k-2. Tokens-first MLP with Erf-GELU: MatMul+Add -> Erf-GELU -> MatMul+Add (ne_matmul=0, conv>=2)
+    mlp_s, mlp_d, mlp_f = 140, 64, 160
+    mlp_x = _canon_ne_norm(rng.uniform(-0.5, 0.5, size=(1, mlp_s, mlp_d)))
+    m_lift_mlp = _pb_model(
+        "m17b_lift_mlp_erf_gelu",
+        [("x", [1, mlp_s, mlp_d])],
+        [("y", [1, mlp_s, mlp_d])],
+        [
+            _pb_node("MatMul", "mm_fc1", ["x", "w1"], ["fc1_mm"]),
+            _pb_node("Add", "add_b1", ["fc1_mm", "b1"], ["fc1"]),
+            _pb_const_tensor_node("c_two", "f16_two", _pb_tensor_fp16("", np.array([[2.0]], dtype="<f2"))),
+            _pb_const_tensor_node("c_one", "f16_one", _pb_tensor_fp16("", np.array([[1.0]], dtype="<f2"))),
+            _pb_const_tensor_node("c_half", "f16_half", _pb_tensor_fp16("", np.array([[0.5]], dtype="<f2"))),
+            _pb_node("Sqrt", "sqrt_two", ["f16_two"], ["s_two"]),
+            _pb_node("Div", "g_div", ["fc1", "s_two"], ["g_in"]),
+            _pb_node("Erf", "g_erf", ["g_in"], ["g_e"]),
+            _pb_node("Add", "g_add1", ["g_e", "f16_one"], ["g_p1"]),
+            _pb_node("Mul", "g_m1", ["fc1", "g_p1"], ["g_xp1"]),
+            _pb_node("Mul", "g_m2", ["g_xp1", "f16_half"], ["mlp_act"]),
+            _pb_node("MatMul", "mm_fc2", ["mlp_act", "w2"], ["fc2_mm"]),
+            _pb_node("Add", "add_b2", ["fc2_mm", "b2"], ["y"]),
+        ],
+        initializers=[
+            ("w1", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(mlp_d, mlp_f)))),
+            ("b1", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(mlp_f,)))),
+            ("w2", _canon_ne_norm(rng.uniform(-0.15, 0.15, size=(mlp_f, mlp_d)))),
+            ("b2", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(mlp_d,)))),
+        ],
+        opset=20,
+    )
+
+    def _assert_lifted_mlp(t: Dict[str, int]) -> None:
+        assert t.get("ne_matmul", 0) == 0 and t.get("conv", 0) >= 2, (
+            f"expected lifted MLP (ne_matmul=0, conv>=2), got {t}"
+        )
+
+    run_and_record(
+        f"M17B Selective Lift MLP MatMul+Add->Erf-GELU->MatMul+Add [1,{mlp_s},{mlp_d}]->{mlp_f}->{mlp_d}",
+        m_lift_mlp,
+        [("x", mlp_x)],
+        [1, mlp_s, mlp_d],
+        max_abs_limit=2e-2,
+        rmse_limit=5e-3,
+        check_tasks=_assert_lifted_mlp,
+    )
+
+    # 13k-3. Full raw tokens-first 1-block ViT [1, 3, 64, 64] -> [1, 16]:
+    #   Conv 8x8 s=8 -> [1, 64, 8, 8] -> Shape-driven flatten [1, 64, 64] -> Transpose [1, 64, 64] ->
+    #   CLS Expand+Concat [1, 65, 64] -> F32->FP16 pos_embed -> LN1 -> QKV MatMul(Transpose(W))+Add ->
+    #   5D QKV unpack -> dynamic scaled dot-product attn -> Proj+res -> LN2 -> FC1+Erf-GELU+FC2+res ->
+    #   Final LN -> CLS Gather(axis=1,idx=0) -> Gemm head.
+    vt_d, vt_h, vt_dh, vt_tok, vt_mlp, vt_cls = 64, 2, 32, 65, 128, 16
+    vt_x = _canon_ne_norm(rng.uniform(-0.8, 0.8, size=(1, 3, 64, 64)))
+    vt_pos_f32 = rng.uniform(-0.1, 0.1, size=(1, vt_tok, vt_d)).astype("<f4")
+    vt_inits = [
+        ("w_patch", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(vt_d, 3, 8, 8)))),
+        ("b_patch", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(vt_d,)))),
+        ("cls_tok", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(1, 1, vt_d)))),
+        ("ln1_g", _canon_ne_norm(rng.uniform(0.8, 1.2, size=(vt_d,)))),
+        ("ln1_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(vt_d,)))),
+        ("w_qkv_raw", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(3 * vt_d, vt_d)))),
+        ("b_qkv", _canon_ne_norm(rng.uniform(-0.05, 0.05, size=(3 * vt_d,)))),
+        ("w_proj_raw", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(vt_d, vt_d)))),
+        ("b_proj", _canon_ne_norm(rng.uniform(-0.05, 0.05, size=(vt_d,)))),
+        ("ln2_g", _canon_ne_norm(rng.uniform(0.8, 1.2, size=(vt_d,)))),
+        ("ln2_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(vt_d,)))),
+        ("w_fc1_raw", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(vt_mlp, vt_d)))),
+        ("b_fc1", _canon_ne_norm(rng.uniform(-0.05, 0.05, size=(vt_mlp,)))),
+        ("w_fc2_raw", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(vt_d, vt_mlp)))),
+        ("b_fc2", _canon_ne_norm(rng.uniform(-0.05, 0.05, size=(vt_d,)))),
+        ("lnf_g", _canon_ne_norm(rng.uniform(0.8, 1.2, size=(vt_d,)))),
+        ("lnf_b", _canon_ne_norm(rng.uniform(-0.1, 0.1, size=(vt_d,)))),
+        ("w_head", _canon_ne_norm(rng.uniform(-0.12, 0.12, size=(vt_cls, vt_d)))),
+        ("b_head", _canon_ne_norm(rng.uniform(-0.05, 0.05, size=(vt_cls,)))),
+    ]
+    vt_extra = [
+        _pb_tensor_f32("pos_f32", vt_pos_f32),
+        _pb_tensor_i64("i0", [0], dims=[]),
+        _pb_tensor_i64("i1", [1], dims=[]),
+        _pb_tensor_i64("i2", [2], dims=[]),
+        _pb_tensor_i64("ax0", [0]),
+        _pb_tensor_i64("cls_exp_sh", [1, 1, vt_d]),
+        _pb_tensor_i64("sh_qkv5", [1, vt_tok, 3, vt_h, vt_dh]),
+        _pb_tensor_i64("sh_merge", [1, vt_tok, vt_d]),
+    ]
+    vt_nodes = [
+        _pb_node(
+            "Conv",
+            "patch_conv",
+            ["x", "w_patch", "b_patch"],
+            ["p4d"],
+            [
+                _pb_attr_ints("kernel_shape", [8, 8]),
+                _pb_attr_ints("strides", [8, 8]),
+                _pb_attr_ints("pads", [0, 0, 0, 0]),
+            ],
+        ),
+        _pb_node("Shape", "p_sh_bc", ["p4d"], ["sh_bc"], [_pb_attr_int("start", 0), _pb_attr_int("end", 2)]),
+        _pb_node("Shape", "p_sh_hw", ["p4d"], ["sh_hw"], [_pb_attr_int("start", 2), _pb_attr_int("end", 4)]),
+        _pb_node("Gather", "p_h", ["sh_hw", "i0"], ["dim_ph"], [_pb_attr_int("axis", 0)]),
+        _pb_node("Gather", "p_w", ["sh_hw", "i1"], ["dim_pw"], [_pb_attr_int("axis", 0)]),
+        _pb_node("Mul", "p_hw", ["dim_ph", "dim_pw"], ["dim_s"]),
+        _pb_node("Unsqueeze", "p_s1d", ["dim_s", "ax0"], ["s_1d"]),
+        _pb_node("Concat", "p_flat_sh", ["sh_bc", "s_1d"], ["flat_sh"], [_pb_attr_int("axis", 0)]),
+        _pb_node("Reshape", "patch_flat", ["p4d", "flat_sh"], ["p_flat"]),
+        _pb_node("Transpose", "patch_tr", ["p_flat"], ["tokens"], [_pb_attr_ints("perm", [0, 2, 1])]),
+        _pb_node("Expand", "exp_cls", ["cls_tok", "cls_exp_sh"], ["cls_exp"]),
+        _pb_node("Concat", "cat_cls", ["cls_exp", "tokens"], ["tok_cls"], [_pb_attr_int("axis", 1)]),
+        _pb_cast_node("cast_pos", "pos_f32", "pos_f16", ONNX_FLOAT16),
+        _pb_node("Add", "add_pos", ["tok_cls", "pos_f16"], ["x0"]),
+        _pb_node("LayerNormalization", "ln1", ["x0", "ln1_g", "ln1_b"], ["n1"], [_pb_attr_int("axis", -1), _pb_attr_float("epsilon", 1e-6)]),
+        _pb_node("Transpose", "tr_wqkv", ["w_qkv_raw"], ["w_qkv"], [_pb_attr_ints("perm", [1, 0])]),
+        _pb_node("MatMul", "mm_qkv", ["n1", "w_qkv"], ["qkv_mm"]),
+        _pb_node("Add", "add_qkv", ["qkv_mm", "b_qkv"], ["qkv"]),
+        _pb_node("Reshape", "qkv_r5", ["qkv", "sh_qkv5"], ["qkv5"]),
+        _pb_node("Transpose", "qkv_t5", ["qkv5"], ["qkv5p"], [_pb_attr_ints("perm", [2, 0, 3, 1, 4])]),
+        _pb_node("Gather", "qkv_q", ["qkv5p", "i0"], ["q"], [_pb_attr_int("axis", 0)]),
+        _pb_node("Gather", "qkv_k", ["qkv5p", "i1"], ["k"], [_pb_attr_int("axis", 0)]),
+        _pb_node("Gather", "qkv_v", ["qkv5p", "i2"], ["v"], [_pb_attr_int("axis", 0)]),
+        _pb_const_tensor_node("c_dh", "f16_dh", _pb_tensor_fp16("", np.array([[float(vt_dh)]], dtype="<f2"))),
+        _pb_const_tensor_node("c_one", "f16_one", _pb_tensor_fp16("", np.array([[1.0]], dtype="<f2"))),
+        _pb_node("Sqrt", "sqrt_dh", ["f16_dh"], ["s_dh"]),
+        _pb_node("Div", "inv_sdh", ["f16_one", "s_dh"], ["attn_scale"]),
+        _pb_node("Transpose", "k_t", ["k"], ["kt"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        _pb_node("MatMul", "qk", ["q", "kt"], ["scores_raw"]),
+        _pb_node("Mul", "qk_sc", ["scores_raw", "attn_scale"], ["scores"]),
+        _pb_node("Softmax", "sm", ["scores"], ["probs"], [_pb_attr_int("axis", -1)]),
+        _pb_node("MatMul", "pv", ["probs", "v"], ["ctx4d"]),
+        _pb_node("Transpose", "ctx_tr", ["ctx4d"], ["ctx_t"], [_pb_attr_ints("perm", [0, 2, 1, 3])]),
+        _pb_node("Reshape", "ctx_m", ["ctx_t", "sh_merge"], ["ctx"]),
+        _pb_node("Transpose", "tr_wproj", ["w_proj_raw"], ["w_proj"], [_pb_attr_ints("perm", [1, 0])]),
+        _pb_node("MatMul", "mm_proj", ["ctx", "w_proj"], ["proj_mm"]),
+        _pb_node("Add", "add_proj", ["proj_mm", "b_proj"], ["proj"]),
+        _pb_node("Add", "res1", ["x0", "proj"], ["x1"]),
+        _pb_node("LayerNormalization", "ln2", ["x1", "ln2_g", "ln2_b"], ["n2"], [_pb_attr_int("axis", -1), _pb_attr_float("epsilon", 1e-6)]),
+        _pb_node("Transpose", "tr_wfc1", ["w_fc1_raw"], ["w_fc1"], [_pb_attr_ints("perm", [1, 0])]),
+        _pb_node("MatMul", "mm_fc1", ["n2", "w_fc1"], ["fc1_mm"]),
+        _pb_node("Add", "add_fc1", ["fc1_mm", "b_fc1"], ["fc1"]),
+        _pb_const_tensor_node("c_two", "f16_two", _pb_tensor_fp16("", np.array([[2.0]], dtype="<f2"))),
+        _pb_const_tensor_node("c_half", "f16_half", _pb_tensor_fp16("", np.array([[0.5]], dtype="<f2"))),
+        _pb_node("Sqrt", "sqrt_two", ["f16_two"], ["s_two"]),
+        _pb_node("Div", "gelu_div", ["fc1", "s_two"], ["g_in"]),
+        _pb_node("Erf", "gelu_erf", ["g_in"], ["g_erf"]),
+        _pb_node("Add", "gelu_add1", ["g_erf", "f16_one"], ["g_p1"]),
+        _pb_node("Mul", "gelu_m1", ["fc1", "g_p1"], ["g_xp1"]),
+        _pb_node("Mul", "gelu_m2", ["g_xp1", "f16_half"], ["mlp_act"]),
+        _pb_node("Transpose", "tr_wfc2", ["w_fc2_raw"], ["w_fc2"], [_pb_attr_ints("perm", [1, 0])]),
+        _pb_node("MatMul", "mm_fc2", ["mlp_act", "w_fc2"], ["fc2_mm"]),
+        _pb_node("Add", "add_fc2", ["fc2_mm", "b_fc2"], ["fc2"]),
+        _pb_node("Add", "res2", ["x1", "fc2"], ["x2"]),
+        _pb_node("LayerNormalization", "lnf", ["x2", "lnf_g", "lnf_b"], ["nf"], [_pb_attr_int("axis", -1), _pb_attr_float("epsilon", 1e-6)]),
+        _pb_node("Gather", "cls_out", ["nf", "i0"], ["cls_vec"], [_pb_attr_int("axis", 1)]),
+        _pb_node("Gemm", "head_gemm", ["cls_vec", "w_head", "b_head"], ["logits"], [_pb_attr_int("transB", 1)]),
+    ]
+    m_raw_vit = _pb_model(
+        "m17b_raw_tokens_first_vit_1block",
+        [("x", [1, 3, 64, 64])],
+        [("logits", [1, vt_cls])],
+        vt_nodes,
+        initializers=vt_inits,
+        extra_initializers=vt_extra,
+        opset=20,
+    )
+
+    def _assert_raw_vit_lifted(t: Dict[str, int]) -> None:
+        # Strictly 2 dynamic attention MatMuls (qk, pv = 2 * ceil(65/16) = 10 slices);
+        # all 5 linear projections + 3-stage 8x8 patchify lifted to conv (= 8 tasks)!
+        assert t.get("ne_matmul", 0) == 10 and t.get("conv", 0) >= 8, (
+            f"expected raw ViT with ne_matmul=10 (dynamic attn only) and conv>=8, got {t}"
+        )
+
+    run_and_record(
+        "M17B Raw Tokens-First 1-Block ViT [1,3,64,64]->[1,16] (8x8 patchify + 5D QKV + Erf-GELU + lifted linears)",
+        m_raw_vit,
+        [("x", vt_x)],
+        [1, vt_cls],
+        max_abs_limit=4e-2,
+        rmse_limit=1.5e-2,
+        check_tasks=_assert_raw_vit_lifted,
     )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")
