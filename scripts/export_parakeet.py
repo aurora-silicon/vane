@@ -57,6 +57,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from _export_common import (  # noqa: E402
     DEFAULT_MASK_VALUE,
+    INT4_CLIP_CHOICES,
     CompileJob,
     SafetensorsStore,
     _cast_fp16_no_warn,
@@ -72,6 +73,8 @@ from _export_common import (  # noqa: E402
     detect_vane_bin,
     emit_conv_pointwise,
 )
+
+QUANT_CHOICES = ("fp16", "int8", "int4", "pal4", "pal8")
 
 # Exact NeMo AudioToMelSpectrogramPreprocessor / ParakeetFeatureExtractor defaults
 SAMPLE_RATE = 16000
@@ -1026,6 +1029,9 @@ def build_encoder_chunk_onnx(
     include_joint_enc: bool,
     ln_prescale: float,
     graph_name: str,
+    quant: str = "fp16",
+    joint_quant: str = "fp16",
+    int4_clip: str = "max",
 ) -> bytes:
     """Build a FastConformer encoder chunk covering layers `[layer_start, layer_start + layer_count)`.
 
@@ -1083,9 +1089,9 @@ def build_encoder_chunk_onnx(
         ff1_w2 = store.get_f32(f"{lp}.feed_forward1.linear2.weight")
         _require_shape(ff1_w1, (f_dim, d), f"{lp}.feed_forward1.linear1.weight")
         _require_shape(ff1_w2, (d, f_dim), f"{lp}.feed_forward1.linear2.weight")
-        emit_conv_pointwise(f"{pfx}_ff1_l1", f"{pfx}_ff1_in", f"{pfx}_ff1_h1", ff1_w1, None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_ff1_l1", f"{pfx}_ff1_in", f"{pfx}_ff1_h1", ff1_w1, None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         _emit_silu(f"{pfx}_ff1_act", f"{pfx}_ff1_h1", f"{pfx}_ff1_a1", nodes)
-        emit_conv_pointwise(f"{pfx}_ff1_l2", f"{pfx}_ff1_a1", f"{pfx}_ff1_out", 0.5 * ff1_w2, None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_ff1_l2", f"{pfx}_ff1_a1", f"{pfx}_ff1_out", 0.5 * ff1_w2, None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         nodes.append(_pb_node("Add", f"{pfx}_res1", [cur, f"{pfx}_ff1_out"], [f"{pfx}_x1"]))
 
         # 2. Relative-position Multi-Head Self-Attention
@@ -1126,7 +1132,7 @@ def build_encoder_chunk_onnx(
         ])
 
         qkv_w = np.concatenate([qw, kw, vw], axis=0)
-        emit_conv_pointwise(f"{pfx}_qkv", f"{pfx}_sa_in", f"{pfx}_qkv_cat", qkv_w, None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_qkv", f"{pfx}_sa_in", f"{pfx}_qkv_cat", qkv_w, None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         nodes.extend([
             _pb_node("Split", f"{pfx}_qkv_sp", [f"{pfx}_qkv_cat"], [f"{pfx}_q3", f"{pfx}_k3", f"{pfx}_v3"], [_pb_attr_int("axis", 1), _pb_attr_int("num_outputs", 3)]),
             _pb_node("Reshape", f"{pfx}_rq", [f"{pfx}_q3", "sh_hd"], [f"{pfx}_qh"]),
@@ -1149,7 +1155,7 @@ def build_encoder_chunk_onnx(
             _pb_node("Transpose", f"{pfx}_trav", [f"{pfx}_avt"], [f"{pfx}_avh"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
             _pb_node("Reshape", f"{pfx}_rav", [f"{pfx}_avh", "sh_3d"], [f"{pfx}_av3"]),
         ])
-        emit_conv_pointwise(f"{pfx}_oproj", f"{pfx}_av3", f"{pfx}_sa_out", ow, None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_oproj", f"{pfx}_av3", f"{pfx}_sa_out", ow, None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         nodes.append(_pb_node("Add", f"{pfx}_res2", [f"{pfx}_x1", f"{pfx}_sa_out"], [f"{pfx}_x2"]))
 
         # 3. Conformer Conv Module: LN -> PW1 -> GLU -> conv_mask -> DW(k=9) -> BatchNormalization -> SiLU -> PW2
@@ -1179,7 +1185,7 @@ def build_encoder_chunk_onnx(
         _require_shape(bn_v, (d,), f"{lp}.conv.norm.running_var")
         _require_shape(cpw2, (d, d, 1), f"{lp}.conv.pointwise_conv2.weight")
 
-        emit_conv_pointwise(f"{pfx}_cpw1", f"{pfx}_c_in", f"{pfx}_cpw1_o", cpw1[:, :, 0], None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_cpw1", f"{pfx}_c_in", f"{pfx}_cpw1_o", cpw1[:, :, 0], None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         inits.extend([
             (f"{pfx}_cdw_w", canonicalize_fp16(cdw, f"{pfx}_cdw_w")),
             (f"{pfx}_bn_s", canonicalize_fp16(bn_w, f"{pfx}_bn_s")),
@@ -1207,7 +1213,7 @@ def build_encoder_chunk_onnx(
             ),
         ])
         _emit_silu(f"{pfx}_c_act", f"{pfx}_bn_o", f"{pfx}_c_silu", nodes)
-        emit_conv_pointwise(f"{pfx}_cpw2", f"{pfx}_c_silu", f"{pfx}_c_out", cpw2[:, :, 0], None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_cpw2", f"{pfx}_c_silu", f"{pfx}_c_out", cpw2[:, :, 0], None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         nodes.append(_pb_node("Add", f"{pfx}_res3", [f"{pfx}_x2", f"{pfx}_c_out"], [f"{pfx}_x3"]))
 
         # 4. Macaron FFN 2: x = x + 0.5 * ff2(ln(x))  (0.5 folded into linear2)
@@ -1226,9 +1232,9 @@ def build_encoder_chunk_onnx(
         ff2_w2 = store.get_f32(f"{lp}.feed_forward2.linear2.weight")
         _require_shape(ff2_w1, (f_dim, d), f"{lp}.feed_forward2.linear1.weight")
         _require_shape(ff2_w2, (d, f_dim), f"{lp}.feed_forward2.linear2.weight")
-        emit_conv_pointwise(f"{pfx}_ff2_l1", f"{pfx}_ff2_in", f"{pfx}_ff2_h1", ff2_w1, None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_ff2_l1", f"{pfx}_ff2_in", f"{pfx}_ff2_h1", ff2_w1, None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         _emit_silu(f"{pfx}_ff2_act", f"{pfx}_ff2_h1", f"{pfx}_ff2_a1", nodes)
-        emit_conv_pointwise(f"{pfx}_ff2_l2", f"{pfx}_ff2_a1", f"{pfx}_ff2_out", 0.5 * ff2_w2, None, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise(f"{pfx}_ff2_l2", f"{pfx}_ff2_a1", f"{pfx}_ff2_out", 0.5 * ff2_w2, None, quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         nodes.append(_pb_node("Add", f"{pfx}_res4", [f"{pfx}_x3", f"{pfx}_ff2_out"], [f"{pfx}_x4"]))
 
         # 5. Final layer norm_out
@@ -1253,7 +1259,7 @@ def build_encoder_chunk_onnx(
         ep_b = store.get_f32("encoder_projector.bias")
         _require_shape(ep_w, (cfg.joint_hidden, d), "encoder_projector.weight")
         _require_shape(ep_b, (cfg.joint_hidden,), "encoder_projector.bias")
-        emit_conv_pointwise("joint_enc", cur, "y", ep_w, ep_b, "fp16", inits, extra, nodes, is_1d=True)
+        emit_conv_pointwise("joint_enc", cur, "y", ep_w, ep_b, joint_quant, inits, extra, nodes, is_1d=True, int4_clip=int4_clip)
         out_dim = cfg.joint_hidden
 
     return _pb_model(
@@ -1267,7 +1273,14 @@ def build_encoder_chunk_onnx(
     )
 
 
-def build_pred_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> bytes:
+def build_pred_step_onnx(
+    cfg: ParakeetConfig,
+    store: ParakeetWeightStore,
+    *,
+    quant: str = "fp16",
+    joint_quant: str = "fp16",
+    int4_clip: str = "max",
+) -> bytes:
     """Build 2-layer LSTM prediction step + `joint.pred` (`5` runtime inputs -> `5` outputs)."""
     if cfg.pred_layers != 2:
         raise ValueError(f"Only 2-layer LSTM prediction network is supported, got {cfg.pred_layers}")
@@ -1293,8 +1306,8 @@ def build_pred_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> byt
         h_in, c_in = f"h{li}", f"c{li}"
         h_out, c_out = f"h{li}_out", f"c{li}_out"
 
-        emit_conv_pointwise(f"{p}_ih", cur_in, f"{p}_gi", w_ih, b_tot, "fp16", inits, extra, nodes, is_1d=False)
-        emit_conv_pointwise(f"{p}_hh", h_in, f"{p}_gh", w_hh, None, "fp16", inits, extra, nodes, is_1d=False)
+        emit_conv_pointwise(f"{p}_ih", cur_in, f"{p}_gi", w_ih, b_tot, quant, inits, extra, nodes, is_1d=False, int4_clip=int4_clip)
+        emit_conv_pointwise(f"{p}_hh", h_in, f"{p}_gh", w_hh, None, quant, inits, extra, nodes, is_1d=False, int4_clip=int4_clip)
         nodes.extend([
             _pb_node("Add", f"{p}_gadd", [f"{p}_gi", f"{p}_gh"], [f"{p}_gates"]),
             _pb_node(
@@ -1318,7 +1331,7 @@ def build_pred_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> byt
     dp_b = store.get_f32("decoder.decoder_projector.bias")
     _require_shape(dp_w, (jh, h), "decoder.decoder_projector.weight")
     _require_shape(dp_b, (jh,), "decoder.decoder_projector.bias")
-    emit_conv_pointwise("joint_pred", cur_in, "pred_u", dp_w, dp_b, "fp16", inits, extra, nodes, is_1d=False)
+    emit_conv_pointwise("joint_pred", cur_in, "pred_u", dp_w, dp_b, joint_quant, inits, extra, nodes, is_1d=False, int4_clip=int4_clip)
 
     sh_h = [1, h, 1, 1]
     sh_j = [1, jh, 1, 1]
@@ -1333,7 +1346,13 @@ def build_pred_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> byt
     )
 
 
-def build_joint_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> bytes:
+def build_joint_step_onnx(
+    cfg: ParakeetConfig,
+    store: ParakeetWeightStore,
+    *,
+    quant: str = "fp16",
+    int4_clip: str = "max",
+) -> bytes:
     """Build TDT joint step: `ReLU(enc_t + pred_u) -> Linear(joint_hidden -> vocab+1+D)`."""
     jh = cfg.joint_hidden
     out_dim = cfg.vocab_size + 1 + len(cfg.durations)
@@ -1348,7 +1367,7 @@ def build_joint_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> by
         _pb_node("Add", "j_add", ["enc_t", "pred_u"], ["j_sum"]),
         _pb_node("Relu", "j_relu", ["j_sum"], ["j_act"]),
     ]
-    emit_conv_pointwise("joint_out", "j_act", "logits", jw, jb, "fp16", inits, extra, nodes, is_1d=False)
+    emit_conv_pointwise("joint_out", "j_act", "logits", jw, jb, quant, inits, extra, nodes, is_1d=False, int4_clip=int4_clip)
 
     sh_j = [1, jh, 1, 1]
     return _pb_model(
@@ -1369,7 +1388,7 @@ def build_joint_step_onnx(cfg: ParakeetConfig, store: ParakeetWeightStore) -> by
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Offline verified full-FP16 ANE exporter for NVIDIA Parakeet-TDT ASR models."
+        description="Offline verified ANE exporter for NVIDIA Parakeet-TDT ASR models."
     )
     ap.add_argument(
         "--model",
@@ -1378,6 +1397,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--out", required=True, help="Output bundle directory")
     ap.add_argument("--target", choices=("h16", "h17"), default="h17", help="ANE target chip (default: h17)")
+    ap.add_argument(
+        "--quant",
+        choices=QUANT_CHOICES,
+        default="fp16",
+        help="Weight format for pointwise projections (default: fp16; int8/int4/pal4/pal8 supported)",
+    )
+    ap.add_argument(
+        "--encoder-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight format for encoder pointwise projections (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--decoder-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight format for LSTM prediction network (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--joint-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight format for joint projections and head (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--int4-clip",
+        choices=INT4_CLIP_CHOICES,
+        default="mse",
+        help="INT4 symmetric scale calibration mode (default: mse)",
+    )
     ap.add_argument(
         "--t-mel",
         type=int,
@@ -1442,6 +1491,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
 
+    encoder_quant = args.encoder_quant or args.quant
+    decoder_quant = args.decoder_quant or args.quant
+    joint_quant = args.joint_quant or args.quant
+
     vane_bin = detect_vane_bin(args.vane)
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1465,7 +1518,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"H={cfg.num_heads} dh={cfg.head_dim} L={cfg.encoder_layers} k_conv={cfg.conv_kernel_size} "
             f"predH={cfg.pred_hidden}x{cfg.pred_layers} jointH={cfg.joint_hidden} "
             f"V={cfg.vocab_size} (+1 blank + {len(cfg.durations)} durs) "
-            f"t_mel={args.t_mel} t_enc={t_enc} ln_prescale={ln_prescale_f16}",
+            f"t_mel={args.t_mel} t_enc={t_enc} quant={args.quant} "
+            f"enc_q={encoder_quant} dec_q={decoder_quant} joint_q={joint_quant} ln_prescale={ln_prescale_f16}",
             flush=True,
         )
 
@@ -1529,6 +1583,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     include_joint_enc=is_last,
                     ln_prescale=ln_prescale_f16,
                     graph_name=f"parakeet_enc_chunk_{ci:02d}",
+                    quant=encoder_quant,
+                    joint_quant=joint_quant,
+                    int4_clip=args.int4_clip,
                 ),
             )
             encoder_refs.append({
@@ -1544,8 +1601,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "output_shape": [1, cfg.joint_hidden if is_last else cfg.d_model, t_enc],
             })
 
-        add_job("pred_step", build_pred_step_onnx(cfg, store))
-        add_job("joint_step", build_joint_step_onnx(cfg, store))
+        add_job(
+            "pred_step",
+            build_pred_step_onnx(cfg, store, quant=decoder_quant, joint_quant=joint_quant, int4_clip=args.int4_clip),
+        )
+        add_job(
+            "joint_step",
+            build_joint_step_onnx(cfg, store, quant=joint_quant, int4_clip=args.int4_clip),
+        )
 
         print(f"[export] built {len(jobs)} ONNX graphs; compiling with {args.jobs} workers...", flush=True)
 
@@ -1584,6 +1647,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "source_format": cfg.source_format,
             "target": args.target,
             "dtype": "fp16",
+            "quant": args.quant,
+            "encoder_quant": encoder_quant,
+            "decoder_quant": decoder_quant,
+            "joint_quant": joint_quant,
             "d_model": cfg.d_model,
             "intermediate_size": cfg.intermediate_size,
             "num_heads": cfg.num_heads,

@@ -143,7 +143,7 @@ func buildSyntheticHWX(chip uint32, surfaces []syntheticSurface, tag string) []b
 }
 
 type trackingMockTransport struct {
-	*ane.MockTransport
+	*ane.ExternalMockTransport
 	hwxCompute        func(tag string, inputs [][]byte, outSize int) []byte
 	fdToTag           map[int]string
 	hwxToTag          map[string]string
@@ -173,14 +173,14 @@ func newTrackingMockTransport(chip uint32, compute func(tag string, inputs [][]b
 		},
 	}, nil)
 	return &trackingMockTransport{
-		MockTransport: mt,
-		hwxCompute:    compute,
-		fdToTag:       map[int]string{},
-		hwxToTag:      map[string]string{},
-		openFDs:       map[int]bool{},
-		loadedFDs:     map[int]bool{},
-		activeMmaps:   map[uintptr]int{},
-		tagExecCounts: map[string]int{},
+		ExternalMockTransport: ane.NewExternalMockTransport(mt, 0),
+		hwxCompute:            compute,
+		fdToTag:               map[int]string{},
+		hwxToTag:              map[string]string{},
+		openFDs:               map[int]bool{},
+		loadedFDs:             map[int]bool{},
+		activeMmaps:           map[uintptr]int{},
+		tagExecCounts:         map[string]int{},
 	}
 }
 
@@ -205,11 +205,11 @@ func (t *trackingMockTransport) Close(fd int) error {
 	delete(t.loadedFDs, fd)
 	delete(t.fdToTag, fd)
 	t.closeCount++
-	return t.MockTransport.Close(fd)
+	return t.ExternalMockTransport.Close(fd)
 }
 
 func (t *trackingMockTransport) Mmap(fd int, offset int64, length int, prot int, flags int) ([]byte, error) {
-	buf, err := t.MockTransport.Mmap(fd, offset, length, prot, flags)
+	buf, err := t.ExternalMockTransport.Mmap(fd, offset, length, prot, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func (t *trackingMockTransport) Munmap(b []byte) error {
 	if len(b) > 0 {
 		delete(t.activeMmaps, uintptr(unsafe.Pointer(&b[0])))
 	}
-	return t.MockTransport.Munmap(b)
+	return t.ExternalMockTransport.Munmap(b)
 }
 
 func (t *trackingMockTransport) H16Load(fd int, hwx []byte, sections [4]struct {
@@ -242,9 +242,32 @@ func (t *trackingMockTransport) H16Load(fd int, hwx []byte, sections [4]struct {
 	if t.maxLoadedPrograms > 0 && len(t.loadedFDs) >= t.maxLoadedPrograms {
 		return ane.H16LoadArgs{}, syscall.ENOSPC
 	}
-	args, err := t.MockTransport.H16Load(fd, hwx, sections)
+	args, err := t.ExternalMockTransport.H16Load(fd, hwx, sections)
 	if err != nil {
 		return ane.H16LoadArgs{}, err
+	}
+	t.loadedFDs[fd] = true
+	t.fdToTag[fd] = t.hwxToTag[string(hwx)]
+	return args, nil
+}
+
+func (t *trackingMockTransport) H16LoadExternal(fd int, hwx []byte, sections [4]struct {
+	Kind uint32
+	Data []byte
+}, externalSurfaceFDs []int32) (ane.H16LoadExtArgs, error) {
+	t.loadCalls++
+	if t.failLoadAt > 0 && t.loadCalls == t.failLoadAt {
+		if t.failLoadErr != nil {
+			return ane.H16LoadExtArgs{}, t.failLoadErr
+		}
+		return ane.H16LoadExtArgs{}, syscall.ENOMEM
+	}
+	if t.maxLoadedPrograms > 0 && len(t.loadedFDs) >= t.maxLoadedPrograms {
+		return ane.H16LoadExtArgs{}, syscall.ENOSPC
+	}
+	args, err := t.ExternalMockTransport.H16LoadExternal(fd, hwx, sections, externalSurfaceFDs)
+	if err != nil {
+		return ane.H16LoadExtArgs{}, err
 	}
 	t.loadedFDs[fd] = true
 	t.fdToTag[fd] = t.hwxToTag[string(hwx)]
@@ -262,7 +285,36 @@ func (t *trackingMockTransport) H16Exec(fd int, bufs [][]byte, surfaceCount int,
 			return t.hwxCompute(tag, inputs, 0)
 		}
 	}
-	return t.MockTransport.H16Exec(fd, bufs, surfaceCount, inPlace)
+	return t.ExternalMockTransport.H16Exec(fd, bufs, surfaceCount, inPlace)
+}
+
+func (t *trackingMockTransport) H16SurfaceCreate(fd int, size uint64, flags uint32) (int32, uint64, error) {
+	sfd, actual, err := t.ExternalMockTransport.H16SurfaceCreate(fd, size, flags)
+	if err != nil {
+		return sfd, actual, err
+	}
+	t.openCount++
+	t.openFDs[int(sfd)] = true
+	return sfd, actual, nil
+}
+
+func (t *trackingMockTransport) H16ExecSync(fd int, surfaceCount int, inFenceFD int32, outFence bool) (int32, error) {
+	tag, ok := t.fdToTag[fd]
+	if !ok {
+		return -1, syscall.EINVAL
+	}
+	t.tagExecCounts[tag]++
+	if t.hwxCompute != nil {
+		t.MockTransport.ComputeFn = func(inputs [][]byte, _ int) []byte {
+			return t.hwxCompute(tag, inputs, 0)
+		}
+	}
+	ffd, err := t.ExternalMockTransport.H16ExecSync(fd, surfaceCount, inFenceFD, outFence)
+	if err == nil && ffd >= 0 {
+		t.openCount++
+		t.openFDs[int(ffd)] = true
+	}
+	return ffd, err
 }
 
 func (t *trackingMockTransport) assertClean(tb *testing.T) {
@@ -947,4 +999,107 @@ func TestParakeetEngineVocab(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	tr.assertClean(t)
+}
+
+func setNeNormFalse(t *testing.T, dir string) {
+	t.Helper()
+	for _, fn := range []string{"chain.json", "manifest.json"} {
+		p := filepath.Join(dir, fn)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		updated := strings.ReplaceAll(string(raw), `"requires_ne_norm_inputs": true`, `"requires_ne_norm_inputs": false`)
+		if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+}
+
+func TestParakeetEngineExternalSurfacesAndSyncExec(t *testing.T) {
+	spec := defaultSyntheticSpec()
+	tr := newTrackingMockTransport(ane.ChipH17, buildTDTScenarioCompute(spec))
+	tr.ExternalMockTransport.CapFlags = ane.CapH16ExternalSurfaces
+	bundleDir := buildSyntheticParakeetBundle(t, tr, spec)
+	// Match real compiled Parakeet bundles where encoder chunks and joint_step do not
+	// require NE -0.0 normalization while pred_step (LSTM LUTs) does.
+	for i := 0; i < spec.encLayers; i++ {
+		setNeNormFalse(t, filepath.Join(bundleDir, "encoder", fmt.Sprintf("chunk_%02d", i)))
+	}
+	setNeNormFalse(t, filepath.Join(bundleDir, "joint_step"))
+
+	eng, err := OpenParakeetEngine(tr, bundleDir, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenParakeetEngine: %v", err)
+	}
+	if !eng.extEncodeActive {
+		t.Fatal("expected extEncodeActive=true when CapH16ExternalSurfaces is advertised")
+	}
+	if !eng.extDecodeActive {
+		t.Fatal("expected extDecodeActive=true when CapH16ExternalSurfaces is advertised")
+	}
+	if !eng.jointDirectExec {
+		t.Fatal("expected jointDirectExec=true")
+	}
+	if tr.ExternalMockTransport.SurfaceCreateCalls < 5 {
+		t.Fatalf("expected >=5 external surfaces created (encode+decode), got %d", tr.ExternalMockTransport.SurfaceCreateCalls)
+	}
+
+	samples := testAudioFor6EncFrames()
+	for run := 0; run < 2; run++ {
+		res, err := eng.TranscribeSamples(samples, TranscribeConfig{}, nil)
+		if err != nil {
+			t.Fatalf("run %d TranscribeSamples: %v", run, err)
+		}
+		if res.Text != "Hello, world!" {
+			t.Fatalf("run %d text=%q != %q (tokens=%v)", run, res.Text, "Hello, world!", res.GeneratedTokens)
+		}
+		if res.ResidencyMode != "resident" || res.PhaseSwapMS != 0 {
+			t.Fatalf("run %d unexpected residency=%q swap=%v", run, res.ResidencyMode, res.PhaseSwapMS)
+		}
+	}
+	if tr.ExternalMockTransport.ExecSyncCalls != 2*(1+spec.encLayers) {
+		t.Fatalf("ExecSyncCalls = %d, want %d", tr.ExternalMockTransport.ExecSyncCalls, 2*(1+spec.encLayers))
+	}
+	if tr.ExternalMockTransport.OpenFencesCount() != 0 {
+		t.Fatalf("leaked fences: %d", tr.ExternalMockTransport.OpenFencesCount())
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if tr.ExternalMockTransport.OpenExtSurfacesCount() != 0 {
+		t.Fatalf("leaked external surfaces: %d", tr.ExternalMockTransport.OpenExtSurfacesCount())
+	}
+	tr.assertClean(t)
+
+	// Verify ENOSPC during external-surface load rolls back external surfaces cleanly
+	// and falls back to stream-encode without leaks.
+	tr2 := newTrackingMockTransport(ane.ChipH17, buildTDTScenarioCompute(spec))
+	tr2.ExternalMockTransport.CapFlags = ane.CapH16ExternalSurfaces
+	tr2.maxLoadedPrograms = 2
+	bundleDir2 := buildSyntheticParakeetBundle(t, tr2, spec)
+	for i := 0; i < spec.encLayers; i++ {
+		setNeNormFalse(t, filepath.Join(bundleDir2, "encoder", fmt.Sprintf("chunk_%02d", i)))
+	}
+	setNeNormFalse(t, filepath.Join(bundleDir2, "joint_step"))
+
+	eng2, err := OpenParakeetEngine(tr2, bundleDir2, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenParakeetEngine ENOSPC fallback: %v", err)
+	}
+	if eng2.ResidencyMode() != "stream-encode" || eng2.extEncodeActive {
+		t.Fatalf("expected stream-encode fallback, got residency=%q extEncode=%v", eng2.ResidencyMode(), eng2.extEncodeActive)
+	}
+	if tr2.ExternalMockTransport.OpenExtSurfacesCount() != 0 {
+		t.Fatalf("leaked external surfaces after ENOSPC rollback: %d", tr2.ExternalMockTransport.OpenExtSurfacesCount())
+	}
+	res2, err := eng2.TranscribeSamples(samples, TranscribeConfig{}, nil)
+	if err != nil || res2.Text != "Hello, world!" {
+		t.Fatalf("stream-encode fallback transcribe: text=%q err=%v", res2.Text, err)
+	}
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("Close eng2: %v", err)
+	}
+	tr2.assertClean(t)
 }

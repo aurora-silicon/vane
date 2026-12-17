@@ -364,73 +364,64 @@ func SubsampledEncLen(validMelLen, tEnc int) int {
 	return l
 }
 
-// ComputeNeMoMelFeatures computes the NeMo FilterbankFeatures 128-Mel spectrogram of shape
-// [tMel, cfg.NumMelBins] (row-major float32) from 16 kHz mono float32 audio samples, along
-// with validMelLen (the number of valid unpadded Mel frames, capped at tMel):
-//
-//  1. Preemphasis: y[0] = x[0], y[t] = x[t] - preemph * x[t-1]
-//  2. Center zero-padding: pad n_fft/2 on both sides (pad_mode="constant")
-//  3. Symmetric Hann(win_length) (periodic=false), centered in n_fft radix-2 FFT
-//  4. Power spectrum re^2 + im^2 (n_fft/2 + 1 bins)
-//  5. Librosa Slaney Mel filterbank (htk=false, norm="slaney", fmin=0, fmax=sr/2)
-//  6. Natural log ln(mel + log_zero_guard) (2^-24)
-//  7. Per-feature mean & unbiased std (ddof=1, divisor T_valid-1) + norm_eps over valid frames
-//  8. Zero-padded along time to tMel
-func ComputeNeMoMelFeatures(samples []float32, cfg MelConfig, tMel int) (mel []float32, validMelLen int, err error) {
-	if tMel <= 0 {
-		return nil, 0, fmt.Errorf("tMel %d must be positive", tMel)
-	}
+type melSpan struct {
+	start int
+	end   int
+}
+
+// MelPlan caches precomputed Slaney filterbank weights, sparse frequency spans,
+// radix-2 FFT twiddles, Hann window, and reusable scratch buffers for zero-recompute
+// repeated Mel feature extraction. Not safe for concurrent use without external locking.
+type MelPlan struct {
+	cfg       MelConfig
+	nFreqs    int
+	winOffset int
+	filters   []float64
+	spans     []melSpan
+	plan      *radix2FFTPlan
+	win       []float64
+	frameBuf  []float64
+	reBuf     []float64
+	imBuf     []float64
+	power     []float64
+	padded    []float64
+	logMel    []float64
+}
+
+// NewMelPlan validates cfg and precomputes all static STFT and Slaney Mel tables once.
+func NewMelPlan(cfg MelConfig) (*MelPlan, error) {
 	if cfg.NumMelBins <= 0 {
-		return nil, 0, fmt.Errorf("num_mel_bins %d must be positive", cfg.NumMelBins)
+		return nil, fmt.Errorf("num_mel_bins %d must be positive", cfg.NumMelBins)
 	}
 	if !isPowerOfTwo(cfg.NFFT) || cfg.NFFT < 2 {
-		return nil, 0, fmt.Errorf("n_fft %d must be a power of 2 >= 2", cfg.NFFT)
+		return nil, fmt.Errorf("n_fft %d must be a power of 2 >= 2", cfg.NFFT)
 	}
 	if cfg.WinLength <= 0 || cfg.WinLength > cfg.NFFT {
-		return nil, 0, fmt.Errorf("win_length %d must be in [1, %d]", cfg.WinLength, cfg.NFFT)
+		return nil, fmt.Errorf("win_length %d must be in [1, %d]", cfg.WinLength, cfg.NFFT)
 	}
 	if cfg.HopLength <= 0 {
-		return nil, 0, fmt.Errorf("hop_length %d must be positive", cfg.HopLength)
+		return nil, fmt.Errorf("hop_length %d must be positive", cfg.HopLength)
 	}
 	if cfg.SampleRate <= 0 {
-		return nil, 0, fmt.Errorf("sample_rate %d must be positive", cfg.SampleRate)
+		return nil, fmt.Errorf("sample_rate %d must be positive", cfg.SampleRate)
 	}
 	if math.IsNaN(cfg.LogZeroGuard) || math.IsInf(cfg.LogZeroGuard, 0) || cfg.LogZeroGuard <= 0 {
-		return nil, 0, fmt.Errorf("log_zero_guard %v must be finite and positive", cfg.LogZeroGuard)
+		return nil, fmt.Errorf("log_zero_guard %v must be finite and positive", cfg.LogZeroGuard)
 	}
 	if math.IsNaN(cfg.NormEps) || math.IsInf(cfg.NormEps, 0) || cfg.NormEps <= 0 {
-		return nil, 0, fmt.Errorf("norm_eps %v must be finite and positive", cfg.NormEps)
-	}
-
-	out := make([]float32, tMel*cfg.NumMelBins)
-	if len(samples) == 0 {
-		return out, 0, nil
-	}
-
-	// NeMo FilterbankFeatures.get_seq_len: floor((N + pad_amount - n_fft) / hop_length)
-	// with center=True (pad_amount = 2 * (n_fft/2) = n_fft) => N / hop_length.
-	validMelLen = len(samples) / cfg.HopLength
-	if validMelLen == 0 {
-		return out, 0, nil
-	}
-	if validMelLen > tMel {
-		validMelLen = tMel
+		return nil, fmt.Errorf("norm_eps %v must be finite and positive", cfg.NormEps)
 	}
 
 	filters, err := BuildSlaneyMelFilterbank(cfg.NumMelBins, cfg.NFFT, cfg.SampleRate)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	plan, err := newRadix2FFTPlan(cfg.NFFT)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	nFreqs := cfg.NFFT/2 + 1
-	type melSpan struct {
-		start int
-		end   int
-	}
 	spans := make([]melSpan, cfg.NumMelBins)
 	for m := 0; m < cfg.NumMelBins; m++ {
 		row := filters[m*nFreqs : (m+1)*nFreqs]
@@ -448,15 +439,66 @@ func ComputeNeMoMelFeatures(samples []float32, cfg MelConfig, tMel int) (mel []f
 		}
 	}
 
-	// Preemphasis + center constant zero-padding of n_fft/2 on both sides.
-	// Only samples up to the last frame's right window edge can be read.
+	winOffset := (cfg.NFFT - cfg.WinLength) / 2
+	win := make([]float64, cfg.WinLength)
+	if cfg.WinLength == 1 {
+		win[0] = 1.0
+	} else {
+		denom := float64(cfg.WinLength - 1)
+		for n := 0; n < cfg.WinLength; n++ {
+			win[n] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(n)/denom))
+		}
+	}
+
+	return &MelPlan{
+		cfg:       cfg,
+		nFreqs:    nFreqs,
+		winOffset: winOffset,
+		filters:   filters,
+		spans:     spans,
+		plan:      plan,
+		win:       win,
+		frameBuf:  make([]float64, cfg.NFFT),
+		reBuf:     make([]float64, cfg.NFFT),
+		imBuf:     make([]float64, cfg.NFFT),
+		power:     make([]float64, nFreqs),
+	}, nil
+}
+
+// Compute extracts the normalized [tMel, NumMelBins] NeMo Mel spectrogram using cached tables.
+func (p *MelPlan) Compute(samples []float32, tMel int) (mel []float32, validMelLen int, err error) {
+	if tMel <= 0 {
+		return nil, 0, fmt.Errorf("tMel %d must be positive", tMel)
+	}
+	cfg := p.cfg
+	out := make([]float32, tMel*cfg.NumMelBins)
+	if len(samples) == 0 {
+		return out, 0, nil
+	}
+
+	validMelLen = len(samples) / cfg.HopLength
+	if validMelLen == 0 {
+		return out, 0, nil
+	}
+	if validMelLen > tMel {
+		validMelLen = tMel
+	}
+
 	pad := cfg.NFFT / 2
 	maxNeededSamples := (validMelLen-1)*cfg.HopLength + cfg.NFFT - pad
 	nSamp := len(samples)
 	if maxNeededSamples < nSamp {
 		nSamp = maxNeededSamples
 	}
-	padded := make([]float64, nSamp+cfg.NFFT)
+	needPadded := nSamp + cfg.NFFT
+	if cap(p.padded) < needPadded {
+		p.padded = make([]float64, needPadded)
+	} else {
+		p.padded = p.padded[:needPadded]
+		clear(p.padded[:pad])
+		clear(p.padded[pad+nSamp:])
+	}
+	padded := p.padded
 	padded[pad] = float64(samples[0])
 	if cfg.Preemphasis != 0 {
 		pre := cfg.Preemphasis
@@ -469,32 +511,30 @@ func ComputeNeMoMelFeatures(samples []float32, cfg MelConfig, tMel int) (mel []f
 		}
 	}
 
-	// Symmetric Hann window of length win_length (periodic=false), centered in n_fft.
-	winOffset := (cfg.NFFT - cfg.WinLength) / 2
-	win := make([]float64, cfg.WinLength)
-	if cfg.WinLength == 1 {
-		win[0] = 1.0
+	needLogMel := validMelLen * cfg.NumMelBins
+	if cap(p.logMel) < needLogMel {
+		p.logMel = make([]float64, needLogMel)
 	} else {
-		denom := float64(cfg.WinLength - 1)
-		for n := 0; n < cfg.WinLength; n++ {
-			win[n] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(n)/denom))
-		}
+		p.logMel = p.logMel[:needLogMel]
 	}
+	logMel := p.logMel
+	frameBuf := p.frameBuf
+	reBuf := p.reBuf
+	imBuf := p.imBuf
+	power := p.power
+	win := p.win
+	winOffset := p.winOffset
+	nFreqs := p.nFreqs
+	filters := p.filters
+	spans := p.spans
 
-	frameBuf := make([]float64, cfg.NFFT)
-	reBuf := make([]float64, cfg.NFFT)
-	imBuf := make([]float64, cfg.NFFT)
-	power := make([]float64, nFreqs)
-
-	// Store log-Mel features in [t, m] row-major float64 for accurate per-feature normalization.
-	logMel := make([]float64, validMelLen*cfg.NumMelBins)
 	for t := 0; t < validMelLen; t++ {
 		base := t * cfg.HopLength
 		clear(frameBuf)
 		for n := 0; n < cfg.WinLength; n++ {
 			frameBuf[winOffset+n] = padded[base+winOffset+n] * win[n]
 		}
-		plan.powerSpectrum(frameBuf, reBuf, imBuf, power)
+		p.plan.powerSpectrum(frameBuf, reBuf, imBuf, power)
 		rowOut := logMel[t*cfg.NumMelBins:]
 		for m := 0; m < cfg.NumMelBins; m++ {
 			sp := spans[m]
@@ -507,10 +547,7 @@ func ComputeNeMoMelFeatures(samples []float32, cfg MelConfig, tMel int) (mel []f
 		}
 	}
 
-	// Per-feature mean and unbiased std (ddof=1, divisor validMelLen-1) + norm_eps over valid frames.
-	// Frames >= validMelLen remain 0.0.
 	if validMelLen <= 1 {
-		// With a single frame, x[0] - mean == 0.0 for every feature; output remains all zeros.
 		return out, validMelLen, nil
 	}
 
@@ -533,4 +570,27 @@ func ComputeNeMoMelFeatures(samples []float32, cfg MelConfig, tMel int) (mel []f
 		}
 	}
 	return out, validMelLen, nil
+}
+
+// ComputeNeMoMelFeatures computes the NeMo FilterbankFeatures 128-Mel spectrogram of shape
+// [tMel, cfg.NumMelBins] (row-major float32) from 16 kHz mono float32 audio samples, along
+// with validMelLen (the number of valid unpadded Mel frames, capped at tMel):
+//
+//  1. Preemphasis: y[0] = x[0], y[t] = x[t] - preemph * x[t-1]
+//  2. Center zero-padding: pad n_fft/2 on both sides (pad_mode="constant")
+//  3. Symmetric Hann(win_length) (periodic=false), centered in n_fft radix-2 FFT
+//  4. Power spectrum re^2 + im^2 (n_fft/2 + 1 bins)
+//  5. Librosa Slaney Mel filterbank (htk=false, norm="slaney", fmin=0, fmax=sr/2)
+//  6. Natural log ln(mel + log_zero_guard) (2^-24)
+//  7. Per-feature mean & unbiased std (ddof=1, divisor T_valid-1) + norm_eps over valid frames
+//  8. Zero-padded along time to tMel
+func ComputeNeMoMelFeatures(samples []float32, cfg MelConfig, tMel int) (mel []float32, validMelLen int, err error) {
+	if tMel <= 0 {
+		return nil, 0, fmt.Errorf("tMel %d must be positive", tMel)
+	}
+	plan, err := NewMelPlan(cfg)
+	if err != nil {
+		return nil, 0, err
+	}
+	return plan.Compute(samples, tMel)
 }

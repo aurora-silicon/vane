@@ -79,6 +79,7 @@ type ParakeetEngine struct {
 
 	embed    []byte // [vocab_size+1, pred_hidden] raw FP16 (-0.0 canonicalized, blank row zeroed)
 	maskFP16 uint16
+	melPlan  *MelPlan
 
 	// Precomputed ANE surface byte sizes.
 	melBytes      int
@@ -91,32 +92,50 @@ type ParakeetEngine struct {
 	logitsBytes   int
 
 	// Phase 1 (encode) chains.
-	encStem       *ane.PreparedChain
-	encoderChunks []encoderChunkRuntime
-	encodeLoaded  bool
+	encStem         *ane.PreparedChain
+	encoderChunks   []encoderChunkRuntime
+	encodeLoaded    bool
+	extEncodeActive bool
+	extEncPing      *ane.ExternalSurface
+	extEncPong      *ane.ExternalSurface
+	extEncMasks     *ane.ExternalSurface // packed (enc_mask, conv_mask) when extEncMaskPacked
+	extEncMask      *ane.ExternalSurface // standalone enc_mask when !extEncMaskPacked
+	extConvMask     *ane.ExternalSurface // standalone conv_mask when !extEncMaskPacked
+	extEncProj      *ane.ExternalSurface
+	extEncMaskPack  bool
+	extEncMaskOff   int
+	extConvMaskOff  int
 
 	// Phase 2 (decode) chains (100% resident during TDT greedy decoding).
-	predStep     *ane.PreparedChain
-	jointStep    *ane.PreparedChain
-	decodeLoaded bool
+	predStep         *ane.PreparedChain
+	jointStep        *ane.PreparedChain
+	decodeLoaded     bool
+	extDecodeActive  bool
+	extPredPacked    *ane.ExternalSurface
+	extPredOut       *ane.ExternalSurface
+	extPredStateOffs [4]int // byte offsets of h0_out, c0_out, h1_out, c1_out inside extPredOut
+	extPredInOffs    [3]int // byte offsets of c0, h1, c1 inside extPredPacked
+	jointDirectExec  bool
+	jointLogitsView  []byte
 
 	// Dynamic residency flags triggered automatically on ENOSPC.
 	phaseSwapped bool
 	streamEncode bool
 
 	// Encoder reusable buffers.
-	melSurf      []byte
-	encStemIn    [][]byte
-	encStemOut   [][]byte
-	encBufA      []byte
-	encBufB      []byte
-	encProjBuf   []byte // [1, joint_hidden, 1, t_enc] output of final encoder chunk (fused joint.enc)
-	encMask      []byte
-	convMask     []byte
-	melDur       time.Duration
-	encStemDur   time.Duration
-	encChunksDur time.Duration
-	phaseSwapDur time.Duration
+	melSurf       []byte
+	encStemIn     [][]byte
+	encStemOut    [][]byte
+	encBufA       []byte
+	encBufB       []byte
+	encProjBuf    []byte // [1, joint_hidden, 1, t_enc] fallback heap buffer
+	activeEncProj []byte // points to extEncProj.Bytes() in resident ext mode, else encProjBuf
+	encMask       []byte
+	convMask      []byte
+	melDur        time.Duration
+	encStemDur    time.Duration
+	encChunksDur  time.Duration
+	phaseSwapDur  time.Duration
 
 	// Decoder reusable buffers (zero per-token heap allocations during decode).
 	predX          []byte
@@ -213,6 +232,78 @@ func FillEncMasks(encMaskDst, convMaskDst []byte, validEncLen, tEnc int, maskFP1
 	}
 	for t := maskStart; t < tEnc; t++ {
 		binary.LittleEndian.PutUint16(encMaskDst[2*t:], maskFP16)
+	}
+	return nil
+}
+
+// packPredEmbeddingFast writes FP16 embed[tokenID] into a pre-zeroed [1, predHidden, 1, 1]
+// ANE surface without re-clearing the 62 zero padding bytes per channel.
+func packPredEmbeddingFast(dst []byte, embed []byte, tokenID int32, predHidden int) error {
+	if tokenID < 0 {
+		return fmt.Errorf("token id %d out of range", tokenID)
+	}
+	rowBytes := predHidden * 2
+	tokOff := int(tokenID) * rowBytes
+	if tokOff+rowBytes > len(embed) {
+		return fmt.Errorf("token id %d exceeds embedding table (%d bytes)", tokenID, len(embed))
+	}
+	wantDst := SurfSpan(predHidden, 1, 1)
+	if len(dst) != wantDst {
+		return fmt.Errorf("pred x_t surface size %d != expected %d", len(dst), wantDst)
+	}
+	for c := 0; c < predHidden; c++ {
+		u := canonicalizeFP16(binary.LittleEndian.Uint16(embed[tokOff+2*c:]))
+		binary.LittleEndian.PutUint16(dst[c*RowAlignBytes:], u)
+	}
+	return nil
+}
+
+// copyCanonicalStateFast copies the live FP16 lane (element 0 of each 64-byte channel row)
+// from a [1, hidden, 1, 1] source surface into a pre-zeroed destination surface,
+// canonicalizing -0.0 -> +0.0.
+func copyCanonicalStateFast(dst, src []byte, hidden int, canonicalize bool) {
+	if canonicalize {
+		for c := 0; c < hidden; c++ {
+			off := c * RowAlignBytes
+			u := canonicalizeFP16(binary.LittleEndian.Uint16(src[off:]))
+			binary.LittleEndian.PutUint16(dst[off:], u)
+		}
+		return
+	}
+	for c := 0; c < hidden; c++ {
+		off := c * RowAlignBytes
+		dst[off] = src[off]
+		dst[off+1] = src[off+1]
+	}
+}
+
+// extractEncFrameFast extracts time frame t from encProj [1, jointHidden, 1, tEnc] into a
+// pre-zeroed [1, jointHidden, 1, 1] surface without clearing trailing 62-byte row padding.
+func extractEncFrameFast(dst []byte, encProj []byte, t, jointHidden, tEnc int, canonicalize bool) error {
+	if t < 0 || t >= tEnc {
+		return fmt.Errorf("encoder frame %d out of range [0, %d)", t, tEnc)
+	}
+	wantSrc := SurfSpan(jointHidden, 1, tEnc)
+	if len(encProj) != wantSrc {
+		return fmt.Errorf("encProj surface size %d != expected %d", len(encProj), wantSrc)
+	}
+	wantDst := SurfSpan(jointHidden, 1, 1)
+	if len(dst) != wantDst {
+		return fmt.Errorf("enc_t surface size %d != expected %d", len(dst), wantDst)
+	}
+	rowStride := SurfRow(tEnc)
+	if canonicalize {
+		for c := 0; c < jointHidden; c++ {
+			u := canonicalizeFP16(binary.LittleEndian.Uint16(encProj[c*rowStride+2*t:]))
+			binary.LittleEndian.PutUint16(dst[c*RowAlignBytes:], u)
+		}
+		return nil
+	}
+	for c := 0; c < jointHidden; c++ {
+		srcOff := c*rowStride + 2*t
+		dstOff := c * RowAlignBytes
+		dst[dstOff] = encProj[srcOff]
+		dst[dstOff+1] = encProj[srcOff+1]
 	}
 	return nil
 }
@@ -434,6 +525,11 @@ func OpenParakeetEngine(tr ane.Transport, modelPath string, opts EngineOptions) 
 	}
 	canonicalizeFP16Bytes(embed)
 
+	melPlan, err := NewMelPlan(manifest.Mel)
+	if err != nil {
+		return nil, fmt.Errorf("init mel plan: %w", err)
+	}
+
 	e := &ParakeetEngine{
 		tr:            tr,
 		prepOpts:      ane.ChainPrepareOptions{Device: opts.Device, InPlace: opts.InPlace},
@@ -441,6 +537,7 @@ func OpenParakeetEngine(tr ane.Transport, modelPath string, opts EngineOptions) 
 		vocab:         vocab,
 		embed:         embed,
 		maskFP16:      canonicalizeFP16(fp16.FromFloat32(manifest.EffectiveMaskValue())),
+		melPlan:       melPlan,
 		melBytes:      SurfSpan(1, manifest.TMel, manifest.Mel.NumMelBins),
 		encBytes:      SurfSpan(manifest.DModel, 1, manifest.TEnc),
 		encProjBytes:  SurfSpan(manifest.JointHidden, 1, manifest.TEnc),
@@ -461,6 +558,7 @@ func OpenParakeetEngine(tr ane.Transport, modelPath string, opts EngineOptions) 
 	e.encBufA = make([]byte, e.encBytes)
 	e.encBufB = make([]byte, e.encBytes)
 	e.encProjBuf = make([]byte, e.encProjBytes)
+	e.activeEncProj = e.encProjBuf
 	e.encMask = make([]byte, e.encMaskBytes)
 	e.convMask = make([]byte, e.convMaskBytes)
 
@@ -542,6 +640,16 @@ func (e *ParakeetEngine) Reset() {
 			clear(b)
 		}
 	}
+	if e.extPredPacked != nil {
+		if b := e.extPredPacked.Bytes(); b != nil {
+			clear(b)
+		}
+	}
+	if e.extPredOut != nil {
+		if b := e.extPredOut.Bytes(); b != nil {
+			clear(b)
+		}
+	}
 }
 
 // EncodeMel executes the FastConformer encoder (enc_stem + all encoder_chunks, including
@@ -554,11 +662,10 @@ func (e *ParakeetEngine) EncodeMel(mel []float32, validEncLen int) error {
 	e.encStemDur = 0
 	e.encChunksDur = 0
 
-	if err := FillEncMasks(e.encMask, e.convMask, validEncLen, e.manifest.TEnc, e.maskFP16); err != nil {
-		return err
-	}
-
 	if e.streamEncode {
+		if err := FillEncMasks(e.encMask, e.convMask, validEncLen, e.manifest.TEnc, e.maskFP16); err != nil {
+			return err
+		}
 		if e.decodeLoaded {
 			t0 := time.Now()
 			if err := e.unloadDecodeChains(); err != nil {
@@ -566,6 +673,7 @@ func (e *ParakeetEngine) EncodeMel(mel []float32, validEncLen int) error {
 			}
 			e.phaseSwapDur += time.Since(t0)
 		}
+		e.activeEncProj = e.encProjBuf
 		return e.encodeMelStreaming(mel)
 	}
 
@@ -586,12 +694,61 @@ func (e *ParakeetEngine) EncodeMel(mel []float32, validEncLen int) error {
 		return err
 	}
 
+	if e.extEncodeActive {
+		var encMaskDst, convMaskDst []byte
+		if e.extEncMaskPack {
+			mb := e.extEncMasks.Bytes()
+			encMaskDst = mb[e.extEncMaskOff : e.extEncMaskOff+e.encMaskBytes]
+			convMaskDst = mb[e.extConvMaskOff : e.extConvMaskOff+e.convMaskBytes]
+		} else {
+			encMaskDst = e.extEncMask.Bytes()
+			convMaskDst = e.extConvMask.Bytes()
+		}
+		if err := FillEncMasks(encMaskDst, convMaskDst, validEncLen, e.manifest.TEnc, e.maskFP16); err != nil {
+			return err
+		}
+
+		tEnc := time.Now()
+		fenceFD, err := e.encStem.ExecSync(-1, true)
+		if err != nil {
+			return fmt.Errorf("enc_stem exec sync: %w", err)
+		}
+		for ci := range e.encoderChunks {
+			isLast := ci == len(e.encoderChunks)-1
+			nextFD, err := e.encoderChunks[ci].chain.ExecSync(fenceFD, !isLast)
+			_ = e.tr.Close(int(fenceFD))
+			if err != nil {
+				if nextFD >= 0 {
+					_ = e.tr.Close(int(nextFD))
+				}
+				return fmt.Errorf("encoder_chunks[%d] exec sync: %w", ci, err)
+			}
+			fenceFD = nextFD
+		}
+		e.encChunksDur = time.Since(tEnc)
+
+		if e.phaseSwapped {
+			// Preserve output before ensureDecodePhase unloads encode external surfaces.
+			copy(e.encProjBuf, e.extEncProj.Bytes())
+			e.activeEncProj = e.encProjBuf
+		} else {
+			e.activeEncProj = e.extEncProj.Bytes()
+		}
+		return nil
+	}
+
+	if err := FillEncMasks(e.encMask, e.convMask, validEncLen, e.manifest.TEnc, e.maskFP16); err != nil {
+		return err
+	}
+
 	tStem := time.Now()
 	if _, err := e.encStem.StepInto(e.encStemIn, e.encStemOut); err != nil {
 		return fmt.Errorf("enc_stem step: %w", err)
 	}
 	e.encStemDur = time.Since(tStem)
-	canonicalizeFP16Bytes(e.encBufA)
+	if len(e.encoderChunks) > 0 && e.encoderChunks[0].chain.RequiresNeNormInputs() {
+		canonicalizeFP16Bytes(e.encBufA)
+	}
 
 	curIn, curOut := e.encBufA, e.encBufB
 	for ci := range e.encoderChunks {
@@ -610,17 +767,41 @@ func (e *ParakeetEngine) EncodeMel(mel []float32, validEncLen int) error {
 			return fmt.Errorf("encoder_chunks[%d] step: %w", ci, err)
 		}
 		e.encChunksDur += time.Since(tEnc)
-		canonicalizeFP16Bytes(outBuf)
 		if !ec.ref.IncludesJointEnc {
+			if ci+1 < len(e.encoderChunks) && e.encoderChunks[ci+1].chain.RequiresNeNormInputs() {
+				canonicalizeFP16Bytes(outBuf)
+			}
 			curIn, curOut = curOut, curIn
 		}
 	}
+	e.activeEncProj = e.encProjBuf
 	return nil
 }
 
 // runPredStep advances the 2-layer LSTM prediction network + joint.pred on tokenID,
 // writing pred_u directly into joint_step's input[1] surface and updating (h0, c0, h1, c1).
 func (e *ParakeetEngine) runPredStep(tokenID int32) error {
+	if e.extDecodeActive {
+		if err := packPredEmbeddingFast(e.predX, e.embed, tokenID, e.manifest.PredHidden); err != nil {
+			return err
+		}
+		t0 := time.Now()
+		if err := e.predStep.ExecDirect(); err != nil {
+			return fmt.Errorf("pred_step(token=%d): %w", tokenID, err)
+		}
+		e.predStepDur += time.Since(t0)
+
+		outBytes := e.extPredOut.Bytes()
+		packedIn := e.extPredPacked.Bytes()
+		h := e.manifest.PredHidden
+		reqNorm := e.predStep.RequiresNeNormInputs()
+		copyCanonicalStateFast(e.predH0In, outBytes[e.extPredStateOffs[0]:], h, reqNorm)
+		copyCanonicalStateFast(packedIn[e.extPredInOffs[0]:], outBytes[e.extPredStateOffs[1]:], h, reqNorm)
+		copyCanonicalStateFast(packedIn[e.extPredInOffs[1]:], outBytes[e.extPredStateOffs[2]:], h, reqNorm)
+		copyCanonicalStateFast(packedIn[e.extPredInOffs[2]:], outBytes[e.extPredStateOffs[3]:], h, reqNorm)
+		return nil
+	}
+
 	if err := PackPredEmbedding(e.predX, e.embed, tokenID, e.manifest.PredHidden); err != nil {
 		return err
 	}
@@ -630,21 +811,27 @@ func (e *ParakeetEngine) runPredStep(tokenID int32) error {
 	}
 	e.predStepDur += time.Since(t0)
 
-	canonicalizeFP16Bytes(e.jointPredU)
-	copy(e.predH0In, e.predH0Out)
-	canonicalizeFP16Bytes(e.predH0In)
-	copy(e.predC0In, e.predC0Out)
-	canonicalizeFP16Bytes(e.predC0In)
-	copy(e.predH1In, e.predH1Out)
-	canonicalizeFP16Bytes(e.predH1In)
-	copy(e.predC1In, e.predC1Out)
-	canonicalizeFP16Bytes(e.predC1In)
+	if e.jointStep != nil && e.jointStep.RequiresNeNormInputs() {
+		canonicalizeFP16Bytes(e.jointPredU)
+	}
+	reqNorm := e.predStep.RequiresNeNormInputs()
+	copyCanonicalStateFast(e.predH0In, e.predH0Out, e.manifest.PredHidden, reqNorm)
+	copyCanonicalStateFast(e.predC0In, e.predC0Out, e.manifest.PredHidden, reqNorm)
+	copyCanonicalStateFast(e.predH1In, e.predH1Out, e.manifest.PredHidden, reqNorm)
+	copyCanonicalStateFast(e.predC1In, e.predC1Out, e.manifest.PredHidden, reqNorm)
 	return nil
 }
 
 // runJointStep computes TDT logits for the current jointEncT and jointPredU surfaces.
 func (e *ParakeetEngine) runJointStep() error {
 	t0 := time.Now()
+	if e.jointDirectExec {
+		if err := e.jointStep.ExecDirect(); err != nil {
+			return fmt.Errorf("joint_step: %w", err)
+		}
+		e.jointStepDur += time.Since(t0)
+		return UnpackJointLogits(e.logits, e.jointLogitsView)
+	}
 	if _, err := e.jointStep.StepInto(e.jointIn, e.jointOut); err != nil {
 		return fmt.Errorf("joint_step: %w", err)
 	}
@@ -674,7 +861,7 @@ func (e *ParakeetEngine) TranscribeSamples(
 	bucketDurS := float64(m.TMel*m.Mel.HopLength) / float64(m.Mel.SampleRate)
 
 	tMel := time.Now()
-	mel, validMelLen, err := ComputeNeMoMelFeatures(samples, m.Mel, m.TMel)
+	mel, validMelLen, err := e.melPlan.Compute(samples, m.TMel)
 	if err != nil {
 		return nil, fmt.Errorf("compute nemo mel: %w", err)
 	}
@@ -729,9 +916,10 @@ func (e *ParakeetEngine) TranscribeSamples(
 	loadedFrame := -1
 	symbolsOnFrame := 0
 
+	jointReqNorm := e.jointStep != nil && e.jointStep.RequiresNeNormInputs()
 	for t < validEncLen {
 		if t != loadedFrame {
-			if err := ExtractEncFrame(e.jointEncT, e.encProjBuf, t, m.JointHidden, m.TEnc); err != nil {
+			if err := extractEncFrameFast(e.jointEncT, e.activeEncProj, t, m.JointHidden, m.TEnc, jointReqNorm); err != nil {
 				return nil, err
 			}
 			loadedFrame = t
