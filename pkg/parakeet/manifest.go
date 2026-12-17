@@ -83,6 +83,10 @@ type ParakeetManifest struct {
 	SourceFormat            string            `json:"source_format,omitempty"`
 	Target                  string            `json:"target,omitempty"`
 	DType                   string            `json:"dtype,omitempty"`
+	Quant                   string            `json:"quant,omitempty"`
+	EncoderQuant            string            `json:"encoder_quant,omitempty"`
+	DecoderQuant            string            `json:"decoder_quant,omitempty"`
+	JointQuant              string            `json:"joint_quant,omitempty"`
 	DModel                  int               `json:"d_model"`
 	IntermediateSize        int               `json:"intermediate_size"`
 	NumHeads                int               `json:"num_heads"`
