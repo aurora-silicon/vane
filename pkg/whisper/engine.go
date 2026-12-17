@@ -1,4 +1,4 @@
-package main
+package whisper
 
 import (
 	"encoding/binary"
@@ -327,6 +327,14 @@ func GreedyArgmax(logits []float32) (int32, error) {
 		return 0, errors.New("no valid unsuppressed logit available")
 	}
 	return bestID, nil
+}
+
+// ErrNoMatchingDevice is returned when no compatible Linux accel/ane device is available.
+var ErrNoMatchingDevice = ane.ErrNoMatchingDevice
+
+// Open loads a Whisper model bundle using the Linux accel/ane transport.
+func Open(modelPath string, opts EngineOptions) (*WhisperEngine, error) {
+	return OpenWhisperEngine(ane.LinuxTransport{}, modelPath, opts)
 }
 
 // OpenWhisperEngine loads a Whisper model directory, validates all weights and chain
@@ -943,4 +951,56 @@ func (e *WhisperEngine) TranscribeMel(mel []float32, cfg TranscribeConfig, onTok
 		RTF:             rtf,
 		Speedup30s:      speedup30s,
 	}, nil
+}
+
+// TranscribeSamples computes the Whisper log-Mel spectrogram from 16 kHz mono float32
+// samples ([-1, 1]) and transcribes it, filling MelMS and audio speedup fields.
+func (e *WhisperEngine) TranscribeSamples(
+	samples []float32,
+	cfg TranscribeConfig,
+	onToken func(id int32, chunk string),
+) (*TranscribeResult, error) {
+	if e == nil || e.closed {
+		return nil, errors.New("engine is closed")
+	}
+	tMel := time.Now()
+	mel, err := ComputeWhisperLogMel(samples, e.manifest.NumMelBins)
+	if err != nil {
+		return nil, fmt.Errorf("compute log-mel: %w", err)
+	}
+	melDur := time.Since(tMel)
+
+	res, err := e.TranscribeMel(mel, cfg, onToken)
+	if err != nil {
+		return nil, err
+	}
+	res.MelMS = float64(melDur.Nanoseconds()) / 1e6
+	res.TotalMS += res.MelMS
+	totalS := res.TotalMS / 1000.0
+	audioDurS := float64(len(samples)) / float64(WhisperSampleRate)
+	if totalS > 0 {
+		res.RTF = totalS / float64(WhisperChunkSecs)
+		res.Speedup30s = float64(WhisperChunkSecs) / totalS
+		if audioDurS > 0 {
+			res.AudioDurationS = audioDurS
+			res.AudioSpeedup = audioDurS / totalS
+		}
+	}
+	return res, nil
+}
+
+// TranscribeWAV loads a 16-bit PCM 16 kHz RIFF/WAVE file and transcribes it.
+func (e *WhisperEngine) TranscribeWAV(
+	wavPath string,
+	cfg TranscribeConfig,
+	onToken func(id int32, chunk string),
+) (*TranscribeResult, error) {
+	if e == nil || e.closed {
+		return nil, errors.New("engine is closed")
+	}
+	samples, err := ReadWAV16kMono(wavPath)
+	if err != nil {
+		return nil, err
+	}
+	return e.TranscribeSamples(samples, cfg, onToken)
 }

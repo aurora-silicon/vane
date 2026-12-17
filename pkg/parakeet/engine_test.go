@@ -1,4 +1,4 @@
-package main
+package parakeet
 
 import (
 	"bytes"
@@ -924,72 +924,6 @@ func TestOpenParakeetEngineAtomicRollbackOnMidLoadFailure(t *testing.T) {
 		t.Fatal("expected OpenParakeetEngine to fail on injected EIO during joint_step load")
 	}
 	tr2.assertClean(t)
-}
-
-func TestRunCLIModesAndErrorHandling(t *testing.T) {
-	spec := defaultSyntheticSpec()
-	tr := newTrackingMockTransport(ane.ChipH17, buildTDTScenarioCompute(spec))
-	tr.maxLoadedPrograms = 2 // exercises streaming encode through CLI
-	bundleDir := buildSyntheticParakeetBundle(t, tr, spec)
-
-	samples := testAudioFor6EncFrames()
-	pcm := make([]byte, len(samples)*2)
-	for i, s := range samples {
-		binary.LittleEndian.PutUint16(pcm[2*i:], uint16(int16(s*32767.0)))
-	}
-	wavBytes := buildTestWAV(16000, 1, 16, pcm, "", nil, false, false)
-	wavPath := filepath.Join(t.TempDir(), "test.wav")
-	if err := os.WriteFile(wavPath, wavBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. -json output
-	var out, errBuf bytes.Buffer
-	code := runCLI([]string{"-model", bundleDir, "-wav", wavPath, "-json"}, tr, &out, &errBuf)
-	if code != 0 {
-		t.Fatalf("runCLI -json exit=%d stderr=%s", code, errBuf.String())
-	}
-	var parsed TranscribeResult
-	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
-		t.Fatalf("unmarshal CLI JSON: %v\nraw=%s", err, out.String())
-	}
-	if parsed.Text != "Hello, world!" || parsed.ResidencyMode != "stream-encode" {
-		t.Fatalf("unexpected CLI JSON result: %+v", parsed)
-	}
-
-	// 2. -stream -profile -verbose -max-symbols
-	out.Reset()
-	errBuf.Reset()
-	code = runCLI([]string{"-model", bundleDir, "-wav", wavPath, "-stream", "-profile", "-verbose", "-max-symbols", "2"}, tr, &out, &errBuf)
-	if code != 0 {
-		t.Fatalf("runCLI -stream exit=%d stderr=%s", code, errBuf.String())
-	}
-	if strings.TrimSpace(out.String()) != "Hello, world!" {
-		t.Fatalf("unexpected streamed stdout: %q", out.String())
-	}
-	if !strings.Contains(errBuf.String(), "mel_ms=") || !strings.Contains(errBuf.String(), "mode=stream-encode") {
-		t.Fatalf("expected profile/verbose details on stderr, got: %s", errBuf.String())
-	}
-
-	// 3. Missing required flags & negative -max-symbols.
-	out.Reset()
-	errBuf.Reset()
-	if code := runCLI([]string{"-model", bundleDir}, tr, &out, &errBuf); code != 1 {
-		t.Fatalf("expected exit 1 on missing -wav, got %d", code)
-	}
-	if code := runCLI([]string{"-model", bundleDir, "-wav", wavPath, "-max-symbols", "-1"}, tr, &out, &errBuf); code != 1 {
-		t.Fatalf("expected exit 1 on negative -max-symbols, got %d", code)
-	}
-
-	// 4. ErrNoMatchingDevice returns ane.ExitSkip.
-	emptyTr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{}, nil)
-	out.Reset()
-	errBuf.Reset()
-	if code := runCLI([]string{"-model", bundleDir, "-wav", wavPath}, emptyTr, &out, &errBuf); code != ane.ExitSkip {
-		t.Fatalf("expected ExitSkip (%d) when no device present, got %d (stderr=%s)", ane.ExitSkip, code, errBuf.String())
-	}
-
-	tr.assertClean(t)
 }
 
 func TestParakeetEngineVocab(t *testing.T) {

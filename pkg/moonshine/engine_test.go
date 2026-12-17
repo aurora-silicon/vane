@@ -1,4 +1,4 @@
-package main
+package moonshine
 
 import (
 	"bytes"
@@ -948,61 +948,5 @@ func TestEngineStreamEncodeAndCtxLimitAndAtomicRollback(t *testing.T) {
 			}
 			tr.assertZeroLeaks(t)
 		})
-	}
-}
-
-func TestRunCLI(t *testing.T) {
-	b := createMockMoonshineBundle(t)
-	wavPath := filepath.Join(t.TempDir(), "test.wav")
-	wavBytes := buildWAVBytes(16000, 1, 16, 1, nil, encodePCM16(make([]int16, 63)))
-	if err := os.WriteFile(wavPath, wavBytes, 0o644); err != nil {
-		t.Fatalf("write wav: %v", err)
-	}
-
-	// JSON output.
-	{
-		tr := newTrackingMockTransport(ane.ChipH17, makeDeterministicMockCompute(t, b, [][]int32{{3, 4, 5, 2}}))
-		tr.hwxToTag = b.hwxToTag
-		var out, errBuf bytes.Buffer
-		code := runCLI([]string{"-model", b.dir, "-wav", wavPath, "-json"}, tr, &out, &errBuf)
-		if code != 0 {
-			t.Fatalf("runCLI(-json) exit=%d stderr=%s", code, errBuf.String())
-		}
-		var res TranscribeResult
-		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
-			t.Fatalf("unmarshal CLI JSON: %v (raw=%s)", err, out.String())
-		}
-		if res.Text != "Hi world!" || res.StopReason != "eos" {
-			t.Fatalf("unexpected CLI JSON result: %+v", res)
-		}
-		tr.assertZeroLeaks(t)
-	}
-
-	// Stream + profile + verbose output.
-	{
-		tr := newTrackingMockTransport(ane.ChipH17, makeDeterministicMockCompute(t, b, [][]int32{{3, 4, 5, 2}}))
-		tr.hwxToTag = b.hwxToTag
-		var out, errBuf bytes.Buffer
-		code := runCLI([]string{"-model", b.dir, "-wav", wavPath, "-stream", "-profile", "-verbose"}, tr, &out, &errBuf)
-		if code != 0 {
-			t.Fatalf("runCLI(-stream -profile -verbose) exit=%d stderr=%s", code, errBuf.String())
-		}
-		if strings.TrimSpace(out.String()) != "Hi world!" {
-			t.Fatalf("stdout = %q, want \"Hi world!\"", out.String())
-		}
-		if !strings.Contains(errBuf.String(), "realtime=") || !strings.Contains(errBuf.String(), "mode=resident") {
-			t.Fatalf("stderr missing expected profile/verbose output: %s", errBuf.String())
-		}
-		tr.assertZeroLeaks(t)
-	}
-
-	// Missing device -> ExitSkip.
-	{
-		emptyTr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{}, nil)
-		var out, errBuf bytes.Buffer
-		code := runCLI([]string{"-model", b.dir, "-wav", wavPath}, emptyTr, &out, &errBuf)
-		if code != ane.ExitSkip {
-			t.Fatalf("expected ExitSkip (%d), got %d (stderr=%s)", ane.ExitSkip, code, errBuf.String())
-		}
 	}
 }

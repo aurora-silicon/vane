@@ -1,4 +1,4 @@
-package main
+package parakeet
 
 import (
 	"encoding/binary"
@@ -396,6 +396,14 @@ func loadParakeetVocab(m *ParakeetManifest) ([]string, error) {
 		return vocab, nil
 	}
 	return nil, fmt.Errorf("tokenizer %q missing valid model.vocab", tp)
+}
+
+// ErrNoMatchingDevice is returned when no compatible Linux accel/ane device is available.
+var ErrNoMatchingDevice = ane.ErrNoMatchingDevice
+
+// Open loads a Parakeet-TDT model bundle using the Linux accel/ane transport.
+func Open(modelPath string, opts EngineOptions) (*ParakeetEngine, error) {
+	return OpenParakeetEngine(ane.LinuxTransport{}, modelPath, opts)
 }
 
 // OpenParakeetEngine loads a Parakeet-TDT model bundle, validates all weights and chain

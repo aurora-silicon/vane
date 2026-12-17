@@ -1,4 +1,4 @@
-package main
+package whisper
 
 import (
 	"bytes"
@@ -869,62 +869,31 @@ func TestWhisperEnginePartialLoadZeroLeaks(t *testing.T) {
 	}
 }
 
-func TestRunCLIJSONAndDumps(t *testing.T) {
+func TestWhisperEngineTranscribeSamplesAndWAVErrors(t *testing.T) {
+	var nilEng *WhisperEngine
+	if _, err := nilEng.TranscribeSamples(nil, TranscribeConfig{}, nil); err == nil {
+		t.Fatal("nil (*WhisperEngine).TranscribeSamples must return error")
+	}
+	if _, err := nilEng.TranscribeWAV("/nonexistent.wav", TranscribeConfig{}, nil); err == nil {
+		t.Fatal("nil (*WhisperEngine).TranscribeWAV must return error")
+	}
+
 	f := createTinyWhisperFixture(t, ane.ChipH17, false, false)
-	// Stage load order: 0=stem, 1=enc0, 2=enc1, 3=cross_kv, 4=dec0, 5=final_norm, 6=lm0, 7=lm1
-	tr := newTrackingMockTransport(ane.ChipH17, func(stageIdx int, inputs [][]byte, _ int) []byte {
-		switch stageIdx {
-		case 0, 1, 2:
-			return make([]byte, SurfSpan(f.dModel, 1, f.sLen))
-		case 3:
-			return make([]byte, 2*(SurfSpan(f.nHeads, f.headDim, f.sLen)+SurfSpan(f.nHeads, f.sLen, f.headDim)))
-		case 4:
-			return make([]byte, SurfSpan(f.dModel, 1, 1)+4*SurfSpan(f.nHeads, 1, f.headDim))
-		case 5:
-			return make([]byte, SurfSpan(f.dModel, 1, 1))
-		case 6:
-			out := make([]byte, SurfSpan(6, 1, 1))
-			binary.LittleEndian.PutUint16(out[f.helloID*RowAlignBytes:], fp16.FromFloat32(3.0))
-			return out
-		case 7:
-			return make([]byte, SurfSpan(6, 1, 1))
-		default:
-			return nil
-		}
-	})
-
-	melPath := filepath.Join(t.TempDir(), "mel.f32")
-	melData := make([]float32, f.nMels*2*f.sLen)
-	if err := writeFloat32LE(melPath, melData); err != nil {
-		t.Fatal(err)
-	}
-	logitsPath := filepath.Join(t.TempDir(), "step0.f32")
-
-	var stdout, stderr bytes.Buffer
-	rc := runCLI([]string{
-		"--model-dir", f.dir,
-		"--mel-f32", melPath,
-		"--max-tokens", "1",
-		"--dump-step0-logits", logitsPath,
-		"--json",
-	}, tr, &stdout, &stderr)
-	if rc != 0 {
-		t.Fatalf("runCLI rc=%d stderr=%s", rc, stderr.String())
-	}
-	var res TranscribeResult
-	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
-		t.Fatalf("unmarshal CLI JSON: %v\nraw=%s", err, stdout.String())
-	}
-	if res.Text != "Hello" {
-		t.Fatalf("CLI Text=%q, want \"Hello\"", res.Text)
-	}
-	dumped, err := readFloat32LE(logitsPath)
+	tr := newTrackingMockTransport(ane.ChipH17, nil)
+	eng, err := OpenWhisperEngine(tr, f.dir, EngineOptions{InPlace: true})
 	if err != nil {
-		t.Fatalf("read dumped logits: %v", err)
+		t.Fatalf("OpenWhisperEngine: %v", err)
 	}
-	if len(dumped) != f.vocabSize || math.Abs(float64(dumped[f.helloID]-3.0)) > 1e-3 {
-		t.Fatalf("unexpected dumped logits: len=%d val[0]=%v", len(dumped), dumped[f.helloID])
+	if _, err := eng.TranscribeWAV(filepath.Join(t.TempDir(), "missing.wav"), TranscribeConfig{}, nil); err == nil {
+		t.Fatal("TranscribeWAV on missing file must return error")
 	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := eng.TranscribeSamples(make([]float32, 160), TranscribeConfig{}, nil); err == nil {
+		t.Fatal("closed (*WhisperEngine).TranscribeSamples must return error")
+	}
+	assertZeroTransportLeaks(t, tr, "TranscribeSamplesAndWAVErrors")
 }
 
 func assertZeroTransportLeaks(t *testing.T, tr *trackingMockTransport, ctx string) {
