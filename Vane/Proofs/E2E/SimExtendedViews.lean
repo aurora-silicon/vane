@@ -37,58 +37,12 @@ open Vane.Proofs.ProofHelpers
 -- 1. General Legacy-Step Lift Helpers
 -- ============================================================================
 
-private theorem except_ite_throw_v {α β : Type} {c : Bool} {msg : String} {k1 : α → Except String β}
-    {k2 : Except String β} {v : β}
-    (h : (if c = true then throw msg >>= k1 else k2) = Except.ok v) :
-    c = false ∧ k2 = Except.ok v := by
-  cases c with
-  | true => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  | false => exact ⟨rfl, h⟩
-
-private theorem except_ite_prop_throw_v {P : Prop} [Decidable P] {α β : Type} {msg : String}
-    {k1 : α → Except String β} {k2 : Except String β} {v : β}
-    (h : (if P then throw msg >>= k1 else k2) = Except.ok v) :
-    ¬ P ∧ k2 = Except.ok v := by
-  by_cases hp : P
-  · simp [hp, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
-
 private theorem array_toList_get0_mem {α : Type} [Inhabited α] {a : Array α} (h : a.size = 1) :
     a[0]! ∈ a.toList := by
   have h0 : 0 < a.size := by omega
   have hEq : a[0]! = a[0]'h0 := by simp [getElem!_pos a 0 h0]
   rw [hEq]
   exact Array.getElem_mem_toList h0
-
-private theorem logicalToDims?_pos {sh : List Nat} {d : TensorDims} (h : logicalToDims? sh = some d) :
-    sh.all (· > 0) = true :=
-  logicalToDims?_all_pos h
-
-private theorem onnxShapeToDims?_pos {sh : List Nat} {d : TensorDims} (h : onnxShapeToDims? sh = some d) :
-    sh.all (· > 0) = true := by
-  rw [onnxShapeToDims?_eq_logicalToDims?_core] at h
-  have hC := logicalToDims?_all_pos h
-  cases sh with
-  | nil => simp [onnxShapeToCoreShape, logicalToDims?] at h
-  | cons a r0 =>
-    cases r0 with
-    | nil =>
-      simp only [onnxShapeToCoreShape, List.all_cons, List.all_nil, Bool.and_true] at hC ⊢
-      exact hC
-    | cons b r1 =>
-      cases r1 with
-      | nil =>
-        simp only [onnxShapeToCoreShape] at hC
-        split at hC <;> simpa using hC
-      | cons c r2 =>
-        cases r2 with
-        | nil =>
-          simp only [onnxShapeToCoreShape, List.all_cons, List.all_nil, Bool.and_true] at hC ⊢
-          exact hC
-        | cons e r3 =>
-          cases r3 with
-          | nil => simpa [onnxShapeToCoreShape] using hC
-          | cons f r4 => simp [onnxShapeToCoreShape, logicalToDims?] at h
 
 private theorem resolveOnnxReshapeShape_props {allowZero : Nat} {inShape outShape : List Nat}
     {shapeVals : Array Int} (h : resolveOnnxReshapeShape allowZero inShape shapeVals = .ok outShape) :
@@ -106,8 +60,8 @@ private theorem resolveOnnxReshapeShape_props {allowZero : Nat} {inShape outShap
       else pure oSh) = Except.ok outShape →
       outShape.all (· > 0) = true ∧ shapeProd outShape = shapeProd inShape := by
     intro oSh hT
-    obtain ⟨hPosF, hT1⟩ := except_ite_throw_v hT
-    obtain ⟨hProdF, hT2⟩ := except_ite_throw_v hT1
+    obtain ⟨hPosF, hT1⟩ := except_ite_throw_any hT
+    obtain ⟨hProdF, hT2⟩ := except_ite_throw_any hT1
     cases hT2
     have hPos : outShape.all (· > 0) = true := by
       cases hA : outShape.all (· > 0) with | true => rfl | false => simp [hA] at hPosF
@@ -116,8 +70,8 @@ private theorem resolveOnnxReshapeShape_props {allowZero : Nat} {inShape outShap
   | none => exact hTail rawResolved h1
   | some p =>
     dsimp only at h1
-    obtain ⟨_, h1a⟩ := except_ite_throw_v h1
-    obtain ⟨_, h1b⟩ := except_ite_throw_v h1a
+    obtain ⟨_, h1a⟩ := except_ite_throw_any h1
+    obtain ⟨_, h1b⟩ := except_ite_throw_any h1a
     exact hTail (rawResolved.set p (shapeProd inShape / knownProd)) h1b
 
 private theorem insertSortedNat_mem (x : Nat) (l : List Nat) (a : Nat) :
@@ -346,7 +300,7 @@ private theorem resolveOnnxSplitSizes_sum {opset : Int} {dim k : Nat}
     (h : resolveOnnxSplitSizes opset dim k numOutputs? splitVals? = .ok sizes) :
     sizes.sum = dim := by
   unfold resolveOnnxSplitSizes at h
-  obtain ⟨hKNe0, h1⟩ := except_ite_throw_v h
+  obtain ⟨hKNe0, h1⟩ := except_ite_throw_any h
   have hKPos : 0 < k := by
     have : k ≠ 0 := by simpa [beq_iff_eq] using hKNe0
     omega
@@ -377,9 +331,9 @@ private theorem resolveOnnxSplitSizes_sum {opset : Int} {dim k : Nat}
     cases splitVals? with
     | some vals =>
       dsimp only at h2
-      obtain ⟨_, h3⟩ := except_ite_throw_v h2
+      obtain ⟨_, h3⟩ := except_ite_throw_any h2
       obtain ⟨szs, _, h4⟩ := except_bind_ok h3
-      obtain ⟨hTot, h5⟩ := except_ite_throw_v h4
+      obtain ⟨hTot, h5⟩ := except_ite_throw_any h4
       cases h5
       have hEq : List.foldl (· + ·) 0 sizes = dim := by simpa [bne_eq_false_iff_eq] using hTot
       simpa [list_foldl_add_eq_sum] using hEq
@@ -387,11 +341,11 @@ private theorem resolveOnnxSplitSizes_sum {opset : Int} {dim k : Nat}
       dsimp only at h2
       by_cases h18 : opset >= 18
       · simp only [h18, ↓reduceIte] at h2
-        obtain ⟨_, h3⟩ := except_ite_throw_v h2
+        obtain ⟨_, h3⟩ := except_ite_throw_any h2
         exact computeEqualSplitSizes18_sum _ dim k h3
       · simp only [h18, ↓reduceIte] at h2
-        obtain ⟨hMod, h3⟩ := except_ite_throw_v h2
-        obtain ⟨_, h4⟩ := except_ite_throw_v h3
+        obtain ⟨hMod, h3⟩ := except_ite_throw_any h2
+        obtain ⟨_, h4⟩ := except_ite_throw_any h3
         cases h4
         have hMod0 : dim % k = 0 := by simpa [bne_eq_false_iff_eq] using hMod
         rw [list_sum_replicate_nat]
@@ -401,8 +355,8 @@ private theorem resolveOnnxSplitSizes_sum {opset : Int} {dim k : Nat}
   | none => exact hTail h1
   | some nOut =>
     dsimp only at h1
-    obtain ⟨_, h1a⟩ := except_ite_throw_v h1
-    obtain ⟨_, h1b⟩ := except_ite_throw_v h1a
+    obtain ⟨_, h1a⟩ := except_ite_throw_any h1
+    obtain ⟨_, h1b⟩ := except_ite_throw_any h1a
     exact hTail h1b
 
 private theorem checkOutputsDisjointFromInt64_of_fresh (i64 : OnnxInt64InitMap) (outs : List String)
@@ -498,7 +452,7 @@ private theorem evalOnnxSplitOutputsAux_implies_extended
       | none => rw [hSl] at h; cases h
       | some y =>
         rw [hSl] at h; dsimp only at h
-        obtain ⟨_, h1⟩ := except_ite_throw_v h
+        obtain ⟨_, h1⟩ := except_ite_throw_any h
         exact ih h1
 
 /-- If legacy `evalOnnxSplit` succeeds, then `evalOnnxSplitExtended` succeeds with the exact same state. -/
@@ -507,20 +461,20 @@ theorem evalOnnxSplit_implies_extended {opset : Int} {evalSt : OnnxEvalState} {n
     (hOk : evalOnnxSplit opset evalSt.int64Inits evalSt.quantInits evalSt.deqEnv evalSt.env nd = .ok env') :
     evalOnnxSplitExtended opset evalSt nd = .ok { evalSt with env := env' } := by
   unfold evalOnnxSplit at hOk
-  obtain ⟨hOp13, h1⟩ := except_ite_prop_throw_v hOk
-  obtain ⟨hIO, h2⟩ := except_ite_throw_v h1
-  obtain ⟨hOuts, h3⟩ := except_ite_throw_v h2
+  obtain ⟨hOp13, h1⟩ := except_ite_prop_throw_any hOk
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+  obtain ⟨hOuts, h3⟩ := except_ite_throw_any h2
   obtain ⟨attrs, hAttrs, h4⟩ := except_bind_ok h3
   obtain ⟨⟨⟩, _, h5⟩ := except_bind_ok h4
   cases hX : onnxValEnvLookup evalSt.env nd.inputs[0]! with | none => simp [hX] at h5 | some x =>
   simp only [hX] at h5
-  obtain ⟨hDims, h6⟩ := except_ite_throw_v h5
-  obtain ⟨hAxBnd, h7⟩ := except_ite_throw_v h6
-  obtain ⟨_, h7b⟩ := except_ite_throw_v h7
+  obtain ⟨hDims, h6⟩ := except_ite_throw_any h5
+  obtain ⟨hAxBnd, h7⟩ := except_ite_throw_any h6
+  obtain ⟨_, h7b⟩ := except_ite_throw_any h7
   have hDimsSome : (onnxShapeToDims? x.shape).isSome = true := by
     cases hD : onnxShapeToDims? x.shape with | none => simp [hD] at hDims | some _ => rfl
   obtain ⟨dX, hDX⟩ := Option.isSome_iff_exists.mp hDimsSome
-  have hXPos : x.shape.all (· > 0) = true := onnxShapeToDims?_pos hDX
+  have hXPos : x.shape.all (· > 0) = true := onnxShapeToDims?_all_pos hDX
   have hRkNe0 : (x.shape.length == 0) = false := by
     cases hSh : x.shape with
     | nil => rw [hSh] at hDX; simp [onnxShapeToDims?, logicalToDims?, onnxShapeToCoreShape] at hDX
@@ -534,7 +488,7 @@ theorem evalOnnxSplit_implies_extended {opset : Int} {evalSt : OnnxEvalState} {n
     | none => simp [hSp, throw, MonadExcept.throw, bind, Except.bind] at h7b
     | some sp =>
       simp only [hSp] at h7b ⊢
-      obtain ⟨h1D, h7c⟩ := except_ite_throw_v h7b
+      obtain ⟨h1D, h7c⟩ := except_ite_throw_any h7b
       simp only [h1D, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at h7c ⊢
       obtain ⟨sizes, hSizes, h9⟩ := except_bind_ok h7c
       rw [hSizes]; dsimp only
@@ -966,8 +920,8 @@ theorem lowerReshapeExtended_sim
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerReshapeExtended at hStep
-  obtain ⟨hOp5, h1⟩ := except_ite_prop_throw_v hStep
-  obtain ⟨hIO, h2⟩ := except_ite_throw_v h1
+  obtain ⟨hOp5, h1⟩ := except_ite_prop_throw_any hStep
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
   obtain ⟨allowZero, hAllowZ, h3⟩ := except_bind_ok h2
   have hOut1 : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hIn2 : nd.inputs.size = 2 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.1
@@ -979,7 +933,7 @@ theorem lowerReshapeExtended_sim
   | none => simp [hShSpec] at h3
   | some shapeSpec =>
     simp only [hShSpec] at h3
-    obtain ⟨hSh1D, h4⟩ := except_ite_throw_v h3
+    obtain ⟨hSh1D, h4⟩ := except_ite_throw_any h3
     have hShSpecE : onnxInt64EnvLookup evalSt.int64Inits nd.inputs[1]! = some shapeSpec := by
       rw [← hRel.int64InitsEq]; exact hShSpec
     have mkEvalReshape : ∀ (x y : TensorVal UInt16) (outShape : List Nat),
@@ -1016,7 +970,7 @@ theorem lowerReshapeExtended_sim
         LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
       intro baseVid baseSh outShape baseTv tvIn hOnnxIn hResSh hOutDims hBLt hBCore hBSh hProdIn hDataIn hEq _ hInNN
       have hOutPos : outShape.all (· > 0) = true :=
-        onnxShapeToDims?_pos (Option.isSome_iff_exists.mp hOutDims).choose_spec
+        onnxShapeToDims?_all_pos (Option.isSome_iff_exists.mp hOutDims).choose_spec
       have hProdOut : shapeProd tvIn.shape = shapeProd outShape :=
         (resolveOnnxReshapeShape_props hResSh).2.symm
       let yOnnx : TensorVal UInt16 := {
@@ -1034,7 +988,7 @@ theorem lowerReshapeExtended_sim
           rw [hBSh, shapeProd_onnxShapeToCoreShape, shapeProd_onnxShapeToCoreShape, ← hProdIn, hProdOut]
         have hPosC : (onnxShapeToCoreShape outShape).toArray.all (· > 0) = true := by
           rw [← Array.all_toList]
-          exact logicalToDims?_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
+          exact logicalToDims?_all_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
             (Option.isSome_iff_exists.mp hOutDims).choose_spec)
         simp only [List.toList_toArray, hP, ↓reduceDIte, hPosC, ↓reduceIte, Option.some.injEq]
         apply tensorVal_ext_u16 (by simp [liftOnnxToCoreTensorVal, yOnnx])
@@ -1071,7 +1025,7 @@ theorem lowerReshapeExtended_sim
       cases sv with
       | packedSliced baseVid baseSh s k h dh idx swapSH =>
         dsimp only at h5
-        obtain ⟨hGuard, h6⟩ := except_ite_throw_v h5
+        obtain ⟨hGuard, h6⟩ := except_ite_throw_any h5
         simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, Option.isNone_eq_false_iff] at hGuard
         obtain ⟨hOutEq, hOutDims⟩ := hGuard
         obtain ⟨⟨nv1, outVid, rNds⟩, hEm, hPure⟩ := except_bind_ok h6
@@ -1082,7 +1036,7 @@ theorem lowerReshapeExtended_sim
         obtain ⟨yCore, envCore', hLe, hOutLt, hNoL, hEvNds, hCoreOut, hLo, hHi, hYSh, hYData⟩ :=
           emitPackedRank5Collapse4D_sim hEm hs hk hh hdh hIdx hBShCore hBLt hBCore
         have hOutPos : outShape.all (· > 0) = true :=
-          onnxShapeToDims?_pos (Option.isSome_iff_exists.mp hOutDims).choose_spec
+          onnxShapeToDims?_all_pos (Option.isSome_iff_exists.mp hOutDims).choose_spec
         have hProdEq : shapeProd tvSv.shape = shapeProd outShape :=
           (resolveOnnxReshapeShape_props hResShTv).2.symm
         have hEvROnnx : evalReshape outShape.toArray tvSv = some yCore := by
@@ -1170,7 +1124,7 @@ theorem lowerReshapeExtended_sim
           exact allNonNaNExt_add_symView hRel hOutParts.1 hNN (fun i => hNN0 _)
         · have hRkF := Bool.eq_false_iff.mpr hRk5
           simp only [hRkF, Bool.false_eq_true, ↓reduceIte] at h5
-          obtain ⟨hOutDimsN, h6⟩ := except_ite_throw_v h5
+          obtain ⟨hOutDimsN, h6⟩ := except_ite_throw_any h5
           have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
             cases hD : onnxShapeToDims? outShape with | none => simp [hD] at hOutDimsN | some _ => rfl
           exact finishBridged baseVid baseSh outShape baseTv tvSv hOnnxSv hResShTv hOutDims hBLt hBCore hBShEq
@@ -1198,7 +1152,7 @@ theorem lowerReshapeExtended_sim
           exact allNonNaNExt_add_symView hRel hOutParts.1 hNN (fun i => hNN0 _)
         · have hRkF := Bool.eq_false_iff.mpr hRk5
           simp only [hRkF, Bool.false_eq_true, ↓reduceIte] at h5
-          obtain ⟨hOutDimsN, h6⟩ := except_ite_throw_v h5
+          obtain ⟨hOutDimsN, h6⟩ := except_ite_throw_any h5
           have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
             cases hD : onnxShapeToDims? outShape with | none => simp [hD] at hOutDimsN | some _ => rfl
           exact finishBridged baseVid baseSh outShape baseTv tvSv hOnnxSv hResShTv hOutDims hBLt hBCore hBShEq
@@ -1235,7 +1189,7 @@ theorem lowerReshapeExtended_sim
         exact allNonNaNExt_add_symView hRel hOutParts.1 hNN (fun i => hNN0 _)
       · have hRkF := Bool.eq_false_iff.mpr hRk5
         simp only [hRkF, Bool.false_eq_true, ↓reduceIte] at h6
-        obtain ⟨hOutDimsN, h7⟩ := except_ite_throw_v h6
+        obtain ⟨hOutDimsN, h7⟩ := except_ite_throw_any h6
         have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
           cases hD : onnxShapeToDims? outShape with | none => simp [hD] at hOutDimsN | some _ => rfl
         exact finishBridged inVid inShape outShape (liftOnnxToCoreTensorVal tvIn) tvIn hOnnxIn hResShTv
@@ -1259,7 +1213,7 @@ theorem lowerTransposeExtended_sim
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerTransposeExtended at hStep
-  obtain ⟨hIO, h1⟩ := except_ite_throw_v hStep
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any hStep
   have hOut1 : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hOutProp := hOutProps nd.outputs[0]! (array_toList_get0_mem hOut1)
   have hOutParts := isNameBoundInState_false_parts hOutProp.2
@@ -1372,17 +1326,17 @@ theorem lowerUnsqueezeExtended_sim
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerUnsqueezeExtended at hStep
   obtain ⟨axesVals, hAxes, h1⟩ := except_bind_ok hStep
-  obtain ⟨hAxNe, h2⟩ := except_ite_throw_v h1
+  obtain ⟨hAxNe, h2⟩ := except_ite_throw_any h1
   obtain ⟨⟨inVid, inShape⟩, hInAct, h3⟩ := except_bind_ok h2
   obtain ⟨sortedAxes, hSort, h4⟩ := except_bind_ok h3
   have hOut1 : nd.outputs.size = 1 := by
     unfold extractOnnxUnsqueezeAxes at hAxes
     by_cases h13 : opset >= 13
     · simp only [h13, ↓reduceIte] at hAxes
-      obtain ⟨hIO, _⟩ := except_ite_throw_v hAxes
+      obtain ⟨hIO, _⟩ := except_ite_throw_any hAxes
       simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
     · simp only [h13, ↓reduceIte] at hAxes
-      obtain ⟨hIO, _⟩ := except_ite_throw_v hAxes
+      obtain ⟨hIO, _⟩ := except_ite_throw_any hAxes
       simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hOutProp := hOutProps nd.outputs[0]! (array_toList_get0_mem hOut1)
   have hOutParts := isNameBoundInState_false_parts hOutProp.2
@@ -1403,7 +1357,7 @@ theorem lowerUnsqueezeExtended_sim
     shapeProd_insertUnitAxesAux_v 0 sortedAxes (inShape.length + axesVals.size) inShape
       hSortProps.1 (by rw [hFiltAll, hSortProps.2.2]; simp; omega)
   have hInPos : inShape.all (· > 0) = true :=
-    onnxShapeToDims?_pos (Option.isSome_iff_exists.mp (hInDimsFn rfl)).choose_spec
+    onnxShapeToDims?_all_pos (Option.isSome_iff_exists.mp (hInDimsFn rfl)).choose_spec
   have hOutPos : outShape.all (· > 0) = true := insertUnitAxesAux_all_pos 0 sortedAxes _ inShape hInPos
   let yOnnx : TensorVal UInt16 := { shape := outShape, data := fun idx => tvIn.data ⟨idx.val, by rw [hTvSh, ← hProdOut]; exact idx.isLt⟩ }
   have hEvROnnx : evalReshape outShape.toArray tvIn = some yOnnx := by
@@ -1431,7 +1385,7 @@ theorem lowerUnsqueezeExtended_sim
   · have hRkF := Bool.eq_false_iff.mpr hRk5
     simp only [outShape] at hRkF
     simp only [hRkF, Bool.false_eq_true, ↓reduceIte] at h4
-    obtain ⟨hOutDimsN, h5⟩ := except_ite_throw_v h4
+    obtain ⟨hOutDimsN, h5⟩ := except_ite_throw_any h4
     have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
       dsimp only [outShape]
       cases hD : onnxShapeToDims? (insertUnitAxesAux 0 sortedAxes (inShape.length + axesVals.size) inShape) with
@@ -1444,7 +1398,7 @@ theorem lowerUnsqueezeExtended_sim
         rw [liftOnnxToCoreTensorVal_shape, shapeProd_onnxShapeToCoreShape, shapeProd_onnxShapeToCoreShape, hTvSh, hProdOut]
       have hPosC : (onnxShapeToCoreShape outShape).toArray.all (· > 0) = true := by
         rw [← Array.all_toList]
-        exact logicalToDims?_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
+        exact logicalToDims?_all_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
           (Option.isSome_iff_exists.mp hOutDims).choose_spec)
       simp only [List.toList_toArray, hP, ↓reduceDIte, hPosC, ↓reduceIte, Option.some.injEq]
       apply tensorVal_ext_u16 (by simp [liftOnnxToCoreTensorVal, yOnnx])
@@ -1537,9 +1491,9 @@ private theorem squeeze_shape_props {axesVals? : Option (Array Int)} {inShape ou
     exact ⟨h1, h2, rfl⟩
   | some axesVals =>
     dsimp only at hComp ⊢
-    obtain ⟨hNe, h1⟩ := except_ite_throw_v hComp
+    obtain ⟨hNe, h1⟩ := except_ite_throw_any hComp
     obtain ⟨sortedAxes, hSort, h2⟩ := except_bind_ok h1
-    obtain ⟨hAll1, h3⟩ := except_ite_throw_v h2
+    obtain ⟨hAll1, h3⟩ := except_ite_throw_any h2
     cases h3
     have hAll1T : sortedAxes.all (fun a => inShape.getD a 0 == 1) = true := by
       simpa [Bool.not_eq_false'] using hAll1
@@ -1567,10 +1521,10 @@ theorem lowerSqueezeExtended_sim
     unfold extractOnnxSqueezeAxes at hAxes
     by_cases h13 : opset >= 13
     · simp only [h13, ↓reduceIte] at hAxes
-      obtain ⟨hIO, _⟩ := except_ite_throw_v hAxes
+      obtain ⟨hIO, _⟩ := except_ite_throw_any hAxes
       simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
     · simp only [h13, ↓reduceIte] at hAxes
-      obtain ⟨hIO, _⟩ := except_ite_throw_v hAxes
+      obtain ⟨hIO, _⟩ := except_ite_throw_any hAxes
       simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hOutProp := hOutProps nd.outputs[0]! (array_toList_get0_mem hOut1)
   have hOutParts := isNameBoundInState_false_parts hOutProp.2
@@ -1600,9 +1554,9 @@ theorem lowerSqueezeExtended_sim
       simp only [hEvR]
     | some axesVals =>
       dsimp only at hSqSpec ⊢
-      obtain ⟨hEmp, hS1⟩ := except_ite_throw_v hSqSpec
+      obtain ⟨hEmp, hS1⟩ := except_ite_throw_any hSqSpec
       obtain ⟨sAx, hSAx, hS2⟩ := except_bind_ok hS1
-      obtain ⟨hAll1, hS3⟩ := except_ite_throw_v hS2
+      obtain ⟨hAll1, hS3⟩ := except_ite_throw_any hS2
       cases hS3
       simp only [hEmp, Bool.false_eq_true, ↓reduceIte, hSAx, hAll1, hEvR]
   have finishBridged : ∀ (baseVid : ValueId) (baseSh outShape : List Nat)
@@ -1644,7 +1598,7 @@ theorem lowerSqueezeExtended_sim
         rw [hBSh, shapeProd_onnxShapeToCoreShape, shapeProd_onnxShapeToCoreShape, ← hProdIn, hProdOut]
       have hPosC : (onnxShapeToCoreShape outShape).toArray.all (· > 0) = true := by
         rw [← Array.all_toList]
-        exact logicalToDims?_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
+        exact logicalToDims?_all_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
           (Option.isSome_iff_exists.mp hOutDims).choose_spec)
       simp only [List.toList_toArray, hP, ↓reduceDIte, hPosC, ↓reduceIte, Option.some.injEq]
       apply tensorVal_ext_u16 (by simp [liftOnnxToCoreTensorVal, yOnnx])
@@ -1680,7 +1634,7 @@ theorem lowerSqueezeExtended_sim
     cases sv with
     | packedSliced baseVid baseSh s k h dh idx swapSH =>
       dsimp only at h2
-      obtain ⟨hGuard, h3⟩ := except_ite_throw_v h2
+      obtain ⟨hGuard, h3⟩ := except_ite_throw_any h2
       simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, Option.isNone_eq_false_iff] at hGuard
       obtain ⟨hOutEq, hOutDims⟩ := hGuard
       obtain ⟨⟨nv1, outVid, rNds⟩, hEm, hPure⟩ := except_bind_ok h3
@@ -1759,7 +1713,7 @@ theorem lowerSqueezeExtended_sim
         exact allNonNaNExt_add_mp_act hRel hOutParts.1 hNN hYNN
     | flatView baseVid baseSh symSh =>
       rcases hSvValid with ⟨_, hProdS, hPosS, hBLt, _, baseTv, hBCore, hBShEq, hDataSv⟩
-      obtain ⟨hOutDimsN, h3⟩ := except_ite_throw_v h2
+      obtain ⟨hOutDimsN, h3⟩ := except_ite_throw_any h2
       have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
         cases hD : onnxShapeToDims? outShape with | none => simp [hD] at hOutDimsN | some _ => rfl
       exact finishBridged baseVid baseSh outShape baseTv tvSv hOnnxSv (hTvSvSh.symm ▸ hPosS) hCompTv hOutDims
@@ -1768,7 +1722,7 @@ theorem lowerSqueezeExtended_sim
           have hEq : tv0 = tvSv := Option.some.inj (hO0.symm.trans hOnnxSv); subst hEq; exact hNN0)
     | packedReshape baseVid baseSh s k h dh =>
       rcases hSvValid with ⟨_, hs, hk, hh, hdh, hBSh, hBLt, _, baseTv, hBCore, hBShEq, hDataSv⟩
-      obtain ⟨hOutDimsN, h3⟩ := except_ite_throw_v h2
+      obtain ⟨hOutDimsN, h3⟩ := except_ite_throw_any h2
       have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
         cases hD : onnxShapeToDims? outShape with | none => simp [hD] at hOutDimsN | some _ => rfl
       have hPosS : tvSv.shape.all (· > 0) = true := by rw [hTvSvSh]; simp [OnnxSymView.shape, hs, hk, hh, hdh]
@@ -1783,14 +1737,14 @@ theorem lowerSqueezeExtended_sim
     simp only [hSv] at h1
     obtain ⟨⟨inVid, inShape⟩, hInAct, h2⟩ := except_bind_ok h1
     obtain ⟨outShape, hComp, h3⟩ := except_bind_ok h2
-    obtain ⟨hOutDimsN, h4⟩ := except_ite_throw_v h3
+    obtain ⟨hOutDimsN, h4⟩ := except_ite_throw_any h3
     have hOutDims : (onnxShapeToDims? outShape).isSome = true := by
       cases hD : onnxShapeToDims? outShape with | none => simp [hD] at hOutDimsN | some _ => rfl
     have hLu := lookupActivation_ok hInAct
     obtain ⟨hInLt, tvIn, hOnnxIn, hCoreIn, hTvSh, hInDimsFn⟩ := hRel.mpValid nd.inputs[0]! inVid inShape false hLu
     simp only [Bool.false_eq_true, ↓reduceIte] at hCoreIn
     have hPosIn : tvIn.shape.all (· > 0) = true := by
-      rw [hTvSh]; exact onnxShapeToDims?_pos (Option.isSome_iff_exists.mp (hInDimsFn rfl)).choose_spec
+      rw [hTvSh]; exact onnxShapeToDims?_all_pos (Option.isSome_iff_exists.mp (hInDimsFn rfl)).choose_spec
     exact finishBridged inVid inShape outShape (liftOnnxToCoreTensorVal tvIn) tvIn hOnnxIn hPosIn
       (hTvSh.symm ▸ hComp) hOutDims hInLt hCoreIn (by rw [liftOnnxToCoreTensorVal_shape, hTvSh])
       (by rw [hTvSh]) (fun _ _ _ => rfl) h4 (fun hNN => by
@@ -1884,15 +1838,15 @@ theorem lowerSplitExtended_sim
     cases hSv : lookupSymView st.symViews nd.inputs[0]! with
     | some sv =>
       simp only [hSv] at hStep
-      obtain ⟨hOp13, h1⟩ := except_ite_prop_throw_v hStep
-      obtain ⟨hIO, h2⟩ := except_ite_throw_v h1
-      obtain ⟨hOuts, h3⟩ := except_ite_throw_v h2
+      obtain ⟨hOp13, h1⟩ := except_ite_prop_throw_any hStep
+      obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+      obtain ⟨hOuts, h3⟩ := except_ite_throw_any h2
       obtain ⟨attrs, hAttrs, h4⟩ := except_bind_ok h3
       obtain ⟨tvSv, hOnnxSv, hSvValid, _⟩ := hRel.symValid nd.inputs[0]! sv hSv
       cases sv with
       | packedPermuted baseVid baseSh s k h dh batchFirst swapSH =>
         dsimp only at h4
-        obtain ⟨hAxEqB, h5⟩ := except_ite_throw_v h4
+        obtain ⟨hAxEqB, h5⟩ := except_ite_throw_any h4
         have hSplitSplit : ∃ (splitVals? : Option (Array Int)) (sizes : List Nat) (symViews' : OnnxSymViewMap),
             (if (nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty) = true then
               match onnxInt64EnvLookup evalSt.int64Inits nd.inputs[1]! with
@@ -1911,7 +1865,7 @@ theorem lowerSplitExtended_sim
             | none => simp [hSp, throw, MonadExcept.throw, bind, Except.bind] at h5
             | some sp =>
               simp only [hSp] at h5
-              obtain ⟨h1D, h5b⟩ := except_ite_throw_v h5
+              obtain ⟨h1D, h5b⟩ := except_ite_throw_any h5
               simp only [bind, Except.bind, pure, Except.pure] at h5b
               obtain ⟨sizes, hSizes, h7⟩ := except_bind_ok h5b
               obtain ⟨symViews', hBind, hPure⟩ := except_bind_ok h7
@@ -2010,7 +1964,7 @@ theorem lowerSplitExtended_sim
         refine ⟨added, hSubEq, hMem, ?_⟩
         rw [hRel.quantInitsEq, hRel.int64InitsEq] at hEvFull
         unfold evalOnnxNode at hEvFull
-        obtain ⟨_, ha1⟩ := except_ite_throw_v hEvFull
+        obtain ⟨_, ha1⟩ := except_ite_throw_any hEvFull
         obtain ⟨_, _, ha2⟩ := except_bind_ok ha1
         obtain ⟨_, _, ha3⟩ := except_bind_ok ha2
         obtain ⟨_, _, ha4⟩ := except_bind_ok ha3
@@ -2042,12 +1996,12 @@ theorem lowerSliceExtended_sim
     cases hSv : lookupSymView st.symViews nd.inputs[0]! with
     | some sv =>
       simp only [hSv] at hStep
-      obtain ⟨hOp10, h1⟩ := except_ite_prop_throw_v hStep
-      obtain ⟨hIO, h2⟩ := except_ite_throw_v h1
-      obtain ⟨hAttr, h3⟩ := except_ite_throw_v h2
+      obtain ⟨hOp10, h1⟩ := except_ite_prop_throw_any hStep
+      obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+      obtain ⟨hAttr, h3⟩ := except_ite_throw_any h2
       obtain ⟨starts, hStarts, h4⟩ := except_bind_ok h3
       obtain ⟨ends, hEnds, h5⟩ := except_bind_ok h4
-      obtain ⟨hSE, h6⟩ := except_ite_throw_v h5
+      obtain ⟨hSE, h6⟩ := except_ite_throw_any h5
       have hOut1 : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
       have hOutProp := hOutProps nd.outputs[0]! (array_toList_get0_mem hOut1)
       have hOutParts := isNameBoundInState_false_parts hOutProp.2
@@ -2165,7 +2119,7 @@ theorem lowerSliceExtended_sim
           by_cases h5I : (nd.inputs.size >= 5 && !nd.inputs[4]!.isEmpty) = true
           · simp only [h5I, ↓reduceIte] at hStpC ⊢
             obtain ⟨s0, hs0, hP⟩ := except_bind_ok hStpC
-            obtain ⟨hsSz, hP2⟩ := except_ite_throw_v hP
+            obtain ⟨hsSz, hP2⟩ := except_ite_throw_any hP
             refine ⟨s0, ?_, hP2⟩
             rw [← hRel.int64InitsEq, hs0]; simp only [bind, Except.bind, hsSz, Bool.false_eq_true, ↓reduceIte]; rfl
           · have h5F := Bool.eq_false_iff.mpr h5I
@@ -2174,7 +2128,7 @@ theorem lowerSliceExtended_sim
         by_cases h4I : (nd.inputs.size >= 4 && !nd.inputs[3]!.isEmpty) = true
         · simp only [h4I, ↓reduceIte] at h6 ⊢
           obtain ⟨a0, ha0, h6a⟩ := except_bind_ok h6
-          obtain ⟨haSz, h6b⟩ := except_ite_throw_v h6a
+          obtain ⟨haSz, h6b⟩ := except_ite_throw_any h6a
           obtain ⟨steps, hStpSp, hCont⟩ := hStepCont a0 h6b
           refine ⟨a0, steps, ?_, hStpSp, hCont⟩
           rw [← hRel.int64InitsEq, ha0]; simp only [bind, Except.bind, haSz, Bool.false_eq_true, ↓reduceIte]; rfl
@@ -2184,7 +2138,7 @@ theorem lowerSliceExtended_sim
           exact ⟨((List.range starts.size).map Int.ofNat).toArray, steps, rfl, hStpSp, hCont⟩
       obtain ⟨axes, steps, hAxesSpec, hStepsSpec, h8⟩ := hExtractAxStp
       obtain ⟨⟨beg, en, stp⟩, hApp, h9⟩ := except_bind_ok h8
-      obtain ⟨hValidP, h10⟩ := except_ite_throw_v h9
+      obtain ⟨hValidP, h10⟩ := except_ite_throw_any h9
       cases sv with
       | packedPermuted baseVid baseSh s k h dh batchFirst swapSH =>
         dsimp only at h10
@@ -2301,7 +2255,7 @@ theorem lowerSliceExtended_sim
         refine ⟨added, hSubEq, hMem, ?_⟩
         rw [hRel.quantInitsEq, hRel.int64InitsEq] at hEvFull
         unfold evalOnnxNode at hEvFull
-        obtain ⟨_, ha1⟩ := except_ite_throw_v hEvFull
+        obtain ⟨_, ha1⟩ := except_ite_throw_any hEvFull
         obtain ⟨_, _, ha2⟩ := except_bind_ok ha1
         obtain ⟨_, _, ha3⟩ := except_bind_ok ha2
         obtain ⟨_, _, ha4⟩ := except_bind_ok ha3

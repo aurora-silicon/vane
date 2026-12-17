@@ -29,170 +29,11 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs.ProofHelpers
 
-private theorem except_ite_throw_any_rt {ε β : Type} {c : Bool} {e : ε}
-    {k1 : Unit → Except ε β} {k2 : Except ε β} {r : β}
-    (h : (if c = true then (throw e >>= k1) else k2) = .ok r) :
-    c = false ∧ k2 = .ok r := by
-  cases c with | true => cases h | false => exact ⟨rfl, h⟩
-
-private theorem except_ite_prop_throw_any_rt {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k1 : Unit → Except ε β} {k2 : Except ε β} {r : β}
-    (h : (if p then (throw e >>= k1) else k2) = .ok r) :
-    ¬ p ∧ k2 = .ok r := by
-  by_cases hp : p
-  · simp only [hp, ↓reduceIte] at h; cases h
-  · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
-
-private theorem array_toList_singleton {α : Type} [Inhabited α] {a : Array α} (h : a.size = 1) :
-    a.toList = [a[0]!] := by
-  cases hL : a.toList with
-  | nil => have := congrArg List.length hL; simp [h] at this
-  | cons x r =>
-    cases r with
-    | nil =>
-      have hx : a[0]! = x := by
-        have h0 : 0 < a.size := by omega
-        rw [getElem!_pos a 0 h0, ← Array.getElem_toList h0]; simp [hL]
-      rw [hx]
-    | cons _ _ => have := congrArg List.length hL; simp [h] at this
-
-private theorem except_bind_ok_ops {ε α β : Type} (x : α) (f : α → Except ε β) :
-    (Except.ok x >>= f) = f x := rfl
-
-private theorem logicalToDims?_pos {sh : List Nat} {d : TensorDims}
-    (h : logicalToDims? sh = some d) : sh.all (· > 0) = true := by
-  unfold logicalToDims? at h
-  split at h
-  · split at h
-    · rename_i hP; simp only [Bool.and_eq_true, decide_eq_true_eq] at hP; simp [hP]
-    · cases h
-  · split at h
-    · rename_i hP; simp only [Bool.and_eq_true, decide_eq_true_eq] at hP; simp [hP]
-    · cases h
-  · split at h
-    · rename_i hP; simp [hP]
-    · cases h
-  · cases h
-
-private theorem onnxShapeToDims?_all_pos {sh : List Nat} {d : TensorDims}
-    (h : onnxShapeToDims? sh = some d) : sh.all (· > 0) = true := by
-  unfold onnxShapeToDims? at h
-  cases hL : logicalToDims? sh with
-  | some d0 => exact logicalToDims?_pos hL
-  | none =>
-    simp only [hL] at h
-    have hC := logicalToDims?_pos h
-    unfold onnxShapeToCoreShape at hC
-    split at hC
-    · split at hC
-      · simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq] at hC ⊢
-        exact ⟨hC.2.1, hC.2.2⟩
-      · exact hC
-    · exact hC
-
 private theorem shapeProd_pos_of_all_pos : ∀ (sh : List Nat), sh.all (· > 0) = true → 0 < shapeProd sh
   | [], _ => Nat.zero_lt_one
   | a :: r, h => by
     simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [shapeProd]; exact Nat.mul_pos h.1 (shapeProd_pos_of_all_pos r h.2)
-
-private theorem flatIndex_4d_eq' (c a b ci ai bi : Nat) :
-    flatIndex [1, c, a, b] [0, ci, ai, bi] = ci * (a * b) + ai * b + bi := by
-  simp only [flatIndex, shapeProd, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
-  omega
-
-private theorem flatIndex_4d_lt' {c a b ci ai bi : Nat}
-    (hc : ci < c) (ha : ai < a) (hb : bi < b) :
-    flatIndex [1, c, a, b] [0, ci, ai, bi] < shapeProd [1, c, a, b] := by
-  rw [flatIndex_4d_eq']
-  simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-  have h1 : ai * b + bi < a * b := by
-    have hMul : (ai + 1) * b ≤ a * b := Nat.mul_le_mul_right b ha
-    rw [Nat.add_mul, Nat.one_mul] at hMul; omega
-  have h2 : (ci + 1) * (a * b) ≤ c * (a * b) := Nat.mul_le_mul_right (a * b) hc
-  rw [Nat.add_mul, Nat.one_mul] at h2
-  omega
-
-private theorem unflatten_4d_coords' {c a b i : Nat}
-    (_hc : 0 < c) (ha : 0 < a) (hb : 0 < b) (hi : i < shapeProd [1, c, a, b]) :
-    ∃ ci ai bi,
-      ci < c ∧ ai < a ∧ bi < b ∧
-      unflatten [1, c, a, b] i = [0, ci, ai, bi] ∧
-      flatIndex [1, c, a, b] [0, ci, ai, bi] = i := by
-  let ci := i / (a * b)
-  let ai := (i % (a * b)) / b
-  let bi := i % b
-  have hab : 0 < a * b := Nat.mul_pos ha hb
-  have hi' : i < c * (a * b) := by simpa [shapeProd] using hi
-  have hCi : ci < c := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
-  have hModAb : i % (a * b) < a * b := Nat.mod_lt i hab
-  have hAi : ai < a := Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq hModAb (Nat.mul_comm a b))
-  have hBi : bi < b := Nat.mod_lt i hb
-  have hModB : (i % (a * b)) % b = i % b := Nat.mod_mul_left_mod i a b
-  have hUnf : unflatten [1, c, a, b] i = [0, ci, ai, bi] := by
-    simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_one,
-      Nat.div_eq_of_lt hi', Nat.mod_eq_of_lt hi', hModB, ci, ai, bi]
-  have hFlat : flatIndex [1, c, a, b] [0, ci, ai, bi] = i := by
-    rw [flatIndex_4d_eq']
-    have hDm1 := Nat.div_add_mod i (a * b)
-    have hDm2 := Nat.div_add_mod (i % (a * b)) b
-    rw [hModB] at hDm2
-    have hC1 := Nat.mul_comm ci (a * b)
-    have hC2 := Nat.mul_comm ai b
-    dsimp only [ci, ai, bi] at hC1 hC2 ⊢
-    omega
-  exact ⟨ci, ai, bi, hCi, hAi, hBi, hUnf, hFlat⟩
-
-private theorem unflatten_flatIndex_4d' {c a b ci ai bi : Nat}
-    (hc : ci < c) (ha : ai < a) (hb : bi < b) :
-    unflatten [1, c, a, b] (flatIndex [1, c, a, b] [0, ci, ai, bi]) = [0, ci, ai, bi] := by
-  have hFl := flatIndex_4d_eq' c a b ci ai bi
-  have hLt := flatIndex_4d_lt' hc ha hb
-  have hab : 0 < a * b := Nat.mul_pos (by omega) (by omega)
-  have hSub : ai * b + bi < a * b := by
-    have hMul : (ai + 1) * b ≤ a * b := Nat.mul_le_mul_right b ha
-    rw [Nat.add_mul, Nat.one_mul] at hMul; omega
-  have hDiv1 : (ci * (a * b) + ai * b + bi) / (a * b) = ci := by
-    rw [Nat.add_assoc, Nat.mul_comm ci (a * b), Nat.mul_add_div hab, Nat.div_eq_of_lt hSub, Nat.add_zero]
-  have hMod1 : (ci * (a * b) + ai * b + bi) % (a * b) = ai * b + bi := by
-    rw [Nat.add_assoc, Nat.mul_comm ci (a * b), Nat.mul_add_mod, Nat.mod_eq_of_lt hSub]
-  have hDiv2 : (ai * b + bi) / b = ai := by
-    rw [Nat.mul_comm ai b, Nat.mul_add_div (by omega : 0 < b), Nat.div_eq_of_lt hb, Nat.add_zero]
-  have hMod2 : (ci * (a * b) + ai * b + bi) % b = bi := by
-    have hMulB : ci * (a * b) + ai * b + bi = b * (ci * a + ai) + bi := by
-      have h1 : ci * (a * b) = (ci * a) * b := (Nat.mul_assoc ci a b).symm
-      rw [h1, ← Nat.add_mul, Nat.mul_comm]
-    rw [hMulB, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
-  have hLt' : ci * (a * b) + ai * b + bi < c * (a * b) := by
-    rw [← hFl]; simpa [shapeProd] using hLt
-  rw [hFl]
-  simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_one,
-    Nat.div_eq_of_lt hLt', Nat.mod_eq_of_lt hLt', hDiv1, hMod1, hDiv2]
-  rw [Nat.mul_comm ai b, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
-
-private theorem lookupAll_replicate_rt (env : Env CoreQuantScalar) (vid : ValueId)
-    (v : TensorVal CoreQuantScalar) (h : env vid = some v) :
-    ∀ n, lookupAll env (List.replicate n vid) = some (List.replicate n v)
-  | 0 => rfl
-  | n + 1 => by
-    simp only [List.replicate_succ, lookupAll, h, lookupAll_replicate_rt env vid v h n]
-
-private theorem evalNode_concat_replicate_4d
-    (envCore : Env CoreQuantScalar) (nm : String) (ax n : Nat) (inVid outVid : ValueId)
-    (outSh : List Nat) (t y : TensorVal UInt16)
-    (hCore : envCore inVid = some (liftFp16Tensor t))
-    (hCat : evalConcat ax (List.replicate n t) = some y)
-    (hYSh : y.shape = outSh) :
-    evalNode onnxCoreQuantSem envCore {
-      name := nm, op := .concat ax, inputs := Array.replicate n inVid,
-      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
-    } = some (Env.set envCore outVid (liftFp16Tensor y)) := by
-  apply evalSingleOutputNode_sem onnxCoreQuantSem envCore _
-    (List.replicate n (liftFp16Tensor t)) outVid _ y rfl
-  · simp only [Array.toList_replicate]; exact lookupAll_replicate_rt envCore inVid _ hCore n
-  · simp only [onnxCoreQuantSem, mkCoreSemantics, onnxCoreQuantEvalCompute, coreFp16QuantEvalCompute]
-    rw [← List.map_replicate, evalConcat_liftFp16Tensor hCat]; rfl
-  · simpa using hYSh
 
 private theorem expand_match4_split {α : Type} {paddedIn outShape : List Nat}
     {k : ((Nat × Nat × Nat) × (Nat × Nat × Nat)) → Except String α} {msg : String} {v : α}
@@ -402,9 +243,9 @@ theorem lowerErf_sim
     LowerOnnxNodeExtResult opset st { st with nextVid := nv1, mp := mp1 } nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerErf at hStep
-  obtain ⟨hOp9, h1⟩ := except_ite_prop_throw_any_rt hStep
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_rt h1
-  obtain ⟨hAt, h3⟩ := except_ite_throw_any_rt h2
+  obtain ⟨hOp9, h1⟩ := except_ite_prop_throw_any hStep
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+  obtain ⟨hAt, h3⟩ := except_ite_throw_any h2
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hFreshEnv : onnxValEnvLookup evalSt.env nd.outputs[0]! = none :=
@@ -482,7 +323,7 @@ private theorem evalOnnxCoreBinaryTensor_same_shape_mul
     rw [hCoreShEq]; exact (onnxShapeToDims?_eq_logicalToDims?_core inShape).symm.trans hDOnnx
   have hAlignSelf : ∀ sh d0, logicalToDims? sh = some d0 → alignToLogical? sh sh = some d0 := by
     intro sh d0 hL
-    have hP := logicalToDims?_pos hL
+    have hP := logicalToDims?_all_pos hL
     unfold alignToLogical?
     simp only [hP, Bool.not_true, Nat.lt_irrefl, decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
       Nat.sub_self, List.replicate_zero, List.nil_append]
@@ -593,9 +434,9 @@ theorem lowerPow_sim
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerPow at hStep
-  obtain ⟨hOp7, h1⟩ := except_ite_prop_throw_any_rt hStep
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_rt h1
-  obtain ⟨hAt, h3⟩ := except_ite_throw_any_rt h2
+  obtain ⟨hOp7, h1⟩ := except_ite_prop_throw_any hStep
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+  obtain ⟨hAt, h3⟩ := except_ite_throw_any h2
   obtain ⟨pX, hXAct, h4⟩ := except_bind_ok h3
   rcases pX with ⟨xVid, xShape⟩
   dsimp only at h4
@@ -613,7 +454,7 @@ theorem lowerPow_sim
     simp only [Bool.false_eq_true, ↓reduceIte] at hCoreX
     by_cases hProd1 : shapeProd expTv.shape = 1
     · simp only [hProd1, ↓reduceDIte] at h4
-      obtain ⟨hBc, h5⟩ := except_ite_throw_any_rt h4
+      obtain ⟨hBc, h5⟩ := except_ite_throw_any h4
       let expWord := expTv.data ⟨0, by rw [hProd1]; exact Nat.zero_lt_one⟩
       have hEvalBase : evalOnnxNodeExtended opset evalSt nd =
           ((if expWord == 0x4000 then evalOnnxCoreUnaryTensor "Pow" .square tvX
@@ -1043,9 +884,9 @@ theorem lowerExpandFp16_sim
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerExpandFp16 at hStep
-  obtain ⟨hOp8, h1⟩ := except_ite_prop_throw_any_rt hStep
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_rt h1
-  obtain ⟨hAt, h3⟩ := except_ite_throw_any_rt h2
+  obtain ⟨hOp8, h1⟩ := except_ite_prop_throw_any hStep
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+  obtain ⟨hAt, h3⟩ := except_ite_throw_any h2
   obtain ⟨⟨inVid, inShape⟩, hAct, h4⟩ := except_bind_ok h3
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
@@ -1061,7 +902,7 @@ theorem lowerExpandFp16_sim
   | none => simp [hShSp] at h4
   | some shapeSpec =>
     simp only [hShSp] at h4
-    obtain ⟨h1D, h5⟩ := except_ite_throw_any_rt h4
+    obtain ⟨h1D, h5⟩ := except_ite_throw_any h4
     cases hTgt : parseStaticInitDims shapeSpec.values.toList with
     | error _ => simp [hTgt, bind, Except.bind] at h5
     | ok targetShape =>
@@ -1071,7 +912,7 @@ theorem lowerExpandFp16_sim
       | none => simp [hBc] at h5
       | some outShape =>
         simp only [hBc] at h5
-        obtain ⟨hOutDimsNone, h6⟩ := except_ite_throw_any_rt h5
+        obtain ⟨hOutDimsNone, h6⟩ := except_ite_throw_any h5
         have hOutDimsSome : (onnxShapeToDims? outShape).isSome = true := by
           cases hX : onnxShapeToDims? outShape <;> simp [hX] at hOutDimsNone ⊢
         have hOutPos := onnxShapeToDims?_all_pos (Option.isSome_iff_exists.mp hOutDimsSome).choose_spec
@@ -1448,7 +1289,7 @@ theorem lowerExpandFp16_sim
                         rw [← Array.all_toList]
                         have hLog := (onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
                           (Option.isSome_iff_exists.mp hOutDimsSome).choose_spec
-                        simpa using logicalToDims?_pos hLog
+                        simpa using logicalToDims?_all_pos hLog
                       simp only [List.toList_toArray, hP, ↓reduceDIte, hPosOutC, ↓reduceIte, Option.some.injEq]
                       apply tensorVal_ext_u16
                       · rfl
@@ -1637,7 +1478,7 @@ theorem lowerGatherAct_sim
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerGatherAct at hStep
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_rt hStep
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any hStep
   obtain ⟨rawAxis, hRawAx, h2⟩ := except_bind_ok h1
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
@@ -1654,7 +1495,7 @@ theorem lowerGatherAct_sim
   | none => simp [hIdx] at h2
   | some idxSpec =>
     simp only [hIdx] at h2
-    obtain ⟨hIdxRk, h3⟩ := except_ite_prop_throw_any_rt h2
+    obtain ⟨hIdxRk, h3⟩ := except_ite_prop_throw_any h2
     have hIdxLe1 : idxSpec.shape.length ≤ 1 := Nat.le_of_not_lt hIdxRk
     have hIdxE : onnxInt64EnvLookup evalSt.int64Inits nd.inputs[1]! = some idxSpec := by
       rw [← hRel.int64InitsEq]; exact hIdx
@@ -1666,8 +1507,8 @@ theorem lowerGatherAct_sim
       | packedReshape _ _ _ _ _ _ | packedSliced _ _ _ _ _ _ _ _ | flatView _ _ _ => cases h3
       | packedPermuted baseVid baseSh s k h dh batchFirst swapSH =>
         dsimp only at h3
-        obtain ⟨hAxBnd, h4⟩ := except_ite_throw_any_rt h3
-        obtain ⟨hExpAx, h5⟩ := except_ite_throw_any_rt h4
+        obtain ⟨hAxBnd, h4⟩ := except_ite_throw_any h3
+        obtain ⟨hExpAx, h5⟩ := except_ite_throw_any h4
         obtain ⟨normIdx, hNorm, h6⟩ := except_bind_ok h5
         cases normIdx with
         | nil => cases h6
@@ -1676,7 +1517,7 @@ theorem lowerGatherAct_sim
           | cons _ _ => cases h6
           | nil =>
             dsimp only at h6
-            obtain ⟨hOutDimsN, h7⟩ := except_ite_throw_any_rt h6
+            obtain ⟨hOutDimsN, h7⟩ := except_ite_throw_any h6
             obtain ⟨pC, hEmC, hPure⟩ := except_bind_ok h7
             rcases pC with ⟨nv1, outVid, ndsC⟩
             dsimp only at hPure
@@ -1857,12 +1698,12 @@ theorem lowerGatherAct_sim
       obtain ⟨pIn, hAct, h4⟩ := except_bind_ok h3
       rcases pIn with ⟨inVid, inShape⟩
       dsimp only at h4
-      obtain ⟨hRkNe0, h5⟩ := except_ite_throw_any_rt h4
-      obtain ⟨hAxBnd, h6⟩ := except_ite_throw_any_rt h5
+      obtain ⟨hRkNe0, h5⟩ := except_ite_throw_any h4
+      obtain ⟨hAxBnd, h6⟩ := except_ite_throw_any h5
       obtain ⟨normIdx, hNorm, h7⟩ := except_bind_ok h6
-      obtain ⟨hOutPosB, h8⟩ := except_ite_throw_any_rt h7
-      obtain ⟨hOutDimsN, h9⟩ := except_ite_throw_any_rt h8
-      obtain ⟨hNormNe, h10⟩ := except_ite_throw_any_rt h9
+      obtain ⟨hOutPosB, h8⟩ := except_ite_throw_any h7
+      obtain ⟨hOutDimsN, h9⟩ := except_ite_throw_any h8
+      obtain ⟨hNormNe, h10⟩ := except_ite_throw_any h9
       let ax := (if rawAxis < 0 then rawAxis + Int.ofNat inShape.length else rawAxis).toNat
       let preShape := inShape.take ax
       let postShape := inShape.drop (ax + 1)
@@ -2462,7 +2303,7 @@ theorem lowerGatherAct_sim
                     rw [← Array.all_toList]
                     have hLog := (onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
                       (Option.isSome_iff_exists.mp hOutDimsSome).choose_spec
-                    simpa using logicalToDims?_pos hLog
+                    simpa using logicalToDims?_all_pos hLog
                   simp only [List.toList_toArray, hP, ↓reduceDIte, hPosOutC, ↓reduceIte, Option.some.injEq]
                   apply tensorVal_ext_u16 (by simp [liftOnnxToCoreTensorVal, ySpec, outCoreSh])
                   intro i hi1 hi2
@@ -2522,9 +2363,9 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
   | ok env' =>
     exfalso
     unfold evalOnnxConv2D at hEv
-    obtain ⟨_, h1⟩ := except_ite_throw_any_rt hEv
-    obtain ⟨_, h2⟩ := except_ite_throw_any_rt h1
-    obtain ⟨_, h3⟩ := except_ite_throw_any_rt h2
+    obtain ⟨_, h1⟩ := except_ite_throw_any hEv
+    obtain ⟨_, h2⟩ := except_ite_throw_any h1
+    obtain ⟨_, h3⟩ := except_ite_throw_any h2
     rw [hX, hW] at h3; dsimp only at h3
     have hAfterB : ∀ (b? : Option (TensorVal UInt16)),
         (do
@@ -2535,7 +2376,7 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
           | _ => throw s!"evalOnnxNode: Conv evaluation failed for geometry {x.shape} * {w.shape} -> {rc.outShape}") = .ok env' →
         False := by
       intro b? h4
-      rw [hAttrs] at h4; simp only [except_bind_ok_ops] at h4
+      rw [hAttrs] at h4; simp only [except_bind_ok_eq] at h4
       obtain ⟨rc, hRc, _⟩ := except_bind_ok h4
       unfold resolveOnnxConv at hRc
       rw [hXSh, hWSh] at hRc; dsimp only at hRc
@@ -2548,7 +2389,7 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
         have hS1 : (kh == 1) = false := beq_false_of_ne (by omega)
         have hS2 : (kh == 2) = false := beq_false_of_ne (by omega)
         simp [hS1, hS2]
-      obtain ⟨_, hR1⟩ := except_ite_throw_any_rt hRc
+      obtain ⟨_, hR1⟩ := except_ite_throw_any hRc
       have hAfterK : (do
           if (attrs.group?.getD 1 == 0 || cin % attrs.group?.getD 1 != 0 || cout % attrs.group?.getD 1 != 0 ||
               cinW != cin / attrs.group?.getD 1) = true then
@@ -2588,7 +2429,7 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
           pure ({ kh := kh, kw := kw, sy := sy0, sx := sx0, pads := pads, groups := attrs.group?.getD 1, outShape := outSh } : ResolvedOnnxConv)) = Except.ok rc →
           False := by
         intro hG
-        obtain ⟨_, hG1⟩ := except_ite_throw_any_rt hG
+        obtain ⟨_, hG1⟩ := except_ite_throw_any hG
         have hAfterBias : ∀ (hB : (do
             let (sy0, sx0) := attrs.strides?.getD (1, 1)
             let (pt, pl, pb, pr) ←
@@ -2639,7 +2480,7 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
               pure ({ kh := kh, kw := kw, sy := (attrs.strides?.getD (1, 1)).1, sx := (attrs.strides?.getD (1, 1)).2, pads := pads, groups := attrs.group?.getD 1, outShape := outSh } : ResolvedOnnxConv)) = Except.ok rc →
               False := by
             intro pt pl pb pr hP
-            obtain ⟨_, hP1⟩ := except_ite_throw_any_rt hP
+            obtain ⟨_, hP1⟩ := except_ite_throw_any hP
             cases hInD : logicalToDims? [1, cin, hin, win] with
             | none => simp [hInD] at hP1
             | some inD =>
@@ -2673,14 +2514,14 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
         | none => simp only [hBO] at hG1; exact hAfterBias hG1
         | some bSh =>
           simp only [hBO] at hG1
-          obtain ⟨_, hG2⟩ := except_ite_throw_any_rt hG1
+          obtain ⟨_, hG2⟩ := except_ite_throw_any hG1
           exact hAfterBias hG2
       cases hKS : attrs.kernelShape? with
       | none => simp only [hKS] at hR1; exact hAfterK hR1
       | some ks =>
         rcases ks with ⟨khA, kwA⟩
         simp only [hKS] at hR1
-        obtain ⟨_, hR2⟩ := except_ite_throw_any_rt hR1
+        obtain ⟨_, hR2⟩ := except_ite_throw_any hR1
         exact hAfterK hR2
     by_cases hBias : (nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty) = true
     · simp only [hBias, ↓reduceIte] at h3
@@ -2820,7 +2661,7 @@ theorem lowerConv2DPatchify_sim
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerConv2DPatchify at hStep
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_rt hStep
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any hStep
   obtain ⟨⟨xVid, xShape⟩, hXAct, h2⟩ := except_bind_ok h1
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
@@ -2926,7 +2767,7 @@ theorem lowerConv2DPatchify_sim
     rcases wTv with ⟨wSh, wData⟩; dsimp only at h4
     split at h4
     · rename_i cin hin win cout cinW kh kw
-      obtain ⟨hDimNz, h5⟩ := except_ite_throw_any_rt h4
+      obtain ⟨hDimNz, h5⟩ := except_ite_throw_any h4
       have hKSspec : (match attrs.kernelShape? with
           | some (khA, kwA) => if (khA != kh || kwA != kw) = true then throw s!"evalOnnxNode: Conv kernel_shape [{khA}, {kwA}] != weight spatial dims [{kh}, {kw}]" else pure ()
           | none => pure ()) = Except.ok () := by
@@ -2935,13 +2776,13 @@ theorem lowerConv2DPatchify_sim
         | some p =>
           rcases p with ⟨khA, kwA⟩
           have h5' := h5; rw [hKS] at h5'; dsimp only at h5'
-          have hKNe := (except_ite_throw_any_rt h5').1
+          have hKNe := (except_ite_throw_any h5').1
           simp only [hKNe, Bool.false_eq_true, ↓reduceIte]; rfl
       have h6 := by
         cases hKS : attrs.kernelShape? with
         | none => simp only [hKS] at h5; exact h5
-        | some p => rcases p with ⟨khA, kwA⟩; simp only [hKS] at h5; exact (except_ite_throw_any_rt h5).2
-      obtain ⟨hGrp, h7⟩ := except_ite_throw_any_rt h6
+        | some p => rcases p with ⟨khA, kwA⟩; simp only [hKS] at h5; exact (except_ite_throw_any h5).2
+      obtain ⟨hGrp, h7⟩ := except_ite_throw_any h6
       have hBGuard : ∀ {o : Option (ValueId × List Nat)} {k : Except String (LowerState × List (IRNode CoreOp))},
           (match o with
            | some (_, bSh) =>
@@ -2957,7 +2798,7 @@ theorem lowerConv2DPatchify_sim
         | some p =>
           rcases p with ⟨bVid, bSh⟩
           dsimp only at hM
-          obtain ⟨hF, hk⟩ := except_ite_throw_any_rt hM
+          obtain ⟨hF, hk⟩ := except_ite_throw_any hM
           exact ⟨(fun _ _ h => by cases h; exact hF), hk⟩
       obtain ⟨hBAll, h8⟩ := hBGuard (o := bInfo?) h7
       -- Bias check
@@ -2988,12 +2829,12 @@ theorem lowerConv2DPatchify_sim
           exact ⟨some tvB, by simp [hOnnxB]; rfl, (fun b hb => by cases hb; exact hTvBSh.trans hBShEq),
             ⟨hBLt, hCoreB⟩⟩
       obtain ⟨tvB?, hBSpec, hBShOk, hBCoreOk⟩ := hBInfoMatchAux (optionalInputName nd) hBRes
-      obtain ⟨hStrEq, h9⟩ := except_ite_throw_any_rt h8
+      obtain ⟨hStrEq, h9⟩ := except_ite_throw_any h8
       cases hM : patchifyStagesOfKernel? kh with
       | none => rw [hM] at h9; cases h9
       | some m =>
         rw [hM] at h9; dsimp only at h9
-        obtain ⟨hDiv, h10⟩ := except_ite_throw_any_rt h9
+        obtain ⟨hDiv, h10⟩ := except_ite_throw_any h9
         have hPadsSplit : ∃ (pt pl pb pr : Nat),
             (if attrs.autoPad == "NOTSET" then pure (attrs.pads?.getD (0, 0, 0, 0))
              else if attrs.pads?.isSome then throw s!"lowerOnnxToCore: Conv cannot specify both auto_pad and explicit pads"
@@ -3283,7 +3124,7 @@ theorem lowerConv2DPatchify_sim
               hTvXSh rfl hDimNz
               (fun khA kwA hK => by
                 have h5' := h5; rw [hK] at h5'; dsimp only at h5'
-                exact (except_ite_throw_any_rt h5').1)
+                exact (except_ite_throw_any h5').1)
               hGrp hBShOk hStrEq hM hDiv hPadsSpec hPadsZero hChMax hWPos hRunPack hFinalConv
           obtain ⟨_, hC2DErr⟩ := hConv2DErr
           have hEval : evalOnnxNodeExtended opset evalSt nd = .ok { evalSt with env := (nd.outputs[0]!, yFinal) :: evalSt.env } := by

@@ -1350,6 +1350,43 @@ private def ClassifyBinaryConstResult (s d : Nat) (cSh : Array Nat) (cBytes : By
       (tensorValToTensorAligned dcCF cCF hpCF).bget hBvCF di ⟨0, Nat.zero_lt_one⟩ si =
       (tensorValToTensorAligned dcSD cSD hpSD).bget hbSD si ⟨0, Nat.zero_lt_one⟩ di
 
+private theorem classifyBinaryConstCF_cases {s d : Nat} {cInfo : StaticFp16Info}
+    {kind : BinaryConstCFKind} {cSh : Array Nat} {cBytes : ByteArray}
+    (hCls : classifyBinaryConstCF s d cInfo = some (kind, cSh, cBytes)) :
+    0 < s ∧ 0 < d ∧
+      (((cInfo.shape.toList = [] ∨ cInfo.shape.toList = [1] ∨
+          cInfo.shape.toList = [1, 1] ∨ cInfo.shape.toList = [1, 1, 1]) ∧
+          cInfo.bytes.size = 2 ∧ kind = .scalar ∧ cSh = #[1, 1, 1, 1] ∧ cBytes = cInfo.bytes) ∨
+       ((cInfo.shape.toList = [d] ∨ cInfo.shape.toList = [1, d] ∨
+          cInfo.shape.toList = [1, 1, d]) ∧
+          cInfo.bytes.size = 2 * d ∧ kind = .channel ∧ cSh = #[1, d, 1, 1] ∧ cBytes = cInfo.bytes) ∨
+       (cInfo.shape.toList = [1, s, d] ∧
+          cInfo.bytes.size = 2 * (s * d) ∧ kind = .full ∧ cSh = #[1, d, 1, s] ∧
+          cBytes = transposeFp162D cInfo.bytes s d)) := by
+  unfold classifyBinaryConstCF at hCls
+  by_cases hZero : (s == 0 || d == 0) = true
+  · simp [hZero] at hCls
+  · simp only [hZero, Bool.false_eq_true, ↓reduceIte] at hCls
+    have hs : 0 < s := by
+      cases hs0 : s with | zero => simp [hs0] at hZero | succ _ => omega
+    have hd : 0 < d := by
+      cases hd0 : d with | zero => simp [hd0] at hZero | succ _ => omega
+    refine ⟨hs, hd, ?_⟩
+    split at hCls <;> first
+      | cases hCls
+      | (rename_i hL
+         obtain ⟨hCond, hEq⟩ := option_ite_some_none hCls
+         simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+         rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
+         rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
+         first
+           | exact Or.inl ⟨by simp [hL], hCond, rfl, rfl, rfl⟩
+           | (rcases hCond with ⟨rfl, hBd⟩
+              exact Or.inr (Or.inl ⟨by simp [hL], hBd, rfl, rfl, rfl⟩))
+           | (rcases hCond with ⟨⟨hEqS, hEqD⟩, hBsd⟩
+              rcases hEqS.symm with rfl; rcases hEqD.symm with rfl
+              exact Or.inr (Or.inr ⟨hL, hBsd, rfl, rfl, rfl⟩)))
+
 private theorem classifyBinaryConstCF_spec
     {s d : Nat} {cInfo : StaticFp16Info} {kind : BinaryConstCFKind} {cSh : Array Nat} {cBytes : ByteArray}
     {cSD : TensorVal UInt16}
@@ -1361,128 +1398,59 @@ private theorem classifyBinaryConstCF_spec
   have hcData' : ∀ (idx : Fin (shapeProd cSD.shape)),
       cSD.data idx = (f16BytesToWords cInfo.bytes).getD idx.val 0x0000 := fun idx =>
     CoreQuantScalar.fp16.inj (hcData idx)
-  unfold classifyBinaryConstCF at hCls
-  by_cases hZero : (s == 0 || d == 0) = true
-  · simp [hZero] at hCls
-  · simp only [hZero, Bool.false_eq_true, ↓reduceIte] at hCls
-    have hs : 0 < s := by
-      cases hs0 : s with | zero => simp [hs0] at hZero | succ _ => omega
-    have hd : 0 < d := by
-      cases hd0 : d with | zero => simp [hd0] at hZero | succ _ => omega
-    have hScalarCase : ∀ (_hSh : cInfo.shape.toList = [] ∨ cInfo.shape.toList = [1] ∨
-        cInfo.shape.toList = [1, 1] ∨ cInfo.shape.toList = [1, 1, 1]),
-        cInfo.bytes.size = 2 → cSh = #[1, 1, 1, 1] → cBytes = cInfo.bytes →
-        ClassifyBinaryConstResult s d cSh cBytes cSD := by
-      intro hSh hB2 hShEq hBytesEq
-      subst hShEq; subst hBytesEq
-      have hAlSD : alignToLogical? cSD.shape [1, s, d] = some { c := 1, h := 1, w := 1 } := by
-        rw [hcSh']; rcases hSh with h | h | h | h <;> (rw [h]; simp [alignToLogical?, hs, hd])
-      have hPosSh : (#[1, 1, 1, 1] : Array Nat).all (· > 0) = true := by
-        rw [← Array.all_toList]; decide
-      refine ⟨hs, hd, hPosSh, rfl, by simp [shapeProd, hB2],
-        { c := 1, h := 1, w := 1 }, { c := 1, h := 1, w := 1 }, hAlSD,
-        by simp [alignToLogical?, hd, hs],
-        ⟨Nat.zero_lt_one, Nat.zero_lt_one, Nat.zero_lt_one, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩,
-        by simp [bcastDims, Nat.max_eq_left hs, Nat.max_eq_left hd],
-        by simp [bcastDims, Nat.max_eq_right hs, Nat.max_eq_right hd],
-        fun hpSD hpCF hbSD si di => ?_⟩
-      unfold Tensor.bget tensorValToTensorAligned
-      dsimp only
-      rw [hcData']
-      simp [flatIdx4D, bcastIdx]
-    have hChanCase : ∀ (_hSh : cInfo.shape.toList = [d] ∨ cInfo.shape.toList = [1, d] ∨
-        cInfo.shape.toList = [1, 1, d]),
-        cInfo.bytes.size = 2 * d → cSh = #[1, d, 1, 1] → cBytes = cInfo.bytes →
-        ClassifyBinaryConstResult s d cSh cBytes cSD := by
-      intro hSh hBd hShEq hBytesEq
-      subst hShEq; subst hBytesEq
-      have hAlSD : alignToLogical? cSD.shape [1, s, d] = some { c := 1, h := 1, w := d } := by
-        rw [hcSh']; rcases hSh with h | h | h <;> (rw [h]; simp [alignToLogical?, hs, hd])
-      have hPosSh : (#[1, d, 1, 1] : Array Nat).all (· > 0) = true := by
-        rw [← Array.all_toList]; simp [hd]
-      refine ⟨hs, hd, hPosSh, rfl, by simp [shapeProd, hBd],
-        { c := 1, h := 1, w := d }, { c := d, h := 1, w := 1 }, hAlSD,
-        by simp [alignToLogical?, hd, hs],
-        ⟨hd, Nat.zero_lt_one, Nat.zero_lt_one, Or.inr rfl, Or.inl rfl, Or.inl rfl⟩,
-        by simp [bcastDims, Nat.max_eq_left hs],
-        by simp [bcastDims, Nat.max_eq_right hs],
-        fun hpSD hpCF hbSD si di => ?_⟩
-      unfold Tensor.bget tensorValToTensorAligned
-      dsimp only
-      rw [hcData']
-      simp [flatIdx4D, bcastIdx]
-    split at hCls
-    · rename_i hL
-      obtain ⟨hB2, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hScalarCase (Or.inl hL) (beq_iff_eq.mp hB2) rfl rfl
-    · rename_i hL
-      obtain ⟨hB2, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hScalarCase (Or.inr (Or.inl hL)) (beq_iff_eq.mp hB2) rfl rfl
-    · rename_i hL
-      obtain ⟨hB2, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hScalarCase (Or.inr (Or.inr (Or.inl hL))) (beq_iff_eq.mp hB2) rfl rfl
-    · rename_i hL
-      obtain ⟨hB2, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hScalarCase (Or.inr (Or.inr (Or.inr hL))) (beq_iff_eq.mp hB2) rfl rfl
-    · rename_i hL
-      obtain ⟨hCond, hEq⟩ := option_ite_some_none hCls
-      simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-      rcases hCond with ⟨rfl, hBd⟩
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hChanCase (Or.inl hL) hBd rfl rfl
-    · rename_i hL
-      obtain ⟨hCond, hEq⟩ := option_ite_some_none hCls
-      simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-      rcases hCond with ⟨rfl, hBd⟩
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hChanCase (Or.inr (Or.inl hL)) hBd rfl rfl
-    · rename_i hL
-      obtain ⟨hCond, hEq⟩ := option_ite_some_none hCls
-      simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-      rcases hCond with ⟨rfl, hBd⟩
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      exact hChanCase (Or.inr (Or.inr hL)) hBd rfl rfl
-    · rename_i hL
-      obtain ⟨hCond, hEq⟩ := option_ite_some_none hCls
-      simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-      rcases hCond with ⟨⟨hEqS, hEqD⟩, hBsd⟩
-      rcases hEqS.symm with rfl
-      rcases hEqD.symm with rfl
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨rfl, hEq2⟩
-      rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
-      have hPosSh : (#[1, d, 1, s] : Array Nat).all (· > 0) = true := by
-        rw [← Array.all_toList]; simp [hs, hd]
-      have hTrSz : (transposeFp162D cInfo.bytes s d).size = 2 * shapeProd [1, d, 1, s] := by
-        rw [shapeProd_1_a_1_b]
-        exact transposeFp162D_size cInfo.bytes s d hs hd hBsd
-      have hBvFull : BcastValid { c := d, h := 1, w := s } { c := d, h := 1, w := s } :=
-        ⟨hd, Nat.zero_lt_one, hs, Or.inr rfl, Or.inl rfl, Or.inr rfl⟩
-      refine ⟨hs, hd, hPosSh, rfl, hTrSz,
-        { c := s, h := 1, w := d }, { c := d, h := 1, w := s },
-        by rw [hcSh', hL]; simp [alignToLogical?, hs, hd],
-        by simp [alignToLogical?, hs, hd],
-        hBvFull,
-        by simp [bcastDims],
-        by simp [bcastDims],
-        fun hpSD hpCF hbSD si di => ?_⟩
-      rw [bget_same_dims, bget_same_dims]
-      unfold tensorValToTensorAligned
-      dsimp only
-      rw [hcData']
-      simp only [flatIdx4D, Nat.one_mul, Nat.zero_mul, Nat.add_zero]
-      exact f16BytesToWords_transposeFp162D cInfo.bytes s d hs hd hBsd di.val si.val di.isLt si.isLt
-    · cases hCls
+  obtain ⟨hs, hd, hCases⟩ := classifyBinaryConstCF_cases hCls
+  rcases hCases with ⟨hSh, hB2, rfl, rfl, rfl⟩ | ⟨hSh, hBd, rfl, rfl, rfl⟩ | ⟨hSh, hBsd, rfl, rfl, rfl⟩
+  · have hAlSD : alignToLogical? cSD.shape [1, s, d] = some { c := 1, h := 1, w := 1 } := by
+      rw [hcSh']; rcases hSh with h | h | h | h <;> (rw [h]; simp [alignToLogical?, hs, hd])
+    have hPosSh : (#[1, 1, 1, 1] : Array Nat).all (· > 0) = true := by
+      rw [← Array.all_toList]; decide
+    refine ⟨hs, hd, hPosSh, rfl, by simp [shapeProd, hB2],
+      { c := 1, h := 1, w := 1 }, { c := 1, h := 1, w := 1 }, hAlSD,
+      by simp [alignToLogical?, hd, hs],
+      ⟨Nat.zero_lt_one, Nat.zero_lt_one, Nat.zero_lt_one, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩,
+      by simp [bcastDims, Nat.max_eq_left hs, Nat.max_eq_left hd],
+      by simp [bcastDims, Nat.max_eq_right hs, Nat.max_eq_right hd],
+      fun hpSD hpCF hbSD si di => ?_⟩
+    unfold Tensor.bget tensorValToTensorAligned
+    dsimp only
+    rw [hcData']
+    simp [flatIdx4D, bcastIdx]
+  · have hAlSD : alignToLogical? cSD.shape [1, s, d] = some { c := 1, h := 1, w := d } := by
+      rw [hcSh']; rcases hSh with h | h | h <;> (rw [h]; simp [alignToLogical?, hs, hd])
+    have hPosSh : (#[1, d, 1, 1] : Array Nat).all (· > 0) = true := by
+      rw [← Array.all_toList]; simp [hd]
+    refine ⟨hs, hd, hPosSh, rfl, by simp [shapeProd, hBd],
+      { c := 1, h := 1, w := d }, { c := d, h := 1, w := 1 }, hAlSD,
+      by simp [alignToLogical?, hd, hs],
+      ⟨hd, Nat.zero_lt_one, Nat.zero_lt_one, Or.inr rfl, Or.inl rfl, Or.inl rfl⟩,
+      by simp [bcastDims, Nat.max_eq_left hs],
+      by simp [bcastDims, Nat.max_eq_right hs],
+      fun hpSD hpCF hbSD si di => ?_⟩
+    unfold Tensor.bget tensorValToTensorAligned
+    dsimp only
+    rw [hcData']
+    simp [flatIdx4D, bcastIdx]
+  · have hPosSh : (#[1, d, 1, s] : Array Nat).all (· > 0) = true := by
+      rw [← Array.all_toList]; simp [hs, hd]
+    have hTrSz : (transposeFp162D cInfo.bytes s d).size = 2 * shapeProd [1, d, 1, s] := by
+      rw [shapeProd_1_a_1_b]
+      exact transposeFp162D_size cInfo.bytes s d hs hd hBsd
+    have hBvFull : BcastValid { c := d, h := 1, w := s } { c := d, h := 1, w := s } :=
+      ⟨hd, Nat.zero_lt_one, hs, Or.inr rfl, Or.inl rfl, Or.inr rfl⟩
+    refine ⟨hs, hd, hPosSh, rfl, hTrSz,
+      { c := s, h := 1, w := d }, { c := d, h := 1, w := s },
+      by rw [hcSh', hSh]; simp [alignToLogical?, hs, hd],
+      by simp [alignToLogical?, hs, hd],
+      hBvFull,
+      by simp [bcastDims],
+      by simp [bcastDims],
+      fun hpSD hpCF hbSD si di => ?_⟩
+    rw [bget_same_dims, bget_same_dims]
+    unfold tensorValToTensorAligned
+    dsimp only
+    rw [hcData']
+    simp only [flatIdx4D, Nat.one_mul, Nat.zero_mul, Nat.add_zero]
+    exact f16BytesToWords_transposeFp162D cInfo.bytes s d hs hd hBsd di.val si.val di.isLt si.isLt
 
 private theorem evalCoreBinary_cf_constRight
     {s d : Nat} {bop : ElemBinaryOp} {aSD aCF bSD ySD : TensorVal UInt16}
@@ -1664,40 +1632,6 @@ private theorem staticRel_liftFp16 {sh : List Nat} {bs : ByteArray} {t : TensorV
   refine tensorVal_ext rfl fun i hi1 _ => ?_
   dsimp only [liftFp16Tensor]
   rw [hData ⟨i, hi1⟩]
-
-private theorem evalCoreMatmul_to_conv1x1_or2D
-    {s d f : Nat} {aSD aCF b ySD : TensorVal UInt16} {bBytes : ByteArray}
-    (hs : 0 < s) (hd : 0 < d) (hf : 0 < f)
-    (hRelA : SDCFRel s d (liftFp16Tensor aSD) (liftFp16Tensor aCF))
-    (hBBytes : bBytes.size = 2 * (d * f))
-    (hBData : ∀ (di fi : Nat) (_hdi : di < d) (_hfi : fi < f)
-      (hi : di * f + fi < shapeProd b.shape),
-      b.data ⟨di * f + fi, hi⟩ = (f16BytesToWords bBytes).getD (di * f + fi) 0x0000)
-    (hBSh : b.shape = [1, d, f] ∨ b.shape = [d, f])
-    (hMm : evalCoreMatmulVal false false 0x3c00 aSD b { shape := #[1, s, f], dtype := .fp16 } = some [ySD]) :
-    let wT : TensorVal UInt16 := {
-      shape := [f, d, 1, 1]
-      data := fun idx => (f16BytesToWords (transposeFp162D bBytes d f)).getD idx.val 0x0000
-    }
-    ∃ yCF : TensorVal UInt16,
-      evalCoreConvVal 1 1 1 1 #[0, 0, 0, 0] 1 .none aCF wT none
-        { shape := #[1, f, 1, s], dtype := .fp16 } = some [yCF] ∧
-      SDCFRel s f (liftFp16Tensor ySD) (liftFp16Tensor yCF) := by
-  rcases hBSh with h3 | h2
-  · exact evalCoreMatmul_to_conv1x1 hs hd hf hRelA hBBytes hBData h3 hMm
-  · exfalso
-    obtain ⟨_, _, haSDSh, _, _⟩ := hRelA
-    cases aSD with | mk aSh aData =>
-    cases b with | mk bSh bData =>
-    dsimp only [liftFp16Tensor] at haSDSh h2
-    subst haSDSh; subst h2
-    unfold evalCoreMatmulVal at hMm
-    simp only [show (DType.fp16 != DType.fp16) = false from rfl, List.toList_toArray,
-      Bool.false_eq_true, ↓reduceIte] at hMm
-    split at hMm
-    · simp only [parseCoreMatmulModeLogical?, show (!f16IsFinite 0x3c00 || (0x3c00 &&& 0x7fff) == 0) = false from rfl] at hMm
-      cases hMm
-    · cases hMm
 
 private theorem staticRel_of_const_fp16 {sem : OpSemantics CoreOp CoreQuantScalar}
     (hsem : LayoutLiftSem sem) {bs : ByteArray} {outTy : TensorType} {t : TensorVal CoreQuantScalar}
@@ -2447,40 +2381,10 @@ private theorem classifyBinaryConstCF_pos {s d : Nat} {cInfo : StaticFp16Info}
     {kind : BinaryConstCFKind} {cSh : Array Nat} {cBytes : ByteArray}
     (hCls : classifyBinaryConstCF s d cInfo = some (kind, cSh, cBytes)) :
     0 < s ∧ 0 < d ∧ ∀ dim ∈ cSh.toList, dim > 0 := by
-  unfold classifyBinaryConstCF at hCls
-  by_cases hZero : (s == 0 || d == 0) = true
-  · simp [hZero] at hCls
-  · simp only [hZero, Bool.false_eq_true, ↓reduceIte] at hCls
-    have hs : 0 < s := by
-      cases hs0 : s with | zero => simp [hs0] at hZero | succ _ => omega
-    have hd : 0 < d := by
-      cases hd0 : d with | zero => simp [hd0] at hZero | succ _ => omega
-    split at hCls
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · obtain ⟨_, hEq⟩ := option_ite_some_none hCls
-      rcases Prod.mk.inj (Option.some.inj hEq) with ⟨_, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, _⟩
-      exact ⟨hs, hd, by intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega⟩
-    · cases hCls
+  obtain ⟨hs, hd, hCases⟩ := classifyBinaryConstCF_cases hCls
+  refine ⟨hs, hd, ?_⟩
+  rcases hCases with ⟨_, _, _, rfl, _⟩ | ⟨_, _, _, rfl, _⟩ | ⟨_, _, _, rfl, _⟩ <;>
+    (intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega)
 
 private structure LiftWFInv (inIds : List Nat) (maxId : Nat) (origAvail : List Nat)
     (st : LayoutLiftState) : Prop where
@@ -2691,7 +2595,7 @@ private theorem matchLiftableMatmul_spec {tyMap : Array (Option TensorType)}
       aTy.dtype = .fp16 ∧
       aTy.shape.toList = [1, s, d] ∧
       vidMapGet staticMap bId = some bInfo ∧
-      (bInfo.shape.toList = [1, d, f] ∨ bInfo.shape.toList = [d, f]) ∧
+      bInfo.shape.toList = [1, d, f] ∧
       bInfo.bytes = bBytes ∧
       0 < s ∧ 0 < d ∧ 0 < f ∧
       bBytes.size = 2 * (d * f) := by
@@ -2730,19 +2634,7 @@ private theorem matchLiftableMatmul_spec {tyMap : Array (Option TensorType)}
                 rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
                 rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
                 subst hdB; subst hsO; subst hfO
-                exact ⟨bId0, aTy, bInfo, outTy, hOp, hIn, hOut, hOutDt, hOSh, hATy, hADt, hASh, hBSt, Or.inl hBSh, rfl, hs0, hd0, hf0, hBSz⟩
-              · rename_i s0 d0 dB f0 sO fO hASh hBSh hOSh
-                obtain ⟨hCond, hEq⟩ := option_ite_some_none hM
-                simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hCond
-                rcases hCond with ⟨⟨⟨⟨⟨⟨hs0, hd0⟩, hf0⟩, hdB⟩, hsO⟩, hfO⟩, hBSz⟩
-                have hTup := Option.some.inj hEq
-                rcases Prod.mk.inj hTup with ⟨rfl, hT2⟩
-                rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
-                rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
-                rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
-                rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
-                subst hdB; subst hsO; subst hfO
-                exact ⟨bId0, aTy, bInfo, outTy, hOp, hIn, hOut, hOutDt, hOSh, hATy, hADt, hASh, hBSt, Or.inr hBSh, rfl, hs0, hd0, hf0, hBSz⟩
+                exact ⟨bId0, aTy, bInfo, outTy, hOp, hIn, hOut, hOutDt, hOSh, hATy, hADt, hASh, hBSt, hBSh, rfl, hs0, hd0, hf0, hBSz⟩
               · cases hM
   · cases hM
 
@@ -4128,7 +4020,7 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
         obtain ⟨aF, bF, yF, htA, htB, htY, hMm⟩ := sem_evalOp_matmul_extract hsem hOpEv
         rcases htA with rfl; rcases htB with rfl; rcases htY with rfl
         have hAFSh : (liftFp16Tensor aF).shape = [1, s, d] := hATSh.trans hASh
-        have hBFSh : bF.shape = [1, d, f] ∨ bF.shape = [d, f] := by
+        have hBFSh : bF.shape = [1, d, f] := by
           have h1 : bF.shape = bInfo.shape.toList := hStB.2.1
           rw [h1]; exact hBSh
         have hBData : ∀ (di fi : Nat) (_hdi : di < d) (_hfi : fi < f)
@@ -4195,7 +4087,7 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
           let envW := bindOutputs env1 [(nv1, { shape := #[f, d, 1, 1], dtype := .fp16 })] [liftFp16Tensor wT]
           have hEvW : evalNode sem env1 wNode = some envW :=
             evalNode_single (inVals := []) rfl rfl (sem_evalOp_const_fp16 hsem _ _ hWPos hWSz) rfl
-          obtain ⟨yCF, hConv, hRelY⟩ := evalCoreMatmul_to_conv1x1_or2D hs hd hf hRelA hBSize hBData hBFSh hMm
+          obtain ⟨yCF, hConv, hRelY⟩ := evalCoreMatmul_to_conv1x1 hs hd hf hRelA hBSize hBData hBFSh hMm
           let convNode : IRNode CoreOp := {
             name := s!"{nd.name}_conv"
             op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none

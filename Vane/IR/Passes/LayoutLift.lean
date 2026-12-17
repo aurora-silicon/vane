@@ -9,8 +9,8 @@ public import Vane.IR.Passes.DCE
 # Selective Channels-First Layout Lifting Pass (`Vane.IR.Passes.LayoutLift`)
 
 Pure zero-`Float`, structurally total CoreIR pass that selectively lifts static-weight
-3D linear projections `CoreOp.matmul false false 0x3c00` (`[1, S, D] × const [D, F]` or
-`const [1, D, F] → [1, S, F]`) into bit-exact 0-ULP channels-first `1×1` convolutions
+3D linear projections `CoreOp.matmul false false 0x3c00` (`[1, S, D] × const [1, D, F] → [1, S, F]`)
+into bit-exact 0-ULP channels-first `1×1` convolutions
 (`CoreOp.conv 1 1 1 1 #[0,0,0,0] 1 false .none` over `[1, D, 1, S]`), while tracking
 channels-first twin values across commuting elementwise unary, LUT, binary, and transpose
 operations so intermediate transposes cancel automatically via `dce`.
@@ -209,7 +209,7 @@ def updateStaticMap (staticMap : Array (Option StaticFp16Info)) (nd : IRNode Cor
 
 /-- Match a static-weight 3D `CoreOp.matmul false false 0x3c00` eligible for channels-first
     `1×1` Conv lifting: runtime `A : [1, S, D]` (`S ≥ 1, D ≥ 1`), static FP16
-    `B : [1, D, F]` or `[D, F]` (`F ≥ 1`), output `[1, S, F]`. -/
+    `B : [1, D, F]` (`F ≥ 1`), output `[1, S, F]`. -/
 def matchLiftableMatmul (tyMap : Array (Option TensorType))
     (staticMap : Array (Option StaticFp16Info)) (nd : IRNode CoreOp) :
     Option (ValueId × ValueId × Nat × Nat × Nat × ByteArray) :=
@@ -222,11 +222,6 @@ def matchLiftableMatmul (tyMap : Array (Option TensorType))
         if aTy.dtype != .fp16 then none
         else match aTy.shape.toList, bInfo.shape.toList, outTy.shape.toList with
           | [1, s, d], [1, dB, f], [1, sO, fO] =>
-            if s > 0 && d > 0 && f > 0 && dB == d && sO == s && fO == f &&
-               bInfo.bytes.size == 2 * (d * f) then
-              some (aId, outId, s, d, f, bInfo.bytes)
-            else none
-          | [1, s, d], [dB, f], [1, sO, fO] =>
             if s > 0 && d > 0 && f > 0 && dB == d && sO == s && fO == f &&
                bInfo.bytes.size == 2 * (d * f) then
               some (aId, outId, s, d, f, bInfo.bytes)
@@ -347,13 +342,11 @@ structure LayoutLiftState where
   trChunkMap : Array (Option (ValueId × Nat × Nat × Nat × Nat))
   revNodes : List (IRNode CoreOp)
 
-/-- Process one `IRNode CoreOp` in topological order, lifting static-weight `[1, S, D] × [D, F]`
+/-- Process one `IRNode CoreOp` in topological order, lifting static-weight `[1, S, D] × [1, D, F]`
     `MatMul` nodes to channels-first `1×1` `Conv` and propagating channels-first twin values
     across commuting elementwise and transpose ops. -/
 def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode CoreOp) :
     LayoutLiftState :=
-  let tyMap' := recordNodeTypes st.tyMap nd.outputs.toList
-  let staticMap' := updateStaticMap st.staticMap nd
   match matchLiftableMatmul st.tyMap st.staticMap nd with
   | some (aId, outId, s, d, f, bBytes) =>
     let (nv1, aCFUse, inNds) :=
@@ -380,11 +373,24 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
     let emitted := inNds ++ [wNode, convNode] ++ outNds
     { st with
       nextVid := nv2
-      tyMap := tyMap'
-      staticMap := staticMap'
+      tyMap := recordNodeTypes st.tyMap nd.outputs.toList
+      staticMap := updateStaticMap st.staticMap nd
       cfTwin := vidMapSet st.cfTwin outId (y4Vid, s, f)
       revNodes := emitted.reverse ++ st.revNodes }
   | none =>
+    -- Compute all lookups on `st.tyMap` and `st.staticMap` before updating them so
+    -- every `Array.setIfInBounds` remains uniquely owned (`RC = 1`).
+    let in0Ty := match nd.inputs.toList with
+      | [inId] => vidMapGet st.tyMap inId
+      | _ => none
+    let in0Static := match nd.inputs.toList with
+      | [aId, _] => vidMapGet st.staticMap aId
+      | _ => none
+    let in1Static := match nd.inputs.toList with
+      | [_, bId] => vidMapGet st.staticMap bId
+      | _ => none
+    let tyMap' := recordNodeTypes st.tyMap nd.outputs.toList
+    let staticMap' := updateStaticMap st.staticMap nd
     -- Keep original node `nd` intact, then optionally seed or propagate channels-first twins.
     let stBase : LayoutLiftState := {
       st with
@@ -394,31 +400,32 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
     }
     match nd.op, nd.inputs.toList, nd.outputs.toList with
     | .slice beg en step, [inId], [(outId, outTy)] =>
-      match vidMapGet st.tyMap inId with
+      match in0Ty with
       | some inTy =>
         match inTy.shape.toList, outTy.shape.toList, beg.toList, en.toList, step.toList with
         | [1, d, 1, s], [1, chunk, 1, sO], [0, off, 0, 0], [1, endOff, 1, sE], [1, 1, 1, 1] =>
           if inTy.dtype == .fp16 && outTy.dtype == .fp16 &&
              s > 0 && d > 0 && sO == s && sE == s &&
              off < endOff && endOff <= d && chunk == endOff - off then
-            { stBase with sliceC1Map := vidMapSet st.sliceC1Map outId (inId, off, endOff, d, s) }
+            { stBase with sliceC1Map := vidMapSet stBase.sliceC1Map outId (inId, off, endOff, d, s) }
           else stBase
         | _, _, _, _, _ => stBase
       | none => stBase
     | .transpose perm, [inId], [(outId, outTy)] =>
       if perm == #[0, 3, 2, 1] then
+        let slEntry := vidMapGet stBase.sliceC1Map inId
         let st1 :=
-          match vidMapGet st.tyMap inId with
+          match in0Ty with
           | some inTy =>
             match inTy.shape.toList, outTy.shape.toList with
             | [1, d, 1, s], [1, sO, 1, dO] =>
               if inTy.dtype == .fp16 && outTy.dtype == .fp16 &&
                  s > 0 && d > 0 && sO == s && dO == d then
-                { stBase with tr0321Map := vidMapSet st.tr0321Map outId (inId, s, d) }
+                { stBase with tr0321Map := vidMapSet stBase.tr0321Map outId (inId, s, d) }
               else stBase
             | _, _ => stBase
           | none => stBase
-        match vidMapGet st.sliceC1Map inId with
+        match slEntry with
         | some (v4d, off, endOff, d, s) =>
           match outTy.shape.toList with
           | [1, sO, 1, chunk] =>
@@ -428,13 +435,13 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
           | _ => st1
         | none => st1
       else if perm == #[0, 2, 1] && vidFlagGet wantsCF outId then
-        match vidMapGet st.tyMap inId with
+        match in0Ty with
         | some inTy =>
           match inTy.shape.toList, outTy.shape.toList with
           | [1, d, s], [1, sO, dO] =>
             if inTy.dtype == .fp16 && outTy.dtype == .fp16 &&
                s > 0 && d > 0 && sO == s && dO == d then
-              let cfVid := st.nextVid
+              let cfVid := stBase.nextVid
               let rNode : IRNode CoreOp := {
                 name := s!"{nd.name}_cf"
                 op := .reshape #[1, d, 1, s]
@@ -442,39 +449,39 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
                 outputs := #[(cfVid, { shape := #[1, d, 1, s], dtype := .fp16 })]
               }
               { stBase with
-                nextVid := st.nextVid + 1
-                cfTwin := vidMapSet st.cfTwin outId (cfVid, s, d)
+                nextVid := stBase.nextVid + 1
+                cfTwin := vidMapSet stBase.cfTwin outId (cfVid, s, d)
                 revNodes := rNode :: stBase.revNodes }
             else stBase
           | _, _ => stBase
         | none => stBase
       else stBase
     | .concat 3, firstId :: restIds, [(outId, outTy)] =>
-      match vidMapGet st.trChunkMap firstId with
+      match vidMapGet stBase.trChunkMap firstId with
       | some (v4d, 0, endOff0, d, s) =>
         match outTy.shape.toList with
         | [1, sO, 1, dO] =>
           if outTy.dtype == .fp16 && s > 0 && d > 0 && sO == s && dO == d &&
              0 < endOff0 && endOff0 <= d &&
-             checkContigTrChunks st.trChunkMap v4d d s restIds endOff0 then
-            { stBase with tr0321Map := vidMapSet st.tr0321Map outId (v4d, s, d) }
+             checkContigTrChunks stBase.trChunkMap v4d d s restIds endOff0 then
+            { stBase with tr0321Map := vidMapSet stBase.tr0321Map outId (v4d, s, d) }
           else stBase
         | _ => stBase
       | _ => stBase
     | .reshape targetSh, [inId], [(outId, outTy)] =>
-      match vidMapGet st.tr0321Map inId with
+      match vidMapGet stBase.tr0321Map inId with
       | some (v4, s, d) =>
         if outTy.dtype == .fp16 && targetSh == #[1, s, d] && outTy.shape == #[1, s, d] then
-          { stBase with cfTwin := vidMapSet st.cfTwin outId (v4, s, d) }
+          { stBase with cfTwin := vidMapSet stBase.cfTwin outId (v4, s, d) }
         else stBase
       | none => stBase
     | .elemUnary _, [inId], [(outId, outTy)]
     | .lut _, [inId], [(outId, outTy)] =>
       if vidFlagGet wantsCF outId && outTy.dtype == .fp16 then
-        match outTy.shape.toList, vidMapGet st.cfTwin inId with
+        match outTy.shape.toList, vidMapGet stBase.cfTwin inId with
         | [1, s, d], some (inCF, s', d') =>
           if s > 0 && d > 0 && s' == s && d' == d then
-            let cfVid := st.nextVid
+            let cfVid := stBase.nextVid
             let cfNode : IRNode CoreOp := {
               name := s!"{nd.name}_cf"
               op := nd.op
@@ -482,8 +489,8 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
               outputs := #[(cfVid, { shape := #[1, d, 1, s], dtype := .fp16 })]
             }
             { stBase with
-              nextVid := st.nextVid + 1
-              cfTwin := vidMapSet st.cfTwin outId (cfVid, s, d)
+              nextVid := stBase.nextVid + 1
+              cfTwin := vidMapSet stBase.cfTwin outId (cfVid, s, d)
               revNodes := cfNode :: stBase.revNodes }
           else stBase
         | _, _ => stBase
@@ -493,10 +500,10 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
         match outTy.shape.toList with
         | [1, s, d] =>
           if s > 0 && d > 0 then
-            match vidMapGet st.cfTwin aId, vidMapGet st.cfTwin bId with
+            match vidMapGet stBase.cfTwin aId, vidMapGet stBase.cfTwin bId with
             | some (aCF, sA, dA), some (bCF, sB, dB) =>
               if sA == s && dA == d && sB == s && dB == d then
-                let cfVid := st.nextVid
+                let cfVid := stBase.nextVid
                 let cfNode : IRNode CoreOp := {
                   name := s!"{nd.name}_cf"
                   op := .elemBinary bop
@@ -504,18 +511,18 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
                   outputs := #[(cfVid, { shape := #[1, d, 1, s], dtype := .fp16 })]
                 }
                 { stBase with
-                  nextVid := st.nextVid + 1
-                  cfTwin := vidMapSet st.cfTwin outId (cfVid, s, d)
+                  nextVid := stBase.nextVid + 1
+                  cfTwin := vidMapSet stBase.cfTwin outId (cfVid, s, d)
                   revNodes := cfNode :: stBase.revNodes }
               else stBase
             | some (aCF, sA, dA), none =>
               if sA == s && dA == d then
-                match vidMapGet st.staticMap bId with
+                match in1Static with
                 | some bInfo =>
                   match classifyBinaryConstCF s d bInfo with
                   | some (_, cSh, cBytes) =>
-                    let cVid := st.nextVid
-                    let cfVid := st.nextVid + 1
+                    let cVid := stBase.nextVid
+                    let cfVid := stBase.nextVid + 1
                     let cNode : IRNode CoreOp := {
                       name := s!"{nd.name}_cfb"
                       op := .const (.fp16 cBytes)
@@ -529,20 +536,20 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
                       outputs := #[(cfVid, { shape := #[1, d, 1, s], dtype := .fp16 })]
                     }
                     { stBase with
-                      nextVid := st.nextVid + 2
-                      cfTwin := vidMapSet st.cfTwin outId (cfVid, s, d)
+                      nextVid := stBase.nextVid + 2
+                      cfTwin := vidMapSet stBase.cfTwin outId (cfVid, s, d)
                       revNodes := cfNode :: cNode :: stBase.revNodes }
                   | none => stBase
                 | none => stBase
               else stBase
             | none, some (bCF, sB, dB) =>
               if sB == s && dB == d then
-                match vidMapGet st.staticMap aId with
+                match in0Static with
                 | some aInfo =>
                   match classifyBinaryConstCF s d aInfo with
                   | some (_, cSh, cBytes) =>
-                    let cVid := st.nextVid
-                    let cfVid := st.nextVid + 1
+                    let cVid := stBase.nextVid
+                    let cfVid := stBase.nextVid + 1
                     let cNode : IRNode CoreOp := {
                       name := s!"{nd.name}_cfa"
                       op := .const (.fp16 cBytes)
@@ -556,8 +563,8 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
                       outputs := #[(cfVid, { shape := #[1, d, 1, s], dtype := .fp16 })]
                     }
                     { stBase with
-                      nextVid := st.nextVid + 2
-                      cfTwin := vidMapSet st.cfTwin outId (cfVid, s, d)
+                      nextVid := stBase.nextVid + 2
+                      cfTwin := vidMapSet stBase.cfTwin outId (cfVid, s, d)
                       revNodes := cfNode :: cNode :: stBase.revNodes }
                   | none => stBase
                 | none => stBase

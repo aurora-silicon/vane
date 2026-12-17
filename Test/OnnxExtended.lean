@@ -572,10 +572,10 @@ private def testRawTokensFirstViT1Block (_ : Unit) : Except String Unit := do
   ]
 
   let nodes : Array ProtoBuilder := #[
-    -- 1. Patchify Conv 4x4 s=4: [1, 3, 12, 12] -> [1, 64, 3, 3]
+    -- 1. Patchify Conv 4x4 s=4: [1, 3, 36, 36] -> [1, 64, 9, 9]
     pbNode "Conv" "patch_conv" #["x", "w_patch", "b_patch"] #["p4d"]
       #[pbAttrInts "kernel_shape" #[4, 4], pbAttrInts "strides" #[4, 4], pbAttrInts "pads" #[0, 0, 0, 0]],
-    -- 2. Shape-graph computed flatten shape [1, 64, 9]
+    -- 2. Shape-graph computed flatten shape [1, 64, 81]
     pbNode "Shape" "p_sh_bc" #["p4d"] #["sh_bc"] #[pbAttrInt "start" 0, pbAttrInt "end" 2],
     pbNode "Shape" "p_sh_hw" #["p4d"] #["sh_hw"] #[pbAttrInt "start" 2, pbAttrInt "end" 4],
     pbNode "Gather" "p_h" #["sh_hw", "i0"] #["dim_ph"] #[pbAttrInt "axis" 0],
@@ -583,10 +583,10 @@ private def testRawTokensFirstViT1Block (_ : Unit) : Except String Unit := do
     pbNode "Mul" "p_hw" #["dim_ph", "dim_pw"] #["dim_s"],
     pbNode "Unsqueeze" "p_s1d" #["dim_s", "ax0"] #["s_1d"],
     pbNode "Concat" "p_flat_sh" #["sh_bc", "s_1d"] #["flat_sh"] #[pbAttrInt "axis" 0],
-    -- 3. Non-32-aligned W flatten [1, 64, 3, 3] -> [1, 64, 9] + Transpose -> [1, 9, 64]
+    -- 3. Non-32-aligned W flatten [1, 64, 9, 9] -> [1, 64, 81] + Transpose -> [1, 81, 64]
     pbNode "Reshape" "patch_flat" #["p4d", "flat_sh"] #["p_flat"],
     pbNode "Transpose" "patch_tr" #["p_flat"] #["tokens"] #[pbAttrInts "perm" #[0, 2, 1]],
-    -- 4. CLS token Constant + Expand + Concat -> [1, 10, 64], plus F32->FP16 pos_embed Add
+    -- 4. CLS token Constant + Expand + Concat -> [1, 82, 64], plus F32->FP16 pos_embed Add
     pbConstTensorNode "c_cls" "cls_tok" (pbTensorFp16Raw "" (toIntDims [1, 1, cDim]) (mkDetFp16Words cDim 59 smallFp16Vals)),
     pbNode "Expand" "exp_cls" #["cls_tok", "cls_exp_sh"] #["cls_exp"],
     pbNode "Concat" "cat_cls" #["cls_exp", "tokens"] #["tok_cls"] #[pbAttrInt "axis" 1],
@@ -597,7 +597,7 @@ private def testRawTokensFirstViT1Block (_ : Unit) : Except String Unit := do
     pbNode "Transpose" "tr_wqkv" #["w_qkv_raw"] #["w_qkv"] #[pbAttrInts "perm" #[1, 0]],
     pbNode "MatMul" "mm_qkv" #["n1", "w_qkv"] #["qkv_mm"],
     pbNode "Add" "add_qkv" #["qkv_mm", "b_qkv"] #["qkv"],
-    -- 5D QKV unpack: [1, 10, 192] -> [1, 10, 3, 2, 32] -> [3, 1, 2, 10, 32] -> 3x [1, 2, 10, 32]
+    -- 5D QKV unpack: [1, 82, 192] -> [1, 82, 3, 2, 32] -> [3, 1, 2, 82, 32] -> 3x [1, 2, 82, 32]
     pbNode "Reshape" "qkv_r5" #["qkv", "sh_qkv5"] #["qkv5"],
     pbNode "Transpose" "qkv_t5" #["qkv5"] #["qkv5p"] #[pbAttrInts "perm" #[2, 0, 3, 1, 4]],
     pbNode "Gather" "qkv_q" #["qkv5p", "i0"] #["q"] #[pbAttrInt "axis" 0],
@@ -779,6 +779,88 @@ private def testLayoutLiftMlpZeroMidTranspose (_ : Unit) : Except String Unit :=
         throw s!"lift_mlp_erf_large/{tgt.name}: expected mm_fc1_conv..mm_fc2_conv with 0 mid dmaView tasks, got seenFc1={seenFc1} seenFc2={seenFc2} midViews={midViews}")
 
 -- ============================================================================
+-- 8. Rank-5 Slice+Reshape Collapse & Negative Fail-Closed Rejection Tests
+-- ============================================================================
+
+private def expectCompileReject (label : String) (rawOnnx : ByteArray) : Except String Unit := do
+  for tgt in #[Target.h16, Target.h17] do
+    match compileOnnxBytes rawOnnx { target := tgt } with
+    | .ok _ =>
+      throw s!"{label}/{tgt.name}: expected compileOnnxBytes to reject, but succeeded"
+    | .error _ => pure ()
+
+private def testRank5QkvSliceReshape (_ : Unit) : Except String Unit := do
+  -- 5c. 5D QKV unpack via 3x Slice(axis=0) + 3x Reshape([1, 3, 16, 64]):
+  -- [1, 16, 576] -> Reshape([1, 16, 3, 3, 64]) -> Transpose([2, 0, 3, 1, 4]) ->
+  -- 3x Slice(axis=0, [i..i+1]) -> 3x Reshape([1, 3, 16, 64]), 0 ULP on h16 & h17.
+  let dIn ← dimsOfShape! "qkv5d_sl_rsh" [1, 16, 576]
+  let xIn := mkSurfacePattern dIn 89 neNormFp16Vals
+  let sh5 := pbI64RawTensor "sh5" #[5] #[1, 16, 3, 3, 64]
+  let sh4 := pbI64RawTensor "sh4" #[4] #[1, 3, 16, 64]
+  let st0 := pbI64RawTensor "st0" #[1] #[0]
+  let st1 := pbI64RawTensor "st1" #[1] #[1]
+  let st2 := pbI64RawTensor "st2" #[1] #[2]
+  let st3 := pbI64RawTensor "st3" #[1] #[3]
+  let ax0 := pbI64RawTensor "ax0" #[1] #[0]
+  let nodes : Array ProtoBuilder := #[
+    pbNode "Reshape" "r5" #["x", "sh5"] #["h5"],
+    pbNode "Transpose" "t5" #["h5"] #["p5"] #[pbAttrInts "perm" #[2, 0, 3, 1, 4]],
+    pbNode "Slice" "sl_q" #["p5", "st0", "st1", "ax0"] #["q5"],
+    pbNode "Slice" "sl_k" #["p5", "st1", "st2", "ax0"] #["k5"],
+    pbNode "Slice" "sl_v" #["p5", "st2", "st3", "ax0"] #["v5"],
+    pbNode "Reshape" "r4_q" #["q5", "sh4"] #["q"],
+    pbNode "Reshape" "r4_k" #["k5", "sh4"] #["k"],
+    pbNode "Reshape" "r4_v" #["v5", "sh4"] #["v"]
+  ]
+  let g := pbGraph "qkv5d_slice_reshape"
+    #[pbVITyped "x" #[1, 16, 576]]
+    #[pbVITyped "q" #[1, 3, 16, 64], pbVITyped "k" #[1, 3, 16, 64], pbVITyped "v" #[1, 3, 16, 64]]
+    #[sh5, sh4, st0, st1, st2, st3, ax0] nodes
+  checkOnnxExtendedMemoized0Ulp "qkv5d_slice_reshape" (pbWrapModel 17 g)
+    #[[1, 16, 576]] #[xIn] #[[1, 3, 16, 64], [1, 3, 16, 64], [1, 3, 16, 64]]
+
+private def testNegativeFailClosed (_ : Unit) : Except String Unit := do
+  -- 1a. Escaping 5D view directly as graph output must fail closed.
+  let sh5 := pbI64RawTensor "sh5" #[5] #[1, 16, 3, 3, 64]
+  let gEscOut := pbGraph "neg_5d_escape_output"
+    #[pbVITyped "x" #[1, 16, 576]] #[pbVITyped "h5" #[1, 16, 3, 3, 64]]
+    #[sh5] #[pbNode "Reshape" "r5" #["x", "sh5"] #["h5"]]
+  expectCompileReject "neg_5d_escape_output" (pbWrapModel 17 gEscOut)
+
+  -- 1b. Escaping 5D view consumed by an unsupported op (Relu) must fail closed.
+  let gEscOp := pbGraph "neg_5d_escape_relu"
+    #[pbVITyped "x" #[1, 16, 576]] #[pbVITyped "y" #[1, 16, 3, 3, 64]]
+    #[sh5] #[
+      pbNode "Reshape" "r5" #["x", "sh5"] #["h5"],
+      pbNode "Relu" "bad_relu" #["h5"] #["y"]
+    ]
+  expectCompileReject "neg_5d_escape_relu" (pbWrapModel 17 gEscOp)
+
+  -- 2. Unaligned d_h % 32 != 0 in 5D QKV unpack (H=2, d_h=48 => H*d_h=96 % 32 == 0, d_h % 32 == 16 != 0).
+  let sh5BadDh := pbI64RawTensor "sh5_bad" #[5] #[1, 16, 3, 2, 48]
+  let i0 := pbI64RawTensor "i0" #[] #[0]
+  let i1 := pbI64RawTensor "i1" #[] #[1]
+  let i2 := pbI64RawTensor "i2" #[] #[2]
+  let gBadDh := pbGraph "neg_5d_unaligned_dh"
+    #[pbVITyped "x" #[1, 16, 288]]
+    #[pbVITyped "q" #[1, 2, 16, 48], pbVITyped "k" #[1, 2, 16, 48], pbVITyped "v" #[1, 2, 16, 48]]
+    #[sh5BadDh, i0, i1, i2] #[
+      pbNode "Reshape" "r5" #["x", "sh5_bad"] #["h5"],
+      pbNode "Transpose" "t5" #["h5"] #["p5"] #[pbAttrInts "perm" #[2, 0, 3, 1, 4]],
+      pbNode "Gather" "gq" #["p5", "i0"] #["q"] #[pbAttrInt "axis" 0],
+      pbNode "Gather" "gk" #["p5", "i1"] #["k"] #[pbAttrInt "axis" 0],
+      pbNode "Gather" "gv" #["p5", "i2"] #["v"] #[pbAttrInt "axis" 0]
+    ]
+  expectCompileReject "neg_5d_unaligned_dh" (pbWrapModel 17 gBadDh)
+
+  -- 3. Unsupported Pow exponent (exponent = 4.0 = FP16 0x4400) must fail closed.
+  let exp4 := pbTensorFp16Raw "exp4" #[1] #[0x4400]
+  let gBadPow := pbGraph "neg_pow_exp4"
+    #[pbVITyped "x" #[1, 4, 4, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+    #[exp4] #[pbNode "Pow" "pow4" #["x", "exp4"] #["y"]]
+  expectCompileReject "neg_pow_exp4" (pbWrapModel 17 gBadPow)
+
+-- ============================================================================
 -- Suite Entry Point
 -- ============================================================================
 
@@ -794,6 +876,8 @@ public def runOnnxExtendedTests (parallel : Bool := true) : IO (Array TestResult
     fun () => runCheck "onnx_ext_patchify_conv2d" testPatchifyConv2D,
     fun () => runCheck "onnx_ext_generalized_view_bridges" testGeneralizedViewBridges,
     fun () => runCheck "onnx_ext_rank5_qkv_unpack" testRank5QkvUnpack,
+    fun () => runCheck "onnx_ext_rank5_qkv_slice_reshape" testRank5QkvSliceReshape,
+    fun () => runCheck "onnx_ext_negative_fail_closed" testNegativeFailClosed,
     fun () => runCheck "onnx_ext_raw_tokens_first_vit_1block" testRawTokensFirstViT1Block,
     fun () => runCheck "onnx_ext_layout_lift_matmul_large" testLayoutLiftMatmulLarge,
     fun () => runCheck "onnx_ext_layout_lift_mlp_zero_mid_transpose" testLayoutLiftMlpZeroMidTranspose

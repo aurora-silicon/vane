@@ -28,27 +28,27 @@ open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Proofs.ProofHelpers
 
-private theorem except_ite_throw_any {ε β : Type} {c : Bool} {e : ε}
-    {k1 : Unit → Except ε β} {k2 : Except ε β} {r : β}
+theorem except_ite_throw_any {ε α β : Type} {c : Bool} {e : ε}
+    {k1 : α → Except ε β} {k2 : Except ε β} {r : β}
     (h : (if c = true then (throw e >>= k1) else k2) = .ok r) :
     c = false ∧ k2 = .ok r := by
   cases c with | true => cases h | false => exact ⟨rfl, h⟩
 
-private theorem except_ite_prop_throw_any {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k1 : Unit → Except ε β} {k2 : Except ε β} {r : β}
+theorem except_ite_prop_throw_any {ε α β : Type} {p : Prop} [Decidable p] {e : ε}
+    {k1 : α → Except ε β} {k2 : Except ε β} {r : β}
     (h : (if p then (throw e >>= k1) else k2) = .ok r) :
     ¬ p ∧ k2 = .ok r := by
   by_cases hp : p
   · simp only [hp, ↓reduceIte] at h; cases h
   · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
 
-private theorem except_ite_throw_err_any {ε β : Type} {c : Bool} {e : ε}
+theorem except_ite_throw_err_any {ε β : Type} {c : Bool} {e : ε}
     {k2 : Except ε β} {r : β}
     (h : (if c = true then throw e else k2) = .ok r) :
     c = false ∧ k2 = .ok r := by
   cases c with | true => cases h | false => exact ⟨rfl, h⟩
 
-private theorem except_ite_prop_throw_err_any {ε β : Type} {p : Prop} [Decidable p] {e : ε}
+theorem except_ite_prop_throw_err_any {ε β : Type} {p : Prop} [Decidable p] {e : ε}
     {k2 : Except ε β} {r : β}
     (h : (if p then throw e else k2) = .ok r) :
     ¬ p ∧ k2 = .ok r := by
@@ -56,17 +56,17 @@ private theorem except_ite_prop_throw_err_any {ε β : Type} {p : Prop} [Decidab
   · simp only [hp, ↓reduceIte] at h; cases h
   · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
 
-private theorem except_ite_cases {α : Type} {c : Bool} {t e : Except String α} {r : α}
+theorem except_ite_cases {α : Type} {c : Bool} {t e : Except String α} {r : α}
     (h : (if c = true then t else e) = .ok r) :
     (c = true ∧ t = .ok r) ∨ (c = false ∧ e = .ok r) := by
   cases hc : c
   · right; exact ⟨rfl, by simpa [hc] using h⟩
   · left; exact ⟨rfl, by simpa [hc] using h⟩
 
-private theorem except_bind_pure {ε α β : Type} (x : α) (f : α → Except ε β) :
+theorem except_bind_pure {ε α β : Type} (x : α) (f : α → Except ε β) :
     (pure x >>= f) = f x := rfl
 
-@[simp] private theorem except_bind_ok_eq {ε α β : Type} (x : α) (f : α → Except ε β) :
+@[simp] theorem except_bind_ok_eq {ε α β : Type} (x : α) (f : α → Except ε β) :
     (Except.ok x >>= f) = f x := rfl
 
 private theorem split_slice_args_eq (l : List Nat) (ax val : Nat) :
@@ -656,7 +656,7 @@ private theorem evalOnnxSplitOutputsAux_eq_extended
           · simp [onnxValEnvLookup, hEq]
           · simp [onnxValEnvLookup, Bool.eq_false_iff.mpr hEq, hLook]
 
-private theorem array_toList_singleton {α : Type} [Inhabited α] {a : Array α} (h : a.size = 1) :
+theorem array_toList_singleton {α : Type} [Inhabited α] {a : Array α} (h : a.size = 1) :
     a.toList = [a[0]!] := by
   cases a with
   | mk l =>
@@ -2071,7 +2071,7 @@ private theorem evalOnnxUnary_out_aux (opset : Int) {env env' : OnnxValEnv} {nd 
     simp only [hX] at h8; ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8)
     exact ⟨by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2, hNe, hND, y, hP.symm⟩
 
-private theorem onnxShapeToDims?_all_pos {sh : List Nat} {d : TensorDims}
+theorem onnxShapeToDims?_all_pos {sh : List Nat} {d : TensorDims}
     (h : onnxShapeToDims? sh = some d) : sh.all (· > 0) = true := by
   unfold onnxShapeToDims? at h
   split at h

@@ -27,34 +27,6 @@ open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Proofs.ProofHelpers
 
-private theorem except_ite_throw_any_ops {ε β : Type} {c : Bool} {e : ε}
-    {k1 : Unit → Except ε β} {k2 : Except ε β} {r : β}
-    (h : (if c = true then (throw e >>= k1) else k2) = .ok r) :
-    c = false ∧ k2 = .ok r := by
-  cases c with | true => cases h | false => exact ⟨rfl, h⟩
-
-private theorem except_ite_prop_throw_any_ops {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k1 : Unit → Except ε β} {k2 : Except ε β} {r : β}
-    (h : (if p then (throw e >>= k1) else k2) = .ok r) :
-    ¬ p ∧ k2 = .ok r := by
-  by_cases hp : p
-  · simp only [hp, ↓reduceIte] at h; cases h
-  · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
-
-@[simp] private theorem except_bind_ok_ops {ε α β : Type} (x : α) (f : α → Except ε β) :
-    (Except.ok x >>= f) = f x := rfl
-
-private theorem array_toList_singleton {α : Type} [Inhabited α] {a : Array α} (h : a.size = 1) :
-    a.toList = [a[0]!] := by
-  cases a with
-  | mk l =>
-    cases l with
-    | nil => cases h
-    | cons x r =>
-      cases r with
-      | nil => rfl
-      | cons _ _ => cases h
-
 -- ============================================================================
 -- 1. Uniform Extended Node Simulation Result
 -- ============================================================================
@@ -186,8 +158,8 @@ theorem lowerConstant_sim
     LowerOnnxNodeExtResult opset st st' nd [] evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerConstant at hStep
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_ops hStep
-  obtain ⟨hAttrSz, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any hStep
+  obtain ⟨hAttrSz, h2⟩ := except_ite_throw_any h1
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hOutMem : nd.outputs[0]! ∈ nd.outputs.toList := by
@@ -214,27 +186,27 @@ theorem lowerConstant_sim
       simp only [hIO, hAttrSz, Bool.false_eq_true, ↓reduceIte]
       rcases hNm with hNm | hNm | hNm | hNm
       · simp only [hNm] at hEvC ⊢
-        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any_ops hEvC
-        obtain ⟨hAT, hE2⟩ := except_ite_throw_any_ops hE1
+        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any hEvC
+        obtain ⟨hAT, hE2⟩ := except_ite_throw_any hE1
         cases hE2
         simp only [h12, hAT, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
           LowerState.toEvalState, hRel.int64InitsEq, hRel.f32InitsEq]
       · simp only [hNm] at hEvC ⊢
-        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any_ops hEvC
-        obtain ⟨hAT, hE2⟩ := except_ite_throw_any_ops hE1
+        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any hEvC
+        obtain ⟨hAT, hE2⟩ := except_ite_throw_any hE1
         cases hE2
         simp only [h12, hAT, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
           LowerState.toEvalState, hRel.int64InitsEq, hRel.f32InitsEq]
       · simp only [hNm] at hEvC ⊢
-        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any_ops hEvC
-        obtain ⟨hAT, hE2⟩ := except_ite_throw_any_ops hE1
+        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any hEvC
+        obtain ⟨hAT, hE2⟩ := except_ite_throw_any hE1
         cases hE2
         simp only [h12, hAT, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
           LowerState.toEvalState, hRel.int64InitsEq, hRel.f32InitsEq]
       · simp only [hNm] at hEvC ⊢
-        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any_ops hEvC
-        obtain ⟨hAT, hE2⟩ := except_ite_throw_any_ops hE1
-        obtain ⟨hNE, hE3⟩ := except_ite_throw_any_ops hE2
+        obtain ⟨h12, hE1⟩ := except_ite_prop_throw_any hEvC
+        obtain ⟨hAT, hE2⟩ := except_ite_throw_any hE1
+        obtain ⟨hNE, hE3⟩ := except_ite_throw_any hE2
         cases hE3
         simp only [h12, hAT, hNE, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
           LowerState.toEvalState, hRel.int64InitsEq, hRel.f32InitsEq]
@@ -249,8 +221,8 @@ theorem lowerConstant_sim
   split at h2
   · -- "value"
     rename_i hValName
-    obtain ⟨hOp9, h3⟩ := except_ite_prop_throw_any_ops h2
-    obtain ⟨hATy, h4⟩ := except_ite_throw_any_ops h3
+    obtain ⟨hOp9, h3⟩ := except_ite_prop_throw_any h2
+    obtain ⟨hATy, h4⟩ := except_ite_throw_any h3
     cases hT : nd.attributes[0]!.t with
     | none => simp [hT] at h4
     | some t =>
@@ -267,11 +239,11 @@ theorem lowerConstant_sim
           }
           have hSpecName : spec.name = nd.outputs[0]! := by
             unfold parseOnnxInitSpec at hSpec
-            obtain ⟨_, hP1⟩ := except_ite_throw_any_ops hSpec
-            obtain ⟨_, hP2⟩ := except_ite_throw_any_ops hP1
-            obtain ⟨_, hP3⟩ := except_ite_throw_any_ops hP2
-            obtain ⟨_, hP4⟩ := except_ite_throw_any_ops hP3
-            obtain ⟨_, hP5⟩ := except_ite_prop_throw_any_ops hP4
+            obtain ⟨_, hP1⟩ := except_ite_throw_any hSpec
+            obtain ⟨_, hP2⟩ := except_ite_throw_any hP1
+            obtain ⟨_, hP3⟩ := except_ite_throw_any hP2
+            obtain ⟨_, hP4⟩ := except_ite_throw_any hP3
+            obtain ⟨_, hP5⟩ := except_ite_prop_throw_any hP4
             dsimp only at hP5
             split at hP5
             · cases hP5
@@ -380,7 +352,7 @@ theorem lowerShape_sim
     LowerOnnxNodeExtResult opset st st' nd [] evalSt envCore := by
   obtain ⟨hFreshEval, _⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerShape at hStep
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_ops hStep
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any hStep
   obtain ⟨attrs, hAttrs, h2⟩ := except_bind_ok h1
   cases hSh : lookupShapeInLowerState st nd.inputs[0]! with
   | none => simp [hSh] at h2
@@ -715,8 +687,8 @@ theorem lowerIdentity_sim
     LowerOnnxNodeExtResult opset st st' nd [] evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerIdentity at hStep
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_ops hStep
-  obtain ⟨hAt, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any hStep
+  obtain ⟨hAt, h2⟩ := except_ite_throw_any h1
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
   have hFreshEnv : onnxValEnvLookup evalSt.env nd.outputs[0]! = none :=
@@ -852,8 +824,8 @@ theorem lowerCastExtended_sim
     LowerOnnxNodeExtResult opset st st' nd [] evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerCastExtended at hStep
-  obtain ⟨hOp6, h1⟩ := except_ite_prop_throw_any_ops hStep
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hOp6, h1⟩ := except_ite_prop_throw_any hStep
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
   obtain ⟨toType, hTo, h3⟩ := except_bind_ok h2
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
@@ -866,16 +838,16 @@ theorem lowerCastExtended_sim
       obtain ⟨⟨_, _, i64', _, _⟩, hCastQ, hPure⟩ := except_bind_ok h3
       cases hPure
       unfold lowerCastQuantToInt64 at hCastQ
-      obtain ⟨_, hC1⟩ := except_ite_throw_any_ops hCastQ
+      obtain ⟨_, hC1⟩ := except_ite_throw_any hCastQ
       obtain ⟨⟨⟩, hCAttrs, hC2⟩ := except_bind_ok hC1
       obtain ⟨⟨⟩, _, hC3⟩ := except_bind_ok hC2
-      obtain ⟨_, hC4⟩ := except_ite_throw_any_ops hC3
+      obtain ⟨_, hC4⟩ := except_ite_throw_any hC3
       cases hQ : onnxQuantInitLookup st.quantInits nd.inputs[0]! with
       | none => simp [hQ] at hC4
       | some qInit =>
         simp only [hQ] at hC4
-        obtain ⟨hFmt, hC5⟩ := except_ite_throw_any_ops hC4
-        obtain ⟨hU4, hC6⟩ := except_ite_throw_any_ops hC5
+        obtain ⟨hFmt, hC5⟩ := except_ite_throw_any hC4
+        obtain ⟨hU4, hC6⟩ := except_ite_throw_any hC5
         cases hC6
         have hQE : onnxQuantInitLookup evalSt.quantInits nd.inputs[0]! = some qInit := by
           rw [← hRel.quantInitsEq]; exact hQ
@@ -963,7 +935,7 @@ theorem lowerCastExtended_sim
             | none => simp [hF32] at h3
             | some fSpec =>
               simp only [hF32] at h3
-              obtain ⟨hPos, h4⟩ := except_ite_throw_any_ops h3
+              obtain ⟨hPos, h4⟩ := except_ite_throw_any h3
               cases h4
               have hF32E : onnxF32EnvLookup evalSt.f32Inits nd.inputs[0]! = some fSpec := by
                 rw [← hRel.f32InitsEq]; exact hF32
@@ -1006,8 +978,8 @@ theorem lowerConstantOfShape_sim
     LowerOnnxNodeExtResult opset st st' nd [] evalSt envCore := by
   obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
   unfold lowerConstantOfShape at hStep
-  obtain ⟨hOp9, h1⟩ := except_ite_prop_throw_any_ops hStep
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hOp9, h1⟩ := except_ite_prop_throw_any hStep
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
   obtain ⟨valAttr?, hValAttr, h3⟩ := except_bind_ok h2
   have hOut1 : nd.outputs.size = 1 := by
     simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
@@ -1017,7 +989,7 @@ theorem lowerConstantOfShape_sim
   | none => simp [hShSp] at h3
   | some shapeSpec =>
     simp only [hShSp] at h3
-    obtain ⟨h1D, h4⟩ := except_ite_throw_any_ops h3
+    obtain ⟨h1D, h4⟩ := except_ite_throw_any h3
     cases hOutSh : parseNonNegInitDims shapeSpec.values.toList with | error e => simp [hOutSh, bind, Except.bind] at h4 | ok outShape =>
     simp only [hOutSh] at h4
     obtain ⟨outShape', hEqSh, h4'⟩ := except_bind_ok h4
@@ -1029,11 +1001,11 @@ theorem lowerConstantOfShape_sim
       dsimp only at h4'
       obtain ⟨stE, hEvC, hPure⟩ := except_bind_ok h4'; cases hPure
       unfold evalOnnxConstantOfShape at hEvC
-      simp only [hOp9, hIO, Bool.false_eq_true, ↓reduceIte, hValAttr, except_bind_ok_ops,
+      simp only [hOp9, hIO, Bool.false_eq_true, ↓reduceIte, hValAttr, except_bind_ok_eq,
         LowerState.toEvalState, hShSp, h1D, hOutSh] at hEvC
       obtain ⟨_, hEqO, hEvC⟩ := except_bind_ok hEvC; cases hEqO
-      obtain ⟨hPos, hE1⟩ := except_ite_throw_any_ops hEvC
-      obtain ⟨hMax, hE2⟩ := except_ite_prop_throw_any_ops hE1
+      obtain ⟨hPos, hE1⟩ := except_ite_throw_any hEvC
+      obtain ⟨hMax, hE2⟩ := except_ite_prop_throw_any hE1
       cases hE2
       let f32Spec : OnnxF32InitSpec := {
         name := nd.outputs[0]!, shape := outShape,
@@ -1054,10 +1026,10 @@ theorem lowerConstantOfShape_sim
       dsimp only at h4'
       by_cases hF16 : (t.dataType == onnxFloat16) = true
       · simp only [hF16, ↓reduceIte] at h4'
-        obtain ⟨hPos, h5⟩ := except_ite_throw_any_ops h4'
-        obtain ⟨hMax, h6⟩ := except_ite_prop_throw_any_ops h5
+        obtain ⟨hPos, h5⟩ := except_ite_throw_any h4'
+        obtain ⟨hMax, h6⟩ := except_ite_prop_throw_any h5
         obtain ⟨vSpec, hVSpec, h7⟩ := except_bind_ok h6
-        obtain ⟨hProd1, h8⟩ := except_ite_throw_any_ops h7
+        obtain ⟨hProd1, h8⟩ := except_ite_throw_any h7
         cases h8
         let fillWord := (f16BytesToWords vSpec.fp16Bytes).getD 0 0x0000
         let words := Array.replicate (shapeProd outShape) fillWord
@@ -1112,13 +1084,13 @@ theorem lowerConstantOfShape_sim
         simp only [hF16F, Bool.false_eq_true, ↓reduceIte] at h4'
         obtain ⟨stE, hEvC, hPure⟩ := except_bind_ok h4'; cases hPure
         unfold evalOnnxConstantOfShape at hEvC
-        simp only [hOp9, hIO, Bool.false_eq_true, ↓reduceIte, hValAttr, except_bind_ok_ops,
+        simp only [hOp9, hIO, Bool.false_eq_true, ↓reduceIte, hValAttr, except_bind_ok_eq,
           LowerState.toEvalState, hShSp, h1D, hOutSh] at hEvC
         obtain ⟨_, hEqO, hEvC⟩ := except_bind_ok hEvC; cases hEqO
         have hLift : evalOnnxConstantOfShape opset evalSt nd =
             .ok { evalSt with int64Inits := stE.int64Inits, f32Inits := stE.f32Inits } := by
           unfold evalOnnxConstantOfShape
-          simp only [hOp9, hIO, Bool.false_eq_true, ↓reduceIte, hValAttr, except_bind_ok_ops,
+          simp only [hOp9, hIO, Bool.false_eq_true, ↓reduceIte, hValAttr, except_bind_ok_eq,
             hShSpE, h1D, hOutSh]
           have hPB : ∀ {α β : Type} (a : α) (f : α → Except String β),
               (pure a >>= f) = f a := fun _ _ => rfl
@@ -1126,22 +1098,22 @@ theorem lowerConstantOfShape_sim
           by_cases hI64 : (t.dataType == onnxInt64) = true
           · simp only [hI64, ↓reduceIte] at hEvC ⊢
             obtain ⟨⟨vSh, vals⟩, hP, hE1⟩ := except_bind_ok hEvC
-            obtain ⟨hV1, hE2⟩ := except_ite_throw_any_ops hE1
-            obtain ⟨hMx, hE3⟩ := except_ite_prop_throw_any_ops hE2
+            obtain ⟨hV1, hE2⟩ := except_ite_throw_any hE1
+            obtain ⟨hMx, hE3⟩ := except_ite_prop_throw_any hE2
             cases hE3
-            rw [hP]; simp only [except_bind_ok_ops, hV1, hMx, Bool.false_eq_true, ↓reduceIte,
+            rw [hP]; simp only [except_bind_ok_eq, hV1, hMx, Bool.false_eq_true, ↓reduceIte,
               hRel.int64InitsEq, hRel.f32InitsEq]; rfl
           · have hI64F : (t.dataType == onnxInt64) = false := Bool.eq_false_iff.mpr hI64
             simp only [hI64F, hF16F, Bool.false_eq_true, ↓reduceIte] at hEvC ⊢
             by_cases hF32 : (t.dataType == onnxFloat32) = true
             · simp only [hF32, ↓reduceIte] at hEvC ⊢
-              obtain ⟨hPos, hE1⟩ := except_ite_throw_any_ops hEvC
+              obtain ⟨hPos, hE1⟩ := except_ite_throw_any hEvC
               obtain ⟨⟨vSh, bits⟩, hP, hE2⟩ := except_bind_ok hE1
-              obtain ⟨hV1, hE3⟩ := except_ite_throw_any_ops hE2
-              obtain ⟨hMx, hE4⟩ := except_ite_prop_throw_any_ops hE3
+              obtain ⟨hV1, hE3⟩ := except_ite_throw_any hE2
+              obtain ⟨hMx, hE4⟩ := except_ite_prop_throw_any hE3
               cases hE4
               simp only [hPos, Bool.false_eq_true, ↓reduceIte]
-              rw [hP]; simp only [except_bind_ok_ops, hV1, hMx, Bool.false_eq_true, ↓reduceIte,
+              rw [hP]; simp only [except_bind_ok_eq, hV1, hMx, Bool.false_eq_true, ↓reduceIte,
                 hRel.int64InitsEq, hRel.f32InitsEq]; rfl
             · have hF32F : (t.dataType == onnxFloat32) = false := Bool.eq_false_iff.mpr hF32
               simp only [hF32F, Bool.false_eq_true, ↓reduceIte] at hEvC; cases hEvC
@@ -1163,39 +1135,39 @@ private theorem evalOnnxInt64Gather_lift {st1 st2 st1' : OnnxEvalState} {nd : On
     (h : evalOnnxInt64Gather st1 nd = .ok st1') :
     evalOnnxInt64Gather st2 nd = .ok { st2 with int64Inits := st1'.int64Inits } := by
   unfold evalOnnxInt64Gather at h ⊢
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_ops h
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any h
   obtain ⟨ax, hAx, h2⟩ := except_bind_ok h1
   rw [hI64] at h2
   cases hD : onnxInt64EnvLookup st2.int64Inits nd.inputs[0]! with | none => simp [hD] at h2 | some d =>
   simp only [hD] at h2
   cases hI : onnxInt64EnvLookup st2.int64Inits nd.inputs[1]! with | none => simp [hI] at h2 | some idx =>
   simp only [hI] at h2
-  obtain ⟨hRk, h3⟩ := except_ite_throw_any_ops h2
-  obtain ⟨hBnd, h4⟩ := except_ite_throw_any_ops h3
+  obtain ⟨hRk, h3⟩ := except_ite_throw_any h2
+  obtain ⟨hBnd, h4⟩ := except_ite_throw_any h3
   obtain ⟨nIdx, hNIdx, h5⟩ := except_bind_ok h4
   cases h5
   simp only [hIO, Bool.false_eq_true, ↓reduceIte]
-  rw [hAx]; simp only [except_bind_ok_ops, hD, hI, hRk, hBnd, Bool.false_eq_true, ↓reduceIte]
-  rw [hNIdx]; simp only [except_bind_ok_ops]; rfl
+  rw [hAx]; simp only [except_bind_ok_eq, hD, hI, hRk, hBnd, Bool.false_eq_true, ↓reduceIte]
+  rw [hNIdx]; simp only [except_bind_ok_eq]; rfl
 
 private theorem evalOnnxInt64Slice_lift {opset : Int} {st1 st2 st1' : OnnxEvalState} {nd : OnnxNode}
     (hI64 : st1.int64Inits = st2.int64Inits)
     (h : evalOnnxInt64Slice opset st1 nd = .ok st1') :
     evalOnnxInt64Slice opset st2 nd = .ok { st2 with int64Inits := st1'.int64Inits } := by
   unfold evalOnnxInt64Slice at h ⊢
-  obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any_ops h
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_ops h1
-  obtain ⟨hAt, h3⟩ := except_ite_throw_any_ops h2
+  obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any h
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+  obtain ⟨hAt, h3⟩ := except_ite_throw_any h2
   rw [hI64] at h3
   cases hD : onnxInt64EnvLookup st2.int64Inits nd.inputs[0]! with | none => simp [hD] at h3 | some d =>
   simp only [hD] at h3
   obtain ⟨stA, hStA, h4⟩ := except_bind_ok h3
   obtain ⟨enA, hEnA, h5⟩ := except_bind_ok h4
-  obtain ⟨hSz, h6⟩ := except_ite_throw_any_ops h5
-  obtain ⟨hM, h7⟩ := except_ite_prop_throw_any_ops h6
+  obtain ⟨hSz, h6⟩ := except_ite_throw_any h5
+  obtain ⟨hM, h7⟩ := except_ite_prop_throw_any h6
   simp only [hOp, hIO, hAt, Bool.false_eq_true, ↓reduceIte, hD]
-  rw [hStA]; simp only [except_bind_ok_ops]
-  rw [hEnA]; simp only [except_bind_ok_ops, hSz, hM, Bool.false_eq_true, ↓reduceIte]
+  rw [hStA]; simp only [except_bind_ok_eq]
+  rw [hEnA]; simp only [except_bind_ok_eq, hSz, hM, Bool.false_eq_true, ↓reduceIte]
   have hAfterSteps : ∀ (axes steps : Array Int),
       (applyOnnxInt64SliceSpecs d.shape (Array.replicate d.shape.length 0) (Array.replicate d.shape.length 1)
           d.shape.toArray [] axes.toList stA.toList enA.toList steps.toList >>= fun p =>
@@ -1276,8 +1248,8 @@ private theorem evalOnnxInt64Slice_lift {opset : Int} {st1 st2 st1' : OnnxEvalSt
     by_cases h5 : (decide (nd.inputs.size ≥ 5) && !nd.inputs[4]!.isEmpty) = true
     · simp only [h5, ↓reduceIte] at hT ⊢
       obtain ⟨s, hS, hT1⟩ := except_bind_ok hT
-      obtain ⟨hSSz, hT2⟩ := except_ite_throw_any_ops hT1
-      rw [hS]; simp only [except_bind_ok_ops, hSSz, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hSSz, hT2⟩ := except_ite_throw_any hT1
+      rw [hS]; simp only [except_bind_ok_eq, hSSz, Bool.false_eq_true, ↓reduceIte]
       exact hAfterSteps axes s hT2
     · have h5F := Bool.eq_false_iff.mpr h5
       simp only [h5F, Bool.false_eq_true, ↓reduceIte] at hT ⊢
@@ -1285,8 +1257,8 @@ private theorem evalOnnxInt64Slice_lift {opset : Int} {st1 st2 st1' : OnnxEvalSt
   by_cases h4c : (decide (nd.inputs.size ≥ 4) && !nd.inputs[3]!.isEmpty) = true
   · simp only [h4c, ↓reduceIte] at h7 ⊢
     obtain ⟨a, hA, h8⟩ := except_bind_ok h7
-    obtain ⟨hASz, h9⟩ := except_ite_throw_any_ops h8
-    rw [hA]; simp only [except_bind_ok_ops, hASz, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨hASz, h9⟩ := except_ite_throw_any h8
+    rw [hA]; simp only [except_bind_ok_eq, hASz, Bool.false_eq_true, ↓reduceIte]
     exact hAfterAxes a h9
   · have h4cF := Bool.eq_false_iff.mpr h4c
     simp only [h4cF, Bool.false_eq_true, ↓reduceIte] at h7 ⊢
@@ -1299,14 +1271,14 @@ private theorem evalOnnxInt64Unsqueeze_lift {opset : Int} {st1 st2 st1' : OnnxEv
   unfold evalOnnxInt64Unsqueeze at h ⊢
   rw [hI64] at h
   obtain ⟨ax, hAx, h1⟩ := except_bind_ok h
-  obtain ⟨hNe, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hNe, h2⟩ := except_ite_throw_any h1
   cases hD : onnxInt64EnvLookup st2.int64Inits nd.inputs[0]! with | none => simp [hD] at h2 | some d =>
   simp only [hD] at h2
   obtain ⟨sa, hSa, h3⟩ := except_bind_ok h2
   split at h3
   · rename_i hSz; cases h3
-    rw [hAx]; simp only [except_bind_ok_ops, hNe, Bool.false_eq_true, ↓reduceIte, hD]
-    rw [hSa]; simp only [except_bind_ok_ops, hSz, ↓reduceDIte]; rfl
+    rw [hAx]; simp only [except_bind_ok_eq, hNe, Bool.false_eq_true, ↓reduceIte, hD]
+    rw [hSa]; simp only [except_bind_ok_eq, hSz, ↓reduceDIte]; rfl
   · cases h3
 
 private theorem evalOnnxInt64Squeeze_lift {opset : Int} {st1 st2 st1' : OnnxEvalState} {nd : OnnxNode}
@@ -1318,7 +1290,7 @@ private theorem evalOnnxInt64Squeeze_lift {opset : Int} {st1 st2 st1' : OnnxEval
   obtain ⟨ax?, hAx, h1⟩ := except_bind_ok h
   cases hD : onnxInt64EnvLookup st2.int64Inits nd.inputs[0]! with | none => simp [hD] at h1 | some d =>
   simp only [hD] at h1
-  rw [hAx]; simp only [except_bind_ok_ops, hD]
+  rw [hAx]; simp only [except_bind_ok_eq, hD]
   cases ax? with
   | none =>
     simp only [bind, Except.bind, pure, Except.pure] at h1 ⊢
@@ -1327,11 +1299,11 @@ private theorem evalOnnxInt64Squeeze_lift {opset : Int} {st1 st2 st1' : OnnxEval
     · cases h1
   | some axesVals =>
     dsimp only at h1 ⊢
-    obtain ⟨hEmp, h2⟩ := except_ite_throw_any_ops h1
+    obtain ⟨hEmp, h2⟩ := except_ite_throw_any h1
     obtain ⟨sa, hSa, h3⟩ := except_bind_ok h2
-    obtain ⟨hUnit, h4⟩ := except_ite_throw_any_ops h3
+    obtain ⟨hUnit, h4⟩ := except_ite_throw_any h3
     simp only [hEmp, Bool.false_eq_true, ↓reduceIte]
-    rw [hSa]; simp only [except_bind_ok_ops, hUnit, Bool.false_eq_true, ↓reduceIte]
+    rw [hSa]; simp only [except_bind_ok_eq, hUnit, Bool.false_eq_true, ↓reduceIte]
     simp only [bind, Except.bind, pure, Except.pure] at h4 ⊢
     split at h4
     · rename_i hSz; cases h4; simp only [hSz, ↓reduceDIte]
@@ -1342,19 +1314,19 @@ private theorem evalOnnxInt64Reshape_lift {opset : Int} {st1 st2 st1' : OnnxEval
     (h : evalOnnxInt64Reshape opset st1 nd = .ok st1') :
     evalOnnxInt64Reshape opset st2 nd = .ok { st2 with int64Inits := st1'.int64Inits } := by
   unfold evalOnnxInt64Reshape at h ⊢
-  obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any_ops h
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any h
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
   obtain ⟨az, hAz, h3⟩ := except_bind_ok h2
   rw [hI64] at h3
   cases hD : onnxInt64EnvLookup st2.int64Inits nd.inputs[0]! with | none => simp [hD] at h3 | some d =>
   simp only [hD] at h3
   cases hS : onnxInt64EnvLookup st2.int64Inits nd.inputs[1]! with | none => simp [hS] at h3 | some sp =>
   simp only [hS] at h3
-  obtain ⟨h1D, h4⟩ := except_ite_throw_any_ops h3
+  obtain ⟨h1D, h4⟩ := except_ite_throw_any h3
   obtain ⟨p, hP, h5⟩ := except_bind_ok h4
   simp only [hOp, hIO, Bool.false_eq_true, ↓reduceIte]
-  rw [hAz]; simp only [except_bind_ok_ops, hD, hS, h1D, Bool.false_eq_true, ↓reduceIte]
-  rw [hP]; simp only [except_bind_ok_ops]
+  rw [hAz]; simp only [except_bind_ok_eq, hD, hS, h1D, Bool.false_eq_true, ↓reduceIte]
+  rw [hP]; simp only [except_bind_ok_eq]
   cases hNeg : p.2.1 with
   | none =>
     simp only [hNeg, bind, Except.bind, pure, Except.pure] at h5 ⊢
@@ -1363,7 +1335,7 @@ private theorem evalOnnxInt64Reshape_lift {opset : Int} {st1 st2 st1' : OnnxEval
     · cases h5
   | some negIdx =>
     simp only [hNeg] at h5 ⊢
-    obtain ⟨hK0, h6⟩ := except_ite_throw_any_ops h5
+    obtain ⟨hK0, h6⟩ := except_ite_throw_any h5
     simp only [hK0, Bool.false_eq_true, ↓reduceIte]
     simp only [bind, Except.bind, pure, Except.pure] at h6 ⊢
     split at h6
@@ -1375,7 +1347,7 @@ private theorem evalOnnxInt64Concat_lift {st1 st2 st1' : OnnxEvalState} {nd : On
     (h : evalOnnxInt64Concat st1 nd = .ok st1') :
     evalOnnxInt64Concat st2 nd = .ok { st2 with int64Inits := st1'.int64Inits } := by
   unfold evalOnnxInt64Concat at h ⊢
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_ops h
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any h
   obtain ⟨ax, hAx, h2⟩ := except_bind_ok h1
   rw [hI64] at h2
   obtain ⟨ts, hTs, h3⟩ := except_bind_ok h2
@@ -1383,13 +1355,13 @@ private theorem evalOnnxInt64Concat_lift {st1 st2 st1' : OnnxEvalState} {nd : On
   | nil => cases h3
   | cons t0 rest =>
     dsimp only at h3
-    obtain ⟨hRk, h4⟩ := except_ite_throw_any_ops h3
-    obtain ⟨hBnd, h5⟩ := except_ite_throw_any_ops h4
-    obtain ⟨hComp, h6⟩ := except_ite_throw_any_ops h5
+    obtain ⟨hRk, h4⟩ := except_ite_throw_any h3
+    obtain ⟨hBnd, h5⟩ := except_ite_throw_any h4
+    obtain ⟨hComp, h6⟩ := except_ite_throw_any h5
     cases h6
     simp only [hIO, Bool.false_eq_true, ↓reduceIte]
-    rw [hAx]; simp only [except_bind_ok_ops]
-    rw [hTs]; simp only [except_bind_ok_ops, hRk, hBnd, hComp, Bool.false_eq_true, ↓reduceIte]; rfl
+    rw [hAx]; simp only [except_bind_ok_eq]
+    rw [hTs]; simp only [except_bind_ok_eq, hRk, hBnd, hComp, Bool.false_eq_true, ↓reduceIte]; rfl
 
 private theorem evalOnnxInt64Binary_lift {opName : String} {op : OnnxInt64BinOp}
     {st1 st2 st1' : OnnxEvalState} {nd : OnnxNode}
@@ -1397,8 +1369,8 @@ private theorem evalOnnxInt64Binary_lift {opName : String} {op : OnnxInt64BinOp}
     (h : evalOnnxInt64Binary opName op st1 nd = .ok st1') :
     evalOnnxInt64Binary opName op st2 nd = .ok { st2 with int64Inits := st1'.int64Inits } := by
   unfold evalOnnxInt64Binary at h ⊢
-  obtain ⟨hIO, h1⟩ := except_ite_throw_any_ops h
-  obtain ⟨hAt, h2⟩ := except_ite_throw_any_ops h1
+  obtain ⟨hIO, h1⟩ := except_ite_throw_any h
+  obtain ⟨hAt, h2⟩ := except_ite_throw_any h1
   rw [hI64] at h2
   cases hL : onnxInt64EnvLookup st2.int64Inits nd.inputs[0]! with | none => simp [hL] at h2 | some lhs =>
   simp only [hL] at h2
@@ -1406,12 +1378,12 @@ private theorem evalOnnxInt64Binary_lift {opName : String} {op : OnnxInt64BinOp}
   simp only [hR] at h2
   cases hBc : onnxBroadcastShapeNonNeg? lhs.shape rhs.shape with | none => simp [hBc] at h2 | some outSh =>
   simp only [hBc] at h2
-  obtain ⟨hMax, h3⟩ := except_ite_prop_throw_any_ops h2
+  obtain ⟨hMax, h3⟩ := except_ite_prop_throw_any h2
   simp only [hIO, hAt, Bool.false_eq_true, ↓reduceIte, hL, hR, hBc, hMax]
   split at h3
   · rename_i hDiv
     simp only [hDiv, ↓reduceIte]
-    obtain ⟨hZ, h4⟩ := except_ite_throw_any_ops h3
+    obtain ⟨hZ, h4⟩ := except_ite_throw_any h3
     cases h4; simp only [hZ, Bool.false_eq_true, ↓reduceIte]; rfl
   · rename_i hDiv
     simp only [hDiv]
@@ -1423,13 +1395,13 @@ private theorem evalOnnxExpand_int64_lift {opset : Int} {st1 st2 st1' : OnnxEval
     (h : evalOnnxExpand opset st1 nd = .ok st1') :
     evalOnnxExpand opset st2 nd = .ok { st2 with int64Inits := st1'.int64Inits } := by
   unfold evalOnnxExpand at h ⊢
-  obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any_ops h
-  obtain ⟨hIO, h2⟩ := except_ite_throw_any_ops h1
-  obtain ⟨hAt, h3⟩ := except_ite_throw_any_ops h2
+  obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any h
+  obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+  obtain ⟨hAt, h3⟩ := except_ite_throw_any h2
   rw [hI64] at h3
   cases hSp : onnxInt64EnvLookup st2.int64Inits nd.inputs[1]! with | none => simp [hSp] at h3 | some sp =>
   simp only [hSp] at h3
-  obtain ⟨h1D, h4⟩ := except_ite_throw_any_ops h3
+  obtain ⟨h1D, h4⟩ := except_ite_throw_any h3
   obtain ⟨dSpec, hD⟩ := Option.isSome_iff_exists.mp hHas
   simp only [hD] at h4
   cases hTgt : parseNonNegInitDims sp.values.toList with | error e => simp [hTgt, bind, Except.bind] at h4 | ok tgt =>
@@ -1485,7 +1457,7 @@ theorem lowerInt64Op_sim
     · rename_i hEq; obtain ⟨stE, hE, hP⟩ := except_bind_ok hStep; cases hP
       have hLift := evalOnnxInt64Gather_lift hRel.int64InitsEq hE
       have hIO : (nd.inputs.size != 2 || nd.outputs.size != 1) = false := by
-        unfold evalOnnxInt64Gather at hLift; exact (except_ite_throw_any_ops hLift).1
+        unfold evalOnnxInt64Gather at hLift; exact (except_ite_throw_any hLift).1
       exact finish stE rfl (by
         unfold evalOnnxNodeExtended evalOnnxGatherExtended
         simp only [bind, Except.bind, hDom, Bool.false_eq_true, ↓reduceIte,
@@ -1607,7 +1579,7 @@ private theorem evalOnnxNodeExtended_foldable_lift
   have hNotI64E : (nd.inputs.size >= 1 && (onnxInt64EnvLookup evalSt.int64Inits nd.inputs[0]!).isSome) = false := by
     rw [← hRel.int64InitsEq]; exact hNotI64
   unfold evalOnnxNodeExtended at hEvalLocal
-  obtain ⟨_, hEL1⟩ := except_ite_throw_any_ops hEvalLocal
+  obtain ⟨_, hEL1⟩ := except_ite_throw_any hEvalLocal
   obtain ⟨⟨⟩, _, hEL2⟩ := except_bind_ok hEL1
   unfold foldableFp16InputNames? at hFoldable
   have hOut1F : (nd.outputs.size != 1) = false := by simp [hOut1]
@@ -1641,10 +1613,10 @@ private theorem evalOnnxNodeExtended_foldable_lift
         evalOnnxPeBinary opName bop evalSt.env nd = .ok ((nd.outputs[0]!, y) :: evalSt.env) := by
     intro opName bop env1 hB
     unfold evalOnnxPeBinary at hB ⊢
-    obtain ⟨hIO, hB1⟩ := except_ite_throw_any_ops hB
-    obtain ⟨hAt, hB2⟩ := except_ite_throw_any_ops hB1
-    obtain ⟨hNe, hB3⟩ := except_ite_throw_any_ops hB2
-    obtain ⟨_, hB4⟩ := except_ite_throw_any_ops hB3
+    obtain ⟨hIO, hB1⟩ := except_ite_throw_any hB
+    obtain ⟨hAt, hB2⟩ := except_ite_throw_any hB1
+    obtain ⟨hNe, hB3⟩ := except_ite_throw_any hB2
+    obtain ⟨_, hB4⟩ := except_ite_throw_any hB3
     cases hL : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hL] at hB4 | some lhs =>
     simp only [hL] at hB4
     cases hR : onnxValEnvLookup localEnv nd.inputs[1]! with | none => simp [hR] at hB4 | some rhs =>
@@ -1691,16 +1663,16 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hTr, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxTranspose at hTr
-      obtain ⟨hIO, hT1⟩ := except_ite_throw_any_ops hTr
+      obtain ⟨hIO, hT1⟩ := except_ite_throw_any hTr
       obtain ⟨pm?, hPm?, hT2⟩ := except_bind_ok hT1
-      obtain ⟨hNe, hT3⟩ := except_ite_throw_any_ops hT2
-      obtain ⟨_, hT4⟩ := except_ite_throw_any_ops hT3
+      obtain ⟨hNe, hT3⟩ := except_ite_throw_any hT2
+      obtain ⟨_, hT4⟩ := except_ite_throw_any hT3
       dsimp only [LowerState.toEvalState] at hT4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hT4 | some x =>
       simp only [hX] at hT4
@@ -1717,16 +1689,16 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hS, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxSqrt at hS
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hS
-      obtain ⟨hAt, hS2⟩ := except_ite_throw_any_ops hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hS
+      obtain ⟨hAt, hS2⟩ := except_ite_throw_any hS1
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4
@@ -1741,16 +1713,16 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hS, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxReciprocal at hS
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hS
-      obtain ⟨hAt, hS2⟩ := except_ite_throw_any_ops hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hS
+      obtain ⟨hAt, hS2⟩ := except_ite_throw_any hS1
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4
@@ -1765,17 +1737,17 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hS, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxNeg at hS
-      obtain ⟨hOp6, hS0⟩ := except_ite_prop_throw_any_ops hS
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hS0
-      obtain ⟨hAt, hS2⟩ := except_ite_throw_any_ops hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hOp6, hS0⟩ := except_ite_prop_throw_any hS
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hS0
+      obtain ⟨hAt, hS2⟩ := except_ite_throw_any hS1
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4
@@ -1790,14 +1762,14 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hL4
-      obtain ⟨hAt, hS2⟩ := except_ite_throw_any_ops hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hL4
+      obtain ⟨hAt, hS2⟩ := except_ite_throw_any hS1
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4; cases hS4
@@ -1811,16 +1783,16 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hS, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxSigmoid at hS
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hS
-      obtain ⟨hAt, hS2⟩ := except_ite_throw_any_ops hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hS
+      obtain ⟨hAt, hS2⟩ := except_ite_throw_any hS1
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4
@@ -1857,17 +1829,17 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hS, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxTanh at hS
-      obtain ⟨hOp6, hS0⟩ := except_ite_prop_throw_any_ops hS
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hS0
-      obtain ⟨hAt, hS2⟩ := except_ite_throw_any_ops hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hOp6, hS0⟩ := except_ite_prop_throw_any hS
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hS0
+      obtain ⟨hAt, hS2⟩ := except_ite_throw_any hS1
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4
@@ -1882,17 +1854,17 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
       obtain ⟨e2, hS, hP2⟩ := except_bind_ok hL4; cases hP2
       unfold evalOnnxGelu at hS
-      obtain ⟨hOp20, hS0⟩ := except_ite_prop_throw_any_ops hS
-      obtain ⟨hIO, hS1⟩ := except_ite_throw_any_ops hS0
+      obtain ⟨hOp20, hS0⟩ := except_ite_prop_throw_any hS
+      obtain ⟨hIO, hS1⟩ := except_ite_throw_any hS0
       obtain ⟨_, hAt, hS2⟩ := except_bind_ok hS1
-      obtain ⟨hNe, hS3⟩ := except_ite_throw_any_ops hS2
-      obtain ⟨_, hS4⟩ := except_ite_throw_any_ops hS3
+      obtain ⟨hNe, hS3⟩ := except_ite_throw_any hS2
+      obtain ⟨_, hS4⟩ := except_ite_throw_any hS3
       dsimp only [LowerState.toEvalState] at hS4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hS4 | some x =>
       simp only [hX] at hS4
@@ -1906,9 +1878,9 @@ private theorem evalOnnxNodeExtended_foldable_lift
       rename_i hEq
       simp only [hEq] at hEL2
       unfold evalOnnxErf at hEL2
-      obtain ⟨hOp9, hE1⟩ := except_ite_prop_throw_any_ops hEL2
-      obtain ⟨hIO, hE2⟩ := except_ite_throw_any_ops hE1
-      obtain ⟨hAt, hE3⟩ := except_ite_throw_any_ops hE2
+      obtain ⟨hOp9, hE1⟩ := except_ite_prop_throw_any hEL2
+      obtain ⟨hIO, hE2⟩ := except_ite_throw_any hE1
+      obtain ⟨hAt, hE3⟩ := except_ite_throw_any hE2
       dsimp only [LowerState.toEvalState] at hE3
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hE3 | some x =>
       simp only [hX] at hE3
@@ -1922,16 +1894,16 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq, LowerState.toEvalState, hNotI64, Bool.false_eq_true, ↓reduceIte] at hEL2
       obtain ⟨e1, hR, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxReshape at hR
-      obtain ⟨hOp5, hR1⟩ := except_ite_prop_throw_any_ops hR
-      obtain ⟨hIO, hR2⟩ := except_ite_throw_any_ops hR1
+      obtain ⟨hOp5, hR1⟩ := except_ite_prop_throw_any hR
+      obtain ⟨hIO, hR2⟩ := except_ite_throw_any hR1
       obtain ⟨az, hAz, hR3⟩ := except_bind_ok hR2
-      obtain ⟨hNe, hR4⟩ := except_ite_throw_any_ops hR3
-      obtain ⟨_, hR5⟩ := except_ite_throw_any_ops hR4
+      obtain ⟨hNe, hR4⟩ := except_ite_throw_any hR3
+      obtain ⟨_, hR5⟩ := except_ite_throw_any hR4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hR5 | some x =>
       simp only [hX] at hR5
       cases hS : onnxInt64EnvLookup st.int64Inits nd.inputs[1]! with | none => simp [hS] at hR5 | some sp =>
       simp only [hS] at hR5
-      obtain ⟨h1D, hR6⟩ := except_ite_throw_any_ops hR5
+      obtain ⟨h1D, hR6⟩ := except_ite_throw_any hR5
       obtain ⟨oSh, hOSh, hR7⟩ := except_bind_ok hR6
       cases hEv : evalReshape oSh.toArray x with | none => simp [hEv] at hR7 | some y =>
       simp only [hEv] at hR7; cases hR7
@@ -1946,13 +1918,13 @@ private theorem evalOnnxNodeExtended_foldable_lift
       rename_i hEq
       simp only [hEq] at hEL2
       unfold evalOnnxExpand at hEL2
-      obtain ⟨hOp8, hE1⟩ := except_ite_prop_throw_any_ops hEL2
-      obtain ⟨hIO, hE2⟩ := except_ite_throw_any_ops hE1
-      obtain ⟨hAt, hE3⟩ := except_ite_throw_any_ops hE2
+      obtain ⟨hOp8, hE1⟩ := except_ite_prop_throw_any hEL2
+      obtain ⟨hIO, hE2⟩ := except_ite_throw_any hE1
+      obtain ⟨hAt, hE3⟩ := except_ite_throw_any hE2
       dsimp only [LowerState.toEvalState] at hE3
       cases hSp : onnxInt64EnvLookup st.int64Inits nd.inputs[1]! with | none => simp [hSp] at hE3 | some sp =>
       simp only [hSp] at hE3
-      obtain ⟨h1D, hE4⟩ := except_ite_throw_any_ops hE3
+      obtain ⟨h1D, hE4⟩ := except_ite_throw_any hE3
       have hIn1 : nd.inputs.size ≥ 1 := by
         simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; omega
       have hNotI640 : onnxInt64EnvLookup st.int64Inits nd.inputs[0]! = none := by
@@ -1966,7 +1938,7 @@ private theorem evalOnnxNodeExtended_foldable_lift
       obtain ⟨_, hEqT, hE4⟩ := except_bind_ok hE4; cases hEqT
       cases hBc : onnxBroadcastShape? x.shape tgt with | none => simp [hBc] at hE4 | some outSh =>
       simp only [hBc] at hE4
-      obtain ⟨hNeO, hE5⟩ := except_ite_throw_any_ops hE4
+      obtain ⟨hNeO, hE5⟩ := except_ite_throw_any hE4
       split at hE5
       · rename_i hPos; cases hE5
         have hSpE : onnxInt64EnvLookup evalSt.int64Inits nd.inputs[1]! = some sp := by
@@ -1990,7 +1962,7 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq, LowerState.toEvalState, hNotI64, Bool.false_eq_true, ↓reduceIte] at hEL2
       unfold evalOnnxUnsqueezeExtended at hEL2
       obtain ⟨ax, hAx, hU1⟩ := except_bind_ok hEL2
-      obtain ⟨hNe, hU2⟩ := except_ite_throw_any_ops hU1
+      obtain ⟨hNe, hU2⟩ := except_ite_throw_any hU1
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hU2 | some x =>
       simp only [hX] at hU2
       obtain ⟨sa, hSa, hU3⟩ := except_bind_ok hU2
@@ -2024,9 +1996,9 @@ private theorem evalOnnxNodeExtended_foldable_lift
           hFreshEval, hEq, hNotI64E, hAxE, hSub _ _ hX, hEv]
       | some axesVals =>
         dsimp only at hS1
-        obtain ⟨hEmp, hS2⟩ := except_ite_throw_any_ops hS1
+        obtain ⟨hEmp, hS2⟩ := except_ite_throw_any hS1
         obtain ⟨sa, hSa, hS3⟩ := except_bind_ok hS2
-        obtain ⟨hUnit, hS4⟩ := except_ite_throw_any_ops hS3
+        obtain ⟨hUnit, hS4⟩ := except_ite_throw_any hS3
         simp only [bind, Except.bind, pure, Except.pure] at hS4
         cases hEv : evalReshape (dropAxesFromShapeAux 0 sa x.shape).toArray x with | none => simp [hEv] at hS4 | some y =>
         simp only [hEv] at hS4; cases hS4
@@ -2042,17 +2014,17 @@ private theorem evalOnnxNodeExtended_foldable_lift
       have hSlLift : ∃ y, e1 = (nd.outputs[0]!, y) :: localEnv ∧
           evalOnnxSlice opset evalSt.int64Inits evalSt.env nd = .ok ((nd.outputs[0]!, y) :: evalSt.env) := by
         unfold evalOnnxSlice at hSl ⊢
-        obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any_ops hSl
-        obtain ⟨hIO, h2⟩ := except_ite_throw_any_ops h1
-        obtain ⟨hAt, h3⟩ := except_ite_throw_any_ops h2
-        obtain ⟨hNe, h4⟩ := except_ite_throw_any_ops h3
-        obtain ⟨_, h5⟩ := except_ite_throw_any_ops h4
+        obtain ⟨hOp, h1⟩ := except_ite_prop_throw_any hSl
+        obtain ⟨hIO, h2⟩ := except_ite_throw_any h1
+        obtain ⟨hAt, h3⟩ := except_ite_throw_any h2
+        obtain ⟨hNe, h4⟩ := except_ite_throw_any h3
+        obtain ⟨_, h5⟩ := except_ite_throw_any h4
         cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at h5 | some x =>
         simp only [hX] at h5
         obtain ⟨stA, hStA, h6⟩ := except_bind_ok h5
         obtain ⟨enA, hEnA, h7⟩ := except_bind_ok h6
-        obtain ⟨hSz, h8⟩ := except_ite_throw_any_ops h7
-        obtain ⟨hM, h9⟩ := except_ite_prop_throw_any_ops h8
+        obtain ⟨hSz, h8⟩ := except_ite_throw_any h7
+        obtain ⟨hM, h9⟩ := except_ite_prop_throw_any h8
         have hPB : ∀ {α β : Type} (a : α) (f : α → Except String β),
             (pure a >>= f) = f a := fun _ _ => rfl
         have hFinish : ∀ (axes steps : Array Int),
@@ -2072,7 +2044,7 @@ private theorem evalOnnxNodeExtended_foldable_lift
           obtain ⟨p, hP, hT1⟩ := except_bind_ok hT
           cases hEv : evalSlice p.1 p.2.1 p.2.2 x with | none => simp [hEv] at hT1 | some y =>
           simp only [hEv] at hT1; cases hT1
-          exact ⟨y, rfl, by rw [hP]; simp only [except_bind_ok_ops, hEv]; rfl⟩
+          exact ⟨y, rfl, by rw [hP]; simp only [except_bind_ok_eq, hEv]; rfl⟩
         have hStep5 : ∀ (axes : Array Int)
             (hT : (if (decide (nd.inputs.size ≥ 5) && !nd.inputs[4]!.isEmpty) = true then do
               let s ← lookupOnnxSliceInt64Param "steps" evalSt.int64Inits nd.inputs[4]!
@@ -2112,12 +2084,12 @@ private theorem evalOnnxNodeExtended_foldable_lift
           by_cases h5c : (decide (nd.inputs.size ≥ 5) && !nd.inputs[4]!.isEmpty) = true
           · simp only [h5c, ↓reduceIte] at hT
             obtain ⟨s, hS, hT1⟩ := except_bind_ok hT
-            obtain ⟨hSSz, hT2⟩ := except_ite_throw_any_ops hT1
+            obtain ⟨hSSz, hT2⟩ := except_ite_throw_any hT1
             rw [hPB] at hT2
             obtain ⟨y, hy, hF⟩ := hFinish axes s hT2
             refine ⟨y, hy, ?_⟩
             simp only [h5c, ↓reduceIte]; rw [hS]
-            simp only [except_bind_ok_ops, hSSz, Bool.false_eq_true, ↓reduceIte]
+            simp only [except_bind_ok_eq, hSSz, Bool.false_eq_true, ↓reduceIte]
             rw [hPB]; exact hF
           · have h5cF := Bool.eq_false_iff.mpr h5c
             simp only [h5cF, Bool.false_eq_true, ↓reduceIte] at hT
@@ -2129,15 +2101,15 @@ private theorem evalOnnxNodeExtended_foldable_lift
         by_cases h4c : (decide (nd.inputs.size ≥ 4) && !nd.inputs[3]!.isEmpty) = true
         · simp only [h4c, ↓reduceIte] at h9
           obtain ⟨a, hA, h10⟩ := except_bind_ok h9
-          obtain ⟨hASz, h11⟩ := except_ite_throw_any_ops h10
+          obtain ⟨hASz, h11⟩ := except_ite_throw_any h10
           rw [hPB] at h11
           obtain ⟨y, hy, hF⟩ := hStep5 a h11
           refine ⟨y, hy, ?_⟩
           simp only [hOp, hIO, hAt, hNe, hFreshParts.1, hFreshParts.2.1, Option.isSome_none, Bool.or_false,
             Bool.false_eq_true, ↓reduceIte, hSub _ _ hX]
-          rw [hStA]; simp only [except_bind_ok_ops]
-          rw [hEnA]; simp only [except_bind_ok_ops, hSz, hM, Bool.false_eq_true, ↓reduceIte, h4c]
-          rw [hA]; simp only [except_bind_ok_ops, hASz, Bool.false_eq_true, ↓reduceIte]
+          rw [hStA]; simp only [except_bind_ok_eq]
+          rw [hEnA]; simp only [except_bind_ok_eq, hSz, hM, Bool.false_eq_true, ↓reduceIte, h4c]
+          rw [hA]; simp only [except_bind_ok_eq, hASz, Bool.false_eq_true, ↓reduceIte]
           rw [hPB]; exact hF
         · have h4cF := Bool.eq_false_iff.mpr h4c
           simp only [h4cF, Bool.false_eq_true, ↓reduceIte] at h9
@@ -2146,8 +2118,8 @@ private theorem evalOnnxNodeExtended_foldable_lift
           refine ⟨y, hy, ?_⟩
           simp only [hOp, hIO, hAt, hNe, hFreshParts.1, hFreshParts.2.1, Option.isSome_none, Bool.or_false,
             Bool.false_eq_true, ↓reduceIte, hSub _ _ hX]
-          rw [hStA]; simp only [except_bind_ok_ops]
-          rw [hEnA]; simp only [except_bind_ok_ops, hSz, hM, Bool.false_eq_true, ↓reduceIte, h4cF]
+          rw [hStA]; simp only [except_bind_ok_eq]
+          rw [hEnA]; simp only [except_bind_ok_eq, hSz, hM, Bool.false_eq_true, ↓reduceIte, h4cF]
           rw [hPB]; exact hF
       obtain ⟨y, rfl, hSlFull⟩ := hSlLift
       refine ⟨y, by simp [onnxValEnvLookup], ?_⟩
@@ -2178,15 +2150,15 @@ private theorem evalOnnxNodeExtended_foldable_lift
               hNotI640, hIdx, hLe1] at hEL2
             unfold evalOnnxGatherAct at hEL2
             dsimp only [LowerState.toEvalState] at hEL2
-            obtain ⟨hIO, hG1⟩ := except_ite_throw_any_ops hEL2
+            obtain ⟨hIO, hG1⟩ := except_ite_throw_any hEL2
             obtain ⟨ax, hAx, hG2⟩ := except_bind_ok hG1
             cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hG2 | some x =>
             simp only [hX, hIdx] at hG2
-            obtain ⟨hL1, hG3⟩ := except_ite_prop_throw_any_ops hG2
-            obtain ⟨hRk, hG4⟩ := except_ite_throw_any_ops hG3
-            obtain ⟨hBnd, hG5⟩ := except_ite_throw_any_ops hG4
+            obtain ⟨hL1, hG3⟩ := except_ite_prop_throw_any hG2
+            obtain ⟨hRk, hG4⟩ := except_ite_throw_any hG3
+            obtain ⟨hBnd, hG5⟩ := except_ite_throw_any hG4
             obtain ⟨nIdx, hNIdx, hG6⟩ := except_bind_ok hG5
-            obtain ⟨hPosO, hG7⟩ := except_ite_throw_any_ops hG6
+            obtain ⟨hPosO, hG7⟩ := except_ite_throw_any hG6
             split at hG7
             · rename_i hPosIn; cases hG7
               refine ⟨_, by simp only [onnxValEnvLookup, beq_self_eq_true, ↓reduceIte]; rfl, ?_⟩
@@ -2239,16 +2211,16 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       unfold evalOnnxPow at hEL2
       dsimp only [LowerState.toEvalState] at hEL2
-      obtain ⟨hOp7, hP1⟩ := except_ite_prop_throw_any_ops hEL2
-      obtain ⟨hIO, hP2⟩ := except_ite_throw_any_ops hP1
-      obtain ⟨hAt, hP3⟩ := except_ite_throw_any_ops hP2
+      obtain ⟨hOp7, hP1⟩ := except_ite_prop_throw_any hEL2
+      obtain ⟨hIO, hP2⟩ := except_ite_throw_any hP1
+      obtain ⟨hAt, hP3⟩ := except_ite_throw_any hP2
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hP3 | some x =>
       simp only [hX] at hP3
       cases hY : onnxValEnvLookup localEnv nd.inputs[1]! with | none => simp [hY] at hP3 | some expTv =>
       simp only [hY] at hP3
       split at hP3
       · rename_i hProd1
-        obtain ⟨hBc, hP4⟩ := except_ite_throw_any_ops hP3
+        obtain ⟨hBc, hP4⟩ := except_ite_throw_any hP3
         have hPowArm : ∀ (z : TensorVal UInt16),
             stLocal' = { st.toEvalState localEnv with env := (nd.outputs[0]!, z) :: localEnv } →
             (if expTv.data ⟨0, by omega⟩ == 0x4000 then evalOnnxCoreUnaryTensor "Pow" .square x
@@ -2320,14 +2292,14 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq] at hEL2
       obtain ⟨⟨e1, i1, d1⟩, hLeg, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxNode at hLeg
-      obtain ⟨_, hL1⟩ := except_ite_throw_any_ops hLeg
+      obtain ⟨_, hL1⟩ := except_ite_throw_any hLeg
       obtain ⟨_, _, hL2⟩ := except_bind_ok hL1; obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
       obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
       simp only [hEq] at hL4
-      obtain ⟨hIO, hC1⟩ := except_ite_throw_any_ops hL4
-      obtain ⟨hAt, hC2⟩ := except_ite_throw_any_ops hC1
-      obtain ⟨hNe, hC3⟩ := except_ite_throw_any_ops hC2
-      obtain ⟨_, hC4⟩ := except_ite_throw_any_ops hC3
+      obtain ⟨hIO, hC1⟩ := except_ite_throw_any hL4
+      obtain ⟨hAt, hC2⟩ := except_ite_throw_any hC1
+      obtain ⟨hNe, hC3⟩ := except_ite_throw_any hC2
+      obtain ⟨_, hC4⟩ := except_ite_throw_any hC3
       dsimp only [LowerState.toEvalState] at hC4
       cases hX : onnxValEnvLookup localEnv nd.inputs[0]! with | none => simp [hX] at hC4 | some x =>
       simp only [hX] at hC4
@@ -2349,17 +2321,17 @@ private theorem evalOnnxNodeExtended_foldable_lift
       simp only [hEq, LowerState.toEvalState, hNotI64, Bool.false_eq_true, ↓reduceIte] at hEL2
       obtain ⟨e1, hC, hP⟩ := except_bind_ok hEL2; cases hP
       unfold evalOnnxConcat at hC
-      obtain ⟨hIO, hC1⟩ := except_ite_throw_any_ops hC
+      obtain ⟨hIO, hC1⟩ := except_ite_throw_any hC
       obtain ⟨ax, hAx, hC2⟩ := except_bind_ok hC1
-      obtain ⟨hNe, hC3⟩ := except_ite_throw_any_ops hC2
-      obtain ⟨_, hC4⟩ := except_ite_throw_any_ops hC3
+      obtain ⟨hNe, hC3⟩ := except_ite_throw_any hC2
+      obtain ⟨_, hC4⟩ := except_ite_throw_any hC3
       obtain ⟨ts, hTs, hC5⟩ := except_bind_ok hC4
       cases ts with
       | nil => cases hC5
       | cons t0 rest =>
         dsimp only at hC5
-        obtain ⟨hRk, hC6⟩ := except_ite_throw_any_ops hC5
-        obtain ⟨hBnd, hC7⟩ := except_ite_throw_any_ops hC6
+        obtain ⟨hRk, hC6⟩ := except_ite_throw_any hC5
+        obtain ⟨hBnd, hC7⟩ := except_ite_throw_any hC6
         cases hEv : evalConcat (if ax < 0 then ax + (t0.shape.length : Int) else ax).toNat (t0 :: rest) with | none => simp [hEv] at hC7 | some y =>
         simp only [hEv] at hC7; cases hC7
         have hTsFull : lookupOnnxInputs "Concat" evalSt.env nd.inputs.toList = .ok (t0 :: rest) := by
@@ -2372,7 +2344,7 @@ private theorem evalOnnxNodeExtended_foldable_lift
             intro rs h; unfold lookupOnnxInputs at h ⊢
             cases hA : onnxValEnvLookup localEnv a with | none => simp [hA] at h | some v =>
             simp only [hA] at h; obtain ⟨tl, hTl, hP⟩ := except_bind_ok h; cases hP
-            simp only [hSub _ _ hA, ih tl hTl, except_bind_ok_ops]; rfl
+            simp only [hSub _ _ hA, ih tl hTl, except_bind_ok_eq]; rfl
         refine ⟨y, by simp [onnxValEnvLookup], ?_⟩
         unfold evalOnnxNodeExtended evalOnnxConcat
         simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte,

@@ -11,30 +11,43 @@ public section
 /-!
 # Verified ONNX Frontend Lowering (`Vane.Frontend.Lower`)
 
-Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
+Verified ONNX → CoreIR → `layoutLiftCore` → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
-(`compileOnnxBytes`), supporting static FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`)
-initializers and 38 ONNX operators:
+(`compileOnnxBytes`), supporting static FP16, `INT64`, `FLOAT32` (cast to FP16), and quantized
+(`UINT8`/`INT8`/`UINT4`/`INT4`) initializers, zero-`Float` compile-time FP16/`INT64` constant and
+shape folding, deferred rank-5 symbolic view-chain collapsing (`Reshape`, `Transpose`, `Identity`,
+`Gather`, `Split` + `Squeeze`, `Slice` + `Reshape`), and 45 ONNX operators:
 `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, opset ≥ 21 for `INT4`/`UINT4` and
-`block_size = 0`, 4D/3D/2D weights), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional
-`saturate ∈ {0, 1}` for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`,
-1D finite FP16 codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, 4D/3D/2D weights consumed by
-native quantized `Conv`, 1D-`Conv`, and static `Gemm`),
-`Relu`, `Clip`, `Sigmoid`, `Tanh` (opset ≥ 6), `HardSigmoid`, `HardSwish`, `Gelu` (opset ≥ 20),
-`Reciprocal`, `Sqrt`, `Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv` (2D 4D and 1D 3D FP16
-+ quantized/palettized), `GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`), `Softmax`
+`block_size = 0`, 4D/3D/2D weights), `Cast` (static `UINT8`/`UINT4` → `INT64` with `to = 7`,
+optional `saturate ∈ {0, 1}` for opset ≥ 19, opset ≥ 21 for `UINT4`, plus static/runtime
+`FLOAT32` → `FLOAT16`, `FLOAT16` → `FLOAT16`, and `INT64` → `INT64`), `Gather` (palettized
+`pal1`–`pal8` with 1D finite FP16 codebook, `INT64` or `Cast` indices, `axis ∈ {0, -1}`, 4D/3D/2D
+weights consumed by native quantized `Conv`, 1D-`Conv`, and static `Gemm`, plus static `INT64`
+shape-graph `Gather` and runtime activation `Gather` on 4D/3D/2D and rank-5 symbolic views),
+`Constant` (opset ≥ 9, FP16/`INT64`/`FLOAT32`), `Shape` (opset ≥ 1, with `start`/`end` for opset
+≥ 15), `Identity` (opset ≥ 1, across runtime, static FP16/`INT64`/`FLOAT32`, and rank-5 views),
+`ConstantOfShape` (opset ≥ 9), `Expand` (opset ≥ 8, static `INT64`/FP16 and runtime FP16 4D/3D/2D),
+`Relu`, `Clip`, `Sigmoid` (4D/3D/2D), `Tanh` (opset ≥ 6, 4D/3D/2D), `HardSigmoid`, `HardSwish`,
+`Gelu` (opset ≥ 20), `Erf` (opset ≥ 9, 4D/3D/2D), `Pow` (opset ≥ 7, static scalar exponents
+`{2.0, 1.0, 0.5, -0.5, -1.0, 3.0}`), `Reciprocal`, `Sqrt`, `Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`,
+`Div`, `Conv` (2D 4D, 1D 3D, and power-of-two patchify `4×4 s=4` / `8×8 s=8` / `16×16 s=16` FP16 +
+quantized/palettized), `GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`), `Softmax`
 (opset ≥ 13), `LayerNormalization` (opset ≥ 17), `RMSNormalization` (opset ≥ 23),
 `GroupNormalization` (opset ≥ 21), `BatchNormalization` (opset ≥ 9), `MaxPool`, `AveragePool`
 (`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, `Concat` (4D channel-axis and general normalized `axis`
-with activation and/or FP16 initializer operands), `Reshape` (opset ≥ 5), `Transpose`, `Slice`
-(opset ≥ 10), `Split` (opset ≥ 13 & ≥ 18, multi-output), `Unsqueeze` (opset ≥ 13), `Squeeze`
-(opset ≥ 13), constant `Pad` (opset ≥ 11), and dynamic batched `MatMul` (2D/3D/4D with activation
-and/or FP16 initializer operands).
+with activation and/or FP16 initializer operands, plus static `INT64`), `Reshape` (opset ≥ 5,
+including non-32-aligned W flatten and rank-5 symbolic views), `Transpose` (including proved
+chunked 3D/4D `> 128` and rank-5 symbolic views), `Slice` (opset ≥ 10, including rank-5 symbolic
+views), `Split` (opset ≥ 13 & ≥ 18, multi-output, including rank-5 symbolic views), `Unsqueeze`
+(opset ≥ 13), `Squeeze` (opset ≥ 13), constant `Pad` (opset ≥ 11), and dynamic batched `MatMul`
+(2D/3D/4D with activation and/or FP16 initializer operands).
 
-No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActBitExactCore` gates `Conv + Act`
-fusion on `isBitExactConvAct`, `fuseMatmulTransposeBitExactLoop` gates 4D `MatMul + Transpose`
-fusion per-node on exact `GraphBitExactMatmul4D` tile bounds (`m > 1 ∧ k ≤ 128` for LHS,
-`k > 1 ∧ n ≤ 128` for RHS, `perm = #[0, 1, 3, 2]`), and `dce`/`viewSimplify` are composed into
+No unproved IR pass runs inside `compileOnnxBytes`: `layoutLiftCore` selectively lifts static-weight
+3D `MatMul` projections into channels-first `1×1` `Conv` with proved `0 ULP` twin propagation,
+`fuseConvActBitExactCore` gates `Conv + Act` fusion on `isBitExactConvAct`,
+`fuseMatmulTransposeBitExactLoop` gates 4D `MatMul + Transpose` fusion per-node on exact
+`GraphBitExactMatmul4D` tile bounds (`m > 1 ∧ k ≤ 128` for LHS, `k > 1 ∧ n ≤ 128` for RHS,
+`perm = #[0, 1, 3, 2]`), and `dce`/`viewSimplify` are composed into
 `e2e_core_to_chain_concurrent_sound` and `e2e_core_to_tiledWithViews_concurrent_sound`.
 Soundness of `compileOnnxBytes` against `Vane.Spec.evalOnnxBytes` is proved end-to-end in
 `Vane/Proofs/E2E.lean`.

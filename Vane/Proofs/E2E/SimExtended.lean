@@ -33,14 +33,6 @@ open Vane.Proofs.ProofHelpers
 -- 1. General Helpers for Legacy Delegation & Materialization Composition
 -- ============================================================================
 
-private theorem except_ite_throw_m {α β : Type} {c : Bool} {msg : String} {k1 : α → Except String β}
-    {k2 : Except String β} {v : β}
-    (h : (if c = true then throw msg >>= k1 else k2) = Except.ok v) :
-    c = false ∧ k2 = Except.ok v := by
-  cases c with
-  | true => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  | false => exact ⟨rfl, h⟩
-
 private theorem checkOutputsFreshInLowerState_of_eval {st : LowerState} {evalSt : OnnxEvalState}
     {envCore : Env CoreQuantScalar}
     (hRel : LowerStateRel st evalSt envCore) (seen outs : List String)
@@ -135,13 +127,6 @@ private theorem ite_bool_eq_of {α : Type} {c : Bool} {t e r : α}
   · simp [he hc]
   · simp [ht hc]
 
-private theorem except_ite_cases_ext {α : Type} {c : Bool} {t e : Except String α} {r : α}
-    (h : (if c = true then t else e) = .ok r) :
-    (c = true ∧ t = .ok r) ∨ (c = false ∧ e = .ok r) := by
-  cases hc : c
-  · right; exact ⟨rfl, by simpa [hc] using h⟩
-  · left; exact ⟨rfl, by simpa [hc] using h⟩
-
 /-- Whenever legacy `evalOnnxNode` succeeds on any op routed to the legacy lowering path,
     `evalOnnxNodeExtended` succeeds with the exact same updated state. -/
 private theorem evalOnnxNode_implies_extended
@@ -165,7 +150,7 @@ private theorem evalOnnxNode_implies_extended
       .ok { evalSt with env := env', int64Inits := i64', deqEnv := deq' } := by
   have hUnf := hEv
   unfold evalOnnxNode at hUnf
-  obtain ⟨_, ha1⟩ := except_ite_throw_m hUnf
+  obtain ⟨_, ha1⟩ := except_ite_throw_any hUnf
   obtain ⟨_, _, ha2⟩ := except_bind_ok ha1
   obtain ⟨_, _, ha3⟩ := except_bind_ok ha2
   obtain ⟨_, _, ha4⟩ := except_bind_ok ha3
@@ -186,7 +171,7 @@ private theorem evalOnnxNode_implies_extended
   · obtain ⟨deq1, hPal, hP⟩ := except_bind_ok ha4
     cases hP
     have hIO : (nd.inputs.size != 2 || nd.outputs.size != 1) = false := by
-      have hU := hPal; unfold evalOnnxGatherPal at hU; exact (except_ite_throw_m hU).1
+      have hU := hPal; unfold evalOnnxGatherPal at hU; exact (except_ite_throw_any hU).1
     have hIn2 : nd.inputs.size = 2 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.1
     have hNotI64_0 : (onnxInt64EnvLookup evalSt.int64Inits nd.inputs[0]!).isSome = false := by
       have hG1 : nd.inputs.size ≥ 1 := by omega
@@ -327,7 +312,7 @@ theorem lowerOnnxNodeExtended_sim
     (hRel : LowerStateRel st evalSt envCore) :
     LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
   unfold lowerOnnxNodeExtended at hStep
-  obtain ⟨hDom, h1⟩ := except_ite_throw_m hStep
+  obtain ⟨hDom, h1⟩ := except_ite_throw_any hStep
   obtain ⟨⟨⟩, hFresh, h2⟩ := except_bind_ok h1
   -- Section 1: Pure compile-time metadata / shape / constant / identity / cast ops
   split at h2
@@ -368,6 +353,33 @@ theorem lowerOnnxNodeExtended_sim
   | none =>
     simp only [hFold] at h2
     -- Section 4: Runtime ops
+    have hDirectLegacy : ∀ (opName : String), nd.opType = opName →
+        opName ≠ "Constant" ∧ opName ≠ "Shape" ∧ opName ≠ "Identity" ∧
+        opName ≠ "Cast" ∧ opName ≠ "ConstantOfShape" ∧ opName ≠ "Expand" ∧
+        opName ≠ "Erf" ∧ opName ≠ "Pow" ∧ opName ≠ "Reshape" ∧
+        opName ≠ "Unsqueeze" ∧ opName ≠ "Squeeze" ∧ opName ≠ "Split" ∧
+        opName ≠ "Slice" ∧ opName ≠ "Gather" →
+        (let (stM, matNds) := materializeStaticListToMp st nd.inputs.toList
+         let initsM := filterInitSpecsInMp stM.mp stM.fp16Inits
+         do
+           let (nv1, mp1, i64', deq1, nds1) ←
+             lowerOnnxNode opset initsM stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd
+           pure ({ stM with nextVid := nv1, mp := mp1, int64Inits := i64', deqMp := deq1 }, matNds ++ nds1)) =
+          .ok (st', nds) →
+        LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
+      intro opName hOp ⟨h1, h2', h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14⟩ hStep
+      have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
+          nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
+          nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Reshape" ∧
+          nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
+          nd.opType ≠ "Slice" := by
+        rw [hOp]; exact ⟨h1, h2', h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13⟩
+      cases hMat : materializeStaticListToMp st nd.inputs.toList with
+      | mk stM matNds =>
+        simp only [hMat] at hStep
+        obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok hStep; cases hP
+        exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+          (fun h => False.elim (h14 (hOp.symm.trans h))) hMat (Or.inl rfl) hLeg hRel
     split at h2
     · rename_i hEr
       obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
@@ -430,7 +442,7 @@ theorem lowerOnnxNodeExtended_sim
       cases hMat : materializeStaticListToMp st nd.inputs.toList with
       | mk stM matNds =>
         simp only [hMat] at h2
-        rcases except_ite_cases_ext h2 with ⟨_, h2⟩ | ⟨h3QF, h2⟩
+        rcases except_ite_cases h2 with ⟨_, h2⟩ | ⟨h3QF, h2⟩
         · obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
           exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
             (fun h => by rw [hCv] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
@@ -463,62 +475,10 @@ theorem lowerOnnxNodeExtended_sim
                 refine ⟨?_, hNNOut⟩
                 rw [evalNodes_append, evalNodes_onnx_eq_core_of_no_lut envCore matNds hNoLutM, hEvMat]
                 exact hCoreP
-    · rename_i hOp
-      have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
-          nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
-          nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Reshape" ∧
-          nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
-          nd.opType ≠ "Slice" := by
-        rw [hOp]; exact ⟨by decide, by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
-      cases hMat : materializeStaticListToMp st nd.inputs.toList with
-      | mk stM matNds =>
-        simp only [hMat] at h2
-        obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-        exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
-          (fun h => by rw [hOp] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
-    · rename_i hOp
-      have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
-          nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
-          nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Reshape" ∧
-          nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
-          nd.opType ≠ "Slice" := by
-        rw [hOp]; exact ⟨by decide, by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
-      cases hMat : materializeStaticListToMp st nd.inputs.toList with
-      | mk stM matNds =>
-        simp only [hMat] at h2
-        obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-        exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
-          (fun h => by rw [hOp] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
-    · rename_i hOp
-      have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
-          nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
-          nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Reshape" ∧
-          nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
-          nd.opType ≠ "Slice" := by
-        rw [hOp]; exact ⟨by decide, by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
-      cases hMat : materializeStaticListToMp st nd.inputs.toList with
-      | mk stM matNds =>
-        simp only [hMat] at h2
-        obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-        exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
-          (fun h => by rw [hOp] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
-    · rename_i hOp
-      have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
-          nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
-          nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Reshape" ∧
-          nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
-          nd.opType ≠ "Slice" := by
-        rw [hOp]; exact ⟨by decide, by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
-      cases hMat : materializeStaticListToMp st nd.inputs.toList with
-      | mk stM matNds =>
-        simp only [hMat] at h2
-        obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-        exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
-          (fun h => by rw [hOp] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
+    · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
+    · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
+    · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
+    · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
     · rename_i hGm
       have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
           nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧

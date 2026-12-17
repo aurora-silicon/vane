@@ -595,12 +595,12 @@ theorem materializeStaticListToMp_sim
 -- 4. 4D Coordinate Arithmetic Helpers for Expand / Gather / Rank-5 Collapse
 -- ============================================================================
 
-private theorem flatIndex_4d_eq' (c a b ci ai bi : Nat) :
+theorem flatIndex_4d_eq' (c a b ci ai bi : Nat) :
     flatIndex [1, c, a, b] [0, ci, ai, bi] = ci * (a * b) + ai * b + bi := by
   simp only [flatIndex, shapeProd, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
   omega
 
-private theorem flatIndex_4d_lt' {c a b ci ai bi : Nat}
+theorem flatIndex_4d_lt' {c a b ci ai bi : Nat}
     (hc : ci < c) (ha : ai < a) (hb : bi < b) :
     flatIndex [1, c, a, b] [0, ci, ai, bi] < shapeProd [1, c, a, b] := by
   rw [flatIndex_4d_eq']
@@ -612,15 +612,15 @@ private theorem flatIndex_4d_lt' {c a b ci ai bi : Nat}
   rw [Nat.add_mul, Nat.one_mul] at h2
   omega
 
-private theorem unflatten_4d_coords' {c a b i : Nat}
+theorem unflatten_4d_coords' {c a b i : Nat}
     (_hc : 0 < c) (ha : 0 < a) (hb : 0 < b) (hi : i < shapeProd [1, c, a, b]) :
-    let ci := i / (a * b)
-    let ai := (i % (a * b)) / b
-    let bi := i % b
-    ci < c ∧ ai < a ∧ bi < b ∧
-    unflatten [1, c, a, b] i = [0, ci, ai, bi] ∧
-    flatIndex [1, c, a, b] [0, ci, ai, bi] = i := by
-  intro ci ai bi
+    ∃ ci ai bi,
+      ci < c ∧ ai < a ∧ bi < b ∧
+      unflatten [1, c, a, b] i = [0, ci, ai, bi] ∧
+      flatIndex [1, c, a, b] [0, ci, ai, bi] = i := by
+  let ci := i / (a * b)
+  let ai := (i % (a * b)) / b
+  let bi := i % b
   have hab : 0 < a * b := Nat.mul_pos ha hb
   have hi' : i < c * (a * b) := by simpa [shapeProd] using hi
   have hCi : ci < c := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
@@ -640,16 +640,13 @@ private theorem unflatten_4d_coords' {c a b i : Nat}
     have hC2 := Nat.mul_comm ai b
     dsimp only [ci, ai, bi] at hC1 hC2 ⊢
     omega
-  exact ⟨hCi, hAi, hBi, hUnf, hFlat⟩
+  exact ⟨ci, ai, bi, hCi, hAi, hBi, hUnf, hFlat⟩
 
-private theorem unflatten_flatIndex_4d' {c a b ci ai bi : Nat}
+theorem unflatten_flatIndex_4d' {c a b ci ai bi : Nat}
     (hc : ci < c) (ha : ai < a) (hb : bi < b) :
     unflatten [1, c, a, b] (flatIndex [1, c, a, b] [0, ci, ai, bi]) = [0, ci, ai, bi] := by
-  have hLt := flatIndex_4d_lt' hc ha hb
-  obtain ⟨_, _, _, hUnf, _⟩ :=
-    unflatten_4d_coords' (by omega) (by omega) (by omega) hLt
-  rw [hUnf]
   have hFl := flatIndex_4d_eq' c a b ci ai bi
+  have hLt := flatIndex_4d_lt' hc ha hb
   have hab : 0 < a * b := Nat.mul_pos (by omega) (by omega)
   have hSub : ai * b + bi < a * b := by
     have hMul : (ai + 1) * b ≤ a * b := Nat.mul_le_mul_right b ha
@@ -660,12 +657,12 @@ private theorem unflatten_flatIndex_4d' {c a b ci ai bi : Nat}
     rw [Nat.add_assoc, Nat.mul_comm ci (a * b), Nat.mul_add_mod, Nat.mod_eq_of_lt hSub]
   have hDiv2 : (ai * b + bi) / b = ai := by
     rw [Nat.mul_comm ai b, Nat.mul_add_div (by omega : 0 < b), Nat.div_eq_of_lt hb, Nat.add_zero]
-  have hMod2 : (ci * (a * b) + ai * b + bi) % b = bi := by
-    have hMulB : ci * (a * b) + ai * b + bi = b * (ci * a + ai) + bi := by
-      have h1 : ci * (a * b) = (ci * a) * b := (Nat.mul_assoc ci a b).symm
-      rw [h1, ← Nat.add_mul, Nat.mul_comm]
-    rw [hMulB, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
-  rw [hFl, hDiv1, hMod1, hDiv2, hMod2]
+  have hLt' : ci * (a * b) + ai * b + bi < c * (a * b) := by
+    rw [← hFl]; simpa [shapeProd] using hLt
+  rw [hFl]
+  simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_one,
+    Nat.div_eq_of_lt hLt', Nat.mod_eq_of_lt hLt', hDiv1, hMod1, hDiv2]
+  rw [Nat.mul_comm ai b, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
 
 private theorem lookupAll_replicate {Val : Type} (env : Env Val) (vid : ValueId) (v : TensorVal Val)
     (hEv : env vid = some v) (n : Nat) :
@@ -822,7 +819,7 @@ private theorem evalConcat_replicate_4d_axis1 {c h w : Nat}
   have hIdxEq : flatIndex t.shape [0, 0, hi, wi] = flatIndex [1, 1, h, w] [0, 0, hi, wi] := by rw [hSh]
   simp only [hIdxEq, h2, ↓reduceDIte]
 
-private theorem evalNode_concat_replicate_4d
+theorem evalNode_concat_replicate_4d
     (envCore : Env CoreQuantScalar) (nm : String) (ax n : Nat) (inVid outVid : ValueId)
     (outSh : List Nat) (t y : TensorVal UInt16)
     (hCore : envCore inVid = some (liftFp16Tensor t))
