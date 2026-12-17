@@ -13,7 +13,7 @@ public section
 Verified ONNX → CoreIR → `fuseConvActBitExactCore` → `dce` → `viewSimplify` →
 `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain` compiler pipeline
 (`compileOnnxBytes`), supporting static FP16, `INT64`, and quantized (`UINT8`/`INT8`/`UINT4`/`INT4`)
-initializers and 36 ONNX operators:
+initializers and 38 ONNX operators:
 `DequantizeLinear` (opset ≥ 19 for FP16 scale/output, opset ≥ 21 for `INT4`/`UINT4` and
 `block_size = 0`, 4D/3D/2D weights), static `Cast` (`UINT8`/`UINT4` → `INT64`, `to = 7`, optional
 `saturate ∈ {0, 1}` for opset ≥ 19, opset ≥ 21 for `UINT4`), palettized `Gather` (`pal1`–`pal8`,
@@ -23,11 +23,12 @@ native quantized `Conv`, 1D-`Conv`, and static `Gemm`),
 `Reciprocal`, `Sqrt`, `Neg` (opset ≥ 6), `Sub`, `Add`, `Mul`, `Div`, `Conv` (2D 4D and 1D 3D FP16
 + quantized/palettized), `GlobalAveragePool`, `ReduceMean` (opset `< 18` & `≥ 18`), `Softmax`
 (opset ≥ 13), `LayerNormalization` (opset ≥ 17), `RMSNormalization` (opset ≥ 23),
-`GroupNormalization` (opset ≥ 21), `MaxPool`, `AveragePool` (`ceil_mode ∈ {0, 1}`), `Flatten`,
-`Gemm`, `Concat` (4D channel-axis and general normalized `axis` with activation and/or FP16
-initializer operands), `Reshape` (opset ≥ 5), `Transpose`, `Slice` (opset ≥ 10), `Split`
-(opset ≥ 13 & ≥ 18, multi-output), `Unsqueeze` (opset ≥ 13), `Squeeze` (opset ≥ 13), and dynamic
-batched `MatMul` (2D/3D/4D with activation and/or FP16 initializer operands).
+`GroupNormalization` (opset ≥ 21), `BatchNormalization` (opset ≥ 9), `MaxPool`, `AveragePool`
+(`ceil_mode ∈ {0, 1}`), `Flatten`, `Gemm`, `Concat` (4D channel-axis and general normalized `axis`
+with activation and/or FP16 initializer operands), `Reshape` (opset ≥ 5), `Transpose`, `Slice`
+(opset ≥ 10), `Split` (opset ≥ 13 & ≥ 18, multi-output), `Unsqueeze` (opset ≥ 13), `Squeeze`
+(opset ≥ 13), constant `Pad` (opset ≥ 11), and dynamic batched `MatMul` (2D/3D/4D with activation
+and/or FP16 initializer operands).
 
 No unproved IR pass runs inside `compileOnnxBytes`: `fuseConvActBitExactCore` gates `Conv + Act`
 fusion on `isBitExactConvAct`, `fuseMatmulTransposeBitExactLoop` gates 4D `MatMul + Transpose`
@@ -198,6 +199,19 @@ def expectShape2D (opName : String) (sh : List Nat) : Except String (Nat × Nat)
 def lookupOnnxInitSpec : List OnnxInitSpec → String → Option OnnxInitSpec
   | [], _ => none
   | spec :: rest, name => if spec.name == name then some spec else lookupOnnxInitSpec rest name
+
+/-- Encode an array of FP16 words as a little-endian `ByteArray` of length `2 * words.size`. -/
+def wordsToFp16Bytes (words : Array UInt16) : ByteArray :=
+  ByteArray.mk (Array.ofFn (n := 2 * words.size) fun j =>
+    let w := words[j.val / 2]'(by omega)
+    if j.val % 2 == 0 then w.toUInt8 else (w >>> 8).toUInt8)
+
+/-- Encode `n` repeated copies of FP16 word `fillWord` as a little-endian `ByteArray` of length `2 * n`. -/
+def repeatFillBytes (fillWord : UInt16) (n : Nat) : ByteArray :=
+  let lo := fillWord.toUInt8
+  let hi := (fillWord >>> 8).toUInt8
+  ByteArray.mk (Array.ofFn (n := 2 * n) fun j =>
+    if j.val % 2 == 0 then lo else hi)
 
 /-- Validate optional ONNX `Gemm` bias shape `[cout]`. -/
 def checkGemmBiasShape (cInfo? : Option (ValueId × List Nat)) (cout : Nat) : Except String Unit :=
@@ -2407,6 +2421,128 @@ def lowerGroupNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp
   pure (nvNorm + 4, (outName, vOut, xShape, false) :: mp,
     normNds ++ [scaleConstNd, biasConstNd, scaleNd, biasNd])
 
+/-- Validate a `BatchNormalization` input shape (`[1, C, H, W]` or `[1, C, T]` with dims in
+    `1..65535`), returning `(is3D, c, h, w)`. -/
+def resolveBatchNormInputShape (xShape : List Nat) : Except String (Bool × Nat × Nat × Nat) :=
+  match xShape with
+  | [1, c, h, w] =>
+    if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+      throw s!"lowerOnnxToCore: BatchNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+    else
+      pure (false, c, h, w)
+  | [1, c, t] =>
+    if c == 0 || t == 0 || c > 65535 || t > 65535 then
+      throw s!"lowerOnnxToCore: BatchNormalization 3D input dims out of range [1, {c}, {t}]"
+    else
+      pure (true, c, 1, t)
+  | other =>
+    throw s!"lowerOnnxToCore: BatchNormalization expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+
+/-- Lower an ONNX `BatchNormalization` node (opset ≥ 9, inference mode, 5 inputs
+    `[X, scale, B, input_mean, input_var]`, 1 output `[Y]`) over 4D `[1, C, H, W]` or 3D
+    `[1, C, T]` inputs with static 1D `[C]` FP16 parameter initializers into exact
+    compile-time `fusedScale = scale * rsqrt(var + eps)` plus 3 PE CoreIR ops:
+    `(X - mean) * fusedScale + B`. -/
+def lowerBatchNorm (opset : Int) (inits : List OnnxInitSpec) (nextVid : Nat) (mp : OnnxLowerMap)
+    (nd : OnnxNode) : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 9 then
+    throw s!"lowerOnnxToCore: BatchNormalization requires opset >= 9, got {opset}"
+  if nd.inputs.size != 5 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: BatchNormalization expects 5 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let (_, epsBits) ← parseOnnxBatchNormAttrs nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let bName := nd.inputs[2]!
+  let meanName := nd.inputs[3]!
+  let varName := nd.inputs[4]!
+  let outName := nd.outputs[0]!
+  checkOutFresh "BatchNormalization" mp outName
+  let (xVid, xShape) ← lookupActivation "BatchNormalization" mp xName
+  let some scaleSpec := lookupOnnxInitSpec inits scaleName
+    | throw s!"lowerOnnxToCore: BatchNormalization scale '{scaleName}' must be a static FP16 initializer"
+  let some bSpec := lookupOnnxInitSpec inits bName
+    | throw s!"lowerOnnxToCore: BatchNormalization B '{bName}' must be a static FP16 initializer"
+  let some meanSpec := lookupOnnxInitSpec inits meanName
+    | throw s!"lowerOnnxToCore: BatchNormalization input_mean '{meanName}' must be a static FP16 initializer"
+  let some varSpec := lookupOnnxInitSpec inits varName
+    | throw s!"lowerOnnxToCore: BatchNormalization input_var '{varName}' must be a static FP16 initializer"
+  let (is3D, c, _, _) ← resolveBatchNormInputShape xShape
+  if scaleSpec.shape != [c] then
+    throw s!"lowerOnnxToCore: BatchNormalization scale shape {scaleSpec.shape} != expected [{c}]"
+  if bSpec.shape != [c] then
+    throw s!"lowerOnnxToCore: BatchNormalization B shape {bSpec.shape} != expected [{c}]"
+  if meanSpec.shape != [c] then
+    throw s!"lowerOnnxToCore: BatchNormalization input_mean shape {meanSpec.shape} != expected [{c}]"
+  if varSpec.shape != [c] then
+    throw s!"lowerOnnxToCore: BatchNormalization input_var shape {varSpec.shape} != expected [{c}]"
+  let paramSh : List Nat := if is3D then [1, c, 1] else [1, c, 1, 1]
+  let paramShape : Array Nat := paramSh.toArray
+  let scaleWords := f16BytesToWords scaleSpec.fp16Bytes
+  let varWords := f16BytesToWords varSpec.fp16Bytes
+  let scaleT : TensorVal UInt16 := {
+    shape := paramSh
+    data := fun idx => scaleWords.getD idx.val 0x0000
+  }
+  let varT : TensorVal UInt16 := {
+    shape := paramSh
+    data := fun idx => varWords.getD idx.val 0x0000
+  }
+  let varEps ← evalOnnxCoreUnaryTensor "BatchNormalization" (.scalarAdd epsBits) varT
+  let invStd ← evalOnnxCoreLutTensor "BatchNormalization" (.lut (.rsqrt 0.0)) varEps
+  let fusedScale ← evalOnnxCoreBinaryTensor "BatchNormalization" .mul scaleT invStd
+  if fusedScale.shape != paramSh then
+    throw s!"lowerOnnxToCore: BatchNormalization fusedScale shape {fusedScale.shape} != expected {paramSh}"
+  let fusedScaleWords : Array UInt16 :=
+    Array.ofFn (n := shapeProd fusedScale.shape) fun i => fusedScale.data i
+  let fusedScaleBytes : ByteArray := wordsToFp16Bytes fusedScaleWords
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let outTy : TensorType := { shape := xShape.toArray, dtype := .fp16 }
+  let paramTy : TensorType := { shape := paramShape, dtype := .fp16 }
+  let vMean := nextVid
+  let vFusedScale := nextVid + 1
+  let vBias := nextVid + 2
+  let vDiff := nextVid + 3
+  let vScaled := nextVid + 4
+  let vOut := nextVid + 5
+  let meanConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_mean_c"
+    op := .const (.fp16 meanSpec.fp16Bytes)
+    inputs := #[]
+    outputs := #[(vMean, paramTy)]
+  }
+  let scaleConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_scale_c"
+    op := .const (.fp16 fusedScaleBytes)
+    inputs := #[]
+    outputs := #[(vFusedScale, paramTy)]
+  }
+  let biasConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_bias_c"
+    op := .const (.fp16 bSpec.fp16Bytes)
+    inputs := #[]
+    outputs := #[(vBias, paramTy)]
+  }
+  let subNd : IRNode CoreOp := {
+    name := s!"{baseName}_sub"
+    op := .elemBinary .sub
+    inputs := #[xVid, vMean]
+    outputs := #[(vDiff, outTy)]
+  }
+  let mulNd : IRNode CoreOp := {
+    name := s!"{baseName}_mul"
+    op := .elemBinary .mul
+    inputs := #[vDiff, vFusedScale]
+    outputs := #[(vScaled, outTy)]
+  }
+  let addNd : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .add
+    inputs := #[vScaled, vBias]
+    outputs := #[(vOut, outTy)]
+  }
+  pure (nextVid + 6, (outName, vOut, xShape, false) :: mp,
+    [meanConstNd, scaleConstNd, biasConstNd, subNd, mulNd, addNd])
+
 /-- Validate a quantized/palettized weight shape (positive 4D `[Cout, Cin, Kh, Kw]` with `1×1`/`3×3`
     kernel, positive 3D `[Cout, Cin, 1]` for pointwise 1D-`Conv`, or positive 2D `[Cout, Cin]`
     for `Gemm`) and return its canonical 4D `(cout, cin, kh, kw)` dims. -/
@@ -3092,6 +3228,181 @@ def lowerSqueeze (opset : Int) (int64Inits : OnnxInt64InitMap)
   let (nv1, outVid, nds) := emitReshapeBridged baseName inVid coreInSh coreOutSh nextVid
   pure (nv1, (outName, outVid, outShape, false) :: mp, nds)
 
+/-- Validate a `Pad` input shape (`[1, C, H, W]` or `[1, C, T]` with dims in `1..65535`),
+    returning `(is3D, c, h, w)`. -/
+def resolvePadInputShape (xShape : List Nat) : Except String (Bool × Nat × Nat × Nat) :=
+  match xShape with
+  | [1, c, h, w] =>
+    if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+      throw s!"lowerOnnxToCore: Pad 4D input dims out of range [1, {c}, {h}, {w}]"
+    else
+      pure (false, c, h, w)
+  | [1, c, t] =>
+    if c == 0 || t == 0 || c > 65535 || t > 65535 then
+      throw s!"lowerOnnxToCore: Pad 3D input dims out of range [1, {c}, {t}]"
+    else
+      pure (true, c, 1, t)
+  | other =>
+    throw s!"lowerOnnxToCore: Pad expects 4D [1, C, H, W] or 3D [1, C, T] input, got {other}"
+
+/-- Emit constant fill tensor(s) and a single `.concat axis` CoreIR node to pad a 4D tensor
+    along `axis ∈ {1, 2, 3}` when `p0 > 0 || p1 > 0` (otherwise a no-op).
+    Returns `(nextVid', outVid, emittedNodes)`. -/
+def emitPadAxis (baseName tag : String) (axis : Nat)
+    (curVid : ValueId) (shPre shPost shOut : List Nat)
+    (p0 p1 : Nat) (fillWord : UInt16) (nv : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if p0 > 0 || p1 > 0 then
+    let (nv1, preVids, preNds) :=
+      if p0 > 0 then
+        let preNd : IRNode CoreOp := {
+          name := s!"{baseName}_{tag}_pre"
+          op := .const (.fp16 (repeatFillBytes fillWord (shapeProd shPre)))
+          inputs := #[]
+          outputs := #[(nv, { shape := shPre.toArray, dtype := .fp16 })]
+        }
+        (nv + 1, [nv], [preNd])
+      else
+        (nv, [], [])
+    let (nv2, postVids, postNds) :=
+      if p1 > 0 then
+        let postNd : IRNode CoreOp := {
+          name := s!"{baseName}_{tag}_post"
+          op := .const (.fp16 (repeatFillBytes fillWord (shapeProd shPost)))
+          inputs := #[]
+          outputs := #[(nv1, { shape := shPost.toArray, dtype := .fp16 })]
+        }
+        (nv1 + 1, [nv1], [postNd])
+      else
+        (nv1, [], [])
+    let outVid := nv2
+    let catNd : IRNode CoreOp := {
+      name := s!"{baseName}_{tag}"
+      op := .concat axis
+      inputs := (preVids ++ [curVid] ++ postVids).toArray
+      outputs := #[(outVid, { shape := shOut.toArray, dtype := .fp16 })]
+    }
+    (nv2 + 1, outVid, preNds ++ postNds ++ [catNd])
+  else
+    (nv, curVid, [])
+
+/-- Unpack a validated non-negative `pads` list (`length 6` for 3D `[1, C, T]` or `length 8` for
+    4D `[1, C, H, W]`, rejecting non-zero batch pads) into `(pC0, pH0, pW0, pC1, pH1, pW1)`. -/
+def unpackPadTuple (is3D : Bool) (padsName : String) (padsNat : List Nat) :
+    Except String (Nat × Nat × Nat × Nat × Nat × Nat) :=
+  if is3D then
+    match padsNat with
+    | [pN0, pC0, pT0, pN1, pC1, pT1] =>
+      if pN0 != 0 || pN1 != 0 then
+        .error s!"lowerOnnxToCore: Pad batch pads must be 0, got [{pN0}, {pN1}]"
+      else
+        .ok (pC0, 0, pT0, pC1, 0, pT1)
+    | _ =>
+      .error s!"lowerOnnxToCore: Pad 3D pads initializer '{padsName}' must have length 6, got {padsNat.length}"
+  else
+    match padsNat with
+    | [pN0, pC0, pH0, pW0, pN1, pC1, pH1, pW1] =>
+      if pN0 != 0 || pN1 != 0 then
+        .error s!"lowerOnnxToCore: Pad batch pads must be 0, got [{pN0}, {pN1}]"
+      else
+        .ok (pC0, pH0, pW0, pC1, pH1, pW1)
+    | _ =>
+      .error s!"lowerOnnxToCore: Pad 4D pads initializer '{padsName}' must have length 8, got {padsNat.length}"
+
+/-- Resolve the optional scalar non-NaN static FP16 `constant_value` initializer for `Pad`,
+    canonicalizing `-0.0 → +0.0` (defaulting to `+0.0 = 0x0000` when omitted). -/
+def resolvePadFillWord (inits : List OnnxInitSpec) (constValName? : Option String) :
+    Except String UInt16 :=
+  match constValName? with
+  | none => .ok 0x0000
+  | some cvName =>
+    match lookupOnnxInitSpec inits cvName with
+    | none =>
+      .error s!"lowerOnnxToCore: Pad constant_value '{cvName}' must be a static FP16 initializer"
+    | some cvSpec =>
+      if cvSpec.shape != [] && cvSpec.shape != [1] then
+        .error s!"lowerOnnxToCore: Pad constant_value must be scalar ([] or [1]), got shape {cvSpec.shape}"
+      else
+        let raw := (f16BytesToWords cvSpec.fp16Bytes).getD 0 0x0000
+        if isF16NaN raw then
+          .error s!"lowerOnnxToCore: Pad constant_value '{cvName}' must not be NaN"
+        else
+          .ok (canonicalZeroF16 raw)
+
+/-- Lower an ONNX constant `Pad` node (opset ≥ 11, 2 or 3 inputs `[data, pads, constant_value?]`,
+    1 output) over 4D `[1, C, H, W]` or 3D `[1, C, T]` inputs into zero-task aliasing (when all
+    pads are zero) or sequential `.const` + `.concat` along C/H/W (with zero-copy 3D↔4D
+    `CoreOp.reshape` lift/unlift). -/
+def lowerPad (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
+    (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 11 then
+    throw s!"lowerOnnxToCore: Pad requires opset >= 11, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Pad expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let _ ← parseOnnxPadAttrs nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let padsName := nd.inputs[1]!
+  let constValName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  checkOutFresh "Pad" mp outName
+  let (xVid, xShape) ← lookupActivation "Pad" mp dataName
+  let some padsSpec := onnxInt64EnvLookup int64Inits padsName
+    | throw s!"lowerOnnxToCore: Pad pads input '{padsName}' must be a static INT64 initializer"
+  if padsSpec.shape.length != 1 then
+    throw s!"lowerOnnxToCore: Pad pads initializer '{padsName}' must be 1D, got shape {padsSpec.shape}"
+  let (is3D, c, h, w) ← resolvePadInputShape xShape
+  let padsNat ← parseNonNegPadList padsSpec.values.toList
+  let (pC0, pH0, pW0, pC1, pH1, pW1) ← unpackPadTuple is3D padsName padsNat
+  let fillWord ← resolvePadFillWord inits constValName?
+  let cOut := c + pC0 + pC1
+  let hOut := h + pH0 + pH1
+  let wOut := w + pW0 + pW1
+  if cOut == 0 || hOut == 0 || wOut == 0 || cOut > 65535 || hOut > 65535 || wOut > 65535 then
+    throw s!"lowerOnnxToCore: Pad output dims out of range [1, {cOut}, {hOut}, {wOut}]"
+  if pW0 > 0 && pW0 % 32 != 0 then
+    throw s!"lowerOnnxToCore: Pad W-axis left pad {pW0} must be a multiple of 32 (64-byte DMA alignment)"
+  if pW1 > 0 && (pW0 + w) % 32 != 0 then
+    throw s!"lowerOnnxToCore: Pad W-axis right pad start offset {pW0 + w} must be a multiple of 32 (64-byte DMA alignment)"
+  if pC0 == 0 && pH0 == 0 && pW0 == 0 && pC1 == 0 && pH1 == 0 && pW1 == 0 then
+    pure (nextVid, (outName, xVid, xShape, false) :: mp, [])
+  else
+    let baseName := if nd.name.isEmpty then outName else nd.name
+    let (nv0, x4Vid, liftNds) :=
+      if is3D then
+        let liftNd : IRNode CoreOp := {
+          name := s!"{baseName}_x4d"
+          op := .reshape #[1, c, 1, w]
+          inputs := #[xVid]
+          outputs := #[(nextVid, { shape := #[1, c, 1, w], dtype := .fp16 })]
+        }
+        (nextVid + 1, nextVid, [liftNd])
+      else
+        (nextVid, xVid, [])
+    let (nvC, cVid, cNds) :=
+      emitPadAxis baseName "pad_c" 1 x4Vid [1, pC0, h, w] [1, pC1, h, w] [1, cOut, h, w]
+        pC0 pC1 fillWord nv0
+    let (nvH, hVid, hNds) :=
+      emitPadAxis baseName "pad_h" 2 cVid [1, cOut, pH0, w] [1, cOut, pH1, w] [1, cOut, hOut, w]
+        pH0 pH1 fillWord nvC
+    let (nvW, wVid, wNds) :=
+      emitPadAxis baseName "pad_w" 3 hVid [1, cOut, hOut, pW0] [1, cOut, hOut, pW1] [1, cOut, hOut, wOut]
+        pW0 pW1 fillWord nvH
+    if is3D then
+      let outVid := nvW
+      let unliftNd : IRNode CoreOp := {
+        name := baseName
+        op := .reshape #[1, cOut, wOut]
+        inputs := #[wVid]
+        outputs := #[(outVid, { shape := #[1, cOut, wOut], dtype := .fp16 })]
+      }
+      pure (nvW + 1, (outName, outVid, [1, cOut, wOut], false) :: mp,
+        liftNds ++ cNds ++ hNds ++ wNds ++ [unliftNd])
+    else
+      pure (nvW, (outName, wVid, [1, cOut, hOut, wOut], false) :: mp,
+        liftNds ++ cNds ++ hNds ++ wNds)
+
 /-- Lower a single ONNX node into one or more CoreIR nodes, updating the symbol maps and next `ValueId`. -/
 def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxInt64InitMap)
     (quantInits : OnnxQuantInitMap) (nextVid : Nat) (mp : OnnxLowerMap)
@@ -3155,6 +3466,7 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "LayerNormalization" => lowerLayerNorm opset inits nextVid mp nd
       | "RMSNormalization" => lowerRmsNorm opset inits nextVid mp nd
       | "GroupNormalization" => lowerGroupNorm opset inits nextVid mp nd
+      | "BatchNormalization" => lowerBatchNorm opset inits nextVid mp nd
       | "MaxPool" => lowerPool .max nextVid mp nd
       | "AveragePool" => lowerPool .avg nextVid mp nd
       | "Flatten" => lowerFlatten nextVid mp nd
@@ -3164,6 +3476,7 @@ def lowerOnnxNode (opset : Int) (inits : List OnnxInitSpec) (int64Inits : OnnxIn
       | "Slice" => lowerSlice opset int64Inits nextVid mp nd
       | "Unsqueeze" => lowerUnsqueeze opset int64Inits nextVid mp nd
       | "Squeeze" => lowerSqueeze opset int64Inits nextVid mp nd
+      | "Pad" => lowerPad opset inits int64Inits nextVid mp nd
       | "MatMul" => lowerMatMul inits nextVid mp nd
       | other => throw s!"lowerOnnxToCore: unsupported ONNX op '{other}'"
     pure (nv', mp', int64Inits, deqMp, coreNds)

@@ -545,6 +545,114 @@ private def testGroupNormNegative (_ : Unit) : Except String Unit := do
   let gBadBias := pbGraph "gn_bad_bias" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias4] #[nOk]
   expectOnnxReject "gn_bad_bias_shape" (pbWrapModel 21 gBadBias) #[xSurf] "GroupNormalization bias shape [G]"
 
+-- ============================================================================
+-- 10. BatchNormalization (opset >= 9: 4D, 3D, Conv1D->BN->SiLU, and negatives)
+-- ============================================================================
+
+private def testBatchNormPositive (_ : Unit) : Except String Unit := do
+  -- 10a. 4D [1, 8, 2, 4] (opset 9 with explicit epsilon, momentum, training_mode=0)
+  let c4 : Nat := 8
+  let sh4 : List Nat := [1, 8, 2, 4]
+  let d4 ← dimsOfShape! "bn_4d" sh4
+  let bn4Inits := #[
+    pbTensorFp16Raw "scale" #[8] (mkDetFp16Words c4 110 posFp16Vals),
+    pbTensorFp16Raw "b" #[8] (mkDetFp16Words c4 111 smallFp16Vals),
+    pbTensorFp16Raw "mean" #[8] (mkDetFp16Words c4 112 smallFp16Vals),
+    pbTensorFp16Raw "var" #[8] (mkDetFp16Words c4 113 posFp16Vals)
+  ]
+  let nBn4 := pbNode "BatchNormalization" "bn4" #["x", "scale", "b", "mean", "var"] #["y"]
+    #[pbAttrFloat "epsilon" 1e-3, pbAttrFloat "momentum" 0.9, pbAttrInt "training_mode" 0]
+  let gBn4 := pbGraph "bn_4d" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] bn4Inits #[nBn4]
+  checkOnnxConcurrent0Ulp "bn_4d_8x2x4" (pbWrapModel 9 gBn4) #[sh4] #[mkSurfacePattern d4 114 smallFp16Vals] sh4
+
+  -- 10b. 3D [1, 16, 12] (opset 15, default attrs)
+  let c3 : Nat := 16
+  let sh3 : List Nat := [1, 16, 12]
+  let d3 ← dimsOfShape! "bn_3d" sh3
+  let bn3Inits := #[
+    pbTensorFp16Raw "scale" #[16] (mkDetFp16Words c3 115 posFp16Vals),
+    pbTensorFp16Raw "b" #[16] (mkDetFp16Words c3 116 smallFp16Vals),
+    pbTensorFp16Raw "mean" #[16] (mkDetFp16Words c3 117 smallFp16Vals),
+    pbTensorFp16Raw "var" #[16] (mkDetFp16Words c3 118 posFp16Vals)
+  ]
+  let nBn3 := pbNode "BatchNormalization" "bn3" #["x", "scale", "b", "mean", "var"] #["y"] #[]
+  let gBn3 := pbGraph "bn_3d" #[pbVITyped "x" #[1, 16, 12]] #[pbVITyped "y" #[1, 16, 12]] bn3Inits #[nBn3]
+  checkOnnxConcurrent0Ulp "bn_3d_16x12" (pbWrapModel 15 gBn3) #[sh3] #[mkSurfacePattern d3 119 smallFp16Vals] sh3
+
+  -- 10c. Conformer conv-module core: Conv1D(k=9, g=8, pads=[4,4]) -> BatchNormalization -> Sigmoid * Mul
+  let shC : List Nat := [1, 8, 16]
+  let dC ← dimsOfShape! "conv1d_bn_silu" shC
+  let compInits := #[
+    pbTensorFp16Raw "dw_w" #[8, 1, 9] (mkDetFp16Words (8 * 1 * 9) 120 smallFp16Vals),
+    pbTensorFp16Raw "dw_b" #[8] (mkDetFp16Words 8 121 smallFp16Vals),
+    pbTensorFp16Raw "bn_scale" #[8] (mkDetFp16Words 8 122 posFp16Vals),
+    pbTensorFp16Raw "bn_b" #[8] (mkDetFp16Words 8 123 smallFp16Vals),
+    pbTensorFp16Raw "bn_mean" #[8] (mkDetFp16Words 8 124 smallFp16Vals),
+    pbTensorFp16Raw "bn_var" #[8] (mkDetFp16Words 8 125 posFp16Vals)
+  ]
+  let compNodes := #[
+    pbNode "Conv" "dw_conv1d" #["x", "dw_w", "dw_b"] #["c_out"]
+      #[pbAttrInts "kernel_shape" #[9], pbAttrInts "pads" #[4, 4], pbAttrInt "group" 8],
+    pbNode "BatchNormalization" "bn" #["c_out", "bn_scale", "bn_b", "bn_mean", "bn_var"] #["bn_out"]
+      #[pbAttrFloat "epsilon" 1e-5],
+    pbNode "Sigmoid" "sig" #["bn_out"] #["sig_out"] #[],
+    pbNode "Mul" "silu_mul" #["bn_out", "sig_out"] #["y"] #[]
+  ]
+  let gComp := pbGraph "conv1d_bn_silu" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 16]]
+    compInits compNodes
+  checkOnnxConcurrent0Ulp "conv1d_bn_silu" (pbWrapModel 15 gComp) #[shC]
+    #[mkSurfacePattern dC 126 smallFp16Vals] shC
+
+private def testBatchNormNegative (_ : Unit) : Except String Unit := do
+  let d ← dimsOfShape! "bn_neg" [1, 8, 2, 4]
+  let xSurf := mkSurfacePattern d 130 smallFp16Vals
+  let scale8 := pbTensorFp16Raw "scale" #[8] (mkDetFp16Words 8 131 posFp16Vals)
+  let b8 := pbTensorFp16Raw "b" #[8] (mkDetFp16Words 8 132 smallFp16Vals)
+  let mean8 := pbTensorFp16Raw "mean" #[8] (mkDetFp16Words 8 133 smallFp16Vals)
+  let var8 := pbTensorFp16Raw "var" #[8] (mkDetFp16Words 8 134 posFp16Vals)
+  let scale9 := pbTensorFp16Raw "scale" #[9] (mkDetFp16Words 9 135 posFp16Vals)
+  let inits8 := #[scale8, b8, mean8, var8]
+
+  -- Reject opset 8 (< 9)
+  let nOk := pbNode "BatchNormalization" "bn_ok" #["x", "scale", "b", "mean", "var"] #["y"] #[]
+  let gOp8 := pbGraph "bn_op8" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] inits8 #[nOk]
+  expectOnnxReject "bn_op8" (pbWrapModel 8 gOp8) #[xSurf] "opset 8 BatchNormalization"
+
+  -- Reject training_mode = 1
+  let nTrain := pbNode "BatchNormalization" "bn_train" #["x", "scale", "b", "mean", "var"] #["y"]
+    #[pbAttrInt "training_mode" 1]
+  let gTrain := pbGraph "bn_train" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] inits8 #[nTrain]
+  expectOnnxReject "bn_train_mode1" (pbWrapModel 15 gTrain) #[xSurf] "BatchNormalization training_mode=1"
+
+  -- Reject negative epsilon
+  let nNegEps := pbNode "BatchNormalization" "bn_negeps" #["x", "scale", "b", "mean", "var"] #["y"]
+    #[pbAttrFloat "epsilon" (-1e-5)]
+  let gNegEps := pbGraph "bn_negeps" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] inits8 #[nNegEps]
+  expectOnnxReject "bn_neg_eps" (pbWrapModel 15 gNegEps) #[xSurf] "BatchNormalization negative epsilon"
+
+  -- Reject NaN epsilon
+  let nNanEps := pbNode "BatchNormalization" "bn_naneps" #["x", "scale", "b", "mean", "var"] #["y"]
+    #[pbAttrFloat "epsilon" (0.0 / 0.0)]
+  let gNanEps := pbGraph "bn_naneps" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] inits8 #[nNanEps]
+  expectOnnxReject "bn_nan_eps" (pbWrapModel 15 gNanEps) #[xSurf] "BatchNormalization NaN epsilon"
+
+  -- Reject wrong param shape [C+1]
+  let gBadSh := pbGraph "bn_bad_shape" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]]
+    #[scale9, b8, mean8, var8] #[nOk]
+  expectOnnxReject "bn_wrong_param_shape" (pbWrapModel 15 gBadSh) #[xSurf] "BatchNormalization scale shape [C+1]"
+
+  -- Reject bad arity (4 inputs)
+  let nArity := pbNode "BatchNormalization" "bn_arity4" #["x", "scale", "b", "mean"] #["y"] #[]
+  let gArity := pbGraph "bn_arity4" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]]
+    #[scale8, b8, mean8] #[nArity]
+  expectOnnxReject "bn_arity4" (pbWrapModel 15 gArity) #[xSurf] "BatchNormalization 4 inputs"
+
+  -- Reject unknown attribute
+  let nUnk := pbNode "BatchNormalization" "bn_unk" #["x", "scale", "b", "mean", "var"] #["y"]
+    #[pbAttrInt "spatial" 1]
+  let gUnk := pbGraph "bn_unk" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] inits8 #[nUnk]
+  expectOnnxReject "bn_unknown_attr" (pbWrapModel 15 gUnk) #[xSurf] "BatchNormalization unknown attribute"
+
 public def runOnnxNormActTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
     fun () => runCheck "onnx-norm-act: Gelu opset 20 (4D, 3D, 2D) 0-ULP" testGeluShapes,
@@ -560,7 +668,9 @@ public def runOnnxNormActTests (parallel : Bool := true) : IO (Array TestResult)
     fun () => runCheck "onnx-norm-act: Tanh negative (opset 5 & bad attribute)" testTanhNegative,
     fun () => runCheck "onnx-norm-act: Sigmoid 3D [1,8,16] & 2D [4,8] 0-ULP" testSigmoid3dAnd2d,
     fun () => runCheck "onnx-norm-act: GroupNormalization opset 21 (G=1 3D/4D, G=4 4D/3D) 0-ULP" testGroupNormPositive,
-    fun () => runCheck "onnx-norm-act: GroupNormalization negative (opset 18, C%G!=0, neg/NaN eps, stash_type=0, [G] params)" testGroupNormNegative
+    fun () => runCheck "onnx-norm-act: GroupNormalization negative (opset 18, C%G!=0, neg/NaN eps, stash_type=0, [G] params)" testGroupNormNegative,
+    fun () => runCheck "onnx-norm-act: BatchNormalization opset 9/15 (4D, 3D, Conv1D->BN->Sigmoid*Mul) 0-ULP" testBatchNormPositive,
+    fun () => runCheck "onnx-norm-act: BatchNormalization negative (opset 8, training_mode=1, neg/NaN eps, [C+1], arity 4, unknown attr)" testBatchNormNegative
   ]
 
 end OnnxNormActTests

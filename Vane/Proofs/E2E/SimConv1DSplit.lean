@@ -20,6 +20,9 @@ Proves bit-exact ONNX → CoreIR simulation for:
   outputs (including 2D `[M, K]` lifting and `[1, 1, o1] -> [1, o1]` unlifting).
 - `lowerUnsqueeze_sim` & `lowerSqueeze_sim`: opset ≥ 13 unit-axis insertion/removal via
   `emitReshapeBridged`.
+- `lowerPad_sim`: opset ≥ 11 constant `Pad` over 4D `[1, C, H, W]` and 3D `[1, C, T]` inputs
+  (zero-task all-zero alias fast path and sequential C/H/W `.const` + `.concat` with 3D↔4D
+  `CoreOp.reshape` lift/unlift).
 -/
 
 namespace Vane.Proofs.E2E
@@ -2227,5 +2230,675 @@ theorem lowerSqueeze_sim
       rcases hAxCases with ⟨hF, rfl⟩ | ⟨axesSpec, hT, hSp, h1D, rfl⟩
       · simp only [hF, Bool.false_eq_true, ↓reduceIte, hTvSh, hResSh, hEvalRsh]
       · simp only [hT, ↓reduceIte, hSp, h1D, Bool.false_eq_true, hTvSh, hResSh, hEvalRsh]
+
+-- ============================================================================
+-- 5. Constant `Pad` (opset ≥ 11)
+-- ============================================================================
+
+private theorem resolveOnnxConcatGeneralShape_padAxis {axis c h w p0 p1 : Nat}
+    (hAxis : axis = 1 ∨ axis = 2 ∨ axis = 3)
+    (hc : 0 < c) (hh : 0 < h) (hw : 0 < w) (hAny : (p0 > 0 || p1 > 0) = true) :
+    let sh := [1, c, h, w]
+    resolveOnnxConcatGeneralShape axis
+      ((if p0 > 0 then [sh.set axis p0] else []) ++ [sh] ++
+       (if p1 > 0 then [sh.set axis p1] else [])) =
+      .ok (sh.set axis (sh.getD axis 0 + p0 + p1)) := by
+  rcases hAxis with rfl | rfl | rfl <;>
+  · by_cases h0 : p0 > 0 <;> by_cases h1 : p1 > 0
+    · simp [resolveOnnxConcatGeneralShape, h0, h1, hc, hh, hw, List.range, List.range.loop]
+      omega
+    · have h10 : p1 = 0 := by omega
+      simp [resolveOnnxConcatGeneralShape, h0, h10, hc, hh, hw, List.range, List.range.loop]
+      omega
+    · have h00 : p0 = 0 := by omega
+      simp [resolveOnnxConcatGeneralShape, h1, h00, hc, hh, hw, List.range, List.range.loop]
+    · simp [h0, h1] at hAny
+
+private theorem mkConstFp16TensorVal_eq_constEval (sh : List Nat) (fillWord : UInt16) :
+    ({ shape := sh
+       data := fun idx => (f16BytesToWords (repeatFillBytes fillWord (shapeProd sh))).getD idx.val 0x0000 } :
+        TensorVal UInt16) = mkConstFp16TensorVal sh fillWord := by
+  unfold mkConstFp16TensorVal
+  congr 1
+  funext idx
+  exact f16BytesToWords_repeatFillBytes_getD fillWord (shapeProd sh) idx.val idx.isLt
+
+private theorem emitPadAxis_sim
+    {baseNextVid curNextVid : Nat}
+    {mp : OnnxLowerMap} {emitted : List (IRNode CoreOp)}
+    {envOnnx : OnnxValEnv} {envCore envCur : Env CoreQuantScalar}
+    {baseName tag : String} {axis : Nat} {curVid : ValueId}
+    {shIn shPre shPost shOut : List Nat} {p0 p1 : Nat} {fillWord : UInt16}
+    {curVal : TensorVal UInt16}
+    (st : CoreMacroState baseNextVid mp envOnnx envCore curNextVid envCur emitted)
+    (hCurLt : curVid < curNextVid)
+    (hCurEnv : envCur curVid = some (liftFp16Tensor curVal))
+    (hCurSh : curVal.shape = shIn)
+    (hFillNN : isF16NaN fillWord = false)
+    (hPrePos : p0 > 0 → shPre.all (· > 0) = true)
+    (hPostPos : p1 > 0 → shPost.all (· > 0) = true)
+    (hZeroSh : (p0 > 0 || p1 > 0) = false → shOut = shIn)
+    (hResCat : (p0 > 0 || p1 > 0) = true →
+      resolveOnnxConcatGeneralShape axis
+        ((if p0 > 0 then [shPre] else []) ++ [shIn] ++ (if p1 > 0 then [shPost] else [])) = .ok shOut) :
+    let res := emitPadAxis baseName tag axis curVid shPre shPost shOut p0 p1 fillWord curNextVid
+    ∃ (outVal : TensorVal UInt16) (envOut : Env CoreQuantScalar),
+      (if p0 > 0 || p1 > 0 then
+        evalConcat axis
+          ((if p0 > 0 then [mkConstFp16TensorVal shPre fillWord] else []) ++
+           [curVal] ++
+           (if p1 > 0 then [mkConstFp16TensorVal shPost fillWord] else [])) = some outVal
+       else outVal = curVal) ∧
+      outVal.shape = shOut ∧
+      res.2.1 < res.1 ∧
+      envOut res.2.1 = some (liftFp16Tensor outVal) ∧
+      ((∀ idx, isF16NaN (curVal.data idx) = false) → ∀ idx, isF16NaN (outVal.data idx) = false) ∧
+      CoreMacroState baseNextVid mp envOnnx envCore res.1 envOut (emitted ++ res.2.2) := by
+  dsimp only [emitPadAxis]
+  by_cases hAny : (p0 > 0 || p1 > 0) = true
+  · simp only [hAny, ↓reduceIte]
+    let chunks : List (TensorVal UInt16) :=
+      (if p0 > 0 then [mkConstFp16TensorVal shPre fillWord] else []) ++
+      [curVal] ++
+      (if p1 > 0 then [mkConstFp16TensorVal shPost fillWord] else [])
+    have hChunksSh : chunks.map (·.shape) =
+        (if p0 > 0 then [shPre] else []) ++ [shIn] ++ (if p1 > 0 then [shPost] else []) := by
+      dsimp only [chunks]
+      by_cases h0 : p0 > 0 <;> by_cases h1 : p1 > 0 <;> simp [h0, h1, hCurSh, mkConstFp16TensorVal]
+    obtain ⟨outVal, hEvalCat, hOutSh, hOutNNImp⟩ :=
+      evalConcat_general_exists (hChunksSh.symm ▸ hResCat hAny)
+    have hOutNN : (∀ idx, isF16NaN (curVal.data idx) = false) →
+        ∀ idx, isF16NaN (outVal.data idx) = false := fun hCurNN =>
+      hOutNNImp fun t hMem idx => by
+        dsimp only [chunks] at hMem
+        by_cases h0 : p0 > 0 <;> by_cases h1 : p1 > 0 <;>
+          simp only [h0, h1, ↓reduceIte, List.nil_append, List.append_nil, List.cons_append,
+            List.mem_cons, List.not_mem_nil, or_false] at hMem
+        · rcases hMem with rfl | rfl | rfl
+          · exact hFillNN
+          · exact hCurNN idx
+          · exact hFillNN
+        · rcases hMem with rfl | rfl
+          · exact hFillNN
+          · exact hCurNN idx
+        · rcases hMem with rfl | rfl
+          · exact hCurNN idx
+          · exact hFillNN
+        · rcases hMem with rfl
+          exact hCurNN idx
+    -- Step 1: optional pre fill const
+    let preRes :=
+      if p0 > 0 then
+        let preNd : IRNode CoreOp := {
+          name := s!"{baseName}_{tag}_pre"
+          op := .const (.fp16 (repeatFillBytes fillWord (shapeProd shPre)))
+          inputs := #[]
+          outputs := #[(curNextVid, { shape := shPre.toArray, dtype := .fp16 })]
+        }
+        (curNextVid + 1, [curNextVid], [preNd])
+      else (curNextVid, [], [])
+    have hPreStep :
+        ∃ env1 : Env CoreQuantScalar,
+          curNextVid ≤ preRes.1 ∧
+          env1 curVid = some (liftFp16Tensor curVal) ∧
+          lookupAll env1 preRes.2.1 =
+            some ((if p0 > 0 then [mkConstFp16TensorVal shPre fillWord] else []).map liftFp16Tensor) ∧
+          (∀ v ∈ preRes.2.1, v < preRes.1) ∧
+          CoreMacroState baseNextVid mp envOnnx envCore preRes.1 env1 (emitted ++ preRes.2.2) := by
+      dsimp only [preRes]
+      by_cases h0 : p0 > 0
+      · simp only [h0, ↓reduceIte]
+        have hNd := evalCoreConstNode_sim envCur s!"{baseName}_{tag}_pre"
+          (repeatFillBytes fillWord (shapeProd shPre)) shPre curNextVid (hPrePos h0)
+          (repeatFillBytes_size fillWord (shapeProd shPre))
+        rw [mkConstFp16TensorVal_eq_constEval] at hNd
+        let env1 := Env.set envCur curNextVid (liftFp16Tensor (mkConstFp16TensorVal shPre fillWord))
+        refine ⟨env1, Nat.le_succ _,
+          by simp [env1, Env.set, beq_false_of_ne (Nat.ne_of_lt hCurLt), hCurEnv],
+          by simp [lookupAll, env1, Env.set],
+          fun v hv => by simp at hv; omega,
+          st.stepNoLut _ _ (fun _ h => by cases h) hNd⟩
+      · simp only [h0, ↓reduceIte, List.append_nil]
+        exact ⟨envCur, Nat.le_refl _, hCurEnv, rfl, (fun _ hv => by cases hv), st⟩
+    obtain ⟨env1, hLe1, hEnv1Cur, hLuPre1, hPreLt1, st1⟩ := hPreStep
+    -- Step 2: optional post fill const
+    let postRes :=
+      if p1 > 0 then
+        let postNd : IRNode CoreOp := {
+          name := s!"{baseName}_{tag}_post"
+          op := .const (.fp16 (repeatFillBytes fillWord (shapeProd shPost)))
+          inputs := #[]
+          outputs := #[(preRes.1, { shape := shPost.toArray, dtype := .fp16 })]
+        }
+        (preRes.1 + 1, [preRes.1], [postNd])
+      else (preRes.1, [], [])
+    have hPostStep :
+        ∃ env2 : Env CoreQuantScalar,
+          env2 curVid = some (liftFp16Tensor curVal) ∧
+          lookupAll env2 preRes.2.1 =
+            some ((if p0 > 0 then [mkConstFp16TensorVal shPre fillWord] else []).map liftFp16Tensor) ∧
+          lookupAll env2 postRes.2.1 =
+            some ((if p1 > 0 then [mkConstFp16TensorVal shPost fillWord] else []).map liftFp16Tensor) ∧
+          CoreMacroState baseNextVid mp envOnnx envCore postRes.1 env2
+            (emitted ++ preRes.2.2 ++ postRes.2.2) := by
+      dsimp only [postRes]
+      by_cases h1 : p1 > 0
+      · simp only [h1, ↓reduceIte]
+        have hNd := evalCoreConstNode_sim env1 s!"{baseName}_{tag}_post"
+          (repeatFillBytes fillWord (shapeProd shPost)) shPost preRes.1 (hPostPos h1)
+          (repeatFillBytes_size fillWord (shapeProd shPost))
+        rw [mkConstFp16TensorVal_eq_constEval] at hNd
+        let env2 := Env.set env1 preRes.1 (liftFp16Tensor (mkConstFp16TensorVal shPost fillWord))
+        have hPresPre : lookupAll env2 preRes.2.1 = lookupAll env1 preRes.2.1 := by
+          have hAux : ∀ vs, (∀ v ∈ vs, v < preRes.1) → lookupAll env2 vs = lookupAll env1 vs := by
+            intro vs hVs
+            induction vs with
+            | nil => rfl
+            | cons v rs ih =>
+              have hvLt : v < preRes.1 := hVs v List.mem_cons_self
+              have hEqV : env2 v = env1 v := by
+                simp [env2, Env.set, beq_false_of_ne (Nat.ne_of_lt hvLt)]
+              simp [lookupAll, hEqV, ih (fun u hu => hVs u (List.mem_cons_of_mem v hu))]
+          exact hAux preRes.2.1 hPreLt1
+        refine ⟨env2,
+          by simp [env2, Env.set, beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hCurLt hLe1)), hEnv1Cur],
+          hPresPre.trans hLuPre1,
+          by simp [lookupAll, env2, Env.set],
+          st1.stepNoLut _ _ (fun _ h => by cases h) hNd⟩
+      · simp only [h1, ↓reduceIte, List.append_nil]
+        exact ⟨env1, hEnv1Cur, hLuPre1, rfl, st1⟩
+    obtain ⟨env2, hEnv2Cur, hLuPre2, hLuPost2, st2⟩ := hPostStep
+    -- Step 3: concat node
+    have hLookupAllAppend : ∀ {env : Env CoreQuantScalar} {xs ys : List ValueId} {vx vy : List (TensorVal CoreQuantScalar)},
+        lookupAll env xs = some vx → lookupAll env ys = some vy →
+        lookupAll env (xs ++ ys) = some (vx ++ vy) := by
+      intro env xs ys vx vy hx hy
+      induction xs generalizing vx with
+      | nil => cases hx; simpa using hy
+      | cons x rs ih =>
+        unfold lookupAll at hx
+        cases hEx : env x with
+        | none => simp [hEx] at hx
+        | some v =>
+          simp only [hEx] at hx
+          cases hR : lookupAll env rs with
+          | none => simp [hR] at hx
+          | some vr =>
+            simp only [hR, Option.some.injEq] at hx
+            subst hx
+            simp only [List.cons_append, lookupAll, hEx, ih hR]
+    have hLuAll : lookupAll env2 (preRes.2.1 ++ [curVid] ++ postRes.2.1) =
+        some (chunks.map liftFp16Tensor) := by
+      have hMid : lookupAll env2 [curVid] = some [liftFp16Tensor curVal] := by
+        simp [lookupAll, hEnv2Cur]
+      have h12 := hLookupAllAppend hLuPre2 hMid
+      have h123 := hLookupAllAppend h12 hLuPost2
+      simpa [chunks, List.map_append] using h123
+    let catNd : IRNode CoreOp := {
+      name := s!"{baseName}_{tag}"
+      op := .concat axis
+      inputs := (preRes.2.1 ++ [curVid] ++ postRes.2.1).toArray
+      outputs := #[(postRes.1, { shape := shOut.toArray, dtype := .fp16 })]
+    }
+    have hCatNd : evalNode onnxCoreQuantSem env2 catNd =
+        some (Env.set env2 postRes.1 (liftFp16Tensor outVal)) :=
+      evalSingleOutputNode_sem onnxCoreQuantSem env2 catNd (chunks.map liftFp16Tensor)
+        postRes.1 _ outVal rfl
+        (by simpa [catNd] using hLuAll)
+        (by simp [catNd, onnxCoreQuantSem, mkCoreSemantics, evalConcat_liftFp16Tensor hEvalCat])
+        (by simpa using hOutSh)
+    let envOut := Env.set env2 postRes.1 (liftFp16Tensor outVal)
+    let stOut := st2.stepNoLut catNd (liftFp16Tensor outVal) (fun _ h => by cases h) hCatNd
+    refine ⟨outVal, envOut, hEvalCat, hOutSh, Nat.lt_succ_self _,
+      by simp [envOut, Env.set, preRes, postRes], hOutNN, ?_⟩
+    simpa [List.append_assoc, preRes, postRes, catNd] using stOut
+  · have hAnyF : (p0 > 0 || p1 > 0) = false := Bool.eq_false_iff.mpr hAny
+    simp only [hAnyF, Bool.false_eq_true, ↓reduceIte, List.append_nil]
+    exact ⟨curVal, envCur, rfl, hCurSh.trans (hZeroSh hAnyF).symm, hCurLt, hCurEnv, id, st⟩
+
+private theorem except_bind_eq_of_ok {α β : Type} {x : Except String α} {a : α}
+    {f : α → Except String β} {r : Except String β}
+    (hx : x = .ok a) (hf : f a = r) : (x >>= f) = r := by
+  rw [hx]; exact hf
+
+private theorem ite_prop_false_eq {α : Type} {p : Prop} [Decidable p] {a b r : α}
+    (hp : ¬ p) (hb : b = r) : (if p then a else b) = r := by
+  rw [ite_eq_right (fun h => absurd h hp)]; exact hb
+
+private theorem ite_bool_false_eq {α : Type} {c : Bool} {a b r : α}
+    (hc : c = false) (hb : b = r) : (if c = true then a else b) = r := by
+  rw [hc]; exact hb
+
+private theorem ite_bool_true_eq {α : Type} {c : Bool} {a b r : α}
+    (hc : c = true) (ha : a = r) : (if c = true then a else b) = r := by
+  rw [hc]; exact ha
+
+private def PadFillSpec (inits : List OnnxInitSpec) (envOnnx : OnnxValEnv) (nd : OnnxNode)
+    (fillWord : UInt16) : Prop :=
+  let constValName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  (constValName? = none ∧ fillWord = 0x0000) ∨
+  (∃ (cvName : String) (cvSpec : OnnxInitSpec),
+    constValName? = some cvName ∧
+    onnxFp16InitLookup inits cvName = some cvSpec ∧
+    onnxValEnvLookup envOnnx cvName =
+      some { shape := cvSpec.shape, data := fun idx => (f16BytesToWords cvSpec.fp16Bytes).getD idx.val 0x0000 } ∧
+    (cvSpec.shape = [] ∨ cvSpec.shape = [1]) ∧
+    isF16NaN ((f16BytesToWords cvSpec.fp16Bytes).getD 0 0x0000) = false ∧
+    fillWord = canonicalZeroF16 ((f16BytesToWords cvSpec.fp16Bytes).getD 0 0x0000))
+
+private def PadBodySpec (xOnnx yOnnx : TensorVal UInt16) (is3D : Bool)
+    (c h w pC0 pH0 pW0 pC1 pH1 pW1 : Nat) (fillWord : UInt16) : Prop :=
+  let allZero := pC0 == 0 && pH0 == 0 && pW0 == 0 && pC1 == 0 && pH1 == 0 && pW1 == 0
+  (allZero = true ∧ yOnnx = xOnnx) ∨
+  (allZero = false ∧
+    ∃ x4 curC curH curW : TensorVal UInt16,
+      (if is3D then evalReshape #[1, c, 1, w] xOnnx = some x4 else x4 = xOnnx) ∧
+      (if pC0 > 0 || pC1 > 0 then
+        evalConcat 1 ((if pC0 > 0 then [mkConstFp16TensorVal [1, pC0, h, w] fillWord] else []) ++
+          [x4] ++ (if pC1 > 0 then [mkConstFp16TensorVal [1, pC1, h, w] fillWord] else [])) = some curC
+       else curC = x4) ∧
+      (if pH0 > 0 || pH1 > 0 then
+        evalConcat 2 ((if pH0 > 0 then [mkConstFp16TensorVal [1, c + pC0 + pC1, pH0, w] fillWord] else []) ++
+          [curC] ++ (if pH1 > 0 then [mkConstFp16TensorVal [1, c + pC0 + pC1, pH1, w] fillWord] else [])) = some curH
+       else curH = curC) ∧
+      (if pW0 > 0 || pW1 > 0 then
+        evalConcat 3 ((if pW0 > 0 then [mkConstFp16TensorVal [1, c + pC0 + pC1, h + pH0 + pH1, pW0] fillWord] else []) ++
+          [curH] ++ (if pW1 > 0 then [mkConstFp16TensorVal [1, c + pC0 + pC1, h + pH0 + pH1, pW1] fillWord] else [])) = some curW
+       else curW = curH) ∧
+      (if is3D then evalReshape #[1, c + pC0 + pC1, w + pW0 + pW1] curW = some yOnnx else yOnnx = curW))
+
+private theorem padOptStep_cps {cond : Bool} {step : Option (TensorVal UInt16)}
+    {x y : TensorVal UInt16} {err : String}
+    {k : TensorVal UInt16 → Except String OnnxValEnv} {r : Except String OnnxValEnv} :
+    (if cond then step = some y else y = x) →
+    k y = r →
+    (if cond then
+      match step with
+      | some t => pure t >>= k
+      | none => throw err >>= k
+     else pure x >>= k) = r := by
+  intro h hk
+  cases cond
+  · simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢; subst h; exact hk
+  · cases step with
+    | none => simp at h
+    | some t => simp only [↓reduceIte, Option.some.injEq] at h ⊢; subst h; exact hk
+
+private theorem evalOnnxPad_eval_ok
+    {opset : Int} {inits : List OnnxInitSpec} {int64Inits : OnnxInt64InitMap}
+    {envOnnx : OnnxValEnv} {nd : OnnxNode}
+    {padAttrs : OnnxPadAttrs} {xOnnx yOnnx : TensorVal UInt16} {padsSpec : OnnxInt64InitSpec}
+    {is3D : Bool} {c h w pC0 pH0 pW0 pC1 pH1 pW1 : Nat}
+    {padsNat : List Nat} {fillWord : UInt16}
+    (hOpset11 : ¬ (opset < 11))
+    (hArity : ((nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1) = false)
+    (hPadAttrs : parseOnnxPadAttrs nd.attributes.toList = .ok padAttrs)
+    (hOutNe : nd.outputs[0]!.isEmpty = false)
+    (hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false)
+    (hNotI64 : (onnxInt64EnvLookup int64Inits nd.outputs[0]!).isSome = false)
+    (hXOnnx : onnxValEnvLookup envOnnx nd.inputs[0]! = some xOnnx)
+    (hPadsSp : onnxInt64EnvLookup int64Inits nd.inputs[1]! = some padsSpec)
+    (hPads1D : (padsSpec.shape.length != 1) = false)
+    (hcB : 0 < c ∧ c ≤ 65535) (hhB : 0 < h ∧ h ≤ 65535) (hwB : 0 < w ∧ w ≤ 65535)
+    (hShCase : (is3D = false ∧ xOnnx.shape = [1, c, h, w]) ∨ (is3D = true ∧ h = 1 ∧ xOnnx.shape = [1, c, w]))
+    (hPadsNat : parseNonNegPadList padsSpec.values.toList = .ok padsNat)
+    (hUnpackPads : unpackPadTuple is3D nd.inputs[1]! padsNat = .ok (pC0, pH0, pW0, pC1, pH1, pW1))
+    (hFillCase : PadFillSpec inits envOnnx nd fillWord)
+    (hOutBnd : (c + pC0 + pC1 == 0 || h + pH0 + pH1 == 0 || w + pW0 + pW1 == 0 ||
+        c + pC0 + pC1 > 65535 || h + pH0 + pH1 > 65535 || w + pW0 + pW1 > 65535) = false)
+    (hAlignL : (pW0 > 0 && pW0 % 32 != 0) = false)
+    (hAlignR : (pW1 > 0 && (pW0 + w) % 32 != 0) = false)
+    (hBody : PadBodySpec xOnnx yOnnx is3D c h w pC0 pH0 pW0 pC1 pH1 pW1 fillWord) :
+    evalOnnxPad opset inits int64Inits envOnnx nd =
+      Except.ok ((nd.outputs[0]!, yOnnx) :: envOnnx) := by
+  have hPadsList :
+      (is3D = false ∧ padsNat = [0, pC0, pH0, pW0, 0, pC1, pH1, pW1]) ∨
+      (is3D = true ∧ pH0 = 0 ∧ pH1 = 0 ∧ padsNat = [0, pC0, pW0, 0, pC1, pW1]) := by
+    unfold unpackPadTuple at hUnpackPads
+    cases is3D <;>
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hUnpackPads
+      split at hUnpackPads
+      · split at hUnpackPads
+        · cases hUnpackPads
+        · rename_i hB0
+          cases hUnpackPads
+          simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hB0
+          rcases hB0 with ⟨rfl, rfl⟩
+          first | exact Or.inl ⟨rfl, rfl⟩ | exact Or.inr ⟨rfl, rfl, rfl, rfl⟩
+      · cases hUnpackPads
+  cases xOnnx with
+  | mk xSh xData =>
+    rcases hShCase with ⟨rfl, hXSh⟩ | ⟨rfl, rfl, hXSh⟩ <;>
+    · dsimp only at hXSh; subst hXSh
+      rcases hPadsList with ⟨hEq, rfl⟩ | ⟨hEq, rfl, rfl, rfl⟩ <;> first | cases hEq | skip
+      unfold evalOnnxPad
+      refine ite_prop_false_eq hOpset11 ?_
+      refine ite_bool_false_eq hArity ?_
+      refine except_bind_eq_of_ok hPadAttrs ?_
+      refine ite_bool_false_eq hOutNe ?_
+      refine ite_bool_false_eq (by rw [hNotDupOnnx, hNotI64]; rfl) ?_
+      rw [hXOnnx, hPadsSp]
+      dsimp only
+      refine ite_bool_false_eq hPads1D ?_
+      refine ite_bool_false_eq (by
+        simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]; omega) ?_
+      refine except_bind_eq_of_ok rfl ?_
+      dsimp only
+      refine except_bind_eq_of_ok hPadsNat ?_
+      dsimp only
+      first | refine ite_bool_false_eq (by decide) ?_ | refine ite_bool_true_eq rfl ?_
+      refine except_bind_eq_of_ok rfl ?_
+      dsimp only
+      (rcases hFillCase with ⟨hCvN, rfl⟩ | ⟨cvName, cvSpec, hCvN, hCvFp16, hCvOnnx, hCvSh, hNotNan, rfl⟩ <;>
+       (rw [hCvN]; dsimp only
+        first
+        | refine ite_bool_false_eq hOutBnd ?_
+        | (refine ite_bool_false_eq (by rw [hCvFp16]; rfl) ?_
+           rw [hCvOnnx]
+           rcases cvSpec with ⟨cvN, cvS, cvB, cvBs⟩
+           dsimp only at hCvSh hNotNan ⊢
+           rcases hCvSh with rfl | rfl <;>
+           (try dsimp only
+            refine ite_bool_false_eq hNotNan ?_
+            refine except_bind_eq_of_ok rfl ?_
+            refine ite_bool_false_eq hOutBnd ?_)))) <;>
+      (refine ite_bool_false_eq hAlignL ?_
+       refine ite_bool_false_eq hAlignR ?_
+       rcases hBody with ⟨hAZ, rfl⟩ | ⟨hAZF, x4, curC, curH, curW, hX4, hC, hH, hW, hY⟩
+       · exact ite_bool_true_eq hAZ rfl
+       · refine ite_bool_false_eq hAZF ?_
+         refine padOptStep_cps hX4 ?_
+         refine padOptStep_cps hC ?_
+         refine padOptStep_cps hH ?_
+         refine padOptStep_cps hW ?_
+         exact padOptStep_cps hY rfl)
+
+/-- Simulation for ONNX constant `Pad` (opset ≥ 11, 2 or 3 inputs `[data, pads, constant_value?]`,
+    1 output) over 4D `[1, C, H, W]` or 3D `[1, C, T]` inputs. -/
+theorem lowerPad_sim
+    {opset : Int} {inits : List OnnxInitSpec}
+    {quantInits : OnnxQuantInitMap} {int64Inits : OnnxInt64InitMap}
+    {nd : OnnxNode} {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {deqMp : OnnxDeqLowerMap} {coreNds : List (IRNode CoreOp)}
+    {deqEnv : OnnxDeqWeightMap} {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
+    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
+    (hDisjI64 : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
+    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
+    (hDisjD : checkOutputsDisjointFromDeqLower deqMp nd.outputs.toList = .ok ())
+    (hOp : nd.opType = "Pad")
+    (hStep : lowerPad opset inits int64Inits nextVid mp nd = .ok (nv1, mp1, coreNds))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
+    (hInit : InitEnvMatch inits envOnnx) :
+    LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds
+      deqEnv envOnnx envCore := by
+  unfold lowerPad at hStep
+  obtain ⟨hOpset11, hS1⟩ := except_ite_prop_throw_ok hStep
+  obtain ⟨hArity, hS2⟩ := except_ite_throw_ok hS1
+  obtain ⟨padAttrs, hPadAttrs, hS3⟩ := except_bind_ok hS2
+  obtain ⟨⟨⟩, hFresh, hS4⟩ := except_bind_ok hS3
+  obtain ⟨hOutNe, hNotDupMp⟩ := checkOutFresh_ok hFresh
+  obtain ⟨⟨xVid, xShape⟩, hXAct, hS5⟩ := except_bind_ok hS4
+  cases hPadsSp : onnxInt64EnvLookup int64Inits nd.inputs[1]! with
+  | none => simp [hPadsSp] at hS5
+  | some padsSpec =>
+    simp only [hPadsSp] at hS5
+    obtain ⟨hPads1D, hS6⟩ := except_ite_throw_ok hS5
+    obtain ⟨⟨is3D, c, h, w⟩, hShapeRes, hS7⟩ := except_bind_ok hS6
+    obtain ⟨padsNat, hPadsNat, hS8⟩ := except_bind_ok hS7
+    obtain ⟨⟨pC0, pH0, pW0, pC1, pH1, pW1⟩, hUnpackPads, hS9⟩ := except_bind_ok hS8
+    obtain ⟨fillWord, hFillRes, hS10⟩ := except_bind_ok hS9
+    dsimp only at hS10
+    obtain ⟨hOutBnd, hS11⟩ := except_ite_throw_ok hS10
+    obtain ⟨hAlignL, hS12⟩ := except_ite_throw_ok hS11
+    obtain ⟨hAlignR, hBodyStep⟩ := except_ite_throw_ok hS12
+    obtain ⟨hcB, hhB, hwB, hShCase⟩ :=
+      resolveShape1CHWOr1CT_ok (by unfold resolvePadInputShape at hShapeRes; exact hShapeRes)
+    have hOutBounds : (0 < c + pC0 + pC1 ∧ c + pC0 + pC1 ≤ 65535) ∧
+        (0 < h + pH0 + pH1 ∧ h + pH0 + pH1 ≤ 65535) ∧
+        (0 < w + pW0 + pW1 ∧ w + pW0 + pW1 ≤ 65535) := by
+      simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not] at hOutBnd
+      omega
+    have hOutSz1 : nd.outputs.size = 1 := by
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hArity; exact hArity.2
+    have hNotI64 : (onnxInt64EnvLookup int64Inits nd.outputs[0]!).isSome = false :=
+      checkOutputsDisjoint_single hOutSz1 hOutNe hDisjI64
+    have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
+    have hXLu := lookupActivation_ok hXAct
+    obtain ⟨hXLt, xOnnx, hXOnnx, hXCore, hXSh, _⟩ := hRel.2.1 nd.inputs[0]! xVid xShape false hXLu
+    simp only [Bool.false_eq_true, ↓reduceIte] at hXCore
+    have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
+      rw [← hRel.1]; exact hNotDupMp
+    have hLiftX : liftOnnxToCoreTensorVal xOnnx = xOnnx :=
+      liftOnnxToCoreTensorVal_eq_self xOnnx (by
+        rw [hXSh]; rcases hShCase with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl)
+    rw [hLiftX] at hXCore
+    -- Extract fillWord properties (non-NaN + spec agreement)
+    have hFillProps : isF16NaN fillWord = false ∧ PadFillSpec inits envOnnx nd fillWord := by
+      let constValName? : Option String :=
+        if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+      cases hCvN : constValName? with
+      | none =>
+        unfold resolvePadFillWord at hFillRes
+        rw [show (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = constValName? from rfl, hCvN] at hFillRes
+        cases hFillRes
+        exact ⟨by decide, Or.inl ⟨hCvN, rfl⟩⟩
+      | some cvName =>
+        unfold resolvePadFillWord at hFillRes
+        rw [show (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = constValName? from rfl, hCvN] at hFillRes
+        dsimp only at hFillRes
+        cases hCvSp : lookupOnnxInitSpec inits cvName with
+        | none => rw [hCvSp] at hFillRes; cases hFillRes
+        | some cvSpec =>
+          rw [hCvSp] at hFillRes; dsimp only at hFillRes
+          split at hFillRes
+          · cases hFillRes
+          · rename_i hScalarNeg
+            have hScalar : (cvSpec.shape != [] && cvSpec.shape != [1]) = false :=
+              Bool.eq_false_iff.mpr hScalarNeg
+            split at hFillRes
+            · cases hFillRes
+            · rename_i hNanNeg
+              have hNotNan : isF16NaN ((f16BytesToWords cvSpec.fp16Bytes).getD 0 0x0000) = false :=
+                Bool.eq_false_iff.mpr hNanNeg
+              cases hFillRes
+              have hCvFp16 : onnxFp16InitLookup inits cvName = some cvSpec := by
+                rw [onnxFp16InitLookup_eq_lookupOnnxInitSpec]; exact hCvSp
+              have hCvOnnx := hInit cvName cvSpec hCvSp
+              have hCanonNN : isF16NaN (canonicalZeroF16 ((f16BytesToWords cvSpec.fp16Bytes).getD 0 0x0000)) = false := by
+                unfold canonicalZeroF16
+                split
+                · decide
+                · exact hNotNan
+              simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hScalar
+              exact ⟨hCanonNN, Or.inr ⟨cvName, cvSpec, hCvN, hCvFp16, hCvOnnx, hScalar, hNotNan, rfl⟩⟩
+    rcases hFillProps with ⟨hFillNN, hFillCase⟩
+    -- Helper to discharge evalOnnxNode from the body of evalOnnxPad after validation
+    have hMkEvalNd : ∀ (yOnnx : TensorVal UInt16),
+        PadBodySpec xOnnx yOnnx is3D c h w pC0 pH0 pW0 pC1 pH1 pW1 fillWord →
+        evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+          .ok (((nd.outputs[0]!, yOnnx) :: envOnnx), int64Inits, deqEnv) := by
+      intro yOnnx hBody
+      have hShOnnxCase : (is3D = false ∧ xOnnx.shape = [1, c, h, w]) ∨ (is3D = true ∧ h = 1 ∧ xOnnx.shape = [1, c, w]) := by
+        rw [hXSh]; exact hShCase
+      have hPadOk := evalOnnxPad_eval_ok hOpset11 hArity hPadAttrs hOutNe hNotDupOnnx hNotI64
+        hXOnnx hPadsSp hPads1D hcB hhB hwB hShOnnxCase hPadsNat hUnpackPads hFillCase
+        hOutBnd hAlignL hAlignR hBody
+      unfold evalOnnxNode
+      simp only [hDomOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, hDisjI64, hDisjQ,
+        hDisjDeq, hOp, hPadOk, pure, Except.pure]
+    -- Branch on all-zero fast path vs non-zero pads
+    by_cases hAllZero : (pC0 == 0 && pH0 == 0 && pW0 == 0 && pC1 == 0 && pH1 == 0 && pW1 == 0) = true
+    · simp only [hAllZero, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hBodyStep
+      rcases hBodyStep with ⟨rfl, rfl, rfl⟩
+      have hOutDims : (onnxShapeToDims? xShape).isSome = true := by
+        rcases hShCase with ⟨_, rfl⟩ | ⟨_, _, rfl⟩
+        · simp [onnxShapeToDims?, logicalToDims?, hcB.1, hhB.1, hwB.1]
+        · simp [onnxShapeToDims?, logicalToDims?, hcB.1, hwB.1]
+      have hEvalNd := hMkEvalNd xOnnx (Or.inl ⟨hAllZero, rfl⟩)
+      exact (CoreMacroState.init hRel).finishExisting hRel hXLt (by rw [hLiftX]; exact hXCore)
+        hXSh hOutDims hNotDupOnnx hEvalNd (fun hNN => allNonNaN_val hNN hXLu hXOnnx)
+    · have hAllZeroF : (pC0 == 0 && pH0 == 0 && pW0 == 0 && pC1 == 0 && pH1 == 0 && pW1 == 0) = false :=
+        Bool.eq_false_iff.mpr hAllZero
+      simp only [hAllZeroF, Bool.false_eq_true, ↓reduceIte] at hBodyStep
+      let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
+      let cOut := c + pC0 + pC1
+      let hOut := h + pH0 + pH1
+      let wOut := w + pW0 + pW1
+      -- Step 0: optional 3D -> 4D lift
+      let stInit := CoreMacroState.init hRel
+      let liftRes :=
+        if is3D then
+          let liftNd : IRNode CoreOp := {
+            name := s!"{baseName}_x4d"
+            op := .reshape #[1, c, 1, w]
+            inputs := #[xVid]
+            outputs := #[(nextVid, { shape := #[1, c, 1, w], dtype := .fp16 })]
+          }
+          (nextVid + 1, nextVid, [liftNd])
+        else (nextVid, xVid, [])
+      have hLiftStep :
+          ∃ (x4 : TensorVal UInt16) (env0 : Env CoreQuantScalar),
+            x4.shape = [1, c, h, w] ∧
+            (is3D = false → x4 = xOnnx) ∧
+            (is3D = true → evalReshape #[1, c, 1, w] xOnnx = some x4) ∧
+            liftRes.2.1 < liftRes.1 ∧
+            env0 liftRes.2.1 = some (liftFp16Tensor x4) ∧
+            ((∀ idx, isF16NaN (xOnnx.data idx) = false) → ∀ idx, isF16NaN (x4.data idx) = false) ∧
+            CoreMacroState nextVid mp envOnnx envCore liftRes.1 env0 liftRes.2.2 := by
+        dsimp only [liftRes]
+        rcases hShCase with ⟨rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          exact ⟨xOnnx, envCore, hXSh, (fun _ => rfl), (fun hF => by cases hF), hXLt, hXCore, id, stInit⟩
+        · simp only [↓reduceIte]
+          have hProd4 : shapeProd [1, c, 1, w] = shapeProd xOnnx.shape := by
+            rw [hXSh]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+          obtain ⟨x4, hRsh4, hX4Sh, _, hX4NN⟩ :=
+            evalReshape_of_shapeProd (by simp [hcB.1, hwB.1]) hProd4
+          have hLiftNd : evalNode onnxCoreQuantSem envCore {
+              name := s!"{baseName}_x4d", op := .reshape #[1, c, 1, w],
+              inputs := #[xVid], outputs := #[(nextVid, { shape := #[1, c, 1, w], dtype := .fp16 })]
+            } = some (Env.set envCore nextVid (liftFp16Tensor x4)) :=
+            evalSingleOutputNode_sem onnxCoreQuantSem envCore _ [liftFp16Tensor xOnnx] nextVid _ x4 rfl
+              (by simp [lookupAll, hXCore])
+              (by simp [onnxCoreQuantSem, mkCoreSemantics, evalReshape_liftFp16Tensor _ _ _ hRsh4])
+              (by simpa using hX4Sh)
+          refine ⟨x4, Env.set envCore nextVid (liftFp16Tensor x4), hX4Sh,
+            (fun hF => by cases hF), (fun _ => hRsh4), Nat.lt_succ_self _,
+            by simp [Env.set], hX4NN,
+            by simpa using stInit.stepNoLut _ _ (fun _ h => by cases h) hLiftNd⟩
+      obtain ⟨x4, env0, hX4Sh, hX4_4D, hX4_3D, hX4Lt, hEnv0, hX4NN, st0⟩ := hLiftStep
+      -- Step 1: C-axis pad
+      let resC := emitPadAxis baseName "pad_c" 1 liftRes.2.1 [1, pC0, h, w] [1, pC1, h, w]
+        [1, cOut, h, w] pC0 pC1 fillWord liftRes.1
+      obtain ⟨curC, envC, hCatC, hCurCSh, hCLt, hEnvC, hCurCNN, stC⟩ :=
+        emitPadAxis_sim (baseName := baseName) (tag := "pad_c") (axis := 1)
+          (shPre := [1, pC0, h, w]) (shPost := [1, pC1, h, w]) (shOut := [1, cOut, h, w])
+          st0 hX4Lt hEnv0 hX4Sh hFillNN
+          (fun hp0 => by simp [hp0, hhB.1, hwB.1])
+          (fun hp1 => by simp [hp1, hhB.1, hwB.1])
+          (fun hZ => by
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hZ
+            have : cOut = c := by dsimp only [cOut]; omega
+            rw [this])
+          (fun hAny => resolveOnnxConcatGeneralShape_padAxis (Or.inl rfl) hcB.1 hhB.1 hwB.1 hAny)
+      -- Step 2: H-axis pad
+      let resH := emitPadAxis baseName "pad_h" 2 resC.2.1 [1, cOut, pH0, w] [1, cOut, pH1, w]
+        [1, cOut, hOut, w] pH0 pH1 fillWord resC.1
+      obtain ⟨curH, envH, hCatH, hCurHSh, hHLt, hEnvH, hCurHNN, stH⟩ :=
+        emitPadAxis_sim (baseName := baseName) (tag := "pad_h") (axis := 2)
+          (shPre := [1, cOut, pH0, w]) (shPost := [1, cOut, pH1, w]) (shOut := [1, cOut, hOut, w])
+          stC hCLt hEnvC hCurCSh hFillNN
+          (fun hp0 => by simp [cOut, hOutBounds.1.1, hp0, hwB.1])
+          (fun hp1 => by simp [cOut, hOutBounds.1.1, hp1, hwB.1])
+          (fun hZ => by
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hZ
+            have : hOut = h := by dsimp only [hOut]; omega
+            rw [this])
+          (fun hAny => resolveOnnxConcatGeneralShape_padAxis (Or.inr (Or.inl rfl)) hOutBounds.1.1 hhB.1 hwB.1 hAny)
+      -- Step 3: W-axis pad
+      let resW := emitPadAxis baseName "pad_w" 3 resH.2.1 [1, cOut, hOut, pW0] [1, cOut, hOut, pW1]
+        [1, cOut, hOut, wOut] pW0 pW1 fillWord resH.1
+      obtain ⟨curW, envW, hCatW, hCurWSh, hWLt, hEnvW, hCurWNN, stW⟩ :=
+        emitPadAxis_sim (baseName := baseName) (tag := "pad_w") (axis := 3)
+          (shPre := [1, cOut, hOut, pW0]) (shPost := [1, cOut, hOut, pW1]) (shOut := [1, cOut, hOut, wOut])
+          stH hHLt hEnvH hCurHSh hFillNN
+          (fun hp0 => by simp [cOut, hOut, hOutBounds.1.1, hOutBounds.2.1.1, hp0])
+          (fun hp1 => by simp [cOut, hOut, hOutBounds.1.1, hOutBounds.2.1.1, hp1])
+          (fun hZ => by
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hZ
+            have : wOut = w := by dsimp only [wOut]; omega
+            rw [this])
+          (fun hAny => resolveOnnxConcatGeneralShape_padAxis (Or.inr (Or.inr rfl)) hOutBounds.1.1 hOutBounds.2.1.1 hwB.1 hAny)
+      -- Close 4D vs 3D
+      rcases hShCase with ⟨rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at hBodyStep
+        obtain ⟨hNvEq, hMpEq, hNdsEq⟩ :
+            resW.1 = nv1 ∧
+            ((nd.outputs[0]!, resW.2.1, [1, cOut, hOut, wOut], false) :: mp) = mp1 ∧
+            (liftRes.2.2 ++ resC.2.2 ++ resH.2.2 ++ resW.2.2) = coreNds := by
+          simpa [baseName, liftRes, resC, resH, resW, cOut, hOut, wOut,
+            Except.ok.injEq, Prod.mk.injEq] using hBodyStep
+        subst hNvEq; subst hMpEq; subst hNdsEq
+        have hLiftY : liftOnnxToCoreTensorVal curW = curW :=
+          liftOnnxToCoreTensorVal_eq_self curW (by rw [hCurWSh]; rfl)
+        have hOutDims : (onnxShapeToDims? [1, cOut, hOut, wOut]).isSome = true := by
+          simp [onnxShapeToDims?, logicalToDims?, cOut, hOut, wOut,
+            hOutBounds.1.1, hOutBounds.2.1.1, hOutBounds.2.2.1]
+        have hEvalNd := hMkEvalNd curW
+          (Or.inr ⟨hAllZeroF, x4, curC, curH, curW, hX4_4D rfl, hCatC, hCatH, hCatW, rfl⟩)
+        have hFin := stW.finishExisting hRel hWLt (by rw [hLiftY]; exact hEnvW)
+          hCurWSh hOutDims hNotDupOnnx hEvalNd
+          (fun hNN => hCurWNN (hCurHNN (hCurCNN (hX4NN (allNonNaN_val hNN hXLu hXOnnx)))))
+        simpa [List.append_assoc, baseName, liftRes, resC, resH, resW, cOut, hOut, wOut] using hFin
+      · simp only [↓reduceIte, pure, Except.pure] at hBodyStep
+        obtain ⟨hNvEq, hMpEq, hNdsEq⟩ :
+            resW.1 + 1 = nv1 ∧
+            ((nd.outputs[0]!, resW.1, [1, cOut, wOut], false) :: mp) = mp1 ∧
+            (liftRes.2.2 ++ resC.2.2 ++ resH.2.2 ++ resW.2.2 ++ [{
+              name := baseName
+              op := .reshape #[1, cOut, wOut]
+              inputs := #[resW.2.1]
+              outputs := #[(resW.1, { shape := #[1, cOut, wOut], dtype := .fp16 })]
+            }]) = coreNds := by
+          simpa [baseName, liftRes, resC, resH, resW, cOut, hOut, wOut,
+            Except.ok.injEq, Prod.mk.injEq] using hBodyStep
+        subst hNvEq; subst hMpEq; subst hNdsEq
+        -- For 3D, pH0 = 0 and pH1 = 0, so hOut = 1
+        have hH01 : pH0 = 0 ∧ pH1 = 0 := by
+          unfold unpackPadTuple at hUnpackPads
+          simp only [↓reduceIte] at hUnpackPads
+          split at hUnpackPads
+          · split at hUnpackPads
+            · cases hUnpackPads
+            · cases hUnpackPads; exact ⟨rfl, rfl⟩
+          · cases hUnpackPads
+        have hHOut1 : hOut = 1 := by dsimp only [hOut]; omega
+        have hProd3 : shapeProd [1, cOut, wOut] = shapeProd curW.shape := by
+          rw [hCurWSh, hHOut1]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+        obtain ⟨y3, hRsh3, hY3Sh, _, hY3NNImp⟩ :=
+          evalReshape_of_shapeProd (by simp [cOut, wOut, hOutBounds.1.1, hOutBounds.2.2.1]) hProd3
+        have hLiftY : liftOnnxToCoreTensorVal y3 = y3 :=
+          liftOnnxToCoreTensorVal_eq_self y3 (by rw [hY3Sh]; rfl)
+        have hOutDims : (onnxShapeToDims? [1, cOut, wOut]).isSome = true := by
+          simp [onnxShapeToDims?, logicalToDims?, cOut, wOut, hOutBounds.1.1, hOutBounds.2.2.1]
+        have hUnliftNd : evalNode onnxCoreQuantSem envW {
+            name := baseName, op := .reshape #[1, cOut, wOut],
+            inputs := #[resW.2.1],
+            outputs := #[(resW.1, { shape := #[1, cOut, wOut], dtype := .fp16 })]
+          } = some (Env.set envW resW.1 (liftFp16Tensor (liftOnnxToCoreTensorVal y3))) := by
+          rw [hLiftY]
+          exact evalSingleOutputNode_sem onnxCoreQuantSem envW _ [liftFp16Tensor curW] resW.1 _ y3 rfl
+            (by simp only [lookupAll]; rw [hEnvW])
+            (by simp [onnxCoreQuantSem, mkCoreSemantics, evalReshape_liftFp16Tensor _ _ _ hRsh3])
+            (by simpa using hY3Sh)
+        have hEvalNd := hMkEvalNd y3
+          (Or.inr ⟨hAllZeroF, x4, curC, curH, curW, hX4_3D rfl, hCatC, hCatH, hCatW, hRsh3⟩)
+        have hY3NN : AllNonNaN mp envOnnx → ∀ idx, isF16NaN (y3.data idx) = false := fun hNN =>
+          hY3NNImp (hCurWNN (hCurHNN (hCurCNN (hX4NN (allNonNaN_val hNN hXLu hXOnnx)))))
+        have hFin := stW.finishSingleNoLut hRel hY3Sh hOutDims hNotDupOnnx hEvalNd _
+          (fun _ h => by cases h) hUnliftNd hY3NN
+        simpa [List.append_assoc, baseName, liftRes, resC, resH, resW, cOut, hOut, wOut] using hFin
 
 end Vane.Proofs.E2E
