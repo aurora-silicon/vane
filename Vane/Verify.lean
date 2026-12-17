@@ -3178,7 +3178,7 @@ def verifyNePoolTaskMulti
   let cfg ← vVerifyPoolConvCfg task.writes 15 8 "NE pool" prefixMsg
   let (kw, kh, sx, sy, pl, pt) := (cfg.kw, cfg.kh, cfg.sx, cfg.sy, cfg.pl, cfg.pt)
 
-  let neCtrl ← vDecodeNeCtrl target task.writes logNE 5 false (some 3) prefixMsg
+  let neCtrl ← vDecodeNeCtrl target task.writes logNE 5 false (some 0) prefixMsg
   let (shMax, f, fat, wu, stripW) := (neCtrl.shMax, neCtrl.f, neCtrl.fat, neCtrl.wu, neCtrl.stripW)
 
   -- Verify NE pool op registers and hardware window limits

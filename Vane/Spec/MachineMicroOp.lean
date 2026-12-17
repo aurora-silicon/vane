@@ -199,8 +199,8 @@ def decodeNePoolOp (info : HwxInfo) (ws : Array DecodedWrite) : Except String De
   if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
      (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
     unsupported "NE pool neCommon kind != 0 or wide3x3 != 0"
-  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 3 then
-    unsupported "NE pool neTile ocg != 3"
+  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
+    unsupported "NE pool neTile ocg != 0"
   let th ← decodeTh ws hout
   if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
     if s2.value != src2CfgValue then unsupported "enabled second source port"

@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Vane.Spec.Machine
 
 open Vane.Binary
 open Vane.Float16
@@ -123,6 +124,68 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
       let sGap ← verifyHwxTasksSummary gap.hwx gap.info (requireKnownTask := true)
       if sGap.peReduce != 1 then
         throw s!"expected 1 peReduce task for global avg_pool, got {repr sGap}"
+    pure ()
+  ))
+
+  -- 3b. Positive: C > 16 weightless NE window pooling (C=32 & C=80, max/avg, 6x2 s2 & 6x6 s2)
+  --     verifying ocg=0, validateHwx, verifyHwxTasksSummary, and 0-ULP bit-exact Machine.runBytes
+  tasks := tasks.push (fun () => checkOk "m5b: nePool C > 16 H16 & H17 (C=32/80, max/avg, 6x2 s2 & 6x6 s2, ocg=0, 0-ULP sim)" (do
+    let cases : Array (PoolKind × TensorDims × Nat × Nat × Nat × Nat × PoolPad × Bool) := #[
+      (.max, { c := 32, h := 16, w := 16 }, 6, 2, 2, 2, .valid, true),
+      (.avg, { c := 32, h := 16, w := 16 }, 6, 2, 2, 2, .valid, false),
+      (.max, { c := 32, h := 16, w := 16 }, 6, 6, 2, 2, .valid, true),
+      (.avg, { c := 32, h := 16, w := 16 }, 6, 6, 2, 2, .valid, false),
+      (.max, { c := 80, h := 16, w := 16 }, 6, 2, 2, 2, .valid, true),
+      (.avg, { c := 80, h := 16, w := 16 }, 6, 2, 2, 2, .valid, false),
+      (.max, { c := 80, h := 16, w := 16 }, 6, 6, 2, 2, .valid, true),
+      (.avg, { c := 80, h := 16, w := 16 }, 6, 6, 2, 2, .valid, false)
+    ]
+    for tgt in #[Target.h16, Target.h17] do
+      for (op, dims, kh, kw, sh, sw, pad, excl) in cases do
+        let c ← compilePool { target := tgt, op := op, dims := dims, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl }
+        if c.backend != .nePool then
+          throw s!"{tgt.name}: expected nePool backend, got {repr c.backend}"
+        if c.info.kernelSection.isSome then
+          throw s!"{tgt.name}: weightless nePool must have zero __KERN_0"
+        let info ← validateHwx c.hwx
+        let s ← verifyHwxTasksSummary c.hwx info (requireKnownTask := true)
+        if s.nePool != 1 then
+          throw s!"{tgt.name}: expected 1 nePool task, got {repr s}"
+        let fTile ← findM5aTaskRegOffset c.hwx info 0 regNeTile
+        let wTile ← readU32LE c.hwx fTile
+        let ocg := (← decodeFieldChecked neTileLayout wTile "ocg").toNat
+        if ocg != 0 then
+          throw s!"{tgt.name}: expected nePool neTile ocg=0, got {ocg}"
+        let inSurf ← match info.surfaces.find? (·.direction == .input) with
+          | some sf => pure sf
+          | none => throw s!"{tgt.name}: missing input surface"
+        let outSurf ← match info.surfaces.find? (·.direction == .output) with
+          | some sf => pure sf
+          | none => throw s!"{tgt.name}: missing output surface"
+        let inPix (ch y x : Nat) : UInt16 :=
+          let idx := (ch * 31 + y * 13 + x * 7 + kh * 3 + kw) % 21
+          floatToF16CanonicalZero (Float.ofInt ((idx : Int) - 10) * 0.25)
+        let mut inBytes := ByteArray.mk (Array.replicate inSurf.vmSize.toNat 0)
+        for ch in [:dims.c] do
+          for y in [:dims.h] do
+            for x in [:dims.w] do
+              let off := ch * inSurf.planeStride.toNat + y * inSurf.rowStride.toNat + x * 2
+              let v := inPix ch y x
+              inBytes := inBytes.set! off (v &&& 0xff).toUInt8
+              inBytes := inBytes.set! (off + 1) ((v >>> 8) &&& 0xff).toUInt8
+        let outs ← Vane.Spec.Machine.runBytes c.hwx #[inBytes]
+        let some outBytes := outs[0]? | throw s!"{tgt.name}: missing sim output"
+        let kind : Vane.Spec.Machine.NePoolKind := match op with
+          | .max => .max
+          | .avg => .avg (floatToF16CanonicalZero (1.0 / Float.ofNat (kh * kw)))
+        for ch in [:c.outDims.c] do
+          for oy in [:c.outDims.h] do
+            for ox in [:c.outDims.w] do
+              let off := ch * outSurf.planeStride.toNat + oy * outSurf.rowStride.toNat + ox * 2
+              let got : UInt16 := (outBytes.get! off).toUInt16 ||| ((outBytes.get! (off + 1)).toUInt16 <<< 8)
+              let exp := Vane.Spec.Machine.evalNePoolPixel dims.h dims.w kh kw sh sw 0 0 kind inPix ch oy ox
+              if got != exp then
+                throw s!"{tgt.name} {op.opName} c={dims.c} {kh}x{kw} mismatch at ({ch},{oy},{ox}): got {toHex got.toNat} != exp {toHex exp.toNat}"
     pure ()
   ))
 

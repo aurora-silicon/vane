@@ -1105,7 +1105,7 @@ def buildNePoolTaskMulti
     ("wide3x3", 0)
   ]
   let wNeTile ← encodeWord neTileLayout #[
-    ("ocg", 3), ("fat", ← natToU32Checked plan.fat "fat"), ("WU", ← natToU32Checked plan.wu "WU")
+    ("ocg", 0), ("fat", ← natToU32Checked plan.fat "fat"), ("WU", ← natToU32Checked plan.wu "WU")
   ]
   let wSrc1Cfg ← encodePortSrcCfg isFirst srcIsL2 sync.src1WaitNe5 sync.src1WaitPe22 sync.src1HandoffNe sync.src1HandoffPe
   let wResCfg ← encodePortResCfg isFirst resIsL2 plan.direct

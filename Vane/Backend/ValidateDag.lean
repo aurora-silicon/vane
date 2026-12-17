@@ -610,8 +610,8 @@ def validateDagNePool (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat)
     s!"DAG validator (task {taskId}): NE pool neCommon kind != 0 or wide3x3 != 0"
   let neTileWord ← Machine.reg ws regNeTile "neTile"
   let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
-  guardOk (ocg == 3)
-    s!"DAG validator (task {taskId}): NE pool neTile ocg != 3"
+  guardOk (ocg == 0)
+    s!"DAG validator (task {taskId}): NE pool neTile ocg != 0"
   let th ← Machine.decodeTh ws hout
   checkDisabledSrc2 ws
   let dKind ← Machine.decodeNePoolKind ws
