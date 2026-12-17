@@ -17,6 +17,7 @@ import (
 
 	"github.com/aurora-silicon/vane/internal/ane"
 	"github.com/aurora-silicon/vane/internal/fp16"
+	"github.com/aurora-silicon/vane/internal/tokenizer"
 )
 
 type syntheticSurface struct {
@@ -1258,5 +1259,300 @@ func TestWhisperEngineStreamEncodeMidFailureZeroLeaks(t *testing.T) {
 			}
 			assertZeroTransportLeaks(t, tr, failStep.label)
 		})
+	}
+}
+
+func TestWhisperV3TurboSpecialTokensAndPromptResolution(t *testing.T) {
+	// Build a minimal Whisper v3-turbo tokenizer.json (vocab=51866) with the +1 shifted
+	// post-<|yue|> special tokens, and a Whisper v1/v2 tokenizer.json (vocab=51865) to
+	// verify both dynamic tokenizer resolution and generation_config.json parity.
+	buildTok := func(t *testing.T, added []map[string]any) *tokenizer.Tokenizer {
+		t.Helper()
+		tokDoc := map[string]any{
+			"version":       "1.0",
+			"added_tokens":  added,
+			"pre_tokenizer": map[string]any{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+			"decoder":       map[string]any{"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+			"model": map[string]any{
+				"type":   "BPE",
+				"vocab":  map[string]int{"!": 0, "a": 1},
+				"merges": []string{},
+			},
+		}
+		raw, err := json.Marshal(tokDoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(t.TempDir(), "tokenizer.json")
+		if err := os.WriteFile(p, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := tokenizer.Load(p)
+		if err != nil {
+			t.Fatalf("tokenizer.Load failed: %v", err)
+		}
+		return tok
+	}
+
+	v3Tok := buildTok(t, []map[string]any{
+		{"id": 50257, "content": "<|endoftext|>", "special": true},
+		{"id": 50258, "content": "<|startoftranscript|>", "special": true},
+		{"id": 50259, "content": "<|en|>", "special": true},
+		{"id": 50261, "content": "<|de|>", "special": true},
+		{"id": 50262, "content": "<|es|>", "special": true},
+		{"id": 50265, "content": "<|fr|>", "special": true},
+		{"id": 50269, "content": "<|pl|>", "special": true},
+		{"id": 50358, "content": "<|yue|>", "special": true},
+		{"id": 50359, "content": "<|translate|>", "special": true},
+		{"id": 50360, "content": "<|transcribe|>", "special": true},
+		{"id": 50361, "content": "<|startoflm|>", "special": true},
+		{"id": 50362, "content": "<|startofprev|>", "special": true},
+		{"id": 50363, "content": "<|nospeech|>", "special": true},
+		{"id": 50364, "content": "<|notimestamps|>", "special": true},
+		{"id": 50365, "content": "<|0.00|>", "special": false},
+		{"id": 51865, "content": "<|30.00|>", "special": false},
+	})
+	if v3Tok.VocabSize() != 51866 {
+		t.Fatalf("v3Tok.VocabSize()=%d, want 51866", v3Tok.VocabSize())
+	}
+
+	isMulti := true
+	v3NoTs := int32(50364)
+	v3GenCfg := &GenerationConfig{
+		IsMultilingual: &isMulti,
+		LangToID: map[string]int32{
+			"<|en|>":  50259,
+			"<|de|>":  50261,
+			"<|es|>":  50262,
+			"<|fr|>":  50265,
+			"<|pl|>":  50269,
+			"<|yue|>": 50358,
+		},
+		TaskToID: map[string]int32{
+			"translate":  50359,
+			"transcribe": 50360,
+		},
+		NoTimestampsTokenID: &v3NoTs,
+	}
+	v3Manifest := &WhisperManifest{
+		DecoderStartTokenID: 50258,
+		BOSTokenID:          50257,
+		EOSTokenID:          50257,
+		VocabSize:           51866,
+	}
+
+	for _, mode := range []struct {
+		name   string
+		genCfg *GenerationConfig
+	}{
+		{"with_generation_config", v3GenCfg},
+		{"dynamic_tokenizer_fallback", nil},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			eng := &WhisperEngine{
+				manifest: v3Manifest,
+				genCfg:   mode.genCfg,
+				tok:      v3Tok,
+			}
+			cases := []struct {
+				lang string
+				task string
+				ts   bool
+				want []int32
+			}{
+				{"", "", false, []int32{50258, 50259, 50360, 50364}},
+				{"en", "transcribe", false, []int32{50258, 50259, 50360, 50364}},
+				{"fr", "transcribe", false, []int32{50258, 50265, 50360, 50364}},
+				{"pl", "transcribe", false, []int32{50258, 50269, 50360, 50364}},
+				{"de", "translate", false, []int32{50258, 50261, 50359, 50364}},
+				{"yue", "transcribe", false, []int32{50258, 50358, 50360, 50364}},
+				{"  FR ", " TRANSLATE ", true, []int32{50258, 50265, 50359}},
+				{"<|es|>", "<|transcribe|>", false, []int32{50258, 50262, 50360, 50364}},
+			}
+			for _, tc := range cases {
+				got, err := eng.BuildDefaultPromptTokens(tc.lang, tc.task, tc.ts)
+				if err != nil {
+					t.Fatalf("BuildDefaultPromptTokens(%q,%q,%v) failed: %v", tc.lang, tc.task, tc.ts, err)
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("BuildDefaultPromptTokens(%q,%q,%v) = %v, want %v", tc.lang, tc.task, tc.ts, got, tc.want)
+				}
+			}
+			for _, badLang := range []string{"xx", "<|en", "en|>", "<|>", "<||>", "<|<|en|>", "<|en|>|>"} {
+				if _, err := eng.BuildDefaultPromptTokens(badLang, "transcribe", false); err == nil {
+					t.Fatalf("expected error for invalid language %q", badLang)
+				}
+			}
+			if mode.genCfg != nil {
+				for _, ctrlTok := range []string{
+					"transcribe", "<|transcribe|>", "translate", "<|translate|>",
+					"notimestamps", "<|notimestamps|>", "nospeech", "startoftranscript", "endoftext",
+				} {
+					if _, err := eng.BuildDefaultPromptTokens(ctrlTok, "transcribe", false); err == nil {
+						t.Fatalf("expected LangToID lookup to reject non-language control token %q", ctrlTok)
+					}
+				}
+			}
+			for _, badTask := range []string{
+				"unknown", "notimestamps", "en", "<|en|>",
+				"<|transcribe", "transcribe|>", "<|translate", "translate|>", "<|>", "<||>",
+			} {
+				if _, err := eng.BuildDefaultPromptTokens("en", badTask, false); err == nil {
+					t.Fatalf("expected error for invalid task %q", badTask)
+				}
+			}
+		})
+	}
+
+	// Verify 100% backward compatibility with Whisper v1/v2 (vocab=51865, no <|yue|>).
+	v2Tok := buildTok(t, []map[string]any{
+		{"id": 50257, "content": "<|endoftext|>", "special": true},
+		{"id": 50258, "content": "<|startoftranscript|>", "special": true},
+		{"id": 50259, "content": "<|en|>", "special": true},
+		{"id": 50358, "content": "<|translate|>", "special": true},
+		{"id": 50359, "content": "<|transcribe|>", "special": true},
+		{"id": 50363, "content": "<|notimestamps|>", "special": true},
+		{"id": 51864, "content": "<|30.00|>", "special": false},
+	})
+	v2Eng := &WhisperEngine{
+		manifest: &WhisperManifest{DecoderStartTokenID: 50258, BOSTokenID: 50257, EOSTokenID: 50257, VocabSize: 51865},
+		tok:      v2Tok,
+	}
+	gotV2, err := v2Eng.BuildDefaultPromptTokens("en", "transcribe", false)
+	if err != nil {
+		t.Fatalf("v2 BuildDefaultPromptTokens failed: %v", err)
+	}
+	wantV2 := []int32{50258, 50259, 50359, 50363}
+	if !reflect.DeepEqual(gotV2, wantV2) {
+		t.Fatalf("v2 prompt = %v, want %v", gotV2, wantV2)
+	}
+	if _, err := v2Eng.BuildDefaultPromptTokens("yue", "transcribe", false); err == nil {
+		t.Fatal("expected v2 tokenizer to reject <|yue|>")
+	}
+}
+
+func TestWhisperV3TurboManifestValidation(t *testing.T) {
+	encChunks := make([]LayerChunkRef, 32)
+	for i := range encChunks {
+		encChunks[i] = LayerChunkRef{
+			Chain:      fmt.Sprintf("encoder/chunk_%02d/chain.json", i),
+			LayerStart: i,
+			LayerCount: 1,
+		}
+	}
+	decChunks := make([]LayerChunkRef, 4)
+	for i := range decChunks {
+		decChunks[i] = LayerChunkRef{
+			Chain:      fmt.Sprintf("decoder/chunk_%02d/chain.json", i),
+			LayerStart: i,
+			LayerCount: 1,
+		}
+	}
+	m := WhisperManifest{
+		Version:               WhisperManifestVersion,
+		Arch:                  "whisper",
+		ModelName:             "openai/whisper-large-v3-turbo",
+		Target:                "h17",
+		Quant:                 "fp16",
+		EncoderQuant:          "fp16",
+		DecoderQuant:          "fp16",
+		LMHeadQuant:           "fp16",
+		DModel:                1280,
+		NumMelBins:            128,
+		MaxSourcePositions:    1500,
+		MaxTargetPositions:    448,
+		EncoderLayers:         32,
+		DecoderLayers:         4,
+		EncoderAttentionHeads: 20,
+		DecoderAttentionHeads: 20,
+		HeadDim:               64,
+		EncoderFFNDim:         5120,
+		DecoderFFNDim:         5120,
+		VocabSize:             51866,
+		MaskValue:             -1000.0,
+		LNPrescale:            0.0625,
+		DecoderLNPrescale:     1.0,
+		DecoderStartTokenID:   50258,
+		BOSTokenID:            50257,
+		EOSTokenID:            50257,
+		EmbedPath:             "embed.bin",
+		DecPosEmbedPath:       "dec_pos_embed.bin",
+		EncPosEmbedPath:       "enc_pos_embed.bin",
+		TokenizerPath:         "tokenizer.json",
+		GenerationConfigPath:  "generation_config.json",
+		EncoderStemChain:      "encoder_stem/chain.json",
+		EncoderChunks:         encChunks,
+		CrossKVChain:          "cross_kv/chain.json",
+		DecoderChunks:         decChunks,
+		FinalNormChain:        "final_norm/chain.json",
+		LMHeadChunks: []LmHeadChunkRef{
+			{Chain: "lm_head/chunk_00/chain.json", VocabStart: 0, VocabCount: 25933},
+			{Chain: "lm_head/chunk_01/chain.json", VocabStart: 25933, VocabCount: 25933},
+		},
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseWhisperManifest(raw, "/tmp/v3t")
+	if err != nil {
+		t.Fatalf("ParseWhisperManifest(v3-turbo) failed: %v", err)
+	}
+	if parsed.NumMelBins != 128 || parsed.VocabSize != 51866 || parsed.EncoderLayers != 32 || parsed.DecoderLayers != 4 {
+		t.Fatalf("parsed v3-turbo dims mismatch: %+v", parsed)
+	}
+	if parsed.DecoderLNPrescale != 1.0 || parsed.GenerationConfigPath != "generation_config.json" {
+		t.Fatalf("parsed v3-turbo optional fields mismatch: %+v", parsed)
+	}
+
+	// Legacy M13 manifests omit ln_prescale and decoder_ln_prescale (both zero): must remain valid.
+	legacy := m
+	legacy.LNPrescale = 0
+	legacy.DecoderLNPrescale = 0
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("expected zero prescales (legacy M13 manifest) to validate, got: %v", err)
+	}
+
+	// Reject negative, NaN, and ±Inf prescales for both LNPrescale and DecoderLNPrescale.
+	badPrescales := []struct {
+		name string
+		val  float32
+	}{
+		{"negative", -0.0625},
+		{"nan", float32(math.NaN())},
+		{"pos_inf", float32(math.Inf(1))},
+		{"neg_inf", float32(math.Inf(-1))},
+	}
+	for _, tc := range badPrescales {
+		badEnc := m
+		badEnc.LNPrescale = tc.val
+		if err := badEnc.Validate(); err == nil {
+			t.Fatalf("Validate() accepted invalid LNPrescale (%s=%v)", tc.name, tc.val)
+		}
+		badDec := m
+		badDec.DecoderLNPrescale = tc.val
+		if err := badDec.Validate(); err == nil {
+			t.Fatalf("Validate() accepted invalid DecoderLNPrescale (%s=%v)", tc.name, tc.val)
+		}
+	}
+
+	negEncJSON := m
+	negEncJSON.LNPrescale = -0.5
+	rawNegEnc, err := json.Marshal(negEncJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseWhisperManifest(rawNegEnc, "/tmp/v3t"); err == nil {
+		t.Fatal("ParseWhisperManifest accepted negative ln_prescale")
+	}
+
+	negDecJSON := m
+	negDecJSON.DecoderLNPrescale = -1.0
+	rawNegDec, err := json.Marshal(negDecJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseWhisperManifest(rawNegDec, "/tmp/v3t"); err == nil {
+		t.Fatal("ParseWhisperManifest accepted negative decoder_ln_prescale")
 	}
 }

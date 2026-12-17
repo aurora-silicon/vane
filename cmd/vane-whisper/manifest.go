@@ -40,6 +40,8 @@ type WhisperManifest struct {
 	ModelName             string           `json:"model_name,omitempty"`
 	Target                string           `json:"target,omitempty"`
 	Quant                 string           `json:"quant,omitempty"`
+	EncoderQuant          string           `json:"encoder_quant,omitempty"`
+	DecoderQuant          string           `json:"decoder_quant,omitempty"`
 	LMHeadQuant           string           `json:"lm_head_quant,omitempty"`
 	DModel                int              `json:"d_model"`
 	NumMelBins            int              `json:"num_mel_bins"`
@@ -55,6 +57,7 @@ type WhisperManifest struct {
 	VocabSize             int              `json:"vocab_size"`
 	MaskValue             float32          `json:"mask_value,omitempty"`
 	LNPrescale            float32          `json:"ln_prescale,omitempty"`
+	DecoderLNPrescale     float32          `json:"decoder_ln_prescale,omitempty"`
 	DecoderStartTokenID   int32            `json:"decoder_start_token_id"`
 	BOSTokenID            int32            `json:"bos_token_id"`
 	EOSTokenID            int32            `json:"eos_token_id"`
@@ -181,6 +184,12 @@ func (m *WhisperManifest) Validate() error {
 	effMV := m.EffectiveMaskValue()
 	if !fp16.IsFinite(fp16.FromFloat32(effMV)) {
 		return fmt.Errorf("whisper manifest mask_value %v overflows IEEE-754 binary16", effMV)
+	}
+	if math.IsNaN(float64(m.LNPrescale)) || math.IsInf(float64(m.LNPrescale), 0) || m.LNPrescale < 0 {
+		return fmt.Errorf("whisper manifest ln_prescale %v must be finite and >= 0", m.LNPrescale)
+	}
+	if math.IsNaN(float64(m.DecoderLNPrescale)) || math.IsInf(float64(m.DecoderLNPrescale), 0) || m.DecoderLNPrescale < 0 {
+		return fmt.Errorf("whisper manifest decoder_ln_prescale %v must be finite and >= 0", m.DecoderLNPrescale)
 	}
 	if m.DecoderStartTokenID < 0 || int(m.DecoderStartTokenID) >= m.VocabSize {
 		return fmt.Errorf("whisper manifest decoder_start_token_id %d out of range [0, %d)", m.DecoderStartTokenID, m.VocabSize)

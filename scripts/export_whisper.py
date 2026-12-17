@@ -11,7 +11,8 @@ writes:
 emits self-contained opset-21 ONNX graphs using native 1D `Conv`, multi-output `Split`,
 `Unsqueeze`, and `Squeeze` in full FP16 by default (with optional INT8/INT4/PAL4/PAL8
 for pointwise K=1 projections):
-  - `encoder_stem/`     ([1, 80, 3000] mel + [1, D, 1500] pos_embed -> [1, D, 1500])
+  - `encoder_stem/`     ([1, num_mel_bins, 2*S] mel + [1, D, S] pos_embed -> [1, D, S];
+                         num_mel_bins=80 for Whisper v1/v2, 128 for v3/v3-turbo)
   - `encoder/chunk_XX/` ([1, D, 1500] -> [1, D, 1500], final encoder LN fused on last chunk)
   - `cross_kv/`         ([1, D, 1500] -> 2 * N_dec precomputed cross-K [1, H, d_h, 1500]
                          and cross-V [1, H, 1500, d_h] tensors, run once per 30s audio clip)
@@ -162,6 +163,11 @@ def load_whisper_config(model_dir: Path) -> WhisperConfig:
 # ============================================================================
 
 
+def _check_shape(name: str, got: Tuple[int, ...], want: Tuple[int, ...]) -> None:
+    if got != want:
+        raise ValueError(f"Weight '{name}' shape {got} != expected {want}")
+
+
 def _fused_qkv_weights_and_bias(
     store: SafetensorsStore,
     attn_prefix: str,
@@ -178,15 +184,19 @@ def _fused_qkv_weights_and_bias(
         else np.zeros((d_model,), dtype=np.float32)
     )
     vb = store.get_f32(f"{attn_prefix}.v_proj.bias")
-    assert qw.shape == (d_model, d_model) and kw.shape == (d_model, d_model) and vw.shape == (d_model, d_model)
-    assert qb.shape == (d_model,) and kb.shape == (d_model,) and vb.shape == (d_model,)
+    _check_shape(f"{attn_prefix}.q_proj.weight", qw.shape, (d_model, d_model))
+    _check_shape(f"{attn_prefix}.k_proj.weight", kw.shape, (d_model, d_model))
+    _check_shape(f"{attn_prefix}.v_proj.weight", vw.shape, (d_model, d_model))
+    _check_shape(f"{attn_prefix}.q_proj.bias", qb.shape, (d_model,))
+    _check_shape(f"{attn_prefix}.k_proj.bias", kb.shape, (d_model,))
+    _check_shape(f"{attn_prefix}.v_proj.bias", vb.shape, (d_model,))
     return np.concatenate([qw, kw, vw], axis=0), np.concatenate([qb, kb, vb], axis=0)
 
 
 def build_encoder_stem_onnx(cfg: WhisperConfig, store: SafetensorsStore) -> bytes:
     """Build Whisper audio frontend stem:
     `mel [1, num_mel_bins, 2*S]` + `pos_embed [1, D, S]` ->
-      native 1D `Conv(80->D, k=3, s=1, pad=[1,1])` + `Gelu` ->
+      native 1D `Conv(num_mel_bins->D, k=3, s=1, pad=[1,1])` + `Gelu` ->
       native 1D `Conv(D->D, k=3, s=2, pad=[1,1])` + `Gelu` ->
       `+ pos_embed` -> `[1, D, S]`.
     """
@@ -199,8 +209,10 @@ def build_encoder_stem_onnx(cfg: WhisperConfig, store: SafetensorsStore) -> byte
     bc1 = store.get_f32("model.encoder.conv1.bias")
     wc2 = store.get_f32("model.encoder.conv2.weight")
     bc2 = store.get_f32("model.encoder.conv2.bias")
-    assert wc1.shape == (d_model, c_mel, 3) and bc1.shape == (d_model,)
-    assert wc2.shape == (d_model, d_model, 3) and bc2.shape == (d_model,)
+    _check_shape("model.encoder.conv1.weight", wc1.shape, (d_model, c_mel, 3))
+    _check_shape("model.encoder.conv1.bias", bc1.shape, (d_model,))
+    _check_shape("model.encoder.conv2.weight", wc2.shape, (d_model, d_model, 3))
+    _check_shape("model.encoder.conv2.bias", bc2.shape, (d_model,))
 
     inits = [
         ("wc1", canonicalize_fp16(wc1, "encoder.conv1.weight")),
@@ -277,7 +289,8 @@ def build_encoder_chunk_onnx(
     nodes: List[bytes] = []
 
     def emit_cf3d_ln(pfx: str, inp: str, out: str, w: np.ndarray, b: np.ndarray) -> None:
-        assert w.shape == (d_model,) and b.shape == (d_model,)
+        _check_shape(f"{pfx}.weight", w.shape, (d_model,))
+        _check_shape(f"{pfx}.bias", b.shape, (d_model,))
         inits.append((f"{pfx}_g", canonicalize_fp16(w.reshape(1, d_model, 1, 1), f"{pfx}_g")))
         inits.append((f"{pfx}_b", canonicalize_fp16(b.reshape(1, d_model, 1, 1), f"{pfx}_b")))
         nodes.append(_pb_node("Unsqueeze", f"{pfx}_u", [inp, "ax2"], [f"{pfx}_x4"]))
@@ -362,7 +375,8 @@ def build_encoder_chunk_onnx(
         fc1_b = store.get_f32(f"{base}.fc1.bias")
         fc2_w = store.get_f32(f"{base}.fc2.weight")
         fc2_b = store.get_f32(f"{base}.fc2.bias")
-        assert fc1_w.shape == (ffn_dim, d_model) and fc2_w.shape == (d_model, ffn_dim)
+        _check_shape(f"{base}.fc1.weight", fc1_w.shape, (ffn_dim, d_model))
+        _check_shape(f"{base}.fc2.weight", fc2_w.shape, (d_model, ffn_dim))
         emit_conv_pointwise(f"{lp}_fc1", f"{lp}_n2", f"{lp}_f1", fc1_w, fc1_b, quant, inits, extra, nodes, is_1d=True)
         nodes.append(_pb_node("Gelu", f"{lp}_gelu", [f"{lp}_f1"], [f"{lp}_f1g"]))
         emit_conv_pointwise(f"{lp}_fc2", f"{lp}_f1g", f"{lp}_f2", fc2_w, fc2_b, quant, inits, extra, nodes, is_1d=True)
@@ -417,7 +431,8 @@ def build_cross_kv_onnx(cfg: WhisperConfig, store: SafetensorsStore, *, quant: s
             else np.zeros((d_model,), dtype=np.float32)
         )
         vb = store.get_f32(f"{base}.v_proj.bias")
-        assert kw.shape == (d_model, d_model) and vw.shape == (d_model, d_model)
+        _check_shape(f"{base}.k_proj.weight", kw.shape, (d_model, d_model))
+        _check_shape(f"{base}.v_proj.weight", vw.shape, (d_model, d_model))
         kv_w = np.concatenate([kw, vw], axis=0)
         kv_b = np.concatenate([kb, vb], axis=0)
 
@@ -505,7 +520,8 @@ def build_decoder_chunk_onnx(
     ]
 
     def emit_w1_ln(pfx: str, inp: str, out: str, w: np.ndarray, b: np.ndarray) -> None:
-        assert w.shape == (d_model,) and b.shape == (d_model,)
+        _check_shape(f"{pfx}.weight", w.shape, (d_model,))
+        _check_shape(f"{pfx}.bias", b.shape, (d_model,))
         inits.append((f"{pfx}_g", canonicalize_fp16(w.reshape(d_model, 1, 1), f"{pfx}_g")))
         inits.append((f"{pfx}_b", canonicalize_fp16(b.reshape(d_model, 1, 1), f"{pfx}_b")))
         ln_in = inp
@@ -651,7 +667,8 @@ def build_decoder_chunk_onnx(
         fc1_b = store.get_f32(f"{base}.fc1.bias")
         fc2_w = store.get_f32(f"{base}.fc2.weight")
         fc2_b = store.get_f32(f"{base}.fc2.bias")
-        assert fc1_w.shape == (ffn_dim, d_model) and fc2_w.shape == (d_model, ffn_dim)
+        _check_shape(f"{base}.fc1.weight", fc1_w.shape, (ffn_dim, d_model))
+        _check_shape(f"{base}.fc2.weight", fc2_w.shape, (d_model, ffn_dim))
         emit_conv_pointwise(f"{lp}_fc1", f"{lp}_n3", f"{lp}_f1", fc1_w, fc1_b, quant, inits, extra, nodes, is_1d=False)
         nodes.append(_pb_node("Gelu", f"{lp}_gelu", [f"{lp}_f1"], [f"{lp}_f1g"]))
         emit_conv_pointwise(f"{lp}_fc2", f"{lp}_f1g", f"{lp}_f2", fc2_w, fc2_b, quant, inits, extra, nodes, is_1d=False)
@@ -676,7 +693,8 @@ def build_final_norm_onnx(cfg: WhisperConfig, store: SafetensorsStore, *, ln_pre
     d_model = cfg.d_model
     w = store.get_f32("model.decoder.layer_norm.weight")
     b = store.get_f32("model.decoder.layer_norm.bias")
-    assert w.shape == (d_model,) and b.shape == (d_model,)
+    _check_shape("model.decoder.layer_norm.weight", w.shape, (d_model,))
+    _check_shape("model.decoder.layer_norm.bias", b.shape, (d_model,))
 
     use_prescale = ln_prescale != 1.0
     eps_val = _prescaled_ln_eps(DEFAULT_LN_EPS, ln_prescale) if use_prescale else DEFAULT_LN_EPS
@@ -719,7 +737,8 @@ def build_lm_head_chunk_onnx(
 ) -> bytes:
     """Build one LM-head projection chunk: `[1, D, 1, 1] -> [1, vocab_count, 1, 1]`."""
     vocab_count, d_model = lm_weight_slice.shape
-    assert d_model == cfg.d_model
+    if d_model != cfg.d_model:
+        raise ValueError(f"lm_head slice d_model {d_model} != expected {cfg.d_model}")
     inits: List[Tuple[str, np.ndarray]] = []
     extra: List[bytes] = []
     nodes: List[bytes] = []
@@ -782,6 +801,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Weight format for pointwise K=1 projections (default: fp16; int8/int4/pal4/pal8 supported)",
     )
     ap.add_argument(
+        "--encoder-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight format for encoder chunks and cross_kv (default: inherits --quant)",
+    )
+    ap.add_argument(
+        "--decoder-quant",
+        choices=QUANT_CHOICES,
+        default=None,
+        help="Weight format for decoder chunks (default: inherits --quant)",
+    )
+    ap.add_argument(
         "--lm-head-quant",
         choices=QUANT_CHOICES,
         default=None,
@@ -797,7 +828,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--ln-prescale",
         type=float,
         default=DEFAULT_LN_PRESCALE,
-        help="Exact scale-invariant LayerNorm pre-scale (default: 0.0625 = 2^-4; 1.0 disables)",
+        help="Exact scale-invariant LayerNorm pre-scale for encoder (and decoder unless --decoder-ln-prescale is set; default: 0.0625 = 2^-4; 1.0 disables)",
+    )
+    ap.add_argument(
+        "--decoder-ln-prescale",
+        type=float,
+        default=None,
+        help="Optional separate LayerNorm pre-scale for decoder chunks and final_norm (default: inherits --ln-prescale)",
     )
     ap.add_argument(
         "--mask-value",
@@ -838,12 +875,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ln_prescale_f16 = _cast_fp16_no_warn(args.ln_prescale)
     if ln_prescale_f16 is None or ln_prescale_f16 <= 0.0:
         ap.error("--ln-prescale must be a finite positive FP16-representable float")
+    if args.decoder_ln_prescale is not None:
+        dec_ln_prescale_f16 = _cast_fp16_no_warn(args.decoder_ln_prescale)
+        if dec_ln_prescale_f16 is None or dec_ln_prescale_f16 <= 0.0:
+            ap.error("--decoder-ln-prescale must be a finite positive FP16-representable float")
+    else:
+        dec_ln_prescale_f16 = ln_prescale_f16
     mask_value_f16 = _cast_fp16_no_warn(args.mask_value)
     if mask_value_f16 is None or mask_value_f16 >= 0.0:
         ap.error("--mask-value must be a finite negative FP16-representable float")
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
 
+    encoder_quant = args.encoder_quant or args.quant
+    decoder_quant = args.decoder_quant or args.quant
     lm_head_quant = args.lm_head_quant or args.quant
     vane_bin = detect_vane_bin(args.vane)
     out_dir = Path(args.out).resolve()
@@ -871,8 +916,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[export] model={args.model} D={cfg.d_model} H={cfg.encoder_attention_heads} dh={cfg.head_dim} "
             f"encL={cfg.encoder_layers} decL={cfg.decoder_layers} F={cfg.encoder_ffn_dim} "
             f"mel={cfg.num_mel_bins}x{2 * cfg.max_source_positions} S={cfg.max_source_positions} "
-            f"ctx={ctx_len} V={cfg.vocab_size} quant={args.quant} lm_head_quant={lm_head_quant} "
-            f"ln_prescale={ln_prescale_f16}",
+            f"ctx={ctx_len} V={cfg.vocab_size} quant={args.quant} enc_quant={encoder_quant} "
+            f"dec_quant={decoder_quant} lm_head_quant={lm_head_quant} "
+            f"ln_prescale={ln_prescale_f16} dec_ln_prescale={dec_ln_prescale_f16}",
             flush=True,
         )
 
@@ -904,7 +950,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         shutil.copy2(model_dir / "tokenizer.json", out_dir / "tokenizer.json")
         gen_cfg_src = model_dir / "generation_config.json"
-        if gen_cfg_src.exists():
+        has_gen_cfg = gen_cfg_src.exists()
+        if has_gen_cfg:
             shutil.copy2(gen_cfg_src, out_dir / "generation_config.json")
         print(
             f"[export] wrote embed.bin ({embed_f16.nbytes:,} B), dec_pos_embed.bin ({dec_pos_f16.nbytes:,} B), "
@@ -954,14 +1001,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ls,
                     lc,
                     include_final_ln=is_last,
-                    quant=args.quant,
+                    quant=encoder_quant,
                     ln_prescale=ln_prescale_f16,
                     graph_name=f"whisper_enc_chunk_{ci:02d}",
                 ),
             )
             encoder_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
 
-        add_job("cross_kv", build_cross_kv_onnx(cfg, store, quant=args.quant))
+        add_job("cross_kv", build_cross_kv_onnx(cfg, store, quant=encoder_quant))
 
         dec_ranges: List[Tuple[int, int]] = [
             (ls, min(args.decoder_layers_per_chunk, cfg.decoder_layers - ls))
@@ -977,14 +1024,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ls,
                     lc,
                     ctx_len=ctx_len,
-                    quant=args.quant,
-                    ln_prescale=ln_prescale_f16,
+                    quant=decoder_quant,
+                    ln_prescale=dec_ln_prescale_f16,
                     graph_name=f"whisper_dec_chunk_{ci:02d}",
                 ),
             )
             decoder_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
 
-        add_job("final_norm", build_final_norm_onnx(cfg, store, ln_prescale=ln_prescale_f16))
+        add_job("final_norm", build_final_norm_onnx(cfg, store, ln_prescale=dec_ln_prescale_f16))
 
         for ci, vs in enumerate(range(0, cfg.vocab_size, args.lm_head_chunk_size)):
             vc = min(args.lm_head_chunk_size, cfg.vocab_size - vs)
@@ -1027,6 +1074,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "model_name": str(args.model),
             "target": args.target,
             "quant": args.quant,
+            "encoder_quant": encoder_quant,
+            "decoder_quant": decoder_quant,
             "lm_head_quant": lm_head_quant,
             "d_model": cfg.d_model,
             "num_mel_bins": cfg.num_mel_bins,
@@ -1042,6 +1091,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "vocab_size": cfg.vocab_size,
             "mask_value": mask_value_f16,
             "ln_prescale": ln_prescale_f16,
+            "decoder_ln_prescale": dec_ln_prescale_f16,
             "decoder_start_token_id": cfg.decoder_start_token_id,
             "bos_token_id": cfg.bos_token_id,
             "eos_token_id": cfg.eos_token_id,
@@ -1056,6 +1106,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "final_norm_chain": "final_norm/chain.json",
             "lm_head_chunks": lm_head_refs,
         }
+        if has_gen_cfg:
+            manifest["generation_config_path"] = "generation_config.json"
         (out_dir / "whisper.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         elapsed_all = time.monotonic() - t_all
