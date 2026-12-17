@@ -129,6 +129,17 @@ Supported operators & features:
   alignment, and optional non-NaN scalar FP16 `constant_value` defaulting to `+0.0` with `-0.0`
   canonicalized to `+0.0`), evaluated via identity for all-zero pads or sequential
   `Vane.IR.evalConcat` along C, H, and W axes (with zero-copy 3D↔4D lift/unlift).
+- Static `FLOAT32` (`data_type = 1`) initializers (`OnnxF32InitMap`, raw IEEE-754 binary32 bits,
+  consumable only by `Cast(to=FLOAT16)` or `Identity`), `Constant` (opset ≥ 9 `value` TensorProto;
+  opset ≥ 12 `value_int`/`value_ints`/`value_float`/`value_floats`), `Shape` (opset ≥ 1, opset ≥ 15
+  optional `start`/`end`), `Identity`, extended `Cast` (`INT64 → INT64`, `FP16 → FP16`, exact
+  zero-`Float` IEEE-754 RNE `FLOAT32 → FP16`), static `INT64` shape-graph ops (`Gather`, `Slice`,
+  `Unsqueeze`, `Squeeze`, `Reshape`, `Concat`, `Add`, `Sub`, `Mul`, `Div`, `ConstantOfShape`,
+  `Expand`), `Erf` (opset ≥ 9), `Pow` (opset ≥ 7 for scalar FP16 exponents `{2, 1, 0.5, -0.5, -1, 3}`),
+  FP16 `Expand` (opset ≥ 8), activation `Gather` (opset ≥ 1 with scalar/1D `INT64` indices),
+  power-of-two patchify 2D `Conv` (`kh = kw = sy = sx = 2^m` for `m ∈ {2, 3, 4}` via `m`-stage
+  `2×2 s=2` `evalCoreConvVal` composition), and arbitrary-rank pure-view intermediates in
+  `Unsqueeze`, `Squeeze`, and `Split`.
 -/
 
 namespace Vane.Spec
@@ -670,15 +681,179 @@ def extractOnnxAllInitSpecsWithQuant (g : OnnxGraph) :
   let (fp16List, i64Map, qMap) ← extractOnnxAllInitSpecsWithQuantAux g.initializers.toList []
   pure (fp16List.toArray, i64Map, qMap)
 
+/-- ONNX `TensorProto.DataType.FLOAT = 1` (IEEE-754 binary32). -/
+def onnxFloat32 : Nat := 1
+
+/-- Pure zero-`Float` IEEE-754 binary32-to-binary16 conversion using exact round-to-nearest-even.
+    Handles normals, subnormals, `±0.0`, overflow to `±Inf`, and canonicalizes any `NaN` to
+    `0x7e00`. -/
+def f32BitsToF16 (u : UInt32) : UInt16 :=
+  let sign : UInt16 := ((u >>> 16) &&& 0x8000).toUInt16
+  let exp : Nat := ((u >>> 23) &&& 0xff).toNat
+  let frac : Nat := (u &&& 0x7fffff).toNat
+  if exp == 0xff then
+    if frac == 0 then
+      sign ||| 0x7c00
+    else
+      0x7e00
+  else if exp == 0 then
+    -- Binary32 zero or subnormal (|x| < 2^-126 << 2^-25) rounds to signed zero.
+    sign
+  else
+    let e : Int := (exp : Int) - 127
+    let sig : Nat := (1 <<< 23) ||| frac
+    if e > 16 then
+      sign ||| 0x7c00
+    else if e >= -14 then
+      let q0 := sig >>> 13
+      let rem := sig &&& 0x1fff
+      let half := 0x1000
+      let roundUp := rem > half || (rem == half && (q0 &&& 1) == 1)
+      let (q, eFin) :=
+        if roundUp then
+          let q1 := q0 + 1
+          if q1 == 0x800 then (0x400, e + 1) else (q1, e)
+        else
+          (q0, e)
+      if eFin > 15 then
+        sign ||| 0x7c00
+      else
+        sign ||| (((eFin + 15).toNat.toUInt16) <<< 10) ||| (q.toUInt16 &&& 0x3ff)
+    else
+      -- Subnormal / underflow: target LSB is 2^-24, sig LSB is 2^(e - 23) -> shift = -1 - e.
+      let shift : Nat := (-1 - e).toNat
+      if shift > 24 then
+        sign
+      else if shift == 24 then
+        if frac > 0 then sign ||| 0x0001 else sign
+      else
+        let q0 := sig >>> shift
+        let rem := sig &&& ((1 <<< shift) - 1)
+        let half := 1 <<< (shift - 1)
+        let roundUp := rem > half || (rem == half && (q0 &&& 1) == 1)
+        let q := if roundUp then q0 + 1 else q0
+        if q == 0x400 then
+          sign ||| 0x0400
+        else
+          sign ||| q.toUInt16
+
+/-- Validated static `FLOAT32` ONNX initializer descriptor storing raw IEEE-754 binary32 bit
+    patterns (zero `Float`, consumable only by `Cast(to=FLOAT16)` or `Identity`). -/
+structure OnnxF32InitSpec where
+  name : String
+  shape : List Nat
+  bits : Array UInt32
+  bitsSize : bits.size = shapeProd shape
+  deriving Repr, BEq
+
+/-- Association-list map from ONNX tensor name to validated `OnnxF32InitSpec`. -/
+abbrev OnnxF32InitMap := List (String × OnnxF32InitSpec)
+
+/-- Look up a static `FLOAT32` tensor by `name`. -/
+def onnxF32EnvLookup : OnnxF32InitMap → String → Option OnnxF32InitSpec
+  | [], _ => none
+  | (k, v) :: rest, name => if k == name then some v else onnxF32EnvLookup rest name
+
+/-- Decode one little-endian 32-bit unsigned word at byte offset `off`. -/
+def decodeOnnxF32WordLE (raw : ByteArray) (off : Nat) : UInt32 :=
+  let b0 := (raw.get! off).toUInt32
+  let b1 := (raw.get! (off + 1)).toUInt32
+  let b2 := (raw.get! (off + 2)).toUInt32
+  let b3 := (raw.get! (off + 3)).toUInt32
+  b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+
+/-- Decode and validate the shape and raw IEEE-754 binary32 bit payload of an ONNX `FLOAT32`
+    `TensorProto`, supporting both little-endian `raw_data` and `float_data`. -/
+def parseOnnxF32TensorPayload (t : OnnxTensor) : Except String (List Nat × Array UInt32) := do
+  if t.dataLocation != onnxDataDefault then
+    throw s!"ONNX FLOAT32 initializer '{t.name}' uses external data_location {t.dataLocation} (unsupported)"
+  if t.dataType != onnxFloat32 then
+    throw s!"ONNX FLOAT32 initializer '{t.name}' has data_type {t.dataType} (expected FLOAT=1)"
+  if !t.int32Data.isEmpty || !t.int64Data.isEmpty || !t.doubleData.isEmpty then
+    throw s!"ONNX FLOAT32 initializer '{t.name}' has non-FLOAT32 typed data payload"
+  let sh ←
+    match parseStaticInitDims t.dims.toList with
+    | .ok s => pure s
+    | .error e => throw s!"ONNX FLOAT32 initializer '{t.name}': {e}"
+  let nElems := shapeProd sh
+  if !t.rawData.isEmpty && !t.floatDataBits.isEmpty then
+    throw s!"ONNX FLOAT32 initializer '{t.name}' specifies both raw_data and float_data"
+  else if !t.rawData.isEmpty then
+    if t.rawData.size != 4 * nElems then
+      throw s!"ONNX FLOAT32 initializer '{t.name}' raw_data byte size {t.rawData.size} != expected {4 * nElems}"
+    pure (sh, Array.ofFn (n := nElems) fun i => decodeOnnxF32WordLE t.rawData (4 * i.val))
+  else if !t.floatDataBits.isEmpty then
+    if t.floatDataBits.size != nElems then
+      throw s!"ONNX FLOAT32 initializer '{t.name}' float_data length {t.floatDataBits.size} != expected {nElems}"
+    pure (sh, t.floatDataBits)
+  else
+    throw s!"ONNX FLOAT32 initializer '{t.name}' has empty data payload"
+
+/-- Parse and validate one self-contained static `FLOAT32` ONNX initializer `TensorProto`. -/
+def parseOnnxF32InitSpec (t : OnnxTensor) : Except String OnnxF32InitSpec := do
+  if t.name.isEmpty then
+    throw "ONNX FLOAT32 initializer has empty name"
+  let (sh, bits) ← parseOnnxF32TensorPayload t
+  if hSz : bits.size = shapeProd sh then
+    pure { name := t.name, shape := sh, bits := bits, bitsSize := hSz }
+  else
+    throw s!"ONNX FLOAT32 initializer '{t.name}' element count {bits.size} != expected {shapeProd sh}"
+
+/-- Extract FP16, `INT64`, quantized (`UINT8`/`INT8`/`UINT4`/`INT4`), and `FLOAT32` initializer
+    descriptors from `ts`, enforcing global name uniqueness across all four tables and rejecting
+    unsupported data types. -/
+def extractOnnxAllInitSpecsWithF32Aux :
+    List OnnxTensor → List String →
+      Except String (List OnnxInitSpec × OnnxInt64InitMap × OnnxQuantInitMap × OnnxF32InitMap)
+  | [], _ => .ok ([], [], [], [])
+  | t :: rest, seen => do
+    if t.dataType == onnxFloat16 then
+      let spec ← parseOnnxInitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail, f32Tail) ←
+        extractOnnxAllInitSpecsWithF32Aux rest (spec.name :: seen)
+      pure (spec :: fp16Tail, i64Tail, qTail, f32Tail)
+    else if t.dataType == onnxInt64 then
+      let spec ← parseOnnxInt64InitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail, f32Tail) ←
+        extractOnnxAllInitSpecsWithF32Aux rest (spec.name :: seen)
+      pure (fp16Tail, (spec.name, spec) :: i64Tail, qTail, f32Tail)
+    else if isOnnxQuantDataType t.dataType then
+      let spec ← parseOnnxQuantInitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail, f32Tail) ←
+        extractOnnxAllInitSpecsWithF32Aux rest (spec.name :: seen)
+      pure (fp16Tail, i64Tail, (spec.name, spec) :: qTail, f32Tail)
+    else if t.dataType == onnxFloat32 then
+      let spec ← parseOnnxF32InitSpec t
+      if seen.contains spec.name then
+        throw s!"duplicate ONNX initializer name '{spec.name}'"
+      let (fp16Tail, i64Tail, qTail, f32Tail) ←
+        extractOnnxAllInitSpecsWithF32Aux rest (spec.name :: seen)
+      pure (fp16Tail, i64Tail, qTail, (spec.name, spec) :: f32Tail)
+    else
+      throw s!"ONNX initializer '{t.name}' has data_type {t.dataType} (only FLOAT16=10, FLOAT=1, INT64=7, UINT8=2, INT8=3, UINT4=21, and INT4=22 are supported)"
+
+/-- Extract validated static FP16, `INT64`, quantized, and `FLOAT32` initializer descriptors from
+    an `OnnxGraph`. -/
+def extractOnnxAllInitSpecsWithF32 (g : OnnxGraph) :
+    Except String (Array OnnxInitSpec × OnnxInt64InitMap × OnnxQuantInitMap × OnnxF32InitMap) := do
+  let (fp16List, i64Map, qMap, f32Map) ← extractOnnxAllInitSpecsWithF32Aux g.initializers.toList []
+  pure (fp16List.toArray, i64Map, qMap, f32Map)
+
 /-- Extract validated static FP16 runtime input descriptors from an `OnnxGraph` (`≥ 1` inputs,
-    disjoint from all FP16, `INT64`, and quantized initializer names; also validates all
-    self-contained FP16, `INT64`, and quantized initializers). -/
+    disjoint from all FP16, `INT64`, quantized, and `FLOAT32` initializer names; also validates all
+    self-contained initializers). -/
 def extractOnnxInputSpecs (g : OnnxGraph) : Except String (Array OnnxInputSpec) := do
-  let (fp16Inits, i64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
+  let (fp16Inits, i64Inits, quantInits, f32Inits) ← extractOnnxAllInitSpecsWithF32 g
   if g.inputs.isEmpty then
     throw "ONNX graph has 0 inputs"
   let initNames :=
-    fp16Inits.toList.map (·.name) ++ i64Inits.map (·.1) ++ quantInits.map (·.1)
+    fp16Inits.toList.map (·.name) ++ i64Inits.map (·.1) ++ quantInits.map (·.1) ++ f32Inits.map (·.1)
   let specs ← extractOnnxInputSpecsAux g.inputs.toList initNames
   pure specs.toArray
 
@@ -4631,19 +4806,1548 @@ def evalOnnxNodes (opset : Int) (fp16Inits : List OnnxInitSpec)
       evalOnnxNode opset fp16Inits quantInits int64Inits deqEnv env nd
     evalOnnxNodes opset fp16Inits quantInits int64Inits' deqEnv' env' rest
 
-/-- Whole-graph FP16, quantized, and palettized ONNX semantics on a decoded `OnnxGraph`. -/
-def evalOnnxGraph (opset : Int) (g : OnnxGraph)
+-- ============================================================================
+-- 11. Extended Spec Operators (`Constant`, `Shape`, `Identity`, Extended `Cast`,
+--     Static `INT64` Shape-Graph Ops, `Erf`, `Pow`, `Expand`, Activation `Gather`,
+--     Power-of-Two Patchify 2D `Conv`, and Arbitrary-Rank View Intermediates)
+-- ============================================================================
+
+/-- Encode an array of FP16 words into little-endian raw bytes. -/
+def f16WordsToBytesAux (words : Array UInt16) (idx rem : Nat) (acc : ByteArray) : ByteArray :=
+  match rem with
+  | 0 => acc
+  | k + 1 =>
+    let w := words.getD idx 0
+    let lo : UInt8 := (w &&& 0xff).toUInt8
+    let hi : UInt8 := ((w >>> 8) &&& 0xff).toUInt8
+    f16WordsToBytesAux words (idx + 1) k ((acc.push lo).push hi)
+
+/-- Encode `words` as little-endian raw FP16 bytes. -/
+def f16WordsToBytes (words : Array UInt16) : ByteArray :=
+  f16WordsToBytesAux words 0 words.size ByteArray.empty
+
+/-- Unified SSA evaluation state for the extended whole-graph ONNX specification evaluator. -/
+structure OnnxEvalState where
+  fp16Inits : List OnnxInitSpec
+  quantInits : OnnxQuantInitMap
+  int64Inits : OnnxInt64InitMap
+  f32Inits : OnnxF32InitMap
+  deqEnv : OnnxDeqWeightMap
+  env : OnnxValEnv
+
+/-- Return `true` iff `name` is already bound in any value namespace of `st`. -/
+def isNameBoundInState (st : OnnxEvalState) (name : String) : Bool :=
+  (onnxValEnvLookup st.env name).isSome ||
+  (onnxInt64EnvLookup st.int64Inits name).isSome ||
+  (onnxQuantInitLookup st.quantInits name).isSome ||
+  (onnxF32EnvLookup st.f32Inits name).isSome ||
+  (onnxDeqWeightLookup st.deqEnv name).isSome
+
+/-- Verify every output name in `outs` is non-empty, pairwise distinct, and fresh in `st`. -/
+def checkOutputsFreshInState (st : OnnxEvalState) (seen : List String) :
+    List String → Except String Unit
+  | [] => .ok ()
+  | name :: rest =>
+    if name.isEmpty then
+      .error "evalOnnxNode: output name is empty"
+    else if seen.contains name || isNameBoundInState st name then
+      .error s!"evalOnnxNode: duplicate SSA tensor name '{name}'"
+    else
+      checkOutputsFreshInState st (name :: seen) rest
+
+/-- Optionally register a static FP16 tensor into `fp16Inits` when it has rank `0..4` and strictly
+    positive dimensions, enabling downstream static-parameter ops (`Conv1D`, `BatchNormalization`,
+    `GroupNormalization`, `Pad`, `DequantizeLinear`, palettized `Gather`). -/
+def maybeRegisterFp16Init (name : String) (shape : List Nat) (words : Array UInt16)
+    (fp16Inits : List OnnxInitSpec) : List OnnxInitSpec :=
+  if shape.length <= 4 then
+    if hPos : shape.all (· > 0) = true then
+      let bytes := f16WordsToBytes words
+      if hSz : bytes.size = 2 * shapeProd shape then
+        { name := name, shape := shape, fp16Bytes := bytes, posDims := hPos, bytesSize := hSz } :: fp16Inits
+      else
+        fp16Inits
+    else
+      fp16Inits
+  else
+    fp16Inits
+
+/-- Evaluate one ONNX `Constant` node (opset ≥ 9 `value` TensorProto; opset ≥ 12 `value_int`,
+    `value_ints`, `value_float`, `value_floats`). Rejects `sparse_value`, `value_string`,
+    `value_strings`, missing/multiple/unknown attributes, and unsupported tensor data types. -/
+def evalOnnxConstant (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if !nd.inputs.isEmpty || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Constant expects 0 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if nd.attributes.size != 1 then
+    throw s!"evalOnnxNode: Constant expects exactly 1 attribute, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  let a := nd.attributes[0]!
+  match a.name with
+  | "value" =>
+    if opset < 9 then
+      throw s!"evalOnnxNode: Constant 'value' requires opset >= 9, got {opset}"
+    if a.attrType != 0 && a.attrType != 4 then
+      throw "evalOnnxNode: Constant 'value' must have TENSOR type"
+    let some t := a.t
+      | throw "evalOnnxNode: Constant 'value' attribute is missing tensor payload"
+    let tNamed : OnnxTensor := { t with name := outName }
+    if t.dataType == onnxFloat16 then
+      let spec ← parseOnnxInitSpec tNamed
+      let words := f16BytesToWords spec.fp16Bytes
+      let tv : TensorVal UInt16 := {
+        shape := spec.shape
+        data := fun idx => words.getD idx.val 0x0000
+      }
+      pure { st with env := (outName, tv) :: st.env, fp16Inits := spec :: st.fp16Inits }
+    else if t.dataType == onnxInt64 then
+      let spec ← parseOnnxInt64InitSpec tNamed
+      pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+    else if t.dataType == onnxFloat32 then
+      let spec ← parseOnnxF32InitSpec tNamed
+      pure { st with f32Inits := (outName, spec) :: st.f32Inits }
+    else if isOnnxQuantDataType t.dataType then
+      let spec ← parseOnnxQuantInitSpec tNamed
+      pure { st with quantInits := (outName, spec) :: st.quantInits }
+    else
+      throw s!"evalOnnxNode: Constant 'value' has unsupported data_type {t.dataType}"
+  | "value_int" =>
+    if opset < 12 then
+      throw s!"evalOnnxNode: Constant 'value_int' requires opset >= 12, got {opset}"
+    if a.attrType != 0 && a.attrType != 2 then
+      throw "evalOnnxNode: Constant 'value_int' must have INT type"
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := []
+      values := #[a.i]
+      valuesSize := rfl
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+  | "value_ints" =>
+    if opset < 12 then
+      throw s!"evalOnnxNode: Constant 'value_ints' requires opset >= 12, got {opset}"
+    if a.attrType != 0 && a.attrType != 7 then
+      throw "evalOnnxNode: Constant 'value_ints' must have INTS type"
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := [a.ints.size]
+      values := a.ints
+      valuesSize := by simp [shapeProd]
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+  | "value_float" =>
+    if opset < 12 then
+      throw s!"evalOnnxNode: Constant 'value_float' requires opset >= 12, got {opset}"
+    if a.attrType != 0 && a.attrType != 1 then
+      throw "evalOnnxNode: Constant 'value_float' must have FLOAT type"
+    let spec : OnnxF32InitSpec := {
+      name := outName
+      shape := []
+      bits := #[a.fBits]
+      bitsSize := rfl
+    }
+    pure { st with f32Inits := (outName, spec) :: st.f32Inits }
+  | "value_floats" =>
+    if opset < 12 then
+      throw s!"evalOnnxNode: Constant 'value_floats' requires opset >= 12, got {opset}"
+    if a.attrType != 0 && a.attrType != 6 then
+      throw "evalOnnxNode: Constant 'value_floats' must have FLOATS type"
+    if a.floatsBits.isEmpty then
+      throw "evalOnnxNode: Constant 'value_floats' must be non-empty"
+    let spec : OnnxF32InitSpec := {
+      name := outName
+      shape := [a.floatsBits.size]
+      bits := a.floatsBits
+      bitsSize := by simp [shapeProd]
+    }
+    pure { st with f32Inits := (outName, spec) :: st.f32Inits }
+  | other =>
+    throw s!"evalOnnxNode: Constant unsupported attribute '{other}'"
+
+/-- Parsed attributes for an ONNX `Shape` node (opset ≥ 1; optional `start`/`end` in opset ≥ 15). -/
+structure OnnxShapeAttrs where
+  start? : Option Int := none
+  end? : Option Int := none
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate ONNX `Shape` attributes (`start` / `end` allowed only for `opset >= 15`). -/
+def parseOnnxShapeAttrsAux (opset : Int) (acc : OnnxShapeAttrs) :
+    List OnnxAttribute → Except String OnnxShapeAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "start" =>
+      if opset < 15 then
+        .error s!"Shape: 'start' attribute requires opset >= 15, got {opset}"
+      else if acc.start?.isSome then
+        .error "Shape: duplicate 'start' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Shape: 'start' must have INT type"
+      else
+        parseOnnxShapeAttrsAux opset { acc with start? := some a.i } rest
+    | "end" =>
+      if opset < 15 then
+        .error s!"Shape: 'end' attribute requires opset >= 15, got {opset}"
+      else if acc.end?.isSome then
+        .error "Shape: duplicate 'end' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Shape: 'end' must have INT type"
+      else
+        parseOnnxShapeAttrsAux opset { acc with end? := some a.i } rest
+    | other =>
+      .error s!"Shape: unsupported attribute '{other}'"
+
+/-- Look up the static logical shape of tensor `name` in whichever namespace of `st` holds it. -/
+def lookupShapeInState (st : OnnxEvalState) (name : String) : Option (List Nat) :=
+  match onnxValEnvLookup st.env name with
+  | some tv => some tv.shape
+  | none =>
+    match onnxInt64EnvLookup st.int64Inits name with
+    | some s => some s.shape
+    | none =>
+      match onnxQuantInitLookup st.quantInits name with
+      | some q => some q.shape
+      | none =>
+        match onnxF32EnvLookup st.f32Inits name with
+        | some f => some f.shape
+        | none =>
+          match onnxDeqWeightLookup st.deqEnv name with
+          | some d => some d.shape
+          | none => none
+
+/-- Evaluate one ONNX `Shape` node (opset ≥ 1; opset ≥ 15 optional `start`/`end` attributes),
+    producing a 1D `INT64` tensor in `st.int64Inits`. -/
+def evalOnnxShape (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Shape expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxShapeAttrsAux opset {} nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some inShape := lookupShapeInState st inName
+    | throw s!"evalOnnxNode: unknown Shape input tensor '{inName}'"
+  let r : Int := (inShape.length : Int)
+  let sRaw := attrs.start?.getD 0
+  let sNorm := if sRaw < 0 then sRaw + r else sRaw
+  let startIdx := (clampSliceBound sNorm r).toNat
+  let eRaw := attrs.end?.getD r
+  let eNorm := if eRaw < 0 then eRaw + r else eRaw
+  let endIdx := (clampSliceBound eNorm r).toNat
+  let sliced : List Nat :=
+    if endIdx <= startIdx then []
+    else (inShape.drop startIdx).take (endIdx - startIdx)
+  let vals : Array Int := (sliced.map Int.ofNat).toArray
+  let spec : OnnxInt64InitSpec := {
+    name := outName
+    shape := [vals.size]
+    values := vals
+    valuesSize := by simp [shapeProd]
+  }
+  pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+
+/-- Evaluate one ONNX `Identity` node (opset ≥ 1), passing through whichever namespace holds
+    input 0 (`env`, `int64Inits`, `quantInits`, `f32Inits`, or `deqEnv`). -/
+def evalOnnxIdentity (st : OnnxEvalState) (nd : OnnxNode) : Except String OnnxEvalState := do
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Identity expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Identity expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if let some tv := onnxValEnvLookup st.env inName then
+    let fp16Inits' :=
+      match onnxFp16InitLookup st.fp16Inits inName with
+      | some sp => { sp with name := outName } :: st.fp16Inits
+      | none => st.fp16Inits
+    pure { st with env := (outName, tv) :: st.env, fp16Inits := fp16Inits' }
+  else if let some s := onnxInt64EnvLookup st.int64Inits inName then
+    pure { st with int64Inits := (outName, { s with name := outName }) :: st.int64Inits }
+  else if let some q := onnxQuantInitLookup st.quantInits inName then
+    pure { st with quantInits := (outName, { q with name := outName }) :: st.quantInits }
+  else if let some f := onnxF32EnvLookup st.f32Inits inName then
+    pure { st with f32Inits := (outName, { f with name := outName }) :: st.f32Inits }
+  else if let some d := onnxDeqWeightLookup st.deqEnv inName then
+    pure { st with deqEnv := (outName, d) :: st.deqEnv }
+  else
+    throw s!"evalOnnxNode: unknown Identity input tensor '{inName}'"
+
+/-- Parse and validate ONNX `Cast` attributes (`to` INT required; optional `saturate ∈ {0, 1}`
+    allowed only when `opset >= 19`), returning the target `TensorProto.DataType`. -/
+def parseOnnxCastTargetAttrAux (opset : Int) (to? : Option Int) (seenSat : Bool) :
+    List OnnxAttribute → Except String Int
+  | [] =>
+    match to? with
+    | some t => .ok t
+    | none => .error "Cast: missing required 'to' attribute"
+  | a :: rest =>
+    match a.name with
+    | "to" =>
+      if to?.isSome then
+        .error "Cast: duplicate 'to' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Cast: 'to' must have INT type"
+      else
+        parseOnnxCastTargetAttrAux opset (some a.i) seenSat rest
+    | "saturate" =>
+      if opset < 19 then
+        .error s!"Cast: 'saturate' attribute requires opset >= 19, got {opset}"
+      else if seenSat then
+        .error "Cast: duplicate 'saturate' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then
+        .error "Cast: 'saturate' must have INT type"
+      else if a.i != 0 && a.i != 1 then
+        .error s!"Cast: unsupported saturate={a.i} (expected 0 or 1)"
+      else
+        parseOnnxCastTargetAttrAux opset to? true rest
+    | other =>
+      .error s!"Cast: unsupported attribute '{other}'"
+
+/-- Evaluate one ONNX `Cast` node (opset ≥ 6), preserving `UINT8`/`UINT4 → INT64`
+    (`evalOnnxCastQuantToInt64`) and adding `INT64 → INT64` no-op, `FP16 → FP16` no-op, and
+    exact zero-`Float` IEEE-754 RNE `FLOAT32 → FP16` (`f32BitsToF16`). -/
+def evalOnnxCastExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: Cast requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Cast expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let toType ← parseOnnxCastTargetAttrAux opset none false nd.attributes.toList
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  if toType == (onnxInt64 : Int) then
+    if (onnxQuantInitLookup st.quantInits inName).isSome then
+      let int64Inits' ← evalOnnxCastQuantToInt64 opset st.int64Inits st.quantInits st.env st.deqEnv nd
+      pure { st with int64Inits := int64Inits' }
+    else if let some s := onnxInt64EnvLookup st.int64Inits inName then
+      pure { st with int64Inits := (outName, { s with name := outName }) :: st.int64Inits }
+    else
+      throw s!"evalOnnxNode: Cast to INT64 expects UINT8, UINT4, or INT64 input '{inName}'"
+  else if toType == (onnxFloat16 : Int) then
+    if let some tv := onnxValEnvLookup st.env inName then
+      let fp16Inits' :=
+        match onnxFp16InitLookup st.fp16Inits inName with
+        | some sp => { sp with name := outName } :: st.fp16Inits
+        | none => st.fp16Inits
+      pure { st with env := (outName, tv) :: st.env, fp16Inits := fp16Inits' }
+    else if let some fSpec := onnxF32EnvLookup st.f32Inits inName then
+      if !fSpec.shape.all (· > 0) then
+        throw s!"evalOnnxNode: Cast FLOAT32->FLOAT16 requires positive dims, got {fSpec.shape}"
+      let words := fSpec.bits.map f32BitsToF16
+      let tv : TensorVal UInt16 := {
+        shape := fSpec.shape
+        data := fun idx => words.getD idx.val 0x0000
+      }
+      let fp16Inits' := maybeRegisterFp16Init outName fSpec.shape words st.fp16Inits
+      pure { st with env := (outName, tv) :: st.env, fp16Inits := fp16Inits' }
+    else
+      throw s!"evalOnnxNode: Cast to FLOAT16 expects FLOAT32 or FLOAT16 input '{inName}'"
+  else
+    throw s!"evalOnnxNode: Cast unsupported target dtype to={toType} (only INT64=7 and FLOAT16=10 supported)"
+
+/-- NumPy / ONNX right-aligned broadcast shape inference allowing non-negative (including 0) dims
+    for static `INT64` shape tensors. -/
+def onnxBroadcastShapeNonNegAux : List Nat → List Nat → Option (List Nat)
+  | [], [] => some []
+  | a :: as, b :: bs =>
+    let d? :=
+      if a == b then some a
+      else if a == 1 then some b
+      else if b == 1 then some a
+      else none
+    match d?, onnxBroadcastShapeNonNegAux as bs with
+    | some d, some rest => some (d :: rest)
+    | _, _ => none
+  | _, _ => none
+
+/-- Compute right-aligned broadcast shape for two non-negative shapes. -/
+def onnxBroadcastShapeNonNeg? (a b : List Nat) : Option (List Nat) :=
+  let rank := max a.length b.length
+  let a' := List.replicate (rank - a.length) 1 ++ a
+  let b' := List.replicate (rank - b.length) 1 ++ b
+  onnxBroadcastShapeNonNegAux a' b'
+
+/-- Map output coordinates `outCoords` (of length `outRank`) to right-aligned input coordinates
+    for `inShape` (`inShape.length ≤ outRank`), clamping broadcast unit axes to `0`. -/
+def broadcastInCoords (inShape : List Nat) (outRank : Nat) (outCoords : List Nat) : List Nat :=
+  let off := outRank - inShape.length
+  (List.range inShape.length).map fun i =>
+    if inShape.getD i 0 == 1 then 0 else outCoords.getD (off + i) 0
+
+/-- Validate every signed index in `vals` against axis dimension `axDim` (allowing negative
+    indices `v ∈ [-axDim, axDim - 1]`) and return normalized `Nat` indices. -/
+def normalizeGatherIndicesAux (axDim : Nat) : List Int → Except String (List Nat)
+  | [] => .ok []
+  | v :: rest =>
+    let d : Int := (axDim : Int)
+    let vn := if v < 0 then v + d else v
+    if vn < 0 || vn >= d then
+      .error s!"Gather: index {v} out of range for axis dimension {axDim}"
+    else do
+      let tail ← normalizeGatherIndicesAux axDim rest
+      pure (vn.toNat :: tail)
+
+/-- Evaluate static `INT64` `Gather` (opset ≥ 1): arbitrary rank `≥ 1` `INT64` data and
+    arbitrary-rank `INT64` indices with optional `axis` (default `0`). -/
+def evalOnnxInt64Gather (st : OnnxEvalState) (nd : OnnxNode) : Except String OnnxEvalState := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Gather expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let rawAxis ← parseOnnxGatherAxisAux false 0 nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let idxName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some dataSpec := onnxInt64EnvLookup st.int64Inits dataName
+    | throw s!"evalOnnxNode: unknown INT64 Gather data tensor '{dataName}'"
+  let some idxSpec := onnxInt64EnvLookup st.int64Inits idxName
+    | throw s!"evalOnnxNode: INT64 Gather indices '{idxName}' must be a static INT64 tensor"
+  let rank := dataSpec.shape.length
+  if rank == 0 then
+    throw "evalOnnxNode: Gather does not support rank-0 data tensor"
+  let aNorm := if rawAxis < 0 then rawAxis + (rank : Int) else rawAxis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: Gather axis={rawAxis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  let axDim := dataSpec.shape.getD ax 0
+  let normIdxList ← normalizeGatherIndicesAux axDim idxSpec.values.toList
+  let normIdx := normIdxList.toArray
+  let preShape := dataSpec.shape.take ax
+  let postShape := dataSpec.shape.drop (ax + 1)
+  let outShape := preShape ++ idxSpec.shape ++ postShape
+  let idxSize := shapeProd idxSpec.shape
+  let postSize := shapeProd postShape
+  let axPostSize := axDim * postSize
+  let outVals : Array Int :=
+    Array.ofFn (n := shapeProd outShape) fun outIdx =>
+      if postSize == 0 || idxSize == 0 then 0
+      else
+        let postIdx := outIdx.val % postSize
+        let rem1 := outIdx.val / postSize
+        let idxFlat := rem1 % idxSize
+        let preIdx := rem1 / idxSize
+        let sel := normIdx.getD idxFlat 0
+        let inFlat := preIdx * axPostSize + sel * postSize + postIdx
+        dataSpec.values.getD inFlat 0
+  let spec : OnnxInt64InitSpec := {
+    name := outName
+    shape := outShape
+    values := outVals
+    valuesSize := Array.size_ofFn
+  }
+  pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+
+/-- Clamp `v` into `[lo, hi]` (for ONNX Slice-10 general positive and negative step bounds). -/
+def clampIntBounds (v lo hi : Int) : Int :=
+  if v < lo then lo else if v > hi then hi else v
+
+/-- Apply ONNX Slice-10 `(axis, start, end, step)` parameters with general non-zero steps
+    (positive or negative) onto per-axis `(start, step, outLen)` arrays for static `INT64` tensors. -/
+def applyOnnxInt64SliceSpecs (inShape : List Nat)
+    (startsArr stepsArr : Array Int) (lensArr : Array Nat) (seenAxes : List Nat) :
+    List Int → List Int → List Int → List Int →
+      Except String (Array Int × Array Int × Array Nat)
+  | [], [], [], [] => .ok (startsArr, stepsArr, lensArr)
+  | aRaw :: aRest, sRaw :: sRest, eRaw :: eRest, stepRaw :: stepRest => do
+    let rank := inShape.length
+    let aNorm := if aRaw < 0 then aRaw + (rank : Int) else aRaw
+    if aNorm < 0 || aNorm >= (rank : Int) then
+      throw s!"Slice: axis={aRaw} out of range for rank {rank}"
+    let ax := aNorm.toNat
+    if seenAxes.contains ax then
+      throw s!"Slice: duplicate axis {ax}"
+    if stepRaw == 0 then
+      throw s!"Slice: step=0 on axis {ax} is invalid"
+    let d : Int := (inShape.getD ax 0 : Int)
+    let s0 := if sRaw < 0 then sRaw + d else sRaw
+    let e0 := if eRaw < 0 then eRaw + d else eRaw
+    let (sClamped, outLen) :=
+      if stepRaw > 0 then
+        let s := clampIntBounds s0 0 d
+        let e := clampIntBounds e0 0 d
+        let len := if e <= s then 0 else ((e - s).toNat + stepRaw.toNat - 1) / stepRaw.toNat
+        (s, len)
+      else
+        let s := clampIntBounds s0 (-1) (d - 1)
+        let e := clampIntBounds e0 (-1) (d - 1)
+        let stAbs := (-stepRaw).toNat
+        let len := if s <= e then 0 else ((s - e).toNat + stAbs - 1) / stAbs
+        (s, len)
+    applyOnnxInt64SliceSpecs inShape
+      (startsArr.set! ax sClamped) (stepsArr.set! ax stepRaw) (lensArr.set! ax outLen)
+      (ax :: seenAxes) aRest sRest eRest stepRest
+  | _, _, _, _ =>
+    .error "Slice: mismatched starts/ends/axes/steps lengths"
+
+/-- Evaluate static `INT64` `Slice` (opset ≥ 10), supporting arbitrary non-zero positive or
+    negative steps. -/
+def evalOnnxInt64Slice (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 10 then
+    throw s!"evalOnnxNode: Slice requires opset >= 10, got {opset}"
+  if nd.inputs.size < 3 || nd.inputs.size > 5 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Slice expects 3..5 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Slice (opset >= 10) expects 0 attributes, got {nd.attributes.size}"
+  let dataName := nd.inputs[0]!
+  let startsName := nd.inputs[1]!
+  let endsName := nd.inputs[2]!
+  let outName := nd.outputs[0]!
+  let some dataSpec := onnxInt64EnvLookup st.int64Inits dataName
+    | throw s!"evalOnnxNode: unknown INT64 Slice data tensor '{dataName}'"
+  let starts ← lookupOnnxSliceInt64Param "starts" st.int64Inits startsName
+  let ends ← lookupOnnxSliceInt64Param "ends" st.int64Inits endsName
+  if starts.size != ends.size then
+    throw s!"evalOnnxNode: Slice starts length {starts.size} != ends length {ends.size}"
+  let m := starts.size
+  let rank := dataSpec.shape.length
+  if m > rank then
+    throw s!"evalOnnxNode: Slice starts length {m} exceeds input rank {rank}"
+  let axes ←
+    if nd.inputs.size >= 4 && !nd.inputs[3]!.isEmpty then
+      let a ← lookupOnnxSliceInt64Param "axes" st.int64Inits nd.inputs[3]!
+      if a.size != m then
+        throw s!"evalOnnxNode: Slice axes length {a.size} != starts length {m}"
+      pure a
+    else
+      pure ((List.range m).map Int.ofNat).toArray
+  let steps ←
+    if nd.inputs.size >= 5 && !nd.inputs[4]!.isEmpty then
+      let s ← lookupOnnxSliceInt64Param "steps" st.int64Inits nd.inputs[4]!
+      if s.size != m then
+        throw s!"evalOnnxNode: Slice steps length {s.size} != starts length {m}"
+      pure s
+    else
+      pure (Array.replicate m (1 : Int))
+  let (stArr, stepArr, lenArr) ←
+    applyOnnxInt64SliceSpecs dataSpec.shape
+      (Array.replicate rank (0 : Int)) (Array.replicate rank (1 : Int)) dataSpec.shape.toArray []
+      axes.toList starts.toList ends.toList steps.toList
+  let outShape := lenArr.toList
+  let outVals : Array Int :=
+    Array.ofFn (n := shapeProd outShape) fun outIdx =>
+      let outCoords := unflatten outShape outIdx.val
+      let inCoords := (List.range rank).map fun i =>
+        let s := stArr.getD i 0
+        let stp := stepArr.getD i 1
+        let c := outCoords.getD i 0
+        (s + (c : Int) * stp).toNat
+      dataSpec.values.getD (flatIndex dataSpec.shape inCoords) 0
+  let spec : OnnxInt64InitSpec := {
+    name := outName
+    shape := outShape
+    values := outVals
+    valuesSize := Array.size_ofFn
+  }
+  pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+
+/-- Parse optional INTS `axes` attribute for opset `< 13` `Unsqueeze` / `Squeeze`. -/
+def parseOnnxAxesAttrAux (opName : String) (axes? : Option (Array Int)) :
+    List OnnxAttribute → Except String (Option (Array Int))
+  | [] => .ok axes?
+  | a :: rest =>
+    if a.name == "axes" then
+      if axes?.isSome then .error s!"{opName}: duplicate 'axes' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error s!"{opName}: 'axes' must have INTS type"
+      else parseOnnxAxesAttrAux opName (some a.ints) rest
+    else
+      .error s!"{opName}: unsupported attribute '{a.name}'"
+
+/-- Resolve `Unsqueeze` `axes` across both opset `< 13` (`axes` attribute) and opset `≥ 13`
+    (`axes` 1D `INT64` input). -/
+def extractOnnxUnsqueezeAxes (opset : Int) (int64Inits : OnnxInt64InitMap) (nd : OnnxNode) :
+    Except String (Array Int) := do
+  if opset >= 13 then
+    if nd.inputs.size != 2 || nd.outputs.size != 1 then
+      throw s!"evalOnnxNode: Unsqueeze (opset >= 13) expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+    if !nd.attributes.isEmpty then
+      throw s!"evalOnnxNode: Unsqueeze (opset >= 13) expects 0 attributes, got {nd.attributes.size}"
+    let axesName := nd.inputs[1]!
+    let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+      | throw s!"evalOnnxNode: Unsqueeze axes input '{axesName}' must be a static INT64 tensor"
+    if axesSpec.shape.length != 1 then
+      throw s!"evalOnnxNode: Unsqueeze axes tensor '{axesName}' must be 1D, got shape {axesSpec.shape}"
+    pure axesSpec.values
+  else
+    if nd.inputs.size != 1 || nd.outputs.size != 1 then
+      throw s!"evalOnnxNode: Unsqueeze (opset < 13) expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+    match ← parseOnnxAxesAttrAux "Unsqueeze" none nd.attributes.toList with
+    | some ax => pure ax
+    | none => throw "evalOnnxNode: Unsqueeze (opset < 13) missing required 'axes' attribute"
+
+/-- Resolve optional `Squeeze` `axes` across both opset `< 13` (optional `axes` attribute) and
+    opset `≥ 13` (optional `axes` 1D `INT64` input). -/
+def extractOnnxSqueezeAxes (opset : Int) (int64Inits : OnnxInt64InitMap) (nd : OnnxNode) :
+    Except String (Option (Array Int)) := do
+  if opset >= 13 then
+    if (nd.inputs.size != 1 && nd.inputs.size != 2) || nd.outputs.size != 1 then
+      throw s!"evalOnnxNode: Squeeze (opset >= 13) expects 1 or 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+    if !nd.attributes.isEmpty then
+      throw s!"evalOnnxNode: Squeeze (opset >= 13) expects 0 attributes, got {nd.attributes.size}"
+    if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let axesName := nd.inputs[1]!
+      let some axesSpec := onnxInt64EnvLookup int64Inits axesName
+        | throw s!"evalOnnxNode: Squeeze axes input '{axesName}' must be a static INT64 tensor"
+      if axesSpec.shape.length != 1 then
+        throw s!"evalOnnxNode: Squeeze axes tensor '{axesName}' must be 1D, got shape {axesSpec.shape}"
+      pure (some axesSpec.values)
+    else
+      pure none
+  else
+    if nd.inputs.size != 1 || nd.outputs.size != 1 then
+      throw s!"evalOnnxNode: Squeeze (opset < 13) expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+    parseOnnxAxesAttrAux "Squeeze" none nd.attributes.toList
+
+/-- Evaluate static `INT64` `Unsqueeze` (opset ≥ 13 `axes` input or opset `< 13` `axes` attr). -/
+def evalOnnxInt64Unsqueeze (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  let axesVals ← extractOnnxUnsqueezeAxes opset st.int64Inits nd
+  if axesVals.isEmpty then
+    throw "evalOnnxNode: Unsqueeze axes must be non-empty"
+  let dataName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some dataSpec := onnxInt64EnvLookup st.int64Inits dataName
+    | throw s!"evalOnnxNode: unknown INT64 Unsqueeze input '{dataName}'"
+  let outRank := dataSpec.shape.length + axesVals.size
+  let sortedAxes ← normalizeSortUniqueAxesAux "Unsqueeze" outRank [] axesVals.toList
+  let outShape := insertUnitAxesAux 0 sortedAxes outRank dataSpec.shape
+  if hSz : dataSpec.values.size = shapeProd outShape then
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := outShape
+      values := dataSpec.values
+      valuesSize := hSz
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+  else
+    throw s!"evalOnnxNode: INT64 Unsqueeze element count mismatch {dataSpec.shape} -> {outShape}"
+
+/-- Evaluate static `INT64` `Squeeze` (opset ≥ 13 optional `axes` input or opset `< 13` optional
+    `axes` attr). -/
+def evalOnnxInt64Squeeze (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  let axesVals? ← extractOnnxSqueezeAxes opset st.int64Inits nd
+  let dataName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some dataSpec := onnxInt64EnvLookup st.int64Inits dataName
+    | throw s!"evalOnnxNode: unknown INT64 Squeeze input '{dataName}'"
+  let outShape ←
+    match axesVals? with
+    | some axesVals =>
+      if axesVals.isEmpty then
+        throw "evalOnnxNode: Squeeze axes must be non-empty"
+      let sortedAxes ← normalizeSortUniqueAxesAux "Squeeze" dataSpec.shape.length [] axesVals.toList
+      if !sortedAxes.all (fun a => dataSpec.shape.getD a 0 == 1) then
+        throw s!"evalOnnxNode: Squeeze cannot squeeze non-unit axis in shape {dataSpec.shape} with axes {sortedAxes}"
+      pure (dropAxesFromShapeAux 0 sortedAxes dataSpec.shape)
+    | none =>
+      pure (dataSpec.shape.filter (· != 1))
+  if hSz : dataSpec.values.size = shapeProd outShape then
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := outShape
+      values := dataSpec.values
+      valuesSize := hSz
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+  else
+    throw s!"evalOnnxNode: INT64 Squeeze element count mismatch {dataSpec.shape} -> {outShape}"
+
+/-- Resolve raw signed ONNX `Reshape` target dimensions for static `INT64` tensors (honoring
+    `allowzero ∈ {0, 1}`, `0`-copy when `allowzero = 0`, and at most one `-1` inferred dim,
+    including empty 0-element shape tensors). -/
+def resolveOnnxInt64ReshapeDimsAux (allowZero : Nat) (inShape : List Nat) (idx : Nat)
+    (negOneIdx? : Option Nat) (knownProd : Nat) (accRev : List Nat) :
+    List Int → Except String (List Nat × Option Nat × Nat)
+  | [] => .ok (accRev.reverse, negOneIdx?, knownProd)
+  | d :: rest =>
+    if d < -1 then
+      .error s!"Reshape: invalid negative target dimension {d}"
+    else if d == -1 then
+      if negOneIdx?.isSome then
+        .error "Reshape: at most one -1 dimension is allowed"
+      else
+        resolveOnnxInt64ReshapeDimsAux allowZero inShape (idx + 1) (some idx) knownProd (0 :: accRev) rest
+    else if d == 0 then
+      if allowZero == 0 then
+        if idx < inShape.length then
+          let cp := inShape.getD idx 0
+          resolveOnnxInt64ReshapeDimsAux allowZero inShape (idx + 1) negOneIdx? (knownProd * cp) (cp :: accRev) rest
+        else
+          .error s!"Reshape: 0-copy dimension at index {idx} out of bounds for input rank {inShape.length}"
+      else
+        resolveOnnxInt64ReshapeDimsAux allowZero inShape (idx + 1) negOneIdx? 0 (0 :: accRev) rest
+    else
+      let dn := d.toNat
+      resolveOnnxInt64ReshapeDimsAux allowZero inShape (idx + 1) negOneIdx? (knownProd * dn) (dn :: accRev) rest
+
+/-- Fail-closed upper bound on elements materialized into static `Array`-backed tensors
+    (`INT64` shape/arithmetic tensors, `FLOAT32` `ConstantOfShape`, and static FP16 init tables). -/
+def maxStaticMaterializedElems : Nat := 16777216
+
+/-- Parse opset-gated ONNX `Reshape` attributes (`allowzero ∈ {0, 1}`, permitted only for
+    `opset >= 14`). -/
+def parseOnnxReshapeAllowZeroOpsetAux (opset : Int) (seen : Bool) (allowZero : Nat) :
+    List OnnxAttribute → Except String Nat
+  | [] => .ok allowZero
+  | a :: rest =>
+    if a.name == "allowzero" then
+      if opset < 14 then .error s!"Reshape: 'allowzero' attribute requires opset >= 14, got {opset}"
+      else if seen then .error "Reshape: duplicate 'allowzero' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Reshape: 'allowzero' must have INT type"
+      else if a.i != 0 && a.i != 1 then
+        .error s!"Reshape: unsupported allowzero={a.i} (expected 0 or 1)"
+      else parseOnnxReshapeAllowZeroOpsetAux opset true a.i.toNat rest
+    else
+      .error s!"Reshape: unsupported attribute '{a.name}'"
+
+/-- Evaluate static `INT64` `Reshape` (opset ≥ 5), honoring `-1`, `0`, and opset `≥ 14` `allowzero`. -/
+def evalOnnxInt64Reshape (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 5 then
+    throw s!"evalOnnxNode: Reshape requires opset >= 5, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Reshape expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let allowZero ← parseOnnxReshapeAllowZeroOpsetAux opset false 0 nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let shapeName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some dataSpec := onnxInt64EnvLookup st.int64Inits dataName
+    | throw s!"evalOnnxNode: unknown INT64 Reshape data tensor '{dataName}'"
+  let some shapeSpec := onnxInt64EnvLookup st.int64Inits shapeName
+    | throw s!"evalOnnxNode: Reshape shape input '{shapeName}' must be a static INT64 tensor"
+  if shapeSpec.shape.length != 1 then
+    throw s!"evalOnnxNode: Reshape shape tensor '{shapeName}' must be 1D, got shape {shapeSpec.shape}"
+  let (rawResolved, negOneIdx?, knownProd) ←
+    resolveOnnxInt64ReshapeDimsAux allowZero dataSpec.shape 0 none 1 [] shapeSpec.values.toList
+  let totalIn := shapeProd dataSpec.shape
+  let outShape ←
+    match negOneIdx? with
+    | none => pure rawResolved
+    | some p =>
+      if knownProd == 0 || totalIn % knownProd != 0 then
+        throw s!"evalOnnxNode: INT64 Reshape cannot infer -1 dimension (totalIn={totalIn}, knownProd={knownProd})"
+      pure (rawResolved.set p (totalIn / knownProd))
+  if hSz : dataSpec.values.size = shapeProd outShape then
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := outShape
+      values := dataSpec.values
+      valuesSize := hSz
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+  else
+    throw s!"evalOnnxNode: INT64 Reshape element count mismatch {dataSpec.shape} ({totalIn}) -> {outShape} ({shapeProd outShape})"
+
+/-- Look up a list of static `INT64` tensors in `int64Inits`. -/
+def lookupOnnxInt64Inputs (opName : String) (int64Inits : OnnxInt64InitMap) :
+    List String → Except String (List OnnxInt64InitSpec)
+  | [] => .ok []
+  | name :: rest => do
+    let some t := onnxInt64EnvLookup int64Inits name
+      | throw s!"evalOnnxNode: unknown INT64 {opName} input tensor '{name}'"
+    let tail ← lookupOnnxInt64Inputs opName int64Inits rest
+    pure (t :: tail)
+
+/-- Locate which `OnnxInt64InitSpec` chunk and local axis offset correspond to `coord` along `axis`. -/
+def concatInt64Lookup (axis : Nat) : List OnnxInt64InitSpec → Nat → Option (OnnxInt64InitSpec × Nat)
+  | [], _ => none
+  | t :: ts, coord =>
+    let d := t.shape.getD axis 0
+    if coord < d then some (t, coord)
+    else concatInt64Lookup axis ts (coord - d)
+
+/-- Evaluate static `INT64` `Concat` across `≥ 1` `INT64` inputs along normalized `axis`. -/
+def evalOnnxInt64Concat (st : OnnxEvalState) (nd : OnnxNode) : Except String OnnxEvalState := do
+  if nd.inputs.isEmpty || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Concat expects >= 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let rawAxis ← parseOnnxConcatAxisAux none nd.attributes.toList
+  let outName := nd.outputs[0]!
+  let ts ← lookupOnnxInt64Inputs "Concat" st.int64Inits nd.inputs.toList
+  match ts with
+  | [] => throw "evalOnnxNode: Concat expects >= 1 input"
+  | t0 :: _ =>
+    let rank := t0.shape.length
+    if rank == 0 then
+      throw "evalOnnxNode: Concat does not support rank-0 inputs"
+    let normAxis := if rawAxis < 0 then rawAxis + (rank : Int) else rawAxis
+    if normAxis < 0 || normAxis >= (rank : Int) then
+      throw s!"evalOnnxNode: Concat axis={rawAxis} out of range for rank {rank}"
+    let ax := normAxis.toNat
+    let compat := ts.all fun t =>
+      t.shape.length == rank &&
+      (List.range rank).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0
+    if !compat then
+      throw s!"evalOnnxNode: INT64 Concat incompatible shapes {ts.map (·.shape)} for axis={rawAxis}"
+    let sumAxis := ts.foldl (fun acc t => acc + t.shape.getD ax 0) 0
+    let outShape := (List.range rank).map fun i => if i == ax then sumAxis else t0.shape.getD i 0
+    let outVals : Array Int :=
+      Array.ofFn (n := shapeProd outShape) fun outIdx =>
+        let outCoords := unflatten outShape outIdx.val
+        let axCoord := outCoords.getD ax 0
+        match concatInt64Lookup ax ts axCoord with
+        | some (src, localAx) =>
+          let inCoords := (List.range rank).map fun i =>
+            if i == ax then localAx else outCoords.getD i 0
+          src.values.getD (flatIndex src.shape inCoords) 0
+        | none => 0
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := outShape
+      values := outVals
+      valuesSize := Array.size_ofFn
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+
+/-- Supported static `INT64` elementwise binary arithmetic operations. -/
+inductive OnnxInt64BinOp where
+  | add
+  | sub
+  | mul
+  | div
+  deriving Repr, BEq, DecidableEq
+
+/-- Evaluate elementwise static `INT64` `Add`/`Sub`/`Mul`/`Div` with NumPy right-aligned
+    broadcasting (`Div` uses truncating-toward-zero `Int.tdiv`, rejecting division by 0). -/
+def evalOnnxInt64Binary (opName : String) (op : OnnxInt64BinOp) (st : OnnxEvalState)
+    (nd : OnnxNode) : Except String OnnxEvalState := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: {opName} expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: {opName} expects 0 attributes, got {nd.attributes.size}"
+  let lhsName := nd.inputs[0]!
+  let rhsName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some lhs := onnxInt64EnvLookup st.int64Inits lhsName
+    | throw s!"evalOnnxNode: unknown INT64 {opName} lhs tensor '{lhsName}'"
+  let some rhs := onnxInt64EnvLookup st.int64Inits rhsName
+    | throw s!"evalOnnxNode: unknown INT64 {opName} rhs tensor '{rhsName}'"
+  let some outShape := onnxBroadcastShapeNonNeg? lhs.shape rhs.shape
+    | throw s!"evalOnnxNode: INT64 {opName} incompatible broadcast shapes {lhs.shape} and {rhs.shape}"
+  let outRank := outShape.length
+  let nOut := shapeProd outShape
+  if nOut > maxStaticMaterializedElems then
+    throw s!"evalOnnxNode: INT64 {opName} output size {nOut} exceeds maxStaticMaterializedElems ({maxStaticMaterializedElems})"
+  if op == .div && nOut > 0 then
+    let hasZero := (List.range nOut).any fun i =>
+      let outCoords := unflatten outShape i
+      let rhsCoords := broadcastInCoords rhs.shape outRank outCoords
+      rhs.values.getD (flatIndex rhs.shape rhsCoords) 0 == 0
+    if hasZero then
+      throw "evalOnnxNode: INT64 Div division by zero"
+  let outVals : Array Int :=
+    Array.ofFn (n := nOut) fun outIdx =>
+      let outCoords := unflatten outShape outIdx.val
+      let lhsCoords := broadcastInCoords lhs.shape outRank outCoords
+      let rhsCoords := broadcastInCoords rhs.shape outRank outCoords
+      let a := lhs.values.getD (flatIndex lhs.shape lhsCoords) 0
+      let b := rhs.values.getD (flatIndex rhs.shape rhsCoords) 0
+      match op with
+      | .add => a + b
+      | .sub => a - b
+      | .mul => a * b
+      | .div => Int.tdiv a b
+  let spec : OnnxInt64InitSpec := {
+    name := outName
+    shape := outShape
+    values := outVals
+    valuesSize := Array.size_ofFn
+  }
+  pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+
+/-- Parse optional TENSOR `value` attribute for ONNX `ConstantOfShape`. -/
+def parseOnnxConstOfShapeAttrAux (val? : Option OnnxTensor) :
+    List OnnxAttribute → Except String (Option OnnxTensor)
+  | [] => .ok val?
+  | a :: rest =>
+    if a.name == "value" then
+      if val?.isSome then .error "ConstantOfShape: duplicate 'value' attribute"
+      else if a.attrType != 0 && a.attrType != 4 then .error "ConstantOfShape: 'value' must have TENSOR type"
+      else match a.t with
+        | some t => parseOnnxConstOfShapeAttrAux (some t) rest
+        | none => .error "ConstantOfShape: 'value' attribute missing tensor payload"
+    else
+      .error s!"ConstantOfShape: unsupported attribute '{a.name}'"
+
+/-- Evaluate one ONNX `ConstantOfShape` node (opset ≥ 9, 1D non-negative `INT64` shape input,
+    optional 1-element `value` TensorProto attr defaulting to scalar `FLOAT32` `0.0f` =
+    `0x00000000 : UInt32`). Supports `INT64` fill → `int64Inits`, `FLOAT16` fill → `env`, and
+    `FLOAT32` (including omitted default) fill → `f32Inits`. -/
+def evalOnnxConstantOfShape (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 9 then
+    throw s!"evalOnnxNode: ConstantOfShape requires opset >= 9, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: ConstantOfShape expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let valAttr? ← parseOnnxConstOfShapeAttrAux none nd.attributes.toList
+  let shapeName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some shapeSpec := onnxInt64EnvLookup st.int64Inits shapeName
+    | throw s!"evalOnnxNode: ConstantOfShape input '{shapeName}' must be a static INT64 tensor"
+  if shapeSpec.shape.length != 1 then
+    throw s!"evalOnnxNode: ConstantOfShape input '{shapeName}' must be 1D, got shape {shapeSpec.shape}"
+  let outShape ←
+    match parseNonNegInitDims shapeSpec.values.toList with
+    | .ok s => pure s
+    | .error e => throw s!"evalOnnxNode: ConstantOfShape invalid target shape: {e}"
+  let nOut := shapeProd outShape
+  match valAttr? with
+  | none =>
+    if !outShape.all (· > 0) then
+      throw s!"evalOnnxNode: ConstantOfShape default FLOAT32 fill requires positive dims, got {outShape}"
+    if nOut > maxStaticMaterializedElems then
+      throw s!"evalOnnxNode: ConstantOfShape output size {nOut} exceeds maxStaticMaterializedElems ({maxStaticMaterializedElems})"
+    let outBits := Array.replicate nOut (0 : UInt32)
+    let spec : OnnxF32InitSpec := {
+      name := outName
+      shape := outShape
+      bits := outBits
+      bitsSize := by simp [outBits, nOut]
+    }
+    pure { st with f32Inits := (outName, spec) :: st.f32Inits }
+  | some t =>
+    let tNamed : OnnxTensor := { t with name := outName }
+    if t.dataType == onnxInt64 then
+      let (vSh, vals) ← parseOnnxInt64TensorPayload tNamed
+      if shapeProd vSh != 1 || vals.size != 1 then
+        throw s!"evalOnnxNode: ConstantOfShape INT64 'value' must have 1 element, got shape {vSh}"
+      if nOut > maxStaticMaterializedElems then
+        throw s!"evalOnnxNode: ConstantOfShape output size {nOut} exceeds maxStaticMaterializedElems ({maxStaticMaterializedElems})"
+      let fillVal := vals.getD 0 0
+      let outVals := Array.replicate nOut fillVal
+      let spec : OnnxInt64InitSpec := {
+        name := outName
+        shape := outShape
+        values := outVals
+        valuesSize := by simp [outVals, nOut]
+      }
+      pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+    else if t.dataType == onnxFloat16 then
+      if !outShape.all (· > 0) then
+        throw s!"evalOnnxNode: ConstantOfShape FP16 fill requires positive dims, got {outShape}"
+      let vSpec ← parseOnnxInitSpec tNamed
+      if shapeProd vSpec.shape != 1 then
+        throw s!"evalOnnxNode: ConstantOfShape FP16 'value' must have 1 element, got shape {vSpec.shape}"
+      let fillWord := (f16BytesToWords vSpec.fp16Bytes).getD 0 0x0000
+      let tv := mkConstFp16TensorVal outShape fillWord
+      let fp16Inits' :=
+        if outShape.length <= 4 && nOut <= maxStaticMaterializedElems then
+          maybeRegisterFp16Init outName outShape (Array.replicate nOut fillWord) st.fp16Inits
+        else
+          st.fp16Inits
+      pure { st with env := (outName, tv) :: st.env, fp16Inits := fp16Inits' }
+    else if t.dataType == onnxFloat32 then
+      if !outShape.all (· > 0) then
+        throw s!"evalOnnxNode: ConstantOfShape FLOAT32 fill requires positive dims, got {outShape}"
+      let (vSh, bits) ← parseOnnxF32TensorPayload tNamed
+      if shapeProd vSh != 1 || bits.size != 1 then
+        throw s!"evalOnnxNode: ConstantOfShape FLOAT32 'value' must have 1 element, got shape {vSh}"
+      if nOut > maxStaticMaterializedElems then
+        throw s!"evalOnnxNode: ConstantOfShape output size {nOut} exceeds maxStaticMaterializedElems ({maxStaticMaterializedElems})"
+      let fillBits := bits.getD 0 0
+      let outBits := Array.replicate nOut fillBits
+      let spec : OnnxF32InitSpec := {
+        name := outName
+        shape := outShape
+        bits := outBits
+        bitsSize := by simp [outBits, nOut]
+      }
+      pure { st with f32Inits := (outName, spec) :: st.f32Inits }
+    else
+      throw s!"evalOnnxNode: ConstantOfShape unsupported value data_type {t.dataType}"
+
+/-- Evaluate one ONNX `Expand` node (opset ≥ 8) over either static `INT64` tensors (into
+    `st.int64Inits`) or FP16 tensors of arbitrary rank (into `st.env`) via exact NumPy
+    right-aligned broadcast expansion. -/
+def evalOnnxExpand (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 8 then
+    throw s!"evalOnnxNode: Expand requires opset >= 8, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Expand expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Expand expects 0 attributes, got {nd.attributes.size}"
+  let dataName := nd.inputs[0]!
+  let shapeName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some shapeSpec := onnxInt64EnvLookup st.int64Inits shapeName
+    | throw s!"evalOnnxNode: Expand shape input '{shapeName}' must be a static INT64 tensor"
+  if shapeSpec.shape.length != 1 then
+    throw s!"evalOnnxNode: Expand shape tensor '{shapeName}' must be 1D, got shape {shapeSpec.shape}"
+  if let some dataSpec := onnxInt64EnvLookup st.int64Inits dataName then
+    let targetShape ←
+      match parseNonNegInitDims shapeSpec.values.toList with
+      | .ok s => pure s
+      | .error e => throw s!"evalOnnxNode: Expand invalid target shape: {e}"
+    let some outShape := onnxBroadcastShapeNonNeg? dataSpec.shape targetShape
+      | throw s!"evalOnnxNode: INT64 Expand incompatible shapes {dataSpec.shape} and {targetShape}"
+    let nOut := shapeProd outShape
+    if nOut > maxStaticMaterializedElems then
+      throw s!"evalOnnxNode: INT64 Expand output size {nOut} exceeds maxStaticMaterializedElems ({maxStaticMaterializedElems})"
+    let outRank := outShape.length
+    let outVals : Array Int :=
+      Array.ofFn (n := nOut) fun outIdx =>
+        let outCoords := unflatten outShape outIdx.val
+        let inCoords := broadcastInCoords dataSpec.shape outRank outCoords
+        dataSpec.values.getD (flatIndex dataSpec.shape inCoords) 0
+    let spec : OnnxInt64InitSpec := {
+      name := outName
+      shape := outShape
+      values := outVals
+      valuesSize := Array.size_ofFn
+    }
+    pure { st with int64Inits := (outName, spec) :: st.int64Inits }
+  else if let some x := onnxValEnvLookup st.env dataName then
+    let targetShape ←
+      match parseStaticInitDims shapeSpec.values.toList with
+      | .ok s => pure s
+      | .error e => throw s!"evalOnnxNode: Expand FP16 invalid target shape: {e}"
+    let some outShape := onnxBroadcastShape? x.shape targetShape
+      | throw s!"evalOnnxNode: Expand FP16 incompatible shapes {x.shape} and {targetShape}"
+    if outShape.isEmpty then
+      throw "evalOnnxNode: Expand FP16 requires output rank >= 1"
+    let nIn := shapeProd x.shape
+    if hPos : 0 < nIn then
+      let outRank := outShape.length
+      let y : TensorVal UInt16 := {
+        shape := outShape
+        data := fun outIdx =>
+          let outCoords := unflatten outShape outIdx.val
+          let inCoords := broadcastInCoords x.shape outRank outCoords
+          let fIdx := flatIndex x.shape inCoords
+          if hlt : fIdx < nIn then x.data ⟨fIdx, hlt⟩ else x.data ⟨0, hPos⟩
+      }
+      pure { st with env := (outName, y) :: st.env }
+    else
+      throw s!"evalOnnxNode: Expand FP16 empty input shape {x.shape}"
+  else
+    throw s!"evalOnnxNode: unknown Expand input tensor '{dataName}'"
+
+/-- Evaluate one ONNX `Erf` node (opset ≥ 9, 1 input `[X]`, 1 output `[Y]`, 0 attributes) via
+    exact ANE NE LUT FP16 semantics (`evalOnnxCoreLutTensor "Erf" (.lut .erf)`). -/
+def evalOnnxErf (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 9 then
+    throw s!"evalOnnxNode: Erf requires opset >= 9, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Erf expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Erf expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Erf input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Erf" (.lut .erf) x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `Pow` node (opset ≥ 7, 2 inputs `[X, Y]`, 1 output `[Z]`, 0 attributes) for
+    scalar (rank-0 or 1-element) FP16 exponents `Y ∈ {2.0, 1.0, 0.5, -0.5, -1.0, 3.0}`. -/
+def evalOnnxPow (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 7 then
+    throw s!"evalOnnxNode: Pow requires opset >= 7, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Pow expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Pow expects 0 attributes, got {nd.attributes.size}"
+  let xName := nd.inputs[0]!
+  let yName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env xName
+    | throw s!"evalOnnxNode: unknown Pow input tensor '{xName}'"
+  let some expTv := onnxValEnvLookup st.env yName
+    | throw s!"evalOnnxNode: unknown Pow exponent tensor '{yName}'"
+  if hProd : shapeProd expTv.shape = 1 then
+    if onnxBroadcastShape? x.shape expTv.shape != some x.shape then
+      throw s!"evalOnnxNode: Pow exponent shape {expTv.shape} does not broadcast onto {x.shape}"
+    let expWord := expTv.data ⟨0, by rw [hProd]; exact Nat.zero_lt_one⟩
+    let z ←
+      if expWord == 0x4000 then -- 2.0
+        evalOnnxCoreUnaryTensor "Pow" .square x
+      else if expWord == 0x3c00 then -- 1.0
+        pure x
+      else if expWord == 0x3800 then -- 0.5
+        evalOnnxCoreLutTensor "Pow" (.lut .sqrt) x
+      else if expWord == 0xb800 then -- -0.5
+        evalOnnxCoreLutTensor "Pow" (.lut (.rsqrt 0.0)) x
+      else if expWord == 0xbc00 then -- -1.0
+        evalOnnxCoreLutTensor "Pow" (.lut .inverse) x
+      else if expWord == 0x4200 then -- 3.0
+        let sq ← evalOnnxCoreUnaryTensor "Pow" .square x
+        evalOnnxCoreBinaryTensor "Pow" .mul sq x
+      else
+        throw s!"evalOnnxNode: Pow unsupported FP16 exponent word {expWord}"
+    pure { st with env := (outName, z) :: st.env }
+  else
+    throw s!"evalOnnxNode: Pow exponent '{yName}' must be a scalar or 1-element FP16 tensor, got shape {expTv.shape}"
+
+/-- Evaluate one ONNX activation `Gather` node (opset ≥ 1) on an arbitrary-rank (`≥ 1`) FP16
+    tensor `X` in `st.env` with scalar (`[]`) or 1D (`[K]`) static `INT64` `indices` in
+    `st.int64Inits` and optional `axis` (default `0`, negative axis and negative index normalized). -/
+def evalOnnxGatherAct (st : OnnxEvalState) (nd : OnnxNode) : Except String OnnxEvalState := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Gather expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let rawAxis ← parseOnnxGatherAxisAux false 0 nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let idxName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env dataName
+    | throw s!"evalOnnxNode: unknown Gather data tensor '{dataName}'"
+  let some idxSpec := onnxInt64EnvLookup st.int64Inits idxName
+    | throw s!"evalOnnxNode: Gather indices '{idxName}' must be a static INT64 tensor"
+  if idxSpec.shape.length > 1 then
+    throw s!"evalOnnxNode: activation Gather expects scalar or 1D indices, got shape {idxSpec.shape}"
+  let rank := x.shape.length
+  if rank == 0 then
+    throw "evalOnnxNode: Gather does not support rank-0 data tensor"
+  let aNorm := if rawAxis < 0 then rawAxis + (rank : Int) else rawAxis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: Gather axis={rawAxis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  let axDim := x.shape.getD ax 0
+  let normIdxList ← normalizeGatherIndicesAux axDim idxSpec.values.toList
+  let normIdx := normIdxList.toArray
+  let preShape := x.shape.take ax
+  let postShape := x.shape.drop (ax + 1)
+  let outShape := preShape ++ idxSpec.shape ++ postShape
+  if !outShape.all (· > 0) then
+    throw s!"evalOnnxNode: activation Gather produced non-positive output shape {outShape}"
+  let idxSize := shapeProd idxSpec.shape
+  let postSize := shapeProd postShape
+  let axPostSize := axDim * postSize
+  let nIn := shapeProd x.shape
+  if hPos : 0 < nIn then
+    let y : TensorVal UInt16 := {
+      shape := outShape
+      data := fun outIdx =>
+        if postSize == 0 || idxSize == 0 then x.data ⟨0, hPos⟩
+        else
+          let postIdx := outIdx.val % postSize
+          let rem1 := outIdx.val / postSize
+          let idxFlat := rem1 % idxSize
+          let preIdx := rem1 / idxSize
+          let sel := normIdx.getD idxFlat 0
+          let inFlat := preIdx * axPostSize + sel * postSize + postIdx
+          if hlt : inFlat < nIn then x.data ⟨inFlat, hlt⟩ else x.data ⟨0, hPos⟩
+    }
+    pure { st with env := (outName, y) :: st.env }
+  else
+    throw s!"evalOnnxNode: activation Gather empty data shape {x.shape}"
+
+/-- Unified extended `Gather` dispatch:
+    1. `INT64` data in `int64Inits` → static `INT64` `Gather` into `int64Inits`.
+    2. Scalar (`[]`) or 1D (`[K]`) `INT64` indices + FP16 data in `env` → activation `Gather`
+       into `env`.
+    3. Otherwise (2D/3D/4D `INT64` weight indices) → palettized `Gather` (`evalOnnxGatherPal`)
+       into `deqEnv`. -/
+def evalOnnxGatherExtended (st : OnnxEvalState) (nd : OnnxNode) : Except String OnnxEvalState := do
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Gather expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let dataName := nd.inputs[0]!
+  let idxName := nd.inputs[1]!
+  if (onnxInt64EnvLookup st.int64Inits dataName).isSome then
+    evalOnnxInt64Gather st nd
+  else if let some idxSpec := onnxInt64EnvLookup st.int64Inits idxName then
+    if idxSpec.shape.length <= 1 then
+      evalOnnxGatherAct st nd
+    else
+      let deqEnv' ← evalOnnxGatherPal st.fp16Inits st.int64Inits st.quantInits st.env st.deqEnv nd
+      pure { st with deqEnv := deqEnv' }
+  else
+    let deqEnv' ← evalOnnxGatherPal st.fp16Inits st.int64Inits st.quantInits st.env st.deqEnv nd
+    pure { st with deqEnv := deqEnv' }
+
+/-- Map a supported power-of-two patchify kernel/stride size `2^m` (`m ∈ {2, 3, 4}`) to `some m`. -/
+def patchifyStagesOfKernel? : Nat → Option Nat
+  | 4 => some 2
+  | 8 => some 3
+  | 16 => some 4
+  | _ => none
+
+/-- Exact bit-exact one-hot `2×2` stride-2 channel-packing weight of shape `[4 * cIn, cIn, 2, 2]`:
+    `P[co, ci, ky, kx] = 1.0 (0x3c00)` iff `co = ci * 4 + ky * 2 + kx`, else `+0.0 (0x0000)`. -/
+def mkPatchifyPackWeight (cIn : Nat) : TensorVal UInt16 :=
+  {
+    shape := [4 * cIn, cIn, 2, 2]
+    data := fun idx =>
+      let kIdx := idx.val % 4
+      let rem1 := idx.val / 4
+      let ci := rem1 % cIn
+      let co := rem1 / cIn
+      if co == ci * 4 + kIdx then 0x3c00 else 0x0000
+  }
+
+/-- Run `remStages` sequential one-hot `2×2` stride-2 `evalCoreConvVal` channel-packing stages
+    (`C_s → 4 * C_s`, `(H_s, W_s) → (H_s / 2, W_s / 2)`, `bias = none`). -/
+def runPatchifyPackStages : Nat → TensorVal UInt16 → Except String (TensorVal UInt16)
+  | 0, cur => .ok cur
+  | s + 1, cur =>
+    match cur.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h < 2 || w < 2 || h % 2 != 0 || w % 2 != 0 then
+        .error s!"evalOnnxNode: Conv patchify pack stage invalid shape {cur.shape}"
+      else
+        let cNext := 4 * c
+        let hNext := h / 2
+        let wNext := w / 2
+        if cNext > 65535 then
+          .error s!"evalOnnxNode: Conv patchify packed channels {cNext} exceed 65535"
+        else
+          let pW := mkPatchifyPackWeight c
+          let outTy : TensorType := { shape := #[1, cNext, hNext, wNext], dtype := .fp16 }
+          match evalCoreConvVal 2 2 2 2 #[0, 0, 0, 0] 1 .none cur pW none outTy with
+          | some [next] => runPatchifyPackStages s next
+          | _ => .error s!"evalOnnxNode: Conv patchify pack stage failed for {cur.shape} -> [1, {cNext}, {hNext}, {wNext}]"
+    | other =>
+      .error s!"evalOnnxNode: Conv patchify pack stage expected 4D shape, got {other}"
+
+/-- Decode `(packedCi, ky, kx)` after `packStages = m - 1` one-hot `2×2 s=2` packing stages into
+    the exact original `(origCi, dy, dx)` coordinates of the `[Cout, Cin, 2^m, 2^m]` kernel. -/
+def decodePatchifyWeightCoords : Nat → Nat → Nat → Nat → Nat × Nat × Nat
+  | 0, c, dy, dx => (c, dy, dx)
+  | s + 1, c, dy, dx =>
+    let q := c % 4
+    let a := q / 2
+    let b := q % 2
+    decodePatchifyWeightCoords s (c / 4) (dy * 2 + a) (dx * 2 + b)
+
+/-- Construct the exact bit-reversed `[Cout, Cin * 4^(m-1), 2, 2]` final-stage `2×2 s=2` kernel
+    from a `[Cout, Cin, 2^m, 2^m]` patchify weight `w`. -/
+def mkPatchifyFinalWeight (packStages cout cin k : Nat) (w : TensorVal UInt16)
+    (hPos : 0 < shapeProd w.shape) : TensorVal UInt16 :=
+  let cinPacked := cin * (4 ^ packStages)
+  {
+    shape := [cout, cinPacked, 2, 2]
+    data := fun idx =>
+      let kIdx := idx.val % 4
+      let ky := kIdx / 2
+      let kx := kIdx % 2
+      let rem1 := idx.val / 4
+      let cPacked := rem1 % cinPacked
+      let co := rem1 / cinPacked
+      let (ci, dy, dx) := decodePatchifyWeightCoords packStages cPacked ky kx
+      let flatOrig := ((co * cin + ci) * k + dy) * k + dx
+      if hlt : flatOrig < shapeProd w.shape then
+        w.data ⟨flatOrig, hlt⟩
+      else
+        w.data ⟨0, hPos⟩
+  }
+
+/-- Evaluate one power-of-two patchify 2D `Conv` node (`[1, Cin, H, W] * [Cout, Cin, 2^m, 2^m]`
+    with `m ∈ {2, 3, 4}`, `kh = kw = sy = sx = 2^m`, `group = 1`, `dilations = [1, 1]`,
+    `pads = [0, 0, 0, 0]`, `H % 2^m == 0`, `W % 2^m == 0`, optional 1D bias `[Cout]`) via exact
+    `m`-stage `2×2` stride-2 `evalCoreConvVal` composition. -/
+def evalOnnxConv2DPatchify (env : OnnxValEnv) (nd : OnnxNode) : Except String OnnxValEnv := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Conv expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: Conv output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown Conv input tensor '{xName}'"
+  let some w := onnxValEnvLookup env wName
+    | throw s!"evalOnnxNode: unknown Conv weight tensor '{wName}'"
+  let b? ← match bName? with
+    | none => pure none
+    | some bn =>
+      match onnxValEnvLookup env bn with
+      | some b => pure (some b)
+      | none => throw s!"evalOnnxNode: unknown Conv bias tensor '{bn}'"
+  let attrs ← parseOnnxConvAttrs nd.attributes.toList
+  match x.shape, w.shape with
+  | [1, cin, hin, win], [cout, cinW, kh, kw] =>
+    if cin == 0 || hin == 0 || win == 0 || cout == 0 || cinW == 0 then
+      throw s!"evalOnnxNode: Conv patchify non-positive dims x={x.shape} w={w.shape}"
+    if let some (khA, kwA) := attrs.kernelShape? then
+      if khA != kh || kwA != kw then
+        throw s!"evalOnnxNode: Conv kernel_shape [{khA}, {kwA}] != weight spatial dims [{kh}, {kw}]"
+    let groups := attrs.group?.getD 1
+    if groups != 1 || cinW != cin then
+      throw s!"evalOnnxNode: Conv patchify requires group=1 and cinW=cin, got group={groups} cinW={cinW} cin={cin}"
+    if let some b := b? then
+      if b.shape != [cout] then
+        throw s!"evalOnnxNode: Conv bias shape {b.shape} != expected [{cout}]"
+    let (sy, sx) := attrs.strides?.getD (1, 1)
+    if kh != kw || sy != kh || sx != kh then
+      throw s!"evalOnnxNode: Conv patchify requires kh=kw=sy=sx=2^m, got k=({kh},{kw}) s=({sy},{sx})"
+    let some m := patchifyStagesOfKernel? kh
+      | throw s!"evalOnnxNode: Conv patchify unsupported kernel/stride size {kh} (expected 4, 8, or 16)"
+    if hin % kh != 0 || win % kw != 0 then
+      throw s!"evalOnnxNode: Conv patchify requires H,W divisible by {kh}, got H={hin} W={win}"
+    let (pt, pl, pb, pr) ←
+      if attrs.autoPad == "NOTSET" then
+        pure (attrs.pads?.getD (0, 0, 0, 0))
+      else if attrs.pads?.isSome then
+        throw s!"evalOnnxNode: Conv cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
+      else
+        -- For VALID / SAME_UPPER / SAME_LOWER with kh=sy=2^m dividing H and W, effective pads are 0.
+        pure (0, 0, 0, 0)
+    if pt != 0 || pl != 0 || pb != 0 || pr != 0 then
+      throw s!"evalOnnxNode: Conv patchify requires zero pads, got [{pt}, {pl}, {pb}, {pr}]"
+    let packStages := m - 1
+    let cinPacked := cin * (4 ^ packStages)
+    if cinPacked > 65535 || cout > 65535 then
+      throw s!"evalOnnxNode: Conv patchify channel count out of range cinPacked={cinPacked} cout={cout}"
+    if hPos : 0 < shapeProd w.shape then
+      let xPacked ← runPatchifyPackStages packStages x
+      let wFinal := mkPatchifyFinalWeight packStages cout cin kh w hPos
+      let hout := hin / kh
+      let wout := win / kw
+      let outTy : TensorType := { shape := #[1, cout, hout, wout], dtype := .fp16 }
+      match evalCoreConvVal 2 2 2 2 #[0, 0, 0, 0] 1 .none xPacked wFinal b? outTy with
+      | some [y] => pure ((outName, y) :: env)
+      | _ =>
+        throw s!"evalOnnxNode: Conv patchify final stage failed for {x.shape} * {w.shape} -> [1, {cout}, {hout}, {wout}]"
+    else
+      throw s!"evalOnnxNode: Conv patchify empty weight shape {w.shape}"
+  | _, _ =>
+    throw s!"evalOnnxNode: Conv patchify expects 4D input and weight, got x={x.shape} w={w.shape}"
+
+/-- Evaluate one FP16 ONNX `Unsqueeze` node supporting arbitrary rank (`≥ 1`) outputs as well as
+    both opset `≥ 13` (`axes` input) and opset `< 13` (`axes` attribute). -/
+def evalOnnxUnsqueezeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  let axesVals ← extractOnnxUnsqueezeAxes opset st.int64Inits nd
+  if axesVals.isEmpty then
+    throw "evalOnnxNode: Unsqueeze axes must be non-empty"
+  let dataName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env dataName
+    | throw s!"evalOnnxNode: unknown Unsqueeze input tensor '{dataName}'"
+  let outRank := x.shape.length + axesVals.size
+  let sortedAxes ← normalizeSortUniqueAxesAux "Unsqueeze" outRank [] axesVals.toList
+  let outShape := insertUnitAxesAux 0 sortedAxes outRank x.shape
+  match evalReshape outShape.toArray x with
+  | some y => pure { st with env := (outName, y) :: st.env }
+  | none => throw s!"evalOnnxNode: Unsqueeze evaluation failed for {x.shape} -> {outShape}"
+
+/-- Evaluate one FP16 ONNX `Squeeze` node supporting arbitrary rank (`≥ 0`) outputs as well as
+    both opset `≥ 13` (optional `axes` input) and opset `< 13` (optional `axes` attribute). -/
+def evalOnnxSqueezeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  let axesVals? ← extractOnnxSqueezeAxes opset st.int64Inits nd
+  let dataName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env dataName
+    | throw s!"evalOnnxNode: unknown Squeeze input tensor '{dataName}'"
+  let outShape ←
+    match axesVals? with
+    | some axesVals =>
+      if axesVals.isEmpty then
+        throw "evalOnnxNode: Squeeze axes must be non-empty"
+      let sortedAxes ← normalizeSortUniqueAxesAux "Squeeze" x.shape.length [] axesVals.toList
+      if !sortedAxes.all (fun a => x.shape.getD a 0 == 1) then
+        throw s!"evalOnnxNode: Squeeze cannot squeeze non-unit axis in shape {x.shape} with axes {sortedAxes}"
+      pure (dropAxesFromShapeAux 0 sortedAxes x.shape)
+    | none =>
+      pure (x.shape.filter (· != 1))
+  match evalReshape outShape.toArray x with
+  | some y => pure { st with env := (outName, y) :: st.env }
+  | none => throw s!"evalOnnxNode: Squeeze evaluation failed for {x.shape} -> {outShape}"
+
+/-- Sequentially slice `x` (of arbitrary rank `≥ 1`) along `ax` for each `(outName, sz)` pair
+    starting at `offset`, inserting each result into `env`. -/
+def evalOnnxSplitOutputsExtendedAux (x : TensorVal UInt16) (ax offset : Nat) (env : OnnxValEnv) :
+    List String → List Nat → Except String OnnxValEnv
+  | [], [] => .ok env
+  | outName :: restNames, sz :: restSizes => do
+    let rank := x.shape.length
+    let beg := (Array.replicate rank 0).set! ax offset
+    let en := x.shape.toArray.set! ax (offset + sz)
+    let st := Array.replicate rank 1
+    match evalSlice beg en st x with
+    | some y =>
+      evalOnnxSplitOutputsExtendedAux x ax (offset + sz) ((outName, y) :: env) restNames restSizes
+    | none =>
+      throw s!"evalOnnxNode: Split slice evaluation failed for '{outName}' on shape {x.shape} axis={ax} [{offset}, {offset + sz})"
+  | _, _ =>
+    .error "evalOnnxNode: Split output count mismatch"
+
+/-- Evaluate one multi-output FP16 ONNX `Split` node (opset ≥ 13) over arbitrary rank (`≥ 1`)
+    pure-view tensors. -/
+def evalOnnxSplitExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 13 then
+    throw s!"evalOnnxNode: Split requires opset >= 13, got {opset}"
+  if nd.inputs.size != 1 && nd.inputs.size != 2 then
+    throw s!"evalOnnxNode: Split expects 1 or 2 inputs, got {nd.inputs.size}"
+  if nd.outputs.isEmpty then
+    throw "evalOnnxNode: Split expects at least 1 output, got 0"
+  let attrs ← parseOnnxSplitAttrs opset nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let some x := onnxValEnvLookup st.env xName
+    | throw s!"evalOnnxNode: unknown Split input tensor '{xName}'"
+  let rank := x.shape.length
+  if rank == 0 || !x.shape.all (· > 0) then
+    throw s!"evalOnnxNode: Split unsupported input shape {x.shape}"
+  let aNorm := if attrs.axis < 0 then attrs.axis + (rank : Int) else attrs.axis
+  if aNorm < 0 || aNorm >= (rank : Int) then
+    throw s!"evalOnnxNode: Split axis={attrs.axis} out of range for rank {rank}"
+  let ax := aNorm.toNat
+  let k := nd.outputs.size
+  let splitVals? : Option (Array Int) ←
+    if nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty then
+      let splitName := nd.inputs[1]!
+      let some splitSpec := onnxInt64EnvLookup st.int64Inits splitName
+        | throw s!"evalOnnxNode: Split split input '{splitName}' must be a static INT64 tensor"
+      if splitSpec.shape.length != 1 then
+        throw s!"evalOnnxNode: Split split tensor '{splitName}' must be 1D, got shape {splitSpec.shape}"
+      pure (some splitSpec.values)
+    else
+      pure none
+  let dim := x.shape.getD ax 0
+  let sizes ← resolveOnnxSplitSizes opset dim k attrs.numOutputs? splitVals?
+  let env' ← evalOnnxSplitOutputsExtendedAux x ax 0 st.env nd.outputs.toList sizes
+  pure { st with env := env' }
+
+/-- Evaluate one ONNX node under the full extended ONNX specification (`evalOnnxNode` plus
+    `Constant`, `Shape`, `Identity`, extended `Cast`, static `INT64` shape-graph ops, `Erf`,
+    `Pow`, `Expand`, activation `Gather`, power-of-two patchify 2D `Conv`, and arbitrary-rank
+    pure-view intermediates in `Unsqueeze`/`Squeeze`/`Split`). -/
+def evalOnnxNodeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
+    throw s!"evalOnnxNode: unsupported ONNX domain '{nd.domain}'"
+  checkOutputsFreshInState st [] nd.outputs.toList
+  match nd.opType with
+  | "Constant" => evalOnnxConstant opset st nd
+  | "Shape" => evalOnnxShape opset st nd
+  | "Identity" => evalOnnxIdentity st nd
+  | "Cast" => evalOnnxCastExtended opset st nd
+  | "ConstantOfShape" => evalOnnxConstantOfShape opset st nd
+  | "Expand" => evalOnnxExpand opset st nd
+  | "Erf" => evalOnnxErf opset st nd
+  | "Pow" => evalOnnxPow opset st nd
+  | "Gather" => evalOnnxGatherExtended st nd
+  | "Add" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Binary "Add" .add st nd
+    else
+      let env' ← evalOnnxPeBinary "Add" .add st.env nd
+      pure { st with env := env' }
+  | "Sub" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Binary "Sub" .sub st nd
+    else
+      let env' ← evalOnnxPeBinary "Sub" .sub st.env nd
+      pure { st with env := env' }
+  | "Mul" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Binary "Mul" .mul st nd
+    else
+      let env' ← evalOnnxPeBinary "Mul" .mul st.env nd
+      pure { st with env := env' }
+  | "Div" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Binary "Div" .div st nd
+    else
+      let env' ← evalOnnxPeBinary "Div" .div st.env nd
+      pure { st with env := env' }
+  | "Concat" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Concat st nd
+    else
+      let env' ← evalOnnxConcat st.env nd
+      pure { st with env := env' }
+  | "Reshape" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Reshape opset st nd
+    else
+      let env' ← evalOnnxReshape opset st.int64Inits st.env nd
+      pure { st with env := env' }
+  | "Slice" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Slice opset st nd
+    else
+      let env' ← evalOnnxSlice opset st.int64Inits st.env nd
+      pure { st with env := env' }
+  | "Unsqueeze" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Unsqueeze opset st nd
+    else
+      evalOnnxUnsqueezeExtended opset st nd
+  | "Squeeze" =>
+    if nd.inputs.size >= 1 && (onnxInt64EnvLookup st.int64Inits nd.inputs[0]!).isSome then
+      evalOnnxInt64Squeeze opset st nd
+    else
+      evalOnnxSqueezeExtended opset st nd
+  | "Split" => evalOnnxSplitExtended opset st nd
+  | "Conv" =>
+    let is3D :=
+      if nd.inputs.size >= 1 then
+        match onnxValEnvLookup st.env nd.inputs[0]! with
+        | some x => x.shape.length == 3
+        | none => false
+      else false
+    if is3D || (nd.inputs.size >= 2 && (onnxDeqWeightLookup st.deqEnv nd.inputs[1]!).isSome) then
+      let (env', int64Inits', deqEnv') ←
+        evalOnnxNode opset st.fp16Inits st.quantInits st.int64Inits st.deqEnv st.env nd
+      pure { st with env := env', int64Inits := int64Inits', deqEnv := deqEnv' }
+    else
+      match evalOnnxConv2D st.env nd with
+      | .ok env' => pure { st with env := env' }
+      | .error baseErr =>
+        match evalOnnxConv2DPatchify st.env nd with
+        | .ok env' => pure { st with env := env' }
+        | .error _ => throw baseErr
+  | _ =>
+    let (env', int64Inits', deqEnv') ←
+      evalOnnxNode opset st.fp16Inits st.quantInits st.int64Inits st.deqEnv st.env nd
+    pure { st with env := env', int64Inits := int64Inits', deqEnv := deqEnv' }
+
+/-- Evaluate a topological list of ONNX nodes sequentially under `evalOnnxNodeExtended`. -/
+def evalOnnxNodesExtended (opset : Int) (st : OnnxEvalState) :
+    List OnnxNode → Except String OnnxEvalState
+  | [] => .ok st
+  | nd :: rest => do
+    let st' ← evalOnnxNodeExtended opset st nd
+    evalOnnxNodesExtended opset st' rest
+
+/-- Whole-graph extended ONNX semantics supporting `FLOAT32` initializers, static `INT64`
+    shape-graph ops, `Constant`/`Shape`/`Identity`/`Cast`, `Erf`/`Pow`/`Expand`/activation `Gather`,
+    power-of-two patchify 2D `Conv`, and arbitrary-rank pure-view intermediates. -/
+def evalOnnxGraphExtended (opset : Int) (g : OnnxGraph)
     (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
-  let (fp16Inits, int64Inits, quantInits) ← extractOnnxAllInitSpecsWithQuant g
+  let (fp16Inits, int64Inits, quantInits, f32Inits) ← extractOnnxAllInitSpecsWithF32 g
   let inSpecs ← extractOnnxInputSpecs g
   if g.outputs.isEmpty then
     throw "evalOnnxGraph: graph has 0 outputs"
   let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
   let env0 := buildOnnxInitEnv fp16Inits.toList envIn
-  let (envFinal, _, _) ←
-    evalOnnxNodes opset fp16Inits.toList quantInits int64Inits [] env0 g.nodes.toList
-  let outs ← collectOnnxOutputs envFinal g.outputs.toList
+  let st0 : OnnxEvalState := {
+    fp16Inits := fp16Inits.toList
+    quantInits := quantInits
+    int64Inits := int64Inits
+    f32Inits := f32Inits
+    deqEnv := []
+    env := env0
+  }
+  let stFinal ← evalOnnxNodesExtended opset st0 g.nodes.toList
+  let outs ← collectOnnxOutputs stFinal.env g.outputs.toList
   pure outs.toArray
+
+/-- Whole-graph FP16, quantized, palettized, and extended static-shape ONNX semantics on a decoded
+    `OnnxGraph`. -/
+def evalOnnxGraph (opset : Int) (g : OnnxGraph)
+    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) :=
+  match extractOnnxAllInitSpecsWithQuant g with
+  | .ok (fp16Inits, int64Inits, quantInits) => do
+    let inSpecs ← extractOnnxInputSpecs g
+    if g.outputs.isEmpty then
+      throw "evalOnnxGraph: graph has 0 outputs"
+    let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
+    let env0 := buildOnnxInitEnv fp16Inits.toList envIn
+    match evalOnnxNodes opset fp16Inits.toList quantInits int64Inits [] env0 g.nodes.toList with
+    | .ok (envFinal, _, _) =>
+      let outs ← collectOnnxOutputs envFinal g.outputs.toList
+      pure outs.toArray
+    | .error _ =>
+      evalOnnxGraphExtended opset g inputs
+  | .error _ =>
+    evalOnnxGraphExtended opset g inputs
 
 /-- Helper validating `ModelProto.opset_import` entries structurally and returning the single
     validated default-domain (`""` / `"ai.onnx"`) opset version (`>= 7`). -/
