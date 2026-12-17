@@ -1845,17 +1845,16 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         else
           pure parBid
 
-    let (eng, isNeComp, isMb) : Engine × Bool × Bool := match pt.op, pl with
-      | .neConv .., _ => (.ne, true, false)
-      | .neAct (.act (.lut _)) _ _, _ => (.ne, true, false)
-      | .neAct .., _ => (.ne, false, false)
-      | .neMatmul heads .., _ => (.ne, true, heads > 1)
-      | .dmaView .., .dmaView _ cp _ _ => (.ne, false, cp.n > 1)
-      | .dmaView desc _, _ => (.ne, false, desc.batchN > 1)
+    let (eng, isMb) : Engine × Bool := match pt.op, pl with
+      | .neConv .., _ => (.ne, false)
+      | .neAct .., _ => (.ne, false)
+      | .neMatmul heads .., _ => (.ne, heads > 1)
+      | .dmaView .., .dmaView _ cp _ _ => (.ne, cp.n > 1)
+      | .dmaView desc _, _ => (.ne, desc.batchN > 1)
       | .pe (.reduce _ axes _) _, _ =>
         let inSh := (lookupAssoc shMap pt.inputs[0]!).getD pt.outShape
-        (.pe, false, (peReduceAxes inSh.c inSh.h axes.reduceC axes.reduceH).sN > 1)
-      | .pe .., _ => (.pe, false, false)
+        (.pe, (peReduceAxes inSh.c inSh.h axes.reduceC axes.reduceH).sN > 1)
+      | .pe .., _ => (.pe, false)
 
     -- Compute header[7] liveL2Mask (exact 64 KiB blocks for all L2 buffers live at task `ti`)
     let mut l2Mask : UInt32 := 0
@@ -1978,7 +1977,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       logicalId := pt.logicalId
       opKind := pt.op.opKindLabel
       engine := eng
-      isNeCompute := isNeComp
       isMultiBatch := isMb
       op := pt.op
       tilePlan := pl

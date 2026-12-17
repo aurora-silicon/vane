@@ -618,7 +618,6 @@ structure VerifiedTaskFootprint where
   taskIndex : Nat
   kind : TaskKind
   engine : Engine
-  isNeCompute : Bool
   isMultiBatch : Bool := false
   liveL2Mask : UInt32 := 0
   extProducerTask : Option Nat := none
@@ -2345,7 +2344,6 @@ def verifyConvTaskMulti
     taskIndex := task.taskIndex
     kind := .neConv
     engine := .ne
-    isNeCompute := true
     liveL2Mask := h7
     l2Accesses := l2Accs
     dramAccesses := dramAccs
@@ -2596,7 +2594,6 @@ def verifyPeTaskMulti
     taskIndex := task.taskIndex
     kind := .peOp
     engine := .pe
-    isNeCompute := false
     liveL2Mask := h7
     l2Accesses := l2Accs
     dramAccesses := dramAccs
@@ -2779,7 +2776,6 @@ def verifyNeActTaskMulti
     taskIndex := task.taskIndex
     kind := .neAct
     engine := .ne
-    isNeCompute := hasLut
     liveL2Mask := h7
     l2Accesses := l2Accs
     dramAccesses := dramAccs
@@ -2900,7 +2896,6 @@ def verifyPePoolTaskMulti
     taskIndex := task.taskIndex
     kind := .pePool
     engine := .pe
-    isNeCompute := false
     liveL2Mask := h7
     l2Accesses := l2Accs
     dramAccesses := dramAccs
@@ -3139,7 +3134,6 @@ def verifyPeReduceTaskMulti
     taskIndex := task.taskIndex
     kind := .peReduce
     engine := .pe
-    isNeCompute := false
     isMultiBatch := sN > 1
     liveL2Mask := h7
     l2Accesses := l2Accs
@@ -3266,7 +3260,6 @@ def verifyNePoolTaskMulti
     taskIndex := task.taskIndex
     kind := .nePool
     engine := .ne
-    isNeCompute := false
     liveL2Mask := h7
     l2Accesses := l2Accs
     dramAccesses := dramAccs
@@ -3405,7 +3398,6 @@ def verifyNeChannelReduceTaskMulti
     taskIndex := task.taskIndex
     kind := .neChannelReduce
     engine := .ne
-    isNeCompute := false
     liveL2Mask := h7
     l2Accesses := l2Accs
     dramAccesses := dramAccs
@@ -3630,7 +3622,6 @@ def verifyNeViewTaskMulti
     taskIndex := task.taskIndex
     kind := .neView
     engine := .ne
-    isNeCompute := false
     isMultiBatch := batchN > 1
     liveL2Mask := h7
     l2Accesses := l2Accs
@@ -4025,7 +4016,6 @@ def verifyNeMatmulTaskMulti
     taskIndex := task.taskIndex
     kind := .neMatmul
     engine := .ne
-    isNeCompute := true
     isMultiBatch := b > 1
     liveL2Mask := h7
     extProducerTask := extProd?
@@ -4311,21 +4301,22 @@ def verifyL2LiveIntegrity (fps : Array VerifiedTaskFootprint) : Except String Un
       if gotMask != expMask then
         throw s!"S2 header[7] liveL2Mask mismatch on task {i}: got {toHex gotMask.toNat}, expected {toHex expMask.toNat}"
 
-/-- Access-level NE-compute `src1Dma` whole-task `0x4d00 depKind = 1, depDist = 0` barrier
-    predicate for task pair `(k, i)`. Required on M4/M5 silicon because `0x4104` wait bits
-    and `depKind = 2` / `depDist > 0` do not reliably hold an NE compute task's `src1Dma`. -/
-def vNeComputeSrc1Barrier (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
+/-- Access-level NE `src1Dma` whole-task `0x4d00 depKind = 1, depDist = 0` barrier
+    predicate for task pair `(k, i)`. Required on M4/M5 silicon for ALL NE tasks with DRAM
+    `src1Dma` because `0x4104` wait bits and `depKind = 2` / `depDist > 0` do not reliably
+    hold NE `src1Dma` reads behind multi-tile producers. -/
+def vNeSrc1Barrier (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
   let ti := fps[i]!
-  ti.engine == .ne && ti.isNeCompute &&
+  ti.engine == .ne &&
   ti.sync.hasSrc1Dma &&
   ti.sync.src1DepKind == 1 &&
   ti.sync.src1DepDist == 0 &&
   hbEq k (i - 1)
 
-/-- Access-level `src1Dma` `depKind` RAW barrier predicate for non-NE-compute task pair `(k, i)`. -/
+/-- Access-level `src1Dma` `depKind` RAW barrier predicate for PE task pair `(k, i)`. -/
 def vDramRawKind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
   let ti := fps[i]!
-  !(ti.engine == .ne && ti.isNeCompute) &&
+  ti.engine != .ne &&
   ti.sync.hasSrc1Dma &&
   (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
   ti.sync.src1DepDist == 0 &&
@@ -4371,8 +4362,8 @@ def vSrc2Wait5 (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool)
 
 /-- Ordering predicate for conflicting L2 access pair `(a, b)` on tasks `(k, i)`.
     Note: `handoffNe` (bit 2) and NE→NE `poNe` do not hold tail-first L2 reads on M4/M5 silicon,
-    so NE L2 producers require explicit `0x4104`/`0x4108` bit 5 (`stepHB`); NE compute `src1Dma`
-    staging additionally requires `vNeComputeSrc1Barrier` (`0x4d00 depKind=1, depDist=0`). -/
+    so NE L2 producers require explicit `0x4104`/`0x4108` bit 5 (`stepHB`); NE `src1Dma`
+    staging additionally requires `vNeSrc1Barrier` (`0x4d00 depKind=1, depDist=0`). -/
 def vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
     (_latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
@@ -4391,13 +4382,13 @@ def vL2PairOrdered
     | none => false
   if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
     vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i
-  else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma &&
+  else if ti.engine == .ne && ti.sync.hasSrc1Dma &&
           b.role != .resStage && b.role != .resL2 then
     if b.role == .src1Stage && resNeedsR then
       (vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k) &&
-        vNeComputeSrc1Barrier fps hbEq k i
+        vNeSrc1Barrier fps hbEq k i
     else
-      vNeComputeSrc1Barrier fps hbEq k i
+      vNeSrc1Barrier fps hbEq k i
   else if b.role == .src1Stage && resNeedsR then
     vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k
   else if resNeedsR then
@@ -4416,14 +4407,12 @@ def vDramPairOrdered
     a.isWrite && match ti.extProducerTask with
       | some p => hbEq k p
       | none => false
-  else if ti.engine == .ne && ti.isNeCompute && b.port == .src1Dma then
-    a.isWrite && vNeComputeSrc1Barrier fps hbEq k i
   else if ti.engine == .ne && b.port == .src1Dma then
-    a.isWrite && (hb k i || vDramRawKind fps hbEq k i)
+    a.isWrite && vNeSrc1Barrier fps hbEq k i
   else if ti.engine == .pe && b.port == .src2Dma then
     vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
-  else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma && b.port != .resDma then
-    vNeComputeSrc1Barrier fps hbEq k i
+  else if ti.engine == .ne && ti.sync.hasSrc1Dma && b.port != .resDma then
+    vNeSrc1Barrier fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else

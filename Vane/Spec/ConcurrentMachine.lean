@@ -14,14 +14,15 @@ semantics matching `/spec/facts/multitask-chaining.md` (§7.2–§8) and `Vane.V
    `s2 t` (PE src2 DMA or L2 read; run-ahead allowed on PE), `c t` (NE/PE compute & L2 writes),
    and `r t` (asynchronous DRAM result DMA drain).
 2. Explicit `0x4104` (`src1`) wait bits (`bit 5`, `bit 22`) establish whole-task DRAM-drain
-   ordering for compute (`C`), result drain (`R`), and non-NE-compute `src1` reads (`S1`);
+   ordering for compute (`C`), result drain (`R`), and PE or NE L2-input `src1` reads (`S1`);
    `0x4108` (`src2`) wait bits and `0x4d04` `depKind` gate PE `src2` only;
    same-engine PE program order (`poPe`) and `handoffPe` (bit 3) order PE compute (`C`) only
    (NE→NE `poNe` and `handoffNe` (bit 2) do NOT hold tail-first L2 reads on M4/M5 silicon);
-   on NE compute tasks with DRAM `src1Dma`, `0x4104` wait bits and `depKind = 2` / `depDist > 0`
-   do NOT reliably hold `src1Dma` — whole-task `0x4d00` `depKind = 1, depDist = 0` holds `S1`
-   until task `i - 1` finishes `R`; on non-NE-compute tasks, `0x4d00` `depKind ∈ {1, 2}` at
-   `depDist = 0` orders `src1Dma` RAW when `vSrc1DramReadsFromWrite fps[i - 1]! fps[i]!` holds.
+   on NE tasks with DRAM `src1Dma` (`engine = .ne ∧ hasSrc1Dma`), `0x4104` wait bits and
+   `depKind = 2` / `depDist > 0` do NOT reliably hold `src1Dma` — whole-task `0x4d00`
+   `depKind = 1, depDist = 0` holds `S1` until task `i - 1` finishes `R`; on PE tasks
+   (`engine ≠ .ne`), `0x4d00` `depKind ∈ {1, 2}` at `depDist = 0` orders `src1Dma` RAW when
+   `vSrc1DramReadsFromWrite fps[i - 1]! fps[i]!` holds.
 3. Defines `DeadlockFree`, `NoL2DataRace`, `NoDramDataRace`, `NoStaleScratchRead`,
    Mazurkiewicz `MicroOpsConflict` / `TraceEquiv`, `FootprintRespecting`, and a concrete
    byte-level `ByteMemState` model (proving non-vacuity).
@@ -128,25 +129,26 @@ def src2WaitOk (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : 
   (fps[i]!.sync.src2WaitPe22 = true → latestPeRDone fps st i)
 
 /-- Enabling predicate for `s1 i` (source-1 DMA / L2 read / kernel & LUT fetch).
-    - On NE compute tasks with DRAM `src1Dma` (`engine = .ne ∧ isNeCompute ∧ hasSrc1Dma`),
-      `0x4104` wait bits (`src1WaitOk`) and `0x4d00` `depKind = 2` / `depDist > 0` do NOT hold
-      `src1Dma` on M4/M5 silicon; instead `0x4d00` `depKind = 1, depDist = 0` holds `s1 i` until
-      task `i - 1` completes `R` (and transitively any earlier `k` with `hbEq k (i - 1)`).
-    - On all other tasks (PE, NE non-compute DMA, and NE L2 reads), `src1WaitOk` holds `s1 i`,
-      and adjacent RAW `0x4d00` `depKind ∈ {1, 2}` at `depDist = 0` holds `s1 i`.
+    - On any NE task with DRAM `src1Dma` (`engine = .ne ∧ hasSrc1Dma`), `0x4104` wait bits
+      (`src1WaitOk`) and `0x4d00` `depKind = 2` / `depDist > 0` do NOT reliably hold `src1Dma`
+      on M4/M5 silicon; instead whole-task `0x4d00` `depKind = 1, depDist = 0` holds `s1 i`
+      until task `i - 1` completes `R` (and transitively any earlier `k` with `hbEq k (i - 1)`).
+    - On PE tasks (`engine ≠ .ne`) and NE L2-input tasks (`hasSrc1Dma = false`), `src1WaitOk`
+      holds `s1 i`; on PE tasks, adjacent RAW `0x4d00` `depKind ∈ {1, 2}` at `depDist = 0`
+      also holds `s1 i`.
     - NE→NE `poNe` and `handoffNe` (bit 2) do not hold tail-first L2 reads on M4/M5 silicon
       and are excluded; PE→PE `poPe` and `handoffPe` (bit 3) remain. -/
 def canStartS1 (fps : Array VerifiedTaskFootprint) (st : ConcState) (i : Nat) : Prop :=
   i < fps.size ∧ st.s1Done i = false ∧
-  (¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧ fps[i]!.sync.hasSrc1Dma = true) →
+  (¬ (fps[i]!.engine = .ne ∧ fps[i]!.sync.hasSrc1Dma = true) →
     src1WaitOk fps st i) ∧
   (fps[i]!.sync.src1HandoffPe = true → latestPeCDone fps st i) ∧
-  ((fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true ∧
+  ((fps[i]!.engine = .ne ∧
     fps[i]!.sync.hasSrc1Dma = true ∧
     fps[i]!.sync.src1DepKind = 1 ∧
     fps[i]!.sync.src1DepDist = 0 ∧
     0 < i) → st.rDone (i - 1) = true) ∧
-  ((¬ (fps[i]!.engine = .ne ∧ fps[i]!.isNeCompute = true) ∧
+  ((fps[i]!.engine ≠ .ne ∧
     fps[i]!.sync.hasSrc1Dma = true ∧
     (fps[i]!.sync.src1DepKind = 1 ∨ fps[i]!.sync.src1DepKind = 2) ∧
     fps[i]!.sync.src1DepDist = 0 ∧

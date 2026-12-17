@@ -219,7 +219,6 @@ structure MachineTask where
   logicalId : String := ""
   opKind : String
   engine : Engine
-  isNeCompute : Bool
   isMultiBatch : Bool := false
   op : AneOp
   tilePlan : MachineTilePlan
