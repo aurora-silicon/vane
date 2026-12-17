@@ -1475,10 +1475,10 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "expects 0 attributes")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid 3D input fails closed" (do
-    let raw := mkReluTestOnnx #[1, 4, 4] "Sigmoid"
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid batch>1 4D input fails closed" (do
+    let raw := mkReluTestOnnx #[2, 4, 2, 2] "Sigmoid"
     compileOnnxBytes raw { target := .h17 }
-  ) "expected 4D [1, C, H, W] or 2D [1, C]")
+  ) "unsupported static shape")
 
   tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid on constant initializer fails closed" (do
     let cInit := pbTensorFp16Raw "c" #[1, 4, 2, 2] (Array.replicate 16 0x3c00)

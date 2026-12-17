@@ -29,8 +29,11 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 
 1. FP16 3D 1D-`Conv`: Whisper conv1 (`k=3, s=1, pad=[1,1]` + bias), Whisper conv2 downsampling
    (`k=3, s=2, pad=[1,1]` + bias), asymmetric causal depthwise (`k=4, s=1, pad=[3,0], group=C`,
-   no bias), `auto_pad = "SAME_UPPER"`, `"SAME_LOWER"`, `"VALID"`, plus negative rejections
-   (`dilations=[2]`, `k=9`, `strides=[3]`, `auto_pad` + `pads` conflict).
+   no bias), `auto_pad = "SAME_UPPER"`, `"SAME_LOWER"`, `"VALID"`, plus extended 1D-`Conv`
+   (`k=9`, `s=3`, `k=7 s=3` dense with/without bias, `k=9 s=1 group=C` depthwise, `k=16 s=2`
+   padded, `k=1 s=3`, and `Win=400 k=7 s=3 -> hout=132 > 128` exercising `emitChunkedTransposeHW`),
+   plus negative rejections (`dilations=[2]`, `k=17`, `strides=[0]`, `k=2 s=3 pads=[0,1]` H16
+   overhang, `auto_pad` + `pads` conflict).
 2. Quantized / Palettized 3D pointwise 1D-`Conv` (`K = 1`): `INT8`, `INT4` (with non-zero
    zero-point), and `PAL4` (`Cast(UINT4 → INT64) + Gather`), plus negative rejection for `K = 3`
    quantized 1D-`Conv`.
@@ -136,6 +139,71 @@ private def testConv1DFp16 (_ : Unit) : Except String Unit := do
   let gV := pbGraph "conv1d_valid" #[pbVITyped "x" #[1, 8, 10]] #[pbVITyped "y" #[1, 8, 8]] #[wV] #[nV]
   checkOnnxConcurrent0Ulp "conv1d_valid_k3" (pbWrapModel 20 gV) #[[1, 8, 10]] #[x4] [1, 8, 8]
 
+private def testConv1DExtended (_ : Unit) : Except String Unit := do
+  -- 1g. Promoted from M13 negative: k=9, s=1, pads=[0,0] on [1, 8, 16] -> [1, 8, 8]
+  let d16 ← dimsOfShape! "conv1d_ext_16" [1, 8, 16]
+  let x16 := mkSurfacePattern d16 14 smallFp16Vals
+  let w9 := pbTensorFp16Raw "w" #[8, 8, 9] (mkDetFp16Words (8 * 8 * 9) 15 smallFp16Vals)
+  let nK9 := pbNode "Conv" "conv_k9" #["x", "w"] #["y"] #[pbAttrInts "kernel_shape" #[9]]
+  let gK9 := pbGraph "conv1d_k9" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 8]] #[w9] #[nK9]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k9_s1" (pbWrapModel 20 gK9) #[[1, 8, 16]] #[x16] [1, 8, 8]
+
+  -- 1h. Promoted from M13 negative: k=3, s=3, pads=[1,1] on [1, 8, 16] -> [1, 8, 6]
+  let w3 := pbTensorFp16Raw "w" #[8, 8, 3] (mkDetFp16Words (8 * 8 * 3) 16 smallFp16Vals)
+  let nS3 := pbNode "Conv" "conv_s3" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "strides" #[3], pbAttrInts "pads" #[1, 1]]
+  let gS3 := pbGraph "conv1d_s3" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 6]] #[w3] #[nS3]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k3_s3" (pbWrapModel 20 gS3) #[[1, 8, 16]] #[x16] [1, 8, 6]
+
+  -- 1i. Dense k=7, s=3 on [1, 8, 25] -> [1, 8, 7] (without and with bias)
+  let d25 ← dimsOfShape! "conv1d_ext_25" [1, 8, 25]
+  let x25 := mkSurfacePattern d25 17 smallFp16Vals
+  let w7 := pbTensorFp16Raw "w" #[8, 8, 7] (mkDetFp16Words (8 * 8 * 7) 18 smallFp16Vals)
+  let b8 := pbTensorFp16Raw "b" #[8] (mkDetFp16Words 8 19 smallFp16Vals)
+  let nK7S3 := pbNode "Conv" "conv_k7_s3" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "strides" #[3]]
+  let gK7S3 := pbGraph "conv1d_k7_s3" #[pbVITyped "x" #[1, 8, 25]] #[pbVITyped "y" #[1, 8, 7]] #[w7] #[nK7S3]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k7_s3_nobias" (pbWrapModel 20 gK7S3) #[[1, 8, 25]] #[x25] [1, 8, 7]
+
+  let nK7S3B := pbNode "Conv" "conv_k7_s3_b" #["x", "w", "b"] #["y"]
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "strides" #[3]]
+  let gK7S3B := pbGraph "conv1d_k7_s3_b" #[pbVITyped "x" #[1, 8, 25]] #[pbVITyped "y" #[1, 8, 7]] #[w7, b8] #[nK7S3B]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k7_s3_bias" (pbWrapModel 20 gK7S3B) #[[1, 8, 25]] #[x25] [1, 8, 7]
+
+  -- 1j. Depthwise k=9, s=1, group=C, pads=[4,4] on [1, 8, 20] -> [1, 8, 20]
+  let d20 ← dimsOfShape! "conv1d_ext_dw" [1, 8, 20]
+  let x20 := mkSurfacePattern d20 20 smallFp16Vals
+  let wDw9 := pbTensorFp16Raw "w" #[8, 1, 9] (mkDetFp16Words (8 * 9) 21 smallFp16Vals)
+  let nDw9 := pbNode "Conv" "conv_dw9" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[9], pbAttrInts "strides" #[1],
+      pbAttrInts "pads" #[4, 4], pbAttrInt "group" 8]
+  let gDw9 := pbGraph "conv1d_dw_k9" #[pbVITyped "x" #[1, 8, 20]] #[pbVITyped "y" #[1, 8, 20]] #[wDw9] #[nDw9]
+  checkOnnxConcurrent0Ulp "conv1d_ext_dw_k9_s1" (pbWrapModel 20 gDw9) #[[1, 8, 20]] #[x20] [1, 8, 20]
+
+  -- 1k. k=16, s=2, pads=[7,7] on [1, 8, 24] -> hout=(24+14-16)/2+1=12: [1, 8, 12]
+  let d24 ← dimsOfShape! "conv1d_ext_k16" [1, 8, 24]
+  let x24 := mkSurfacePattern d24 22 smallFp16Vals
+  let w16 := pbTensorFp16Raw "w" #[8, 8, 16] (mkDetFp16Words (8 * 8 * 16) 23 smallFp16Vals)
+  let nK16 := pbNode "Conv" "conv_k16_s2" #["x", "w", "b"] #["y"]
+    #[pbAttrInts "kernel_shape" #[16], pbAttrInts "strides" #[2], pbAttrInts "pads" #[7, 7]]
+  let gK16 := pbGraph "conv1d_k16_s2" #[pbVITyped "x" #[1, 8, 24]] #[pbVITyped "y" #[1, 8, 12]] #[w16, b8] #[nK16]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k16_s2" (pbWrapModel 20 gK16) #[[1, 8, 24]] #[x24] [1, 8, 12]
+
+  -- 1l. Pointwise strided k=1, s=3 on [1, 8, 16] -> hout=(16-1)/3+1=6: [1, 8, 6]
+  let w1 := pbTensorFp16Raw "w" #[8, 8, 1] (mkDetFp16Words (8 * 8) 24 smallFp16Vals)
+  let nK1S3 := pbNode "Conv" "conv_k1_s3" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[1], pbAttrInts "strides" #[3]]
+  let gK1S3 := pbGraph "conv1d_k1_s3" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 6]] #[w1] #[nK1S3]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k1_s3" (pbWrapModel 20 gK1S3) #[[1, 8, 16]] #[x16] [1, 8, 6]
+
+  -- 1m. Chunked output transpose (hout > 128): Win=400, k=7, s=3 -> hout=(400-7)/3+1=132 > 128
+  let d400 ← dimsOfShape! "conv1d_ext_400" [1, 8, 400]
+  let x400 := mkSurfacePattern d400 25 smallFp16Vals
+  let nChunk := pbNode "Conv" "conv_k7_s3_400" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "strides" #[3]]
+  let gChunk := pbGraph "conv1d_k7_s3_400" #[pbVITyped "x" #[1, 8, 400]] #[pbVITyped "y" #[1, 8, 132]] #[w7] #[nChunk]
+  checkOnnxConcurrent0Ulp "conv1d_ext_k7_s3_hout132" (pbWrapModel 20 gChunk) #[[1, 8, 400]] #[x400] [1, 8, 132]
+
 private def testConv1DNegative (_ : Unit) : Except String Unit := do
   let d ← dimsOfShape! "conv1d_neg" [1, 8, 16]
   let xSurf := mkSurfacePattern d 12 smallFp16Vals
@@ -147,17 +215,26 @@ private def testConv1DNegative (_ : Unit) : Except String Unit := do
   let gDil := pbGraph "conv1d_dil2" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 14]] #[w3] #[nDil]
   expectOnnxReject "conv1d_dil2" (pbWrapModel 20 gDil) #[xSurf] "1D Conv dilations=[2]"
 
-  -- Reject k=9 (> 8)
-  let w9 := pbTensorFp16Raw "w" #[8, 8, 9] (mkDetFp16Words (8 * 8 * 9) 14 smallFp16Vals)
-  let nK9 := pbNode "Conv" "conv_k9" #["x", "w"] #["y"] #[pbAttrInts "kernel_shape" #[9]]
-  let gK9 := pbGraph "conv1d_k9" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 8]] #[w9] #[nK9]
-  expectOnnxReject "conv1d_k9" (pbWrapModel 20 gK9) #[xSurf] "1D Conv k=9"
+  -- Reject k=17 (> 16)
+  let d20 ← dimsOfShape! "conv1d_neg20" [1, 8, 20]
+  let xSurf20 := mkSurfacePattern d20 14 smallFp16Vals
+  let w17 := pbTensorFp16Raw "w" #[8, 8, 17] (mkDetFp16Words (8 * 8 * 17) 14 smallFp16Vals)
+  let nK17 := pbNode "Conv" "conv_k17" #["x", "w"] #["y"] #[pbAttrInts "kernel_shape" #[17]]
+  let gK17 := pbGraph "conv1d_k17" #[pbVITyped "x" #[1, 8, 20]] #[pbVITyped "y" #[1, 8, 4]] #[w17] #[nK17]
+  expectOnnxReject "conv1d_k17" (pbWrapModel 20 gK17) #[xSurf20] "1D Conv k=17"
 
-  -- Reject strides=[3]
-  let nS3 := pbNode "Conv" "conv_s3" #["x", "w"] #["y"]
-    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "strides" #[3], pbAttrInts "pads" #[1, 1]]
-  let gS3 := pbGraph "conv1d_s3" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 6]] #[w3] #[nS3]
-  expectOnnxReject "conv1d_s3" (pbWrapModel 20 gS3) #[xSurf] "1D Conv strides=[3]"
+  -- Reject strides=[0]
+  let nS0 := pbNode "Conv" "conv_s0" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "strides" #[0]]
+  let gS0 := pbGraph "conv1d_s0" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 14]] #[w3] #[nS0]
+  expectOnnxReject "conv1d_s0" (pbWrapModel 20 gS0) #[xSurf] "1D Conv strides=[0]"
+
+  -- Reject k=2, stride=3, pads=[0, 1] (H16 bottom overhang on stride-1 intermediate conv)
+  let w2 := pbTensorFp16Raw "w" #[8, 8, 2] (mkDetFp16Words (8 * 8 * 2) 15 smallFp16Vals)
+  let nOverhang := pbNode "Conv" "conv_k2_s3_p01" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[2], pbAttrInts "strides" #[3], pbAttrInts "pads" #[0, 1]]
+  let gOverhang := pbGraph "conv1d_k2_s3_p01" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 6]] #[w2] #[nOverhang]
+  expectOnnxReject "conv1d_k2_s3_p01" (pbWrapModel 20 gOverhang) #[xSurf] "1D Conv k=2 s=3 pads=[0,1] H16 overhang"
 
   -- Reject auto_pad + explicit pads conflict
   let nBoth := pbNode "Conv" "conv_both" #["x", "w"] #["y"]
@@ -621,7 +698,8 @@ private def testWhisperEncDecBlock (_ : Unit) : Except String Unit := do
 public def runOnnxConv1DSplitTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
     fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv (k=3 s=1/2, causal depthwise, SAME_UPPER/LOWER/VALID) 0-ULP" testConv1DFp16,
-    fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv negative (dilations=2, k=9, stride=3, auto_pad+pads reject)" testConv1DNegative,
+    fun () => runCheck "onnx-conv1d-split: FP16 Extended 1D-Conv (k=9, s=3, k=7 s=3, dw k=9, k=16 s=2, k=1 s=3, hout=132>128) 0-ULP" testConv1DExtended,
+    fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv negative (dilations=2, k=17, stride=0, k=2 s=3 p=[0,1] overhang, auto_pad+pads reject)" testConv1DNegative,
     fun () => runCheck "onnx-conv1d-split: Quantized/Palettized 1D-Conv K=1 (INT8, INT4+zp, PAL4) 0-ULP + K=3 reject" testConv1DQuantPal,
     fun () => runCheck "onnx-conv1d-split: Multi-output Split (opset 18 equal/uneven 4D/3D/2D-lifted, opset 13 explicit) 0-ULP" testSplitMultiOutput,
     fun () => runCheck "onnx-conv1d-split: Split negative (opset 12, missing split/num_outputs, zero-tail, dup outs, 4D ax=0)" testSplitNegative,

@@ -42,6 +42,12 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
    initializers (`Scale`, `B`), without bias (omitted and `""`), with `eps = 0.0`, plus negative
    test rejecting opset 16.
 6. Compact 1-Block Channels-First ViT Backbone Fixture (single-input ONNX opset 20, 0-ULP).
+7. `Tanh` (opset ≥ 6): 4D `[1, 4, 2, 4]`, 3D `[1, 8, 16]`, 2D `[4, 8]`, fused `Conv + Tanh`
+   (2D fused `neConv(.lut .tanh)` + 1D `Conv1D + Tanh`), plus negative opset 5 / bad attributes.
+8. `Sigmoid`: 3D `[1, 8, 16]` and 2D `[4, 8]` rank-polymorphic LUT paths.
+9. `GroupNormalization` (opset ≥ 21): `G = 1` 3D (`[1, 16, 12]`, `[1, 288, 8]`), `G = 1` 4D
+   (`[1, 8, 2, 4]`), `G = 4` 4D (`[1, 8, 2, 4]`), `G = 4` 3D (`[1, 8, 12]`), plus negative opset 18,
+   `C % G ≠ 0`, negative/NaN `epsilon`, `stash_type = 0`, and wrong `scale`/`bias` shapes.
 -/
 
 namespace OnnxNormActTests
@@ -391,6 +397,154 @@ private def testVit1BlockChannelsFirst (_ : Unit) : Except String Unit := do
         throw s!"vit_1block/{tgt.name}: expected non-empty constantsBlob for ViT FP16 weights/params")
     (memoized := true)
 
+-- ============================================================================
+-- 7. Tanh (opset >= 6: 4D / 3D / 2D, Conv + Tanh fusion, Conv1D + Tanh, negatives)
+-- ============================================================================
+
+private def testTanhShapesAndFusion (_ : Unit) : Except String Unit := do
+  -- 7a. Standalone Tanh across 4D [1, 4, 2, 4], 3D [1, 8, 16], 2D [4, 8]
+  let cases : Array (String × List Nat × Array Int × Nat) := #[
+    ("tanh_4d", [1, 4, 2, 4], #[1, 4, 2, 4], 81),
+    ("tanh_3d", [1, 8, 16], #[1, 8, 16], 82),
+    ("tanh_2d", [4, 8], #[4, 8], 83)
+  ]
+  for (lbl, sh, dims, seed) in cases do
+    let nd := pbNode "Tanh" lbl #["x"] #["y"] #[]
+    let g := pbGraph lbl #[pbVITyped "x" dims] #[pbVITyped "y" dims] #[] #[nd]
+    let d ← dimsOfShape! lbl sh
+    checkOnnxConcurrent0Ulp lbl (pbWrapModel 7 g) #[sh] #[mkSurfacePattern d seed neNormFp16Vals] sh
+
+  -- 7b. 2D Conv + Tanh fused bit-exact via fuseConvActBitExactCore
+  let dC2 ← dimsOfShape! "conv2d_tanh" [1, 4, 2, 4]
+  let xC2 := mkSurfacePattern dC2 84 smallFp16Vals
+  let wC2 := pbTensorFp16Raw "w" #[4, 4, 1, 1] (mkDetFp16Words (4 * 4) 85 smallFp16Vals)
+  let bC2 := pbTensorFp16Raw "b" #[4] (mkDetFp16Words 4 86 smallFp16Vals)
+  let nConv2 := pbNode "Conv" "c2" #["x", "w", "b"] #["h"] #[pbAttrInts "kernel_shape" #[1, 1]]
+  let nTanh2 := pbNode "Tanh" "t2" #["h"] #["y"] #[]
+  let gC2 := pbGraph "conv2d_tanh" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]]
+    #[wC2, bC2] #[nConv2, nTanh2]
+  checkOnnxConcurrent0Ulp "conv2d_tanh_fused" (pbWrapModel 20 gC2) #[[1, 4, 2, 4]] #[xC2] [1, 4, 2, 4]
+    (checkChain := fun tgt chain => do
+      match chain.kind with
+      | .dag vc =>
+        let hasFusedTanh := vc.prog.graph.nodes.any fun nd =>
+          match nd.op with
+          | .neConv _ _ _ _ _ _ _ _ _ _ (.lut .tanh) .. => true
+          | _ => false
+        let hasStandaloneAct := vc.prog.graph.nodes.any fun nd =>
+          match nd.op with
+          | .neAct .. => true
+          | _ => false
+        if !hasFusedTanh || hasStandaloneAct then
+          throw s!"conv2d_tanh_fused/{tgt.name}: expected Conv+Tanh fused into neConv(.lut .tanh) with 0 standalone neAct"
+      | .spatialTile _ =>
+        throw s!"conv2d_tanh_fused/{tgt.name}: unexpected spatialTile chain")
+
+  -- 7c. 1D Conv + Tanh 0-ULP E2E ([1, 8, 16] -> [1, 8, 16])
+  let dC1 ← dimsOfShape! "conv1d_tanh" [1, 8, 16]
+  let xC1 := mkSurfacePattern dC1 87 smallFp16Vals
+  let wC1 := pbTensorFp16Raw "w" #[8, 8, 3] (mkDetFp16Words (8 * 8 * 3) 88 smallFp16Vals)
+  let bC1 := pbTensorFp16Raw "b" #[8] (mkDetFp16Words 8 89 smallFp16Vals)
+  let nConv1 := pbNode "Conv" "c1" #["x", "w", "b"] #["h"]
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "strides" #[1], pbAttrInts "pads" #[1, 1]]
+  let nTanh1 := pbNode "Tanh" "t1" #["h"] #["y"] #[]
+  let gC1 := pbGraph "conv1d_tanh" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 16]]
+    #[wC1, bC1] #[nConv1, nTanh1]
+  checkOnnxConcurrent0Ulp "conv1d_tanh_e2e" (pbWrapModel 20 gC1) #[[1, 8, 16]] #[xC1] [1, 8, 16]
+
+private def testTanhNegative (_ : Unit) : Except String Unit := do
+  let d ← dimsOfShape! "tanh_neg" [1, 4, 2, 4]
+  let xSurf := mkSurfacePattern d 90 neNormFp16Vals
+  -- Reject opset 5 (< 6)
+  let nd5 := pbNode "Tanh" "t5" #["x"] #["y"] #[]
+  let g5 := pbGraph "tanh_op5" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]] #[] #[nd5]
+  expectOnnxReject "tanh_op5" (pbWrapModel 5 g5) #[xSurf] "opset 5 Tanh"
+  -- Reject unsupported attribute
+  let ndAttr := pbNode "Tanh" "tattr" #["x"] #["y"] #[pbAttrFloat "alpha" 1.0]
+  let gAttr := pbGraph "tanh_attr" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]] #[] #[ndAttr]
+  expectOnnxReject "tanh_bad_attr" (pbWrapModel 20 gAttr) #[xSurf] "Tanh with attribute"
+
+-- ============================================================================
+-- 8. Sigmoid (rank-polymorphic 3D [1, 8, 16] and 2D [4, 8])
+-- ============================================================================
+
+private def testSigmoid3dAnd2d (_ : Unit) : Except String Unit := do
+  let cases : Array (String × List Nat × Array Int × Nat) := #[
+    ("sigmoid_3d", [1, 8, 16], #[1, 8, 16], 91),
+    ("sigmoid_2d", [4, 8], #[4, 8], 92)
+  ]
+  for (lbl, sh, dims, seed) in cases do
+    let nd := pbNode "Sigmoid" lbl #["x"] #["y"] #[]
+    let g := pbGraph lbl #[pbVITyped "x" dims] #[pbVITyped "y" dims] #[] #[nd]
+    let d ← dimsOfShape! lbl sh
+    checkOnnxConcurrent0Ulp lbl (pbWrapModel 20 g) #[sh] #[mkSurfacePattern d seed neNormFp16Vals] sh
+
+-- ============================================================================
+-- 9. GroupNormalization (opset >= 21: G=1 3D/4D, G=4 4D/3D, and negatives)
+-- ============================================================================
+
+private def testGroupNormPositive (_ : Unit) : Except String Unit := do
+  let cases : Array (String × List Nat × Array Int × Nat × Nat × Nat) := #[
+    ("gn_g1_3d_16x12", [1, 16, 12], #[1, 16, 12], 16, 1, 93),
+    ("gn_g1_3d_288x8", [1, 288, 8], #[1, 288, 8], 288, 1, 94),
+    ("gn_g1_4d_8x2x4", [1, 8, 2, 4], #[1, 8, 2, 4], 8, 1, 95),
+    ("gn_g4_4d_8x2x4", [1, 8, 2, 4], #[1, 8, 2, 4], 8, 4, 96),
+    ("gn_g4_3d_8x12", [1, 8, 12], #[1, 8, 12], 8, 4, 97)
+  ]
+  for (lbl, sh, dims, c, numGroups, seed) in cases do
+    let scaleInit := pbTensorFp16Raw "scale" #[c] (mkDetFp16Words c (seed + 10) posFp16Vals)
+    let biasInit := pbTensorFp16Raw "bias" #[c] (mkDetFp16Words c (seed + 20) smallFp16Vals)
+    let nd := pbNode "GroupNormalization" lbl #["x", "scale", "bias"] #["y"]
+      #[pbAttrInt "num_groups" numGroups]
+    let g := pbGraph lbl #[pbVITyped "x" dims] #[pbVITyped "y" dims] #[scaleInit, biasInit] #[nd]
+    let d ← dimsOfShape! lbl sh
+    checkOnnxConcurrent0Ulp lbl (pbWrapModel 21 g) #[sh] #[mkSurfacePattern d seed smallFp16Vals] sh
+      (memoized := c > 32)
+
+private def testGroupNormNegative (_ : Unit) : Except String Unit := do
+  let d ← dimsOfShape! "gn_neg" [1, 8, 2, 4]
+  let xSurf := mkSurfacePattern d 100 smallFp16Vals
+  let scale8 := pbTensorFp16Raw "scale" #[8] (mkDetFp16Words 8 101 posFp16Vals)
+  let bias8 := pbTensorFp16Raw "bias" #[8] (mkDetFp16Words 8 102 smallFp16Vals)
+  let scale4 := pbTensorFp16Raw "scale" #[4] (mkDetFp16Words 4 103 posFp16Vals)
+  let bias4 := pbTensorFp16Raw "bias" #[4] (mkDetFp16Words 4 104 smallFp16Vals)
+
+  -- Reject opset 18 (< 21)
+  let nOk := pbNode "GroupNormalization" "gn_ok" #["x", "scale", "bias"] #["y"] #[pbAttrInt "num_groups" 4]
+  let gOk := pbGraph "gn_op18" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias8] #[nOk]
+  expectOnnxReject "gn_op18" (pbWrapModel 18 gOk) #[xSurf] "opset 18 GroupNormalization"
+
+  -- Reject C % G != 0 (C=8, G=3)
+  let nDiv := pbNode "GroupNormalization" "gn_div" #["x", "scale", "bias"] #["y"] #[pbAttrInt "num_groups" 3]
+  let gDiv := pbGraph "gn_div" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias8] #[nDiv]
+  expectOnnxReject "gn_c_not_div_g" (pbWrapModel 21 gDiv) #[xSurf] "GroupNormalization C % G != 0"
+
+  -- Reject negative epsilon
+  let nNegEps := pbNode "GroupNormalization" "gn_negeps" #["x", "scale", "bias"] #["y"]
+    #[pbAttrInt "num_groups" 4, pbAttrFloat "epsilon" (-1e-5)]
+  let gNegEps := pbGraph "gn_negeps" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias8] #[nNegEps]
+  expectOnnxReject "gn_neg_eps" (pbWrapModel 21 gNegEps) #[xSurf] "GroupNormalization negative epsilon"
+
+  -- Reject NaN epsilon
+  let nNanEps := pbNode "GroupNormalization" "gn_naneps" #["x", "scale", "bias"] #["y"]
+    #[pbAttrInt "num_groups" 4, pbAttrFloat "epsilon" (0.0 / 0.0)]
+  let gNanEps := pbGraph "gn_naneps" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias8] #[nNanEps]
+  expectOnnxReject "gn_nan_eps" (pbWrapModel 21 gNanEps) #[xSurf] "GroupNormalization NaN epsilon"
+
+  -- Reject stash_type = 0
+  let nStash := pbNode "GroupNormalization" "gn_stash0" #["x", "scale", "bias"] #["y"]
+    #[pbAttrInt "num_groups" 4, pbAttrInt "stash_type" 0]
+  let gStash := pbGraph "gn_stash0" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias8] #[nStash]
+  expectOnnxReject "gn_stash0" (pbWrapModel 21 gStash) #[xSurf] "GroupNormalization stash_type=0"
+
+  -- Reject wrong scale shape [G] instead of [C]
+  let gBadScale := pbGraph "gn_bad_scale" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale4, bias8] #[nOk]
+  expectOnnxReject "gn_bad_scale_shape" (pbWrapModel 21 gBadScale) #[xSurf] "GroupNormalization scale shape [G]"
+
+  -- Reject wrong bias shape [G] instead of [C]
+  let gBadBias := pbGraph "gn_bad_bias" #[pbVITyped "x" #[1, 8, 2, 4]] #[pbVITyped "y" #[1, 8, 2, 4]] #[scale8, bias4] #[nOk]
+  expectOnnxReject "gn_bad_bias_shape" (pbWrapModel 21 gBadBias) #[xSurf] "GroupNormalization bias shape [G]"
+
 public def runOnnxNormActTests (parallel : Bool := true) : IO (Array TestResult) :=
   runTasks parallel #[
     fun () => runCheck "onnx-norm-act: Gelu opset 20 (4D, 3D, 2D) 0-ULP" testGeluShapes,
@@ -401,7 +555,12 @@ public def runOnnxNormActTests (parallel : Bool := true) : IO (Array TestResult)
     fun () => runCheck "onnx-norm-act: Softmax (4D attn, 4D ch, 3D, 2D [1,32] & [4,16]) 0-ULP" testSoftmaxShapes,
     fun () => runCheck "onnx-norm-act: Softmax ViT-Tiny [1,3,197,197] compile+verify & opset 12 reject" testSoftmaxVitTiny197CompileAndNegative,
     fun () => runCheck "onnx-norm-act: LayerNormalization opset 17/20 (bias, no-bias, eps=0, opset 16 reject) 0-ULP" testLayerNormTokensFirst,
-    fun () => runCheck "onnx-norm-act: Compact 1-Block Channels-First ViT Backbone (opset 20, fused Q^T@K) 0-ULP" testVit1BlockChannelsFirst
+    fun () => runCheck "onnx-norm-act: Compact 1-Block Channels-First ViT Backbone (opset 20, fused Q^T@K) 0-ULP" testVit1BlockChannelsFirst,
+    fun () => runCheck "onnx-norm-act: Tanh opset 7 (4D, 3D, 2D, fused Conv+Tanh, Conv1D+Tanh) 0-ULP" testTanhShapesAndFusion,
+    fun () => runCheck "onnx-norm-act: Tanh negative (opset 5 & bad attribute)" testTanhNegative,
+    fun () => runCheck "onnx-norm-act: Sigmoid 3D [1,8,16] & 2D [4,8] 0-ULP" testSigmoid3dAnd2d,
+    fun () => runCheck "onnx-norm-act: GroupNormalization opset 21 (G=1 3D/4D, G=4 4D/3D) 0-ULP" testGroupNormPositive,
+    fun () => runCheck "onnx-norm-act: GroupNormalization negative (opset 18, C%G!=0, neg/NaN eps, stash_type=0, [G] params)" testGroupNormNegative
   ]
 
 end OnnxNormActTests

@@ -1136,45 +1136,6 @@ private theorem lowerGeneralLut_sim
         dsimp only [yOnnx, tensorToTensorValLogical, actOp, NeActOpDesc.eval]
         exact isF16NaN_lutTable_eval tbl preScale none _ false⟩)
 
-private theorem lowerSigmoid_sim
-    {opset : Int} {inits : List OnnxInitSpec}
-    {quantInits : OnnxQuantInitMap} {int64Inits : OnnxInt64InitMap} {nd : OnnxNode}
-    {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
-    {coreNds : List (IRNode CoreOp)}
-    {deqEnv : OnnxDeqWeightMap} {envOnnx : OnnxValEnv} {envCore : Env CoreQuantScalar}
-    (hDomOk : (!nd.domain.isEmpty && nd.domain != "ai.onnx") = false)
-    (hDisj : checkOutputsDisjointFromInt64 int64Inits nd.outputs.toList = .ok ())
-    (hDisjQ : checkOutputsDisjointFromQuant quantInits nd.outputs.toList = .ok ())
-    (hDisjD : checkOutputsDisjointFromDeq deqEnv nd.outputs.toList = .ok ())
-    (hOp : nd.opType = "Sigmoid")
-    (hStep : lowerSigmoid nextVid mp nd = .ok (nv1, mp1, coreNds))
-    (hRel : LowerEnvRel nextVid mp envOnnx envCore) :
-    LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds
-      deqEnv envOnnx envCore := by
-  unfold lowerSigmoid at hStep
-  obtain ⟨hArity, hS1⟩ := except_ite_throw_ok hStep
-  obtain ⟨hAttrs, hS2⟩ := except_ite_throw_ok hS1
-  obtain ⟨⟨⟩, hFresh, hS3⟩ := except_bind_ok hS2
-  obtain ⟨hOutNonEmpty, hNotDup⟩ := checkOutFresh_ok hFresh
-  obtain ⟨⟨inVid, inShape⟩, hInAct, hS4⟩ := except_bind_ok hS3
-  obtain ⟨dIn, hValSh, hS5⟩ := except_bind_ok hS4
-  obtain ⟨⟨⟩, hLutOk, hS6⟩ := except_bind_ok hS5
-  cases hS6
-  obtain ⟨hDIn, _⟩ := validateOnnxActShape_ok hValSh
-  obtain ⟨tbl, preScale, hEx⟩ := checkUnshiftedGeneralLut_ok hLutOk
-  exact lowerGeneralLut_sim .sigmoid tbl preScale inVid inShape dIn hEx hDIn
-    (lookupActivation_ok hInAct) hNotDup
-    (fun tvIn yOnnx hOnnxIn hTvSh hEvalO => by
-      unfold evalOnnxNode
-      simp only [bind, Except.bind, hDomOk, hDisj, hDisjQ, hDisjD, hOp,
-        Bool.false_eq_true, ↓reduceIte]
-      unfold evalOnnxSigmoid
-      have hNotDupOnnx : (onnxValEnvLookup envOnnx nd.outputs[0]!).isSome = false := by
-        rw [← hRel.1 nd.outputs[0]!]; exact hNotDup
-      simp only [bind, Except.bind, hArity, hAttrs, hOutNonEmpty, hNotDupOnnx,
-        Bool.false_eq_true, ↓reduceIte, hOnnxIn, hTvSh, hValSh, hEvalO, pure, Except.pure])
-    rfl hRel
-
 private theorem lowerHardSigmoid_sim
     {opset : Int} {inits : List OnnxInitSpec}
     {quantInits : OnnxQuantInitMap} {int64Inits : OnnxInt64InitMap} {nd : OnnxNode}
@@ -1469,6 +1430,7 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerRelu_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerClip_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerSigmoid_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+        · rename_i hStr; exact finishStep hS1 (fun hL => lowerTanh_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerHardSigmoid_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerHardSwish_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerGelu_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
@@ -1492,6 +1454,7 @@ theorem lowerOnnxNodes_sim
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerSoftmax_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerLayerNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerRmsNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+        · rename_i hStr; exact finishStep hS1 (fun hL => lowerGroupNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerPool_sim (kind := .max) hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerPool_sim (kind := .avg) hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
         · rename_i hStr; exact finishStep hS1 (fun hL => lowerFlatten_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
