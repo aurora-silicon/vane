@@ -867,166 +867,196 @@ def syncStateConverged
       syncDonationSatisfied hbTbl d
     else true) donations.size
 
+/-- Fast O(N^2) rebuild of transitive-closure reachability tables `(hbTbl, hblTbl)` matching
+    `buildHBReachTables (buildSyncFootprints pre syncs)` by maintaining running unions of
+    reachable predecessors over prior NE tasks. -/
+def rebuildHBReachTablesFast
+    (pre : Array PreparedEmitTask) (latestPeArr : Array (Option Nat))
+    (syncs : Array TaskSyncInfo) : Array (Array Bool) × Array (Array Bool) := Id.run do
+  let n := pre.size
+  let mut hbTbl : Array (Array Bool) := Array.mkEmpty n
+  let mut hblTbl : Array (Array Bool) := Array.mkEmpty n
+  let mut hbNeUnion : Array Bool := Array.replicate n false
+  let mut hblNeUnion : Array Bool := Array.replicate n false
+  for r in [:n] do
+    let sr := syncs[r]!
+    let isPe := pre[r]!.task.engine == .pe
+    let lp? := latestPeArr[r]!
+    let mut hbRow : Array Bool :=
+      if sr.src1WaitNe5 then hbNeUnion else Array.replicate n false
+    if sr.src1WaitPe22 then
+      if let some lp := lp? then
+        let lpRow := hbTbl[lp]!
+        hbRow := hbRow.set! lp true
+        for k in [:lp] do
+          if lpRow[k]! then
+            hbRow := hbRow.set! k true
+    let mut hblRow : Array Bool :=
+      if sr.src1WaitNe5 then hblNeUnion else Array.replicate n false
+    if sr.src1WaitPe22 || isPe then
+      if let some lp := lp? then
+        let lpRow := hblTbl[lp]!
+        hblRow := hblRow.set! lp true
+        for k in [:lp] do
+          if lpRow[k]! then
+            hblRow := hblRow.set! k true
+    hbTbl := hbTbl.push hbRow
+    hblTbl := hblTbl.push hblRow
+    if pre[r]!.task.engine == .ne then
+      hbNeUnion := hbNeUnion.set! r true
+      hblNeUnion := hblNeUnion.set! r true
+      for k in [:r] do
+        if hbRow[k]! then
+          hbNeUnion := hbNeUnion.set! k true
+        if hblRow[k]! then
+          hblNeUnion := hblNeUnion.set! k true
+  return (hbTbl, hblTbl)
+
+/-- Live mutable state threaded through one pass of `syncStep`. -/
+structure SyncStepState where
+  syncs : Array TaskSyncInfo
+  fps : Array VerifiedTaskFootprint
+  hbTbl : Array (Array Bool)
+  hblTbl : Array (Array Bool)
+  changed : Bool
+
+/-- Update task `idx`'s `src1DepKind`/`src1DepDist` in `SyncStepState` (does not alter HB tables). -/
+def syncStateSetDep (st : SyncStepState) (idx depKind depDist : Nat) : SyncStepState :=
+  let sNew := { st.syncs[idx]! with src1DepKind := depKind, src1DepDist := depDist }
+  { st with
+    syncs := st.syncs.set! idx sNew
+    fps := st.fps.set! idx { st.fps[idx]! with sync := sNew }
+    changed := true }
+
+/-- Apply `syncSetSrc1Wait`/`syncSetSrc2Wait` on `target` plus PE cascade chain (when `eng == .pe`),
+    keeping `fps` in sync in O(1) per flipped task and rebuilding `(hbTbl, hblTbl)` in O(N^2) only
+    when an HB-affecting bit (`src1WaitNe5` or `src1WaitPe22`) actually flips. -/
+def syncStateApplyWait
+    (pre : Array PreparedEmitTask) (latestPeArr : Array (Option Nat))
+    (isSrc2 : Bool) (k target : Nat) (eng : Engine) (st : SyncStepState) : SyncStepState := Id.run do
+  let n := pre.size
+  let mut syncs := st.syncs
+  let mut fps := st.fps
+  let mut changed := st.changed
+  let mut hbDirty := false
+  let (s', ch) := if isSrc2 then syncSetSrc2Wait syncs[target]! eng else syncSetSrc1Wait syncs[target]! eng
+  if ch then
+    syncs := syncs.set! target s'
+    fps := fps.set! target { fps[target]! with sync := s' }
+    changed := true
+    if !isSrc2 then hbDirty := true
+  if eng == .pe then
+    let mut cur? := latestPeArr[target]!
+    for _ in [:n] do
+      match cur? with
+      | some cur =>
+        if k < cur && !(k == cur || reachB st.hbTbl k cur) then
+          let (sc, c) := syncSetSrc1Wait syncs[cur]! .pe
+          if c then
+            syncs := syncs.set! cur sc
+            fps := fps.set! cur { fps[cur]! with sync := sc }
+            changed := true
+            hbDirty := true
+          cur? := latestPeArr[cur]!
+        else
+          break
+      | none => break
+  let (hbTbl, hblTbl) :=
+    if hbDirty then rebuildHBReachTablesFast pre latestPeArr syncs
+    else (st.hbTbl, st.hblTbl)
+  return { syncs := syncs, fps := fps, hbTbl := hbTbl, hblTbl := hblTbl, changed := changed }
+
 /-- One monotone fixpoint iteration of `computeSynchronization`. -/
 def syncStep
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
     (initSyncs : Array TaskSyncInfo) : Array TaskSyncInfo × Bool := Id.run do
   let n := pre.size
-  let mut syncs := initSyncs
-  let fps := buildSyncFootprints pre syncs
-  let (hbTbl, hblTbl) := buildHBReachTables fps
-  let (latestNeArr, latestPeArr) := vLatestEngArrays fps
-  let hbEq := fun a b => a == b || reachB hbTbl a b
-  let mut changed := false
-
-  -- Without `poPe` in `stepHB`, establishing `HB(k, target)` (or `hbEq k lp` for `src2WaitPe22`)
-  -- from an earlier PE task `k < latestPe(target)` requires chaining `0x4104 bit 22` across every
-  -- intermediate PE task `k < cur ≤ latestPe(target)` until `hbEq k cur` holds.
-  let cascadePeChain := fun (s0 : Array TaskSyncInfo) (k target : Nat) => Id.run do
-    let mut s := s0
-    let mut ch := false
-    let mut cur? := latestPeArr[target]!
-    for _ in [:n] do
-      match cur? with
-      | some cur =>
-        if k < cur && !hbEq k cur then
-          let (s', c) := syncSetSrc1Wait s[cur]! .pe
-          if c then s := s.set! cur s'; ch := true
-          cur? := latestPeArr[cur]!
-        else
-          break
-      | none => break
-    return (s, ch)
+  let initFps := buildSyncFootprints pre initSyncs
+  let (initHbTbl, initHblTbl) := buildHBReachTables initFps
+  let (latestNeArr, latestPeArr) := vLatestEngArrays initFps
+  let mut st : SyncStepState := {
+    syncs := initSyncs
+    fps := initFps
+    hbTbl := initHbTbl
+    hblTbl := initHblTbl
+    changed := false
+  }
 
   for i in [1 : n] do
-    let ti := fps[i]!
+    let ti0 := initFps[i]!
     let latestNe := latestNeArr[i]!
     let latestPe := latestPeArr[i]!
-    for k in [:i] do
-      let tk := fps[k]!
+    for kRev in [:i] do
+      let k := i - 1 - kRev
+      let tk0 := initFps[k]!
 
       -- A. DRAM conflicts
-      for a in tk.dramAccesses do
-        for b in ti.dramAccesses do
+      for a in tk0.dramAccesses do
+        for b in ti0.dramAccesses do
           if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !syncDramPairSatisfied pre fps hbTbl latestPe k i a b then
+            if !syncDramPairSatisfied pre st.fps st.hbTbl latestPe k i a b then
               if b.port == .kernel then
-                if let some p := ti.extProducerTask then
+                if let some p := ti0.extProducerTask then
                   if k < p then
-                    let (s', ch) := syncSetSrc1Wait syncs[p]! tk.engine
-                    if ch then syncs := syncs.set! p s'; changed := true
-                    if tk.engine == .pe then
-                      let (s2, ch2) := cascadePeChain syncs k p
-                      if ch2 then syncs := s2; changed := true
-              else if ti.engine == .ne && ti.isNeCompute &&
-                      (b.port == .src1Dma || (ti.sync.hasSrc1Dma && b.port != .resDma)) then
-                if syncs[i]!.src1DepKind != 1 || syncs[i]!.src1DepDist != 0 then
-                  syncs := syncs.set! i { syncs[i]! with src1DepKind := 1, src1DepDist := 0 }; changed := true
-                if !hbEq k (i - 1) then
-                  let prev := i - 1
-                  let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
-                  if ch then syncs := syncs.set! prev s'; changed := true
-                  if tk.engine == .pe then
-                    let (s2, ch2) := cascadePeChain syncs k prev
-                    if ch2 then syncs := s2; changed := true
+                    st := syncStateApplyWait pre latestPeArr false k p tk0.engine st
+              else if ti0.engine == .ne && ti0.isNeCompute &&
+                      (b.port == .src1Dma || (ti0.sync.hasSrc1Dma && b.port != .resDma)) then
+                if st.syncs[i]!.src1DepKind != 1 || st.syncs[i]!.src1DepDist != 0 then
+                  st := syncStateSetDep st i 1 0
+                if !(k == i - 1 || reachB st.hbTbl k (i - 1)) then
+                  st := syncStateApplyWait pre latestPeArr false k (i - 1) tk0.engine st
                 else
-                  let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                  if ch then syncs := syncs.set! i s'; changed := true
-                  if tk.engine == .pe then
-                    let (s2, ch2) := cascadePeChain syncs k i
-                    if ch2 then syncs := s2; changed := true
-              else if ti.engine == .ne && b.port == .src1Dma then
-                let wantDepKind := syncDramWantDepKind pre ti i b
-                if vSrc1DramReadsFromWrite fps[i - 1]! ti then
-                  if syncs[i]!.src1DepKind != wantDepKind || syncs[i]!.src1DepDist != 0 then
-                    syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := 0 }; changed := true
-                  if !hbEq k (i - 1) then
-                    let prev := i - 1
-                    let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
-                    if ch then syncs := syncs.set! prev s'; changed := true
-                    if tk.engine == .pe then
-                      let (s2, ch2) := cascadePeChain syncs k prev
-                      if ch2 then syncs := s2; changed := true
+                  st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
+              else if ti0.engine == .ne && b.port == .src1Dma then
+                let wantDepKind := syncDramWantDepKind pre ti0 i b
+                if vSrc1DramReadsFromWrite initFps[i - 1]! ti0 then
+                  if st.syncs[i]!.src1DepKind != wantDepKind || st.syncs[i]!.src1DepDist != 0 then
+                    st := syncStateSetDep st i wantDepKind 0
+                  if !(k == i - 1 || reachB st.hbTbl k (i - 1)) then
+                    st := syncStateApplyWait pre latestPeArr false k (i - 1) tk0.engine st
                 else
-                  if syncs[i]!.src1DepKind != wantDepKind then
+                  if st.syncs[i]!.src1DepKind != wantDepKind then
                     let j := if b.resource == .scratch then (latestScratchWriterBefore pre i b.lo b.hi).getD k else k
                     let dist := min 15 (i - j - 1)
-                    syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := dist }; changed := true
-                  let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                  if ch then syncs := syncs.set! i s'; changed := true
-                  if tk.engine == .pe then
-                    let (s2, ch2) := cascadePeChain syncs k i
-                    if ch2 then syncs := s2; changed := true
-              else if ti.engine == .pe && b.port == .src2Dma then
-                let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-                if tk.engine == .pe then
-                  let (s2, ch2) := cascadePeChain syncs k i
-                  if ch2 then syncs := s2; changed := true
+                    st := syncStateSetDep st i wantDepKind dist
+                  st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
+              else if ti0.engine == .pe && b.port == .src2Dma then
+                st := syncStateApplyWait pre latestPeArr true k i tk0.engine st
               else
-                let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-                if tk.engine == .pe then
-                  let (s2, ch2) := cascadePeChain syncs k i
-                  if ch2 then syncs := s2; changed := true
+                st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
 
       -- B. L2 conflicts (including cross-strip WAR/WAW when Vane.Alloc reuses rolling L2 slots!)
-      for a in tk.l2Accesses do
-        for b in ti.l2Accesses do
+      for a in tk0.l2Accesses do
+        for b in ti0.l2Accesses do
           if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b then
-              if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
-                let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-                if tk.engine == .pe then
-                  let (s2, ch2) := cascadePeChain syncs k i
-                  if ch2 then syncs := s2; changed := true
-              else if ti.engine == .ne && ti.isNeCompute && ti.sync.hasSrc1Dma &&
+            if !syncL2PairSatisfied st.fps st.hbTbl st.hblTbl latestNe latestPe k i a b then
+              if ti0.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
+                st := syncStateApplyWait pre latestPeArr true k i tk0.engine st
+              else if ti0.engine == .ne && ti0.isNeCompute && ti0.sync.hasSrc1Dma &&
                       b.role != .resStage && b.role != .resL2 then
-                if syncs[i]!.src1DepKind != 1 || syncs[i]!.src1DepDist != 0 then
-                  syncs := syncs.set! i { syncs[i]! with src1DepKind := 1, src1DepDist := 0 }; changed := true
-                if !hbEq k (i - 1) then
-                  let prev := i - 1
-                  let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
-                  if ch then syncs := syncs.set! prev s'; changed := true
-                  if tk.engine == .pe then
-                    let (s2, ch2) := cascadePeChain syncs k prev
-                    if ch2 then syncs := s2; changed := true
-                let resNeedsR := a.role == .resStage || (a.role == .resL2 && tk.isMultiBatch)
+                if st.syncs[i]!.src1DepKind != 1 || st.syncs[i]!.src1DepDist != 0 then
+                  st := syncStateSetDep st i 1 0
+                if !(k == i - 1 || reachB st.hbTbl k (i - 1)) then
+                  st := syncStateApplyWait pre latestPeArr false k (i - 1) tk0.engine st
+                let resNeedsR := a.role == .resStage || (a.role == .resL2 && tk0.isMultiBatch)
                 if b.role == .src1Stage && resNeedsR then
-                  let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                  if ch then syncs := syncs.set! i s'; changed := true
-                  if tk.engine == .pe then
-                    let (s2, ch2) := cascadePeChain syncs k i
-                    if ch2 then syncs := s2; changed := true
+                  st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
               else
-                let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-                if tk.engine == .pe then
-                  let (s2, ch2) := cascadePeChain syncs k i
-                  if ch2 then syncs := s2; changed := true
+                st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
 
       -- B2. All-pairs BufferDonation conflicts: every reader `k` of donated `inSurf` must HB every writer `i` of `outSurf`
-      if syncDonationPairConflict donations tk ti then
-        if !reachB hbTbl k i then
-          let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-          if ch then syncs := syncs.set! i s'; changed := true
-          if tk.engine == .pe then
-            let (s2, ch2) := cascadePeChain syncs k i
-            if ch2 then syncs := s2; changed := true
+      if syncDonationPairConflict donations tk0 ti0 then
+        if !reachB st.hbTbl k i then
+          st := syncStateApplyWait pre latestPeArr false k i tk0.engine st
 
     -- C. Explicit happens-before edge for every active BufferDonation (`lastReadTask < firstWriteTask`)
     for d in donations do
       if d.firstWriteTask == i && d.lastReadTask < i then
-        if !syncDonationSatisfied hbTbl d then
+        if !syncDonationSatisfied st.hbTbl d then
           let eng := pre[d.lastReadTask]!.task.engine
-          let (s', ch) := syncSetSrc1Wait syncs[i]! eng
-          if ch then syncs := syncs.set! i s'; changed := true
-          if eng == .pe then
-            let (s2, ch2) := cascadePeChain syncs d.lastReadTask i
-            if ch2 then syncs := s2; changed := true
+          st := syncStateApplyWait pre latestPeArr false d.lastReadTask i eng st
 
-  return (syncs, changed)
+  return (st.syncs, st.changed)
 
 /-- Compute exact monotone S1–S5 barrier/dependency bits across all `MachineTask`s, uniformly
     covering DRAM RAW/WAR/WAW, L2 RAW/WAR/WAW (including cross-strip slot reuse!),

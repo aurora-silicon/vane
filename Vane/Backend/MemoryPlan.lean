@@ -93,6 +93,13 @@ private def maxConvThForOccupied
     | none =>
       if mid == 0 then break
       hi := mid - 1
+  if sh.is1x1 then
+    if let some (maxTh, _, _, _) := best then
+      if maxTh > 0 && maxTh < ho then
+        let balTh := ceilDiv ho (ceilDiv ho maxTh)
+        if balTh >= 1 && balTh < maxTh then
+          if let some (sb, rb, pk) := convStageBasesForTh target sh probe srcIsL2 resIsL2 occupied balTh then
+            return some (balTh, sb, rb, pk)
   return best
 
 def chooseConvTaskPlan
@@ -799,8 +806,8 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   -- Detect zero-copy aliasable `concat(axis=1)` joins (e.g., SOK channel split, matmul m>16 join)
   -- and zero-copy aliasable contiguous C-axis `slice` views!
   let mut skippedNodes : Array Bool := Array.replicate g.nodes.size false
-  -- Producer node `ni` redirected to write a subview `(parentOutVid, byteOffset)`
-  let mut prodSubviewOf : Array (Option (ValueId × Nat)) := Array.replicate g.nodes.size none
+  -- Producer node `ni` redirected to write a subview `(parentOutVid, byteOffset, parentOutPlacement)`
+  let mut prodSubviewOf : Array (Option (ValueId × Nat × Option EdgePlacementMode)) := Array.replicate g.nodes.size none
   -- Slice output ValueId redirected to `(parentInVid, byteOffset, sliceShape)`
   let mut readSubviewOf : Array (ValueId × ValueId × Nat × Shape4D) := #[]
   let mut sharedParents : Array ValueId := #[]
@@ -814,12 +821,14 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         | some 1 =>
           -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
           -- and is produced by an op that supports writing at an explicit `outByteOffset`
-          -- (`neConv 1x1`, `neMatmul` for `matmul_join`, or `neConv 3x3` when writing to scratch).
+          -- (`neConv 1x1`, `neMatmul` for `matmul_join`, `neConv 3x3` when writing to scratch,
+          -- or `pe` unary/binary ops).
           let mut canAlias : Bool := nd.inputs.size >= 2
           let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
           let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
           let outVid := nd.outputs[0]!.1
           let isOutSurf := g.outputs.contains outVid
+          let catPlace := (prog.getNodeMeta ni).outPlacement
           let outSh ← getSh outVid nd.name
           let outPlaneSt := outSh.planeStride
           let mut cCursor : Nat := 0
@@ -851,12 +860,19 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
                   cCursor := cCursor + pSh.c
                 else
                   canAlias := false
+              | .pe (.unary _) _ | .pe (.binary _ _) _ =>
+                if pSh.n == 1 && outSh.n == 1 then
+                  offsets := offsets.push (cCursor * outPlaneSt)
+                  prodIdxs := prodIdxs.push pIdx
+                  cCursor := cCursor + pSh.c
+                else
+                  canAlias := false
               | _ => canAlias := false
           if canAlias then
             skippedNodes := skippedNodes.set! ni true
             sharedParents := sharedParents.push outVid
             for k in [:prodIdxs.size] do
-              prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
+              prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!, catPlace))
         | none =>
           -- Zero-copy contiguous C-axis slice if NOT a graph output, input is a graph input surface,
           -- and ALL consumers are `neConv 1x1 s=(1,1)`!
@@ -933,9 +949,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             explicitViewCopy? := some cpZeroOut
           }
       | none =>
-        let (pVid?, subOff) := match prodSubviewOf[ni]! with
-          | some (pv, off) => (some pv, off)
-          | none => (none, 0)
+        let (pVid?, subOff, effOutPlace) := match prodSubviewOf[ni]! with
+          | some (pv, off, catPlace) => (some pv, off, catPlace)
+          | none => (none, 0, ndMeta.outPlacement)
         prepTasks := prepTasks.push {
           name := nd.name
           logicalId := logicalId
@@ -946,7 +962,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           parentVid? := pVid?
           subviewByteOff := subOff
           minDramBytes := desc.minDramBytes
-          outPlacement := ndMeta.outPlacement
+          outPlacement := effOutPlace
           src1Win := s1Win
           src2Win := s2Win
           resWin := rWin
@@ -954,9 +970,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           explicitViewCopy? := some desc.toViewCopy
         }
     | _ =>
-      let (pVid?, subOff) := match prodSubviewOf[ni]! with
-        | some (pv, off) => (some pv, off)
-        | none => (none, 0)
+      let (pVid?, subOff, effOutPlace) := match prodSubviewOf[ni]! with
+        | some (pv, off, catPlace) => (some pv, off, catPlace)
+        | none => (none, 0, ndMeta.outPlacement)
       prepTasks := prepTasks.push {
         name := nd.name
         logicalId := logicalId
@@ -966,7 +982,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         outShape := outSh
         parentVid? := pVid?
         subviewByteOff := subOff
-        outPlacement := ndMeta.outPlacement
+        outPlacement := effOutPlace
         src1Win := s1Win
         src2Win := s2Win
         resWin := rWin
@@ -1329,6 +1345,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   -- Helper: try planning all `n` tasks against a candidate `placedL2`
   let tryPlanAll (placedL2 : List PlacedBuf) : Except (Nat × String) (Array MachineTilePlan × Nat) := do
     let mut plans : Array MachineTilePlan := Array.mkEmpty n
+    let mut taskLiveRanges : Array (List Range) := Array.mkEmpty n
     let mut peakL2 : Nat := topOf placedL2
     let isVidL2 := fun (v : ValueId) =>
       if readSubviewOf.any (fun e => e.1 == v) then false
@@ -1481,8 +1498,79 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | .ok pl =>
         peakL2 := max peakL2 pl.l2Peak
         plans := plans.push pl
+        taskLiveRanges := taskLiveRanges.push liveRanges
       | .error msg =>
         throw (t, msg)
+
+    -- Rotate temporary L2 staging into strictly disjoint banks across maximal consecutive
+    -- independent NE conv runs (no L2 or DRAM RAW dependency inside the run) only when the
+    -- entire run fits in 2 MiB L2 without wrap-around. Under M4/M5's `stepHB` (no `poNe`),
+    -- wrapping rotation still requires `waitNe5` from the wrap point onward, whereas a
+    -- non-wrapping run eliminates all intra-run `waitNe5` barriers without inflating L2
+    -- footprint on long waves.
+    let isRotNeConv (j : Nat) : Bool :=
+      match plans[j]! with
+      | .neConv _ _ _ =>
+        let ptj := prepTasks[j]!
+        let sL2 := isVidL2 ptj.inputs[0]!
+        let rL2 := taskOutSurfIdx[j]!.isNone && (lookupPlaced placedL2 repOfTask[j]!).isSome
+        !sL2 || !rL2
+      | _ => false
+    let mut runStart : Nat := 0
+    for _ in [:n] do
+      if runStart >= n then break
+      if !isRotNeConv runStart then
+        runStart := runStart + 1
+      else
+        let mut runEnd := runStart + 1
+        let mut runOutVids : Array ValueId := #[prepTasks[runStart]!.outVid]
+        if let some pv := prepTasks[runStart]!.parentVid? then
+          runOutVids := runOutVids.push pv
+        for j in [runStart + 1 : n] do
+          if !isRotNeConv j then break
+          let ptj := prepTasks[j]!
+          -- Split the run on any RAW dependency (L2 or DRAM) on an earlier task in this run.
+          if runOutVids.contains ptj.inputs[0]! then break
+          runOutVids := runOutVids.push ptj.outVid
+          if let some pv := ptj.parentVid? then
+            runOutVids := runOutVids.push pv
+          runEnd := j + 1
+        if runEnd - runStart >= 2 then
+          let mut runLive : List Range := []
+          for j in [runStart : runEnd] do
+            runLive := taskLiveRanges[j]! ++ runLive
+          let mut usedTemp : List Range := []
+          let mut rotated : Array MachineTilePlan := Array.mkEmpty (runEnd - runStart)
+          let mut allFit := true
+          for j in [runStart : runEnd] do
+            match plans[j]! with
+            | .neConv cp lp? biasInKernel =>
+              let ptj := prepTasks[j]!
+              let sL2 := isVidL2 ptj.inputs[0]!
+              let rL2 := taskOutSurfIdx[j]!.isNone && (lookupPlaced placedL2 repOfTask[j]!).isSome
+              match convStageBasesForTh g.target cp.shape cp.tiling sL2 rL2 (usedTemp ++ runLive) cp.tiling.tileHeight with
+              | some (sb, rb, _) =>
+                let srcSz := if sL2 then 0 else alignUp (srcL2BytesConv cp.shape cp.tiling) dmaLineBytes
+                let resSz :=
+                  if rL2 then 0
+                  else if cp.direct then alignUp (neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv cp.shape cp.tiling) * cp.shape.phases) dmaLineBytes
+                  else alignUp (cp.tiling.tileHeight * cp.shape.vy * resRowStrideConv cp.shape cp.tiling) dmaLineBytes
+                let pk := max (maxEndOfRanges taskLiveRanges[j]!)
+                  (max (if sL2 then 0 else sb + srcSz) (if rL2 then 0 else rb + resSz))
+                if !sL2 then usedTemp := { base := sb, bytes := srcSz } :: usedTemp
+                if !rL2 then usedTemp := { base := rb, bytes := resSz } :: usedTemp
+                rotated := rotated.push (.neConv { cp with srcStageBase := sb, resStageBase := rb, l2TaskPeak := pk } lp? biasInKernel)
+              | none =>
+                allFit := false
+                break
+            | other =>
+              rotated := rotated.push other
+          if allFit then
+            for k in [:rotated.size] do
+              let pl := rotated[k]!
+              plans := plans.set! (runStart + k) pl
+              peakL2 := max peakL2 pl.l2Peak
+        runStart := runEnd
     pure (plans, peakL2)
 
   -- Selective L2 <-> DRAM spilling loop (total, bounded by `autoL2.size + 1` iterations!)

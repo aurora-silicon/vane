@@ -482,9 +482,9 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   tasks := tasks.push (fun () => checkErr "m4 neg #6: missing whole-task wait on DRAM scratch reuse (DRAM WAR) rejected" (do
     -- c0 (NE conv) writes slot 0, p1 (PE abs) reads slot 0 & writes slot 1,
     -- c2 (NE conv) reads slot 1 (via 0x4d00) & REUSES slot 0!
-    -- programOrderNEcompute gives HB(0, 2) (so WAW between c0 & c2 is ordered),
-    -- shifting c2's L2 bases to +0x40000 avoids L2 overlap with p1,
-    -- 0x4d00 orders DRAM RAW on slot 1, so clearing bit 22 on c2 isolates DRAM WAR with p1!
+    -- Setting bit 5 on c2 keeps WAW between c0 & c2 ordered without transitively
+    -- waiting on p1, shifting c2's L2 bases to +0x40000 avoids L2 overlap with p1,
+    -- and 0x4d00 orders DRAM RAW on slot 1, so clearing bit 22 on c2 isolates DRAM WAR with p1!
     let gWar ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
@@ -497,7 +497,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     }
     let fCfg ← findTaskRegFileOffset gWar.hwx gWar.info 2 regSrc1Cfg
     let origCfg ← readU32LE gWar.hwx fCfg
-    let stripped := origCfg &&& (~~~(cfgBitWaitPe22 ||| cfgBitWaitPe20))
+    let stripped := (origCfg ||| cfgBitWaitNe5) &&& (~~~(cfgBitWaitPe22 ||| cfgBitWaitPe20))
     let fSrc1 ← findTaskRegFileOffset gWar.hwx gWar.info 2 regSrc1Base
     let fRes ← findTaskRegFileOffset gWar.hwx gWar.info 2 regResBase
     let s1Base ← readU32LE gWar.hwx fSrc1
@@ -582,7 +582,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     }
     let fC0Res ← findTaskRegFileOffset gLive.hwx gLive.info 0 regResBase
     let c0Base ← readU32LE gLive.hwx fC0Res
-    tamperTaskRegAndVerify gLive.hwx gLive.info 1 regResBase c0Base
+    tamperTaskRegAndVerify gLive.hwx gLive.info 1 regSrc1Base c0Base
   ) "overwritten while live")
 
   -- Neg #10: Wrong multi-task header[2]/header[8] flags, 0x5900 on non-last task, dangling bit 22

@@ -118,6 +118,82 @@ private def checkSingleBatchControl (target : Target) : Except String Unit := do
     throw s!"single-batch control ({target.name}): unexpected waitPe22 = true for sN = 1 control"
   pure ()
 
+private def checkTransitivePeWaitNoSpuriousNe5 (target : Target) : Except String Unit := do
+  -- Regression test for stale `hbTbl` in `syncStep`:
+  -- `t0` (NE conv 1x1 -> DRAM scratch) -> `t1` (PE -> L2) -> `t2` (NE conv 1x1 -> output).
+  -- `t1` acquires `src1WaitNe5 = true` during `syncStep` (not Phase 1, since its input is DRAM).
+  -- `t2` waits on `t1` via `src1WaitPe22 = true`, which transitively establishes `HB(0, 1) -> HB(1, 2)`,
+  -- so `t2` must NOT receive a spurious `src1WaitNe5 = true` when its `resStage` reuses `t0`'s L2 bank.
+  let wBytes := u16ArrayToBytes (Array.replicate (16 * 16) (0x3400 : UInt16))
+  let convOp : AneOp :=
+    .neConv 1 1 1 1 .same .dense 16 16 (.fp16 wBytes) none .none none 0 "c"
+  -- Case A: multi-batch PE (`t2` has `src1WaitPe22 = true` seeded in Phase 1).
+  let shA : Shape4D := { n := 1, c := 16, h := 4, w := 32 }
+  let midA : Shape4D := { n := 1, c := 16, h := 4, w := 1 }
+  let progA : AneProgram := {
+    graph := {
+      target := target
+      inputs := #[(0, "x", shape4DToTensorType shA)]
+      nodes := #[
+        { name := "t0", op := convOp, inputs := #[0], outputs := #[(1, shape4DToTensorType shA)] },
+        { name := "t1", op := .pe (.reduce .sum { reduceW := true }) none, inputs := #[1], outputs := #[(2, shape4DToTensorType midA)] },
+        { name := "t2", op := convOp, inputs := #[2], outputs := #[(3, shape4DToTensorType midA)] }
+      ]
+      outputs := #[3]
+    }
+    inputShortNames := #["x"]
+    outputNames := #["y"]
+    defaultPlacement := .auto
+    nodeMeta := #[
+      { logicalId := "n0", outPlacement := some .dram },
+      { logicalId := "n1", outPlacement := some .l2 },
+      { logicalId := "y", outPlacement := some .auto }
+    ]
+  }
+  let (_, cmA) ← compileAneProgram progA .off false
+  let (sumA, fpsA) ← verifyHwxTasksWithFootprints cmA.hwx cmA.info (requireKnownTask := true)
+  if sumA.total != 3 || fpsA.size != 3 then
+    throw s!"transitive HB case A ({target.name}): expected 3 tasks, got {fpsA.size}"
+  if !fpsA[1]!.sync.src1WaitNe5 then
+    throw s!"transitive HB case A ({target.name}): expected t1 src1WaitNe5 = true"
+  if !fpsA[2]!.sync.src1WaitPe22 then
+    throw s!"transitive HB case A ({target.name}): expected t2 src1WaitPe22 = true"
+  if fpsA[2]!.sync.src1WaitNe5 then
+    throw s!"transitive HB case A ({target.name}): spurious src1WaitNe5 = true on t2 despite transitive HB(0,1)->HB(1,2)"
+  -- Case B: single-batch PE (`t2` acquires `src1WaitPe22` in `syncStep` via L2 staging reuse with `t1` and `t0`).
+  let shB : Shape4D := { n := 1, c := 16, h := 2, w := 32 }
+  let progB : AneProgram := {
+    graph := {
+      target := target
+      inputs := #[(0, "x", shape4DToTensorType shB)]
+      nodes := #[
+        { name := "t0", op := convOp, inputs := #[0], outputs := #[(1, shape4DToTensorType shB)] },
+        { name := "t1", op := .pe (.unary .abs) none, inputs := #[1], outputs := #[(2, shape4DToTensorType shB)] },
+        { name := "t2", op := convOp, inputs := #[2], outputs := #[(3, shape4DToTensorType shB)] }
+      ]
+      outputs := #[3]
+    }
+    inputShortNames := #["x"]
+    outputNames := #["y"]
+    defaultPlacement := .auto
+    nodeMeta := #[
+      { logicalId := "n0", outPlacement := some .dram },
+      { logicalId := "n1", outPlacement := some .l2 },
+      { logicalId := "y", outPlacement := some .auto }
+    ]
+  }
+  let (_, cmB) ← compileAneProgram progB .off false
+  let (sumB, fpsB) ← verifyHwxTasksWithFootprints cmB.hwx cmB.info (requireKnownTask := true)
+  if sumB.total != 3 || fpsB.size != 3 then
+    throw s!"transitive HB case B ({target.name}): expected 3 tasks, got {fpsB.size}"
+  if !fpsB[1]!.sync.src1WaitNe5 then
+    throw s!"transitive HB case B ({target.name}): expected t1 src1WaitNe5 = true"
+  if !fpsB[2]!.sync.src1WaitPe22 then
+    throw s!"transitive HB case B ({target.name}): expected t2 src1WaitPe22 = true"
+  if fpsB[2]!.sync.src1WaitNe5 then
+    throw s!"transitive HB case B ({target.name}): spurious src1WaitNe5 = true on t2 despite transitive HB(0,1)->HB(1,2)"
+  pure ()
+
 public def runMultiBatchL2SyncTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
   for target in allTargets do
@@ -146,6 +222,8 @@ public def runMultiBatchL2SyncTests (parallel : Bool := true) : IO (Array TestRe
       (checkNegativeMultiBatchL2Tamper target))
     tasks := tasks.push (fun () => checkOk s!"multiBatchL2 control ({target.name}): single-batch sN=1 peReduce(w, H=1) -> L2 -> peOp(sadd)"
       (checkSingleBatchControl target))
+    tasks := tasks.push (fun () => checkOk s!"syncStep transitive HB ({target.name}): downstream task via waitPe22 gets no spurious waitNe5"
+      (checkTransitivePeWaitNoSpuriousNe5 target))
   runTasks parallel tasks
 
 end MultiBatchL2SyncTests
