@@ -5,6 +5,7 @@ import Vane.Proofs.E2E.Surface
 import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.ValidateBridge
 import Vane.Proofs.E2E.Sim
+import Vane.Proofs.E2E.SimExtended
 import Vane.Proofs.CoreIR
 import Vane.Proofs.Fusion
 import Vane.Proofs.ViewSimplify
@@ -202,6 +203,31 @@ private theorem outSurfs_eq_onnxOutSurfs
     rw [hGetOnnx]
     exact surface_eq_surfaceOf_of_canonical _ _ _ hPadOi (fun ch r col => hElemCore ch r col)
 
+private theorem extractDefaultOnnxOpsetGo_ge7 {found? : Option Int}
+    {ops : List Vane.Frontend.Onnx.OnnxOpsetImport} {v : Int}
+    (hFound : ∀ f, found? = some f → f ≥ 7)
+    (h : extractDefaultOnnxOpsetGo found? ops = .ok v) : v ≥ 7 := by
+  induction ops generalizing found? with
+  | nil =>
+    unfold extractDefaultOnnxOpsetGo at h
+    cases hF : found? with
+    | none => simp [hF] at h
+    | some f => simp [hF] at h; subst h; exact hFound f hF
+  | cons op rest ih =>
+    unfold extractDefaultOnnxOpsetGo at h
+    split at h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · rename_i hNotLt
+          exact ih (fun f hf => by cases hf; omega) h
+    · exact ih hFound h
+
+private theorem extractDefaultOnnxOpset_ge7 {ops : List Vane.Frontend.Onnx.OnnxOpsetImport} {v : Int}
+    (h : extractDefaultOnnxOpset ops = .ok v) : v ≥ 7 :=
+  extractDefaultOnnxOpsetGo_ge7 (fun _ hF => by cases hF) h
+
 /-- Single unbroken top-level End-to-End ONNX → HWX Soundness Theorem
     (proving `Vane.Spec.S_compileOnnxBytes_e2e_sound`). -/
 theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := by
@@ -214,10 +240,10 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   have hLowerUnf := hLowerOnnx
   unfold lowerOnnxToCore at hLowerUnf
   obtain ⟨opset, hOpsetOk, hL00⟩ := except_bind_ok hLowerUnf
-  obtain ⟨⟨initSpecs, int64Inits, quantInits⟩, hInitSpecs, hL0⟩ := except_bind_ok hL00
+  obtain ⟨⟨initSpecs, int64Inits, quantInits, f32Inits⟩, hInitSpecs, hL0⟩ := except_bind_ok hL00
   obtain ⟨inSpecs, hInSpecs, hL1⟩ := except_bind_ok hL0
   obtain ⟨hOutsNonEmpty, hL2⟩ := except_ite_throw_ok hL1
-  obtain ⟨⟨nvF, mpF, i64F, deqMpF, coreNodes⟩, hNodesLower, hL3⟩ := except_bind_ok hL2
+  obtain ⟨⟨stFinal, coreNodes⟩, hNodesLower, hL3⟩ := except_bind_ok hL2
   obtain ⟨coreOutputs, hOutsResolve, hL4⟩ := except_bind_ok hL3
   obtain ⟨⟨⟩, hValG0, hPureG0⟩ := except_bind_ok hL4
   cases hPureG0
@@ -356,23 +382,54 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   simp only [List.reverse_nil, List.nil_append] at hInitRev
 
   have hInitNodup : (initSpecs.toList.map (·.name)).Nodup :=
-    extractOnnxAllInitSpecsWithQuant_nodup hInitSpecs
+    extractOnnxAllInitSpecsWithF32_nodup hInitSpecs
 
   have hDeqRelInit : DeqEnvRel resInit.1 [] [] envCore1Q :=
     ⟨fun _ => rfl, fun _ _ h => by cases h⟩
 
-  obtain ⟨envOnnxFinal, _, envCoreFinal, newNodes, hNodesEq, hEvalOnnxNodes, hEvalCoreOnnxNodes,
-    hRelFinal, _, hNNNodes⟩ :=
-    lowerOnnxNodes_sim opset initSpecs.toList int64Inits i64F quantInits model.graph.nodes.toList
-      resInit.1 nvF resInit.2.1 mpF [] deqMpF resInit.2.2 coreNodes
-      (buildOnnxInitEnv initSpecs.toList envOnnx0) [] envCore1Q hNodesLower hRel1 hDeqRelInit
-      (buildOnnxInitEnv_initEnvMatch initSpecs.toList envOnnx0 hInitNodup)
-  have hCoreNodesSplit : coreNodes = initNodes ++ newNodes := by
-    rw [hNodesEq, hInitRev]
+  let st0 : LowerState := {
+    fp16Inits := initSpecs.toList
+    constSpecs := []
+    quantInits := quantInits
+    int64Inits := int64Inits
+    f32Inits := f32Inits
+    deqMp := []
+    nextVid := resInit.1
+    mp := resInit.2.1
+    staticFp16 := []
+    symViews := []
+  }
+  let evalSt0 : OnnxEvalState := {
+    fp16Inits := initSpecs.toList
+    quantInits := quantInits
+    int64Inits := int64Inits
+    f32Inits := f32Inits
+    deqEnv := []
+    env := buildOnnxInitEnv initSpecs.toList envOnnx0
+  }
+  have hRelSt0 : LowerStateRel st0 evalSt0 envCore1Q := {
+    fp16InitsEq := rfl
+    quantInitsEq := rfl
+    int64InitsEq := rfl
+    f32InitsEq := rfl
+    deqRel := hDeqRelInit
+    envDom := fun nm => by
+      have hD := hRel1.1 nm
+      simpa [st0, evalSt0, lookupStaticFp16, lookupSymView] using hD
+    mpValid := hRel1.2.1
+    freshCore := hRel1.2.2
+    staticValid := fun _ _ h => by cases h
+    symValid := fun _ _ h => by cases h
+    fp16InitsMatch := buildOnnxInitEnv_initEnvMatch initSpecs.toList envOnnx0 hInitNodup
+    constSpecsMatch := fun _ _ h => by cases h
+  }
+
+  obtain ⟨evalStFinal, envCoreFinal, hEvalOnnxNodesExt, hEvalAllOnnx, hRelFinal, hNNNodes⟩ :=
+    lowerOnnxNodesExtended_sim opset model.graph.nodes.toList st0 stFinal resInit.2.2 coreNodes
+      evalSt0 envCore0Q envCore1Q hNodesLower (by rw [hInitRev]; exact hEvalInitOnnx) hRelSt0
 
   obtain ⟨ysCore, onnxOutSurfsList, hEvalCoreVals, hCollectOnnxOuts, hOutSurfsLen, hOutSurfsAt⟩ :=
-    resolveOnnxOutputs_sim model.graph.outputs.toList coreOutputs nvF mpF envOnnxFinal envCoreFinal
-      hOutsResolve hRelFinal
+    resolveOnnxOutputs_ext_sim model.graph.outputs.toList coreOutputs hOutsResolve hRelFinal
 
   have hInMatch : inputShapesMatch envCore0Q g0Def.inputs.toList = true := by
     rw [hG0InList]
@@ -388,9 +445,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     unfold evalGraphOutputs evalGraph
     rw [hEnv0Lift]
     simp only [hInMatch, ↓reduceIte]
-    have hEvalAll : evalNodes onnxCoreQuantSem envCore0Q g0Def.nodes.toList = some envCoreFinal := by
-      simp only [g0Def, hCoreNodesSplit, evalNodes_append, hEvalInitOnnx, Option.bind_some, hEvalCoreOnnxNodes]
-    simp only [g0Def, hEvalAll, hEvalCoreVals]
+    simp only [g0Def, hEvalAllOnnx, hEvalCoreVals]
 
   have hEvalOnnxG3 : evalGraphOutputs onnxCoreQuantSem g3 (liftFp16Env env0) =
       some (ysCore.map liftFp16Tensor) := by
@@ -422,15 +477,15 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
           simpa [Array.getElem_toList] using hSt
         have hJLt : j.val < (inputs[i.val]'hInLt).size := by rw [hSArr]; exact j.isLt
         exact hInNonNaN ⟨i.val, hInLt⟩ ⟨j.val, hJLt⟩ u (by simpa [hSArr] using hju)
-      have hEvalCoreNodes := (hNNNodes (hNNInit hAllNN0)).1
+      have hAllNNExt0 : AllNonNaNExt st0 evalSt0 :=
+        ⟨fun nm vid sh hLu => hNNInit hAllNN0 nm vid sh false hLu rfl, fun _ _ h => by cases h⟩
+      have hEvalAllCore := (hNNNodes (by rw [hInitRev]; exact hEvalInitCore) hAllNNExt0).1
       have hG0 : evalGraphOutputs coreFp16QuantSem g0Def (liftFp16Env env0) =
           some (ysCore.map liftFp16Tensor) := by
         unfold evalGraphOutputs evalGraph
         rw [hEnv0Lift]
         simp only [hInMatch, ↓reduceIte]
-        have hEvalAll : evalNodes coreFp16QuantSem envCore0Q g0Def.nodes.toList = some envCoreFinal := by
-          simp only [g0Def, hCoreNodesSplit, evalNodes_append, hEvalInitCore, Option.bind_some, hEvalCoreNodes]
-        simp only [g0Def, hEvalAll, hEvalCoreVals]
+        simp only [g0Def, hEvalAllCore, hEvalCoreVals]
       have hG1 : evalGraphOutputs coreFp16QuantSem g1 (liftFp16Env env0) = some (ysCore.map liftFp16Tensor) := by
         rw [← hg1Eq]
         exact fuseConvActBitExactCore_bitExact_coreFp16QuantSem g0Def hwf0 env0 _ hG0
@@ -453,9 +508,17 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
   have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
-    unfold evalOnnxBytes evalOnnxGraph
-    simp only [bind, Except.bind, hParse, hOpsetOk, hInitSpecs, hInSpecs, hOutsNonEmpty,
-      Bool.false_eq_true, ↓reduceIte, hBuildEnv, hEvalOnnxNodes, hCollectOnnxOuts, pure, Except.pure]
+    have hExtOk : evalOnnxGraphExtended opset model.graph inputs = .ok onnxOutSurfsList.toArray := by
+      unfold evalOnnxGraphExtended
+      simp only [bind, Except.bind, hInitSpecs, hInSpecs, hOutsNonEmpty,
+        Bool.false_eq_true, ↓reduceIte, hBuildEnv, pure, Except.pure]
+      change (evalOnnxNodesExtended opset evalSt0 model.graph.nodes.toList >>=
+        fun stFinal => collectOnnxOutputs stFinal.env model.graph.outputs.toList >>=
+          fun outs => pure outs.toArray) = .ok onnxOutSurfsList.toArray
+      simp only [bind, Except.bind, hEvalOnnxNodesExt, hCollectOnnxOuts, pure, Except.pure]
+    unfold evalOnnxBytes
+    simp only [bind, Except.bind, hParse, hOpsetOk]
+    exact evalOnnxGraph_of_extended (extractDefaultOnnxOpset_ge7 hOpsetOk) hExtOk
 
   have hCoreInSurfs : multiCoreInputSurfaces g3 hCore env0 = some inputs := by
     have hCoreExt := extractMultiCoreDag_eq_some_desc hCore

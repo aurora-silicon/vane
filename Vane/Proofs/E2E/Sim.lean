@@ -1711,4 +1711,423 @@ theorem extractDagInputsLogical_of_specs (specs : List OnnxInputSpec) (base : Na
     have : (base + 1) + p.2 = base + (p.2 + 1) := by omega
     rw [this]
 
+-- ============================================================================
+-- Single-Node Simulation Wrapper (`lowerOnnxNode_step_sim`)
+-- ============================================================================
+
+private theorem bindOutputs_preserves_lt {α : Type} (bound : Nat)
+    (env : Env α) (outs : List (ValueId × TensorType)) (vals : List (TensorVal α))
+    (hGe : ∀ out ∈ outs, bound ≤ out.1) :
+    ∀ v, v < bound → bindOutputs env outs vals v = env v := by
+  induction outs generalizing env vals with
+  | nil => intro _ _; rfl
+  | cons o rest ih =>
+    cases vals with
+    | nil => intro _ _; rfl
+    | cons t ts =>
+      intro v hv
+      rcases o with ⟨vid, ty⟩
+      unfold bindOutputs
+      rw [ih (Env.set env vid t) ts (fun x hx => hGe x (List.mem_cons_of_mem _ hx)) v hv]
+      have hB : bound ≤ vid := hGe (vid, ty) List.mem_cons_self
+      simp only [Env.set, beq_false_of_ne (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hB)),
+        Bool.false_eq_true, ↓reduceIte]
+
+private theorem evalNodes_preserves_lt_of_outputs_ge {Op α : Type}
+    (sem : OpSemantics Op α) (bound : Nat) (env env' : Env α) (nds : List (IRNode Op))
+    (hEv : evalNodes sem env nds = some env')
+    (hOutGe : ∀ n ∈ nds, ∀ out ∈ n.outputs.toList, bound ≤ out.1) :
+    ∀ v, v < bound → env' v = env v := by
+  induction nds generalizing env with
+  | nil =>
+    cases hEv; intro _ _; rfl
+  | cons nd rest ih =>
+    unfold evalNodes at hEv
+    cases hNd : evalNode sem env nd with
+    | none => simp [hNd] at hEv
+    | some env1 =>
+      simp only [hNd] at hEv
+      intro v hv
+      rw [ih env1 hEv (fun n hn => hOutGe n (List.mem_cons_of_mem _ hn)) v hv]
+      unfold evalNode at hNd
+      cases hIns : lookupAll env nd.inputs.toList with
+      | none => simp [hIns] at hNd
+      | some inVals =>
+        simp only [hIns] at hNd
+        cases hOp : sem.evalOp nd.op inVals (nd.outputs.toList.map Prod.snd) with
+        | none => simp [hOp] at hNd
+        | some outVals =>
+          simp only [hOp] at hNd
+          split at hNd
+          · cases hNd
+            exact bindOutputs_preserves_lt bound env nd.outputs.toList outVals
+              (hOutGe nd List.mem_cons_self) v hv
+          · cases hNd
+
+private theorem emitDeqWeightNodes_outputs_ge (baseName : String) (nextVid cout cin kh kw : Nat)
+    (qSpec : Quant.QuantWeightSpec) :
+    ∀ n ∈ emitDeqWeightNodes baseName nextVid cout cin kh kw qSpec,
+      ∀ out ∈ n.outputs.toList, nextVid ≤ out.1 := by
+  intro n hn out hout
+  unfold emitDeqWeightNodes at hn
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
+  rcases hn with rfl | rfl <;> simp only [List.mem_singleton] at hout <;>
+    subst hout <;> omega
+
+private theorem lowerCastQuantToInt64_ge {opset : Int} {int64Inits int64Inits1 : OnnxInt64InitMap}
+    {quantInits : OnnxQuantInitMap} {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {deqMp deqMp1 : OnnxDeqLowerMap} {coreNds : List (IRNode CoreOp)} {nd : OnnxNode}
+    (h : lowerCastQuantToInt64 opset int64Inits quantInits nextVid mp deqMp nd =
+      .ok (nv1, mp1, int64Inits1, deqMp1, coreNds)) :
+    nextVid ≤ nv1 ∧ ∀ n ∈ coreNds, ∀ out ∈ n.outputs.toList, nextVid ≤ out.1 := by
+  unfold lowerCastQuantToInt64 at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨_, _, h2⟩ := except_bind_ok h1
+  obtain ⟨_, _, h3⟩ := except_bind_ok h2
+  obtain ⟨_, h4⟩ := except_ite_throw_ok h3
+  cases hQ : onnxQuantInitLookup quantInits nd.inputs[0]! with
+  | none => simp [hQ] at h4
+  | some qInit =>
+    simp only [hQ] at h4
+    obtain ⟨_, h5⟩ := except_ite_throw_ok h4
+    obtain ⟨_, h6⟩ := except_ite_throw_ok h5
+    cases h6
+    exact ⟨Nat.le_refl _, fun _ hm => by cases hm⟩
+
+private theorem lowerGatherPal_ge {inits : List OnnxInitSpec} {int64Inits int64Inits1 : OnnxInt64InitMap}
+    {quantInits : OnnxQuantInitMap} {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {deqMp deqMp1 : OnnxDeqLowerMap} {coreNds : List (IRNode CoreOp)} {nd : OnnxNode}
+    (h : lowerGatherPal inits int64Inits quantInits nextVid mp deqMp nd =
+      .ok (nv1, mp1, int64Inits1, deqMp1, coreNds)) :
+    nextVid ≤ nv1 ∧ ∀ n ∈ coreNds, ∀ out ∈ n.outputs.toList, nextVid ≤ out.1 := by
+  unfold lowerGatherPal at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨_, _, h2⟩ := except_bind_ok h1
+  obtain ⟨_, _, h3⟩ := except_bind_ok h2
+  obtain ⟨_, h4⟩ := except_ite_throw_ok h3
+  cases hD : onnxFp16InitLookup inits nd.inputs[0]! with
+  | none => simp [hD] at h4
+  | some dataSpec =>
+    simp only [hD] at h4
+    obtain ⟨⟨numEntries, wBits⟩, _, h5⟩ := except_bind_ok h4
+    obtain ⟨_, h6⟩ := except_ite_throw_ok h5
+    obtain ⟨_, h7⟩ := except_ite_throw_ok h6
+    cases hI : onnxInt64EnvLookup int64Inits nd.inputs[1]! with
+    | none => simp [hI] at h7
+    | some idxSpec =>
+      simp only [hI] at h7
+      obtain ⟨⟨cout, cin, kh, kw⟩, _, h8⟩ := except_bind_ok h7
+      obtain ⟨_, h9⟩ := except_ite_throw_ok h8
+      split at h9
+      · cases h9
+        exact ⟨by omega, emitDeqWeightNodes_outputs_ge _ nextVid cout cin kh kw _⟩
+      · cases h9
+
+private theorem lowerDequantizeLinear_ge {opset : Int} {inits : List OnnxInitSpec}
+    {quantInits : OnnxQuantInitMap} {nextVid nv1 : Nat} {mp mp1 : OnnxLowerMap}
+    {deqMp deqMp1 : OnnxDeqLowerMap} {coreNds : List (IRNode CoreOp)} {nd : OnnxNode}
+    (h : lowerDequantizeLinear opset inits quantInits nextVid mp deqMp nd =
+      .ok (nv1, mp1, deqMp1, coreNds)) :
+    nextVid ≤ nv1 ∧ ∀ n ∈ coreNds, ∀ out ∈ n.outputs.toList, nextVid ≤ out.1 := by
+  unfold lowerDequantizeLinear at h
+  obtain ⟨_, h1⟩ := except_ite_prop_throw_ok h
+  obtain ⟨_, h2⟩ := except_ite_throw_ok h1
+  obtain ⟨_, _, h3⟩ := except_bind_ok h2
+  obtain ⟨_, _, h4⟩ := except_bind_ok h3
+  obtain ⟨_, h5⟩ := except_ite_throw_ok h4
+  cases hX : onnxQuantInitLookup quantInits nd.inputs[0]! with
+  | none => simp [hX] at h5
+  | some xSpec =>
+    simp only [hX] at h5
+    obtain ⟨_, h6⟩ := except_ite_throw_ok h5
+    obtain ⟨⟨cout, cin, kh, kw⟩, _, h7⟩ := except_bind_ok h6
+    obtain ⟨_, h8⟩ := except_ite_throw_ok h7
+    cases hS : onnxFp16InitLookup inits nd.inputs[1]! with
+    | none => simp [hS] at h8
+    | some scaleSpec =>
+      simp only [hS] at h8
+      obtain ⟨_, _, h9⟩ := except_bind_ok h8
+      obtain ⟨⟨_, _⟩, _, h10⟩ := except_bind_ok h9
+      obtain ⟨_, _, h11⟩ := except_bind_ok h10
+      split at h11
+      · cases h11
+        exact ⟨by omega, emitDeqWeightNodes_outputs_ge _ nextVid cout cin kh kw _⟩
+      · cases h11
+
+private theorem lowerConvQuant_ge {inits : List OnnxInitSpec} {nextVid nv1 : Nat}
+    {mp mp1 : OnnxLowerMap} {deqMp : OnnxDeqLowerMap} {coreNds : List (IRNode CoreOp)} {nd : OnnxNode}
+    (h : lowerConvQuant inits nextVid mp deqMp nd = .ok (nv1, mp1, coreNds)) :
+    nextVid ≤ nv1 ∧ ∀ n ∈ coreNds, ∀ out ∈ n.outputs.toList, nextVid ≤ out.1 := by
+  unfold lowerConvQuant at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨_, _, h2⟩ := except_bind_ok h1
+  obtain ⟨_, h3⟩ := except_ite_throw_ok h2
+  obtain ⟨⟨_, xShape⟩, _, h4⟩ := except_bind_ok h3
+  cases hW : lookupDeqLowerMap deqMp nd.inputs[1]! with
+  | none => simp [hW] at h4
+  | some wEntry =>
+    simp only [hW] at h4
+    split at h4
+    · obtain ⟨_, h5⟩ := except_ite_throw_ok h4
+      obtain ⟨⟨_, _⟩, _, h6⟩ := except_bind_ok h5
+      obtain ⟨_, _, h7⟩ := except_bind_ok h6
+      obtain ⟨_, _, h8⟩ := except_bind_ok h7
+      obtain ⟨_, h9⟩ := except_ite_throw_ok h8
+      obtain ⟨_, h10⟩ := except_ite_throw_ok h9
+      obtain ⟨_, h11⟩ := except_ite_throw_ok h10
+      cases h11
+      refine ⟨by omega, fun n hn out hout => ?_⟩
+      simp only [List.mem_singleton] at hn; subst hn
+      simp only [List.mem_singleton] at hout; subst hout; omega
+    · split at h4
+      · obtain ⟨_, h5⟩ := except_ite_throw_ok h4
+        obtain ⟨⟨_, _⟩, _, h6⟩ := except_bind_ok h5
+        obtain ⟨_, _, h7⟩ := except_bind_ok h6
+        obtain ⟨_, _, h8⟩ := except_bind_ok h7
+        obtain ⟨_, h9⟩ := except_ite_throw_ok h8
+        obtain ⟨_, h10⟩ := except_ite_throw_ok h9
+        obtain ⟨_, h11⟩ := except_ite_throw_ok h10
+        obtain ⟨_, h12⟩ := except_ite_throw_ok h11
+        cases h12
+        refine ⟨by omega, fun n hn out hout => ?_⟩
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
+        rcases hn with rfl | rfl | rfl <;>
+          simp only [List.mem_singleton] at hout <;> subst hout <;> omega
+      · cases h4
+    · cases h4
+
+private theorem lowerGemmQuant_ge {inits : List OnnxInitSpec} {nextVid nv1 : Nat}
+    {mp mp1 : OnnxLowerMap} {deqMp : OnnxDeqLowerMap} {coreNds : List (IRNode CoreOp)} {nd : OnnxNode}
+    (h : lowerGemmQuant inits nextVid mp deqMp nd = .ok (nv1, mp1, coreNds)) :
+    nextVid ≤ nv1 ∧ ∀ n ∈ coreNds, ∀ out ∈ n.outputs.toList, nextVid ≤ out.1 := by
+  unfold lowerGemmQuant at h
+  obtain ⟨_, h1⟩ := except_ite_throw_ok h
+  obtain ⟨_, _, h2⟩ := except_bind_ok h1
+  obtain ⟨_, _, h3⟩ := except_bind_ok h2
+  obtain ⟨_, h4⟩ := except_ite_throw_ok h3
+  obtain ⟨⟨_, _⟩, _, h5⟩ := except_bind_ok h4
+  cases hW : lookupDeqLowerMap deqMp nd.inputs[1]! with
+  | none => simp [hW] at h5
+  | some wEntry =>
+    simp only [hW] at h5
+    obtain ⟨⟨_, _⟩, _, h6⟩ := except_bind_ok h5
+    obtain ⟨_, _, h7⟩ := except_bind_ok h6
+    obtain ⟨⟨_, _⟩, _, h8⟩ := except_bind_ok h7
+    obtain ⟨_, h9⟩ := except_ite_throw_ok h8
+    obtain ⟨_, h10⟩ := except_ite_throw_ok h9
+    obtain ⟨_, _, h11⟩ := except_bind_ok h10
+    obtain ⟨_, h12⟩ := except_ite_throw_ok h11
+    cases h12
+    refine ⟨by omega, fun n hn out hout => ?_⟩
+    simp only [List.mem_singleton] at hn; subst hn
+    simp only [List.mem_singleton] at hout; subst hout; omega
+
+/-- Single-node simulation of `lowerOnnxNode`, exposing `nextVid ≤ nv1` and preservation of all
+    existing CoreIR bindings `< nextVid` so `SimExtended` can compose legacy lowering with
+    deferred symbolic views. -/
+theorem lowerOnnxNode_step_sim
+    (opset : Int) (inits : List OnnxInitSpec) (int64Inits int64Inits1 : OnnxInt64InitMap)
+    (quantInits : OnnxQuantInitMap) (nd : OnnxNode)
+    (nextVid nv1 : Nat) (mp mp1 : OnnxLowerMap)
+    (deqMp deqMp1 : OnnxDeqLowerMap) (coreNds : List (IRNode CoreOp))
+    (envOnnx : OnnxValEnv) (deqEnv : OnnxDeqWeightMap) (envCore : Env CoreQuantScalar)
+    (hStep : lowerOnnxNode opset inits int64Inits quantInits nextVid mp deqMp nd =
+      .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
+    (hRel : LowerEnvRel nextVid mp envOnnx envCore)
+    (hDeqRel : DeqEnvRel nextVid deqMp deqEnv envCore)
+    (hInit : InitEnvMatch inits envOnnx) :
+    ∃ (envOnnx1 : OnnxValEnv) (deqEnv1 : OnnxDeqWeightMap) (envCore1 : Env CoreQuantScalar),
+      nextVid ≤ nv1 ∧
+      (∀ v, v < nextVid → envCore1 v = envCore v) ∧
+      evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+        .ok (envOnnx1, int64Inits1, deqEnv1) ∧
+      evalNodes onnxCoreQuantSem envCore coreNds = some envCore1 ∧
+      LowerEnvRel nv1 mp1 envOnnx1 envCore1 ∧
+      DeqEnvRel nv1 deqMp1 deqEnv1 envCore1 ∧
+      (AllNonNaN mp envOnnx →
+        evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
+        AllNonNaN mp1 envOnnx1) := by
+  have stepOfNodesSim
+      (hLe : nextVid ≤ nv1)
+      (hOutGe : ∀ n ∈ coreNds, ∀ out ∈ n.outputs.toList, nextVid ≤ out.1) :
+      ∃ (envOnnx1 : OnnxValEnv) (deqEnv1 : OnnxDeqWeightMap) (envCore1 : Env CoreQuantScalar),
+        nextVid ≤ nv1 ∧
+        (∀ v, v < nextVid → envCore1 v = envCore v) ∧
+        evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+          .ok (envOnnx1, int64Inits1, deqEnv1) ∧
+        evalNodes onnxCoreQuantSem envCore coreNds = some envCore1 ∧
+        LowerEnvRel nv1 mp1 envOnnx1 envCore1 ∧
+        DeqEnvRel nv1 deqMp1 deqEnv1 envCore1 ∧
+        (AllNonNaN mp envOnnx →
+          evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
+          AllNonNaN mp1 envOnnx1) := by
+    have hNodes1 : lowerOnnxNodes opset inits int64Inits quantInits nextVid mp deqMp [nd] [] =
+        .ok (nv1, mp1, int64Inits1, deqMp1, coreNds) := by
+      unfold lowerOnnxNodes
+      simp only [bind, Except.bind, hStep]
+      unfold lowerOnnxNodes
+      simp only [List.append_nil, List.reverse_reverse]
+    obtain ⟨envOnnx1, deqEnv1, envCore1, newNodes, hEqNds, hEvOnnx, hEvCore, hRel1, hDeq1, hNN⟩ :=
+      lowerOnnxNodes_sim opset inits int64Inits int64Inits1 quantInits [nd] nextVid nv1 mp mp1
+        deqMp deqMp1 [] coreNds envOnnx deqEnv envCore hNodes1 hRel hDeqRel hInit
+    simp only [List.reverse_nil, List.nil_append] at hEqNds
+    subst hEqNds
+    have hEvNd : evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+        .ok (envOnnx1, int64Inits1, deqEnv1) := by
+      unfold evalOnnxNodes at hEvOnnx
+      obtain ⟨⟨e1, i1, d1⟩, hNd, hTail⟩ := except_bind_ok hEvOnnx
+      cases hTail; exact hNd
+    exact ⟨envOnnx1, deqEnv1, envCore1, hLe,
+      evalNodes_preserves_lt_of_outputs_ge onnxCoreQuantSem nextVid envCore envCore1 coreNds hEvCore hOutGe,
+      hEvNd, hEvCore, hRel1, hDeq1, hNN⟩
+  have stepOfSingle
+      (hI64 : int64Inits1 = int64Inits) (hDeqEq : deqMp1 = deqMp)
+      (hRes : LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds
+        deqEnv envOnnx envCore) :
+      ∃ (envOnnx1 : OnnxValEnv) (deqEnv1 : OnnxDeqWeightMap) (envCore1 : Env CoreQuantScalar),
+        nextVid ≤ nv1 ∧
+        (∀ v, v < nextVid → envCore1 v = envCore v) ∧
+        evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+          .ok (envOnnx1, int64Inits1, deqEnv1) ∧
+        evalNodes onnxCoreQuantSem envCore coreNds = some envCore1 ∧
+        LowerEnvRel nv1 mp1 envOnnx1 envCore1 ∧
+        DeqEnvRel nv1 deqMp1 deqEnv1 envCore1 ∧
+        (AllNonNaN mp envOnnx →
+          evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
+          AllNonNaN mp1 envOnnx1) := by
+    subst hI64; subst hDeqEq
+    obtain ⟨envOnnx1, envCore1, hLe, hPres, _, hEvOnnx, hEvCore, hRel1, hNN⟩ := hRes
+    exact ⟨envOnnx1, deqEnv, envCore1, hLe, hPres, hEvOnnx, hEvCore, hRel1,
+      DeqEnvRel.mono hDeqRel hLe hPres, hNN⟩
+  have hStepUnf := hStep
+  unfold lowerOnnxNode at hStepUnf
+  obtain ⟨hDomOk, hS0⟩ := except_ite_throw_ok hStepUnf
+  obtain ⟨⟨⟩, hDisj, hS0q⟩ := except_bind_ok hS0
+  obtain ⟨⟨⟩, hDisjQ, hS0d⟩ := except_bind_ok hS0q
+  obtain ⟨⟨⟩, hDisjD, hS1⟩ := except_bind_ok hS0d
+  have hDisjDeq := checkOutputsDisjointFromDeq_of_lower hDeqRel hDisjD
+  cases hOp : nd.opType with
+  | _ =>
+    rw [hOp] at hS1
+    split at hS1
+    · obtain ⟨hLe, hOutGe⟩ := lowerCastQuantToInt64_ge hS1
+      exact stepOfNodesSim hLe hOutGe
+    · obtain ⟨hLe, hOutGe⟩ := lowerGatherPal_ge hS1
+      exact stepOfNodesSim hLe hOutGe
+    · obtain ⟨⟨nv1', mp1', deqMp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+      cases hPure
+      obtain ⟨hLe, hOutGe⟩ := lowerDequantizeLinear_ge hL
+      exact stepOfNodesSim hLe hOutGe
+    · rename_i hStr
+      by_cases hQ : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = true
+      · simp only [hQ, ↓reduceIte] at hS1
+        obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+        cases hPure
+        obtain ⟨hLe, hOutGe⟩ := lowerConvQuant_ge hL
+        exact stepOfNodesSim hLe hOutGe
+      · have hQF : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = false :=
+          Bool.eq_false_iff.mpr hQ
+        have hQFOnnx : (nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome) = false := by
+          rw [← hDeqRel.1]; exact hQF
+        simp only [hQF, Bool.false_eq_true, ↓reduceIte] at hS1
+        split at hS1
+        · split at hS1
+          · obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+            cases hPure
+            exact stepOfSingle rfl rfl
+              (lowerConv1D_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hQF hL hRel hDeqRel hInit)
+          · obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+            cases hPure
+            exact stepOfSingle rfl rfl
+              (lowerConv_sim hDomOk hDisj hDisjQ hDisjDeq hQFOnnx (hOp.trans hStr) hL hRel)
+        · simp only [Bool.and_false, Bool.false_eq_true, ↓reduceIte] at hS1
+          obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+          cases hPure
+          exact stepOfSingle rfl rfl
+            (lowerConv_sim hDomOk hDisj hDisjQ hDisjDeq hQFOnnx (hOp.trans hStr) hL hRel)
+    · rename_i hStr
+      by_cases hQ : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = true
+      · simp only [hQ, ↓reduceIte] at hS1
+        obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+        cases hPure
+        obtain ⟨hLe, hOutGe⟩ := lowerGemmQuant_ge hL
+        exact stepOfNodesSim hLe hOutGe
+      · have hQF : (nd.inputs.size >= 2 && (lookupDeqLowerMap deqMp nd.inputs[1]!).isSome) = false :=
+          Bool.eq_false_iff.mpr hQ
+        have hQFOnnx : (nd.inputs.size >= 2 && (onnxDeqWeightLookup deqEnv nd.inputs[1]!).isSome) = false := by
+          rw [← hDeqRel.1]; exact hQF
+        simp only [hQF, Bool.false_eq_true, ↓reduceIte] at hS1
+        obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+        cases hPure
+        exact stepOfSingle rfl rfl
+          (lowerGemm_sim hDomOk hDisj hDisjQ hDisjDeq hQFOnnx (hOp.trans hStr) hL hRel hInit)
+    · rename_i hStr
+      obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hS1
+      cases hPure
+      exact stepOfSingle rfl rfl
+        (lowerSplit_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
+    · dsimp only at hS1
+      have finishStep {k : Except String (Nat × OnnxLowerMap × List (IRNode CoreOp))}
+          (hBind : (k >>= fun p => pure (p.1, p.2.1, int64Inits, deqMp, p.2.2)) =
+            .ok (nv1, mp1, int64Inits1, deqMp1, coreNds))
+          (hSim : k = .ok (nv1, mp1, coreNds) →
+            LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds
+              deqEnv envOnnx envCore) :
+          ∃ (envOnnx1 : OnnxValEnv) (deqEnv1 : OnnxDeqWeightMap) (envCore1 : Env CoreQuantScalar),
+            nextVid ≤ nv1 ∧
+            (∀ v, v < nextVid → envCore1 v = envCore v) ∧
+            evalOnnxNode opset inits quantInits int64Inits deqEnv envOnnx nd =
+              .ok (envOnnx1, int64Inits1, deqEnv1) ∧
+            evalNodes onnxCoreQuantSem envCore coreNds = some envCore1 ∧
+            LowerEnvRel nv1 mp1 envOnnx1 envCore1 ∧
+            DeqEnvRel nv1 deqMp1 deqEnv1 envCore1 ∧
+            (AllNonNaN mp envOnnx →
+              evalNodes coreFp16QuantSem envCore coreNds = some envCore1 ∧
+              AllNonNaN mp1 envOnnx1) := by
+        obtain ⟨⟨nv1', mp1', coreNds'⟩, hL, hPure⟩ := except_bind_ok hBind
+        cases hPure
+        exact stepOfSingle rfl rfl (hSim hL)
+      split at hS1
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerRelu_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerClip_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerSigmoid_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerTanh_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerHardSigmoid_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerHardSwish_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerGelu_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerReciprocal_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerSqrt_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerNeg_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inl rfl)
+          (fun env' hEv => by unfold evalOnnxNode; simp [bind, Except.bind, pure, Except.pure, hDomOk, hDisj, hDisjQ, hDisjDeq, hOp, hStr, hEv])
+          hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inr (Or.inl rfl))
+          (fun env' hEv => by unfold evalOnnxNode; simp [bind, Except.bind, pure, Except.pure, hDomOk, hDisj, hDisjQ, hDisjDeq, hOp, hStr, hEv])
+          hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inr (Or.inr (Or.inl rfl)))
+          (fun env' hEv => by unfold evalOnnxNode; simp [bind, Except.bind, pure, Except.pure, hDomOk, hDisj, hDisjQ, hDisjDeq, hOp, hStr, hEv])
+          hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerOnnxPeBinary_sim (Or.inr (Or.inr (Or.inr rfl)))
+          (fun env' hEv => by unfold evalOnnxNode; simp [bind, Except.bind, pure, Except.pure, hDomOk, hDisj, hDisjQ, hDisjDeq, hOp, hStr, hEv])
+          hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerGlobalAveragePool_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerReduceMean_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerSoftmax_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerLayerNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerRmsNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerGroupNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerBatchNorm_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerPool_sim (kind := .max) hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerPool_sim (kind := .avg) hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerFlatten_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerConcat_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerReshape_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerTranspose_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerSlice_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerUnsqueeze_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerSqueeze_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerPad_sim hDomOk hDisj hDisjQ hDisjD (hOp.trans hStr) hL hRel hDeqRel hInit)
+      · rename_i hStr; exact finishStep hS1 (fun hL => lowerMatMul_sim hDomOk hDisj hDisjQ hDisjDeq (hOp.trans hStr) hL hRel hInit)
+      · cases hS1
+
 end Vane.Proofs.E2E
