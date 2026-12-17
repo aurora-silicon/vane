@@ -412,3 +412,102 @@ func TestComputeWhisperLogMelMatchesDirectReference(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeWhisperLogMel128MatchesDirectReference(t *testing.T) {
+	// 1. Silence (0 samples) with 128 Mel bins (Whisper v3 / v3-turbo) -> exact -1.5 everywhere.
+	silMel, err := ComputeWhisperLogMel(nil, 128)
+	if err != nil {
+		t.Fatalf("ComputeWhisperLogMel(nil, 128) failed: %v", err)
+	}
+	if len(silMel) != 128*WhisperNFrames {
+		t.Fatalf("silence 128-mel len=%d, want %d", len(silMel), 128*WhisperNFrames)
+	}
+	for i, v := range silMel {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || math.Abs(float64(v+1.5)) > 1e-6 {
+			t.Fatalf("silence 128-mel[%d]=%v, want -1.5", i, v)
+		}
+	}
+
+	// 2. Multi-tone + chirp signal verified against direct O(N^2) DFT + Slaney 128-Mel reference.
+	nSamples := 24000
+	samples := make([]float32, nSamples)
+	for i := 0; i < nSamples; i++ {
+		ts := float64(i) / float64(WhisperSampleRate)
+		samples[i] = float32(0.45*math.Sin(2.0*math.Pi*330.0*ts) +
+			0.3*math.Sin(2.0*math.Pi*2640.0*ts) +
+			0.2*math.Cos(2.0*math.Pi*(200.0+1200.0*ts)*ts))
+	}
+
+	got, err := ComputeWhisperLogMel(samples, 128)
+	if err != nil {
+		t.Fatalf("ComputeWhisperLogMel(128) failed: %v", err)
+	}
+	if len(got) != 128*WhisperNFrames {
+		t.Fatalf("128-mel len=%d, want %d", len(got), 128*WhisperNFrames)
+	}
+
+	minV, maxV := float32(math.Inf(1)), float32(math.Inf(-1))
+	for _, v := range got {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("non-finite 128-mel value: %v", v)
+		}
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	if diff := float64(maxV - minV); diff > 2.0+1e-5 {
+		t.Fatalf("128-mel dynamic range %v exceeds 2.0 (min=%v max=%v)", diff, minV, maxV)
+	}
+
+	fb, err := BuildWhisperMelFilterbank(128, WhisperNFFT, WhisperSampleRate)
+	if err != nil {
+		t.Fatalf("BuildWhisperMelFilterbank(128) failed: %v", err)
+	}
+	audio := PadOrTrimSamples(samples, WhisperNSamples)
+	const pad = WhisperNFFT / 2
+	padded := make([]float64, WhisperNSamples+2*pad)
+	for i := 0; i < pad; i++ {
+		padded[i] = float64(audio[pad-i])
+	}
+	for i := 0; i < WhisperNSamples; i++ {
+		padded[pad+i] = float64(audio[i])
+	}
+	for i := 0; i < pad; i++ {
+		padded[pad+WhisperNSamples+i] = float64(audio[WhisperNSamples-2-i])
+	}
+	globalMaxLog10 := float64(maxV)*4.0 - 4.0
+	for _, frameIdx := range []int{0, 50, 149} {
+		power := make([]float64, WhisperNFreqs)
+		for k := 0; k < WhisperNFreqs; k++ {
+			var re, im float64
+			for n := 0; n < WhisperNFFT; n++ {
+				w := 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(n)/float64(WhisperNFFT)))
+				xn := padded[frameIdx*WhisperHopLength+n] * w
+				ang := -2.0 * math.Pi * float64(k*n) / float64(WhisperNFFT)
+				re += xn * math.Cos(ang)
+				im += xn * math.Sin(ang)
+			}
+			power[k] = re*re + im*im
+		}
+		for m := 0; m < 128; m++ {
+			var acc float64
+			for k := 0; k < WhisperNFreqs; k++ {
+				acc += fb[m*WhisperNFreqs+k] * power[k]
+			}
+			if acc < 1e-10 {
+				acc = 1e-10
+			}
+			lv := math.Log10(acc)
+			if lv < globalMaxLog10-8.0 {
+				lv = globalMaxLog10 - 8.0
+			}
+			want := float32((lv + 4.0) / 4.0)
+			if d := math.Abs(float64(got[m*WhisperNFrames+frameIdx] - want)); d > 1e-5 {
+				t.Fatalf("128-mel frame %d bin %d: got %v, want %v (diff=%e)", frameIdx, m, got[m*WhisperNFrames+frameIdx], want, d)
+			}
+		}
+	}
+}

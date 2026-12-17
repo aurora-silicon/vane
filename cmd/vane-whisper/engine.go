@@ -542,12 +542,13 @@ func (e *WhisperEngine) BuildDefaultPromptTokens(lang, task string, timestamps b
 	}
 
 	if multilingual {
-		if lang == "" {
-			lang = "en"
+		langNorm := strings.ToLower(strings.TrimSpace(lang))
+		if langNorm == "" {
+			langNorm = "en"
 		}
-		langTok := lang
+		langTok := langNorm
 		if !strings.HasPrefix(langTok, "<|") {
-			langTok = "<|" + lang + "|>"
+			langTok = "<|" + langTok + "|>"
 		}
 		var langID int32
 		var foundLang bool
@@ -562,20 +563,18 @@ func (e *WhisperEngine) BuildDefaultPromptTokens(lang, task string, timestamps b
 		}
 		prompt = append(prompt, langID)
 
-		if task == "" {
-			task = "transcribe"
+		taskNorm := strings.ToLower(strings.TrimSpace(task))
+		if taskNorm == "" {
+			taskNorm = "transcribe"
 		}
+		taskKey := strings.TrimSuffix(strings.TrimPrefix(taskNorm, "<|"), "|>")
 		var taskID int32
 		var foundTask bool
 		if e.genCfg != nil && len(e.genCfg.TaskToID) > 0 {
-			taskID, foundTask = e.genCfg.TaskToID[task]
+			taskID, foundTask = e.genCfg.TaskToID[taskKey]
 		}
-		if !foundTask {
-			taskTok := task
-			if !strings.HasPrefix(taskTok, "<|") {
-				taskTok = "<|" + task + "|>"
-			}
-			taskID, foundTask = e.tok.TokenToID(taskTok)
+		if !foundTask && (taskKey == "transcribe" || taskKey == "translate") {
+			taskID, foundTask = e.tok.TokenToID("<|" + taskKey + "|>")
 		}
 		if !foundTask {
 			return nil, fmt.Errorf("unknown whisper task %q (expected \"transcribe\" or \"translate\")", task)

@@ -40,6 +40,8 @@ type WhisperManifest struct {
 	ModelName             string           `json:"model_name,omitempty"`
 	Target                string           `json:"target,omitempty"`
 	Quant                 string           `json:"quant,omitempty"`
+	EncoderQuant          string           `json:"encoder_quant,omitempty"`
+	DecoderQuant          string           `json:"decoder_quant,omitempty"`
 	LMHeadQuant           string           `json:"lm_head_quant,omitempty"`
 	DModel                int              `json:"d_model"`
 	NumMelBins            int              `json:"num_mel_bins"`
@@ -55,6 +57,7 @@ type WhisperManifest struct {
 	VocabSize             int              `json:"vocab_size"`
 	MaskValue             float32          `json:"mask_value,omitempty"`
 	LNPrescale            float32          `json:"ln_prescale,omitempty"`
+	DecoderLNPrescale     float32          `json:"decoder_ln_prescale,omitempty"`
 	DecoderStartTokenID   int32            `json:"decoder_start_token_id"`
 	BOSTokenID            int32            `json:"bos_token_id"`
 	EOSTokenID            int32            `json:"eos_token_id"`
