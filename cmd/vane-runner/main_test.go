@@ -70,6 +70,94 @@ func TestProbeCLIAndABIPrint(t *testing.T) {
 	}
 }
 
+func TestProbeCLIExtendedCapsAndLegacyFallback(t *testing.T) {
+	// 1. Extended 48-byte GetCapsExt with CapFlags = 0x3 (NoReplaySnapshot | ExternalSurfaces).
+	baseExt := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {
+			ABIVersion:  ane.ABIV3,
+			ChipFamily:  ane.ChipH17,
+			SectionSize: 16 << 20,
+			BindSize:    64 << 20,
+			ExecIOSize:  64 << 20,
+		},
+	}, nil)
+	extTr := ane.NewExternalMockTransport(baseExt, ane.CapH16NoReplaySnapshot|ane.CapH16ExternalSurfaces)
+
+	var stdout, stderr bytes.Buffer
+	rc := runCLI([]string{"probe"}, extTr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("probe (ext text) rc=%d stderr=%q", rc, stderr.String())
+	}
+	textOut := stdout.String()
+	if !strings.Contains(textOut, "caps_size=48") ||
+		!strings.Contains(textOut, "cap_flags=0x3") ||
+		!strings.Contains(textOut, "external_surfaces=true") {
+		t.Fatalf("unexpected extended probe text output: %q", textOut)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{"probe", "--json"}, extTr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("probe (ext json) rc=%d stderr=%q", rc, stderr.String())
+	}
+	var extDevs []ane.DeviceCaps
+	if err := json.Unmarshal(stdout.Bytes(), &extDevs); err != nil {
+		t.Fatalf("unmarshal ext probe json: %v", err)
+	}
+	if len(extDevs) != 1 {
+		t.Fatalf("len(extDevs)=%d, want 1", len(extDevs))
+	}
+	d := extDevs[0]
+	if d.Size != 48 || d.H16MaxSurfaces != ane.MaxSurfacesAll || d.H16MaxOutputs != ane.MaxSurfacesAll-1 ||
+		d.CapFlags != 0x3 || !d.HasNoReplaySnapshot || !d.HasExternalSurfaces {
+		t.Fatalf("unexpected extended DeviceCaps: %+v", d)
+	}
+
+	// 2. Extended transport with CapFlags = 0 reports external_surfaces=false.
+	zeroCapTr := ane.NewExternalMockTransport(ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH16},
+	}, nil), 0)
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{"probe"}, zeroCapTr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("probe (zero cap_flags) rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "cap_flags=0x0") || !strings.Contains(stdout.String(), "external_surfaces=false") {
+		t.Fatalf("unexpected zero-cap probe text: %q", stdout.String())
+	}
+
+	// 3. Legacy 32-byte GetCaps transport omits extended JSON fields and prints cap_flags=0x0 external_surfaces=false.
+	legacyTr := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH16},
+	}, nil)
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{"probe"}, legacyTr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("probe (legacy text) rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "caps_size=32") ||
+		!strings.Contains(stdout.String(), "cap_flags=0x0") ||
+		!strings.Contains(stdout.String(), "external_surfaces=false") {
+		t.Fatalf("unexpected legacy probe text: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{"probe", "--json"}, legacyTr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("probe (legacy json) rc=%d stderr=%q", rc, stderr.String())
+	}
+	rawJSON := stdout.String()
+	for _, omitted := range []string{"cap_flags", "has_external_surfaces", "has_no_replay_snapshot", "h16_max_surfaces", "h16_max_outputs"} {
+		if strings.Contains(rawJSON, omitted) {
+			t.Fatalf("legacy 32-byte probe JSON should omit %q via omitempty, got:\n%s", omitted, rawJSON)
+		}
+	}
+}
+
 func TestCompareSurfaceCLI(t *testing.T) {
 	dir := t.TempDir()
 	ten, err := ref.NewTensor(1, 2, 2, 4)

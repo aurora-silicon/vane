@@ -1,6 +1,7 @@
 package ane
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -387,9 +388,22 @@ func (pc *PreparedChain) ExecSync(inFenceFD int32, outFence bool) (int32, error)
 	return outFD, nil
 }
 
-// parseHWXSurfaceDirections scans the LC_SEGMENT_64 __FVMLIB commands in hwx to return
-// physical surface directions (1=input, 2=output) in exact HWX surface order.
-func parseHWXSurfaceDirections(hwx []byte) ([]uint32, error) {
+type hwxSurfaceLayout struct {
+	direction   uint32 // 1 = input, 2 = output
+	logicalSize uint64 // exact logical byte span (tensor n * batchStride)
+	allocSize   uint64 // 16 KiB-aligned allocation size: AlignUp(max(vmsize, logicalSize), 16384)
+}
+
+// parseHWXSurfaceLayouts scans __FVMLIB segments, LC_BUF_REF (cmd == 0x40), and
+// tensor descriptors (cmd == 4, subtype == 3) in hwx to return physical surface
+// directions, exact logical byte sizes, and 16 KiB-aligned allocation sizes in
+// exact HWX surface order.
+//
+// Real H16/H17 HWX files emitted by Vane/Hwx.lean name __FVMLIB sections "__const"
+// (inputs) and "__data" (outputs), and on H16 both segment vmsize and section size
+// are 16 KiB-aligned; resolving through LC_BUF_REF -> tensor descriptor recovers
+// the true logical byte span while preserving the required 16 KiB allocSize.
+func parseHWXSurfaceLayouts(hwx []byte) ([]hwxSurfaceLayout, error) {
 	if len(hwx) < 32 {
 		return nil, errors.New("HWX too small (< 32 bytes)")
 	}
@@ -399,7 +413,19 @@ func parseHWXSurfaceDirections(hwx []byte) ([]uint32, error) {
 	if cmdEnd > len(hwx) {
 		return nil, errors.New("HWX load commands exceed file length")
 	}
-	var dirs []uint32
+
+	type rawSurf struct {
+		direction uint32
+		vmsize    uint64
+		addr      uint64
+		sectName  string
+		sectSize  uint64
+	}
+	var rawSurfs []rawSurf
+	var bufRefs []string
+	bufRefByAddr := map[uint64]string{}
+	tensorSpans := map[string]uint64{}
+
 	cursor := 32
 	for ci := uint32(0); ci < ncmds; ci++ {
 		if cursor+8 > cmdEnd {
@@ -410,23 +436,136 @@ func parseHWXSurfaceDirections(hwx []byte) ([]uint32, error) {
 		if cmdsize < 8 || cursor+cmdsize > cmdEnd {
 			return nil, fmt.Errorf("invalid cmdsize %d at 0x%x", cmdsize, cursor)
 		}
-		if cmd == 0x19 && cmdsize >= 72 {
+		switch cmd {
+		case 0x19: // LC_SEGMENT_64
+			if cmdsize < 72 {
+				return nil, fmt.Errorf("LC_SEGMENT_64 cmdsize %d < 72", cmdsize)
+			}
 			segname, err := readFixedASCII(hwx, cursor+8, 16)
 			if err != nil {
 				return nil, err
 			}
 			if segname == "__FVMLIB" {
+				vmsize := binary.LittleEndian.Uint64(hwx[cursor+0x20:])
 				initprot := binary.LittleEndian.Uint32(hwx[cursor+0x3c:])
 				nsects := int(binary.LittleEndian.Uint32(hwx[cursor+0x40:]))
+				if nsects < 0 || cmdsize != 72+nsects*80 {
+					return nil, fmt.Errorf("__FVMLIB segment cmdsize mismatch (%d vs %d sections)", cmdsize, nsects)
+				}
 				for si := 0; si < nsects; si++ {
-					dirs = append(dirs, initprot)
+					soff := cursor + 72 + si*80
+					sectName, err := readFixedASCII(hwx, soff, 16)
+					if err != nil {
+						return nil, err
+					}
+					saddr := binary.LittleEndian.Uint64(hwx[soff+0x20:])
+					ssize := binary.LittleEndian.Uint64(hwx[soff+0x28:])
+					rawSurfs = append(rawSurfs, rawSurf{
+						direction: initprot,
+						vmsize:    vmsize,
+						addr:      saddr,
+						sectName:  sectName,
+						sectSize:  ssize,
+					})
+				}
+			}
+		case 0x40: // LC_BUF_REF
+			if cmdsize >= 32 {
+				addr := binary.LittleEndian.Uint64(hwx[cursor+0x10:])
+				if shortName, err := readFixedASCII(hwx, cursor+0x18, 8); err == nil && shortName != "" {
+					bufRefs = append(bufRefs, shortName)
+					if addr != 0 {
+						bufRefByAddr[addr] = shortName
+					}
+				}
+			}
+		case 4: // Descriptor
+			if cmdsize >= 0x80 {
+				subtype := binary.LittleEndian.Uint32(hwx[cursor+8:])
+				if subtype == 3 {
+					n := uint64(binary.LittleEndian.Uint32(hwx[cursor+0x28:]))
+					batchStride := binary.LittleEndian.Uint64(hwx[cursor+0x50:])
+					shortOff := int(binary.LittleEndian.Uint32(hwx[cursor+0x7c:]))
+					if shortOff >= 0 && shortOff < cmdsize {
+						rest := hwx[cursor+shortOff : cursor+cmdsize]
+						if nul := bytes.IndexByte(rest, 0); nul > 0 && n > 0 && batchStride > 0 && batchStride <= math.MaxUint64/n {
+							tensorSpans[string(rest[:nul])] = n * batchStride
+						}
+					}
 				}
 			}
 		}
 		cursor += cmdsize
 	}
-	if len(dirs) < 2 || len(dirs) > MaxSurfaces {
-		return nil, fmt.Errorf("HWX surface count %d out of range [2, %d]", len(dirs), MaxSurfaces)
+
+	if len(rawSurfs) < 2 || len(rawSurfs) > MaxSurfaces {
+		return nil, fmt.Errorf("HWX surface count %d out of range [2, %d]", len(rawSurfs), MaxSurfaces)
+	}
+
+	layouts := make([]hwxSurfaceLayout, len(rawSurfs))
+	var inCount, outCount int
+	for surfIdx, rs := range rawSurfs {
+		switch rs.direction {
+		case 1:
+			inCount++
+		case 2:
+			outCount++
+		default:
+			return nil, fmt.Errorf("HWX surface %d has invalid direction %d", surfIdx, rs.direction)
+		}
+
+		var logicalSize uint64
+		if rs.addr != 0 {
+			if shortName, ok := bufRefByAddr[rs.addr]; ok {
+				logicalSize = tensorSpans[shortName]
+			}
+		}
+		if logicalSize == 0 && surfIdx < len(bufRefs) {
+			logicalSize = tensorSpans[bufRefs[surfIdx]]
+		}
+		if logicalSize == 0 {
+			logicalSize = tensorSpans[rs.sectName]
+		}
+		if logicalSize == 0 {
+			if rs.sectSize > 0 {
+				logicalSize = rs.sectSize
+			} else {
+				logicalSize = rs.vmsize
+			}
+		}
+		if logicalSize == 0 || logicalSize > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("HWX surface %d has invalid logical size %d", surfIdx, logicalSize)
+		}
+		allocBase := rs.vmsize
+		if logicalSize > allocBase {
+			allocBase = logicalSize
+		}
+		allocSize, okAlign := alignUpU64(allocBase, PageSize16K)
+		if !okAlign || allocSize == 0 || allocSize > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("HWX surface %d alloc size %d overflows int", surfIdx, allocBase)
+		}
+		layouts[surfIdx] = hwxSurfaceLayout{
+			direction:   rs.direction,
+			logicalSize: logicalSize,
+			allocSize:   allocSize,
+		}
+	}
+	if inCount < 1 || outCount != 1 {
+		return nil, fmt.Errorf("HWX requires >=1 input and 1 output surface, got %d inputs and %d outputs", inCount, outCount)
+	}
+	return layouts, nil
+}
+
+// parseHWXSurfaceDirections scans the LC_SEGMENT_64 __FVMLIB commands in hwx to return
+// physical surface directions (1=input, 2=output) in exact HWX surface order.
+func parseHWXSurfaceDirections(hwx []byte) ([]uint32, error) {
+	layouts, err := parseHWXSurfaceLayouts(hwx)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make([]uint32, len(layouts))
+	for i, l := range layouts {
+		dirs[i] = l.direction
 	}
 	return dirs, nil
 }
@@ -796,6 +935,636 @@ func PrepareChainExternal(
 		graphOutputs:           graphOutputs,
 		directInputSlices:      directInputSlices,
 	}, nil
+}
+
+type externalColorPlan struct {
+	allocSize uint64
+	mapCPU    bool
+}
+
+type multiStageExternalPlan struct {
+	layouts     [][]hwxSurfaceLayout
+	outPhys     []int
+	colors      []externalColorPlan
+	stageOutExt []int         // per stage: color index for output surface, or -1
+	stageInExt  []map[int]int // per stage: physical input surfIdx -> color index
+	anyExternal bool
+}
+
+// planMultiStageExternalSurfaces analyzes a multi-stage DAG chain and computes a
+// minimal interval-colored pool of shared ExternalSurfaces for eligible inter-stage
+// edges while strictly enforcing:
+//   - whole-surface, non-packed destination input,
+//   - source logical output starting at byte offset 0 (enabling kernel prefix-slicing),
+//   - no intra-program aliasing (at most one slot of any stage binds a given external FD,
+//     and closed live ranges [srcStage, lastUseStage] forbid reusing a stage's input color
+//     for its own output),
+//   - CPU mapping (mapCPU=true) and extended live range whenever a producer output is also
+//     read as a graph output or by a fallback CPU downstreamCopy.
+func planMultiStageExternalSurfaces(
+	manifest *ChainManifest,
+	assets dagChainAssets,
+) (multiStageExternalPlan, bool) {
+	numStages := len(assets.prepared)
+	if numStages < 2 {
+		return multiStageExternalPlan{}, false
+	}
+
+	layouts := make([][]hwxSurfaceLayout, numStages)
+	inIndices := make([][]int, numStages)
+	outPhys := make([]int, numStages)
+	logicalOuts := make([][]StageLogicalOutput, numStages)
+
+	for i, ps := range assets.prepared {
+		ls, err := parseHWXSurfaceLayouts(ps.asset.hwxBytes)
+		if err != nil {
+			return multiStageExternalPlan{}, false
+		}
+		layouts[i] = ls
+		outIdx := -1
+		for sIdx, l := range ls {
+			switch l.direction {
+			case 1:
+				inIndices[i] = append(inIndices[i], sIdx)
+			case 2:
+				if outIdx >= 0 {
+					return multiStageExternalPlan{}, false
+				}
+				outIdx = sIdx
+			default:
+				return multiStageExternalPlan{}, false
+			}
+		}
+		if outIdx < 0 || len(ps.spec.Inputs) != len(inIndices[i]) {
+			return multiStageExternalPlan{}, false
+		}
+		outPhys[i] = outIdx
+		outLogicalSize := int(ls[outIdx].logicalSize)
+		if len(ps.manifestOutputs) > 0 {
+			los := make([]StageLogicalOutput, len(ps.manifestOutputs))
+			for oi, lo := range ps.manifestOutputs {
+				end, err := CheckedSliceRange(lo.Offset, lo.Bytes, outLogicalSize)
+				if err != nil {
+					return multiStageExternalPlan{}, false
+				}
+				lo.End = end
+				los[oi] = lo
+			}
+			logicalOuts[i] = los
+		} else {
+			logicalOuts[i] = []StageLogicalOutput{{
+				Name:   "",
+				Offset: 0,
+				Bytes:  outLogicalSize,
+				End:    outLogicalSize,
+			}}
+		}
+	}
+
+	type prodInfo struct {
+		eligible  bool
+		lastUse   int
+		allocSize uint64
+		needCPU   bool
+	}
+	prods := make([]prodInfo, numStages)
+
+	type edgeChoice struct {
+		srcStage   int
+		dstStage   int
+		dstSurfIdx int
+	}
+	var eligibleEdges []edgeChoice
+
+	for dstStage, ps := range assets.prepared {
+		seenProducer := make(map[int]bool, len(ps.spec.Inputs))
+		for k, src := range ps.spec.Inputs {
+			dstSurfIdx := inIndices[dstStage][k]
+			dstLayout := layouts[dstStage][dstSurfIdx]
+			dstLogicalSize := int(dstLayout.logicalSize)
+			switch src.From {
+			case "stage":
+				srcStage := assets.stageByName[src.Stage]
+				if src.Output < 0 || src.Output >= len(logicalOuts[srcStage]) {
+					return multiStageExternalPlan{}, false
+				}
+				lo := logicalOuts[srcStage][src.Output]
+				if lo.Bytes != dstLogicalSize {
+					return multiStageExternalPlan{}, false
+				}
+				if lo.Offset == 0 && !seenProducer[srcStage] {
+					seenProducer[srcStage] = true
+					eligibleEdges = append(eligibleEdges, edgeChoice{
+						srcStage:   srcStage,
+						dstStage:   dstStage,
+						dstSurfIdx: dstSurfIdx,
+					})
+					p := &prods[srcStage]
+					if !p.eligible {
+						p.eligible = true
+						p.allocSize = layouts[srcStage][outPhys[srcStage]].allocSize
+					}
+					if dstStage > p.lastUse {
+						p.lastUse = dstStage
+					}
+					if dstLayout.allocSize > p.allocSize {
+						p.allocSize = dstLayout.allocSize
+					}
+				} else {
+					// Fallback CPU copy (multi-output offset > 0 or duplicate producer slot).
+					prods[srcStage].needCPU = true
+					if numStages > prods[srcStage].lastUse {
+						prods[srcStage].lastUse = numStages
+					}
+				}
+			case "packed":
+				for _, sl := range src.Slots {
+					if sl.From == "stage" {
+						srcStage := assets.stageByName[sl.Stage]
+						prods[srcStage].needCPU = true
+						if numStages > prods[srcStage].lastUse {
+							prods[srcStage].lastUse = numStages
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, outSpec := range manifest.Outputs {
+		srcStage := assets.stageByName[outSpec.Stage]
+		prods[srcStage].needCPU = true
+		if numStages > prods[srcStage].lastUse {
+			prods[srcStage].lastUse = numStages
+		}
+	}
+
+	stageOutExt := make([]int, numStages)
+	for i := range stageOutExt {
+		stageOutExt[i] = -1
+	}
+	type colorState struct {
+		lastEnd   int
+		allocSize uint64
+		mapCPU    bool
+	}
+	var colors []colorState
+
+	for srcStage := 0; srcStage < numStages; srcStage++ {
+		p := prods[srcStage]
+		if !p.eligible {
+			continue
+		}
+		bestIdx := -1
+		// Pass 1: reuse the smallest free color that already fits via prefix-slicing.
+		for c := range colors {
+			if colors[c].lastEnd < srcStage && colors[c].allocSize >= p.allocSize {
+				if bestIdx < 0 || colors[c].allocSize < colors[bestIdx].allocSize {
+					bestIdx = c
+				}
+			}
+		}
+		// Pass 2: reuse the largest free color (growing its allocation size to fit).
+		if bestIdx < 0 {
+			for c := range colors {
+				if colors[c].lastEnd < srcStage {
+					if bestIdx < 0 || colors[c].allocSize > colors[bestIdx].allocSize {
+						bestIdx = c
+					}
+				}
+			}
+		}
+		if bestIdx < 0 {
+			bestIdx = len(colors)
+			colors = append(colors, colorState{
+				lastEnd:   p.lastUse,
+				allocSize: p.allocSize,
+				mapCPU:    p.needCPU,
+			})
+		} else {
+			colors[bestIdx].lastEnd = p.lastUse
+			if p.allocSize > colors[bestIdx].allocSize {
+				colors[bestIdx].allocSize = p.allocSize
+			}
+			colors[bestIdx].mapCPU = colors[bestIdx].mapCPU || p.needCPU
+		}
+		stageOutExt[srcStage] = bestIdx
+	}
+
+	if len(colors) == 0 {
+		return multiStageExternalPlan{}, false
+	}
+
+	colorPlans := make([]externalColorPlan, len(colors))
+	for c, cs := range colors {
+		colorPlans[c] = externalColorPlan{
+			allocSize: cs.allocSize,
+			mapCPU:    cs.mapCPU,
+		}
+	}
+
+	stageInExt := make([]map[int]int, numStages)
+	for _, e := range eligibleEdges {
+		c := stageOutExt[e.srcStage]
+		if c < 0 {
+			continue
+		}
+		if stageInExt[e.dstStage] == nil {
+			stageInExt[e.dstStage] = map[int]int{}
+		}
+		stageInExt[e.dstStage][e.dstSurfIdx] = c
+	}
+
+	return multiStageExternalPlan{
+		layouts:     layouts,
+		outPhys:     outPhys,
+		colors:      colorPlans,
+		stageOutExt: stageOutExt,
+		stageInExt:  stageInExt,
+		anyExternal: true,
+	}, true
+}
+
+// tryPrepareMultiStageExternal attempts to prepare a multi-stage in-place DAG chain
+// using an interval-colored pool of session-scoped external dma-buf surfaces for
+// zero-copy inter-stage handoffs and H16_EXEC_SYNC fence chaining.
+//
+// Returns (pc, false, nil) on success, (nil, true, nil) when external surfaces are
+// unavailable or unsupported (caller should fall back to standard PreparedChain),
+// or (nil, false, err) on a hard error after strict LIFO cleanup of all resources.
+func tryPrepareMultiStageExternal(
+	tr Transport,
+	manifest *ChainManifest,
+	opts ChainPrepareOptions,
+	assets dagChainAssets,
+) (*PreparedChain, bool, error) {
+	if !opts.InPlace || len(assets.prepared) < 2 {
+		return nil, true, nil
+	}
+	supported, devPath, probeErr := ProbeExternalSurfaces(tr, opts.Device, assets.expectedChip)
+	if probeErr != nil || !supported {
+		return nil, true, nil
+	}
+	plan, planOK := planMultiStageExternalSurfaces(manifest, assets)
+	if !planOK || !plan.anyExternal {
+		return nil, true, nil
+	}
+
+	pool := newSurfaceProgramPool(tr)
+	ok := false
+	defer func() {
+		if !ok {
+			pool.Close()
+		}
+	}()
+
+	if err := pool.CheckInPlacePageSize(); err != nil {
+		return nil, false, err
+	}
+
+	extSurfs := make([]*ExternalSurface, len(plan.colors))
+	for ci, col := range plan.colors {
+		surf, err := AllocateExternalSurface(tr, devPath, assets.expectedChip, int(col.allocSize), true, col.mapCPU)
+		if err != nil {
+			if errors.Is(err, syscall.EOPNOTSUPP) {
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf("allocate external surface[%d] (%d bytes): %w", ci, col.allocSize, err)
+		}
+		pool.TrackExternalSurface(surf)
+		extSurfs[ci] = surf
+	}
+
+	stages := make([]runtimeStage, len(assets.prepared))
+	var firstCaps DeviceCaps
+	targetDevice := devPath
+	for i, ps := range assets.prepared {
+		fd, caps, err := DiscoverDevice(tr, targetDevice, assets.expectedChip)
+		if err != nil {
+			if errors.Is(err, ErrNoMatchingDevice) {
+				return nil, false, err
+			}
+			return nil, false, fmt.Errorf("stage %q discover/open device: %w", ps.spec.Name, err)
+		}
+		pool.TrackFD(fd)
+		if i == 0 {
+			firstCaps = caps
+			targetDevice = caps.Path
+		}
+
+		numSurfs := len(plan.layouts[i])
+		extFDs := make([]int32, numSurfs)
+		for j := range extFDs {
+			extFDs[j] = -1
+		}
+		hasAnyExt := false
+		if c := plan.stageOutExt[i]; c >= 0 {
+			extFDs[plan.outPhys[i]] = extSurfs[c].FD
+			hasAnyExt = true
+		}
+		for sIdx, c := range plan.stageInExt[i] {
+			extFDs[sIdx] = extSurfs[c].FD
+			hasAnyExt = true
+		}
+
+		var loaded LoadedProgram
+		if hasAnyExt {
+			loaded, err = loadProgramExternal(tr, fd, ps.asset.hwxBytes, ps.asset.sections, extFDs)
+			if err != nil {
+				if errors.Is(err, syscall.EOPNOTSUPP) {
+					return nil, true, nil
+				}
+				return nil, false, fmt.Errorf("stage %q load program: %w", ps.spec.Name, err)
+			}
+		} else {
+			loaded, err = LoadProgram(tr, fd, ps.asset.hwxBytes, ps.asset.sections)
+			if err != nil {
+				return nil, false, fmt.Errorf("stage %q load program: %w", ps.spec.Name, err)
+			}
+		}
+
+		inIndices, outIndices, err := classifySurfaces(loaded, fmt.Sprintf("stage %q", ps.spec.Name))
+		if err != nil {
+			return nil, false, err
+		}
+		if len(outIndices) != 1 {
+			return nil, false, fmt.Errorf("stage %q ABI v3 program must have exactly 1 output surface, got %d", ps.spec.Name, len(outIndices))
+		}
+		outIdx := outIndices[0]
+		if len(ps.spec.Inputs) != len(inIndices) {
+			return nil, false, fmt.Errorf("stage %q declares %d inputs in chain manifest, HWX expects %d input surfaces",
+				ps.spec.Name, len(ps.spec.Inputs), len(inIndices))
+		}
+		if outIdx != plan.outPhys[i] || loaded.SurfaceCount != numSurfs {
+			return nil, false, fmt.Errorf("stage %q kernel surface layout mismatch after external load", ps.spec.Name)
+		}
+		if c := plan.stageOutExt[i]; c >= 0 && loaded.SurfaceSizes[outIdx] > extSurfs[c].AllocSize {
+			return nil, false, fmt.Errorf("stage %q output surface size %d exceeds external surface alloc %d",
+				ps.spec.Name, loaded.SurfaceSizes[outIdx], extSurfs[c].AllocSize)
+		}
+		for sIdx, c := range plan.stageInExt[i] {
+			if loaded.SurfaceSizes[sIdx] > extSurfs[c].AllocSize {
+				return nil, false, fmt.Errorf("stage %q input surface %d size %d exceeds external surface alloc %d",
+					ps.spec.Name, sIdx, loaded.SurfaceSizes[sIdx], extSurfs[c].AllocSize)
+			}
+		}
+
+		outSize := int(loaded.SurfaceSizes[outIdx])
+		var logicalOuts []StageLogicalOutput
+		if len(ps.manifestOutputs) > 0 {
+			logicalOuts = make([]StageLogicalOutput, len(ps.manifestOutputs))
+			for oi, lo := range ps.manifestOutputs {
+				end, err := CheckedSliceRange(lo.Offset, lo.Bytes, outSize)
+				if err != nil {
+					return nil, false, fmt.Errorf("stage %q logical output[%d] (%s): %w", ps.spec.Name, oi, lo.Name, err)
+				}
+				lo.End = end
+				logicalOuts[oi] = lo
+			}
+		} else {
+			logicalOuts = []StageLogicalOutput{{
+				Name:   "",
+				Offset: 0,
+				Bytes:  outSize,
+				End:    outSize,
+			}}
+		}
+
+		stages[i] = runtimeStage{
+			name:           ps.spec.Name,
+			fd:             fd,
+			loaded:         loaded,
+			inIndices:      inIndices,
+			outIdx:         outIdx,
+			outSize:        outSize,
+			logicalOutputs: logicalOuts,
+		}
+	}
+
+	requiredGraphInputSize := make([]int, len(manifest.Inputs))
+	for g, inp := range manifest.Inputs {
+		if inp.Bytes > 0 {
+			requiredGraphInputSize[g] = inp.Bytes
+		}
+	}
+
+	for i, ps := range assets.prepared {
+		for k, src := range ps.spec.Inputs {
+			dstSurfIdx := stages[i].inIndices[k]
+			dstSurfSize := int(stages[i].loaded.SurfaceSizes[dstSurfIdx])
+			inCtx := fmt.Sprintf("stage %q input[%d]", ps.spec.Name, k)
+			switch src.From {
+			case "input":
+				refLeaf := stageInputLeafRef{from: src.From, index: src.Index, stage: src.Stage, output: src.Output}
+				if err := bindStageInputLeaf(
+					inCtx, "surface size", refLeaf, i, dstSurfIdx, 0, dstSurfSize,
+					manifest.Inputs, requiredGraphInputSize, assets.stageByName, stages,
+				); err != nil {
+					return nil, false, err
+				}
+			case "stage":
+				if _, isExt := plan.stageInExt[i][dstSurfIdx]; isExt {
+					// Zero-copied inter-stage edge: validate exact sizes, omit CPU downstreamCopy.
+					srcStageIdx := assets.stageByName[src.Stage]
+					srcOuts := stages[srcStageIdx].logicalOutputs
+					if src.Output < 0 || src.Output >= len(srcOuts) {
+						return nil, false, fmt.Errorf("%s references stage %q output %d, which has only %d logical output(s)",
+							inCtx, src.Stage, src.Output, len(srcOuts))
+					}
+					lo := srcOuts[src.Output]
+					if lo.Bytes != dstSurfSize {
+						return nil, false, fmt.Errorf("%s surface size %d != stage %q output[%d] slice size %d",
+							inCtx, dstSurfSize, src.Stage, src.Output, lo.Bytes)
+					}
+					if lo.Offset != 0 {
+						return nil, false, fmt.Errorf("%s external edge requires source offset 0, got %d", inCtx, lo.Offset)
+					}
+					continue
+				}
+				refLeaf := stageInputLeafRef{from: src.From, index: src.Index, stage: src.Stage, output: src.Output}
+				if err := bindStageInputLeaf(
+					inCtx, "surface size", refLeaf, i, dstSurfIdx, 0, dstSurfSize,
+					manifest.Inputs, requiredGraphInputSize, assets.stageByName, stages,
+				); err != nil {
+					return nil, false, err
+				}
+			case "const":
+				if src.Bytes != dstSurfSize {
+					return nil, false, fmt.Errorf("stage %q input[%d] const slice bytes %d != HWX surface size %d",
+						ps.spec.Name, k, src.Bytes, dstSurfSize)
+				}
+				if _, err := CheckedSliceRange(src.Offset, src.Bytes, len(assets.constantsData)); err != nil {
+					return nil, false, fmt.Errorf("stage %q input[%d] const slice: %w", ps.spec.Name, k, err)
+				}
+				stages[i].constBinds = append(stages[i].constBinds, staticConstBind{
+					dstSurfIdx: dstSurfIdx,
+					offset:     src.Offset,
+					bytes:      src.Bytes,
+				})
+			case "packed":
+				stages[i].packedSurfIdxs = append(stages[i].packedSurfIdxs, dstSurfIdx)
+				for si, sl := range src.Slots {
+					dstEnd, err := CheckedSliceRange(sl.DstOffset, sl.Bytes, dstSurfSize)
+					if err != nil {
+						return nil, false, fmt.Errorf("stage %q input[%d] packed slot[%d] exceeds physical input surface size %d: %w",
+							ps.spec.Name, k, si, dstSurfSize, err)
+					}
+					slotCtx := fmt.Sprintf("%s packed slot[%d]", inCtx, si)
+					refLeaf := stageInputLeafRef{from: sl.From, index: sl.Index, stage: sl.Stage, output: sl.Output}
+					if err := bindStageInputLeaf(
+						slotCtx, "bytes", refLeaf, i, dstSurfIdx, sl.DstOffset, dstEnd,
+						manifest.Inputs, requiredGraphInputSize, assets.stageByName, stages,
+					); err != nil {
+						return nil, false, err
+					}
+				}
+			}
+		}
+	}
+
+	graphOutputs := make([]graphOutputBind, len(manifest.Outputs))
+	for oi, outSpec := range manifest.Outputs {
+		srcStageIdx := assets.stageByName[outSpec.Stage]
+		srcOuts := stages[srcStageIdx].logicalOutputs
+		if outSpec.Output < 0 || outSpec.Output >= len(srcOuts) {
+			return nil, false, fmt.Errorf("chain output[%d] (%s) references stage %q output %d, which has only %d logical output(s)",
+				oi, outSpec.Name, outSpec.Stage, outSpec.Output, len(srcOuts))
+		}
+		lo := srcOuts[outSpec.Output]
+		name := outSpec.Name
+		if name == "" {
+			name = lo.Name
+		}
+		graphOutputs[oi] = graphOutputBind{
+			name:      name,
+			stageName: outSpec.Stage,
+			stageIdx:  srcStageIdx,
+			outIndex:  outSpec.Output,
+			offset:    lo.Offset,
+			bytes:     lo.Bytes,
+			end:       lo.End,
+		}
+	}
+
+	// Mmap only non-external surfaces; attach CPU-mapped external views only when needed.
+	for i := range stages {
+		st := &stages[i]
+		views := make([][]byte, st.loaded.SurfaceCount)
+		for sIdx := 0; sIdx < st.loaded.SurfaceCount; sIdx++ {
+			if sIdx == st.outIdx && plan.stageOutExt[i] >= 0 {
+				es := extSurfs[plan.stageOutExt[i]]
+				if b := es.Bytes(); b != nil {
+					sz := int(st.loaded.SurfaceSizes[sIdx])
+					if sz > len(b) {
+						return nil, false, fmt.Errorf("stage %q external output view %d < surface size %d", st.name, len(b), sz)
+					}
+					views[sIdx] = b[:sz:sz]
+				}
+				continue
+			}
+			if _, isExtIn := plan.stageInExt[i][sIdx]; isExtIn {
+				continue
+			}
+			sz := st.loaded.SurfaceSizes[sIdx]
+			mapLen, okAlign := alignUpU64(sz, PageSize16K)
+			if !okAlign || mapLen > uint64(math.MaxInt) {
+				return nil, false, fmt.Errorf("stage %q surface %d mmap size %d overflows int", st.name, sIdx, sz)
+			}
+			prot := syscall.PROT_READ
+			if st.loaded.SurfaceDirections[sIdx] == 1 {
+				prot = syscall.PROT_READ | syscall.PROT_WRITE
+			}
+			mm, err := mmapRetry(tr, st.fd, MmapOffset(sIdx), int(mapLen), prot, syscall.MAP_SHARED)
+			if err != nil {
+				return nil, false, fmt.Errorf("stage %q mmap surface %d: %w", st.name, sIdx, err)
+			}
+			pool.mappings = append(pool.mappings, mm)
+			views[sIdx] = mm[:int(sz)]
+		}
+		st.surfaceViews = views
+		for _, surfIdx := range st.packedSurfIdxs {
+			if st.surfaceViews[surfIdx] != nil {
+				clear(st.surfaceViews[surfIdx])
+			}
+		}
+		for _, cb := range st.constBinds {
+			view := st.surfaceViews[cb.dstSurfIdx]
+			if view == nil {
+				return nil, false, fmt.Errorf("stage %q const surface %d cannot be externally bound", st.name, cb.dstSurfIdx)
+			}
+			parallelCopy(view, assets.constantsData[cb.offset:cb.offset+cb.bytes])
+		}
+	}
+
+	// Verify CPU readability for every fallback downstream copy and graph output.
+	for i := range stages {
+		st := &stages[i]
+		if len(st.downstream) > 0 && st.surfaceViews[st.outIdx] == nil {
+			return nil, false, fmt.Errorf("internal error: stage %q has CPU downstream copy without CPU-mapped output surface", st.name)
+		}
+	}
+	for oi, goBind := range graphOutputs {
+		st := &stages[goBind.stageIdx]
+		if st.surfaceViews[st.outIdx] == nil {
+			return nil, false, fmt.Errorf("internal error: graph output[%d] (%s) stage %q output surface is not CPU-mapped", oi, goBind.name, st.name)
+		}
+	}
+
+	// Expose directInputSlices for uniquely-bound, non-packed, non-external input surfaces.
+	bindCount := make([]int, len(manifest.Inputs))
+	type singleBind struct {
+		stageIdx int
+		bind     graphInputBind
+	}
+	firstBind := make([]singleBind, len(manifest.Inputs))
+	for si := range stages {
+		for _, b := range stages[si].inputBinds {
+			g := b.graphInputIdx
+			if bindCount[g] == 0 {
+				firstBind[g] = singleBind{stageIdx: si, bind: b}
+			}
+			bindCount[g]++
+		}
+	}
+	directInputSlices := make([][]byte, len(manifest.Inputs))
+	for g := range manifest.Inputs {
+		if bindCount[g] != 1 {
+			continue
+		}
+		sb := firstBind[g]
+		st := &stages[sb.stageIdx]
+		isPacked := false
+		for _, psIdx := range st.packedSurfIdxs {
+			if psIdx == sb.bind.dstSurfIdx {
+				isPacked = true
+				break
+			}
+		}
+		if isPacked {
+			continue
+		}
+		view := st.surfaceViews[sb.bind.dstSurfIdx]
+		if view != nil && sb.bind.dstOffset == 0 && sb.bind.dstEnd == len(view) {
+			directInputSlices[g] = view[:len(view):len(view)]
+		}
+	}
+
+	ok = true
+	return &PreparedChain{
+		tr:                     tr,
+		manifest:               manifest,
+		caps:                   firstCaps,
+		inPlace:                true,
+		mode:                   execModeString(true),
+		zeroCopyInterStage:     true,
+		effReqNonNaN:           assets.effReqNonNaN,
+		effReqNeNorm:           assets.effReqNeNorm,
+		pool:                   pool,
+		stages:                 stages,
+		requiredGraphInputSize: requiredGraphInputSize,
+		graphOutputs:           graphOutputs,
+		directInputSlices:      directInputSlices,
+	}, false, nil
 }
 
 // ---------------------------------------------------------------------------

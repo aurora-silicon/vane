@@ -94,11 +94,11 @@ func cmdProbe(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	}
 	for _, d := range devs {
 		if d.SectionSize != 0 || d.BindSize != 0 || d.ExecIOSize != 0 {
-			fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d caps_size=%d section_size=%d bind_size=%d exec_io_size=%d\n",
-				d.Path, d.ABIVersion, d.ChipFamily, d.Size, d.SectionSize, d.BindSize, d.ExecIOSize)
+			fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d caps_size=%d section_size=%d bind_size=%d exec_io_size=%d cap_flags=0x%x external_surfaces=%t\n",
+				d.Path, d.ABIVersion, d.ChipFamily, d.Size, d.SectionSize, d.BindSize, d.ExecIOSize, d.CapFlags, d.HasExternalSurfaces)
 		} else {
-			fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d caps_size=%d\n",
-				d.Path, d.ABIVersion, d.ChipFamily, d.Size)
+			fmt.Fprintf(stdout, "device=%s abi=v%d chip=H%d caps_size=%d cap_flags=0x%x external_surfaces=%t\n",
+				d.Path, d.ABIVersion, d.ChipFamily, d.Size, d.CapFlags, d.HasExternalSurfaces)
 		}
 	}
 	return 0

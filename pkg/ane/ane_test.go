@@ -734,3 +734,86 @@ func TestSpatialTileEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicMultiStageZeroCopyAndExtendedProbeCaps(t *testing.T) {
+	// 1. ProbeDevices exposes extended 48-byte caps when ExternalSurfaceTransport is supported.
+	extTr := ane.NewExternalMockTransport(
+		ane.NewMockTransport(defaultH17Devices(), doubleFP16Compute),
+		ane.CapH16NoReplaySnapshot|ane.CapH16ExternalSurfaces,
+	)
+	devs, err := ane.ProbeDevices(extTr, "")
+	if err != nil || len(devs) != 1 {
+		t.Fatalf("ProbeDevices: devs=%+v err=%v", devs, err)
+	}
+	if devs[0].CapFlags != (ane.CapH16NoReplaySnapshot|ane.CapH16ExternalSurfaces) ||
+		!devs[0].HasNoReplaySnapshot || !devs[0].HasExternalSurfaces ||
+		devs[0].H16MaxSurfaces != ane.MaxSurfacesAll {
+		t.Fatalf("unexpected extended DeviceCaps: %+v", devs[0])
+	}
+
+	// 2. Multi-stage PreparedChain.ZeroCopyInterStage() & ChainReport.ExternalSurfaces via pkg/ane.
+	dir := t.TempDir()
+	const surfBytes = 128
+	for i := 0; i < 3; i++ {
+		hwx := buildSyntheticHWX(ane.ChipH17, []synthSurface{
+			{dir: 1, size: surfBytes},
+			{dir: 2, size: surfBytes},
+		}, fmt.Sprintf("s%d", i))
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("s%d.hwx", i)), hwx, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := &ane.ChainManifest{
+		Version:      ane.ChainManifestVersionV2,
+		Kind:         ane.ChainKindDAG,
+		Verification: ane.ChainVerificationSemantic,
+		Inputs:       []ane.ChainInputSpec{{Name: "x", Bytes: surfBytes}},
+		Stages: []ane.ChainStageSpec{
+			{Name: "s0", HWX: "s0.hwx", Inputs: []ane.ChainStageInputSource{{From: "input", Index: 0}}},
+			{Name: "s1", HWX: "s1.hwx", Inputs: []ane.ChainStageInputSource{{From: "stage", Stage: "s0", Output: 0}}},
+			{Name: "s2", HWX: "s2.hwx", Inputs: []ane.ChainStageInputSource{{From: "stage", Stage: "s1", Output: 0}}},
+		},
+		Outputs: []ane.ChainOutputSpec{{Name: "y", Stage: "s2", Output: 0}},
+		BaseDir: dir,
+	}
+
+	inBuf := make([]byte, surfBytes)
+	for i := 0; i < surfBytes; i += 2 {
+		binary.LittleEndian.PutUint16(inBuf[i:], fp16.FromFloat32(1.0))
+	}
+
+	pc, err := ane.PrepareChain(extTr, manifest, ane.ChainPrepareOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("PrepareChain: %v", err)
+	}
+	if !pc.ZeroCopyInterStage() {
+		_ = pc.Close()
+		t.Fatalf("expected pc.ZeroCopyInterStage() == true")
+	}
+	outs, _, err := pc.Step([][]byte{inBuf})
+	if err != nil {
+		_ = pc.Close()
+		t.Fatalf("pc.Step: %v", err)
+	}
+	if got := fp16.ToFloat32(binary.LittleEndian.Uint16(outs[0][0:])); got != 8.0 {
+		_ = pc.Close()
+		t.Fatalf("3-stage doubleFP16 output[0] = %v, want 8.0", got)
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	execOuts, rep, err := ane.ExecuteChain(extTr, manifest, [][]byte{inBuf}, ane.ChainExecOptions{
+		Runs:    2,
+		InPlace: true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteChain: %v", err)
+	}
+	if !rep.ExternalSurfaces || !bytes.Equal(execOuts[0], outs[0]) {
+		t.Fatalf("ExecuteChain report ExternalSurfaces=%v mismatch", rep.ExternalSurfaces)
+	}
+	if extTr.OpenFencesCount() != 0 || extTr.OpenExtSurfacesCount() != 0 {
+		t.Fatalf("leaked resources: fences=%d extSurfs=%d", extTr.OpenFencesCount(), extTr.OpenExtSurfacesCount())
+	}
+}
