@@ -593,10 +593,9 @@ private def checkVerifiedMatmulViewNegativeAndTamper : Except String Unit := do
     target := .h16
     inputs := #[(0, "x", mkTy 4 2 4)]
     nodes := #[
-      { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 2 4)] },
-      { name := "r", op := .reshape #[1, 8, 1, 4], inputs := #[1], outputs := #[(2, mkTy 8 1 4)] }
+      { name := "r", op := .reshape #[1, 8, 1, 4], inputs := #[0], outputs := #[(1, mkTy 8 1 4)] }
     ]
-    outputs := #[2]
+    outputs := #[1]
   }
   let (aneResh, _, cmResh) ← checkStrictMultiE2E "tamper-setup-neview-reshape" gReshTamper 2402 .off true #[] .dram 2 false
   let reshIdx ← findTaskIdxByKind cmResh.hwx cmResh.info .neView
@@ -777,6 +776,140 @@ private def checkVerifiedMatmulViewNegativeAndTamper : Except String Unit := do
   let badShMaxHwx ← putU32LE cmMmCtrl.hwx mmComOff badShMaxWord
   expectErrorContains "tamper-6b-runBytes-shMax-gt-1" "invalid shifts"
     (Machine.runBytes badShMaxHwx mmCtrlInBytes)
+
+  -- 7. Direct HWX tamper & negative tests for zero-copy Reshape, hSlice, strided-output Transpose,
+  --    `checkStridedDisjointAll`, and zero-copy `wConcat` in `ValidateDag.lean`
+
+  -- 7a. `validateDagZeroCopyReshape` HWX tamper: zero-copy `abs -> reshape -> abs` (0 neView tasks);
+  --     tampering consumer's `src1BaseLo` (+64B) rejects both zero-copy and materialized fallback!
+  let gZcResh : SSAGraph CoreOp := {
+    target := .h16
+    inputs := #[(0, "x", mkTy 4 2 16)]
+    nodes := #[
+      { name := "a0", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 2 16)] },
+      { name := "r",  op := .reshape #[1, 8, 1, 16], inputs := #[1], outputs := #[(2, mkTy 8 1 16)] },
+      { name := "a1", op := .elemUnary .abs, inputs := #[2], outputs := #[(3, mkTy 8 1 16)] }
+    ]
+    outputs := #[3]
+  }
+  let (aneZcResh, _, cmZcResh) ← checkStrictMultiE2E "tamper-7a-setup-zc-reshape" gZcResh 2420
+    .off true #[] .dram 2 false false
+  if cmZcResh.verifySummary.neView != 0 || cmZcResh.verifySummary.total != 2 then
+    throw s!"tamper-7a-setup-zc-reshape: expected 0 neView / 2 total tasks, got {repr cmZcResh.verifySummary}"
+  let zcReshS1Off ← findRegFileOffsetAt cmZcResh.hwx cmZcResh.info 1 regSrc1BaseLo
+  let badZcReshHwx ← putU32LE cmZcResh.hwx zcReshS1Off 64
+  let badZcReshInfo ← validateHwx badZcReshHwx
+  expectErrorContains "tamper-7a-zc-reshape-src1Base" "DAG validator"
+    (validateMultiDagHwx aneZcResh badZcReshHwx badZcReshInfo true)
+  -- 7b. `validateDagZeroCopyReshape` direct negative check: rejects `matmul_pack` (`applyNorm = true`)
+  --     on unnormalized (`srcNorm = false`) input and rejects mismatched `W`!
+  let fakeSrcReg : Machine.MemRegion := {
+    target := .scratch 512
+    port := { layout := .chw, base := 0, chanStride := 128, rowStride := 64 }
+  }
+  expectErrorContains "tamper-7b-zc-reshape-unnorm-matmul-pack" "zero-copy matmul_pack requires neNorm-normalized input"
+    (validateDagZeroCopyReshape [(0, fakeSrcReg, { c := 4, h := 2, w := 16 }, false)]
+      0 { c := 4, h := 2, w := 16 } { c := 8, h := 1, w := 16 } true 0)
+  expectErrorContains "tamper-7b-zc-reshape-w-mismatch" "identical W and C*H"
+    (validateDagZeroCopyReshape [(0, fakeSrcReg, { c := 4, h := 2, w := 16 }, true)]
+      0 { c := 4, h := 2, w := 16 } { c := 4, h := 1, w := 32 } false 0)
+
+  -- 7c. `validateDagHSliceSubview` HWX tamper: 3-chunk 4D HW chunked transpose
+  --     `[1, 1, 192, 128] -> [1, 1, 128, 192]` (3 zero-copy `hSlice` + 3 strided `transpose` + zero-copy `wConcat` = 3 tasks);
+  --     tampering chunk 1's `src1BaseLo` (-256B, staying in-bounds) rejects the `hSlice` subview!
+  let gHwSlice : SSAGraph CoreOp := {
+    target := .h16
+    inputs := #[(0, "x", mkTy 1 192 128)]
+    nodes := #[
+      { name := "sl0", op := .slice #[0, 0, 0, 0] #[1, 1, 64, 128] #[1, 1, 1, 1], inputs := #[0], outputs := #[(1, mkTy 1 64 128)] },
+      { name := "tr0", op := .transpose #[0, 1, 3, 2], inputs := #[1], outputs := #[(2, mkTy 1 128 64)] },
+      { name := "sl1", op := .slice #[0, 0, 64, 0] #[1, 1, 128, 128] #[1, 1, 1, 1], inputs := #[0], outputs := #[(3, mkTy 1 64 128)] },
+      { name := "tr1", op := .transpose #[0, 1, 3, 2], inputs := #[3], outputs := #[(4, mkTy 1 128 64)] },
+      { name := "sl2", op := .slice #[0, 0, 128, 0] #[1, 1, 192, 128] #[1, 1, 1, 1], inputs := #[0], outputs := #[(5, mkTy 1 64 128)] },
+      { name := "tr2", op := .transpose #[0, 1, 3, 2], inputs := #[5], outputs := #[(6, mkTy 1 128 64)] },
+      { name := "cat", op := .concat 3, inputs := #[2, 4, 6], outputs := #[(7, mkTy 1 128 192)] }
+    ]
+    outputs := #[7]
+  }
+  let (aneHwSlice, _, cmHwSlice) ← checkStrictMultiE2E "tamper-7c-setup-zc-hslice" gHwSlice 2421
+    .off true #[] .dram 0 false false
+  if cmHwSlice.verifySummary.neView != 3 || cmHwSlice.verifySummary.total != 3 then
+    throw s!"tamper-7c-setup-zc-hslice: expected 3 neView / 3 total tasks, got {repr cmHwSlice.verifySummary}"
+  let hwS1Off ← findRegFileOffsetAt cmHwSlice.hwx cmHwSlice.info 1 regSrc1BaseLo
+  let origHwS1 ← readU32LE cmHwSlice.hwx hwS1Off
+  let badHwS1Hwx ← putU32LE cmHwSlice.hwx hwS1Off (origHwS1 - 256)
+  let badHwS1Info ← validateHwx badHwS1Hwx
+  expectErrorContains "tamper-7c-zc-hslice-src1Base" "DAG validator"
+    (validateMultiDagHwx aneHwSlice badHwS1Hwx badHwS1Info true)
+
+  -- 7d–7g. Strided-output `validateDagTranspose`, `checkStridedDisjointAll` (exact & partial overlap),
+  --        and `validateDagZeroCopyWConcat` (offset-swap) HWX tamper tests on 3-chunk C-to-W transpose
+  --        `[1, 192, 1, 128] -> [1, 128, 1, 192]` (3 tasks, 0 B scratch, outRowSt = 384, offsets 0 / 128 / 256)!
+  let gWcat : SSAGraph CoreOp := {
+    target := .h16
+    inputs := #[(0, "x", mkTy 192 1 128)]
+    nodes := #[
+      { name := "sl0", op := .slice #[0, 0, 0, 0] #[1, 64, 1, 128] #[1, 1, 1, 1], inputs := #[0], outputs := #[(1, mkTy 64 1 128)] },
+      { name := "tr0", op := .transpose #[0, 3, 2, 1], inputs := #[1], outputs := #[(2, mkTy 128 1 64)] },
+      { name := "sl1", op := .slice #[0, 64, 0, 0] #[1, 128, 1, 128] #[1, 1, 1, 1], inputs := #[0], outputs := #[(3, mkTy 64 1 128)] },
+      { name := "tr1", op := .transpose #[0, 3, 2, 1], inputs := #[3], outputs := #[(4, mkTy 128 1 64)] },
+      { name := "sl2", op := .slice #[0, 128, 0, 0] #[1, 192, 1, 128] #[1, 1, 1, 1], inputs := #[0], outputs := #[(5, mkTy 64 1 128)] },
+      { name := "tr2", op := .transpose #[0, 3, 2, 1], inputs := #[5], outputs := #[(6, mkTy 128 1 64)] },
+      { name := "cat", op := .concat 3, inputs := #[2, 4, 6], outputs := #[(7, mkTy 128 1 192)] }
+    ]
+    outputs := #[7]
+  }
+  let (aneWcat, _, cmWcat) ← checkStrictMultiE2E "tamper-7d-setup-zc-wcat" gWcat 2422
+    .off true #[] .dram 0 false false
+  if cmWcat.verifySummary.neView != 3 || cmWcat.verifySummary.total != 3 then
+    throw s!"tamper-7d-setup-zc-wcat: expected 3 neView / 3 total tasks, got {repr cmWcat.verifySummary}"
+  -- 7d. Strided-output `validateDagTranspose` tamper: on a 2-chunk H=2 C-to-W transpose
+  --     `[1, 128, 2, 64] -> [1, 64, 2, 128]` (2 zero-copy tasks, outRowSt=256, outPlaneSt=512),
+  --     patch task 0's `resDmaRowStride` (256 -> 128) and `resDmaPlaneStride` (512 -> 320) so
+  --     `decodeNeViewResPort` succeeds (non-overlapping, in-bounds) while `recRowSt = 320 / 2 = 160`
+  --     trips `validateDagTranspose`'s `recRowSt % 64 == 0` guard directly!
+  let gWcatH2 : SSAGraph CoreOp := {
+    target := .h16
+    inputs := #[(0, "x", mkTy 128 2 64)]
+    nodes := #[
+      { name := "sl0", op := .slice #[0, 0, 0, 0] #[1, 64, 2, 64] #[1, 1, 1, 1], inputs := #[0], outputs := #[(1, mkTy 64 2 64)] },
+      { name := "tr0", op := .transpose #[0, 3, 2, 1], inputs := #[1], outputs := #[(2, mkTy 64 2 64)] },
+      { name := "sl1", op := .slice #[0, 64, 0, 0] #[1, 128, 2, 64] #[1, 1, 1, 1], inputs := #[0], outputs := #[(3, mkTy 64 2 64)] },
+      { name := "tr1", op := .transpose #[0, 3, 2, 1], inputs := #[3], outputs := #[(4, mkTy 64 2 64)] },
+      { name := "cat", op := .concat 3, inputs := #[2, 4], outputs := #[(5, mkTy 64 2 128)] }
+    ]
+    outputs := #[5]
+  }
+  let (aneWcatH2, _, cmWcatH2) ← checkStrictMultiE2E "tamper-7d-setup-zc-wcat-h2" gWcatH2 2423
+    .off true #[] .dram 0 false false
+  if cmWcatH2.verifySummary.neView != 2 || cmWcatH2.verifySummary.total != 2 then
+    throw s!"tamper-7d-setup-zc-wcat-h2: expected 2 neView / 2 total tasks, got {repr cmWcatH2.verifySummary}"
+  let wcH2RowOff ← findRegFileOffsetAt cmWcatH2.hwx cmWcatH2.info 0 regResDmaRowStride
+  let wcH2PlOff ← findRegFileOffsetAt cmWcatH2.hwx cmWcatH2.info 0 regResDmaPlaneStride
+  let badWcH2Row ← putU32LE cmWcatH2.hwx wcH2RowOff 128
+  let badWcH2Hwx ← putU32LE badWcH2Row wcH2PlOff 320
+  let badWcH2Info ← validateHwx badWcH2Hwx
+  expectErrorContains "tamper-7d-strided-transpose-planeStride" "invalid output row stride"
+    (validateMultiDagHwx aneWcatH2 badWcH2Hwx badWcH2Info true)
+  -- 7e. `checkStridedDisjointAll` exact-overlap tamper: patch task 1's `resBaseLo` (128 -> 0, collides with chunk 0)
+  let wc1BaseOff ← findRegFileOffsetAt cmWcat.hwx cmWcat.info 1 regResBaseLo
+  let badWcExactHwx ← putU32LE cmWcat.hwx wc1BaseOff 0
+  let badWcExactInfo ← validateHwx badWcExactHwx
+  expectErrorContains "tamper-7e-strided-disjoint-exact-overlap" "strided result region overlaps live value"
+    (validateMultiDagHwx aneWcat badWcExactHwx badWcExactInfo true)
+  -- 7f. `checkStridedDisjointAll` partial cyclic-overlap tamper: patch task 1's `resBaseLo` (128 -> 64, overlaps chunk 0's [0,128))
+  let badWcPartHwx ← putU32LE cmWcat.hwx wc1BaseOff 64
+  let badWcPartInfo ← validateHwx badWcPartHwx
+  expectErrorContains "tamper-7f-strided-disjoint-partial-overlap" "strided result region overlaps live value"
+    (validateMultiDagHwx aneWcat badWcPartHwx badWcPartInfo true)
+  -- 7g. `validateDagZeroCopyWConcat` wrong-offset tamper: swap task 1 (128 -> 256) and task 2 (256 -> 128)
+  --     so all 3 chunks remain pairwise strided-disjoint (`checkStridedDisjointAll` passes) while violating wConcat's `w0` order!
+  let wc2BaseOff ← findRegFileOffsetAt cmWcat.hwx cmWcat.info 2 regResBaseLo
+  let badWcSwap1 ← putU32LE cmWcat.hwx wc1BaseOff 256
+  let badWcSwapHwx ← putU32LE badWcSwap1 wc2BaseOff 128
+  let badWcSwapInfo ← validateHwx badWcSwapHwx
+  expectErrorContains "tamper-7g-zc-wconcat-swapped-offsets" "hwConcat"
+    (validateMultiDagHwx aneWcat badWcSwapHwx badWcSwapInfo true)
   pure ()
 
 

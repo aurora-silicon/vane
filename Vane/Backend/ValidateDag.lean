@@ -221,6 +221,39 @@ def checkDisjointAll (resReg : Machine.MemRegion) (resDims : TensorDims) (taskId
       s!"DAG validator (task {taskId}): result region overlaps live value {v}"
     checkDisjointAll resReg resDims taskId rest
 
+/-- `true` iff a strided `.chw` write to `(resReg, resDims)` (writing 64B-aligned row segments of
+    width `alignUp (2 * resDims.w) 64` along multiples of `R = resReg.port.rowStride`) cannot
+    overwrite any element byte of `(liveReg, liveDims)`. Either `regionDisjointFromWrite` holds,
+    or both regions share `.chw` row stride `R > 0` with `chanStride % R == 0` and non-overlapping
+    cyclic column slices mod `R`. -/
+def regionDisjointFromStridedWrite (resReg : Machine.MemRegion) (resDims : TensorDims)
+    (liveReg : Machine.MemRegion) (liveDims : TensorDims) : Bool :=
+  if regionDisjointFromWrite resReg resDims liveReg liveDims then true
+  else
+    let R := resReg.port.rowStride
+    let resW64 := alignUp (2 * resDims.w) 64
+    let liveW := 2 * liveDims.w
+    resReg.port.layout == .chw && liveReg.port.layout == .chw &&
+    R > 0 &&
+    (liveDims.h == 1 || liveReg.port.rowStride == R) &&
+    (resDims.c == 1 || resReg.port.chanStride % R == 0) &&
+    (liveDims.c == 1 || liveReg.port.chanStride % R == 0) &&
+    if liveReg.port.base <= resReg.port.base then
+      let delta := (resReg.port.base - liveReg.port.base) % R
+      liveW <= delta && delta + resW64 <= R
+    else
+      let delta := (liveReg.port.base - resReg.port.base) % R
+      resW64 <= delta && delta + liveW <= R
+
+/-- Check that a strided `.chw` write to `(resReg, resDims)` is disjoint from every live binding in `loc`. -/
+def checkStridedDisjointAll (resReg : Machine.MemRegion) (resDims : TensorDims) (taskId : Nat) :
+    LiveLocMap → Except String Unit
+  | [] => .ok ()
+  | (v, liveReg, liveDims, _) :: rest => do
+    guardOk (regionDisjointFromStridedWrite resReg resDims liveReg liveDims)
+      s!"DAG validator (task {taskId}): strided result region overlaps live value {v}"
+    checkStridedDisjointAll resReg resDims taskId rest
+
 /-- Check that every DMA L2 staging range in `stages` is disjoint from `liveRange`. -/
 def checkStagesDisjointRange (liveRange : Machine.L2Range) (v : ValueId) (taskId : Nat) :
     List Machine.L2Range → Except String Unit
@@ -833,9 +866,17 @@ def dims4DStride (d : TensorDims) : Nat → Nat
   | 2 => surfRow d
   | _ => 2
 
+/-- 4D DRAM stride lookup for axis `0..3` of a batch-1 `[1, d.c, d.h, d.w]` tensor with explicit
+    row stride `rowSt` (supporting strided writes directly into a wider `wConcat` parent buffer). -/
+def dims4DStrideWithRow (d : TensorDims) (rowSt : Nat) : Nat → Nat
+  | 0 => d.c * (d.h * rowSt)
+  | 1 => d.h * rowSt
+  | 2 => rowSt
+  | _ => 2
+
 /-- Validate a standalone `.neView` 4D transpose task (plain mode OR T-mode, including
-    `planTransposeScratch`) reading canonical CHW `inDims` from `expSrc` and writing
-    canonical CHW `outDims` according to `perm`. -/
+    `planTransposeScratch` and strided direct writes into a `wConcat` parent buffer) reading
+    canonical CHW `inDims` from `expSrc` and writing `.chw` `outDims` according to `perm`. -/
 def validateDagTranspose (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
     (inDims outDims : TensorDims) (perm : Array Nat) (expSrc : Machine.MemRegion) (taskId : Nat) :
     Except String (Machine.MemRegion × List Machine.L2Range) := do
@@ -868,43 +909,56 @@ def validateDagTranspose (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array 
     s!"DAG validator (task {taskId}): transpose source target/base mismatch"
   guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
     s!"DAG validator (task {taskId}): transpose result port targets unknown output surface"
-  if !ctrl.transposeCW then
-    guardOk (p3 == 3 || (inDims.w == 1 && outDims.w == 1))
-      s!"DAG validator (task {taskId}): plain transpose requires W-preserving perm"
-    guardOk (batchN == 1 && c == outDims.c && h == outDims.h && w == outDims.w)
-      s!"DAG validator (task {taskId}): plain transpose dims mismatch"
-    guardOk ((c == 1 || src.cStride == dims4DStride inDims p1) &&
-             (h == 1 || src.hStride == dims4DStride inDims p2))
-      s!"DAG validator (task {taskId}): plain transpose source stride mismatch"
-    guardOk ((c == 1 || dst.cStride == surfPlane outDims) &&
-             (h == 1 || dst.hStride == surfRow outDims))
-      s!"DAG validator (task {taskId}): plain transpose destination stride mismatch"
-  else
-    guardOk (p3 != 3 && !(inDims.w == 1 && outDims.w == 1))
-      s!"DAG validator (task {taskId}): T-mode transpose unexpected for W-preserving perm"
-    let aC := p3
-    let aOther := 3 - aC
-    let posOf (ax : Nat) : Nat :=
-      if p1 == ax then 1 else if p2 == ax then 2 else if p3 == ax then 3 else 0
-    let (aN, aH) :=
-      if dimAt inDims aOther > 1 && posOf aOther < posOf 3 then (aOther, 0) else (0, aOther)
-    guardOk (batchN == dimAt inDims aN && c == dimAt inDims aC && h == dimAt inDims aH && w == inDims.w)
-      s!"DAG validator (task {taskId}): T-mode transpose dims mismatch"
-    guardOk ((batchN == 1 || src.nStride == dims4DStride inDims aN) &&
-             (c == 1 || src.cStride == dims4DStride inDims aC) &&
-             (h == 1 || src.hStride == dims4DStride inDims aH))
-      s!"DAG validator (task {taskId}): T-mode transpose source stride mismatch"
-    guardOk ((batchN == 1 || dst.nStride == dims4DStride outDims (posOf aN)) &&
-             (outC == 1 || dst.cStride == dims4DStride outDims (posOf 3)) &&
-             (h == 1 || dst.hStride == dims4DStride outDims (posOf aH)))
-      s!"DAG validator (task {taskId}): T-mode transpose destination stride mismatch"
+  let outRowSt ←
+    if !ctrl.transposeCW then do
+      guardOk (p3 == 3 || (inDims.w == 1 && outDims.w == 1))
+        s!"DAG validator (task {taskId}): plain transpose requires W-preserving perm"
+      guardOk (batchN == 1 && c == outDims.c && h == outDims.h && w == outDims.w)
+        s!"DAG validator (task {taskId}): plain transpose dims mismatch"
+      guardOk ((c == 1 || src.cStride == dims4DStride inDims p1) &&
+               (h == 1 || src.hStride == dims4DStride inDims p2))
+        s!"DAG validator (task {taskId}): plain transpose source stride mismatch"
+      guardOk ((c == 1 || dst.cStride == surfPlane outDims) &&
+               (h == 1 || dst.hStride == surfRow outDims))
+        s!"DAG validator (task {taskId}): plain transpose destination stride mismatch"
+      pure (surfRow outDims)
+    else do
+      guardOk (p3 != 3 && !(inDims.w == 1 && outDims.w == 1))
+        s!"DAG validator (task {taskId}): T-mode transpose unexpected for W-preserving perm"
+      let aC := p3
+      let aOther := 3 - aC
+      let posOf (ax : Nat) : Nat :=
+        if p1 == ax then 1 else if p2 == ax then 2 else if p3 == ax then 3 else 0
+      let (aN, aH) :=
+        if dimAt inDims aOther > 1 && posOf aOther < posOf 3 then (aOther, 0) else (0, aOther)
+      guardOk (batchN == dimAt inDims aN && c == dimAt inDims aC && h == dimAt inDims aH && w == inDims.w)
+        s!"DAG validator (task {taskId}): T-mode transpose dims mismatch"
+      guardOk ((batchN == 1 || src.nStride == dims4DStride inDims aN) &&
+               (c == 1 || src.cStride == dims4DStride inDims aC) &&
+               (h == 1 || src.hStride == dims4DStride inDims aH))
+        s!"DAG validator (task {taskId}): T-mode transpose source stride mismatch"
+      let recRowSt : Nat :=
+        if posOf 3 == 2 && outC > 1 then dst.cStride
+        else if posOf 3 == 1 && outC > 1 && outDims.h > 0 then dst.cStride / outDims.h
+        else if posOf aN == 2 && batchN > 1 then dst.nStride
+        else if posOf aN == 1 && batchN > 1 && outDims.h > 0 then dst.nStride / outDims.h
+        else if posOf aH == 2 && h > 1 then dst.hStride
+        else if posOf aH == 1 && h > 1 && outDims.h > 0 then dst.hStride / outDims.h
+        else surfRow outDims
+      guardOk (surfRow outDims <= recRowSt && recRowSt % 64 == 0)
+        s!"DAG validator (task {taskId}): T-mode transpose invalid output row stride {recRowSt}"
+      guardOk ((batchN == 1 || dst.nStride == dims4DStrideWithRow outDims recRowSt (posOf aN)) &&
+               (outC == 1 || dst.cStride == dims4DStrideWithRow outDims recRowSt (posOf 3)) &&
+               (h == 1 || dst.hStride == dims4DStrideWithRow outDims recRowSt (posOf aH)))
+        s!"DAG validator (task {taskId}): T-mode transpose destination stride mismatch"
+      pure recRowSt
   Machine.checkNeViewSrcDstDisjoint src batchN c h w dst outC outW
   let srcStage? ← Machine.decodeNeViewSrcStage ws src c w th ctrl
   let dstStage? ← Machine.decodeNeViewDstStage info.target ws dst c w th ctrl
   Machine.checkIntraTaskL2 (Machine.neViewL2Accesses src dst batchN c h w outC outW srcStage? dstStage?)
   let dstReg : Machine.MemRegion := {
     target := dst.target
-    port := { layout := .chw, base := dst.base, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+    port := { layout := .chw, base := dst.base, chanStride := outDims.h * outRowSt, rowStride := outRowSt }
   }
   pure (dstReg, srcStage?.toList ++ dstStage?.toList)
 
@@ -1427,6 +1481,137 @@ def validateDagCSliceSubview (loc : LiveLocMap) (inId : ValueId)
     }
   }
   pure (subReg, srcNorm)
+
+/-- Validate a zero-copy byte-identical `reshape` / `matmul_pack` (`inDims.w == outDims.w`,
+    `inDims.c * inDims.h == outDims.c * outDims.h`, non-L2 packed `.chw` layout),
+    returning `(outReg, srcNorm)`. -/
+def validateDagZeroCopyReshape (loc : LiveLocMap) (inId : ValueId)
+    (inDims outDims : TensorDims) (applyNorm : Bool) (taskId : Nat) :
+    Except String (Machine.MemRegion × Bool) := do
+  let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+    s!"DAG validator (task {taskId}): zero-copy reshape input value {inId} is not live"
+  guardOk (decide (srcD = inDims))
+    s!"DAG validator (task {taskId}): zero-copy reshape input value {inId} dims mismatch"
+  guardOk (!applyNorm || srcNorm)
+    s!"DAG validator (task {taskId}): zero-copy matmul_pack requires neNorm-normalized input {inId}"
+  guardOk (srcReg.port.layout == .chw)
+    s!"DAG validator (task {taskId}): zero-copy reshape source must have CHW layout"
+  guardOk (match srcReg.target with | .l2 => false | _ => true)
+    s!"DAG validator (task {taskId}): zero-copy reshape source cannot be L2-resident"
+  guardOk (inDims.w == outDims.w && inDims.c * inDims.h == outDims.c * outDims.h)
+    s!"DAG validator (task {taskId}): zero-copy reshape requires identical W and C*H"
+  let canonIn : Machine.MemRegion := {
+    target := srcReg.target
+    port := {
+      layout := .chw
+      base := srcReg.port.base
+      chanStride := surfPlane inDims
+      rowStride := surfRow inDims
+    }
+  }
+  guardOk (memRegionEquiv inDims srcReg canonIn)
+    s!"DAG validator (task {taskId}): zero-copy reshape source strides do not match packed CHW layout"
+  let outReg : Machine.MemRegion := {
+    target := srcReg.target
+    port := {
+      layout := .chw
+      base := srcReg.port.base
+      chanStride := surfPlane outDims
+      rowStride := surfRow outDims
+    }
+  }
+  pure (outReg, srcNorm)
+
+/-- Build the canonical `.chw` subview `MemRegion` for a contiguous `c = 1` H-axis slice (`slice4D`). -/
+def validateDagHSliceSubview (loc : LiveLocMap) (inId : ValueId)
+    (inDims outDims : TensorDims) (c0 h0 w0 cStep hStep taskId : Nat) :
+    Except String (Machine.MemRegion × Bool) := do
+  let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+    s!"DAG validator (task {taskId}): zero-copy hSlice input value {inId} is not live"
+  guardOk (decide (srcD = inDims))
+    s!"DAG validator (task {taskId}): zero-copy hSlice input value {inId} dims mismatch"
+  guardOk (inDims.c == 1 && outDims.c == 1 && c0 == 0 && w0 == 0 &&
+           outDims.w == inDims.w && hStep == 1 && cStep >= 1)
+    s!"DAG validator (task {taskId}): zero-copy hSlice requires contiguous C=1 H-slice"
+  guardOk (srcReg.port.layout == .chw)
+    s!"DAG validator (task {taskId}): zero-copy hSlice source must have CHW layout"
+  guardOk (match srcReg.target with | .l2 => false | _ => true)
+    s!"DAG validator (task {taskId}): zero-copy hSlice source cannot be L2-resident"
+  let canonSrc : Machine.MemRegion := {
+    target := srcReg.target
+    port := {
+      layout := .chw
+      base := srcReg.port.base
+      chanStride := surfPlane inDims
+      rowStride := surfRow inDims
+    }
+  }
+  guardOk (memRegionEquiv inDims srcReg canonSrc)
+    s!"DAG validator (task {taskId}): zero-copy hSlice source strides do not match packed CHW layout"
+  let subReg : Machine.MemRegion := {
+    target := srcReg.target
+    port := {
+      layout := .chw
+      base := srcReg.port.base + h0 * surfRow inDims
+      chanStride := surfPlane outDims
+      rowStride := surfRow outDims
+    }
+  }
+  pure (subReg, srcNorm)
+
+/-- Check that every `(v, d)` in `(inIds, inDims)` lives at strided `.chw` subviews starting at
+    `parentBase + 2 * wOff` with parent strides `(surfPlane outDims, surfRow outDims)` in
+    `parentTgt ≠ .l2`, returning `allNormed`. -/
+def checkZeroCopyWConcatSlices (loc : LiveLocMap) (outDims : TensorDims)
+    (parentTgt : Machine.MemTarget) (parentBase : Nat) (taskId : Nat) :
+    Nat → List ValueId → List TensorDims → Except String Bool
+  | _, [], [] => .ok true
+  | wOff, v :: vs, d :: ds => do
+    let (reg, d', normed) ← requireSome (lookupLoc loc v)
+      s!"DAG validator (task {taskId}): zero-copy wConcat input value {v} is not live"
+    guardOk (decide (d' = d))
+      s!"DAG validator (task {taskId}): zero-copy wConcat input value {v} dims mismatch"
+    let expSub : Machine.MemRegion := {
+      target := parentTgt
+      port := {
+        layout := .chw
+        base := parentBase + 2 * wOff
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d reg expSub)
+      s!"DAG validator (task {taskId}): zero-copy wConcat input value {v} region mismatch"
+    let restNorm ← checkZeroCopyWConcatSlices loc outDims parentTgt parentBase taskId (wOff + d.w) vs ds
+    pure (normed && restNorm)
+  | _, _, _ => .error s!"DAG validator (task {taskId}): zero-copy wConcat input/dims length mismatch"
+
+/-- Validate a zero-copy W-axis (`axis = 3`) `hwConcat` (0 tasks), returning `(parentReg, allNormed)`. -/
+def validateDagZeroCopyWConcat (loc : LiveLocMap) (inIds : List ValueId)
+    (inDims : List TensorDims) (outDims : TensorDims) (taskId : Nat) :
+    Except String (Machine.MemRegion × Bool) := do
+  match inIds, inDims with
+  | v0 :: _, d0 :: _ =>
+    let (reg0, d0', _) ← requireSome (lookupLoc loc v0)
+      s!"DAG validator (task {taskId}): zero-copy wConcat input value {v0} is not live"
+    guardOk (decide (d0' = d0))
+      s!"DAG validator (task {taskId}): zero-copy wConcat first input dims mismatch"
+    guardOk (reg0.port.layout == .chw)
+      s!"DAG validator (task {taskId}): zero-copy wConcat parent must have CHW layout"
+    guardOk (match reg0.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): zero-copy wConcat parent cannot be L2-resident"
+    let allNorm ← checkZeroCopyWConcatSlices loc outDims reg0.target reg0.port.base taskId 0 inIds inDims
+    let parentReg : Machine.MemRegion := {
+      target := reg0.target
+      port := {
+        layout := .chw
+        base := reg0.port.base
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    pure (parentReg, allNorm)
+  | _, _ => .error s!"DAG validator (task {taskId}): zero-copy wConcat requires >= 2 inputs"
 
 /-- Check that every `(v, d)` in `(inIds, inDims)` lives at contiguous `.chw` subviews
     starting at `parentBase + cOff * surfPlane outDims` in `parentTgt ≠ .l2`, returning `allNormed`. -/
@@ -2021,16 +2206,96 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
         validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
           (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
           (forbidOutputSurf := forbidOutputSurf)
-    | .hwConcat inIds outId inDims outDims axis => do
-      let (parentReg, nextTaskId, restTasks) ←
-        validateDagMatHwConcat info out0 loc inIds inDims outDims axis taskId tasks
-      if forbidOutputSurf then
-        guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
-          s!"DAG validator (task {taskId}): hwConcat output surface destination forbidden in this context"
-      let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
-      validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
-        (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
-        (forbidOutputSurf := forbidOutputSurf)
+    | .hwConcat inIds outId inDims outDims axis =>
+      if axis == 3 then
+        let zcRes : Except String α := do
+          let (parentReg, allNorm) ← validateDagZeroCopyWConcat loc inIds inDims outDims taskId
+          let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) taskId restNds tasks ((outId, parentReg, outDims, allNorm) :: pruned)
+            (forbidOutputSurf := forbidOutputSurf)
+        match zcRes with
+        | .ok r => .ok r
+        | .error _ => do
+          let (parentReg, nextTaskId, restTasks) ←
+            validateDagMatHwConcat info out0 loc inIds inDims outDims axis taskId tasks
+          if forbidOutputSurf then
+            guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
+              s!"DAG validator (task {taskId}): hwConcat output surface destination forbidden in this context"
+          let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
+            (forbidOutputSurf := forbidOutputSurf)
+      else do
+        let (parentReg, nextTaskId, restTasks) ←
+          validateDagMatHwConcat info out0 loc inIds inDims outDims axis taskId tasks
+        if forbidOutputSurf then
+          guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
+            s!"DAG validator (task {taskId}): hwConcat output surface destination forbidden in this context"
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
+    | .reshape inId outId inDims outDims applyNorm =>
+      let zcRes : Except String α := do
+        let (outReg, srcNorm) ← validateDagZeroCopyReshape loc inId inDims outDims applyNorm taskId
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) taskId restNds tasks ((outId, outReg, outDims, srcNorm) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
+      match zcRes with
+      | .ok r => .ok r
+      | .error _ =>
+        match tasks with
+        | task :: restTasks => do
+          let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
+            (forbidOutputSurf := forbidOutputSurf)
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) (taskId + 1) restNds restTasks loc'
+            (forbidOutputSurf := forbidOutputSurf)
+        | [] => .error s!"DAG validator (task {taskId}): missing task for materialized reshape"
+    | .transpose inId outId inDims outDims perm =>
+      match tasks with
+      | task :: restTasks => do
+        guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
+          s!"DAG validator (task {taskId}): duplicate register write"
+        let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+          s!"DAG validator (task {taskId}): transpose input value {inId} is not live"
+        guardOk (decide (srcD = inDims))
+          s!"DAG validator (task {taskId}): transpose input value {inId} dims mismatch"
+        guardOk srcNorm
+          s!"DAG validator (task {taskId}): transpose requires neNorm-normalized input {inId}"
+        guardOk (classifyTask task == .neView)
+          s!"DAG validator (task {taskId}): expected NE view task for transpose"
+        let (dst, stages) ← validateDagTranspose info out0 task.writes inDims outDims perm srcReg taskId
+        if forbidOutputSurf then
+          guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+            s!"DAG validator (task {taskId}): output surface destination forbidden in this context"
+        checkStridedDisjointAll dst outDims taskId loc
+        checkStageDisjointAll stages taskId loc
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) (taskId + 1) restNds restTasks ((outId, dst, outDims, true) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
+      | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
+    | .slice4D inId outId inDims outDims c0 h0 w0 cStep hStep =>
+      let zcRes : Except String α := do
+        let (subReg, srcNorm) ← validateDagHSliceSubview loc inId inDims outDims c0 h0 w0 cStep hStep taskId
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) taskId restNds tasks ((outId, subReg, outDims, srcNorm) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
+      match zcRes with
+      | .ok r => .ok r
+      | .error _ =>
+        match tasks with
+        | task :: restTasks => do
+          let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
+            (forbidOutputSurf := forbidOutputSurf)
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) (taskId + 1) restNds restTasks loc'
+            (forbidOutputSurf := forbidOutputSurf)
+        | [] => .error s!"DAG validator (task {taskId}): missing task for materialized slice4D"
     | .neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act 1 1 false =>
       match tasks with
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"

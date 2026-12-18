@@ -1978,12 +1978,59 @@ def syncAndEmit (mp : MachineProgram) : Except String CompiledMachineProgram := 
     let pt := preTasks[i]!
     let sync := syncs[i]!
     let kernKeepLive : Bool := match pt.kernStorage? with
-      | some (.dramScratch off bytes) => Id.run do
+      | some (.dramScratch _ _) => Id.run do
+          let iKern := pt.dramAccesses.filter fun a => a.resource == .scratch && a.port == .kernel && !a.isWrite
+          if iKern.isEmpty then return false
           for j in [i + 1 : n] do
-            if preTasks[j]!.dramAccesses.any (fun a => a.resource == .scratch && a.port == .kernel && intervalsOverlap off (off + bytes) a.lo a.hi) then
-              return true
-            if preTasks[j]!.dramAccesses.any (fun a => a.resource == .scratch && a.isWrite && intervalsOverlap off (off + bytes) a.lo a.hi) then
-              return false
+            let tj := preTasks[j]!
+            let jKern := tj.dramAccesses.filter fun b => b.resource == .scratch && b.port == .kernel && !b.isWrite
+            if !jKern.isEmpty then
+              -- Rule 1 (`sameProd`): unconditionally keep live when sharing `extProducerTask`
+              if pt.extProducerTask?.isSome && tj.extProducerTask? == pt.extProducerTask? then
+                return true
+              -- Rule 2 (`overlaps`): keep live unless intervening scratch `resDma` writes cover every overlap
+              let overlaps := iKern.any fun a =>
+                jKern.any fun b => vIntervalsOverlap a.lo a.hi b.lo b.hi
+              if overlaps then
+                let mut laterCovs : List WriteCoverage := []
+                for w in [i + 1 : j] do
+                  for c in preTasks[w]!.dramAccesses do
+                    if c.resource == .scratch && c.port == .resDma && c.isWrite then
+                      laterCovs := c.coverage :: laterCovs
+                let laterIvs := effectiveCoveredIntervals laterCovs
+                for a in iKern do
+                  for b in jKern do
+                    if vIntervalsOverlap a.lo a.hi b.lo b.hi then
+                      if !intervalsCover laterIvs (max a.lo b.lo) (min a.hi b.hi) then
+                        return true
+              -- Rule 3 (shared prior scratch writer `p < i`): keep live when any prior scratch writer
+              -- supplies live bytes to both `i` and `j`
+              for p in [:i] do
+                let pWrites := preTasks[p]!.dramAccesses.filter fun c =>
+                  c.resource == .scratch && c.port == .resDma && c.isWrite
+                if !pWrites.isEmpty then
+                  let ovI := pWrites.any fun c => iKern.any fun a => writeSuppliesLiveBytes c a.lo a.hi []
+                  let ovJ := pWrites.any fun c => jKern.any fun b => writeSuppliesLiveBytes c b.lo b.hi []
+                  if ovI && ovJ then
+                    let mut covsBeforeI : List WriteCoverage := []
+                    for k in [p + 1 : i] do
+                      for w in preTasks[k]!.dramAccesses do
+                        if w.resource == .scratch && w.port == .resDma && w.isWrite then
+                          covsBeforeI := w.coverage :: covsBeforeI
+                    let ivsBeforeI := effectiveCoveredIntervals covsBeforeI
+                    let liveForI := pWrites.any fun c => iKern.any fun a =>
+                      writeSuppliesLiveBytes c a.lo a.hi ivsBeforeI
+                    if liveForI then
+                      let mut covsBeforeJ : List WriteCoverage := covsBeforeI
+                      for k in [i : j] do
+                        for w in preTasks[k]!.dramAccesses do
+                          if w.resource == .scratch && w.port == .resDma && w.isWrite then
+                            covsBeforeJ := w.coverage :: covsBeforeJ
+                      let ivsBeforeJ := effectiveCoveredIntervals covsBeforeJ
+                      let liveForJ := pWrites.any fun c => jKern.any fun b =>
+                        writeSuppliesLiveBytes c b.lo b.hi ivsBeforeJ
+                      if liveForJ then
+                        return true
           return false
       | _ => false
 
