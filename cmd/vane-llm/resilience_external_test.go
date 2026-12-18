@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -2558,4 +2559,697 @@ func TestOpenEngineEagerPrefillShapeValidation(t *testing.T) {
 		t.Fatalf("expected 0 ANE Open calls on disk prefill validation failure, got %d", tr.openCount)
 	}
 	tr.assertZeroLeaks(t)
+}
+
+func setChainFP16Preconditions(t *testing.T, chainPath string, reqNonNaN, reqNeNorm bool) {
+	t.Helper()
+	raw, err := os.ReadFile(chainPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", chainPath, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", chainPath, err)
+	}
+	doc["requires_non_nan_inputs"] = reqNonNaN
+	doc["requires_ne_norm_inputs"] = reqNeNorm
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", chainPath, err)
+	}
+	if err := os.WriteFile(chainPath, out, 0o600); err != nil {
+		t.Fatalf("write %s: %v", chainPath, err)
+	}
+}
+
+// TestIncrementalKVValidationDecodeRejectsNaNAndNegZeroAndResetRecovers verifies that
+// poisoned k_new / v_new rows (NaN or -0.0) emitted during external-surface decode are
+// caught incrementally before the next decode step executes ExecSync, without writing
+// poisoned bytes into the persistent KV cache, and that Reset() clears the error.
+func TestIncrementalKVValidationDecodeRejectsNaNAndNegZeroAndResetRecovers(t *testing.T) {
+	runCase := func(t *testing.T, name string, headDim int, poisonV bool, poisonBits uint16, wantErrSubstr string, useFullDecode bool) {
+		t.Run(name, func(t *testing.T) {
+			const (
+				D          = 2
+				numLayers  = 2
+				numKVHeads = 2
+				vocabSize  = 260
+				ctxLen     = 8
+				P          = ctxLen - 1
+			)
+			modelDir := t.TempDir()
+			buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+			embedVals := make([]uint16, vocabSize*D)
+			for id := 0; id < vocabSize; id++ {
+				embedVals[id*D] = fp16.FromFloat32(float32(id))
+			}
+			if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			xBytes := SurfSpan(D, 1, 1)
+			ropeBytes := SurfSpan(headDim/2, 1, 1)
+			maskBytes := SurfRow(ctxLen)
+			kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+			kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+			decPath := writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), numLayers, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+			setChainFP16Preconditions(t, decPath, true, true)
+			writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, SurfSpan(vocabSize, 1, 1))
+
+			rawModel, _ := json.Marshal(map[string]any{
+				"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 2,
+				"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+				"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+				"tokenizer_path": "tokenizer.json",
+				"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+				"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+			})
+			if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			hwxDec, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+			hwxLM, _ := os.ReadFile(filepath.Join(modelDir, "lm0", "stage0.hwx"))
+
+			xAligned := AlignUp(xBytes, 64)
+			kvNewAligned := AlignUp(kvNewBytes, 64)
+			totalOut := xAligned + 2*numLayers*kvNewAligned
+			rowStride := SurfRow(headDim)
+
+			decExecs := 0
+			emitPoison := true
+			tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+			tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+				if bytes.Equal(hwx, hwxLM) {
+					out := make([]byte, SurfSpan(vocabSize, 1, 1))
+					binary.LittleEndian.PutUint16(out[65*64:], fp16.FromFloat32(5.0))
+					return out
+				}
+				if bytes.Equal(hwx, hwxDec) {
+					decExecs++
+					out := make([]byte, totalOut)
+					if emitPoison {
+						// Poison layer 1's k_new or layer 0's v_new at head 1, element 1.
+						if poisonV {
+							v0Off := xAligned + kvNewAligned
+							binary.LittleEndian.PutUint16(out[v0Off+rowStride+2:], poisonBits)
+						} else {
+							k1Off := xAligned + 2*kvNewAligned
+							binary.LittleEndian.PutUint16(out[k1Off+rowStride+2:], poisonBits)
+						}
+					} else {
+						// Emit valid non-zero FP16 values across all K/V outputs.
+						for k := 0; k < numLayers; k++ {
+							kOff := xAligned + (2*k)*kvNewAligned
+							vOff := xAligned + (2*k+1)*kvNewAligned
+							binary.LittleEndian.PutUint16(out[kOff:], fp16.FromFloat32(1.5))
+							binary.LittleEndian.PutUint16(out[vOff:], fp16.FromFloat32(2.5))
+						}
+					}
+					return out
+				}
+				t.Fatalf("unexpected hwx")
+				return nil
+			}
+
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine: %v", err)
+			}
+			if !eng.extDecodeActive {
+				t.Fatalf("expected extDecodeActive=true")
+			}
+
+			// Step 0 consumes clean zero-initialized KV and emits poisoned k_new/v_new.
+			if useFullDecode {
+				if _, err := eng.decodeTokenToLogits(65); err != nil {
+					t.Fatalf("step 0 decodeTokenToLogits: %v", err)
+				}
+			} else {
+				if _, err := eng.DecodeLayersStep(65); err != nil {
+					t.Fatalf("step 0 DecodeLayersStep: %v", err)
+				}
+			}
+			if decExecs != 1 {
+				t.Fatalf("expected 1 decode exec after step 0, got %d", decExecs)
+			}
+
+			// Poisoned bytes must NOT have been written into the persistent KV cache.
+			cachePlane := SurfPlane(P, headDim)
+			if poisonV {
+				if got := binary.LittleEndian.Uint16(eng.vCache[0][cachePlane+2:]); got != 0 {
+					t.Fatalf("poisoned v_new was written into vCache[0]: got 0x%04x, want 0x0000", got)
+				}
+			} else {
+				if got := binary.LittleEndian.Uint16(eng.kCache[1][cachePlane+2:]); got != 0 {
+					t.Fatalf("poisoned k_new was written into kCache[1]: got 0x%04x, want 0x0000", got)
+				}
+			}
+
+			// Step 1 must reject BEFORE ExecSync runs on the poisoned KV layer.
+			var step1Err error
+			if useFullDecode {
+				_, step1Err = eng.decodeTokenToLogits(66)
+			} else {
+				_, step1Err = eng.DecodeLayersStep(66)
+			}
+			if step1Err == nil || !strings.Contains(step1Err.Error(), wantErrSubstr) {
+				t.Fatalf("expected step 1 error containing %q, got %v", wantErrSubstr, step1Err)
+			}
+			if decExecs != 1 {
+				t.Fatalf("expected ExecSync to be blocked on step 1, got decExecs=%d", decExecs)
+			}
+
+			// Reset() clears KV caches and recorded kvInvalidErr so clean decode succeeds.
+			emitPoison = false
+			eng.Reset()
+			for step := 0; step < 2; step++ {
+				if useFullDecode {
+					if _, err := eng.decodeTokenToLogits(int32(65 + step)); err != nil {
+						t.Fatalf("post-reset step %d decodeTokenToLogits: %v", step, err)
+					}
+				} else {
+					if _, err := eng.DecodeLayersStep(int32(65 + step)); err != nil {
+						t.Fatalf("post-reset step %d DecodeLayersStep: %v", step, err)
+					}
+				}
+			}
+			if decExecs != 3 {
+				t.Fatalf("expected 3 total decode execs after 2 post-reset steps, got %d", decExecs)
+			}
+
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		})
+	}
+
+	runCase(t, "k_new_nan_headdim64_layers_step", 64, false, 0x7e00, "FP16 NaN", false)
+	runCase(t, "v_new_negzero_headdim64_full_decode_fence", 64, true, fp16.NegZero, "-0.0", true)
+	runCase(t, "k_new_nan_headdim4_sub64_row", 4, false, 0x7e01, "FP16 NaN", false)
+
+	// Subtest: uncopied row-padding NaN when 2*headDim < 64 must not cause false positives.
+	t.Run("sub64_row_padding_nan_ignored", func(t *testing.T) {
+		const (
+			D          = 2
+			numLayers  = 1
+			numKVHeads = 2
+			headDim    = 4
+			vocabSize  = 260
+			ctxLen     = 8
+			P          = ctxLen - 1
+		)
+		modelDir := t.TempDir()
+		buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+		_ = os.WriteFile(filepath.Join(modelDir, "embed.bin"), make([]byte, vocabSize*D*2), 0o600)
+
+		xBytes := SurfSpan(D, 1, 1)
+		ropeBytes := SurfSpan(headDim/2, 1, 1)
+		maskBytes := SurfRow(ctxLen)
+		kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+		kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+		decPath := writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), numLayers, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+		setChainFP16Preconditions(t, decPath, true, true)
+		writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, SurfSpan(vocabSize, 1, 1))
+
+		rawModel, _ := json.Marshal(map[string]any{
+			"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 2,
+			"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+			"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+			"tokenizer_path": "tokenizer.json",
+			"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+			"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+		})
+		_ = os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600)
+
+		hwxDec, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+		xAligned := AlignUp(xBytes, 64)
+		kvNewAligned := AlignUp(kvNewBytes, 64)
+		totalOut := xAligned + 2*kvNewAligned
+
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+			if bytes.Equal(hwx, hwxDec) {
+				out := make([]byte, totalOut)
+				// Place NaN ONLY in uncopied padding bytes [2*headDim..64) of k_new!
+				binary.LittleEndian.PutUint16(out[xAligned+2*headDim:], 0x7e00)
+				return out
+			}
+			return make([]byte, SurfSpan(vocabSize, 1, 1))
+		}
+
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		for step := 0; step < 3; step++ {
+			if _, err := eng.DecodeLayersStep(0); err != nil {
+				t.Fatalf("step %d unexpected error on uncopied row padding: %v", step, err)
+			}
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+}
+
+// TestIncrementalKVValidationPrefillRejectsPoisonedKVBeforeDecode verifies that
+// NaN or -0.0 emitted in prefill new_k/new_v is caught during PrefillStep (from
+// cached prefill output buffers) and blocks subsequent decode ExecSync across both
+// resident and phase-swapped prefill/decode configurations.
+func TestIncrementalKVValidationPrefillRejectsPoisonedKVBeforeDecode(t *testing.T) {
+	runCase := func(t *testing.T, name string, phaseSwapped, poisonV bool, poisonBits uint16, wantErrSubstr string) {
+		t.Run(name, func(t *testing.T) {
+			const (
+				D          = 2
+				numLayers  = 2
+				numKVHeads = 2
+				headDim    = 64
+				vocabSize  = 260
+				ctxLen     = 16
+				prefillLen = 4
+				P          = ctxLen - 1
+				Ppre       = ctxLen - prefillLen
+			)
+			modelDir := t.TempDir()
+			buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+			_ = os.WriteFile(filepath.Join(modelDir, "embed.bin"), make([]byte, vocabSize*D*2), 0o600)
+
+			xDec := SurfSpan(D, 1, 1)
+			ropeDec := SurfSpan(headDim/2, 1, 1)
+			maskDec := SurfRow(ctxLen)
+			kvDec := SurfSpan(numKVHeads, P, headDim)
+			kvNewDec := SurfSpan(numKVHeads, 1, headDim)
+			decPath := writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), numLayers, xDec, ropeDec, maskDec, kvDec, kvNewDec)
+			setChainFP16Preconditions(t, decPath, true, true)
+
+			xPre := SurfSpan(D, 1, prefillLen)
+			ropePre := SurfSpan(headDim/2, 1, prefillLen)
+			maskPre := SurfSpan(1, prefillLen, ctxLen)
+			kvPre := SurfSpan(numKVHeads, Ppre, headDim)
+			kvNewPre := SurfSpan(numKVHeads, prefillLen, headDim)
+			writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "pre0"), numLayers, xPre, ropePre, maskPre, kvPre, kvNewPre)
+
+			writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDec, SurfSpan(vocabSize, 1, 1))
+
+			rawModel, _ := json.Marshal(map[string]any{
+				"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 2,
+				"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+				"prefill_len": prefillLen, "rope_theta": 1000000.0, "eos_token_ids": []int32{256},
+				"embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+				"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+				"prefill_chunks": []any{map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+				"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+			})
+			if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			hwxDec, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+			hwxPre, _ := os.ReadFile(filepath.Join(modelDir, "pre0", "stage0.hwx"))
+			hwxLM, _ := os.ReadFile(filepath.Join(modelDir, "lm0", "stage0.hwx"))
+
+			xPreAligned := AlignUp(xPre, 64)
+			kvNewPreAligned := AlignUp(kvNewPre, 64)
+			totalPreOut := xPreAligned + 2*numLayers*kvNewPreAligned
+
+			xDecAligned := AlignUp(xDec, 64)
+			kvNewDecAligned := AlignUp(kvNewDec, 64)
+			totalDecOut := xDecAligned + 2*numLayers*kvNewDecAligned
+
+			decExecs := 0
+			emitPoison := true
+			tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+			if phaseSwapped {
+				// Fits decode (dec0 + lm0 = 2) OR prefill (pre0 = 1), forcing phase swap!
+				tr.maxLoadedPrograms = 2
+				tr.loadCapacityErr = syscall.ENOSPC
+			}
+			tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+				switch {
+				case bytes.Equal(hwx, hwxPre):
+					out := make([]byte, totalPreOut)
+					if emitPoison {
+						rowStride := SurfRow(headDim)
+						srcPlane := SurfPlane(prefillLen, headDim)
+						if poisonV {
+							// Poison layer 1 v_new at head 1, row 2.
+							v1Off := xPreAligned + 3*kvNewPreAligned
+							binary.LittleEndian.PutUint16(out[v1Off+srcPlane+2*rowStride+4:], poisonBits)
+						} else {
+							// Poison layer 0 k_new at head 0, row 1.
+							k0Off := xPreAligned
+							binary.LittleEndian.PutUint16(out[k0Off+rowStride+2:], poisonBits)
+						}
+					}
+					return out
+				case bytes.Equal(hwx, hwxDec):
+					decExecs++
+					return make([]byte, totalDecOut)
+				case bytes.Equal(hwx, hwxLM):
+					return make([]byte, SurfSpan(vocabSize, 1, 1))
+				default:
+					t.Fatalf("unexpected hwx")
+					return nil
+				}
+			}
+
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine: %v", err)
+			}
+			if !eng.extDecodeActive {
+				t.Fatalf("expected extDecodeActive=true")
+			}
+
+			if _, err := eng.PrefillStep([]int32{1, 2, 3, 4}); err != nil {
+				t.Fatalf("PrefillStep: %v", err)
+			}
+			if phaseSwapped && !eng.phaseSwappedPrefill {
+				t.Fatalf("expected phaseSwappedPrefill=true under maxLoadedPrograms=2")
+			}
+
+			// Subsequent decode must reject BEFORE calling decode ExecSync.
+			_, err = eng.decodeTokenToLogits(5)
+			if err == nil || !strings.Contains(err.Error(), wantErrSubstr) {
+				t.Fatalf("expected decode after poisoned prefill to fail with %q, got %v", wantErrSubstr, err)
+			}
+			if decExecs != 0 {
+				t.Fatalf("expected 0 decode ExecSync calls on poisoned prefill KV, got %d", decExecs)
+			}
+
+			// Reset + clean prefill -> decode must succeed!
+			emitPoison = false
+			eng.Reset()
+			if _, err := eng.PrefillStep([]int32{1, 2, 3, 4}); err != nil {
+				t.Fatalf("post-reset PrefillStep: %v", err)
+			}
+			if _, err := eng.decodeTokenToLogits(5); err != nil {
+				t.Fatalf("post-reset decodeTokenToLogits: %v", err)
+			}
+			if decExecs != 1 {
+				t.Fatalf("expected 1 decode ExecSync after clean reset+prefill, got %d", decExecs)
+			}
+
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		})
+	}
+
+	runCase(t, "resident_prefill_k_nan", false, false, 0x7e00, "FP16 NaN")
+	runCase(t, "resident_prefill_v_negzero", false, true, fp16.NegZero, "-0.0")
+	runCase(t, "phase_swapped_prefill_k_nan", true, false, 0x7e00, "FP16 NaN")
+	runCase(t, "phase_swapped_prefill_v_negzero", true, true, fp16.NegZero, "-0.0")
+}
+
+// TestExternalLPC2IncrementalKVSkipsFullKVCacheRescan verifies that lpc=2 packed
+// external-surface decode validates xBufA/RoPE/mask and newly written kNew/vNew rows
+// without rescanning the full extPackedSurfs KV cache on every decode step.
+func TestExternalLPC2IncrementalKVSkipsFullKVCacheRescan(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 2
+		numKVHeads = 2
+		headDim    = 64
+		vocabSize  = 260
+		ctxLen     = 16
+		P          = ctxLen - 1
+	)
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D] = fp16.FromFloat32(float32(id))
+	}
+	// Put a NaN in token 10's embedding to verify xBufA is still validated from cached RAM!
+	embedVals[10*D] = 0x7e00
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	decPath := writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), numLayers, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+	setChainFP16Preconditions(t, decPath, true, true)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, SurfSpan(vocabSize, 1, 1))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 2,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+		"tokenizer_path": "tokenizer.json",
+		"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+		"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hwxDec, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+	xAligned := AlignUp(xBytes, 64)
+	kvNewAligned := AlignUp(kvNewBytes, 64)
+	totalOut := xAligned + 2*numLayers*kvNewAligned
+
+	decExecs := 0
+	poisonNextKNew := false
+	tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+	tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+		if bytes.Equal(hwx, hwxDec) {
+			decExecs++
+			out := make([]byte, totalOut)
+			if poisonNextKNew {
+				k1Off := xAligned + 2*kvNewAligned
+				binary.LittleEndian.PutUint16(out[k1Off:], 0x7e00)
+			} else {
+				binary.LittleEndian.PutUint16(out[xAligned:], fp16.FromFloat32(float32(decExecs)))
+			}
+			return out
+		}
+		return make([]byte, SurfSpan(vocabSize, 1, 1))
+	}
+
+	eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenEngine: %v", err)
+	}
+	if !eng.extDecodeActive || len(eng.decodeChunks[0].extPackedSurfs) == 0 {
+		t.Fatalf("expected extDecodeActive=true with packed external KV surface")
+	}
+
+	// Place a canary NaN in an unused future slot (P-1) of extPackedSurfs kCache[1].
+	// If validateDecodeChunkFP16Inputs still scanned the full KV cache on every step,
+	// step 0 would erroneously read WC extPackedSurfs and fail immediately.
+	rowStride := SurfRow(headDim)
+	binary.LittleEndian.PutUint16(eng.kCache[1][(P-1)*rowStride:], 0x7e00)
+
+	// 1. NaN in embed (xBufA) must STILL be rejected from cached RAM before ExecSync!
+	if _, err := eng.DecodeLayersStep(10); err == nil || !strings.Contains(err.Error(), "FP16 NaN") {
+		t.Fatalf("expected NaN embed token 10 to be rejected, got %v", err)
+	}
+	if decExecs != 0 {
+		t.Fatalf("expected 0 decode execs on NaN xBufA, got %d", decExecs)
+	}
+
+	// 2. Valid tokens succeed without scanning the full extPackedSurfs KV cache!
+	if _, err := eng.DecodeLayersStep(1); err != nil {
+		t.Fatalf("step 0 (valid token with unused-slot canary) failed: %v", err)
+	}
+	poisonNextKNew = true
+	if _, err := eng.DecodeLayersStep(2); err != nil {
+		t.Fatalf("step 1 (emits poisoned k_new for next step) failed: %v", err)
+	}
+	if decExecs != 2 {
+		t.Fatalf("expected 2 decode execs, got %d", decExecs)
+	}
+
+	// 3. Step 2 rejects the incrementally-caught poisoned k_new from step 1 before ExecSync!
+	if _, err := eng.DecodeLayersStep(3); err == nil || !strings.Contains(err.Error(), "FP16 NaN") {
+		t.Fatalf("expected step 2 to reject poisoned k_new from step 1, got %v", err)
+	}
+	if decExecs != 2 {
+		t.Fatalf("expected step 2 ExecSync to be blocked, got decExecs=%d", decExecs)
+	}
+
+	_ = eng.Close()
+	tr.assertZeroLeaks(t)
+}
+
+// TestIncrementalKVValidationReloadAfterStandardDecodeFallback is a regression test for the
+// cycle: external decode -> phase-swapped prefill -> transient ENOMEM standard-decode fallback
+// writing poisoned k_new/v_new -> phase-swapped prefill -> external decode reload.
+// Clearing kvLayerReq* on standard fallback ensures bindDecodeKVCachesFromDirectSlices
+// validates the cached Go-heap KV buffers before copying to WC dma-bufs and blocks ExecSync.
+func TestIncrementalKVValidationReloadAfterStandardDecodeFallback(t *testing.T) {
+	runCase := func(t *testing.T, name string, poisonV bool, poisonBits uint16, wantErrSubstr string) {
+		t.Run(name, func(t *testing.T) {
+			const (
+				D          = 2
+				numLayers  = 2
+				numKVHeads = 2
+				headDim    = 64
+				vocabSize  = 260
+				ctxLen     = 16
+				prefillLen = 4
+				P          = ctxLen - 1
+				Ppre       = ctxLen - prefillLen
+			)
+			modelDir := t.TempDir()
+			buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+			_ = os.WriteFile(filepath.Join(modelDir, "embed.bin"), make([]byte, vocabSize*D*2), 0o600)
+
+			xDec := SurfSpan(D, 1, 1)
+			ropeDec := SurfSpan(headDim/2, 1, 1)
+			maskDec := SurfRow(ctxLen)
+			kvDec := SurfSpan(numKVHeads, P, headDim)
+			kvNewDec := SurfSpan(numKVHeads, 1, headDim)
+			decPath := writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), numLayers, xDec, ropeDec, maskDec, kvDec, kvNewDec)
+			setChainFP16Preconditions(t, decPath, true, true)
+
+			xPre := SurfSpan(D, 1, prefillLen)
+			ropePre := SurfSpan(headDim/2, 1, prefillLen)
+			maskPre := SurfSpan(1, prefillLen, ctxLen)
+			kvPre := SurfSpan(numKVHeads, Ppre, headDim)
+			kvNewPre := SurfSpan(numKVHeads, prefillLen, headDim)
+			writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "pre0"), numLayers, xPre, ropePre, maskPre, kvPre, kvNewPre)
+
+			writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDec, SurfSpan(vocabSize, 1, 1))
+
+			rawModel, _ := json.Marshal(map[string]any{
+				"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 2,
+				"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+				"prefill_len": prefillLen, "rope_theta": 1000000.0, "eos_token_ids": []int32{256},
+				"embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+				"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+				"prefill_chunks": []any{map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+				"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+			})
+			if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			hwxDec, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+			hwxPre, _ := os.ReadFile(filepath.Join(modelDir, "pre0", "stage0.hwx"))
+			hwxLM, _ := os.ReadFile(filepath.Join(modelDir, "lm0", "stage0.hwx"))
+
+			xPreAligned := AlignUp(xPre, 64)
+			kvNewPreAligned := AlignUp(kvNewPre, 64)
+			totalPreOut := xPreAligned + 2*numLayers*kvNewPreAligned
+
+			xDecAligned := AlignUp(xDec, 64)
+			kvNewDecAligned := AlignUp(kvNewDec, 64)
+			totalDecOut := xDecAligned + 2*numLayers*kvNewDecAligned
+			rowStride := SurfRow(headDim)
+
+			emitPoisonDec := false
+			decExecSyncs := 0
+			tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+			// Forces phase-swapped prefill (dec0 + lm0 = 2; pre0 = 1).
+			tr.maxLoadedPrograms = 2
+			tr.loadCapacityErr = syscall.ENOSPC
+			tr.execSyncHook = func(_ int, hwx []byte, _ int32, _ bool) error {
+				if bytes.Equal(hwx, hwxDec) {
+					decExecSyncs++
+				}
+				return nil
+			}
+			tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+				switch {
+				case bytes.Equal(hwx, hwxPre):
+					return make([]byte, totalPreOut)
+				case bytes.Equal(hwx, hwxDec):
+					out := make([]byte, totalDecOut)
+					if emitPoisonDec {
+						if poisonV {
+							// Poison layer 1 v_new at head 1, element 1.
+							v1Off := xDecAligned + 3*kvNewDecAligned
+							binary.LittleEndian.PutUint16(out[v1Off+rowStride+2:], poisonBits)
+						} else {
+							// Poison layer 0 k_new at head 1, element 1.
+							k0Off := xDecAligned
+							binary.LittleEndian.PutUint16(out[k0Off+rowStride+2:], poisonBits)
+						}
+					}
+					return out
+				case bytes.Equal(hwx, hwxLM):
+					return make([]byte, SurfSpan(vocabSize, 1, 1))
+				default:
+					t.Fatalf("unexpected hwx")
+					return nil
+				}
+			}
+
+			// 1. OpenEngine loads decode externally (sets kvLayerReqNonNaN / kvLayerReqNeNorm = true).
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine: %v", err)
+			}
+			if !eng.extDecodeActive {
+				t.Fatalf("expected initial extDecodeActive=true")
+			}
+
+			// 2. Phase-swapped prefill 1 unloads external decode chains and writes clean KV.
+			if _, err := eng.PrefillStep([]int32{1, 2, 3, 4}); err != nil {
+				t.Fatalf("prefill 1: %v", err)
+			}
+			if !eng.phaseSwappedPrefill {
+				t.Fatalf("expected phaseSwappedPrefill=true")
+			}
+
+			// 3. Inject transient ENOMEM on H16SurfaceCreate so loadDecodeChains falls back to
+			// standard PrepareChain, then run standard DecodeLayersStep emitting poisoned kNew/vNew!
+			tr.surfaceCreateHook = func(_ int, _ uint64) error {
+				return syscall.ENOMEM
+			}
+			emitPoisonDec = true
+			if _, err := eng.DecodeLayersStep(5); err != nil {
+				t.Fatalf("standard fallback DecodeLayersStep: %v", err)
+			}
+			if eng.extDecodeActive {
+				t.Fatalf("expected extDecodeActive=false during transient ENOMEM fallback")
+			}
+			for layer := 0; layer < numLayers; layer++ {
+				if eng.kvLayerReqNonNaN[layer] || eng.kvLayerReqNeNorm[layer] {
+					t.Fatalf("expected kvLayerReq* cleared on standard fallback for layer %d", layer)
+				}
+			}
+
+			// 4. Clear transient ENOMEM and run phase-swapped prefill 2 (unloads standard decode).
+			tr.surfaceCreateHook = nil
+			emitPoisonDec = false
+			if _, err := eng.PrefillStep([]int32{6, 7, 8, 9}); err != nil {
+				t.Fatalf("prefill 2: %v", err)
+			}
+
+			// 5. External decode reload MUST detect the poisoned heap KV in bindDecodeKVCachesFromDirectSlices
+			// and reject BEFORE ExecSync runs!
+			_, err = eng.decodeTokenToLogits(10)
+			if err == nil || !strings.Contains(err.Error(), wantErrSubstr) {
+				t.Fatalf("expected external decode reload to reject poisoned heap KV with %q, got %v", wantErrSubstr, err)
+			}
+			if !eng.extDecodeActive {
+				t.Fatalf("expected external decode to have reloaded after transient ENOMEM cleared")
+			}
+			if decExecSyncs != 0 {
+				t.Fatalf("expected 0 decode ExecSync calls on poisoned heap KV after external reload, got %d", decExecSyncs)
+			}
+
+			// 6. Reset() clears KV and kvInvalidErr so subsequent external decode succeeds.
+			eng.Reset()
+			if _, err := eng.decodeTokenToLogits(10); err != nil {
+				t.Fatalf("post-reset decodeTokenToLogits: %v", err)
+			}
+			if decExecSyncs != 1 {
+				t.Fatalf("expected 1 decode ExecSync after Reset(), got %d", decExecSyncs)
+			}
+
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		})
+	}
+
+	runCase(t, "k_new_nan_across_fallback_reload", false, 0x7e00, "FP16 NaN")
+	runCase(t, "v_new_negzero_across_fallback_reload", true, fp16.NegZero, "-0.0")
 }

@@ -283,6 +283,24 @@ func (e *Engine) bindDecodeKVCachesFromDirectSlices() {
 			layer := dc.ref.LayerStart + k
 			kDst := dc.kInSlices[k]
 			vDst := dc.vInSlices[k]
+			needCheckNonNaN := dc.reqNonNaN && !e.kvLayerReqNonNaN[layer]
+			needCheckNeNorm := dc.reqNeNorm && !e.kvLayerReqNeNorm[layer]
+			if (needCheckNonNaN || needCheckNeNorm) && e.kvInvalidErr[layer] == nil {
+				if e.kCache[layer] != nil && len(kDst) > 0 && &e.kCache[layer][0] != &kDst[0] {
+					e.fp16Buf1[0] = e.kCache[layer]
+					if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], dc.reqNonNaN, dc.reqNeNorm, e.kvKLabels[layer]); err != nil {
+						e.kvInvalidErr[layer] = err
+					}
+				}
+				if e.kvInvalidErr[layer] == nil && e.vCache[layer] != nil && len(vDst) > 0 && &e.vCache[layer][0] != &vDst[0] {
+					e.fp16Buf1[0] = e.vCache[layer]
+					if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], dc.reqNonNaN, dc.reqNeNorm, e.kvVLabels[layer]); err != nil {
+						e.kvInvalidErr[layer] = err
+					}
+				}
+			}
+			e.kvLayerReqNonNaN[layer] = dc.reqNonNaN
+			e.kvLayerReqNeNorm[layer] = dc.reqNeNorm
 			if e.kCache[layer] != nil && len(kDst) > 0 && &e.kCache[layer][0] != &kDst[0] {
 				copy(kDst, e.kCache[layer])
 			}
@@ -580,6 +598,12 @@ func (e *Engine) loadDecodeChains() error {
 		// Capacity error on external setup: fall back cleanly to standard PrepareChain
 		// (which can also transition into streamDecode if needed).
 	}
+
+	// Entering non-external decode fallback: subsequent standard DecodeLayersStep writes
+	// are not incrementally tracked against external-surface FP16 preconditions, so clear
+	// per-layer tracking flags to force cached-heap KV validation if external decode reloads.
+	clear(e.kvLayerReqNonNaN)
+	clear(e.kvLayerReqNeNorm)
 
 	loaded := false
 	defer func() {
@@ -1064,5 +1088,6 @@ func (e *Engine) Close() error {
 	e.decodeChunks = nil
 	e.kCache = nil
 	e.vCache = nil
+	e.kvInvalidErr = nil
 	return firstErr
 }

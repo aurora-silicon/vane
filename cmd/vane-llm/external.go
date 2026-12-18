@@ -1075,23 +1075,162 @@ func (e *Engine) closeFence(fd *int32) {
 	}
 }
 
+func sameBacking(a, b []byte) bool {
+	return len(a) > 0 && len(b) > 0 && &a[0] == &b[0]
+}
+
+func (e *Engine) isDeviceOutputSlice(buf []byte) bool {
+	if len(buf) == 0 {
+		return false
+	}
+	if sameBacking(buf, e.finalNormOutSlice) {
+		return true
+	}
+	if e.extLMHeadIn != nil && sameBacking(buf, e.extLMHeadIn.Bytes()) {
+		return true
+	}
+	if n := len(e.decodeChunks); n > 0 && sameBacking(buf, e.decodeChunks[n-1].xOutSlice) {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) cachedCopyForValidation(buf []byte) []byte {
+	if !e.isDeviceOutputSlice(buf) {
+		return buf
+	}
+	copy(e.xBufB, buf)
+	return e.xBufB
+}
+
+// copyKVDecodeRowCompact reads the active 2*headDim FP16 bytes per KV head from a
+// decode k_new/v_new surface [1, H_kv, 1, headDim] once into compact cached scratch
+// [H_kv * 2 * headDim] (avoiding uncopied row-padding bytes and repeated WC reads).
+func copyKVDecodeRowCompact(dst, src []byte, numKVHeads, headDim int) {
+	rowStride := SurfRow(headDim)
+	copyBytes := 2 * headDim
+	if rowStride == copyBytes {
+		copy(dst, src[:numKVHeads*copyBytes])
+		return
+	}
+	for h := 0; h < numKVHeads; h++ {
+		srcOff := h * rowStride
+		dstOff := h * copyBytes
+		copy(dst[dstOff:dstOff+copyBytes], src[srcOff:srcOff+copyBytes])
+	}
+}
+
+// writeKVDecodeSlotCompact writes a compact [H_kv * 2 * headDim] cached KV row into
+// slot pos of the persistent KV cache [1, H_kv, cacheSlots, headDim].
+func writeKVDecodeSlotCompact(cache, compactRow []byte, pos, numKVHeads, cacheSlots, headDim int) {
+	if pos < 0 || pos >= cacheSlots {
+		return
+	}
+	rowStride := SurfRow(headDim)
+	cachePlane := SurfPlane(cacheSlots, headDim)
+	copyBytes := 2 * headDim
+	for h := 0; h < numKVHeads; h++ {
+		srcOff := h * copyBytes
+		dstOff := h*cachePlane + pos*rowStride
+		copy(cache[dstOff:dstOff+copyBytes], compactRow[srcOff:srcOff+copyBytes])
+	}
+}
+
+func (e *Engine) validatePrefillKVBuffer(prefillNew []byte, rowsToWrite, prefillLen, numKVHeads, headDim int, reqNonNaN, reqNeNorm bool, label string) error {
+	if (!reqNonNaN && !reqNeNorm) || rowsToWrite <= 0 {
+		return nil
+	}
+	rowStride := SurfRow(headDim)
+	srcPlane := SurfPlane(prefillLen, headDim)
+	copyBytes := 2 * headDim
+	if rowStride == copyBytes && rowsToWrite == prefillLen {
+		e.fp16Buf1[0] = prefillNew[:numKVHeads*srcPlane]
+		return ane.ValidateFP16Inputs(e.fp16Buf1[:], reqNonNaN, reqNeNorm, label)
+	}
+	for h := 0; h < numKVHeads; h++ {
+		planeBase := h * srcPlane
+		if rowStride == copyBytes {
+			e.fp16Buf1[0] = prefillNew[planeBase : planeBase+rowsToWrite*rowStride]
+			if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], reqNonNaN, reqNeNorm, label); err != nil {
+				return err
+			}
+			continue
+		}
+		for r := 0; r < rowsToWrite; r++ {
+			off := planeBase + r*rowStride
+			e.fp16Buf1[0] = prefillNew[off : off+copyBytes]
+			if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], reqNonNaN, reqNeNorm, label); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validatePrefillKVForDecode validates newly computed prefill K/V rows in cached Go
+// heap memory BEFORE scattering them into e.kCache/e.vCache whenever the decode chunk
+// owning layer enforces FP16 preconditions, preserving the inductive KV validity
+// invariant across prefill -> decode with zero WC dma-buf readback.
+func (e *Engine) validatePrefillKVForDecode(layer int, kNew, vNew []byte, p0, prefillLen, persistSlots int) {
+	if p0 < 0 || p0 >= persistSlots {
+		return
+	}
+	reqNonNaN := e.kvLayerReqNonNaN[layer]
+	reqNeNorm := e.kvLayerReqNeNorm[layer]
+	if (!reqNonNaN && !reqNeNorm) || e.kvInvalidErr[layer] != nil {
+		return
+	}
+	rowsToWrite := prefillLen
+	if p0+rowsToWrite > persistSlots {
+		rowsToWrite = persistSlots - p0
+	}
+	if err := e.validatePrefillKVBuffer(kNew, rowsToWrite, prefillLen, e.manifest.NumKVHeads, e.manifest.HeadDim, reqNonNaN, reqNeNorm, e.kvKLabels[layer]); err != nil {
+		e.kvInvalidErr[layer] = err
+		return
+	}
+	if err := e.validatePrefillKVBuffer(vNew, rowsToWrite, prefillLen, e.manifest.NumKVHeads, e.manifest.HeadDim, reqNonNaN, reqNeNorm, e.kvVLabels[layer]); err != nil {
+		e.kvInvalidErr[layer] = err
+	}
+}
+
 // validateDecodeChunkFP16Inputs enforces requires_non_nan_inputs / requires_ne_norm_inputs
-// on all logical inputs of dc before ExecSync (preserving parity with PreparedChain.StepInto).
-func (e *Engine) validateDecodeChunkFP16Inputs(ci int, dc *decodeChunkRuntime) error {
+// on all logical inputs of dc before ExecSync (preserving parity with PreparedChain.StepInto)
+// without reading back WC dma-bufs:
+//   - KV caches are validated incrementally as rows are written (in writeDecodeNewKVFromSlices
+//     and validatePrefillKVForDecode); any poisoned layer is rejected via e.kvInvalidErr[layer].
+//   - x is validated from cached Go heap (xCached: e.xBufA for chunk 0, e.xBufB for unchained ci > 0).
+//   - RoPE cos/sin and causal mask are validated from cached e.cosStep/e.sinStep/e.maskStep once per step.
+func (e *Engine) validateDecodeChunkFP16Inputs(dc *decodeChunkRuntime, xCached []byte, ropeCheckedNonNaN, ropeCheckedNeNorm *bool) error {
 	if !dc.reqNonNaN && !dc.reqNeNorm {
 		return nil
 	}
-	L := dc.ref.LayerCount
-	bufs := make([][]byte, 0, 4+2*L)
-	if len(dc.xInSlices) > 0 {
-		bufs = append(bufs, dc.xInSlices[0])
-	}
-	bufs = append(bufs, e.cosStep, e.sinStep, e.maskStep)
-	for k := 0; k < L; k++ {
+	for k := 0; k < dc.ref.LayerCount; k++ {
 		layer := dc.ref.LayerStart + k
-		bufs = append(bufs, e.kCache[layer], e.vCache[layer])
+		if err := e.kvInvalidErr[layer]; err != nil {
+			return err
+		}
 	}
-	return ane.ValidateFP16Inputs(bufs, dc.reqNonNaN, dc.reqNeNorm, fmt.Sprintf("decode_chunks[%d] input", ci))
+	if len(xCached) > 0 {
+		e.fp16Buf1[0] = xCached
+		if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], dc.reqNonNaN, dc.reqNeNorm, dc.fp16InputLabel); err != nil {
+			return err
+		}
+	}
+	if (dc.reqNonNaN && !*ropeCheckedNonNaN) || (dc.reqNeNorm && !*ropeCheckedNeNorm) {
+		e.fp16Buf3[0] = e.cosStep
+		e.fp16Buf3[1] = e.sinStep
+		e.fp16Buf3[2] = e.maskStep
+		if err := ane.ValidateFP16Inputs(e.fp16Buf3[:], dc.reqNonNaN, dc.reqNeNorm, dc.fp16InputLabel); err != nil {
+			return err
+		}
+		if dc.reqNonNaN || dc.reqNeNorm {
+			*ropeCheckedNonNaN = true
+		}
+		if dc.reqNeNorm {
+			*ropeCheckedNeNorm = true
+		}
+	}
+	return nil
 }
 
 // packDecodeStepInputsDirect packs embed, RoPE cos/sin, and causal mask directly into
@@ -1137,18 +1276,48 @@ func (e *Engine) packDecodeStepInputsDirect(tokenID int32, pos int) error {
 }
 
 // writeDecodeNewKVFromSlices copies newly computed K/V rows from each decode chunk's
-// direct output slices into the persistent KV cache at slot pos.
+// direct output slices into the persistent KV cache at slot pos. When a chunk enforces
+// FP16 input preconditions, each new row is read ONCE into cached Go-heap scratch and
+// validated before scattering into e.kCache/e.vCache (poisoned rows record an error in
+// e.kvInvalidErr[layer] without writing invalid bytes, blocking subsequent ExecSync calls
+// until Reset()).
 func (e *Engine) writeDecodeNewKVFromSlices(pos int) {
 	P := e.manifest.CtxLen - 1
 	if pos >= P {
 		return
 	}
+	numKVHeads := e.manifest.NumKVHeads
+	headDim := e.manifest.HeadDim
 	for ci := range e.decodeChunks {
 		dc := &e.decodeChunks[ci]
+		validate := dc.reqNonNaN || dc.reqNeNorm
 		for k := 0; k < dc.ref.LayerCount; k++ {
 			layer := dc.ref.LayerStart + k
-			WriteKVDecodeSlot(e.kCache[layer], dc.kNewSlices[k], pos, e.manifest.NumKVHeads, P, e.manifest.HeadDim)
-			WriteKVDecodeSlot(e.vCache[layer], dc.vNewSlices[k], pos, e.manifest.NumKVHeads, P, e.manifest.HeadDim)
+			if !validate {
+				WriteKVDecodeSlot(e.kCache[layer], dc.kNewSlices[k], pos, numKVHeads, P, headDim)
+				WriteKVDecodeSlot(e.vCache[layer], dc.vNewSlices[k], pos, numKVHeads, P, headDim)
+				continue
+			}
+
+			copyKVDecodeRowCompact(e.kvRowScratch, dc.kNewSlices[k], numKVHeads, headDim)
+			e.fp16Buf1[0] = e.kvRowScratch
+			if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], dc.reqNonNaN, dc.reqNeNorm, e.kvKLabels[layer]); err != nil {
+				if e.kvInvalidErr[layer] == nil {
+					e.kvInvalidErr[layer] = err
+				}
+			} else {
+				writeKVDecodeSlotCompact(e.kCache[layer], e.kvRowScratch, pos, numKVHeads, P, headDim)
+			}
+
+			copyKVDecodeRowCompact(e.kvRowScratch, dc.vNewSlices[k], numKVHeads, headDim)
+			e.fp16Buf1[0] = e.kvRowScratch
+			if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], dc.reqNonNaN, dc.reqNeNorm, e.kvVLabels[layer]); err != nil {
+				if e.kvInvalidErr[layer] == nil {
+					e.kvInvalidErr[layer] = err
+				}
+			} else {
+				writeKVDecodeSlotCompact(e.vCache[layer], e.kvRowScratch, pos, numKVHeads, P, headDim)
+			}
 		}
 	}
 }
@@ -1170,11 +1339,18 @@ func (e *Engine) execDecodeLayersSync(tokenID int32, chainToNext bool) (outFence
 		}
 	}()
 
+	var ropeCheckedNonNaN, ropeCheckedNeNorm bool
+	curXCached := e.xBufA
 	nDec := len(e.decodeChunks)
 	for ci := 0; ci < nDec; ci++ {
 		dc := &e.decodeChunks[ci]
-		if err := e.validateDecodeChunkFP16Inputs(ci, dc); err != nil {
+		if err := e.validateDecodeChunkFP16Inputs(dc, curXCached, &ropeCheckedNonNaN, &ropeCheckedNeNorm); err != nil {
 			return -1, fmt.Errorf("decode_chunks[%d] at pos=%d: %w", ci, pos, err)
+		}
+		if ci > 0 && !dc.extXChainedIn && curXCached != nil {
+			for _, dst := range dc.xInSlices {
+				copy(dst, curXCached)
+			}
 		}
 
 		var wantOutFence bool
@@ -1193,9 +1369,18 @@ func (e *Engine) execDecodeLayersSync(tokenID int32, chainToNext bool) (outFence
 
 		if ci+1 < nDec && !e.decodeChunks[ci+1].extXChainedIn {
 			// Next chunk either packs x or enforces FP16 input validation; fence was waited synchronously above.
-			for _, dst := range e.decodeChunks[ci+1].xInSlices {
-				copy(dst, dc.xOutSlice)
+			next := &e.decodeChunks[ci+1]
+			if next.reqNonNaN || next.reqNeNorm || len(next.xInSlices) > 1 {
+				copy(e.xBufB, dc.xOutSlice)
+				curXCached = e.xBufB
+			} else {
+				for _, dst := range next.xInSlices {
+					copy(dst, dc.xOutSlice)
+				}
+				curXCached = nil
 			}
+		} else {
+			curXCached = nil
 		}
 	}
 	return fence, nil
@@ -1240,13 +1425,24 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 	if e.manifest.FinalNormChain != "" {
 		tFN := time.Now()
 		if e.extFinalNorm {
-			if !inputAlreadyInPlace && len(xHidden) > 0 && &xHidden[0] != &e.finalNormInSlice[0] {
-				copy(e.finalNormInSlice, xHidden)
-			}
+			needCopy := !inputAlreadyInPlace && len(xHidden) > 0 && !sameBacking(xHidden, e.finalNormInSlice)
 			if e.finalNormReqNonNaN || e.finalNormReqNeNorm {
-				if err := ane.ValidateFP16Inputs([][]byte{e.finalNormInSlice}, e.finalNormReqNonNaN, e.finalNormReqNeNorm, "final_norm_chain input"); err != nil {
+				var checkBuf []byte
+				if !inputAlreadyInPlace {
+					checkBuf = e.cachedCopyForValidation(xHidden)
+				} else {
+					copy(e.xBufB, e.finalNormInSlice)
+					checkBuf = e.xBufB
+				}
+				e.fp16Buf1[0] = checkBuf
+				if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], e.finalNormReqNonNaN, e.finalNormReqNeNorm, "final_norm_chain input"); err != nil {
 					return nil, err
 				}
+				if needCopy {
+					copy(e.finalNormInSlice, checkBuf)
+				}
+			} else if needCopy {
+				copy(e.finalNormInSlice, xHidden)
 			}
 			wantOutFence := allLMResident && nLM > 0
 			nextFence, err := e.finalNormChain.ExecSync(fence, wantOutFence)
@@ -1284,22 +1480,45 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		}
 	}
 
+	var lmCachedX []byte
+	if !inputAlreadyInPlace && len(xHidden) > 0 && !e.isDeviceOutputSlice(xHidden) {
+		lmCachedX = xHidden
+	}
+	validateLMHeadInput := func(ch *lmHeadChunkRuntime) error {
+		if !ch.reqNonNaN && !ch.reqNeNorm {
+			return nil
+		}
+		if lmCachedX == nil {
+			if !inputAlreadyInPlace && len(xHidden) > 0 {
+				copy(e.xBufB, xHidden)
+			} else {
+				copy(e.xBufB, e.extLMHeadIn.Bytes()[:SurfSpan(e.manifest.HiddenSize, 1, 1)])
+			}
+			lmCachedX = e.xBufB
+		}
+		e.fp16Buf1[0] = lmCachedX
+		return ane.ValidateFP16Inputs(e.fp16Buf1[:], ch.reqNonNaN, ch.reqNeNorm, ch.fp16InputLabel)
+	}
+
 	if allLMResident {
+		for ci := 0; ci < nLM; ci++ {
+			if err := validateLMHeadInput(&e.lmHeadChunks[ci]); err != nil {
+				return nil, err
+			}
+		}
 		if !inputAlreadyInPlace && e.extLMHeadIn != nil {
-			inBuf := e.extLMHeadIn.Bytes()[:len(xHidden)]
-			if len(xHidden) > 0 && &xHidden[0] != &inBuf[0] {
-				copy(inBuf, xHidden)
+			src := xHidden
+			if lmCachedX != nil {
+				src = lmCachedX
+			}
+			inBuf := e.extLMHeadIn.Bytes()[:len(src)]
+			if len(src) > 0 && !sameBacking(src, inBuf) {
+				copy(inBuf, src)
 			}
 		}
 		tExec := time.Now()
 		for ci := 0; ci < nLM; ci++ {
 			ch := &e.lmHeadChunks[ci]
-			if ch.reqNonNaN || ch.reqNeNorm {
-				inBuf := e.extLMHeadIn.Bytes()[:SurfSpan(e.manifest.HiddenSize, 1, 1)]
-				if err := ane.ValidateFP16Inputs([][]byte{inBuf}, ch.reqNonNaN, ch.reqNeNorm, fmt.Sprintf("lm_head_chunks[%d] input", ci)); err != nil {
-					return nil, err
-				}
-			}
 			wantOutFence := ci+1 < nLM
 			nextFence, err := ch.chain.ExecSync(fence, wantOutFence)
 			e.closeFence(&fence)
@@ -1321,7 +1540,7 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 	// or non-external lm_head path.
 	if e.extLMHeadActive && !inputAlreadyInPlace && e.extLMHeadIn != nil {
 		inBuf := e.extLMHeadIn.Bytes()[:len(xHidden)]
-		if len(xHidden) > 0 && &xHidden[0] != &inBuf[0] {
+		if len(xHidden) > 0 && !sameBacking(xHidden, inBuf) {
 			copy(inBuf, xHidden)
 		}
 	}
@@ -1339,11 +1558,8 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		ch := &e.lmHeadChunks[ci]
 		tExec := time.Now()
 		if ch.extBoundIn {
-			if ch.reqNonNaN || ch.reqNeNorm {
-				inBuf := e.extLMHeadIn.Bytes()[:SurfSpan(e.manifest.HiddenSize, 1, 1)]
-				if err := ane.ValidateFP16Inputs([][]byte{inBuf}, ch.reqNonNaN, ch.reqNeNorm, fmt.Sprintf("lm_head_chunks[%d] input", ci)); err != nil {
-					return nil, err
-				}
+			if err := validateLMHeadInput(ch); err != nil {
+				return nil, err
 			}
 			nextFence, err := ch.chain.ExecSync(fence, false)
 			e.closeFence(&fence)

@@ -79,6 +79,7 @@ type decodeChunkRuntime struct {
 	vNewSlices     [][]byte
 	reqNonNaN      bool
 	reqNeNorm      bool
+	fp16InputLabel string
 }
 
 type prefillChunkRuntime struct {
@@ -94,15 +95,16 @@ type prefillChunkRuntime struct {
 }
 
 type lmHeadChunkRuntime struct {
-	ref        LmHeadChunkRef
-	chain      *ane.PreparedChain
-	inputs     [][]byte
-	outBuf     []byte
-	outs       [][]byte
-	extBoundIn bool
-	outSlice   []byte
-	reqNonNaN  bool
-	reqNeNorm  bool
+	ref            LmHeadChunkRef
+	chain          *ane.PreparedChain
+	inputs         [][]byte
+	outBuf         []byte
+	outs           [][]byte
+	extBoundIn     bool
+	outSlice       []byte
+	reqNonNaN      bool
+	reqNeNorm      bool
+	fp16InputLabel string
 }
 
 // Engine executes autoregressive LLM inference using persistent ANE PreparedChains
@@ -173,6 +175,17 @@ type Engine struct {
 	// Persistent KV caches [num_layers], each [1, H_kv, ctx_len-1, head_dim].
 	kCache [][]byte
 	vCache [][]byte
+
+	// Incremental FP16 KV-cache validation state (avoids reading back WC dma-buf
+	// KV caches on every decode step while preserving PreparedChain.StepInto parity).
+	kvInvalidErr     []error
+	kvLayerReqNonNaN []bool
+	kvLayerReqNeNorm []bool
+	kvKLabels        []string
+	kvVLabels        []string
+	kvRowScratch     []byte // reusable cached Go-heap scratch [numKVHeads * 2 * headDim]
+	fp16Buf1         [1][]byte
+	fp16Buf3         [3][]byte
 
 	// Reusable step buffers (zero per-token heap allocations during decode).
 	xBufA        []byte
@@ -551,7 +564,17 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		maskFP16:          canonicalizeFP16(fp16.FromFloat32(manifest.EffectiveMaskValue())),
 		kCache:            make([][]byte, manifest.NumLayers),
 		vCache:            make([][]byte, manifest.NumLayers),
+		kvInvalidErr:      make([]error, manifest.NumLayers),
+		kvLayerReqNonNaN:  make([]bool, manifest.NumLayers),
+		kvLayerReqNeNorm:  make([]bool, manifest.NumLayers),
+		kvKLabels:         make([]string, manifest.NumLayers),
+		kvVLabels:         make([]string, manifest.NumLayers),
+		kvRowScratch:      make([]byte, manifest.NumKVHeads*2*manifest.HeadDim),
 		logits:            make([]float32, manifest.VocabSize),
+	}
+	for layer := 0; layer < manifest.NumLayers; layer++ {
+		e.kvKLabels[layer] = fmt.Sprintf("k_cache layer %d", layer)
+		e.kvVLabels[layer] = fmt.Sprintf("v_cache layer %d", layer)
 	}
 	ok := false
 	defer func() {
@@ -588,11 +611,12 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 	for ci, ref := range manifest.DecodeChunks {
 		L := ref.LayerCount
 		dc := decodeChunkRuntime{
-			ref:     ref,
-			inputs:  make([][]byte, 4+2*L),
-			outputs: make([][]byte, 1+2*L),
-			kNew:    make([][]byte, L),
-			vNew:    make([][]byte, L),
+			ref:            ref,
+			inputs:         make([][]byte, 4+2*L),
+			outputs:        make([][]byte, 1+2*L),
+			kNew:           make([][]byte, L),
+			vNew:           make([][]byte, L),
+			fp16InputLabel: fmt.Sprintf("decode_chunks[%d] input", ci),
 		}
 		dc.inputs[1] = e.cosStep
 		dc.inputs[2] = e.sinStep
@@ -611,10 +635,11 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		outBytes := SurfSpan(ref.VocabCount, 1, 1)
 		outBuf := make([]byte, outBytes)
 		e.lmHeadChunks[ci] = lmHeadChunkRuntime{
-			ref:    ref,
-			inputs: make([][]byte, 1),
-			outBuf: outBuf,
-			outs:   [][]byte{outBuf},
+			ref:            ref,
+			inputs:         make([][]byte, 1),
+			outBuf:         outBuf,
+			outs:           [][]byte{outBuf},
+			fp16InputLabel: fmt.Sprintf("lm_head_chunks[%d] input", ci),
 		}
 	}
 
@@ -839,6 +864,7 @@ func (e *Engine) Reset() {
 	for i := range e.vCache {
 		clear(e.vCache[i])
 	}
+	clear(e.kvInvalidErr)
 	if e.prefillLoaded {
 		Ppre := e.manifest.CtxLen - e.manifest.PrefillLen
 		for ci := range e.prefillChunks {
@@ -916,6 +942,7 @@ func (e *Engine) PrefillStep(tokens []int32) ([]byte, error) {
 		}
 		for k := 0; k < L; k++ {
 			layer := ch.ref.LayerStart + k
+			e.validatePrefillKVForDecode(layer, ch.kNew[k], ch.vNew[k], p0, Wp, P)
 			WriteKVPrefillSlots(e.kCache[layer], ch.kNew[k], p0, Wp, e.manifest.NumKVHeads, P, e.manifest.HeadDim)
 			WriteKVPrefillSlots(e.vCache[layer], ch.vNew[k], p0, Wp, e.manifest.NumKVHeads, P, e.manifest.HeadDim)
 		}
@@ -960,6 +987,12 @@ func (e *Engine) DecodeLayersStep(tokenID int32) ([]byte, error) {
 			return nil, err
 		}
 		ch := &e.decodeChunks[ci]
+		for k := 0; k < ch.ref.LayerCount; k++ {
+			layer := ch.ref.LayerStart + k
+			if err := e.kvInvalidErr[layer]; err != nil {
+				return nil, fmt.Errorf("decode_chunks[%d] at pos=%d: %w", ci, pos, err)
+			}
+		}
 		ch.inputs[0] = curIn
 		ch.outputs[0] = curOut
 		if _, err := ch.chain.StepInto(ch.inputs, ch.outputs); err != nil {
@@ -968,6 +1001,8 @@ func (e *Engine) DecodeLayersStep(tokenID int32) ([]byte, error) {
 		if pos < P {
 			for k := 0; k < ch.ref.LayerCount; k++ {
 				layer := ch.ref.LayerStart + k
+				e.kvLayerReqNonNaN[layer] = false
+				e.kvLayerReqNeNorm[layer] = false
 				WriteKVDecodeSlot(e.kCache[layer], ch.kNew[k], pos, e.manifest.NumKVHeads, P, e.manifest.HeadDim)
 				WriteKVDecodeSlot(e.vCache[layer], ch.vNew[k], pos, e.manifest.NumKVHeads, P, e.manifest.HeadDim)
 			}
