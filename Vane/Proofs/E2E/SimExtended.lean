@@ -213,6 +213,16 @@ private theorem evalOnnxNode_implies_extended
       simp only [h3F, hQF, Bool.false_eq_true, ↓reduceIte] at ha4
       obtain ⟨env1, hC2, hP⟩ := except_bind_ok ha4; cases hP
       simp only [hC2]
+  -- Dense/spatial extended ops (rejected by legacy `evalOnnxNode`)
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
   -- Wildcard (all other ops call `evalOnnxNode` directly)
   · rw [hEv]
 

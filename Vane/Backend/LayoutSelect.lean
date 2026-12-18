@@ -958,6 +958,8 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           deqMap := st.deqMap.push (vid, fmt, nd.inputs[0]!), logTyMap := st.logTyMap.push (vid, ty) }
       | .conv kh kw sh sw pads groups hasBias act =>
         lowerConv nd baseName ctx kh kw sh sw pads groups hasBias act
+      | .phaseConv .. =>
+        throw s!"{ctx}: phaseConv lowering is not yet implemented"
       | .matmul trA trB scaleBits =>
         lowerMatmul nd baseName ctx trA trB scaleBits
       | .elemUnary uop => lowerElemUnary nd baseName ctx uop

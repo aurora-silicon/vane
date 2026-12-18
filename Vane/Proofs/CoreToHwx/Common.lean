@@ -232,6 +232,7 @@ private theorem evalOp_quant_lift {op : CoreOp} {fIns : List (TensorVal UInt16)}
     simp only [evalConcat_lift, Option.map_map, Function.comp_def]; rfl
   | const payload => cases payload with | quant q => exact absurd rfl (hNotQConst q) | _ => exact evalCompute_fallback_lift _ fIns outTys rfl
   | dequantize fmt => exact absurd rfl (hNotDeq fmt)
+  | phaseConv _ _ _ _ _ _ _ _ _ _ _ => exact evalCompute_fallback_lift _ fIns outTys rfl
   | conv kh kw sh sw pads groups hasBias act =>
     cases outTys with | nil => exact evalCompute_fallback_lift _ fIns [] rfl | cons o0 otl =>
     cases otl with | cons _ _ => exact evalCompute_fallback_lift _ fIns _ rfl | nil =>
@@ -627,9 +628,9 @@ theorem extractDagInputs_to_logical :
           peF16Binary (peBinOpToMachine peBin)
             ((tensorValToTensorLogical xDims txVal hx).bget hbx ch r col)
             ((tensorValToTensorLogical zDims tzVal hz).bget hbz ch r col)
-  | .neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act 1 1 false =>
+  | .neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
     ∃ (effBias? : Option (Array UInt16)),
-      effectiveConvBias? outDims.c bias? act = some effBias? ∧
+      effectiveConvBias? (outDims.c * (hx * vy)) bias? act = some effBias? ∧
       ∃ (txVal tyVal : TensorVal UInt16)
         (hxSh : logicalToDims? txVal.shape = some inDims)
         (hySh : logicalToDims? tyVal.shape = some outDims),
@@ -643,16 +644,21 @@ theorem extractDagInputs_to_logical :
             if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
               tx ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
             else 0x0000
-          let weightAt (oc ci tp : Nat) : UInt16 :=
-            weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-          let biasAt (oc : Nat) : UInt16 :=
+          let weightAt (lane ci tp : Nat) : UInt16 :=
+            weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
+          let biasAt (lane : Nat) : UInt16 :=
             match effBias? with
             | none => 0x0000
-            | some b => b.getD oc 0x0000
+            | some b => b.getD lane 0x0000
+          let qy := r.val / vy
+          let py := r.val % vy
+          let qx := col.val / hx
+          let px := col.val % hx
+          let lane := (ch.val * vy + py) * hx + px
           tensorValToTensorLogical outDims tyVal hySh ch r col =
             act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
-              readIn weightAt biasAt ch.val r.val col.val)
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => False
+              readIn (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane)
+              ch.val qy qx edgePad)
   | .neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? act =>
     ∃ (txVal tyVal : TensorVal UInt16)
       (hx : logicalToDims? txVal.shape = some inDims)
@@ -1197,10 +1203,7 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
   | binary cX cZ _ _ _ _ _ _ =>
     rcases hsat with ⟨hrev, txVal, tzVal, tyVal, hx, hz, hy, hbx, hbz, h1, h2, h3, heq⟩
     exact ⟨hrev, txVal, tzVal, tyVal, hx, hz, hy, hbx, hbz, (hIn cX List.mem_cons_self).trans h1, (hIn cZ (List.mem_cons_of_mem _ List.mem_cons_self)).trans h2, hOut.trans h3, heq⟩
-  | neConv cIn _ _ _ _ _ _ _ _ _ _ _ _ _ hx' vy' ep' =>
-    cases hx' with | zero => exact False.elim hsat | succ n1 => cases n1 with | succ _ => exact False.elim hsat | zero =>
-    cases vy' with | zero => exact False.elim hsat | succ n2 => cases n2 with | succ _ => exact False.elim hsat | zero =>
-    cases ep' with | true => exact False.elim hsat | false =>
+  | neConv cIn _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
     rcases hsat with ⟨effBias?, hEff, txVal, tyVal, hx, hy, h1, h2, heq⟩; exact ⟨effBias?, hEff, txVal, tyVal, hx, hy, (hIn cIn List.mem_cons_self).trans h1, hOut.trans h2, heq⟩
   | cSlice cIn _ _ _ _ | constAnchor cIn _ _ | slice4D cIn _ _ _ _ _ _ _ _ =>
     rcases hsat with ⟨p1, p2, p3, txVal, tyVal, hx, hy, h1, h2, heq⟩; exact ⟨p1, p2, p3, txVal, tyVal, hx, hy, (hIn cIn List.mem_cons_self).trans h1, hOut.trans h2, heq⟩

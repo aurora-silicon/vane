@@ -572,6 +572,43 @@ private theorem evalCoreConvVal_sameShape {kh kw sy sx : Nat} {pads : Array Nat}
         · rw [ite_eq_else hWB] at hEval; cases hEval
     · cases hEval
 
+private theorem evalCorePhaseConvVal_sameShape {kh kw sy sx : Nat} {pads : Array Nat}
+    {groups hx vy : Nat} {edgePad : Bool} {act : Vane.Conv.ConvActivation}
+    {xO xC w yO : TensorVal UInt16} {b? : Option (TensorVal UInt16)} {outTy : TensorType}
+    (hShX : xO.shape = xC.shape)
+    (hEval : evalCorePhaseConvVal kh kw sy sx pads groups hx vy edgePad act xO w b? outTy = some [yO]) :
+    ∃ yC, evalCorePhaseConvVal kh kw sy sx pads groups hx vy edgePad act xC w b? outTy = some [yC] ∧
+      yO.shape = yC.shape := by
+  rcases xO with ⟨shX, dXO⟩; rcases xC with ⟨shX', dXC⟩
+  dsimp only at hShX; subst hShX
+  unfold evalCorePhaseConvVal at hEval ⊢
+  dsimp only at hEval ⊢
+  split at hEval
+  · cases hEval
+  · rename_i h1; rw [ite_eq_else h1]
+    split at hEval
+    · rename_i inD outD actDesc hIn hOut hAct
+      cases hG : checkCorePhaseConvGeom? inD outD kh kw sy sx pads groups hx vy with
+      | none => rw [hG] at hEval; cases hEval
+      | some pr =>
+        rcases pr with ⟨pt, pl, isDw⟩
+        rw [hG] at hEval
+        dsimp only at hEval ⊢
+        by_cases hWB : corePhaseConvWBShapeOk w b? inD.c outD.c kh kw hx vy isDw = true
+        · rw [ite_eq_then hWB] at hEval ⊢
+          cases hEB : effectiveConvBias? (outD.c * (hx * vy))
+              (b?.map fun b => Array.ofFn (n := outD.c * (hx * vy)) fun i =>
+                if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000) actDesc with
+          | none => simp [hEB] at hEval
+          | some effB =>
+            simp only [hEB] at hEval ⊢
+            have hShL : ∀ (sh : List Nat) (d : TensorDims) (hd : logicalToDims? sh = some d)
+                (t : Tensor UInt16 d), (tensorToTensorValLogical sh d hd t).shape = sh :=
+              fun _ _ _ _ => rfl
+            cases hEval; exact ⟨_, rfl, by rw [hShL, hShL]⟩
+        · rw [ite_eq_else hWB] at hEval; cases hEval
+    · cases hEval
+
 private theorem ite_none_else_eq {α : Type} {c : Bool} {f : Option α} {x : α}
     (h : (if c = true then none else f) = some x) : f = some x := by
   cases c with
@@ -1731,6 +1768,166 @@ private theorem evalNode_onnx_to_core_of_extracted
                 onnxCoreQuantEvalCompute coreFp16QuantEvalCompute
               dsimp only; cases unliftFp16Tensors? [a, b] <;> exact ⟨rfl, rfl⟩)
             (fun _ _ _ _ _ hX hZ hE => evalCoreBinaryVal_sameShape hX hZ hE)
+        | phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act =>
+          unfold extractCoreDagNode at hExt; rw [hOutList] at hExt; dsimp only at hExt
+          simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hExt
+          split at hExt; · cases hExt
+          cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+          | none => rw [hOD] at hExt; cases hExt
+          | some outD =>
+            rw [hOD] at hExt; dsimp only at hExt
+            split at hExt; · cases hExt
+            rename_i xId wId bId? hParsed
+            obtain ⟨hIL, hHB0, hHB1⟩ := conv_parsed_inputs_elim hParsed
+            have hInfo :
+                (lookupLogicalShape envS xId).isSome = true ∧
+                ((lookupCoreConst cEnv wId).isSome = true ∨ (lookupCoreQuant mat.qEnv wId).isSome = true) ∧
+                (∀ bId, bId? = some bId → (lookupCoreConst cEnv bId).isSome = true) ∧
+                envS' = (outId, outTy.shape.toList, outD) :: envS ∧
+                cEnv' = cEnv ∧ mat'.qEnv = mat.qEnv := by
+              cases hXS : lookupLogicalShape envS xId with
+              | none => rw [hXS] at hExt; cases hExt
+              | some pX =>
+                rw [hXS] at hExt; dsimp only at hExt
+                cases hCW : lookupCoreConst cEnv wId with
+                | none => rw [hCW] at hExt; cases hExt
+                | some wEnt =>
+                  rw [hCW] at hExt
+                  cases hAct : extractConvAct? act with
+                  | none => rw [hAct] at hExt; cases hExt
+                  | some actDesc =>
+                    rw [hAct] at hExt; dsimp only at hExt
+                    split at hExt; · cases hExt
+                    cases hGeom : checkCorePhaseConvGeom? pX.2 outD kh kw sh sw pads groups hx vy with
+                    | none => rw [hGeom] at hExt; cases hExt
+                    | some geom =>
+                      rw [hGeom] at hExt; dsimp only at hExt
+                      by_cases hWSh : (wEnt.1 != [outD.c * (hx * vy), if geom.2.2 then 1 else pX.2.c, kh, kw]) = true
+                      · rw [ite_eq_then hWSh] at hExt; cases hExt
+                      · rw [ite_eq_else hWSh] at hExt
+                        cases bId? with
+                        | none =>
+                          dsimp only at hExt
+                          split at hExt
+                          · cases hExt
+                            exact ⟨rfl, Or.inl rfl, (fun _ h => by cases h), rfl, rfl, rfl⟩
+                          · cases hExt
+                        | some bId =>
+                          dsimp only at hExt
+                          cases hCB : lookupCoreConst cEnv bId with
+                          | none => rw [hCB] at hExt; cases hExt
+                          | some bEnt =>
+                            rw [hCB] at hExt; dsimp only at hExt
+                            split at hExt; · cases hExt
+                            split at hExt
+                            · cases hExt
+                              exact ⟨rfl, Or.inl rfl, (fun _ h => by cases h; simp [hCB]), rfl, rfl, rfl⟩
+                            · cases hExt
+            rcases hInfo with ⟨hXS, hWOk, hBOk, rfl, rfl, hQEq⟩
+            rw [hQEq]
+            have hPCStep :
+                ∀ (xO xC w bVal : TensorVal CoreQuantScalar) (insO insC : List (TensorVal CoreQuantScalar)),
+                  (bId? = none → insO = [xO, w] ∧ insC = [xC, w]) →
+                  (∀ bId, bId? = some bId → insO = [xO, w, bVal] ∧ insC = [xC, w, bVal]) →
+                  xO.shape = xC.shape → IsFp16Val xO → IsFp16Val xC →
+                  onnxCoreQuantSem.evalOp (.phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act) insO [outTy] = some [yO] →
+                  ∃ yC, coreFp16QuantSem.evalOp (.phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act) insC [outTy] = some [yC] ∧
+                    yO.shape = yC.shape ∧ IsFp16Val yO ∧ IsFp16Val yC := by
+              intro xO xC w bVal insO insC hNone hSome hShX hFpXO hFpXC hOpO'
+              obtain ⟨xOF, hUnXO, hShXO⟩ := unliftFp16Tensor_some_of_isFp16 hFpXO
+              obtain ⟨xCF, hUnXC, hShXC⟩ := unliftFp16Tensor_some_of_isFp16 hFpXC
+              have hShXF : xOF.shape = xCF.shape := by rw [hShXO, hShX, hShXC]
+              cases bId? with
+              | none =>
+                obtain ⟨rfl, rfl⟩ := hNone rfl
+                have hHB : hasBias = false := hHB0 rfl
+                unfold onnxCoreQuantSem mkCoreSemantics onnxCoreQuantEvalCompute
+                  coreFp16QuantEvalCompute at hOpO'
+                unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                simp only [unliftFp16Tensors?, hUnXO, hUnXC] at hOpO' ⊢
+                cases hUnW : unliftFp16Tensor? w with
+                | none => simp only [hUnW] at hOpO'; cases hOpO'
+                | some wF =>
+                  simp only [hUnW, Option.map_eq_some_iff] at hOpO' ⊢
+                  rcases hOpO' with ⟨ysOF, hCompO, hMapO⟩
+                  unfold coreFp16EvalCompute at hCompO
+                  simp only [hHB, Bool.false_eq_true, ↓reduceIte] at hCompO
+                  cases ysOF with
+                  | nil => cases hMapO
+                  | cons yOF rest =>
+                    cases rest with
+                    | cons _ _ => cases hMapO
+                    | nil =>
+                      simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hMapO
+                      subst hMapO
+                      obtain ⟨yCF, hCompC, hYSh⟩ := evalCorePhaseConvVal_sameShape hShXF hCompO
+                      exact ⟨liftFp16Tensor yCF, ⟨[yCF], by unfold coreFp16EvalCompute; simp only [hHB, Bool.false_eq_true, ↓reduceIte]; exact hCompC, rfl⟩,
+                        by simpa [liftFp16Tensor] using hYSh,
+                        isFp16Val_liftFp16Tensor _, isFp16Val_liftFp16Tensor _⟩
+              | some bId =>
+                obtain ⟨rfl, rfl⟩ := hSome bId rfl
+                have hHB : hasBias = true := hHB1 bId rfl
+                unfold onnxCoreQuantSem mkCoreSemantics onnxCoreQuantEvalCompute
+                  coreFp16QuantEvalCompute at hOpO'
+                unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                simp only [unliftFp16Tensors?, hUnXO, hUnXC] at hOpO' ⊢
+                cases hUnW : unliftFp16Tensor? w with
+                | none => simp only [hUnW] at hOpO'; cases hOpO'
+                | some wF =>
+                  cases hUnB : unliftFp16Tensor? bVal with
+                  | none => simp only [hUnW, hUnB] at hOpO'; cases hOpO'
+                  | some bF =>
+                    simp only [hUnW, hUnB, Option.map_eq_some_iff] at hOpO' ⊢
+                    rcases hOpO' with ⟨ysOF, hCompO, hMapO⟩
+                    unfold coreFp16EvalCompute at hCompO
+                    simp only [hHB, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hCompO
+                    cases ysOF with
+                    | nil => cases hMapO
+                    | cons yOF rest =>
+                      cases rest with
+                      | cons _ _ => cases hMapO
+                      | nil =>
+                        simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hMapO
+                        subst hMapO
+                        obtain ⟨yCF, hCompC, hYSh⟩ := evalCorePhaseConvVal_sameShape hShXF hCompO
+                        exact ⟨liftFp16Tensor yCF, ⟨[yCF], by unfold coreFp16EvalCompute; simp only [hHB, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hCompC, rfl⟩,
+                          by simpa [liftFp16Tensor] using hYSh,
+                          isFp16Val_liftFp16Tensor _, isFp16Val_liftFp16Tensor _⟩
+            cases hB : bId? with
+            | none =>
+              rw [hB] at hIL hPCStep
+              rw [hIL] at hLuO
+              obtain ⟨xO, wO, hxO, hwO, rfl⟩ := evalNodes_lookup_pair hLuO
+              obtain ⟨xC, hxC, hShX, hFpX, _⟩ := sameShapeAndConst_lookup hInv hxO
+              obtain ⟨wC, hwC, _, _, hEqW⟩ := sameShapeAndConst_lookup hInv hwO
+              obtain ⟨hFpXO, hFpXC⟩ := hFpX hXS
+              have hwEq : wO = wC := hEqW hWOk
+              subst hwEq
+              obtain ⟨yC, hOpC, hYSh, hFpYO, hFpYC⟩ :=
+                hPCStep xO xC wO wO [xO, wO] [xC, wO] (fun _ => ⟨rfl, rfl⟩)
+                  (fun _ h => by cases h) hShX hFpXO hFpXC hOpO
+              refine ⟨Env.set envC outId yC,
+                evalNode_single_intro hOutList (by rw [hIL]; simp [lookupAll, hxC, hwC])
+                  hOpC (hYSh.symm.trans hYShTy),
+                sameShapeAndConst_set_fp16 hInv hFreshC hFreshQ hYSh hFpYO hFpYC⟩
+            | some bId =>
+              rw [hB] at hIL hPCStep
+              rw [hIL] at hLuO
+              obtain ⟨xO, wO, bO, hxO, hwO, hbO, rfl⟩ := evalNodes_lookup_triple hLuO
+              obtain ⟨xC, hxC, hShX, hFpX, _⟩ := sameShapeAndConst_lookup hInv hxO
+              obtain ⟨wC, hwC, _, _, hEqW⟩ := sameShapeAndConst_lookup hInv hwO
+              obtain ⟨bC, hbC, _, _, hEqB⟩ := sameShapeAndConst_lookup hInv hbO
+              obtain ⟨hFpXO, hFpXC⟩ := hFpX hXS
+              have hwEq : wO = wC := hEqW hWOk
+              have hbEq : bO = bC := hEqB (Or.inl (hBOk bId hB))
+              subst hwEq; subst hbEq
+              obtain ⟨yC, hOpC, hYSh, hFpYO, hFpYC⟩ :=
+                hPCStep xO xC wO bO [xO, wO, bO] [xC, wO, bO]
+                  (fun h => by cases h) (fun _ _ => ⟨rfl, rfl⟩) hShX hFpXO hFpXC hOpO
+              refine ⟨Env.set envC outId yC,
+                evalNode_single_intro hOutList (by rw [hIL]; simp [lookupAll, hxC, hwC, hbC])
+                  hOpC (hYSh.symm.trans hYShTy),
+                sameShapeAndConst_set_fp16 hInv hFreshC hFreshQ hYSh hFpYO hFpYC⟩
         | conv kh kw sh sw pads groups hasBias act =>
           unfold extractCoreDagNode at hExt; rw [hOutList] at hExt; dsimp only at hExt
           simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hExt
@@ -3396,6 +3593,58 @@ private theorem extractCoreDagNode_pe_invariants
                             exact hAliasB inId (hInLe inId (by rw [hIL]; simp)))
             rfl id id rfl rfl rfl rfl
         · cases hExt
+      | phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act =>
+        unfold extractCoreDagNode at hExt; rw [hOutList, hOp] at hExt; dsimp only at hExt
+        obtain ⟨_, hExt⟩ := if_none_eq_some hExt
+        obtain ⟨_, hExt⟩ := if_none_eq_some hExt
+        cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+        | none => rw [hOD] at hExt; cases hExt
+        | some outD =>
+          rw [hOD] at hExt; dsimp only at hExt
+          split at hExt; · cases hExt
+          rename_i xId wId bId? hParsed
+          have hxM : xId ∈ g.nodes[k].inputs.toList := by
+            have hIL := (conv_parsed_inputs_elim hParsed).1
+            cases bId? <;> simp [hIL]
+          have hRLe : resolveAlias aEnv xId ≤ maxGraphValueId g := hAliasB xId (hInLe xId hxM)
+          cases hXS : lookupLogicalShape envS xId with
+          | none => rw [hXS] at hExt; cases hExt
+          | some pX =>
+            rw [hXS] at hExt; dsimp only at hExt
+            cases hCW : lookupCoreConst cEnv wId with
+            | none => rw [hCW] at hExt; cases hExt
+            | some wEnt =>
+              rw [hCW] at hExt
+              cases hAct : extractConvAct? act with
+              | none => rw [hAct] at hExt; cases hExt
+              | some actDesc =>
+                rw [hAct] at hExt; dsimp only at hExt
+                obtain ⟨_, hExt⟩ := if_none_eq_some hExt
+                cases hGeom : checkCorePhaseConvGeom? pX.2 outD kh kw sh sw pads groups hx vy with
+                | none => rw [hGeom] at hExt; cases hExt
+                | some geom =>
+                  rw [hGeom] at hExt; dsimp only at hExt
+                  obtain ⟨_, hExt⟩ := if_none_eq_some hExt
+                  cases bId? with
+                  | none =>
+                    dsimp only at hExt
+                    obtain ⟨_, hExt⟩ := if_some_none_eq_some hExt
+                    cases hExt
+                    exact hNonPeList _ rfl
+                      (fun u hu => by simp only [dagNodeInIds, List.mem_singleton] at hu; subst hu; exact hRLe)
+                      rfl id id rfl rfl rfl rfl
+                  | some bId =>
+                    dsimp only at hExt
+                    cases hCB : lookupCoreConst cEnv bId with
+                    | none => rw [hCB] at hExt; cases hExt
+                    | some bEnt =>
+                      rw [hCB] at hExt; dsimp only at hExt
+                      obtain ⟨_, hExt⟩ := if_none_eq_some hExt
+                      obtain ⟨_, hExt⟩ := if_some_none_eq_some hExt
+                      cases hExt
+                      exact hNonPeList _ rfl
+                        (fun u hu => by simp only [dagNodeInIds, List.mem_singleton] at hu; subst hu; exact hRLe)
+                        rfl id id rfl rfl rfl rfl
       | conv kh kw sh sw pads groups hasBias act =>
         unfold extractCoreDagNode at hExt; rw [hOutList, hOp] at hExt; dsimp only at hExt
         obtain ⟨_, hExt⟩ := if_none_eq_some hExt

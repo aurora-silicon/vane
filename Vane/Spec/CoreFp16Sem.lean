@@ -560,6 +560,108 @@ def evalCoreConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
       | none => none
     | _, _, _ => none
 
+/-- Check native fp16 NE phase-convolution geometry on `CoreOp.phaseConv` parameters and return
+    `(pt, pl, isDw)` if legal (matching `Vane/Spec/Machine.lean` `decodeNeConvCfg` and
+    `stepNeConv` bit-for-bit). -/
+def checkCorePhaseConvGeom? (inD outD : TensorDims) (kh kw sy sx : Nat) (pads : Array Nat)
+    (groups hx vy : Nat) : Option (Nat × Nat × Bool) :=
+  match pads.toList with
+  | [pt, pl, pb, pr] =>
+    let is1x1 := kh == 1 && kw == 1 && sy == 1 && sx == 1
+    let groupOk :=
+      if is1x1 then groups == 1 && pt == 0 && pl == 0 && pb == 0 && pr == 0
+      else groups == 1 || (groups == inD.c && outD.c == inD.c)
+    let isDw := !is1x1 && groups == inD.c && outD.c == inD.c && inD.c > 1
+    let hout := (inD.h + pt + pb - kh) / sy + 1
+    let wout := (inD.w + pl + pr - kw) / sx + 1
+    let ok :=
+      1 <= kh && kh <= 16 && 1 <= kw && kw <= 8 &&
+      (sy == 1 || sy == 2) && (sx == 1 || sx == 2) &&
+      (hx == 1 || hx == 2) && (vy == 1 || vy == 2) &&
+      groupOk &&
+      pt < kh && pl < kw && pb < kh && pr < kw &&
+      inD.h + pt + pb >= kh && inD.w + pl + pr >= kw &&
+      outD.h == hout * vy && outD.w == wout * hx &&
+      outD.h <= 65535 && outD.w <= 65535 &&
+      !(kh == 2 && pt == 0 && (hout - 1) * sy + 2 > inD.h) &&
+      !(kw == 2 && pl == 0 && (wout - 1) * sx + 2 > inD.w)
+    if ok then some (pt, pl, isDw) else none
+  | _ => none
+
+/-- Check weight `[Cout * vy * hx, cinW, kh, kw]` and optional bias `[Cout * vy * hx]` shapes
+    for `evalCorePhaseConvVal`. -/
+def corePhaseConvWBShapeOk (w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
+    (inC outC kh kw hx vy : Nat) (isDw : Bool) : Bool :=
+  let cinW := if isDw then 1 else inC
+  let totalLanes := outC * (hx * vy)
+  w.shape == [totalLanes, cinW, kh, kw] &&
+  match b? with
+  | none => true
+  | some b => b.shape == [totalLanes]
+
+/-- Check logical shape compatibility for `CoreOp.phaseConv`: either 4D `[1, Cin, H, W]` →
+    4D `[1, Cout, Hout*vy, Wout*hx]`, or 3D `[1, Cin, W]` → 3D `[1, Cout, Wout*hx]` with
+    `kh = 1, sy = 1, pt = 0, pb = 0, vy = 1`. -/
+def phaseConvShapePairOk (inSh outSh : List Nat) (kh sy : Nat) (pads : Array Nat)
+    (vy : Nat) : Bool :=
+  match inSh, outSh with
+  | [1, _, _, _], [1, _, _, _] => true
+  | [1, _, _], [1, _, _] =>
+    match pads.toList with
+    | [0, _, 0, _] => kh == 1 && sy == 1 && vy == 1
+    | _ => false
+  | _, _ => false
+
+/-- Hardware-exact fp16 compute evaluation for one native `CoreOp.phaseConv` node
+    (`hx, vy ∈ {1, 2}`, `edgePad : Bool`, FP16 weights `[Cout * vy * hx, cinW, kh, kw]`,
+    optional FP16 bias `[Cout * vy * hx]`), matching `Vane/Spec/Machine.lean` `stepNeConv`
+    bit-for-bit. -/
+def evalCorePhaseConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups hx vy : Nat)
+    (edgePad : Bool) (act : ConvActivation) (x w : TensorVal UInt16)
+    (b? : Option (TensorVal UInt16)) (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
+  if outTy.dtype != .fp16 || !phaseConvShapePairOk x.shape outTy.shape.toList kh sy pads vy then
+    none
+  else match hIn : logicalToDims? x.shape, hOut : logicalToDims? outTy.shape.toList,
+             extractConvAct? act with
+    | some inD, some outD, some actDesc =>
+      match checkCorePhaseConvGeom? inD outD kh kw sy sx pads groups hx vy with
+      | some (pt, pl, isDw) =>
+        if corePhaseConvWBShapeOk w b? inD.c outD.c kh kw hx vy isDw then
+          let cinW := if isDw then 1 else inD.c
+          let totalLanes := outD.c * (hx * vy)
+          let tx := tensorValToTensorLogical inD x hIn
+          let readIn (ch y x : Nat) : UInt16 :=
+            if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then
+              tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+            else 0x0000
+          let weightAt (lane ci tp : Nat) : UInt16 :=
+            let idx := (lane * cinW + ci) * (kh * kw) + tp
+            if hi : idx < shapeProd w.shape then w.data ⟨idx, hi⟩ else 0x0000
+          let bWords? : Option (Array UInt16) :=
+            b?.map fun b =>
+              Array.ofFn (n := totalLanes) fun i =>
+                if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000
+          match effectiveConvBias? totalLanes bWords? actDesc with
+          | none => none
+          | some effBias? =>
+            let biasAt (lane : Nat) : UInt16 :=
+              match effBias? with
+              | none => 0x0000
+              | some b => b.getD lane 0x0000
+            let outT : Tensor UInt16 outD := fun ch r col =>
+              let qy := r.val / vy
+              let py := r.val % vy
+              let qx := col.val / hx
+              let px := col.val % hx
+              let lane := (ch.val * vy + py) * hx + px
+              actDesc.eval (evalNeConvPixel inD.h inD.w cinW kh kw sy sx pt pl isDw
+                readIn (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane)
+                ch.val qy qx edgePad)
+            some [tensorToTensorValLogical outTy.shape.toList outD hOut outT]
+        else none
+      | none => none
+    | _, _, _ => none
+
 /-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.pool` node
     (dispatching via `resolvePoolBackend` to `evalPePoolPixel` for `.pePool`,
     `evalNePoolPixel` for `.nePool` with `1 ≤ kh ≤ 15 ∧ 1 ≤ kw ≤ 8`, and
@@ -985,6 +1087,15 @@ def coreFp16EvalCompute :
       if !hasBias then none
       else evalCoreConvVal kh kw sh sw pads groups act x w (some b) outTy
     | _ => none
+  | .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act, ins, [outTy] =>
+    match ins with
+    | [x, w] =>
+      if hasBias then none
+      else evalCorePhaseConvVal kh kw sh sw pads groups hx vy edgePad act x w none outTy
+    | [x, w, b] =>
+      if !hasBias then none
+      else evalCorePhaseConvVal kh kw sh sw pads groups hx vy edgePad act x w (some b) outTy
+    | _ => none
   | .elemUnary uop, [x], [outTy] =>
     evalCoreUnaryVal uop x outTy
   | .elemBinary bop, [x, z], [outTy] =>
@@ -1013,6 +1124,18 @@ private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (grou
     (h : evalCoreConvVal kh kw sy sx pads groups act x w b? outTy = some outs) :
     outs.length = 1 := by
   unfold evalCoreConvVal at h
+  repeat
+    try dsimp only at h
+    first
+    | (cases h; try rfl)
+    | split at h
+
+private theorem evalCorePhaseConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (groups hx vy : Nat)
+    (edgePad : Bool) (act : ConvActivation) (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
+    (outTy : TensorType) (outs : List (TensorVal UInt16))
+    (h : evalCorePhaseConvVal kh kw sy sx pads groups hx vy edgePad act x w b? outTy = some outs) :
+    outs.length = 1 := by
+  unfold evalCorePhaseConvVal at h
   repeat
     try dsimp only at h
     first
@@ -1096,6 +1219,14 @@ theorem coreFp16EvalCompute_len :
     · split at h
       · cases h
       · exact evalCoreConvVal_len _ _ _ _ _ _ _ _ _ _ _ _ h
+    · cases h
+  · split at h
+    · split at h
+      · cases h
+      · exact evalCorePhaseConvVal_len _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h
+    · split at h
+      · cases h
+      · exact evalCorePhaseConvVal_len _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h
     · cases h
   · exact evalCoreUnaryVal_len _ _ _ _ h
   · exact evalCoreBinaryVal_len _ _ _ _ _ h
@@ -1970,6 +2101,46 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
                             | none => none
                         | _ => none
                     | _, _ => none
+            | .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act =>
+              let parsed? : Option (ValueId × ValueId × Option ValueId) :=
+                match nd.inputs.toList with
+                | [xId, wId] => if !hasBias then some (xId, wId, none) else none
+                | [xId, wId, bId] => if hasBias then some (xId, wId, some bId) else none
+                | _ => none
+              match parsed? with
+              | none => none
+              | some (xId, wId, bId?) =>
+                match lookupLogicalShape env xId with
+                | none => none
+                | some (inLog, inDims) =>
+                  match lookupCoreConst cEnv wId, extractConvAct? act with
+                  | some (wShape, wWords), some actDesc =>
+                    if !phaseConvShapePairOk inLog outLog kh sh pads vy then none
+                    else match checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy with
+                    | none => none
+                    | some (pt, pl, isDw) =>
+                      let rX := resolveAlias aEnv xId
+                      let cinW := if isDw then 1 else inDims.c
+                      let totalLanes := outDims.c * (hx * vy)
+                      if wShape != [totalLanes, cinW, kh, kw] then none
+                      else match bId? with
+                        | none =>
+                          if (effectiveConvBias? totalLanes none actDesc).isSome then
+                            some ([.neConv rX outId inDims outDims kh kw sh sw pt pl isDw
+                              wWords none actDesc hx vy edgePad],
+                              (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                          else none
+                        | some bId =>
+                          match lookupCoreConst cEnv bId with
+                          | some (bShape, bWords) =>
+                            if bShape != [totalLanes] then none
+                            else if (effectiveConvBias? totalLanes (some bWords) actDesc).isSome then
+                              some ([.neConv rX outId inDims outDims kh kw sh sw pt pl isDw
+                                wWords (some bWords) actDesc hx vy edgePad],
+                                (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                            else none
+                          | none => none
+                  | _, _ => none
             | .pool kind kh kw sh sw pad excl =>
               if outLog.length != 4 then none
               else match nd.inputs.toList with

@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.CoreToHwx.Common
 import all Vane.Pe
-import Vane.Proofs.BackendDag.Conv
 import Vane.Proofs.BackendNeAct
 import Vane.Proofs.ProofHelpers
 
@@ -601,18 +600,6 @@ private theorem matchesCoreHwConcat_spec {rel aInIds aInDims aOutDims aAxis cn}
 -- 4d. Step-by-Step Relational Soundness (`validateDagNodes_sound`)
 -- ============================================================================
 
-private theorem neConv_sat_elim {cEnvFinal : Env UInt16} {cIn cOut : ValueId}
-    {inD outD : TensorDims} {kh kw sy sx pt pl : Nat} {isDw : Bool}
-    {w : Array UInt16} {bias? : Option (Array UInt16)} {act : ConvActDesc} {hx vy : Nat} {ep : Bool}
-    (hSat : CoreNodeSatisfied cEnvFinal (.neConv cIn cOut inD outD kh kw sy sx pt pl isDw w bias? act hx vy ep)) :
-    hx = 1 ∧ vy = 1 ∧ ep = false ∧
-    CoreNodeSatisfied cEnvFinal (.neConv cIn cOut inD outD kh kw sy sx pt pl isDw w bias? act 1 1 false) := by
-  cases hx with | zero => exact False.elim hSat | succ n1 =>
-  cases n1 with | succ _ => exact False.elim hSat | zero =>
-  cases vy with | zero => exact False.elim hSat | succ n2 =>
-  cases n2 with | succ _ => exact False.elim hSat | zero =>
-  cases ep with | true => exact False.elim hSat | false => exact ⟨rfl, rfl, rfl, hSat⟩
-
 private theorem validateDagNode_step
     {cnodes : List DagAneNode} {an : DagAneNode} {sEnv : List (ValueId × TensorDims)} {rel : List (ValueId × ValueId)}
     {vEnv vEnv' : DagEnv} {cEnvFinal : Env UInt16} {cOutIds : List ValueId}
@@ -641,12 +628,10 @@ private theorem validateDagNode_step
     cases hEff : effectiveConvBias? (aOutDims.c * (aHx * aVy)) aBias? aAct with | none => rw [hluV, hEff] at hEv1; cases hEv1 | some _ =>
     rcases dv with ⟨_, _⟩; rw [hluV, hEff] at hEv1; obtain ⟨rfl, hEv1⟩ := option_dite_some hEv1; cases hEv1
     exact relMatchesCore_step_1in hSat hRel hNotInRel hIds hluV fun _ hp hs => by
-      obtain ⟨cIn, hIn, hEq⟩ := matchesCoreNeConv_spec hp; obtain ⟨rfl, rfl, rfl, hs⟩ := neConv_sat_elim (hEq ▸ hs)
-      rcases hs with ⟨_, hEff', tx, ty, hx, hy, h1, h2, hc⟩
-      have hEffEq := some_eq_of_eq_some hEff' (by rw [Nat.mul_one] at hEff; exact hEff); subst hEffEq
-      exact ⟨cIn, tx, ty, hx, hy, hIn, h1, h2, fun htEq ch r col => by
-        rw [htEq, hc ch r col]; simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
-        exact congrArg aAct.eval (evalNeConvPixel_congr rfl (fun _ _ _ _ _ => rfl) (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) fun _ _ _ _ _ _ => rfl)⟩
+      obtain ⟨cIn, hIn, hEq⟩ := matchesCoreNeConv_spec hp
+      rcases hEq ▸ hs with ⟨_, hEff', tx, ty, hx, hy, h1, h2, hc⟩
+      have hEffEq := some_eq_of_eq_some hEff' hEff; subst hEffEq
+      exact ⟨cIn, tx, ty, hx, hy, hIn, h1, h2, fun htEq ch r col => by rw [htEq, hc ch r col]; rfl⟩
   | neConvQuant aIn _ _ aOutDims aKh aKw aPt aPl aQW aBias? aAct =>
     have hIds := findIds_eq hFind; clear hFind; dsimp only [evalDagNode] at hEv1
     cases hluV : lookupDagVal vEnv aIn with | none => rw [hluV] at hEv1; cases hEv1 | some dv =>

@@ -4623,7 +4623,7 @@ private theorem evalNodes_nonQuantCarrier_fp16 {g : SSAGraph CoreOp} (hwf : Well
             cases hx : unliftFp16Tensor? x with | none => rw [hx] at hop; cases hop | some xF =>
             cases hb : unliftFp16Tensor? b with | none => rw [hx, hb] at hop; cases hop | some bF => rw [hx, hb] at hop; exact hDisp hop
         · exact coreFp16Quant_fallback_fp16 hMemOut hop
-      | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
+      | phaseConv _ _ _ _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
         rw [hOp] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
 
 private theorem evalNeConvQuantTensor_act_and_valid {inD outD : Vane.Pe.TensorDims} {kh kw pt pl : Nat}

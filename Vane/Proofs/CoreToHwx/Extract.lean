@@ -362,6 +362,62 @@ private theorem conv_pixel_eq {kh kw sh sw pt pl : Nat} {isDw : Bool}
       · have hNot : ¬ ((if isDw then ch.val else ci) < inDims.c ∧ y < inDims.h ∧ x < inDims.w) := fun h => hc h.1
         rw [dite_f hNot, dite_f hNot]))
 
+private theorem phaseConv_lane_lt {outC hx vy c py px : Nat}
+    (hc : c < outC) (hpy : py < vy) (hpx : px < hx) :
+    (c * vy + py) * hx + px < outC * (hx * vy) := by
+  have h1 : c * vy + py < outC * vy :=
+    Nat.lt_of_lt_of_le (Nat.add_lt_add_left hpy _)
+      (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right vy hc)
+  have h2 : (c * vy + py) * hx + px < (outC * vy) * hx :=
+    Nat.lt_of_lt_of_le (Nat.add_lt_add_left hpx _)
+      (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right hx h1)
+  simpa [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm] using h2
+
+private theorem phaseConv_pixel_eq {kh kw sh sw pt pl hx vy : Nat} {isDw edgePad : Bool}
+    {inDims outDims : TensorDims} {wWords : Array UInt16} {bWords? : Option (Array UInt16)}
+    {actDesc : ConvActDesc} {txVal rxVal twVal : TensorVal UInt16}
+    {htxLog : logicalToDims? txVal.shape = some inDims}
+    {hrxLog : logicalToDims? rxVal.shape = some inDims}
+    (hinPos : 0 < inDims.h ∧ 0 < inDims.w)
+    (hhxPos : 0 < hx) (hvyPos : 0 < vy)
+    (htwSh' : twVal.shape = [outDims.c * (hx * vy), if isDw then 1 else inDims.c, kh, kw])
+    (htwData : ∀ idx : Fin (shapeProd twVal.shape), twVal.data idx = wWords.getD idx.val 0x0000)
+    (hRXPix : ∀ ch r col, tensorValToTensorLogical inDims rxVal hrxLog ch r col =
+      tensorValToTensorLogical inDims txVal htxLog ch r col)
+    (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w) :
+    let qy := r.val / vy
+    let py := r.val % vy
+    let qx := col.val / hx
+    let px := col.val % hx
+    let lane := (ch.val * vy + py) * hx + px
+    actDesc.eval (evalNeConvPixel inDims.h inDims.w (if isDw then 1 else inDims.c) kh kw sh sw pt pl isDw
+      (fun ci y x => if hc : ci < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        tensorValToTensorLogical inDims txVal htxLog ⟨ci, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+      (fun _ ci tp => if hi : (lane * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp < shapeProd twVal.shape then
+        twVal.data ⟨(lane * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp, hi⟩ else 0x0000)
+      (fun _ => match bWords? with | none => 0x0000 | some bs => bs.getD lane 0x0000)
+      ch.val qy qx edgePad) =
+    actDesc.eval (evalNeConvPixel inDims.h inDims.w (if isDw then 1 else inDims.c) kh kw sh sw pt pl isDw
+      (fun ci y x => if hc : ci < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        tensorValToTensorLogical inDims rxVal hrxLog ⟨ci, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+      (fun _ ci tp => wWords.getD ((lane * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp) 0x0000)
+      (fun _ => match bWords? with | none => 0x0000 | some bs => bs.getD lane 0x0000)
+      ch.val qy qx edgePad) :=
+  congrArg actDesc.eval (evalNeConvPixel_congr_gen rfl
+    (fun ci hci tp htp _ => by
+      have hLaneLt := phaseConv_lane_lt ch.isLt (Nat.mod_lt r.val hvyPos) (Nat.mod_lt col.val hhxPos)
+      have hlt : (((ch.val * vy + r.val % vy) * hx + col.val % hx) * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp < shapeProd twVal.shape := by
+        rw [htwSh']; exact conv_weight_idx_lt hLaneLt hci htp
+      simp only [hlt, ↓reduceDIte, htwData])
+    (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl)
+    (fun _ => ⟨rfl, rfl, hinPos.1, hinPos.2⟩)
+    (fun ci _ y hy x hx => by
+      by_cases hc : (if isDw then ch.val else ci) < inDims.c
+      · have hAll : (if isDw then ch.val else ci) < inDims.c ∧ y < inDims.h ∧ x < inDims.w := ⟨hc, hy, hx⟩
+        rw [dite_t hAll, dite_t hAll]; exact (hRXPix _ _ _).symm
+      · have hNot : ¬ ((if isDw then ch.val else ci) < inDims.c ∧ y < inDims.h ∧ x < inDims.w) := fun h => hc h.1
+        rw [dite_f hNot, dite_f hNot]))
+
 private theorem unliftFp16Env_eq_some_inv {qEnv : Env CoreQuantScalar} {v : ValueId} {t : TensorVal UInt16}
     (h : unliftFp16Env qEnv v = some t) : qEnv v = some (liftFp16Tensor t) := by
   unfold unliftFp16Env at h
@@ -1391,8 +1447,11 @@ private theorem extractCoreConv_finish {ctx : StepCtx} {res : CoreExtractResult}
     have hTyEq : _ = tyVal := (List.cons.inj (Option.some.inj hConvEv')).1
     exact finishSingle1In (.neConv (resolveAlias ctx.aEnv xId) outId inDims outDims kh kw sh sw pt pl isDw wWords bWords? actDesc)
       hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog hRXSh rfl rfl
-      ⟨effBias?, hEff, rxVal, tyVal, hrxLog, htyLog, by rw [envSet_pres_shape hfreshS _ rxLog inDims hRXSh]; exact hrxEnv,
-        envSet_self .., fun ch r col => by subst hTyEq; rw [tensorValToTensorLogical_tensorToTensorValLogical]; exact conv_pixel_eq (bWords? := effBias?) htwSh' htwData hRXPix ch r col⟩
+      ⟨effBias?, by rw [Nat.mul_one]; exact hEff, rxVal, tyVal, hrxLog, htyLog, by rw [envSet_pres_shape hfreshS _ rxLog inDims hRXSh]; exact hrxEnv,
+        envSet_self .., fun ch r col => by
+          subst hTyEq; rw [tensorValToTensorLogical_tensorToTensorValLogical]
+          simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
+          exact conv_pixel_eq (bWords? := effBias?) htwSh' htwData hRXPix ch r col⟩
 
 private inductive ConvExtractArm
     (sEnv : CoreShapeEnv) (constEnv : CoreConstEnv) (aEnv : CoreAliasEnv) (mat : CoreMatState) (nextSynthId : ValueId)
@@ -1592,6 +1651,244 @@ private theorem extractCoreConv_step {ctx : StepCtx} {res : CoreExtractResult}
           hact hPairTx hGeom hRXSh hrxEnv hRXPix htwSh' htwData ⟨htbSh, hbSz', htbData⟩ hExtB hopEval
   · have hw := hNotQConv xId wId (bId?.elim [] (fun b => [b])) (by cases bId? <;> rfl)
     rw [hwNone] at hw; cases hw
+
+private theorem checkCorePhaseConvGeom_hvPos {inD outD : TensorDims}
+    {kh kw sy sx : Nat} {pads : Array Nat} {groups hx vy pt pl : Nat} {isDw : Bool}
+    (h : checkCorePhaseConvGeom? inD outD kh kw sy sx pads groups hx vy = some (pt, pl, isDw)) :
+    0 < hx ∧ 0 < vy := by
+  unfold checkCorePhaseConvGeom? at h
+  cases hp : pads.toList with
+  | nil => rw [hp] at h; cases h
+  | cons p0 r0 =>
+    cases r0 with
+    | nil => rw [hp] at h; cases h
+    | cons p1 r1 =>
+      cases r1 with
+      | nil => rw [hp] at h; cases h
+      | cons p2 r2 =>
+        cases r2 with
+        | nil => rw [hp] at h; cases h
+        | cons p3 r3 =>
+          cases r3 with
+          | cons _ _ => rw [hp] at h; cases h
+          | nil =>
+            rw [hp] at h; dsimp only at h
+            obtain ⟨hOk, _⟩ := option_ite_some_none h
+            have h1 := band_l (band_l (band_l (band_l (band_l (band_l (band_l (band_l (band_l (band_l (band_l (band_l (band_l hOk))))))))))))
+            have hHx : (hx == 1 || hx == 2) = true := band_r (band_l h1)
+            have hVy : (vy == 1 || vy == 2) = true := band_r h1
+            simp only [Bool.or_eq_true, beq_iff_eq] at hHx hVy
+            exact ⟨by rcases hHx with rfl | rfl <;> omega, by rcases hVy with rfl | rfl <;> omega⟩
+
+private theorem extractCorePhaseConv_finish {ctx : StepCtx} {res : CoreExtractResult}
+    {xId : ValueId} {kh kw sh sw pt pl hx vy : Nat} {pads : Array Nat} {groups : Nat}
+    {isDw edgePad : Bool} {act : Conv.ConvActivation} {actDesc : ConvActDesc}
+    {wWords : Array UInt16} {bWords? : Option (Array UInt16)}
+    {twVal : TensorVal UInt16} {tbVal? : Option (TensorVal UInt16)}
+    {htxLog : logicalToDims? txVal.shape = some inDims}
+    {hrxLog : logicalToDims? rxVal.shape = some inDims}
+    (hPre : StepPre ctx) (hOutLt : outId < ctx.synthBase)
+    (hfreshS : lookupLogicalShape ctx.sEnv outId = none) (hfreshC : lookupCoreConst ctx.constEnv outId = none)
+    (hFp16 : outTy.dtype = .fp16) (hOutLog : logicalToDims? outTy.shape.toList = some outDims)
+    (houtPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w) (htyShRaw : tyVal.shape = outTy.shape.toList)
+    (hact : extractConvAct? act = some actDesc)
+    (hPairTx : phaseConvShapePairOk txVal.shape outTy.shape.toList kh sh pads vy = true)
+    (hGeom : checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy = some (pt, pl, isDw))
+    (hRXSh : lookupLogicalShape ctx.sEnv (resolveAlias ctx.aEnv xId) = some (rxLog, inDims))
+    (hrxEnv : ctx.cEnv (resolveAlias ctx.aEnv xId) = some rxVal)
+    (hRXPix : ∀ ch r col, tensorValToTensorLogical inDims rxVal hrxLog ch r col = tensorValToTensorLogical inDims txVal htxLog ch r col)
+    (htwSh' : twVal.shape = [outDims.c * (hx * vy), if isDw then 1 else inDims.c, kh, kw])
+    (htwData : ∀ idx : Fin (shapeProd twVal.shape), twVal.data idx = wWords.getD idx.val 0x0000)
+    (hBRel : match bWords?, tbVal? with
+      | none, none => True
+      | some bWords, some tbVal =>
+        tbVal.shape = [outDims.c * (hx * vy)] ∧ bWords.size = outDims.c * (hx * vy) ∧
+        ∀ i : Fin (shapeProd tbVal.shape), tbVal.data i = bWords.getD i.val 0x0000
+      | _, _ => False)
+    (hExtB : (if (effectiveConvBias? (outDims.c * (hx * vy)) bWords? actDesc).isSome then
+        some ([DagAneNode.neConv (resolveAlias ctx.aEnv xId) outId inDims outDims kh kw sh sw pt pl isDw wWords bWords? actDesc hx vy edgePad],
+          (outId, outTy.shape.toList, outDims) :: ctx.sEnv, ctx.constEnv, ctx.aEnv, ctx.mat, ctx.nextSynthId) else none) = some res)
+    (hConvEv : evalCorePhaseConvVal kh kw sh sw pads groups hx vy edgePad act txVal twVal tbVal? outTy = some [tyVal]) :
+    StepPost ctx outId tyVal res := by
+  have htyLog : logicalToDims? tyVal.shape = some outDims := htyShRaw ▸ hOutLog
+  have hinPos : 0 < inDims.h ∧ 0 < inDims.w :=
+    let hp := logicalToDims_pos htxLog; ⟨hp.2.1, hp.2.2⟩
+  have ⟨hhxPos, hvyPos⟩ := checkCorePhaseConvGeom_hvPos hGeom
+  cases hEff : effectiveConvBias? (outDims.c * (hx * vy)) bWords? actDesc with
+  | none => rw [hEff] at hExtB; cases hExtB
+  | some effBias? =>
+    rw [hEff] at hExtB; dsimp only [Option.isSome_some] at hExtB; rw [ite_bt] at hExtB; cases hExtB
+    unfold evalCorePhaseConvVal at hConvEv; rw [bne_fp16_false hFp16, hPairTx, Bool.not_true, Bool.or_self, ite_bf] at hConvEv
+    have hRed := eq_of_opt3_dep htxLog hOutLog hact (fun o1 ho1 o2 ho2 o3 =>
+      match (generalizing := false) hIn : o1, hOut : o2, o3 with
+      | some inD, some outD, some actD =>
+        match checkCorePhaseConvGeom? inD outD kh kw sh sw pads groups hx vy with
+        | some (pt', pl', isDw') =>
+          if corePhaseConvWBShapeOk twVal tbVal? inD.c outD.c kh kw hx vy isDw' then
+            let cinW := if isDw' then 1 else inD.c
+            let totalLanes := outD.c * (hx * vy)
+            let tx := tensorValToTensorLogical inD txVal (ho1.trans hIn)
+            let readIn (ch y x : Nat) : UInt16 := if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000
+            let weightAt (lane ci tp : Nat) : UInt16 := let idx := (lane * cinW + ci) * (kh * kw) + tp; if hi : idx < shapeProd twVal.shape then twVal.data ⟨idx, hi⟩ else 0x0000
+            let bW? : Option (Array UInt16) := tbVal?.map fun (b : TensorVal UInt16) => Array.ofFn (n := totalLanes) fun i => if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000
+            match effectiveConvBias? totalLanes bW? actD with
+            | none => none
+            | some eb? => some [tensorToTensorValLogical outTy.shape.toList outD (ho2.trans hOut) (fun ch r col =>
+                let qy := r.val / vy
+                let py := r.val % vy
+                let qx := col.val / hx
+                let px := col.val % hx
+                let lane := (ch.val * vy + py) * hx + px
+                actD.eval (evalNeConvPixel inD.h inD.w cinW kh kw sh sw pt' pl' isDw' readIn
+                  (fun _ ci tp => weightAt lane ci tp)
+                  (fun _ => match eb? with | none => 0x0000 | some b => b.getD lane 0x0000)
+                  ch.val qy qx edgePad))]
+          else none
+        | none => none
+      | _, _, _ => none)
+    have hConvEv' : _ = some [tyVal] := hRed.symm.trans hConvEv; dsimp only at hConvEv'
+    have hBiasMap : (tbVal?.map fun b => Array.ofFn fun (i : Fin (outDims.c * (hx * vy))) => if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000) = bWords? := by
+      cases bWords? <;> cases tbVal? <;> first | rfl | exact False.elim hBRel | exact congrArg some (bias_ofFn_eq hBRel.1 hBRel.2.1 hBRel.2.2)
+    have hWbOk : corePhaseConvWBShapeOk twVal tbVal? inDims.c outDims.c kh kw hx vy isDw = true := by
+      dsimp only [corePhaseConvWBShapeOk]
+      cases bWords? <;> cases tbVal? <;> first | exact False.elim hBRel | (dsimp only; rw [htwSh', beq_self_eq_true]; rfl) | (dsimp only; rw [htwSh', hBRel.1, beq_self_eq_true, beq_self_eq_true]; rfl)
+    rw [hGeom] at hConvEv'; dsimp only at hConvEv'; rw [hWbOk, ite_bt, hBiasMap, hEff] at hConvEv'; dsimp only at hConvEv'
+    have hTyEq : _ = tyVal := (List.cons.inj (Option.some.inj hConvEv')).1
+    exact finishSingle1In (.neConv (resolveAlias ctx.aEnv xId) outId inDims outDims kh kw sh sw pt pl isDw wWords bWords? actDesc hx vy edgePad)
+      hPre hOutLt hfreshS hfreshC htyShRaw houtPos htyLog hRXSh rfl rfl
+      ⟨effBias?, hEff, rxVal, tyVal, hrxLog, htyLog, by rw [envSet_pres_shape hfreshS _ rxLog inDims hRXSh]; exact hrxEnv,
+        envSet_self .., fun ch r col => by
+          subst hTyEq; rw [tensorValToTensorLogical_tensorToTensorValLogical]
+          exact phaseConv_pixel_eq (bWords? := effBias?) hinPos hhxPos hvyPos htwSh' htwData hRXPix ch r col⟩
+
+private inductive PhaseConvExtractCases
+    (sEnv : CoreShapeEnv) (constEnv : CoreConstEnv) (aEnv : CoreAliasEnv) (mat : CoreMatState) (nextSynthId : ValueId)
+    (ins : List ValueId) (outId : ValueId) (outTy : TensorType)
+    (kh kw sh sw : Nat) (pads : Array Nat) (groups hx vy : Nat) (edgePad hasBias : Bool) (act : Conv.ConvActivation)
+    (res : CoreExtractResult) : Prop where
+  | mk (freshS : lookupLogicalShape sEnv outId = none) (freshC : lookupCoreConst constEnv outId = none)
+      (freshQ : lookupCoreQuant mat.qEnv outId = none) (hFp16 : outTy.dtype = .fp16)
+      (outDims : TensorDims) (hOutLog : logicalToDims? outTy.shape.toList = some outDims)
+      (houtPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+      (xId wId : ValueId) (bId? : Option ValueId)
+      (hIns : ins = bId?.elim [xId, wId] (fun b => [xId, wId, b])) (hBias : hasBias = bId?.isSome)
+      (inLog : List Nat) (inDims : TensorDims) (hxSh : lookupLogicalShape sEnv xId = some (inLog, inDims))
+      (wShape : List Nat) (wWords : Array UInt16) (hwLu : lookupCoreConst constEnv wId = some (wShape, wWords))
+      (actDesc : ConvActDesc) (hAct : extractConvAct? act = some actDesc)
+      (hPairOk : phaseConvShapePairOk inLog outTy.shape.toList kh sh pads vy = true)
+      (pt pl : Nat) (isDw : Bool) (hGeom : checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy = some (pt, pl, isDw))
+      (hwShEq : wShape = [outDims.c * (hx * vy), if isDw then 1 else inDims.c, kh, kw])
+      (bWords? : Option (Array UInt16))
+      (hBiasInfo : match bId?, bWords? with
+        | none, none => True
+        | some bId, some bWords => lookupCoreConst constEnv bId = some ([outDims.c * (hx * vy)], bWords)
+        | _, _ => False)
+      (hExtB : (if (effectiveConvBias? (outDims.c * (hx * vy)) bWords? actDesc).isSome then
+          some ([DagAneNode.neConv (resolveAlias aEnv xId) outId inDims outDims kh kw sh sw pt pl isDw wWords bWords? actDesc hx vy edgePad],
+            (outId, outTy.shape.toList, outDims) :: sEnv, constEnv, aEnv, mat, nextSynthId)
+        else none) = some res)
+
+private theorem extractCorePhaseConv_unpack {res : CoreExtractResult} {sEnv : CoreShapeEnv} {constEnv : CoreConstEnv}
+    {aEnv : CoreAliasEnv} {mat : CoreMatState} {nextSynthId : ValueId} {kh kw sh sw : Nat} {pads : Array Nat}
+    {groups hx vy : Nat} {edgePad hasBias : Bool} {act : Conv.ConvActivation}
+    (hext : extractCoreDagNode allowLogical sEnv constEnv aEnv mat nextSynthId
+      ⟨name, .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act, ⟨ins⟩, ⟨[(outId, outTy)]⟩⟩ = some res) :
+    PhaseConvExtractCases sEnv constEnv aEnv mat nextSynthId ins outId outTy kh kw sh sw pads groups hx vy edgePad hasBias act res := by
+  dsimp -zeta only [extractCoreDagNode] at hext
+  obtain ⟨hfreshS, hfreshC, hfreshQ, hFp16, outDims, hOutLog, houtPos, hext1⟩ := fp16_guard_some sEnv constEnv mat outId outTy hext; clear hext
+  have hBody : ∀ (xId wId : ValueId) (bId? : Option ValueId), ins = bId?.elim [xId, wId] (fun b => [xId, wId, b]) → hasBias = bId?.isSome →
+      (match lookupLogicalShape sEnv xId with
+        | none => none
+        | some (inLog, inDims) => match lookupCoreConst constEnv wId, extractConvAct? act with
+          | some (wShape, wWords), some actDesc =>
+            if !phaseConvShapePairOk inLog outTy.shape.toList kh sh pads vy then none
+            else match checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy with
+              | none => none
+              | some (pt, pl, isDw) =>
+                if wShape != [outDims.c * (hx * vy), if isDw then 1 else inDims.c, kh, kw] then none
+                else match bId? with
+                  | none => if (effectiveConvBias? (outDims.c * (hx * vy)) none actDesc).isSome then
+                      some ([DagAneNode.neConv (resolveAlias aEnv xId) outId inDims outDims kh kw sh sw pt pl isDw wWords none actDesc hx vy edgePad],
+                        (outId, outTy.shape.toList, outDims) :: sEnv, constEnv, aEnv, mat, nextSynthId) else none
+                  | some bId => match lookupCoreConst constEnv bId with
+                    | some (bShape, bWords) => if bShape != [outDims.c * (hx * vy)] then none
+                      else if (effectiveConvBias? (outDims.c * (hx * vy)) (some bWords) actDesc).isSome then
+                        some ([DagAneNode.neConv (resolveAlias aEnv xId) outId inDims outDims kh kw sh sw pt pl isDw wWords (some bWords) actDesc hx vy edgePad],
+                          (outId, outTy.shape.toList, outDims) :: sEnv, constEnv, aEnv, mat, nextSynthId) else none
+                    | none => none
+          | _, _ => none) = some res →
+      PhaseConvExtractCases sEnv constEnv aEnv mat nextSynthId ins outId outTy kh kw sh sw pads groups hx vy edgePad hasBias act res := by
+    intro xId wId bId? hIns hBias h; revert h
+    cases hxSh : lookupLogicalShape sEnv xId with
+    | none => intro h; cases h
+    | some inEntry =>
+      rcases inEntry with ⟨inLog, inDims⟩
+      cases hwLu : lookupCoreConst constEnv wId with
+      | none => intro h; cases h
+      | some wPair =>
+        rcases wPair with ⟨wShape, wWords⟩
+        cases hAct : extractConvAct? act with
+        | none => intro h; cases h
+        | some actDesc =>
+          intro h; obtain ⟨hPairF, h2⟩ := option_ite_none_some h; clear h; revert h2
+          cases hGeom : checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy with
+          | none => intro h2; cases h2
+          | some gT =>
+            rcases gT with ⟨pt, pl, isDw⟩; intro h2; obtain ⟨hwShF, hB⟩ := option_ite_none_some h2; clear h2
+            cases bId? with
+            | none =>
+              exact .mk hfreshS hfreshC hfreshQ hFp16 outDims hOutLog houtPos xId wId none hIns hBias
+                inLog inDims hxSh wShape wWords hwLu actDesc hAct (eq_true_of_not_eq_false hPairF)
+                pt pl isDw hGeom (eq_of_bne_false hwShF) none trivial hB
+            | some bId =>
+              dsimp only at hB; revert hB; cases hbLu : lookupCoreConst constEnv bId with
+              | none => intro hB; cases hB
+              | some bPair =>
+                rcases bPair with ⟨bShape, bWords⟩; intro hB; obtain ⟨hbShF, hB'⟩ := option_ite_none_some hB; clear hB
+                exact .mk hfreshS hfreshC hfreshQ hFp16 outDims hOutLog houtPos xId wId (some bId) hIns hBias
+                  inLog inDims hxSh wShape wWords hwLu actDesc hAct (eq_true_of_not_eq_false hPairF)
+                  pt pl isDw hGeom (eq_of_bne_false hwShF) (some bWords) (eq_of_bne_false hbShF ▸ hbLu) hB'
+  dsimp only at hext1
+  rcases ins with _ | ⟨xId, _ | ⟨wId, _ | ⟨bId, _ | _⟩⟩⟩ <;> try cases hext1
+  · cases hasBias with | true => cases hext1 | false => exact hBody xId wId none rfl rfl hext1
+  · cases hasBias with | false => cases hext1 | true => exact hBody xId wId (some bId) rfl rfl hext1
+
+private theorem extractCorePhaseConv_step {ctx : StepCtx} {res : CoreExtractResult}
+    {kh kw sh sw : Nat} {pads : Array Nat} {groups hx vy : Nat} {edgePad hasBias : Bool} {act : Conv.ConvActivation}
+    (hPre : StepPre ctx)
+    (hOutLt : outId < ctx.synthBase)
+    (hlu : lookupAll ctx.cEnv ins = some inVals)
+    (hopEval : coreFp16Sem.evalOp (.phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act) inVals [outTy] = some [tyVal])
+    (htyShRaw : tyVal.shape = outTy.shape.toList)
+    (hext : extractCoreDagNode allowLogical ctx.sEnv ctx.constEnv ctx.aEnv ctx.mat ctx.nextSynthId
+      ⟨name, .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act, ⟨ins⟩, ⟨[(outId, outTy)]⟩⟩ = some res) :
+    StepPost ctx outId tyVal res := by
+  rcases extractCorePhaseConv_unpack hext with
+    ⟨hfreshS, hfreshC, _, hFp16, outDims, hOutLog, houtPos, xId, wId, bId?, rfl, rfl,
+      inLog, inDims, hxSh, wShape, wWords, hwLu, actDesc, hact, hPairOk, pt, pl, isDw, hGeom, hwShEq, bWords?, hBiasInfo, hExtB⟩
+  obtain ⟨txVal, rxVal, rxLog, htxEnv, htxSh, htxLog, hrxLog, hRXSh, hrxEnv, hRXPix, _⟩ := resolve_in_val hPre hxSh
+  obtain ⟨_, twVal, htwEnv, htwSh, htwData⟩ := hPre.constTyped wId wShape wWords hwLu
+  have htwSh' : twVal.shape = [outDims.c * (hx * vy), if isDw then 1 else inDims.c, kh, kw] := htwSh.trans hwShEq
+  have hPairTx : phaseConvShapePairOk txVal.shape outTy.shape.toList kh sh pads vy = true := htxSh.symm ▸ hPairOk
+  cases bId? with
+  | none =>
+    cases bWords? with
+    | some _ => exact False.elim hBiasInfo
+    | none =>
+      have hInEq := lookupAll_pair hlu htxEnv htwEnv; subst hInEq
+      exact extractCorePhaseConv_finish (bWords? := none) (tbVal? := none)
+        hPre hOutLt hfreshS hfreshC hFp16 hOutLog houtPos htyShRaw
+        hact hPairTx hGeom hRXSh hrxEnv hRXPix htwSh' htwData trivial hExtB hopEval
+  | some bId =>
+    cases bWords? with
+    | none => exact False.elim hBiasInfo
+    | some bWords =>
+      obtain ⟨hbSz, tbVal, htbEnv, htbSh, htbData⟩ := hPre.constTyped bId [outDims.c * (hx * vy)] bWords hBiasInfo
+      have hInEq := lookupAll_triple hlu htxEnv htwEnv htbEnv; subst hInEq
+      have hbSz' : bWords.size = outDims.c * (hx * vy) := by rw [hbSz, shapeProd_1d_eq]
+      exact extractCorePhaseConv_finish (bWords? := some bWords) (tbVal? := some tbVal)
+        hPre hOutLt hfreshS hfreshC hFp16 hOutLog houtPos htyShRaw
+        hact hPairTx hGeom hRXSh hrxEnv hRXPix htwSh' htwData ⟨htbSh, hbSz', htbData⟩ hExtB hopEval
 
 private theorem extractCorePool_step {ctx : StepCtx} {res : CoreExtractResult}
     {kind : Pool.PoolKind} {kh kw sh sw : Nat} {pad : Pool.PoolPad} {excl : Bool}
@@ -2979,6 +3276,7 @@ private theorem extractCoreDagNode_step {ctx : StepCtx} {res : CoreExtractResult
   | elemBinary _ => exact extractCoreElemBinary_step hPre hOutLt hlu hopEval htyShRaw hext
   | lut _ => exact extractCoreLut_step hPre hOutLt hlu hopEval htyShRaw hext
   | conv kh kw sh sw pads groups hasBias act => exact extractCoreConv_step hPre hOutLt (hNotQConv kh kw sh sw pads groups hasBias act rfl) hlu hopEval htyShRaw hext
+  | phaseConv _ _ _ _ _ _ _ _ _ _ _ => exact extractCorePhaseConv_step hPre hOutLt hlu hopEval htyShRaw hext
   | pool _ _ _ _ _ _ _ => exact extractCorePool_step hPre hOutLt hlu hopEval htyShRaw hext
   | reduce _ _ _ _ => exact extractCoreReduce_step hPre hOutLt hlu hopEval htyShRaw hext
   | slice _ _ _ => exact extractCoreSlice_step hPre hOutLt hlu hopEval htyShRaw hext
@@ -3109,6 +3407,12 @@ private theorem extractCoreDagNode_inputs_fp16 {res : CoreExtractResult}
       · exact ⟨hfQ, forall_mem_triple (Or.inl (isSome_of_eq_some hx)) (Or.inr (isSome_of_eq_some hwLu)) (Or.inr (isSome_of_eq_some hBiasInfo))⟩
     · have hw := hNotQConv kh kw sh sw pads groups hasBias act rfl xId wId (bId?.elim [] (fun b => [b])) (by cases bId? <;> rfl)
       rw [hwNone] at hw; cases hw
+  | phaseConv _ _ _ _ _ _ _ _ _ _ _ =>
+    clear hNotQConst hNotDeq hNotQConv
+    rcases extractCorePhaseConv_unpack hext with ⟨_, _, hfQ, _, _, _, _, _, _, bId?, rfl, _, _, _, hx, _, _, hwLu, _, _, _, _, _, _, _, _, bWords?, hBiasInfo, _⟩
+    cases bId? <;> cases bWords? <;> try exact False.elim hBiasInfo
+    · exact ⟨hfQ, forall_mem_pair (Or.inl (isSome_of_eq_some hx)) (Or.inr (isSome_of_eq_some hwLu))⟩
+    · exact ⟨hfQ, forall_mem_triple (Or.inl (isSome_of_eq_some hx)) (Or.inr (isSome_of_eq_some hwLu)) (Or.inr (isSome_of_eq_some hBiasInfo))⟩
 
 private theorem foldQuantBiasesExact_of_scales_eq {s1 s2 biasWords : Array UInt16} {scalePexp : Nat} {forcedShift? : Option Nat}
     (hPos : 0 < biasWords.size) (hSz1 : s1.size = 1 ∨ s1.size = biasWords.size) (hSz2 : s2.size = 1 ∨ s2.size = biasWords.size)

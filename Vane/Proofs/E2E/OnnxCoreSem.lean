@@ -103,7 +103,7 @@ theorem onnxCoreEvalCompute_len :
                 · cases h
               · cases h
   | const _ | reshape _ | transpose _ | slice _ _ _ | concat _
-  | conv _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
+  | conv _ _ _ _ _ _ _ _ | phaseConv _ _ _ _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
   | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ | dequantize _ =>
     dsimp only [onnxCoreEvalCompute] at h
     exact coreFp16EvalCompute_len _ _ _ _ h
@@ -126,7 +126,7 @@ theorem onnxCoreQuantEvalCompute_ne_lut (op : CoreOp)
   cases op with
   | lut act => exact absurd rfl (hNe act)
   | const _ | reshape _ | transpose _ | slice _ _ _ | concat _
-  | conv _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
+  | conv _ _ _ _ _ _ _ _ | phaseConv _ _ _ _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
   | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ | dequantize _ => rfl
 
 theorem onnxCoreQuantEvalCompute_len :
@@ -144,7 +144,7 @@ theorem onnxCoreQuantEvalCompute_len :
       rw [List.length_map]
       exact onnxCoreEvalCompute_len _ _ _ _ hy
   | const _ | reshape _ | transpose _ | slice _ _ _ | concat _
-  | conv _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
+  | conv _ _ _ _ _ _ _ _ | phaseConv _ _ _ _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
   | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ | dequantize _ =>
     dsimp only [onnxCoreQuantEvalCompute] at h
     exact coreFp16QuantEvalCompute_len _ _ _ _ h
@@ -163,7 +163,7 @@ theorem onnxCoreQuantSem_evalOp_ne_lut (op : CoreOp)
   cases op with
   | lut act => exact absurd rfl (hNe act)
   | reshape _ | transpose _ | slice _ _ _ | concat _ => rfl
-  | const _ | conv _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
+  | const _ | conv _ _ _ _ _ _ _ _ | phaseConv _ _ _ _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _
   | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ | dequantize _ =>
     unfold onnxCoreQuantSem coreFp16QuantSem mkCoreSemantics
     dsimp only
@@ -564,7 +564,7 @@ private theorem evalNodes_nonQuantCarrier_fp16_onnx {g : SSAGraph CoreOp} (hwf :
                   | none => rw [hx, hb] at hop; cases hop
                   | some bF => rw [hx, hb] at hop; exact hDisp hop
           · exact coreFp16Quant_fallback_fp16 hMemOut hop
-        | elemUnary _ | elemBinary _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
+        | phaseConv _ _ _ _ _ _ _ _ _ _ _ | elemUnary _ | elemBinary _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
           rw [hOp, onnxCoreQuantSem_evalOp_ne_lut _ _ _ (fun _ h => by cases h)] at hop
           exact coreFp16Quant_fallback_fp16 hMemOut hop
 

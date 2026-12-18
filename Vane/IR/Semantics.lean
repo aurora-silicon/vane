@@ -363,6 +363,7 @@ def mkCoreSemantics {α : Type}
     | const _ => exact hComputeLen _ _ _ _ h
     | dequantize _ => exact hComputeLen _ _ _ _ h
     | conv _ _ _ _ _ _ _ _ => exact hComputeLen _ _ _ _ h
+    | phaseConv _ _ _ _ _ _ _ _ _ _ _ => exact hComputeLen _ _ _ _ h
     | matmul _ _ _ => exact hComputeLen _ _ _ _ h
     | elemUnary _ => exact hComputeLen _ _ _ _ h
     | elemBinary _ => exact hComputeLen _ _ _ _ h
