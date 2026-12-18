@@ -186,8 +186,8 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ))
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Cos) fails closed" (do
-    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Cos"
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Tan) fails closed" (do
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Tan"
     compileOnnxBytes raw { target := .h17 }
   ) "unsupported ONNX op")
 

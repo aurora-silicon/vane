@@ -537,6 +537,148 @@ def emitFlattenHW (baseName : String) (inVid : ValueId) (c h w : Nat) (outCoreSh
     }
     (nv2 + 1, outVid, preNds ++ trNds ++ [rNode])
 
+/-- Fast constant-32 pure-view flatten of `[1, c, 32 * m, w]` into `[1, c, 1, 32 * m * w]`
+    when `c * m ≤ 512` via zero-copy `.reshape [1, c * m, 32, w]` → `emitFlattenHW` on `H = 32`
+    → zero-copy `.reshape [1, c, 1, 32 * m * w]`. -/
+def emitFlattenHWBlock32Fast (baseName : String) (inVid : ValueId) (c m w nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let cm := c * m
+  let v0 := nextVid
+  let r0Nd : IRNode CoreOp := {
+    name := s!"{baseName}_r0"
+    op := .reshape #[1, cm, 32, w]
+    inputs := #[inVid]
+    outputs := #[(v0, { shape := #[1, cm, 32, w], dtype := .fp16 })]
+  }
+  let (nv1, vFlat, flatNds) :=
+    emitFlattenHW s!"{baseName}_f32" v0 cm 32 w [1, cm, 1, 32 * w] (nextVid + 1)
+  let vOut := nv1
+  let r1Nd : IRNode CoreOp := {
+    name := baseName
+    op := .reshape #[1, c, 1, 32 * m * w]
+    inputs := #[vFlat]
+    outputs := #[(vOut, { shape := #[1, c, 1, 32 * m * w], dtype := .fp16 })]
+  }
+  (nv1 + 1, vOut, r0Nd :: flatNds ++ [r1Nd])
+
+/-- Slice axis 2 (`H = 32 * m`) into chunks of `32 * chunk` rows (`chunk ≤ chunkM`), flatten each
+    chunk via `emitFlattenHWBlock32Fast` into `[1, c, 1, 32 * chunk * w]`, and return
+    `(nextVid', chunkVids, chunkNodes)`. -/
+def emitFlattenHWBlock32ChunkM (baseName : String) (inVid : ValueId) (c m w chunkM : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, offM, nextVid =>
+    if offM >= m then (nextVid, [], [])
+    else
+      let chunk := min chunkM (m - offM)
+      let slVid := nextVid
+      let slNd : IRNode CoreOp := {
+        name := s!"{baseName}_msl_{offM}"
+        op := .slice #[0, 0, 32 * offM, 0] #[1, c, 32 * (offM + chunk), w] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, c, 32 * chunk, w], dtype := .fp16 })]
+      }
+      let (nv1, flVid, flNds) :=
+        emitFlattenHWBlock32Fast s!"{baseName}_mf_{offM}" slVid c chunk w (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitFlattenHWBlock32ChunkM baseName inVid c m w chunkM fuel (offM + chunk) nv1
+      (nv2, flVid :: vidsRest, slNd :: flNds ++ ndsRest)
+
+/-- Flatten `[1, c, 32 * m, w]` into `[1, c, 1, 32 * m * w]` for `c ≤ 512`, chunking `m` into
+    slices of `chunkM = max 1 (512 / c)` joined via 64-byte-aligned `.concat 3` when `c * m > 512`. -/
+def emitFlattenHWBlock32SmallC (baseName : String) (inVid : ValueId) (c m w nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if c * m <= 512 then
+    emitFlattenHWBlock32Fast baseName inVid c m w nextVid
+  else
+    let chunkM := max 1 (512 / c)
+    let (nv1, chunkVids, chunkNds) :=
+      emitFlattenHWBlock32ChunkM baseName inVid c m w chunkM m 0 nextVid
+    let outVid := nv1
+    let catNd : IRNode CoreOp := {
+      name := baseName
+      op := .concat 3
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, c, 1, 32 * m * w], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNd])
+
+/-- Slice axis 1 (`C`) into chunks of size `≤ 512`, flatten each chunk `[1, chunk, 32 * m, w]`
+    via `emitFlattenHWBlock32SmallC`, and return `(nextVid', chunkVids, chunkNodes)`. -/
+def emitFlattenHWBlock32ChunkC (baseName : String) (inVid : ValueId) (c m w : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, offC, nextVid =>
+    if offC >= c then (nextVid, [], [])
+    else
+      let chunk := min 512 (c - offC)
+      let slVid := nextVid
+      let slNd : IRNode CoreOp := {
+        name := s!"{baseName}_csl_{offC}"
+        op := .slice #[0, offC, 0, 0] #[1, offC + chunk, 32 * m, w] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, chunk, 32 * m, w], dtype := .fp16 })]
+      }
+      let (nv1, flVid, flNds) :=
+        emitFlattenHWBlock32SmallC s!"{baseName}_cf_{offC}" slVid chunk m w (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitFlattenHWBlock32ChunkC baseName inVid c m w fuel (offC + chunk) nv1
+      (nv2, flVid :: vidsRest, slNd :: flNds ++ ndsRest)
+
+/-- Flatten `[1, c, 32 * m, w]` into `[1, c, 1, 32 * m * w]` using constant-32 pure-view
+    blocking, keeping every reshape/flatten channel count `≤ 512`. -/
+def emitFlattenHWBlock32 (baseName : String) (inVid : ValueId) (c m w nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if c <= 512 then
+    emitFlattenHWBlock32SmallC baseName inVid c m w nextVid
+  else
+    let (nv1, chunkVids, chunkNds) :=
+      emitFlattenHWBlock32ChunkC baseName inVid c m w c 0 nextVid
+    let outVid := nv1
+    let catNd : IRNode CoreOp := {
+      name := baseName
+      op := .concat 1
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, c, 1, 32 * m * w], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNd])
+
+/-- Scalable bit-exact pure-view flattening of `[1, c, h, w]` into `outCoreSh` (`[1, c, h * w]`
+    or `[1, c, 1, h * w]`):
+    - `h == 1 || w % 32 == 0`: single `.reshape outCoreSh`
+    - `h > 32 && h % 32 == 0`: constant-32 blocked pure-view flatten (`emitFlattenHWBlock32`)
+      + optional `.reshape outCoreSh`
+    - otherwise: `emitFlattenHW`. -/
+def emitFlattenHWScalable (baseName : String) (inVid : ValueId) (c h w : Nat)
+    (outCoreSh : List Nat) (nextVid : Nat) : Nat × ValueId × List (IRNode CoreOp) :=
+  if h == 1 || w % 32 == 0 then
+    let outVid := nextVid
+    let rNd : IRNode CoreOp := {
+      name := baseName
+      op := .reshape outCoreSh.toArray
+      inputs := #[inVid]
+      outputs := #[(outVid, { shape := outCoreSh.toArray, dtype := .fp16 })]
+    }
+    (nextVid + 1, outVid, [rNd])
+  else if h > 32 && h % 32 == 0 then
+    let m := h / 32
+    let (nv1, v4d, flNds) :=
+      emitFlattenHWBlock32 (if outCoreSh.length == 4 then baseName else s!"{baseName}_b32")
+        inVid c m w nextVid
+    if outCoreSh.length == 4 then
+      (nv1, v4d, flNds)
+    else
+      let outVid := nv1
+      let rNd : IRNode CoreOp := {
+        name := baseName
+        op := .reshape outCoreSh.toArray
+        inputs := #[v4d]
+        outputs := #[(outVid, { shape := outCoreSh.toArray, dtype := .fp16 })]
+      }
+      (nv1 + 1, outVid, flNds ++ [rNd])
+  else
+    emitFlattenHW baseName inVid c h w outCoreSh nextVid
+
 /-- Bridge a row-contiguous tensor of shape `[1, 1, n]` or `[1, 1, 1, n]` (physical `[1, 1, 1, n]`)
     into channel-contiguous shape `outSh` (`[1, n]` or `[1, n, 1, 1]`, physical `[1, n, 1, 1]`)
     via `.reshape #[1, 1, 1, n]` → `.transpose #[0, 3, 2, 1]` (`tc = 1 ≤ 128`) → `.reshape outSh`. -/
@@ -5186,6 +5328,81 @@ def lowerExp (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
     throw s!"lowerOnnxToCore: Exp expects 0 attributes, got {nd.attributes.size}"
   lowerUnshiftedLutOp "Exp" .exp nextVid mp nd
 
+/-- Emit the 9-node CoreIR 4-fold tent reduction + `LutSpec.sinHalfPi` chain for `Cos`
+    (`|x| -> -4π -> |·| -> -2π -> |·| -> -π -> |·| -> -π/2 -> sinHalfPi`), matching
+    `evalOnnxCosTensor` bit-for-bit. -/
+def emitCosChain (baseName : String) (inVid : ValueId) (coreSh : List Nat) (nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let ty : TensorType := { shape := coreSh.toArray, dtype := .fp16 }
+  let v0 := nextVid
+  let v1 := nextVid + 1
+  let v2 := nextVid + 2
+  let v3 := nextVid + 3
+  let v4 := nextVid + 4
+  let v5 := nextVid + 5
+  let v6 := nextVid + 6
+  let v7 := nextVid + 7
+  let v8 := nextVid + 8
+  let mkU (nm : String) (uop : ElemUnaryOp) (src dst : ValueId) : IRNode CoreOp :=
+    { name := nm, op := .elemUnary uop, inputs := #[src], outputs := #[(dst, ty)] }
+  let nds : List (IRNode CoreOp) := [
+    mkU s!"{baseName}_abs0" .abs inVid v0,
+    mkU s!"{baseName}_sub4" (.scalarSub f16FourPiBits) v0 v1,
+    mkU s!"{baseName}_abs1" .abs v1 v2,
+    mkU s!"{baseName}_sub2" (.scalarSub f16TwoPiBits) v2 v3,
+    mkU s!"{baseName}_abs2" .abs v3 v4,
+    mkU s!"{baseName}_sub1" (.scalarSub f16PiBits) v4 v5,
+    mkU s!"{baseName}_abs3" .abs v5 v6,
+    mkU s!"{baseName}_subh" (.scalarSub f16HalfPiBits) v6 v7,
+    { name := baseName, op := .lut (.lut .sinHalfPi), inputs := #[v7], outputs := #[(v8, ty)] }
+  ]
+  (nextVid + 9, v8, nds)
+
+/-- Lower ONNX `Cos` (opset ≥ 7, 0 attributes) into the exact 9-node 4-fold tent reduction +
+    `LutSpec.sinHalfPi` chain matching `evalOnnxCos` bit-for-bit. -/
+def lowerCos (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 7 then
+    throw s!"lowerOnnxToCore: Cos requires opset >= 7, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Cos expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Cos expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Cos" mp outName
+  let (inVid, inShape) ← lookupActivation "Cos" mp nd.inputs[0]!
+  let coreSh ← validateCoreLutShape "Cos" inShape
+  checkUnshiftedGeneralLut "Cos" .sinHalfPi
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let (nv1, outVid, nds) := emitCosChain baseName inVid coreSh nextVid
+  pure (nv1, (outName, outVid, inShape, false) :: mp, nds)
+
+/-- Lower ONNX `Sin` (opset ≥ 7, 0 attributes) into a phase shift `x - π/2` followed by the exact
+    9-node 4-fold tent reduction + `LutSpec.sinHalfPi` chain matching `evalOnnxSin` bit-for-bit. -/
+def lowerSin (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 7 then
+    throw s!"lowerOnnxToCore: Sin requires opset >= 7, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Sin expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Sin expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Sin" mp outName
+  let (inVid, inShape) ← lookupActivation "Sin" mp nd.inputs[0]!
+  let coreSh ← validateCoreLutShape "Sin" inShape
+  checkUnshiftedGeneralLut "Sin" .sinHalfPi
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let vShift := nextVid
+  let shiftNd : IRNode CoreOp := {
+    name := s!"{baseName}_shift"
+    op := .elemUnary (.scalarSub f16HalfPiBits)
+    inputs := #[inVid]
+    outputs := #[(vShift, { shape := coreSh.toArray, dtype := .fp16 })]
+  }
+  let (nv1, outVid, cosNds) := emitCosChain baseName vShift coreSh (nextVid + 1)
+  pure (nv1, (outName, outVid, inShape, false) :: mp, shiftNd :: cosNds)
+
 /-- Lower ONNX `PRelu` (opset ≥ 9, 2 inputs `[X, slope]`, unidirectional NumPy broadcast) into
     the exact 5-node CoreIR sequence `const 0.0`, `Relu(X)`, `Min(X, 0.0)`, `Mul(slope, Min)`,
     `Add(Relu, Mul)` matching `evalOnnxPReLU` bit-for-bit. -/
@@ -5933,21 +6150,16 @@ def lowerConvTranspose1D (baseName : String) (attrs : OnnxConvTransposeAttrs)
               outputs := #[(sVid, { shape := #[1, cout, outW, 1], dtype := .fp16 })]
             }
             (nv1 + 2, sVid, [sNd])
-        let y4Vid := nv2
-        let y3Vid := nv2 + 1
-        let y4Nd : IRNode CoreOp := {
-          name := s!"{baseName}_yt"
-          op := .transpose #[0, 1, 3, 2]
-          inputs := #[yTSlVid]
-          outputs := #[(y4Vid, { shape := #[1, cout, 1, outW], dtype := .fp16 })]
-        }
+        let (nv3, y4Vid, y4Nds) :=
+          emitChunkedTransposeHW s!"{baseName}_yt" yTSlVid cout outW 1 nv2
+        let y3Vid := nv3
         let y3Nd : IRNode CoreOp := {
           name := baseName
           op := .reshape #[1, cout, outW]
           inputs := #[y4Vid]
           outputs := #[(y3Vid, { shape := #[1, cout, outW], dtype := .fp16 })]
         }
-        pure (nv2 + 2, y3Vid, [1, cout, outW], wbNds ++ [pcNd] ++ slNds ++ [y4Nd, y3Nd])
+        pure (nv3 + 1, y3Vid, [1, cout, outW], wbNds ++ [pcNd] ++ slNds ++ y4Nds ++ [y3Nd])
     else
       if groups != 1 then
         throw s!"lowerOnnxToCore: ConvTranspose 1D stride={sx} > 2 requires group=1, got {groups}"
@@ -6021,20 +6233,15 @@ def lowerConvTranspose1D (baseName : String) (attrs : OnnxConvTransposeAttrs)
               }
               (nextVid + 4, #[xTVid, wVid, bVid], [x4Nd, xTNd, wNd, bNd])
           let yTVid := nvW
-          let ycVid := nvW + 1
           let cNd : IRNode CoreOp := {
             name := s!"{baseName}_conv"
             op := .conv kFx0 1 1 1 #[pLF0, 0, pRF0, 0] 1 bExp?.isSome .none
             inputs := cIns
             outputs := #[(yTVid, { shape := #[1, coutExp, qConvX, 1], dtype := .fp16 })]
           }
-          let trBackNd : IRNode CoreOp := {
-            name := s!"{baseName}_ct"
-            op := .transpose #[0, 1, 3, 2]
-            inputs := #[yTVid]
-            outputs := #[(ycVid, { shape := #[1, coutExp, 1, qConvX], dtype := .fp16 })]
-          }
-          (nvW + 2, ycVid, wbNds ++ [cNd, trBackNd])
+          let (nvTr, ycVid, trBackNds) :=
+            emitChunkedTransposeHW s!"{baseName}_ct" yTVid coutExp qConvX 1 (nvW + 1)
+          (nvTr, ycVid, wbNds ++ [cNd] ++ trBackNds)
       let phaseW := qConvX * sx
       let y4PhVid := nvConv
       let y4TrVid := nvConv + 1
@@ -6052,16 +6259,7 @@ def lowerConvTranspose1D (baseName : String) (attrs : OnnxConvTransposeAttrs)
       }
       let flatName := if phaseW == outW then baseName else s!"{baseName}_ph_u"
       let (nvFlat, y3FullVid, flatNds) :=
-        if qConvX == 1 || sx % 32 == 0 then
-          let y3FullNd : IRNode CoreOp := {
-            name := flatName
-            op := .reshape #[1, cout, phaseW]
-            inputs := #[y4TrVid]
-            outputs := #[(nvConv + 2, { shape := #[1, cout, phaseW], dtype := .fp16 })]
-          }
-          (nvConv + 3, nvConv + 2, [y3FullNd])
-        else
-          emitFlattenHW flatName y4TrVid cout qConvX sx [1, cout, phaseW] (nvConv + 2)
+        emitFlattenHWScalable flatName y4TrVid cout qConvX sx [1, cout, phaseW] (nvConv + 2)
       if phaseW == outW then
         pure (nvFlat, y3FullVid, [1, cout, outW], convNds ++ [y4PhNd, y4TrNd] ++ flatNds)
       else
@@ -6116,6 +6314,512 @@ def lowerConvTranspose (st : LowerState) (nd : OnnxNode) :
   let baseName := if nd.name.isEmpty then outName else nd.name
   let (nv1, outVid, outSh, nds) ← dispatchConvTranspose baseName attrs xVid xShape wTv bTv? st.nextVid
   pure ({ st with nextVid := nv1, mp := (outName, outVid, outSh, false) :: st.mp }, nds)
+
+-- ============================================================================
+-- Reflect-Mode Spatial/1D Pad Lowering (Pure Bit-Exact CoreIR Views)
+-- ============================================================================
+
+/-- Emit single-row H-axis slices `[1, c, 1, w]` for each row index in `rows`, returning
+    `(nextVid', sliceVids, sliceNodes)`. -/
+def emitReflectRowSlices (baseName : String) (inVid : ValueId) (c w : Nat) :
+    List Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | [], nextVid => (nextVid, [], [])
+  | r :: rest, nextVid =>
+    let slVid := nextVid
+    let slNd : IRNode CoreOp := {
+      name := s!"{baseName}_r_{r}_{nextVid}"
+      op := .slice #[0, 0, r, 0] #[1, c, r + 1, w] #[1, 1, 1, 1]
+      inputs := #[inVid]
+      outputs := #[(slVid, { shape := #[1, c, 1, w], dtype := .fp16 })]
+    }
+    let (nv', vidsRest, ndsRest) := emitReflectRowSlices baseName inVid c w rest (nextVid + 1)
+    (nv', slVid :: vidsRest, slNd :: ndsRest)
+
+/-- Emit exact bit-preserving H-axis reflect padding `[1, c, h, w] → [1, c, h + pT + pB, w]`
+    (`pT < h`, `pB < h`, `pT > 0 || pB > 0`) using single-row H-slices + `.concat 2`. -/
+def emitReflectH (baseName : String) (inVid : ValueId) (c h w pT pB nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let topRows := (List.range pT).map (fun k => pT - k)
+  let botRows := (List.range pB).map (fun k => h - 2 - k)
+  let (nv1, topVids, topNds) := emitReflectRowSlices s!"{baseName}_t" inVid c w topRows nextVid
+  let (nv2, botVids, botNds) := emitReflectRowSlices s!"{baseName}_b" inVid c w botRows nv1
+  let outVid := nv2
+  let catNd : IRNode CoreOp := {
+    name := baseName
+    op := .concat 2
+    inputs := (topVids ++ [inVid] ++ botVids).toArray
+    outputs := #[(outVid, { shape := #[1, c, h + pT + pB, w], dtype := .fp16 })]
+  }
+  (nv2 + 1, outVid, topNds ++ botNds ++ [catNd])
+
+/-- Emit exact bit-preserving W-axis reflect padding `[1, c, h, w] → [1, c, h, w + pL + pR]`
+    (`pL < w`, `pR < w`, `pL > 0 || pR > 0`) via
+    `emitChunkedTransposeHW → emitReflectH → emitChunkedTransposeHW`. -/
+def emitReflectW (baseName : String) (inVid : ValueId) (c h w pL pR nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let (nv1, vTr1, tr1Nds) := emitChunkedTransposeHW s!"{baseName}_wt1" inVid c h w nextVid
+  let (nv2, vRef, refNds) := emitReflectH s!"{baseName}_wh" vTr1 c w h pL pR nv1
+  let (nv3, vOut, tr2Nds) := emitChunkedTransposeHW baseName vRef c (w + pL + pR) h nv2
+  (nv3, vOut, tr1Nds ++ refNds ++ tr2Nds)
+
+/-- Lower ONNX `Pad` with `mode = "reflect"` (opset ≥ 11, 3D `[1, C, W]` with `pL, pR < W` or
+    4D `[1, C, H, W]` with `pT, pB < H`, `pL, pR < W`, zero non-spatial pads, no `constant_value`)
+    using pure bit-exact CoreIR view ops matching `evalOnnxPadReflect` across all 65,536 bit patterns. -/
+def lowerPadReflect (opset : Int) (st : LowerState) (nd : OnnxNode) :
+    Except String (LowerState × List (IRNode CoreOp)) := do
+  if opset < 11 then
+    throw s!"lowerOnnxToCore: Pad(reflect) requires opset >= 11, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Pad(reflect) expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then
+    throw s!"lowerOnnxToCore: Pad(reflect) does not support non-empty constant_value '{nd.inputs[2]!}'"
+  let _ ← parseOnnxPadReflectAttrs nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let padsName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let (xVid, xShape) ← lookupActivation "Pad(reflect)" st.mp dataName
+  let some padsSpec := onnxInt64EnvLookup st.int64Inits padsName
+    | throw s!"lowerOnnxToCore: Pad(reflect) pads input '{padsName}' must be a static INT64 initializer"
+  if padsSpec.shape.length != 1 then
+    throw s!"lowerOnnxToCore: Pad(reflect) pads initializer '{padsName}' must be 1D, got shape {padsSpec.shape}"
+  let padsNat ← parseNonNegPadList padsSpec.values.toList
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  match xShape with
+  | [1, c, w] =>
+    if c == 0 || w == 0 || c > 65535 || w > 65535 then
+      throw s!"lowerOnnxToCore: Pad(reflect) 3D input dims out of range [1, {c}, {w}]"
+    match padsNat with
+    | [pN0, pC0, pL, pN1, pC1, pR] =>
+      if pN0 != 0 || pN1 != 0 || pC0 != 0 || pC1 != 0 then
+        throw s!"lowerOnnxToCore: Pad(reflect) 3D non-spatial pads must be 0, got [{pN0}, {pC0}, {pN1}, {pC1}]"
+      if pL >= w || pR >= w then
+        throw s!"lowerOnnxToCore: Pad(reflect) 3D spatial pads [{pL}, {pR}] must be < W={w}"
+      let wOut := w + pL + pR
+      if wOut == 0 || wOut > 65535 then
+        throw s!"lowerOnnxToCore: Pad(reflect) 3D output width {wOut} out of range [1, 65535]"
+      if pL == 0 && pR == 0 then
+        pure ({ st with mp := (outName, xVid, [1, c, w], false) :: st.mp }, [])
+      else
+        let v4In := st.nextVid
+        let rInNd : IRNode CoreOp := {
+          name := s!"{baseName}_in4d"
+          op := .reshape #[1, c, 1, w]
+          inputs := #[xVid]
+          outputs := #[(v4In, { shape := #[1, c, 1, w], dtype := .fp16 })]
+        }
+        let (nv1, v4Out, refNds) := emitReflectW s!"{baseName}_rw" v4In c 1 w pL pR (st.nextVid + 1)
+        let vOut := nv1
+        let rOutNd : IRNode CoreOp := {
+          name := baseName
+          op := .reshape #[1, c, wOut]
+          inputs := #[v4Out]
+          outputs := #[(vOut, { shape := #[1, c, wOut], dtype := .fp16 })]
+        }
+        pure ({ st with nextVid := nv1 + 1, mp := (outName, vOut, [1, c, wOut], false) :: st.mp },
+          rInNd :: refNds ++ [rOutNd])
+    | _ =>
+      throw s!"lowerOnnxToCore: Pad(reflect) 3D pads initializer '{padsName}' must have length 6, got {padsNat.length}"
+  | [1, c, h, w] =>
+    if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+      throw s!"lowerOnnxToCore: Pad(reflect) 4D input dims out of range [1, {c}, {h}, {w}]"
+    match padsNat with
+    | [pN0, pC0, pT, pL, pN1, pC1, pB, pR] =>
+      if pN0 != 0 || pN1 != 0 || pC0 != 0 || pC1 != 0 then
+        throw s!"lowerOnnxToCore: Pad(reflect) 4D non-spatial pads must be 0, got [{pN0}, {pC0}, {pN1}, {pC1}]"
+      if pT >= h || pB >= h || pL >= w || pR >= w then
+        throw s!"lowerOnnxToCore: Pad(reflect) 4D spatial pads [{pT}, {pL}, {pB}, {pR}] must be < (H={h}, W={w})"
+      let hOut := h + pT + pB
+      let wOut := w + pL + pR
+      if hOut == 0 || wOut == 0 || hOut > 65535 || wOut > 65535 then
+        throw s!"lowerOnnxToCore: Pad(reflect) 4D output dims out of range [1, {c}, {hOut}, {wOut}]"
+      if pT == 0 && pB == 0 && pL == 0 && pR == 0 then
+        pure ({ st with mp := (outName, xVid, [1, c, h, w], false) :: st.mp }, [])
+      else
+        let (nv1, vH, hNds) :=
+          if pT == 0 && pB == 0 then
+            (st.nextVid, xVid, [])
+          else
+            emitReflectH (if pL == 0 && pR == 0 then baseName else s!"{baseName}_rh")
+              xVid c h w pT pB st.nextVid
+        let (nv2, vOut, wNds) :=
+          if pL == 0 && pR == 0 then
+            (nv1, vH, [])
+          else
+            emitReflectW baseName vH c hOut w pL pR nv1
+        pure ({ st with nextVid := nv2, mp := (outName, vOut, [1, c, hOut, wOut], false) :: st.mp },
+          hNds ++ wNds)
+    | _ =>
+      throw s!"lowerOnnxToCore: Pad(reflect) 4D pads initializer '{padsName}' must have length 8, got {padsNat.length}"
+  | other =>
+    throw s!"lowerOnnxToCore: Pad(reflect) expects 3D [1, C, W] or 4D [1, C, H, W] input, got {other}"
+
+-- ============================================================================
+-- Dilated 1D Conv Lowering (Pure-View Space-to-Batch + Native Conv + Re-Interleave)
+-- ============================================================================
+
+/-- Emit `d` strided H-slices (step `d`, starting at `r = 0..d-1`) + `emitChunkedTransposeHW`
+    from `[1, cin, q * d, 1]` to `d` tensors `[1, cin, 1, q]`. -/
+def emitDeinterleaveGeneralResidues (baseName : String) (tr0Vid : ValueId) (cin q d : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, r, nextVid =>
+    if r >= d then (nextVid, [], [])
+    else
+      let slVid := nextVid
+      let slNd : IRNode CoreOp := {
+        name := s!"{baseName}_rsl_{r}"
+        op := .slice #[0, 0, r, 0] #[1, cin, q * d, 1] #[1, 1, d, 1]
+        inputs := #[tr0Vid]
+        outputs := #[(slVid, { shape := #[1, cin, q, 1], dtype := .fp16 })]
+      }
+      let (nv1, trVid, trNds) := emitChunkedTransposeHW s!"{baseName}_rtr_{r}" slVid cin q 1 (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitDeinterleaveGeneralResidues baseName tr0Vid cin q d fuel (r + 1) nv1
+      (nv2, trVid :: vidsRest, slNd :: trNds ++ ndsRest)
+
+/-- General pure-view 1D space-to-batch de-interleave `[1, cin, 1, q * d] → [1, cin, d, q]`
+    (`out[0, ci, r, j] = in[0, ci, 0, j * d + r]`). -/
+def emitDeinterleaveGeneral (baseName : String) (inVid : ValueId) (cin q d nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let tr0Vid := nextVid
+  let tr0Nd : IRNode CoreOp := {
+    name := s!"{baseName}_t0"
+    op := .transpose #[0, 1, 3, 2]
+    inputs := #[inVid]
+    outputs := #[(tr0Vid, { shape := #[1, cin, q * d, 1], dtype := .fp16 })]
+  }
+  let (nv1, resVids, resNds) :=
+    emitDeinterleaveGeneralResidues baseName tr0Vid cin q d d 0 (nextVid + 1)
+  let outVid := nv1
+  let catNd : IRNode CoreOp := {
+    name := baseName
+    op := .concat 2
+    inputs := resVids.toArray
+    outputs := #[(outVid, { shape := #[1, cin, d, q], dtype := .fp16 })]
+  }
+  (nv1 + 1, outVid, tr0Nd :: resNds ++ [catNd])
+
+/-- Emit `d` strided H-slices (step `d`, `H = 32`) + `.transpose #[0, 1, 3, 2]` + `.reshape`
+    from `[1, cin * m, 32 * d, 1]` to `d` tensors `[1, cin, 1, 32 * m]`. -/
+def emitDeinterleaveBlock32Residues (baseName : String) (tr0Vid : ValueId) (cin m d : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, r, nextVid =>
+    if r >= d then (nextVid, [], [])
+    else
+      let cm := cin * m
+      let slVid := nextVid
+      let trVid := nextVid + 1
+      let r1Vid := nextVid + 2
+      let slNd : IRNode CoreOp := {
+        name := s!"{baseName}_bsl_{r}"
+        op := .slice #[0, 0, r, 0] #[1, cm, 32 * d, 1] #[1, 1, d, 1]
+        inputs := #[tr0Vid]
+        outputs := #[(slVid, { shape := #[1, cm, 32, 1], dtype := .fp16 })]
+      }
+      let trNd : IRNode CoreOp := {
+        name := s!"{baseName}_btr_{r}"
+        op := .transpose #[0, 1, 3, 2]
+        inputs := #[slVid]
+        outputs := #[(trVid, { shape := #[1, cm, 1, 32], dtype := .fp16 })]
+      }
+      let r1Nd : IRNode CoreOp := {
+        name := s!"{baseName}_br1_{r}"
+        op := .reshape #[1, cin, 1, 32 * m]
+        inputs := #[trVid]
+        outputs := #[(r1Vid, { shape := #[1, cin, 1, 32 * m], dtype := .fp16 })]
+      }
+      let (nv', vidsRest, ndsRest) :=
+        emitDeinterleaveBlock32Residues baseName tr0Vid cin m d fuel (r + 1) (nextVid + 3)
+      (nv', r1Vid :: vidsRest, slNd :: trNd :: r1Nd :: ndsRest)
+
+/-- Fast constant-32 blocked de-interleave `[1, cin, 1, 32 * m * d] → [1, cin, d, 32 * m]`
+    when `cin * m ≤ 512` (emits only `3 * d + 3` pure-view nodes regardless of `m`). -/
+def emitDeinterleaveBlock32Fast (baseName : String) (inVid : ValueId) (cin m d nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let cm := cin * m
+  let vR0 := nextVid
+  let vTr0 := nextVid + 1
+  let r0Nd : IRNode CoreOp := {
+    name := s!"{baseName}_r0"
+    op := .reshape #[1, cm, 1, 32 * d]
+    inputs := #[inVid]
+    outputs := #[(vR0, { shape := #[1, cm, 1, 32 * d], dtype := .fp16 })]
+  }
+  let tr0Nd : IRNode CoreOp := {
+    name := s!"{baseName}_t0"
+    op := .transpose #[0, 1, 3, 2]
+    inputs := #[vR0]
+    outputs := #[(vTr0, { shape := #[1, cm, 32 * d, 1], dtype := .fp16 })]
+  }
+  let (nv1, resVids, resNds) :=
+    emitDeinterleaveBlock32Residues baseName vTr0 cin m d d 0 (nextVid + 2)
+  let outVid := nv1
+  let catNd : IRNode CoreOp := {
+    name := baseName
+    op := .concat 2
+    inputs := resVids.toArray
+    outputs := #[(outVid, { shape := #[1, cin, d, 32 * m], dtype := .fp16 })]
+  }
+  (nv1 + 1, outVid, r0Nd :: tr0Nd :: resNds ++ [catNd])
+
+/-- Slice axis 3 (`W = 32 * m * d`) into 64-byte-aligned chunks of `32 * chunk * d`
+    (`chunk ≤ chunkM`), de-interleave each chunk via `emitDeinterleaveBlock32Fast`, and return
+    `(nextVid', chunkVids, chunkNodes)`. -/
+def emitDeinterleaveBlock32ChunkM (baseName : String) (inVid : ValueId) (cin m d chunkM : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, offM, nextVid =>
+    if offM >= m then (nextVid, [], [])
+    else
+      let chunk := min chunkM (m - offM)
+      let slVid := nextVid
+      let slNd : IRNode CoreOp := {
+        name := s!"{baseName}_msl_{offM}"
+        op := .slice #[0, 0, 0, 32 * offM * d] #[1, cin, 1, 32 * (offM + chunk) * d] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, cin, 1, 32 * chunk * d], dtype := .fp16 })]
+      }
+      let (nv1, dVid, dNds) :=
+        emitDeinterleaveBlock32Fast s!"{baseName}_mf_{offM}" slVid cin chunk d (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitDeinterleaveBlock32ChunkM baseName inVid cin m d chunkM fuel (offM + chunk) nv1
+      (nv2, dVid :: vidsRest, slNd :: dNds ++ ndsRest)
+
+/-- Blocked-32 de-interleave `[1, cin, 1, 32 * m * d] → [1, cin, d, 32 * m]` for `cin ≤ 512`,
+    chunking `m` by `chunkM = max 1 (512 / cin)` joined via 64-byte-aligned `.concat 3`. -/
+def emitDeinterleaveBlock32SmallC (baseName : String) (inVid : ValueId) (cin m d nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if cin * m <= 512 then
+    emitDeinterleaveBlock32Fast baseName inVid cin m d nextVid
+  else
+    let chunkM := max 1 (512 / cin)
+    let (nv1, chunkVids, chunkNds) :=
+      emitDeinterleaveBlock32ChunkM baseName inVid cin m d chunkM m 0 nextVid
+    let outVid := nv1
+    let catNd : IRNode CoreOp := {
+      name := baseName
+      op := .concat 3
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, cin, d, 32 * m], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNd])
+
+/-- Slice axis 1 (`C`) into chunks of size `≤ 512`, de-interleave each chunk via
+    `emitDeinterleaveBlock32SmallC`, and return `(nextVid', chunkVids, chunkNodes)`. -/
+def emitDeinterleaveBlock32ChunkC (baseName : String) (inVid : ValueId) (cin m d : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, offC, nextVid =>
+    if offC >= cin then (nextVid, [], [])
+    else
+      let chunk := min 512 (cin - offC)
+      let slVid := nextVid
+      let slNd : IRNode CoreOp := {
+        name := s!"{baseName}_csl_{offC}"
+        op := .slice #[0, offC, 0, 0] #[1, offC + chunk, 1, 32 * m * d] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, chunk, 1, 32 * m * d], dtype := .fp16 })]
+      }
+      let (nv1, dVid, dNds) :=
+        emitDeinterleaveBlock32SmallC s!"{baseName}_cf_{offC}" slVid chunk m d (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitDeinterleaveBlock32ChunkC baseName inVid cin m d fuel (offC + chunk) nv1
+      (nv2, dVid :: vidsRest, slNd :: dNds ++ ndsRest)
+
+/-- Blocked-32 de-interleave `[1, cin, 1, 32 * m * d] → [1, cin, d, 32 * m]` keeping every
+    intermediate channel count `≤ 512`. -/
+def emitDeinterleaveBlock32 (baseName : String) (inVid : ValueId) (cin m d nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if cin <= 512 then
+    emitDeinterleaveBlock32SmallC baseName inVid cin m d nextVid
+  else
+    let (nv1, chunkVids, chunkNds) :=
+      emitDeinterleaveBlock32ChunkC baseName inVid cin m d cin 0 nextVid
+    let outVid := nv1
+    let catNd : IRNode CoreOp := {
+      name := baseName
+      op := .concat 1
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, cin, d, 32 * m], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNd])
+
+/-- Pure-view 1D space-to-batch de-interleave `[1, cin, 1, q * d] → [1, cin, d, q]` using the
+    constant-32 blocked fast path when `q > 32 && q % 32 == 0` and general strided slicing otherwise. -/
+def emitDeinterleave1D (baseName : String) (inVid : ValueId) (cin q d nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if q > 32 && q % 32 == 0 then
+    emitDeinterleaveBlock32 baseName inVid cin (q / 32) d nextVid
+  else
+    emitDeinterleaveGeneral baseName inVid cin q d nextVid
+
+/-- Lookup optional static FP16 bias initializer for dilated 1D Conv. -/
+def lookupDilatedConv1DBias (fp16Inits : List OnnxInitSpec) (bName? : Option String) :
+    Except String (Option OnnxInitSpec) :=
+  match bName? with
+  | none => pure none
+  | some bn =>
+    match onnxFp16InitLookup fp16Inits bn with
+    | some bs => pure (some bs)
+    | none => throw s!"lowerOnnxToCore: dilated Conv1D bias '{bn}' must be a static FP16 initializer"
+
+/-- Resolve `(padL, padR)` for dilated 1D Conv (stride = 1) from `auto_pad` and `pads`. -/
+def computeDilatedConv1DPads (attrs : OnnxConv1DAttrs) (win effK : Nat) :
+    Except String (Nat × Nat) :=
+  if attrs.autoPad == "NOTSET" then
+    pure (attrs.pads?.getD (0, 0))
+  else if attrs.pads?.isSome then
+    throw s!"lowerOnnxToCore: dilated Conv1D cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
+  else if attrs.autoPad == "VALID" then
+    pure (0, 0)
+  else
+    let s := attrs.stride?.getD 1
+    let ow := (win + s - 1) / s
+    let needed := (ow - 1) * s + effK
+    let padW := if needed > win then needed - win else 0
+    if attrs.autoPad == "SAME_UPPER" then
+      let pl := padW / 2
+      pure (pl, padW - pl)
+    else
+      let pr := padW / 2
+      pure (padW - pr, pr)
+
+/-- Lower a dilated 3D ONNX 1D `Conv` (`dilations = [d]`, `d ≥ 2`, `stride = 1`, `1 ≤ K ≤ 16`,
+    `group ∈ {1, Cin}`, `win % d == 0`, `pl % d == 0`, `pr % d == 0`) via bit-exact pure-view
+    space-to-batch de-interleave + single native `d = 1` `CoreOp.conv` (`1×K` when `K ≤ 8`,
+    `K×1` when `9 ≤ K ≤ 16`) + bit-exact scalable pure-view re-interleave, matching
+    `evalOnnxConv1DDilated` bit-for-bit. -/
+def lowerConv1DDilated (st : LowerState) (nd : OnnxNode) :
+    Except String (LowerState × List (IRNode CoreOp)) := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: dilated Conv1D expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  let (xVid, xShape) ← lookupActivation "Conv1D(dilated)" st.mp xName
+  let some wSpec := onnxFp16InitLookup st.fp16Inits wName
+    | throw s!"lowerOnnxToCore: dilated Conv1D weight '{wName}' must be a static FP16 initializer"
+  let bSpec? ← lookupDilatedConv1DBias st.fp16Inits bName?
+  let attrs ← parseOnnxConv1DDilatedAttrs nd.attributes.toList
+  let d := attrs.dilation?.getD 1
+  if d < 2 then
+    throw s!"lowerOnnxToCore: dilated Conv1D requires dilation >= 2, got {d}"
+  match xShape, wSpec.shape with
+  | [1, cin, win], [cout, cinW, k] =>
+    if cin == 0 || win == 0 || cout == 0 || cinW == 0 || k == 0 || k > 16 then
+      throw s!"lowerOnnxToCore: dilated Conv1D invalid dims x={xShape} w={wSpec.shape} (require 1 <= K <= 16)"
+    if cin > 65535 || win > 65535 || cout > 65535 then
+      throw s!"lowerOnnxToCore: dilated Conv1D dims exceed 65535 x={xShape} w={wSpec.shape}"
+    if (match attrs.kernelShape? with | some kA => kA != k | none => false) then
+      throw s!"lowerOnnxToCore: dilated Conv1D kernel_shape != [{k}]"
+    let groups := attrs.group?.getD 1
+    if !(groups == 1 || (groups == cin && cout == cin && cin > 1)) ||
+       cin % groups != 0 || cout % groups != 0 || cinW != cin / groups then
+      throw s!"lowerOnnxToCore: dilated Conv1D invalid channel/group geometry cin={cin} cout={cout} cinW={cinW} group={groups}"
+    if (match bSpec? with | some bs => bs.shape != [cout] | none => false) then
+      throw s!"lowerOnnxToCore: dilated Conv1D bias shape != [{cout}]"
+    let s := attrs.stride?.getD 1
+    if s != 1 then
+      throw s!"lowerOnnxToCore: dilated Conv1D requires stride=1, got {s}"
+    let effK := (k - 1) * d + 1
+    let (pl, pr) ← computeDilatedConv1DPads attrs win effK
+    if win + pl + pr < effK then
+      throw s!"lowerOnnxToCore: dilated Conv1D padded input ({win}+{pl}+{pr}) smaller than effective kernel ({effK})"
+    let wout := (win + pl + pr - effK) / s + 1
+    if wout == 0 || wout > 65535 then
+      throw s!"lowerOnnxToCore: dilated Conv1D output width {wout} out of range [1, 65535]"
+    if win % d != 0 || pl % d != 0 || pr % d != 0 then
+      throw s!"lowerOnnxToCore: dilated Conv1D requires win={win}, pl={pl}, pr={pr} divisible by dilation={d}"
+    let q := win / d
+    let pLSub := pl / d
+    let pRSub := pr / d
+    let qOut := q + pLSub + pRSub - k + 1
+    if pLSub >= k || pRSub >= k then
+      throw s!"lowerOnnxToCore: dilated Conv1D sub-pads ({pLSub}, {pRSub}) must be < K={k}"
+    if k == 1 && groups != 1 then
+      throw s!"lowerOnnxToCore: dilated Conv1D K=1 requires group=1, got {groups}"
+    if k == 2 && pLSub == 0 && (qOut - 1) + 2 > q then
+      throw s!"lowerOnnxToCore: dilated Conv1D K=2 pL=0 right-edge overflow unsupported"
+    let baseName := if nd.name.isEmpty then outName else nd.name
+    let x4Vid := st.nextVid
+    let x4Nd : IRNode CoreOp := {
+      name := s!"{baseName}_x4"
+      op := .reshape #[1, cin, 1, win]
+      inputs := #[xVid]
+      outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+    }
+    let (nv1, xDeintVid, deintNds) :=
+      emitDeinterleave1D s!"{baseName}_deint" x4Vid cin q d (st.nextVid + 1)
+    let (nv2, y4TrVid, convStageNds) :=
+      if k <= 8 then
+        let wVid := nv1
+        let wNd : IRNode CoreOp := {
+          name := s!"{baseName}_w"
+          op := .const (.fp16 wSpec.fp16Bytes)
+          inputs := #[]
+          outputs := #[(wVid, { shape := #[cout, cinW, 1, k], dtype := .fp16 })]
+        }
+        let (nvW, cIns, wbNds) :=
+          match bSpec? with
+          | none => (nv1 + 1, #[xDeintVid, wVid], [wNd])
+          | some bs =>
+            let bVid := nv1 + 1
+            let bNd : IRNode CoreOp := {
+              name := s!"{baseName}_b"
+              op := .const (.fp16 bs.fp16Bytes)
+              inputs := #[]
+              outputs := #[(bVid, { shape := #[cout], dtype := .fp16 })]
+            }
+            (nv1 + 2, #[xDeintVid, wVid, bVid], [wNd, bNd])
+        let cVid := nvW
+        let cNd : IRNode CoreOp := {
+          name := s!"{baseName}_conv"
+          op := .conv 1 k 1 1 #[0, pLSub, 0, pRSub] groups bSpec?.isSome .none
+          inputs := cIns
+          outputs := #[(cVid, { shape := #[1, cout, d, qOut], dtype := .fp16 })]
+        }
+        let (nvTr, yTrVid, trNds) :=
+          emitChunkedTransposeHW s!"{baseName}_yt" cVid cout d qOut (nvW + 1)
+        (nvTr, yTrVid, wbNds ++ [cNd] ++ trNds)
+      else
+        let (nvX, xTVid, xTNds) :=
+          emitChunkedTransposeHW s!"{baseName}_xt" xDeintVid cin d q nv1
+        let wVid := nvX
+        let wNd : IRNode CoreOp := {
+          name := s!"{baseName}_w"
+          op := .const (.fp16 wSpec.fp16Bytes)
+          inputs := #[]
+          outputs := #[(wVid, { shape := #[cout, cinW, k, 1], dtype := .fp16 })]
+        }
+        let (nvW, cIns, wbNds) :=
+          match bSpec? with
+          | none => (nvX + 1, #[xTVid, wVid], xTNds ++ [wNd])
+          | some bs =>
+            let bVid := nvX + 1
+            let bNd : IRNode CoreOp := {
+              name := s!"{baseName}_b"
+              op := .const (.fp16 bs.fp16Bytes)
+              inputs := #[]
+              outputs := #[(bVid, { shape := #[cout], dtype := .fp16 })]
+            }
+            (nvX + 2, #[xTVid, wVid, bVid], xTNds ++ [wNd, bNd])
+        let cVid := nvW
+        let cNd : IRNode CoreOp := {
+          name := s!"{baseName}_conv"
+          op := .conv k 1 1 1 #[pLSub, 0, pRSub, 0] groups bSpec?.isSome .none
+          inputs := cIns
+          outputs := #[(cVid, { shape := #[1, cout, qOut, d], dtype := .fp16 })]
+        }
+        (nvW + 1, cVid, wbNds ++ [cNd])
+    let (nv3, outVid, flatNds) :=
+      emitFlattenHWScalable baseName y4TrVid cout qOut d [1, cout, qOut * d] nv2
+    pure ({ st with nextVid := nv3, mp := (outName, outVid, [1, cout, wout], false) :: st.mp },
+      x4Nd :: deintNds ++ convStageNds ++ flatNds)
+  | _, _ =>
+    throw s!"lowerOnnxToCore: dilated Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={xShape} w={wSpec.shape}"
 
 /-- Restrict an `OnnxInitSpec` list to entries already present in `mp` so `lowerOnnxNode`
     only receives materialized specs matching the active CoreIR map. -/
@@ -6239,9 +6943,16 @@ def lowerOnnxNodeExtended (opset : Int) (st : LowerState) (nd : OnnxNode) :
           let is3D := nd.inputs.size >= 1 &&
             (match lookupLowerMap stM.mp nd.inputs[0]! with | some (_, sh, false) => sh.length == 3 | _ => false)
           if is3D || isQuantW then
-            let (nv1, mp1, i64', deq1, nds) ←
-              lowerOnnxNode opset initsM stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd
-            pure ({ stM with nextVid := nv1, mp := mp1, int64Inits := i64', deqMp := deq1 }, matNds ++ nds)
+            match lowerOnnxNode opset initsM stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd with
+            | .ok (nv1, mp1, i64', deq1, nds) =>
+              pure ({ stM with nextVid := nv1, mp := mp1, int64Inits := i64', deqMp := deq1 }, matNds ++ nds)
+            | .error baseErr =>
+              if is3D && !isQuantW then
+                match lowerConv1DDilated stM nd with
+                | .ok (stD, dNds) => pure (stD, matNds ++ dNds)
+                | .error _ => throw baseErr
+              else
+                throw baseErr
           else
             match lowerOnnxNode opset initsM stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd with
             | .ok (nv1, mp1, i64', deq1, nds) =>
@@ -6265,6 +6976,12 @@ def lowerOnnxNodeExtended (opset : Int) (st : LowerState) (nd : OnnxNode) :
         | "Exp" =>
           let (nv1, mp1, nds) ← lowerExp opset st.nextVid st.mp nd
           pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "Sin" =>
+          let (nv1, mp1, nds) ← lowerSin opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "Cos" =>
+          let (nv1, mp1, nds) ← lowerCos opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
         | "PRelu" =>
           lowerPReLU opset st nd
         | "InstanceNormalization" =>
@@ -6273,7 +6990,17 @@ def lowerOnnxNodeExtended (opset : Int) (st : LowerState) (nd : OnnxNode) :
           lowerResize opset st nd
         | "ConvTranspose" =>
           lowerConvTranspose st nd
-        | "DequantizeLinear" | "GroupNormalization" | "BatchNormalization" | "Pad" =>
+        | "Pad" =>
+          let (stM, matNds) := materializeStaticListToMp st nd.inputs.toList
+          let initsM := filterInitSpecsInMp stM.mp stM.fp16Inits
+          match lowerOnnxNode opset initsM stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd with
+          | .ok (nv1, mp1, i64', deq1, nds) =>
+            pure ({ stM with nextVid := nv1, mp := mp1, int64Inits := i64', deqMp := deq1 }, matNds ++ nds)
+          | .error baseErr =>
+            match lowerPadReflect opset stM nd with
+            | .ok (stP, pNds) => pure (stP, matNds ++ pNds)
+            | .error _ => throw baseErr
+        | "DequantizeLinear" | "GroupNormalization" | "BatchNormalization" =>
           let (stM, matNds) := materializeStaticListToMp st nd.inputs.toList
           let initsM := filterInitSpecsInMp stM.mp stM.fp16Inits
           let (nv1, mp1, i64', deq1, nds) ←
