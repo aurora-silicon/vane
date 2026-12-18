@@ -167,12 +167,14 @@ func classifySurfaces(loaded LoadedProgram, label string) (inIndices, outIndices
 	return inIndices, outIndices, nil
 }
 
-// surfaceProgramPool owns opened ABI v3 accel fds and surface mmaps, guaranteeing
-// strict LIFO Munmap before LIFO Close on teardown.
+// surfaceProgramPool owns opened ABI v3 accel fds, surface mmaps, and optional
+// session-scoped external dma-buf surfaces, guaranteeing strict LIFO Munmap
+// before LIFO stage fd Close before LIFO ExternalSurface Close on teardown.
 type surfaceProgramPool struct {
-	tr       Transport
-	fds      []int
-	mappings [][]byte
+	tr          Transport
+	fds         []int
+	mappings    [][]byte
+	extSurfaces []*ExternalSurface
 }
 
 func newSurfaceProgramPool(tr Transport) *surfaceProgramPool {
@@ -181,6 +183,12 @@ func newSurfaceProgramPool(tr Transport) *surfaceProgramPool {
 
 func (p *surfaceProgramPool) TrackFD(fd int) {
 	p.fds = append(p.fds, fd)
+}
+
+func (p *surfaceProgramPool) TrackExternalSurface(s *ExternalSurface) {
+	if s != nil {
+		p.extSurfaces = append(p.extSurfaces, s)
+	}
 }
 
 func (p *surfaceProgramPool) CheckInPlacePageSize() error {
@@ -237,6 +245,10 @@ func (p *surfaceProgramPool) Close() {
 		_ = p.tr.Close(p.fds[i])
 	}
 	p.fds = nil
+	for i := len(p.extSurfaces) - 1; i >= 0; i-- {
+		_ = p.extSurfaces[i].Close()
+	}
+	p.extSurfaces = nil
 }
 
 // repeatabilityTracker snapshots the first primary and optional first alt-input

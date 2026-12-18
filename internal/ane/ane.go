@@ -487,13 +487,18 @@ func BuildSectionsFromHWX(hwx []byte) (map[uint32][]byte, error) {
 
 // DeviceCaps describes capabilities returned by DRM_IOCTL_ANE_GET_CAPS.
 type DeviceCaps struct {
-	Path        string `json:"path"`
-	Size        uint32 `json:"size"`
-	ABIVersion  uint32 `json:"abi_version"`
-	ChipFamily  uint32 `json:"chip_family"`
-	SectionSize uint32 `json:"section_size"`
-	BindSize    uint32 `json:"bind_size"`
-	ExecIOSize  uint32 `json:"exec_io_size"`
+	Path                string `json:"path"`
+	Size                uint32 `json:"size"`
+	ABIVersion          uint32 `json:"abi_version"`
+	ChipFamily          uint32 `json:"chip_family"`
+	SectionSize         uint32 `json:"section_size"`
+	BindSize            uint32 `json:"bind_size"`
+	ExecIOSize          uint32 `json:"exec_io_size"`
+	H16MaxSurfaces      uint32 `json:"h16_max_surfaces,omitempty"`
+	H16MaxOutputs       uint32 `json:"h16_max_outputs,omitempty"`
+	CapFlags            uint64 `json:"cap_flags,omitempty"`
+	HasNoReplaySnapshot bool   `json:"has_no_replay_snapshot,omitempty"`
+	HasExternalSurfaces bool   `json:"has_external_surfaces,omitempty"`
 }
 
 // IsKnownANE reports whether caps identifies a recognized Linux accel/ane ABI and chip family.
@@ -640,8 +645,33 @@ func (LinuxTransport) PageSize() int {
 	return os.Getpagesize()
 }
 
-// QueryCaps issues DRM_IOCTL_ANE_GET_CAPS on an open accel fd.
+// QueryCaps issues DRM_IOCTL_ANE_GET_CAPS on an open accel fd. When tr
+// implements ExternalSurfaceTransport, it queries the 48-byte GetCapsExt struct
+// first and populates extended H16 surface/capability fields when advertised,
+// falling back cleanly to the 32-byte GetCaps ioctl on older kernels.
 func QueryCaps(tr Transport, fd int, path string) (DeviceCaps, error) {
+	if extTr, ok := tr.(ExternalSurfaceTransport); ok {
+		extArgs, err := extTr.GetCapsExt(fd)
+		if err == nil {
+			caps := DeviceCaps{
+				Path:        path,
+				Size:        extArgs.Size,
+				ABIVersion:  extArgs.ABIVersion,
+				ChipFamily:  extArgs.ChipFamily,
+				SectionSize: extArgs.SectionSize,
+				BindSize:    extArgs.BindSize,
+				ExecIOSize:  extArgs.ExecIOSize,
+			}
+			if extArgs.Size >= uint32(unsafe.Sizeof(GetCapsExtArgs{})) {
+				caps.H16MaxSurfaces = extArgs.H16MaxSurfaces
+				caps.H16MaxOutputs = extArgs.H16MaxOutputs
+				caps.CapFlags = extArgs.CapFlags
+				caps.HasNoReplaySnapshot = (extArgs.CapFlags & CapH16NoReplaySnapshot) != 0
+				caps.HasExternalSurfaces = (extArgs.CapFlags & CapH16ExternalSurfaces) != 0
+			}
+			return caps, nil
+		}
+	}
 	args, err := tr.GetCaps(fd)
 	if err != nil {
 		return DeviceCaps{}, err

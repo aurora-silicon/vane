@@ -268,29 +268,30 @@ type ChainOutputReport struct {
 // ChainReport summarizes unified chain execution (DAG or spatial_tile), per-step and
 // end-to-end latencies, repeatability, and optional per-output reference comparison.
 type ChainReport struct {
-	Kind         string              `json:"kind,omitempty"`
-	Verification string              `json:"verification,omitempty"`
-	Device       string              `json:"device"`
-	ABIVersion   uint32              `json:"abi_version"`
-	ChipFamily   uint32              `json:"chip_family"`
-	Mode         string              `json:"mode"`
-	Pipeline     bool                `json:"pipeline,omitempty"`
-	BorderMode   string              `json:"border_mode,omitempty"`
-	Runs         int                 `json:"runs"`
-	Warmup       int                 `json:"warmup"`
-	StageCount   int                 `json:"stage_count"`
-	ProgramCount int                 `json:"program_count,omitempty"`
-	TileCount    int                 `json:"tile_count,omitempty"`
-	StageReports []StageReport       `json:"stages"`
-	Programs     []TileProgramReport `json:"programs,omitempty"`
-	Tiles        []TileReport        `json:"tiles,omitempty"`
-	Outputs      []ChainOutputReport `json:"outputs"`
-	LatenciesMS  []float64           `json:"latencies_ms"`
-	MinMS        float64             `json:"min_ms"`
-	MedianMS     float64             `json:"median_ms"`
-	P95MS        float64             `json:"p95_ms"`
-	MeanMS       float64             `json:"mean_ms"`
-	Repeatable   bool                `json:"repeatable"`
+	Kind             string              `json:"kind,omitempty"`
+	Verification     string              `json:"verification,omitempty"`
+	Device           string              `json:"device"`
+	ABIVersion       uint32              `json:"abi_version"`
+	ChipFamily       uint32              `json:"chip_family"`
+	Mode             string              `json:"mode"`
+	ExternalSurfaces bool                `json:"external_surfaces,omitempty"`
+	Pipeline         bool                `json:"pipeline,omitempty"`
+	BorderMode       string              `json:"border_mode,omitempty"`
+	Runs             int                 `json:"runs"`
+	Warmup           int                 `json:"warmup"`
+	StageCount       int                 `json:"stage_count"`
+	ProgramCount     int                 `json:"program_count,omitempty"`
+	TileCount        int                 `json:"tile_count,omitempty"`
+	StageReports     []StageReport       `json:"stages"`
+	Programs         []TileProgramReport `json:"programs,omitempty"`
+	Tiles            []TileReport        `json:"tiles,omitempty"`
+	Outputs          []ChainOutputReport `json:"outputs"`
+	LatenciesMS      []float64           `json:"latencies_ms"`
+	MinMS            float64             `json:"min_ms"`
+	MedianMS         float64             `json:"median_ms"`
+	P95MS            float64             `json:"p95_ms"`
+	MeanMS           float64             `json:"mean_ms"`
+	Repeatable       bool                `json:"repeatable"`
 }
 
 // StageLogicalOutput describes one validated logical output slice packed inside
@@ -868,6 +869,7 @@ type PreparedChain struct {
 	caps                   DeviceCaps
 	inPlace                bool
 	mode                   string
+	zeroCopyInterStage     bool
 	effReqNonNaN           bool
 	effReqNeNorm           bool
 	pool                   *surfaceProgramPool
@@ -910,6 +912,16 @@ func prepareDAGChainFromAssets(
 	opts ChainPrepareOptions,
 	assets dagChainAssets,
 ) (*PreparedChain, error) {
+	if opts.InPlace && len(assets.prepared) >= 2 {
+		pc, fallback, err := tryPrepareMultiStageExternal(tr, manifest, opts, assets)
+		if err != nil {
+			return nil, err
+		}
+		if !fallback {
+			return pc, nil
+		}
+	}
+
 	// Phase 2: Open one /dev/accel fd per stage and pre-load all HWX programs up front.
 	// On any error below, pool.Close() guarantees LIFO Munmap before LIFO Close.
 	pool := newSurfaceProgramPool(tr)
@@ -1179,6 +1191,15 @@ func (pc *PreparedChain) InPlace() bool {
 	return pc.inPlace
 }
 
+// ZeroCopyInterStage reports whether this prepared chain uses session-scoped
+// external dma-buf surfaces for zero-copy inter-stage handoffs.
+func (pc *PreparedChain) ZeroCopyInterStage() bool {
+	if pc == nil {
+		return false
+	}
+	return pc.zeroCopyInterStage
+}
+
 // InputCount returns the number of graph-level inputs declared by this chain.
 func (pc *PreparedChain) InputCount() int {
 	if pc == nil {
@@ -1301,25 +1322,94 @@ func (pc *PreparedChain) stepRaw(inputs [][]byte, stageTimings []float64, runLab
 
 	stepNum := pc.stepCount + 1
 	chainT0 := time.Now()
-	for i := range pc.stages {
-		st := &pc.stages[i]
-		stT0 := time.Now()
-		err := execH16(pc.tr, st.fd, st.surfaceViews, st.loaded.SurfaceCount, pc.inPlace)
-		stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
-		if err != nil {
-			if runLabel > 0 {
-				return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", st.name, pc.mode, runLabel, err)
+	extTr, hasExtTr := pc.tr.(ExternalSurfaceTransport)
+	if !pc.zeroCopyInterStage || !hasExtTr {
+		for i := range pc.stages {
+			st := &pc.stages[i]
+			stT0 := time.Now()
+			err := execH16(pc.tr, st.fd, st.surfaceViews, st.loaded.SurfaceCount, pc.inPlace)
+			stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
+			if err != nil {
+				if runLabel > 0 {
+					return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", st.name, pc.mode, runLabel, err)
+				}
+				return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s step %d): %w", st.name, pc.mode, stepNum, err)
 			}
-			return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s step %d): %w", st.name, pc.mode, stepNum, err)
-		}
-		if stageTimings != nil {
-			stageTimings[i] = stDT
-		}
+			if stageTimings != nil {
+				stageTimings[i] = stDT
+			}
 
-		// Fan out stage output slices to all downstream stage inputs that reference them.
-		outBuf := st.surfaceViews[st.outIdx]
-		for _, edge := range st.downstream {
-			parallelCopy(pc.stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx][edge.dstOffset:edge.dstEnd], outBuf[edge.srcOffset:edge.srcEnd])
+			// Fan out stage output slices to all downstream stage inputs that reference them.
+			outBuf := st.surfaceViews[st.outIdx]
+			for _, edge := range st.downstream {
+				parallelCopy(pc.stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx][edge.dstOffset:edge.dstEnd], outBuf[edge.srcOffset:edge.srcEnd])
+			}
+		}
+	} else {
+		n := len(pc.stages)
+		for a := 0; a < n; {
+			// Find maximal contiguous run [a..b] with zero intervening CPU downstream copies.
+			b := a
+			for b+1 < n && len(pc.stages[b].downstream) == 0 {
+				b++
+			}
+			if a == b {
+				st := &pc.stages[a]
+				stT0 := time.Now()
+				err := execH16(pc.tr, st.fd, st.surfaceViews, st.loaded.SurfaceCount, pc.inPlace)
+				stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
+				if err != nil {
+					if runLabel > 0 {
+						return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s run %d): %w", st.name, pc.mode, runLabel, err)
+					}
+					return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC (%s step %d): %w", st.name, pc.mode, stepNum, err)
+				}
+				if stageTimings != nil {
+					stageTimings[a] = stDT
+				}
+			} else {
+				inFence := int32(-1)
+				for k := a; k <= b; k++ {
+					st := &pc.stages[k]
+					wantOutFence := k < b
+					stT0 := time.Now()
+					outFence, err := extTr.H16ExecSync(st.fd, st.loaded.SurfaceCount, inFence, wantOutFence)
+					stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
+					if inFence >= 0 {
+						_ = pc.tr.Close(int(inFence))
+						inFence = -1
+					}
+					if err != nil {
+						if outFence >= 0 {
+							_ = pc.tr.Close(int(outFence))
+						}
+						if runLabel > 0 {
+							return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s run %d): %w", st.name, pc.mode, runLabel, err)
+						}
+						return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s step %d): %w", st.name, pc.mode, stepNum, err)
+					}
+					if wantOutFence {
+						if outFence < 0 {
+							if runLabel > 0 {
+								return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s run %d): kernel returned invalid out_fence_fd %d", st.name, pc.mode, runLabel, outFence)
+							}
+							return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s step %d): kernel returned invalid out_fence_fd %d", st.name, pc.mode, stepNum, outFence)
+						}
+						inFence = outFence
+					}
+					if stageTimings != nil {
+						stageTimings[k] = stDT
+					}
+				}
+			}
+			stB := &pc.stages[b]
+			if len(stB.downstream) > 0 {
+				outBuf := stB.surfaceViews[stB.outIdx]
+				for _, edge := range stB.downstream {
+					parallelCopy(pc.stages[edge.dstStageIdx].surfaceViews[edge.dstSurfIdx][edge.dstOffset:edge.dstEnd], outBuf[edge.srcOffset:edge.srcEnd])
+				}
+			}
+			a = b + 1
 		}
 	}
 	chainDT := float64(time.Since(chainT0).Nanoseconds()) / 1e6
@@ -1708,23 +1798,24 @@ func ExecuteChain(
 	}
 
 	report := ChainReport{
-		Kind:         ChainKindDAG,
-		Verification: manifest.Verification,
-		Device:       pc.caps.Path,
-		ABIVersion:   pc.caps.ABIVersion,
-		ChipFamily:   pc.caps.ChipFamily,
-		Mode:         pc.mode,
-		Runs:         runs,
-		Warmup:       warmup,
-		StageCount:   len(pc.stages),
-		StageReports: stageReports,
-		Outputs:      outReports,
-		LatenciesMS:  chainLatencies,
-		MinMS:        minMS,
-		MedianMS:     medianMS,
-		P95MS:        p95MS,
-		MeanMS:       meanMS,
-		Repeatable:   true,
+		Kind:             ChainKindDAG,
+		Verification:     manifest.Verification,
+		Device:           pc.caps.Path,
+		ABIVersion:       pc.caps.ABIVersion,
+		ChipFamily:       pc.caps.ChipFamily,
+		Mode:             pc.mode,
+		ExternalSurfaces: pc.ZeroCopyInterStage(),
+		Runs:             runs,
+		Warmup:           warmup,
+		StageCount:       len(pc.stages),
+		StageReports:     stageReports,
+		Outputs:          outReports,
+		LatenciesMS:      chainLatencies,
+		MinMS:            minMS,
+		MedianMS:         medianMS,
+		P95MS:            p95MS,
+		MeanMS:           meanMS,
+		Repeatable:       true,
 	}
 	return tracker.PrimaryAll(), report, nil
 }

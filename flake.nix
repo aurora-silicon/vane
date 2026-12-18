@@ -59,6 +59,15 @@
           ./spec-pins.sha256
         ];
       };
+
+      exportSrc = fs.toSource {
+        root = ./.;
+        fileset = fs.unions [
+          ./scripts/_export_common.py
+          ./scripts/export_llm_decoder.py
+          ./tests/test_export_llm_decoder.py
+        ];
+      };
     in
     {
       packages = forAllSystems (system: pkgs:
@@ -340,6 +349,19 @@
             ];
           } ''
             python3 ${tcbSrc}/tests/ort_diff_test.py --vane ${vanePkg}/bin/vane --repo-root ${tcbSrc}
+            touch $out
+          '';
+
+          export-tests = pkgs.runCommand "vane-export-tests" {
+            nativeBuildInputs = [
+              (pkgs.python3.withPackages (ps: [ ps.onnxruntime ps.numpy ]))
+            ];
+          } ''
+            cd ${exportSrc}
+            export HOME="$TMPDIR"
+            export PYTHONDONTWRITEBYTECODE=1
+            export VANE_BIN=${vanePkg}/bin/vane
+            python3 -m unittest -v tests/test_export_llm_decoder.py
             touch $out
           '';
         });
