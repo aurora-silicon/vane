@@ -11,6 +11,7 @@ public import Test.Verified.CompositeUnaryAndNoOp
 public import Test.Verified.Logical2D3D
 public import Test.Verified.QuantWeights
 public import Test.Verified.QuantLut
+public import Test.Verified.WStripBroadcast
 import Vane.Backend.LayoutSelect
 import Vane.Frontend.Lower
 
@@ -879,7 +880,8 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
     if cgOptIn.stripCount <= 1 || cgOptIn.stripAxis != 3 || cgOptIn.requiresNonNaNInputs != true then
       throw s!"Option A opt-in allowWStrip=true: expected stripCount>1, stripAxis=3, requiresNonNaNInputs=true; got count={cgOptIn.stripCount}, axis={cgOptIn.stripAxis}, nonNaN={cgOptIn.requiresNonNaNInputs}"
 
-    -- MINOR 1a: broadcast add at C=256, H=1, W=2048 (ValidateWStripDag rejects broadcast; auto falls back to unstripped!)
+    -- MINOR 1a: broadcast add at C=256, H=1, W=2048 now activates W-strip (`stripAxis=3, stripCount>1, 0B scratch`)
+    --           while genuinely ineligible H=1, W=2048 ops (`pePool`) still fall back safely to unstripped (`stripCount=1`)!
     let tyFull := mkTy 256 1 2048
     let tyBcast := mkTy 256 1 1
     let gBcastW : SSAGraph CoreOp := {
@@ -893,9 +895,21 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
       ]
       outputs := #[5]
     }
-    let (_, aneBcast, _) ← checkStrictMultiE2E "minor1-bcast-w-fallback" gBcastW 901 .auto true #[] .auto 2 false false
-    if aneBcast.stripCount != 1 then
-      throw s!"minor1-bcast-w-fallback: expected fallback to unstripped (stripCount=1), got stripCount={aneBcast.stripCount}, axis={aneBcast.stripAxis}"
+    let (_, aneBcast, cmBcast) ← checkStrictMultiE2E "minor1-bcast-w-strip" gBcastW 901 .auto true #[] .auto 2 false false
+    if aneBcast.stripAxis != 3 || aneBcast.stripCount <= 1 || cmBcast.machine.scratchBytes != 0 then
+      throw s!"minor1-bcast-w-strip: expected W-strip with 0B scratch, got stripCount={aneBcast.stripCount}, axis={aneBcast.stripAxis}, scratch={cmBcast.machine.scratchBytes}"
+    let gPoolW : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", tyFull)]
+      nodes := #[
+        { name := "p0", op := .pool .max 1 3 1 1 .same true, inputs := #[0], outputs := #[(1, tyFull)] },
+        { name := "out", op := .elemUnary .abs, inputs := #[1], outputs := #[(2, tyFull)] }
+      ]
+      outputs := #[2]
+    }
+    let (_, anePoolW, _) ← checkStrictMultiE2E "minor1-pool-w-fallback" gPoolW 903 .auto true #[] .auto 2 false false
+    if anePoolW.stripCount != 1 then
+      throw s!"minor1-pool-w-fallback: expected fallback to unstripped (stripCount=1), got stripCount={anePoolW.stripCount}, axis={anePoolW.stripAxis}"
 
     -- MINOR 1b: donated 64x128x128 graph under StripMode.auto (H-strip incompatible with donation; auto falls back to unstripped!)
     let tyBig := mkTy 64 128 128
@@ -1125,6 +1139,7 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
   tasks := tasks ++ logical2D3DStrictTasks parallel
   tasks := tasks ++ quantWeightsStrictTasks parallel
   tasks := tasks ++ quantLutStrictTasks parallel
+  tasks := tasks ++ wStripBroadcastStrictTasks parallel
 
   runTasks parallel tasks
 

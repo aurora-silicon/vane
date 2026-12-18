@@ -2246,6 +2246,50 @@ def tryAuto2DStripPlan
   | none => none
   | some (wStep, startH) => tryAuto2DStripLoop aneSplit hFull wFull radii maxTasks wStep 16 startH
 
+def tryAutoWStripLoop
+    (aneSplit : AneProgram) (wFull minW : Nat) :
+    Nat → Nat → Option (AneProgram × MachineProgram × CompiledMachineProgram)
+  | 0, _ => none
+  | fuel + 1, curW =>
+    if curW < minW || curW >= wFull || curW % 32 != 0 then none
+    else
+      let attempt : Except String (AneProgram × MachineProgram × CompiledMachineProgram) := do
+        let wCasc ← Vane.Backend.Cascade.unrollWStripCascade aneSplit curW
+        if wCasc.stripCount <= 1 then
+          throw s!"W-strip cascade at stripW={curW} produced stripCount={wCasc.stripCount}"
+        let mp ← Vane.Backend.MemoryPlan.planMemory wCasc
+        if mp.scratchBytes != 0 then
+          throw s!"W-strip cascade at stripW={curW} still requires {mp.scratchBytes} B DRAM scratch"
+        let cm ← syncAndEmit mp
+        pure (wCasc, mp, cm)
+      match attempt with
+      | .ok res => some res
+      | .error msg =>
+        if isTextSizeExceededError msg then
+          let curS := ceilDiv wFull curW
+          if curS <= 2 then none
+          else
+            let nextW := alignUp (ceilDiv wFull (curS - 1)) 32
+            if nextW <= curW || nextW >= wFull then none
+            else tryAutoWStripLoop aneSplit wFull minW fuel nextW
+        else if curW > minW then
+          let scaled := ((curW * 3 / 4) / 32) * 32
+          let nextW := max minW (if scaled < curW then scaled else curW - 32)
+          if nextW >= curW then none
+          else tryAutoWStripLoop aneSplit wFull minW fuel nextW
+        else
+          none
+
+def tryAutoWStripPlan
+    (aneSplit : AneProgram) :
+    Option (AneProgram × MachineProgram × CompiledMachineProgram) :=
+  match Vane.Backend.Cascade.checkWStripEligible aneSplit with
+  | .error _ => none
+  | .ok (wFull, maxTasks) =>
+    match Vane.Backend.Cascade.chooseAutoWStripBounds aneSplit wFull maxTasks with
+    | none => none
+    | some (minW, startW) => tryAutoWStripLoop aneSplit wFull minW 16 startW
+
 /-- Validate buffer donation liveness and all-pairs happens-before safety against the
     independently verified HWX task footprints. -/
 def validateDonationsHwx (aneIn : AneProgram) (cm : CompiledMachineProgram) : Except String Unit :=
@@ -2352,14 +2396,9 @@ def compileAneProgram
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks when enabled.
       if allowSequenceWStrip then
-        if let .ok wCasc := Vane.Backend.Cascade.cascadePass aneSplit {
-            stripMode := .auto, allowSequenceWStrip := true
-          } then
-          if wCasc.stripCount > 1 then
-            if let .ok mp := Vane.Backend.MemoryPlan.planMemory wCasc then
-              if let .ok cm := syncAndEmit mp then
-                if let .ok final := finalizeAneCompile aneIn wCasc cm then
-                  return final
+        if let some (wCasc, _, cmW) := tryAutoWStripPlan aneSplit then
+          if let .ok final := finalizeAneCompile aneIn wCasc cmW then
+            return final
 
     -- 4. Fallback: emit unstripped with selective L2 <-> DRAM BAR 3 spilling!
     let mp ← unstrippedMpRes
