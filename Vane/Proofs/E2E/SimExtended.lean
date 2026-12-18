@@ -21,7 +21,8 @@ public section
 # Master Extended ONNX Lowering Simulation (`Vane.Proofs.E2E.SimExtended`)
 
 Unifies all extended ONNX lowering proofs (`SimExtendedOps`, `SimExtendedRuntime`,
-`SimExtendedViews`, and legacy `Sim.lowerOnnxNode_step_sim`) into:
+`SimExtendedViews`, `SimDense*`, `SimTrig`, `SimReflectPad`, `SimDeinterleave1D`,
+`SimDilatedConv1D`, and legacy `Sim.lowerOnnxNode_step_sim`) into:
 - `lowerOnnxNodeExtended_sim` (single-node simulation against `evalOnnxNodeExtended`),
 - `lowerOnnxNodesExtended_sim` (whole-list induction against `evalOnnxNodesExtended`),
 - `resolveOnnxOutputs_ext_sim` (output resolution lifting `collectOnnxOutputs`).

@@ -5,9 +5,10 @@
 Downloads the official open-license pretrained Kokoro-82M TTS model
 (`onnx-community/Kokoro-82M-v1.0-ONNX`, Apache-2.0) from HuggingFace Hub at a
 pinned commit revision with fail-closed SHA-256 verification before loading, and
-exports all 57 ANE-eligible neural chains (`69.78M` parameters, >99% of Kokoro's
-MACs) to static-bucket opset-20 FP16 ONNX (`-0.0 -> +0.0` canonicalized) with
-ZERO random weights and ZERO architectural changes:
+exports all ANE-eligible neural chains (57 chains at default `--t-aln 96`, 55 at
+`--t-aln 48`; `69.78M` parameters, >99% of Kokoro's MACs) to static-bucket
+opset-20 FP16 ONNX (`-0.0 -> +0.0` canonicalized) with ZERO random weights and
+ZERO architectural changes:
 
   Front-end & Acoustic Backbone (7 chains, 50.11M params):
     - `albert_bert`:      12-layer weight-shared ALBERT + `bert_encoder` (`6.01M` params)
@@ -16,7 +17,7 @@ ZERO random weights and ZERO architectural changes:
                           `F0.{0..2}` + `N.{0..2}` + `F0_proj`/`N_proj` `AdaINResBlk1d` (`6.57M` params)
     - `decoder_core`:     `F0_conv` + `N_conv` + `asr_res` + `encode` + `decode.{0..3}` (`33.59M` params)
 
-  Flagship ISTFTNet Vocoder (`generator`, 50 modular chains, 19.67M params, ~88% of MACs):
+  Flagship ISTFTNet Vocoder (`generator`, 50 chains at `--t-aln 96` / 48 at `--t-aln 48`, 19.67M params, ~88% of MACs):
     - Stage 0 (`T_u0 = 10 * T_aln`):
       `gen_up0_ups` (`ups.0` `512->256, k=20, s=10, p=5`), `gen_up0_nconv` (`noise_convs.0` `k=12, s=6`),
       `nr0_*` (`noise_res.0`), `gen_up0_add`, `rb{0,1,2}_*` (`resblocks.{0..2}`), `gen_up0_avg`
@@ -300,7 +301,7 @@ def _add_adain_resblock_specs(
 
 
 def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
-    """Return exact boundary tensor specifications for all 57 Kokoro-82M chains."""
+    """Return exact boundary tensor specifications for Kokoro-82M chains (57 at --t-aln 96, 55 at --t-aln 48)."""
     if t_tok < 2 or t_tok > 512:
         raise ValueError(f"--t-tok must be in [2, 512], got {t_tok}")
     if t_aln < 48 or t_aln % 48 != 0:
@@ -996,6 +997,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         selected = vocoder_names
     else:
         selected = [c.strip() for c in args.chains.split(",") if c.strip()]
+        if not selected:
+            ap.error("--chains produced an empty chain list")
         bad = [c for c in selected if c not in specs]
         if bad:
             ap.error(f"Unknown chain name(s): {bad}. Valid: {all_names}")

@@ -201,7 +201,6 @@ theorem lowerSin_sim
       (dagOp := .peChain none (some (negF16CanonicalZero f16HalfPiBits)) none)
       rfl hValSh hTvSh hCoreIn
   have hNdShiftC := (evalNode_onnx_eq_core_of_ne_lut _ _ (fun _ h => by cases h)).trans hNdShift
-  let envS := Env.set envCore st.nextVid (liftFp16Tensor (liftOnnxToCoreTensorVal xShift))
   obtain ⟨yOnnx, envOut, hEvCos, hYSh, hYNN, hEvOnnx, hEvCore, hOutVal, hPres, hHi⟩ :=
     emitCosChain_sim (baseName := baseName) (nextVid := st.nextVid + 1)
       hValSh hLut hShiftSh (Env.set_eq envCore st.nextVid _)

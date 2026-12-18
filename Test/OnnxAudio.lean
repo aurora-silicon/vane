@@ -27,10 +27,10 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 1. `Sin` & `Cos`: 4D, 3D, 2D covering `0, ±π/2, ±π, ±4π, ±8π` plus `Snake1d`
    activation pattern `x + (1/α) * Sin(α * x)^2`.
 2. `Pad(mode="reflect")`: 3D `[1, C, W]` (`pL=1, pR=0` & `pL=3, pR=2`), 4D `[1, C, H, W]`
-   H+W reflect, zero-pad identity, extreme FP16 magnitudes (`40000.0`, `65504.0`, subnormals),
+   H+W, H-only, and W-only reflect, zero-pad identity, extreme FP16 magnitudes (`40000.0`, `65504.0`, subnormals),
    plus fail-closed rejects (`pL >= W`, non-empty `constant_value`, opset 10).
 3. Dilated 1D `Conv`: small general path (`win=12, k=3, d=3`), `q % 32 == 0` fast blocked path
-   (`win=192, k=3, d=3` and `win=160/320, k=7, d=5`), H-transposed `9 ≤ K ≤ 16` (`k=11, d=3`),
+   (`win=192, k=3, d=3`, `win=160/320, k=7, d=5`, and `ChunkM` `cin * m = 640 > 512` at `C=32, q=640`), H-transposed `9 ≤ K ≤ 16` (`k=11, d=3`),
    depthwise `group = Cin`, `auto_pad = "SAME_UPPER"` / `"VALID"`, with & without bias, plus
    fail-closed rejects (`win % d != 0`, `pL % d != 0`, `stride = 2`, `k = 17`).
 4. Scalable `ConvTranspose1D`: constant-32 blocked-flatten fast path (`qConvX = 64, sx = 6` and
@@ -98,9 +98,13 @@ private def checkOnnxAudio0Ulp (label : String) (rawOnnx : ByteArray)
   let want := wantSurfs[0]!
   for tgt in #[Target.h16, Target.h17] do
     let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
-    let some (hwx0, info0) := unifiedChainStepHwx? chain 0
-      | throw s!"{label}/{tgt.name}: missing step 0 HWX"
-    let _ ← verifyHwxTasksWithFootprints hwx0 info0 true
+    let nSteps := unifiedChainStepCount chain
+    if nSteps == 0 then
+      throw s!"{label}/{tgt.name}: empty chain (0 stages)"
+    for s in [:nSteps] do
+      let some (hwx, info) := unifiedChainStepHwx? chain s
+        | throw s!"{label}/{tgt.name}: missing step {s} HWX"
+      let _ ← verifyHwxTasksWithFootprints hwx info true
     let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
     let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
     if gotSurfs.size != 1 then
@@ -244,6 +248,12 @@ private def testPadReflect (_ : Unit) : Except String Unit := do
     #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
   checkOnnxAudio0Ulp "pad_ref_4d_h" (pbWrapModel 17 g4h) #[[1, 4, 5, 6]] #[x4] [1, 4, 8, 6]
 
+  -- 4D W-only reflect (pT=0, pB=0, pL=2, pR=1 -> [1, 4, 5, 9])
+  let g4w := pbGraph "pad_ref_4d_w" #[pbVITyped "x" #[1, 4, 5, 6]] #[pbVITyped "y" #[1, 4, 5, 9]]
+    #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 2, 0, 0, 0, 1]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
+  checkOnnxAudio0Ulp "pad_ref_4d_w" (pbWrapModel 17 g4w) #[[1, 4, 5, 6]] #[x4] [1, 4, 5, 9]
+
   -- 4D zero-pad identity composed with Relu (trailing Pad(0), zero CoreIR nodes emitted)
   let g4z := pbGraph "pad_ref_4d_relu_zero" #[pbVITyped "x" #[1, 4, 5, 6]] #[pbVITyped "y" #[1, 4, 5, 6]]
     #[pbI64RawTensor "pads" #[8] #[0, 0, 0, 0, 0, 0, 0, 0]]
@@ -326,6 +336,11 @@ private def testDilatedConv1D (_ : Unit) : Except String Unit := do
   -- Depthwise group = Cin: [1, 8, 18], w=[8, 1, 3], d=3, p=[3, 3], group=8
   runDilatedConv1DCase "dw_g8_k3_d3" [1, 8, 18] [8, 1, 3] [1, 8, 18] true
     #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[3, 3], pbAttrInt "group" 8] 27
+
+  -- ChunkM runtime path (cin = 32, q = 640 => m = 20, cin * m = 640 > 512, chunkM = 16 -> chunks 16 + 4):
+  -- d=2, win=1280, k=3, cout=2 exercises emitDeinterleaveBlock32ChunkM across chunk seams on h16 & h17.
+  runDilatedConv1DCase "chunkm_c32_q640_k3_d2" [1, 32, 1280] [2, 32, 3] [1, 2, 1280] true
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[2], pbAttrInts "pads" #[2, 2]] 30
 
   -- auto_pad = SAME_UPPER and VALID
   runDilatedConv1DCase "same_upper_k3_d3" [1, 4, 18] [8, 4, 3] [1, 8, 18] true
