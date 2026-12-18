@@ -5104,6 +5104,908 @@ def lowerSliceExtended (opset : Int) (st : LowerState) (nd : OnnxNode) :
   else
     throw "lowerOnnxToCore: Slice expects 3..5 inputs, got 0"
 
+/-- Serialize an FP16 `TensorVal UInt16` to little-endian IEEE-754 binary16 bytes. -/
+def tensorValToFp16Bytes (tv : TensorVal UInt16) : ByteArray :=
+  wordsToFp16Bytes (Array.ofFn (n := shapeProd tv.shape) fun i => tv.data i)
+
+/-- Lower ONNX `LeakyRelu` (opset ≥ 6, optional FLOAT `alpha` default `0.01f`) into a single
+    CoreIR `.lut (.lut (.leakyRelu (Float16.f16ToFloat alphaH)))` node. -/
+def lowerLeakyRelu (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: LeakyRelu requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: LeakyRelu expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let alphaBits ← parseOnnxSingleF32AttrAux "LeakyRelu" "alpha" false 0x3c23d70a nd.attributes.toList
+  if !isF32BitsFinite alphaBits then
+    throw s!"lowerOnnxToCore: LeakyRelu alpha bits {alphaBits} must be finite"
+  let alphaH := canonicalZeroF16 (f32BitsToF16 alphaBits)
+  if !Float16.f16IsFinite alphaH then
+    throw s!"lowerOnnxToCore: LeakyRelu alpha bits {alphaBits} overflows finite FP16"
+  lowerUnshiftedLutOp "LeakyRelu" (.leakyRelu (Float16.f16ToFloat alphaH)) nextVid mp nd
+
+/-- Lower ONNX `Elu` (opset ≥ 6, optional FLOAT `alpha` default `1.0f`, finite `> 0`) into a
+    single CoreIR `.lut (.lut (.elu (Float16.f16ToFloat alphaH)))` node. -/
+def lowerElu (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: Elu requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Elu expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let alphaBits ← parseOnnxSingleF32AttrAux "Elu" "alpha" false 0x3f800000 nd.attributes.toList
+  if !isF32BitsFinitePos alphaBits then
+    throw s!"lowerOnnxToCore: Elu alpha bits {alphaBits} must be finite and > 0"
+  let alphaH := canonicalZeroF16 (f32BitsToF16 alphaBits)
+  if !isFinitePosF16 alphaH then
+    throw s!"lowerOnnxToCore: Elu alpha bits {alphaBits} is not finite strictly positive in FP16"
+  lowerUnshiftedLutOp "Elu" (.elu (Float16.f16ToFloat alphaH)) nextVid mp nd
+
+/-- Lower ONNX `Swish` (opset ≥ 24, optional FLOAT `alpha = 1.0f`) into a single CoreIR
+    `.lut (.lut .silu)` node. -/
+def lowerSwish (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 24 then
+    throw s!"lowerOnnxToCore: Swish requires opset >= 24, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Swish expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let alphaBits ← parseOnnxSingleF32AttrAux "Swish" "alpha" false 0x3f800000 nd.attributes.toList
+  if alphaBits != 0x3f800000 then
+    throw s!"lowerOnnxToCore: Swish unsupported alpha bits {alphaBits} (only 1.0f supported)"
+  lowerUnshiftedLutOp "Swish" .silu nextVid mp nd
+
+/-- Lower ONNX `Abs` (opset ≥ 6, 0 attributes) into a single CoreIR `.elemUnary .abs` node. -/
+def lowerAbs (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: Abs requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Abs expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Abs expects 0 attributes, got {nd.attributes.size}"
+  let outName := nd.outputs[0]!
+  checkOutFresh "Abs" mp outName
+  let (inVid, inShape) ← lookupActivation "Abs" mp nd.inputs[0]!
+  let coreSh ← validateCoreLutShape "Abs" inShape
+  let outVid := nextVid
+  let coreNode : IRNode CoreOp := {
+    name := if nd.name.isEmpty then outName else nd.name
+    op := .elemUnary .abs
+    inputs := #[inVid]
+    outputs := #[(outVid, { shape := coreSh.toArray, dtype := .fp16 })]
+  }
+  pure (nextVid + 1, (outName, outVid, inShape, false) :: mp, [coreNode])
+
+/-- Lower ONNX `Exp` (opset ≥ 6, 0 attributes) into a single CoreIR `.lut (.lut .exp)` node. -/
+def lowerExp (opset : Int) (nextVid : Nat) (mp : OnnxLowerMap) (nd : OnnxNode) :
+    Except String (Nat × OnnxLowerMap × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: Exp requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Exp expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: Exp expects 0 attributes, got {nd.attributes.size}"
+  lowerUnshiftedLutOp "Exp" .exp nextVid mp nd
+
+/-- Lower ONNX `PRelu` (opset ≥ 9, 2 inputs `[X, slope]`, unidirectional NumPy broadcast) into
+    the exact 5-node CoreIR sequence `const 0.0`, `Relu(X)`, `Min(X, 0.0)`, `Mul(slope, Min)`,
+    `Add(Relu, Mul)` matching `evalOnnxPReLU` bit-for-bit. -/
+def lowerPReLU (opset : Int) (st : LowerState) (nd : OnnxNode) :
+    Except String (LowerState × List (IRNode CoreOp)) := do
+  if opset < 9 then
+    throw s!"lowerOnnxToCore: PReLU requires opset >= 9, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: PReLU expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"lowerOnnxToCore: PReLU expects 0 attributes, got {nd.attributes.size}"
+  let xName := nd.inputs[0]!
+  let sName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let (stM, matNds) := materializeStaticToMp st sName
+  let (xVid, xShape) ← lookupActivation "PReLU" stM.mp xName
+  let (sVid, sShape, sIsConst) ← lookupAnyTensor "PReLU" stM.mp sName
+  if sShape.length > xShape.length || onnxBroadcastShape? xShape sShape != some xShape then
+    throw s!"lowerOnnxToCore: PReLU slope shape {sShape} is not unidirectionally broadcastable to {xShape}"
+  let coreSh ← validateCoreLutShape "PReLU" xShape
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let (nv1, sUseVid, slopePrepNds) ←
+    match logicalToDims? xShape with
+    | some _ =>
+      checkCoreBinaryBroadcast "PReLU" sShape coreSh coreSh
+      pure (stM.nextVid, sVid, [])
+    | none =>
+      let allSpecs := stM.constSpecs ++ stM.fp16Inits
+      let (nvS, s3Vid, s3Sh, sPrep) ←
+        liftBinaryOperand2D "PReLU" s!"{baseName}_slope" allSpecs stM.nextVid sName sVid sShape sIsConst
+      checkCoreBinaryBroadcast "PReLU" s3Sh coreSh coreSh
+      pure (nvS, s3Vid, sPrep)
+  let outTy : TensorType := { shape := coreSh.toArray, dtype := .fp16 }
+  let vZero := nv1
+  let vPos := nv1 + 1
+  let vNeg := nv1 + 2
+  let vScaled := nv1 + 3
+  let vOut := nv1 + 4
+  let zeroNd : IRNode CoreOp := {
+    name := s!"{baseName}_zero"
+    op := .const (.fp16 (wordsToFp16Bytes #[0x0000]))
+    inputs := #[]
+    outputs := #[(vZero, { shape := #[], dtype := .fp16 })]
+  }
+  let posNd : IRNode CoreOp := {
+    name := s!"{baseName}_relu"
+    op := .elemBinary .max
+    inputs := #[xVid, vZero]
+    outputs := #[(vPos, outTy)]
+  }
+  let negNd : IRNode CoreOp := {
+    name := s!"{baseName}_min"
+    op := .elemBinary .min
+    inputs := #[xVid, vZero]
+    outputs := #[(vNeg, outTy)]
+  }
+  let scaledNd : IRNode CoreOp := {
+    name := s!"{baseName}_mul"
+    op := .elemBinary .mul
+    inputs := #[sUseVid, vNeg]
+    outputs := #[(vScaled, outTy)]
+  }
+  let addNd : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .add
+    inputs := #[vPos, vScaled]
+    outputs := #[(vOut, outTy)]
+  }
+  pure ({ stM with nextVid := nv1 + 5, mp := (outName, vOut, xShape, false) :: stM.mp },
+    matNds ++ slopePrepNds ++ [zeroNd, posNd, negNd, scaledNd, addNd])
+
+/-- Lower ONNX `InstanceNormalization` (opset ≥ 6, 3 inputs `[X, scale, B]`, 4D `[1, C, H, W]`
+    or 3D `[1, C, W]`) into the exact 7-op spatial normalization core followed by channel-affine
+    `mul scale → add B`, matching `evalOnnxInstanceNorm` bit-for-bit. -/
+def lowerInstanceNorm (opset : Int) (st : LowerState) (nd : OnnxNode) :
+    Except String (LowerState × List (IRNode CoreOp)) := do
+  if opset < 6 then
+    throw s!"lowerOnnxToCore: InstanceNormalization requires opset >= 6, got {opset}"
+  if nd.inputs.size != 3 || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: InstanceNormalization expects 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let epsBits32 ← parseOnnxSingleF32AttrAux "InstanceNormalization" "epsilon" false 0x3727c5ac nd.attributes.toList
+  if !isF32BitsFinitePos epsBits32 then
+    throw s!"lowerOnnxToCore: InstanceNormalization epsilon bits {epsBits32} must be finite and > 0"
+  let epsBits := canonicalZeroF16 (f32BitsToF16 epsBits32)
+  if !Float16.f16IsFinite epsBits then
+    throw s!"lowerOnnxToCore: InstanceNormalization epsilon bits {epsBits32} overflows finite FP16"
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let biasName := nd.inputs[2]!
+  let outName := nd.outputs[0]!
+  let (xVid, xShape) ← lookupActivation "InstanceNormalization" st.mp xName
+  let some scaleTv := lookupStaticFp16TensorVal? st scaleName
+    | throw s!"lowerOnnxToCore: InstanceNormalization scale '{scaleName}' must be a static FP16 tensor"
+  let some biasTv := lookupStaticFp16TensorVal? st biasName
+    | throw s!"lowerOnnxToCore: InstanceNormalization B '{biasName}' must be a static FP16 tensor"
+  let (is3D, c, h, w) ←
+    match xShape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"lowerOnnxToCore: InstanceNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, h, w)
+    | [1, c, w] =>
+      if c == 0 || w == 0 || c > 65535 || w > 65535 then
+        throw s!"lowerOnnxToCore: InstanceNormalization 3D input dims out of range [1, {c}, {w}]"
+      pure (true, c, 1, w)
+    | other =>
+      throw s!"lowerOnnxToCore: InstanceNormalization expects 4D [1, C, H, W] or 3D [1, C, W] input, got {other}"
+  if scaleTv.shape != [c] then
+    throw s!"lowerOnnxToCore: InstanceNormalization scale shape {scaleTv.shape} != expected [{c}]"
+  if biasTv.shape != [c] then
+    throw s!"lowerOnnxToCore: InstanceNormalization B shape {biasTv.shape} != expected [{c}]"
+  checkUnshiftedGeneralLut "InstanceNormalization" (.rsqrt 0.0)
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let (nvWork, workVid, liftNds) :=
+    if is3D then
+      let x4Vid := st.nextVid
+      let liftNd : IRNode CoreOp := {
+        name := s!"{baseName}_x4d"
+        op := .reshape #[1, c, 1, w]
+        inputs := #[xVid]
+        outputs := #[(x4Vid, { shape := #[1, c, 1, w], dtype := .fp16 })]
+      }
+      (st.nextVid + 1, x4Vid, [liftNd])
+    else
+      (st.nextVid, xVid, [])
+  let (nvCore, vNorm4, core7Nds) :=
+    emitGroupNormCore7 baseName workVid [1, c, h, w] [1, c, 1, 1] #[2, 3] epsBits nvWork
+  let (nvNorm, vNorm, normNds) :=
+    if is3D then
+      let unliftVid := nvCore
+      let unliftNd : IRNode CoreOp := {
+        name := s!"{baseName}_unlift"
+        op := .reshape #[1, c, w]
+        inputs := #[vNorm4]
+        outputs := #[(unliftVid, { shape := #[1, c, w], dtype := .fp16 })]
+      }
+      (nvCore + 1, unliftVid, liftNds ++ core7Nds ++ [unliftNd])
+    else
+      (nvCore, vNorm4, liftNds ++ core7Nds)
+  let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
+  let outTy : TensorType := { shape := xShape.toArray, dtype := .fp16 }
+  let vScale := nvNorm
+  let vBias := nvNorm + 1
+  let vScaled := nvNorm + 2
+  let vOut := nvNorm + 3
+  let scaleConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_scale_c"
+    op := .const (.fp16 (tensorValToFp16Bytes scaleTv))
+    inputs := #[]
+    outputs := #[(vScale, { shape := paramShape, dtype := .fp16 })]
+  }
+  let biasConstNd : IRNode CoreOp := {
+    name := s!"{baseName}_bias_c"
+    op := .const (.fp16 (tensorValToFp16Bytes biasTv))
+    inputs := #[]
+    outputs := #[(vBias, { shape := paramShape, dtype := .fp16 })]
+  }
+  let scaleNd : IRNode CoreOp := {
+    name := s!"{baseName}_scale"
+    op := .elemBinary .mul
+    inputs := #[vNorm, vScale]
+    outputs := #[(vScaled, outTy)]
+  }
+  let biasNd : IRNode CoreOp := {
+    name := baseName
+    op := .elemBinary .add
+    inputs := #[vScaled, vBias]
+    outputs := #[(vOut, outTy)]
+  }
+  pure ({ st with nextVid := nvNorm + 4, mp := (outName, vOut, xShape, false) :: st.mp },
+    normNds ++ [scaleConstNd, biasConstNd, scaleNd, biasNd])
+
+/-- Emit cascaded `2×` nearest-neighbor `CoreOp.phaseConv` stages matching
+    `runResizeNearestStages` bit-for-bit. -/
+def emitResizeNearestStages (baseName : String) (is3D : Bool) (c : Nat) :
+    Nat → Nat → Nat → Nat → Nat → ValueId → Nat →
+    Except String (Nat × ValueId × List Nat × List (IRNode CoreOp))
+  | 0, 0, 0, hCur, wCur, curVid, nv =>
+    let curSh := if is3D then [1, c, wCur] else [1, c, hCur, wCur]
+    .ok (nv, curVid, curSh, [])
+  | 0, _, _, _, _, _, _ =>
+    .error "lowerOnnxToCore: Resize nearest stage fuel exhausted"
+  | fuel + 1, ky, kx, hCur, wCur, curVid, nv => do
+    if ky == 0 && kx == 0 then
+      let curSh := if is3D then [1, c, wCur] else [1, c, hCur, wCur]
+      pure (nv, curVid, curSh, [])
+    else
+      let vy := if ky > 0 then 2 else 1
+      let hx := if kx > 0 then 2 else 1
+      let outH := hCur * vy
+      let outW := wCur * hx
+      if (is3D && outW > 65535) || (!is3D && (outH > 65535 || outW > 65535)) then
+        throw s!"lowerOnnxToCore: Resize nearest stage output dims ({outH}, {outW}) exceed 65535"
+      let outSh : List Nat := if is3D then [1, c, outW] else [1, c, outH, outW]
+      let wTv := mkResizeNearestWeight c hx vy
+      let wVid := nv
+      let outVid := nv + 1
+      let stageIdx := max ky kx
+      let wNd : IRNode CoreOp := {
+        name := s!"{baseName}_nr_w_{stageIdx}"
+        op := .const (.fp16 (tensorValToFp16Bytes wTv))
+        inputs := #[]
+        outputs := #[(wVid, { shape := wTv.shape.toArray, dtype := .fp16 })]
+      }
+      let pcNd : IRNode CoreOp := {
+        name := s!"{baseName}_nr_{stageIdx}"
+        op := .phaseConv 1 3 1 1 #[0, 1, 0, 1] c hx vy false false .none
+        inputs := #[curVid, wVid]
+        outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+      }
+      let (nvNext, finVid, finSh, restNds) ←
+        emitResizeNearestStages baseName is3D c fuel
+          (if ky > 0 then ky - 1 else 0) (if kx > 0 then kx - 1 else 0)
+          outH outW outVid (nv + 2)
+      pure (nvNext, finVid, finSh, wNd :: pcNd :: restNds)
+
+/-- Lower ONNX `Resize` (opset ≥ 11, 4D `[1, C, H, W]` or 3D `[1, C, W]`, `mode ∈ {"nearest",
+    "linear"}`, static `FLOAT32`/`FP16` `scales` or static `INT64` `sizes`) into zero-copy
+    identity or exact `CoreOp.phaseConv` stages matching `evalOnnxResize` bit-for-bit. -/
+def lowerResize (opset : Int) (st : LowerState) (nd : OnnxNode) :
+    Except String (LowerState × List (IRNode CoreOp)) := do
+  if opset < 11 then
+    throw s!"lowerOnnxToCore: Resize requires opset >= 11, got {opset}"
+  if (nd.inputs.size != 3 && nd.inputs.size != 4) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: Resize expects 3 or 4 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxResizeAttrsAux {} nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let roiName := nd.inputs[1]!
+  let scalesName := nd.inputs[2]!
+  let sizesName := if nd.inputs.size == 4 then nd.inputs[3]! else ""
+  let outName := nd.outputs[0]!
+  if !isEmptyResizeRoi st.f32Inits roiName then
+    throw s!"lowerOnnxToCore: Resize non-empty roi '{roiName}' is unsupported"
+  let scalesName? : Option String := if scalesName.isEmpty then none else some scalesName
+  let sizesName? : Option String := if sizesName.isEmpty then none else some sizesName
+  if scalesName?.isSome == sizesName?.isSome then
+    throw "lowerOnnxToCore: Resize requires exactly one of 'scales' or 'sizes'"
+  let (xVid, xShape) ← lookupActivation "Resize" st.mp xName
+  let (is3D, c, h, w) ←
+    match xShape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"lowerOnnxToCore: Resize 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, h, w)
+    | [1, c, w] =>
+      if c == 0 || w == 0 || c > 65535 || w > 65535 then
+        throw s!"lowerOnnxToCore: Resize 3D input dims out of range [1, {c}, {w}]"
+      pure (true, c, 1, w)
+    | other =>
+      throw s!"lowerOnnxToCore: Resize expects 4D [1, C, H, W] or 3D [1, C, W] input, got {other}"
+  let localEnv : OnnxValEnv :=
+    match scalesName? with
+    | some sName =>
+      match lookupStaticFp16TensorVal? st sName with
+      | some tv => [(sName, tv)]
+      | none => []
+    | none => []
+  let (ky, kx) ← resolveOnnxResizeScaleExps (st.toEvalState localEnv) is3D c h w scalesName? sizesName?
+  let sy := 1 <<< ky
+  let sx := 1 <<< kx
+  if h * sy > 65535 || w * sx > 65535 then
+    throw s!"lowerOnnxToCore: Resize output spatial dims ({h * sy}, {w * sx}) exceed 65535"
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  if ky == 0 && kx == 0 then
+    pure ({ st with mp := (outName, xVid, xShape, false) :: st.mp }, [])
+  else if attrs.mode == "nearest" then
+    let coordNearestOk : Bool :=
+      ((attrs.coordMode == "half_pixel" || attrs.coordMode == "pytorch_half_pixel") &&
+       (attrs.nearestMode == "round_prefer_floor" || attrs.nearestMode == "round_prefer_ceil")) ||
+      (attrs.coordMode == "asymmetric" && attrs.nearestMode == "floor") ||
+      (attrs.coordMode == "asymmetric" && attrs.nearestMode == "round_prefer_floor" && ky <= 1 && kx <= 1)
+    if !coordNearestOk then
+      throw s!"lowerOnnxToCore: Resize nearest unsupported combination coord='{attrs.coordMode}' nearest='{attrs.nearestMode}' scales=({sy}, {sx})"
+    let (nv1, finVid, finSh, stageNds) ←
+      emitResizeNearestStages baseName is3D c (max ky kx) ky kx h w xVid st.nextVid
+    pure ({ st with nextVid := nv1, mp := (outName, finVid, finSh, false) :: st.mp }, stageNds)
+  else
+    if ky > 1 || kx > 1 then
+      throw s!"lowerOnnxToCore: Resize linear requires spatial scales in [1, 2], got ({sy}, {sx})"
+    let isAsym := attrs.coordMode == "asymmetric"
+    let kh := if sy == 2 then 3 else 1
+    let pt := if sy == 2 then 1 else 0
+    let kw := if sx == 2 then 3 else 1
+    let pl := if sx == 2 then 1 else 0
+    let wPhase := mkResizeLinearWeight c sx sy isAsym
+    let outSh : List Nat := if is3D then [1, c, w * sx] else [1, c, h * sy, w * sx]
+    let wVid := st.nextVid
+    let outVid := st.nextVid + 1
+    let wNd : IRNode CoreOp := {
+      name := s!"{baseName}_lin_w"
+      op := .const (.fp16 (tensorValToFp16Bytes wPhase))
+      inputs := #[]
+      outputs := #[(wVid, { shape := wPhase.shape.toArray, dtype := .fp16 })]
+    }
+    let pcNd : IRNode CoreOp := {
+      name := baseName
+      op := .phaseConv kh kw 1 1 #[pt, pl, pt, pl] c sx sy true false .none
+      inputs := #[xVid, wVid]
+      outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+    }
+    pure ({ st with nextVid := st.nextVid + 2, mp := (outName, outVid, outSh, false) :: st.mp },
+      [wNd, pcNd])
+
+/-- Validate 2D `ConvTranspose` attributes and extract `(sy, sx, opY, opX, padY?, padX?,
+    outShapeY?, outShapeX?)`. -/
+def validateConvTranspose2DAttrs (attrs : OnnxConvTransposeAttrs)
+    (cin cout kH kW groups : Nat) (bTv? : Option (TensorVal UInt16)) :
+    Except String (Nat × Nat × Nat × Nat × Option (Nat × Nat) × Option (Nat × Nat) ×
+      Option Nat × Option Nat) :=
+  (match attrs.kernelShape? with
+   | none => Except.ok ()
+   | some ks =>
+     match ks.toList with
+     | [khA, kwA] =>
+       if khA != (kH : Int) || kwA != (kW : Int) then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 2D kernel_shape [{khA}, {kwA}] != [{kH}, {kW}]"
+       else Except.ok ()
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 2D kernel_shape expected 2 ints, got {ks.size}") >>= fun () =>
+  (match attrs.dilations? with
+   | none => Except.ok ()
+   | some ds =>
+     match ds.toList with
+     | [1, 1] => Except.ok ()
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 2D unsupported dilations {ds.toList} (only [1, 1] supported)") >>= fun () =>
+  (if cout == 0 || cout > 65535 then
+     Except.error s!"lowerOnnxToCore: ConvTranspose 2D output channels {cout} out of range 1..65535"
+   else Except.ok ()) >>= fun () =>
+  (if !(groups == 1 || (groups == cin && cout == cin)) then
+     Except.error s!"lowerOnnxToCore: ConvTranspose 2D unsupported group={groups} for cin={cin} cout={cout}"
+   else Except.ok ()) >>= fun () =>
+  (match bTv? with
+   | none => Except.ok ()
+   | some b =>
+     if b.shape != [cout] then
+       Except.error s!"lowerOnnxToCore: ConvTranspose 2D bias shape {b.shape} != [{cout}]"
+     else Except.ok ()) >>= fun () =>
+  (match attrs.strides? with
+   | none => Except.ok (1, 1)
+   | some st =>
+     match st.toList with
+     | [s0, s1] =>
+       if (s0 != 1 && s0 != 2) || (s1 != 1 && s1 != 2) then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 2D unsupported strides [{s0}, {s1}] (only 1 or 2 supported)"
+       else Except.ok (s0.toNat, s1.toNat)
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 2D strides expected 2 ints, got {st.size}") >>= fun (sy, sx) =>
+  (match attrs.outputPadding? with
+   | none => Except.ok (0, 0)
+   | some op =>
+     match op.toList with
+     | [o0, o1] =>
+       if o0 < 0 || o1 < 0 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 2D negative output_padding [{o0}, {o1}]"
+       else Except.ok (o0.toNat, o1.toNat)
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 2D output_padding expected 2 ints, got {op.size}") >>= fun (opY, opX) =>
+  (match attrs.pads? with
+   | none => Except.ok (none, none)
+   | some ps =>
+     match ps.toList with
+     | [pt, pl, pb, pr] =>
+       if pt < 0 || pl < 0 || pb < 0 || pr < 0 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 2D negative pads [{pt}, {pl}, {pb}, {pr}]"
+       else Except.ok (some (pt.toNat, pb.toNat), some (pl.toNat, pr.toNat))
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 2D pads expected 4 ints, got {ps.size}") >>= fun (padY?, padX?) =>
+  (match attrs.outputShape? with
+   | none => Except.ok (none, none)
+   | some os =>
+     match os.toList with
+     | [oh, ow] =>
+       if oh <= 0 || ow <= 0 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 2D non-positive output_shape [{oh}, {ow}]"
+       else Except.ok (some oh.toNat, some ow.toNat)
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 2D output_shape expected 2 ints, got {os.size}") >>= fun (outShapeY?, outShapeX?) =>
+  Except.ok (sy, sx, opY, opX, padY?, padX?, outShapeY?, outShapeX?)
+
+/-- Lower ONNX 2D `ConvTranspose` (`[1, Cin, Hin, Win]`, weight `[Cin, Cout/g, kH, kW]`, optional
+    bias `[Cout]`) into exact polyphase `CoreOp.phaseConv` (+ optional trailing `.slice`),
+    matching `evalOnnxConvTranspose2D` bit-for-bit. -/
+def lowerConvTranspose2D (baseName : String) (attrs : OnnxConvTransposeAttrs)
+    (xVid : ValueId) (xShape : List Nat) (wTv : TensorVal UInt16) (bTv? : Option (TensorVal UInt16))
+    (nextVid : Nat) : Except String (Nat × ValueId × List Nat × List (IRNode CoreOp)) := do
+  match xShape, wTv.shape with
+  | [1, cin, hin, win], [cinW, coutPerG, kH, kW] =>
+    if cin == 0 || hin == 0 || win == 0 || cinW == 0 || coutPerG == 0 || kH == 0 || kW == 0 then
+      throw s!"lowerOnnxToCore: ConvTranspose 2D non-positive dims x={xShape} w={wTv.shape}"
+    if cin > 65535 || hin > 65535 || win > 65535 then
+      throw s!"lowerOnnxToCore: ConvTranspose 2D input dims exceed 65535 x={xShape}"
+    if cinW != cin then
+      throw s!"lowerOnnxToCore: ConvTranspose 2D weight dim 0 ({cinW}) != input channels ({cin})"
+    let groups := attrs.group?.getD 1
+    let cout := coutPerG * groups
+    let (sy, sx, opY, opX, padY?, padX?, outShapeY?, outShapeX?) ←
+      validateConvTranspose2DAttrs attrs cin cout kH kW groups bTv?
+    let (outH, pT_orig, _) ← resolveOnnxConvTransposeAxisGeom "H" attrs.autoPad hin kH sy opY padY? outShapeY?
+    let (outW, pL_orig, _) ← resolveOnnxConvTransposeAxisGeom "W" attrs.autoPad win kW sx opX padX? outShapeX?
+    if outH > 65535 || outW > 65535 then
+      throw s!"lowerOnnxToCore: ConvTranspose 2D output dims ({outH}, {outW}) exceed 65535"
+    let (kFy, pTF, pBF, qConvY) ← resolveConvTransposePolyphaseAxis "H" hin kH sy pT_orig outH 16
+    let (kFx0, pLF0, pRF0, qConvX) ← resolveConvTransposePolyphaseAxis "W" win kW sx pL_orig outW 8
+    let isDw := groups == cin && cout == cin && cin > 1
+    let (kFx, pLF, pRF) :=
+      if isDw && kFy == 1 && kFx0 == 1 then (3, 1, 1) else (kFx0, pLF0, pRF0)
+    let cinWPhase := if isDw then 1 else cin
+    let wPhase := mkConvTranspose2DPhaseWeight cout cinWPhase kH kW sy sx pT_orig pL_orig kFy kFx pTF pLF isDw wTv
+    let bPhase? := bTv?.map (expandConvTransposeBias cout (sy * sx))
+    let phaseH := qConvY * sy
+    let phaseW := qConvX * sx
+    let wVid := nextVid
+    let wNd : IRNode CoreOp := {
+      name := s!"{baseName}_w"
+      op := .const (.fp16 (tensorValToFp16Bytes wPhase))
+      inputs := #[]
+      outputs := #[(wVid, { shape := wPhase.shape.toArray, dtype := .fp16 })]
+    }
+    let (nv1, pcIns, wbNds) :=
+      match bPhase? with
+      | none => (nextVid + 1, #[xVid, wVid], [wNd])
+      | some bPhase =>
+        let bVid := nextVid + 1
+        let bNd : IRNode CoreOp := {
+          name := s!"{baseName}_b"
+          op := .const (.fp16 (tensorValToFp16Bytes bPhase))
+          inputs := #[]
+          outputs := #[(bVid, { shape := bPhase.shape.toArray, dtype := .fp16 })]
+        }
+        (nextVid + 2, #[xVid, wVid, bVid], [wNd, bNd])
+    let fullVid := nv1
+    let pcNd : IRNode CoreOp := {
+      name := if phaseH == outH && phaseW == outW then baseName else s!"{baseName}_pc"
+      op := .phaseConv kFy kFx 1 1 #[pTF, pLF, pBF, pRF] groups sx sy false bPhase?.isSome .none
+      inputs := pcIns
+      outputs := #[(fullVid, { shape := #[1, cout, phaseH, phaseW], dtype := .fp16 })]
+    }
+    if phaseH == outH && phaseW == outW then
+      pure (nv1 + 1, fullVid, [1, cout, outH, outW], wbNds ++ [pcNd])
+    else
+      let outVid := nv1 + 1
+      let slNd : IRNode CoreOp := {
+        name := baseName
+        op := .slice #[0, 0, 0, 0] #[1, cout, outH, outW] #[1, 1, 1, 1]
+        inputs := #[fullVid]
+        outputs := #[(outVid, { shape := #[1, cout, outH, outW], dtype := .fp16 })]
+      }
+      pure (nv1 + 2, outVid, [1, cout, outH, outW], wbNds ++ [pcNd, slNd])
+  | _, _ =>
+    throw s!"lowerOnnxToCore: ConvTranspose 2D expects 4D input and weight, got x={xShape} w={wTv.shape}"
+
+/-- Validate 1D `ConvTranspose` attributes and extract `(sx, opX, padX?, outShapeX?)`. -/
+def validateConvTranspose1DAttrs (attrs : OnnxConvTransposeAttrs)
+    (cin cout kW groups : Nat) (bTv? : Option (TensorVal UInt16)) :
+    Except String (Nat × Nat × Option (Nat × Nat) × Option Nat) :=
+  (match attrs.kernelShape? with
+   | none => Except.ok ()
+   | some ks =>
+     match ks.toList with
+     | [kwA] =>
+       if kwA != (kW : Int) then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 1D kernel_shape [{kwA}] != [{kW}]"
+       else Except.ok ()
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 1D kernel_shape expected 1 int, got {ks.size}") >>= fun () =>
+  (match attrs.dilations? with
+   | none => Except.ok ()
+   | some ds =>
+     match ds.toList with
+     | [1] => Except.ok ()
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 1D unsupported dilations {ds.toList} (only [1] supported)") >>= fun () =>
+  (if cout == 0 || cout > 65535 then
+     Except.error s!"lowerOnnxToCore: ConvTranspose 1D output channels {cout} out of range 1..65535"
+   else Except.ok ()) >>= fun () =>
+  (if !(groups == 1 || (groups == cin && cout == cin)) then
+     Except.error s!"lowerOnnxToCore: ConvTranspose 1D unsupported group={groups} for cin={cin} cout={cout}"
+   else Except.ok ()) >>= fun () =>
+  (match bTv? with
+   | none => Except.ok ()
+   | some b =>
+     if b.shape != [cout] then
+       Except.error s!"lowerOnnxToCore: ConvTranspose 1D bias shape {b.shape} != [{cout}]"
+     else Except.ok ()) >>= fun () =>
+  (match attrs.strides? with
+   | none => Except.ok 1
+   | some st =>
+     match st.toList with
+     | [s0] =>
+       if s0 <= 0 || s0 > 128 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 1D unsupported stride [{s0}] (expected 1..128)"
+       else Except.ok s0.toNat
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 1D strides expected 1 int, got {st.size}") >>= fun sx =>
+  (match attrs.outputPadding? with
+   | none => Except.ok 0
+   | some op =>
+     match op.toList with
+     | [o0] =>
+       if o0 < 0 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 1D negative output_padding [{o0}]"
+       else Except.ok o0.toNat
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 1D output_padding expected 1 int, got {op.size}") >>= fun opX =>
+  (match attrs.pads? with
+   | none => Except.ok none
+   | some ps =>
+     match ps.toList with
+     | [pl, pr] =>
+       if pl < 0 || pr < 0 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 1D negative pads [{pl}, {pr}]"
+       else Except.ok (some (pl.toNat, pr.toNat))
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 1D pads expected 2 ints, got {ps.size}") >>= fun padX? =>
+  (match attrs.outputShape? with
+   | none => Except.ok none
+   | some os =>
+     match os.toList with
+     | [ow] =>
+       if ow <= 0 then
+         Except.error s!"lowerOnnxToCore: ConvTranspose 1D non-positive output_shape [{ow}]"
+       else Except.ok (some ow.toNat)
+     | _ => Except.error s!"lowerOnnxToCore: ConvTranspose 1D output_shape expected 1 int, got {os.size}") >>= fun outShapeX? =>
+  Except.ok (sx, opX, padX?, outShapeX?)
+
+/-- Lower ONNX 1D `ConvTranspose` (`[1, Cin, Win]`, weight `[Cin, Cout/g, kW]`, optional bias
+    `[Cout]`) across all 3 polyphase branches (`sx ∈ {1, 2}` with `kFx ≤ 8`, `sx ∈ {1, 2}` with
+    `9 ≤ kFx ≤ 16`, and dense `3 ≤ sx ≤ 128`), matching `evalOnnxConvTranspose1D` bit-for-bit. -/
+def lowerConvTranspose1D (baseName : String) (attrs : OnnxConvTransposeAttrs)
+    (xVid : ValueId) (xShape : List Nat) (wTv : TensorVal UInt16) (bTv? : Option (TensorVal UInt16))
+    (nextVid : Nat) : Except String (Nat × ValueId × List Nat × List (IRNode CoreOp)) := do
+  match xShape, wTv.shape with
+  | [1, cin, win], [cinW, coutPerG, kW] =>
+    if cin == 0 || win == 0 || cinW == 0 || coutPerG == 0 || kW == 0 then
+      throw s!"lowerOnnxToCore: ConvTranspose 1D non-positive dims x={xShape} w={wTv.shape}"
+    if cin > 65535 || win > 65535 then
+      throw s!"lowerOnnxToCore: ConvTranspose 1D input dims exceed 65535 x={xShape}"
+    if cinW != cin then
+      throw s!"lowerOnnxToCore: ConvTranspose 1D weight dim 0 ({cinW}) != input channels ({cin})"
+    let groups := attrs.group?.getD 1
+    let cout := coutPerG * groups
+    let (sx, opX, padX?, outShapeX?) ←
+      validateConvTranspose1DAttrs attrs cin cout kW groups bTv?
+    let (outW, pL_orig, _) ← resolveOnnxConvTransposeAxisGeom "W" attrs.autoPad win kW sx opX padX? outShapeX?
+    if outW > 65535 then
+      throw s!"lowerOnnxToCore: ConvTranspose 1D output width {outW} exceeds 65535"
+    let (kFx0, pLF0, pRF0, qConvX) ← resolveConvTransposePolyphaseAxis "W" win kW sx pL_orig outW 16
+    let isDw := groups == cin && cout == cin && cin > 1
+    if sx == 1 || sx == 2 then
+      let (kFx, pLF, pRF) := if isDw && kFx0 == 1 then (3, 1, 1) else (kFx0, pLF0, pRF0)
+      let cinWPhase := if isDw then 1 else cin
+      let bPhase? := bTv?.map (expandConvTransposeBias cout sx)
+      let phaseW := qConvX * sx
+      if kFx <= 8 then
+        let wPhase := mkConvTranspose1DPhaseWeight cout cinWPhase kW sx pL_orig kFx pLF isDw false wTv
+        let wVid := nextVid
+        let wNd : IRNode CoreOp := {
+          name := s!"{baseName}_w"
+          op := .const (.fp16 (tensorValToFp16Bytes wPhase))
+          inputs := #[]
+          outputs := #[(wVid, { shape := wPhase.shape.toArray, dtype := .fp16 })]
+        }
+        let (nv1, pcIns, wbNds) :=
+          match bPhase? with
+          | none => (nextVid + 1, #[xVid, wVid], [wNd])
+          | some bPhase =>
+            let bVid := nextVid + 1
+            let bNd : IRNode CoreOp := {
+              name := s!"{baseName}_b"
+              op := .const (.fp16 (tensorValToFp16Bytes bPhase))
+              inputs := #[]
+              outputs := #[(bVid, { shape := bPhase.shape.toArray, dtype := .fp16 })]
+            }
+            (nextVid + 2, #[xVid, wVid, bVid], [wNd, bNd])
+        let fullVid := nv1
+        let pcNd : IRNode CoreOp := {
+          name := if phaseW == outW then baseName else s!"{baseName}_pc"
+          op := .phaseConv 1 kFx 1 1 #[0, pLF, 0, pRF] groups sx 1 false bPhase?.isSome .none
+          inputs := pcIns
+          outputs := #[(fullVid, { shape := #[1, cout, phaseW], dtype := .fp16 })]
+        }
+        if phaseW == outW then
+          pure (nv1 + 1, fullVid, [1, cout, outW], wbNds ++ [pcNd])
+        else
+          let outVid := nv1 + 1
+          let slNd : IRNode CoreOp := {
+            name := baseName
+            op := .slice #[0, 0, 0] #[1, cout, outW] #[1, 1, 1]
+            inputs := #[fullVid]
+            outputs := #[(outVid, { shape := #[1, cout, outW], dtype := .fp16 })]
+          }
+          pure (nv1 + 2, outVid, [1, cout, outW], wbNds ++ [pcNd, slNd])
+      else
+        let x4Vid := nextVid
+        let xTVid := nextVid + 1
+        let x4Nd : IRNode CoreOp := {
+          name := s!"{baseName}_x4"
+          op := .reshape #[1, cin, 1, win]
+          inputs := #[xVid]
+          outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+        }
+        let xTNd : IRNode CoreOp := {
+          name := s!"{baseName}_xt"
+          op := .transpose #[0, 1, 3, 2]
+          inputs := #[x4Vid]
+          outputs := #[(xTVid, { shape := #[1, cin, win, 1], dtype := .fp16 })]
+        }
+        let wPhase := mkConvTranspose1DPhaseWeight cout cinWPhase kW sx pL_orig kFx pLF isDw true wTv
+        let wVid := nextVid + 2
+        let wNd : IRNode CoreOp := {
+          name := s!"{baseName}_w"
+          op := .const (.fp16 (tensorValToFp16Bytes wPhase))
+          inputs := #[]
+          outputs := #[(wVid, { shape := wPhase.shape.toArray, dtype := .fp16 })]
+        }
+        let (nv1, pcIns, wbNds) :=
+          match bPhase? with
+          | none => (nextVid + 3, #[xTVid, wVid], [x4Nd, xTNd, wNd])
+          | some bPhase =>
+            let bVid := nextVid + 3
+            let bNd : IRNode CoreOp := {
+              name := s!"{baseName}_b"
+              op := .const (.fp16 (tensorValToFp16Bytes bPhase))
+              inputs := #[]
+              outputs := #[(bVid, { shape := bPhase.shape.toArray, dtype := .fp16 })]
+            }
+            (nextVid + 4, #[xTVid, wVid, bVid], [x4Nd, xTNd, wNd, bNd])
+        let yTFullVid := nv1
+        let pcNd : IRNode CoreOp := {
+          name := s!"{baseName}_pc"
+          op := .phaseConv kFx 1 1 1 #[pLF, 0, pRF, 0] groups 1 sx false bPhase?.isSome .none
+          inputs := pcIns
+          outputs := #[(yTFullVid, { shape := #[1, cout, phaseW, 1], dtype := .fp16 })]
+        }
+        let (nv2, yTSlVid, slNds) :=
+          if phaseW == outW then
+            (nv1 + 1, yTFullVid, [])
+          else
+            let sVid := nv1 + 1
+            let sNd : IRNode CoreOp := {
+              name := s!"{baseName}_hsl"
+              op := .slice #[0, 0, 0, 0] #[1, cout, outW, 1] #[1, 1, 1, 1]
+              inputs := #[yTFullVid]
+              outputs := #[(sVid, { shape := #[1, cout, outW, 1], dtype := .fp16 })]
+            }
+            (nv1 + 2, sVid, [sNd])
+        let y4Vid := nv2
+        let y3Vid := nv2 + 1
+        let y4Nd : IRNode CoreOp := {
+          name := s!"{baseName}_yt"
+          op := .transpose #[0, 1, 3, 2]
+          inputs := #[yTSlVid]
+          outputs := #[(y4Vid, { shape := #[1, cout, 1, outW], dtype := .fp16 })]
+        }
+        let y3Nd : IRNode CoreOp := {
+          name := baseName
+          op := .reshape #[1, cout, outW]
+          inputs := #[y4Vid]
+          outputs := #[(y3Vid, { shape := #[1, cout, outW], dtype := .fp16 })]
+        }
+        pure (nv2 + 2, y3Vid, [1, cout, outW], wbNds ++ [pcNd] ++ slNds ++ [y4Nd, y3Nd])
+    else
+      if groups != 1 then
+        throw s!"lowerOnnxToCore: ConvTranspose 1D stride={sx} > 2 requires group=1, got {groups}"
+      let coutExp := cout * sx
+      if coutExp > 65535 then
+        throw s!"lowerOnnxToCore: ConvTranspose 1D expanded channels {coutExp} exceed 65535"
+      let x4Vid := nextVid
+      let x4Nd : IRNode CoreOp := {
+        name := s!"{baseName}_x4"
+        op := .reshape #[1, cin, 1, win]
+        inputs := #[xVid]
+        outputs := #[(x4Vid, { shape := #[1, cin, 1, win], dtype := .fp16 })]
+      }
+      let bExp? := bTv?.map (expandConvTransposeBias cout sx)
+      let (nvConv, yConv4Vid, convNds) :=
+        if kFx0 <= 8 then
+          let wExp := mkConvTranspose1DPhaseWeight cout cin kW sx pL_orig kFx0 pLF0 false false wTv
+          let wVid := nextVid + 1
+          let wNd : IRNode CoreOp := {
+            name := s!"{baseName}_w"
+            op := .const (.fp16 (tensorValToFp16Bytes wExp))
+            inputs := #[]
+            outputs := #[(wVid, { shape := wExp.shape.toArray, dtype := .fp16 })]
+          }
+          let (nvW, cIns, wbNds) :=
+            match bExp? with
+            | none => (nextVid + 2, #[x4Vid, wVid], [x4Nd, wNd])
+            | some bExp =>
+              let bVid := nextVid + 2
+              let bNd : IRNode CoreOp := {
+                name := s!"{baseName}_b"
+                op := .const (.fp16 (tensorValToFp16Bytes bExp))
+                inputs := #[]
+                outputs := #[(bVid, { shape := bExp.shape.toArray, dtype := .fp16 })]
+              }
+              (nextVid + 3, #[x4Vid, wVid, bVid], [x4Nd, wNd, bNd])
+          let cVid := nvW
+          let cNd : IRNode CoreOp := {
+            name := s!"{baseName}_conv"
+            op := .conv 1 kFx0 1 1 #[0, pLF0, 0, pRF0] 1 bExp?.isSome .none
+            inputs := cIns
+            outputs := #[(cVid, { shape := #[1, coutExp, 1, qConvX], dtype := .fp16 })]
+          }
+          (nvW + 1, cVid, wbNds ++ [cNd])
+        else
+          let xTVid := nextVid + 1
+          let xTNd : IRNode CoreOp := {
+            name := s!"{baseName}_xt"
+            op := .transpose #[0, 1, 3, 2]
+            inputs := #[x4Vid]
+            outputs := #[(xTVid, { shape := #[1, cin, win, 1], dtype := .fp16 })]
+          }
+          let wExp := mkConvTranspose1DPhaseWeight cout cin kW sx pL_orig kFx0 pLF0 false true wTv
+          let wVid := nextVid + 2
+          let wNd : IRNode CoreOp := {
+            name := s!"{baseName}_w"
+            op := .const (.fp16 (tensorValToFp16Bytes wExp))
+            inputs := #[]
+            outputs := #[(wVid, { shape := wExp.shape.toArray, dtype := .fp16 })]
+          }
+          let (nvW, cIns, wbNds) :=
+            match bExp? with
+            | none => (nextVid + 3, #[xTVid, wVid], [x4Nd, xTNd, wNd])
+            | some bExp =>
+              let bVid := nextVid + 3
+              let bNd : IRNode CoreOp := {
+                name := s!"{baseName}_b"
+                op := .const (.fp16 (tensorValToFp16Bytes bExp))
+                inputs := #[]
+                outputs := #[(bVid, { shape := bExp.shape.toArray, dtype := .fp16 })]
+              }
+              (nextVid + 4, #[xTVid, wVid, bVid], [x4Nd, xTNd, wNd, bNd])
+          let yTVid := nvW
+          let ycVid := nvW + 1
+          let cNd : IRNode CoreOp := {
+            name := s!"{baseName}_conv"
+            op := .conv kFx0 1 1 1 #[pLF0, 0, pRF0, 0] 1 bExp?.isSome .none
+            inputs := cIns
+            outputs := #[(yTVid, { shape := #[1, coutExp, qConvX, 1], dtype := .fp16 })]
+          }
+          let trBackNd : IRNode CoreOp := {
+            name := s!"{baseName}_ct"
+            op := .transpose #[0, 1, 3, 2]
+            inputs := #[yTVid]
+            outputs := #[(ycVid, { shape := #[1, coutExp, 1, qConvX], dtype := .fp16 })]
+          }
+          (nvW + 2, ycVid, wbNds ++ [cNd, trBackNd])
+      let phaseW := qConvX * sx
+      let y4PhVid := nvConv
+      let y4TrVid := nvConv + 1
+      let y4PhNd : IRNode CoreOp := {
+        name := s!"{baseName}_ph_r"
+        op := .reshape #[1, cout, sx, qConvX]
+        inputs := #[yConv4Vid]
+        outputs := #[(y4PhVid, { shape := #[1, cout, sx, qConvX], dtype := .fp16 })]
+      }
+      let y4TrNd : IRNode CoreOp := {
+        name := s!"{baseName}_ph_t"
+        op := .transpose #[0, 1, 3, 2]
+        inputs := #[y4PhVid]
+        outputs := #[(y4TrVid, { shape := #[1, cout, qConvX, sx], dtype := .fp16 })]
+      }
+      let flatName := if phaseW == outW then baseName else s!"{baseName}_ph_u"
+      let (nvFlat, y3FullVid, flatNds) :=
+        if qConvX == 1 || sx % 32 == 0 then
+          let y3FullNd : IRNode CoreOp := {
+            name := flatName
+            op := .reshape #[1, cout, phaseW]
+            inputs := #[y4TrVid]
+            outputs := #[(nvConv + 2, { shape := #[1, cout, phaseW], dtype := .fp16 })]
+          }
+          (nvConv + 3, nvConv + 2, [y3FullNd])
+        else
+          emitFlattenHW flatName y4TrVid cout qConvX sx [1, cout, phaseW] (nvConv + 2)
+      if phaseW == outW then
+        pure (nvFlat, y3FullVid, [1, cout, outW], convNds ++ [y4PhNd, y4TrNd] ++ flatNds)
+      else
+        let outVid := nvFlat
+        let slNd : IRNode CoreOp := {
+          name := baseName
+          op := .slice #[0, 0, 0] #[1, cout, outW] #[1, 1, 1]
+          inputs := #[y3FullVid]
+          outputs := #[(outVid, { shape := #[1, cout, outW], dtype := .fp16 })]
+        }
+        pure (nvFlat + 1, outVid, [1, cout, outW], convNds ++ [y4PhNd, y4TrNd] ++ flatNds ++ [slNd])
+  | _, _ =>
+    throw s!"lowerOnnxToCore: ConvTranspose 1D expects 3D input and weight, got x={xShape} w={wTv.shape}"
+
+/-- Look up optional static FP16 bias tensor for `ConvTranspose`. -/
+def lookupConvTransposeBias (st : LowerState) (bName? : Option String) :
+    Except String (Option (TensorVal UInt16)) :=
+  match bName? with
+  | none => pure none
+  | some bn =>
+    match lookupStaticFp16TensorVal? st bn with
+    | some b => pure (some b)
+    | none => throw s!"lowerOnnxToCore: ConvTranspose bias '{bn}' must be a static FP16 tensor"
+
+/-- Dispatch `ConvTranspose` lowering to 2D or 1D based on input rank. -/
+def dispatchConvTranspose (baseName : String) (attrs : OnnxConvTransposeAttrs)
+    (xVid : ValueId) (xShape : List Nat) (wTv : TensorVal UInt16) (bTv? : Option (TensorVal UInt16))
+    (nextVid : Nat) : Except String (Nat × ValueId × List Nat × List (IRNode CoreOp)) :=
+  if xShape.length == 4 then
+    lowerConvTranspose2D baseName attrs xVid xShape wTv bTv? nextVid
+  else if xShape.length == 3 then
+    lowerConvTranspose1D baseName attrs xVid xShape wTv bTv? nextVid
+  else
+    throw s!"lowerOnnxToCore: ConvTranspose expects 4D [1, C, H, W] or 3D [1, C, W] input, got {xShape}"
+
+/-- Lower ONNX `ConvTranspose` (opset ≥ 1, 2D `[1, C, H, W]` or 1D `[1, C, W]` FP16) with static
+    FP16 weight and optional static FP16 bias. -/
+def lowerConvTranspose (st : LowerState) (nd : OnnxNode) :
+    Except String (LowerState × List (IRNode CoreOp)) := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"lowerOnnxToCore: ConvTranspose expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxConvTransposeAttrsAux {} nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  let (xVid, xShape) ← lookupActivation "ConvTranspose" st.mp xName
+  let some wTv := lookupStaticFp16TensorVal? st wName
+    | throw s!"lowerOnnxToCore: ConvTranspose weight '{wName}' must be a static FP16 tensor"
+  let bTv? ← lookupConvTransposeBias st bName?
+  let baseName := if nd.name.isEmpty then outName else nd.name
+  let (nv1, outVid, outSh, nds) ← dispatchConvTranspose baseName attrs xVid xShape wTv bTv? st.nextVid
+  pure ({ st with nextVid := nv1, mp := (outName, outVid, outSh, false) :: st.mp }, nds)
+
 /-- Restrict an `OnnxInitSpec` list to entries already present in `mp` so `lowerOnnxNode`
     only receives materialized specs matching the active CoreIR map. -/
 def filterInitSpecsInMp (mp : OnnxLowerMap) (inits : List OnnxInitSpec) : List OnnxInitSpec :=
@@ -5237,6 +6139,29 @@ def lowerOnnxNodeExtended (opset : Int) (st : LowerState) (nd : OnnxNode) :
               match lowerConv2DPatchify stM nd with
               | .ok (stP, pNds) => pure (stP, matNds ++ pNds)
               | .error _ => throw baseErr
+        | "LeakyRelu" =>
+          let (nv1, mp1, nds) ← lowerLeakyRelu opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "Elu" =>
+          let (nv1, mp1, nds) ← lowerElu opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "Swish" =>
+          let (nv1, mp1, nds) ← lowerSwish opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "Abs" =>
+          let (nv1, mp1, nds) ← lowerAbs opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "Exp" =>
+          let (nv1, mp1, nds) ← lowerExp opset st.nextVid st.mp nd
+          pure ({ st with nextVid := nv1, mp := mp1 }, nds)
+        | "PRelu" =>
+          lowerPReLU opset st nd
+        | "InstanceNormalization" =>
+          lowerInstanceNorm opset st nd
+        | "Resize" =>
+          lowerResize opset st nd
+        | "ConvTranspose" =>
+          lowerConvTranspose st nd
         | "DequantizeLinear" | "GroupNormalization" | "BatchNormalization" | "Pad" =>
           let (stM, matNds) := materializeStaticListToMp st nd.inputs.toList
           let initsM := filterInitSpecsInMp stM.mp stM.fp16Inits
