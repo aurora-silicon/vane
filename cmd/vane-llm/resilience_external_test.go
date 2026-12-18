@@ -1,0 +1,2561 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"syscall"
+	"testing"
+	"unsafe"
+
+	"github.com/aurora-silicon/vane/internal/ane"
+	"github.com/aurora-silicon/vane/internal/fp16"
+)
+
+// writeDedicatedXMultiLayerChunkChain writes a 1-stage ABI v3 decoder chain matching
+// real exported multi-layer decode chunks:
+//   - Physical input 0: dedicated x [1, D, 1, 1] (supports zero-copy inter-chunk chaining!)
+//   - Physical input 1: packed [cos, sin, attn_mask] (supports shared extRopeMask!)
+//   - Physical input 2: packed [k_cache_0, v_cache_0, ..., k_cache_{L-1}, v_cache_{L-1}]
+//     (supports direct CPU-mapped ExternalSurface KV cache without per-token copies!)
+//   - Physical output 0: packed [x_out, k_new_0, v_new_0, ..., k_new_{L-1}, v_new_{L-1}]
+//     with x_out starting at byte offset 0.
+func writeDedicatedXMultiLayerChunkChain(
+	t *testing.T,
+	dir string,
+	layerCount int,
+	xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes int,
+) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+
+	offCos := 0
+	offSin := AlignUp(offCos+ropeBytes, 64)
+	offMask := AlignUp(offSin+ropeBytes, 64)
+	packedRopeMaskBytes := AlignUp(offMask+maskBytes, 64)
+
+	kvSlots := make([]any, 0, 2*layerCount)
+	kvOff := 0
+	for k := 0; k < layerCount; k++ {
+		kvSlots = append(kvSlots, map[string]any{
+			"from": "input", "index": 4 + 2*k, "dst_offset": kvOff, "bytes": kvCacheBytes,
+		})
+		kvOff = AlignUp(kvOff+kvCacheBytes, 64)
+		kvSlots = append(kvSlots, map[string]any{
+			"from": "input", "index": 5 + 2*k, "dst_offset": kvOff, "bytes": kvCacheBytes,
+		})
+		kvOff = AlignUp(kvOff+kvCacheBytes, 64)
+	}
+	packedKVBytes := kvOff
+
+	stageOuts := make([]any, 0, 1+2*layerCount)
+	graphOuts := make([]any, 0, 1+2*layerCount)
+	outOff := 0
+	stageOuts = append(stageOuts, map[string]any{"name": "x_out", "offset": outOff, "bytes": xBytes})
+	graphOuts = append(graphOuts, map[string]any{"name": "x_out", "stage": "s0", "output": 0})
+	outOff = AlignUp(outOff+xBytes, 64)
+	for k := 0; k < layerCount; k++ {
+		stageOuts = append(stageOuts, map[string]any{"name": "k_new", "offset": outOff, "bytes": kvNewBytes})
+		graphOuts = append(graphOuts, map[string]any{"name": "k_new", "stage": "s0", "output": 1 + 2*k})
+		outOff = AlignUp(outOff+kvNewBytes, 64)
+		stageOuts = append(stageOuts, map[string]any{"name": "v_new", "offset": outOff, "bytes": kvNewBytes})
+		graphOuts = append(graphOuts, map[string]any{"name": "v_new", "stage": "s0", "output": 2 + 2*k})
+		outOff = AlignUp(outOff+kvNewBytes, 64)
+	}
+	totalOutBytes := outOff
+
+	hwx := buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(xBytes)},
+		{dir: 1, size: uint64(packedRopeMaskBytes)},
+		{dir: 1, size: uint64(packedKVBytes)},
+		{dir: 2, size: uint64(totalOutBytes)},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "stage0.hwx"), hwx, 0o600); err != nil {
+		t.Fatalf("write hwx: %v", err)
+	}
+
+	rawStageMan, _ := json.Marshal(map[string]any{
+		"verification": "semantic",
+		"outputs":      stageOuts,
+	})
+	if err := os.WriteFile(filepath.Join(dir, "stage0_manifest.json"), rawStageMan, 0o600); err != nil {
+		t.Fatalf("write stage manifest: %v", err)
+	}
+
+	graphIns := make([]any, 0, 4+2*layerCount)
+	graphIns = append(graphIns,
+		map[string]any{"name": "x", "bytes": xBytes},
+		map[string]any{"name": "cos", "bytes": ropeBytes},
+		map[string]any{"name": "sin", "bytes": ropeBytes},
+		map[string]any{"name": "attn_mask", "bytes": maskBytes},
+	)
+	for k := 0; k < layerCount; k++ {
+		graphIns = append(graphIns,
+			map[string]any{"name": "k_cache", "bytes": kvCacheBytes},
+			map[string]any{"name": "v_cache", "bytes": kvCacheBytes},
+		)
+	}
+
+	chainMan := map[string]any{
+		"version":      2,
+		"kind":         "dag",
+		"verification": "semantic",
+		"inputs":       graphIns,
+		"stages": []any{
+			map[string]any{
+				"name":     "s0",
+				"hwx":      "stage0.hwx",
+				"manifest": "stage0_manifest.json",
+				"inputs": []any{
+					map[string]any{"from": "input", "index": 0},
+					map[string]any{
+						"from": "packed",
+						"slots": []any{
+							map[string]any{"from": "input", "index": 1, "dst_offset": offCos, "bytes": ropeBytes},
+							map[string]any{"from": "input", "index": 2, "dst_offset": offSin, "bytes": ropeBytes},
+							map[string]any{"from": "input", "index": 3, "dst_offset": offMask, "bytes": maskBytes},
+						},
+					},
+					map[string]any{
+						"from":  "packed",
+						"slots": kvSlots,
+					},
+				},
+			},
+		},
+		"outputs": graphOuts,
+	}
+	rawChain, _ := json.Marshal(chainMan)
+	chainPath := filepath.Join(dir, "chain.json")
+	if err := os.WriteFile(chainPath, rawChain, 0o600); err != nil {
+		t.Fatalf("write chain.json: %v", err)
+	}
+	return chainPath
+}
+
+// extTrackingMockTransport wraps *ane.ExternalMockTransport to dispatch compute by
+// HWX bytes, inject capacity/IO faults, and track every FD, mmap, external surface,
+// and sync_file fence for strict zero-leak verification.
+type extTrackingMockTransport struct {
+	*ane.ExternalMockTransport
+	hwxCompute        func(hwx []byte, inputs [][]byte) []byte
+	loadHook          func(fd int, hwx []byte, external bool) error
+	surfaceCreateHook func(fd int, size uint64) error
+	execSyncHook      func(fd int, hwx []byte, inFence int32, outFence bool) error
+	maxLoadedPrograms int
+	loadCapacityErr   error // defaults to syscall.ENOSPC when nil
+	openFDs           map[int]bool
+	loadedFDs         map[int]bool
+	fdToHWX           map[int][]byte
+	openCount         int
+	closeCount        int
+	mmapCount         int
+	munmapCount       int
+	activeMmaps       map[uintptr]int
+	closedBeforeUnmap int
+}
+
+func newExtTrackingMockTransport(capFlags uint64) *extTrackingMockTransport {
+	base := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {
+			ABIVersion: ane.ABIV3,
+			ChipFamily: ane.ChipH17,
+		},
+	}, nil)
+	return &extTrackingMockTransport{
+		ExternalMockTransport: ane.NewExternalMockTransport(base, capFlags),
+		openFDs:               map[int]bool{},
+		loadedFDs:             map[int]bool{},
+		fdToHWX:               map[int][]byte{},
+		activeMmaps:           map[uintptr]int{},
+	}
+}
+
+func (m *extTrackingMockTransport) Open(path string) (int, error) {
+	fd, err := m.ExternalMockTransport.Open(path)
+	if err == nil {
+		m.openCount++
+		m.openFDs[fd] = true
+	}
+	return fd, err
+}
+
+func (m *extTrackingMockTransport) Close(fd int) error {
+	for _, mappedFD := range m.activeMmaps {
+		if mappedFD == fd {
+			m.closedBeforeUnmap++
+		}
+	}
+	m.closeCount++
+	delete(m.openFDs, fd)
+	delete(m.loadedFDs, fd)
+	delete(m.fdToHWX, fd)
+	return m.ExternalMockTransport.Close(fd)
+}
+
+func (m *extTrackingMockTransport) Mmap(fd int, offset int64, length int, prot int, flags int) ([]byte, error) {
+	b, err := m.ExternalMockTransport.Mmap(fd, offset, length, prot, flags)
+	if err == nil {
+		m.mmapCount++
+		if len(b) > 0 {
+			m.activeMmaps[uintptr(unsafe.Pointer(&b[0]))] = fd
+		}
+	}
+	return b, err
+}
+
+func (m *extTrackingMockTransport) Munmap(b []byte) error {
+	m.munmapCount++
+	if len(b) > 0 {
+		delete(m.activeMmaps, uintptr(unsafe.Pointer(&b[0])))
+	}
+	return m.ExternalMockTransport.Munmap(b)
+}
+
+func (m *extTrackingMockTransport) H16SurfaceCreate(fd int, size uint64, flags uint32) (int32, uint64, error) {
+	if m.surfaceCreateHook != nil {
+		if err := m.surfaceCreateHook(fd, size); err != nil {
+			return -1, 0, err
+		}
+	}
+	sfd, aligned, err := m.ExternalMockTransport.H16SurfaceCreate(fd, size, flags)
+	if err == nil {
+		m.openCount++
+		m.openFDs[int(sfd)] = true
+	}
+	return sfd, aligned, err
+}
+
+func (m *extTrackingMockTransport) capacityErr() error {
+	if m.loadCapacityErr != nil {
+		return m.loadCapacityErr
+	}
+	return syscall.ENOSPC
+}
+
+func (m *extTrackingMockTransport) H16Load(fd int, hwx []byte, sections [4]struct {
+	Kind uint32
+	Data []byte
+}) (ane.H16LoadArgs, error) {
+	if m.loadHook != nil {
+		if err := m.loadHook(fd, hwx, false); err != nil {
+			return ane.H16LoadArgs{}, err
+		}
+	}
+	if m.maxLoadedPrograms > 0 && len(m.loadedFDs) >= m.maxLoadedPrograms {
+		return ane.H16LoadArgs{}, m.capacityErr()
+	}
+	args, err := m.ExternalMockTransport.H16Load(fd, hwx, sections)
+	if err == nil {
+		m.loadedFDs[fd] = true
+		m.fdToHWX[fd] = append([]byte(nil), hwx...)
+	}
+	return args, err
+}
+
+func (m *extTrackingMockTransport) H16LoadExternal(fd int, hwx []byte, sections [4]struct {
+	Kind uint32
+	Data []byte
+}, externalSurfaceFDs []int32) (ane.H16LoadExtArgs, error) {
+	if m.loadHook != nil {
+		if err := m.loadHook(fd, hwx, true); err != nil {
+			return ane.H16LoadExtArgs{}, err
+		}
+	}
+	if m.maxLoadedPrograms > 0 && len(m.loadedFDs) >= m.maxLoadedPrograms {
+		return ane.H16LoadExtArgs{}, m.capacityErr()
+	}
+	args, err := m.ExternalMockTransport.H16LoadExternal(fd, hwx, sections, externalSurfaceFDs)
+	if err == nil {
+		m.loadedFDs[fd] = true
+		m.fdToHWX[fd] = append([]byte(nil), hwx...)
+	}
+	return args, err
+}
+
+func (m *extTrackingMockTransport) H16Exec(fd int, bufs [][]byte, surfaceCount int, inPlace bool) error {
+	hwx := m.fdToHWX[fd]
+	m.MockTransport.ComputeFn = func(inputs [][]byte, _ int) []byte {
+		return m.hwxCompute(hwx, inputs)
+	}
+	return m.ExternalMockTransport.H16Exec(fd, bufs, surfaceCount, inPlace)
+}
+
+func (m *extTrackingMockTransport) H16ExecSync(fd int, surfaceCount int, inFenceFD int32, outFence bool) (int32, error) {
+	hwx := m.fdToHWX[fd]
+	if m.execSyncHook != nil {
+		if err := m.execSyncHook(fd, hwx, inFenceFD, outFence); err != nil {
+			return -1, err
+		}
+	}
+	m.MockTransport.ComputeFn = func(inputs [][]byte, _ int) []byte {
+		return m.hwxCompute(hwx, inputs)
+	}
+	outFD, err := m.ExternalMockTransport.H16ExecSync(fd, surfaceCount, inFenceFD, outFence)
+	if err == nil && outFD >= 0 {
+		m.openCount++
+		m.openFDs[int(outFD)] = true
+	}
+	return outFD, err
+}
+
+func (m *extTrackingMockTransport) assertZeroLeaks(t *testing.T) {
+	t.Helper()
+	if len(m.openFDs) != 0 {
+		t.Fatalf("leaked open FDs: %v (open=%d close=%d)", m.openFDs, m.openCount, m.closeCount)
+	}
+	if m.openCount != m.closeCount {
+		t.Fatalf("openCount=%d != closeCount=%d", m.openCount, m.closeCount)
+	}
+	if len(m.activeMmaps) != 0 {
+		t.Fatalf("leaked active mmaps: %d (mmap=%d munmap=%d)", len(m.activeMmaps), m.mmapCount, m.munmapCount)
+	}
+	if m.mmapCount != m.munmapCount {
+		t.Fatalf("mmapCount=%d != munmapCount=%d", m.mmapCount, m.munmapCount)
+	}
+	if m.closedBeforeUnmap != 0 {
+		t.Fatalf("closed %d FD(s) before munmap", m.closedBeforeUnmap)
+	}
+	if m.OpenExtSurfacesCount() != 0 {
+		t.Fatalf("leaked external surfaces: %d", m.OpenExtSurfacesCount())
+	}
+	if m.OpenFencesCount() != 0 {
+		t.Fatalf("leaked sync_file fences: %d", m.OpenFencesCount())
+	}
+}
+
+func TestLoadErrTagTransportPreservesInterfacesAndDistinguishesMmap(t *testing.T) {
+	// 1. Plain Transport wrapper must NOT falsely advertise ExternalSurfaceTransport.
+	plainTr := newTrackingMockTransport(nil)
+	wrappedPlain := wrapTransportForLoadErrors(plainTr)
+	if _, ok := wrappedPlain.(ane.ExternalSurfaceTransport); ok {
+		t.Fatalf("loadErrTagTransport falsely advertised ane.ExternalSurfaceTransport for plain transport")
+	}
+
+	// 2. ExternalSurfaceTransport wrapper MUST preserve ExternalSurfaceTransport.
+	extTr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+	wrappedExt := wrapTransportForLoadErrors(extTr)
+	extIface, ok := wrappedExt.(ane.ExternalSurfaceTransport)
+	if !ok {
+		t.Fatalf("wrapTransportForLoadErrors dropped ane.ExternalSurfaceTransport")
+	}
+
+	// 3. H16Load ENOSPC / ENOMEM are tagged as loadCapacityError and preserve errors.Is.
+	fd, err := wrappedExt.Open("/dev/accel/accel0")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer wrappedExt.Close(fd)
+
+	var emptySecs [4]struct {
+		Kind uint32
+		Data []byte
+	}
+	for _, wantErr := range []error{syscall.ENOSPC, syscall.ENOMEM} {
+		extTr.loadHook = func(_ int, _ []byte, _ bool) error { return wantErr }
+		_, err = wrappedExt.H16Load(fd, nil, emptySecs)
+		if !isLoadCapacityErr(err) || !errors.Is(err, wantErr) {
+			t.Fatalf("H16Load(%v): isLoadCapacityErr=%v errors.Is=%v", wantErr, isLoadCapacityErr(err), errors.Is(err, wantErr))
+		}
+		_, err = extIface.H16LoadExternal(fd, nil, emptySecs, nil)
+		if !isLoadCapacityErr(err) || !errors.Is(err, wantErr) {
+			t.Fatalf("H16LoadExternal(%v): isLoadCapacityErr=%v errors.Is=%v", wantErr, isLoadCapacityErr(err), errors.Is(err, wantErr))
+		}
+
+		extTr.surfaceCreateHook = func(_ int, _ uint64) error { return wantErr }
+		_, _, err = extIface.H16SurfaceCreate(fd, 64, ane.SurfaceFlagCloexec|ane.SurfaceFlagRDWR)
+		if !isLoadCapacityErr(err) || !errors.Is(err, wantErr) {
+			t.Fatalf("H16SurfaceCreate(%v): isLoadCapacityErr=%v errors.Is=%v", wantErr, isLoadCapacityErr(err), errors.Is(err, wantErr))
+		}
+	}
+
+	// 4. Non-capacity error (EIO) on H16Load is NOT tagged as loadCapacityError.
+	extTr.loadHook = func(_ int, _ []byte, _ bool) error { return syscall.EIO }
+	_, err = wrappedExt.H16Load(fd, nil, emptySecs)
+	if isLoadCapacityErr(err) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("H16Load(EIO): isLoadCapacityErr=%v errors.Is=%v", isLoadCapacityErr(err), errors.Is(err, syscall.EIO))
+	}
+
+	// 5. Mmap ENOMEM MUST remain unwrapped (!isLoadCapacityErr) while preserving errors.Is(ENOMEM).
+	extTr.MockTransport.MmapFailAt = 1
+	_, err = wrappedExt.Mmap(fd, 0, ane.PageSize16K, syscall.PROT_READ, syscall.MAP_SHARED)
+	if isLoadCapacityErr(err) {
+		t.Fatalf("Mmap ENOMEM was wrongly wrapped as loadCapacityError: %v", err)
+	}
+	if !errors.Is(err, syscall.ENOMEM) {
+		t.Fatalf("Mmap ENOMEM lost syscall.ENOMEM identity: %v", err)
+	}
+}
+
+func TestLazyPrefillAndP0BoundedKVCopy(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 1
+		numKVHeads = 2
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 12
+		prefillLen = 2
+		P          = ctxLen - 1
+		Ppre       = ctxLen - prefillLen
+	)
+
+	// Direct unit check on CopyKVCacheRowsToPrefill.
+	{
+		rowStride := SurfRow(headDim)
+		srcPlane := SurfPlane(P, headDim)
+		dstPlane := SurfPlane(Ppre, headDim)
+		persist := make([]byte, SurfSpan(numKVHeads, P, headDim))
+		prefill := make([]byte, SurfSpan(numKVHeads, Ppre, headDim))
+		for h := 0; h < numKVHeads; h++ {
+			for r := 0; r < Ppre; r++ {
+				v := fp16.FromFloat32(float32(10*(h+1) + r + 1))
+				binary.LittleEndian.PutUint16(persist[h*srcPlane+r*rowStride:], v)
+			}
+		}
+		// Copy only rows [0..1] (rows=2).
+		CopyKVCacheRowsToPrefill(prefill, persist, numKVHeads, P, Ppre, 2, headDim)
+		for h := 0; h < numKVHeads; h++ {
+			for r := 0; r < Ppre; r++ {
+				got := binary.LittleEndian.Uint16(prefill[h*dstPlane+r*rowStride:])
+				var want uint16
+				if r < 2 {
+					want = fp16.FromFloat32(float32(10*(h+1) + r + 1))
+				}
+				if got != want {
+					t.Fatalf("CopyKVCacheRowsToPrefill h=%d r=%d: got 0x%04x want 0x%04x", h, r, got, want)
+				}
+			}
+		}
+	}
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D] = fp16.FromFloat32(float32(id))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatalf("write embed.bin: %v", err)
+	}
+
+	xDecBytes := SurfSpan(D, 1, 1)
+	ropeDecBytes := SurfSpan(headDim/2, 1, 1)
+	maskDecBytes := SurfRow(ctxLen)
+	kvDecCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvDecNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	xPreBytes := SurfSpan(D, 1, prefillLen)
+	ropePreBytes := SurfSpan(headDim/2, 1, prefillLen)
+	maskPreBytes := SurfSpan(1, prefillLen, ctxLen)
+	kvPreCacheBytes := SurfSpan(numKVHeads, Ppre, headDim)
+	kvPreNewBytes := SurfSpan(numKVHeads, prefillLen, headDim)
+
+	writeLayerChunkChain(t, filepath.Join(modelDir, "dec0"), xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "pre0"), xPreBytes, ropePreBytes, maskPreBytes, kvPreCacheBytes, kvPreNewBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDecBytes, SurfSpan(vocabSize, 1, 1))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "qwen2", "hidden_size": D, "num_layers": numLayers, "num_heads": 2,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"prefill_len": prefillLen, "rope_theta": 1000000.0, "eos_token_ids": []int32{256},
+		"embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+		"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1}},
+		"prefill_chunks": []any{map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": 1}},
+		"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatalf("write model.json: %v", err)
+	}
+
+	readHWX := func(sub string) []byte {
+		b, err := os.ReadFile(filepath.Join(modelDir, sub, "stage0.hwx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	hwxDec := readHWX("dec0")
+	hwxPre := readHWX("pre0")
+	hwxLM := readHWX("lm0")
+
+	decTotalOut := AlignUp(AlignUp(AlignUp(xDecBytes, 64)+kvDecNewBytes, 64)+kvDecNewBytes, 64)
+	preOutOffK := AlignUp(xPreBytes, 64)
+	preOutOffV := AlignUp(preOutOffK+kvPreNewBytes, 64)
+	preTotalOut := AlignUp(preOutOffV+kvPreNewBytes, 64)
+	rowStride := SurfRow(headDim)
+	prePlane := SurfPlane(Ppre, headDim)
+	persistPlane := SurfPlane(P, headDim)
+
+	// Subtest 1: Short prompt (< prefillLen) loads 0 prefill chains; multi-step prefill copies
+	// strictly [0..p0-1] rows and Reset() clears stale rows before turn 2 at p0 == 0.
+	t.Run("lazy_short_prompt_and_p0_bounded_reset", func(t *testing.T) {
+		preLoads := 0
+		preStepIdx := 0
+		tr := newTrackingMockTransport(nil)
+		tr.loadHook = func(_ int, hwx []byte) error {
+			if bytes.Equal(hwx, hwxPre) {
+				preLoads++
+			}
+			return nil
+		}
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec):
+				out := make([]byte, decTotalOut)
+				copy(out[:xDecBytes], inputs[0][:xDecBytes])
+				return out
+			case bytes.Equal(hwx, hwxPre):
+				kIn := inputs[1]
+				if preStepIdx == 0 {
+					// p0 == 0: prefill KV input must be all zeros (canary at row 2 was NOT copied!).
+					for h := 0; h < numKVHeads; h++ {
+						for r := 0; r < Ppre; r++ {
+							if got := binary.LittleEndian.Uint16(kIn[h*prePlane+r*rowStride:]); got != 0 {
+								t.Errorf("prefill step 0 (p0=0) saw non-zero KV at h=%d r=%d: 0x%04x", h, r, got)
+							}
+						}
+					}
+				} else if preStepIdx == 1 {
+					// p0 == 2: rows 0..1 must have 77.0 / 88.0, and canary at row 2 must NOT be copied!
+					for h := 0; h < numKVHeads; h++ {
+						got0 := fp16.ToFloat32(binary.LittleEndian.Uint16(kIn[h*prePlane+0*rowStride:]))
+						got1 := fp16.ToFloat32(binary.LittleEndian.Uint16(kIn[h*prePlane+1*rowStride:]))
+						got2 := binary.LittleEndian.Uint16(kIn[h*prePlane+2*rowStride:])
+						if got0 != 77.0 || got1 != 88.0 {
+							t.Errorf("prefill step 1 (p0=2) h=%d: rows[0..1]=(%v,%v), want (77,88)", h, got0, got1)
+						}
+						if got2 != 0 {
+							t.Errorf("prefill step 1 (p0=2) copied unpopulated canary row 2 (got 0x%04x)", got2)
+						}
+					}
+				} else if preStepIdx == 2 {
+					// Turn 2 after Reset() at p0 == 0: rows 0..1 from turn 1 MUST be zeroed!
+					for h := 0; h < numKVHeads; h++ {
+						for r := 0; r < Ppre; r++ {
+							if got := binary.LittleEndian.Uint16(kIn[h*prePlane+r*rowStride:]); got != 0 {
+								t.Errorf("turn 2 prefill (p0=0 after Reset) saw stale KV at h=%d r=%d: 0x%04x", h, r, got)
+							}
+						}
+					}
+				}
+				preStepIdx++
+				out := make([]byte, preTotalOut)
+				copy(out[:xPreBytes], inputs[0][:xPreBytes])
+				for h := 0; h < numKVHeads; h++ {
+					binary.LittleEndian.PutUint16(out[preOutOffK+h*SurfPlane(prefillLen, headDim)+0*rowStride:], fp16.FromFloat32(77.0))
+					binary.LittleEndian.PutUint16(out[preOutOffK+h*SurfPlane(prefillLen, headDim)+1*rowStride:], fp16.FromFloat32(88.0))
+				}
+				return out
+			case bytes.Equal(hwx, hwxLM):
+				out := make([]byte, SurfSpan(vocabSize, 1, 1))
+				binary.LittleEndian.PutUint16(out[256*64:], fp16.FromFloat32(9.0))
+				return out
+			default:
+				t.Fatalf("unexpected hwx")
+				return nil
+			}
+		}
+
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if preLoads != 0 || eng.prefillLoaded {
+			t.Fatalf("OpenEngine eagerly loaded prefill: preLoads=%d prefillLoaded=%v", preLoads, eng.prefillLoaded)
+		}
+
+		// Short 1-token prompt (< prefillLen=2): must NOT load prefill!
+		if _, err := eng.Generate([]int32{65}, GenerateConfig{MaxTokens: 1, Sample: SampleParams{Temp: 0}}, nil); err != nil {
+			t.Fatalf("Generate short prompt: %v", err)
+		}
+		if preLoads != 0 || eng.prefillLoaded {
+			t.Fatalf("short prompt triggered prefill load: preLoads=%d prefillLoaded=%v", preLoads, eng.prefillLoaded)
+		}
+
+		eng.Reset()
+		// Place canary at row 2 (>= p0 for step 0 and step 1) in persistent kCache.
+		for h := 0; h < numKVHeads; h++ {
+			binary.LittleEndian.PutUint16(eng.kCache[0][h*persistPlane+2*rowStride:], fp16.FromFloat32(99.0))
+		}
+		// 4-token prompt = 2 prefill steps (p0=0, p0=2). Both phases fit -> stays resident without swap!
+		if _, err := eng.Generate([]int32{65, 66, 67, 68}, GenerateConfig{MaxTokens: 1, Sample: SampleParams{Temp: 0}}, nil); err != nil {
+			t.Fatalf("Generate long prompt #1: %v", err)
+		}
+		if preLoads != 1 || !eng.prefillLoaded || !eng.decodeLoaded || eng.phaseSwappedPrefill {
+			t.Fatalf("expected resident lazy prefill: preLoads=%d pre=%v dec=%v swapped=%v",
+				preLoads, eng.prefillLoaded, eng.decodeLoaded, eng.phaseSwappedPrefill)
+		}
+
+		// Reset and run turn 2 at p0 == 0 -> stale rows must be zeroed.
+		eng.Reset()
+		if _, err := eng.Generate([]int32{65, 66}, GenerateConfig{MaxTokens: 1, Sample: SampleParams{Temp: 0}}, nil); err != nil {
+			t.Fatalf("Generate long prompt #2: %v", err)
+		}
+		if preStepIdx != 3 {
+			t.Fatalf("expected 3 prefill steps total, got %d", preStepIdx)
+		}
+		if err := eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest 2: Lazy prefill hits LOAD ENOMEM while decode is resident -> phase-swaps cleanly!
+	t.Run("lazy_prefill_phase_swap_on_load_enomem", func(t *testing.T) {
+		tr := newTrackingMockTransport(nil)
+		// Cap = 2: dec0 + lm0 fit during OpenEngine, so phaseSwappedPrefill starts false.
+		// First PrefillStep tries resident load, hits LOAD ENOMEM (at loadedFDs == 2),
+		// unloads decode, and loads pre0 cleanly!
+		tr.loadHook = func(_ int, _ []byte) error {
+			if len(tr.loadedFDs) >= 2 {
+				return syscall.ENOMEM
+			}
+			return nil
+		}
+		sawKV := false
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec):
+				if fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[1][0:])) == 77.0 {
+					sawKV = true
+				}
+				out := make([]byte, decTotalOut)
+				copy(out[:xDecBytes], inputs[0][:xDecBytes])
+				return out
+			case bytes.Equal(hwx, hwxPre):
+				out := make([]byte, preTotalOut)
+				copy(out[:xPreBytes], inputs[0][:xPreBytes])
+				binary.LittleEndian.PutUint16(out[preOutOffK:], fp16.FromFloat32(77.0))
+				return out
+			case bytes.Equal(hwx, hwxLM):
+				out := make([]byte, SurfSpan(vocabSize, 1, 1))
+				binary.LittleEndian.PutUint16(out[256*64:], fp16.FromFloat32(9.0))
+				return out
+			default:
+				t.Fatalf("unexpected hwx")
+				return nil
+			}
+		}
+
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if eng.phaseSwappedPrefill || eng.prefillLoaded {
+			t.Fatalf("expected phaseSwappedPrefill=false, prefillLoaded=false after OpenEngine")
+		}
+		// 3-token prompt: 1 prefill step (2 tok) + 1 tail decode step (verifies KV survived phase swap!).
+		if _, err := eng.Generate([]int32{65, 66, 67}, GenerateConfig{MaxTokens: 1, Sample: SampleParams{Temp: 0}}, nil); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if !eng.phaseSwappedPrefill || !sawKV {
+			t.Fatalf("expected phaseSwappedPrefill=true and sawKV=true, got %v, %v", eng.phaseSwappedPrefill, sawKV)
+		}
+		if err := eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		tr.assertZeroLeaks(t)
+	})
+}
+
+func TestENOMEMPhaseSwapStreamLMHeadAndStreamDecode(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 16
+		prefillLen = 2
+		P          = ctxLen - 1
+		Ppre       = ctxLen - prefillLen
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for tok := 0; tok < vocabSize; tok++ {
+		embedVals[tok*D] = fp16.FromFloat32(float32(tok))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatalf("write embed.bin: %v", err)
+	}
+
+	xDecBytes := SurfSpan(D, 1, 1)
+	ropeDecBytes := SurfSpan(headDim/2, 1, 1)
+	maskDecBytes := SurfRow(ctxLen)
+	kvDecCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvDecNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	xPreBytes := SurfSpan(D, 1, prefillLen)
+	ropePreBytes := SurfSpan(headDim/2, 1, prefillLen)
+	maskPreBytes := SurfSpan(1, prefillLen, ctxLen)
+	kvPreCacheBytes := SurfSpan(numKVHeads, Ppre, headDim)
+	kvPreNewBytes := SurfSpan(numKVHeads, prefillLen, headDim)
+
+	writeLayerChunkChain(t, filepath.Join(modelDir, "dec0"), xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "dec1"), xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "pre0"), xPreBytes, ropePreBytes, maskPreBytes, kvPreCacheBytes, kvPreNewBytes)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "pre1"), xPreBytes, ropePreBytes, maskPreBytes, kvPreCacheBytes, kvPreNewBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "final_norm"), xDecBytes, xDecBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDecBytes, SurfSpan(90, 1, 1))
+	writeUnaryChain(t, filepath.Join(modelDir, "lm1"), xDecBytes, SurfSpan(100, 1, 1))
+	writeUnaryChain(t, filepath.Join(modelDir, "lm2"), xDecBytes, SurfSpan(70, 1, 1))
+
+	readHWX := func(sub string) []byte {
+		b, err := os.ReadFile(filepath.Join(modelDir, sub, "stage0.hwx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	hwxDec := readHWX("dec0")
+	hwxPre := readHWX("pre0")
+	hwxFN := readHWX("final_norm")
+	hwxLM0 := readHWX("lm0")
+	hwxLM1 := readHWX("lm1")
+	hwxLM2 := readHWX("lm2")
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "qwen2", "hidden_size": D, "num_layers": numLayers, "num_heads": 1,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"prefill_len": prefillLen, "rope_theta": 1000000.0, "mask_value": -10000.0,
+		"eos_token_ids": []int32{256}, "embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+		"final_norm_chain": "final_norm/chain.json",
+		"decode_chunks": []any{
+			map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+			map[string]any{"chain": "dec1/chain.json", "layer_start": 1, "layer_count": 1},
+		},
+		"prefill_chunks": []any{
+			map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": 1},
+			map[string]any{"chain": "pre1/chain.json", "layer_start": 1, "layer_count": 1},
+		},
+		"lm_head_chunks": []any{
+			map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": 90},
+			map[string]any{"chain": "lm1/chain.json", "vocab_start": 90, "vocab_count": 100},
+			map[string]any{"chain": "lm2/chain.json", "vocab_start": 190, "vocab_count": 70},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatalf("write model.json: %v", err)
+	}
+
+	decOutOffK := AlignUp(xDecBytes, 64)
+	decOutOffV := AlignUp(decOutOffK+kvDecNewBytes, 64)
+	decTotalOut := AlignUp(decOutOffV+kvDecNewBytes, 64)
+	preOutOffK := AlignUp(xPreBytes, 64)
+	preOutOffV := AlignUp(preOutOffK+kvPreNewBytes, 64)
+	preTotalOut := AlignUp(preOutOffV+kvPreNewBytes, 64)
+
+	makeTr := func(capLimit int, capErr error, sawKV *bool) *trackingMockTransport {
+		tr := newTrackingMockTransport(nil)
+		if capLimit > 0 {
+			tr.loadHook = func(_ int, _ []byte) error {
+				if len(tr.loadedFDs) >= capLimit {
+					return capErr
+				}
+				return nil
+			}
+		}
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec):
+				if fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[1][0:])) == 77.0 {
+					*sawKV = true
+				}
+				out := make([]byte, decTotalOut)
+				x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+				binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+0.5))
+				binary.LittleEndian.PutUint16(out[decOutOffK:], fp16.FromFloat32(77.0))
+				return out
+			case bytes.Equal(hwx, hwxPre):
+				out := make([]byte, preTotalOut)
+				copy(out[:xPreBytes], inputs[0][:xPreBytes])
+				binary.LittleEndian.PutUint16(out[preOutOffK:], fp16.FromFloat32(77.0))
+				return out
+			case bytes.Equal(hwx, hwxFN):
+				out := make([]byte, xDecBytes)
+				copy(out, inputs[0][:xDecBytes])
+				return out
+			case bytes.Equal(hwx, hwxLM0), bytes.Equal(hwx, hwxLM1), bytes.Equal(hwx, hwxLM2):
+				var vStart, vCount int
+				switch {
+				case bytes.Equal(hwx, hwxLM0):
+					vStart, vCount = 0, 90
+				case bytes.Equal(hwx, hwxLM1):
+					vStart, vCount = 90, 100
+				default:
+					vStart, vCount = 190, 70
+				}
+				x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+				pick := x0
+				if pick > 'D' {
+					pick = 256
+				}
+				out := make([]byte, SurfSpan(vCount, 1, 1))
+				for v := 0; v < vCount; v++ {
+					val := float32(-2.0)
+					if vStart+v == pick {
+						val = 8.0
+					}
+					binary.LittleEndian.PutUint16(out[v*64:], fp16.FromFloat32(val))
+				}
+				return out
+			default:
+				t.Fatalf("unexpected hwx")
+				return nil
+			}
+		}
+		return tr
+	}
+
+	// Reference run (unlimited capacity).
+	promptLong := []int32{64, 64, 64, 64, 64} // 2 prefill steps + 1 tail decode -> ABCD + EOS
+	promptShort := []int32{64}                // 1 decode token -> ABCD + EOS
+	var refSawKV bool
+	trRef := makeTr(0, nil, &refSawKV)
+	engRef, err := OpenEngine(trRef, modelDir, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenEngine ref: %v", err)
+	}
+	resRefLong, err := engRef.Generate(promptLong, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+	if err != nil {
+		t.Fatalf("Generate ref long: %v", err)
+	}
+	logitsRefLong := append([]float32(nil), engRef.LastLogits()...)
+	engRef.Reset()
+	resRefShort, err := engRef.Generate(promptShort, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+	if err != nil {
+		t.Fatalf("Generate ref short: %v", err)
+	}
+	logitsRefShort := append([]float32(nil), engRef.LastLogits()...)
+	_ = engRef.Close()
+	trRef.assertZeroLeaks(t)
+
+	// Case 1: LOAD ENOMEM at cap=4 -> phaseSwappedPrefill + streamLMHead (no streamDecode needed).
+	t.Run("enomem_phase_swap_and_stream_lm_head", func(t *testing.T) {
+		var sawKV bool
+		tr := makeTr(4, syscall.ENOMEM, &sawKV)
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ENOMEM cap=4: %v", err)
+		}
+		if !eng.phaseSwappedPrefill || !eng.streamLMHead || eng.streamDecode {
+			t.Fatalf("unexpected flags: phaseSwap=%v streamLM=%v streamDec=%v",
+				eng.phaseSwappedPrefill, eng.streamLMHead, eng.streamDecode)
+		}
+		res, err := eng.Generate(promptLong, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if !sawKV || !reflect.DeepEqual(res.GeneratedTokens, resRefLong.GeneratedTokens) || !reflect.DeepEqual(eng.LastLogits(), logitsRefLong) {
+			t.Fatalf("mismatch vs ref: sawKV=%v got=%v want=%v", sawKV, res.GeneratedTokens, resRefLong.GeneratedTokens)
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Case 2: LOAD ENOMEM at cap=2 (automatic streamDecode even with StreamDecode: false!)
+	// covering prefill + decode + Reset() + second prompt.
+	t.Run("enomem_auto_stream_decode_cap2", func(t *testing.T) {
+		var sawKV bool
+		tr := makeTr(2, syscall.ENOMEM, &sawKV)
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true, StreamDecode: false})
+		if err != nil {
+			t.Fatalf("OpenEngine ENOMEM cap=2: %v", err)
+		}
+		if !eng.streamDecode || !eng.phaseSwappedPrefill || !eng.streamLMHead {
+			t.Fatalf("expected streamDecode+phaseSwappedPrefill+streamLMHead, got %v/%v/%v",
+				eng.streamDecode, eng.phaseSwappedPrefill, eng.streamLMHead)
+		}
+		res, err := eng.Generate(promptLong, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate #1: %v", err)
+		}
+		if !res.StreamDecode || !sawKV || res.Text != resRefLong.Text || !reflect.DeepEqual(eng.LastLogits(), logitsRefLong) {
+			t.Fatalf("cap=2 mismatch: streamDecode=%v sawKV=%v text=%q want=%q", res.StreamDecode, sawKV, res.Text, resRefLong.Text)
+		}
+		eng.Reset()
+		sawKV = false
+		res2, err := eng.Generate(promptLong, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate #2 after Reset: %v", err)
+		}
+		if !sawKV || !reflect.DeepEqual(res2.GeneratedTokens, resRefLong.GeneratedTokens) || !reflect.DeepEqual(eng.LastLogits(), logitsRefLong) {
+			t.Fatalf("cap=2 turn #2 mismatch")
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Case 3: LOAD ENOMEM at cap=1 (only 1 program fits at a time across 2 dec + 1 fn + 3 lm!).
+	t.Run("enomem_auto_stream_decode_cap1", func(t *testing.T) {
+		var sawKV bool
+		tr := makeTr(1, syscall.ENOMEM, &sawKV)
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ENOMEM cap=1: %v", err)
+		}
+		res, err := eng.Generate(promptShort, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate cap=1: %v", err)
+		}
+		if !res.StreamDecode || !sawKV || res.Text != resRefShort.Text || !reflect.DeepEqual(eng.LastLogits(), logitsRefShort) {
+			t.Fatalf("cap=1 mismatch: streamDecode=%v sawKV=%v text=%q want=%q", res.StreamDecode, sawKV, res.Text, resRefShort.Text)
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Case 4: Opt-in --stream-decode CLI flag enables streamDecode on ENOSPC (cap=1) and emits JSON fields.
+	t.Run("cli_stream_decode_flag_on_enospc", func(t *testing.T) {
+		var sawKV bool
+		tr := makeTr(1, syscall.ENOSPC, &sawKV)
+		var stdout, stderr bytes.Buffer
+		rc := runCLI([]string{
+			"--model-dir", modelDir,
+			"--prompt-tokens", "64",
+			"--max-tokens", "8",
+			"--stream-decode",
+			"--json",
+		}, tr, &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("runCLI --stream-decode failed rc=%d stderr=%s", rc, stderr.String())
+		}
+		var res GenerateResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal JSON: %v (raw=%s)", err, stdout.String())
+		}
+		if !res.StreamDecode || res.Text != resRefShort.Text {
+			t.Fatalf("unexpected CLI result: %+v", res)
+		}
+		tr.assertZeroLeaks(t)
+	})
+
+	// Case 5: Mmap ENOMEM remains strictly fatal even with StreamDecode: true (0 leaks).
+	t.Run("mmap_enomem_fatal_even_with_stream_decode", func(t *testing.T) {
+		var sawKV bool
+		tr := makeTr(0, nil, &sawKV)
+		tr.MockTransport.MmapFailAt = 6 // midway through dec1
+		if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true, StreamDecode: true}); !errors.Is(err, syscall.ENOMEM) {
+			t.Fatalf("expected fatal Mmap ENOMEM, got %v", err)
+		}
+		tr.assertZeroLeaks(t)
+	})
+}
+
+func TestExternalSurfacesZeroCopyAndExecSync(t *testing.T) {
+	const (
+		D          = 4
+		numLayers  = 4 // 2 decode chunks x 2 layers/chunk (packed KV caches + dedicated x!)
+		numHeads   = 2
+		numKVHeads = 2
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 16
+		prefillLen = 2
+		P          = ctxLen - 1
+		Ppre       = ctxLen - prefillLen
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D+0] = fp16.FromFloat32(float32(id))
+		embedVals[id*D+1] = fp16.FromFloat32(1.0)
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatalf("write embed.bin: %v", err)
+	}
+
+	xDecBytes := SurfSpan(D, 1, 1)
+	ropeDecBytes := SurfSpan(headDim/2, 1, 1)
+	maskDecBytes := SurfRow(ctxLen)
+	kvDecCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvDecNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	xPreBytes := SurfSpan(D, 1, prefillLen)
+	ropePreBytes := SurfSpan(headDim/2, 1, prefillLen)
+	maskPreBytes := SurfSpan(1, prefillLen, ctxLen)
+	kvPreCacheBytes := SurfSpan(numKVHeads, Ppre, headDim)
+	kvPreNewBytes := SurfSpan(numKVHeads, prefillLen, headDim)
+
+	// 2 multi-layer decode chunks (dec0: 1 layer, dec1: 3 layers -> distinct HWX bytes,
+	// dedicated x, packed [cos,sin,mask], and multi-layer packed KV caches on dec1).
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), 1, xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec1"), 3, xDecBytes, ropeDecBytes, maskDecBytes, kvDecCacheBytes, kvDecNewBytes)
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "pre0"), 4, xPreBytes, ropePreBytes, maskPreBytes, kvPreCacheBytes, kvPreNewBytes)
+
+	writeUnaryChain(t, filepath.Join(modelDir, "final_norm"), xDecBytes, xDecBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDecBytes, SurfSpan(120, 1, 1))
+	writeUnaryChain(t, filepath.Join(modelDir, "lm1"), xDecBytes, SurfSpan(140, 1, 1))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "llama", "hidden_size": D, "num_layers": numLayers, "num_heads": numHeads,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"prefill_len": prefillLen, "rope_theta": 10000.0, "mask_value": -1000.0,
+		"eos_token_ids": []int32{256}, "embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+		"final_norm_chain": "final_norm/chain.json",
+		"decode_chunks": []any{
+			map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+			map[string]any{"chain": "dec1/chain.json", "layer_start": 1, "layer_count": 3},
+		},
+		"prefill_chunks": []any{
+			map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": 4},
+		},
+		"lm_head_chunks": []any{
+			map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": 120},
+			map[string]any{"chain": "lm1/chain.json", "vocab_start": 120, "vocab_count": 140},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatalf("write model.json: %v", err)
+	}
+
+	readHWX := func(sub string) []byte {
+		b, err := os.ReadFile(filepath.Join(modelDir, sub, "stage0.hwx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	hwxDec0 := readHWX("dec0")
+	hwxDec1 := readHWX("dec1")
+	hwxPre0 := readHWX("pre0")
+	hwxFN := readHWX("final_norm")
+	hwxLM0 := readHWX("lm0")
+	hwxLM1 := readHWX("lm1")
+
+	rowStride := SurfRow(headDim)
+	cachePlane := SurfPlane(P, headDim)
+	kvSpanAligned := AlignUp(kvDecCacheBytes, 64)
+	kvNewAligned := AlignUp(kvDecNewBytes, 64)
+	xAligned := AlignUp(xDecBytes, 64)
+
+	preKVNewAligned := AlignUp(kvPreNewBytes, 64)
+	preXAligned := AlignUp(xPreBytes, 64)
+
+	type extCounters struct {
+		verifiedDec1PackedKV int
+		sawPrefillKVInDecode bool
+		verifiedChaining     int
+	}
+
+	makeExtTr := func(capFlags uint64, ctr *extCounters) *extTrackingMockTransport {
+		tr := newExtTrackingMockTransport(capFlags)
+		dec0Call := 0
+		dec1Call := 0
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec0):
+				pos := dec0Call
+				dec0Call++
+				totalOut := xAligned + 2*kvNewAligned
+				out := make([]byte, totalOut)
+				copy(out[:xDecBytes], inputs[0][:xDecBytes])
+				x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+				binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+0.5))
+				binary.LittleEndian.PutUint16(out[2*64:], fp16.FromFloat32(13.0)) // dec0->dec1 chaining marker
+				// Write distinct k_new / v_new for layer 0.
+				for h := 0; h < numKVHeads; h++ {
+					binary.LittleEndian.PutUint16(out[xAligned+h*rowStride:], fp16.FromFloat32(float32(20+pos+h)))
+					binary.LittleEndian.PutUint16(out[xAligned+kvNewAligned+h*rowStride:], fp16.FromFloat32(float32(40+pos+h)))
+				}
+				return out
+
+			case bytes.Equal(hwx, hwxDec1):
+				pos := dec1Call
+				dec1Call++
+				// Verify dec0 -> dec1 zero-copy x chaining marker in inputs[0].
+				if got := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][2*64:])); got != 13.0 {
+					t.Errorf("dec1 pos=%d expected dec0 marker 13.0, got %v", pos, got)
+				}
+				ctr.verifiedChaining++
+				// Verify packed KV cache in inputs[2] contains previous decode writes for layers 1..3
+				// or prefill writes (77.0) after phase swap!
+				packedKV := inputs[2]
+				if fp16.ToFloat32(binary.LittleEndian.Uint16(packedKV[0:])) == 77.0 {
+					ctr.sawPrefillKVInDecode = true
+				}
+				if pos > 0 {
+					for k := 0; k < 3; k++ {
+						kBase := (2 * k) * kvSpanAligned
+						vBase := (2*k + 1) * kvSpanAligned
+						layer := 1 + k
+						gotK := fp16.ToFloat32(binary.LittleEndian.Uint16(packedKV[kBase+0*cachePlane+(pos-1)*rowStride:]))
+						gotV := fp16.ToFloat32(binary.LittleEndian.Uint16(packedKV[vBase+0*cachePlane+(pos-1)*rowStride:]))
+						wantK := float32(10*layer + (pos - 1))
+						wantV := float32(50*layer + (pos - 1))
+						if gotK == wantK && gotV == wantV {
+							ctr.verifiedDec1PackedKV++
+						} else if gotK == 77.0 {
+							ctr.verifiedDec1PackedKV++
+						}
+					}
+				}
+				totalOut := xAligned + 6*kvNewAligned
+				out := make([]byte, totalOut)
+				copy(out[:xDecBytes], inputs[0][:xDecBytes])
+				x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+				binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+0.5))
+				binary.LittleEndian.PutUint16(out[3*64:], fp16.FromFloat32(19.0)) // dec1->final_norm marker
+				for k := 0; k < 3; k++ {
+					layer := 1 + k
+					kOff := xAligned + (2*k)*kvNewAligned
+					vOff := xAligned + (2*k+1)*kvNewAligned
+					for h := 0; h < numKVHeads; h++ {
+						binary.LittleEndian.PutUint16(out[kOff+h*rowStride:], fp16.FromFloat32(float32(10*layer+pos+h)))
+						binary.LittleEndian.PutUint16(out[vOff+h*rowStride:], fp16.FromFloat32(float32(50*layer+pos+h)))
+					}
+				}
+				return out
+
+			case bytes.Equal(hwx, hwxPre0):
+				totalOut := preXAligned + 8*preKVNewAligned
+				out := make([]byte, totalOut)
+				copy(out[:xPreBytes], inputs[0][:xPreBytes])
+				// Mark last token column channel 3 with 19.0 so final_norm sees valid hidden state.
+				preRow := SurfRow(prefillLen)
+				binary.LittleEndian.PutUint16(out[3*preRow+2*(prefillLen-1):], fp16.FromFloat32(19.0))
+				// Set x[0] of last prefill token to 65 ('A').
+				binary.LittleEndian.PutUint16(out[0*preRow+2*(prefillLen-1):], fp16.FromFloat32(65.0))
+				for k := 0; k < 4; k++ {
+					kOff := preXAligned + (2*k)*preKVNewAligned
+					binary.LittleEndian.PutUint16(out[kOff+0*rowStride:], fp16.FromFloat32(77.0))
+					binary.LittleEndian.PutUint16(out[kOff+1*rowStride:], fp16.FromFloat32(77.0))
+				}
+				return out
+
+			case bytes.Equal(hwx, hwxFN):
+				if got := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][3*64:])); got != 19.0 {
+					t.Errorf("final_norm expected marker 19.0, got %v", got)
+				}
+				ctr.verifiedChaining++
+				out := make([]byte, xDecBytes)
+				copy(out, inputs[0][:xDecBytes])
+				// Add a recognizable channel-1 scale so we prove lm_head read final_norm's output.
+				binary.LittleEndian.PutUint16(out[1*64:], fp16.FromFloat32(23.0))
+				return out
+
+			case bytes.Equal(hwx, hwxLM0), bytes.Equal(hwx, hwxLM1):
+				if got := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][1*64:])); got != 23.0 {
+					t.Errorf("lm_head expected final_norm marker 23.0, got %v", got)
+				}
+				vStart, vCount := 0, 120
+				if bytes.Equal(hwx, hwxLM1) {
+					vStart, vCount = 120, 140
+				}
+				x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+				pick := x0
+				if pick > 'D' {
+					pick = 256
+				}
+				out := make([]byte, SurfSpan(vCount, 1, 1))
+				for v := 0; v < vCount; v++ {
+					// Give every vocab entry a deterministic non-constant logit to verify exact float32 equality!
+					val := float32(-3.0) + float32(vStart+v)*0.005
+					if vStart+v == pick {
+						val = 11.5
+					}
+					binary.LittleEndian.PutUint16(out[v*64:], fp16.FromFloat32(val))
+				}
+				return out
+
+			default:
+				t.Fatalf("unexpected hwx len=%d", len(hwx))
+				return nil
+			}
+		}
+		return tr
+	}
+
+	// Reference run with CapFlags = 0 (external surfaces disabled).
+	var refCtr extCounters
+	trRef := makeExtTr(0, &refCtr)
+	engRef, err := OpenEngine(trRef, modelDir, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenEngine CapFlags=0: %v", err)
+	}
+	resRef, err := engRef.Generate([]int32{64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+	if err != nil {
+		t.Fatalf("Generate CapFlags=0: %v", err)
+	}
+	logitsRef := append([]float32(nil), engRef.LastLogits()...)
+	if resRef.ExternalSurfaces || trRef.LoadExternalCalls != 0 || trRef.ExecSyncCalls != 0 || trRef.SurfaceCreateCalls != 0 {
+		t.Fatalf("CapFlags=0 unexpectedly used external surfaces: flag=%v loadExt=%d execSync=%d surfCreate=%d",
+			resRef.ExternalSurfaces, trRef.LoadExternalCalls, trRef.ExecSyncCalls, trRef.SurfaceCreateCalls)
+	}
+	if err := engRef.Close(); err != nil {
+		t.Fatalf("Close ref: %v", err)
+	}
+	trRef.assertZeroLeaks(t)
+
+	// Subtest 1: CapFlags = CapH16ExternalSurfaces -> byte-identical logits, LoadExternalCalls > 0,
+	// ExecSyncCalls > 0, shared extRopeMask, packed-KV direct write, 0 leaks!
+	t.Run("cap_enabled_byte_identical_and_packed_kv_direct", func(t *testing.T) {
+		var extCtr extCounters
+		trExt := makeExtTr(ane.CapH16ExternalSurfaces, &extCtr)
+		engExt, err := OpenEngine(trExt, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ext: %v", err)
+		}
+		if !engExt.extEnabled || !engExt.extDecodeActive || !engExt.extFinalNorm || !engExt.extFinalNormInExt || !engExt.extLMHeadActive {
+			t.Fatalf("expected all external flags active: enabled=%v dec=%v fn=%v fnIn=%v lm=%v",
+				engExt.extEnabled, engExt.extDecodeActive, engExt.extFinalNorm, engExt.extFinalNormInExt, engExt.extLMHeadActive)
+		}
+		if engExt.extRopeMask == nil {
+			t.Fatalf("expected shared extRopeMask across decode chunks")
+		}
+		if !engExt.decodeChunks[1].extXChainedIn {
+			t.Fatalf("expected decode_chunks[1] x chained zero-copy from decode_chunks[0].extOut")
+		}
+		// Verify packed KV cache slices for layers 1..3 point directly inside dec1's CPU-mapped ExternalSurface!
+		if len(engExt.decodeChunks[1].extPackedSurfs) != 1 {
+			t.Fatalf("expected 1 packed KV external surface on dec1, got %d", len(engExt.decodeChunks[1].extPackedSurfs))
+		}
+		packedBytes := engExt.decodeChunks[1].extPackedSurfs[0].Bytes()
+		pStart := uintptr(unsafe.Pointer(&packedBytes[0]))
+		pEnd := uintptr(unsafe.Pointer(&packedBytes[len(packedBytes)-1]))
+		for layer := 1; layer <= 3; layer++ {
+			kPtr := uintptr(unsafe.Pointer(&engExt.kCache[layer][0]))
+			vPtr := uintptr(unsafe.Pointer(&engExt.vCache[layer][0]))
+			if kPtr < pStart || kPtr > pEnd || vPtr < pStart || vPtr > pEnd {
+				t.Fatalf("layer %d KV cache did not alias dec1 packed ExternalSurface", layer)
+			}
+		}
+
+		resExt, err := engExt.Generate([]int32{64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate ext: %v", err)
+		}
+		if !resExt.ExternalSurfaces {
+			t.Fatalf("expected GenerateResult.ExternalSurfaces=true")
+		}
+		if resExt.Text != resRef.Text || !reflect.DeepEqual(resExt.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(engExt.LastLogits(), logitsRef) {
+			t.Fatalf("ext output mismatch vs CapFlags=0 reference: got text=%q tokens=%v want text=%q tokens=%v",
+				resExt.Text, resExt.GeneratedTokens, resRef.Text, resRef.GeneratedTokens)
+		}
+		if trExt.LoadExternalCalls == 0 || trExt.ExecSyncCalls == 0 || trExt.SurfaceCreateCalls == 0 {
+			t.Fatalf("expected external calls > 0, got loadExt=%d execSync=%d surfCreate=%d",
+				trExt.LoadExternalCalls, trExt.ExecSyncCalls, trExt.SurfaceCreateCalls)
+		}
+		if extCtr.verifiedDec1PackedKV == 0 || extCtr.verifiedChaining == 0 {
+			t.Fatalf("expected packed KV and chaining checks to run, got kv=%d chain=%d",
+				extCtr.verifiedDec1PackedKV, extCtr.verifiedChaining)
+		}
+
+		if err := engExt.Close(); err != nil {
+			t.Fatalf("Close ext: %v", err)
+		}
+		trExt.assertZeroLeaks(t)
+	})
+
+	// Subtest 2: External surfaces + streamLMHead (extNormedX stays active while lm_head streams!).
+	t.Run("ext_surfaces_with_stream_lm_head", func(t *testing.T) {
+		var extCtr extCounters
+		trExt := makeExtTr(ane.CapH16ExternalSurfaces, &extCtr)
+		trExt.maxLoadedPrograms = 4 // fits dec0 + dec1 + final_norm + lm0; lm1 triggers streamLMHead
+		engExt, err := OpenEngine(trExt, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ext streamLMHead: %v", err)
+		}
+		if !engExt.extEnabled || !engExt.streamLMHead || !engExt.extLMHeadActive || engExt.extNormedX == nil {
+			t.Fatalf("expected extEnabled+streamLMHead+extLMHeadActive+extNormedX, got %v/%v/%v/%v",
+				engExt.extEnabled, engExt.streamLMHead, engExt.extLMHeadActive, engExt.extNormedX != nil)
+		}
+		resExt, err := engExt.Generate([]int32{64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate ext streamLMHead: %v", err)
+		}
+		if resExt.Text != resRef.Text || !reflect.DeepEqual(resExt.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(engExt.LastLogits(), logitsRef) {
+			t.Fatalf("ext+streamLMHead mismatch vs ref")
+		}
+		if err := engExt.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		trExt.assertZeroLeaks(t)
+	})
+
+	// Subtest 3: External surfaces + phaseSwappedPrefill (exact prefill multiple + tail decode + Reset).
+	t.Run("ext_surfaces_with_phase_swapped_prefill", func(t *testing.T) {
+		var extCtr extCounters
+		trExt := makeExtTr(ane.CapH16ExternalSurfaces, &extCtr)
+		trExt.maxLoadedPrograms = 5 // fits 2 dec + 1 fn + 2 lm = 5; pre0 triggers phase swap
+		engExt, err := OpenEngine(trExt, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		// Exact prefill multiple (2 tokens -> pre0 -> ExtractLastPrefillToken -> ComputeLogits -> decode loop).
+		res1, err := engExt.Generate([]int32{64, 64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate exact prefill: %v", err)
+		}
+		if !engExt.phaseSwappedPrefill || !res1.ExternalSurfaces || !extCtr.sawPrefillKVInDecode || res1.Text != "ABCD" {
+			t.Fatalf("unexpected phase-swapped ext result: phaseSwap=%v ext=%v sawPrefillKV=%v text=%q",
+				engExt.phaseSwappedPrefill, res1.ExternalSurfaces, extCtr.sawPrefillKVInDecode, res1.Text)
+		}
+		engExt.Reset()
+		extCtr.sawPrefillKVInDecode = false
+		// Mixed prefill + tail decode (3 tokens).
+		res2, err := engExt.Generate([]int32{64, 64, 64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate mixed prefill: %v", err)
+		}
+		if res2.Text != "ABCD" || !extCtr.sawPrefillKVInDecode {
+			t.Fatalf("unexpected mixed prefill result: text=%q sawPrefillKV=%v", res2.Text, extCtr.sawPrefillKVInDecode)
+		}
+		if err := engExt.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		trExt.assertZeroLeaks(t)
+	})
+
+	// Subtest 3b: ExternalMockTransport + LOAD ENOMEM (cap=2) falls back cleanly to streamDecode
+	// with 0 leaked surfaces/FDs/mmaps and byte-identical logits.
+	t.Run("ext_transport_enomem_falls_back_to_stream_decode", func(t *testing.T) {
+		var ctr extCounters
+		tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+		tr.maxLoadedPrograms = 2
+		tr.loadCapacityErr = syscall.ENOMEM
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ext ENOMEM cap=2: %v", err)
+		}
+		if !eng.streamDecode || eng.extEnabled {
+			t.Fatalf("expected streamDecode=true and extEnabled=false, got %v/%v", eng.streamDecode, eng.extEnabled)
+		}
+		if tr.OpenExtSurfacesCount() != 0 {
+			t.Fatalf("expected 0 open external surfaces after fallback to streamDecode, got %d", tr.OpenExtSurfacesCount())
+		}
+		res, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if !res.StreamDecode || !reflect.DeepEqual(res.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(eng.LastLogits(), logitsRef) {
+			t.Fatalf("ext->streamDecode fallback output mismatch vs ref")
+		}
+		if err := eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest 4: Gracefully disabled when !opts.InPlace or PageSize != 16K.
+	t.Run("disabled_when_copy_mode_or_non_16k_page", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			inPlace  bool
+			pageSize int
+		}{
+			{"copy_mode", false, ane.PageSize16K},
+			{"4k_page_copy_mode", false, 4096},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var ctr extCounters
+				tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+				tr.HostPageSize = tc.pageSize
+				eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: tc.inPlace})
+				if err != nil {
+					t.Fatalf("OpenEngine: %v", err)
+				}
+				res, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+				if err != nil {
+					t.Fatalf("Generate: %v", err)
+				}
+				if res.ExternalSurfaces || tr.LoadExternalCalls != 0 || tr.ExecSyncCalls != 0 || tr.SurfaceCreateCalls != 0 {
+					t.Fatalf("expected external surfaces disabled in %s", tc.name)
+				}
+				if !reflect.DeepEqual(res.GeneratedTokens, resRef.GeneratedTokens) {
+					t.Fatalf("output mismatch in %s", tc.name)
+				}
+				_ = eng.Close()
+				tr.assertZeroLeaks(t)
+			})
+		}
+	})
+
+	// Subtest 5: Partial-load rollback, surface-create fallback, ExecSync error fence cleanup,
+	// and intra-program aliasing guard -> 0 leaked surfaces/fences/FDs/mmaps!
+	t.Run("partial_load_rollback_and_fault_leak_free", func(t *testing.T) {
+		// 5a: H16LoadExternal EIO on dec1 -> rollback dec0 + all allocated external surfaces.
+		{
+			var ctr extCounters
+			tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+			tr.loadHook = func(_ int, hwx []byte, external bool) error {
+				if external && bytes.Equal(hwx, hwxDec1) {
+					return syscall.EIO
+				}
+				return nil
+			}
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO on dec1 H16LoadExternal, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+
+		// 5b: H16LoadExternal EIO on lm1 -> rollback dec0, dec1, final_norm, lm0 + all external surfaces.
+		{
+			var ctr extCounters
+			tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+			tr.loadHook = func(_ int, hwx []byte, external bool) error {
+				if external && bytes.Equal(hwx, hwxLM1) {
+					return syscall.EIO
+				}
+				return nil
+			}
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO on lm1 H16LoadExternal, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+
+		// 5c: H16SurfaceCreate ENOMEM mid-setup -> rolls back partial external surfaces and falls
+		// back cleanly to standard PrepareChain with 0 leaks and identical logits!
+		{
+			var ctr extCounters
+			tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+			createCalls := 0
+			tr.surfaceCreateHook = func(_ int, _ uint64) error {
+				createCalls++
+				if createCalls == 3 {
+					return syscall.ENOMEM
+				}
+				return nil
+			}
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("expected graceful fallback on H16SurfaceCreate ENOMEM, got %v", err)
+			}
+			if eng.extEnabled {
+				t.Fatalf("expected extEnabled=false after H16SurfaceCreate ENOMEM fallback")
+			}
+			res, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+			if err != nil {
+				t.Fatalf("Generate after fallback: %v", err)
+			}
+			if !reflect.DeepEqual(res.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(eng.LastLogits(), logitsRef) {
+				t.Fatalf("fallback output mismatch vs ref")
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+
+		// 5d: Mmap ENOMEM during AllocateExternalSurface -> strictly fatal, 0 leaked surfaces/FDs.
+		{
+			var ctr extCounters
+			tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+			tr.MockTransport.MmapFailAt = 2
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.ENOMEM) {
+				t.Fatalf("expected fatal Mmap ENOMEM during external surface mmap, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		}
+
+		// 5e: H16ExecSync error mid-fence-chain (at dec1 while holding dec0's outFence!) -> 0 leaked fences!
+		{
+			var ctr extCounters
+			tr := makeExtTr(ane.CapH16ExternalSurfaces, &ctr)
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine: %v", err)
+			}
+			tr.execSyncHook = func(_ int, hwx []byte, inFence int32, _ bool) error {
+				if bytes.Equal(hwx, hwxDec1) {
+					if inFence < 0 {
+						t.Errorf("expected live inFence from dec0 on dec1 ExecSync")
+					}
+					return syscall.EIO
+				}
+				return nil
+			}
+			if _, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 2, Sample: SampleParams{Temp: 0}}, nil); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO from dec1 ExecSync, got %v", err)
+			}
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("leaked %d sync_file fence(s) after mid-chain ExecSync error", tr.OpenFencesCount())
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+
+		// 5f: Intra-program aliasing guard rejects duplicate FD across slots.
+		{
+			dupFD := int32(42)
+			if err := validateNoIntraProgramAliasing(&ane.ExternalSurfaceBindings{
+				Stage0Inputs: map[int]int32{0: dupFD, 1: dupFD},
+			}); err == nil {
+				t.Fatalf("expected aliasing rejection for duplicate input fds")
+			}
+			if err := validateNoIntraProgramAliasing(&ane.ExternalSurfaceBindings{
+				Stage0Inputs: map[int]int32{0: dupFD},
+				Stage0Output: &dupFD,
+			}); err == nil {
+				t.Fatalf("expected aliasing rejection for input/output fd collision")
+			}
+		}
+	})
+}
+
+// buildRealisticAlignedHWX mirrors real Vane/Hwx.lean output:
+//   - __FVMLIB segment vmsize (+0x20) is 16 KiB-aligned allocSize
+//   - __FVMLIB section name is "__const" (inputs) or "__data" (outputs), NOT shortName
+//   - On H16 (alignSectSize=true), section header size (soff+0x28) is ALSO 16 KiB-aligned allocSize
+//   - LC_BUF_REF (cmd=0x40) carries vmBase at [0x10..0x18] and shortName at [0x18..0x20]
+//   - Tensor descriptors (cmd=4, subtype=3) carry exact logical span (n * batchStride)
+func buildRealisticAlignedHWX(chip uint32, surfaces []syntheticSurface, alignSectSize bool) []byte {
+	hwx := buildSyntheticHWX(chip, surfaces)
+	ncmds := binary.LittleEndian.Uint32(hwx[0x10:])
+	cursor := 32
+	var lastVmBase uint64
+	for ci := uint32(0); ci < ncmds; ci++ {
+		cmd := binary.LittleEndian.Uint32(hwx[cursor:])
+		cmdsize := int(binary.LittleEndian.Uint32(hwx[cursor+4:]))
+		if cmd == 0x19 && cmdsize >= 72 {
+			segname, err := readFixedASCIIZero(hwx, cursor+8, 16)
+			if err == nil && segname == "__FVMLIB" {
+				vmsize := binary.LittleEndian.Uint64(hwx[cursor+0x20:])
+				initprot := binary.LittleEndian.Uint32(hwx[cursor+0x3c:])
+				aligned := uint64(AlignUp(int(vmsize), ane.PageSize16K))
+				binary.LittleEndian.PutUint64(hwx[cursor+0x20:], aligned)
+				soff := cursor + 72
+				sectName := "__const"
+				if initprot == 2 {
+					sectName = "__data"
+				}
+				clear(hwx[soff : soff+16])
+				copy(hwx[soff:soff+16], sectName)
+				lastVmBase = binary.LittleEndian.Uint64(hwx[soff+0x20:])
+				if alignSectSize {
+					binary.LittleEndian.PutUint64(hwx[soff+0x28:], aligned)
+				}
+			}
+		} else if cmd == 0x40 && cmdsize >= 32 {
+			binary.LittleEndian.PutUint64(hwx[cursor+0x10:], lastVmBase)
+		}
+		cursor += cmdsize
+	}
+	return hwx
+}
+
+// TestExternalSurfaces16KAlignedHWXVMSize is a regression test for real Vane/Hwx.lean
+// binaries on both H16 (M4: "__const"/"__data" sections with BOTH vmsize AND sectSize
+// 16 KiB-aligned, resolving exact logical span via LC_BUF_REF -> tensor descriptor) and
+// H17 (M5: "__const"/"__data" sections with 16 KiB-aligned vmsize). Non-16 KiB-multiple
+// sizes like xBytes=57344 (Qwen2.5-0.5B D=896) and outBytes=286720 (Qwen3 last lm_head)
+// must activate external surfaces cleanly and produce bit-exact logits on both chips.
+func TestExternalSurfaces16KAlignedHWXVMSize(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		chip          uint32
+		alignSectSize bool
+	}{
+		{"h16_m4_aligned_vmsize_and_sectsize", ane.ChipH16, true},
+		{"h17_m5_aligned_vmsize", ane.ChipH17, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				D          = 896 // xBytes = 896*64 = 57344 (not 16 KiB aligned; vmsize = 65536)
+				numLayers  = 1
+				numHeads   = 1
+				numKVHeads = 1
+				headDim    = 4
+				vocabSize  = 4480 // outBytes = 4480*64 = 286720 (not 16 KiB aligned; vmsize = 294912)
+				ctxLen     = 8
+				P          = ctxLen - 1
+			)
+
+			xBytes := SurfSpan(D, 1, 1)
+			ropeBytes := SurfSpan(headDim/2, 1, 1)
+			maskBytes := SurfRow(ctxLen)
+			kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+			kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+			lmOutBytes := SurfSpan(vocabSize, 1, 1)
+
+			if xBytes != 57344 || lmOutBytes != 286720 {
+				t.Fatalf("unexpected test sizes: xBytes=%d lmOutBytes=%d", xBytes, lmOutBytes)
+			}
+
+			modelDir := t.TempDir()
+			buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+			embedVals := make([]uint16, vocabSize*D)
+			for id := 0; id < 260; id++ {
+				embedVals[id*D+0] = fp16.FromFloat32(float32(id))
+			}
+			if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), 1, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+			writeUnaryChain(t, filepath.Join(modelDir, "final_norm"), xBytes, xBytes)
+			writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, lmOutBytes)
+
+			patchAligned := func(sub string) []byte {
+				p := filepath.Join(modelDir, sub, "stage0.hwx")
+				orig, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				specs, err := parseHWXSurfaceSpecs(orig)
+				if err != nil {
+					t.Fatalf("parse orig %s: %v", sub, err)
+				}
+				var surfs []syntheticSurface
+				for _, sp := range specs {
+					surfs = append(surfs, syntheticSurface{dir: sp.dir, size: uint64(sp.logicalSize)})
+				}
+				aligned := buildRealisticAlignedHWX(tc.chip, surfs, tc.alignSectSize)
+				if err := os.WriteFile(p, aligned, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				// Verify parseHWXSurfaceSpecs recovers exact logicalSize AND 16K-aligned allocSize
+				// even when __FVMLIB section names are "__const"/"__data" and sectSize == vmsize (H16)!
+				gotSpecs, err := parseHWXSurfaceSpecs(aligned)
+				if err != nil {
+					t.Fatalf("parse aligned %s: %v", sub, err)
+				}
+				for i, sp := range gotSpecs {
+					if sp.logicalSize != specs[i].logicalSize {
+						t.Fatalf("%s surf[%d] logicalSize=%d, want %d", sub, i, sp.logicalSize, specs[i].logicalSize)
+					}
+					wantAlloc := AlignUp(specs[i].logicalSize, ane.PageSize16K)
+					if sp.allocSize != wantAlloc {
+						t.Fatalf("%s surf[%d] allocSize=%d, want %d", sub, i, sp.allocSize, wantAlloc)
+					}
+				}
+				return aligned
+			}
+			hwxDec := patchAligned("dec0")
+			hwxFN := patchAligned("final_norm")
+			hwxLM := patchAligned("lm0")
+
+			rawModel, _ := json.Marshal(map[string]any{
+				"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": numHeads,
+				"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+				"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+				"tokenizer_path": "tokenizer.json", "final_norm_chain": "final_norm/chain.json",
+				"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1}},
+				"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+			})
+			if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			xAligned := AlignUp(xBytes, 64)
+			kvNewAligned := AlignUp(kvNewBytes, 64)
+			makeTr := func(capFlags uint64) *extTrackingMockTransport {
+				base := ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+					"/dev/accel/accel0": {
+						ABIVersion: ane.ABIV3,
+						ChipFamily: tc.chip,
+					},
+				}, nil)
+				tr := &extTrackingMockTransport{
+					ExternalMockTransport: ane.NewExternalMockTransport(base, capFlags),
+					openFDs:               map[int]bool{},
+					loadedFDs:             map[int]bool{},
+					fdToHWX:               map[int][]byte{},
+					activeMmaps:           map[uintptr]int{},
+				}
+				tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+					switch {
+					case bytes.Equal(hwx, hwxDec):
+						out := make([]byte, xAligned+2*kvNewAligned)
+						x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+						binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+1.0))
+						return out
+					case bytes.Equal(hwx, hwxFN):
+						out := make([]byte, xBytes)
+						copy(out, inputs[0][:xBytes])
+						return out
+					case bytes.Equal(hwx, hwxLM):
+						x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+						pick := x0
+						if pick > 'B' {
+							pick = 256
+						}
+						out := make([]byte, lmOutBytes)
+						for v := 0; v < vocabSize; v++ {
+							val := float32(-2.0)
+							if v == pick {
+								val = 9.5
+							}
+							binary.LittleEndian.PutUint16(out[v*64:], fp16.FromFloat32(val))
+						}
+						return out
+					default:
+						t.Fatalf("unexpected hwx")
+						return nil
+					}
+				}
+				return tr
+			}
+
+			trRef := makeTr(0)
+			engRef, err := OpenEngine(trRef, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine ref: %v", err)
+			}
+			resRef, err := engRef.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+			if err != nil {
+				t.Fatalf("Generate ref: %v", err)
+			}
+			logitsRef := append([]float32(nil), engRef.LastLogits()...)
+			_ = engRef.Close()
+			trRef.assertZeroLeaks(t)
+
+			trExt := makeTr(ane.CapH16ExternalSurfaces)
+			engExt, err := OpenEngine(trExt, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine ext: %v", err)
+			}
+			resExt, err := engExt.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+			if err != nil {
+				t.Fatalf("Generate ext: %v", err)
+			}
+			if !resExt.ExternalSurfaces || !engExt.extDecodeActive || !engExt.extLMHeadActive {
+				t.Fatalf("expected external surfaces active on %s: res=%v dec=%v lm=%v",
+					tc.name, resExt.ExternalSurfaces, engExt.extDecodeActive, engExt.extLMHeadActive)
+			}
+			if trExt.LoadExternalCalls == 0 || trExt.ExecSyncCalls == 0 {
+				t.Fatalf("expected LoadExternalCalls/ExecSyncCalls > 0, got %d/%d", trExt.LoadExternalCalls, trExt.ExecSyncCalls)
+			}
+			if resExt.Text != "AB" || !reflect.DeepEqual(resExt.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(engExt.LastLogits(), logitsRef) {
+				t.Fatalf("bit-exact mismatch on %s: got %q (%v) want %q (%v)",
+					tc.name, resExt.Text, resExt.GeneratedTokens, resRef.Text, resRef.GeneratedTokens)
+			}
+			_ = engExt.Close()
+			trExt.assertZeroLeaks(t)
+		})
+	}
+}
+
+// writeTwoStageDecodeChain writes a 2-stage DAG decode chunk so inspectSingleStageChain
+// marks it ineligible (!plans.allDecOK) while 1-stage final_norm -> lm_head remains eligible.
+func writeTwoStageDecodeChain(
+	t *testing.T,
+	dir string,
+	xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes int,
+) (hwx0, hwx1 []byte) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	offX := 0
+	offCos := AlignUp(offX+xBytes, 64)
+	offSin := AlignUp(offCos+ropeBytes, 64)
+	offMask := AlignUp(offSin+ropeBytes, 64)
+	packedIn := AlignUp(offMask+maskBytes, 64)
+
+	outOffK := AlignUp(xBytes, 64)
+	outOffV := AlignUp(outOffK+kvNewBytes, 64)
+	totalOut := AlignUp(outOffV+kvNewBytes, 64)
+
+	hwx0 = buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(packedIn)},
+		{dir: 1, size: uint64(kvCacheBytes)},
+		{dir: 1, size: uint64(kvCacheBytes)},
+		{dir: 2, size: uint64(totalOut)},
+	})
+	hwx1 = buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+		{dir: 1, size: uint64(xBytes)},
+		{dir: 2, size: uint64(xBytes)},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "s0.hwx"), hwx0, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "s1.hwx"), hwx1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s0Man, _ := json.Marshal(map[string]any{
+		"verification": "semantic",
+		"outputs": []any{
+			map[string]any{"name": "x_mid", "offset": 0, "bytes": xBytes},
+			map[string]any{"name": "k_new", "offset": outOffK, "bytes": kvNewBytes},
+			map[string]any{"name": "v_new", "offset": outOffV, "bytes": kvNewBytes},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "s0_manifest.json"), s0Man, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chainRaw, _ := json.Marshal(map[string]any{
+		"version": 2, "kind": "dag", "verification": "semantic",
+		"inputs": []any{
+			map[string]any{"name": "x", "bytes": xBytes},
+			map[string]any{"name": "cos", "bytes": ropeBytes},
+			map[string]any{"name": "sin", "bytes": ropeBytes},
+			map[string]any{"name": "attn_mask", "bytes": maskBytes},
+			map[string]any{"name": "k_cache", "bytes": kvCacheBytes},
+			map[string]any{"name": "v_cache", "bytes": kvCacheBytes},
+		},
+		"stages": []any{
+			map[string]any{
+				"name": "s0", "hwx": "s0.hwx", "manifest": "s0_manifest.json",
+				"inputs": []any{
+					map[string]any{"from": "packed", "slots": []any{
+						map[string]any{"from": "input", "index": 0, "dst_offset": offX, "bytes": xBytes},
+						map[string]any{"from": "input", "index": 1, "dst_offset": offCos, "bytes": ropeBytes},
+						map[string]any{"from": "input", "index": 2, "dst_offset": offSin, "bytes": ropeBytes},
+						map[string]any{"from": "input", "index": 3, "dst_offset": offMask, "bytes": maskBytes},
+					}},
+					map[string]any{"from": "input", "index": 4},
+					map[string]any{"from": "input", "index": 5},
+				},
+			},
+			map[string]any{
+				"name": "s1", "hwx": "s1.hwx",
+				"inputs": []any{
+					map[string]any{"from": "stage", "stage": "s0", "output": 0},
+				},
+			},
+		},
+		"outputs": []any{
+			map[string]any{"name": "x_out", "stage": "s1", "output": 0},
+			map[string]any{"name": "k_new", "stage": "s0", "output": 1},
+			map[string]any{"name": "v_new", "stage": "s0", "output": 2},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "chain.json"), chainRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return hwx0, hwx1
+}
+
+// TestExternalWin1WithMultiStageDecodeChunk is a regression test for Defect 2:
+// when !plans.allDecOK (2-stage decode chunk) && plans.fnChainLM (1-stage final_norm -> lm_head),
+// loadDecodePhaseExternal MUST bind non-nil e.kCache/e.vCache and preserve them across
+// PrefillStep phase swaps and DecodeStep.
+func TestExternalWin1WithMultiStageDecodeChunk(t *testing.T) {
+	const (
+		D          = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 12
+		prefillLen = 2
+		P          = ctxLen - 1
+		Ppre       = ctxLen - prefillLen
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D] = fp16.FromFloat32(float32(id))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xDec := SurfSpan(D, 1, 1)
+	ropeDec := SurfSpan(headDim/2, 1, 1)
+	maskDec := SurfRow(ctxLen)
+	kvDec := SurfSpan(numKVHeads, P, headDim)
+	kvNewDec := SurfSpan(numKVHeads, 1, headDim)
+
+	xPre := SurfSpan(D, 1, prefillLen)
+	ropePre := SurfSpan(headDim/2, 1, prefillLen)
+	maskPre := SurfSpan(1, prefillLen, ctxLen)
+	kvPre := SurfSpan(numKVHeads, Ppre, headDim)
+	kvNewPre := SurfSpan(numKVHeads, prefillLen, headDim)
+
+	hwxDecS0, hwxDecS1 := writeTwoStageDecodeChain(t, filepath.Join(modelDir, "dec0"), xDec, ropeDec, maskDec, kvDec, kvNewDec)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "pre0"), xPre, ropePre, maskPre, kvPre, kvNewPre)
+	writeUnaryChain(t, filepath.Join(modelDir, "final_norm"), xDec, xDec)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDec, SurfSpan(vocabSize, 1, 1))
+
+	hwxPre, _ := os.ReadFile(filepath.Join(modelDir, "pre0", "stage0.hwx"))
+	hwxFN, _ := os.ReadFile(filepath.Join(modelDir, "final_norm", "stage0.hwx"))
+	hwxLM, _ := os.ReadFile(filepath.Join(modelDir, "lm0", "stage0.hwx"))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "llama", "hidden_size": D, "num_layers": 1, "num_heads": 1,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"prefill_len": prefillLen, "rope_theta": 10000.0, "eos_token_ids": []int32{256},
+		"embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+		"final_norm_chain": "final_norm/chain.json",
+		"decode_chunks":    []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1}},
+		"prefill_chunks":   []any{map[string]any{"chain": "pre0/chain.json", "layer_start": 0, "layer_count": 1}},
+		"lm_head_chunks":   []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	decOutOffK := AlignUp(xDec, 64)
+	decTotalOut := AlignUp(AlignUp(decOutOffK+kvNewDec, 64)+kvNewDec, 64)
+	preOutOffK := AlignUp(xPre, 64)
+	preTotalOut := AlignUp(AlignUp(preOutOffK+kvNewPre, 64)+kvNewPre, 64)
+
+	sawPrefillKV := false
+	tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+	tr.maxLoadedPrograms = 4 // fits 2-stage dec0 + final_norm + lm0 = 4; pre0 forces phase swap
+	tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+		switch {
+		case bytes.Equal(hwx, hwxDecS0):
+			if fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[1][0:])) == 77.0 {
+				sawPrefillKV = true
+			}
+			out := make([]byte, decTotalOut)
+			x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+			binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+1.0))
+			binary.LittleEndian.PutUint16(out[decOutOffK:], fp16.FromFloat32(77.0))
+			return out
+		case bytes.Equal(hwx, hwxDecS1):
+			out := make([]byte, xDec)
+			copy(out, inputs[0][:xDec])
+			return out
+		case bytes.Equal(hwx, hwxPre):
+			out := make([]byte, preTotalOut)
+			copy(out[:xPre], inputs[0][:xPre])
+			binary.LittleEndian.PutUint16(out[preOutOffK:], fp16.FromFloat32(77.0))
+			return out
+		case bytes.Equal(hwx, hwxFN):
+			out := make([]byte, xDec)
+			copy(out, inputs[0][:xDec])
+			return out
+		case bytes.Equal(hwx, hwxLM):
+			x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+			pick := x0
+			if pick > 'B' {
+				pick = 256
+			}
+			out := make([]byte, SurfSpan(vocabSize, 1, 1))
+			for v := 0; v < vocabSize; v++ {
+				val := float32(-1.0)
+				if v == pick {
+					val = 9.0
+				}
+				binary.LittleEndian.PutUint16(out[v*64:], fp16.FromFloat32(val))
+			}
+			return out
+		default:
+			t.Fatalf("unexpected hwx")
+			return nil
+		}
+	}
+
+	eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenEngine: %v", err)
+	}
+	if !eng.extEnabled || eng.extDecodeActive || !eng.extFinalNorm || !eng.extLMHeadActive {
+		t.Fatalf("expected Win1 active with multi-stage decode: enabled=%v dec=%v fn=%v lm=%v",
+			eng.extEnabled, eng.extDecodeActive, eng.extFinalNorm, eng.extLMHeadActive)
+	}
+	if eng.kCache[0] == nil || eng.vCache[0] == nil {
+		t.Fatalf("expected non-nil kCache/vCache when !plans.allDecOK && plans.fnChainLM")
+	}
+
+	// Run 3-token prompt (1 prefill step causing phase swap + 1 tail decode step + autoregressive decode).
+	res, err := eng.Generate([]int32{64, 64, 64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if !sawPrefillKV || res.Text != "AB" || !res.ExternalSurfaces {
+		t.Fatalf("unexpected result: sawPrefillKV=%v text=%q ext=%v", sawPrefillKV, res.Text, res.ExternalSurfaces)
+	}
+	_ = eng.Close()
+	tr.assertZeroLeaks(t)
+}
+
+// TestExternalSurfacesFP16PreconditionsEnforced is a regression test for Defect 3:
+// requires_ne_norm_inputs and requires_non_nan_inputs (whether declared on chain.json
+// or stage manifest.json) must reject -0.0 / NaN inputs under ExternalMockTransport,
+// both on direct ComputeLogits calls and across inter-chunk edges.
+func TestExternalSurfacesFP16PreconditionsEnforced(t *testing.T) {
+	const (
+		D          = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	setupModel := func(t *testing.T, dec1StageNeNorm, fnNeNorm, fnNonNaN bool) (string, []byte, []byte, []byte, []byte) {
+		t.Helper()
+		dir := t.TempDir()
+		buildByteLevelTokenizerFile(t, filepath.Join(dir, "tokenizer.json"))
+		if err := os.WriteFile(filepath.Join(dir, "embed.bin"), make([]byte, vocabSize*D*2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeDedicatedXMultiLayerChunkChain(t, filepath.Join(dir, "dec0"), 1, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+		writeDedicatedXMultiLayerChunkChain(t, filepath.Join(dir, "dec1"), 1, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+		writeUnaryChain(t, filepath.Join(dir, "final_norm"), xBytes, xBytes)
+		writeUnaryChain(t, filepath.Join(dir, "lm0"), xBytes, SurfSpan(vocabSize, 1, 1))
+
+		if dec1StageNeNorm {
+			// Set requires_ne_norm_inputs in dec1's STAGE manifest (not chain.json!) to verify LoadStageManifestMeta!
+			p := filepath.Join(dir, "dec1", "stage0_manifest.json")
+			raw, _ := os.ReadFile(p)
+			var doc map[string]any
+			_ = json.Unmarshal(raw, &doc)
+			doc["requires_ne_norm_inputs"] = true
+			out, _ := json.Marshal(doc)
+			_ = os.WriteFile(p, out, 0o600)
+		}
+		if fnNeNorm || fnNonNaN {
+			p := filepath.Join(dir, "final_norm", "chain.json")
+			raw, _ := os.ReadFile(p)
+			var doc map[string]any
+			_ = json.Unmarshal(raw, &doc)
+			if fnNeNorm {
+				doc["requires_ne_norm_inputs"] = true
+			}
+			if fnNonNaN {
+				doc["requires_non_nan_inputs"] = true
+			}
+			out, _ := json.Marshal(doc)
+			_ = os.WriteFile(p, out, 0o600)
+		}
+
+		rawModel, _ := json.Marshal(map[string]any{
+			"version": 1, "arch": "llama", "hidden_size": D, "num_layers": 2, "num_heads": 1,
+			"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+			"rope_theta": 10000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+			"tokenizer_path": "tokenizer.json", "final_norm_chain": "final_norm/chain.json",
+			"decode_chunks": []any{
+				map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+				map[string]any{"chain": "dec1/chain.json", "layer_start": 1, "layer_count": 1},
+			},
+			"lm_head_chunks": []any{
+				map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize},
+			},
+		})
+		if err := os.WriteFile(filepath.Join(dir, "model.json"), rawModel, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h0, _ := os.ReadFile(filepath.Join(dir, "dec0", "stage0.hwx"))
+		h1, _ := os.ReadFile(filepath.Join(dir, "dec1", "stage0.hwx"))
+		hfn, _ := os.ReadFile(filepath.Join(dir, "final_norm", "stage0.hwx"))
+		hlm, _ := os.ReadFile(filepath.Join(dir, "lm0", "stage0.hwx"))
+		return dir, h0, h1, hfn, hlm
+	}
+
+	xAligned := AlignUp(xBytes, 64)
+	kvNewAligned := AlignUp(kvNewBytes, 64)
+
+	// Subtest A: final_norm requires_ne_norm_inputs=true -> rejects -0.0 and NaN on ComputeLogits!
+	t.Run("final_norm_ne_norm_rejects_negzero_and_nan", func(t *testing.T) {
+		dir, _, _, hfn, hlm := setupModel(t, false, true, false)
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+			if bytes.Equal(hwx, hfn) {
+				return make([]byte, xBytes)
+			}
+			if bytes.Equal(hwx, hlm) {
+				return make([]byte, SurfSpan(vocabSize, 1, 1))
+			}
+			return make([]byte, xAligned+2*kvNewAligned)
+		}
+		eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if !eng.extFinalNorm || eng.extFinalNormInExt {
+			t.Fatalf("expected extFinalNorm=true (Win1) and extFinalNormInExt=false (guard), got %v/%v",
+				eng.extFinalNorm, eng.extFinalNormInExt)
+		}
+		badNegZero := make([]byte, xBytes)
+		binary.LittleEndian.PutUint16(badNegZero[0:], fp16.NegZero)
+		if _, err := eng.ComputeLogits(badNegZero); err == nil {
+			t.Fatalf("expected ComputeLogits to reject -0.0 when final_norm requires_ne_norm_inputs")
+		}
+		badNaN := make([]byte, xBytes)
+		binary.LittleEndian.PutUint16(badNaN[0:], 0x7e00)
+		if _, err := eng.ComputeLogits(badNaN); err == nil {
+			t.Fatalf("expected ComputeLogits to reject NaN when final_norm requires_ne_norm_inputs")
+		}
+		good := make([]byte, xBytes)
+		if _, err := eng.ComputeLogits(good); err != nil {
+			t.Fatalf("expected ComputeLogits to accept canonical +0.0, got %v", err)
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest B: final_norm requires_non_nan_inputs=true -> rejects NaN, allows -0.0!
+	t.Run("final_norm_non_nan_rejects_nan_allows_negzero", func(t *testing.T) {
+		dir, _, _, hfn, hlm := setupModel(t, false, false, true)
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+			if bytes.Equal(hwx, hfn) {
+				return make([]byte, xBytes)
+			}
+			if bytes.Equal(hwx, hlm) {
+				return make([]byte, SurfSpan(vocabSize, 1, 1))
+			}
+			return make([]byte, xAligned+2*kvNewAligned)
+		}
+		eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		badNaN := make([]byte, xBytes)
+		binary.LittleEndian.PutUint16(badNaN[0:], 0x7e00)
+		if _, err := eng.ComputeLogits(badNaN); err == nil {
+			t.Fatalf("expected ComputeLogits to reject NaN")
+		}
+		negZero := make([]byte, xBytes)
+		binary.LittleEndian.PutUint16(negZero[0:], fp16.NegZero)
+		if _, err := eng.ComputeLogits(negZero); err != nil {
+			t.Fatalf("expected ComputeLogits to accept -0.0 when only requires_non_nan_inputs=true, got %v", err)
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest C: dec0 outputs -0.0 into dec1 (which has stage manifest requires_ne_norm_inputs=true) ->
+	// zero-copy chaining dec0->dec1 is declined and ValidateFP16Inputs rejects -0.0 before dec1 ExecSync!
+	t.Run("inter_chunk_stage_manifest_ne_norm_rejects_negzero_output", func(t *testing.T) {
+		dir, _, _, hfn, hlm := setupModel(t, true, false, false)
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		decCalls := 0
+		tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+			if bytes.Equal(hwx, hfn) {
+				return make([]byte, xBytes)
+			}
+			if bytes.Equal(hwx, hlm) {
+				return make([]byte, SurfSpan(vocabSize, 1, 1))
+			}
+			decCalls++
+			out := make([]byte, xAligned+2*kvNewAligned)
+			if decCalls == 1 {
+				// Emit -0.0 in dec0's x_out!
+				binary.LittleEndian.PutUint16(out[0:], fp16.NegZero)
+			}
+			return out
+		}
+		eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if eng.decodeChunks[1].extXChainedIn {
+			t.Fatalf("expected dec1.extXChainedIn=false when dec1 stage manifest sets requires_ne_norm_inputs=true")
+		}
+		if _, err := eng.DecodeLayersStep(0); err == nil {
+			t.Fatalf("expected DecodeLayersStep to reject -0.0 passed from dec0 to dec1")
+		}
+		if decCalls != 1 {
+			t.Fatalf("expected dec1 ExecSync to be blocked before executing, got decCalls=%d", decCalls)
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+}
+
+// TestRuntimeStreamDecodeTransitionPreservesNonExtHidden is a regression test for Defect 4:
+// when extDecodeActive == true && extLMHeadActive == false (e.g. 2-stage lm_head, extLMHeadIn == nil)
+// and ensureLMHeadChunkLoaded hits LOAD ENOMEM at runtime, enterStreamDecodeFromRuntime MUST
+// snapshot xHidden BEFORE unloadDecodeChains unmaps decodeChunks[N-1]'s output surface.
+func TestRuntimeStreamDecodeTransitionPreservesNonExtHidden(t *testing.T) {
+	const (
+		D          = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D] = fp16.FromFloat32(float32(id))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), 1, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+
+	// Write two 2-stage lm_head chunks so plans.allLMOK == false (extLMHeadActive == false, extLMHeadIn == nil!).
+	writeTwoStageLM := func(sub string, vCount int) ([]byte, []byte) {
+		dir := filepath.Join(modelDir, sub)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outBytes := SurfSpan(vCount, 1, 1)
+		h0 := buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(xBytes)},
+			{dir: 2, size: uint64(xBytes)},
+		})
+		h1 := buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(xBytes)},
+			{dir: 2, size: uint64(outBytes)},
+		})
+		_ = os.WriteFile(filepath.Join(dir, "s0.hwx"), h0, 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "s1.hwx"), h1, 0o600)
+		cm, _ := json.Marshal(map[string]any{
+			"version": 2, "kind": "dag", "verification": "semantic",
+			"inputs": []any{map[string]any{"name": "x", "bytes": xBytes}},
+			"stages": []any{
+				map[string]any{"name": "s0", "hwx": "s0.hwx", "inputs": []any{map[string]any{"from": "input", "index": 0}}},
+				map[string]any{"name": "s1", "hwx": "s1.hwx", "inputs": []any{map[string]any{"from": "stage", "stage": "s0", "output": 0}}},
+			},
+			"outputs": []any{map[string]any{"name": "y", "stage": "s1", "output": 0}},
+		})
+		_ = os.WriteFile(filepath.Join(dir, "chain.json"), cm, 0o600)
+		return h0, h1
+	}
+	hwxDec0, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+	hwxLM0S0, hwxLM0S1 := writeTwoStageLM("lm0", 120)
+	hwxLM1S0, hwxLM1S1 := writeTwoStageLM("lm1", 140)
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "llama", "hidden_size": D, "num_layers": 1, "num_heads": 1,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"rope_theta": 10000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+		"tokenizer_path": "tokenizer.json",
+		"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1}},
+		"lm_head_chunks": []any{
+			map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": 120},
+			map[string]any{"chain": "lm1/chain.json", "vocab_start": 120, "vocab_count": 140},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600)
+
+	xAligned := AlignUp(xBytes, 64)
+	kvNewAligned := AlignUp(kvNewBytes, 64)
+
+	baseTr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+	// Cap = 3 during OpenEngine: dec0 (1) + lm0 (2 stages) = 3; lm1 hits ENOMEM -> streamLMHead=true!
+	baseTr.maxLoadedPrograms = 3
+	baseTr.loadCapacityErr = syscall.ENOMEM
+	baseTr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+		switch {
+		case bytes.Equal(hwx, hwxDec0):
+			out := make([]byte, xAligned+2*kvNewAligned)
+			x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+			binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+1.0))
+			return out
+		case bytes.Equal(hwx, hwxLM0S0), bytes.Equal(hwx, hwxLM1S0):
+			out := make([]byte, xBytes)
+			copy(out, inputs[0][:xBytes])
+			return out
+		case bytes.Equal(hwx, hwxLM0S1), bytes.Equal(hwx, hwxLM1S1):
+			vStart, vCount := 0, 120
+			if bytes.Equal(hwx, hwxLM1S1) {
+				vStart, vCount = 120, 140
+			}
+			x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+			pick := x0
+			if pick > 'B' {
+				pick = 256
+			}
+			out := make([]byte, SurfSpan(vCount, 1, 1))
+			for v := 0; v < vCount; v++ {
+				val := float32(-2.0)
+				if vStart+v == pick {
+					val = 9.0
+				}
+				binary.LittleEndian.PutUint16(out[v*64:], fp16.FromFloat32(val))
+			}
+			return out
+		default:
+			t.Fatalf("unexpected hwx")
+			return nil
+		}
+	}
+
+	// Poison every unmapped buffer so reading xHidden after unloadDecodeChains would fail immediately!
+	origTr := &poisonOnMunmapExtTransport{extTrackingMockTransport: baseTr}
+	eng, err := OpenEngine(origTr, modelDir, EngineOptions{InPlace: true})
+	if err != nil {
+		t.Fatalf("OpenEngine: %v", err)
+	}
+	if !eng.extDecodeActive || eng.extLMHeadActive || eng.extLMHeadIn != nil {
+		t.Fatalf("expected extDecodeActive=true, extLMHeadActive=false, extLMHeadIn=nil; got %v/%v/%v",
+			eng.extDecodeActive, eng.extLMHeadActive, eng.extLMHeadIn != nil)
+	}
+
+	// Shrink runtime capacity to 2 (fits 2-stage lm1 ONLY after evicting dec0 via enterStreamDecodeFromRuntime!).
+	baseTr.maxLoadedPrograms = 2
+	res, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+	if err != nil {
+		t.Fatalf("Generate during runtime streamDecode transition: %v", err)
+	}
+	if !res.StreamDecode || res.Text != "AB" {
+		t.Fatalf("unexpected result after runtime transition: streamDecode=%v text=%q want \"AB\"", res.StreamDecode, res.Text)
+	}
+	_ = eng.Close()
+	baseTr.assertZeroLeaks(t)
+}
+
+type poisonOnMunmapExtTransport struct {
+	*extTrackingMockTransport
+}
+
+func (p *poisonOnMunmapExtTransport) Munmap(b []byte) error {
+	for i := range b {
+		b[i] = 0xDD
+	}
+	return p.extTrackingMockTransport.Munmap(b)
+}
+
+// TestExternalPartialRopeMaskPackedAndDuplicateDedicatedFailClosed is a regression test for Defect 5:
+//  1. A chunk packing [cos, sin] (subset of {1,2,3}) into shared extRopeMask with dedicated attn_mask
+//     MUST still write attn_mask on every decode step.
+//  2. A chunk duplicating a logical input across two dedicated physical input slots MUST fail closed
+//     out of external ExecSync mode into standard StepInto without silently skipping writes.
+func TestExternalPartialRopeMaskPackedAndDuplicateDedicatedFailClosed(t *testing.T) {
+	const (
+		D          = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	// Subtest A: packed [cos, sin] (shared extRopeMask) + dedicated attn_mask + packed [x, k_cache, v_cache].
+	t.Run("partial_rope_packed_still_writes_dedicated_mask", func(t *testing.T) {
+		modelDir := t.TempDir()
+		buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+		embedVals := make([]uint16, vocabSize*D)
+		for id := 0; id < vocabSize; id++ {
+			embedVals[id*D] = fp16.FromFloat32(float32(id))
+		}
+		_ = os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600)
+
+		decDir := filepath.Join(modelDir, "dec0")
+		_ = os.MkdirAll(decDir, 0o755)
+		offCos := 0
+		offSin := AlignUp(ropeBytes, 64)
+		packedCosSin := AlignUp(offSin+ropeBytes, 64)
+
+		offX := 0
+		offK := AlignUp(xBytes, 64)
+		offV := AlignUp(offK+kvCacheBytes, 64)
+		packedXKV := AlignUp(offV+kvCacheBytes, 64)
+
+		outOffK := AlignUp(xBytes, 64)
+		outOffV := AlignUp(outOffK+kvNewBytes, 64)
+		totalOut := AlignUp(outOffV+kvNewBytes, 64)
+
+		hwxDec := buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(packedCosSin)},
+			{dir: 1, size: uint64(maskBytes)},
+			{dir: 1, size: uint64(packedXKV)},
+			{dir: 2, size: uint64(totalOut)},
+		})
+		_ = os.WriteFile(filepath.Join(decDir, "stage0.hwx"), hwxDec, 0o600)
+		s0Man, _ := json.Marshal(map[string]any{
+			"verification": "semantic",
+			"outputs": []any{
+				map[string]any{"name": "x_out", "offset": 0, "bytes": xBytes},
+				map[string]any{"name": "k_new", "offset": outOffK, "bytes": kvNewBytes},
+				map[string]any{"name": "v_new", "offset": outOffV, "bytes": kvNewBytes},
+			},
+		})
+		_ = os.WriteFile(filepath.Join(decDir, "stage0_manifest.json"), s0Man, 0o600)
+		cm, _ := json.Marshal(map[string]any{
+			"version": 2, "kind": "dag", "verification": "semantic",
+			"inputs": []any{
+				map[string]any{"name": "x", "bytes": xBytes},
+				map[string]any{"name": "cos", "bytes": ropeBytes},
+				map[string]any{"name": "sin", "bytes": ropeBytes},
+				map[string]any{"name": "attn_mask", "bytes": maskBytes},
+				map[string]any{"name": "k_cache", "bytes": kvCacheBytes},
+				map[string]any{"name": "v_cache", "bytes": kvCacheBytes},
+			},
+			"stages": []any{
+				map[string]any{
+					"name": "s0", "hwx": "stage0.hwx", "manifest": "stage0_manifest.json",
+					"inputs": []any{
+						map[string]any{"from": "packed", "slots": []any{
+							map[string]any{"from": "input", "index": 1, "dst_offset": offCos, "bytes": ropeBytes},
+							map[string]any{"from": "input", "index": 2, "dst_offset": offSin, "bytes": ropeBytes},
+						}},
+						map[string]any{"from": "input", "index": 3},
+						map[string]any{"from": "packed", "slots": []any{
+							map[string]any{"from": "input", "index": 0, "dst_offset": offX, "bytes": xBytes},
+							map[string]any{"from": "input", "index": 4, "dst_offset": offK, "bytes": kvCacheBytes},
+							map[string]any{"from": "input", "index": 5, "dst_offset": offV, "bytes": kvCacheBytes},
+						}},
+					},
+				},
+			},
+			"outputs": []any{
+				map[string]any{"name": "x_out", "stage": "s0", "output": 0},
+				map[string]any{"name": "k_new", "stage": "s0", "output": 1},
+				map[string]any{"name": "v_new", "stage": "s0", "output": 2},
+			},
+		})
+		_ = os.WriteFile(filepath.Join(decDir, "chain.json"), cm, 0o600)
+		writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, SurfSpan(vocabSize, 1, 1))
+		hwxLM, _ := os.ReadFile(filepath.Join(modelDir, "lm0", "stage0.hwx"))
+
+		rawModel, _ := json.Marshal(map[string]any{
+			"version": 1, "arch": "llama", "hidden_size": D, "num_layers": 1, "num_heads": 1,
+			"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+			"rope_theta": 10000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+			"tokenizer_path": "tokenizer.json",
+			"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1}},
+			"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+		})
+		_ = os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600)
+
+		maskChecks := 0
+		stepPos := 0
+		wantMaskVal := fp16.FromFloat32(-1000.0)
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			if bytes.Equal(hwx, hwxDec) {
+				// inputs[1] is dedicated attn_mask! Verify it was written for stepPos!
+				maskIn := inputs[1]
+				for col := 0; col < ctxLen; col++ {
+					got := binary.LittleEndian.Uint16(maskIn[2*col:])
+					want := wantMaskVal
+					if col < stepPos || col == ctxLen-1 {
+						want = fp16.PosZero
+					}
+					if got != want {
+						t.Errorf("stepPos=%d dedicated attn_mask col=%d: got 0x%04x want 0x%04x", stepPos, col, got, want)
+					}
+				}
+				maskChecks++
+				stepPos++
+				out := make([]byte, totalOut)
+				copy(out[:xBytes], inputs[2][:xBytes])
+				return out
+			}
+			if bytes.Equal(hwx, hwxLM) {
+				out := make([]byte, SurfSpan(vocabSize, 1, 1))
+				pick := int32('A')
+				if stepPos >= 3 {
+					pick = 256
+				}
+				binary.LittleEndian.PutUint16(out[int(pick)*64:], fp16.FromFloat32(9.0))
+				return out
+			}
+			t.Fatalf("unexpected hwx")
+			return nil
+		}
+
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if !eng.extDecodeActive || !eng.decodeChunks[0].usesSharedRope || len(eng.decodeChunks[0].maskInSlices) != 1 {
+			t.Fatalf("expected usesSharedRope=true and 1 dedicated maskInSlice, got extDec=%v shared=%v maskSlices=%d",
+				eng.extDecodeActive, eng.decodeChunks[0].usesSharedRope, len(eng.decodeChunks[0].maskInSlices))
+		}
+		if _, err := eng.Generate([]int32{65}, GenerateConfig{MaxTokens: 3, Sample: SampleParams{Temp: 0}}, nil); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if maskChecks != 3 {
+			t.Fatalf("expected 3 dedicated attn_mask checks, got %d", maskChecks)
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest B: Duplicate dedicated physical input slot fails closed out of inspectSingleStageChain.
+	t.Run("duplicate_dedicated_input_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		hwx := buildSyntheticHWX(ane.ChipH17, []syntheticSurface{
+			{dir: 1, size: uint64(xBytes)},
+			{dir: 1, size: uint64(xBytes)},
+			{dir: 2, size: uint64(xBytes)},
+		})
+		_ = os.WriteFile(filepath.Join(dir, "stage0.hwx"), hwx, 0o600)
+		cm, _ := json.Marshal(map[string]any{
+			"version": 2, "kind": "dag", "verification": "semantic",
+			"inputs": []any{map[string]any{"name": "x", "bytes": xBytes}},
+			"stages": []any{
+				map[string]any{
+					"name": "s0", "hwx": "stage0.hwx",
+					"inputs": []any{
+						map[string]any{"from": "input", "index": 0},
+						map[string]any{"from": "input", "index": 0},
+					},
+				},
+			},
+			"outputs": []any{map[string]any{"name": "y", "stage": "s0", "output": 0}},
+		})
+		chainPath := filepath.Join(dir, "chain.json")
+		_ = os.WriteFile(chainPath, cm, 0o600)
+
+		info, err := inspectSingleStageChain(chainPath, []int{xBytes}, []int{xBytes})
+		if err != nil || info != nil {
+			t.Fatalf("expected (nil, nil) fail-closed for duplicated dedicated input, got (%v, %v)", info, err)
+		}
+	})
+}
+
+// TestOpenEngineEagerPrefillShapeValidation verifies Polish Item 1:
+// OpenEngine validates prefill chain manifest kind, input/output counts, and declared
+// input byte sizes on disk before opening any ANE device.
+func TestOpenEngineEagerPrefillShapeValidation(t *testing.T) {
+	const (
+		D          = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		prefillLen = 2
+		P          = ctxLen - 1
+	)
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	_ = os.WriteFile(filepath.Join(modelDir, "embed.bin"), make([]byte, vocabSize*D*2), 0o600)
+
+	xDec := SurfSpan(D, 1, 1)
+	ropeDec := SurfSpan(headDim/2, 1, 1)
+	maskDec := SurfRow(ctxLen)
+	kvDec := SurfSpan(numKVHeads, P, headDim)
+	kvNewDec := SurfSpan(numKVHeads, 1, headDim)
+	writeLayerChunkChain(t, filepath.Join(modelDir, "dec0"), xDec, ropeDec, maskDec, kvDec, kvNewDec)
+	// Intentionally point prefill_chunks[0] at a unary chain (wrong input/output count!).
+	writeUnaryChain(t, filepath.Join(modelDir, "bad_pre"), xDec, xDec)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xDec, SurfSpan(vocabSize, 1, 1))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "qwen2", "hidden_size": D, "num_layers": 1, "num_heads": 1,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"prefill_len": prefillLen, "rope_theta": 1000000.0, "eos_token_ids": []int32{256},
+		"embed_path": "embed.bin", "tokenizer_path": "tokenizer.json",
+		"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1}},
+		"prefill_chunks": []any{map[string]any{"chain": "bad_pre/chain.json", "layer_start": 0, "layer_count": 1}},
+		"lm_head_chunks": []any{map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize}},
+	})
+	_ = os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600)
+
+	tr := newTrackingMockTransport(nil)
+	if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); err == nil {
+		t.Fatalf("expected OpenEngine to reject prefill_chunks[0] shape mismatch on disk")
+	}
+	if tr.openCount != 0 {
+		t.Fatalf("expected 0 ANE Open calls on disk prefill validation failure, got %d", tr.openCount)
+	}
+	tr.assertZeroLeaks(t)
+}
