@@ -1083,6 +1083,156 @@ public def runPartitionTests (parallel : Bool := true) : IO (Array TestResult) :
     assertBitExactOutputs "dup-out-across" #[sh, sh, sh, sh] partDupAcrossOuts monoDupAcrossOuts
   ))
 
+  -- 10. Balanced & coalesced auto-partitioner:
+  --     10a. Multi-block residual graph with tiny 1-channel bottleneck at the start of every block
+  --          (mimicking LayerNorm's `reduce_mean` with large live residual input): must produce
+  --          balanced stages with ZERO 1-task degenerate stages and 0-ULP bit-exact outputs.
+  --     10b. Shrinking-spatial CNN pyramid (28 nodes, monotonically decreasing activation bytes
+  --          from 16x16 down to 2x2) under maxTasks=15: must split into exact 2 balanced stages
+  --          (instead of tail-peeling into 3-5 stages) and match monolithic at 0 ULP.
+  tasks := tasks.push (fun () => checkOk "partition: balanced auto-partitioner & coalescing (zero 1-task stages, shrinking pyramid 2-stage, 0-ULP)" (do
+    for tgt in #[Target.h16, Target.h17] do
+      -- 10a. 4-block residual DAG (24 nodes total): each block starts with a tiny `16 -> 1`
+      --      1x1 conv bottleneck while the wide `[1, 16, 4, 8]` residual stays live.
+      let dWide : TensorDims := { c := 16, h := 4, w := 8 }
+      let shWide : Shape4D := { n := 1, c := 16, h := 4, w := 8 }
+      let tyWide := mkTy 16 4 8
+      let tyTiny := mkTy 1 4 8
+      let inWide := mkSurfaceBytes dWide 163
+      let wSq := mkConvWeights 1 16 17
+      let wEx := mkConvWeights 16 1 19
+      let mut resNodes : Array (IRNode AneOp) := #[]
+      let mut curVid : ValueId := 0
+      let mut nextVid : ValueId := 1
+      for blk in [:4] do
+        let vTiny := nextVid; nextVid := nextVid + 1
+        let vBack := nextVid; nextVid := nextVid + 1
+        let vAct1 := nextVid; nextVid := nextVid + 1
+        let vAct2 := nextVid; nextVid := nextVid + 1
+        let vAct3 := nextVid; nextVid := nextVid + 1
+        let vRes  := nextVid; nextVid := nextVid + 1
+        resNodes := resNodes.push {
+          name := s!"b{blk}_tiny"
+          op := .neConv 1 1 1 1 .same .dense 16 1 (.fp16 wSq) none .none none (blk * 2 + 1) "conv1x1"
+          inputs := #[curVid]
+          outputs := #[(vTiny, tyTiny)]
+        }
+        resNodes := resNodes.push {
+          name := s!"b{blk}_expand"
+          op := .neConv 1 1 1 1 .same .dense 1 16 (.fp16 wEx) none .none none (blk * 2 + 2) "conv1x1"
+          inputs := #[vTiny]
+          outputs := #[(vBack, tyWide)]
+        }
+        resNodes := resNodes.push {
+          name := s!"b{blk}_abs"
+          op := .pe (.unary .abs) none
+          inputs := #[vBack]
+          outputs := #[(vAct1, tyWide)]
+        }
+        resNodes := resNodes.push {
+          name := s!"b{blk}_relu"
+          op := .neAct (.act .relu) none 0
+          inputs := #[vAct1]
+          outputs := #[(vAct2, tyWide)]
+        }
+        resNodes := resNodes.push {
+          name := s!"b{blk}_sq"
+          op := .pe (.unary .square) none
+          inputs := #[vAct2]
+          outputs := #[(vAct3, tyWide)]
+        }
+        resNodes := resNodes.push {
+          name := s!"b{blk}_res"
+          op := .pe (.binary .add false) none
+          inputs := #[curVid, vAct3]
+          outputs := #[(vRes, tyWide)]
+        }
+        curVid := vRes
+      let resProg : AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", tyWide)]
+          nodes := resNodes
+          outputs := #[curVid]
+        }
+        outputNames := #["y"]
+      }
+      let (_, monoRes) ← compileAneProgram resProg .off true
+      let monoResOuts ← simulateMonolithic monoRes #[inWide]
+      let partRes ← compilePartitionedAneProgramWithMaxTasks resProg .auto .off true (some 10)
+      if partRes.stages.size > 4 then
+        throw s!"{tgt.name}/bal-res: expected <= 4 stages for 24-node residual graph under maxTasks=10, got {partRes.stages.size}"
+      for st in partRes.stages do
+        if st.compiled.verifySummary.total < 2 then
+          throw s!"{tgt.name}/bal-res: degenerate 1-task stage '{st.name}' with {st.compiled.verifySummary.total} tasks (stages={partRes.stages.size})"
+      validateChainJsonSchema s!"{tgt.name}/bal-res" partRes
+      let partResOuts ← simulatePartitionedChain partRes #[inWide]
+      assertBitExactOutputs s!"{tgt.name}/bal-res" #[shWide] partResOuts monoResOuts
+      let partRes13 ← compilePartitionedAneProgramWithMaxTasks resProg .auto .off true (some 13)
+      if partRes13.stages.size != 2 then
+        throw s!"{tgt.name}/bal-res-13: expected exact 2 stages for 4x6-node residual graph under maxTasks=13, got {partRes13.stages.size}"
+      for st in partRes13.stages do
+        if st.compiled.verifySummary.total < 10 then
+          throw s!"{tgt.name}/bal-res-13: unbalanced stage '{st.name}' with {st.compiled.verifySummary.total} tasks"
+      validateChainJsonSchema s!"{tgt.name}/bal-res-13" partRes13
+      let partRes13Outs ← simulatePartitionedChain partRes13 #[inWide]
+      assertBitExactOutputs s!"{tgt.name}/bal-res-13" #[shWide] partRes13Outs monoResOuts
+
+      -- 10b. 28-node shrinking-spatial CNN pyramid: 16x16 (8 nodes) -> 8x8 (7 nodes) ->
+      --      4x4 (7 nodes) -> 2x2 (6 nodes), under maxTasks=15 (minimum 2 stages).
+      let dPyrIn : TensorDims := { c := 8, h := 16, w := 16 }
+      let shPyrOut : Shape4D := { n := 1, c := 8, h := 2, w := 2 }
+      let inPyr := mkSurfaceBytes dPyrIn 173
+      let mut pyrNodes : Array (IRNode AneOp) := #[]
+      let mut pCur : ValueId := 0
+      let mut pNext : ValueId := 1
+      let pyrStages : Array (Nat × Nat) := #[(16, 8), (8, 6), (4, 6), (2, 5)]
+      for si in [:pyrStages.size] do
+        let (hw, cnt) := pyrStages[si]!
+        let ty := mkTy 8 hw hw
+        if si > 0 then
+          let vPool := pNext; pNext := pNext + 1
+          pyrNodes := pyrNodes.push {
+            name := s!"pool_{si}"
+            op := .pe (.pool .max 2 2 2 2 .valid true) none
+            inputs := #[pCur]
+            outputs := #[(vPool, ty)]
+          }
+          pCur := vPool
+        for k in [:cnt] do
+          let vOut := pNext; pNext := pNext + 1
+          let op : AneOp :=
+            if k % 2 == 0 then .pe (.unary .abs) none
+            else .neAct (.act .relu) none 0
+          pyrNodes := pyrNodes.push {
+            name := s!"s{si}_n{k}"
+            op := op
+            inputs := #[pCur]
+            outputs := #[(vOut, ty)]
+          }
+          pCur := vOut
+      let pyrProg : AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 8 16 16)]
+          nodes := pyrNodes
+          outputs := #[pCur]
+        }
+        outputNames := #["y"]
+      }
+      let (_, monoPyr) ← compileAneProgram pyrProg .off true
+      let monoPyrOuts ← simulateMonolithic monoPyr #[inPyr]
+      let partPyr ← compilePartitionedAneProgramWithMaxTasks pyrProg .auto .off true (some 15)
+      if partPyr.stages.size != 2 then
+        throw s!"{tgt.name}/bal-pyr: expected exact 2 stages for 28-node pyramid under maxTasks=15, got {partPyr.stages.size}"
+      for st in partPyr.stages do
+        if st.compiled.verifySummary.total < 10 || st.compiled.verifySummary.total > 15 then
+          throw s!"{tgt.name}/bal-pyr: unbalanced stage '{st.name}' with {st.compiled.verifySummary.total} tasks"
+      validateChainJsonSchema s!"{tgt.name}/bal-pyr" partPyr
+      let partPyrOuts ← simulatePartitionedChain partPyr #[inPyr]
+      assertBitExactOutputs s!"{tgt.name}/bal-pyr" #[shPyrOut] partPyrOuts monoPyrOuts
+  ))
+
   runTasks parallel tasks
 
 end PartitionTests

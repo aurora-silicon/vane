@@ -778,6 +778,122 @@ private def testLayoutLiftMlpZeroMidTranspose (_ : Unit) : Except String Unit :=
       if !seenFc1 || !seenFc2 || midViews != 0 then
         throw s!"lift_mlp_erf_large/{tgt.name}: expected mm_fc1_conv..mm_fc2_conv with 0 mid dmaView tasks, got seenFc1={seenFc1} seenFc2={seenFc2} midViews={midViews}")
 
+private def testLayoutLiftQkv5dAndViewCancel (_ : Unit) : Except String Unit := do
+  -- Subtest A: Large-S Raw-TF 5D QKV unpack (S=140 > 128, D=96, H=3, d_h=32, 3*D=288 > 128):
+  -- Verifies QKV Add(bias) lifts to CF (`add_qkv_cf`), `mm_qkv_outtr*` disappears completely,
+  -- `k_t` double-transpose cancels to 0 transposes, and full attention matches 0 ULP on h16 & h17!
+  let sA : Nat := 140; let dA : Nat := 96; let hA : Nat := 3; let dhA : Nat := 32
+  let dXA ← dimsOfShape! "lift_qkv5d_large" [1, sA, dA]
+  let xA := mkSurfacePattern dXA 85 smallFp16Vals
+  let initsA : Array ProtoBuilder := #[
+    pbTensorFp16Raw "w_qkv" (toIntDims [dA, 3 * dA]) (mkDetFp16Words (dA * 3 * dA) 86 smallFp16Vals),
+    pbTensorFp16Raw "b_qkv" (toIntDims [3 * dA]) (mkDetFp16Words (3 * dA) 87 smallFp16Vals),
+    pbTensorFp16Raw "w_proj" (toIntDims [dA, dA]) (mkDetFp16Words (dA * dA) 88 smallFp16Vals),
+    pbTensorFp16Raw "b_proj" (toIntDims [dA]) (mkDetFp16Words dA 89 smallFp16Vals),
+    pbI64RawTensor "sh_qkv5" #[5] #[1, Int.ofNat sA, 3, Int.ofNat hA, Int.ofNat dhA],
+    pbI64RawTensor "sh_merge" #[3] #[1, Int.ofNat sA, Int.ofNat dA],
+    pbI64RawTensor "i0" #[] #[0],
+    pbI64RawTensor "i1" #[] #[1],
+    pbI64RawTensor "i2" #[] #[2]
+  ]
+  let nodesA : Array ProtoBuilder := #[
+    pbNode "MatMul" "mm_qkv" #["x", "w_qkv"] #["qkv_mm"] #[],
+    pbNode "Add" "add_qkv" #["qkv_mm", "b_qkv"] #["qkv"] #[],
+    pbNode "Reshape" "qkv_r5" #["qkv", "sh_qkv5"] #["qkv5"] #[],
+    pbNode "Transpose" "qkv_t5" #["qkv5"] #["qkv5p"] #[pbAttrInts "perm" #[2, 0, 3, 1, 4]],
+    pbNode "Gather" "qkv_q" #["qkv5p", "i0"] #["q"] #[pbAttrInt "axis" 0],
+    pbNode "Gather" "qkv_k" #["qkv5p", "i1"] #["k"] #[pbAttrInt "axis" 0],
+    pbNode "Gather" "qkv_v" #["qkv5p", "i2"] #["v"] #[pbAttrInt "axis" 0],
+    pbNode "Transpose" "k_t" #["k"] #["kt"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
+    pbNode "MatMul" "qk" #["q", "kt"] #["scores"] #[],
+    pbNode "Softmax" "sm" #["scores"] #["probs"] #[pbAttrInt "axis" (-1)],
+    pbNode "MatMul" "pv" #["probs", "v"] #["ctx4d"] #[],
+    pbNode "Transpose" "ctx_tr" #["ctx4d"] #["ctx_t"] #[pbAttrInts "perm" #[0, 2, 1, 3]],
+    pbNode "Reshape" "ctx_m" #["ctx_t", "sh_merge"] #["ctx"] #[],
+    pbNode "MatMul" "mm_proj" #["ctx", "w_proj"] #["proj_mm"] #[],
+    pbNode "Add" "add_proj" #["proj_mm", "b_proj"] #["y"] #[]
+  ]
+  let rawA := pbWrapModel 17 (pbGraph "lift_qkv5d_large"
+    #[pbVITyped "x" (toIntDims [1, sA, dA])] #[pbVITyped "y" (toIntDims [1, sA, dA])]
+    initsA nodesA)
+  checkOnnxExtendedMemoized0Ulp "lift_qkv5d_large" rawA #[[1, sA, dA]] #[xA] #[[1, sA, dA]]
+    (checkChain := fun tgt chain summary => do
+      let prog := unifiedChainProg chain
+      let mut hasQkvConv := false
+      let mut hasAddQkvCf := false
+      let mut aneMatmulNames : Array String := #[]
+      for nd in prog.graph.nodes do
+        match nd.op with
+        | .neMatmul .. => aneMatmulNames := aneMatmulNames.push nd.name
+        | _ => pure ()
+        if nd.name == "mm_qkv_conv" then hasQkvConv := true
+        if nd.name == "add_qkv_cf" then hasAddQkvCf := true
+        if nd.name.startsWith "mm_qkv_outtr" then
+          throw s!"lift_qkv5d_large/{tgt.name}: unexpected chunked mm_qkv_outtr node '{nd.name}' (QKV unpack must stay in CF)"
+        if nd.name.startsWith "k_t" then
+          throw s!"lift_qkv5d_large/{tgt.name}: unexpected k_t transpose node '{nd.name}' (must cancel with CF K transpose)"
+        if nd.name.startsWith "qkv_k_tr_cf_tr" then
+          throw s!"lift_qkv5d_large/{tgt.name}: unexpected K CF transpose '{nd.name}' (must cancel with k_t)"
+      if !hasQkvConv || !hasAddQkvCf then
+        throw s!"lift_qkv5d_large/{tgt.name}: expected mm_qkv_conv & add_qkv_cf, got hasQkvConv={hasQkvConv} hasAddQkvCf={hasAddQkvCf}"
+      if aneMatmulNames.isEmpty || !aneMatmulNames.all (fun nm => nm.startsWith "qk" || nm.startsWith "pv") then
+        throw s!"lift_qkv5d_large/{tgt.name}: expected only dynamic attention neMatmul nodes (qk*, pv*), got {aneMatmulNames} (summary={repr summary})")
+
+  -- Subtest B: 3-block compact Raw-TF attention chain (S=16, D=64, H=2, d_h=32) exercising
+  -- `compileOnnxViewFuelFor` beyond the old fixed fuel=4 so EVERY block cancels `k_t` and
+  -- eliminates `mm_qkv_outtr` at literal 0 ULP on both h16 & h17!
+  let sB : Nat := 16; let dB : Nat := 64; let hB : Nat := 2; let dhB : Nat := 32
+  let dXB ← dimsOfShape! "lift_qkv5d_3blk" [1, sB, dB]
+  let xB := mkSurfacePattern dXB 90 smallFp16Vals
+  let mut initsB : Array ProtoBuilder := #[
+    pbI64RawTensor "sh_qkv5" #[5] #[1, Int.ofNat sB, 3, Int.ofNat hB, Int.ofNat dhB],
+    pbI64RawTensor "sh_merge" #[3] #[1, Int.ofNat sB, Int.ofNat dB],
+    pbI64RawTensor "i0" #[] #[0],
+    pbI64RawTensor "i1" #[] #[1],
+    pbI64RawTensor "i2" #[] #[2]
+  ]
+  let mut nodesB : Array ProtoBuilder := #[]
+  let mut cur := "x"
+  for bi in [:3] do
+    let p := s!"b{bi}_"
+    initsB := initsB ++ #[
+      pbTensorFp16Raw s!"{p}w_qkv" (toIntDims [dB, 3 * dB]) (mkDetFp16Words (dB * 3 * dB) (91 + 4 * bi) smallFp16Vals),
+      pbTensorFp16Raw s!"{p}b_qkv" (toIntDims [3 * dB]) (mkDetFp16Words (3 * dB) (92 + 4 * bi) smallFp16Vals),
+      pbTensorFp16Raw s!"{p}w_proj" (toIntDims [dB, dB]) (mkDetFp16Words (dB * dB) (93 + 4 * bi) smallFp16Vals),
+      pbTensorFp16Raw s!"{p}b_proj" (toIntDims [dB]) (mkDetFp16Words dB (94 + 4 * bi) smallFp16Vals)
+    ]
+    nodesB := nodesB ++ #[
+      pbNode "MatMul" s!"{p}mm_qkv" #[cur, s!"{p}w_qkv"] #[s!"{p}qkv_mm"] #[],
+      pbNode "Add" s!"{p}add_qkv" #[s!"{p}qkv_mm", s!"{p}b_qkv"] #[s!"{p}qkv"] #[],
+      pbNode "Reshape" s!"{p}qkv_r5" #[s!"{p}qkv", "sh_qkv5"] #[s!"{p}qkv5"] #[],
+      pbNode "Transpose" s!"{p}qkv_t5" #[s!"{p}qkv5"] #[s!"{p}qkv5p"] #[pbAttrInts "perm" #[2, 0, 3, 1, 4]],
+      pbNode "Gather" s!"{p}qkv_q" #[s!"{p}qkv5p", "i0"] #[s!"{p}q"] #[pbAttrInt "axis" 0],
+      pbNode "Gather" s!"{p}qkv_k" #[s!"{p}qkv5p", "i1"] #[s!"{p}k"] #[pbAttrInt "axis" 0],
+      pbNode "Gather" s!"{p}qkv_v" #[s!"{p}qkv5p", "i2"] #[s!"{p}v"] #[pbAttrInt "axis" 0],
+      pbNode "Transpose" s!"{p}k_t" #[s!"{p}k"] #[s!"{p}kt"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
+      pbNode "MatMul" s!"{p}qk" #[s!"{p}q", s!"{p}kt"] #[s!"{p}scores"] #[],
+      pbNode "Softmax" s!"{p}sm" #[s!"{p}scores"] #[s!"{p}probs"] #[pbAttrInt "axis" (-1)],
+      pbNode "MatMul" s!"{p}pv" #[s!"{p}probs", s!"{p}v"] #[s!"{p}ctx4d"] #[],
+      pbNode "Transpose" s!"{p}ctx_tr" #[s!"{p}ctx4d"] #[s!"{p}ctx_t"] #[pbAttrInts "perm" #[0, 2, 1, 3]],
+      pbNode "Reshape" s!"{p}ctx_m" #[s!"{p}ctx_t", "sh_merge"] #[s!"{p}ctx"] #[],
+      pbNode "MatMul" s!"{p}mm_proj" #[s!"{p}ctx", s!"{p}w_proj"] #[s!"{p}proj_mm"] #[],
+      pbNode "Add" s!"{p}add_proj" #[s!"{p}proj_mm", s!"{p}b_proj"] #[s!"{p}proj"] #[],
+      pbNode "Add" s!"{p}res" #[cur, s!"{p}proj"] #[s!"{p}out"] #[]
+    ]
+    cur := s!"{p}out"
+  let rawB := pbWrapModel 17 (pbGraph "lift_qkv5d_3blk"
+    #[pbVITyped "x" (toIntDims [1, sB, dB])] #[pbVITyped cur (toIntDims [1, sB, dB])]
+    initsB nodesB)
+  checkOnnxExtendedMemoized0Ulp "lift_qkv5d_3blk" rawB #[[1, sB, dB]] #[xB] #[[1, sB, dB]]
+    (checkChain := fun tgt chain _summary => do
+      let prog := unifiedChainProg chain
+      for nd in prog.graph.nodes do
+        for bi in [:3] do
+          if nd.name.startsWith s!"b{bi}_mm_qkv_outtr" then
+            throw s!"lift_qkv5d_3blk/{tgt.name}: unexpected {nd.name}"
+          if nd.name.startsWith s!"b{bi}_k_t" || nd.name.startsWith s!"b{bi}_qkv_k_tr_cf_tr" then
+            throw s!"lift_qkv5d_3blk/{tgt.name}: uncancelled K transpose {nd.name} (viewSimplify fuel too low)")
+
 -- ============================================================================
 -- 8. Rank-5 Slice+Reshape Collapse & Negative Fail-Closed Rejection Tests
 -- ============================================================================
@@ -1054,7 +1170,8 @@ public def runOnnxExtendedTests (parallel : Bool := true) : IO (Array TestResult
     fun () => runCheck "onnx_ext_int64_in_range_control" testInt64InRangeControl,
     fun () => runCheck "onnx_ext_raw_tokens_first_vit_1block" testRawTokensFirstViT1Block,
     fun () => runCheck "onnx_ext_layout_lift_matmul_large" testLayoutLiftMatmulLarge,
-    fun () => runCheck "onnx_ext_layout_lift_mlp_zero_mid_transpose" testLayoutLiftMlpZeroMidTranspose
+    fun () => runCheck "onnx_ext_layout_lift_mlp_zero_mid_transpose" testLayoutLiftMlpZeroMidTranspose,
+    fun () => runCheck "onnx_ext_layout_lift_qkv5d_and_view_cancel" testLayoutLiftQkv5dAndViewCancel
   ]
 
 end OnnxExtendedTests

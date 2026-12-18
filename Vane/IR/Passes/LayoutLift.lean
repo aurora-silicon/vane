@@ -304,11 +304,74 @@ def propagateWantsCFBack (tyMap : Array (Option TensorType))
         | _, _, _ => wants
     propagateWantsCFBack tyMap staticMap wants' rest
 
+/-- Seed `wantsCF` backwards from 5D QKV unpack chains
+    (`reshape [1, s, k, dK] → slice axis=2 → reshape [1, s, h, dh] → transpose [0, 2, 1, 3]`
+    and direct `reshape [1, s, h, dh] → transpose [0, 2, 1, 3]` with `dh ≤ 128`) so upstream
+    `Add(bias)` and elementwise ops before QKV unpack are lifted into channels-first layout. -/
+def seedQkvWantsCFBack (tyMap : Array (Option TensorType))
+    (wants wantR2 wantSl wantR1 : Array Bool) :
+    List (IRNode CoreOp) → Array Bool
+  | [] => wants
+  | nd :: rest =>
+    match nd.op, nd.inputs.toList, nd.outputs.toList with
+    | .transpose perm, [inId], [(_, outTy)] =>
+      if perm == #[0, 2, 1, 3] && outTy.dtype == .fp16 then
+        match outTy.shape.toList with
+        | [1, h, s, dh] =>
+          if h > 0 && s > 0 && dh > 0 && dh <= 128 then
+            seedQkvWantsCFBack tyMap wants (vidFlagSet wantR2 inId) wantSl wantR1 rest
+          else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+        | _ => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+      else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+    | .reshape targetSh, [inId], [(outId, outTy)] =>
+      if outTy.dtype == .fp16 && targetSh == outTy.shape then
+        if vidFlagGet wantR2 outId then
+          match outTy.shape.toList with
+          | [1, s, h, dh] =>
+            if s > 0 && h > 0 && dh > 0 && dh <= 128 then
+              match vidMapGet tyMap inId with
+              | some inTy =>
+                match inTy.shape.toList with
+                | [1, sI, 1, dK] =>
+                  if sI == s && dK == h * dh then
+                    seedQkvWantsCFBack tyMap wants wantR2 (vidFlagSet wantSl inId) wantR1 rest
+                  else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+                | [1, sI, f] =>
+                  if sI == s && f == h * dh then
+                    seedQkvWantsCFBack tyMap (vidFlagSet wants inId) wantR2 wantSl wantR1 rest
+                  else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+                | _ => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+              | none => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+            else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+          | _ => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+        else if vidFlagGet wantR1 outId then
+          match outTy.shape.toList with
+          | [1, s, k, dK] =>
+            if s > 0 && k > 0 && dK > 0 then
+              seedQkvWantsCFBack tyMap (vidFlagSet wants inId) wantR2 wantSl wantR1 rest
+            else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+          | _ => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+        else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+      else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+    | .slice beg en step, [inId], [(outId, outTy)] =>
+      if vidFlagGet wantSl outId && outTy.dtype == .fp16 && step == #[1, 1, 1, 1] then
+        match beg.toList, en.toList with
+        | [0, 0, idx, 0], [1, _, endIdx, _] =>
+          if endIdx == idx + 1 then
+            seedQkvWantsCFBack tyMap wants wantR2 wantSl (vidFlagSet wantR1 inId) rest
+          else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+        | _, _ => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+      else seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+    | _, _, _ => seedQkvWantsCFBack tyMap wants wantR2 wantSl wantR1 rest
+
 /-- Compute the `wantsCF` heuristic bitset for `g`. -/
 def buildWantsCF (g : SSAGraph CoreOp) (maxId : Nat) : Array Bool :=
   let tyMap0 := initInputTypes maxId g.inputs.toList
   let (tyMap, staticMap) := scanTypesAndStatics tyMap0 (Array.replicate maxId none) g.nodes.toList
-  propagateWantsCFBack tyMap staticMap (Array.replicate maxId false) g.nodes.toList.reverse
+  let revNodes := g.nodes.toList.reverse
+  let f0 := Array.replicate maxId false
+  let wants0 := seedQkvWantsCFBack tyMap f0 f0 f0 f0 revNodes
+  propagateWantsCFBack tyMap staticMap wants0 revNodes
 
 -- ============================================================================
 -- 5. Single-Pass Channels-First Lifting + Twin Propagation (`layoutLiftCore`)
@@ -327,6 +390,20 @@ def checkContigTrChunks (trChunkMap : Array (Option (ValueId × Nat × Nat × Na
       else false
     | none => false
 
+/-- Check whether `inIds` are contiguous axis-2 slice + `transpose #[0, 1, 3, 2]` chunks
+    covering `[0, s)` along axis 3 of the same `[1, c, w, s]` source tensor `vSrc`. -/
+def checkContigHWChunks (trHWChunkMap : Array (Option (ValueId × Nat × Nat × Nat × Nat × Nat)))
+    (vSrc c w s : Nat) : List ValueId → Nat → Bool
+  | [], curOff => curOff == s
+  | vid :: rest, curOff =>
+    match vidMapGet trHWChunkMap vid with
+    | some (vSrc', c', w', s', off, endOff) =>
+      if vSrc' == vSrc && c' == c && w' == w && s' == s &&
+         off == curOff && off < endOff && endOff <= s then
+        checkContigHWChunks trHWChunkMap vSrc c w s rest endOff
+      else false
+    | none => false
+
 /-- Incremental state threaded through `layoutLiftNodes`. -/
 structure LayoutLiftState where
   nextVid : Nat
@@ -340,6 +417,16 @@ structure LayoutLiftState where
   sliceC1Map : Array (Option (ValueId × Nat × Nat × Nat × Nat))
   /-- `trChunkMap[tr] = some (v4, off, endOff, d, s)` tracks `transpose #[0,3,2,1]` of `sliceC1Map` slices. -/
   trChunkMap : Array (Option (ValueId × Nat × Nat × Nat × Nat))
+  /-- `qkvViewMap[v] = some (vCF, s, f, off, a, b)` tracks 4D `[1, s, a, b]` views of contiguous
+      channel slice `[off, off + a * b)` inside channels-first `vCF : [1, f, 1, s]`. -/
+  qkvViewMap : Array (Option (ValueId × Nat × Nat × Nat × Nat × Nat))
+  /-- `tr0132Map[v] = some (vSrc, c, w, s)` means `v : [1, c, s, w]` is `transpose #[0,1,3,2]` of `vSrc : [1, c, w, s]`. -/
+  tr0132Map : Array (Option (ValueId × Nat × Nat × Nat))
+  /-- `sliceH2Map[sl] = some (vSrc, c, w, s, off, endOff)` tracks axis-2 slices `[off, endOff)` of `tr0132Map` tensors. -/
+  sliceH2Map : Array (Option (ValueId × Nat × Nat × Nat × Nat × Nat))
+  /-- `trHWChunkMap[tr] = some (vSrc, c, w, s, off, endOff)` tracks `transpose #[0,1,3,2]` of `sliceH2Map` slices
+      (equivalent to axis-3 slice `[off, endOff)` of `vSrc : [1, c, w, s]`). -/
+  trHWChunkMap : Array (Option (ValueId × Nat × Nat × Nat × Nat × Nat))
   revNodes : List (IRNode CoreOp)
 
 /-- Process one `IRNode CoreOp` in topological order, lifting static-weight `[1, S, D] × [1, D, F]`
@@ -383,6 +470,15 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
     let in0Ty := match nd.inputs.toList with
       | [inId] => vidMapGet st.tyMap inId
       | _ => none
+    let in0Qkv := match nd.inputs.toList with
+      | [inId] => vidMapGet st.qkvViewMap inId
+      | _ => none
+    let in0Tr0132 := match nd.inputs.toList with
+      | [inId] => vidMapGet st.tr0132Map inId
+      | _ => none
+    let in0SliceH2 := match nd.inputs.toList with
+      | [inId] => vidMapGet st.sliceH2Map inId
+      | _ => none
     let in0Static := match nd.inputs.toList with
       | [aId, _] => vidMapGet st.staticMap aId
       | _ => none
@@ -400,17 +496,40 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
     }
     match nd.op, nd.inputs.toList, nd.outputs.toList with
     | .slice beg en step, [inId], [(outId, outTy)] =>
-      match in0Ty with
-      | some inTy =>
-        match inTy.shape.toList, outTy.shape.toList, beg.toList, en.toList, step.toList with
-        | [1, d, 1, s], [1, chunk, 1, sO], [0, off, 0, 0], [1, endOff, 1, sE], [1, 1, 1, 1] =>
-          if inTy.dtype == .fp16 && outTy.dtype == .fp16 &&
-             s > 0 && d > 0 && sO == s && sE == s &&
-             off < endOff && endOff <= d && chunk == endOff - off then
-            { stBase with sliceC1Map := vidMapSet stBase.sliceC1Map outId (inId, off, endOff, d, s) }
-          else stBase
-        | _, _, _, _, _ => stBase
-      | none => stBase
+      let st1 :=
+        match in0Ty with
+        | some inTy =>
+          match inTy.shape.toList, outTy.shape.toList, beg.toList, en.toList, step.toList with
+          | [1, d, 1, s], [1, chunk, 1, sO], [0, off, 0, 0], [1, endOff, 1, sE], [1, 1, 1, 1] =>
+            if inTy.dtype == .fp16 && outTy.dtype == .fp16 &&
+               s > 0 && d > 0 && sO == s && sE == s &&
+               off < endOff && endOff <= d && chunk == endOff - off then
+              { stBase with sliceC1Map := vidMapSet stBase.sliceC1Map outId (inId, off, endOff, d, s) }
+            else stBase
+          | _, _, _, _, _ => stBase
+        | none => stBase
+      let st2 :=
+        match in0Qkv with
+        | some (vCF, s, f, off, a, b) =>
+          match beg.toList, en.toList, step.toList, outTy.shape.toList with
+          | [0, 0, idx, 0], [1, sE, endIdx, bE], [1, 1, 1, 1], [1, sO, 1, bO] =>
+            if outTy.dtype == .fp16 && sE == s && sO == s && bE == b && bO == b &&
+               idx < a && endIdx == idx + 1 then
+              { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, off + idx * b, 1, b) }
+            else st1
+          | _, _, _, _ => st1
+        | none => st1
+      match in0Tr0132 with
+      | some (vSrc, c, w, s) =>
+        match beg.toList, en.toList, step.toList, outTy.shape.toList with
+        | [0, 0, off, 0], [1, cE, endOff, wE], [1, 1, 1, 1], [1, cO, chunk, wO] =>
+          if outTy.dtype == .fp16 && c > 0 && w > 0 && s > 0 &&
+             cE == c && cO == c && wE == w && wO == w &&
+             off < endOff && endOff <= s && chunk == endOff - off then
+            { st2 with sliceH2Map := vidMapSet st2.sliceH2Map outId (vSrc, c, w, s, off, endOff) }
+          else st2
+        | _, _, _, _ => st2
+      | none => st2
     | .transpose perm, [inId], [(outId, outTy)] =>
       if perm == #[0, 3, 2, 1] then
         let slEntry := vidMapGet stBase.sliceC1Map inId
@@ -455,6 +574,64 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
             else stBase
           | _, _ => stBase
         | none => stBase
+      else if perm == #[0, 2, 1, 3] then
+        match in0Qkv with
+        | some (vCF, s, f, off, h, dh) =>
+          match outTy.shape.toList with
+          | [1, hO, sO, dhO] =>
+            if outTy.dtype == .fp16 && s > 0 && f > 0 && h > 0 && dh > 0 && dh <= 128 &&
+               off + h * dh <= f && hO == h && sO == s && dhO == dh then
+              let dK := h * dh
+              let slVid := st.nextVid
+              let rshVid := st.nextVid + 1
+              let slNode : IRNode CoreOp := {
+                name := s!"{nd.name}_cfsl"
+                op := .slice #[0, off, 0, 0] #[1, off + dK, 1, s] #[1, 1, 1, 1]
+                inputs := #[vCF]
+                outputs := #[(slVid, { shape := #[1, dK, 1, s], dtype := .fp16 })]
+              }
+              let rshNode : IRNode CoreOp := {
+                name := s!"{nd.name}_cfrsh"
+                op := .reshape #[1, h, dh, s]
+                inputs := #[slVid]
+                outputs := #[(rshVid, { shape := #[1, h, dh, s], dtype := .fp16 })]
+              }
+              let trNode : IRNode CoreOp := {
+                name := nd.name
+                op := .transpose #[0, 1, 3, 2]
+                inputs := #[rshVid]
+                outputs := #[(outId, outTy)]
+              }
+              { st with
+                nextVid := st.nextVid + 2
+                tyMap := tyMap'
+                staticMap := staticMap'
+                tr0132Map := vidMapSet st.tr0132Map outId (rshVid, h, dh, s)
+                revNodes := trNode :: rshNode :: slNode :: st.revNodes }
+            else stBase
+          | _ => stBase
+        | none => stBase
+      else if perm == #[0, 1, 3, 2] then
+        let st1 :=
+          match in0Ty with
+          | some inTy =>
+            match inTy.shape.toList, outTy.shape.toList with
+            | [1, c, w, s], [1, cO, sO, wO] =>
+              if inTy.dtype == .fp16 && outTy.dtype == .fp16 &&
+                 c > 0 && w > 0 && s > 0 && cO == c && sO == s && wO == w then
+                { stBase with tr0132Map := vidMapSet stBase.tr0132Map outId (inId, c, w, s) }
+              else stBase
+            | _, _ => stBase
+          | none => stBase
+        match in0SliceH2 with
+        | some (vSrc, c, w, s, off, endOff) =>
+          match outTy.shape.toList with
+          | [1, cO, wO, chunk] =>
+            if outTy.dtype == .fp16 && cO == c && wO == w && chunk == endOff - off then
+              { st1 with trHWChunkMap := vidMapSet st1.trHWChunkMap outId (vSrc, c, w, s, off, endOff) }
+            else st1
+          | _ => st1
+        | none => st1
       else stBase
     | .concat 3, firstId :: restIds, [(outId, outTy)] =>
       match vidMapGet stBase.trChunkMap firstId with
@@ -467,14 +644,53 @@ def layoutLiftStep (wantsCF : Array Bool) (st : LayoutLiftState) (nd : IRNode Co
             { stBase with tr0321Map := vidMapSet stBase.tr0321Map outId (v4d, s, d) }
           else stBase
         | _ => stBase
-      | _ => stBase
+      | _ =>
+        match vidMapGet stBase.trHWChunkMap firstId with
+        | some (vSrc, c, w, s, 0, endOff0) =>
+          match outTy.shape.toList with
+          | [1, cO, wO, sO] =>
+            if outTy.dtype == .fp16 && c > 0 && w > 0 && s > 0 &&
+               cO == c && wO == w && sO == s &&
+               0 < endOff0 && endOff0 <= s &&
+               checkContigHWChunks stBase.trHWChunkMap vSrc c w s restIds endOff0 then
+              let idNode : IRNode CoreOp := {
+                name := s!"{nd.name}_id"
+                op := .reshape #[1, c, w, s]
+                inputs := #[vSrc]
+                outputs := #[(outId, outTy)]
+              }
+              { st with
+                tyMap := tyMap'
+                staticMap := staticMap'
+                revNodes := idNode :: st.revNodes }
+            else stBase
+          | _ => stBase
+        | _ => stBase
     | .reshape targetSh, [inId], [(outId, outTy)] =>
-      match vidMapGet stBase.tr0321Map inId with
-      | some (v4, s, d) =>
-        if outTy.dtype == .fp16 && targetSh == #[1, s, d] && outTy.shape == #[1, s, d] then
-          { stBase with cfTwin := vidMapSet stBase.cfTwin outId (v4, s, d) }
-        else stBase
-      | none => stBase
+      let st1 :=
+        match vidMapGet stBase.tr0321Map inId with
+        | some (v4, s, d) =>
+          if outTy.dtype == .fp16 && targetSh == #[1, s, d] && outTy.shape == #[1, s, d] then
+            { stBase with cfTwin := vidMapSet stBase.cfTwin outId (v4, s, d) }
+          else stBase
+        | none => stBase
+      match targetSh.toList, outTy.shape.toList with
+      | [1, s, a, b], [1, sO, aO, bO] =>
+        if outTy.dtype == .fp16 && s > 0 && a > 0 && b > 0 && sO == s && aO == a && bO == b then
+          match vidMapGet st.cfTwin inId with
+          | some (vCF, s', f) =>
+            if s' == s && f == a * b then
+              { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, 0, a, b) }
+            else st1
+          | none =>
+            match in0Qkv with
+            | some (vCF, s', f, off, a', b') =>
+              if s' == s && a' * b' == a * b then
+                { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, off, a, b) }
+              else st1
+            | none => st1
+        else st1
+      | _, _ => st1
     | .elemUnary _, [inId], [(outId, outTy)]
     | .lut _, [inId], [(outId, outTy)] =>
       if vidFlagGet wantsCF outId && outTy.dtype == .fp16 then
@@ -592,6 +808,10 @@ def layoutLiftRawWith (g : SSAGraph CoreOp) (wantsCF : Array Bool) : SSAGraph Co
     tr0321Map := Array.replicate maxId none
     sliceC1Map := Array.replicate maxId none
     trChunkMap := Array.replicate maxId none
+    qkvViewMap := Array.replicate maxId none
+    tr0132Map := Array.replicate maxId none
+    sliceH2Map := Array.replicate maxId none
+    trHWChunkMap := Array.replicate maxId none
     revNodes := []
   }
   let finalSt := layoutLiftNodes wantsCF initSt g.nodes.toList

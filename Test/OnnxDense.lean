@@ -109,7 +109,9 @@ private def evalOnnxBytesExtendedMemoized (rawOnnx : ByteArray)
 private def checkOnnxDense0Ulp (label : String) (rawOnnx : ByteArray)
     (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
     (outShape : List Nat)
-    (opts : CompileOnnxOpts := {}) : Except String Unit := do
+    (opts : CompileOnnxOpts := {})
+    (checkChain : Target → VerifiedUnifiedChain → TaskVerifySummary → Except String Unit := fun _ _ _ => pure ()) :
+    Except String Unit := do
   if inShapes.size != inSurfs.size then
     throw s!"{label}: inShapes/inSurfs size mismatch"
   let outD ← dimsOfShape! label outShape
@@ -121,7 +123,8 @@ private def checkOnnxDense0Ulp (label : String) (rawOnnx : ByteArray)
     let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
     let some (hwx0, info0) := unifiedChainStepHwx? chain 0
       | throw s!"{label}/{tgt.name}: missing step 0 HWX"
-    let _ ← verifyHwxTasksWithFootprints hwx0 info0 true
+    let (summary, _) ← verifyHwxTasksWithFootprints hwx0 info0 true
+    checkChain tgt chain summary
     let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
     let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
     if gotSurfs.size != 1 then
@@ -311,6 +314,57 @@ private def testInstanceNorm (_ : Unit) : Except String Unit := do
   let g3 := pbGraph "inorm_3d_eps" #[pbVITyped "x" (toIntDims sh3)] #[pbVITyped "y" (toIntDims sh3)]
     #[scale4, bias4] #[nd3]
   checkOnnxDense0Ulp "inorm_3d_eps" (pbWrapModel 17 g3) #[sh3] #[x3] sh3
+
+private def testInstanceNormIdentityElision (_ : Unit) : Except String Unit := do
+  -- Palette exercising +0.0, -0.0, subnormals, normal signed values, and large magnitudes.
+  let extremeVals : Array UInt16 := #[
+    0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00,
+    0x4200, 0xc200, 0x5600, 0xd600, 0x6c00, 0xec00
+  ]
+  let ones8 : Array UInt16 := Array.replicate 8 0x3c00
+  let zeros8 : Array UInt16 := Array.replicate 8 0x0000
+  let nonOneScale8 := mkDetFp16Words 8 21 posFp16Vals
+  let nonZeroBias8 := mkDetFp16Words 8 22 #[0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400, 0xb400, 0x4000, 0xc000]
+
+  let mkInormModel (tag : String) (sh : List Nat) (scWords biWords : Array UInt16) : ByteArray :=
+    let scInit := pbTensorFp16Raw "scale" #[8] scWords
+    let biInit := pbTensorFp16Raw "bias" #[8] biWords
+    let nd := pbNode "InstanceNormalization" "inorm" #["x", "scale", "bias"] #["y"]
+      #[pbAttrFloat "epsilon" 0.0001]
+    pbWrapModel 17 (pbGraph tag #[pbVITyped "x" (toIntDims sh)] #[pbVITyped "y" (toIntDims sh)]
+      #[scInit, biInit] #[nd])
+
+  for (dimTag, sh) in #[("4d", [1, 8, 4, 8]), ("3d", [1, 8, 16])] do
+    let d ← dimsOfShape! s!"inorm_id_{dimTag}" sh
+    let x := mkSurfacePattern d 23 extremeVals
+    -- Measure baseline task count (non-identity scale & bias) on h17
+    let rawBase := mkInormModel s!"inorm_id_{dimTag}_base" sh nonOneScale8 nonZeroBias8
+    let baseChain ← compileOnnxBytes rawBase { target := .h17 }
+    let some (bHwx, bInfo) := unifiedChainStepHwx? baseChain 0
+      | throw s!"inorm_id_{dimTag}_base: missing step 0 HWX"
+    let (baseSum, _) ← verifyHwxTasksWithFootprints bHwx bInfo true
+    let baseTasks := baseSum.total
+
+    -- 1. scale=1.0, bias=0.0 -> elides BOTH scale mul and bias add (-2 tasks), 0-ULP on h16 & h17
+    let rawBoth := mkInormModel s!"inorm_id_{dimTag}_both" sh ones8 zeros8
+    checkOnnxDense0Ulp s!"inorm_id_{dimTag}_both" rawBoth #[sh] #[x] sh
+      (checkChain := fun tgt _chain sum => do
+        if sum.total + 2 != baseTasks then
+          throw s!"inorm_id_{dimTag}_both/{tgt.name}: expected {baseTasks - 2} tasks (base={baseTasks} - 2), got {sum.total}")
+
+    -- 2. scale=1.0, non-zero bias -> elides scale mul (-1 task), 0-ULP on h16 & h17
+    let rawScale1 := mkInormModel s!"inorm_id_{dimTag}_scale1" sh ones8 nonZeroBias8
+    checkOnnxDense0Ulp s!"inorm_id_{dimTag}_scale1" rawScale1 #[sh] #[x] sh
+      (checkChain := fun tgt _chain sum => do
+        if sum.total + 1 != baseTasks then
+          throw s!"inorm_id_{dimTag}_scale1/{tgt.name}: expected {baseTasks - 1} tasks (base={baseTasks} - 1), got {sum.total}")
+
+    -- 3. non-one scale, bias=0.0 -> elides bias add (-1 task), 0-ULP on h16 & h17
+    let rawBias0 := mkInormModel s!"inorm_id_{dimTag}_bias0" sh nonOneScale8 zeros8
+    checkOnnxDense0Ulp s!"inorm_id_{dimTag}_bias0" rawBias0 #[sh] #[x] sh
+      (checkChain := fun tgt _chain sum => do
+        if sum.total + 1 != baseTasks then
+          throw s!"inorm_id_{dimTag}_bias0/{tgt.name}: expected {baseTasks - 1} tasks (base={baseTasks} - 1), got {sum.total}")
 
 -- ============================================================================
 -- 7. Resize (nearest & linear/bilinear, 4D & 3D, scales F32/FP16 & sizes INT64)
@@ -772,6 +826,7 @@ public def runOnnxDenseTests (parallel : Bool := true) : IO (Array TestResult) :
     fun () => runCheck "onnx_dense_abs_exp" testAbsExp,
     fun () => runCheck "onnx_dense_prelu" testPReLU,
     fun () => runCheck "onnx_dense_instance_norm" testInstanceNorm,
+    fun () => runCheck "onnx_dense_instance_norm_identity_elision" testInstanceNormIdentityElision,
     fun () => runCheck "onnx_dense_resize_nearest" testResizeNearest,
     fun () => runCheck "onnx_dense_resize_nearest_extreme" testResizeNearestExtreme,
     fun () => runCheck "onnx_dense_resize_linear" testResizeLinear,
