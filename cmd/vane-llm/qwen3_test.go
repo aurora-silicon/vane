@@ -52,6 +52,10 @@ func TestQwen3ManifestAccepted(t *testing.T) {
 	if _, err := ParseModelManifest([]byte(raw), ""); err == nil {
 		t.Fatalf("expected rejection for unknown chat_template")
 	}
+	raw = strings.Replace(qwen3ManifestJSON, `"chat_template": "qwen3"`, `"chat_template": "qwen3_thinking"`, 1)
+	if m, err := ParseModelManifest([]byte(raw), ""); err != nil || m.ChatTemplate != "qwen3_thinking" {
+		t.Fatalf("ParseModelManifest qwen3_thinking: m=%v err=%v", m, err)
+	}
 }
 
 func TestRenderPromptTemplates(t *testing.T) {
@@ -71,9 +75,14 @@ func TestRenderPromptTemplates(t *testing.T) {
 		{"raw_without_template", "", promptOpts{think: true}, user, ""},
 		{"chatml_flag_forces_chat", "", promptOpts{system: "Be concise.", chatSet: true, chat: true, think: true}, chatml, ""},
 		{"chatml_flag_disables_chat", "qwen3", promptOpts{chatSet: true, chat: false, think: true}, user, ""},
-		{"think_flag_needs_qwen3", "chatml", promptOpts{thinkSet: true, think: false}, "", "chat_template \"qwen3\""},
+		{"think_flag_needs_qwen3", "chatml", promptOpts{thinkSet: true, think: false}, "", `chat_template "qwen3" (--think or --think=false) or "qwen3_thinking" (always thinks, --think only), got "chatml"`},
 		{"think_flag_conflicts_with_chatml_false", "qwen3", promptOpts{chatSet: true, chat: false, thinkSet: true, think: false}, "",
 			"--think cannot be used with --chatml=false"},
+		{"thinking_prefills_open_think", "qwen3_thinking", promptOpts{system: "Be concise.", think: true}, chatml + "<think>\n", ""},
+		{"thinking_accepts_explicit_think", "qwen3_thinking", promptOpts{system: "Be concise.", thinkSet: true, think: true},
+			chatml + "<think>\n", ""},
+		{"thinking_rejects_think_false", "qwen3_thinking", promptOpts{thinkSet: true, think: false}, "", "always thinks"},
+		{"thinking_chatml_flag_disables_chat", "qwen3_thinking", promptOpts{chatSet: true, chat: false, think: true}, user, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,9 +184,11 @@ func TestRunCLIThinkFlag(t *testing.T) {
 	}{
 		{"think_default", "qwen3", nil, chat, ""},
 		{"think_false_prefills_empty_block", "qwen3", []string{"--think=false"}, chat + qwen3EmptyThink, ""},
-		{"think_on_chatml_model", "chatml", []string{"--think=false"}, "", "chat_template \"qwen3\""},
+		{"think_on_chatml_model", "chatml", []string{"--think=false"}, "", `chat_template "qwen3" (--think or --think=false) or "qwen3_thinking" (always thinks, --think only), got "chatml"`},
 		{"think_with_chatml_false", "qwen3", []string{"--think=false", "--chatml=false"}, "", "--think cannot be used with --chatml=false"},
 		{"think_with_prompt_tokens", "qwen3", []string{"--think=false", "--prompt-tokens", "72,105"}, "", "--think cannot be used with --prompt-tokens"},
+		{"thinking_default_prefills_open_think", "qwen3_thinking", nil, chat + "<think>\n", ""},
+		{"thinking_rejects_think_false", "qwen3_thinking", []string{"--think=false"}, "", "always thinks"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

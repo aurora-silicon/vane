@@ -190,9 +190,9 @@ func (m *ModelManifest) Validate() error {
 		}
 	}
 	switch m.ChatTemplate {
-	case "", "chatml", "qwen3":
+	case "", "chatml", "qwen3", "qwen3_thinking":
 	default:
-		return fmt.Errorf("model manifest chat_template %q unsupported (expected \"\", \"chatml\" or \"qwen3\")", m.ChatTemplate)
+		return fmt.Errorf("model manifest chat_template %q unsupported (expected \"\", \"chatml\", \"qwen3\" or \"qwen3_thinking\")", m.ChatTemplate)
 	}
 	if m.EmbedPath == "" {
 		return errors.New("model manifest missing embed_path")
