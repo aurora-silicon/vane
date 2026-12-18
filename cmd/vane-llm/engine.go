@@ -82,6 +82,7 @@ type lmHeadChunkRuntime struct {
 // and host-managed KV caches. When a model exceeds the hardware's simultaneous
 // loaded-program aperture (ENOSPC on LOAD), Engine automatically switches to
 // phase-swapped prefill/decode and/or ping-pong on-demand lm_head streaming.
+// ENOMEM on LOAD while eager prefill is resident also switches to phase-swapped prefill.
 type Engine struct {
 	tr             ane.Transport
 	prepOpts       ane.ChainPrepareOptions
@@ -479,11 +480,11 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 	e.decodeLoaded = true
 
 	// 1. Prepare optional prefill chunks eagerly (preserving decode -> prefill -> final_norm -> lm_head
-	// load order when all chains fit). On ENOSPC, loadPrefillChains atomically rolls back any
-	// partially opened prefill chunks and we defer prefill to phase-swapped loading.
+	// load order when all chains fit). On ENOSPC or ENOMEM, loadPrefillChains atomically rolls
+	// back any partially opened prefill chunks and we defer prefill to phase-swapped loading.
 	if manifest.HasPrefill() {
 		if err := e.loadPrefillChains(); err != nil {
-			if errors.Is(err, syscall.ENOSPC) {
+			if isLoadPressure(err) {
 				e.phaseSwappedPrefill = true
 			} else {
 				return nil, err
@@ -491,10 +492,10 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		}
 	}
 
-	// 2. Prepare optional final_norm_chain. If ENOSPC while prefill is loaded, drop prefill
-	// into phase-swapped mode and retry.
+	// 2. Prepare optional final_norm_chain. If ENOSPC or ENOMEM while prefill is loaded, drop
+	// prefill into phase-swapped mode and retry.
 	if manifest.FinalNormChain != "" {
-		pc, err := e.prepareChainDroppingPrefillOnENOSPC(
+		pc, err := e.prepareChainDroppingPrefill(
 			manifest.FinalNormChain,
 			"final_norm_chain",
 			[]int{decGeom.xBytes},
@@ -508,9 +509,10 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		e.finalNormOut = make([][]byte, 1)
 	}
 
-	// 3. Prepare lm_head_chunks. On ENOSPC: first drop eager prefill into phase-swapped mode
-	// and retry so lm_head stays resident when possible; if ENOSPC persists, switch lm_head
-	// to ping-pong on-demand streaming across at least 1 resident slot.
+	// 3. Prepare lm_head_chunks. On ENOSPC or ENOMEM: first drop eager prefill into
+	// phase-swapped mode and retry so lm_head stays resident when possible; if ENOSPC
+	// persists, switch lm_head to ping-pong on-demand streaming across at least 1 resident
+	// slot. Persistent ENOMEM is returned as is.
 	e.lmHeadChunks = make([]lmHeadChunkRuntime, 0, len(manifest.LMHeadChunks))
 	for ci, ref := range manifest.LMHeadChunks {
 		outBytes := SurfSpan(ref.VocabCount, 1, 1)
@@ -519,7 +521,7 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		if !e.streamLMHead {
 			label := fmt.Sprintf("lm_head_chunks[%d]", ci)
 			var err error
-			pc, err = e.prepareChainDroppingPrefillOnENOSPC(ref.Chain, label, []int{decGeom.xBytes}, []int{outBytes})
+			pc, err = e.prepareChainDroppingPrefill(ref.Chain, label, []int{decGeom.xBytes}, []int{outBytes})
 			if err != nil {
 				if errors.Is(err, syscall.ENOSPC) && ci > 0 {
 					e.streamLMHead = true
