@@ -128,8 +128,10 @@ func (m *ModelManifest) Validate() error {
 	if m.Version != ModelManifestVersion {
 		return fmt.Errorf("model manifest version %d unsupported (expected %d)", m.Version, ModelManifestVersion)
 	}
-	if m.Arch != "llama" && m.Arch != "qwen2" {
-		return fmt.Errorf("model manifest arch %q unsupported (expected \"llama\" or \"qwen2\")", m.Arch)
+	switch m.Arch {
+	case "llama", "qwen2", "qwen3":
+	default:
+		return fmt.Errorf("model manifest arch %q unsupported (expected \"llama\", \"qwen2\" or \"qwen3\")", m.Arch)
 	}
 	if m.HiddenSize <= 0 {
 		return fmt.Errorf("model manifest hidden_size %d must be positive", m.HiddenSize)
@@ -187,8 +189,10 @@ func (m *ModelManifest) Validate() error {
 			return fmt.Errorf("model manifest eos_token_ids[%d] = %d out of range [0, %d)", i, eos, m.VocabSize)
 		}
 	}
-	if m.ChatTemplate != "" && m.ChatTemplate != "chatml" {
-		return fmt.Errorf("model manifest chat_template %q unsupported (expected \"\" or \"chatml\")", m.ChatTemplate)
+	switch m.ChatTemplate {
+	case "", "chatml", "qwen3":
+	default:
+		return fmt.Errorf("model manifest chat_template %q unsupported (expected \"\", \"chatml\" or \"qwen3\")", m.ChatTemplate)
 	}
 	if m.EmbedPath == "" {
 		return errors.New("model manifest missing embed_path")

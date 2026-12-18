@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline verified ANE exporter for Llama / SmolLM2 / Qwen2.5 decoder models.
+"""Offline verified ANE exporter for Llama / SmolLM2 / Qwen2.5 / Qwen3 decoder models.
 
 Loads a HuggingFace safetensors checkpoint (local directory or Hub repo ID),
 writes `embed.bin` (raw little-endian FP16, `-0.0` canonicalized to `+0.0`),
@@ -10,7 +10,9 @@ quantized / palettized ONNX graphs for:
   - `prefill/chunk_XX/`  (optional W=prefill_len multi-token prefill chunks)
   - `final_norm/`        (final RMSNormalization on `[1, D, 1, 1]`)
   - `lm_head/chunk_XX/`  (chunked vocabulary projection `[1, D, 1, 1] -> [1, Vc, 1, 1]`)
-compiles every graph with `vane compile-onnx --partition auto`, verifies
+Qwen3 adds per-head `q_norm` / `k_norm` RMSNorm over `head_dim` between the Q/K
+projections and RoPE (optional Q/K/V/O bias, tied or untied `lm_head`).
+The exporter compiles every graph with `vane compile-onnx --partition auto`, verifies
 `verification == "semantic"` and `vane validate --check-tasks`, and writes
 `model.json` matching `cmd/vane-llm/manifest.go`.
 
@@ -84,6 +86,33 @@ QUANT_CHOICES = ("int4", "pal4", "int8", "pal8", "fp16")
 def _prescaled_rms_eps(rms_norm_eps: float, rms_prescale: float) -> float:
     """Compute FP16-clamped epsilon for scale-invariant RMSNorm pre-scaling."""
     return float(np.float16(max(rms_norm_eps * rms_prescale * rms_prescale, 2.0 ** -24)))
+
+
+DEFAULT_QK_NORM_PRESCALE = 0.25
+
+# NE quantized-weight MACs (`macProdQuant` in Vane/Spec/Machine.lean) turn any input
+# with |x| >= 4096 into a sticky +-Inf. Qwen3 "massive activations" reach 4211 at the
+# layer-2 down_proj input of Qwen3-0.6B (first token), so qwen3 exports fold 2^-3
+# into up_proj and 2^3 into down_proj by default. Power-of-two folding keeps quantized
+# integers and palettes unchanged; only int8 rows whose scale would drop below the
+# smallest normal FP16 (2^-14) get clamped (486 of 86,016 up_proj rows in Qwen3-0.6B).
+QWEN3_FFN_DOWN_PRESCALE = 0.125
+
+# Smallest prescales whose value and reciprocal stay finite normal FP16. 1/2^-14 = 16384
+# fits FP16, but ffn_down_prescale multiplies down_proj weights by its reciprocal, so it
+# is held to 2^-10 to leave headroom for those weights.
+MIN_POW2_PRESCALE = 2.0 ** -14
+MIN_FFN_DOWN_PRESCALE = 2.0 ** -10
+
+# The Qwen3 bundles verified on hardware use -10000.0 (as Qwen2.5 does). -1000.0 leaves
+# too little margin against large unmasked Qwen3 scores (wide k_norm gains).
+QWEN3_MASK_VALUE = -10000.0
+
+
+def _is_pow2_le1(v: float, min_v: float = MIN_POW2_PRESCALE) -> bool:
+    """True when v is an exact power of two in [min_v, 1] (min_v must be >= 2^-14)."""
+    m, _ = np.frexp(v)
+    return min_v <= v <= 1.0 and m == 0.5
 
 
 def parse_layer_spec(spec: Optional[str], num_layers: Optional[int] = None) -> FrozenSet[int]:
@@ -163,6 +192,49 @@ class DecoderConfig:
     bos_token_id: int
     eos_token_ids: List[int]
     chat_template: str
+    qk_norm: bool = False
+    tie_word_embeddings: bool = False
+
+
+# Hybrid / MoE Qwen variants share the "qwen3" prefix but not the dense Qwen3 layer.
+_UNSUPPORTED_QWEN_TYPES = {
+    "qwen3_moe": "sparse MoE FFN",
+    "qwen3_next": "hybrid Gated DeltaNet + gated attention layers",
+    "qwen3_5": "hybrid Gated DeltaNet + gated attention layers",
+    "qwen3_5_text": "hybrid Gated DeltaNet + gated attention layers",
+    "qwen3_5_moe": "hybrid Gated DeltaNet + gated attention layers with sparse MoE FFN",
+}
+
+
+def _parse_rope_theta(cfg: dict) -> float:
+    """Read rope_theta from `rope_theta` or transformers>=5 `rope_parameters`; reject scaled RoPE."""
+    rope_params = cfg.get("rope_parameters")
+    for src_name, src in (("rope_scaling", cfg.get("rope_scaling")), ("rope_parameters", rope_params)):
+        if src is None:
+            continue
+        if not isinstance(src, dict):
+            raise ValueError(f"{src_name} must be an object or null, got {src!r}")
+        nested = sorted(k for k, v in src.items() if isinstance(v, dict))
+        if nested:
+            raise ValueError(
+                f"nested {src_name} entries {nested} (per-layer-type RoPE) are not supported"
+            )
+        raw_type = src.get("rope_type")
+        if raw_type is None:
+            raw_type = src.get("type")
+        rtype = "default" if raw_type is None else str(raw_type).lower()
+        if rtype != "default":
+            raise ValueError(f"RoPE scaling '{rtype}' ({src_name}) is not supported (only unscaled RoPE)")
+    for src_name, src in (("config", cfg), ("rope_parameters", rope_params)):
+        prf = src.get("partial_rotary_factor") if isinstance(src, dict) else None
+        if prf is not None and float(prf) != 1.0:
+            raise ValueError(
+                f"partial_rotary_factor={prf} ({src_name}) is not supported (only full-head RoPE)"
+            )
+    theta = cfg.get("rope_theta")
+    if theta is None and isinstance(rope_params, dict):
+        theta = rope_params.get("rope_theta")
+    return float(theta if theta is not None else 10000.0)
 
 
 def load_decoder_config(model_dir: Path) -> DecoderConfig:
@@ -172,8 +244,29 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         arch = "llama"
     elif model_type in ("qwen2", "qwen2_5"):
         arch = "qwen2"
+    elif model_type == "qwen3":
+        arch = "qwen3"
+    elif model_type in _UNSUPPORTED_QWEN_TYPES:
+        raise ValueError(
+            f"Unsupported model_type '{model_type}' ({_UNSUPPORTED_QWEN_TYPES[model_type]}); "
+            f"only dense Qwen3 (model_type 'qwen3') is supported"
+        )
     else:
-        raise ValueError(f"Unsupported model_type '{model_type}' (expected llama or qwen2)")
+        raise ValueError(f"Unsupported model_type '{model_type}' (expected llama, qwen2 or qwen3)")
+    if cfg.get("use_sliding_window", False):
+        raise ValueError("use_sliding_window=true is not supported (expected full causal attention)")
+    if cfg.get("sliding_window") is not None and cfg.get("use_sliding_window") is not False:
+        raise ValueError(
+            f"sliding_window={cfg['sliding_window']} without use_sliding_window=false is not supported "
+            f"(expected full causal attention)"
+        )
+    layer_types = cfg.get("layer_types")
+    if layer_types is not None:
+        if not isinstance(layer_types, list):
+            raise ValueError(f"layer_types must be a list or null, got {layer_types!r}")
+        other = sorted({str(t) for t in layer_types if t != "full_attention"})
+        if other:
+            raise ValueError(f"layer_types {other} are not supported (only full_attention)")
 
     if cfg.get("rope_interleaved", False):
         raise ValueError("rope_interleaved=true is not supported (expected half-split RoPE)")
@@ -199,7 +292,7 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         raise ValueError(f"head_dim must be a positive even integer, got {head_dim}")
     vocab_size = int(cfg["vocab_size"])
     rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-5))
-    rope_theta = float(cfg.get("rope_theta", 10000.0))
+    rope_theta = _parse_rope_theta(cfg)
 
     eos_ids: List[int] = []
     for src_file in ("generation_config.json", "config.json"):
@@ -223,7 +316,9 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
         ct = str(tok_cfg.get("chat_template", ""))
         if "<|im_start|>" in ct and "<|im_end|>" in ct:
-            chat_template = "chatml"
+            # Qwen3 hybrid-thinking templates are ChatML plus an `enable_thinking`
+            # switch that pre-fills an empty <think></think> block when disabled.
+            chat_template = "qwen3" if "enable_thinking" in ct else "chatml"
 
     # Determine whether tokenizer post_processor adds BOS automatically; for
     # GPT2/ChatML byte-level BPE models (SmolLM2, Qwen2.5) post_processor is null
@@ -252,7 +347,42 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         bos_token_id=bos_token_id,
         eos_token_ids=eos_ids,
         chat_template=chat_template,
+        qk_norm=(arch == "qwen3"),
+        tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
     )
+
+
+def default_ffn_down_prescale(
+    cfg: DecoderConfig,
+    ffn_down_quant: Optional[str] = None,
+    int8_layers: AbstractSet[int] = frozenset(),
+) -> float:
+    """Default exact power-of-two scale on the SwiGLU product feeding down_proj.
+
+    The |x| < 4096 limit applies to quantized-weight MACs only, so an all-FP16
+    down_proj (no `--int8-layers` override) needs no prescale.
+    """
+    if cfg.arch != "qwen3":
+        return 1.0
+    if ffn_down_quant == "fp16" and not int8_layers:
+        return 1.0
+    return QWEN3_FFN_DOWN_PRESCALE
+
+
+def resolve_mask_value(cli_value: Optional[float], cfg: DecoderConfig) -> float:
+    """Return `--mask-value` when given, else the per-architecture default."""
+    if cli_value is not None:
+        return cli_value
+    return QWEN3_MASK_VALUE if cfg.arch == "qwen3" else DEFAULT_MASK_VALUE
+
+
+def select_lm_head_weight(cfg: DecoderConfig, store: SafetensorsStore, embed_f32: np.ndarray) -> np.ndarray:
+    """Return the LM-head matrix: the embedding when tied, else `lm_head.weight` (required)."""
+    if cfg.tie_word_embeddings:
+        return embed_f32
+    if not store.has("lm_head.weight"):
+        raise ValueError("tie_word_embeddings is false but the checkpoint has no lm_head.weight")
+    return store.get_f32("lm_head.weight")
 
 
 # ============================================================================
@@ -275,6 +405,8 @@ def build_decoder_chunk_onnx(
     ffn_down_quant: Optional[str] = None,
     int8_layers: Optional[AbstractSet[int]] = None,
     int4_clip: str = "max",
+    qk_norm_prescale: float = DEFAULT_QK_NORM_PRESCALE,
+    ffn_down_prescale: float = 1.0,
 ) -> bytes:
     """Build a multi-layer channels-first opset-23 LLM decoder chunk ONNX graph.
 
@@ -295,9 +427,25 @@ def build_decoder_chunk_onnx(
     pre-scaling (`x_s = x * alpha`, `eps_s = max(eps * alpha^2, 2^-24)`) inside
     RMSNorm so BF16-trained outlier activations (up to |x| ~ 32,000) never
     overflow FP16 during `x * x`.
+
+    When `cfg.qk_norm` (Qwen3), each Q/K head is RMS-normalized over `head_dim`
+    before RoPE. `qk_norm_prescale` (a power of two in (0, 1]) is folded exactly
+    into the q_proj / k_proj weights, with `eps_s = max(eps * alpha^2, 2^-24)`,
+    so `q * q` stays finite in FP16 for |q| up to 256 / alpha. W=1 normalizes
+    `[1, H, d_h, 1]` with RMSNormalization(axis=2); W>1 transposes to
+    `[1, H, W, d_h]` and normalizes with axis=3 (both reduce on the PE).
+
+    `ffn_down_prescale` (a power of two in (0, 1]) scales up_proj by alpha and
+    down_proj by 1/alpha, so the SwiGLU product entering down_proj shrinks by
+    alpha with an unchanged result; this keeps quantized down_proj inputs below
+    the NE |x| < 4096 limit for models with massive activations.
     """
     assert layer_count >= 1
     assert 1 <= w_len < ctx_len
+    if cfg.qk_norm and not _is_pow2_le1(qk_norm_prescale):
+        raise ValueError(f"qk_norm_prescale must be a power of two in [2^-14, 1], got {qk_norm_prescale}")
+    if not _is_pow2_le1(ffn_down_prescale, MIN_FFN_DOWN_PRESCALE):
+        raise ValueError(f"ffn_down_prescale must be a power of two in [2^-10, 1], got {ffn_down_prescale}")
     d_model = cfg.hidden_size
     h_q = cfg.num_heads
     h_kv = cfg.num_kv_heads
@@ -310,6 +458,7 @@ def build_decoder_chunk_onnx(
 
     use_prescale = rms_prescale != 1.0 and (layer_start + layer_count - 1) >= 1
     eps_prescaled = _prescaled_rms_eps(cfg.rms_norm_eps, rms_prescale)
+    qk_eps = _prescaled_rms_eps(cfg.rms_norm_eps, qk_norm_prescale) if qk_norm_prescale != 1.0 else cfg.rms_norm_eps
 
     inits: List[Tuple[str, np.ndarray]] = [
         ("attn_scale", canonicalize_fp16(np.array([head_dim ** -0.5], dtype="<f2"), "attn_scale")),
@@ -394,6 +543,36 @@ def build_decoder_chunk_onnx(
                 _pb_node("Mul", f"{pfx}_sc_m", [f"{pfx}_xn", f"{pfx}_sc"], [out]),
             ])
 
+    def emit_head_rmsnorm(pfx: str, inp: str, out: str, scale_w: np.ndarray) -> None:
+        # Per-head RMSNorm over head_dim on [1, H, d_h, W] (Qwen3 q_norm / k_norm).
+        if w_len == 1:
+            # [1, H, d_h, 1]: reduce over (d_h, 1) with axis=2 -- no transposes.
+            inits.append((f"{pfx}_sc", canonicalize_fp16(scale_w.reshape(head_dim, 1), f"{pfx}_sc")))
+            nodes.append(
+                _pb_node(
+                    "RMSNormalization",
+                    f"{pfx}_rms",
+                    [inp, f"{pfx}_sc"],
+                    [out],
+                    [_pb_attr_int("axis", 2), _pb_attr_float("epsilon", qk_eps)],
+                )
+            )
+            return
+        # W > 1: an H-only reduction with W > 1 is not lowerable, so normalize the
+        # [1, H, W, d_h] view over its last axis and transpose back for RoPE.
+        inits.append((f"{pfx}_sc", canonicalize_fp16(scale_w.reshape(head_dim), f"{pfx}_sc")))
+        nodes.extend([
+            _pb_node("Transpose", f"{pfx}_t0", [inp], [f"{pfx}_tw"], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+            _pb_node(
+                "RMSNormalization",
+                f"{pfx}_rms",
+                [f"{pfx}_tw", f"{pfx}_sc"],
+                [f"{pfx}_twn"],
+                [_pb_attr_int("axis", 3), _pb_attr_float("epsilon", qk_eps)],
+            ),
+            _pb_node("Transpose", f"{pfx}_t1", [f"{pfx}_twn"], [out], [_pb_attr_ints("perm", [0, 1, 3, 2])]),
+        ])
+
     def emit_rope(pfx: str, inp: str, out: str) -> None:
         nodes.extend([
             _pb_node("Slice", f"{pfx}_s0", [inp, "c0", "c_half", "ax2", "c1"], [f"{pfx}_lo"]),
@@ -453,6 +632,20 @@ def build_decoder_chunk_onnx(
         assert v_w.shape == (kv_dim, d_model), f"layer {li} v_proj shape {v_w.shape}"
         assert o_w.shape == (d_model, q_dim), f"layer {li} o_proj shape {o_w.shape}"
         assert gate_w.shape == (cfg.intermediate_size, d_model), f"layer {li} gate_proj shape {gate_w.shape}"
+        if ffn_down_prescale != 1.0:
+            up_w = up_w * ffn_down_prescale
+            down_w = down_w * (1.0 / ffn_down_prescale)
+        if cfg.qk_norm:
+            q_norm_w = store.get_f32(f"{base}.self_attn.q_norm.weight")
+            k_norm_w = store.get_f32(f"{base}.self_attn.k_norm.weight")
+            assert q_norm_w.shape == (head_dim,), f"layer {li} q_norm shape {q_norm_w.shape}"
+            assert k_norm_w.shape == (head_dim,), f"layer {li} k_norm shape {k_norm_w.shape}"
+            # Exact power-of-two pre-scale folded into the projections (and biases);
+            # per-head RMSNorm is scale-invariant up to the matching eps_s.
+            q_w = q_w * qk_norm_prescale
+            k_w = k_w * qk_norm_prescale
+            q_b = None if q_b is None else q_b * qk_norm_prescale
+            k_b = None if k_b is None else k_b * qk_norm_prescale
         assert up_w.shape == (cfg.intermediate_size, d_model), f"layer {li} up_proj shape {up_w.shape}"
         assert down_w.shape == (d_model, cfg.intermediate_size), f"layer {li} down_proj shape {down_w.shape}"
 
@@ -477,9 +670,16 @@ def build_decoder_chunk_onnx(
             _pb_node("Reshape", f"{lp}_rv", [f"{lp}_vp", "sh_kvh"], [f"{lp}_vh"]),
         ])
 
-        # 2. Half-split RoPE on Q and K
-        emit_rope(f"{lp}_ropeq", f"{lp}_qh", f"{lp}_qrot")
-        emit_rope(f"{lp}_ropek", f"{lp}_kh", f"{lp}_krot")
+        # 2. Optional Qwen3 per-head q_norm / k_norm, then half-split RoPE on Q and K
+        q_heads = f"{lp}_qh"
+        k_heads = f"{lp}_kh"
+        if cfg.qk_norm:
+            emit_head_rmsnorm(f"{lp}_qnorm", q_heads, f"{lp}_qhn", q_norm_w)
+            emit_head_rmsnorm(f"{lp}_knorm", k_heads, f"{lp}_khn", k_norm_w)
+            q_heads = f"{lp}_qhn"
+            k_heads = f"{lp}_khn"
+        emit_rope(f"{lp}_ropeq", q_heads, f"{lp}_qrot")
+        emit_rope(f"{lp}_ropek", k_heads, f"{lp}_krot")
 
         # 3. Emit new K/V [1, H_kv, W, d_h] and concatenate with KV cache -> [1, H_kv, ctx_len, d_h]
         emit_kv_transpose(f"{lp}_kn", f"{lp}_krot", kn_out)
@@ -610,7 +810,7 @@ def build_lm_head_chunk_onnx(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Offline verified ANE exporter for Llama / SmolLM2 / Qwen2.5 decoder models."
+        description="Offline verified ANE exporter for Llama / SmolLM2 / Qwen2.5 / Qwen3 decoder models."
     )
     ap.add_argument(
         "--model",
@@ -686,10 +886,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Exact scale-invariant RMSNorm pre-scale for layers >= 1 and final_norm (default: 0.0078125 = 2^-7; 1.0 disables)",
     )
     ap.add_argument(
+        "--qk-norm-prescale",
+        type=float,
+        default=DEFAULT_QK_NORM_PRESCALE,
+        help="Qwen3 only: exact power-of-two pre-scale in [2^-14, 1] folded into q_proj/k_proj before "
+        "per-head q_norm/k_norm (default: 0.25)",
+    )
+    ap.add_argument(
+        "--ffn-down-prescale",
+        type=float,
+        default=None,
+        help="Exact power-of-two scale in [2^-10, 1] folded into up_proj (and 1/x into down_proj) to keep "
+        "down_proj inputs below the NE quantized-MAC |x| < 4096 limit "
+        "(default: 0.125 for qwen3 with quantized down_proj, 1.0 otherwise)",
+    )
+    ap.add_argument(
         "--mask-value",
         type=float,
-        default=DEFAULT_MASK_VALUE,
-        help="Additive FP16 attention mask value written to model.json (default: -1000.0; e.g. -10000.0 for Qwen2.5)",
+        default=None,
+        help="Additive FP16 attention mask value written to model.json "
+        "(default: -10000.0 for qwen3, -1000.0 otherwise; e.g. -10000.0 for Qwen2.5)",
     )
     ap.add_argument("--vane", default=None, help="Path to vane binary (auto-detected from .lake/build/bin/vane)")
     ap.add_argument(
@@ -726,11 +942,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rms_prescale_f16 = _cast_fp16_no_warn(args.rms_prescale)
     if rms_prescale_f16 is None or rms_prescale_f16 <= 0.0:
         ap.error("--rms-prescale must be a finite positive FP16-representable float")
-    mask_value_f16 = _cast_fp16_no_warn(args.mask_value)
-    if mask_value_f16 is None or mask_value_f16 >= 0.0:
-        ap.error("--mask-value must be a finite negative FP16-representable float")
+    if args.mask_value is not None:
+        mask_f16 = _cast_fp16_no_warn(args.mask_value)
+        if mask_f16 is None or mask_f16 >= 0.0:
+            ap.error("--mask-value must be a finite negative FP16-representable float")
     if args.jobs <= 0:
         ap.error("--jobs must be positive")
+    if not _is_pow2_le1(args.qk_norm_prescale):
+        ap.error("--qk-norm-prescale must be a power of two in [2^-14, 1]")
+    if args.ffn_down_prescale is not None and not _is_pow2_le1(args.ffn_down_prescale, MIN_FFN_DOWN_PRESCALE):
+        ap.error("--ffn-down-prescale must be a power of two in [2^-10, 1]")
     try:
         parse_layer_spec(args.int8_layers)
     except ValueError as exc:
@@ -756,6 +977,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model_dir = resolve_hf_model_dir(args.model, cache_root)
         cfg = load_decoder_config(model_dir)
         int8_layers = parse_layer_spec(args.int8_layers, cfg.num_layers)
+        ffn_down_prescale = (
+            args.ffn_down_prescale
+            if args.ffn_down_prescale is not None
+            else default_ffn_down_prescale(cfg, ffn_down_quant, int8_layers)
+        )
+        mask_value_f16 = _cast_fp16_no_warn(resolve_mask_value(args.mask_value, cfg))
         if args.prefill_len > 0 and args.prefill_len < cfg.head_dim and args.prefill_len % 32 != 0:
             raise ValueError(
                 f"--prefill-len {args.prefill_len} < head_dim ({cfg.head_dim}) must be a multiple of 32 "
@@ -770,7 +997,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"lpc={args.layers_per_chunk} attn_quant={attn_quant} "
             f"ffn_gate_up_quant={ffn_gate_up_quant} ffn_down_quant={ffn_down_quant} "
             f"lm_head_quant={args.lm_head_quant} int4_clip={args.int4_clip} "
-            f"int8_layers={format_layer_spec(int8_layers)}",
+            f"int8_layers={format_layer_spec(int8_layers)} ffn_down_prescale={ffn_down_prescale} "
+            f"mask_value={mask_value_f16}"
+            + (f" qk_norm_prescale={args.qk_norm_prescale}" if cfg.qk_norm else ""),
             flush=True,
         )
 
@@ -785,10 +1014,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shutil.copy2(model_dir / "tokenizer.json", out_dir / "tokenizer.json")
         print(f"[export] wrote embed.bin ({embed_f16.nbytes:,} B) + tokenizer.json", flush=True)
 
-        if store.has("lm_head.weight"):
-            lm_head_w = store.get_f32("lm_head.weight")
-        else:
-            lm_head_w = embed_f32
+        lm_head_w = select_lm_head_weight(cfg, store, embed_f32)
         if lm_head_w.shape != (cfg.vocab_size, cfg.hidden_size):
             raise ValueError(f"lm_head weight shape {lm_head_w.shape} != ({cfg.vocab_size}, {cfg.hidden_size})")
 
@@ -831,6 +1057,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ffn_down_quant=ffn_down_quant,
                     int8_layers=int8_layers,
                     int4_clip=args.int4_clip,
+                    qk_norm_prescale=args.qk_norm_prescale,
+                    ffn_down_prescale=ffn_down_prescale,
                 ),
             )
             decode_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
@@ -855,6 +1083,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         ffn_down_quant=ffn_down_quant,
                         int8_layers=int8_layers,
                         int4_clip=args.int4_clip,
+                        qk_norm_prescale=args.qk_norm_prescale,
+                        ffn_down_prescale=ffn_down_prescale,
                     ),
                 )
                 prefill_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})

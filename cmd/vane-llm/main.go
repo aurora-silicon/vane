@@ -30,6 +30,44 @@ func formatChatML(system, prompt string) string {
 	return b.String()
 }
 
+// qwen3EmptyThink is what the Qwen3 chat template appends after the assistant
+// header when enable_thinking is false.
+const qwen3EmptyThink = "<think>\n\n</think>\n\n"
+
+// promptOpts carries the prompt-formatting CLI flags; *Set records whether the
+// flag was passed explicitly.
+type promptOpts struct {
+	system   string
+	chatSet  bool
+	chat     bool
+	thinkSet bool
+	think    bool
+}
+
+// renderPrompt formats a single-turn text prompt for the manifest chat template.
+// "chatml" and "qwen3" both use ChatML; "qwen3" also appends the empty think block
+// when think is false. --chatml overrides whether any chat formatting is applied.
+func renderPrompt(template, prompt string, o promptOpts) (string, error) {
+	if o.thinkSet && template != "qwen3" {
+		return "", fmt.Errorf("--think requires a model with chat_template \"qwen3\" (got %q)", template)
+	}
+	if o.thinkSet && o.chatSet && !o.chat {
+		return "", errors.New("--think cannot be used with --chatml=false")
+	}
+	useChat := template != ""
+	if o.chatSet {
+		useChat = o.chat
+	}
+	if !useChat {
+		return prompt, nil
+	}
+	text := formatChatML(o.system, prompt)
+	if template == "qwen3" && !o.think {
+		text += qwen3EmptyThink
+	}
+	return text, nil
+}
+
 func parsePromptTokens(s string) ([]int32, error) {
 	parts := strings.Split(s, ",")
 	out := make([]int32, 0, len(parts))
@@ -73,6 +111,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	promptTokensFlag := fs.String("prompt-tokens", "", "Comma-separated explicit prompt token IDs (skips tokenizer)")
 	system := fs.String("system", "", "Optional system prompt (used with ChatML formatting)")
 	chatML := fs.Bool("chatml", false, "Format prompt using ChatML template (defaults to model manifest chat_template)")
+	think := fs.Bool("think", true, "Qwen3 hybrid-thinking models: let the model reason in a <think> block first (false pre-fills an empty one; chat_template qwen3 only)")
 	maxTokens := fs.Int("max-tokens", 64, "Maximum number of tokens to generate")
 	temp := fs.Float64("temp", 0.0, "Sampling temperature (<= 0 for greedy argmax)")
 	topK := fs.Int("top-k", 40, "Top-k sampling cutoff (0 disables)")
@@ -112,11 +151,36 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	}
 
 	chatMLSet := false
+	thinkSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "chatml" {
+		switch f.Name {
+		case "chatml":
 			chatMLSet = true
+		case "think":
+			thinkSet = true
 		}
 	})
+
+	// Reject --think misuse before OpenEngine touches the ANE device.
+	if thinkSet {
+		if *promptTokensFlag != "" {
+			fmt.Fprintln(stderr, "error: --think cannot be used with --prompt-tokens")
+			return 1
+		}
+		if chatMLSet && !*chatML {
+			fmt.Fprintln(stderr, "error: --think cannot be used with --chatml=false")
+			return 1
+		}
+		m, err := LoadModelManifest(*modelDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if m.ChatTemplate != "qwen3" {
+			fmt.Fprintf(stderr, "error: --think requires a model with chat_template \"qwen3\" (got %q)\n", m.ChatTemplate)
+			return 1
+		}
+	}
 
 	eng, err := OpenEngine(tr, *modelDir, EngineOptions{
 		Device:  *device,
@@ -140,13 +204,16 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else {
-		useChatML := *chatML
-		if !chatMLSet {
-			useChatML = eng.Manifest().ChatTemplate == "chatml"
-		}
-		text := *prompt
-		if useChatML {
-			text = formatChatML(*system, text)
+		text, err := renderPrompt(eng.Manifest().ChatTemplate, *prompt, promptOpts{
+			system:   *system,
+			chatSet:  chatMLSet,
+			chat:     *chatML,
+			thinkSet: thinkSet,
+			think:    *think,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
 		}
 		promptIDs = eng.Tokenizer().Encode(text)
 		bos := eng.Manifest().BOSTokenID
