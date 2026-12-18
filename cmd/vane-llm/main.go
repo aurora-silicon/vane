@@ -34,6 +34,27 @@ func formatChatML(system, prompt string) string {
 // header when enable_thinking is false.
 const qwen3EmptyThink = "<think>\n\n</think>\n\n"
 
+// qwen3OpenThink is what Qwen3 Thinking-2507 chat templates always append after
+// the assistant header; the model continues the reasoning and closes it itself.
+const qwen3OpenThink = "<think>\n"
+
+// checkThinkFlag rejects an explicit --think the manifest chat template cannot honor.
+// It enforces the rule in the --think help text: "qwen3" takes --think or
+// --think=false, "qwen3_thinking" always thinks and takes --think only.
+func checkThinkFlag(template string, think bool) error {
+	switch template {
+	case "qwen3":
+		return nil
+	case "qwen3_thinking":
+		if !think {
+			return errors.New("--think=false is not supported by chat_template \"qwen3_thinking\" (always thinks, --think only)")
+		}
+		return nil
+	default:
+		return fmt.Errorf("--think needs chat_template \"qwen3\" (--think or --think=false) or \"qwen3_thinking\" (always thinks, --think only), got %q", template)
+	}
+}
+
 // promptOpts carries the prompt-formatting CLI flags; *Set records whether the
 // flag was passed explicitly.
 type promptOpts struct {
@@ -45,11 +66,14 @@ type promptOpts struct {
 }
 
 // renderPrompt formats a single-turn text prompt for the manifest chat template.
-// "chatml" and "qwen3" both use ChatML; "qwen3" also appends the empty think block
-// when think is false. --chatml overrides whether any chat formatting is applied.
+// "chatml", "qwen3" and "qwen3_thinking" all use ChatML; "qwen3" also appends the
+// empty think block when think is false, and "qwen3_thinking" always appends an open
+// think block. --chatml overrides whether any chat formatting is applied.
 func renderPrompt(template, prompt string, o promptOpts) (string, error) {
-	if o.thinkSet && template != "qwen3" {
-		return "", fmt.Errorf("--think requires a model with chat_template \"qwen3\" (got %q)", template)
+	if o.thinkSet {
+		if err := checkThinkFlag(template, o.think); err != nil {
+			return "", err
+		}
 	}
 	if o.thinkSet && o.chatSet && !o.chat {
 		return "", errors.New("--think cannot be used with --chatml=false")
@@ -62,8 +86,11 @@ func renderPrompt(template, prompt string, o promptOpts) (string, error) {
 		return prompt, nil
 	}
 	text := formatChatML(o.system, prompt)
-	if template == "qwen3" && !o.think {
+	switch {
+	case template == "qwen3" && !o.think:
 		text += qwen3EmptyThink
+	case template == "qwen3_thinking":
+		text += qwen3OpenThink
 	}
 	return text, nil
 }
@@ -111,7 +138,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	promptTokensFlag := fs.String("prompt-tokens", "", "Comma-separated explicit prompt token IDs (skips tokenizer)")
 	system := fs.String("system", "", "Optional system prompt (used with ChatML formatting)")
 	chatML := fs.Bool("chatml", false, "Format prompt using ChatML template (defaults to model manifest chat_template)")
-	think := fs.Bool("think", true, "Qwen3 hybrid-thinking models: let the model reason in a <think> block first (false pre-fills an empty one; chat_template qwen3 only)")
+	think := fs.Bool("think", true, "Qwen3 thinking models: let the model reason in a <think> block first. chat_template \"qwen3\" takes --think or --think=false (false pre-fills an empty block); \"qwen3_thinking\" always thinks, --think only")
 	maxTokens := fs.Int("max-tokens", 64, "Maximum number of tokens to generate")
 	temp := fs.Float64("temp", 0.0, "Sampling temperature (<= 0 for greedy argmax)")
 	topK := fs.Int("top-k", 40, "Top-k sampling cutoff (0 disables)")
@@ -176,8 +203,8 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		if m.ChatTemplate != "qwen3" {
-			fmt.Fprintf(stderr, "error: --think requires a model with chat_template \"qwen3\" (got %q)\n", m.ChatTemplate)
+		if err := checkThinkFlag(m.ChatTemplate, *think); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 	}

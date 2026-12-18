@@ -196,6 +196,10 @@ class DecoderConfig:
     tie_word_embeddings: bool = False
 
 
+# Generation prompt of Qwen3 Thinking-2507 chat templates: the assistant header
+# followed by an open `<think>` block (Jinja `\n` escapes or literal newlines).
+_QWEN3_THINKING_PREFILL = re.compile(r"<\|im_start\|>assistant(?:\\n|\n)<think>(?:\\n|\n)")
+
 # Hybrid / MoE Qwen variants share the "qwen3" prefix but not the dense Qwen3 layer.
 _UNSUPPORTED_QWEN_TYPES = {
     "qwen3_moe": "sparse MoE FFN",
@@ -318,7 +322,14 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         if "<|im_start|>" in ct and "<|im_end|>" in ct:
             # Qwen3 hybrid-thinking templates are ChatML plus an `enable_thinking`
             # switch that pre-fills an empty <think></think> block when disabled.
-            chat_template = "qwen3" if "enable_thinking" in ct else "chatml"
+            # Qwen3 Thinking-2507 templates have no switch and always pre-fill an
+            # open `<think>\n` after the assistant header.
+            if "enable_thinking" in ct:
+                chat_template = "qwen3"
+            elif _QWEN3_THINKING_PREFILL.search(ct):
+                chat_template = "qwen3_thinking"
+            else:
+                chat_template = "chatml"
 
     # Determine whether tokenizer post_processor adds BOS automatically; for
     # GPT2/ChatML byte-level BPE models (SmolLM2, Qwen2.5) post_processor is null

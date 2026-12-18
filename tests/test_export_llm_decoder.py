@@ -69,6 +69,74 @@ QWEN25_TEMPLATE = (
     "{%- for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n"
     "{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
 )
+# Qwen3 2507 templates drop `enable_thinking`. The fixtures below are the upstream
+# tokenizer_config.json chat templates with the tool branches removed. The other lines
+# are unchanged. Thinking-2507 splits `</think>` out of assistant history and pre-fills
+# `<think>\n` in the generation prompt. Instruct-2507 has no `<think>` at all.
+_QWEN3_2507_SYSTEM = (
+    "{%- if messages[0].role == 'system' %}"
+    "{{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}"
+    "{%- endif %}"
+)
+_QWEN3_2507_LAST_QUERY = (
+    "{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}"
+    "{%- for message in messages[::-1] %}"
+    "{%- set index = (messages|length - 1) - loop.index0 %}"
+    "{%- if ns.multi_step_tool and message.role == \"user\" and message.content is string"
+    " and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}"
+    "{%- set ns.multi_step_tool = false %}{%- set ns.last_query_index = index %}"
+    "{%- endif %}{%- endfor %}"
+)
+_QWEN3_2507_USER = (
+    "{%- for message in messages %}"
+    "{%- if message.content is string %}{%- set content = message.content %}"
+    "{%- else %}{%- set content = '' %}{%- endif %}"
+    "{%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) %}"
+    "{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}"
+)
+_QWEN3_2507_THINK_ASSISTANT = (
+    "{%- elif message.role == \"assistant\" %}"
+    "{%- set reasoning_content = '' %}"
+    "{%- if message.reasoning_content is string %}{%- set reasoning_content = message.reasoning_content %}"
+    "{%- else %}{%- if '</think>' in content %}"
+    "{%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}"
+    "{%- set content = content.split('</think>')[-1].lstrip('\\n') %}"
+    "{%- endif %}{%- endif %}"
+    "{%- if loop.index0 > ns.last_query_index %}"
+    "{%- if loop.last or (not loop.last and reasoning_content) %}"
+    "{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n')"
+    " + '\\n</think>\\n\\n' + content.lstrip('\\n') }}"
+    "{%- else %}{{- '<|im_start|>' + message.role + '\\n' + content }}{%- endif %}"
+    "{%- else %}{{- '<|im_start|>' + message.role + '\\n' + content }}{%- endif %}"
+    "{{- '<|im_end|>\\n' }}{%- endif %}{%- endfor %}"
+)
+_QWEN3_2507_PLAIN_ASSISTANT = (
+    "{%- elif message.role == \"assistant\" %}"
+    "{{- '<|im_start|>' + message.role + '\\n' + content }}"
+    "{{- '<|im_end|>\\n' }}{%- endif %}{%- endfor %}"
+)
+QWEN3_THINKING_2507_TEMPLATE = (
+    _QWEN3_2507_SYSTEM
+    + _QWEN3_2507_LAST_QUERY
+    + _QWEN3_2507_USER
+    + _QWEN3_2507_THINK_ASSISTANT
+    + "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n' }}{%- endif %}"
+)
+QWEN3_INSTRUCT_2507_TEMPLATE = (
+    _QWEN3_2507_SYSTEM
+    + _QWEN3_2507_USER
+    + _QWEN3_2507_PLAIN_ASSISTANT
+    + "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
+)
+# Hypothetical, not an upstream template: Thinking-2507 `<think>` handling in assistant
+# history, but no `<think>\n` pre-fill after the generation-prompt assistant header.
+THINK_HISTORY_NO_PREFILL_TEMPLATE = (
+    _QWEN3_2507_SYSTEM
+    + _QWEN3_2507_LAST_QUERY
+    + _QWEN3_2507_USER
+    + _QWEN3_2507_THINK_ASSISTANT
+    + "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
+)
 
 
 def qwen3_config(**overrides) -> dict:
@@ -251,6 +319,18 @@ class Qwen3ConfigTest(unittest.TestCase):
         self.assertFalse(cfg.qk_norm)
         self.assertFalse(cfg.tie_word_embeddings)
         self.assertEqual(cfg.chat_template, "chatml")
+
+    def test_thinking_2507_template_prefills_open_think(self) -> None:
+        d = make_model_dir(self.root, qwen3_config(), template=QWEN3_THINKING_2507_TEMPLATE)
+        self.assertEqual(eld.load_decoder_config(d).chat_template, "qwen3_thinking")
+
+    def test_instruct_2507_template_stays_chatml(self) -> None:
+        d = make_model_dir(self.root, qwen3_config(), template=QWEN3_INSTRUCT_2507_TEMPLATE)
+        self.assertEqual(eld.load_decoder_config(d).chat_template, "chatml")
+
+    def test_think_in_history_without_prefill_stays_chatml(self) -> None:
+        d = make_model_dir(self.root, qwen3_config(), template=THINK_HISTORY_NO_PREFILL_TEMPLATE)
+        self.assertEqual(eld.load_decoder_config(d).chat_template, "chatml")
 
     def test_rope_parameters_layout_supplies_theta(self) -> None:
         c = qwen3_config()
