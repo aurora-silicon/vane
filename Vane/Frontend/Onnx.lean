@@ -91,9 +91,9 @@ def readFixed32 (c : ProtoCursor) : Except String (UInt32 × ProtoCursor) := do
   let v ← readU32LE c.buf c.pos
   pure (v, { c with pos := c.pos + 4 })
 
-def readFloat32 (c : ProtoCursor) : Except String (Float × ProtoCursor) := do
+def readFloat32 (c : ProtoCursor) : Except String (Float × UInt32 × ProtoCursor) := do
   let (u, c') ← readFixed32 c
-  pure (f32BitsToFloat u, c')
+  pure (f32BitsToFloat u, u, c')
 
 def readFixed64 (c : ProtoCursor) : Except String (UInt64 × ProtoCursor) := do
   if c.remaining < 8 then
@@ -155,15 +155,17 @@ def readPackedInt32 (bs : ByteArray) : Except String (Array Int) := do
     cur := cur'
   pure out
 
-def readPackedFloat32 (bs : ByteArray) : Except String (Array Float) := do
+def readPackedFloat32 (bs : ByteArray) : Except String (Array Float × Array UInt32) := do
   if bs.size % 4 != 0 then
     throw s!"protobuf packed float32 length {bs.size} is not a multiple of 4"
   let n := bs.size / 4
   let mut out : Array Float := Array.mkEmpty n
+  let mut bits : Array UInt32 := Array.mkEmpty n
   for i in [:n] do
     let u ← readU32LE bs (4 * i)
     out := out.push (f32BitsToFloat u)
-  pure out
+    bits := bits.push u
+  pure (out, bits)
 
 def readPackedFloat64 (bs : ByteArray) : Except String (Array Float) := do
   if bs.size % 8 != 0 then
@@ -197,6 +199,7 @@ structure OnnxTensor where
   dims : Array Int := #[]
   dataType : Nat := 0
   floatData : Array Float := #[]
+  floatDataBits : Array UInt32 := #[]
   int32Data : Array Int := #[]
   int64Data : Array Int := #[]
   doubleData : Array Float := #[]
@@ -208,10 +211,12 @@ structure OnnxAttribute where
   name : String := ""
   attrType : Nat := 0
   f : Float := 0.0
+  fBits : UInt32 := 0
   i : Int := 0
   s : ByteArray := ByteArray.empty
   t : Option OnnxTensor := none
   floats : Array Float := #[]
+  floatsBits : Array UInt32 := #[]
   ints : Array Int := #[]
   strings : Array ByteArray := #[]
   deriving BEq, Inhabited
@@ -388,13 +393,13 @@ private def decodeTensorProto (buf : ByteArray) : Except String OnnxTensor := do
       throw "TensorProto.segment: segmented tensors are unsupported"
     | 4 => -- float_data (packed or unpacked)
       if wt == wireFixed32 then
-        let (f, cur2) ← readFloat32 cur1
-        t := { t with floatData := t.floatData.push f }
+        let (f, u, cur2) ← readFloat32 cur1
+        t := { t with floatData := t.floatData.push f, floatDataBits := t.floatDataBits.push u }
         cur := cur2
       else if wt == wireBytes then
         let (sub, cur2) ← readProtoBytes cur1
-        let fs ← readPackedFloat32 sub
-        t := { t with floatData := t.floatData ++ fs }
+        let (fs, us) ← readPackedFloat32 sub
+        t := { t with floatData := t.floatData ++ fs, floatDataBits := t.floatDataBits ++ us }
         cur := cur2
       else
         throw s!"TensorProto.float_data: unexpected wire type {wt.toNat}"
@@ -501,8 +506,8 @@ private def decodeAttributeProto (buf : ByteArray) (remDepth : Nat) : Except Str
       cur := cur2
     | 2 => -- f (float)
       if wt != wireFixed32 then throw s!"AttributeProto.f: unexpected wire type {wt.toNat}"
-      let (f, cur2) ← readFloat32 cur1
-      a := { a with f := f }
+      let (f, u, cur2) ← readFloat32 cur1
+      a := { a with f := f, fBits := u }
       cur := cur2
     | 3 => -- i (int64)
       if wt != wireVarint then throw s!"AttributeProto.i: unexpected wire type {wt.toNat}"
@@ -525,13 +530,13 @@ private def decodeAttributeProto (buf : ByteArray) (remDepth : Nat) : Except Str
       throw "AttributeProto.g: subgraph attributes are unsupported"
     | 7 => -- floats (packed or unpacked)
       if wt == wireFixed32 then
-        let (f, cur2) ← readFloat32 cur1
-        a := { a with floats := a.floats.push f }
+        let (f, u, cur2) ← readFloat32 cur1
+        a := { a with floats := a.floats.push f, floatsBits := a.floatsBits.push u }
         cur := cur2
       else if wt == wireBytes then
         let (sub, cur2) ← readProtoBytes cur1
-        let fs ← readPackedFloat32 sub
-        a := { a with floats := a.floats ++ fs }
+        let (fs, us) ← readPackedFloat32 sub
+        a := { a with floats := a.floats ++ fs, floatsBits := a.floatsBits ++ us }
         cur := cur2
       else
         throw s!"AttributeProto.floats: unexpected wire type {wt.toNat}"

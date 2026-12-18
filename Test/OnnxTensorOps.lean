@@ -321,8 +321,11 @@ private def testMatMulActXInit : Except String Unit := do
   checkOnnxConcurrent0Ulp "matmul_act_init" raw #[[1, 8, 16]]
     #[mkSurfacePattern dX 22 smallFp16Vals] [1, 8, 32]
     (checkChain := fun tgt chain => do
-      if (chainConstantsBlob chain).isEmpty then
-        throw s!"matmul_act_init/{tgt.name}: expected non-empty constantsBlob for MatMul FP16 weight initializer")
+      let some (hwx, info) := unifiedChainStepHwx? chain 0
+        | throw s!"matmul_act_init/{tgt.name}: missing step 0 HWX"
+      let (summary, _) ← verifyHwxTasksWithFootprints hwx info true
+      if summary.neMatmul != 0 || summary.neConv < 1 then
+        throw s!"matmul_act_init/{tgt.name}: expected static-weight MatMul lifted to 1x1 Conv (neMatmul=0, neConv>=1), got {repr summary}")
 
 -- ============================================================================
 -- 6. Constant-Operand Add/Sub/Mul/Div & Activation x Activation Div

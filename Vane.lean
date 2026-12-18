@@ -34,6 +34,7 @@ public import Vane.IR.Passes.HighFuse
 public import Vane.IR.Passes.Decompose
 public import Vane.IR.Passes.CoreFuse
 public import Vane.IR.Passes.DecomposeConv
+public import Vane.IR.Passes.LayoutLift
 public import Vane.IR.Pipeline
 public import Vane.Ane.Types
 public import Vane.Machine.Types

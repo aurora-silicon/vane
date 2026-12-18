@@ -12,6 +12,7 @@ public import Vane.Proofs.TilingBridge
 public import Vane.Proofs.Quant
 public import Vane.Proofs.CoreIR
 public import Vane.Proofs.ViewSimplify
+public import Vane.Proofs.LayoutLift
 public import Vane.Proofs.BackendPass
 public import Vane.Proofs.MemoryPlan
 public import Vane.Proofs.Sync

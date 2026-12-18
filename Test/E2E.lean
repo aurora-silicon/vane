@@ -186,8 +186,8 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ))
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Erf) fails closed" (do
-    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Erf"
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX op (Cos) fails closed" (do
+    let raw := mkReluTestOnnx #[1, 16, 8, 8] "Cos"
     compileOnnxBytes raw { target := .h17 }
   ) "unsupported ONNX op")
 
@@ -209,8 +209,9 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "subgraph")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e neg: non-FP16 ONNX initializer fails closed" (do
-    let initT := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 onnxFloat).writePackedInt64 1 #[1]).writeBytes 9 (ByteArray.mk #[0, 0, 0x80, 0x3f])
+  tasks := tasks.push (fun () => checkErr "v3 e2e neg: unsupported ONNX initializer dtype (FLOAT64) fails closed" (do
+    let initT := (((ProtoBuilder.empty.writeString 8 "w").writeInt64 2 11).writePackedInt64 1 #[1]).writeBytes 9
+      (ByteArray.mk #[0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
     let raw := mkReluTestOnnx #[1, 16, 8, 8] "Relu" #[] onnxFloat16 #[initT]
     compileOnnxBytes raw { target := .h17 }
   ) "FLOAT16")
@@ -1246,7 +1247,7 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "expects 0 attributes")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul on two constant initializers fails closed" (do
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul on two constant initializers as graph output fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "mul_init"
       #[pbVITyped "a" #[1, 4, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16]
@@ -1254,7 +1255,7 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
         pbTensorFp16Raw "k2" #[1, 4, 1, 1] #[0x4000, 0x4000, 0x4000, 0x4000]]
       #[pbNode "Mul" "mul0" #["k1", "k2"] #["y"] #[]])
     compileOnnxBytes raw { target := .h17 }
-  ) "two constant initializers")
+  ) "missing output tensor")
 
   tasks := tasks.push (fun () => checkErr "v3 e2e m6c2a neg: Mul invalid broadcast fails closed" (do
     let raw := pbWrapModel 17 (pbGraph "mul_bad_bcast"
@@ -1480,14 +1481,14 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
     compileOnnxBytes raw { target := .h17 }
   ) "unsupported static shape")
 
-  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid on constant initializer fails closed" (do
+  tasks := tasks.push (fun () => checkErr "v3 e2e m6c2b neg: Sigmoid on constant initializer as graph output fails closed" (do
     let cInit := pbTensorFp16Raw "c" #[1, 4, 2, 2] (Array.replicate 16 0x3c00)
     let raw := pbWrapModel 17 (pbGraph "sig_const"
       #[pbVITyped "x" #[1, 4, 2, 2] onnxFloat16]
       #[pbVITyped "y" #[1, 4, 2, 2] onnxFloat16] #[cInit]
       #[pbNode "Sigmoid" "s0" #["c"] #["y"] #[]])
     compileOnnxBytes raw { target := .h17 }
-  ) "on constant initializer")
+  ) "missing output tensor")
 
   -- ── M6 C2b: HardSigmoid (4D default, 4D alpha=1/6, 2D, fused vs unfused Conv+HSig, negatives) ─
   tasks := tasks.push (fun () => checkOk "v3 e2e m6c2b: HardSigmoid (4D default, 4D MobileNetV3 1/6, 2D, fused Conv+HSig(0.2), unfused Conv+HSig(1/6)) 0-ULP on h16 & h17" (do
