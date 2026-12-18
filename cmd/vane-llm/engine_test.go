@@ -2111,4 +2111,112 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 			tr.assertZeroLeaks(t)
 		}
 	})
+
+	// Subtest 5: ENOMEM on LOAD (host RAM pressure on 16 GB machines) while eager prefill is
+	// resident falls back to phase-swapped prefill exactly like ENOSPC, with 0 leaked handles.
+	t.Run("enomem_falls_back_to_phase_swapped_prefill", func(t *testing.T) {
+		prompt := []int32{64, 64, 64, 64, 64}
+		assertNoPrefillResident := func(t *testing.T, tr *trackingMockTransport) {
+			t.Helper()
+			for fd, hwx := range tr.fdToHWX {
+				if bytes.Equal(hwx, hwxPre) {
+					t.Fatalf("prefill program still loaded on fd %d after ENOMEM fallback", fd)
+				}
+			}
+		}
+		// failOnce returns a loadHook that fails the nth LOAD of want with ENOMEM, once.
+		failOnce := func(want []byte, nth int) func(int, []byte) error {
+			seen := 0
+			return func(_ int, hwx []byte) error {
+				if bytes.Equal(hwx, want) {
+					seen++
+					if seen == nth {
+						return syscall.ENOMEM
+					}
+				}
+				return nil
+			}
+		}
+		cases := []struct {
+			name string
+			hook func(int, []byte) error
+		}{
+			// prefill_chunks[0] is loaded, prefill_chunks[1] hits ENOMEM mid-eager-load.
+			{"eager_prefill_chunk_1", failOnce(hwxPre, 2)},
+			// Both prefill chunks are resident, final_norm_chain hits ENOMEM once.
+			{"final_norm_with_prefill_resident", failOnce(hwxFN, 1)},
+			// Both prefill chunks are resident, lm_head_chunks[1] hits ENOMEM once.
+			{"lm_head_1_with_prefill_resident", failOnce(hwxLM1, 1)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var ctr runCounters
+				tr := makeTransport(0, &ctr)
+				tr.loadHook = tc.hook
+				eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+				if err != nil {
+					t.Fatalf("OpenEngine after ENOMEM: %v", err)
+				}
+				if !eng.phaseSwappedPrefill || eng.prefillLoaded || eng.streamLMHead {
+					t.Fatalf("expected phaseSwappedPrefill=true prefillLoaded=false streamLMHead=false; got %v, %v, %v",
+						eng.phaseSwappedPrefill, eng.prefillLoaded, eng.streamLMHead)
+				}
+				assertNoPrefillResident(t, tr)
+				res, err := eng.Generate(prompt, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
+				if err != nil {
+					t.Fatalf("Generate after ENOMEM fallback: %v", err)
+				}
+				if res.Text != "ABCD" || !ctr.sawKV || ctr.prefillCalls != 4 {
+					t.Fatalf("phase-swapped run mismatch: text=%q sawKV=%v prefillCalls=%d", res.Text, ctr.sawKV, ctr.prefillCalls)
+				}
+				if err := eng.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				tr.assertZeroLeaks(t)
+			})
+		}
+
+		// ENOMEM that persists after prefill is dropped surfaces as ENOMEM with 0 leaks.
+		t.Run("persistent_enomem_propagates", func(t *testing.T) {
+			var ctr runCounters
+			tr := makeTransport(0, &ctr)
+			tr.loadHook = func(_ int, hwx []byte) error {
+				if bytes.Equal(hwx, hwxFN) {
+					return syscall.ENOMEM
+				}
+				return nil
+			}
+			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.ENOMEM) {
+				t.Fatalf("expected ENOMEM when final_norm_chain never fits, got %v", err)
+			}
+			tr.assertZeroLeaks(t)
+		})
+
+		// Persistent ENOMEM on lm_head_chunks[1] (ci > 0) is retried once after prefill is
+		// dropped, then returned as ENOMEM. Only ENOSPC switches lm_head to on-demand streaming,
+		// so OpenEngine must fail instead of succeeding in streaming mode, with 0 leaks.
+		t.Run("persistent_enomem_on_lm_head_1_does_not_stream", func(t *testing.T) {
+			var ctr runCounters
+			tr := makeTransport(0, &ctr)
+			lm1Loads := 0
+			tr.loadHook = func(_ int, hwx []byte) error {
+				if bytes.Equal(hwx, hwxLM1) {
+					lm1Loads++
+					return syscall.ENOMEM
+				}
+				return nil
+			}
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if eng != nil {
+				t.Fatalf("OpenEngine returned an engine (streamLMHead=%v) despite persistent ENOMEM on lm_head_chunks[1]", eng.streamLMHead)
+			}
+			if !errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.ENOSPC) {
+				t.Fatalf("expected ENOMEM (not ENOSPC) when lm_head_chunks[1] never fits, got %v", err)
+			}
+			if lm1Loads != 2 {
+				t.Fatalf("expected lm_head_chunks[1] LOAD with prefill resident and once more after dropping prefill (2), got %d", lm1Loads)
+			}
+			tr.assertZeroLeaks(t)
+		})
+	})
 }

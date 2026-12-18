@@ -128,9 +128,21 @@ func closeChain(pc **ane.PreparedChain, firstErr *error) {
 	*pc = nil
 }
 
-// prepareChainDroppingPrefillOnENOSPC prepares one chain and, if LOAD hits ENOSPC while
+// isLoadPressure reports whether an error returned by prepareAndCheckChain wraps ENOSPC or
+// ENOMEM. prepareAndCheckChain wraps every step of ane.PrepareChain, so this matches the
+// errno from opening the accel device (Open), from DRM_IOCTL_ANE_H16_LOAD (LoadProgram) and
+// from mapping in-place surfaces (Mmap). LoadProgram returns ENOSPC when the loaded-program
+// aperture is full and ENOMEM when the kernel cannot allocate memory for the program, which
+// shows up on 16 GB machines under host RAM pressure. Unloading other chains can free room in
+// each case, so callers drop eager prefill and retry. Only ENOSPC switches lm_head to
+// on-demand streaming.
+func isLoadPressure(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.ENOMEM)
+}
+
+// prepareChainDroppingPrefill prepares one chain and, if LOAD hits ENOSPC or ENOMEM while
 // eager prefill chains are resident, unloads prefill into phase-swapped mode and retries once.
-func (e *Engine) prepareChainDroppingPrefillOnENOSPC(
+func (e *Engine) prepareChainDroppingPrefill(
 	relPath string,
 	label string,
 	wantIn []int,
@@ -138,7 +150,7 @@ func (e *Engine) prepareChainDroppingPrefillOnENOSPC(
 ) (*ane.PreparedChain, error) {
 	path := e.manifest.ResolvePath(relPath)
 	pc, err := prepareAndCheckChain(e.tr, path, e.prepOpts, label, wantIn, wantOut)
-	if err != nil && errors.Is(err, syscall.ENOSPC) && e.prefillLoaded {
+	if err != nil && isLoadPressure(err) && e.prefillLoaded {
 		_ = e.unloadPrefillChains()
 		e.phaseSwappedPrefill = true
 		pc, err = prepareAndCheckChain(e.tr, path, e.prepOpts, label, wantIn, wantOut)
