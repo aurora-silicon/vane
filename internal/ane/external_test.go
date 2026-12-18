@@ -514,6 +514,94 @@ func assertNoExtLeaks(t *testing.T, m *trackingExtMock) {
 	}
 }
 
+// asyncFenceExtMock models the real H16_EXEC_SYNC contract: a submission that asks
+// for an out-fence returns at once and its job stays queued until something waits on
+// it (a later blocking submission or WaitFence). Closing a fence fd does not cancel or
+// complete the job, so stages still queued when Step returns would keep writing the
+// chain's surfaces after the caller regained them.
+type asyncFenceExtMock struct {
+	*trackingExtMock
+	pending []asyncExecJob
+	// strayFenceOnBlocking returns an open fence from a blocking submission.
+	strayFenceOnBlocking bool
+	// dropOutFenceAt queues the job of that attempt but returns out_fence_fd -1.
+	dropOutFenceAt int
+}
+
+type asyncExecJob struct {
+	fence        int32
+	fd           int
+	surfaceCount int
+}
+
+func (m *asyncFenceExtMock) runJob(j asyncExecJob) error {
+	if err := m.bindStageCompute(j.fd); err != nil {
+		return err
+	}
+	_, err := m.ExternalMockTransport.H16ExecSync(j.fd, j.surfaceCount, -1, false)
+	return err
+}
+
+// drainThrough completes queued jobs in submission order up to and including the job
+// that owns fence (or every job when fence < 0).
+func (m *asyncFenceExtMock) drainThrough(fence int32) error {
+	for len(m.pending) > 0 {
+		j := m.pending[0]
+		m.pending = m.pending[1:]
+		if err := m.runJob(j); err != nil {
+			return err
+		}
+		if fence >= 0 && j.fence == fence {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (m *asyncFenceExtMock) H16ExecSync(fd int, surfaceCount int, inFenceFD int32, outFence bool) (int32, error) {
+	m.execSyncAttempt++
+	if m.execSyncFailAt > 0 && m.execSyncAttempt == m.execSyncFailAt {
+		err := m.execSyncErr
+		if err == nil {
+			err = syscall.EIO
+		}
+		return -1, err
+	}
+	if inFenceFD >= 0 && !m.openFences[inFenceFD] {
+		return -1, syscall.EINVAL
+	}
+	if !outFence {
+		if err := m.drainThrough(-1); err != nil {
+			return -1, err
+		}
+		if err := m.runJob(asyncExecJob{fd: fd, surfaceCount: surfaceCount}); err != nil {
+			return -1, err
+		}
+		if !m.strayFenceOnBlocking {
+			return -1, nil
+		}
+		ffd := int32(m.nextFD)
+		m.nextFD++
+		m.openFences[ffd] = true
+		return ffd, nil
+	}
+	ffd := int32(m.nextFD)
+	m.nextFD++
+	m.pending = append(m.pending, asyncExecJob{fence: ffd, fd: fd, surfaceCount: surfaceCount})
+	if m.dropOutFenceAt > 0 && m.execSyncAttempt == m.dropOutFenceAt {
+		return -1, nil
+	}
+	m.openFences[ffd] = true
+	return ffd, nil
+}
+
+func (m *asyncFenceExtMock) WaitFence(fenceFD int32) error {
+	if !m.openFences[fenceFD] {
+		return syscall.EBADF
+	}
+	return m.drainThrough(fenceFD)
+}
+
 func TestParseHWXSurfaceLayoutsH16AndH17(t *testing.T) {
 	for _, chip := range []uint32{ChipH16, ChipH17} {
 		hwx := buildRealisticHWX(chip, []syntheticSurface{
@@ -1216,6 +1304,117 @@ func TestMultiStageZeroCopyMidChainErrorsAndEOPNOTSUPPFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertNoExtLeaks(t, tr)
+	}
+
+	// 6. Mid-chain H16ExecSync error on stage 2 with real async fences -> Step must not
+	// return while stages s0 and s1 are still queued on the device.
+	{
+		tr := &asyncFenceExtMock{trackingExtMock: newTrackingExtMock(ChipH17, CapH16ExternalSurfaces, compute)}
+		pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("PrepareChain: %v", err)
+		}
+		outs, _, err := pc.Step([][]byte{in})
+		if err != nil || outs[0][0] != 4 || len(tr.pending) != 0 {
+			_ = pc.Close()
+			t.Fatalf("async fenced Step: err=%v out=%v pending=%d, want nil/4/0", err, outs, len(tr.pending))
+		}
+		tr.execSyncFailAt = tr.execSyncAttempt + 3
+		tr.execSyncErr = syscall.EIO
+		if _, _, err := pc.Step([][]byte{in}); err == nil || !strings.Contains(err.Error(), "H16_EXEC_SYNC") {
+			_ = pc.Close()
+			t.Fatalf("expected H16_EXEC_SYNC error, got %v", err)
+		}
+		if len(tr.pending) != 0 {
+			_ = pc.Close()
+			t.Fatalf("Step returned with %d submitted stage(s) still in flight after mid-chain H16ExecSync error", len(tr.pending))
+		}
+		if tr.OpenFencesCount() != 0 {
+			_ = pc.Close()
+			t.Fatalf("leaked sync_file fences after mid-chain H16ExecSync error: %d", tr.OpenFencesCount())
+		}
+		if err := pc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertNoExtLeaks(t, tr.trackingExtMock)
+	}
+
+	// 7. Blocking last-stage submission that still hands back a fence -> Step closes it.
+	{
+		tr := &asyncFenceExtMock{trackingExtMock: newTrackingExtMock(ChipH17, CapH16ExternalSurfaces, compute), strayFenceOnBlocking: true}
+		pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("PrepareChain: %v", err)
+		}
+		if outs, _, err := pc.Step([][]byte{in}); err != nil || outs[0][0] != 4 {
+			_ = pc.Close()
+			t.Fatalf("Step with stray last-stage fence: err=%v out=%v, want nil/4", err, outs)
+		}
+		if tr.OpenFencesCount() != 0 {
+			_ = pc.Close()
+			t.Fatalf("leaked stray last-stage sync_file fence: %d", tr.OpenFencesCount())
+		}
+		if err := pc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertNoExtLeaks(t, tr.trackingExtMock)
+	}
+
+	// 8. Stage s1 accepted without an out-fence -> Step drains s0 before returning the error.
+	{
+		tr := &asyncFenceExtMock{trackingExtMock: newTrackingExtMock(ChipH17, CapH16ExternalSurfaces, compute), dropOutFenceAt: 2}
+		pc, err := PrepareChain(tr, manifest, ChainPrepareOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("PrepareChain: %v", err)
+		}
+		if _, _, err := pc.Step([][]byte{in}); err == nil || !strings.Contains(err.Error(), "invalid out_fence_fd") {
+			_ = pc.Close()
+			t.Fatalf("expected invalid out_fence_fd error, got %v", err)
+		}
+		// Only s1 itself may still be queued: it has no fence, so nothing can wait on it.
+		if len(tr.pending) != 1 || tr.fdToStage[tr.pending[0].fd] != 1 {
+			_ = pc.Close()
+			t.Fatalf("queued after missing out-fence: %d job(s), want only stage s1", len(tr.pending))
+		}
+		if tr.OpenFencesCount() != 0 {
+			_ = pc.Close()
+			t.Fatalf("leaked sync_file fences after missing out-fence: %d", tr.OpenFencesCount())
+		}
+		if err := pc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertNoExtLeaks(t, tr.trackingExtMock)
+	}
+}
+
+// TestLinuxTransportWaitFence checks the ppoll(2) wait on plain pipe fds: a pipe read
+// end turns POLLIN when a byte is written, as a sync_file does when its fence signals.
+func TestLinuxTransportWaitFence(t *testing.T) {
+	var p [2]int
+	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(p[1])
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := syscall.Write(p[1], []byte{1})
+		wrote <- err
+	}()
+	if err := (LinuxTransport{}).WaitFence(int32(p[0])); err != nil {
+		t.Fatalf("WaitFence on signalled pipe: %v", err)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	closedFD := p[0]
+	if err := syscall.Close(closedFD); err != nil {
+		t.Fatal(err)
+	}
+	if err := (LinuxTransport{}).WaitFence(int32(closedFD)); err != syscall.EBADF {
+		t.Fatalf("WaitFence on closed fd: %v, want EBADF", err)
+	}
+	if err := (LinuxTransport{}).WaitFence(-1); err != syscall.EBADF {
+		t.Fatalf("WaitFence(-1): %v, want EBADF", err)
 	}
 }
 

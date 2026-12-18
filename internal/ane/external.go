@@ -108,6 +108,8 @@ type ExternalSurfaceTransport interface {
 		Data []byte
 	}, externalSurfaceFDs []int32) (H16LoadExtArgs, error)
 	H16ExecSync(fd int, surfaceCount int, inFenceFD int32, outFence bool) (outFenceFD int32, err error)
+	// WaitFence blocks until the sync_file fence fenceFD signals. It does not close fenceFD.
+	WaitFence(fenceFD int32) error
 }
 
 func (LinuxTransport) GetCapsExt(fd int) (GetCapsExtArgs, error) {
@@ -177,6 +179,55 @@ func (LinuxTransport) H16ExecSync(fd int, surfaceCount int, inFenceFD int32, out
 		return -1, err
 	}
 	return args.OutFenceFD, nil
+}
+
+const (
+	pollIn   = 0x1
+	pollErr  = 0x8
+	pollNval = 0x20
+	// sigsetSize is the kernel sigset_t size that ppoll(2) expects.
+	sigsetSize = 8
+)
+
+// WaitFence blocks in ppoll(2) until the sync_file fence fenceFD signals (POLLIN),
+// retrying on EINTR. It has no timeout on purpose: returning while a job may still
+// be writing its surfaces would bring back the race the wait exists to close. The
+// accel/ane driver bounds a stuck job instead: it ends the job at its execution
+// deadline with -ETIMEDOUT and then signals the job's fence with that error, and a
+// signalled sync_file reports POLLIN whatever its error.
+func (LinuxTransport) WaitFence(fenceFD int32) error {
+	// ppoll(2) skips negative fds and would never report one ready.
+	if fenceFD < 0 {
+		return syscall.EBADF
+	}
+	pfd := struct {
+		fd      int32
+		events  int16
+		revents int16
+	}{fd: fenceFD, events: pollIn}
+	for {
+		pfd.revents = 0
+		n, _, errno := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, 0, 0, sigsetSize, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		if n != 1 {
+			continue
+		}
+		switch {
+		case pfd.revents&pollNval != 0:
+			return syscall.EBADF
+		case pfd.revents&pollErr != 0:
+			return syscall.EIO
+		case pfd.revents&pollIn != 0:
+			return nil
+		default:
+			return syscall.EIO
+		}
+	}
 }
 
 // ExternalSurfaceBindings binds stage 0's physical input and output surfaces of a
@@ -1752,4 +1803,12 @@ func (m *ExternalMockTransport) H16ExecSync(fd int, surfaceCount int, inFenceFD 
 	m.nextFD++
 	m.openFences[ffd] = true
 	return ffd, nil
+}
+
+// WaitFence returns at once for open fences: mock H16ExecSync completes every job before it returns.
+func (m *ExternalMockTransport) WaitFence(fenceFD int32) error {
+	if !m.openFences[fenceFD] {
+		return syscall.EBADF
+	}
+	return nil
 }

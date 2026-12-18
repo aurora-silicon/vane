@@ -156,6 +156,44 @@ func TestProbeCLIExtendedCapsAndLegacyFallback(t *testing.T) {
 			t.Fatalf("legacy 32-byte probe JSON should omit %q via omitempty, got:\n%s", omitted, rawJSON)
 		}
 	}
+
+	// 4. ABI v3 minor 3 kernel fills a 40-byte GetCapsExt: H16 surface limits present, no cap_flags word.
+	caps40Tr := caps40ExtMock{ane.NewExternalMockTransport(ane.NewMockTransport(map[string]ane.MockDeviceSpec{
+		"/dev/accel/accel0": {ABIVersion: ane.ABIV3, ChipFamily: ane.ChipH16},
+	}, nil), 0)}
+	stdout.Reset()
+	stderr.Reset()
+	rc = runCLI([]string{"probe", "--json"}, caps40Tr, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("probe (40-byte caps json) rc=%d stderr=%q", rc, stderr.String())
+	}
+	var caps40Devs []ane.DeviceCaps
+	if err := json.Unmarshal(stdout.Bytes(), &caps40Devs); err != nil {
+		t.Fatalf("unmarshal 40-byte caps probe json: %v", err)
+	}
+	if len(caps40Devs) != 1 {
+		t.Fatalf("len(caps40Devs)=%d, want 1", len(caps40Devs))
+	}
+	d = caps40Devs[0]
+	if d.Size != 40 || d.H16MaxSurfaces != ane.MaxSurfacesAll || d.H16MaxOutputs != ane.MaxSurfacesAll-1 ||
+		d.CapFlags != 0 || d.HasNoReplaySnapshot || d.HasExternalSurfaces {
+		t.Fatalf("unexpected 40-byte DeviceCaps: %+v", d)
+	}
+}
+
+// caps40ExtMock reports the 40-byte struct drm_ane_get_caps of ABI v3 minor 3 kernels,
+// which carry h16_max_surfaces/h16_max_outputs but end before cap_flags. It leaves
+// junk in CapFlags.
+type caps40ExtMock struct {
+	*ane.ExternalMockTransport
+}
+
+func (m caps40ExtMock) GetCapsExt(fd int) (ane.GetCapsExtArgs, error) {
+	args, err := m.ExternalMockTransport.GetCapsExt(fd)
+	// Bytes past Size are not the kernel's: QueryCaps must ignore them.
+	args.Size = 40
+	args.CapFlags = ane.CapH16NoReplaySnapshot | ane.CapH16ExternalSurfaces
+	return args, err
 }
 
 func TestCompareSurfaceCLI(t *testing.T) {
