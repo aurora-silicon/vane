@@ -4657,7 +4657,14 @@ private theorem validateDagNodes_preserves_valid
   | an :: rest, rel, relF, hAnAll, hRel, hVal => by
     unfold validateDagNodes at hVal
     cases hF : findMatchingCoreNodes allCNodes an rel with
-    | error _ => rw [hF] at hVal; cases hVal
+    | error _ =>
+      rw [hF] at hVal; dsimp only at hVal
+      have hPe := hAnAll an List.mem_cons_self
+      have hNoSplit : splitSokNeConvGroup an rest = none := by
+        cases an <;> first | rfl | exact absurd hPe id
+      cases hSplit : splitSokNeConvGroup an rest with
+      | none => rw [hSplit] at hVal; cases hVal
+      | some _ => rw [hNoSplit] at hSplit; cases hSplit
     | ok cOutIds =>
       rw [hF] at hVal; dsimp only [Bind.bind, Except.bind] at hVal
       have hNewValid := findMatchingCoreNodes_purePe_valid hStaticAbove hAllOk

@@ -846,7 +846,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
                 offsets := offsets.push (cCursor * outPlaneSt)
                 prodIdxs := prodIdxs.push pIdx
                 cCursor := cCursor + pSh.c
-              | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ 1 1 false =>
+              | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
                 if isOutSurf then canAlias := false
                 else
                   offsets := offsets.push (cCursor * outPlaneSt)

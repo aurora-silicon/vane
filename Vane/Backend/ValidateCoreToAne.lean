@@ -403,16 +403,158 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
     else
       .ok cOutIds
 
+/-- One dense `.neConv` output-channel slice inside a lowered SOK-split phase-conv group. -/
+structure SokConvSlice where
+  outId : ValueId
+  dims : TensorDims
+  weights : Array UInt16
+  bias? : Option (Array UInt16)
+  deriving Repr, BEq
+
+/-- Collect consecutive dense `.neConv` slice nodes sharing `(aIn, aInDims, kh, kw, sy, sx, pt, pl,
+    act, hx, vy, edgePad)` followed immediately by the matching `.cConcat` join node. -/
+def splitSokNeConvGroupLoop (aIn : ValueId) (aInDims : TensorDims)
+    (kh kw sy sx pt pl : Nat) (act : ConvActDesc) (hx vy : Nat) (edgePad : Bool)
+    (expH expW : Nat) :
+    List SokConvSlice → List DagAneNode →
+    Option (List SokConvSlice × ValueId × TensorDims × List DagAneNode)
+  | acc, .neConv aIn' sOutId aInDims' sDims kh' kw' sy' sx' pt' pl' false sW sB? act' hx' vy' ep' :: rest =>
+    if aIn' == aIn && aInDims' == aInDims &&
+       kh' == kh && kw' == kw && sy' == sy && sx' == sx && pt' == pt && pl' == pl &&
+       act' == act && hx' == hx && vy' == vy && ep' == edgePad &&
+       sDims.h == expH && sDims.w == expW then
+      splitSokNeConvGroupLoop aIn aInDims kh kw sy sx pt pl act hx vy edgePad expH expW
+        ({ outId := sOutId, dims := sDims, weights := sW, bias? := sB? } :: acc) rest
+    else none
+  | acc, .cConcat jInIds jOutId jInDims jOutDims :: rest =>
+    let slices := acc.reverse
+    if slices.length >= 2 &&
+       jInIds == slices.map (·.outId) &&
+       jInDims == slices.map (·.dims) &&
+       jOutDims.h == expH && jOutDims.w == expW &&
+       (slices.map (fun s => s.dims.c)).foldl (· + ·) 0 == jOutDims.c then
+      some (slices, jOutId, jOutDims, rest)
+    else none
+  | _, _ => none
+
+/-- Entrypoint for recognizing an SOK-split dense `.neConv` group (`≥ 2` slices + `.cConcat`). -/
+def splitSokNeConvGroup (an : DagAneNode) (rest : List DagAneNode) :
+    Option (ValueId × TensorDims × Nat × Nat × Nat × Nat × Nat × Nat × ConvActDesc ×
+      Nat × Nat × Bool × List SokConvSlice × ValueId × TensorDims × List DagAneNode) :=
+  match an with
+  | .neConv aIn sOutId aInDims sDims kh kw sy sx pt pl false sW sB? act hx vy edgePad =>
+    let s0 : SokConvSlice := { outId := sOutId, dims := sDims, weights := sW, bias? := sB? }
+    match splitSokNeConvGroupLoop aIn aInDims kh kw sy sx pt pl act hx vy edgePad sDims.h sDims.w [s0] rest with
+    | some (slices, joinOutId, fullOutDims, rem) =>
+      some (aIn, aInDims, kh, kw, sy, sx, pt, pl, act, hx, vy, edgePad, slices, joinOutId, fullOutDims, rem)
+    | none => none
+  | _ => none
+
+private theorem splitSokNeConvGroupLoop_lt (aIn : ValueId) (aInDims : TensorDims)
+    (kh kw sy sx pt pl : Nat) (act : ConvActDesc) (hx vy : Nat) (edgePad : Bool)
+    (expH expW : Nat) :
+    ∀ {acc : List SokConvSlice} {nds rem : List DagAneNode}
+      {slices : List SokConvSlice} {joinOutId : ValueId} {fullOutDims : TensorDims},
+      splitSokNeConvGroupLoop aIn aInDims kh kw sy sx pt pl act hx vy edgePad expH expW acc nds =
+        some (slices, joinOutId, fullOutDims, rem) →
+      rem.length < nds.length
+  | _, [], _, _, _, _, h => by simp [splitSokNeConvGroupLoop] at h
+  | acc, nd :: rest, rem, slices, joinOutId, fullOutDims, h => by
+    cases nd with
+    | neConv _ _ _ _ _ _ _ _ _ _ isDw _ _ _ _ _ _ =>
+      cases isDw with
+      | true => simp [splitSokNeConvGroupLoop] at h
+      | false =>
+        unfold splitSokNeConvGroupLoop at h
+        split at h
+        · have hlt := splitSokNeConvGroupLoop_lt aIn aInDims kh kw sy sx pt pl act hx vy edgePad expH expW h
+          simp only [List.length_cons]; omega
+        · cases h
+    | cConcat _ _ _ _ =>
+      unfold splitSokNeConvGroupLoop at h
+      dsimp only at h
+      split at h
+      · cases h; simp only [List.length_cons]; omega
+      · cases h
+    | _ => simp [splitSokNeConvGroupLoop] at h
+
+theorem splitSokNeConvGroup_lt {an : DagAneNode} {rest rem : List DagAneNode}
+    {aIn joinOutId : ValueId} {aInDims fullOutDims : TensorDims}
+    {kh kw sy sx pt pl hx vy : Nat} {act : ConvActDesc} {edgePad : Bool}
+    {slices : List SokConvSlice}
+    (h : splitSokNeConvGroup an rest =
+      some (aIn, aInDims, kh, kw, sy, sx, pt, pl, act, hx, vy, edgePad, slices, joinOutId, fullOutDims, rem)) :
+    rem.length < (an :: rest).length := by
+  cases an with
+  | neConv _ _ _ _ _ _ _ _ _ _ isDw _ _ _ _ _ _ =>
+    cases isDw with
+    | true => simp [splitSokNeConvGroup] at h
+    | false =>
+      unfold splitSokNeConvGroup at h
+      dsimp only at h
+      split at h
+      · rename_i hLoop
+        cases h
+        have hlt := splitSokNeConvGroupLoop_lt _ _ _ _ _ _ _ _ _ _ _ _ _ _ hLoop
+        simp only [List.length_cons]; omega
+      · cases h
+  | _ => simp [splitSokNeConvGroup] at h
+
+/-- Verify that every SOK slice in `slices` has exact contiguous weight and optional bias slices
+    from `cW` and `cB?` starting at channel offset `cOff`. -/
+def sokSlicesMatchWeights (inC kh kw hx vy : Nat) (cW : Array UInt16) (cB? : Option (Array UInt16)) :
+    Nat → List SokConvSlice → Bool
+  | _, [] => true
+  | cOff, s :: rest =>
+    let phases := hx * vy
+    let taps := kh * kw
+    let dc := s.dims.c
+    s.weights == cW.extract (cOff * phases * inC * taps) ((cOff + dc) * phases * inC * taps) &&
+    s.bias? == cB?.map (fun b => b.extract (cOff * phases) ((cOff + dc) * phases)) &&
+    sokSlicesMatchWeights inC kh kw hx vy cW cB? (cOff + dc) rest
+
+/-- Check whether a CoreIR dense `.neConv` node matches a lowered SOK-split slice group + `.cConcat`. -/
+def matchesCoreSokNeConv (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aKh aKw aSy aSx aPt aPl : Nat)
+    (aAct : ConvActDesc) (aHx aVy : Nat) (aEdgePad : Bool)
+    (slices : List SokConvSlice) : DagAneNode → Bool
+  | .neConv cIn' _ cInDims cOutDims cKh cKw cSy cSx cPt cPl false cWeights cBias? cAct cHx cVy cEdgePad =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cKh == aKh && cKw == aKw && cSy == aSy && cSx == aSx &&
+    cPt == aPt && cPl == aPl &&
+    cAct == aAct && cHx == aHx && cVy == aVy && cEdgePad == aEdgePad &&
+    sokSlicesMatchWeights aInDims.c aKh aKw aHx aVy cWeights cBias? 0 slices
+  | _ => false
+
 /-- Validate every lowered `DagAneNode` in topological order, extending the equivalence relation
-    with `(an.outId, cOut)` for every matching CoreIR node `cn`. -/
-def validateDagNodes (cnodes : List DagAneNode) (rel : List (ValueId × ValueId)) :
-    List DagAneNode → Except String (List (ValueId × ValueId))
+    with `(an.outId, cOut)` for every matching CoreIR node `cn` (including SOK-split dense
+    `.neConv` slice groups joined by `.cConcat`). -/
+def validateDagNodes (cnodes : List DagAneNode) (rel : List (ValueId × ValueId))
+    (anodes : List DagAneNode) : Except String (List (ValueId × ValueId)) :=
+  match anodes with
   | [] => .ok rel
   | an :: rest =>
-    findMatchingCoreNodes cnodes an rel >>= fun cOutIds =>
-    let newPairs := cOutIds.map fun cOut => (an.outId, cOut)
-    let rel' := closeIdentitySlices cnodes (newPairs ++ rel)
-    validateDagNodes cnodes rel' rest
+    match findMatchingCoreNodes cnodes an rel with
+    | .ok cOutIds =>
+      let newPairs := cOutIds.map fun cOut => (an.outId, cOut)
+      let rel' := closeIdentitySlices cnodes (newPairs ++ rel)
+      validateDagNodes cnodes rel' rest
+    | .error err =>
+      match hSplit : splitSokNeConvGroup an rest with
+      | none => .error err
+      | some (aIn, aInDims, kh, kw, sy, sx, pt, pl, act, hx, vy, edgePad, slices, joinOutId, fullOutDims, rem) =>
+        have _hlt : rem.length < (an :: rest).length := splitSokNeConvGroup_lt hSplit
+        let cOutIds :=
+          (cnodes.filter (matchesCoreSokNeConv rel aIn aInDims fullOutDims kh kw sy sx pt pl
+            act hx vy edgePad slices)).map DagAneNode.outId
+        if cOutIds.isEmpty then
+          .error err
+        else
+          let newPairs := cOutIds.map fun cOut => (joinOutId, cOut)
+          let rel' := closeIdentitySlices cnodes (newPairs ++ rel)
+          validateDagNodes cnodes rel' rem
+termination_by anodes.length
 
 /-- Check that every lowered `AneProgram` output is related to the corresponding CoreIR output
     in `relFinal` with matching 3D dimensions. -/

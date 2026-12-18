@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.CoreToHwx.Common
+import Vane.Proofs.CoreToHwx.PhaseConv
 import all Vane.Pe
 import Vane.Proofs.BackendNeAct
 import Vane.Proofs.ProofHelpers
@@ -711,6 +712,81 @@ private theorem validateDagNode_step
       obtain ⟨cInIds, hAllRel, hEq⟩ := matchesCoreHwConcat_spec hp; rcases hEq ▸ hs with ⟨ty, hy, tsC, hTy, hCci, hc⟩
       exact ⟨ty, hy, hTy, fun ch r col => by rw [hc ch r col]; exact evalHwConcatPixel_of_allRelated hRel _ _ hAllRel hluC hCci ch r col _⟩
 
+private theorem validateDagNodes_sound_fuel :
+    ∀ (fuel : Nat) {cnodes : List DagAneNode} {anodes : List DagAneNode}
+      {sEnv sEnvOut : List (ValueId × TensorDims)}
+      {rel relFinal : List (ValueId × ValueId)} {vEnv vEnvFinal : DagEnv} {cEnvFinal : Env UInt16},
+      anodes.length ≤ fuel →
+      (∀ cn ∈ cnodes, CoreNodeSatisfied cEnvFinal cn) →
+      DagNodesValid sEnv anodes sEnvOut →
+      RelDomainIn sEnv rel →
+      RelMatchesCore rel vEnv cEnvFinal →
+      validateDagNodes cnodes rel anodes = .ok relFinal →
+      evalDagNodes vEnv anodes = some vEnvFinal →
+      RelMatchesCore relFinal vEnvFinal cEnvFinal := by
+  intro fuel; induction fuel with
+  | zero =>
+    intro _ anodes _ _ _ _ _ _ _ hLen _ _ _ hRel hVal hEv
+    cases anodes with
+    | nil => unfold validateDagNodes at hVal; cases hVal; cases hEv; exact hRel
+    | cons _ _ => exact absurd hLen (Nat.not_succ_le_zero _)
+  | succ fuel ih =>
+    intro cnodes anodes sEnv sEnvOut rel relFinal vEnv vEnvFinal cEnvFinal hLen hSat hV hDom hRel hVal hEv
+    cases anodes with
+    | nil => unfold validateDagNodes at hVal; cases hVal; cases hEv; exact hRel
+    | cons an rest =>
+      unfold validateDagNodes at hVal
+      cases hFind : findMatchingCoreNodes cnodes an rel with
+      | ok cOutIds =>
+        rw [hFind] at hVal; dsimp only at hVal
+        rcases hV with ⟨hndV, hrestV⟩
+        dsimp only [evalDagNodes] at hEv
+        cases hEv1 : evalDagNode vEnv an with | none => rw [hEv1] at hEv; cases hEv | some _ =>
+        rw [hEv1] at hEv
+        have hFreshOut : lookupShape sEnv an.outId = none := by cases an <;> first | exact hndV.2.2.2.1 | exact hndV.2.2.2.2.2.2.2.1
+        have hNotInRel : ∀ cVid, (an.outId, cVid) ∉ rel := fun cVid hm => by have hs := hDom (an.outId, cVid) hm; rw [hFreshOut] at hs; cases hs
+        have hDom' : RelDomainIn ((an.outId, an.outDims) :: sEnv) ((cOutIds.map fun cOut => (an.outId, cOut)) ++ rel) := fun p hp => by
+          rcases List.mem_append.mp hp with hpNew | hpOld
+          · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hpNew; dsimp only [lookupShape]; rw [beq_self_eq_true]; rfl
+          · have hne : an.outId ≠ p.1 := fun h => by have hs := hDom p hpOld; rw [← h, hFreshOut] at hs; cases hs
+            dsimp only [lookupShape]; rw [beq_false_of_ne hne]; exact hDom p hpOld
+        have ⟨hDom'', hRel''⟩ := closeIdentitySlices_sound hSat hDom' (validateDagNode_step hSat hndV hRel hNotInRel hFind hEv1)
+        exact ih (Nat.le_of_succ_le_succ hLen) hSat hrestV hDom'' hRel'' hVal hEv
+      | error err =>
+        rw [hFind] at hVal; dsimp only at hVal
+        cases hSplit : splitSokNeConvGroup an rest with
+        | none => rw [hSplit] at hVal; cases hVal
+        | some grp =>
+          rcases grp with ⟨aIn, aInDims, kh, kw, sy, sx, pt, pl, act, hx, vy, edgePad, slices, joinOutId, fullOutDims, rem⟩
+          rw [hSplit] at hVal; dsimp only at hVal
+          have hRemLt : rem.length < (an :: rest).length := splitSokNeConvGroup_lt hSplit
+          let pred := matchesCoreSokNeConv rel aIn aInDims fullOutDims kh kw sy sx pt pl act hx vy edgePad slices
+          let cOutIds := (cnodes.filter pred).map DagAneNode.outId
+          by_cases hEmp : cOutIds.isEmpty = true
+          · simp only [pred, cOutIds, hEmp, ↓reduceIte] at hVal; cases hVal
+          · simp only [pred, cOutIds, hEmp, Bool.false_eq_true, ↓reduceIte] at hVal
+            obtain ⟨sEnvAfter, vEnvAfter, outT, hRemV, hEvRem, hJoinFresh0, hJoinSAfter, hJoinVAfter, hPresAll, hMatchCore⟩ :=
+              validateDagNodes_sokGroup_step hSplit hV hEv
+            have hNotInRel : ∀ cVid, (joinOutId, cVid) ∉ rel := fun cVid hm => by
+              have hs := hDom (joinOutId, cVid) hm; rw [hJoinFresh0] at hs; cases hs
+            have hDom' : RelDomainIn sEnvAfter ((cOutIds.map fun cOut => (joinOutId, cOut)) ++ rel) := fun p hp => by
+              rcases List.mem_append.mp hp with hpNew | hpOld
+              · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hpNew; rw [hJoinSAfter]; rfl
+              · exact (hPresAll p.1 (hDom p hpOld)).1
+            have hRel' : RelMatchesCore ((cOutIds.map fun cOut => (joinOutId, cOut)) ++ rel) vEnvAfter cEnvFinal := by
+              intro aVid cVid hIsRel d t hlv
+              rw [isRelated_iff] at hIsRel
+              rcases List.mem_append.mp hIsRel with hNew | hOld
+              · obtain ⟨cn, hcnMem, hcnPred, hPair⟩ := mem_map_map_filter_iff.mp hNew
+                injection hPair with hAOutEq hCOutEq; subst hAOutEq; subst hCOutEq
+                rw [hJoinVAfter] at hlv; cases hlv
+                exact hMatchCore cn hcnPred (hSat cn hcnMem) hRel
+              · have hOldPres := (hPresAll aVid (hDom (aVid, cVid) hOld)).2
+                rw [hOldPres] at hlv
+                exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+            have ⟨hDom'', hRel''⟩ := closeIdentitySlices_sound hSat hDom' hRel'
+            exact ih (Nat.le_of_lt_succ (Nat.lt_of_lt_of_le hRemLt hLen)) hSat hRemV hDom'' hRel'' hVal hEvRem
+
 theorem validateDagNodes_sound :
     ∀ {cnodes : List DagAneNode} {anodes : List DagAneNode}
       {sEnv sEnvOut : List (ValueId × TensorDims)}
@@ -721,23 +797,8 @@ theorem validateDagNodes_sound :
       RelMatchesCore rel vEnv cEnvFinal →
       validateDagNodes cnodes rel anodes = .ok relFinal →
       evalDagNodes vEnv anodes = some vEnvFinal →
-      RelMatchesCore relFinal vEnvFinal cEnvFinal := by
-  intro cnodes anodes; induction anodes with
-  | nil => intro _ _ _ _ _ _ _ _ _ _ hRel hVal hEv; cases hVal; cases hEv; exact hRel
-  | cons an _ ih =>
-    intro sEnv _ rel _ vEnv _ cEnvFinal hSat ⟨hndV, hrestV⟩ hDom hRel hVal hEv
-    dsimp only [validateDagNodes] at hVal; obtain ⟨cOutIds, hFind, hValRest⟩ := except_bind_ok hVal
-    dsimp only [evalDagNodes] at hEv
-    cases hEv1 : evalDagNode vEnv an with | none => rw [hEv1] at hEv; cases hEv | some _ =>
-    rw [hEv1] at hEv
-    have hFreshOut : lookupShape sEnv an.outId = none := by cases an <;> first | exact hndV.2.2.2.1 | exact hndV.2.2.2.2.2.2.2.1
-    have hNotInRel : ∀ cVid, (an.outId, cVid) ∉ rel := fun cVid hm => by have hs := hDom (an.outId, cVid) hm; rw [hFreshOut] at hs; cases hs
-    have hDom' : RelDomainIn ((an.outId, an.outDims) :: sEnv) ((cOutIds.map fun cOut => (an.outId, cOut)) ++ rel) := fun p hp => by
-      rcases List.mem_append.mp hp with hpNew | hpOld
-      · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hpNew; dsimp only [lookupShape]; rw [beq_self_eq_true]; rfl
-      · have hne : an.outId ≠ p.1 := fun h => by have hs := hDom p hpOld; rw [← h, hFreshOut] at hs; cases hs
-        dsimp only [lookupShape]; rw [beq_false_of_ne hne]; exact hDom p hpOld
-    have ⟨hDom'', hRel''⟩ := closeIdentitySlices_sound hSat hDom' (validateDagNode_step hSat hndV hRel hNotInRel hFind hEv1)
-    exact ih hSat hrestV hDom'' hRel'' hValRest hEv
+      RelMatchesCore relFinal vEnvFinal cEnvFinal :=
+  fun hSat hV hDom hRel hVal hEv =>
+    validateDagNodes_sound_fuel _ (Nat.le_refl _) hSat hV hDom hRel hVal hEv
 
 end Vane.Proofs

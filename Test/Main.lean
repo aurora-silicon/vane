@@ -20,6 +20,7 @@ import Test.CoreFuse
 import Test.CoreToHwx
 import Test.Verified
 import Test.DirectResStageFootprint
+import Test.PhaseConv
 import Test.PhaseConvEdgePad
 import Test.VerifyHardening
 import Test.VerifyOrderingHardening
@@ -93,6 +94,7 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests" (fun () => VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests parallel),
     timedSuite "VerifyS5HardeningTests.runVerifyS5HardeningTests" (fun () => VerifyS5HardeningTests.runVerifyS5HardeningTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
+    timedSuite "PhaseConvTests.runPhaseConvTests" (fun () => PhaseConvTests.runPhaseConvTests parallel),
     timedSuite "PhaseConvEdgePadTests.runPhaseConvEdgePadTests" (fun () => PhaseConvEdgePadTests.runPhaseConvEdgePadTests parallel),
     timedSuite "MultiBatchL2SyncTests.runMultiBatchL2SyncTests" (fun () => MultiBatchL2SyncTests.runMultiBatchL2SyncTests parallel),
     timedSuite "VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests"
