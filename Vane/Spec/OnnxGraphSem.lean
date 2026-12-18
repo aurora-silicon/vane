@@ -7288,8 +7288,355 @@ def evalOnnxConvTranspose (st : OnnxEvalState) (nd : OnnxNode) :
       throw s!"evalOnnxNode: ConvTranspose expects 4D [1, C, H, W] or 3D [1, C, W] input, got {x.shape}"
   pure { st with env := (outName, y) :: st.env }
 
-/-- Extended dispatch for the 9 dense/spatial FP16 operators (`LeakyRelu`, `Elu`, `Swish`, `Abs`,
-    `Exp`, `PRelu`, `InstanceNormalization`, `Resize`, `ConvTranspose`). -/
+/-- Exact FP16 binary16 constants for 4-fold tent reduction of `Cos` and `Sin`:
+    `π/2 = 0x3e48 (1.5703125)`, `π = 0x4248 (3.140625)`,
+    `2π = 0x4648 (6.28125)`, `4π = 0x4a48 (12.5625)` (all finite `neNorm`-invariant). -/
+def f16HalfPiBits : UInt16 := 0x3e48
+def f16PiBits : UInt16 := 0x4248
+def f16TwoPiBits : UInt16 := 0x4648
+def f16FourPiBits : UInt16 := 0x4a48
+
+/-- Evaluate 4-fold tent-reduced cosine on `x` over `[-8π, +8π]` using exact ANE PE unary ops
+    and the odd-symmetric `LutSpec.sinHalfPi` NE LUT:
+    `a = |x|`, `b = |a - 4π|`, `c = |b - 2π|`, `d = |c - π|`, `e = d - π/2`, `y = sinHalfPi(e)`. -/
+def evalOnnxCosTensor (opName : String) (x : TensorVal UInt16) :
+    Except String (TensorVal UInt16) := do
+  let a ← evalOnnxCoreUnaryTensor opName .abs x
+  let b0 ← evalOnnxCoreUnaryTensor opName (.scalarSub f16FourPiBits) a
+  let b ← evalOnnxCoreUnaryTensor opName .abs b0
+  let c0 ← evalOnnxCoreUnaryTensor opName (.scalarSub f16TwoPiBits) b
+  let c ← evalOnnxCoreUnaryTensor opName .abs c0
+  let d0 ← evalOnnxCoreUnaryTensor opName (.scalarSub f16PiBits) c
+  let d ← evalOnnxCoreUnaryTensor opName .abs d0
+  let e ← evalOnnxCoreUnaryTensor opName (.scalarSub f16HalfPiBits) d
+  evalOnnxCoreLutTensor opName (.lut .sinHalfPi) e
+
+/-- Evaluate one ONNX `Cos` node (opset ≥ 7, 1 input `[X]`, 1 output `[Y]`, 0 attributes)
+    over 4D `[1, C, H, W]`, 3D `[H, M, K]`, or 2D `[M, K]` FP16 tensors via exact zero-`Float`
+    4-fold tent reduction over `[-8π, +8π]` followed by the `LutSpec.sinHalfPi` NE LUT. -/
+def evalOnnxCos (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 7 then
+    throw s!"evalOnnxNode: Cos requires opset >= 7, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Cos expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Cos expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Cos input tensor '{inName}'"
+  let y ← evalOnnxCosTensor "Cos" x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `Sin` node (opset ≥ 7, 1 input `[X]`, 1 output `[Y]`, 0 attributes)
+    over 4D `[1, C, H, W]`, 3D `[H, M, K]`, or 2D `[M, K]` FP16 tensors via phase shift
+    `x' = x - π/2` followed by exact zero-`Float` 4-fold tent reduction (`Cos(x - π/2)`,
+    exact over `[-7.5π, +8.5π]`) and the `LutSpec.sinHalfPi` NE LUT. -/
+def evalOnnxSin (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 7 then
+    throw s!"evalOnnxNode: Sin requires opset >= 7, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Sin expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Sin expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Sin input tensor '{inName}'"
+  let xShift ← evalOnnxCoreUnaryTensor "Sin" (.scalarSub f16HalfPiBits) x
+  let y ← evalOnnxCosTensor "Sin" xShift
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Parse and validate attributes of a dilated ONNX 1D `Conv` node (allowing any positive
+    `dilations = [d]`, `d ≥ 1`, while preserving strict rejection of unknown, duplicate,
+    wrong-typed, or non-positive attributes). -/
+def parseOnnxConv1DDilatedAttrsAux : List OnnxAttribute → OnnxConv1DAttrs → Except String OnnxConv1DAttrs
+  | [], acc => .ok acc
+  | a :: rest, acc =>
+    match a.name with
+    | "auto_pad" =>
+      if acc.hasAutoPad then .error "Conv1D: duplicate 'auto_pad' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Conv1D: 'auto_pad' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Conv1D: 'auto_pad' is not valid UTF-8"
+        | some s =>
+          if s != "NOTSET" && s != "VALID" && s != "SAME_UPPER" && s != "SAME_LOWER" then
+            .error s!"Conv1D: unsupported auto_pad '{s}'"
+          else
+            parseOnnxConv1DDilatedAttrsAux rest { acc with autoPad := s, hasAutoPad := true }
+    | "kernel_shape" =>
+      if acc.kernelShape?.isSome then .error "Conv1D: duplicate 'kernel_shape' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'kernel_shape' must have INTS type"
+      else match a.ints.toList with
+        | [k] =>
+          if k <= 0 then .error s!"Conv1D: non-positive kernel_shape [{k}]"
+          else parseOnnxConv1DDilatedAttrsAux rest { acc with kernelShape? := some k.toNat }
+        | _ => .error s!"Conv1D: 1D kernel_shape expected 1 int, got {a.ints.size}"
+    | "strides" =>
+      if acc.stride?.isSome then .error "Conv1D: duplicate 'strides' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'strides' must have INTS type"
+      else match a.ints.toList with
+        | [s] =>
+          if s <= 0 then .error s!"Conv1D: non-positive strides [{s}]"
+          else parseOnnxConv1DDilatedAttrsAux rest { acc with stride? := some s.toNat }
+        | _ => .error s!"Conv1D: 1D strides expected 1 int, got {a.ints.size}"
+    | "pads" =>
+      if acc.pads?.isSome then .error "Conv1D: duplicate 'pads' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'pads' must have INTS type"
+      else match a.ints.toList with
+        | [pl, pr] =>
+          if pl < 0 || pr < 0 then .error s!"Conv1D: negative pads [{pl}, {pr}]"
+          else parseOnnxConv1DDilatedAttrsAux rest { acc with pads? := some (pl.toNat, pr.toNat) }
+        | _ => .error s!"Conv1D: 1D pads expected 2 ints, got {a.ints.size}"
+    | "dilations" =>
+      if acc.dilation?.isSome then .error "Conv1D: duplicate 'dilations' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "Conv1D: 'dilations' must have INTS type"
+      else match a.ints.toList with
+        | [d] =>
+          if d <= 0 then .error s!"Conv1D: non-positive dilations [{d}]"
+          else parseOnnxConv1DDilatedAttrsAux rest { acc with dilation? := some d.toNat }
+        | _ => .error s!"Conv1D: 1D dilations expected 1 int, got {a.ints.size}"
+    | "group" =>
+      if acc.group?.isSome then .error "Conv1D: duplicate 'group' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Conv1D: 'group' must have INT type"
+      else if a.i <= 0 then .error s!"Conv1D: non-positive group {a.i}"
+      else parseOnnxConv1DDilatedAttrsAux rest { acc with group? := some a.i.toNat }
+    | other => .error s!"Conv1D: unsupported attribute '{other}'"
+
+/-- Parse dilated ONNX 1D `Conv` attributes into a validated `OnnxConv1DAttrs`. -/
+def parseOnnxConv1DDilatedAttrs (attrs : List OnnxAttribute) : Except String OnnxConv1DAttrs :=
+  parseOnnxConv1DDilatedAttrsAux attrs {}
+
+/-- Evaluate one dilated FP16 3D ONNX 1D-`Conv` node (`dilations = [d]`, `d ≥ 2`, `1 ≤ K ≤ 16`,
+    `group ∈ {1, Cin}`, `[1, Cin, Win] * [Cout, Cin/g, K] -> [1, Cout, Wout]`) using exact
+    zero-`Float` Q15.16 `macProd`/`macAdd`/`biasToQ15`/`q15ToFp16` in `(ci, kx)` accumulation
+    order matching `Machine.evalNeConvPixel` bit-for-bit. -/
+def evalOnnxConv1DDilated (fp16Inits : List OnnxInitSpec) (env : OnnxValEnv) (nd : OnnxNode) :
+    Except String OnnxValEnv := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: dilated Conv1D expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  if outName.isEmpty then
+    throw "evalOnnxNode: dilated Conv1D output name is empty"
+  if (onnxValEnvLookup env outName).isSome then
+    throw s!"evalOnnxNode: duplicate SSA tensor name '{outName}'"
+  let some x := onnxValEnvLookup env xName
+    | throw s!"evalOnnxNode: unknown dilated Conv1D input tensor '{xName}'"
+  if (onnxFp16InitLookup fp16Inits wName).isNone then
+    throw s!"evalOnnxNode: dilated Conv1D weight '{wName}' must be a static FP16 initializer"
+  let some w := onnxValEnvLookup env wName
+    | throw s!"evalOnnxNode: unknown dilated Conv1D weight tensor '{wName}'"
+  let b? ← match bName? with
+    | none => pure none
+    | some bn =>
+      if (onnxFp16InitLookup fp16Inits bn).isNone then
+        throw s!"evalOnnxNode: dilated Conv1D bias '{bn}' must be a static FP16 initializer"
+      match onnxValEnvLookup env bn with
+      | some b => pure (some b)
+      | none => throw s!"evalOnnxNode: unknown dilated Conv1D bias tensor '{bn}'"
+  let attrs ← parseOnnxConv1DDilatedAttrs nd.attributes.toList
+  let d := attrs.dilation?.getD 1
+  if d < 2 then
+    throw s!"evalOnnxNode: dilated Conv1D requires dilation >= 2, got {d}"
+  match x.shape, w.shape with
+  | [1, cin, win], [cout, cinW, k] =>
+    if cin == 0 || win == 0 || cout == 0 || cinW == 0 || k == 0 || k > 16 then
+      throw s!"evalOnnxNode: dilated Conv1D invalid dims x={x.shape} w={w.shape} (require 1 <= K <= 16)"
+    if cin > 65535 || win > 65535 || cout > 65535 then
+      throw s!"evalOnnxNode: dilated Conv1D dims exceed 65535 x={x.shape} w={w.shape}"
+    if let some kA := attrs.kernelShape? then
+      if kA != k then
+        throw s!"evalOnnxNode: dilated Conv1D kernel_shape [{kA}] != [{k}]"
+    let groups := attrs.group?.getD 1
+    if !(groups == 1 || (groups == cin && cout == cin && cin > 1)) ||
+       cin % groups != 0 || cout % groups != 0 || cinW != cin / groups then
+      throw s!"evalOnnxNode: dilated Conv1D invalid channel/group geometry cin={cin} cout={cout} cinW={cinW} group={groups}"
+    if let some b := b? then
+      if b.shape != [cout] then
+        throw s!"evalOnnxNode: dilated Conv1D bias shape {b.shape} != [{cout}]"
+    let s := attrs.stride?.getD 1
+    if s == 0 then
+      throw s!"evalOnnxNode: dilated Conv1D non-positive stride {s}"
+    let effK := (k - 1) * d + 1
+    let (pl, pr) ←
+      if attrs.autoPad == "NOTSET" then
+        pure (attrs.pads?.getD (0, 0))
+      else if attrs.pads?.isSome then
+        throw s!"evalOnnxNode: dilated Conv1D cannot specify both auto_pad='{attrs.autoPad}' and explicit pads"
+      else if attrs.autoPad == "VALID" then
+        pure (0, 0)
+      else
+        let ow := (win + s - 1) / s
+        let needed := (ow - 1) * s + effK
+        let padW := if needed > win then needed - win else 0
+        if attrs.autoPad == "SAME_UPPER" then
+          let pl := padW / 2
+          pure (pl, padW - pl)
+        else
+          let pr := padW / 2
+          pure (padW - pr, pr)
+    if win + pl + pr < effK then
+      throw s!"evalOnnxNode: dilated Conv1D padded input ({win}+{pl}+{pr}) smaller than effective kernel ({effK})"
+    let wout := (win + pl + pr - effK) / s + 1
+    if wout == 0 || wout > 65535 then
+      throw s!"evalOnnxNode: dilated Conv1D output width {wout} out of range [1, 65535]"
+    let isDw := groups == cin && cout == cin && cin > 1
+    let readIn (ch ix : Nat) : UInt16 :=
+      let flat := ch * win + ix
+      if hFlat : flat < shapeProd x.shape then x.data ⟨flat, hFlat⟩ else 0x0000
+    let weightAt (oc ci kx : Nat) : UInt16 :=
+      let flat := (oc * cinW + ci) * k + kx
+      if hFlat : flat < shapeProd w.shape then w.data ⟨flat, hFlat⟩ else 0x0000
+    let biasAt (oc : Nat) : UInt16 :=
+      match b? with
+      | none => 0x0000
+      | some b => if hB : oc < shapeProd b.shape then b.data ⟨oc, hB⟩ else 0x0000
+    let y : TensorVal UInt16 := {
+      shape := [1, cout, wout]
+      data := fun idx =>
+        let oc := idx.val / wout
+        let ox := idx.val % wout
+        let acc0 := Machine.biasToQ15 (biasAt oc)
+        let acc := (List.range cinW).foldl (fun accCi ci =>
+          let inCh := if isDw then oc else ci
+          (List.range k).foldl (fun accKx kx =>
+            let ixSigned : Int := (ox * s + kx * d : Nat) - (pl : Int)
+            let xv : UInt16 :=
+              if 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
+                readIn inCh ixSigned.toNat
+              else
+                0x0000
+            Machine.macAdd accKx (Machine.macProd xv (weightAt oc ci kx))
+          ) accCi
+        ) acc0
+        Machine.q15ToFp16 acc
+    }
+    pure ((outName, y) :: env)
+  | _, _ =>
+    throw s!"evalOnnxNode: dilated Conv1D expects 3D input [1,Cin,Win] and 3D weight [Cout,Cin/g,K], got x={x.shape} w={w.shape}"
+
+/-- Parse and validate ONNX `Pad` attributes requiring `mode = "reflect"`. -/
+def parseOnnxPadReflectAttrsAux (acc : OnnxPadAttrs) :
+    List OnnxAttribute → Except String OnnxPadAttrs
+  | [] =>
+    if acc.hasMode && acc.mode == "reflect" then .ok acc
+    else .error "Pad(reflect): missing required mode='reflect' attribute"
+  | a :: rest =>
+    match a.name with
+    | "mode" =>
+      if acc.hasMode then .error "Pad(reflect): duplicate 'mode' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Pad(reflect): 'mode' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Pad(reflect): 'mode' is not valid UTF-8"
+        | some s =>
+          if s != "reflect" then
+            .error s!"Pad(reflect): expected mode='reflect', got '{s}'"
+          else
+            parseOnnxPadReflectAttrsAux { acc with mode := s, hasMode := true } rest
+    | other =>
+      .error s!"Pad(reflect): unsupported attribute '{other}'"
+
+/-- Parse ONNX reflect `Pad` attributes into a validated `OnnxPadAttrs`. -/
+def parseOnnxPadReflectAttrs (attrs : List OnnxAttribute) : Except String OnnxPadAttrs :=
+  parseOnnxPadReflectAttrsAux {} attrs
+
+/-- Exact ONNX reflect-padding coordinate map along one axis of length `len` with left pad `p`
+    (`0 ≤ p < len`, `0 ≤ pR < len`, `0 ≤ i < p + len + pR`). -/
+def reflectIdx (len p i : Nat) : Nat :=
+  if i < p then p - i
+  else if i < p + len then i - p
+  else 2 * len - 2 - (i - p)
+
+/-- Evaluate one ONNX `Pad` node with `mode = "reflect"` (opset ≥ 11, 2 inputs `[data, pads]`
+    or 3 inputs with empty `""` `constant_value`, optional `axes` unsupported) over 3D
+    `[1, C, W]` (`pads = [0, 0, pL, 0, 0, pR]`, `pL < W`, `pR < W`) or 4D `[1, C, H, W]`
+    (`pads = [0, 0, pT, pL, 0, 0, pB, pR]`, `pT < H`, `pB < H`, `pL < W`, `pR < W`),
+    preserving raw FP16 bits identically across all 65,536 bit patterns. -/
+def evalOnnxPadReflect (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 11 then
+    throw s!"evalOnnxNode: Pad(reflect) requires opset >= 11, got {opset}"
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Pad(reflect) expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then
+    throw s!"evalOnnxNode: Pad(reflect) does not support non-empty constant_value '{nd.inputs[2]!}'"
+  let _ ← parseOnnxPadReflectAttrs nd.attributes.toList
+  let dataName := nd.inputs[0]!
+  let padsName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env dataName
+    | throw s!"evalOnnxNode: unknown Pad(reflect) data tensor '{dataName}'"
+  let some padsSpec := onnxInt64EnvLookup st.int64Inits padsName
+    | throw s!"evalOnnxNode: Pad(reflect) pads input '{padsName}' must be a static INT64 initializer"
+  if padsSpec.shape.length != 1 then
+    throw s!"evalOnnxNode: Pad(reflect) pads initializer '{padsName}' must be 1D, got shape {padsSpec.shape}"
+  let padsNat ← parseNonNegPadList padsSpec.values.toList
+  match x.shape with
+  | [1, c, w] =>
+    if c == 0 || w == 0 || c > 65535 || w > 65535 then
+      throw s!"evalOnnxNode: Pad(reflect) 3D input dims out of range [1, {c}, {w}]"
+    match padsNat with
+    | [pN0, pC0, pL, pN1, pC1, pR] =>
+      if pN0 != 0 || pN1 != 0 || pC0 != 0 || pC1 != 0 then
+        throw s!"evalOnnxNode: Pad(reflect) 3D non-spatial pads must be 0, got [{pN0}, {pC0}, {pN1}, {pC1}]"
+      if pL >= w || pR >= w then
+        throw s!"evalOnnxNode: Pad(reflect) 3D spatial pads [{pL}, {pR}] must be < W={w}"
+      let wOut := w + pL + pR
+      if wOut == 0 || wOut > 65535 then
+        throw s!"evalOnnxNode: Pad(reflect) 3D output width {wOut} out of range [1, 65535]"
+      let y : TensorVal UInt16 := {
+        shape := [1, c, wOut]
+        data := fun idx =>
+          let ch := idx.val / wOut
+          let ow := idx.val % wOut
+          let iw := reflectIdx w pL ow
+          let srcIdx := ch * w + iw
+          if hSrc : srcIdx < shapeProd x.shape then x.data ⟨srcIdx, hSrc⟩ else 0x0000
+      }
+      pure { st with env := (outName, y) :: st.env }
+    | _ =>
+      throw s!"evalOnnxNode: Pad(reflect) 3D pads initializer '{padsName}' must have length 6, got {padsNat.length}"
+  | [1, c, h, w] =>
+    if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+      throw s!"evalOnnxNode: Pad(reflect) 4D input dims out of range [1, {c}, {h}, {w}]"
+    match padsNat with
+    | [pN0, pC0, pT, pL, pN1, pC1, pB, pR] =>
+      if pN0 != 0 || pN1 != 0 || pC0 != 0 || pC1 != 0 then
+        throw s!"evalOnnxNode: Pad(reflect) 4D non-spatial pads must be 0, got [{pN0}, {pC0}, {pN1}, {pC1}]"
+      if pT >= h || pB >= h || pL >= w || pR >= w then
+        throw s!"evalOnnxNode: Pad(reflect) 4D spatial pads [{pT}, {pL}, {pB}, {pR}] must be < (H={h}, W={w})"
+      let hOut := h + pT + pB
+      let wOut := w + pL + pR
+      if hOut == 0 || wOut == 0 || hOut > 65535 || wOut > 65535 then
+        throw s!"evalOnnxNode: Pad(reflect) 4D output dims out of range [1, {c}, {hOut}, {wOut}]"
+      let hwOut := hOut * wOut
+      let y : TensorVal UInt16 := {
+        shape := [1, c, hOut, wOut]
+        data := fun idx =>
+          let ch := idx.val / hwOut
+          let rem := idx.val % hwOut
+          let oh := rem / wOut
+          let ow := rem % wOut
+          let ih := reflectIdx h pT oh
+          let iw := reflectIdx w pL ow
+          let srcIdx := (ch * h + ih) * w + iw
+          if hSrc : srcIdx < shapeProd x.shape then x.data ⟨srcIdx, hSrc⟩ else 0x0000
+      }
+      pure { st with env := (outName, y) :: st.env }
+    | _ =>
+      throw s!"evalOnnxNode: Pad(reflect) 4D pads initializer '{padsName}' must have length 8, got {padsNat.length}"
+  | other =>
+    throw s!"evalOnnxNode: Pad(reflect) expects 3D [1, C, W] or 4D [1, C, H, W] input, got {other}"
+
+/-- Extended dispatch for the 11 dense/spatial/trigonometric FP16 operators (`LeakyRelu`, `Elu`,
+    `Swish`, `Abs`, `Exp`, `Sin`, `Cos`, `PRelu`, `InstanceNormalization`, `Resize`,
+    `ConvTranspose`). -/
 def evalOnnxNodeExtendedDense (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
     Except String OnnxEvalState :=
   match nd.opType with
@@ -7298,6 +7645,8 @@ def evalOnnxNodeExtendedDense (opset : Int) (st : OnnxEvalState) (nd : OnnxNode)
   | "Swish" => evalOnnxSwish opset st nd
   | "Abs" => evalOnnxAbs opset st nd
   | "Exp" => evalOnnxExp opset st nd
+  | "Sin" => evalOnnxSin opset st nd
+  | "Cos" => evalOnnxCos opset st nd
   | "PRelu" => evalOnnxPReLU opset st nd
   | "InstanceNormalization" => evalOnnxInstanceNorm opset st nd
   | "Resize" => evalOnnxResize opset st nd
@@ -7306,9 +7655,10 @@ def evalOnnxNodeExtendedDense (opset : Int) (st : OnnxEvalState) (nd : OnnxNode)
 
 /-- Evaluate one ONNX node under the full extended ONNX specification (`evalOnnxNode` plus
     `Constant`, `Shape`, `Identity`, extended `Cast`, static `INT64` shape-graph ops, `Erf`,
-    `Pow`, `Expand`, activation `Gather`, power-of-two patchify 2D `Conv`, arbitrary-rank
-    pure-view intermediates in `Unsqueeze`/`Squeeze`/`Split`, and `LeakyRelu`/`Elu`/`Swish`/
-    `Abs`/`Exp`/`PRelu`/`InstanceNormalization`/`Resize`/`ConvTranspose`). -/
+    `Pow`, `Expand`, activation `Gather`, power-of-two patchify 2D `Conv`, dilated 1D `Conv`,
+    reflect-mode `Pad`, arbitrary-rank pure-view intermediates in `Unsqueeze`/`Squeeze`/`Split`,
+    and `LeakyRelu`/`Elu`/`Swish`/`Abs`/`Exp`/`Sin`/`Cos`/`PRelu`/`InstanceNormalization`/
+    `Resize`/`ConvTranspose`). -/
 def evalOnnxNodeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
     Except String OnnxEvalState := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
@@ -7385,9 +7735,16 @@ def evalOnnxNodeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
         | none => false
       else false
     if is3D || (nd.inputs.size >= 2 && (onnxDeqWeightLookup st.deqEnv nd.inputs[1]!).isSome) then
-      let (env', int64Inits', deqEnv') ←
-        evalOnnxNode opset st.fp16Inits st.quantInits st.int64Inits st.deqEnv st.env nd
-      pure { st with env := env', int64Inits := int64Inits', deqEnv := deqEnv' }
+      match evalOnnxNode opset st.fp16Inits st.quantInits st.int64Inits st.deqEnv st.env nd with
+      | .ok (env', int64Inits', deqEnv') =>
+        pure { st with env := env', int64Inits := int64Inits', deqEnv := deqEnv' }
+      | .error baseErr =>
+        if is3D && !(nd.inputs.size >= 2 && (onnxDeqWeightLookup st.deqEnv nd.inputs[1]!).isSome) then
+          match evalOnnxConv1DDilated st.fp16Inits st.env nd with
+          | .ok env' => pure { st with env := env' }
+          | .error _ => throw baseErr
+        else
+          throw baseErr
     else
       match evalOnnxConv2D st.env nd with
       | .ok env' => pure { st with env := env' }
@@ -7395,7 +7752,15 @@ def evalOnnxNodeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
         match evalOnnxConv2DPatchify st.env nd with
         | .ok env' => pure { st with env := env' }
         | .error _ => throw baseErr
-  | "LeakyRelu" | "Elu" | "Swish" | "Abs" | "Exp" | "PRelu"
+  | "Pad" =>
+    match evalOnnxNode opset st.fp16Inits st.quantInits st.int64Inits st.deqEnv st.env nd with
+    | .ok (env', int64Inits', deqEnv') =>
+      pure { st with env := env', int64Inits := int64Inits', deqEnv := deqEnv' }
+    | .error baseErr =>
+      match evalOnnxPadReflect opset st nd with
+      | .ok st' => pure st'
+      | .error _ => throw baseErr
+  | "LeakyRelu" | "Elu" | "Swish" | "Abs" | "Exp" | "Sin" | "Cos" | "PRelu"
   | "InstanceNormalization" | "Resize" | "ConvTranspose" =>
     evalOnnxNodeExtendedDense opset st nd
   | _ =>

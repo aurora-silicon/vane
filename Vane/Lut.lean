@@ -46,6 +46,7 @@ inductive LutSpec where
   | rsqrt (eps : Float := 0.0)
   | inverse
   | log2
+  | sinHalfPi
   deriving Repr, BEq, Inhabited
 
 namespace LutSpec
@@ -74,6 +75,7 @@ def name : LutSpec → String
   | .rsqrt _ => "rsqrt"
   | .inverse => "inverse"
   | .log2 => "log2"
+  | .sinHalfPi => "sin_half_pi"
 
 end LutSpec
 
@@ -306,6 +308,19 @@ def buildLutTable (spec : LutSpec) : Except String LutPayload := do
       else f16 (log2Float (Float.ofNat i.val / 32.0))
     assembleLut f16PosZero f16PosInf f16NegInf f16PosInf samples
       f16PosZero f16PosZero f16PosZero f16PosZero 5 0x0009
+  | .sinHalfPi =>
+    -- Exact zero-Float odd-symmetric 33-knot LUT for `sin(u)` on `[-π/2, +π/2]` (clamped to `±1.0`
+    -- outside `[-π/2, +π/2]`): `preScale = 0x3d18` (`163/128 ≈ 4/π`) maps `[0, π/2]` onto `[0, 2.0]`
+    -- (`k = 4`, `mode = 0x0060`: odd symmetry + positive linear grid, `y[i] = f16(sin(8*i/163))`).
+    let samples : Array UInt16 := #[
+      0x0000, 0x2a48, 0x2e46, 0x30b2, 0x323e, 0x33c6, 0x34a5, 0x3564,
+      0x361f, 0x36d7, 0x378b, 0x381d, 0x3872, 0x38c4, 0x3913, 0x395f,
+      0x39a8, 0x39ed, 0x3a2f, 0x3a6d, 0x3aa7, 0x3adc, 0x3b0e, 0x3b3b,
+      0x3b64, 0x3b88, 0x3ba8, 0x3bc3, 0x3bd9, 0x3bea, 0x3bf6, 0x3bfe,
+      0x3c00
+    ]
+    assembleLut 0xc000 0x4000 f16NegOne f16PosOne samples
+      f16PosZero f16NegOne f16PosZero f16PosOne 4 0x0060 0x3d18
 
 /-- Linear interpolation over 33 table entries `y[0..32]` clamped to `[0, 32]`. -/
 private def lerp33 (y : Array Float) (u : Float) : Float :=

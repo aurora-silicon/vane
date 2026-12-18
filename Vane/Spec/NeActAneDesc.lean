@@ -249,7 +249,7 @@ theorem extractNeActOp_valid {spec : NeActSpec} {op : NeActOpDesc}
       | none => simp [hf] at h
       | some vH => simp [hf] at h; subst h; exact floatToFiniteNormF16_valid hf
     | leakyRelu _ | hardSigmoid _ _ | elu _ | tanh | scaledTanh _ _ | erf | sigmoid | gelu
-    | silu | exp2 | exp | sqrt | rsqrt _ | inverse | log2 =>
+    | silu | exp2 | exp | sqrt | rsqrt _ | inverse | log2 | sinHalfPi =>
       exact extractGeneralLut_valid h
 
 end Vane.Spec
