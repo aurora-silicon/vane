@@ -209,11 +209,11 @@ private def testConv1DNegative (_ : Unit) : Except String Unit := do
   let xSurf := mkSurfacePattern d 12 smallFp16Vals
   let w3 := pbTensorFp16Raw "w" #[8, 8, 3] (mkDetFp16Words (8 * 8 * 3) 13 smallFp16Vals)
 
-  -- Reject dilations=[2]
-  let nDil := pbNode "Conv" "conv_dil2" #["x", "w"] #["y"]
-    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[2], pbAttrInts "pads" #[1, 1]]
-  let gDil := pbGraph "conv1d_dil2" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 14]] #[w3] #[nDil]
-  expectOnnxReject "conv1d_dil2" (pbWrapModel 20 gDil) #[xSurf] "1D Conv dilations=[2]"
+  -- Reject dilations=[0]
+  let nDil := pbNode "Conv" "conv_dil0" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[0], pbAttrInts "pads" #[1, 1]]
+  let gDil := pbGraph "conv1d_dil0" #[pbVITyped "x" #[1, 8, 16]] #[pbVITyped "y" #[1, 8, 14]] #[w3] #[nDil]
+  expectOnnxReject "conv1d_dil0" (pbWrapModel 20 gDil) #[xSurf] "1D Conv dilations=[0]"
 
   -- Reject k=17 (> 16)
   let d20 ← dimsOfShape! "conv1d_neg20" [1, 8, 20]
@@ -804,11 +804,11 @@ private def testPadNegative (_ : Unit) : Except String Unit := do
     #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[]]
   expectOnnxReject "pad_op10" (pbWrapModel 10 gOp10) #[x4] "opset 10 Pad"
 
-  -- Reject mode = "reflect"
-  let gReflect := pbGraph "pad_reflect" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
+  -- Reject mode = "edge"
+  let gEdge := pbGraph "pad_edge" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 4, 4]]
     #[pbI64RawTensor "pads" #[8] #[0, 0, 1, 0, 0, 0, 1, 0]]
-    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
-  expectOnnxReject "pad_reflect" (pbWrapModel 13 gReflect) #[x4] "Pad mode=reflect"
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "edge"]]
+  expectOnnxReject "pad_edge" (pbWrapModel 13 gEdge) #[x4] "Pad mode=edge"
 
   -- Reject negative pad (-1)
   let gNeg := pbGraph "pad_neg" #[pbVITyped "x" #[1, 4, 2, 4]] #[pbVITyped "y" #[1, 4, 2, 4]]
@@ -862,7 +862,7 @@ public def runOnnxConv1DSplitTests (parallel : Bool := true) : IO (Array TestRes
   runTasks parallel #[
     fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv (k=3 s=1/2, causal depthwise, SAME_UPPER/LOWER/VALID) 0-ULP" testConv1DFp16,
     fun () => runCheck "onnx-conv1d-split: FP16 Extended 1D-Conv (k=9, s=3, k=7 s=3, dw k=9, k=16 s=2, k=1 s=3, hout=132>128) 0-ULP" testConv1DExtended,
-    fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv negative (dilations=2, k=17, stride=0, k=2 s=3 p=[0,1] overhang, auto_pad+pads reject)" testConv1DNegative,
+    fun () => runCheck "onnx-conv1d-split: FP16 1D-Conv negative (dilations=0, k=17, stride=0, k=2 s=3 p=[0,1] overhang, auto_pad+pads reject)" testConv1DNegative,
     fun () => runCheck "onnx-conv1d-split: Quantized/Palettized 1D-Conv K=1 (INT8, INT4+zp, PAL4) 0-ULP + K=3 reject" testConv1DQuantPal,
     fun () => runCheck "onnx-conv1d-split: Multi-output Split (opset 18 equal/uneven 4D/3D/2D-lifted, opset 13 explicit) 0-ULP" testSplitMultiOutput,
     fun () => runCheck "onnx-conv1d-split: Split negative (opset 12, missing split/num_outputs, zero-tail, dup outs, 4D ax=0)" testSplitNegative,
@@ -870,7 +870,7 @@ public def runOnnxConv1DSplitTests (parallel : Bool := true) : IO (Array TestRes
     fun () => runCheck "onnx-conv1d-split: Unsqueeze & Squeeze negative (dup axes, non-unit dim, rank >4 / <2)" testUnsqueezeSqueezeNegative,
     fun () => runCheck "onnx-conv1d-split: Compact Encoder + Cross-Attention Decoder Block (1D-Conv+Split+Unsqueeze/Squeeze+INT4) 0-ULP" testWhisperEncDecBlock,
     fun () => runCheck "onnx-conv1d-split: Constant Pad opset 11/13/18 (4D H/C/W/multi-axis, -0.0/''/3D T+C, Pad(0)->Relu) 0-ULP" testPadPositive,
-    fun () => runCheck "onnx-conv1d-split: Constant Pad negative (opset 10, reflect, -1, batch, unaligned W, axes, runtime/NaN cv)" testPadNegative
+    fun () => runCheck "onnx-conv1d-split: Constant Pad negative (opset 10, edge, -1, batch, unaligned W, axes, runtime/NaN cv)" testPadNegative
   ]
 
 end OnnxConv1DSplitTests

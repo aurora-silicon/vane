@@ -7,6 +7,9 @@ import Vane.Proofs.E2E.SimDenseAct
 import Vane.Proofs.E2E.SimDenseNorm
 import Vane.Proofs.E2E.SimDenseResize
 import Vane.Proofs.E2E.SimDenseConvT1D
+import Vane.Proofs.E2E.SimTrig
+import Vane.Proofs.E2E.SimReflectPad
+import Vane.Proofs.E2E.SimDilatedConv1D
 import Vane.Proofs.E2E.Sim
 import all Vane.Proofs.E2E.SimExtendedBase
 import all Vane.Frontend.Lower
@@ -18,7 +21,8 @@ public section
 # Master Extended ONNX Lowering Simulation (`Vane.Proofs.E2E.SimExtended`)
 
 Unifies all extended ONNX lowering proofs (`SimExtendedOps`, `SimExtendedRuntime`,
-`SimExtendedViews`, and legacy `Sim.lowerOnnxNode_step_sim`) into:
+`SimExtendedViews`, `SimDense*`, `SimTrig`, `SimReflectPad`, `SimDeinterleave1D`,
+`SimDilatedConv1D`, and legacy `Sim.lowerOnnxNode_step_sim`) into:
 - `lowerOnnxNodeExtended_sim` (single-node simulation against `evalOnnxNodeExtended`),
 - `lowerOnnxNodesExtended_sim` (whole-list induction against `evalOnnxNodesExtended`),
 - `resolveOnnxOutputs_ext_sim` (output resolution lifting `collectOnnxOutputs`).
@@ -217,7 +221,11 @@ private theorem evalOnnxNode_implies_extended
       simp only [h3F, hQF, Bool.false_eq_true, ↓reduceIte] at ha4
       obtain ⟨env1, hC2, hP⟩ := except_bind_ok ha4; cases hP
       simp only [hC2]
-  -- Dense/spatial extended ops (rejected by legacy `evalOnnxNode`)
+  -- Pad
+  · rw [hEv]
+  -- Dense/spatial/trigonometric extended ops (rejected by legacy `evalOnnxNode`)
+  · cases ha4
+  · cases ha4
   · cases ha4
   · cases ha4
   · cases ha4
@@ -457,9 +465,37 @@ theorem lowerOnnxNodeExtended_sim
       | mk stM matNds =>
         simp only [hMat] at h2
         rcases except_ite_cases h2 with ⟨_, h2⟩ | ⟨h3QF, h2⟩
-        · obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-          exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
-            (fun h => by rw [hCv] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
+        · cases hLeg : lowerOnnxNode opset (filterInitSpecsInMp stM.mp stM.fp16Inits)
+              stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd with
+          | ok res =>
+            rcases res with ⟨nv1, mp1, i64', deq1, nds1⟩
+            simp only [hLeg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
+            rcases h2 with ⟨rfl, rfl⟩
+            exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+              (fun h => by rw [hCv] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
+          | error baseErr =>
+            simp only [hLeg] at h2
+            rcases except_ite_cases h2 with ⟨h3NotQ, h2⟩ | ⟨_, h2⟩
+            · cases hDil : lowerConv1DDilated stM nd with
+              | error _ => simp only [hDil] at h2; cases h2
+              | ok dRes =>
+                rcases dRes with ⟨stD, dNds⟩
+                simp only [hDil, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
+                rcases h2 with ⟨rfl, rfl⟩
+                have hNotQ : (decide (nd.inputs.size ≥ 2) && (lookupDeqLowerMap stM.deqMp nd.inputs[1]!).isSome) = false := by
+                  simp only [Bool.and_eq_true, Bool.not_eq_true'] at h3NotQ; exact h3NotQ.2
+                obtain ⟨hFreshEval, _⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
+                obtain ⟨envCoreM, _, hNoLutM, hEvMat, _, hRelM, hNNM⟩ := materializeStaticListToMp_sim hMat hRel
+                have hFreshM := checkOutputsFreshInLowerState_of_eval hRelM [] nd.outputs.toList hFreshEval
+                obtain ⟨evalSt', envCore', hEvExt, hEvD, hRel', hNN'⟩ :=
+                  lowerConv1DDilated_sim hDom hFreshM hCv hNotQ hDil hRelM
+                refine ⟨evalSt', envCore', hEvExt, ?_, hRel', fun hNN => ?_⟩
+                · rw [evalNodes_append, hEvMat]; exact hEvD
+                · obtain ⟨hCoreD, hNNOut⟩ := hNN' (hNNM hNN)
+                  refine ⟨?_, hNNOut⟩
+                  rw [evalNodes_append, evalNodes_onnx_eq_core_of_no_lut envCore matNds hNoLutM, hEvMat]
+                  exact hCoreD
+            · cases h2
         · cases hLeg : lowerOnnxNode opset (filterInitSpecsInMp stM.mp stM.fp16Inits)
               stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd with
           | ok res =>
@@ -504,6 +540,12 @@ theorem lowerOnnxNodeExtended_sim
     · rename_i hExOp
       obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
       exact lowerExp_sim hDom hFresh hExOp hSub hRel
+    · rename_i hSn
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerSin_sim hDom hFresh hSn hSub hRel
+    · rename_i hCs
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerCos_sim hDom hFresh hCs hSub hRel
     · rename_i hPr
       exact lowerPReLU_sim hDom hFresh hPr h2 hRel
     · rename_i hIn
@@ -512,7 +554,44 @@ theorem lowerOnnxNodeExtended_sim
       exact lowerResize_sim hDom hFresh hRz h2 hRel
     · rename_i hCt
       exact lowerConvTranspose_sim hDom hFresh hCt h2 hRel
-    · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
+    · rename_i hPd
+      have hNotExt : nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
+          nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
+          nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Reshape" ∧
+          nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
+          nd.opType ≠ "Slice" := by
+        rw [hPd]; exact ⟨by decide, by decide, by decide, by decide, by decide, by decide,
+          by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+      cases hMat : materializeStaticListToMp st nd.inputs.toList with
+      | mk stM matNds =>
+        simp only [hMat] at h2
+        cases hLeg : lowerOnnxNode opset (filterInitSpecsInMp stM.mp stM.fp16Inits)
+            stM.int64Inits stM.quantInits stM.nextVid stM.mp stM.deqMp nd with
+        | ok res =>
+          rcases res with ⟨nv1, mp1, i64', deq1, nds1⟩
+          simp only [hLeg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
+          rcases h2 with ⟨rfl, rfl⟩
+          exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+            (fun h => by rw [hPd] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
+        | error baseErr =>
+          simp only [hLeg] at h2
+          cases hRef : lowerPadReflect opset stM nd with
+          | error _ => simp only [hRef] at h2; cases h2
+          | ok pRes =>
+            rcases pRes with ⟨stP, pNds⟩
+            simp only [hRef, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
+            rcases h2 with ⟨rfl, rfl⟩
+            obtain ⟨hFreshEval, _⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
+            obtain ⟨envCoreM, _, hNoLutM, hEvMat, _, hRelM, hNNM⟩ := materializeStaticListToMp_sim hMat hRel
+            have hFreshM := checkOutputsFreshInLowerState_of_eval hRelM [] nd.outputs.toList hFreshEval
+            obtain ⟨evalSt', envCore', hEvExt, hEvP, hRel', hNN'⟩ :=
+              lowerPadReflect_sim hDom hFreshM hPd hRef hRelM
+            refine ⟨evalSt', envCore', hEvExt, ?_, hRel', fun hNN => ?_⟩
+            · rw [evalNodes_append, hEvMat]; exact hEvP
+            · obtain ⟨hCoreP, hNNOut⟩ := hNN' (hNNM hNN)
+              refine ⟨?_, hNNOut⟩
+              rw [evalNodes_append, evalNodes_onnx_eq_core_of_no_lut envCore matNds hNoLutM, hEvMat]
+              exact hCoreP
     · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
     · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
     · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
@@ -539,7 +618,7 @@ theorem lowerOnnxNodeExtended_sim
             rw [← hRelM.deqRel.1]; exact hQF
           exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
             (fun h => by rw [hGm] at h; exact absurd h (by decide)) hMat (Or.inr ⟨rfl, Or.inr ⟨hGm, hNoDeq⟩⟩) hLeg hRel
-    · rename_i _ hEr hPo hEx hGa hRs hTr hUn hSq hSp hSl hCv hLr hEl hSw hAb hExOp hPr hIn hRz hCt hDeq hGn hBn hPd hGm
+    · rename_i _ hEr hPo hEx hGa hRs hTr hUn hSq hSp hSl hCv hLr hEl hSw hAb hExOp hSn hCs hPr hIn hRz hCt hPd hDeq hGn hBn hGm
       cases hMat : materializeStaticListToMp st nd.inputs.toList with
       | mk stM matNds =>
         simp only [hMat] at h2

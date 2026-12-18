@@ -45,6 +45,7 @@ import Test.OnnxRmsNormNeg
 import Test.OnnxConv1DSplit
 import Test.OnnxExtended
 import Test.OnnxDense
+import Test.OnnxAudio
 import Test.VerifyHangZoo
 
 public def main (args : List String) : IO UInt32 := do
@@ -134,6 +135,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => OnnxExtendedTests.runOnnxExtendedTests parallel),
     timedSuite "OnnxDenseTests.runOnnxDenseTests"
       (fun () => OnnxDenseTests.runOnnxDenseTests parallel),
+    timedSuite "OnnxAudioTests.runOnnxAudioTests"
+      (fun () => OnnxAudioTests.runOnnxAudioTests parallel),
     timedSuite "VerifyHangZooTests.runVerifyHangZooTests"
       (fun () => VerifyHangZooTests.runVerifyHangZooTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
