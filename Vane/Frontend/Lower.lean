@@ -5474,9 +5474,25 @@ def lowerPReLU (opset : Int) (st : LowerState) (nd : OnnxNode) :
   pure ({ stM with nextVid := nv1 + 5, mp := (outName, vOut, xShape, false) :: stM.mp },
     matNds ++ slopePrepNds ++ [zeroNd, posNd, negNd, scaledNd, addNd])
 
+/-- Check whether `f ⟨0, _⟩ .. f ⟨k - 1, _⟩` all equal `target`. -/
+def finAllEqAux (n : Nat) (f : Fin n → UInt16) (target : UInt16) : Nat → Bool
+  | 0 => true
+  | k + 1 =>
+    if h : k < n then
+      (f ⟨k, h⟩ == target) && finAllEqAux n f target k
+    else
+      finAllEqAux n f target k
+
+/-- Return `true` iff every FP16 element of `tv` has exact raw bit pattern `target`. -/
+def tensorValAllEq (tv : TensorVal UInt16) (target : UInt16) : Bool :=
+  finAllEqAux (shapeProd tv.shape) tv.data target (shapeProd tv.shape)
+
 /-- Lower ONNX `InstanceNormalization` (opset ≥ 6, 3 inputs `[X, scale, B]`, 4D `[1, C, H, W]`
     or 3D `[1, C, W]`) into the exact 7-op spatial normalization core followed by channel-affine
-    `mul scale → add B`, matching `evalOnnxInstanceNorm` bit-for-bit. -/
+    `mul scale → add B`, matching `evalOnnxInstanceNorm` bit-for-bit.
+    Elides the identity `mul 1.0` task when every `scale` element is `0x3c00` and/or the
+    identity `add +0.0` task when every `B` element is `0x0000` (proved 0-ULP bit-exact since
+    every output of the preceding PE multiply is `neNorm`-invariant). -/
 def lowerInstanceNorm (opset : Int) (st : LowerState) (nd : OnnxNode) :
     Except String (LowerState × List (IRNode CoreOp)) := do
   if opset < 6 then
@@ -5544,36 +5560,48 @@ def lowerInstanceNorm (opset : Int) (st : LowerState) (nd : OnnxNode) :
       (nvCore, vNorm4, liftNds ++ core7Nds)
   let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
   let outTy : TensorType := { shape := xShape.toArray, dtype := .fp16 }
-  let vScale := nvNorm
-  let vBias := nvNorm + 1
-  let vScaled := nvNorm + 2
-  let vOut := nvNorm + 3
-  let scaleConstNd : IRNode CoreOp := {
-    name := s!"{baseName}_scale_c"
-    op := .const (.fp16 (tensorValToFp16Bytes scaleTv))
-    inputs := #[]
-    outputs := #[(vScale, { shape := paramShape, dtype := .fp16 })]
-  }
-  let biasConstNd : IRNode CoreOp := {
-    name := s!"{baseName}_bias_c"
-    op := .const (.fp16 (tensorValToFp16Bytes biasTv))
-    inputs := #[]
-    outputs := #[(vBias, { shape := paramShape, dtype := .fp16 })]
-  }
-  let scaleNd : IRNode CoreOp := {
-    name := s!"{baseName}_scale"
-    op := .elemBinary .mul
-    inputs := #[vNorm, vScale]
-    outputs := #[(vScaled, outTy)]
-  }
-  let biasNd : IRNode CoreOp := {
-    name := baseName
-    op := .elemBinary .add
-    inputs := #[vScaled, vBias]
-    outputs := #[(vOut, outTy)]
-  }
-  pure ({ st with nextVid := nvNorm + 4, mp := (outName, vOut, xShape, false) :: st.mp },
-    normNds ++ [scaleConstNd, biasConstNd, scaleNd, biasNd])
+  let scaleIsOne := tensorValAllEq scaleTv 0x3c00
+  let biasIsZero := tensorValAllEq biasTv 0x0000
+  let (nvScaled, vScaled, scaleNds) :=
+    if scaleIsOne then
+      (nvNorm, vNorm, [])
+    else
+      let vScale := nvNorm
+      let vScOut := nvNorm + 1
+      let scaleConstNd : IRNode CoreOp := {
+        name := s!"{baseName}_scale_c"
+        op := .const (.fp16 (tensorValToFp16Bytes scaleTv))
+        inputs := #[]
+        outputs := #[(vScale, { shape := paramShape, dtype := .fp16 })]
+      }
+      let scaleNd : IRNode CoreOp := {
+        name := if biasIsZero then baseName else s!"{baseName}_scale"
+        op := .elemBinary .mul
+        inputs := #[vNorm, vScale]
+        outputs := #[(vScOut, outTy)]
+      }
+      (nvNorm + 2, vScOut, [scaleConstNd, scaleNd])
+  let (nvOut, vOut, biasNds) :=
+    if biasIsZero then
+      (nvScaled, vScaled, [])
+    else
+      let vBias := nvScaled
+      let vBiOut := nvScaled + 1
+      let biasConstNd : IRNode CoreOp := {
+        name := s!"{baseName}_bias_c"
+        op := .const (.fp16 (tensorValToFp16Bytes biasTv))
+        inputs := #[]
+        outputs := #[(vBias, { shape := paramShape, dtype := .fp16 })]
+      }
+      let biasNd : IRNode CoreOp := {
+        name := baseName
+        op := .elemBinary .add
+        inputs := #[vScaled, vBias]
+        outputs := #[(vBiOut, outTy)]
+      }
+      (nvScaled + 2, vBiOut, [biasConstNd, biasNd])
+  pure ({ st with nextVid := nvOut, mp := (outName, vOut, xShape, false) :: st.mp },
+    normNds ++ scaleNds ++ biasNds)
 
 /-- Fast-path H-axis nearest-neighbor replication (`c * h ≤ 1024`, `factor ≥ 2`):
     `[1, c, h, w] → reshape [1, c * h, 1, w] → concat(axis=2, factor copies) [1, c * h, factor, w]
@@ -7116,8 +7144,13 @@ def fuseConvActBitExactCore (g : SSAGraph CoreOp) : SSAGraph CoreOp × Nat :=
   let (g', fused) := applyRewritesCounted (g.nodes.size + 1) [ruleFuseConvActBitExact] g
   (dce g', fused)
 
-/-- View-simplification fuel fixed for `compileOnnxBytes`. -/
-def compileOnnxViewFuel : Nat := 4
+/-- Maximum view-simplification fuel constant (and default for direct callers). -/
+def compileOnnxViewFuel : Nat := 256
+
+/-- Bounded view-simplification fuel for `compileOnnxBytes` as a function of graph size,
+    large enough to cancel multi-block double transposes while staying tightly bounded. -/
+def compileOnnxViewFuelFor (g : SSAGraph CoreOp) : Nat :=
+  Nat.max 4 (Nat.min compileOnnxViewFuel (2 * g.nodes.size))
 
 /-- Compile raw self-contained static-shape FP16 `.onnx` bytes into a semantically sealed
     `VerifiedUnifiedChain` certificate.
@@ -7133,7 +7166,8 @@ def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
   let g0 ← lowerOnnxToCore model opts.target
   let gLift := layoutLiftCore g0
   let g1 := (fuseConvActBitExactCore gLift).1
-  let g2 := viewSimplify (dce g1) compileOnnxViewFuel
+  let gDce := dce g1
+  let g2 := viewSimplify gDce (compileOnnxViewFuelFor gDce)
   let g3 := (fuseMatmulTransposeBitExactLoop (g2.nodes.size + 1) g2 0).1
   let aneProg ← lowerCoreToAne g3 {
     placement := opts.placement

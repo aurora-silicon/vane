@@ -537,26 +537,48 @@ def sliceAllStages (prog : AneProgram) (bounds : Array Nat) (dm? : Option DagMet
 -- Cut Selection: Optimal Bisection & Exact DP K-Way Partitioning
 -- ============================================================================
 
-/-- Check validity of a single interval `[lo, hi)` using precomputed `DagMeta`, returning
-    `some (inCount, outCount, outBytes)` if valid (`1 <= inCount <= 3`, `outCount >= 1`,
-    final node is live output, packed output surface fits, and cut boundaries respect atomic ops). -/
-private def evalInterval (prog : AneProgram) (dm : DagMeta) (lo hi : Nat) :
-    Option (Nat × Nat × Nat) := Id.run do
+/-- Fast dense lookup arrays derived from `DagMeta` for O(1) cut evaluation inside bisection. -/
+private structure FastCutTables where
+  prodOf : Array (Option Nat)
+  isStatic : Array Bool
+  vidBytes : Array Nat
+
+private def buildFastCutTables (prog : AneProgram) (dm : DagMeta) : FastCutTables := Id.run do
+  let mut maxVid : Nat := 0
+  for (vid, _, _) in prog.graph.inputs do
+    if vid + 1 > maxVid then maxVid := vid + 1
+  for ov in dm.nodeOutVid do
+    if ov + 1 > maxVid then maxVid := ov + 1
+  let mut prodOf : Array (Option Nat) := Array.replicate maxVid none
+  let mut isStatic : Array Bool := Array.replicate maxVid false
+  let mut vidBytes : Array Nat := Array.replicate maxVid 0
+  for (vid, sh) in dm.vidShape do
+    if vid < maxVid then
+      vidBytes := vidBytes.set! vid (alignedSurfaceBytes4D sh)
+  for (vid, pIdx) in dm.vidProdNode do
+    if vid < maxVid then
+      prodOf := prodOf.set! vid (some pIdx)
+  for (sv, _) in prog.staticConsts do
+    if sv < maxVid then
+      isStatic := isStatic.set! sv true
+  return { prodOf := prodOf, isStatic := isStatic, vidBytes := vidBytes }
+
+private def evalIntervalFast (prog : AneProgram) (dm : DagMeta) (ft : FastCutTables)
+    (lo hi : Nat) : Option (Nat × Nat × Nat) := Id.run do
   if lo >= hi || hi > dm.n then return none
   if lo > 0 && !isCutAllowedByAtomicOps prog lo then return none
   if hi < dm.n && !isCutAllowedByAtomicOps prog hi then return none
-  -- Final node must be a live output of `[lo, hi)` (otherwise MemoryPlan rejects dead tail)
   if dm.maxCons[hi - 1]! < hi then return none
 
   let mut rtInVids : Array ValueId := #[]
   let mut hasStaticIn : Bool := false
   for ni in [lo : hi] do
     for iv in prog.graph.nodes[ni]!.inputs do
-      let inSlice := match lookupAssoc dm.vidProdNode iv with
+      let inSlice := match ft.prodOf.getD iv none with
         | some pIdx => lo <= pIdx && pIdx < hi
         | none => false
       if !inSlice then
-        if isStaticInputVid prog iv then
+        if ft.isStatic.getD iv false then
           hasStaticIn := true
         else if !rtInVids.contains iv then
           rtInVids := rtInVids.push iv
@@ -577,37 +599,94 @@ private def evalInterval (prog : AneProgram) (dm : DagMeta) (lo hi : Nat) :
   if outCount == 0 || !packedOutBytesFitSurface outBytes then return none
   return some (physIn, outCount, outBytes)
 
-/-- Compute total aligned FP16 tensor bytes crossing `cut` from `[lo, cut)` into `[cut, hi)`. -/
-private def crossCutBytes (prog : AneProgram) (dm : DagMeta) (lo cut hi : Nat) : Nat := Id.run do
-  let mut seen : Array ValueId := #[]
-  let mut bytes : Nat := 0
+/-- Compute total aligned FP16 tensor bytes crossing `cut` from `[lo, cut)` (including all live
+    outputs of `[lo, cut)` plus any non-static prior/graph-input tensors consumed on BOTH sides
+    of `cut`, so cutting right after a tiny consumer of a large prior activation is not rewarded). -/
+private def crossCutBytesFast (prog : AneProgram) (ft : FastCutTables)
+    (lo cut hi leftOutBytes : Nat) : Nat := Id.run do
+  let mut usedLeftPrior : Array ValueId := #[]
+  for ni in [lo : cut] do
+    for iv in prog.graph.nodes[ni]!.inputs do
+      if !ft.isStatic.getD iv false then
+        let isPrior := match ft.prodOf.getD iv none with
+          | some pIdx => pIdx < lo
+          | none => true
+        if isPrior && !usedLeftPrior.contains iv then
+          usedLeftPrior := usedLeftPrior.push iv
+  if usedLeftPrior.isEmpty then
+    return leftOutBytes
+  let mut seenShared : Array ValueId := #[]
+  let mut sharedBytes : Nat := 0
   for ci in [cut : hi] do
     for iv in prog.graph.nodes[ci]!.inputs do
-      if let some pIdx := lookupAssoc dm.vidProdNode iv then
-        if lo <= pIdx && pIdx < cut && !seen.contains iv then
-          seen := seen.push iv
-          bytes := bytes + dm.nodeOutBytes[pIdx]!
-  return bytes
+      if usedLeftPrior.contains iv && !seenShared.contains iv then
+        seenShared := seenShared.push iv
+        sharedBytes := sharedBytes + ft.vidBytes.getD iv 0
+  return leftOutBytes + sharedBytes
 
-private def chooseBestBisectCutWithMeta (prog : AneProgram) (dm : DagMeta) (lo hi : Nat) :
-    Option Nat := Id.run do
+private def evalCutCandidate (prog : AneProgram) (dm : DagMeta) (ft : FastCutTables)
+    (lo hi cut : Nat) (best? : Option (Nat × Nat × Nat)) : Option (Nat × Nat × Nat) :=
+  if isCutAllowedByAtomicOps prog cut && dm.maxCons[cut - 1]! >= cut then
+    match evalIntervalFast prog dm ft lo cut, evalIntervalFast prog dm ft cut hi with
+    | some (_, _, leftOutBytes), some _ =>
+      let cBytes := crossCutBytesFast prog ft lo cut hi leftOutBytes
+      let leftLen := cut - lo
+      let rightLen := hi - cut
+      let imbal := if leftLen >= rightLen then leftLen - rightLen else rightLen - leftLen
+      let isBetter := match best? with
+        | none => true
+        | some (_, bBytes, bImbal) =>
+          cBytes < bBytes || (cBytes == bBytes && imbal < bImbal)
+      if isBetter then some (cut, cBytes, imbal) else best?
+    | _, _ => best?
+  else
+    best?
+
+private def chooseBestBisectCutWithCap (prog : AneProgram) (dm : DagMeta) (ft : FastCutTables)
+    (lo hi : Nat) (taskCap? : Option Nat := none) : Option Nat := Id.run do
   if hi <= lo + 1 || hi > dm.n then
     return none
-  let mut best? : Option (Nat × Nat × Nat) := none  -- (cut, cutBytes, imbalance)
-  for cut in [lo + 1 : hi] do
-    if isCutAllowedByAtomicOps prog cut then
-      if (evalInterval prog dm lo cut).isSome && (evalInterval prog dm cut hi).isSome then
-        let cBytes := crossCutBytes prog dm lo cut hi
-        let leftLen := cut - lo
-        let rightLen := hi - cut
-        let imbal := if leftLen >= rightLen then leftLen - rightLen else rightLen - leftLen
-        let isBetter := match best? with
-          | none => true
-          | some (_, bBytes, bImbal) =>
-            cBytes < bBytes || (cBytes == bBytes && imbal < bImbal)
-        if isBetter then
-          best? := some (cut, cBytes, imbal)
+  if dm.maxCons[hi - 1]! < hi then
+    return none
+  let len := hi - lo
+  let margin := max 1 (len / 4)
+  let balLo := lo + margin
+  let balHi := hi - margin
+  -- Tier 1: When `len` exceeds the per-stage task cap, align the cut with the minimum stage
+  -- count `k = ceil(len / cap)` (`kL = k / 2`, `kR = k - kL`) intersected with the balanced
+  -- window `[balLo, balHi]` so both halves stay balanced and achieve minimum stage count.
+  if let some cap := taskCap? then
+    if cap > 0 && len > cap then
+      let k := (len + cap - 1) / cap
+      let kL := k / 2
+      let kR := k - kL
+      let capLo := max (lo + 1) (hi - kR * cap)
+      let capHi := min (hi - 1) (lo + kL * cap)
+      let wLo := max balLo capLo
+      let wHi := min balHi capHi
+      if wLo <= wHi then
+        let mut bestCap? : Option (Nat × Nat × Nat) := none
+        for cut in [wLo : wHi + 1] do
+          bestCap? := evalCutCandidate prog dm ft lo hi cut bestCap?
+        if let some (c, _, _) := bestCap? then
+          return some c
+  -- Tier 2: Prefer balanced cuts inside `[lo + max 1 (len/4), hi - max 1 (len/4)]` to prevent
+  -- degenerate 1-node/tail splits.
+  let mut best? : Option (Nat × Nat × Nat) := none
+  for cut in [balLo : balHi + 1] do
+    best? := evalCutCandidate prog dm ft lo hi cut best?
+  if let some (c, _, _) := best? then
+    return some c
+  -- Tier 3: Fallback to the outer ranges only when no valid cut exists inside the balanced window.
+  for cut in [lo + 1 : balLo] do
+    best? := evalCutCandidate prog dm ft lo hi cut best?
+  for cut in [balHi + 1 : hi] do
+    best? := evalCutCandidate prog dm ft lo hi cut best?
   return best?.map fun (c, _, _) => c
+
+private def chooseBestBisectCutWithMeta (prog : AneProgram) (dm : DagMeta) (lo hi : Nat) :
+    Option Nat :=
+  chooseBestBisectCutWithCap prog dm (buildFastCutTables prog dm) lo hi none
 
 /-- Choose the lowest-byte-volume valid bisection cut `cut ∈ (lo, hi)` (breaking ties by
     preferring balanced node counts nearest the midpoint `(lo + hi) / 2`).
@@ -958,10 +1037,19 @@ def compilePartitionedAneProgramWithMaxTasks
         | .error pErr =>
           throw s!"monolithic compilation failed ({monoErr}); auto-partition cannot partition graph ({pErr})"
 
-      -- 2. Recursively bisect failing intervals at the lowest-byte-volume valid cut.
+      -- 2. Recursively bisect failing intervals at the lowest-byte-volume valid balanced cut.
       --    Fuel `2 * n` strictly bounds total splits (at most `n - 1` splits + `n` compilations).
+      let ft := buildFastCutTables prog dm
+      let hasAnyConv := prog.graph.nodes.any fun nd =>
+        match nd.op with
+        | .neConv .. => true
+        | _ => false
+      let bisectCap : Nat := match maxTasks? with
+        | none => if hasAnyConv then 255 else 256
+        | some cap => if hasAnyConv && cap > 1 then cap - 1 else cap
       let mut intervals : Array (Nat × Nat) := #[(0, n)]
       let mut cache : Array ((Nat × Nat) × AneProgram × CompiledMachineProgram) := #[]
+      let mut failedIntervals : Array (Nat × Nat) := #[(0, n)]
       let lookupCache := fun (c : Array ((Nat × Nat) × AneProgram × CompiledMachineProgram))
           (iv : Nat × Nat) =>
         (c.find? fun e => e.1 == iv).map Prod.snd
@@ -992,9 +1080,11 @@ def compilePartitionedAneProgramWithMaxTasks
           | .ok (finalAne, cm) =>
             cache := cache.push ((lo, hi), finalAne, cm)
           | .error stageErr =>
+            if !failedIntervals.contains (lo, hi) then
+              failedIntervals := failedIntervals.push (lo, hi)
             if hi - lo <= 1 then
               throw s!"auto-partition: single-node stage [{lo}, {hi}) failed to compile: {stageErr}"
-            match ← chooseBestBisectCut prog lo hi (some dm) with
+            match chooseBestBisectCutWithCap prog dm ft lo hi (some bisectCap) with
             | none =>
               throw s!"auto-partition: no valid cut inside nodes [{lo}, {hi}) satisfies 1..{maxStageInputs} inputs (last error: {stageErr})"
             | some cut =>
@@ -1009,6 +1099,63 @@ def compilePartitionedAneProgramWithMaxTasks
 
       if !done then
         throw s!"auto-partition: exceeded bisection budget for graph of {n} nodes"
+
+      -- 3. Post-bisection adjacent-stage coalescing pass: greedily merge the smallest-task
+      --    adjacent pair `[a, b) + [b, c)` whenever `[a, c)` is valid and compiles cleanly
+      --    within task/L2/surface budgets. Never increases stage count and skips any interval
+      --    already known to fail or exceeding the effective per-stage task cap.
+      let effTaskCap : Nat := maxTasks?.getD 256
+      let ftCoal := ft
+      let coalBudget := 3 * intervals.size + 1
+      for _ in [:coalBudget] do
+        if intervals.size <= 1 then
+          break
+        -- Pick eligible adjacent pair with smallest `(tasksL + tasksR, min tasksL tasksR)`.
+        let mut bestPair? : Option (Nat × Nat × Nat × Nat × Nat) := none
+        for idx in [:intervals.size - 1] do
+          let (lo, mid) := intervals[idx]!
+          let (_, hi) := intervals[idx + 1]!
+          if !failedIntervals.contains (lo, hi) then
+            match lookupCache cache (lo, mid), lookupCache cache (mid, hi) with
+            | some (_, cmL), some (_, cmR) =>
+              let tL := cmL.verifySummary.total
+              let tR := cmR.verifySummary.total
+              let estTasks := tL + tR
+              let minSide := min tL tR
+              if estTasks <= effTaskCap && (evalIntervalFast prog dm ftCoal lo hi).isSome then
+                let isBetter := match bestPair? with
+                  | none => true
+                  | some (_, _, _, bSum, bMin) =>
+                    estTasks < bSum || (estTasks == bSum && minSide < bMin)
+                if isBetter then
+                  bestPair? := some (idx, lo, hi, estTasks, minSide)
+            | _, _ => pure ()
+        match bestPair? with
+        | none => break
+        | some (mergeIdx, lo, hi, _, _) =>
+          let mergedAttempt : Except String (AneProgram × CompiledMachineProgram) :=
+            match lookupCache cache (lo, hi) with
+            | some cached => pure cached
+            | none => do
+              let (stageProg, _, _) ← sliceAneStageProgram prog lo hi (computeStageOutputIds prog lo hi) (some dm)
+              let (finalAne, cm) ← compileAneProgram stageProg stripMode allowSequenceWStrip
+              checkStageTaskCap cm maxTasks?
+              pure (finalAne, cm)
+          match mergedAttempt with
+          | .ok (finalAne, cm) =>
+            if (lookupCache cache (lo, hi)).isNone then
+              cache := cache.push ((lo, hi), finalAne, cm)
+            let mut nextIntervals : Array (Nat × Nat) := Array.mkEmpty (intervals.size - 1)
+            for j in [:intervals.size] do
+              if j == mergeIdx then
+                nextIntervals := nextIntervals.push (lo, hi)
+              else if j == mergeIdx + 1 then
+                pure ()
+              else
+                nextIntervals := nextIntervals.push intervals[j]!
+            intervals := nextIntervals
+          | .error _ =>
+            failedIntervals := failedIntervals.push (lo, hi)
 
       -- Assemble final wired `PartitionedProgram` from cached compiled stages
       let mut bounds : Array Nat := #[0]

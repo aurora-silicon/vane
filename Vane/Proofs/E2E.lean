@@ -285,15 +285,15 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
   generalize hg1Eq : (fuseConvActBitExactCore gLift).1 = g1 at hLowerAne
   have hwf1 : WellFormed g1 := by rw [← hg1Eq]; exact wellFormed_fuseConvActBitExactCore gLift hwfLift
   have hwfDce : WellFormed (dce g1) := Vane.Proofs.wellFormed_dce g1 hwf1
-  let g2 : SSAGraph CoreOp := viewSimplify (dce g1) compileOnnxViewFuel
+  let g2 : SSAGraph CoreOp := viewSimplify (dce g1) (compileOnnxViewFuelFor (dce g1))
   have hwf2 : WellFormed g2 :=
-    (Vane.Proofs.evalGraph_viewSimplify coreFp16QuantSem coreFp16QuantSem_viewLaw compileOnnxViewFuel).1 (dce g1) hwfDce
+    (Vane.Proofs.evalGraph_viewSimplify coreFp16QuantSem coreFp16QuantSem_viewLaw (compileOnnxViewFuelFor (dce g1))).1 (dce g1) hwfDce
   let g3 : SSAGraph CoreOp := (fuseMatmulTransposeBitExactLoop (g2.nodes.size + 1) g2 0).1
   have hwf3 : WellFormed g3 :=
     Vane.Proofs.fuseMatmulTransposeBitExactLoop_wf (g2.nodes.size + 1) g2 0 hwf2
   have hG3In : g3.inputs = g0Def.inputs :=
     (Vane.Proofs.fuseMatmulTransposeBitExactLoop_inputs (g2.nodes.size + 1) g2 0 hwf2).trans
-      ((viewSimplify_inputs (dce g1) compileOnnxViewFuel).trans
+      ((viewSimplify_inputs (dce g1) (compileOnnxViewFuelFor (dce g1))).trans
         ((show g1.inputs = gLift.inputs from by rw [← hg1Eq]; exact fuseConvActBitExactCore_inputs gLift).trans
           (Vane.Proofs.layoutLiftCore_inputs g0Def)))
   have hCore : MultiCoreDagGraph g3 := lowerCoreToAne_strict_multiCoreDag g3 _ aneProg hLowerAne
@@ -480,7 +480,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       Vane.Proofs.evalGraph_dce onnxCoreQuantSem g1 hwf1 (liftFp16Env env0) _ hG1
     have hG2 : evalGraphOutputs onnxCoreQuantSem g2 (liftFp16Env env0) =
         some (ysCore.map liftFp16Tensor) :=
-      (Vane.Proofs.evalGraph_viewSimplify onnxCoreQuantSem onnxCoreQuantSem_viewLaw compileOnnxViewFuel).2
+      (Vane.Proofs.evalGraph_viewSimplify onnxCoreQuantSem onnxCoreQuantSem_viewLaw (compileOnnxViewFuelFor (dce g1))).2
         (dce g1) hwfDce (liftFp16Env env0) _ hDce
     exact fuseMatmulTransposeBitExactLoop_bitExact_onnxCoreQuantSem (g2.nodes.size + 1) g2 0 hwf2
       (liftFp16Env env0) _ hG2
@@ -520,7 +520,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         Vane.Proofs.evalGraph_dce coreFp16QuantSem g1 hwf1 (liftFp16Env env0) _ hG1
       have hG2 : evalGraphOutputs coreFp16QuantSem g2 (liftFp16Env env0) =
           some (ysCore.map liftFp16Tensor) :=
-        (Vane.Proofs.evalGraph_viewSimplify coreFp16QuantSem coreFp16QuantSem_viewLaw compileOnnxViewFuel).2
+        (Vane.Proofs.evalGraph_viewSimplify coreFp16QuantSem coreFp16QuantSem_viewLaw (compileOnnxViewFuelFor (dce g1))).2
           (dce g1) hwfDce (liftFp16Env env0) _ hDce
       exact Vane.Proofs.fuseMatmulTransposeBitExactLoop_bitExact_coreFp16QuantSem (g2.nodes.size + 1) g2 0 hwf2
         (liftFp16Env env0) _ hG2

@@ -571,11 +571,342 @@ def TrChunkRel {α : Type} (off endOff d s : Nat) (t4 tTr : TensorVal α) : Prop
     (h2 : (off + ci) * s + si < shapeProd t4.shape),
     tTr.data ⟨si * (endOff - off) + ci, h1⟩ = t4.data ⟨(off + ci) * s + si, h2⟩
 
+/-- Exact 4D tokens-first `[1, s, a, b]` view of contiguous channel slice `[off, off + a * b)`
+    of channels-first `[1, f, 1, s]` tensor `tCF`:
+    `t4[0, si, ai, bi] = tCF[0, off + ai * b + bi, 0, si]`. -/
+def QkvViewRel {α : Type} (s f off a b : Nat) (tCF t4 : TensorVal α) : Prop :=
+  0 < s ∧ 0 < f ∧ 0 < a ∧ 0 < b ∧ off + a * b ≤ f ∧
+  tCF.shape = [1, f, 1, s] ∧
+  t4.shape = [1, s, a, b] ∧
+  ∀ (si ai bi : Nat) (_hsi : si < s) (_hai : ai < a) (_hbi : bi < b)
+    (h1 : (si * a + ai) * b + bi < shapeProd t4.shape)
+    (h2 : (off + (ai * b + bi)) * s + si < shapeProd tCF.shape),
+    t4.data ⟨(si * a + ai) * b + bi, h1⟩ = tCF.data ⟨(off + (ai * b + bi)) * s + si, h2⟩
+
+/-- Exact `[1, c, w, s]` → `[1, c, s, w]` (`perm = #[0, 1, 3, 2]`) transpose relation. -/
+def Tr0132Rel {α : Type} (c w s : Nat) (tSrc tTr : TensorVal α) : Prop :=
+  0 < c ∧ 0 < w ∧ 0 < s ∧
+  tSrc.shape = [1, c, w, s] ∧
+  tTr.shape = [1, c, s, w] ∧
+  ∀ (ci si wi : Nat) (_hci : ci < c) (_hsi : si < s) (_hwi : wi < w)
+    (h1 : (ci * s + si) * w + wi < shapeProd tTr.shape)
+    (h2 : (ci * w + wi) * s + si < shapeProd tSrc.shape),
+    tTr.data ⟨(ci * s + si) * w + wi, h1⟩ = tSrc.data ⟨(ci * w + wi) * s + si, h2⟩
+
+/-- Exact axis-2 slice `[off, endOff)` of `transpose #[0, 1, 3, 2]` of `tSrc : [1, c, w, s]`. -/
+def SliceH2Rel {α : Type} (c w s off endOff : Nat) (tSrc tSl : TensorVal α) : Prop :=
+  0 < c ∧ 0 < w ∧ 0 < s ∧ off < endOff ∧ endOff ≤ s ∧
+  tSrc.shape = [1, c, w, s] ∧
+  tSl.shape = [1, c, endOff - off, w] ∧
+  ∀ (ci ri wi : Nat) (_hci : ci < c) (_hri : ri < endOff - off) (_hwi : wi < w)
+    (h1 : (ci * (endOff - off) + ri) * w + wi < shapeProd tSl.shape)
+    (h2 : (ci * w + wi) * s + (off + ri) < shapeProd tSrc.shape),
+    tSl.data ⟨(ci * (endOff - off) + ri) * w + wi, h1⟩ = tSrc.data ⟨(ci * w + wi) * s + (off + ri), h2⟩
+
+/-- Exact axis-3 slice `[off, endOff)` of `tSrc : [1, c, w, s]` (produced by `transpose #[0, 1, 3, 2]`
+    of a `SliceH2Rel` slice). -/
+def TrHWChunkRel {α : Type} (c w s off endOff : Nat) (tSrc tCh : TensorVal α) : Prop :=
+  0 < c ∧ 0 < w ∧ 0 < s ∧ off < endOff ∧ endOff ≤ s ∧
+  tSrc.shape = [1, c, w, s] ∧
+  tCh.shape = [1, c, w, endOff - off] ∧
+  ∀ (ci wi ri : Nat) (_hci : ci < c) (_hwi : wi < w) (_hri : ri < endOff - off)
+    (h1 : (ci * w + wi) * (endOff - off) + ri < shapeProd tCh.shape)
+    (h2 : (ci * w + wi) * s + (off + ri) < shapeProd tSrc.shape),
+    tCh.data ⟨(ci * w + wi) * (endOff - off) + ri, h1⟩ = tSrc.data ⟨(ci * w + wi) * s + (off + ri), h2⟩
+
 private theorem shapeProd_1_a_b (a b : Nat) : shapeProd [1, a, b] = a * b := by
   simp [shapeProd]
 
 private theorem shapeProd_1_a_1_b (a b : Nat) : shapeProd [1, a, 1, b] = a * b := by
   simp [shapeProd]
+
+private theorem shapeProd_1_a_b_c (a b c : Nat) : shapeProd [1, a, b, c] = a * (b * c) := by
+  simp [shapeProd]
+
+private theorem qkvViewRel_of_sdcf_reshape {α : Type} {s f a b : Nat}
+    {tSD tCF t4 : TensorVal α}
+    (ha : 0 < a) (hb : 0 < b) (hf : f = a * b)
+    (hRel : SDCFRel s f tSD tCF)
+    (hRsh : evalReshape #[1, s, a, b] tSD = some t4) :
+    QkvViewRel s f 0 a b tCF t4 := by
+  obtain ⟨hs, hfPos, htSDSh, htCFSh, hData⟩ := hRel
+  have hProd : shapeProd (#[1, s, a, b] : Array Nat).toList = shapeProd tSD.shape := by
+    rw [htSDSh]; simp [shapeProd, hf]
+  have hPos : (#[1, s, a, b] : Array Nat).all (· > 0) = true := by
+    rw [← Array.all_toList]; simp [hs, ha, hb]
+  unfold evalReshape at hRsh
+  rw [dite_eq_left hProd, ite_eq_left hPos] at hRsh
+  cases hRsh
+  refine ⟨hs, hfPos, ha, hb, by omega, htCFSh, rfl, fun si ai bi hsi hai hbi h1 h2 => ?_⟩
+  dsimp only
+  have hdiLt : ai * b + bi < f := by rw [hf]; exact mul_add_lt_mul hai hbi
+  have hIdxEq : (si * a + ai) * b + bi = si * f + (ai * b + bi) := by
+    rw [hf, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have h2' : si * f + (ai * b + bi) < shapeProd tSD.shape := by
+    rw [← hIdxEq]; exact hProd ▸ h1
+  have hCF := hData si (ai * b + bi) hsi hdiLt (by simpa [Nat.zero_add] using h2) h2'
+  have hL : tSD.data ⟨(si * a + ai) * b + bi, hProd ▸ h1⟩ = tSD.data ⟨si * f + (ai * b + bi), h2'⟩ := by
+    congr 1; apply Fin.ext; exact hIdxEq
+  rw [hL, ← hCF]
+  congr 1; apply Fin.ext; simp
+
+private theorem qkvViewRel_of_reshape {α : Type} {s f off a b h dh : Nat}
+    {tCF tIn tOut : TensorVal α}
+    (hh : 0 < h) (hdh : 0 < dh) (hEq : h * dh = a * b)
+    (hRel : QkvViewRel s f off a b tCF tIn)
+    (hRsh : evalReshape #[1, s, h, dh] tIn = some tOut) :
+    QkvViewRel s f off h dh tCF tOut := by
+  obtain ⟨hs, hfPos, ha, hb, hBound, htCFSh, htInSh, hData⟩ := hRel
+  have hProd : shapeProd (#[1, s, h, dh] : Array Nat).toList = shapeProd tIn.shape := by
+    rw [htInSh]; simp [shapeProd, hEq]
+  have hPos : (#[1, s, h, dh] : Array Nat).all (· > 0) = true := by
+    rw [← Array.all_toList]; simp [hs, hh, hdh]
+  unfold evalReshape at hRsh
+  rw [dite_eq_left hProd, ite_eq_left hPos] at hRsh
+  cases hRsh
+  refine ⟨hs, hfPos, hh, hdh, by omega, htCFSh, rfl, fun si hi ji hsi hhi hji h1 h2 => ?_⟩
+  dsimp only
+  let m := hi * dh + ji
+  have hmLt : m < a * b := by rw [← hEq]; exact mul_add_lt_mul hhi hji
+  let ai := m / b
+  let bi := m % b
+  have hai : ai < a := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hmLt)
+  have hbi : bi < b := Nat.mod_lt m hb
+  have hmEq : ai * b + bi = m := by
+    have := Nat.div_add_mod m b
+    rw [Nat.mul_comm] at this; exact this
+  have hIdxEq : (si * h + hi) * dh + ji = (si * a + ai) * b + bi := by
+    calc (si * h + hi) * dh + ji = si * (h * dh) + m := by
+          rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+      _ = si * (a * b) + (ai * b + bi) := by rw [hEq, hmEq]
+      _ = (si * a + ai) * b + bi := by rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hInLt : (si * a + ai) * b + bi < shapeProd tIn.shape := by
+    rw [← hIdxEq]; exact hProd ▸ h1
+  have hStep := hData si ai bi hsi hai hbi hInLt (by simpa [hmEq] using h2)
+  have hEqData : tIn.data ⟨(si * h + hi) * dh + ji, hProd ▸ h1⟩ = tIn.data ⟨(si * a + ai) * b + bi, hInLt⟩ := by
+    congr 1; apply Fin.ext; exact hIdxEq
+  rw [hEqData, hStep]
+  congr 1; apply Fin.ext; simp [hmEq, m]
+
+private theorem qkvViewRel_of_slice_axis2 {α : Type} {s f off a b idx : Nat}
+    {tCF tIn tSl : TensorVal α}
+    (hidx : idx < a)
+    (hRel : QkvViewRel s f off a b tCF tIn)
+    (hSl : evalSlice #[0, 0, idx, 0] #[1, s, idx + 1, b] #[1, 1, 1, 1] tIn = some tSl) :
+    QkvViewRel s f (off + idx * b) 1 b tCF tSl := by
+  obtain ⟨hs, hfPos, ha, hb, hBound, htCFSh, htInSh, hData⟩ := hRel
+  have hOffBound : off + idx * b + 1 * b ≤ f := by
+    have h1 : (idx + 1) * b ≤ a * b := Nat.mul_le_mul_right b hidx
+    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+  cases tIn with | mk shIn dataIn =>
+  dsimp only at htInSh hData; subst htInSh
+  have hVal : validSliceParams [1, s, a, b] #[0, 0, idx, 0] #[1, s, idx + 1, b] #[1, 1, 1, 1] = true := by
+    unfold validSliceParams
+    have hR : List.range ([1, s, a, b] : List Nat).length = [0, 1, 2, 3] := rfl
+    rw [hR]; simp [hs, hb]; omega
+  have hPos : ([1, s, a, b] : List Nat).all (· > 0) = true := by simp [hs, ha, hb]
+  have hNPos : 0 < shapeProd [1, s, a, b] := by
+    rw [shapeProd_1_a_b_c]; exact Nat.mul_pos hs (Nat.mul_pos ha hb)
+  have hOutSh : sliceShape [1, s, a, b] #[0, 0, idx, 0] #[1, s, idx + 1, b] #[1, 1, 1, 1] = [1, s, 1, b] := by
+    unfold sliceShape
+    have hR : List.range ([1, s, a, b] : List Nat).length = [0, 1, 2, 3] := rfl
+    rw [hR]
+    simp only [List.map_cons, List.map_nil, sliceAxisDim]
+    have h1 : ¬ (s ≤ 0) := by omega
+    have h2 : ¬ (idx + 1 ≤ idx) := by omega
+    have h3 : ¬ (b ≤ 0) := by omega
+    simp [h1, h2, h3]
+  unfold evalSlice at hSl
+  rw [ite_eq_left (by rw [hVal, hPos]; rfl), dite_eq_left hNPos] at hSl
+  cases hSl
+  refine ⟨hs, hfPos, Nat.zero_lt_one, hb, hOffBound, htCFSh, hOutSh, fun si ai bi hsi hai hbi h1 h2 => ?_⟩
+  have hai0 : ai = 0 := by omega
+  subst hai0
+  dsimp only
+  have hIdxLt : (si * 1 + 0) * b + bi < s * b := by simpa using mul_add_lt_mul hsi hbi
+  have hUnf : unflatten (sliceShape [1, s, a, b] #[0, 0, idx, 0] #[1, s, idx + 1, b] #[1, 1, 1, 1]) ((si * 1 + 0) * b + bi) =
+      [0, si, 0, bi] := by
+    rw [hOutSh]
+    simp only [unflatten, shapeProd, Nat.mul_one, Nat.one_mul, Nat.add_zero]
+    rw [Nat.div_eq_of_lt (by simpa using hIdxLt), Nat.mod_eq_of_lt (by simpa using hIdxLt),
+        mul_add_div hbi, mul_add_mod hbi,
+        Nat.div_eq_of_lt hbi, Nat.mod_eq_of_lt hbi, Nat.div_one]
+  rw [hUnf]
+  have hInC : ((List.range ([1, s, a, b] : List Nat).length).map fun i =>
+      (#[0, 0, idx, 0] : Array Nat).getD i 0 +
+        ([0, si, 0, bi] : List Nat).getD i 0 * (#[1, 1, 1, 1] : Array Nat).getD i 0) =
+      [0, si, idx, bi] := by
+    have hR : List.range 4 = [0, 1, 2, 3] := rfl
+    change ((List.range 4).map _) = _
+    rw [hR]; simp
+  rw [hInC]
+  have hFl : flatIndex [1, s, a, b] [0, si, idx, bi] = (si * a + idx) * b + bi := by
+    simp [flatIndex, shapeProd, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hFlLt : flatIndex [1, s, a, b] [0, si, idx, bi] < shapeProd [1, s, a, b] := by
+    rw [hFl, shapeProd_1_a_b_c]
+    have h1' : (si * a + idx) * b + bi = si * (a * b) + (idx * b + bi) := by
+      rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+    rw [h1']; exact mul_add_lt_mul hsi (mul_add_lt_mul hidx hbi)
+  rw [dite_eq_left hFlLt]
+  have hOffEq : off + (idx * b + bi) = off + idx * b + (0 * b + bi) := by omega
+  have hStep := hData si idx bi hsi hidx hbi (hFl ▸ hFlLt) (by simpa [hOffEq] using h2)
+  have hDataEq : dataIn ⟨flatIndex [1, s, a, b] [0, si, idx, bi], hFlLt⟩ =
+      dataIn ⟨(si * a + idx) * b + bi, hFl ▸ hFlLt⟩ := by
+    congr 1; apply Fin.ext; exact hFl
+  rw [hDataEq, hStep]
+  congr 1; apply Fin.ext; dsimp only; rw [hOffEq]
+
+private theorem evalQkvCFExtract_eq_transpose0213 {α : Type} {s f off h dh : Nat}
+    {tCF tIn tOrigOut : TensorVal α}
+    (hRel : QkvViewRel s f off h dh tCF tIn)
+    (hTrOrig : evalTranspose #[0, 2, 1, 3] tIn = some tOrigOut) :
+    ∃ tSl tRsh,
+      evalSlice #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1] tCF = some tSl ∧
+      tSl.shape = [1, h * dh, 1, s] ∧
+      evalReshape #[1, h, dh, s] tSl = some tRsh ∧
+      tRsh.shape = [1, h, dh, s] ∧
+      evalTranspose #[0, 1, 3, 2] tRsh = some tOrigOut := by
+  obtain ⟨hs, hfPos, hh, hdh, hBound, htCFSh, htInSh, hData⟩ := hRel
+  have hdKPos : 0 < h * dh := Nat.mul_pos hh hdh
+  have hValSl : validSliceParams [1, f, 1, s] #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1] = true := by
+    unfold validSliceParams
+    have hR : List.range ([1, f, 1, s] : List Nat).length = [0, 1, 2, 3] := rfl
+    rw [hR]; simp [hs, hBound]; omega
+  have hPosCF : ([1, f, 1, s] : List Nat).all (· > 0) = true := by simp [hfPos, hs]
+  have hNPosCF : 0 < shapeProd [1, f, 1, s] := by simp [shapeProd]; exact Nat.mul_pos hfPos hs
+  have hSlSh : sliceShape [1, f, 1, s] #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1] = [1, h * dh, 1, s] := by
+    unfold sliceShape
+    have hR : List.range ([1, f, 1, s] : List Nat).length = [0, 1, 2, 3] := rfl
+    rw [hR]; simp only [List.map_cons, List.map_nil, sliceAxisDim]
+    have h1 : ¬ (off + h * dh ≤ off) := by omega
+    have h2 : ¬ (s ≤ 0) := by omega
+    simp [h1, h2]
+  have hEvSl : ∃ tSl, evalSlice #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1] tCF = some tSl ∧
+      tSl.shape = [1, h * dh, 1, s] ∧
+      ∀ (ci si : Nat) (_hci : ci < h * dh) (_hsi : si < s)
+        (h1 : ci * s + si < shapeProd tSl.shape) (h2 : (off + ci) * s + si < shapeProd tCF.shape),
+        tSl.data ⟨ci * s + si, h1⟩ = tCF.data ⟨(off + ci) * s + si, h2⟩ := by
+    cases tCF with | mk shCF dataCF =>
+    dsimp only at htCFSh; subst htCFSh
+    unfold evalSlice
+    rw [ite_eq_left (by rw [hValSl, hPosCF]; rfl), dite_eq_left hNPosCF]
+    refine ⟨_, rfl, hSlSh, fun ci si hci hsi h1 h2 => ?_⟩
+    dsimp only
+    have hIdxLt : ci * s + si < (h * dh) * s := mul_add_lt_mul hci hsi
+    have hUnf : unflatten (sliceShape [1, f, 1, s] #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1]) (ci * s + si) =
+        [0, ci, 0, si] := by
+      rw [hSlSh]
+      simp only [unflatten, shapeProd, Nat.mul_one, Nat.one_mul]
+      rw [Nat.div_eq_of_lt hIdxLt, Nat.mod_eq_of_lt hIdxLt,
+          mul_add_div hsi, mul_add_mod hsi, Nat.div_eq_of_lt hsi, Nat.mod_eq_of_lt hsi, Nat.div_one]
+    rw [hUnf]
+    have hInC : ((List.range ([1, f, 1, s] : List Nat).length).map fun i =>
+        (#[0, off, 0, 0] : Array Nat).getD i 0 +
+          ([0, ci, 0, si] : List Nat).getD i 0 * (#[1, 1, 1, 1] : Array Nat).getD i 0) =
+        [0, off + ci, 0, si] := by
+      have hR : List.range 4 = [0, 1, 2, 3] := rfl
+      change ((List.range 4).map _) = _
+      rw [hR]; simp
+    rw [hInC]
+    have hFl : flatIndex [1, f, 1, s] [0, off + ci, 0, si] = (off + ci) * s + si := by
+      simp [flatIndex, shapeProd]
+    have hFlLt : flatIndex [1, f, 1, s] [0, off + ci, 0, si] < shapeProd [1, f, 1, s] := by
+      rw [hFl]; simp [shapeProd]; exact mul_add_lt_mul (by omega) hsi
+    rw [dite_eq_left hFlLt]; congr 1; apply Fin.ext; exact hFl
+  obtain ⟨tSl, hSlEq, hSlShEq, hSlData⟩ := hEvSl
+  have hRshProd : shapeProd (#[1, h, dh, s] : Array Nat).toList = shapeProd tSl.shape := by
+    rw [hSlShEq]; simp [shapeProd, Nat.mul_assoc]
+  have hRshPos : (#[1, h, dh, s] : Array Nat).all (· > 0) = true := by
+    rw [← Array.all_toList]; simp [hh, hdh, hs]
+  let tRsh : TensorVal α := {
+    shape := [1, h, dh, s]
+    data := fun idx => tSl.data ⟨idx.val, hRshProd ▸ idx.isLt⟩
+  }
+  have hEvRsh : evalReshape #[1, h, dh, s] tSl = some tRsh := by
+    unfold evalReshape; rw [dite_eq_left hRshProd, ite_eq_left hRshPos]
+  have hPermCF : isValidPerm #[0, 1, 3, 2] = true := by
+    unfold isValidPerm; rw [← Array.all_toList]; rfl
+  have hInvCF : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
+  have hPosRsh : ([1, h, dh, s] : List Nat).all (· > 0) = true := by simp [hh, hdh, hs]
+  have hNPosRsh : 0 < shapeProd [1, h, dh, s] := by
+    rw [shapeProd_1_a_b_c]; exact Nat.mul_pos hh (Nat.mul_pos hdh hs)
+  have hOutShCF : transposeShape [1, h, dh, s] #[0, 1, 3, 2] = [1, h, s, dh] := by
+    simp [transposeShape]
+  have hPermOrig : isValidPerm #[0, 2, 1, 3] = true := by
+    unfold isValidPerm; rw [← Array.all_toList]; rfl
+  have hInvOrig : invPerm #[0, 2, 1, 3] = #[0, 2, 1, 3] := by decide
+  have hPosIn : ([1, s, h, dh] : List Nat).all (· > 0) = true := by simp [hs, hh, hdh]
+  have hNPosIn : 0 < shapeProd [1, s, h, dh] := by
+    rw [shapeProd_1_a_b_c]; exact Nat.mul_pos hs (Nat.mul_pos hh hdh)
+  have hOutShOrig : transposeShape [1, s, h, dh] #[0, 2, 1, 3] = [1, h, s, dh] := by
+    simp [transposeShape]
+  cases tIn with | mk shIn dataIn =>
+  dsimp only at htInSh hData; subst htInSh
+  unfold evalTranspose at hTrOrig
+  rw [ite_eq_left (by rw [hPermOrig, hPosIn]; rfl), dite_eq_left hNPosIn] at hTrOrig
+  cases hTrOrig
+  refine ⟨tSl, tRsh, hSlEq, hSlShEq, hEvRsh, rfl, ?_⟩
+  unfold evalTranspose
+  rw [ite_eq_left (by rw [hPermCF, hPosRsh]; rfl), dite_eq_left hNPosRsh]
+  congr 1
+  have hShEq : transposeShape [1, h, dh, s] #[0, 1, 3, 2] = transposeShape [1, s, h, dh] #[0, 2, 1, 3] := by
+    rw [hOutShCF, hOutShOrig]
+  apply tensorVal_ext hShEq
+  intro idx hIdxCF hIdxOrig
+  dsimp only
+  have hIdxLt : idx < h * (s * dh) := by
+    rw [hOutShCF, shapeProd_1_a_b_c] at hIdxCF; exact hIdxCF
+  let hi := idx / (s * dh)
+  let rem := idx % (s * dh)
+  let si := rem / dh
+  let ji := rem % dh
+  have hhi : hi < h := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hIdxLt)
+  have hrem : rem < s * dh := Nat.mod_lt idx (Nat.mul_pos hs hdh)
+  have hsi : si < s := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hrem)
+  have hji : ji < dh := Nat.mod_lt rem hdh
+  have hUnf : unflatten [1, h, s, dh] idx = [0, hi, si, ji] := by
+    simp only [unflatten, shapeProd, Nat.mul_one]
+    rw [Nat.div_eq_of_lt hIdxLt, Nat.mod_eq_of_lt hIdxLt, Nat.div_one]
+  have hUnfCF : unflatten (transposeShape tRsh.shape #[0, 1, 3, 2]) idx = [0, hi, si, ji] := by
+    change unflatten (transposeShape [1, h, dh, s] #[0, 1, 3, 2]) idx = [0, hi, si, ji]
+    rw [hOutShCF]; exact hUnf
+  have hUnfOrig : unflatten (transposeShape [1, s, h, dh] #[0, 2, 1, 3]) idx = [0, hi, si, ji] := by
+    rw [hOutShOrig]; exact hUnf
+  rw [hUnfCF, hUnfOrig, hInvCF, hInvOrig]
+  have hInCF : ((List.range tRsh.shape.length).map fun a =>
+      ([0, hi, si, ji] : List Nat).getD ((#[0, 1, 3, 2] : Array Nat).getD a 0) 0) = [0, hi, ji, si] := rfl
+  have hInOrig : ((List.range ([1, s, h, dh] : List Nat).length).map fun a =>
+      ([0, hi, si, ji] : List Nat).getD ((#[0, 2, 1, 3] : Array Nat).getD a 0) 0) = [0, si, hi, ji] := rfl
+  rw [hInCF, hInOrig]
+  have hFlCF : flatIndex tRsh.shape [0, hi, ji, si] = (hi * dh + ji) * s + si := by
+    change flatIndex [1, h, dh, s] [0, hi, ji, si] = _
+    simp [flatIndex, shapeProd, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hFlOrig : flatIndex [1, s, h, dh] [0, si, hi, ji] = (si * h + hi) * dh + ji := by
+    simp [flatIndex, shapeProd, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hciLt : hi * dh + ji < h * dh := mul_add_lt_mul hhi hji
+  have hFlCFLt : flatIndex tRsh.shape [0, hi, ji, si] < shapeProd tRsh.shape := by
+    rw [hFlCF]; change (hi * dh + ji) * s + si < shapeProd [1, h, dh, s]
+    rw [shapeProd_1_a_b_c, ← Nat.mul_assoc]; exact mul_add_lt_mul hciLt hsi
+  have hFlOrigLt : flatIndex [1, s, h, dh] [0, si, hi, ji] < shapeProd [1, s, h, dh] := by
+    rw [hFlOrig, shapeProd_1_a_b_c]
+    rw [show (si * h + hi) * dh + ji = si * (h * dh) + (hi * dh + ji) by
+      rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]]
+    exact mul_add_lt_mul hsi hciLt
+  rw [dite_eq_left hFlCFLt, dite_eq_left hFlOrigLt]
+  dsimp only [tRsh]
+  have hSlLt : (hi * dh + ji) * s + si < shapeProd tSl.shape := by
+    rw [hSlShEq]; simp [shapeProd]; exact mul_add_lt_mul hciLt hsi
+  have hCFLt : (off + (hi * dh + ji)) * s + si < shapeProd tCF.shape := by
+    rw [htCFSh]; simp [shapeProd]; exact mul_add_lt_mul (by omega) hsi
+  have h1 := hSlData (hi * dh + ji) si hciLt hsi hSlLt hCFLt
+  have h2 := hData si hi ji hsi hhi hji (hFlOrig ▸ hFlOrigLt) hCFLt
+  have hL : tSl.data ⟨flatIndex [1, h, dh, s] [0, hi, ji, si], hRshProd ▸ hFlCFLt⟩ =
+      tSl.data ⟨(hi * dh + ji) * s + si, hSlLt⟩ := by
+    congr 1; apply Fin.ext; exact hFlCF
+  have hR : dataIn ⟨flatIndex [1, s, h, dh] [0, si, hi, ji], hFlOrigLt⟩ =
+      dataIn ⟨(si * h + hi) * dh + ji, hFlOrig ▸ hFlOrigLt⟩ := by
+    congr 1; apply Fin.ext; exact hFlOrig
+  rw [hL, h1, hR, h2]
 
 private theorem evalTranspose_0321_rel {α : Type} {d s : Nat} (hd : 0 < d) (hs : 0 < s)
     (t : TensorVal α) (hsh : t.shape = [1, d, 1, s]) :
@@ -881,6 +1212,297 @@ private theorem evalConcat_w3_contigTrChunks {α : Type} {d s : Nat} {t4 : Tenso
   have h2' : (off' + (di - off')) * s + si < shapeProd t4.shape := by rwa [hArg2]
   rw [hSrcData si (di - off') hsi (by omega) (hFl ▸ hFlLt) h2']
   congr 1; apply Fin.ext; simp [hArg2]
+
+private theorem unflatten_1_a_b_c {a b c ai bi ci : Nat}
+    (ha : ai < a) (hb : bi < b) (hc : ci < c) :
+    unflatten [1, a, b, c] ((ai * b + bi) * c + ci) = [0, ai, bi, ci] := by
+  have hbc : bi * c + ci < b * c := mul_add_lt_mul hb hc
+  have hEq : (ai * b + bi) * c + ci = ai * (b * c) + (bi * c + ci) := by
+    rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hAll : (ai * b + bi) * c + ci < a * (b * c) := by
+    rw [hEq]; exact mul_add_lt_mul ha hbc
+  simp only [unflatten, shapeProd, Nat.mul_one]
+  rw [Nat.div_eq_of_lt hAll, Nat.mod_eq_of_lt hAll, hEq,
+      mul_add_div hbc, mul_add_mod hbc,
+      mul_add_div hc, mul_add_mod hc, Nat.div_one]
+
+private theorem evalTranspose_0132_rel {α : Type} {c w s : Nat}
+    (hc : 0 < c) (hw : 0 < w) (hs : 0 < s)
+    (t : TensorVal α) (hsh : t.shape = [1, c, w, s]) :
+    ∃ t', evalTranspose #[0, 1, 3, 2] t = some t' ∧ Tr0132Rel c w s t t' := by
+  cases t with | mk sh data =>
+  dsimp only at hsh; subst hsh
+  have hPerm : isValidPerm #[0, 1, 3, 2] = true := by
+    unfold isValidPerm; rw [← Array.all_toList]; rfl
+  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
+  have hPos : ([1, c, w, s] : List Nat).all (· > 0) = true := by simp [hc, hw, hs]
+  have hNPos : 0 < shapeProd [1, c, w, s] := by
+    rw [shapeProd_1_a_b_c]; exact Nat.mul_pos hc (Nat.mul_pos hw hs)
+  have hCond : (isValidPerm #[0, 1, 3, 2] && (#[0, 1, 3, 2] : Array Nat).size == ([1, c, w, s] : List Nat).length &&
+      ([1, c, w, s] : List Nat).all (· > 0)) = true := by rw [hPerm, hPos]; rfl
+  have hOutSh : transposeShape [1, c, w, s] #[0, 1, 3, 2] = [1, c, s, w] := by
+    simp [transposeShape]
+  unfold evalTranspose
+  rw [ite_eq_left hCond, dite_eq_left hNPos]
+  refine ⟨_, rfl, hc, hw, hs, rfl, hOutSh, fun ci si wi hci hsi hwi h1 h2 => ?_⟩
+  dsimp only
+  have hUnf : unflatten (transposeShape [1, c, w, s] #[0, 1, 3, 2]) ((ci * s + si) * w + wi) = [0, ci, si, wi] := by
+    rw [hOutSh]; exact unflatten_1_a_b_c hci hsi hwi
+  rw [hUnf, hInv]
+  have hInC : ((List.range ([1, c, w, s] : List Nat).length).map fun a =>
+      ([0, ci, si, wi] : List Nat).getD ((#[0, 1, 3, 2] : Array Nat).getD a 0) 0) = [0, ci, wi, si] := rfl
+  rw [hInC]
+  have hFl : flatIndex [1, c, w, s] [0, ci, wi, si] = (ci * w + wi) * s + si := by
+    simp only [flatIndex, shapeProd, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+    rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hFlLt : flatIndex [1, c, w, s] [0, ci, wi, si] < shapeProd [1, c, w, s] := by
+    rw [hFl]; exact h2
+  rw [dite_eq_left hFlLt]
+  congr 1; apply Fin.ext; exact hFl
+
+private theorem evalSlice_h2_of_tr0132 {α : Type} {c w s off endOff : Nat}
+    (hoff : off < endOff) (hend : endOff ≤ s)
+    {tSrc tTr tSl : TensorVal α}
+    (hTr : Tr0132Rel c w s tSrc tTr)
+    (hSl : evalSlice #[0, 0, off, 0] #[1, c, endOff, w] #[1, 1, 1, 1] tTr = some tSl) :
+    SliceH2Rel c w s off endOff tSrc tSl := by
+  obtain ⟨hc, hw, hs, hSrcSh, hTrSh, hTrData⟩ := hTr
+  cases tTr with | mk sh data =>
+  dsimp only at hTrSh hTrData; subst hTrSh
+  have hVal : validSliceParams [1, c, s, w] #[0, 0, off, 0] #[1, c, endOff, w] #[1, 1, 1, 1] = true := by
+    unfold validSliceParams
+    have hR : List.range ([1, c, s, w] : List Nat).length = [0, 1, 2, 3] := rfl
+    rw [hR]; simp [hc, hw, hoff, hend]
+  have hPos : ([1, c, s, w] : List Nat).all (· > 0) = true := by simp [hc, hs, hw]
+  have hNPos : 0 < shapeProd [1, c, s, w] := by
+    rw [shapeProd_1_a_b_c]; exact Nat.mul_pos hc (Nat.mul_pos hs hw)
+  have hOutSh : sliceShape [1, c, s, w] #[0, 0, off, 0] #[1, c, endOff, w] #[1, 1, 1, 1] =
+      [1, c, endOff - off, w] := by
+    unfold sliceShape
+    have hR : List.range ([1, c, s, w] : List Nat).length = [0, 1, 2, 3] := rfl
+    rw [hR]; simp only [List.map_cons, List.map_nil, sliceAxisDim]
+    have h1 : ¬ (c ≤ 0) := by omega
+    have h2 : ¬ (endOff ≤ off) := by omega
+    have h3 : ¬ (w ≤ 0) := by omega
+    simp [h1, h2, h3]
+  unfold evalSlice at hSl
+  rw [ite_eq_left (by rw [hVal, hPos]; rfl), dite_eq_left hNPos] at hSl
+  cases hSl
+  refine ⟨hc, hw, hs, hoff, hend, hSrcSh, hOutSh, fun ci ri wi hci hri hwi h1 h2 => ?_⟩
+  dsimp only
+  have hUnf : unflatten (sliceShape [1, c, s, w] #[0, 0, off, 0] #[1, c, endOff, w] #[1, 1, 1, 1])
+      ((ci * (endOff - off) + ri) * w + wi) = [0, ci, ri, wi] := by
+    rw [hOutSh]; exact unflatten_1_a_b_c hci hri hwi
+  rw [hUnf]
+  have hInC : ((List.range ([1, c, s, w] : List Nat).length).map fun i =>
+      (#[0, 0, off, 0] : Array Nat).getD i 0 +
+        ([0, ci, ri, wi] : List Nat).getD i 0 * (#[1, 1, 1, 1] : Array Nat).getD i 0) =
+      [0, ci, off + ri, wi] := by
+    have hR : List.range 4 = [0, 1, 2, 3] := rfl
+    change ((List.range 4).map _) = _
+    rw [hR]; simp
+  rw [hInC]
+  have hFl : flatIndex [1, c, s, w] [0, ci, off + ri, wi] = (ci * s + (off + ri)) * w + wi := by
+    simp only [flatIndex, shapeProd, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+    rw [Nat.add_mul (ci * s), Nat.mul_assoc, Nat.add_assoc]
+  have hFlLt : flatIndex [1, c, s, w] [0, ci, off + ri, wi] < shapeProd [1, c, s, w] := by
+    rw [hFl, shapeProd_1_a_b_c, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+    exact mul_add_lt_mul hci (mul_add_lt_mul (by omega) hwi)
+  rw [dite_eq_left hFlLt]
+  have hMid : (ci * s + (off + ri)) * w + wi < shapeProd [1, c, s, w] := hFl ▸ hFlLt
+  have hEqFin : (⟨flatIndex [1, c, s, w] [0, ci, off + ri, wi], hFlLt⟩ : Fin (shapeProd [1, c, s, w])) =
+      ⟨(ci * s + (off + ri)) * w + wi, hMid⟩ := Fin.ext hFl
+  rw [hEqFin]
+  exact hTrData ci (off + ri) wi hci (by omega) hwi hMid h2
+
+private theorem trHWChunkRel_of_sliceH2_tr {α : Type} {c w s off endOff : Nat}
+    {tSrc tSl tCh : TensorVal α}
+    (hSl : SliceH2Rel c w s off endOff tSrc tSl)
+    (hTr : evalTranspose #[0, 1, 3, 2] tSl = some tCh) :
+    TrHWChunkRel c w s off endOff tSrc tCh := by
+  obtain ⟨hc, hw, hs, hoff, hend, hSrcSh, hSlSh, hSlData⟩ := hSl
+  have hChunkPos : 0 < endOff - off := Nat.sub_pos_of_lt hoff
+  obtain ⟨tCh', hTr', hRel⟩ := evalTranspose_0132_rel hc hChunkPos hw tSl hSlSh
+  obtain rfl := some_eq_of_eq_some hTr' hTr
+  obtain ⟨_, _, _, _, hChSh, hTrData⟩ := hRel
+  refine ⟨hc, hw, hs, hoff, hend, hSrcSh, hChSh, fun ci wi ri hci hwi hri h1 h2 => ?_⟩
+  have hMid : (ci * (endOff - off) + ri) * w + wi < shapeProd tSl.shape := by
+    rw [hSlSh, shapeProd_1_a_b_c, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+    exact mul_add_lt_mul hci (mul_add_lt_mul hri hwi)
+  exact (hTrData ci wi ri hci hwi hri h1 hMid).trans (hSlData ci ri wi hci hri hwi hMid h2)
+
+/-- Inductive predicate for a list of `TrHWChunkRel` chunks contiguously covering `[curOff, s)`. -/
+private inductive ContigHWChunks {α : Type} (c w s : Nat) (tSrc : TensorVal α) :
+    Nat → List (TensorVal α) → Prop where
+  | nil : ContigHWChunks c w s tSrc s []
+  | cons {off endOff : Nat} {tCh : TensorVal α} {rest : List (TensorVal α)} :
+      TrHWChunkRel c w s off endOff tSrc tCh →
+      ContigHWChunks c w s tSrc endOff rest →
+      ContigHWChunks c w s tSrc off (tCh :: rest)
+
+private theorem contigHWChunks_sum {α : Type} {c w s off : Nat} {tSrc : TensorVal α}
+    {ts : List (TensorVal α)} (h : ContigHWChunks c w s tSrc off ts) :
+    ∀ acc, ts.foldl (fun a t => a + t.shape.getD 3 0) acc = acc + (s - off) := by
+  induction h with
+  | nil => intro acc; simp
+  | @cons off endOff tCh rest hHead _ ih =>
+    intro acc
+    have hSh : tCh.shape = [1, c, w, endOff - off] := hHead.2.2.2.2.2.2.1
+    have hoff : off < endOff := hHead.2.2.2.1
+    have hend : endOff ≤ s := hHead.2.2.2.2.1
+    have hGet3 : tCh.shape.getD 3 0 = endOff - off := by rw [hSh]; rfl
+    simp only [List.foldl_cons, hGet3]
+    rw [ih (acc + (endOff - off))]
+    omega
+
+private theorem contigHWChunks_compat {α : Type} {c w s off : Nat} {tSrc : TensorVal α}
+    {ts : List (TensorVal α)} (h : ContigHWChunks c w s tSrc off ts) :
+    ∀ t ∈ ts, t.shape.length = 4 ∧ t.shape.all (· > 0) = true ∧
+      t.shape.getD 0 0 = 1 ∧ t.shape.getD 1 0 = c ∧ t.shape.getD 2 0 = w := by
+  induction h with
+  | nil => intro _ hm; cases hm
+  | @cons off endOff tCh rest hHead _ ih =>
+    intro t hm
+    rcases List.mem_cons.mp hm with rfl | hrest
+    · obtain ⟨hc, hw, _, hoff, _, _, htSh, _⟩ := hHead
+      have hcp : 0 < endOff - off := Nat.sub_pos_of_lt hoff
+      rw [htSh]
+      exact ⟨rfl, by simp [hc, hw, hcp], rfl, rfl, rfl⟩
+    · exact ih t hrest
+
+private theorem contigHWChunks_lookup {α : Type} {c w s off : Nat} {tSrc : TensorVal α}
+    {ts : List (TensorVal α)} (h : ContigHWChunks c w s tSrc off ts) :
+    ∀ (si : Nat), si < s - off →
+      ∃ off' endOff' srcT,
+        concatLookup 3 ts si = some (srcT, off + si - off') ∧
+        TrHWChunkRel c w s off' endOff' tSrc srcT ∧
+        off' ≤ off + si ∧ off + si < endOff' := by
+  induction h with
+  | nil => intro si hsi; omega
+  | @cons off endOff tCh rest hHead _ ih =>
+    intro si hsi
+    have hSh : tCh.shape = [1, c, w, endOff - off] := hHead.2.2.2.2.2.2.1
+    have hoff : off < endOff := hHead.2.2.2.1
+    have hend : endOff ≤ s := hHead.2.2.2.2.1
+    unfold concatLookup
+    have hD : tCh.shape.getD 3 0 = endOff - off := by rw [hSh]; rfl
+    rw [hD]
+    by_cases hlt : si < endOff - off
+    · simp only [hlt, ↓reduceIte]
+      refine ⟨off, endOff, tCh, ?_, hHead, by omega, by omega⟩
+      congr 2; omega
+    · simp only [hlt, ↓reduceIte]
+      obtain ⟨off', endOff', srcT, hLu, hRel, hLe, hLt⟩ := ih (si - (endOff - off)) (by omega)
+      refine ⟨off', endOff', srcT, ?_, hRel, by omega, by omega⟩
+      rw [hLu]; congr 2; omega
+
+private theorem evalConcat_w3_contigHWChunks_eq_reshape {α : Type} {c w s : Nat} {tSrc : TensorVal α}
+    {t0 : TensorVal α} {rest : List (TensorVal α)}
+    (hc : 0 < c) (hw : 0 < w) (hs : 0 < s) (hSrcSh : tSrc.shape = [1, c, w, s])
+    (hChunks : ContigHWChunks c w s tSrc 0 (t0 :: rest)) :
+    evalConcat 3 (t0 :: rest) = evalReshape #[1, c, w, s] tSrc ∧
+    evalReshape #[1, c, w, s] tSrc = some tSrc := by
+  have hRsh : evalReshape #[1, c, w, s] tSrc = some tSrc := by
+    have hProd : shapeProd (#[1, c, w, s] : Array Nat).toList = shapeProd tSrc.shape := by
+      rw [hSrcSh]
+    have hPos : (#[1, c, w, s] : Array Nat).all (· > 0) = true := by
+      rw [← Array.all_toList]; simp [hc, hw, hs]
+    unfold evalReshape
+    rw [dite_eq_left hProd, ite_eq_left hPos]
+    congr 1
+    apply tensorVal_ext hSrcSh.symm
+    intro i h1 h2; rfl
+  refine ⟨?_, hRsh⟩
+  rw [hRsh]
+  have hAll := contigHWChunks_compat hChunks
+  have hT0 := hAll t0 (List.mem_cons_self ..)
+  have hT0ShLen : t0.shape.length = 4 := hT0.1
+  have hT0Pos : t0.shape.all (· > 0) = true := hT0.2.1
+  have hSum := contigHWChunks_sum hChunks 0
+  simp only [Nat.zero_add, Nat.sub_zero] at hSum
+  have hCompat : (t0 :: rest).all (fun t =>
+      t.shape.length == t0.shape.length &&
+      t.shape.all (· > 0) &&
+      (List.range t0.shape.length).all fun i => i == 3 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
+    rw [List.all_eq_true]
+    intro t ht
+    have hT := hAll t ht
+    rw [hT0ShLen, hT.1, hT.2.1]
+    simp only [beq_self_eq_true, Bool.true_and]
+    have hR : List.range 4 = [0, 1, 2, 3] := rfl
+    rw [hR]
+    simp only [List.all_cons, List.all_nil, Bool.and_true, beq_self_eq_true, Bool.true_or,
+      hT.2.2.1, hT.2.2.2.1, hT.2.2.2.2, hT0.2.2.1, hT0.2.2.2.1, hT0.2.2.2.2, Bool.or_true]
+  have hN0Pos : 0 < shapeProd t0.shape := by
+    cases hChunks with
+    | @cons _ endOff _ _ hHead _ =>
+      rw [hHead.2.2.2.2.2.2.1, shapeProd_1_a_b_c]
+      exact Nat.mul_pos hc (Nat.mul_pos hw (Nat.sub_pos_of_lt hHead.2.2.2.1))
+  have hOutSh : ((List.range t0.shape.length).map fun i =>
+      if i == 3 then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD 3 0) 0
+      else t0.shape.getD i 0) = [1, c, w, s] := by
+    rw [hT0ShLen, hSum]
+    have hR : List.range 4 = [0, 1, 2, 3] := rfl
+    rw [hR]
+    simp only [List.map_cons, List.map_nil, beq_self_eq_true, ↓reduceIte,
+      show (0 == 3) = false from rfl, show (1 == 3) = false from rfl, show (2 == 3) = false from rfl,
+      Bool.false_eq_true, hT0.2.2.1, hT0.2.2.2.1, hT0.2.2.2.2]
+  unfold evalConcat
+  have hPre : (3 ≥ t0.shape.length || !t0.shape.all (· > 0)) = false := by
+    rw [hT0ShLen, hT0Pos]; rfl
+  simp only [hPre, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
+  congr 1
+  apply tensorVal_ext (by rw [hOutSh, hSrcSh])
+  intro idx h1 h2
+  dsimp only
+  have hIdxLt : idx < c * (w * s) := by rw [hSrcSh, shapeProd_1_a_b_c] at h2; exact h2
+  let ci := idx / (w * s)
+  let rem := idx % (w * s)
+  let wi := rem / s
+  let si := rem % s
+  have hwsPos : 0 < w * s := Nat.mul_pos hw hs
+  have hci : ci < c := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm] at hIdxLt)
+  have hrem : rem < w * s := Nat.mod_lt idx hwsPos
+  have hwi : wi < w := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm] at hrem)
+  have hsi : si < s := Nat.mod_lt rem hs
+  have hIdxEq : idx = (ci * w + wi) * s + si := by
+    have h1' : idx = ci * (w * s) + rem := by rw [Nat.mul_comm]; exact (Nat.div_add_mod idx (w * s)).symm
+    have h2' : rem = wi * s + si := by rw [Nat.mul_comm]; exact (Nat.div_add_mod rem s).symm
+    rw [h1', h2', Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hUnf : unflatten ((List.range t0.shape.length).map fun i =>
+      if i == 3 then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD 3 0) 0
+      else t0.shape.getD i 0) idx = [0, ci, wi, si] := by
+    rw [hOutSh, hIdxEq]; exact unflatten_1_a_b_c hci hwi hsi
+  rw [hUnf]
+  have hAx : ([0, ci, wi, si] : List Nat).getD 3 0 = si := rfl
+  rw [hAx]
+  obtain ⟨off', endOff', srcT, hLu, hRel, hLe, hLt⟩ :=
+    contigHWChunks_lookup hChunks si (by omega)
+  simp only [Nat.zero_add] at hLu hLe hLt
+  rw [hLu]
+  dsimp only
+  rw [hT0ShLen]
+  have hInC : ((List.range 4).map fun i =>
+      if i == 3 then si - off' else ([0, ci, wi, si] : List Nat).getD i 0) =
+      [0, ci, wi, si - off'] := rfl
+  rw [hInC]
+  obtain ⟨_, _, _, _, _, _, hChSh, hChData⟩ := hRel
+  have hFl : flatIndex srcT.shape [0, ci, wi, si - off'] =
+      (ci * w + wi) * (endOff' - off') + (si - off') := by
+    rw [hChSh]; simp only [flatIndex, shapeProd, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+    rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+  have hFlLt : flatIndex srcT.shape [0, ci, wi, si - off'] < shapeProd srcT.shape := by
+    rw [hFl, hChSh, shapeProd_1_a_b_c, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+    exact mul_add_lt_mul hci (mul_add_lt_mul hwi (by omega))
+  rw [dite_eq_left hFlLt]
+  have hFinEq : (⟨flatIndex srcT.shape [0, ci, wi, si - off'], hFlLt⟩ : Fin (shapeProd srcT.shape)) =
+      ⟨(ci * w + wi) * (endOff' - off') + (si - off'), hFl ▸ hFlLt⟩ := Fin.ext hFl
+  rw [hFinEq]
+  have hArg2 : off' + (si - off') = si := by omega
+  have h2' : (ci * w + wi) * s + (off' + (si - off')) < shapeProd tSrc.shape := by
+    rw [hArg2, ← hIdxEq]; exact h2
+  rw [hChData ci wi (si - off') hci hwi (by omega) (hFl ▸ hFlLt) h2']
+  congr 1; apply Fin.ext; dsimp only; rw [hArg2, ← hIdxEq]
 
 -- ============================================================================
 -- 4. Compute Op Commutation Lemmas (`MatMul → Conv1×1`, `Unary`, `LUT`, `Binary`)
@@ -1841,6 +2463,47 @@ private theorem checkContigTrChunks_spec {α : Type}
         simp [lookupAll, htTr, hLuRest]
       · cases hChk
 
+private theorem checkContigHWChunks_spec {α : Type}
+    {trHWChunkMap : Array (Option (ValueId × Nat × Nat × Nat × Nat × Nat))}
+    {env : Env α} {vSrc c w s : Nat} {tSrc : TensorVal α}
+    (hInv : ∀ vid vSrc' c' w' s' off endOff,
+      vidMapGet trHWChunkMap vid = some (vSrc', c', w', s', off, endOff) →
+      ∃ tSrc' tCh, env vSrc' = some tSrc' ∧ env vid = some tCh ∧ TrHWChunkRel c' w' s' off endOff tSrc' tCh)
+    (hVSrc : env vSrc = some tSrc)
+    {vids : List ValueId} {curOff : Nat}
+    (hChk : checkContigHWChunks trHWChunkMap vSrc c w s vids curOff = true) :
+    ∃ ts, lookupAll env vids = some ts ∧ ContigHWChunks c w s tSrc curOff ts := by
+  induction vids generalizing curOff with
+  | nil =>
+    unfold checkContigHWChunks at hChk
+    have hEq : curOff = s := beq_iff_eq.mp hChk
+    subst hEq
+    exact ⟨[], rfl, .nil⟩
+  | cons vid rest ih =>
+    unfold checkContigHWChunks at hChk
+    cases hGet : vidMapGet trHWChunkMap vid with
+    | none => rw [hGet] at hChk; cases hChk
+    | some entry =>
+      rcases entry with ⟨vSrc', c', w', s', off, endOff⟩
+      rw [hGet] at hChk
+      dsimp only at hChk
+      split at hChk
+      · rename_i hCond
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+        rcases hCond with ⟨⟨⟨⟨⟨⟨hV, hC⟩, hW⟩, hS⟩, hOff⟩, _⟩, _⟩
+        rcases hV.symm with rfl
+        rcases hC.symm with rfl
+        rcases hW.symm with rfl
+        rcases hS.symm with rfl
+        rcases hOff.symm with rfl
+        obtain ⟨tSrc', tCh, htSrc', htCh, hRel⟩ := hInv vid vSrc c w s curOff endOff hGet
+        have htEq : tSrc' = tSrc := some_eq_of_eq_some htSrc' hVSrc
+        rcases htEq with rfl
+        obtain ⟨tsRest, hLuRest, hContigRest⟩ := ih hChk
+        refine ⟨tCh :: tsRest, ?_, .cons hRel hContigRest⟩
+        simp [lookupAll, htCh, hLuRest]
+      · cases hChk
+
 /-- Structural well-formedness predicate for a list of newly emitted CoreIR nodes
     appended after an already-defined prefix `avail`. -/
 private def NodesValid (avail : List ValueId) (nds : List (IRNode CoreOp)) : Prop :=
@@ -2401,6 +3064,14 @@ private structure LiftWFInv (inIds : List Nat) (maxId : Nat) (origAvail : List N
     v4 ∈ inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
   trChunkMem : ∀ k v4 off endOff d s, vidMapGet st.trChunkMap k = some (v4, off, endOff, d, s) →
     v4 ∈ inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
+  qkvViewMem : ∀ k vCF s f off a b, vidMapGet st.qkvViewMap k = some (vCF, s, f, off, a, b) →
+    vCF ∈ inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
+  tr0132Mem : ∀ k vSrc c w s, vidMapGet st.tr0132Map k = some (vSrc, c, w, s) →
+    vSrc ∈ inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
+  sliceH2Mem : ∀ k vSrc c w s off endOff, vidMapGet st.sliceH2Map k = some (vSrc, c, w, s, off, endOff) →
+    vSrc ∈ inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
+  trHWChunkMem : ∀ k vSrc c w s off endOff, vidMapGet st.trHWChunkMap k = some (vSrc, c, w, s, off, endOff) →
+    vSrc ∈ inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
 
 private theorem liftWFInv_extend {inIds : List Nat} {maxId : Nat} {origAvail origOut : List Nat}
     {st st' : LayoutLiftState} {newNds : List (IRNode CoreOp)}
@@ -2418,7 +3089,15 @@ private theorem liftWFInv_extend {inIds : List Nat} {maxId : Nat} {origAvail ori
     (hSl : ∀ k v4 off endOff d s, vidMapGet st'.sliceC1Map k = some (v4, off, endOff, d, s) →
       v4 ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds)
     (hTc : ∀ k v4 off endOff d s, vidMapGet st'.trChunkMap k = some (v4, off, endOff, d, s) →
-      v4 ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds) :
+      v4 ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds)
+    (hQv : ∀ k vCF s f off a b, vidMapGet st'.qkvViewMap k = some (vCF, s, f, off, a, b) →
+      vCF ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds)
+    (hTr0132 : ∀ k vSrc c w s, vidMapGet st'.tr0132Map k = some (vSrc, c, w, s) →
+      vSrc ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds)
+    (hSlH2 : ∀ k vSrc c w s off endOff, vidMapGet st'.sliceH2Map k = some (vSrc, c, w, s, off, endOff) →
+      vSrc ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds)
+    (hTrHW : ∀ k vSrc c w s off endOff, vidMapGet st'.trHWChunkMap k = some (vSrc, c, w, s, off, endOff) →
+      vSrc ∈ inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds) :
     LiftWFInv inIds maxId (origAvail ++ origOut) st' := by
   have hAllEq : inIds ++ st'.revNodes.reverse.flatMap IRNode.outputIds =
       (inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds) ++ newNds.flatMap IRNode.outputIds := by
@@ -2449,6 +3128,10 @@ private theorem liftWFInv_extend {inIds : List Nat} {maxId : Nat} {origAvail ori
     tr0321Mem := hTr
     sliceMem := hSl
     trChunkMem := hTc
+    qkvViewMem := hQv
+    tr0132Mem := hTr0132
+    sliceH2Mem := hSlH2
+    trHWChunkMem := hTrHW
   }
 
 private theorem vidMapSet_mem_range {α : Type} {m : Array (Option α)} {k v : ValueId} {x y : α}
@@ -2498,6 +3181,10 @@ private theorem liftWFInv_keep_node {inIds : List Nat} {maxId : Nat} {origAvail 
     (fun k v4 s d h => hSub _ (hInv.tr0321Mem k v4 s d h))
     (fun k v4 off endOff d s h => hSub _ (hInv.sliceMem k v4 off endOff d s h))
     (fun k v4 off endOff d s h => hSub _ (hInv.trChunkMem k v4 off endOff d s h))
+    (fun k vCF s f off a b h => hSub _ (hInv.qkvViewMem k vCF s f off a b h))
+    (fun k vSrc c w s h => hSub _ (hInv.tr0132Mem k vSrc c w s h))
+    (fun k vSrc c w s off endOff h => hSub _ (hInv.sliceH2Mem k vSrc c w s off endOff h))
+    (fun k vSrc c w s off endOff h => hSub _ (hInv.trHWChunkMem k vSrc c w s off endOff h))
 
 private theorem liftWFInv_add_fresh_node {inIds : List Nat} {maxId : Nat} {origAvail : List Nat}
     {st : LayoutLiftState} {fnd : IRNode CoreOp} {fVid : Nat} {fTy : TensorType}
@@ -2545,6 +3232,10 @@ private theorem liftWFInv_add_fresh_node {inIds : List Nat} {maxId : Nat} {origA
     (fun k v4 s d h => hSub _ (hInv.tr0321Mem k v4 s d h))
     (fun k v4 off endOff d s h => hSub _ (hInv.sliceMem k v4 off endOff d s h))
     (fun k v4 off endOff d s h => hSub _ (hInv.trChunkMem k v4 off endOff d s h))
+    (fun k vCF s f off a b h => hSub _ (hInv.qkvViewMem k vCF s f off a b h))
+    (fun k vSrc c w s h => hSub _ (hInv.tr0132Mem k vSrc c w s h))
+    (fun k vSrc c w s off endOff h => hSub _ (hInv.sliceH2Mem k vSrc c w s off endOff h))
+    (fun k vSrc c w s off endOff h => hSub _ (hInv.trHWChunkMem k vSrc c w s off endOff h))
   simpa using hExt
 
 private theorem liftWFInv_add_two_fresh_nodes {inIds : List Nat} {maxId : Nat} {origAvail : List Nat}
@@ -2774,7 +3465,7 @@ private theorem layoutLiftStep_wf (wantsCF : Array Bool) {inIds : List Nat} {max
       have hEmitValid : NodesValid avail0 emitted := nodesValid_append hPreValid hOutValid
       have hRevEq : (emitted.reverse ++ st.revNodes).reverse = st.revNodes.reverse ++ emitted := by
         simp [List.reverse_append]
-      refine liftWFInv_extend hInv hRevEq (by dsimp only; omega) hEmitValid ?_ ?_ hNdLt ?_ ?_ ?_ ?_
+      refine liftWFInv_extend hInv hRevEq (by dsimp only; omega) hEmitValid ?_ ?_ hNdLt ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
       · intro v hv
         rw [hNdOutIds, List.mem_singleton] at hv; subst hv
         dsimp only [emitted]; rw [List.flatMap_append]
@@ -2804,6 +3495,18 @@ private theorem layoutLiftStep_wf (wantsCF : Array Bool) {inIds : List Nat} {max
       · intro k v4 off endOff d' s' hGet
         rw [hRevEq, List.flatMap_append, ← List.append_assoc]
         exact List.mem_append_left _ (hInv.trChunkMem k v4 off endOff d' s' hGet)
+      · intro k vCF s' f' off' a' b' hGet
+        rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+        exact List.mem_append_left _ (hInv.qkvViewMem k vCF s' f' off' a' b' hGet)
+      · intro k vSrc c w s' hGet
+        rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+        exact List.mem_append_left _ (hInv.tr0132Mem k vSrc c w s' hGet)
+      · intro k vSrc c w s' off endOff hGet
+        rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+        exact List.mem_append_left _ (hInv.sliceH2Mem k vSrc c w s' off endOff hGet)
+      · intro k vSrc c w s' off endOff hGet
+        rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+        exact List.mem_append_left _ (hInv.trHWChunkMem k vSrc c w s' off endOff hGet)
     have hEmit := emit3DToCF_wf nd.name aId s d st.nextVid
       (inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds) hs hd hInv.allLt hAInAll
     cases hCf : vidMapGet st.cfTwin aId with
@@ -2856,19 +3559,108 @@ private theorem layoutLiftStep_wf (wantsCF : Array Bool) {inIds : List Nat} {max
             | nil =>
               rcases out0 with ⟨outId, outTy⟩
               dsimp only
-              cases hInTy : vidMapGet st.tyMap inId with
-              | none => exact hBase
-              | some inTy =>
+              have hAfterSlSt2 : ∀ (st2 : LayoutLiftState),
+                  LiftWFInv inIds maxId (origAvail ++ nd.outputIds) st2 →
+                  st2.revNodes = stBase.revNodes →
+                  LiftWFInv inIds maxId (origAvail ++ nd.outputIds)
+                    (match vidMapGet st.tr0132Map inId with
+                     | some (vSrc, c, w, s) =>
+                       match beg.toList, en.toList, step.toList, outTy.shape.toList with
+                       | [0, 0, off, 0], [1, cE, endOff, wE], [1, 1, 1, 1], [1, cO, chunk, wO] =>
+                         if outTy.dtype == DType.fp16 && c > 0 && w > 0 && s > 0 &&
+                            cE == c && cO == c && wE == w && wO == w &&
+                            off < endOff && endOff <= s && chunk == endOff - off then
+                           { st2 with sliceH2Map := vidMapSet st2.sliceH2Map outId (vSrc, c, w, s, off, endOff) }
+                         else st2
+                       | _, _, _, _ => st2
+                     | none => st2) := by
+                intro st2 hSt2Wf hSt2Rev
+                cases hTr : vidMapGet st.tr0132Map inId with
+                | none => exact hSt2Wf
+                | some tEntry =>
+                  rcases tEntry with ⟨vSrc, c, w, s⟩
+                  dsimp only
+                  split
+                  · split
+                    · refine { hSt2Wf with sliceH2Mem := fun k vSrc' c' w' s' off' endOff' hGet => ?_ }
+                      rcases vidMapSet_mem_range hGet with hEq | hOld
+                      · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                        rw [hSt2Rev]
+                        exact hAllSub _ (hInv.tr0132Mem inId vSrc' c w s hTr)
+                      · exact hSt2Wf.sliceH2Mem k vSrc' c' w' s' off' endOff' hOld
+                    · exact hSt2Wf
+                  · exact hSt2Wf
+              have hAfterSlSt1 : ∀ (st1 : LayoutLiftState),
+                  LiftWFInv inIds maxId (origAvail ++ nd.outputIds) st1 →
+                  st1.revNodes = stBase.revNodes →
+                  LiftWFInv inIds maxId (origAvail ++ nd.outputIds)
+                    (let st2 :=
+                      match vidMapGet st.qkvViewMap inId with
+                      | some (vCF, s, f, off, a, b) =>
+                        match beg.toList, en.toList, step.toList, outTy.shape.toList with
+                        | [0, 0, idx, 0], [1, sE, endIdx, bE], [1, 1, 1, 1], [1, sO, 1, bO] =>
+                          if outTy.dtype == DType.fp16 && sE == s && sO == s && bE == b && bO == b &&
+                             idx < a && endIdx == idx + 1 then
+                            { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, off + idx * b, 1, b) }
+                          else st1
+                        | _, _, _, _ => st1
+                      | none => st1
+                    match vidMapGet st.tr0132Map inId with
+                    | some (vSrc, c, w, s) =>
+                      match beg.toList, en.toList, step.toList, outTy.shape.toList with
+                      | [0, 0, off, 0], [1, cE, endOff, wE], [1, 1, 1, 1], [1, cO, chunk, wO] =>
+                        if outTy.dtype == DType.fp16 && c > 0 && w > 0 && s > 0 &&
+                           cE == c && cO == c && wE == w && wO == w &&
+                           off < endOff && endOff <= s && chunk == endOff - off then
+                          { st2 with sliceH2Map := vidMapSet st2.sliceH2Map outId (vSrc, c, w, s, off, endOff) }
+                        else st2
+                      | _, _, _, _ => st2
+                    | none => st2) := by
+                intro st1 hSt1Wf hSt1Rev
                 dsimp only
-                split
-                · split
-                  · refine { hBase with sliceMem := fun k v4 off endOff d s hGet => ?_ }
-                    rcases vidMapSet_mem_range hGet with hEq | hOld
-                    · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
-                      exact hAllSub _ (hInv.origInAll v4 (hNdIn v4 (by simp [hInL])))
-                    · exact hBase.sliceMem k v4 off endOff d s hOld
+                apply hAfterSlSt2
+                · cases hQv : vidMapGet st.qkvViewMap inId with
+                  | none => exact hSt1Wf
+                  | some qEntry =>
+                    rcases qEntry with ⟨vCF, s, f, off, a, b⟩
+                    dsimp only
+                    split
+                    · split
+                      · refine { hSt1Wf with qkvViewMem := fun k vCF' s' f' off' a' b' hGet => ?_ }
+                        rcases vidMapSet_mem_range hGet with hEq | hOld
+                        · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                          rw [hSt1Rev]
+                          exact hAllSub _ (hInv.qkvViewMem inId vCF' s f off a b hQv)
+                        · exact hSt1Wf.qkvViewMem k vCF' s' f' off' a' b' hOld
+                      · exact hSt1Wf
+                    · exact hSt1Wf
+                · cases hQv : vidMapGet st.qkvViewMap inId with
+                  | none => exact hSt1Rev
+                  | some qEntry =>
+                    rcases qEntry with ⟨vCF, s, f, off, a, b⟩
+                    dsimp only; split
+                    · split <;> exact hSt1Rev
+                    · exact hSt1Rev
+              apply hAfterSlSt1
+              · cases hInTy : vidMapGet st.tyMap inId with
+                | none => exact hBase
+                | some inTy =>
+                  dsimp only
+                  split
+                  · split
+                    · refine { hBase with sliceMem := fun k v4 off endOff d s hGet => ?_ }
+                      rcases vidMapSet_mem_range hGet with hEq | hOld
+                      · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                        exact hAllSub _ (hInv.origInAll v4 (hNdIn v4 (by simp [hInL])))
+                      · exact hBase.sliceMem k v4 off endOff d s hOld
+                    · exact hBase
                   · exact hBase
-                · exact hBase
+              · cases hInTy : vidMapGet st.tyMap inId with
+                | none => rfl
+                | some inTy =>
+                  dsimp only; split
+                  · split <;> rfl
+                  · rfl
     | transpose perm =>
       cases hInL : nd.inputs.toList with
       | nil => exact hBase
@@ -2958,7 +3750,179 @@ private theorem layoutLiftStep_wf (wantsCF : Array Bool) {inIds : List Nat} {max
                             · exact Or.inr hOld)
                       · exact hBase
                     · exact hBase
-                · rw [ite_eq_right (fun h => absurd h hP2)]; exact hBase
+                · rw [ite_eq_right (fun h => absurd h hP2)]
+                  by_cases hP3 : (perm == #[0, 2, 1, 3]) = true
+                  · simp only [hP3, ↓reduceIte]
+                    cases hQv : vidMapGet st.qkvViewMap inId with
+                    | none => exact hBase
+                    | some qEntry =>
+                      rcases qEntry with ⟨vCF, s, f, off, h, dh⟩
+                      dsimp only
+                      split
+                      · rename_i hO sO dhO hOSh
+                        split
+                        · rename_i hCond
+                          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                          rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hs⟩, hf⟩, hh⟩, hdh⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+                          have hdKPos : 0 < h * dh := Nat.mul_pos hh hdh
+                          let avail0 := inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
+                          have hVCFMem : vCF ∈ avail0 := hInv.qkvViewMem inId vCF s f off h dh hQv
+                          have hOutNotOrig : outId ∉ origAvail := hNdDisj outId (by simp [IRNode.outputIds, hOutL])
+                          have hOutLt : outId < maxId := hNdLt outId (by simp [IRNode.outputIds, hOutL])
+                          have hOutNotAvail0 : outId ∉ avail0 := fun hav => hOutNotOrig (hInv.ltMaxInOrig outId hav hOutLt)
+                          let slNode : IRNode CoreOp := {
+                            name := s!"{nd.name}_cfsl"
+                            op := .slice #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1]
+                            inputs := #[vCF]
+                            outputs := #[(st.nextVid, { shape := #[1, h * dh, 1, s], dtype := .fp16 })]
+                          }
+                          let rshNode : IRNode CoreOp := {
+                            name := s!"{nd.name}_cfrsh"
+                            op := .reshape #[1, h, dh, s]
+                            inputs := #[st.nextVid]
+                            outputs := #[(st.nextVid + 1, { shape := #[1, h, dh, s], dtype := .fp16 })]
+                          }
+                          let trNode : IRNode CoreOp := {
+                            name := nd.name
+                            op := .transpose #[0, 1, 3, 2]
+                            inputs := #[st.nextVid + 1]
+                            outputs := #[(outId, outTy)]
+                          }
+                          have hSlValid : NodesValid avail0 [slNode] :=
+                            nodesValid_single (by simp [slNode, IRNode.outputIds])
+                              (fun v hv hav => by
+                                simp [slNode, IRNode.outputIds] at hv; subst hv
+                                exact absurd (hInv.allLt _ hav) (Nat.lt_irrefl _))
+                              (fun v hv => by simp [slNode] at hv; subst hv; exact hVCFMem)
+                              (fun o ho d hd => by
+                                simp [slNode] at ho; subst ho
+                                simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+                                rcases hd with rfl | rfl | rfl | rfl <;> omega)
+                          have hRshValid : NodesValid (avail0 ++ [slNode].flatMap IRNode.outputIds) [rshNode] :=
+                            nodesValid_single (by simp [rshNode, IRNode.outputIds])
+                              (fun v hv hav => by
+                                simp [rshNode, IRNode.outputIds] at hv; subst hv
+                                rcases List.mem_append.mp hav with h0 | h1
+                                · have := hInv.allLt _ h0; omega
+                                · simp [slNode, IRNode.outputIds] at h1)
+                              (fun v hv => by
+                                simp [rshNode] at hv; subst hv
+                                exact List.mem_append_right _ (by simp [slNode, IRNode.outputIds]))
+                              (fun o ho d hd => by
+                                simp [rshNode] at ho; subst ho
+                                simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+                                rcases hd with rfl | rfl | rfl | rfl <;> omega)
+                          have hTrValid : NodesValid ((avail0 ++ [slNode].flatMap IRNode.outputIds) ++ [rshNode].flatMap IRNode.outputIds) [trNode] :=
+                            nodesValid_single (by simp [trNode, IRNode.outputIds])
+                              (fun v hv hav => by
+                                simp [trNode, IRNode.outputIds] at hv; subst hv
+                                have hGe := hInv.nextGe
+                                have hVLt : (v : Nat) < maxId := hOutLt
+                                rcases List.mem_append.mp hav with h01 | h2
+                                · rcases List.mem_append.mp h01 with h0 | h1
+                                  · exact hOutNotAvail0 h0
+                                  · simp [slNode, IRNode.outputIds] at h1
+                                    have h1' : (v : Nat) = st.nextVid := h1
+                                    exact absurd (Nat.lt_of_lt_of_le (h1' ▸ hVLt) hGe) (Nat.lt_irrefl _)
+                                · simp [rshNode, IRNode.outputIds] at h2
+                                  have h2' : (v : Nat) = st.nextVid + 1 := h2
+                                  have hLt2 : st.nextVid + 1 < maxId := h2' ▸ hVLt
+                                  exact absurd (Nat.lt_of_lt_of_le hLt2 (Nat.le_trans hGe (Nat.le_succ _))) (Nat.lt_irrefl _))
+                              (fun v hv => by
+                                simp [trNode] at hv; subst hv
+                                exact List.mem_append_right _ (by simp [rshNode, IRNode.outputIds]))
+                              (fun o ho d hd => by
+                                simp [trNode] at ho; subst ho
+                                exact hNdPos (outId, outTy) (by simp [hOutL]) d hd)
+                          have hNewValid : NodesValid avail0 [slNode, rshNode, trNode] :=
+                            nodesValid_append (nodesValid_append hSlValid hRshValid)
+                              (by simpa [List.flatMap_append, List.append_assoc] using hTrValid)
+                          have hRevEq : (trNode :: rshNode :: slNode :: st.revNodes).reverse =
+                              st.revNodes.reverse ++ [slNode, rshNode, trNode] := by
+                            simp [List.reverse_cons, List.append_assoc]
+                          have hSub3 : ∀ v : Nat, v ∈ avail0 →
+                              v ∈ inIds ++ (trNode :: rshNode :: slNode :: st.revNodes).reverse.flatMap IRNode.outputIds := by
+                            intro v hv
+                            rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+                            exact List.mem_append_left _ hv
+                          refine liftWFInv_extend hInv hRevEq (by dsimp only; omega) hNewValid ?_ ?_ hNdLt
+                            (fun k vCF' s' d' hG => hSub3 _ (hInv.cfMem k vCF' s' d' hG))
+                            (fun k v4 s' d' hG => hSub3 _ (hInv.tr0321Mem k v4 s' d' hG))
+                            (fun k v4 off' endOff' d' s' hG => hSub3 _ (hInv.sliceMem k v4 off' endOff' d' s' hG))
+                            (fun k v4 off' endOff' d' s' hG => hSub3 _ (hInv.trChunkMem k v4 off' endOff' d' s' hG))
+                            (fun k vCF' s' f' off' a' b' hG => hSub3 _ (hInv.qkvViewMem k vCF' s' f' off' a' b' hG))
+                            (fun k vSrc' c' w' s' hG => by
+                              rcases vidMapSet_mem_range hG with hEq | hOld
+                              · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                                rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+                                exact List.mem_append_right _ (by simp [slNode, rshNode, trNode, IRNode.outputIds])
+                              · exact hSub3 _ (hInv.tr0132Mem k vSrc' c' w' s' hOld))
+                            (fun k vSrc' c' w' s' off' endOff' hG => hSub3 _ (hInv.sliceH2Mem k vSrc' c' w' s' off' endOff' hG))
+                            (fun k vSrc' c' w' s' off' endOff' hG => hSub3 _ (hInv.trHWChunkMem k vSrc' c' w' s' off' endOff' hG))
+                          · intro v hv
+                            simp [IRNode.outputIds, hOutL] at hv; subst hv
+                            simp [slNode, rshNode, trNode, IRNode.outputIds]
+                          · intro v hv
+                            simp [slNode, rshNode, trNode, IRNode.outputIds] at hv
+                            rcases hv with rfl | rfl | rfl
+                            · exact Or.inr ⟨by omega, by dsimp only; omega⟩
+                            · exact Or.inr ⟨by omega, by dsimp only; omega⟩
+                            · exact Or.inl (by simp [IRNode.outputIds, hOutL])
+                        · exact hBase
+                      · exact hBase
+                  · rw [ite_eq_right (fun h => absurd h hP3)]
+                    by_cases hP4 : (perm == #[0, 1, 3, 2]) = true
+                    · simp only [hP4, ↓reduceIte]
+                      have hAfterTr4 : ∀ (st1 : LayoutLiftState),
+                          LiftWFInv inIds maxId (origAvail ++ nd.outputIds) st1 →
+                          st1.revNodes = stBase.revNodes →
+                          LiftWFInv inIds maxId (origAvail ++ nd.outputIds)
+                            (match vidMapGet st.sliceH2Map inId with
+                             | some (vSrc, c, w, s, off, endOff) =>
+                               match outTy.shape.toList with
+                               | [1, cO, wO, chunk] =>
+                                 if outTy.dtype == DType.fp16 && cO == c && wO == w && chunk == endOff - off then
+                                   { st1 with trHWChunkMap := vidMapSet st1.trHWChunkMap outId (vSrc, c, w, s, off, endOff) }
+                                 else st1
+                               | _ => st1
+                             | none => st1) := by
+                        intro st1 hSt1Wf hSt1Rev
+                        cases hSl : vidMapGet st.sliceH2Map inId with
+                        | none => exact hSt1Wf
+                        | some slEntry =>
+                          rcases slEntry with ⟨vSrc, c, w, s, off, endOff⟩
+                          dsimp only
+                          split
+                          · split
+                            · refine { hSt1Wf with trHWChunkMem := fun k vSrc' c' w' s' off' endOff' hGet => ?_ }
+                              rcases vidMapSet_mem_range hGet with hEq | hOld
+                              · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                                rw [hSt1Rev]
+                                exact hAllSub _ (hInv.sliceH2Mem inId vSrc' c w s off endOff hSl)
+                              · exact hSt1Wf.trHWChunkMem k vSrc' c' w' s' off' endOff' hOld
+                            · exact hSt1Wf
+                          · exact hSt1Wf
+                      apply hAfterTr4
+                      · cases hInTy : vidMapGet st.tyMap inId with
+                        | none => exact hBase
+                        | some inTy =>
+                          dsimp only
+                          split
+                          · split
+                            · refine { hBase with tr0132Mem := fun k vSrc c w s hGet => ?_ }
+                              rcases vidMapSet_mem_range hGet with hEq | hOld
+                              · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                                exact hAllSub _ (hInv.origInAll vSrc (hNdIn vSrc (by simp [hInL])))
+                              · exact hBase.tr0132Mem k vSrc c w s hOld
+                            · exact hBase
+                          · exact hBase
+                      · cases hInTy : vidMapGet st.tyMap inId with
+                        | none => rfl
+                        | some inTy =>
+                          dsimp only; split
+                          · split <;> rfl
+                          · rfl
+                    · rw [ite_eq_right (fun h => absurd h hP4)]; exact hBase
     | concat axis =>
       cases axis with
       | zero => exact hBase
@@ -2991,7 +3955,59 @@ private theorem layoutLiftStep_wf (wantsCF : Array Bool) {inIds : List Nat} {max
                           · exact hBase.tr0321Mem k v4 s' d' hOld
                         · exact hBase
                       · exact hBase
-                    · exact hBase
+                    · split
+                      · rename_i vSrc c w s endOff0 hHw
+                        split
+                        · split
+                          · let avail0 := inIds ++ st.revNodes.reverse.flatMap IRNode.outputIds
+                            have hVSrcMem : vSrc ∈ avail0 :=
+                              hInv.trHWChunkMem firstId vSrc c w s 0 endOff0 hHw
+                            have hOutNotOrig : outId ∉ origAvail :=
+                              hNdDisj outId (by simp [IRNode.outputIds, hOutL])
+                            have hOutLt : outId < maxId :=
+                              hNdLt outId (by simp [IRNode.outputIds, hOutL])
+                            have hOutNotAvail0 : outId ∉ avail0 :=
+                              fun hav => hOutNotOrig (hInv.ltMaxInOrig outId hav hOutLt)
+                            let idNode : IRNode CoreOp := {
+                              name := s!"{nd.name}_id"
+                              op := .reshape #[1, c, w, s]
+                              inputs := #[vSrc]
+                              outputs := #[(outId, outTy)]
+                            }
+                            have hIdValid : NodesValid avail0 [idNode] :=
+                              nodesValid_single (by simp [idNode, IRNode.outputIds])
+                                (fun v hv hav => by
+                                  simp [idNode, IRNode.outputIds] at hv; subst hv
+                                  exact hOutNotAvail0 hav)
+                                (fun v hv => by simp [idNode] at hv; subst hv; exact hVSrcMem)
+                                (fun o ho d hd => by
+                                  simp [idNode] at ho; subst ho
+                                  exact hNdPos (outId, outTy) (by simp [hOutL]) d hd)
+                            have hRevEq : (idNode :: st.revNodes).reverse = st.revNodes.reverse ++ [idNode] := by
+                              simp
+                            have hSub1 : ∀ v : Nat, v ∈ avail0 →
+                                v ∈ inIds ++ (idNode :: st.revNodes).reverse.flatMap IRNode.outputIds := by
+                              intro v hv
+                              rw [hRevEq, List.flatMap_append, ← List.append_assoc]
+                              exact List.mem_append_left _ hv
+                            refine liftWFInv_extend hInv hRevEq (Nat.le_refl _) hIdValid ?_ ?_ hNdLt
+                              (fun k vCF' s' d' hG => hSub1 _ (hInv.cfMem k vCF' s' d' hG))
+                              (fun k v4 s' d' hG => hSub1 _ (hInv.tr0321Mem k v4 s' d' hG))
+                              (fun k v4 off' endOff' d' s' hG => hSub1 _ (hInv.sliceMem k v4 off' endOff' d' s' hG))
+                              (fun k v4 off' endOff' d' s' hG => hSub1 _ (hInv.trChunkMem k v4 off' endOff' d' s' hG))
+                              (fun k vCF' s' f' off' a' b' hG => hSub1 _ (hInv.qkvViewMem k vCF' s' f' off' a' b' hG))
+                              (fun k vSrc' c' w' s' hG => hSub1 _ (hInv.tr0132Mem k vSrc' c' w' s' hG))
+                              (fun k vSrc' c' w' s' off' endOff' hG => hSub1 _ (hInv.sliceH2Mem k vSrc' c' w' s' off' endOff' hG))
+                              (fun k vSrc' c' w' s' off' endOff' hG => hSub1 _ (hInv.trHWChunkMem k vSrc' c' w' s' off' endOff' hG))
+                            · intro v hv
+                              simp [IRNode.outputIds, hOutL] at hv; subst hv
+                              simp [idNode, IRNode.outputIds]
+                            · intro v hv
+                              simp [idNode, IRNode.outputIds] at hv; subst hv
+                              exact Or.inl (by simp [IRNode.outputIds, hOutL])
+                          · exact hBase
+                        · exact hBase
+                      · exact hBase
     | reshape targetSh =>
       cases hInL : nd.inputs.toList with
       | nil => exact hBase
@@ -3007,18 +4023,77 @@ private theorem layoutLiftStep_wf (wantsCF : Array Bool) {inIds : List Nat} {max
             | nil =>
               rcases out0 with ⟨outId, outTy⟩
               dsimp only
-              cases hTr : vidMapGet st.tr0321Map inId with
-              | none => exact hBase
-              | some entry =>
-                rcases entry with ⟨v4, s, d⟩
-                dsimp only
+              have hAfterRshSt1 : ∀ (st1 : LayoutLiftState),
+                  LiftWFInv inIds maxId (origAvail ++ nd.outputIds) st1 →
+                  st1.revNodes = stBase.revNodes →
+                  LiftWFInv inIds maxId (origAvail ++ nd.outputIds)
+                    (match targetSh.toList, outTy.shape.toList with
+                     | [1, s, a, b], [1, sO, aO, bO] =>
+                       if outTy.dtype == DType.fp16 && s > 0 && a > 0 && b > 0 && sO == s && aO == a && bO == b then
+                         match vidMapGet st.cfTwin inId with
+                         | some (vCF, s', f) =>
+                           if s' == s && f == a * b then
+                             { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, 0, a, b) }
+                           else st1
+                         | none =>
+                           match vidMapGet st.qkvViewMap inId with
+                           | some (vCF, s', f, off, a', b') =>
+                             if s' == s && a' * b' == a * b then
+                               { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, off, a, b) }
+                             else st1
+                           | none => st1
+                       else st1
+                     | _, _ => st1) := by
+                intro st1 hSt1Wf hSt1Rev
                 split
-                · refine { hBase with cfMem := fun k vCF s' d' hGet => ?_ }
-                  rcases vidMapSet_mem_range hGet with hEq | hOld
-                  · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
-                    exact hAllSub _ (hInv.tr0321Mem inId vCF s d hTr)
-                  · exact hBase.cfMem k vCF s' d' hOld
-                · exact hBase
+                · split
+                  · cases hCf : vidMapGet st.cfTwin inId with
+                    | some cEntry =>
+                      rcases cEntry with ⟨vCF, s', f⟩
+                      dsimp only
+                      split
+                      · refine { hSt1Wf with qkvViewMem := fun k vCF' s'' f'' off'' a'' b'' hGet => ?_ }
+                        rcases vidMapSet_mem_range hGet with hEq | hOld
+                        · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                          rw [hSt1Rev]
+                          exact hAllSub _ (hInv.cfMem inId vCF' s' f hCf)
+                        · exact hSt1Wf.qkvViewMem k vCF' s'' f'' off'' a'' b'' hOld
+                      · exact hSt1Wf
+                    | none =>
+                      dsimp only
+                      cases hQv : vidMapGet st.qkvViewMap inId with
+                      | none => exact hSt1Wf
+                      | some qEntry =>
+                        rcases qEntry with ⟨vCF, s', f, off, a', b'⟩
+                        dsimp only
+                        split
+                        · refine { hSt1Wf with qkvViewMem := fun k vCF' s'' f'' off'' a'' b'' hGet => ?_ }
+                          rcases vidMapSet_mem_range hGet with hEq | hOld
+                          · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                            rw [hSt1Rev]
+                            exact hAllSub _ (hInv.qkvViewMem inId vCF' s' f off a' b' hQv)
+                          · exact hSt1Wf.qkvViewMem k vCF' s'' f'' off'' a'' b'' hOld
+                        · exact hSt1Wf
+                  · exact hSt1Wf
+                · exact hSt1Wf
+              apply hAfterRshSt1
+              · cases hTr : vidMapGet st.tr0321Map inId with
+                | none => exact hBase
+                | some entry =>
+                  rcases entry with ⟨v4, s, d⟩
+                  dsimp only
+                  split
+                  · refine { hBase with cfMem := fun k vCF s' d' hGet => ?_ }
+                    rcases vidMapSet_mem_range hGet with hEq | hOld
+                    · rcases Prod.mk.inj hEq with ⟨rfl, _⟩
+                      exact hAllSub _ (hInv.tr0321Mem inId vCF s d hTr)
+                    · exact hBase.cfMem k vCF s' d' hOld
+                  · exact hBase
+              · cases hTr : vidMapGet st.tr0321Map inId with
+                | none => rfl
+                | some entry =>
+                  rcases entry with ⟨v4, s, d⟩
+                  dsimp only; split <;> rfl
     | elemUnary _ =>
       cases hInL : nd.inputs.toList with
       | nil => exact hBase
@@ -3280,6 +4355,10 @@ private theorem wellFormed_layoutLiftRawWith (g : SSAGraph CoreOp) (wantsCF : Ar
       tr0321Map := Array.replicate maxId none
       sliceC1Map := Array.replicate maxId none
       trChunkMap := Array.replicate maxId none
+      qkvViewMap := Array.replicate maxId none
+      tr0132Map := Array.replicate maxId none
+      sliceH2Map := Array.replicate maxId none
+      trHWChunkMap := Array.replicate maxId none
       revNodes := []
     } := {
       nextGe := Nat.le_refl _
@@ -3291,6 +4370,10 @@ private theorem wellFormed_layoutLiftRawWith (g : SSAGraph CoreOp) (wantsCF : Ar
       tr0321Mem := fun k _ _ _ h => by simp [vidMapGet] at h
       sliceMem := fun k _ _ _ _ _ h => by simp [vidMapGet] at h
       trChunkMem := fun k _ _ _ _ _ h => by simp [vidMapGet] at h
+      qkvViewMem := fun k _ _ _ _ _ _ h => by simp [vidMapGet] at h
+      tr0132Mem := fun k _ _ _ _ h => by simp [vidMapGet] at h
+      sliceH2Mem := fun k _ _ _ _ _ _ h => by simp [vidMapGet] at h
+      trHWChunkMem := fun k _ _ _ _ _ _ h => by simp [vidMapGet] at h
     }
   have hFinal := layoutLiftNodes_wf wantsCF g.nodes.toList g.inputIds _ hInit
     hwf.uniqueIds
@@ -3384,6 +4467,18 @@ private structure LiftSemInv (maxId : Nat) (origAvail : List Nat)
   trChunkSound : ∀ (v v4 off endOff d s : Nat), vidMapGet st.trChunkMap v = some (v4, off, endOff, d, s) →
     v ∈ origAvail ∧ ValidLiftId maxId origAvail st.nextVid v4 ∧
     ∃ t4 tTr, envLift v4 = some t4 ∧ envLift v = some tTr ∧ TrChunkRel off endOff d s t4 tTr
+  qkvViewSound : ∀ (v vCF s f off a b : Nat), vidMapGet st.qkvViewMap v = some (vCF, s, f, off, a, b) →
+    v ∈ origAvail ∧ ValidLiftId maxId origAvail st.nextVid vCF ∧
+    ∃ tCF t4, envLift vCF = some tCF ∧ envLift v = some t4 ∧ QkvViewRel s f off a b tCF t4
+  tr0132Sound : ∀ (v vSrc c w s : Nat), vidMapGet st.tr0132Map v = some (vSrc, c, w, s) →
+    v ∈ origAvail ∧ ValidLiftId maxId origAvail st.nextVid vSrc ∧
+    ∃ tSrc tTr, envLift vSrc = some tSrc ∧ envLift v = some tTr ∧ Tr0132Rel c w s tSrc tTr
+  sliceH2Sound : ∀ (v vSrc c w s off endOff : Nat), vidMapGet st.sliceH2Map v = some (vSrc, c, w, s, off, endOff) →
+    v ∈ origAvail ∧ ValidLiftId maxId origAvail st.nextVid vSrc ∧
+    ∃ tSrc tSl, envLift vSrc = some tSrc ∧ envLift v = some tSl ∧ SliceH2Rel c w s off endOff tSrc tSl
+  trHWChunkSound : ∀ (v vSrc c w s off endOff : Nat), vidMapGet st.trHWChunkMap v = some (vSrc, c, w, s, off, endOff) →
+    v ∈ origAvail ∧ ValidLiftId maxId origAvail st.nextVid vSrc ∧
+    ∃ tSrc tCh, envLift vSrc = some tSrc ∧ envLift v = some tCh ∧ TrHWChunkRel c w s off endOff tSrc tCh
 
 private theorem shapesMatch_bindOutputs_mem {α : Type} (env : Env α)
     (outs : List (ValueId × TensorType)) (vals : List (TensorVal α))
@@ -3718,6 +4813,22 @@ private theorem liftSemInv_keep_node {sem : OpSemantics CoreOp CoreQuantScalar}
       obtain ⟨hMem, hVal4, t4, tTr, hEv4, hEvTr, hRel⟩ := hInv.trChunkSound v v4 off endOff d s hGet
       exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal4 (Nat.le_refl _),
         t4, tTr, by rw [hPresValid v4 hVal4, hEv4], by rw [hPresOrig v hMem, hEvTr], hRel⟩
+    qkvViewSound := fun v vCF s f off a b hGet => by
+      obtain ⟨hMem, hValCF, tCF, t4, hEvCF, hEv4, hRel⟩ := hInv.qkvViewSound v vCF s f off a b hGet
+      exact ⟨List.mem_append_left _ hMem, validLiftId_mono hValCF (Nat.le_refl _),
+        tCF, t4, by rw [hPresValid vCF hValCF, hEvCF], by rw [hPresOrig v hMem, hEv4], hRel⟩
+    tr0132Sound := fun v vSrc c w s hGet => by
+      obtain ⟨hMem, hValSrc, tSrc, tTr, hEvSrc, hEvTr, hRel⟩ := hInv.tr0132Sound v vSrc c w s hGet
+      exact ⟨List.mem_append_left _ hMem, validLiftId_mono hValSrc (Nat.le_refl _),
+        tSrc, tTr, by rw [hPresValid vSrc hValSrc, hEvSrc], by rw [hPresOrig v hMem, hEvTr], hRel⟩
+    sliceH2Sound := fun v vSrc c w s off endOff hGet => by
+      obtain ⟨hMem, hValSrc, tSrc, tSl, hEvSrc, hEvSl, hRel⟩ := hInv.sliceH2Sound v vSrc c w s off endOff hGet
+      exact ⟨List.mem_append_left _ hMem, validLiftId_mono hValSrc (Nat.le_refl _),
+        tSrc, tSl, by rw [hPresValid vSrc hValSrc, hEvSrc], by rw [hPresOrig v hMem, hEvSl], hRel⟩
+    trHWChunkSound := fun v vSrc c w s off endOff hGet => by
+      obtain ⟨hMem, hValSrc, tSrc, tCh, hEvSrc, hEvCh, hRel⟩ := hInv.trHWChunkSound v vSrc c w s off endOff hGet
+      exact ⟨List.mem_append_left _ hMem, validLiftId_mono hValSrc (Nat.le_refl _),
+        tSrc, tCh, by rw [hPresValid vSrc hValSrc, hEvSrc], by rw [hPresOrig v hMem, hEvCh], hRel⟩
   }⟩
 
 private theorem liftSemInv_add_fresh_cf {maxId : Nat} {origAvail : List Nat}
@@ -3776,6 +4887,18 @@ private theorem liftSemInv_add_fresh_cf {maxId : Nat} {origAvail : List Nat}
     trChunkSound := fun v v4 off endOff d' s' hGet => by
       obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.trChunkSound v v4 off endOff d' s' hGet
       exact ⟨hMem, hMono v4 hVal, t1, t2, (hPresVal v4 hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+    qkvViewSound := fun v vCF s' f' off' a' b' hGet => by
+      obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.qkvViewSound v vCF s' f' off' a' b' hGet
+      exact ⟨hMem, hMono vCF hVal, t1, t2, (hPresVal vCF hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+    tr0132Sound := fun v vSrc c w s' hGet => by
+      obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.tr0132Sound v vSrc c w s' hGet
+      exact ⟨hMem, hMono vSrc hVal, t1, t2, (hPresVal vSrc hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+    sliceH2Sound := fun v vSrc c w s' off endOff hGet => by
+      obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.sliceH2Sound v vSrc c w s' off endOff hGet
+      exact ⟨hMem, hMono vSrc hVal, t1, t2, (hPresVal vSrc hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+    trHWChunkSound := fun v vSrc c w s' off endOff hGet => by
+      obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.trHWChunkSound v vSrc c w s' off endOff hGet
+      exact ⟨hMem, hMono vSrc hVal, t1, t2, (hPresVal vSrc hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
   }
 
 private theorem tensorType_eq_of_toList {ty : TensorType} {l : List Nat} {dt : DType}
@@ -4196,6 +5319,22 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
               obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.trChunkSound v v4 off endOff d' s' hGet
               exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
                 t1, t2, (hPresVal v4 hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+            qkvViewSound := fun v vCF s' f' off' a' b' hGet => by
+              obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.qkvViewSound v vCF s' f' off' a' b' hGet
+              exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                t1, t2, (hPresVal vCF hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+            tr0132Sound := fun v vSrc c w s' hGet => by
+              obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.tr0132Sound v vSrc c w s' hGet
+              exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                t1, t2, (hPresVal vSrc hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+            sliceH2Sound := fun v vSrc c w s' off endOff hGet => by
+              obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.sliceH2Sound v vSrc c w s' off endOff hGet
+              exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                t1, t2, (hPresVal vSrc hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
+            trHWChunkSound := fun v vSrc c w s' off endOff hGet => by
+              obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.trHWChunkSound v vSrc c w s' off endOff hGet
+              exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                t1, t2, (hPresVal vSrc hVal).trans h1, (hPresOrig v hMem).trans h2, hR⟩
           }⟩
           · simp [List.reverse_append, List.append_assoc, wNode, convNode]
         have hEmitInCase :
@@ -4301,46 +5440,216 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
             | nil =>
               rcases out0 with ⟨outId, outTy⟩
               dsimp only
-              cases hInTy : vidMapGet st.tyMap inId with
-              | none => exact hBaseDone
-              | some inTy =>
+              have hAfterSlSt2 : ∀ (st2 : LayoutLiftState),
+                  st2.revNodes = nd :: st.revNodes →
+                  st2.nextVid = st.nextVid →
+                  LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift1 st2 →
+                  let stFin := match vidMapGet st.tr0132Map inId with
+                    | some (vSrc, c, w, s) =>
+                      match beg.toList, en.toList, step.toList, outTy.shape.toList with
+                      | [0, 0, off, 0], [1, cE, endOff, wE], [1, 1, 1, 1], [1, cO, chunk, wO] =>
+                        if outTy.dtype == .fp16 && c > 0 && w > 0 && s > 0 &&
+                           cE == c && cO == c && wE == w && wO == w &&
+                           off < endOff && endOff <= s && chunk == endOff - off then
+                          { st2 with sliceH2Map := vidMapSet st2.sliceH2Map outId (vSrc, c, w, s, off, endOff) }
+                        else st2
+                      | _, _, _, _ => st2
+                    | none => st2
+                  ∃ newNds envLift',
+                    stFin.revNodes.reverse = st.revNodes.reverse ++ newNds ∧
+                    evalNodes sem envLift newNds = some envLift' ∧
+                    LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift' stFin := by
+                intro st2 hSt2Rev hSt2Nv hSt2Inv
                 dsimp only
-                split
-                · rename_i d s chunk sO off endOff sE hInSh hOSh hBegL hEnL hStpL
+                cases hTr : vidMapGet st.tr0132Map inId with
+                | none => exact hKeepOnly st2 hSt2Rev hSt2Inv
+                | some tEntry =>
+                  rcases tEntry with ⟨vSrc, c, w, s⟩
+                  dsimp only
                   split
-                  · rename_i hCond
-                    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
-                    rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hs⟩, hd⟩, hsO⟩, hsE⟩, hOffLt⟩, hEndLe⟩, hChunkEq⟩
-                    rcases hsO.symm with rfl; rcases hsE.symm with rfl; rcases hChunkEq.symm with rfl
-                    have hBegEq : beg = #[0, off, 0, 0] := Array.toList_inj.mp (by simpa using hBegL)
-                    have hEnEq : en = #[1, endOff, 1, s] := Array.toList_inj.mp (by simpa using hEnL)
-                    have hStpEq : step = #[1, 1, 1, 1] := Array.toList_inj.mp (by simpa using hStpL)
-                    obtain ⟨hInMem, tIn, hEnvIn, hTInSh⟩ := hInv.tySound inId inTy hInTy
-                    obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
-                    rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
-                    rw [hOp, hBegEq, hEnEq, hStpEq, hsem.viewLaw.slice_law _ _ _ _ _ _ rfl] at hOpEv
-                    obtain ⟨tSl, hSlEv, hSlRel⟩ := evalSlice_c1_rel hs hd hOffLt hEndLe tIn (hTInSh.trans hInSh)
-                    rw [hSlEv] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
-                    rcases hOpEv with rfl
-                    refine hKeepOnly _ rfl { hBase' with sliceSound := fun v v4 off' endOff' d' s' hGet => ?_ }
-                    by_cases heq : v = outId
-                    · subst heq
-                      by_cases hlt : v < st.sliceC1Map.size
-                      · rw [vidMapGet_set_eq st.sliceC1Map v (inId, off, endOff, d, s) hlt] at hGet
-                        have hT := Option.some.inj hGet
-                        rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
-                        rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
-                        rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
-                        rcases Prod.mk.inj hT4 with ⟨rfl, rfl⟩
-                        refine ⟨by simp [IRNode.outputIds, hOutL],
-                          validLiftId_mono (validLiftId_of_mem_orig hInv.origLt hInv.nextGe hInMem) (Nat.le_refl _),
-                          tIn, tSl, (hPresOrig1 inId hInMem).trans hEnvIn, ?_, hSlRel⟩
-                        rw [hEnvL1, bindOutputs_single_self]
-                      · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
-                    · rw [vidMapGet_set_ne st.sliceC1Map outId v (inId, off, endOff, d, s) heq] at hGet
-                      exact hBase'.sliceSound v v4 off' endOff' d' s' hGet
-                  · exact hBaseDone
-                · exact hBaseDone
+                  · rename_i off cE endOff wE cO chunk wO hBegL hEnL hStpL hOSh
+                    split
+                    · rename_i hCond
+                      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                      rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hcE⟩, _⟩, hwE⟩, _⟩, hOffLt⟩, hEndLe⟩, _⟩
+                      rcases hcE.symm with rfl; rcases hwE.symm with rfl
+                      have hBegEq : beg = #[0, 0, off, 0] := Array.toList_inj.mp (by simpa using hBegL)
+                      have hEnEq : en = #[1, c, endOff, w] := Array.toList_inj.mp (by simpa using hEnL)
+                      have hStpEq : step = #[1, 1, 1, 1] := Array.toList_inj.mp (by simpa using hStpL)
+                      obtain ⟨_, hValSrc, tSrc, tIn, hEnvSrc, hEnvIn, hTrRel⟩ := hInv.tr0132Sound inId vSrc c w s hTr
+                      obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                      rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
+                      rw [hOp, hBegEq, hEnEq, hStpEq, hsem.viewLaw.slice_law _ _ _ _ _ _ rfl] at hOpEv
+                      cases hSlEv : evalSlice #[0, 0, off, 0] #[1, c, endOff, w] #[1, 1, 1, 1] tIn with
+                      | none => rw [hSlEv] at hOpEv; cases hOpEv
+                      | some tSl =>
+                        rw [hSlEv] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                        rcases hOpEv with rfl
+                        have hSlRel := evalSlice_h2_of_tr0132 hOffLt hEndLe hTrRel hSlEv
+                        refine hKeepOnly _ hSt2Rev { hSt2Inv with sliceH2Sound := fun v vSrc' c' w' s' off' endOff' hGet => ?_ }
+                        by_cases heq : v = outId
+                        · subst heq
+                          by_cases hlt : v < st2.sliceH2Map.size
+                          · rw [vidMapGet_set_eq st2.sliceH2Map v (vSrc, c, w, s, off, endOff) hlt] at hGet
+                            have hT := Option.some.inj hGet
+                            rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                            rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                            rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
+                            rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
+                            rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
+                            refine ⟨by simp [IRNode.outputIds, hOutL],
+                              hSt2Nv.symm ▸ validLiftId_mono hValSrc (Nat.le_refl _),
+                              tSrc, tSl, (hPresVal1 vSrc hValSrc).trans hEnvSrc, ?_, hSlRel⟩
+                            rw [hEnvL1, bindOutputs_single_self]
+                          · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                        · rw [vidMapGet_set_ne st2.sliceH2Map outId v (vSrc, c, w, s, off, endOff) heq] at hGet
+                          exact hSt2Inv.sliceH2Sound v vSrc' c' w' s' off' endOff' hGet
+                    · exact hKeepOnly st2 hSt2Rev hSt2Inv
+                  · exact hKeepOnly st2 hSt2Rev hSt2Inv
+              have hAfterSlSt1 : ∀ (st1 : LayoutLiftState),
+                  st1.revNodes = nd :: st.revNodes →
+                  st1.nextVid = st.nextVid →
+                  LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift1 st1 →
+                  let st2 := match vidMapGet st.qkvViewMap inId with
+                    | some (vCF, s, f, off, a, b) =>
+                      match beg.toList, en.toList, step.toList, outTy.shape.toList with
+                      | [0, 0, idx, 0], [1, sE, endIdx, bE], [1, 1, 1, 1], [1, sO, 1, bO] =>
+                        if outTy.dtype == .fp16 && sE == s && sO == s && bE == b && bO == b &&
+                           idx < a && endIdx == idx + 1 then
+                          { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, off + idx * b, 1, b) }
+                        else st1
+                      | _, _, _, _ => st1
+                    | none => st1
+                  let stFin := match vidMapGet st.tr0132Map inId with
+                    | some (vSrc, c, w, s) =>
+                      match beg.toList, en.toList, step.toList, outTy.shape.toList with
+                      | [0, 0, off, 0], [1, cE, endOff, wE], [1, 1, 1, 1], [1, cO, chunk, wO] =>
+                        if outTy.dtype == .fp16 && c > 0 && w > 0 && s > 0 &&
+                           cE == c && cO == c && wE == w && wO == w &&
+                           off < endOff && endOff <= s && chunk == endOff - off then
+                          { st2 with sliceH2Map := vidMapSet st2.sliceH2Map outId (vSrc, c, w, s, off, endOff) }
+                        else st2
+                      | _, _, _, _ => st2
+                    | none => st2
+                  ∃ newNds envLift',
+                    stFin.revNodes.reverse = st.revNodes.reverse ++ newNds ∧
+                    evalNodes sem envLift newNds = some envLift' ∧
+                    LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift' stFin := by
+                intro st1 hSt1Rev hSt1Nv hSt1Inv
+                dsimp only
+                apply hAfterSlSt2
+                · cases hQv : vidMapGet st.qkvViewMap inId with
+                  | none => exact hSt1Rev
+                  | some qEntry =>
+                    rcases qEntry with ⟨vCF, s, f, off, a, b⟩
+                    dsimp only; split
+                    · split <;> exact hSt1Rev
+                    · exact hSt1Rev
+                · cases hQv : vidMapGet st.qkvViewMap inId with
+                  | none => exact hSt1Nv
+                  | some qEntry =>
+                    rcases qEntry with ⟨vCF, s, f, off, a, b⟩
+                    dsimp only; split
+                    · split <;> exact hSt1Nv
+                    · exact hSt1Nv
+                · cases hQv : vidMapGet st.qkvViewMap inId with
+                  | none => exact hSt1Inv
+                  | some qEntry =>
+                    rcases qEntry with ⟨vCF, s, f, off, a, b⟩
+                    dsimp only
+                    split
+                    · rename_i idx sE endIdx bE sO bO hBegL hEnL hStpL hOSh
+                      split
+                      · rename_i hCond
+                        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                        rcases hCond with ⟨⟨⟨⟨⟨⟨_, hsE⟩, hsO⟩, hbE⟩, hbO⟩, hIdxLt⟩, hEndEq⟩
+                        rcases hsE.symm with rfl; rcases hbE.symm with rfl; rcases hEndEq.symm with rfl
+                        have hBegEq : beg = #[0, 0, idx, 0] := Array.toList_inj.mp (by simpa using hBegL)
+                        have hEnEq : en = #[1, s, idx + 1, b] := Array.toList_inj.mp (by simpa using hEnL)
+                        have hStpEq : step = #[1, 1, 1, 1] := Array.toList_inj.mp (by simpa using hStpL)
+                        obtain ⟨_, hValCF, tCF, tIn, hEnvCF, hEnvIn, hQvRel⟩ := hInv.qkvViewSound inId vCF s f off a b hQv
+                        obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                        rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
+                        rw [hOp, hBegEq, hEnEq, hStpEq, hsem.viewLaw.slice_law _ _ _ _ _ _ rfl] at hOpEv
+                        cases hSlEv : evalSlice #[0, 0, idx, 0] #[1, s, idx + 1, b] #[1, 1, 1, 1] tIn with
+                        | none => rw [hSlEv] at hOpEv; cases hOpEv
+                        | some tSl =>
+                          rw [hSlEv] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                          rcases hOpEv with rfl
+                          have hQvRel' := qkvViewRel_of_slice_axis2 hIdxLt hQvRel hSlEv
+                          refine { hSt1Inv with qkvViewSound := fun v vCF' s' f' off' a' b' hGet => ?_ }
+                          by_cases heq : v = outId
+                          · subst heq
+                            by_cases hlt : v < st1.qkvViewMap.size
+                            · rw [vidMapGet_set_eq st1.qkvViewMap v (vCF, s, f, off + idx * b, 1, b) hlt] at hGet
+                              have hT := Option.some.inj hGet
+                              rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                              rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                              rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
+                              rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
+                              rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
+                              refine ⟨by simp [IRNode.outputIds, hOutL],
+                                hSt1Nv.symm ▸ validLiftId_mono hValCF (Nat.le_refl _),
+                                tCF, tSl, (hPresVal1 vCF hValCF).trans hEnvCF, ?_, hQvRel'⟩
+                              rw [hEnvL1, bindOutputs_single_self]
+                            · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                          · rw [vidMapGet_set_ne st1.qkvViewMap outId v (vCF, s, f, off + idx * b, 1, b) heq] at hGet
+                            exact hSt1Inv.qkvViewSound v vCF' s' f' off' a' b' hGet
+                      · exact hSt1Inv
+                    · exact hSt1Inv
+              apply hAfterSlSt1
+              · cases hInTy : vidMapGet st.tyMap inId with
+                | none => rfl
+                | some inTy =>
+                  dsimp only; split
+                  · split <;> rfl
+                  · rfl
+              · cases hInTy : vidMapGet st.tyMap inId with
+                | none => rfl
+                | some inTy =>
+                  dsimp only; split
+                  · split <;> rfl
+                  · rfl
+              · cases hInTy : vidMapGet st.tyMap inId with
+                | none => exact hBase'
+                | some inTy =>
+                  dsimp only
+                  split
+                  · rename_i d s chunk sO off endOff sE hInSh hOSh hBegL hEnL hStpL
+                    split
+                    · rename_i hCond
+                      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                      rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hs⟩, hd⟩, hsO⟩, hsE⟩, hOffLt⟩, hEndLe⟩, hChunkEq⟩
+                      rcases hsO.symm with rfl; rcases hsE.symm with rfl; rcases hChunkEq.symm with rfl
+                      have hBegEq : beg = #[0, off, 0, 0] := Array.toList_inj.mp (by simpa using hBegL)
+                      have hEnEq : en = #[1, endOff, 1, s] := Array.toList_inj.mp (by simpa using hEnL)
+                      have hStpEq : step = #[1, 1, 1, 1] := Array.toList_inj.mp (by simpa using hStpL)
+                      obtain ⟨hInMem, tIn, hEnvIn, hTInSh⟩ := hInv.tySound inId inTy hInTy
+                      obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                      rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
+                      rw [hOp, hBegEq, hEnEq, hStpEq, hsem.viewLaw.slice_law _ _ _ _ _ _ rfl] at hOpEv
+                      obtain ⟨tSl, hSlEv, hSlRel⟩ := evalSlice_c1_rel hs hd hOffLt hEndLe tIn (hTInSh.trans hInSh)
+                      rw [hSlEv] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                      rcases hOpEv with rfl
+                      refine { hBase' with sliceSound := fun v v4 off' endOff' d' s' hGet => ?_ }
+                      by_cases heq : v = outId
+                      · subst heq
+                        by_cases hlt : v < st.sliceC1Map.size
+                        · rw [vidMapGet_set_eq st.sliceC1Map v (inId, off, endOff, d, s) hlt] at hGet
+                          have hT := Option.some.inj hGet
+                          rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                          rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                          rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
+                          rcases Prod.mk.inj hT4 with ⟨rfl, rfl⟩
+                          refine ⟨by simp [IRNode.outputIds, hOutL],
+                            validLiftId_mono (validLiftId_of_mem_orig hInv.origLt hInv.nextGe hInMem) (Nat.le_refl _),
+                            tIn, tSl, (hPresOrig1 inId hInMem).trans hEnvIn, ?_, hSlRel⟩
+                          rw [hEnvL1, bindOutputs_single_self]
+                        · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                      · rw [vidMapGet_set_ne st.sliceC1Map outId v (inId, off, endOff, d, s) heq] at hGet
+                        exact hBase'.sliceSound v v4 off' endOff' d' s' hGet
+                    · exact hBase'
+                  · exact hBase'
     | transpose perm =>
       cases hInL : nd.inputs.toList with
       | nil => exact hBaseDone
@@ -4521,7 +5830,263 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
                             (bindOutputs_single_self ..) hRel
                       · exact hBaseDone
                     · exact hBaseDone
-                · rw [ite_eq_right (fun h => absurd h hP2)]; exact hBaseDone
+                · rw [ite_eq_right (fun h => absurd h hP2)]
+                  by_cases hP3 : (perm == #[0, 2, 1, 3]) = true
+                  · simp only [hP3, ↓reduceIte]
+                    have hPermEq : perm = #[0, 2, 1, 3] := beq_iff_eq.mp hP3
+                    cases hQv : vidMapGet st.qkvViewMap inId with
+                    | none => exact hBaseDone
+                    | some qEntry =>
+                      rcases qEntry with ⟨vCF, s, f, off, h, dh⟩
+                      dsimp only
+                      split
+                      · rename_i hO sO dhO hOSh
+                        split
+                        · rename_i hCond
+                          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                          rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hs⟩, hf⟩, hh⟩, hdh⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+                          obtain ⟨_, hValCF, tCF, tIn, hEnvCF, hEnvIn, hQvRel⟩ := hInv.qkvViewSound inId vCF s f off h dh hQv
+                          obtain ⟨inVals, tOut, hLuL, hOpEv, hSmOut, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                          rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
+                          rw [hOp, hPermEq, hsem.viewLaw.transpose_law _ _ _ _ rfl] at hOpEv
+                          cases hTrOrig : evalTranspose #[0, 2, 1, 3] tIn with
+                          | none => rw [hTrOrig] at hOpEv; cases hOpEv
+                          | some tOrigOut =>
+                            rw [hTrOrig] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                            rcases hOpEv with rfl
+                            obtain ⟨tSl, tRsh, hSlEv, hSlSh, hRshEv, hRshSh, hTrCF⟩ :=
+                              evalQkvCFExtract_eq_transpose0213 hQvRel hTrOrig
+                            let slNode : IRNode CoreOp := {
+                              name := s!"{nd.name}_cfsl"
+                              op := .slice #[0, off, 0, 0] #[1, off + h * dh, 1, s] #[1, 1, 1, 1]
+                              inputs := #[vCF]
+                              outputs := #[(st.nextVid, { shape := #[1, h * dh, 1, s], dtype := .fp16 })]
+                            }
+                            let rshNode : IRNode CoreOp := {
+                              name := s!"{nd.name}_cfrsh"
+                              op := .reshape #[1, h, dh, s]
+                              inputs := #[st.nextVid]
+                              outputs := #[(st.nextVid + 1, { shape := #[1, h, dh, s], dtype := .fp16 })]
+                            }
+                            let trNode : IRNode CoreOp := {
+                              name := nd.name
+                              op := .transpose #[0, 1, 3, 2]
+                              inputs := #[st.nextVid + 1]
+                              outputs := #[(outId, outTy)]
+                            }
+                            let env1 := bindOutputs envLift [(st.nextVid, { shape := #[1, h * dh, 1, s], dtype := .fp16 })] [tSl]
+                            let env2 := bindOutputs env1 [(st.nextVid + 1, { shape := #[1, h, dh, s], dtype := .fp16 })] [tRsh]
+                            let env3 := bindOutputs env2 [(outId, outTy)] [tOrigOut]
+                            have hEvSlNd : evalNode sem envLift slNode = some env1 :=
+                              evalNode_single (inVals := [tCF]) rfl (by dsimp only [slNode]; simp [lookupAll, hEnvCF])
+                                (by rw [hsem.viewLaw.slice_law _ _ _ _ _ _ rfl, hSlEv]; rfl) (by simpa using hSlSh)
+                            have hEvRshNd : evalNode sem env1 rshNode = some env2 :=
+                              evalNode_single (inVals := [tSl]) rfl (by dsimp only [rshNode, env1]; simp [lookupAll, bindOutputs_single_self])
+                                (by rw [hsem.viewLaw.reshape_law _ _ _ _ rfl, hRshEv]; rfl) (by simpa using hRshSh)
+                            have hEvTrNd : evalNode sem env2 trNode = some env3 :=
+                              evalNode_single (inVals := [tRsh]) rfl (by dsimp only [trNode, env2]; simp [lookupAll, bindOutputs_single_self])
+                                (by rw [hsem.viewLaw.transpose_law _ _ _ _ rfl, hTrCF]; rfl) (by simpa [shapesMatch] using hSmOut)
+                            have hOutLt : outId < maxId := hNdLt outId (by simp [IRNode.outputIds, hOutL])
+                            have hOutNotOrig : outId ∉ origAvail := hNdDisj outId (by simp [IRNode.outputIds, hOutL])
+                            have hPresVal3 : ∀ v : Nat, ValidLiftId maxId origAvail st.nextVid v → env3 v = envLift v := by
+                              intro v hv
+                              have hNeOut : v ≠ outId := validLiftId_ne_new_orig hv hOutLt hOutNotOrig
+                              have hNe1 : v ≠ st.nextVid := validLiftId_ne_fresh hv (Nat.le_refl _)
+                              have hNe2 : v ≠ st.nextVid + 1 := validLiftId_ne_fresh hv (Nat.le_succ _)
+                              dsimp only [env3, env2, env1]
+                              rw [bindOutputs_single_ne _ _ _ _ hNeOut, bindOutputs_single_ne _ _ _ _ hNe2,
+                                  bindOutputs_single_ne _ _ _ _ hNe1]
+                            have hPresOrig3 : ∀ v : Nat, v ∈ origAvail → env3 v = envLift v :=
+                              fun v hv => hPresVal3 v (validLiftId_of_mem_orig hInv.origLt hInv.nextGe hv)
+                            have hOrigEq3 : ∀ v : Nat, v ∈ origAvail ++ nd.outputIds → env3 v = envLift1 v := by
+                              intro v hv
+                              rcases List.mem_append.mp hv with hOld | hNew
+                              · rw [hPresOrig3 v hOld, hPresOrig1 v hOld]
+                              · simp [IRNode.outputIds, hOutL] at hNew; subst hNew
+                                rw [hEnvL1]; dsimp only [env3]; rw [bindOutputs_single_self, bindOutputs_single_self]
+                            refine ⟨[slNode, rshNode, trNode], env3,
+                              by dsimp only; simp [slNode, rshNode, trNode, List.reverse_cons, List.append_assoc],
+                              by simp [evalNodes, hEvSlNd, hEvRshNd, hEvTrNd], ?_⟩
+                            refine {
+                              nextGe := Nat.le_trans hInv.nextGe (by dsimp only; omega)
+                              origLt := hBase'.origLt
+                              agreeOrig := fun v hv => (hOrigEq3 v hv).trans (hBase'.agreeOrig v hv)
+                              tySound := fun v ty hGet => by
+                                obtain ⟨hMem, t, hEv, hSh⟩ := hBase'.tySound v ty hGet
+                                exact ⟨hMem, t, (hOrigEq3 v hMem).trans hEv, hSh⟩
+                              staticSound := fun v info hGet => by
+                                obtain ⟨hMem, t, hEv, hRelS⟩ := hBase'.staticSound v info hGet
+                                exact ⟨hMem, t, (hOrigEq3 v hMem).trans hEv, hRelS⟩
+                              cfSound := fun v vCF' s' d' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.cfSound v vCF' s' d' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresOrig3 v hMem).trans h1, (hPresVal3 vCF' hVal).trans h2, hR⟩
+                              tr0321Sound := fun v v4 s' d' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.tr0321Sound v v4 s' d' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresVal3 v4 hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                              sliceSound := fun v v4 off' endOff' d' s' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.sliceSound v v4 off' endOff' d' s' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresVal3 v4 hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                              trChunkSound := fun v v4 off' endOff' d' s' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.trChunkSound v v4 off' endOff' d' s' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresVal3 v4 hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                              qkvViewSound := fun v vCF' s' f' off' a' b' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.qkvViewSound v vCF' s' f' off' a' b' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresVal3 vCF' hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                              tr0132Sound := fun v vSrc' c' w' s' hGet => by
+                                by_cases heq : v = outId
+                                · subst heq
+                                  by_cases hlt : v < st.tr0132Map.size
+                                  · rw [vidMapGet_set_eq st.tr0132Map v (st.nextVid + 1, h, dh, s) hlt] at hGet
+                                    have hT := Option.some.inj hGet
+                                    rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                                    rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                                    rcases Prod.mk.inj hT3 with ⟨rfl, rfl⟩
+                                    obtain ⟨tTr', hTrEv', hTrRel'⟩ := evalTranspose_0132_rel hh hdh hs tRsh hRshSh
+                                    obtain rfl := some_eq_of_eq_some hTrEv' hTrCF
+                                    have hNeRshOut : st.nextVid + 1 ≠ v := by
+                                      have hGe := hInv.nextGe; have hVLt : v < maxId := hOutLt; omega
+                                    have hEnv3Rsh : env3 (st.nextVid + 1) = some tRsh := by
+                                      dsimp only [env3, env2]
+                                      rw [bindOutputs_single_ne _ _ _ _ hNeRshOut, bindOutputs_single_self]
+                                    have hEnv3Out : env3 v = some tTr' := by
+                                      dsimp only [env3]; rw [bindOutputs_single_self]
+                                    exact ⟨by simp [IRNode.outputIds, hOutL],
+                                      validLiftId_of_fresh (by have := hInv.nextGe; omega) (by dsimp only; omega),
+                                      tRsh, tTr', hEnv3Rsh, hEnv3Out, hTrRel'⟩
+                                  · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                                · rw [vidMapGet_set_ne st.tr0132Map outId v (st.nextVid + 1, h, dh, s) heq] at hGet
+                                  obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.tr0132Sound v vSrc' c' w' s' hGet
+                                  exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                    t1, t2, (hPresVal3 vSrc' hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                              sliceH2Sound := fun v vSrc' c' w' s' off' endOff' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.sliceH2Sound v vSrc' c' w' s' off' endOff' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresVal3 vSrc' hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                              trHWChunkSound := fun v vSrc' c' w' s' off' endOff' hGet => by
+                                obtain ⟨hMem, hVal, t1, t2, h1, h2, hR⟩ := hInv.trHWChunkSound v vSrc' c' w' s' off' endOff' hGet
+                                exact ⟨List.mem_append_left _ hMem, validLiftId_mono hVal (by dsimp only; omega),
+                                  t1, t2, (hPresVal3 vSrc' hVal).trans h1, (hPresOrig3 v hMem).trans h2, hR⟩
+                            }
+                        · exact hBaseDone
+                      · exact hBaseDone
+                  · rw [ite_eq_right (fun h => absurd h hP3)]
+                    by_cases hP4 : (perm == #[0, 1, 3, 2]) = true
+                    · simp only [hP4, ↓reduceIte]
+                      have hPermEq : perm = #[0, 1, 3, 2] := beq_iff_eq.mp hP4
+                      have hAfterTr4 : ∀ (st1 : LayoutLiftState),
+                          st1.revNodes = nd :: st.revNodes →
+                          st1.nextVid = st.nextVid →
+                          LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift1 st1 →
+                          let stFin := match vidMapGet st.sliceH2Map inId with
+                            | some (vSrc, c, w, s, off, endOff) =>
+                              match outTy.shape.toList with
+                              | [1, cO, wO, chunk] =>
+                                if outTy.dtype == .fp16 && cO == c && wO == w && chunk == endOff - off then
+                                  { st1 with trHWChunkMap := vidMapSet st1.trHWChunkMap outId (vSrc, c, w, s, off, endOff) }
+                                else st1
+                              | _ => st1
+                            | none => st1
+                          ∃ newNds envLift',
+                            stFin.revNodes.reverse = st.revNodes.reverse ++ newNds ∧
+                            evalNodes sem envLift newNds = some envLift' ∧
+                            LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift' stFin := by
+                        intro st1 hSt1Rev hSt1Nv hSt1Inv
+                        dsimp only
+                        cases hSl : vidMapGet st.sliceH2Map inId with
+                        | none => exact hKeepOnly st1 hSt1Rev hSt1Inv
+                        | some slEntry =>
+                          rcases slEntry with ⟨vSrc, c, w, s, off, endOff⟩
+                          dsimp only
+                          split
+                          · rename_i cO wO chunk hOSh
+                            split
+                            · obtain ⟨_, hValSrc, tSrc, tSl, hEnvSrc, hEnvSl, hSlRel⟩ :=
+                                hInv.sliceH2Sound inId vSrc c w s off endOff hSl
+                              obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                              rw [hInL] at hLuL; simp [lookupAll, hEnvSl] at hLuL; rcases hLuL with rfl
+                              rw [hOp, hPermEq, hsem.viewLaw.transpose_law _ _ _ _ rfl] at hOpEv
+                              cases hTrEv : evalTranspose #[0, 1, 3, 2] tSl with
+                              | none => rw [hTrEv] at hOpEv; cases hOpEv
+                              | some tCh =>
+                                rw [hTrEv] at hOpEv
+                                simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                                rcases hOpEv with rfl
+                                have hChRel := trHWChunkRel_of_sliceH2_tr hSlRel hTrEv
+                                refine hKeepOnly _ hSt1Rev { hSt1Inv with trHWChunkSound := fun v vSrc' c' w' s' off' endOff' hGet => ?_ }
+                                by_cases heq : v = outId
+                                · subst heq
+                                  by_cases hlt : v < st1.trHWChunkMap.size
+                                  · rw [vidMapGet_set_eq st1.trHWChunkMap v (vSrc, c, w, s, off, endOff) hlt] at hGet
+                                    have hT := Option.some.inj hGet
+                                    rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                                    rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                                    rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
+                                    rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
+                                    rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
+                                    refine ⟨by simp [IRNode.outputIds, hOutL],
+                                      hSt1Nv.symm ▸ validLiftId_mono hValSrc (Nat.le_refl _),
+                                      tSrc, tCh, (hPresVal1 vSrc hValSrc).trans hEnvSrc, ?_, hChRel⟩
+                                    rw [hEnvL1, bindOutputs_single_self]
+                                  · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                                · rw [vidMapGet_set_ne st1.trHWChunkMap outId v (vSrc, c, w, s, off, endOff) heq] at hGet
+                                  exact hSt1Inv.trHWChunkSound v vSrc' c' w' s' off' endOff' hGet
+                            · exact hKeepOnly st1 hSt1Rev hSt1Inv
+                          · exact hKeepOnly st1 hSt1Rev hSt1Inv
+                      apply hAfterTr4
+                      · cases hInTy : vidMapGet st.tyMap inId with
+                        | none => rfl
+                        | some inTy =>
+                          dsimp only; split
+                          · split <;> rfl
+                          · rfl
+                      · cases hInTy : vidMapGet st.tyMap inId with
+                        | none => rfl
+                        | some inTy =>
+                          dsimp only; split
+                          · split <;> rfl
+                          · rfl
+                      · cases hInTy : vidMapGet st.tyMap inId with
+                        | none => exact hBase'
+                        | some inTy =>
+                          dsimp only
+                          split
+                          · rename_i c w s cO sO wO hInSh hOSh
+                            split
+                            · rename_i hCond
+                              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                              rcases hCond with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, hc⟩, hw⟩, hs⟩, _⟩, _⟩, _⟩
+                              obtain ⟨hInMem, tIn, hEnvIn, hTInSh⟩ := hInv.tySound inId inTy hInTy
+                              rw [hInSh] at hTInSh
+                              obtain ⟨tTr, hTrEv, hTrRel⟩ := evalTranspose_0132_rel hc hw hs tIn hTInSh
+                              obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                              rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
+                              rw [hOp, hPermEq, hsem.viewLaw.transpose_law _ _ _ _ rfl, hTrEv] at hOpEv
+                              simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                              rcases hOpEv with rfl
+                              refine { hBase' with tr0132Sound := fun v vSrc' c' w' s' hGet => ?_ }
+                              by_cases heq : v = outId
+                              · subst heq
+                                by_cases hlt : v < st.tr0132Map.size
+                                · rw [vidMapGet_set_eq st.tr0132Map v (inId, c, w, s) hlt] at hGet
+                                  have hT := Option.some.inj hGet
+                                  rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                                  rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                                  rcases Prod.mk.inj hT3 with ⟨rfl, rfl⟩
+                                  refine ⟨by simp [IRNode.outputIds, hOutL],
+                                    validLiftId_mono (validLiftId_of_mem_orig hInv.origLt hInv.nextGe hInMem) (Nat.le_refl _),
+                                    tIn, tTr, (hPresOrig1 inId hInMem).trans hEnvIn, ?_, hTrRel⟩
+                                  rw [hEnvL1, bindOutputs_single_self]
+                                · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                              · rw [vidMapGet_set_ne st.tr0132Map outId v (inId, c, w, s) heq] at hGet
+                                exact hBase'.tr0132Sound v vSrc' c' w' s' hGet
+                            · exact hBase'
+                          · exact hBase'
+                    · rw [ite_eq_right (fun h => absurd h hP4)]; exact hBaseDone
     | concat axis =>
       cases axis with
       | zero => exact hBaseDone
@@ -4543,12 +6108,93 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
                   | nil =>
                     rcases out0 with ⟨outId, outTy⟩
                     simp only [Nat.zero_add, Nat.reduceAdd]
+                    have hHwFallback :
+                        let stFin := match vidMapGet stBase.trHWChunkMap firstId with
+                          | some (vSrc, c, w, s, 0, endOff0) =>
+                            match outTy.shape.toList with
+                            | [1, cO, wO, sO] =>
+                              if outTy.dtype == .fp16 && c > 0 && w > 0 && s > 0 &&
+                                 cO == c && wO == w && sO == s &&
+                                 0 < endOff0 && endOff0 <= s &&
+                                 checkContigHWChunks stBase.trHWChunkMap vSrc c w s restIds endOff0 then
+                                let idNode : IRNode CoreOp := {
+                                  name := s!"{nd.name}_id"
+                                  op := .reshape #[1, c, w, s]
+                                  inputs := #[vSrc]
+                                  outputs := #[(outId, outTy)]
+                                }
+                                { st with tyMap := tyM, staticMap := stM, revNodes := idNode :: st.revNodes }
+                              else stBase
+                            | _ => stBase
+                          | _ => stBase
+                        ∃ newNds envLift',
+                          stFin.revNodes.reverse = st.revNodes.reverse ++ newNds ∧
+                          evalNodes sem envLift newNds = some envLift' ∧
+                          LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift' stFin := by
+                      dsimp only [stBase]
+                      split
+                      · rename_i vSrc c w s endOff0 hHw
+                        split
+                        · rename_i cO wO sO hOSh
+                          split
+                          · rename_i hCond
+                            simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                            rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hc⟩, hw⟩, hs⟩, hcO⟩, hwO⟩, hsO⟩, _⟩, _⟩, hChk⟩
+                            obtain ⟨_, hValSrc, tSrc, tCh0, hEnvSrc, hEnvCh0, hChRel0⟩ :=
+                              hInv.trHWChunkSound firstId vSrc c w s 0 endOff0 hHw
+                            obtain ⟨tsRest, hLuRest, hContigRest⟩ :=
+                              checkContigHWChunks_spec (fun vid vSrc' c' w' s' o' e' hG =>
+                                let ⟨_, _, t1, t2, h1, h2, hR⟩ := hInv.trHWChunkSound vid vSrc' c' w' s' o' e' hG
+                                ⟨t1, t2, h1, h2, hR⟩) hEnvSrc hChk
+                            have hContig : ContigHWChunks c w s tSrc 0 (tCh0 :: tsRest) := .cons hChRel0 hContigRest
+                            obtain ⟨hCatEqRsh, hRshSome⟩ :=
+                              evalConcat_w3_contigHWChunks_eq_reshape hc hw hs hChRel0.2.2.2.2.2.1 hContig
+                            obtain ⟨inVals, tOut, hLuL, hOpEv, hSmOut, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                            rw [hInL] at hLuL
+                            have hLuAll : lookupAll envLift (firstId :: restIds) = some (tCh0 :: tsRest) := by
+                              simp [lookupAll, hEnvCh0, hLuRest]
+                            have hInValsEq : inVals = tCh0 :: tsRest := some_eq_of_eq_some hLuL hLuAll
+                            rcases hInValsEq with rfl
+                            rw [hOp, hsem.viewLaw.concat_law _ _ _ _ rfl, hCatEqRsh, hRshSome] at hOpEv
+                            simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                            rcases hOpEv with rfl
+                            let idNode : IRNode CoreOp := {
+                              name := s!"{nd.name}_id"
+                              op := .reshape #[1, c, w, s]
+                              inputs := #[vSrc]
+                              outputs := #[(outId, outTy)]
+                            }
+                            have hEvIdNd : evalNode sem envLift idNode = some envLift1 := by
+                              rw [hEnvL1]
+                              exact evalNode_single (inVals := [tSrc]) rfl
+                                (by dsimp only [idNode]; simp [lookupAll, hEnvSrc])
+                                (by rw [hsem.viewLaw.reshape_law _ _ _ _ rfl, hRshSome]; rfl)
+                                (by simpa [shapesMatch] using hSmOut)
+                            refine ⟨[idNode], envLift1, by simp [idNode], by simp [evalNodes, hEvIdNd], ?_⟩
+                            exact {
+                              nextGe := hBase'.nextGe
+                              origLt := hBase'.origLt
+                              agreeOrig := hBase'.agreeOrig
+                              tySound := hBase'.tySound
+                              staticSound := hBase'.staticSound
+                              cfSound := hBase'.cfSound
+                              tr0321Sound := hBase'.tr0321Sound
+                              sliceSound := hBase'.sliceSound
+                              trChunkSound := hBase'.trChunkSound
+                              qkvViewSound := hBase'.qkvViewSound
+                              tr0132Sound := hBase'.tr0132Sound
+                              sliceH2Sound := hBase'.sliceH2Sound
+                              trHWChunkSound := hBase'.trHWChunkSound
+                            }
+                          · exact hBaseDone
+                        · exact hBaseDone
+                      · exact hBaseDone
                     cases hTc : vidMapGet st.trChunkMap firstId with
-                    | none => exact hBaseDone
+                    | none => exact hHwFallback
                     | some entry =>
                       rcases entry with ⟨v4d, off0, endOff0, d, s⟩
                       cases off0 with
-                      | succ _ => exact hBaseDone
+                      | succ _ => exact hHwFallback
                       | zero =>
                         cases hOSh : outTy.shape.toList with
                         | nil => exact hBaseDone
@@ -4624,42 +6270,166 @@ private theorem layoutLiftStep_sound {sem : OpSemantics CoreOp CoreQuantScalar}
             | nil =>
               rcases out0 with ⟨outId, outTy⟩
               dsimp only
-              cases hTr : vidMapGet st.tr0321Map inId with
-              | none => exact hBaseDone
-              | some entry =>
-                rcases entry with ⟨v4, s, d⟩
+              have hAfterRshSt1 : ∀ (st1 : LayoutLiftState),
+                  st1.revNodes = nd :: st.revNodes →
+                  st1.nextVid = st.nextVid →
+                  LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift1 st1 →
+                  let stFin := match targetSh.toList, outTy.shape.toList with
+                    | [1, s, a, b], [1, sO, aO, bO] =>
+                      if outTy.dtype == .fp16 && s > 0 && a > 0 && b > 0 && sO == s && aO == a && bO == b then
+                        match vidMapGet st.cfTwin inId with
+                        | some (vCF, s', f) =>
+                          if s' == s && f == a * b then
+                            { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, 0, a, b) }
+                          else st1
+                        | none =>
+                          match vidMapGet st.qkvViewMap inId with
+                          | some (vCF, s', f, off, a', b') =>
+                            if s' == s && a' * b' == a * b then
+                              { st1 with qkvViewMap := vidMapSet st1.qkvViewMap outId (vCF, s, f, off, a, b) }
+                            else st1
+                          | none => st1
+                      else st1
+                    | _, _ => st1
+                  ∃ newNds envLift',
+                    stFin.revNodes.reverse = st.revNodes.reverse ++ newNds ∧
+                    evalNodes sem envLift newNds = some envLift' ∧
+                    LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift' stFin := by
+                intro st1 hSt1Rev hSt1Nv hSt1Inv
                 dsimp only
                 split
-                · rename_i hCond
-                  simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-                  rcases hCond with ⟨⟨_, hTSh⟩, _⟩
-                  rcases hTSh with rfl
-                  obtain ⟨_, hVal4, t4, t4t, hEnv4, hEnv4t, hTrRel⟩ := hInv.tr0321Sound inId v4 s d hTr
-                  obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
-                  rw [hInL] at hLuL; simp [lookupAll, hEnv4t] at hLuL; rcases hLuL with rfl
-                  rw [hOp, hsem.viewLaw.reshape_law _ _ _ _ rfl] at hOpEv
-                  cases hRsh : evalReshape #[1, s, d] t4t with
-                  | none => rw [hRsh] at hOpEv; cases hOpEv
-                  | some tSD =>
-                    rw [hRsh] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
-                    rcases hOpEv with rfl
-                    have hRel := evalReshape_sd_of_tr0321 hTrRel hRsh
-                    refine hKeepOnly _ rfl { hBase' with cfSound := fun v vCF s' d' hGet => ?_ }
-                    by_cases heq : v = outId
-                    · subst heq
-                      by_cases hlt : v < st.cfTwin.size
-                      · rw [vidMapGet_set_eq st.cfTwin v (v4, s, d) hlt] at hGet
-                        have hT := Option.some.inj hGet
-                        rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
-                        rcases Prod.mk.inj hT2 with ⟨rfl, rfl⟩
-                        refine ⟨by simp [IRNode.outputIds, hOutL],
-                          validLiftId_mono hVal4 (Nat.le_refl _),
-                          tSD, t4, ?_, (hPresVal1 v4 hVal4).trans hEnv4, hRel⟩
-                        rw [hEnvL1, bindOutputs_single_self]
-                      · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
-                    · rw [vidMapGet_set_ne st.cfTwin outId v (v4, s, d) heq] at hGet
-                      exact hBase'.cfSound v vCF s' d' hGet
-                · exact hBaseDone
+                · rename_i s a b sO aO bO hTShL hOShL
+                  split
+                  · rename_i hCond
+                    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                    rcases hCond with ⟨⟨⟨⟨⟨⟨_, hs⟩, ha⟩, hb⟩, _⟩, _⟩, _⟩
+                    have hTShEq : targetSh = #[1, s, a, b] := Array.toList_inj.mp (by simpa using hTShL)
+                    cases hCf : vidMapGet st.cfTwin inId with
+                    | some cEntry =>
+                      rcases cEntry with ⟨vCF, s', f⟩
+                      dsimp only
+                      split
+                      · rename_i hCfCond
+                        simp only [Bool.and_eq_true, beq_iff_eq] at hCfCond
+                        rcases hCfCond with ⟨rfl, hfEq⟩
+                        obtain ⟨_, hValCF, tSD, tCF, hEnvSD, hEnvCF, hSdRel⟩ := hInv.cfSound inId vCF s' f hCf
+                        obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                        rw [hInL] at hLuL; simp [lookupAll, hEnvSD] at hLuL; rcases hLuL with rfl
+                        rw [hOp, hTShEq, hsem.viewLaw.reshape_law _ _ _ _ rfl] at hOpEv
+                        cases hRshEv : evalReshape #[1, s', a, b] tSD with
+                        | none => rw [hRshEv] at hOpEv; cases hOpEv
+                        | some t4 =>
+                          rw [hRshEv] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                          rcases hOpEv with rfl
+                          have hQvRel := qkvViewRel_of_sdcf_reshape ha hb hfEq hSdRel hRshEv
+                          refine hKeepOnly _ hSt1Rev { hSt1Inv with qkvViewSound := fun v vCF' s'' f'' off'' a'' b'' hGet => ?_ }
+                          by_cases heq : v = outId
+                          · subst heq
+                            by_cases hlt : v < st1.qkvViewMap.size
+                            · rw [vidMapGet_set_eq st1.qkvViewMap v (vCF, s', f, 0, a, b) hlt] at hGet
+                              have hT := Option.some.inj hGet
+                              rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                              rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                              rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
+                              rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
+                              rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
+                              refine ⟨by simp [IRNode.outputIds, hOutL],
+                                hSt1Nv.symm ▸ validLiftId_mono hValCF (Nat.le_refl _),
+                                tCF, t4, (hPresVal1 vCF hValCF).trans hEnvCF, ?_, hQvRel⟩
+                              rw [hEnvL1, bindOutputs_single_self]
+                            · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                          · rw [vidMapGet_set_ne st1.qkvViewMap outId v (vCF, s', f, 0, a, b) heq] at hGet
+                            exact hSt1Inv.qkvViewSound v vCF' s'' f'' off'' a'' b'' hGet
+                      · exact hKeepOnly st1 hSt1Rev hSt1Inv
+                    | none =>
+                      dsimp only
+                      cases hQv : vidMapGet st.qkvViewMap inId with
+                      | none => exact hKeepOnly st1 hSt1Rev hSt1Inv
+                      | some qEntry =>
+                        rcases qEntry with ⟨vCF, s', f, off, a', b'⟩
+                        dsimp only
+                        split
+                        · rename_i hQvCond
+                          simp only [Bool.and_eq_true, beq_iff_eq] at hQvCond
+                          rcases hQvCond with ⟨rfl, hProdEq⟩
+                          obtain ⟨_, hValCF, tCF, tIn, hEnvCF, hEnvIn, hQvRel0⟩ := hInv.qkvViewSound inId vCF s' f off a' b' hQv
+                          obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                          rw [hInL] at hLuL; simp [lookupAll, hEnvIn] at hLuL; rcases hLuL with rfl
+                          rw [hOp, hTShEq, hsem.viewLaw.reshape_law _ _ _ _ rfl] at hOpEv
+                          cases hRshEv : evalReshape #[1, s', a, b] tIn with
+                          | none => rw [hRshEv] at hOpEv; cases hOpEv
+                          | some t4 =>
+                            rw [hRshEv] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                            rcases hOpEv with rfl
+                            have hQvRel := qkvViewRel_of_reshape ha hb hProdEq.symm hQvRel0 hRshEv
+                            refine hKeepOnly _ hSt1Rev { hSt1Inv with qkvViewSound := fun v vCF' s'' f'' off'' a'' b'' hGet => ?_ }
+                            by_cases heq : v = outId
+                            · subst heq
+                              by_cases hlt : v < st1.qkvViewMap.size
+                              · rw [vidMapGet_set_eq st1.qkvViewMap v (vCF, s', f, off, a, b) hlt] at hGet
+                                have hT := Option.some.inj hGet
+                                rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                                rcases Prod.mk.inj hT2 with ⟨rfl, hT3⟩
+                                rcases Prod.mk.inj hT3 with ⟨rfl, hT4⟩
+                                rcases Prod.mk.inj hT4 with ⟨rfl, hT5⟩
+                                rcases Prod.mk.inj hT5 with ⟨rfl, rfl⟩
+                                refine ⟨by simp [IRNode.outputIds, hOutL],
+                                  hSt1Nv.symm ▸ validLiftId_mono hValCF (Nat.le_refl _),
+                                  tCF, t4, (hPresVal1 vCF hValCF).trans hEnvCF, ?_, hQvRel⟩
+                                rw [hEnvL1, bindOutputs_single_self]
+                              · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                            · rw [vidMapGet_set_ne st1.qkvViewMap outId v (vCF, s', f, off, a, b) heq] at hGet
+                              exact hSt1Inv.qkvViewSound v vCF' s'' f'' off'' a'' b'' hGet
+                        · exact hKeepOnly st1 hSt1Rev hSt1Inv
+                  · exact hKeepOnly st1 hSt1Rev hSt1Inv
+                · exact hKeepOnly st1 hSt1Rev hSt1Inv
+              apply hAfterRshSt1
+              · cases hTr : vidMapGet st.tr0321Map inId with
+                | none => rfl
+                | some entry =>
+                  rcases entry with ⟨v4, s, d⟩
+                  dsimp only; split <;> rfl
+              · cases hTr : vidMapGet st.tr0321Map inId with
+                | none => rfl
+                | some entry =>
+                  rcases entry with ⟨v4, s, d⟩
+                  dsimp only; split <;> rfl
+              · cases hTr : vidMapGet st.tr0321Map inId with
+                | none => exact hBase'
+                | some entry =>
+                  rcases entry with ⟨v4, s, d⟩
+                  dsimp only
+                  split
+                  · rename_i hCond
+                    simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+                    rcases hCond with ⟨⟨_, hTSh⟩, _⟩
+                    rcases hTSh with rfl
+                    obtain ⟨_, hVal4, t4, t4t, hEnv4, hEnv4t, hTrRel⟩ := hInv.tr0321Sound inId v4 s d hTr
+                    obtain ⟨inVals, tOut, hLuL, hOpEv, _, hEnvL1⟩ := evalNode_single_extract hOutL hEvNdLift
+                    rw [hInL] at hLuL; simp [lookupAll, hEnv4t] at hLuL; rcases hLuL with rfl
+                    rw [hOp, hsem.viewLaw.reshape_law _ _ _ _ rfl] at hOpEv
+                    cases hRsh : evalReshape #[1, s, d] t4t with
+                    | none => rw [hRsh] at hOpEv; cases hOpEv
+                    | some tSD =>
+                      rw [hRsh] at hOpEv; simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOpEv
+                      rcases hOpEv with rfl
+                      have hRel := evalReshape_sd_of_tr0321 hTrRel hRsh
+                      refine { hBase' with cfSound := fun v vCF s' d' hGet => ?_ }
+                      by_cases heq : v = outId
+                      · subst heq
+                        by_cases hlt : v < st.cfTwin.size
+                        · rw [vidMapGet_set_eq st.cfTwin v (v4, s, d) hlt] at hGet
+                          have hT := Option.some.inj hGet
+                          rcases Prod.mk.inj hT with ⟨rfl, hT2⟩
+                          rcases Prod.mk.inj hT2 with ⟨rfl, rfl⟩
+                          refine ⟨by simp [IRNode.outputIds, hOutL],
+                            validLiftId_mono hVal4 (Nat.le_refl _),
+                            tSD, t4, ?_, (hPresVal1 v4 hVal4).trans hEnv4, hRel⟩
+                          rw [hEnvL1, bindOutputs_single_self]
+                        · unfold vidMapGet vidMapSet at hGet; simp [hlt] at hGet
+                      · rw [vidMapGet_set_ne st.cfTwin outId v (v4, s, d) heq] at hGet
+                        exact hBase'.cfSound v vCF s' d' hGet
+                  · exact hBase'
     | elemUnary uop =>
       cases hInL : nd.inputs.toList with
       | nil => exact hBaseDone
@@ -5110,6 +6880,10 @@ theorem layoutLiftRawWith_sound {sem : OpSemantics CoreOp CoreQuantScalar}
     tr0321Map := Array.replicate maxId none
     sliceC1Map := Array.replicate maxId none
     trChunkMap := Array.replicate maxId none
+    qkvViewMap := Array.replicate maxId none
+    tr0132Map := Array.replicate maxId none
+    sliceH2Map := Array.replicate maxId none
+    trHWChunkMap := Array.replicate maxId none
     revNodes := []
   }
   have hInNodup : g.inputIds.Nodup := (List.nodup_append.mp hwf.uniqueIds).1
@@ -5123,6 +6897,10 @@ theorem layoutLiftRawWith_sound {sem : OpSemantics CoreOp CoreQuantScalar}
     tr0321Sound := fun _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
     sliceSound := fun _ _ _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
     trChunkSound := fun _ _ _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
+    qkvViewSound := fun _ _ _ _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
+    tr0132Sound := fun _ _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
+    sliceH2Sound := fun _ _ _ _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
+    trHWChunkSound := fun _ _ _ _ _ _ _ h => by simp [initSt, vidMapGet_replicate_none] at h
   }
   have hLtNodes : ∀ v : Nat, v ∈ g.nodes.toList.flatMap IRNode.outputIds → v < maxId := fun v hv =>
     maxVidInGraph_gt_of_mem_allDefinedIds g (List.mem_append_right _ hv)
